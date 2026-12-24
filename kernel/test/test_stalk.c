@@ -45,6 +45,7 @@
 #include <thylacine/territory.h> // stalk-2: mount / unmount / territory_alloc
 #include <thylacine/types.h>
 #include <thylacine/poll.h>
+#include <thylacine/devsrv.h>
 #include <thylacine/vivarium.h>
 
 #include "../../mm/slub.h"
@@ -2524,16 +2525,19 @@ void test_stalk_union_readdir(void) {
     TEST_EXPECT_EQ(urd_entry(buf, (long)got, 3, &qp, &ck, nm, sizeof(nm)), (long)0,
                    "exactly 3 merged entries");
 
-    // The batch it reads into is a page of the caller's.
+    // The batch it reads into is a page of the caller's, and so are the members meanwhile.
     p.principal_id = 1000;
     const s64 none = union_readdir_run(&p, q, buf, (long)sizeof(buf), 0);
     p.page_budget  = 1;
+    const s64 half = union_readdir_run(&p, q, buf, (long)sizeof(buf), 0);
+    p.page_budget  = 2;
     const s64 one  = union_readdir_run(&p, q, buf, (long)sizeof(buf), 0);
     const u32 left = p.call_pages;
     p.page_budget  = 0;
     p.principal_id = PRINCIPAL_SYSTEM;
     TEST_EXPECT_EQ(none, -(s64)T_E_NOMEM, "no page in the budget, no listing");
-    TEST_ASSERT(one != -(s64)T_E_NOMEM, "one is enough");
+    TEST_EXPECT_EQ(half, -(s64)T_E_NOMEM, "nor with one");
+    TEST_ASSERT(one != -(s64)T_E_NOMEM, "two are enough");
     TEST_EXPECT_EQ(left, 0u, "and it is given back");
 
     // Resume past the last ordinal -> end-of-directory.
@@ -4098,7 +4102,8 @@ void test_stalk_walk_attrs_unknown_mount_split(void) {
     g_fix_walk_err_rc    = 0;
     g_fix_walk_err_skip  = 0;
 
-    int un = unmount(p.territory, mp);
+    int un = unmount(p.territory, mp);     // the first member, then the other
+    int un2 = unmount(p.territory, mp);
     g_fix_wa_unknown_in  = 2;         // the same at a link: a/deep, before lnleaf
     e[3] = -12345;
     q[3] = stalk_err(&p, root, "a/deep/lnleaf", 13, STALK_WALK, 0, &e[3]);
@@ -4126,6 +4131,7 @@ void test_stalk_walk_attrs_unknown_mount_split(void) {
     TEST_ASSERT(q[2] == NULL, "a refusal that lasts resolves nothing");
     TEST_EXPECT_EQ((u64)e[2], (u64)T_E_MFILE, "and says why");
     TEST_EXPECT_EQ(un, 0, "unmount");
+    TEST_EXPECT_EQ(un2, 0, "and um1");
     TEST_ASSERT(q[3] != NULL, "past a link the name is found");
     TEST_EXPECT_EQ(link, 4ull, "a/deep/leaf");
     TEST_EXPECT_EQ(rs, 0, "a stat finds it too");
@@ -6961,10 +6967,12 @@ void test_stalk_an_open_union_is_counted(void) {
     const u64 live0 = spoor_total_allocated() - spoor_total_freed();
     p->principal_id = 1000;
 
-    // Its members are listed in a page of their own while it is built.
+    // The table has room, but another call of its holds a page.
     p->page_budget = each;
+    p->call_pages  = 1;
     const s64 few = sys_open_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT, "umpt", 4, 0);
-    const u32 few_calls = p->call_pages, few_held = handle_held_pages(p);
+    const u32 few_calls = p->call_pages - 1u, few_held = handle_held_pages(p);
+    p->call_pages  = 0;
     p->page_budget = each + 1;
     const s64 a = sys_open_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT, "umpt", 4, 0);
     const u32 a_calls = p->call_pages, a_held = handle_held_pages(p);
@@ -7017,8 +7025,42 @@ void test_stalk_an_open_union_is_counted(void) {
     TEST_ASSERT(left && n == MEMBERS, "the handle, kept, has no list; the listing in flight has");
     TEST_EXPECT_EQ(late, -(s64)T_E_BADF, "none begins any more");
     TEST_EXPECT_EQ(live3 - live4, (u64)(2 * MEMBERS - 1), "every member goes, but for one's twin");
-    TEST_EXPECT_EQ(live4 - live0, 2ull, "which the handle keeps");
+    TEST_EXPECT_EQ(live4 - live0, 3ull, "which the handle keeps, as it does the point");
     TEST_ASSERT(gone > 0 && dissolved && at == 22, "and resolves in, its union dissolved (22)");
+}
+
+// A fork leaves a hole for a /srv handle, and a hole costs the child nothing, also when the
+// handle is a union's with /srv as its first member. The other way round it is copied, and
+// the child pays as its parent does.
+void test_stalk_a_fork_with_an_open_srv_union(void) {
+    struct { s64 fd; int copied; u32 held, child, again; } r[2] = {{ 0 }};
+    for (u32 k = 0; k < 2; k++) {
+        struct Proc *p = ocp_proc("/"), *kid = proc_alloc();
+        struct Spoor *root = p ? p->territory->root_spoor : NULL;
+        struct Spoor *srv = devsrv_attach_registry(srv_boot_registry());
+        struct Spoor *um1 = root ? stalk(p, root, "um1",  3, STALK_WALK,  0) : NULL;
+        struct Spoor *pt  = root ? stalk(p, root, "umpt", 4, STALK_MOUNT, 0) : NULL;
+        r[k].fd = r[k].copied = -99;
+        if (kid && srv && um1 && pt &&
+            mount(p->territory, k ? um1 : srv, pt, MREPL) == 0 &&
+            mount(p->territory, k ? srv : um1, pt, MAFTER) == 0) {
+            r[k].fd     = sys_open_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT, "umpt", 4, 0);
+            r[k].held   = handle_held_pages(p);
+            r[k].copied = handle_table_copy_into(kid, p);
+            r[k].child  = handle_held_pages(kid);
+            r[k].again  = handle_held_recount(kid);
+        }
+        if (srv) spoor_clunk(srv);
+        if (um1) spoor_clunk(um1);
+        if (pt)  spoor_clunk(pt);
+        if (kid) ocp_teardown(kid);
+        if (p)   ocp_teardown(p);
+    }
+    TEST_ASSERT(r[0].fd >= 0 && r[1].fd >= 0, "both unions open");
+    TEST_ASSERT(r[0].held > 0 && r[1].held == r[0].held, "and are paid for");
+    TEST_ASSERT(r[0].copied == 0 && r[0].child == 0 && r[0].again == 0, "/srv first: a hole, for nothing");
+    TEST_ASSERT(r[1].copied == 1 && r[1].child == r[1].held && r[1].again == r[1].held,
+                "control: the other way round the child has it, and pays");
 }
 
 // A create by the handle of a dissolved union binds a fid for the handle's member[0]:

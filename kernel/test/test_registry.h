@@ -1685,6 +1685,8 @@ void test_stalk_union_walk_failure(void);
 void test_stalk_union_shortage_is_no_hole(void);
 void test_stalk_a_walks_memory_is_counted(void);
 void test_stalk_an_open_union_is_counted(void);
+void test_stalk_a_fork_with_an_open_srv_union(void);
+void test_vivsock_a_directory_is_no_connection(void);
 void test_stalk_no_memory_is_no_miss(void);
 void test_stalk_guest_poll_at_the_share(void);
 void test_stalk_union_dissolved_at_the_share(void);

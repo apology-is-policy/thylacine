@@ -488,7 +488,7 @@ holds an object while it has a handle to it or an unclaimed offer of it.**
 | Mapping | Counts the whole object against the existing shared-in limit, for each mapping: 128 MiB, or the process's page budget if that is smaller. Without the budget, a helper given 16 MiB could map, close and make again until it had 128. The count is separate from the one for handles, because that limit also covers display surfaces: held handles must not be able to stop a program from showing its windows |
 | Closing an end | Withdraws what the process offered on it (6.1), so nobody pays for an offer they can no longer take back |
 | Exit | Everything the process holds or has offered is released |
-| What keeps an object without a handle | Nothing. Its memory goes with its last handle or offer, not with its last reference, so a mount or a ring that still refers to the file holds no memory that nobody is counted for. A call in flight keeps what it reads until it ends: one object for each thread |
+| What keeps an object without a handle | Nothing. Its memory goes with its last handle or offer, not with its last reference, so a mount or a ring that still refers to the file holds no memory that nobody is counted for. A listing of a union directory in flight keeps the members until it ends, and its call is counted for them |
 
 So every byte is counted against at least one living process at every moment: a holder,
 an offerer, or one that has it mapped. There is no payer who can die and leave memory
@@ -500,8 +500,8 @@ it has mapped, the memory of its own address space, and what its system calls ho
 sleep. The last is the kernel's side of a transfer longer than 4 KiB, once the 512 KiB that every
 process has for that are in use, the arrays of a poll of more than 64 files, the arguments and the
 program header of a spawn or an exec, the records of an offer or a claim of more than 8 files, and
-what a path walk keeps for a symlink, for a union of more than 16 members, or of a union that it is
-opening. It is counted by
+what a path walk keeps for a symlink or for a union of more than 16 members, and what the members of a
+union cost while it is opened or listed. It is counted by
 itself because a process that has used up its memory must still be able to read, write and close.
 Past it a call is refused as it is with the memory pool full: a message is not sent or received
 (`ENOMEM`, and the queue is as it was), a file is read or written in smaller pieces.

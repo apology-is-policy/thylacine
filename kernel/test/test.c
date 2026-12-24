@@ -4867,6 +4867,8 @@ struct test_case g_tests[] = {
     { "stalk.union_shortage_is_no_hole", test_stalk_union_shortage_is_no_hole, false, NULL },
     { "stalk.a_walks_memory_is_counted", test_stalk_a_walks_memory_is_counted, false, NULL },
     { "stalk.an_open_union_is_counted", test_stalk_an_open_union_is_counted, false, NULL },
+    { "stalk.a_fork_with_an_open_srv_union", test_stalk_a_fork_with_an_open_srv_union, false, NULL },
+    { "vivsock.a_directory_is_no_connection", test_vivsock_a_directory_is_no_connection, false, NULL },
     { "stalk.no_memory_is_no_miss",    test_stalk_no_memory_is_no_miss,    false, NULL },
     { "stalk.guest_poll_at_the_share", test_stalk_guest_poll_at_the_share, false, NULL },
     { "stalk.union_dissolved_at_the_share", test_stalk_union_dissolved_at_the_share, false, NULL },

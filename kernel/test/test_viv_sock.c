@@ -62,6 +62,7 @@ static struct {
     u32  data_fail;       // != 0: the NEXT data Tlopen answers Rlerror(this)
     u32  verb_fail;       // != 0: the NEXT ctl Twrite answers Rlerror(this)
     u32  accept_n;        // the conversation a listen open hands back
+    bool data_is_dir;     // the server calls a data file a directory
     const char *status;   // a status file's content; NULL: there is no status file
     u32  status_reads;
     char verb[48];
@@ -183,7 +184,8 @@ static const u8 g_ns_other[4] = { 10, 0, 0, 9 };
 
 static void ns_qid(u8 *b, u8 kind, u64 qpath) {
     // netd answers for the readiness of its data, and reads the marks in an offset.
-    b[0] = (kind == NS_DIR) ? P9_QTDIR : (kind == NS_DATA) ? P9_QTPOLL : P9_QTFILE;
+    b[0] = (kind == NS_DIR || (kind == NS_DATA && g_ns.data_is_dir)) ? P9_QTDIR
+         : (kind == NS_DATA) ? P9_QTPOLL : P9_QTFILE;
     ns_put64(b + 5, qpath);
 }
 
@@ -580,6 +582,25 @@ void test_vivsock_accept_wait_is_over(void) {
     TEST_ASSERT(arow && ea.state == VIV_SOCK_CONNECTED && ea.n == 8,
                 "the new fd is a CONNECTED row on the accepted conversation");
     TEST_EXPECT_EQ(akind, (u8)NS_DATA, "and names that conversation's data file");
+}
+
+// What /net is, the caller's namespace says. A directory where a conversation's data should
+// be is refused: a socket is a file, and the open of a union of directories is memory that an
+// install which cannot fail has no way to refuse.
+void test_vivsock_a_directory_is_no_connection(void) {
+    struct Proc *p = ns_proc();
+    TEST_ASSERT(p != NULL, "fixture: a /net stub over dev9p");
+    s64 lfd = ns_socket(p, VIV_NET_TCP, 7, VIV_SOCK_LISTENING);
+    g_ns.data_is_dir = true;
+    s64 afd = (lfd >= 0) ? viv_accept_for_test(p, (u64)lfd) : -1;
+    g_ns.data_is_dir = false;
+    u32 dopens = g_ns.data_opens;
+    s64 again = (lfd >= 0) ? viv_accept_for_test(p, (u64)lfd) : -1;
+    ns_free(p);
+    TEST_ASSERT(lfd >= 0, "the listening socket's ctl opened");
+    TEST_EXPECT_EQ(dopens, 1u, "the data was opened");
+    TEST_EXPECT_EQ(afd, -(s64)T_E_IO, "and refused, for it is a directory");
+    TEST_ASSERT(again >= 0, "control: a file is taken");
 }
 
 // ---------------------------------------------------------------------------
