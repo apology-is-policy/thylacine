@@ -231,7 +231,7 @@ impl<'a> Text<'a> {
         match self {
             Text::Cells(c) => c.len(),
             Text::Table(cells, starts) => {
-                cells.iter().zip(starts.iter()).map(|(c, s)| s + c.len()).max().unwrap_or(0)
+                cells.last().zip(starts.last()).map_or(0, |(c, s)| s + c.len())
             }
             Text::None => 0,
         }
@@ -242,10 +242,10 @@ impl<'a> Text<'a> {
         match self {
             Text::Cells(c) => c.get(col).map(|c| (c.ch, Some(c.style))),
             Text::Table(cells, starts) => {
-                let hit = cells
-                    .iter()
-                    .zip(starts.iter())
-                    .find_map(|(c, &s)| c.get(col.checked_sub(s)?));
+                // The last cell that starts at or before it: they stand in
+                // order, apart.
+                let n = starts.partition_point(|&s| s <= col);
+                let hit = n.checked_sub(1).and_then(|n| cells.get(n)?.get(col - starts[n]));
                 match hit {
                     Some(c) => Some((c.ch, Some(c.style))),
                     None => (col < self.len()).then_some((' ', None)),
@@ -289,27 +289,20 @@ impl View<'_> {
         style.and_then(|s| b.styles.get(s as usize)).map_or(0, |s| s.obj)
     }
 
-    /// The first columns of the object runs on a row.
-    fn runs(&self, row: usize) -> Vec<usize> {
-        let Some((part, item, sub)) = self.i.place(self.t, row) else {
-            return Vec::new();
+    /// The first columns of the object runs on a row, those from `from` up
+    /// to `to`. Read as they are asked for: a count of steps over them reads
+    /// the row once, not once for each.
+    fn runs(&self, row: usize, from: usize, to: usize) -> impl DoubleEndedIterator<Item = usize> + '_ {
+        let place = self.i.place(self.t, row);
+        let block = place.and_then(|(part, item, sub)| Some((self.i.block(self.t, part)?, item, sub)));
+        let n = match block {
+            Some((b, item, sub)) if !b.objs.is_empty() => Text::of(b, item, sub).len(),
+            _ => 0,
         };
-        match self.i.block(self.t, part) {
-            Some(b) if !b.objs.is_empty() => {
-                let n = Text::of(b, item, sub).len();
-                let mut last = 0;
-                let mut out = Vec::new();
-                for c in 0..n {
-                    let o = self.obj((row, c));
-                    if o != 0 && o != last {
-                        out.push(c);
-                    }
-                    last = o;
-                }
-                out
-            }
-            _ => Vec::new(),
-        }
+        (from.min(n)..to.min(n)).filter(move |&c| {
+            let o = self.obj((row, c));
+            o != 0 && (c == 0 || self.obj((row, c - 1)) != o)
+        })
     }
 }
 
@@ -741,6 +734,11 @@ impl Inspection {
         let Some(mut f) = self.find.take() else {
             return false;
         };
+        // One that is gone is not come round to again: the round is told by
+        // the next one from here.
+        if f.first.is_some_and(|p| p.0 < self.gone(t)) {
+            (f.first, f.passed) = (None, 0);
+        }
         loop {
             let v = View { i: self, t };
             match f.scan.run(&v, &mut left) {
@@ -817,11 +815,11 @@ impl Inspection {
                 (last, p.1.min(v.len(last)))
             }
             Motion::NextObject => (p.0..self.rows.len())
-                .find_map(|r| v.runs(r).into_iter().map(|c| (r, c)).find(|&q| q > p))
+                .find_map(|r| Some((r, v.runs(r, if r == p.0 { p.1 + 1 } else { 0 }, usize::MAX).next()?)))
                 .unwrap_or(p),
             Motion::PrevObject => (self.gone(t)..=p.0)
                 .rev()
-                .find_map(|r| v.runs(r).into_iter().rev().map(|c| (r, c)).find(|&q| q < p))
+                .find_map(|r| Some((r, v.runs(r, 0, if r == p.0 { p.1 } else { usize::MAX }).next_back()?)))
                 .unwrap_or(p),
         }
     }
@@ -990,7 +988,7 @@ impl Inspection {
         let row = self.caret.0;
         let mut a = self.caret.1;
         if v.obj((row, a)) == 0 {
-            a = *v.runs(row).first()?;
+            a = v.runs(row, 0, usize::MAX).next()?;
         }
         let o = v.obj((row, a));
         while a > 0 && v.obj((row, a - 1)) == o {
@@ -1471,6 +1469,15 @@ mod tests {
         i.go(&t, Motion::LineStart, 1);
         i.go_row(&t, 3);
         assert_eq!(i.object(&t), None);
+        // From a line's end, whatever stands left of there on the next.
+        i.stand(&t, (0, 9));
+        assert_eq!(i.caret(), (0, 4), "premise");
+        i.go(&t, Motion::NextObject, 1);
+        assert_eq!(i.caret(), (1, 0));
+        i.go(&t, Motion::NextObject, 99);
+        assert_eq!(i.caret(), (1, 8));
+        i.go(&t, Motion::PrevObject, 99);
+        assert_eq!(i.caret(), (1, 0));
     }
 
     #[test]
@@ -1940,6 +1947,39 @@ mod tests {
                 i.search_by(&t, 4);
             }
             assert_eq!((i.caret(), i.take_note()), ((9, 0), Some(Note::Expired)), "the loss outlasts {text}");
+        }
+    }
+
+    #[test]
+    fn a_count_goes_round_what_is_left_when_its_first_match_goes() {
+        for count in 99_990..99_996 {
+            let pal = libhalcyon::theme::daylight_palette();
+            let mut t = Transcript::with_caps(pal, 8, 1 << 20, 10_000);
+            for _ in 0..8 {
+                t.feed(&zone("output", |b| b.extend_from_slice(b"ax\n")));
+            }
+            let mut i = inspect(&t);
+            i.stand(&t, (0, 1));
+            i.query = String::from("x");
+            let all = matches(&i, &t, "x");
+            type_in(&mut i, &t, &format!("{count}n"), 1, 0);
+            while i.find.as_ref().unwrap().first.is_none() {
+                i.search_by(&t, 1);
+            }
+            let left = i.find.as_ref().unwrap().left;
+            assert_eq!((i.find.as_ref().unwrap().first, left), (Some(all[1]), count - 1), "premise");
+            for _ in 0..3 {
+                t.feed(&zone("output", |b| b.extend_from_slice(b"later\n")));
+            }
+            assert!(i.place(&t, 1).is_none() && i.place(&t, 3).is_some(), "premise: some went, some are left");
+            let mut slices = 0;
+            while i.searching() {
+                i.search_by(&t, 100);
+                slices += 1;
+                assert!(slices < 9, "round no more than it has to");
+            }
+            let kept: Vec<Pos> = all.iter().copied().filter(|p| i.place(&t, p.0).is_some()).collect();
+            assert_eq!(i.caret(), kept[(left - 1) % kept.len()], "{count}n");
         }
     }
 

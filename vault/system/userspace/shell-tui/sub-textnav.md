@@ -57,6 +57,11 @@ Each motion is a walk: step one character at a time, forward or back, while the
 class under it passes a test. `e` and `b` are the same walk in two directions,
 past blanks and then to the far edge of the run found there.
 
+A walk reads each character a fixed number of times, whatever the text: the class of an
+accent is the one before it, which the walk already has (`class_beside`). Asked for on
+its own it is read back to its base, and a program can print a line, or a table row of a
+million characters, that is one letter and its accents (S29-429).
+
 ## Data structures
 
 `Pos` and the private `Class` (word, punctuation, blank). The end of the text

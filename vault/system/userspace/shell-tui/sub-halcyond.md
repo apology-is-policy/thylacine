@@ -1147,7 +1147,9 @@ with no timeout while `searching`. `Scan` is Knuth-Morris-Pratt over `textnav::L
 backwards over the reversed pattern, because its whole state between two characters
 is one number. An accepted search's keys behind it begin where it ends, so a host takes
 no event of that surface while `keeps_keys_waiting`: typing ahead does what typing
-after does. A row dropped while a scan runs reads as empty. `Home` is what Escape and
+after does. A counted search goes round the text twice at most: come round to its first match,
+only the remainder is left to go, and when the budget drops that match the next one
+found takes its place. A row dropped while a scan runs reads as empty. `Home` is what Escape and
 no match go back to, the scroll position included (`show`, `shown`). A match further
 into a character's own accents than the caret can stand is not gone to, or `n` would
 find it for ever. The last text outlives the inspection (`Tile.query`; a local of the
@@ -1156,7 +1158,10 @@ what there is to say of it.
 
 **A row is one logical line.** A `pre` is one row per line; `Item::flat_rows` is the one rule the list and the drop count share.
 A table row reads as it stood on the terminal, its cells at their source columns.
-An image is one position with no text. Word motion is [[sub-textnav]]'s.
+An image is one position with no text. Word motion is [[sub-textnav]]'s. A program
+decides how long a row is and what is in it, so nothing a key or a click does may cost
+more than a pass over the text it moves by: object runs are read from the caret on, not
+listed for the row at each step of a count.
 
 **The mouse goes through `mouse.rs`, one machine for both hosts.** `Mouse` keeps the
 pointer's place, the last press and the one that is held; `Tile::{pointer, press, drag,

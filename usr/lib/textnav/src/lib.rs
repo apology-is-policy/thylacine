@@ -59,6 +59,18 @@ fn class<L: Lines + ?Sized>(l: &L, p: Pos) -> Class {
     }
 }
 
+/// The class at `q`, one position on from `p` or back from it, where `k` is
+/// `p`'s. A group is of one class, so none is read from its start again for
+/// each character in it: text can be one group for as long as a line may be.
+fn class_beside<L: Lines + ?Sized>(l: &L, p: Pos, k: Class, q: Pos) -> Class {
+    let later = p.max(q);
+    if p.0 == q.0 && l.at(later.0, later.1).is_some_and(joins) {
+        k
+    } else {
+        class(l, q)
+    }
+}
+
 /// Whether `cur` goes on with the run `start` began.
 fn in_run(cur: Class, start: Class, long: bool) -> bool {
     cur != Class::Space && (long || cur == start)
@@ -91,8 +103,8 @@ pub fn prev_pos<L: Lines + ?Sized>(l: &L, (r, c): Pos) -> Option<Pos> {
 /// `w`, or `W` when `long`: the start of the next word, or the end of the text.
 pub fn word_forward<L: Lines + ?Sized>(l: &L, from: Pos, long: bool) -> Pos {
     let start = class(l, from);
-    let p = walk(l, from, next_pos, |k| in_run(k, start, long));
-    walk(l, p, next_pos, |k| k == Class::Space)
+    let at = walk(l, (from, start), next_pos, |k| in_run(k, start, long));
+    walk(l, at, next_pos, |k| k == Class::Space).0
 }
 
 /// `e`: the last character of the next word; the end of the text when there is
@@ -121,37 +133,36 @@ pub fn word_span<L: Lines + ?Sized>(l: &L, (r, c): Pos) -> Option<(Pos, Pos)> {
     let c = c.min(last);
     let here = class(l, (r, c));
     let (mut lo, mut hi) = (c, c);
-    while lo > 0 && class(l, (r, lo - 1)) == here {
+    while lo > 0 && class_beside(l, (r, lo), here, (r, lo - 1)) == here {
         lo -= 1;
     }
-    while hi < last && class(l, (r, hi + 1)) == here {
+    while hi < last && class_beside(l, (r, hi), here, (r, hi + 1)) == here {
         hi += 1;
     }
     Some(((r, lo), (r, hi)))
 }
 
-/// From `p`, one `step` at a time while the class under it passes `go`.
+/// From `p`, of class `k`, one `step` at a time while the class passes `go`.
 fn walk<L: Lines + ?Sized>(
     l: &L,
-    mut p: Pos,
+    (mut p, mut k): (Pos, Class),
     step: fn(&L, Pos) -> Option<Pos>,
     go: impl Fn(Class) -> bool,
-) -> Pos {
-    while go(class(l, p)) {
+) -> (Pos, Class) {
+    while go(k) {
         match step(l, p) {
-            Some(n) => p = n,
+            Some(n) => (p, k) = (n, class_beside(l, p, k, n)),
             None => break,
         }
     }
-    p
+    (p, k)
 }
 
 /// Past any blanks, then to the far end of the run found there.
 fn run_edge<L: Lines + ?Sized>(l: &L, p: Pos, step: fn(&L, Pos) -> Option<Pos>) -> Pos {
-    let mut p = walk(l, p, step, |k| k == Class::Space);
-    let run = class(l, p);
+    let (mut p, run) = walk(l, (p, class(l, p)), step, |k| k == Class::Space);
     while let Some(n) = step(l, p) {
-        if !in_run(class(l, n), run, false) {
+        if !in_run(class_beside(l, p, run, n), run, false) {
             break;
         }
         p = n;
@@ -201,24 +212,31 @@ mod tests {
         }
     }
 
-    /// Every text of up to six characters over one of each class and a line
-    /// break, from every position, against the rules said another way: over
-    /// one flat string, a word starts where a non-blank follows another class
-    /// and ends where one is followed by another class.
+    /// Every text of up to six characters over one of each class, an accent
+    /// and a line break, from every position, against the rules said another
+    /// way: over one flat string, a word starts where a non-blank follows
+    /// another class and ends where one is followed by another class. An
+    /// accent is of the class before it on its line.
     #[test]
     fn every_short_text_agrees_with_the_definition() {
-        let kind = |c: char| match c {
-            'a' => 1,
-            '.' => 2,
-            _ => 0,
-        };
         let mut texts = 0;
         let mut spans = 0;
         for n in 0..=6u32 {
-            for code in 0..4usize.pow(n) {
-                let s: String = (0..n).map(|i| ['a', '.', ' ', '\n'][code / 4usize.pow(i) % 4]).collect();
+            for code in 0..5usize.pow(n) {
+                let s: String = (0..n).map(|i| ['a', '.', ' ', '\n', '\u{301}'][code / 5usize.pow(i) % 5]).collect();
                 let t = Text::new(&s);
-                let k: Vec<i32> = s.chars().map(kind).collect();
+                let mut k: Vec<i32> = Vec::new();
+                let mut starts_line = true;
+                for c in s.chars() {
+                    k.push(match c {
+                        'a' => 1,
+                        '.' => 2,
+                        '\u{301}' if starts_line => 2,
+                        '\u{301}' => k[k.len() - 1],
+                        _ => 0,
+                    });
+                    starts_line = c == '\n';
+                }
                 let n = k.len();
                 let starts = |q: usize, long: bool| {
                     k[q] != 0 && (q == 0 || if long { k[q - 1] == 0 } else { k[q - 1] != k[q] })
@@ -238,12 +256,13 @@ mod tests {
                     if let Some((lo, hi)) = span {
                         spans += 1;
                         let c = p.1.min(line.len() - 1);
+                        let kind = |c: usize| k[t.flat((p.0, c))];
                         assert_eq!((lo.0, hi.0), (p.0, p.0));
                         assert!(lo.1 <= c && c <= hi.1, "span {s:?} {i}");
-                        let run = kind(line[c]);
-                        assert!(line[lo.1..=hi.1].iter().all(|&x| kind(x) == run), "span {s:?} {i}");
-                        assert!(lo.1 == 0 || kind(line[lo.1 - 1]) != run, "span {s:?} {i}");
-                        assert!(hi.1 + 1 == line.len() || kind(line[hi.1 + 1]) != run, "span {s:?} {i}");
+                        let run = kind(c);
+                        assert!((lo.1..=hi.1).all(|x| kind(x) == run), "span {s:?} {i}");
+                        assert!(lo.1 == 0 || kind(lo.1 - 1) != run, "span {s:?} {i}");
+                        assert!(hi.1 + 1 == line.len() || kind(hi.1 + 1) != run, "span {s:?} {i}");
                     }
                     assert_eq!(next_pos(&t, p).map(|q| t.flat(q)), (i < n).then_some(i + 1));
                     assert_eq!(prev_pos(&t, p).map(|q| t.flat(q)), i.checked_sub(1));
@@ -251,8 +270,43 @@ mod tests {
                 texts += 1;
             }
         }
-        assert_eq!(texts, 5461);
+        assert_eq!(texts, 19531);
         assert!(spans > 0);
+    }
+
+    /// What a word costs is read once or a few times, whatever it is made of:
+    /// one letter may carry as many accents as a line holds.
+    #[test]
+    fn no_text_is_read_over_and_over() {
+        struct Counted(Text, core::cell::Cell<usize>);
+        impl Lines for Counted {
+            fn rows(&self) -> usize {
+                self.0.rows()
+            }
+            fn len(&self, row: usize) -> usize {
+                self.0.len(row)
+            }
+            fn at(&self, row: usize, col: usize) -> Option<char> {
+                self.1.set(self.1.get() + 1);
+                self.0.at(row, col)
+            }
+        }
+        const N: usize = 1000;
+        for run in ["\u{301}", "a", ".", " ", " \u{301}"] {
+            let t = Counted(Text::new(&std::format!("b{} c", run.repeat(N))), Default::default());
+            let end = t.len(0);
+            for (what, walked) in [
+                ("w", word_forward(&t, (0, 0), false)),
+                ("W", word_forward(&t, (0, 0), true)),
+                ("e", word_end(&t, (0, 0))),
+                ("b", word_back(&t, (0, end - 2))),
+                ("the word at its end", word_span(&t, (0, end - 3)).unwrap().0),
+                ("the word at its start", word_span(&t, (0, 1)).unwrap().1),
+            ] {
+                let reads = t.1.take();
+                assert!(reads < 40 * N, "{what} over {run:?} led to {walked:?} by {reads} reads");
+            }
+        }
     }
 
     #[test]

@@ -97,9 +97,19 @@ pub fn col_x(l: &LaidLine, col: usize, blank: i32) -> (i32, i32) {
 /// the line's last character where the row goes on below.
 pub fn col_at(laid: &LaidBlock, i: usize, x: i32) -> usize {
     let l = &laid.lines[i];
-    let (lo, hi) = columns(l);
-    if let Some(c) = (lo..hi).find(|&c| x < col_x(l, c, 0).1) {
-        return c;
+    let (mut lo, hi) = columns(l);
+    // Their right edges stand in order.
+    let mut to = hi;
+    while lo < to {
+        let mid = lo + (to - lo) / 2;
+        if x < col_x(l, mid, 0).1 {
+            to = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    if lo < hi {
+        return lo;
     }
     if ends_row(laid, i) {
         hi
@@ -116,7 +126,9 @@ pub fn line_box(laid: &LaidBlock, i: usize, sheet: &Sheet) -> (i32, i32) {
         return (l.y, l.h);
     }
     let pitch = ((sheet.body_px * sheet.lh_body) as i32).max(1);
-    let gap = laid.lines[i + 1..].iter().map(|n| n.y - l.y).find(|&d| d > 0);
+    // Lines are laid downward, and any number may share this one's y.
+    let below = &laid.lines[i + 1..];
+    let gap = below.get(below.partition_point(|n| n.y <= l.y)).map(|n| n.y - l.y);
     (l.y, gap.unwrap_or(pitch).min(pitch))
 }
 
@@ -408,6 +420,29 @@ mod tests {
                 assert_eq!((s[0].x, s[0].w), (l.segs.last().unwrap().x_end, blank_w(l, sheet, gs)));
             }
         });
+    }
+
+    #[test]
+    fn a_mark_shows_on_each_of_several_empty_lines() {
+        let mut t = Transcript::new(libhalcyon::theme::daylight_palette());
+        let mut b = Vec::new();
+        wire::open(&mut b, BOp::Zone, &[("k", "output")]);
+        wire::open(&mut b, BOp::Obj, &[("type", "path"), ("ref", "/lib/ndb")]);
+        b.extend_from_slice(b"prose");
+        wire::close(&mut b, BOp::Obj);
+        b.extend_from_slice(b"\n\n\n\nmore\n");
+        wire::close(&mut b, BOp::Zone);
+        t.feed(&b);
+        let mut gs = GlyphSource::new_vendored(512);
+        let sheet = &sheets()[1];
+        let laid = layout_block(&t.frozen_blocks()[0], 400, sheet, &mut gs);
+        let flat: Vec<usize> = (0..laid.lines.len()).filter(|&i| laid.lines[i].h == 0).collect();
+        assert_eq!(flat, [1, 2, 3], "premise: paragraph breaks have no height");
+        let more = laid.lines[4].y;
+        for i in flat {
+            let (y, h) = line_box(&laid, i, sheet);
+            assert!(h > 2 && y + h <= more, "line {i}: {y} {h}, the next text at {more}");
+        }
     }
 
     #[test]
