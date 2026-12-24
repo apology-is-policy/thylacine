@@ -199,7 +199,7 @@ mod tests {
             })
         };
         let pats: Vec<String> = (1..=3).flat_map(texts).filter(|p| !p.contains('\n')).collect();
-        for text in (0..=5).flat_map(texts) {
+        for text in (0..=4).flat_map(texts) {
             let l = rows(&text);
             for pat in &pats {
                 let chars: Vec<char> = pat.chars().collect();

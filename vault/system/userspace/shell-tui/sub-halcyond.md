@@ -28,6 +28,7 @@ code:
   - usr/halcyond/src/inspect.rs
   - usr/halcyond/src/extent.rs
   - usr/halcyond/src/find.rs
+  - usr/halcyond/src/mouse.rs
   - usr/halcyond/src/chrome.rs
   - usr/halcyond/src/chromeset.rs
   - usr/halcyond/src/menu.rs
@@ -1135,6 +1136,25 @@ what there is to say of it.
 A table row reads as it stood on the terminal, its cells at their source columns.
 An image is one position with no text. Word motion is [[sub-textnav]]'s.
 
+**The mouse goes through `mouse.rs`, one machine for both hosts.** `Mouse` keeps the
+pointer's place, the last press and the one that is held; `Tile::{pointer, press, drag,
+release}` hand it the tile, the console's loop its own transcript. A press in INS keeps
+an `Inspection` made on the spot and the frame that was on the screen, unseen. A drag
+then begins in that view and in its frame, so output that scrolled in between moves
+nothing under the pointer; anything else drops it. The object under the press is
+settled at the press as well, and opens its menu at the release. Motion is only noted
+where it arrives, and taken once a pass (`drag`), because each place costs a layout of
+the block it is in. `Inspection::pos_at` is the way from a point to a row and column:
+the nearest block of the last frame that shows a line, its nearest line, the column by
+`extent::col_at`. `Inspection::select` takes both ends whole by `Unit` and leaves the
+caret at the end that moves; `click` and `select` give up a search text without going
+back to where it was typed (`hush`), so what was pressed on stays under the pointer. At
+the surface's first or last row of pixels a drag is `due` every 40 ms and goes on by
+displayed lines (`go_on`); the hosts fold `due` into their wait, and there is none
+once the text ends, so a held button at rest wakes nobody. A drag's view is charged to
+the budget when it is shown, not at the press: a click must not cost history. A key
+that enters or leaves NOR, a resize and a theme change let go of the press.
+
 **`extent.rs` reads the pen positions the layout recorded** and adds no second
 measurement. It goes from a row and column to the laid line and pixels, and back
 from an x to a column. The columns between two table cells share the gap between
@@ -1469,10 +1489,12 @@ therefore fails on the host, naming the gate (a halved alpha reads
 (8, 10, 11), sabotaged), instead of surfacing as a red guest run with no
 stated cause.
 
-**The click witness (2026-09-16).** A left press on the console transcript
-says `halcyond: click at X,Y -> <ty ref>|no run`, and a press on a session
+**The click witness (2026-09-16).** A left click on the console transcript
+says `halcyond: click at X,Y -> <ty ref>|no run`, and one on a session
 tile says `halcyond: tile N click -> menu|no run`. Both are test-mode only and
-said AFTER the hit test. They replace the compositor's top-of-path press say,
+said when the button comes up, after the hit test the press made. What was a drag, or a
+second press, says `halcyond: session tile leaf=N selected row R column C to row R
+column C` in a session. They replace the compositor's top-of-path press say,
 whose console write was mirrored into this transcript and rendered before the
 press it witnessed arrived. That moved the rows under the aim, and
 `ls-halcyon`'s click leg missed on every run from `bd06c0ef` until the fix (see

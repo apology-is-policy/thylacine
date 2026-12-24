@@ -27,7 +27,8 @@ use halcyond::input::{
 };
 #[cfg(feature = "test-mode")]
 use halcyond::inspect::Motion;
-use halcyond::inspect::{follow, Inspection, Part};
+use halcyond::inspect::{follow, Inspection, Part, OPEN_KEY, TAIL_KEY};
+use halcyond::mouse::{Frame, Mouse, Release, Shown};
 use halcyond::layout::{
     cursor_pos, layout_block, pending_block, render_block, sheet_for, LayoutCache, Sheet,
 };
@@ -36,7 +37,7 @@ use halcyond::menu::{build_menu, obj_under, tile_menu, workspace_menu, Action, M
 use halcyond::rail::{hints_from_chords, reset_plan, RailModel};
 use crate::chromeset::ChromeAction;
 use halcyond::raster::GlyphSource;
-use halcyond::transcript::Transcript;
+use halcyond::transcript::{Block, Transcript};
 use libthyla_rs::time::{monotonic_ns, sleep, Duration};
 use libthyla_rs::{
     t_open, t_poll, t_read, t_write, TPollFd, T_OREAD, T_OWRITE, T_POLLIN, T_WALK_OPEN_FROM_ROOT,
@@ -166,12 +167,38 @@ fn caret_object(
 ) -> Option<Placed> {
     let (part, ((x, y, w, h), ty, refv)) =
         i.object_box(t, sheet, gs, |b, gs| layout_block(b, lay_w, sheet, gs))?;
-    let id = match part {
-        Part::Frozen(_) => i.block(t, part)?.id,
-        _ => u64::MAX,
-    };
+    let id = i.key_of(t, part)?;
     let by = frame.iter().find(|f| f.0 == id)?.1;
     Some(((x, by + y, w, h), ty, refv))
+}
+
+/// An inspection of everything printed so far, the caret where the shell's is.
+fn freeze(t: &Transcript, query: &str) -> Inspection {
+    let tail = pending_block(t.pending_line(), &t.open_block().styles);
+    let mut i = Inspection::new(t, tail, (0, 0, t.pending_col()));
+    i.query = query.into();
+    i
+}
+
+/// The object at a point of the surface, as the last frame laid it.
+fn object_at(
+    t: &Transcript,
+    insp: Option<&Inspection>,
+    frame: &[(u64, i32, i32)],
+    (x, y): (i32, i32),
+    lay_w: i32,
+    sheet: &Sheet,
+    gs: &mut GlyphSource,
+) -> Option<Placed> {
+    let &(id, by, _) = frame.iter().find(|f| y >= f.1 && y < f.1 + f.2)?;
+    let b = match (id, insp) {
+        (OPEN_KEY, Some(i)) => i.block(t, Part::Open)?,
+        (OPEN_KEY, None) => t.open_block(),
+        _ => t.frozen_blocks().iter().find(|b| b.id == id)?,
+    };
+    let laid = layout_block(b, lay_w, sheet, gs);
+    let ((rx, ry, rw, rh), ty, refv) = obj_under(b, &laid, x, y - by)?;
+    Some(((rx, by + ry, rw, rh), ty, refv))
 }
 
 /// H-3c: summon the verb menu for an obj at surface point (ax, ay) -- the
@@ -346,10 +373,8 @@ pub extern "C" fn rs_main() -> i64 {
     // moves the trail with no relayout behind it, so the loop compares.
     let mut trail_painted = alloc::string::String::new();
     // H-3c: the verb table (BEACON.md 7; the system tier, read once) + the
-    // one menu, the last frame's block placement (the hit map for
-    // click-a-path and the keyboard menu's anchor: block id, screen y,
-    // height; u64::MAX = the open block), the open block's last layout, and
-    // the pointer's last surface position (a BTN event carries none).
+    // one menu, the last frame's block placement (the hit map for the mouse
+    // and the keyboard menu's anchor), and the pointer.
     let rules: Vec<Rule> = match chromeset::read_file(T_WALK_OPEN_FROM_ROOT, "/lib/beacon/verbs") {
         Some(text) => parse_verbs(&text, cfg!(feature = "test-mode")),
         None => Vec::new(),
@@ -365,8 +390,8 @@ pub extern "C" fn rs_main() -> i64 {
     // with every relayout.
     let mut rail = railset::RailBar::new(ring.clone());
     let mut hints: Vec<(alloc::string::String, alloc::string::String)> = Vec::new();
-    let mut frame: Vec<(u64, i32, i32)> = Vec::new();
-    let mut ptr: (i32, i32) = (0, 0);
+    let mut frame = Frame::new();
+    let mut mouse = Mouse::default();
 
     let mut gs = GlyphSource::new_vendored(512);
     if gs.face_count() != halcyond::raster::VENDORED_FACES {
@@ -606,6 +631,7 @@ pub extern "C" fn rs_main() -> i64 {
                             w = s.w as usize;
                             h = s.h as usize;
                             cache.clear();
+                            mouse.let_go();
                             report_winsize(consctl, w, h, &gs);
                             dirty = true;
                             relayout = true;
@@ -667,6 +693,7 @@ pub extern "C" fn rs_main() -> i64 {
                     chrome.invalidate();
                     status.invalidate();
                     rail.invalidate();
+                    mouse.let_go();
                     report_winsize(consctl, w, h, &gs);
                     dirty = true;
                     let (cw, ch, _) = gs.mono_cell();
@@ -756,7 +783,7 @@ pub extern "C" fn rs_main() -> i64 {
             // never shortens wrapped content, so the decision is stable).
             let lane = halcyond::indicator::lane(&sheet);
             let mut passes = 0u8;
-            let (widthi, heights, total, open_rel, open_laid, pending_laid, open_h) = loop {
+            let (widthi, heights, total, open_rel, open_laid, pending_laid) = loop {
                 passes += 1;
                 let widthi = w as i32 - if lane_reserved { lane } else { 0 };
                 let mut heights: Vec<(u64, i32, i32)> = Vec::new(); // (id, h, rel_y)
@@ -769,24 +796,23 @@ pub extern "C" fn rs_main() -> i64 {
                 let open_rel = total;
                 let open_laid = layout_block(open_b, widthi, &sheet, &mut gs);
                 let pending_laid = layout_block(tail_b, widthi, &sheet, &mut gs);
-                let open_h = open_laid.height + pending_laid.height;
-                total += open_h + sheet.pad_bottom;
+                total += open_laid.height + pending_laid.height + sheet.pad_bottom;
                 let overflow = total > h as i32;
                 if lane == 0 {
                     // No lane on this sheet: the flag clears so a later
                     // Instrument sheet decides afresh, as the tile's does
                     // (r2 B-F4: a stale reservation laid 8 px narrow forever).
                     lane_reserved = false;
-                    break (widthi, heights, total, open_rel, open_laid, pending_laid, open_h);
+                    break (widthi, heights, total, open_rel, open_laid, pending_laid);
                 }
                 if overflow == lane_reserved {
-                    break (widthi, heights, total, open_rel, open_laid, pending_laid, open_h);
+                    break (widthi, heights, total, open_rel, open_laid, pending_laid);
                 }
                 // BOUNDED, the lane winning a disagreement (r2 B-F1; the
                 // rule and its reasons are at `Tile::render`'s loop).
                 if passes >= 2 {
                     if lane_reserved {
-                        break (widthi, heights, total, open_rel, open_laid, pending_laid, open_h);
+                        break (widthi, heights, total, open_rel, open_laid, pending_laid);
                     }
                     lane_reserved = true;
                     continue;
@@ -846,8 +872,9 @@ pub extern "C" fn rs_main() -> i64 {
                 }
                 y += lh + gap_after(bi, lh);
             }
-            frame.push((u64::MAX, y, open_h));
+            frame.push((OPEN_KEY, y, open_laid.height));
             let py = y + open_laid.height;
+            frame.push((TAIL_KEY, py, pending_laid.height));
             for (part, laid, y) in [(Part::Open, &open_laid, y), (Part::Tail, &pending_laid, py)] {
                 if y + laid.height >= 0 && y <= viewh {
                     render_block(&mut cart, laid, y, &mut gs);
@@ -1171,6 +1198,7 @@ pub extern "C" fn rs_main() -> i64 {
                                 t.set_held(0);
                                 scroll_up = 0;
                             }
+                            mouse.let_go();
                             t.forget(&alloc::collections::BTreeSet::new());
                             // The last frame's geometry places what is gone.
                             frame.clear();
@@ -1213,6 +1241,7 @@ pub extern "C" fn rs_main() -> i64 {
                 if let Some(i) = insp.take() {
                     query = i.query;
                 }
+                mouse.let_go();
                 t.set_held(0);
                 scroll_up = 0;
                 dirty = true;
@@ -1310,6 +1339,7 @@ pub extern "C" fn rs_main() -> i64 {
                         if let Some(i) = insp.as_mut() {
                             i.remap_palette(old_term, sheet.theme.terminal);
                         }
+                        mouse.let_go();
                         cache.clear();
                         frame.clear();
                         chrome.invalidate();
@@ -1455,6 +1485,11 @@ pub extern "C" fn rs_main() -> i64 {
                     let timeout = libhalcyon::motion::fold_timeout(clock, status.notice_timeout_ms());
                     let more = places.as_ref().is_some_and(|p| p.runnable()) || insp.as_ref().is_some_and(|i| i.searching());
                     let timeout = if more { 0 } else { timeout };
+                    let rest = mouse.due().map(|t| {
+                        let now = libthyla_rs::time::monotonic_ns();
+                        t.saturating_sub(now).div_ceil(1_000_000).min(i32::MAX as u64) as i32
+                    });
+                    let timeout = libhalcyon::motion::fold_timeout(timeout, rest);
                     // FRAME is opt-in (TAPESTRY 18.4) and halcyond arms none,
                     // so no tick re-runs the pass: an event this poll's pump
                     // filed for a menu, chrome tile, bar or rail the last pass
@@ -1535,6 +1570,7 @@ pub extern "C" fn rs_main() -> i64 {
                             }
                             if matches!(act, Act::Insert | Act::Paste) {
                                 query = i.query;
+                                mouse.let_go();
                                 t.set_held(0);
                                 scroll_up = 0;
                                 feed_drain(feed, &mut feed_pending, &mut feed_dropped, &mut feed_logged);
@@ -1559,11 +1595,10 @@ pub extern "C" fn rs_main() -> i64 {
                                 &mut drain_eof,
                                 &mut pending_exit,
                             );
-                            let tail = pending_block(t.pending_line(), &t.open_block().styles);
-                            let mut i = Inspection::new(&t, tail, (0, 0, t.pending_col()));
-                            i.query = core::mem::take(&mut query);
+                            let i = freeze(&t, &query);
                             t.set_held(i.cost());
                             insp = Some(i);
+                            mouse.let_go();
                             dirty = true;
                         } else {
                             keybuf.clear();
@@ -1580,52 +1615,55 @@ pub extern "C" fn rs_main() -> i64 {
                         }
                     }
                 }
-                TEV_PTR_MOVE => {
-                    ptr = (
-                        (e.value >> 16) as u16 as i32,
-                        (e.value & 0xffff) as u16 as i32,
-                    );
-                }
-                TEV_PTR_BTN => {
-                    // H-3c click-a-path (HALCYON.md 5/6): a left press on an
-                    // obj run's glyphs -- as the last frame laid them --
-                    // opens its verb menu at the pointer.
-                    if e.code == BTN_LEFT && e.value == 1 {
-                        let hit = frame.iter().find(|f| ptr.1 >= f.1 && ptr.1 < f.1 + f.2);
-                        let found = hit.and_then(|&(id, by, _)| {
-                            let b = match (id, insp.as_ref()) {
-                                (u64::MAX, Some(i)) => i.block(&t, Part::Open)?,
-                                (u64::MAX, None) => t.open_block(),
-                                _ => t.frozen_blocks().iter().find(|b| b.id == id)?,
-                            };
-                            let laid = layout_block(b, lay_w, &sheet, &mut gs);
-                            let ((rx, ry, rw, rh), ty, refv) = obj_under(b, &laid, ptr.0, ptr.1 - by)?;
-                            Some(((rx, by + ry, rw, rh), ty, refv))
-                        });
-                        #[cfg(feature = "test-mode")]
-                        let opened = found.as_ref().map(|(_, ty, refv)| alloc::format!("{} {}", ty, refv));
-                        if let Some((run, ty, refv)) = found {
-                            summon(
-                                troot,
-                                chrome.own_pane(),
-                                &mut menus,
-                                build_menu(&rules, &ty, &refv),
-                                ptr.0,
-                                ptr.1,
-                                run,
-                                &sheet,
-                                &mut gs,
-                            );
-                        }
+                TEV_PTR_MOVE => mouse.moved((
+                    (e.value >> 16) as u16 as i32,
+                    (e.value & 0xffff) as u16 as i32,
+                )),
+                TEV_PTR_BTN if e.code == BTN_LEFT => {
+                    let now = libthyla_rs::time::monotonic_ns();
+                    let at = mouse.at().unwrap_or((0, 0));
+                    let object = match e.value {
+                        1 => object_at(&t, insp.as_ref(), &frame, at, lay_w, &sheet, &mut gs),
+                        _ => None,
+                    };
+                    let was = insp.is_some();
+                    let mut lay = |b: &Block, gs: &mut GlyphSource| layout_block(b, lay_w, &sheet, gs);
+                    let mut s = Shown { t: &t, frame: &mut frame, h: h as i32, sheet: &sheet, lay: &mut lay };
+                    let up = if e.value == 1 {
+                        mouse.press(now, object, &mut insp, || freeze(&t, &query), &mut s, &mut gs);
+                        Release::Nothing
+                    } else {
+                        mouse.release(now, &mut insp, &mut s, &mut gs)
+                    };
+                    if let Some(i) = insp.as_ref().filter(|_| !was) {
+                        t.set_held(i.cost());
+                    }
+                    dirty |= insp.is_some();
+                    if let Release::Click(object) = up {
                         // The receiver's witness: the compositor says
                         // nothing for a press it delivers to content, and
                         // this says after the hit test, so it cannot move
                         // the rows the press addressed.
                         #[cfg(feature = "test-mode")]
+                        let opened = object.as_ref().map(|(_, ty, refv)| alloc::format!("{} {}", ty, refv));
+                        if let Some((run, ty, refv)) = object {
+                            summon(
+                                troot,
+                                chrome.own_pane(),
+                                &mut menus,
+                                build_menu(&rules, &ty, &refv),
+                                at.0,
+                                at.1,
+                                run,
+                                &sheet,
+                                &mut gs,
+                            );
+                        }
+                        #[cfg(feature = "test-mode")]
                         say!(
                             "halcyond: click at {},{} -> {}",
-                            ptr.0,
-                            ptr.1,
+                            at.0,
+                            at.1,
                             opened.as_deref().unwrap_or("no run")
                         );
                     }
@@ -1647,6 +1685,7 @@ pub extern "C" fn rs_main() -> i64 {
                             // by key; drop them wholesale (the reflow
                             // E2E's moment).
                             cache.clear();
+                            mouse.let_go();
                             report_winsize(consctl, w, h, &gs);
                             dirty = true;
                             relayout = true;
@@ -1683,6 +1722,18 @@ pub extern "C" fn rs_main() -> i64 {
                     return 1;
                 }
             };
+        }
+
+        // The mouse's drag, once for all the motion of the pass, and on time
+        // past an edge; not into a search that has yet to say where it ends.
+        if !keys_wait(&insp) {
+            let was = insp.is_some();
+            let mut lay = |b: &Block, gs: &mut GlyphSource| layout_block(b, lay_w, &sheet, gs);
+            let mut s = Shown { t: &t, frame: &mut frame, h: h as i32, sheet: &sheet, lay: &mut lay };
+            dirty |= mouse.drag(libthyla_rs::time::monotonic_ns(), &mut insp, &mut s, &mut gs);
+            if let Some(i) = insp.as_ref().filter(|_| !was) {
+                t.set_held(i.cost());
+            }
         }
 
         // (2) The drain, non-blocking, bounded per pass.

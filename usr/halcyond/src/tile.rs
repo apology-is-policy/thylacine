@@ -28,12 +28,13 @@ use alloc::vec::Vec;
 
 use crate::grid::Grid;
 use crate::input::Act;
-use crate::inspect::{follow, Inspection, Part};
+use crate::inspect::{follow, Inspection, Part, OPEN_KEY, TAIL_KEY};
 use crate::layout::{
     block_gap_between, caret_in_block, layout_block_media, render_block, LaidBlock, LaidLine,
     Sheet,
 };
 use crate::menu::{obj_under, Placed};
+use crate::mouse::{Frame, Mouse, Release, Shown};
 use crate::raster::{GlyphSource, FACE_BODY, FACE_MONO};
 use crate::transcript::{
     Block, BlockKind, SpanMap, SpanTag, Transcript, DEFAULT_MAX_BLOCKS, DEFAULT_MAX_COST,
@@ -59,6 +60,7 @@ pub struct Tile {
     pub insp: Option<Inspection>,
     /// What `n` looks for, from one inspection to the next.
     query: String,
+    mouse: Mouse,
     pub mode: ScreenMode,
     /// OSC 0/2 title (the child's own; "" until it sets one).
     pub title: String,
@@ -115,7 +117,7 @@ pub struct Tile {
     /// the open block; screen y; height) for EVERY block, in transcript
     /// order -- the hit map for a click on an obj run and the anchor for the
     /// keyboard menu (the console's `frame`).
-    pub frame: Vec<(u64, i32, i32)>,
+    pub frame: Frame,
     /// H-4d: serial -> span state, noted after every Beacon frame fed; the
     /// grid's cells and the scrolled-off rows resolve their spans through it.
     pub spans: SpanMap,
@@ -161,6 +163,7 @@ impl Tile {
         if let Some(i) = self.insp.as_mut() {
             i.remap_palette(old, new);
         }
+        self.mouse.let_go();
     }
 
     pub fn new(cols: usize, rows: usize, pal: Palette) -> Tile {
@@ -187,6 +190,7 @@ impl Tile {
             media: crate::inlinecache::InlineCache::new(max_cost / 2),
             insp: None,
             query: String::new(),
+            mouse: Mouse::default(),
             mode: ScreenMode::Normal,
             title: String::new(),
             fate: crate::chrome::Fate::Live,
@@ -329,8 +333,8 @@ impl Tile {
     fn shown(&self, key: u64) -> Option<&Block> {
         match (key, self.insp.as_ref()) {
             (GRID_KEY, i) => i?.block(&self.scrollback, Part::Tail),
-            (u64::MAX, Some(i)) => i.block(&self.scrollback, Part::Open),
-            (u64::MAX, None) => Some(self.scrollback.open_block()),
+            (OPEN_KEY, Some(i)) => i.block(&self.scrollback, Part::Open),
+            (OPEN_KEY, None) => Some(self.scrollback.open_block()),
             _ => self.scrollback.frozen_blocks().iter().find(|b| b.id == key),
         }
     }
@@ -361,19 +365,14 @@ impl Tile {
         let i = self.insp.as_ref()?;
         let (part, ((rx, ry, rw, rh), ty, refv)) =
             i.object_box(&self.scrollback, sheet, gs, |b, gs| self.lay(b, sheet, gs))?;
-        let key = match part {
-            Part::Frozen(_) => i.block(&self.scrollback, part)?.id,
-            Part::Open => u64::MAX,
-            Part::Tail => GRID_KEY,
-        };
+        let key = i.key_of(&self.scrollback, part)?;
         let by = self.frame.iter().find(|f| f.0 == key)?.1;
         Some(((rx, by + ry, rw, rh), ty, refv))
     }
 
-    /// Freeze the view and put a caret in it, where the program's is
-    /// (docs/HALCYON-INTERACTION-TRANSCRIPT.md). Output goes on into the
-    /// transcript, whose budget the copies are charged to.
-    pub fn inspect(&mut self) {
+    /// The view as it is, with a caret in it where the program's is
+    /// (docs/HALCYON-INTERACTION-TRANSCRIPT.md).
+    fn freeze(&self) -> Inspection {
         let (tail, prov) = self.live_tail();
         let (row, col, _) = self.grid.cursor();
         let at = match prov.get(row) {
@@ -382,11 +381,19 @@ impl Tile {
             None => (usize::MAX, 0, 0),
         };
         let mut i = Inspection::new(&self.scrollback, tail, at);
-        i.query = core::mem::take(&mut self.query);
+        i.query = self.query.clone();
         i.pinned = self.pinned;
         i.ended = matches!(self.fate, crate::chrome::Fate::Ended(_));
+        i
+    }
+
+    /// Move through a frozen view from here on. Output goes on into the
+    /// transcript, whose budget the copies are charged to.
+    pub fn inspect(&mut self) {
+        let i = self.freeze();
         self.scrollback.set_held(i.cost());
         self.insp = Some(i);
+        self.mouse.let_go();
     }
 
     /// Back to the live screen.
@@ -395,6 +402,63 @@ impl Tile {
             self.query = i.query;
         }
         self.scrollback.set_held(0);
+        self.mouse.let_go();
+    }
+
+    /// The mouse, over what the last frame showed, for as long as `f` takes;
+    /// `h` is the surface's height. A drag may have begun an inspection.
+    fn with_mouse<R>(
+        &mut self,
+        h: i32,
+        sheet: &Sheet,
+        gs: &mut GlyphSource,
+        f: impl FnOnce(&Tile, &mut Mouse, &mut Option<Inspection>, &mut Shown<'_>, &mut GlyphSource) -> R,
+    ) -> R {
+        let mut mouse = core::mem::take(&mut self.mouse);
+        let mut insp = self.insp.take();
+        let mut frame = core::mem::take(&mut self.frame);
+        let was = insp.is_some();
+        let mut lay = |b: &Block, gs: &mut GlyphSource| self.lay(b, sheet, gs);
+        let mut s = Shown { t: &self.scrollback, frame: &mut frame, h, sheet, lay: &mut lay };
+        let r = f(self, &mut mouse, &mut insp, &mut s, gs);
+        if let Some(i) = insp.as_ref().filter(|_| !was) {
+            self.scrollback.set_held(i.cost());
+        }
+        (self.mouse, self.insp, self.frame) = (mouse, insp, frame);
+        r
+    }
+
+    /// The pointer is at a point of the surface.
+    pub fn pointer(&mut self, at: (i32, i32)) {
+        self.mouse.moved(at);
+    }
+
+    pub fn pointer_at(&self) -> Option<(i32, i32)> {
+        self.mouse.at()
+    }
+
+    /// The left button went down there at `now`.
+    pub fn press(&mut self, now: u64, h: i32, sheet: &Sheet, gs: &mut GlyphSource) {
+        let object = self.mouse.at().and_then(|(x, y)| self.obj_at(x, y, sheet, gs));
+        self.with_mouse(h, sheet, gs, |t, m, insp, s, gs| {
+            m.press(now, object, insp, || t.freeze(), s, gs)
+        })
+    }
+
+    /// Take a drag to where the pointer is, or on past the view's edge.
+    /// Whether that shows.
+    pub fn drag(&mut self, now: u64, h: i32, sheet: &Sheet, gs: &mut GlyphSource) -> bool {
+        self.with_mouse(h, sheet, gs, |_, m, insp, s, gs| m.drag(now, insp, s, gs))
+    }
+
+    /// When a drag held at the view's edge goes on.
+    pub fn drag_due(&self) -> Option<u64> {
+        self.mouse.due()
+    }
+
+    /// The left button came up.
+    pub fn release(&mut self, now: u64, h: i32, sheet: &Sheet, gs: &mut GlyphSource) -> Release {
+        self.with_mouse(h, sheet, gs, |_, m, insp, s, gs| m.release(now, insp, s, gs))
     }
 
     /// A key of the inspected transcript: what it asked for. The view's share
@@ -584,6 +648,7 @@ impl Tile {
         // the TUI's to repaint, and so is its last frame while the normal
         // screen's repaint is still on its way.
         self.grid.resize(cols, rows, self.normal_screen_shown());
+        self.mouse.let_go();
     }
 
     /// The grid shows the normal screen: the tile's mode, and the producer's
@@ -953,7 +1018,7 @@ impl Tile {
             }
             y += hgt + gap_after(i, hgt);
         }
-        self.frame.push((u64::MAX, y, open_lb.height));
+        self.frame.push((OPEN_KEY, y, open_lb.height));
         if y + open_lb.height >= 0 && y <= view_end {
             render_block(cart, &open_lb, y, gs);
             if let Some(i) = insp {
@@ -1032,6 +1097,7 @@ impl Tile {
     /// HALCYON-SCALE 6) re-sizes every block at the same width, which the
     /// width key alone cannot see.
     pub fn invalidate_heights(&mut self) {
+        self.mouse.let_go();
         self.heights.clear();
         self.heights_width = 0;
     }
@@ -1080,7 +1146,7 @@ const NEVER_LAID: i32 = 1 << 20;
 
 /// H-4d: the frame key of the live grid, the virtual trailing block, or of
 /// an inspection's copy of it.
-pub const GRID_KEY: u64 = u64::MAX - 1;
+pub const GRID_KEY: u64 = TAIL_KEY;
 
 /// Paint the live grid's cells at screen origin `(x0, y0)` into `cart` (a mono
 /// cell store: per-cell bg rect when it differs from the ground, then the glyph,
@@ -2534,6 +2600,7 @@ mod tests {
             pinned: false,
             insp: None,
             query: String::new(),
+            mouse: Mouse::default(),
             screen_pending: false,
             heights: VecDeque::new(),
             heights_width: 0,
@@ -4107,6 +4174,658 @@ mod tests {
             assert_eq!(refv, "/f/0");
             let mark = (r.0, r.1 + r.3 - sheet.mark_w, r.2, sheet.mark_w);
             assert!(!filled(&cart, sheet.accent).contains(&mark));
+        }
+    }
+
+    /// A tile on a surface, the pointer over it and the time.
+    struct Desk<'a> {
+        t: Tile,
+        p: kaua_term::Producer,
+        v: vt::Vt,
+        gs: GlyphSource,
+        sheet: &'a Sheet,
+        size: (usize, usize),
+        up: i32,
+        now: u64,
+    }
+
+    const MS: u64 = 1_000_000;
+
+    impl<'a> Desk<'a> {
+        fn new(sheet: &'a Sheet, cols: usize, rows: usize, size: (usize, usize), bytes: &[u8]) -> Desk<'a> {
+            let (t, p, v) = seam_tile(cols, rows, bytes);
+            let mut d = Desk { t, p, v, gs: GlyphSource::new_vendored(512), sheet, size, up: 0, now: 1_000 * MS };
+            d.draw();
+            d
+        }
+
+        fn draw(&mut self) -> (u64, Vec<u32>) {
+            let mut c = Cartoon::new();
+            self.t.render(&mut c, self.size.0, self.size.1, &mut self.gs, self.sheet, &mut self.up);
+            said(&c)
+        }
+
+        /// The program prints, and that is shown.
+        fn print(&mut self, bytes: &[u8]) {
+            seam_step(&mut self.t, &mut self.p, &mut self.v, bytes);
+            self.draw();
+        }
+
+        fn keys(&mut self, keys: &str) {
+            press(&mut self.t, keys, self.sheet, &mut self.gs);
+            self.draw();
+        }
+
+        /// The middle of the last `ch` of the text, as the last frame has it.
+        fn spot(&mut self, ch: char) -> (i32, i32) {
+            let (t, sheet, gs) = (&self.t, self.sheet, &mut self.gs);
+            let now;
+            let i = match &t.insp {
+                Some(i) => i,
+                None => {
+                    now = t.freeze();
+                    &now
+                }
+            };
+            let sb = &t.scrollback;
+            let at = (0..i.row_count()).rev().find_map(|r| {
+                let col = i.text(sb, (r, 0), (r, 999)).chars().position(|c| c == ch)?;
+                Some((r, col))
+            });
+            let (row, col) = at.unwrap_or_else(|| panic!("no {ch:?} there"));
+            let (part, item, sub) = i.place(sb, row).unwrap();
+            let laid = t.lay(i.block(sb, part).unwrap(), sheet, gs);
+            let (x, y, w, h) = crate::extent::bounds(&laid, (item, sub), (col, col + 1), sheet, gs).unwrap();
+            let key = i.key_of(sb, part).unwrap();
+            let top = t.frame.iter().find(|f| f.0 == key).unwrap().1;
+            (x + w / 2, top + y + h / 2)
+        }
+
+        /// The pointer moves, and the pass takes a drag there.
+        fn go(&mut self, at: (i32, i32)) -> bool {
+            self.t.pointer(at);
+            self.wait(0)
+        }
+
+        fn wait(&mut self, ms: u64) -> bool {
+            self.now += ms * MS;
+            let went = self.t.drag(self.now, self.size.1 as i32, self.sheet, &mut self.gs);
+            self.draw();
+            went
+        }
+
+        fn down(&mut self) {
+            self.t.press(self.now, self.size.1 as i32, self.sheet, &mut self.gs);
+            self.draw();
+        }
+
+        fn up(&mut self) -> Release {
+            let r = self.t.release(self.now, self.size.1 as i32, self.sheet, &mut self.gs);
+            self.draw();
+            r
+        }
+
+        /// A click there, a second after whatever came before it.
+        fn click(&mut self, at: (i32, i32)) -> Release {
+            self.now += 1_000 * MS;
+            self.t.pointer(at);
+            self.down();
+            self.up()
+        }
+
+        fn drag(&mut self, from: char, to: char) {
+            self.now += 1_000 * MS;
+            let (a, b) = (self.spot(from), self.spot(to));
+            self.t.pointer(a);
+            self.down();
+            self.go(b);
+            assert_eq!(self.up(), Release::Selected);
+        }
+
+        fn picked(&self) -> Option<String> {
+            let i = self.t.insp.as_ref()?;
+            i.selection().map(|(a, b)| i.text(&self.t.scrollback, a, b))
+        }
+
+        fn caret(&self) -> (usize, usize) {
+            self.t.insp.as_ref().unwrap().caret()
+        }
+    }
+
+    #[test]
+    fn a_mouse_selects_what_it_is_dragged_over() {
+        for sheet in sheets().iter() {
+            let mut d = Desk::new(sheet, 20, 6, (400, 300), b"abc def\r\nghi jkl\r\nmno pqr\r\n");
+            let was = d.draw();
+            let (b, k) = (d.spot('b'), d.spot('k'));
+            d.t.pointer(b);
+            d.down();
+            assert!(d.t.insp.is_none() && d.draw() == was, "a press alone does nothing");
+            let slop = sheet.ipx(4);
+            assert!(!d.go((b.0 + slop, b.1 - slop)) && d.t.insp.is_none(), "nor does a pointer that shakes");
+            assert!(d.go(k));
+            assert_eq!(d.picked().unwrap(), "bc def\nghi jk");
+            assert_eq!(d.t.insp.as_ref().unwrap().mode(), crate::modeview::DisplayMode::Visual);
+            assert!(!d.wait(5), "with no motion there is nothing to do");
+            let e = d.spot('e');
+            assert!(d.go(e));
+            assert_eq!(d.picked().unwrap(), "bc de", "the drag goes back");
+            assert_eq!(d.up(), Release::Selected);
+            assert_eq!(d.picked().unwrap(), "bc de", "the button ends the drag, not the selection");
+            assert!(!d.go(k), "and the pointer goes on alone");
+            d.drag('q', 'h');
+            assert_eq!(d.picked().unwrap(), "hi jkl\nmno pq", "from the end to the start");
+            assert_eq!(d.caret(), (1, 1), "the caret is at the end that moves");
+            let n = d.spot('n');
+            d.t.pointer((n.0, n.1));
+            d.now += 1_000 * MS;
+            d.down();
+            d.go((n.0 + slop + 1, n.1));
+            assert_eq!(d.picked().map(|p| p.starts_with('n')), Some(true), "further than that it is a drag");
+            d.t.pointer((390, n.1));
+            assert_eq!(d.up(), Release::Selected);
+            assert_eq!(d.picked().unwrap(), "no pqr", "the button came up past the line's end");
+        }
+    }
+
+    #[test]
+    fn a_drag_begins_in_what_was_shown_at_the_press() {
+        for sheet in sheets().iter() {
+            let mut d = Desk::new(sheet, 20, 4, (400, 300), b"abc\r\ndef\r\nghi\r\n");
+            let (e, h) = (d.spot('e'), d.spot('h'));
+            d.t.pointer(e);
+            d.down();
+            d.print(b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\nseven\r\neight\r\nnine\r\nten\r\n");
+            assert!(d.t.insp.is_none(), "output goes on under a button held");
+            d.go(h);
+            assert_eq!(d.picked().unwrap(), "ef\ngh");
+            assert_eq!((d.spot('e'), d.spot('h')), (e, h), "and it is back where it was pressed on");
+            let i = d.t.insp.as_ref().unwrap();
+            let (rows, cost) = (i.row_count(), i.cost());
+            assert_eq!(i.text(&d.t.scrollback, (0, 0), (rows, 0)).trim_end(), "abc\ndef\nghi");
+            assert!(cost > 0);
+            d.up();
+            d.t.leave_inspection();
+            d.draw();
+            d.spot('v');
+            // A click leaves no trace of the view it did not need.
+            let was = d.draw();
+            let n = d.spot('n');
+            assert_eq!(d.click(n), Release::Click(None));
+            assert!(d.t.insp.is_none() && d.draw() == was);
+        }
+    }
+
+    #[test]
+    fn a_drag_s_view_makes_room_in_the_tiles_budget() {
+        let sheet = &inst_sheet();
+        let mut d = Desk::new(sheet, 40, 4, (400, 300), b"");
+        for i in 0..40 {
+            d.print(alloc::format!("\x1b]1936;v1;zone;k=output\x1b\\output {i}\r\n\x1b]1936;v1;/zone\x1b\\").as_bytes());
+        }
+        d.print(b"abc");
+        let stored = d.t.scrollback.stored_cost();
+        d.t.scrollback.set_max_cost(stored);
+        let blocks = d.t.scrollback.frozen_blocks().len();
+        let (a, c) = (d.spot('a'), d.spot('c'));
+        d.click(a);
+        d.now += 1_000 * MS;
+        d.down();
+        assert_eq!(d.t.scrollback.frozen_blocks().len(), blocks, "a press costs no history");
+        d.go((c.0 + 20, c.1));
+        assert!(d.t.scrollback.frozen_blocks().len() < blocks, "what is inspected does");
+        assert_eq!(d.picked().unwrap(), "abc");
+    }
+
+    #[test]
+    fn a_click_places_the_readers_caret_and_only_the_readers() {
+        for sheet in sheets().iter() {
+            let mut d = Desk::new(sheet, 20, 6, (400, 300), b"abc def\r\nghi jkl\r\nmno");
+            let was = d.draw();
+            let k = d.spot('k');
+            assert_eq!(d.click(k), Release::Click(None));
+            assert!(d.t.insp.is_none() && d.draw() == was, "the keys stay the program's");
+            d.keys("\x1b");
+            d.click(k);
+            assert_eq!((d.caret(), d.picked()), ((1, 5), None));
+            d.drag('a', 'e');
+            let h = d.spot('h');
+            d.t.pointer(h);
+            d.now += 1_000 * MS;
+            d.down();
+            assert!(d.picked().is_some(), "not before the button is up");
+            assert_eq!(d.up(), Release::Click(None));
+            assert_eq!((d.caret(), d.picked()), ((1, 1), None));
+            d.click((399, h.1));
+            assert_eq!(d.caret(), (1, 7), "past the text: the line's end");
+            d.click((h.0, 299));
+            assert_eq!(d.caret().0, 2, "under it: its last line");
+            d.click((0, 0));
+            assert_eq!(d.caret(), (0, 0));
+            // A line up is up from where the mouse has put the caret.
+            let (k, b) = (d.spot('k'), d.spot('b'));
+            d.click(k);
+            d.keys("k");
+            assert_eq!(d.caret(), (0, 5));
+            d.click(h);
+            d.keys("k");
+            assert_eq!(d.caret(), (0, 1));
+            d.click(k);
+            d.keys("k");
+            d.drag('a', 'h');
+            d.keys("k");
+            assert_eq!(d.caret(), (0, 1));
+            d.keys("\x1b");
+            assert_eq!(d.spot('b'), b);
+        }
+    }
+
+    #[test]
+    fn a_second_press_selects_a_word_and_a_third_a_line() {
+        for sheet in sheets().iter() {
+            for inspected in [false, true] {
+                let mut d = Desk::new(sheet, 30, 6, (500, 300), b"ab  cde.fgh/ij\r\nklm nop qrs\r\n\r\ntu v");
+                if inspected {
+                    d.keys("\x1b");
+                }
+                let (e, dot) = (d.spot('d'), d.spot('.'));
+                d.click(e);
+                assert_eq!(d.picked(), None);
+                d.now += 500 * MS;
+                d.down();
+                assert_eq!(d.picked().unwrap(), "cde", "at once, not when the button comes up");
+                assert_eq!(d.caret(), (0, 6));
+                assert_eq!(d.up(), Release::Selected);
+                d.now += 500 * MS;
+                d.down();
+                assert_eq!(d.picked().unwrap(), "ab  cde.fgh/ij");
+                assert_eq!(d.caret(), (0, 13), "on the line's last character");
+                d.up();
+                d.down();
+                assert!(d.picked().is_some());
+                assert_eq!(d.up(), Release::Click(None), "the fourth is a first again");
+                assert_eq!(d.picked(), None);
+                // Too late, and too far away.
+                d.click(e);
+                d.now += 501 * MS;
+                d.down();
+                assert_eq!(d.up(), Release::Click(None));
+                let slop = sheet.ipx(4);
+                d.click(e);
+                d.t.pointer((e.0 - slop - 1, e.1));
+                d.down();
+                assert_eq!(d.up(), Release::Click(None));
+                d.click(e);
+                d.t.pointer((e.0 - slop, e.1 + slop));
+                d.down();
+                assert_eq!(d.up(), Release::Selected);
+                assert_eq!(d.picked().unwrap(), "cde");
+                // A run of signs, a run of blanks.
+                d.click(dot);
+                d.down();
+                d.up();
+                assert_eq!(d.picked().unwrap(), ".");
+            }
+        }
+    }
+
+    #[test]
+    fn a_drag_after_a_second_press_goes_word_by_word() {
+        for sheet in sheets().iter() {
+            let mut d = Desk::new(sheet, 30, 6, (500, 300), b"abc def ghi\r\njkl mno pqr\r\n\r\nstu");
+            let (e, n, b, k) = (d.spot('e'), d.spot('n'), d.spot('b'), d.spot('k'));
+            d.click(e);
+            d.down();
+            d.go(n);
+            assert_eq!((d.picked().unwrap().as_str(), d.caret()), ("def ghi\njkl mno", (1, 6)));
+            d.go(b);
+            assert_eq!((d.picked().unwrap().as_str(), d.caret()), ("abc def", (0, 0)), "the word begun on stays whole");
+            d.up();
+            d.click(k);
+            d.down();
+            d.up();
+            d.down();
+            d.go(e);
+            assert_eq!((d.picked().unwrap().as_str(), d.caret()), ("abc def ghi\njkl mno pqr", (0, 0)));
+            let s = d.spot('t');
+            d.go(s);
+            assert_eq!((d.picked().unwrap().as_str(), d.caret()), ("jkl mno pqr\n\nstu", (3, 2)));
+            d.up();
+        }
+    }
+
+    #[test]
+    fn a_click_on_an_object_is_answered_when_the_button_is_up() {
+        for sheet in sheets().iter() {
+            let link = |n: &str| alloc::format!("\x1b]1936;v1;obj;type=path;ref=/f/{n}\x1b\\{n}\x1b]1936;v1;/obj\x1b\\");
+            let text = alloc::format!("see {} or {}\r\n", link("xyz"), link("uvw"));
+            let mut d = Desk::new(sheet, 30, 4, (500, 300), text.as_bytes());
+            let (y, v) = (d.spot('y'), d.spot('v'));
+            let on = |r: Release| match r {
+                Release::Click(Some((_, ty, refv))) => alloc::format!("{ty} {refv}"),
+                r => alloc::format!("{r:?}"),
+            };
+            let there = d.t.obj_at(y.0, y.1, sheet, &mut d.gs);
+            assert_eq!(d.click(y), Release::Click(there));
+            assert!(d.t.insp.is_none(), "the keys stay the program's");
+            // Its menu came between: a press after that is a first one.
+            d.down();
+            assert_eq!(on(d.up()), "path /f/xyz");
+            // What was pressed on, not what has come there since.
+            d.now += 1_000 * MS;
+            d.down();
+            d.print(b"1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9\r\n10\r\n11\r\n12\r\n13\r\n14\r\n15\r\n16\r\n17\r\n18\r\n19\r\n20\r\n");
+            assert_eq!(on(d.up()), "path /f/xyz");
+            // A drag may begin on one.
+            let mut d = Desk::new(sheet, 30, 4, (500, 300), text.as_bytes());
+            d.t.pointer(y);
+            d.down();
+            d.go(v);
+            assert_eq!(d.up(), Release::Selected);
+            assert_eq!(d.picked().unwrap(), "yz or uv");
+            // The reader's caret goes to it.
+            assert_eq!(on(d.click(y)), "path /f/xyz");
+            assert_eq!((d.caret(), d.picked()), ((0, 5), None));
+        }
+    }
+
+    #[test]
+    fn a_drag_held_at_the_edge_goes_on() {
+        for sheet in sheets().iter() {
+            let mut text = String::new();
+            for i in 0..200 {
+                text += &alloc::format!("line {i}\r\n");
+            }
+            let h = 300;
+            let mut d = Desk::new(sheet, 20, 5, (400, h as usize), text.as_bytes());
+            d.print(b"ab");
+            let (a, last) = (d.spot('a'), 200);
+            d.t.pointer(a);
+            d.down();
+            assert_eq!(d.t.drag_due(), None);
+            d.go((a.0, 1));
+            assert_eq!(d.t.drag_due(), None, "inside the view a drag waits for the pointer");
+            assert!(!d.wait(1_000));
+            d.go((a.0, 0));
+            let top = d.caret().0;
+            assert_eq!(d.t.drag_due(), Some(d.now + 40 * MS));
+            assert!(!d.wait(39) && d.caret().0 == top);
+            assert!(d.wait(1));
+            assert_eq!(d.caret().0, top - 1, "a line at a time");
+            let up = d.up;
+            assert!(up > 0, "and the view follows");
+            for _ in 1..25 {
+                assert!(d.wait(40));
+            }
+            assert_eq!(d.caret().0, top - 25);
+            assert!(d.wait(40) && d.up > up);
+            assert_eq!(d.caret().0, top - 27, "after a second, two at a time");
+            assert_eq!(d.t.insp.as_ref().unwrap().selection().unwrap().1, (last, 0));
+            // Away from the edge it stops, and back there begins anew.
+            d.go((a.0, 100));
+            assert_eq!(d.t.drag_due(), None);
+            d.go((a.0, 0));
+            let at = d.caret().0;
+            d.wait(40);
+            assert_eq!(d.caret().0, at - 1);
+            // Motion along the edge does not put it off.
+            for x in 1..=4 {
+                d.now += 10 * MS;
+                d.go((a.0 + x, 0));
+            }
+            assert_eq!(d.caret().0, at - 2);
+            // To the start of the text and no further.
+            let mut n = 0;
+            while d.t.drag_due().is_some() {
+                d.wait(40);
+                n += 1;
+                assert!(n < 200, "at {:?}", d.caret());
+            }
+            assert_eq!(d.caret().0, 0);
+            // Down again, past the end of the view.
+            d.go((a.0, h - 2));
+            assert_eq!(d.t.drag_due(), None);
+            let low = d.caret().0;
+            d.go((a.0, h - 1));
+            for i in 1..4 {
+                d.wait(40);
+                assert_eq!(d.caret().0, low + i);
+            }
+            d.up();
+            assert_eq!(d.t.drag_due(), None, "the button ends it");
+            assert!(d.picked().unwrap().ends_with("\nline 199\na"));
+        }
+    }
+
+    #[test]
+    fn a_drag_past_the_edge_keeps_to_the_pointers_column() {
+        for sheet in sheets().iter() {
+            let mut text = String::new();
+            for i in 0..80 {
+                text += if i % 2 == 0 { "abcdefgh\r\n" } else { "x\r\n" };
+            }
+            let mut d = Desk::new(sheet, 20, 5, (400, 300), text.as_bytes());
+            let f = d.spot('f');
+            d.t.pointer(f);
+            d.down();
+            d.go((f.0, 0));
+            let mut cols = [false; 2];
+            for _ in 0..6 {
+                d.wait(40);
+                let (r, c) = d.caret();
+                assert_eq!(c, [5, 1][r % 2], "row {r}");
+                cols[r % 2] = true;
+            }
+            assert_eq!(cols, [true; 2]);
+            // Whole lines, each wider than the tile: a line of the text a time.
+            let long = alloc::format!("{}\r\n", "word ".repeat(30));
+            let mut d = Desk::new(sheet, 200, 5, (300, 200), long.repeat(20).as_bytes());
+            d.click((50, 100));
+            d.down();
+            d.up();
+            d.down();
+            d.go((50, 0));
+            let row = d.caret().0;
+            for i in 1..4 {
+                d.wait(40);
+                assert_eq!(d.caret(), (row - i, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn a_second_press_at_the_edge_does_not_scroll() {
+        let sheet = &inst_sheet();
+        let text = "abc def\r\n".repeat(60);
+        let mut d = Desk::new(sheet, 20, 5, (400, 300), text.as_bytes());
+        d.click((60, 0));
+        d.down();
+        assert!(d.picked().is_some(), "premise");
+        assert_eq!(d.t.drag_due(), None);
+        d.go((61, 0));
+        assert!(d.t.drag_due().is_some(), "a drag from there does");
+    }
+
+    #[test]
+    fn a_drag_whose_start_expired_goes_on_from_the_oldest_row() {
+        let sheet = &inst_sheet();
+        let mut d = Desk::new(sheet, 40, 4, (400, 300), b"");
+        for i in 0..12 {
+            d.print(alloc::format!("\x1b]1936;v1;zone;k=output\x1b\\output {i}\r\n\x1b]1936;v1;/zone\x1b\\").as_bytes());
+        }
+        d.print(b"abc");
+        let c = d.spot('c');
+        d.t.pointer((0, 0));
+        d.down();
+        d.go(c);
+        let from = d.t.insp.as_ref().unwrap().selection().unwrap().0;
+        d.t.scrollback.set_max_cost(d.t.scrollback.stored_cost() / 2);
+        assert!(d.t.scrollback.rows_dropped() as usize > from.0, "premise: its row went");
+        d.draw();
+        assert_eq!(d.picked(), None, "as with the keys");
+        d.go((c.0 - 9, c.1));
+        let gone = d.t.scrollback.rows_dropped() as usize;
+        assert_eq!(d.t.insp.as_ref().unwrap().selection().unwrap().0, (gone, 0));
+    }
+
+    #[test]
+    fn a_drag_selects_nothing_in_an_apps_screen() {
+        let sheet = &inst_sheet();
+        let mut d = Desk::new(sheet, 20, 6, (400, 300), b"before\r\n\x1b[?1049h\x1b[Habc def\r\nghi");
+        assert!(!d.t.normal_screen_shown(), "premise");
+        d.t.pointer((10, 10));
+        d.down();
+        assert!(!d.go((100, 100)) && d.t.insp.is_none());
+        assert_eq!(d.up(), Release::Click(None));
+        // Over an app's frame a reader's view is what is shown.
+        let mut d = Desk::new(sheet, 20, 6, (400, 300), b"abc def\r\nghi");
+        d.keys("\x1b");
+        d.print(b"\x1b[?1049h\x1b[Hxyz");
+        d.drag('b', 'e');
+        assert_eq!(d.picked().unwrap(), "bc de");
+    }
+
+    #[test]
+    fn a_mouse_gives_up_a_search_text_and_moves_nothing() {
+        for sheet in sheets().iter() {
+            let mut d = Desk::new(sheet, 20, 4, (400, 300), b"");
+            for i in 0..60 {
+                d.print(alloc::format!("line {i}{}\r\n", if i == 7 { "#" } else { "" }).as_bytes());
+            }
+            for drag in [false, true] {
+                d.keys("\x1b/line 7");
+                assert!(d.t.search());
+                d.draw();
+                let (up, i) = (d.up, d.spot('#'));
+                assert!(up > 0, "premise: the view went to the match");
+                if drag {
+                    d.t.pointer(i);
+                    d.down();
+                    d.go((0, i.1));
+                    d.up();
+                    assert_eq!(d.picked().unwrap(), "line 7#");
+                } else {
+                    d.click(i);
+                    assert_eq!(d.caret(), (7, 6));
+                }
+                assert_eq!(d.t.insp.as_ref().unwrap().asking(), None);
+                assert_eq!(d.up, up, "what is pressed on stays there");
+                assert_eq!(d.spot('#'), i);
+                // One that is not over yet.
+                d.keys("\x1b/line 5");
+                let j = d.spot('#');
+                d.click(j);
+                assert!(!d.t.search(), "nothing is looked for any more");
+                assert_eq!(d.caret(), (7, 6));
+                d.keys("\x1bi");
+                d.t.leave_inspection();
+                d.up = 0;
+                d.draw();
+            }
+        }
+    }
+
+    #[test]
+    fn a_press_ends_with_what_it_was_on() {
+        let sheet = &inst_sheet();
+        let ends: [(&str, fn(&mut Desk)); 5] = [
+            ("scaling", |d| d.t.invalidate_heights()),
+            ("entering", |d| d.t.inspect()),
+            ("leaving", |d| d.t.leave_inspection()),
+            ("resizing", |d| d.t.resize(30, 6)),
+            ("theming", |d| {
+                let pal = libhalcyon::theme::daylight_palette();
+                d.t.set_palette(pal, pal)
+            }),
+        ];
+        for (what, end) in ends {
+            for inspected in [false, true] {
+                let mut d = Desk::new(sheet, 20, 6, (400, 300), b"abc def\r\nghi");
+                if inspected {
+                    d.keys("\x1b");
+                }
+                let (b, e) = (d.spot('b'), d.spot('e'));
+                d.t.pointer(b);
+                d.down();
+                end(&mut d);
+                d.draw();
+                assert!(!d.go(e), "{what}");
+                assert_eq!(d.up(), Release::Nothing, "{what}");
+                assert_eq!(d.picked(), None, "{what}");
+            }
+        }
+        // A button that comes up here went down elsewhere.
+        let mut d = Desk::new(sheet, 20, 6, (400, 300), b"abc");
+        assert_eq!(d.up(), Release::Nothing);
+        d.down();
+        assert_eq!(d.up(), Release::Nothing, "nobody has said where the pointer is");
+    }
+
+    #[test]
+    fn a_point_between_two_blocks_is_on_the_nearer_one() {
+        for sheet in sheets().iter() {
+            let mut d = Desk::new(sheet, 40, 4, (400, 900), b"");
+            for i in 0..12 {
+                let kind = ["output", "prompt"][i % 2];
+                d.print(alloc::format!("\x1b]1936;v1;zone;k={kind}\x1b\\{kind} {i}\r\n\x1b]1936;v1;/zone\x1b\\").as_bytes());
+            }
+            d.keys("\x1b");
+            let (t, gs) = (&d.t, &mut d.gs);
+            let i = t.insp.as_ref().unwrap();
+            let mut gaps = 0;
+            for f in t.frame.windows(2) {
+                let (end, next) = (f[0].1 + f[0].2, f[1].1);
+                if f[0].2 == 0 || f[1].2 == 0 || next - end < 3 {
+                    continue;
+                }
+                let mut at = |y: i32| {
+                    let lay = |b: &Block, gs: &mut GlyphSource| t.lay(b, sheet, gs);
+                    i.pos_at(&t.scrollback, &t.frame, (0, y), sheet, gs, lay).unwrap().0
+                };
+                assert_eq!((at(end), at(next - 1)), (at(end - 1), at(next)));
+                assert_ne!(at(end), at(next));
+                gaps += 1;
+            }
+            assert!(gaps > 2, "{:?}", t.frame);
+        }
+    }
+
+    #[test]
+    fn every_character_shown_is_under_its_own_point() {
+        // Wrapped and preformatted lines, a table, an empty line, a history
+        // whose blocks have gaps between them.
+        let body = b"\x1b]1936;v1;zone;k=output\x1b\\one\r\n\x1b]1936;v1;/zone\x1b\\\x1b]1936;v1;zone;k=prompt\x1b\\$ go\r\n\x1b]1936;v1;/zone\x1b\\\x1b]1936;v1;zone;k=output\x1b\\a line that is far too long for so narrow a view as this one is\r\n\r\n\x1b]1936;v1;pre\x1b\\let x\r\n  = 1;\r\n\x1b]1936;v1;/pre\x1b\\\x1b]1936;v1;table;cols=ll\x1b\\\x1b]1936;v1;row\x1b\\\x1b]1936;v1;cell\x1b\\rs\x1b]1936;v1;/cell\x1b\\  \x1b]1936;v1;cell\x1b\\tu\x1b]1936;v1;/cell\x1b\\\x1b]1936;v1;/row\x1b\\\r\n\x1b]1936;v1;/table\x1b\\\x1b]1936;v1;/zone\x1b\\z";
+        for sheet in sheets().iter() {
+            let mut d = Desk::new(sheet, 70, 6, (260, 700), body);
+            d.keys("\x1b");
+            let (t, gs) = (&d.t, &mut d.gs);
+            let (i, sb) = (t.insp.as_ref().unwrap(), &t.scrollback);
+            let mut seen = 0;
+            for row in 0..i.row_count() {
+                let (part, item, sub) = i.place(sb, row).unwrap();
+                let laid = t.lay(i.block(sb, part).unwrap(), sheet, gs);
+                let key = i.key_of(sb, part).unwrap();
+                let top = t.frame.iter().find(|f| f.0 == key).unwrap().1;
+                let len = i.text(sb, (row, 0), (row, 999)).chars().count();
+                for n in 0..laid.lines.len() {
+                    let l = &laid.lines[n];
+                    if (l.src_item, crate::extent::sub_of(l)) != (item, sub) {
+                        continue;
+                    }
+                    for col in 0..=len {
+                        let Some(s) = crate::extent::span_on(&laid, n, col, col + 1, sheet, gs) else {
+                            continue;
+                        };
+                        for (x, y) in [(s.x, s.y), (s.x + s.w - 1, s.y + s.h - 1)] {
+                            let lay = |b: &Block, gs: &mut GlyphSource| t.lay(b, sheet, gs);
+                            let at = i.pos_at(sb, &t.frame, (x, top + y), sheet, gs, lay);
+                            assert_eq!(at, Some((row, col)), "at {x},{y}");
+                        }
+                        seen += 1;
+                    }
+                }
+            }
+            assert!(seen > 90, "{seen}");
         }
     }
 

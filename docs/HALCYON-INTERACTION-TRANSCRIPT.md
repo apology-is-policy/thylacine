@@ -143,8 +143,30 @@ Release ends the drag, not the selection. A double click selects a word, a tripl
 a logical line. In NOR a plain click places the caret and drops the selection. In INS a
 plain click on text does nothing: it must not take the keyboard from the shell.
 
-A click on an object opens its menu when the button is released (today: pressed), so a
-drag may begin on one. An application that asked for mouse reports keeps them.
+A click on an object opens its menu when the button is released, so a drag may begin on
+one. An application that asked for mouse reports keeps them.
+
+As built (`usr/halcyond/src/mouse.rs`, `Tile::{pointer, press, drag, release}`):
+
+- **The press freezes the view, unseen.** Output goes on while the button is down, and
+  what the reader pressed on may have scrolled away before the press turns out to be a
+  drag. A drag begins in the view of the press, and shows it again; a click in INS drops
+  it. It is charged to the tile's budget only when it is shown.
+- A press becomes a drag 4 logical pixels away from where it was made. Two presses within
+  that distance and 500 ms follow each other, as on a divider. The second selects its word
+  at once, the third its line, the fourth is a first one again. A drag from the second or
+  third goes on by whole words or lines, and the one it began on stays whole.
+- Both ends of a selection are included, as with `v`. The caret is the end that moves.
+- A point between lines, or beside the text, counts as the nearest place there is.
+- At the view's first or last row of pixels a drag goes on by a line every 40 ms, and by a
+  line more each second it is held there. The pointer cannot tell how far past the edge it
+  is: the compositor hands a surface no place outside itself (TAPESTRY.md).
+- A click in NOR puts the caret on an object as well as opening its menu.
+- A press while a search text is typed gives the text up, and the view stays where it is:
+  what is pressed on must not move.
+- Entering or leaving NOR by a key, a resize or another theme ends the press.
+- No program is told of the mouse yet: the terminal knows no mouse reports. In a
+  full-screen program's screen a drag does nothing.
 
 ## 9. Copying
 

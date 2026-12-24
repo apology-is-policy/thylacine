@@ -27,6 +27,7 @@ use halcyond::layout::{sheet_for, Sheet};
 #[cfg(feature = "test-mode")]
 use halcyond::inspect::Motion;
 use halcyond::menu::{build_menu, Action, Menu};
+use halcyond::mouse::Release;
 use halcyond::paneroute::Quiet;
 use halcyond::raster::GlyphSource;
 use halcyond::session_init;
@@ -318,8 +319,6 @@ struct SessionTile {
     /// The view's offset from the content bottom (pixels); the caret of an
     /// inspected transcript drags it, and leaving that re-anchors it at 0.
     scroll_up: i32,
-    /// The pointer's last surface position (a BTN event carries none).
-    ptr: (i32, i32),
     /// None = live; Some(code) = the child is gone. Under the legacy
     /// profile a clean exit closes the leaf immediately (reaped there) and
     /// anything else keeps the tile as a frozen affordance (14.11.10) --
@@ -493,7 +492,6 @@ impl SessionTile {
             program: program_name(argv.first().map(|s| s.as_str()).unwrap_or("")),
             trail_painted: String::new(),
             scroll_up: 0,
-            ptr: (0, 0),
             exit: None,
             fate: Fate::Live,
             argv: argv.to_vec(),
@@ -561,6 +559,28 @@ impl SessionTile {
         say!("halcyond: session tile leaf={} insert mode", self.leaf);
     }
 
+    /// Say that an inspection began, and over what (test builds).
+    fn say_normal(&self) {
+        #[cfg(feature = "test-mode")]
+        if let Some(i) = self.tile.insp.as_ref() {
+            say!(
+                "halcyond: session tile leaf={} normal mode ({} rows)",
+                self.leaf,
+                i.row_count()
+            );
+            // The history's share of those rows: what Super+K deletes
+            // (the rest is the live grid, which it never touches).
+            let (cols, rows) = self.tile.grid.dims();
+            say!(
+                "halcyond: session tile leaf={} history {} rows over a {}x{} grid",
+                self.leaf,
+                i.history_rows(),
+                cols,
+                rows
+            );
+        }
+    }
+
     /// A key of the transcript (`Tile::modal_key`), the Esc that begins its
     /// inspection among them. The menu it opens, if it does.
     fn normal_input(
@@ -573,24 +593,7 @@ impl SessionTile {
         self.dirty = true;
         if self.tile.insp.is_none() {
             self.tile.inspect();
-            #[cfg(feature = "test-mode")]
-            if let Some(i) = self.tile.insp.as_ref() {
-                say!(
-                    "halcyond: session tile leaf={} normal mode ({} rows)",
-                    self.leaf,
-                    i.row_count()
-                );
-                // The history's share of those rows: what Super+K deletes
-                // (the rest is the live grid, which it never touches).
-                let (cols, rows) = self.tile.grid.dims();
-                say!(
-                    "halcyond: session tile leaf={} history {} rows over a {}x{} grid",
-                    self.leaf,
-                    i.history_rows(),
-                    cols,
-                    rows
-                );
-            }
+            self.say_normal();
             return None;
         }
         let (_, cell_h, _) = gs.mono_cell();
@@ -645,16 +648,63 @@ impl SessionTile {
         None
     }
 
-    /// A left press at the pointer: the obj run under it -- as the last
-    /// frame laid it -- gets its verb menu at the pointer.
-    fn click(&mut self, rules: &[Rule], sheet: &Sheet, gs: &mut GlyphSource) -> Option<MenuReq> {
-        let (run, ty, refv) = self.tile.obj_at(self.ptr.0, self.ptr.1, sheet, gs)?;
-        Some(MenuReq {
-            model: build_menu(rules, &ty, &refv),
-            ax: self.ptr.0,
-            ay: self.ptr.1,
-            run,
-        })
+    /// The mouse did something to the tile; `was` it inspected before that.
+    fn moused(&mut self, was: bool) {
+        if self.tile.insp.is_some() {
+            self.dirty = true;
+            if !was {
+                self.say_normal();
+            }
+        }
+    }
+
+    /// The left button went down at the pointer: twice there it selects a
+    /// word, three times a line.
+    fn press(&mut self, sheet: &Sheet, gs: &mut GlyphSource) {
+        let (was, h) = (self.tile.insp.is_some(), self.surf_h());
+        self.tile.press(libthyla_rs::time::monotonic_ns(), h, sheet, gs);
+        self.moused(was);
+    }
+
+    /// Take a drag to where the pointer is.
+    fn drag(&mut self, sheet: &Sheet, gs: &mut GlyphSource) {
+        let (was, h) = (self.tile.insp.is_some(), self.surf_h());
+        if self.tile.drag(libthyla_rs::time::monotonic_ns(), h, sheet, gs) {
+            self.moused(was);
+        }
+    }
+
+    /// The left button came up. A click on an object opens its verb menu at
+    /// the pointer, while the tile has a program to run a verb.
+    fn release(&mut self, rules: &[Rule], sheet: &Sheet, gs: &mut GlyphSource) -> Option<MenuReq> {
+        let (was, h, at) = (self.tile.insp.is_some(), self.surf_h(), self.tile.pointer_at()?);
+        let up = self.tile.release(libthyla_rs::time::monotonic_ns(), h, sheet, gs);
+        self.moused(was);
+        #[cfg(feature = "test-mode")]
+        if let (Release::Selected, Some((a, b))) = (&up, self.tile.insp.as_ref().and_then(|i| i.selection())) {
+            say!(
+                "halcyond: session tile leaf={} selected row {} column {} to row {} column {}",
+                self.leaf,
+                a.0,
+                a.1,
+                b.0,
+                b.1
+            );
+        }
+        let Release::Click(object) = up else {
+            return None;
+        };
+        let object = object.filter(|_| self.exit.is_none());
+        // The receiver's witness (the compositor says nothing for a press it
+        // delivers to content).
+        #[cfg(feature = "test-mode")]
+        say!(
+            "halcyond: tile {} click -> {}",
+            self.leaf,
+            if object.is_some() { "menu" } else { "no run" }
+        );
+        let (run, ty, refv) = object?;
+        Some(MenuReq { model: build_menu(rules, &ty, &refv), ax: at.0, ay: at.1, run })
     }
 
     /// Re-derive the grid from the surface at `geom`'s cell -- a CONFIGURE,
@@ -2336,30 +2386,19 @@ pub fn run(home: Option<String>) -> i64 {
                                     let _ = taken;
                                 }
                             }
-                            TEV_PTR_MOVE => {
-                                t.ptr = (
-                                    (e.value >> 16) as u16 as i32,
-                                    (e.value & 0xffff) as u16 as i32,
-                                );
+                            TEV_PTR_MOVE => t.tile.pointer((
+                                (e.value >> 16) as u16 as i32,
+                                (e.value & 0xffff) as u16 as i32,
+                            )),
+                            // The compositor focused the tile on the press.
+                            TEV_PTR_BTN if e.code == BTN_LEFT && e.value == 1 => {
+                                if t.ready() {
+                                    t.press(&sheet, &mut gs);
+                                }
                             }
-                            // H-4d click-a-path (HALCYON.md 5/6): a left press on
-                            // an obj run's glyphs opens its verb menu at the
-                            // pointer (the compositor focused the tile on the
-                            // press; the menu grabs input while placed).
-                            TEV_PTR_BTN if t.exit.is_none() && t.ready() => {
-                                if e.code == BTN_LEFT && e.value == 1 {
-                                    let req = t.click(&rules, &sheet, &mut gs);
-                                    // The receiver's witness (the compositor says
-                                    // nothing for a press it delivers to content).
-                                    #[cfg(feature = "test-mode")]
-                                    say!(
-                                        "halcyond: tile {} click -> {}",
-                                        leaf,
-                                        if req.is_some() { "menu" } else { "no run" }
-                                    );
-                                    if let Some(req) = req {
-                                        menu_req = Some((leaf, req));
-                                    }
+                            TEV_PTR_BTN if e.code == BTN_LEFT => {
+                                if let Some(req) = t.release(&rules, &sheet, &mut gs) {
+                                    menu_req = Some((leaf, req));
                                 }
                             }
                             // A focus move may follow a split of an EMPTY leaf
@@ -2384,6 +2423,12 @@ pub fn run(home: Option<String>) -> i64 {
                 }
                 if logout.is_some() {
                     break;
+                }
+                // Once for all the motion of the pass, and on time past an
+                // edge; not into a search that has yet to say where it ends.
+                let waits = t.tile.insp.as_ref().is_some_and(|i| i.keeps_keys_waiting());
+                if t.drawable() && !waits {
+                    t.drag(&sheet, &mut gs);
                 }
             }
             if logout.is_some() {
@@ -3050,6 +3095,7 @@ pub fn run(home: Option<String>) -> i64 {
         let due = [
             rebinds.deadline(),
             (down.is_none() && tiles.keys().any(|&k| relayout::is_waiting(k))).then_some(waiting_due),
+            tiles.values().filter(|t| t.drawable()).filter_map(|t| t.tile.drag_due()).min(),
         ];
         let timeout = libhalcyon::motion::fold_timeout(
             timeout,

@@ -221,7 +221,17 @@ finds text within one line, and only text that was there when you entered Normal
 mode.
 
 `v` starts a selection at the block, which then extends the selection as it
-moves; `v` again, or Escape, ends it. A selection cannot be copied in a
+moves; `v` again, or Escape, ends it.
+
+The mouse selects too, from Normal mode or while you type. Hold the left button
+and drag over the text: the tile enters Normal mode with that text selected. Drag
+to the tile's top or bottom edge and hold it there to go on through the history.
+A double click selects a word and a triple click a line; hold the button on the
+last click and drag to select by words or lines. In Normal mode a single click
+moves the block and ends a selection. While you type, a single click on text
+changes nothing. A full-screen program's screen cannot be selected from.
+
+A selection cannot be copied in a
 session tile yet: `y` only ends it, and `p` returns to typing without pasting.
 The text cannot be edited, and a key that edits in Nora shows `READ ONLY` in the
 status bar.
@@ -268,7 +278,7 @@ Programs that write Beacon mark some of what they print as objects: a file
 name printed by `ls` is a path object, for example. In Normal mode, `]o` and `[o`
 go to the next and the previous object, which is underlined, and Enter opens a
 menu of commands for it; a left click on an object opens the same
-menu. Choosing a command types it into the tile's shell, in place of anything
+menu when you release the button. Choosing a command types it into the tile's shell, in place of anything
 partly typed there, and runs it on exactly the object the menu names.
 
 | Object | Commands |

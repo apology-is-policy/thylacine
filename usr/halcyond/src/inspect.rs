@@ -62,6 +62,18 @@ pub enum Motion {
     PrevObject,
 }
 
+/// The frame keys of the two parts that are copies; a frozen block's is its id.
+pub const OPEN_KEY: u64 = u64::MAX;
+pub const TAIL_KEY: u64 = u64::MAX - 1;
+
+/// What a mouse selects by.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Unit {
+    Char,
+    Word,
+    Line,
+}
+
 /// The longest search text, in bytes.
 pub const QUERY_MAX: usize = 4096;
 /// The characters a search reads before the loop it runs in goes round again.
@@ -364,6 +376,54 @@ impl Inspection {
         self.rows.binary_search(&key).ok()
     }
 
+    /// A part's frame key.
+    pub fn key_of(&self, t: &Transcript, part: Part) -> Option<u64> {
+        match part {
+            Part::Frozen(_) => self.block(t, part).map(|b| b.id),
+            Part::Open => Some(OPEN_KEY),
+            Part::Tail => Some(TAIL_KEY),
+        }
+    }
+
+    /// The part with a frame key, the inverse of `key_of`.
+    fn part_of(&self, t: &Transcript, key: u64) -> Option<Part> {
+        match key {
+            OPEN_KEY => Some(Part::Open),
+            TAIL_KEY => Some(Part::Tail),
+            _ => t.frozen_blocks().binary_search_by_key(&key, |b| b.id).ok().map(Part::Frozen),
+        }
+    }
+
+    /// The place at a point of the screen, where `frame` has each block's key,
+    /// top and height: on the nearest line there is, `lay` laying a block as
+    /// the view shows it.
+    pub fn pos_at(
+        &self,
+        t: &Transcript,
+        frame: &[(u64, i32, i32)],
+        (x, y): (i32, i32),
+        sheet: &Sheet,
+        gs: &mut GlyphSource,
+        mut lay: impl FnMut(&Block, &mut GlyphSource) -> LaidBlock,
+    ) -> Option<Pos> {
+        let away = |y: i32, top: i32, h: i32| (top - y).max(y - (top + h - 1)).max(0);
+        let mut near: Vec<(i32, u64, i32)> = frame.iter().map(|&(k, top, h)| (away(y, top, h), k, top)).collect();
+        near.sort_by_key(|n| n.0);
+        // The nearest block may show no line at all.
+        near.into_iter().find_map(|(_, key, top)| {
+            let part = self.part_of(t, key)?;
+            let laid = lay(self.block(t, part)?, gs);
+            let rows = laid.lines.iter().enumerate();
+            let (i, row) = rows
+                .filter_map(|(i, l)| Some((i, self.row_of(t, part, l.src_item, extent::sub_of(l))?)))
+                .min_by_key(|&(i, _)| {
+                    let (ly, lh) = extent::line_box(&laid, i, sheet);
+                    away(y - top, ly, lh)
+                })?;
+            Some((row, extent::col_at(&laid, i, x)))
+        })
+    }
+
     /// The bytes this view holds beyond the transcript's own.
     pub fn cost(&self) -> usize {
         self.rows.len() * core::mem::size_of::<Row>()
@@ -405,6 +465,54 @@ impl Inspection {
 
     pub fn deselect(&mut self) {
         self.anchor = None;
+    }
+
+    /// A search text being typed is given up, the view staying where it is.
+    fn hush(&mut self) {
+        self.ask = None;
+        self.find = None;
+    }
+
+    /// A click at `p`: the caret goes there, and nothing is selected.
+    pub fn click(&mut self, t: &Transcript, p: Pos) {
+        self.hush();
+        self.anchor = None;
+        self.goal = None;
+        self.stand(t, p);
+    }
+
+    /// Select from the character, word or line at `from` to the one at `to`,
+    /// both whole, the caret at the end that moves.
+    pub fn select(&mut self, t: &Transcript, from: Pos, to: Pos, unit: Unit) {
+        self.hush();
+        let v = View { i: self, t };
+        let whole = |p: Pos| match unit {
+            Unit::Char => (p, p),
+            Unit::Word => textnav::word_span(&v, p).unwrap_or((p, p)),
+            Unit::Line => ((p.0, 0), (p.0, v.len(p.0).saturating_sub(1))),
+        };
+        let (a, b) = (whole(from), whole(to));
+        let (still, moves) = if to < from { (a.1, b.0) } else { (a.0, b.1) };
+        self.goal = None;
+        self.stand(t, still);
+        self.anchor = Some(self.caret);
+        self.stand(t, moves);
+    }
+
+    /// Move the caret `n` displayed lines, down when positive, to what is at
+    /// `x` there, and say where that is.
+    pub fn go_on(
+        &mut self,
+        t: &Transcript,
+        n: i32,
+        x: i32,
+        sheet: &Sheet,
+        gs: &mut GlyphSource,
+        lay: impl FnMut(&Block, &mut GlyphSource) -> LaidBlock,
+    ) -> Pos {
+        self.goal = Some(x);
+        self.go_lines(t, n, sheet, gs, lay);
+        self.caret
     }
 
     /// Put the caret at `p`, or the nearest place in the view a caret can be.

@@ -39,6 +39,7 @@ pub mod picker;
 pub mod dialog;
 pub mod extent;
 pub mod find;
+pub mod mouse;
 pub mod outline;
 pub mod rail;
 pub mod rebinds;
