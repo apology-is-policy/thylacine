@@ -1269,6 +1269,7 @@ dependencies = [
  "libhalcyon",
  "libthyla-rs",
  "parley",
+ "textnav",
  "vt",
 ]
 
@@ -2017,6 +2018,10 @@ dependencies = [
  "libthyla-rs",
  "lictor",
 ]
+
+[[package]]
+name = "textnav"
+version = "0.1.0"
 
 [[package]]
 name = "thiserror"

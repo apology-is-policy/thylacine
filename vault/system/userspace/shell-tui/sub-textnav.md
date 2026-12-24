@@ -1,0 +1,102 @@
+---
+id: sub-textnav
+type: sub
+title: "textnav -- what a word is, once for the editor and the transcript"
+parent: moc-userspace-shell-tui
+code:
+  - usr/lib/textnav/src/lib.rs
+  - usr/lib/textnav/Cargo.toml
+audit: light
+guarded-by: []
+validated-by: [prose]
+locks: []
+hazards: []
+abis: []
+design: ["docs/HALCYON-INTERACTION-TRANSCRIPT.md section 4"]
+created: 2026-12-24
+updated: 2026-12-24
+area: userspace
+---
+## Purpose
+
+The rules for `w`, `W`, `e`, `b` and the word under a position, in one place.
+They were private to nora's text buffer. Halcyon's approved interaction design
+gives the transcript the same motions, and two copies would come to disagree
+about what a word is.
+
+## Contract
+
+A caller says how to read its text through `trait Lines`: how many lines, how
+many characters in one, and the character at a column. Positions are (row,
+column) in characters; the column equal to a line's length is the place after
+its last character.
+
+- A small word is a maximal run of one class: alphanumeric or `_` in any
+  script, or anything else that is not blank. A long word is a maximal run of
+  non-blanks. A line's end is a blank, so no word spans two lines.
+- `word_forward` (`w`, `W` when `long`), `word_end` (`e`) and `word_back` (`b`)
+  return the position they reach, and the end or the start of the text when
+  there is no such word.
+- `word_span` is the run around a position on its own line, both ends
+  inclusive. A run of blanks counts. It is `None` only on an empty line.
+- `next_pos` and `prev_pos` step one character, over line ends.
+
+A position outside the text is answered, not followed: it has no character and
+nothing after it.
+
+## Mechanism
+
+Each motion is a walk: step one character at a time, forward or back, while the
+class under it passes a test. `e` and `b` are the same walk in two directions,
+past blanks and then to the far edge of the run found there.
+
+## Data structures
+
+`Pos` and the private `Class` (word, punctuation, blank). The end of the text
+needs no class of its own: it is a blank with nothing after it.
+
+## Concurrency
+
+None. The crate holds nothing between calls.
+
+## Invariants enforced
+
+None of the numbered ones. Its own: a motion never leaves the text it was asked
+about, because every step goes through `next_pos` or `prev_pos`.
+
+## Error paths
+
+None. A motion with nowhere to go returns where it stopped.
+
+## Performance
+
+The distance moved, times what the caller charges for one character. Nora's
+buffer stores strings and pays the column's length for each; a transcript
+indexes its cells.
+
+## Prosecution
+
+- **A `Lines` whose `len` and `at` disagree.** `len` bounds the steps and `at`
+  names the class; a caller that counts bytes in one and characters in the other
+  ends words in the wrong place.
+- **The rules must stay here.** A motion written again in nora or in the
+  transcript brings back the disagreement this crate removes.
+
+The tests take every text of up to six characters over one of each class and a
+line break (5461 of them), from every position, against the rules stated another
+way: over one flat string, a word starts where a non-blank follows another class.
+The host command is in the crate's `Cargo.toml`.
+
+## Seams
+
+- The transcript half of the design (HI-3 step b) is the second user and is not
+  written yet.
+
+## Caveats
+
+- **Languages written without spaces.** A run of Chinese or Japanese letters is
+  one word: the rule looks at classes, not at a dictionary.
+- **See also** [[sub-nora-engine]], the first user: its buffer implements `Lines`.
+
+## Provenance
+(generated -- incoming `touched` backlinks, newest first; never hand-written)

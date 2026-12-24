@@ -28,7 +28,7 @@ use alloc::vec::Vec;
 
 /// A buffer position: `(row, col)`, both 0-based, `col` a CHARACTER index in
 /// `[0, char_len(row)]`.
-pub type Pos = (usize, usize);
+pub use textnav::Pos;
 
 /// Max retained undo checkpoints. A snapshot clones the line vector, so the
 /// cap bounds the editor's worst-case memory at roughly UNDO_CAP * file_size.
@@ -61,18 +61,6 @@ pub fn char_col_to_byte(line: &str, col: usize) -> usize {
         .nth(col)
         .map(|(off, _)| off)
         .unwrap_or(line.len())
-}
-
-/// Character class for word motion. A small-word (`w`/`b`/`e`) is a maximal run
-/// of ONE class -- WORD chars (alphanumeric + `_`) OR punctuation; a big-WORD
-/// (`W`) is any maximal run of non-whitespace. `Space` (whitespace + line
-/// breaks) separates words; `End` is the end of the document.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Class {
-    Word,
-    Punct,
-    Space,
-    End,
 }
 
 #[derive(Clone)]
@@ -239,145 +227,50 @@ impl TextBuffer {
         self.col = self.col.min(self.char_len(self.row));
     }
 
-    /// Forward to the start of the next small-word (`w`): skip the current
-    /// class-run (WORD chars OR punctuation), then any whitespace / line breaks.
+    /// Forward to the start of the next small-word (`w`): past the current run
+    /// (WORD chars OR punctuation), then any whitespace / line breaks.
     pub fn move_word_forward(&mut self) {
-        self.word_forward(false);
+        (self.row, self.col) = textnav::word_forward(self, self.cursor(), false);
     }
 
     /// Forward to the start of the next big-WORD (`W`): whitespace-delimited
     /// only -- punctuation does not break a WORD.
     pub fn move_long_word_forward(&mut self) {
-        self.word_forward(true);
+        (self.row, self.col) = textnav::word_forward(self, self.cursor(), true);
     }
 
     /// Forward to the END of the next small-word (`e`): the last char of the run.
     pub fn move_word_end(&mut self) {
-        let (mut r, mut c) = match self.next_pos(self.row, self.col) {
-            Some(p) => p,
-            None => return,
-        };
-        while self.class(r, c) == Class::Space {
-            match self.next_pos(r, c) {
-                Some(p) => {
-                    r = p.0;
-                    c = p.1;
-                }
-                None => {
-                    self.set_cursor(r, c);
-                    return;
-                }
-            }
-        }
-        let run = self.class(r, c);
-        while let Some(p) = self.next_pos(r, c) {
-            if in_run(self.class(p.0, p.1), run, false) {
-                r = p.0;
-                c = p.1;
-            } else {
-                break;
-            }
-        }
-        self.set_cursor(r, c);
+        (self.row, self.col) = textnav::word_end(self, self.cursor());
     }
 
     /// Backward to the start of the current-or-previous small-word (`b`); stops
     /// at start of document.
     pub fn move_word_back(&mut self) {
-        // Step back once: 'b' moves off the current position before scanning.
-        let (mut r, mut c) = match self.prev_pos(self.row, self.col) {
-            Some(p) => p,
-            None => return,
-        };
-        while self.class(r, c) == Class::Space {
-            match self.prev_pos(r, c) {
-                Some(p) => {
-                    r = p.0;
-                    c = p.1;
-                }
-                None => {
-                    self.set_cursor(r, c);
-                    return;
-                }
-            }
-        }
-        let run = self.class(r, c);
-        while let Some(p) = self.prev_pos(r, c) {
-            if in_run(self.class(p.0, p.1), run, false) {
-                r = p.0;
-                c = p.1;
-            } else {
-                break;
-            }
-        }
-        self.set_cursor(r, c);
-    }
-
-    /// Skip the current class-run then whitespace, forward. `big` collapses
-    /// WORD + punctuation into one run (the `W` motion).
-    fn word_forward(&mut self, big: bool) {
-        let (mut r, mut c) = (self.row, self.col);
-        let start = self.class(r, c);
-        if start == Class::Word || start == Class::Punct {
-            while in_run(self.class(r, c), start, big) {
-                match self.next_pos(r, c) {
-                    Some(p) => {
-                        r = p.0;
-                        c = p.1;
-                    }
-                    None => break,
-                }
-            }
-        }
-        while self.class(r, c) == Class::Space {
-            match self.next_pos(r, c) {
-                Some(p) => {
-                    r = p.0;
-                    c = p.1;
-                }
-                None => break,
-            }
-        }
-        self.set_cursor(r, c);
+        (self.row, self.col) = textnav::word_back(self, self.cursor());
     }
 
     // -- position helpers (text-object range math) ------------------------
 
     /// The position immediately after `p` (the next char, or the start of the
-    /// next line at a line end), or `None` at end of document. The public face
-    /// of the internal stepper, for the editor's text-object range math.
+    /// next line at a line end), or `None` at end of document.
     #[inline]
     pub fn pos_after(&self, p: Pos) -> Option<Pos> {
-        self.next_pos(p.0, p.1)
+        textnav::next_pos(self, p)
     }
 
     /// The position immediately before `p` (the previous char, or the end of the
     /// previous line at column 0), or `None` at start of document.
     #[inline]
     pub fn pos_before(&self, p: Pos) -> Option<Pos> {
-        self.prev_pos(p.0, p.1)
+        textnav::prev_pos(self, p)
     }
 
     /// The inclusive span of the same-class run under `pos` on its own line --
     /// the `iw` text object. `None` only on an empty line. Whitespace is its own
     /// run (so `iw` on a gap selects the gap, vim-style); words do not span lines.
     pub fn word_span_at(&self, pos: Pos) -> Option<(Pos, Pos)> {
-        let (r, _) = pos;
-        let len = self.char_len(r);
-        if len == 0 {
-            return None;
-        }
-        let c = pos.1.min(len - 1); // clamp a just-past-end cursor onto the last char
-        let target = self.class(r, c);
-        let mut lo = c;
-        while lo > 0 && self.class(r, lo - 1) == target {
-            lo -= 1;
-        }
-        let mut hi = c;
-        while hi + 1 < len && self.class(r, hi + 1) == target {
-            hi += 1;
-        }
-        Some(((r, lo), (r, hi)))
+        textnav::word_span(self, pos)
     }
 
     // -- editing (mutation) -----------------------------------------------
@@ -663,66 +556,17 @@ impl TextBuffer {
         let (row, col) = (self.row, self.col);
         self.set_cursor(row, col);
     }
-
-    // -- internal helpers -------------------------------------------------
-
-    /// Class of the char at `(r, c)`; a line-end (`c == len`) on a non-final
-    /// line is `Space` (the newline); on the final line it is `End`.
-    fn class(&self, r: usize, c: usize) -> Class {
-        let len = self.char_len(r);
-        if c < len {
-            match self.lines[r].chars().nth(c) {
-                Some(ch) if ch.is_whitespace() => Class::Space,
-                Some(ch) if is_word_char(ch) => Class::Word,
-                Some(_) => Class::Punct,
-                None => Class::Space,
-            }
-        } else if r + 1 < self.lines.len() {
-            Class::Space
-        } else {
-            Class::End
-        }
-    }
-
-    /// The position after `(r, c)`: the next char, or the start of the next
-    /// line at a line-end, or `None` at end of document.
-    fn next_pos(&self, r: usize, c: usize) -> Option<Pos> {
-        if c < self.char_len(r) {
-            Some((r, c + 1))
-        } else if r + 1 < self.lines.len() {
-            Some((r + 1, 0))
-        } else {
-            None
-        }
-    }
-
-    /// The position before `(r, c)`: the previous char, or the end of the
-    /// previous line at column 0, or `None` at start of document.
-    fn prev_pos(&self, r: usize, c: usize) -> Option<Pos> {
-        if c > 0 {
-            Some((r, c - 1))
-        } else if r > 0 {
-            Some((r - 1, self.char_len(r - 1)))
-        } else {
-            None
-        }
-    }
 }
 
-/// A WORD-class character (alphanumeric or underscore); the small-word motions
-/// treat a run of these as one word and a run of other punctuation as another.
-fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
-}
-
-/// Whether class `cur` continues the run that began with `start`. `Space`/`End`
-/// never continue; in `big` (WORD) mode any non-space continues; otherwise the
-/// class must match (WORD vs punctuation stay distinct runs).
-fn in_run(cur: Class, start: Class, big: bool) -> bool {
-    match cur {
-        Class::Space | Class::End => false,
-        _ if big => true,
-        _ => cur == start,
+impl textnav::Lines for TextBuffer {
+    fn rows(&self) -> usize {
+        self.line_count()
+    }
+    fn len(&self, row: usize) -> usize {
+        self.char_len(row)
+    }
+    fn at(&self, row: usize, col: usize) -> Option<char> {
+        self.char_at(row, col)
     }
 }
 

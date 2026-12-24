@@ -16,7 +16,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-03
-updated: 2026-11-03
+updated: 2026-12-24
 area: userspace
 ---
 ## Purpose
@@ -34,8 +34,9 @@ cursor is not an error: it is clamped. Those two absences are what make the laye
 exhaustively testable without a terminal, a filesystem, or a process — and unlike
 most of the native tree, the tests genuinely run.
 
-It sits on [[sub-kaua]] for exactly one thing — the `KeyEvent` type it matches on
-— and on nothing else. No libthyla-rs, no syscall, no allocator beyond `alloc`.
+It sits on [[sub-kaua]] for the `KeyEvent` type it matches on and on
+[[sub-textnav]] for what a word is, a rule it shares with halcyond's transcript.
+No libthyla-rs, no syscall, no allocator beyond `alloc`.
 
 ## Contract
 

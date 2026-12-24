@@ -1,0 +1,260 @@
+#![no_std]
+// textnav -- the word rules nora and halcyond's transcript share.
+//
+// A small word (`w` `b` `e`) is a maximal run of one class: alphanumeric or
+// `_`, or anything else that is not blank. A long word (`W`) is a maximal run
+// of non-blanks. A line's end is a blank, so no word spans two lines.
+
+/// A position: (row, column), the column counting characters in
+/// `[0, len(row)]`; `len(row)` is the place after the last character.
+pub type Pos = (usize, usize);
+
+/// A text, read a line at a time by character column.
+pub trait Lines {
+    /// How many lines there are.
+    fn rows(&self) -> usize;
+    /// How many characters line `row` holds; 0 past the last line.
+    fn len(&self, row: usize) -> usize;
+    /// The character at `(row, col)`, `None` at the line's end and beyond.
+    fn at(&self, row: usize, col: usize) -> Option<char>;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Class {
+    Word,
+    Punct,
+    Space,
+}
+
+fn class<L: Lines + ?Sized>(l: &L, (r, c): Pos) -> Class {
+    match l.at(r, c) {
+        Some(ch) if ch.is_whitespace() => Class::Space,
+        Some(ch) if ch.is_alphanumeric() || ch == '_' => Class::Word,
+        Some(_) => Class::Punct,
+        None => Class::Space,
+    }
+}
+
+/// Whether `cur` goes on with the run `start` began.
+fn in_run(cur: Class, start: Class, long: bool) -> bool {
+    cur != Class::Space && (long || cur == start)
+}
+
+/// The position after `p`: the next character, the next line's start from a
+/// line's end, `None` at the end of the text.
+pub fn next_pos<L: Lines + ?Sized>(l: &L, (r, c): Pos) -> Option<Pos> {
+    if c < l.len(r) {
+        Some((r, c + 1))
+    } else if r + 1 < l.rows() {
+        Some((r + 1, 0))
+    } else {
+        None
+    }
+}
+
+/// The position before `p`: the previous character, the previous line's end
+/// from a line's start, `None` at the start of the text.
+pub fn prev_pos<L: Lines + ?Sized>(l: &L, (r, c): Pos) -> Option<Pos> {
+    if c > 0 {
+        Some((r, c - 1))
+    } else if r > 0 {
+        Some((r - 1, l.len(r - 1)))
+    } else {
+        None
+    }
+}
+
+/// `w`, or `W` when `long`: the start of the next word, or the end of the text.
+pub fn word_forward<L: Lines + ?Sized>(l: &L, from: Pos, long: bool) -> Pos {
+    let start = class(l, from);
+    let p = walk(l, from, next_pos, |k| in_run(k, start, long));
+    walk(l, p, next_pos, |k| k == Class::Space)
+}
+
+/// `e`: the last character of the next word; the end of the text when there is
+/// none.
+pub fn word_end<L: Lines + ?Sized>(l: &L, from: Pos) -> Pos {
+    match next_pos(l, from) {
+        Some(p) => run_edge(l, p, next_pos),
+        None => from,
+    }
+}
+
+/// `b`: the start of this word, or of the previous one from its first
+/// character; the start of the text when there is none.
+pub fn word_back<L: Lines + ?Sized>(l: &L, from: Pos) -> Pos {
+    match prev_pos(l, from) {
+        Some(p) => run_edge(l, p, prev_pos),
+        None => from,
+    }
+}
+
+/// The run of one class around `at` on its own line, both ends inclusive; a
+/// run of blanks counts, and a position past the end means the last character.
+/// `None` on an empty line.
+pub fn word_span<L: Lines + ?Sized>(l: &L, (r, c): Pos) -> Option<(Pos, Pos)> {
+    let last = l.len(r).checked_sub(1)?;
+    let c = c.min(last);
+    let here = class(l, (r, c));
+    let (mut lo, mut hi) = (c, c);
+    while lo > 0 && class(l, (r, lo - 1)) == here {
+        lo -= 1;
+    }
+    while hi < last && class(l, (r, hi + 1)) == here {
+        hi += 1;
+    }
+    Some(((r, lo), (r, hi)))
+}
+
+/// From `p`, one `step` at a time while the class under it passes `go`.
+fn walk<L: Lines + ?Sized>(
+    l: &L,
+    mut p: Pos,
+    step: fn(&L, Pos) -> Option<Pos>,
+    go: impl Fn(Class) -> bool,
+) -> Pos {
+    while go(class(l, p)) {
+        match step(l, p) {
+            Some(n) => p = n,
+            None => break,
+        }
+    }
+    p
+}
+
+/// Past any blanks, then to the far end of the run found there.
+fn run_edge<L: Lines + ?Sized>(l: &L, p: Pos, step: fn(&L, Pos) -> Option<Pos>) -> Pos {
+    let mut p = walk(l, p, step, |k| k == Class::Space);
+    let run = class(l, p);
+    while let Some(n) = step(l, p) {
+        if !in_run(class(l, n), run, false) {
+            break;
+        }
+        p = n;
+    }
+    p
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use std::string::String;
+    use std::vec::Vec;
+
+    struct Text(Vec<Vec<char>>);
+
+    impl Text {
+        fn new(s: &str) -> Text {
+            Text(s.split('\n').map(|l| l.chars().collect()).collect())
+        }
+
+        /// `p` as an index into the text with its line breaks.
+        fn flat(&self, (r, c): Pos) -> usize {
+            self.0[..r].iter().map(|l| l.len() + 1).sum::<usize>() + c
+        }
+
+        fn unflat(&self, mut i: usize) -> Pos {
+            for (r, l) in self.0.iter().enumerate() {
+                if i <= l.len() {
+                    return (r, i);
+                }
+                i -= l.len() + 1;
+            }
+            panic!("past the end");
+        }
+    }
+
+    impl Lines for Text {
+        fn rows(&self) -> usize {
+            self.0.len()
+        }
+        fn len(&self, row: usize) -> usize {
+            self.0.get(row).map_or(0, Vec::len)
+        }
+        fn at(&self, row: usize, col: usize) -> Option<char> {
+            self.0.get(row)?.get(col).copied()
+        }
+    }
+
+    /// Every text of up to six characters over one of each class and a line
+    /// break, from every position, against the rules said another way: over
+    /// one flat string, a word starts where a non-blank follows another class
+    /// and ends where one is followed by another class.
+    #[test]
+    fn every_short_text_agrees_with_the_definition() {
+        let kind = |c: char| match c {
+            'a' => 1,
+            '.' => 2,
+            _ => 0,
+        };
+        let mut texts = 0;
+        let mut spans = 0;
+        for n in 0..=6u32 {
+            for code in 0..4usize.pow(n) {
+                let s: String = (0..n).map(|i| ['a', '.', ' ', '\n'][code / 4usize.pow(i) % 4]).collect();
+                let t = Text::new(&s);
+                let k: Vec<i32> = s.chars().map(kind).collect();
+                let n = k.len();
+                let starts = |q: usize, long: bool| {
+                    k[q] != 0 && (q == 0 || if long { k[q - 1] == 0 } else { k[q - 1] != k[q] })
+                };
+                let ends = |q: usize| k[q] != 0 && (q + 1 == n || k[q + 1] != k[q]);
+                for i in 0..=n {
+                    let p = t.unflat(i);
+                    let next = |f: &dyn Fn(usize) -> bool| (i + 1..n).find(|&q| f(q)).unwrap_or(n);
+                    assert_eq!(t.flat(word_forward(&t, p, false)), next(&|q| starts(q, false)), "w {s:?} {i}");
+                    assert_eq!(t.flat(word_forward(&t, p, true)), next(&|q| starts(q, true)), "W {s:?} {i}");
+                    assert_eq!(t.flat(word_end(&t, p)), next(&ends), "e {s:?} {i}");
+                    let back = (0..i).rev().find(|&q| starts(q, false)).unwrap_or(0);
+                    assert_eq!(t.flat(word_back(&t, p)), back, "b {s:?} {i}");
+                    let line = &t.0[p.0];
+                    let span = word_span(&t, p);
+                    assert_eq!(span.is_none(), line.is_empty(), "span {s:?} {i}");
+                    if let Some((lo, hi)) = span {
+                        spans += 1;
+                        let c = p.1.min(line.len() - 1);
+                        assert_eq!((lo.0, hi.0), (p.0, p.0));
+                        assert!(lo.1 <= c && c <= hi.1, "span {s:?} {i}");
+                        let run = kind(line[c]);
+                        assert!(line[lo.1..=hi.1].iter().all(|&x| kind(x) == run), "span {s:?} {i}");
+                        assert!(lo.1 == 0 || kind(line[lo.1 - 1]) != run, "span {s:?} {i}");
+                        assert!(hi.1 + 1 == line.len() || kind(line[hi.1 + 1]) != run, "span {s:?} {i}");
+                    }
+                    assert_eq!(next_pos(&t, p).map(|q| t.flat(q)), (i < n).then_some(i + 1));
+                    assert_eq!(prev_pos(&t, p).map(|q| t.flat(q)), i.checked_sub(1));
+                }
+                texts += 1;
+            }
+        }
+        assert_eq!(texts, 5461);
+        assert!(spans > 0);
+    }
+
+    #[test]
+    fn letters_digits_and_underscores_of_any_script_are_one_word() {
+        let t = Text::new("n\u{00FA}mero_7 \u{65E5}\u{672C}\u{8A9E}, \u{03B1}\u{03B2}");
+        assert_eq!(word_forward(&t, (0, 0), false), (0, 9));
+        assert_eq!(word_end(&t, (0, 0)), (0, 7));
+        assert_eq!(word_span(&t, (0, 10)), Some(((0, 9), (0, 11))));
+        assert_eq!(word_forward(&t, (0, 9), false), (0, 12), "the comma is its own word");
+        assert_eq!(word_forward(&t, (0, 9), true), (0, 14), "and part of a long one");
+    }
+
+    #[test]
+    fn every_kind_of_blank_parts_words() {
+        for blank in ['\t', '\r', '\u{A0}', '\u{3000}'] {
+            let t = Text(std::vec![std::vec!['a', blank, 'b']]);
+            assert_eq!(word_forward(&t, (0, 0), true), (0, 2), "{blank:?}");
+        }
+    }
+
+    #[test]
+    fn a_position_outside_the_text_is_answered_not_followed() {
+        let t = Text::new("ab");
+        assert_eq!(next_pos(&t, (5, 0)), None);
+        assert_eq!(word_forward(&t, (5, 0), false), (5, 0));
+        assert_eq!(word_span(&t, (5, 0)), None);
+        assert_eq!(word_span(&t, (0, 99)), Some(((0, 0), (0, 1))));
+    }
+}
