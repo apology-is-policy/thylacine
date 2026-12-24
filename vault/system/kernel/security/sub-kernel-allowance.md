@@ -59,9 +59,11 @@ cannot slip a handle through a gate that is being closed. That is the spec's
 
 The number comes before the lock because the handle table grows on demand
 ([[sub-kernel-handle]]): a table with no room allocates, and that may sleep.
-`handle_install_reserved` takes the handle-table lock alone and never sleeps,
-so it is what runs under the allowance lock. A revoke that won gives the
-number back. The order is `al->lock -> handle-table lock`; nothing takes them the other way round, so
+`handle_install_claimed` takes the handle-table lock alone and never sleeps,
+so it is what runs under the allowance lock. A DMA buffer is also a claim on the
+driver's account ([[sub-kernel-retention]]), and a claim allocates, so it is taken after the number
+and before the lock (`handle_claim`), and the install says it has been paid. A revoke that won gives
+both back, and a claim refused for want of memory gives back the number (`-T_E_NOMEM`). The order is `al->lock -> handle-table lock`; nothing takes them the other way round, so
 it is acyclic.
 
 **Revocation is folded into termination.** `proc_revoke_allowance` is called
@@ -171,7 +173,8 @@ only ([[sub-kernel-hwcap]]).
 `kernel/test/test_allowance.c` drives the gate, the commit, confer, clone and
 free, and, for each hardware create, the three refusals of authority -- no
 capability, outside the allowance, a revoke at the commit -- each one
-variable away from a create that commits.
+variable away from a create that commits. `allowance.dma_handle_pays_retention` asks what a narrowed
+commit costs: nothing when it fails, whichever way, and the buffer's size when it stands.
 
 ## Performance
 

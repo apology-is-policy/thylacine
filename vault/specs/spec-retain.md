@@ -43,8 +43,8 @@ not and settles. Every step under the account tree lock is one action.
 The memory order of `kernel/retain.c`, whose names and frees take no lock. A caller that forgets
 a step, but for the one fork it models. A limit that refuses, which comes with MM-2's last step.
 That the offer the claimer finds is the one it looked at, which is [[sub-kernel-mycelium]]'s. The
-list of holds in an address space, and an object that grows: the kernel tests and the host
-runs cover those.
+claim that several references share (`struct retain_hold`): a cut mapping's pieces, a registered
+buffer and its operations. The kernel tests and the host runs cover those.
 
 ## Action-site map
 

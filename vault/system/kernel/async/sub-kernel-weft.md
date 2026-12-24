@@ -88,10 +88,11 @@ take the one for the other.
 ([[sub-kernel-retention]]); without memory to record it, there is no share. `weft_share_claim_from`
 answers with that claim named, under the registry's lock, for its owner may be gone after. The
 caller settles it once it has claims of its own, or once it has let the Burrow go. A map makes two
-of those: a hold for the mapping, in the space, and one for the binding's pin (`weft_binding.hold`),
+of those: a hold for the mapping, in its descriptor, and one for the binding's pin (`weft_binding.hold`),
 since neither ends with the other. A withdrawn or orphaned share settles after its pin's drop
-(`share_let_go`). The reaper settles for the client whose memory it takes: the binding's hold after
-the unpin, and the mapping's through `addrspace_settle`. A zero Burrow has no claim: it is the
+(`share_let_go`). The reaper settles for the client whose memory it takes: the
+mapping's claim in the sweep's one `vma_gone_finish`, and then the binding's, which pays until its
+unpin. A zero Burrow has no claim: it is the
 client's private memory.
 
 Nothing transfers a region *handle* between Procs. The kernel maps both sides;

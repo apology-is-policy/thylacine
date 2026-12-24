@@ -22,6 +22,39 @@ needed the operator.
 
 
 ---
+## 2026-12-24 (corona, 19:11Z-19:49Z): the audit of steps (a) and (b), and a simpler mapping
+
+- **Round 1 came back dirty: one P0, one P2, six P3** (Opus 5.6 reviewing Opus 5.6, read only, at
+  e5e0de05f). The P0 (S29-457) was a merge's work: main had made `allowance_handle_alloc` reserve a
+  number and install into it, step (b) had made that install refuse claimed memory, and git joined
+  the two without a conflict. The first DMA buffer of any narrowed driver would have stopped the
+  machine. No test had been run on the merged tree, and none would have been needed to see it: the
+  callers of a function whose contract one side changed have to be read again after a merge.
+- **The P2 undid this morning's fix.** The claims of a space's mappings were in a list, searched at
+  every removal: half a second under `as->lock` for 32768 mappings (S29-458). The self-audit had
+  just taught that list whose each owed claim was. Both went: a mapping keeps its claim in its own
+  descriptor, and a removal hands its caller the Burrows to free and the claims to settle in one
+  record, in that order (`struct vma_gone`). Nothing is searched and nobody else can settle it.
+- A claim now walks a unit's list once and not once for each level, and a claimed object that
+  changes its size is a kernel fault: the code that allowed for it could not be reached and was wrong.
+- **The tests the round asked for.** `allowance.dma_handle_pays_retention`: a narrowed driver's
+  commit refused for memory, by a full table and by a revoke costs nothing and keeps no number.
+  `dma_map.each_remover_settles`: a detach, a munmap and both kinds of MAP_FIXED keep the claim
+  for one page of four and give it back with the last. `weft.map_pays_retention` has the
+  ring whose geometry is none. 86 planted faults, from 77, and 5 that stop the machine. The
+  registry has 2931 entries. On the host 43 of 43 faults are red; the last was an assertion that
+  only a process of its own can show.
+- **Text selection in a guest** (118e8ec08): five images, 12, 33, 11 and 42 checks, and none. The
+  fourth ended red on the scenario's own check: it looked for a failed command in the whole
+  transcript, and since 026c046ce the boot's shell tests print the same words (S29-460). It looks
+  from the login prompt on now; replaying the recorded log passes it to the end. The fifth is text
+  selection's own, and it stopped at the login: its `proc send` had replaced expect's, which the
+  library types the login with (S29-461). The dry run had passed because it stood in for that very
+  helper. It sources the real library now, fails the old scenario the same way, and passes the new
+  one with its 23 faults red; the form checker refuses the clash. So the feature is still unproven.
+- **Not done:** round 2, and any build or boot of steps (a) and (b) as a whole kernel.
+
+---
 ## 2026-12-24 (corona, 19:03Z-19:09Z): the self-audit of step (b) finds one
 
 - **An early refund.** `addrspace_settle` took every owed claim out of the space's list. A thread that

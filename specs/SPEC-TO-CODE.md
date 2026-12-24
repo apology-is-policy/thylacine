@@ -4008,7 +4008,7 @@ second invariant and why both buggy cfgs are judged on it.
   `anon_merge.another_space_is_never_extended`.
 - **`ZeroRead`** -> the same empty check, "a slot no mapping covers still
   holds a page (NoOrphan broken)", which needs `NoOrphan` on EVERY unmap path:
-  `kernel/burrow.c::burrow_unmap_reporting_in` now releases a plain ANON_LAZY
+  `kernel/burrow.c::burrow_unmap_gone_in` releases a plain ANON_LAZY
   mapping's slots before the remove, as the range detach does (OPEN-BUGS
   20:36Z). Witness: `anon_merge.unmap_releases_lazy_slots`.
 
@@ -4440,7 +4440,7 @@ of different sizes, a fixed tree of four accounts.
 | `Create`, `Reach` | a kernel call's own reference, before anybody can find the object through it |
 | `Take` | `kernel/retain.c::retain_take`, with `retain_prepare` before it; `retain_hold_new` for a claim that several references share |
 | `Publish` | the slot, the mapping, the binding or the registration: `handle_fill_locked`, `vma_retain_in`, `weft_share_register`, `loom_claim_bufs` before a set is shown |
-| `Name`, `Drop`, `Settle` | `retain_name`, the holder's own drop, `retain_settle`. In a handle table all three are `slot_left`; for a mapping the name is the hold, `vma_remove_in` takes the mapping off it, and `addrspace_settle` settles |
+| `Name`, `Drop`, `Settle` | `retain_name`, the holder's own drop, `retain_settle`. In a handle table all three are `slot_left`; for a mapping the name is the hold, `vma_free_deferred` drops the mapping's share of it, and `vma_gone_finish` settles what that ended |
 | `ObjectGone` | `retain_object_gone`: `burrow_free_internal`, `kobj_dma_free_internal`, `hypha_free` |
 | `GiveUp` | `retain_prepare` refused, or a call that failed before its claim |
 | `Look` | the first look of `mycelium_claim` (`claim_look_locked`): `handle_claim_name` on the maker's table |
@@ -4463,7 +4463,12 @@ pays after the maker has settled and the object has gone, and `retain_name_no_re
 
 **What it does not show.** That the offer found by the second look is the one that was
 judged; the kernel tests ask that (`mycelium.the_offer_may_go_between_the_looks`). The
-memory order of names and frees, which take no lock. An object that grows.
+memory order of names and frees, which take no lock. A claim that several references share
+(`struct retain_hold`): the model's holder has one reference to its claim, so it cannot show a piece
+of a mapping or an operation of a ring that puts a share it never got, or that the last of them is
+the one that settles. `retain.a_hold_is_one_claim_for_many`, `dma_map.buffer_pays_retention` and the
+Loom tests ask that, and `retain_hold_get` and `retain_hold_drop` stop the machine at a count that
+was already nothing. An object that changes its size, which stops it too.
 
 Gate: `specs/check-retain.sh`. Clean counts (distinct / generated):
 - `retain`: 130,144 / 714,207

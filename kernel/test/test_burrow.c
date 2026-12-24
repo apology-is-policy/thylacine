@@ -729,7 +729,7 @@ void test_burrow_settled_mapping_drop_defers_free(void) {
 // SYS_JIT_DESTROY refunds a code region's footprint only when both of its
 // unmaps succeed, and otherwise leaves the charge with the alias that survives,
 // for the retry or for exit to settle. That is sound only because every failure
-// return in burrow_unmap_reporting precedes that function's first mutation: a
+// return in burrow_unmap_gone_in precedes that function's first mutation: a
 // refused unmap is NO teardown, not a partial one, so the alias it names still
 // holds its mapping ref and the region cannot have been freed. That premise is
 // the fragile half -- a failure return added BELOW the mutation point would
@@ -748,7 +748,7 @@ void test_burrow_unmap_failure_leaves_mapping_attached(void) {
     TEST_ASSERT(attached >= 1, "the mapping must be attached before the refusals");
     burrow_charge_record(v, p, 1);
 
-    // burrow_unmap_reporting and its _in core refuse in nine places, all of
+    // burrow_unmap and its _gone_in core refuse in nine places, all of
     // them above the first mutation (the vma_uninstall_range_in call), which is
     // what the proof above rests on. One, the core's NULL address space, cannot
     // be reached through burrow_unmap: a live Proc's `as` is never NULL. Seven
@@ -811,7 +811,7 @@ void test_burrow_unmap_failure_leaves_mapping_attached(void) {
 }
 
 // The one unmap refusal that is load-bearing rather than defence-in-depth:
-// burrow_unmap_reporting's vma->vaddr_start != vaddr check. The geometry below
+// burrow_unmap_gone_in's vma->vaddr_start != vaddr check. The geometry below
 // is the probe for which it is the ONLY guard left -- a tail-aligned interior
 // page, whose want_end equals the VMA's own end, so the end-mismatch check
 // passes too. Delete the start check and this call stops refusing: it

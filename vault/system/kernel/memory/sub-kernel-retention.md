@@ -61,11 +61,11 @@ The claim (`retain.h`), written December 24 and not yet booted:
 - `retain_from` makes a claim from somebody else's name, for a caller that may not hold the object
   yet and so cannot ask it. The object and the claim that was named may both be gone. False, with
   nothing named, for want of memory.
-- An object that has grown is charged at its new size to everyone who still has a claim on it.
-- A hold (`retain_hold_new`) is one claim that several references share and the last settles. An
-  address space keeps its mappings' holds in `AddrSpace.holds`: a removal under `as->lock` leaves
-  the claim owed by the thread that removed the mapping, and that thread's `addrspace_settle` settles
-  it once the lock is dropped and the pages are free. A sibling's leaves it alone.
+- An object with a claim keeps its size. A take that finds another stops the machine.
+- A hold (`retain_hold_new`) is one claim that several references share and the last settles. Where
+  a reference ends under a lock, `retain_hold_drop` adds a hold that lost its last to a list of the
+  caller's, and `retain_settle_owed` settles that list after the unlock. A mapping keeps its hold in
+  its descriptor, and what a removal owes travels with the Burrows it must free ([[sub-kernel-vma]]).
 
 ## Mechanism
 
@@ -80,8 +80,7 @@ named claim. It is made at the first claim, so memory nobody shares costs nothin
 
 **Who takes one.** A handle to a DMA buffer, one for each slot; an open file with memory, one for
 each handle table, however many of its slots and offers name the file ([[sub-kernel-handle]]); a
-shared-in, waterhole or own DMA mapping, a hold in its address space ([[sub-kernel-addrspace]],
-[[sub-kernel-vma]]); a Weft share until its claimant has its own, and the claimant's binding
+shared-in, waterhole or own DMA mapping, a hold in its descriptor ([[sub-kernel-vma]]); a Weft share until its claimant has its own, and the claimant's binding
 ([[sub-kernel-weft]]); a Loom ring's registered buffer, a hold that its operations share
 ([[sub-kernel-loom]], [[sub-kernel-loom-pools]]). An offer's claimer pays before the maker stops
 ([[sub-kernel-mycelium]]), and a child before it can run. What an object is, and how large, is the
@@ -109,7 +108,7 @@ locks. Callers hold no Burrow, VMA, handle-table or driver lock at a take or a s
 A unit's count is atomic, so naming a claim and freeing the object take no lock and may run under
 any: a name because the object, held by the caller, keeps its unit; `retain_from` because the name
 does; the free because nobody else
-can reach the object's pointer any more. A list of holds is under its owner's lock.
+can reach the object's pointer any more. A list of owed holds is its caller's alone.
 
 The pins' tests run one at a time on the kernel test thread, and read
 `capacity_pool_charged` before and after, as `test_capacity.c` does.
@@ -128,13 +127,16 @@ decides on the figure.
 
 ## Performance
 
-A take or a settle walks the unit's list once for each level of the chain, at most 16, under one
+A take or a settle walks the unit's list once and finds the whole chain in it by depth, under one
 lock for the machine. The list is as long as the accounts that hold the object and their
 ancestors. Not measured.
 
 ## Prosecution
 
-Round owed, with the holders of section 16's step (b); see the row in `docs/AUDIT-TRIGGERS.md`.
+Round 1 (2026-12-24, steps (a) and (b), read only) found one P0, one P2 and six P3: a narrowed
+driver's handle commit reached an install that refuses claimed memory, a merge's doing; removing a
+mapping searched a list; and smaller ones of order and of tests. All are answered, and the mapping's
+side was rebuilt for it, so round 2 is owed; see the row in `docs/AUDIT-TRIGGERS.md`.
 
 On the host the claim, the accountant and `test_retain.c` run under ASan and UBSan with a lock that
 refuses nesting, allocation and freeing inside; 300 random runs over 14 accounts and 5 objects

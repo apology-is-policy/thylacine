@@ -1395,6 +1395,17 @@ static const char *map_retention(const struct share_pay *f, struct dev9p_priv *p
     MR(no == -1 && !priv->weft && kept(f->maker) == 0u && kept(f->taker) == 0u,
        "a map past the client's limit costs neither side");
 
+    // Plain memory is shared as a ring. One whose geometry is none is mapped before that is
+    // known, so its mapping goes again, and both claims with it.
+    struct Burrow *page = burrow_create_anon(PAGE_SIZE, false);
+    u64 ring = page ? weft_share_register(s, page) : 0;
+    if (page) burrow_unref(page);
+    struct test_retained shared = test_retained_now();
+    MR(ring && kept(f->maker) == 1u, "a page, shared");
+    MR(weft_map_claimed(c, priv, ring, 3, 0) == -1 && !priv->weft, "a ring of three entries is not bound");
+    MR(kept(f->maker) == 0u && kept(f->taker) == 0u && test_retained_now().holds == shared.holds &&
+       c->as->shared_map_pages == count, "and costs neither side");
+
     // Mapped: the server's own mapping, made without a claim here, is not what pays.
     s64 again = sys_weft_share_for_proc(s, WEFT_TEST_VA, 2u * PAGE_SIZE);
     MR(again > 0 && kept(f->maker) == 2u, "shared again");

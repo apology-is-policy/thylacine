@@ -361,21 +361,30 @@ payer. It is one of the `VMA_FLAG_STATE_MASK` bits.
 
 ### A mapping that keeps somebody's memory has a claim (MM-2, 2026-12-24)
 
-`VMA_FLAG_RETAINS` marks a mapping whose memory its space's page count does not pay for: a
-shared-in object, a waterhole, the Proc's own DMA buffer. The claim on its account is a hold in
-`AddrSpace.holds` ([[sub-kernel-retention]], [[sub-kernel-addrspace]]). `vma_retain_in` alone sets
-the flag, in the hold of `as->lock` that made the mapping, with a claim the caller took before the
-lock. `vma_remove_in` takes a flagged mapping off its hold; the piece that a cut leaves behind the hole
-is another mapping of the same hold. The hold's last mapping leaves it owed by the thread that
-removed it. A fork and a protect refuse every kind that has one. It is a
-`VMA_FLAG_STATE_MASK` bit.
+Some memory is not paid for by the page count of the space that maps it: a shared-in object, a
+waterhole, the Proc's own DMA buffer. Such a mapping has a claim on its Proc's account, a hold
+([[sub-kernel-retention]]) kept in its descriptor, `KeyedVma.hold`. `vma_retain_in` alone puts it
+there, in the hold of `as->lock` that made the mapping, with a claim the caller took before the
+lock. That order is also how `vma_alloc` knows to use the wide descriptor: the Burrow has been
+claimed. A piece that a cut leaves behind the hole shares the hold (`vma_alloc_piece`, which makes
+every cut's piece), and two mappings with different holds never merge. A fork refuses every kind that
+has one.
+
+**What a removal leaves.** An account may not be touched under `as->lock`, and a Burrow's free may
+sleep. So a removal adds both to a `struct vma_gone` of its caller's: the Burrows that lost their
+last mapping, and the holds that did. `vma_gone_finish`, after the unlock, frees the Burrows and
+then settles the claims, so the account pays until the pages have gone. The record is on the
+caller's stack and no other removal sees it. A free inline (`vma_free`) is for a mapping that has no claim,
+and stops the machine at one that ends there.
 
 ## Data structures
 
-A mapping whose Burrow has a `futex_id` has a larger descriptor, `struct KeyedVma`: a `struct
-Vma` first, then the two links of the space's `keyed` list, from a cache of its own. `vma_alloc`
-chooses by the Burrow, whose `futex_id` is set before anything can map it and never changes, so
-a free finds the cache the same way (and asks before it drops the Burrow). The links are in the
+A mapping whose Burrow has a `futex_id`, or a claim, has a larger descriptor, `struct KeyedVma`: a
+`struct Vma` first, then the two links of the space's `keyed` list and the mapping's hold, from a
+cache of its own. `vma_alloc` chooses by the Burrow. Its `futex_id` is set before anything can map
+it and never changes, but it can be claimed after it was mapped, so which descriptor a mapping has is asked
+of the slab (`kmem_cache_of`, [[sub-kernel-mm-slub]]): by a free, and by `vma_hold_at`, which
+answers NULL for one with no room. Only the first kind is in the `keyed` list. Links and hold are in the
 descriptor because such a mapping can be cut in two where nothing may fail.
 
 `struct Vma` is 64 bytes, pinned by `_Static_assert`, with `magic` at offset 0

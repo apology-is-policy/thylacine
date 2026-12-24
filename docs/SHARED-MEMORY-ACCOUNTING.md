@@ -630,8 +630,8 @@ changes when a decision first reads the ledger.
 account's is `-ESTALE` (operator vote 76), so a caller can tell a number closed and reused
 under it from a malformed record. 0 on a handle is `-EINVAL`: 0 is the self selector's word.
 
-`used` is the account's and its descendants', in bytes. Nothing charges `CLASS_RETAIN`
-or `CLASS_DEVICE` yet. `limit` is a class's nearest limit, the account's own or an
+`used` is the account's and its descendants', in bytes. `CLASS_RETAIN` is charged by the claims of
+section 16, and nothing charges `CLASS_DEVICE` yet. `limit` is a class's nearest limit, the account's own or an
 ancestor's, which is what bounds it. A class that meets none reads section 4's default: the
 pool for a RAM class, and all ones for device storage, which has no budget yet. `headroom` is the
 least of each class's room at its nearest limit, or at the root when it meets none, and the
@@ -807,9 +807,9 @@ the maker's (step (b) below), and by then the maker may have settled and the fil
 a path that forgot to claim is then counted as unpaired, where without the reference its settle
 could read a freed unit. `specs/retain.tla` shows both.
 
-Shared objects do not grow (section 3), but private memory that was registered once may, and
-be registered again while the first claim is still being settled. The new size is then charged
-to everyone with a membership, and that is what they get back.
+Shared objects do not grow (section 3), and nothing that can grow is claimed: a Loom buffer and a
+Weft ring are memory of a fixed block, and a reservation is neither. A claim on an object whose size
+has changed since its first is therefore a kernel fault and stops the machine.
 
 ### Taking a claim
 
@@ -821,17 +821,19 @@ reachable; if the operation fails later, it is dropped by the three steps.
 
 The tree lock is a leaf and nothing takes it under a Burrow, VMA, handle-table or driver lock
 (section 6). Step 3 runs outside those locks too. An unmap drops its references under
-`as->lock` and learns only there which mappings go, so it cannot name their claims first. The
-address space keeps the holds of its mappings in a list, by object: `vma_remove_in` takes one
-from the hold, one with none left is *owed*, and `addrspace_settle` settles what is owed once
-the lock is dropped and the removed Burrows are freed. A hold is owed by the thread that removed
-the last of its mapping, and that thread alone settles it: a sibling that settled it could do so
-while the pages are still being freed, which is step 3 before step 2. A caller that forgot would
-leave the account charged, and the space's end would stop the machine. A cut's tail piece shares
-its mapping's hold, which is why a mapping's claim is a hold at all.
+`as->lock` and learns only there which mappings go, so it cannot name their claims first. So a
+mapping carries its hold in its own descriptor, and a cut's tail piece shares it, which is why a
+mapping's claim is a hold at all. Only a mapping that can have a claim has room for one: `vma_alloc`
+asks whether the Burrow has been claimed, and the claim is taken before the mapping is made. What a
+removal leaves to be done after the unlock is one record of the remover's own, `struct vma_gone`:
+the Burrows that lost their last mapping, and the holds that did. `vma_gone_finish` frees the first
+and only then settles the second. No other thread can see that record, so nobody settles a claim
+while another is still freeing the pages, which is step 3 before step 2. (The first form of this
+was a list in the address space, searched by object at each removal. It cost half a second under
+`as->lock` for 32768 mappings, and it had to say whose each owed hold was.)
 
-A membership is found by walking the unit's list, which holds one entry for each account on
-the chains of its holders. That is as long as the number of Procs sharing the object in the
+The memberships of a chain are found in one walk of the unit's list, which holds one entry for each
+account on the chains of its holders. That is as long as the number of Procs sharing the object in the
 worst case, under one lock. Section 6 asks for a measurement before finer locking; (e) owes it.
 
 ### What must hold
@@ -851,9 +853,9 @@ two of this section's own: a claim kept in the object, and a chain charged only 
 
 | Holder | Claim | State on December 24 |
 | --- | --- | --- |
-| Shared-in VMA, waterhole mapping | hold in `AddrSpace.holds`, the mapping Proc's account | written |
+| Shared-in VMA, waterhole mapping | hold in the mapping (`struct KeyedVma`), its Proc's account | written |
 | Own DMA map | the same, by the DMA object's identity | written |
-| DMA handle, imported or created | `handle_alloc` to `handle_release_owner`, one for each slot | written |
+| DMA handle, imported or created | `handle_alloc`, or `handle_claim` before a narrowed driver's commit, to `handle_release_owner`; one for each slot | written |
 | Weft share slot | the sharer's, from `weft_share_register` until the claimant has its own | written |
 | Weft binding | hold in the binding, the mapper's account | written |
 | Loom registered buffer, private fixed buffer, pool member, per-operation pin | one hold for each table entry, which the operations share | written |

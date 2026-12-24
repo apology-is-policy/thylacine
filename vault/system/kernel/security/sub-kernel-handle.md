@@ -151,6 +151,9 @@ count.
   whether the table names the file already. If it does, the call's claim is spare. It is named in
   that same hold (`claim_spare_locked`), because a sibling may close the file once the lock drops,
   and settled after. A refusal gives back every claim the call took.
+  An install that must not fail refuses an object with memory (`handle_install_reserved` stops the
+  machine), unless its caller has paid: `handle_claim` before its locks, `handle_install_claimed`
+  under them, `handle_unclaim` if it does not come to that ([[sub-kernel-allowance]]).
 - **Out.** `slot_left` is the one way, for a close, a replacement and the table's own end: the claim
   is named, the file closed, the table's offers there ended, the reference dropped, the pages given
   back, the claim settled. Named after the close it would find nothing, since a waterhole's memory

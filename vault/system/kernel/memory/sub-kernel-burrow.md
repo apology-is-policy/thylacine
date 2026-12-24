@@ -51,16 +51,14 @@ the model.
 
 **Mapping** is `burrow_map(p, v, vaddr, length, prot)` / `burrow_unmap`, which
 install and remove a VMA and take the mapping ref as a side effect.
-`burrow_unmap_reporting` is that same removal with one extra out-parameter:
-whether *this* unmap was the drop that freed the pages. It exists because no
-caller can compute that beforehand — the Burrow's type does not say it, and a
-handle count sampled before the drop answers a different question — so the
-operation has to report its own effect. Resource accounting is its only caller.
-`burrow_unmap_in(as, ..)` / `burrow_unmap_reporting_in` are the same removal
-against an address space the caller names (2026-10-08): the Proc forms resolve
-`p->as` and call them. The weft reaper uses the space form, because it locked
+`burrow_unmap_in(as, ..)` is the same removal
+against an address space the caller names (2026-10-08): the Proc form resolves
+`p->as` and calls it. The weft reaper uses the space form, because it locked
 the space it found under the process table lock, and an exec may have moved the
 Proc to another by the time it unmaps.
+`burrow_unmap_gone_in(as, .., &gone)` leaves the Burrow's free and the end of the
+mapping's claim to the caller, after the unlock ([[sub-kernel-vma]]). It is the only form for a
+mapping that has a claim: the other two free inline, and stop the machine at one.
 `burrow_map_fixed(p, ..)` / `burrow_map_fixed_in(as, exempt, payer, v, vaddr,
 length, prot, burrow_offset, &out_free)` place a mapping at a caller-chosen
 address over whatever is there (the MAP_FIXED primitive; since B-1a'
@@ -117,8 +115,8 @@ locked pass), NULL-safe, unlinking as it goes.
 **Charge attribution** is `burrow_charge_record` plus the settled drops —
 `burrow_unref_settled` / `burrow_unref_settled_in` and
 `burrow_release_mapping_settled_deferred`, which settle the record inside the
-drop that decides it (AS-R9). They exist for the same reason
-`burrow_unmap_reporting` does, one axis over; see below.
+drop that decides it (AS-R9): no caller can compute beforehand whether its drop
+will be the one that frees the pages, so the operation reports its own effect; see below.
 
 `burrow_backing_pages(size)` reports what a region of that size actually
 **occupies**, which is not what it requests. Every resource-accounting site must
@@ -223,7 +221,7 @@ times to answer a question about something else, and it was wrong every time:
 
 Each was fixed the same way: **the property moved onto the object, minted by
 the kernel, unforgeable by the caller.** `BURROW_TYPE_CODE` carries
-executability. `burrow_unmap_reporting` reports its own effect. The charge
+executability. A settled drop reports its own effect. The charge
 record names its payer. The three landed independently, in different arcs, for
 different reasons — which is what makes the convergence worth writing down
 rather than treating as one design.
@@ -803,7 +801,7 @@ which is the point.
   claim of its own. Making the claim non-clearing lets two racing settlers both
   refund, which under-counts — the direction that breaks the bound.
 - **Never snapshot the VMA to reach the Burrow across an unmap.**
-  `burrow_unmap_reporting` frees the `Vma`, so `vma->burrow` dangles the moment
+  `burrow_unmap` frees the `Vma`, so `vma->burrow` dangles the moment
   it returns. Snapshot the Burrow pointer first.
 - **`charge_pages` is the sentinel, not `charge_as_id`.** Zero pages is
   "nothing held"; the id is the KEY -- the paying address space, never a pid,
@@ -814,7 +812,7 @@ which is the point.
 - **[[seam-kobj-handle-release]]** — the hardware-backed types hold a reference
   to a separately-refcounted object, so the user's handle to *that* object and
   the user's mapping of *this* Burrow can be dropped in either order.
-- `burrow_unmap` / `burrow_unmap_reporting` still match a VMA's range exactly;
+- `burrow_unmap` and its two space forms still match a VMA's range exactly;
   the range form is [[sub-kernel-vma]]'s `vma_detach_range_in`, which both
   detach syscalls use. The exact-match removers remain for the paths that own a
   whole mapping (the weft share, the hardware maps).
@@ -1035,7 +1033,7 @@ Burrow that ends short of the range grows (`pagemap_grow`, nodes charged to
 
 **NoOrphan on every unmap path.** Finding the slots empty is sound only if
 every path that unmaps a lazy range releases its slots first, and one did not:
-the exact-match unmap (`burrow_unmap_reporting_in`) removed the VMA and left
+the exact-match unmap (today `burrow_unmap_gone_in`) removed the VMA and left
 its resident slots in the Burrow. Its callers unmap a VA the kernel placed,
 but the Loom ring setup's three failure paths and weft map's failure and
 CAS-loser paths re-take `as->lock` between their map and their unmap, so a

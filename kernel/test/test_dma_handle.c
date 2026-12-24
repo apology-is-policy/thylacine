@@ -22,9 +22,13 @@
 #include <thylacine/dma_handle.h>
 #include <thylacine/handle.h>   // handle_alloc/close for the SYS_DMA_SEGMENTS legs
 #include <thylacine/errno.h>
+#include <thylacine/exec.h>
 #include <thylacine/extinction.h>
 #include <thylacine/memaccount.h>
 #include <thylacine/page.h>
+#include <thylacine/spoor.h>
+#include <thylacine/thread.h>
+#include <thylacine/vivarium.h>
 #include <thylacine/proc.h>
 #include <thylacine/types.h>
 #include <thylacine/vma.h>
@@ -259,6 +263,14 @@ void test_dma_map_proc_free_releases_kobj(void) {
                    "kobj freed after proc_free walks VMAs + Burrows");
 }
 
+// A buffer of four pages at `at` that nothing but its mapping keeps.
+static bool dma_mapped_alone(struct Proc *p, u64 at) {
+    struct KObj_DMA *kd = kobj_dma_create(TEST_DMA_SIZE_4PAGE, NULL);
+    hidx_t h = kd ? handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP, kd) : -1;
+    if (kd && h < 0) kobj_dma_unref(kd);
+    return h >= 0 && sys_dma_map_for_proc(p, (u64)h, at, VMA_PROT_RW) >= 0 && handle_close(p, h) == 0;
+}
+
 // A driver's buffer costs its account once, whatever names it: a handle, a mapping, the
 // pieces a mapping is cut into (SHARED-MEMORY-ACCOUNTING.md section 16).
 static const char *dma_retention(struct Proc *p, const struct MemoryAccount *mine) {
@@ -311,12 +323,7 @@ static const char *dma_retention(struct Proc *p, const struct MemoryAccount *min
        "the last piece gives it back");
 
     // Who removes a mapping pays until its pages have gone, whoever settles meanwhile.
-    kd = kobj_dma_create(len, NULL);
-    DR(kd, "a second buffer");
-    h = handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP, kd);
-    DR(h >= 0, "its handle");
-    kd = NULL;
-    DR(sys_dma_map_for_proc(p, (u64)h, at, VMA_PROT_RW) >= 0 && handle_close(p, h) == 0, "mapped alone");
+    DR(dma_mapped_alone(p, at), "a second buffer, mapped alone");
     struct vma_gone gone = { 0 }, other = { 0 };
     spin_lock(&p->as->lock);
     int rc = vma_detach_range_in(p->as, true, p, at, len, 0, &gone);
@@ -359,6 +366,55 @@ void test_dma_buffer_pays_retention(void) {
     TEST_EXPECT_EQ(left, 0ull, "a Proc's end gives back what it held");
     TEST_EXPECT_EQ(kobj_dma_live_count(), live, "and no buffer outlives it");
     TEST_ASSERT(test_retained_same(&was), "nor a claim, a record or the account");
+}
+
+// Each call that can take a mapping away gives its claim back, and only with the last piece.
+enum { BY_DETACH, BY_MUNMAP, BY_FIXED_MEMORY, BY_FIXED_FILE, REMOVERS };
+static bool removed_by(struct Proc *p, u32 door, hidx_t file, u64 at, u64 len) {
+    const u32 rw = (u32)(VIV_PROT_READ | VIV_PROT_WRITE);
+    switch (door) {
+    case BY_DETACH:       return sys_burrow_detach_for_proc(p, at, len) == 0;
+    case BY_MUNMAP:       return sys_munmap_range_for_proc(p, at, len) == 0;
+    case BY_FIXED_MEMORY: return sys_mmap_fixed_anon_for_proc(p, at, len, rw) == (s64)at;
+    default:              return sys_mmap_fixed_file_for_proc(p, at, (u64)file, len, rw, 0) == (s64)at;
+    }
+}
+static const char *removers_settle(struct Proc *p, const struct MemoryAccount *mine, hidx_t file) {
+    static const char *const kept[REMOVERS] = {
+        "a detach of one page keeps the claim", "a munmap of one page keeps the claim",
+        "MAP_FIXED memory over one page keeps the claim", "a MAP_FIXED file over one page keeps the claim" };
+    static const char *const settled[REMOVERS] = {
+        "a detach gives the claim back", "a munmap gives the claim back",
+        "MAP_FIXED memory gives the claim back", "a MAP_FIXED file gives the claim back" };
+    const u64 at = EXEC_USER_BURROW_BASE + 0x200000ull, len = TEST_DMA_SIZE_4PAGE;
+    struct test_retained none = test_retained_now();
+    u64 live = kobj_dma_live_count();
+    for (u32 door = 0; door < REMOVERS; door++) {
+        if (!dma_mapped_alone(p, at) || account_used(mine, CLASS_RETAIN) != 4u) return "a mapping that pays alone";
+        if (!removed_by(p, door, file, at + PAGE_SIZE, PAGE_SIZE))              return "the second page removed";
+        if (account_used(mine, CLASS_RETAIN) != 4u)                             return kept[door];
+        if (!removed_by(p, door, file, at, len))                                return "all four removed";
+        if (account_used(mine, CLASS_RETAIN) != 0u || !test_retained_same(&none)) return settled[door];
+        if (kobj_dma_live_count() != live)                                      return "and the buffer is gone";
+        if (sys_burrow_detach_for_proc(p, at, len) != 0)                        return "the range is empty again";
+    }
+    return NULL;
+}
+void test_dma_each_remover_settles(void) {
+    struct test_retained was = test_retained_now();
+    size_t size = 0;
+    struct Spoor *exe = exec_resolve_from_namespace(current_thread()->proc, "/bin/hello", 10, &size);
+    struct MemoryAccount *mine = account_child(account_root());
+    struct Proc *p = proc_alloc();
+    if (p && mine) test_proc_adopt(p, mine);
+    if (p) p->caps = CAP_HW_CREATE;
+    hidx_t file = p && exe ? handle_alloc(p, KOBJ_SPOOR, RIGHT_READ, exe) : -1;
+    if (exe && file < 0) spoor_clunk(exe);
+    const char *error = p && mine && file >= 0 ? removers_settle(p, mine, file) : "a Proc, its account and a file";
+    if (p) test_proc_free_drained(p);
+    if (mine) account_unref(mine);
+    TEST_ASSERT(error == NULL, error);
+    TEST_ASSERT(test_retained_same(&was), "no claim, record or account is left");
 }
 
 // =============================================================================

@@ -68,6 +68,10 @@ static BSS.
 
 **`holder` (MM-1).** The slab backref is `page->holder.slab_cache`, in a named union with a memory account sponsor, and only read after PG_SLAB. A slab comes from `alloc_pages` and is never sponsored, so a slab page never holds the other member: [[sub-kernel-accounts]].
 
+**`kmem_cache_of(obj)`** reads that backref for a caller that has two caches for one kind of object
+and an object from either ([[sub-kernel-vma]]). The object must be live. An address that is in no slab
+stops the machine.
+
 ## Data structures
 
 `struct kmem_cache`: sizes, `slab_order` (0 at v1.0 — single-page
