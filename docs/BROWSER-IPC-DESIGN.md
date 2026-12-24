@@ -1,7 +1,8 @@
 # How confined processes talk: hyphae, waterholes, and handing them over
 
 Status: RATIFIED by the operator on 2026-12-22, in seventeen votes (section 1). Sections 4 to
-10 are built; of section 11, the native library is.
+10 are built, and of section 11 the native library and Pouch. WebKit's part is written, and
+nothing builds it before WebCore is ported (B-5).
 Owner: leda. Work item: Boosty B-4 (`docs/browser-status.md`), handoff 067.
 Base: `main` at `b21eef8f1`, 2026-12-22.
 
@@ -443,7 +444,7 @@ The content process is assumed to be compromised. What it can do through a hypha
 | Never read | The chrome's writes answer `EAGAIN`. The chrome decides when to give up on the tab |
 | Send wrong lengths or nonsense | The kernel keeps message boundaries; the content is the receiver's to check, as today |
 | Offer things nobody wants | They count against the sender until dropped. The receiver holds and pays for nothing it did not claim |
-| Use up what the chrome may hold (section 9) | Only as far as the chrome claims. It states the largest size it accepts, and keeps its own allowance for each tab |
+| Use up what the chrome may hold (section 9) | Only as far as the chrome claims. WebKit's messages limit what a tab has sent and the chrome has not received yet (section 11). What the chrome keeps after that, a tab's pictures for example, is the chrome's to count (section 12) |
 | Offer something else than it says | The claim fails, because the receiver states kind, size and rights |
 | Write to memory given read-only | Refused in every path: write, map, raising a mapping |
 | Change shared memory after it was checked | **Possible.** A receiver copies what it is going to interpret before checking it, as WebKit's decoder does. Pixels that are only shown need no copy |
@@ -736,14 +737,30 @@ run loop waits with `poll` until the end is ready. It has no thread that sleeps 
 Closing its descriptor would not end such a read as long as somebody else holds the same
 end, and a hostile sender can keep a duplicate of the end that it gave away.
 
-WebKit closes a connection right after it has sent something, and expects that to arrive. By
-6.1 its files would not. So a connection that has ever offered a file closes in order: it
-finishes the message it was sending, sends a header alone, which means that it is closing,
-and throws away what still comes in until the other side has closed as well. That waits for
-the other side's connection queue, not for its main thread, and nobody waits for it. A
-hostile peer can hold it up for as long as it lives, which costs what an open connection does.
+A message that is too long for the queue's largest one goes in parts, one after the other. WebKit's
+Unix port puts it in shared memory. Here that would count against the sender until the other
+side takes it (section 9), and a tab that never does would use up what the network process may hold for
+all the others. The queue belongs to one connection, and a sender that finds it full waits. So a file is
+offered only for what a program shares itself.
 
-A message that cannot be sent, or whose claim fails, is the end of its connection: what was sent
+WebKit closes a connection right after it has sent something, and expects that to arrive. So a
+connection first sends what it was given before. If it has ever offered a file it then says that it
+is closing, because by 6.1 its offers end with it, and throws away what still comes in until the
+other side has closed as well. Nobody waits for any of this. It ends after ten seconds, whatever the
+other side does, and at most 32 connections of a process are in this state: one more closes the oldest.
+
+**One tab does not end another's connection for want of room.** What a process claims counts
+against it, so the files of one tab could leave no room for another's. The side that made a
+connection, for a tab the chrome, therefore reads ahead only so far. Once 64 files or 16 MiB have
+arrived that its threads have not received yet, the rest stays in the queue and counts against the sender.
+Eight times that is the limit for all connections of the process together, which leaves it a quarter of its
+handles for other things. While one of its threads waits for a reply or a message, which may be behind
+the others, the limit for that connection is four times as high. If a claim still finds no room (`EMFILE`,
+`ENOMEM`), the offer stands and the connection tries again, after a pause that grows from 1 to 16 ms. It
+reads nothing else meanwhile, and ends after ten seconds without success: one that stood still for ever
+would tell nobody.
+
+A message that cannot be sent, or whose claim is refused, is the end of its connection: what was sent
 before it arrives, and nothing after it does. A process can die at any moment, so every receiver
 copes with a stream that stops early. None copes with one that has a gap, and the messages after
 a gap can look like an attack. (WebKit's Unix port drops such a message and goes on.)
@@ -795,7 +812,9 @@ with "not supported", so ours take their place. What waits for B-5:
 | A process that sends files and exits | Its offers end with it (6.1). WebKit's helper processes close their connection and leave at once. They have to wait, for a limited time, until it is closed |
 | Starting a process with its end of a connection and no root | WebKit's launcher does not exist here yet |
 | Descriptors and threads | A connection has a thread and three descriptors, its end and the two of its run loop's wake-up pipe; a process has 1024. One of WebKit's tests opens 800 connections and has to be cut down |
-| Very large messages | A body over 32 KiB goes in shared memory, of which an address space may map 128 MiB in all. One that does not fit ends the connection |
+| What the chrome keeps of each tab | The messages are limited until they are received. Whether a picture, a buffer or a channel is kept after that, only the feature that keeps it knows. The chrome needs an allowance for each tab, and ends the tab that goes past it. The same holds for memory that it shares with a tab and the tab does not take |
+| A full handle table | Making or opening a connection then fails and says so. WebKit stops the process when it cannot make a thread or a semaphore, on every system. The chrome needs a limit on tabs that keeps it away from there |
+| Very large messages | A message has at most 128 MiB, and takes no more memory than twice what has arrived of it |
 
 One defect in the same code is fixed on the way: spawn lets a parent pass a `/srv` connection
 to a child, which `dup` and fork refuse and `specs/handles.tla` says cannot happen (OPEN-BUGS

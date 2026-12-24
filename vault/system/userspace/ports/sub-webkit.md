@@ -429,16 +429,25 @@ callback started it. `wtf/thylacine/HyphaCalls.{h,cpp}` holds the native calls t
 has no function for: make a hypha with a chosen queue, offer, claim, drop, and duplicate
 with fewer rights.
 
-**WebKit's messages over hyphae (B-4, patch 0008, eight files).**
+**WebKit's messages over hyphae (B-4, patch 0008, nine files).**
 `ConnectionThylacine.cpp` stands where `ConnectionUnix.cpp` stands elsewhere.
-One IPC message is one message of a hypha: a 24-byte header, a byte of rights for each
-attachment, and the body, which goes in shared memory when the whole exceeds the block
-size of the end (32 KiB). The files are offered first and the header carries the offer's
-number. A connection reads and writes without waiting, on its own queue. It ends in order: one that
-has offered files says that it is closing and keeps its end until the other side is
-closed, because its offers end with it. A message that cannot be sent, or whose files
+One IPC message is one or more messages of a hypha. Each has a 24-byte header; the first has a
+byte of rights for each attachment and as much of the body as fits in the block size of the
+end (32 KiB), the others have the rest. No body goes in shared memory, where it would count against
+the sender until a peer takes it. The files are offered first, the first header carries the offer's
+number, and the receiver claims them when the whole message is there. A connection reads and writes
+without waiting, on its own queue. When it is invalidated it sends what it was given before; one that
+has offered files then says that it is closing and keeps its end until the other side is
+closed, because its offers end with it. That lasts ten seconds at most, and for 32 connections of a
+process at once. A message that cannot be sent, or whose files
 cannot be claimed, ends the connection, so a receiver can see a stream stop early and
-never one with a gap. `IPCSemaphoreThylacine.cpp` is a hypha with the smallest queue, a
+never one with a gap. Want of room (`EMFILE`, `ENOMEM`) is not that: the message waits for up to
+ten seconds, and nothing overtakes it. The side that made the connection reads at most 64 files or
+16 MiB ahead of its receivers (`ConnectionReadAhead`, given back when a decoder goes), so what one
+hostile process sends cannot use up what this one may hold for others. In `Connection.cpp` the patch
+mends two faults of upstream's: an ordinary message with the flag "receive while waiting for a reply"
+made the receiver take a lock that it held, and messages that nobody would receive any more stayed
+after an invalidation. `IPCSemaphoreThylacine.cpp` is a hypha with the smallest queue, a
 signal one byte; the side that made it keeps both ends and signals both ways.
 `SharedMemoryUnix.cpp` makes a read-only handle by taking the write right off, which
 upstream's Unix ports leave open (their bug 131542).
@@ -604,8 +613,8 @@ gain needs a longer benchmark.
   sync after the write and before the publishing store; no tier drops a null
   check on a fault; a refused stub reaches a `CompileError` on every route.
 - The message layer (patches 0007 and 0008) has its own row. The other side may be
-  hostile: every field of a header can hold any value, a claim names exact rights and
-  kinds, and a body in shared memory is copied before it is read. Prosecute also that a
+  hostile: every field of a header can hold any value, and a claim names exact rights and
+  kinds. Prosecute also what a peer can make this process hold, how a closing connection ends, that a
   monitor is stopped before its descriptor closes, that no wake is lost between the
   loop's lock and `poll`, and that a claimed end is made not to wait by the side that
   claimed it.

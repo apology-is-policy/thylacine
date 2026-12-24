@@ -1,8 +1,8 @@
-From 6aeb914365699b717b1a3b6489b0b0341254368b Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Tue, 22 Dec 2026 20:08:55 +0100
-Subject: [PATCH] thylacine: B-4 the run loop waits on descriptors; the
- native calls for hyphae
+Date: Thu, 24 Dec 2026 19:14:38 +0100
+Subject: [PATCH] thylacine: B-4 the run loop waits on descriptors; the native
+ calls for hyphae
 
 WebKit's processes talk over hyphae (docs/BROWSER-IPC-DESIGN.md). A connection
 reads and writes on its own queue without waiting, so that queue's run loop has
@@ -11,7 +11,8 @@ to wait until a descriptor is ready.
 DescriptorMonitor is the generic run loop's counterpart of GSocketMonitor. A run
 loop that has no monitor waits on its condition as before. One that has some
 polls them and a pipe of its own, and another thread that changes the loop's
-state writes a byte there, only while the loop polls.
+state writes a byte there, only while the loop polls. A user that must not end
+the process for want of descriptors asks prepare() before its first monitor.
 
 HyphaCalls holds the four native calls that Pouch does not cover: make a hypha,
 offer files at an end, claim them at the other, and duplicate a descriptor with
@@ -20,12 +21,12 @@ fewer rights.
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
  Source/WTF/wtf/PlatformJSCOnly.cmake       |  12 ++
- Source/WTF/wtf/RunLoop.h                   |  19 ++
- Source/WTF/wtf/generic/DescriptorMonitor.h |  60 ++++++
- Source/WTF/wtf/generic/RunLoopGeneric.cpp  | 205 ++++++++++++++++++++-
+ Source/WTF/wtf/RunLoop.h                   |  20 ++
+ Source/WTF/wtf/generic/DescriptorMonitor.h |  64 ++++++
+ Source/WTF/wtf/generic/RunLoopGeneric.cpp  | 223 ++++++++++++++++++++-
  Source/WTF/wtf/thylacine/HyphaCalls.cpp    |  90 +++++++++
- Source/WTF/wtf/thylacine/HyphaCalls.h      |  85 +++++++++
- 6 files changed, 463 insertions(+), 8 deletions(-)
+ Source/WTF/wtf/thylacine/HyphaCalls.h      |  85 ++++++++
+ 6 files changed, 486 insertions(+), 8 deletions(-)
  create mode 100644 Source/WTF/wtf/generic/DescriptorMonitor.h
  create mode 100644 Source/WTF/wtf/thylacine/HyphaCalls.cpp
  create mode 100644 Source/WTF/wtf/thylacine/HyphaCalls.h
@@ -61,10 +62,10 @@ index fe97ed9c9c..62945dca5c 100644
          generic/RunLoopGeneric.cpp
      )
 diff --git a/Source/WTF/wtf/RunLoop.h b/Source/WTF/wtf/RunLoop.h
-index e29c37ed27..ca4018a206 100644
+index e29c37ed27..3fec0a725d 100644
 --- a/Source/WTF/wtf/RunLoop.h
 +++ b/Source/WTF/wtf/RunLoop.h
-@@ -391,9 +391,28 @@ private:
+@@ -391,9 +391,29 @@ private:
      };
      void runImpl(RunMode);
      bool populateTasks(RunMode, Status&, Deque<Ref<TimerBase::ScheduledTask>>&);
@@ -75,6 +76,7 @@ index e29c37ed27..ca4018a206 100644
 +#if OS(UNIX)
 +    friend class DescriptorMonitor;
 +    class DescriptorSource;
++    bool openWakePipe();
 +    void addDescriptorSource(Ref<DescriptorSource>&&);
 +    void removeDescriptorSource(DescriptorSource&);
 +    void pollDescriptors(RunMode, Status&);
@@ -82,9 +84,9 @@ index e29c37ed27..ca4018a206 100644
 +
 +    // Touched on the loop's own thread alone.
 +    Vector<Ref<DescriptorSource>> m_descriptorSources;
-+    int m_wakeReader { -1 };
 +
-+    // A thread that sees m_isPolling under the lock may write one byte here.
++    // Set once, under the lock. A thread that sees m_isPolling under the lock may write one byte.
++    int m_wakeReader { -1 };
 +    int m_wakeWriter { -1 };
 +    bool m_isPolling { false };
 +    bool m_isWakeSent { false };
@@ -95,10 +97,10 @@ index e29c37ed27..ca4018a206 100644
      Condition m_stopCondition;
 diff --git a/Source/WTF/wtf/generic/DescriptorMonitor.h b/Source/WTF/wtf/generic/DescriptorMonitor.h
 new file mode 100644
-index 0000000000..76a20559da
+index 0000000000..6127da7c0d
 --- /dev/null
 +++ b/Source/WTF/wtf/generic/DescriptorMonitor.h
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,64 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -143,6 +145,10 @@ index 0000000000..76a20559da
 +class DescriptorMonitor {
 +    WTF_MAKE_NONCOPYABLE(DescriptorMonitor);
 +public:
++    // Makes what the loop needs before its first monitor, from any thread. False when there are no
++    // descriptors left. start() has no such answer: it ends the process.
++    [[nodiscard]] WTF_EXPORT_PRIVATE static bool prepare(RunLoop&);
++
 +    WTF_EXPORT_PRIVATE DescriptorMonitor();
 +    WTF_EXPORT_PRIVATE ~DescriptorMonitor();
 +
@@ -160,7 +166,7 @@ index 0000000000..76a20559da
 +
 +using WTF::DescriptorMonitor;
 diff --git a/Source/WTF/wtf/generic/RunLoopGeneric.cpp b/Source/WTF/wtf/generic/RunLoopGeneric.cpp
-index 7ac74579c7..66f6db0a99 100644
+index 7ac74579c7..bc01daa3a3 100644
 --- a/Source/WTF/wtf/generic/RunLoopGeneric.cpp
 +++ b/Source/WTF/wtf/generic/RunLoopGeneric.cpp
 @@ -30,8 +30,20 @@
@@ -184,7 +190,7 @@ index 7ac74579c7..66f6db0a99 100644
  namespace WTF {
  
  static constexpr bool report = false;
-@@ -127,20 +139,194 @@ RunLoop::RunLoop() = default;
+@@ -127,20 +139,212 @@ RunLoop::RunLoop() = default;
  
  RunLoop::~RunLoop()
  {
@@ -267,17 +273,30 @@ index 7ac74579c7..66f6db0a99 100644
 +
 +WTF_MAKE_TZONE_ALLOCATED_IMPL(RunLoop::DescriptorSource);
 +
++// With the wake pipe, as many as poll() takes on Thylacine. It would refuse more, and the loop would
++// then neither wait nor call anyone.
++static constexpr size_t maxDescriptorSources = 63;
++
++bool RunLoop::openWakePipe()
++{
++    Locker locker { m_loopLock };
++    if (m_wakeReader >= 0)
++        return true;
++    std::array<int, 2> ends;
++    if (pipe(ends.data()))
++        return false;
++    for (int end : ends)
++        RELEASE_ASSERT(setCloseOnExec(end) && setNonBlock(end));
++    m_wakeReader = ends[0];
++    m_wakeWriter = ends[1];
++    return true;
++}
++
 +void RunLoop::addDescriptorSource(Ref<DescriptorSource>&& source)
 +{
 +    releaseAssertIsCurrent(*this);
-+    if (m_wakeReader < 0) {
-+        std::array<int, 2> ends;
-+        RELEASE_ASSERT(!pipe(ends.data()));
-+        for (int end : ends)
-+            RELEASE_ASSERT(setCloseOnExec(end) && setNonBlock(end));
-+        m_wakeReader = ends[0];
-+        m_wakeWriter = ends[1];
-+    }
++    RELEASE_ASSERT(openWakePipe());
++    RELEASE_ASSERT(m_descriptorSources.size() < maxDescriptorSources);
 +    m_descriptorSources.append(WTF::move(source));
 +}
 +
@@ -288,8 +307,8 @@ index 7ac74579c7..66f6db0a99 100644
 +    m_descriptorSources.removeFirstMatching([&](auto& other) {
 +        return other.ptr() == &source;
 +    });
- }
- 
++}
++
 +// Waits as populateTasks() does without descriptors, and also until one is ready. The wake byte is
 +// for a thread that changes the loop's state after the lock is dropped here and before poll() sleeps.
 +void RunLoop::pollDescriptors(RunMode runMode, Status& statusOfThisLoop)
@@ -329,8 +348,8 @@ index 7ac74579c7..66f6db0a99 100644
 +
 +    for (size_t i = 0; i < m_descriptorSources.size(); ++i)
 +        m_descriptorSources[i]->setReadyEvents(descriptors[i + 1].revents);
-+}
-+
+ }
+ 
 +void RunLoop::dispatchReadyDescriptors()
 +{
 +    // A callback may stop any source, start another, or run a nested loop that polls again.
@@ -339,6 +358,11 @@ index 7ac74579c7..66f6db0a99 100644
 +        if (short readyEvents = source->takeReadyEvents())
 +            source->call(readyEvents);
 +    }
++}
++
++bool DescriptorMonitor::prepare(RunLoop& runLoop)
++{
++    return runLoop.openWakePipe();
 +}
 +
 +DescriptorMonitor::DescriptorMonitor() = default;
@@ -385,7 +409,7 @@ index 7ac74579c7..66f6db0a99 100644
          MonotonicTime sleepUntil = MonotonicTime::infinity();
          if (!m_schedules.isEmpty())
              sleepUntil = m_schedules.first()->scheduledTimePoint();
-@@ -228,6 +414,9 @@ void RunLoop::runImpl(RunMode runMode)
+@@ -228,6 +432,9 @@ void RunLoop::runImpl(RunMode runMode)
                  scheduleWithLock(task.get());
              }
          }
@@ -395,7 +419,7 @@ index 7ac74579c7..66f6db0a99 100644
          performWork();
      }
  }
-@@ -255,14 +444,14 @@ void RunLoop::stop()
+@@ -255,14 +462,14 @@ void RunLoop::stop()
      Status* status = m_mainLoops.last();
      if (*status != Status::Stopping) {
          *status = Status::Stopping;
@@ -510,7 +534,7 @@ index 0000000000..5c07c5c300
 +#endif // OS(THYLACINE)
 diff --git a/Source/WTF/wtf/thylacine/HyphaCalls.h b/Source/WTF/wtf/thylacine/HyphaCalls.h
 new file mode 100644
-index 0000000000..944a3418c9
+index 0000000000..9e5caff7c6
 --- /dev/null
 +++ b/Source/WTF/wtf/thylacine/HyphaCalls.h
 @@ -0,0 +1,85 @@
@@ -580,7 +604,7 @@ index 0000000000..944a3418c9
 +
 +constexpr uint64_t closeOnExec = 1;
 +
-+// Every call answers a negated errno when it fails.
++// Every call answers a negated errno when it fails, but duplicateWithRights() often only -1.
 +
 +// Two ends, whose queues hold queueSize bytes for each direction.
 +WTF_EXPORT_PRIVATE int64_t create(uint64_t flags, size_t queueSize, int (&ends)[2]);
@@ -599,6 +623,3 @@ index 0000000000..944a3418c9
 +} // namespace WTF::Hypha
 +
 +namespace Hypha = WTF::Hypha;
--- 
-2.43.0
-
