@@ -490,7 +490,15 @@ Three things about that set are not guessable and cost a round each:
   threads go on. Applied to 0024's tree, the emitted file gives the tree
   `763485ee8ff1e9593e105ab707ee65d4b9c9ff5d`, the commit's own.
 
-  **Both are in the archives only once they are built again.** `libOSMesa.a` in
+- `0026` — a buffer's guest memory is paid for by its program. `warp_bo_create` names
+  a voucher on the program's own memory account in the `create3d` line, one voucher
+  for buffer after buffer (Thylacine's SHARED-MEMORY-ACCOUNTING.md section 17).
+  Written against the files that this series makes, not in a whole Mesa tree: apply it
+  there and note the tree's hash here at the next build. `tools/test-warp-client.py`
+  makes those files from the series and runs the client on the host, on every build,
+  so a patch that no longer applies to them fails there.
+
+  **0024 to 0026 are in the archives only once they are built again.** `libOSMesa.a` in
   `build/clade/gl/` and the Venus set in `build/clade/venus/` hold their own copy
   of the client, and every program linked from them does too.
 

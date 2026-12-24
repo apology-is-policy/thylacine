@@ -1046,12 +1046,24 @@ What a line without a voucher gets is tapestryd's own cost, as before. Until tha
 own, section 5's rule, that the operating budget is no excuse for unlimited client-selected surfaces,
 holds for the programs that use the library and not against one that writes the lines itself.
 
-### Owed
+### The use: a GPU buffer
 
-A GPU buffer (`FUND_GPU_BO`) that a client has tapestryd allocate still comes without a voucher: they
-are many and small, so one voucher for a context, topped up, is the shape. The line that makes a
-buffer would name it with the same word. A client keeps one for its context, draws on it buffer by
-buffer, and makes the next when what is left is less than the next buffer takes.
+The guest memory of a GPU buffer, and of a ring that has any, is allocated by tapestryd too
+(`FUND_GPU_BO`), and the line that asks for it takes the same word: `create3d ... <size>` on a buffer's
+ctl and `<bytes> <ridx>` on `ring/new` (GPU-DESIGN 4.1). Buffers are many and small, so a client keeps one voucher for its context, draws on it
+buffer by buffer, and makes the next when what is left is less than the next buffer takes.
+
+Mesa's client does that (`bo_pay` in `usr/ports/mesa/patches/0026`), with a voucher of one kernel
+block, 2 MiB, or of just the buffer when the account has no room for a block. It counts a buffer off
+before the answer: a create that the device refused has spent the voucher, one that tapestryd
+refused has not, and the answer does not say which. So tapestryd never finds the voucher short, and
+the close gives back what was not spent. `tools/test-warp-client.py` runs that client against the
+kernel's own `kobj_dma_plan_pages`.
+
+Neither half has run in a guest. `warp-prove fund` is the server's proof and needs a GL host, and Mesa pays only
+once its archives are built again: until then its lines come without the word.
+
+### Owed
 
 What a line without a voucher may get. `halcyon layout restore` still sends one, for a placeholder that
 lives for a moment, and the test programs send some. Two forms, neither decided: tapestryd refuses

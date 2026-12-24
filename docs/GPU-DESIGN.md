@@ -291,6 +291,16 @@ the hot path riding Loom exactly as presents already do.
       fence                    # multishot LOOM_OP_READ: completion stream
 ```
 
+**Who pays for a buffer's guest memory** (2026-12-24). As built, the line that has a buffer allocated is `create3d
+<target> <format> <bind> <w> <h> <d> <array> <last_level> <samples> <flags> <size>`, and a ring's is
+`<bytes> <ridx> [host3d]`. tapestryd allocates the memory, and the client that asked pays for it when the
+line ends with `fund=<16 hex digits>`, the number of a voucher that it set aside on this connection, as a
+surface's lines do (TAPESTRY.md 18.3a). One voucher may pay for buffer after buffer. `E_NOMEM` when it has
+less left than the buffer takes; `E_INVAL` for a number that is none of this connection's, a
+malformed word, a second one, or one on a `host3d` ring, which takes no memory of the guest's. tapestryd
+does not pay in place of a voucher that does not; a line without the word is its own cost, as all
+were before. The caps of a context (`WARP_CTX_BACKING_MAX`) hold either way.
+
 Why this shape rather than a syscall family: it inherits per-Proc namespace
 scoping (a Proc that cannot see the tree has no GPU authority — I-1/I-28 do the
 access control for free), it is introspectable, and it costs no new kernel ABI

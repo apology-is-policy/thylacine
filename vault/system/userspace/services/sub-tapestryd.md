@@ -3,7 +3,7 @@ id: sub-tapestryd
 type: sub
 title: "tapestryd — the compositor: the weave lifecycle, the present engine, and the retire ordering"
 parent: moc-userspace
-code: [usr/ports/mesa/test/memory-spent.c, usr/tapestryd/src/epoch.rs, usr/tapestryd/src/pointer.rs, usr/tapestryd/src/display_stall.rs, usr/tapestryd/src/owed.rs, tools/interactive/ls-halcyon-login-close.exp, tools/interactive/ls-gfx-console-close.exp, tools/interactive/ls-halcyon-scale-fitted.exp, tools/interactive/ls-display-follow-declared.exp, tools/interactive/ls-display-follow.exp, tools/interactive/rfb_resize.py, usr/tapestryd/src/storage.rs, usr/kaua-term-probe/src/storage.rs, usr/kaua-term-probe/src/fund.rs, tools/interactive/tapestry-storage.exp, usr/kaua-term-probe/src/seat_control.rs, usr/kaua-term-probe/src/admission.rs, tools/interactive/interaction-seat.exp, usr/tapestryd/src/seat_coordinator.rs, usr/tapestryd/src/interaction.rs, usr/tapestryd/src/server.rs, usr/tapestryd/src/gpu.rs, usr/tapestryd/src/pane.rs, usr/tapestryd/src/va.rs, usr/tapestryd/src/input.rs, usr/tapestryd/src/main.rs, usr/tapestryd/src/chords.rs, usr/tapestryd/src/keymap.rs, usr/tapestryd/Cargo.toml, usr/tapestryd/src/motion.rs, usr/tapestryd/src/bound.rs, usr/tapestryd/src/lib.rs, usr/tapestryd/src/frame_clock.rs, usr/tapestryd/src/warp_ids.rs]
+code: [usr/ports/mesa/test/memory-spent.c, usr/tapestryd/src/epoch.rs, usr/tapestryd/src/pointer.rs, usr/tapestryd/src/display_stall.rs, usr/tapestryd/src/owed.rs, tools/interactive/ls-halcyon-login-close.exp, tools/interactive/ls-gfx-console-close.exp, tools/interactive/ls-halcyon-scale-fitted.exp, tools/interactive/ls-display-follow-declared.exp, tools/interactive/ls-display-follow.exp, tools/interactive/rfb_resize.py, usr/tapestryd/src/storage.rs, usr/kaua-term-probe/src/storage.rs, usr/kaua-term-probe/src/fund.rs, usr/warp-prove/src/fund.rs, tools/warp/warp-fund.exp, tools/host-tests/warp-client.c, tools/test-warp-client.py, tools/interactive/tapestry-storage.exp, usr/kaua-term-probe/src/seat_control.rs, usr/kaua-term-probe/src/admission.rs, tools/interactive/interaction-seat.exp, usr/tapestryd/src/seat_coordinator.rs, usr/tapestryd/src/interaction.rs, usr/tapestryd/src/server.rs, usr/tapestryd/src/gpu.rs, usr/tapestryd/src/pane.rs, usr/tapestryd/src/va.rs, usr/tapestryd/src/input.rs, usr/tapestryd/src/main.rs, usr/tapestryd/src/chords.rs, usr/tapestryd/src/keymap.rs, usr/tapestryd/Cargo.toml, usr/tapestryd/src/motion.rs, usr/tapestryd/src/bound.rs, usr/tapestryd/src/lib.rs, usr/tapestryd/src/frame_clock.rs, usr/tapestryd/src/warp_ids.rs]
 audit: hard
 guarded-by: [inv-i40, inv-i5, inv-i34, inv-i1, inv-i45, inv-i9]
 validated-by: [spec-tapestry-storage, spec-tapestry-present, prose, gate-smp]
@@ -179,6 +179,19 @@ again. One offer for each acknowledged size; hiding the pane ends the wait too. 
 Witnesses: the host tests `a_resume_at_another_size_is_offered_again_after_the_new_one` and
 `hiding_ends_the_wait_for_a_size`, four planted faults, each red; in the guest `tapestry-storage`, whose storage probe and
 `sdl-probe` read their own account beside each step.
+
+**A GPU buffer's guest memory** (`wbo_create`) and a guest ring's (`wring_mint`) take the word too, at the end of
+their lines (GPU-DESIGN 4.1), and `Funding::gpu_buffer` allocates for both. One voucher may pay for many
+buffers, so a refusal for the voucher is told apart: `E_NOMEM` when it has less left than the buffer
+takes, and `E_IO` for whatever else the kernel refuses a buffer, as before (`E_NOMEM` for a ring). The
+device having no room for the resource is `E_NOMEM` as well, as it was (`mint_errno`). A refusal for the voucher is counted and named once per context as the others are
+(`WDIAG_VOUCHER`), and uses up the buffer's record. A create that the device refuses after the allocation
+has spent the voucher; the pages go back to the client's account and not to the voucher. A `host3d` ring
+with the word is `E_INVAL`. Mesa's client keeps one voucher for its context (patch 0026).
+
+Witnesses: `warp-prove fund` reads its own account round every step on the GL host
+(`tools/warp-host.sh fund`; not run yet), and `tools/test-warp-client.py` compiles Mesa's client from the patch
+series against a server, an account and the kernel's own rounding, on every build, with ten mutants.
 
 ## Ordered ownership journal
 

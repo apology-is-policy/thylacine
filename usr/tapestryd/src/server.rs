@@ -101,7 +101,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use libhalcyon::fund::WEAVE_SLOTS;
-use libthyla_rs::account::{AccountOutcome, FUND_WEAVE};
+use libthyla_rs::account::{AccountOutcome, FUND_GPU_BO, FUND_WEAVE, REASON_ACCOUNT_LIMIT};
 use libthyla_rs::ninep as p9;
 use libthyla_rs::time::Instant;
 use libthyla_rs::{
@@ -3306,8 +3306,7 @@ impl Comp {
         let handle = match fund {
             None => unsafe { t_dma_create_weave(size, rights) },
             Some(f) => {
-                let mut out = AccountOutcome::default();
-                let rc = t_allocate_funded(f.conn as i32, FUND_WEAVE, f.id, size, rights as u32, &mut out);
+                let (rc, out) = f.allocate(FUND_WEAVE, size, rights);
                 if rc < 0 {
                     say!("tapestryd: surface {} {}x{}: its voucher does not pay for {} bytes: {} reason {}",
                         n, w, h, size, rc, out.reason);
@@ -13088,6 +13087,7 @@ impl Comp {
     const WDIAG_CTL_NOT_VIRGL: u32 = 15;
     const WDIAG_RECORD_VANISHED: u32 = 16;
     const WDIAG_HOST_SHARE: u32 = 17;
+    const WDIAG_VOUCHER: u32 = 18;
 
     /// #218 one-shot diagnostic: the FIRST refused build per ctx names the
     /// failing arm + its parameters. Gated on the ctx latch, never the
@@ -13164,6 +13164,7 @@ impl Comp {
         samples: u32,
         flags: u32,
         size: u64,
+        fund: Option<Funding>,
     ) -> Result<(), u32> {
         if size == 0 || size % PAGE != 0 {
             self.wbo_diag_once(
@@ -13406,22 +13407,17 @@ impl Comp {
         {
             return Err(E_AGAIN);
         }
-        let fd = unsafe { t_dma_create_gpu_bo(size, T_RIGHT_READ | T_RIGHT_WRITE | T_RIGHT_MAP) };
-        if fd < 0 {
-            self.wbo_diag_once(
-                ctx_pub,
-                conn,
-                Self::WDIAG_DMA_CREATE,
-                "dma-create",
-                fd,
-                format,
-                w,
-                h,
-                last_level,
-                size,
-            );
-            return Err(E_IO);
-        }
+        let fd = match Funding::gpu_buffer(fund, size) {
+            Ok(fd) => fd,
+            Err((errno, rc)) => {
+                let (arm, why) = match fund {
+                    None => (Self::WDIAG_DMA_CREATE, "dma-create"),
+                    Some(_) => (Self::WDIAG_VOUCHER, "voucher"),
+                };
+                self.wbo_diag_once(ctx_pub, conn, arm, why, rc, format, w, h, last_level, size);
+                return Err(errno);
+            }
+        };
         let mut segs = [Seg::default(); WEAVE_MAX_SEGS];
         let (va, nsegs) = self
             .map_in_window(fd, size, "warp bo", &mut segs)
@@ -13787,18 +13783,21 @@ impl Comp {
     /// The `ring/new` write verb: `"<bytes> <ring_idx>"` (the V-3a guest-blob
     /// ring) or `"<bytes> <ring_idx> host3d"` (the Model B HOST3D ring under the
     /// client's venus device-ctx). ADD, not replace: a bare form stays the
-    /// coherent guest-blob ring; an unknown third token is rejected.
-    fn wring_mint_verb(&mut self, ctx_pub: u32, conn: u64, data: &[u8]) -> Result<(), u32> {
+    /// coherent guest-blob ring; an unknown third token is rejected. The V-3a form may end with
+    /// the word that names who pays, a voucher of the connection whose server's end `handle` is;
+    /// the other takes no memory of the guest's, so there is nothing to pay for.
+    fn wring_mint_verb(&mut self, ctx_pub: u32, conn: u64, handle: i64, data: &[u8]) -> Result<(), u32> {
         let s = core::str::from_utf8(data).map_err(|_| p9::E_INVAL)?;
         let mut it = s.split_ascii_whitespace();
         let bytes: u64 = it.next().and_then(|t| t.parse().ok()).ok_or(p9::E_INVAL)?;
         let ridx: u32 = it.next().and_then(|t| t.parse().ok()).ok_or(p9::E_INVAL)?;
-        let host3d = match it.next() {
-            None => false,
-            Some("host3d") => true,
-            Some(_) => return Err(p9::E_INVAL),
-        };
-        self.wring_mint(ctx_pub, conn, bytes, ridx, host3d)
+        let mut it = it.peekable();
+        let host3d = it.next_if_eq(&"host3d").is_some();
+        let fund = Funding::tail(handle, it)?;
+        if host3d && fund.is_some() {
+            return Err(p9::E_INVAL);
+        }
+        self.wring_mint(ctx_pub, conn, bytes, ridx, host3d, fund)
     }
 
     /// Lazily create + return this warp ctx's VENUS device-ctx (Model B). The
@@ -13911,6 +13910,7 @@ impl Comp {
         bytes: u64,
         ridx: u32,
         host3d: bool,
+        fund: Option<Funding>,
     ) -> Result<(), u32> {
         if bytes == 0 || bytes % PAGE != 0 || bytes > WARP_RING_MAX {
             return Err(p9::E_INVAL);
@@ -13949,10 +13949,7 @@ impl Comp {
         if self.gpu.blob && self.gpu.engine == Engine::Stalled {
             return Err(E_AGAIN);
         }
-        let fd = unsafe { t_dma_create_gpu_bo(bytes, T_RIGHT_READ | T_RIGHT_WRITE | T_RIGHT_MAP) };
-        if fd < 0 {
-            return Err(p9::E_NOMEM);
-        }
+        let fd = Funding::gpu_buffer(fund, bytes).map_err(|(e, _)| if e == E_IO { p9::E_NOMEM } else { e })?;
         // A ring is capped at WARP_RING_MAX (1 MiB), which a _Static_assert-
         // equivalent bound keeps under SKEIN_BLOCK, so it is single-block by
         // construction -- which is what the blob path below REQUIRES, since
@@ -15631,7 +15628,7 @@ impl Comp {
             Some(s) => s,
             None => return, // just minted -> unreachable
         };
-        if let Err(e) = self.wring_mint(ctx_pub, SELFTEST_CONN, PAGE, 0, true) {
+        if let Err(e) = self.wring_mint(ctx_pub, SELFTEST_CONN, PAGE, 0, true, None) {
             self.wctx_finish(slot, false);
             say!(
                 "tapestryd: warp host3d-ring skipped (host3d mint refused e={}) -- non-venus device",
@@ -15737,7 +15734,7 @@ impl Comp {
             None => return, // just minted -> unreachable
         };
         if self
-            .wring_mint(ctx_pub, SELFTEST_CONN, PAGE, 0, true)
+            .wring_mint(ctx_pub, SELFTEST_CONN, PAGE, 0, true, None)
             .is_err()
         {
             self.wctx_finish(slot, false);
@@ -15754,7 +15751,7 @@ impl Comp {
         // The load-bearing assertion: ridx 0 re-mints now that the slot is free
         // (E_INVAL "already minted" here is the exact F1 divergence).
         let remint_ok = self
-            .wring_mint(ctx_pub, SELFTEST_CONN, PAGE, 0, true)
+            .wring_mint(ctx_pub, SELFTEST_CONN, PAGE, 0, true, None)
             .is_ok();
         self.wctx_finish(slot, false);
         if destroyed && slot_freed && remint_ok {
@@ -17171,6 +17168,33 @@ impl Funding {
     fn tail<'a>(conn: i64, words: impl Iterator<Item = &'a str>) -> Result<Option<Funding>, u32> {
         let id = libhalcyon::fund::tail(words).map_err(|_| p9::E_INVAL)?;
         Ok(id.map(|id| Funding { conn, id }))
+    }
+
+    /// The object of `kind` that this pays for: its handle, or the refusal and what it was about.
+    fn allocate(self, kind: u32, size: u64, rights: u32) -> (i64, AccountOutcome) {
+        let mut out = AccountOutcome::default();
+        (t_allocate_funded(self.conn as i32, kind, self.id, size, rights, &mut out), out)
+    }
+
+    /// The memory of a GPU buffer: `fund` pays for it, and without one it is the compositor's own
+    /// cost. A refusal is the client's answer and the kernel's: `E_NOMEM` when the voucher has less
+    /// left than the buffer takes, for a client that draws on one voucher for many buffers makes
+    /// the next then; `E_INVAL` when the connection has no such voucher; `E_IO` for the rest.
+    fn gpu_buffer(fund: Option<Funding>, size: u64) -> Result<i64, (u32, i64)> {
+        let rights = T_RIGHT_READ | T_RIGHT_WRITE | T_RIGHT_MAP;
+        let (rc, reason) = match fund {
+            None => (unsafe { t_dma_create_gpu_bo(size, rights) }, 0),
+            Some(f) => {
+                let (rc, out) = f.allocate(FUND_GPU_BO, size, rights);
+                (rc, out.reason)
+            }
+        };
+        match rc {
+            0.. => Ok(rc),
+            E_STALE => Err((p9::E_INVAL, rc)),
+            _ if reason == REASON_ACCOUNT_LIMIT => Err((p9::E_NOMEM, rc)),
+            _ => Err((E_IO, rc)),
+        }
     }
 }
 
@@ -19682,7 +19706,7 @@ impl Conn {
                         Err(e) => self.err(tag, e),
                     }
                 }
-                WFK_RING_NEW => match comp.wring_mint_verb(id, self.conn_id, a.data) {
+                WFK_RING_NEW => match comp.wring_mint_verb(id, self.conn_id, self.handle, a.data) {
                     Ok(()) => p9::build_rwrite(&mut self.out_buf, tag, a.count),
                     Err(e) => self.err(tag, e),
                 },
@@ -20275,6 +20299,7 @@ impl Conn {
         let samples = arg("samples")? as u32;
         let flags = arg("flags")? as u32;
         let size = arg("size")?;
+        let fund = Funding::tail(self.handle, it)?;
         let ctx_pub = comp
             .wbo(id, self.conn_id)
             .map(|(c, _)| c.pub_id)
@@ -20295,6 +20320,7 @@ impl Conn {
             samples,
             flags,
             size,
+            fund,
         )
     }
 

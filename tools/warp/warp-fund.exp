@@ -1,0 +1,42 @@
+#!/usr/bin/expect -f
+# Who pays for a GPU buffer's guest memory, on the GL host (SHARED-MEMORY-ACCOUNTING.md section 17):
+# boot the virtio-gpu-gl (virgl) device, log in, run `warp-prove fund`, which reads its own memory
+# account round every step:
+#   - one voucher pays for two buffers and has nothing for a third, or for a ring;
+#   - a number nobody drew, a malformed or second word, and a word on a ring in the host's memory
+#     get nothing and take nothing;
+#   - the price comes back when the buffer goes, and not when the voucher does.
+# The prover's own asserts carry the verdict. A context needs virgl, so there is no local run.
+#
+# Runs ON the GL host (Linux; lib.exp takes the direct-pty transport there).
+
+set repo [expr {[info exists ::env(WARP_REPO)] ? $::env(WARP_REPO) : "$::env(HOME)/projects/thylacine"}]
+set work [expr {[info exists ::env(WARP_WORK)] ? $::env(WARP_WORK) : "$::env(HOME)/warp"}]
+
+if {![info exists ::env(THYLACINE_ACCEL)]} { set ::env(THYLACINE_ACCEL) tcg }
+set ::env(THYLACINE_NOSTORM) 1
+set ::env(THYLACINE_NO_QMP) 1
+set ::env(THYLACINE_NO_SHARE) 1
+set ::env(THYLACINE_GPU_DEV) virtio-gpu-gl-pci
+set ::env(THYLACINE_DISPLAY) egl-headless
+if {![info exists ::env(LS_CI_BOOT_TIMEOUT)] || $::env(LS_CI_BOOT_TIMEOUT) < 900} {
+    set ::env(LS_CI_BOOT_TIMEOUT) 900
+}
+
+source $repo/tools/interactive/lib.exp
+lc_require_image {shell}
+
+file mkdir $work
+file delete -force $work/pool-fund.img $work/disk-fund.img
+exec cp --sparse=always $repo/build/fixtures/pool.img $work/pool-fund.img
+exec cp $repo/build/disk.img $work/disk-fund.img
+set ::env(THYLACINE_POOL_IMG) $work/pool-fund.img
+set ::env(THYLACINE_DISK_IMG) $work/disk-fund.img
+
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+
+if {$lc_cmd_timeout < 120} { set lc_cmd_timeout 120 }
+lc_run_expect_hardfail "warp-prove fund" "WARP-FUND PASS" "WARP-FUND FAIL"
+
+lc_pass "warp-fund: a GPU buffer is paid for by the client whose voucher its line names"
