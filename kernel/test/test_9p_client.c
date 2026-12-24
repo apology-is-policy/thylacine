@@ -9169,7 +9169,14 @@ static void mw_run(void *arg) {
     g_mw.rc = g_mw.leg.clunk ? p9_client_clunk_async(fx_client(), g_mw.fid)
                              : p9_client_walk_one(fx_client(), 0, &g_mw.fid, (const u8 *)"w", 1, NULL);
 }
-struct mw_seen { bool ran, waited, killed, dead, stopped; u32 held, full_sent, sent, chunks; int rc; };
+// Whoever waits as the reader looks for a reply each time before it sleeps.
+static bool (*g_mw_recv_ready)(void *ctx, struct poll_waiter *pw);
+static u32 g_mw_looks;
+static bool mw_recv_ready(void *ctx, struct poll_waiter *pw) {
+    __atomic_fetch_add(&g_mw_looks, 1u, __ATOMIC_ACQ_REL);
+    return g_mw_recv_ready(ctx, pw);
+}
+struct mw_seen { bool ran, waited, killed, dead, stopped; u32 held, full_sent, sent, chunks, looks; int rc; };
 static struct mw_seen mw_wait(struct mw_leg leg) {
     struct mw_seen r = { .rc = -1 };
     const u8 type = leg.ask ? P9_TGETATTR : leg.clunk ? P9_TCLUNK : P9_TWALK;
@@ -9177,6 +9184,8 @@ static struct mw_seen mw_wait(struct mw_leg leg) {
     u32 owed = P9_NOFID;
     if (dy_client_open() != 0) return r;
     p9_session_use_pool(&fx_client()->session, NULL, 0);
+    g_mw_recv_ready = fx_client()->transport.ops.recv_ready;
+    fx_client()->transport.ops.recv_ready = mw_recv_ready;
     g_mw.leg = leg;
     g_mw.fid = P9_NOFID;
     if (leg.clunk && dy_bind(&g_mw.fid) != 1u) { dy_client_close(); return r; }
@@ -9209,8 +9218,10 @@ static struct mw_seen mw_wait(struct mw_leg leg) {
     r.waited    = r.ran && test_dying_parked(&g_dy) && !test_dying_done(&g_dy);
     r.full_sent = rec_count(type) - before;
     if (leg.kill && r.ran) {
+        u32 looks = __atomic_load_n(&g_mw_looks, __ATOMIC_ACQUIRE);
         test_dying_kill(&g_dy);
         TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_dy));
+        r.looks  = __atomic_load_n(&g_mw_looks, __ATOMIC_ACQUIRE) - looks;
         r.chunks = fx_client()->session.n_chunks;
     }
     if (leg.stop && r.waited) {
@@ -9290,6 +9301,7 @@ void test_9p_client_tag_wait_for_memory_ends_at_a_death(void) {
     TEST_ASSERT(parked.rc == -P9_E_IO && reader.rc == -P9_E_IO, "with the walk refused");
     TEST_ASSERT(parked.sent == 0u && reader.sent == 0u, "nothing sent");
     TEST_ASSERT(parked.chunks == 1u && reader.chunks == 1u, "and nothing grown");
+    TEST_ASSERT(reader.looks <= 1u, "the reader leaves at once, not at the next time to ask");
     TEST_ASSERT(!parked.dead && !reader.dead, "the session stays live");
 }
 
