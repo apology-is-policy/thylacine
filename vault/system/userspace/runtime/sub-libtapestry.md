@@ -18,7 +18,7 @@ hazards: []
 abis: []
 design: ["docs/TAPESTRY.md"]
 created: 2026-08-04
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## The re-attach's pace (December 15, M86 d)
 
@@ -199,6 +199,19 @@ passes; hidden output survives reveal and resize. The matrix has50individualPASS
 Its boot coverage does not qualify graphical workloads, Pi or minimum displays;
 real Halcyon failed-reveal capture and application activation remain open. Evidence and limitations:
 docs/HALCYON-INTERACTION-STATUS.md, work/oct4-hidden-storage/self-review.md.
+
+## A surface's pixels are paid for by who asks (2026-12-24)
+
+`send_funded` sends the three lines that have the compositor allocate: `create`, `resize` at a new size
+(a hidden surface has no pixels, and the same size allocates none), and `storage resume`. It sets the
+weave's pages aside on the caller's account with a voucher of this connection, the ctl fd being its
+name, adds the word `fund=` ([[sub-libhalcyon]]), and closes the voucher after the answer, whatever it was.
+A refused reservation is returned and nothing is sent. Only `EBADF` (no /srv connection behind the
+session), `ENOSPC` (the connection carries its 64, or the program its eight) and `EAGAIN` (no random numbers yet) send the line without
+the word, and the compositor pays as it did for everybody before. TAPESTRY.md 18.3a has the contract, [[sub-kernel-voucher]] the kernel's side.
+
+A resume is paid for at the size last acknowledged. If the pane has another by then the answer is
+`Busy`, which `handle_storage` always could say, and another offer comes behind the new size.
 
 ## Local ordered-stream progress
 

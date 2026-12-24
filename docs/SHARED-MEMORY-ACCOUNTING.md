@@ -1033,11 +1033,23 @@ freed. Section 5's expiry is these three: there is no clock.
 
 `specs/voucher.tla` has these with nine faults, each red.
 
+### The use: a surface's pixels
+
+A program that has tapestryd allocate a surface's pixels pays for them, by a word on the three ctl
+lines that allocate (TAPESTRY.md 18.3a). libtapestry sets aside what the weave takes on the
+program's own account, names the voucher in the line, and closes it with the answer. A refused
+reservation ends there, and tapestryd does not pay in place of a voucher that does not. The retention claim of the server's own handle and mapping stays on
+the server's account for every client's surface; step (e) says what bounds that.
+
+What a line without a voucher gets is tapestryd's own cost, as before. Until that has a bound of its
+own, section 5's rule, that the operating budget is no excuse for unlimited client-selected surfaces,
+holds for the programs that use the library and not against one that writes the lines itself.
+
 ### Owed
 
-The use: libtapestry asks for what a surface takes, sends the number with the surface's creation,
-and tapestryd allocates with it. The retention claim of the server's own handle and mapping stays
-on the server's account for every client's surface; step (e) says what bounds that.
+A GPU buffer (`FUND_GPU_BO`) that a client has tapestryd allocate still comes without a voucher: they
+are many and small, so one voucher for a context, topped up, is the shape. SDL's port speaks the
+display protocol by itself and sends none either.
 
 A limit in `CLASS_ALLOC` that also binds what a program allocates for itself. Section 10 puts
 class-aware allocation in MM-2, and none of the steps (a) to (e) has it.

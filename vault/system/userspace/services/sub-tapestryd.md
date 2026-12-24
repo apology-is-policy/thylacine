@@ -3,7 +3,7 @@ id: sub-tapestryd
 type: sub
 title: "tapestryd — the compositor: the weave lifecycle, the present engine, and the retire ordering"
 parent: moc-userspace
-code: [usr/ports/mesa/test/memory-spent.c, usr/tapestryd/src/epoch.rs, usr/tapestryd/src/pointer.rs, usr/tapestryd/src/display_stall.rs, usr/tapestryd/src/owed.rs, tools/interactive/ls-halcyon-login-close.exp, tools/interactive/ls-gfx-console-close.exp, tools/interactive/ls-halcyon-scale-fitted.exp, tools/interactive/ls-display-follow-declared.exp, tools/interactive/ls-display-follow.exp, tools/interactive/rfb_resize.py, usr/tapestryd/src/storage.rs, usr/kaua-term-probe/src/storage.rs, tools/interactive/tapestry-storage.exp, usr/kaua-term-probe/src/seat_control.rs, usr/kaua-term-probe/src/admission.rs, tools/interactive/interaction-seat.exp, usr/tapestryd/src/seat_coordinator.rs, usr/tapestryd/src/interaction.rs, usr/tapestryd/src/server.rs, usr/tapestryd/src/gpu.rs, usr/tapestryd/src/pane.rs, usr/tapestryd/src/va.rs, usr/tapestryd/src/input.rs, usr/tapestryd/src/main.rs, usr/tapestryd/src/chords.rs, usr/tapestryd/src/keymap.rs, usr/tapestryd/Cargo.toml, usr/tapestryd/src/motion.rs, usr/tapestryd/src/bound.rs, usr/tapestryd/src/lib.rs, usr/tapestryd/src/frame_clock.rs, usr/tapestryd/src/warp_ids.rs]
+code: [usr/ports/mesa/test/memory-spent.c, usr/tapestryd/src/epoch.rs, usr/tapestryd/src/pointer.rs, usr/tapestryd/src/display_stall.rs, usr/tapestryd/src/owed.rs, tools/interactive/ls-halcyon-login-close.exp, tools/interactive/ls-gfx-console-close.exp, tools/interactive/ls-halcyon-scale-fitted.exp, tools/interactive/ls-display-follow-declared.exp, tools/interactive/ls-display-follow.exp, tools/interactive/rfb_resize.py, usr/tapestryd/src/storage.rs, usr/kaua-term-probe/src/storage.rs, usr/kaua-term-probe/src/fund.rs, tools/interactive/tapestry-storage.exp, usr/kaua-term-probe/src/seat_control.rs, usr/kaua-term-probe/src/admission.rs, tools/interactive/interaction-seat.exp, usr/tapestryd/src/seat_coordinator.rs, usr/tapestryd/src/interaction.rs, usr/tapestryd/src/server.rs, usr/tapestryd/src/gpu.rs, usr/tapestryd/src/pane.rs, usr/tapestryd/src/va.rs, usr/tapestryd/src/input.rs, usr/tapestryd/src/main.rs, usr/tapestryd/src/chords.rs, usr/tapestryd/src/keymap.rs, usr/tapestryd/Cargo.toml, usr/tapestryd/src/motion.rs, usr/tapestryd/src/bound.rs, usr/tapestryd/src/lib.rs, usr/tapestryd/src/frame_clock.rs, usr/tapestryd/src/warp_ids.rs]
 audit: hard
 guarded-by: [inv-i40, inv-i5, inv-i34, inv-i1, inv-i45, inv-i9]
 validated-by: [spec-tapestry-storage, spec-tapestry-present, prose, gate-smp]
@@ -158,6 +158,27 @@ A present on a fid of a dormant or retired pixel generation answers `ESTALE`
 kernel reads a server's `EBADF` as `EIO`. `kaua-term-probe`'s storage checks read
 the value. The other `EBADF` answers, a fid that names nothing here, stay and
 read `EIO`.
+
+## Who pays for a surface's pixels (December 24)
+
+`alloc_weave` takes an `Option<Funding>`: the client's connection and the voucher it named with the word
+`fund=` on `create`, `resize` or `storage resume` (TAPESTRY.md 18.3a). With one it allocates by
+`t_allocate_funded`, so the client's account is charged until the pixels are freed; the handle and the
+mapping stay a claim on tapestryd's own account. Without one it is `t_dma_create_weave`, tapestryd's
+own cost. A voucher that does not pay is refused, `E_INVAL` for a number that is none of this
+connection's and `E_NOMEM` otherwise, and tapestryd never pays in its place. The word is syntax and
+gives no authority: every gate of `create` is asked as before, and the kernel looks the
+number up on that one connection.
+
+A funded resume of a pane whose size is not the one its client last acknowledged allocates nothing:
+`Storage::resume_at_another_size` ends the offer, `reconcile` makes none while `awaits_size` stands,
+and the client's acknowledgement of the new size (`resize_ack`'s hidden arm) clears it and offers
+again. One offer for each acknowledged size; hiding the pane ends the wait too. In
+[[spec-tapestry-storage]] this is an offer that lapses and a new one, which the model has.
+
+Witnesses: the host tests `a_resume_at_another_size_is_offered_again_after_the_new_one` and
+`hiding_ends_the_wait_for_a_size`, four planted faults, each red; in the guest `tapestry-storage`, whose probe reads
+its own account beside each step.
 
 ## Ordered ownership journal
 
@@ -946,7 +967,7 @@ The weave lifecycle, which is the spec's state machine as built
 
 | spec | code | what happens |
 |---|---|---|
-| `WeaveFirst` | `create W H` → `alloc_weave` | `t_dma_create_weave` (the kernel-minted share-admissible subtype) + map + **zero** + `RESOURCE_CREATE_2D` + whole-weave `ATTACH_BACKING` |
+| `WeaveFirst` | `create W H` → `alloc_weave` | `t_dma_create_weave`, or `t_allocate_funded` with a voucher (the kernel-minted share-admissible subtype) + map + **zero** + `RESOURCE_CREATE_2D` + whole-weave `ATTACH_BACKING` |
 | `Reweave` | `resize W H <serial>` → `resize_ack` | mint the new generation, displace the old |
 | `Map` | kernel-side | the client's `SYS_WEFT_MAP` claims the share **consume-once**; tapestryd never observes it |
 | `Submit`/`Complete` | `present` | validate → `TRANSFER_TO_HOST_2D` → `RESOURCE_FLUSH` → `Rwrite`, all inside one dispatch |

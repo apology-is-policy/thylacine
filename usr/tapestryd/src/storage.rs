@@ -40,6 +40,7 @@ pub struct Storage {
     offer: Option<Offer>,
     resume_token: u64,
     failed_visible: bool,
+    awaits_size: bool,
 }
 impl Default for Storage {
     fn default() -> Self {
@@ -57,6 +58,7 @@ impl Storage {
             offer: None,
             resume_token: 0,
             failed_visible: false,
+            awaits_size: false,
         }
     }
     pub fn enabled(&self) -> bool {
@@ -87,8 +89,9 @@ impl Storage {
             self.visible = visible;
             self.offer = None;
             self.failed_visible = false;
+            self.awaits_size = false;
         }
-        if self.offer.is_some() || self.failed_visible || (!visible && !unbound) {
+        if self.offer.is_some() || self.failed_visible || self.awaits_size || (!visible && !unbound) {
             return None;
         }
         let kind = match (visible, self.phase) {
@@ -124,6 +127,20 @@ impl Storage {
         self.offer = None;
         self.resume_token = 0;
         Ok(())
+    }
+    /// The client paid for its resume at a size that is no longer the pane's. Nothing changes but
+    /// that the offer ends; the next one follows `size_acknowledged`, so a client that never
+    /// acknowledges is not asked again until it has been hidden and shown.
+    pub fn resume_at_another_size(&mut self, token: u64) -> Result<(), Refusal> {
+        if !self.matches(Kind::Resume, token) || !self.visible || self.phase != Phase::Dormant {
+            return Err(Refusal::Stale);
+        }
+        self.offer = None;
+        self.awaits_size = true;
+        Ok(())
+    }
+    pub fn size_acknowledged(&mut self) {
+        self.awaits_size = false;
     }
     /// Reserve a fresh generation before allocation. If allocation or client
     /// mapping fails, abort(token) preserves identity and suppresses idle retry.
@@ -193,6 +210,29 @@ mod tests {
         let o = s.reconcile(false, true).unwrap();
         s.suspend(o.token, true).unwrap();
         s
+    }
+    #[test]
+    fn a_resume_at_another_size_is_offered_again_after_the_new_one() {
+        let mut s = dormant();
+        let first = s.reconcile(true, true).unwrap();
+        assert_eq!(s.resume_at_another_size(first.token + 1), Err(Refusal::Stale));
+        let generation = s.generation();
+        s.resume_at_another_size(first.token).unwrap();
+        assert_eq!((s.phase(), s.generation()), (Phase::Dormant, generation));
+        assert_eq!(s.resume(first.token), Err(Refusal::Stale), "the offer has ended");
+        assert_eq!(s.reconcile(true, true), None, "no loop with a client that does not acknowledge");
+        s.size_acknowledged();
+        let next = s.reconcile(true, true).unwrap();
+        assert!(next.kind == Kind::Resume && next.token > first.token);
+        s.resume(next.token).unwrap();
+    }
+    #[test]
+    fn hiding_ends_the_wait_for_a_size() {
+        let mut s = dormant();
+        let o = s.reconcile(true, true).unwrap();
+        s.resume_at_another_size(o.token).unwrap();
+        assert_eq!(s.reconcile(false, true), None, "it has no pixels to give back");
+        assert_eq!(s.reconcile(true, true).unwrap().kind, Kind::Resume);
     }
     #[test]
     fn visibility_reversal_rejects_an_already_delivered_offer() {

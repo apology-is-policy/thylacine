@@ -64,7 +64,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use libthyla_rs::loom::{RegisteredBuffer, Ring, Sqe, ENTER_GETEVENTS, SETUP_SQPOLL};
 #[cfg(feature = "guest")]
 use libthyla_rs::{
-    t_close, t_open, t_read, t_weft_map, t_write, T_ORDWR, T_OREAD, T_OWRITE, T_WALK_OPEN_FROM_ROOT,
+    account::ACCOUNT_SELF, t_close, t_open, t_read, t_voucher_close, t_voucher_create, t_weft_map, t_write, T_ORDWR,
+    T_OREAD, T_OWRITE, T_WALK_OPEN_FROM_ROOT,
 };
 
 pub mod admission;
@@ -221,8 +222,12 @@ pub enum TapError {
     Busy,
 }
 
-/// E_AGAIN as the syscall layer returns it.
+/// Errnos as the syscall layer returns them.
 const E_AGAIN: i64 = -11;
+#[cfg(feature = "guest")]
+const E_BADF: i64 = -9;
+#[cfg(feature = "guest")]
+const E_NOSPC: i64 = -28;
 
 /// How long a client re-attaching after `Gone` waits for a compositor to
 /// come back: the warden keeper's horizon (libdriver `KEEPER_HORIZON_MS`,
@@ -378,6 +383,30 @@ fn errno_to_taperror(rc: i64) -> TapError {
     } else {
         TapError::Protocol
     }
+}
+
+/// Sends `line`, which has the compositor allocate a `w` by `h` weave, and pays for it: its pages
+/// are set aside on this program's account, the line names the voucher, and what the compositor did
+/// not take comes back with the answer. Returns the write's result, or the errno of a reservation
+/// that was refused, past a limit or for want of memory: then nothing is sent, because the
+/// compositor would pay for what this program may not have.
+#[cfg(feature = "guest")]
+fn send_funded(ctl: i64, w: u32, h: u32, line: &mut alloc::string::String) -> i64 {
+    let mut id = 0u64;
+    let rc = t_voucher_create(ACCOUNT_SELF, 0, ctl as i32, libhalcyon::fund::weave_bytes(w, h), &mut id);
+    match rc {
+        0 => libhalcyon::fund::push(line, id),
+        // No voucher can be had here, whoever asks: the session is not over a /srv connection, the
+        // connection carries as many as it can, or there are no random numbers yet. The
+        // compositor decides what it gives to a line without one.
+        E_BADF | E_NOSPC | E_AGAIN => {}
+        _ => return rc,
+    }
+    let sent = unsafe { t_write(ctl, line.as_ptr(), line.len()) };
+    if id != 0 {
+        let _ = t_voucher_close(ACCOUNT_SELF, 0, ctl as i32, id);
+    }
+    sent
 }
 
 // The ring's ONE registered buffer: an EV_REGION-byte event landing zone per
@@ -739,7 +768,7 @@ impl Surface {
                 let _ = core::fmt::write(&mut cmd, format_args!(" claim={:032x}", tok));
             }
         }
-        let rc = unsafe { t_write(ctl, cmd.as_ptr(), cmd.len()) };
+        let rc = send_funded(ctl, w, h, &mut cmd);
         if rc < 0 {
             // The mint already took a server-side slot (the per-conn cap
             // counts a Minted surface): say `destroy`, or a refused create
@@ -897,7 +926,12 @@ impl Surface {
     fn reweave_once(&mut self, w: u32, h: u32, serial: u16) -> Result<(), TapError> {
         let mut cmd = alloc::string::String::new();
         let _ = core::fmt::write(&mut cmd, format_args!("resize {} {} {}", w, h, serial));
-        let rc = unsafe { t_write(self.ctl, cmd.as_ptr(), cmd.len()) };
+        // Only a new size has pixels allocated, and a hidden surface has none.
+        let rc = if self.dormant || (w, h) == (self.w, self.h) {
+            unsafe { t_write(self.ctl, cmd.as_ptr(), cmd.len()) }
+        } else {
+            send_funded(self.ctl, w, h, &mut cmd)
+        };
         if rc < 0 {
             return Err(errno_to_taperror(rc));
         }
@@ -1020,7 +1054,11 @@ impl Surface {
                 Ok(false)
             }
             STORAGE_RESUME => {
-                self.storage_command("resume", token)?;
+                // Paid for at the size last acknowledged. If the pane has another by now the
+                // answer is Busy, and the next offer comes behind the new size.
+                let mut cmd = alloc::format!("storage resume {}", token);
+                let rc = send_funded(self.ctl, self.w, self.h, &mut cmd);
+                if rc < 0 { return Err(errno_to_taperror(rc)); }
                 if let Err(e) = self.install_weave(None) {
                     // Failed setup holds no new fid. Retire only the exact
                     // unpresented generation; never destroy this terminal.

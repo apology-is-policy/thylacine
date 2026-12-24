@@ -100,10 +100,12 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use libhalcyon::fund::WEAVE_SLOTS;
+use libthyla_rs::account::{AccountOutcome, FUND_WEAVE};
 use libthyla_rs::ninep as p9;
 use libthyla_rs::time::Instant;
 use libthyla_rs::{
-    t_burrow_attach_lazy, t_burrow_detach, t_close, t_dma_create_gpu_bo, t_dma_create_weave, t_dma_map, t_dma_segments,
+    t_allocate_funded, t_burrow_attach_lazy, t_burrow_detach, t_close, t_dma_create_gpu_bo, t_dma_create_weave, t_dma_map, t_dma_segments,
     t_hostmem_refcount, t_srv_peer, t_weft_share, t_weft_unshare, TDmaSeg, TSrvPeerInfo,
     T_DMA_MAP_PA_SCATTERED, T_GID_SYSTEM, T_PRINCIPAL_INVALID, T_PRINCIPAL_NONE,
     T_PRINCIPAL_SYSTEM, T_PROT_READ, T_PROT_WRITE, T_RIGHT_MAP, T_RIGHT_READ, T_RIGHT_WRITE,
@@ -426,9 +428,6 @@ const _: () = assert!(WARP_SUBMIT_MAX >= SRV_MSIZE_USIZE);
 /// The widest plausible bytes-per-pixel for the geometry sanity check
 /// (RGBA32F is 16); the host owns real format validity per section 2.1.
 const WARP_BO_MAX_BPP: u64 = 16;
-
-/// Triple buffering (D1): one weave carries three page-aligned slots.
-const WEAVE_SLOTS: u32 = 3;
 
 /// WEAVE-SKEIN: the most backing runs a weave can have -- the kernel's
 /// KOBJ_DMA_MAX_BLOCKS, i.e. the 64 MiB weave envelope at 2 MiB granularity.
@@ -3289,24 +3288,37 @@ impl Comp {
     /// comp_attached); every failure path rolls back fully. An import
     /// failure is NOT a failure of the generation (4.5.10): the surface
     /// works on the CPU/2D arms and only `comp_attached` reads false.
+    /// `fund` pays for the pixels; without it they are the compositor's own cost.
     fn alloc_weave(
         &mut self,
         n: usize,
         w: u32,
         h: u32,
+        fund: Option<Funding>,
     ) -> Result<(Weave, u64, [u32; WEAVE_SLOTS as usize], bool), u32> {
-        let stride = (w as u64) * 4;
-        let slot_bytes = stride * (h as u64);
-        let slot_stride = (slot_bytes + PAGE - 1) & !(PAGE - 1);
-        let size = slot_stride * (WEAVE_SLOTS as u64);
+        let slot_stride = libhalcyon::fund::slot_stride(w, h);
+        let size = libhalcyon::fund::weave_bytes(w, h);
 
         // The G-2 mint: the kernel-tracked share-admissible weave subtype
         // (device-passive pixels; a plain SYS_DMA_CREATE region would be
         // structurally unshareable, R2-F1).
-        let handle =
-            unsafe { t_dma_create_weave(size, T_RIGHT_READ | T_RIGHT_WRITE | T_RIGHT_MAP) };
+        let rights = T_RIGHT_READ | T_RIGHT_WRITE | T_RIGHT_MAP;
+        let handle = match fund {
+            None => unsafe { t_dma_create_weave(size, rights) },
+            Some(f) => {
+                let mut out = AccountOutcome::default();
+                let rc = t_allocate_funded(f.conn as i32, FUND_WEAVE, f.id, size, rights as u32, &mut out);
+                if rc < 0 {
+                    say!("tapestryd: surface {} {}x{}: its voucher does not pay for {} bytes: {} reason {}",
+                        n, w, h, size, rc, out.reason);
+                }
+                // A number that names no voucher of this connection's is a line that is wrong.
+                if rc == E_STALE { return Err(p9::E_INVAL); }
+                rc
+            }
+        };
         if handle < 0 {
-            say!("tapestryd: t_dma_create_weave({}) failed {}", size, handle);
+            if fund.is_none() { say!("tapestryd: t_dma_create_weave({}) failed {}", size, handle); }
             return Err(p9::E_NOMEM);
         }
         let mut segs = [Seg::default(); WEAVE_MAX_SEGS];
@@ -3497,7 +3509,7 @@ impl Comp {
         if let Some(w) = current { self.release_gen(&w, &ids); }
         if let Some((w, ids)) = old { self.release_gen(&w, &ids); }
     }
-    fn storage_ctl(&mut self, n: usize, command: &str) -> Result<(), u32> {
+    fn storage_ctl(&mut self, n: usize, command: &str, conn: i64) -> Result<(), u32> {
         if command == "1" {
             let s = self.surf_mut(n).ok_or(p9::E_NOENT)?;
             if s.storage.enabled() { return Ok(()); }
@@ -3510,8 +3522,10 @@ impl Comp {
         let mut words = command.split_ascii_whitespace();
         let verb = words.next().ok_or(p9::E_INVAL)?;
         let raw = words.next().ok_or(p9::E_INVAL)?;
-        if !raw.bytes().all(|b| b.is_ascii_digit()) || words.next().is_some() { return Err(p9::E_INVAL); }
+        if !raw.bytes().all(|b| b.is_ascii_digit()) { return Err(p9::E_INVAL); }
         let token: u64 = raw.parse().map_err(|_| p9::E_INVAL)?;
+        let fund = Funding::tail(conn, words)?;
+        if fund.is_some() && verb != "resume" { return Err(p9::E_INVAL); } // the others allocate nothing
         self.storage_sync(); // current placement, including a visibility reversal
         match verb {
             "suspend" => {
@@ -3524,8 +3538,17 @@ impl Comp {
             "resume" => {
                 if !self.storage_visible(n) { return Err(E_AGAIN); }
                 let target = self.surface_target(n).ok_or(E_AGAIN)?;
-                self.surf_mut(n).ok_or(p9::E_NOENT)?.storage.resume(token).map_err(|_| E_AGAIN)?;
-                let allocated = self.alloc_weave(n, target.w, target.h);
+                let s = self.surf_mut(n).ok_or(p9::E_NOENT)?;
+                if fund.is_some() && (s.w, s.h) != (target.w, target.h) {
+                    // The client paid for the size it last acknowledged. It hears of the new one
+                    // first, and the next offer follows its acknowledgement (resize_ack).
+                    s.storage.resume_at_another_size(token).map_err(|_| E_AGAIN)?;
+                    let told = s.offered.is_some_and(|(_, w, h)| (w, h) == (target.w, target.h));
+                    if !told && !self.emit_configure_to(n, target.w, target.h) { self.retire(n); }
+                    return Err(E_AGAIN);
+                }
+                s.storage.resume(token).map_err(|_| E_AGAIN)?;
+                let allocated = self.alloc_weave(n, target.w, target.h, fund);
                 let (weave, stride, ids, attached) = match allocated {
                     Ok(v) => v,
                     Err(e) => {
@@ -5834,7 +5857,7 @@ impl Comp {
 
     /// `create W H`: the spec's WeaveFirst -- allocate + zero the weave,
     /// create the 2D resource, attach the whole weave as its backing.
-    fn create(&mut self, n: usize, w: u32, h: u32, host: Host) -> Result<(), u32> {
+    fn create(&mut self, n: usize, w: u32, h: u32, host: Host, fund: Option<Funding>) -> Result<(), u32> {
         let (chrome_bind, is_menu, is_status, is_rail, claim) = match host {
             Host::Content { claim } => (None, false, false, false, claim),
             Host::Chrome { bind } => (Some(bind), false, false, false, None),
@@ -5904,7 +5927,7 @@ impl Comp {
                 _ => return Err(p9::E_NOENT),
             }
         }
-        let (weave, slot_stride, res_ids, comp_attached) = self.alloc_weave(n, w, h)?;
+        let (weave, slot_stride, res_ids, comp_attached) = self.alloc_weave(n, w, h, fund)?;
 
         let comp_ctx = self.comp_ctx;
         let s = self.surf_mut(n).unwrap();
@@ -6067,8 +6090,8 @@ impl Comp {
     /// re-ack after draining events; unknown serial / echo mismatch ->
     /// E_INVAL; prior reweave still draining -> E_AGAIN (the <=2-gens
     /// bound: present a frame, then re-ack).
-    fn resize_ack(&mut self, n: usize, w: u32, h: u32, serial: u16) -> Result<(), u32> {
-        let r = self.resize_ack_inner(n, w, h, serial);
+    fn resize_ack(&mut self, n: usize, w: u32, h: u32, serial: u16, fund: Option<Funding>) -> Result<(), u32> {
+        let r = self.resize_ack_inner(n, w, h, serial, fund);
         if cfg!(feature = "test-mode") {
             // Pair every refusal with its recovery: the accepted ack after a
             // refused one says so (a gate can then require the pair).
@@ -6105,7 +6128,7 @@ impl Comp {
         r
     }
 
-    fn resize_ack_inner(&mut self, n: usize, w: u32, h: u32, serial: u16) -> Result<(), u32> {
+    fn resize_ack_inner(&mut self, n: usize, w: u32, h: u32, serial: u16, fund: Option<Funding>) -> Result<(), u32> {
         let s = self.surf(n).ok_or(p9::E_BADF)?;
         if s.weave.is_none() && (!s.storage.enabled() || s.storage.resident()) {
             return Err(p9::E_INVAL); // no generation to reweave
@@ -6127,6 +6150,8 @@ impl Comp {
         if s.storage.enabled() && !s.storage.resident() {
             let s = self.surf_mut(n).unwrap();
             s.w = w; s.h = h; s.offered = None;
+            s.storage.size_acknowledged();
+            self.storage_sync();    // a resume may have waited for this size
             return Ok(()); // semantic geometry only, no hidden allocation
         }
         if w == s.w && h == s.h {
@@ -6144,7 +6169,7 @@ impl Comp {
         let next_storage = s.storage.resized().map_err(|_| E_AGAIN)?;
         // Reweave: mint the new generation FIRST (a failure leaves the
         // current one untouched and the offer standing for a retry).
-        let (weave, slot_stride, res_ids, comp_attached) = self.alloc_weave(n, w, h)?;
+        let (weave, slot_stride, res_ids, comp_attached) = self.alloc_weave(n, w, h, fund)?;
         let s = self.surf_mut(n).unwrap();
         s.storage = next_storage;
         if s.storage.enabled() { s.shown_slot = None; }
@@ -17130,6 +17155,25 @@ fn map_fenced_err(e: FencedErr) -> u32 {
     }
 }
 
+/// Who pays for a surface's pixels in place of the compositor: a voucher that the client at the
+/// other end of `conn` set aside (SHARED-MEMORY-ACCOUNTING.md section 17).
+#[derive(Clone, Copy)]
+struct Funding {
+    conn: i64,
+    id: u64,
+}
+
+/// `ESTALE` as the syscall layer returns it.
+const E_STALE: i64 = -116;
+
+impl Funding {
+    /// The end of a ctl line: nothing, or the one word that names a voucher.
+    fn tail<'a>(conn: i64, words: impl Iterator<Item = &'a str>) -> Result<Option<Funding>, u32> {
+        let id = libhalcyon::fund::tail(words).map_err(|_| p9::E_INVAL)?;
+        Ok(id.map(|id| Funding { conn, id }))
+    }
+}
+
 pub struct Conn {
     handle: i64,
     pub conn_id: u64,
@@ -21003,7 +21047,7 @@ impl Conn {
             return Ok(());
         }
         if let Some(rest) = s.strip_prefix("storage ") {
-            return comp.storage_ctl(n, rest);
+            return comp.storage_ctl(n, rest, self.handle);
         }
         if let Some(rest) = s.strip_prefix("create ") {
             let mut it = rest.split_ascii_whitespace();
@@ -21027,6 +21071,7 @@ impl Conn {
             let mut role = Role::Content;
             let mut bind: Option<u32> = None;
             let mut claim: Option<u128> = None;
+            let mut fund: Option<Funding> = None;
             for tok in it {
                 if let Some(r) = tok.strip_prefix("role=") {
                     role = match Role::parse(r) {
@@ -21047,6 +21092,10 @@ impl Conn {
                         return Err(p9::E_INVAL);
                     }
                     claim = Some(u128::from_str_radix(c, 16).map_err(|_| p9::E_INVAL)?);
+                } else if let Some(id) = libhalcyon::fund::parse(tok) {
+                    // Who asks pays, whatever the role (TAPESTRY.md 18.3a). One line, one voucher.
+                    if fund.is_some() { return Err(p9::E_INVAL); }
+                    fund = Some(Funding { conn: self.handle, id: id.ok_or(p9::E_INVAL)? });
                 } else {
                     return Err(p9::E_INVAL);
                 }
@@ -21154,7 +21203,7 @@ impl Conn {
                     say!("tapestryd: test-gpu-sever: the transport is lost but the gpu client did NOT latch");
                 }
             }
-            return comp.create(n, w, h, host);
+            return comp.create(n, w, h, host, fund);
         }
         if s == "destroy" {
             comp.retire(n);
@@ -21219,10 +21268,8 @@ impl Conn {
                 .ok_or(p9::E_INVAL)?
                 .parse()
                 .map_err(|_| p9::E_INVAL)?;
-            if it.next().is_some() {
-                return Err(p9::E_INVAL);
-            }
-            return comp.resize_ack(n, w, h, serial);
+            let fund = Funding::tail(self.handle, it)?;
+            return comp.resize_ack(n, w, h, serial, fund);
         }
         if let Some(rest) = s.strip_prefix("glsrc ") {
             // Warp-4, the adoption's SURFACE half: accept warp ctx

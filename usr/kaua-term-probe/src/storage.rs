@@ -1,21 +1,22 @@
 //! Native storage generation checks through the real compositor protocol.
 //! Owns two surfaces in the console's temporary graphical session; no peer
 //! surface, process or kernel allocation limit is modified.
+use crate::fund::{self, Meter};
 use alloc::format;
 use libthyla_rs::fs::File;
 use libthyla_rs::handle::Rights;
 use libthyla_rs::io::Read;
 use libthyla_rs::{t_open, t_pread, t_weft_map, t_write, T_OREAD, T_OWRITE};
 use tapestry::{Event, EventRing, Rect, Surface, TapError, TEV_CONFIGURE, TEV_STORAGE};
-type Result<T = ()> = core::result::Result<T, &'static str>;
-fn check(ok: bool, why: &'static str) -> Result {
+pub type Result<T = ()> = core::result::Result<T, &'static str>;
+pub fn check(ok: bool, why: &'static str) -> Result {
     if ok {
         Ok(())
     } else {
         Err(why)
     }
 }
-fn open(r: &EventRing, path: &str, mode: u32) -> Result<File> {
+pub fn open(r: &EventRing, path: &str, mode: u32) -> Result<File> {
     let fd = unsafe { t_open(r.root(), path.as_ptr(), path.len(), mode) };
     check(fd >= 0, "open")?;
     Ok(unsafe { File::from_raw_fd(fd as i32, Rights::READ | Rights::WRITE) })
@@ -92,7 +93,9 @@ fn geometry(f: &File) -> i64 {
 fn run_inner() -> Result {
     let r = EventRing::connect_sqpoll().map_err(|_| "connect")?;
     r.global_ctl("session on").map_err(|_| "declare")?;
+    let meter = Meter::start()?;
     let mut a = Surface::open_storage_claim_on(&r, 640, 400, 0).map_err(|_| "surface A")?;
+    meter.holds(a.w, a.h)?;
     r.global_ctl("session on").map_err(|_| "redeclare")?;
     let al = leaf(&r, &a)?;
     pane(&r, al, "focus")?;
@@ -117,13 +120,17 @@ fn run_inner() -> Result {
     let oldw = open(&r, &format!("surface/{}/weave", a.id), T_OREAD as u32)?;
     let oldp = open(&r, &format!("surface/{}/present", a.id), T_OWRITE as u32)?;
     check(geometry(&oldw) > 0, "old geometry before suspend")?;
+    let meter = Meter::beside(a.w, a.h)?;
     a.handle_storage(&hide).map_err(|_| "suspend")?;
     check(!a.is_drawable(), "suspend retained client mapping")?;
+    meter.is_clear()?;
+    let meter = Meter::start()?;
     check(geometry(&oldw) < 0, "dormant old geometry accepted")?;
     check(raw_present(&oldp) == -116, "dormant old present not ESTALE")?;
     pane(&r, al, "focus")?;
     let show = offer(&r, &mut a, 2)?;
     a.handle_storage(&show).map_err(|_| "resume")?;
+    meter.holds(a.w, a.h)?;
     check(
         a.is_drawable() && !a.is_ready(),
         "resume published before paint",
@@ -194,6 +201,7 @@ fn run_inner() -> Result {
     paint(&mut a)?;
     check(a.is_ready() && leaf(&r, &a)? == al, "retry lost identity")?;
     libthyla_rs::println!("STORAGE abort, idle suppression and later reveal retry PASS");
+    resized_while_hidden(&r, &mut a, al, bl)?;
     // Legacy surface remains usable after every opt-in generation retirement.
     pane(&r, bl, "focus")?;
     paint(&mut b)?;
@@ -201,6 +209,35 @@ fn run_inner() -> Result {
     drop(a);
     drop(b);
     raw_generations(&r)?;
+    fund::refusals(&r)
+}
+
+// The pane gets another size between the offer to resume and the answer, which is paid for at the
+// size before. Nothing is allocated; the new size comes first, and then another offer.
+fn resized_while_hidden(r: &EventRing, a: &mut Surface, al: u32, bl: u32) -> Result {
+    pane(r, bl, "focus")?;
+    pane(r, bl, "zoom")?;
+    let hide = offer(r, a, 1)?;
+    a.handle_storage(&hide).map_err(|_| "third suspend")?;
+    let before = (a.w, a.h);
+    let meter = Meter::start()?;
+    pane(r, al, "focus")?;
+    let show = offer(r, a, 2)?;
+    pane(r, al, "zoom")?;
+    check(
+        matches!(a.handle_storage(&show), Err(TapError::Busy)) && !a.is_drawable(),
+        "a resume paid for at another size",
+    )?;
+    meter.is_clear()?;
+    let again = offer(r, a, 2)?;
+    check(token(&again) != token(&show), "the same offer twice")?;
+    check((a.w, a.h) != before && !a.is_drawable(), "the new size comes before the offer")?;
+    a.handle_storage(&again).map_err(|_| "resume at the new size")?;
+    meter.holds(a.w, a.h)?;
+    paint(a)?;
+    check(a.is_ready(), "repaint at the new size")?;
+    pane(r, al, "zoom")?;
+    libthyla_rs::println!("FUND resume at another size PASS");
     Ok(())
 }
 pub fn run() -> i64 {
@@ -228,7 +265,7 @@ impl Drop for RawSurface {
         let _ = write(&self.ctl, "destroy");
     }
 }
-fn write(f: &File, s: &str) -> Result {
+pub fn write(f: &File, s: &str) -> Result {
     check(
         unsafe { t_write(f.as_raw_fd() as i64, s.as_ptr(), s.len()) } == s.len() as i64,
         "raw ctl",

@@ -776,6 +776,37 @@ Wayland-xdg-shell-class (configure/ack, serialized), realized Thylacine-shaped:
    bound the spec models; a resize burst queues, it does not stack
    generations).
 
+### 18.3a Who pays for the pixels
+
+The compositor allocates a weave, and the program that asked for it pays (SHARED-MEMORY-ACCOUNTING.md
+sections 5 and 17). Three ctl lines have one allocated: `create W H ...`, `resize W H <serial>` and
+`storage resume TOKEN`. Each may end with one more word, `fund=<16 hex digits>`, the number of a voucher
+that the client has set aside on this connection. On `create` it stands among the optional words, in
+any order; on the other two it is the last. It is a text extension of the ctl, as `role=` is, and no
+record changes.
+
+- The client sets aside what the weave takes, `libhalcyon::fund::weave_bytes(W, H)`, three slots of whole
+  pages, sends the line, and closes the voucher when the answer comes. libtapestry does this for
+  every surface, and no program changes. What the compositor did not take goes back.
+- The compositor allocates with the voucher or not at all. A number that is none of this
+  connection's, a malformed word, a second one, or one on a line that allocates nothing is
+  `E_INVAL`; a voucher for less than the weave is `E_NOMEM`. It never pays in place of a voucher that does not.
+- A reservation that is refused, past a limit of the client's account or its page budget or with the
+  pool full, is the client's failure, and libtapestry sends nothing. Without a voucher the compositor
+  would pay for what the client may not have.
+- A line without the word has its pixels paid for by the compositor, as all were before. libtapestry
+  sends such a line only where no voucher can be had: a session that is not over a /srv
+  connection, a connection that carries its 64 or a program that has its eight already, or no random
+  numbers yet.
+- The pixels are charged until they are freed, which is when both ends have let go: a resize pays
+  for two generations until the old one has retired.
+
+**Resuming at another size.** `storage resume` allocates at the size that the pane has when it comes, and
+a client that pays has to know it. When the pane has another size than the client last acknowledged,
+a funded resume allocates nothing and answers `E_AGAIN`, and that offer has ended. The new size is in the client's
+event stream, and when it is acknowledged the compositor offers to resume again. So there is one
+offer for each acknowledged size, and none for a client that acknowledges nothing until it is hidden and shown.
+
 ### 18.4 The event stream — one wire, fixed records
 
 One multishot `LOOM_OP_READ` on `surface/<id>/event` (Loom-5; `CQE_MORE`),
@@ -900,6 +931,7 @@ struct tevent {              /* little-endian, 24 bytes, version-pinned wire */
     new                # read: allocate a surface, yields <id>
     <id>/
       ctl              # create W H | resize W H <serial> | title ... | destroy
+                       #   (the first two may name who pays: 18.3a)
       weave            # the map-capability fid (V2 Tweft target);
                        #   read: geometry text (W H stride slots fmt)
       present          # the Loom present fid (LOOM_OP_WRITE of tpresent)

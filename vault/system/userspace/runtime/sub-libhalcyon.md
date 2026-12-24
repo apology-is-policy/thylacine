@@ -19,6 +19,7 @@ code:
   - usr/lib/libhalcyon/src/layout.rs
   - usr/lib/libhalcyon/src/skeleton.rs
   - usr/lib/libhalcyon/src/dump.rs
+  - usr/lib/libhalcyon/src/fund.rs
   - usr/lib/libhalcyon/src/place.rs
   - usr/lib/libhalcyon/src/tag.rs
   - usr/lib/libhalcyon/src/instrument.rs
@@ -39,8 +40,17 @@ hazards: []
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md section 13", "docs/HALCYON-VISUAL.md", "docs/HALCYON-INSTRUMENT.md", "docs/AURORA-CONFIG.md"]
 created: 2026-09-05
-updated: 2026-12-21
+updated: 2026-12-24
 ---
+## `fund` -- who pays for a surface's pixels (2026-12-24)
+
+What libtapestry and tapestryd must agree on when a program pays for the weave it asks for
+(TAPESTRY.md 18.3a): `WEAVE_SLOTS`, `slot_stride` and `weave_bytes`, which size the voucher and the object
+alike, and the ctl word `fund=<16 hex digits>` (`push`, `parse`, and `tail` for a line that ends with
+it). A size that nobody can have saturates. Zero, another length, a sign or a second word names
+no voucher. Host tests: `a_weave_is_whole_pages_a_slot`, `a_word_is_read_as_it_was_written`,
+`another_form_names_no_voucher`; five planted faults, each red.
+
 ## The layout dump and the skeleton's executor (December 15, M86 d2)
 
 `dump` holds the compositor's `layout` dump with its pane ids (`Dump`,
