@@ -33,7 +33,6 @@ use halcyond::layout::{
 };
 use halcyond::chrome::Described;
 use halcyond::menu::{build_menu, obj_under, tile_menu, workspace_menu, Action, Menu, Placed};
-use halcyond::modeview::DisplayMode;
 use halcyond::rail::{hints_from_chords, reset_plan, RailModel};
 use crate::chromeset::ChromeAction;
 use halcyond::raster::GlyphSource;
@@ -515,6 +514,8 @@ pub extern "C" fn rs_main() -> i64 {
     // The frozen view a reader moves through in NOR and VIS (`inspect`), and
     // the width the last frame laid text at.
     let mut insp: Option<Inspection> = None;
+    // What `n` looks for, from one inspection to the next.
+    let mut query = alloc::string::String::new();
     let mut lay_w = w as i32;
     // Say where the object the caret went to is, once a frame shows it.
     #[cfg(feature = "test-mode")]
@@ -689,15 +690,21 @@ pub extern "C" fn rs_main() -> i64 {
             }
         }
 
+        // A search reads a slice of the history a pass, so that nothing else
+        // waits for all of it.
+        if insp.as_mut().is_some_and(|i| i.search(&t)) {
+            dirty = true;
+        }
+
         // (0c) Render when the transcript moved or the view is dirty
         // (pass 1 always: dirty starts true -- the first present).
         if t.seq != last_seq || dirty {
             last_seq = t.seq;
             dirty = false;
             if let Some(i) = insp.as_mut() {
-                i.settle(&t);
-                if i.take_expired() {
-                    status.notify("HISTORY EXPIRED", true);
+                i.show(&t, &mut scroll_up);
+                if let Some((words, refusal)) = i.take_note().map(|n| n.words()) {
+                    status.notify(words, refusal);
                 }
             }
             // What is shown: all there is, or the view an inspection froze.
@@ -1064,10 +1071,7 @@ pub extern "C" fn rs_main() -> i64 {
                 chrome.workspaces(),
                 hints.clone(),
             );
-            sm.mode = DisplayMode::transcript(
-                insp.is_some(),
-                insp.as_ref().is_some_and(|i| i.selection().is_some()),
-            );
+            sm.set_inspection(insp.as_ref());
             status.refresh(&sm, &sheet, &mut gs);
             // HALCYON-INSTRUMENT 8.1: the top rail -- its context is the
             // focused tile's directory and name (the console's own, or
@@ -1162,7 +1166,8 @@ pub extern "C" fn rs_main() -> i64 {
                         // still live is the pending line, whose tables the
                         // open block keeps, so no husk is owed.
                         if Some(id) == chrome.own_pane() {
-                            if insp.take().is_some() {
+                            if let Some(i) = insp.take() {
+                                query = i.query;
                                 t.set_held(0);
                                 scroll_up = 0;
                             }
@@ -1205,7 +1210,9 @@ pub extern "C" fn rs_main() -> i64 {
             menuset::MenuEvent::Chosen(Action::Command(cmd)) => {
                 menus.close();
                 say!("halcyond: menu ran: {}", cmd);
-                insp = None;
+                if let Some(i) = insp.take() {
+                    query = i.query;
+                }
                 t.set_held(0);
                 scroll_up = 0;
                 dirty = true;
@@ -1391,7 +1398,11 @@ pub extern "C" fn rs_main() -> i64 {
         // when it is empty a wait on the RING -- any surface's event wakes
         // it (a tile's CONFIGURE, a menu key), after which this pass may
         // find the console's queue still empty and simply run the pumps.
-        let mut ev = if wait_is_bounded(feed_pending.len()) {
+        // The keys typed behind a search begin where it ends.
+        let keys_wait = |i: &Option<Inspection>| i.as_ref().is_some_and(|i| i.keeps_keys_waiting());
+        let mut ev = if keys_wait(&insp) {
+            None
+        } else if wait_is_bounded(feed_pending.len()) {
             match surf.poll_event() {
                 Ok(next) => {
                     if next.is_none() {
@@ -1442,7 +1453,8 @@ pub extern "C" fn rs_main() -> i64 {
                     let nfds = waitfds.len();
                     let clock = statusset::clock_timeout_ms();
                     let timeout = libhalcyon::motion::fold_timeout(clock, status.notice_timeout_ms());
-                    let timeout = if places.as_ref().is_some_and(|p| p.runnable()) { 0 } else { timeout };
+                    let more = places.as_ref().is_some_and(|p| p.runnable()) || insp.as_ref().is_some_and(|i| i.searching());
+                    let timeout = if more { 0 } else { timeout };
                     // FRAME is opt-in (TAPESTRY 18.4) and halcyond arms none,
                     // so no tick re-runs the pass: an event this poll's pump
                     // filed for a menu, chrome tile, bar or rail the last pass
@@ -1485,8 +1497,7 @@ pub extern "C" fn rs_main() -> i64 {
                     if e.value >= 1 {
                         if let Some(mut i) = insp.take() {
                             let half = ((h as i32 / gs.mono_cell().1) / 2).max(1);
-                            let act = i.keys.feed(e.code, e.rune, e.mods, e.value);
-                            i.act(&t, act, half, &sheet, &mut gs, |b, gs| {
+                            let act = i.key(&t, (e.code, e.rune, e.mods, e.value), half, &sheet, &mut gs, |b, gs| {
                                 layout_block(b, lay_w, &sheet, gs)
                             });
                             dirty = true;
@@ -1498,7 +1509,6 @@ pub extern "C" fn rs_main() -> i64 {
                                 }
                                 // Type the register into the prompt.
                                 Act::Paste => feed_pending.extend_from_slice(&yank_buf),
-                                Act::ReadOnly => status.notify("READ ONLY", true),
                                 // The menu of the object at the caret, or of
                                 // the first on its row, under it as the last
                                 // frame laid it.
@@ -1524,6 +1534,7 @@ pub extern "C" fn rs_main() -> i64 {
                                 _ => {}
                             }
                             if matches!(act, Act::Insert | Act::Paste) {
+                                query = i.query;
                                 t.set_held(0);
                                 scroll_up = 0;
                                 feed_drain(feed, &mut feed_pending, &mut feed_dropped, &mut feed_logged);
@@ -1549,7 +1560,8 @@ pub extern "C" fn rs_main() -> i64 {
                                 &mut pending_exit,
                             );
                             let tail = pending_block(t.pending_line(), &t.open_block().styles);
-                            let i = Inspection::new(&t, tail, (0, 0, t.pending_col()));
+                            let mut i = Inspection::new(&t, tail, (0, 0, t.pending_col()));
+                            i.query = core::mem::take(&mut query);
                             t.set_held(i.cost());
                             insp = Some(i);
                             dirty = true;
@@ -1656,6 +1668,9 @@ pub extern "C" fn rs_main() -> i64 {
                     relayout = true;
                 }
                 _ => {}
+            }
+            if keys_wait(&insp) {
+                break;
             }
             ev = match surf.poll_event() {
                 Ok(next) => next,

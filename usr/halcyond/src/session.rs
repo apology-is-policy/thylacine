@@ -76,13 +76,6 @@ struct MenuReq {
     run: (i32, i32, i32, i32),
 }
 
-/// What a key of the transcript left for the loop to do.
-enum Asked {
-    Nothing,
-    Menu(MenuReq),
-    ReadOnly,
-}
-
 macro_rules! say {
     ($($arg:tt)*) => {{
         let mut s = alloc::string::String::new();
@@ -569,14 +562,14 @@ impl SessionTile {
     }
 
     /// A key of the transcript (`Tile::modal_key`), the Esc that begins its
-    /// inspection among them.
+    /// inspection among them. The menu it opens, if it does.
     fn normal_input(
         &mut self,
         e: &tapestry::Event,
         rules: &[Rule],
         sheet: &Sheet,
         gs: &mut GlyphSource,
-    ) -> Asked {
+    ) -> Option<MenuReq> {
         self.dirty = true;
         if self.tile.insp.is_none() {
             self.tile.inspect();
@@ -598,7 +591,7 @@ impl SessionTile {
                     rows
                 );
             }
-            return Asked::Nothing;
+            return None;
         }
         let (_, cell_h, _) = gs.mono_cell();
         let half = ((self.surf_h() / cell_h) / 2).max(1);
@@ -614,10 +607,9 @@ impl SessionTile {
                     i.deselect();
                 }
             }
-            Act::ReadOnly => return Asked::ReadOnly,
             Act::Open => match self.tile.obj_at_caret(sheet, gs) {
                 Some((run, ty, refv)) => {
-                    return Asked::Menu(MenuReq {
+                    return Some(MenuReq {
                         model: build_menu(rules, &ty, &refv),
                         ax: run.0,
                         ay: run.1 + run.3,
@@ -650,7 +642,7 @@ impl SessionTile {
             }
             _ => {}
         }
-        Asked::Nothing
+        None
     }
 
     /// A left press at the pointer: the obj run under it -- as the last
@@ -2155,6 +2147,16 @@ pub fn run(home: Option<String>) -> i64 {
             // compositor that died: its word is taken in before any is touched.
             let mut gone = ring.gone();
             for t in tiles.values_mut() {
+                // A search reads a slice of the history a pass, so that
+                // nothing else waits for all of it.
+                if t.tile.search() {
+                    t.dirty = true;
+                    #[cfg(feature = "test-mode")]
+                    if let Some(i) = t.tile.insp.as_ref() {
+                        let (row, col) = i.caret();
+                        say!("halcyond: session tile leaf={} search ended at row {} column {}", t.leaf, row, col);
+                    }
+                }
                 if gone { break; }
                 if !t.drawable() { continue; }
                 // HALCYON 14.3: an open synchronized frame holds this tile's
@@ -2174,8 +2176,8 @@ pub fn run(home: Option<String>) -> i64 {
                 if !was_dirty {
                     continue;
                 }
-                if t.tile.insp.as_mut().is_some_and(|i| i.take_expired()) {
-                    status.notify("HISTORY EXPIRED", true);
+                if let Some((words, refusal)) = t.tile.insp.as_mut().and_then(|i| i.take_note()).map(|n| n.words()) {
+                    status.notify(words, refusal);
                 }
                 #[cfg(feature = "test-mode")]
                 if ok {
@@ -2236,6 +2238,10 @@ pub fn run(home: Option<String>) -> i64 {
             let mut menu_req: Option<(u32, MenuReq)> = None;
             for (&leaf, t) in tiles.iter_mut() {
                 loop {
+                    // The keys typed behind a search begin where it ends.
+                    if t.tile.insp.as_ref().is_some_and(|i| i.keeps_keys_waiting()) {
+                        break;
+                    }
                     let Some(surf) = t.surf.as_mut() else { break };
                     match surf.poll_event() {
                         Ok(Some(e)) => match {
@@ -2304,10 +2310,8 @@ pub fn run(home: Option<String>) -> i64 {
                                 // dead tile's text can still be read; every other
                                 // key drops there (its ut is gone).
                                 if t.tile.modal_key(e.rune, e.value) {
-                                    match t.normal_input(&e, &rules, &sheet, &mut gs) {
-                                        Asked::Menu(req) => menu_req = Some((leaf, req)),
-                                        Asked::ReadOnly => status.notify("READ ONLY", true),
-                                        Asked::Nothing => {}
+                                    if let Some(req) = t.normal_input(&e, &rules, &sheet, &mut gs) {
+                                        menu_req = Some((leaf, req));
                                     }
                                 } else if t.exit.is_some() {
                                 } else if let Some(kev) = map_key(e.code, e.rune, e.mods, e.value) {
@@ -2741,11 +2745,7 @@ pub fn run(home: Option<String>) -> i64 {
                     chrome.workspaces(),
                     hints.clone(),
                 );
-                sm.mode = focused_leaf.and_then(|leaf| tiles.get(&leaf))
-                    .map(|t| halcyond::modeview::DisplayMode::transcript(
-                        t.tile.insp.is_some(),
-                        t.tile.insp.as_ref().is_some_and(|i| i.selection().is_some()),
-                    )).unwrap_or_default();
+                sm.set_inspection(focused_leaf.and_then(|l| tiles.get(&l)).and_then(|t| t.tile.insp.as_ref()));
                 status.refresh(&sm, &sheet, &mut gs);
                 // HALCYON-INSTRUMENT 8.1: the top rail -- the focused tile's
                 // directory and name, the theme in force, the minute; its
@@ -2997,7 +2997,10 @@ pub fn run(home: Option<String>) -> i64 {
             }
         }
         let nfds = fds.len();
-        let timeout = if places.as_ref().is_some_and(|p| p.runnable()) {
+        let searching = tiles.values().any(|t| t.tile.insp.as_ref().is_some_and(|i| i.searching()));
+        let timeout = if searching {
+            0 // The next slice.
+        } else if places.as_ref().is_some_and(|p| p.runnable()) {
             0 // Buffered complete service frames need no new descriptor edge.
         } else if init.is_some() {
             INIT_REAP_POLL_MS

@@ -25,14 +25,6 @@ impl DisplayMode {
         }
     }
 
-    pub fn transcript(inspecting: bool, selecting: bool) -> Self {
-        match (inspecting, selecting) {
-            (true, true) => Self::Visual,
-            (true, false) => Self::Normal,
-            _ => Self::Application,
-        }
-    }
-
     /// Nora's exported semantic roles, as opaque fills with contrasting ink.
     pub fn colors(self, theme: &Theme) -> (Argb, Argb) {
         let bg = match self {
@@ -53,13 +45,6 @@ impl DisplayMode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn transcript_does_not_guess_an_application_mode() {
-        assert_eq!(DisplayMode::transcript(false, false), DisplayMode::Application);
-        assert_eq!(DisplayMode::transcript(false, true), DisplayMode::Application);
-        assert_eq!(DisplayMode::transcript(true, false), DisplayMode::Normal);
-        assert_eq!(DisplayMode::transcript(true, true), DisplayMode::Visual);
-    }
     #[test]
     fn chip_colors_follow_the_same_roles_as_nora() {
         let t = libhalcyon::theme::DAYLIGHT;

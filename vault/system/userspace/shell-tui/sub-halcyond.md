@@ -27,6 +27,7 @@ code:
   - usr/halcyond/src/input.rs
   - usr/halcyond/src/inspect.rs
   - usr/halcyond/src/extent.rs
+  - usr/halcyond/src/find.rs
   - usr/halcyond/src/chrome.rs
   - usr/halcyond/src/chromeset.rs
   - usr/halcyond/src/menu.rs
@@ -1090,7 +1091,8 @@ is made once, so a position is a (row, column) that never has to be moved. The
 budget still drops whole blocks from the transcript's front; `rows_dropped` and
 `blocks_dropped` say how many since entry, and rows below that have no text.
 `settle` moves a caret off a dropped row to the oldest one left, clears a selection
-that lost an end, and latches that for the host's HISTORY EXPIRED (`take_expired`).
+that lost an end, and leaves the bar a `Note::Expired`. What an inspection has to say
+is a `Note`, taken once by the host after a paint (`take_note`).
 The copies are charged to the transcript's budget (`Transcript::set_held`, 0 when
 the inspection ends): a budget that is full drops its oldest blocks for them.
 
@@ -1112,8 +1114,22 @@ moving end, then the ember mark under an object the caret is on. The colours are
 every new inspection share it): a count, a prefix (`g`, `]`, `[`), and `Act`. A motion
 repeats while held; digits, prefixes and everything else act once a press. A key
 that does not complete a prefix is consumed with it. Nora's and Helix's editing keys
-are `Act::ReadOnly`, which the bar says. `Inspection::act` does the view's share; a
-host does Insert, Paste, Yank, Open and ReadOnly.
+are `Act::ReadOnly`, which the bar says. `Inspection::key` does the view's share; a
+host does Insert, Paste, Yank and Open.
+
+**A search never makes the loop wait for the whole history.** `/` opens an `Ask`: its
+keys edit the text, and each edit starts a `find::Scan` from where `/` was typed.
+`Inspection::search` reads one slice a pass (65,536 characters) and the hosts poll
+with no timeout while `searching`. `Scan` is Knuth-Morris-Pratt over `textnav::Lines`,
+backwards over the reversed pattern, because its whole state between two characters
+is one number. An accepted search's keys behind it begin where it ends, so a host takes
+no event of that surface while `keeps_keys_waiting`: typing ahead does what typing
+after does. A row dropped while a scan runs reads as empty. `Home` is what Escape and
+no match go back to, the scroll position included (`show`, `shown`). A match further
+into a character's own accents than the caret can stand is not gone to, or `n` would
+find it for ever. The last text outlives the inspection (`Tile.query`; a local of the
+console's loop). `StatusModel::set_inspection` gives the bar the mode, the text and
+what there is to say of it.
 
 **A row is one logical line.** A `pre` is one row per line; `Item::flat_rows` is the one rule the list and the drop count share.
 A table row reads as it stood on the terminal, its cells at their source columns.

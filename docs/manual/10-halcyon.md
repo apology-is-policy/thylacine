@@ -211,6 +211,15 @@ and `e` move by a word. Page Up and Ctrl-U move up half the tile's height, and
 number typed first repeats a movement: `12k` moves up twelve lines. The view
 follows the block.
 
+To search the history, type `/` and the text to look for. The status bar shows
+what you type, and the block moves to the first place after it where that text
+occurs. Capital and small letters are different. Enter stays there; Escape goes
+back to where you were. `n` goes to the next occurrence and `N` to the previous
+one. A search that reaches the end goes on from the other end, and the status bar
+shows `SEARCH WRAPPED`; when the text is nowhere, it shows `NO MATCH`. A search
+finds text within one line, and only text that was there when you entered Normal
+mode.
+
 `v` starts a selection at the block, which then extends the selection as it
 moves; `v` again, or Escape, ends it. A selection cannot be copied in a
 session tile yet: `y` only ends it, and `p` returns to typing without pasting.
@@ -231,7 +240,8 @@ scroll a tile's history.
 
 The bottom status bar shows the focused tile's interaction mode in a filled
 chip. `NOR` uses the normal accent when Halcyon is navigating the transcript;
-`VIS` uses violet while a transcript selection is active. Returning to typing
+`VIS` uses violet while a transcript selection is active, and `CMD` is shown
+while you type a text to search for. Returning to typing
 shows `APP`: the application has the keyboard and has not reported an editing
 mode to Halcyon. `APP` does not mean that the application is in Insert mode.
 The chip follows keyboard focus, rather than the pointer. It uses the same
@@ -379,6 +389,8 @@ To arrange tiles at every login, put the commands in `~/lib/halcyon.rc`.
 | A number and a movement | Repeat the movement |
 | `v` | Start or end a selection |
 | Escape (in Normal mode) | End the selection |
+| `/`, text, Enter | Search for the text |
+| `n`, `N` | Go to the next or the previous match |
 | `]o`, `[o` | Go to the next or the previous object |
 | Enter | Open the menu for the object, or for the first on the line |
 | `i` | Return to the prompt |

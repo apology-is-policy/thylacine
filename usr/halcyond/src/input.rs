@@ -106,7 +106,7 @@ fn alt_reads_back(rune: u32) -> bool {
 }
 
 /// The tapestry event's Alt bit (keymap.rs MOD_ALT).
-const MOD_ALT: u16 = 1 << 2;
+pub(crate) const MOD_ALT: u16 = 1 << 2;
 
 /// Map a tapestryd `TEV_KEY` (`code` = evdev keycode, `rune` = the composed
 /// terminal rune, `value` 0=release/1=press/2=repeat) to a kaua `KeyEvent` for
@@ -166,6 +166,10 @@ pub enum Act {
     Select,
     /// Let go of the selection.
     Escape,
+    /// Take a text to search for.
+    Ask,
+    /// To the match so many further on, back when negative.
+    Find(i32),
     Yank,
     Paste,
     /// Back to the live prompt.
@@ -248,6 +252,9 @@ impl Keys {
             'g' => Act::Row(n),
             'G' if count != 0 => Act::Row(n),
             'G' => mv(Motion::Bottom),
+            '/' => Act::Ask,
+            'n' => Act::Find(n as i32),
+            'N' => Act::Find(-(n as i32)),
             'v' => Act::Select,
             'y' => Act::Yank,
             'p' => Act::Paste,
@@ -263,7 +270,7 @@ impl Keys {
 
 /// Whether the key goes on acting while it is held.
 fn repeats(c: char) -> bool {
-    "hjkl\x04\x15wWeb".contains(c)
+    "hjkl\x04\x15wWebnN".contains(c)
 }
 
 /// The keys that edit in Nora or in Helix.
@@ -407,6 +414,9 @@ mod tests {
             ("[o", Act::Move(PrevObject, 1)),
             ("\x04", Act::HalfPages(1)),
             ("\x15", Act::HalfPages(-1)),
+            ("/", Act::Ask),
+            ("n", Act::Find(1)),
+            ("N", Act::Find(-1)),
             ("v", Act::Select),
             ("y", Act::Yank),
             ("p", Act::Paste),
@@ -442,6 +452,7 @@ mod tests {
         assert_eq!(last("42G"), Act::Row(42));
         assert_eq!(last("42g"), Act::Row(42), "at once, as in Nora");
         assert_eq!(last("3]o"), Act::Move(NextObject, 3));
+        assert_eq!(typed("7n2N")[1..], [Act::Find(7), Act::Nothing, Act::Find(-2)]);
         assert_eq!(last("2[o"), Act::Move(PrevObject, 2));
         assert_eq!(last("4294967296999j"), Act::Lines(100_000));
         assert_eq!(typed("5vj")[1..], [Act::Select, Act::Lines(1)]);
@@ -479,7 +490,7 @@ mod tests {
             }
             assert_eq!(k, before, "{c:?}: a repeat types no digit");
         }
-        assert_eq!(moves, "\x04\x15Wbehjklw");
+        assert_eq!(moves, "\x04\x15NWbehjklnw");
         // A held prefix is not typed twice, and waits.
         let mut k = Keys::default();
         k.feed(0, 'g' as u32, 0, 1);

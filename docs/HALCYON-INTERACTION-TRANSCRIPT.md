@@ -119,6 +119,23 @@ Enter accepts it, Escape restores the caret, the selection and the scroll positi
 amount of text per turn of the event loop and continues on the next, so a long history
 does not delay a key. It covers the frozen view and nothing newer.
 
+As built (`usr/halcyond/src/find.rs`, `Inspection::{key, search}`):
+
+- A match lies within one row: a query has no line break in it. The first match is the
+  one that starts after the character the caret is on, as in Nora.
+- The preview always starts from where `/` was typed, so what a query leads to depends
+  on its text alone. With no match the caret is back there. Backspace on an empty query,
+  like Escape, gives it up; Enter on an empty one changes nothing.
+- The keys that edit a query drop an unfinished search and begin the next. After Enter,
+  `n` or `N` the tile takes no further event until the search has ended, because the
+  next key starts from its result; other tiles go on meanwhile. So typing ahead of a
+  search always does what typing after it does.
+- A turn reads at most 65,536 characters. The scan is Knuth-Morris-Pratt, which can stop
+  and go on between any two characters and reads none twice, whatever the query is.
+- A count goes to `n` and `N` as to any motion. Once round, only the remainder counts.
+- The query is kept for the tile's next inspection. While it is typed, the bar shows its
+  end, a bar after it, and NO MATCH or SEARCH WRAPPED for as long as that is so.
+
 ## 8. Mouse
 
 Press, move further than a small distance, release: a selection, entering NOR first.

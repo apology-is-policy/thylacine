@@ -57,6 +57,8 @@ pub struct Tile {
     /// The frozen view a reader moves through in NOR and VIS (`inspect`);
     /// None while the keys are the program's.
     pub insp: Option<Inspection>,
+    /// What `n` looks for, from one inspection to the next.
+    query: String,
     pub mode: ScreenMode,
     /// OSC 0/2 title (the child's own; "" until it sets one).
     pub title: String,
@@ -184,6 +186,7 @@ impl Tile {
             },
             media: crate::inlinecache::InlineCache::new(max_cost / 2),
             insp: None,
+            query: String::new(),
             mode: ScreenMode::Normal,
             title: String::new(),
             fate: crate::chrome::Fate::Live,
@@ -379,6 +382,7 @@ impl Tile {
             None => (usize::MAX, 0, 0),
         };
         let mut i = Inspection::new(&self.scrollback, tail, at);
+        i.query = core::mem::take(&mut self.query);
         i.pinned = self.pinned;
         i.ended = matches!(self.fate, crate::chrome::Fate::Ended(_));
         self.scrollback.set_held(i.cost());
@@ -387,7 +391,9 @@ impl Tile {
 
     /// Back to the live screen.
     pub fn leave_inspection(&mut self) {
-        self.insp = None;
+        if let Some(i) = self.insp.take() {
+            self.query = i.query;
+        }
         self.scrollback.set_held(0);
     }
 
@@ -396,7 +402,7 @@ impl Tile {
     /// lines.
     pub fn inspect_key(
         &mut self,
-        (code, rune, mods, value): (u16, u32, u16, u32),
+        key: (u16, u32, u16, u32),
         half: i32,
         sheet: &Sheet,
         gs: &mut GlyphSource,
@@ -404,10 +410,14 @@ impl Tile {
         let Some(mut i) = self.insp.take() else {
             return Act::Nothing;
         };
-        let act = i.keys.feed(code, rune, mods, value);
-        i.act(&self.scrollback, act, half, sheet, gs, |b, gs| self.lay(b, sheet, gs));
+        let act = i.key(&self.scrollback, key, half, sheet, gs, |b, gs| self.lay(b, sheet, gs));
         self.insp = Some(i);
         act
+    }
+
+    /// Go on with the inspection's search for a slice; whether it ended.
+    pub fn search(&mut self) -> bool {
+        self.insp.as_mut().is_some_and(|i| i.search(&self.scrollback))
     }
 
     /// The live grid as the block a normal screen shows it as, and where each
@@ -695,9 +705,12 @@ impl Tile {
         // Out of the tile for as long as it takes, for the borrows' sake.
         let mut insp = self.insp.take();
         if let Some(i) = insp.as_mut() {
-            i.settle(&self.scrollback);
+            i.show(&self.scrollback, scroll_up);
         }
         let content_h = self.render_view(cart, w, h, gs, sheet, scroll_up, insp.as_ref());
+        if let Some(i) = insp.as_mut() {
+            i.shown(*scroll_up);
+        }
         self.insp = insp;
         content_h
     }
@@ -2173,6 +2186,50 @@ mod tests {
     }
 
     #[test]
+    fn a_search_given_up_leaves_the_screen_as_it_was() {
+        for sheet in sheets().iter() {
+            let mut gs = GlyphSource::new_vendored(512);
+            let (mut t, mut p, mut v) = seam_tile(20, 4, b"");
+            for i in 0..60 {
+                seam_step(&mut t, &mut p, &mut v, alloc::format!("line {i}\r\n").as_bytes());
+            }
+            let mut su = 0;
+            let mut keys = GlyphSource::new_vendored(64);
+            let mut look = |t: &mut Tile| {
+                let mut c = Cartoon::new();
+                t.render(&mut c, 400, 200, &mut gs, sheet, &mut su);
+                (said(&c), su)
+            };
+            let mut type_in = |t: &mut Tile, s: &str| {
+                press(t, s, sheet, &mut keys);
+                assert!(t.insp.as_ref().unwrap().searching() == t.search(), "a history this short is one slice");
+            };
+            type_in(&mut t, "\x1b");
+            look(&mut t);
+            // Up into the history, the caret not at the view's edge.
+            type_in(&mut t, "30k");
+            look(&mut t);
+            type_in(&mut t, "3j");
+            let was = look(&mut t);
+            assert!(was.1 > 0, "premise: scrolled");
+            for text in ["/line 2", "/line 59", "/zz", "/line 3\x7f\x7f\x7f\x7f\x7f\x7f"] {
+                type_in(&mut t, text);
+                let there = look(&mut t);
+                assert_eq!(there == was, text.len() > 8 || text == "/zz", "{text:?}");
+                type_in(&mut t, "\x1b");
+                assert_eq!(look(&mut t), was, "{text:?}");
+            }
+            // One accepted outlives the inspection.
+            type_in(&mut t, "/line 7\r");
+            let row = t.insp.as_ref().unwrap().caret().0;
+            t.leave_inspection();
+            assert!(!t.search(), "no reader, no search");
+            type_in(&mut t, "\x1bn");
+            assert_eq!(t.insp.as_ref().unwrap().caret().0, row);
+        }
+    }
+
+    #[test]
     fn a_reader_s_caret_does_not_blink() {
         for inst in [false, true] {
             let (mut t, ..) = seam_tile(8, 4, b"$ ");
@@ -2476,6 +2533,7 @@ mod tests {
             bell: false,
             pinned: false,
             insp: None,
+            query: String::new(),
             screen_pending: false,
             heights: VecDeque::new(),
             heights_width: 0,
@@ -3958,15 +4016,15 @@ mod tests {
         let mut su = 0;
         press(&mut t, "\x1bggvj", sheet, &mut gs);
         t.render(&mut Cartoon::new(), 400, 100, &mut gs, sheet, &mut su);
-        assert!(!t.insp.as_mut().unwrap().take_expired());
+        assert_eq!(t.insp.as_mut().unwrap().take_note(), None);
         assert_eq!(t.insp.as_ref().unwrap().yank(&t.scrollback).lines().next(), Some("output 0"));
         zones(&mut t, 12, 60);
         assert!(t.scrollback.blocks_dropped() > 2, "premise: the budget dropped the oldest");
         t.render(&mut Cartoon::new(), 400, 100, &mut gs, sheet, &mut su);
         let i = t.insp.as_mut().expect("still inspecting");
-        assert!(i.take_expired());
+        assert_eq!(i.take_note(), Some(crate::inspect::Note::Expired));
         assert_eq!(i.selection(), None);
-        assert!(!i.take_expired(), "said once");
+        assert_eq!(i.take_note(), None, "said once");
         // What is left still moves, and still ends where it did.
         press(&mut t, "G0", sheet, &mut gs);
         let last = t.insp.as_ref().unwrap().yank(&t.scrollback);

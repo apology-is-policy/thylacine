@@ -19,7 +19,8 @@ pub use textnav::Pos;
 use cartoon::{Cartoon, Op};
 
 use crate::extent;
-use crate::input::{Act, Keys};
+use crate::find::{Scan, Step};
+use crate::input::{Act, Keys, MOD_ALT};
 use crate::layout::{LaidBlock, Sheet};
 use crate::menu::Placed;
 use crate::modeview::DisplayMode;
@@ -61,6 +62,69 @@ pub enum Motion {
     PrevObject,
 }
 
+/// The longest search text, in bytes.
+pub const QUERY_MAX: usize = 4096;
+/// The characters a search reads before the loop it runs in goes round again.
+const SLICE: usize = 1 << 16;
+
+/// Something for the bar to say.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Note {
+    /// The budget dropped something the reader held.
+    Expired,
+    /// A key that edits, and this text cannot be edited.
+    ReadOnly,
+    NoMatch,
+    /// The search went on from the other end of the text.
+    Wrapped,
+    /// `n` or `N`, and nothing has been searched for.
+    NoSearch,
+    /// The search text is as long as it can be.
+    QueryFull,
+}
+
+impl Note {
+    /// The words, and whether they say that something was not done.
+    pub fn words(self) -> (&'static str, bool) {
+        match self {
+            Note::Expired => ("HISTORY EXPIRED", true),
+            Note::ReadOnly => ("READ ONLY", true),
+            Note::NoMatch => ("NO MATCH", true),
+            Note::Wrapped => ("SEARCH WRAPPED", false),
+            Note::NoSearch => ("NO SEARCH YET", true),
+            Note::QueryFull => ("A SEARCH TAKES 4096 BYTES", true),
+        }
+    }
+}
+
+/// Where a search text was asked for: what giving it up goes back to.
+#[derive(Clone, Copy)]
+struct Home {
+    caret: Pos,
+    goal: Option<i32>,
+    scroll: i32,
+}
+
+/// A search text being typed.
+struct Ask {
+    text: String,
+    home: Home,
+    /// What the text typed so far leads to.
+    note: Option<Note>,
+}
+
+/// A search on its way.
+struct Find {
+    scan: Scan,
+    /// Matches still to go, and passed.
+    left: usize,
+    passed: usize,
+    first: Option<Pos>,
+    wrapped: bool,
+    /// Where the caret goes when there is none; where it is without.
+    home: Option<Home>,
+}
+
 pub struct Inspection {
     rows: Vec<Row>,
     /// The transcript's counts of what it had dropped, at entry.
@@ -81,8 +145,15 @@ pub struct Inspection {
     anchor: Option<Pos>,
     /// The x a vertical motion started from, kept while they follow each other.
     goal: Option<i32>,
-    /// The budget dropped something the reader held, and nobody has said so.
-    expired: bool,
+    /// What nobody has said yet.
+    note: Option<Note>,
+    ask: Option<Ask>,
+    find: Option<Find>,
+    /// What `n` and `N` look for.
+    pub query: String,
+    /// The scroll position as last shown, and one to go back to.
+    scroll: i32,
+    back_to: Option<i32>,
 }
 
 /// One row's text.
@@ -225,7 +296,12 @@ impl Inspection {
             caret: (0, 0),
             anchor: None,
             goal: None,
-            expired: false,
+            note: None,
+            ask: None,
+            find: None,
+            query: String::new(),
+            scroll: 0,
+            back_to: None,
         };
         for (n, b) in t.frozen_blocks().iter().enumerate() {
             push_rows(&mut i.rows, n, b);
@@ -346,7 +422,7 @@ impl Inspection {
         let gone = self.gone(t);
         if self.caret.0 < gone || self.anchor.is_some_and(|a| a.0 < gone) {
             self.anchor = None;
-            self.expired = true;
+            self.note = Some(Note::Expired);
             if self.caret.0 < gone {
                 self.goal = None;
                 self.stand(t, (gone, 0));
@@ -354,24 +430,65 @@ impl Inspection {
         }
     }
 
-    /// Whether `settle` let go of anything since this was last asked.
-    pub fn take_expired(&mut self) -> bool {
-        core::mem::take(&mut self.expired)
+    /// What there is to say that has not been said.
+    pub fn take_note(&mut self) -> Option<Note> {
+        self.note.take()
     }
 
-    /// Do what a key asked for, as far as it is the view's to do: the rest is
-    /// the host's. `half` is half a page in displayed lines; `lay` as
-    /// `go_lines` takes it.
-    pub fn act(
+    /// Of a search text being typed, where it is typed; the loss of what the
+    /// reader held is not talked over.
+    fn say(&mut self, n: Note) {
+        match &mut self.ask {
+            Some(a) => a.note = Some(n),
+            None if self.note != Some(Note::Expired) => self.note = Some(n),
+            None => {}
+        }
+    }
+
+    pub fn mode(&self) -> DisplayMode {
+        match (&self.ask, self.anchor) {
+            (Some(_), _) => DisplayMode::Command,
+            (None, Some(_)) => DisplayMode::Visual,
+            (None, None) => DisplayMode::Normal,
+        }
+    }
+
+    /// The search text being typed, and what there is to say of it.
+    pub fn asking(&self) -> Option<(&str, Option<Note>)> {
+        self.ask.as_ref().map(|a| (a.text.as_str(), a.note))
+    }
+
+    /// The view is about to be shown `up` from its bottom.
+    pub fn show(&mut self, t: &Transcript, up: &mut i32) {
+        self.settle(t);
+        *up = self.back_to.take().unwrap_or(*up);
+    }
+
+    /// It was shown so.
+    pub fn shown(&mut self, up: i32) {
+        self.scroll = up;
+    }
+
+    /// One KEY event: what it asked for. The view's share of that is done;
+    /// the rest is the host's. `half` is half a page in displayed lines;
+    /// `lay` as `go_lines` takes it.
+    pub fn key(
         &mut self,
         t: &Transcript,
-        act: Act,
+        (code, rune, mods, value): (u16, u32, u16, u32),
         half: i32,
         sheet: &Sheet,
         gs: &mut GlyphSource,
         lay: impl FnMut(&Block, &mut GlyphSource) -> LaidBlock,
-    ) {
+    ) -> Act {
         self.settle(t);
+        if self.ask.is_some() {
+            if let Some(c) = char::from_u32(rune).filter(|_| value != 0 && mods & MOD_ALT == 0) {
+                self.type_query(t, c);
+            }
+            return Act::Nothing;
+        }
+        let act = self.keys.feed(code, rune, mods, value);
         match act {
             Act::Move(m, n) => self.go(t, m, n),
             Act::Row(n) => self.go_row(t, n),
@@ -379,7 +496,135 @@ impl Inspection {
             Act::HalfPages(n) => self.go_lines(t, n.saturating_mul(half), sheet, gs, lay),
             Act::Select => self.toggle_select(),
             Act::Escape => self.deselect(),
-            Act::Nothing | Act::Yank | Act::Paste | Act::Insert | Act::Open | Act::ReadOnly => {}
+            Act::Ask => self.ask = Some(Ask { text: String::new(), home: self.home(), note: None }),
+            Act::Find(_) if self.query.is_empty() => self.say(Note::NoSearch),
+            Act::Find(n) => {
+                let pat = core::mem::take(&mut self.query);
+                self.look(t, &pat, self.caret, n, None);
+                self.query = pat;
+            }
+            Act::ReadOnly => self.say(Note::ReadOnly),
+            Act::Nothing | Act::Yank | Act::Paste | Act::Insert | Act::Open => {}
+        }
+        act
+    }
+
+    fn home(&self) -> Home {
+        Home { caret: self.caret, goal: self.goal, scroll: self.scroll }
+    }
+
+    fn go_home(&mut self, t: &Transcript, h: Home) {
+        self.stand(t, h.caret);
+        self.goal = h.goal;
+        self.back_to = Some(h.scroll);
+    }
+
+    /// A character typed while a search text is asked for.
+    fn type_query(&mut self, t: &Transcript, c: char) {
+        let Some(mut a) = self.ask.take() else {
+            return;
+        };
+        a.note = match c {
+            // The caret goes to the first match after where the text was
+            // asked for, or stays there: a preview not over yet ends so too.
+            '\r' | '\n' => {
+                if let Some(n) = a.note.filter(|n| *n != Note::QueryFull) {
+                    self.say(n);
+                }
+                if !a.text.is_empty() {
+                    self.query = a.text;
+                }
+                return;
+            }
+            '\x08' | '\x7f' if !a.text.is_empty() => {
+                a.text.pop();
+                None
+            }
+            '\x1b' | '\x08' | '\x7f' => {
+                self.find = None;
+                return self.go_home(t, a.home);
+            }
+            c if c.is_control() => a.note,
+            c if a.text.len() + c.len_utf8() > QUERY_MAX => Some(Note::QueryFull),
+            c => {
+                a.text.push(c);
+                None
+            }
+        };
+        if a.note.is_none() {
+            if a.text.is_empty() {
+                self.find = None;
+                self.go_home(t, a.home);
+            } else {
+                self.look(t, &a.text, a.home.caret, 1, Some(a.home));
+            }
+        }
+        self.ask = Some(a);
+    }
+
+    /// Begin a search from `from` for the `n`th match of `pat`, before it
+    /// when `n` is negative.
+    fn look(&mut self, t: &Transcript, pat: &str, from: Pos, n: i32, home: Option<Home>) {
+        let scan = Scan::new(&View { i: self, t }, pat, from, n < 0);
+        let left = n.unsigned_abs() as usize;
+        self.find = Some(Find { scan, left, passed: 0, first: None, wrapped: false, home });
+    }
+
+    /// Whether a search has more to read.
+    pub fn searching(&self) -> bool {
+        self.find.is_some()
+    }
+
+    /// Whether the keys after this one wait for a search to end, because they
+    /// go on from there. The keys that type its text do not.
+    pub fn keeps_keys_waiting(&self) -> bool {
+        self.find.is_some() && self.ask.is_none()
+    }
+
+    /// Read on for a slice; whether the search ended with it.
+    pub fn search(&mut self, t: &Transcript) -> bool {
+        self.search_by(t, SLICE)
+    }
+
+    fn search_by(&mut self, t: &Transcript, mut left: usize) -> bool {
+        let Some(mut f) = self.find.take() else {
+            return false;
+        };
+        loop {
+            let v = View { i: self, t };
+            match f.scan.run(&v, &mut left) {
+                Step::More => {
+                    self.find = Some(f);
+                    return false;
+                }
+                Step::Nothing => {
+                    if let Some(h) = f.home {
+                        self.go_home(t, h);
+                    }
+                    self.say(Note::NoMatch);
+                    return true;
+                }
+                Step::Found { at, wrapped } => {
+                    f.wrapped |= wrapped;
+                    f.left -= 1;
+                    // Past all of them once: only the remainder is left to go.
+                    if f.first == Some(at) {
+                        f.left %= f.passed;
+                    }
+                    f.first = f.first.or(Some(at));
+                    f.passed += 1;
+                    if f.left > 0 {
+                        f.scan.again(&v, at);
+                        continue;
+                    }
+                    self.goal = None;
+                    self.stand(t, at);
+                    if f.wrapped {
+                        self.say(Note::Wrapped);
+                    }
+                    return true;
+                }
+            }
         }
     }
 
@@ -875,7 +1120,7 @@ mod tests {
                     }
                 }
                 i.settle(&t);
-                let lost = i.take_expired();
+                let lost = i.take_note() == Some(Note::Expired);
                 if lost {
                     said += 1;
                     assert_eq!(i.caret(), (gone, 0), "the oldest row left");
@@ -883,7 +1128,7 @@ mod tests {
                 }
                 assert!(i.caret().0 >= gone);
                 i.settle(&t);
-                assert!(!i.take_expired(), "said once");
+                assert_eq!(i.take_note(), None, "said once");
                 if at >= gone {
                     assert_eq!(i.yank(&t), ROWS[at], "still selected, after {z}");
                 }
@@ -910,7 +1155,7 @@ mod tests {
         assert!(i.place(&t, 0).is_none(), "premise: row 0 went");
         let caret = i.caret();
         i.settle(&t);
-        assert!(i.take_expired());
+        assert_eq!(i.take_note(), Some(Note::Expired));
         assert_eq!((i.selection(), i.caret()), (None, caret), "the caret had not lost its row");
     }
 
@@ -1248,9 +1493,240 @@ mod tests {
         i.go_lines(&t, 2, sheet, &mut gs, |b, gs| layout_block(b, 300, sheet, gs));
         i.toggle_select();
         i.settle(&t);
-        assert_eq!((i.caret(), i.yank(&t).as_str(), i.take_expired()), ((0, 0), "", false));
+        assert_eq!((i.caret(), i.yank(&t).as_str(), i.take_note()), ((0, 0), "", None));
         assert_eq!(i.object(&t), None);
         assert_eq!(i.selected(&t, 0), Some((0, 1)));
+    }
+
+    /// Type `keys` as a host gives them, `n` characters to a slice: a key that
+    /// waits for a search gets one that has ended, one that does not gets
+    /// `head` slices of its preview.
+    fn type_in(i: &mut Inspection, t: &Transcript, keys: &str, n: usize, head: usize) -> Act {
+        let sheet = &sheets()[0];
+        let mut gs = GlyphSource::new_vendored(64);
+        let mut act = Act::Nothing;
+        for c in keys.chars() {
+            while i.keeps_keys_waiting() {
+                i.search_by(t, n);
+            }
+            act = i.key(t, (0, c as u32, 0, 1), 5, sheet, &mut gs, |b, gs| layout_block(b, 400, sheet, gs));
+            for _ in 0..head {
+                i.search_by(t, n);
+            }
+        }
+        act
+    }
+
+    /// Where `text` is, by looking at every place.
+    fn matches(i: &Inspection, t: &Transcript, text: &str) -> Vec<Pos> {
+        let text: Vec<char> = text.chars().collect();
+        let mut out = Vec::new();
+        for r in 0..i.row_count() {
+            let row: Vec<char> = row(i, t, r).unwrap_or_default().chars().collect();
+            out.extend((0..row.len()).filter(|&c| row[c..].starts_with(&text)).map(|c| (r, c)));
+        }
+        out
+    }
+
+    #[test]
+    fn a_search_leads_where_its_text_says_however_it_was_typed() {
+        let t = fed(None);
+        for from in [(0, 0), (1, 8), (4, 9), (8, 3), (11, 7)] {
+            for text in ["a", "n", "ndb", "version  42", "e {", "e\u{301}s", "\u{e9}", "typed", "zz", "l", "$ "] {
+                let mut fresh = inspect(&t);
+                fresh.stand(&t, from);
+                let all = matches(&fresh, &t, text);
+                let end = textnav::group_end(&View { i: &fresh, t: &t }, from);
+                let (want, note) = match (all.iter().find(|&&p| p > end), all.first()) {
+                    (Some(&p), _) => (p, None),
+                    (None, Some(&p)) => (p, Some(Note::Wrapped)),
+                    _ => (from, Some(Note::NoMatch)),
+                };
+                for typed in [format!("/{text}"), format!("/{text}q\x7f"), format!("/n\x08{text}")] {
+                    for (n, head) in [(1, 0), (3, 2), (SLICE, 1), (1, 500)] {
+                        let mut i = inspect(&t);
+                        i.stand(&t, from);
+                        type_in(&mut i, &t, &typed, n, head);
+                        assert_eq!(i.mode(), DisplayMode::Command);
+                        assert!(!i.keeps_keys_waiting(), "typing never waits");
+                        // Accepted before its preview is over, or after.
+                        type_in(&mut i, &t, "\r", n, 0);
+                        assert_eq!((i.mode(), i.asking()), (DisplayMode::Normal, None));
+                        while i.searching() {
+                            assert!(i.keeps_keys_waiting());
+                            i.search_by(&t, n);
+                        }
+                        assert_eq!((i.caret(), i.take_note()), (want, note), "{typed:?} from {from:?} by {n}, {head}");
+                        assert_eq!(i.query, text);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_search_text_is_shown_with_what_it_leads_to() {
+        let t = fed(None);
+        let mut i = inspect(&t);
+        i.stand(&t, (4, 0));
+        let mut told = |keys: &str| {
+            type_in(&mut i, &t, keys, SLICE, 1);
+            (i.asking().map(|(s, n)| (String::from(s), n)), i.caret(), i.take_note())
+        };
+        let shown = |s: &str, n| Some((String::from(s), n));
+        assert_eq!(told("/"), (shown("", None), (4, 0), None));
+        assert_eq!(told("n"), (shown("n", None), (4, 6), None));
+        assert_eq!(told("d"), (shown("nd", Some(Note::Wrapped)), (1, 8), None));
+        assert_eq!(told("x"), (shown("ndx", Some(Note::NoMatch)), (4, 0), None), "back where it was asked for");
+        assert_eq!(told("\x01"), (shown("ndx", Some(Note::NoMatch)), (4, 0), None), "no character");
+        assert_eq!(told("\x7f\x7f"), (shown("n", None), (4, 6), None));
+        assert_eq!(told("\x7f"), (shown("", None), (4, 0), None));
+        assert_eq!(told("\x7f"), (None, (4, 0), None), "nothing left to take back");
+        // A key given up with leaves nothing for `n`.
+        assert_eq!(told("n"), (None, (4, 0), Some(Note::NoSearch)));
+        assert_eq!(told("/ndb\r"), (None, (1, 8), Some(Note::Wrapped)));
+        // An empty text leaves the last as it was, and so does one given up.
+        assert_eq!(told("/\r/zz\x1b0n"), (None, (1, 8), None));
+    }
+
+    #[test]
+    fn escape_gives_back_all_a_search_moved() {
+        let t = fed(None);
+        let mut gs = GlyphSource::new_vendored(64);
+        let sheet = &sheets()[0];
+        for head in [0, 1] {
+            let mut i = inspect(&t);
+            // A selection, an x kept by a vertical motion, a scrolled view.
+            type_in(&mut i, &t, "ggjjvl$j", SLICE, 1);
+            let (was, x) = (i.selection(), i.goal);
+            assert!(was.is_some() && x.is_some(), "premise");
+            i.shown(77);
+            type_in(&mut i, &t, "/typed", SLICE, head);
+            assert_eq!(i.caret() == (11, 2), head == 1, "premise: a preview, or none yet");
+            i.shown(0);
+            let mut up = 0;
+            i.show(&t, &mut up);
+            assert_eq!(up, 0, "nothing given back yet");
+            type_in(&mut i, &t, "\x1b", SLICE, 0);
+            assert!(!i.searching());
+            assert_eq!((i.selection(), i.goal, i.mode()), (was, x, DisplayMode::Visual));
+            i.show(&t, &mut up);
+            assert_eq!(up, 77);
+            up = 5;
+            i.show(&t, &mut up);
+            assert_eq!(up, 5, "once");
+            // Escape has done nothing else: the next one ends the selection.
+            i.key(&t, (0, 0x1b, 0, 1), 5, sheet, &mut gs, |b, gs| layout_block(b, 400, sheet, gs));
+            assert_eq!(i.selection(), None);
+        }
+    }
+
+    #[test]
+    fn a_search_text_takes_presses_and_repeats_up_to_its_limit() {
+        let t = fed(None);
+        let mut gs = GlyphSource::new_vendored(64);
+        let sheet = &sheets()[0];
+        let mut i = inspect(&t);
+        type_in(&mut i, &t, "/", SLICE, 1);
+        let mut key = |i: &mut Inspection, c: char, mods: u16, value: u32| {
+            i.key(&t, (0, c as u32, mods, value), 5, sheet, &mut gs, |b, gs| layout_block(b, 400, sheet, gs));
+            String::from(i.asking().expect("still asked for").0)
+        };
+        assert_eq!(key(&mut i, 'a', 0, 1), "a");
+        assert_eq!(key(&mut i, 'a', 0, 2), "aa");
+        assert_eq!(key(&mut i, 'a', 0, 0), "aa", "a release");
+        assert_eq!(key(&mut i, 'a', MOD_ALT, 1), "aa", "Alt");
+        assert_eq!(key(&mut i, '\0', 0, 1), "aa", "a key without a rune");
+        while i.asking().unwrap().0.len() + 3 <= QUERY_MAX {
+            key(&mut i, '\u{20ac}', 0, 1);
+        }
+        assert_eq!((i.asking().unwrap().0.len(), i.asking().unwrap().1), (4094, None), "premise");
+        let full = key(&mut i, '\u{20ac}', 0, 1);
+        assert_eq!(i.asking(), Some((full.as_str(), Some(Note::QueryFull))));
+        assert_eq!(full.len(), 4094, "refused, not cut");
+        assert_eq!(key(&mut i, '\u{e9}', 0, 1).len(), QUERY_MAX);
+        assert_eq!(i.asking().unwrap().1, None);
+        key(&mut i, 'z', 0, 1);
+        assert_eq!(i.asking().unwrap().1, Some(Note::QueryFull));
+        type_in(&mut i, &t, "\r", SLICE, 0);
+        assert_eq!((i.take_note(), i.query.len()), (None, QUERY_MAX), "what was refused is over");
+    }
+
+    #[test]
+    fn n_goes_round_all_matches_and_a_count_as_if_typed_so_often() {
+        let t = fed(None);
+        for text in ["n", "ndb", "e"] {
+            let mut i = inspect(&t);
+            i.stand(&t, (0, 0));
+            type_in(&mut i, &t, &format!("/{text}\r"), 2, 0);
+            let all = matches(&i, &t, text);
+            for k in 0..3 * all.len() {
+                while i.searching() {
+                    i.search_by(&t, 2);
+                }
+                assert_eq!(i.caret(), all[k % all.len()]);
+                assert_eq!(i.take_note(), (k > 0 && k % all.len() == 0).then_some(Note::Wrapped), "{text} {k}");
+                type_in(&mut i, &t, "n", 2, 0);
+            }
+            for (key, step) in [('n', 1i64), ('N', -1)] {
+                for count in [1, 2, 3, 5, 8, 13, 99_999] {
+                    let mut i = inspect(&t);
+                    i.stand(&t, all[0]);
+                    i.query = String::from(text);
+                    type_in(&mut i, &t, &format!("{count}{key}"), 2, 0);
+                    let mut slices = 0;
+                    while i.searching() {
+                        i.search_by(&t, 100);
+                        slices += 1;
+                    }
+                    let want = (step * count).rem_euclid(all.len() as i64) as usize;
+                    assert_eq!(i.caret(), all[want], "{count}{key} of {text}");
+                    let wraps = if step > 0 { count >= all.len() as i64 } else { true };
+                    assert_eq!(i.take_note(), wraps.then_some(Note::Wrapped));
+                    assert!(slices < 9, "{slices}: round no more than it has to");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_search_extends_a_selection() {
+        let t = fed(None);
+        let mut i = inspect(&t);
+        type_in(&mut i, &t, "gg0v$jk", SLICE, 1);
+        assert!(i.goal.is_some(), "premise");
+        type_in(&mut i, &t, "/ndb\r", SLICE, 1);
+        assert_eq!((i.selection(), i.goal), (Some(((0, 0), (1, 8))), None), "and leaves the x it was kept at");
+        type_in(&mut i, &t, "n", SLICE, 1);
+        assert_eq!(i.selection(), Some(((0, 0), (1, 8))));
+    }
+
+    #[test]
+    fn what_expires_during_a_search_is_not_found_and_not_gone_back_to() {
+        for text in ["aurora", "zz"] {
+            let mut t = fed(Some(3));
+            let mut i = inspect(&t);
+            i.stand(&t, (0, 0));
+            type_in(&mut i, &t, &format!("/{text}"), 4, 0);
+            for _ in 0..8 {
+                t.feed(&zone("output", |b| b.extend_from_slice(b"later\n")));
+            }
+            assert!(i.place(&t, 8).is_none(), "premise: every frozen row went");
+            type_in(&mut i, &t, "\r", 4, 0);
+            while i.searching() {
+                i.search_by(&t, 4);
+            }
+            assert_eq!((i.caret(), i.take_note()), ((9, 0), Some(Note::Expired)), "the loss outlasts {text}");
+        }
+    }
+
+    #[test]
+    fn a_key_that_edits_is_told_so() {
+        let t = fed(None);
+        let mut i = inspect(&t);
+        let was = i.caret();
+        assert_eq!(type_in(&mut i, &t, "x", SLICE, 0), Act::ReadOnly);
+        assert_eq!((i.caret(), i.take_note()), (was, Some(Note::ReadOnly)));
     }
 
     #[test]
