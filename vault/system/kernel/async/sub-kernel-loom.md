@@ -519,7 +519,9 @@ walk (`chain_pass`), where each held entry used to walk the chain again. A priva
 chain.
 
 **So do the operations** (audit round 4 of B-4, B4-3). `with_ops` gives a ring `cq_entries` of them,
-fifteen to a page, in single pages of the user pool that `loom_op_pages` adds to the same charge. An
+fifteen to a page, in single pages of the user pool that `loom_op_pages` adds to the same charge.
+One is 272 bytes, and fifteen leave eight of the page's 4,088 for them: a field that fits no gap
+costs a 64-entry ring a tenth page (`loom.held_ops_need_room` counts them). An
 op is on `op_free`, on `inflight_ops`, or in the hand of the driver that took it together with its
 `admitting` reservation: `loom_submit_one` adopts it when it goes to the engine, and `loom_admitted`
 gives it back when it did not. With none free, what has finished is reaped first; then a new SQE stays

@@ -90,6 +90,8 @@ struct loom_async_op {
     // both pinned kernel memory (no fault, no sleep). NULL for scalar ops.
     u64                    op_offset;   // READ/WRITE: file offset
     u32                    op_count;    // READ/WRITE: requested byte count
+    u32                    op_fid2;     // RENAMEAT/LINK: resolved second fid; it fills the gap here,
+                                        // which keeps the op at 272 bytes, fifteen to a page
     struct Burrow         *pinned_buf;  // READ/WRITE: the I-30 buffer pin (burrow_ref)
     struct retain_hold    *buf_hold;    // what pinned_buf costs, shared with the table slot
     u8                    *buf_kva;     // READ/WRITE: the pinned buffer slice base
@@ -104,7 +106,6 @@ struct loom_async_op {
     // at submit -- a 9P renameat/link is within one session). `pinned2` is
     // released symmetric with `pinned` at reap / abandon / loom_free.
     struct Spoor          *pinned2;     // RENAMEAT/LINK: second I-30 pin (NULL otherwise)
-    u32                    op_fid2;      // RENAMEAT/LINK: resolved second fid
     struct loom_sqe        sqe;          // TOCTOU snapshot (mutation build-thunk decode)
     // Multishot (Loom-5; specs/loom_multishot.tla). A multishot op re-arms after
     // each NON-terminal reply: loom_async_complete posts a LOOM_CQE_MORE CQE +

@@ -1466,6 +1466,11 @@ static u64 pay_share_alone(struct Proc *server) {        // the share alone keep
     spin_unlock(&server->as->lock);
     return rc == 0 ? id : 0;
 }
+// Read where a refund leaves nobody paying: a sharer's goes back earlier, while the client pays.
+static const struct share_pay *g_pays;
+static u64 live_unpaid(void) {
+    return kept(g_pays->maker) || kept(g_pays->taker) ? 0u : kobj_dma_live_count();
+}
 enum { LAST_WITHDRAWN, LAST_OWNER, LAST_REFUSED, LAST_LIMIT, LAST_PIN, LAST_MAPPING, LASTS };
 static const char *retention_ends_last(const struct share_pay *f, struct dev9p_priv *priv) {
     static const char *const late[LASTS] = {
@@ -1489,7 +1494,8 @@ static const char *retention_ends_last(const struct share_pay *f, struct dev9p_p
             weft_reap_unregister(b);
             weft_binding_release(b);
         }
-        (void)retain_watch_for_test(kobj_dma_live_count);
+        g_pays = f;
+        (void)retain_watch_for_test(live_unpaid);
         bool ok = true;
         switch (last) {
         case LAST_WITHDRAWN: ok = weft_share_unregister(s, id) == 0; break;

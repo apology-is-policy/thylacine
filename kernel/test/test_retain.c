@@ -340,7 +340,7 @@ void test_retain_a_claim_from_anothers(void) {
     u64  unpaired = account_unpaired();
     bool free0 = retain_from(&nothing, b) && !nothing.account && account_unpaired() == unpaired;
     bool miss  = retain_from(&missed, b) && !missed.account && account_unpaired() == unpaired + 1u;
-    was.unpaired += miss;
+    account_unpaired_rewind_for_test(was.unpaired);
     account_unref(b);
 
     TEST_EXPECT_EQ(none, 0ull, "which has gone, and its holder's claim with it");
