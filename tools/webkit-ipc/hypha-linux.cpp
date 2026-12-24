@@ -27,7 +27,7 @@ extern "C" int __real_close(int);
 extern "C" void* __real_mmap(void*, size_t, int, int, int, off_t);
 
 // How many of the next calls find no room, and what a claim or an offer then says. An empty read finds no message.
-std::atomic<int> g_claimsToRefuse, g_offersToRefuse, g_pairsToRefuse, g_readsToRefuse, g_emptyReadsToRefuse, g_refusedClaimError { EMFILE }, g_refusedOfferError { ENOMEM };
+std::atomic<int> g_claimsToRefuse, g_offersToRefuse, g_pairsToRefuse, g_readsToRefuse, g_readsBeforeRefusal, g_emptyReadsToRefuse, g_refusedClaimError { EMFILE }, g_refusedOfferError { ENOMEM };
 // How many claimed files this process may hold.
 std::atomic<size_t> g_mostClaimedFiles { SIZE_MAX };
 
@@ -119,7 +119,7 @@ extern "C" ssize_t __wrap_read(int fd, void* data, size_t size)
     struct stat s;
     int waiting;
     if ((g_readsToRefuse || g_emptyReadsToRefuse) && !fstat(fd, &s) && S_ISSOCK(s.st_mode)
-        && (isRefused(g_readsToRefuse) || (!ioctl(fd, FIONREAD, &waiting) && !waiting && isRefused(g_emptyReadsToRefuse)))) {
+        && !isRefused(g_readsBeforeRefusal) && (isRefused(g_readsToRefuse) || (!ioctl(fd, FIONREAD, &waiting) && !waiting && isRefused(g_emptyReadsToRefuse)))) {
         errno = ENOMEM;
         return -1;
     }

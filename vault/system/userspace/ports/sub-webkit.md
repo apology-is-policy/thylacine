@@ -445,30 +445,44 @@ without waiting, on its own queue. When it is invalidated it sends what it was g
 has offered files, or whose end a message still holds that nobody has received, then says that it is
 closing and keeps its end until the other side is
 closed, because its offers end with it. That lasts ten seconds at most, and for 32 connections of a
-process at once. A message that cannot be sent, or whose files
+process at once. An end that this side decides on (`EndedBy::ThisSide`: a broken rule, a lost message, a
+limit) closes the descriptor at once, under `End::lock`, whoever still has files to claim from it. A message that cannot be sent, or whose files
 cannot be claimed, ends the connection, so a receiver can see a stream stop early and
 never one with a gap.
 
-Files wait at the cost of the side that is trusted less. The client side of a connection claims the files
-of a message when it has read it. The side that made the connection (`m_isServer`) gives the decoder an
-`AttachmentSource`, which here is `WaitingFiles`, and claims when a thread receives the message:
-`Connection::mayReceive` on a thread that waits or belongs to a work queue, `takeFirstIncomingMessage` on
-the dispatcher. The claim is made while the message is still the first of its queue, so nothing overtakes
-it. Want of room (`EMFILE`, `ENOMEM`) leaves it there: the dispatcher does other work and is asked again
-after 1 to 16 ms, for ten seconds at most; a thread that sleeps tries for one second. `WaitingFiles` holds
-the end (`Connection::End`) by reference, and its destructor drops an offer that nobody received.
-`ConnectionUnreceived` counts the bytes that have arrived and not been received, with those of an
-unfinished message and the room for attachments; the share of a message goes with its decoder. At 16 MiB
-the side that made the connection stops reading, unless a thread of its dispatcher waits
-(`SyncMessageState::isWaiting`) or the peer has closed. At each further MiB of any connection the sum over
-all is taken, and past 256 MiB `cutOff()` ends the one that has the most and frees its messages from its
-own queue, without the dispatcher. `maySend` refuses a message of more than 128 MiB or 254 attachments in
+Files wait at the cost of the side that is trusted less. Every decoder has an `AttachmentSource`, which
+here is `WaitingFiles`. The client side of a connection claims through it when it has read the message, and
+goes on if there is no room. The side that made the connection (`m_isServer`) claims when a thread receives
+the message, and so does the client then:
+
+- `Connection::mayReceive`, on a thread that waits or belongs to a work queue, sleeps between attempts, for
+  one second, or ten while any message whose files were claimed is not done with (`messagesWithFiles`).
+- The dispatcher does not sleep. It asks `isWaitingForRoom` before it takes the first message of
+  `m_incomingMessages`, and before it dispatches one of `SyncMessageState`'s, which otherwise goes back
+  with those behind it (`putBack`). One retry at a time is due (`receiveAgain`, 4 ms). Dispatches that found
+  no message meanwhile are counted (`m_dispatchesOwed`) and queued again, and so is the close.
+
+`dispatchDidCloseAndInvalidate` goes behind every message that is still there, with throttling too.
+`Pause::isShortForTooLong` adds up attempts, each for 32 ms at most, so a busy thread uses up nobody's ten
+seconds. `WaitingFiles` holds the end (`Connection::End`) by reference, and its destructor drops an offer
+that nobody received.
+
+`m_unreceived` counts the bytes that have arrived and not been received, with those of an unfinished
+message, 1 KiB for each message and the room for attachments; the share of a message goes with its decoder.
+At 16 MiB the side that made the connection stops reading (`mayRead`), unless a thread of its dispatcher waits
+(`SyncMessageState::isWaiting`) or the peer has closed. At each further MiB of any connection
+`isRoomLeftInAll` takes the sum. Past 256 MiB the connection waits, except for the oldest unfinished message
+when unfinished ones alone are too much. `cutOff()` ends one that is still unfinished after ten seconds of reading, or the largest
+if the thread waits, and frees its messages from its own queue, without the dispatcher. `maySend` refuses a message of more than 128 MiB or 254 attachments in
 the call that sends it; a reply of that size ends the connection.
 
-In `Connection.cpp` the patch mends four faults of upstream's. An ordinary message with the flag "receive
-while waiting for a reply" made the receiver take a lock that it held. A connection that a message's
+In `Connection.cpp` the patch mends five faults of upstream's. An ordinary message with the flag "receive
+while waiting for a reply" made the receiver take a lock that it held; here it also ends the connection, since
+each such message would leave a function behind. `flushSentMessages` did not wait for the message that is being
+sent. A connection that a message's
 handler invalidated was used through a null pointer when the reply was there too. Messages that nobody
-would receive any more stayed after an invalidation. A connection whose `open()` failed still
+would receive any more stayed after an invalidation; the messages before a reply are now found by order, not by
+the last one of them, which may be gone. A connection whose `open()` failed still
 called itself valid. `IPCSemaphoreThylacine.cpp` is a hypha with the smallest queue, a
 signal one byte; the side that made it keeps both ends and signals both ways.
 `SharedMemoryUnix.cpp` makes a read-only handle by taking the write right off, which
