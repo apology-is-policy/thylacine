@@ -1,0 +1,14 @@
+# What the helper is built from: name, file, sha256, URL. build.sh takes nothing else from the network.
+# QEMU's tarball carries Meson; glib's own wraps name the three wraps and check the same hashes. The wheels
+# are what QEMU's configure wants in Python for its own tools: they build, and nothing of them is shipped.
+qemu     qemu-11.1.4.tar.xz        2ec793f6eb71425797906837e05f7539df2ba580810d5bcfcbb06f2dc9b07458  https://download.qemu.org/qemu-11.1.4.tar.xz
+glib     glib-2.90.2.tar.xz        edf473b4f5ee70a31d2410622ee605dc4a2c8c46dbc0ec53c9abbaf3960232fd  https://download.gnome.org/sources/glib/2.90/glib-2.90.2.tar.xz
+pixman   pixman-0.46.4.tar.gz      d09c44ebc3bd5bee7021c79f922fe8fb2fb57f7320f55e97ff9914d2346a591c  https://cairographics.org/releases/pixman-0.46.4.tar.gz
+slirp    libslirp-v4.9.8.tar.gz    8e6419aba575d9b35a188ae3c1f2c4ba5140469100823561122bd890e5b94bae  https://gitlab.freedesktop.org/slirp/libslirp/-/archive/v4.9.8/libslirp-v4.9.8.tar.gz
+dtc      dtc-1.8.1.tar.xz          23526015a6f1550e0541a53fe7acea1b5a11e3697cdf3a3bdc076abc38f6045d  https://mirrors.edge.kernel.org/pub/software/utils/dtc/dtc-1.8.1.tar.xz
+wrap     pcre2-10.46.tar.bz2       15fbc5aba6beee0b17aecb04602ae39432393aba1ebd8e39b7cabf7db883299f  https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.46/pcre2-10.46.tar.bz2
+wrap     pcre2_10.46-1_patch.zip   761d16c89b9c13812842916b7ee970650ee7c1810f83bc567351faf7365b66be  https://wrapdb.mesonbuild.com/v2/pcre2_10.46-1/get_patch
+wrap     proxy-libintl-0.5.tar.gz  f7a1cbd7579baaf575c66f9d99fb6295e9b0684a28b095967cfda17857595303  https://github.com/frida/proxy-libintl/archive/refs/tags/0.5.tar.gz
+wheel    setuptools-84.2.1-py3-none-any.whl  ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2  https://files.pythonhosted.org/packages/ef/55/6dc6d6bb953bdfc52519a0059592c52b6e3b8ad51cf8256dffceb55b0610/setuptools-84.2.1-py3-none-any.whl
+wheel    wheel-0.48.0-py3-none-any.whl       3217dcc807155e45db462d7ef2431f5ddda0d7273b700d05a67b271ceb1287ab  https://files.pythonhosted.org/packages/2e/29/69cfbb602cd91690c55d38ba9fe53e6a7e76a6fa647bf38f19c138d25449/wheel-0.48.0-py3-none-any.whl
+wheel    packaging-26.4-py3-none-any.whl     81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2  https://files.pythonhosted.org/packages/ba/7b/5504f91c9c2733f693d7759e50ede5d27119d4da7e5836c46d3b5ff81d56/packaging-26.4-py3-none-any.whl

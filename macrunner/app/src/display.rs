@@ -2,12 +2,14 @@
 // QEMU calls, and the scanout mapped from a file descriptor (Listener.Unix.Map).
 //
 // QEMU's main loop calls the listener SYNCHRONOUSLY (the proxy's GetAll, ScanoutMap), so both connections
-// live on one thread that never leaves block_on. A listener nobody drives stalls the whole VM.
+// live on one thread that stays in block_on until either side closes them. A listener nobody drives stalls
+// the whole VM.
 use std::io::{BufRead, BufReader, Write};
+use std::net::Shutdown;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use zbus::Fd;
 
@@ -18,6 +20,9 @@ const MAX_SIDE: u32 = 16384;
 // QEMU answers QMP and the display's first calls from its main loop; one that is hung never does.
 // The whole attach has this long, not each of its steps.
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
+// How long QEMU's end is waited for once there is no more to send: it writes out what the guest had
+// it write before it goes.
+const LAST_WORDS: Duration = Duration::from_secs(5);
 // virtio-gpu's pointer is 64 a side. An image past this is not kept.
 const MAX_POINTER_SIDE: i32 = 256;
 
@@ -241,8 +246,27 @@ pub struct Display {
     pub pointer_dirty: Arc<AtomicBool>,
     pub input: mpsc::Sender<Input>,
     synced: mpsc::Receiver<()>,
+    last_words: mpsc::Receiver<Option<String>>,
+    _ends: Ends,
+}
+// This side of the connections to QEMU. Closed as they go out of use, whatever QEMU does with its
+// side: the threads that serve them have them for as long as they are open, and with them the last
+// frame QEMU shared.
+struct Ends(Vec<UnixStream>);
+impl Drop for Ends {
+    fn drop(&mut self) {
+        for end in &self.0 {
+            end.shutdown(Shutdown::Both).ok();
+        }
+    }
 }
 impl Display {
+    // Why the machine ended, in the word QEMU has for it (`guest-shutdown`, `host-qmp-quit`), once
+    // it has: None if QEMU did not say, or is still there after `limit`.
+    pub fn ended(&self, limit: Duration) -> Option<String> {
+        self.input.send(Input::Gone).ok();
+        self.last_words.recv_timeout(limit).ok().flatten()
+    }
     // Wait until everything queued so far has been handed to QEMU, for at most `limit`. False if
     // it has not been, or never will be.
     pub fn drain(&self, limit: Duration) -> bool {
@@ -362,7 +386,11 @@ pub enum Input {
     // Not sent: from here on the pointer is captured, or is not.
     Capture(bool),
     Size(UiInfo),
+    Run,  // a machine that was started stopped runs from here
+    Halt, // the machine ends here, as if its power were cut
+    Runs, // not sent: the machine runs again, whoever told it to
     Sync, // not sent: answered once everything before it has been
+    Gone, // not sent: QEMU has ended, and what its monitor still holds is read
 }
 
 struct State {
@@ -624,15 +652,17 @@ fn send_with_fd(sock: &UnixStream, data: &[u8], fd: i32) -> std::io::Result<()> 
     Ok(())
 }
 
-// Give the socket what is left until `deadline` for its next read and write. The reader is a clone
-// of the same socket, so it has the same limits.
+// Give the socket what is left until `deadline` for its next write.
 fn limit(w: &UnixStream, deadline: Instant) -> std::io::Result<()> {
     let left = deadline.saturating_duration_since(Instant::now());
     if left.is_zero() {
         return Err(std::io::ErrorKind::TimedOut.into());
     }
-    w.set_read_timeout(Some(left))?;
-    w.set_write_timeout(Some(left))
+    // macOS answers EINVAL once the other end is closed. A write does not wait there any more.
+    match w.set_write_timeout(Some(left)) {
+        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => Ok(()),
+        done => done,
+    }
 }
 
 // Why a monitor command was not carried out.
@@ -676,14 +706,119 @@ fn answer(line: &str) -> Option<Result<(), String>> {
     Some(Err(why.unwrap_or_else(|| line.trim().to_string())))
 }
 
+// The text of a line's first member called `name`, if that is a string. The words asked for here
+// are QEMU's own, and none has a quote in it; one inside a guest's string has a backslash before it,
+// so a guest's words are not taken for a member.
+fn member<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    let (_, rest) = line.split_once(&format!("\"{name}\": \""))?;
+    rest.split_once('"').map(|(text, _)| text)
+}
+
 // A monitor connection. QEMU's monitor serves one client at a time and answers its commands in
-// the order they came.
+// the order they came. Of its own accord it says what happens to the machine, as often as the
+// guest makes it happen, and what is not read it keeps without a bound. So a thread reads all of
+// it from the first line to the end: the answers are for whoever asked, and of the rest it keeps
+// why the machine is ending, and says when it is paused and when it runs again.
 #[derive(Debug)]
 struct Monitor {
     w: UnixStream,
-    r: BufReader<UnixStream>,
+    // The greeting, and then each command's answer. A command that got none in time is the end of
+    // the attach, so no answer is left for the next one to take.
+    answers: mpsc::Receiver<String>,
+    ending: Arc<(Mutex<Ending>, Condvar)>,
 }
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        // The reader has the same socket, and waits on it.
+        self.w.shutdown(Shutdown::Both).ok();
+    }
+}
+
+#[derive(Debug, Default)]
+struct Ending {
+    why: Option<String>, // in QEMU's word, once it has said so
+    closed: bool,        // nothing more is said
+}
+
+// What is called when QEMU stops the machine because it could not write to an image, with the
+// reason. The machine stays, and goes on with the same write when it is told to run.
+pub type Paused = Box<dyn Fn(&str) + Send>;
+
+fn listen(
+    r: UnixStream,
+    answers: mpsc::Sender<String>,
+    ending: &(Mutex<Ending>, Condvar),
+    paused: Paused,
+    runs: mpsc::Sender<Input>,
+) {
+    let mut r = BufReader::new(r);
+    let mut line = String::new();
+    // QEMU tells of the error that stops the machine first, and then that it has stopped.
+    let mut trouble: Option<String> = None;
+    while r.read_line(&mut line).is_ok_and(|n| n > 0) {
+        if answer(&line).is_some() || line.starts_with("{\"QMP\"") {
+            answers.send(line.clone()).ok();
+        } else {
+            match member(&line, "event") {
+                Some("SHUTDOWN") => {
+                    ending.0.lock().unwrap().why = member(&line, "reason").map(String::from)
+                }
+                Some("BLOCK_IO_ERROR") if member(&line, "action") == Some("stop") => {
+                    trouble = Some(member(&line, "reason").unwrap_or("no reason given").into())
+                }
+                Some("STOP") => {
+                    if let Some(why) = trouble.take() {
+                        paused(&why)
+                    }
+                }
+                Some("RESUME") => {
+                    trouble = None;
+                    runs.send(Input::Runs).ok();
+                }
+                _ => {}
+            }
+        }
+        line.clear();
+    }
+    ending.0.lock().unwrap().closed = true;
+    ending.1.notify_all();
+}
+
 impl Monitor {
+    fn new(w: UnixStream, paused: Paused, runs: mpsc::Sender<Input>) -> std::io::Result<Monitor> {
+        let r = w.try_clone()?;
+        let (tx, answers) = mpsc::channel();
+        let ending: Arc<(Mutex<Ending>, Condvar)> = Arc::default();
+        let kept = ending.clone();
+        std::thread::Builder::new()
+            .name("monitor".into())
+            .spawn(move || listen(r, tx, &kept, paused, runs))?;
+        Ok(Monitor { w, answers, ending })
+    }
+
+    // Why the machine is ending, if QEMU said: once it has said its last, or `wait` is over.
+    fn last_words(self, wait: Duration) -> Option<String> {
+        let (ending, closed) = &*self.ending;
+        let mut ending = closed
+            .wait_timeout_while(ending.lock().unwrap(), wait, |e| !e.closed)
+            .unwrap()
+            .0;
+        ending.why.take()
+    }
+
+    // The next line that is no event.
+    fn answer(&self, deadline: Option<Instant>) -> std::io::Result<String> {
+        let gone = || std::io::Error::other("QMP closed");
+        let Some(deadline) = deadline else {
+            return self.answers.recv().map_err(|_| gone());
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        self.answers.recv_timeout(left).map_err(|e| match e {
+            mpsc::RecvTimeoutError::Timeout => std::io::ErrorKind::TimedOut.into(),
+            mpsc::RecvTimeoutError::Disconnected => gone(),
+        })
+    }
+
     fn cmd(
         &mut self,
         json: &str,
@@ -709,19 +844,10 @@ impl Monitor {
             Some(fd) => send_with_fd(&self.w, line.as_bytes(), fd)?,
             None => (&self.w).write_all(line.as_bytes())?,
         }
-        loop {
-            let mut reply = String::new();
-            if let Some(deadline) = deadline {
-                limit(&self.w, deadline)?;
-            }
-            if self.r.read_line(&mut reply)? == 0 {
-                return Err(std::io::Error::other("QMP closed").into());
-            }
-            match answer(&reply) {
-                None => continue,
-                Some(Ok(())) => return Ok(reply),
-                Some(Err(why)) => return Err(QmpError::Refused(why)),
-            }
+        let reply = self.answer(deadline)?;
+        match answer(&reply) {
+            Some(Err(why)) => Err(QmpError::Refused(why)),
+            _ => Ok(reply),
         }
     }
 }
@@ -775,6 +901,14 @@ fn pointer_event(to_screen: bool, at: Option<Place>, button: Option<(&str, bool)
     send_event(to_screen, &events)
 }
 
+// A key by its number in QEMU's own count (qnum).
+fn key_event(to_screen: bool, qnum: u32, down: bool) -> String {
+    let event = format!(
+        r#"{{"type":"key","data":{{"down":{down},"key":{{"type":"number","data":{qnum}}}}}}}"#
+    );
+    send_event(to_screen, &[event])
+}
+
 fn button_event(name: &str, down: bool) -> String {
     format!(r#"{{"type":"btn","data":{{"down":{down},"button":"{name}"}}}}"#)
 }
@@ -813,19 +947,20 @@ fn mouse_event(by: (i32, i32), button: Option<(&str, bool)>) -> String {
     send_event(false, &events)
 }
 
-// The pointer's way to the guest. QEMU's display connection gives a console one pointer mode: it
+// The way of the keys and the pointer to the guest. QEMU's display connection gives a console one pointer mode: it
 // takes a position only while the console's pointer device is an absolute one (the device bound
 // to the console, or with none bound the one whose driver came up last, which in a guest of ours
 // is the mouse), and relative motion only while it is not. The monitor's input-send-event takes
 // either at any time: a position goes to the guest's tablet, and a captured pointer's motion to
-// its mouse.
+// its mouse. A key the display connection takes at any time, and drops without a word while the
+// machine is stopped. So the keys go this way too.
 //
 // QEMU refuses an event while its machine is stopped. A refused place, motion or press is nothing
 // to the guest: the next place stands for it, and the release of a press QEMU did not take is not
-// sent. A refused release is another matter, because the guest holds the button until it is told.
-// It is kept, and it goes before anything that happened after it.
+// sent. A refused release is another matter, because the guest holds the button or the key until it
+// is told. It is kept, and it goes before anything that happened after it.
 #[derive(Debug)]
-struct Pointing {
+struct Hands {
     monitor: Monitor,
     to_screen: bool,
     // A tablet is bound to the screen, which makes one report of a button and its place.
@@ -836,10 +971,18 @@ struct Pointing {
     // has not taken the release. The release goes to that device, however the pointer is sent
     // by then.
     down: [Option<Device>; BUTTONS.len()],
-    // The releases QEMU refused, oldest first, each with the place it had.
-    owed: Vec<(usize, Option<Place>)>,
+    // The keys it holds.
+    keys: Vec<u32>,
+    // The releases QEMU refused, oldest first.
+    owed: Vec<Owed>,
     // The place QEMU last took, while the guest's pointer is still there.
     last: Option<Place>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Owed {
+    Button(usize, Option<Place>), // with the place it was let go of at
+    Key(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -848,14 +991,15 @@ enum Device {
     Mouse,
 }
 
-impl Pointing {
-    fn new(monitor: Monitor, to_screen: bool, bound: bool) -> Pointing {
-        Pointing {
+impl Hands {
+    fn new(monitor: Monitor, to_screen: bool, bound: bool) -> Hands {
+        Hands {
             monitor,
             to_screen,
             bound,
             captured: false,
             down: [None; BUTTONS.len()],
+            keys: Vec::new(),
             owed: Vec::new(),
             last: None,
         }
@@ -917,12 +1061,38 @@ impl Pointing {
     // Send the releases QEMU refused. The first one it refuses again ends the try: it refuses for
     // as long as its machine is stopped.
     fn settle(&mut self) -> Result<(), QmpError> {
-        while let Some(&(b, at)) = self.owed.first() {
-            if let Some(device) = self.down[b] {
-                self.on(device, at, (b, false))?;
+        while let Some(&owed) = self.owed.first() {
+            match owed {
+                Owed::Button(b, at) => {
+                    if let Some(device) = self.down[b] {
+                        self.on(device, at, (b, false))?;
+                    }
+                    self.down[b] = None;
+                }
+                Owed::Key(qnum) => {
+                    let up = key_event(self.to_screen, qnum, false);
+                    self.monitor.cmd(&up, None, None)?;
+                    self.keys.retain(|&k| k != qnum);
+                }
             }
             self.owed.remove(0);
-            self.down[b] = None;
+        }
+        Ok(())
+    }
+
+    // A key goes down again and again while it is held, as the Mac repeats it, and up once.
+    fn key(&mut self, qnum: u32, down: bool) -> Result<(), QmpError> {
+        let owed = |o: &Owed| matches!(o, Owed::Key(k) if *k == qnum);
+        if !down && self.keys.contains(&qnum) && !self.owed.iter().any(owed) {
+            self.owed.push(Owed::Key(qnum));
+        }
+        self.settle()?;
+        if down {
+            let event = key_event(self.to_screen, qnum, true);
+            self.monitor.cmd(&event, None, None)?;
+            if !self.keys.contains(&qnum) {
+                self.keys.push(qnum);
+            }
         }
         Ok(())
     }
@@ -943,8 +1113,9 @@ impl Pointing {
     // A release of a button the guest holds is owed from here until QEMU takes it. A press of one
     // it holds, and a release of one it does not, are not sent.
     fn button(&mut self, b: usize, down: bool, at: Option<Place>) -> Result<(), QmpError> {
-        if !down && self.down[b].is_some() && !self.owed.iter().any(|&(o, _)| o == b) {
-            self.owed.push((b, at));
+        let owed = |o: &Owed| matches!(o, Owed::Button(o, _) if *o == b);
+        if !down && self.down[b].is_some() && !self.owed.iter().any(owed) {
+            self.owed.push(Owed::Button(b, at));
         }
         self.settle()?;
         if down && self.down[b].is_none() {
@@ -963,13 +1134,12 @@ impl Pointing {
         self.on(device, at, (if up { 3 } else { 4 }, true))
     }
 
-    // The pointer's events are sent from here. Any other is handed back, for the display
-    // connection, once the releases the guest is owed have been tried: they go before what
-    // happened after them. It is handed back whether or not QEMU took them this time. A key QEMU
-    // does not hand a stopped machine it drops without a word, and one kept back here would be
-    // lost to a machine that had just been continued.
+    // The keys' and the pointer's events are sent from here. Any other is handed back, for the
+    // display connection, once the releases the guest is owed have been tried: they go before what
+    // happened after them. It is handed back whether or not QEMU took them this time.
     fn take(&mut self, ev: Input) -> Result<Option<Input>, QmpError> {
         match ev {
+            Input::Key { qnum, down } => self.key(qnum, down)?,
             Input::Abs(at) => self.place(at)?,
             Input::Rel { dx, dy } => self.motion(dx, dy)?,
             Input::Button { button, down, at } => {
@@ -980,6 +1150,11 @@ impl Pointing {
             }
             Input::Wheel { up, at } => self.notch(up, at)?,
             Input::Capture(on) => self.captured = on,
+            Input::Run => {
+                self.monitor.cmd(r#"{"execute":"cont"}"#, None, None)?;
+                self.settle()?
+            }
+            Input::Halt => self.monitor.cmd(r#"{"execute":"quit"}"#, None, None)?,
             other => {
                 return match self.settle() {
                     Err(QmpError::Io(e)) => Err(QmpError::Io(e)),
@@ -1015,10 +1190,30 @@ fn tablet_bound(monitor: &mut Monitor, deadline: Instant) -> Result<Result<(), S
     Ok(Ok(()))
 }
 
-// Hand QEMU one end of a socket pair over QMP and make it a display client; returns our end, and
-// the monitor, which is kept for the pointer.
-fn attach(qmp_path: &str, deadline: Instant) -> std::io::Result<(UnixStream, Pointing)> {
-    attach_qmp(qmp_path, deadline).map_err(|e| {
+// The QEMU to show.
+pub enum Qemu {
+    // One somebody else started, by its monitor's socket. It is handed a display client there.
+    At(String),
+    // One this app started, which was given the other ends of these two then.
+    Ours {
+        monitor: UnixStream,
+        display: UnixStream,
+        paused: Paused,
+    },
+}
+
+// Make this app QEMU's display client; returns our end of that connection, and the monitor, which is
+// kept for the keys and the pointer. `runs` is told when the machine has been stopped and runs again.
+fn attach(
+    qemu: Qemu,
+    deadline: Instant,
+    runs: mpsc::Sender<Input>,
+) -> std::io::Result<(UnixStream, Hands)> {
+    let whose = match &qemu {
+        Qemu::At(path) => format!("QEMU's monitor at {path}"),
+        Qemu::Ours { .. } => "the machine's monitor".to_string(),
+    };
+    attach_qmp(qemu, deadline, runs).map_err(|e| {
         let why = match e {
             QmpError::Io(e)
                 if matches!(
@@ -1034,19 +1229,32 @@ fn attach(qmp_path: &str, deadline: Instant) -> std::io::Result<(UnixStream, Poi
             QmpError::Io(e) => e.to_string(),
             QmpError::Refused(why) => why,
         };
-        std::io::Error::other(format!("QEMU's monitor at {qmp_path}: {why}"))
+        std::io::Error::other(format!("{whose}: {why}"))
     })
 }
 
-fn attach_qmp(qmp_path: &str, deadline: Instant) -> Result<(UnixStream, Pointing), QmpError> {
-    let w = UnixStream::connect(qmp_path)?;
-    let mut monitor = Monitor {
-        r: BufReader::new(w.try_clone()?),
-        w,
+fn attach_qmp(
+    qemu: Qemu,
+    deadline: Instant,
+    runs: mpsc::Sender<Input>,
+) -> Result<(UnixStream, Hands), QmpError> {
+    let (w, ours, paused) = match qemu {
+        Qemu::At(path) => {
+            let said: Paused = Box::new(|why| eprintln!("display: the machine is paused: {why}"));
+            (UnixStream::connect(path)?, None, said)
+        }
+        Qemu::Ours {
+            monitor,
+            display,
+            paused,
+        } => (monitor, Some(display), paused),
     };
-    let mut greeting = String::new();
-    limit(&monitor.w, deadline)?;
-    monitor.r.read_line(&mut greeting)?;
+    let mut monitor = Monitor::new(w, paused, runs)?;
+    // The greeting comes by itself.
+    monitor.answer(Some(deadline)).map_err(|e| match e.kind() {
+        std::io::ErrorKind::TimedOut => e,
+        _ => std::io::Error::other("it ended before it said anything"),
+    })?;
     // A refusal here is the end of the attach, and is told with the command it answers.
     let mut ask = |json: &str, fd: Option<i32>| {
         monitor.cmd(json, fd, Some(deadline)).map_err(|e| match e {
@@ -1055,15 +1263,21 @@ fn attach_qmp(qmp_path: &str, deadline: Instant) -> Result<(UnixStream, Pointing
         })
     };
     ask(r#"{"execute":"qmp_capabilities"}"#, None)?;
-    let (ours, theirs) = UnixStream::pair()?;
-    ask(
-        r#"{"execute":"getfd","arguments":{"fdname":"thylacine-display"}}"#,
-        Some(theirs.as_raw_fd()),
-    )?;
-    ask(
-        r#"{"execute":"add_client","arguments":{"protocol":"@dbus-display","fdname":"thylacine-display"}}"#,
-        None,
-    )?;
+    let ours = match ours {
+        Some(ours) => ours,
+        None => {
+            let (ours, theirs) = UnixStream::pair()?;
+            ask(
+                r#"{"execute":"getfd","arguments":{"fdname":"thylacine-display"}}"#,
+                Some(theirs.as_raw_fd()),
+            )?;
+            ask(
+                r#"{"execute":"add_client","arguments":{"protocol":"@dbus-display","fdname":"thylacine-display"}}"#,
+                None,
+            )?;
+            ours
+        }
+    };
     // Whether the screen is a display of this QEMU: an event of nothing, addressed as the
     // pointer's will be. QEMU looks for the display before it looks at whether its machine is
     // running, so a stopped machine's refusal says the display is there.
@@ -1085,31 +1299,31 @@ fn attach_qmp(qmp_path: &str, deadline: Instant) -> Result<(UnixStream, Pointing
             }
         };
     // From here on a command waits for its answer for as long as QEMU takes.
-    monitor.w.set_read_timeout(None)?;
     monitor.w.set_write_timeout(None)?;
-    Ok((ours, Pointing::new(monitor, to_screen, bound)))
+    Ok((ours, Hands::new(monitor, to_screen, bound)))
 }
 
+// QEMU calls back on a connection of its own, which it is given `theirs` of.
 async fn serve(
     sock: UnixStream,
+    (ours, theirs): (UnixStream, UnixStream),
     state: Arc<State>,
 ) -> zbus::Result<(zbus::Connection, zbus::Connection)> {
     let conn = zbus::connection::Builder::unix_stream(sock)
         .p2p()
         .build()
         .await?;
-    let (l0, l1) = UnixStream::pair()?;
-    let l0: OwnedFd = l0.into();
+    let theirs: OwnedFd = theirs.into();
     conn.call_method(
         Some("org.qemu"),
         CONSOLE,
         Some("org.qemu.Display1.Console"),
         "RegisterListener",
-        &(Fd::from(l0.as_fd()),),
+        &(Fd::from(theirs.as_fd()),),
     )
     .await?;
-    drop(l0);
-    let lconn = zbus::connection::Builder::unix_stream(l1)
+    drop(theirs);
+    let lconn = zbus::connection::Builder::unix_stream(ours)
         .p2p()
         .serve_at(LISTENER, Listener(state.clone()))
         .serve_at(LISTENER, MapListener(state))
@@ -1162,60 +1376,48 @@ impl From<QmpError> for Unsent {
     }
 }
 
-// Keys and the window's size go over the display connection; the pointer goes over the monitor.
-fn send_input(conn: &zbus::Connection, pointing: &mut Pointing, ev: Input) -> Result<(), Unsent> {
-    macro_rules! call {
-        ($iface:expr, $method:expr, $body:expr) => {
-            zbus::block_on(conn.call_method(
-                Some("org.qemu"),
-                CONSOLE,
-                Some($iface),
-                $method,
-                $body,
-            ))
-            .map(|_| ())?
-        };
-    }
-    let Some(ev) = pointing.take(ev)? else {
+// The window's size goes over the display connection; the keys and the pointer go over the monitor.
+fn send_input(conn: &zbus::Connection, hands: &mut Hands, ev: Input) -> Result<(), Unsent> {
+    let Some(ev) = hands.take(ev)? else {
         return Ok(());
     };
-    match ev {
-        Input::Key { qnum, down } => call!(
-            "org.qemu.Display1.Keyboard",
-            if down { "Press" } else { "Release" },
-            &(qnum,)
-        ),
-        // QEMU keeps it for the guest's next question about its display, and raises the device's
-        // display event. A console whose device takes no size refuses the call.
-        Input::Size(u) => call!(
-            "org.qemu.Display1.Console",
+    // A Sync and a Runs have nothing of their own to send, and the others did not come back. QEMU keeps the size
+    // for the guest's next question about its display, and raises the device's display event. A
+    // console whose device takes no size refuses the call.
+    if let Input::Size(u) = ev {
+        zbus::block_on(conn.call_method(
+            Some("org.qemu"),
+            CONSOLE,
+            Some("org.qemu.Display1.Console"),
             "SetUIInfo",
-            &(u.width_mm, u.height_mm, 0i32, 0i32, u.width, u.height)
-        ),
-        // A Sync has nothing of its own to send, and the pointer's events did not come back.
-        _ => {}
+            &(u.width_mm, u.height_mm, 0i32, 0i32, u.width, u.height),
+        ))?;
     }
     Ok(())
 }
 
 // What the input thread does: the events in order, a run of positions as its last one, until the
-// window is gone or QEMU is. A Sync is answered once everything before it has been tried.
+// window is gone or QEMU is, by its silence or by a Gone. A Sync is answered once everything before it
+// has been tried. Whether the window is still there, to be told what QEMU said last.
 fn pump(
     irx: mpsc::Receiver<Input>,
     stx: mpsc::Sender<()>,
     mut send: impl FnMut(Input) -> Result<(), Unsent>,
-) {
+) -> bool {
     let mut held_back = None;
     let mut refused = 0u64;
     while let Some(first) = held_back.take().or_else(|| irx.recv().ok()) {
         let (ev, rest) = next_input(first, || irx.try_recv().ok());
         held_back = rest;
+        if ev == Input::Gone {
+            return true;
+        }
         let sync = ev == Input::Sync;
         match send(ev) {
             Ok(()) => {}
             Err(Unsent::Gone(e)) => {
                 eprintln!("input: QEMU is gone ({e}); nothing more is sent");
-                break;
+                return true;
             }
             // QEMU still answers but will not take the event: another client took its console,
             // the machine is stopped, or the guest has no device for it.
@@ -1230,11 +1432,23 @@ fn pump(
             stx.send(()).ok();
         }
     }
+    false
 }
 
-pub fn connect(qmp_path: &str) -> Result<Display, Box<dyn std::error::Error>> {
-    let deadline = Instant::now() + ATTACH_TIMEOUT;
-    let (sock, mut pointing) = attach(qmp_path, deadline)?;
+pub fn connect(qemu: Qemu) -> Result<Display, Box<dyn std::error::Error>> {
+    connect_by(qemu, Instant::now() + ATTACH_TIMEOUT)
+}
+
+fn connect_by(qemu: Qemu, deadline: Instant) -> Result<Display, Box<dyn std::error::Error>> {
+    // Input has a thread of its own so that the window's thread never waits for QEMU.
+    let (itx, irx) = mpsc::channel::<Input>();
+    let (sock, mut hands) = attach(qemu, deadline, itx.clone())?;
+    let listener = UnixStream::pair()?;
+    let ends = Ends(vec![
+        sock.try_clone()?,
+        listener.0.try_clone()?,
+        hands.monitor.w.try_clone()?,
+    ]);
     let shared: Arc<Mutex<Shared>> = Arc::default();
     let dirty = Arc::new(AtomicBool::new(false));
     let pointer_dirty = Arc::new(AtomicBool::new(false));
@@ -1271,11 +1485,11 @@ pub fn connect(qmp_path: &str) -> Result<Display, Box<dyn std::error::Error>> {
         .name("display".into())
         .spawn(move || {
             zbus::block_on(async move {
-                match serve(sock, state).await {
+                match serve(sock, listener, state).await {
+                    // It is served until either side closes it.
                     Ok((conn, lconn)) => {
                         tx.send(Ok(conn)).ok();
-                        let _keep = lconn;
-                        std::future::pending::<()>().await
+                        lconn.closed().await
                     }
                     Err(e) => {
                         tx.send(Err(e.to_string())).ok();
@@ -1287,18 +1501,23 @@ pub fn connect(qmp_path: &str) -> Result<Display, Box<dyn std::error::Error>> {
         Ok(r) => r?,
         Err(_) => return Err("QEMU did not answer on its display connection".into()),
     };
-    // Input has a thread of its own so that the window's thread never waits for QEMU.
-    let (itx, irx) = mpsc::channel::<Input>();
     let (stx, synced) = mpsc::channel::<()>();
+    let (ltx, last_words) = mpsc::channel();
     std::thread::Builder::new()
         .name("input".into())
-        .spawn(move || pump(irx, stx, |ev| send_input(&conn, &mut pointing, ev)))?;
+        .spawn(move || {
+            if pump(irx, stx, |ev| send_input(&conn, &mut hands, ev)) {
+                ltx.send(hands.monitor.last_words(LAST_WORDS)).ok();
+            }
+        })?;
     Ok(Display {
         shared,
         dirty,
         pointer_dirty,
         input: itx,
         synced,
+        last_words,
+        _ends: ends,
     })
 }
 
@@ -1314,6 +1533,8 @@ impl Display {
             pointer_dirty: Arc::new(AtomicBool::new(false)),
             input,
             synced,
+            last_words: mpsc::channel().1,
+            _ends: Ends(Vec::new()),
         };
         (display, sent)
     }
@@ -1508,13 +1729,18 @@ mod tests {
         // Six answers, each `step` late, fit in five seconds.
         let (path, served) = monitor("fits", step, OURS);
         let begun = Instant::now();
-        let (_display, pointing) = attach_qmp(&path, begun + Duration::from_secs(5)).unwrap();
+        let (_display, hands) = attach_qmp(
+            Qemu::At(path.clone()),
+            begun + Duration::from_secs(5),
+            mpsc::channel().0,
+        )
+        .unwrap();
         assert!(begun.elapsed() >= 6 * step);
-        assert!(pointing.to_screen && pointing.bound);
+        assert!(hands.to_screen && hands.bound);
         // The monitor is kept, and after the attach it is waited on for as long as it takes.
-        assert_eq!(pointing.monitor.w.read_timeout().unwrap(), None);
-        assert_eq!(pointing.monitor.w.write_timeout().unwrap(), None);
-        drop(pointing);
+        assert_eq!(hands.monitor.w.read_timeout().unwrap(), None);
+        assert_eq!(hands.monitor.w.write_timeout().unwrap(), None);
+        drop(hands);
         let seen = served.join().unwrap();
         std::fs::remove_file(&path).unwrap();
         let asked: Vec<&str> = seen
@@ -1543,7 +1769,13 @@ mod tests {
         );
         // They do not fit in two steps, though each of them alone does.
         let (path, served) = monitor("late", step, OURS);
-        match attach_qmp(&path, Instant::now() + 2 * step).unwrap_err() {
+        match attach_qmp(
+            Qemu::At(path.clone()),
+            Instant::now() + 2 * step,
+            mpsc::channel().0,
+        )
+        .unwrap_err()
+        {
             QmpError::Io(e) => assert!(
                 matches!(
                     e.kind(),
@@ -1579,13 +1811,10 @@ mod tests {
         ] {
             let (path, served) = monitor(name, Duration::ZERO, machine);
             let deadline = Instant::now() + Duration::from_secs(5);
-            let (_display, pointing) = attach_qmp(&path, deadline).unwrap();
-            assert_eq!(
-                (pointing.to_screen, pointing.bound),
-                (to_screen, bound),
-                "{name}"
-            );
-            drop(pointing);
+            let (_display, hands) =
+                attach_qmp(Qemu::At(path.clone()), deadline, mpsc::channel().0).unwrap();
+            assert_eq!((hands.to_screen, hands.bound), (to_screen, bound), "{name}");
+            drop(hands);
             assert_eq!(served.join().unwrap().len(), asked, "{name}");
             std::fs::remove_file(&path).unwrap();
         }
@@ -1601,6 +1830,8 @@ mod tests {
             pointer_dirty: Arc::new(AtomicBool::new(false)),
             input,
             synced,
+            last_words: mpsc::channel().1,
+            _ends: Ends(Vec::new()),
         };
         let sent = Arc::new(Mutex::new(Vec::new()));
         let record = sent.clone();
@@ -2084,6 +2315,12 @@ mod tests {
         );
     }
 
+    // One whose machine is not expected to be paused.
+    fn heard_on(ours: UnixStream) -> Monitor {
+        let paused: Paused = Box::new(|why| panic!("paused: {why}"));
+        Monitor::new(ours, paused, mpsc::channel().0).unwrap()
+    }
+
     // A monitor whose other end is played by `script`: for each command read, the lines to answer
     // with; when the script is over the connection closes.
     fn scripted(script: Vec<String>) -> (Monitor, std::thread::JoinHandle<Vec<String>>) {
@@ -2106,11 +2343,7 @@ mod tests {
             }
             seen
         });
-        let monitor = Monitor {
-            r: BufReader::new(ours.try_clone().unwrap()),
-            w: ours,
-        };
-        (monitor, played)
+        (heard_on(ours), played)
     }
 
     #[test]
@@ -2120,7 +2353,7 @@ mod tests {
             NOT_RUNNING.into(),
             DONE.into(),
         ]);
-        let mut pointing = Pointing::new(monitor, true, true);
+        let mut hands = Hands::new(monitor, true, true);
         let at = Place {
             x: 0,
             y: 0,
@@ -2128,16 +2361,16 @@ mod tests {
             h: 480,
         };
         // An event that came first is passed over, and the answer behind it is the command's.
-        assert!(pointing.place(at).is_ok());
+        assert!(hands.place(at).is_ok());
         // A refusal is QEMU's reason, and the connection is as good as before.
-        match pointing.button(0, true, Some(at)) {
+        match hands.button(0, true, Some(at)) {
             Err(QmpError::Refused(why)) => assert_eq!(why, "VM not running"),
             other => panic!("{other:?}"),
         }
-        assert!(pointing.notch(true, Some(at)).is_ok());
+        assert!(hands.notch(true, Some(at)).is_ok());
         // QEMU gone: the script is over and its end is closed.
         let seen = played.join().unwrap();
-        match pointing.place(at).map_err(Unsent::from) {
+        match hands.place(at).map_err(Unsent::from) {
             Err(Unsent::Gone(_)) => {}
             other => panic!("{other:?}"),
         }
@@ -2178,31 +2411,23 @@ mod tests {
             DONE.into(),                       // that move
             DONE.into(),                       // right goes down
         ]);
-        let mut pointing = Pointing::new(monitor, true, true);
-        assert!(pointing.button(0, true, Some(at(1))).is_ok());
-        refused(pointing.button(0, false, Some(at(2))));
-        // Nothing of the pointer's goes ahead of the release: not a press of the same button,
-        refused(pointing.button(0, true, Some(at(3))));
+        let mut hands = Hands::new(monitor, true, true);
+        assert!(hands.button(0, true, Some(at(1))).is_ok());
+        refused(hands.button(0, false, Some(at(2))));
+        // Nothing goes ahead of the release: not a press of the same button,
+        refused(hands.button(0, true, Some(at(3))));
         // and its release, which the guest is owed no second time, is the first one tried again.
-        refused(pointing.button(0, false, None));
-        // A key is handed back to be sent whether or not QEMU took the release.
+        refused(hands.button(0, false, None));
+        // and not a key.
         let key = Input::Key {
             qnum: 30,
-            down: false,
+            down: true,
         };
-        assert_eq!(
-            pointing
-                .take(Input::Key {
-                    qnum: 30,
-                    down: false
-                })
-                .unwrap(),
-            Some(key)
-        );
-        assert!(pointing.take(Input::Abs(at(4))).unwrap().is_none());
+        refused(hands.take(key).map(|_| ()));
+        assert!(hands.take(Input::Abs(at(4))).unwrap().is_none());
         // The guest was told left is up, and a release that comes now is no news to it.
-        assert!(pointing.button(0, false, Some(at(4))).is_ok());
-        assert!(pointing.button(2, true, Some(at(4))).is_ok());
+        assert!(hands.button(0, false, Some(at(4))).is_ok());
+        assert!(hands.button(2, true, Some(at(4))).is_ok());
         let up = pointer_event(true, Some(at(2)), Some(("left", false)));
         assert_eq!(
             played.join().unwrap(),
@@ -2227,14 +2452,14 @@ mod tests {
             NOT_RUNNING.into(),
             DONE.into(),
         ]);
-        let mut pointing = Pointing::new(monitor, true, true);
-        assert!(pointing.button(1, true, Some(at(1))).is_ok());
-        refused(pointing.button(1, false, None));
+        let mut hands = Hands::new(monitor, true, true);
+        assert!(hands.button(1, true, Some(at(1))).is_ok());
+        refused(hands.button(1, false, None));
         // QEMU refuses it again, and the wait is answered all the same.
-        assert_eq!(pointing.take(Input::Sync).unwrap(), Some(Input::Sync));
-        assert_eq!(pointing.take(Input::Sync).unwrap(), Some(Input::Sync));
+        assert_eq!(hands.take(Input::Sync).unwrap(), Some(Input::Sync));
+        assert_eq!(hands.take(Input::Sync).unwrap(), Some(Input::Sync));
         // With nothing owed a Sync sends nothing: the script is over, and this does not find out.
-        assert_eq!(pointing.take(Input::Sync).unwrap(), Some(Input::Sync));
+        assert_eq!(hands.take(Input::Sync).unwrap(), Some(Input::Sync));
         let up = pointer_event(true, None, Some(("middle", false)));
         assert_eq!(
             played.join().unwrap(),
@@ -2250,29 +2475,76 @@ mod tests {
     #[test]
     fn qemu_gone_is_found_out_by_a_release_that_is_owed() {
         let (monitor, played) = scripted(vec![DONE.into(), NOT_RUNNING.into()]);
-        let mut pointing = Pointing::new(monitor, true, true);
-        assert!(pointing.button(0, true, None).is_ok());
-        refused(pointing.button(0, false, None));
-        // The script is over and its end is closed. A refusal does not keep a key back; QEMU
-        // gone is told whatever the event is.
+        let mut hands = Hands::new(monitor, true, true);
+        assert!(hands.button(0, true, None).is_ok());
+        refused(hands.button(0, false, None));
+        // The script is over and its end is closed. A refusal does not keep back what is not sent
+        // from here; QEMU gone is told whatever the event is.
         played.join().unwrap();
-        let key = Input::Key {
-            qnum: 30,
-            down: true,
-        };
-        match pointing.take(key) {
+        match hands.take(Input::Sync) {
             Err(QmpError::Io(_)) => {}
             other => panic!("{other:?}"),
         }
     }
 
     #[test]
+    fn a_key_let_go_of_while_the_machine_is_paused_comes_up_when_it_runs() {
+        let (monitor, played) = scripted(vec![
+            DONE.into(),                       // Shift goes down
+            DONE.into(),                       // A goes down
+            DONE.into(),                       // and again, as the Mac repeats it
+            format!("{STOPPED}{NOT_RUNNING}"), // A comes up while the machine is stopped
+            NOT_RUNNING.into(),                // A's release again, for Shift's
+            NOT_RUNNING.into(),                // and for a press of B
+            format!("{RESUMED}{DONE}"),        // cont
+            DONE.into(),                       // A's release
+            DONE.into(),                       // Shift's
+        ]);
+        let mut hands = Hands::new(monitor, true, true);
+        let key = |qnum, down| Input::Key { qnum, down };
+        let mut take = |ev| hands.take(ev).map(|back| assert_eq!(back, None));
+        take(key(42, true)).unwrap();
+        take(key(30, true)).unwrap();
+        take(key(30, true)).unwrap();
+        refused(take(key(30, false)));
+        refused(take(key(42, false)));
+        refused(take(key(48, true)));
+        take(Input::Run).unwrap();
+        // They went with it, and did not wait for another event.
+        assert!(hands.owed.is_empty() && hands.keys.is_empty());
+        // B never went down in the guest, and the two came up: none of these is news to it, and
+        // the script is over.
+        for qnum in [48, 30, 42] {
+            assert_eq!(hands.take(key(qnum, false)).unwrap(), None);
+        }
+        let up = key_event(true, 30, false);
+        assert_eq!(
+            played.join().unwrap(),
+            [
+                key_event(true, 42, true),
+                key_event(true, 30, true),
+                key_event(true, 30, true),
+                up.clone(),
+                up.clone(),
+                up.clone(),
+                r#"{"execute":"cont"}"#.into(),
+                up,
+                key_event(true, 42, false),
+            ]
+        );
+        assert_eq!(
+            key_event(true, 30, true),
+            r#"{"execute":"input-send-event","arguments":{"device":"gpu0","head":0,"events":[{"type":"key","data":{"down":true,"key":{"type":"number","data":30}}}]}}"#
+        );
+    }
+
+    #[test]
     fn the_release_of_a_press_qemu_refused_is_not_sent() {
         let (monitor, played) = scripted(vec![NOT_RUNNING.into(), DONE.into()]);
-        let mut pointing = Pointing::new(monitor, true, true);
-        refused(pointing.button(2, true, Some(at(1))));
-        assert!(pointing.button(2, false, Some(at(1))).is_ok());
-        assert!(pointing.place(at(2)).is_ok());
+        let mut hands = Hands::new(monitor, true, true);
+        refused(hands.button(2, true, Some(at(1))));
+        assert!(hands.button(2, false, Some(at(1))).is_ok());
+        assert!(hands.place(at(2)).is_ok());
         assert_eq!(
             played.join().unwrap(),
             [
@@ -2287,17 +2559,17 @@ mod tests {
         let mut script = vec![DONE.to_string(); 8];
         script[7] = NOT_RUNNING.into();
         let (monitor, played) = scripted(script);
-        let mut pointing = Pointing::new(monitor, true, false);
-        assert!(pointing.button(2, true, Some(at(1))).is_ok());
+        let mut hands = Hands::new(monitor, true, false);
+        assert!(hands.button(2, true, Some(at(1))).is_ok());
         // The guest has that place by now, and the release is one command.
-        assert!(pointing.button(2, false, Some(at(1))).is_ok());
-        assert!(pointing.place(at(2)).is_ok());
-        assert!(pointing.notch(true, Some(at(2))).is_ok());
-        assert!(pointing.notch(false, Some(at(3))).is_ok());
+        assert!(hands.button(2, false, Some(at(1))).is_ok());
+        assert!(hands.place(at(2)).is_ok());
+        assert!(hands.notch(true, Some(at(2))).is_ok());
+        assert!(hands.notch(false, Some(at(3))).is_ok());
         // A place QEMU refuses takes its button with it,
-        refused(pointing.button(0, true, Some(at(4))));
+        refused(hands.button(0, true, Some(at(4))));
         // and the guest was not told of that press.
-        assert!(pointing.button(0, false, Some(at(4))).is_ok());
+        assert!(hands.button(0, false, Some(at(4))).is_ok());
         assert_eq!(
             played.join().unwrap(),
             [
@@ -2342,32 +2614,32 @@ mod tests {
     #[test]
     fn a_captured_pointer_is_the_mouses_and_a_button_comes_up_where_it_went_down() {
         let (monitor, played) = scripted(vec![DONE.to_string(); 9]);
-        let mut pointing = Pointing::new(monitor, true, true);
-        let sent = |p: &mut Pointing, ev: Input| assert_eq!(p.take(ev).unwrap(), None);
+        let mut hands = Hands::new(monitor, true, true);
+        let sent = |p: &mut Hands, ev: Input| assert_eq!(p.take(ev).unwrap(), None);
         let button = |button, down, at| Input::Button { button, down, at };
         // Left goes down on the tablet, and the pointer is captured while it is held.
-        sent(&mut pointing, button(0, true, Some(at(1))));
-        sent(&mut pointing, Input::Capture(true));
-        sent(&mut pointing, Input::Rel { dx: 5, dy: -3 });
+        sent(&mut hands, button(0, true, Some(at(1))));
+        sent(&mut hands, Input::Capture(true));
+        sent(&mut hands, Input::Rel { dx: 5, dy: -3 });
         // No motion is nothing to send.
-        sent(&mut pointing, Input::Rel { dx: 0, dy: 0 });
-        sent(&mut pointing, button(2, true, None));
+        sent(&mut hands, Input::Rel { dx: 0, dy: 0 });
+        sent(&mut hands, button(2, true, None));
         sent(
-            &mut pointing,
+            &mut hands,
             Input::Wheel {
                 up: false,
                 at: None,
             },
         );
         // Left comes up on the tablet, where the guest holds it,
-        sent(&mut pointing, button(0, false, None));
-        sent(&mut pointing, Input::Capture(false));
+        sent(&mut hands, button(0, false, None));
+        sent(&mut hands, Input::Capture(false));
         // and right on the mouse, though the pointer is the tablet's again and the release has a place.
-        sent(&mut pointing, Input::Abs(at(2)));
-        sent(&mut pointing, button(2, false, Some(at(2))));
-        sent(&mut pointing, button(1, true, Some(at(2))));
+        sent(&mut hands, Input::Abs(at(2)));
+        sent(&mut hands, button(2, false, Some(at(2))));
+        sent(&mut hands, button(1, true, Some(at(2))));
         sent(
-            &mut pointing,
+            &mut hands,
             Input::Wheel {
                 up: true,
                 at: Some(at(2)),
@@ -2398,13 +2670,13 @@ mod tests {
             format!("{RESUMED}{DONE}"), // a position, uncaptured: the release first
             DONE.into(),                // that position
         ]);
-        let mut pointing = Pointing::new(monitor, true, true);
-        assert_eq!(pointing.take(Input::Capture(true)).unwrap(), None);
-        assert!(pointing.button(2, true, None).is_ok());
-        refused(pointing.button(2, false, None));
-        refused(pointing.motion(4, 4));
-        assert_eq!(pointing.take(Input::Capture(false)).unwrap(), None);
-        assert!(pointing.place(at(6)).is_ok());
+        let mut hands = Hands::new(monitor, true, true);
+        assert_eq!(hands.take(Input::Capture(true)).unwrap(), None);
+        assert!(hands.button(2, true, None).is_ok());
+        refused(hands.button(2, false, None));
+        refused(hands.motion(4, 4));
+        assert_eq!(hands.take(Input::Capture(false)).unwrap(), None);
+        assert!(hands.place(at(6)).is_ok());
         let up = mouse_event((0, 0), Some(("right", false)));
         assert_eq!(
             played.join().unwrap(),
@@ -2427,11 +2699,11 @@ mod tests {
             format!("{RESUMED}{DONE}"), // the next notch: the release first
             DONE.into(),                // then that notch
         ]);
-        let mut pointing = Pointing::new(monitor, true, true);
-        assert!(pointing.button(0, true, Some(at(1))).is_ok());
-        refused(pointing.button(0, false, Some(at(1))));
-        refused(pointing.notch(true, Some(at(2))));
-        assert!(pointing.notch(false, Some(at(3))).is_ok());
+        let mut hands = Hands::new(monitor, true, true);
+        assert!(hands.button(0, true, Some(at(1))).is_ok());
+        refused(hands.button(0, false, Some(at(1))));
+        refused(hands.notch(true, Some(at(2))));
+        assert!(hands.notch(false, Some(at(3))).is_ok());
         let up = pointer_event(true, Some(at(1)), Some(("left", false)));
         assert_eq!(
             played.join().unwrap(),
@@ -2456,12 +2728,12 @@ mod tests {
             DONE.into(),                // then right's,
             DONE.into(),                // then the place
         ]);
-        let mut pointing = Pointing::new(monitor, true, true);
-        assert!(pointing.button(0, true, Some(at(1))).is_ok());
-        assert!(pointing.button(2, true, Some(at(1))).is_ok());
-        refused(pointing.button(0, false, Some(at(2))));
-        refused(pointing.button(2, false, Some(at(3))));
-        assert!(pointing.place(at(4)).is_ok());
+        let mut hands = Hands::new(monitor, true, true);
+        assert!(hands.button(0, true, Some(at(1))).is_ok());
+        assert!(hands.button(2, true, Some(at(1))).is_ok());
+        refused(hands.button(0, false, Some(at(2))));
+        refused(hands.button(2, false, Some(at(3))));
+        assert!(hands.place(at(4)).is_ok());
         let left = pointer_event(true, Some(at(2)), Some(("left", false)));
         assert_eq!(
             played.join().unwrap(),
@@ -2480,8 +2752,8 @@ mod tests {
     #[test]
     fn a_run_of_motion_ends_at_a_capture_and_what_follows_is_the_tablets() {
         let (monitor, played) = scripted(vec![DONE.to_string(); 2]);
-        let mut pointing = Pointing::new(monitor, true, true);
-        assert_eq!(pointing.take(Input::Capture(true)).unwrap(), None);
+        let mut hands = Hands::new(monitor, true, true);
+        assert_eq!(hands.take(Input::Capture(true)).unwrap(), None);
         let mut q: std::collections::VecDeque<Input> = [
             Input::Rel { dx: 2, dy: 3 },
             Input::Rel { dx: 1, dy: 1 },
@@ -2498,7 +2770,7 @@ mod tests {
         while let Some(first) = kept.take().or_else(|| q.pop_front()) {
             let (ev, rest) = next_input(first, || q.pop_front());
             kept = rest;
-            assert_eq!(pointing.take(ev).unwrap(), None);
+            assert_eq!(hands.take(ev).unwrap(), None);
         }
         // The motion as one, on the mouse; then the press on the tablet, with its place: the
         // pointer was given back between them.
@@ -2515,13 +2787,13 @@ mod tests {
     fn after_motion_a_place_the_guest_was_sent_before_goes_ahead_of_its_button_again() {
         let (monitor, played) = scripted(vec![DONE.to_string(); 5]);
         // No tablet bound to the screen: a place the guest does not have goes ahead of its button.
-        let mut pointing = Pointing::new(monitor, true, false);
-        assert!(pointing.place(at(1)).is_ok());
+        let mut hands = Hands::new(monitor, true, false);
+        assert!(hands.place(at(1)).is_ok());
         // The guest has that place,
-        assert!(pointing.notch(true, Some(at(1))).is_ok());
+        assert!(hands.notch(true, Some(at(1))).is_ok());
         // until its mouse moves the pointer off it.
-        assert!(pointing.motion(3, 0).is_ok());
-        assert!(pointing.notch(true, Some(at(1))).is_ok());
+        assert!(hands.motion(3, 0).is_ok());
+        assert!(hands.notch(true, Some(at(1))).is_ok());
         assert_eq!(
             played.join().unwrap(),
             [
@@ -2671,5 +2943,225 @@ mod tests {
                 h: 22
             }
         );
+    }
+
+    // The monitor of a machine like ours, which does all it is asked. It gives the commands it was sent.
+    fn obliging(theirs: UnixStream) -> std::thread::JoinHandle<Vec<String>> {
+        std::thread::spawn(move || {
+            let mut r = BufReader::new(theirs.try_clone().unwrap());
+            (&theirs).write_all(b"{\"QMP\": {}}\r\n").unwrap();
+            let (mut seen, mut line) = (Vec::new(), String::new());
+            while r.read_line(&mut line).is_ok_and(|n| n > 0) {
+                let answer = if line.contains("\"property\":\"display\"") {
+                    OURS.display
+                } else if line.contains("\"property\":\"head\"") {
+                    OURS.head
+                } else {
+                    DONE
+                };
+                seen.push(line.split('"').nth(3).unwrap_or("").to_string());
+                line.clear();
+                (&theirs).write_all(answer.as_bytes()).unwrap();
+            }
+            seen
+        })
+    }
+
+    // A machine of ours, and QEMU's ends of its monitor and its display.
+    fn ours() -> (Qemu, UnixStream, UnixStream) {
+        let (monitor, its_monitor) = UnixStream::pair().unwrap();
+        let (display, its_display) = UnixStream::pair().unwrap();
+        let paused: Paused = Box::new(|why| panic!("paused: {why}"));
+        let qemu = Qemu::Ours {
+            monitor,
+            display,
+            paused,
+        };
+        (qemu, its_monitor, its_display)
+    }
+
+    #[test]
+    fn a_machine_of_ours_is_asked_for_no_display_and_told_to_run() {
+        let (qemu, its_monitor, _its_display) = ours();
+        let asked = obliging(its_monitor);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (_, mut hands) = attach_qmp(qemu, deadline, mpsc::channel().0).unwrap();
+        assert_eq!(hands.take(Input::Run).unwrap(), None);
+        assert_eq!(hands.take(Input::Halt).unwrap(), None);
+        drop(hands);
+        assert_eq!(
+            asked.join().unwrap(),
+            [
+                "qmp_capabilities",
+                "input-send-event",
+                "qom-get",
+                "qom-get",
+                "cont",
+                "quit"
+            ]
+        );
+    }
+
+    // QEMU's side of the display: it keeps the connection it is given to call back on.
+    type Calls = Arc<Mutex<Option<zbus::Connection>>>;
+    struct Console(Calls);
+    #[zbus::interface(name = "org.qemu.Display1.Console")]
+    impl Console {
+        fn register_listener(&self, listener: Fd<'_>) {
+            let theirs = UnixStream::from(listener.as_fd().try_clone_to_owned().unwrap());
+            let calls = self.0.clone();
+            // The app speaks there once it has the answer to this call.
+            std::thread::spawn(move || {
+                *calls.lock().unwrap() = Some(answered(theirs, None));
+            });
+        }
+    }
+    fn answered(theirs: UnixStream, console: Option<Console>) -> zbus::Connection {
+        let mut side = zbus::connection::Builder::unix_stream(theirs)
+            .server(zbus::Guid::generate())
+            .p2p();
+        if let Some(console) = console {
+            side = side.serve_at(CONSOLE, console);
+        }
+        zbus::block_on(side.build()).unwrap()
+    }
+
+    fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < end, "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_display_that_is_done_with_leaves_nothing_behind() {
+        for machine_first in [false, true] {
+            let (qemu, its_monitor, its_display) = ours();
+            let asked = obliging(its_monitor);
+            let calls = Calls::default();
+            let console = Console(calls.clone());
+            let qemus = std::thread::spawn(move || answered(its_display, Some(console)));
+            let display = connect(qemu).unwrap();
+            let qemus = qemus.join().unwrap();
+            until("QEMU can call back", || calls.lock().unwrap().is_some());
+            // What the listeners have is there for as long as they are, and the frame is in it.
+            let frame = Arc::downgrade(&display.dirty);
+            let here = display.dirty.clone();
+            assert_eq!(frame.strong_count(), 3);
+            if machine_first {
+                // The window keeps the last picture, and nobody else does.
+                calls.lock().unwrap().take();
+                drop(qemus);
+                until("the listeners are gone", || frame.strong_count() == 2);
+                drop(display);
+            } else {
+                drop(display);
+                until("the listeners are gone", || frame.strong_count() == 1);
+                until("QEMU is told", || qemus.is_closed());
+            }
+            drop(here);
+            assert_eq!(frame.strong_count(), 0);
+            asked.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn an_attach_that_is_given_up_lets_go_of_the_display() {
+        use std::io::Read;
+        let (qemu, its_monitor, mut its_display) = ours();
+        let asked = obliging(its_monitor);
+        // Nobody answers there.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let why = connect_by(qemu, deadline).err().unwrap().to_string();
+        assert_eq!(why, "QEMU did not answer on its display connection");
+        its_display
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        its_display.read_to_end(&mut Vec::new()).unwrap();
+        asked.join().unwrap();
+    }
+
+    // QEMU's lines as it sends them (qapi/run-state.json).
+    const RESET: &str = "{\"timestamp\": {\"seconds\": 1, \"microseconds\": 2}, \"event\": \"RESET\", \"data\": {\"guest\": true, \"reason\": \"guest-reset\"}}\r\n";
+    const SHUTDOWN: &str = "{\"timestamp\": {\"seconds\": 1, \"microseconds\": 2}, \"event\": \"SHUTDOWN\", \"data\": {\"guest\": true, \"reason\": \"guest-shutdown\"}}\r\n";
+
+    #[test]
+    fn the_reason_of_an_end_is_kept_whenever_it_was_said() {
+        assert_eq!(member(SHUTDOWN, "reason"), Some("guest-shutdown"));
+        assert_eq!(member(STOPPED, "reason"), None);
+        let wait = Duration::from_secs(5);
+        // Said between a command and its answer.
+        let (mut monitor, played) = scripted(vec![format!("{RESET}{SHUTDOWN}{DONE}")]);
+        monitor.cmd("{}", None, None).unwrap();
+        assert_eq!(monitor.last_words(wait).as_deref(), Some("guest-shutdown"));
+        played.join().unwrap();
+        // Said when nothing was asked, and then the connection's end.
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        (&theirs).write_all(SHUTDOWN.as_bytes()).unwrap();
+        drop(theirs);
+        let monitor = heard_on(ours);
+        assert_eq!(monitor.last_words(wait).as_deref(), Some("guest-shutdown"));
+        // Not said, by a QEMU that is still there: the wait is the most it takes.
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        let begun = Instant::now();
+        let monitor = heard_on(ours);
+        assert_eq!(monitor.last_words(Duration::from_millis(50)), None);
+        assert!(begun.elapsed() < wait);
+    }
+
+    #[test]
+    fn the_monitor_is_read_when_nothing_is_asked_of_it() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let monitor = heard_on(ours);
+        // A guest that starts over and over says far more than the socket holds. QEMU keeps what is
+        // not read, and tries once to send it when it ends.
+        theirs
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        for _ in 0..20_000 {
+            (&theirs).write_all(RESET.as_bytes()).unwrap();
+        }
+        (&theirs).write_all(SHUTDOWN.as_bytes()).unwrap();
+        drop(theirs);
+        let why = monitor.last_words(Duration::from_secs(5));
+        assert_eq!(why.as_deref(), Some("guest-shutdown"));
+    }
+
+    #[test]
+    fn a_machine_that_could_not_write_is_said_to_be_paused_once() {
+        // As send_qmp_error_event makes it (block/block-backend.c).
+        let failed = |action: &str| {
+            format!("{{\"timestamp\": {{\"seconds\": 1, \"microseconds\": 2}}, \"event\": \"BLOCK_IO_ERROR\", \"data\": {{\"device\": \"pool\", \"nospace\": true, \"node-name\": \"#block317\", \"qom-path\": \"/machine/peripheral/blk1/virtio-backend\", \"reason\": \"No space left on device\", \"operation\": \"write\", \"action\": \"{action}\"}}}}\r\n")
+        };
+        let stop = failed("stop");
+        for (said, paused) in [
+            // Two requests failed, and the machine stopped once.
+            (format!("{stop}{stop}{STOPPED}"), 1),
+            // It was continued with the disk as full as before.
+            (format!("{stop}{STOPPED}{RESUMED}{stop}{STOPPED}"), 2),
+            // One more failed once it had stopped, it was continued, and somebody else stopped it.
+            (format!("{stop}{STOPPED}{stop}{RESUMED}{STOPPED}"), 1),
+            // Somebody else stopped it, before and after an error.
+            (format!("{STOPPED}{RESUMED}"), 0),
+            (format!("{stop}{STOPPED}{RESUMED}{STOPPED}"), 1),
+            // An error the guest is told of.
+            (format!("{}{STOPPED}", failed("report")), 0),
+        ] {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let (tx, rx) = mpsc::channel();
+            let told: Paused = Box::new(move |why| tx.send(why.to_string()).unwrap());
+            let (runs, again) = mpsc::channel();
+            let _monitor = Monitor::new(ours, told, runs).unwrap();
+            (&theirs).write_all(said.as_bytes()).unwrap();
+            drop(theirs);
+            // The reader ends with the connection, and the channel with the reader.
+            let whys: Vec<String> = rx.iter().collect();
+            assert_eq!(whys, vec!["No space left on device"; paused], "{said}");
+            // What the guest is owed is tried each time it runs again.
+            let again: Vec<Input> = again.iter().collect();
+            assert_eq!(again.len(), said.matches("RESUME").count(), "{said}");
+            assert!(again.iter().all(|i| *i == Input::Runs));
+        }
     }
 }

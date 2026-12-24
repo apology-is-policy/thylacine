@@ -1,10 +1,15 @@
-// Thylacine for Mac, first window: attach to a QEMU started with `-display dbus,p2p=on` and show the
-// guest. usage: thylacine-mac --attach <qmp socket>; the other arguments are a test's (view::Options).
-// --mac-line serves the line to the Mac (interop) beside the window, or alone without --attach.
+// Thylacine for Mac: a window on a guest. --boot starts the machine itself, in the app's hidden helper
+// (vm, helper); --attach shows one somebody else started with `-display dbus,p2p=on`, by its monitor's
+// socket. The line to the Mac (interop) is served beside the window, or alone when only --mac-line is
+// given. The remaining arguments are a test's (view::Options).
 mod display;
+mod helper;
 mod interop;
 mod keymap;
+mod private;
+mod record;
 mod view;
+mod vm;
 // The guest's own rule for a scale, compiled into the tests from its source, so that what the
 // tests say a guest makes of a size is what a guest makes of it.
 #[cfg(test)]
@@ -13,25 +18,36 @@ mod view;
 #[path = "../../../usr/lib/libhalcyon/src/scale.rs"]
 mod guest_scale;
 
-use std::cell::OnceCell;
-use std::path::PathBuf;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::VecDeque;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use block2::RcBlock;
+use dispatch2::{DispatchQueue, MainThreadBound};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2::{define_class, msg_send, sel, ClassType, DefinedClass, MainThreadOnly};
+use objc2::{define_class, msg_send, sel, ClassType, DefinedClass, MainThreadOnly, Message};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSApplicationTerminateReply, NSBackingStoreType, NSEvent, NSEventModifierFlags, NSEventType,
-    NSMenu, NSMenuDidBeginTrackingNotification, NSMenuItem, NSResponder, NSWindow,
-    NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSApplication,
+    NSApplicationActivationPolicy, NSApplicationDelegate, NSApplicationTerminateReply,
+    NSBackingStoreType, NSEvent, NSEventModifierFlags, NSEventType, NSMenu,
+    NSMenuDidBeginTrackingNotification, NSMenuItem, NSModalResponse, NSModalResponseAbort,
+    NSResponder, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSPoint,
-    NSRect, NSSize, NSString,
+    ns_string, MainThreadMarker, NSActivityOptions, NSNotification, NSNotificationCenter, NSObject,
+    NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString,
 };
 
+use display::{Display, Qemu};
+use helper::Helper;
+use private::{Private, LINE};
+use record::{Logs, Record};
 use view::{GuestView, Options};
+use vm::{Guest, Machine};
 
 define_class!(
     // SAFETY: NSApplication allows subclassing; Application has no ivars and no Drop.
@@ -56,13 +72,72 @@ define_class!(
     }
 );
 
+// Whose machine the window shows.
+enum Source {
+    // Somebody else's, by its monitor's socket.
+    Attach(String),
+    Boot(Box<Boot>),
+}
+
+// The machine this app starts, and starts again after it has stopped.
+struct Boot {
+    machine: Machine,
+    // Where the guest's console and QEMU's own words are kept, this app's from its first start on.
+    log_dir: PathBuf,
+    logs: OnceCell<Logs>,
+    // The directory made for the line's socket, if it is this app's.
+    line_dir: Option<Private>,
+}
+
+// A machine of this app's that is running. Dropped, it ends.
+struct Running {
+    number: u64,
+    _helper: Helper,
+    said: Record,
+    _awake: Awake,
+}
+
+// macOS slows down an app whose windows are all out of sight, and the helper with it. Not while this
+// is held: the guest goes on with what it does. The Mac may still go to sleep.
+struct Awake(Retained<ProtocolObject<dyn NSObjectProtocol>>);
+impl Awake {
+    fn new() -> Awake {
+        Awake(
+            NSProcessInfo::processInfo().beginActivityWithOptions_reason(
+                NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
+                ns_string!("A machine is running"),
+            ),
+        )
+    }
+}
+impl Drop for Awake {
+    fn drop(&mut self) {
+        // SAFETY: what beginActivity gave, once.
+        unsafe { NSProcessInfo::processInfo().endActivity(&self.0) }
+    }
+}
+
 struct Ivars {
     window: OnceCell<Retained<NSWindow>>,
     view: OnceCell<Retained<GuestView>>,
-    qmp: String,
+    source: Source,
+    running: RefCell<Option<Running>>,
+    starts: Cell<u64>, // how many machines have been started; a machine's number
+    sheet: RefCell<Option<Retained<NSAlert>>>, // the question that is asked now
+    went_on: Cell<Option<(u64, Instant)>>, // the machine that was last told to go on, and when
+    answers: RefCell<VecDeque<String>>, // a test's: the buttons it presses, in order
     opts: Options,
     activate: bool,
 }
+
+// How long what a machine said last may take to arrive once it has ended.
+const LAST_LINE: Duration = Duration::from_secs(1);
+// A machine that is paused again this soon after it was told to go on had no room, or cannot.
+const AT_ONCE: Duration = Duration::from_secs(10);
+// A test's run ends with this when its machine ended first.
+const MACHINE_STOPPED: i32 = 3;
+// A test presses its button this many seconds after the question came up.
+const THINKING: f64 = 2.0;
 
 define_class!(
     // SAFETY: NSObject allows subclassing; Delegate has no Drop.
@@ -79,10 +154,16 @@ define_class!(
         fn did_finish_launching(&self, _n: &NSNotification) {
             let mtm = self.mtm();
             let app = NSApplication::sharedApplication(mtm);
-            let display = match display::connect(&self.ivars().qmp) {
+            let display = match self.display() {
                 Ok(d) => d,
                 Err(e) => {
                     eprintln!("thylacine-mac: {e}");
+                    self.tidy();
+                    if self.has_a_person() {
+                        let alert = alert(mtm, "Thylacine could not start", &e);
+                        alert.addButtonWithTitle(&NSString::from_str("Quit"));
+                        alert.runModal();
+                    }
                     std::process::exit(1);
                 }
             };
@@ -91,6 +172,7 @@ define_class!(
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("thylacine-mac: {e}");
+                    self.tidy();
                     std::process::exit(1);
                 }
             };
@@ -123,8 +205,12 @@ define_class!(
             window.setContentMinSize(NSSize::new(640.0, 400.0));
             window.center();
             window.makeKeyAndOrderFront(None);
-            // Before anything else is sent: a guest that has not started yet starts at this size.
+            // Before anything else is sent: a guest that has not started yet starts at this size,
+            // and one of this app's own waits for it.
             view.tell_size();
+            if matches!(self.ivars().source, Source::Boot(_)) {
+                view.run_machine();
+            }
             app.setMainMenu(Some(&menu(mtm)));
             app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
             if self.ivars().activate {
@@ -154,7 +240,14 @@ define_class!(
         fn should_terminate(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
             if let Some(v) = self.ivars().view.get() {
                 v.part();
+                // No machine of this app's outlives it, and QEMU is waited for so that what it
+                // has not written yet is written.
+                if let Some(run) = self.ivars().running.take() {
+                    v.halt_machine();
+                    drop(run);
+                }
             }
+            self.tidy();
             NSApplicationTerminateReply::TerminateNow
         }
     }
@@ -212,6 +305,216 @@ define_class!(
 );
 
 impl Delegate {
+    // Whether somebody is there to answer a question. A test's run ends by itself, and has the
+    // answers it was given; what is attached to another's machine is a developer's. Both are told
+    // on the standard error.
+    fn has_a_person(&self) -> bool {
+        let iv = self.ivars();
+        matches!(iv.source, Source::Boot(_))
+            && (iv.opts.exit_after.is_none() || !iv.answers.borrow().is_empty())
+    }
+
+    // A display of the machine to show, which is started if it is this app's.
+    fn display(&self) -> Result<Display, String> {
+        match &self.ivars().source {
+            Source::Attach(path) => {
+                display::connect(Qemu::At(path.clone())).map_err(|e| e.to_string())
+            }
+            Source::Boot(boot) => self.start(boot),
+        }
+    }
+
+    fn start(&self, boot: &Boot) -> Result<Display, String> {
+        let iv = self.ivars();
+        let number = iv.starts.get() + 1;
+        iv.starts.set(number);
+
+        let pair = || UnixStream::pair().map_err(|e| format!("a socket for the machine: {e}"));
+        let (display, its_display) = pair()?;
+        let (monitor, its_monitor) = pair()?;
+        let (console, its_console) = pair()?;
+        let (said, its_words) = pair()?;
+        let logs = boot.logs.get_or_init(|| Logs::open(&boot.log_dir));
+        let keep = |name: &str, source: UnixStream| {
+            Record::keep(name, source, &logs.path(name))
+                .map_err(|e| format!("a reader for the {name}: {e}"))
+        };
+        // The console's is read for as long as the machine runs, whoever looks at it.
+        let guests = keep("console", console)?;
+        let said = keep("machine", said)?;
+
+        let this = Arc::new(MainThreadBound::new(self.retain(), self.mtm()));
+        let that = this.clone();
+        let paused = Box::new(move |why: &str| {
+            let (this, why) = (that.clone(), why.to_string());
+            DispatchQueue::main().exec_async(move || {
+                let mtm = MainThreadMarker::new().expect("the main queue's thread");
+                this.get(mtm).machine_paused(number, &why);
+            });
+        });
+        let helper = Helper::start(
+            &boot.machine.argv(),
+            &[
+                ("display", its_display.into()),
+                ("monitor", its_monitor.into()),
+                ("console", its_console.into()),
+            ],
+            its_words.into(),
+            move || {
+                let this = this.clone();
+                DispatchQueue::main().exec_async(move || {
+                    let mtm = MainThreadMarker::new().expect("the main queue's thread");
+                    this.get(mtm).machine_ended(number);
+                });
+            },
+        )?;
+        // QEMU's own words tell what its silence does not: a file it could not open, an option it
+        // does not have.
+        let ours = Qemu::Ours {
+            monitor,
+            display,
+            paused,
+        };
+        let shown = display::connect(ours)
+            .map_err(|e| and_last(&format!("{e}."), said.last_words(LAST_LINE)))?;
+        guests.came_up();
+        said.came_up();
+        iv.running.replace(Some(Running {
+            number,
+            _helper: helper,
+            said,
+            _awake: Awake::new(),
+        }));
+        Ok(shown)
+    }
+
+    // A signal that ends a program. A timed run leaves its picture and its figures, as at its deadline.
+    fn asked_to_quit(&self) {
+        match self.ivars().view.get() {
+            Some(view) if self.ivars().opts.exit_after.is_some() => view.finish(),
+            _ => NSApplication::sharedApplication(self.mtm()).terminate(None),
+        }
+    }
+
+    // The process that ran this machine is gone.
+    fn machine_ended(&self, number: u64) {
+        let iv = self.ivars();
+        // Of one that never came up, or that was ended here, there is nothing more to tell.
+        if iv.running.borrow().as_ref().map(|r| r.number) != Some(number) {
+            return;
+        }
+        let Some(run) = iv.running.take() else { return };
+        let why = iv.view.get().and_then(|v| v.why_ended());
+        if why.as_deref() == Some("guest-shutdown") {
+            eprintln!("thylacine-mac: the guest powered off");
+            NSApplication::sharedApplication(self.mtm()).terminate(None);
+            return;
+        }
+        self.stopped(&stop_reason(why.as_deref(), run.said.last_words(LAST_LINE)));
+    }
+
+    // The machine is not there any more and nobody asked for that. The window keeps the last picture.
+    fn stopped(&self, why: &str) {
+        eprintln!("thylacine-mac: the machine stopped: {why}");
+        if !self.has_a_person() {
+            self.tidy();
+            std::process::exit(MACHINE_STOPPED);
+        }
+        self.ask("Thylacine stopped", why, "Restart", Delegate::restart);
+    }
+
+    // QEMU could not write to an image: the Mac's disk is full. The machine is there and does not run,
+    // and the guest knows nothing of it. Told to run, it makes the same write again.
+    fn machine_paused(&self, number: u64, why: &str) {
+        if self.ivars().running.borrow().as_ref().map(|r| r.number) != Some(number) {
+            return;
+        }
+        let went_on = self.ivars().went_on.get();
+        let again = went_on.is_some_and(|(n, at)| n == number && at.elapsed() < AT_ONCE);
+        let still = if again { "still " } else { "" };
+        eprintln!("thylacine-mac: the machine is {still}paused: {why}");
+        if !self.has_a_person() {
+            return;
+        }
+        // A disk that found out at a flush that it had no room is one QEMU does not try again.
+        let what = if again {
+            "If there is room by now, Thylacine cannot go on from here: quit and open it again. What \
+             it wrote last may not be there then."
+        } else {
+            "Make room on the Mac's disk, and Thylacine goes on from where it was."
+        };
+        let why = format!("The Mac could not write to Thylacine's disk ({why}). {what}");
+        self.ask("Thylacine is paused", &why, "Continue", move |this| {
+            this.ivars().went_on.set(Some((number, Instant::now())));
+            if let Some(view) = this.ivars().view.get() {
+                view.run_machine();
+            }
+        });
+    }
+
+    // Ask something in a sheet on the window. It has two answers, `go_on` and Quit. A question that is
+    // up already is taken back.
+    fn ask(&self, what: &str, why: &str, go_on: &str, then: impl Fn(&Delegate) + 'static) {
+        let iv = self.ivars();
+        let Some(window) = iv.window.get() else {
+            return;
+        };
+        // Nothing takes them now, and a captured pointer would be held over the question.
+        self.let_go();
+        if let Some(asked) = iv.sheet.take() {
+            window.endSheet_returnCode(&asked.window(), NSModalResponseAbort);
+        }
+        let alert = alert(self.mtm(), what, why);
+        alert.addButtonWithTitle(&NSString::from_str(go_on));
+        alert.addButtonWithTitle(&NSString::from_str("Quit"));
+        let this = self.retain();
+        let answer = RcBlock::new(move |button: NSModalResponse| {
+            // Any other is no person's answer: this one was taken back.
+            if button == NSAlertFirstButtonReturn {
+                this.ivars().sheet.take();
+                then(&this);
+            } else if button == NSAlertSecondButtonReturn {
+                this.ivars().sheet.take();
+                NSApplication::sharedApplication(this.mtm()).terminate(None);
+            }
+        });
+        alert.beginSheetModalForWindow_completionHandler(window, Some(&answer));
+        if let Some(title) = iv.answers.borrow_mut().pop_front() {
+            press(&alert, &title);
+        }
+        iv.sheet.replace(Some(alert));
+    }
+
+    fn restart(&self) {
+        let (Some(view), Source::Boot(boot)) = (self.ivars().view.get(), &self.ivars().source)
+        else {
+            return;
+        };
+        match self.start(boot) {
+            Ok(display) => {
+                view.show(display);
+                view.run_machine();
+            }
+            Err(e) => {
+                // Asked again once the sheet that was just answered has gone.
+                let this = MainThreadBound::new(self.retain(), self.mtm());
+                DispatchQueue::main().exec_async(move || {
+                    let mtm = MainThreadMarker::new().expect("the main queue's thread");
+                    this.get(mtm).stopped(&e);
+                });
+            }
+        }
+    }
+
+    // What this app put in the temporary directory goes with it.
+    fn tidy(&self) {
+        if let Source::Boot(boot) = &self.ivars().source {
+            if let Some(dir) = &boot.line_dir {
+                dir.remove();
+            }
+        }
+    }
+
     fn give_pointer_back(&self) {
         if let Some(v) = self.ivars().view.get() {
             v.capture(false);
@@ -222,6 +525,75 @@ impl Delegate {
         if let Some(v) = self.ivars().view.get() {
             v.release_keys();
         }
+    }
+}
+
+// A test's press of a button, as a person's reaches it, in a while.
+fn press(alert: &NSAlert, title: &str) {
+    match alert
+        .buttons()
+        .iter()
+        .find(|b| b.title().to_string() == title)
+    {
+        // SAFETY: the selector is NSButton's own and takes any sender. The run loop keeps the button.
+        Some(button) => unsafe {
+            msg_send![&*button, performSelector: sel!(performClick:), withObject: std::ptr::null::<NSObject>(), afterDelay: THINKING]
+        },
+        None => eprintln!("thylacine-mac: --answer: there is no button {title}"),
+    }
+}
+
+fn alert(mtm: MainThreadMarker, what: &str, why: &str) -> Retained<NSAlert> {
+    let alert = NSAlert::new(mtm);
+    // Quit from the menu, and by a signal, is an answer too: AppKit refuses it under a sheet that does
+    // not say otherwise.
+    alert
+        .window()
+        .setPreventsApplicationTerminationWhenModal(false);
+    alert.setAlertStyle(NSAlertStyle::Critical);
+    alert.setMessageText(&NSString::from_str(what));
+    alert.setInformativeText(&NSString::from_str(why));
+    alert
+}
+
+// What a person is told of a machine that ended: QEMU's word for the reason if it had one, and the
+// last thing it said.
+fn stop_reason(word: Option<&str>, said: Option<String>) -> String {
+    let why = match word {
+        Some("host-signal") => "The Mac ended the program that runs it.".to_string(),
+        Some(word) => format!("The program that runs it ended by itself ({word})."),
+        None => "The program that runs it ended without a word of why.".to_string(),
+    };
+    and_last(&why, said)
+}
+
+fn and_last(why: &str, said: Option<String>) -> String {
+    match said {
+        Some(said) => format!("{why} It last said:\n\n{said}"),
+        None => why.to_string(),
+    }
+}
+
+// Where the Mac's Console looks for what programs say.
+fn default_logs() -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME").ok_or("--logs: there is no HOME to put them in")?;
+    Ok(Path::new(&home).join("Library/Logs/Thylacine"))
+}
+
+fn fail(why: impl std::fmt::Display) -> ! {
+    eprintln!("thylacine-mac: {why}");
+    std::process::exit(2);
+}
+
+// The number after an option, which has to be one and in reach.
+fn number(option: &str, given: Option<&String>, of: std::ops::RangeInclusive<u32>) -> u32 {
+    match given.and_then(|s| s.parse().ok()) {
+        Some(n) if of.contains(&n) => n,
+        _ => fail(format!(
+            "{option} takes a number from {} to {}",
+            of.start(),
+            of.end()
+        )),
     }
 }
 
@@ -288,7 +660,44 @@ fn menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     bar
 }
 
+// The signals that ask a program to end: kill's, a terminal's Control-C, and a terminal that closes.
+// Each ends the app as Quit does: the machine is halted in order and nothing of the app's is left
+// behind. They are blocked before there is a second thread, so that each one is born with them blocked
+// and the one thread that waits for them gets them.
+fn block_ends() -> libc::sigset_t {
+    // SAFETY: a set of this function's own, made empty before anything is added.
+    unsafe {
+        let mut set = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaddset(&mut set, signal);
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        set
+    }
+}
+
+fn quit_on(ends: libc::sigset_t, delegate: Retained<Delegate>) {
+    let mtm = delegate.mtm();
+    let this = Arc::new(MainThreadBound::new(delegate, mtm));
+    std::thread::Builder::new()
+        .name("terminate".into())
+        .spawn(move || {
+            let mut which = 0;
+            // SAFETY: a set every thread has blocked, and a number of this thread's.
+            while unsafe { libc::sigwait(&ends, &mut which) } == 0 {
+                let this = this.clone();
+                DispatchQueue::main().exec_async(move || {
+                    let mtm = MainThreadMarker::new().expect("the main queue's thread");
+                    this.get(mtm).asked_to_quit();
+                });
+            }
+        })
+        .expect("a thread for the signals");
+}
+
 fn main() {
+    let ends = block_ends();
     let args: Vec<String> = std::env::args().collect();
     let mut qmp = None;
     let mut opts = Options::default();
@@ -298,12 +707,49 @@ fn main() {
     let mut line_log: Option<PathBuf> = None;
     let mut memory_snarf: Option<String> = None;
     let mut line_once = false;
+    let mut boot: Option<PathBuf> = None;
+    let mut boot_option: Option<&str> = None; // the last one given that only --boot has a use for
+    let mut cpus = 4;
+    let mut memory_mib = 2048;
+    let mut sound = true;
+    let mut words = Vec::new();
+    let mut logs: Option<PathBuf> = None;
+    let mut print_machine = false;
+    let mut answers = VecDeque::new();
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--attach" => {
                 qmp = args.get(i + 1).cloned();
                 i += 1;
+            }
+            "--boot" => {
+                boot = args.get(i + 1).map(PathBuf::from);
+                if boot.is_none() {
+                    fail("--boot takes the directory tools/build.sh builds in");
+                }
+                i += 1;
+            }
+            option @ ("--cpus" | "--memory" | "--boot-word" | "--logs" | "--answer") => {
+                let given = args.get(i + 1);
+                match (option, given) {
+                    // The kernel brings up no more (DTB_MAX_CPUS).
+                    ("--cpus", n) => cpus = number(option, n, 1..=8),
+                    ("--memory", n) => memory_mib = number(option, n, 256..=65536),
+                    ("--boot-word", Some(w)) => words.push(w.clone()),
+                    ("--logs", Some(d)) => logs = Some(PathBuf::from(d)),
+                    ("--answer", Some(button)) => answers.push_back(button.clone()),
+                    _ => fail(format!("{option} takes a value")),
+                }
+                boot_option = Some(option);
+                i += 1;
+            }
+            option @ ("--silent" | "--print-machine") => {
+                match option {
+                    "--silent" => sound = false,
+                    _ => print_machine = true,
+                }
+                boot_option = Some(option);
             }
             "--mac-line" => {
                 mac_line = args.get(i + 1).map(PathBuf::from);
@@ -346,6 +792,7 @@ fn main() {
             "--scripted-input" => opts.scripted_input = true,
             "--scripted-bar" => opts.scripted_bar = true,
             "--scripted-capture" => opts.scripted_capture = true,
+            "--scripted-hold" => opts.scripted_hold = true,
             "--scripted-captured-click" => {
                 opts.scripted_captured_click = args.get(i + 1).and_then(|s| {
                     let mut n = s.split(',');
@@ -388,13 +835,65 @@ fn main() {
         }
         i += 1;
     }
+    let boot = match boot {
+        Some(dir) => {
+            if qmp.is_some() {
+                fail("--boot starts a machine and --attach shows one: they do not go together");
+            }
+            let guest = Guest::of_build(&dir).unwrap_or_else(|e| fail(e));
+            let log_dir = match logs {
+                Some(dir) => dir,
+                None => default_logs().unwrap_or_else(|e| fail(e)),
+            };
+            // The line's socket has a name, because the line is mended by connecting again. It is
+            // in a directory only this user can open.
+            let mut line_dir = None;
+            if mac_line.is_none() {
+                mac_line = Some(if print_machine {
+                    PathBuf::from(LINE)
+                } else {
+                    let dir = Private::new()
+                        .unwrap_or_else(|e| fail(format!("a directory for the line: {e}")));
+                    line_dir.insert(dir).line()
+                });
+            }
+            let machine = Machine {
+                guest,
+                cpus,
+                memory_mib,
+                sound,
+                line: mac_line.clone(),
+                words,
+            };
+            if print_machine {
+                for arg in machine.argv() {
+                    println!("{arg}");
+                }
+                return;
+            }
+            Some(Boot {
+                machine,
+                log_dir,
+                logs: OnceCell::new(),
+                line_dir,
+            })
+        }
+        None => {
+            if let Some(option) = boot_option {
+                fail(format!("{option} needs --boot"));
+            }
+            None
+        }
+    };
     let line = match mac_line {
         Some(socket) => {
             let log = match interop::Log::open(line_log.as_deref()) {
                 Ok(l) => Arc::new(l),
                 Err(e) => {
-                    eprintln!("thylacine-mac: --line-log: {e}");
-                    std::process::exit(2);
+                    if let Some(dir) = boot.as_ref().and_then(|b| b.line_dir.as_ref()) {
+                        dir.remove();
+                    }
+                    fail(format!("--line-log: {e}"));
                 }
             };
             let pasteboard: Arc<dyn interop::Pasteboard> = match memory_snarf {
@@ -413,22 +912,28 @@ fn main() {
         }
         None => {
             if !shares.is_empty() || line_log.is_some() || memory_snarf.is_some() || line_once {
-                eprintln!("thylacine-mac: --share, --line-log, --snarf-memory and --line-once need --mac-line");
+                eprintln!("thylacine-mac: --share, --line-log, --snarf-memory and --line-once need --mac-line or --boot");
                 std::process::exit(2);
             }
             None
         }
     };
-    let Some(qmp) = qmp else {
-        // No window: the line alone.
+    let source = if let Some(boot) = boot {
+        Source::Boot(Box::new(boot))
+    } else if let Some(qmp) = qmp {
+        Source::Attach(qmp)
+    } else {
+        // No window: the line alone, and the signals end it as they end any program.
         if let Some((cfg, pasteboard, log)) = line {
+            // SAFETY: the set this thread has blocked, and there is no other thread yet.
+            unsafe { libc::pthread_sigmask(libc::SIG_UNBLOCK, &ends, std::ptr::null_mut()) };
             if let Err(e) = interop::serve(cfg, pasteboard, log) {
                 eprintln!("thylacine-mac: {e}");
                 std::process::exit(1);
             }
             return;
         }
-        eprintln!("usage: thylacine-mac --attach <qmp socket> [--stats] [--no-activate] [--exit-after <s>] [--dump <ppm>] [--scripted-input] [--scripted-bar] [--scripted-capture] [--scripted-click <x>,<y>] [--scripted-captured-click <x>,<y>,<dx>,<dy>] [--resize-to <w>x<h>] [--mac-line <socket> [--share <name>=<path>[:ro]]... [--line-log <path>] [--snarf-memory <text>] [--line-once]]");
+        eprintln!("usage: thylacine-mac --attach <qmp socket> | --boot <build directory> [--cpus <n>] [--memory <MiB>] [--silent] [--logs <directory>] [--boot-word <word>]... [--print-machine] [--answer <button>]... [--stats] [--no-activate] [--exit-after <s>] [--dump <ppm>] [--scripted-input] [--scripted-bar] [--scripted-capture] [--scripted-hold] [--scripted-click <x>,<y>] [--scripted-captured-click <x>,<y>,<dx>,<dy>] [--resize-to <w>x<h>] [--mac-line <socket> [--share <name>=<path>[:ro]]... [--line-log <path>] [--snarf-memory <text>] [--line-once]]");
         std::process::exit(2);
     };
     if let Some((cfg, pasteboard, log)) = line {
@@ -449,12 +954,18 @@ fn main() {
         let this = Delegate::alloc(mtm).set_ivars(Ivars {
             window: OnceCell::new(),
             view: OnceCell::new(),
-            qmp,
+            source,
+            running: RefCell::new(None),
+            starts: Cell::new(0),
+            sheet: RefCell::new(None),
+            went_on: Cell::new(None),
+            answers: RefCell::new(answers),
             opts,
             activate,
         });
         unsafe { msg_send![super(this), init] }
     };
     app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    quit_on(ends, delegate.clone());
     app.run();
 }

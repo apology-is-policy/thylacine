@@ -1,10 +1,13 @@
 # MAC-RUNNER -- Thylacine as a Mac app: the outer-shell runner
 
-**Status: DESIGNED, UNBUILT (2026-11-10). Binding.** The operator set the goal and the
+**Status: DESIGNED 2026-11-10, BEING BUILT. Binding.** The operator set the goal and the
 constraints (section 2) and voted eight of the forks (section 11); the other seven stand
-as recommended and are the operator's to overturn. Nothing here is built. Of section 9's
-measurements only the ones a finding calls "measured on the M2" have run, and a
-measurement that contradicts a finding amends this document before code follows it.
+as recommended and are the operator's to overturn. Built so far: the window (4.2), the line
+to the Mac (4.4), and the app that starts its own machine in the hidden helper (4.1, 4.6,
+4.7); a section says "as built" where the code settled something the design left open or
+had otherwise. Of section 9's measurements only the ones a finding calls "measured on the
+M2" have run, and a measurement that contradicts a finding amends this document before
+code follows it.
 
 **Who read what.** A research agent (Fable 5.1) wrote the findings from source reads on
 2026-11-10; every claim it could not verify is marked UNVERIFIED with what settles it.
@@ -586,17 +589,19 @@ race exposed by HVF's real parallelism. Route: guest (owned under that memory fi
 to be hunted per CLAUDE.md, not avoided by TCG).
 
 **H3. A QEMU-side HVF hang exists and UTM fixed it**: the WFI lost-kick race (C2) "stalls
-guest interrupts indefinitely and hangs pause_all_vcpus() on guest reset". Route: carry
-UTM's patch in our queue until upstream, and re-run every "HVF wedges" repro with it.
+guest interrupts indefinitely and hangs pause_all_vcpus() on guest reset". Read again in
+11.1.4 (2026-12-22): the code UTM patched is gone. A vCPU in WFI now waits on its thread's
+condition like any halted vCPU, with a timer for its virtual timer, and a kick signals that
+condition. There is nothing to carry; re-run every "HVF wedges" repro on 11.1 all the same.
 
 **H4. A guest access QEMU cannot decode kills the VM with no message** (found by M-1, D1a).
 `hvf_handle_exception` has `assert(isv)` under a comment "TODO: ISV will be 0 for SIMD or
 SVE accesses. Inject the exception into the guest" (`qemu-11.1:target/arm/hvf/hvf.c:2443-2447`),
 and `assert(!s1ptw)` beside it. To the user of the app that is a window that vanishes. The
 guest is fixed (D1a) and gated (`tools/check-mmio-forms.py`), but a product does not abort
-on guest input. Route: a fork patch that reports the PC, the IPA and the instruction to
-the app over QMP and injects an external data abort into the guest, so the guest names
-its own faulting instruction (a `snare:` for userspace, an extinction for the kernel).
+on guest input. Route: a fork patch (4.6, patch 4) that injects an external data abort into
+the guest, so the guest names its own faulting instruction (a `snare:` for userspace, an
+extinction for the kernel), and says the PC and the IPA once in the machine's log.
 
 ---
 
@@ -641,6 +646,66 @@ its own faulting instruction (a `snare:` for userspace, an extinction for the ke
   IOSurface ID (B7) or `bootstrap_register` to cross a Mach port; vote M1 chose the XPC
   service from the start.
 
+As built (2026-12-23):
+
+- **One message starts a machine**: `argv`, QEMU's arguments with holes `@fd:NAME@`; `fds`,
+  the descriptors that fill them; `log`, where QEMU's own words go. The reply has an
+  `error` only when the message itself was refused; what QEMU makes of its arguments is in
+  the log. The service has no protocol beyond this and the message below: QEMU's own command
+  line is the interface, so what `tools/run-vm.sh` is tested with is what the app sends
+  (`macrunner/app/test/machine.py` holds the two against each other). A process runs one
+  machine and ends with it; launchd starts another process for the next one.
+- **A second message is never answered** (`wait`), and the guest's speed rests on it. macOS
+  runs a service in an app as "adaptive" (launchd.plist(5)): one that owes an answer to a
+  message is run as the app that waits for it, and one that owes none is work in the
+  background, on the slow cores alone, whatever quality of service its threads ask for and
+  whatever transaction it has open. The first helper answered at once: after two minutes
+  its guest had done a quarter of a start that takes the same QEMU 92 seconds as a plain
+  program, and the helper as it is now 93, or 92 with the app hidden.
+  While a machine runs the app also holds an activity (`NSProcessInfo`), so that macOS does
+  not slow the two down when no window is in sight; the Mac may still go to sleep.
+  The message counts for the connection that started the machine; any other one gets an
+  error, and is owed nothing.
+- **Three sockets are inherited**: the display (`-display dbus,p2p=on,fd=N`), the monitor,
+  the guest's serial port. **The line to the Mac is not**: it is mended by connecting again
+  (4.4), which an inherited socket cannot be, so QEMU listens for it at a path in a
+  directory of mode 0700 that the app makes and removes. The app holds a lock on the
+  directory while it is there; one that nobody holds is a killed app's, and the next start
+  removes it.
+- **Any program of the same user can be the guest's Mac.** That directory keeps other users
+  out and nobody else. QEMU serves whoever connects first, so a program that connects
+  before the app does, or once the app's connection has ended, would serve `/mnt/mac` and
+  read what the guest copies. It reaches nothing by this that it could not reach before:
+  the same program can read the pasteboard and the shared folders, and write the machine's
+  images. So nothing checks who connects.
+- **The monitor is read from its first line to its last**, by a thread. QEMU keeps what is
+  not read, without a bound, and a guest decides how much there is to say.
+- **A full disk pauses the machine.** The images are files that need room as the guest writes
+  them. When the Mac has none QEMU stops the machine and keeps the write that failed. The
+  app says so in a sheet, "Thylacine is paused", with Continue, which makes the same write
+  again, and Quit. The guest knows nothing of it. That holds where the write itself is
+  refused, as on the Mac's own disk. A file system that finds out at a flush that it has no
+  room (a share may) is another matter: QEMU remembers a flush that failed for as long as it has
+  the file open, and Continue pauses again at once, with room or without. The sheet that
+  comes back within ten seconds says so: quit, and open Thylacine again.
+- **The machine starts stopped** (`-S`). The app tells the guest's display the window's
+  size and then lets the machine run, so that the guest's first mode is the window's.
+- **What ends the helper**: the machine's end, the app's (QEMU then ends as for SIGTERM), or
+  the app letting go of the connection. What the app makes of the machine's end is by
+  QEMU's own word for it, the reason in the monitor's `SHUTDOWN` event: `guest-shutdown`
+  closes the window; anything else, and silence, is the "Thylacine stopped" sheet, with the
+  last line QEMU said and Restart. Quit works while a sheet is up.
+- **The guest's console and QEMU's words are kept** in `~/Library/Logs/Thylacine`
+  (`console.log`, `machine.log`), each under 4 MiB with one older file, readable by their
+  owner alone. An app that is started beside another one has its own (`console-2.log`). A run
+  has files of its own once its display is there: the words of a start that failed are added
+  to the last run's, so that trying again does not push out what a crash said. No log is
+  worth a machine: one that cannot be made or written is said once on the standard error, and
+  tried again. Nothing on the serial port is trusted: the machine has no serial SAK.
+- **Quit is still a power cut**: the monitor's `quit`, after which QEMU closes its disks.
+  The guest is asked first when votes M12 and M16 are built (4.4). SIGTERM, SIGINT and
+  SIGHUP are a Quit.
+
 ### 4.2 Display path
 
 **Alpha (stock QEMU behaviour): D-Bus Unix.Map.** The helper runs `-display dbus,p2p=on`
@@ -648,8 +713,11 @@ its own faulting instruction (a `snare:` for userspace, an extinction for the ke
 format)` mmaps the guest's 2D scanout resource (B2) and `UpdateMap(x,y,w,h)` marks damage;
 on each CADisplayLink tick (B6) with pending damage the app uploads the dirty rects into
 an IOSurface-backed `MTLTexture` and presents through a `CAMetalLayer` scaled to the view.
-Keys go back as `Keyboard.Press/Release` (qnum codes) on the display connection. The
-pointer does NOT go back on it (amended 2026-11-12 under the standing 2026-09-01
+Keys go back over the monitor, as the pointer does (`input-send-event`, by qnum; amended
+2026-12-23: this paragraph first said `Keyboard.Press/Release` on the display connection,
+which drops a key without a word while the machine is stopped, so that one let go of then
+stayed down in the guest. The monitor refuses it, and the release is sent once the machine
+runs). The pointer does NOT go back on the display connection either (amended 2026-11-12 under the standing 2026-09-01
 authorization; this paragraph first said `Mouse.SetAbsPosition`, and `RelMotion` when the
 pointer is captured). QEMU gives a console one pointer mode: that of the pointer device
 bound to the console, and with none bound that of the one whose driver came up last
@@ -1032,10 +1100,57 @@ IOSurface path a two-liner (`newTextureWithDescriptor:iosurface:plane:`).
 
 ### 4.6 The QEMU fork
 
-Base **v11.1.3** (vote M8): in-kernel GICv3 + vGIC save/restore + nested + SME are upstream
-(D1-D3), so the queue starts small. Patch queue (git branch `thylacine/11.1`, one patch per
-file-topic, `git format-patch` into `macrunner/qemu-patches/`, rebased per stable point
-release):
+Base **v11.1.4** (vote M8: 11.1.x stable; the step from 11.1.3, which the findings were
+read in, touches none of `ui/`, `target/arm/hvf`, virtio-gpu or the `virt` machine):
+in-kernel GICv3 + vGIC save/restore + nested + SME are upstream (D1-D3), so the queue
+starts small. Patch queue (git branch `thylacine/11.1`, one patch per file-topic,
+`git format-patch` into `macrunner/qemu-patches/`, rebased per stable point release).
+
+As built (2026-12-23), seven patches:
+
+- `0001` `ui/dbus.c`: `-display dbus,p2p=on,fd=N`, item 6 below.
+- `0002` `system/main-xpc.c`, the program `qemu-xpc-aarch64`: QEMU as an XPC service (4.1).
+- `0003` `util/osdep.c`: a guest's flush reaches the medium. QEMU answered it with `fsync`,
+  which on macOS hands the data to the drive and promises nothing of the order it is
+  written in; Stratum's commits need that order. It is `F_FULLFSYNC` now, as in Apple's own
+  virtual machines.
+- `0004` `target/arm/hvf/hvf.c`: item 8 below, and what belongs to it: an instruction that
+  cannot be fetched (a jump to a device, or to nothing) is an abort in the guest, where QEMU
+  tried it again without end and wrote a line to its log each time (490,000 in ten
+  seconds); a bad page table met by a cache operation or an address translation is one too,
+  where QEMU skipped the instruction as if it had worked; an exit of no known kind is an
+  undefined instruction. A system error (SError) is no instruction's doing and changes nothing
+  in the guest. `macrunner/helper/test/abort.sh` is its test.
+- `0005` `net/slirp.c`: `-netdev user,host-loopback=off` (4.8). `macrunner/helper/test/net.py` is its
+  test.
+- `0006` `target/arm/hvf/hvf.c`: a request to leave the guest is not lost. Hypervisor.framework forgets
+  one that comes while the vCPU leaves the guest for another reason, and the loop went in again without
+  a look. The monitor then waited for that vCPU for ever: with a guest that uses a device all the time,
+  after 2 and after 12 questions. `macrunner/helper/test/leave.py` is its test.
+- `0007` `target/arm/hvf/hvf.c`, `accel/hvf/hvf-all.c`: a vCPU that macOS holds goes on (below).
+
+**A vCPU that macOS holds.** When the Mac is short of memory, macOS makes pages of a guest read-only
+for a moment to learn which are in use. The guest's next store there is a permission fault of the
+second stage, for which the CPU does not give the guest-physical address, so macOS walks the guest's
+own page tables. If its sweep has set aside a page of those tables too, the walk fails, and the
+framework enters the guest again at the same store, without end and without a word to QEMU. A vCPU
+stood like that for up to 5.5 seconds (macOS 27.2.1, M2, 8 GB); a kernel test that waits for
+the other CPUs fails then. Read from the exit block the kernel shares with the framework: reason 11,
+a write, a permission fault of level 3, and a physical address of all ones.
+
+What ends it is a new entry for the tables' pages. A pause, an access by the host, the same rights
+given again for the one page, and another page unmapped and mapped did nothing. A second stage of
+4 KiB pages (macOS 26) has it as well. So the repair is a watch: a timer looks at the vCPUs ten times
+a second, and one that stays in the guest and uses the processor is made to leave it. If its registers
+are those of the last look and less than three quarters of the thread's processor time was the
+guest's, it is held, and QEMU takes the right to write from all of the guest's memory and gives it
+back (`hvf_renew_memory`, under a millisecond for 2 GiB, and then the guest enters its pages again).
+The share is what tells it from a guest that spins at one instruction: 42 percent against 99.
+Five boots each on a Mac short of memory: without the patch macOS held the vCPUs for 28.8 seconds in
+all and for 3.5 in one go, with it for 4.8 and 0.4, and each of the 19 it found went on at the first try.
+
+Item 5 is not needed (H3). The rest of the list is still to come, each with the work it
+serves:
 
 1. `ui/egl-helpers.c`: a Darwin branch of `egl_init()` using ANGLE's
    `eglGetPlatformDisplayEXT(EGL_PLATFORM_ANGLE_ANGLE, ..., EGL_PLATFORM_ANGLE_TYPE_METAL)`
@@ -1054,10 +1169,19 @@ release):
 8. `target/arm/hvf/hvf.c`: an undecodable data abort (ISV=0, or a stage-1 walk fault) is
    reported and injected into the guest as an external abort instead of `assert` (H4) --
    upstream candidate (it is their TODO).
-9. Build: single target `aarch64-softmmu`, arm64 host only (vote M3),
-   `--disable-*` everything unused (no gnutls, libssh, libusb, vde, capstone, curses,
-   cocoa, sdl, gtk, vnc?, spice), `--enable-hvf --enable-dbus-display --enable-virtfs
-   --enable-coreaudio --enable-virglrenderer --enable-opengl --enable-slirp`.
+9. Build: single target `aarch64-softmmu`, arm64 host only (vote M3), every option off but
+   the ones used: hvf, the D-Bus display, pixman, coreaudio, slirp, fdt (and later opengl
+   and virglrenderer). No virtfs, which vote M5 left without a use. No TCG: the app runs
+   its guest on the hypervisor or not at all, and a program with no code generator needs no
+   leave to make memory executable. The devices are the ones on the app's command line
+   (`macrunner/helper/thylacine.mak`).
+
+**The libraries are built with it** (`macrunner/helper/build.sh`): glib as a dylib, pixman,
+libslirp and libfdt into the program, all from pinned tarballs and for macOS 15.0. A library
+from Homebrew is built for the macOS it was installed on: on a Mac with macOS 27 its glib and
+libslirp start on nothing older, against vote M3. `macrunner/check-macho.py` refuses a
+bundle with such a file, with a library that is neither the system's nor its own, or with a
+path of the building Mac in it.
 
 Dependencies and bundling: glib/gio/gobject/gmodule, pixman, libslirp, zstd (optional),
 libfdt, libepoxy (EGL only), ANGLE (`libEGL.dylib`, `libGLESv2.dylib`), virglrenderer (+
@@ -1072,9 +1196,12 @@ Size: section 3.6 P4.
 
 ### 4.7 Packaging, signing, first run, updates
 
-- Bundle: `Thylacine.app/Contents/{MacOS/Thylacine, XPCServices/thylacine-vmm.xpc,
-  Frameworks/*.dylib, Resources/{guest/kernel.elf, guest/ramfs.cpio, guest/pool-template.img,
-  keymaps}}`. Per-user state in `~/Library/Application Support/Thylacine/{pool.img,
+- Bundle (`macrunner/bundle.sh`): `Thylacine.app/Contents/{MacOS/Thylacine,
+  XPCServices/thylacine-vmm.xpc, Resources/{guest/kernel.elf, guest/ramfs.cpio,
+  guest/pool-template.img, keymaps}}`; the guest in it is still to come, and `--boot` names
+  one. The helper's dylibs are in the helper's own `Contents/Frameworks`, with the licences
+  and what it was built from in its `Resources`: it is a GPLv2 program whole by itself, and
+  the app loads none of its libraries. Per-user state in `~/Library/Application Support/Thylacine/{pool.img,
   disk.img, state/}`; first run `clonefile`s the template (E5) and writes a config.
 - Signing: `codesign -s - --deep` is NOT enough for entitlements; sign inner binaries first,
   the helper with `--entitlements` (hypervisor only; no vm.networking, E2), then the app
@@ -1089,6 +1216,12 @@ Size: section 3.6 P4.
 ### 4.8 Networking, audio, time, power, suspend
 
 - Network: slirp `-netdev user` with `hostfwd` rules editable in the app (E2). No vmnet.
+  libslirp makes the Mac's own loopback of the gateway's address (10.0.2.2), so any program
+  in the guest could reach the servers on the Mac that listen for the Mac alone, which ask
+  nobody who they are. The app turns that off (patch 0005); `tools/run-vm.sh` leaves it on,
+  for a developer's own tests. A server on the Mac that listens on every interface is another
+  matter: the guest reaches it at the Mac's address on its network, as every machine there does.
+  The connection is the helper's, so the server sees it come from the Mac itself.
 - Audio: alpha `-audiodev coreaudio` in the helper (E3); product `-audiodev dbus` -> the
   app's CoreAudio output unit so volume/device selection is the app's (F8).
 - Time: `-rtc base=utc,clock=host`; after a host resume the app writes `/mnt/mac/time` and
@@ -1148,7 +1281,7 @@ to print the ID registers from a scratch vCPU); it costs seconds per machine.
    (`-display dbus,p2p=on`), the GICv3-under-HVF flip, `run-vm.sh` growing the fork as an
    optional `THYLACINE_QEMU=` binary. (Done 2026-11-11: `THYLACINE_DISPLAY=app`, and `=dbus`
    with serial left live for tests; both drop `gpu-mmio0`, because a client is handed
-   console 0. `THYLACINE_QEMU=` is still owed.)
+   console 0. 2026-12-23: `THYLACINE_QEMU=`.)
 5. **Lictor (Astra, `docs/handoffs/`)**: handle `VIRTIO_GPU_EVENT_DISPLAY` as `mode auto`
    (B5). **Corona**: the `snarf` file contract (E6). **Nocturne**: nothing changes for
    `-audiodev coreaudio`; the dbus audio route is a host-side swap.
@@ -1167,8 +1300,8 @@ to print the ID registers from a scratch vCPU); it costs seconds per machine.
 
 ## 8. Phasing
 
-- **Alpha (window, 2D, input, resize, clipboard, one shared folder).** A1: fork v11.1.3,
-  headless build with hvf + dbus-display + virtfs + coreaudio + slirp; the in-kernel GIC
+- **Alpha (window, 2D, input, resize, clipboard, one shared folder).** A1: fork v11.1.4,
+  headless build with hvf + dbus-display + coreaudio + slirp; the in-kernel GIC
   boot (M-1). A2: the Rust app -- AppKit window, Metal layer, Unix.Map listener, keyboard/
   tablet input, fullscreen, menus; the helper an XPC service from the start (vote M1). A3: resize + HiDPI via SetUIInfo (A3a, the app tells the size; A3b, the guest takes a mode for any size told and follows a change: B5 as built). A4: the
   virtio-serial guest driver posting `/srv/mac`, newns's mount at `/mnt/mac` (vote M13), the

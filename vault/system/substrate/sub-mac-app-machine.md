@@ -1,0 +1,269 @@
+---
+id: sub-mac-app-machine
+type: sub
+title: "The Mac app's machine -- the hidden helper, the QEMU in it, and how the app starts and ends both"
+parent: moc-substrate
+code:
+  - macrunner/app/src/vm.rs
+  - macrunner/app/src/helper.rs
+  - macrunner/app/src/record.rs
+  - macrunner/app/src/private.rs
+  - macrunner/app/Info.plist
+  - macrunner/app/test/machine.py
+  - macrunner/app/test/boot.sh
+  - macrunner/app/test/service.sh
+  - macrunner/app/test/service.c
+  - macrunner/bundle.sh
+  - macrunner/check-macho.py
+  - macrunner/helper/build.sh
+  - macrunner/helper/sources
+  - macrunner/helper/thylacine.mak
+  - macrunner/helper/Info.plist
+  - macrunner/helper/helper.entitlements
+  - macrunner/helper/test/abort.S
+  - macrunner/helper/test/abort.sh
+  - macrunner/helper/test/leave.py
+  - macrunner/qemu-patches/0001-ui-dbus-take-the-first-p2p-client-as-an-inherited-so.patch
+  - macrunner/qemu-patches/0002-system-a-program-that-runs-QEMU-as-a-macOS-XPC-servi.patch
+  - macrunner/qemu-patches/0003-util-osdep-flush-to-the-medium-on-macOS.patch
+  - macrunner/qemu-patches/0004-target-arm-hvf-a-guest-s-odd-access-is-the-guest-s-f.patch
+  - macrunner/qemu-patches/0005-net-slirp-the-guest-need-not-reach-the-host-s-loopba.patch
+  - macrunner/qemu-patches/0006-target-arm-hvf-a-request-to-leave-the-guest-is-not-l.patch
+  - macrunner/qemu-patches/0007-target-arm-hvf-get-a-vCPU-going-again-that-macOS-hol.patch
+audit: hard
+guarded-by: []
+validated-by: [gate-mac-app-boot, gate-mac-app-helper, prose]
+locks: []
+hazards: []
+abis: []
+design: ["docs/MAC-RUNNER.md"]
+created: 2026-12-23
+updated: 2026-12-23
+---
+## Purpose
+
+What runs behind the window of [[sub-macrunner-app]] when the app is started with `--boot`: a QEMU
+of our own, as an XPC service in the app's bundle (`docs/MAC-RUNNER.md` 4.1, 4.6, votes M1, M3 and
+M8). QEMU is under GPLv2 and the app under GPLv3, so QEMU is a program by itself and nothing is
+linked across; it calls `exit` and `abort` freely, so it is also a process whose end the window
+outlives. This note has the program and its build, the message that starts a machine, the machine's
+command line, and what is done when either side goes away.
+
+## Contract
+
+- **The service** is `org.thylacine.mac.vmm`, `Contents/XPCServices/thylacine-vmm.xpc` in
+  `Thylacine.app`. launchd starts it at the first message and gives each app an instance of its own.
+  It is a `NSRunLoop` service (QEMU's main thread on macOS runs a run loop) that joins the app's
+  audit session (without it a service is outside the session that has the speakers).
+- **One message, a dictionary, starts a machine**: `argv`, an array of strings, QEMU's arguments
+  without the program's name; `fds`, a dictionary of descriptors, each of which fills the holes
+  `@fd:NAME@` in the arguments with the number it has in the service; `log`, a descriptor that
+  becomes stdout and stderr. The reply has `error`, a string, when the message was not taken: no
+  arguments, one that is not a string, a hole that nothing fills, a machine started here before.
+  Without it a machine is being started, and what QEMU then makes of its arguments is in the log.
+  QEMU's command line is the interface.
+- **A second message, with `wait` true, is owed an answer until the process ends.** It is what makes
+  macOS run the helper as it runs the app. A service that owes nothing is background work to macOS, on
+  the slow cores alone; its threads' own quality of service and an open transaction change nothing of
+  that (both tried). It counts for the connection that started the machine; any other one gets an
+  `error`, and one that is asked for again takes the place of the first.
+- **A process runs one machine.** It ends with QEMU's own status when the machine does. When the app
+  goes, or lets go of the connection, QEMU ends as for SIGTERM.
+- **`Helper::start(args, sockets, log, gone)`** sends the first message, waits up to 20 s for its reply,
+  and sends the second. `gone` is called once, when the process has ended after a start that was
+  taken: on a thread of XPC's, or before `start` returns if it has ended by then. It is not called
+  for a start that was refused, nor for a `Helper` that is dropped, which lets go of the connection.
+- **`vm::Machine::argv()`** is the machine `tools/run-vm.sh` builds for `THYLACINE_DISPLAY=app` under
+  HVF with GICv3: the same devices in the same order, the same backends, the same boot words
+  ([[sub-substrate-machine]]). `test/machine.py` holds the two against each other and has the list of
+  what differs on purpose: three inherited sockets in place of a terminal and a listening monitor;
+  `-nodefaults` and `-no-user-config`; `-S`; a guest that cannot reach the Mac's own servers. The
+  images come from `Guest::of_build`, the build directory's by their real paths.
+- **`record::Record::keep`** reads a descriptor to its end on a thread of its own and keeps what
+  came: in a file of mode 0600 under 4 MiB with one older one beside it (`<name>.old`), and its last
+  8 KiB in memory. Until `came_up` is called, once the machine's display is there, there is memory
+  only; then the run starts a file of its own and sets the last run's aside, unless that one is empty.
+  What a machine that never came up said is added to the last run's file.
+  `record::Logs` has the names: an app holds a lock in the directory for as long as it is there, and
+  one that is started beside it writes `<name>-2.log`. The descriptor is read on
+  when the file fails, and the file is tried again: QEMU waits for whoever reads a guest's console.
+  `last_words` waits a moment for the source's end and gives its last line that is not blank, unless
+  it is older than 30 s: such a line is not about this end. `Logs::open` cannot fail. A lock another
+  user holds the file of is a number that is taken, and a file system without locks has plain names.
+- **What the window does with it** (`main.rs`): start, tell the window's size, `cont`. The reason in
+  the monitor's `SHUTDOWN` event decides the end: `guest-shutdown` closes the app; any other word, or
+  none, is a sheet "Thylacine stopped" with QEMU's word and last line, Restart and Quit. Restart
+  starts a machine anew on the same images and hands its display to the view. A machine QEMU stopped
+  because the Mac's disk is full (`BLOCK_IO_ERROR` with the action `stop`, then `STOP`) is a sheet
+  "Thylacine is paused" with QEMU's reason, Continue (`cont`: QEMU makes the write again) and Quit.
+  One that is paused again within 10 s of Continue is said to be paused still, and the sheet says to
+  quit and open the app again if there is room by now.
+  There is one sheet at a time; a new one takes the last one's place, which is not an answer to it.
+  Quit works under each, and under the alert of a start that failed. Quit is the monitor's
+  `quit`, waited for: a power cut to the guest, after which QEMU has closed its disks. SIGTERM, SIGINT
+  and SIGHUP are a Quit: a thread waits for them, and every other one has them blocked. An app with no
+  window, which serves the line alone, has them unblocked and is ended by them as any program is. While a machine runs the app holds
+  an `NSProcessInfo` activity, so that macOS does not put it to rest when its window is out of sight;
+  the activity does not keep the Mac awake.
+- **`macrunner/helper/build.sh`** builds glib, pixman, libslirp, libfdt and QEMU from the tarballs
+  `sources` pins by SHA-256, for macOS 15.0, and leaves the service, the same QEMU as a plain program
+  `helper/qemu-system-aarch64` (for `THYLACINE_QEMU=`), and their debugging symbols. It refuses a
+  build directory it did not make. A step is built again when its pin, its options, a patch, the
+  toolchain or the script changed, and all after it. **`macrunner/bundle.sh`** adds the app.
+- **`check-macho.py`** refuses a bundle with a file that is not for arm64 alone, that needs a newer
+  macOS than promised, that loads what is neither the system's nor its own, that a program does not
+  find or that no program loads, that has one of the forbidden texts in it (the build directory, the
+  repository, the builder's home), whose signature is not whole, or that carries an entitlement other
+  than the hypervisor's.
+
+## Mechanism
+
+**The patches** (`macrunner/qemu-patches`, on 11.1.4), one topic each:
+
+1. `ui/dbus.c`: `-display dbus,p2p=on,fd=N` takes the first client as an inherited socket. Upstream has
+   it only by the monitor's `add_client`.
+2. `system/main-xpc.c` and the program `qemu-xpc-aarch64`: the service. `xpc_main` keeps the main
+   thread; the machine runs on a thread with the 8 MiB stack a main thread has.
+3. `util/osdep.c`: `qemu_fdatasync` is `F_FULLFSYNC`. `fsync` on macOS hands the data to the drive,
+   which may write it in any order; the guest had been told that its flush was on the medium, and
+   Stratum's commits rest on that.
+4. `target/arm/hvf/hvf.c`: a data access with no syndrome to carry it out by (a pair, a SIMD register,
+   an exclusive), or a page table that is not in RAM, is a synchronous external abort in the guest.
+   QEMU asserted instead, so a guest program with a device mapping could end the machine. (Apple's CPU
+   refuses an exclusive to a device by itself, with the status 0x35, before a hypervisor sees it.) An
+   instruction that cannot be fetched is an abort too: QEMU ran it again without end, with a line in
+   the log each time. So is a bad table met by a cache operation or `AT`, which QEMU skipped as if it
+   had worked. An exit of a kind QEMU does not know is an undefined instruction, but for a system error,
+   which is said once and changes nothing in the guest: it is not the doing of the instruction there.
+5. `net/slirp.c`: `-netdev user,host-loopback=off`. libslirp makes the Mac's 127.0.0.1 of the
+   gateway's address (and of the broadcast one, and `::1` of every address of the network's IPv6
+   prefix), and a guest's program could reach what listens there for the Mac alone. A packet to
+   127.0.0.1, 0.0.0.0, `::1`, `::` or an IPv4 loopback address written as IPv6 is dropped by libslirp
+   itself, since 4.9.6: an older one would take it to the Mac.
+6. `target/arm/hvf/hvf.c`: the vCPU's loop looks at `exit_request` after every return from the guest.
+   The framework drops a request to leave that comes together with another exit, and `run_on_cpu`,
+   which the monitor and a pause wait in, then never came back.
+7. `target/arm/hvf/hvf.c` and `accel/hvf/hvf-all.c`: a vCPU that macOS holds at a store goes on. The
+   cause is macOS's walk of the guest's page tables, which fails while a page of them is set aside, and
+   the framework tries again without telling QEMU (MAC-RUNNER 4.6). `hvf_watch_vcpus`, a timer of the
+   main loop, asks a vCPU to leave that has been in the guest since the last tick and used a quarter of
+   the time; `hvf_look_at_vcpu`, on the vCPU's thread, compares every register and the guest's share
+   of the processor time with the last look; `hvf_renew_memory` makes all RAM read-only and writable
+   again. A vCPU that writes in between leaves the guest and tries again, as for a page whose writes
+   are logged; a logged range stays read-only, which logs a write too many and never one too few. So does
+   a cache operation that needs the right to write, which QEMU skipped on such a page. The
+   next try comes after 2, 4, 8 looks, so that the guest gets to enter its pages. The watch is on the
+   virtual clock: a machine that is stopped is not looked at. The trace event `hvf_vcpu_held` has each
+   look that found one.
+
+**Why a listening socket for the line to the Mac** when the display, the monitor and the console are
+inherited: that line is mended by connecting again (MAC-RUNNER 4.4), and an inherited socket is one
+connection. Its path is in a directory of mode 0700 made for the run, under the user's own
+temporary directory, and the app removes both as it leaves (`private::Private`). The app has a lock on
+the directory. At a start, one of that name that nobody has locked and that is a minute old is a
+killed app's: the socket in it is removed, and it, if it is empty then.
+
+**Why the libraries are ours.** A library from Homebrew is built for the macOS it was installed on. On
+a Mac with macOS 27, glib and libslirp from there start on nothing older, and vote M3 promises 15.
+glib is a dylib in the service's own `Contents/Frameworks` (LGPL: whoever has the app can put another
+in its place); the rest is in the program. The prefix compiled in is `/var/empty/thylacine-vmm`:
+glib and QEMU look there for modules and configuration, and only root can put anything in it.
+
+**A restart** is another process: launchd starts one at the next message, once the last has ended. The
+two images are locked by QEMU while it runs, so a second machine on them is refused by QEMU, whoever
+starts it.
+
+## Data structures
+
+`Machine` (the images, the CPUs, the memory, sound or not, the line's path, extra boot words);
+`main::Boot`, the machine with its log directory and the line's directory, kept for a restart;
+`main::Running`, the machine that is there now: its number, the `Helper`, the record of QEMU's words.
+
+## Concurrency
+
+- `gone` runs on a thread of XPC's and only sends the main queue a word, with the machine's number. The
+  main thread looks at whether that number is the one that is running: a machine that never came up,
+  or was ended by the app, has nothing more to tell. So every change of what is running is the main
+  thread's.
+- The start waits on the main thread for the service's reply, up to 20 s (launchd may hold a program
+  back for ten that ran for a moment only), and then for QEMU's display, under the attach's own
+  deadline (10 s). SIGTERM and Quit wait for as long.
+- A pause is heard on the monitor's thread and told on the main one, with the machine's number, as the
+  end is.
+- In the service, the message's handler and the machine are on different threads. The handler touches
+  the machine once: `qemu_system_killed`, which QEMU's own signal handler calls.
+
+## Invariants enforced
+
+No section-28 invariant names the host half (I-45 leaves it trusted). What this side keeps: a guest's
+flush is on the medium when the guest is told so (Stratum's integrity rests on it, I-14); the
+guest's console cannot fill the Mac's disk; nothing on the serial port has the trusted path (no
+`thylacine.serial-sak`, I-27).
+
+## Error paths
+
+- A service that cannot be reached, a message it refuses, a QEMU that ends before its display answers:
+  the start fails with that and with QEMU's last line. A person gets an alert and the app ends with
+  1; a run under a test (`--exit-after`) only says it.
+- A machine that stops under a test ends the app with 3.
+- The service killed: no word from the monitor, and the sheet says so.
+- A log that cannot be written is said once, the console is read on, and the next words are tried again.
+- The Mac's disk full: a person gets the sheet; a run under a test says `the machine is paused` and
+  goes on waiting. A Continue without room is another pause (`the machine is still paused`).
+
+## Performance
+
+One guest with a ci image, which runs its tests at each boot, on an Apple M2 (four fast cores and four
+slow ones), macOS 27.2, 2026-12-23. Seconds from the machine's start to `Thylacine boot OK`; QEMU's CPU
+time on the way there is macOS's own account of the process.
+
+| QEMU | seconds | CPU time on fast cores | instructions per second of CPU |
+|---|---|---|---|
+| the plain program | 92.4 | 98% | 5.8 G |
+| the helper | 93.3 | 98% | 5.8 G |
+| the helper, the app hidden | 91.6 | 98% | 5.8 G |
+| the plain program, held in macOS's background class (`taskpolicy -c background`) | 244.6 | 0% | 2.2 G |
+| a helper that owes no answer (`wait` not sent) | a quarter done in 120 | 0% | 1.5 G |
+
+The last row shared the Mac with three busy programs; a second run without them had 0% on the fast cores
+too, and ended at a check of the guest's own that took a fast machine for granted. The row above it is
+the same image with that check mended. Most of a boot is waiting (0.55 cores busy of the guest's four),
+so the time says less than the last two columns. After the boot an idle guest takes 0.04 cores.
+
+## Prosecution
+
+Prosecute: a descriptor that outlives its use on either side (one kept open in the app hides QEMU's
+end for as long as the app's own limits, 6 to 10 s); a path where the images are open twice; what the service does with a second start, a message
+from a connection that is not the app's, and an app that goes before QEMU is up; anything in the
+bundle that is read from outside it; an entitlement on anything but the service; a guest that can make
+QEMU exit, or make the logs grow; anything that answers `wait`, or lets go of it, while a machine runs; a patch that no longer applies as it stands (`patch -F0` refuses a
+shifted guess); a device whose order in `argv()` changed (the guest's interrupt lines follow it).
+
+## Seams
+
+- QEMU's command line, its monitor (`SHUTDOWN`'s reasons, `cont`, `quit`) and its device order.
+- `tools/run-vm.sh`, by `test/machine.py`.
+- The line to the Mac ([[sub-mac-app-line]]) at the path in `Boot`.
+- launchd, XPC and the code signature: an ad hoc one, with no hardened runtime.
+
+## Caveats
+
+- **Any program of the same user can take the line to the Mac** (MAC-RUNNER 4.1): QEMU serves whoever
+  connects first, and nothing checks who that is.
+- **Quit is a power cut** until the guest can be asked to shut down (votes M12, M16). Stratum's commits
+  survive it; what a program had not written yet is lost.
+- **Images on a file system that reports a full disk at the flush** (a network share may; the Mac's own
+  disk refuses the write): QEMU remembers a failed `fsync` for as long as it has the file open, so
+  Continue pauses again at once, with room or without, and only a new start helps. No such file system
+  has been tried.
+- **A server on the Mac that listens on every interface is within the guest's reach**, at the Mac's own
+  address on its network. The connection is made by the helper, a program of the Mac's own user.
+- **There is no guest in the bundle**: `--boot` names a build directory, whose images are written to.
+- **QEMU's release was checked by hash, not by signature.** The pins agree with Homebrew's record for
+  the same releases; the release's PGP signature has not been verified.
+- **An external abort for a page table outside RAM** is reported as one of the access, not of the walk's
+  level: the syndrome has the level of the hypervisor's own fault, not the guest's.
+- QEMU asserts still for a write to a read-only RAM region (`assert(!mr->readonly)`), which a machine
+  with an option ROM would have. This one has none.
+
+## Provenance

@@ -22,6 +22,22 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# THYLACINE_QEMU=<path> runs another QEMU than the one on PATH, such as the Mac
+# app's own (macrunner/helper/build.sh leaves it as helper/qemu-system-aarch64).
+# One that cannot run is refused: the probes below read a QEMU that says nothing
+# as one without the accelerator, and would go on without it. So is one of
+# another name: tools/test-interactive.sh finds its guests, to end them, by this.
+QEMU="${THYLACINE_QEMU:-qemu-system-aarch64}"
+if [[ -n "${THYLACINE_QEMU:-}" ]]; then
+    if [[ "${QEMU##*/}" != qemu-system-aarch64 ]]; then
+        echo "run-vm.sh: THYLACINE_QEMU='$QEMU': the program has to be called qemu-system-aarch64" >&2
+        exit 2
+    fi
+    if ! "$QEMU" --version > /dev/null; then
+        echo "run-vm.sh: THYLACINE_QEMU='$QEMU' does not run" >&2
+        exit 1
+    fi
+fi
 # Allow the kernel build dir to be overridden so sanitizer / debug variants
 # (P1-I: tools/test.sh --sanitize=ubsan) can boot without clobbering the
 # production build artifacts.
@@ -114,16 +130,7 @@ fi
 DISK_IMG="${THYLACINE_DISK_IMG:-$REPO_ROOT/build/disk.img}"
 disk_flags=()
 if [[ -f "$DISK_IMG" ]]; then
-    # `-global virtio-mmio.force-legacy=false` flips the virtio-mmio bus
-    # to its MODERN (Version=2) transport per VIRTIO 1.2 §4.2.2.
-    # QEMU's default on the ARM virt machine is the legacy transport
-    # (Version=1) for backward compatibility with kernels that pre-date
-    # VIRTIO 1.0. Thylacine's userspace driver crates target the modern
-    # transport exclusively (the legacy MMIO register layout is
-    # different + uses GUEST_PAGE_SIZE / QueuePFN semantics that we
-    # don't support).
     disk_flags=(
-        -global virtio-mmio.force-legacy=false
         -drive "if=none,id=disk0,format=raw,file=$DISK_IMG,cache=writeback"
         -device virtio-blk-device,drive=disk0
     )
@@ -260,8 +267,10 @@ if [[ "${THYLACINE_NO_NET:-0}" != "1" ]]; then
         # test claims it (virtio_device_id=1); the warden-bound netdev-driver
         # claims the mmio net above (MENAGERIE 5d-3). The PCI function is not a
         # virtio-mmio slot (like rng-pci), so the mmio slot map below is unchanged.
+        # romfile= -> no boot ROM: nothing here boots from the network, and a QEMU
+        # without the file efi-virtio.rom, such as the Mac app's, would not start.
         -netdev "$net1_opts"
-        -device "virtio-net-pci,netdev=net1,disable-legacy=on,mac=52:54:00:12:34:57$pci_net_addr"
+        -device "virtio-net-pci,netdev=net1,disable-legacy=on,mac=52:54:00:12:34:57,romfile=$pci_net_addr"
     )
 fi
 if [[ -n "${THYLACINE_NET_DUMP:-}" ]]; then
@@ -521,10 +530,10 @@ fi
 detect_accel() {
     if [[ "$(uname -s)" == "Darwin" \
        && "$(sysctl -n kern.hv_support 2>/dev/null)" == "1" ]] \
-       && qemu-system-aarch64 -accel help 2>/dev/null | grep -qw hvf; then
+       && "$QEMU" -accel help 2>/dev/null | grep -qw hvf; then
         echo hvf
     elif [[ "$(uname -sm)" == "Linux aarch64" && -r /dev/kvm && -w /dev/kvm ]] \
-       && qemu-system-aarch64 -accel help 2>/dev/null | grep -qw kvm; then
+       && "$QEMU" -accel help 2>/dev/null | grep -qw kvm; then
         # ARM64 Linux hosts (thyla-pi): in-kernel GIC + -cpu host, same
         # probe shape as HVF -- host capability AND the qemu build's. The
         # arch match matters: -accel help lists COMPILED accels, so an x86
@@ -546,7 +555,7 @@ accel="${THYLACINE_ACCEL:-$(detect_accel)}"
 # accel IS available (the mac keeps hvf: -accel help lists it). This lets the Pi
 # serve as a QEMU offload host for the interactive E2Es when the mac is
 # memory-starved. The -cpu/GIC case below re-derives from the final accel.
-if ! qemu-system-aarch64 -accel help 2>/dev/null | grep -qw "$accel"; then
+if ! "$QEMU" -accel help 2>/dev/null | grep -qw "$accel"; then
     native="$(detect_accel)"
     if [[ "$native" != "$accel" ]]; then
         echo "==> run-vm: accel '$accel' unavailable on this host; using '$native'" >&2
@@ -1032,7 +1041,7 @@ fi
 machine_accel=",accel=$accel"
 accel_flags=()
 if [[ "$accel" == hvf && "$gicv" == 2 ]]; then
-    read -r qemu_major qemu_minor <<< "$(qemu-system-aarch64 --version 2>/dev/null \
+    read -r qemu_major qemu_minor <<< "$("$QEMU" --version 2>/dev/null \
         | sed -n 's/^QEMU emulator version \([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p' | head -1)"
     if [[ -n "${qemu_major:-}" ]] && (( qemu_major > 11 || (qemu_major == 11 && qemu_minor >= 1) )); then
         machine_accel=""
@@ -1040,7 +1049,7 @@ if [[ "$accel" == hvf && "$gicv" == 2 ]]; then
         echo "==> qemu: HVF irqchip in userspace for GICv2 (QEMU $qemu_major.$qemu_minor)" >&2
     fi
 fi
-exec qemu-system-aarch64 \
+exec "$QEMU" \
     -global virtio-mmio.force-legacy=false \
     ${accel_flags[@]+"${accel_flags[@]}"} \
     -machine "virt,gic-version=$gicv$machine_accel$its_machine_opt" \

@@ -1,0 +1,292 @@
+#!/usr/bin/env bash
+# A guest of ours in the app as it is given to a person: Thylacine.app starts the machine in its hidden
+# helper, and what becomes of the helper, the app and their files is looked at from outside.
+#   boot      the guest boots, its display comes up at the size the window told, and its picture is
+#             in the window at that size; its line to the Mac is up; macOS has run it as it runs an
+#             app, and not as work in the background; SIGTERM ends the app as Quit does, and with it
+#             the helper and the line's directory. The guest's console is in the log.
+#   restart   the helper is killed: the app says that the machine stopped and asks, Restart is pressed, and
+#             the second guest boots, is shown, and is not run in the background either;
+#   stopped   the same with nobody to answer: the app ends with 3, soon, and says why. With a question
+#             that nobody has answered yet, SIGHUP ends it as Quit does;
+#   orphan    the app is killed: the helper ends by itself, and the next app removes what the killed one
+#             left in the temporary directory. SIGINT ends that one as Quit does;
+#   twice     a second app on the same disk is refused in QEMU's words, and the first one goes on, its logs
+#             where they were. The first is a person's run, with no end of its own, and SIGTERM is its
+#             Quit too;
+#   refused   a disk that cannot be opened: the app says so and ends with 1, and leaves nothing. SIGINT
+#             ends the one that says it to a person, in an alert, too;
+#   full      the guest's disk is on a volume with no room left: the app says that the machine is paused.
+#             SIGTERM ends one that is; another is told to go on before there is room, and is paused still,
+#             and once there is, and boots;
+#   lost      the helper is killed while the app asks about a full disk: it says that the machine stopped,
+#             and asks about that. The question that went has not been answered with Quit;
+#   off       a guest that powers off closes the app;
+#   line      no machine and no window, the line to the Mac alone: SIGTERM ends it as any program.
+# A window opens for each but the last and does not take focus. One guest at a time, but for `twice`.
+# `boot`, `restart` and `full` wait for a guest to have booted, which takes one that runs its tests at each
+# boot a minute or two, and `lost` for one that writes.
+#
+#   macrunner/app/test/boot.sh <build directory> [<leg>...]    exit 0 pass, 1 fail
+#   THYLACINE_MAC_BUNDLE=<Thylacine.app>   (default: build/macrunner/Thylacine.app)
+# The images are cloned: the build directory's are not written to.
+set -u
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+repo=$(cd "$here/../../.." && pwd)
+bundle=${THYLACINE_MAC_BUNDLE:-$repo/build/macrunner/Thylacine.app}
+app=$bundle/Contents/MacOS/Thylacine
+helper=$bundle/Contents/XPCServices/thylacine-vmm.xpc/Contents/MacOS/thylacine-vmm
+build=${1:?usage: boot.sh <build directory> [<leg>...]}; shift
+legs=${*:-boot restart stopped orphan twice refused full lost off line}
+BOOT=${THYLACINE_BOOT_WAIT:-240}    # seconds a guest may take to say that it has booted
+LONG=$((2 * BOOT + 60))             # what no run of the app takes: its own end if this test is gone
+SOON=5  # seconds the app may take to say that its machine is gone, which it hears at once: one that kept
+        # an end of the machine's sockets would wait out its own limits first, and those are longer
+
+[ -x "$app" ] || { echo "FAIL: no app at $app (macrunner/bundle.sh)"; exit 1; }
+helpers() { pgrep -f "^$helper" || true; }
+[ -z "$(helpers)" ] || { echo "FAIL: a helper of this bundle is running already: $(helpers)"; exit 1; }
+
+# A socket's path has room for 104 bytes, so this is where macOS's own temporary files are.
+work=$(mktemp -d "$(getconf DARWIN_USER_TEMP_DIR)/tb.XXXXXX") || exit 1
+started=
+volume=
+put_away() { # what a leg that failed left running, and a full one's volume
+    [ -z "$started" ] || { kill -9 $started 2>/dev/null; until_true 10 alone; }
+    started=
+    [ -z "$volume" ] || { hdiutil detach -quiet -force "$volume" && rm -f "$volume.dmg"; }
+    volume=
+}
+cleanup() {
+    put_away
+    if [ -n "${failed:-}" ]; then echo "kept: $work"; else rm -rf "${work:?}"; fi
+}
+trap cleanup EXIT
+failed=
+bad() { echo "FAIL: $leg: $*"; failed=1; legbad=1; }
+
+fresh() { # a guest of its own for the leg
+    d=$work/$leg; mkdir -p "$d/guest/kernel" "$d/guest/fixtures" "$d/tmp"
+    cp -c "$build/kernel/thylacine.bin" "$d/guest/kernel/" && cp -c "$build/ramfs.cpio" "$build/disk.img" "$d/guest/" &&
+        cp -c "$build/fixtures/pool.img" "$d/guest/fixtures/" || { bad "no guest in $build"; return 1; }
+}
+# A shell without job control has SIGINT ignored in what it puts in the background, and a program keeps that.
+hears_sigint='import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execv(sys.argv[1], sys.argv[1:])'
+start() { # <name> <arguments>...: the app in the background, its words in <name>.err; sets pid
+    local name=$1; shift
+    TMPDIR=$d/tmp python3 -I -c "$hears_sigint" "$app" --boot "$d/guest" --silent --no-activate --logs "$d/$name" --snarf-memory probe \
+        --line-log "$d/$name.line" "$@" 2> "$d/$name.err" &
+    pid=$!; started="$started $pid"
+}
+until_true() { # <seconds> <command>...
+    local end=$((SECONDS + $1)); shift
+    until "$@"; do [ $SECONDS -lt $end ] || return 1; sleep 0.2; done
+}
+runs() { grep -aq '^Thylacine v' "$d/$1/console.log" 2>/dev/null; }
+booted() { grep -aq 'Thylacine boot OK' "$d/$1/console.log" 2>/dev/null; }
+paused() { grep -aq 'the machine is paused: No space left on device' "$d/$1.err"; }
+paused_still() { grep -aq 'the machine is still paused: No space left on device' "$d/$1.err"; }
+extinct() { grep -aq '^EXTINCTION' "$d/$1/console.log" 2>/dev/null; }
+or_extinct() { "$1" "$2" || extinct "$2"; }
+comes_to() { # <command> <name> <words>: the guest gets there within $BOOT s. One that went extinct never does, and that is what is said
+    until_true "$BOOT" or_extinct "$1" "$2"
+    ! "$1" "$2" || return 0
+    if extinct "$2"; then bad "the guest went extinct: $(grep -aE 'FAIL|^EXTINCTION' "$d/$2/console.log" | tail -4 | tr '\n' ' ')"
+    else bad "$3: $(tail -qn 2 "$d/$2.err" "$d/$2/console.log" "$d/$2/machine.log" 2>&1 | tr '\n' ' ')"; fi
+    return 1
+}
+# A slow guest is a failure and the leg goes on: how the app ends, what it leaves and whose its files
+# are is to be seen all the same. With one that went extinct all of it would be that again.
+boots() { comes_to booted "$1" "$2" || ! extinct "$1"; } # <name> <words>
+has_said_more_than() { [ "$(wc -c < "$d/$2/console.log")" -gt "$1" ]; } # <bytes> <name>
+stopped() { grep -aq 'the machine stopped' "$d/$1.err"; }
+quit() { kill -"${1:-TERM}" "$pid" || bad "no app to end"; } # [<signal>]
+in_the_background() { # <pid>: how much of its CPU time a process got as background work, in percent
+    python3 - "$1" <<'PY'
+import ctypes, sys
+usage = (ctypes.c_uint64 * 64)()  # struct rusage_info_v4: a UUID, 18 fields, then the time by quality of service
+if ctypes.CDLL(None).proc_pid_rusage(int(sys.argv[1]), 4, usage):
+    sys.exit("no such process")
+default, maintenance, background, utility, legacy, initiated, interactive = usage[20:27]
+print(100 * (maintenance + background) // max(1, sum(usage[20:27])))
+PY
+}
+not_in_the_background() {
+    local h part; h=$(helpers); part=$(in_the_background ${h:-0}) || { bad "no helper to look at"; return; }
+    echo "      $leg: $part% of the helper's time was background work"
+    [ "$part" -le 5 ] || bad "macOS runs the helper in the background"
+}
+alone() { [ -z "$(helpers)" ]; }
+one_helper() { [ "$(helpers | wc -l)" -eq 1 ]; }
+another_than() { one_helper && [ "$(helpers)" != "$1" ]; } # one that was killed is listed for a moment more
+gone() { ! kill -0 "$pid" 2>/dev/null; }
+over() { # the app was waited for: its number is another process's from now on
+    local p rest=; for p in $started; do [ "$p" = "$pid" ] || rest="$rest $p"; done; started=$rest
+}
+ends_with() { # <seconds> <status>
+    until_true "$1" gone || { bad "the app is still there after $1 s"; kill -9 "$pid"; wait "$pid" 2>/dev/null; over; return; }
+    wait "$pid"; local rc=$?; over
+    [ $rc -eq "$2" ] || bad "the app ended with $rc, not $2: $(tail -3 "$d"/*.err | tr '\n' ' ')"
+}
+says() { grep -aqE "$2" "$d/$1.err" || bad "the app did not say /$2/: $(tail -4 "$d/$1.err" | tr '\n' ' ')"; }
+nothing_left() {
+    until_true 10 alone || bad "a helper is left: $(helpers)"
+    [ -z "$(ls -A "$d/tmp")" ] || bad "left in the temporary directory: $(ls -A "$d/tmp")"
+}
+shown() { # <name>: the guest's display came up at the size the window told, and the picture has it
+    local told up texture colours
+    told=$(sed -n 's/^size: .*told \([0-9]*x[0-9]*\) px.*/\1/p' "$d/$1.err" | tail -1)
+    texture=$(sed -n 's/^finish: .*texture \([0-9]*x[0-9]*\),.*/\1/p' "$d/$1.err" | tail -1)
+    up=$(LC_ALL=C sed -n 's/^tapestryd: gpu up -- \([0-9]*x[0-9]*\),.*/\1/p' "$d/$1/console.log" | head -1)
+    [ "$up" = "$told" ] || bad "told ${told:-nothing}, and the guest's display came up at ${up:-no size it names}"
+    [ -n "$told" ] && [ "$told" = "$texture" ] || bad "told ${told:-nothing}, and the guest's picture is ${texture:-not there}"
+    colours=$(python3 - "$d/$1.ppm" <<'PY'
+import sys
+try:
+    data = open(sys.argv[1], "rb").read().split(b"\n", 3)[3]
+    print(len({data[i:i + 3] for i in range(0, len(data) - 2, 3 * 7)}))
+except (OSError, IndexError):
+    print(0)
+PY
+)
+    [ "$colours" -ge 8 ] || bad "the picture has $colours colours: nothing is drawn"
+    echo "      $leg: told $told, picture $texture, $colours colours"
+}
+clean_console() { ! grep -aE 'EXTINCTION' "$d/$1"/console.log* || bad "the guest went extinct"; }
+
+leg_boot() {
+    start a --exit-after $LONG --dump "$d/a.ppm"
+    boots a "no boot in $BOOT s" || return
+    ! booted a || echo "      $leg: booted after $((SECONDS - t0)) s"
+    one_helper || bad "helpers: $(helpers | tr '\n' ' ')"
+    not_in_the_background; sleep 3; quit
+    ends_with 15 0; shown a; clean_console a; nothing_left
+    grep -q 'connected' "$d/a.line" || bad "the line to the Mac was never up"
+    [ "$(stat -f %Lp "$d/a/console.log")" = 600 ] || bad "the console's log is open to others: $(stat -f %Sp "$d/a/console.log")"
+}
+leg_restart() {
+    start a --exit-after $LONG --dump "$d/a.ppm" --answer Restart
+    until_true 20 runs a || { bad "no first guest"; return; }
+    local first; first=$(helpers); kill -9 $first
+    until_true 15 another_than "$first" || bad "no other helper came up: $(helpers | tr '\n' ' ')"
+    boots a "no second boot" || return
+    [ -s "$d/a/console.log.old" ] || bad "the first console's log was not set aside"
+    not_in_the_background; sleep 3; quit
+    ends_with 15 0; says a 'the machine stopped'; shown a; clean_console a; nothing_left
+    [ "$(grep -c 'connected' "$d/a.line")" -ge 2 ] || bad "the line was not connected again"
+}
+leg_stopped() {
+    start a --exit-after $LONG
+    until_true 20 runs a || { bad "no guest"; return; }
+    kill -9 $(helpers)
+    ends_with $SOON 3; says a 'the machine stopped: .*without a word'; nothing_left
+    # A warning of QEMU's at every start would be given to a person as the reason.
+    ! grep -a -A 3 'It last said' "$d/a.err" || bad "the machine said something before it was killed"
+    start b
+    until_true 20 runs b || { bad "no guest of a person's"; return; }
+    kill -9 $(helpers)
+    until_true $SOON stopped b || bad "the app does not say that its machine stopped"
+    sleep 1 # the sheet comes down in this time
+    gone && bad "the app did not wait for an answer"
+    quit HUP; ends_with $SOON 0; nothing_left
+}
+leg_orphan() {
+    start a --exit-after $LONG
+    until_true 20 runs a || { bad "no guest"; return; }
+    one_helper || bad "helpers: $(helpers | tr '\n' ' ')"
+    kill -9 "$pid"; wait "$pid" 2>/dev/null; over
+    until_true 10 alone || bad "the helper outlives the app: $(helpers)"
+    local left; left=$(ls -A "$d/tmp")
+    [ -n "$left" ] || { bad "a killed app leaves nothing: this leg looks at the wrong place"; return; }
+    touch -t 202001010000 "$d/tmp/$left"
+    start b --exit-after $LONG
+    until_true 20 runs b || { bad "no guest after it"; return; }
+    [ ! -e "$d/tmp/$left" ] || bad "what the killed app left is still there: $left"
+    quit INT; ends_with 15 0; nothing_left
+}
+leg_twice() {
+    start a
+    local first=$pid
+    until_true 20 runs a || { bad "no guest"; return; }
+    local console; console=$(stat -f %i "$d/a/console.log")
+    start b --exit-after 30 --logs "$d/a"
+    ends_with $SOON 1; says b 'another process using the image'
+    kill -0 "$first" 2>/dev/null || bad "the first app is gone"
+    [ "$(stat -f %i "$d/a/console.log")" = "$console" ] && [ ! -e "$d/a/console.log.old" ] ||
+        bad "the second app took the first one's log away"
+    [ -s "$d/a/machine-2.log" ] || bad "the second app has no log of its own: $(ls "$d/a" | tr '\n' ' ')"
+    pid=$first; quit; ends_with 15 0; clean_console a; nothing_left
+}
+leg_refused() {
+    chmod 000 "$d/guest/fixtures/pool.img"
+    start a --exit-after 30
+    ends_with $SOON 1; says a 'pool.img.*Permission denied'; nothing_left
+    start b
+    until_true $SOON grep -aq 'pool.img.*Permission denied' "$d/b.err" || bad "a person's app does not say it"
+    sleep 1 # the alert comes up in this time
+    gone && bad "the app did not wait until it was read"
+    quit INT; ends_with $SOON 0; nothing_left
+    chmod 600 "$d/guest/fixtures/pool.img"
+}
+full_disk() { # the guest's pool on a volume of its own, with no room left. The ballast is what to remove
+    # A clone, as an image is on a Mac with a backup going on: what the guest writes needs room of its own.
+    mkdir "$d/small"
+    hdiutil create -quiet -size 500m -fs APFS -volname thylacine-full "$d/small.dmg" &&
+        hdiutil attach -quiet -nobrowse -mountpoint "$d/small" "$d/small.dmg" || { bad "no small volume"; return 1; }
+    volume=$d/small
+    cp "$d/guest/fixtures/pool.img" "$volume/first" && cp -c "$volume/first" "$volume/pool.img" &&
+        ln -sf "$volume/pool.img" "$d/guest/fixtures/pool.img" || { bad "the pool does not fit"; return 1; }
+    dd if=/dev/zero of="$volume/ballast" bs=1m 2>/dev/null
+    return 0
+}
+leg_full() {
+    full_disk || return
+    start b
+    comes_to paused b "the app does not say that the disk is full" || return
+    echo "      $leg: paused after $((SECONDS - t0)) s"
+    sleep 1; one_helper || bad "the machine is not there any more"
+    quit; ends_with 15 0; nothing_left
+    start a --exit-after $LONG --dump "$d/a.ppm" --answer Continue --answer Continue --answer Continue --answer Continue
+    comes_to paused a "the second machine is not paused" || return
+    until_true 15 paused_still a || { bad "told to go on with no room, the machine is not paused again"; return; }
+    local said; said=$(wc -c < "$d/a/console.log")
+    rm "$volume/ballast"
+    until_true 15 has_said_more_than "$said" a || { bad "the guest does not go on"; return; }
+    boots a "no boot once there was room" || return
+    echo "      $leg: paused $(grep -c 'paused: ' "$d/a.err") times, booted after $((SECONDS - t0)) s"
+    sleep 3; quit; ends_with 15 0; shown a; clean_console a; nothing_left
+}
+leg_lost() {
+    full_disk || return
+    start a
+    comes_to paused a "the app does not say that the disk is full" || return
+    sleep 1 # the sheet comes down in this time
+    kill -9 $(helpers)
+    until_true $SOON stopped a || bad "the app does not say that its machine stopped"
+    sleep 1; gone && bad "the app did not wait for an answer"
+    quit; ends_with $SOON 0; nothing_left
+}
+leg_off() { # mov w0, #8; movk w0, #0x8400, lsl #16; hvc #0; b .   (PSCI's SYSTEM_OFF)
+    printf '\x00\x01\x80\x52\x00\x80\xb0\x72\x02\x00\x00\xd4\x00\x00\x00\x14' > "$d/guest/kernel/thylacine.bin"
+    start a
+    ends_with 10 0; says a 'the guest powered off'; nothing_left
+}
+leg_line() { # nobody is at the socket: the app tries again until it is ended
+    "$app" --mac-line "$d/nobody" --snarf-memory probe --line-log "$d/a.line" 2> "$d/a.err" &
+    pid=$!; started="$started $pid"
+    until_true $SOON grep -qs 'start pid=' "$d/a.line" || bad "the line did not start"
+    quit; ends_with $SOON 143
+    # A log that cannot be opened is said before there is a window, and leaves nothing either.
+    TMPDIR=$d/tmp "$app" --boot "$d/guest" --silent --no-activate --logs "$d/b" --line-log "$d/no/such" 2> "$d/b.err" &
+    pid=$!; started="$started $pid"
+    ends_with $SOON 2; says b 'line-log: '; nothing_left
+}
+
+for leg in $legs; do
+    legbad=; t0=$SECONDS
+    declare -F "leg_$leg" > /dev/null || { bad "no such leg"; continue; }
+    fresh && "leg_$leg"
+    put_away
+    [ -n "$legbad" ] || echo "PASS: $leg ($((SECONDS - t0)) s)"
+done
+[ -z "$failed" ]
