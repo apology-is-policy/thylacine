@@ -61,8 +61,8 @@ EDITS = [
     (TESTS + 'Tests/IPC/EventTests.cpp', 2, r'    pair->event\.wait\(\);\n\}',
      '    pair->event.wait();\n    BinarySemaphore isHandled;\n    runLoop->dispatch([&] { isHandled.signal(); });\n    isHandled.wait();\n}'),
 ]
-KINDS = {'plain': '', 'asan': '-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -DASSERT_ENABLED=1',
-         'tsan': '-fsanitize=thread -DASSERT_ENABLED=1'}
+KINDS = {'plain': '', 'asan': '-fsanitize=address,undefined -fno-sanitize-recover=undefined -fsanitize-ignorelist=BED/ubsan.ignore -fno-omit-frame-pointer -DASSERT_ENABLED=1',
+         'tsan': '-fsanitize=thread -gline-tables-only -DASSERT_ENABLED=1'}
 FLAGS = ('-std=c++23 -O1 -fno-exceptions -fno-rtti -DHAVE_CONFIG_H=1 -DBUILDING_WITH_CMAKE=1 -DBUILDING_JSCONLY__=1 -DPAS_BMALLOC=1 -D_GNU_SOURCE '
          '-D_GLIBCXX_ASSERTIONS -DHYPHA_EMULATION=1 -Wno-everything')
 WRAPPED = 'read write writev close mmap socketpair'.split()
@@ -168,12 +168,13 @@ def write_ninja(d, kind):
     src, bed = d / 'Source', d / 'webkit-ipc'
     out = d / ('out-' + kind)
     out.mkdir(exist_ok=True)
+    sanitize = KINDS[kind].replace('BED', str(bed))
     include = [bed, bed / 'stubs', d / 'gen', src / 'WTF', src / 'bmalloc', src / 'WebCore', src / 'WebCore/platform', src / 'WTF/wtf/simdutf',
                src / 'WebKit/Platform/IPC', src / 'WebKit/Platform/IPC/unix', src / 'WebKit/Platform', src / 'WebKit', d / TESTS]
-    n = ['flags = %s %s %s' % (FLAGS, KINDS[kind], ' '.join('-I%s' % i for i in include)),
+    n = ['flags = %s %s %s' % (FLAGS, sanitize, ' '.join('-I%s' % i for i in include)),
          'rule cxx', '  command = clang++ $flags $x -MMD -MF $out.d -c $in -o $out', '  depfile = $out.d', '  deps = gcc',
          'rule ar', '  command = rm -f $out; ar rcs $out $in',
-         'rule link', '  command = clang++ %s -o $out $in %s -licuuc -licui18n -licudata -lgtest -lpthread -latomic' % (KINDS[kind], '-Wl,' + ','.join('--wrap=' + w for w in WRAPPED))]
+         'rule link', '  command = clang++ %s -o $out $in %s -licuuc -licui18n -licudata -lgtest -lpthread -latomic' % (sanitize, '-Wl,' + ','.join('--wrap=' + w for w in WRAPPED))]
 
     def compile(source, extra=''):
         n.extend(['build %s: cxx %s' % (object_of(source), d / source), '  x = ' + extra])

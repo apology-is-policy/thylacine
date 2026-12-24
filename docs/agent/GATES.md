@@ -297,6 +297,8 @@ tools/test-interactive.sh ls-ci         # one scenario by name
 # where the gathered fork is, build and run on a Linux host with clang 19, ninja, ICU
 # and gtest. Run all four after any change to either patch. Each planted fault names
 # the tests that are for it. A compile takes up to 1 GB, so give the whole a cap.
+# ASan needs a kernel with 48-bit addresses, and thyla-pi's has 39: use a guest. TSan
+# needs llvm-symbolizer on the path, because its exemptions go by function and file.
 # Not a tools/test-*.py: the host checkers' gate would run it on the Mac.
 tools/webkit-ipc.py stage DIR                       # then copy DIR to the Linux host
 python3 DIR/webkit-ipc.py build DIR plain           # and asan, tsan

@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Thu, 24 Dec 2026 20:54:16 +0100
+Date: Thu, 24 Dec 2026 21:24:53 +0100
 Subject: [PATCH] thylacine: B-4 WebKit's connections, semaphores and shared
  memory over hyphae
 
@@ -45,10 +45,10 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  Source/WebKit/Platform/IPC/IPCEvent.h         |  12 +
  .../Platform/IPC/IPCEvent.serialization.in    |   5 +-
  Source/WebKit/Platform/IPC/IPCSemaphore.h     |   7 +
- .../IPC/thylacine/ConnectionThylacine.cpp     | 794 ++++++++++++++++++
+ .../IPC/thylacine/ConnectionThylacine.cpp     | 797 ++++++++++++++++++
  .../IPC/thylacine/IPCSemaphoreThylacine.cpp   | 136 +++
  .../Platform/IPC/unix/IPCUtilitiesUnix.cpp    |   2 +-
- 12 files changed, 1301 insertions(+), 18 deletions(-)
+ 12 files changed, 1304 insertions(+), 18 deletions(-)
  create mode 100644 Source/WebKit/Platform/IPC/thylacine/ConnectionThylacine.cpp
  create mode 100644 Source/WebKit/Platform/IPC/thylacine/IPCSemaphoreThylacine.cpp
 
@@ -785,10 +785,10 @@ index 6d19a33734..60f702ff03 100644
  
 diff --git a/Source/WebKit/Platform/IPC/thylacine/ConnectionThylacine.cpp b/Source/WebKit/Platform/IPC/thylacine/ConnectionThylacine.cpp
 new file mode 100644
-index 0000000000..d6cca8cb6c
+index 0000000000..f64500aafa
 --- /dev/null
 +++ b/Source/WebKit/Platform/IPC/thylacine/ConnectionThylacine.cpp
-@@ -0,0 +1,794 @@
+@@ -0,0 +1,797 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -1138,8 +1138,9 @@ index 0000000000..d6cca8cb6c
 +        if (!protectedThis->m_end)
 +            return;
 +        protectedThis->startReading();
-+        // What waits in the queue wakes the monitor. Nothing does for a message that is here.
-+        if (protectedThis->m_incomingMessage.isComplete())
++        // What waits in the queue wakes the monitor. Nothing does for a message that is here, or when the
++        // queue is empty and the shortage is over.
++        if (protectedThis->m_isConnected)
 +            protectedThis->readyReadHandler();
 +    });
 +}
@@ -1221,12 +1222,14 @@ index 0000000000..d6cca8cb6c
 +        }
 +
 +        auto result = receiveIncomingMessage();
-+        // What this side holds and has not received yet gives room back, however long that takes.
-+        if (m_unreceived->files)
-+            m_readPause.shortSince = std::nullopt;
-+        if (result == AttachmentSource::Result::NoRoom && !m_readPause.isShortForTooLong()) {
-+            readLater();
-+            return;
++        if (result == AttachmentSource::Result::NoRoom) {
++            // What this side holds and has not received yet gives room back, however long that takes.
++            if (m_unreceived->files)
++                m_readPause.shortSince = std::nullopt;
++            if (!m_readPause.isShortForTooLong()) {
++                readLater();
++                return;
++            }
 +        }
 +        if (result != AttachmentSource::Result::Done) {
 +            didReachEnd();
@@ -1370,7 +1373,7 @@ index 0000000000..d6cca8cb6c
 +
 +bool Connection::isWaitingForRoom()
 +{
-+    if (m_isCutOff || m_incomingMessages.isEmpty())
++    if (m_incomingMessages.isEmpty())
 +        return false;
 +    auto result = m_incomingMessages.first()->takeAttachments(AttachmentSource::WhenNoRoom::Return);
 +    if (result == AttachmentSource::Result::NoRoom && !m_roomPause.isShortForTooLong()) {

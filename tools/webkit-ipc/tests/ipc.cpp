@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <malloc.h>
 #include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -230,7 +231,8 @@ TEST_F(HyphaConnectionTest, FilesBehindAFullQueue)
         }
         return true;
     });
-    WTF::sleep(20_ms);
+    // Long enough for many attempts. None of them may offer the files again.
+    WTF::sleep(400_ms);
     ASSERT_TRUE(openB());
     EXPECT_TRUE(runUntil([&] { return got == count; }));
     EXPECT_TRUE(good);
@@ -472,7 +474,7 @@ TEST_F(HyphaConnectionTest, ClaimThatNeverFindsRoom)
     EXPECT_TRUE(runUntil([&] { return aClient().gotDidClose() && bClient().gotDidClose(); }));
     EXPECT_GT(MonotonicTime::now() - start, longestWait * 0.9);
     EXPECT_EQ(bClient().takeMessages().size(), 1u);
-    EXPECT_GT(g_claimsToRefuse, always - 2000);
+    EXPECT_GT(g_claimsToRefuse, always - 400);
 }
 
 // A claim that waited long, and got its files, leaves the next read as long to wait.
@@ -496,15 +498,16 @@ TEST_F(HyphaConnectionTest, EachWaitHasItsOwnTime)
 // Receives on a queue of its own, which a test can hold.
 class QueueReceiver final : public IPC::WorkQueueMessageReceiver<WTF::DestructionThread::Any> {
 public:
-    static Ref<QueueReceiver> create(IPC::Connection& connection)
+    enum class Files : bool { No, Yes };
+    static Ref<QueueReceiver> create(IPC::Connection& connection, Files files = Files::Yes)
     {
-        Ref receiver = adoptRef(*new QueueReceiver);
+        Ref receiver = adoptRef(*new QueueReceiver(files));
         connection.addWorkQueueMessageReceiver(IPC::ReceiverName::IPCTester, receiver->queue, receiver);
         return receiver;
     }
     void didReceiveMessage(IPC::Connection&, IPC::Decoder& decoder) final
     {
-        isGood = isGood && decoder.destinationID() == ++got && HyphaConnectionTest::hasItsFile(decoder);
+        isGood = isGood && decoder.destinationID() == ++got && (m_files == Files::No || HyphaConnectionTest::hasItsFile(decoder));
     }
     void hold()
     {
@@ -521,7 +524,11 @@ public:
     std::atomic<uint64_t> got { 0 };
     std::atomic<bool> isGood { true };
 private:
-    QueueReceiver() = default;
+    explicit QueueReceiver(Files files)
+        : m_files(files)
+    {
+    }
+    const Files m_files;
     BinarySemaphore m_go;
 };
 
@@ -627,6 +634,7 @@ TEST_F(HyphaConnectionTest, FlushWaitsForTheWholeMessage)
 {
     ASSERT_TRUE(openA());
     sendBytes(1, 3 << 20, 1);
+    ensureConnectionWorkQueueEmpty(*a()); // It is being sent now, and no other waits.
     EXPECT_EQ(a()->flushSentMessages(100_ms), IPC::Error::Timeout);
     ASSERT_TRUE(openB());
     EXPECT_EQ(a()->flushSentMessages(waitTime), IPC::Error::NoError);
@@ -838,6 +846,14 @@ struct RawEnd {
         auto body = goodBody(destination);
         put({ First, 0, 0, body.size() }, { }, body.span());
     }
+    static Vector<uint8_t> goodMessage(uint64_t destination)
+    {
+        auto body = goodBody(destination);
+        Vector<uint8_t> message;
+        message.append(asByteSpan(Header { First, 0, 0, body.size() }));
+        message.append(body.span());
+        return message;
+    }
     UnixFileDescriptor raw;
     int64_t lastOffer { 0 };
     Vector<uint8_t> body;
@@ -966,9 +982,11 @@ TEST_F(RawEndTest, NoMemoryInAdvance)
 {
     auto body = goodBody(2);
     size_t before = mallinfo2().hblkhd;
-    put({ First, 0, 0, 128ull << 20 }, { }, body.span());
+    static_assert(100 * MB < unreceivedLimitOfAll);
+    put({ First, 0, 0, 100 * MB }, { }, body.span());
     WTF::sleep(50_ms);
     EXPECT_LT(mallinfo2().hblkhd, before + (1 << 20));
+    EXPECT_TRUE(b()->isValid());
 }
 
 // Ordinary messages may not ask to be received by a thread that waits for a reply.
@@ -984,7 +1002,7 @@ TEST_F(RawEndTest, FlagThatTheNameMayNotHave)
     EXPECT_TRUE(runUntil([&] { return bClient().takeMessages().size() == 1; }));
 }
 
-TEST_F(RawEndTest, RightsWithoutAnOffer) { putGood(1); uint8_t rights[] = { 9 }; auto body = goodBody(2); put({ First, 1, 0, body.size() }, rights, body.span()); expectEnd(); }
+TEST_F(RawEndTest, RightsWithoutAnOffer) { putGood(1); uint8_t rights[] = { 9 }; auto body = goodBody(2); put({ First, 1, 0, body.size() }, rights, body.span()); EXPECT_TRUE(isClosedWithin(1_s)); /* before anyone receives it */ expectEnd(); }
 TEST_F(RawEndTest, AnOfferWithoutRights) { putGood(1); auto body = goodBody(2); put({ First, 0, 77, body.size() }, { }, body.span()); expectEnd(); }
 TEST_F(RawEndTest, RightsNobodySends) { putGood(1); uint8_t rights[] = { 0xff }; auto body = goodBody(2); put({ First, 1, 77, body.size() }, rights, body.span()); expectEnd(); }
 
@@ -1049,15 +1067,31 @@ TEST_F(RawEndTest, ClosingReadsSlowly)
     b()->invalidate();
     ensureConnectionWorkQueueEmpty(*b());
     ASSERT_EQ(fcntl(raw.value(), F_SETFL, O_NONBLOCK), 0);
-    auto body = goodBody(1);
-    Vector<uint8_t> message;
-    message.append(asByteSpan(Header { First, 0, 0, body.size() }));
-    message.append(body.span());
+    auto message = goodMessage(1);
     size_t sent = 0;
     for (auto end = MonotonicTime::now() + 500_ms; MonotonicTime::now() < end; )
         sent += write(raw.value(), message.span().data(), message.size()) > 0;
     EXPECT_GT(sent, 200u);
     EXPECT_LT(sent, 10000u);
+}
+
+// Also when its queue is empty after every message.
+TEST_F(RawEndTest, ClosingReadsOneByOneSlowly)
+{
+    sendFile(*b(), 1);
+    ensureConnectionWorkQueueEmpty(*b());
+    b()->invalidate();
+    ensureConnectionWorkQueueEmpty(*b());
+    auto message = goodMessage(1);
+    size_t sent = 0;
+    for (auto end = MonotonicTime::now() + 500_ms; MonotonicTime::now() < end; ) {
+        int unread = 0;
+        ASSERT_EQ(ioctl(raw.value(), TIOCOUTQ, &unread), 0);
+        if (!unread)
+            sent += write(raw.value(), message.span().data(), message.size()) > 0;
+    }
+    EXPECT_GT(sent, 5u);
+    EXPECT_LT(sent, 200u);
 }
 
 // The other side holds its end for ever, claims nothing and says nothing.
@@ -1151,7 +1185,8 @@ TEST_P(RawEndOwnEndTest, OwnEndInAMessageNobodyReceives)
     WTF::sleep(50_ms);
     raw = { };
     b()->invalidate();
-    EXPECT_TRUE(runUntil([&] { return openDescriptors() <= before - 2; }, longestWait / 2));
+    // This thread may have other work, so what is to be done runs without its loop.
+    EXPECT_TRUE(sleepUntil([&] { return openDescriptors() <= before - 2; }, longestWait / 2));
 }
 INSTANTIATE_TEST_SUITE_P(Throttled, RawEndOwnEndTest, testing::Bool());
 
@@ -1273,7 +1308,7 @@ TEST_F(RawEndTest, UnreceivedFilesGoBack)
 // it up.
 TEST_F(RawEndTest, ClosingReadsOn)
 {
-    Ref receiver = QueueReceiver::create(*b());
+    Ref receiver = QueueReceiver::create(*b(), QueueReceiver::Files::No);
     receiver->hold();
     for (uint64_t i = 1; i <= 16; ++i)
         EXPECT_TRUE(putLarge(i, 1 << 20));
@@ -1286,6 +1321,9 @@ TEST_F(RawEndTest, ClosingReadsOn)
     EXPECT_TRUE(isClosedWithin(longestWait / 2));
     receiver->go();
     receiver->finish();
+    // The end of the last one may still have been in the queue.
+    EXPECT_GE(receiver->got, 15u);
+    EXPECT_TRUE(receiver->isGood);
     b()->removeWorkQueueMessageReceiver(IPC::ReceiverName::IPCTester);
 }
 
@@ -1330,7 +1368,7 @@ TEST_F(RawEndTest, LargestEndsWhenAllHoldTooMuch)
 {
     static_assert(80 * MB < unreceivedLimitOfAll && (72 + 60) * MB > unreceivedLimitOfAll);
     OtherConnection larger, last;
-    Ref receiver = QueueReceiver::create(*larger.connection);
+    Ref receiver = QueueReceiver::create(*larger.connection, QueueReceiver::Files::No);
     receiver->hold();
     EXPECT_TRUE(larger.putLarge(1, 80 << 20));
     EXPECT_TRUE(putLarge(1, 60 << 20, 1));
@@ -1455,7 +1493,7 @@ TEST_P(RawEndClaimTest, ClaimWaitsForRoom)
     uint64_t got = 0;
     bool good = true;
     bClient().setAsyncMessageHandler([&](IPC::Connection&, IPC::Decoder& decoder) {
-        good &= decoder.destinationID() == ++got && (got % 3 != 2 || hasItsFile(decoder));
+        good &= decoder.destinationID() == ++got && (got % 8 != 2 || hasItsFile(decoder));
         return true;
     });
     for (int error : { EMFILE, ENOMEM }) {
@@ -1464,9 +1502,10 @@ TEST_P(RawEndClaimTest, ClaimWaitsForRoom)
         uint64_t before = got;
         putGood(before + 1);
         putFile(before + 2);
-        putGood(before + 3);
-        EXPECT_TRUE(waitForPending(*b(), 3));
-        EXPECT_TRUE(runUntil([&] { return got == before + 3; }));
+        for (uint64_t i = 3; i <= 8; ++i)
+            putGood(before + i);
+        EXPECT_TRUE(waitForPending(*b(), 8));
+        EXPECT_TRUE(runUntil([&] { return got == before + 8; }));
         EXPECT_EQ(g_claimsToRefuse, 0);
     }
     EXPECT_TRUE(good);
@@ -1589,7 +1628,7 @@ TEST_F(RawEndTest, ClaimThatNeverFindsRoom)
     expectEnd();
     EXPECT_GT(MonotonicTime::now() - start, longestWait * 0.9);
     // A pause between two attempts, up to 16 ms.
-    EXPECT_GT(g_claimsToRefuse, always - 2000);
+    EXPECT_GT(g_claimsToRefuse, always - 400);
     g_claimsToRefuse = 0;
 }
 
@@ -1599,7 +1638,8 @@ TEST_F(RawEndTest, ReadWaitsForMemory)
     g_readsToRefuse = 7;
     putGood(1);
     putGood(2);
-    EXPECT_TRUE(runUntil([&] { return bClient().takeMessages().size() == 2; }));
+    size_t got = 0;
+    EXPECT_TRUE(runUntil([&] { return (got += bClient().takeMessages().size()) == 2; }));
     EXPECT_EQ(g_readsToRefuse, 0);
 }
 
@@ -1641,8 +1681,10 @@ TEST_F(RawEndTest, ShortagesAroundAPause)
     g_readsToRefuse = always;
     EXPECT_EQ(b()->waitForAndDispatchImmediately<MockTestMessage1>(500, 200_ms), IPC::Error::Timeout);
     EXPECT_LT(g_readsToRefuse, always);
+    WTF::sleep(50_ms);
     g_readsToRefuse = 1;
     WTF::sleep(longestWait * 1.2);
+    EXPECT_EQ(g_readsToRefuse, 1); // Nobody waits, so nothing is read.
     size_t got = 0;
     bClient().setAsyncMessageHandler([&](IPC::Connection&, IPC::Decoder&) { return !!++got; });
     EXPECT_TRUE(runUntil([&] { return got == 17; }));
@@ -1666,10 +1708,13 @@ TEST_F(RawEndTest, FlushEndsWithTheOtherSide)
     for (uint64_t i = 1; i <= 16; ++i)
         EXPECT_TRUE(putLarge(i, 1 << 20));
     EXPECT_TRUE(waitForPending(*b(), 16));
+    // It learns of the end by reading, and that much later than by sending.
+    g_readsToRefuse = 20;
     raw = { };
     for (uint64_t i = 1; i <= 3; ++i)
         b()->send(MockTestMessage1 { }, i);
     auto result = b()->flushSentMessages(3_s);
+    EXPECT_EQ(g_readsToRefuse, 0);
     EXPECT_NE(result, IPC::Error::Timeout);
     EXPECT_NE(result, IPC::Error::NoError);
 }
@@ -1700,6 +1745,9 @@ TEST_F(RawEndTest, InvalidateWhileAnotherHoldsTheEnd)
     Ref connection = IPC::Connection::createServerConnection(IPC::Connection::Identifier { UnixFileDescriptor { fd, UnixFileDescriptor::Adopt } });
     auto client = MockConnectionClient::create();
     ASSERT_TRUE(connection->open(client));
+    // After a message it looks for the next one, and there is none.
+    auto message = goodMessage(1);
+    ASSERT_EQ(write(other.value(), message.span().data(), message.size()), static_cast<ssize_t>(message.size()));
     WTF::sleep(10_ms);
     auto start = MonotonicTime::now();
     connection->invalidate();
