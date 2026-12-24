@@ -30,10 +30,11 @@ size_t waitingFiles(); // Offered, and claimed by nobody yet.
 namespace TestWebKitAPI {
 
 static constexpr Seconds waitTime = 20_s;
-static constexpr Seconds longestWait = 2_s; // The tool writes these two into the connection.
+static constexpr Seconds longestWait = 2_s; // The tool writes this and the limits of all into the connection.
 static constexpr size_t unreceivedLimitOfAll = 128 * MB;
 static constexpr size_t unreceivedLimit = 16 * MB;
 static constexpr size_t unsentLimit = 16 * MB;
+static constexpr size_t unsentLimitOfAll = 128 * MB;
 static constexpr size_t bytesOfMessage = 1 * KB;
 static constexpr int always = std::numeric_limits<int>::max();
 
@@ -130,15 +131,25 @@ public:
         void go() { m_go.signal(); m_isDone.wait(); }
         BinarySemaphore m_go, m_isDone;
     };
-    static void sendFile(IPC::Connection& connection, uint64_t destination)
+    static bool trySendFile(IPC::Connection& connection, uint64_t destination, size_t size = 64)
     {
-        EXPECT_EQ(connection.send(HyphaTestMessage { [&](auto& encoder) {
-            auto memory = WebCore::SharedMemory::allocate(64);
+        return connection.send(HyphaTestMessage { [&](auto& encoder) {
+            auto memory = WebCore::SharedMemory::allocate(size);
             memory->mutableSpan()[0] = destination;
             encoder << *memory->createHandle(WebCore::SharedMemory::Protection::ReadOnly);
             Vector<uint8_t> bytes(FillWith { }, 700, 1);
             encoder.encodeSpan(bytes.span());
-        } }, destination), IPC::Error::NoError);
+        } }, destination) == IPC::Error::NoError;
+    }
+    static void sendFile(IPC::Connection& connection, uint64_t destination)
+    {
+        EXPECT_TRUE(trySendFile(connection, destination));
+    }
+    static bool sendLarge(IPC::Connection& connection, size_t size)
+    {
+        return connection.send(HyphaTestMessage { [&](auto& encoder) {
+            encoder.encodeSpan(Vector<uint8_t>(FillWith { }, size, 1).span());
+        } }, 1) == IPC::Error::NoError;
     }
     void takeFiles(uint64_t& got, bool& good)
     {
@@ -498,9 +509,11 @@ public:
         connection.addWorkQueueMessageReceiver(IPC::ReceiverName::IPCTester, receiver->queue, receiver);
         return receiver;
     }
-    void didReceiveMessage(IPC::Connection&, IPC::Decoder& decoder) final
+    void didReceiveMessage(IPC::Connection& connection, IPC::Decoder& decoder) final
     {
         isGood = isGood && decoder.destinationID() == ++got && (m_files == Files::No || HyphaConnectionTest::hasItsFile(decoder));
+        if (whileHandling)
+            whileHandling(connection);
     }
     void hold()
     {
@@ -516,6 +529,7 @@ public:
     const Ref<WorkQueue> queue { WorkQueue::create("QueueReceiver"_s) };
     std::atomic<uint64_t> got { 0 };
     std::atomic<bool> isGood { true };
+    Function<void(IPC::Connection&)> whileHandling; // Set before anything comes.
 private:
     explicit QueueReceiver(Files files)
         : m_files(files)
@@ -842,11 +856,11 @@ struct RawEnd {
         put({ First, static_cast<uint32_t>(count), number, encoder.span().size() }, rights.span(), encoder.span());
     }
     // The end of a message is what is left out. False when the other side is gone.
-    bool putLarge(uint64_t destination, size_t size, size_t leftOut = 0)
+    bool putLarge(uint64_t destination, size_t size, size_t leftOut = 0, IPC::MessageName name = IPC::MessageName::IPCTester_EmptyMessage)
     {
         std::array<uint8_t, 4096> message;
         if (!body.size()) {
-            IPC::Encoder encoder(IPC::MessageName::IPCTester_EmptyMessage, destination);
+            IPC::Encoder encoder(name, destination);
             encoder.encodeSpan(Vector<uint8_t>(FillWith { }, message.size(), 1).span());
             body = Vector<uint8_t>(encoder.span());
             bodySize = body.size() - message.size() + size;
@@ -893,6 +907,18 @@ struct RawEnd {
         EXPECT_GT(size, static_cast<ssize_t>(sizeof(Header)));
         return IPC::Decoder::create(std::span<const uint8_t> { bytes }.first(size).subspan(sizeof(Header)), { });
     }
+    // False when the other side ends before.
+    bool readBytes(size_t size)
+    {
+        std::array<uint8_t, 4096> bytes;
+        for (size_t got = 0; got < size; ) {
+            ssize_t part = read(raw.value(), bytes.data(), bytes.size());
+            if (part <= 0)
+                return false;
+            got += part;
+        }
+        return true;
+    }
     uint64_t readSyncRequest() { return readMessage()->syncRequestID().toUInt64(); }
     uint64_t readAsyncRequest() { return readMessage()->decode<IPC::AsyncReplyID>()->toUInt64(); }
     void readRequestAndReply(NOESCAPE const Function<void()>& beforeTheReply)
@@ -907,7 +933,7 @@ struct RawEnd {
         reply << value;
         put({ First, 0, 0, reply.span().size() }, { }, reply.span());
     }
-    void putFileReply(uint64_t request, IPC::MessageName name)
+    void putFileReply(uint64_t request, IPC::MessageName name, Offer offer = Offer::Stays)
     {
         auto memory = WebCore::SharedMemory::allocate(64);
         memory->mutableSpan()[0] = valueOfFile;
@@ -918,6 +944,8 @@ struct RawEnd {
         Hypha::OfferedFile offered { static_cast<uint32_t>(attachments[0].value()), 9 };
         int64_t number = Hypha::offer(raw.value(), &offered, 1);
         ASSERT_GT(number, 0);
+        if (offer == Offer::IsGone)
+            EXPECT_EQ(Hypha::dropOffer(raw.value(), number), 0);
         uint8_t rights[] = { 9 };
         put({ First, 1, number, reply.span().size() }, rights, reply.span());
     }
@@ -1549,13 +1577,19 @@ TEST_F(RawEndTest, LargestEndsWhenAThreadWaits)
     receiver->hold();
     EXPECT_TRUE(larger.putLarge(1, 80 << 20));
     EXPECT_TRUE(sleepUntil([&] { return larger.connection->unreceivedBytesForTesting() > 80 << 20; }));
+    std::optional<HeldQueue> queue;
+    queue.emplace(*larger.connection);
     Ref peer = Thread::create("peer"_s, [&] {
         readRequestAndReply([&] {
             putLarge(1, 60 << 20);
             EXPECT_TRUE(sleepUntil([&] { return taker->got == 1; }));
             taker->finish();
-            // What the first had sent is still here, because another thread has it. That does not count any more.
-            another.putLarge(1, 90 << 20);
+            // What the first had sent is still here, because its own queue is busy. That does not count any more.
+            EXPECT_TRUE(another.putLarge(1, 90 << 20));
+            EXPECT_TRUE(waitForPending(*another.connection, 1));
+            queue->go();
+            // And then it goes, although the thread is busy that would have received it.
+            EXPECT_TRUE(sleepUntil([&] { return larger.connection->unreceivedBytesForTesting() < 1 << 20; }, 1_s));
         });
     });
     EXPECT_TRUE(b()->sendSync(SyncTestMessage { }, 1, waitTime).succeeded());
@@ -2051,9 +2085,11 @@ TEST_F(RawEndSyncClaimTest, SleepsNoLongerForItself)
     EXPECT_EQ(got.size(), 0u);
 }
 
-// A reply whose handler does not run by way of the connection's dispatcher overtakes no message either.
-class RawEndReplyTest : public RawEndTest, public testing::WithParamInterface<bool> {
+// A reply whose handler does not run by way of the connection's dispatcher overtakes no message either, when it
+// comes to the same thread.
+class RawEndReplyTest : public RawEndTest {
 public:
+    enum class To : bool { Handler, Promise };
     void SetUp() override
     {
         RawEndTest::SetUp();
@@ -2063,34 +2099,40 @@ public:
         });
     }
     // Which request it is, for the other side. A reply that did not come is a 0.
-    uint64_t ask()
+    template<typename Message, typename Receive> uint64_t ask(To to, GuaranteedSerialFunctionDispatcher& thread, Receive&& receive)
     {
-        if (GetParam())
-            b()->sendWithPromisedReply(AsyncTestMessage { }, 1)->whenSettled(RunLoop::mainSingleton(), [&](auto&& result) { got.append(result ? *result : 0); });
+        using Value = std::tuple_element_t<0, typename Message::ReplyArguments>;
+        if (to == To::Promise)
+            b()->sendWithPromisedReply(Message { }, 1)->whenSettled(thread, [receive](auto&& result) mutable { receive(result ? Value { WTF::move(*result) } : Value { }); });
         else
-            b()->sendWithAsyncReplyOnDispatcher(AsyncTestMessage { }, RunLoop::mainSingleton(), [&](uint64_t value) { got.append(value); }, 1);
+            b()->sendWithAsyncReplyOnDispatcher(Message { }, thread, std::forward<Receive>(receive), 1);
         return readAsyncRequest();
+    }
+    uint64_t ask(To to)
+    {
+        return ask<AsyncTestMessage>(to, RunLoop::mainSingleton(), [this](uint64_t value) { got.append(value); });
     }
     Vector<uint64_t> got;
 };
+class RawEndEachReplyTest : public RawEndReplyTest, public testing::WithParamInterface<RawEndReplyTest::To> { };
 
-TEST_P(RawEndReplyTest, DoesNotOvertake)
+TEST_P(RawEndEachReplyTest, DoesNotOvertake)
 {
-    auto first = ask(), second = ask();
-    g_claimsToRefuse = always;
+    auto first = ask(GetParam()), second = ask(GetParam());
+    g_claimsToRefuse = 20;
     putFile(1);
-    EXPECT_TRUE(runUntil([&] { return g_claimsToRefuse < always; }));
     putAsyncReply(first, 7);
     putAsyncReply(second, 8);
-    EXPECT_FALSE(runUntil([&] { return got.size(); }, 100_ms));
-    g_claimsToRefuse = 0;
-    EXPECT_TRUE(runUntil([&] { return got.size() == 3; }));
-    EXPECT_EQ(got, (Vector<uint64_t> { 1, 7, 8 }));
+    putGood(2);
+    put({ Closing, 0, 0, 0 });
+    EXPECT_TRUE(runUntil([&] { return bClient().gotDidClose(); }));
+    EXPECT_EQ(g_claimsToRefuse, 0);
+    EXPECT_EQ(got, (Vector<uint64_t> { 1, 7, 8, 2 }));
 }
 
-TEST_P(RawEndReplyTest, AfterALostMessage)
+TEST_P(RawEndEachReplyTest, AfterALostMessage)
 {
-    auto request = ask();
+    auto request = ask(GetParam());
     {
         HeldQueue queue { *b() };
         putFile(1, IPC::MessageName::IPCTester_EmptyMessage, 1, Offer::IsGone);
@@ -2104,53 +2146,171 @@ TEST_P(RawEndReplyTest, AfterALostMessage)
     EXPECT_FALSE(b()->isValid());
 }
 
-TEST_P(RawEndReplyTest, InvalidatedWhileItWaits)
+// Its thread waits for room without sleep, except for a promise, which cannot be put off.
+TEST_P(RawEndEachReplyTest, HasItsFile)
 {
-    auto request = ask();
+    auto request = ask<AsyncTestMessageForAFile>(GetParam(), RunLoop::mainSingleton(), [this](MaybeFile&& file) { got.append(isFileOfAReply(WTF::move(file))); });
+    g_claimsToRefuse = GetParam() == To::Promise ? 3 : always;
+    putFileReply(request, AsyncTestMessage::asyncMessageReplyName());
+    if (GetParam() == To::Handler) {
+        EXPECT_FALSE(runUntil([&] { return got.size(); }, longestWait * 0.65));
+        EXPECT_LT(g_claimsToRefuse, always - 3);
+        g_claimsToRefuse = 0;
+    }
+    EXPECT_TRUE(runUntil([&] { return got.size(); }));
+    EXPECT_EQ(got, (Vector<uint64_t> { 1 }));
+    EXPECT_EQ(g_claimsToRefuse, 0);
+}
+
+TEST_P(RawEndEachReplyTest, HasItsFileOnAnotherThread)
+{
+    Ref queue = WorkQueue::create("Replies"_s);
+    std::atomic<int> value { -1 };
+    auto request = ask<AsyncTestMessageForAFile>(GetParam(), queue, [&value](MaybeFile&& file) { value = isFileOfAReply(WTF::move(file)); });
+    g_claimsToRefuse = 3;
+    putFileReply(request, AsyncTestMessage::asyncMessageReplyName());
+    EXPECT_TRUE(sleepUntil([&] { return value >= 0; }));
+    EXPECT_EQ(value, 1);
+    EXPECT_EQ(g_claimsToRefuse, 0);
+}
+
+// Another thread gets it at once. The one that would receive the message may be waiting for this reply, and
+// nobody here can know.
+TEST_P(RawEndEachReplyTest, OnAnotherThreadWaitsForNoMessage)
+{
+    Ref queue = WorkQueue::create("Replies"_s);
+    std::atomic<uint64_t> value { 0 };
+    auto request = ask<AsyncTestMessage>(GetParam(), queue, [&value](uint64_t reply) { value = reply; });
+    g_claimsToRefuse = always;
+    putFile(1);
+    EXPECT_TRUE(runUntil([&] { return g_claimsToRefuse < always; }));
+    putAsyncReply(request, 7);
+    EXPECT_TRUE(sleepUntil([&] { return value == 7; }, longestWait / 4));
+    EXPECT_EQ(got.size(), 0u);
+    g_claimsToRefuse = 0;
+    EXPECT_TRUE(runUntil([&] { return value == 7 && got.size() == 1; }));
+}
+INSTANTIATE_TEST_SUITE_P(Each, RawEndEachReplyTest, testing::Values(RawEndReplyTest::To::Handler, RawEndReplyTest::To::Promise));
+
+TEST_F(RawEndReplyTest, InvalidatedWhileItWaits)
+{
+    auto request = ask(To::Handler);
     g_claimsToRefuse = always;
     putFile(1);
     EXPECT_TRUE(runUntil([&] { return g_claimsToRefuse < always; }));
     putAsyncReply(request, 7);
     EXPECT_FALSE(runUntil([&] { return got.size(); }, 50_ms));
     b()->invalidate();
-    EXPECT_TRUE(runUntil([&] { return got.size() == 1; }, longestWait / 2));
+    EXPECT_EQ(got, (Vector<uint64_t> { 0 }));
 }
 
-TEST_P(RawEndReplyTest, HasItsFile)
+// It goes with its connection while its thread waits for something else.
+TEST_F(RawEndReplyTest, CutOffWhileItWaits)
 {
-    auto receive = [&](MaybeFile&& handle) { got.append(isFileOfAReply(WTF::move(handle)) ? 1 : 0); };
-    if (GetParam())
-        b()->sendWithPromisedReply(AsyncTestMessageForAFile { }, 1)->whenSettled(RunLoop::mainSingleton(), [&](auto&& result) { receive(result ? WTF::move(*result) : std::nullopt); });
-    else
-        b()->sendWithAsyncReplyOnDispatcher(AsyncTestMessageForAFile { }, RunLoop::mainSingleton(), WTF::move(receive), 1);
-    auto request = readAsyncRequest();
-    g_claimsToRefuse = 3;
-    putFileReply(request, AsyncTestMessage::asyncMessageReplyName());
-    EXPECT_TRUE(runUntil([&] { return got.size(); }));
-    EXPECT_EQ(got, (Vector<uint64_t> { 1 }));
-    EXPECT_EQ(g_claimsToRefuse, 0);
+    static_assert(80 * MB < unreceivedLimitOfAll && (80 + 60) * MB > unreceivedLimitOfAll);
+    OtherConnection other;
+    Vector<uint64_t> replies;
+    other.connection->sendWithAsyncReplyOnDispatcher(AsyncTestMessage { }, RunLoop::mainSingleton(), [&](uint64_t value) { replies.append(value); }, 1);
+    auto request = other.readAsyncRequest();
+    g_claimsToRefuse = always;
+    other.putFile(1);
+    EXPECT_TRUE(runUntil([&] { return g_claimsToRefuse < always; }));
+    EXPECT_TRUE(other.putLarge(request, 80 << 20, 0, AsyncTestMessage::asyncMessageReplyName()));
+    EXPECT_TRUE(sleepUntil([&] { return other.connection->unreceivedBytesForTesting() > 80 << 20; }));
+    EXPECT_FALSE(runUntil([&] { return replies.size(); }, 50_ms));
+    Ref peer = Thread::create("peer"_s, [&] {
+        readRequestAndReply([&] {
+            putLarge(1, 60 << 20);
+            EXPECT_TRUE(sleepUntil([&] { return other.connection->unreceivedBytesForTesting() < 1 << 20; }, 1_s));
+        });
+    });
+    EXPECT_TRUE(b()->sendSync(SyncTestMessage { }, 1, waitTime).succeeded());
+    peer->waitForCompletion();
+    EXPECT_TRUE(runUntil([&] { return replies.size(); }));
+    EXPECT_EQ(replies, (Vector<uint64_t> { 0 }));
 }
-INSTANTIATE_TEST_SUITE_P(Promised, RawEndReplyTest, testing::Bool());
 
-// The thread that would receive the message may be waiting for this reply, and nobody here can know.
-TEST_F(RawEndTest, ReplyWaitsNoLongerThanAMessage)
+// The thread of a promise sleeps, for each message as long as for any.
+TEST_F(RawEndReplyTest, PromiseWaitsForEachMessage)
 {
-    Ref queue = WorkQueue::create("Replies"_s);
-    BinarySemaphore isReceived;
-    uint64_t value = 0;
-    b()->sendWithAsyncReplyOnDispatcher(AsyncTestMessage { }, queue, [&](uint64_t reply) {
-        value = reply;
-        isReceived.signal();
-    }, 1);
-    auto request = readAsyncRequest();
+    bClient().setAsyncMessageHandler([&](IPC::Connection&, IPC::Decoder& decoder) {
+        got.append(decoder.destinationID());
+        if (got.size() == 1)
+            g_claimsToRefuse = always;
+        return true;
+    });
+    auto request = ask(To::Promise);
     g_claimsToRefuse = always;
     putFile(1);
-    EXPECT_TRUE(runUntil([&] { return g_claimsToRefuse < always; }));
-    auto start = MonotonicTime::now();
+    putFile(2);
     putAsyncReply(request, 7);
-    EXPECT_TRUE(isReceived.waitFor(longestWait * 2));
-    EXPECT_GT(MonotonicTime::now() - start, longestWait * 0.9);
-    EXPECT_EQ(value, 7u);
+    Ref peer = Thread::create("peer"_s, [&] {
+        for (int i = 0; i < 2; ++i) {
+            WTF::sleep(600_ms);
+            g_claimsToRefuse = 0;
+        }
+    });
+    EXPECT_TRUE(runUntil([&] { return got.size() == 3; }));
+    EXPECT_EQ(got, (Vector<uint64_t> { 1, 2, 7 }));
+    peer->waitForCompletion();
+    // It has taken every turn, and those that come later have theirs.
+    WTF::sleep(20_ms);
+    putGood(3);
+    EXPECT_TRUE(runUntil([&] { return got.size() == 4; }));
+}
+
+TEST_F(RawEndReplyTest, PromiseDoesNotWaitForLong)
+{
+    auto request = ask(To::Promise);
+    g_claimsToRefuse = always;
+    putFile(1);
+    putAsyncReply(request, 7);
+    EXPECT_TRUE(waitForPending(*b(), 1));
+    auto start = MonotonicTime::now();
+    EXPECT_TRUE(runUntil([&] { return got.size(); }));
+    EXPECT_GT(MonotonicTime::now() - start, 900_ms);
+    EXPECT_LT(MonotonicTime::now() - start, longestWait * 0.8);
+    EXPECT_EQ(got, (Vector<uint64_t> { 0 }));
+    EXPECT_FALSE(b()->isValid());
+}
+
+// While another thread is handling a message with files it does.
+TEST_F(RawEndReplyTest, PromiseWaitsForAnotherThread)
+{
+    OtherConnection other;
+    Ref receiver = QueueReceiver::create(*other.connection);
+    BinarySemaphore isInside;
+    receiver->whileHandling = [&](IPC::Connection&) {
+        isInside.signal();
+        WTF::sleep(longestWait * 0.7);
+        g_claimsToRefuse = 0;
+    };
+    auto request = ask(To::Promise);
+    other.putFile(1);
+    EXPECT_TRUE(isInside.waitFor(waitTime));
+    g_claimsToRefuse = always;
+    putFile(1);
+    putAsyncReply(request, 7);
+    EXPECT_TRUE(runUntil([&] { return got.size() == 2; }));
+    EXPECT_EQ(got, (Vector<uint64_t> { 1, 7 }));
+    receiver->finish();
+    other.connection->removeWorkQueueMessageReceiver(IPC::ReceiverName::IPCTester);
+}
+
+// One that is passed on to another promise names no thread. Then the connection's own has the reply, and that
+// one does not sleep.
+TEST_F(RawEndReplyTest, PromiseWithoutAThread)
+{
+    int value = -1;
+    NativePromise<void, IPC::Error>::Producer passedOn;
+    passedOn.promise()->whenSettled(RunLoop::mainSingleton(), [&](auto&& result) { value = !!result; });
+    b()->sendWithPromisedReply(AsyncTestMessageForAFile { }, 1)->chainTo(WTF::move(passedOn));
+    auto request = readAsyncRequest();
+    g_claimsToRefuse = always;
+    putFileReply(request, AsyncTestMessage::asyncMessageReplyName());
+    EXPECT_TRUE(runUntil([&] { return value >= 0; }, longestWait / 4));
+    EXPECT_TRUE(runUntil([&] { return bClient().gotDidClose(); }));
+    EXPECT_EQ(value, 0);
 }
 
 // Every message may make this side answer, and nobody reads the answers. Then it reads no further either.
@@ -2196,7 +2356,7 @@ TEST_F(RawEndTest, MessageThatItsReceiverRefuses)
     EXPECT_TRUE(other.isClosedWithin(1_s));
 }
 
-// What another thread has yet to receive of a connection that is over is not in the way of the others.
+// What another thread has yet to receive goes when this side ends the connection.
 TEST_F(RawEndTest, InvalidatedOnesDoNotCount)
 {
     static_assert(110 * MB < unreceivedLimitOfAll && (110 + 40) * MB > unreceivedLimitOfAll);
@@ -2206,14 +2366,160 @@ TEST_F(RawEndTest, InvalidatedOnesDoNotCount)
     EXPECT_TRUE(other.putLarge(1, 110 << 20));
     EXPECT_TRUE(sleepUntil([&] { return other.connection->unreceivedBytesForTesting() > 110 << 20; }));
     other.connection->invalidate();
+    EXPECT_LT(other.connection->unreceivedBytesForTesting(), 1u << 20);
     Ref peer = Thread::create("peer"_s, [&] { putLarge(1, 40 << 20); });
-    EXPECT_TRUE(runUntil([&] { return bClient().takeMessages().size() == 1; }, waitTime / 2));
-    EXPECT_GT(other.connection->unreceivedBytesForTesting(), 110u << 20);
+    EXPECT_TRUE(runUntil([&] { return bClient().takeMessages().size() == 1; }, waitTime / 4));
     b()->invalidate();
     peer->waitForCompletion();
     receiver->go();
     receiver->finish();
+    EXPECT_EQ(receiver->got, 0u);
     other.connection->removeWorkQueueMessageReceiver(IPC::ReceiverName::IPCTester);
+}
+
+// When the other side has closed, all that it sent is still to be received, and is here until then. Else it
+// could close one connection after another, and leave as much in each.
+TEST_F(RawEndTest, WhatCameBeforeTheEndCounts)
+{
+    OtherConnection other;
+    Ref receiver = QueueReceiver::create(*other.connection, QueueReceiver::Files::No);
+    receiver->hold();
+    EXPECT_TRUE(other.putLarge(1, 110 << 20));
+    EXPECT_TRUE(sleepUntil([&] { return other.connection->unreceivedBytesForTesting() > 110 << 20; }));
+    other.raw = { };
+    EXPECT_TRUE(runUntil([&] { return other.client->gotDidClose(); }));
+    EXPECT_GT(other.connection->unreceivedBytesForTesting(), 110u << 20);
+    Ref peer = Thread::create("peer"_s, [&] { putLarge(1, 40 << 20); });
+    EXPECT_FALSE(runUntil([&] { return bClient().takeMessages().size(); }, longestWait / 4));
+    receiver->go();
+    EXPECT_TRUE(runUntil([&] { return bClient().takeMessages().size() == 1; }, waitTime / 4));
+    receiver->finish();
+    EXPECT_EQ(receiver->got, 1u);
+    b()->invalidate();
+    peer->waitForCompletion();
+    other.connection->removeWorkQueueMessageReceiver(IPC::ReceiverName::IPCTester);
+}
+
+// Only so much may wait for a side that does not read, whatever has made this one send it.
+TEST_F(RawEndTest, LargeAnswersThatNobodyReads)
+{
+    constexpr size_t count = 3000, size = 64 * KB;
+    static_assert(count * size > unsentLimitOfAll + 32 * MB);
+    size_t most = 0;
+    bClient().setSyncMessageHandler([&](IPC::Connection&, IPC::Decoder&, UniqueRef<IPC::Encoder>& reply) {
+        most = std::max(most, b()->unsentBytesForTesting());
+        reply->encodeSpan(Vector<uint8_t>(FillWith { }, size, 1).span());
+        return true;
+    });
+    for (uint64_t i = 1; i <= count; ++i)
+        putSync(i);
+    // They are here before the first answer, so that the other limit does not stop them.
+    EXPECT_TRUE(sleepUntil([&] { return b()->unreceivedBytesForTesting() >= count * bytesOfMessage; }));
+    EXPECT_TRUE(runUntil([&] { return bClient().gotDidClose(); }, waitTime / 4));
+    EXPECT_GT(most, unsentLimitOfAll - 1 * MB);
+    EXPECT_LT(most, unsentLimitOfAll + 2 * MB);
+    EXPECT_TRUE(sleepUntil([&] { return !b()->unsentBytesForTesting(); }));
+}
+
+// Which one ends is neither the one that holds the most nor one that holds little.
+TEST_F(RawEndTest, WhoDoesNotReadEnds)
+{
+    static_assert((1 + 50 + 70) * MB < unsentLimitOfAll && (1 + 50 + 70 + 10) * MB > unsentLimitOfAll);
+    OtherConnection idle, other;
+    auto send = [&](IPC::Connection& connection, size_t size) {
+        EXPECT_TRUE(sendLarge(connection, size));
+        ensureConnectionWorkQueueEmpty(connection);
+    };
+    send(*idle.connection, 1 * MB);
+    send(*b(), 50 * MB);
+    send(*other.connection, 70 * MB);
+    send(*b(), 10 * MB); // Its first message is still the one before.
+    EXPECT_TRUE(runUntil([&] { return bClient().gotDidClose(); }, waitTime / 4));
+    EXPECT_EQ(b()->unsentBytesForTesting(), 0u);
+    Ref reader = Thread::create("reader"_s, [&] { EXPECT_TRUE(other.readBytes(70 * MB)); });
+    EXPECT_TRUE(sleepUntil([&] { return !other.connection->unsentBytesForTesting(); }, waitTime / 4));
+    reader->waitForCompletion();
+    EXPECT_TRUE(other.connection->isValid());
+    EXPECT_TRUE(idle.connection->isValid());
+}
+
+// One that is closing still sends what it was given.
+TEST_F(RawEndTest, ClosingOneThatNobodyReads)
+{
+    static_assert(70 * MB < unsentLimitOfAll && (60 + 70) * MB > unsentLimitOfAll);
+    OtherConnection other;
+    EXPECT_TRUE(sendLarge(*b(), 60 * MB));
+    b()->invalidate();
+    ensureConnectionWorkQueueEmpty(*b());
+    EXPECT_GT(b()->unsentBytesForTesting(), 50 * MB);
+    EXPECT_TRUE(sendLarge(*other.connection, 70 * MB));
+    EXPECT_TRUE(sleepUntil([&] { return !b()->unsentBytesForTesting(); }, longestWait / 4));
+    EXPECT_TRUE(other.connection->isValid());
+}
+
+// What waits may be files, with all that is in them, and each is a descriptor of this process.
+struct FilesSent {
+    size_t size, least, most;
+};
+class RawEndFilesSentTest : public RawEndTest, public testing::WithParamInterface<FilesSent> { };
+TEST_P(RawEndFilesSentTest, FilesThatNobodyReads)
+{
+    auto files = GetParam();
+    while (b()->flushSentMessages(50_ms) == IPC::Error::NoError)
+        EXPECT_TRUE(sendLarge(*b(), 4 * KB));
+    size_t before = openDescriptors();
+    size_t count = 0;
+    while (count < files.most * 2 && trySendFile(*b(), 1, files.size))
+        ++count;
+    EXPECT_GE(count, files.least);
+    EXPECT_LE(count, files.most);
+    EXPECT_TRUE(runUntil([&] { return bClient().gotDidClose(); }, waitTime / 4));
+    EXPECT_TRUE(sleepUntil([&] { return openDescriptors() <= before; }, waitTime / 4));
+}
+INSTANTIATE_TEST_SUITE_P(Files, RawEndFilesSentTest, testing::Values(FilesSent { 64, 480, 512 }, FilesSent { 45 * MB, 3, 3 }));
+
+// The other side has no part in what waits for a connection to be opened.
+TEST_F(RawEndTest, NotOpenedYetDoesNotCount)
+{
+    static_assert(13 * 10 * MB > unsentLimitOfAll);
+    auto pair = IPC::Connection::createConnectionIdentifierPair();
+    UnixFileDescriptor end { pair->client.release(), UnixFileDescriptor::Adopt };
+    Ref connection = IPC::Connection::createServerConnection(WTF::move(pair->server));
+    for (int i = 0; i < 13; ++i)
+        EXPECT_TRUE(sendLarge(connection, 10 * MB));
+    EXPECT_TRUE(sendLarge(*b(), 2 * MB));
+    EXPECT_TRUE(connection->isValid());
+    EXPECT_TRUE(b()->isValid());
+    connection->invalidate();
+}
+
+// So does a receiver with a queue of its own.
+TEST_F(RawEndTest, ReceiverOnAQueueRefuses)
+{
+    Ref receiver = QueueReceiver::create(*b(), QueueReceiver::Files::No);
+    receiver->whileHandling = [](IPC::Connection& connection) {
+        connection.markCurrentlyDispatchedMessageAsInvalid("refused"_s);
+    };
+    putGood(1);
+    EXPECT_TRUE(runUntil([&] { return bClient().gotDidClose(); }, waitTime / 4));
+    EXPECT_EQ(bClient().takeInvalidMessages().size(), 1u);
+    EXPECT_TRUE(isClosedWithin(1_s));
+    receiver->finish();
+    b()->removeWorkQueueMessageReceiver(IPC::ReceiverName::IPCTester);
+}
+
+// And one of a message that its thread has waited for by name.
+TEST_F(RawEndTest, WaitedForAndRefused)
+{
+    bClient().setAsyncMessageHandler([&](IPC::Connection& connection, IPC::Decoder&) {
+        connection.markCurrentlyDispatchedMessageAsInvalid("refused"_s);
+        return true;
+    });
+    putGood(1);
+    EXPECT_EQ(b()->waitForAndDispatchImmediately<MockTestMessage1>(1, waitTime), IPC::Error::NoError);
+    EXPECT_TRUE(runUntil([&] { return bClient().gotDidClose(); }, waitTime / 4));
+    EXPECT_EQ(bClient().takeInvalidMessages().size(), 1u);
+    EXPECT_TRUE(isClosedWithin(1_s));
 }
 
 // The connections of a thread share what is received before a reply. One of them ends, and the last of
@@ -2411,23 +2717,33 @@ TEST_F(RawEndTest, SenderIsGoneBeforeItsFilesAreReceived)
 // them back.
 TEST_F(RawEndTest, OfferIsGoneBeforeAWaitingThreadTakesItsFiles)
 {
-    bool isTaken = true;
-    bClient().setAsyncMessageHandler([&](IPC::Connection&, IPC::Decoder& decoder) {
-        if (decoder.destinationID() != 1)
-            return false;
-        isTaken = !!decoder.takeLastAttachment();
-        return true;
-    });
+    bool isHandled = false;
+    bClient().setAsyncMessageHandler([&](IPC::Connection&, IPC::Decoder&) { return isHandled = true; });
     putFile(1);
     putGood(2);
     EXPECT_TRUE(waitForPending(*b(), 2));
     EXPECT_EQ(Hypha::dropOffer(raw.value(), lastOffer), 0);
-    EXPECT_EQ(b()->waitForAndDispatchImmediately<MockTestMessage1>(1, waitTime), IPC::Error::NoError);
-    EXPECT_FALSE(isTaken);
+    EXPECT_EQ(b()->waitForAndDispatchImmediately<MockTestMessage1>(1, waitTime), IPC::Error::InvalidConnection);
     EXPECT_FALSE(b()->isValid());
     EXPECT_TRUE(runUntil([&] { return bClient().gotDidClose(); }));
-    EXPECT_EQ(bClient().takeMessages().size(), 0u);
+    EXPECT_FALSE(isHandled);
     EXPECT_EQ(bClient().takeInvalidMessages().size(), 0u);
+}
+
+// Or for a reply. Who asked then hears that there is none.
+TEST_F(RawEndTest, WaitsForAReplyWhoseFileIsLost)
+{
+    bool isHandled = false, hasFile = false;
+    auto request = b()->sendWithAsyncReply(AsyncTestMessageForAFile { }, [&](MaybeFile&& file) {
+        isHandled = true;
+        hasFile = !!file;
+    }, 1);
+    EXPECT_EQ(readAsyncRequest(), request->toUInt64());
+    putFileReply(request->toUInt64(), AsyncTestMessage::asyncMessageReplyName(), Offer::IsGone);
+    EXPECT_EQ(b()->waitForAsyncReplyAndDispatchImmediately<AsyncTestMessageForAFile>(*request, waitTime), IPC::Error::InvalidConnection);
+    EXPECT_FALSE(isHandled);
+    EXPECT_TRUE(runUntil([&] { return isHandled; }));
+    EXPECT_FALSE(hasFile);
 }
 
 TEST_F(RawEndTest, ClaimThatNeverFindsRoom)

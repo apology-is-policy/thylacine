@@ -25,7 +25,7 @@ table of offers. How full a queue is, who wakes first and what is counted are th
 Linux's. Those are for the kernel's own tests.
 """
 from pathlib import Path
-import argparse, concurrent.futures as cf, io, os, re, resource, shutil, subprocess, sys, tarfile, time
+import argparse, concurrent.futures as cf, io, json, os, re, resource, shutil, subprocess, sys, tarfile, time
 HERE = Path(__file__).resolve().parent
 BED = HERE / 'webkit-ipc'
 sys.dont_write_bytecode = True
@@ -59,6 +59,10 @@ EDITS = [
     (TESTS + 'Tests/IPC/ConnectionTests.cpp', 1, r'(kDefaultWaitForTimeout = )1_s', r'\g<1>10_s'),
     # Their callback outlives the loop variable that it refers to.
     (TESTS + 'Tests/IPC/ConnectionTests.cpp', 1, r'\[&\] (\(uint64_t value\) \{\n\s+replies\.add\(i, value\))', r'[&, i] \1'),
+    # They count 60 reports. Here the connection ends after the first, as their FIXME there asks for, and
+    # what they have ready for that day is run.
+    (TESTS + 'Tests/IPC/ConnectionTests.cpp', 3, r'(i < 1)60(u; \+\+i\) \{\n\s+auto invalidMessage = serverClient)', r'\g<1>01\2'),
+    (TESTS + 'Tests/IPC/ConnectionTests.cpp', 1, r'if \(\(false\)\) (\{\n\s+while \(replies\.size\(\) < 60u\))', r'if ((true)) \1'),
     # The handler wakes the test before it has invalidated its connection, which the test's
     # end then does from the wrong thread: wait for the handler.
     (TESTS + 'Tests/IPC/EventTests.cpp', 2, r'    pair->event\.wait\(\);\n\}',
@@ -283,7 +287,7 @@ def faults():
 
 def misfit(d, fault):
     name, source, program, tests, old, new = fault
-    return not source.endswith('.cpp') or (d / source).read_text().count(old) != 1 or old == new
+    return (d / source).read_text().count(old) != 1 or old == new
 
 
 def plant(d, out, commands, fault):
@@ -292,19 +296,26 @@ def plant(d, out, commands, fault):
     if misfit(d, fault):
         return None, 'does not fit the source'
     work = out / 'faults'
-    changed, obj, binary = (work / (name + e) for e in ('.cpp', '.o', '.t'))
+    changed, overlay, obj, binary = (work / (name + e) for e in (Path(source).suffix, '.json', '.o', '.t'))
     changed.write_text((d / source).read_text().replace(old, new))
-    usual = object_of(source)
+    # In a header it is in a template that the tests use.
+    is_header = source.endswith('.h')
+    usual = object_of('webkit-ipc/tests/%s.cpp' % program if is_header else source)
     cc = next(c for c in commands if c.endswith(' -o ' + usual))
-    cc = re.sub(r'-MMD -MF \S+ ', '', cc).replace(' -c %s ' % (d / source), ' -iquote %s -c %s ' % ((d / source).parent, changed)).replace(' -o ' + usual, ' -o %s' % obj)
+    cc = re.sub(r'-MMD -MF \S+ ', '', cc).replace(' -o ' + usual, ' -o %s' % obj)
+    if is_header:
+        overlay.write_text(json.dumps({'version': 0, 'use-external-names': False, 'roots': [{'name': str(d / source), 'type': 'file', 'external-contents': str(changed)}]}))
+        cc = cc.replace(' -c ', ' -ivfsoverlay %s -c ' % overlay)
+    else:
+        cc = cc.replace(' -c %s ' % (d / source), ' -iquote %s -c %s ' % ((d / source).parent, changed))
     ld = next(c for c in commands if ' -o %s.t ' % program in c).replace(' -o %s.t ' % program, ' -o %s ' % binary)
     ld = ld.replace(' %s ' % usual, ' %s ' % obj) if ' %s ' % usual in ld else ld.replace(' libwtf.a', ' %s libwtf.a' % obj)
     for step, command in (('compile', cc), ('link', ld)):
         r = subprocess.run(command, shell=True, cwd=out, capture_output=True, text=True, errors='replace')
         if r.returncode:
             return None, 'does not %s: %s' % (step, r.stderr.strip()[:300])
-    changed.unlink()
-    obj.unlink()
+    for f in (changed, overlay, obj):
+        f.unlink(missing_ok=True)
     return binary, None
 
 

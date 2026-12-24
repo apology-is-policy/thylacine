@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Thu, 24 Dec 2026 23:41:01 +0100
+Date: Thu, 24 Dec 2026 23:54:32 +0100
 Subject: [PATCH] thylacine: B-4 WebKit's connections, semaphores and shared
  memory over hyphae
 
@@ -10,14 +10,21 @@ takes it. The files of a message wait at the receiving end at the cost of their
 sender. The side that made a connection, which trusts the other one less and has
 more connections, claims them when one of its threads receives the message, so
 what waits here costs the others nothing. The other side claims a part of them
-at once and leaves room for the files of a reply. Bodies that nobody has received yet are limited for each connection,
-which then reads no further, and for all of them together: past that they wait
-for each other, and one that began a message and stopped ends. Only where a
-thread waits for what may be behind all this does the largest end. A peer that
-never reads its answers is read no further either. A claim that finds no room is
-made again, and nothing overtakes its message, neither the end nor a reply. The
-dispatcher sleeps for it only while it waits for a reply itself, or for the
-files of a reply whose handler it was given.
+at once and leaves room for the files of a reply.
+
+Bodies that nobody has received yet are limited for each connection, which then
+reads no further, and for all of them together: past that they wait for each
+other, and one that began a message and stopped ends. Only where a thread waits
+for what may be behind all this does the largest end. A peer that never reads
+its answers is read no further either, and past a limit for all connections the
+one ends that has not read for the longest time. What a connection holds goes at
+once when it is ended for a limit or invalidated here, also what a work queue has
+yet to receive.
+
+A claim that finds no room is made again, and nothing overtakes its message,
+neither the end nor a reply whose handler runs on the same thread. The dispatcher
+sleeps for it only while it waits for a reply itself, or when a promise has come
+to it. The thread that reads never does.
 
 An invalidated connection sends what it was given before. One that has offered
 files closes in order, since its offers end with it, for ten seconds at most. A
@@ -33,8 +40,10 @@ Connection.cpp: a message with a flag that its name may not have was refused
 under a lock that the refusal takes too; a reply after a message whose handler
 invalidated the connection was a null dereference; what nobody will receive any
 more goes when a connection is invalidated, and the messages before a reply are
-found by their order, since the last of them may be gone; flushSentMessages() waits for the
-message that is being sent; a connection that did not open is not valid.
+found by their order, since the last of them may be gone; flushSentMessages()
+waits for the message that is being sent; a connection that did not open is not
+valid; a receiver on a work queue that refuses a message ends the connection, as
+one on the dispatcher does.
 
 Not built by the JSCOnly port. Tested on Linux over a stand-in for the calls,
 with WebKit's own tests of connections, events and streams.
@@ -52,11 +61,11 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  Source/WebKit/Platform/IPC/IPCSemaphore.h     |    7 +
  .../Platform/IPC/MessageReceiveQueues.h       |   14 +
  .../Platform/IPC/StreamClientConnection.cpp   |    4 +
- .../IPC/thylacine/ConnectionThylacine.cpp     | 1151 +++++++++++++++++
- .../Platform/IPC/thylacine/CountedBytes.h     |   72 ++
+ .../IPC/thylacine/ConnectionThylacine.cpp     | 1154 +++++++++++++++++
+ .../Platform/IPC/thylacine/CountedBytes.h     |   72 +
  .../IPC/thylacine/IPCSemaphoreThylacine.cpp   |  136 ++
  .../Platform/IPC/unix/IPCUtilitiesUnix.cpp    |    2 +-
- 15 files changed, 2032 insertions(+), 27 deletions(-)
+ 15 files changed, 2035 insertions(+), 27 deletions(-)
  create mode 100644 Source/WebKit/Platform/IPC/thylacine/ConnectionThylacine.cpp
  create mode 100644 Source/WebKit/Platform/IPC/thylacine/CountedBytes.h
  create mode 100644 Source/WebKit/Platform/IPC/thylacine/IPCSemaphoreThylacine.cpp
@@ -1370,10 +1379,10 @@ index 976d385820..69063e6214 100644
  StreamClientConnection::~StreamClientConnection()
 diff --git a/Source/WebKit/Platform/IPC/thylacine/ConnectionThylacine.cpp b/Source/WebKit/Platform/IPC/thylacine/ConnectionThylacine.cpp
 new file mode 100644
-index 0000000000..4871768ae1
+index 0000000000..d18965a2df
 --- /dev/null
 +++ b/Source/WebKit/Platform/IPC/thylacine/ConnectionThylacine.cpp
-@@ -0,0 +1,1151 @@
+@@ -0,0 +1,1154 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -1495,13 +1504,14 @@ index 0000000000..4871768ae1
 +
 +// What waits to be sent is not only answers, and one message may ask for any number of them. So past this, in
 +// all connections that this process has made, the one whose first message has waited for the longest time ends:
-+// a peer that does nothing wrong reads always.
++// a peer that does nothing wrong reads always. One that was stopped for a while may be slower still, and is
++// left alone when it holds less than the other limit while another holds more.
 +static constexpr size_t unsentLimitOfAll = 256 * MB;
 +
 +// What a file counts there beside its size. A process may hold only so many.
 +static constexpr size_t bytesOfFile = 256 * KB;
 +
-+// What the other side claims before anybody receives the message, a quarter of what a process may hold.
++// What the other side claims before anybody receives the message, of the room that this process has for all.
 +static constexpr size_t filesAheadLimit = 256;
 +static constexpr size_t bytesAheadLimit = 32 * MB;
 +
@@ -2360,15 +2370,17 @@ index 0000000000..4871768ae1
 +{
 +    size_t bytesOfAll = 0;
 +    RefPtr<Connection> slowest;
-+    MonotonicTime since;
++    std::pair<bool, MonotonicTime> slowestRank;
 +    for (auto& connection : allConnections()) {
 +        // The other side has no part in what waits for a connection to be opened.
-+        if (!connection->m_isServer || !connection->m_isOpen || connection->m_isCutOff || !*connection->m_unsent)
++        size_t bytes = *connection->m_unsent;
++        if (!connection->m_isServer || !connection->m_isOpen || connection->m_isCutOff || !bytes)
 +            continue;
-+        bytesOfAll += *connection->m_unsent;
-+        if (auto itsSince = connection->m_unsentSince.load(); !slowest || itsSince < since) {
++        bytesOfAll += bytes;
++        std::pair rank { bytes < unsentLimit, connection->m_unsentSince.load() };
++        if (!slowest || rank < slowestRank) {
 +            slowest = connection.ptr();
-+            since = itsSince;
++            slowestRank = rank;
 +        }
 +    }
 +    if (bytesOfAll <= unsentLimitOfAll)
