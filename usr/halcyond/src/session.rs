@@ -22,16 +22,17 @@ use alloc::string::String;
 use beacon::verbs::{parse as parse_verbs, Rule};
 use halcyond::chrome::{abbrev_home, parse_leaves_all, parse_rect, program_name};
 use halcyond::downq::DownQueue;
-use halcyond::input::{map_key, Act};
+use halcyond::input::{map_key, paste_key, Act};
 use halcyond::layout::{sheet_for, Sheet};
 #[cfg(feature = "test-mode")]
 use halcyond::inspect::Motion;
+use halcyond::inspect::Note;
 use halcyond::menu::{build_menu, Action, Menu};
 use halcyond::mouse::Release;
 use halcyond::paneroute::Quiet;
 use halcyond::raster::GlyphSource;
 use halcyond::session_init;
-use halcyond::tile::Tile;
+use halcyond::tile::{Clip, Tile};
 use halcyond::tiles::{plan_tiles, tile_command};
 use kaua_term::wire::{encode_input, parse_record, FrameDecoder, Input};
 use kaua_term::{Record, ScreenMode};
@@ -589,6 +590,7 @@ impl SessionTile {
         rules: &[Rule],
         sheet: &Sheet,
         gs: &mut GlyphSource,
+        places: &mut Option<PanePlaceServer>,
     ) -> Option<MenuReq> {
         self.dirty = true;
         if self.tile.insp.is_none() {
@@ -602,12 +604,30 @@ impl SessionTile {
             .tile
             .inspect_key((e.code, e.rune, e.mods, e.value), half, sheet, gs);
         match act {
-            // A tile's register has no way to the prompt: `y` lets go of the
-            // selection, `p` returns there.
-            Act::Insert | Act::Paste => self.leave_normal(),
-            Act::Yank => {
-                if let Some(i) = self.tile.insp.as_mut() {
-                    i.deselect();
+            Act::Insert => self.leave_normal(),
+            Act::Yank | Act::Paste | Act::ClipCopy | Act::ClipPaste => {
+                let clipboard = places.as_ref().is_some_and(|p| p.has_clipboard());
+                match self.tile.clip(act, clipboard, self.exit.is_none()) {
+                    Some(Clip::Copy(text)) => {
+                        #[cfg(feature = "test-mode")]
+                        say!("halcyond: session tile leaf={} copy of {} bytes", self.leaf, text.len());
+                        if !places.as_mut().is_some_and(|p| p.copy(text)) {
+                            if let Some(i) = self.tile.insp.as_mut() {
+                                i.say(Note::NotCopied);
+                            }
+                        }
+                    }
+                    Some(Clip::Paste) => {
+                        self.leave_normal();
+                        let mut rec = Vec::new();
+                        encode_input(&Input::Key(paste_key()), &mut rec);
+                        let taken = self.queue_key(&rec);
+                        #[cfg(feature = "test-mode")]
+                        say!("halcyond: session tile leaf={} paste key {}", self.leaf, if taken { "sent" } else { "dropped" });
+                        #[cfg(not(feature = "test-mode"))]
+                        let _ = taken;
+                    }
+                    None => {}
                 }
             }
             Act::Open => match self.tile.obj_at_caret(sheet, gs) {
@@ -2356,11 +2376,12 @@ pub fn run(home: Option<String>) -> i64 {
                                 // inspection of the transcript, which keeps every
                                 // key (the Helix-modal boundary, HALCYON.md 4); a
                                 // full-screen app (the alt screen) owns Esc, until
-                                // the normal screen's repaint is on the grid. A
+                                // the normal screen's repaint is on the grid, and
+                                // Ctrl+Shift+Esc begins one over either. A
                                 // dead tile's text can still be read; every other
                                 // key drops there (its ut is gone).
-                                if t.tile.modal_key(e.rune, e.value) {
-                                    if let Some(req) = t.normal_input(&e, &rules, &sheet, &mut gs) {
+                                if t.tile.modal_key(e.code, e.rune, e.mods, e.value) {
+                                    if let Some(req) = t.normal_input(&e, &rules, &sheet, &mut gs, &mut places) {
                                         menu_req = Some((leaf, req));
                                     }
                                 } else if t.exit.is_some() {
@@ -2938,6 +2959,15 @@ pub fn run(home: Option<String>) -> i64 {
                                 ),
                             }
                         }
+                        railset::RailAction::Inspect(id) => match tiles.get_mut(&id) {
+                            Some(t) if t.tile.insp.is_none() => {
+                                t.tile.inspect();
+                                t.say_normal();
+                                t.dirty = true;
+                            }
+                            Some(_) => {}
+                            None => say!("halcyond: inspect chord for pane {} -- no tile here, dropped", id),
+                        },
                         railset::RailAction::Workspaces { x, y } => {
                             let wm = workspace_menu(&ws_list, ws_pos);
                             if menus.open(wm, x, y, (x, y, 0, 0), &sheet, &mut gs) {
@@ -3190,6 +3220,12 @@ pub fn run(home: Option<String>) -> i64 {
                 say!("halcyond: media readiness failed: {:?}; ending session", error);
                 logout = Some(1);
                 break;
+            }
+            if let Some(done) = p.take_copied() {
+                #[cfg(feature = "test-mode")]
+                say!("halcyond: session clipboard {:?}", done);
+                let (words, refusal) = Note::of_copy(done).words();
+                status.notify(words, refusal);
             }
             for img in p.take_completed() {
                 if let Some(t) = tiles.get_mut(&img.leaf) {

@@ -105,8 +105,17 @@ fn alt_reads_back(rune: u32) -> bool {
     (0x20..=0x7e).contains(&rune) && rune != 0x5b && rune != 0x4f
 }
 
-/// The tapestry event's Alt bit (keymap.rs MOD_ALT).
+/// The tapestry event's modifier bits (keymap.rs).
+const MOD_SHIFT: u16 = 1 << 0;
+const MOD_CTRL: u16 = 1 << 1;
 pub(crate) const MOD_ALT: u16 = 1 << 2;
+
+/// Whether a key asks to read whatever has the screen, a full-screen program's
+/// too: Ctrl+Shift+Escape. No binding of the compositor's can be this one:
+/// they all have Super, and no key pressed with that reaches a tile.
+pub fn inspects(code: u16, mods: u16) -> bool {
+    code == 1 && mods & (MOD_SHIFT | MOD_CTRL | MOD_ALT) == MOD_SHIFT | MOD_CTRL
+}
 
 /// Map a tapestryd `TEV_KEY` (`code` = evdev keycode, `rune` = the composed
 /// terminal rune, `value` 0=release/1=press/2=repeat) to a kaua `KeyEvent` for
@@ -150,6 +159,12 @@ pub fn map_key(code: u16, rune: u32, mods: u16, value: u32) -> Option<KeyEvent> 
     Some(KeyEvent::new(kc))
 }
 
+/// The key by which ut fetches the session clipboard into its line (vote 52):
+/// it carries none of the text.
+pub fn paste_key() -> KeyEvent {
+    KeyEvent::with(KeyCode::Char('p'), Mods::ALT)
+}
+
 /// What a key asks of an inspected transcript (NOR and VIS,
 /// docs/HALCYON-INTERACTION.md section 5).
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
@@ -170,8 +185,12 @@ pub enum Act {
     Ask,
     /// To the match so many further on, back when negative.
     Find(i32),
+    /// Copy to the register of this text, and paste that.
     Yank,
     Paste,
+    /// Copy to the session clipboard, and paste that at the prompt.
+    ClipCopy,
+    ClipPaste,
     /// Back to the live prompt.
     Insert,
     /// The menu of the object at the caret.
@@ -221,6 +240,8 @@ impl Keys {
                 ('g', 'g') => Act::Move(Motion::Top, 1),
                 (']', 'o') => Act::Move(Motion::NextObject, n),
                 ('[', 'o') => Act::Move(Motion::PrevObject, n),
+                (' ', 'y') => Act::ClipCopy,
+                (' ', 'p') => Act::ClipPaste,
                 _ => Act::Nothing,
             };
         }
@@ -228,7 +249,7 @@ impl Keys {
             self.count = (self.count * 10 + d).min(COUNT_MAX);
             return Act::Nothing;
         }
-        if matches!(c, ']' | '[') || (c == 'g' && self.count == 0) {
+        if matches!(c, ']' | '[' | ' ') || (c == 'g' && self.count == 0) {
             self.prefix = Some(c);
             return Act::Nothing;
         }
@@ -420,6 +441,9 @@ mod tests {
             ("v", Act::Select),
             ("y", Act::Yank),
             ("p", Act::Paste),
+            (" y", Act::ClipCopy),
+            (" p", Act::ClipPaste),
+            ("3 y", Act::ClipCopy),
             ("i", Act::Insert),
             ("\r", Act::Open),
             ("\n", Act::Open),
@@ -440,6 +464,33 @@ mod tests {
             assert_eq!(last(&String::from(c)), Act::Nothing, "{c:?}");
         }
         assert_eq!(Keys::default().feed(999, 0, 0, 1), Act::Nothing);
+    }
+
+    #[test]
+    fn a_space_waits_for_its_key_and_takes_no_other() {
+        for c in [' ', 'j', 'v', 'i', '\x1b', '\r', 'Y'] {
+            let keys: String = [' ', c, 'j'].iter().collect();
+            assert_eq!(typed(&keys), [Act::Nothing, Act::Nothing, Act::Lines(1)], "{c:?}");
+        }
+        // Held, the second key acts once.
+        let mut k = Keys::default();
+        k.feed(57, ' ' as u32, 0, 1);
+        assert_eq!(k.feed(57, ' ' as u32, 0, 2), Act::Nothing);
+        assert_eq!(k.feed(25, 'p' as u32, 0, 1), Act::ClipPaste);
+        assert_eq!(k.feed(25, 'p' as u32, 0, 2), Act::Nothing);
+    }
+
+    #[test]
+    fn the_paste_key_is_the_one_a_hand_would_press() {
+        assert_eq!(Some(paste_key()), map_key(25, 'p' as u32, MOD_ALT, 1));
+    }
+
+    #[test]
+    fn one_key_inspects_whatever_has_the_screen() {
+        for mods in 0..16 {
+            assert_eq!(inspects(1, mods), mods & 7 == 3, "{mods:#x}");
+            assert!(!inspects(2, mods));
+        }
     }
 
     #[test]

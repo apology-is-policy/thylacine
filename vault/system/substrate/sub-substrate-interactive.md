@@ -23,6 +23,7 @@ code:
   - tools/interactive/ls-nora-stopped-copy.exp
   - tools/interactive/ls-ut-paste.exp
   - tools/interactive/ls-halcyon-paste-flow.exp
+  - tools/interactive/ls-halcyon-transcript.exp
   - tools/interactive/ls-halcyon-session-media.exp
   - tools/interactive/ls-halcyon-session-dosbox.exp
   - tools/interactive/ls-halcyon-session-route.exp
@@ -61,7 +62,7 @@ locks: []
 abis: []
 design: ["docs/LIFE-SUPPORT.md"]
 created: 2026-08-01
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -110,6 +111,11 @@ no posting. It types into a real Nora and a real ut in the session's tiles, and 
 probe's `--paste-flow` verbs read the result over a blocking connection and from the
 files. Nora's alt-screen line, its `nora: clipboard` lines and its exit line are the
 syncs: the mode chip does not follow an application yet.
+
+`ls-halcyon-transcript` boots the same bake. It reads, selects, searches and copies
+`seq`'s output with the keyboard and the mouse, so the row a selection names says what
+the copied text must be, and the probe's `same` verb compares that with the clipboard
+over a connection of its own. It has not yet run.
 
 A bounded wait with a braced block goes through `lc_within`. `expect -timeout N {arms}`
 reads the block as one pattern and arms nothing, so it waits out its time and returns,

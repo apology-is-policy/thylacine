@@ -10,6 +10,7 @@
 //! Commit: an earlier admitted decision may finish, but a later one cannot use
 //! focus that returned in the meantime. Controller loss/SAK cancels immediately.
 use crate::clipboard::{Clipboard, CommitTicket, Owner, ReadTicket, Snapshot};
+use alloc::vec::Vec;
 use libhalcyon::{
     interaction_control::{Op, Reply, Request},
     interaction_wire::{Failure, MAX_TEXT},
@@ -180,6 +181,13 @@ impl Broker {
         let r = self.check(a, t)?;
         let ticket = self.store.prepare_commit(a.owner, id, expected, now)?;
         Ok(self.enqueue(a, t, r, Action::Commit(ticket), now))
+    }
+    /// The session's own copy (`Interaction::put`), while the seat is normal.
+    pub fn put(&mut self, data: Vec<u8>) -> Result<u64, Failure> {
+        if self.seat.is_none() {
+            return Err(Failure::Denied);
+        }
+        self.store.put(data)
     }
     fn reject(&mut self, p: Pending, error: Failure) -> Completed {
         match p.action {

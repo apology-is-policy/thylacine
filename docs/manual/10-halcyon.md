@@ -229,10 +229,15 @@ to the tile's top or bottom edge and hold it there to go on through the history.
 A double click selects a word and a triple click a line; hold the button on the
 last click and drag to select by words or lines. In Normal mode a single click
 moves the block and ends a selection. While you type, a single click on text
-changes nothing. A full-screen program's screen cannot be selected from.
+changes nothing.
 
-A selection cannot be copied in a
-session tile yet: `y` only ends it, and `p` returns to typing without pasting.
+Space and then `y` copies the selection to the session clipboard, or the line the
+block is on when nothing is selected, and the status bar shows `COPIED`. Space and
+then `p` returns to typing and pastes the clipboard into the line, as Alt-P does at
+the prompt. While a command runs there is no prompt, and the status bar says so.
+A copy takes at most 1 MiB. In a session without a clipboard the status bar shows
+`NO CLIPBOARD IN THIS SESSION`.
+
 The text cannot be edited, and a key that edits in Nora shows `READ ONLY` in the
 status bar.
 
@@ -241,7 +246,9 @@ that arrives in the meantime pushes out the line you are on, the block moves to
 the oldest line left and the status bar shows `HISTORY EXPIRED`.
 
 Escape enters Normal mode only while the tile shows its ordinary screen; a
-full-screen program receives Escape itself. If a program takes over the screen
+full-screen program receives Escape itself. Press Ctrl-Shift-Escape to read,
+search and copy what a full-screen program shows: the program goes on running, and
+Escape returns to it. If a program takes over the screen
 while you are in Normal mode, you see it when you return. The text of a tile
 whose program has ended can be read in the same way. The mouse wheel does not
 scroll a tile's history.
@@ -259,7 +266,7 @@ colour roles as Nora and includes a text label, so colour is not the only cue.
 
 Application mode reporting is not connected yet. Nora continues to show its
 own mode inside its tile; the system chip cannot currently display Nora's
-Insert, Normal, Visual or Command state. The chip adds no clipboard actions.
+Insert, Normal, Visual or Command state.
 
 ### Paste into a shell
 
@@ -387,6 +394,7 @@ To arrange tiles at every login, put the commands in `~/lib/halcyon.rc`.
 | Key | Action |
 |---|---|
 | Escape (while typing) | Enter Normal mode |
+| Ctrl-Shift-Escape | Enter Normal mode over a full-screen program too |
 | `h` or Left, `l` or Right | Move back or forward a character |
 | `k` or Up, `j` or Down | Move up or down a line as displayed |
 | `w`, `b` | Move to the next or the previous word |
@@ -398,7 +406,9 @@ To arrange tiles at every login, put the commands in `~/lib/halcyon.rc`.
 | A number and `G` | Move to that line, counting from the oldest |
 | A number and a movement | Repeat the movement |
 | `v` | Start or end a selection |
-| Escape (in Normal mode) | End the selection |
+| Escape (in Normal mode) | End the selection; over a full-screen program, then return to it |
+| Space, `y` | Copy the selection, or the line, to the session clipboard |
+| Space, `p` | Return to the prompt and paste the session clipboard |
 | `/`, text, Enter | Search for the text |
 | `n`, `N` | Go to the next or the previous match |
 | `]o`, `[o` | Go to the next or the previous object |

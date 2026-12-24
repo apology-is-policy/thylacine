@@ -27,8 +27,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::grid::Grid;
-use crate::input::Act;
-use crate::inspect::{follow, Inspection, Part, OPEN_KEY, TAIL_KEY};
+use crate::input::{inspects, Act};
+use crate::inspect::{follow, Inspection, Note, Part, OPEN_KEY, TAIL_KEY};
 use crate::layout::{
     block_gap_between, caret_in_block, layout_block_media, render_block, LaidBlock, LaidLine,
     Sheet,
@@ -42,6 +42,7 @@ use crate::transcript::{
 };
 use cartoon::{Cartoon, Op};
 use kaua_term::{Control, Record, ScreenMode};
+use libhalcyon::interaction_wire::MAX_TEXT;
 use vt::{Palette, ATTR_ITALIC, ATTR_REVERSE, ATTR_UNDERLINE};
 
 /// PL-4b-ii: a render's cached proportional live tail -- the laid live block,
@@ -50,6 +51,15 @@ use vt::{Palette, ATTR_ITALIC, ATTR_REVERSE, ATTR_UNDERLINE};
 /// pre's lines share one item and differ by row), and the tail's screen-y --
 /// that a click inverts through (`Tile::live_laid`).
 type LiveLaid = (LaidBlock, Vec<(usize, usize, usize)>, i32);
+
+/// What a key that copies or pastes leaves to the session.
+#[derive(PartialEq, Eq, Debug)]
+pub enum Clip {
+    /// This text to its clipboard.
+    Copy(Vec<u8>),
+    /// Back to the prompt, with ut's paste key.
+    Paste,
+}
 
 pub struct Tile {
     pub grid: Grid,
@@ -373,7 +383,8 @@ impl Tile {
     /// The view as it is, with a caret in it where the program's is
     /// (docs/HALCYON-INTERACTION-TRANSCRIPT.md).
     fn freeze(&self) -> Inspection {
-        let (tail, prov) = self.live_tail();
+        let app = !self.holds_normal_frame();
+        let (tail, prov) = if app { self.app_tail() } else { self.live_tail() };
         let (row, col, _) = self.grid.cursor();
         let at = match prov.get(row) {
             Some(&(item, usize::MAX, start)) => (item, 0, start + col),
@@ -384,6 +395,7 @@ impl Tile {
         i.query = self.query.clone();
         i.pinned = self.pinned;
         i.ended = matches!(self.fate, crate::chrome::Fate::Ended(_));
+        i.app = app;
         i
     }
 
@@ -479,6 +491,31 @@ impl Tile {
         act
     }
 
+    /// The keys that copy and paste, with Space before them or without: what
+    /// the session is to do for one, or the bar says why there is nothing.
+    /// `clipboard`: the session has one.
+    /// `alive`: its program runs.
+    pub fn clip(&mut self, act: Act, clipboard: bool, alive: bool) -> Option<Clip> {
+        let at_prompt = alive && self.normal_screen_shown() && !self.scrollback.running();
+        let i = self.insp.as_mut()?;
+        let why = match act {
+            _ if !clipboard => Note::NoClipboard,
+            Act::Yank => Note::SpaceY,
+            Act::Paste => Note::SpaceP,
+            Act::ClipCopy => match i.copy(&self.scrollback, MAX_TEXT) {
+                Ok(text) => {
+                    i.deselect();
+                    return Some(Clip::Copy(text.into_bytes()));
+                }
+                Err(why) => why,
+            },
+            _ if at_prompt => return Some(Clip::Paste),
+            _ => Note::NoPrompt,
+        };
+        i.say(why);
+        None
+    }
+
     /// Go on with the inspection's search for a slice; whether it ended.
     pub fn search(&mut self) -> bool {
         self.insp.as_mut().is_some_and(|i| i.search(&self.scrollback))
@@ -497,6 +534,14 @@ impl Tile {
             &self.spans,
             self.grid.top_continues(),
         )
+    }
+
+    /// The same of a full-screen program's screen: a line for each of its
+    /// rows, whatever it meant by them.
+    fn app_tail(&self) -> (Block, Vec<(usize, usize, usize)>) {
+        let (cols, rows) = (self.grid.dims().0, self.grid.content_rows());
+        self.scrollback
+            .live_block(self.grid.cells(), cols, rows, &alloc::vec![false; rows], &SpanMap::new(), false)
     }
 
     /// Text and raster retention split one per-pane allowance; a quota change
@@ -666,12 +711,12 @@ impl Tile {
     }
 
     /// Whether a key goes to the transcript, not the program: any press or
-    /// repeat while it is inspected, and before that only Esc's press on the
-    /// normal screen, which begins it.
-    pub fn modal_key(&self, rune: u32, value: u32) -> bool {
+    /// repeat while it is inspected, and before that only the press that
+    /// begins it: Esc's on the normal screen, `inspects`' on any.
+    pub fn modal_key(&self, code: u16, rune: u32, mods: u16, value: u32) -> bool {
         match self.insp {
             Some(_) => value >= 1,
-            None => self.normal_screen_shown() && rune == 0x1b && value == 1,
+            None => value == 1 && (inspects(code, mods) || (self.normal_screen_shown() && rune == 0x1b)),
         }
     }
 
@@ -1975,7 +2020,7 @@ mod tests {
     fn press(t: &mut Tile, keys: &str, sheet: &Sheet, gs: &mut GlyphSource) -> Act {
         let mut act = Act::Nothing;
         for c in keys.chars() {
-            assert!(t.modal_key(c as u32, 1), "{c:?} is the transcript's");
+            assert!(t.modal_key(0, c as u32, 0, 1), "{c:?} is the transcript's");
             if t.insp.is_none() {
                 t.inspect();
             } else {
@@ -2319,7 +2364,7 @@ mod tests {
         t.leave_inspection();
         let ended = height(&mut t);
         assert!(ended > live, "premise: the line has a height");
-        assert!(t.modal_key(0x1b, 1));
+        assert!(t.modal_key(0, 0x1b, 0, 1));
         t.inspect();
         assert_eq!(height(&mut t), ended, "and it is part of what is frozen after that");
     }
@@ -4042,7 +4087,7 @@ mod tests {
         t.inspect();
         t.forget_history();
         assert!(t.insp.is_none());
-        assert!(!t.modal_key('j' as u32, 1), "the keys are the program's again");
+        assert!(!t.modal_key(0, 'j' as u32, 0, 1), "the keys are the program's again");
     }
 
     #[test]
@@ -4289,6 +4334,10 @@ mod tests {
 
         fn caret(&self) -> (usize, usize) {
             self.t.insp.as_ref().unwrap().caret()
+        }
+
+        fn note(&mut self) -> Option<Note> {
+            self.t.insp.as_mut().unwrap().take_note()
         }
     }
 
@@ -4669,6 +4718,137 @@ mod tests {
     }
 
     #[test]
+    fn what_a_key_that_copies_or_pastes_may_do() {
+        const ACTS: [Act; 4] = [Act::Yank, Act::Paste, Act::ClipCopy, Act::ClipPaste];
+        let sheet = &inst_sheet();
+        let mut ran = Vec::new();
+        beacon::wire::open(&mut ran, beacon::wire::Op::Zone, &[("k", "output")]);
+        beacon::wire::point(&mut ran, beacon::wire::Op::Mark, &[("k", "cmd"), ("text", "cat")]);
+        for (what, bytes, alive, prompt) in [
+            ("a prompt", &b"abc def"[..], true, true),
+            ("a shell that ended", b"abc def", false, false),
+            ("a command", &ran, true, false),
+            ("a program's screen", b"\x1b[?1049h", true, false),
+        ] {
+            let mut d = Desk::new(sheet, 20, 4, (400, 300), b"abc def");
+            d.keys("\x1b");
+            d.drag('b', 'e');
+            d.print(bytes);
+            assert_eq!(d.t.scrollback.running(), what == "a command", "premise");
+            for act in ACTS {
+                assert_eq!(d.t.clip(act, false, alive), None, "{what}, {act:?}");
+                assert_eq!(d.note(), Some(Note::NoClipboard), "{what}, {act:?}");
+            }
+            for (act, note) in [(Act::Yank, Note::SpaceY), (Act::Paste, Note::SpaceP)] {
+                assert_eq!((d.t.clip(act, true, alive), d.note()), (None, Some(note)), "{what}");
+                assert_eq!(d.picked().unwrap(), "bc de", "it says so and changes nothing");
+            }
+            // Space y takes what is selected whatever became of the program.
+            assert_eq!(d.t.clip(Act::ClipCopy, true, alive), Some(Clip::Copy(b"bc de".to_vec())), "{what}");
+            assert_eq!((d.note(), d.picked()), (None, None), "and the selection has served");
+            assert_eq!(d.t.clip(Act::ClipCopy, true, alive), Some(Clip::Copy(b"abc def".to_vec())), "the caret's row");
+            let paste = d.t.clip(Act::ClipPaste, true, alive);
+            assert_eq!(paste, prompt.then_some(Clip::Paste), "{what}");
+            assert_eq!(d.note(), (!prompt).then_some(Note::NoPrompt), "{what}");
+            assert!(d.t.insp.is_some(), "leaving is the session's to do");
+            d.t.leave_inspection();
+            assert!(ACTS.iter().all(|&a| d.t.clip(a, true, alive).is_none()), "nothing is inspected");
+        }
+    }
+
+    #[test]
+    fn a_copy_that_cannot_be_had_says_why_and_keeps_the_selection() {
+        let sheet = &inst_sheet();
+        let mut d = Desk::new(sheet, 20, 4, (400, 300), b"abc\r\n\r\nxyz");
+        d.keys("\x1bk");
+        assert_eq!((d.t.clip(Act::ClipCopy, true, true), d.note()), (None, Some(Note::NoText)), "an empty row");
+        // More than a clipboard holds: a history past 1 MiB.
+        let line = [&[b'm'; 1022][..], b"\r\n"].concat();
+        let mut d = Desk::new(sheet, 1022, 4, (400, 300), b"");
+        for _ in 0..1030 {
+            seam_step(&mut d.t, &mut d.p, &mut d.v, &line);
+        }
+        d.keys("\x1bggvG");
+        assert!(d.t.insp.as_ref().unwrap().selection().is_some(), "premise");
+        assert_eq!((d.t.clip(Act::ClipCopy, true, true), d.note()), (None, Some(Note::TooMuch)));
+        assert!(d.t.insp.as_ref().unwrap().selection().is_some());
+    }
+
+    #[test]
+    fn a_programs_screen_is_read_when_asked_for_and_given_back() {
+        const ESC: (u16, u32) = (1, 0x1b);
+        const CTRL_SHIFT: u16 = 3;
+        for sheet in sheets().iter() {
+            // Its third row goes on into the fourth, which for a program with
+            // its own screen are two rows all the same.
+            let app = b"$ app\r\n\x1b[?1049h\x1b[Hmenu\r\n\r\nabcdefghijXYZ";
+            let mut d = Desk::new(sheet, 10, 6, (400, 300), app);
+            let shown = d.draw();
+            assert!(!d.t.modal_key(ESC.0, ESC.1, 0, 1), "Esc is the program's");
+            assert!(!d.t.modal_key(ESC.0, ESC.1, CTRL_SHIFT, 2) && !d.t.modal_key(ESC.0, ESC.1, CTRL_SHIFT, 0));
+            assert!(d.t.modal_key(ESC.0, ESC.1, CTRL_SHIFT, 1));
+            d.t.inspect();
+            d.draw();
+            let i = d.t.insp.as_ref().unwrap();
+            let (sb, n) = (&d.t.scrollback, i.row_count());
+            assert_eq!(i.text(sb, (n - 4, 0), (n - 1, 99)), "menu\n\nabcdefghij\nXYZ");
+            assert_eq!(i.caret(), (n - 1, 3), "where the program's cursor is");
+            // The program paints on; what is read stays.
+            d.print(b"\x1b[2J\x1b[Hgone");
+            d.keys("k0v$");
+            assert_eq!(d.picked().unwrap(), "abcdefghij");
+            assert_eq!(d.t.clip(Act::ClipCopy, true, true), Some(Clip::Copy(b"abcdefghij".to_vec())));
+            // Escape lets go of a selection, and then of the screen.
+            d.keys("v");
+            assert_eq!(press(&mut d.t, "\x1b", sheet, &mut d.gs), Act::Escape);
+            assert_eq!(press(&mut d.t, "3\x1b", sheet, &mut d.gs), Act::Nothing, "of a count too");
+            assert_eq!(press(&mut d.t, "\x1b", sheet, &mut d.gs), Act::Insert);
+            d.t.leave_inspection();
+            d.print(b"\x1b[2J\x1b[Hmenu\r\n\r\nabcdefghijXYZ");
+            d.up = 0;
+            assert_eq!(d.draw(), shown, "the program's screen is as it was");
+        }
+    }
+
+    #[test]
+    fn a_programs_screen_has_nothing_of_the_transcripts_in_it() {
+        let sheet = &inst_sheet();
+        // The shell's line runs off the top, unfinished, inside an object.
+        let mut bytes = Vec::new();
+        beacon::wire::open(&mut bytes, beacon::wire::Op::Zone, &[("k", "output")]);
+        beacon::wire::open(&mut bytes, beacon::wire::Op::Obj, &[("type", "path"), ("ref", "/x")]);
+        bytes.extend_from_slice(&[b'w'; 47]);
+        let mut d = Desk::new(sheet, 10, 4, (400, 300), &bytes);
+        let mut app = Vec::new();
+        d.p.feed(&mut d.v, b"\x1b[?1049h\x1b[2J\x1b[Hmenu", &mut app);
+        let at = app.iter().position(|r| matches!(r, Record::Mode(ScreenMode::AltScreen))).expect("premise");
+        let paint = app.split_off(at + 1);
+        seam_send(&mut d.t, app);
+        // Until the program has painted, what is shown is the shell's.
+        d.t.inspect();
+        let i = d.t.insp.as_ref().unwrap();
+        assert!(!i.app && i.object(&d.t.scrollback).is_some(), "the shell's last frame");
+        d.t.leave_inspection();
+        seam_send(&mut d.t, paint);
+        d.draw();
+        d.t.inspect();
+        let i = d.t.insp.as_ref().unwrap();
+        assert!(i.app);
+        assert_eq!(i.yank(&d.t.scrollback), "menu");
+        assert_eq!(i.object(&d.t.scrollback), None);
+    }
+
+    #[test]
+    fn escape_ends_no_inspection_of_the_transcript() {
+        let sheet = &inst_sheet();
+        let mut d = Desk::new(sheet, 20, 4, (400, 300), b"abc");
+        assert!(d.t.modal_key(1, 0x1b, 3, 1), "the same key begins one here");
+        d.keys("\x1b");
+        d.print(b"\x1b[?1049h\x1b[Hxyz");
+        assert_eq!(press(&mut d.t, "\x1b", sheet, &mut d.gs), Act::Escape, "whatever has the screen since");
+    }
+
+    #[test]
     fn a_drag_selects_nothing_in_an_apps_screen() {
         let sheet = &inst_sheet();
         let mut d = Desk::new(sheet, 20, 6, (400, 300), b"before\r\n\x1b[?1049h\x1b[Habc def\r\nghi");
@@ -4958,10 +5138,10 @@ mod tests {
         // the grid shows the app's last frame, and Esc is still the app's.
         let (mut t, mut p, mut v) = seam_tile(8, 4, b"a\r\n$");
         assert!(t.normal_screen_shown(), "premise: the normal screen shows");
-        assert!(t.modal_key(0x1b, 1), "premise: Esc enters Normal mode");
+        assert!(t.modal_key(0, 0x1b, 0, 1), "premise: Esc enters Normal mode");
         seam_step(&mut t, &mut p, &mut v, b"\x1b[?1049h");
         assert!(!t.normal_screen_shown(), "premise: the app's screen is up");
-        assert!(!t.modal_key(0x1b, 1), "the app's screen: Esc is the app's");
+        assert!(!t.modal_key(0, 0x1b, 0, 1), "the app's screen: Esc is the app's");
         let mut out = Vec::new();
         p.feed(&mut v, b"\x1b[?1049l", &mut out);
         let at = out
@@ -4972,10 +5152,10 @@ mod tests {
         seam_send(&mut t, out);
         assert_eq!(t.mode, ScreenMode::Normal, "premise: the tile's mode is normal");
         assert!(!t.normal_screen_shown(), "the grid still shows the app's frame");
-        assert!(!t.modal_key(0x1b, 1), "Esc is still the app's");
+        assert!(!t.modal_key(0, 0x1b, 0, 1), "Esc is still the app's");
         seam_send(&mut t, repaint);
         assert!(t.normal_screen_shown(), "the repaint landed: the normal screen shows");
-        assert!(t.modal_key(0x1b, 1), "Esc enters Normal mode again");
+        assert!(t.modal_key(0, 0x1b, 0, 1), "Esc enters Normal mode again");
     }
 
     #[test]
@@ -4985,19 +5165,19 @@ mod tests {
         let mut t = daylight_tile(8, 4);
         assert!(t.normal_screen_shown(), "premise: the normal screen shows");
         let k = u32::from('k');
-        assert!(t.modal_key(0x1b, 1), "Esc begins it");
-        assert!(!t.modal_key(0x1b, 2), "an Esc repeat is the program's");
-        assert!(!t.modal_key(0x1b, 0), "and its release");
-        assert!(!t.modal_key(k, 1), "a key is the program's");
+        assert!(t.modal_key(0, 0x1b, 0, 1), "Esc begins it");
+        assert!(!t.modal_key(0, 0x1b, 0, 2), "an Esc repeat is the program's");
+        assert!(!t.modal_key(0, 0x1b, 0, 0), "and its release");
+        assert!(!t.modal_key(0, k, 0, 1), "a key is the program's");
         t.inspect();
-        assert!(t.modal_key(k, 1), "the transcript keeps a key");
-        assert!(t.modal_key(k, 2), "and its repeat");
-        assert!(t.modal_key(0x1b, 1), "and Esc");
-        assert!(!t.modal_key(k, 0), "a release never reaches it");
+        assert!(t.modal_key(0, k, 0, 1), "the transcript keeps a key");
+        assert!(t.modal_key(0, k, 0, 2), "and its repeat");
+        assert!(t.modal_key(0, 0x1b, 0, 1), "and Esc");
+        assert!(!t.modal_key(0, k, 0, 0), "a release never reaches it");
         t.apply(Record::Mode(ScreenMode::AltScreen));
-        assert!(t.modal_key(k, 1), "whatever the program does to its screen");
+        assert!(t.modal_key(0, k, 0, 1), "whatever the program does to its screen");
         t.leave_inspection();
-        assert!(!t.modal_key(0x1b, 1), "which is then the app's, with its Esc");
+        assert!(!t.modal_key(0, 0x1b, 0, 1), "which is then the app's, with its Esc");
     }
 
     // A seam tile of eight columns and six rows showing the shell's `bytes`,

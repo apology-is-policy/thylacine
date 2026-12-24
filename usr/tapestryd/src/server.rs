@@ -11665,12 +11665,19 @@ impl Comp {
                     self.deliver_chord(4, id);
                 }
             }
+            // HALCYON-INTERACTION 3: the text is the environment's too.
+            ChordAction::Inspect => {
+                let f = self.layout.focused;
+                if let Some(id) = self.layout.id_of(f) {
+                    self.deliver_chord(5, id);
+                }
+            }
         }
     }
 
-    /// Deliver a picker (1), help (2), close (3) or history (4) chord to the
-    /// registered rail's owner as TEV_CHORD (9.3); `value` is 1 for the first
-    /// two and the focused pane's id for the last two. Returns whether the owner
+    /// Deliver a picker (1), help (2), close (3), history (4) or inspect (5)
+    /// chord to the registered rail's owner as TEV_CHORD (9.3); `value` is 1
+    /// for the first two and the focused pane's id for the rest. Returns whether the owner
     /// actually has it: false with no rail (the legacy profile, or a seat
     /// whose rail is not up) and false when the queue was too full to take
     /// it, which retires the rail. Only the CLOSE chord has anything to do
@@ -11682,6 +11689,7 @@ impl Comp {
             2 => "help",
             3 => "close",
             4 => "history",
+            5 => "inspect",
             _ => "unknown",
         };
         match self.rail {

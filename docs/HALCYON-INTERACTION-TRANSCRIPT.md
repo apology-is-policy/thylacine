@@ -42,7 +42,8 @@ as it arrives, goes into the transcript, and is shown when inspection ends.
 - **Forget** (Super+K) ends the inspection, because it deletes what is being shown.
 - **An application that takes the alternate screen** does not end an inspection. The
   Inspect chord (section 3 of the approved text) takes the same snapshot of the
-  application's grid, one plain line a row.
+  application's grid, one plain line a row. Escape, with nothing selected, gives the
+  application its screen back; over the transcript it stays in NOR.
 - **The console renderer** uses the same object without a grid.
 
 ## 3. Positions
@@ -92,7 +93,11 @@ approved text. Beyond it:
   which then does nothing else.
 - Bare editing keys (`d` `u` `x` `c` `o` `a` ...) show READ ONLY in the bar. Any other
   key does nothing. No key of NOR or VIS reaches the shell.
-- `y` with no selection copies the logical line.
+- A copy with no selection takes the logical line.
+- Ctrl+Shift+Escape is taken by the tile itself. The compositor's bindings all have
+  Super, so none can be the same key. A config can give the action a second one, by
+  the name `inspect`, in the compositor's table, whose own check then applies; it
+  arrives as the history chord does (HALCYON-INSTRUMENT.md 9.3).
 
 `w` and `b` stop stepping over objects; `]o` and `[o` do that. The scenarios and the
 manual page that press `w` for an object change in the same commit.
@@ -170,30 +175,58 @@ As built (`usr/halcyond/src/mouse.rs`, `Tile::{pointer, press, drag, release}`):
 
 ## 9. Copying
 
-`y` copies to the tile's own register, Space `y` to the session's clipboard. The text is
-the selection's characters with one LF between logical lines. Soft wraps, Beacon
-markup, colours and prompt decoration are not in it. Space `p` returns to INS and sends
-the key by which ut fetches the clipboard itself (vote 52, Alt-P), so no clipboard byte
-crosses the terminal.
+Space `y` copies to the session's clipboard. The text is the selection's characters
+with one LF between logical lines. Soft wraps, Beacon markup, colours and prompt
+decoration are not in it. Space `p` returns to INS and sends the key by which ut
+fetches the clipboard itself (vote 52, Alt-P), so no clipboard byte crosses the
+terminal.
+
+- **Whole or not at all.** The text is measured before it is made. Over 1 MiB the bar
+  says so, and nothing is copied. The clipboard refuses control characters.
+- **The session's own call.** Section 7 of the approved text has internal calls made by
+  the renderer, not by an invented application peer. The tile hands the text to the
+  service that owns the clipboard, which publishes it in one step.
+- **What admits it** is the key. The compositor gives a key only to the focused tile of
+  the normal seat, so a key that arrived is its decision, made in its own order. No
+  focus check follows, so a copy is not lost because focus moved on right after it.
+  The seat is asked when the copy is published: from the moment the service knows of a
+  trusted episode until its end, nothing is copied, and a copy that waited is refused.
+- **Against an application's copy** still being admitted, the reader's goes first and the
+  application is told of a conflict. A paste being admitted keeps the text it pinned.
+- **Space `p`** pastes only where ut can take it: the tile's program runs, its normal
+  screen is shown and no command is running. Otherwise the bar says NO PROMPT TO PASTE
+  AT and the view stays.
+- **`y` and `p` alone** have nothing to do in a tile, whose register has no route into
+  ut (section 10). The bar names the key that does it and the selection stays. In the
+  console renderer, which types its register at the prompt, they work.
+- **Without a session clipboard** all four say so. That is every image today but the
+  one built to qualify it.
 
 ## 10. For the operator
 
-1. **`p` in a transcript.** The tile's register has no route into ut: ut takes no
-   bracketed paste, paste is never replayed keys, and Alt-P fetches the shared
-   clipboard. Recommended: `p` says that Space `p` pastes the clipboard and does
-   nothing else. The alternative is a new operation by which ut fetches the register.
+1. **`y` and `p` in a transcript.** The tile's register has no route into ut: ut takes
+   no bracketed paste, paste is never replayed keys, and Alt-P fetches the shared
+   clipboard. Recommended, and built: each names its key with Space and does nothing
+   else, and a tile keeps no register. The alternative is a new operation by which ut
+   fetches the register.
 2. **Expired history.** Section 6 of the approved text says to cancel the oldest
    inspection. Taken literally the tile falls back to INS, and the reader's next `j`
    goes to the shell. Section 2 above keeps the tile in NOR and drops only what expired.
 
-Steps a to d below depend on neither.
+3. **What admits a reader's own copy.** Section 9 of the approved text has the
+   compositor check focus for every copy. Recommended, and built: the key itself stands
+   for that check, as section 9 above says. The alternative is a new request on the
+   compositor's control channel; it would refuse a copy when focus moved on before the
+   check.
+
+Steps a to d below depend on none of them.
 
 ## 11. Order
 
 Each step is its own commit with its host tests, and each new test is shown to fail
 against a planted fault.
 
-Steps a and b are built (2026-12-24); b has not run in a guest yet. A tile whose
+Steps a to e are built (2026-12-24); b to e have not run in a guest yet. A tile whose
 program has ended is inspected since b.
 
 | Step | What |
@@ -202,7 +235,7 @@ program has ended is inspected since b.
 | b | `inspect.rs`, geometry, painting, the key machine; tiles and console on them; the row-following machinery removed; scenarios changed |
 | c | Search |
 | d | Mouse |
-| e | Both registers, the Inspect chord, tiles whose program has ended |
+| e | The clipboard's keys, the Inspect chord |
 | f | A witness scenario in a real session, the manual, the dossiers, an audit round |
 
 The witness is HI-3's row in the approved plan: mixed Beacon, Unicode and wrapped

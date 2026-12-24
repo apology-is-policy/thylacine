@@ -2951,8 +2951,11 @@ history ([[sub-halcyond]]). Unlike the close there is no fallback on a false:
 the compositor holds no transcript, and nothing but this chord may delete one.
 So with no rail (the legacy profile, or a seat whose rail is not up) the chord
 is said (`tapestryd: chord history: no rail`) and dropped. `deliver_chord`'s
-name match is now exact: 1 picker, 2 help, 3 close, 4 history, anything else
-`unknown`. There is deliberately no verb: a program able to write one could
+name match is now exact: 1 picker, 2 help, 3 close, 4 history, 5 inspect,
+anything else `unknown`. `ChordAction::Inspect` (`inspect`, 2026-12-24) goes the
+same way as history and has no default key: the environment's own is
+Ctrl+Shift+Escape, which reaches the tile as an ordinary key. There is
+deliberately no verb for the history: a program able to write one could
 delete the record, which HALCYON 14.13 forbids.
 
 Ground truth: `usr/tapestryd/src/chords.rs` (the action, its name both ways,

@@ -27,7 +27,7 @@ use halcyond::input::{
 };
 #[cfg(feature = "test-mode")]
 use halcyond::inspect::Motion;
-use halcyond::inspect::{follow, Inspection, Part, OPEN_KEY, TAIL_KEY};
+use halcyond::inspect::{follow, Inspection, Note, Part, OPEN_KEY, TAIL_KEY};
 use halcyond::mouse::{Frame, Mouse, Release, Shown};
 use halcyond::layout::{
     cursor_pos, layout_block, pending_block, render_block, sheet_for, LayoutCache, Sheet,
@@ -1208,6 +1208,17 @@ pub extern "C" fn rs_main() -> i64 {
                             say!("halcyond: history chord for pane {} -- not hosted here, dropped", id);
                         }
                     }
+                    railset::RailAction::Inspect(id) => {
+                        if Some(id) != chrome.own_pane() {
+                            say!("halcyond: inspect chord for pane {} -- not hosted here, dropped", id);
+                        } else if insp.is_none() {
+                            let i = freeze(&t, &query);
+                            t.set_held(i.cost());
+                            insp = Some(i);
+                            mouse.let_go();
+                            dirty = true;
+                        }
+                    }
                     railset::RailAction::Workspaces { x, y } => {
                         // The console shows ONE workspace by design
                         // (HALCYON-WORKSPACES section 4), so the list is the
@@ -1544,6 +1555,7 @@ pub extern "C" fn rs_main() -> i64 {
                                 }
                                 // Type the register into the prompt.
                                 Act::Paste => feed_pending.extend_from_slice(&yank_buf),
+                                Act::ClipCopy | Act::ClipPaste => i.say(Note::NoClipboard),
                                 // The menu of the object at the caret, or of
                                 // the first on its row, under it as the last
                                 // frame laid it.

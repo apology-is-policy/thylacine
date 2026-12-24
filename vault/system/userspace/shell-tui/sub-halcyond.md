@@ -1112,11 +1112,33 @@ moving end, then the ember mark under an object the caret is on. The colours are
 `DisplayMode::colors`.
 
 **The keys are one machine** (`input::Keys`, held by the inspection so both hosts and
-every new inspection share it): a count, a prefix (`g`, `]`, `[`), and `Act`. A motion
+every new inspection share it): a count, a prefix (`g`, `]`, `[`, Space), and `Act`. A motion
 repeats while held; digits, prefixes and everything else act once a press. A key
 that does not complete a prefix is consumed with it. Nora's and Helix's editing keys
 are `Act::ReadOnly`, which the bar says. `Inspection::key` does the view's share; a
-host does Insert, Paste, Yank and Open.
+host does Insert, Open and the four that copy and paste.
+
+**Copying** (docs/HALCYON-INTERACTION-TRANSCRIPT.md section 9). `Tile::clip` decides all
+four keys and touches nothing outside the tile: a `Clip` for the session to carry out, or
+a `Note` that says why not. `y` and `p` alone only name their keys with Space, because a
+tile has no register. `Inspection::copy` measures the text first and then reserves
+exactly that, so a copy is whole or refused, and never takes more than `MAX_TEXT`.
+The session gives the text to `PanePlaceServer::copy`, one slot in the service's mailbox
+(a later copy replaces one not taken yet), and the service executor publishes it through
+`Link::put` and `Interaction::put` right after a pump, so after it has taken in where the
+seat is. No CHECK is asked: the compositor's delivery of the key was the admission. The
+seat rule holds because the executor that publishes is the one that acknowledges a
+trusted episode: `put` refuses from the revocation until the seat is normal again, and a
+copy left in the mailbox meanwhile is taken and refused. `Clipboard::put` bumps the
+generation; an application's commit whose CHECK is still out then ends in `Conflict` and
+its staging is freed there, or the staging would keep every other commit out until it
+expired. The outcome comes back through the mailbox (`take_copied`) and the UI says it.
+`COPY_IN_TRANSIT` puts the text that waits and the one being made into the session's memory
+reserve. For a paste
+the session leaves the inspection and queues `input::paste_key`, Alt-P, which carries no
+text; `Tile::clip` allows it only with a living program, the normal screen and no
+command running. `has_clipboard` is false without `interaction-qualification`, where no
+program is told of a clipboard, and then every one of the four keys says so.
 
 **A search never makes the loop wait for the whole history.** `/` opens an `Ask`: its
 keys edit the text, and each edit starts a `find::Scan` from where `/` was typed.
@@ -1169,7 +1191,11 @@ A session tile spawns its `kaua-term` with `--beacon rich`, so the shell it host
 emits the frames the SpanMap reads. Beyond hosting, the tile carries a modal
 interaction of its own. Keys flow to the pts until Esc begins an inspection (the
 section above), but only when the VT is on its normal screen -- a full-screen app
-owns Esc. From then on every key is the transcript's, whatever the program does to
+owns Esc. Ctrl+Shift+Escape (`input::inspects`) begins an inspection over either
+screen, and so does the compositor's `inspect` chord where a config binds one
+(`RailAction::Inspect`). Over a program's own screen `freeze` copies the grid with
+`app_tail`, a line for each row, and marks it `Inspection.app`: there Escape with
+nothing selected ends the inspection. From then on every key is the transcript's, whatever the program does to
 its screen, until `i`, a chosen menu command or Super+K. A tile whose program has
 ended is inspected the same way. Since s7 F3, the ingest point -- where `Record::Mode`
 is matched just before `tile.apply(rec)` -- emits a test-mode
@@ -1178,8 +1204,7 @@ is matched just before `tile.apply(rec)` -- emits a test-mode
 render effect either way, that gives the compositor-side proof a hosted app (nora)
 entered its alt screen and restored it -- observed at the compositor's ingest,
 distinct from the child's own EXIT markers on the serial ([[sub-nora-host]]). `normal_input` hands a key to `Tile::inspect_key` and does the
-host's share. `y` only ends the selection there and `p` returns to the prompt: a
-tile's register has no way into ut. `Tile.frame` records the last render's block
+host's share. `Tile.frame` records the last render's block
 placement and `Tile.lay_w` the width it laid text at, so `Tile::obj_at` turns a
 point of the surface into the object there, and `Tile::obj_at_caret` the one at the
 caret, exactly as painted. Both used to lay the block at the surface's width, which

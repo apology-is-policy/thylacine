@@ -244,6 +244,11 @@ impl Link {
             now: libthyla_rs::time::monotonic_ns() / 1_000_000 }
     }
     pub fn disconnect(&mut self, connection: u64) { self.interaction.disconnect(connection); }
+    /// Make what the user copied out of a tile the session clipboard's value.
+    /// Call it after `pump_with`, which takes in where the seat is.
+    pub fn put(&mut self, data: alloc::vec::Vec<u8>) -> core::result::Result<u64, libhalcyon::interaction_wire::Failure> {
+        self.interaction.put(data)
+    }
     pub fn deadline(&self) -> Option<u64> { self.interaction.deadline().map(|d| d.saturating_mul(1_000_000)) }
     pub fn pump(&mut self) -> Result<()> { self.pump_with(&mut ()) }
     pub fn pump_with(&mut self, apps: &mut impl Applications) -> Result<()> {

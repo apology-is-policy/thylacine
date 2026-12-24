@@ -26,6 +26,7 @@ use crate::menu::Placed;
 use crate::modeview::DisplayMode;
 use crate::raster::GlyphSource;
 use crate::transcript::{Block, Item, TCell, Transcript};
+use libhalcyon::interaction_wire::Failure;
 
 /// Where a row's text is: the block's place in the view, its item, and the
 /// line within it (0 but for a table's rows and a `pre`'s lines).
@@ -93,6 +94,21 @@ pub enum Note {
     NoSearch,
     /// The search text is as long as it can be.
     QueryFull,
+    /// `y` or `p` in a tile, which has no way to the prompt but the session's
+    /// clipboard.
+    SpaceY,
+    SpaceP,
+    NoClipboard,
+    /// What a copy would take has no text, or more than a clipboard holds, or
+    /// control characters.
+    NoText,
+    TooMuch,
+    NotText,
+    Copied,
+    NotCopied,
+    /// Nothing in the tile takes a paste: a full-screen program has the
+    /// screen, a command runs, or the shell has ended.
+    NoPrompt,
 }
 
 impl Note {
@@ -105,6 +121,25 @@ impl Note {
             Note::Wrapped => ("SEARCH WRAPPED", false),
             Note::NoSearch => ("NO SEARCH YET", true),
             Note::QueryFull => ("A SEARCH TAKES 4096 BYTES", true),
+            Note::SpaceY => ("SPACE Y COPIES TO THE CLIPBOARD", true),
+            Note::SpaceP => ("SPACE P PASTES THE CLIPBOARD", true),
+            Note::NoClipboard => ("NO CLIPBOARD IN THIS SESSION", true),
+            Note::NoText => ("NO TEXT TO COPY", true),
+            Note::TooMuch => ("A COPY TAKES 1 MIB", true),
+            Note::NotText => ("NOT PLAIN TEXT, NOT COPIED", true),
+            Note::Copied => ("COPIED", false),
+            Note::NotCopied => ("NOT COPIED", true),
+            Note::NoPrompt => ("NO PROMPT TO PASTE AT", true),
+        }
+    }
+
+    /// How a copy to the session clipboard ended.
+    pub fn of_copy(r: Result<u64, Failure>) -> Note {
+        match r {
+            Ok(_) => Note::Copied,
+            Err(Failure::TooLarge) => Note::TooMuch,
+            Err(Failure::Invalid) => Note::NotText,
+            Err(_) => Note::NotCopied,
         }
     }
 }
@@ -151,6 +186,8 @@ pub struct Inspection {
     /// the top, the line that says its program has ended.
     pub pinned: bool,
     pub ended: bool,
+    /// It began over a full-screen program's own screen.
+    pub app: bool,
     /// The count and the prefix typed so far.
     pub keys: Keys,
     caret: Pos,
@@ -304,6 +341,7 @@ impl Inspection {
             tail,
             pinned: false,
             ended: false,
+            app: false,
             keys: Keys::default(),
             caret: (0, 0),
             anchor: None,
@@ -545,7 +583,7 @@ impl Inspection {
 
     /// Of a search text being typed, where it is typed; the loss of what the
     /// reader held is not talked over.
-    fn say(&mut self, n: Note) {
+    pub fn say(&mut self, n: Note) {
         match &mut self.ask {
             Some(a) => a.note = Some(n),
             None if self.note != Some(Note::Expired) => self.note = Some(n),
@@ -596,7 +634,12 @@ impl Inspection {
             }
             return Act::Nothing;
         }
-        let act = self.keys.feed(code, rune, mods, value);
+        let act = match self.keys.feed(code, rune, mods, value) {
+            // Over a program's own screen Escape gives that back, once there
+            // is nothing else to let go of.
+            Act::Escape if self.app && self.anchor.is_none() => Act::Insert,
+            act => act,
+        };
         match act {
             Act::Move(m, n) => self.go(t, m, n),
             Act::Row(n) => self.go_row(t, n),
@@ -612,7 +655,7 @@ impl Inspection {
                 self.query = pat;
             }
             Act::ReadOnly => self.say(Note::ReadOnly),
-            Act::Nothing | Act::Yank | Act::Paste | Act::Insert | Act::Open => {}
+            Act::Nothing | Act::Yank | Act::Paste | Act::ClipCopy | Act::ClipPaste | Act::Insert | Act::Open => {}
         }
         act
     }
@@ -872,34 +915,72 @@ impl Inspection {
         }
     }
 
-    /// The text from `lo` to `hi`, both included, one LF between rows. An
-    /// image has none, not even an empty line.
-    pub fn text(&self, t: &Transcript, lo: Pos, hi: Pos) -> String {
+    /// Go through the characters from `lo` to `hi`, both included, one LF
+    /// between rows, for as long as `each` says; whether it did to the end.
+    /// An image has none, not even an empty line.
+    fn walk(&self, t: &Transcript, (lo, hi): (Pos, Pos), mut each: impl FnMut(char) -> bool) -> bool {
         let v = View { i: self, t };
         let hi = textnav::group_end(&v, hi);
-        let mut out = String::new();
         let mut first = true;
         for r in lo.0.max(self.gone(t))..=hi.0.min(self.rows.len().saturating_sub(1)) {
             if v.is_image(r) {
                 continue;
             }
-            if !core::mem::take(&mut first) {
-                out.push('\n');
+            if !core::mem::take(&mut first) && !each('\n') {
+                return false;
             }
             let from = if r == lo.0 { lo.1 } else { 0 };
             let to = if r == hi.0 { hi.1 + 1 } else { usize::MAX };
             let text = v.text(r);
-            out.extend((from..to.min(text.len())).filter_map(|c| text.at(c)).map(|c| c.0));
+            if !(from..to.min(text.len())).filter_map(|c| text.at(c)).all(|c| each(c.0)) {
+                return false;
+            }
         }
+        true
+    }
+
+    /// What a copy takes: the selection, or the caret's row.
+    fn picked(&self, t: &Transcript) -> (Pos, Pos) {
+        self.selection()
+            .unwrap_or(((self.caret.0, 0), (self.caret.0, View { i: self, t }.len(self.caret.0))))
+    }
+
+    pub fn text(&self, t: &Transcript, lo: Pos, hi: Pos) -> String {
+        let mut out = String::new();
+        self.walk(t, (lo, hi), |c| {
+            out.push(c);
+            true
+        });
         out
     }
 
-    /// What `y` copies: the selection, or the caret's row.
+    /// What `y` copies.
     pub fn yank(&self, t: &Transcript) -> String {
-        match self.selection() {
-            Some((lo, hi)) => self.text(t, lo, hi),
-            None => self.text(t, (self.caret.0, 0), (self.caret.0, View { i: self, t }.len(self.caret.0))),
+        let (lo, hi) = self.picked(t);
+        self.text(t, lo, hi)
+    }
+
+    /// The same for a clipboard that holds `max` bytes: measured first, so it
+    /// is whole and takes no more memory than that, or is not made at all.
+    pub fn copy(&self, t: &Transcript, max: usize) -> Result<String, Note> {
+        let picked = self.picked(t);
+        let mut n = 0;
+        if !self.walk(t, picked, |c| {
+            n += c.len_utf8();
+            n <= max
+        }) {
+            return Err(Note::TooMuch);
         }
+        if n == 0 {
+            return Err(Note::NoText);
+        }
+        let mut out = String::new();
+        out.try_reserve_exact(n).map_err(|_| Note::NotCopied)?;
+        self.walk(t, picked, |c| {
+            out.push(c);
+            true
+        });
+        Ok(out)
     }
 
     /// The object at the caret, else the first on its row: its first and last
@@ -1130,6 +1211,40 @@ mod tests {
             cost: 0,
             annotated_own: false,
         }
+    }
+
+    #[test]
+    fn a_copy_is_what_y_takes_whole_or_not_at_all() {
+        let t = fed(None);
+        let mut i = Inspection::new(&t, tail(&["", "$ typed"]), (1, 0, 0));
+        for (from, to) in [((0, 0), (11, 6)), ((8, 0), (8, 3)), ((5, 2), (7, 0)), ((5, 2), (6, 0))] {
+            i.select(&t, from, to, Unit::Char);
+            let all = i.yank(&t);
+            let n = all.len();
+            assert_eq!(i.copy(&t, n).as_deref(), Ok(all.as_str()), "{from:?}");
+            assert_eq!(i.copy(&t, n - 1), Err(Note::TooMuch), "a byte short of {from:?}");
+            assert_eq!(i.copy(&t, usize::MAX).unwrap().capacity(), n, "and no more memory than that");
+            assert!(i.selection().is_some(), "a copy changes nothing");
+        }
+        // Nothing selected: the caret's row, and an empty one has nothing.
+        i.click(&t, (8, 3));
+        assert_eq!(i.copy(&t, 64).as_deref(), Ok(ROWS[8]));
+        i.click(&t, (6, 0));
+        assert_eq!((i.yank(&t).as_str(), i.copy(&t, 64)), ("", Err(Note::NoText)));
+        assert_eq!(i.copy(&t, 0), Err(Note::NoText));
+    }
+
+    #[test]
+    fn how_a_copy_ended_in_words() {
+        use Failure::*;
+        assert_eq!(Note::of_copy(Ok(7)), Note::Copied);
+        for f in [Denied, Gone, Conflict, NoMemory, Busy, Unsupported, Timeout, BadHandle] {
+            assert_eq!(Note::of_copy(Err(f)), Note::NotCopied, "{f:?}");
+        }
+        assert_eq!(Note::of_copy(Err(TooLarge)), Note::TooMuch);
+        assert_eq!(Note::of_copy(Err(Invalid)), Note::NotText);
+        let refusals = [Note::NotCopied, Note::TooMuch, Note::NotText, Note::NoText, Note::NoPrompt, Note::NoClipboard];
+        assert!(refusals.iter().all(|n| n.words().1) && !Note::Copied.words().1);
     }
 
     const ROWS: [&str; 12] = [

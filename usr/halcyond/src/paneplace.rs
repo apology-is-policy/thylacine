@@ -978,6 +978,10 @@ struct Mailbox {
     max_pixels: u64,
     residual: u64,
     completed: [Option<PaneCompletedImage>; MAX_CONNS],
+    /// What the user copied out of a tile, for the owner to take.
+    copy: Option<Vec<u8>>,
+    /// How the last one ended, for the UI to say.
+    copied: Option<Result<u64, libhalcyon::interaction_wire::Failure>>,
     failed: bool,
 }
 struct Shared {
@@ -1044,6 +1048,8 @@ impl PanePlaceServer {
                 max_pixels: PLACE_MAX_PIXELS_HARD,
                 residual: PLACE_MAX_PIXELS_HARD * 8 * MAX_CONNS as u64,
                 completed: core::array::from_fn(|_| None),
+                copy: None,
+                copied: None,
                 failed: false,
             }),
         };
@@ -1214,9 +1220,28 @@ impl PanePlaceServer {
         Ok(())
     }
     pub fn runnable(&self) -> bool {
-        self.owner
-            .state()
-            .is_ok_and(|s| s.mail.lock().completed.iter().any(Option::is_some))
+        self.owner.state().is_ok_and(|s| {
+            let m = s.mail.lock();
+            m.copied.is_some() || m.completed.iter().any(Option::is_some)
+        })
+    }
+    /// Whether this session has a clipboard: the programs of its tiles are
+    /// told of one, and the seat that guards it is here.
+    pub fn has_clipboard(&self) -> bool {
+        cfg!(feature="interaction-qualification") && self.owner.state().is_ok_and(|s| s.laned)
+    }
+    /// Hand `text` to the session clipboard; `take_copied` says how that went.
+    /// One the owner has not taken yet gives way to it. False when the owner
+    /// is gone.
+    pub fn copy(&mut self, text: Vec<u8>) -> bool {
+        let Ok(shared) = self.owner.state() else {
+            return false;
+        };
+        shared.mail.lock().copy = Some(text);
+        self.owner.wake().is_ok()
+    }
+    pub fn take_copied(&mut self) -> Option<Result<u64, libhalcyon::interaction_wire::Failure>> {
+        self.owner.state().ok()?.mail.lock().copied.take()
     }
     pub fn push_fds(&self, fds: &mut Vec<TPollFd>) {
         fds.push(TPollFd {
@@ -1548,6 +1573,15 @@ fn serve_owner(
             if stopping && s.retired() {
                 return Ok(());
             }
+        }
+        let copy = shared.mail.lock().copy.take();
+        if let Some(text) = copy {
+            let done = match seat.as_mut() {
+                Some(s) => s.put(text),
+                None => Err(libhalcyon::interaction_wire::Failure::Gone),
+            };
+            shared.mail.lock().copied = Some(done);
+            control.notify()?;
         }
         while let Some(id) = pool.expire_one(libthyla_rs::time::monotonic_ns()) {
             if let Some(i) = conns.iter().position(|c| c.id == id) {

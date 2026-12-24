@@ -16,7 +16,10 @@ pub const PAYLOAD_CEILING: usize = BUFFER_CEILING + crate::clipboard::PAYLOAD_CE
 /// The native adapter asserts Conn <=8KiB, Link <=48KiB, Shared <=16KiB;
 /// 38*8 +48 +16 =368KiB leaves144KiB for rings' user mappings and allocator slack.
 pub const METADATA_RESERVE: usize = 512 * 1024;
-pub const WORKING_RESERVE: usize = PAYLOAD_CEILING + METADATA_RESERVE;
+/// A tile's copies on their way from the UI to the service: one waits there
+/// while the next is made.
+pub const COPY_IN_TRANSIT: usize = 2 * libhalcyon::interaction_wire::MAX_TEXT;
+pub const WORKING_RESERVE: usize = PAYLOAD_CEILING + COPY_IN_TRANSIT + METADATA_RESERVE;
 const _: () = assert!(PAYLOAD_CEILING == 7 * 1024 * 1024 + 384 * 1024);
 
 /// Millisecond poll deadline, rounded up so sub-ms deadlines do not busy-spin.
