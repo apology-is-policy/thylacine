@@ -14,6 +14,7 @@ ROOT=Path(__file__).resolve().parent.parent
 spec=importlib.util.spec_from_file_location('progress_fixture',ROOT/'tools/test-9p-client-progress.py');helper=importlib.util.module_from_spec(spec);spec.loader.exec_module(helper)
 LLVM_CC=Path(os.environ.get('LLVM_PREFIX','/opt/homebrew/opt/llvm'))/'bin/clang'
 NAMES=['magazines_init','order_to_mag_idx','mag_idx_to_order','my_cpu','mag_refill','mag_drain','mag_alloc','mag_free','magazines_drain_all']
+LAST_TRY=['mag_short','mag_alloc_last']   # not in the older source
 DEFINES=['MAGAZINE_SIZE','MAG_IDX_ORDER_4K','MAG_IDX_ORDER_2M','NUM_MAG_ORDERS']
 TSAN_EXIT=66
 # The tree before vote 16 gave each CPU's set its lock: the race the lock closed.
@@ -24,13 +25,22 @@ MUTANTS=[
  ('alloc-unlocked','mag_alloc','    spin_lock(&pc->lock);\n','\n'),
  ('free-unlocked','mag_free','    spin_lock(&pc->lock);\n','\n'),
 ]
+# The same for the last try: with one side gone an allocator is refused while pages lie parked.
+REFUSALS=[
+ ('last-try-no-drain','mag_alloc_last','    magazines_drain_all();\n',''),
+ ('refill-parks','mag_refill','mag_short() ? 1 : MAGAZINE_SIZE / 2','MAGAZINE_SIZE / 2'),
+ ('free-parks','mag_free','    if (mag_short()) {\n','    if (0) {\n'),
+]
+FULL_POOL='72'
 def unlock_too(label,body):
     # The matching releases go with the dropped acquire.
     if label=='drain-unlocked':return body.replace('spin_unlock_irqrestore(&pc->lock, s)','spin_unlock_irqrestore(NULL, s)')
     if label in('alloc-unlocked','free-unlocked'):return body.replace('spin_unlock(&pc->lock);','')
     return body
 def model(source,header,mutant=None):
-    bodies={n:helper.function(source,n) for n in NAMES}
+    last='mag_alloc_last' in source;names=['mag_short']*last+NAMES+['mag_alloc_last']*last
+    bodies={n:helper.function(source,n) for n in names}
+    assert not last or source.count('static u32 g_mag_short;')==1
     if mutant:
         label,fn,old,new=mutant
         assert bodies[fn].count(old)==1,(label,old)
@@ -43,7 +53,8 @@ def model(source,header,mutant=None):
         i=header.index(s);structs.append(header[i:header.index('};',i)+2])
     t=(ROOT/'tools/host-tests/magazines.c').read_text()
     for k,v in (('/* MAGAZINE_DEFINES */','\n'.join(defs)),('/* MAGAZINE_STRUCTS */','\n'.join(structs)),
-                ('/* MAGAZINE_BODIES */','\n\n'.join(bodies[n] for n in NAMES))):
+                ('/* MAGAZINE_BODIES */',('static u32 g_mag_short;\n' if last else '#define NO_LAST_TRY\n')+
+                 '\n\n'.join(bodies[n] for n in names))):
         assert t.count(k)==1,k;t=t.replace(k,v)
     return t
 def main():
@@ -56,12 +67,14 @@ def main():
     cc=os.environ.get('CC') or (str(LLVM_CC) if LLVM_CC.exists() else 'clang')
     sdk=subprocess.run(['xcrun','--show-sdk-path'],capture_output=True,text=True) if shutil.which('xcrun') else None
     env=dict(os.environ,TSAN_OPTIONS=f'abort_on_error=0 halt_on_error=0 exitcode={TSAN_EXIT}')
-    # (name, mutant, the magazines.c it models, whether it must race)
-    legs=[('source' if a.source else 'clean',None,source,bool(a.source))]
+    # (name, mutant, the magazines.c it models, whether it must race, pages in the zone)
+    legs=[('source' if a.source else 'clean',None,source,bool(a.source),'512')]
+    if not a.source:legs+=[('clean-full',None,source,False,FULL_POOL)]
     if a.mutants and not a.source:
-        legs+=[(m[0],m,source,True) for m in MUTANTS]+[('pre-lock-'+PRE_LOCK,None,pre,True)]
+        legs+=[(m[0],m,source,True,'512') for m in MUTANTS]+[('pre-lock-'+PRE_LOCK,None,pre,True,'512')]
+        legs+=[(m[0],m,source,None,FULL_POOL) for m in REFUSALS]
     with tempfile.TemporaryDirectory(prefix='magazines-') as tmp:
-        for name,mut,body,must_race in legs:
+        for name,mut,body,must_race,pool in legs:
             f=Path(tmp)/(name+'.c');f.write_text(model(body,header,mut));exe=f.with_suffix('')
             cmd=[cc,'-std=c11','-O1','-g','-Wall','-Wextra','-Werror','-fsanitize=thread',str(f),'-o',str(exe)]
             if sdk and sdk.returncode==0:cmd+=['-isysroot',sdk.stdout.strip()]
@@ -70,7 +83,7 @@ def main():
             # A binary TSan never instrumented reports nothing; that silence is not a pass.
             nm=subprocess.run(['nm',str(exe)],capture_output=True,text=True).stdout
             assert '__tsan_' in nm,(name,'not instrumented')
-            r=subprocess.run([str(exe),a.iters],capture_output=True,text=True,timeout=600,env=env)
+            r=subprocess.run([str(exe),a.iters,pool],capture_output=True,text=True,timeout=600,env=env)
             out=r.stdout+r.stderr;(a.logs/(name+'.log')).write_text(out)
             races=out.count('WARNING: ThreadSanitizer: data race');summary=[l for l in out.splitlines() if l.startswith('summary ')]
             # A mutant's race can corrupt the list and crash the run before its summary; the
@@ -79,6 +92,9 @@ def main():
             if must_race:
                 assert races and r.returncode in (TSAN_EXIT,3),(name,'expected a race report',r.returncode,summary)
                 print(f'PASS {name}: {races} race report(s); {summary[0] if summary else "the race crashed it first"}',flush=True)
+            elif must_race is None:
+                assert r.returncode==4 and not races,(name,'expected refusals and no race',r.returncode,summary)
+                print(f'PASS {name}: refused with pages parked; {summary[0]}',flush=True)
             else:
                 assert r.returncode==0 and not races and 'ThreadSanitizer' not in out,(name,r.returncode,races,summary)
                 print(f'PASS {name}: no race; {summary[0]}',flush=True)

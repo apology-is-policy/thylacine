@@ -395,9 +395,9 @@ struct page *alloc_pages(unsigned order, unsigned flags) {
         p = buddy_alloc(&g_zone0, order);
     }
     // What the CPUs keep parked is free memory, up to 32 MiB each in 2 MiB blocks, and no use
-    // to another order until the buddy has it: nothing is refused before that.
-    if (!p && order <= MAX_ORDER && magazines_drain_all() != 0)
-        p = buddy_alloc(&g_zone0, order);
+    // to another order until the buddy has it: only a caller that can do without is refused
+    // before that.
+    if (!p && order <= MAX_ORDER && !(flags & KP_NOWAIT)) p = mag_alloc_last(order);
     if (!p) return NULL;
 
     if (flags & KP_ZERO) {
@@ -476,7 +476,7 @@ struct page *alloc_user_pages(unsigned order, unsigned flags, bool exempt) {
 }
 
 struct page *alloc_user_pages_spare(unsigned order, unsigned flags) {
-    return user_block(account_current(), order, flags, false, false);
+    return user_block(account_current(), order, flags | KP_NOWAIT, false, false);
 }
 
 void free_pages(struct page *p, unsigned order) {

@@ -176,7 +176,11 @@ full (`ref` set on serve/install; the hand clears-and-advances; bounded
 overwrite-existing (revalidate-by-overwrite, key/bucket kept) > free
 cursor > CLOCK victim (unlinked from its OLD key's bucket before the
 re-key, all under one lock hold — no serve can observe a
-linked-but-wrong-key intermediate). The load-bearing index invariant:
+linked-but-wrong-key intermediate). The page cache has two lists beside its hashes, both
+through one field of the entry (`bnext`): the slots with a buffer stand in a ring, which is
+what the page CLOCK's hand walks, and a used slot whose buffer went back, or never came, is
+on a free list that an install takes before the cursor. So no walk meets a slot without a
+buffer, and a full table's ring is the whole table. The load-bearing index invariant:
 **a valid slot is linked in the bucket of its CURRENT key** — and for
 pages, **a slot is in `page_qhash` IFF it is in `page_hash`** (the two
 are linked/unlinked in lockstep at every install / victim-reuse /
@@ -367,17 +371,26 @@ after its hashes, so that a pool with little left refuses it cheaply on every fi
 
 **The pool takes the pages back.** They are copies, so an allocation is not refused while
 a user's session still holds one. `larder_reclaim`, the pool's step after the idle images
-([[sub-kernel-mm-phys]]), takes from the session on the pool that holds the most, again and
-again until it has what is wanted (`g_pooled_lock`, then one `l->lock` at a time): taken in
+([[sub-kernel-mm-phys]]), takes from the session on the pool that holds the most: taken in
 the order they came, one hoard would outlive everybody's few pages. It counts by session,
-so a hoard spread over many of them looks small. Within a session it moves the CLOCK hand: a buffer that an empty slot kept goes
-first, a page read since the hand last came by gets one more round, and a slot that
-loses its buffer leaves both indexes. `page_bufs` counts the buffers, written under
-`l->lock` and compared without it, so a session without any costs one look. `larder_destroy` leaves the list before it frees, so no
-reclaim can reach a dying session. Nobody holds an `l->lock` when it asks: a fill takes
+so a hoard spread over many of them looks small. Within a session it moves the CLOCK hand: a
+buffer that an empty slot kept goes first, a page read since the hand last came by gets one
+more round, and a slot that loses its buffer leaves both indexes and is free.
+
+One call holds `g_pooled_lock` and one `l->lock`, often with interrupts masked (a page
+fault), so what it does is bounded. It compares the sessions on the list, which join it with
+their first page and so have each paid for a page table, some 2.6 MiB. It takes from one of
+them, 32 pages at least, so that a run of single-page demands does not compare them each
+time, and 128 at most; the pool asks again while it is short, and the locks are let go
+between. It passes over 1,024 pages that were read, then takes read ones too. The first
+version walked the table by index: a session read while the pool was full had used every slot
+and held no page, and one page taken back cost up to 65,536 looks (audit round 10, F1).
+`page_bufs` counts the buffers, written under `l->lock` and compared without it.
+`larder_destroy` leaves the list before it frees, so no reclaim can reach a dying session. Nobody holds an `l->lock` when it asks: a fill takes
 spare pages alone. The tables stay with the session, some 3 MiB when all three are in use.
 
 Witnesses: `larder.a_users_is_user_memory`, `larder.gives_way`, `larder.most_gives_first`,
+`larder.refused_fills_cost_nothing` (which counts the looks),
 `sys_attach_9p.whose_cache`, `9p_srvconn_transport.whose_cache` (all four pairs of ends, and
 both marks).
 No test shows the order of a table's blocks.
@@ -427,7 +440,8 @@ the first install per sub-cache builds + zeroes the array under the lock
 - **The index invariants**: valid ⟹ linked under the CURRENT key; pages
   in both hashes or neither (every link/unlink site in lockstep); the
   evict unlink-before-rekey under one hold; CLOCK termination (ref bits
-  only cleared under the lock).
+  only cleared under the lock); a used page slot is on the ring if it has a
+  buffer and on the free list if not, never on both.
 - **The G3 field-freshness argument**: `perm_only` may serve ONLY
   consumers that read mode/uid/gid + immutable qid identity (the
   resolver's intermediate X-check; the G2 bind-consume leaf via the

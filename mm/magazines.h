@@ -63,15 +63,19 @@ void magazines_init(void);
 struct page *mag_alloc(unsigned order);
 
 // Try to free a page via the local magazine. Returns true when freed
-// (caller's job is done); false when order isn't magazine-managed
-// (caller should fall through to buddy_free).
+// (caller's job is done); false when order isn't magazine-managed, or an
+// allocator is on its last try (caller should fall through to buddy_free).
 bool mag_free(struct page *p, unsigned order);
 
 // Drain ALL per-CPU magazines back to the buddy, each set under its own
 // lock, so it is safe at any time: a peer allocating concurrently sees its
-// set before or after the drain, never during. Returns the blocks it moved.
-// alloc_pages calls it before it refuses; the in-kernel suite for clean
-// accounting.
-u32 magazines_drain_all(void);
+// set before or after the drain, never during. The in-kernel suite calls it
+// for clean accounting.
+void magazines_drain_all(void);
+
+// The last try before a refusal: every CPU's parked blocks go back to the
+// buddy, none are parked while it asks, and NULL means that no free memory
+// makes a block of this order.
+struct page *mag_alloc_last(unsigned order);
 
 #endif // THYLACINE_MM_MAGAZINES_H

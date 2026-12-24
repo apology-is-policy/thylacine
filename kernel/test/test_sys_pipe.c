@@ -505,6 +505,7 @@ void test_sys_attach_9p_whose_cache(void) {
 
 // The session itself, some 70 KiB of the kernel's memory, is the attacher's to pay for.
 void test_sys_attach_9p_session_is_paid_for(void) {
+    (void)image_cache_evict_idle_for_test();     // a full pool strips them first, and the count drops
     struct pa_seen user = pipe_attach(0);
     g_pa_principal = PRINCIPAL_SYSTEM;
     struct pa_seen system = pipe_attach(0);

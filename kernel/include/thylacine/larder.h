@@ -225,6 +225,7 @@ struct larder_page_ent {
                        // bypasses the cvers gate (sound under the loose single-writer
                        // premise the wb asserts -- fs_cache.tla EnableFlushPopulate)
     bool own_has_gen;  // an own page's file: the generation its writer registered
+    s32  bnext;        // with a buffer: the next slot on the CLOCK's ring; without: on the free list
     u64  own_gen;      //   under (votes M34/M34a), else none (a server without one)
     s32  hnext;        // (qid_path,page_index) hash chain: next slot in this bucket, -1 = end
     s32  qnext;        // qid_path-only hash chain (page_qhash): O(pages-of-file) invalidate
@@ -232,11 +233,21 @@ struct larder_page_ent {
     u8  *page;         // buffer (allocated at the first fill, reused; freed at larder_destroy
                        //   or, in a session on the pool, when the pool runs short)
 };
+_Static_assert(sizeof(struct larder_page_ent) == 64, "the page table is one 2 MiB block");
+
+// What one reclaim takes from a session (larder_reclaim): at least the first, so that a run of
+// single pages does not compare the sessions each time; at most the second, for it holds
+// spinlocks; and it passes over this many pages that were read since the hand last came by,
+// then takes those too.
+#define LARDER_GIVE_MIN      32u
+#define LARDER_GIVE_MAX      128u
+#define LARDER_GIVE_CHANCES  1024u
 
 struct larder {
     spin_lock_t               lock;       // dedicated near-leaf; never held across an RPC
     bool                      pooled;     // its memory is user pages (larder_use_pool)
-    struct larder            *pooled_next; // the sessions on the pool (g_pooled_lock)
+    bool                      listed;     // on the list below (written under g_pooled_lock; atomic)
+    struct larder            *pooled_next; // the sessions on the pool that cache pages (g_pooled_lock)
     u64                       gen;        // monotonic invalidation sequence (populate guard)
     u64                       epoch;      // moved by a forget: every older entry is gone.
                                           //   64 bits: a forget costs one RTT, so 32 could
@@ -275,8 +286,10 @@ struct larder {
     s32                      *page_hash;     // heap bucket heads (page_nbuckets); -1 empty
     u32                       page_nbuckets; // pow2, ~= 2*page_cap (open-chain hash)
     u32                       page_used;     // free-cursor: next never-used slot (fill phase)
-    u32                       page_hand;     // CLOCK hand (eviction once cap-full, and the pool's reclaim)
-    u32                       page_bufs;     // slots that hold a buffer (written under lock; atomic)
+    s32                       page_free;     // used slots without a buffer, a list by bnext; -1 none
+    s32                       page_hand;     // CLOCK: the ring's slot last looked at, the next is its
+                                             //   bnext (eviction once cap-full, and the pool's reclaim); -1 empty
+    u32                       page_bufs;     // slots on the ring (written under lock; atomic)
     s32                      *page_qhash;    // heap qid_path-only bucket heads (page_qnbuckets); -1 empty
     u32                       page_qnbuckets;// pow2; the F3 O(pages-of-file)-invalidate index
     // Diagnostics (hit-rate measurement for the L1f bench; not load-bearing).
@@ -304,6 +317,7 @@ struct larder {
     u64 page_own_skips;       // own installs the guard stopped (an event since the freeze)
     u64 page_invalidations;   // pages dropped by own-write invalidate
     u64 page_evictions;
+    u64 page_give_looks;      // slots a reclaim looked at
     u64 co_snapshots;         // cached-open snapshots served (fidless opens minted)
     u64 co_misses;            // cached-open snapshot failures (coverage lost pre-copy)
 };

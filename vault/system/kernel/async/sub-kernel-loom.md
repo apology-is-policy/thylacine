@@ -1118,8 +1118,9 @@ an exec never refunds against the successor's space (the audit's F4;
   publish waits for its completion. `loom_sqpoll_held` is the one place that says what the thread may
   have parked over. The price: an SQE that ends without a completion, a slot that names no entry, must
   wake the CQ's waiters when it is dropped (`loom.sqpoll_wait_counts_the_untaken`). A program can have
-  slot after slot dropped, and `sleep()` asks about death only while its condition is false, so this loop
-  asks itself, and yields before it waits again (no test shows either). A wake that brought what the
+  slot after slot dropped, and `sleep()` asks about death and a stop only while its condition is false, so
+  this loop asks about both itself, as `poll(2)`'s does, and yields before it waits again (no test shows
+  any of the three). A wake that brought what the
   caller wants does not yield: that would hand its CPU to a busy neighbour.
 - **A chain that is only done is not outstanding.** An ENTER on an SQPOLL ring waits while there is a chain;
   its kick lets the poll thread give done entries back, and giving entries back wakes the waiters.

@@ -18,7 +18,7 @@ static unsigned mem_order(size_t bytes) {
     return order;
 }
 static void *mem_alloc(const struct larder *l, size_t bytes, unsigned flags) {
-    if (!l->pooled) return kmalloc(bytes, flags);
+    if (!l->pooled) return kmalloc(bytes, flags | KP_NOWAIT);
     struct page *pg = alloc_user_pages_spare(mem_order(bytes), flags);
     return pg ? pa_to_kva(page_to_pa(pg)) : NULL;
 }
@@ -36,25 +36,33 @@ void larder_init(struct larder *l) {
     spin_lock_init(&l->lock);
 }
 
-// The sessions on the pool, so that it can have their pages back. Taken before one l->lock.
+// The sessions on the pool that cache pages, so that it can have them back. Taken before one
+// l->lock. A session joins once it holds a page, so each on the list paid for a page table.
 static spin_lock_t    g_pooled_lock = SPIN_LOCK_INIT;
 static struct larder *g_pooled;
 
-void larder_use_pool(struct larder *l) {
-    if (l->pooled) return;
+void larder_use_pool(struct larder *l) { l->pooled = true; }
+
+// After a fill, with no lock held.
+static void pooled_join(struct larder *l) {
+    if (!l->pooled || __atomic_load_n(&l->listed, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&l->page_bufs, __ATOMIC_RELAXED) == 0u) return;
     spin_lock(&g_pooled_lock);
-    l->pooled      = true;
-    l->pooled_next = g_pooled;
-    g_pooled       = l;
+    if (!l->listed) {
+        l->pooled_next = g_pooled;
+        g_pooled       = l;
+        __atomic_store_n(&l->listed, true, __ATOMIC_RELEASE);
+    }
     spin_unlock(&g_pooled_lock);
 }
 
 static void pooled_leave(struct larder *l) {
-    if (!l->pooled) return;
+    if (!l->listed) return;
     spin_lock(&g_pooled_lock);
     for (struct larder **at = &g_pooled; *at; at = &(*at)->pooled_next) {
         if (*at == l) { *at = l->pooled_next; break; }
     }
+    l->listed = false;
     spin_unlock(&g_pooled_lock);
 }
 
@@ -756,7 +764,7 @@ static bool page_ensure_array_locked(struct larder *l) {
     l->page = arr; l->page_cap = cap;
     l->page_hash = hh; l->page_nbuckets = nb;
     l->page_qhash = qh; l->page_qnbuckets = nb;
-    l->page_used = 0; l->page_hand = 0;
+    l->page_used = 0; l->page_free = -1; l->page_hand = -1;
     return true;
 }
 
@@ -781,47 +789,75 @@ static struct larder_page_ent *page_find_locked(struct larder *l, u64 qid_path,
     return e && page_live(l, e) ? e : NULL;
 }
 
-// CLOCK second-chance: advance the hand clearing ref bits; the first ref==0 (or an
-// already-free slot) is the victim slot index. Terminates within 2*cap. l->lock held.
+// CLOCK second-chance over the slots with a buffer, which in a full table are all of them:
+// clear ref bits; the first with none (or already free) is the victim. Terminates within two
+// laps. l->lock held.
 static s32 page_clock_evict_locked(struct larder *l) {
-    for (u32 spin = 0; spin < 2u * l->page_cap; spin++) {
-        u32 h = l->page_hand;
-        l->page_hand = (h + 1u) % l->page_cap;
-        struct larder_page_ent *e = &l->page[h];
-        if (!page_live(l, e)) return (s32)h;   // a freed or forgotten slot -- take it
+    for (u32 looks = 0; looks < 2u * l->page_bufs; looks++) {
+        s32 si = l->page[l->page_hand].bnext;
+        l->page_hand = si;
+        struct larder_page_ent *e = &l->page[si];
+        if (!page_live(l, e)) return si;    // a freed or forgotten slot -- take it
         if (e->ref) { e->ref = false; continue; }
-        return (s32)h;                      // ref == 0: the victim
+        return si;                          // ref == 0: the victim
     }
-    return (s32)l->page_hand;               // fallback (all ref-set race; take current)
+    return l->page_hand;                    // fallback (all ref-set race; take current)
 }
 
 // Written under l->lock; larder_reclaim compares the sessions' without it.
 static void page_bufs_set(struct larder *l, u32 n) { __atomic_store_n(&l->page_bufs, n, __ATOMIC_RELAXED); }
 
-static u8 *page_buffer_locked(struct larder *l) {
-    u8 *at = mem_alloc(l, LARDER_PAGE_SIZE, 0);
-    if (at) page_bufs_set(l, l->page_bufs + 1u);
-    return at;
+// A slot with neither buffer nor key: the next install takes it before a fresh one.
+static void page_slot_free_locked(struct larder *l, s32 si) {
+    page_hash_unlink_locked(l, si);
+    page_qhash_unlink_locked(l, si);
+    l->page[si].valid = false;
+    l->page[si].bnext = l->page_free;
+    l->page_free      = si;
+}
+
+// The buffer of a slot just taken for an install, asked for if it kept none. It joins the ring
+// behind the hand, to be looked at last. False: there is none to be had, the slot is free again.
+static bool page_buffer_locked(struct larder *l, struct larder_page_ent *e) {
+    if (e->page) return true;
+    s32 si  = (s32)(e - l->page);
+    e->page = mem_alloc(l, LARDER_PAGE_SIZE, 0);
+    if (!e->page) { page_slot_free_locked(l, si); return false; }
+    if (l->page_hand < 0) {
+        e->bnext = si;
+    } else {
+        e->bnext = l->page[l->page_hand].bnext;
+        l->page[l->page_hand].bnext = si;
+    }
+    l->page_hand = si;
+    page_bufs_set(l, l->page_bufs + 1u);
+    return true;
 }
 
 // Up to `want` page buffers of one session back to the pool, as the CLOCK picks: what an
-// empty slot kept, then what nobody has read since the hand last came by.
+// empty slot kept, then what nobody has read since the hand last came by. Each step gives a
+// page or spends a chance.
 static u32 pages_give_back_locked(struct larder *l, u32 want) {
-    u32 got = 0;
-    for (u32 looks = 0; got < want && l->page_bufs && looks < 2u * l->page_used; looks++) {
-        u32 h = l->page_hand < l->page_used ? l->page_hand : 0;
-        l->page_hand = (h + 1u) % l->page_cap;
-        struct larder_page_ent *e = &l->page[h];
-        if (!e->page) continue;
+    u32 got = 0, chances = LARDER_GIVE_CHANCES;
+    while (got < want && l->page_bufs) {
+        struct larder_page_ent *before = &l->page[l->page_hand];
+        s32 si = before->bnext;
+        struct larder_page_ent *e = &l->page[si];
+        l->page_give_looks++;
         if (page_live(l, e)) {
-            if (e->ref) { e->ref = false; continue; }
+            if (e->ref && chances) {
+                chances--;
+                e->ref       = false;
+                l->page_hand = si;
+                continue;
+            }
             l->page_evictions++;
         }
-        page_hash_unlink_locked(l, (s32)h);
-        page_qhash_unlink_locked(l, (s32)h);
-        e->valid = false;
+        if (e == before) l->page_hand = -1;
+        else             before->bnext = e->bnext;
         mem_free(l, e->page, LARDER_PAGE_SIZE);
         e->page = NULL;
+        page_slot_free_locked(l, si);
         page_bufs_set(l, l->page_bufs - 1u);
         got++;
     }
@@ -829,26 +865,24 @@ static u32 pages_give_back_locked(struct larder *l, u32 want) {
 }
 
 // The pool's step before it refuses an allocation (capacity_set_reclaim): a cached page can
-// be read again, and what is asked for cannot wait. The session that holds the most gives
-// first, so that nobody's hoard outlives another's few pages. A fill never comes here
+// be read again, and what is asked for cannot wait. The session that holds the most gives, so
+// that nobody's hoard outlives another's few pages. One session a call, and the caller asks
+// again while it is short, so the lock is let go between. A fill never comes here
 // (alloc_user_pages_spare), so no caller holds an l->lock.
 static u32 larder_reclaim(u32 want) {
-    u32 got = 0, gave = 1;
+    struct larder *most = NULL;
+    u32 bufs = 0, got = 0;
+    if (want < LARDER_GIVE_MIN) want = LARDER_GIVE_MIN;
+    if (want > LARDER_GIVE_MAX) want = LARDER_GIVE_MAX;
     spin_lock(&g_pooled_lock);
-    while (got < want && gave) {
-        struct larder *most = NULL;
-        u32 bufs = 0;
-        gave = 0;
-        for (struct larder *l = g_pooled; l; l = l->pooled_next) {
-            u32 n = __atomic_load_n(&l->page_bufs, __ATOMIC_RELAXED);
-            if (n > bufs) { bufs = n; most = l; }
-        }
-        if (most) {
-            spin_lock(&most->lock);
-            gave = pages_give_back_locked(most, want - got);
-            spin_unlock(&most->lock);
-        }
-        got += gave;
+    for (struct larder *l = g_pooled; l; l = l->pooled_next) {
+        u32 n = __atomic_load_n(&l->page_bufs, __ATOMIC_RELAXED);
+        if (n > bufs) { bufs = n; most = l; }
+    }
+    if (most) {
+        spin_lock(&most->lock);
+        got = pages_give_back_locked(most, want);
+        spin_unlock(&most->lock);
     }
     spin_unlock(&g_pooled_lock);
     return got;
@@ -904,7 +938,10 @@ static struct larder_page_ent *page_install_slot_locked(struct larder *l,
     struct larder_page_ent *e = page_key_slot_locked(l, qid_path, page_index);
     if (e) return e;                           // overwrite (revalidate; key/bucket kept)
     s32 si;
-    if (l->page_used < l->page_cap) {
+    if (l->page_free >= 0) {
+        si = l->page_free;                     // one whose buffer went back, or never came
+        l->page_free = l->page[si].bnext;
+    } else if (l->page_used < l->page_cap) {
         si = (s32)l->page_used++;              // fresh slot (KP_ZERO'd, hnext = -1)
     } else {
         si = page_clock_evict_locked(l);       // full: CLOCK-pick a victim to reuse
@@ -949,18 +986,9 @@ void larder_page_install(struct larder *l, u64 seq0, u64 qid_path, u64 page_inde
     // leaves below l->lock), so it is safe under the spinlock. A failure skips the
     // install (best-effort; the RPC already served the bytes -- I-38 never depends
     // on a fill). Only a cacheable client reaches here, so netd allocates no pages.
-    if (!e->page) {
-        e->page = page_buffer_locked(l);
-        if (!e->page) {
-            // OOM on a not-yet-valid slot (fresh/reused): unlink it from BOTH indexes
-            // (kept in lockstep) so a later install of the same key does not double-link
-            // a bucket. Its key is already set; it stays !valid + unlinked (a free slot
-            // the CLOCK reuses).
-            page_hash_unlink_locked(l, (s32)(e - l->page));
-            page_qhash_unlink_locked(l, (s32)(e - l->page));
-            spin_unlock(&l->lock);
-            return;
-        }
+    if (!page_buffer_locked(l, e)) {
+        spin_unlock(&l->lock);
+        return;
     }
     // key (qid_path/page_index) is already set by page_install_slot_locked.
     larder_pagecopy(e->page, data, len);
@@ -973,6 +1001,7 @@ void larder_page_install(struct larder *l, u64 seq0, u64 qid_path, u64 page_inde
                                    // own bypass upgrades to the normal cvers gate
     l->page_installs++;
     spin_unlock(&l->lock);
+    pooled_join(l);
 }
 
 // Under l->lock, with page_off < LARDER_PAGE_SIZE and len <= the room after it.
@@ -999,14 +1028,7 @@ static void page_install_own_locked(struct larder *l, u64 qid_path, u64 page_ind
         return;
     }
     struct larder_page_ent *e = page_install_slot_locked(l, qid_path, page_index);
-    if (!e->page) {
-        e->page = page_buffer_locked(l);
-        if (!e->page) {
-            page_hash_unlink_locked(l, (s32)(e - l->page));
-            page_qhash_unlink_locked(l, (s32)(e - l->page));
-            return;
-        }
-    }
+    if (!page_buffer_locked(l, e)) return;
     larder_pagecopy(e->page, data, len);
     e->cvers     = 0;
     e->valid_len = len;
@@ -1028,6 +1050,7 @@ void larder_page_install_own(struct larder *l, u64 qid_path, u64 page_index,
     page_install_own_locked(l, qid_path, page_index, page_off, data, len,
                             &larder_by_number);
     spin_unlock(&l->lock);
+    pooled_join(l);
 }
 
 bool larder_page_install_own_run(struct larder *l, u64 seq0, u64 qid_path,
@@ -1053,6 +1076,7 @@ bool larder_page_install_own_run(struct larder *l, u64 seq0, u64 qid_path,
                                     buf + (s - off), (u32)(e2 - s), writer);
         spin_unlock(&l->lock);
     }
+    pooled_join(l);
     if (!hit) return true;
     spin_lock(&l->lock);
     l->page_own_skips++;
@@ -1257,7 +1281,8 @@ void larder_destroy(struct larder *l) {
         l->page_nbuckets = 0;
         l->page_qnbuckets = 0;
         l->page_used = 0;
-        l->page_hand = 0;
+        l->page_free = -1;
+        l->page_hand = -1;
         page_bufs_set(l, 0);
     }
     spin_unlock(&l->lock);

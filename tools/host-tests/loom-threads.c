@@ -107,6 +107,7 @@ static void loom_drop_pin_settling(struct Loom *l, struct Burrow *b) {
 // ---- threads, sleep and wakeup
 struct Thread {
     bool woken;
+    struct Proc *proc;                       // none: nothing here is stopped or dies
     pthread_t pt;
     u32 defer_depth;
     struct poll_defer_chain lock_owed;
@@ -197,6 +198,8 @@ int wakeup(struct Rendez *r) {
 }
 static bool irqs_masked(void) { return false; }
 static bool thread_die_pending(const struct Thread *t) { (void)t; return false; }
+static bool proc_stop_requested(const struct Proc *p) { (void)p; return false; }
+static int proc_stop_sleeper_park(struct Thread *t) { (void)t; return 0; }
 static bool sched_yield_hint(void) {
     sched_yield();
     return true;

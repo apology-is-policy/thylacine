@@ -59,8 +59,9 @@ session's send buffer are `kmalloc` blocks, about 70 KiB for the smallest. An un
 attacher pays for them out of the pool and on his account's `CLASS_META`
 (`p9_session_charge`), before anything is allocated, and is refused with `-T_E_NOMEM`.
 The charge is a value the attach holds until the session exists
-(`p9_attached_take_charge`), and `attached_destroy_inner` returns it. Witness:
-`sys_attach_9p.session_is_paid_for`. An exempt attacher pays nothing: login's one
+(`p9_attached_take_charge`), and `attached_destroy_inner` returns it. Witnesses:
+`sys_attach_9p.session_is_paid_for` and, for a connection and a bulk session's second
+buffer, `9p_srvconn_transport.session_is_paid_for`. An exempt attacher pays nothing: login's one
 session per home is the reserve's.
 
 ## The create ends are the conn's (2026-10-19, B-3e M7)

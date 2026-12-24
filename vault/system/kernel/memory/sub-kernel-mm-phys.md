@@ -37,10 +37,11 @@ table lists it as a trigger surface in its own right.
 
 - `alloc_pages(order, flags)` → `struct page *` or NULL (OOM /
   order > `MAX_ORDER` = 18). Magazine first (orders 0 and 9 only),
-  buddy fallback, and before a refusal once more after every CPU's
-  magazines went back to the buddy. `KP_ZERO` zeroes via the direct map and then
+  buddy fallback, and before a refusal one last try with every CPU's
+  magazines back in the buddy, unless the caller said `KP_NOWAIT`: it can
+  do without. `KP_ZERO` zeroes via the direct map and then
   `dsb ish` (F5) so a second CPU mapping the same PA through a
-  different VA sees zeroes. `KP_DMA`/`KP_NOWAIT`/`KP_COMPLETE` are
+  different VA sees zeroes. `KP_DMA`/`KP_COMPLETE` are
   accepted no-ops.
 - `free_pages(p, order)` — magazine first (`mag_free` returns false
   for non-magazine orders), buddy fallback. NULL is a no-op. A `PG_USER`
@@ -145,10 +146,21 @@ count: a peer may refill its set the moment the drain lets go.
 **What is parked is free memory** (2026-12-24). A CPU keeps up to 16 blocks of each of
 the two orders, so 32 MiB in 2 MiB blocks: on eight CPUs 256 MiB, which is the whole
 least reserve. The user pool counts such a block as returned, and the buddy can neither
-split it nor merge it. So `alloc_pages` does not refuse while anything is parked: it
-drains every set and asks the buddy once more. One retry, for a peer may take what came
-back. The cost is a refused request's own, 32 frees for each CPU at the most, and the
-peers' next allocation, which refills. Witness: `phys.parked_blocks_come_back`.
+split it nor merge it. So before it refuses, `alloc_pages` makes a last try
+(`mag_alloc_last`): it raises `g_mag_short`, drains every set and asks the buddy. While
+the count is up nothing is parked: a refill takes the one block its caller wants, and a
+free goes past the magazine. A set's owner reads the count under the set's lock, and the
+drain takes that lock after the count rose, so no set it has emptied fills again. A refusal
+therefore says that no free memory made a block of that order, however many allocators run
+short together. Asking the buddy again only when the caller's own drain had moved something
+was not enough: of two that drain at once, the second finds the sets empty and the blocks in
+the buddy, and was refused (audit round 10, F5).
+
+The last try costs up to 32 frees for each CPU, and the peers their fast path while it
+lasts. A caller that has another way does not ask for it (`KP_NOWAIT`): a Larder's fills
+([[sub-kernel-larder]]) and the staging buffer of a file fault, which falls back to a page
+at a time. Witnesses: `phys.parked_blocks_come_back`, and for the race the host model
+([[gate-magazines-tsan]]), whose zone has no page more than its owners can hold.
 
 **The account ledger (MM-1).** `alloc_user_pages` sponsors its block to the current account and `alloc_user_pages_for` to a named one. `free_pages` refunds it before clearing PG_USER, since the ledger reads that flag. `struct page` stays 48 bytes: `holder` is a union of `slab_cache` and `sponsor`, told apart by PG_SLAB and PG_SPONSORED. [[sub-kernel-accounts]]. `phys_block_pages_for_test` walks every frame so a test can hold the ledger to the blocks that exist, and `holder` is the one overlay in `struct page`, its flags saying which member it is.
 
@@ -476,8 +488,6 @@ made); and that the exempt path only ever ADDS to the count.
   returns a void* that's a cast load PA — TTBR0 identity-maps…";
   "returns PA-as-void*") while phys.c documents the P3-Bb KVA
   correctly — header-vs-body partial update in code.
-- `page.h`'s `KP_NOWAIT` comment still says "implicit at v1.0 (no
-  scheduler)".
 
 ## Provenance
 

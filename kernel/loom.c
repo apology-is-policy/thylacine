@@ -3709,8 +3709,12 @@ static void loom_wait_for_completions(struct Loom *l, u32 min_complete,
             int ss = sleep(&r, loom_cqw_cond, &pw);
             poll_waiter_list_unregister(&pw);
             if (ss == SLEEP_INTR) break;   // #811: ENTER caller's Proc group-terminating
-            // sleep() asks about death behind its cond alone, and those wakes can keep that true.
-            if (thread_die_pending(current_thread())) break;
+            // sleep() asks about death and a stop behind its cond alone, and those wakes can keep
+            // that true. The hook is off the list, so nobody walks a parked thread's.
+            struct Thread *self = current_thread();
+            if (thread_die_pending(self)) break;
+            if (self->proc && proc_stop_requested(self->proc) &&
+                proc_stop_sleeper_park(self) == SLEEP_INTR) break;
             woken = true;
             continue;                       // woken by a posted CQE -> re-sample
         }

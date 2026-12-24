@@ -69,11 +69,17 @@ static inline int my_cpu(void) {
     return c < NCPUS ? (int)c : 0;
 }
 
+// Allocators on their last try before a refusal (mag_alloc_last). While there is one, nothing is
+// parked: a refill takes the one block its caller wants, and a free goes to the buddy. Read
+// under a set's lock, which the drain takes after the count rose, so no set fills again behind it.
+static u32 g_mag_short;
+static bool mag_short(void) { return __atomic_load_n(&g_mag_short, __ATOMIC_RELAXED) != 0u; }
+
 // Refill a magazine to half full. Called when count == 0; partial
 // refill on OOM is OK — the caller will return NULL and the next
 // allocation will retry.
 static void mag_refill(struct magazine *m, unsigned order) {
-    int target = MAGAZINE_SIZE / 2;
+    int target = mag_short() ? 1 : MAGAZINE_SIZE / 2;
     while (m->count < target) {
         struct page *p = buddy_alloc(&g_zone0, order);
         if (!p) break;
@@ -147,6 +153,11 @@ bool mag_free(struct page *p, unsigned order) {
     spin_lock(&pc->lock);
     struct magazine *m = &pc->mags[idx];
     ASSERT_OR_DIE((unsigned)m->count <= MAGAZINE_SIZE, "mag_free: count corrupt");
+    if (mag_short()) {
+        spin_unlock(&pc->lock);
+        spin_unlock_irqrestore(NULL, s);
+        return false;
+    }
     if (m->count == MAGAZINE_SIZE) {
         mag_drain(m, mag_idx_to_order(idx));
     }
@@ -160,8 +171,7 @@ bool mag_free(struct page *p, unsigned order) {
 // at a time, IRQs masked), so it is safe while peers allocate: the owner's
 // fast path holds the same lock. What it cannot give is a stable global
 // count -- a peer may refill its set the moment the drain lets go.
-u32 magazines_drain_all(void) {
-    u32 blocks = 0;
+void magazines_drain_all(void) {
     for (u32 cpu = 0; cpu < NCPUS; cpu++) {
         struct percpu_data *pc = &g_percpu[cpu];
         irq_state_t s = spin_lock_irqsave(&pc->lock);
@@ -171,10 +181,16 @@ u32 magazines_drain_all(void) {
             while (m->count > 0) {
                 struct page *p = m->entries[--m->count];
                 buddy_free(&g_zone0, p, order);
-                blocks++;
             }
         }
         spin_unlock_irqrestore(&pc->lock, s);
     }
-    return blocks;
+}
+
+struct page *mag_alloc_last(unsigned order) {
+    __atomic_fetch_add(&g_mag_short, 1u, __ATOMIC_RELAXED);
+    magazines_drain_all();
+    struct page *p = buddy_alloc(&g_zone0, order);
+    __atomic_fetch_sub(&g_mag_short, 1u, __ATOMIC_RELAXED);
+    return p;
 }
