@@ -1266,7 +1266,7 @@ static const char *share_retention(const struct share_pay *f) {
     const char *error = NULL;
     struct Proc *s = f->server;
     struct Burrow *small = NULL;
-    u64 id[64] = { 0 };
+    u64 id[64];
 #define SR(c, msg) do { if (!(c)) { error = msg; goto done; } } while (0)
     s64 va = sys_burrow_attach_for_proc(s, 3u * PAGE_SIZE);      // a block of four pages
     SR(va > 0, "a region");
