@@ -228,14 +228,21 @@ int stalk_stat(struct Proc *p, struct Spoor *start,
 int stalk_cross_mounts(struct Proc *p, struct Spoor *probe, struct Spoor **out,
                        bool *crossed_pheno, int *why);
 
+// Is this T_E_* a shortage of handles, fids or memory? A union skips a member that is
+// broken. One that could not be asked for want of these is whole, and may hold the name:
+// the next member's entry would be a file the path does not name, and a listing without
+// the member is short. So a shortage ends a union's search, open or listing.
+bool stalk_shortage(int why);
+
 // stalk_union_has_child (UM) -- does the directory `dir` (a crossed member root)
 // contain an entry named `name` (length `namelen`, NOT NUL-terminated)? A raw
 // Dev.walk existence probe: NO permission check and NO symlink expansion (dedup
 // is about NAME PRESENCE, not access). Used by the union readdir merge to drop a
 // later member's entry whose name an earlier member already provides (first-
 // member-wins). Returns 1 when present, 0 on any miss / walk failure / over-long
-// name, -T_E_INTR when a caught note or a death ended the probe (the caller then
-// ends its call with it).
+// name, -T_E_INTR when a caught note or a death ended the probe, -T_E_MFILE,
+// -T_E_NFILE or -T_E_NOMEM when it could not be made for want of a fid or memory (the
+// caller then ends its call with it).
 int stalk_union_has_child(struct Proc *p, struct Spoor *dir,
                           const char *name, u32 namelen);
 

@@ -157,12 +157,13 @@ static void stalk_unwind(struct Spoor **trail, int depth) {
 // Used for both the 0-component quarry (clone of `start`) and every mount cross
 // (clone of the mount source). On NULL, *why (when given) is the reason the Dev
 // recorded (dev_walk_failed: a full fid table's ENFILE, a caught note's EINTR),
-// else EIO: the clone binds a fresh fid, so it meets every refusal a walk does.
+// ENOMEM for the clone itself, else EIO: the clone binds a fresh fid, so it meets
+// every refusal a walk does.
 static struct Spoor *clone_walk_zero(struct Spoor *src, int *why) {
     if (why) *why = T_E_IO;
     if (!src || !src->dev || !src->dev->walk) return NULL;
     struct Spoor *q = spoor_clone(src);
-    if (!q) return NULL;
+    if (!q) { if (why) *why = T_E_NOMEM; return NULL; }
     int reason = 0;
     struct Walkqid *w = dev_walk(src, q, (const char **)0, 0, &reason);
     // Validate the reply shape with the same rigor as the main resolution loop
@@ -287,6 +288,10 @@ bool stalk_call_ended(void) {
     return t && (t->note_call_unwound || thread_die_pending(t));
 }
 
+bool stalk_shortage(int why) {
+    return why == T_E_MFILE || why == T_E_NFILE || why == T_E_NOMEM;
+}
+
 // stalk_union_has_child (UM) -- raw Dev.walk existence probe for the union
 // readdir dedup (see stalk.h). Mirrors the per-component walk's three miss-path
 // cleanups exactly (NULL / reuse-violation share the parent aux -> detach+unref;
@@ -294,8 +299,9 @@ bool stalk_call_ended(void) {
 // asks only whether the NAME is present, so an earlier member's entry shadows a
 // later member's same-named entry regardless of access or link-ness. A member that
 // cannot answer reads as not holding the name: the later entry is still listed, so a
-// listing may show a name twice and never loses one to a member that could not say.
-// A probe a caught note or a death ended answers -T_E_INTR (stalk_call_ended).
+// listing may show a name twice. A probe the caller had no fid or memory for
+// (stalk_shortage) answers that instead, and one a caught note or a death ended
+// -T_E_INTR (stalk_call_ended).
 int stalk_union_has_child(struct Proc *p, struct Spoor *dir,
                           const char *name, u32 namelen) {
     (void)p;
@@ -307,12 +313,14 @@ int stalk_union_has_child(struct Proc *p, struct Spoor *dir,
     nb[namelen] = '\0';
 
     struct Spoor *nc = spoor_clone(dir);
-    if (!nc)                                               return 0;
+    if (!nc)                                               return -T_E_NOMEM;
     const char *names[1] = { nb };
-    struct Walkqid *w = dir->dev->walk(dir, nc, names, 1);
+    int why = 0;
+    struct Walkqid *w = dev_walk(dir, nc, names, 1, &why);
     if (!w) {
         nc->aux = NULL; spoor_unref(nc);
-        return stalk_call_ended() ? -T_E_INTR : 0;
+        if (stalk_call_ended()) return -T_E_INTR;
+        return stalk_shortage(why) ? -why : 0;
     }
     if (w->spoor != nc) { walkqid_free(w); nc->aux = NULL; spoor_unref(nc); return 0; }
     int found = (w->nqid == 1);
@@ -449,33 +457,39 @@ static struct union_snap *stalk_build_union_snap(struct Proc *p,
     snap->point = point;
     spoor_ref(point);
     snap->n = 0;
+    int why = 0;
     for (int k = 0; k <= um.n; k++) {
-        // A member skipped for a caught note would leave the fd's listing short
-        // for its life: the open fails instead (ARCH 8.8.3).
-        if (stalk_call_ended()) {
+        // A member skipped for a caught note, or for a shortage that passes, would
+        // leave the fd's listing short for its life: the open fails instead (ARCH 8.8.3).
+        bool ended = stalk_call_ended();
+        if (ended || stalk_shortage(why)) {
             union_members_release(&um);
             union_snap_free(snap);
-            *errp = T_E_INTR;
+            *errp = ended ? T_E_INTR : why;
             return NULL;
         }
         if (k == um.n) break;
-        struct Spoor *root = stalk_cross_src(p, um.src[k], um.flags[k], NULL, NULL);  // pheno irrelevant to readdir
+        struct Spoor *root = stalk_cross_src(p, um.src[k], um.flags[k], NULL, &why);  // pheno irrelevant to readdir
         if (!root)                              continue;        // cross hole -> skip (Plan 9)
         if (!(root->qid.type & QTDIR)) { spoor_clunk(root); continue; }  // non-directory member
         if (root->dev && root->dev->perm_enforced) {            // R-gate (F2): deny -> SKIP
             struct t_stat st;
-            if (spoor_stat_native(root, &st) != 0 ||
-                perm_check(p, &st, PERM_R) != 0) { spoor_clunk(root); continue; }
+            int sr = spoor_stat_native(root, &st);
+            if (sr != 0) why = stalk_err_code(sr);
+            if (sr != 0 || perm_check(p, &st, PERM_R) != 0) { spoor_clunk(root); continue; }
         }
         if (!root->dev || !root->dev->open) { spoor_clunk(root); continue; }
         // R2-F1: mint the UNOPENED walkable clone BEFORE opening. A 9P server
         // rejects a Twalk from an OPENED fid (Stratum h_walk is_open -> EINVAL),
         // so the readdir dedup probe cannot reuse the opened member; clone_walk_
         // zero mints an independent 0-walk fid off the still-unopened root.
-        struct Spoor *walkable = clone_walk_zero(root, NULL);
+        struct Spoor *walkable = clone_walk_zero(root, &why);
         if (!walkable)                      { spoor_clunk(root); continue; }
         struct Spoor *op = root->dev->open(root, 0 /* OREAD */); // opened fid for readdir
-        if (!op)          { spoor_clunk(walkable); spoor_clunk(root); continue; }
+        if (!op) {
+            why = stalk_err_code((int)spoor_open_errno(root));
+            spoor_clunk(walkable); spoor_clunk(root); continue;
+        }
         if (op != root) spoor_clunk(root);   // Dev.open replaced the Spoor -> adopt the opened one
         snap->m[snap->n].opened   = op;
         snap->m[snap->n].walkable = walkable;
@@ -997,11 +1011,12 @@ struct Spoor *stalk(struct Proc *p, struct Spoor *start,
 // on the held source), then per-member X-search + directory-type + walk; return
 // the FIRST member's resolved child (ref-held, its qid set), or NULL when no
 // member has a searchable entry for the name. Plan 9 union skip semantics: a
-// member that FAILS TO CROSS (UM-8 F8: a dead session / transient clone OOM),
+// member that FAILS TO CROSS (UM-8 F8: a dead session),
 // is not a directory, denies X-search, or lacks the component is SKIPPED (not
 // an error) -- unlike a lone directory, where an X denial is EACCES; only
-// exhausting all members is a miss (the caller reports ENOENT). *errp is set on an
-// allocation failure (a cross failure is skipped, F8), and when no member held the
+// exhausting all members is a miss (the caller reports ENOENT). *errp is set when
+// the caller had no fid or memory to ask a member (stalk_shortage: no skip, the next
+// member's entry would be a file the path does not name), and when no member held the
 // name and one could not say, since "absent" is then not known (union_walk_failure).
 // An ordinary all-miss leaves *errp 0. The phenotype of the WINNING member (only) is OR'd into
 // *crossed_pheno -- a losing member's Linux mount must not stamp a resolution
@@ -1026,13 +1041,14 @@ static struct Spoor *stalk_union_child(struct Proc *p, struct Spoor *union_base,
         // Cross the EXACT snapshot source (never a re-derived index -- F4).
         int lw = T_E_IO;
         struct Spoor *leaf = stalk_cross_src(p, um.src[k], um.flags[k], &member_pheno, &lw);
-        // UM-8 F8: a member that fails to cross (a dead 9P session, a transient
-        // clone OOM) is SKIPPED -- matching the readdir merge and Plan 9's union
+        // UM-8 F8: a member that fails to cross (a dead 9P session) is
+        // SKIPPED -- matching the readdir merge and Plan 9's union
         // skip-on-error -- NOT a hard failure of the whole walk, which hid a
         // name held by a LATER member behind an earlier member's fault. With no
         // other member holding the name, though, "absent" is not known: the tree's
         // other cross failure says the same (stalk_union_create_member).
         if (!leaf) {
+            if (stalk_shortage(lw)) { *errp = lw; break; }
             failed = union_walk_failure(failed, lw);
             continue;
         }
@@ -1049,8 +1065,10 @@ static struct Spoor *stalk_union_child(struct Proc *p, struct Spoor *union_base,
         if (leaf->dev && leaf->dev->perm_enforced) {
             struct t_stat st;
             int sr = spoor_stat_native(leaf, &st);
-            if (sr != 0) failed = union_walk_failure(failed, stalk_err_code(sr));
-            if (sr != 0 || perm_check(p, &st, PERM_X) != 0) {
+            int se = sr != 0 ? stalk_err_code(sr) : 0;
+            if (stalk_shortage(se)) { spoor_clunk(leaf); *errp = se; break; }
+            if (se != 0) failed = union_walk_failure(failed, se);
+            if (se != 0 || perm_check(p, &st, PERM_X) != 0) {
                 spoor_clunk(leaf); continue;
             }
         }
@@ -1064,8 +1082,10 @@ static struct Spoor *stalk_union_child(struct Proc *p, struct Spoor *union_base,
         int why = 0;
         struct Walkqid *w = dev_walk(leaf, nc, names, 1, &why);
         if (!w) {
+            nc->aux = NULL; spoor_unref(nc); spoor_clunk(leaf);
+            if (stalk_shortage(why)) { *errp = why; break; }
             failed = union_walk_failure(failed, why);
-            nc->aux = NULL; spoor_unref(nc); spoor_clunk(leaf); continue;
+            continue;
         }
         if (w->spoor != nc) {
             walkqid_free(w); nc->aux = NULL; spoor_unref(nc); spoor_clunk(leaf); continue;
@@ -1093,8 +1113,8 @@ static struct Spoor *stalk_union_child(struct Proc *p, struct Spoor *union_base,
 // that fails to cross / is not a directory / denies X-search / lacks the name
 // is SKIPPED (not an error). Returns the ref-held member (mount-point name
 // transplanted -- #66/I-33) or NULL when no member holds the name (the caller
-// answers -T_E_NOENT). *errp is set on an allocation failure, when no member
-// held the name and one could not say (union_walk_failure), and to T_E_INTR when
+// answers -T_E_NOENT). *errp is set at a shortage of the caller's (stalk_shortage),
+// when no member held the name and one could not say (union_walk_failure), and to T_E_INTR when
 // a caught note or a death ended the search (stalk_call_ended).
 struct Spoor *stalk_union_member_holding(struct Proc *p, struct Spoor *point,
                                          const char *leafname, int *errp) {
@@ -1111,6 +1131,7 @@ struct Spoor *stalk_union_member_holding(struct Proc *p, struct Spoor *point,
         int mw = T_E_IO;
         struct Spoor *mroot = stalk_cross_src(p, um.src[k], um.flags[k], NULL, &mw);
         if (!mroot) {                                      // F8: cross-fail -> skip
+            if (stalk_shortage(mw)) { *errp = mw; break; }
             failed = union_walk_failure(failed, mw);
             continue;
         }
@@ -1123,8 +1144,10 @@ struct Spoor *stalk_union_member_holding(struct Proc *p, struct Spoor *point,
         if (mroot->dev && mroot->dev->perm_enforced) {
             struct t_stat st;
             int sr = spoor_stat_native(mroot, &st);
-            if (sr != 0) failed = union_walk_failure(failed, stalk_err_code(sr));
-            if (sr != 0 || perm_check(p, &st, PERM_X) != 0) { spoor_clunk(mroot); continue; }
+            int se = sr != 0 ? stalk_err_code(sr) : 0;
+            if (stalk_shortage(se)) { spoor_clunk(mroot); *errp = se; break; }
+            if (se != 0) failed = union_walk_failure(failed, se);
+            if (se != 0 || perm_check(p, &st, PERM_X) != 0) { spoor_clunk(mroot); continue; }
         }
         if (!mroot->dev || !mroot->dev->walk) { spoor_clunk(mroot); continue; }
         // Existence probe: walk `leafname` in this member. Cleanup mirrors the
@@ -1136,8 +1159,10 @@ struct Spoor *stalk_union_member_holding(struct Proc *p, struct Spoor *point,
         int why = 0;
         struct Walkqid *w = dev_walk(mroot, nc, names, 1, &why);
         if (!w) {
+            nc->aux = NULL; spoor_unref(nc); spoor_clunk(mroot);
+            if (stalk_shortage(why)) { *errp = why; break; }
             failed = union_walk_failure(failed, why);
-            nc->aux = NULL; spoor_unref(nc); spoor_clunk(mroot); continue;
+            continue;
         }
         if (w->spoor != nc) {
             walkqid_free(w); nc->aux = NULL; spoor_unref(nc); spoor_clunk(mroot); continue;

@@ -4658,6 +4658,7 @@ struct test_case g_tests[] = {
     { "stalk.walk_failure_keeps_its_errno", test_stalk_walk_failure_keeps_its_errno, false, NULL },
     { "stalk.create_refuses_on_a_failed_walk", test_stalk_create_refuses_on_a_failed_walk, false, NULL },
     { "stalk.union_walk_failure",      test_stalk_union_walk_failure,      false, NULL },
+    { "stalk.union_shortage_is_no_hole", test_stalk_union_shortage_is_no_hole, false, NULL },
     { "stalk.walk_failure_on_the_rewalk", test_stalk_walk_failure_on_the_rewalk, false, NULL },
     { "stalk.spawn_reports_the_walk_reason", test_stalk_spawn_reports_the_walk_reason, false, NULL },
     { "stalk.fused_failure_keeps_the_x_gate", test_stalk_fused_failure_keeps_the_x_gate, false, NULL },

@@ -4772,7 +4772,7 @@ static s64 spoor_create_install(struct Proc *p, struct Spoor *src,
                 // width: both callers refused a name past SYS_WALK_OPEN_NAME_MAX
                 int hc = stalk_union_has_child(p, src, name_scratch, (u32)name_len_raw);
                 if (hc > 0)      deny = -T_E_EXIST;
-                else if (hc < 0) deny = hc;     // a caught note ended the probe
+                else if (hc < 0) deny = hc;     // the probe was ended, or not made
             }
             spoor_clunk(src);
             return deny;
@@ -5303,8 +5303,11 @@ static s64 sys_fsync_handler(u64 fd_raw, u64 datasync_raw) {
 //
 // A member that fails to cross (a HOLE), is not a directory, or lacks a
 // .readdir slot is SKIPPED (Plan 9 union skip semantics), never a hard failure
-// of the whole listing. `out` is filled with whole dirents up to `want`; the
-// return is the byte count (> 0), 0 at end-of-directory, or -T_E_NOMEM/-T_E_IO.
+// of the whole listing. A shortage of the caller's (stalk_shortage) is no hole: the
+// listing ends there, since a dedup probe that is not made moves every later ordinal by
+// one and the next page would pass over a name. `out` is filled with whole dirents up to
+// `want`; the return is the byte count (> 0), 0 at end-of-directory, or the reason it
+// ended with nothing.
 enum { UNION_RD_TMP = 2048 };   // per-member read batch (kmalloc, off-stack)
 
 // `p` is the resolving Proc (its Territory holds the union's mount table);
@@ -5331,10 +5334,10 @@ s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
     u64  idx    = 0;      // 0-based index into the merged-dedup sequence
     long outlen = 0;      // bytes written to `out`
     bool full   = false;
-    // A caught note or a death ended a member's read or a dedup probe: no later
-    // member is read (ARCH 8.8.3), and what was emitted is the merged sequence's
+    // A caught note, a death or a shortage ended a member's read or a dedup probe: no
+    // later member is read (ARCH 8.8.3), and what was emitted is the merged sequence's
     // own prefix.
-    bool ended  = false;
+    s64  ended  = 0;
 
     for (int k = 0; k < nmembers && !full && !ended; k++) {
         struct Spoor *m = members[k].opened;   // the OREAD fid -- readdir
@@ -5346,7 +5349,8 @@ s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
         for (;;) {
             long got = m->dev->readdir(m, tmp, UNION_RD_TMP, moff);
             if (got <= 0) {                                // member EOD / error
-                ended = got < 0 && stalk_call_ended();
+                if (got < 0 && stalk_call_ended())                 ended = -T_E_INTR;
+                else if (stalk_shortage(stalk_err_code((int)got))) ended = got;
                 break;
             }
             long pos = 0;
@@ -5371,7 +5375,7 @@ s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
                     if (mj && (mj->qid.type & QTDIR))
                         dup = stalk_union_has_child(p, mj, nm, nlen);
                 }
-                if (dup < 0) { ended = true; break; }
+                if (dup < 0) { ended = dup; break; }
 
                 if (!dup) {
                     if (idx >= in_ordinal) {
@@ -5404,7 +5408,7 @@ s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
     // silently truncate the listing. Unreachable at want >= 2048 (a dirent is
     // <= 24 + 255); the guard bounds a pathological tiny buffer.
     if (full && outlen == 0)                         return -T_E_INVAL;
-    if (ended && outlen == 0)                        return -T_E_INTR;
+    if (ended && outlen == 0)                        return ended;
     return (s64)outlen;   // 0 => nothing at/after in_ordinal => end-of-directory
 }
 
