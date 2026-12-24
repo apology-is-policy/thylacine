@@ -23,6 +23,14 @@ needed the operator.
 
 ---
 
+## 2026-12-24 (corona, 14:35Z-15:03Z): the second audit, and a fix that cost a slow program its window
+
+- **HI-3's audit round 2 is closed on `da7983f37`** (`corona/transcript-text`): no P0 or P1, one P2, three P3, all fixed. It read only the fixes of round 1. It was not dirty, so HI-3's audit is done; what is owed is its first run in a guest.
+- **The P2 was my fix of an hour before.** To keep a click with its position, the full event queue held on to the position before every wheel step as well. With the mouse moving between the steps, a program that stops reading lost its window after 64 steps instead of 128. My exhaustive test could not see it: it asked whether an event acted in the wrong place, never how long a slow program lasts. That is a test of its own now.
+- **The third way in**: a click and a key wait for a half-drawn frame since round 1, but the `inspect` action comes by another road and did not.
+- **A finding half withdrawn**: a drag held at the edge was said to run on through a trusted episode. It takes one step at most, because the compositor answers nothing meanwhile and a drag steps only when its last step is on the screen. While its tile was hidden it did run on, and that is fixed.
+- **Evidence**: 670 halcyond, 167 tapestryd, 263 libhalcyon, 7 textnav and 272 Nora host tests; the guest shapes compile; 12 planted faults, all red; the scenario passes against a scripted session and is red under each of 23 faults. **Not run in a guest.**
+
 ## 2026-12-24 (corona, 14:15Z-14:34Z): the audit's round closed, and what its tests could not see
 
 - **HI-3's audit round 1 is closed on `4f6d011b9`** (`corona/transcript-text`): the P1, the five P2 and nine of the ten P3 are fixed. The tenth, that the terminal drops combining marks, is written down as a limit and queued as a feature (S29-445). The round was dirty, so a second one runs on the fixes.
