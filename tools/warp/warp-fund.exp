@@ -26,12 +26,13 @@ if {![info exists ::env(LS_CI_BOOT_TIMEOUT)] || $::env(LS_CI_BOOT_TIMEOUT) < 900
 source $repo/tools/interactive/lib.exp
 lc_require_image {shell}
 
+# warp-prove.exp's own working copies: one prover, one pool, and the GL host is short of disk.
 file mkdir $work
-file delete -force $work/pool-fund.img $work/disk-fund.img
-exec cp --sparse=always $repo/build/fixtures/pool.img $work/pool-fund.img
-exec cp $repo/build/disk.img $work/disk-fund.img
-set ::env(THYLACINE_POOL_IMG) $work/pool-fund.img
-set ::env(THYLACINE_DISK_IMG) $work/disk-fund.img
+file delete -force $work/pool-prove.img $work/disk-prove.img
+exec cp --sparse=always $repo/build/fixtures/pool.img $work/pool-prove.img
+exec cp $repo/build/disk.img $work/disk-prove.img
+set ::env(THYLACINE_POOL_IMG) $work/pool-prove.img
+set ::env(THYLACINE_DISK_IMG) $work/disk-prove.img
 
 lc_boot
 lc_login michael correct-horse-battery-staple-v1
