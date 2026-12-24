@@ -36,7 +36,15 @@ needed the operator.
   `vma.c`: green, and red without either guard.
 - The hook's first host run stopped at once: before there is a current thread, "nobody is watching"
   and "no thread" are the same NULL. It asks for a reader first now.
-- `vma_free_freed`, whose answer nobody read, is gone. **Nothing here has booted.**
+- `vma_free_freed`, whose answer nobody read, is gone. **Nothing of S29-464 has booted.**
+- **S29-462 and S29-463 have** (c30a37fbf on main's tip, 20:30Z-20:34Z): with main's `vma.c` the
+  new test stops the machine at "insert refused into the range the detach vacated"; with main's
+  `syscall.c` 2904 of 2905, the pagemap charge alone; with both fixes 2905 of 2905 under GICv2 and
+  GICv3. Main lands it. The disk was under the build's floor, so there was no bake: the kernels ran
+  with the initramfs of another branch, which differs from main's by nothing the suite reads. The
+  probes and the interactive scenarios of that commit have not run.
+- Vouchers have their kernel tests and their userspace mirrors, still outside the tree: the four
+  tests of the core run green on the host, and C, libt and Rust agree byte for byte.
 
 ---
 ## 2026-12-24 (corona, 19:49Z-20:14Z): round 2 finds a hole in main, and vouchers begin
