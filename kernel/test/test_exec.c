@@ -1350,15 +1350,9 @@ void test_execve_load_into_detached(void) {
     TEST_EXPECT_EQ((u64)p->as->vma_count, 0ull,
                    "the caller's VMA count was NOT charged");
 
-    // NOT asserted: that either address space was charged PAGES. Measured --
-    // exec charges no page_count at all. The I-32 page axis is charged at
-    // exactly three sites (SYS_BURROW_ATTACH, SYS_LOOM_SETUP's ring, and the
-    // lazy demand-page fault arm), which is the axis's documented scope: it
-    // bounds the REPEATABLE anon vectors, while the exec image is one-shot and
-    // bounded by EXEC_FILE_MAX plus the segment maps themselves. A future
-    // reader who assumes exec charges pages -- as this test's first draft did,
-    // and failed -- should read that scope note in the I-32 row rather than
-    // "fix" the accounting here.
+    // NOT asserted: what either space was charged in PAGES. An image pays for what it
+    // takes, the lazy pages at the populate and an executable segment whole
+    // (exec.a_segment_taken_whole_is_charged, exec.stack_is_sparse).
 
     // The caller owns the target's teardown on every path.
     vma_drain_in(nas);
@@ -1670,6 +1664,7 @@ void test_exec_a_loads_memory_is_counted(void) {
 // it is taken whole, and the space pays for it (I-32), for the block the buddy gives. A
 // child holds the same block and pays the same. Refused, or read short, nothing stays paid.
 #define UT_PAGES 9u
+static bool g_ut_cut;   // a page in the middle loses its execute right, before the child is made
 static int ut_load(u32 pages, size_t filesz, size_t there, u32 budget, u32 *paid, u32 *kid) {
     static u64 s_qid;
     u32 flags[1] = { PF_R | PF_X };
@@ -1687,6 +1682,8 @@ static int ut_load(u32 pages, size_t filesz, size_t there, u32 budget, u32 *paid
     int rc = nas ? exec_load_into(nas, false, current_thread()->proc, exe, size, "prog", 4,
                                   NULL, 0, 0, NULL, 0, 0, &entry, &sp) : 1;
     if (nas) *paid = nas->page_count;
+    if (rc == 0 && g_ut_cut)
+        rc = burrow_protect_in(nas, false, 0x10000ull + 4u * PAGE_SIZE, PAGE_SIZE, VMA_PROT_READ, false);
     struct AddrSpace *child = rc == 0 ? addrspace_clone(nas, false) : NULL;
     if (child) {
         *kid = child->page_count;
@@ -1712,10 +1709,15 @@ void test_exec_a_segment_taken_whole_is_charged(void) {
     TEST_ASSERT(block > UT_PAGES, "the buddy gives more than was asked for");
     TEST_EXPECT_EQ(with, without + block, "the space pays for the block, and a file's page for none");
     TEST_ASSERT(kid0 <= without && kid >= block && kid - kid0 == block, "and so does a child's");
+    g_ut_cut = true;
+    u32 cut = 0;
+    int r2 = ut_load(UT_PAGES, 0x40, 0, all, &paid, &cut);
+    g_ut_cut = false;
+    TEST_ASSERT(r2 == 0 && cut == kid, "once, however many pieces a protect has cut it into");
     TEST_EXPECT_EQ(ut_load(UT_PAGES, 0x40, 0, block - 1u, &paid, &none), -(int)T_E_NOMEM,
                    "a budget a page short of the block refuses the image");
     TEST_EXPECT_EQ(paid, 0u, "with nothing paid");
-    TEST_ASSERT(ut_load(UT_PAGES, 0x40, build_elf(&(u32){ PF_R | PF_X }, 1, 0x40) - 1u, all,
+    TEST_ASSERT(ut_load(UT_PAGES, 0x40, (size_t)PAGE_SIZE + 0x40u - 1u, all,
                         &paid, &none) != 0, "a file shorter than its segment does not load");
     TEST_EXPECT_EQ(paid, 0u, "and what the segment had paid went back");
 }
@@ -2250,8 +2252,8 @@ void test_exec_stack_is_sparse(void) {
         "only the argv/auxv frame's page is resident; the other 2047 demand-zero");
 
     // A PF_X segment stays EAGER (seg_may_be_sparse: nothing executable may arrive
-    // through the demand-zero arm, which does no I-cache maintenance) -- so the
-    // only page charged besides the frame is none at all.
+    // through the demand-zero arm, which does no I-cache maintenance), and is paid for
+    // whole.
     struct Vma *tv = vma_lookup(p, 0x10000ull);
     TEST_ASSERT(tv != NULL && tv->burrow != NULL, "text VMA + Burrow");
     TEST_EXPECT_EQ((int)tv->burrow->type, (int)BURROW_TYPE_ANON,
@@ -2259,8 +2261,9 @@ void test_exec_stack_is_sparse(void) {
     // B-1a': plus the nodes the stack's map holds it under -- a root and a leaf
     // for 2048 slots (B-1b; one node for the 1 MiB stack's 256).
     TEST_EXPECT_EQ((u64)pagemap_node_count(&sv->burrow->pm), 2ull, "root + leaf for the stack");
-    TEST_EXPECT_EQ((u64)p->as->page_count, 1ull + pagemap_node_count(&sv->burrow->pm),
-        "only the stack frame's page is charged (the eager text is not), plus its nodes");
+    TEST_EXPECT_EQ((u64)p->as->page_count, 1ull + pagemap_node_count(&sv->burrow->pm) +
+                                               burrow_backing_pages(tv->burrow->size),
+        "the stack frame's page is charged, its nodes, and the text");
 
     drop_proc(p);
 }

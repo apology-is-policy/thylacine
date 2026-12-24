@@ -301,7 +301,8 @@ static bool vma_is_cow(const struct Vma *v) {
 // order, so each counterpart goes after it, and the build is linear in the
 // parent's mappings rather than an insert walk from the head for each.
 static bool clone_one_vma(struct AddrSpace *dst, bool exempt,
-                          const struct Vma *src_vma, struct Vma **tail) {
+                          const struct Vma *src_vma, struct Vma **tail,
+                          const struct Burrow **paid_block) {
     // Private kernel ring pages can submit operations, so a child must never
     // inherit them, even as read-only aliases or after protect/split. Ordinary
     // registered user-buffer VMAs are NOT tagged and retain their existing
@@ -379,9 +380,12 @@ static bool clone_one_vma(struct AddrSpace *dst, bool exempt,
         // The other such block is an executable segment no file page can back, which
         // its space paid for (exec_segment_whole). The child holds it as well, after
         // the parent has gone too: it pays the same, as for its COW pages below. The
-        // clock page is the kernel's.
-        if (backing != vdso_clock_burrow())
+        // clock page is the kernel's. A protect may have cut the segment, and it is paid
+        // for once: exec maps each block once, so the pieces of one follow each other.
+        if (backing != vdso_clock_burrow() && backing != *paid_block) {
             whole = (u32)burrow_backing_pages(backing->size);
+            *paid_block = backing;
+        }
         break;
     case BURROW_TYPE_ANON_SHARED:
         // Votes 117 + 119 (ARCH 28 I-44): shared, writable or not -- sharing
@@ -502,8 +506,9 @@ struct AddrSpace *addrspace_clone(struct AddrSpace *src, bool exempt) {
     // PHASE 2 -- build the child. The only phase that can fail.
     bool ok = true;
     struct Vma *tail = NULL;
+    const struct Burrow *paid_block = NULL;
     for (struct Vma *v = src->vmas; v && ok; v = v->next)
-        ok = clone_one_vma(dst, exempt, v, &tail);
+        ok = clone_one_vma(dst, exempt, v, &tail, &paid_block);
 
     // B-1a: retire the per-Burrow dedupe cursors clone_one_vma parked, on every
     // outcome, while src->lock still excludes the next clone of this space. A

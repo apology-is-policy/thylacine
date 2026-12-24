@@ -5634,9 +5634,14 @@ s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
     const struct union_member *members = list->m;
     int                  nmembers = list->n;
 
-    u8 *tmp = proc_call_alloc(p, UNION_RD_TMP);
+    // It holds them for its own time, asleep on a member's server, and no table pays once
+    // the last descriptor has closed: its call does (I-32).
+    const u32 pages = c->union_snap->pages;
+    const bool counted = proc_call_charge(p, pages);
+    u8 *tmp = counted ? proc_call_alloc(p, UNION_RD_TMP) : NULL;
     if (!tmp) {
         union_list_unref(list);
+        if (counted) proc_call_uncharge(p, pages);
         return -T_E_NOMEM;
     }
 
@@ -5711,6 +5716,7 @@ s64 union_readdir_run(struct Proc *p, struct Spoor *c, u8 *out, long want,
 
     proc_call_free(p, tmp, UNION_RD_TMP);
     union_list_unref(list);
+    proc_call_uncharge(p, pages);
     // `full` with nothing emitted means the FIRST eligible entry did not fit in
     // `want` -- report EINVAL ("buffer can't hold one record", the getdents64
     // stance) rather than 0, which a paginating reader would read as EOD and
@@ -14069,6 +14075,13 @@ static s64 viv_sock_socket(struct Proc *p, u64 domain, u64 type, u64 protocol) {
         return orc;
     }
 
+    // The caller's namespace says what this name is. A directory is no connection.
+    if (ctl->qid.type & QTDIR) {
+        handle_unreserve(p, fd);
+        spoor_clunk(ctl);
+        return -(s64)T_E_IO;
+    }
+
     // Read N off the ctl fid -- the documented Plan 9 idiom, and netd serves it
     // (file_content: FK_CTL => push_dec(n)). The ctl Spoor holds the
     // connection's only reference, so every failure below clunks it and netd
@@ -14112,7 +14125,13 @@ static s64 viv_sock_socket(struct Proc *p, u64 domain, u64 type, u64 protocol) {
             return viv_sock_verb_errno(frc);
         }
     }
-    handle_install_reserved(p, fd, KOBJ_SPOOR, cr, ctl, cloexec);
+    int irc = handle_install_reserved_file(p, fd, cr, ctl, cloexec);
+    if (irc != 0) {
+        viv_socktab_drop(tab, (s32)fd);
+        handle_unreserve(p, fd);
+        spoor_clunk(ctl);
+        return irc;
+    }
     return (s64)fd;
 }
 
@@ -15015,6 +15034,12 @@ static s64 viv_sock_accept(struct Proc *p, u64 fd_raw, u64 addr_va,
         spoor_clunk(lsp);
         return -(s64)T_E_CONNABORTED;
     }
+    if (dsp->qid.type & QTDIR) {      // as for socket()'s ctl
+        handle_unreserve(p, dh);
+        spoor_clunk(dsp);
+        spoor_clunk(lsp);
+        return -(s64)T_E_IO;
+    }
 
     // data now holds M's reference, so ctl is disposable -- the same ledger
     // connect() relies on, and the reason a Linux socket can be ONE fd when the
@@ -15024,6 +15049,7 @@ static s64 viv_sock_accept(struct Proc *p, u64 fd_raw, u64 addr_va,
     // The connection's guest number is the reservation; until the install at
     // the end, dsp alone holds M, so clunking it on a failure frees M.
     s64 dfd = (s64)dh;
+    s64 why = -(s64)T_E_FAULT;
 
     // Born CONNECTED in one lock hold -- the accepted fd IS `data`, so the row
     // has no ctl identity. Doing it in claim (rather than claim-then-set_state)
@@ -15075,14 +15101,15 @@ static s64 viv_sock_accept(struct Proc *p, u64 fd_raw, u64 addr_va,
         if (viv_store_u32(addrlen_va, salen) != 0) goto fault_unwind;
     }
 
-    handle_install_reserved(p, dh, KOBJ_SPOOR, dr, dsp, /*cloexec=*/false);
-    return dfd;
+    int irc = handle_install_reserved_file(p, dh, dr, dsp, /*cloexec=*/false);
+    if (irc == 0) return dfd;
+    why = irc;
 
 fault_unwind:
     viv_socktab_drop(tab, (s32)dfd);
     handle_unreserve(p, dh);
     spoor_clunk(dsp);                 // M's last ref -> netd frees it
-    return -(s64)T_E_FAULT;
+    return why;
 }
 
 // ppoll(fds, nfds, tmo_p, sigmask, sigsetsize) -> ready count.

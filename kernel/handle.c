@@ -1801,11 +1801,12 @@ int handle_table_copy_into_hooked(struct Proc *dst, struct Proc *src,
     // (the #844 shared-table hazard).
     table_lock(dt);
     const struct Handle *s;
+    u32 holes = 0;
     for (hidx_t i = 0; (s = handle_next_live(st, &i)) != NULL; i++) {
         if (!handle_slot_may_alias(s)) {
-            // The child's count below is the parent's, whole.
-            if (obj_held_pages(s->kind, s->obj))
-                extinction("handle_table_copy_into: a counted file that a fork may not copy");
+            // The child does not pay for a hole. No second slot names the file: a dup
+            // refuses it too.
+            holes += obj_held_pages(s->kind, s->obj);
             continue;
         }
         struct Handle *d = slot_at(dt, i);
@@ -1838,7 +1839,7 @@ int handle_table_copy_into_hooked(struct Proc *dst, struct Proc *src,
     // The child pays for what its slots name, as the parent does, and not for what
     // the parent is still releasing. It cannot be too much: rfork gave the child
     // the parent's budget and identity, so its limit too.
-    dt->held_pages += st->held_pages - st->held_loose;
+    dt->held_pages += st->held_pages - st->held_loose - holes;
     // Side-table snapshots ride the same hold (see the header): whatever the
     // hook copies is coherent with the slots above, because no peer could
     // have changed a slot since the walk began.

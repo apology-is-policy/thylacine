@@ -281,7 +281,7 @@ struct Spoor {
                                // is the final quarry of a stalk onto a UNION
                                // mount point (>= 2 grafted members): a
                                // STALK_OPEN carries the full snapshot below, a
-                               // STALK_WALK (O_PATH) a point-only one (n == 0).
+                               // STALK_WALK (O_PATH) a point-only one (no list).
                                // The full one holds the member
                                // directories OPENED (OREAD) + R-gated + ref-held
                                // AT OPEN TIME, in declared order (Plan 9's
@@ -299,11 +299,12 @@ struct Spoor {
                                // readdir needs an OPENED fid -- a clone-walked
                                // member EINVALs Stratum's is_open gate; the
                                // per-member R-gate; a stable snapshot immune to
-                               // later namespace edits), so a fork/dup-SHARED
-                               // union fd needs no lock. NEVER inherited by
+                               // later namespace edits); only its list goes
+                               // before the Spoor does (spoor_union_left), under
+                               // a lock of its own. NEVER inherited by
                                // spoor_clone (a clone is a walk position, not a
-                               // union open). Freed (clunk each member + kfree)
-                               // at spoor_free_internal.
+                               // union open). The rest is freed at
+                               // spoor_free_internal.
 
     struct Spoor *lender;      // NON-NULL iff this Spoor is lent (spoor_lend): it has no
                                // Dev state of its own, `aux` is its lender's, and it holds
