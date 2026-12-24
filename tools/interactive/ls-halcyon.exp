@@ -1062,10 +1062,19 @@ tgrep "1936;v1;mark;k=cmd;text=grep -q h3d-not-there /lib/beacon/verbs" "ut mark
 tgrep "context \"halcyon.*/lib/aurora.*pwd\" condition Ok" "the status bar showed the console's directory and last command (H-3d)"
 tgrep "1936;v1;obj" "ls emitted obj presentation frames on the wire"
 tgrep "1936;v1;zone" "ut emitted zone frames on the wire (the F7 zone half)"
-# The Thylacine wording, NOT the generic "no such file": the boot-time
-# ambush probe prints delve's Unix-worded history-file complaint, which
-# is noise this control must not trip on.
-if {![catch {exec grep -q -- "no such file or namespace entry" $transcript}]} {
+# From the first login prompt on: the boot's own shell tests run commands that
+# are not there, and ut says so in the same words.
+proc in_session {words} {
+    global transcript
+    set f [open $transcript r]
+    fconfigure $f -translation binary
+    set all [read $f]
+    close $f
+    set login [string first "Thylacine login:" $all]
+    if {$login < 0} { lc_fail "the transcript has no login prompt, so no session to look at" }
+    return [expr {[string first $words $all $login] >= 0}]
+}
+if {[in_session "no such file or namespace entry"]} {
     lc_fail "a session command errored on its operand (a hollow `; pwd` pass -- fix the operand)"
 }
 lc_pass "halcyon: no session command errored on its operand"
