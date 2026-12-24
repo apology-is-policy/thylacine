@@ -9,7 +9,7 @@ guarded-by: [inv-i9, inv-i32]
 validated-by: [spec-hypha, gate-smp]
 locks: [lock-poll-list]
 created: 2026-12-22
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -44,8 +44,10 @@ are connected already and need no name for it. It backs `SYS_HYPHA` (142).
   nothing moved (ARCH 8.8.3); fstat says `T_S_IFSOCK`, which is what makes the file a
   slow one there.
 - **poll**: readable is that a read answers at once, with a message or with the end. Writable
-  is room for the LARGEST message, so a program that asks first is never refused. The other end
-  closed is `POLLIN` and `POLLHUP`, messages left or not.
+  is room for the LARGEST message, so a program that asks first never waits. The other end
+  closed is `POLLIN`, `POLLOUT` and `POLLHUP`, messages left or not: a write answers at once
+  too, with `-T_E_PIPE`. It is not `POLLERR`, which a program written to sockets takes for an
+  error of the socket, and an orderly close is none (ARCH 23.3, "What a writer is told").
 - **fstat**: size is what is left of the first message, blksize the largest message.
   Each end has its own `qid.path`, because each is its own file.
 - **close**: an end closes with its last descriptor (`Dev.fd_close`), at once and in every

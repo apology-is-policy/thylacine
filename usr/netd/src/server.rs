@@ -4371,9 +4371,12 @@ fn lo_establish_pair(lo: &mut Net, device: &mut Loopback) -> Option<(u32, u32, u
 /// The readiness legs over an established loopback connection (server `m`, client
 /// `cn`). Established yields POLLOUT set and POLLIN clear; after the peer sends,
 /// POLLIN sets; after the peer closes and the FIN drains, POLLIN stays set (EOF
-/// reads as readable). Returns "ok" or the failing stage (so a FAIL boot line
-/// pinpoints where readiness broke).
+/// reads as readable); after the server's own close it is writable and the write is EPIPE,
+/// with POLLHUP once both have closed. Returns "ok" or the failing stage (so a FAIL
+/// boot line pinpoints where readiness broke).
 fn ready_legs(lo: &mut Net, device: &mut Loopback, m: u32, cn: u32) -> &'static str {
+    let put = |lo: &mut Net, n, data: &[u8]| lo.data_put(n, data, p9::DataAsk::default(), false);
+    let hung_up = |lo: &Net| lo.check_ready(m, 0) & POLLHUP != 0;
     // (1) Established, rx empty: POLLOUT satisfied (writable); POLLIN NOT (no
     //     data) -> a poll(POLLIN) would DEFER, a poll(POLLOUT) returns at once.
     if lo.check_ready(m, POLLOUT) & POLLOUT == 0 {
@@ -4383,7 +4386,7 @@ fn ready_legs(lo: &mut Net, device: &mut Loopback, m: u32, cn: u32) -> &'static 
         return "leg1-not-readable";
     }
     // (2) Client sends; once the segment lands, the server is READABLE.
-    if lo.data_send(cn, b"hi") != 2 {
+    if !matches!(put(lo, cn, b"hi"), Put::Taken(2)) {
         return "leg2-send";
     }
     if !lo_drive(lo, device, |lo| lo.check_ready(m, POLLIN) & POLLIN != 0) {
@@ -4395,14 +4398,32 @@ fn ready_legs(lo: &mut Net, device: &mut Loopback, m: u32, cn: u32) -> &'static 
     let mut buf = [0u8; 8];
     let _ = lo.data_recv_outcome(m, &mut buf);
     lo.ctl_hangup(cn);
-    if lo_drive(lo, device, |lo| {
+    if !lo_drive(lo, device, |lo| {
         matches!(lo.data_recv_outcome(m, &mut [0u8; 1]), RecvOutcome::Eof)
             && lo.check_ready(m, POLLIN) & POLLIN != 0
     }) {
-        "ok"
-    } else {
-        "leg3-eof-readable"
+        return "leg3-eof-readable";
     }
+    // (4) The server closes too. From its FIN on a poller that asks about writing is told that
+    //     it may, and the write says EPIPE: POLLHUP alone sets no bit of a select, and a count
+    //     of 0 is a full window's, which a writer waits out.
+    lo.ctl_hangup(m);
+    if hung_up(lo) || lo.check_ready(m, POLLOUT) != POLLOUT {
+        return "leg4-closing-writable";
+    }
+    if !matches!(put(lo, m, b"x"), Put::Fail(p9::E_PIPE)) {
+        return "leg4-closing-write";
+    }
+    if !lo_drive(lo, device, |lo| hung_up(lo)) {
+        return "leg4-closed";
+    }
+    if lo.check_ready(m, POLLOUT) != POLLOUT | POLLHUP {
+        return "leg4-closed-writable";
+    }
+    if !matches!(put(lo, m, b"x"), Put::Fail(p9::E_PIPE)) {
+        return "leg4-closed-write";
+    }
+    "ok"
 }
 
 /// Parse a non-empty all-ASCII-decimal name into a connection number. None on any

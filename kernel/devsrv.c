@@ -512,7 +512,7 @@ static void srv_abort(struct SrvService *svc, enum srv_state prior) {
 }
 
 // devsrv_post_listener — the create=post path (stalk-3b, STALK-DESIGN.md
-// §5.3 / D2). Mirrors sys_post_service_core's reserve -> handle_alloc(KObj_Srv)
+// §5.3 / D2). Mirrors sys_post_service_core's reserve -> install(KObj_Srv)
 // -> commit two-phase, but bound to the registry behind the /srv directory
 // Spoor `root` (resolved from its aux) rather than the boot registry, and
 // reached through SYS_WALK_CREATE on a /srv dir rather than the SYS_POST_-
@@ -552,11 +552,15 @@ int devsrv_post_listener(struct Proc *p, struct Spoor *root,
 
     struct SrvPostMembership *candidate = kmalloc(sizeof(*candidate), KP_ZERO);
     if (!candidate) return -T_E_NOMEM;
+    // The listener's number first: a table that has to grow allocates. Its refusal
+    // is answered only after the ones below that say this post may not be made.
+    hidx_t h = handle_reserve(p, 0);
     // The caller's root pins reg; neither rollback nor commit can be its last
     // reference. No heap allocation, teardown or final free under this lock.
     irq_state_t ps = spin_lock_irqsave(&p->srv_post_lock);
     if (p->srv_posts_closed) {
         spin_unlock_irqrestore(&p->srv_post_lock, ps);
+        if (h >= 0) handle_unreserve(p, h);
         kfree(candidate);
         return -T_E_ACCES;
     }
@@ -565,18 +569,18 @@ int devsrv_post_listener(struct Proc *p, struct Spoor *root,
     if (srv_reserve_in(reg, name, (u8)name_len, p, mode, ring_msize, cape, remote,
                        &svc, &prior) != 0) {
         spin_unlock_irqrestore(&p->srv_post_lock, ps);
+        if (h >= 0) handle_unreserve(p, h);
         kfree(candidate);
         return -1;
     }
-    srv_registry_ref(reg); // transferred to the listener if installed
-    hidx_t h = handle_alloc(p, KOBJ_SRV, RIGHT_READ | RIGHT_WRITE, svc);
     if (h < 0) {
         srv_abort(svc, prior);
         spin_unlock_irqrestore(&p->srv_post_lock, ps);
-        srv_registry_unref(reg);
         kfree(candidate);
-        return -T_E_MFILE;
+        return (int)h;
     }
+    srv_registry_ref(reg); // the listener's
+    handle_install_reserved(p, h, KOBJ_SRV, RIGHT_READ | RIGHT_WRITE, svc, false);
     srv_commit(svc);
     struct SrvPostMembership *m = p->srv_post_memberships;
     while (m && m->reg != reg) m = m->next;

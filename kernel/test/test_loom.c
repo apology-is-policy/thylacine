@@ -847,6 +847,7 @@ void test_loom_setup_rejects(void) {
 void test_loom_setup_resource_refusals(void) {
     struct Proc *p = test_proc_make();
     TEST_ASSERT(p != NULL, "proc_alloc returned NULL");
+    handle_table_limit_for_test(p, HANDLE_TEST_LIMIT);
     p->principal_id = 1000u;                  // a real user -- NOT I-32 exempt
     struct loom_params kp;
     hidx_t fd = -1;
@@ -860,7 +861,7 @@ void test_loom_setup_resource_refusals(void) {
 
     hidx_t rd = -1, wr = -1;
     int pipe_rc = sys_pipe_for_proc(p, &rd, &wr);
-    for (int i = 0; pipe_rc == 0 && i < PROC_HANDLE_MAX; i++)
+    for (int i = 0; pipe_rc == 0 && i < HANDLE_TEST_LIMIT; i++)
         if (handle_dup(p, rd, RIGHT_READ) < 0) break;
     // Ballast, so a refund taken twice shows: from zero it would clamp unseen.
     s64 ballast = sys_burrow_attach_for_proc(p, 4 * PAGE_SIZE);

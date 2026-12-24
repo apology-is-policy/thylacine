@@ -260,7 +260,7 @@ diff -ruN a/src/internal/_pouch_fs.h b/src/internal/_pouch_fs.h
  #define SYS_thyla_fsync        55   /* (fd, datasync) -> 0 / -1 */
  #define SYS_thyla_chdir        69   /* (path, len) */
  #define SYS_thyla_getcwd       70   /* (buf, len) -> len */
-@@ -39,11 +40,14 @@
+@@ -39,12 +40,15 @@
  
  /* SYS_open sentinels / omode (mirror kernel/include/thylacine/syscall.h). */
  #define POUCH_FROM_ROOT   ((long)-1)   /* SYS_WALK_OPEN_FROM_ROOT */
@@ -268,6 +268,7 @@ diff -ruN a/src/internal/_pouch_fs.h b/src/internal/_pouch_fs.h
  #define POUCH_OREAD       0u
  #define POUCH_OWRITE      1u
  #define POUCH_ORDWR       2u
+ #define POUCH_OEXEC       3u           /* refused unless the file may be executed */
  #define POUCH_OPATH       0x80u        /* SYS_WALK_OPEN_OPATH: walk-only, born R|W */
 +#define POUCH_OTRUNC      0x10u        /* SYS_WALK_OPEN_OTRUNC */
  #define POUCH_ONOFOLLOW   0x20u        /* SYS_WALK_OPEN_NOFOLLOW: a final link is not followed */
@@ -275,7 +276,7 @@ diff -ruN a/src/internal/_pouch_fs.h b/src/internal/_pouch_fs.h
  
  /* SYS_wstat valid-mask bits. A time bit alone is the file server's clock;
   * with its _SET bit, the struct timespec at x6 (atime, then mtime). */
-@@ -60,29 +64,10 @@
+@@ -61,29 +65,10 @@
  
  #define POUCH_PATH_MAX    1024u        /* SYS_OPEN_PATH_MAX */
  

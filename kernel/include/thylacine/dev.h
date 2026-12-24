@@ -185,6 +185,13 @@ struct Dev {
     // shed drop live mounts.
     bool         devno_per_walker;
 
+    // lends(c) -- may the resolver stand on `c`'s own position (spoor_lend) where it only
+    // walks on from it or asks for its metadata? For a Dev whose walk takes something
+    // bounded for the new position (a 9P fid): true while a zero-element walk of `c` would
+    // decide nothing else. False, or no hook: the resolver clones, as a walk that stamps
+    // its caller's instance (devno_per_walker) needs, and one that would fail.
+    bool       (*lends)(struct Spoor *c);
+
     // Lifecycle: called by the kernel.
     //   reset()    — re-initialize the dev (Plan 9 `dev->reset`);
     //                kernel-driven on hardware reset.
@@ -311,6 +318,8 @@ struct Dev {
     //     a write-behind leg ended by a caught note or a death, LARDER-DESIGN
     //     12.6), and the caller fails it with that errno. The caller zeroes the
     //     thread's walk_errno before the call.
+    // `c` may be lent (spoor_lend). This is the one hook whose result may hold on to its
+    // base, and what it holds is then the lender, never `c`.
     struct Spoor *(*open_cached)(struct Spoor *c, const char *const *names,
                                  const size_t *name_lens, int nname,
                                  struct t_stat *sts);

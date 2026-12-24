@@ -76,10 +76,11 @@ client's lock are deferred past it (Concurrency below).
   vivarium polls a socket's cached readiness Spoor this way, so an object held
   outside the guest's fd table is polled without minting an fd for it
   ([[sub-kernel-vivarium]]).
-- `nfds` ∈ [1, `POLL_MAX_NFDS`], and `POLL_MAX_NFDS` is `PROC_HANDLE_MAX`
-  (1024, `_Static_assert`): one call can ask about every descriptor a Proc can
-  have, which is Linux's bound too. The bound is on the array's LENGTH, so an
-  entry named twice counts twice.
+- `nfds` ∈ [1, `POLL_MAX_NFDS` = 1024]: every descriptor a Linux program can
+  have (`PROC_HANDLE_LIMIT_LINUX`, `_Static_assert`) and every bit of an
+  `fd_set`. A native Proc's table grows further ([[sub-kernel-handle]]), and it
+  asks about more in more than one call. The bound is on the array's LENGTH, so
+  an entry named twice counts twice.
 - What a call keeps for an entry is one `struct poll_slot` (its waiter, the held
   reference, the snapshot), reached by `slot_of`. The first `POLL_FEW_NFDS` = 64
   stand on the call's own frame, the others in single pages, 46 a page. The frame
@@ -96,6 +97,9 @@ client's lock are deferred past it (Concurrency below).
 - Event bits are Linux-valued (`POLLIN` 0x001, `POLLOUT` 0x004, and
   output-only `POLLERR`/`POLLHUP`/`POLLNVAL`); `struct pollfd` is
   8 bytes, offset-pinned ABI.
+- `POLLHUP` alone never answers a writer whose write would fail: a `.poll`
+  adds `POLLOUT` (a socket) or `POLLERR` (a pipe), because `select` reads
+  only those two for its write set (ARCH 23.3, "What a writer is told").
 - Per-fd semantics: negative fd or dead handle ⇒ `POLLNVAL` (which
   COUNTS as ready — POSIX); a Dev with no `.poll` slot ⇒ always-ready
   for the requested bits (the regular-file answer); a Dev with

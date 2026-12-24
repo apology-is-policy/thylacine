@@ -30,7 +30,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-04
-updated: 2026-12-23
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -200,6 +200,33 @@ for this end, and this end for the peer. It writes with `try_write` once POLLOUT
 says there is room, and keeps one chunk in flight per direction. A program that
 only sends just writes: a write to a full connection waits (B-3k), so
 `send_all` is gone.
+
+**A refused write ends its own direction alone.** A connection that sends no
+more may still hold what the other side sent before it hung up, so
+`stdio_pump` drops the chunk, stops reading its stdin and goes on to the end of
+the answer, and `splice` does the same for the one leg (`Leg::fail`), whose
+FIN is then not owed. Both say `connection write failed` and return 1 at the
+end. `tools/interactive/net-reset.exp` drives `nc` and `tcpproxy` against a host
+peer that answers, reads nothing and resets: every byte of its answer has to
+come out.
+
+**In a splice the failed leg goes on reading its source, and drops what it reads.**
+The source is alive. A server with blocking calls that nobody reads stands in its
+send and does not come back to read, so the other leg would wait for ever to hand
+it the rest of a request, and `tcpproxy`, which serves one connection at a time,
+would serve nobody again. The leg counts as done from the refusal on, so the
+splice ends with the other one and waits for no end of what it only empties. The
+scenario's third leg has it the other way round: a client that sends and never
+reads, and a server that resets with its answer half delivered. The client has to
+come to its end, and the proxy to the next one. `stdio_pump` has one
+connection, so nobody stands behind it.
+
+**Once one side is gone, the other has 30 seconds to take something** (`STALL`).
+What the splice still holds came before the refusal, and a side that never reads
+again would keep it, and every later client of the proxy, for good. Each byte
+taken starts the time anew, so a slow reader gets all of it. netd gives a closed
+connection as long. While both sides are there nothing is given up: a quiet
+connection may stay. The scenario's fourth leg is a client that never ends.
 
 **`copy` is the engine `cp` and `mv` share** (vote M15 moved it out of `cp`, verbatim but for the tool's name
 in each diagnostic). A file copy opens the source, creates the destination truncated with the source's mode under
@@ -383,7 +410,7 @@ emits truecolour only.
   once counted -- moved with their code and are beacon's now.
 
 - **The backend-gated half remains untestable on the host.** `beacon_gate`,
-  `meta`, `ui`, `usage`, and all 450 lines of `netpump` cannot be built for
+  `meta`, `ui`, `usage`, and the whole of `netpump` cannot be built for
   the host at all (they die in the runtime's startup assembly), so none carry
   unit tests. That matters most for the pumps, which are the subtlest code in
   the crate and the only part with a state machine: two independent

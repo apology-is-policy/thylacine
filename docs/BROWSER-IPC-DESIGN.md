@@ -145,7 +145,7 @@ data that one process gives another, with no flow to outlive.
 | Other end closed | The reader first gets every message already sent, then 0. A writer gets `EPIPE` and the `pipe` note, as on a pipe |
 | Closing | An end closes when the last handle to it does, in whatever process, and at once: a call another thread has in it ends with `EBADF`, and the queue the end read from is freed |
 | Not waiting | `SYS_SET_NONBLOCK` on an end sets it for that **handle** only. A duplicate and a `fork`'s child start with a copy; a handle that comes from a spawn or a claim starts waiting. Every other file keeps the Unix rule, where all who share an open file share the flag |
-| Poll | Readable: a message or the end. Writable: the largest message would fit. Hang-up: the other end is closed |
+| Poll | Readable: a message or the end. Writable: the largest message would fit, or the other end is closed, which a write then says at once. Hang-up: the other end is closed |
 | Death | A process that dies closes its ends. A blocked call in a dying process returns (I-9), and a caught note ends a wait as it does on a pipe |
 | Identity | None. An end can be handed on, so the kernel does not say who is at the other side. Whoever made the hypha knows what it is for |
 

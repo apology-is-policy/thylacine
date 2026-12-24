@@ -14,6 +14,7 @@ use libthyla_rs::fs::OpenOptions;
 use libthyla_rs::io::{self, Read, Write};
 use libthyla_rs::net::{Ipv4Addr, SocketAddrV4, TcpStream, UdpSocket};
 use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
+use libthyla_rs::time::{Duration, Instant};
 
 // Staging size. Larger than netd's 4 KiB TCP window (so a read rarely fragments
 // a chunk) but small enough to keep stack frames modest.
@@ -47,9 +48,10 @@ pub fn cs_resolve(dialstr: &str) -> Result<SocketAddrV4> {
 /// Polls fd 0 and the connection's readiness sibling: stdin -> socket and socket
 /// -> stdout, half-duplex-buffered, waiting on POLLOUT under window backpressure.
 /// On stdin EOF the send side half-closes (a FIN) so a request/response peer sees
-/// the request terminate; the socket then drains until the peer FINs. `prog`
-/// prefixes diagnostics. Returns 0 when the peer FINs (the normal close), 1 on a
-/// poll/write error.
+/// the request terminate; the socket then drains until the peer FINs. A connection
+/// that takes no more bytes ends the sending alone: what the peer sent before it
+/// hung up is still printed. `prog` prefixes diagnostics. Returns 0 when the peer
+/// FINs (the normal close), 1 on a poll/write error.
 pub fn stdio_pump(stream: &mut TcpStream, prog: &str) -> i64 {
     let ready = match stream.ready_fd() {
         Ok(r) => r,
@@ -66,6 +68,7 @@ pub fn stdio_pump(stream: &mut TcpStream, prog: &str) -> i64 {
     let mut o_off = 0usize;
     let mut stdin_open = true;
     let mut want_fin = false;
+    let mut failed = false;
 
     loop {
         let pending = o_off < o_len;
@@ -111,14 +114,14 @@ pub fn stdio_pump(stream: &mut TcpStream, prog: &str) -> i64 {
         // Inbound: socket -> stdout. A 0-read is the peer's FIN: done.
         if sock_r {
             match stream.read(&mut rbuf) {
-                Ok(0) => return 0,
+                Ok(0) => return failed as i64,
                 Ok(n) => {
                     if io::stdout().write_all(&rbuf[..n]).is_err() {
                         eprintln!("{}: stdout write failed", prog);
                         return 1;
                     }
                 }
-                Err(_) => return 0,
+                Err(_) => return failed as i64,
             }
         }
 
@@ -135,7 +138,10 @@ pub fn stdio_pump(stream: &mut TcpStream, prog: &str) -> i64 {
                 }
                 Err(_) => {
                     eprintln!("{}: connection write failed", prog);
-                    return 1;
+                    failed = true;
+                    stdin_open = false;
+                    o_len = 0;
+                    o_off = 0;
                 }
             }
         }
@@ -168,6 +174,7 @@ struct Leg {
     off: usize,
     src_eof: bool, // the source's read side closed
     finned: bool,  // the destination's send side already half-closed
+    failed: bool,  // the destination takes no more bytes
 }
 
 impl Leg {
@@ -178,22 +185,40 @@ impl Leg {
             off: 0,
             src_eof: false,
             finned: false,
+            failed: false,
         }
     }
     fn pending(&self) -> bool {
         self.off < self.len
     }
     fn done(&self) -> bool {
-        self.src_eof && !self.pending()
+        self.failed || (self.src_eof && !self.pending())
+    }
+    /// The destination refused a write. This direction is over, with nothing left
+    /// to send and no FIN owed; the other one still has its own bytes to carry. The
+    /// source is read on and what it sends is dropped: one that nobody reads can
+    /// stop in the middle of a send, and never take what the other leg has for it.
+    fn fail(&mut self) {
+        self.failed = true;
+        self.finned = true;
+        self.len = 0;
+        self.off = 0;
     }
 }
+
+/// How long a side may take nothing once the other is gone: netd gives a
+/// connection that was closed as long to hand on what it still has.
+const STALL: Duration = Duration::from_secs(30);
 
 /// Splice two TCP connections bidirectionally until both directions close (the
 /// `tcpproxy` core). Each direction is an independent half-duplex `Leg` (read its
 /// source, write its destination, waiting on POLLOUT under backpressure); when a
 /// source FINs, its destination's send side is half-closed so the FIN
-/// propagates. Returns 0 on a clean close of both directions, 1 on a poll/write
-/// error.
+/// propagates. A destination that takes no more bytes ends its own leg alone, so
+/// a server's answer still reaches a client whose request it cut short. That
+/// connection is gone, so what is left of the other leg is what came before, and
+/// a side that takes none of it for `STALL` ends the splice. Returns 0
+/// on a clean close of both directions, 1 on a poll/write error.
 pub fn splice(a: &mut TcpStream, b: &mut TcpStream, prog: &str) -> i64 {
     let a_ready = match a.ready_fd() {
         Ok(r) => r,
@@ -214,10 +239,20 @@ pub fn splice(a: &mut TcpStream, b: &mut TcpStream, prog: &str) -> i64 {
 
     let mut a2b = Leg::new(); // read a, write b
     let mut b2a = Leg::new(); // read b, write a
+    let mut moved = Instant::now(); // once a leg has failed: that, or the other's last write
 
     loop {
         if a2b.done() && b2a.done() {
-            return 0;
+            return (a2b.failed || b2a.failed) as i64;
+        }
+        let mut wait = PollTimeout::Block;
+        if a2b.failed || b2a.failed {
+            let left = STALL.saturating_sub(moved.elapsed());
+            if left.is_zero() {
+                eprintln!("{}: one side is gone and the other takes nothing", prog);
+                return 1;
+            }
+            wait = PollTimeout::Millis(left.as_millis() as u32 + 1);
         }
         // Propagate each FIN once its carrying leg has drained.
         if a2b.src_eof && !a2b.pending() && !a2b.finned {
@@ -255,10 +290,10 @@ pub fn splice(a: &mut TcpStream, b: &mut TcpStream, prog: &str) -> i64 {
         }
         if ps.is_empty() {
             // Nothing left to wait on but not "done": both FINned + drained.
-            return 0;
+            return (a2b.failed || b2a.failed) as i64;
         }
 
-        let results = match ps.poll(PollTimeout::Block) {
+        let results = match ps.poll(wait) {
             Ok(r) => r,
             Err(_) => {
                 eprintln!("{}: poll failed", prog);
@@ -284,18 +319,18 @@ pub fn splice(a: &mut TcpStream, b: &mut TcpStream, prog: &str) -> i64 {
             }
         }
 
-        if pump_leg(&mut a2b, a, b, a_r, b_w, prog).is_err() {
-            return 1;
-        }
-        if pump_leg(&mut b2a, b, a, b_r, a_w, prog).is_err() {
-            return 1;
+        let wrote =
+            pump_leg(&mut a2b, a, b, a_r, b_w, prog) | pump_leg(&mut b2a, b, a, b_r, a_w, prog);
+        if wrote && (a2b.failed || b2a.failed) {
+            moved = Instant::now();
         }
     }
 }
 
 /// Service one splice leg: flush pending bytes to `dst` if `dst_w`, then refill
-/// from `src` if `src_r`. A `src` read of 0 sets `src_eof`. `Err(())` on a fatal
-/// write error.
+/// from `src` if `src_r`. A `src` read of 0 sets `src_eof`; a refused write ends
+/// the leg. Whether the destination answered a write, by taking bytes or by
+/// refusing them.
 fn pump_leg(
     leg: &mut Leg,
     src: &mut TcpStream,
@@ -303,11 +338,13 @@ fn pump_leg(
     src_r: bool,
     dst_w: bool,
     prog: &str,
-) -> core::result::Result<(), ()> {
+) -> bool {
+    let mut wrote = false;
     if leg.pending() && dst_w {
         match dst.try_write(&leg.buf[leg.off..leg.len]) {
             Err(Error::WouldBlock) => {}
             Ok(n) => {
+                wrote = true;
                 leg.off += n;
                 if leg.off >= leg.len {
                     leg.len = 0;
@@ -316,13 +353,15 @@ fn pump_leg(
             }
             Err(_) => {
                 eprintln!("{}: connection write failed", prog);
-                return Err(());
+                wrote = true;
+                leg.fail();
             }
         }
     }
     if !leg.src_eof && !leg.pending() && src_r {
         match src.read(&mut leg.buf) {
             Ok(0) => leg.src_eof = true,
+            Ok(_) if leg.failed => {}
             Ok(n) => {
                 leg.len = n;
                 leg.off = 0;
@@ -330,7 +369,7 @@ fn pump_leg(
             Err(_) => leg.src_eof = true,
         }
     }
-    Ok(())
+    wrote
 }
 
 // After stdin EOF, drain replies for this long before exiting -- UDP has no FIN,

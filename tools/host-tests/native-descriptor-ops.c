@@ -7,7 +7,7 @@ typedef uint64_t u64;typedef int64_t s64;typedef int hidx_t;
 #define T_E_BADF 9
 #define T_E_ACCES 13
 #define T_E_MFILE 24
-#define PROC_HANDLE_MAX 1024
+#define HANDLE_NUMBER_MAX 1024
 #define SYS_HANDLE_CLOSE_ON_EXEC 1u
 #define SYS_HANDLE_DUP_LOWEST 2u
 #define SYS_HANDLE_MOVE 4u

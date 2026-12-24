@@ -49,6 +49,8 @@
 
 #include "../../mm/slub.h"
 
+#include "../../arch/arm64/uart.h"
+
 // POUNCE (docs/POUNCE-DESIGN.md): stalkfix implements Dev.walk_attrs, so the
 // ENTIRE pre-existing battery below now resolves through the pounce fast path
 // -- their unchanged expectations are the pounce==per-component-loop parity
@@ -290,6 +292,7 @@ static bool fix_walk_one(u64 cur_path, const char *name, struct Qid *out) {
 // otherwise pass hollowly).
 static int g_fix_walk_calls;
 static int g_fix_walkattrs_calls;
+static int g_fix_walk0_calls;        // clones asked for, refused ones too
 // A zero-name walk (the clone every crossing and anchor mints) fails while
 // set: a dead session's Twalk. Set from a readlink hook, cleared by the test.
 static bool g_fix_walk0_fail;
@@ -339,6 +342,7 @@ static struct Walkqid *fix_walk(struct Spoor *c, struct Spoor *nc,
     g_fix_intr_walks++;
     g_fix_walk_intr = g_fix_walk_intr || current_thread()->note_interruptible;
     if (!c || nname < 0) return NULL;
+    if (nname == 0) g_fix_walk0_calls++;
     if (nname == 0 && (g_fix_walk0_fail ||
                        (g_fix_walk0_fail_qid && c->qid.path == g_fix_walk0_fail_qid &&
                         g_fix_walk0_fail_skip-- <= 0))) {
@@ -703,6 +707,8 @@ static long fix_readdir(struct Spoor *c, void *buf, long n, s64 off) {
     return len;
 }
 
+static bool fix_lends(struct Spoor *c) { (void)c; return true; }
+
 // The fixture Dev. dc is a test-only sentinel; it is NOT dev_register'd, so the
 // dc never collides with a real Dev (stalk reaches it only through the Spoors we
 // hand it directly).
@@ -712,6 +718,7 @@ static struct Dev stalkfix = {
     .perm_enforced = true,
     .attach        = NULL,   // we mint the root via dev_simple_attach(&stalkfix,...)
     .walk          = fix_walk,
+    .lends         = fix_lends,      // as dev9p
     .walk_attrs    = fix_walk_attrs,   // POUNCE: the whole battery runs the fast path
     .open_cached   = fix_open_cached,  // FID-LIFECYCLE: the resolver-arm tests
     .stat_native   = fix_stat_native,
@@ -734,6 +741,7 @@ static struct Dev stalkfix_nowa = {
     .perm_enforced = true,
     .attach        = NULL,
     .walk          = fix_walk,
+    .lends         = fix_lends,      // as dev9p
     .stat_native   = fix_stat_native,
     .open          = fix_open,
     .close         = fix_close,
@@ -772,6 +780,7 @@ static struct Dev stalkfix_replace = {
     .perm_enforced = true,
     .attach        = NULL,
     .walk          = fix_walk,
+    .lends         = fix_lends,      // as dev9p
     .walk_attrs    = fix_walk_attrs,
     .stat_native   = fix_stat_native,
     .open          = fix_open_replace,
@@ -807,6 +816,7 @@ static struct Dev stalkfix_replace_nopath = {
     .perm_enforced = true,
     .attach        = NULL,
     .walk          = fix_walk,
+    .lends         = fix_lends,      // as dev9p
     .walk_attrs    = fix_walk_attrs,
     .stat_native   = fix_stat_native,
     .open          = fix_open_replace_nopath,
@@ -1663,8 +1673,8 @@ void test_stalk_cross_mount(void) {
 
 // A crossing's clone binds a fresh fid, so it meets every refusal a walk does,
 // and the reason the Dev records (a full fid table's ENFILE, ARCH 21.12) is the
-// walk's answer: at the tip's cross, at the final quarry's cross, and for a
-// zero-component quarry. It read EIO at all three.
+// walk's answer: at the final quarry's cross, and for a zero-component quarry. It
+// read EIO at both. The cross on the way to a deeper name clones nothing.
 void test_stalk_cross_mount_reason(void) {
     struct Proc p;
     struct Spoor *root = cross_setup(&p);
@@ -1683,7 +1693,8 @@ void test_stalk_cross_mount_reason(void) {
     g_fix_walk0_fail_qid = 0;
     struct Spoor *q5 = mrc == 0 ? stalk(&p, root, "loop/b", 6, STALK_OPEN, 0) : NULL;
     u64 crossed = q5 ? (u64)q5->qid.path : (u64)-1;
-    bool refused = !q1 && !q2 && !q3 && !q4;
+    bool refused = !q2 && !q3 && !q4;
+    bool through = q1 && q1->qid.path == 2;
     if (q1) spoor_clunk(q1);
     if (q2) spoor_clunk(q2);
     if (q3) spoor_clunk(q3);
@@ -1696,11 +1707,354 @@ void test_stalk_cross_mount_reason(void) {
 
     TEST_EXPECT_EQ(mrc, 0, "mount a onto loop");
     TEST_ASSERT(refused, "a source that will not clone is not crossed");
-    TEST_EXPECT_EQ(e1, T_E_NFILE, "the tip's cross answers the Dev's reason: ENFILE, not EIO");
-    TEST_EXPECT_EQ(e2, T_E_NFILE, "so does the final quarry's cross");
+    TEST_ASSERT(through && e1 == 0, "a name below the mount does not ask for the clone");
+    TEST_EXPECT_EQ(e2, T_E_NFILE, "the final quarry's cross answers the Dev's reason: ENFILE, not EIO");
     TEST_EXPECT_EQ(e3, T_E_NFILE, "so does a zero-component quarry's clone");
     TEST_EXPECT_EQ(e4, T_E_IO, "control: a clone refused with no reason reads EIO");
     TEST_EXPECT_EQ(crossed, (u64)2, "control: with the clone allowed, loop/b crosses to a/b");
+}
+
+// A crossed root that the resolver only walks from, or whose metadata is the answer, stands
+// on the mount source's fid (spoor_lend): a lookup through a mount binds nothing on the way,
+// so it neither meets the Proc's fid share (ARCH 21.12) nor pays a server for the detour.
+void test_stalk_cross_takes_no_fid(void) {
+    static const struct { const char *path; u64 len; u64 qid; int runs; bool from_mp; } leg[] = {
+        { "loop/b", 6, 2, 2, false }, { "loop/deep/leaf", 14, 4, 2, false },
+        { "loop", 4, 1, 1, false },   { "loop/", 5, 1, 1, false },
+        { "/", 1, 0, 0, false },      { ".", 1, 0, 0, false },
+        { "b", 1, 2, 1, true },       { ".", 1, 1, 0, true },
+    };
+    // A ".." has every name walked by itself, so the mount point is stood on.
+    static const struct { const char *path; u64 len; u64 qid; } by_name[] = {
+        { "loop/deep/../b", 14, 2 }, { "a/../loop", 9, 1 }, { "loop/deep/..", 12, 1 },
+    };
+    enum { LEGS = sizeof(leg) / sizeof(leg[0]), NAMED = sizeof(by_name) / sizeof(by_name[0]) };
+    struct Proc p;
+    struct Spoor *root = cross_setup(&p);
+    TEST_ASSERT(root != NULL && p.territory != NULL, "cross_setup");
+    struct Spoor *src = stalk(&p, root, "a", 1, STALK_WALK, 0);
+    struct Spoor *mp  = stalk(&p, root, "loop", 4, STALK_MOUNT, 0);
+    int mrc = (src && mp) ? mount(p.territory, src, mp, 0) : -1;
+    const int refs = src ? __atomic_load_n(&src->ref, __ATOMIC_ACQUIRE) : -1;
+    const u64 live = spoor_total_allocated() - spoor_total_freed();
+    const char *why = NULL;
+    for (int i = 0; mrc == 0 && i < LEGS; i++) {
+        struct t_stat st = { 0 };
+        int e = 0;
+        g_fix_walk_calls = g_fix_walkattrs_calls = g_fix_walk0_calls = 0;
+        u32 closes = g_fix_intr_closes;
+        int rc = stalk_stat(&p, leg[i].from_mp ? mp : root, leg[i].path, leg[i].len, 0, &st, &e);
+        if (rc != 0 || st.qid_path != leg[i].qid)     why = "a stat through the mount finds the mounted file";
+        else if (g_fix_walk0_calls || g_fix_walk_calls || g_fix_intr_closes != closes)
+                                                      why = "and binds nothing on the way";
+        else if (g_fix_walkattrs_calls != leg[i].runs) why = "asking once on each side of the mount";
+        if (why) break;
+    }
+    g_fix_walk0_calls = 0;
+    int named = 0;
+    for (int i = 0; mrc == 0 && i < NAMED; i++) {
+        struct t_stat st = { 0 };
+        int e = 0;
+        if (stalk_stat(&p, root, by_name[i].path, by_name[i].len, 0, &st, &e) == 0 &&
+            st.qid_path == by_name[i].qid) named++;
+    }
+    const int cloned = g_fix_walk0_calls;
+    g_fix_walk0_calls = 0;
+    u32 closes = g_fix_intr_closes;
+    struct Spoor *q = mrc == 0 ? stalk(&p, root, "loop/b", 6, STALK_OPEN, 0) : NULL;
+    bool opened = q && q->qid.path == 2 && !q->lender;
+    int  minted = g_fix_walk0_calls;
+    u32  closed = g_fix_intr_closes - closes;
+    if (q) spoor_clunk(q);
+    const int refs_after = src ? __atomic_load_n(&src->ref, __ATOMIC_ACQUIRE) : -1;
+    const u64 live_after = spoor_total_allocated() - spoor_total_freed();
+    territory_unref(p.territory);
+    if (src) spoor_clunk(src);
+    if (mp) spoor_clunk(mp);
+    spoor_unref(root);
+
+    TEST_EXPECT_EQ(mrc, 0, "mount a onto loop");
+    TEST_ASSERT(why == NULL, why);
+    TEST_EXPECT_EQ(named, NAMED, "the walk by single names finds the same");
+    TEST_EXPECT_EQ(cloned, 0, "and clones no mount's source either");
+    TEST_ASSERT(opened, "an open through the mount has a fid of its own");
+    TEST_ASSERT(minted == 0 && closed == 0, "and binds that one alone");
+    TEST_EXPECT_EQ(refs_after, refs, "nothing holds the mount's source any more");
+    TEST_EXPECT_EQ(live_after, live, "or was left behind");
+}
+
+// Where the mounted root itself is the answer, and leaves the resolver, it is cloned: it
+// will be opened, created in or kept, none of which the source's fid is for. The clone
+// meets what a walk meets, and says so; a path that goes on below does not ask for one.
+void test_stalk_crossed_answer_has_its_own_fid(void) {
+    static const struct { const char *path; u64 len; int amode; bool from_mp; } leg[] = {
+        { "loop", 4, STALK_OPEN, false },          { "loop", 4, STALK_WALK, false },
+        { "loop", 4, STALK_CREATE, false },        { "loop", 4, STALK_REMOVE, false },
+        { "loop/deep/..", 12, STALK_OPEN, false }, { "loop/deep/..", 12, STALK_WALK, false },
+        { "loop/deep/..", 12, STALK_MOUNT, false },
+        { ".", 1, STALK_OPEN, true },              { "deep/..", 7, STALK_WALK, true },
+        // With no sink for the metadata the caller gets a Spoor, and keeps it.
+        { "loop", 4, STALK_STAT, false },          { "loop/deep/..", 12, STALK_STAT, false },
+        { ".", 1, STALK_STAT, true },
+    };
+    enum { LEGS = sizeof(leg) / sizeof(leg[0]) };
+    struct Proc p;
+    struct Spoor *root = cross_setup(&p);
+    TEST_ASSERT(root != NULL && p.territory != NULL, "cross_setup");
+    struct Spoor *src = stalk(&p, root, "a", 1, STALK_WALK, 0);
+    struct Spoor *mp  = stalk(&p, root, "loop", 4, STALK_MOUNT, 0);
+    int mrc = (src && mp) ? mount(p.territory, src, mp, 0) : -1;
+    const u64 live = spoor_total_allocated() - spoor_total_freed();
+    const char *why = NULL;
+    for (int i = 0; mrc == 0 && !why && i < LEGS; i++) {
+        struct Spoor *from = leg[i].from_mp ? mp : root;
+        g_fix_walk0_calls = 0;
+        struct Spoor *q = stalk(&p, from, leg[i].path, leg[i].len, leg[i].amode, 0);
+        if (!q || q->qid.path != 1)     why = "the mounted root is the answer";
+        else if (q->lender)             why = "a lent Spoor left the resolver";
+        else if (g_fix_walk0_calls != 1) why = "it is cloned once";
+        if (q) spoor_clunk(q);
+        int e = 0;
+        g_fix_walk0_fail_qid = 1;
+        g_fix_walk0_fail_rc  = -T_E_NFILE;
+        q = stalk_err(&p, from, leg[i].path, leg[i].len, leg[i].amode, 0, &e);
+        g_fix_walk0_fail_rc  = 0;
+        g_fix_walk0_fail_qid = 0;
+        if (!why && (q || e != T_E_NFILE)) why = "a clone that is refused refuses the answer, with its reason";
+        if (q) spoor_clunk(q);
+    }
+    const u64 live_after = spoor_total_allocated() - spoor_total_freed();
+    territory_unref(p.territory);
+    if (src) spoor_clunk(src);
+    if (mp) spoor_clunk(mp);
+    spoor_unref(root);
+
+    TEST_EXPECT_EQ(mrc, 0, "mount a onto loop");
+    TEST_ASSERT(why == NULL, why);
+    TEST_EXPECT_EQ(live_after, live, "every answer was the only thing left of its lookup");
+}
+
+// A source that is an opened file is cloned as ever, and the clone fails as ever: a 9P
+// server refuses to walk from an opened fid, and /env reads its opener's variables there.
+void test_stalk_opened_source_is_not_lent(void) {
+    struct Proc p;
+    struct Spoor *root = cross_setup(&p);
+    TEST_ASSERT(root != NULL && p.territory != NULL, "cross_setup");
+    struct Spoor *src = stalk(&p, root, "a", 1, STALK_OPEN, 0);
+    struct Spoor *mp  = stalk(&p, root, "loop", 4, STALK_MOUNT, 0);
+    int mrc = (src && mp) ? mount(p.territory, src, mp, 0) : -1;
+    struct t_stat st;
+    int e = 0;
+    g_fix_walk0_calls = 0;
+    int rc = mrc == 0 ? stalk_stat(&p, root, "loop/b", 6, 0, &st, &e) : 0;
+    int clones = g_fix_walk0_calls;
+    // As a member of a union it cannot say what it holds, which another member can.
+    struct Spoor *m1 = stalk(&p, root, "um1", 3, STALK_OPEN, 0);
+    struct Spoor *m2 = stalk(&p, root, "um2", 3, STALK_WALK, 0);
+    struct Spoor *pt = stalk(&p, root, "umpt", 4, STALK_MOUNT, 0);
+    int urc = (m1 && m2 && pt) ? mount(p.territory, m1, pt, MBEFORE) : -1;
+    if (urc == 0) urc = mount(p.territory, m2, pt, MAFTER);
+    int e2 = 0, e3 = 0;
+    struct Spoor *q2 = urc == 0 ? stalk_err(&p, root, "umpt/only2", 10, STALK_WALK, 0, &e2) : NULL;
+    struct Spoor *q3 = urc == 0 ? stalk_err(&p, root, "umpt/only1", 10, STALK_WALK, 0, &e3) : NULL;
+    bool past = q2 && q2->qid.path == 27, none = !q3;
+    if (q2) spoor_clunk(q2);
+    if (q3) spoor_clunk(q3);
+    territory_unref(p.territory);
+    if (m1) spoor_clunk(m1);
+    if (m2) spoor_clunk(m2);
+    if (pt) spoor_clunk(pt);
+    if (src) spoor_clunk(src);
+    if (mp) spoor_clunk(mp);
+    spoor_unref(root);
+
+    TEST_EXPECT_EQ(mrc, 0, "mount an opened a onto loop");
+    TEST_EXPECT_EQ(urc, 0, "and an opened um1 before um2");
+    TEST_ASSERT(past, "a union's search goes past a member that will not clone");
+    TEST_ASSERT(none && e3 == T_E_IO, "and does not call absent what that member may hold");
+    TEST_EXPECT_EQ(clones, 1, "the source is cloned");
+    TEST_ASSERT(rc == -1 && e == T_E_IO, "which its Dev refuses");
+}
+
+// What a lent Spoor holds and lets go.
+void test_stalk_lent_spoor(void) {
+    struct Proc p; mkproc_system(&p);
+    struct Spoor *root = fix_root();
+    TEST_ASSERT(root != NULL, "fix_root");
+    const u64 live = spoor_total_allocated() - spoor_total_freed();
+    struct Spoor *a = stalk(&p, root, "a", 1, STALK_WALK, 0);
+    struct Spoor *l = spoor_lend(a), *m = spoor_lend(l), *c = spoor_clone(l);
+    TEST_ASSERT(a && l && m && c, "lend a, lend that, clone that");
+    bool made = l->lender == a && m->lender == a && !c->lender && l->aux == a->aux &&
+                l->qid.path == a->qid.path && l->devno == a->devno;
+    int  refs = __atomic_load_n(&a->ref, __ATOMIC_ACQUIRE);
+    u32  closes = g_fix_intr_closes;
+    c->aux = NULL;
+    spoor_unref(c);
+    spoor_clunk(a);                      // the caller's own: the two lent ones hold it
+    spoor_ref(l);
+    spoor_clunk(l);
+    int refs2 = __atomic_load_n(&a->ref, __ATOMIC_ACQUIRE);
+    spoor_unref(l);                      // either way of letting go gives the loan back
+    int refs3 = __atomic_load_n(&a->ref, __ATOMIC_ACQUIRE);
+    u32 early = g_fix_intr_closes - closes;
+    spoor_clunk(m);
+    u32 last = g_fix_intr_closes - closes;
+    const u64 live_after = spoor_total_allocated() - spoor_total_freed();
+    spoor_unref(root);
+
+    TEST_ASSERT(made, "both are a's, on its Dev state; a clone of one is nobody's");
+    TEST_EXPECT_EQ(refs, 3, "each loan holds a");
+    TEST_EXPECT_EQ(refs2, 2, "a goes on without its first holder, and a loan with two ends once");
+    TEST_EXPECT_EQ(refs3, 1, "a loan let go lets go of a");
+    TEST_EXPECT_EQ((u64)early, 0ull, "nothing is closed for a lent Spoor");
+    TEST_EXPECT_EQ((u64)last, 1ull, "the last loan closes a, once");
+    TEST_EXPECT_EQ(live_after, live, "and frees it");
+}
+
+// The batched walk and the walk by single names cross alike. The first passes a mount and
+// crosses from what the reply said; the second stands on every mount point.
+struct cross_seen { u64 got; char name[64]; u32 nlen; };
+static const char *const g_cross_paths[] = {
+    "loop", "loop/", "loop/b", "loop/b/", "loop/nosuch", "loop/deep", "loop/deep/only1",
+    "loop//deep//only1", "loop/deep/leaf", "loop/deep/shared/x", "loop/./deep/only1",
+    "loop/deep/../b", "loop/..", "loop/../a/b", "a/deep/only1", "umpt/shared", "umpt/only2",
+    "umpt/nosuch", "umpt", "umpt3/only2", "umpt3/own", "umpt2/own", "umpt2/only2",
+    "umpt2/./only2", "umpt2/own/..", "umpt2", "umpt3", "phx/sekret", "phx", "lndir/only1",
+    "lndir/leaf", "srv/./d/sekret", "srv/./d",
+};
+enum { CROSS_PATHS = sizeof(g_cross_paths) / sizeof(g_cross_paths[0]), CROSS_KINDS = 3 };
+static struct cross_seen g_cross_seen[2][CROSS_PATHS][CROSS_KINDS];
+
+static const char *cross_table(struct Proc *p, struct Spoor *root) {
+    // a on loop; um1 on a/deep, so that loop/deep is a mount below a mount; um1 and um2 on
+    // umpt; um2 after umpt3's own files; umpt3's directory on umpt2, whose crossing ends at
+    // a point that is a union itself; nox, which nobody may search, on phx and on srv/d.
+    static const struct { const char *src; u64 sn; const char *at; u64 an; u32 flags; } m[] = {
+        { "a", 1, "loop", 4, 0 },          { "um1", 3, "a/deep", 6, 0 },
+        { "um1", 3, "umpt", 4, MBEFORE },  { "um2", 3, "umpt", 4, MAFTER },
+        { "um2", 3, "umpt3", 5, MAFTER },  { "umpt3", 5, "umpt2", 5, 0 },
+        { "nox", 3, "phx", 3, 0 },         { "nox", 3, "srv/d", 5, 0 },
+    };
+    struct Spoor *held[2 * (sizeof(m) / sizeof(m[0]))];
+    int n = 0;
+    const char *why = NULL;
+    // Every source and point first, by its own name: a mount hides what is below it.
+    for (unsigned i = 0; i < sizeof(m) / sizeof(m[0]); i++) {
+        held[n++] = stalk(p, root, m[i].src, m[i].sn, STALK_WALK, 0);
+        held[n++] = stalk(p, root, m[i].at, m[i].an, STALK_MOUNT, 0);
+    }
+    for (unsigned i = 0; i < sizeof(m) / sizeof(m[0]) && !why; i++)
+        if (!held[2 * i] || !held[2 * i + 1] ||
+            mount(p->territory, held[2 * i], held[2 * i + 1], m[i].flags) != 0) why = "the mounts";
+    while (n > 0) spoor_clunk(held[--n]);
+    return why;
+}
+
+static u64 cross_len(const char *s) { u64 n = 0; while (s[n]) n++; return n; }
+
+static const char *cross_look(struct Spoor *root, struct cross_seen seen[CROSS_PATHS][CROSS_KINDS]) {
+    struct Proc p;
+    mkproc_system(&p);
+    p.territory = territory_alloc();
+    if (!root || !p.territory) return "a root and a namespace";
+    const char *why = cross_table(&p, root);
+    for (unsigned i = 0; !why && i < CROSS_PATHS; i++) {
+        const u64 n = cross_len(g_cross_paths[i]);
+        for (int k = 0; k < CROSS_KINDS; k++) {
+            struct cross_seen *o = &seen[i][k];
+            *o = (struct cross_seen){ 0 };
+            int e = 0;
+            struct t_stat st = { 0 };
+            if (k == 0) {
+                o->got = stalk_stat(&p, root, g_cross_paths[i], n, 0, &st, &e) == 0
+                       ? st.qid_path : (u64)-e;
+                continue;
+            }
+            struct Spoor *q = k == 1
+                ? stalk_err(&p, root, g_cross_paths[i], n, STALK_REMOVE, 0, &e)
+                : stalk_landed(&p, root, g_cross_paths[i], n, &e, o->name, sizeof(o->name), &o->nlen);
+            o->got = q ? q->qid.path : (u64)-e;
+            if (q && q->lender) why = "a lent Spoor left the resolver";
+            if (q) spoor_clunk(q);
+        }
+    }
+    territory_unref(p.territory);
+    spoor_unref(root);
+    return why;
+}
+
+void test_stalk_cross_parity(void) {
+    const u64 live = spoor_total_allocated() - spoor_total_freed();
+    const char *w0 = cross_look(fix_root(), g_cross_seen[0]);
+    const char *w1 = cross_look(fix_root_nowa(), g_cross_seen[1]);
+    TEST_ASSERT(w0 == NULL, w0);
+    TEST_ASSERT(w1 == NULL, w1);
+    TEST_EXPECT_EQ(spoor_total_allocated() - spoor_total_freed(), live, "no Spoor is left");
+    for (unsigned i = 0; i < CROSS_PATHS; i++)
+        for (int k = 0; k < CROSS_KINDS; k++) {
+            const struct cross_seen *a = &g_cross_seen[0][i][k], *b = &g_cross_seen[1][i][k];
+            bool same = a->got == b->got && a->nlen == b->nlen;
+            for (u32 c = 0; same && c < a->nlen && c < sizeof(a->name); c++) same = a->name[c] == b->name[c];
+            if (!same) { uart_puts("  the two walks part at "); uart_puts(g_cross_paths[i]); uart_puts("\n"); }
+            TEST_ASSERT(same, "the two walks land in one place, under one name");
+        }
+    // What some of them are, so that two wrong answers do not agree unseen.
+#define CROSS_GOT(path, kind, want) do { \
+        for (unsigned i = 0; i < CROSS_PATHS; i++) \
+            if (fix_streq(g_cross_paths[i], path)) \
+                TEST_EXPECT_EQ(g_cross_seen[0][i][kind].got, (u64)(want), path); \
+    } while (0)
+    CROSS_GOT("loop/b", 0, 2);
+    CROSS_GOT("loop/deep/only1", 0, 24);
+    CROSS_GOT("loop/deep/leaf", 0, -T_E_NOENT);      // under the mount on a/deep
+    CROSS_GOT("umpt/only2", 0, 27);
+    CROSS_GOT("umpt2/own", 0, 35);
+    CROSS_GOT("umpt2/only2", 0, -T_E_NOENT);         // a crossing ends at the directory
+    CROSS_GOT("umpt3/only2", 0, 27);                 // which is a union by its own name
+    CROSS_GOT("umpt2/own/..", 0, -T_E_NOTDIR);
+    CROSS_GOT("loop/deep/../b", 2, 2);
+    CROSS_GOT("umpt2", 0, 34);
+    CROSS_GOT("phx/sekret", 0, -T_E_ACCES);          // the mounted root's own mode
+    CROSS_GOT("srv/./d/sekret", 0, -T_E_ACCES);      // and not that of srv, asked for before
+    CROSS_GOT("lndir/only1", 0, 24);
+#undef CROSS_GOT
+}
+
+// A mount on the way leaves the bound on a path's names where it was, in the batched walk
+// (k == 0), which counts them, and in the walk by single names, which counts its trail.
+void test_stalk_depth_cap_through_a_mount(void) {
+    char path[4 + STALK_MAX_DEPTH * 5];
+    u64 n = 0;
+    for (; n < 4; n++) path[n] = "lmnt"[n];
+    for (int i = 0; i < STALK_MAX_DEPTH; i++)
+        for (int c = 0; c < 5; c++) path[n++] = "/loop"[c];
+    u64 got[2][2] = { { 0 } };
+    int mrc[2];
+    for (int k = 0; k < 2; k++) {
+        struct Proc p;
+        mkproc_system(&p);
+        p.territory = territory_alloc();
+        struct Spoor *root = k ? fix_root_nowa() : fix_root();
+        struct Spoor *src = root ? stalk(&p, root, "loop", 4, STALK_WALK, 0) : NULL;
+        struct Spoor *mp  = root ? stalk(&p, root, "lmnt", 4, STALK_MOUNT, 0) : NULL;
+        mrc[k] = (p.territory && src && mp) ? mount(p.territory, src, mp, 0) : -1;
+        for (int over = 0; mrc[k] == 0 && over < 2; over++) {
+            int e = 0;
+            struct Spoor *q = stalk_err(&p, root, path, over ? n : n - 5, STALK_WALK, 0, &e);
+            got[k][over] = q ? q->qid.path : (u64)-e;
+            if (q) spoor_clunk(q);
+        }
+        if (p.territory) territory_unref(p.territory);
+        if (src) spoor_clunk(src);
+        if (mp) spoor_clunk(mp);
+        if (root) spoor_unref(root);
+    }
+    for (int k = 0; k < 2; k++) {
+        TEST_EXPECT_EQ(mrc[k], 0, "mount loop onto lmnt");
+        TEST_EXPECT_EQ(got[k][0], (u64)FIX_LOOP_PATH, "control: as many names as a path may have");
+        TEST_EXPECT_EQ(got[k][1], (u64)-T_E_INVAL, "one more is refused behind a mount too");
+    }
 }
 
 void test_stalk_cross_mount_final_quarry(void) {
@@ -1928,8 +2282,8 @@ void test_stalk_cross_mount_no_leak(void) {
     TEST_ASSERT(src != NULL && mp != NULL, "resolve src + mount point");
     TEST_EXPECT_EQ(mount(p.territory, src, mp, 0), 0, "mount a onto loop");
 
-    // A crossing resolve mints a transient clone of the source (clone_walk_zero)
-    // that must be clunked, not leaked: live count balances across resolve+clunk.
+    // A crossing resolve takes a transient Spoor from the source (spoor_lend)
+    // that must be let go, not leaked: live count balances across resolve+clunk.
     u64 live_before = spoor_total_allocated() - spoor_total_freed();
     struct Spoor *q = stalk(&p, root, "loop/b", 6, STALK_OPEN, 0);
     TEST_ASSERT(q != NULL, "resolve loop/b (crossed)");
@@ -3685,7 +4039,7 @@ void test_stalk_pounce_full_walk_past_mount(void) {
     spoor_unref(root);
 }
 
-// A fused run past a mount point, or a symlink, re-walks its prefix to it, and that
+// A fused run past a union, or a symlink, re-walks its prefix to it, and that
 // re-walk can be refused where the batch was not. A refusal of two names answers the
 // sentinel, which says nothing about them: they are walked one at a time. A refusal
 // that has passed changes nothing, and one that lasts gives its own reason.
@@ -3696,9 +4050,11 @@ void test_stalk_walk_attrs_unknown_mount_split(void) {
 
     // loop has no leaf; a/deep, under it, does.
     struct Spoor *src = stalk(&p, root, "loop", 4, STALK_WALK, 0);
+    struct Spoor *two = stalk(&p, root, "um1", 3, STALK_WALK, 0);
     struct Spoor *mp  = stalk(&p, root, "a/deep", 6, STALK_MOUNT, 0);
-    TEST_ASSERT(src != NULL && mp != NULL, "resolve loop + a/deep");
+    TEST_ASSERT(src != NULL && two != NULL && mp != NULL, "resolve loop + um1 + a/deep");
     TEST_EXPECT_EQ(mount(p.territory, src, mp, 0), 0, "mount loop onto a/deep");
+    TEST_EXPECT_EQ(mount(p.territory, two, mp, MAFTER), 0, "and um1 after it");
 
     int e[4], armed[4];
     struct Spoor *q[4];
@@ -3741,6 +4097,7 @@ void test_stalk_walk_attrs_unknown_mount_split(void) {
     live += (s64)(spoor_total_allocated() - spoor_total_freed());
     territory_unref(p.territory);
     spoor_clunk(src);
+    spoor_clunk(two);
     spoor_clunk(mp);
     spoor_unref(root);
 
@@ -3810,8 +4167,8 @@ void test_stalk_stat_mount_leaf(void) {
 
     // stat ON a mount point reports the MOUNTED root (POSIX: stat of /mnt
     // shows the mounted fs root). The query walked the UNDERLYING loop, so
-    // the leaf-mount split discards the query, materializes the mount point,
-    // crosses, and the wrapper stats the crossed a-root.
+    // the leaf-mount split discards the query and crosses, and the wrapper
+    // stats the crossed a-root.
     struct Spoor *src = stalk(&p, root, "a", 1, STALK_WALK, 0);
     struct Spoor *mp  = stalk(&p, root, "loop", 4, STALK_MOUNT, 0);
     TEST_ASSERT(src != NULL && mp != NULL, "resolve src + mount point");
@@ -3965,6 +4322,7 @@ static struct Dev stalkfix_unsup = {
     .perm_enforced = true,
     .attach        = NULL,
     .walk          = fix_walk,
+    .lends         = fix_lends,      // as dev9p
     .walk_attrs    = fix_walk_attrs_unsup,
     .stat_native   = fix_stat_native,
     .open          = fix_open,
@@ -5333,7 +5691,7 @@ void test_stalk_path_calls_need_no_handle(void) {
     s64 dot = sys_mkdir_kpath_for_proc(p, "/nosuch/.", 9, dmdir);
     s64 file = sys_mkdir_kpath_for_proc(p, "/a/three", 8, 0755);
     u64 installs = handle_table_installs(p) - i0;
-    for (int i = 0; i < PROC_HANDLE_MAX; i++) (void)handle_close(p, (hidx_t)i);
+    for (u32 i = 0, n = handle_table_span(p); i < n; i++) (void)handle_close(p, (hidx_t)i);
     ocp_teardown(p);
 
     TEST_EXPECT_EQ(filled > 0, true, "the fill took every free slot");
@@ -5715,6 +6073,7 @@ void test_stalk_open_full_table_is_emfile(void) {
     fixmade_reset();
     struct Proc *p = ocp_proc(NULL);
     TEST_ASSERT(p != NULL, "proc");
+    handle_table_limit_for_test(p, HANDLE_TEST_LIMIT);
     int filled = 0;
     g_stalk_full_last = -1;
     for (;;) {
@@ -5733,7 +6092,7 @@ void test_stalk_open_full_table_is_emfile(void) {
     int freed = handle_close(p, g_stalk_full_last);
     s64 again = freed == 0 ? sys_open_finish_for_test(p, "/a", 2, 0, false, 0, false, false, NULL)
                            : -1;
-    for (int i = 0; i < PROC_HANDLE_MAX; i++) (void)handle_close(p, (hidx_t)i);
+    for (int i = 0; i < HANDLE_TEST_LIMIT; i++) (void)handle_close(p, (hidx_t)i);
     ocp_teardown(p);
 
     TEST_EXPECT_EQ(filled > 0, true, "the fill took every free slot");
@@ -6060,8 +6419,8 @@ void test_stalk_union_walk_failure(void) {
     TEST_EXPECT_EQ(h_named, 0, "and leaves the caller nothing to report");
     TEST_EXPECT_EQ(e_mixed, T_E_IO, "a member's ENOENT does not hide the next one's EIO");
     TEST_EXPECT_EQ(h_mixed, T_E_IO, "the member holding a leaf: the same");
-    TEST_EXPECT_EQ(e_dead, T_E_IO, "no member could be crossed: not absent");
-    TEST_EXPECT_EQ(h_dead, T_E_IO, "the member holding a leaf: the same");
+    TEST_EXPECT_EQ(e_dead, T_E_NOENT, "a member's root is searched without a clone of it: absent");
+    TEST_EXPECT_EQ(h_dead, T_E_IO, "the member holding a leaf is handed out, so it is cloned: EIO");
     TEST_EXPECT_EQ(e_nostat, T_E_IO, "a member whose stat failed, no other holds it: EIO");
     TEST_EXPECT_EQ(h_nostat, T_E_IO, "the member holding a leaf: the same");
     TEST_EXPECT_EQ(past_qid, (u64)26, "and a later member holding it still answers");
@@ -6278,14 +6637,23 @@ void test_stalk_union_note_ends_the_search(void) {
         struct Spoor *h2 = stalk_union_member_holding(&p, pt, "only2", &e2);
         t->note_call_unwound = false;
         if (h2) spoor_clunk(h2);
-        int c2e = 0;
+        // The path walk only searches a member's root, so it stands on the source's own fid
+        // and needs no such cross, unless the source is an opened file.
+        int c2e = 0, l2e = 0;
+        struct Spoor *l2 = stalk_err(&p, root, "umpt/only2", 10, STALK_WALK, 0, &l2e);
+        bool lent = l2 && l2->qid.path == 27 && !t->note_call_unwound;
+        t->note_call_unwound = false;
+        if (l2) spoor_clunk(l2);
+        um2->flag |= COPEN;
         struct Spoor *c2 = stalk_err(&p, root, "umpt/only2", 10, STALK_WALK, 0, &c2e);
         t->note_call_unwound = false;
         if (c2) spoor_clunk(c2);
+        um2->flag &= ~COPEN;
         g_fix_walk0_fail_qid = 0;
         g_fix_err_marks = false;
 
         TEST_ASSERT(q != NULL, "the union opens");
+        TEST_ASSERT(lent, "the path walk finds only2 without a clone of um2, and asks um2 nothing for it");
         if (noted) {
             TEST_ASSERT(h == NULL, "a caught note in um1's walk ends the holder search");
             TEST_EXPECT_EQ(eh, T_E_INTR, "with EINTR");
@@ -6305,7 +6673,7 @@ void test_stalk_union_note_ends_the_search(void) {
             TEST_EXPECT_EQ(ex, T_E_INTR, "a caught note in the create target's cross answers EINTR");
             TEST_ASSERT(h2 == NULL && c2 == NULL, "um2 holds only2 but could not be crossed");
             TEST_EXPECT_EQ(e2, T_E_INTR, "the last member's cross ends the holder search: EINTR");
-            TEST_EXPECT_EQ(c2e, T_E_INTR, "and the path walk: EINTR");
+            TEST_EXPECT_EQ(c2e, T_E_INTR, "and the path walk, where um2 is an opened file: EINTR");
         } else {
             TEST_EXPECT_EQ(hq, (u64)25, "CONTROL: um1 refused on its own: um2 holds shared");
             TEST_EXPECT_EQ(hw, 2, "CONTROL: both members walked");

@@ -23,7 +23,7 @@ p.add_argument('--mutant', choices=['ceiling', 'append', 'mirror'])
 a = p.parse_args()
 r = Path(__file__).resolve().parent.parent
 checks = {
-    'kernel/include/thylacine/handle.h': [r'#define PROC_HANDLE_MAX 1024\b'],
+    'kernel/include/thylacine/handle.h': [r'#define HANDLE_BLOCK_SLOTS 128\b', r'#define HANDLE_DIR_ENTRIES 512\b'],
     'kernel/include/thylacine/syscall.h': [
         r'\bSYS_HANDLE_FLAGS_GET\s*=\s*129\b',
         r'#define SYS_HANDLE_CLOSE_ON_EXEC 1u\b',

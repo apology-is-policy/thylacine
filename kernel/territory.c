@@ -1459,8 +1459,8 @@ int unmount(struct Territory *territory, struct Spoor *mountpoint) {
 // matches `probe`'s (dc, devno, qid.path), or NULL. RW-4 SA-F1: the lookup +
 // spoor_ref happen atomically under ns_lock so a concurrent unmount cannot free
 // the source between the lookup and the caller's use. THE CALLER MUST
-// spoor_clunk the result (stalk_cross_mounts clunks it after clone_walk_zero
-// mints the crossed Spoor).
+// spoor_clunk the result (stalk_cross_mounts does once it has the crossed Spoor,
+// a clone or a loan, which holds the source by a reference of its own).
 struct Spoor *mount_lookup(struct Territory *territory, struct Spoor *probe,
                            u32 *flags_out) {
     if (flags_out) *flags_out = 0;

@@ -230,23 +230,23 @@ int main(void) {
             }
         }
 
-        // getdtablesize() has no error channel, so libc states the kernel's
-        // handle-table size. Checked against the kernel, not against the same
-        // number typed again: open until refused and count.
+        // getdtablesize() has no error channel, so libc states the furthest any
+        // handle table grows, a system service's. joey runs this program as
+        // one, so the kernel is the judge, not the same number typed again: a
+        // copy lands on the last number, and a floor one past it is refused.
         int dts = getdtablesize();
-        static int held[4096];
-        int n = 0;
-        while (n < (int)(sizeof held / sizeof held[0])) {
-            int fd = open("/ctl/memory", O_RDONLY);
-            if (fd < 0) break;
-            held[n++] = fd;
-        }
-        int top = n ? held[n - 1] : -1;
-        for (int i = 0; i < n; i++) close(held[i]);
-        // The last fd issued is the table's last slot: size == top + 1.
-        if (n == 0 || n == (int)(sizeof held / sizeof held[0]) || dts != top + 1) {
-            printf("pouch-hello-malloc: getdtablesize=%d but the kernel issued %d fds, last=%d\n",
-                   dts, n, top);
+        int src = open("/ctl/memory", O_RDONLY);
+        if (src < 0) return fail("open /ctl/memory for the table size");
+        int last = fcntl(src, F_DUPFD, dts - 1);
+        errno = 0;
+        int past = fcntl(src, F_DUPFD, dts);
+        int past_errno = errno;
+        if (last >= 0) close(last);
+        if (past >= 0) close(past);
+        close(src);
+        if (last != dts - 1 || past != -1 || past_errno != EINVAL) {
+            printf("pouch-hello-malloc: getdtablesize=%d but a copy at the last number gave %d, one past it %d errno=%d\n",
+                   dts, last, past, past_errno);
             return fail("getdtablesize != the kernel's handle table");
         }
         printf("pouch-hello-malloc: no-kernel-side calls honest; getdtablesize=%d == measured ok\n",

@@ -844,6 +844,11 @@ this. tools/test-ci-pool.sh covers absent/coherent/stale snapshots, retry
 isolation, opt-out seeding/retention and failed-copy/missing-source refusal on
 Linux and macOS. The diagnostic no longer calls absent-snapshot runs shared.
 
+The scratch disk follows the same rules (disk_restore, beside pool_restore). With
+the opt-out it used to stay absent from the slot; QEMU left the device out, and the
+disk probes read the pool, the only block device left, so the kernel suite was red.
+A slot goes when its scenario ends: two boots of one pool belong in one scenario.
+
 The readiness scenario runs the native worker probe and requires a live shell
 pipeline afterward. Its failure matcher waits for a complete diagnostic line;
 matching only the prefix previously stopped QEMU before a negative control's

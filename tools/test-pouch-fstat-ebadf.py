@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Exercise Pouch's fstat, ioctl and isatty against a mocked kernel SYS_fstat: EBADF for a dead descriptor."""
+"""Exercise Pouch's fstat, ioctl and isatty against a mocked kernel SYS_fstat: EBADF for a dead descriptor,
+and ioctl's descriptor requests against a mocked fcntl."""
 if not __debug__:raise SystemExit(__file__+': run without -O or PYTHONOPTIMIZE: its verdicts are asserts')
 import argparse
 import hashlib
@@ -18,15 +19,33 @@ MUTANTS = {
                            '\t\t\t\treturn 0;\n\t\t\t}\n\t\t\terrno = ENOTTY; return -1;\n')],
     'null-before-fd': [('ioctl.c', '\t\tif (pts_resolve(fd, &n, &fk) != 0) return refuse_fd(fd);\n\t\tif (!tio) { errno = EFAULT; return -1; }\n\t\tif (pts_ctl_read',
                         '\t\tif (!tio) { errno = EINVAL; return -1; }\n\t\tif (pts_resolve(fd, &n, &fk) != 0) return refuse_fd(fd);\n\t\tif (pts_ctl_read')],
-    'fionbio-lost': [('ioctl.c', 'return fcntl(fd, F_SETFL, *(int *)arg ?', 'return fcntl(fd, F_SETFL, 0 ?')],
+    'cons-null-eperm': [('ioctl.c', 'errno = ws ? EPERM : EFAULT;', 'errno = EPERM;')],
     'fionread-stream-lost': [('ioctl.c', 'ssize_t r = v.waiting;', 'ssize_t r = 0;')],
     'fionread-empty-fails': [('ioctl.c', 'if (r < 0) r = 0;', 'if (r < 0) return -1;')],
     'fionread-not-a-socket': [('ioctl.c', 'if (kind < 0) return refuse_fd(fd);', 'if (kind < 0) return -1;')],
-    'fionread-pair-truth': [('ioctl.c', '*(int *)arg = (int)p.waiting;', '*(int *)arg = p.waiting != 0;')],
-    'fionread-accepted-too': [('ioctl.c', '|| p.accepted) return', ') return')],
-    'fionread-pair-null': [('ioctl.c', 'return refuse_fd(fd);\n\t\t\tif (!arg) { errno = EFAULT; return -1; }\n\t\t\t*(int *)arg = (int)p.waiting;', 'return refuse_fd(fd);\n\t\t\tif (arg) *(int *)arg = (int)p.waiting;')],
-    'cons-null-eperm': [('ioctl.c', 'errno = ws ? EPERM : EFAULT;', 'errno = EPERM;')],
+    'pair-any-file': [('_pouch_pair.c', '\tif (!S_ISSOCK(st.st_mode)) {\n', '\tif (0) {\n')],
+    'pair-null': [('ioctl.c', 'return refuse_fd(fd);\n\t\t\tif (!arg) { errno = EFAULT; return -1; }\n\t\t\t*(int *)arg = (int)p.waiting;', 'return refuse_fd(fd);\n\t\t\tif (arg) *(int *)arg = (int)p.waiting;')],
+    'pair-unread-truth': [('ioctl.c', '*(int *)arg = (int)p.waiting;', '*(int *)arg = p.waiting != 0;')],
+    'pair-tag-asks-kernel': [('ioctl.c', 'int kind = fd & POUCH_SOCK_TAG ? -1 : __pouch_sock_kind(fd, &v);', 'int kind = __pouch_sock_kind(fd, &v);')],
+    'pair-accepted-too': [('ioctl.c', '|| p.accepted) return', ') return')],
+    'cloexec-unknown': [('ioctl.c', '\tcase FIOCLEX:\n\tcase FIONCLEX:\n', '\tcase -1:\n')],
+    'cloexec-one-way': [('ioctl.c', 'req == FIOCLEX ? FD_CLOEXEC : 0', 'FD_CLOEXEC')],
+    'cloexec-socket-refused': [('ioctl.c', '\t\tif (req == FIOCLEX && pouch_sock_resolve(fd)) return 0;\n', '')],
+    'cloexec-socket-lies': [('ioctl.c', 'if (req == FIOCLEX && pouch_sock_resolve(fd))', 'if (pouch_sock_resolve(fd))')],
+    'cloexec-any-tag': [('ioctl.c', 'if (req == FIOCLEX && pouch_sock_resolve(fd))', 'if (req == FIOCLEX && (fd & POUCH_SOCK_TAG))')],
+    'nonblock-files-refused': [('ioctl.c', '\t\tint fl = fcntl(fd, F_GETFL);\n', '\t\treturn refuse_fd(fd);\n\t\tint fl = fcntl(fd, F_GETFL);\n')],
+    'nonblock-slot-asks-fcntl': [('ioctl.c', '\t\tif ((fd & POUCH_SOCK_TAG) != 0) return refuse_fd(fd);\n', '')],
+    'nonblock-null-first': [('ioctl.c', '\t\tint fl = fcntl(fd, F_GETFL);\n\t\tif (fl < 0) return -1;\n\t\tif (!arg) { errno = EFAULT; return -1; }\n',
+                             '\t\tif (!arg) { errno = EFAULT; return -1; }\n\t\tint fl = fcntl(fd, F_GETFL);\n\t\tif (fl < 0) return -1;\n')],
+    'nonblock-one-way': [('ioctl.c', ': fl & ~O_NONBLOCK);', ': fl);')],
+    'nonblock-drops-append': [('ioctl.c', '? fl | O_NONBLOCK :', '? O_NONBLOCK :')],
     'fstat-flat': [('fstat.c', '\tif (rc < 0)    return __syscall_ret(rc);\n', '\tif (rc < 0)    return __syscall_ret(-1);\n')],
+    'tty-refused-raw': [('ioctl.c', '\tif (r != -EACCES) return __syscall_ret(r);\n\terrno = refused;\n', '\t(void)refused; return __syscall_ret(r);\n')],
+    'tty-every-error': [('ioctl.c', '\tif (r != -EACCES) return __syscall_ret(r);\n', '\tif (r >= 0) return __syscall_ret(r);\n')],
+    'gpgrp-eperm': [('ioctl.c', 'return tty_answer(r, ENOTTY);\n\t\t/* 0 = no foreground', 'return tty_answer(r, EPERM);\n\t\t/* 0 = no foreground')],
+    'spgrp-asks-nothing': [('ioctl.c', 'if (r == -EACCES && __syscall(SYS_tty_get_fg, fd) == -EACCES)', 'if (0)')],
+    'spgrp-always-enotty': [('ioctl.c', 'if (r == -EACCES && __syscall(SYS_tty_get_fg, fd) == -EACCES)', 'if (r == -EACCES)')],
+    'sctty-enotty': [('ioctl.c', 'return tty_answer(__syscall(SYS_tty_acquire, fd), EPERM);', 'return tty_answer(__syscall(SYS_tty_acquire, fd), ENOTTY);')],
 }
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('musl', type=Path)
@@ -67,20 +86,22 @@ final = dict(re.findall(r'(?m)^#define __NR_(\w+) (\S+)$', macros))
 unimpl = re.findall(r'(?m)^#define POUCH_SYSCALL_UNIMPL\s+(\S+)$', read('arch/aarch64/syscall_arch.h'))
 assert len(unimpl) == 1, unimpl
 nums = ['#define POUCH_SYSCALL_UNIMPL %s' % unimpl[0]]
-for name in ('fstat', 'write', 'io_setup', 'tty_acquire', 'tty_set_fg', 'tty_get_fg'):
+for name in ('fstat', 'write', 'io_setup', 'tty_acquire', 'tty_set_fg', 'tty_get_fg', 'thyla_set_nonblock'):
     assert name in final, name
     nums.append('#define SYS_%s %s' % (name, final[name]))
 assert int(final['fstat'], 0) != int(unimpl[0], 0), 'SYS_fstat is still the unimplemented sentinel'
 (a.output/'sysnums.h').write_text('\n'.join(nums)+'\n')
 
 sh = read('src/internal/syscall.h')
-disp = re.findall(r'(?m)^#define (?:__SYSCALL_(?:NARGS_X|NARGS|CONCAT_X|CONCAT|DISP)\b|__syscall\(\.\.\.\)).*$', sh)
-assert len(disp) == 6, disp
+disp = re.findall(r'(?m)^#define (?:__SYSCALL_(?:NARGS_X|NARGS|CONCAT_X|CONCAT|DISP)\b|(?:__)?syscall\(\.\.\.\)).*$', sh)
+assert len(disp) == 7, disp
 (a.output/'dispatch-under-test.h').write_text('\n'.join(disp)+'\n')
 
 # musl's aarch64 struct stat over the host's member types; macOS spells __unused as a macro.
 stat = re.sub(r'\b__unused\b', '__unused_pad', bits('stat.h'))
-(a.output/'linux-stat.h').write_text('#ifndef LINUX_STAT_H\n#define LINUX_STAT_H\n'+stat+'#endif\n')
+modes = re.findall(r'(?m)^#define S_IS?F?(?:MT|SOCK)\b.*$', read('include/sys/stat.h'))
+assert len(modes) == 3, modes
+(a.output/'linux-stat.h').write_text('#ifndef LINUX_STAT_H\n#define LINUX_STAT_H\n'+stat+'\n'.join(modes)+'\n#endif\n')
 termios = read('include/termios.h')
 types = re.findall(r'(?m)^typedef unsigned (?:char|int) (?:cc_t|speed_t|tcflag_t);$|^#define NCCS \d+$', termios)
 assert len(types) == 4, types
@@ -93,7 +114,7 @@ ioctl = ioctl.replace('#include <bits/ioctl_fix.h>\n', bits('ioctl_fix.h'))
                                     ioctl+winsize[0].replace('STRUCT', 'struct', 1)+'\n#endif\n')
 
 for rel, dest in [('src/stat/fstat.c', 'fstat-under-test.c'), ('src/misc/ioctl.c', 'ioctl-under-test.c'),
-                  ('src/unistd/isatty.c', 'isatty-under-test.c'), ('src/internal/syscall_ret.c', 'syscall-ret-under-test.c')]:
+                  ('src/unistd/isatty.c', 'isatty-under-test.c'), ('src/network/_pouch_pair.c', 'pair-under-test.c'), ('src/internal/syscall_ret.c', 'syscall-ret-under-test.c')]:
     under_test(rel, dest)
 for rel in ('src/internal/_pouch_fd.h', 'src/internal/_pouch_socket.h', 'src/internal/_pouch_net.h', 'src/internal/_pouch_pair.h'):
     (a.output/Path(rel).name).write_text(read(rel))

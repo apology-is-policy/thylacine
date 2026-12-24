@@ -33,10 +33,9 @@ AF_UNIX only.
       listen without bind, recvfrom names each sender, sendto leaves the socket
       unconnected, connect to AF_UNSPEC undoes one, SOCK_NONBLOCK, SOCK_CLOEXEC, accept4's
       flags, MSG_PEEK, MSG_DONTWAIT, MSG_TRUNC, MSG_CTRUNC, IP_PKTINFO, SO_ERROR, SO_ACCEPTCONN,
-      sendmsg and recvmsg on a connection, FIONREAD in bytes, FIONBIO on any descriptor,
+      sendmsg and recvmsg on a connection, FIONREAD in bytes, FIONBIO by the descriptor's own flag (0078),
       shutdown(SHUT_RD), netd's own errno for every refusal.
   src/select/poll.c     An AF_INET socket is no case of its own.
-  src/select/select.c   Any descriptor number; the bound is on how many are watched.
   src/unistd/_pouch_iov.c, src/internal/_pouch_fd.h   One more helper gets a name.
 
 Witnesses: tools/test-pouch-net.py (these files against netd on the development machine;
@@ -377,7 +376,7 @@ diff -ruN a/src/internal/_pouch_socket.h b/src/internal/_pouch_socket.h
 diff -ruN a/src/misc/ioctl.c b/src/misc/ioctl.c
 --- a/src/misc/ioctl.c
 +++ b/src/misc/ioctl.c
-@@ -69,8 +69,6 @@
+@@ -78,8 +78,6 @@
   */
  
  #include <sys/ioctl.h>
@@ -386,7 +385,7 @@ diff -ruN a/src/misc/ioctl.c b/src/misc/ioctl.c
  #include <termios.h>
  #include <fcntl.h>
  #include <unistd.h>
-@@ -80,6 +78,7 @@
+@@ -89,6 +87,7 @@
  #include <errno.h>
  #include "syscall.h"
  #include "_pouch_socket.h"
@@ -394,24 +393,25 @@ diff -ruN a/src/misc/ioctl.c b/src/misc/ioctl.c
  #include "_pouch_pair.h"
  
  /* Mirror of the kernel struct t_stat (kernel/include/thylacine/syscall.h,
-@@ -303,58 +302,35 @@
- 
- 	switch (req) {
+@@ -328,59 +327,34 @@
+ 		if (req == FIOCLEX && pouch_sock_resolve(fd)) return 0;
+ 		return fcntl(fd, F_SETFD, req == FIOCLEX ? FD_CLOEXEC : 0);
  	case FIONBIO: {
+-		if (!(fd & POUCH_SOCK_TAG)) {
+-			int fl = fcntl(fd, F_GETFL);
+-			if (fl < 0) return -1;
+-			if (!arg) { errno = EFAULT; return -1; }
+-			return fcntl(fd, F_SETFL, *(int *)arg ? fl | O_NONBLOCK : fl & ~O_NONBLOCK);
+-		}
 -		/* #52: socket nonblocking mode. The BSD-socket idiom (TyrQuake
 -		 * UDP_OpenSocket and kin) sets nonblocking via FIONBIO, not
 -		 * F_SETFL/O_NONBLOCK (the fcntl route stays a documented seam).
 -		 * Set the local record (gates FIONREAD) AND drive the netd
 -		 * `nonblock` ctl verb so an empty data read answers E_AGAIN
 -		 * instead of parking -- the read path never touches the readiness
--		 * bridge (no session tag churn). Only a FAM_INET slot with a live
--		 * ctl fd; any other fd -> ENOTTY (no kernel ioctl surface). */
+-		 * bridge (no session tag churn). Only a FAM_INET slot; a /srv
+-		 * socket blocks, and answers ENOTTY. */
 -		struct pouch_sock_slot *slot = pouch_sock_resolve(fd);
--		struct pouch_pair p;
--		if (!(fd & POUCH_SOCK_TAG) && __pouch_pair_of(fd, &p) == 0) {
--			if (!arg) { errno = EFAULT; return -1; }
--			return syscall(SYS_thyla_set_nonblock, fd, *(int *)arg != 0);
--		}
 -		if (!slot || slot->family != POUCH_SOCK_FAM_INET)
 -			return refuse_fd(fd);
 +		/* The BSD way to say O_NONBLOCK. A slot socket has none. */
@@ -432,8 +432,7 @@ diff -ruN a/src/misc/ioctl.c b/src/misc/ioctl.c
 -			(void)__syscall(SYS_write, slot->ctl_fd, cmd, (size_t)cl);
 -		}
 -		return 0;
-+		return fcntl(fd, F_SETFL, *(int *)arg ? fl | O_NONBLOCK
-+		                                      : fl & ~O_NONBLOCK);
++		return fcntl(fd, F_SETFL, *(int *)arg ? fl | O_NONBLOCK : fl & ~O_NONBLOCK);
  	}
  	case FIONREAD: {
 -		/* #52: pending-input probe. The answer is the 1/0 TRUTHINESS
@@ -3102,69 +3101,6 @@ diff -ruN a/src/select/poll.c b/src/select/poll.c
  			/* FRESH/vacant tagged slot is a genuinely-invalid fd:
  			 * keep it (kfd = -1) so the kernel reports POLLNVAL, the
  			 * POSIX EBADF surface. Unlike a caller-disabled negative
-diff -ruN a/src/select/select.c b/src/select/select.c
---- a/src/select/select.c
-+++ b/src/select/select.c
-@@ -3,14 +3,13 @@
-  * select's fd_set ↔ pollfd translation is done here in userspace — the
-  * kernel only speaks the pollfd ABI. The translation:
-  *
-- *   - Each fd in [0, min(n, POUCH_POLL_NFDS_MAX)) is scanned. If set in
-- *     rfds the fd contributes POLLIN; in wfds → POLLOUT; in efds →
-- *     POLLPRI. POLLERR / POLLHUP are output-only — the kernel reports
-- *     them on any contributing fd irrespective of the events bitmask.
-- *   - The aggregated pollfd[] array is bounded by POUCH_POLL_NFDS_MAX
-- *     (= 64; PROC_HANDLE_MAX, the kernel's SYS_POLL ceiling). An fd
-- *     >= POUCH_POLL_NFDS_MAX set in any input set returns -EBADF —
-- *     the handle would be unreachable through any Thylacine syscall.
-+ *   - Each fd in [0, n) is scanned. If set in rfds the fd contributes
-+ *     POLLIN; in wfds → POLLOUT; in efds → POLLPRI. POLLERR / POLLHUP are
-+ *     output-only — the kernel reports them on any contributing fd
-+ *     irrespective of the events bitmask.
-+ *   - The aggregated pollfd[] array is bounded by POUCH_POLL_NFDS_MAX (the
-+ *     kernel's POLL_MAX_NFDS): a call that names more fds than that is EINVAL.
-+ *     The bound is on how many are waited for, not on their numbers.
-  *   - n == 0 (or no fds set in any input set) sleeps for tv, the "portable
-  *     nanosleep via select" pattern: SYS_POLL over no fds is that sleep.
-  *   - On return the output sets are CLEARED in-place and only fds whose
-@@ -28,8 +27,7 @@
- #include "syscall.h"
- #include "_pouch_signal.h"
- 
--/* The kernel ceiling on nfds (PROC_HANDLE_MAX). See
-- * kernel/include/thylacine/poll.h. */
-+/* The kernel's POLL_MAX_NFDS (kernel/include/thylacine/poll.h). */
- #define POUCH_POLL_NFDS_MAX 64
- 
- int select(int n, fd_set *restrict rfds, fd_set *restrict wfds,
-@@ -60,25 +58,15 @@
- 		timeout_ms = (int)ms;
- 	}
- 
--	int cap = n > POUCH_POLL_NFDS_MAX ? POUCH_POLL_NFDS_MAX : n;
--
--	/* Reject high fds the kernel can't represent. */
--	for (int fd = cap; fd < n; fd++) {
--		if ((rfds && FD_ISSET(fd, rfds)) ||
--		    (wfds && FD_ISSET(fd, wfds)) ||
--		    (efds && FD_ISSET(fd, efds))) {
--			return __syscall_ret(-EBADF);
--		}
--	}
--
- 	struct pollfd pfds[POUCH_POLL_NFDS_MAX];
- 	int npfd = 0;
--	for (int fd = 0; fd < cap; fd++) {
-+	for (int fd = 0; fd < n; fd++) {
- 		short events = 0;
- 		if (rfds && FD_ISSET(fd, rfds)) events |= POLLIN;
- 		if (wfds && FD_ISSET(fd, wfds)) events |= POLLOUT;
- 		if (efds && FD_ISSET(fd, efds)) events |= POLLPRI;
- 		if (!events) continue;
-+		if (npfd == POUCH_POLL_NFDS_MAX) return __syscall_ret(-EINVAL);
- 		pfds[npfd].fd = fd;
- 		pfds[npfd].events = events;
- 		pfds[npfd].revents = 0;
 diff -ruN a/src/unistd/_pouch_iov.c b/src/unistd/_pouch_iov.c
 --- a/src/unistd/_pouch_iov.c
 +++ b/src/unistd/_pouch_iov.c

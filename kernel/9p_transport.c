@@ -261,6 +261,12 @@ bool p9_transport_send_ready(struct p9_transport *t, size_t need,
     return t->ops.send_ready(t->ops.ctx, need, pw);
 }
 
+bool p9_transport_gone(struct p9_transport *t) {
+    if (!t || t->magic != P9_TRANSPORT_MAGIC) return true;
+    if (t->state != P9_TRANS_OPEN) return true;
+    return !t->ops.gone || t->ops.gone(t->ops.ctx);
+}
+
 void p9_transport_hangup(struct p9_transport *t) {
     if (!t || t->magic != P9_TRANSPORT_MAGIC) return;
     if (t->state == P9_TRANS_CLOSED) return;

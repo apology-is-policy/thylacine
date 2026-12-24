@@ -13,7 +13,7 @@ hazards: []
 abis: []
 design: ["docs/GPU-HOST-SETUP.md", "docs/GPU-DESIGN.md"]
 created: 2026-09-21
-updated: 2026-12-22
+updated: 2026-12-23
 ---
 ## Purpose
 
@@ -153,6 +153,21 @@ the display and GL, and no Vulkan. `img` also begins a stall of 3 s three times 
 an image that the device then refuses, so its boot declares `thylacine.test-stall-for`.
 `ring-late` and `pair-restart` need Venus and the others
 virgl, so all five run on a GL host only.
+
+`readback` and `chain-hold` need a queue the GPU works at for a known time, so
+`warp-prove` sizes it to the GPU it runs on: it times one submit by the submit's own
+fence and raises the instances of each draw until one runs for 240 ms (`C6-RB LOAD` says
+the size). The draws are blended, with alpha 1, so that a covered pixel is still shaded.
+Until 2026-12-23 the load was a constant made for V3D, and opaque: on Apple's GPU, which
+shades no opaque pixel that a later draw covers, the four submits were over in 8 ms where
+V3D takes a second, and `readback` could not build its scene. Blended and sized there, 56
+instances run for 284 ms, and every arm passes.
+
+Of `readback`'s arms, NEWCOMER is the one a user would meet: a client that connects while
+another's queue has the engine stalled. It must be told to ask again (`EAGAIN`), and must
+have its context and its first buffer once the queue is done. CREATE and MINT hold the
+same answer against a stall that is made on purpose. With a tapestryd from before
+2026-12-23 all three are red on the Pi (-12, -5, and no context at all).
 
 ## Seams
 

@@ -222,10 +222,20 @@
 0072-pouch-note-wait.patch
 # 0073 (B-4, docs/BROWSER-IPC-DESIGN.md section 11): socketpair is a hypha, memfd_create a waterhole.
 0073-pouch-pair-memfd.patch
+# 0074 (operator vote M116): select reads an fd of any number below FD_SETSIZE; getdtablesize answers the furthest a growing handle table goes.
+0074-pouch-handle-numbers.patch
+# 0075: select answers how many bits it set, and a hang-up is no longer writable.
+0075-pouch-select-answers.patch
+# 0076: a spawn's CHDIR action names the directory the child is born in.
+0076-pouch-spawn-cwd.patch
+# 0077 (operator vote 101): a spawn's SETPGROUP attribute names the group the child is born in.
+0077-pouch-spawn-group.patch
+# 0078: ioctl's FIOCLEX, FIONCLEX and FIONBIO work on any open file.
+0078-pouch-ioctl-descriptor.patch
 # 0079 (operator vote 218, B-3k): an internet socket is its conversation's data descriptor; the slot
 # table keeps AF_UNIX. It stands on 0073: a call asks the conversation first, then the pair.
 0079-pouch-internet-sockets.patch
-# 0081 (OPEN-BUGS (ge), B-3k): poll and select take 1024 descriptors, as the kernel now does; select counts bits.
+# 0081 (OPEN-BUGS (ge), B-3k): poll and select take 1024 descriptors, as the kernel now does.
 0081-pouch-poll-every-descriptor.patch
 # 0082 (operator vote 216, OPEN-BUGS (fv)): unlink, mkdir, rename and open(O_CREAT) hand the kernel a whole path and take no descriptor of their own.
 0082-pouch-whole-path-calls.patch

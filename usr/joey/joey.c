@@ -1268,7 +1268,7 @@ static int do_pouch_hello_smoke(void) {
     // select() over the same pipe; the zero-fds zero-tv POSIX edge case.
     // Closes POUCH-DESIGN.md §6.3 / §14 sub-chunk 10's exit criterion.
     static const char ppl_name[]   = "pouch-hello-poll";
-    static const char ppl_expect[] = "pouch-hello-poll: exit 0";
+    static const char ppl_expect[] = POUCH_CENSUS_POLL;
     if (pouch_smoke_one(ppl_name, sizeof(ppl_name) - 1,
                         ppl_expect, sizeof(ppl_expect) - 1) != 0)
         return -1;
@@ -1605,6 +1605,50 @@ static int do_mycelium_probe(void) {
         return -1;
     t_putstr("joey: mycelium-probe ok (a confined child reached nothing it was not given)\n");
     return 0;
+}
+
+// pheno_bare_leg -- spawn viv-pheno-probe with nothing handed to it (argv is its path
+// and its mode), wait, and require exit 0 and `mark` at the head of /pheno-scratch, the
+// one channel a Linux program has back to joey. A leg that failed wrote its own mark.
+static int pheno_bare_leg(const char *argv, size_t argv_len, const char *mark,
+                          const char *what) {
+    char num[24], got[8];
+    size_t name_len = 0, mark_len = 0;
+    while (argv[name_len]) name_len++;
+    while (mark[mark_len]) mark_len++;
+    struct t_sys_spawn_args req = {
+        .name_va       = (unsigned long)argv,
+        .argv_data_va  = (unsigned long)argv,
+        .name_len      = name_len,
+        .argv_data_len = argv_len,
+        .argc          = 2,
+    };
+    long pid = t_spawn_full_argv(&req);
+    if (pid <= 0) {
+        t_putstr("joey: V-1b-loc spawn viv-pheno-probe FAILED\n");
+        return -1;
+    }
+    int  status = 0;
+    long gone = t_wait_pid_for((int)pid, 0, &status);
+
+    for (size_t i = 0; i < sizeof(got); i++) got[i] = 0;
+    long fd = t_open(T_WALK_OPEN_FROM_ROOT, "/pheno-scratch", 14, T_OREAD);
+    long n  = fd < 0 ? -1 : t_read(fd, got, sizeof(got) - 1);
+    if (fd >= 0) (void)t_close(fd);
+
+    int ok = gone == pid && status == 0 && n > (long)mark_len && got[mark_len] == '\n';
+    for (size_t i = 0; i < mark_len; i++) ok = ok && got[i] == mark[i];
+    if (ok) return 0;
+    for (size_t i = 0; i < sizeof(got); i++)
+        if (got[i] == '\n') got[i] = 0;
+    t_putstr("joey: V-1b-loc ");
+    t_putstr(what);
+    t_putstr(" FAILED marker=");
+    t_putstr(n > 0 ? got : "<unreadable>");
+    t_putstr(" status=");
+    t_putstr(itoa_dec(status, num, sizeof(num)));
+    t_putstr("\n");
+    return -1;
 }
 
 // run_viv_bundle -- the mechanical half that every `viv run` gate shares:
@@ -6465,12 +6509,10 @@ static int probe80_errno(void) {
     long rc_notempty = t_unlink(pd, dn, sizeof(dn) - 1, T_UNLINK_REMOVEDIR);
     // (c) unlink something absent -- ENOENT, ours to guarantee.
     long rc_absent = t_unlink(pd, absent, sizeof(absent) - 1, 0);
-    // (d) SYS_WALK_OPEN on a handle that is not a live fd -- EBADF. 4096 is
-    // chosen to sit well past PROC_HANDLE_MAX (256), so the lookup misses on
-    // the range check rather than on an empty-but-in-range slot; both are EBADF
-    // but the out-of-range form cannot be accidentally satisfied by a slot this
-    // Proc happens to hold.
-    long rc_badfd = t_walk_open(4096, fn, sizeof(fn) - 1, T_OREAD);
+    // (d) SYS_WALK_OPEN on a handle that is not a live fd -- EBADF. 999999 is
+    // above every number a table can issue (HANDLE_NUMBER_MAX, 65536), so no
+    // handle this Proc happens to hold can satisfy it.
+    long rc_badfd = t_walk_open(999999, fn, sizeof(fn) - 1, T_OREAD);
     // (e) SYS_WALK_OPEN with ".." -- the component grammar rejects it: EINVAL.
     long rc_dotdot = t_walk_open(pd, "..", 2, T_OREAD);
 
@@ -6524,7 +6566,7 @@ static int probe80_errno(void) {
 static int probe100_errno(void) {
     char nb[24];
     unsigned char b[8];
-    const long BADFD = 999999;   // far outside PROC_HANDLE_MAX
+    const long BADFD = 999999;   // above every number a table can issue (65536)
 
     // A real, SEEKABLE fd for the argument legs. Self-contained -- it creates
     // its own file rather than naming a baked path, for probe80's reason (it
@@ -8213,8 +8255,9 @@ static int joey_main(void) {
     // (pre-pivot devramfs), so it runs here alongside the other pouch probes.
     {
         static const char phsp_name[] = "pouch-hello-spawn";
+        static const char phsp_expect[] = "group new/joined/none, 4 refusals -- ALL SPAWN TESTS PASS";
         if (pouch_smoke_one(phsp_name, sizeof(phsp_name) - 1,
-                            "ALL SPAWN TESTS PASS", 20) != 0) {
+                            phsp_expect, sizeof(phsp_expect) - 1) != 0) {
             t_putstr("joey: /pouch-hello-spawn FAILED (CL-1b posix_spawn/wait regression)\n");
             return 1;
         }
@@ -13378,50 +13421,17 @@ static int joey_main(void) {
                     // MOUNT and not the arg decides is the kernel unit test
                     // exec_ns.pheno_mount_crossing (mount cross sets it, a plain
                     // mount does not).
-                    const char lname[] = "/viv/probe-bin/viv-pheno-probe";
-                    const char largv[] =
-                        "/viv/probe-bin/viv-pheno-probe\0linux-loc";
-                    struct t_sys_spawn_args lreq = {
-                        .name_va       = (unsigned long)lname,
-                        .argv_data_va  = (unsigned long)largv,
-                        .name_len      = sizeof(lname) - 1,
-                        .argv_data_len = sizeof(largv),
-                        .argc          = 2,
-                    };
-                    long lpid = t_spawn_full_argv(&lreq);
-                    if (lpid <= 0) {
-                        t_putstr("joey: V-1b-loc spawn"
-                                 " /viv/probe-bin/viv-pheno-probe FAILED\n");
+                    if (pheno_bare_leg("/viv/probe-bin/viv-pheno-probe\0linux-loc",
+                                       sizeof("/viv/probe-bin/viv-pheno-probe\0linux-loc"),
+                                       "OK", "/viv/probe-bin phenotype leg") != 0)
                         return 1;
-                    }
-                    int  lst  = 0;
-                    long lgot = t_wait_pid_for((int)lpid, 0, &lst);
-
-                    char lmark[8];
-                    for (unsigned i = 0; i < sizeof(lmark); i++) lmark[i] = 0;
-                    long lrfd = t_open(T_WALK_OPEN_FROM_ROOT, "/pheno-scratch",
-                                       14, T_OREAD);
-                    long ln = (lrfd < 0) ? -1
-                                         : t_read(lrfd, lmark, sizeof(lmark) - 1);
-                    if (lrfd >= 0) (void)t_close(lrfd);
-
-                    int lmarked_ok = (ln >= 3 && lmark[0] == 'O'
-                                              && lmark[1] == 'K');
-                    if (lgot != lpid || lst != 0 || !lmarked_ok) {
-                        t_putstr("joey: V-1b-loc /viv/probe-bin phenotype leg"
-                                 " FAILED marker=");
-                        if (ln > 0) {
-                            for (long i = 0; i < ln; i++)
-                                if (lmark[i] == '\n') lmark[i] = 0;
-                            t_putstr(lmark);
-                        } else {
-                            t_putstr("<unreadable>");
-                        }
-                        t_putstr(" status=");
-                        t_putstr(itoa_dec(lst, pbuf, sizeof(pbuf)));
-                        t_putstr("\n");
+                    // (d) A native program becomes a Linux one while it holds a
+                    // handle past a Linux program's limit. It keeps the handle, may
+                    // take no new number there, and pselect6 reads a set that long.
+                    if (pheno_bare_leg("/bin/viv-pheno-probe\0wide",
+                                       sizeof("/bin/viv-pheno-probe\0wide"),
+                                       "WIDE", "a handle past the Linux limit") != 0)
                         return 1;
-                    }
                     // Remove the proof mount so nothing later resolves through a
                     // whole-/bin-declared-Linux /viv/probe-bin. Probe-only
                     // residue otherwise, but tidy and it exercises the teardown.

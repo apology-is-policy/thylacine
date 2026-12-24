@@ -1,0 +1,262 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Tue, 22 Dec 2026 23:43:45 +0100
+Subject: [PATCH] system: a program that runs QEMU as a macOS XPC service
+
+An application that hides QEMU behind its own window wants it as a
+bundled XPC service: launchd ties the process to the application, the
+descriptors and Mach objects the two share cross in messages, and the
+entitlement for the hypervisor stays on this program. qemu-xpc-<target>
+is the same QEMU with another main(): one message brings the command line
+and the descriptors it names, and QEMU's main loop runs on a thread of its
+own, as it does under main.c on macOS.
+---
+ meson.build       |   8 ++
+ system/main-xpc.c | 219 ++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 227 insertions(+)
+ create mode 100644 system/main-xpc.c
+
+diff --git a/meson.build b/meson.build
+index 38bb8b4..b325b3f 100644
+--- a/meson.build
++++ b/meson.build
+@@ -4426,6 +4426,14 @@ foreach target : target_dirs
+         'dependencies': [sdl, target_stubs],
+       }]
+     endif
++    if host_os == 'darwin'
++      execs += [{
++        'name': 'qemu-xpc-' + target_name,
++        'win_subsystem': 'console',
++        'sources': [main_rs, files('system/main-xpc.c')],
++        'dependencies': [target_stubs],
++      }]
++    endif
+     if get_option('fuzzing')
+       specific_fuzz = specific_fuzz_ss.apply(config_target, strict: false)
+       execs += [{
+diff --git a/system/main-xpc.c b/system/main-xpc.c
+new file mode 100644
+index 0000000..bfdc300
+--- /dev/null
++++ b/system/main-xpc.c
+@@ -0,0 +1,219 @@
++/*
++ * QEMU as an XPC service of a macOS application
++ *
++ * An application that has this program in its bundle (Contents/XPCServices)
++ * starts a machine with one message; launchd runs the process and ends it
++ * with the application. The message is a dictionary:
++ *
++ *   "argv"  an array of strings: the command line, without the program's name
++ *   "fds"   a dictionary of file descriptors (optional). An argument that
++ *           says @fd:NAME@ gets the number the descriptor NAME has here, as in
++ *           -chardev socket,id=mon,fd=@fd:mon@
++ *   "log"   a file descriptor that becomes stdout and stderr (optional)
++ *
++ * The reply is a dictionary with "error", a string, if the message was not
++ * taken, and without it if a machine is being started. What QEMU then says of
++ * its command line goes to the log. An application whose machine is more than
++ * background work sends a second message, with "wait" set to true. It is not
++ * answered for as long as the process lives: macOS runs a service that owes an
++ * answer as it runs the application that waits for it, and any other one on the
++ * slow cores. It is for the connection that started the machine: any other one
++ * gets an error.
++ *
++ * A process runs one machine: when that ends the process does, and the
++ * application sees its connection interrupted. When the application is gone,
++ * QEMU ends as it does for SIGTERM.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include <mach-o/dyld.h>
++#include <xpc/xpc.h>
++#include "qemu/main-loop.h"
++#include "qemu/rcu.h"
++#include "qemu/units.h"
++#include "system/replay.h"
++#include "system/runstate.h"
++#include "system/system.h"
++
++/*
++ * The machine's thread stands in for the main thread of an ordinary QEMU, and
++ * gets the stack that one has: a thread's default is 512 KiB on macOS.
++ */
++#define MACHINE_STACK_SIZE (8 * MiB)
++
++/* Set once, when a machine is being started. */
++static int started;
++
++/* The answer that is owed to the machine's application; the process ends with it. */
++static xpc_object_t owed;
++
++static void *run_machine(void *opaque)
++{
++    char **argv = opaque;
++    int status;
++
++    rcu_register_thread();
++    /* It returns with the BQL and the replay lock held. */
++    qemu_init(g_strv_length(argv), argv);
++    status = qemu_main_loop();
++    qemu_cleanup(status);
++    bql_unlock();
++    replay_mutex_unlock();
++
++    exit(status);
++}
++
++static char *program_path(void)
++{
++    char path[PATH_MAX];
++    uint32_t size = sizeof(path);
++
++    return g_strdup(_NSGetExecutablePath(path, &size) == 0 ? path
++                                                           : getprogname());
++}
++
++/*
++ * The arguments of the message, with the descriptors' numbers put in. NULL and
++ * a reason if the message is not as it should be.
++ */
++static char **machine_argv(xpc_object_t msg, const char **why)
++{
++    xpc_object_t args = xpc_dictionary_get_array(msg, "argv");
++    xpc_object_t fds = xpc_dictionary_get_dictionary(msg, "fds");
++    size_t n = args ? xpc_array_get_count(args) : 0;
++    g_auto(GStrv) argv = g_new0(char *, n + 2);
++    __block char **out = argv;
++    __block const char *bad = NULL;
++
++    if (!n) {
++        *why = "no argv: an array of strings";
++        return NULL;
++    }
++
++    out[0] = program_path();
++    for (size_t i = 0; i < n; i++) {
++        const char *arg = xpc_array_get_string(args, i);
++
++        if (!arg) {
++            *why = "an argument is not a string";
++            return NULL;
++        }
++        out[i + 1] = g_strdup(arg);
++    }
++
++    if (fds) {
++        xpc_dictionary_apply(fds, ^bool(const char *name, xpc_object_t value) {
++            g_autofree char *hole = g_strdup_printf("@fd:%s@", name);
++            g_autofree char *number = NULL;
++            int fd = -1;
++
++            if (xpc_get_type(value) == XPC_TYPE_FD) {
++                fd = xpc_fd_dup(value);
++            }
++            if (fd < 0) {
++                bad = "one of fds is not a file descriptor";
++                return false;
++            }
++            number = g_strdup_printf("%d", fd);
++            for (size_t i = 1; i <= n; i++) {
++                g_auto(GStrv) parts = g_strsplit(out[i], hole, -1);
++
++                g_free(out[i]);
++                out[i] = g_strjoinv(number, parts);
++            }
++            return true;
++        });
++    }
++    for (size_t i = 1; i <= n && !bad; i++) {
++        if (strstr(out[i], "@fd:")) {
++            bad = "an argument names a file descriptor that was not sent";
++        }
++    }
++    if (bad) {
++        *why = bad;
++        return NULL;
++    }
++    return g_steal_pointer(&argv);
++}
++
++/* Start the machine a message describes; the reason if it is not taken. */
++static const char *start_machine(xpc_object_t msg)
++{
++    const char *why = NULL;
++    char **argv;
++    pthread_attr_t attr;
++    pthread_t thread;
++    int log;
++
++    if (qatomic_xchg(&started, 1)) {
++        return "a machine has been started here already";
++    }
++    argv = machine_argv(msg, &why);
++    if (!argv) {
++        qatomic_set(&started, 0);
++        return why;
++    }
++
++    log = xpc_dictionary_dup_fd(msg, "log");
++    if (log >= 0) {
++        dup2(log, STDOUT_FILENO);
++        dup2(log, STDERR_FILENO);
++        close(log);
++    }
++    /* A service with nothing in progress may be ended; this one is busy. */
++    xpc_transaction_begin();
++
++    pthread_attr_init(&attr);
++    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
++    pthread_attr_setstacksize(&attr, MACHINE_STACK_SIZE);
++    if (pthread_create(&thread, &attr, run_machine, argv) != 0) {
++        abort();
++    }
++    pthread_attr_destroy(&attr);
++    return NULL;
++}
++
++static void accept_application(xpc_connection_t peer)
++{
++    __block bool ours = false;
++
++    xpc_connection_set_event_handler(peer, ^(xpc_object_t event) {
++        xpc_type_t type = xpc_get_type(event);
++
++        if (type == XPC_TYPE_DICTIONARY && ours &&
++            xpc_dictionary_get_bool(event, "wait")) {
++            xpc_object_t last = owed;
++
++            owed = xpc_dictionary_create_reply(event);
++            if (last) {
++                xpc_release(last);
++            }
++        } else if (type == XPC_TYPE_DICTIONARY) {
++            const char *why = xpc_dictionary_get_bool(event, "wait")
++                ? "there is no machine of yours here to wait for"
++                : start_machine(event);
++            xpc_object_t reply = xpc_dictionary_create_reply(event);
++
++            if (!why) {
++                ours = true;
++            }
++            if (reply) {
++                if (why) {
++                    xpc_dictionary_set_string(reply, "error", why);
++                }
++                xpc_connection_send_message(peer, reply);
++                xpc_release(reply);
++            }
++        } else if (type == XPC_TYPE_ERROR && ours) {
++            qemu_system_killed(SIGTERM, getpid());
++        }
++    });
++    xpc_connection_activate(peer);
++}
++
++int main(int argc, char **argv)
++{
++    xpc_main(accept_application);
++}

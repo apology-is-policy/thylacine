@@ -514,8 +514,9 @@ void poll_deferred_await(struct poll_deferred *d) {
 // SYS_POLL — the testable core.
 // =============================================================================
 
-_Static_assert(POLL_MAX_NFDS == PROC_HANDLE_MAX,
-               "one call can ask about every descriptor a Proc can have");
+_Static_assert(POLL_MAX_NFDS >= PROC_HANDLE_LIMIT_LINUX && POLL_MAX_NFDS <= PROC_HANDLE_LIMIT,
+               "one call can ask about every descriptor a Linux Proc can have, and about no "
+               "more than a native one may");
 
 // What a call keeps for each entry beside its pollfd.
 struct poll_slot {

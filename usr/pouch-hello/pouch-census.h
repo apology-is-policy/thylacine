@@ -11,6 +11,8 @@
 
 #define POUCH_CENSUS_MALLOC \
     "pouch-hello-malloc: legs=heap,physpages,nprocs,sentinel-wrappers,ualarm,dtablesize: exit 0"
+#define POUCH_CENSUS_POLL \
+    "pouch-hello-poll: legs=poll,select,no-fds,huge,high-fd,high-closed,many-fds,both-ways,hup-not-writable,hup-waits: exit 0"
 #define POUCH_CENSUS_THREADS \
     "pouch-hello-threads: legs=pthread,mutex,main-stack-maps-row,main-stack-8mib,deep-frame,guard-vma,held-counted,exited-freed,join-churn,mask,mask-c11,mask-queued,kill-worker,kill-usr,kill-masked,raise-masked,kill-blocked,kill-answers: exit 0"
 #define POUCH_CENSUS_SOCKETS \
@@ -26,7 +28,7 @@
 #define POUCH_CENSUS_DLOPEN \
     "pouch-hello-dlopen: legs=interp,noexec,confined,load,segments,relro-data,relro: exit 0"
 #define POUCH_CENSUS_FD \
-    "pouch-hello-fd: legs=fsync,fsync-sock,writev,writev-atomic,readv,heap,iov-errnos,v2,sock-seek,sock-fstat,dup,dupfd,pipe-full,getfl,setfl,cloexec,fdopendir,umask,fstat-ebadf,isatty-ebadf: exit 0"
+    "pouch-hello-fd: legs=fsync,fsync-sock,writev,writev-atomic,readv,heap,iov-errnos,v2,sock-seek,sock-fstat,dup,dupfd,pipe-full,getfl,setfl,cloexec,fdopendir,umask,fstat-ebadf,isatty-ebadf,ioctl-flags: exit 0"
 #define POUCH_CENSUS_LINKS \
     "pouch-hello-links: legs=lstat,readlink,readlink-trunc,realpath,nofollow,opath,directory,creat-directory,lchmod,flags,hardlink,dtype: exit 0"
 #define POUCH_CENSUS_TIMES \

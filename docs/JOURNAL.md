@@ -22,205 +22,74 @@ needed the operator.
 
 
 ---
-## 2026-12-22 15:33Z to 16:29Z: B-3i closes, and the slow small files have one cause on both machines
+## 2026-12-24 (aux): a handle table that grows, a program born in its job, std's Command, and a file server that stops when it is told
 
-**B-3i is done.** One full run of the library tests on the quiet Mac (image of `281e5df04`, HVF, 1,404 s): every library passes, SQLite 19 of 19. No leg came near its 30 minutes.
+Run on the Mac runner arc, on main 0d9ba435c, on top of Leda's B-4. Opus 5.6. It codes the votes M116, M121 (101), M122 and what Rust's `Command` needed, and it found and fixed a defect in Stratum that Quit will depend on.
 
-**The slow sequential write was the SD card.** The entry below held the Stratum fix back because the Pi wrote 8 MiB in 4.1 s with it and 1.6 s without. I put the pool in RAM, a fresh copy for each boot: 1,243 and 1,290 ms with the fix, 1,245 and 1,264 without; fsync 5,347 and 5,375 against 5,342 and 5,348. Two later boots with the fix from the card were normal as well (1,554 and 1,598 ms).
+**The table (M116, M122).** 1024 handles were enough for every program but the compositor, which holds one for each buffer of each client. The table is a header page and blocks of 128 slots now, made on demand, never moved. The hard part was not the table: taking a page may sleep, so every call that installs a handle had to come out from under a spinlock. Two did it with a lock held and no text said so. `handle_slots.tla` has the growth of one call beside a peer.
 
-**One cause, not two.** The boot probe's 200 creates of 4 KiB, with November's `stratumd`, pool and key put into today's image, and with only the fixed `stratumd` put into it:
+**The next limit behind it.** The first device run past 1024 stopped at 4075 buffers with an I/O error: Lictor's ledger had 4096 places for all programs and the compositor together, fewer than the compositor admits. It now has a part that no program can fill.
 
-| files/s | Mac, HVF, GICv2 | Pi 400, pool in RAM |
-|---|---|---|
-| image of 11-04 | 4,695 and 4,584 | 1,106 and 1,102 |
-| today's kernel and userland, November's `stratumd` | 4,858 and 4,429 | 1,006 and 1,008 |
-| today's image | 2,099 to 2,144 | 164 and 165 |
-| today's image, fixed `stratumd` | 4,123 and 4,409 | 836 and 856 |
+**A program born in its job (vote 101).** The shell used to spawn, then set the group, then hand the terminal over; a key between two of these went to the wrong group. The spawn call now carries both, and the kernel does them in the hold that links the child. Reading the change again found three more: a fork copied its session and its group in two looks, and a `setsid` between them mixed old with new; `setsid` allowed a caller whose number still names a group with others in it; and a child asked both to lead a job and to start its own session silently lost the hangup.
 
-So (fr), my a4dddc0f, halved the Mac's rate too. My earlier reading, that the Mac's step was older, rested on another tree's logs of 11-24. Those stay unexplained, but no code we have today shows them.
+**std's Command.** The directory and the group go through `posix_spawn`. On the device `Command::output()` then failed with ENOTTY: std flags a new pipe by `ioctl(FIOCLEX)` on a system it does not list. `r1hello`'s TCP leg had taken any error for "no listener", so it had hidden the same failure in `TcpStream::connect` since R-1.
 
-**Two wrong turns.** I suspected QEMU's upgrade of 11-19 a second time, though this journal had already refuted it that morning; corona's logs refuted it again. And I read November's pool with a `stratumd` built from the commit I took it to hold. The image's own binary failed as well: the pool's key lies in the ramfs, and only the pair works.
+**A lookup through a mount (fva).** Each crossing cloned the mounted root, and a clone is a fid at the server. So a program at its share of fids could not even `stat` a file. A lookup borrows the mount's own reference now, and only an open takes a fid. It was the riskiest change of the series, and the P0 of round 42 is its.
 
-**GICv3, measured properly:** creates are about 1.5 times as fast with it (3,242 and 3,051 against 2,099 to 2,144; 6,909 with the fix). The withdrawn claim said twice. Still opt-in, its fleet has not run.
+**Stratum T0.60.** A stop waited for every client to leave, and the root mount never leaves. The old server was still running 40 s after SIGTERM on Thylacine. The new one closes a gate that each worker takes around one request, commits, unmounts and exits: 0.3 s, and the next boot reads the file written just before the stop.
 
-**Found on the way.**
-- Stratum encrypts at 7 MiB/s on a CPU without AES instructions, and 88 % of a commit on the Pi is that. Its design prescribes another cipher there (about 70 MiB/s), and nobody built the choice. It changes the pool format, so it waits for the operator (OPEN-BUGS (fs)).
-- B-3j's recipe passed `LDFLAGS=-static`, and OpenSSL's Configure answers that by dropping threads: a library without locks. A rehearsal of the recipe on Kora caught it; the recipe refuses such a build now (`05a35b1ca` on `b3j`).
-- An fsync costs twice November's time on the Mac (14 ms against 7), and three quarters of it on the Pi. Not looked at yet.
+**Wrong turns.**
+- Two boots on one pool were written as two scenarios. The harness deletes a slot's pool when its scenario ends. They are one scenario now. On the way: `LS_CI_POOL_RESTORE=0` started machines without the scratch disk, and the block driver's tests then read the pool.
+- My runner compiled `joey` with the headers of another tree. joey's probe of an unknown spawn flag asked for bit 5, which that kernel knows, and ended the boot. Each tree's own headers now.
+- A new kernel test read the child's session before the child had run. It waits for it, bounded.
+- Stratum's CI, not I, found that a worker which a stop leaves in its read looks at the test-hook table on its way out while the next test sets it. The table goes through an atomic pointer.
+- A guest that showed no login prompt in 300 s was slow, not hung: another job on the Mac used 15 GB a process and the machine was swapping. Measured, not assumed: swap grew 2 GB a minute, and the same image passed the same point after the job had ended.
 
-**Running.** The joint Stratum tree with the fix is in CI (run 51100709436). GitHub had no macOS machines for three of its jobs; they are to be repeated. `quorum_rest` stands at 5 million states without a violation, and nothing lands before it ends.
+**Audit rounds.** Round 42 (three Opus 5.6 reviewers; the table, the job tail, the borrowed roots): 1 P0, 5 P2, 16 P3. The P0 was mine: a lookup through a mount borrows the mount's root since fva, and one open kept the borrowed root as its result; the next reference taken on it halted the machine. Round 43 over those fixes: 0 P0, 1 P1, 5 P2, 5 P3 on this side, of which three stood beside a fix: the object freed while the late request still named it, the create that overtook the submission that orders it, the write that answered 0 after its readiness had promised an error. Round 44 over those: 4 P2, 12 P3. Round 45: 3 P2, 5 P3. Round 46: 1 P2, 5 P3. From round 43 on nearly every finding above P3 stood in or beside the fixes of the round before, on both sides of the arc, which is why the rounds went on until one found a single P2, and that one not in a fix.
 
-## 2026-12-22 14:55Z to 15:30Z: the cause I had named was the wrong one, and a Raspberry Pi showed the right one
+**Evidence.** The merged tree, a44772a79 of my export, on 2026-12-24: suite 2905/2905; net-reset, ls-gpu-stall, pty-susp-pouch, prowl, pty-4, dap-nora and lantern pass. Planted faults, each red at the test named for it: 25 of vote 101, 21 of M116, 14 of the ledger, 26 of fva, 9 of the fixes of rounds 43 to 45. rust-std-hello passes with 19 legs of `Command`. On the Pi a client holds 4096 buffers and a second one opens; with the old limit it is refused at buffer 982. net-reset has four legs, and with the pump of round 44 the third stands for ever. The landed tree, e9abf72ab: baked with the shared Rust forks and ambush brought up, suite 2905/2905, and twelve scenarios pass (net-reset, ls-gpu-stall, pty-susp-pouch, prowl, pty-4, dap-nora, lantern, ls-fid-table, rust-std-hello, ls-3b, ls-display-stall, ls-graphical-sak-client-death).
 
-**The entry below blames forced commits for the device's slow small files. That is wrong.** Three facts, all within reach when I wrote it, refute it:
-- Its benchmark gives Stratum 8 MiB for metadata. The device's pool of 3.5 GiB gets 224 MiB (one sixteenth). With 224 MiB the change it blames (a4dddc0f) costs 5 to 10 %, not a factor of 3 to 6.
-- The boot probe writes 200 files. For 200 files even the 8 MiB region forced no commit, or one. That number stood in my own table.
-- Saved logs of 11-24 have the Mac's probe at 1,951 to 3,164 files/s already, nine days before a4dddc0f.
+**Open.** M117's numbers; Quit waits for two answers of the operator; name operations at a full fid share are a vote ((fv)(B)).
 
-"GICv3 halves every small-file time" is withdrawn as well until it is measured again: the host's load was 19.6 in one run and 2.7 in the other.
+## 2026-12-24 (aux): the Mac app's machine in a helper of its own, two defects of macOS found and stepped round, and the first guest that OpenGL draws
 
-**What the Pi showed.** Same machine, same QEMU: 1,117 files/s with the image of 11-04, 167 with today's. That is seven times slower with almost no scatter, where the Mac shows a factor of two that moves with its load. Register samples during the probe: 166 of 222 in `softaes_block_encrypt`, inside `stratumd`. The call stacks named the path: before a file's first write, the space admission asks how many tree leaves the file's records can lie in, and each question read and decrypted the tree's inner nodes from the disk again. The Pi's CPU has no AES instructions, so that took 5 ms a file.
+Run on the Mac runner arc, stations 6, 7 and the first part of 10. Opus 5.6. On main 0d9ba435c.
 
-So it is a4dddc0f after all, mine, by another mechanism than the one I had written down.
+**The helper (station 6, votes M1, M4, M8).** The app no longer starts a QEMU it finds: it carries its own, QEMU 11.1.4 built as an XPC service that only it can reach, with seven patches. One message starts one machine; the reply to a second one is owed until the machine ends, so the app always learns that it did, and why.
 
-**The fix** (Stratum branch fr, 370c60e5): the nodes a walk read stay in memory until the next commit. A durable node never changes under the name its parent has for it, so a kept one cannot be stale. Today's image with only `stratumd` replaced:
+**The hunt.** A kernel test that sleeps 50 ms was red now and then, on a Mac that was busy. The first explanations were about load, and each was measured and fell. What it was, caught live: a guest's store to a page that is read-only for the moment, while macOS's sweep over cold memory has set aside a page of the GUEST'S OWN page tables. macOS then cannot translate the address, answers "again", and goes round for ever without a word to QEMU: a vCPU stands still for seconds. It needs memory pressure and one guest. With two guests it did not happen in 110 boots, and nobody knows why.
 
-| `stratumd` | files/s |
-|---|---|
-| main, as shipped | 167 |
-| main, built on Kora like the fixed one | 166, 166 |
-| main with the fix | 833, 804 |
+**What repairs it.** QEMU watches its vCPUs. One that uses a processor and executes nothing (macOS's own `hv_vcpu_get_exec_time` tells: 41 to 43 % of the thread's time while held, 99 % while it computes) has all its memory made read-only and given back, which takes about a millisecond. Five pairs of boots under pressure: held 28.8 s in all and 3.5 s at the longest without the repair, 4.8 and 0.4 with it, 19 of 19 at the first try.
 
-An independent review found nothing above P3: a missing test for two error paths, large attribute values kept for a tree of one leaf, two wrong comments. All fixed. It is meant to land as the sixth commit of the joint tree.
+**The second defect.** `hv_vcpus_exit()` forgets its request when the vCPU comes back for another reason at that moment. A bare program without QEMU shows it: 3 of 5 kicks lost; none of 3,554 when the caller looks for itself after each return. QEMU did not look, and its monitor went silent for good after 2 and 12 questions in two runs. It looks now.
 
-**Found on the way.** Thylacine ships `stratumd` as a Release build, and no CI job built or tested one; with gcc it did not even compile (fq). Fixed, with a CI job.
+**The third, QEMU's own.** A cache operation on a page that is read-only for a moment was skipped in place of being made again. My own repair would have made that common; the test written for the repair found it (115,488 faults for one instruction).
 
-**Open, and it blocks the landing.** In both boots with the fix the probe's sequential write (8 MiB) took 4.1 and 4.2 s; in every boot without it, 1.6 to 1.8 s. Its fsync phase was slower as well (10 and 16 s against 7.6 to 9.6). Two of two is not noise until shown to be; four more boots in another order run as this is written.
+**OpenGL (station 7).** ANGLE draws what virglrenderer asks for on Metal, in the helper, and the frames cross to the app as IOSurfaces. On 2026-12-23 the guest's console came up that way, 2560x1600; of 49 lines of text on the plain picture 44 are pixel for pixel on the OpenGL one, the rest have numbers that change at each boot. The Pi's own gates run on it: composed (9 of 9 pixels, and the plain device as the control), prove, reject, and readback with 20 of 20 arms. GLQuake runs at 16.9 frames a second there.
 
-**Also open.** On the Pi 833 is not yet 1,117. On the Mac the fixed daemon is not measured, and its step between 11-19 and 11-24 has no cause yet.
+**Wrong turns.**
+- "It is the load": four theories of that kind, each refuted by an instrument (`cores.py`, 250 stops of the whole process, two-lane boots). The rule that forbids the phrase paid for itself.
+- I wrote that a library loaded into QEMU keeps the stall away. It was the second guest of those runs that did.
+- The hoped-for way out, a second stage with 4 KiB pages, has the stall too. One pair of boots would have said "no stall"; three said otherwise.
+- The test that OpenGL draws the right picture compared all pixels. The screen is mostly ground, so the right picture scored 0.969 and the same one upside down 0.952, and one that is a pixel row too high would have passed. It compares lines of text now: 44 against 0.
+- TOOLING.md said how to run the guest on the app's QEMU. Nobody had. It ended at once for a boot ROM the bundle does not have. main read that in the source before I had run it.
+- The read-back gate was red on the Mac and I wrote down two causes, a cold first submit and sends that wait. Both were wrong. Its load was opaque draws, a constant made for the Pi; Apple's GPU shades no opaque pixel that a later draw covers, so the queue the gate needs was over in 8 ms. A verb that timed the queue at ten sizes, opaque and blended, settled it in one boot, and showed in passing that the fences are true. The gate's own red line had named a cause it never measured ("sends blocked behind another client's present"), and I had believed it.
+- The app showed "It last said: '-mon' is deprecated" to a person whose machine had died without a word.
+- Two faulty builds had failed and their output was not read, because the job's status said 0.
+- A fault planted in the poll's deadline went unnoticed. It could not act: a pass that finds the deadline gone hooks nothing. Written so that it can, it is seen by the two tests meant for it.
+- The scenario of the Mac's folders had been red on main since the shell began to say itself which file it cannot open (vote M119). It needs a copy of the app to run, so no gate had run it, and I had not asked which scenarios forbid the shell's lines when I coded that vote.
+- The leg that wants the app to refuse an unwritable disk within 5 s was red on a bundle just copied: macOS looks a new bundle over for 3 to 13 s before its first instruction. The test takes that look before it counts.
 
-**My mistakes.** I took a benchmark's factor for the device's without asking whether the two had the same shape, and a table that contradicted me sat in my own notes. The first benchmark I ran on the Pi could not show the fix either: without a commit in between its tree never has an inner node.
+**Audit rounds.** Station 6: two rounds on the first four and five patches and the app's start (0 P0, 0 P1; 3 P2 and 19 P3, all closed). The round on patches 0006 to 0010, the first run and the folders: 3 P1, so a second one over its fixes (2026-12-24: 0 P0, 1 P1, 3 P2, 7 P3 on the Mac's side), and a third over those. Those went on with the system's rounds, two reviewers at once: 44, 45 and 46 found nothing above P2. The last one's P2 was older than all of them: the parser of the Mac's line kept what it had read for as long as the stream did not pause at a frame's end, and that is the guest's to choose.
 
-**Kora** ran out of memory at 15:11Z through another agent's job. `quorum_rest` survived: 3.5 million states at 15:28Z, no violation, its queue still growing slowly.
+**What the second round taught.** The fence thread had been taught not to touch a fence whose context was gone. It kept the next entry of the list across the same unlock, and that one could be gone as well: the P1 stood one line from the fix. The review's own remedy for the copy fallback, a bound on the box, would have opened a read past the buffer where a cube map is copied to an array. Writing the legs for it found four more things that no reviewer had said: compressed copies of an array did nothing, a level that was never uploaded was copied from the wrong place, faces were counted by the source, and a copy of part of a level rewrote all of it.
+- Three planted faults of virglrenderer were not seen at first. One passed because the next fence got the freed block back; the test now waits four times as long as the work takes before it makes one, and the old loop hangs, each time.
+- 28 of 29 faults of the folder rules were seen at the first try. The 29th left a renamed path at its old price, which nothing asked for.
+- A test of the window dies on purpose in a child, to show that the byte past a picture is not readable. Each run left a crash report in the operator's log, some sixty by then. I met it because a process called ReportCrash used a third of a processor in a list I was reading for something else.
 
-## 2026-12-22 13:51Z to 14:52Z: why the library tests got slower, three wrong theories, and a cause of my own
+**Evidence.** The helper with 11 patches to QEMU, 19 to virglrenderer and 2 to ANGLE, built on 2026-12-24: the test of ANGLE, QEMU's bounds with their 14 faults, virglrenderer's test with its 26, and 8,000 renewals of the guest's memory under the kernel's suite pass. The app: 186 tests, 62 planted faults seen. The gates composed, prove, reject, readback and quake pass on the Mac's GPU. The landed app: its 15 legs pass on a ci image of the merged branch, one of them (refused) after the test's own change; ls-mac-line and ls-mac-folders pass with it, the second after the change of 6e8316226, which came after the bake and touches that scenario alone.
 
-*(Corrected by the entry above: the forced commits are real, but they are not why the device got slow.)*
-
-The question (OPEN-BUGS (fo)): the library tests took about twice October's time, and SQLite ran out of its 30 minutes. The operator made no decision in this stretch.
-
-**It is two things.** This morning's run was slow because other work ran on the Mac without the bay. On a quiet Mac the same image takes ICU 45 s, libpng 50, libjpeg-turbo 161 (161.0 again in a second guest), libxml2 54, the small ones about 11: about 400 s with the boot, against about 590 this morning and 336 to 348 in October. The guest does not get slower as libraries pass (a fixed piece of work took 16.2 s first, 18.2 s last). Eight busy loops on the host cost fixed work 1.6 times, small files 2.0, 200 starts of a pool program 3.8.
-
-What is left is ours: small-file work costs twice what it did. The boot's own probe has logged it all along: 3,950 to 5,080 files/s in October and early November, 2,112 to 2,130 today when quiet.
-
-**Three theories, each refuted by a measurement.**
-- The QEMU upgrade of 11-19. Register samples showed 75 % of the kernel's time in three functions that touch the interrupt controller, which QEMU emulates, and the date fitted. Corona's saved logs of that day have one image on both versions: 4,287 to 5,134 files/s on the new one, 4,555 to 5,731 on the old. Not it.
-- The idle CPU that steals before it parks (79357ca59). A kernel without it is about 15 % slower. Not it; it helps.
-- The extra attribute request of votes M33 and M36. A kernel that invents the answer makes 2,421 files/s against 2,130: 14 %, a small part.
-
-**The cause: Stratum a4dddc0f, mine, of 12-03.** Its create benchmark at 24 commits on Kora: every one up to a4b6f90c makes 27,000 to 51,000 empty files/s, a4dddc0f and all after it 4,100 to 7,650. It is the rule that no commit may fail for space. Before each operation it adds up what the next commit might write, and commits early when that no longer fits. It claims far too much: 3,108 bytes for a create that adds about 400, so 5,000 creates force 112 commits, 284 with 4 KiB files. The rule holds; its prices are wrong. Tracked as (fp), to be fixed after the joint tree has landed; design_fp_admission_price.md has the figures and what must be proved.
-
-Side finding: with GICv3 (Apple's in-kernel controller) every small-file time halves on the same image (1,000 creates 0.27 s against 0.60). Told to the others; the default is not changed, its test fleet has not run.
-
-**My mistakes.**
-- I called libjpeg-turbo's leg "under a minute" from a time stamp that marks a round's end; it was 160 s.
-- The scripted guest had accepted two lines the real shell refuses (a redirect on a builtin, a list after `^`): about 10 minutes of the Mac.
-- A scan of every saved log ran beside the timing guest and spoiled two of its rounds (24 s instead of 18). It was stopped, and the rounds after it are clean.
-- The variant kernels died at boot at first, because I had skipped the symbol table a boot probe checks.
-- A benchmark script printed "rc 0" for a build that had failed (`$?` after `$(...)`, for the second time). That build's failure is real: main does not build with gcc -O3, (fq).
-
-**OpenSSL's list is recorded** (b3j 77f92d19c): upstream's suite passed on the Pi, 199 recipes with 464 commands run on compiled test programs alone, and all 464 passed again from the staged files in a clean directory. `muster` with its new times compiles. Nothing of OpenSSL has run on the device.
-
-**Not done:** SQLite's 19 of 19 in a full run on a quiet Mac; `quorum_rest`, the model that decides whether the joint Stratum tree may go to CI: 2.3 million states at 14:51Z on Kora, no violation, still growing.
-
-## 2026-12-22 12:50Z to 13:48Z: what a rehearsal on Kora caught, and an old log that widened a question
-
-**The joint Stratum tree would have gone red twice in its one CI run.** Every per-push model of the tree ran on Kora
-first, with the CI's own tool. (1) `roster_far` and `roster_less` only ask about their starting states and took no step
-(`[][FALSE]_vars`), which TLC calls a deadlock at every start. I had recorded both as clean, from hand runs that did not
-ask for deadlocks. They stop in `Terminating` now: 10,240 and 16,384 states, five mutants red (Stratum fa bec062e7).
-(2) `quorum_rest.cfg`, the three-disk model of the rule (fa) adds, stood for every push under a cap of 900 s. It has
-never ended anywhere: no verdict in 6000 s on the Pi, two GitHub runs with it were cancelled, 2316 s on four cores of
-Kora were not enough. **My landing text counted it among eight clean ones.** It is HEAVY now, the text cannot be used
-until it has its verdict, and it runs on Kora and on GitHub. The other long models are in, with the counts of the
-documents (`ubcopies_retry` 2,982,818, `ubcopies_fails_twice` 2,253,489).
-
-**A time limit is a property of the machine, too.** `roster_rmadd` and `roster_rmadd_noj` ended at GitHub's limit with
-17.2 and 17.0 million states, no error; an earlier run had finished both, near the limit. The same model took 9,590 s
-on one runner and 17,956 s on another. Both are RELEASE now: simulated weekly, run to the end before a release.
-
-**Why SQLite's tests were slow is older than SQLite.** The saved logs have a clock after all: the compositor prints how
-long the screen was still. In today's slow run libjpeg-turbo and libwebp took 272 s; in October those two and libpng
-took 144 s together. ICU, one long program, takes 50 s as ever. Aux's log of 2026-12-09 shows today's pace. So work made
-of many short programs or small files got at least twice as slow between 2026-10-20 and 2026-12-09. Aux named a
-candidate from the design: since votes M33 and M36 a create, and an open at a union member, cost one more request, and
-this scenario layers every directory it writes to. NOT measured; the experiment that asks (CPU, process starts from
-`/bin` and from the pool, small files, plain against layered) waits for the Mac. `muster` now times every test, so the
-next log says it by itself (b3j efe7675de, not compiled).
-
-**OpenSSL: a list of the libc calls it makes found what reading had not.** QUIC wakes its threads through a
-`socketpair`, and datagram sockets send with `sendmmsg`; Pouch has neither, so no DTLS or QUIC packet could have left a
-socket. A pipe and `sendto` do it (patches 0003, 0005), tried on Linux under upstream's own tests, with a control whose
-wakeup writes nothing. `drbgtest` goes without its fork test (0004). Nothing is built for the device yet.
-
-**Mine to own:** a relative path made a script fail, and the push after it, chained with `;`, sent the plain branch and
-queued the whole weekly set on GitHub. Cancelled before a job ran; the script refuses a relative path now. And
-`make test` on the Pi began to rebuild OpenSSL, because I had deleted its objects; `run_tests` only runs the tests.
-
----
-## 2026-12-22 12:02Z to 12:49Z: a test that ran out of time, and a theory about it that a table refuted
-
-**SQLite's step hit its limit on the device (1800 s); nothing in it failed.** The image is b3i 281e5df04 with Stratum
-b4d5301a, whose (fb) SQLite's `speedtest1` had waited for. The log has no clock but the compositor's `quiet_ms` lines.
-By them `mptester` had started its first client after 833 s and 378 clients at the end.
-
-**First theory, a restart loop: wrong.** 378 starts looked like too many against about 240 tasks in the scripts. The
-recipes pass `--repeat 20`, so 570 are right. **Second theory, file removal slower since (fb): wrong too**, and it was
-mine to fear, since (fb) landed this morning. The journal mode that deletes a file for each transaction costs what the
-two others do: 25 to 32 s, 24 to 34 s, 32 s for two repeats.
-
-**What is left is stranger.** Alone in a fresh guest the part before `mptester` takes 104 s, not 833, and `speedtest1`
-passes in 8.8 s. The Mac was busy (load average 88), but qemu got about one CPU each time it was looked at, and that part is one
-thread's work. So the guest may have spent the CPU on something an earlier library's tests left behind. Not known; it
-is OPEN-BUGS (fo), and the experiment (one fixed piece of work after each library, and with the host loaded on
-purpose) is written and waits for the machine.
-
-**OpenSSL's recipe, read before it was built, gave two faults.** Upstream calls `getentropy` through a weak reference,
-which takes nothing out of a static libc: the seed would have come from `/dev/urandom` without `getrandom` being asked.
-My first explanation in the patch said `getrandom` is always there; the kernel's code says it needs
-`CAP_CSPRNG_READ`, so the text was wrong and the second source stays. And five of the browser's archives are not
-position independent, against the port policy of October (OPEN-BUGS (fn)): the compiler's default for this target is a
-fixed address and nothing looked. The linker looks now, on branch b3j, not built yet.
-
-**A test that caught its author.** The manifest tool learned to stage a program the build has as a link. `islink` on
-`run/../../test/x` is false while `run` does not exist, which is every run directory. The new case went red at once.
-
-**Open:** (fo); Stratum's joint tree (8 of 64 groups of models clean on Kora, two long ones to come), then its one CI;
-OpenSSL's recording on the Pi.
-
----
-## 2026-12-22 -- an open file outlives its name, and a planted fault that had stopped failing (main, Stratum)
-
-**(fb) is on Stratum's main** as b4d5301a, 66 of 66 jobs green on that tree. A
-file whose last name goes while somebody has it open lives until the last
-close. SQLite's two red tests on the device rest on it; that run is under way
-and is not claimed here.
-
-**(ex) did not follow it.** Its landing CI went red in one place: the planted
-fault ubcopies_order_buggy (an open that takes the devices in slot order) ended
-clean. The pick written in (ex)'s WIP 40 opens where slot order alone used to
-get stuck. Two readings were possible: the ordering rule had become redundant,
-or the scenario had become too small. Slot order was run through the harder
-ones before the test was touched. With one failed write it breaks OneGone in 19
-seconds, and with the right order the same scenario is clean (294,438 states).
-The rule stands and the fault runs there now (61a9d9b2).
-
-**How it got through:** the notes said that every light model of (ex) had a
-verdict. This one had none. Every light model of the joint tree now runs on
-Kora before its CI, and (ex) lands with the joint tree, five commits from one
-run.
-
-**Four counts in (fa)'s table were old**, not one. They are written from the
-verdict lines by a script now.
-
-**Kora repeated work.** Two of its three lanes ran models GitHub was hours into:
-53 minutes for 1.8 million of 23 million states. Stopped, and the queue turned
-round so that the two hosts meet last on the same model.
-
-**Reading ahead: OpenSSL's tests (B-3j).** The recorder wrote down upstream's
-suite on Kora (x86-64, 349 recipes, all passed), and a new tool turned it into
-a list for the device: 199 recipes, 464 commands. Run from the staged files
-alone in an empty directory, 456 passed the first time. The eight others were
-the translation's: the harness's variables shape an output a recipe compares, a
-program prints the name it was started by, and a name meant to be joined to a
-directory had been made a path. Then 464 of 464. Linked one by one the programs
-take 1.2 GB, for each holds libcrypto. All 241 are linked into one of 25 MiB
-that runs the test its name says, and the list passes through it again, 464 of
-464. All of this ran on Linux. Nothing of it has run on the device, and the
-device's own list is still to be recorded on the Pi.
-
-**Open.** The joint tree's CI, (fa)'s last long models, SQLite on the device,
-and the operator's vote on (fj).
+**Open.** Whether to report the two defects to Apple and the third to QEMU is the operator's decision. Quit is still a power cut. Not explained: why two guests never stall.
 
 ## 2026-12-24, 17:05Z to 17:26Z (leda): B-4's kernel half on `main`
 
@@ -476,6 +345,205 @@ First run of the fourth agent, on Opus 5.6, branch thylacine-leda. Design and sc
 
 ---
 
+## 2026-12-22 15:33Z to 16:29Z: B-3i closes, and the slow small files have one cause on both machines
+
+**B-3i is done.** One full run of the library tests on the quiet Mac (image of `281e5df04`, HVF, 1,404 s): every library passes, SQLite 19 of 19. No leg came near its 30 minutes.
+
+**The slow sequential write was the SD card.** The entry below held the Stratum fix back because the Pi wrote 8 MiB in 4.1 s with it and 1.6 s without. I put the pool in RAM, a fresh copy for each boot: 1,243 and 1,290 ms with the fix, 1,245 and 1,264 without; fsync 5,347 and 5,375 against 5,342 and 5,348. Two later boots with the fix from the card were normal as well (1,554 and 1,598 ms).
+
+**One cause, not two.** The boot probe's 200 creates of 4 KiB, with November's `stratumd`, pool and key put into today's image, and with only the fixed `stratumd` put into it:
+
+| files/s | Mac, HVF, GICv2 | Pi 400, pool in RAM |
+|---|---|---|
+| image of 11-04 | 4,695 and 4,584 | 1,106 and 1,102 |
+| today's kernel and userland, November's `stratumd` | 4,858 and 4,429 | 1,006 and 1,008 |
+| today's image | 2,099 to 2,144 | 164 and 165 |
+| today's image, fixed `stratumd` | 4,123 and 4,409 | 836 and 856 |
+
+So (fr), my a4dddc0f, halved the Mac's rate too. My earlier reading, that the Mac's step was older, rested on another tree's logs of 11-24. Those stay unexplained, but no code we have today shows them.
+
+**Two wrong turns.** I suspected QEMU's upgrade of 11-19 a second time, though this journal had already refuted it that morning; corona's logs refuted it again. And I read November's pool with a `stratumd` built from the commit I took it to hold. The image's own binary failed as well: the pool's key lies in the ramfs, and only the pair works.
+
+**GICv3, measured properly:** creates are about 1.5 times as fast with it (3,242 and 3,051 against 2,099 to 2,144; 6,909 with the fix). The withdrawn claim said twice. Still opt-in, its fleet has not run.
+
+**Found on the way.**
+- Stratum encrypts at 7 MiB/s on a CPU without AES instructions, and 88 % of a commit on the Pi is that. Its design prescribes another cipher there (about 70 MiB/s), and nobody built the choice. It changes the pool format, so it waits for the operator (OPEN-BUGS (fs)).
+- B-3j's recipe passed `LDFLAGS=-static`, and OpenSSL's Configure answers that by dropping threads: a library without locks. A rehearsal of the recipe on Kora caught it; the recipe refuses such a build now (`05a35b1ca` on `b3j`).
+- An fsync costs twice November's time on the Mac (14 ms against 7), and three quarters of it on the Pi. Not looked at yet.
+
+**Running.** The joint Stratum tree with the fix is in CI (run 51100709436). GitHub had no macOS machines for three of its jobs; they are to be repeated. `quorum_rest` stands at 5 million states without a violation, and nothing lands before it ends.
+
+## 2026-12-22 14:55Z to 15:30Z: the cause I had named was the wrong one, and a Raspberry Pi showed the right one
+
+**The entry below blames forced commits for the device's slow small files. That is wrong.** Three facts, all within reach when I wrote it, refute it:
+- Its benchmark gives Stratum 8 MiB for metadata. The device's pool of 3.5 GiB gets 224 MiB (one sixteenth). With 224 MiB the change it blames (a4dddc0f) costs 5 to 10 %, not a factor of 3 to 6.
+- The boot probe writes 200 files. For 200 files even the 8 MiB region forced no commit, or one. That number stood in my own table.
+- Saved logs of 11-24 have the Mac's probe at 1,951 to 3,164 files/s already, nine days before a4dddc0f.
+
+"GICv3 halves every small-file time" is withdrawn as well until it is measured again: the host's load was 19.6 in one run and 2.7 in the other.
+
+**What the Pi showed.** Same machine, same QEMU: 1,117 files/s with the image of 11-04, 167 with today's. That is seven times slower with almost no scatter, where the Mac shows a factor of two that moves with its load. Register samples during the probe: 166 of 222 in `softaes_block_encrypt`, inside `stratumd`. The call stacks named the path: before a file's first write, the space admission asks how many tree leaves the file's records can lie in, and each question read and decrypted the tree's inner nodes from the disk again. The Pi's CPU has no AES instructions, so that took 5 ms a file.
+
+So it is a4dddc0f after all, mine, by another mechanism than the one I had written down.
+
+**The fix** (Stratum branch fr, 370c60e5): the nodes a walk read stay in memory until the next commit. A durable node never changes under the name its parent has for it, so a kept one cannot be stale. Today's image with only `stratumd` replaced:
+
+| `stratumd` | files/s |
+|---|---|
+| main, as shipped | 167 |
+| main, built on Kora like the fixed one | 166, 166 |
+| main with the fix | 833, 804 |
+
+An independent review found nothing above P3: a missing test for two error paths, large attribute values kept for a tree of one leaf, two wrong comments. All fixed. It is meant to land as the sixth commit of the joint tree.
+
+**Found on the way.** Thylacine ships `stratumd` as a Release build, and no CI job built or tested one; with gcc it did not even compile (fq). Fixed, with a CI job.
+
+**Open, and it blocks the landing.** In both boots with the fix the probe's sequential write (8 MiB) took 4.1 and 4.2 s; in every boot without it, 1.6 to 1.8 s. Its fsync phase was slower as well (10 and 16 s against 7.6 to 9.6). Two of two is not noise until shown to be; four more boots in another order run as this is written.
+
+**Also open.** On the Pi 833 is not yet 1,117. On the Mac the fixed daemon is not measured, and its step between 11-19 and 11-24 has no cause yet.
+
+**My mistakes.** I took a benchmark's factor for the device's without asking whether the two had the same shape, and a table that contradicted me sat in my own notes. The first benchmark I ran on the Pi could not show the fix either: without a commit in between its tree never has an inner node.
+
+**Kora** ran out of memory at 15:11Z through another agent's job. `quorum_rest` survived: 3.5 million states at 15:28Z, no violation, its queue still growing slowly.
+
+## 2026-12-22 13:51Z to 14:52Z: why the library tests got slower, three wrong theories, and a cause of my own
+
+*(Corrected by the entry above: the forced commits are real, but they are not why the device got slow.)*
+
+The question (OPEN-BUGS (fo)): the library tests took about twice October's time, and SQLite ran out of its 30 minutes. The operator made no decision in this stretch.
+
+**It is two things.** This morning's run was slow because other work ran on the Mac without the bay. On a quiet Mac the same image takes ICU 45 s, libpng 50, libjpeg-turbo 161 (161.0 again in a second guest), libxml2 54, the small ones about 11: about 400 s with the boot, against about 590 this morning and 336 to 348 in October. The guest does not get slower as libraries pass (a fixed piece of work took 16.2 s first, 18.2 s last). Eight busy loops on the host cost fixed work 1.6 times, small files 2.0, 200 starts of a pool program 3.8.
+
+What is left is ours: small-file work costs twice what it did. The boot's own probe has logged it all along: 3,950 to 5,080 files/s in October and early November, 2,112 to 2,130 today when quiet.
+
+**Three theories, each refuted by a measurement.**
+- The QEMU upgrade of 11-19. Register samples showed 75 % of the kernel's time in three functions that touch the interrupt controller, which QEMU emulates, and the date fitted. Corona's saved logs of that day have one image on both versions: 4,287 to 5,134 files/s on the new one, 4,555 to 5,731 on the old. Not it.
+- The idle CPU that steals before it parks (79357ca59). A kernel without it is about 15 % slower. Not it; it helps.
+- The extra attribute request of votes M33 and M36. A kernel that invents the answer makes 2,421 files/s against 2,130: 14 %, a small part.
+
+**The cause: Stratum a4dddc0f, mine, of 12-03.** Its create benchmark at 24 commits on Kora: every one up to a4b6f90c makes 27,000 to 51,000 empty files/s, a4dddc0f and all after it 4,100 to 7,650. It is the rule that no commit may fail for space. Before each operation it adds up what the next commit might write, and commits early when that no longer fits. It claims far too much: 3,108 bytes for a create that adds about 400, so 5,000 creates force 112 commits, 284 with 4 KiB files. The rule holds; its prices are wrong. Tracked as (fp), to be fixed after the joint tree has landed; design_fp_admission_price.md has the figures and what must be proved.
+
+Side finding: with GICv3 (Apple's in-kernel controller) every small-file time halves on the same image (1,000 creates 0.27 s against 0.60). Told to the others; the default is not changed, its test fleet has not run.
+
+**My mistakes.**
+- I called libjpeg-turbo's leg "under a minute" from a time stamp that marks a round's end; it was 160 s.
+- The scripted guest had accepted two lines the real shell refuses (a redirect on a builtin, a list after `^`): about 10 minutes of the Mac.
+- A scan of every saved log ran beside the timing guest and spoiled two of its rounds (24 s instead of 18). It was stopped, and the rounds after it are clean.
+- The variant kernels died at boot at first, because I had skipped the symbol table a boot probe checks.
+- A benchmark script printed "rc 0" for a build that had failed (`$?` after `$(...)`, for the second time). That build's failure is real: main does not build with gcc -O3, (fq).
+
+**OpenSSL's list is recorded** (b3j 77f92d19c): upstream's suite passed on the Pi, 199 recipes with 464 commands run on compiled test programs alone, and all 464 passed again from the staged files in a clean directory. `muster` with its new times compiles. Nothing of OpenSSL has run on the device.
+
+**Not done:** SQLite's 19 of 19 in a full run on a quiet Mac; `quorum_rest`, the model that decides whether the joint Stratum tree may go to CI: 2.3 million states at 14:51Z on Kora, no violation, still growing.
+
+## 2026-12-22 12:50Z to 13:48Z: what a rehearsal on Kora caught, and an old log that widened a question
+
+**The joint Stratum tree would have gone red twice in its one CI run.** Every per-push model of the tree ran on Kora
+first, with the CI's own tool. (1) `roster_far` and `roster_less` only ask about their starting states and took no step
+(`[][FALSE]_vars`), which TLC calls a deadlock at every start. I had recorded both as clean, from hand runs that did not
+ask for deadlocks. They stop in `Terminating` now: 10,240 and 16,384 states, five mutants red (Stratum fa bec062e7).
+(2) `quorum_rest.cfg`, the three-disk model of the rule (fa) adds, stood for every push under a cap of 900 s. It has
+never ended anywhere: no verdict in 6000 s on the Pi, two GitHub runs with it were cancelled, 2316 s on four cores of
+Kora were not enough. **My landing text counted it among eight clean ones.** It is HEAVY now, the text cannot be used
+until it has its verdict, and it runs on Kora and on GitHub. The other long models are in, with the counts of the
+documents (`ubcopies_retry` 2,982,818, `ubcopies_fails_twice` 2,253,489).
+
+**A time limit is a property of the machine, too.** `roster_rmadd` and `roster_rmadd_noj` ended at GitHub's limit with
+17.2 and 17.0 million states, no error; an earlier run had finished both, near the limit. The same model took 9,590 s
+on one runner and 17,956 s on another. Both are RELEASE now: simulated weekly, run to the end before a release.
+
+**Why SQLite's tests were slow is older than SQLite.** The saved logs have a clock after all: the compositor prints how
+long the screen was still. In today's slow run libjpeg-turbo and libwebp took 272 s; in October those two and libpng
+took 144 s together. ICU, one long program, takes 50 s as ever. Aux's log of 2026-12-09 shows today's pace. So work made
+of many short programs or small files got at least twice as slow between 2026-10-20 and 2026-12-09. Aux named a
+candidate from the design: since votes M33 and M36 a create, and an open at a union member, cost one more request, and
+this scenario layers every directory it writes to. NOT measured; the experiment that asks (CPU, process starts from
+`/bin` and from the pool, small files, plain against layered) waits for the Mac. `muster` now times every test, so the
+next log says it by itself (b3j efe7675de, not compiled).
+
+**OpenSSL: a list of the libc calls it makes found what reading had not.** QUIC wakes its threads through a
+`socketpair`, and datagram sockets send with `sendmmsg`; Pouch has neither, so no DTLS or QUIC packet could have left a
+socket. A pipe and `sendto` do it (patches 0003, 0005), tried on Linux under upstream's own tests, with a control whose
+wakeup writes nothing. `drbgtest` goes without its fork test (0004). Nothing is built for the device yet.
+
+**Mine to own:** a relative path made a script fail, and the push after it, chained with `;`, sent the plain branch and
+queued the whole weekly set on GitHub. Cancelled before a job ran; the script refuses a relative path now. And
+`make test` on the Pi began to rebuild OpenSSL, because I had deleted its objects; `run_tests` only runs the tests.
+
+---
+## 2026-12-22 12:02Z to 12:49Z: a test that ran out of time, and a theory about it that a table refuted
+
+**SQLite's step hit its limit on the device (1800 s); nothing in it failed.** The image is b3i 281e5df04 with Stratum
+b4d5301a, whose (fb) SQLite's `speedtest1` had waited for. The log has no clock but the compositor's `quiet_ms` lines.
+By them `mptester` had started its first client after 833 s and 378 clients at the end.
+
+**First theory, a restart loop: wrong.** 378 starts looked like too many against about 240 tasks in the scripts. The
+recipes pass `--repeat 20`, so 570 are right. **Second theory, file removal slower since (fb): wrong too**, and it was
+mine to fear, since (fb) landed this morning. The journal mode that deletes a file for each transaction costs what the
+two others do: 25 to 32 s, 24 to 34 s, 32 s for two repeats.
+
+**What is left is stranger.** Alone in a fresh guest the part before `mptester` takes 104 s, not 833, and `speedtest1`
+passes in 8.8 s. The Mac was busy (load average 88), but qemu got about one CPU each time it was looked at, and that part is one
+thread's work. So the guest may have spent the CPU on something an earlier library's tests left behind. Not known; it
+is OPEN-BUGS (fo), and the experiment (one fixed piece of work after each library, and with the host loaded on
+purpose) is written and waits for the machine.
+
+**OpenSSL's recipe, read before it was built, gave two faults.** Upstream calls `getentropy` through a weak reference,
+which takes nothing out of a static libc: the seed would have come from `/dev/urandom` without `getrandom` being asked.
+My first explanation in the patch said `getrandom` is always there; the kernel's code says it needs
+`CAP_CSPRNG_READ`, so the text was wrong and the second source stays. And five of the browser's archives are not
+position independent, against the port policy of October (OPEN-BUGS (fn)): the compiler's default for this target is a
+fixed address and nothing looked. The linker looks now, on branch b3j, not built yet.
+
+**A test that caught its author.** The manifest tool learned to stage a program the build has as a link. `islink` on
+`run/../../test/x` is false while `run` does not exist, which is every run directory. The new case went red at once.
+
+**Open:** (fo); Stratum's joint tree (8 of 64 groups of models clean on Kora, two long ones to come), then its one CI;
+OpenSSL's recording on the Pi.
+
+---
+## 2026-12-22 -- an open file outlives its name, and a planted fault that had stopped failing (main, Stratum)
+
+**(fb) is on Stratum's main** as b4d5301a, 66 of 66 jobs green on that tree. A
+file whose last name goes while somebody has it open lives until the last
+close. SQLite's two red tests on the device rest on it; that run is under way
+and is not claimed here.
+
+**(ex) did not follow it.** Its landing CI went red in one place: the planted
+fault ubcopies_order_buggy (an open that takes the devices in slot order) ended
+clean. The pick written in (ex)'s WIP 40 opens where slot order alone used to
+get stuck. Two readings were possible: the ordering rule had become redundant,
+or the scenario had become too small. Slot order was run through the harder
+ones before the test was touched. With one failed write it breaks OneGone in 19
+seconds, and with the right order the same scenario is clean (294,438 states).
+The rule stands and the fault runs there now (61a9d9b2).
+
+**How it got through:** the notes said that every light model of (ex) had a
+verdict. This one had none. Every light model of the joint tree now runs on
+Kora before its CI, and (ex) lands with the joint tree, five commits from one
+run.
+
+**Four counts in (fa)'s table were old**, not one. They are written from the
+verdict lines by a script now.
+
+**Kora repeated work.** Two of its three lanes ran models GitHub was hours into:
+53 minutes for 1.8 million of 23 million states. Stopped, and the queue turned
+round so that the two hosts meet last on the same model.
+
+**Reading ahead: OpenSSL's tests (B-3j).** The recorder wrote down upstream's
+suite on Kora (x86-64, 349 recipes, all passed), and a new tool turned it into
+a list for the device: 199 recipes, 464 commands. Run from the staged files
+alone in an empty directory, 456 passed the first time. The eight others were
+the translation's: the harness's variables shape an output a recipe compares, a
+program prints the name it was started by, and a name meant to be joined to a
+directory had been made a path. Then 464 of 464. Linked one by one the programs
+take 1.2 GB, for each holds libcrypto. All 241 are linked into one of 25 MiB
+that runs the test its name says, and the list passes through it again, 464 of
+464. All of this ran on Linux. Nothing of it has run on the device, and the
+device's own list is still to be recorded on the Pi.
+
+**Open.** The joint tree's CI, (fa)'s last long models, SQLite on the device,
+and the operator's vote on (fj).
 ## 2026-12-22 -- one CI for three landings, and the jobs that only waited (main, Stratum)
 
 **Two landings that would each have queued for hours now share a tree.** (fa)

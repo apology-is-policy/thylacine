@@ -38,6 +38,7 @@ Generated from note fields — do not edit between the markers
 | [[seam-poll-srv-registry-retain]] | closed | sub-kernel-poll | chg-2026-06-10-rw2-poll-retain | RW-2 R2-poll F1 (#18) |
 | [[seam-posix-pathname-form-gates]] | closed | sub-kernel-stalk | chg-2026-07-31-stalk-sweep | tasks #79-#87 (vivarium numbering) |
 | [[seam-pouch-guard-pages]] | closed | sub-pouch-thread, sub-pouch-process | chg-2026-05-23-p6-threads-b | threads-9b F2 |
+| [[seam-pouch-select-fd-bound]] | closed | sub-pouch-net | chg-2026-06-24-355-poll-decouple | #355 companion |
 | [[seam-pouch-sigtstp-ignore]] | closed | sub-pouch-signal, sub-pouch-tty | chg-2026-07-18-pty3 | PTY-3 |
 | [[seam-pouch-spawn-envp]] | closed | sub-pouch-process | chg-2026-07-23-cl1b-process | CL-1b |
 | [[seam-queue-note-fatal-after-post-wakes-nobody]] | closed | sub-kernel-notes | fnd-thread-c4-r2-f1 | OPEN-BUGS 2026-11-02T11:37Z; owned by item 11c |
@@ -99,7 +100,6 @@ Generated from note fields — do not edit between the markers
 | [[seam-pouch-forkpty]] | open | sub-pouch-tty | chg-2026-07-18-pty3 | PTY-3 |
 | [[seam-pouch-process-shared]] | open | sub-pouch-thread | chg-2026-05-23-p6-threads-b | POUCH-DESIGN.md 8.2 |
 | [[seam-pouch-readyfd-aba]] | open | sub-pouch-net | chg-2026-06-18-net6b4-close | #222 |
-| [[seam-pouch-select-fd-bound]] | open | sub-pouch-net | chg-2026-06-24-355-poll-decouple | #355 companion |
 | [[seam-pouch-sendmsg]] | open | sub-pouch-net | chg-2026-06-18-net6a2-datacalls | #214 |
 | [[seam-pouch-sigmask-per-thread]] | open | sub-pouch-signal | chg-2026-05-24-p6-signals-b | signals-13b F-SELF-1 |
 | [[seam-pouch-sock-single-user]] | open | sub-pouch-net | chg-2026-05-23-p6-sockets | sockets-12 F4 |

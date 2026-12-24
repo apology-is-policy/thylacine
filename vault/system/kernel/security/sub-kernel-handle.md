@@ -26,11 +26,11 @@ the descriptor that can reach it stands. A release still lands what it can.
 
 ## Descriptor counts and the last close (B-3h audit round 3, 2026-11-02)
 
-`handle_fd_count` bumps `Spoor.fd_refs` at the sites that put a Spoor in a
-slot: `handle_fill_locked` (every install, a spawn's files and a claim included),
-`handle_replace_hooked`, the table copy and `handle_dup_to`.
-`handle_get`'s snapshot is no slot and does not count, and neither does `dup`'s
-rollback. `handle_fd_left` is the path out of a slot: `lock_owners_on_close`, then
+`handle_fd_count` bumps `Spoor.fd_refs` where a slot comes to name a Spoor:
+`handle_fill_locked`, which every install, dup and copy goes through, a spawn's files and a
+claim included, and
+`handle_replace_hooked`, which swaps a live slot. `handle_get`'s snapshot is no slot
+and does not count. `handle_fd_left` is the path out of a slot: `lock_owners_on_close`, then
 `handle_fd_drop`, then the release, reporting `fd_close`'s error before the
 release's. `handle_fd_drop`, on the slot that takes the count to zero, lands every
 staged write the table can reach if `Dev.lock_held` says a lock is held, and runs
@@ -100,15 +100,16 @@ because the handle table already has the right lifetime and sharing.
   owner's clunk must not overtake it.
 - An rfork child's table starts with no entries.
 
-The HandleTable's size assert counts the entries (`nlockowners` replaced the
-old `_pad_lock`), and the table stays at or under 32 KiB.
+The entries are part of the table's header, which an assert keeps within one page.
 
 ## The table's life
 
 A table has a reference count since 2026-12-22: one for its Proc, one for each offer it made.
-`handle_table_free` closes every slot, which ends every offer, and drops the Proc's reference. A
-process that is just then claiming or dropping one of those offers settles the count under the
-table lock and drops the last. `handle_table_put` is the only place that frees the memory.
+`handle_table_free` closes every slot, which ends every offer, frees the blocks and their
+directory, and drops the Proc's reference. A process that is just then claiming or dropping one
+of those offers settles the count under the table lock and drops the last. What it finds is the
+header alone. `handle_table_put` is the only place that frees that, and it extincts when the
+first block is still there: the Proc's own teardown has not run.
 
 ## The held count (B-4, 2026-12-22)
 
@@ -147,6 +148,8 @@ system principal.
   vacates the slot, so no peer thread can offer in between.
 - **A claim's group.** `handle_install_group_locked` takes the lowest free numbers, charges and
   installs up to 256 files in one walk of the table, all or none, under the caller's hold.
+  With no room short of a new block it installs nothing and answers `-T_E_AGAIN`; the caller
+  drops its locks, calls `handle_group_grow`, and starts over ([[sub-kernel-mycelium]]).
 - **What is not counted.** Nothing. No reference that is neither a slot nor an offer keeps the
   memory, because `fd_close` frees it.
 
@@ -194,12 +197,13 @@ Witness: `handles.move`.
 
 ## A full table answers EMFILE (December 10, operator vote M75)
 
-Every installer answers -T_E_MFILE when the table has no free slot:
-`handle_alloc`, `handle_alloc_cloexec`, `handle_reserve` and `handle_dup`
-(whose other refusals stay -1), as `handle_dup_common` already did. -1 is left
-for what only a kernel caller's bug reaches: an invalid kind or rights, a
-`from` outside the table. Every syscall that installs passes the installer's
-value up, so a full table is EMFILE wherever it is met. Before, the cores
+Every installer answers -T_E_MFILE when the Proc is at its limit and has no free
+number: `handle_alloc`, `handle_alloc_cloexec`, `handle_reserve` and `handle_dup`
+(whose other refusals stay -1), as `handle_dup_common` already did. Since the table
+grows, each also answers -T_E_NOMEM when the block it needs cannot be had. -1 is left
+for what only a kernel caller's bug reaches, an invalid kind or rights;
+`handle_reserve` answers -T_E_INVAL for a `from` outside the limit. Every syscall that
+installs passes the installer's value up, so a full table is EMFILE wherever it is met. Before, the cores
 answered it site by site: the flat -1 (EIO at the boundary), ENOMEM (the
 walk-open, the walk-create and the pty watch: the #80 seam), or EMFILE.
 `allowance_handle_alloc` keeps a revoke's -1 apart from the table's EMFILE
@@ -220,8 +224,8 @@ the minimum, so a closed source is EBADF whatever the minimum (Linux's fcntl
 looks the descriptor up first). `handle_dup_posix_checked` is that core with
 rights inherited; `handle_dup` and `handle_dup_posix` keep their -1 wrappers
 (`handle_dup` answers -T_E_MFILE for a full table: the next section).
-A refused install gives back the reference it took (`handle.dup_lowest`
-watches a pipe Spoor's refcount across an EMFILE). HANDLE_DUP_TO's
+The object's reference is taken only once there is a number for it, so no refusal has
+one to give back (`handles.dup_lowest` watches a pipe Spoor's refcount across an EMFILE). HANDLE_DUP_TO's
 DUP_LOWEST flag is this call with the target as the floor.
 
 `handle_get_status(p, h, &st)` reads the cloexec bit, the Spoor's open-time
@@ -230,14 +234,14 @@ omode (unmasked: access mode, OTRUNC, OAPPEND) and whether its calls wait
 so F_GETFD and F_GETFL describe the same occupant of the slot; a non-Spoor
 reports omode 0 and blocking. HANDLE_FLAGS_GET packs it (access mode at bits
 8-9, NONBLOCK bit 10, APPEND bit 11); the Linux phenotype's F_GETFL reads it
-too and now reports O_APPEND. `handle.status_word` drives the word through
+too and now reports O_APPEND. `handles.status_word` drives the word through
 the handler with each field at its own bit.
 
 ## Purpose
 
 Every kernel object a Proc can name — a Burrow, a Spoor, an MMIO window, a
 Loom ring, a claimed PCI function — is reached through a **handle**: a slot
-in the Proc's own fixed-size table, carrying the object pointer, its kind,
+in the Proc's own table, carrying the object pointer, its kind,
 and a rights bitmask. The handle index is what userspace calls a file
 descriptor.
 
@@ -247,9 +251,17 @@ word is the answer to "and what may it do with this particular reference".
 ## Contract
 
 `handle_alloc(p, kind, rights, obj)` installs a reference and returns its
-index, or `-1`. The caller must **already** have accounted for one reference
-on `obj` (the `burrow_create_anon`-consumed-reference convention);
-`handle_close` releases it.
+index, the lowest free one, or a negative errno. The caller must **already** have
+accounted for one reference on `obj` (the `burrow_create_anon`-consumed-reference
+convention); `handle_close` releases it.
+
+**A call that can take a new number holds no spinlock.** It may have to allocate a
+block, and that may wait for a reclaim. `refuse_under_lock` extincts at the entry of
+every such call, whether or not the table has room, so a caller that breaks the rule
+fails on its first run and not on the day the table is full. A caller that has to
+publish under a lock of its own takes the number first (`handle_reserve`), looks at its
+own refusal again under the lock, and fills the number there (`handle_install_reserved`)
+or returns it: `allowance_handle_alloc` and `devsrv_post_listener`.
 
 `handle_close_report(p, h, &close_rc)` is `handle_close` that also returns
 what the object's last close reported: for a Spoor, its Dev close hook's
@@ -283,7 +295,7 @@ Linux permits F_SETFL on any fd. `get_status_flags` reports the access mode
 **A file whose Dev has `read_now` keeps it for each handle instead** (a hypha's end; operator
 vote 17, 2026-12-22, [[dec-2026-12-22-b4-confinement]]). Its holders can be processes that need
 not trust each other, and with one flag for the open file the process that handed an end over
-could make the claimer's read wait for ever. The bit is `HandleTable.nowait[]`, beside the
+could make the claimer's read wait for ever. The bit is `HandleBlock.nowait[]`, beside the
 close-on-exec bitmap and under the same lock; it is clear for every other file. `dup`,
 `handle_dup_to` and the fork copy take the source's bit, because the copies are the same
 holder's or start as its were. A spawn's files, a claimed group, an accepted or opened file and
@@ -304,7 +316,9 @@ table but is keyed by its indices (the vivarium's socket table) can only be
 snapshotted consistently with it there: the source lock is what stops a peer
 thread closing fd N and opening a different object at N between the two
 copies. The hook may take leaf locks (handle -> socktab nests) and must neither
-sleep nor allocate. `handle_table_copy_into` is the hooked copy with no hook, for the tests; fork calls `handle_table_copy_into_hooked`.
+sleep nor allocate. It answers the number of handles copied, or -T_E_NOMEM when a block
+for the child cannot be had, before anything is copied. `handle_table_copy_into` is the
+hooked copy with no hook, for the tests; fork calls `handle_table_copy_into_hooked`.
 
 `handle_snapshot_spoor(out, sp)` (NP-5, 2026-09-29) builds the same snapshot
 for a Spoor held **outside** any table — KOBJ_SPOOR, RIGHT_READ, its own
@@ -366,13 +380,12 @@ latched before the reference drops. `handle_release_owner(kind, obj)` wraps
 `handle_release_obj` for that: for `KOBJ_LOOM` it calls `loom_handle_closed`
 first, then releases.
 
-IT IS SWAPPED INTO FOUR OF THE SIX RELEASE SITES, and the two it leaves alone
-are the interesting part. `handle_table_free`, `handle_close`, `handle_replace_hooked`
+IT IS AT FOUR OF THE FIVE RELEASE SITES, and the one it leaves alone
+is the interesting part. `handle_table_free`, `handle_close`, `handle_replace_hooked`
 and `handle_dup_to` each destroy a handle, so each may be destroying the last
 one. `handle_put` does not: it returns a BORROWED reference while the handle
 still exists, so latching there would mark a live ring closing on a mere borrow.
-Nor does the dup-rollback site: it releases an acquire that never became a
-handle at all. The discriminator is "did a handle cease to exist", never "was a
+The discriminator is "did a handle cease to exist", never "was a
 reference dropped" -- those differ, and only the first may latch.
 
 `handle_private_exec_latch(p)` is the exec-time half, and it runs **before**
@@ -438,31 +451,39 @@ underflowing close.
 
 `struct Handle` is 24 bytes — magic, the ring's two links, kind, rights, obj — with
 `_Static_assert`s on both the size and the `magic` offset at 0. A slot is free iff
-`magic == 0`, which is why the `KP_ZERO` table allocation is meaningful and
+`magic == 0`, which is why the `KP_ZERO` allocation of a block is meaningful and
 not merely tidy.
 
-`struct HandleTable` is a lock and the counts, the buckets of its own offers (128), two
-bitmaps (**close-on-exec** and `nowait`), the lock owners, and `PROC_HANDLE_MAX` (**1024**)
-inline slots — 27936 bytes. It far exceeds
-`SLUB_MAX_OBJECT_SIZE`, so it is kmalloc-backed through `alloc_pages`
-rather than getting a dedicated slab cache — which is why `handle_init` has
-nothing to do. One `_Static_assert` pins the total, field by field, and another that it stays
-one order-3 allocation (32 KiB).
+**The table grows** (operator vote M116, 2026-12-22). Three things make it up:
 
-**1024 is a measured number, not a round one.** A GL client holds one
-handle per live BO mapping plus its files, so a Quake-class texture set
-needs 300–500 live handles, and the compositor holds a DMA handle per built
-BO on the same constant. The growable two-level table keyed by `hidx_t` —
-the Linux model — remains the v1.x design for a Proc that needs far more,
-and it is deferred because it touches the shared-table lock discipline
-below (peer threads snapshot slots by value).
+- `struct HandleTable`, the header: the lock, the counts, the offers' records, the lock
+  owners, and `nblocks`, the highest block that exists plus one. It stays within one page.
+- `struct HandleBlock`: `HANDLE_BLOCK_SLOTS` (128) slots, their two bitmaps
+  (**close-on-exec** and `nowait`) and `taken`, the number of live and reserved ones. It is one page. The first is made with
+  the table (`first`).
+- the directory (`dir`), one page of 512 pointers to blocks 1 and up, made with the second
+  block and set once. Its reach is `HANDLE_NUMBER_MAX`, 65536, above every number a table
+  can issue. A system call compares a raw value with that before it narrows it to `hidx_t`.
 
-Read the fps figure attached to that lift carefully, because the header
-states it precisely and it is easy to quote wrongly: the lift is credited
-**only in combination** with the session-fid and compositor-fid lifts. The
-A/B ladder's second rung is the reason — raising this constant *alone* was
-**byte-identical**, an exoneration. Four nested tables bound the same
-workload in series, and lifting any one of them just moved the binder.
+A block never moves, and goes only with the table, so a slot's address is good for as long
+as the lock is held and no reader can meet a table that is being copied. That is the reason
+for blocks, where Linux copies the whole array to a larger one and needs RCU to let readers
+finish with the old. **A block that does not exist reads as free numbers**: `slot_at` answers
+NULL for it, and `live_at` for anything that is not live.
+
+| Who | May hold | Why |
+|---|---|---|
+| a program | `PROC_HANDLE_LIMIT`, 4096 | most objects behind a handle are charged to nobody, so the number bounds kernel memory ([[inv-i32]]) |
+| the system principal | `PROC_HANDLE_LIMIT_EXEMPT`, 16384 | the compositor holds a handle for each buffer of each GPU client |
+| a Linux program | `PROC_HANDLE_LIMIT_LINUX`, 1024 | Linux's default. `FD_SET` of a number past 1023 writes past the set |
+
+The limit refuses **new** numbers. One that is held already stays good, whatever the Proc
+becomes, because a lookup is bounded by the blocks and never by the limit.
+
+**Who pays for the pages.** The header, the directory and blocks 0 to 5 are eight pages of
+kernel memory, what every table took while its size was fixed. From block 6 on
+(`HANDLE_BLOCK_CHARGED`) a block is charged to the Proc's memory account and refunded when it
+is freed ([[sub-kernel-accounts]]).
 
 **The close-on-exec bitmap sits beside the slot array rather than inside
 `struct Handle`, and both halves of that are load-bearing.**
@@ -474,20 +495,13 @@ it on either must not touch the other. A bit inside `struct Handle` would
 be shared by exactly the things POSIX says must differ. Linux keeps it as a
 bitmap beside `fd[]` for this reason and the shape is not a coincidence.
 
-*Not inside*, also because that struct has **no slack** — 8 + 4 + 4 + 8 is
-exactly the 24 its own assert pins. A `u32` there grows it to 32, taking
-the table from 24712 to 32904 bytes: **across the order-3 `alloc_pages`
-boundary into order-4, doubling the physical allocation to carry one bit
-per slot.** (Those were the sizes when it was decided.) A bitmap costs 128 bytes. The size assert on `struct
-Handle` is what forced the better design rather than merely recording it.
-
-Another assert requires a bitmap to cover every slot, because a short
-one "would silently drop the flag on the high slots" — the failure that
-would otherwise appear only above whatever index the words happened to
-reach.
+*Not inside*, also because that struct has **no slack** — 4 + 4 + 4 + 4 + 8 is
+exactly the 24 its own assert pins. A `u32` there grows it to 32, and 128 such slots no
+longer fit the page. A bitmap costs a block 16 bytes. Each block carries the bits of its
+own slots, so no bitmap can be too short for the table.
 
 `hidx_t` is the handle index type: signed, with -1 for
-invalid / not-found, and -T_E_MFILE where an installer finds the table full.
+invalid / not-found, and a negative errno where an installer refuses.
 
 **A spawn's files are the child's before the child can be reached** (ARCH 9.6.11; B-4 audit
 round 1, A-2). `handle_table_endow(child, e)` runs in `rfork_internal` on the empty table of an
@@ -515,6 +529,16 @@ point `handle_get` holds its own reference), so a live pointer can never be
 freed underneath a caller that is blocked in device I/O, an accept, or a 9P
 handshake. Release must run outside the lock because it may sleep —
 `spoor_clunk` runs the Dev close hook.
+
+**Growing happens outside the lock, and nothing read before it is used after it.**
+`free_number_locked` answers `-T_E_AGAIN` with the block it lacks. The caller drops the lock,
+`table_grow` allocates, publishes the block under the lock unless a peer has made it by then,
+and the caller starts again at its own top. In between a peer may have closed the source of a
+dup, made the same block, or taken every number the new block gave. So a dup looks its source
+up again and an install looks for its number again. The two shortcuts are `handle_slots.tla`'s
+BUGGY_STALE_NUMBER and BUGGY_STALE_SOURCE. `handles.grow_peer_in_the_window` runs a peer's
+move in that window on the real table, through a hook that `table_grow` calls just before it
+takes the lock.
 
 `handle_dup` is the subtle one: validate the parent, acquire the child's
 reference, and install the child slot under **one** lock hold. The earlier
@@ -556,8 +580,10 @@ can swap between them.
 half.** `handle_table_copy_into_hooked` carries rights verbatim (POSIX fork gives
 the child the parent's access; I-6 holds by non-increasing) and each copied
 slot takes its own reference, so the child's `handle_table_free` releases
-them and a failed fork's rollback is already correct. It cannot fail — no
-per-slot allocation, and the destination is known-empty and the same size.
+them and a failed fork's rollback is already correct. The child first gets every block in
+which the parent has a number. The look that finds none missing and the copy share one hold
+of the parent's lock, so a file that a peer thread opens in between is copied too. No page
+for a block is `-T_E_NOMEM`, with nothing copied, and `rfork_internal` unwinds the child.
 
 Hardware handles are **not** inherited: a Proc that needs hardware
 authority gets it the way every other Proc does, through the warden's
@@ -571,6 +597,10 @@ reasoning: it was left unlocked while get / close / dup were locked, even
 though it is the *primary* fd-creating path. Two peer threads could pick the
 same free slot, the second write clobbering the first — two fds naming one
 slot, one object's table reference leaked, then a double release at close.
+
+`handle_table_free` frees the blocks after every slot's release, because a close still walks
+them (`handle_fd_drop`, the lock owners). Each lock owner's sync walks every live slot, so the teardown yields the
+CPU between owners.
 
 `handle_table_free` deliberately takes **no** lock, and the justification is
 narrow enough that the code marks it a FOOTGUN: it runs only where exactly
@@ -611,8 +641,9 @@ argument.
 leaves a struct that `handle_put` safely ignores. `handle_put` re-zeroes
 after releasing, making a double put a no-op.
 
-The one rollback: if `handle_dup`'s install fails on a full table, the
-acquired reference is released **outside** the lock.
+No installer has a rollback of its own: the number and the charge are settled before
+the object's reference is taken or the slot is written. A block that was made for a call
+which then fails stays, empty.
 
 ## Reserved numbers (2026-10-14, vote 10)
 
@@ -638,8 +669,8 @@ EMFILE answered after. Witness: `stalk.open_full_table_is_emfile`.
   its caller to return.
 - `handle_unreserve` returns it.
 
-The state is not free: `handle_install_locked`'s scan, `handle_reserve` and
-the fork copy's destination check all want magic 0. It is not live: get,
+The state is not free: `free_number_locked` and the fork copy's destination
+check want magic 0. It is not live: get,
 close, replace, the flag setters, close-on-exec, the fork copy's source walk
 and `handle_table_count` all want `HANDLE_MAGIC`. `handle_dup_to` onto a
 reserved number returns `HANDLE_DUP_TO_BUSY`, which the phenotype's dup3
@@ -667,10 +698,12 @@ here, although it cannot tell two dups of one object apart: the object is the
 socket itself, so a dup of the same ctl at the number is the same socket.
 
 `specs/handle_slots.tla` models the numbers, which `handles.tla` does not.
-Its three buggy configurations each find a counterexample:
+Its five buggy configurations each find a counterexample:
 - an unwind by number closes a peer's object;
 - a failed call's object was visible;
-- dup3 overwrites a reservation.
+- dup3 overwrites a reservation;
+- a number found before the table grew is used after it, over a peer's object;
+- a dup's source found before the table grew is used after a peer closed it.
 
 `handle_locked_unless_reserved(p, h, fn, arg)` runs `fn` inside the table
 hold unless `h` is a reservation, so no call can reserve the number between
@@ -708,20 +741,18 @@ release after the unlock.
 
 ## Performance
 
-Linear scan for a free index — **O(1024)** worst case on every fd creation,
-under the table lock. That figure moved 16× with `PROC_HANDLE_MAX` and the
-scan did not change shape, so what was a cheap bounded walk is now the
-strongest argument for the growable two-level table: the cost is paid on
-every fd creation by every Proc, while the 1024 slots exist for the handful
-of GL clients that need them.
+Not measured. By construction:
 
-Not a defect today — the scan stops at the first free slot, so a Proc
-holding few handles pays little regardless of the ceiling, and the worst
-case needs a nearly-full table. But it is the one property of this surface
-that the ceiling lift made materially worse rather than merely larger, and
-it is worth stating because the header's own rationale for 1024 is a
-throughput argument. `g_handle_allocated` / `g_handle_freed` are relaxed
-atomics for diagnostics only.
+- A lookup is one or two loads more than an array's: the directory, then the block.
+- A new number costs a look at each full block's `taken` and a scan of at most 128 slots,
+  under the table lock: at the limit of 4096 that is 32 counts and one block.
+- What walks the table (a claim, an install of a file that is named already, close-on-exec, the
+  fork copy, a lock owner's sync, the teardown) passes an empty block without reading its
+  slots, so it costs what the table holds and not what it may hold. A system service at its
+  limit has 16384 slots to walk. A claim, such an install and the fork copy do it in one hold.
+- Close and dup walk nothing.
+
+`g_handle_allocated` / `g_handle_freed` are relaxed atomics for diagnostics only.
 
 ## Prosecution
 
@@ -736,21 +767,26 @@ atomics for diagnostics only.
   never by number: between the publish and the unwind the number is the whole
   Proc's to close and reuse. The Loom setup rollback does (2026-10-13); twelve
   other syscall sites still close by number, queued as one sweep.
-- Any new fd-creating path must install through `handle_install_locked`
-  under the table lock — the `#844` F1 lesson, now with four callers. It is
-  the single install chokepoint and takes the starting index and the
-  close-on-exec bit as parameters precisely so the four duplication
-  primitives cannot each re-implement the scan.
+- A slot is filled in one place (`handle_fill_locked`) and emptied in one
+  (`slot_vacate_locked`), under the table lock (the teardown, which is alone, excepted). They
+  keep the block's `taken`: a count that runs high loses a number, and one that runs low hides
+  a live handle from every walk, the teardown's included. `handle_replace_hooked` swaps a live
+  slot and changes no count. A free number is found in one place too, `free_number_locked`.
+- Nothing read under the table lock is used after a growth: not a number, not a slot's
+  address, not a source.
+- No call that can take a new number is made with a spinlock held, and no refusal that a caller
+  gave before it asked for the number may now come after the table's.
 - A new duplication primitive must be justified on the two axes (source,
   destination-may-be-occupied) or it is a convenience over an existing one.
   Composing two of them is the specific thing to refuse: the index freed by
   the first is **not reserved**, so a peer thread can take it before the
   second runs.
-- Anything that lifts `PROC_HANDLE_MAX` must re-run every proof that named
-  it. The lift to 1024 voided one (a kthread bounded "by the 64-slot
-  table"), and left `poll.h` and `syscall.h` still quoting 64 (#184, #166).
-- The two bitmaps must stay sized off `PROC_HANDLE_MAX`; the coverage
-  assert is what stops a short bitmap silently dropping a flag on high slots.
+- The limit is no array bound. What is sized by the table takes `handle_table_span`
+  (pselect6's sets), and what is sized by a count has its own constant
+  (`POLL_MAX_NFDS`, `VIV_SOCK_MAX`).
+- Anything that lifts a limit must re-run every proof that named it. The lift from 64 to 1024
+  voided one: a kthread bounded "by the 64-slot table".
+- A block made in a growth that a peer won is freed there, charge and all.
 - Every path that fills or refills a slot decides both bits. A slot that keeps the last
   occupant's `nowait` makes a new file's reads answer `-T_E_AGAIN` for nobody's reason.
 - Release may sleep; acquire may not. Anything called under the table lock
@@ -762,29 +798,18 @@ atomics for diagnostics only.
 ## Seams
 
 `#66c` (`/proc/<pid>/fd`) is deferred precisely on this surface — see the
-FOOTGUN above. Growable tables, and refcount integration for
-`KOBJ_PROCESS` / `KOBJ_THREAD` / `KOBJ_INTERRUPT` (currently no-ops on both
-sides), are stated Phase-5+ items.
+FOOTGUN above. Refcount integration for `KOBJ_PROCESS` / `KOBJ_THREAD` /
+`KOBJ_INTERRUPT` (currently no-ops on both sides) is a stated Phase-5+ item. A Linux
+program's limit has no `setrlimit` yet.
 
 ## Caveats
 
-- ~~`PROC_HANDLE_MAX` is 64.~~ **It is 1024, and this dossier was wrong when
-  it was written, not merely stale.** The constant went 64 → 256 on
-  2026-06-24 and 256 → 1024 on 2026-08-13; this dossier was written on
-  2026-08-02, six weeks after the first lift, and said 64 in two places.
-
-  Worth keeping rather than quietly fixing, because the failure has a
-  source and the source is still live: **`poll.h` and `syscall.h` both
-  still say `PROC_HANDLE_MAX = 64` today** (tasks #184, #166). A sweep that
-  reads the surrounding prose instead of the `#define` inherits whatever
-  the prose last believed — which is the [[chg-2026-08-15-build-targets]]
-  lesson (*prefer the shortest list*) arriving from the other direction. The
-  rule that would have caught it is the one the tree keeps teaching: a
-  stale-constant sweep is where an error is most easily laundered, so read
-  what each mention **claims**, and take the value from the definition.
-
-  A Proc needing far more than 1024 fds still has no growth path at v1.0;
-  the two-level table is the v1.x design.
+- Older texts name `PROC_HANDLE_MAX`, the size of the fixed table: 64, then 256
+  (2026-06-24), then 1024 (2026-08-13). It is gone. Where such a text says what is
+  refused, read the Proc's limit; where it says what a raw value is compared with,
+  `HANDLE_NUMBER_MAX`.
+- A table does not shrink. A program that once held many handles keeps the blocks, empty,
+  until it exits.
 - The header's own preamble is stale in one respect: it describes
   `CapsCeiling` as "forward-looking; rfork mask is AND-only at Phase 5+".
   The unconditional `& ~CAP_ELEVATION_ONLY` strip landed at A-4-pre — see
@@ -798,4 +823,4 @@ per-open-file nonblocking flag → the socktab-across-images audit close
 (`4e694e5f`, 2026-09-02): the hooked fork copy → NP-5 (2026-09-29):
 `handle_snapshot_spoor`, the snapshot for a Spoor held outside the table →
 the close-by-number sweep (2026-10-14, vote 10): reserved numbers → 17:09Z
-(2026-10-19): the hooked replace.
+(2026-10-19): the hooked replace → vote M116 (2026-12-22): the table grows.

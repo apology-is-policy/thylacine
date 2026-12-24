@@ -1269,7 +1269,7 @@ static void last_descriptor_count_body(struct Proc *parent, struct Proc *child,
 // the last, however soon it comes, and a child that is never born closes them.
 static void endowment_body(struct Proc *parent, struct Proc **child, struct Spoor *s,
                            hidx_t fd) {
-    const u32 bad[2]   = { (u32)fd, PROC_HANDLE_MAX }, wild[2] = { (u32)fd, ~0u };
+    const u32 bad[2]   = { (u32)fd, HANDLE_TEST_LIMIT }, wild[2] = { (u32)fd, ~0u };
     const u32 empty[2] = { (u32)fd, (u32)fd + 1 },     good[1] = { (u32)fd };
     struct handle_endowment give = { .from = parent, .fds = bad, .n = 2, .limit = ~0u };
     TEST_EXPECT_EQ(handle_table_endow(*child, &give), -1, "a number out of range");
@@ -1470,7 +1470,7 @@ void test_filelock_last_descriptor_closes(void) {
 // An unlock flushes every open of the file. Another thread gives one of them
 // another number while the walk is at work: from a slot ahead of the walk to one
 // behind it, by a move, or by a dup and a close of the old number (K-F5).
-#define WM_FAR ((hidx_t)(PROC_HANDLE_MAX - 24))
+#define WM_FAR ((hidx_t)1000)
 #define WM_AT  ((hidx_t)40)
 enum wm_way { WM_MOVE, WM_DUP_TO, WM_DUP, WM_WAYS };
 static struct Proc *g_wm_proc;
@@ -1491,7 +1491,7 @@ static void walk_meets_body(struct lk_fix *f, int a, int c) {
     bool same = f->sp[a]->qid.path == f->sp[c]->qid.path;
     static const hidx_t used[] = { 5, 6, 7, WM_AT, WM_FAR };
     for (u32 i = 0; i < sizeof(used) / sizeof(used[0]); i++)
-        TEST_ASSERT(f->p->handles->slots[used[i]].magic == 0, "the numbers this uses are free");
+        TEST_ASSERT(!handle_peek_for_test(f->p, used[i]), "the numbers this uses are free");
     TEST_EXPECT_EQ(handle_move_to(f->p, f->fd[a], WM_AT, false), (int)WM_AT, "one in the middle");
     TEST_EXPECT_EQ(handle_move_to(f->p, f->fd[c], WM_FAR, false), (int)WM_FAR, "one near the end");
     f->fd[a] = WM_AT;
@@ -1531,8 +1531,8 @@ void test_filelock_walk_goes_back_for_what_it_missed(void) {
         int  a  = lk_open(&f, &g_lk_dev, 1, RW);
         int  c  = lk_open(&f, &g_lk_dev, leg == 0 ? 2 : 1, RW);
         int  rc = -1;
-        bool at = a >= 0 && c >= 0 && f.p->handles->slots[7].magic == 0 &&
-                  f.p->handles->slots[10].magic == 0 &&
+        bool at = a >= 0 && c >= 0 && !handle_peek_for_test(f.p, 7) &&
+                  !handle_peek_for_test(f.p, 10) &&
                   handle_move_to(f.p, f.fd[a], WM_AT, false) == (int)WM_AT &&
                   handle_move_to(f.p, f.fd[c], WM_FAR, false) == (int)WM_FAR;
         if (at) {

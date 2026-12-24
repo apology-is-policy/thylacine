@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Thu, 24 Dec 2026 13:28:14 +0100
+Subject: [PATCH] vrend: learn where a level lies from the backing's uploads
+ alone
+
+Each upload to a texture said where its level starts in the guest's backing,
+also one that came from another resource (COPY_TRANSFER3D) or in the command
+stream (RESOURCE_INLINE_WRITE). The offset is then one in that resource, or 0,
+and the backing did not get the texels.
+
+On GLES the copy fallback reads the backing. A guest that uploaded to a busy
+compressed texture through a staging buffer, as Mesa does, and then copied
+from it, got what lay at the staging buffer's offset, or a copy that was
+refused; a copy to such a level was written over others of its backing.
+
+Take the offset from uploads out of the backing, and write what came from
+elsewhere into the backing too where a copy will look for it.
+---
+ src/vrend/vrend_renderer.c | 45 +++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 44 insertions(+), 1 deletion(-)
+
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index ea9d80d..6ba3f66 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -9377,6 +9377,45 @@ static void vrend_collapse_data_r16g16b16x16(uint64_t size, void *data) {
+    }
+ }
+ 
++static void vrend_copy_backing_box(const struct vrend_resource *res, uint32_t level,
++                                   uint32_t x, uint32_t y, uint32_t z,
++                                   uint32_t row_size, uint32_t rows, uint32_t depth,
++                                   char *data, bool to_backing);
++
++/* An upload that did not come from the guest's backing. On GLES a copy that
++ * OpenGL cannot do reads the backing (vrend_resource_copy_fallback), so it has
++ * to have these texels as well. */
++static void vrend_upload_to_backing(struct vrend_resource *res,
++                                    const struct iovec *iov, int num_iovs,
++                                    const struct vrend_transfer_info *info,
++                                    uint32_t stride, uint32_t layer_stride)
++{
++   enum virgl_formats format = res->base.format;
++   const struct pipe_box *box = info->box;
++   uint32_t row_size = util_format_get_stride(format, box->width);
++   uint32_t rows = util_format_get_nblocksy(format, box->height);
++   char *row;
++
++   if (!vrend_state.use_gles || has_feature(feat_copy_image) ||
++       vrend_format_can_render(format) || !res->iov)
++      return;
++
++   row = calloc(1, row_size);
++   if (!row)
++      return;
++
++   for (int d = 0; d < box->depth; d++) {
++      for (uint32_t h = 0; h < rows; h++) {
++         virgl_read_from_iovec(iov, num_iovs, info->offset + (uint64_t)d * layer_stride + (uint64_t)h * stride,
++                               row, row_size);
++         vrend_copy_backing_box(res, info->level, box->x,
++                                box->y + h * util_format_get_blockheight(format), box->z + d,
++                                row_size, 1, 1, row, true);
++      }
++   }
++   free(row);
++}
++
+ static int vrend_renderer_transfer_write_iov(struct vrend_context *ctx,
+                                              struct vrend_resource *res,
+                                              const struct iovec *iov, int num_iovs,
+@@ -9600,8 +9639,12 @@ static int vrend_renderer_transfer_write_iov(struct vrend_context *ctx,
+           * that can not be rendered. Since we can not assume that the whole texture
+           * is filled, we evaluate the offset for origin (0,0,0). Since it is also
+           * possible that a resource is reused and resized update the offset every time.
++          * What came from elsewhere has its offset in another resource, or in the
++          * command stream.
+           */
+-         if (info->level < VR_MAX_TEXTURE_2D_LEVELS) {
++         if (iov != res->iov) {
++            vrend_upload_to_backing(res, iov, num_iovs, info, stride, layer_stride);
++         } else if (info->level < VR_MAX_TEXTURE_2D_LEVELS) {
+             res->mipmap_offsets[info->level] = info->offset -
+                                                ((uint64_t)info->box->z * layer_stride +
+                                                 (uint64_t)(y / util_format_get_blockheight(res->base.format)) * stride +

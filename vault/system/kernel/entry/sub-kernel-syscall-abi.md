@@ -345,6 +345,14 @@ each; `SPAWN_ROOT_NONE` is bit 0), 8 bytes. Mirrors: libt `T_SPAWN_EXT_ROOT`,
 `TSpawnExtRoot`, sent by `Command::root` and `Command::no_root`. The go fork and pouch do not
 send it.
 
+`SPAWN_EXT_JOB` (bit 5, operator vote 101, [[dec-2026-11-13-spawn-job]]) announces a `struct
+sys_spawn_ext_job` after every lower tail whose bit is set: `pgid`, `job_flags`
+(`SPAWN_JOB_MINT_IF_GONE` bit 0, `SPAWN_JOB_FOREGROUND` bit 1), `tty_fd` and `job_reserved`
+(u32 each), 16 bytes. Mirrors: libt `T_SPAWN_EXT_JOB`, the two `T_SPAWN_JOB_*` flags +
+`struct t_sys_spawn_ext_job`, libthyla-rs the same constants + `TSpawnExtJob`, sent by
+`Command::job`. The go fork does not send it. `tools/check-flag-words.py` holds the flags'
+word, and `tools/check-spawn-args-mirrors.py` the bit, the size and the offsets.
+
 **Behaviour changes on existing numbers (B-4, 2026-12-22, votes 14, 15 and 17;
 [[dec-2026-12-22-b4-confinement]]).** No number and no record changed.
 
@@ -358,7 +366,8 @@ send it.
 - The spawn calls look the program up before the files they are to hand over, so with both wrong
   the answer is the program's. The calls that take files pass up `-T_E_NOMEM` (the child may not
   hold their memory) and `-T_E_OPNOTSUPP` (a `/srv` file).
-- `poll` on a hypha whose other end is closed answers `POLLIN` with `POLLHUP`.
+- `poll` on a hypha whose other end is closed answers `POLLIN` and `POLLOUT`, each if asked for,
+  with `POLLHUP`.
 
 **`T_CAP_TCB_DIAL` (U, 2026-09-23).** Bit 14 joins the `T_CAP_*` mirror set in
 both userspace copies -- `usr/lib/libthyla-rs/src/lib.rs` and

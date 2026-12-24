@@ -5170,6 +5170,24 @@ FONTPLEX /lib/font/IBMPlexSans-Regular.ttf"
     echo "==> populate pool: snapshot twins refreshed (pool.img/system.key .baked-snapshot)"
 }
 
+# rust_fork_holds <fork dir> <patch> <libc dir>: every hunk of the patch is in the
+# fork. A fork with half of it builds, and what is missing shows only when a program
+# runs (std's Command answered ENOSYS on such an image). The patch names one machine's
+# path for std's libc, so <libc dir> stands in for it. Prints what the fork lacks.
+rust_fork_holds() {
+    local out
+    if out="$(sed "s|^+libc = { path = .*|+libc = { path = \"$3\" }|" "$2" \
+              | patch -p1 -R --dry-run -f -d "$1" 2>&1)"; then
+        return 0
+    fi
+    echo "    $1 does not hold ${2#"$REPO_ROOT"/}:" >&2
+    awk '/^patching file/ { f = $0; next }
+         /hunks? (failed|FAILED)/ { print "      " f ": " $0; said = 1; next }
+         { rest = rest "      " $0 "\n" }
+         END { if (!said) printf "%s", rest }' <<< "$out" >&2
+    return 1
+}
+
 build_rust_progs() {
     # Track R (Rust std port), R-1 witness. Cross-build the first cargo-built
     # Rust `std` program (usr/ports/rust/r1-hello) for aarch64-unknown-thylacine
@@ -5183,7 +5201,8 @@ build_rust_progs() {
     # the thylacine patch + the ../libc-thylacine fork + pouch-clang). This is an
     # out-of-tree fork build only the track-R dev box carries; absent any piece
     # it SKIPS cleanly (announced) so a normal image build never requires the
-    # Rust std toolchain.
+    # Rust std toolchain. A fork that is there and holds only a part of this tree's
+    # patches stops the build.
     local rust_dir="$REPO_ROOT/usr/ports/rust"
     local crate_dir="$rust_dir/r1-hello"
     local target_json="$rust_dir/aarch64-unknown-thylacine.json"
@@ -5212,6 +5231,22 @@ build_rust_progs() {
     fi
     [[ -d "$libc_fork" ]] || { ledger "rust progs: SKIP ($libc_fork fork absent)"; return 0; }
     [[ -x "$pouch_clang" ]] || { ledger "rust progs: SKIP (tools/pouch-clang absent)"; return 0; }
+
+    # std takes its libc from the path in its own Cargo.toml, whatever this script
+    # was told, so both have to name one directory.
+    local std_libc
+    std_libc="$(sed -n 's|^libc = { path = "\(.*\)" }$|\1|p' "$rust_src_root/library/Cargo.toml")"
+    if [[ ! "$std_libc" -ef "$libc_fork" ]]; then
+        echo "    rust progs: std takes libc from '$std_libc' ($rust_src_root/library/Cargo.toml), not from $libc_fork" >&2
+        exit 1
+    fi
+    local held=1
+    rust_fork_holds "$rust_src_root" "$rust_dir/patches/rust-src-thylacine.patch" "$std_libc" || held=0
+    rust_fork_holds "$libc_fork" "$rust_dir/patches/libc-0.2.189-thylacine.patch" "$std_libc" || held=0
+    if [[ "$held" == "0" ]]; then
+        echo "    rust progs: bring the forks up to the patches first (usr/ports/rust/patches/README.md)" >&2
+        exit 1
+    fi
 
     # The link pulls libc.a + the static-PIE CRT from the pouch sysroot; ensure
     # it (build_pouch_progs already did when we run in the chain, but
@@ -5247,8 +5282,13 @@ build_rust_progs() {
     # newly-patched file (e.g. sys/fd/unix.rs) can never be silently missed the
     # way a hand-kept `$std_build $errno_arm` list would be -- a guard pinned to
     # a derived value cannot go stale.
+    # Dates alone do not tell another pair of forks (RUSTUP_HOME, LIBC_THYLACINE)
+    # with older files, so the staged program keeps beside it what it was made of.
+    local forks_id
+    forks_id="$( { grep -rl 'thylacine' "$rust_src_root/library" "$libc_fork/src" "$libc_fork/build.rs" \
+                   | LC_ALL=C sort | tr '\n' '\0' | xargs -0 shasum -a 256; } | shasum -a 256 | cut -d' ' -f1)"
     local fresh=1  # 1 = must rebuild
-    if [[ -f "$staged" ]]; then
+    if [[ -f "$staged" && "$(cat "$staged.forks" 2>/dev/null || true)" == "$forks_id" ]]; then
         fresh=0
         local input
         for input in "$crate_dir" "$libc_fork/src" "$target_json"; do
@@ -5342,6 +5382,7 @@ build_rust_progs() {
     case "$elf_phdrs" in
         *DYNAMIC*) echo "    r1hello: has PT_DYNAMIC -- kernel/elf.c would reject it" >&2; exit 1 ;;
     esac
+    printf '%s\n' "$forks_id" > "$staged.forks"
     ledger "rust progs: r1hello BUILT ($(wc -c < "$staged" | tr -d ' ') bytes, ET_EXEC static, staged /r1hello)"
 }
 

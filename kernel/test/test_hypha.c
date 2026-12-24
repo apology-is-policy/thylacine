@@ -231,11 +231,12 @@ void test_hypha_poll_states(void) {
     TEST_EXPECT_EQ((int)hy_poll(0), POLLOUT, "frees room");
     TEST_EXPECT_EQ((int)devhypha.poll(g_end[1], POLLOUT, NULL), POLLOUT, "only what was asked for");
     hy_close(0);
-    TEST_EXPECT_EQ((int)hy_poll(1), POLLIN | POLLHUP, "closed with a message left: readable and hung up");
+    TEST_EXPECT_EQ((int)hy_poll(1), POLLIN | POLLOUT | POLLHUP, "closed with a message left: hung up, and both calls answer");
     TEST_EXPECT_EQ(hy_recv(1, g_in, sizeof(g_in)), 45L, "the rest of the first");
     TEST_EXPECT_EQ(hy_recv(1, g_in, sizeof(g_in)), 10L, "the second");
-    TEST_EXPECT_EQ((int)hy_poll(1), POLLIN | POLLHUP, "and with none: a read answers the end");
-    TEST_EXPECT_EQ((int)devhypha.poll(g_end[1], POLLOUT, NULL), POLLHUP, "the hang-up is told to who did not ask");
+    TEST_EXPECT_EQ((int)devhypha.poll(g_end[1], POLLIN, NULL), POLLIN | POLLHUP, "and with none: a read answers the end");
+    TEST_EXPECT_EQ((int)devhypha.poll(g_end[1], POLLOUT, NULL), POLLOUT | POLLHUP, "a send answers too, that nobody reads it");
+    TEST_EXPECT_EQ((int)devhypha.poll(g_end[1], 0, NULL), POLLHUP, "the hang-up is told to who did not ask");
     hy_close(1);
 }
 
@@ -339,7 +340,7 @@ void test_hypha_last_descriptor_ends_it(void) {
     TEST_EXPECT_EQ((int)hy_poll(0), POLLNVAL, "a poll: no such descriptor");
     TEST_EXPECT_EQ(hy_first(0), (u64)0, "and it has no first message");
     TEST_EXPECT_EQ(hy_send(1, g_out, 3), (long)-T_E_PIPE, "the other end finds nobody");
-    TEST_EXPECT_EQ((int)hy_poll(1), POLLIN | POLLHUP, "and is told, with the message still there");
+    TEST_EXPECT_EQ((int)hy_poll(1), POLLIN | POLLOUT | POLLHUP, "and is told, with the message still there");
     TEST_EXPECT_EQ(hy_recv(1, g_in, 64), 9L, "which it reads");
     TEST_EXPECT_EQ(hy_recv(1, g_in, 64), 0L, "then 0");
     TEST_EXPECT_EQ(devhypha.fd_close(g_end[0], false), 0, "a second close does nothing");
@@ -769,11 +770,12 @@ void test_sys_hypha_refusals_publish_nothing(void) {
     (void)hypha_fail_alloc_for_test(0);
     bool res = handle_is_reserved(p, 0) || handle_is_reserved(p, 1);
 
+    handle_table_limit_for_test(p, HANDLE_TEST_LIMIT);
     while (handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL) >= 0) { }
-    (void)handle_close(p, PROC_HANDLE_MAX - 1);
+    (void)handle_close(p, HANDLE_TEST_LIMIT - 1);
     u64  i1   = handle_table_installs(p);
     s64  one  = sys_hypha_for_proc(p, 0, 0, e);
-    bool top  = handle_is_reserved(p, PROC_HANDLE_MAX - 1);
+    bool top  = handle_is_reserved(p, HANDLE_TEST_LIMIT - 1);
     u64  i2   = handle_table_installs(p);
     u64  made1 = hypha_total_allocated();
     (void)handle_close(p, 7);
@@ -786,11 +788,11 @@ void test_sys_hypha_refusals_publish_nothing(void) {
     TEST_EXPECT_EQ(size, (s64)-T_E_INVAL, "a queue out of range: EINVAL");
     TEST_EXPECT_EQ(mem, (s64)-T_E_NOMEM, "no memory: ENOMEM");
     TEST_ASSERT(!res, "no number stays reserved");
-    TEST_ASSERT(i1 - i0 == PROC_HANDLE_MAX, "and none was installed before the table was filled");
+    TEST_ASSERT(i1 - i0 == HANDLE_TEST_LIMIT, "and none was installed before the table was filled");
     TEST_EXPECT_EQ(one, (s64)-T_E_MFILE, "one free number is not enough: EMFILE");
     TEST_ASSERT(!top && i2 == i1, "and it is still free");
     TEST_EXPECT_EQ(made1, made, "no refusal made a hypha");
-    TEST_ASSERT(two == 0 && e[0] == 7 && e[1] == PROC_HANDLE_MAX - 1, "two are");
+    TEST_ASSERT(two == 0 && e[0] == 7 && e[1] == HANDLE_TEST_LIMIT - 1, "two are");
 }
 
 // What a Proc pays for the files its table names (I-32): each once, however many
@@ -952,6 +954,7 @@ void test_sys_hypha_held_by_every_install(void) {
     hidx_t lim  = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ, in[1]);
     bool   limc = held_is(p, 2);
     p->page_budget = 4;
+    handle_table_limit_for_test(p, HANDLE_TEST_LIMIT);
     while (handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL) >= 0) { }
     hidx_t full  = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ, in[1]);
     bool   fullc = held_is(p, 2);

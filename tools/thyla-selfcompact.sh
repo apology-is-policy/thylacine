@@ -155,17 +155,26 @@ done
 # of the repository would let a peer's commits mask this session's stall, the
 # one case the governor exists for. A declared tree is held to the launch
 # tree's rules: the same repository, a readable HEAD, no uncommitted tracked
-# change.
+# change. A line "scratch <path>" declares a worktree of ANOTHER repository, for
+# a session that builds and tests a step in one of its own and lands it here
+# days later (the operator's word, 2026-12-22): only the first of the three
+# rules is lifted, and only by that word, so a mistyped path is still refused.
 TREES="$STATE_DIR/$ENC.trees"
 COMMON=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || deny "cannot read the repository's common dir"
 SET="${TOPLEVEL##*/}@${HEAD:0:12}"
 KEYSRC="$TOPLEVEL $HEAD"
 if [ -f "$TREES" ]; then
     while IFS= read -r t || [ -n "$t" ]; do
-        case $t in ''|'#'*) continue ;; /*) ;; *) deny "$TREES: '$t' is not an absolute path" ;; esac
+        scratch=0
+        case $t in ''|'#'*) continue ;; 'scratch '*) scratch=1; t=${t#scratch } ;; esac
+        case $t in /*) ;; *) deny "$TREES: '$t' is not an absolute path" ;; esac
         [ "$t" = "$TOPLEVEL" ] && continue
         tc=$(git -C "$t" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || deny "$TREES: '$t' is not a git worktree"
-        [ "$tc" = "$COMMON" ] || deny "$TREES: '$t' is a worktree of another repository ($tc)"
+        if [ "$scratch" = 1 ]; then
+            [ "$tc" != "$COMMON" ] || deny "$TREES: '$t' is a worktree of this repository -- declare it without 'scratch'"
+        else
+            [ "$tc" = "$COMMON" ] || deny "$TREES: '$t' is a worktree of another repository ($tc) -- declare it 'scratch <path>' if this session works there"
+        fi
         th=$(git -C "$t" rev-parse HEAD 2>/dev/null) || deny "$TREES: cannot read the HEAD of '$t'"
         td=$(git -C "$t" status --porcelain --untracked-files=no | wc -l | tr -d ' ')
         [ "$td" = 0 ] || deny "$td uncommitted tracked change(s) in the declared tree $t -- commit first"

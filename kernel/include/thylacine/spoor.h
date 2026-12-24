@@ -282,6 +282,12 @@ struct Spoor {
                                // spoor_clone (a clone is a walk position, not a
                                // union open). Freed (clunk each member + kfree)
                                // at spoor_free_internal.
+
+    struct Spoor *lender;      // NON-NULL iff this Spoor is lent (spoor_lend): it has no
+                               // Dev state of its own, `aux` is its lender's, and it holds
+                               // a reference of the lender until it is freed. Its Dev's
+                               // close never runs for it. Set before anybody else can see
+                               // it, never changed; spoor_clone does not inherit it.
 };
 
 _Static_assert(__builtin_offsetof(struct Spoor, magic) == 0,
@@ -373,6 +379,15 @@ void spoor_unref(struct Spoor *c);
 // inside dev->walk before populating the new Spoor's aux; spoor_clone
 // itself does NOT touch aux semantics.
 struct Spoor *spoor_clone(struct Spoor *c);
+
+// Lend: a Spoor that stands where `c` stands, under a name of its own, on `c`'s Dev state
+// (a 9P fid) instead of one that a walk would bind. The resolver walks from it and asks
+// for its metadata, as it does with the Spoor a caller starts from. It is not for opening,
+// creating in or removing through, and it never leaves the resolver: spoor_fd_ref and
+// spoor_keep extinct on it, and a Dev hook that holds on to the Spoor it is given
+// (dev->open_cached) holds the lender instead. A Spoor lent from a lent one has the same
+// lender. NULL on c == NULL or OOM.
+struct Spoor *spoor_lend(struct Spoor *c);
 
 // Mint a fresh per-instance device number (Plan 9 Chan.dev) for a
 // multi-instance Dev's attach. Monotonic from 1; 0 is the static

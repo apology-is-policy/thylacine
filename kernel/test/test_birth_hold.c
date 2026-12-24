@@ -9,6 +9,14 @@
 //                                      child, and the held child's own child,
 //                                      are born NONE
 //   birth_hold.released_predicate      spawn_birth_released's truth table
+//   birth_hold.susp_follows_the_spawner
+//                                      ^Z stops an UNBORN child of the spawner's
+//                                      group with its spawner or not at all; a
+//                                      parked one, and one in a group of its
+//                                      own, are judged for themselves
+//   birth_hold.lone_resume_ends_the_wait
+//                                      a spawner resumed without the child it was
+//                                      stopped with is woken, and its wait over
 //   birth_hold.parked_wakes_birth_wait the PARKED mark wakes the spawner's
 //                                      birth wait; a lost wake fails, bounded
 //   birth_hold.orphan_rule             a held child dies "launcher exited" with
@@ -53,7 +61,9 @@
 #include <thylacine/devramfs.h>
 #include <thylacine/exec.h>
 #include <thylacine/notes.h>
+#include <thylacine/poll.h>
 #include <thylacine/proc.h>
+#include <thylacine/rendez.h>
 #include <thylacine/sched.h>
 #include <thylacine/syscall.h>
 #include <thylacine/thread.h>
@@ -199,8 +209,10 @@ void test_birth_hold_released_predicate(void) {
     TEST_ASSERT(spawn_birth_released(parent, NULL),
         "a child gone from the list releases the spawner (never hang it)");
 
-    struct Proc *c = proc_alloc();
-    TEST_ASSERT(c != NULL, "alloc a synthetic child");
+    struct Proc *spawner = proc_alloc();
+    struct Proc *c = spawner ? proc_alloc() : NULL;
+    if (spawner && !c) { spawner->state = PROC_STATE_ZOMBIE; proc_free(spawner); }
+    TEST_ASSERT(c != NULL, "alloc a synthetic spawner and child");
     c->state = PROC_STATE_ALIVE;
     __atomic_store_n(&c->debug_birth_hold, BIRTH_HOLD_UNBORN, __ATOMIC_RELEASE);
     bool unborn = spawn_birth_released(parent, c);
@@ -209,15 +221,151 @@ void test_birth_hold_released_predicate(void) {
     __atomic_store_n(&c->debug_birth_hold, BIRTH_HOLD_NONE, __ATOMIC_RELEASE);
     bool released = spawn_birth_released(parent, c);
     __atomic_store_n(&c->debug_birth_hold, BIRTH_HOLD_UNBORN, __ATOMIC_RELEASE);
+    __atomic_store_n(&c->job_stop_req, 1u, __ATOMIC_RELEASE);
+    bool stopped = spawn_birth_released(parent, c);
+    __atomic_store_n(&spawner->job_stop_req, 1u, __ATOMIC_RELEASE);
+    bool stopped_with_us = spawn_birth_released(spawner, c);
+    __atomic_store_n(&spawner->job_stop_req, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&c->job_stop_req, 0u, __ATOMIC_RELEASE);
+    bool resumed = spawn_birth_released(parent, c);
     c->state = PROC_STATE_ZOMBIE;
     bool dead = spawn_birth_released(parent, c);
     __atomic_store_n(&c->debug_birth_hold, BIRTH_HOLD_NONE, __ATOMIC_RELEASE);
     proc_free(c);
+    spawner->state = PROC_STATE_ZOMBIE;
+    proc_free(spawner);
 
     TEST_ASSERT(!unborn, "an ALIVE, UNBORN child holds the spawner");
     TEST_ASSERT(parked, "a child at its birth park releases the spawner");
     TEST_ASSERT(released, "a child whose hold was released releases the spawner");
+    TEST_ASSERT(stopped, "a child a job stop caught before its birth park releases the spawner");
+    TEST_ASSERT(!stopped_with_us, "one stopped with its spawner holds it: they are continued together");
+    TEST_ASSERT(!resumed, "control: the same child, running, holds it");
     TEST_ASSERT(dead, "a child no longer ALIVE releases the spawner, hold or not");
+}
+
+// =============================================================================
+// birth_hold.susp_follows_the_spawner, birth_hold.lone_resume_ends_the_wait
+// =============================================================================
+
+// A session that no Proc of the table shares: `shell` leads another group in it,
+// so a stop of the spawner's group is not discarded as an orphan's.
+#define BH_SUSP_SID 0x5F0Bu
+
+struct bh_family { struct Proc *shell, *spawner, *child; };
+
+// Each has a thread that masks nothing: one without would read as holding ^Z back.
+static struct Thread g_bh_family_th[2];
+
+static bool bh_family_make(struct bh_family *f) {
+    f->shell   = proc_alloc();
+    f->spawner = proc_alloc();
+    f->child   = proc_alloc();
+    if (!f->shell || !f->spawner || !f->child) return false;
+    for (int i = 0; i < 2; i++) {
+        g_bh_family_th[i].magic             = THREAD_MAGIC;
+        g_bh_family_th[i].note_mask         = 0;
+        g_bh_family_th[i].next_in_proc      = NULL;
+        g_bh_family_th[i].rendez_blocked_on = NULL;
+    }
+    f->shell->sid = f->spawner->sid = f->child->sid = BH_SUSP_SID;
+    f->child->pgid      = f->spawner->pgid;
+    f->spawner->threads = &g_bh_family_th[0];
+    f->child->threads   = &g_bh_family_th[1];
+    __atomic_store_n(&f->child->debug_birth_hold, BIRTH_HOLD_UNBORN, __ATOMIC_RELEASE);
+    proc_test_link(f->shell);
+    proc_test_link_child(f->shell, f->spawner);
+    proc_test_link_child(f->spawner, f->child);
+    return true;
+}
+
+static void bh_family_drop(struct bh_family *f, bool linked) {
+    struct Proc *each[3] = { f->child, f->spawner, f->shell };
+    for (int i = 0; i < 3; i++) {
+        if (!each[i]) continue;
+        if (linked) proc_test_unlink(each[i]);
+        each[i]->threads = NULL;
+        __atomic_store_n(&each[i]->debug_birth_hold, BIRTH_HOLD_NONE, __ATOMIC_RELEASE);
+        each[i]->state = PROC_STATE_ZOMBIE;
+        proc_free(each[i]);
+    }
+}
+
+struct bh_susp { int reached, spawner, child, notes; };
+
+// One ^Z at `pgid` and what it left on the two; then everything is continued.
+static struct bh_susp bh_susp_fan(const struct bh_family *f, u32 pgid) {
+    struct bh_susp r;
+    u32 queued = f->child->notes->count;
+    r.reached = proc_job_stop_pgrp(pgid);
+    r.notes   = (int)(f->child->notes->count - queued);
+    r.spawner = (int)__atomic_load_n(&f->spawner->job_stop_req, __ATOMIC_ACQUIRE);
+    r.child   = (int)__atomic_load_n(&f->child->job_stop_req, __ATOMIC_ACQUIRE);
+    (void)proc_job_cont_pgrp(pgid);
+    return r;
+}
+
+void test_birth_hold_susp_follows_the_spawner(void) {
+    struct bh_family f;
+    bool made = bh_family_make(&f);
+    struct bh_susp both = { -9, -9, -9, -9 }, caught = both, parked = both, own = both;
+    if (made) {
+        both = bh_susp_fan(&f, f.spawner->pgid);
+        // From here the spawner catches the key: its thread, inside the spawn,
+        // waits for the child, and its shell sees no stopped job.
+        f.spawner->handler_va = 0x1000u;
+        caught = bh_susp_fan(&f, f.spawner->pgid);
+        __atomic_store_n(&f.child->debug_birth_hold, BIRTH_HOLD_PARKED, __ATOMIC_RELEASE);
+        parked = bh_susp_fan(&f, f.spawner->pgid);
+        __atomic_store_n(&f.child->debug_birth_hold, BIRTH_HOLD_UNBORN, __ATOMIC_RELEASE);
+        f.child->pgid = (u32)f.child->pid;
+        own = bh_susp_fan(&f, f.child->pgid);
+        f.spawner->handler_va = 0;
+    }
+    bh_family_drop(&f, made);
+
+    TEST_ASSERT(made, "alloc the shell, the spawner and the child");
+    TEST_ASSERT(both.reached == 2 && both.spawner == 1 && both.child == 1,
+        "control: a spawner that ^Z stops is stopped together with its child");
+    TEST_EXPECT_EQ(caught.spawner, 0, "premise: this spawner catches ^Z");
+    TEST_EXPECT_EQ(caught.child, 0,
+        "its unborn child is not stopped either: nobody would continue it");
+    TEST_EXPECT_EQ(caught.reached, 1, "the fan reached the spawner alone");
+    TEST_EXPECT_EQ(caught.notes, 0, "and no note was left on the child");
+    TEST_EXPECT_EQ(parked.child, 1,
+        "a child at its birth park is judged for itself: the spawn has returned");
+    TEST_ASSERT(own.reached == 1 && own.child == 1,
+        "so is one in a group of its own: its spawner hears of the stop");
+}
+
+// ^Z stops both; then somebody resumes the spawner alone (/proc/<pid>/ctl).
+void test_birth_hold_lone_resume_ends_the_wait(void) {
+    struct bh_family f;
+    bool made = bh_family_make(&f);
+    bool before = true, woke = false, after = false;
+    int reached = -9;
+    if (made) {
+        reached = proc_job_stop_pgrp(f.spawner->pgid);
+        before  = spawn_birth_released(f.spawner, f.child);
+        struct Rendez r;
+        struct poll_waiter pw;
+        rendez_init(&r);
+        poll_waiter_init(&pw, &r);
+        poll_waiter_list_register(&f.spawner->child_waiters, &pw);
+        irq_state_t s = proc_table_lock_acquire();
+        proc_job_cont_proc(f.spawner);
+        after = spawn_birth_released(f.spawner, f.child);
+        proc_table_lock_release(s);
+        woke = pw.ready;
+        poll_waiter_list_unregister(&pw);
+        (void)proc_job_cont_pgrp(f.spawner->pgid);
+    }
+    bh_family_drop(&f, made);
+
+    TEST_ASSERT(made, "alloc the shell, the spawner and the child");
+    TEST_ASSERT(reached == 2 && !before, "control: stopped together, the wait goes on");
+    TEST_ASSERT(after, "a spawner that runs while its child is stopped has waited long enough");
+    TEST_ASSERT(woke, "and it is woken to see that");
 }
 
 // =============================================================================

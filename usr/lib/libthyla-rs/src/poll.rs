@@ -12,7 +12,7 @@
 // model — every blocking op routes through one poll()).
 //
 // CAPACITY:
-//   The kernel bounds nfds at PROC_HANDLE_MAX = 1024. add() does not
+//   The kernel bounds nfds at POLL_MAX_NFDS = 1024. add() does not
 //   enforce that at runtime; the kernel rejects more with -1, which
 //   becomes Error::InvalidArgument on poll(). A v1.x extension could
 //   enforce capacity at add() if needed.
@@ -195,7 +195,7 @@ impl PollTimeout {
 /// Re-arms each fd's `events` request before every kernel call so
 /// callers don't see leaked `revents` between iterations.
 ///
-/// Bound: the kernel allows up to PROC_HANDLE_MAX (= 64) fds per
+/// Bound: the kernel allows up to POLL_MAX_NFDS (= 64) fds per
 /// poll. PollSet doesn't enforce that at add() time; the kernel
 /// rejects with -1 on poll(), surfacing as Error::InvalidArgument.
 pub struct PollSet {

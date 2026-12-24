@@ -884,11 +884,29 @@ void test_pipe_tx_with_no_reader_is_a_gone_peer(void) {
     int init = p9_spoor_transport_init(&st, wr1, rd2, false);
     static const u8 frame[P9_HDR_LEN] = { P9_HDR_LEN, 0, 0, 0, 0, 0, 0 };
     int live = -1, gone = 0;
+    bool asked[2] = { true, false }, unanswered = false;
+    struct Spoor *rd3 = NULL, *wr3 = NULL, *rd4 = NULL, *wr4 = NULL;
+    struct p9_spoor_transport half;
+    if (pipe_create(&rd3, &wr3) == 0 && pipe_create(&rd4, &wr4) == 0 &&
+        p9_spoor_transport_init(&half, wr3, rd4, false) == 0) {
+        struct p9_transport_ops ops = p9_spoor_transport_ops(&half);
+        bool before = ops.gone(ops.ctx);
+        spoor_clunk(wr4);
+        wr4 = NULL;
+        unanswered = !before && ops.gone(ops.ctx);
+        p9_spoor_transport_destroy(&half);
+    }
+    if (rd3) spoor_clunk(rd3);
+    if (wr3) spoor_clunk(wr3);
+    if (rd4) spoor_clunk(rd4);
+    if (wr4) spoor_clunk(wr4);
     if (init == 0) {
         struct p9_transport_ops ops = p9_spoor_transport_ops(&st);
         live = ops.send(ops.ctx, frame, sizeof(frame));
+        asked[0] = ops.gone(ops.ctx);
         spoor_clunk(rd1);
         rd1  = NULL;
+        asked[1] = ops.gone(ops.ctx);
         gone = ops.send(ops.ctx, frame, sizeof(frame));
         p9_spoor_transport_destroy(&st);
     }
@@ -900,6 +918,8 @@ void test_pipe_tx_with_no_reader_is_a_gone_peer(void) {
     TEST_EXPECT_EQ(init, 0, "adapter init: tx=wr1, rx=rd2, owns=false");
     TEST_EXPECT_EQ((u64)(s64)live, (u64)sizeof(frame), "control: with a reader the frame goes in");
     TEST_EXPECT_EQ((u64)(s64)gone, (u64)(s64)P9_TRANSPORT_HUNGUP, "with none the peer is gone");
+    TEST_ASSERT(!asked[0] && asked[1], "and the transport says so to one that only asks");
+    TEST_ASSERT(unanswered, "one that reads and will not answer is gone too");
 }
 
 void test_pipe_client_death_hangs_up_the_tx_pipe(void) {

@@ -50,7 +50,8 @@ static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::Th
 
 use core::arch::asm;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use libthyla_rs::{env, t_putstr};
+use libthyla_rs::fs::File;
+use libthyla_rs::{env, t_execve, t_handle_dup_to, t_putstr};
 
 // ---------------------------------------------------------------------------
 // Raw Linux aarch64 syscalls. Six argument registers, x8 = number.
@@ -3003,6 +3004,40 @@ unsafe fn run_linux() -> ! {
     );
     leg!(rep, rdset[0] == 0, b"L143\n");
 
+    // L375-L376: a hang-up says nothing about writing. A pipe's read end, its writer gone, in
+    // the write set alone: Linux waits, and 0 is the timeout's answer. One that came at once
+    // would have a program with no timeout ask again for ever.
+    {
+        let mut hung: [i32; 2] = [-1, -1];
+        leg!(
+            rep,
+            svc3(NR_PIPE2, hung.as_mut_ptr() as u64, 0, 0) == 0
+                && svc3(NR_CLOSE, hung[1] as u64, 0, 0) == 0,
+            b"L375\n"
+        );
+        wrset = [0; 16];
+        wrset[(hung[0] as usize) / 64] = 1u64 << ((hung[0] as usize) % 64);
+        let ts_60: [i64; 2] = [0, 60_000_000];
+        let t0 = mono_ns();
+        let n = svc6(
+            NR_PSELECT6,
+            (hung[0] + 1) as u64,
+            0,
+            wrset.as_mut_ptr() as u64,
+            0,
+            ts_60.as_ptr() as u64,
+            0,
+        );
+        leg!(
+            rep,
+            n == 0
+                && wrset.iter().all(|w| *w == 0)
+                && mono_ns().wrapping_sub(t0) >= 30_000_000,
+            b"L376\n"
+        );
+        let _ = svc3(NR_CLOSE, hung[0] as u64, 0, 0);
+    }
+
     // --- V-5d F1: a NEGATIVE fd is INERT ------------------------------------
     // poll(2): "If fd is negative, then the corresponding events field is
     // ignored and the revents field returns zero." It contributes nothing to
@@ -4309,11 +4344,12 @@ unsafe fn run_linux() -> ! {
         b"L191\n"
     );
 
-    // And the leak assertion the previous leg sets up. 200 failures burn 400
-    // descriptors if the cleanup does not run -- past PROC_HANDLE_MAX (256) --
-    // so a leaking shell cannot get through this and still make one more pipe.
+    // And the leak assertion the previous leg sets up. 600 failures burn 1200
+    // descriptors if the cleanup does not run -- past the 1024 a Linux program
+    // may hold -- so a leaking shell cannot get through this and still make one
+    // more pipe.
     let mut i = 0;
-    while i < 200 {
+    while i < 600 {
         let _ = svc3(NR_PIPE2, UNMAPPED_USER_VA, 0, 0);
         i += 1;
     }
@@ -6804,6 +6840,89 @@ unsafe fn run_linux_loc() -> ! {
     linux_exit(0)
 }
 
+/// A number past the 1024 a Linux program may hold, in a block of its own.
+const WIDE: u64 = 1500;
+
+/// `wide`, spawned native: hold a file at WIDE and nowhere else, then become the Linux
+/// program below. The handle table crosses an execve, so that program holds a number it
+/// could not have taken itself.
+fn run_wide() -> i64 {
+    let dup = {
+        let Ok(f) = File::open("/bin/viv-pheno-probe") else {
+            t_putstr("viv-pheno-probe: wide: cannot open its own file\n");
+            return 1;
+        };
+        unsafe { t_handle_dup_to(f.as_raw_fd() as i64, WIDE as i64, 0) }
+    };
+    if dup != WIDE as i64 {
+        t_putstr("viv-pheno-probe: wide: a native program cannot hold the number\n");
+        return 1;
+    }
+    let _ = unsafe { t_execve(b"/viv/probe-bin/viv-pheno-probe", b"viv-pheno-probe\0linux-wide\0", 2) };
+    t_putstr("viv-pheno-probe: wide: execve returned\n");
+    1
+}
+
+/// `linux-wide`: what is held stays good, no new number passes the limit, and pselect6
+/// reads and writes sets as long as the table, not as long as an fd_set.
+unsafe fn run_linux_wide() -> ! {
+    const NEG_EMFILE: i64 = -24;
+    const LAST: u64 = 1023;
+    const WORD: usize = (WIDE / 64) as usize;
+    const BIT: u64 = 1 << (WIDE % 64);
+    const GUARD: u64 = 0x5a5a_5a5a_5a5a_5a5a;
+    let rep = svc4(NR_OPENAT, AT_FDCWD, SCRATCH_PATH.as_ptr() as u64, O_WRONLY, 0);
+    if rep < 0 {
+        linux_exit(1);
+    }
+    leg!(rep, svc3(NR_GETPID, 0, 0, 0) > 0, b"W01\n");
+    leg!(rep, svc3(NR_FCNTL, WIDE, F_GETFD, 0) == 0, b"W02\n");
+    leg!(
+        rep,
+        svc3(NR_FCNTL, WIDE, F_DUPFD, LAST) == LAST as i64
+            && svc3(NR_FCNTL, WIDE, F_DUPFD, LAST) == NEG_EMFILE
+            && svc3(NR_FCNTL, WIDE, F_DUPFD, LAST + 1) == NEG_EINVAL
+            && svc3(NR_DUP3, WIDE, LAST + 1, 0) == NEG_EBADF,
+        b"W03\n"
+    );
+
+    // An open file is ready both ways, so each call counts two bits. The table has blocks up
+    // to number 1535, so an absurd nfds covers the same 24 words, and the guard word after
+    // them is neither read (a set bit there would be EBADF) nor cleared.
+    let ts0: [i64; 2] = [0, 0];
+    for nfds in [WIDE + 1, 100_000] {
+        let mut rd = [0u64; WORD + 2];
+        let mut wr = [0u64; WORD + 2];
+        rd[WORD] = BIT;
+        wr[WORD] = BIT;
+        rd[WORD + 1] = GUARD;
+        wr[WORD + 1] = GUARD;
+        let n = svc6(NR_PSELECT6, nfds, rd.as_mut_ptr() as u64, wr.as_mut_ptr() as u64, 0,
+                     ts0.as_ptr() as u64, 0);
+        leg!(rep, n == 2, b"W04\n");
+        leg!(rep, rd[WORD] == BIT && wr[WORD] == BIT, b"W05\n");
+        leg!(rep, rd[WORD + 1] == GUARD && wr[WORD + 1] == GUARD, b"W06\n");
+        leg!(rep, rd[..WORD].iter().chain(&wr[..WORD]).all(|w| *w == 0), b"W07\n");
+    }
+    // A number whose block was never made is a closed one, and the set stays as it was.
+    let mut rd = [0u64; WORD + 2];
+    rd[WORD - 2] = 1;
+    leg!(
+        rep,
+        svc6(NR_PSELECT6, WIDE + 1, rd.as_mut_ptr() as u64, 0, 0, ts0.as_ptr() as u64, 0) == NEG_EBADF
+            && rd[WORD - 2] == 1,
+        b"W08\n"
+    );
+    leg!(rep, svc3(NR_CLOSE, WIDE, 0, 0) == 0 && svc3(NR_FCNTL, WIDE, F_GETFD, 0) == NEG_EBADF, b"W09\n");
+
+    let m = b"WIDE\n";
+    let _ = svc3(NR_LSEEK, rep as u64, 0, SEEK_SET);
+    if svc3(NR_WRITE, rep as u64, m.as_ptr() as u64, m.len() as u64) != m.len() as i64 {
+        linux_exit(1);
+    }
+    linux_exit(0)
+}
+
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
     let mode: &[u8] = env::args().nth(1).unwrap_or(&[]);
@@ -6812,6 +6931,12 @@ pub extern "C" fn rs_main() -> i64 {
     }
     if mode == b"linux-loc".as_slice() {
         unsafe { run_linux_loc() }
+    }
+    if mode == b"wide".as_slice() {
+        return run_wide();
+    }
+    if mode == b"linux-wide".as_slice() {
+        unsafe { run_linux_wide() }
     }
     if mode == b"cloexec-child".as_slice() {
         unsafe { run_cloexec_child() }

@@ -1151,15 +1151,16 @@ void test_sys_pipe_fstat_reports_fifo(void) {
 void test_sys_pipe_full_table_publishes_nothing(void) {
     struct Proc *p = proc_alloc();
     TEST_ASSERT(p != NULL, "proc_alloc");
+    handle_table_limit_for_test(p, HANDLE_TEST_LIMIT);
 
     while (handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL) >= 0) {}
-    int top_closed = handle_close(p, PROC_HANDLE_MAX - 1);
+    int top_closed = handle_close(p, HANDLE_TEST_LIMIT - 1);
 
     u64    i0 = handle_table_installs(p);
     hidx_t rd = -1, wr = -1;
     int    one     = sys_pipe_for_proc(p, &rd, &wr);
     u64    i_one   = handle_table_installs(p) - i0;
-    bool   top_res = handle_is_reserved(p, PROC_HANDLE_MAX - 1);
+    bool   top_res = handle_is_reserved(p, HANDLE_TEST_LIMIT - 1);
     hidx_t top     = handle_reserve(p, 0);
     if (top >= 0) handle_unreserve(p, top);
 
@@ -1175,10 +1176,10 @@ void test_sys_pipe_full_table_publishes_nothing(void) {
     TEST_EXPECT_EQ(one, -T_E_MFILE, "one free number is not enough for a pipe: EMFILE");
     TEST_EXPECT_EQ(i_one, (u64)0, "the refused pipe installed nothing");
     TEST_ASSERT(!top_res, "and left no reservation behind");
-    TEST_EXPECT_EQ((int)top, PROC_HANDLE_MAX - 1, "the free number is still free");
+    TEST_EXPECT_EQ((int)top, HANDLE_TEST_LIMIT - 1, "the free number is still free");
     TEST_EXPECT_EQ(mid_closed, 0, "a second number was freed");
     TEST_EXPECT_EQ(two, 0, "two free numbers make a pipe");
     TEST_EXPECT_EQ((int)rd, 7, "the read end takes the lower number");
-    TEST_EXPECT_EQ((int)wr, PROC_HANDLE_MAX - 1, "the write end the higher");
+    TEST_EXPECT_EQ((int)wr, HANDLE_TEST_LIMIT - 1, "the write end the higher");
     TEST_EXPECT_EQ(i_two, (u64)2, "two installs, one per end");
 }

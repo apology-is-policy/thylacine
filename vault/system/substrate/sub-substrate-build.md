@@ -43,7 +43,7 @@ locks: []
 abis: []
 design: ["docs/TOOLING.md"]
 created: 2026-08-01
-updated: 2026-12-23
+updated: 2026-12-24
 ---
 ## The fid cap check (2026-12-15)
 
@@ -1269,6 +1269,18 @@ It fails too when it finds no listing call, so it cannot pass vacuously. A Proc 
 create through a parameter or a return value is past it; the one such site (`test_switch_cost.c`'s
 `sc_pair`) takes NULL for a kernel thread now and calls the wrapper itself.
 
+## The Rust forks are held to the tree's patches (2026-12-24)
+
+`build_rust_progs` builds `/r1hello` from two forks outside the tree: the installed
+rust-src of the pinned nightly, and `LIBC_THYLACINE` (`~/projects/libc-thylacine` unless
+set). `rust_fork_holds` asks with `patch -R --dry-run` whether each holds its whole patch
+from `usr/ports/rust/patches/`, and std's own `Cargo.toml` must name that libc. A fork that
+is absent skips the program, as before; one that holds a part stops the build and names the
+files. Before, one word in one file was the whole question, and an image was baked whose
+`std::process::Command` answered ENOSYS. `r1hello.forks`, beside the staged program, is a
+hash of what the two forks held, so another pair (`RUSTUP_HOME`, `LIBC_THYLACINE`) builds
+it anew whatever the files' dates say.
+
 ## The fid-table witness's driver (FT-2, 2026-11-30)
 
 `pouch_bins` and the Pouch install loop carry `pouch-hello-fdfull`, the driver of
@@ -1276,4 +1288,5 @@ create through a parameter or a return value is past it; the one such site (`tes
 open is refused and reports the errno, then closes 8 and opens once more;
 `<file> hold <n> <ranks>` opens n close-on-exec, runs `hold <n> <ranks - 1>` as its child, or
 the census at rank 1, and waits for it; `<file> share <n>` opens n through the cache and asks
-for one lock, which wants a second fid for each of them, so that one process meets its share.
+for one lock, which wants a second fid for each of them, so that one process meets its share,
+then opens the file for writing until it is refused.

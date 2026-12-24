@@ -12,7 +12,7 @@ hazards: [haz-driver-panic-dos]
 abis: []
 design: ["docs/NET-DESIGN.md", "docs/NET-THROUGHPUT.md", "docs/NET-CLOSE-DESIGN.md"]
 created: 2026-07-31
-updated: 2026-12-23
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -130,11 +130,17 @@ not know. Without a mark the offset is the reader's cursor and is ignored. A
 marked read of no bytes takes nothing and is told the standing error:
 `SO_ERROR`.
 
+**A write to `data`** (`data_put`; a `Tweftio` TX too) answers the count that was
+taken, and one that finds no room waits, or is `E_AGAIN` for a socket that does not
+wait. A TCP connection that sends no more is `E_PIPE`, and POLLOUT stands on it, so
+a writer that was told it may write is not told to wait for ever.
+
 **Readiness** (net-6b; the SAMPLE/ARM split,
 [[dec-2026-09-28-poll-sample-arm-split]]): a read of `data` with `P9_DATA_READY`,
 or of the older `ready` file, carries the requested
 poll mask in the low 16 bits of the Tread OFFSET (POLLIN|POLLOUT
-requestable; POLLERR|POLLHUP always reported) and returns the satisfied
+requestable; POLLERR|POLLHUP always reported; a TCP connection that sends no
+more, by its own FIN or for good, is POLLOUT, because a write answers at once) and returns the satisfied
 revents as a u32 LE, cut to the Tread's count and msize, WITHOUT consuming
 socket data. `ninep::ready_answer` decides, and ptyfs calls the same
 function, so the two servers cannot drift. Offset bit 16
@@ -164,7 +170,7 @@ idempotent — one ring per flow, the stored share_id re-returned; any
 failure → E_NOMEM and the flow stays byte-copy, never fatal).
 `Tweftio(off,len,dir)` re-bounds the window against netd's OWN mapping
 (defense in depth — a memory bound, NOT a per-op capability re-check),
-then TX reads the payload in place from the ring into `data_send`, and
+then TX reads the payload in place from the ring into `data_put`, and
 RX recvs in place into the ring (`weft_recv_into_ring`) with the
 WEFT_READY_RX readiness-seq bump on real delivery — deferring like a
 byte read when empty.

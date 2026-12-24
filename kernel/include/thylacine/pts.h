@@ -178,6 +178,10 @@ s64 pts_tty_acquire(struct Proc *p, struct SrvConn *cn, u64 qid);
 // unbound (cn, qid).
 s64 pts_tty_set_fg(struct Proc *p, struct SrvConn *cn, u64 qid, u32 pgid);
 
+// tcsetpgrp for a child that does not exist yet (SPAWN_EXT_JOB): may_set_fg answers what
+// set_fg would, but for the group, and changes nothing; seat_fg_locked does it.
+s64 pts_tty_may_set_fg(struct Proc *p, const struct SrvConn *cn, u64 qid);
+
 // tcgetpgrp: read the foreground pgid (0 = none seated). A MASTER-side fd
 // reads unconditionally (the terminal emulator owns the terminal); a
 // SLAVE-side fd requires the caller in the controlling session.
@@ -230,6 +234,10 @@ s64 pts_interaction_locked(struct Proc *p, u64 op, struct pts_interaction_call *
                            struct pts_wakes *w);
 void pts_interaction_invalidate_locked(struct Proc *p, bool retire_role, struct pts_wakes *w);
 void pts_interaction_wake(struct pts_wakes *w);
+// REQUIRES the process lifecycle lock, under which `pgid` has a live member in `sid`. A
+// terminal that has gone, or that `sid` no longer controls, is left alone.
+void pts_tty_seat_fg_locked(const struct SrvConn *cn, u64 qid, u32 sid, u32 pgid,
+                            struct pts_wakes *w);
 // Allocate only after reserving one of the two bounded watcher slots.
 struct Spoor *pts_interaction_watch(struct Proc *p, u64 binding_id, s64 *error);
 

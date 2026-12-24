@@ -240,12 +240,18 @@ _Static_assert(__builtin_offsetof(struct pollfd, revents) == 6,
 // The subset of bits a caller may request in `events`. POLLERR /
 // POLLHUP / POLLNVAL are output-only — the kernel sets them regardless
 // of `events`. POLLIN / POLLOUT are gated by request.
+//
+// A hang-up is about reading. An object on which a write would fail at once tells a
+// writer so with POLLOUT (a socket: the write answers) or POLLERR (a pipe), and never
+// with POLLHUP alone, because select puts POLLHUP in its read set only. What says POLLHUP
+// alone to a writer is an open file that no write can use, and it says so for good.
 #define POLL_REQUESTABLE     (POLLIN | POLLOUT)
 #define POLL_OUTPUT_ONLY     (POLLERR | POLLHUP | POLLNVAL)
 
-// Entries of ONE poll() call: as many as a Proc can have descriptors (poll.c
-// pins it to PROC_HANDLE_MAX), which is Linux's bound too, its RLIMIT_NOFILE.
-// It is on the array's length, so an entry named twice counts twice.
+// Entries of ONE poll() call: as many as a Linux Proc can have descriptors, which is
+// Linux's bound too, its RLIMIT_NOFILE. A native Proc may hold more and asks about
+// them in several calls (poll.c pins it between the two limits). It is on the array's
+// length, so an entry named twice counts twice.
 #define POLL_MAX_NFDS        1024
 
 // As many are polled out of the call's own frame: what it keeps for an entry is
@@ -528,7 +534,7 @@ struct poll_snap {
 //   > 0 — block for at most `timeout_ms` milliseconds.
 //
 // `nfds` MUST be 1..POLL_MAX_NFDS — the bound is on the ARRAY LENGTH, not on the
-// fd VALUES in it, which may be anything below PROC_HANDLE_MAX. specs/
+// fd VALUES in it, which may be any handle the Proc holds. specs/
 // poll.tla `Register` ↔ the first scan; `TSleepCommit` ↔ the flag-
 // check + tsleep; `Rearm` / `LoopCheck` / `Resample` ↔ each loop pass;
 // `MakeReady` ↔ a producer's `poll_waiter_list_wake`; `Point` ↔ the
