@@ -24,7 +24,7 @@ design:
   - "docs/VIVARIUM.md"
   - "docs/LINEAGE.md"
 created: 2026-08-03
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -282,7 +282,9 @@ already stamped, since the kernel cannot name the server behind a
 caller-supplied transport; the `/srv` attach stamps the conn's own ends
 ([[sub-kernel-ninep-attach]]). Loom's `MKDIR`, `MKNOD` and `SYMLINK`, the one
 other way to create through a session, ask the same at their own gate
-([[sub-kernel-loom]]).
+([[sub-kernel-loom]]). The same function charges an unexempt attacher
+for the session's memory and puts its cache on the user pool
+([[sub-kernel-ninep-attach]], "Whose memory a session is").
 
 After the `/srv` branch and the DMSRV reject, the create's rwx bits are
 rewritten ([[dec-2026-10-19-create-mode-bound-and-umask]], M8): `perm = (perm &
@@ -1027,6 +1029,10 @@ cape's two words:
   so the fd create and the path create refuse it with no new code.
   `sys_srv_post_perm_ok` admits it with either mode: the cape's byte-mode
   rule protects an authority, and a label grants none.
+
+The label grants nothing, and one thing in the kernel does read it: a session that
+carries it, or the cape, caches in the user pool even when the system attached it
+([[sub-kernel-larder]], "Whose memory").
 
 `spoor_create_install`'s devsrv branch hands the bit to
 `devsrv_post_listener` as `remote`. The pipe inner stamps
@@ -2637,8 +2643,11 @@ SYS_READ and SYS_WRITE stage a call past `SYS_RW_STACK` in a heap buffer charged
 (`sys_bounce_take`, `sys_bounce_give`). With none to be had they go on with 4 KiB of stack, a
 short op. One whose Dev keeps whole messages ([[sub-kernel-dev]]) answers `-T_E_NOMEM`, and any
 other goes on with the file that was asked rather than the number, which a peer thread may have
-pointed at a message file since. A write asks only when it is about to be shortened
-(`sys_pin_shortened`). A read past 4 KiB looks its file up before it stages, and stages at most
+pointed at a message file since. A call that may be shortened asks for a buffer that is there
+(`KP_NOWAIT`, [[sub-kernel-mm-phys]]): 128 KiB in pieces of 4 KiB is 32 calls, and each would
+ask the machine for its last try. A write does not know its file yet, so it asks that way
+first, and only a file of whole messages is asked for again with the last try
+(`sys_write_staged`). A read past 4 KiB looks its file up before it stages, and stages at most
 the Dev's largest message: the buffer is the caller's budget for as long as the read waits, and
 a reader that offers a long buffer to a channel would otherwise use the budget up asleep
 (`sys_hypha.a_read_holds_one_message`). SYS_PREAD and SYS_PWRITE do not ask: no seekable Dev keeps

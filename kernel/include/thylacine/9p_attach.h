@@ -96,6 +96,17 @@ struct p9_closer_entry;
 //   - For test paths that use a loopback transport (no Spoor-backed adapter),
 //     install_transport is never called and adapter/tx/rx stay NULL —
 //     unref's destroy path skips them.
+// What a session costs the kernel besides its cache: the client, its receive buffer and a
+// bulk session's send buffer, each a whole block. A user's attach pays for them out of the
+// pool, before it allocates them, and the last unref returns it. The system's pays nothing:
+// its sessions are the reserve's.
+struct MemoryAccount;
+struct Proc;
+struct p9_session_charge { u32 pages; struct MemoryAccount *sponsor; };
+bool p9_session_charge(const struct Proc *payer, size_t recv_cap, u32 msize,
+                       struct p9_session_charge *out);   // false, nothing charged: refused
+void p9_session_refund(struct p9_session_charge *c);     // once; a second is a no-op
+
 struct p9_attached {
     u32                          magic;
     int                          ref;          // F2: refcount; init 1; last-unref destroys
@@ -122,6 +133,7 @@ struct p9_attached {
     // conn's poster). PRINCIPAL_INVALID until stamped, and for an unknown end.
     u32                          ctl_owner;
     u32                          ctl_server;
+    struct p9_session_charge     charge;       // returned by the last unref
     // The closer (docs/FID-LIFECYCLE-DESIGN.md section 9): this session's
     // deferred Tclunks, oldest first, each entry holding one ref on this
     // struct. closer_queued = waiting on the closers' run-queue; closer_busy =
@@ -133,6 +145,9 @@ struct p9_attached {
     bool                         closer_queued;
     bool                         closer_busy;
 };
+
+// The session now returns `c` itself.
+void p9_attached_take_charge(struct p9_attached *a, struct p9_session_charge *c);
 
 // Create + handshake + return ownership. `transport_ops` is the byte-
 // pipe backend (loopback for tests; Spoor-backed when P5-spoor-transport

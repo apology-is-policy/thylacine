@@ -6,6 +6,7 @@
 // running on a peer CPU, so its model is no exclusion; only a real lock
 // argument excludes. Not a model of ARM weak memory or of guest timing.
 #include <pthread.h>
+#include <sched.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -45,31 +46,70 @@ static void buddy_free(struct zone *z,struct page *p,unsigned order) {
     else if(z->nfree<POOL)z->free[z->nfree++]=p;
     pthread_mutex_unlock(&z->lock);
 }
+// In a zone that runs short: a pause of random length where a peer has to get in between.
+static int g_short_zone;
+static _Thread_local uint32_t t_rand;
+static unsigned dice(unsigned n) {t_rand=t_rand*1664525u+1013904223u;return (t_rand>>16)%n;}
+static void jitter(void) {
+    if(!g_short_zone)return;
+    unsigned d=dice(8);
+    if(d==0)sched_yield();
+    else for(volatile unsigned i=dice(200u<<(d&3));i>0;i--){}
+}
 static struct page *buddy_alloc(struct zone *z,unsigned order) {
-    (void)order;struct page *p=NULL;pthread_mutex_lock(&z->lock);
+    (void)order;struct page *p=NULL;jitter();pthread_mutex_lock(&z->lock);
     if(z->nfree>0)p=z->free[--z->nfree];
     pthread_mutex_unlock(&z->lock);return p;
 }
 static _Thread_local int t_cpu;
 static unsigned smp_cpu_idx_self(void) {return (unsigned)t_cpu;}
 /* MAGAZINE_BODIES */
-static int g_iters=4000;
+static int g_iters=4000,g_pool=POOL,g_refused;
+static uint32_t g_seed;
+// alloc_pages and free_pages (mm/phys.c), without the zeroing. An older magazines.c has no last try.
+#ifndef NO_LAST_TRY
+#define LAST_TRY(o) mag_alloc_last(o)
+#else
+#define LAST_TRY(o) NULL
+#endif
+static struct page *page_get(void) {
+    struct page *p=mag_alloc(0);
+    if(!p)p=buddy_alloc(&g_zone0,0);
+    if(!p)p=LAST_TRY(0);
+    return p;
+}
+static int g_permits=POOL;
+static bool permit(void) {
+    int n=__atomic_load_n(&g_permits,__ATOMIC_RELAXED);
+    while(n>0)if(__atomic_compare_exchange_n(&g_permits,&n,n-1,true,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))return true;
+    return false;
+}
+static void permit_back(void) {__atomic_fetch_add(&g_permits,1,__ATOMIC_ACQ_REL);}
+static void page_put(struct page *p) {if(!mag_free(p,0))buddy_free(&g_zone0,p,0);}
 // An owner works its own sets through the real fast path, holding up to 24
 // pages at once so refill (count 0) and drain-on-full (count 16) both run.
-// A page just handed out must not also be in the zone: that is two owners.
+// A page just handed out must not also be in the zone: that is two owners. In a short
+// zone all four CPUs are owners who each go for a random number of pages, up to half the zone,
+// and take a permit for each: there are as many permits as pages, and one is given back when
+// its page's free has returned. So whoever asks has a page free somewhere, and nobody may be
+// refused. An owner who gives many back leaves them parked where the others need them.
 static void *owner(void *arg) {
-    t_cpu=(int)(long)arg;struct page *held[24];
+    t_cpu=(int)(long)arg;struct page *held[POOL];int k=0;
+    t_rand=(uint32_t)t_cpu*2654435761u+g_seed;
     for(int i=0;i<g_iters;i++) {
-        int n=1+(i*7+t_cpu)%24,k=0;
-        while(k<n) {
-            struct page *p=mag_alloc(0);if(!p)break;
+        int n=g_short_zone?(int)dice((unsigned)g_pool/2+1):1+(i*7+t_cpu)%24;
+        while(k<n&&permit()) {
+            struct page *p=page_get();
+            if(!p){__atomic_fetch_add(&g_refused,1,__ATOMIC_RELAXED);permit_back();break;}
             pthread_mutex_lock(&g_zone0.lock);
             if(zone_holds(p))__atomic_fetch_add(&g_alias,1,__ATOMIC_RELAXED);
             pthread_mutex_unlock(&g_zone0.lock);
             held[k++]=p;
         }
-        while(k)mag_free(held[--k],0);
+        int left=g_short_zone?(int)dice((unsigned)g_pool/2+1):0;
+        while(k>left){page_put(held[--k]);permit_back();}
     }
+    while(k){page_put(held[--k]);permit_back();}
     return NULL;
 }
 static void *drainer(void *arg) {
@@ -79,18 +119,21 @@ static void *drainer(void *arg) {
 }
 int main(int argc,char **argv) {
     if(argc>1)g_iters=atoi(argv[1]);
+    if(argc>2)g_pool=atoi(argv[2]);
+    if(argc>3)g_seed=(uint32_t)atoi(argv[3]);
+    g_short_zone=g_pool<POOL;g_permits=g_pool;
     memset(g_percpu,0,sizeof g_percpu);magazines_init();
     pthread_mutex_init(&g_zone0.lock,NULL);
-    for(int i=0;i<POOL;i++){g_pages[i].id=i;g_zone0.free[g_zone0.nfree++]=&g_pages[i];}
+    for(int i=0;i<g_pool;i++){g_pages[i].id=i;g_zone0.free[g_zone0.nfree++]=&g_pages[i];}
     pthread_t t[NCPUS];
     for(long c=0;c<NCPUS-1;c++)pthread_create(&t[c],NULL,owner,(void *)c);
-    pthread_create(&t[NCPUS-1],NULL,drainer,(void *)(long)(NCPUS-1));
+    pthread_create(&t[NCPUS-1],NULL,g_short_zone?owner:drainer,(void *)(long)(NCPUS-1));
     for(int c=0;c<NCPUS;c++)pthread_join(t[c],NULL);
     // Conservation: after a final drain every page is in the zone exactly once.
     magazines_drain_all();
     int seen[POOL]={0},dup=0;
     for(int i=0;i<g_zone0.nfree;i++)if(seen[g_zone0.free[i]->id]++)dup++;
-    printf("summary iters=%d alias=%d double_free=%d guard=%d zone=%d/%d dup=%d\n",
-           g_iters,g_alias,g_double_free,g_guard,g_zone0.nfree,POOL,dup);
-    return g_alias||g_double_free||g_guard||dup||g_zone0.nfree!=POOL ? 3 : 0;
+    printf("summary iters=%d alias=%d double_free=%d guard=%d zone=%d/%d dup=%d refused=%d\n",
+           g_iters,g_alias,g_double_free,g_guard,g_zone0.nfree,g_pool,dup,g_refused);
+    return g_alias||g_double_free||g_guard||dup||g_zone0.nfree!=g_pool ? 3 : g_refused ? 4 : 0;
 }

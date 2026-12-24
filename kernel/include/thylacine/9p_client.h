@@ -105,7 +105,7 @@ struct p9_rpc;   // forward (the completion callback takes one)
 
 // Pluggable completion front-end (Loom §8.4 / I-29). `on_complete == NULL` is
 // the synchronous WAKE_RENDEZ path: the submitter sleeps on `rendez` and the
-// reader copies the reply into `reply_buf` + wakes it. `on_complete != NULL` is
+// reader applies the reply into its result + wakes it. `on_complete != NULL` is
 // the asynchronous POST_CQE (Loom) path: there is NO blocked submitter, so the
 // engine invokes `on_complete` directly when the op reaches a terminal state.
 //   `status` is the MAPPED result code: 0 on success, -errno on error -- an
@@ -134,7 +134,7 @@ typedef void (*p9_rpc_complete_fn)(struct p9_rpc *rpc, int status,
 // One in-flight steady-state op (ARCH §21.3 "Request" / §21.10). For a SYNC op
 // the submitter allocates a p9_rpc on its OWN stack, registers it on its tag's
 // session entry (p9_session_set_owner) under c->lock, and blocks on its own `rendez` until the
-// elected reader copies the matching reply frame into `reply_buf` and sets
+// elected reader has applied the matching reply into `out` and `into` and sets
 // `done`. SINGLE-WAITER: exactly one thread (the submitter) ever sleeps on
 // `rendez` -- the struct Rendez single-waiter convention holds because each rpc
 // has its own. The flags are mutated only under c->lock, and every mutation is
@@ -143,18 +143,26 @@ typedef void (*p9_rpc_complete_fn)(struct p9_rpc *rpc, int status,
 //
 // An ASYNC op (Loom, `on_complete != NULL`) is instead embedded in a
 // heap-allocated container the caller owns; it has no submitter, never sleeps
-// on `rendez`, and leaves `reply_buf` NULL (the engine dispatches directly from
-// the transport recv buffer at demux + hands the result to `on_complete`).
+// on `rendez`, and leaves `out` and `into` empty (the engine dispatches from the
+// transport recv buffer at demux + hands the result to `on_complete`).
+
+// Where the variable part of a sync op's reply goes. The reader puts it there as it
+// applies the reply, for the next frame overwrites the transport's buffer; so an op
+// that waits holds no memory for its answer. All of it is the submitter's own kernel
+// memory, and the submitter drops its registration before it returns.
+struct p9_reply_into {
+    void *to;    // a read's, readdir's or readlink's bytes; a walk-getattr's struct p9_attr
+    u32   cap;   // how many of them there is room for
+};
+
 struct p9_rpc {
     u16            tag;        // 9P tag (0..P9_TAG_LIMIT-1)
-    bool           done;       // reply read into reply_buf and applied (reply_len valid)
+    bool           done;       // reply read and applied
     bool           dead;       // session torn down under me -> -P9_E_IO
     bool           be_reader;  // a departing reader handed me the reader role
     bool           sending;    // registered, but still getting a frame onto the
                                // wire (the #349 send park, a flush's staging):
                                // the reader-role handoff skips me
-    int            reply_len;  // bytes in reply_buf (valid iff done)
-    u8            *reply_buf;  // SYNC: kmalloc'd recv_cap bytes; ASYNC: NULL
     struct Rendez  rendez;     // SYNC: the submitter sleeps here; reader wakes it
     p9_rpc_complete_fn on_complete;  // NULL = sync WAKE_RENDEZ; set = async POST_CQE
     // 8c-3 (#89), sync only, under c->lock: my thread is parked for a stop in
@@ -173,14 +181,21 @@ struct p9_rpc {
     bool           flushing;
     bool           flushed;
     // Sync only, under c->lock: the reader that reads my reply applies it into
-    // `out` at once and records `apply_rc` (ARCH 21.11 part 4), so my tag is
-    // free when the reply is read, not when I next run.
+    // `out` and `into` at once and records `apply_rc` (ARCH 21.11 part 4), so my
+    // tag is free when the reply is read, not when I next run.
     int            apply_rc;
     struct p9_dispatch_result *out;
+    struct p9_reply_into       into;
     // The caller may not wait for the server (a clunk from a thread no kill
     // reaches): where it would wait for a free tag or for room in the
-    // request ring, it is refused with nothing on the wire instead.
+    // request ring, it is refused with nothing on the wire instead. On an async
+    // submit: the submitter holds a lock others need, so the table grows out of
+    // what memory is free now (p9_client_async_prepare before that lock).
     bool           no_wait;
+    // An async op that the server answers at once and a thread waits for (a poll's
+    // snapshot): it has a tag of the op share, as a sync op has, and requests parked
+    // on the server cannot hold them all.
+    bool           awaited;
 };
 
 // Receives a fid the server holds and nobody owns. Called under c->lock, so it
@@ -236,6 +251,10 @@ struct p9_wb_losses {
     struct p9_wb_loss rec[P9_WB_LOSS_MAX];
 };
 
+// The chunks a client's tag table grows into before it asks for memory (ARCH 21.11
+// part 1). They cost nothing: the struct's block has this much room to spare.
+#define P9_CLIENT_TAG_CHUNKS  3u
+
 struct p9_client {
     u32                  magic;
     // Per-client lock. Protects the session's tag table (with each tag's
@@ -245,6 +264,7 @@ struct p9_client {
     // the #841 elected-reader restoration; never held across a blocking wait).
     spin_lock_t          lock;
     struct p9_session    session;
+    struct p9_tag_chunk  tags_own[P9_CLIENT_TAG_CHUNKS];
     struct p9_transport  transport;
     struct p9_client_progress *progress; // NULL legacy; immutable after private bind
     // Shared outbound Tmsg buffer. Used only under c->lock during the
@@ -269,7 +289,6 @@ struct p9_client {
     u8                  *out_buf;
     u32                  out_buf_cap;
     bool                 out_buf_owned; // only legacy allocated bulk storage is freed here
-    size_t               recv_cap;     // transport recv-buf cap; per-rpc reply_buf size
     // Pipeline state (ARCH §21.10). The rpc registered on a tag's session
     // entry (its `owner`) is the submitter's p9_rpc for the op holding the
     // tag, or NULL (no submitter waits: an async clunk, or an op whose owner
@@ -391,14 +410,6 @@ struct p9_client {
     struct p9_attached     *poll_pin;
     struct p9_reader_hook   poll_hook;
     bool                    poll_listed;
-    // Most-recently-completed op's reply buffer, kept alive past client_run's
-    // return. The read/readdir/readlink dispatch results ZERO-COPY ALIAS into
-    // it (out->read_data / readdir_data / readlink_target point inside the
-    // dispatched frame), and the caller copies those out AFTER client_run
-    // returns -- so the buffer must outlive the call. Freed at the NEXT
-    // completion or at destroy, both under c->lock, by which point the prior
-    // caller has copied out and dropped c->lock. Holds at most one buffer.
-    u8                  *done_reply_buf;
     // POUNCE per-session capability latch (dev9p_walk_attrs). Twalkgetattr is
     // a Stratum extension; a server that does not implement it (netd's /net,
     // any plain 9P2000.L peer) answers the first probe with Rlerror ENOSYS /
@@ -488,6 +499,13 @@ struct p9_client {
     u32                  total_errors;
     u32                  unsent_resends;   // sends again of a frame that never left
 };
+
+// The session has a user at one end: what it caches and what its tables grow by is
+// user memory. Before the root is published.
+static inline void p9_client_use_pool(struct p9_client *c) {
+    larder_use_pool(&c->larder);
+    p9_session_use_pool(&c->session, c->tags_own, P9_CLIENT_TAG_CHUNKS);
+}
 
 // Stamp the identity cape on a client no other thread can reach yet: the
 // attach path, before the root Spoor publishes.
@@ -637,7 +655,7 @@ int  p9_client_walkgetattr(struct p9_client *c,
 // interrupted, since a Tclunk is never flushed (FID-LIFECYCLE section 9): it
 // completes without an owner. A full tag pool is drained first, as by
 // p9_client_clunk_async. -P9_E_AGAIN: the Tclunk could not be sent (a dying
-// caller, or a spill or reply buffer that could not be allocated) on a live
+// caller, or a spill that could not be allocated) on a live
 // session; nothing reached the wire, the tag is free and the fid is STILL
 // BOUND, so the caller hands it to the closer. -P9_E_IO: the session is dead
 // (its fids died with it) or the fid cannot be clunked here (unbound, the
@@ -894,6 +912,10 @@ typedef int (*p9_session_build_fn)(struct p9_session *s, u8 *out, size_t cap,
 int p9_client_submit_async(struct p9_client *c, struct p9_rpc *rpc,
                            p9_session_build_fn build, void *build_ctx);
 
+// Room for one async op more in the session's tables, if memory allows: what the
+// pool reclaims for it is reclaimed here. Promises nothing to the submit.
+void p9_client_async_prepare(struct p9_client *c);
+
 // Bind a fresh, unpublished client to caller-owned progress storage; queues
 // version without I/O. No peer wait. Borrow ends only at client destruction.
 int p9_client_progress_bind(struct p9_client *c, struct p9_client_progress *p,
@@ -937,8 +959,12 @@ void p9_client_handoff_reader(struct p9_client *c);
 // room sample, with c->lock dropped; NULL disarms. One client at a time.
 void p9_client_test_set_backpressure_hook(struct p9_client *c,
                                           void (*fn)(struct p9_client *c));
-// The test runner's release, after every test: disarms the hook and says
-// whether a test left it armed.
+// Every send on `c` that could wait for room -- a sync op's, an async clunk's, a
+// flush's -- fails with nothing on the wire, as one does that finds neither room nor
+// the memory to wait for it in; NULL ends it. One client at a time.
+void p9_client_test_set_unsent(struct p9_client *c);
+// The test runner's release, after every test: disarms both and says whether a
+// test left one armed.
 bool p9_client_test_backpressure_hook_release(void);
 #endif // KERNEL_TESTS
 

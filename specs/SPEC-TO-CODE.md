@@ -2046,8 +2046,11 @@ the design's central claim is liveness: a sync op that waits for a tag gets
 one. One session, tags counted (`9p_client.tla` owns tag identity, I-10).
 Two sync threads (fair server replies; a stop may last forever; a death
 abandons with a Tflush), two async issuers (replies deferrable forever).
-`Limit = 2 * OpsMax` in the clean cfg: the headroom argument at its tight
-case (the kernel's 65535 tags are 2 * 32767 + 1).
+A chunk adds `Chunk = 2 * OpsPart` tags in the clean cfg: the headroom
+argument at its tight case, as in the kernel (half of the table to ops, a
+quarter to async ones; its 65535 tags are 2 * 32767 + 1). Since 2026-12-24 the
+table grows, or never does (`Grow` has no fairness): both claims hold without
+memory.
 
 | Spec action | Implementation site |
 |---|---|
@@ -2055,20 +2058,22 @@ case (the kernel's 65535 tags are 2 * 32767 + 1).
 | `ReplySync(s)` | `demux_frame_locked` dispatching a sync reply into the op's result (TP-1) |
 | `Die(s)` / `Rflush(s)` | `client_run`'s `CLIENT_WAIT_DIED` abandon (`p9_session_send_flush`) / the ownerless Rflush arm of `demux_frame_locked` |
 | `Submit(a)` / `ReplyAsync(a)` | `p9_client_submit_async` (refused `-P9_E_AGAIN` past `P9_ASYNC_MAX`, TP-3) / the async arm of `demux_frame_locked` |
-| `OpRoom` | `alloc_tag`'s op-share check, `n_active - n_flush < ops_max` (`P9_OPS_MAX`); a Tflush (`alloc_tag(s, true)`) skips it and takes any free entry, growing the table (TP-3) |
+| `OpRoom`, `AsyncMax`, `Grow` | `share_room` in `9p_session.c`: a kind's ops in flight against its part of the table and `P9_OPS_MAX` or `P9_ASYNC_MAX`, growing the table when the part is full; a Tflush (`alloc_tag(s, true)`) skips it and takes any free entry |
 
 | Cfg | Verdict | States |
 |---|---|---|
-| `tag_pool.cfg` | clean: TypeOK, TagsFit, FlushAlwaysFits; SyncProgress | 268 distinct |
-| `tag_pool_buggy_no_async_cap.cfg` | SyncProgress violated (two deferred async ops hold the op share; a sync op waits forever) | 304 distinct |
-| `tag_pool_buggy_waiter_applies.cfg` | SyncProgress violated (a stored reply waits on a thread that stays stopped) | 360 distinct |
-| `tag_pool_buggy_no_flush_headroom.cfg` | FlushAlwaysFits violated (a death finds no tag for its Tflush) | 127 distinct (at the halt) |
+| `tag_pool.cfg` | clean: TypeOK, TagsFit, FlushAlwaysFits; SyncProgress | 668 distinct |
+| `tag_pool_buggy_no_async_cap.cfg` | SyncProgress violated (two deferred async ops hold the op share; a sync op waits forever) | 704 distinct |
+| `tag_pool_buggy_waiter_applies.cfg` | SyncProgress violated (a stored reply waits on a thread that stays stopped) | 936 distinct |
+| `tag_pool_buggy_no_flush_headroom.cfg` | FlushAlwaysFits violated (a death finds no tag for its Tflush) | 211 distinct (at the halt) |
+| `tag_pool_buggy_whole_shares.cfg` | SyncProgress violated (shares of the whole table, memory refused: deferred async ops hold every tag there is) | 754 distinct |
+| `tag_pool_buggy_whole_shares_flush.cfg` | FlushAlwaysFits violated (the same, and ops leave a Tflush none) | 374 distinct (at the halt) |
 
-TLC 2026-10-07, `-workers 1 -lncheck final`. Checker: `specs/check-tag-pool.sh`
+TLC 2026-12-24, `-workers 1 -lncheck final`. Checker: `specs/check-tag-pool.sh`
 (verdicts by name, counts pinned). Regressions: `9p_client.full_pool_sync_op_gets_a_tag`
 (part 3), `.stopped_owner_reply_frees_tag` (part 4), `.tag_table_grows` (part 1),
 `.abandon_flush_fits_full_share` + `9p_session.flush_headroom_grows_table`
-(`FlushAlwaysFits`), `.async_share_leaves_sync_tags` + `.async_full_tag_pool_is_eagain`
+(`FlushAlwaysFits`), `9p_session.shares_follow_the_table` (both, in a table refused memory), `.async_share_leaves_sync_tags` + `.async_full_tag_pool_is_eagain`
 (the async share).
 
 ## fid_table.tla — the 9P fid table: a walk that finds it full waits while a reply is owed, else ENFILE (2026-11-25; model-first; reworked at the round-1 audit; KClose's fairness dropped at round 2, every count unchanged; remodelled 2026-12-15 for FT-3, below)

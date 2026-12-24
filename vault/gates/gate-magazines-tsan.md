@@ -2,7 +2,7 @@
 id: gate-magazines-tsan
 type: gate
 title: "The per-CPU magazines under ThreadSanitizer"
-proves: "That the actual mm/magazines.c bodies (extracted, not copied by hand) let no peer touch a CPU's magazine set outside that set's lock: three host threads churn their own sets through mag_alloc/mag_free while a fourth runs magazines_drain_all, and the run draws no TSan report, hands no page to two owners and returns every page to the zone exactly once. Its discrimination is shown in the same run: dropping the drain's lock, mag_alloc's or mag_free's, or modelling the pre-lock tree (b057de8eb), must each draw a race report."
+proves: "That the actual mm/magazines.c bodies (extracted, not copied by hand) let no peer touch a CPU's magazine set outside that set's lock: three host threads churn their own sets through mag_alloc/mag_free while a fourth runs magazines_drain_all, and the run draws no TSan report, hands no page to two owners and returns every page to the zone exactly once. Its discrimination is shown in the same run: dropping the drain's lock, mag_alloc's or mag_free's, or modelling the pre-lock tree (b057de8eb), must each draw a race report. A second clean leg has four owners in a zone of 84 pages, each taking a permit before he asks, as many permits as pages, so that nobody may be refused: mag_alloc_last without its drain, a refill that parks, and a free that parks must each be refused at least once."
 blind-to: "ARM weak memory (TSan models the host's C11 semantics, not ldaxr/stlr); guest timing and the real spinlock, IRQ mask and preempt accounting (the guest twin is phys.drain_meets_live_owners); the clustered-SoC fold of two CPUs onto one slot; and any caller outside the extracted functions, since the zone and the CPU id are host doubles."
 invocation: "python3 -I tools/test-magazines.py --mutants --logs <dir> (Homebrew LLVM clang; under a mac lease)"
 created: 2026-10-21
@@ -10,7 +10,7 @@ updated: 2026-10-21
 ---
 ## Method
 
-`tools/test-magazines.py` extracts the nine magazine functions from
+`tools/test-magazines.py` extracts the magazine functions from
 `mm/magazines.c` and the structs and sizes from `mm/magazines.h` into
 `tools/host-tests/magazines.c`, whose shims stand in for the kernel: a
 mutex-backed zone that counts a double free, a thread-local CPU id, and
@@ -21,7 +21,11 @@ an uninstrumented run reports nothing.
 The clean leg passes only with no TSan output, exit 0 and a clean
 conservation audit. Every other leg (three one-sided lock drops and the
 pre-lock source read from git at b057de8eb) passes only when TSan reports a
-race.
+race. The legs with 84 pages pass by their count of refusals: none in the clean one, some
+in each of the three that park behind a last try. Nobody drains in them: a standing drainer
+empties the sets for everybody, and one of the three mutants then went unseen. The zone
+pauses for a random time before its lock, for the windows are a few instructions wide. `alloc_pages` and `free_pages` are
+re-stated in the fixture for them, not extracted.
 
 ## What it has and has not caught
 

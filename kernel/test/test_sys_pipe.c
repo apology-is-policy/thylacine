@@ -387,7 +387,11 @@ struct pa_seen {
     bool origin, origin_named;   // the root's /proc/<pid>/ns name (dev9p_spoor_origin)
     char origin_dc;
     u32  client_end, server_end; // the session's create ends (M7)
+    bool pooled;                 // its cache and its tables are user memory
+    u32  cost, left;             // pages the pool counts for it: open, and closed
 };
+static u32  g_pa_principal = 0x1234u;
+static bool g_pa_pool_full;      // the attach finds a pool with nothing left
 
 static int pa_stage(struct Proc *p, hidx_t wr, u8 type, u16 tag) {
     u8 req[P9_HDR_LEN] = { P9_HDR_LEN, 0, 0, 0, type,
@@ -417,10 +421,10 @@ static const u8 g_pa_aname[SYS_ATTACH_ANAME_MAX + 8] = { '/' };
 
 static struct pa_seen pipe_attach_ex(u64 flags, u64 n_uname, u64 aname_len,
                                      bool null_aname, enum pa_ends ends) {
-    struct pa_seen r = { 0x7BAD, false, false, false, -1, false, false, 0, 0xBADu, 0xBADu };
+    struct pa_seen r = { 0x7BAD, false, false, false, -1, false, false, 0, 0xBADu, 0xBADu, false, 0, 0 };
     struct Proc *p = make_test_proc();
     if (!p) return r;
-    p->principal_id = 0x1234u;
+    p->principal_id = g_pa_principal;
     p->primary_gid  = 0x5678u;
     hidx_t c2s_rd = -1, c2s_wr = -1, s2c_rd = -1, s2c_wr = -1;
     if (sys_pipe_for_proc(p, &c2s_rd, &c2s_wr) == 0 &&
@@ -436,8 +440,12 @@ static struct pa_seen pipe_attach_ex(u64 flags, u64 n_uname, u64 aname_len,
             if (h < 0) { if (dn) spoor_unref(dn); drop_test_proc(p); return r; }
             tx = (u64)h;
         }
+        u32 was = capacity_pool_charged(), park = g_pa_pool_full ? capacity_pool_pages() - was : 0;
+        if (park) capacity_pool_park_for_test(park);
         r.ret = sys_attach_9p_for_proc(p, tx, rx, null_aname ? NULL : g_pa_aname,
                                        aname_len, n_uname, flags);
+        if (park) capacity_pool_unpark_for_test(park);
+        r.cost = capacity_pool_charged() - was;
         struct Handle h;
         if (r.ret >= 0 && handle_get(p, (hidx_t)r.ret, &h) == 0) {
             struct dev9p_priv *rp = h.kind == KOBJ_SPOOR
@@ -448,6 +456,7 @@ static struct pa_seen pipe_attach_ex(u64 flags, u64 n_uname, u64 aname_len,
                 r.remote     = rp->client->remote;
                 r.client_end = rp->client->client_end;
                 r.server_end = rp->client->server_end;
+                r.pooled     = rp->client->larder.pooled && rp->client->session.pooled;
                 const struct Path *on = NULL;
                 r.origin = dev9p_spoor_origin((struct Spoor *)h.obj, &on, &r.origin_dc);
                 r.origin_named = on != NULL;
@@ -459,6 +468,7 @@ static struct pa_seen pipe_attach_ex(u64 flags, u64 n_uname, u64 aname_len,
         // than waiting on a reply nobody will send.
         handle_close(p, s2c_wr);
         if (r.ret >= 0) handle_close(p, (hidx_t)r.ret);
+        r.left = capacity_pool_charged() - was;
     }
     drop_test_proc(p);
     return r;
@@ -477,6 +487,39 @@ void test_sys_attach_9p_names_root_by_its_pipe(void) {
     TEST_ASSERT(r.origin, "its root carries the name of the file it came over");
     TEST_ASSERT(!r.origin_named, "a pipe has no name");
     TEST_EXPECT_EQ((u64)(u8)r.origin_dc, (u64)(u8)DEVPIPE_DC, "so the root reads the pipe's device spec");
+}
+
+// What a user's server is trusted with is a user's memory (larder.a_users_is_user_memory).
+void test_sys_attach_9p_whose_cache(void) {
+    struct pa_seen user = pipe_attach(0);
+    g_pa_principal = PRINCIPAL_SYSTEM;
+    struct pa_seen system = pipe_attach(0);
+    struct pa_seen caped  = pipe_attach(SYS_ATTACH_9P_CAPE);
+    struct pa_seen remote = pipe_attach(SYS_ATTACH_9P_REMOTE);
+    g_pa_principal = 0x1234u;
+    TEST_ASSERT(user.attached && system.attached && caped.attached && remote.attached, "each attaches");
+    TEST_ASSERT(user.pooled, "a user's session caches in the user pool");
+    TEST_ASSERT(caped.pooled && remote.pooled, "so does the system's with a server it calls foreign");
+    TEST_ASSERT(!system.pooled, "control: the system's own in the reserve");
+}
+
+// The session itself, some 70 KiB of the kernel's memory, is the attacher's to pay for.
+void test_sys_attach_9p_session_is_paid_for(void) {
+    (void)image_cache_evict_idle_for_test();     // a full pool strips them first, and the count drops
+    struct pa_seen user = pipe_attach(0);
+    g_pa_principal = PRINCIPAL_SYSTEM;
+    struct pa_seen system = pipe_attach(0);
+    g_pa_principal = 0x1234u;
+    g_pa_pool_full = true;
+    struct pa_seen full = pipe_attach(0);
+    g_pa_pool_full = false;
+    TEST_ASSERT(user.attached && system.attached, "both attach");
+    TEST_ASSERT(user.cost > (sizeof(struct p9_client) + 4096u) / PAGE_SIZE + THREAD_POOL_PAGES,
+                "the pool counts the client, its buffer and a closer's thread");
+    TEST_EXPECT_EQ(user.left, 0u, "and has them back when the session ends");
+    TEST_EXPECT_EQ(system.cost, 0u, "control: the system's is the reserve's");
+    TEST_EXPECT_EQ(full.ret, -(s64)T_E_NOMEM, "with none left the attach is refused");
+    TEST_EXPECT_EQ(full.cost, 0u, "and costs nothing");
 }
 
 // M7 (IDENTITY-DESIGN 9.7): the kernel does not know the server behind a

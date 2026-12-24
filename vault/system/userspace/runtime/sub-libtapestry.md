@@ -76,7 +76,10 @@ the ring nothing, so `verdict` then asks (`RingCore::ask_gone`, 2026-12-21):
 one Loom read of the session's own `ctl`, tagged `UD_ASK`, on a table entry
 past the 48 slots that no surface takes, into a landing zone of its own. The
 kernel answers a read on a dead session at once with the reason it died; a
-live compositor answers it as any other. Whatever completes meanwhile is
+live compositor answers it as any other. The wait is the ENTER's alone, with no
+sleep between two of them: on a ring with a poll thread the kernel counts a
+request the thread has not taken yet, so the ENTER comes back with a completion
+([[sub-kernel-loom]]). Whatever completes meanwhile is
 routed as ever (`settle`, the pump's reaping half). `EventRing::alive()` is
 the same question for a client about to act on the failure of a call it made
 on the session root itself (halcyond's rebuild). `Busy`, the compositor's own

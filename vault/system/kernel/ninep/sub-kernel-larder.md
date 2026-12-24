@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: [docs/LARDER-DESIGN.md, docs/FID-LIFECYCLE-DESIGN.md]
 created: 2026-07-31
-updated: 2026-11-19
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -171,25 +171,53 @@ generalized at the FID-LIFECYCLE re-size): a HEAP entry array lazily
 allocated on the first install (a non-cacheable client — netd — allocates
 NOTHING), a chained hash (pow2 buckets ≈ 2×cap, intrusive `hnext`), a
 free-cursor for the fill phase, and CLOCK second-chance eviction once
-full (`ref` set on serve/install; the hand clears-and-advances; bounded
-2×cap with a take-current fallback). The install slot chooser is
-overwrite-existing (revalidate-by-overwrite, key/bucket kept) > free
-cursor > CLOCK victim (unlinked from its OLD key's bucket before the
+full (`ref` set on serve/install; the hand clears-and-advances, at most
+`LARDER_CHANCES` times in one hold, then takes the first it passed over, the
+oldest, and goes on from where it stopped looking: left at its victim it would take the entries
+it has just spared, one for each fill). The install slot chooser is
+overwrite-existing (revalidate-by-overwrite, key/bucket kept) > the oldest slot of
+a full chain > free cursor > CLOCK victim (unlinked from its OLD key's bucket before the
 re-key, all under one lock hold — no serve can observe a
-linked-but-wrong-key intermediate). The load-bearing index invariant:
-**a valid slot is linked in the bucket of its CURRENT key** — and for
-pages, **a slot is in `page_qhash` IFF it is in `page_hash`** (the two
-are linked/unlinked in lockstep at every install / victim-reuse /
-buffer-OOM / invalidate site).
+linked-but-wrong-key intermediate). The page cache has two lists beside its hashes, both
+through one field of the entry (`bnext`): the slots with a buffer stand in a ring, which is
+what the page CLOCK's hand walks, and a used slot whose buffer went back is on a free list
+that an install takes before the cursor. An install takes a slot only with a buffer
+(`page_slot_locked`): a page more while there is a slot and memory for it, else the CLOCK's
+victim, so a session the pool gives nothing more goes on with the pages it has. So no walk
+meets a slot without a buffer, and a full table's ring is the whole table. The load-bearing
+index invariant: **a valid slot is linked in the bucket of its CURRENT key** — and for
+pages, **a slot is in both `page_hash` and `page_qhash` when it is `valid` and in neither
+when it is not** (`page_link_locked`, `page_unlink_locked`).
+
+**What one hold of `l->lock` may cost is bounded** (2026-12-24, audit round 12, F3 and F4).
+Every walk through the mount waits for that lock, and so does the pool's reclaim, which may
+come from any process. So no cost may follow from what a server, a program or a file's size
+puts into the tables. A key's hash chain holds at most `LARDER_CHAIN_MAX` (16) slots: a key
+whose chain is full takes its oldest slot. At half load honest keys do not get there. Who
+picks `qid.path`s or names that collide drives out what that one chain holds: their own
+entries, and in a session that several users share perhaps another's, which then costs that
+one a request for each sixteen of theirs (before, 4,096 of them in one chain made a 16-part
+walk hold the lock for milliseconds). A write drops its pages by key,
+up to `LARDER_RANGE_FINDS`, and does not walk the file's chain. The hand's step is bounded as
+above. What is left: dropping a whole file unlinks each of its cached pages in one hold, up to
+32,768.
+
+**A page leaves its chains in constant time** (2026-12-24, audit round 11, F1). Measured on
+the Pi (Cortex-A72) with a file read in order: 2.6 µs to cache a page until the table was
+full, and 431 µs for each page after that with the singly linked chain. Both page
+chains have back links (`hprev`, `qprev`). A file's pages are all in one `page_qhash` chain,
+newest first, and the CLOCK takes the oldest, so the unlink of a singly linked chain walked
+the whole file for each page: some 32,000 steps for every page of a file past the cap, and 32
+to 128 such walks in one reclaim, under two spinlocks and the faulter's. The entry stays at 64
+bytes, for the table is one 2 MiB block: a buffer is kept as its page's number (`pfn1`),
+`valid_len` has 16 bits and the flags are bits.
 
 The page cache carries the SECONDARY index (`page_qhash`, keyed by
 `qid.path` alone, intrusive `qnext`): every page of one file chains into
 one qbucket, so an own-write invalidate walks O(pages-of-file + qbucket
 collisions), never O(cap) — the task-#29 F3 fix that makes the 32768-slot
-cap affordable on the write-heavy cold path. The invalidate walk is a
-textbook remove-while-iterating splice; a `!valid` same-file slot (a
-fresh install mid-flight) is left linked — the gen bump makes its
-install's guard skip, and CLOCK reclaims it later.
+cap affordable on the write-heavy cold path. The walk reads a slot's `qnext`
+before it unlinks it.
 
 Hashing: Fibonacci-mix of the two-part key into a pow2 bucket
 (`larder_bucket2`); the dentry key folds the component bytes through
@@ -276,8 +304,8 @@ inline 88-byte `t_stat`), `larder_dentry_ent` (parent qid, child qid,
 name_len, valid/negative/ref, hnext, inline 88-byte name),
 `larder_page_ent` (qid_path, page_index, cvers, valid_len, valid/ref/own,
 own_has_gen/own_gen (the writer's name, vote M34),
-hnext, qnext, heap 4 KiB `page` buffer — lazily kmalloc'd, REUSED across
-evictions, freed only at destroy). The `valid` bit — not a `qid_path ==
+hnext/hprev, qnext/qprev, `bnext`, `pfn1`: a 4 KiB buffer that comes with the slot's first
+fill, is REUSED across evictions, and goes at destroy or to the pool). The `valid` bit — not a `qid_path ==
 0` sentinel — marks emptiness: root's `qid.path` is legitimately 0.
 
 Capacities (all tunable; the sizing history is load-bearing context):
@@ -314,7 +342,8 @@ wrap in a day and revive a stale slot. Lock order: `c->lock` -> `l->lock` at a f
 
 Every entry point is a single lock/unlock pair on the one leaf lock — no
 mid-op release, no cross-op held state ([[lock-larder-l-lock]]: only the
-buddy zone lock ever nests below, via the non-blocking kmalloc/kfree;
+buddy zone lock ever nests below, via the non-blocking kmalloc/kfree, and
+in a user's session the slab's as well, below;
 `c->lock` nests above it only at a forget; never across an RPC). The two SMP disciplines
 that make the shared-client exposure sound:
 
@@ -347,6 +376,57 @@ depends on a fill). [[spec-fs-cache]] models the discipline on content
 tokens; the byte-granular arithmetic (alignment, valid_len, the overlay
 split) is beneath the model and pinned by the kernel tests.
 
+## Whose memory
+
+A session with the system at both ends caches in the kernel's reserve, which was
+sized for it ([[sub-kernel-mm-phys]]), unless the server was declared foreign (the cape or
+the remote mark): then it relays somebody else's words. Any other session has a server that says what
+its owner likes: two pipes and no capability serve one, the server's own answer
+makes a file cacheable, and there is no limit on how many sessions there are. So
+both attaches ([[sub-kernel-ninep-attach]], `sys_attach_9p_for_proc`) call
+`p9_client_use_pool`, and that `larder_use_pool`, for it before the first fill, and from
+then on the tables and pages are user pages: `mem_alloc` takes them with
+`alloc_user_pages_spare`, on the account of whoever fills, and `mem_free` gives
+them back at `larder_destroy`. What the pool refuses is not cached. The fill holds
+`l->lock`, so it asks the pool for what is free and never makes it reclaim. The
+last page of a dead account frees the account to its slab, under `l->lock`: a
+leaf. A table rounds up to a power of two of pages, and its zeroed array is asked for
+after its hashes, so that a pool with little left refuses it cheaply on every fill.
+
+**The pool takes the pages back.** They are copies, so an allocation is not refused while
+a user's session still holds one. `larder_reclaim`, the pool's step after the idle images
+([[sub-kernel-mm-phys]]), takes from the session on the pool that holds the most: taken in
+the order they came, one hoard would outlive everybody's few pages. It counts by session,
+so a hoard spread over many of them looks small. Within a session it moves the CLOCK hand: a
+buffer that an empty slot kept goes first, a page read since the hand last came by gets one
+more round, and a slot that loses its buffer leaves both indexes and is free.
+
+One call holds `g_pooled_lock` and one `l->lock`, often with interrupts masked (a page
+fault), so what it does is bounded. It compares the sessions on the list, which join it with
+their first page and so have each paid for a page table, some 2.6 MiB. It takes 32 pages at
+least, so that a run of single-page demands does not compare them each time (from the
+fullest, and where that one has fewer, from the others that hold any, as they come), and 128 at most; the pool asks again while it is short, and the locks are let go
+between. In a session it passes over 1,024 pages that were read, then takes read ones too. The first
+version walked the table by index: a session read while the pool was full had used every slot
+and held no page, and one page taken back cost up to 65,536 looks (audit round 10, F1).
+`page_bufs` counts the buffers, written under `l->lock` and compared without it.
+`larder_destroy` leaves the list before it frees, so no reclaim can reach a dying session. Nobody holds an `l->lock` when it asks: a fill takes
+spare pages alone. The tables stay with the session, some 3 MiB when all three are in use.
+
+Witnesses: `larder.a_users_is_user_memory`, `larder.gives_way`, `larder.most_gives_first`,
+`larder.refused_fills_cost_nothing` and `one_step_is_bounded` (which count the looks),
+`few_each`, `own_pages_go_too` (a session that only writes), `full_pool_goes_on`,
+`page_table_stays_whole` (random fills, drops, forgets and give-backs, with
+`larder_pages_whole_for_test` over the chains, the ring and the free list; three times, with
+the buckets as made, then with so few that keys share chains, then that chains are full),
+`a_chain_is_bounded` (all three caches), `a_write_finds_its_pages` (with the head of the file's
+chain hidden, so neither the find nor the unlink can have walked it), `an_eviction_is_bounded`,
+`sys_attach_9p.whose_cache`, `9p_srvconn_transport.whose_cache` (all four pairs of ends, and
+both marks).
+No test shows the order of a table's blocks, nor that a reclaim leaves the lock of a session
+without pages alone, nor that a fill of a system session asks with
+`KP_NOWAIT`.
+
 ## Error paths
 
 None user-visible: a miss falls through to the real RPC; an OOM on the
@@ -370,7 +450,8 @@ spinlock (≤ 88 B attr, ≤ 4 KiB page, ≤ 128 KiB cached-open snapshot —
 the upstream `DEV9P_CO_MAX_SIZE` cap keeps the under-lock copy bounded);
 the first install per sub-cache builds + zeroes the array under the lock
 (a bounded once-per-client spike — the same seam); populated footprint
-~0.9 MiB metadata per client + up to 128 MiB of lazy page buffers.
+~0.9 MiB metadata per client + up to 128 MiB of lazy page buffers
+(the pool's, not the reserve's, for a user's session).
 
 ## Prosecution
 
@@ -391,7 +472,8 @@ the first install per sub-cache builds + zeroes the array under the lock
 - **The index invariants**: valid ⟹ linked under the CURRENT key; pages
   in both hashes or neither (every link/unlink site in lockstep); the
   evict unlink-before-rekey under one hold; CLOCK termination (ref bits
-  only cleared under the lock).
+  only cleared under the lock); a used page slot is on the ring if it has a
+  buffer and on the free list if not, never on both.
 - **The G3 field-freshness argument**: `perm_only` may serve ONLY
   consumers that read mode/uid/gid + immutable qid identity (the
   resolver's intermediate X-check; the G2 bind-consume leaf via the

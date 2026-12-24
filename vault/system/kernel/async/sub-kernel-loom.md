@@ -115,6 +115,15 @@ host `tools/test-loom-service-fids.py`, mutants `ledger-clunking-counted` and
 `ledger-walk-unchecked`): a walk committed on a clunking node's number binds, and one on a
 bound node's number is `-EBUSY` and changes nothing.
 
+## A submit on a full tag table (2026-12-24; ARCH 21.11 part 2)
+
+`p9_client_submit_async` answers `-P9_E_AGAIN` when no tag is free, and an ENTER reads only
+for the sessions of ops in flight. A ring with none, on a session whose tags a burst of clunks
+holds, was refused again and again while the Rclunks that would free them lay unread. The
+submit reads the replies that have come before it refuses ([[sub-kernel-ninep-client]],
+`9p_client.refused_submit_reads_first`); so an op of the ring's own may complete inside the
+submit of another, which every caller allows, as it holds no `l->lock` there.
+
 ## A walk on a full fid table (FT-2, 2026-11-30; ARCH 21.12)
 
 An async walk cannot wait for a fid slot in its build. The wire build
@@ -555,8 +564,9 @@ the reap, the re-arm, the chain, the free, the poll thread and the deferred wake
 `poll.c` and runs them with two or three program threads, two servers and the poll thread, under ASan and
 under ThreadSanitizer. Its server answers nothing while a driver of the ring could still take something, and
 its sleeper looks again only when it is woken, so a driver that sleeps over an entry, a stream's next shot, a
-held op whose turn has come or room it was not told of is a stall. It does not ask whether LINK and DRAIN keep
-their order. `tools/test-loom-ops.py` runs one driver against the order rules, with no
+held op whose turn has come or room it was not told of is a stall. Some rings have one program thread, which
+holds the ENTER to its word (one completion asked for, one there), polls the ring, and publishes slots that
+name no entry. The model does not ask whether LINK and DRAIN keep their order. `tools/test-loom-ops.py` runs one driver against the order rules, with no
 exception for when an entry was taken, and counts the op and chain lists after every step. Both run on every
 build; planted faults for each in `tools/test-host-boundaries.sh`. The second also makes the ring's pools with
 the kernel's own `with_chain` and `with_ops`, and refuses a user's ring a page that is exempt from the pool's
@@ -1111,7 +1121,16 @@ an exec never refunds against the successor's space (the audit's F4;
   The thread parks over held work while the CQ is full, a reap is no event of the kernel's, and the kick at the
   ENTER's start may have come before it (`loom.sqpoll_wait_tells_of_room`). `min_complete` is cut to the CQ's
   entries for the same reason: a full CQ holds back what the wait would need
-  (`loom.wait_is_bounded_by_the_cq`).
+  (`loom.wait_is_bounded_by_the_cq`). A `poll(2)` that finds nothing to read gives the same kick,
+  with timeout 0 too (`loom.poll_tells_of_room`).
+- **A wait on an SQPOLL ring counts an SQE the poll thread has not taken**, so an ENTER right after a
+  publish waits for its completion. `loom_sqpoll_held` is the one place that says what the thread may
+  have parked over. The price: an SQE that ends without a completion, a slot that names no entry, must
+  wake the CQ's waiters when it is dropped (`loom.sqpoll_wait_counts_the_untaken`). A program can have
+  slot after slot dropped, and `sleep()` asks about death and a stop only while its condition is false, so
+  this loop asks about both itself, as `poll(2)`'s does, and yields before it waits again (no test shows
+  any of the three). A wake that brought what the
+  caller wants does not yield: that would hand its CPU to a busy neighbour.
 - **A chain that is only done is not outstanding.** An ENTER on an SQPOLL ring waits while there is a chain;
   its kick lets the poll thread give done entries back, and giving entries back wakes the waiters.
 - **Settle the thread budget on the flag, never on the thread pointer.** A
