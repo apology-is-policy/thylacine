@@ -22,6 +22,36 @@ needed the operator.
 
 
 ---
+## 2026-12-24 (corona, 21:32Z-22:06Z): the claims' first boot, and a kernel that was not the one I had built
+
+The committed half of the memory accounts (who can keep shared memory alive, counted once per account)
+was built whole and booted for the first time: 2,934 of 2,934 tests under GICv2 and GICv3, all 96
+planted faults red and nothing else, six of six fatal ones stopped where they should (01d41cd5a). The
+voucher step is in the tree since (ed69a1a3d), not booted.
+
+- **The first build did not link.** Two of my tests cleared a large local, clang calls `memset` for it,
+  and the kernel has none (fe371484d). Every syntax check had been green, because the linker is the
+  first to ask. All objects are now compared before a tree queues for the Mac: what one asks for and
+  none defines.
+- **The first boot had four reds, and two were right.** The claim an operation shares with its buffer
+  had made the operation's record 280 bytes, so fourteen fit a page and not fifteen, and a 64-entry
+  ring paid for a page more. One field moved into a gap; the tests stayed as they were. The other two
+  were tests of mine: one asked at every refund for what is only true at the last, one left a counter
+  where it had put it on purpose.
+- **Then the clean kernel was a planted one.** My script put the sources back with their old times, so
+  make kept the objects of the last planted fault, and the "clean" boot stopped after two seconds. The
+  kernel's hash was that of the fault's build. A fault that only miscounts would have read as a red of
+  the tree. Sources now come back newer than any object, and the script refuses a clean kernel whose
+  hash a planted one had.
+- **Both models ran for the first time:** voucher.tla clean at 3,262,602 states with its 13 other cfgs
+  red as named, retain.tla with the refusal at 90,670 and its two older counts unchanged.
+- **The merge with main's next branch is rehearsed** outside the tree, up to 0458278fc: five conflicts in
+  the kernel, resolved by a script; a union that is open gets a claim like any file with memory of its own.
+
+Open: steps (d) and (e) go in next, then their boot; round 4 of the audit with the merge; the text
+selection's own run. S29-464 is closed by this boot.
+
+---
 ## 2026-12-24 (corona, 21:16Z-21:30Z): the audit of the vouchers, and whose memory a server spends
 
 Round 3 came back over steps (c), (d) and (e): 0 P0, 0 P1, 2 P2, 3 P3, and it reached my own finding of
