@@ -23,6 +23,14 @@ needed the operator.
 
 ---
 
+## 2026-12-24 (corona, 15:43Z-16:23Z): the gate boots, and an idle guest costs twice what it did
+
+- **The device-access gate merged with main is green in guests.** `44fd12eb9` (`corona/mmio-forms-on-main`, with main `cf01f8fa9`), kernel `d89504b920f9`: 2,762 of 2,762 under GICv2 and under GICv3, and seven planted faults each seen by the check written for it. The gate itself passes on that tree (275 units, 79 accesses, 24 declarations). Not on main.
+- **The first boots were red, and the reason was mine.** I had put a boot image of November 2 under a kernel of today: four tests that look for files in the image failed in all nine boots. It looked like the image from the first line, and one of the four files was indeed absent. What settles it is the same kernel, by hash, with an image baked today: no failure.
+- **My copy of the build directory left two folders out**, and the first bake stopped at a link after 218 s. The link's inputs were readable in `tools/build.sh` beforehand; I had listed the folders by name and not by who reads them.
+- **An idle guest takes 9.5 percent of a core; on November 19 it took 4.9.** Same QEMU version, same interrupt controller, same window, three boots each time. My prediction, 4 to 6.5, missed. With the scheduler's 4 ms backstop at 100 ms the guest is at 5.0, so that one waker is worth 4.5 points today, more than the 1.5 to 3 I had written down. Whether there are more wakes or dearer ones, and whether the cause is ours or the host's, is not known: S29-454. What the next count will mean is written down before it is taken (`ih7/PREDICTIONS.txt`).
+- **Still owed**: the text selection's first guest run, the paste-latency run, and two more parts of the idle measurement. The Mac went to leda at 16:23Z.
+
 ## 2026-12-24 (corona, 14:35Z-15:03Z): the second audit, and a fix that cost a slow program its window
 
 - **HI-3's audit round 2 is closed on `da7983f37`** (`corona/transcript-text`): no P0 or P1, one P2, three P3, all fixed. It read only the fixes of round 1. It was not dirty, so HI-3's audit is done; what is owed is its first run in a guest.
