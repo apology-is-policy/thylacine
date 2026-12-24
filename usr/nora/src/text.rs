@@ -453,8 +453,6 @@ impl TextBuffer {
 
     // -- search -----------------------------------------------------------
 
-    /// Find `pat` starting just after the cursor, wrapping to the top. Returns
-    /// the match-start position. An empty pattern finds nothing.
     /// All non-overlapping literal matches of `pat` across the buffer, each as
     /// an inclusive char span `(start, end)`. Single-line only (a pattern is not
     /// matched across a newline). The multi-cursor select (`s`) substrate.
@@ -473,35 +471,39 @@ impl TextBuffer {
         out
     }
 
-    pub fn find(&self, pat: &str) -> Option<Pos> {
-        if pat.is_empty() {
-            return None;
-        }
-        let n = self.lines.len();
-        // Probe each line once, starting from the cursor's line; the cursor
-        // line is also retried from the top on the wrap pass so a match before
-        // the cursor on the same line is found.
-        for off in 0..=n {
-            let r = (self.row + off) % n;
-            let line = &self.lines[r];
-            let from_byte = if off == 0 {
-                byte_of(line, self.col + 1)
-            } else {
-                0
-            };
-            if from_byte <= line.len() {
-                if let Some(rel) = line[from_byte..].find(pat) {
-                    let abs = from_byte + rel;
-                    return Some((r, char_col_of(line, abs)));
+    /// The nearest match of `pat` that starts after the character the cursor is
+    /// on, or before it with `back`, and whether it was found by going on from
+    /// the other end of the text. An empty pattern finds nothing.
+    pub fn find(&self, pat: &str, back: bool) -> Option<(Pos, bool)> {
+        let tail = pat.chars().last()?.len_utf8();
+        let after = |line: &str, b: usize| Some(b + line.get(b..)?.find(pat)?);
+        let before = |line: &str, b: usize| {
+            let mut end = line.len();
+            loop {
+                let hit = line[..end].rfind(pat)?;
+                if hit < b {
+                    return Some(hit);
                 }
+                // The next one back may reach into this one.
+                end = hit + pat.len() - tail;
             }
-            if off == n {
-                // Wrap pass over the cursor line: search its head up to the
-                // cursor so an earlier match on that line is reachable.
-                if let Some(rel) = self.lines[self.row][..].find(pat) {
-                    let abs = rel;
-                    return Some((self.row, char_col_of(&self.lines[self.row], abs)));
-                }
+        };
+        let cur = (self.row, self.col);
+        let n = self.lines.len();
+        // The cursor's line comes twice: what is on the way first, the rest of
+        // it last.
+        for off in 0..=n {
+            let r = (self.row + if back { n - off } else { off }) % n;
+            let line = &self.lines[r];
+            let hit = match (back, off) {
+                (false, 0) => after(line, byte_of(line, textnav::group_end(self, cur).1 + 1)),
+                (false, _) => after(line, 0),
+                (true, 0) => before(line, byte_of(line, textnav::group_start(self, cur).1)),
+                (true, _) => before(line, usize::MAX),
+            };
+            if let Some(b) = hit {
+                let wrapped = off == n || if back { r > self.row } else { r < self.row };
+                return Some(((r, char_col_of(line, b)), wrapped));
             }
         }
         None
@@ -924,14 +926,43 @@ mod tests {
     }
 
     #[test]
-    fn find_wraps() {
-        let mut t = TextBuffer::new("foo\nbar\nfoo");
-        t.set_cursor(0, 0);
-        assert_eq!(t.find("foo"), Some((2, 0))); // next match after cursor
-        t.set_cursor(2, 0);
-        assert_eq!(t.find("foo"), Some((0, 0))); // wraps to the top
-        assert_eq!(t.find("zzz"), None);
-        assert_eq!(t.find(""), None);
+    fn find_agrees_with_looking_everywhere() {
+        let signs = ['a', 'b', '\u{301}', '\n'];
+        let texts = |n: u32| {
+            (0..signs.len().pow(n)).map(move |mut i| {
+                let mut s = String::new();
+                for _ in 0..n {
+                    s.push(signs[i % signs.len()]);
+                    i /= signs.len();
+                }
+                s
+            })
+        };
+        let pats: Vec<String> = (1..=3).flat_map(texts).filter(|p| !p.contains('\n')).collect();
+        for text in (0..=5).flat_map(texts) {
+            let mut t = TextBuffer::new(&text);
+            let rows: Vec<Vec<char>> = text.split('\n').map(|l| l.chars().collect()).collect();
+            for pat in &pats {
+                let p: Vec<char> = pat.chars().collect();
+                let all: Vec<Pos> = rows
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(r, l)| (0..l.len()).filter(|&c| l[c..].starts_with(&p)).map(move |c| (r, c)).collect::<Vec<_>>())
+                    .collect();
+                for (r, l) in rows.iter().enumerate() {
+                    for c in 0..=l.len() {
+                        t.set_cursor(r, c);
+                        let cur = t.cursor();
+                        let (lo, hi) = (textnav::group_start(&t, cur), textnav::group_end(&t, cur));
+                        let ahead = all.iter().find(|&&m| m > hi).map(|&m| (m, false)).or(all.first().map(|&m| (m, true)));
+                        let behind = all.iter().rev().find(|&&m| m < lo).map(|&m| (m, false)).or(all.last().map(|&m| (m, true)));
+                        assert_eq!(t.find(pat, false), ahead, "{pat:?} in {text:?} from {cur:?}");
+                        assert_eq!(t.find(pat, true), behind, "{pat:?} in {text:?} back from {cur:?}");
+                    }
+                }
+            }
+            assert_eq!(t.find("", false), None);
+        }
     }
 
     #[test]
