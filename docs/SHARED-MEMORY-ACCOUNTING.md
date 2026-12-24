@@ -824,9 +824,11 @@ The tree lock is a leaf and nothing takes it under a Burrow, VMA, handle-table o
 `as->lock` and learns only there which mappings go, so it cannot name their claims first. The
 address space keeps the holds of its mappings in a list, by object: `vma_remove_in` takes one
 from the hold, one with none left is *owed*, and `addrspace_settle` settles what is owed once
-the lock is dropped and the removed Burrows are freed. A caller that forgot it would leave an
-account charged until the next, never the other way round. A cut's tail piece shares its
-mapping's hold, which is why a mapping's claim is a hold at all.
+the lock is dropped and the removed Burrows are freed. A hold is owed by the thread that removed
+the last of its mapping, and that thread alone settles it: a sibling that settled it could do so
+while the pages are still being freed, which is step 3 before step 2. A caller that forgot would
+leave the account charged, and the space's end would stop the machine. A cut's tail piece shares
+its mapping's hold, which is why a mapping's claim is a hold at all.
 
 A membership is found by walking the unit's list, which holds one entry for each account on
 the chains of its holders. That is as long as the number of Procs sharing the object in the

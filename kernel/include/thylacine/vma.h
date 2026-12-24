@@ -85,7 +85,7 @@ struct Thread;
 // VMA_FLAG_RETAINS (MM-2; docs/SHARED-MEMORY-ACCOUNTING.md section 16): this mapping can keep
 // memory alive that its space's page count does not pay for, a shared-in object or the
 // Proc's own DMA buffer, and a hold in AddrSpace.holds claims it. Set by vma_retain_in alone.
-// A cut's tail shares the hold; a fork refuses every kind that carries one.
+// A cut's tail shares the hold; a fork and a protect refuse every kind that carries one.
 #define VMA_FLAG_RETAINS (1u << 4)
 
 

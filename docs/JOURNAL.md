@@ -22,6 +22,27 @@ needed the operator.
 
 
 ---
+## 2026-12-24 (corona, 19:03Z-19:09Z): the self-audit of step (b) finds one
+
+- **An early refund.** `addrspace_settle` took every owed claim out of the space's list. A thread that
+  had removed a mapping and was still freeing its pages could have its claim settled by a sibling's
+  unmap: the account stops paying before the pages go, the order that
+  specs/retain_buggy_refund_before_drop.cfg forbids. The comment said "what a peer is removing, the
+  peer settles"; nothing made it so. A hold is now owed by the thread that took its last mapping, and
+  `retain_list_owed` hands out that thread's alone (S29-456). While nothing refuses, the harm was a
+  number that is low for a moment; with step (e) it would have been a way past a limit.
+- **A mutant that lived showed a dead check.** With the settler written where the object's address was,
+  "an owed hold is found again" stayed green on the host: an owed hold no longer goes by its object, so
+  the test for it in `list_find` did nothing. It is gone. 43 of 43 host faults are red.
+- `map_shared_for_proc` settled a refused mapping's claim before it dropped its own reference. Turned
+  round. Read and found sound: a protect cannot cut a mapping that carries a claim (it refuses DMA
+  windows and shared-in mappings), and every remover of one reaches a settle.
+- New in dma_map.buffer_pays_retention: a second kernel thread settles between the removal and the
+  free, and the account must still pay. A 76th planted fault goes with it.
+- **Text selection's first bake is green** (118e8ec08, session image, 231 s), so S29-455 is closed; its
+  first scenario in a guest passed with 12 checks. Four images are still to come.
+- **Not done:** the independent audit round, and any boot of step (b).
+
 ## 2026-12-24 (corona, 18:45Z-19:01Z): faults, the model and the dossiers for step (b)
 
 - **Text selection's first bake failed, and not on its own account.** main 46bbaa84f does not bake:

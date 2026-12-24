@@ -441,7 +441,7 @@ void vma_remove_in(struct AddrSpace *as, struct Vma *v) {
         __atomic_store_n(&as->shared_maps, as->shared_maps - 1u, __ATOMIC_RELEASE);
     }
     if (vma_is_keyed(v)) vma_keyed_unlink(as, v);
-    if (v->flags & VMA_FLAG_RETAINS) retain_list_less(as->holds, v->burrow);
+    if (v->flags & VMA_FLAG_RETAINS) retain_list_less(as->holds, v->burrow, current_thread());
 
     if (v->prev) v->prev->next = v->next;
     else         as->vmas      = v->next;

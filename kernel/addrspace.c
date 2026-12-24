@@ -17,6 +17,7 @@
 #include <thylacine/page.h>
 #include <thylacine/proc.h>      // PROC_VMA_MAX / PROC_SHARED_MAP_MAX_PAGES
 #include <thylacine/spinlock.h>
+#include <thylacine/thread.h>
 #include <thylacine/types.h>
 #include <thylacine/vma.h>       // L-3: the last-reference drain lives here now
 
@@ -268,10 +269,11 @@ void addrspace_destroy(struct AddrSpace *as) {
 }
 
 void addrspace_settle(struct AddrSpace *as) {
-    // What this thread removed it sees here; what a peer is removing, the peer settles.
+    // What this thread removed it sees here. What a peer has removed it leaves: the peer may
+    // still be freeing the pages.
     if (!__atomic_load_n(&as->holds, __ATOMIC_RELAXED)) return;
     spin_lock(&as->lock);
-    struct retain_hold *owed = retain_list_owed(&as->holds);
+    struct retain_hold *owed = retain_list_owed(&as->holds, current_thread());
     spin_unlock(&as->lock);
     retain_settle_owed(owed);
 }

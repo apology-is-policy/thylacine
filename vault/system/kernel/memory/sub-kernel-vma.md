@@ -366,7 +366,8 @@ shared-in object, a waterhole, the Proc's own DMA buffer. The claim on its accou
 `AddrSpace.holds` ([[sub-kernel-retention]], [[sub-kernel-addrspace]]). `vma_retain_in` alone sets
 the flag, in the hold of `as->lock` that made the mapping, with a claim the caller took before the
 lock. `vma_remove_in` takes a flagged mapping off its hold; the piece that a cut leaves behind the hole
-is another mapping of the same hold. A fork refuses every kind that has one. It is a
+is another mapping of the same hold. The hold's last mapping leaves it owed by the thread that
+removed it. A fork and a protect refuse every kind that has one. It is a
 `VMA_FLAG_STATE_MASK` bit.
 
 ## Data structures

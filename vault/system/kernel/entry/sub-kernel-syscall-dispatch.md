@@ -1430,7 +1430,7 @@ staging buffers are private by construction. Three shared concerns:
   claims of what they are about to publish while they hold nothing, and on every refusal give
   them back after the reference has gone. All but the import can answer `-T_E_NOMEM` for a claim's
   record alone; the import's is its new handle's. Every call that removes a mapping ends in
-  `addrspace_settle`, past `burrow_free_deferred`.
+  `addrspace_settle`, past `burrow_free_deferred`, which settles what this thread removed.
 
 ### Detach admission is decided by identity (2026-09-16)
 

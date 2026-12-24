@@ -338,9 +338,9 @@ private images since vote 118, shared anonymous memory since vote 119 -- under
 have on the account of the space's Proc, one for each Burrow, under `lock` (MM-2,
 [[sub-kernel-retention]]). A removal under `lock` takes its mapping off the hold, and one that has
 none left stays in the list as owed, because an account may not be touched under this lock.
-`addrspace_settle` takes what is owed out and settles it: whoever removed a mapping calls it once
-the lock is dropped and the removed Burrows are freed. One that forgot would leave the account
-charged until the next that did not, and never refund it early. The final drop of a space
+`addrspace_settle` takes out what the calling thread owes and settles it: whoever removed a mapping
+calls it once the lock is dropped and the removed Burrows are freed. It leaves what a sibling owes,
+whose pages may not be free yet. Nobody makes up for one that forgot: the final drop of a space
 extincts if a hold is still there. `addrspace_destroy` calls
 `burrow_payers_lapse` after `vma_drain_in`: the record-paid Burrows only this
 space held were freed by the drain (refunding a count that dies with the

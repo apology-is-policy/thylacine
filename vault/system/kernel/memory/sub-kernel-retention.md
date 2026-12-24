@@ -64,7 +64,8 @@ The claim (`retain.h`), written December 24 and not yet booted:
 - An object that has grown is charged at its new size to everyone who still has a claim on it.
 - A hold (`retain_hold_new`) is one claim that several references share and the last settles. An
   address space keeps its mappings' holds in `AddrSpace.holds`: a removal under `as->lock` leaves
-  the claim owed, and `addrspace_settle` settles it once the lock is dropped.
+  the claim owed by the thread that removed the mapping, and that thread's `addrspace_settle` settles
+  it once the lock is dropped and the pages are free. A sibling's leaves it alone.
 
 ## Mechanism
 
@@ -137,7 +138,7 @@ Round owed, with the holders of section 16's step (b); see the row in `docs/AUDI
 
 On the host the claim, the accountant and `test_retain.c` run under ASan and UBSan with a lock that
 refuses nesting, allocation and freeing inside; 300 random runs over 14 accounts and 5 objects
-agree with a direct count of the union (4.2 million comparisons), and 42 planted faults are all
+agree with a direct count of the union (4.2 million comparisons), and 43 planted faults are all
 seen. One processor only: two CPUs on one unit are owed to the guest.
 
 ## Seams

@@ -392,30 +392,36 @@ void test_retain_a_list_owes_what_lost_its_last(void) {
     TEST_EXPECT_EQ(kept(a), 7ull, "for two objects");
 
     retain_list_more(list, &x);
-    retain_list_less(list, &x);
-    retain_list_less(list, &x);
-    retain_settle_owed(retain_list_owed(&list));
+    retain_list_less(list, &x, a);
+    retain_list_less(list, &x, a);
+    retain_settle_owed(retain_list_owed(&list, a));
     TEST_EXPECT_EQ(kept(a), 7ull, "one of three mappings of x is left");
-    retain_list_less(list, &y);
-    retain_list_less(list, &x);
+    retain_list_less(list, &y, &y);
+    retain_list_less(list, &x, a);
     retain_object_gone(&x);
     TEST_EXPECT_EQ(kept(a), 7ull, "both are owed and paid for");
+    struct retain_hold *theirs = retain_list_owed(&list, &y);
+    TEST_ASSERT(theirs == h[2] && retain_list_owed(&list, &y) == NULL,
+                "whoever removed y's mapping owes that one and no other");
+    TEST_EXPECT_EQ(kept(a), 7ull, "and pays until it is settled");
+    retain_settle_owed(theirs);
+    TEST_EXPECT_EQ(kept(a), 3ull, "x is owed by somebody who may still be freeing it");
 
     TEST_ASSERT(retain_hold_new((struct retainee){ &x, 9 }, a, &h[3]), "another object there");
     retain_list_file(&list, h[3], &x);
     retain_list_more(list, &x);
-    retain_list_less(list, &x);
-    struct retain_hold *owed = retain_list_owed(&list);
+    retain_list_less(list, &x, a);
+    struct retain_hold *owed = retain_list_owed(&list, a);
     TEST_ASSERT(list == h[3], "the live hold stays");
     retain_settle_owed(owed);
-    TEST_EXPECT_EQ(kept(a), 9ull, "and the owed two are settled");
-    TEST_ASSERT(retain_list_owed(&list) == NULL, "once");
+    TEST_EXPECT_EQ(kept(a), 9ull, "and the owed one is settled");
+    TEST_ASSERT(retain_list_owed(&list, a) == NULL, "once");
     // An owed hold in front of a live one for the same object is passed over.
     TEST_ASSERT(retain_hold_new((struct retainee){ &x, 9 }, a, &h[4]), "a second map of it");
     retain_list_file(&list, h[4], &x);
-    retain_list_less(list, &x);
-    retain_list_less(list, &x);
-    retain_settle_owed(retain_list_owed(&list));
+    retain_list_less(list, &x, a);
+    retain_list_less(list, &x, a);
+    retain_settle_owed(retain_list_owed(&list, a));
     TEST_ASSERT(list == NULL, "an empty list");
     TEST_EXPECT_EQ(kept(a), 0ull, "and nothing paid");
     retain_object_gone(&x);

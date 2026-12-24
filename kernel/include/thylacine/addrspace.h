@@ -298,9 +298,10 @@ void addrspace_private_end(struct AddrSpace *as);
 void addrspace_pin(struct AddrSpace *as);
 void addrspace_unpin(struct AddrSpace *as);
 
-// Settles the claims of the mappings removed so far. Every caller that removed one calls it
-// after dropping as->lock and freeing what the removal handed back, while the space cannot
-// go: the pages must be let go before the account that paid for them stops.
+// Settles the claims of the mappings that this thread has removed. Every caller that removed
+// one calls it after dropping as->lock and freeing what the removal handed back, while the
+// space cannot go: the pages must be let go before the account that paid for them stops.
+// Nobody else will: a claim left owed is fatal when the space goes.
 void addrspace_settle(struct AddrSpace *as);
 
 // Constructor/Proc owner count, excluding kernel pins. Use for process sharing

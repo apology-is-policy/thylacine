@@ -8235,7 +8235,7 @@ static s64 map_shared_for_proc(struct Proc *p, u64 fd_raw, u64 offset, u64 lengt
 
     // Checked against the memory before the round-up, so it cannot wrap.
     u64 vaddr = 0;
-    struct retain_hold *hold;
+    struct retain_hold *hold = NULL;
     if (length_raw > burrow_get_size(v)) {
         rc = -(s64)T_E_INVAL;
     } else if (!retain_hold_new(burrow_retainee(v), p->account, &hold)) {
@@ -8246,11 +8246,14 @@ static s64 map_shared_for_proc(struct Proc *p, u64 fd_raw, u64 offset, u64 lengt
         rc = vma_find_gap(p, length, EXEC_USER_BURROW_BASE, EXEC_USER_BURROW_TOP, &vaddr) != 0
            ? -(s64)T_E_NOMEM
            : burrow_map_waterhole(p, v, vaddr, (size_t)length, prot, offset);
-        if (rc == 0) vma_retain_in(p->as, vaddr, v, hold);
+        if (rc == 0) {
+            vma_retain_in(p->as, vaddr, v, hold);
+            hold = NULL;
+        }
         spin_unlock(&p->as->lock);
-        if (rc != 0) retain_hold_put(hold);
     }
     burrow_unref(v);                                 // the mapping holds its own
+    retain_hold_put(hold);
     return rc < 0 ? rc : (s64)vaddr;
 }
 

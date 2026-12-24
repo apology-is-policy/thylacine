@@ -74,11 +74,13 @@ void retain_hold_put(struct retain_hold *h);
 
 // A list of holds under a lock of the caller's, each found by the object it is for. Filing
 // a hold hands its one reference to the list. A hold that has lost its last stays listed,
-// owed, until the caller takes the owed ones off and settles them with the lock dropped.
+// owed by whoever took that (`by`), until they take what they owe off the list and settle
+// it with the lock dropped. Nobody else may: only they know when the object is let go. `by`
+// is an address no listed object can have.
 void retain_list_file(struct retain_hold **list, struct retain_hold *h, const void *of);
 void retain_list_more(struct retain_hold *list, const void *of);
-void retain_list_less(struct retain_hold *list, const void *of);
-struct retain_hold *retain_list_owed(struct retain_hold **list);
+void retain_list_less(struct retain_hold *list, const void *of, const void *by);
+struct retain_hold *retain_list_owed(struct retain_hold **list, const void *by);
 void retain_settle_owed(struct retain_hold *owed);
 
 u64 retain_over_limit(void);        // claims a limit would have refused, since boot

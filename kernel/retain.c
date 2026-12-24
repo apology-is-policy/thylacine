@@ -23,7 +23,7 @@ struct retain_unit {
 struct retain_hold {
     struct retain_claim claim;      // named from birth
     u32 refs;                       // 0 in a list: owed
-    const void *of;                 // what a list finds it by
+    const void *of;                 // what a list finds it by; once owed, whose it is to settle
     struct retain_hold *next;
 };
 
@@ -287,9 +287,9 @@ void retain_list_file(struct retain_hold **list, struct retain_hold *h, const vo
 }
 
 // Two holds for one object are one account's two claims on it, so either will do. An owed
-// one is skipped: its object may be gone and the address another's.
+// one goes by whose it is, not by its object, which may be gone and the address another's.
 static struct retain_hold *list_find(struct retain_hold *h, const void *of) {
-    while (h && (h->of != of || h->refs == 0u)) h = h->next;
+    while (h && h->of != of) h = h->next;
     if (!h) extinction("retain: no hold in the list for this object");
     return h;
 }
@@ -298,15 +298,16 @@ void retain_list_more(struct retain_hold *list, const void *of) {
     list_find(list, of)->refs++;
 }
 
-void retain_list_less(struct retain_hold *list, const void *of) {
-    list_find(list, of)->refs--;
+void retain_list_less(struct retain_hold *list, const void *of, const void *by) {
+    struct retain_hold *h = list_find(list, of);
+    if (--h->refs == 0u) h->of = by;
 }
 
-struct retain_hold *retain_list_owed(struct retain_hold **list) {
+struct retain_hold *retain_list_owed(struct retain_hold **list, const void *by) {
     struct retain_hold *owed = NULL;
     for (struct retain_hold **at = list; *at;) {
         struct retain_hold *h = *at;
-        if (h->refs != 0u) {
+        if (h->of != by) {
             at = &h->next;
             continue;
         }

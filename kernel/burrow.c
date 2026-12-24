@@ -255,10 +255,6 @@ struct Burrow *burrow_create_pci_mmio(struct KObj_PCI *pci, u32 bar,
     return b;
 }
 
-// P4-Ic5b1b: Wrap a KObj_DMA in a Burrow. Holds a reference on the
-// underlying KObj_DMA so the pinned page chunk survives the caller's
-// eventual handle_close on their KObj_DMA handle. Mirrors
-// burrow_create_mmio's construction-reference pattern.
 struct retainee burrow_retainee(struct Burrow *v) {
     switch (v->type) {
     case BURROW_TYPE_ANON:
@@ -275,6 +271,10 @@ struct retainee burrow_retainee(struct Burrow *v) {
     }
 }
 
+// P4-Ic5b1b: Wrap a KObj_DMA in a Burrow. Holds a reference on the
+// underlying KObj_DMA so the pinned page chunk survives the caller's
+// eventual handle_close on their KObj_DMA handle. Mirrors
+// burrow_create_mmio's construction-reference pattern.
 struct Burrow *burrow_create_dma(struct KObj_DMA *kobj_dma) {
     if (!g_vmo_cache) extinction("burrow_create_dma before burrow_init");
     if (!kobj_dma) return NULL;
