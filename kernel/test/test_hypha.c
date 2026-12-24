@@ -1254,6 +1254,16 @@ static void hs_shorten_child(void *arg) {
     hs_note(hs_call(SYS_WRITE, (u64)e[0], u, 33 * KIB));        // 13
     hs_note(hs_call(SYS_READ, (u64)e[1], u, 64 * KIB));         // 14
     hs_note((s64)__atomic_load_n(&self->bounce_bytes, __ATOMIC_RELAXED));   // 15
+
+    // An end that a failed call had kept would stay open past its last handle.
+    hs_note(hs_call(SYS_CLOSE, (u64)e[0], 0, 0));               // 16
+    hs_note(hs_call(SYS_READ, (u64)e[1], u, 4 * KIB));          // 17
+    hs_note(sys_hypha_for_proc(self, 0, 0, e));                 // 18
+    __atomic_store_n(&self->bounce_bytes, (u64)PROC_BOUNCE_MAX, __ATOMIC_RELAXED);
+    hs_note(hs_call(SYS_READ, (u64)e[1], u, 64 * KIB));         // 19
+    __atomic_store_n(&self->bounce_bytes, 0, __ATOMIC_RELAXED);
+    hs_note(hs_call(SYS_CLOSE, (u64)e[1], 0, 0));               // 20
+    hs_note(hs_call(SYS_WRITE, (u64)e[0], u, 1));               // 21
     self->principal_id = PRINCIPAL_SYSTEM;
     exits("ok");
 }
@@ -1276,6 +1286,12 @@ void test_sys_hypha_calls_are_never_shortened(void) {
     TEST_EXPECT_EQ(g_hs[13], (s64)-T_E_MSGSIZE, "past the largest message: EMSGSIZE");
     TEST_EXPECT_EQ(g_hs[14], (s64)-T_E_AGAIN, "nothing was sent");
     TEST_EXPECT_EQ(g_hs[15], (s64)0, "and every charge was given back");
+    TEST_EXPECT_EQ(g_hs[16], (s64)0, "the end that the failed write went to closes");
+    TEST_EXPECT_EQ(g_hs[17], (s64)0, "and the other reads the end: the write kept nothing");
+    TEST_EXPECT_EQ(g_hs[18], (s64)0, "a second connection");
+    TEST_EXPECT_EQ(g_hs[19], (s64)-T_E_NOMEM, "whose read finds no buffer");
+    TEST_EXPECT_EQ(g_hs[20], (s64)0, "that end closes");
+    TEST_EXPECT_EQ(g_hs[21], (s64)-T_E_PIPE, "and the other can write no more: nor did the read");
 }
 
 // readv and writev of a Linux Proc: one call, one transfer.
