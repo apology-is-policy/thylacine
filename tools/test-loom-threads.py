@@ -21,7 +21,7 @@ sanitizer_cc=load('host_sanitizer_cc','tools/host-sanitizer-cc.py')
 SANITIZERS={'address':sanitizer_cc.SANITIZE,'thread':['-fsanitize=thread','-fno-omit-frame-pointer','-g']}
 
 LOOM=['with_ops','loom_free','loom_ref','loom_unref','loom_drive_moved_locked','loom_post_cqe_locked','loom_post_cqe',
- 'loom_async_complete','loom_complete_inline','loom_chain_done','loom_op_take_locked','loom_op_put_locked','loom_op_adopt',
+ 'loom_async_complete','loom_op_send','loom_complete_inline','loom_chain_done','loom_op_take_locked','loom_op_put_locked','loom_op_adopt',
  'loom_cq_ready','loom_cq_has','loom_cq_reserved','loom_admitted','loom_note_reaps','loom_reap_terminal','loom_rearm_pending',
  'chain_entry_done','chain_entry_failed','chain_pass','loom_chain_drain_admits','loom_reclaim_chain','loom_admit_chain',
  'loom_cqw_cond','loom_fanin_init','loom_fanin_has','loom_fanin_collect','loom_fanin_pump','loom_fanin_hook',
@@ -57,6 +57,8 @@ HELD_SQE=' || l->chain != NULL ||\n                        __atomic_load_n(&sqh-
 # a mutant shows first is chance, so a stall, a failed check and a sanitizer's report all count.
 MUTANTS=[
  ('wake-after','address',40,ANY,[(WAKE,'    spin_unlock(&l->lock);\n    if (posted == 0) poll_wake_deferred(&l->cq_owed);\n')]),
+ ('no-room-said','address',0,ANY,[('    if (status == -T_E_NOSPC && op->closes_owed) status = -T_E_AGAIN;\n','')]),
+ ('owed-unasked','address',0,ANY,[('if (status == -T_E_NOSPC && op->closes_owed) status','if (status == -T_E_NOSPC) status')]),
  ('no-await','thread',40,ANY,[('    poll_deferred_await(&l->cq_owed);\n','')]),
  ('owed-forgotten','address',0,ANY,[('u32 more = loom_drain_sq(l, &owed);','u32 more = 0;')]),
  ('gen-not-moved','address',0,ANY,[('    l->op_free = op;\n    loom_drive_moved_locked(l);\n','    l->op_free = op;\n'),
