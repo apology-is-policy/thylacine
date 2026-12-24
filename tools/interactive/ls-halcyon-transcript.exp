@@ -49,12 +49,13 @@ proc settle {seconds} {
         eof { lc_fail "EOF in the transcript scenario" }
     }
 }
-proc send {args} {
+# Not `send`: that is expect's own, which the library types the login with.
+proc inject {args} {
     global repo qmp
     if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp {*}$args} e]} { lc_fail "qmp-sendtext $args: $e" }
 }
-proc key {chord} { send -k $chord; settle 1 }
-proc type {text} { send $text }
+proc key {chord} { inject -k $chord; settle 1 }
+proc type {text} { inject $text }
 # Wait for one line of the guest's, and give back what it matched.
 proc want {re what {seconds 30}} {
     global expect_out
@@ -78,10 +79,10 @@ proc never {re what seconds} {
 }
 proc to {x y} {
     global W H
-    send -p "abs [expr {((2 * $x + 1) * 32767) / (2 * ($W - 1))}] [expr {((2 * $y + 1) * 32767) / (2 * ($H - 1))}]"
+    inject -p "abs [expr {((2 * $x + 1) * 32767) / (2 * ($W - 1))}] [expr {((2 * $y + 1) * 32767) / (2 * ($H - 1))}]"
     settle 1
 }
-proc button {edge} { send -p "btn left $edge" }
+proc button {edge} { inject -p "btn left $edge" }
 # What a release that ended a selection says, as {row column row column}.
 proc selected {leaf what} {
     set m [want "halcyond: session tile leaf=$leaf selected row \[0-9\]+ column \[0-9\]+ to row \[0-9\]+ column \[0-9\]+\[\r\n\]" $what]
@@ -198,7 +199,7 @@ settle 1
 read_text "a number"
 set at [row_of 75]
 to $X $Y
-send -p "dblclick left"
+inject -p "dblclick left"
 set sel [selected $S "a double click selects"]
 lassign $sel r0 c0 r1 c1
 set word [seq_text $at $sel]
@@ -228,7 +229,7 @@ typing "a drag"
 same drag $text
 fill
 for {set x 700} {$x > 560} {incr x -4} {
-    send -p "abs [expr {((2 * $x + 1) * 32767) / (2 * ($W - 1))}] [expr {((2 * $Y + 1) * 32767) / (2 * ($H - 1))}]"
+    inject -p "abs [expr {((2 * $x + 1) * 32767) / (2 * ($W - 1))}] [expr {((2 * $Y + 1) * 32767) / (2 * ($H - 1))}]"
 }
 regexp {at ([0-9]+),} [want {tapestryd: divider hover pane [0-9]+ track [0-9]+ at [0-9]+,[0-9]+[\r\n]} "the divider between the tiles"] -> EDGE
 set over "tapestryd: pointer shape ResizeHorizontal at $EDGE,[expr {$Y - 60}]\[\r\n\]"
@@ -296,11 +297,11 @@ to 1180 $Y
 type "exit\n"
 want {halcyond: session tile leaf=[0-9]+ exited \(code 0\) -- closing} "the tile beside closes"
 settle 2
-send -p "dblclick left"
+inject -p "dblclick left"
 set rested [selected $S "a click where the pointer rested reaches the tile that is there now"]
 to 1180 [expr {$Y - 60}]
 to 1180 $Y
-send -p "dblclick left"
+inject -p "dblclick left"
 set told [selected $S "a click at a place the tile was told"]
 if {$rested ne $told} { lc_fail "a click under the resting pointer selected {$rested}, and one at that place selects {$told}" }
 typing "a click under a resting pointer"
@@ -333,15 +334,15 @@ lc_pass "a button that nobody let go on the tile ends its drag and is no click"
 type "prowl\n"
 want "halcyond: session tile leaf=$S screenmode -> AltScreen" "prowl takes the screen"
 settle 2
-send -k "ctrl+shift+esc"
+inject -k "ctrl+shift+esc"
 want "halcyond: session tile leaf=$S normal mode" "Ctrl+Shift+Escape reads it"
 type "gg"
 type "vG"
 if {[copy "a program's screen"] < 40} { lc_fail "next to nothing of prowl's screen was copied" }
-send -k "esc"
+inject -k "esc"
 want "halcyond: session tile leaf=$S insert mode" "Escape gives the screen back"
 never "halcyond: session tile leaf=$S screenmode -> Normal" "that Escape reached prowl" 2
-send -k "esc"
+inject -k "esc"
 want "halcyond: session tile leaf=$S screenmode -> Normal" "the next one is prowl's, which quits on it"
 lc_pass "a full-screen program is read and copied from, and keeps its Escape"
 
