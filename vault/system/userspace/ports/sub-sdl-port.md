@@ -30,7 +30,7 @@ hazards: []
 abis: [abi-caps]
 design: ["docs/LLVM-DESIGN.md", "docs/GPU-DESIGN.md"]
 created: 2026-09-07
-updated: 2026-12-16
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -68,6 +68,16 @@ spaces. Window recreation restores the title, the dynamic frame intent and the
 FRAME arm before new frames are published; otherwise a DOS mode change silently
 creates an untitled, throttle-eligible surface that paces on a timeout. The session DOSBox gate captures the
 native pane and zoom and requires keyboard exit back to the shell.
+
+**A window's pixels are paid for by its program** (2026-12-24; TAPESTRY.md 18.3a).
+`tap_write_funded` sends the two lines that have the compositor allocate, `create` and
+`resize`: it sets the weave's pages aside on the program's account with a voucher, adds the
+word `fund=`, and closes the voucher after the answer, whatever it was. It is [[sub-libtapestry]]'s
+`send_funded` in C. A refused reservation fails the open or the reweave with nothing
+sent. Only `EBADF`, `ENOSPC` and `EAGAIN` from the voucher send the line without the word.
+`THYLA_WEAVE_SLOTS` and the word's form are [[sub-libhalcyon]]'s `fund`, and
+`tools/test-sdl-tap.py` fails the build when one end moves alone. In the guest `sdl-probe`
+reads its account before, during and after its window (scenario `tapestry-storage`).
 
 **One window per process** (`:174-176`): the compositor session is
 process-scoped, so a second `CreateWindow` is refused.

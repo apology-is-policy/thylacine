@@ -177,8 +177,8 @@ again. One offer for each acknowledged size; hiding the pane ends the wait too. 
 [[spec-tapestry-storage]] this is an offer that lapses and a new one, which the model has.
 
 Witnesses: the host tests `a_resume_at_another_size_is_offered_again_after_the_new_one` and
-`hiding_ends_the_wait_for_a_size`, four planted faults, each red; in the guest `tapestry-storage`, whose probe reads
-its own account beside each step.
+`hiding_ends_the_wait_for_a_size`, four planted faults, each red; in the guest `tapestry-storage`, whose storage probe and
+`sdl-probe` read their own account beside each step.
 
 ## Ordered ownership journal
 

@@ -46,6 +46,11 @@
 #define THYLA_TRECT_LEN     16
 #define THYLA_TPRESENT_V1   1
 
+/* What the two ends agree on about paying for a weave (libhalcyon::fund):
+ * its slots, and the length of " fund=" with sixteen hex digits. */
+#define THYLA_WEAVE_SLOTS   3
+#define THYLA_FUND_WORD     22
+
 /* A decoded 24-byte tevent record (TAPESTRY.md section 18.4). */
 typedef struct ThylaEvent {
     uint16_t kind;
@@ -80,7 +85,8 @@ typedef struct ThylaTap {
 int thyla_tap_display_size(uint32_t *w, uint32_t *h);
 
 /* Connect a fresh session and create a w x h surface (mapped, slot 0
- * zeroed by the server). Returns 0 or -1 (everything rolled back). */
+ * zeroed by the server), whose pixels this program's memory account pays for,
+ * as those of a reweave. Returns 0 or -1 (everything rolled back). */
 int thyla_tap_open(ThylaTap *t, uint32_t w, uint32_t h);
 
 /* Pixels of the draw slot: w*h little-endian 0xAARRGGBB words. */

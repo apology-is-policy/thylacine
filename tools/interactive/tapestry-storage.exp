@@ -1,18 +1,33 @@
 #!/usr/bin/expect -f
-# Console boot: real generation-bound surface protocol and library handling.
+# Console boot: real generation-bound surface protocol and library handling, and who pays for
+# the pixels (TAPESTRY.md 18.3a), asked of an SDL program and of the storage probe. Both are
+# heard before either fails the scenario.
 set ::env(THYLACINE_ACCEL) hvf
 source [file join [file dirname [info script]] lib.exp]
+set bad {}
+set told {}
 lc_boot
 lc_login michael correct-horse-battery-staple-v1
+lc_send "/bin/sdl-probe"
+lc_within 60 {
+    -re {sdl-probe: PASS[^\r\n]*[\r\n]} {lc_pass "an SDL program pays for its window, for as long as it has one"}
+    -re {sdl-probe: FAIL[^\r\n]*[\r\n]} {lappend bad [string trim $expect_out(0,string)]}
+    -re {EXTINCTION:} {lc_extinction_fail "kernel extinction at the SDL program"}
+    timeout {lc_fail "the SDL program never finished (60s)"}
+    eof {lc_fail "unexpected EOF at the SDL program"}
+}
 lc_send "kaua-term-probe --storage"
 expect {
-    -ex "FUND resume at another size PASS" {lc_pass "a resume that was paid for at another size is offered again"; exp_continue}
-    -ex "FUND refusals PASS" {lc_pass "the asker pays, and a voucher that does not pay gets nothing"; set funded 1; exp_continue}
-    -ex "storage-probe: PASS" {lc_pass "live Tapestry storage generations and retry"}
-    -re {storage-probe: FAIL[^\r\n]*\r?\n} {lc_fail "storage protocol probe failed"}
+    -ex "FUND resume at another size PASS" {lappend told resume; lc_pass "a resume that was paid for at another size is offered again"; exp_continue}
+    -ex "FUND refusals PASS" {lappend told refusals; lc_pass "the asker pays, and a voucher that does not pay gets nothing"; exp_continue}
+    -ex "storage-probe: PASS" {lappend told all; lc_pass "live Tapestry storage generations and retry"}
+    -re {storage-probe: FAIL[^\r\n]*[\r\n]} {lappend bad [string trim $expect_out(0,string)]}
+    -re {EXTINCTION:} {lc_extinction_fail "kernel extinction at the storage probe"}
     timeout {lc_fail "storage protocol probe timed out"}
+    eof {lc_fail "unexpected EOF at the storage probe"}
 }
-if {![info exists funded]} {lc_fail "the storage probe did not come to who pays"}
+if {[llength $bad]} {lc_fail [join $bad "; "]}
+if {$told ne {resume refusals all}} {lc_fail "the storage probe passed without all of its parts: $told"}
 lc_run_expect "echo storage-shell-live | tr a-z A-Z" "STORAGE-SHELL-LIVE"
 lc_quit
 exit 0

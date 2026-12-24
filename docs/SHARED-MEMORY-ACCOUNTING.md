@@ -1037,7 +1037,8 @@ freed. Section 5's expiry is these three: there is no clock.
 
 A program that has tapestryd allocate a surface's pixels pays for them, by a word on the three ctl
 lines that allocate (TAPESTRY.md 18.3a). libtapestry sets aside what the weave takes on the
-program's own account, names the voucher in the line, and closes it with the answer. A refused
+program's own account, names the voucher in the line, and closes it with the answer. The SDL port's client,
+`thyla_tap`, does the same in C, and `tools/test-sdl-tap.py` holds the two to one word and one size. A refused
 reservation ends there, and tapestryd does not pay in place of a voucher that does not. The retention claim of the server's own handle and mapping stays on
 the server's account for every client's surface; step (e) says what bounds that.
 
@@ -1048,8 +1049,15 @@ holds for the programs that use the library and not against one that writes the 
 ### Owed
 
 A GPU buffer (`FUND_GPU_BO`) that a client has tapestryd allocate still comes without a voucher: they
-are many and small, so one voucher for a context, topped up, is the shape. SDL's port speaks the
-display protocol by itself and sends none either.
+are many and small, so one voucher for a context, topped up, is the shape. The line that makes a
+buffer would name it with the same word. A client keeps one for its context, draws on it buffer by
+buffer, and makes the next when what is left is less than the next buffer takes.
+
+What a line without a voucher may get. `halcyon layout restore` still sends one, for a placeholder that
+lives for a moment, and the test programs send some. Two forms, neither decided: tapestryd refuses
+such a line, which is plain, and lets a session whose programs fill their connection with 64
+vouchers stop its own windows; or a connection has a small allowance of pixels nobody paid for,
+which serves those lines and needs a number.
 
 A limit in `CLASS_ALLOC` that also binds what a program allocates for itself. Section 10 puts
 class-aware allocation in MM-2, and none of the steps (a) to (e) has it.

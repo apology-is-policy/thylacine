@@ -11,6 +11,7 @@
 #include <string.h>
 #include <time.h>
 
+#include <thyla/account.h>
 #include <thyla/syscall.h>
 
 /* ---- tiny text helpers (the protocol's ctl/geometry lines) ---------- */
@@ -53,6 +54,52 @@ static long tap_read_all(long fd, char *buf, unsigned long cap)
 {
     long n = t_read(fd, buf, cap);
     return n < 0 ? -1 : n;
+}
+
+/* ---- who pays for the pixels (TAPESTRY.md 18.3a) -------------------- */
+
+/* The bytes of the one object that holds a w x h weave, which the voucher
+ * sets aside: libhalcyon::fund::weave_bytes. No weave is as large as the
+ * sizes that would wrap. */
+static uint64_t tap_weave_bytes(uint32_t w, uint32_t h)
+{
+    uint64_t row = (uint64_t)w * 4;
+    if (h != 0 && row > UINT64_MAX / 4 / h)
+        return UINT64_MAX;
+    return ((row * h + 4095) & ~(uint64_t)4095) * THYLA_WEAVE_SLOTS;
+}
+
+static long tap_voucher(unsigned long op, struct t_account_voucher_rec *r)
+{
+    r->h.version = T_ACCOUNT_VERSION;
+    r->h.size = sizeof(*r);
+    return t_account(T_ACCOUNT_SELF, op, r, sizeof(*r));
+}
+
+/* Sends the line cmd..p, which has the compositor allocate a w x h weave, and
+ * pays for it: libtapestry's send_funded. The caller has left
+ * THYLA_FUND_WORD bytes after p. Returns the write's result, or the errno of a
+ * reservation that was refused: then nothing is sent, because the compositor
+ * would pay for what this program may not have. */
+static long tap_write_funded(long ctl, uint32_t w, uint32_t h, char *cmd, char *p)
+{
+    struct t_account_voucher_rec v = { .conn = (int)ctl, .cls = T_CLASS_ALLOC,
+                                       .bytes = tap_weave_bytes(w, h) };
+    long rc = tap_voucher(T_VOUCHER_CREATE, &v);
+    if (rc == 0) {
+        memcpy(p, " fund=", 6);
+        p += 6;
+        for (int shift = 60; shift >= 0; shift -= 4)
+            *p++ = "0123456789abcdef"[(v.id >> shift) & 15];
+    } else if (rc != -EBADF && rc != -ENOSPC && rc != -EAGAIN) {
+        return rc; /* those three: no voucher can be had here, whoever asks */
+    }
+    long sent = t_write(ctl, cmd, (size_t)(p - cmd));
+    if (rc == 0) {
+        struct t_account_voucher_rec done = { .conn = (int)ctl, .id = v.id };
+        (void)tap_voucher(T_VOUCHER_CLOSE, &done);
+    }
+    return sent;
 }
 
 /* ---- the surface path (surface/<id>/<leaf>) ------------------------- */
@@ -139,14 +186,14 @@ int thyla_tap_open(ThylaTap *t, uint32_t w, uint32_t h)
 
     /* create W H */
     {
-        char cmd[40];
+        char cmd[40 + THYLA_FUND_WORD];
         char *p = cmd;
         memcpy(p, "create ", 7);
         p += 7;
         p = tap_fmt_u32(p, w);
         *p++ = ' ';
         p = tap_fmt_u32(p, h);
-        if (t_write(t->ctl, cmd, (size_t)(p - cmd)) < 0)
+        if (tap_write_funded(t->ctl, w, h, cmd, p) < 0)
             goto fail;
     }
 
@@ -339,7 +386,7 @@ int thyla_tap_reweave(ThylaTap *t, uint32_t w, uint32_t h, uint16_t serial)
 {
     /* resize W H <serial>: the Rwrite is the server's generation fence. */
     {
-        char cmd[48];
+        char cmd[48 + THYLA_FUND_WORD];
         char *p = cmd;
         memcpy(p, "resize ", 7);
         p += 7;
@@ -348,9 +395,9 @@ int thyla_tap_reweave(ThylaTap *t, uint32_t w, uint32_t h, uint16_t serial)
         p = tap_fmt_u32(p, h);
         *p++ = ' ';
         p = tap_fmt_u32(p, serial);
-        long rc = t_write(t->ctl, cmd, (size_t)(p - cmd));
+        long rc = tap_write_funded(t->ctl, w, h, cmd, p);
         if (rc < 0)
-            return rc == -11 ? -2 : -1; /* -EAGAIN = stale serial */
+            return rc == -EAGAIN ? -2 : -1; /* a stale serial */
     }
 
     /* Fresh weave fid (the old fid's kernel-side map binding is pinned to

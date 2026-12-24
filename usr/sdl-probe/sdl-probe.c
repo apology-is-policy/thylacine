@@ -8,7 +8,8 @@
  * G-0 screendump family: TL red / TR green / BL blue / BR white) plus an
  * animated sweep bar (proves REPEATED presents + the recycle gate), pumps
  * events each frame (proves the pump thread + non-blocking PumpEvents),
- * then tears down cleanly.
+ * then tears down cleanly. The window's pixels are on this program's memory
+ * account while it stands, and off it afterwards (TAPESTRY.md 18.3a).
  *
  * Output contract (greppable, the probe convention):
  *   "sdl-probe: PASS driver=thylacine WxH frames=N"  on success
@@ -19,6 +20,8 @@
 #include <string.h>
 
 #include <SDL.h>
+#include <thyla/account.h>
+#include <thyla/syscall.h>
 
 #define PROBE_W 640
 #define PROBE_H 400
@@ -28,6 +31,35 @@ static int fail(const char *stage)
 {
     printf("sdl-probe: FAIL %s: %s\n", stage, SDL_GetError());
     return 1;
+}
+
+/* Waits until the account's allocations hold at least `least` and at most `most`
+ * bytes and nothing is set aside: its other programs may have a voucher of their
+ * own for a moment, and the compositor may let go a moment after the window has
+ * gone. Returns what they hold, or 0 when that does not come within 5 s, and says
+ * so. */
+static unsigned long long paid(const char *when, unsigned long long least, unsigned long long most)
+{
+    struct t_account_query q;
+    const struct t_account_class *c = &q.c[T_CLASS_ALLOC];
+    long rc = 0;
+    int ms;
+    for (ms = 0; ms < 5000; ms++) {
+        memset(&q, 0, sizeof(q));
+        q.h.version = T_ACCOUNT_VERSION;
+        q.h.size = sizeof(q);
+        rc = t_account(T_ACCOUNT_SELF, T_ACCOUNT_QUERY, &q, sizeof(q));
+        if (rc != 0) {
+            break;
+        }
+        if (c->used >= least && c->used <= most && c->reserved == 0) {
+            return c->used;
+        }
+        SDL_Delay(1);
+    }
+    printf("sdl-probe: FAIL pixels %s: rc %ld, %llu bytes on the account and %llu set aside, "
+           "wanted %llu to %llu and none\n", when, rc, c->used, c->reserved, least, most);
+    return 0;
 }
 
 int main(int argc, char **argv)
@@ -47,12 +79,15 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    unsigned long long without = paid("before the window", 1, ~0ull), with = 0, weave = 0;
+    if (!without) {
+        return 1;
+    }
     SDL_Window *win = SDL_CreateWindow("sdl-probe",
                                        SDL_WINDOWPOS_UNDEFINED,
                                        SDL_WINDOWPOS_UNDEFINED,
                                        PROBE_W, PROBE_H, 0);
     if (!win) {
-        SDL_Quit();
         return fail("window");
     }
 
@@ -60,11 +95,16 @@ int main(int argc, char **argv)
     for (; frames < PROBE_FRAMES; frames++) {
         SDL_Surface *s = SDL_GetWindowSurface(win);
         if (!s) {
-            SDL_DestroyWindow(win);
-            SDL_Quit();
             return fail("surface");
         }
         int w = s->w, h = s->h;
+        if (!with) {
+            weave = 3ull * (((unsigned long long)w * h * 4 + 4095) / 4096 * 4096);
+            with = paid("in the window", without + weave, ~0ull);
+            if (!with) {
+                return 1;
+            }
+        }
         SDL_Rect tl = { 0, 0, w / 2, h / 2 };
         SDL_Rect tr = { w / 2, 0, w - w / 2, h / 2 };
         SDL_Rect bl = { 0, h / 2, w / 2, h - h / 2 };
@@ -82,8 +122,6 @@ int main(int argc, char **argv)
         SDL_FillRect(s, &bar, SDL_MapRGB(s->format, 0x00, 0x00, 0x00));
 
         if (SDL_UpdateWindowSurface(win) != 0) {
-            SDL_DestroyWindow(win);
-            SDL_Quit();
             return fail("present");
         }
 
@@ -114,9 +152,12 @@ done:
             SDL_Delay(1000);
         }
     }
+    SDL_DestroyWindow(win);
+    if (!paid("after the window", 1, with - weave / 2)) {
+        return 1;
+    }
+    SDL_Quit();
     printf("sdl-probe: PASS driver=thylacine %dx%d frames=%d\n",
            PROBE_W, PROBE_H, frames);
-    SDL_DestroyWindow(win);
-    SDL_Quit();
     return 0;
 }

@@ -787,7 +787,8 @@ record changes.
 
 - The client sets aside what the weave takes, `libhalcyon::fund::weave_bytes(W, H)`, three slots of whole
   pages, sends the line, and closes the voucher when the answer comes. libtapestry does this for
-  every surface, and no program changes. What the compositor did not take goes back.
+  every surface and the SDL port's client for every window, and no program changes. What the
+  compositor did not take goes back.
 - The compositor allocates with the voucher or not at all. A number that is none of this
   connection's, a malformed word, a second one, or one on a line that allocates nothing is
   `E_INVAL`; a voucher for less than the weave is `E_NOMEM`. It never pays in place of a voucher that does not.

@@ -12,6 +12,7 @@ pinned-by:
 mirrors:
   - "tools/interactive/ls-halcyon-modes.exp (EXTINCTION: only — modal status and focus witness)"
   - "tools/interactive/ls-halcyon-hidden-storage.exp"
+  - "tools/interactive/tapestry-storage.exp (EXTINCTION: only -- an SDL program and the storage probe, and who pays for their pixels)"
   - "tools/interactive/ls-halcyon-storage-output.exp"
   - "tools/interactive/ls-halcyon-clipboard-pty-capacity.exp"
   - "tools/interactive/ls-halcyon-clipboard.exp"
@@ -156,7 +157,7 @@ literal-mentions:
   - "tools/interactive/go8d.exp (a prose note)"
   - "tools/check-console-lines.py (exempts the base line by its text; a reword only drops the exemption, and the check then fails)"
 created: 2026-08-01
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## The surface
 
