@@ -2039,6 +2039,20 @@ fn a_datagram_in_pieces() {
     assert_eq!(p.lock().0.mapped, 0);
 }
 
+/// A datagram socket's connect only names the peer: it waits for nothing, not even for room
+/// to send, which this one has none of, since nobody answers for the address it sent to.
+#[test]
+fn a_datagram_socket_does_not_dial() {
+    let _p = one();
+    let s = socket(DGRAM | NONBLOCK);
+    assert_eq!(connect(s, [10, 0, 0, 9], 5000), Ok(0));
+    let sent = (0..99).take_while(|_| send(s, b"x", 0).is_ok()).count();
+    assert!(sent > 0 && sent < 99);
+    assert_eq!((send(s, b"x", 0), poll(s, POLLOUT, 0)), (Err(EAGAIN), 0));
+    assert_eq!(connect(s, THERE, 5000), Ok(0));
+    assert_eq!((peer(s), poll(s, POLLOUT, 0)), (Ok((THERE, 5000)), 0));
+}
+
 #[test]
 fn a_connected_datagram_socket() {
     let p = one();
