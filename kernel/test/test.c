@@ -853,6 +853,18 @@ void test_proc_adopt(struct Proc *p, struct MemoryAccount *a) {
     p->account = a;
 }
 
+bool test_proc_own_account(struct Proc *p) {
+    struct MemoryAccount *a = account_child(account_root());
+    if (!a) return false;
+    test_proc_adopt(p, a);
+    account_unref(a);
+    return true;
+}
+
+u64 test_proc_retains(struct Proc *p) {
+    return account_used(p->account, CLASS_RETAIN);
+}
+
 struct test_retained test_retained_now(void) {
     struct test_retained l;
     retain_live_for_test(&l.units, &l.members, &l.holds);
@@ -2098,6 +2110,7 @@ struct test_case g_tests[] = {
     { "retain.prepare_sets_aside_all_or_nothing", test_retain_prepare_sets_aside_all_or_nothing, false, NULL },
     { "retain.a_grown_object_is_charged_at_its_size", test_retain_a_grown_object_is_charged_at_its_size, false, NULL },
     { "retain.a_name_can_be_taken_back", test_retain_a_name_can_be_taken_back, false, NULL },
+    { "retain.a_claim_from_anothers"  , test_retain_a_claim_from_anothers,   false, NULL },
     { "retain.a_hold_is_one_claim_for_many", test_retain_a_hold_is_one_claim_for_many, false, NULL },
     { "retain.a_list_owes_what_lost_its_last", test_retain_a_list_owes_what_lost_its_last, false, NULL },
     { "retain.a_hold_refused_leaves_nothing", test_retain_a_hold_refused_leaves_nothing, false, NULL },
@@ -4316,6 +4329,9 @@ struct test_case g_tests[] = {
     { "mycelium.loops_end",                                   test_mycelium_loops_end,                           false, NULL },
     { "mycelium.release_gives_way",                          test_mycelium_release_gives_way,                    false, NULL },
     { "mycelium.an_end_on_itself",                           test_mycelium_an_end_on_itself,                     false, NULL },
+    { "mycelium.a_refused_claim_changes_nothing",            test_mycelium_a_refused_claim_changes_nothing,      false, NULL },
+    { "mycelium.the_offer_may_go_between_the_looks",         test_mycelium_the_offer_may_go_between_the_looks,   false, NULL },
+    { "mycelium.a_maker_gone_still_settles",                 test_mycelium_a_maker_gone_still_settles,           false, NULL },
     { "mycelium.a_claimed_end_is_its_holders",               test_mycelium_a_claimed_end_is_its_holders,         false, NULL },
     { "mycelium.long_chain",                                  test_mycelium_long_chain,                          false, NULL },
     { "mycelium.exit_ends_offers_before_it_is_seen",          test_mycelium_exit_ends_offers_before_it_is_seen,  false, NULL },

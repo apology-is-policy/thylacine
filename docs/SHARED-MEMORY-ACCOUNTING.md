@@ -853,12 +853,24 @@ two of this section's own: a claim kept in the object, and a chain charged only 
 | Weft share slot | the sharer's, from `weft_share_register` until the claimant has its own | written |
 | Weft binding | hold in the binding, the mapper's account | written |
 | Loom registered buffer, private fixed buffer, pool member, per-operation pin | one hold for each table entry, which the operations share | written |
-| Waterhole and hypha descriptors, unclaimed offers | on the events of the held count: a file entering a table, and `handle_held_gone` | owed |
-| A fork's copy of a table, an endowed child | taken for the child's table before the child can run | owed |
+| Waterhole and hypha descriptors, unclaimed offers | one for each file and table, on the events of the held count: the file's first slot in the table, and the last slot or offer to let it go | written |
+| A fork's copy of a table, an endowed child | one for each file, on the child's account, before the child can run | written |
 | Shared anonymous memory in more than one space | with the fork that shares it | step (d) |
 | Burrow handle | no call makes one; its first maker owes it | none |
 | Exec image cache, vDSO, file pages | none: the system cache account pays (section 3) | none |
 | Device window (`HOSTMEM`, `MMIO`) | none: no RAM (section 7) | none |
+
+A file's Dev says through one hook, `Dev.held`, how many pages it keeps and where the claims on
+them are, so the held count of I-32 and the claims cannot disagree about either. A waterhole's
+claims are on its Burrow: a process that has a descriptor and a mapping pays once.
+
+A process that claims an offer pays before the offer's maker stops, and it may hold nothing yet
+when it is asked to. It therefore looks at the offer twice. The first look, under the locks,
+names the maker's claim on each file, which keeps the unit though not the file. Claims of its
+own are made from those names under no lock (`retain_from`). The second look finds the same
+offer at the same end again, by its number, which no box uses twice, and installs; if the offer
+or the end has gone meanwhile the new claims are settled and the call says so. The release of
+an offer can outlast its maker's process: the maker's claims keep its account until then.
 
 A reaper's zero Burrow, which a binding pins in place of a dead server's buffer, has no claim:
 it is the client's private memory, and unmapping it frees its pages whoever pins it.

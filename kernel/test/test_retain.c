@@ -298,6 +298,55 @@ void test_retain_a_name_can_be_taken_back(void) {
     TEST_ASSERT(test_retained_same(&was), "a claim settled twice or unnamed after is nothing");
 }
 
+// A claim made from somebody else's, whose holder and object are gone by then: what an offer's
+// claimer does (kernel/mycelium.c).
+void test_retain_a_claim_from_anothers(void) {
+    struct test_retained was = test_retained_now();
+    struct MemoryAccount *a = account_child(account_root()), *b = account_child(account_root());
+    TEST_ASSERT(a && b, "two accounts");
+    struct retain_unit *obj = NULL;
+    TEST_EXPECT_EQ(take(&obj, 7, a), 0u, "one holds an object");
+    struct retain_claim c[5];
+    for (u32 i = 0; i < 5; i++) c[i] = name(&obj, a);
+    drop(&obj, a);
+    retain_object_gone(&obj);
+    u64 none = kept(a);
+    account_unref(a);
+
+    static const struct { const char *cache; u32 skip; } at[3] = {
+        { "retain_unit", 0 }, { "retain_member", 0 }, { "retain_member", 1 },
+    };
+    u32 refused = 0;
+    for (u32 i = 0; i < 3; i++) {
+        kmem_cache_test_refuse(at[i].cache, at[i].skip);
+        bool ok = retain_from(&c[i], b);
+        if (kmem_cache_test_refused() && !ok && !c[i].unit && !c[i].account && kept(b) == 0u) refused++;
+    }
+    bool one = retain_from(&c[3], b);
+    u64  p1  = kept(b);
+    bool two = retain_from(&c[4], b);
+    u64  p2  = kept(b);
+    retain_settle(&c[3]);
+    u64  p3  = kept(b);
+    retain_settle(&c[4]);
+    u64  p4  = kept(b);
+
+    struct retain_claim nothing = { 0 }, missed = { .unit = NULL, .account = b };
+    u64  unpaired = account_unpaired();
+    bool free0 = retain_from(&nothing, b) && !nothing.account && account_unpaired() == unpaired;
+    bool miss  = retain_from(&missed, b) && !missed.account && account_unpaired() == unpaired + 1u;
+    was.unpaired += miss;
+    account_unref(b);
+
+    TEST_EXPECT_EQ(none, 0ull, "which has gone, and its holder's claim with it");
+    TEST_EXPECT_EQ(refused, 3u, "refused at each allocation it names nothing and costs nothing");
+    TEST_ASSERT(one && p1 == 7u, "another claims what it was, on its own account");
+    TEST_ASSERT(two && p2 == 7u && p3 == 7u && p4 == 0u, "twice for the price of one, until the last");
+    TEST_ASSERT(free0, "from no claim on an object without pages: none");
+    TEST_ASSERT(miss, "from one that was never taken: counted, and none");
+    TEST_ASSERT(test_retained_same(&was), "and nothing is left");
+}
+
 void test_retain_a_hold_is_one_claim_for_many(void) {
     struct test_retained was = test_retained_now();
     struct MemoryAccount *a = account_child(account_root());

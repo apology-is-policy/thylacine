@@ -55,6 +55,10 @@ struct retain_claim retain_name(struct retainee r, struct MemoryAccount *a);
 void retain_settle(struct retain_claim *c);
 // A claim named and then kept after all.
 void retain_unname(struct retain_claim *c);
+// A claim of `a`'s own on what c names, for a caller that has somebody else's claim named and
+// may not hold the object: it can be let go at any moment, and the unit cannot. c names the
+// new claim afterwards; false, with nothing named, for want of memory.
+bool retain_from(struct retain_claim *c, struct MemoryAccount *a);
 
 // The object is being freed, under any lock. Claims named before may still be settled.
 void retain_object_gone(struct retain_unit **slot);

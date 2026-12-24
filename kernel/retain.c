@@ -113,9 +113,31 @@ static void unit_resize(struct retain_unit *u, u64 pages) {
     u->pages = pages;
 }
 
+// One more claim on u for a and everything above it, under the tree lock. How many of them it
+// put past their limit.
+static unsigned unit_claim(struct retain_unit *u, struct MemoryAccount *a, struct retain_spares *s) {
+    unsigned over = 0;
+    for (struct MemoryAccount *up = a; up; up = up->parent) {
+        struct retain_member *m = *member_link(u, up);
+        if (!m) {
+            m = s->members;
+            if (!m) extinction("retain: a claim without spares");
+            s->members = m->next;
+            account_ref(up);
+            m->account = up;
+            m->next = u->members;
+            u->members = m;
+            __atomic_fetch_add(&u->refs, 1u, __ATOMIC_RELAXED);
+            if (account_retain_charge(up, u->pages)) over++;
+        }
+        m->claims++;
+    }
+    if (over) __atomic_fetch_add(&g_over_limit, 1u, __ATOMIC_RELAXED);
+    return over;
+}
+
 unsigned retain_take(struct retainee r, struct MemoryAccount *a, struct retain_spares *s) {
     if (r.pages == 0u) extinction("retain_take of an object that keeps nothing");
-    unsigned over = 0;
     irq_state_t irq = account_tree_lock();
     struct retain_unit *u = *r.slot;
     if (!u) {
@@ -128,23 +150,8 @@ unsigned retain_take(struct retainee r, struct MemoryAccount *a, struct retain_s
     } else if (u->pages != r.pages) {
         unit_resize(u, r.pages);
     }
-    for (struct MemoryAccount *up = a; up; up = up->parent) {
-        struct retain_member *m = *member_link(u, up);
-        if (!m) {
-            m = s->members;
-            if (!m) extinction("retain_take without spares");
-            s->members = m->next;
-            account_ref(up);
-            m->account = up;
-            m->next = u->members;
-            u->members = m;
-            __atomic_fetch_add(&u->refs, 1u, __ATOMIC_RELAXED);
-            if (account_retain_charge(up, u->pages)) over++;
-        }
-        m->claims++;
-    }
+    unsigned over = unit_claim(u, a, s);
     account_tree_unlock(irq);
-    if (over) __atomic_fetch_add(&g_over_limit, 1u, __ATOMIC_RELAXED);
     return over;
 }
 
@@ -169,6 +176,28 @@ struct retain_claim retain_name(struct retainee r, struct MemoryAccount *a) {
 void retain_unname(struct retain_claim *c) {
     if (c->unit) unit_unref(c->unit, 1u);
     *c = (struct retain_claim){ 0 };
+}
+
+// The reference that the name took keeps the unit, whatever its object and the claim it was
+// named for have come to, and stays as the new name's.
+bool retain_from(struct retain_claim *c, struct MemoryAccount *a) {
+    if (!c->account) return true;   // nothing to pay for
+    if (!c->unit) {
+        account_count_unpaired();   // the claim it was named for was never taken
+        *c = (struct retain_claim){ 0 };
+        return true;
+    }
+    struct retain_spares s;
+    if (!retain_prepare(&s, a)) {
+        retain_unname(c);
+        return false;
+    }
+    irq_state_t irq = account_tree_lock();
+    (void)unit_claim(c->unit, a, &s);
+    account_tree_unlock(irq);
+    retain_spares_free(&s);
+    c->account = a;
+    return true;
 }
 
 void retain_settle(struct retain_claim *c) {

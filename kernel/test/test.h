@@ -259,6 +259,11 @@ void test_proc_free_drained(struct Proc *p);
 // the Proc's life. Takes a reference of its own, and only on a Proc that holds nothing yet.
 struct MemoryAccount;
 void test_proc_adopt(struct Proc *p, struct MemoryAccount *a);
+// The same with a new account that only p refers to, so that what p's claims cost can be
+// read on it. False when there is no memory for one.
+bool test_proc_own_account(struct Proc *p);
+// The pages that the claims on p's account cost.
+u64 test_proc_retains(struct Proc *p);
 
 // Everything the retention claims have out, and the refunds nobody had paid for. The suite
 // runs alone, so what differs across one test is that test's. An account costs the root a

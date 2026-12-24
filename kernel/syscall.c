@@ -1785,10 +1785,15 @@ static s64 waterhole_resize_for_proc(struct Proc *p, struct Spoor *c, u64 old, u
     rc = handle_held_reserve(p, pages);
     if (rc < 0)                                      return rc;
     gift.memory = burrow_create_waterhole((size_t)size, proc_resource_exempt(p));
-    rc = gift.memory ? handle_held_give(p, c, pages, waterhole_give, &gift) : -T_E_NOMEM;
+    struct retainee own = gift.memory ? burrow_retainee(gift.memory) : (struct retainee){ 0 };
+    bool paid = gift.memory && retain(own, p->account);
+    rc = paid ? handle_held_give(p, c, pages, waterhole_give, &gift) : -T_E_NOMEM;
     if (rc < 0) {
+        struct retain_claim none = { 0 };
+        if (paid) none = retain_name(own, p->account);
         if (gift.memory) burrow_unref(gift.memory);
         handle_held_unreserve(p, pages);
+        retain_settle(&none);
     }
     return rc;
 }

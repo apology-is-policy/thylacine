@@ -13,6 +13,7 @@
 #include <thylacine/errno.h>
 #include <thylacine/handle.h>
 #include <thylacine/hypha.h>
+#include <thylacine/memaccount.h>
 #include <thylacine/mycelium.h>
 #include <thylacine/page.h>
 #include <thylacine/proc.h>
@@ -26,6 +27,7 @@
 #include "../../arch/arm64/exception.h"
 #include "../../arch/arm64/timer.h"
 #include "../../arch/arm64/uaccess.h"
+#include "../../mm/slub.h"
 
 #define MY_R    RIGHT_READ
 #define MY_RW   (RIGHT_READ | RIGHT_WRITE)
@@ -39,6 +41,7 @@ static bool                g_my_told;
 
 struct my_books {
     u64 offers, files, hyphae, holes, spoors;
+    struct test_retained claims;
 };
 static struct my_books my_read(void) {
     return (struct my_books){
@@ -47,28 +50,34 @@ static struct my_books my_read(void) {
         .hyphae = hypha_total_allocated() - hypha_total_freed(),
         .holes  = waterhole_total_allocated() - waterhole_total_freed(),
         .spoors = spoor_total_allocated() - spoor_total_freed(),
+        .claims = test_retained_now(),
     };
 }
 static bool my_books_are(const struct my_books *b) {
     struct my_books n = my_read();
     return n.offers == b->offers && n.files == b->files && n.hyphae == b->hyphae &&
-           n.holes == b->holes && n.spoors == b->spoors;
+           n.holes == b->holes && n.spoors == b->spoors && test_retained_same(&b->claims);
 }
 
-static struct Proc *my_proc(u32 budget) {
-    struct Proc *p = proc_alloc();
-    if (!p) return NULL;
-    p->principal_id = 0x1234u;
-    p->page_budget  = budget;
-    return p;
-}
 static void my_end(struct Proc *p) {
     if (!p) return;
     p->state = PROC_STATE_ZOMBIE;
     proc_free(p);
 }
+static struct Proc *my_proc(u32 budget) {
+    struct Proc *p = proc_alloc();
+    if (!p) return NULL;
+    p->principal_id = 0x1234u;
+    p->page_budget  = budget;
+    if (test_proc_own_account(p)) return p;
+    my_end(p);
+    return NULL;
+}
+// What p's table counts, what its slots and offers add up to, and what its claims cost
+// its account.
 static bool my_held(struct Proc *p, u32 pages) {
-    return handle_held_pages(p) == pages && handle_held_recount(p) == pages;
+    return handle_held_pages(p) == pages && handle_held_recount(p) == pages &&
+           test_proc_retains(p) == pages;
 }
 
 // `to` gets a handle of its own for from's file, as at birth.
@@ -1284,14 +1293,26 @@ static struct Spoor *g_my_self_file;
 static struct Proc  *g_my_self_proc;
 static u32  g_my_self_held;
 static struct offer_box g_my_self_box;
-static u32 my_dev_pages(struct Spoor *c) { return c == g_my_self_file ? 3 : g_my_pages; }
+static struct retain_unit *g_my_units[MY_LOAD + 1];     // c->aux is one of them
+static struct retainee my_dev_held(struct Spoor *c) {
+    return (struct retainee){ c->aux, c == g_my_self_file ? 3 : g_my_pages };
+}
 static u32 my_dev_kind(struct Spoor *c, u64 *size) {
     (void)c;
     *size = PAGE_SIZE;
     return SYS_OFFER_WATERHOLE;
 }
+static struct Proc *g_my_maker;         // ends inside the next close, if there is one
+static u64          g_my_maker_left;    // what every claim costs then
 static int my_dev_fd_close(struct Spoor *c, bool heard) {
     (void)heard;
+    if (g_my_maker) {
+        struct Proc *gone = g_my_maker;
+        g_my_maker = NULL;
+        my_end(gone);
+        g_my_maker_left = account_used(account_root(), CLASS_RETAIN);
+        return 0;
+    }
     if (c == g_my_self_file) {
         g_my_self_held = handle_held_pages(g_my_self_proc);
         return 0;
@@ -1300,14 +1321,22 @@ static int my_dev_fd_close(struct Spoor *c, bool heard) {
     if (g_my_shut == g_my_load) g_my_beside = test_beside_ran();
     return 0;
 }
-static int my_dev_close(struct Spoor *c) { (void)c; return 0; }
+static int my_dev_close(struct Spoor *c) {
+    retain_object_gone(c->aux);
+    return 0;
+}
 static struct offer_box *my_dev_offers(struct Spoor *c, u32 *side) {
     *side = 0;
     return c == g_my_self_file ? &g_my_self_box : NULL;
 }
-static struct Dev g_my_dev = { .dc = 'h', .name = "load", .held_pages = my_dev_pages,
+static struct Dev g_my_dev = { .dc = 'h', .name = "load", .held = my_dev_held,
                                .offer_kind = my_dev_kind, .fd_close = my_dev_fd_close,
                                .close = my_dev_close, .offers = my_dev_offers };
+static struct Spoor *my_dev_new(u32 i) {
+    struct Spoor *c = spoor_alloc(&g_my_dev);
+    if (c) c->aux = &g_my_units[i];
+    return c;
+}
 
 static void my_loaded(void *arg) {
     (void)arg;
@@ -1316,7 +1345,7 @@ static void my_loaded(void *arg) {
     hidx_t e[2];
     if (sys_hypha_for_proc(self, 0, 4096, e) != 0) exits("fixture");
     for (u32 i = 0; i < g_my_load; i++) {
-        struct Spoor *c = spoor_alloc(&g_my_dev);
+        struct Spoor *c = my_dev_new(i);
         f[i] = (struct handle_file){ .h = c ? handle_alloc(self, KOBJ_SPOOR, MY_RWT, c) : -1,
                                      .rights = RIGHT_READ };
         if (f[i].h < 0) exits("fixture");
@@ -1358,7 +1387,7 @@ void test_mycelium_release_gives_way(void) {
 void test_mycelium_an_end_on_itself(void) {
     struct my_books before = my_read();
     struct Proc  *p = my_proc(10);
-    struct Spoor *c = spoor_alloc(&g_my_dev);
+    struct Spoor *c = my_dev_new(MY_LOAD);
     g_my_self_box  = (struct offer_box){ 0 };
     g_my_self_file = c;
     g_my_self_proc = p;
@@ -1377,4 +1406,284 @@ void test_mycelium_an_end_on_itself(void) {
     TEST_EXPECT_EQ(g_my_self_held, 3u, "it is still paid for while it closes");
     TEST_ASSERT(none, "and then no longer");
     TEST_ASSERT(my_books_are(&before), "and no offer is left");
+}
+
+// =============================================================================
+// What a file costs its holders' accounts (SHARED-MEMORY-ACCOUNTING.md section 16).
+// Every test above asks that too, through my_held and my_books.
+// =============================================================================
+
+// Each way a table comes to pay for files it had not named, as one call that can be made
+// again and again.
+enum { MW_HYPHA, MW_HOLE, MW_SIZE, MW_ALLOC, MW_FILES, MW_SWAP, MW_CLAIM, MW_FORK, MW_ENDOW, MW_WAYS };
+struct my_ways {
+    struct my_two s;            // a: its end, two waterholes of two pages, one of them at
+    hidx_t        w[3], bare;   //    two numbers, and one that has no size
+    struct Handle f[2];         // the files of w[0] and w[1]
+    u64           n;            // a's offer of the two, waiting at b's end
+    hidx_t        swap;         // b's second handle to its end
+    struct Proc  *kid;
+    hidx_t        got[2];
+};
+#define MW_A 5u
+#define MW_B 1u
+static const struct { u32 files, a, b, kid; } g_my_way[MW_WAYS] = {
+    [MW_HYPHA] = { 2, MW_A + 2, MW_B,     0 }, [MW_HOLE]  = { 1, MW_A + 1, MW_B,     0 },
+    [MW_SIZE]  = { 1, MW_A + 2, MW_B,     0 }, [MW_ALLOC] = { 1, MW_A,     MW_B + 2, 0 },
+    [MW_FILES] = { 2, MW_A,     MW_B + 4, 0 }, [MW_SWAP]  = { 1, MW_A,     MW_B + 2, 0 },
+    [MW_CLAIM] = { 2, MW_A,     MW_B + 4, 0 }, [MW_FORK]  = { 3, MW_A,     MW_B,     MW_A },
+    [MW_ENDOW] = { 2, MW_A,     MW_B,     4 },
+};
+
+static bool mw_offer(struct my_ways *x) {
+    for (u32 i = 0; i < 2; i++) g_my_of[i] = (struct t_offer_file){ .fd = (u32)x->w[i], .rights = MY_R };
+    s64 n = sys_offer_for_proc(x->s.a, x->s.ea, g_my_of, 2, 0);
+    x->n = n > 0 ? (u64)n : 0;
+    return n > 0;
+}
+static bool mw_make(struct my_ways *x) {
+    *x = (struct my_ways){ 0 };
+    if (!my_two_make(&x->s, 100, 100)) return false;
+    x->w[0] = (hidx_t)sys_waterhole_for_proc(x->s.a, 2 * PAGE_SIZE, 0);
+    x->w[1] = (hidx_t)sys_waterhole_for_proc(x->s.a, 2 * PAGE_SIZE, 0);
+    x->w[2] = handle_dup(x->s.a, x->w[0], MY_R);
+    x->bare = (hidx_t)sys_waterhole_for_proc(x->s.a, 0, 0);
+    x->swap = handle_dup(x->s.b, x->s.eb, MY_R);
+    return x->w[2] >= 0 && x->bare >= 0 && x->swap >= 0 &&
+           handle_get(x->s.a, x->w[0], &x->f[0]) == 0 && handle_get(x->s.a, x->w[1], &x->f[1]) == 0 &&
+           mw_offer(x);
+}
+static s64 mw_go(struct my_ways *x, u32 way) {
+    struct Proc *a = x->s.a, *b = x->s.b;
+    s64 rc = -1;
+    switch (way) {
+    case MW_HYPHA: return sys_hypha_for_proc(a, 0, 4096, x->got);
+    case MW_HOLE:  return x->got[0] = (hidx_t)sys_waterhole_for_proc(a, PAGE_SIZE, 0);
+    case MW_SIZE:  return sys_wstat_for_proc(a, x->bare, T_WSTAT_SIZE, 0, 0, 0, 2 * PAGE_SIZE, NULL);
+    case MW_ALLOC:
+        spoor_ref(x->f[0].obj);
+        rc = x->got[0] = handle_alloc(b, KOBJ_SPOOR, MY_R, x->f[0].obj);
+        if (rc < 0) spoor_clunk(x->f[0].obj);
+        return rc;
+    case MW_FILES: {
+        for (u32 i = 0; i < 2; i++) x->got[i] = handle_reserve(b, 0);
+        const struct handle_file f[2] = { { x->got[0], MY_R, x->f[0].obj }, { x->got[1], MY_R, x->f[1].obj } };
+        for (u32 i = 0; i < 2; i++) spoor_ref(f[i].c);
+        rc = handle_install_reserved_files(b, f, 2, false, 0);
+        for (u32 i = 0; rc < 0 && i < 2; i++) {
+            handle_unreserve(b, f[i].h);
+            spoor_clunk(f[i].c);
+        }
+        return rc;
+    }
+    case MW_SWAP: {
+        struct Handle was;
+        if (handle_get(b, x->swap, &was) != 0) return -1;
+        spoor_ref(x->f[0].obj);
+        rc = handle_replace(b, x->swap, was.obj, KOBJ_SPOOR, MY_R, x->f[0].obj);
+        if (rc < 0) spoor_clunk(x->f[0].obj);
+        handle_put(&was);
+        return rc < 0 ? -T_E_NOMEM : rc;        // a swap has one word for every refusal
+    }
+    case MW_CLAIM:
+        rc = my_take(b, x->s.eb, x->n, 2);
+        for (u32 i = 0; i < 2; i++) x->got[i] = g_my_cf[i].fd;
+        return rc;
+    default: {
+        x->kid = my_proc(100);
+        if (!x->kid) return -1;
+        const u32 fds[3] = { (u32)x->w[0], (u32)x->w[2], (u32)x->w[1] };
+        const struct handle_endowment give = { .from = a, .fds = fds, .n = 3, .limit = 100 };
+        rc = way == MW_FORK ? handle_table_copy_into(x->kid, a) : handle_table_endow(x->kid, &give);
+        if (rc >= 0) return rc;
+        my_end(x->kid);
+        x->kid = NULL;
+        return rc;
+    }
+    }
+}
+// Undoes a call that was not refused.
+static bool mw_undo(struct my_ways *x, u32 way) {
+    struct Proc *a = x->s.a, *b = x->s.b;
+    switch (way) {
+    case MW_HYPHA: return handle_close(a, x->got[0]) == 0 && handle_close(a, x->got[1]) == 0;
+    case MW_HOLE:  return handle_close(a, x->got[0]) == 0;
+    case MW_SIZE:
+        if (handle_close(a, x->bare) != 0) return false;
+        return (x->bare = (hidx_t)sys_waterhole_for_proc(a, 0, 0)) >= 0;
+    case MW_ALLOC: return handle_close(b, x->got[0]) == 0;
+    case MW_FILES: return handle_close(b, x->got[0]) == 0 && handle_close(b, x->got[1]) == 0;
+    case MW_SWAP:
+        if (handle_close(b, x->swap) != 0) return false;
+        return (x->swap = handle_dup(b, x->s.eb, MY_R)) >= 0;
+    case MW_CLAIM:
+        return handle_close(b, x->got[0]) == 0 && handle_close(b, x->got[1]) == 0 && mw_offer(x);
+    default:
+        my_end(x->kid);
+        x->kid = NULL;
+        return true;
+    }
+}
+static bool mw_paid(const struct my_ways *x, u32 a, u32 b) {
+    return my_held(x->s.a, a) && my_held(x->s.b, b);
+}
+
+// A claim takes a unit for each file and a member for each account above its holder, two
+// here: refused at each of those in turn, every way leaves all as it was and works after.
+void test_mycelium_a_refused_claim_changes_nothing(void) {
+    struct my_books before = my_read();
+    struct my_ways x;
+    bool made = mw_make(&x) && mw_paid(&x, MW_A, MW_B);
+    static const char *const cache[2] = { "retain_unit", "retain_member" };
+    u32 units = 0, members = 0, clean = 0, works = 0, want = 0;
+    for (u32 way = 0; made && way < MW_WAYS; way++) {
+        want += g_my_way[way].files;
+        for (u32 c = 0; c < 2; c++) {
+            for (u32 skip = 0; ; skip++) {
+                struct my_books now = my_read();
+                u64 installs = handle_table_installs(x.s.a) + handle_table_installs(x.s.b);
+                kmem_cache_test_refuse(cache[c], skip);
+                s64  rc  = mw_go(&x, way);
+                bool hit = kmem_cache_test_refused();
+                if (!hit) {
+                    bool paid = rc >= 0 && mw_paid(&x, g_my_way[way].a, g_my_way[way].b) &&
+                                (!x.kid || my_held(x.kid, g_my_way[way].kid));
+                    works += rc >= 0 && mw_undo(&x, way) && paid && mw_paid(&x, MW_A, MW_B);
+                    break;
+                }
+                if (c) members++;
+                else   units++;
+                clean += rc == -T_E_NOMEM && my_books_are(&now) && mw_paid(&x, MW_A, MW_B) &&
+                         handle_table_installs(x.s.a) + handle_table_installs(x.s.b) == installs;
+                if (rc >= 0) (void)mw_undo(&x, way);
+            }
+        }
+    }
+    for (u32 i = 0; i < 2; i++) handle_put(&x.f[i]);
+    my_two_end(&x.s);
+
+    TEST_ASSERT(made, "two tables, two files, and an offer of both");
+    TEST_EXPECT_EQ(units, want, "a unit for each file that a table comes to pay for, and no more");
+    TEST_EXPECT_EQ(members, 2u * want, "and a member for its account and the root");
+    TEST_EXPECT_EQ(clean, units + members, "each refused: ENOMEM, and all is as it was");
+    TEST_EXPECT_EQ(works, 2u * MW_WAYS, "and with memory each works, and is paid for and given back");
+    TEST_ASSERT(my_books_are(&before), "nothing is left");
+}
+
+// Between its two looks a claim holds no lock. What a peer can do then: end the offer, so
+// that the file's memory is gone; take it first; or put another end at the number, one
+// where an offer of the same number waits, or the maker's own.
+enum { ML_DROP, ML_TAKE, ML_OTHER, ML_MAKERS, ML_WAYS };
+struct my_look {
+    struct my_two s;
+    u32    way;
+    u64    n;
+    hidx_t other, makers;       // b's: an end of another hypha, and the end a offers through
+    bool   ran, ok;
+};
+static void my_look_turn(void *arg) {
+    struct my_look *l = arg;
+    l->ran = true;
+    switch (l->way) {
+    case ML_DROP:
+        l->ok = my_drop(l->s.a, l->s.ea, l->n) == 0 && my_held(l->s.a, 1);
+        return;
+    case ML_TAKE: {
+        struct t_claim_file w = { .kinds = SYS_OFFER_KINDS_ALL, .rights = MY_R, .size = MY_ANY };
+        struct Spoor *got;
+        bool told;
+        l->ok = mycelium_claim(l->s.b, l->s.eb, l->n, &w, 1, false, &got, &told) == 0;
+        if (l->ok) spoor_clunk(got);
+        return;
+    }
+    default:
+        l->ok = handle_dup_to_checked(l->s.b, l->way == ML_OTHER ? l->other : l->makers,
+                                      l->s.eb, false) == l->s.eb;
+    }
+}
+
+void test_mycelium_the_offer_may_go_between_the_looks(void) {
+    struct my_books before = my_read();
+    s64  rc[ML_WAYS];
+    bool fix = true, turns = true, freed = true, once = true, right = true, waits = true;
+    for (u32 way = 0; way < ML_WAYS; way++) {
+        struct my_look l = { .way = way };
+        rc[way] = 0;
+        hidx_t y[2] = { -1, -1 };
+        bool ok = my_two_make(&l.s, 100, 100) && sys_hypha_for_proc(l.s.b, 0, 4096, y) == 0;
+        hidx_t w = ok ? (hidx_t)sys_waterhole_for_proc(l.s.a, 2 * PAGE_SIZE, 0) : -1;
+        hidx_t v = ok ? (hidx_t)sys_waterhole_for_proc(l.s.b, 3 * PAGE_SIZE, 0) : -1;
+        u64 same = 0;
+        if (w >= 0 && v >= 0) {
+            l.n      = (u64)my_offer(l.s.a, l.s.ea, w, MY_R);
+            same     = (u64)my_offer(l.s.b, y[0], v, MY_R);
+            l.other  = y[1];
+            l.makers = my_give(l.s.a, l.s.ea, l.s.b, MY_RWT);
+            ok = handle_close(l.s.a, w) == 0 && handle_close(l.s.b, v) == 0 && l.n == 1 && same == 1 &&
+                 l.makers >= 0 && my_held(l.s.a, 3) && my_held(l.s.b, 7);
+        }
+        fix = fix && ok && w >= 0 && v >= 0;
+        if (ok && w >= 0 && v >= 0) {
+            mycelium_looked_hook_for_test(l.s.b, my_look_turn, &l);
+            rc[way] = my_take(l.s.b, l.s.eb, l.n, 1);
+            mycelium_looked_hook_for_test(NULL, NULL, NULL);
+            turns = turns && l.ran && l.ok;
+            if (way == ML_DROP) freed = my_held(l.s.b, 7) && my_held(l.s.a, 1);
+            if (way == ML_TAKE) once  = my_held(l.s.b, 9) && my_held(l.s.a, 1);
+            // b's end has closed, and with it what a had offered there.
+            if (way >= ML_OTHER) right = right && my_held(l.s.b, 6) && my_held(l.s.a, 1);
+            if (way == ML_OTHER) waits = my_take(l.s.b, l.s.eb, same, 1) >= 0 && my_held(l.s.b, 6);
+        }
+        my_two_end(&l.s);
+    }
+    TEST_ASSERT(fix, "two hyphae, and an offer with the same number on each");
+    TEST_ASSERT(turns, "the peer's turn came each time");
+    TEST_EXPECT_EQ(rc[ML_DROP], (s64)-T_E_NOENT, "the offer dropped: ENOENT");
+    TEST_ASSERT(freed, "and nobody pays for its file any more");
+    TEST_EXPECT_EQ(rc[ML_TAKE], (s64)-T_E_NOENT, "taken first by a sibling: ENOENT");
+    TEST_ASSERT(once, "and the two pay for the file once");
+    TEST_EXPECT_EQ(rc[ML_OTHER], (s64)-T_E_BADF, "another hypha's end at the number: EBADF");
+    TEST_EXPECT_EQ(rc[ML_MAKERS], (s64)-T_E_BADF, "or this one's other end");
+    TEST_ASSERT(right, "with nothing installed or paid for");
+    TEST_ASSERT(waits, "and the offer that waits there is untouched");
+    TEST_ASSERT(my_books_are(&before), "nothing is left");
+}
+
+// The release of an offer can outlast its maker: here the maker's Proc ends inside the
+// close of the first of its two files. Its claims keep its account until they are settled.
+void test_mycelium_a_maker_gone_still_settles(void) {
+    struct my_books before = my_read();
+    u64 base = account_used(account_root(), CLASS_RETAIN);
+    struct my_two s;
+    bool ok = my_two_make(&s, 100, 100);
+    g_my_self_file = NULL;
+    g_my_load      = ~0u;                       // no close is the first or the last
+    g_my_shut      = 1;
+    g_my_pages     = 4;
+    g_my_maker_left = 0;
+    hidx_t h[2] = { -1, -1 };
+    for (u32 i = 0; ok && i < 2; i++) {
+        struct Spoor *c = my_dev_new(i);
+        h[i] = c ? handle_alloc(s.a, KOBJ_SPOOR, MY_RWT, c) : -1;
+        if (c && h[i] < 0) spoor_clunk(c);
+        ok = h[i] >= 0;
+        g_my_of[i] = (struct t_offer_file){ .fd = (u32)h[i], .rights = MY_R };
+    }
+    s64  n     = ok ? sys_offer_for_proc(s.a, s.ea, g_my_of, 2, 0) : -1;
+    bool loose = n == 1 && handle_close(s.a, h[0]) == 0 && handle_close(s.a, h[1]) == 0 && my_held(s.a, 9);
+    s64  drop  = -1;
+    if (loose) {
+        g_my_maker = s.a;
+        drop = my_drop(s.b, s.eb, (u64)n);
+        if (!g_my_maker) s.a = NULL;
+        g_my_maker = NULL;
+    }
+    bool gone = loose && !s.a, paid = my_held(s.b, 1);
+    my_two_end(&s);
+
+    TEST_ASSERT(loose, "two files of four pages that only an offer names");
+    TEST_ASSERT(drop == 0 && gone, "the offer is dropped, and its maker ends in the first close");
+    TEST_EXPECT_EQ(g_my_maker_left, base + 8u + 1u, "both files are claimed still, on an account without a Proc");
+    TEST_ASSERT(paid, "the other end's holder pays for its queue");
+    TEST_ASSERT(my_books_are(&before), "nothing is left, the account included");
 }

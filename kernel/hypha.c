@@ -58,6 +58,7 @@ struct hypha {
     struct hypha_queue       in[2];         // in[i] is what end i reads
     struct poll_waiter_list  waiters[2];    // threads waiting through end i
     struct offer_box         offers;        // files offered to end i
+    struct retain_unit      *retain[2];     // the claims on in[i]'s memory (retain.h)
 };
 
 struct hypha_end {
@@ -178,6 +179,8 @@ static void hypha_free(struct hypha *h) {
     h->magic = 0;
     queue_memory_free(h->in[0].buf, h->cap);
     queue_memory_free(h->in[1].buf, h->cap);
+    retain_object_gone(&h->retain[0]);
+    retain_object_gone(&h->retain[1]);
     kfree(h);
 }
 
@@ -325,9 +328,10 @@ int hypha_create(u64 queue_bytes, bool exempt, struct Spoor **out_a, struct Spoo
 
 // An end pays for the queue it reads from, whole pages by its size.
 _Static_assert(HYPHA_QUEUE_MIN % PAGE_SIZE == 0, "a queue is whole pages");
-static u32 devhypha_held_pages(struct Spoor *c) {
+static struct retainee devhypha_held(struct Spoor *c) {
     struct hypha_end *e = end_of(c);
-    return e ? e->h->cap / (u32)PAGE_SIZE : 0;
+    if (!e) return (struct retainee){ 0 };
+    return (struct retainee){ &e->h->retain[e->side], e->h->cap / (u32)PAGE_SIZE };
 }
 
 static u32 devhypha_offer_kind(struct Spoor *c, u64 *size) {
@@ -540,7 +544,7 @@ struct Dev devhypha = {
     .create         = devhypha_create,
     .close          = devhypha_close,
     .fd_close       = devhypha_fd_close,
-    .held_pages     = devhypha_held_pages,
+    .held           = devhypha_held,
     .offer_kind     = devhypha_offer_kind,
     .offers         = devhypha_offers,
     .read           = devhypha_read,

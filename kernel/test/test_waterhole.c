@@ -541,7 +541,8 @@ void test_waterhole_map_outlives_the_handle(void) {
     TEST_ASSERT(back >= n, "and its pages are free");
 }
 
-// What a mapping costs its account: the whole waterhole, once, while any part is mapped.
+// What a mapping costs its account: nothing beside a descriptor, and the whole waterhole,
+// once, while any part is mapped without one.
 void test_waterhole_map_pays_retention(void) {
     struct test_retained was = test_retained_now();
     struct MemoryAccount *mine = account_child(account_root());
@@ -571,10 +572,10 @@ void test_waterhole_map_pays_retention(void) {
     wh_drop(p);
     if (mine) account_unref(mine);
 
-    TEST_ASSERT(h >= 0 && base == 0u, "a waterhole of five pages, its descriptor's claim still owed");
+    TEST_ASSERT(h >= 0 && base == 5u, "a waterhole of five pages, which its descriptor pays for");
     TEST_EXPECT_EQ(refused, 3u, "a mapping whose claim is refused changes nothing");
-    TEST_ASSERT(a > 0 && one == 5u, "a page of it pays for five");
-    TEST_ASSERT(b > 0 && shut && two == 5u, "a second part costs nothing more");
+    TEST_ASSERT(a > 0 && one == 5u, "a page of it costs nothing more");
+    TEST_ASSERT(b > 0 && shut && two == 5u, "and without the descriptor pays for five");
     TEST_ASSERT(ua == 0 && left == 5u, "nor does the first going give anything back");
     TEST_ASSERT(ub == 0 && none == 0u, "the last does");
     TEST_ASSERT(test_retained_same(&was), "and nothing is left");

@@ -211,7 +211,7 @@ u32 proc_thread_budget_hard_max(void); // = capacity_pool_pages() / THREAD_POOL_
 // (addrspace_charge_waterhole_map).
 #define PROC_SHARED_MAP_MAX_PAGES  32768u   // 128 MiB at 4-KiB pages
 // PROC_HELD_MAX_PAGES -- the memory of the files a Proc's handle table names
-// (Dev.held_pages: the ends of hyphae), or its page_budget if that is smaller
+// (Dev.held: the ends of hyphae), or its page_budget if that is smaller
 // (proc_held_limit; BROWSER-IPC-DESIGN section 9). Apart from the axis above, so
 // that files held cannot keep a program from mapping its windows. Counted in
 // HandleTable.held_pages under the table lock; TCB-exempt.
