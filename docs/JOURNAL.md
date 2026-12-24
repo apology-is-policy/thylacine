@@ -22,6 +22,39 @@ needed the operator.
 
 
 ---
+## 2026-12-24 (corona, 21:16Z-21:30Z): the audit of the vouchers, and whose memory a server spends
+
+Round 3 came back over steps (c), (d) and (e): 0 P0, 0 P1, 2 P2, 3 P3, and it reached my own finding of
+the hour before by itself. Everything is answered outside the tree, and no kernel has run it. First in
+the queue for the Mac now, for the part that is committed.
+
+- **I had made a wrong number a rule.** Where nobody set a limit, both refusals held an account to the
+  size of the capacity pool. The figure they compared also counts device memory that never came out of
+  the pool, and section 14 of the design had said so and forbidden just that. The reviewer ran it: with
+  197 pages free another session's voucher for one page was refused, and so was a system driver's new
+  buffer, which used to come out of the reserve. My section 16 said "nobody is exempt" and did not see
+  whom it hit.
+- **A bigger number would have been the wrong cure.** Section 7 wants what a client has a server
+  allocate to come out of the pool, and vote 65 says a refusal reads every ancestor and the pool. So a
+  voucher now takes its pages out of the pool when it is made, and the block that takes them belongs to
+  the pool until it is freed. An account without a limit is not asked at all. The reserve is then the
+  system's again: before this a client could have had it spent through a server.
+- **A precondition I had read and not carried.** Limits may refuse only when whoever holds the control
+  of an account is out of a debugger's reach. Section 14 says it, 15 repeats it, and none of my lists
+  had it. `ACCOUNT_CHILD` now seals its caller. That does not stop a confined program from debugging
+  another program of the same user outside its account; the gate compares capabilities and not accounts.
+  Changing it is the operator's decision (S29-465).
+- **Two guards had no test:** the revoke on the way to the handle, and the reference that the call keeps
+  while a sibling closes it. Both have one now, and a planted fault each.
+- **The random model lost a case when it gained one.** With a sized pool the fault "the rest goes to
+  another class" stayed green in 60 runs. The generator now makes that case on purpose.
+
+Evidence, on the host only: the model 12 M comparisons green, 69 of 69 faults red; 26 of 26 core rows and
+15 of 15 of the refusal's; seven threads over the real files under TSan and ASan without a report; both
+kernel shapes compile; 2946 tests registered. Open: round 4 over the pool's part, the program's bound and
+the seal, after main is merged; the first build and boot of steps (a) and (b); TLC on both models.
+
+---
 ## 2026-12-24 (corona, 21:02Z-21:14Z): a reservation costs nothing, so somebody has to count it
 
 Still second in the queue for the Mac. Round 3 of the memory accounts' audit began over steps (c), (d)
