@@ -22,6 +22,15 @@ needed the operator.
 
 
 ---
+## 2026-12-24 (corona, 17:27Z-17:39Z): the claim that will replace the 128 MiB limit
+
+- **leda's B-4 reached main (`0d9ba435c`), and both my branches took it.** `corona/async-memory` conflicted in this journal alone and its code is main's. The device-access gate (`e097bc3e7`) refused 68 places in B-4's three new kernel tests; each was read, all are ordinary memory, and they are pinned by count. Neither merge has booted.
+- **MM-2a is written, not booted**: `kernel/retain.c`. An account pays for a shared object once, however often it holds it, and an ancestor once for all below it. Nothing in the kernel takes a claim yet and nothing is refused; `docs/SHARED-MEMORY-ACCOUNTING.md` section 16 has the five steps.
+- **Two rules of the design contradicted each other until the claim got a record of its own.** Section 6 wants the reference dropped before the claim is refunded, and the last reference frees the object the claim would hang on. So the object only points at the record, and the record outlives it.
+- **The holder table of November was three rows short**: a waterhole's memory, an unclaimed offer, and a hypha's queue came with B-4.
+- **It runs on the host** with the real accountant, under a lock that refuses nesting, allocating and freeing. 300 random runs agree with a direct count of the union; 24 planted faults are seen. One lived at first: an account that never lost its last reference. The tests now ask for the page an account costs its parent. That run also showed my fault runner judging faults over a red clean run; it now stops there.
+- **Still owed for it**: a boot, two CPUs on one object, the model with section 16's mutants, and the audit, together with the holders of step (b).
+
 ## 2026-12-24 (corona, 15:43Z-16:23Z): the gate boots, and an idle guest costs twice what it did
 
 - **The device-access gate merged with main is green in guests.** `44fd12eb9` (`corona/mmio-forms-on-main`, with main `cf01f8fa9`), kernel `d89504b920f9`: 2,762 of 2,762 under GICv2 and under GICv3, and seven planted faults each seen by the check written for it. The gate itself passes on that tree (275 units, 79 accesses, 24 declarations). Not on main.

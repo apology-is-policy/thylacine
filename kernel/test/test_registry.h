@@ -737,6 +737,14 @@ void test_account_query_v2_reports_the_fid_triple(void);
 void test_account_fid_count_is_the_subtree_sum(void);
 void test_account_query_v1_writes_no_byte_past_168(void);
 void test_account_query_version_pairs_with_size(void);
+void test_retain_an_alias_costs_nothing(void);
+void test_retain_a_parent_pays_for_the_union(void);
+void test_retain_settles_after_the_object_is_gone(void);
+void test_retain_an_orphan_stays_charged(void);
+void test_retain_charges_every_level_of_a_full_chain(void);
+void test_retain_past_a_limit_is_counted_and_granted(void);
+void test_retain_an_unpaired_drop_is_counted(void);
+void test_retain_prepare_sets_aside_all_or_nothing(void);
 void test_vma_range_is_mapped(void);                     // B-1b
 void test_mmap_eager_copy_charge_pairing(void);   // #197
 void test_torpor_wait_rejects_bad_args(void);

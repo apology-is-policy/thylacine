@@ -61,6 +61,7 @@ set(KERNEL_SRCS
     filelock.c
     handle.c
     account.c
+    retain.c
     fid_payer.c
     burrow.c
     pagemap.c
@@ -293,6 +294,7 @@ set(KERNEL_TEST_SRCS
     test/test_anon_merge.c
     test/test_mm0_holders.c
     test/test_account.c
+    test/test_retain.c
     test/test_fid_payer.c
     test/test_torpor.c
     test/test_loom.c

@@ -10,6 +10,7 @@
 #define THYLACINE_MEMACCOUNT_H
 
 #include <thylacine/account.h>
+#include <thylacine/spinlock.h>
 #include <thylacine/types.h>
 #include <thylacine/visibility.h>
 
@@ -68,6 +69,16 @@ void account_refund(struct MemoryAccount *a, unsigned cls, u64 pages);
 // nothing, so an exempt payer's slot is charged like any other.
 void account_fid_charge(struct MemoryAccount *a);
 void account_fid_refund(struct MemoryAccount *a);
+// Section 6's tree lock, for retain.c, whose records it also guards. A leaf: nothing inside
+// allocates, frees, sleeps or takes another lock, and it is never taken under a Burrow, VMA,
+// handle-table or driver lock.
+irq_state_t account_tree_lock(void);
+void account_tree_unlock(irq_state_t irq);
+// CLASS_RETAIN on or off `a` alone, under the tree lock: a claim walks the chain itself,
+// since each ancestor is charged once for an object however many below it hold it. True
+// when the charge puts `a` past its limit, which refuses nothing yet.
+bool account_retain_charge(struct MemoryAccount *a, u64 pages);
+void account_retain_refund(struct MemoryAccount *a, u64 pages);
 // Section 13's query, in bytes. A charge can land between two figures, so this informs and
 // decides nothing: section 4's admission rechecks live state. Takes the tree lock, so the
 // limits it reports are one vector.
@@ -79,6 +90,7 @@ u32 account_record_version(u64 op, u64 size);
 // Section 13's header rule: that version, that size, and flags and pad zero.
 bool account_rec_hdr_ok(u64 op, u64 rec_size, const struct account_rec_hdr *h);
 u64 account_unpaired(void);
+void account_count_unpaired(void);
 // What of the ledger the capacity pool should also read: the two share a unit and
 // differ only by the sponsored blocks outside the pool, so this equals
 // capacity_pool_charged except while a block is landing or leaving.

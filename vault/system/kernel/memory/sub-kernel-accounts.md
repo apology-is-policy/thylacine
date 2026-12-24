@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/SHARED-MEMORY-ACCOUNTING.md"]
 created: 2026-11-03
-updated: 2026-12-15
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -99,7 +99,8 @@ fault, and section 6 forbids taking an account lock there. Every field but `refs
 depth bounds it. The counters are relaxed atomics: nothing decides on them yet. MM-2's
 first reservation brings section 6's transaction lock, taken before those locks.
 
-`g_account_tree_lock` guards `limit` alone: `account_set_limits` and `account_query_fill`
+`g_account_tree_lock` guards `limit`, and the records of [[sub-kernel-retention]], which takes it
+through `account_tree_lock`: `account_set_limits` and `account_query_fill`
 take it, a leaf with IRQs masked, and `format_account` reaches it under `g_proc_table_lock`.
 Holding it across every class and every ancestor is what orders a limit with an ancestor
 lowered at the same moment.
@@ -139,7 +140,8 @@ caller can hold, which MM-1c makes a production path.
 ## Seams
 
 `kernel/test/test_mm0_holders.c` still pins today's limits: [[sub-kernel-retention]].
-`CLASS_RETAIN` is unused until MM-2.
+`CLASS_RETAIN` is charged by `account_retain_charge`, one level at a time under the tree lock,
+because the claim walks the chain itself. No holder claims yet, so it reads 0.
 
 ## Caveats
 

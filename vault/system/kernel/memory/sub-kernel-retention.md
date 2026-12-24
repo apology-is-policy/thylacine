@@ -3,8 +3,8 @@ id: sub-kernel-retention
 type: sub
 title: "Retention -- what keeps backing alive, and what pays for it today"
 parent: moc-kernel-memory
-code: [kernel/test/test_mm0_holders.c]
-audit: none
+code: [kernel/retain.c, kernel/include/thylacine/retain.h, kernel/test/test_retain.c, kernel/test/test_mm0_holders.c]
+audit: hard
 guarded-by: [inv-i7, inv-i32]
 validated-by: [prose]
 locks: []
@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/SHARED-MEMORY-ACCOUNTING.md"]
 created: 2026-11-03
-updated: 2026-11-03
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -22,7 +22,9 @@ whoever allocated it has gone. This note says what is true of that today, so the
 memory accounts in `docs/SHARED-MEMORY-ACCOUNTING.md` have a measured starting point
 and every behaviour they change is changed on purpose.
 
-The accounts now exist and only watch: [[sub-kernel-accounts]]. Everything below is still what decides.
+The accounts exist and only watch: [[sub-kernel-accounts]]. `kernel/retain.c` is the claim that
+will replace today's limit, section 16 of the design. No holder takes one yet, so everything the
+pins say below is still what decides.
 
 ## Contract
 
@@ -45,20 +47,49 @@ claimed to be right:
 A red in one of these means the behaviour moved. The commit that moves it changes the
 test and says why.
 
+The claim (`retain.h`), written December 24 and not yet booted:
+
+- An account pays `CLASS_RETAIN` for an object once, however many handles or mappings it has,
+  and an ancestor pays once for what several below it hold.
+- `retain_take` runs before the reference can be reached. It cannot fail: `retain_prepare` has
+  set the records aside, and is the one step that can want for memory.
+- Letting go is `retain_name`, then the reference, then `retain_settle`. The account pays until
+  the last, so there is no instant in which the pages are held and nobody is charged.
+- A claim past a limit is counted (`retain_over_limit`) and granted.
+- A settle nobody took, and a take that names another size for an object, are counted in
+  `account_unpaired`, which reddens the test it happens under.
+
 ## Mechanism
 
-Nothing here is a mechanism yet. The 128 MiB limit, `PROC_SHARED_MAP_MAX_PAGES`, is
+A unit is the record of one object and has one membership for each account on the chain of
+any holder. A take adds one to each membership from the holder's account to the root and
+charges an account whose membership is new; a settle takes one from each and refunds an account
+whose membership is empty. The parent's figure is then the union without being computed.
+
+The unit is not part of the object. The last reference frees the object before its claim is
+settled, so the unit has a count of its own: the object's, one for each membership, one for each
+named claim. It is made at the first claim, so memory nobody shares costs nothing.
+
+The limit in force is still the old one. The 128 MiB limit, `PROC_SHARED_MAP_MAX_PAGES`, is
 enforced by `addrspace_charge_shared_map` alone and stays in force until the accounts
 replace it as a set: [[sub-kernel-addrspace]] owns that axis, [[sub-kernel-pagemap]]
 the capacity pool.
 
 ## Data structures
 
-None of its own.
+`struct retain_unit` (count, pages, list of memberships) and `struct retain_member` (account,
+with a reference; claims, never 0 in a list), both private to `retain.c`. The object holds a
+pointer to its unit, NULL until the first claim. `struct retain_spares` and
+`struct retain_claim` live on the caller's stack.
 
 ## Concurrency
 
-None of its own. The tests run one at a time on the kernel test thread, and read
+Everything is under the account tree lock (`account_tree_lock`), a leaf with IRQs masked. It
+allocates and frees nothing inside: records come from the spares, and emptied memberships are
+freed after the unlock, because an account's last reference takes the slab's and the pool's
+locks. Callers hold no Burrow, VMA, handle-table or driver lock at a take, a name or a settle.
+
+The pins' tests run one at a time on the kernel test thread, and read
 `capacity_pool_charged` before and after, as `test_capacity.c` does.
 
 ## Invariants enforced
@@ -69,15 +100,24 @@ replaces, not removes.
 
 ## Error paths
 
-None of its own.
+`retain_prepare` answers false with nothing set aside. A take without enough spares is a
+caller's bug and stops the kernel; a broken pairing is counted and does not, while nothing
+decides on the figure.
 
 ## Performance
 
-Not applicable.
+A take or a settle walks the unit's list once for each level of the chain, at most 16, under one
+lock for the machine. The list is as long as the accounts that hold the object and their
+ancestors. Not measured: no holder calls it yet.
 
 ## Prosecution
 
-No audit round has run on this note's tests: they change no kernel behaviour.
+Round owed, with the holders of section 16's step (b); see the row in `docs/AUDIT-TRIGGERS.md`.
+
+On the host the claim, the accountant and `test_retain.c` run under ASan and UBSan with a lock that
+refuses nesting, allocation and freeing inside; 300 random runs over 14 accounts and 5 objects
+agree with a direct count of the union (4.2 million comparisons), and 24 planted faults are all
+seen. One processor only: two CPUs on one unit are owed to the guest.
 
 ## Seams
 

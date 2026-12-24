@@ -280,6 +280,25 @@ bool account_rec_hdr_ok(u64 op, u64 rec_size, const struct account_rec_hdr *h) {
            h->flags == 0u && h->pad == 0u;
 }
 
+irq_state_t account_tree_lock(void) { return spin_lock_irqsave(&g_account_tree_lock); }
+void account_tree_unlock(irq_state_t irq) { spin_unlock_irqrestore(&g_account_tree_lock, irq); }
+
+bool account_retain_charge(struct MemoryAccount *a, u64 pages) {
+    u64 now = __atomic_add_fetch(&a->used[CLASS_RETAIN], pages, __ATOMIC_RELAXED);
+    return now > own_limit(a, CLASS_RETAIN) >> PAGE_SHIFT;
+}
+
+void account_retain_refund(struct MemoryAccount *a, u64 pages) {
+    if (__atomic_load_n(&a->used[CLASS_RETAIN], __ATOMIC_RELAXED) < pages)
+        account_count_unpaired();
+    else
+        __atomic_fetch_sub(&a->used[CLASS_RETAIN], pages, __ATOMIC_RELAXED);
+}
+
+void account_count_unpaired(void) {
+    __atomic_fetch_add(&g_account_unpaired, 1u, __ATOMIC_RELAXED);
+}
+
 u64 account_unpaired(void) {
     return __atomic_load_n(&g_account_unpaired, __ATOMIC_RELAXED);
 }

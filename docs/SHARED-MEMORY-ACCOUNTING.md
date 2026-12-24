@@ -733,3 +733,89 @@ it knew. The kernel's header, libt's and libthyla-rs's carry both versions, and
 MM-2's first refusal, which must first seal the other holders of an account handle (section
 14); its default and its errno are decided then. Until then the figure shows which session
 holds a shared table's slots, and I-32 records the two residues the ceiling will close.
+
+## 16. MM-2a: the retention claim
+
+Section 10's MM-2 in five steps, each a chunk of its own: (a) the claim itself, with no
+holder calling it; (b) a claim at every row of section 12's holder table; (c) vouchers; (d)
+inheritance and a COW fork's pre-admission; (e) the refusal. (a) to (d) watch, as MM-1 does:
+a claim past a limit is counted and granted. (e) turns the refusal on for all share paths at
+once and retires `shared_map_pages` and the per-Proc count of held objects. No step before
+(e) changes what a program can observe, but for `CLASS_RETAIN` in a query.
+
+### Holders since section 12
+
+Counted again on December 24 at 0d9ba435c, with section 12's census. B-4 added three:
+
+| Holder | Site | Retains | Charged today | Proposed claim |
+| --- | --- | --- | --- | --- |
+| Waterhole | `struct waterhole.memory`, from its size to its last descriptor | whole Burrow | the per-Proc held count, once per object and Proc | R claim for each Proc's account that has a descriptor, as a DMA handle's |
+| Unclaimed offer | `struct offer_box`, until claimed, withdrawn or shut | the offered file, so its object | the maker's held count | the maker's claim, kept until the receiver's exists |
+| Hypha queue | the end that reads it | its pages, from the user pool | the held count of a Proc with that end | `CLASS_META`, and no R: nobody maps it |
+
+`waterhole_memory` and `hole_io` take a reference across one call, section 12's last row.
+
+### One record per object, one membership per account
+
+A **unit** is the kernel's record of one retainable object: its size in pages, fixed at the
+first claim (section 3: a shared object does not grow), and its memberships. An object points
+at its unit; a DMA wrapper Burrow uses the unit of the DMA object below it, so two wrappers
+are one object, as section 6 asks.
+
+A **membership** joins one unit to one account and counts the claims under that account. A
+claim adds one to the membership of the holder's account and of every ancestor. An account is
+charged when its count leaves zero and refunded when it returns there. So a second handle, or
+a mapping beside a handle, costs nothing more, and a parent's figure is the union of what its
+subtree retains without anything having to compute a union.
+
+A holder stores no claim. Its container names the account: a handle table its Proc, a VMA its
+address space, a Loom ring the account that made it, an offer its maker. A Proc's account is
+set at birth and never again, and `RFMEM` children inherit it, so an address space has one
+account from its first Proc to its last.
+
+### The unit outlives the object
+
+Section 6 wants the reference dropped before its claim is released, and the last reference
+frees the object. A claim that lived in the object would then be refunded through freed
+memory; one refunded first would leave an instant in which the pages are held and nobody is
+charged. So the unit is an allocation of its own with a count: one for the object, one for
+each membership, one for each claim being settled. Dropping is three steps, and the order is
+the point:
+
+1. name the claim: under the tree lock, take a reference on the unit;
+2. drop the object's reference, wherever that must happen and under whatever lock;
+3. settle: under the tree lock, take one from every membership on the chain, refund those
+   that reach zero, and let the unit go.
+
+A unit is made at an object's first claim and not with the object, so private memory, which
+nobody else can hold, costs nothing.
+
+### Taking a claim
+
+Before the first lock, `retain_prepare` sets aside one unit and one membership for each level
+of the caller's chain, at most ACCOUNT_MAX_DEPTH. That is the only step that can fail for want
+of memory. `retain_claim` then runs under the tree lock, allocates nothing, uses the spares it
+needs and leaves the rest to be freed outside. The claim stands before the reference is
+reachable; if the operation fails later, it is dropped by the three steps.
+
+The tree lock is a leaf and nothing takes it under a Burrow, VMA, handle-table or driver lock
+(section 6). Steps 1 and 3 run outside those locks too. A holder that drops its reference
+under one, as an unmap does under `as->lock`, names its claims before the lock and settles
+them after it.
+
+A membership is found by walking the unit's list, which holds one entry for each account on
+the chains of its holders. That is as long as the number of Procs sharing the object in the
+worst case, under one lock. Section 6 asks for a measurement before finer locking; (e) owes it.
+
+### What must hold
+
+- **No uncharged holder.** While a reference that can prolong the object's life exists outside
+  one kernel call, the holder's account and its ancestors have a membership.
+- **Once per account.** An account's `CLASS_RETAIN` is the sum of the sizes of the units it has
+  a membership of, whatever the number of claims.
+- **Refund last.** An account is refunded only after the reference has been dropped.
+- **Paired.** Counts never go below zero, and a unit whose object and claims are gone is freed.
+
+Section 10's mutants, for the model and for the source: the refund before the drop, a claim
+left behind by a dead holder, an alias charged twice, a fork whose child starts from zero; and
+two of this section's own: a claim kept in the object, and a chain charged only at its foot.
