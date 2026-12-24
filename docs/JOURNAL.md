@@ -22,6 +22,30 @@ needed the operator.
 
 
 ---
+## 2026-12-24, corona: registered buffers pay, and a test for each holder (18:04Z-18:20Z)
+
+While aux and main had the Mac. A Loom's registered buffer is now a retention claim of the
+registrant (26c5c35bc): one hold in the table slot, shared by the operations, fixed borrows and
+pool members that pin the buffer through it. The hold travels in `struct loom_pool_extent`, which
+cost 8 bytes for each extent and no page.
+
+8bc4f196b tests the rows of section 16 that are written, on the real holders: a driver's buffer, a
+share, SYS_WEFT_MAP, both reaper kinds, the seat's import, a waterhole's mappings, a ring that ends
+with a read out. Writing the list of faults to plant is what showed five paths no test walked: an
+operation still out when its ring ends, a close with the mapping still there, a private ring that
+ends with a live pool, a full handle table, a refused waterhole mapping. Each got a leg.
+
+`check-mmio-forms` caught a volatile cast in a fixture that the compiler had passed.
+
+leda answered that its follow-ups change no line of the four files the rest of the step needs, and
+gave two rules for it: once for a process, whatever names the file, and the receiver counted before
+the sender lets go. Reading `mycelium_claim` against the second changed the design: a claimer that
+only holds the Spoor can meet a waterhole that was shut in between, so it names the maker's claim
+under the locks and claims by that record instead of by the object.
+
+NOT DONE: nothing here was built as a whole kernel or booted. 38 faults that miscount and 6 that end
+in an extinction wait for the first guest run (work/nov03-mm1/q53/q53.sh).
+
 ## 2026-12-24 (corona, 17:44Z-18:02Z): the first holders pay for what they keep
 
 - **MM-2b, first half, written and not booted.** A mapping of somebody else's memory, a driver's own DMA map, a DMA handle, a Weft share and its binding each take a claim. Loom buffers, waterholes, hyphae, unclaimed offers and a fork's copies are still owed; section 16 has the table row by row.
