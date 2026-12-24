@@ -8239,6 +8239,16 @@ impl Comp {
         self.layout.id_of(slot).map(|id| (id, idx))
     }
 
+    /// The track a press would take where the pointer is: none under a menu's
+    /// grab, or while a surface holds the pointer.
+    fn track_free(&self) -> Option<(u32, usize)> {
+        let (px, py) = (self.ptr_x, self.ptr_y);
+        if self.menu.is_some() || self.ptr_held(px, py).is_some() {
+            return None;
+        }
+        self.track_under(px, py)
+    }
+
     /// Repaint one track's rule by its current state and push it -- the
     /// hover's own repaint (a crossing, not a relayout): the joint at once,
     /// since no frame is repainted after it. Composed only: on a Direct
@@ -8267,12 +8277,7 @@ impl Comp {
     /// surface holds the pointer, the track under it lights and the one it
     /// left goes back to rest.
     fn hover_update(&mut self) {
-        let held = self.ptr_held(self.ptr_x, self.ptr_y).is_some();
-        let now = if self.menu.is_none() && self.drag.is_none() && !held {
-            self.track_under(self.ptr_x, self.ptr_y)
-        } else {
-            None
-        };
+        let now = if self.drag.is_none() { self.track_free() } else { None };
         let prev = self.track_hover;
         if prev == now {
             return;
@@ -11024,9 +11029,7 @@ impl Comp {
         self.ptr_x = self.ptr_x.min(self.gpu.width - 1);
         self.ptr_y = self.ptr_y.min(self.gpu.height - 1);
         let track = if self.menu.is_none() {
-            self.drag
-                .map(|d| (d.cid, d.idx))
-                .or_else(|| self.track_under(self.ptr_x, self.ptr_y))
+            self.drag.map(|d| (d.cid, d.idx)).or_else(|| self.track_free())
         } else {
             None
         };
@@ -11049,6 +11052,10 @@ impl Comp {
         }
         match self.gpu.cursor(state.0, state.1, state.2, state.3, true) {
             Ok(()) => {
+                #[cfg(feature = "test-mode")]
+                if self.cursor_sent.map(|s| s.0) != Some(state.0) {
+                    say!("tapestryd: pointer shape {:?} at {},{}", shape, state.2, state.3);
+                }
                 self.cursor_sent = Some(state);
                 if self.cursor_refused.take().is_some() {
                     say!("tapestryd: pointer backend accepted an update again");

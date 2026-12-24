@@ -205,6 +205,33 @@ const COUNT_MAX: u32 = 100_000;
 /// character no key types.
 const HOME: char = '\u{10fffe}';
 
+/// The key whose press was the reader's. Its repeats are the reader's too
+/// until it comes up: the one that ended an inspection goes on to type nothing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HeldKey(Option<u16>);
+
+impl HeldKey {
+    /// Whether an event of key `code` is the reader's, where a press is if it
+    /// begins an inspection (`begins`) or one is on (`reads`).
+    pub fn takes(&mut self, code: u16, value: u32, begins: bool, reads: bool) -> bool {
+        match value {
+            0 => {
+                self.0 = self.0.filter(|&c| c != code);
+                false
+            }
+            1 if begins || reads => {
+                self.0 = Some(code);
+                true
+            }
+            1 => {
+                self.0 = self.0.filter(|&c| c != code);
+                false
+            }
+            _ => reads || self.0 == Some(code),
+        }
+    }
+}
+
 /// The count and the prefix typed so far.
 #[derive(PartialEq, Eq, Clone, Copy, Debug, Default)]
 pub struct Keys {

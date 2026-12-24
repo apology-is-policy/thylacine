@@ -2,13 +2,15 @@
 // (docs/HALCYON-INTERACTION-TRANSCRIPT.md section 7).
 //
 // Knuth-Morris-Pratt, because a slice has to end anywhere: what a scan knows
-// between two characters is one number, and it never reads a character twice,
-// whatever the text and the pattern are. A backward scan is the same over the
-// row and the pattern reversed.
+// between two characters is where the ones that match so far stand, and it never
+// reads a character twice, whatever the text and the pattern are, nor for the
+// match after the one it found. A backward scan is the same over the row and the
+// pattern reversed.
 
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
-use textnav::{group_end, group_start, Lines, Pos};
+use textnav::{group_end, group_start, Lines, Pos, REST};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Step {
@@ -26,10 +28,13 @@ pub struct Scan {
     back: bool,
     /// The row the scan began on, and ends on once it has wrapped.
     from: usize,
+    /// While it is first on that row, the column a match has to start past.
+    past: Option<usize>,
     /// The row being read, and the column between what is read and what is
     /// not.
     at: Pos,
-    matched: usize,
+    /// The columns of what has matched so far, as it was read.
+    cols: VecDeque<usize>,
     wrapped: bool,
 }
 
@@ -50,23 +55,27 @@ impl Scan {
             }
             fail.push(k);
         }
-        let mut s = Scan { pat, fail, back, from: 0, at: (0, 0), matched: 0, wrapped: false };
-        s.again(l, from);
+        let row = from.0.min(l.rows().saturating_sub(1));
+        let mut s = Scan { pat, fail, back, from: 0, past: None, at: (row, 0), cols: VecDeque::new(), wrapped: false };
+        s.on(l, (row, from.1));
+        // One that starts next to there ends up to a pattern's length away.
+        let mut col = s.past.map_or(0, |p| if back { p } else { p + 1 });
+        let mut n = if back { s.pat.len().saturating_sub(1) } else { 0 };
+        while let Some(ch) = l.at(row, col).filter(|_| n > 0) {
+            n -= usize::from(ch != REST);
+            col += 1;
+        }
+        s.at.1 = col;
         s
     }
 
-    /// Look for the next one from `from`.
-    pub fn again<L: Lines + ?Sized>(&mut self, l: &L, from: Pos) {
-        self.from = from.0.min(l.rows().saturating_sub(1));
+    /// Look for the next one after the match just found, at `at`. What has
+    /// been read is not read again.
+    pub fn on<L: Lines + ?Sized>(&mut self, l: &L, at: Pos) {
+        self.from = at.0;
         // The caret stops at the start of a group only, so a match further
         // into its own is not a place to go to.
-        let col = if self.back {
-            (group_start(l, (self.from, from.1)).1 + self.pat.len()).saturating_sub(1)
-        } else {
-            group_end(l, (self.from, from.1)).1 + 1
-        };
-        self.at = (self.from, col);
-        self.matched = 0;
+        self.past = Some(if self.back { group_start(l, at).1 } else { group_end(l, at).1 });
         self.wrapped = false;
     }
 
@@ -80,21 +89,35 @@ impl Scan {
                 let col = col.min(l.len(row));
                 col.checked_sub(1).and_then(|c| Some((l.at(row, c)?, c, c)))
             } else {
-                l.at(row, col).map(|ch| (ch, col + 1, (col + 1).saturating_sub(self.pat.len())))
+                l.at(row, col).map(|ch| (ch, col, col + 1))
             };
-            let Some((ch, col, start)) = next else {
+            let Some((ch, col, next)) = next else {
                 if !self.next_row(l.rows()) {
                     return Step::Nothing;
                 }
                 continue;
             };
-            self.at.1 = col;
-            self.matched = extend(&self.pat, &self.fail, self.matched, ch);
-            if self.matched == self.pat.len() {
-                return Step::Found { at: (row, start), wrapped: self.wrapped };
+            self.at.1 = next;
+            if ch == REST {
+                continue;
+            }
+            let k = extend(&self.pat, &self.fail, self.cols.len(), ch);
+            self.cols.push_back(col);
+            self.keep(k);
+            if k == self.pat.len() {
+                let start = if self.back { col } else { self.cols[0] };
+                self.keep(self.fail[k - 1]);
+                if self.past.is_none_or(|p| if self.back { start < p } else { start > p }) {
+                    return Step::Found { at: (row, start), wrapped: self.wrapped };
+                }
             }
         }
         Step::More
+    }
+
+    /// The last `k` characters read are what matches.
+    fn keep(&mut self, k: usize) {
+        self.cols.drain(..self.cols.len() - k);
     }
 
     /// The row after this one, the first again after the last; false when
@@ -113,7 +136,8 @@ impl Scan {
             row + 1
         };
         self.at = (row, if self.back { usize::MAX } else { 0 });
-        self.matched = 0;
+        self.past = None;
+        self.cols.clear();
         true
     }
 }
@@ -152,7 +176,8 @@ mod tests {
 
     /// Every match, by looking at every place.
     fn all(l: &Rows, pat: &[char]) -> Vec<Pos> {
-        let starts = |r: &Vec<char>| (0..r.len()).filter(|&c| r[c..].starts_with(pat)).collect::<Vec<_>>();
+        let here = |r: &[char]| r[0] != REST && r.iter().filter(|&&c| c != REST).take(pat.len()).eq(pat);
+        let starts = |r: &Vec<char>| (0..r.len()).filter(|&c| here(&r[c..])).collect::<Vec<_>>();
         l.0.iter().enumerate().flat_map(|(r, t)| starts(t).into_iter().map(move |c| (r, c))).collect()
     }
 
@@ -186,8 +211,9 @@ mod tests {
 
     #[test]
     fn every_short_text_agrees_with_looking_everywhere() {
-        // An accent is what a caret cannot stop on.
-        let signs = ['a', 'b', '\u{301}', '\n'];
+        // An accent is what a caret cannot stop on, and so is a column with
+        // no character, which no pattern has.
+        let signs = ['a', 'b', '\u{301}', '\n', REST];
         let texts = |n: u32| {
             (0..signs.len().pow(n)).map(move |mut i| {
                 let mut s = String::new();
@@ -198,7 +224,7 @@ mod tests {
                 s
             })
         };
-        let pats: Vec<String> = (1..=3).flat_map(texts).filter(|p| !p.contains('\n')).collect();
+        let pats: Vec<String> = (1..=3).flat_map(texts).filter(|p| !p.contains(['\n', REST])).collect();
         for text in (0..=4).flat_map(texts) {
             let l = rows(&text);
             for pat in &pats {
@@ -207,8 +233,24 @@ mod tests {
                     for from in (0..=l.len(r)).map(|c| (r, c)) {
                         for back in [false, true] {
                             let want = wanted(&l, &chars, from, back);
-                            let got = sliced(&l, pat, from, back, 2).0;
+                            let mut s = Scan::new(&l, pat, from, back);
+                            let run = |s: &mut Scan| loop {
+                                let step = s.run(&l, &mut 2);
+                                if step != Step::More {
+                                    return step;
+                                }
+                            };
+                            let got = run(&mut s);
                             assert_eq!(got, want, "{pat:?} in {text:?} from {from:?}, back {back}");
+                            // And on to the next, and the one after that.
+                            let mut got = got;
+                            for _ in 0..2 {
+                                let Step::Found { at, .. } = got else { break };
+                                s.on(&l, at);
+                                got = run(&mut s);
+                                let want = wanted(&l, &chars, at, back);
+                                assert_eq!(got, want, "{pat:?} in {text:?} on from {at:?}, back {back}");
+                            }
                         }
                     }
                 }
@@ -257,7 +299,7 @@ mod tests {
     }
 
     #[test]
-    fn a_scan_sent_on_is_a_new_one() {
+    fn a_scan_sent_on_finds_what_a_new_one_does_and_reads_on() {
         let l = rows("abaab\nab\n\nbab");
         for back in [false, true] {
             let mut s = Scan::new(&l, "ab", (0, 0), back);
@@ -266,8 +308,26 @@ mod tests {
                 let want = sliced(&l, "ab", from, back, 9).0;
                 assert_eq!(s.run(&l, &mut 99), want);
                 let Step::Found { at, .. } = want else { panic!("{from:?}") };
-                s.again(&l, at);
+                s.on(&l, at);
                 from = at;
+            }
+        }
+        // All of them in one round, however long the pattern is.
+        let l = rows(&["a".repeat(100).as_str(); 20].join("\n"));
+        for back in [false, true] {
+            for pat in [1, 50, 100].map(|n| "a".repeat(n)) {
+                let mut s = Scan::new(&l, &pat, (10, 0), back);
+                let mut left = usize::MAX;
+                let mut first = None;
+                loop {
+                    let Step::Found { at, .. } = s.run(&l, &mut left) else { panic!("{} long", pat.len()) };
+                    if *first.get_or_insert(at) == at && left < usize::MAX - 200 {
+                        break;
+                    }
+                    s.on(&l, at);
+                }
+                let read = usize::MAX - left;
+                assert!(read <= 101 * 21 + 2 * pat.len(), "{read} read, {} long, back {back}", pat.len());
             }
         }
     }

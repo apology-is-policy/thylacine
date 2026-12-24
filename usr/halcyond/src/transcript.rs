@@ -161,6 +161,9 @@ pub enum BlockKind {
 pub struct TCell {
     pub ch: char,
     pub style: u16,
+    /// A terminal's column that nothing was printed in for itself
+    /// (`vt::no_text`): laid as the blank it is, and no part of the text.
+    pub rest: bool,
 }
 
 #[derive(Clone)]
@@ -2128,7 +2131,7 @@ impl Transcript {
                     let style = self.style_idx();
                     for i in 0..=end {
                         if i < self.line.len() {
-                            self.line[i] = TCell { ch: ' ', style };
+                            self.line[i] = TCell { ch: ' ', style, rest: false };
                         }
                     }
                 }
@@ -2219,6 +2222,7 @@ impl Transcript {
                 t.cell.push(TCell {
                     ch: if ch < ' ' { ' ' } else { ch },
                     style,
+                    rest: false,
                 });
                 t.bytes = t.bytes.saturating_add(core::mem::size_of::<TCell>());
             }
@@ -2233,12 +2237,12 @@ impl Transcript {
             self.flush_line();
         }
         if self.col < self.line.len() {
-            self.line[self.col] = TCell { ch, style };
+            self.line[self.col] = TCell { ch, style, rest: false };
         } else {
             while self.line.len() < self.col {
-                self.line.push(TCell { ch: ' ', style });
+                self.line.push(TCell { ch: ' ', style, rest: false });
             }
-            self.line.push(TCell { ch, style });
+            self.line.push(TCell { ch, style, rest: false });
         }
         self.col += 1;
     }
@@ -2386,7 +2390,7 @@ impl Transcript {
         // cannot change mid-loop and no reset is needed.
         let mut remap: BTreeMap<(u64, u16), u16> = BTreeMap::new();
         let mut cells: Vec<TCell> = Vec::with_capacity(raw.len());
-        for c in &raw {
+        for (i, c) in raw.iter().enumerate() {
             let tag = spans.get(c.span).unwrap_or_default();
             let obj = self.local_obj(tag, &mut remap);
             let st = Style {
@@ -2401,7 +2405,7 @@ impl Transcript {
                 self.open.annotated_own = true;
             }
             let style = self.intern_style(st);
-            cells.push(TCell { ch: c.ch, style });
+            cells.push(TCell { ch: c.ch, style, rest: vt::no_text(&raw, i) });
         }
         let cost = cells.len() * core::mem::size_of::<TCell>() + ITEM_OVERHEAD;
         self.open.cost += cost;
@@ -2580,7 +2584,7 @@ impl Transcript {
         let mut remap: BTreeMap<(u64, u16), u16> = BTreeMap::new();
         for l in lines.iter_mut() {
             trim_untagged_tail(&mut l.raw);
-            for c in l.raw.iter() {
+            for (i, c) in l.raw.iter().enumerate() {
                 let tag = spans.get(c.span).unwrap_or_default();
                 let obj = if tag.obj == 0 {
                     0
@@ -2617,7 +2621,7 @@ impl Transcript {
                     styles.push(st);
                     (styles.len() - 1) as u16
                 };
-                l.cells.push(TCell { ch: c.ch, style });
+                l.cells.push(TCell { ch: c.ch, style, rest: vt::no_text(&l.raw, i) });
             }
         }
         // Pass 2: class each line from its zone and place it -- a rule before

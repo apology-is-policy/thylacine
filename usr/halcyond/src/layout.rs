@@ -2296,7 +2296,7 @@ fn lay_exit_badge(lb: &mut LineBuilder, code: i64, sheet: &Sheet, gs: &mut Glyph
         obj: 0,
         hdr: 0,
     };
-    let cells: Vec<TCell> = text.chars().map(|ch| TCell { ch, style: 0 }).collect();
+    let cells: Vec<TCell> = text.chars().map(|ch| TCell { ch, style: 0, rest: false }).collect();
     // A synthetic span: bypass the block style table (the badge is layout
     // furniture, not content -- selection never addresses it).
     let saved = lb.width;

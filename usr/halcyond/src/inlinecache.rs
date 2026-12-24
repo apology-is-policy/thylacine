@@ -109,7 +109,7 @@ mod tests {
             ],
             objs: alloc::vec![Obj { ty: "inline-image".into(), refv: "00000000000000000000000000000001".into() }],
         };
-        let mut caption = Item::Line(Line::plain(alloc::vec![TCell { ch: 'x', style: 0 }]));
+        let mut caption = Item::Line(Line::plain(alloc::vec![TCell { ch: 'x', style: 0, rest: false }]));
         let (id, r) = cache.resolve(&b, &caption).unwrap();
         assert_eq!((id, r.argb[0]), (1, 0xffff0000));
         b.objs[0].ty = "path".into();
@@ -119,7 +119,7 @@ mod tests {
         assert!(cache.resolve(&b, &caption).is_none());
         b.objs[0].refv = "00000000000000000000000000000001".into();
         if let Item::Line(ref mut line) = caption {
-            line.cells.push(TCell { ch: 'y', style: 1 });
+            line.cells.push(TCell { ch: 'y', style: 1, rest: false });
         }
         assert!(cache.resolve(&b, &caption).is_none(), "mixed text must remain text");
         if let Item::Line(ref mut line) = caption { line.cells.pop(); }

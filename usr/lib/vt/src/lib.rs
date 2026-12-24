@@ -252,7 +252,9 @@ pub const ATTR_STRIKE: u8 = 1 << 6;
 /// Cell geometry, not an SGR pen attr: the parser sets it on the LEFT half of
 /// a double-width glyph so a consumer draws it two cells wide and skips the
 /// next (blank) continuation cell. It lives above the SGR pen bits (which the
-/// SgrPen owns, 0..=6) so the pen never sets it.
+/// SgrPen owns, 0..=6) so the pen never sets it. On a space, which is never
+/// wide, it marks the cell at a row's end that such a glyph did not fit and
+/// so left over (`Cell::left_over`).
 pub const ATTR_WIDE: u8 = 1 << 7;
 
 // Cell display width (a wcwidth over Unicode scalars -- the parser decodes
@@ -292,6 +294,13 @@ fn is_wide(cp: u32) -> bool {
             || (0xFFE0..=0xFFE6).contains(&cp) // Fullwidth signs
             || (0x1F300..=0x1FAFF).contains(&cp) // emoji pictographs
             || (0x20000..=0x3FFFD).contains(&cp)) // CJK Ext B..G
+}
+
+/// Whether cell `i` of a line has no character of its own: the second column
+/// of a double-width glyph, or the one such a glyph left over.
+pub fn no_text(line: &[Cell], i: usize) -> bool {
+    let wide = |c: &Cell| c.attrs & ATTR_WIDE != 0 && !c.left_over();
+    line[i].left_over() || line[i].ch == ' ' && i > 0 && wide(&line[i - 1])
 }
 
 pub fn char_width(c: char) -> usize {
@@ -574,6 +583,16 @@ impl Cell {
             span: 0,
         }
     }
+
+    fn as_left_over(self, span: u32) -> Cell {
+        Cell { attrs: ATTR_WIDE, span, ..self }
+    }
+
+    /// The cell at a row's end that a double-width glyph did not fit. It
+    /// shows as a blank and is no text: nobody printed a space there.
+    pub fn left_over(&self) -> bool {
+        self.ch == ' ' && self.attrs & ATTR_WIDE != 0
+    }
 }
 
 /// A boundary event emitted DURING feed, in VT-stream order, when the parser
@@ -667,8 +686,8 @@ pub struct Reflowed {
 /// out. A hard-wrapped row (an explicit LF) stays a line of its own. The
 /// result is what writing each line's cells through `put_char` at the new
 /// width would leave: rows fill to `ncols`, a double-width glyph moves
-/// whole to the next row (its margin pad blank is kept as a cell -- the
-/// grid cannot tell it from a typed space), a final row's trailing
+/// whole to the next row (the cell it leaves over is marked, so the next
+/// width drops it: `Cell::left_over`), a final row's trailing
 /// never-written padding is dropped and re-padded. The cursor keeps its
 /// logical cell (the deferred-wrap state included; a cursor parked on a
 /// final row's padding keeps its distance past the content, clamped to
@@ -698,7 +717,7 @@ pub fn reflow(
     // alone does not make a cell content).
     let is_pad = |c: &Cell| c.ch == ' ' && c.attrs == 0 && c.span == 0 && c.fg == blank.fg;
     // A wide glyph's continuation half: the blank put_char writes after it.
-    let is_cont = |c: &Cell| c.ch == ' ' && c.attrs & ATTR_WIDE == 0;
+    let is_cont = |c: &Cell| c.ch == ' ' && !c.left_over();
     let mut out: Vec<Cell> = Vec::with_capacity(cells.len().max(ncols * nrows));
     let mut out_wrapped: Vec<bool> = Vec::with_capacity(rows.max(nrows));
     let mut cur: Option<(usize, usize)> = None;
@@ -718,9 +737,9 @@ pub fn reflow(
             None
         };
         // Only the final row carries padding: a wrapped row filled to its
-        // last column (or its wide pad, kept).
+        // last column, or to the cell a wide glyph left over there.
         let mut len = content.len();
-        while len > (r_end - r) * cols && is_pad(&content[len - 1]) {
+        while len > (r_end - r) * cols && is_pad(&content[len - 1]) && !no_text(&content, len - 1) {
             len -= 1;
         }
         content.truncate(len);
@@ -729,31 +748,41 @@ pub fn reflow(
         let mut i = 0;
         while i < len {
             let c = content[i];
+            if c.left_over() {
+                // The old width's. The new one leaves its own.
+                pos.push((out_wrapped.len(), row.len()));
+                i += 1;
+                continue;
+            }
             let has_cont = i + 1 < len && is_cont(&content[i + 1]);
-            let wide = c.attrs & ATTR_WIDE != 0 && has_cont;
-            let w = if wide && ncols >= 2 { 2 } else { 1 };
+            let marked = c.attrs & ATTR_WIDE != 0;
+            // One put into a single column was not marked, and gets its second
+            // one here; one whose second column was written over does not.
+            let w = if ncols >= 2 && if marked { has_cont } else { char_width(c.ch) == 2 } { 2 } else { 1 };
             if row.len() + w > ncols {
                 while row.len() < ncols {
-                    row.push(blank);
+                    row.push(blank.as_left_over(c.span));
                 }
                 out.append(&mut row);
                 out_wrapped.push(true);
             }
             pos.push((out_wrapped.len(), row.len()));
-            row.push(c);
-            if wide {
-                if ncols >= 2 {
-                    pos.push((out_wrapped.len(), row.len()));
-                    row.push(content[i + 1]);
-                } else {
-                    // Single-width in a one-column grid: put_char writes no
-                    // continuation there, so none is kept.
-                    pos.push((out_wrapped.len(), row.len() - 1));
-                }
-                i += 2;
+            let half = Cell { attrs: c.attrs & !ATTR_WIDE, ..c };
+            if ncols < 2 {
+                row.push(half);
+            } else if w == 2 {
+                row.push(Cell { attrs: c.attrs | ATTR_WIDE, ..c });
             } else {
+                row.push(c);
+            }
+            if marked && has_cont {
+                pos.push((out_wrapped.len(), row.len().min(ncols - 1)));
                 i += 1;
             }
+            if w == 2 {
+                row.push(if marked { content[i] } else { Cell { ch: ' ', ..half } });
+            }
+            i += 1;
         }
         if let Some(o) = cur_o {
             let last = out_wrapped.len();
@@ -2017,6 +2046,9 @@ impl Vt {
         // width paint clamped into the last cell.
         if w == 2 && self.cx + 1 >= self.cols {
             if self.wrap {
+                let idx = self.cy * self.cols + self.cx;
+                self.cells[idx] = Cell::blank(self.pal.fg, self.bg).as_left_over(self.span);
+                self.mark(self.cy);
                 self.wrapped[self.cy] = true;
                 self.cx = 0;
                 self.line_feed();
@@ -4025,9 +4057,6 @@ keeps an arrangement, and $HOME/lib/halcyon.rc runs at every login (an empty one
         // A property over widths: the joined lines never change, and a
         // second reflow back to the origin width reproduces the origin grid
         // exactly (cells and flags).
-        // (Single-width text only: a double-width glyph that lands on a
-        // margin gains put_char's pad blank, kept as a cell -- the one
-        // documented departure from exactness.)
         let mut vt = Vt::new(40, 12);
         feed(&mut vt, TOUR.as_bytes());
         feed(&mut vt, b"\r\nshort\r\n\r\nx  y   z\r\n");
@@ -4044,6 +4073,56 @@ keeps an arrangement, and $HOME/lib/halcyon.rc runs at every login (an empty one
             assert_eq!(vt.wrapped(), &origin_wrapped[..], "width {w}");
             assert_eq!((vt.cx, vt.cy), origin_cursor, "width {w}");
         }
+    }
+
+    /// A grid's text, a line feed after each line, without the columns that
+    /// have none.
+    fn text_of(vt: &Vt) -> String {
+        let mut out = String::new();
+        let mut line = Vec::new();
+        for r in 0..vt.rows {
+            line.extend_from_slice(&vt.cells[r * vt.cols..(r + 1) * vt.cols]);
+            if !vt.wrapped()[r] {
+                let said: String = (0..line.len()).filter(|&i| !no_text(&line, i)).map(|i| line[i].ch).collect();
+                out.push_str(said.trim_end());
+                out.push('\n');
+                line.clear();
+            }
+        }
+        out.truncate(out.trim_end().len());
+        out
+    }
+
+    #[test]
+    fn a_wide_glyph_leaves_a_cell_over_that_is_no_text_at_any_width() {
+        let text = "ab \u{65e5}\u{672c}\u{8a9e} ok \u{4e2d}a\u{6587}\nx \u{5b57}\u{5b57}\u{5b57}\u{5b57}\u{5b57}\nend";
+        for cols in 2..30 {
+            let mut vt = Vt::new(cols, 30);
+            feed(&mut vt, text.replace('\n', "\r\n").as_bytes());
+            assert_eq!(text_of(&vt), text, "printed at {cols}");
+            let printed = (vt.cells.clone(), vt.wrapped().to_vec(), vt.cx, vt.cy);
+            for w in (1..30).chain([200]) {
+                vt.resize(w, 200);
+                assert_eq!(text_of(&vt), text, "{cols} to {w}");
+                // Another width on the way changes nothing.
+                vt.resize(w % 7 + 2, 200);
+                assert_eq!(text_of(&vt), text, "{cols} to {w} and on");
+                vt.resize(cols, 30);
+                let now = (vt.cells.clone(), vt.wrapped().to_vec(), vt.cx, vt.cy);
+                let odd = now.0.iter().zip(&printed.0).position(|(a, b)| a != b);
+                assert_eq!(odd.map(|i| (i, now.0[i], printed.0[i])), None, "{cols} to {w} and back");
+                assert_eq!((now.1, now.2, now.3), (printed.1.clone(), printed.2, printed.3), "{cols} to {w} and back");
+            }
+        }
+        // What stood in that cell does not show there again.
+        let mut vt = Vt::new(3, 2);
+        feed(&mut vt, "xyz\r\u{1b}[7mab\u{65e5}".as_bytes());
+        assert!(vt.cells[2].left_over() && vt.cells[2].ch == ' ');
+        // A space printed there is one.
+        let mut vt = Vt::new(3, 2);
+        feed(&mut vt, "ab \u{65e5}".as_bytes());
+        assert!(!vt.cells[2].left_over());
+        assert_eq!(text_of(&vt), "ab \u{65e5}");
     }
 
     // --- FL-1: marked CSI sequences, DECRQM, synchronized output (?2026) ---

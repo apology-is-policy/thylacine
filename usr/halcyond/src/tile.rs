@@ -27,7 +27,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::grid::Grid;
-use crate::input::{inspects, Act};
+use crate::input::{inspects, Act, HeldKey};
 use crate::inspect::{follow, Inspection, Note, Part, OPEN_KEY, TAIL_KEY};
 use crate::layout::{
     block_gap_between, caret_in_block, layout_block_media, render_block, LaidBlock, LaidLine,
@@ -71,6 +71,9 @@ pub struct Tile {
     /// What `n` looks for, from one inspection to the next.
     query: String,
     mouse: Mouse,
+    held: HeldKey,
+    /// The size of the surface its last frame was painted for, or is to be.
+    size: (i32, i32),
     pub mode: ScreenMode,
     /// OSC 0/2 title (the child's own; "" until it sets one).
     pub title: String,
@@ -201,6 +204,8 @@ impl Tile {
             insp: None,
             query: String::new(),
             mouse: Mouse::default(),
+            held: HeldKey::default(),
+            size: (0, 0),
             mode: ScreenMode::Normal,
             title: String::new(),
             fate: crate::chrome::Fate::Live,
@@ -449,6 +454,19 @@ impl Tile {
         self.mouse.at()
     }
 
+    /// A press in progress is over, whatever its button does: the pointer or
+    /// what it was on has gone.
+    pub fn let_go(&mut self) {
+        self.mouse.let_go();
+    }
+
+    /// The surface has this size now.
+    pub fn surface(&mut self, size: (i32, i32)) {
+        if core::mem::replace(&mut self.size, size) != size {
+            self.let_go();
+        }
+    }
+
     /// The left button went down there at `now`.
     pub fn press(&mut self, now: u64, h: i32, sheet: &Sheet, gs: &mut GlyphSource) {
         let object = self.mouse.at().and_then(|(x, y)| self.obj_at(x, y, sheet, gs));
@@ -496,7 +514,7 @@ impl Tile {
     /// `clipboard`: the session has one.
     /// `alive`: its program runs.
     pub fn clip(&mut self, act: Act, clipboard: bool, alive: bool) -> Option<Clip> {
-        let at_prompt = alive && self.normal_screen_shown() && !self.scrollback.running();
+        let at_prompt = alive && self.at_prompt();
         let i = self.insp.as_mut()?;
         let why = match act {
             _ if !clipboard => Note::NoClipboard,
@@ -504,7 +522,7 @@ impl Tile {
             Act::Paste => Note::SpaceP,
             Act::ClipCopy => match i.copy(&self.scrollback, MAX_TEXT) {
                 Ok(text) => {
-                    i.deselect();
+                    i.gave();
                     return Some(Clip::Copy(text.into_bytes()));
                 }
                 Err(why) => why,
@@ -514,6 +532,12 @@ impl Tile {
         };
         i.say(why);
         None
+    }
+
+    /// Whether what is typed for the reader reaches a prompt: no full-screen
+    /// program has the screen, and no command runs.
+    pub fn at_prompt(&self) -> bool {
+        self.normal_screen_shown() && !self.scrollback.running()
     }
 
     /// Go on with the inspection's search for a slice; whether it ended.
@@ -711,13 +735,19 @@ impl Tile {
     }
 
     /// Whether a key goes to the transcript, not the program: any press or
-    /// repeat while it is inspected, and before that only the press that
-    /// begins it: Esc's on the normal screen, `inspects`' on any.
-    pub fn modal_key(&self, code: u16, rune: u32, mods: u16, value: u32) -> bool {
-        match self.insp {
-            Some(_) => value >= 1,
-            None => value == 1 && (inspects(code, mods) || (self.normal_screen_shown() && rune == 0x1b)),
-        }
+    /// repeat while it is inspected, before that only the press that begins it
+    /// (`begins`), and the repeats of a key that went there when pressed.
+    pub fn modal_key(&mut self, code: u16, rune: u32, mods: u16, value: u32) -> bool {
+        let begins = self.begins(code, rune, mods, value);
+        self.held.takes(code, value, begins, self.insp.is_some())
+    }
+
+    /// Whether a key begins an inspection: Esc's press on the normal screen,
+    /// `inspects`' on any.
+    pub fn begins(&self, code: u16, rune: u32, mods: u16, value: u32) -> bool {
+        self.insp.is_none()
+            && value == 1
+            && (inspects(code, mods) || (self.normal_screen_shown() && rune == 0x1b))
     }
 
     /// Whether the paint due at `now` waits for the program to close its
@@ -2646,6 +2676,8 @@ mod tests {
             insp: None,
             query: String::new(),
             mouse: Mouse::default(),
+            held: HeldKey::default(),
+            size: (0, 0),
             screen_pending: false,
             heights: VecDeque::new(),
             heights_width: 0,
@@ -4735,6 +4767,7 @@ mod tests {
             d.drag('b', 'e');
             d.print(bytes);
             assert_eq!(d.t.scrollback.running(), what == "a command", "premise");
+            assert_eq!(alive && d.t.at_prompt(), prompt, "{what}: whether an object's verb may be typed");
             for act in ACTS {
                 assert_eq!(d.t.clip(act, false, alive), None, "{what}, {act:?}");
                 assert_eq!(d.note(), Some(Note::NoClipboard), "{what}, {act:?}");
@@ -5166,8 +5199,8 @@ mod tests {
         assert!(t.normal_screen_shown(), "premise: the normal screen shows");
         let k = u32::from('k');
         assert!(t.modal_key(0, 0x1b, 0, 1), "Esc begins it");
-        assert!(!t.modal_key(0, 0x1b, 0, 2), "an Esc repeat is the program's");
-        assert!(!t.modal_key(0, 0x1b, 0, 0), "and its release");
+        assert!(!t.modal_key(0, 0x1b, 0, 0), "a release is nobody's");
+        assert!(!t.modal_key(0, 0x1b, 0, 2), "an Esc repeat with no press here is the program's");
         assert!(!t.modal_key(0, k, 0, 1), "a key is the program's");
         t.inspect();
         assert!(t.modal_key(0, k, 0, 1), "the transcript keeps a key");
@@ -5178,6 +5211,141 @@ mod tests {
         assert!(t.modal_key(0, k, 0, 1), "whatever the program does to its screen");
         t.leave_inspection();
         assert!(!t.modal_key(0, 0x1b, 0, 1), "which is then the app's, with its Esc");
+    }
+
+    fn whole(t: &Tile) -> String {
+        let i = t.insp.as_ref().unwrap();
+        i.text(&t.scrollback, (0, 0), (i.row_count(), 0))
+    }
+
+    /// Columns a wide glyph takes beyond its first, and those it does not fit,
+    /// are no text, on the screen or in the history, at every width.
+    #[test]
+    fn wide_text_is_copied_and_found_as_it_was_printed() {
+        let sheet = &inst_sheet();
+        let mut gs = GlyphSource::new_vendored(512);
+        // The last line has a space where a row may end, a real one.
+        let lines = ["日本語 ok", "a日本", "日本語中文字", "ab 日 本", "中", "x"];
+        let mut left_over = 0;
+        for cols in 2..16 {
+            for rows in [2, 4, 40] {
+                let (mut t, ..) = seam_tile(cols, rows, (lines.join("\r\n") + "\r\n$").as_bytes());
+                left_over += t.grid.cells().iter().filter(|c| c.left_over()).count();
+                t.inspect();
+                assert_eq!(whole(&t), lines.join("\n") + "\n$", "{cols}x{rows}");
+                for (text, at) in [("日本語 ok", 0), ("語 o", 0), ("語中文", 2), (" 日 ", 3)] {
+                    press(&mut t, &alloc::format!("G0/{text}\n"), sheet, &mut gs);
+                    while t.insp.as_ref().unwrap().searching() {
+                        t.search();
+                    }
+                    let i = t.insp.as_mut().unwrap();
+                    assert_ne!(i.take_note(), Some(Note::NoMatch), "{text:?} in {cols}x{rows}");
+                    assert_eq!(i.caret().0, at, "{text:?} in {cols}x{rows}");
+                }
+                // By characters: one key a glyph, both its columns the caret's.
+                press(&mut t, "gg0", sheet, &mut gs);
+                let mut wide = Vec::new();
+                for _ in 0..3 {
+                    let i = t.insp.as_ref().unwrap();
+                    let (a, b) = i.caret_cols(&t.scrollback);
+                    wide.push(i.text(&t.scrollback, (0, a), (0, b - 1)));
+                    assert!(b - a >= 2, "{a}..{b} in {cols}x{rows}");
+                    press(&mut t, "l", sheet, &mut gs);
+                }
+                assert_eq!(wide, ["日", "本", "語"], "{cols}x{rows}");
+            }
+        }
+        assert!(left_over > 0, "premise: some did not fit");
+    }
+
+    #[test]
+    fn a_wide_line_is_the_same_text_after_any_resizes() {
+        let line = "日本語 ok 中a文字 b";
+        for (from, over) in [(20, [3, 7, 5]), (5, [20, 2, 9]), (3, [4, 3, 20]), (7, [2, 7, 6])] {
+            let (mut t, mut p, mut v) = seam_tile(from, 30, (String::from(line) + "\r\n$").as_bytes());
+            for cols in over {
+                t.resize(cols, 30);
+                seam_send(&mut t, seam_resized(&mut p, &mut v, cols, 30));
+                t.inspect();
+                assert_eq!(whole(&t), String::from(line) + "\n$", "{from} over {over:?} at {cols}");
+                t.leave_inspection();
+            }
+        }
+    }
+
+    /// Where the session sends a key: to the reader, else to the program.
+    fn typed(t: &mut Tile, key: (u16, u32, u16, u32)) -> bool {
+        !t.modal_key(key.0, key.1, key.2, key.3) && crate::input::map_key(key.0, key.1, key.2, key.3).is_some()
+    }
+
+    #[test]
+    fn a_held_key_that_ends_an_inspection_reaches_no_program() {
+        let sheet = &inst_sheet();
+        let mut gs = GlyphSource::new_vendored(512);
+        for (over_app, end) in [(true, (1, 0x1b)), (true, (23, 'i' as u32)), (false, (23, 'i' as u32))] {
+            let (mut t, mut p, mut v) = seam_tile(8, 4, b"a\r\n$");
+            if over_app {
+                seam_step(&mut t, &mut p, &mut v, b"\x1b[?1049happ");
+            }
+            assert!(!typed(&mut t, (1, 0x1b, 3, 1)));
+            t.inspect();
+            assert!(!typed(&mut t, (end.0, end.1, 0, 1)));
+            assert_eq!(t.inspect_key((end.0, end.1, 0, 1), 1, sheet, &mut gs), Act::Insert);
+            t.leave_inspection();
+            for _ in 0..3 {
+                assert!(!typed(&mut t, (end.0, end.1, 0, 2)), "{end:?} is still down");
+                assert!(!t.begins(end.0, end.1, 0, 2));
+            }
+            // Another key meanwhile is the program's, and so is this one's next press.
+            assert!(typed(&mut t, (30, 'a' as u32, 0, 1)));
+            assert!(typed(&mut t, (30, 'a' as u32, 0, 2)));
+            assert!(!typed(&mut t, (end.0, end.1, 0, 0)));
+            if over_app || end.1 != 0x1b {
+                assert!(typed(&mut t, (end.0, end.1, 0, 1)), "{end:?} pressed again");
+                assert!(typed(&mut t, (end.0, end.1, 0, 2)));
+            }
+        }
+        // A release lost: the next press settles whose it is.
+        let mut h = crate::input::HeldKey::default();
+        assert!(h.takes(23, 1, false, true) && h.takes(23, 2, false, false));
+        assert!(!h.takes(23, 1, false, false) && !h.takes(23, 2, false, false));
+    }
+
+    #[test]
+    fn a_selection_comes_back_when_no_copy_was_made_of_it() {
+        let sheet = &inst_sheet();
+        for (then, back) in [("", true), ("l", false), ("v", false), ("\u{1b}", false)] {
+            for taken in [false, true] {
+                let mut d = Desk::new(sheet, 20, 6, (400, 300), b"abc def\r\n$");
+                d.t.inspect();
+                d.keys("gg0lvll");
+                let was = d.t.insp.as_ref().unwrap().selection();
+                assert!(was.is_some(), "premise");
+                assert_eq!(d.t.clip(Act::ClipCopy, true, true), Some(Clip::Copy(b"bc ".to_vec())));
+                assert_eq!(d.t.insp.as_ref().unwrap().selection(), None, "it goes with the copy");
+                d.keys(then);
+                let now = d.t.insp.as_ref().unwrap().selection();
+                let i = d.t.insp.as_mut().unwrap();
+                assert_eq!(i.taken(taken), back && !taken, "{then:?}");
+                assert_eq!(i.selection(), if back && !taken { was } else { now }, "{then:?}");
+                assert!(!i.taken(false), "once");
+            }
+        }
+    }
+
+    #[test]
+    fn a_press_ends_with_the_size_it_was_made_at() {
+        let sheet = &inst_sheet();
+        let mut d = Desk::new(sheet, 20, 6, (400, 300), b"alpha\r\nbravo\r\n$");
+        d.t.surface((400, 300));
+        for (size, ends) in [((400, 300), false), ((800, 300), true), ((800, 301), true)] {
+            let at = d.spot('b');
+            d.now += 1_000 * MS;
+            d.t.pointer(at);
+            d.down();
+            d.t.surface(size);
+            assert_eq!(d.up() == Release::Nothing, ends, "{size:?}");
+        }
     }
 
     // A seam tile of eight columns and six rows showing the shell's `bytes`,

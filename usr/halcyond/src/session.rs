@@ -48,7 +48,7 @@ use libthyla_rs::{
 };
 use tapestry::{
     DisplayInfo, EventRing, PresentWatch, Reattach, Surface, TapError, TEV_CLOSE, TEV_CONFIGURE,
-    TEV_FOCUS, TEV_KEY, TEV_LAYOUT, TEV_PTR_BTN, TEV_PTR_MOVE, TEV_STORAGE,
+    TEV_FOCUS, TEV_KEY, TEV_LAYOUT, TEV_PTR_BTN, TEV_PTR_LEAVE, TEV_PTR_MOVE, TEV_STORAGE,
 };
 use halcyond::rebinds::{Rebinds, Step};
 use halcyond::relayout::{self, Copies};
@@ -317,6 +317,11 @@ struct SessionTile {
     /// finished its pixels (test builds).
     #[cfg(feature = "test-mode")]
     lat_legs: halcyond::latency::Legs,
+    /// An event that waits for the program's frame to be shown whole, as do
+    /// the ones after it (`too_early`).
+    behind: Option<tapestry::Event>,
+    /// What the bar is to say of the tile, inspected or not.
+    note: Option<Note>,
     /// The view's offset from the content bottom (pixels); the caret of an
     /// inspected transcript drags it, and leaving that re-anchors it at 0.
     scroll_up: i32,
@@ -492,6 +497,8 @@ impl SessionTile {
             lat_legs: halcyond::latency::Legs::default(),
             program: program_name(argv.first().map(|s| s.as_str()).unwrap_or("")),
             trail_painted: String::new(),
+            behind: None,
+            note: None,
             scroll_up: 0,
             exit: None,
             fate: Fate::Live,
@@ -592,12 +599,16 @@ impl SessionTile {
         gs: &mut GlyphSource,
         places: &mut Option<PanePlaceServer>,
     ) -> Option<MenuReq> {
-        self.dirty = true;
         if self.tile.insp.is_none() {
-            self.tile.inspect();
-            self.say_normal();
+            // The key that ended an inspection may still be down.
+            if e.value == 1 {
+                self.dirty = true;
+                self.tile.inspect();
+                self.say_normal();
+            }
             return None;
         }
+        self.dirty = true;
         let (_, cell_h, _) = gs.mono_cell();
         let half = ((self.surf_h() / cell_h) / 2).max(1);
         let act = self
@@ -613,6 +624,7 @@ impl SessionTile {
                         say!("halcyond: session tile leaf={} copy of {} bytes", self.leaf, text.len());
                         if !places.as_mut().is_some_and(|p| p.copy(text)) {
                             if let Some(i) = self.tile.insp.as_mut() {
+                                i.taken(false);
                                 i.say(Note::NotCopied);
                             }
                         }
@@ -631,6 +643,7 @@ impl SessionTile {
                 }
             }
             Act::Open => match self.tile.obj_at_caret(sheet, gs) {
+                Some(_) if !self.runs_verbs() => {}
                 Some((run, ty, refv)) => {
                     return Some(MenuReq {
                         model: build_menu(rules, &ty, &refv),
@@ -647,8 +660,9 @@ impl SessionTile {
             #[cfg(feature = "test-mode")]
             Act::Move(Motion::NextObject | Motion::PrevObject, _) => {
                 if let Some(i) = self.tile.insp.as_ref() {
+                    let (from, to) = i.caret_cols(&self.tile.scrollback);
                     match i.object(&self.tile.scrollback) {
-                        Some((first, _, ty, refv)) if first == i.caret().1 => say!(
+                        Some((first, _, ty, refv)) if (from..to).contains(&first) => say!(
                             "halcyond: session tile leaf={} object -> row {} {} {}",
                             self.leaf,
                             i.caret().0,
@@ -666,6 +680,28 @@ impl SessionTile {
             _ => {}
         }
         None
+    }
+
+    /// Whether an object's verb can be run here: it is typed for the reader,
+    /// and only a prompt may take it. The bar says so when none is there.
+    fn runs_verbs(&mut self) -> bool {
+        let runs = self.exit.is_none() && self.tile.at_prompt();
+        if !runs {
+            self.note = Some(Note::NoRun);
+        }
+        runs
+    }
+
+    /// Whether an event is about what the screen shows while the tile already
+    /// holds part of the program's next frame: a press on the text, or the key
+    /// that begins an inspection of it. It waits as the paint does.
+    fn too_early(&self, e: &tapestry::Event) -> bool {
+        let about = match e.kind {
+            TEV_PTR_BTN => e.code == BTN_LEFT && e.value == 1,
+            TEV_KEY => self.tile.begins(e.code, e.rune, e.mods, e.value),
+            _ => false,
+        };
+        about && self.exit.is_none() && self.drawable() && self.tile.waits()
     }
 
     /// The mouse did something to the tile; `was` it inspected before that.
@@ -714,7 +750,7 @@ impl SessionTile {
         let Release::Click(object) = up else {
             return None;
         };
-        let object = object.filter(|_| self.exit.is_none());
+        let object = object.filter(|_| self.runs_verbs());
         // The receiver's witness (the compositor says nothing for a press it
         // delivers to content).
         #[cfg(feature = "test-mode")]
@@ -735,6 +771,7 @@ impl SessionTile {
         if self.surf.is_none() || !self.sized {
             return;
         }
+        self.tile.surface((self.surf_w(), self.surf_h()));
         let nc = ((self.surf_w() / geom.cell_w).max(1)) as u16;
         let nr = ((self.surf_h() / geom.cell_h).max(1)) as u16;
         if (nc != self.cols || nr != self.rows) && self.exit.is_none() {
@@ -1991,6 +2028,18 @@ pub fn run(home: Option<String>) -> i64 {
         // Whether the caret blinks this pass: the wait below folds its step,
         // and nothing blinks while the compositor is gone.
         let mut motion = false;
+        // A search reads a slice of the history a pass, so that nothing else
+        // waits for all of it.
+        for t in tiles.values_mut() {
+            if t.tile.search() {
+                t.dirty = true;
+                #[cfg(feature = "test-mode")]
+                if let Some(i) = t.tile.insp.as_ref() {
+                    let (row, col) = i.caret();
+                    say!("halcyond: session tile leaf={} search ended at row {} column {}", t.leaf, row, col);
+                }
+            }
+        }
         if down.is_none() {
             // (0b) H-4d: the menu. A choice closes it from this side and types
             // the expanded command into the tile it was opened over (the tag
@@ -2004,7 +2053,9 @@ pub fn run(home: Option<String>) -> i64 {
                 MenuEvent::Chosen(Action::Command(cmd)) => {
                     menus.close();
                     say!("halcyond: menu ran: {}", cmd);
-                    if let Some(t) = menu_leaf.take().and_then(|l| tiles.get_mut(&l)) {
+                    // The program may have changed since the menu came up.
+                    let t = menu_leaf.take().and_then(|l| tiles.get_mut(&l));
+                    if let Some(t) = t.and_then(|t| t.runs_verbs().then_some(t)) {
                         t.leave_normal();
                         let mut bytes: Vec<u8> = b"\x05\x15".to_vec();
                         bytes.extend_from_slice(cmd.as_bytes());
@@ -2217,16 +2268,6 @@ pub fn run(home: Option<String>) -> i64 {
             // compositor that died: its word is taken in before any is touched.
             let mut gone = ring.gone();
             for t in tiles.values_mut() {
-                // A search reads a slice of the history a pass, so that
-                // nothing else waits for all of it.
-                if t.tile.search() {
-                    t.dirty = true;
-                    #[cfg(feature = "test-mode")]
-                    if let Some(i) = t.tile.insp.as_ref() {
-                        let (row, col) = i.caret();
-                        say!("halcyond: session tile leaf={} search ended at row {} column {}", t.leaf, row, col);
-                    }
-                }
                 if gone { break; }
                 if !t.drawable() { continue; }
                 // HALCYON 14.3: an open synchronized frame holds this tile's
@@ -2312,8 +2353,17 @@ pub fn run(home: Option<String>) -> i64 {
                     if t.tile.insp.as_ref().is_some_and(|i| i.keeps_keys_waiting()) {
                         break;
                     }
+                    let next = match (t.behind.take(), t.surf.as_mut()) {
+                        (Some(e), _) => Ok(Some(e)),
+                        (None, Some(surf)) => surf.poll_event(),
+                        (None, None) => break,
+                    };
+                    if let Some(e) = next.as_ref().ok().and_then(|e| *e).filter(|e| t.too_early(e)) {
+                        t.behind = Some(e);
+                        break;
+                    }
                     let Some(surf) = t.surf.as_mut() else { break };
-                    match surf.poll_event() {
+                    match next {
                         Ok(Some(e)) => match {
                             #[cfg(feature = "test-mode")]
                             if !lat.is_open() {
@@ -2411,6 +2461,8 @@ pub fn run(home: Option<String>) -> i64 {
                                 (e.value >> 16) as u16 as i32,
                                 (e.value & 0xffff) as u16 as i32,
                             )),
+                            // Its release, if one comes, is not the reader's.
+                            TEV_PTR_LEAVE => t.tile.let_go(),
                             // The compositor focused the tile on the press.
                             TEV_PTR_BTN if e.code == BTN_LEFT && e.value == 1 => {
                                 if t.ready() {
@@ -2446,10 +2498,14 @@ pub fn run(home: Option<String>) -> i64 {
                     break;
                 }
                 // Once for all the motion of the pass, and on time past an
-                // edge; not into a search that has yet to say where it ends.
+                // edge; not into a search that has yet to say where it ends,
+                // and no further than the reader has been shown.
                 let waits = t.tile.insp.as_ref().is_some_and(|i| i.keeps_keys_waiting());
-                if t.drawable() && !waits {
+                if t.drawable() && !waits && !(t.dirty && t.tile.drag_due().is_some()) {
                     t.drag(&sheet, &mut gs);
+                }
+                if let Some((words, refusal)) = t.note.take().map(|n| n.words()) {
+                    status.notify(words, refusal);
                 }
             }
             if logout.is_some() {
@@ -3125,7 +3181,7 @@ pub fn run(home: Option<String>) -> i64 {
         let due = [
             rebinds.deadline(),
             (down.is_none() && tiles.keys().any(|&k| relayout::is_waiting(k))).then_some(waiting_due),
-            tiles.values().filter(|t| t.drawable()).filter_map(|t| t.tile.drag_due()).min(),
+            tiles.values().filter(|t| t.drawable() && !t.dirty).filter_map(|t| t.tile.drag_due()).min(),
         ];
         let timeout = libhalcyon::motion::fold_timeout(
             timeout,
@@ -3222,6 +3278,9 @@ pub fn run(home: Option<String>) -> i64 {
                 break;
             }
             if let Some(done) = p.take_copied() {
+                for t in tiles.values_mut() {
+                    t.dirty |= t.tile.insp.as_mut().is_some_and(|i| i.taken(done.is_ok()));
+                }
                 #[cfg(feature = "test-mode")]
                 say!("halcyond: session clipboard {:?}", done);
                 let (words, refusal) = Note::of_copy(done).words();
@@ -3394,6 +3453,9 @@ fn session_gone(
     }
     for t in tiles.values_mut() {
         t.surf = None;
+        // No release comes from the compositor that saw the press.
+        t.behind = None;
+        t.tile.let_go();
     }
     *chrome = chromeset::ChromeSet::new(ring.clone());
     *menus = menuset::MenuSet::new(ring.clone());

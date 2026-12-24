@@ -23,7 +23,7 @@ use alloc::vec::Vec;
 
 use beacon::verbs::{parse as parse_verbs, Rule};
 use halcyond::input::{
-    feed_drain_with, key_bytes, wait_is_bounded, Act, FeedLoss, FEED_PENDING_MAX, FEED_RETRY_MS,
+    feed_drain_with, key_bytes, wait_is_bounded, Act, FeedLoss, HeldKey, FEED_PENDING_MAX, FEED_RETRY_MS,
 };
 #[cfg(feature = "test-mode")]
 use halcyond::inspect::Motion;
@@ -44,7 +44,7 @@ use libthyla_rs::{
 };
 use tapestry::{
     DisplayInfo, EventRing, FirstConnect, PresentWatch, Reattach, Surface, TapError, TEV_CLOSE,
-    TEV_CONFIGURE, TEV_FOCUS, TEV_KEY, TEV_PTR_BTN, TEV_PTR_MOVE,
+    TEV_CONFIGURE, TEV_FOCUS, TEV_KEY, TEV_PTR_BTN, TEV_PTR_LEAVE, TEV_PTR_MOVE,
 };
 
 // The per-user SESSION compositor (the `--session` body) lives in `session.rs`
@@ -392,6 +392,7 @@ pub extern "C" fn rs_main() -> i64 {
     let mut hints: Vec<(alloc::string::String, alloc::string::String)> = Vec::new();
     let mut frame = Frame::new();
     let mut mouse = Mouse::default();
+    let mut held = HeldKey::default();
 
     let mut gs = GlyphSource::new_vendored(512);
     if gs.face_count() != halcyond::raster::VENDORED_FACES {
@@ -1540,6 +1541,7 @@ pub extern "C" fn rs_main() -> i64 {
         while let Some(e) = ev {
             match e.kind {
                 TEV_KEY => {
+                    let reads = held.takes(e.code, e.value, e.rune == 0x1b, insp.is_some());
                     if e.value >= 1 {
                         if let Some(mut i) = insp.take() {
                             let half = ((h as i32 / gs.mono_cell().1) / 2).max(1);
@@ -1589,6 +1591,8 @@ pub extern "C" fn rs_main() -> i64 {
                             } else {
                                 insp = Some(i);
                             }
+                        } else if reads && e.value > 1 {
+                            // The key that ended an inspection, still down.
                         } else if e.rune == 0x1b {
                             // Esc begins an inspection (the Helix-modal
                             // boundary; full-screen ESC consumers live in
@@ -1631,6 +1635,8 @@ pub extern "C" fn rs_main() -> i64 {
                     (e.value >> 16) as u16 as i32,
                     (e.value & 0xffff) as u16 as i32,
                 )),
+                // Its release, if one comes, is not the reader's.
+                TEV_PTR_LEAVE => mouse.let_go(),
                 TEV_PTR_BTN if e.code == BTN_LEFT => {
                     let now = libthyla_rs::time::monotonic_ns();
                     let at = mouse.at().unwrap_or((0, 0));

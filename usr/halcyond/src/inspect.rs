@@ -13,7 +13,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use textnav::Lines;
+use textnav::{Lines, REST};
 pub use textnav::Pos;
 
 use cartoon::{Cartoon, Op};
@@ -109,6 +109,8 @@ pub enum Note {
     /// Nothing in the tile takes a paste: a full-screen program has the
     /// screen, a command runs, or the shell has ended.
     NoPrompt,
+    /// Nor, for the same reasons, an object's verb.
+    NoRun,
 }
 
 impl Note {
@@ -130,6 +132,7 @@ impl Note {
             Note::Copied => ("COPIED", false),
             Note::NotCopied => ("NOT COPIED", true),
             Note::NoPrompt => ("NO PROMPT TO PASTE AT", true),
+            Note::NoRun => ("NO PROMPT TO RUN AT", true),
         }
     }
 
@@ -192,6 +195,9 @@ pub struct Inspection {
     pub keys: Keys,
     caret: Pos,
     anchor: Option<Pos>,
+    /// The two ends of the selection a copy was made of, the caret's second,
+    /// until the reader does something else.
+    given: Option<(Pos, Pos)>,
     /// The x a vertical motion started from, kept while they follow each other.
     goal: Option<i32>,
     /// What nobody has said yet.
@@ -212,6 +218,11 @@ enum Text<'a> {
     /// column, blanks between.
     Table(&'a [Vec<TCell>], &'a [usize]),
     None,
+}
+
+/// A cell's character, or that it has none, and its style.
+fn said(c: &TCell) -> (char, Option<u16>) {
+    (if c.rest { REST } else { c.ch }, Some(c.style))
 }
 
 impl<'a> Text<'a> {
@@ -240,14 +251,14 @@ impl<'a> Text<'a> {
     /// The character at `col` and its style; a blank between cells has none.
     fn at(&self, col: usize) -> Option<(char, Option<u16>)> {
         match self {
-            Text::Cells(c) => c.get(col).map(|c| (c.ch, Some(c.style))),
+            Text::Cells(c) => c.get(col).map(said),
             Text::Table(cells, starts) => {
                 // The last cell that starts at or before it: they stand in
                 // order, apart.
                 let n = starts.partition_point(|&s| s <= col);
                 let hit = n.checked_sub(1).and_then(|n| cells.get(n)?.get(col - starts[n]));
                 match hit {
-                    Some(c) => Some((c.ch, Some(c.style))),
+                    Some(c) => Some(said(c)),
                     None => (col < self.len()).then_some((' ', None)),
                 }
             }
@@ -338,6 +349,7 @@ impl Inspection {
             keys: Keys::default(),
             caret: (0, 0),
             anchor: None,
+            given: None,
             goal: None,
             note: None,
             ask: None,
@@ -421,7 +433,8 @@ impl Inspection {
         match key {
             OPEN_KEY => Some(Part::Open),
             TAIL_KEY => Some(Part::Tail),
-            _ => t.frozen_blocks().binary_search_by_key(&key, |b| b.id).ok().map(Part::Frozen),
+            // An image freezes in front of the open block, whose id is lower.
+            _ => t.frozen_blocks().iter().position(|b| b.id == key).map(Part::Frozen),
         }
     }
 
@@ -498,10 +511,25 @@ impl Inspection {
         self.anchor = None;
     }
 
+    /// A copy was made of the selection, which goes with it.
+    pub fn gave(&mut self) {
+        self.given = self.anchor.map(|a| (a, self.caret));
+        self.deselect();
+    }
+
+    /// Whether the clipboard took it. If not the selection is there again,
+    /// unless the reader has gone on; whether it is.
+    pub fn taken(&mut self, taken: bool) -> bool {
+        let back = self.given.take().filter(|g| !taken && self.anchor.is_none() && self.caret == g.1);
+        self.anchor = self.anchor.or(back.map(|g| g.0));
+        back.is_some()
+    }
+
     /// A search text being typed is given up, the view staying where it is.
     fn hush(&mut self) {
         self.ask = None;
         self.find = None;
+        self.given = None;
     }
 
     /// A click at `p`: the caret goes there, and nothing is selected.
@@ -621,6 +649,9 @@ impl Inspection {
         lay: impl FnMut(&Block, &mut GlyphSource) -> LaidBlock,
     ) -> Act {
         self.settle(t);
+        if value != 0 {
+            self.given = None;
+        }
         if self.ask.is_some() {
             if let Some(c) = char::from_u32(rune).filter(|_| value != 0 && mods & MOD_ALT == 0) {
                 self.type_query(t, c);
@@ -763,7 +794,7 @@ impl Inspection {
                     f.first = f.first.or(Some(at));
                     f.passed += 1;
                     if f.left > 0 {
-                        f.scan.again(&v, at);
+                        f.scan.on(&v, at);
                         continue;
                     }
                     self.goal = None;
@@ -815,7 +846,12 @@ impl Inspection {
                 (last, p.1.min(v.len(last)))
             }
             Motion::NextObject => (p.0..self.rows.len())
-                .find_map(|r| Some((r, v.runs(r, if r == p.0 { p.1 + 1 } else { 0 }, usize::MAX).next()?)))
+                .find_map(|r| {
+                    // Past the whole character: one that begins with an accent
+                    // on it is where the caret stands already.
+                    let from = if r == p.0 { textnav::group_end(&v, p).1 + 1 } else { 0 };
+                    Some((r, v.runs(r, from, usize::MAX).next()?))
+                })
                 .unwrap_or(p),
             Motion::PrevObject => (self.gone(t)..=p.0)
                 .rev()
@@ -851,6 +887,12 @@ impl Inspection {
             extent::col_x(l, self.caret.1, blank).0
         });
         let down = n > 0;
+        if down {
+            // From the last line of the caret's character, whose accents may
+            // fill some: the caret cannot stand on those.
+            let end = textnav::group_end(&View { i: self, t }, self.caret).1;
+            at = extent::line_of(&laid, item, sub, end).unwrap_or(at);
+        }
         for _ in 0..n.unsigned_abs() {
             let here = |laid: &LaidBlock, part: Part, i: usize| {
                 let l = &laid.lines[i];
@@ -930,7 +972,8 @@ impl Inspection {
             let from = if r == lo.0 { lo.1 } else { 0 };
             let to = if r == hi.0 { hi.1 + 1 } else { usize::MAX };
             let text = v.text(r);
-            if !(from..to.min(text.len())).filter_map(|c| text.at(c)).all(|c| each(c.0)) {
+            let printed = (from..to.min(text.len())).filter_map(|c| text.at(c)).filter(|c| c.0 != REST);
+            if !printed.map(|c| c.0).all(&mut each) {
                 return false;
             }
         }
@@ -986,10 +1029,11 @@ impl Inspection {
     pub fn object<'a>(&'a self, t: &'a Transcript) -> Option<(usize, usize, &'a str, &'a str)> {
         let v = View { i: self, t };
         let row = self.caret.0;
-        let mut a = self.caret.1;
-        if v.obj((row, a)) == 0 {
-            a = v.runs(row, 0, usize::MAX).next()?;
-        }
+        let (from, to) = self.caret_cols(t);
+        let mut a = match (from..to).find(|&c| v.obj((row, c)) != 0) {
+            Some(c) => c,
+            None => v.runs(row, 0, usize::MAX).next()?,
+        };
         let o = v.obj((row, a));
         while a > 0 && v.obj((row, a - 1)) == o {
             a -= 1;
@@ -1066,7 +1110,7 @@ impl Inspection {
         let (select, on_select) = DisplayMode::Visual.colors(&sheet.theme);
         let (block, on_block) = DisplayMode::Normal.colors(&sheet.theme);
         let caret = self.caret_cols(t);
-        let object = self.object(t).filter(|o| (o.0..=o.1).contains(&self.caret.1));
+        let object = self.object(t).filter(|o| o.0 < caret.1 && caret.0 <= o.1);
         for (i, l) in laid.lines.iter().enumerate() {
             let (ly, lh) = extent::line_box(laid, i, sheet);
             if y + ly + lh <= 0 || y + ly >= h {
@@ -1202,7 +1246,7 @@ mod tests {
             cmd: None,
             items: lines
                 .iter()
-                .map(|l| Item::Line(Line::plain(l.chars().map(|ch| TCell { ch, style: 0 }).collect())))
+                .map(|l| Item::Line(Line::plain(l.chars().map(|ch| TCell { ch, style: 0, rest: false }).collect())))
                 .collect(),
             styles: alloc::vec![Style { fg: pal.fg, bg: pal.bg, attrs: 0, em: 0, obj: 0, hdr: 0 }],
             objs: Vec::new(),
@@ -1241,7 +1285,7 @@ mod tests {
         }
         assert_eq!(Note::of_copy(Err(TooLarge)), Note::TooMuch);
         assert_eq!(Note::of_copy(Err(Invalid)), Note::NotText);
-        let refusals = [Note::NotCopied, Note::TooMuch, Note::NotText, Note::NoText, Note::NoPrompt, Note::NoClipboard];
+        let refusals = [Note::NotCopied, Note::TooMuch, Note::NotText, Note::NoText, Note::NoPrompt, Note::NoRun, Note::NoClipboard];
         assert!(refusals.iter().all(|n| n.words().1) && !Note::Copied.words().1);
     }
 
@@ -1481,6 +1525,29 @@ mod tests {
     }
 
     #[test]
+    fn an_object_that_begins_with_an_accent_is_the_carets_character() {
+        let mut t = Transcript::new(libhalcyon::theme::daylight_palette());
+        t.feed(&zone("output", |b| {
+            obj(b, "/one", "one");
+            b.extend_from_slice(b" e");
+            obj(b, "/two", "\u{301}\u{302}t");
+            b.extend_from_slice(b" ");
+            obj(b, "/three", "three");
+            b.extend_from_slice(b"\n");
+        }));
+        let mut i = inspect(&t);
+        i.stand(&t, (0, 0));
+        let mut at = Vec::new();
+        for m in [Motion::NextObject, Motion::NextObject, Motion::NextObject, Motion::PrevObject, Motion::PrevObject] {
+            i.go(&t, m, 1);
+            at.push((i.caret(), i.object(&t).map(|o| (o.0, o.1, String::from(o.3)))));
+        }
+        let two = ((0, 4), Some((5, 7, String::from("/two"))));
+        let three = ((0, 9), Some((9, 13, String::from("/three"))));
+        assert_eq!(at, [two.clone(), three.clone(), three, two, ((0, 0), Some((0, 2, String::from("/one"))))]);
+    }
+
+    #[test]
     fn a_selection_covers_whole_rows_between_its_ends() {
         let t = fed(None);
         let mut i = inspect(&t);
@@ -1581,6 +1648,42 @@ mod tests {
                     i.go_lines(&t, -99, sheet, &mut gs, lay);
                     assert_eq!(shown(i, &mut gs), 0, "{from:?} up to the first");
                 }
+            }
+        }
+    }
+
+    /// The caret stands on whole characters, and one with accents enough
+    /// fills lines of its own.
+    #[test]
+    fn a_character_that_fills_lines_is_passed_like_one() {
+        let mut t = Transcript::new(libhalcyon::theme::daylight_palette());
+        t.feed(&zone("output", |b| {
+            b.extend_from_slice(b"top\nab");
+            b.extend_from_slice("\u{301}".repeat(400).as_bytes());
+            b.extend_from_slice(b"cd\nend\n");
+        }));
+        let mut gs = GlyphSource::new_vendored(512);
+        for sheet in sheets().iter() {
+            let i = &mut inspect(&t);
+            let lay = |b: &Block, gs: &mut GlyphSource| layout_block(b, 230, sheet, gs);
+            let laid = lay(i.block(&t, Part::Frozen(0)).unwrap(), &mut gs);
+            assert!(laid.lines.len() > 6, "premise: the accents wrap");
+            let last = i.row_count() - 1;
+            for from in [(0, 0), (0, 2), (1, 0), (1, 1)] {
+                i.goal = None;
+                i.stand(&t, from);
+                for _ in 0..8 {
+                    let was = i.caret();
+                    i.go_lines(&t, 1, sheet, &mut gs, lay);
+                    assert!(i.caret() > was || was.0 == last, "down from {was:?}");
+                }
+                assert_eq!(i.caret().0, last, "from {from:?}");
+                for _ in 0..8 {
+                    let was = i.caret();
+                    i.go_lines(&t, -1, sheet, &mut gs, lay);
+                    assert!(i.caret() < was || was.0 == 0, "up from {was:?}");
+                }
+                assert_eq!(i.caret().0, 0, "from {from:?}");
             }
         }
     }

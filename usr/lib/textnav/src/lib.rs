@@ -18,7 +18,8 @@ pub trait Lines {
     fn rows(&self) -> usize;
     /// How many characters line `row` holds; 0 past the last line.
     fn len(&self, row: usize) -> usize;
-    /// The character at `(row, col)`, `None` at the line's end and beyond.
+    /// The character at `(row, col)`, `None` at the line's end and beyond,
+    /// `REST` where there is a column and no character for it.
     fn at(&self, row: usize, col: usize) -> Option<char>;
 }
 
@@ -44,6 +45,10 @@ pub fn group_end<L: Lines + ?Sized>(l: &L, (r, mut c): Pos) -> Pos {
     }
     (r, c)
 }
+
+/// What `Lines::at` says of a column with no character of its own, as the
+/// second one of a wide glyph in a terminal: it belongs to the one before it.
+pub const REST: char = '\0';
 
 fn joins(ch: char) -> bool {
     vt::char_width(ch) == 0
