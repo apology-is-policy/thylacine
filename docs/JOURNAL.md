@@ -23,6 +23,14 @@ needed the operator.
 
 ---
 
+## 2026-12-24 (corona, 10:07Z-10:17Z): three pieces made ready while others hold the Mac
+
+- **The gate on today's main:** `corona/mmio-forms-on-main` 44fd12eb9, main cf01f8fa9 merged into the gate's branch. Five pins of ordinary memory in kernel tests were all main's code needed beyond my nine files; the merged tree changes in main's kernel the same 115 lines, each in its own function. main's two new build checks remove the refused image as the others do. 0 errors over 275 units, 79 accesses, 24 declarations. **Not built or booted yet.**
+- **Idle power, prepared, not run.** Two of the four diagnostic patches no longer applied to main: the kernel probe's anchor had moved, and Lictor's loop has a new reason for its 1 ms pace. Found by trying them on an index, not an hour into my turn on the machine. Both are made anew, the probe with the same 176 lines, and its three files compile.
+- **The paste-latency split, written anew on main, not compiled:** `corona/lat-split-on-main` f9f8bca1a. Halcyond's test builds say which stage made the slowest sample slow. The November draft said it in a second write after the burst's line; the probe's verdict could have fallen between the two and been lost. It is one write now, the split first.
+- **A question is ready for the operator:** aux's change that tells a server's hang-up from a broken stream is on main, and the private service ring still answers -EIO for both.
+- **Open:** all three wait for the Mac (aux holds it until 14:11Z at the latest; main, then I, then leda).
+
 ## 2026-12-24 (corona, 09:56Z-10:07Z): the device-access gate is closed, rounds 29 to 37 together
 
 - **Landed on the gate's branch, `corona/mmio-forms-leg` 39e98332c, not on main and not pushed.** `tools/check-mmio-forms.py` is 1,134 lines with its self-test, where the installed one had 9,012. It says of every `volatile`, and of every use of a pointer to one, that it is an access, that it reads nothing, or that it is refused. S29-150 to S29-425 are closed by it.
