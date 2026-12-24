@@ -1364,6 +1364,13 @@ static int client_drain_until_free_tag(struct p9_client *c, struct p9_rpc *rpc, 
     }
 }
 
+// Whose memory a sync op's tag is. The reserve is for the TCB's own requests; a thread of
+// the kernel's asks for somebody else (a closer writes what a user's Proc left behind).
+static enum p9_grow client_grow_class(void) {
+    struct Thread *t = current_thread();
+    return t && t->proc != kproc() && p9_client_caller_exempt() ? P9_GROW_EXEMPT : P9_GROW_RECLAIM;
+}
+
 // ARCH 21.11 part 3: a sync op that finds no free tag waits for one before its
 // build, as a clunk does, instead of failing -P9_E_IO on a full pool -- nothing
 // above the client retries, so a write-behind flush that met a full pool lost
@@ -1372,11 +1379,7 @@ static int client_drain_until_free_tag(struct p9_client *c, struct p9_rpc *rpc, 
 // which runs under this same lock hold. Returns 0, or -P9_E_IO when the session
 // died or the caller is dying (nothing built, nothing sent). c->lock HELD.
 static int client_await_tag_locked(struct p9_client *c) {
-    // The reserve is for the TCB's own requests. A thread of the kernel's asks for
-    // somebody else (a closer writes what a user's Proc left behind), and waits.
-    struct Thread *t = current_thread();
-    enum p9_grow how = t && t->proc != kproc() && p9_client_caller_exempt() ? P9_GROW_EXEMPT
-                                                                            : P9_GROW_RECLAIM;
+    enum p9_grow how = client_grow_class();
     if (p9_session_tag_room(&c->session, how)) return 0;
     struct p9_rpc token;
     for (size_t i = 0; i < sizeof(token); i++) ((u8 *)&token)[i] = 0;

@@ -55,7 +55,7 @@ static int client_run_into(struct p9_client *c,size_t n,struct p9_dispatch_resul
 }
 // A sync op's wait for a free tag is the same blocking engine (sleep, reader
 // election); client_await_tag_locked reaches it only when no tag is free.
-bool p9_client_caller_exempt(void) { return false; }
+static enum p9_grow client_grow_class(void) { return P9_GROW_RECLAIM; }
 static int client_drain_until_free_tag(struct p9_client *c,struct p9_rpc *rpc,enum p9_grow how) {
     (void)c;(void)rpc;(void)how;fputs("blocking engine reached\n",stderr);exit(1);
 }
