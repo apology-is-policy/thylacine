@@ -23,6 +23,18 @@ needed the operator.
 
 ---
 
+## 2026-12-24 (corona, 12:23Z-12:56Z): selecting with the mouse
+
+- **A press holds the pointer**, `corona/transcript-text` 4ddc75603. A drag that left its pane was told nothing, because only the release followed the press. The hosted surface that took a press now gets the motion, the wheel and further presses until its buttons are up. A place outside it counts as the nearest on it, so the event record is as it was. TAPESTRY.md says so: a change of a documented rule, made with the design's approval of mouse selection and not by a vote of its own. It is on no shared branch.
+- **A defect read out of the code, S29-428**: a press carries no place, and a pane that comes under a resting pointer was never told one, so halcyond tested the click against an old point. A MOVE goes before every press now. **Not seen in a guest**, before or after.
+- **The selection**, 86f5cd28d: drag, double click for a word, triple for a line, a drag held at the edge goes on through the history, a click places Normal mode's caret, an object's menu opens when the button comes up. `usr/halcyond/src/mouse.rs` serves the tiles and the console.
+- **What was pressed on is what is selected**: output goes on under a held button, so the press freezes the view unseen and a drag begins in that. The first plan was to freeze when the drag begins, which would have selected whatever had scrolled there.
+- **81 planted faults**: 64 red, one did not compile, 16 alive. The 16 were worth more than the 64. One showed that a double click on the edge's row of pixels would have begun to scroll. Six were code that did nothing and is gone. The others wanted tests. A second round of 21 has 19 red; one of the other two only saves a copy, and the other's line is gone.
+- **Two witnesses would have lied**: the line that says what was selected came at any release, also of a press that had been let go of. There are three outcomes now.
+- **Evidence**: 644 halcyond, 163 tapestryd and 263 libhalcyon host tests; both programs compile for the guest in both shapes, rc 0. **Not run in a guest**: the Mac's bay is still queued. `work/nov03-mm1/q52.sh` (untracked) has the four scenarios ready for it.
+
+---
+
 ## 2026-12-24 (corona, 11:26Z-12:21Z): search in the frozen view, and what the caret's tests had not seen
 
 - **The caret's wiring under planted faults**, `corona/transcript-text` aacb89ae2: 103 faults, 26 alive at first. 23 of those are red now, two were in code that did nothing and is gone, one moves a bound to where both sides give the same number.
