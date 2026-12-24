@@ -22,6 +22,21 @@ needed the operator.
 
 
 ---
+## 2026-12-24, 16:45Z to 17:05Z (leda): the follow-ups boot green, a cure is turned down, and the last review finds what a fraction of a small table is
+
+Twelfth run, on Opus 5.6, branch thylacine-leda, b62ddd9e1 to the commit that adds this entry, which is the only change to the branch. The work is on the private branch reply-in-place, 71be236ad to its tip. Nothing is pushed or on `main`. B-4's last gate runs on the Mac: 30 of 50 boots, all green.
+
+**The first boot of the follow-ups' tip was red, 2899 of 2900,** and the number in the test was wrong, not the table: `9p_session.sync_owner_index` counted the chunks that 129 requests need, three when a request could have any tag, five now that requests hold at most half (3e47cac49). The next boot: 2900 of 2900. The first six planted faults of round 13's fixes are red by their own test.
+
+**A cure that was turned down.** One memory debt is still open on `main`: a request that waits for room in the ring to a silent server keeps a copy of itself in kernel memory that nobody pays for. The obvious cure, the user pays as for the tables, was written down, and then its callers were read. A refusal would then be something any user can bring about, and a write-behind whose frame is refused is recorded as lost: one user's full pool, another user's bytes. The cure is the other way round, to wait for the room before the request is built, so that there is no copy. That replaces a protocol and gets its own arc, scripture and model first.
+
+**Round 14** (static, one reviewer, the author's own family) read round 13's fixes: 0 P0, 0 P1, 1 P2, 4 P3. The P2 was mine of the hour before. Shares of the table as it stands are right for the proof, and a quarter of the smallest table is 16 tags. A `poll`'s own question was counted with the requests that park on the server for good, so 16 parked reads, and one shipped library parks up to 48, kept every poll of the session from an answer while memory was full. A snapshot is counted as a synchronous call is now: a thread waits for it, and the server owes the answer at once. And a session whose users pay has 256 tags before it asks for memory at all. They cost nothing: the client's structure is 41,016 bytes in a block of 64 KiB, and three more chunks of the table fit into the rest.
+
+**The four small ones.** Kernel threads that write and unlock for a user's dead process took the system's reserve; they wait as a user does. The wait for a file slot did not ask for memory again; it does. Four decisions had no test; six tests are new. Five sentences were untrue.
+
+**Open.** The fixes compile and have not booted. The Pi is aux's; this work is next in its queue.
+
+---
 ## 2026-12-24, 16:15Z to 16:45Z (leda): a guarantee that rested on memory nobody could use up
 
 Eleventh run, on Opus 5.6, branch thylacine-leda, 4a16f3e3d to the commit that adds this entry, which is the only change to the branch. The work is on the private branches over it: parked-blocks 8b76b4dfb and, over that, reply-in-place 71be236ad. Nothing is pushed or on `main`. B-4's last gate before the landing, 50 boots in two lanes and three pictures, has run on the Mac since 16:23Z; 14 of 14 boots so far are green.
