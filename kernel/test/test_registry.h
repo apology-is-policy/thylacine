@@ -1964,6 +1964,7 @@ void test_9p_client_readlink(void);
 void test_9p_client_waiting_call_holds_no_memory(void);
 void test_9p_client_reply_stays_in_what_was_asked(void);
 void test_9p_client_reader_delivers_anothers_bytes(void);
+void test_9p_client_late_reply_finds_no_memory(void);
 void test_9p_client_rlerror_propagates_to_negative_errno(void);
 void test_9p_client_rlerror_hostile_ecode_bounded(void);
 void test_9p_client_op_before_handshake_returns_ebusy(void);

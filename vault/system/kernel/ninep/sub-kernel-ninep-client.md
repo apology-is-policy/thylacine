@@ -737,8 +737,10 @@ msize-sized kmalloc for a `DMSRVBULK` 128-KiB session; OOM degrades to
 inline — shorter writes, still correct). Replies are read into the
 transport's one `recv_buf`, and an op that waits holds no memory for its answer
 (2026-12-24). The submitter says where the variable part goes: `struct
-p9_reply_into`, a read's or readdir's bytes and a link's target with their bound,
-a walk-getattr's records. The reader puts it there as it applies the reply, under
+p9_reply_into`, one place and its bound: a read's or readdir's bytes, a link's target,
+or a walk-getattr's records. (`struct p9_rpc` is part of each Loom op too, and a ring pays
+for its ops in pages, so what a sync op alone needs is kept small: `LOOM_OPS_PER_PAGE`.)
+The reader puts it there as it applies the reply, under
 the lock hold that read the frame, drops what lies past the bound (the op then
 refuses the count) and clears the result's aliases into `recv_buf`, which takes the
 next frame. The submitter's registration is gone before it returns, on every path,
@@ -746,7 +748,7 @@ so no reader writes to a frame that has returned. Until then each op held a zero
 `kmalloc(recv_cap)` from before its send, 128 KiB on a bulk session, counted
 nowhere, and the client kept the last one (`done_reply_buf`). Tests:
 `9p_client.waiting_call_holds_no_memory`, `reply_stays_in_what_was_asked`,
-`reader_delivers_anothers_bytes`.
+`reader_delivers_anothers_bytes`, and `late_reply_finds_no_memory` (a killed reader's).
 
 **A reply to an op whose frame is off the wire** (R19 and R20, 2026-12-08). A
 tag is taken before its frame is sent, and a back-pressured frame waits in

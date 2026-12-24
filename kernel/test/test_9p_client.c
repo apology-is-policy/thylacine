@@ -842,9 +842,10 @@ void test_9p_client_waiting_call_holds_no_memory(void) {
                                   frame, FRAME), 0, "a session of long frames");
     const u8 uname[] = {'r','o','o','t'};
     const u8 aname[] = {'/'};
+    u64 before = phys_free_pages();
     TEST_EXPECT_EQ(p9_client_handshake(fx_client(), uname, sizeof(uname),
                                        aname, sizeof(aname), 0), 0, "handshake");
-    u64 before = phys_free_pages();
+    TEST_ASSERT(phys_free_pages() + FRAME_PAGES / 2 > before, "the handshake leaves none behind");
     u32 fid = P9_NOFID;
     TEST_EXPECT_EQ(p9_client_walk_one(fx_client(), 0, &fid, (const u8 *)"f", 1, NULL), 0, "walk");
     TEST_ASSERT(g_metered_free + FRAME_PAGES / 2 > before, "a walk holds no frame while it waits");
@@ -6283,6 +6284,32 @@ void test_9p_client_reader_delivers_anothers_bytes(void) {
     TEST_EXPECT_EQ((u64)(s64)g_dyop.rc, (u64)5, "the other's read ends with its count");
     TEST_ASSERT(g_dyop.data[0] == 'h' && g_dyop.data[1] == 'e' && g_dyop.data[4] == 'o' &&
                 g_dyop.data[5] == 0, "and its bytes, not the later frame's");
+    dy_client_close();
+}
+
+// A reader that was killed has returned, and what it read into is somebody else's by
+// now: the answer that comes late does not go there.
+void test_9p_client_late_reply_finds_no_memory(void) {
+    TEST_EXPECT_EQ(dy_client_open(), 0, "client over mq");
+    u32 fid = P9_NOFID;
+    TEST_EXPECT_EQ(dy_bind(&fid), 1u, "a fid");
+    dy_hold_reader(true);
+    TEST_ASSERT(dy_start(DY_READ, fid, /*dying=*/false), "a reading thread");
+    TEST_YIELD_UNTIL(test_dying_parked(&g_dy) && rec_count(P9_TREAD) == 1);
+    test_dying_kill(&g_dy);
+    TEST_YIELD_UNTIL(test_dying_done(&g_dy));
+    test_dying_reap(&g_dy);
+    TEST_EXPECT_EQ((u64)(s64)g_dyop.rc, (u64)(s64)-P9_E_IO, "its read failed");
+    for (u32 i = 0; i < sizeof(g_dyop.data); i++) g_dyop.data[i] = 0xA5;
+    dy_hold_reader(false);
+    int  late = p9_client_reader_pump_ready(fx_client()), flushed = p9_client_reader_pump_ready(fx_client());
+    bool alone = true;
+    for (u32 i = 0; i < sizeof(g_dyop.data); i++) alone = alone && g_dyop.data[i] == 0xA5;
+    TEST_EXPECT_EQ(late, 1, "the late Rread");
+    TEST_ASSERT(alone, "writes nothing where its reader had asked for it");
+    TEST_EXPECT_EQ(flushed, 1, "the Rflush");
+    TEST_EXPECT_EQ((u64)p9_session_inflight(&fx_client()->session), (u64)0, "and the tags are free");
+    TEST_ASSERT(!fx_client()->dead, "the session stays live");
     dy_client_close();
 }
 

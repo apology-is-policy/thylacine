@@ -886,10 +886,9 @@ int p9_session_send_flush(struct p9_session *s,
 // #52: reclaim the tag of an op whose frame NEVER reached the wire (a
 // never-sent abort). The transport send contract is all-or-nothing (zero
 // bytes pushed on back-pressure; a genuine break latches the session dead
-// elsewhere), so on the never-sent paths -- reply-buffer OOM before the
-// send, a self-dying sender refusing to park, a spill-OOM under
-// back-pressure -- the server has NEVER seen this tag. Clearing it is
-// therefore I-10-safe: no late reply can ever arrive for a request that was
+// elsewhere), so on the never-sent paths -- a self-dying sender refusing to
+// park, a spill-OOM under back-pressure -- the server has NEVER seen this tag.
+// Clearing it is therefore I-10-safe: no late reply can ever arrive for a request that was
 // never sent, so immediate reuse cannot be mis-attributed. Without this,
 // each such abort leaks a tag of the op share on a LIVE shared session, and
 // enough of them leave every op on the mount waiting for a tag forever.

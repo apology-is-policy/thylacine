@@ -151,9 +151,8 @@ typedef void (*p9_rpc_complete_fn)(struct p9_rpc *rpc, int status,
 // that waits holds no memory for its answer. All of it is the submitter's own kernel
 // memory, and the submitter drops its registration before it returns.
 struct p9_reply_into {
-    u8             *bytes;   // a read's, readdir's or readlink's, at most `cap` of them
-    u32             cap;
-    struct p9_attr *attrs;   // a walk-getattr's records, one for each name sent
+    void *to;    // a read's, readdir's or readlink's bytes; a walk-getattr's struct p9_attr
+    u32   cap;   // how many of them there is room for
 };
 
 struct p9_rpc {
@@ -938,8 +937,9 @@ void p9_client_handoff_reader(struct p9_client *c);
 // room sample, with c->lock dropped; NULL disarms. One client at a time.
 void p9_client_test_set_backpressure_hook(struct p9_client *c,
                                           void (*fn)(struct p9_client *c));
-// Every sync send on `c` fails with nothing on the wire, as one does that finds
-// neither room nor the memory to wait for it in; NULL ends it. One client at a time.
+// Every send on `c` that could wait for room -- a sync op's, an async clunk's, a
+// flush's -- fails with nothing on the wire, as one does that finds neither room nor
+// the memory to wait for it in; NULL ends it. One client at a time.
 void p9_client_test_set_unsent(struct p9_client *c);
 // The test runner's release, after every test: disarms both and says whether a
 // test left one armed.

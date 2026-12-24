@@ -501,19 +501,20 @@ static void client_fill_into_locked(struct p9_rpc *rpc) {
     case P9_TREAD:     from = r->read_data;       n = r->read_count;          break;
     case P9_TREADDIR:  from = r->readdir_data;    n = r->readdir_count;       break;
     case P9_TREADLINK: from = r->readlink_target; n = r->readlink_target_len; break;
-    case P9_TWALKGETATTR:
-        // The session refused a reply with more records than names, which size `attrs`.
-        for (u16 i = 0; r->wga_data && rpc->into.attrs && i < r->nwqid; i++) {
+    case P9_TWALKGETATTR: {
+        struct p9_attr *attrs = rpc->into.to;
+        for (u32 i = 0; r->wga_data && i < r->nwqid && i < rpc->into.cap; i++) {
             if (p9_parse_getattr_body(r->wga_data + (size_t)i * P9_WGA_BODY_LEN,
-                                      P9_WGA_BODY_LEN, &rpc->into.attrs[i]) < 0) {
+                                      P9_WGA_BODY_LEN, &attrs[i]) < 0) {
                 rpc->apply_rc = -1;
                 break;
             }
         }
         break;
     }
+    }
     if (n > rpc->into.cap) n = rpc->into.cap;
-    if (from) client_copy(rpc->into.bytes, from, n);
+    if (from) client_copy(rpc->into.to, from, n);
     r->read_data = NULL;
     r->readdir_data = NULL;
     r->readlink_target = NULL;
@@ -2331,13 +2332,6 @@ void p9_client_destroy(struct p9_client *c) {
     if (c->magic != P9_CLIENT_MAGIC) return;
     if (c->progress) p9_client_progress_abort(c);
     c->magic = 0;
-    // F8 (round-2): free the deferred reply buffer under c->lock so the impl
-    // matches the documented "freed at the next completion or at destroy, both
-    // under c->lock" invariant. Destroy runs when the last attached ref drops
-    // (no op is in flight), so the lock is uncontended -- this is defense in
-    // depth against a future caller that destroys a still-shared client.
-    client_lock(c);
-    client_unlock(c);
     // A walk owed on either list by an op's last release may still be running.
     poll_deferred_await(&c->send_owed);
     poll_deferred_await(&c->role_owed);
@@ -2599,7 +2593,8 @@ int p9_client_walkgetattr(struct p9_client *c,
     client_charge_settle_locked(c, len < 0 ? P9_NOFID : nf, payer, !exempt);
     if (len < 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     struct p9_dispatch_result r;
-    int e = client_run_into(c, (size_t)len, &r, (struct p9_reply_into){ .attrs = out_attrs });
+    int e = client_run_into(c, (size_t)len, &r,
+                            (struct p9_reply_into){ out_attrs, out_attrs ? nwname : 0u });
     c->total_ops++;
     if (e != 0) { c->total_errors++; CLIENT_UNLOCK_RET(c, e); }
     if (new_fid) *new_fid = r.bound_new_fid;
@@ -2859,7 +2854,7 @@ int p9_client_read(struct p9_client *c, u32 fid, u64 offset,
                                     fid, offset, count);
     if (len < 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     struct p9_dispatch_result r;
-    int e = client_run_into(c, (size_t)len, &r, (struct p9_reply_into){ out_data, count, NULL });
+    int e = client_run_into(c, (size_t)len, &r, (struct p9_reply_into){ out_data, count });
     c->total_ops++;
     if (e != 0) { c->total_errors++; CLIENT_UNLOCK_RET(c, e); }
     if (r.read_count > count) CLIENT_UNLOCK_RET(c, -P9_E_IO);     // more than was asked for
@@ -3027,7 +3022,7 @@ int p9_client_readdir(struct p9_client *c, u32 fid, u64 offset,
                                        fid, offset, count);
     if (len < 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     struct p9_dispatch_result r;
-    int e = client_run_into(c, (size_t)len, &r, (struct p9_reply_into){ out_data, count, NULL });
+    int e = client_run_into(c, (size_t)len, &r, (struct p9_reply_into){ out_data, count });
     c->total_ops++;
     if (e != 0) { c->total_errors++; CLIENT_UNLOCK_RET(c, e); }
     if (r.readdir_count > count) CLIENT_UNLOCK_RET(c, -P9_E_IO);
@@ -3249,7 +3244,7 @@ int p9_client_readlink(struct p9_client *c, u32 fid,
     // caller buffers, which get what fits.
     u16 cap = *out_target_len;
     struct p9_dispatch_result r;
-    int e = client_run_into(c, (size_t)len, &r, (struct p9_reply_into){ out_target, cap, NULL });
+    int e = client_run_into(c, (size_t)len, &r, (struct p9_reply_into){ out_target, cap });
     c->total_ops++;
     if (e != 0) { c->total_errors++; CLIENT_UNLOCK_RET(c, e); }
     *out_target_len = r.readlink_target_len;

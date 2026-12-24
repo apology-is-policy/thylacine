@@ -165,6 +165,7 @@ struct loom_op_page {
     struct loom_async_op  ops[LOOM_OPS_PER_PAGE];
 };
 _Static_assert(sizeof(struct loom_op_page) <= PAGE_SIZE, "a page of ops is one page");
+_Static_assert(LOOM_OPS_PER_PAGE == 15, "every ring pays for its ops: a larger one costs them all pages");
 
 // =============================================================================
 // One LINK/DRAIN chain entry (Loom-5b; specs/loom_order.tla), one per ordering-
