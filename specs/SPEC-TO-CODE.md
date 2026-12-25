@@ -4028,8 +4028,8 @@ second invariant and why both buggy cfgs are judged on it.
   range. The model's guard on
   `Extend`, nothing of the Burrow leaving, is `burrow_lazy_extend`'s
   `maps != maps_here`: a mapping that is leaving counts in `mapping_count`
-  and not in the list. Witnesses: `long_loops.beside_what_leaves`,
-  `.detach_pieces`, `.map_over_in_one_step`.
+  and not in the list. Witnesses: `long_loops.mapped_where_it_leaves`,
+  `.beside_what_leaves` (the fork), `.detach_pieces`, `.map_over_in_one_step`.
 - **`FreeIfLast`** -> `burrow_free_internal` (`pagemap_destroy` with the COW
   put): Proc-agnostic, refunds nothing. The load-bearing fact.
 - **The address space's death** (not modelled: one address space that never

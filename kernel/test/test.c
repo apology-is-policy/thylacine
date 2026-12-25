@@ -4498,6 +4498,7 @@ struct test_case g_tests[] = {
     { "long_loops.many_mappings",                             test_long_loops_many_mappings,                    false, NULL },
     { "long_loops.refused_by_a_sibling",                      test_long_loops_refused_by_a_sibling,             false, NULL },
     { "long_loops.beside_what_leaves",                        test_long_loops_beside_what_leaves,               false, NULL },
+    { "long_loops.mapped_where_it_leaves",                    test_long_loops_mapped_where_it_leaves,           false, NULL },
     { "long_loops.dying_fork",                                test_long_loops_dying_fork,                       false, NULL },
     { "long_loops.dying_unmap",                               test_long_loops_dying_unmap,                      false, NULL },
     { "long_loops.leaves_go_last",                            test_long_loops_leaves_go_last,                   false, NULL },

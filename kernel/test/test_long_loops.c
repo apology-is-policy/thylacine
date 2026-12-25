@@ -1121,8 +1121,8 @@ static void ll_map_at_a_gap(u64 at) {
     g_ll_made = sys_burrow_attach_lazy_for_proc(g_ll_p, 300 * PAGE_SIZE);
 }
 
-// While an unmap gives back what it took, a fork must not copy it, for no mapping of the
-// child names it, and a mapping made beside the range must not find it.
+// While an unmap gives back what it took, a fork must not copy it: no mapping of the child
+// names it.
 void test_long_loops_beside_what_leaves(void) {
     struct Proc *p = proc_alloc();
     TEST_ASSERT(p != NULL, "proc_alloc");
@@ -1136,21 +1136,37 @@ void test_long_loops_beside_what_leaves(void) {
     struct Vma *cv = g_ll_child ? vma_lookup_in(g_ll_child, (u64)va) : NULL;
     const u32 copied = cv && cv->burrow ? burrow_lazy_resident_count(cv->burrow) : 0;
     if (g_ll_child) addrspace_unref(g_ll_child);
-    s64 back = ok ? sys_burrow_attach_lazy_for_proc(p, 600 * PAGE_SIZE) : -1;    // the hole is filled
-    g_ll_made   = 0;
-    g_ll_beside = ll_map_at_a_gap;
-    s64 two = ok ? ll_counted_detach(p, (u64)va + 1000 * PAGE_SIZE, 600 * PAGE_SIZE) : -1;
-    struct Vma *head = vma_lookup(p, (u64)va + 999 * PAGE_SIZE), *made = vma_lookup(p, (u64)va + 1000 * PAGE_SIZE);
-    const bool apart = head && made && made != head && made->burrow != head->burrow;
-    const u32 holds = made && made->burrow ? burrow_lazy_resident_count(made->burrow) : 1;
     p->state = PROC_STATE_ZOMBIE;
     proc_free(p);
     TEST_ASSERT(ok && one == 0 && cv, "fixture: a fork while 600 of 1600 pages leave");
     TEST_EXPECT_EQ(copied, 1000u, "the child has the pages it maps and no other");
     TEST_EXPECT_EQ(gaps, 3u, "the fork gave the rest back, and the unmap found it done");
-    TEST_ASSERT(back == va + 200 * (s64)PAGE_SIZE && two == 0 && g_ll_made == va + 1000 * (s64)PAGE_SIZE,
-                "fixture: a mapping where 600 pages are leaving");
+    TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
+}
+
+// Nor may a mapping made there grow over the slots of what leaves. No fork has been here:
+// a mapping that one has marked grows over nothing.
+void test_long_loops_mapped_where_it_leaves(void) {
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    u64 live = burrow_total_created() - burrow_total_destroyed();
+    s64 va = sys_burrow_attach_lazy_for_proc(p, 1600 * PAGE_SIZE);
+    bool ok = va > 0 && ll_touch(p, (u64)va, 1600, PAGE_SIZE);
+    const u64 cut = (u64)va + 1000 * PAGE_SIZE;
+    g_ll_made   = 0;
+    g_ll_beside = ll_map_at_a_gap;
+    s64 rc = ok ? ll_counted_detach(p, cut, 600 * PAGE_SIZE) : -1;
+    struct Vma *head = vma_lookup(p, (u64)va), *made = vma_lookup(p, cut);
+    const bool apart = head && made && made != head && made->burrow != head->burrow;
+    const u32 holds = made && made->burrow ? burrow_lazy_resident_count(made->burrow) : 1;
+    const bool gone  = sys_burrow_detach_for_proc(p, cut, 300 * PAGE_SIZE) == 0;
+    const bool again = gone && sys_burrow_attach_lazy_for_proc(p, 300 * PAGE_SIZE) == (s64)cut;
+    const bool one   = again && vma_lookup(p, cut) == vma_lookup(p, (u64)va);
+    p->state = PROC_STATE_ZOMBIE;
+    proc_free(p);
+    TEST_ASSERT(ok && rc == 0 && g_ll_made == (s64)cut, "fixture: a mapping where 600 pages are leaving");
     TEST_ASSERT(apart && holds == 0, "it is one of its own, and empty");
+    TEST_ASSERT(one, "control: with nothing leaving, the mapping below it grows");
     TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
 }
 

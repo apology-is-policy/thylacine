@@ -2664,6 +2664,7 @@ void test_long_loops_map_over_in_one_step(void);
 void test_long_loops_many_mappings(void);
 void test_long_loops_refused_by_a_sibling(void);
 void test_long_loops_beside_what_leaves(void);
+void test_long_loops_mapped_where_it_leaves(void);
 void test_long_loops_dying_fork(void);
 void test_long_loops_dying_unmap(void);
 void test_long_loops_leaves_go_last(void);

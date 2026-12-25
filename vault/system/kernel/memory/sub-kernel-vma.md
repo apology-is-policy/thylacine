@@ -986,7 +986,7 @@ Both arms pass `burrow_lazy_extend` the Burrow's mappings in this space
 (`mappings_here`, one walk of the list under the same hold), which it holds
 against the Burrow's `mapping_count`: a Burrow another space maps is never
 extended (`anon_merge.another_space_is_never_extended`), nor one of which an unmap still
-has something to give back (`long_loops.beside_what_leaves`).
+has something to give back (`long_loops.mapped_where_it_leaves`).
 
 What makes "the addresses are free" imply "no mapping covers those offsets" is
 the ONE BIAS rule: every mapping of an `ANON_LAZY` Burrow sits at one
