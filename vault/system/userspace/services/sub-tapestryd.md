@@ -3921,6 +3921,14 @@ to do:
    `menu_reassert` and now writes only between a save and its restore),
    TRANSFER `r`, and RESTORE `save`.
 
+An upload with more than 128 rows to touch goes in bands from the top down
+(`pane::overlay_bands`, `SAVE_ROWS`): each band has a plan of its own and takes
+the three steps by itself, and one flush of `r` follows the last. That shows
+what `r` would as a whole because the plan is exact for ANY rectangle (below);
+`an_upload_in_bands_shows_what_it_would_whole` is the witness, and
+`the_bands_of_an_upload_are_all_of_it_and_fit_the_scratch` holds the bands to
+the scratch at every width.
+
 So an effect is never applied twice -- by construction, not by excluding
 writes -- programs behind a menu or a dialog keep drawing, and a dismiss has
 nothing to heal. **`menu_unplaced(m)`** is the one step all three dismiss sites
@@ -3959,11 +3967,15 @@ where it will stand rather than leaving a hole (halcyond places, THEN paints).
 allocator, `ThylaAlloc`, was a fixed 4 MiB heap and a dialog's full-display
 save at 2560x1664 is 17 MiB, so a `Vec` save would have failed silently for
 exactly the class that needs it. Since B-1c the heap grows
-([[sub-thyla-heap]]), and the region stays. `fx_save` is a LAZY region (`t_burrow_attach_lazy`,
-demand-zero) sized to the display, attached at the first save, re-attached
-when the display outgrows it; only what a save touches is ever committed. If
-the attach fails, the upload lays nothing on (nothing it wrote could be taken
-off) and says so once.
+([[sub-thyla-heap]]), and the region stays. `fx_save` is as large as one band's
+save can be, the display's width by 128 rows and twice the widest blur
+(`pane::save_scratch_bytes`): 1 MiB at 1280 and, rounded to a block, 4 MiB at
+3840. It is attached at the first card, again for a wider display, and whole at
+once (`t_burrow_attach`): a card there is no memory for is refused, and no save
+meets a fault that finds none, which would end the compositor. Until
+2026-12-25 it was a lazy region of the display's size that kept whatever one
+dialog had touched, up to 31.6 MiB (S29-513). If the attach fails, the upload
+lays nothing on (nothing it wrote could be taken off) and says so once.
 
 **The GPU composed path.** The overlay is laid over BUFFER pixels, and there
 the buffer does not hold what the GPU composed. Three rules close it, all
@@ -4066,7 +4078,7 @@ had never taken effect for the same reason.
 - The six bump sites and every release site go through them: the closures in
   `warp_probe_res_kind` / `wbo_create` and the static `wring_teardown` /
   `wbo_retire` / `warp_probe_undo_guest` take `&mut VaWindow`.
-- The effect save scratch is kernel-placed (a lazy attach in the burrow window),
+- The effect save scratch is kernel-placed (an attach in the burrow window),
   so it uses `detach_or_say` and never touches the window; so does the hostmem
   ring detach in `gpu.rs`.
 - The test-mode drag-end gauge reports `va.live()` / `va.peak()`.

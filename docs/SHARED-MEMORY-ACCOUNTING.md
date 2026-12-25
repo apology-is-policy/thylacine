@@ -295,6 +295,32 @@ preserve the existing workspace. Existing lazy private-page fault OOM policy is
 unchanged in this arc; we do not claim fallible malloc handles every later page
 fault. No swap, global OOM victim selection or implicit privilege elevation.
 
+### What the compositor holds
+
+Read from the code on 2026-12-25, for the response order above. Besides the surfaces of its clients, each
+of which its client's voucher pays for, tapestryd keeps:
+
+- the screen, one buffer of the display's size, for as long as the display has that mode;
+- the save scratch, into which an upload copies the pixels a card and its effects are laid over
+  (`fx_save`), from the first card on;
+- a displaced generation of a surface, until the next frame of that surface is complete;
+- its heap, which gives back what is free by itself.
+
+It has no glyph cache: menus and chrome are drawn by their clients.
+
+**The scratch is small and whole from the start** (S29-513). It was a region of the display's size whose
+pages came by faults and stayed: one dialog, whose backdrop covers the display, committed 3.9 MiB at
+1280x800 and 31.6 MiB at 3840x2160 for good, charged to the compositor and not to the session whose card
+it was, and a fault that finds no memory ends the program. An upload lays the card over the pixels it
+carries and takes it off again, and `overlay_plan` is exact for any rectangle, so a tall upload goes in
+bands of 128 rows with one flush at the end. The scratch holds one band and the blur's margin above and
+below it, 1 MiB at 1280 and 4 MiB at 3840 as the allocator rounds it, all of it taken when it is made. A
+card there is no memory for is refused before anything changes.
+
+**Hidden windows of programs that do not take part keep their buffers** (S29-514). Only the terminals
+of Halcyon ask for suspension (TAPESTRY-STORAGE). The picture viewer, Aurora and every SDL program hold three
+buffers while hidden, 11.7 MiB each at 1280x800, on the account of the session.
+
 ## 9. Graphics admission and error reporting
 
 Before creating a new generation, calculate checked stride x height x buffers,

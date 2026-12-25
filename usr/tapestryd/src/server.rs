@@ -105,7 +105,7 @@ use libthyla_rs::account::{AccountOutcome, FUND_GPU_BO, FUND_WEAVE, REASON_ACCOU
 use libthyla_rs::ninep as p9;
 use libthyla_rs::time::Instant;
 use libthyla_rs::{
-    t_allocate_funded, t_burrow_attach_lazy, t_burrow_detach, t_close, t_dma_create_gpu_bo, t_dma_create_weave, t_dma_map, t_dma_segments,
+    t_allocate_funded, t_burrow_attach, t_burrow_detach, t_close, t_dma_create_gpu_bo, t_dma_create_weave, t_dma_map, t_dma_segments,
     t_hostmem_refcount, t_srv_peer, t_weft_share, t_weft_unshare, TDmaSeg, TSrvPeerInfo,
     T_DMA_MAP_PA_SCATTERED, T_GID_SYSTEM, T_PRINCIPAL_INVALID, T_PRINCIPAL_NONE,
     T_PRINCIPAL_SYSTEM, T_PROT_READ, T_PROT_WRITE, T_RIGHT_MAP, T_RIGHT_READ, T_RIGHT_WRITE,
@@ -2095,11 +2095,11 @@ pub struct Comp {
     menu: Option<MenuState>,
     /// HALCYON-INSTRUMENT 10 (revised 2026-09-16): the scratch an upload
     /// saves the buffer pixels into before laying a card and its effects
-    /// over them, and restores them from after -- `(va, size)`, a LAZY
-    /// region sized to the display (demand-zero: only what a save touches
-    /// is ever committed). Not the heap: when this was built, tapestryd's
-    /// was a fixed 4 MiB and a dialog's full-display save is four times that.
-    /// Attached at the first save, re-attached when the display outgrows it.
+    /// over them, and restores them from after -- `(va, size)`, as large as
+    /// one band's save (`pane::save_scratch_bytes`). Its memory is taken when
+    /// it is attached, at the first card and again for a wider display, so
+    /// that a card there is none for is refused and no save meets a fault
+    /// that finds none.
     fx_save: Option<(u64, u64)>,
     /// The scratch could not be attached: said once, not per upload.
     fx_save_failed_said: bool,
@@ -9322,6 +9322,7 @@ impl Comp {
     /// application will write are SAVED, the backdrop's blur runs under the
     /// grown clip that keeps it exact, the blends and the card are laid on
     /// under the touch, the region is transferred, and the save is put back.
+    /// A tall one goes in bands (`pane::overlay_bands`), flushed once.
     /// So no effect is ever applied twice, by construction rather than by
     /// excluding writes; programs behind the card keep drawing; and a dismiss
     /// has nothing to heal.
@@ -9365,59 +9366,56 @@ impl Comp {
         let menu = self.menu;
         let fx = menu.as_ref().and_then(|m| self.menu_effects_for(m));
         let card = menu.as_ref().map_or(Rect::ZERO, |m| self.menu_card_shown(m));
-        let plan = match menu {
-            Some(_) => pane::overlay_plan(r, fx.as_ref(), card, dw, dh),
-            None => None,
-        };
+        let plan = |q: Rect| menu.and_then(|_| pane::overlay_plan(q, fx.as_ref(), card, dw, dh));
         let holes = if carve_gl || menu.is_some() {
             self.gl_blit_holes(r)
         } else {
             Vec::new()
         };
         let offset = |q: Rect| ((q.y as u64) * (dw as u64) + q.x as u64) * 4;
-        if plan.is_none() && holes.is_empty() {
-            let answer = self.gpu.transfer_then_flush(res, offset(r), r.x, r.y, r.w, r.h);
-            return self.pushed(answer);
-        }
-        // Nothing is laid on without a save to take it off again.
-        let laid = match plan {
-            Some(p) if self.fx_save_take(p.save) => Some(p),
-            _ => None,
-        };
-        if let Some(p) = laid {
-            if let Some(e) = &fx {
-                let (blur, blend) = pane::effect_cartoons(e);
-                self.paint_cartoon(&blur, p.save);
-                self.paint_cartoon(&blend, p.touch);
-            }
-            self.menu_compose_card(r);
-            if let Some(m) = self.menu.as_mut() {
-                m.reach = rect_union(m.reach, p.touch);
-            }
-        }
+        let touch = plan(r).map_or(Rect::ZERO, |p| p.touch);
         let mut sent = Push::Landed;
-        if holes.is_empty() {
-            let answer = self.gpu.transfer_then_flush(res, offset(r), r.x, r.y, r.w, r.h);
-            sent = self.pushed(answer);
-        } else {
-            let mut pieces = pane::subtract_rects(r, &holes);
-            if laid.is_some() {
-                for h in &holes {
-                    let c = h.intersect(card);
-                    if !c.is_empty() {
-                        pieces.push(c);
-                    }
+        let mut shown = false;
+        for band in pane::overlay_bands(r, touch, pane::SAVE_ROWS) {
+            // Nothing is laid on without a save to take it off again.
+            let laid = plan(band).filter(|p| self.fx_save_take(p.save));
+            if let Some(p) = laid {
+                if let Some(e) = &fx {
+                    let (blur, blend) = pane::effect_cartoons(e);
+                    self.paint_cartoon(&blur, p.save);
+                    self.paint_cartoon(&blend, p.touch);
+                }
+                self.menu_compose_card(band);
+                if let Some(m) = self.menu.as_mut() {
+                    m.reach = rect_union(m.reach, p.touch);
                 }
             }
-            for q in pieces {
-                let answer = self.gpu.transfer(res, offset(q), q.x, q.y, q.w, q.h);
-                sent = self.pushed(answer).worse(sent);
+            if band == r && holes.is_empty() {
+                let answer = self.gpu.transfer_then_flush(res, offset(r), r.x, r.y, r.w, r.h);
+                sent = self.pushed(answer);
+                shown = true;
+            } else {
+                let mut pieces = pane::subtract_rects(band, &holes);
+                if laid.is_some() {
+                    for h in &holes {
+                        let c = h.intersect(card).intersect(band);
+                        if !c.is_empty() {
+                            pieces.push(c);
+                        }
+                    }
+                }
+                for q in pieces {
+                    let answer = self.gpu.transfer(res, offset(q), q.x, q.y, q.w, q.h);
+                    sent = self.pushed(answer).worse(sent);
+                }
             }
+            if let Some(p) = laid {
+                self.fx_save_restore(p.save);
+            }
+        }
+        if !shown {
             let answer = self.gpu.flush(res, r.x, r.y, r.w, r.h);
             sent = self.pushed(answer).worse(sent);
-        }
-        if let Some(p) = laid {
-            self.fx_save_restore(p.save);
         }
         sent
     }
@@ -9437,18 +9435,21 @@ impl Comp {
         if !self.fx_save_ensure() {
             return false;
         }
-        let Some((save_va, _)) = self.fx_save else {
+        let Some((save_va, save_size)) = self.fx_save else {
             return false;
         };
-        let w = s.w as usize;
+        let (w, n) = (s.w as usize, s.w as usize * s.h as usize);
+        if n as u64 * 4 > save_size {
+            return false;
+        }
         // SAFETY: `s` lies on the display (checked above); the screen buffer
-        // maps dw*dh u32 (page-rounded up) and the scratch is at least that
-        // (`need`); the two are distinct mappings, and no other reference
-        // into either is live.
+        // maps dw*dh u32 (page-rounded up) and the scratch at least the `n`
+        // of `s`; the two are distinct mappings, and no other reference into
+        // either is live.
         let (screen, save) = unsafe {
             (
                 core::slice::from_raw_parts(va as *const u32, dw * dh),
-                core::slice::from_raw_parts_mut(save_va as *mut u32, dw * dh),
+                core::slice::from_raw_parts_mut(save_va as *mut u32, n),
             )
         };
         for k in 0..s.h as usize {
@@ -9458,23 +9459,22 @@ impl Comp {
         true
     }
 
-    /// Hold a save scratch that covers the whole display: a lazy burrow, so
-    /// only the rows a save touches are ever committed. False -- said once --
-    /// when it cannot be attached; `menu_place` refuses a card then, so no
-    /// standing card ever meets a missing scratch (the scratch only needs
-    /// replacing on a display-mode change, which dismisses the card first).
+    /// Hold a save scratch that any band of an upload fits. False -- said
+    /// once -- when there is no memory for it; `menu_place` refuses a card
+    /// then, so no standing card ever meets a missing scratch (the scratch
+    /// only needs replacing on a display-mode change, which dismisses the
+    /// card first).
     fn fx_save_ensure(&mut self) -> bool {
-        let (dw, dh) = (self.gpu.width as u64, self.gpu.height as u64);
-        let need = (dw * dh * 4 + PAGE - 1) & !(PAGE - 1);
+        let need = (pane::save_scratch_bytes(self.gpu.width) + PAGE - 1) & !(PAGE - 1);
         if self.fx_save.map_or(false, |(_, size)| size >= need) {
             return true;
         }
         if let Some((old_va, old_size)) = self.fx_save.take() {
-            // Kernel-placed (a lazy attach in the burrow window), so it is
-            // never the mapping window's to take back.
+            // Kernel-placed (an attach in the burrow window), so it is never
+            // the mapping window's to take back.
             Self::detach_or_say(old_va, old_size, "effect save");
         }
-        let rc = unsafe { t_burrow_attach_lazy(need) };
+        let rc = unsafe { t_burrow_attach(need) };
         if rc < 0 {
             if !self.fx_save_failed_said {
                 self.fx_save_failed_said = true;
@@ -9503,7 +9503,7 @@ impl Comp {
         let (screen, save) = unsafe {
             (
                 core::slice::from_raw_parts_mut(va as *mut u32, dw * dh),
-                core::slice::from_raw_parts(save_va as *const u32, dw * dh),
+                core::slice::from_raw_parts(save_va as *const u32, w * s.h as usize),
             )
         };
         for k in 0..s.h as usize {
