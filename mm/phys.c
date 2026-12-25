@@ -283,7 +283,7 @@ paddr_t phys_ram_end(void) {
 
 static u32 g_user_pool_pages;
 static u32 g_user_reserve_pages;
-static u32 g_user_pool_charged;
+static u64 g_user_pool_charged;      // never more than 32 bits can say (pool_charge)
 // The pool's own level (thylacine/pressure.h), judged by account.c for whoever reads the pool.
 static struct pressure g_user_pool_pressure;
 
@@ -303,15 +303,16 @@ void capacity_init(void) {
 u32 capacity_pool_pages(void)    { return g_user_pool_pages; }
 u32 capacity_reserve_pages(void) { return g_user_reserve_pages; }
 u32 capacity_pool_charged(void)  {
-    return __atomic_load_n(&g_user_pool_charged, __ATOMIC_SEQ_CST);
+    return (u32)__atomic_load_n(&g_user_pool_charged, __ATOMIC_SEQ_CST);
 }
+const u64 *capacity_pool_count(void) { return &g_user_pool_charged; }
 struct pressure *capacity_pressure(void) { return &g_user_pool_pressure; }
 
 // Refuses a non-exempt charge that would take the pool past its size, counts
 // every charge that proceeds. Returns false having changed nothing.
 static bool pool_charge(u32 npages, bool exempt) {
     u32 pool = g_user_pool_pages;
-    u32 cur  = __atomic_load_n(&g_user_pool_charged, __ATOMIC_RELAXED);
+    u64 cur  = __atomic_load_n(&g_user_pool_charged, __ATOMIC_RELAXED);
     for (;;) {
         if (npages > 0xFFFFFFFFu - cur)      return false;   // counter overflow (refuse)
         if (!exempt && cur + npages > pool)  return false;   // the machine-wide bound
@@ -328,9 +329,9 @@ static bool pool_charge(u32 npages, bool exempt) {
 // wrap would mean the pairing is already broken, and a four-billion-page
 // counter would hide it behind a pool that refuses everyone.
 static void pool_uncharge(u32 npages) {
-    u32 cur = __atomic_load_n(&g_user_pool_charged, __ATOMIC_RELAXED);
+    u64 cur = __atomic_load_n(&g_user_pool_charged, __ATOMIC_RELAXED);
     for (;;) {
-        u32 nv = (cur >= npages) ? cur - npages : 0;
+        u64 nv = (cur >= npages) ? cur - npages : 0;
         if (__atomic_compare_exchange_n(&g_user_pool_charged, &cur, nv,
                                         true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
             pressure_fell(&g_user_pool_pressure, nv);

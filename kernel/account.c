@@ -223,16 +223,11 @@ static u64 own_limit(const struct MemoryAccount *a, unsigned cls) {
 // with no limit has nothing to judge.
 static void judge(struct MemoryAccount *a, unsigned cls) {
     if (a->limit[cls] == ACCOUNT_LIMIT_NONE) return;
-    struct pressure *p = &a->pressure[cls];
-    pressure_judge(p, a->limit[cls] >> PAGE_SHIFT, a->reserved[cls],
-                   __atomic_load_n(&a->used[cls], __ATOMIC_SEQ_CST));
-    pressure_moved(p, __atomic_load_n(&a->used[cls], __ATOMIC_SEQ_CST));
+    pressure_judge(&a->pressure[cls], a->limit[cls] >> PAGE_SHIFT, a->reserved[cls], &a->used[cls]);
 }
 
 static void judge_pool(void) {
-    struct pressure *p = capacity_pressure();
-    pressure_judge(p, capacity_pool_pages(), 0u, capacity_pool_charged());
-    pressure_moved(p, capacity_pool_charged());
+    pressure_judge(capacity_pressure(), capacity_pool_pages(), 0u, capacity_pool_count());
 }
 
 // The nearest limit on `a` or above it, or the root. The caller holds the tree lock.

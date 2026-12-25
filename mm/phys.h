@@ -106,6 +106,7 @@ u32  capacity_pool_pages(void);     // RAM minus the reserve: the default budget
 u32  capacity_pool_charged(void);   // user pages allocated and not yet freed, exempt included
 struct pressure;
 struct pressure *capacity_pressure(void);   // the pool's level; judged under the account tree's lock
+const u64 *capacity_pool_count(void);       // what capacity_pool_charged reads, for that judgement
 u32  capacity_reserve_pages(void);  // the TCB reserve
 
 // A user allocation: charged to the pool (refused past it unless `exempt`),

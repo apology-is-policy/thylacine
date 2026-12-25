@@ -1435,8 +1435,8 @@ another program that only asks, and the teller.
 | Spec | Code |
 |---|---|
 | `Move` / `Look` / `Cross` / `Done` | `charge` or `account_refund`: the count, `pressure_rose` or `pressure_fell`, `pressure_cross`, `pressure_deliver` |
-| `Take` / `Judge` / `Fall` | `judge` under the tree lock: `pressure_judge` |
-| `Again` | `pressure_moved` with the count read once more |
+| `Take` / `Judge` / `Fall` | `pressure_judge` under the tree lock, for an account (`judge`) and for the pool (`judge_pool`) |
+| `Again` | the end of `pressure_judge`: `pressure_moved` with the count read once more |
 | `Drop` / `Decide` | `generations`, `account_tree_unlock` and its `pressure_deliver`; then `account_poll`'s answer |
 | `Register` | `pressure_watch`, before `look` in `account_poll` |
 | `Check` / `Clear` / `Walk` | `pressure_teller_main` |

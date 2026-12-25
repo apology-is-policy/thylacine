@@ -10,14 +10,11 @@
 #include <thylacine/pressure.h>
 #include <thylacine/proc.h>
 #include <thylacine/sched.h>
-#include <thylacine/smp.h>
 #include <thylacine/syscall.h>
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
 
-#include "../../arch/arm64/gic.h"
 #include "../../arch/arm64/timer.h"
-#include "../../arch/arm64/uart.h"
 #include "../../mm/phys.h"
 
 #define PC(c, msg) do { if (!(c)) { error = msg; goto done; } } while (0)
@@ -79,7 +76,7 @@ void test_pressure_thresholds_are_where_the_level_changes(void) {
             for (u64 reserved = 0; reserved <= lim; reserved += 1u + lim / 5u) {
                 for (u64 used = 0; used + reserved <= lim + 3u; used++) {
                     struct pressure p = { .level = was };
-                    pressure_judge(&p, lim, reserved, used);
+                    pressure_judge(&p, lim, reserved, &used);
                     TEST_EXPECT_EQ(p.level, pressure_level(lim, used + reserved, was), "judged by the rule");
                     TEST_EXPECT_EQ(p.gen, (u64)(p.level != was), "and counted when it changed");
                     for (u64 to = 0; to + reserved <= lim + 3u; to++) {
@@ -431,75 +428,53 @@ done:
     TEST_ASSERT(error == NULL, error);
 }
 
-// A charge and a judgement at once, with no threshold up: either the judgement has counted the
-// charge, or somebody tells. Two CPUs meet once a round.
-#define MEETINGS 20000u
-#define MEET_WAIT_NS 2000000000ull
-static struct MemoryAccount *volatile g_meet_a;
-static volatile u32 g_meet_go, g_meet_done;
-static volatile bool g_meet_exited, g_meet_end;
-
-static void meeter(void *arg) {
-    (void)arg;
-    u32 round = 0;
-    while (!__atomic_load_n(&g_meet_end, __ATOMIC_ACQUIRE)) {
-        if (__atomic_load_n(&g_meet_go, __ATOMIC_ACQUIRE) == round) continue;
-        round++;
-        for (volatile u32 w = 0; w < (round * 7u) % 67u; w++) { }
-        account_charge(g_meet_a, CLASS_ALLOC, 1);
-        __atomic_store_n(&g_meet_done, round, __ATOMIC_RELEASE);
+// A page that is counted while a judgement is being made, after its look at the count and before
+// its thresholds are up: none is there to meet, and the level that is judged has not seen it.
+static struct MemoryAccount *g_beside;
+static bool g_beside_leaves;
+static void a_page_beside(void) {
+    for (struct MemoryAccount *a = g_beside; a; a = a->parent) {
+        struct pressure *p = &a->pressure[CLASS_ALLOC];
+        if (g_beside_leaves) pressure_fell(p, __atomic_sub_fetch(&a->used[CLASS_ALLOC], 1u, __ATOMIC_SEQ_CST));
+        else                 pressure_rose(p, __atomic_add_fetch(&a->used[CLASS_ALLOC], 1u, __ATOMIC_SEQ_CST));
     }
-    test_kthread_park_terminal(&g_meet_exited);
+}
+static u32 judged_beside(struct MemoryAccount *a, bool leaves) {
+    irq_state_t s = account_tree_lock();
+    g_beside = a;
+    g_beside_leaves = leaves;
+    pressure_judge_hook_for_test(&a->pressure[CLASS_ALLOC], a_page_beside);
+    account_tree_unlock(s);
+    return ask(a).level;
 }
 
 void test_pressure_a_charge_beside_a_judgement_is_not_missed(void) {
-    if (smp_cpu_online_count() < 2u) {
-        uart_puts("    pressure.a_charge_beside_a_judgement_is_not_missed: NOT RUN, one CPU\n");
-        return;
-    }
     struct press o;
     const char *error = NULL;
-    struct Thread *t = NULL;
-    u32 missed = 0, seen = 0, told = 0, round = 0;
     PC(press_begin(&o), "three accounts");
     PC(limit(o.a, CLASS_ALLOC, LIM), "a limit");
-    account_charge(o.a, CLASS_ALLOC, TO_WARNING - 1u);
-    g_meet_a = o.a;
-    g_meet_go = g_meet_done = 0;
-    g_meet_end = g_meet_exited = false;
-    t = test_kthread_create_with_arg(meeter, NULL);
-    if (!t) error = "the other thread";
-    if (t) {
-        unsigned peer = (smp_cpu_idx_self() + 1u) % smp_cpu_count();
-        ready_on(peer, t);
-        (void)gic_send_ipi(peer, IPI_RESCHED);
-    }
-    while (t && !error && round < MEETINGS) {
-        // NORMAL with nothing up, as after a crossing that nobody has judged since.
-        irq_state_t s = account_tree_lock();
-        pressure_clear(&o.a->pressure[CLASS_ALLOC]);
-        account_tree_unlock(s);
-        u64 before = pressure_told_for_test();
-        __atomic_store_n(&g_meet_go, ++round, __ATOMIC_RELEASE);
-        for (volatile u32 w = 0; w < (round * 5u) % 61u; w++) { }
-        u32 level = ask(o.a).level;
-        u64 since = timer_now_ns();
-        while (__atomic_load_n(&g_meet_done, __ATOMIC_ACQUIRE) != round)
-            if (timer_now_ns() - since > MEET_WAIT_NS) { error = "the charge is made"; break; }
-        if (error) break;
-        // A judgement that changes the level tells as well, so a level of NORMAL is the question.
-        if (level != ACCOUNT_NORMAL) seen++;
-        else if (pressure_told_for_test() != before) told++;
-        else missed++;
-        account_refund(o.a, CLASS_ALLOC, 1);
-    }
-    __atomic_store_n(&g_meet_end, true, __ATOMIC_RELEASE);
-    if (t && !test_kthread_join_free(t, &g_meet_exited)) TEST_ASSERT(false, "the other thread ends");
-    u64 left = account_used(o.a, CLASS_ALLOC);
-    account_refund(o.a, CLASS_ALLOC, left);
-    if (!error && missed) error = "a charge past a threshold is counted by the judgement or told";
-    if (!error && (!seen || !told)) error = "the two met in both orders";
+    const struct pressure *p = &o.a->pressure[CLASS_ALLOC];
+    // Over the threshold and back under it: told once, judged by nobody, so nothing is up.
+    account_charge(o.a, CLASS_ALLOC, TO_WARNING);
+    account_refund(o.a, CLASS_ALLOC, 1);
+    PC(p->rise == 0u && p->level == ACCOUNT_NORMAL, "premise: no threshold to meet");
+    u64 told = pressure_told_for_test();
+    PC(judged_beside(o.a, false) == ACCOUNT_NORMAL && account_used(o.a, CLASS_ALLOC) == TO_WARNING,
+       "premise: the judgement has not counted the page");
+    PC(p->rise == 0u && pressure_told_for_test() > told, "a charge that it missed is told");
+    PC(ask(o.a).level == ACCOUNT_WARNING, "to whoever looks next");
+    // The same downwards.
+    account_refund(o.a, CLASS_ALLOC, TO_WARNING - FROM_WARNING);
+    account_charge(o.a, CLASS_ALLOC, 1);
+    PC(p->fall == 0u && p->level == ACCOUNT_WARNING, "premise: nor one on the way down");
+    told = pressure_told_for_test();
+    PC(judged_beside(o.a, true) == ACCOUNT_WARNING && account_used(o.a, CLASS_ALLOC) == FROM_WARNING,
+       "premise: nor the page that left");
+    PC(p->fall == 0u && pressure_told_for_test() > told, "a refund that it missed is told");
+    PC(ask(o.a).level == ACCOUNT_NORMAL, "to whoever looks next");
 done:
+    pressure_judge_hook_for_test(NULL, NULL);
+    if (o.a) account_refund(o.a, CLASS_ALLOC, account_used(o.a, CLASS_ALLOC));
     error = press_end(&o, error);
     TEST_ASSERT(error == NULL, error);
 }

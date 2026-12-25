@@ -31,11 +31,10 @@ u32 pressure_level(u64 limit, u64 taken, u32 was);
 // The pages that would have to go for `taken` to be back at NORMAL from any level.
 u64 pressure_excess(u64 limit, u64 taken);
 
-// Judges `p` afresh, under the tree lock, for `used` pages counted and `reserved` set aside, and
-// puts the thresholds up. The caller then reads what is counted once more and passes it to
-// pressure_moved: a charge that landed in between has either met the new thresholds or is seen
-// there.
-void pressure_judge(struct pressure *p, u64 limit, u64 reserved, u64 used);
+// Judges `p` afresh, under the tree lock, for the pages that `*count` says and `reserved` set
+// aside, and puts the thresholds up. It reads the count once more after that: a charge that landed
+// in between has either met the new thresholds or is seen there.
+void pressure_judge(struct pressure *p, u64 limit, u64 reserved, const u64 *count);
 // No limit any more: NORMAL, and nothing to tell. Under the tree lock.
 void pressure_clear(struct pressure *p);
 
@@ -73,6 +72,9 @@ void pressure_teller_main(void);
 #ifdef KERNEL_TESTS
 u64 pressure_walks_for_test(void);     // of the waiters, by the teller
 u64 pressure_told_for_test(void);      // a level changed, a threshold crossed or a request refused
+// Calls `fn` once, in the next judgement of `p`, between its look at the count and the thresholds.
+// The tree lock is held there, so `fn` may count and compare and nothing else. NULL takes it back.
+void pressure_judge_hook_for_test(struct pressure *p, void (*fn)(void));
 #endif
 
 #endif // THYLACINE_PRESSURE_H

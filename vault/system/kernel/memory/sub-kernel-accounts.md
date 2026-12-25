@@ -142,7 +142,8 @@ pages reserved is counted in `account_unpaired`.
 A charge on a chain where nobody set a limit takes no lock. Every field but `refs`, `used`,
 `reserved`, `fids`, `limit`, `pressure` and `seen` is immutable once the account can be reached, so the walk up needs nothing, and
 depth bounds it. `used` is sequentially consistent since MM-3a, as are the thresholds: a charge writes `used` and
-reads a threshold, a judgement writes the threshold and reads `used`, and one of the two has to see the other
+reads a threshold, a judgement writes the threshold and reads `used`, and one of the two has to see the other. That
+second look is the last line of `pressure_judge`, which reads the count itself, so no judgement can be without it
 ([[spec-pressure]], `pressure.a_charge_beside_a_judgement_is_not_missed`).
 
 `level` is under the tree lock, which stays a leaf: what is told under it is delivered by

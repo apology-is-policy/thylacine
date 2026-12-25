@@ -214,6 +214,8 @@ address space's lock, a Loom close under another's, a reap under none),
 which is why the charge rides the PAGE (`PG_USER`) and not a caller's
 counter. Since MM-3a both CASes are sequentially consistent, and what each leaves is compared with a
 threshold of the pool's level (`capacity_pressure`), which [[sub-kernel-accounts]] judges and tells of.
+The judgement reads the counter through `capacity_pool_count`, as it reads an account's, and so the counter is a
+u64, although `pool_charge` never lets it past what a u32 holds.
 
 ## Invariants enforced
 

@@ -65,9 +65,27 @@ void pressure_bump(struct pressure *p) {
     tell();
 }
 
+#ifdef KERNEL_TESTS
+static struct pressure *g_judge_hook_p;     // under the tree lock, as every judgement
+static void (*g_judge_hook)(void);
+void pressure_judge_hook_for_test(struct pressure *p, void (*fn)(void)) {
+    g_judge_hook_p = fn ? p : NULL;
+    g_judge_hook = fn;
+}
+static void judge_test_window(const struct pressure *p) {
+    if (p != g_judge_hook_p) return;
+    g_judge_hook_p = NULL;
+    g_judge_hook();
+}
+#else
+static inline void judge_test_window(const struct pressure *p) { (void)p; }
+#endif
+
 // The thresholds are of what is counted, and the reservations, which move only under the tree
 // lock, are taken off them here. Whoever changes a reservation judges again.
-void pressure_judge(struct pressure *p, u64 limit, u64 reserved, u64 used) {
+void pressure_judge(struct pressure *p, u64 limit, u64 reserved, const u64 *count) {
+    u64 used = __atomic_load_n(count, __ATOMIC_SEQ_CST);
+    judge_test_window(p);
     u32 level = pressure_level(limit, used + reserved, p->level);
     if (level != p->level) {
         p->level = level;
@@ -76,6 +94,7 @@ void pressure_judge(struct pressure *p, u64 limit, u64 reserved, u64 used) {
     u64 rise = rises_at(limit, level), fall = falls_below(limit, level);
     __atomic_store_n(&p->rise, rise > reserved ? rise - reserved : 0u, __ATOMIC_SEQ_CST);
     __atomic_store_n(&p->fall, fall > reserved ? fall - reserved : 0u, __ATOMIC_SEQ_CST);
+    pressure_moved(p, __atomic_load_n(count, __ATOMIC_SEQ_CST));
 }
 
 void pressure_clear(struct pressure *p) {
