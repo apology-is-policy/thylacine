@@ -14,6 +14,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <netdb.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -333,11 +334,22 @@ static void refusals(void)
     curl_easy_cleanup(e);
 }
 
+/* curl has one word for a name that is not there and for a name that nobody could look
+ * up, and remembers only the first. */
+static int no_such_name(const char *name)
+{
+    struct addrinfo *res;
+    int r = getaddrinfo(name, NULL, NULL, &res);
+    printf("curl-embed: %s: %s\n", name, r ? gai_strerror(r) : "it has an address");
+    return r == EAI_NONAME ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 3 && !strcmp(argv[1], "-n")) return no_such_name(argv[2]);
     FILE *f = argc == 4 ? fopen(argv[2], "rb") : NULL;
     if (!f || (ca_len = fread(ca, 1, sizeof ca, f)) <= 0) {
-        fprintf(stderr, "usage: curl-embed HTTPS-BASE CA.pem HTTP-BASE\n");
+        fprintf(stderr, "usage: curl-embed HTTPS-BASE CA.pem HTTP-BASE | -n NAME\n");
         return 2;
     }
     fclose(f);

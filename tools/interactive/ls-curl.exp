@@ -98,8 +98,9 @@ lc_pass "curl over http and https: 3 MB, gzip, eight at once, two refusals"
 lc_send "httpd -p 8099 /tmp/lscurl > /tmp/lscurl-httpd.log &"
 leg curllo "$C -sS --retry 10 --retry-connrefused --retry-delay 1 -o lo http://localhost:8099/big" 0 "localhost by name"
 lc_run_expect "$C -sS --data-binary @lo $H/same/3000000 | tr a-z A-Z" "SAME 3000000"
-leg curlnx "$C -sS http://no-such-host.invalid/" 6 "no such host"
-lc_pass "curl's names: localhost through netd's table, and a host that is none"
+# Also when no server answers: the public host below is what tells whether one did.
+leg curlnx "$C -sS http://no-such-host.invalid/" 6 "a host without an address"
+lc_pass "curl's names: localhost through netd's table, and a host without an address"
 
 set shop "--resolve a.shop.co.uk:$plain:10.0.2.2"
 leg curljr "$C -sS -c jar $shop -o none 'http://a.shop.co.uk:$plain/cookies?domain=co.uk'" 0 "a cookie for all of co.uk"
@@ -122,6 +123,8 @@ if {[catch {exec curl -sS --max-time 20 -o /dev/null https://example.com/ 2>@1} 
 } else {
     leg curlpu "$C -sS --max-time 60 -o pub https://example.com/" 0 "https://example.com with the public roots"
     lc_pass "curl: a public host by its name, with the device's own roots"
+    leg curlnn "/var/lib_tests/bin/curl-embed -n no-such-host.invalid" 0 "a name that is not there, told from one that nobody could look up"
+    lc_pass "getaddrinfo: no such name"
 }
 
 peer_stop

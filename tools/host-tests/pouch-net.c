@@ -80,6 +80,8 @@ static long cancel(void)
 		self.state = PTHREAD_CANCEL_DISABLE;
 		return -ECANCELED;
 	}
+	/* As pthread_exit has it: what the handlers call is cancelled no more. */
+	self.state = PTHREAD_CANCEL_DISABLE;
 	while (self.cleanup) {
 		struct __ptcb *cb = self.cleanup;
 		self.cleanup = cb->__next;
@@ -116,7 +118,10 @@ int pthread_setcancelstate(int new, int *old) { return __pthread_setcancelstate(
 int ty_try(long (*f)(long, long, long, long, long, long), const long *a, long *r)
 {
 	self.cleanup = 0;
-	if (_setjmp(self.out)) return 1;
+	if (_setjmp(self.out)) {
+		self.state = PTHREAD_CANCEL_ENABLE;
+		return 1;
+	}
 	*r = f(a[0], a[1], a[2], a[3], a[4], a[5]);
 	return 0;
 }
@@ -130,7 +135,8 @@ int ty_errno(void) { return err; }
 int close(int fd)
 {
 	if (fd >= 0 && fd & POUCH_SOCK_TAG) return pouch_sock_close(fd);
-	return (int)__syscall_ret(__syscall(SYS_close, fd));
+	long r = __syscall_cp(SYS_close, fd);
+	return (int)__syscall_ret(r == -EINTR ? 0 : r);
 }
 
 /* The one way /net/dns is opened. */

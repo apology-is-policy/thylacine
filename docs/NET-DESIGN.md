@@ -515,24 +515,35 @@ lifecycle through Loom (§12) instead of blocking opens.
   (`example.com a`), read back one line per resource record. `cs` delegates
   Internet domain names to `dns`; `dns` performs the recursive query and caches.
 - **What a read of either says** (B-3l). One line per address, up to 16, in the
-  order they came. **No line** means that there is no such name, that it has no
-  IPv4 address, or that what was asked is no name; a caller may remember it.
+  order they came, and one line a read, as Plan 9's give them: an answer is read
+  until a read is empty. **No line** means that there is no such name, that it has
+  no IPv4 address, or that what was asked is no name; a caller may remember it.
   **An error** means that nobody could say, and a caller may not: `ETIMEDOUT` no
-  server answered in 10 s, `EIO` the server failed or its answer was cut off
-  before an address, `ENETUNREACH` no resolver is known. (Until B-3l all of
-  these read empty.) The lines are read through once, whatever the offset, and
-  an error is told to each read. One reader waits at a time, and a second is
+  server answered in 10 s, `EIO` the server failed, its answer was cut off before
+  an address, or it led over more than 16 aliases, `ENETUNREACH` no resolver is
+  known, `EOPNOTSUPP` a type that `netd` does not ask for (`mx`, `ptr`, `txt`).
+  (Until B-3l all of these read empty.) The lines are read through once, whatever
+  the offset, and an error is told to each read. One reader waits at a time, and a second is
   told `EBUSY`. Both files are character devices to `stat`, which is what lets a
   signal end a wait on them (ARCHITECTURE 8.8.3). It does not end the question;
   the next read waits on. Names are compared without case, in `ndb` and in
-  answers.
+  answers. The name itself is not told: who asks for the canonical name
+  (`AI_CANONNAME`, `gethostbyname`) gets the name that was asked.
+- **For a listener** `cs` answers `*` for every address and port 0 for any:
+  `tcp!*!8080` is `/net/tcp/clone *!8080`, which `announce` takes. (Until B-3l it
+  asked a name server for `*`, and Go's `net.Listen(":8080")` crashed on the
+  empty answer.)
 - **As built, short of the text above:** `netd` asks the lease's first resolver
   only, keeps no cache, and answers type `a` alone: no `ptr`, no `aaaa` (§18).
 - **Its random numbers** are ChaCha20 under a key of 32 bytes from the kernel's
   generator (`usr/ports/smoltcp/patches/0007`). A DNS question's number and port
-  and a TCP connection's first sequence number are all that a forged answer or
-  segment must carry; from smoltcp's own generator, one such number, seen by any
-  server a machine dials, gives the next.
+  and a TCP connection's first sequence number are all that a forged segment must
+  carry, and beside the server's address all that a forged answer must; from
+  smoltcp's own generator two or three such numbers, seen by a server that a
+  machine dials, give all the later ones.
+- **Who may answer**: only the server that the question went to. What comes to a
+  question's port and is no answer to it goes on to the conversation that has the
+  port, if one has (`usr/ports/smoltcp/patches/0008`).
 - **`ndb`** — the network database (static config): host/network/service
   definitions, indented `attr=value` entries (the Plan 9 `ndb(6)` format).
   Location: **`/lib/ndb/local`** + `/lib/ndb/global`, read live (no caching

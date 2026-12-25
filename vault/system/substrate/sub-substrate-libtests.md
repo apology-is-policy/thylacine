@@ -315,7 +315,7 @@ test, `<recipe>.<k>`, after the one before it. What a recipe's Perl does beside
 starting programs is carried as steps: a file it made for a program to read is
 copied first, an output it compared is compared with the same bytes, a program
 it expected to fail is `status fails` (`status <n>`, for curl, is one that must
-exit with n). Perl that judges anything in another way
+exit with n, from 2 on: a program that a note ended reads as 1). Perl that judges anything in another way
 is refused by the words it uses, so a release that adds such a check stops the
 build instead of losing it. `tools/test-openssl-testlist.py` holds these rules'
 cases, and the build runs it first.
@@ -337,7 +337,9 @@ It reads as the harness does (the `%if` lines, the substitutions, a program
 named by the keyword), takes the features from the build's own `curl-config`
 and `src/curlinfo`, and leaves out what the harness would, but only for a
 feature that its table `MISSING` holds with a reason. So an option that
-switches something off stops the build. What needs a server (349 tests) and the
+switches something off stops the build. Eight unit tests that upstream's own
+`#if` leaves without a check under OpenSSL are left out by its table `HOLLOW`;
+the harness would count them as passed. What needs a server (349 tests) and the
 curl tool's own command lines are not run; `ls-curl.exp` runs the tool and the
 library against a server on the host.
 

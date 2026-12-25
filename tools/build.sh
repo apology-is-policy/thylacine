@@ -8092,6 +8092,8 @@ build_libpsl() {
 
     local -a options=( --disable-shared --enable-static --with-pic --disable-runtime --enable-builtin )
     local in_sums; in_sums="$(shasum -a 256 "$cc" "$sysroot/lib/libc.a" | awk '{print $1}' | tr '\n' ' ')"
+    options+=( --host=aarch64-linux-musl --prefix=/usr CC="$cc" CFLAGS="-O2 -fPIC"
+        AR="$LLVM_PREFIX/bin/llvm-ar" RANLIB="$LLVM_PREFIX/bin/llvm-ranlib" )
     local want_stamp="$PSL_SHA256 | $in_sums| ${options[*]}"
     local stamp="$stage/.thylacine-config"
     if [[ -f "$stamp" && "$(cat "$stamp")" == "$want_stamp" && ! "$fork/build/bin/clang" -nt "$stamp" ]]; then
@@ -8106,8 +8108,7 @@ build_libpsl() {
     tar -xf "$BUILD_DIR/cache/$PSL_TARBALL" -C "$base/src"
     [[ -f "$src/configure" && -f "$src/list/public_suffix_list.dat" ]] \
         || { echo "==> $name: unexpected tarball layout (no $top/list)" >&2; exit 1; }
-    ( cd "$base/build" && env -u LDFLAGS "../src/$top/configure" --host=aarch64-linux-musl --prefix=/usr "${options[@]}" \
-        CC="$cc" AR="$LLVM_PREFIX/bin/llvm-ar" RANLIB="$LLVM_PREFIX/bin/llvm-ranlib" CFLAGS="-O2 -fPIC" ) \
+    ( cd "$base/build" && env -u LDFLAGS "../src/$top/configure" "${options[@]}" ) \
         > "$base/configure.log" 2>&1 \
         || { echo "==> $name: configure failed -- see $base/configure.log" >&2; tail -20 "$base/configure.log" >&2; exit 1; }
     make -C "$base/build" -j"$jobs" > "$base/build.log" 2>&1 \
@@ -8147,7 +8148,12 @@ build_curl() {
 
     local in_sums; in_sums="$(shasum -a 256 "$cc" "$own" "$sysroot/lib/libc.a" "$sysroot/lib/libz.a" "$psl/lib/libpsl.a" \
         "$ssl/lib/libssl.a" "$ssl/lib/libcrypto.a" | awk '{print $1}' | tr '\n' ' ')"
-    local want_stamp="$CURL_SHA256 | $in_sums| ${CURL_OPTIONS[*]}"
+    # PKG_CONFIG=false: the build host's would name the build host's libraries.
+    local -a found=( PKG_CONFIG=false ac_cv_func_eventfd=no ac_cv_func_accept4=no )
+    local -a options=( --host=aarch64-linux-musl --prefix=/usr "${CURL_OPTIONS[@]}"
+        --with-openssl="$ssl" --with-zlib="$sysroot" --with-libpsl="$psl" CC="$cc" CFLAGS="-O2 -fPIC"
+        AR="$LLVM_PREFIX/bin/llvm-ar" RANLIB="$LLVM_PREFIX/bin/llvm-ranlib" )
+    local want_stamp="$CURL_SHA256 | $in_sums| ${found[*]} ${options[*]}"
     local stamp="$stage/.thylacine-config"
     if [[ -f "$stamp" && "$(cat "$stamp")" == "$want_stamp" && ! "$fork/build/bin/clang" -nt "$stamp" ]]; then
         ledger "$name: REUSED (cached + up-to-date)"
@@ -8159,18 +8165,15 @@ build_curl() {
     tar -xf "$BUILD_DIR/cache/$CURL_TARBALL" -C "$base/src"
     [[ -f "$src/configure" && -f "$src/tests/data/test1" ]] \
         || { echo "==> $name: unexpected tarball layout (no $top/tests/data)" >&2; exit 1; }
-    # PKG_CONFIG=false: the build host's would name the build host's libraries.
-    ( cd "$base/build" && env -u LDFLAGS PKG_CONFIG=false ac_cv_func_eventfd=no ac_cv_func_accept4=no \
-        "../src/$top/configure" --host=aarch64-linux-musl --prefix=/usr "${CURL_OPTIONS[@]}" \
-        --with-openssl="$ssl" --with-zlib="$sysroot" --with-libpsl="$psl" \
-        CC="$cc" AR="$LLVM_PREFIX/bin/llvm-ar" RANLIB="$LLVM_PREFIX/bin/llvm-ranlib" CFLAGS="-O2 -fPIC" ) \
+    ( cd "$base/build" && env -u LDFLAGS "${found[@]}" "../src/$top/configure" "${options[@]}" ) \
         > "$base/configure.log" 2>&1 \
         || { echo "==> $name: configure failed -- see $base/configure.log" >&2; tail -20 "$base/configure.log" >&2; exit 1; }
     # What a configure that did not find something leaves out without a word.
     local has="$base/has" f
-    "$base/build/curl-config" --protocols --features | tr '\n' ' ' > "$has"
-    [[ "$(cat "$has")" == "FILE HTTP HTTPS "* ]] \
+    "$base/build/curl-config" --protocols | tr '\n' ' ' > "$has"
+    [[ "$(cat "$has")" == "FILE HTTP HTTPS " ]] \
         || { echo "==> $name: its protocols are not file, http and https: $(cat "$has")" >&2; exit 1; }
+    "$base/build/curl-config" --features | tr '\n' ' ' > "$has"
     for f in AsynchDNS HSTS Largefile PSL SSL alt-svc libz threadsafe; do
         [[ " $(cat "$has")" == *" $f "* ]] \
             || { echo "==> $name: configured without $f: $(cat "$has")" >&2; exit 1; }

@@ -605,7 +605,7 @@ def steps_list(args, mapper):
         for s in t["steps"]:
             status = s.get("status", "ok")
             if set(s) - STEP_KEYS or status not in ("ok", "any", "fails") and \
-                    not (type(status) is int and 0 < status < 256):
+                    not (type(status) is int and 1 < status < 256):
                 die(f"test {name!r}: a step is {s}")
             for a in s["argv"][1:] if "builtin" not in s else []:
                 a = os.path.realpath(os.path.join(t["cwd"], a))

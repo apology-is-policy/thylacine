@@ -128,7 +128,7 @@ diff -ruN a/src/network/lookup_name.c b/src/network/lookup_name.c
  #include "lookup.h"
  #include "stdio_impl.h"
  #include "syscall.h"
-@@ -98,139 +97,52 @@
+@@ -98,139 +97,53 @@
  	return cnt ? cnt : badfam;
  }
  
@@ -149,6 +149,7 @@ diff -ruN a/src/network/lookup_name.c b/src/network/lookup_name.c
 -#define ABUF_SIZE 4800
 -
 -static int dns_parse_callback(void *c, int rr, const void *data, int len, const void *packet, int plen)
++/* close() may itself be the end of a cancelled thread, and then nothing was closed. */
 +static void hang_up(void *fd)
  {
 -	char tmp[256];
@@ -176,7 +177,7 @@ diff -ruN a/src/network/lookup_name.c b/src/network/lookup_name.c
 -	ctx->addrs[ctx->cnt].scopeid = 0;
 -	memcpy(ctx->addrs[ctx->cnt++].addr, data, len);
 -	return 0;
-+	close(*(int *)fd);
++	__syscall(SYS_close, *(int *)fd);
  }
  
 -static int name_from_dns(struct address buf[static MAXADDRS], char canon[static 256], const char *name, int family, const struct resolvconf *conf)
@@ -302,7 +303,7 @@ diff -ruN a/src/network/lookup_name.c b/src/network/lookup_name.c
  static const struct policy {
  	unsigned char addr[16];
  	unsigned char len, mask;
-@@ -331,7 +243,7 @@
+@@ -331,7 +244,7 @@
  	if (!cnt) cnt = name_from_numeric(buf, name, family);
  	if (!cnt && !(flags & AI_NUMERICHOST)) {
  		cnt = name_from_hosts(buf, canon, name, family);

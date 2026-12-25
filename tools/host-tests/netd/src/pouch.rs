@@ -189,15 +189,21 @@ macro_rules! c {
     };
 }
 
-/// A call that the thread may be cancelled in: `None` if it was.
-macro_rules! may {
+/// A call that the thread may be cancelled in, and what it returned: `None` if it was.
+macro_rules! ends {
     ($f:ident($($a:expr),*)) => {{
         let mut a = vec![$($a as i64),*];
         a.resize(6, 0);
         let mut r = 0i64;
         let ended = unsafe { ty_try($f as *const (), a.as_ptr(), &mut r) };
-        (ended == 0).then(|| got(r as i32 as i64))
+        (ended == 0).then_some(r as i32)
     }};
+}
+
+macro_rules! may {
+    ($($call:tt)*) => {
+        ends!($($call)*).map(|r| got(r as i64))
+    };
 }
 
 fn addr(ip: [u8; 4], port: u16) -> [u8; 16] {
@@ -2356,31 +2362,41 @@ fn a_program_that_waits_for_a_host_is_disturbed() {
     bring(&p, answer(&asked, 0, &[("a.test", Ok([1, 2, 3, 4]))]));
     assert_eq!(t.join().unwrap().unwrap().0, [([1, 2, 3, 4], 443)]);
 
-    // Before the question is sent, too.
-    p.lock().0.full = true;
+    // Another server may do its work while the question is written, as Plan 9's does.
+    p.lock().0.other = Some(b"5.6.7.8\n");
+    p.lock().0.busy = true;
     let (q, t) = p.thread(|| resolve("b.test", 0));
     q.note.store(true, Ordering::SeqCst);
     p.until("the note is taken", |_| !q.note.load(Ordering::SeqCst));
-    p.lock().0.full = false;
-    let asked = next(&p, &far);
-    bring(&p, answer(&asked, 0, &[("b.test", Ok([5, 6, 7, 8]))]));
+    p.lock().0.busy = false;
     assert_eq!(t.join().unwrap().unwrap().0, [([5, 6, 7, 8], 443)]);
+    p.lock().0.other = None;
 
-    let (q, t) = p.thread(move || {
+    let ask = || {
         let (host, mut res) = (zero("a.test"), std::ptr::null::<Info>());
         let none = std::ptr::null::<u8>();
-        may!(ty_getaddrinfo(
+        ends!(ty_getaddrinfo(
             host.as_ptr(),
             none,
             none,
             &mut res as *mut _
         ))
-    });
+    };
+    let (q, t) = p.thread(ask);
     next(&p, &far);
     q.cancel();
     q.note.store(true, Ordering::SeqCst);
     assert_eq!(t.join().unwrap(), None);
     assert_eq!(p.lock().0.open_fds(), 0);
+    // Nothing tells it before the answer is there, and that may be the end of its work.
+    for code in [3, 2] {
+        let (q, t) = p.thread(ask);
+        let asked = next(&p, &far);
+        q.cancel();
+        bring(&p, answer(&asked, code, &[]));
+        t.join().unwrap();
+        assert_eq!(p.lock().0.open_fds(), 0);
+    }
 }
 
 /// A name space may have another server's file there. It is read from its beginning, though

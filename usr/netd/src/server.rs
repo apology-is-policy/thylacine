@@ -4079,12 +4079,13 @@ pub fn proto_selftest() -> bool {
         return false;
     }
     // dns_parse: bare name; A-type variants accepted (case-insensitive); else None.
-    if !matches!(dns_parse(b"example.com"), Some(b"example.com"))
-        || !matches!(dns_parse(b"host a"), Some(b"host"))
-        || !matches!(dns_parse(b"host ipv4"), Some(b"host"))
-        || !matches!(dns_parse(b"host IP"), Some(b"host"))
-        || dns_parse(b"host aaaa").is_some()
-        || dns_parse(b"").is_some()
+    if !matches!(dns_parse(b"example.com"), Ok(b"example.com"))
+        || !matches!(dns_parse(b"host a"), Ok(b"host"))
+        || !matches!(dns_parse(b"host ipv4"), Ok(b"host"))
+        || !matches!(dns_parse(b"host IP"), Ok(b"host"))
+        || dns_parse(b"host aaaa") != Err(0)
+        || dns_parse(b"host mx") != Err(p9::E_OPNOTSUPP)
+        || dns_parse(b"") != Err(0)
     {
         return false;
     }
@@ -4710,49 +4711,54 @@ fn cs_parse(dial: &[u8]) -> Option<(QueryKind, &[u8])> {
         _ => return None, // unknown protocol
     };
     let port = match parse_u16(service) {
-        Some(p) if p != 0 => p,
-        _ => crate::ndb::lookup_service(service)?, // unknown service / zero port
+        Some(p) => p, // 0 is any port, to `announce`
+        _ => crate::ndb::lookup_service(service)?,
     };
     Some((QueryKind::Cs { clone_tcp, port }, host))
 }
 
-/// Parse a /net/dns request line (`name [type]`, net-4b). v1.0 resolves only A
-/// (IPv4) records: an explicit `ip`/`a`/`ipv4` type is accepted; any other type
-/// (e.g. `aaaa`) yields None (no IPv6 at v1.0 -> the empty answer). Returns the
-/// name to resolve (numeric -> ndb -> DNS, by the caller).
-fn dns_parse(line: &[u8]) -> Option<&[u8]> {
+/// The name in a /net/dns request, `name [type]`. An error of 0 is the empty answer: no name,
+/// or the type of an address that nothing here has. Of another type netd cannot say whether
+/// the name has one.
+fn dns_parse(line: &[u8]) -> Result<&[u8], u32> {
     let mut it = line
         .split(|&b| b == b' ' || b == b'\t')
         .filter(|t| !t.is_empty());
-    let name = it.next()?;
-    if let Some(ty) = it.next() {
-        if !eq_ascii_lower(ty, b"ip") && !eq_ascii_lower(ty, b"a") && !eq_ascii_lower(ty, b"ipv4") {
-            return None;
-        }
+    let name = it.next().ok_or(0u32)?;
+    let is = |ty, all: &[&[u8]]| all.iter().any(|a| eq_ascii_lower(ty, a));
+    match it.next() {
+        Some(ty) if is(ty, &[b"aaaa", b"ipv6"]) => Err(0),
+        Some(ty) if !is(ty, &[b"ip", b"a", b"ipv4"]) => Err(p9::E_OPNOTSUPP),
+        _ => Ok(name),
     }
-    Some(name)
+}
+
+/// The line that tells of one host: to `dns` the host, to `cs` what a dial needs.
+fn answer_line(kind: QueryKind, host: &[u8]) -> Content {
+    let mut c = Content::new();
+    if let QueryKind::Cs { clone_tcp, port } = kind {
+        c.push(if clone_tcp {
+            b"/net/tcp/clone "
+        } else {
+            b"/net/udp/clone "
+        });
+        c.push(host);
+        c.push(b"!");
+        c.push_dec(port as u32);
+    } else {
+        c.push(host);
+    }
+    c.push(b"\n");
+    c
 }
 
 /// One line for each address, in the order they came.
 fn format_resolved(kind: QueryKind, ips: &[[u8; 4]]) -> Vec<u8> {
     let mut out = Vec::new();
     for &ip in ips {
-        let mut c = Content::new();
-        match kind {
-            QueryKind::Cs { clone_tcp, port } => {
-                let clone: &[u8] = if clone_tcp {
-                    b"/net/tcp/clone"
-                } else {
-                    b"/net/udp/clone"
-                };
-                c.push(clone);
-                c.push(b" ");
-                c.push_endpoint(ip, port);
-            }
-            QueryKind::Dns => c.push_ip(ip),
-        }
-        c.push(b"\n");
-        out.extend_from_slice(c.as_slice());
+        let mut host = Content::new();
+        host.push_ip(ip);
+        out.extend_from_slice(answer_line(kind, host.as_slice()).as_slice());
     }
     out
 }
@@ -4979,8 +4985,8 @@ impl Conn {
     /// first, so no smoltcp query slot leaks). `file` is P_CS or P_DNS. A
     /// numeric/ndb host fills the answer synchronously; a name that needs DNS
     /// starts a query (the subsequent read defers). The empty answer is that of a
-    /// malformed request, as of a name that leads nowhere; who found nobody to ask
-    /// reads why.
+    /// malformed request, as of a name that leads nowhere; who found nobody to ask,
+    /// or asked for what netd does not do, reads why.
     fn query_begin(&mut self, net: &mut Net, fid: u32, file: u64, data: &[u8]) {
         // Drop any prior session for this fid (cancels its in-flight query +
         // any deferred read), so a re-write never leaks a smoltcp query slot.
@@ -4993,39 +4999,44 @@ impl Conn {
             }
         } else {
             match dns_parse(dial) {
-                Some(name) => (QueryKind::Dns, name),
-                None => return self.query_fill(fid, QueryKind::Dns, Ok(Vec::new())),
+                Ok(name) => (QueryKind::Dns, name),
+                Err(0) => return self.query_fill(fid, QueryKind::Dns, Ok(Vec::new())),
+                Err(why) => return self.query_fill(fid, QueryKind::Dns, Err(why)),
             }
         };
-        // Resolve the host: numeric -> static ndb -> DNS.
-        if let Some(ip) = parse_ipv4(host) {
-            return self.query_fill(fid, kind, Ok(alloc::vec![ip]));
-        }
-        if let Some(ip) = crate::ndb::lookup_host(host) {
-            return self.query_fill(fid, kind, Ok(alloc::vec![ip]));
-        }
-        // Delegate to DNS. Where no query can start the answer is there at once,
-        // never a hung read on an unanswerable query.
-        match net.dns_query_start(host) {
-            Ok(q) => self.queries.push(Query {
-                fid,
-                kind,
-                query: Some(q),
-                resp: Ok(Vec::new()),
-                cursor: 0,
-                deferred: None,
-            }),
-            Err(answer) => self.query_fill(fid, kind, answer),
-        }
+        let resp = if file == P_CS && host == b"*" {
+            // Whoever listens on every address asks for this, and `announce` knows it.
+            Ok(answer_line(kind, host).as_slice().to_vec())
+        } else if let Some(ip) = parse_ipv4(host).or_else(|| crate::ndb::lookup_host(host)) {
+            Ok(format_resolved(kind, &[ip]))
+        } else {
+            // Where no question can go out the answer is there at once, never a held
+            // read that nothing ends.
+            match net.dns_query_start(host) {
+                Ok(q) => {
+                    self.queries.push(Query {
+                        fid,
+                        kind,
+                        query: Some(q),
+                        resp: Ok(Vec::new()),
+                        cursor: 0,
+                        deferred: None,
+                    });
+                    return;
+                }
+                Err(answer) => answer.map(|ips| format_resolved(kind, &ips)),
+            }
+        };
+        self.query_fill(fid, kind, resp);
     }
 
-    /// Install a synchronously-resolved answer for `fid` (query None).
-    fn query_fill(&mut self, fid: u32, kind: QueryKind, answer: Addresses) {
+    /// Install an answer that is there at once.
+    fn query_fill(&mut self, fid: u32, kind: QueryKind, resp: Result<Vec<u8>, u32>) {
         self.queries.push(Query {
             fid,
             kind,
             query: None,
-            resp: answer.map(|ips| format_resolved(kind, &ips)),
+            resp,
             cursor: 0,
             deferred: None,
         });
@@ -5070,14 +5081,16 @@ impl Conn {
         self.query_reply(idx, cap, tag)
     }
 
-    /// The reply to a read of query `idx`'s answer: up to `cap` bytes from its cursor.
+    /// The reply to a read of query `idx`'s answer: one line from its cursor, or `cap`
+    /// bytes of a longer one. Go takes each read for a line, as Plan 9's ndb gives them.
     fn query_reply(&mut self, idx: usize, cap: usize, tag: u16) -> Result<usize, ()> {
         let q = &mut self.queries[idx];
         match &q.resp {
             Ok(resp) => {
-                let end = (q.cursor + cap).min(resp.len());
-                let part = &resp[q.cursor..end];
-                q.cursor = end;
+                let rest = &resp[q.cursor..];
+                let line = rest.iter().position(|&b| b == b'\n').map_or(0, |i| i + 1);
+                let part = &rest[..line.min(cap)];
+                q.cursor += part.len();
                 p9::build_rread(&mut self.out_buf, tag, part)
             }
             Err(why) => p9::build_rlerror(&mut self.out_buf, tag, *why),

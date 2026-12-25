@@ -212,7 +212,10 @@ a name with a blank is `EAI_NONAME`, a blank being what ends the name in a
 question. A signal's handler runs during the wait, `/net/dns` being a character
 device, and does not end the lookup: the question stays asked and the read is
 made again. `getaddrinfo` is a cancellation point; the
-descriptor goes with a cancelled thread. `getnameinfo` gives the number at once
+descriptor goes with a cancelled thread, and is closed by the system call itself:
+`close` is a cancellation point too, and a thread that ends in it has closed
+nothing. The canonical name is the name that was asked, `/net/dns` not telling an
+alias's target. `getnameinfo` gives the number at once
 (`NI_NAMEREQD`: `EAI_NONAME`), netd having no `ptr`. `res_query` and its
 relatives are musl's and still look for a server that is not there.
 

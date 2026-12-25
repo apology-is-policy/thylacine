@@ -231,7 +231,8 @@ fn parse(text: &str) -> Result<Manifest, String> {
                     "status" if s.want == Want::Success && rest == "any" => s.want = Want::Any,
                     "status" if s.want == Want::Success && rest == "fails" => s.want = Want::Failure,
                     "status" if s.want == Want::Success => match rest.parse() {
-                        Ok(n) if n != 0 => s.want = Want::Status(n),
+                        // 1 is also what a program that a note ended reads as.
+                        Ok(n) if n > 1 => s.want = Want::Status(n),
                         _ => return Err(bad()),
                     },
                     _ => return Err(bad()),

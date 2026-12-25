@@ -246,11 +246,15 @@ addresses, a line each; none, when there is no such name or it has no IPv4
 address, and for a malformed dial — the Plan 9 "no reachable path"
 signal; or the errno of a question nobody could answer (`ETIMEDOUT`, `EIO`,
 `ENETUNREACH` with no resolver, at once), which every read of it
-gets. The two are kept apart because a program remembers the first for a
+gets. A read gives one line, or a piece of one: Go takes each read for a
+line. The two are kept apart because a program remembers the first for a
 while (NET-DESIGN 5). smoltcp tells netd which it was by the port's patch
 `0008`: a failing server is passed over, an alias's target is found wherever
-in the answer it stands, names are compared without case, and an answer cut
-off before an address is no answer. The
+in the answer it stands, names are compared without case, an answer cut
+off before an address or led over more than 16 aliases is no answer, and only
+the server that the question went to is heard. A question's port is drawn without a
+look at the ports in use, so a datagram is offered to the questions first and
+goes on to a conversation when it answers none. The
 smoltcp query lifetime is the central hazard: `get_query_result` FREES
 the slot on a result and PANICS on a freed slot, so the handle lives
 in exactly one place (`Query.query`), is nulled the instant a result
@@ -268,16 +272,16 @@ or a new question.
 `t_getrandom`, the key of a ChaCha20 stream (the port's patch `0007`): the
 number and port of a DNS question and a connection's first sequence number are
 what a forged answer or segment must carry. smoltcp's own generator is a
-counter with public constants whose output is half of its state, so one number
-that a dialled server sees foretells the next. The two loopback stacks take
+counter with public constants whose output is half of its state, so two or three
+numbers that a dialled server sees foretell all the later ones. The two loopback stacks take
 fixed seeds, nobody but this machine being on them.
 
-A client-facing footgun falls out of the numeric-first resolution order: a
-resolve issued for the IP only must still pass a **non-zero service**, because a
-`0` service is not special-cased — it falls through to an ndb lookup of the
-literal `"0"` and misses. The native `net::resolve` front door and the tools
-built on it (`nslookup`, `ping`) pass a valid numeric service (80) even when the
-port is immaterial, precisely to stay on the numeric path.
+**What `cs` tells a listener.** `*` as the host is every address and is answered
+as `*`, without a question to anybody; port 0 is any port. `announce` takes both.
+Until 2026-12-25 `*` went to the name server and `0` to `ndb` as a service
+name, and both read empty, on which Go's `net.Listen(":0")` crashed. A tool that
+resolves a host alone (`nslookup`, `ping`) still passes port 80, which says
+nothing.
 
 **How a dial ends** is [[sub-netd-stream]]'s `Stage` (2026-12-22; before it a
 `Slot.dial` record of 2026-09-24, and a deadline sweep of #293 beside it). What it

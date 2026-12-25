@@ -8,12 +8,59 @@ A server that could not find out is passed over for the next one, as a silent on
 An alias was followed only to records behind it in the packet, and only when their owner was
 spelled exactly as the alias spelled it. Some resolvers put the address first, and names do not
 tell case. And an answer that broke off after an alias left the question itself renamed.
+A chain of more than sixteen aliases is given up: that is no answer, and it is not "no".
+
+Only the server that is being asked may answer. Port 5353 stood for multicast DNS also where
+that is not built, so a stranger needed nobody else's address. And the question's port is
+drawn without a look at the ports in use: a datagram is offered to the questions first, and
+goes on to the socket that has the port when it answers none.
 
 0.14.0 is the same.
 
+diff -ruN -x *.orig a/src/iface/interface/udp.rs b/src/iface/interface/udp.rs
+--- a/src/iface/interface/udp.rs	2026-12-25 01:07:23
++++ b/src/iface/interface/udp.rs	2026-12-25 01:07:23
+@@ -24,24 +24,27 @@
+             &self.caps.checksum
+         ));
+ 
+-        #[cfg(feature = "socket-udp")]
+-        for udp_socket in sockets
++        // A question's port is drawn, and another socket may have it. What is no answer to a
++        // question is that socket's.
++        #[cfg(feature = "socket-dns")]
++        for dns_socket in sockets
+             .items_mut()
+-            .filter_map(|i| UdpSocket::downcast_mut(&mut i.socket))
++            .filter_map(|i| DnsSocket::downcast_mut(&mut i.socket))
+         {
+-            if udp_socket.accepts(self, &ip_repr, &udp_repr) {
+-                udp_socket.process(self, meta, &ip_repr, &udp_repr, udp_packet.payload());
++            if dns_socket.accepts(&ip_repr, &udp_repr)
++                && dns_socket.process(self, &ip_repr, &udp_repr, udp_packet.payload())
++            {
+                 return None;
+             }
+         }
+ 
+-        #[cfg(feature = "socket-dns")]
+-        for dns_socket in sockets
++        #[cfg(feature = "socket-udp")]
++        for udp_socket in sockets
+             .items_mut()
+-            .filter_map(|i| DnsSocket::downcast_mut(&mut i.socket))
++            .filter_map(|i| UdpSocket::downcast_mut(&mut i.socket))
+         {
+-            if dns_socket.accepts(&ip_repr, &udp_repr) {
+-                dns_socket.process(self, &ip_repr, &udp_repr, udp_packet.payload());
++            if udp_socket.accepts(self, &ip_repr, &udp_repr) {
++                udp_socket.process(self, meta, &ip_repr, &udp_repr, udp_packet.payload());
+                 return None;
+             }
+         }
 diff -ruN -x *.orig a/src/socket/dns.rs b/src/socket/dns.rs
---- a/src/socket/dns.rs	2026-12-25 00:03:49
-+++ b/src/socket/dns.rs	2026-12-25 00:03:49
+--- a/src/socket/dns.rs	2026-12-25 01:07:23
++++ b/src/socket/dns.rs	2026-12-25 01:07:23
 @@ -19,6 +19,8 @@
  const RETRANSMIT_DELAY: Duration = Duration::from_millis(1_000);
  const MAX_RETRANSMIT_DELAY: Duration = Duration::from_millis(10_000);
@@ -82,13 +129,73 @@ diff -ruN -x *.orig a/src/socket/dns.rs b/src/socket/dns.rs
              }
          }
      }
-@@ -426,12 +438,12 @@
+@@ -377,13 +389,14 @@
+             || (udp_repr.src_port == MDNS_DNS_PORT)
+     }
+ 
++    /// Whether the datagram answers a question that stands.
+     pub(crate) fn process(
+         &mut self,
+         _cx: &mut Context,
+         ip_repr: &IpRepr,
+         udp_repr: &UdpRepr,
+         payload: &[u8],
+-    ) {
++    ) -> bool {
+         debug_assert!(self.accepts(ip_repr, udp_repr));
+ 
+         let size = payload.len();
+@@ -399,22 +412,22 @@
+             Ok(x) => x,
+             Err(_) => {
+                 net_trace!("dns packet malformed");
+-                return;
++                return false;
+             }
+         };
+         if p.opcode() != Opcode::Query {
+             net_trace!("unwanted opcode {:?}", p.opcode());
+-            return;
++            return false;
+         }
+ 
+         if !p.flags().contains(Flags::RESPONSE) {
+             net_trace!("packet doesn't have response bit set");
+-            return;
++            return false;
+         }
+ 
+         if p.question_count() != 1 {
+             net_trace!("bad question count {:?}", p.question_count());
+-            return;
++            return false;
+         }
+ 
+         // Find pending query
+@@ -423,112 +436,156 @@
+                 if udp_repr.dst_port != pq.port || p.transaction_id() != pq.txid {
+                     continue;
+                 }
++                // Only the server that is being asked may speak.
++                let asked = match pq.mdns {
++                    #[cfg(feature = "socket-mdns")]
++                    MulticastDns::Enabled => udp_repr.src_port == MDNS_DNS_PORT,
++                    MulticastDns::Disabled => {
++                        udp_repr.src_port == DNS_PORT
++                            && self.servers.get(pq.server_idx) == Some(&ip_repr.src_addr())
++                    }
++                };
++                if !asked {
++                    net_trace!("answer from a server that is not asked");
++                    continue;
++                }
  
                  if p.rcode() == Rcode::NXDomain {
                      net_trace!("rcode NXDomain");
 -                    q.set_state(State::Failure);
+-                    continue;
 +                    q.set_state(State::Failure(GetQueryResultError::NotFound));
-                     continue;
++                    return true;
                  }
  
                  let payload = p.payload();
@@ -97,7 +204,28 @@ diff -ruN -x *.orig a/src/socket/dns.rs b/src/socket/dns.rs
                      Ok(x) => x,
                      Err(_) => {
                          net_trace!("question malformed");
-@@ -456,70 +468,97 @@
+-                        return;
++                        return false;
+                     }
+                 };
+ 
+                 if question.type_ != pq.type_ {
+                     net_trace!("question type mismatch");
+-                    return;
++                    return false;
+                 }
+ 
+                 match eq_names(p.parse_name(question.name), p.parse_name(&pq.name)) {
+                     Ok(true) => {}
+                     Ok(false) => {
+                         net_trace!("question name mismatch");
+-                        return;
++                        return false;
+                     }
+                     Err(_) => {
+                         net_trace!("dns question name malformed");
+-                        return;
++                        return false;
                      }
                  }
  
@@ -109,7 +237,7 @@ diff -ruN -x *.orig a/src/socket/dns.rs b/src/socket/dns.rs
 +                    pq.timeout_at = None;
 +                    pq.retransmit_at = Instant::ZERO;
 +                    pq.delay = RETRANSMIT_DELAY;
-+                    return;
++                    return true;
 +                }
 +
                  let mut addresses = Vec::new();
@@ -126,7 +254,9 @@ diff -ruN -x *.orig a/src/socket/dns.rs b/src/socket/dns.rs
 +                // A recursive resolver adds the addresses of an alias's target to its answer, but
 +                // not every one puts them behind the alias: each name has a pass of its own.
 +                let mut wanted = pq.name.clone();
-+                for _ in 0..=MAX_ALIASES {
++                // What was cut off, or stands behind too many aliases, may have been the address.
++                let mut lost = p.flags().contains(Flags::TRUNCATED);
++                for pass in 0..=MAX_ALIASES {
 +                    let mut payload = answers;
 +                    let mut target = None;
  
@@ -144,9 +274,10 @@ diff -ruN -x *.orig a/src/socket/dns.rs b/src/socket/dns.rs
 +                    for _ in 0..p.answer_record_count() {
 +                        let (payload2, r) = match Record::parse(payload) {
 +                            Ok(x) => x,
++                            Err(_) if lost => break,
 +                            Err(_) => {
 +                                net_trace!("dns answer record malformed");
-+                                return;
++                                return true;
 +                            }
 +                        };
 +                        payload = payload2;
@@ -165,7 +296,7 @@ diff -ruN -x *.orig a/src/socket/dns.rs b/src/socket/dns.rs
                              }
 +                            Err(_) => {
 +                                net_trace!("dns answer record name malformed");
-+                                return;
++                                return true;
 +                            }
                          }
 -                        #[cfg(feature = "proto-ipv6")]
@@ -217,9 +348,11 @@ diff -ruN -x *.orig a/src/socket/dns.rs b/src/socket/dns.rs
 -                            if copy_name(&mut pq.name, p.parse_name(name)).is_err() {
 +                    match target {
 +                        Some(name) if addresses.is_empty() => {
++                            lost |= pass == MAX_ALIASES;
 +                            if copy_name(&mut wanted, p.parse_name(name)).is_err() {
                                  net_trace!("dns answer cname malformed");
-                                 return;
+-                                return;
++                                return true;
                              }
                          }
 -                        RecordData::Other(type_, data) => {
@@ -234,15 +367,25 @@ diff -ruN -x *.orig a/src/socket/dns.rs b/src/socket/dns.rs
 -                } else {
 +                q.set_state(if !addresses.is_empty() {
                      State::Completed(CompletedQuery { addresses })
-+                } else if p.flags().contains(Flags::TRUNCATED) {
-+                    // What was cut off may have been the address.
++                } else if lost {
 +                    State::Failure(GetQueryResultError::Failed)
 +                } else {
 +                    State::Failure(GetQueryResultError::NotFound)
                  });
  
                  // If we get here, packet matched the current query, stop processing.
-@@ -574,14 +613,19 @@
+-                return;
++                return true;
+             }
+         }
+ 
+         // If we get here, packet matched with no query.
+         net_trace!("no query matched");
++        false
+     }
+ 
+     pub(crate) fn dispatch<F, E>(&mut self, cx: &mut Context, emit: F) -> Result<(), E>
+@@ -574,14 +631,19 @@
                  // Check if we've run out of servers to try.
                  if pq.server_idx >= servers.len() {
                      net_trace!("already tried all servers.");
@@ -264,7 +407,7 @@ diff -ruN -x *.orig a/src/socket/dns.rs b/src/socket/dns.rs
                      continue;
                  }
  
-@@ -620,7 +664,7 @@
+@@ -620,7 +682,7 @@
                      Some(src_addr) => src_addr,
                      None => {
                          net_trace!("no source address for destination {}", dst_addr);
@@ -273,7 +416,7 @@ diff -ruN -x *.orig a/src/socket/dns.rs b/src/socket/dns.rs
                          continue;
                      }
                  };
-@@ -660,7 +704,7 @@
+@@ -660,7 +722,7 @@
              .filter_map(|q| match &q.state {
                  State::Pending(pq) => Some(PollAt::Time(pq.retransmit_at)),
                  State::Completed(_) => None,
@@ -282,7 +425,7 @@ diff -ruN -x *.orig a/src/socket/dns.rs b/src/socket/dns.rs
              })
              .min()
              .unwrap_or(PollAt::Ingress)
-@@ -686,7 +730,7 @@
+@@ -686,7 +748,7 @@
  
              // Got two labels, check if they're equal
              (Some(Ok(la)), Some(Ok(lb))) => {

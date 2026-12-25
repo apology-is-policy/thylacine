@@ -169,7 +169,7 @@ end
         refused("a key left out", "its keys are", lambda t: t[0].pop("stage"))
         refused("a step's key nobody knows", "a step is", lambda t: t[1]["steps"][0].update(limit="x"))
         refused("a status nobody knows", "a step is", lambda t: t[1]["steps"][0].update(status="maybe"))
-        for status in (0, 256, True, "7"):
+        for status in (0, 1, 256, True, "7"):
             refused(f"the status {status!r}", "a step is", lambda t: t[1]["steps"][0].update(status=status))
         refused("a directory to stage that is absent", "is absent", lambda t: t[0]["stage"].append(f"{d}/src/gone"))
         refused("a directory to stage outside every map", "outside every --map", lambda t: t[0]["stage"].append("/usr"))

@@ -60,10 +60,10 @@ pub struct Kernel {
     /// The machine at the other end of the cable, and whether it stands still.
     pub them: Option<Box9>,
     pub still: bool,
-    /// The kernel cannot send another read or write to the server for now.
-    pub full: bool,
-    /// What stands at /net/dns is another server's, and says this.
+    /// What stands at /net/dns is another server's, and says this. It answers a write once
+    /// it is not busy.
     pub other: Option<&'static [u8]>,
+    pub busy: bool,
     fds: Vec<Option<Fd>>,
     /// The numbers of opens that are under way.
     taken: Vec<usize>,
@@ -159,8 +159,8 @@ impl Proc {
             us,
             them,
             still: false,
-            full: false,
             other: None,
+            busy: false,
             fds: (0..3).map(|_| None).collect(),
             taken: Vec::new(),
             limit: 1024,
@@ -240,17 +240,6 @@ impl Proc {
             let mode = self.lock().0.us.mode(fid);
             [0o140000, 0o010000, 0o020000].contains(&(mode & 0o170000))
         })
-    }
-
-    /// Wait until a request can be sent.
-    fn room(&self, notes: bool) -> Result<(), i64> {
-        while self.lock().0.full {
-            if notes && self.note.swap(false, Ordering::SeqCst) {
-                return Err(EINTR);
-            }
-            std::thread::sleep(Wait::from_micros(100));
-        }
-        Ok(())
     }
 
     /// The answer of a request that may take a while. A note ends the wait by a flush,
@@ -420,7 +409,6 @@ impl Proc {
         }
         let n = b.len().min(READ_MAX) as u32;
         let slow = self.slow(&f);
-        self.room(slow)?;
         let tag = {
             let k = &mut self.lock().0;
             k.calls.push("read");
@@ -456,7 +444,17 @@ impl Proc {
             (o.fid, o.asks, off)
         };
         let slow = self.slow(&f);
-        self.room(slow)?;
+        if self.lock().0.other.is_some() {
+            // A note takes the request back: it was never done.
+            while self.lock().0.busy {
+                if slow && self.note.swap(false, Ordering::SeqCst) {
+                    return Err(EINTR);
+                }
+                std::thread::sleep(Wait::from_micros(100));
+            }
+            f.lock().unwrap().at += b.len() as u64;
+            return Ok(b.len() as i64);
+        }
         let mut done = 0;
         loop {
             let piece = &b[done..b.len().min(done + WRITE_MAX)];

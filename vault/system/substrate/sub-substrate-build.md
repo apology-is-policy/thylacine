@@ -1021,7 +1021,8 @@ would call autoconf, and its tests hold their data's paths as configure was
 given them. `build_curl` stands on it, OpenSSL and zlib. Its protocols are
 file, http and https, WebKit's three, and it refuses a configure that found
 others or left out a feature the browser asks for (`curl-config` is a script,
-so the build reads it). Two functions that musl has and Pouch answers ENOSYS
+so the build reads it). Both stamps hold the whole configure line. Two functions
+that musl has and Pouch answers ENOSYS
 are hidden from configure (`eventfd`, `accept4`); the archive is read
 afterwards for them, for `sendmsg`, `socketpair` and `pthread_cancel`, and for
 the pipe that wakes curl's poll loop instead. The build makes upstream's three

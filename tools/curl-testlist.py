@@ -18,7 +18,8 @@ test reads or is compared with is written under DIR/tests/run.
 A test the harness would leave out for a feature this build has not is left out
 here too, but MISSING must hold each such feature: an option that switches one
 off is refused, not a shorter list. Whatever a description holds that this does
-not know is refused as well.
+not know is refused as well. HOLLOW names the tests that upstream's own #if leaves
+without a check in this build; the harness would count them as passed.
 """
 import argparse
 import json
@@ -28,6 +29,16 @@ import sys
 
 PROGRAMS = {"unit": "tests/unit/units", "tool": "tests/tunit/tunits", "lib": "tests/libtest/libtests"}
 KEYWORDS = {"unittest": "unit", "libtest": "lib", "tunittest": "tool"}
+HOLLOW = {
+    1656: "a certificate's dates, for GnuTLS, Schannel, mbedTLS and rustls",
+    1657: "ASN.1, for the same",
+    1658: "HTTPS records",
+    1666: "object identifiers, for GnuTLS, Schannel, mbedTLS and rustls",
+    1667: "ASN.1 values, for the same",
+    1676: "a certificate's name, for the same",
+    3205: "cipher names, for mbedTLS and rustls",
+    3302: "GSS-API",
+}
 # The features and protocols this build is without, and why.
 MISSING = {
     "Debug": "a build that lets the environment change what the library does",
@@ -238,6 +249,8 @@ def main():
                 die(f"{f} asks for {feat}, which this build has switched off")
         if d.n in disabled:
             lacks = ["DISABLED"]
+        elif d.n in HOLLOW:
+            lacks = [f"checks nothing in this build ({HOLLOW[d.n]})"]
         if lacks:
             left[f"{d.n}-{tool[0]}"] = lacks
         else:
