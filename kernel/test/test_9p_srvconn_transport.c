@@ -2208,9 +2208,9 @@ void test_spoor_transport_backpressured_send_wakes_on_room_observe_pump(void) {
 
 // A death while the self-pump sleeps, with no drain and no reply. The pump's
 // hooks are a reply hook on the rx ring's wait list and a room hook on the tx
-// ring's room list; p9_client_mark_devgone hangs the tx up, and the hangup's
-// walk of the room list is the only wake that reaches the pump. It must return,
-// its write failed, c2s as it was.
+// ring's room list, and it is on the client's list of waiting senders;
+// p9_client_mark_devgone hangs the tx up, whose walk of the room list wakes it,
+// and walks the senders. It must return, its write failed, c2s as it was.
 void test_spoor_transport_backpressured_self_pump_ends_at_a_death(void) {
     struct bp_rig r;
     bp_setup(&r, true);

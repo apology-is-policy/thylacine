@@ -159,7 +159,7 @@ Tclunk is sent.
   publisher goes through it (SYS_ATTACH_9P, `srvconn_attach_dev9p_root`).
 - Each closer entry records its Tclunk's class (`p9_closer_entry.exempt`, FT-3a1,
   2026-12-15): `p9_attached_defer_close` the caller's (`p9_client_caller_exempt`, the close
-  that queued it), `attached_orphan_sink` the binding walk's; `closer_send` sends it with
+  that queued it), `attached_orphan_sink` the binding walk's; `closer_serve` sends it with
   `p9_client_clunk_async_for`, so the Tclunk's reservation carries the right class at the
   reserve boundary (ARCH 21.12 part 6).
 - The closer: `p9_attached_defer_clunk(a, fid)` queues a bound fid whose

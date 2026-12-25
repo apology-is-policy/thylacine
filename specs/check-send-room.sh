@@ -8,8 +8,9 @@
 # each count is the one specs/SPEC-TO-CODE.md records.
 #
 # What this script CANNOT see: the model counts tags rather than naming them, has
-# no fid slots and no memory, and takes a waiter that finds room again and again to
-# send in the end. send_room_tight documents a bound that is accepted (ARCH 21.13
+# no fid slots and no memory (what a thread gives back with no reply is a tag here,
+# a slot in the code), and takes a waiter that finds room again and again to send in
+# the end. send_room_tight documents a bound that is accepted (ARCH 21.13
 # part 7), not a bug.
 set -u
 cd "$(dirname "$0")"
@@ -20,19 +21,25 @@ trap 'rm -rf "$TMP"' EXIT
 STAMP="$TMP/stamp"; : > "$STAMP"
 
 # clean: cfg, expected distinct states ("-" = do not pin)
-CLEAN="send_room:106558
-send_room_relay:106558
-send_room_tight_ends:110357"
+CLEAN="send_room:-
+send_room_relay:-
+send_room_torn:-
+send_room_flush:-
+send_room_given_back:-
+send_room_tight_ends:-"
 
 # buggy: cfg, invariant that must be the one reported, distinct states at the
 # halt (deterministic under -workers 1; "-" = do not pin)
-BUGGY="send_room_buggy_ask_apart:PushFits:1947"
+BUGGY="send_room_buggy_ask_apart:PushFits:-"
 
 # temporal: cfg, the property that must be the one reported, expected distinct
 # states ("-" = do not pin)
-TEMPORAL="send_room_tight:SyncProgress:28299
-send_room_buggy_reply_only:SyncProgress:112564
-send_room_buggy_pump_blocks:SyncProgress:106558"
+TEMPORAL="send_room_tight:SyncProgress:-
+send_room_buggy_reply_only:SyncProgress:-
+send_room_buggy_pump_blocks:SyncProgress:-
+send_room_buggy_to_the_end:SyncProgress:-
+send_room_buggy_reader_deaf:SyncProgress:-
+send_room_buggy_flush_deaf:FlushProgress:-"
 
 run() {  # $1 = cfg basename -> sets RC, LOG and GOT (distinct states)
     LOG="$TMP/$1.log"

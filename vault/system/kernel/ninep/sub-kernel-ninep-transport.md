@@ -82,13 +82,16 @@ struct p9_transport_ops {
   announced by no reply. Its yes binds: the push comes in the same hold of `c->lock`, and a
   refusal then ends the session as a stranger's bytes in the stream. So a backend that fails
   the next send at once says yes, and so does one that takes every frame (the loopback, the
-  Loom protocol client's unused table, a spoor transport whose tx is no pipe). A no with no
-  hook filed (the mq double's) makes the sender read a reply instead of waiting for room.
+  Loom protocol client's unused table, a spoor transport whose tx is no pipe). The mq double
+  files the hook too, on a list of its own that `p9_mq_loopback_make_room` walks: a server that
+  reads and answers nothing.
   `p9_transport_init` refuses an ops table without it. `p9_transport_send_ready` forwards it
   (a CLOSED transport is ready).
 - `recv_now` (LOOM.md 8.6, the 2026-10-06 S-3 amendment): read what is
   waiting, never sleeping -- `1..cap`, `0` EOF, `-1` error, or
-  `P9_TRANSPORT_EAGAIN` when nothing is. The pump reads with it alone, so no
+  `P9_TRANSPORT_EAGAIN` when nothing is. A sender that waits as the reader reads with it alone
+  (audit round 25; it must agree with `recv_ready`, or that sender spins or sleeps), and so does
+  the pump, so no
   server that stops inside a frame, and no other holder of a pipe's read end
   that takes the bytes a readiness sample saw, can hold a waiter in a recv.
   srvconn: `srvconn_client_recv_now` (s2c without its parks; EAGAIN also while
@@ -175,7 +178,7 @@ c2s/s2c rings):
   sampled under `c2s.lock` with the hook filed on `cn->room_list`, which
   devsrv's three server reads of c2s (`srvconn_server_recv`,
   `srvconn_server_recv_blocking`, `srvconn_io_nonblock`) and the teardown
-  walk. Witnesses: `9p_srvconn_transport.backpressured_send_wakes_on_room` (the park, drained by a 9P-mode read), `..._blocking_drain` and `..._nonblock_drain` (the park, drained by a byte-mode blocking read and by an `O_NONBLOCK` read), `..._self_pump` (no reader elected: a reply read with c2s still full, then the drain), `..._observe_park` and `..._observe_pump`.
+  walk. Witnesses: `9p_srvconn_transport.backpressured_send_wakes_on_room` (the park, drained by a 9P-mode read), `..._blocking_drain` and `..._nonblock_drain` (the park, drained by a byte-mode blocking read and by an `O_NONBLOCK` read), `..._self_pump` (no reader elected: a reply read with c2s still full, then the drain), `..._observe_park` and `..._observe_pump`, and `9p_srvconn_transport.room_wakes_a_reader_inside_a_frame`.
 - `deadline` → `srvconn_client_deadline(cn)`: the conn's client deadline, the
   one its recv reads (the attach arms the handshake's and clears it once the
   session is OPEN). A bad adapter answers 1, a past instant, which ends the wait
@@ -214,13 +217,15 @@ would (the tests' mocks only). Its `send_ready` asks the tx pipe whether the
 whole frame fits (`pipe_frame_fits`, the `CNBFRAME` write's own test under the
 ring lock, the hook filed on the ring's room list with the sample; votes M65,
 M66); a tx that is not a pipe
-(a kernel-internal caller's non-blocking mock) cannot say: no hook, and the
-sender waits for a reply. Its `hangup` calls
+(a kernel-internal caller's non-blocking mock) takes every frame, so the answer is yes.
+Its `hangup` calls
 `pipe_hangup_write` on the tx, so the server's reader drains what was sent
 and then reads EOF while the endpoint stays with the transport until close
-([[sub-kernel-pipe]]). The hang-up's walk of the tx room list is the only wake a
-self-pumping sender gets at a death from another thread (its reply hook is on
-the rx ring): witness `spoor_transport.backpressured_self_pump_ends_at_a_death`. Only a pipe can be hung up without closing it; any
+([[sub-kernel-pipe]]). The hang-up's walk of the tx room list wakes a
+self-pumping sender at a death from another thread (its reply hook is on
+the rx ring), as the client's own walk of the waiting senders does: witness
+`spoor_transport.backpressured_self_pump_ends_at_a_death`; of the hang-up's walk alone,
+`poll.pipe_room_walk_under_a_client_lock_is_owed`. Only a pipe can be hung up without closing it; any
 other tx (the tests' mock) is left alone, and its server learns of the death
 at the close. Witness: `pipe.client_death_hangs_up_the_tx_pipe`. Its `gone` is the tx
 pipe's POLLERR, no reader left; any other tx cannot say and reads as gone.

@@ -134,8 +134,8 @@ proceeds. FULL, every slot bound and none reserved, returns `-P9_E_NFILE` (23, `
 at once, because only a close can free a slot. OWED, some reservation's frame on the
 wire, reads the reply itself or parks behind the elected reader
 (`client_pump_or_park_locked`), as the tag wait does. STAGED, no reply owed and a fid queued
-to the closer, parks without reading (`client_park_for_progress_locked`): a reader blocked in
-the transport would not see the closer's push. The checks run in the order
+to the closer, parks without reading (`client_park_for_progress_locked`), and the closer's push
+wakes it. A slot that another thread gives back with no reply wakes the waiter in either state. The checks run in the order
 dead, the caller's death, the room, then a pending stop (a debugger's or ^Z), which parks
 the waiter holding nothing. Until this a walk that found bound plus reserved at the cap failed `EIO`
 at its build, and a close's Tclunk kept its slot until some other request read the
@@ -377,7 +377,8 @@ c2s ring is back-pressure, never death, and an op meets it before it has built a
 room for a frame of the op's size, and returns only when one hold of `c->lock` has seen both.
 The caller builds and pushes in that hold (`client_push_locked`), so no built frame is off the
 wire while the lock is free, nothing copies one, and a waiter holds no tag, no slot and no
-memory. The size asked is `client_frame_most(c, vary)`: `P9_FRAME_FIXED` (128, the fixed part
+memory. (Two come with something that no other answer needs: mkdir's walk with the slot held
+for it, a flush(5) waiter with its op's tag.) The size asked is `client_frame_most(c, vary)`: `P9_FRAME_FIXED` (128, the fixed part
 of any op, pinned by a `_Static_assert`) plus the bytes of the op's names or data, and never
 more than `client_frame_cap(c)`, the session's message size or the buffer's if that is less.
 Every build gets the same cap, so a request whose names would make a longer frame is refused
@@ -398,10 +399,16 @@ with tests dies on a frame longer than its op asked for (`room_asked`), and
 `9p_client.every_op_asks_for_its_room` drives every op past it.
 
 The wait itself, `client_pump_or_park_locked`: (1) if no reader is active, the waiter takes
-the role and waits for **a reply's bytes or room for its frame**, whichever comes first
-(`client_room_or_reply_locked`, vote M65): a reply is pumped (one s2c frame, which can only
-be another op's), and room is taken unread
-(the role released, progress signalled, the role handed off); (2) else it
+the role and waits for **a reply's bytes, room for its frame, or progress that another thread
+made** (a slot or a fid given back), whichever comes first (`client_reply_or_need_locked`; vote
+M65, and audit round 25 for the third). Its three hooks, on the transport's readiness list, its
+room list and the senders' list, share one rendez, and it counts in `send_waiters` as a parked
+sender does, so `/ctl/9p-sessions` shows it. Of a reply it takes only the bytes that are there
+(`do_reader_recv_frame`, `now` = true): with a frame still short it waits on, and what it has
+read stays in the client's buffer for whoever reads next. So no sender ever sleeps in the
+transport's recv, where neither room nor progress would reach it; `client_wait`'s elected
+reader alone does. A whole frame is applied (it can only be another op's), room or progress ends
+the turn unread; then the role is released, progress signalled and the role handed off; (2) else it
 **parks** on `c->send_waiters_list` — a multi-waiter `poll_waiter_list`, each
 sender on its own stack rendez ([[haz-single-waiter-rendez]]) — with a second
 hook on the transport's room list (`p9_transport_send_ready`), until
@@ -413,9 +420,9 @@ for a reply alone left such a sender asleep over an empty ring (ARCH 21.10,
 M65). Only a drain or a close walks a room list (vote M66: the writers' list
 apart from the readers', Plan 9's `q->wr`), so a woken park retries into room
 unless another sender took it first, and a woken pump samples both hooks
-again instead of trusting a flag: each wake is room or a reply that appeared,
-never a spin. A waiter that lacks a tag or a fid slot alone passes no room, since only a
-reply frees what it needs.
+again instead of trusting a flag: each wake is room, a reply or progress that appeared,
+never a spin. A waiter that lacks a tag or a fid slot alone passes no room: a reply frees what
+it needs, or another thread gives it back.
 There is no queue: small frames that never stop can keep a large one out (part 7 of ARCH
 21.13 says why that is accepted, and `send_room_tight.cfg` shows it). Until the session is OPEN the pump's wait also ends at
 the transport's deadline (vote M70, `p9_transport_deadline`): a handshake whose
@@ -432,8 +439,11 @@ deadline (`9p_srvconn_transport.handshake_early_rattach_is_no_attach`).
 Witnesses: `9p_srvconn_transport.backpressured_send_wakes_on_room` (the park, drained by a 9P-mode read), `..._blocking_drain` and `..._nonblock_drain` (the park, drained by a byte-mode blocking read and by an `O_NONBLOCK` read), `..._self_pump` (no reader elected: a reply read with c2s still full, then the drain), `..._observe_park` and `..._observe_pump` over a SrvConn, and
 `spoor_transport.backpressured_send_wakes_on_room` and its `_self_pump`, `_observe_park` and `_observe_pump` twins, `spoor_transport.backpressured_send_fails_once_the_server_stops_reading` and
 `spoor_transport.backpressured_self_pump_ends_at_a_death` (a death with no
-drain and no reply: the tx hang-up's room walk is the only wake that reaches
-the pump) over two pipes (ARCH 21.10 M66). Of the wait itself: `9p_client.waiting_sender_holds_nothing` (tags, slots and
+drain and no reply: the tx hang-up's room walk and the senders' list reach the pump) over
+two pipes (ARCH 21.10 M66). Of the reader's part: `9p_srvconn_transport.room_wakes_a_reader_inside_a_frame`
+and its spoor twin (the server stops inside a reply, then drains c2s),
+`9p_client.slot_given_back_wakes_a_reading_walk` (a held slot given back while a walk reads for
+want of one). Of the wait itself: `9p_client.waiting_sender_holds_nothing` (tags, slots and
 the free memory stand as before while a large write waits),
 `9p_client.room_wait_comes_before_the_build` and `9p_client.stopped_waiting_sender_is_passed`
 (a sender stopped for good keeps nobody else out).
@@ -490,7 +500,7 @@ close to report it. The wait ends because the reader frees a tag when it
 reads the reply (part 4 above). Where memory alone keeps the table from growing
 (`p9_session_wants_memory`) the wait has a deadline of 100 ms and asks again: `again` in
 `client_pump_or_park_locked`, which a parked waiter passes to its sleep and the reader to
-`client_room_or_reply_locked`, so that it does not sit in a recv no reply will end. A lapse
+`client_reply_or_need_locked`, so that it does not sleep where no reply will come. A lapse
 leaves the reader's role unread and signals progress. The slot wait asks the same way
 where the table is below the walker's limit. Whose memory: a Proc of the TCB is not
 refused it for a sync op; a clunk is, and so is a thread of kproc's (a closer writes and
@@ -538,7 +548,7 @@ reported EINTR. `client_flush_wait` now marks the rpc `noted`: the note stays
 pending until the EL0-return tail, so every later wait for the op is killable
 only (`sleep`, and `reader_recv_frame` with `caught_ok=false`), or it would
 only interrupt again (the claim is the thread's to re-take). The rpc KEEPS
-registration. Then it asks for room for a Tflush (11 bytes) and for a flush tag (the
+registration. Then it asks for room for a Tflush (9 bytes, `P9_TFLUSH_LEN`) and for a flush tag (the
 headroom of ARCH 21.11 part 2 always has one but in a reserved table that is full). With
 either missing it makes one unit of
 progress at a time and looks at its own reply after each, because this op is
@@ -626,7 +636,8 @@ fid unqueued, every departure. Each runs under `c->lock`; `CLIENT_UNLOCK_RET` ev
 value AFTER the unlock, so a `*_locked` call written as its argument would run unlocked
 (flush(5) round 2 F1, a P1). The regressions are
 `.note_flush_pump_wakes_parked_flush`, a flush that waits on a full pool,
-and `.note_flush_reply_beats_unsent_flush`, one that waits on a full send ring:
+and `.note_flush_reply_beats_unsent_flush`, one that waits on a full send ring (its other end is
+`.flush_goes_once_there_is_room`: the server reads and answers nothing, and the Tflush goes):
 each is woken only by the departure of the pump that demuxed its op's own reply.
 
 **The recv unwinds at any byte** (ARCH 8.8.1.1, since 2026-10-06).
@@ -814,7 +825,8 @@ the principals at its two ends, the system principal and a hostowner
 - `struct p9_client` (~50 KiB): embedded session (the fid table and the tag
   table's inline chunk; each tag's entry holds the registered rpc), transport
   vtable, the inline 32 KiB `out_buf`, `c->lock`, `reader_active`,
-  `send_progress` + `send_waiters` + `send_waiters_list`, `role_waiters` +
+  `send_progress` + `send_waiters` + `send_waiters_list` (every waiting sender, the one that
+  has the reader's role too), `role_waiters` +
   `role_waiters_list` (hooks waiting for the reader role itself, not a
   reply: the fan-in waiters' role hooks), `dead`. Magic `P9_CLIENT_MAGIC` (`_Static_assert`-pinned).
 - `struct p9_wb_losses wb_loss` (votes M27, M30a, M31): dev9p's lost

@@ -2155,28 +2155,42 @@ has read when it likes, one reader at a time. Tags are counted (`9p_client.tla` 
 their identity, `tag_pool.tla` the shares and the memory), fid slots are
 `fid_table.tla`'s.
 
+Extended the same day by audit round 25, whose findings F1, F2 and F6 it could not show:
+a reply may come in two parts (`Parts`), a note may interrupt a call, which then waits for
+room for its Tflush holding its request's tag (`Noted`, `HeldBack`), and another thread may
+give a tag back with no reply (`Kept`; in the code it is a fid slot).
+
 | Spec action | Implementation site (`kernel/9p_client.c`) |
 |---|---|
 | `Send(t)` | `client_await_frame_locked` returns 0, then the build and `client_push_locked` in the same hold of `c->lock` |
 | `Wait(t)` | the same loop with a tag or room missing: `client_pump_or_park_locked` with `room` = the frame's size when room is missing |
-| `Read(t)` / `RoomFirst(t)` | `client_room_or_reply_locked`: `ROOM_READ` / `ROOM_RETRY` |
+| `Read(t)` / `RoomFirst(t)` | `client_reply_or_need_locked`: `NEED_READ`, then `do_reader_recv_frame` with `now` until a frame is whole / `NEED_ASK` with room (`BUGGY_TO_THE_END`: a recv that blocks for the rest of a frame) |
 | `Wake(t)`, `WakeAll`, `WakeRoom` | `send_progress` and `send_waiters_list`; the hook that `send_ready` files on the transport's room list |
+| `Give`, `WakeGiven` | `p9_session_drop_held` or `p9_session_fid_unqueue`, then `client_send_progress_signal`: a parked waiter's hook and the reading one's (`BUGGY_READER_DEAF`: the parked alone) |
+| `Note(t)`, `Send(t)` from `fwant` | a caught note ends `client_wait`; `client_flush_wait`: `p9_transport_send_ready` for `P9_TFLUSH_LEN`, the build and the push in one hold, else `client_pump_or_park_locked` (`BUGGY_FLUSH_DEAF`: `room` 0) |
 | `SendAsync(a)` | `p9_client_submit_async`, which takes a refused frame back in the hold that built it |
-| `Leave(t)` | a death, or a stop that never ends: `client_self_dying`, `client_debug_stop_park` |
+| `Leave(t)` | a death, or a stop that never ends: `client_self_dying`, `client_debug_stop_park`; from the flush wait the request's tag stays taken until its answer |
 
 Bounds: three threads (two of them send large frames), one async request, two sends
-each, a ring of 4 units, 3 tags. With one send each every verdict is the same.
+each, a ring of 4 units, 3 tags; `torn` has 4 tags, `flush` a ring of 3, `given_back` 2 tags
+of which another thread holds one, the `tight` two a ring of 2.
 Checker: `specs/check-send-room.sh`.
 
 | Cfg | Verdict | States |
 |---|---|---|
-| `send_room.cfg` | clean: TypeOK, Cleared, RingHolds, PushFits, TagsHold; SyncProgress | 106,558 distinct |
-| `send_room_relay.cfg` | clean, with a server that answers a large request only when it has read a small one | 106,558 distinct |
-| `send_room_tight_ends.cfg` | clean: a ring that one large frame fills, and competitors that stop | 110,357 distinct |
-| `send_room_tight.cfg` | SyncProgress violated, as accepted (ARCH 21.13 part 7): small senders that never stop keep the large frame out | 28,299 distinct |
-| `send_room_buggy_ask_apart.cfg` | PushFits violated (tag and room asked in two holds) | 1,947 distinct |
-| `send_room_buggy_reply_only.cfg` | SyncProgress violated (a parked waiter that only a reply wakes) | 112,564 distinct |
-| `send_room_buggy_pump_blocks.cfg` | SyncProgress violated (a reader that lacks room blocks in the transport) | 106,558 distinct |
+| `send_room.cfg` | clean: TypeOK, Cleared, RingHolds, PushFits, TagsHold; SyncProgress; every reply may come in two parts | @send_room@ distinct |
+| `send_room_relay.cfg` | clean, with a server that answers a large request only when it has read a small one | @send_room_relay@ distinct |
+| `send_room_torn.cfg` | clean, with a server that stops inside the reply to a large request until it has read a small one | @send_room_torn@ distinct |
+| `send_room_flush.cfg` | clean, FlushProgress too: a call whose reply the server holds is interrupted | @send_room_flush@ distinct |
+| `send_room_given_back.cfg` | clean: a tag that another thread gives back with no reply | @send_room_given_back@ distinct |
+| `send_room_tight_ends.cfg` | clean: a ring that one large frame fills, and competitors that stop | @send_room_tight_ends@ distinct |
+| `send_room_tight.cfg` | SyncProgress violated, as accepted (ARCH 21.13 part 7): small senders that never stop keep the large frame out | @send_room_tight@ distinct |
+| `send_room_buggy_ask_apart.cfg` | PushFits violated (tag and room asked in two holds) | @send_room_buggy_ask_apart@ distinct |
+| `send_room_buggy_reply_only.cfg` | SyncProgress violated (a parked waiter that only a reply wakes) | @send_room_buggy_reply_only@ distinct |
+| `send_room_buggy_pump_blocks.cfg` | SyncProgress violated (a reader that lacks room blocks in the transport) | @send_room_buggy_pump_blocks@ distinct |
+| `send_room_buggy_to_the_end.cfg` | SyncProgress violated (a reader that lacks room blocks for the rest of a reply) | @send_room_buggy_to_the_end@ distinct |
+| `send_room_buggy_reader_deaf.cfg` | SyncProgress violated (what another thread gives back wakes the parked alone) | @send_room_buggy_reader_deaf@ distinct |
+| `send_room_buggy_flush_deaf.cfg` | FlushProgress violated (the wait for a Tflush's room wakes on replies alone) | @send_room_buggy_flush_deaf@ distinct |
 
 ## net_poll.tla — net-6b (the dev9p.poll readiness bridge); rewritten for #98 (the SAMPLE/ARM split, 2026-09-28; spec-first re-enabled, model-first)
 

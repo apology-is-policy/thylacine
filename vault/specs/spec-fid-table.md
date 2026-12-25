@@ -34,7 +34,9 @@ closer killed between build and push hands its fid to the closer kthread,
 which no stop parks. Replies are read only while a reader is active: a sync
 walk on the wire, a sync op on a bound fid, or a walk waiting for a slot, which
 elects itself and blocks in the transport until a frame arrives -- the voted
-rule, refined at the round-1 audit to "only while a reply is owed on the wire".
+rule, refined at the round-1 audit to "only while a reply is owed on the wire". (The code's
+waiter also wakes on what another thread gives back, [[spec-send-room]]'s `Give`; so it is at
+least as live.)
 Written 2026-11-25 for [[dec-2026-11-25-fid-table]] (ARCH 21.12) before the
 code, because the defect it fixes was a liveness failure: after one process
 filled the table and exited, no walk ever got a slot again.
@@ -83,7 +85,7 @@ Eleven throwaway reachability probes show no claim passes vacuously.
 |---|---|
 | `Take(s)` | `p9_session_send_walk` / `p9_session_send_walkgetattr` taking the lowest FREE slot below the walker's limit (`walk_slot`) as the fid's number and reserving it (`slot_reserve`, `slot_unsent`, `slot_exempt`), behind the slot wait in `p9_client_walk` / `p9_client_walkgetattr`; a Loom walk's build in `loom_private_wire_build` |
 | `WPush(s)` / `CPush(s)` | the whole-frame push in `client_push_locked` or `p9_client_submit_async`, in the hold that built the frame, then `client_frame_pushed_locked` -> `p9_session_mark_sent` (which turns the slot owed) + a progress signal |
-| `WTakeBack(s)` / `CTakeBack(s)` / `KClose(s)` | a dying caller: `client_await_frame_locked` / `client_await_slot_locked` refuse it before the build, so nothing is staged and a close's fid goes to the closer still bound; an async submit's `retract_unsent` + a progress signal; the closer kthread's Tclunk for the handed fid |
+| `WTakeBack(s)` / `CTakeBack(s)` / `KClose(s)` | a dying caller: `client_await_frame_locked` / `client_await_slot_locked` refuse it before the build, so nothing is staged and a close's fid goes to the closer still bound; an async submit's `retract_unsent`, in the hold that built it, so nobody saw the slot taken; the closer kthread's Tclunk for the handed fid |
 | `Refuse(s)` | `client_await_slot_locked`'s `P9_SLOT_FULL` -> `-P9_E_NFILE`: `slot_room` at the walker's limit with nothing it may wait for -- at the cap no reservation, at the reserve boundary (`P9_FID_RESERVE`, a Proc not `proc_resource_exempt`) no reservation of such a Proc (`n_reserved_nonexempt`); `BUGGY_WAIT_ON_TCB` is the cap's count used at the boundary; `BUGGY_REFUSE_AT_ONCE` is the pre-FT-2 `if (!slot_available(s)) return -1;` mapped to `-P9_E_IO`. The parked and queued terms land with part 7's code |
 | `Grow(s)` / `NoMem(s)` | `p9_session_fid_room`: `P9_SLOT_GROW` -> `fid_grow` (a chunk of `P9_FID_CHUNK` under `c->lock`, kept until destroy); a chunk not had is `slot_wait` over every reservation (`P9_SLOT_OWED` / `P9_SLOT_STAGED`) and `P9_SLOT_NOMEM` -> `-P9_E_NOMEM` with none; `fid_alloc_limit` caps it (`p9_session_reserve_fids` for a private session; tests). The parked and queued terms land with part 7's code |
 | `Park(s)` / `Reclaim(s)` / `KReadN` / `KReadX` | PENDING, FT-3a's code (part 7): the dir-fid and image-cache hand-overs; the pass that drops this session's parked dir fids, then its idle image entries; their ownerless Rclunks; the session's pass count each waiter samples |

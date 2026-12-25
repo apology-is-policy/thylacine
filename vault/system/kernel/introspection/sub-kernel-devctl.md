@@ -234,7 +234,8 @@ and the predicate's legs are checked on their own.
 counters are shown only to the principals at its two ends, to the system
 principal and to a hostowner. The counters are the ring byte counts, the
 server's frame count, the demux counters, the reader flag, the send waiters
-and the in-flight tags. Each moves once per message, and a pty-served terminal
+(those that read while they wait too: such a session has a reader and nothing in
+flight, and is not idle) and the in-flight tags. Each moves once per message, and a pty-served terminal
 carries a message per key. Everyone else reads `-`. The row itself stays
 readable to every reader but one running as none: peer pid, label, msize, a
 connection's two admission figures, mode and state.
