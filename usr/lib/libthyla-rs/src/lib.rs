@@ -215,6 +215,7 @@ pub const T_SYS_HYPHA: u64            = 142;
 pub const T_SYS_WATERHOLE: u64        = 143;
 pub const T_SYS_OFFER: u64            = 144;
 pub const T_SYS_CLAIM: u64            = 145;
+pub const T_SYS_VECTOR_IO: u64        = 146;
 pub const T_SYS_BURROW_MAP_FILE: u64  = 126;
 /// SYS_BURROW_MAP_FILE: the file's own memory, which only a waterhole has.
 pub const T_BURROW_MAP_SHARED: u64    = 2;
@@ -3712,6 +3713,44 @@ pub unsafe fn t_pwrite(spoor_fd: i64, buf: *const u8, len: usize, off: i64) -> i
         in("x2") len as u64,
         in("x3") off,
         in("x8") T_SYS_PWRITE,
+        options(nostack)
+    );
+    x0
+}
+
+/// An entry of `t_vector_io`: a buffer, or a part of one.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TVec {
+    pub base: *mut u8,
+    pub len: usize,
+}
+const _: () = assert!(core::mem::size_of::<TVec>() == 16);
+/// The most entries that `t_vector_io` takes.
+pub const T_VECTOR_MAX: usize = 1040;
+/// `t_vector_io`: a write, else a read.
+pub const T_VECTOR_WRITE: u64 = 1;
+/// `t_vector_io`: at the position given, else at the file's own.
+pub const T_VECTOR_AT: u64 = 2;
+
+// t_vector_io — one read or one write over several buffers: what t_read, t_write, t_pread
+// or t_pwrite does with one buffer as long as all of `vec` together. `off` is 0 without
+// T_VECTOR_AT. Returns bytes moved (>=0), or -errno.
+//
+// # Safety
+// Every entry names memory of the caller's that may be read, and without T_VECTOR_WRITE
+// written, for its length.
+#[inline(always)]
+pub unsafe fn t_vector_io(spoor_fd: i64, vec: &[TVec], off: i64, flags: u64) -> i64 {
+    let mut x0: i64 = spoor_fd;
+    asm!(
+        svc!(),
+        inlateout("x0") x0,
+        in("x1") vec.as_ptr() as u64,
+        in("x2") vec.len() as u64,
+        in("x3") off,
+        in("x4") flags,
+        in("x8") T_SYS_VECTOR_IO,
         options(nostack)
     );
     x0

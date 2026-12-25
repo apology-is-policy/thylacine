@@ -37,6 +37,9 @@ extern int k_cancelled(void);
 extern int _setjmp(void *) __attribute__((__returns_twice__));
 extern void _longjmp(void *, int) __attribute__((__noreturn__));
 
+#include "_pouch_fd.h"
+#include "pouch-vector.h"
+
 long host_call(long n, long a, long b, long c, long d, long e)
 {
 	switch (n) {
@@ -48,6 +51,8 @@ long host_call(long n, long a, long b, long c, long d, long e)
 	case SYS_write:  return k_write((int)a, (void *)b, (size_t)c, 0, 0);
 	case SYS_pread:  return k_read((int)a, (void *)b, (size_t)c, d, 1);
 	case SYS_pwrite: return k_write((int)a, (void *)b, (size_t)c, d, 1);
+	case SYS_thyla_vector_io:
+		return kvec((int)a, (void *)b, (unsigned long)c, d, e, k_read, k_write);
 	case SYS_fstat:  return k_stat((int)a, 0, 0, (void *)b);
 	case SYS_thyla_stat: return k_stat(-1, (void *)a, (size_t)b, (void *)c);
 	case SYS_poll:   return k_poll((void *)a, (size_t)b, (int)c);

@@ -15,8 +15,10 @@
 #include <sys/uio.h>
 #include <unistd.h>
 #include "syscall.h"
+#include "_pouch_fd.h"
 #include "_pouch_net.h"
 #include "_pouch_pair.h"
+#include "pouch-vector.h"
 
 enum { NONE, END, PIPE, CONN };
 #define FDS 16
@@ -102,10 +104,13 @@ static long k_read(int fd, void *p, size_t n) {
  }
  return (long)take(s, p, n);
 }
+static long v_read(int fd, void *p, size_t n, long off, int at) { (void)off; (void)at; return k_read(fd, p, n); }
+static long v_write(int fd, const void *p, size_t n, long off, int at) { (void)off; (void)at; return k_write(fd, p, n); }
 long mock_syscall(long nr, ...) {
- va_list ap; va_start(ap, nr); long a = va_arg(ap, long), b = va_arg(ap, long), c = va_arg(ap, long); va_end(ap);
+ va_list ap; va_start(ap, nr); long a = va_arg(ap, long), b = va_arg(ap, long), c = va_arg(ap, long), d = va_arg(ap, long), e = va_arg(ap, long); va_end(ap);
  long r;
  switch (nr) {
+ case SYS_thyla_vector_io: return e & KVEC_AT ? -1 : kvec((int)a, (void *)b, (unsigned long)c, d, e, v_read, v_write);
  case SYS_write: return k_write((int)a, (const void *)b, (size_t)c);
  case SYS_read:  return k_read((int)a, (void *)b, (size_t)c);
  case SYS_close: return k_close((int)a);
@@ -122,6 +127,7 @@ long mock_syscall(long nr, ...) {
  }
  stuck++; return -ENOSYS;
 }
+long __pouch_at(int fd, long r) { (void)fd; return r; }
 long mock_ret(long r) { if (r < 0) { errno = (int)-r; return -1; } return r; }
 void mock_hypha(long *x0, long *x1) {
  long flags = *x0; cap = (size_t)*x1;
@@ -218,6 +224,10 @@ int main(void) {
  CASE("stream-long-write", t_write(p[0], big, sizeof big) == (ssize_t)sizeof big);
  while (in[1].n) sunk += take(1, sink + sunk, sizeof sink - sunk);
  CASE("stream-long-write-bytes", sunk == sizeof big && !memcmp(sink, big, sizeof big) && !stuck);
+ pair(SOCK_STREAM); drains = 1; struct iovec parts[3] = { { big, 5000 }, { 0, 0 }, { big + 5000, sizeof big - 5000 } };
+ CASE("stream-long-vector", t_writev(p[0], parts, 3) == (ssize_t)sizeof big);
+ while (in[1].n) sunk += take(1, sink + sunk, sizeof sink - sunk);
+ CASE("stream-long-vector-bytes", sunk == sizeof big && !memcmp(sink, big, sizeof big) && !stuck);
  pair(SOCK_STREAM); fds[p[0]].nowait = 1;
  CASE("stream-long-write-short-when-full", t_write(p[0], big, sizeof big) == 16384 && is(t_write(p[0], big, sizeof big), EAGAIN));
  pair(SOCK_STREAM); k_close(p[1]);
@@ -235,6 +245,10 @@ int main(void) {
  CASE("packet-exact", t_recvmsg(p[0], &m, 0) == 6 && !memcmp(got, "second", 6) && m.msg_flags == 0);
  put(0, "whole", 5); v.iov_len = 1; int cut;
  CASE("packet-real-length", __pouch_pair_recv(p[0], &v, 1, MSG_TRUNC, &cut) == 5 && cut && !in[0].n);
+ put(0, big, 32768);
+ CASE("packet-longest-cut", __pouch_pair_recv(p[0], &v, 1, MSG_TRUNC, &cut) == 32768 && cut && got[0] == big[0] && !in[0].n);
+ put(0, "whole", 5);
+ CASE("packet-no-room", __pouch_pair_recv(p[0], 0, 0, 0, &cut) == 0 && cut && !in[0].n);
  put(0, "abcdefg", 7); struct iovec two[2] = { { got, 3 }, { got + 100, 2 } };
  CASE("packet-cut-scattered", __pouch_pair_recv(p[0], two, 2, 0, &cut) == 5 && cut && !memcmp(got, "abc", 3) && !memcmp(got + 100, "de", 2) && !in[0].n);
  put(0, big, 32768); v.iov_base = got; v.iov_len = sizeof got;

@@ -58,7 +58,7 @@ MUTANTS={
 }
 p=argparse.ArgumentParser(description=__doc__);p.add_argument('musl',type=Path);p.add_argument('output',type=Path);p.add_argument('--cc',default='/opt/homebrew/opt/llvm/bin/clang');p.add_argument('--mutant',choices=sorted(MUTANTS));a=p.parse_args();r=Path(__file__).resolve().parent.parent
 a.output.mkdir(parents=True,exist_ok=False);o=a.output.resolve();test=r/'tools/host-tests/pouch-unix.c';inputs=[Path(__file__),test]
-io=['read','write','lseek','pread','pwrite','fsync','fdatasync'];names=['socket','bind','listen','accept','accept4','connect','getsockname','getpeername','getsockopt','setsockopt']
+io=['read','write','readv','writev','lseek','pread','pwrite','preadv','pwritev','fsync','fdatasync'];names=['socket','bind','listen','accept','accept4','connect','getsockname','getpeername','getsockopt','setsockopt']
 # The kernel boundary, by the model's name. The numbers are arbitrary; __syscall widens its arguments as the libc's own macro does.
 (o/'syscall.h').write_text('''#ifndef HOST_SYSCALL_H
 #define HOST_SYSCALL_H
@@ -107,6 +107,10 @@ ssize_t t_write(int, const void *, size_t);
 off_t t_lseek(int, off_t, int);
 ssize_t t_pread(int, void *, size_t, off_t);
 ssize_t t_pwrite(int, const void *, size_t, off_t);
+ssize_t t_readv(int, const struct iovec *, int);
+ssize_t t_writev(int, const struct iovec *, int);
+ssize_t t_preadv(int, const struct iovec *, int, off_t);
+ssize_t t_pwritev(int, const struct iovec *, int, off_t);
 int t_fsync(int);
 int t_fdatasync(int);
 int t_socket(int, int, int);
@@ -122,9 +126,9 @@ int t_setsockopt(int, int, int, const void *, socklen_t);
 #endif
 ''')
 (o/'_pouch_process.h').write_text('#pragma once\n')
-files=[U,P]+['src/network/%s.c'%n for n in names]+['src/unistd/%s.c'%n for n in io]
+files=[U,P,'src/unistd/_pouch_iov.c']+['src/network/%s.c'%n for n in names]+['src/unistd/%s.c'%n for n in io]
 mutant=MUTANTS.get(a.mutant);cs=[]
-for f in files+['src/internal/_pouch_net.h','src/internal/_pouch_pair.h','src/internal/_pouch_unix.h','src/internal/_pouch_fs.h','src/internal/_pouch_descriptor.h']:
+for f in files+['src/internal/_pouch_fd.h','src/internal/_pouch_net.h','src/internal/_pouch_pair.h','src/internal/_pouch_unix.h','src/internal/_pouch_fs.h','src/internal/_pouch_descriptor.h']:
  path=a.musl/f;inputs.append(path);s=path.read_text().replace('#define _GNU_SOURCE\n','')
  if mutant and mutant[0]==f:
   assert s.count(mutant[1])==1,mutant;s=s.replace(mutant[1],mutant[2])

@@ -1,0 +1,759 @@
+pouch boundary-line patch 0085 - a vector is the kernel's own call.
+
+Operator vote 225. SYS_VECTOR_IO (146) is one read or one write over several buffers, at
+the file's own position or at one given. Until now the kernel had no such call for a native
+program, so every vector was copied into one buffer first: on the stack, in a heap block, in
+a mapping of its own.
+
+  src/unistd/_pouch_iov.c, src/internal/_pouch_fd.h
+      readv, writev, preadv, pwritev are the call. Gone: the copy, malloc and its ENOMEM in
+      calls that are async-signal-safe, the record that a siglongjmp left behind, and the
+      cut at 128 KiB: a blocking writev is whole, as on Linux. A bad buffer is EFAULT, where
+      the copy faulted.
+  src/network/_pouch_stream.c
+      send and recv on a connection are one call each; only MSG_WAITALL goes on.
+  src/network/_pouch_dgram.c
+      The header is an entry in front of the caller's vector. Room for the end of a datagram
+      that is longer is entries behind it, which all name one 4 KiB buffer. No mapping, and
+      no ENOBUFS for want of one.
+  src/network/_pouch_pair.c, src/network/_pouch_pair_msg.c, src/unistd/write.c
+      A long write to a SOCK_STREAM pair takes a vector. The rest of a SOCK_SEQPACKET message
+      that the caller has no room for goes the way of a datagram's, without malloc.
+  src/linux/preadv2.c, src/linux/pwritev2.c
+      Their comments.
+
+More than IOV_MAX entries are EINVAL before the descriptor is looked at; Linux looks at the
+descriptor first.
+
+diff -ruN a/src/internal/_pouch_fd.h b/src/internal/_pouch_fd.h
+--- a/src/internal/_pouch_fd.h
++++ b/src/internal/_pouch_fd.h
+@@ -8,15 +8,28 @@
+ #include <sys/types.h>
+ #include <sys/uio.h>
+ 
++#define SYS_thyla_vector_io 146  /* (fd, iov, cnt, off, flags) -> bytes | -errno */
+ #define POUCH_IOV_WRITE 1   /* writev / pwritev, else readv / preadv */
+-#define POUCH_IOV_AT    2   /* positional: preadv / pwritev at `off` */
++#define POUCH_IOV_AT    2   /* positional: preadv / pwritev at `off`; else off is 0 */
+ 
+-/* The vector's length, or -1 with EINVAL; its first n bytes, from src; and to dst. */
++/* What the call takes above IOV_MAX: a header in front of the caller's vector, and behind
++ * it room for the end of a message that is longer. Nobody wants that end, so the entries
++ * for it all name one buffer. */
++#define POUCH_IOV_MORE    16
++#define POUCH_IOV_ENDS    4096u
++#define POUCH_IOV_LONGEST 32768u   /* HYPHA_MSG_MAX; a datagram is shorter */
++_Static_assert(1 + POUCH_IOV_LONGEST / POUCH_IOV_ENDS <= POUCH_IOV_MORE,
++               "a header and the end of the longest message");
++
++/* The vector's length, or -1 with EINVAL. */
+ hidden ssize_t __pouch_iov_total(const struct iovec *iov, int cnt);
+-hidden void __pouch_iov_scatter(const struct iovec *iov, int cnt, const char *src,
+-                                size_t n);
+-hidden void __pouch_iov_gather(char *dst, size_t cap, const struct iovec *iov, int cnt);
++/* v[0] and on: room for the n bytes, POUCH_IOV_LONGEST at most, that nobody wants. How
++ * many entries that is. */
++hidden int __pouch_iov_end(struct iovec *v, char end[POUCH_IOV_ENDS], size_t n);
+ 
++/* The call itself, for up to POUCH_IOV_MORE entries above IOV_MAX. */
++hidden ssize_t __pouch_iov_call(int fd, const struct iovec *iov, int cnt,
++                                off_t off, int flags);
+ hidden ssize_t __pouch_iov_rw(int fd, const struct iovec *iov, int cnt,
+                               off_t off, int flags);
+ 
+diff -ruN a/src/internal/_pouch_pair.h b/src/internal/_pouch_pair.h
+--- a/src/internal/_pouch_pair.h
++++ b/src/internal/_pouch_pair.h
+@@ -80,9 +80,9 @@
+ hidden ssize_t __pouch_pair_recv(int fd, const struct iovec *iov, int cnt, int flags,
+                                  int *cut);
+ 
+-/* write(2) after EMSGSIZE: all of it, a message at a time, if fd is an end of a
++/* write(2) and writev(2) after EMSGSIZE: all of it, a message at a time, if fd is an end of a
+  * SOCK_STREAM pair. No other socket's message may be cut: a datagram that is too long
+  * (_pouch_net.h) is refused whole. */
+-hidden ssize_t __pouch_pair_write_long(int fd, const void *buf, size_t len);
++hidden ssize_t __pouch_pair_write_long(int fd, const struct iovec *iov, int cnt);
+ 
+ #endif
+diff -ruN a/src/linux/preadv2.c b/src/linux/preadv2.c
+--- a/src/linux/preadv2.c
++++ b/src/linux/preadv2.c
+@@ -5,8 +5,7 @@
+ 
+ ssize_t preadv2(int fd, const struct iovec *iov, int count, off_t ofs, int flags)
+ {
+-	/* pouch: the kernel has no vectored I/O, so no flags means pouch's own
+-	 * preadv (or readv at the current offset). */
++	/* pouch: the kernel's vectored call has none of these flags. */
+ 	if (!flags) {
+ 		if (ofs==-1) return readv(fd, iov, count);
+ 		return preadv(fd, iov, count, ofs);
+diff -ruN a/src/linux/pwritev2.c b/src/linux/pwritev2.c
+--- a/src/linux/pwritev2.c
++++ b/src/linux/pwritev2.c
+@@ -5,8 +5,7 @@
+ 
+ ssize_t pwritev2(int fd, const struct iovec *iov, int count, off_t ofs, int flags)
+ {
+-	/* pouch: the kernel has no vectored I/O, so no flags means pouch's own
+-	 * pwritev (or writev at the current offset). */
++	/* pouch: the kernel's vectored call has none of these flags. */
+ 	if (!flags) {
+ 		if (ofs==-1) return writev(fd, iov, count);
+ 		return pwritev(fd, iov, count, ofs);
+diff -ruN a/src/network/_pouch_dgram.c b/src/network/_pouch_dgram.c
+--- a/src/network/_pouch_dgram.c
++++ b/src/network/_pouch_dgram.c
+@@ -2,14 +2,11 @@
+  * See _pouch_net.h.
+  *
+  * With an address, or to learn one, Plan 9's 52-byte header stands before the datagram,
+- * and the two have to be one transfer; the kernel has no vectors, so they are staged. The
+- * calls built on this are async-signal-safe, which malloc is not: up to STAGE_STACK bytes
+- * are staged on the stack, more in a mapping of their own. A signal handler that leaves by
+- * siglongjmp strands that mapping, and its cleanup record (_pouch_iov.c says the same). */
++ * and the two have to be one transfer: a vector with the header's entry in front of the
++ * caller's. These calls are async-signal-safe. */
+ #include <errno.h>
+-#include <pthread.h>
++#include <limits.h>
+ #include <string.h>
+-#include <sys/mman.h>
+ #include <unistd.h>
+ #include "syscall.h"
+ #include "_pouch_fd.h"
+@@ -20,19 +17,9 @@
+ #define HDR_LOCAL  16
+ #define HDR_RPORT  48
+ 
+-#define LONGEST     32512   /* P9_DATAGRAM_MAX */
+-#define STAGE_STACK 4096
++#define LONGEST    32512   /* P9_DATAGRAM_MAX */
++_Static_assert(LONGEST <= POUCH_IOV_LONGEST, "the end of a datagram has room");
+ 
+-struct xfer {
+-	int                       fd, cnt, flags;
+-	const struct iovec       *iov;
+-	size_t                    len;    /* of the vector */
+-	size_t                    room;   /* behind the header, in the stage */
+-	const struct sockaddr_in *to;
+-	const struct in_addr     *from;
+-	struct pouch_dgram_info  *info;
+-};
+-
+ static off_t asks(int flags)
+ {
+ 	return POUCH_ASK | (flags & MSG_DONTWAIT ? POUCH_ASK_NOWAIT : 0) |
+@@ -47,78 +34,53 @@
+ 	memcpy(p + 12, &a, 4);
+ }
+ 
+-/* Without an address to say, a gathered vector is a write like any other, which a stream
+- * takes too. The kernel drops a write of nothing, so an empty datagram has its header. */
+-static ssize_t put(struct xfer *x, char *m)
++/* Out of line, as take is: a transfer without a header does not carry the vector. */
++static __attribute__((__noinline__))
++ssize_t put(int fd, const struct iovec *iov, int cnt, int flags,
++            const struct sockaddr_in *to, const struct in_addr *from)
+ {
+-	if (!x->to && !x->from && x->len) {
+-		__pouch_iov_gather(m, x->len, x->iov, x->cnt);
+-		return pwrite(x->fd, m, x->len, asks(x->flags));
++	char m[HDR] = { 0 };
++	struct iovec v[1 + cnt];
++	if (to) {
++		put_ip(m, to->sin_addr);
++		memcpy(m + HDR_RPORT, &to->sin_port, 2);
+ 	}
+-	memset(m, 0, HDR);
+-	if (x->to) {
+-		put_ip(m, x->to->sin_addr);
+-		memcpy(m + HDR_RPORT, &x->to->sin_port, 2);
+-	}
+-	if (x->from) put_ip(m + HDR_LOCAL, *x->from);
+-	__pouch_iov_gather(m + HDR, x->len, x->iov, x->cnt);
+-	ssize_t r = pwrite(x->fd, m, HDR + x->len, asks(x->flags) | POUCH_ASK_ADDR);
+-	return r < 0 ? r : (ssize_t)x->len;   /* netd takes all of it or none */
++	if (from) put_ip(m + HDR_LOCAL, *from);
++	v[0] = (struct iovec){ .iov_base = m, .iov_len = HDR };
++	if (cnt) memcpy(v + 1, iov, (size_t)cnt * sizeof *iov);
++	return __pouch_iov_call(fd, v, 1 + cnt, asks(flags) | POUCH_ASK_ADDR,
++	                        POUCH_IOV_WRITE | POUCH_IOV_AT);
+ }
+ 
+-static ssize_t take(struct xfer *x, char *m)
++/* A datagram comes whole. One that is longer than the caller's room tells it by filling a
++ * byte more, or by its own length where MSG_TRUNC asks for that. */
++static __attribute__((__noinline__))
++ssize_t take(int fd, const struct iovec *iov, int cnt, size_t len, int flags,
++             struct pouch_dgram_info *info)
+ {
+-	ssize_t r = pread(x->fd, m, HDR + x->room, asks(x->flags) | POUCH_ASK_ADDR);
++	char m[HDR], end[POUCH_IOV_ENDS];
++	struct iovec v[cnt + POUCH_IOV_MORE];
++	size_t more = len >= LONGEST ? 0 : flags & MSG_TRUNC ? LONGEST - len : 1;
++	v[0] = (struct iovec){ .iov_base = m, .iov_len = HDR };
++	if (cnt) memcpy(v + 1, iov, (size_t)cnt * sizeof *iov);
++	int all = 1 + cnt + __pouch_iov_end(v + 1 + cnt, end, more);
++	ssize_t r = __pouch_iov_call(fd, v, all, asks(flags) | POUCH_ASK_ADDR, POUCH_IOV_AT);
+ 	if (r < HDR) return r < 0 ? r : 0;
+ 	r -= HDR;
+-	size_t got = (size_t)r < x->len ? (size_t)r : x->len;
+-	if (x->info) {
+-		x->info->known = 1;
+-		x->info->cut = got < (size_t)r;
+-		x->info->from.sin_family = AF_INET;
+-		memcpy(&x->info->from.sin_addr, m + 12, 4);
+-		memcpy(&x->info->from.sin_port, m + HDR_RPORT, 2);
+-		memcpy(&x->info->to, m + HDR_LOCAL + 12, 4);
++	size_t got = (size_t)r < len ? (size_t)r : len;
++	if (info) {
++		info->known = 1;
++		info->cut = got < (size_t)r;
++		info->from.sin_family = AF_INET;
++		memcpy(&info->from.sin_addr, m + 12, 4);
++		memcpy(&info->from.sin_port, m + HDR_RPORT, 2);
++		memcpy(&info->to, m + HDR_LOCAL + 12, 4);
+ 	}
+-	if (m == x->iov->iov_base) memmove(m, m + HDR, got);
+-	else __pouch_iov_scatter(x->iov, x->cnt, m + HDR, got);
+-	return x->flags & MSG_TRUNC ? r : (ssize_t)got;
++	return flags & MSG_TRUNC ? r : (ssize_t)got;
+ }
+ 
+-static __attribute__((__noinline__))
+-ssize_t stacked(ssize_t (*step)(struct xfer *, char *), struct xfer *x)
+-{
+-	char m[HDR + STAGE_STACK];
+-	return step(x, m);
+-}
+-
+-static void unmap(void *p)
+-{
+-	struct iovec *m = p;
+-	__munmap(m->iov_base, m->iov_len);
+-}
+-
+-static ssize_t staged(ssize_t (*step)(struct xfer *, char *), struct xfer *x)
+-{
+-	if (x->room <= STAGE_STACK) return stacked(step, x);
+-
+-	struct iovec m = { .iov_len = HDR + x->room };
+-	m.iov_base = __mmap(0, m.iov_len, PROT_READ | PROT_WRITE,
+-	                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+-	if (m.iov_base == MAP_FAILED) {
+-		errno = ENOBUFS;
+-		return -1;
+-	}
+-	ssize_t r;
+-	int e;
+-	pthread_cleanup_push(unmap, &m);
+-	r = step(x, m.iov_base);
+-	e = errno;
+-	pthread_cleanup_pop(1);
+-	errno = e;
+-	return r;
+-}
+-
++/* Without an address to say, a vector is a write like any other, which a stream takes too.
++ * The kernel drops a write of nothing, so an empty datagram has its header. */
+ hidden ssize_t __pouch_dgram_send(int fd, const struct iovec *iov, int cnt, int flags,
+                                   const struct sockaddr_in *to,
+                                   const struct in_addr *from)
+@@ -133,13 +95,10 @@
+ 		errno = EMSGSIZE;
+ 		return -1;
+ 	}
+-	if (!to && !from && cnt == 1 && len > 0)
+-		return pwrite(fd, iov->iov_base, (size_t)len, asks(flags));
+-	struct xfer x = {
+-		.fd = fd, .cnt = cnt, .flags = flags, .iov = iov, .len = (size_t)len,
+-		.room = (size_t)len, .to = to, .from = from,
+-	};
+-	return staged(put, &x);
++	if (!to && !from && len > 0)
++		return __pouch_iov_rw(fd, iov, cnt, asks(flags), POUCH_IOV_WRITE | POUCH_IOV_AT);
++	ssize_t r = put(fd, iov, cnt, flags, to, from);
++	return r < 0 ? r : len;   /* netd takes all of it or none */
+ }
+ 
+ hidden ssize_t __pouch_dgram_recv(int fd, const struct iovec *iov, int cnt, int flags,
+@@ -154,20 +113,7 @@
+ 	}
+ 	ssize_t len = __pouch_iov_total(iov, cnt);
+ 	if (len < 0) return __pouch_conv_refuse(fd, errno);
+-	size_t whole = (size_t)len < LONGEST ? (size_t)len : LONGEST;
+-	if (!info && !(flags & MSG_TRUNC) && cnt == 1 && len > 0)
+-		return pread(fd, iov->iov_base, whole, asks(flags));
+-
+-	/* One byte more than the caller has room for tells a datagram that is longer. */
+-	struct iovec none = { 0 };
+-	struct xfer x = {
+-		.fd = fd, .cnt = cnt, .flags = flags, .iov = cnt ? iov : &none,
+-		.len = (size_t)len, .info = info,
+-		.room = flags & MSG_TRUNC || whole == LONGEST ? LONGEST : whole + 1,
+-	};
+-	if (cnt == 1 && len >= HDR + LONGEST) {
+-		x.room = LONGEST;
+-		return take(&x, iov->iov_base);
+-	}
+-	return staged(take, &x);
++	if (!info && !(flags & MSG_TRUNC) && len > 0)
++		return __pouch_iov_rw(fd, iov, cnt, asks(flags), POUCH_IOV_AT);
++	return take(fd, iov, cnt, (size_t)len, flags, info);
+ }
+diff -ruN a/src/network/_pouch_pair.c b/src/network/_pouch_pair.c
+--- a/src/network/_pouch_pair.c
++++ b/src/network/_pouch_pair.c
+@@ -62,7 +62,7 @@
+ 	return fstat(fd, &st) == 0 && S_ISSOCK(st.st_mode);
+ }
+ 
+-hidden ssize_t __pouch_pair_write_long(int fd, const void *buf, size_t len)
++hidden ssize_t __pouch_pair_write_long(int fd, const struct iovec *iov, int cnt)
+ {
+ 	struct pouch_pair p;
+ 	size_t done = 0;
+@@ -70,11 +70,14 @@
+ 		errno = EMSGSIZE;
+ 		return -1;
+ 	}
+-	while (done < len) {
+-		size_t n = len - done < p.largest ? len - done : p.largest;
+-		ssize_t r = syscall_cp(SYS_write, fd, (const char *)buf + done, n);
+-		if (r < 0) return done ? (ssize_t)done : -1;
+-		done += (size_t)r;
++	for (int i = 0; i < cnt; i++) {
++		for (size_t at = 0; at < iov[i].iov_len; ) {
++			size_t n = iov[i].iov_len - at < p.largest ? iov[i].iov_len - at : p.largest;
++			ssize_t r = syscall_cp(SYS_write, fd, (const char *)iov[i].iov_base + at, n);
++			if (r < 0) return done ? (ssize_t)done : -1;
++			at += (size_t)r;
++			done += (size_t)r;
++		}
+ 	}
+ 	return (ssize_t)done;
+ }
+diff -ruN a/src/network/_pouch_pair_msg.c b/src/network/_pouch_pair_msg.c
+--- a/src/network/_pouch_pair_msg.c
++++ b/src/network/_pouch_pair_msg.c
+@@ -4,7 +4,7 @@
+ #include <poll.h>
+ #include <pthread.h>
+ #include <signal.h>
+-#include <stdlib.h>
++#include <string.h>
+ #include <sys/socket.h>
+ #include <unistd.h>
+ #include "syscall.h"
+@@ -88,36 +88,21 @@
+ 	return (ssize_t)got;
+ }
+ 
+-static void free_message(void *m)
++/* One whole message, however little of it the caller takes. Out of line, so that no other
++ * receive carries the vector. */
++static __attribute__((__noinline__))
++ssize_t packet(int fd, const struct iovec *iov, int cnt, size_t want, size_t largest,
++               int flags, int *cut)
+ {
+-	free(m);
+-}
+-
+-/* One whole message, however little of it the caller takes. */
+-static ssize_t packet(int fd, const struct iovec *iov, int cnt, size_t want,
+-                      size_t largest, int flags, int *cut)
+-{
+ 	if (want >= largest) return readv(fd, iov, cnt);
+-	char *m = malloc(largest);
+-	if (!m) {
+-		errno = ENOMEM;
+-		return -1;
+-	}
+-	ssize_t r;
+-	int e;
+-	pthread_cleanup_push(free_message, m);
+-	r = read(fd, m, largest);
+-	e = errno;
+-	if (r > 0) {
+-		__pouch_iov_scatter(iov, cnt, m, (size_t)r < want ? (size_t)r : want);
+-		if ((size_t)r > want) {
+-			*cut = 1;
+-			if (!(flags & MSG_TRUNC)) r = (ssize_t)want;
+-		}
+-	}
+-	pthread_cleanup_pop(1);
+-	errno = e;
+-	return r;
++	char end[POUCH_IOV_ENDS];
++	struct iovec v[cnt + POUCH_IOV_MORE];
++	if (cnt) memcpy(v, iov, (size_t)cnt * sizeof *iov);
++	int all = cnt + __pouch_iov_end(v + cnt, end, largest - want);
++	ssize_t r = __pouch_iov_call(fd, v, all, 0, 0);
++	if (r < 0 || (size_t)r <= want) return r;
++	*cut = 1;
++	return flags & MSG_TRUNC ? r : (ssize_t)want;
+ }
+ 
+ hidden ssize_t __pouch_pair_recv(int fd, const struct iovec *iov, int cnt, int flags,
+diff -ruN a/src/network/_pouch_stream.c b/src/network/_pouch_stream.c
+--- a/src/network/_pouch_stream.c
++++ b/src/network/_pouch_stream.c
+@@ -1,118 +1,47 @@
+ /* pouch -- bytes out and in on a connection, whose socket is its `data` file. See
+- * _pouch_net.h.
+- *
+- * The kernel has no vectors. Bytes of small elements are staged together, so that they
+- * leave as one segment; a large element goes from where it is, and the kernel sends all of
+- * it by itself. No malloc: these calls are async-signal-safe. */
++ * _pouch_net.h. A vector is one call, and the kernel sends all of it by itself. No malloc
++ * and no stage: these calls are async-signal-safe. */
+ #include <errno.h>
+ #include <pthread.h>
+-#include <string.h>
+ #include <unistd.h>
+ #include "syscall.h"
+ #include "_pouch_fd.h"
+ #include "_pouch_net.h"
+ 
+-#define STAGE 4096u
+-
+-struct run {
+-	int                 fd, cnt;
+-	const struct iovec *iov;    /* what is left, */
+-	size_t              at;     /* from here in its first element */
+-	size_t              left;
+-	off_t               ask;
+-};
+-
+-static void skip(struct run *r, size_t n)
++static off_t asks(int flags)
+ {
+-	r->left -= n;
+-	for (n += r->at; r->cnt && n >= r->iov->iov_len; r->iov++, r->cnt--)
+-		n -= r->iov->iov_len;
+-	r->at = n;
++	return POUCH_ASK | (flags & MSG_DONTWAIT ? POUCH_ASK_NOWAIT : 0) |
++	       (flags & MSG_PEEK ? POUCH_ASK_PEEK : 0) |
++	       (flags & POUCH_MSG_REST ? POUCH_ASK_REST : 0);
+ }
+ 
+-static void copy(const struct run *r, char *m, size_t n, int out)
+-{
+-	const struct iovec *v = r->iov;
+-	for (size_t at = r->at; n; at = 0, v++) {
+-		size_t k = v->iov_len - at < n ? v->iov_len - at : n;
+-		char *p = (char *)v->iov_base + at;
+-		if (k) memcpy(out ? m : p, out ? p : m, k);
+-		m += k;
+-		n -= k;
+-	}
+-}
+-
+-/* Out of line, so that a transfer in place does not carry the stage. */
+-static __attribute__((__noinline__))
+-ssize_t staged(struct run *r, size_t n, int out)
+-{
+-	char m[STAGE];
+-	if (out) {
+-		copy(r, m, n, 1);
+-		return pwrite(r->fd, m, n, r->ask);
+-	}
+-	ssize_t got = pread(r->fd, m, n, r->ask);
+-	if (got > 0) copy(r, m, (size_t)got, 0);
+-	return got;
+-}
+-
+-/* One transfer of what comes next. 1 if all it asked for was moved; *res is its answer. */
+-static int step(struct run *r, int out, ssize_t *res)
+-{
+-	size_t n = r->iov->iov_len - r->at;
+-	if (n < STAGE && n < r->left) {
+-		n = r->left < STAGE ? r->left : STAGE;
+-		*res = staged(r, n, out);
+-	} else {
+-		char *p = (char *)r->iov->iov_base + r->at;
+-		*res = out ? pwrite(r->fd, p, n, r->ask) : pread(r->fd, p, n, r->ask);
+-	}
+-	if (*res <= 0) return 0;
+-	skip(r, (size_t)*res);
+-	return (size_t)*res == n;
+-}
+-
+-/* The steps after the first. What was moved so far must be told, so an error is left for
+- * the next call, and so is a cancellation. */
+-static int later(struct run *r)
+-{
+-	r->ask |= POUCH_ASK_REST;
+-	return __pouch_cancel_later();
+-}
+-
+-/* POSIX's answer for a transfer in several steps: what was moved, if anything was. */
+-static ssize_t moved(const struct run *r, size_t len, ssize_t res)
+-{
+-	return r->left < len ? (ssize_t)(len - r->left) : res;
+-}
+-
+-static struct run start(int fd, const struct iovec *iov, int cnt, size_t len, int flags)
+-{
+-	return (struct run){
+-		.fd = fd, .cnt = cnt, .iov = iov, .left = len,
+-		.ask = POUCH_ASK | (flags & MSG_DONTWAIT ? POUCH_ASK_NOWAIT : 0) |
+-		       (flags & MSG_PEEK ? POUCH_ASK_PEEK : 0) |
+-		       (flags & POUCH_MSG_REST ? POUCH_ASK_REST : 0),
+-	};
+-}
+-
+-/* A short step is the end: a socket that does not wait is full, or a caught note or an
+- * error stopped the kernel's own going on, or a cancellation this one. */
+ hidden ssize_t __pouch_stream_send(int fd, const struct iovec *iov, int cnt, int flags)
+ {
+ 	if (flags & ~(MSG_NOSIGNAL | MSG_DONTWAIT)) {
+ 		errno = EOPNOTSUPP;
+ 		return -1;
+ 	}
+-	ssize_t res = 0, len = __pouch_iov_total(iov, cnt);
++	ssize_t len = __pouch_iov_total(iov, cnt);
+ 	if (len <= 0) return len;
+-	struct run r = start(fd, iov, cnt, (size_t)len, flags);
+-	if (step(&r, 1, &res) && r.left) {
+-		int cs = later(&r);
+-		while (step(&r, 1, &res) && r.left);
+-		__pthread_setcancelstate(cs, 0);
++	return __pouch_iov_rw(fd, iov, cnt, asks(flags), POUCH_IOV_WRITE | POUCH_IOV_AT);
++}
++
++/* The rest of the vector behind its first `got` bytes, for MSG_WAITALL. What was moved so
++ * far must be told, so an error is left for the next call, and so is a cancellation. */
++static size_t rest(int fd, const struct iovec *iov, int cnt, size_t got, size_t len, off_t ask)
++{
++	size_t at = got;
++	int cs = __pouch_cancel_later();
++	while (got < len) {
++		for (; at >= iov->iov_len; iov++, cnt--) at -= iov->iov_len;
++		ssize_t r = at ? pread(fd, (char *)iov->iov_base + at, iov->iov_len - at, ask)
++		               : __pouch_iov_rw(fd, iov, cnt, ask, POUCH_IOV_AT);
++		if (r <= 0) break;
++		got += (size_t)r;
++		at += (size_t)r;
+ 	}
+-	return moved(&r, (size_t)len, res);
++	__pthread_setcancelstate(cs, 0);
++	return got;
+ }
+ 
+ /* MSG_WAITALL goes on until the vector is full; together with MSG_PEEK it would see the
+@@ -124,15 +53,9 @@
+ 		errno = EOPNOTSUPP;
+ 		return -1;
+ 	}
+-	int all = (flags & (MSG_WAITALL | MSG_PEEK)) == MSG_WAITALL;
+-	ssize_t res = 0, len = __pouch_iov_total(iov, cnt);
++	ssize_t len = __pouch_iov_total(iov, cnt);
+ 	if (len <= 0) return len;
+-	struct run r = start(fd, iov, cnt, (size_t)len, flags);
+-	step(&r, 0, &res);
+-	if (all && res > 0 && r.left) {
+-		int cs = later(&r);
+-		do step(&r, 0, &res); while (res > 0 && r.left);
+-		__pthread_setcancelstate(cs, 0);
+-	}
+-	return moved(&r, (size_t)len, res);
++	ssize_t r = __pouch_iov_rw(fd, iov, cnt, asks(flags), POUCH_IOV_AT);
++	if (r <= 0 || (flags & (MSG_WAITALL | MSG_PEEK)) != MSG_WAITALL) return r;
++	return (ssize_t)rest(fd, iov, cnt, (size_t)r, (size_t)len, asks(flags) | POUCH_ASK_REST);
+ }
+diff -ruN a/src/unistd/_pouch_iov.c b/src/unistd/_pouch_iov.c
+--- a/src/unistd/_pouch_iov.c
++++ b/src/unistd/_pouch_iov.c
+@@ -1,42 +1,13 @@
+-/* pouch -- readv / writev / preadv / pwritev as ONE read or write.
+- *
+- * The kernel has no vectored I/O. One call per iovec would split what the
+- * caller hands over as one record: a UDP datagram, a pipe write within
+- * PIPE_BUF that POSIX makes atomic. So each call makes ONE transfer: a vector
+- * with one non-empty element moves in place; otherwise up to POUCH_IOV_CHUNK
+- * bytes of it are gathered into one buffer and moved by one read or write
+- * (tag-aware: a pouch socket fd reaches its data handle), and a read is
+- * scattered back. The answer is that transfer's count: a short count is a
+- * short readv or writev, which POSIX allows and a caller of a stream resumes.
+- *
+- * POUCH_IOV_CHUNK is the kernel's SYS_RW_MAX, the most one read or write
+- * moves; a larger buffer would be filled and never sent. It bounds work, not
+- * correctness: the kernel and the 9P client cut a transfer at their own
+- * bounds, and the short count says so either way. Up to POUCH_IOV_STACK bytes
+- * are gathered on the stack, in a helper so the in-place and refusal paths do
+- * not carry its frame; more on the heap, released by a cleanup handler if the
+- * thread is cancelled inside the transfer. A heap buffer that cannot be had
+- * answers ENOMEM.
+- *
+- * Unlike musl's single syscall, which answers EFAULT for a bad address: a bad
+- * iov array faults in the validation, on every path; a bad iov_base faults in
+- * the copy whenever the vector is gathered (more than one non-empty element),
+- * stack tier included. Past POUCH_IOV_STACK bytes the gather calls malloc,
+- * which is not async-signal-safe, and pushes a cleanup handler: a signal
+- * handler that siglongjmps out of that transfer strands the handler's record,
+- * and a later pthread_exit runs it through the abandoned frame. */
++/* pouch -- readv / writev / preadv / pwritev: SYS_VECTOR_IO, the kernel's one read or one
++ * write over several buffers. A vector is what one buffer of its bytes would be: one
++ * datagram, one message, a write to a pipe that is whole within PIPE_BUF. */
+ #include <sys/uio.h>
+ #include <unistd.h>
+ #include <limits.h>
+-#include <stdlib.h>
+-#include <string.h>
+-#include <pthread.h>
+ #include "syscall.h"
+ #include "_pouch_fd.h"
++#include "_pouch_pair.h"
+ 
+-#define POUCH_IOV_STACK 4096u        /* PIPE_BUF */
+-#define POUCH_IOV_CHUNK (128u << 10) /* the kernel's SYS_RW_MAX */
+-
+ /* POSIX's rules: cnt in [0, IOV_MAX], and the lengths summed within
+  * SSIZE_MAX, else EINVAL (Linux instead caps the sum). Answers the total, or
+  * -1 with EINVAL. */
+@@ -54,106 +25,32 @@
+ 	return (ssize_t)total;
+ }
+ 
+-static ssize_t xfer(int fd, void *buf, size_t len, off_t off, int flags)
++hidden int __pouch_iov_end(struct iovec *v, char end[POUCH_IOV_ENDS], size_t n)
+ {
+-	if (flags & POUCH_IOV_AT)
+-		return (flags & POUCH_IOV_WRITE) ? pwrite(fd, buf, len, off)
+-		                                 : pread(fd, buf, len, off);
+-	return (flags & POUCH_IOV_WRITE) ? write(fd, buf, len)
+-	                                 : read(fd, buf, len);
+-}
+-
+-/* Copies the first `cap` bytes of the vector to dst. An empty element's base
+- * is never touched (it may be null). */
+-hidden void __pouch_iov_gather(char *dst, size_t cap, const struct iovec *iov, int cnt)
+-{
+-	for (int i = 0; i < cnt && cap; i++) {
+-		size_t take = iov[i].iov_len < cap ? iov[i].iov_len : cap;
+-		if (!take) continue;
+-		memcpy(dst, iov[i].iov_base, take);
+-		dst += take;
+-		cap -= take;
++	int k = 0;
++	for (; n; k++) {
++		v[k].iov_base = end;
++		v[k].iov_len = n < POUCH_IOV_ENDS ? n : POUCH_IOV_ENDS;
++		n -= v[k].iov_len;
+ 	}
++	return k;
+ }
+ 
+-hidden void __pouch_iov_scatter(const struct iovec *iov, int cnt, const char *src, size_t n)
++hidden ssize_t __pouch_iov_call(int fd, const struct iovec *iov, int cnt, off_t off,
++                                int flags)
+ {
+-	for (int i = 0; i < cnt && n; i++) {
+-		size_t take = iov[i].iov_len < n ? iov[i].iov_len : n;
+-		if (!take) continue;
+-		memcpy(iov[i].iov_base, src, take);
+-		src += take;
+-		n -= take;
+-	}
++	long r = __syscall_cp(SYS_thyla_vector_io, fd, iov, cnt, off, flags);
++	return __syscall_ret(flags & POUCH_IOV_AT ? __pouch_at(fd, r) : r);
+ }
+ 
+-static void free_heap(void *p)
++hidden ssize_t __pouch_iov_rw(int fd, const struct iovec *iov, int cnt, off_t off,
++                              int flags)
+ {
+-	free(p);
+-}
+-
+-/* One transfer through buf: gather and write, or read and scatter. */
+-static ssize_t iov_move(int fd, const struct iovec *iov, int cnt, char *buf,
+-                        size_t cap, off_t off, int flags)
+-{
+-	if (flags & POUCH_IOV_WRITE) {
+-		__pouch_iov_gather(buf, cap, iov, cnt);
+-		return xfer(fd, buf, cap, off, flags);
+-	}
+-	ssize_t ret = xfer(fd, buf, cap, off, flags);
+-	if (ret > 0) __pouch_iov_scatter(iov, cnt, buf, (size_t)ret);
+-	return ret;
+-}
+-
+-/* Out of line, so the in-place and refusal paths do not carry its frame. No
+- * cleanup handler: a signal handler may siglongjmp out of this transfer (a
+- * small readv or writev stays async-signal-safe), and a pushed handler would
+- * be left pointing into the abandoned frame. */
+-static __attribute__((__noinline__))
+-ssize_t iov_stacked(int fd, const struct iovec *iov, int cnt, size_t cap,
+-                    off_t off, int flags)
+-{
+-	char stack[POUCH_IOV_STACK];
+-	return iov_move(fd, iov, cnt, stack, cap, off, flags);
+-}
+-
+-static ssize_t iov_heaped(int fd, const struct iovec *iov, int cnt, size_t cap,
+-                          off_t off, int flags)
+-{
+-	char *heap = malloc(cap);
+-	if (!heap) { errno = ENOMEM; return -1; }
+-
+-	ssize_t ret;
+-	int saved;
+-	pthread_cleanup_push(free_heap, heap);
+-	ret = iov_move(fd, iov, cnt, heap, cap, off, flags);
+-	saved = errno;
+-	pthread_cleanup_pop(1);
+-	errno = saved;
+-	return ret;
+-}
+-
+-ssize_t __pouch_iov_rw(int fd, const struct iovec *iov, int cnt, off_t off,
+-                       int flags)
+-{
+-	ssize_t total = __pouch_iov_total(iov, cnt);
+-	if (total < 0) return -1;
+-	if ((flags & POUCH_IOV_AT) && (off < 0 || total > LLONG_MAX - off)) {
+-		errno = EINVAL;
+-		return -1;
+-	}
+-
+-	int only = -1, nonempty = 0;
+-	for (int i = 0; i < cnt; i++)
+-		if (iov[i].iov_len) { only = i; nonempty++; }
+-	if (nonempty > 1) {
+-		size_t cap = (size_t)total < POUCH_IOV_CHUNK ? (size_t)total
+-		                                             : POUCH_IOV_CHUNK;
+-		return cap <= POUCH_IOV_STACK ? iov_stacked(fd, iov, cnt, cap, off, flags)
+-		                              : iov_heaped(fd, iov, cnt, cap, off, flags);
+-	}
+-
+-	char none;
+-	return only < 0 ? xfer(fd, &none, 0, off, flags)
+-	                : xfer(fd, iov[only].iov_base, iov[only].iov_len, off, flags);
++	if (cnt < 0 || cnt > IOV_MAX) { errno = EINVAL; return -1; }
++	ssize_t r = __pouch_iov_call(fd, iov, cnt, off, flags);
++	if (r >= 0 || (flags & POUCH_IOV_AT)) return r;
++	/* As write(2) and read(2) have it. */
++	if (errno == EMSGSIZE) return __pouch_pair_write_long(fd, iov, cnt);
++	if (errno == EBADF) errno = __pouch_sock_unjoined(fd) ? ENOTCONN : EBADF;
++	return r;
+ }
+diff -ruN a/src/unistd/write.c b/src/unistd/write.c
+--- a/src/unistd/write.c
++++ b/src/unistd/write.c
+@@ -7,7 +7,10 @@
+ {
+ 	ssize_t r = syscall_cp(SYS_write, fd, buf, count);
+ 	/* Longer than one message of a socketpair(2) stream, which has no such limit. */
+-	if (r < 0 && errno == EMSGSIZE) return __pouch_pair_write_long(fd, buf, count);
++	if (r < 0 && errno == EMSGSIZE) {
++		struct iovec all = { .iov_base = (void *)buf, .iov_len = count };
++		return __pouch_pair_write_long(fd, &all, 1);
++	}
+ 	if (r < 0 && errno == EBADF) errno = __pouch_sock_unjoined(fd) ? ENOTCONN : EBADF;
+ 	return r;
+ }

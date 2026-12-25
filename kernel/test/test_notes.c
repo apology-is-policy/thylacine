@@ -5347,6 +5347,8 @@ void test_notes_native_class(void) {
     nt_class_expect(&th, p, SYS_WRITE, (u64)wr, 0, 0, true, true);
     nt_class_expect(&th, p, SYS_PREAD, (u64)rd, 0, 0, true, true);
     nt_class_expect(&th, p, SYS_PWRITE, (u64)wr, 0, 0, true, true);
+    nt_class_expect(&th, p, SYS_VECTOR_IO, (u64)rd, 0, 0, true, true);
+    nt_class_expect(&th, p, SYS_VECTOR_IO, 60u, 0, 0, false, false);
     nt_class_expect(&th, p, SYS_READ, 60u, 0, 0, false, false);
     nt_class_expect(&th, p, SYS_CLOSE, (u64)rd, 0, 0, false, false);
     // F_SETLKW is on signal(7)'s list; F_SETLK, an unlock and F_GETLK are not.

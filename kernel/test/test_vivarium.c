@@ -4374,39 +4374,6 @@ void test_vivarium_nanosleep_domain(void) {
 }
 
 void test_vivarium_writev_domain(void) {
-    u32 count = 0xFFFFFFFFu;
-
-    // 0 is IN domain, and that is the load-bearing case: Linux resolves the fd
-    // before it looks at the array, so writev(badfd, x, 0) must reach the
-    // handle check and answer EBADF rather than short-circuit to 0.
-    TEST_EXPECT_EQ((int)vivarium_writev_decide(0, &count),
-                   (int)VIV_TRANSLATED, "iovcnt 0 is in domain (the fd is still checked)");
-    TEST_EXPECT_EQ((u64)count, (u64)0, "iovcnt 0 passes through as 0");
-
-    TEST_EXPECT_EQ((int)vivarium_writev_decide(1, &count),
-                   (int)VIV_TRANSLATED, "iovcnt 1 is in domain");
-    TEST_EXPECT_EQ((u64)count, (u64)1, "iovcnt 1 passes through");
-
-    TEST_EXPECT_EQ((int)vivarium_writev_decide(VIV_UIO_MAXIOV, &count),
-                   (int)VIV_TRANSLATED, "iovcnt == UIO_MAXIOV is in domain");
-    TEST_EXPECT_EQ((u64)count, (u64)VIV_UIO_MAXIOV, "the boundary value passes through");
-
-    TEST_EXPECT_EQ((int)vivarium_writev_decide(VIV_UIO_MAXIOV + 1, &count),
-                   (int)VIV_FORWARD, "one past UIO_MAXIOV declines");
-
-    // Linux's third argument is an `int`, so a value with bit 31 set is NEGATIVE
-    // on the guest's side and Linux answers EINVAL. Read as u64 it is enormous,
-    // so the single unsigned comparison catches it -- this asserts that
-    // equivalence rather than assuming it.
-    TEST_EXPECT_EQ((int)vivarium_writev_decide(0xFFFFFFFFull, &count),
-                   (int)VIV_FORWARD, "a guest-negative count declines");
-    TEST_EXPECT_EQ((int)vivarium_writev_decide(0xFFFFFFFFFFFFFFFFull, &count),
-                   (int)VIV_FORWARD, "a full-width count declines");
-
-    // A NULL out is a caller bug; fail closed rather than write through it.
-    TEST_EXPECT_EQ((int)vivarium_writev_decide(1, NULL),
-                   (int)VIV_FORWARD, "a NULL out declines");
-
     // The SSIZE_MAX rule. Linux checks it BEFORE writing anything, because a
     // total above SSIZE_MAX cannot be returned without colliding with the
     // negative-errno band.

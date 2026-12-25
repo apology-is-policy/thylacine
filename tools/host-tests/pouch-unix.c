@@ -14,6 +14,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include "syscall.h"
+#include "_pouch_fd.h"
 #include "_pouch_net.h"
 #include "_pouch_pair.h"
 #include "_pouch_unix.h"
@@ -79,6 +80,10 @@ static long k_bytes(long fd, int right, int at) {
  if (at && fds[fd].kind != FILE9) return -1;
  return 7;
 }
+static long k_vector(const long *a) {
+ if ((a[4] & 2) && a[3] < 0) return -EINVAL;
+ return k_bytes(a[0], a[4] & 1 ? 2 : 1, (a[4] & 2) != 0);
+}
 static long k_seek(long fd) { return !live(fd) || fds[fd].kind == POST ? -EBADF : fds[fd].kind == FILE9 ? 5 : -1; }
 static long k_sync(long fd) {
  if (!live(fd) || fds[fd].kind == POST || !(fds[fd].rights & RW)) return -EBADF;
@@ -117,6 +122,7 @@ long mock_syscall(long nr, ...) {
  case SYS_write: return k_bytes(a[0], 2, 0);
  case SYS_pread: return k_bytes(a[0], 1, 1);
  case SYS_pwrite: return k_bytes(a[0], 2, 1);
+ case SYS_thyla_vector_io: return k_vector(a);
  case SYS_lseek: return k_seek(a[0]);
  case SYS_thyla_fsync: return k_sync(a[0]);
  case SYS_srv_peer:
@@ -278,10 +284,16 @@ int main(void) {
  int a1 = t_accept(t, 0, 0), end[2]; char b = 0; __pouch_hypha(0, 32 << 10, end);
  fds[20].kind = PIPE; fds[20].rights = RW; fds[21].kind = FILE9; fds[21].rights = 2;
  CASE("bytes", t_read(c1, &b, 1) == 7 && t_write(c1, &b, 1) == 7 && t_read(a1, &b, 1) == 7 && t_write(end[0], &b, 1) == 7);
+ struct iovec v1 = { &b, 1 };
+ CASE("a-vector", t_readv(c1, &v1, 1) == 7 && t_writev(a1, &v1, 1) == 7 && t_preadv(21, &v1, 1, 0) < 0 && t_pwritev(21, &v1, 1, 0) == 7);
+ CASE("a-vector-of-nobody", is((int)t_readv(s, &v1, 1), ENOTCONN) && is((int)t_writev(t, &v1, 1), ENOTCONN));
+ CASE("a-vector-has-no-offset", is((int)t_preadv(c1, &v1, 1, 0), ESPIPE) && is((int)t_pwritev(s, &v1, 1, 0), ESPIPE) && is((int)t_preadv(s, &v1, 1, -1), EINVAL));
+ CASE("a-vector-of-too-many", is((int)t_readv(c1, &v1, 1025), EINVAL) && is((int)t_writev(c1, &v1, -1), EINVAL));
  CASE("bytes-of-nobody", is((int)t_read(s, &b, 1), ENOTCONN) && is((int)t_write(s, &b, 1), ENOTCONN));
  CASE("bytes-of-a-listener", is((int)t_read(t, &b, 1), ENOTCONN) && is((int)t_write(t, &b, 1), ENOTCONN));
  fds[end[1]].rights = 8;
  CASE("bytes-of-an-end-without-rights", is((int)t_read(end[1], &b, 1), EBADF) && is((int)t_write(end[1], &b, 1), EBADF));
+ CASE("a-vector-of-an-end-without-rights", is((int)t_readv(end[1], &v1, 1), EBADF) && is((int)t_writev(30, &v1, 1), EBADF));
  CASE("bytes-of-a-closed-number", is((int)t_read(30, &b, 1), EBADF) && is((int)t_write(30, &b, 1), EBADF) && is((int)t_read(21, &b, 1), EBADF));
  int each[] = { s, t, c1, a1, end[0], 20 };
  for (size_t i = 0; i < sizeof each / sizeof *each; i++) {

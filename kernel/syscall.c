@@ -1908,7 +1908,7 @@ static u64 sys_user_move(const struct sys_user *u, u8 *stage, u64 len, bool in) 
                    : uaccess_copy_out(u->va + u->skip, stage, len)) == 0 ? len : 0;
     u64 skip = u->skip, done = 0;
     for (u32 i = 0; i < u->iovcnt && done < len; i++) {
-        struct viv_linux_iovec e;
+        struct t_vec e;
         if (uaccess_copy_in(&e, u->va + (u64)i * sizeof(e), sizeof(e)) != 0) break;
         if (skip >= e.len) { skip -= e.len; continue; }
         u64 at = e.base + skip, n = e.len - skip;
@@ -14604,24 +14604,24 @@ static s64 viv_sock_getsockopt(struct Proc *p, u64 fd_raw, u64 level,
     return 0;
 }
 
-// A Linux guest's vector, judged whole before a byte moves, as Linux's
-// import_iovec does: 0 with the entry count and the room of all entries together,
-// else EINVAL (too many entries, or lengths past SSIZE_MAX) or EFAULT. The array's
+// A caller's vector, judged whole before a byte moves, as Linux's import_iovec does:
+// 0 with the entry count and the room of all entries together, else EINVAL (more than
+// `most` entries, or lengths past SSIZE_MAX) or EFAULT. The array's
 // own span is checked before it is read: the uaccess fixup recovers a fault in the
 // user half only, so a kernel address there would end the kernel. An entry of no
 // bytes names no memory, and its base is not looked at.
 //
 // Nothing is kept of the entries (1024 of them are a kernel stack's worth), so
 // sys_user_move reads them again and trusts none.
-static s64 viv_iov_check(u64 iov_va, u64 iovcnt_raw, u32 *count, u64 *total) {
+static s64 sys_vector_check(u64 vec_va, u64 count_raw, u32 most, u32 *count, u64 *total) {
     *total = 0;
-    if (vivarium_writev_decide(iovcnt_raw, count) != VIV_TRANSLATED)
-        return -(s64)T_E_INVAL;
-    if (!sys_validate_user_buf(iov_va, (u64)*count * sizeof(struct viv_linux_iovec)))
+    if (count_raw > most)                            return -(s64)T_E_INVAL;
+    *count = (u32)count_raw;
+    if (!sys_validate_user_buf(vec_va, (u64)*count * sizeof(struct t_vec)))
         return -(s64)T_E_FAULT;
     for (u32 i = 0; i < *count; i++) {
-        struct viv_linux_iovec e;
-        if (uaccess_copy_in(&e, iov_va + (u64)i * sizeof(e), sizeof(e)) != 0)
+        struct t_vec e;
+        if (uaccess_copy_in(&e, vec_va + (u64)i * sizeof(e), sizeof(e)) != 0)
             return -(s64)T_E_FAULT;
         if (!vivarium_writev_accumulate(total, e.len)) return -(s64)T_E_INVAL;
         if (!sys_validate_user_buf(e.base, e.len))   return -(s64)T_E_FAULT;
@@ -14815,7 +14815,7 @@ static s64 viv_sock_recvmsg(struct Proc *p, u64 fd_raw, u64 msg_va, u64 flags) {
     u64 total;
     // Too long a vector is EMSGSIZE here and EINVAL to readv, on Linux too.
     if (mh.msg_iovlen > (u64)VIV_UIO_MAXIOV) { rc = -(s64)T_E_MSGSIZE; goto out; }
-    rc = viv_iov_check(mh.msg_iov, mh.msg_iovlen, &u.iovcnt, &total);
+    rc = sys_vector_check(mh.msg_iov, mh.msg_iovlen, VIV_UIO_MAXIOV, &u.iovcnt, &total);
     if (rc < 0) goto out;
 
     // What is read: as much as there is room for, and of a datagram one byte more,
@@ -15766,27 +15766,42 @@ static s64 viv_wait4(u64 pid_u, u64 wstatus_va, u64 options, u64 rusage_va) {
     return (s64)reaped;
 }
 
-// writev (#150) and readv (65), one call each way over the transfer the plain write
-// and read are (spoor_rw_user). What the entries hold together is ONE write, and what
-// they have room for ONE read: a datagram goes out whole, a short vector on a pipe is
-// as atomic as a write of its bytes, and a pipe that holds just the first entry's
-// bytes answers with those instead of waiting for the second's.
+// SYS_VECTOR_IO, and a guest's writev (#150) and readv (65), which differ in `most`: one
+// call each way over the transfer the plain write and read are (spoor_rw_user). What the
+// entries hold together is ONE write, and what they have room for ONE read: a datagram
+// goes out whole, a short vector on a pipe is as atomic as a write of its bytes, and a
+// pipe that holds just the first entry's bytes answers with those instead of waiting for
+// the second's.
 //
 // The file is looked up once, before the vector as on Linux, and held: a peer
 // thread that closes the number and opens another file on it meets no later step.
-static s64 viv_vector_io(struct Proc *p, u64 fd, u64 iov_va, u64 iovcnt_raw, bool write) {
+_Static_assert(sizeof(struct viv_linux_iovec) == sizeof(struct t_vec) &&
+               __builtin_offsetof(struct viv_linux_iovec, len) == __builtin_offsetof(struct t_vec, len),
+               "a guest's array is read as a t_vec one");
+static s64 sys_vector_io(struct Proc *p, u64 fd, u64 vec_va, u64 count, u32 most,
+                         bool write, bool positioned, s64 off) {
+    if (positioned && off < 0)                       return -(s64)T_E_INVAL;
     struct rw_file f;
     if (!sys_lookup_rw_file(p, sys_hidx_arg(fd), write ? RIGHT_WRITE : RIGHT_READ, &f))
         return -(s64)T_E_BADF;
-    struct sys_user u = { .va = iov_va };
+    struct sys_user u = { .va = vec_va };
     u64 total = 0;
     // #81: an O_PATH handle does no byte I/O, also none of no bytes.
     s64 rc = (f.c->flag & CWALKONLY) ? -(s64)T_E_BADF
-                                   : viv_iov_check(iov_va, iovcnt_raw, &u.iovcnt, &total);
-    if (rc == 0 && total > 0)
-        rc = spoor_rw_user(p, f, u, total, write, /*positioned=*/false, 0);
+                                   : sys_vector_check(vec_va, count, most, &u.iovcnt, &total);
+    if (rc == 0) rc = spoor_rw_user(p, f, u, total, write, positioned, off);
     spoor_clunk(f.c);
     return rc;
+}
+
+static s64 sys_vector_io_handler(u64 fd, u64 vec_va, u64 count, u64 off, u64 flags) {
+    struct Thread *t = current_thread();
+    if (!t || !t->proc)                              return -1;
+    const bool at = (flags & SYS_VECTOR_AT) != 0;
+    if ((flags & ~(u64)(SYS_VECTOR_WRITE | SYS_VECTOR_AT)) != 0 || (!at && off != 0))
+        return -(s64)T_E_INVAL;
+    return sys_vector_io(t->proc, fd, vec_va, count, SYS_VECTOR_MAX,
+                         (flags & SYS_VECTOR_WRITE) != 0, at, (s64)off);
 }
 
 // C2-k1b: emit one "+name "/"-name " token of the consctl grammar. Returns the
@@ -17504,11 +17519,13 @@ static s64 viv_tier2(struct exception_context *ctx, struct Proc *p,
 
     case VIV_LINUX_READV:
         // readv(fd, iov, iovcnt): x0..x2. N-5: writev's read twin.
-        return viv_vector_io(p, (u64)(u32)args[0], args[1], args[2], false);  // fdget_pos(unsigned int)
+        return sys_vector_io(p, (u64)(u32)args[0], args[1], args[2],   // fdget_pos(unsigned int)
+                             VIV_UIO_MAXIOV, false, /*positioned=*/false, 0);
 
     case VIV_LINUX_WRITEV:
         // writev(fd, iov, iovcnt): x0..x2.
-        return viv_vector_io(p, (u64)(u32)args[0], args[1], args[2], true);   // fdget_pos(unsigned int)
+        return sys_vector_io(p, (u64)(u32)args[0], args[1], args[2],   // fdget_pos(unsigned int)
+                             VIV_UIO_MAXIOV, true, /*positioned=*/false, 0);
 
     case VIV_LINUX_IOCTL:
         // ioctl(fd, request, argp): x0..x2. C2-k1b: terminal control on a cons
@@ -18518,6 +18535,7 @@ static void native_note_class(struct Thread *t, struct Proc *p,
     case SYS_WRITE:
     case SYS_PREAD:
     case SYS_PWRITE:
+    case SYS_VECTOR_IO:
         intr = restart = file_is_slow(p, sys_hidx_arg(ctx->regs[0]));
         break;
     case SYS_WAIT_PID:
@@ -19165,6 +19183,11 @@ static void syscall_native_switch(struct exception_context *ctx) {
     case SYS_CLAIM:
         ctx->regs[0] = (u64)sys_claim_handler(ctx->regs[0], ctx->regs[1], ctx->regs[2],
                                               ctx->regs[3], ctx->regs[4]);
+        return;
+
+    case SYS_VECTOR_IO:
+        ctx->regs[0] = (u64)sys_vector_io_handler(ctx->regs[0], ctx->regs[1], ctx->regs[2],
+                                                  ctx->regs[3], ctx->regs[4]);
         return;
 
     case SYS_SET_NONBLOCK:

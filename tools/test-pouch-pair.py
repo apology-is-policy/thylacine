@@ -12,7 +12,7 @@ MUTANTS={
  'pair-peer-no-socket':(G,'__pouch_pair_joined(&p) == 0)\n\t\t\terrno = ENOPROTOOPT','__pouch_pair_joined(&p) == 0)\n\t\t\terrno = ENOTSOCK'),
  'any-file-is-a-pair':(P,'!S_ISSOCK(st.st_mode)','0'),
  'packet-split':(P,' || p.type != SOCK_STREAM',''),
- 'long-write-once':(P,'while (done < len) {','if (done < len) {'),
+ 'long-write-once':(P,'at += (size_t)r;','at = iov[i].iov_len;'),
  'long-write-loses-count':(P,'return done ? (ssize_t)done : -1;','return -1;'),
  'write-emsgsize':('src/unistd/write.c','errno == EMSGSIZE','0'),
  'dontwait-on-the-callers':(M,'int own = fcntl(fd, F_DUPFD_CLOEXEC, 0);','int own = fd;'),
@@ -23,8 +23,12 @@ MUTANTS={
  'nosignal-heard':(M,'(flags & MSG_NOSIGNAL) && silent_epipe(fd)','0 && silent_epipe(fd)'),
  'nosignal-always-looks':(M,'if (h == SIG_DFL || h == SIG_IGN) return 0;','(void)h;'),
  'packet-keeps-the-rest':(M,'if (want >= largest) return readv(fd, iov, cnt);','return readv(fd, iov, cnt);'),
+ 'packet-end-short':(M,'largest - want);','largest - want - 1);'),
+ 'end-one-entry':('src/unistd/_pouch_iov.c','for (; n; k++) {','for (; n && !k; k++) {'),
+ 'vector-emsgsize':('src/unistd/_pouch_iov.c','errno == EMSGSIZE','0'),
+ 'vector-long-first':(P,'for (int i = 0; i < cnt; i++) {','for (int i = 0; i < cnt && i < 1; i++) {'),
  'cut-unsaid':(M,'*cut = 1;',''),
- 'cut-length':(M,'if (!(flags & MSG_TRUNC)) r = (ssize_t)want;',''),
+ 'cut-length':(M,'return flags & MSG_TRUNC ? r : (ssize_t)want;','return r;'),
  'waitall-one-read':(M,'at < iov[i].iov_len; )','at < 1; )'),
  'waitall-loses-count':(M,'if (r < 0) return got ? (ssize_t)got : -1;','if (r < 0) return -1;'),
  'peek-taken':(M,'if (flags & ~known)','if (0 & known)'),
@@ -78,12 +82,14 @@ int mock_fstat(int, struct stat *);
 int mock_fcntl(int, int, ...);
 int mock_poll(struct pollfd *, nfds_t, int);
 #define SC(x) ((long)(x))
-#define SEL(_1,_2,_3,_4,N,...) N
-#define __syscall(...) SEL(__VA_ARGS__,S3,S2,S1,S0,)(__VA_ARGS__)
-#define S1(n,a) mock_syscall(n,SC(a),0L,0L)
-#define S2(n,a,b) mock_syscall(n,SC(a),SC(b),0L)
-#define S3(n,a,b,c) mock_syscall(n,SC(a),SC(b),SC(c))
+#define SEL(_1,_2,_3,_4,_5,_6,N,...) N
+#define __syscall(...) SEL(__VA_ARGS__,S5,S4,S3,S2,S1,S0,)(__VA_ARGS__)
+#define S1(n,a) mock_syscall(n,SC(a),0L,0L,0L,0L)
+#define S2(n,a,b) mock_syscall(n,SC(a),SC(b),0L,0L,0L)
+#define S3(n,a,b,c) mock_syscall(n,SC(a),SC(b),SC(c),0L,0L)
+#define S5(n,a,b,c,d,e) mock_syscall(n,SC(a),SC(b),SC(c),SC(d),SC(e))
 #define __syscall2 __syscall
+#define __syscall_cp __syscall
 #define syscall_cp(...) mock_ret(__syscall(__VA_ARGS__))
 #define __syscall_ret mock_ret
 #define fstat mock_fstat
@@ -115,7 +121,7 @@ for f in files+['src/internal/_pouch_net.h','src/internal/_pouch_pair.h','src/in
 (o/'inputs.json').write_text(json.dumps({str(q):hashlib.sha256(q.read_bytes()).hexdigest() for q in inputs},indent=2)+'\n')
 sdk=['-isysroot',subprocess.check_output(['xcrun','--show-sdk-path'],text=True).strip()] if platform.system()=='Darwin' else []
 for opt in ('0','2'):
- exe=o/('test-O'+opt);cmd=[a.cc,*sdk,'-D_GNU_SOURCE','-O'+opt,'-g','-fsanitize=address,undefined','-Wall','-Wextra','-Wno-unused-parameter','-Wno-sign-compare','-Wno-missing-field-initializers','-Werror','-I'+str(o),*cs,str(test),'-o',str(exe)]
+ exe=o/('test-O'+opt);cmd=[a.cc,*sdk,'-D_GNU_SOURCE','-O'+opt,'-g','-fsanitize=address,undefined','-Wall','-Wextra','-Wno-unused-parameter','-Wno-sign-compare','-Wno-missing-field-initializers','-Werror','-I'+str(o),'-I'+str(test.parent),*cs,str(test),'-o',str(exe)]
  (o/f'compile-O{opt}.json').write_text(json.dumps(cmd)+'\n')
  with (o/f'compile-O{opt}.log').open('w') as log:subprocess.run(cmd,stdout=log,stderr=subprocess.STDOUT,check=True)
  result=subprocess.run([str(exe)],capture_output=True,text=True,timeout=60);(o/f'run-O{opt}.log').write_text(result.stdout+result.stderr);print(result.stdout,end='')

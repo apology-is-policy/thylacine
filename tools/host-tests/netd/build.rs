@@ -59,6 +59,7 @@ fn run(c: &mut Command) {
 fn main() {
     println!("cargo:rerun-if-changed=pouch");
     println!("cargo:rerun-if-changed=../pouch-net.c");
+    println!("cargo:rerun-if-changed=../pouch-vector.h");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=POUCH_MUSL");
     if std::env::var_os("CARGO_FEATURE_POUCH").is_none() {
