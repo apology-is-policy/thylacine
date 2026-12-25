@@ -81,6 +81,8 @@ Boot three: 3004 of 3004. It then stops in user space, at `pouch-hello-malloc`, 
 
 **Main twice more, and both branches boot whole on it** (09:49Z to 10:05Z). Main went to a62fe9f91 with netd's cures and the kernel's half of switching off. A trial merge gave twenty conflicts, most in netd; main had resolved those already on the socket branch, so that branch went in first (7da5c996a) and main after it (3c9d4b6e6), with one generated view in conflict. The numbers handed out meanwhile (capability bit 15, process flag 27) were free here. On the Pi: `leda-next` before that merge 3004 of 3004 (ea2dda60f), `room-first` after it 3024 of 3024 (2c932f70e), every probe after the suite green in both. The programs on the Pi are of this morning's image, older than main's new ones, and `leda-next` itself has not booted since the last merge.
 
+**The operator decided three things** (11:03Z). The text of ARCH 21.13 is approved, so `room-first` waits for nothing but its turn behind the follow-ups. The page allocator's stock of 2 MiB blocks for each CPU goes, and the single pages stay (ARCH 6.3). And two bugs of WebKit's own are written up as a draft for them to read and send; nothing was sent. For the draft both were read again in WebKit's main of today, where they still are. That gave one thing the notes did not have: on Apple's systems the lock that is taken twice is of a kind that ends the process instead of hanging it.
+
 ---
 ## 2026-12-24, from 17:26Z (leda): the follow-ups' last boot, and WebKit's patches meet the kernel that landed
 
