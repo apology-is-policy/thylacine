@@ -61,6 +61,8 @@ struct tt_reader {
     bool          masks;    // the thread masks the tty family before it reads
     bool          verdict;  // it has just been told that it is behind, and acts on that
     int           tid;
+    bool          unwound;  // the read has ended for a caught note, which is
+    u32           claim;    //   this thread's to deliver
     u32           state;    // 1 in the read, 2 back from it (RELEASE)
     long          rc;
     volatile bool exited;
@@ -373,6 +375,8 @@ static void tt_read_entry(void *arg) {
     r->rc = r->verdict ? proc_job_read_behind(current_thread(), r->sp)
                        : dev9p.read(r->sp, r->buf, (long)sizeof(r->buf), (s64)r->off);
     current_thread()->note_interruptible = false;
+    r->unwound = current_thread()->note_call_unwound;
+    r->claim   = current_thread()->note_claim;
     __atomic_store_n(&r->state, 2u, __ATOMIC_RELEASE);
     test_thread_park_terminal(&r->exited);
 }
@@ -781,6 +785,7 @@ static const char *tt_ends_for_a_handler(struct tt *f, u32 asks) {
     TT(tt_continue(f), "the continue does");
     TT_SOON(tt_returned(&f->r) || f->r.p->stop_report != 0, "the reader goes on");
     TT(tt_returned(&f->r) && f->r.rc == -T_E_INTR, "and makes way for the handler");
+    TT(f->r.unwound && f->r.claim != 0u, "which this thread runs, and the call can start again after it");
     TT(f->r.p->job_stop_req == 0 && f->r.p->stop_report == 0, "without another stop");
     TT(tt_notes(f->r.p, NOTE_NAME_TTY_TTIN) == 0 && tt_seen(&f->asks) == asks, "or another question");
     return NULL;

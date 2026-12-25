@@ -313,7 +313,7 @@ static struct KObj_DMA *dma_create_body(size_t size, size_t max_size, enum dma_s
             // and the object is never returned, so nothing would ever free it.
             dma_free_blocks(k, i);
             account_refund(payer, CLASS_ALLOC, unmarked);
-            account_refused(payer, CLASS_ALLOC);
+            account_refused(payer);
             kfree(k);
             return dma_refuse(err, -T_E_NOMEM);
         }

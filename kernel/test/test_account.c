@@ -545,7 +545,9 @@ void test_account_child_costs_its_parent_meta(void) {
     (void)image_cache_evict_idle_for_test();
     u32 room = capacity_pool_pages() - capacity_pool_charged();
     capacity_pool_park_for_test(room);
+    u64 told = parent->refused;
     struct MemoryAccount *refused = account_child_as(parent, false);
+    told = parent->refused - told;
     u64 meta_refused = meta_of(parent);
     struct MemoryAccount *exempt = account_child_as(parent, true);
     u64 meta_exempt = meta_of(parent);
@@ -553,6 +555,7 @@ void test_account_child_costs_its_parent_meta(void) {
     if (exempt) account_unref(exempt);
     TEST_ASSERT(refused == NULL, "a full pool refuses an ordinary payer");
     TEST_EXPECT_EQ(meta_refused, 0u, "and charges nothing");
+    TEST_EXPECT_EQ(told, 1u, "and the payer can poll for it");
     TEST_ASSERT(exempt != NULL, "control: the TCB is counted, never refused");
     TEST_EXPECT_EQ(meta_exempt, 1u, "so it does land");
     TEST_EXPECT_EQ(meta_of(parent), 0u, "and comes back");

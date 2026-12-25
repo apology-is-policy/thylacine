@@ -38,9 +38,10 @@ reads each class up to that limit and no further, and the pool only for a RAM cl
 overstate the room. `level`, `limiting`, `headroom` and `reclaim_target` speak of one limit, the one at the
 highest level and among equals with the least room, and `limiting` is ALLOC for the pool. `reclaim_target` is what
 would have to be freed there for NORMAL. `generation` is compared for equality only: another value than before
-means that a level changed or a request was refused. It is never 0. `retained_after_exit` and `awaiting_device`
-are 0. `poll` on the handle is POLLIN while the generation is not the one that the last QUERY through it returned,
-and before the first. A version-2 query is
+means that a level changed, a limit came or went, or a request was refused. It is the account's own count, so two
+accounts under one limit differ, and it is never 0. `retained_after_exit` and `awaiting_device`
+are 0. `poll` on the handle is POLLIN while the generation is not the one that the last QUERY through it returned and
+that QUERY is 10 ms old, and before the first; a poll that comes sooner ends when it is. A version-2 query is
 answered in version 2: the version-1 record, its header saying version 2 and 192 bytes, then the
 fid triple, whose `used` is the 9P fid slots charged to the account and its descendants (a count,
 not bytes), `reserved` 0, and `limit` `ACCOUNT_LIMIT_NONE` while the count refuses nothing

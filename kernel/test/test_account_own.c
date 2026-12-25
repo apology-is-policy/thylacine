@@ -277,10 +277,12 @@ static const char *own_device_memory(struct MemoryAccount *a) {
     OC(own_limit(a, CLASS_ALLOC, base + OWN_DMA_PAGES), "what it takes");
     static const enum hw_fault dry[] = { HW_FAULT_OOM, HW_FAULT_OOM_LATER };     // the first block, the second
     for (u32 i = 0; i < 2u; i++) {
+        u64 told = a->refused;
         (void)hw_create_fault_arm_for_test(dry[i], self);
         k = kobj_dma_create_gpu_bo(OWN_DMA_SIZE, &err);
         OC(!hw_create_fault_arm_for_test(dry[i], NULL) && !k && err == -T_E_NOMEM, "without memory for a block");
         OC(USED(a) == base && kobj_dma_live_count() == made, "is not charged");
+        OC(a->refused == told + 1u, "and can be polled for");
     }
     OC((k = kobj_dma_create_gpu_bo(OWN_DMA_SIZE, &err)) && USED(a) == base + OWN_DMA_PAGES, "is had, and no more");
     kobj_dma_unref(k);

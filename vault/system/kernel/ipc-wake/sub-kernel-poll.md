@@ -34,7 +34,7 @@ client's lock are deferred past it (Concurrency below).
 ## Contract
 
 - **Memory accounts** (MM-3a): `KOBJ_ACCOUNT` goes to `account_poll`, POLLIN while the account's generation is not the
-  one last read through the handle ([[sub-kernel-accounts]]). All of them share one static hook list, walked by a kernel
+  one last read through the handle, and that read 10 ms old: before that it names the time as due ([[sub-kernel-accounts]]). All of them share one static hook list, walked by a kernel
   thread at most once in 10 ms, so a wake is often another account's and the pass finds nothing.
 - **Interrupt handles** (2026-12-25, `dec-2026-12-25-pollable-waits`): `KOBJ_IRQ` goes to
   `kobj_irq_poll`, with `RIGHT_SIGNAL` or POLLNVAL. Its list is walked by an interrupt handler, so it

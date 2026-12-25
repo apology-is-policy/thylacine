@@ -1205,6 +1205,7 @@ poller, two objects, a clock. An object is ready at a time that nobody announces
 | Spec | Code |
 |---|---|
 | `Ask(o)` (sample, hook and time in one step) | `pci_irq_ready_locked` under `rendez.lock` (from `kobj_irq_poll`); `proc_seat_poll` under `g_proc_table_lock`; both call `poll_waiter_due` |
+| the same for an account | `account_poll`: the hook, then the sample under the tree lock, then the time, which is 10 ms after the last read and so only moves later (SHARED-MEMORY-ACCOUNTING 18) |
 | a last pass names no time | `poll_waiter_due` with a NULL `pw` |
 | `Begin` (hooks off, times cleared) | `poll_unhook_all` in `kernel/poll.c`, then `poll_expired` |
 | `Park` / `ParkEnd` | `poll_first_due` and the two comparisons before `tsleep_noteintr` in `sys_poll_for_proc_spoors` |
@@ -1429,27 +1430,32 @@ load-bearing invariant is I-9's deferred poll-wake (`cons_poll.tla`), not I-20.
 
 ## pressure.tla -- who is told that a level of memory pressure has changed (2026-12-25)
 
-Status: **written beside the mechanism (SHARED-MEMORY-ACCOUNTING 18), not run yet.** One limit, two chargers, a poller,
-another program that only asks, and the teller.
+Status: **written beside the mechanism (SHARED-MEMORY-ACCOUNTING 18), not run yet.** One limit with its three levels, one
+or two who charge, refund and are refused, a poller, another program that only asks, and the teller.
 
 | Spec | Code |
 |---|---|
 | `Move` / `Look` / `Cross` / `Done` | `charge` or `account_refund`: the count, `pressure_rose` or `pressure_fell`, `pressure_cross`, `pressure_deliver` |
 | `Take` / `Judge` / `Fall` | `pressure_judge` under the tree lock, for an account (`judge`) and for the pool (`judge_pool`) |
 | `Again` | the end of `pressure_judge`: `pressure_moved` with the count read once more |
-| `Drop` / `Decide` | `generations`, `account_tree_unlock` and its `pressure_deliver`; then `account_poll`'s answer |
+| `Refuse` / `Refused` | `refused` in `kernel/account.c`: the count, then `pressure_tell`; `Done` is the `pressure_deliver` after it |
+| `Drop` / `Decide` | the end of `look`, `account_tree_unlock` and its `pressure_deliver`; then `account_poll`'s answer, with `poll_waiter_due` as `timed` |
 | `Register` | `pressure_watch`, before `look` in `account_poll` |
 | `Check` / `Clear` / `Walk` | `pressure_teller_main` |
 
 | Config | Checked | Result | Distinct |
 |---|---|---|---|
 | `pressure.cfg` | `TypeOk`, `NothingMissed`, `Rested` | clean | not run yet |
+| `pressure_beside.cfg` | the same | clean | not run yet |
+| `pressure_levels.cfg` | the same | clean | not run yet |
 | `pressure_reached.cfg` | `Reached` | red on purpose | -- |
 | `pressure_one_look_buggy.cfg` | `NothingMissed` | violation | -- |
 | `pressure_clears_late_buggy.cfg` | `NothingMissed` | violation | -- |
 | `pressure_looks_first_buggy.cfg` | `NothingMissed` | violation | -- |
 | `pressure_quiet_judge_buggy.cfg` | `NothingMissed` | violation | -- |
 | `pressure_blind_clear_buggy.cfg` | `NothingMissed` | violation | -- |
+| `pressure_tells_first_buggy.cfg` | `NothingMissed` | violation | -- |
+| `pressure_no_due_buggy.cfg` | `NothingMissed` | violation | -- |
 
 `specs/check-pressure.sh` checks every verdict.
 

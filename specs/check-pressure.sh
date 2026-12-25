@@ -15,7 +15,9 @@ trap 'rm -rf "$TMP"' EXIT
 STAMP="$TMP/stamp"; : > "$STAMP"
 
 # clean: cfg, expected distinct states ("-" = do not pin)
-CLEAN="pressure:-"
+CLEAN="pressure:-
+pressure_beside:-
+pressure_levels:-"
 
 # red: cfg, invariant that must be the one reported ("~Name" = a temporal
 # property, which TLC reports in its own words)
@@ -24,7 +26,9 @@ pressure_one_look_buggy:NothingMissed
 pressure_clears_late_buggy:NothingMissed
 pressure_looks_first_buggy:NothingMissed
 pressure_quiet_judge_buggy:NothingMissed
-pressure_blind_clear_buggy:NothingMissed"
+pressure_blind_clear_buggy:NothingMissed
+pressure_tells_first_buggy:NothingMissed
+pressure_no_due_buggy:NothingMissed"
 
 run() {  # $1 = cfg basename -> sets RC, LOG and GOT (distinct states)
     LOG="$TMP/$1.log"

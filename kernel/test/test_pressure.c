@@ -14,7 +14,9 @@
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
 
+#include "../../arch/arm64/exception.h"
 #include "../../arch/arm64/timer.h"
+#include "../../arch/arm64/uaccess.h"
 #include "../../mm/phys.h"
 
 #define PC(c, msg) do { if (!(c)) { error = msg; goto done; } } while (0)
@@ -112,16 +114,15 @@ void test_pressure_a_level_is_left_later_than_it_is_entered(void) {
         cls = classes[k];
         PC(limit(o.up, cls, LIM), "a limit");
         u32 level = ACCOUNT_NORMAL;
-        u64 seen = gen(o.a);
+        u64 seen = gen(o.a), sibs = gen(o.b);
         for (u32 i = 0; i < sizeof(walk) / sizeof(walk[0]); i++) {
             if (walk[i].to > at) account_charge(o.a, cls, walk[i].to - at);
             else                 account_refund(o.a, cls, at - walk[i].to);
             at = walk[i].to;
             struct account_query q = ask(o.a), sib = ask(o.b);
             PC(q.level == walk[i].level, "the level that this much gives");
-            PC(sib.level == q.level && sib.generation == q.generation, "and a sibling under the limit reads it");
-            PC((q.generation != seen) == (q.level != level), "the generation rises with a change alone");
-            PC(q.generation >= seen, "and never falls");
+            PC(q.generation == seen + (q.level != level), "the generation rises by one with a change alone");
+            PC(sib.level == q.level && sib.generation == sibs + (q.level != level), "and a sibling's under the limit");
             if (q.level != ACCOUNT_NORMAL) {
                 PC(q.limiting == cls, "the class is named");
                 PC(q.headroom == (LIM - at) << PAGE_SHIFT, "with its room");
@@ -131,6 +132,7 @@ void test_pressure_a_level_is_left_later_than_it_is_entered(void) {
             }
             level = q.level;
             seen = q.generation;
+            sibs = sib.generation;
         }
         PC(limit(o.up, cls, ACCOUNT_LIMIT_NONE), "the limit goes");
     }
@@ -172,7 +174,8 @@ done:
     TEST_ASSERT(error == NULL, error);
 }
 
-// Who hears of a refusal: whoever reads the limit that refused, and always the one that asked.
+// Who hears of a refusal: whoever reads the limit that refused, and always the one that asked. The
+// pool's is the asker's alone: neither a sibling's nor anybody's below it.
 void test_pressure_a_refusal_is_heard_where_it_was_made(void) {
     struct press o;
     const char *error = NULL;
@@ -209,15 +212,25 @@ void test_pressure_a_refusal_is_heard_where_it_was_made(void) {
     capacity_pool_park_for_test(parked);
     capacity_reclaim_fn was = capacity_swap_reclaim_for_test(NULL);
     a = gen(o.a), b = gen(o.b);
+    u64 up = gen(o.up);
     u32 level = ask(o.b).level;
     got = alloc_user_pages_for(o.a, 0, 0, false);
     u64 a2 = gen(o.a), b2 = gen(o.b);
+    bool aside = account_reserve(o.b, CLASS_ALLOC, 1, false);
+    u64 b3 = gen(o.b);
+    struct page *above = alloc_user_pages_for(o.up, 0, 0, false);
+    u64 up2 = gen(o.up), a3 = gen(o.a), b4 = gen(o.b);
     (void)capacity_swap_reclaim_for_test(was);
     capacity_pool_unpark_for_test(parked);
+    if (above) free_pages(above, 0);
+    if (aside) account_unreserve(o.b, CLASS_ALLOC, 1);
     PC(level == ACCOUNT_CRITICAL, "a full pool is CRITICAL for whoever has no limit");
     PC(got == NULL, "and it refuses");
     PC(a2 == a + 1u, "the one that asked hears of it");
     PC(b2 == b, "and its sibling does not");
+    PC(!aside && b3 == b + 1u, "nor can a page be set aside, which is told as well");
+    PC(!above && up2 == up + 1u, "the one above both hears of its own");
+    PC(a3 == a2 && b4 == b3, "and nobody below it does");
     PC(ask(o.b).level == ACCOUNT_NORMAL, "the pool has room again");
 done:
     if (got) free_pages(got, 0);
@@ -226,7 +239,9 @@ done:
     TEST_ASSERT(error == NULL, error);
 }
 
-// A limit that comes or goes changes how far up an account reads. No generation comes back.
+// A limit that comes or goes changes how far up an account reads. No generation comes back, and none
+// is more than the looks that were made. In these 400 steps the counters that are read add up to the
+// same several times while they are other ones.
 void test_pressure_no_generation_comes_back(void) {
     struct press o;
     const char *error = NULL;
@@ -254,18 +269,32 @@ void test_pressure_no_generation_comes_back(void) {
         PC(limit(at[which], CLASS_ALLOC, on[which] ? ACCOUNT_LIMIT_NONE : 8u << which), "a limit comes or goes");
         on[which] = !on[which];
         u64 now = gen(o.a);
-        PC(which == 1u && on[0] ? now == seen : now > seen, "it rises when what the account reads has changed");
+        PC(now == seen + !(which == 1u && on[0]), "it rises by one when what the account reads has changed");
         seen = now;
         for (u32 k = (x >> 20) & 3u; k; k--) {
-            account_refused(at[k & 1u], CLASS_ALLOC);
+            account_refused(at[k & 1u]);
             now = gen(o.a);
-            PC(now == seen + 1u || ((k & 1u) && on[0] && now == seen), "and with each refusal it can read of");
+            PC(now == seen + !(k & 1u), "and with each refusal of its own");
             seen = now;
         }
     }
 done:
     error = press_end(&o, error);
     TEST_ASSERT(error == NULL, error);
+}
+
+// Taking a threshold down is for the one who crossed that one: by then a judgement may have put
+// another up, for which the count that crossed the old one says nothing.
+void test_pressure_a_threshold_put_up_since_stays_up(void) {
+    struct pressure p = { .rise = TO_CRITICAL };
+    u64 told = pressure_told_for_test();
+    pressure_cross(&p.rise, TO_WARNING);
+    TEST_EXPECT_EQ(p.rise, (u64)TO_CRITICAL, "the new threshold stands");
+    TEST_EXPECT_EQ(pressure_told_for_test(), told, "and nothing is told");
+    pressure_cross(&p.rise, TO_CRITICAL);
+    TEST_EXPECT_EQ(p.rise, 0ull, "control: the one that was crossed goes");
+    TEST_EXPECT_EQ(pressure_told_for_test(), told + 1u, "and is told");
+    pressure_deliver();
 }
 
 // ---- poll ------------------------------------------------------------------------------------
@@ -284,6 +313,8 @@ static void poll_for_ever(void *arg) {
     __atomic_store_n(&g_presult, r, __ATOMIC_RELEASE);
 }
 
+#define POLL_MS 1000      // far more than any of these polls takes
+
 void test_pressure_poll_says_what_is_unread(void) {
     struct Proc *p = proc_alloc();
     TEST_ASSERT(p != NULL, "a Proc");
@@ -296,18 +327,22 @@ void test_pressure_poll_says_what_is_unread(void) {
     struct pollfd q[1] = { { .fd = h, .events = POLLIN } };
     TEST_EXPECT_EQ(sys_poll_for_proc(p, q, 1, 0), 1L, "nothing has been read yet");
     TEST_EXPECT_EQ((s64)q[0].revents, (s64)POLLIN, "so there is something to read");
+    u64 at = timer_now_ns();
     account_seen(a, gen(a));
     TEST_EXPECT_EQ(sys_poll_for_proc(p, q, 1, 0), 0L, "once read, there is not");
     account_charge(a, CLASS_ALLOC, TO_WARNING);
-    s64 up = sys_poll_for_proc(p, q, 1, 0), still = sys_poll_for_proc(p, q, 1, 0);
+    s64 up = sys_poll_for_proc(p, q, 1, POLL_MS);
+    bool waited = timer_now_ns() - at >= PRESSURE_WALK_GAP_NS;
+    s64 still = sys_poll_for_proc(p, q, 1, 0);
     q[0].events = POLLOUT;
     s64 unasked = sys_poll_for_proc(p, q, 1, 0);
     q[0].events = POLLIN;
     account_seen(a, gen(a));
     s64 read = sys_poll_for_proc(p, q, 1, 0);
     account_refund(a, CLASS_ALLOC, TO_WARNING);
-    s64 down = sys_poll_for_proc(p, q, 1, 0);
+    s64 down = sys_poll_for_proc(p, q, 1, POLL_MS);
     TEST_EXPECT_EQ(up, 1L, "a level that rose is ready");
+    TEST_ASSERT(waited, "once the last read is old enough, which ends the poll by itself");
     TEST_EXPECT_EQ(still, 1L, "and stays so until it is read");
     TEST_EXPECT_EQ(unasked, 0L, "whoever did not ask is not told");
     TEST_EXPECT_EQ(read, 0L, "then it is not");
@@ -317,8 +352,98 @@ void test_pressure_poll_says_what_is_unread(void) {
     proc_free(p);
 }
 
-// What ends a poll that has no end. Each is done once the poller is asleep, and undone after.
-enum { BY_CHARGE, BY_REFUND, BY_RESERVE, BY_REFUSAL, BY_LIMIT, BY_POOL, BY_POOL_BACK, CAUSES };
+// A program that is refused without end does not keep the one that watches it from sleeping: each
+// turn of poll and read takes as long as the teller rests.
+void test_pressure_a_watcher_rests_between_two_reads(void) {
+    struct Proc *p = proc_alloc();
+    struct MemoryAccount *a = p ? account_child(account_root()) : NULL;
+    TEST_ASSERT(a != NULL, "a Proc and an account");
+    account_ref(a);
+    hidx_t h = handle_alloc_cloexec(p, KOBJ_ACCOUNT, RIGHT_READ | RIGHT_WRITE, a, true);
+    TEST_ASSERT(h >= 0, "its handle");
+    struct pollfd q[1] = { { .fd = h, .events = POLLIN } };
+    u32 turns = 0, unheard = 0;
+    u64 t0 = timer_now_ns(), took;
+    account_seen(a, gen(a));
+    do {
+        account_refused(a);
+        if (sys_poll_for_proc(p, q, 1, POLL_MS) == 1) turns++;
+        else unheard++;
+        account_seen(a, gen(a));
+        took = timer_now_ns() - t0;
+    } while (took < 10u * PRESSURE_WALK_GAP_NS);
+    TEST_EXPECT_EQ(unheard, 0u, "it hears of each refusal");
+    TEST_ASSERT(turns >= 2u, "again and again");
+    TEST_ASSERT(turns <= took / PRESSURE_WALK_GAP_NS, "and sleeps between any two");
+    account_unref(a);
+    p->state = PROC_STATE_ZOMBIE;
+    proc_free(p);
+}
+
+// The question that userspace asks is what reads: through the handle, in either version of the
+// record, and not by the program itself, which would hide a change from the one that set its limit.
+static struct {
+    struct Proc *p;
+    struct MemoryAccount *a;
+    hidx_t h;
+    u64 va;
+    s64 rc[3], new, by_self, by_handle, by_handle2;
+} g_qh;
+static s64 query_call(s64 handle, u64 incarnation, u64 size) {
+    struct account_rec_hdr h = { .version = account_record_version(ACCOUNT_QUERY, size), .size = (u32)size,
+                                 .incarnation = incarnation };
+    if (uaccess_copy_out(g_qh.va, &h, sizeof(h)) != 0) return 1;
+    struct exception_context ctx;
+    for (int i = 0; i < 31; i++) ctx.regs[i] = 0;
+    ctx.regs[0] = (u64)handle;
+    ctx.regs[1] = ACCOUNT_QUERY;
+    ctx.regs[2] = g_qh.va;
+    ctx.regs[3] = size;
+    ctx.regs[8] = SYS_ACCOUNT;
+    TEST_SYSCALL_DISPATCH(&ctx);
+    return (s64)ctx.regs[0];
+}
+static s64 unread_now(void) {
+    struct pollfd q[1] = { { .fd = g_qh.h, .events = POLLIN } };
+    u64 t0 = timer_now_ns();
+    while (timer_now_ns() - t0 <= PRESSURE_WALK_GAP_NS) sched();        // no read is too fresh
+    return sys_poll_for_proc(g_qh.p, q, 1, 0);
+}
+static long query_legs(void *arg) {
+    (void)arg;
+    g_qh.new = unread_now();
+    g_qh.rc[0] = query_call(ACCOUNT_SELF, 0, sizeof(struct account_query));
+    g_qh.by_self = unread_now();
+    g_qh.rc[1] = query_call(g_qh.h, g_qh.a->incarnation, sizeof(struct account_query));
+    g_qh.by_handle = unread_now();
+    account_refused(g_qh.a);
+    g_qh.new += unread_now();
+    g_qh.rc[2] = query_call(g_qh.h, g_qh.a->incarnation, sizeof(struct account_query2));
+    g_qh.by_handle2 = unread_now();
+    return 0;
+}
+void test_pressure_a_query_through_the_handle_is_a_read(void) {
+    for (size_t i = 0; i < sizeof(g_qh); i++) ((u8 *)&g_qh)[i] = 0;
+    struct Proc *p = g_qh.p = test_caught_proc(/*linux_pheno=*/false);
+    bool made = p && test_proc_own_account(p);
+    if (made) {
+        account_ref(g_qh.a = p->account);
+        g_qh.h = handle_alloc_cloexec(p, KOBJ_ACCOUNT, RIGHT_READ | RIGHT_WRITE, g_qh.a, true);
+        g_qh.va = g_qh.h >= 0 ? test_user_pages(p, PAGE_SIZE) : 0;
+    }
+    struct test_caught_leg leg = test_caught_run(g_qh.va ? p : NULL, query_legs, NULL, NULL, NULL, false);
+    test_caught_proc_free(p, &leg);
+    TEST_ASSERT(made && g_qh.va && leg.joined, "a Proc with its own account's handle, and a thread of it");
+    for (u32 i = 0; i < 3u; i++) TEST_EXPECT_EQ(g_qh.rc[i], 0ll, "each question is answered");
+    TEST_EXPECT_EQ(g_qh.new, 2ll, "a handle that is new is ready, and one that was read and then has news");
+    TEST_EXPECT_EQ(g_qh.by_self, 1ll, "a program's question about itself reads nothing of the holder's");
+    TEST_EXPECT_EQ(g_qh.by_handle, 0ll, "the holder's does");
+    TEST_EXPECT_EQ(g_qh.by_handle2, 0ll, "in the longer record too");
+}
+
+// What ends a poll that has no end. Each is done once the poller is asleep and the teller too: what
+// this did before is told by then, and wakes nobody in the cause's place. Undone after.
+enum { BY_CHARGE, BY_REFUND, BY_RESERVE, BY_REFUSAL, BY_LIMIT, BY_FIRST_LIMIT, BY_POOL, BY_POOL_BACK, CAUSES };
 static bool cause(struct MemoryAccount *a, u32 which, u32 pool_room, bool undo) {
     switch (which) {
     case BY_CHARGE:
@@ -336,6 +461,8 @@ static bool cause(struct MemoryAccount *a, u32 which, u32 pool_room, bool undo) 
         return undo || !account_admit(a, CLASS_ALLOC, LIM);
     case BY_LIMIT:
         return undo || limit(a, CLASS_ALLOC, LIM / 2u);
+    case BY_FIRST_LIMIT:                // with nothing used, so no level changes
+        return undo || limit(a, CLASS_ALLOC, LIM);
     case BY_POOL:
         if (undo) capacity_pool_unpark_for_test(pool_room);
         else      capacity_pool_park_for_test(pool_room);
@@ -358,11 +485,11 @@ void test_pressure_a_change_ends_a_poll_that_has_no_end(void) {
     TEST_ASSERT(g_ph >= 0, "its handle");
     for (u32 which = 0; which < CAUSES && !error; which++) {
         unsigned cls = which == BY_RESERVE ? CLASS_DEVICE : CLASS_ALLOC;
-        bool pool = which == BY_POOL || which == BY_POOL_BACK;
-        u64 held = pool ? 0u : which == BY_REFUND ? FROM_WARNING + 1u : TO_WARNING - 1u;
+        bool open = which == BY_FIRST_LIMIT || which == BY_POOL || which == BY_POOL_BACK;
+        u64 held = open ? 0u : which == BY_REFUND ? FROM_WARNING + 1u : TO_WARNING - 1u;
         // All but a little, which the poller's own thread may need.
         u32 room = capacity_pool_pages() - capacity_pool_charged() - 256u;
-        TEST_ASSERT(limit(a, cls, pool ? ACCOUNT_LIMIT_NONE : LIM), "the limit, or none");
+        TEST_ASSERT(limit(a, cls, open ? ACCOUNT_LIMIT_NONE : LIM), "the limit, or none");
         if (which == BY_REFUND) {       // up to WARNING, and back to where one page less leaves it
             account_charge(a, cls, 1);
             account_charge(a, cls, held);
@@ -376,8 +503,9 @@ void test_pressure_a_change_ends_a_poll_that_has_no_end(void) {
         g_prevents = 0;
         __atomic_store_n(&g_presult, -999, __ATOMIC_RELEASE);
         if (!test_dying_start(&g_pslot, poll_for_ever, NULL, /*dead_now=*/false)) error = "start the poller";
-        TEST_YIELD_UNTIL_SOFT(test_dying_parked(&g_pslot));
+        TEST_YIELD_UNTIL_SOFT(test_dying_parked(&g_pslot) && pressure_teller_rests_for_test());
         if (!error && !test_dying_parked(&g_pslot)) error = "the poller sleeps: nothing is unread";
+        if (!error && !pressure_teller_rests_for_test()) error = "and the teller: nothing is to be told";
         bool did = cause(a, which, room, false);
         TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_presult, __ATOMIC_ACQUIRE) != -999);
         s64 rc = __atomic_load_n(&g_presult, __ATOMIC_ACQUIRE);
@@ -389,6 +517,7 @@ void test_pressure_a_change_ends_a_poll_that_has_no_end(void) {
             static const char *const missed[CAUSES] = {
                 "a charge past a threshold ends the poll", "a refund past one ends it",
                 "setting pages aside ends it", "a refusal ends it", "a lower limit ends it",
+                "a limit that comes ends it",
                 "a full pool ends it", "and a pool with room again ends it",
             };
             error = missed[which];

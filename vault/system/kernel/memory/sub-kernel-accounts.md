@@ -61,10 +61,13 @@ section 14 is the as-built statement; sections 3 and 4 are the design it serves.
   (I-39, [[sub-kernel-devproc]]).
 - A limit has a level, NORMAL, WARNING or CRITICAL, and an account reads the levels of the limits that bound
   it. The query's `level`, `limiting`, `headroom` and `reclaim_target` speak of one of them: the highest
-  level, and among equals the least room; the pool speaks as ALLOC. `generation` rises when one of those
-  levels changes and when a request is refused, is never 0 and never comes back to an earlier value.
+  level, and among equals the least room; the pool speaks as ALLOC. `generation` is the account's own count of
+  the looks that found one of those levels changed, a refusal it hears of, or a limit come or gone. It is never
+  0, rises by one, and never comes back to an earlier value.
 - `account_poll` is POLLIN while the generation is not the one that the last query through the control
-  handle returned (`account_seen`). A change that lands before or while the poller goes to sleep wakes it.
+  handle returned (`account_seen`) and that query is 10 ms old. A poll that is too early names the time
+  (`poll_waiter_due`) and ends then, so a watcher makes at most one turn of poll and query in 10 ms, whatever the
+  account it watches does. A change that lands before or while the poller goes to sleep wakes it.
 - A child costs its parent one `CLASS_META` page and the pool one page, until its last
   reference goes.
 
@@ -98,28 +101,32 @@ gives the version each operation's record size carries and `account_rec_hdr_ok` 
 header to it, so a version-1 caller still gets exactly its 168 bytes ([[abi-memory-account]]).
 
 **Levels (MM-3a, `kernel/pressure.c`).** `look` judges each class at its nearest limit, and the pool where a
-RAM class met none, then sums the generations. It runs in a query and in each pass of a poll.
+RAM class met none. It adds up those levels' counters and the account's `refused`, and compares the sum and
+`reads`, which names the levels, with what the last look left: if either differs the generation rises by one.
+Each counter only rises, so an equal sum over the same levels is an equal every one. It runs in a query and in
+each pass of a poll.
 `account_set_limits`, `account_reserve`, `account_unreserve` and `account_sponsor_reserved` judge too, since
 they move the limit or what is reserved. `pressure_judge` sets the level by section 8's fractions and leaves
-two thresholds, `rise` and `fall`, in terms of `used` alone; `judge` then reads `used` once more against them.
+two thresholds, `rise` and `fall`, in terms of `used` alone, and then reads `used` once more against them.
 `charge`, `account_refund` and the two retention halves compare what they leave with one threshold a level.
 Whoever crosses takes it down by compare-and-swap (0 is down) and sets `g_due`, and `pressure_deliver` calls
 the teller, a kproc thread, which clears `g_due`, walks the one list of all who poll an account, and rests 10 ms.
 So an unwatched level is told of once, and nothing is told while a threshold is down.
 
-A limit's refusal raises the generation of the account that refused, and the asker's own where a nearer limit
-hides that one from it (`limit_refused`), in `chain_fits` here and `unit_claim` in
-[[sub-kernel-retention]]. `account_refused` raises the asker's own, for the pool's refusals and the buddy's:
-`alloc_user_pages_for`, `account_reserve`, `thread_new`, `account_child_as`, `dma_create_body` and
-`sys_allocate_funded_for_proc`. When an account gets its first limit in a class, `account_set_limits` adds to
-its generation what it read above, the pool included, so that the sum below it does not fall.
+A limit's refusal is counted at the level that refused, for everybody who reads it, and in the asker's own
+`refused`, since a nearer limit may hide that level from it (`limit_refused`), in `chain_fits` here and
+`unit_claim` in [[sub-kernel-retention]]. `account_refused` counts in the asker's `refused` alone, for the pool's
+refusals and the buddy's: `alloc_user_pages_for`, `account_reserve`, `thread_new`, `account_child_as`,
+`dma_create_body` and `sys_allocate_funded_for_proc`. So no account above, beside or below hears of those. A limit
+that comes or goes counts at its level too, and is told.
 
 ## Data structures
 
 `struct MemoryAccount`: incarnation, parent, refs, depth, `used[ACCOUNT_CLASSES]` in
 pages, `limit[ACCOUNT_CLASSES]` in bytes with `ACCOUNT_LIMIT_NONE` for unset, `fids` in
-slots, a `struct pressure` (level, generation, two thresholds) for each class, and `seen`, the generation last
-read through the control handle. Each level's `used` and `fids` include its descendants'. The root and the system cache are
+slots, a `struct pressure` (level, counter, two thresholds) for each class, `refused`, `generation` with the
+`heard` and `reads` of the last look, and `seen` and `seen_at`, the generation last read through the control handle
+and when. Each level's `used` and `fids` include its descendants'. The root and the system cache are
 static, with incarnations 1 and 2, and start with a reference nothing drops.
 
 `struct page` keeps its 48 bytes. `holder` is a union of `slab_cache` and `sponsor`, and
@@ -139,9 +146,9 @@ pages reserved is counted in `account_unpaired`.
 
 ## Concurrency
 
-A charge on a chain where nobody set a limit takes no lock. Every field but `refs`, `used`,
-`reserved`, `fids`, `limit`, `pressure` and `seen` is immutable once the account can be reached, so the walk up needs nothing, and
-depth bounds it. `used` is sequentially consistent since MM-3a, as are the thresholds: a charge writes `used` and
+A charge on a chain where nobody set a limit takes no lock. The walk up needs nothing, for
+`incarnation`, `parent` and `depth` are immutable once the account can be reached, and depth bounds it. `refused` is
+counted with no lock and before it is told; `generation`, `heard` and `reads` change under the tree lock alone. `used` is sequentially consistent since MM-3a, as are the thresholds: a charge writes `used` and
 reads a threshold, a judgement writes the threshold and reads `used`, and one of the two has to see the other. That
 second look is the last line of `pressure_judge`, which reads the count itself, so no judgement can be without it
 ([[spec-pressure]], `pressure.a_charge_beside_a_judgement_is_not_missed`).

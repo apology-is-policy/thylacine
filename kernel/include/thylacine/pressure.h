@@ -19,7 +19,7 @@ struct poll_waiter;
 struct pressure {
     u32 level;      // ACCOUNT_NORMAL, _WARNING, _CRITICAL; under the tree lock
     u32 pad;
-    u64 gen;        // how often the level has changed or its limit has refused; never falls
+    u64 gen;        // how often the level has changed, or its limit refused, come or gone
     u64 rise;       // tell when what is counted reaches this; 0 while there is nothing to tell
     u64 fall;       // tell when what is counted falls below this; 0 likewise
 };
@@ -38,7 +38,10 @@ void pressure_judge(struct pressure *p, u64 limit, u64 reserved, const u64 *coun
 // No limit any more: NORMAL, and nothing to tell. Under the tree lock.
 void pressure_clear(struct pressure *p);
 
-// `p`'s generation rises, and whoever polls is to be told. Takes no lock.
+// Something has changed that a poll asks about, and whoever polls is to be told: after the change
+// can be read, and with pressure_deliver to follow. Takes no lock, and neither does the bump, which
+// is a change of `p`'s and its telling.
+void pressure_tell(void);
 void pressure_bump(struct pressure *p);
 
 void pressure_cross(u64 *threshold, u64 seen);
@@ -65,13 +68,15 @@ void pressure_deliver(void);
 // Registers `pw` with everybody who is told. Before the sample, as every poll does.
 void pressure_watch(struct poll_waiter *pw);
 
-// The teller. At most one walk of the waiters in PRESSURE_WALK_GAP_NS, whatever flaps.
+// The teller. At most one walk of the waiters in PRESSURE_WALK_GAP_NS, whatever flaps, and a poll
+// on an account finds something at most once in that time after a read (account_poll).
 #define PRESSURE_WALK_GAP_NS 10000000ull
 void pressure_teller_main(void);
 
 #ifdef KERNEL_TESTS
 u64 pressure_walks_for_test(void);     // of the waiters, by the teller
 u64 pressure_told_for_test(void);      // a level changed, a threshold crossed or a request refused
+bool pressure_teller_rests_for_test(void);  // asleep with nothing to tell, and not between two walks
 // Calls `fn` once, in the next judgement of `p`, between its look at the count and the thresholds.
 // The tree lock is held there, so `fn` may count and compare and nothing else. NULL takes it back.
 void pressure_judge_hook_for_test(struct pressure *p, void (*fn)(void));

@@ -467,7 +467,7 @@ struct page *alloc_user_pages_for(struct MemoryAccount *sponsor, unsigned order,
     }
     if (!p) {
         account_refund(sponsor, CLASS_ALLOC, n);
-        account_refused(sponsor, CLASS_ALLOC);
+        account_refused(sponsor);
         return NULL;
     }
     // The tag rides the block's HEAD page: the descriptor the buddy keys

@@ -1170,27 +1170,36 @@ walks at most once in 10 ms, whatever flaps, so a program that flaps its own lev
 others a bounded number of looks. It is called with a wakeup, which is lawful under every lock
 except a run queue's. The tree lock stays a leaf: what is told under it is delivered by its unlock.
 
+**A watcher sleeps between two reads.** What is new is told once the last read is 10 ms old, and a
+poll that comes sooner ends by itself then. Without that, a program that asks for too much again and
+again would keep the one that watches it from ever sleeping, since a poll looks before it waits. A
+watcher can still be woken a hundred times a second, by each account that it watches.
+
 **Nobody misses a change.** The count and the thresholds are sequentially consistent, and a
 judgement reads the count again after it has put the thresholds up. So a charge that lands beside
 a judgement has met the new thresholds or is seen by that second look. A judgement that finds the
 level changed tells too, since it may have been made by a program that only asked, while another
-sleeps on the change. `specs/pressure.tla` has this, with a configuration for each of five ways to
-get it wrong.
+sleeps on the change. A refusal is counted before it is told. `specs/pressure.tla` has this, with a
+configuration for each of seven ways to get it wrong.
 
-**`generation` says that there is something unread.** It rises when a level changes and when a
-request is refused, and is never 0. It is the sum over what the account reads, so it never tells
-of a limit beyond the nearest. An account that gets a limit of its own takes up what it no longer
-reads, so no earlier value comes back. Compare it for equality: how far it rose means nothing.
+**`generation` says that there is something unread.** It is the account's own count of the looks that
+found something changed: a level that it reads, a refusal that it hears of, or a limit that came or
+went and with it how far up it reads. It is never 0, and it rises by one, so no earlier value comes
+back. A look adds up the counters of the levels it reads and of the account's own refusals, and
+compares the sum, and whose counters they were, with what the last look left. So it tells nothing of
+a limit beyond the nearest, and two accounts under one limit each have their own. Compare it for
+equality: how far it rose says only how often somebody looked.
 
 **A refusal is heard where it was made, and by the account that asked.** One by a limit raises that
-limit's generation, so everybody who reads the limit hears of it. An account with a nearer limit
-of its own does not read that one, and when it is the one refused its own generation rises too: the
+limit's counter, so everybody who reads the limit hears of it. An account with a nearer limit
+of its own does not read that one, and when it is the one refused it hears of that all the same: the
 room that it reads was more than it had. One by the pool or the page allocator, with room under
-every limit, raises the generation of the account that asked and no other: the rest read the
-pool's level, and a program that asks for too much again and again does not wake them.
+every limit, is counted on the account that asked and on no other, above it, beside it or below. The
+rest read the pool's level, and a program that asks for too much again and again tells them nothing.
 
 **`poll` on a `KOBJ_ACCOUNT` handle** answers `POLLIN` while the generation is not the one last
-read through that handle, so always before the first read. `ACCOUNT_QUERY` through the handle is
+read through that handle and that read is 10 ms old, so always before the first read. `ACCOUNT_QUERY`
+through the handle is
 that read; one through the self selector is not. There is one handle to an account, as it has no
 dup and no fork copies it, so what has been read is the account's own field.
 

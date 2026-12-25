@@ -11,6 +11,7 @@
 #include <thylacine/spinlock.h>
 #include <thylacine/thread.h>
 
+#include "../arch/arm64/timer.h"
 #include "../mm/phys.h"
 #include "../mm/slub.h"
 
@@ -98,7 +99,7 @@ struct MemoryAccount *account_child_as(struct MemoryAccount *parent, bool exempt
     }
     if (!a) {
         account_refund(parent, CLASS_META, ACCOUNT_META_PAGES);
-        account_refused(parent, CLASS_META);
+        account_refused(parent);
         return NULL;
     }
     a->incarnation = __atomic_fetch_add(&g_account_incarnation, 1u, __ATOMIC_RELAXED);
@@ -160,9 +161,16 @@ void account_charge(struct MemoryAccount *a, unsigned cls, u64 pages) {
     pressure_deliver();
 }
 
-void account_refused(struct MemoryAccount *a, unsigned cls) {
+// `a` has been refused something; pressure_deliver is still owed. Counted before it is told, so
+// whoever the teller wakes for it finds it.
+static void refused(struct MemoryAccount *a) {
+    __atomic_fetch_add(&a->refused, 1u, __ATOMIC_SEQ_CST);
+    pressure_tell();
+}
+
+void account_refused(struct MemoryAccount *a) {
     if (!a) return;
-    pressure_bump(&a->pressure[cls]);
+    refused(a);
     pressure_deliver();
 }
 
@@ -243,20 +251,14 @@ static bool reaches_pool(const struct MemoryAccount *up, unsigned cls) {
     return up->limit[cls] == ACCOUNT_LIMIT_NONE && cls != CLASS_DEVICE;
 }
 
-static u64 generation_at(const struct MemoryAccount *a, unsigned cls) {
-    return __atomic_load_n(&a->pressure[cls].gen, __ATOMIC_SEQ_CST);
+// Which levels a look of an account's has read, eight bits a class: how deep its nearest limit is,
+// which names one ancestor, and whether it reaches the pool.
+static u64 read_at(const struct MemoryAccount *up, unsigned cls) {
+    return (((u64)up->depth << 1) | (reaches_pool(up, cls) ? 1u : 0u)) << (8u * cls);
 }
+_Static_assert(ACCOUNT_CLASSES <= 8 && ACCOUNT_MAX_DEPTH <= 128u, "a look's reads fit in 64 bits");
 
-// What the levels from `a` up to its nearest limit have counted, and the pool where `cls`
-// reaches it. The caller holds the tree lock.
-static u64 generations(struct MemoryAccount *a, unsigned cls) {
-    const struct MemoryAccount *up = nearest(a, cls);
-    u64 sum = generation_at(up, cls);
-    for (; a != up; a = a->parent)
-        sum += generation_at(a, cls);
-    if (reaches_pool(up, cls)) sum += __atomic_load_n(&capacity_pressure()->gen, __ATOMIC_SEQ_CST);
-    return sum;
-}
+static u64 changes(const struct pressure *p) { return __atomic_load_n(&p->gen, __ATOMIC_SEQ_CST); }
 
 // A charge that takes no lock looks for a limit and charges with its CPU's count odd and with
 // preemption off, so it is over in a moment. Whoever is about to set a limit announces that first
@@ -332,19 +334,12 @@ int account_set_limits(struct MemoryAccount *a, const u64 limit[ACCOUNT_CLASSES]
         waited = true;
         s = account_tree_lock();
     }
-    // Whoever reads this level reads less far from now on when it gets a limit, and further when it
-    // loses one. The generation takes up what is no longer read, so that no sum of them that a
-    // program has seen can come back and stand for something else.
-    for (unsigned cls = 0; cls < ACCOUNT_CLASSES; cls++) {
-        bool had = a->limit[cls] != ACCOUNT_LIMIT_NONE, has = want[cls] != ACCOUNT_LIMIT_NONE;
-        if (had == has) continue;
-        u64 beyond = has ? generations(a, cls) - generation_at(a, cls) : 0u;
-        __atomic_fetch_add(&a->pressure[cls].gen, beyond, __ATOMIC_SEQ_CST);
-        pressure_bump(&a->pressure[cls]);
-        if (!has) pressure_clear(&a->pressure[cls]);
-    }
     announce(a, limited_classes(want));
     for (unsigned cls = 0; cls < ACCOUNT_CLASSES; cls++) {
+        bool had = a->limit[cls] != ACCOUNT_LIMIT_NONE, has = want[cls] != ACCOUNT_LIMIT_NONE;
+        // Whoever reads this level reads less far from now on, or further.
+        if (had != has) pressure_bump(&a->pressure[cls]);
+        if (had && !has) pressure_clear(&a->pressure[cls]);
         a->limit[cls] = want[cls];
         judge(a, cls);
     }
@@ -370,14 +365,20 @@ static void tighten(struct tightest *t, u32 cls, u32 level, u64 room, u64 target
 // sees its own figures and not the machine's; the figure can then overstate the room, and a
 // refusal is what tells the truth. A level this crosses has no limit, so it has the default
 // ceiling and counts no more than the level above it: the level this stops at is the tightest of
-// them. The caller holds the tree lock. Returns the generation, which is never 0.
+// them. The caller holds the tree lock.
+//
+// Returns the generation, which is `a`'s own count of the looks that found something changed, and
+// never 0. Each of the counters that a look adds up only rises, so with the same ones read an equal
+// sum is an equal every one of them: what an earlier look has found cannot come back.
 static u64 look(struct MemoryAccount *a, struct tightest *t) {
     *t = (struct tightest){ .cls = CLASS_ALLOC, .room = ~0ull };
-    u64 generation = 1u;
+    u64 reads = 0u, heard = 0u;
     bool reads_pool = false;
     for (unsigned cls = 0; cls < ACCOUNT_CLASSES; cls++) {
         struct MemoryAccount *up = nearest(a, cls);
         judge(up, cls);
+        reads |= read_at(up, cls);
+        heard += changes(&up->pressure[cls]);       // after the judgement, which can raise it
         u64 limit = own_limit(up, cls), pages = account_used(up, cls) + up->reserved[cls];
         u64 used = pages << PAGE_SHIFT, room = limit > used ? limit - used : 0u;
         u32 level = up->pressure[cls].level;
@@ -391,11 +392,15 @@ static u64 look(struct MemoryAccount *a, struct tightest *t) {
         u32 level = capacity_pressure()->level;
         tighten(t, CLASS_ALLOC, level, (pool > charged ? pool - charged : 0u) << PAGE_SHIFT,
                 level == ACCOUNT_NORMAL ? 0u : pressure_excess(pool, charged) << PAGE_SHIFT);
+        heard += changes(capacity_pressure());
     }
-    // Last, because a judgement can raise one.
-    for (unsigned cls = 0; cls < ACCOUNT_CLASSES; cls++)
-        generation += generations(a, cls);
-    return generation;
+    heard += __atomic_load_n(&a->refused, __ATOMIC_SEQ_CST);
+    if (a->generation == 0u || heard != a->heard || reads != a->reads) {
+        a->heard = heard;
+        a->reads = reads;
+        a->generation++;
+    }
+    return a->generation;
 }
 
 // Field by field: the tree has no memset for the compiler to call on a large aggregate.
@@ -425,6 +430,7 @@ void account_query_fill(struct MemoryAccount *a, struct account_query *q) {
 // There is one control handle to an account, since the kind has no dup and no fork copies it, so
 // what has been read through it is the account's own field.
 void account_seen(struct MemoryAccount *a, u64 generation) {
+    __atomic_store_n(&a->seen_at, timer_now_ns(), __ATOMIC_RELAXED);
     __atomic_store_n(&a->seen, generation, __ATOMIC_RELAXED);
 }
 
@@ -435,7 +441,13 @@ short account_poll(struct MemoryAccount *a, short events, struct poll_waiter *pw
     irq_state_t s = spin_lock_irqsave(&g_account_tree_lock);
     u64 generation = look(a, &t);
     account_tree_unlock(s);
-    return generation != __atomic_load_n(&a->seen, __ATOMIC_RELAXED) ? POLLIN : 0;
+    if (generation == __atomic_load_n(&a->seen, __ATOMIC_RELAXED)) return 0;
+    // What is unread waits until the last read is as old as the teller's rest is long. A program
+    // that is refused without end would otherwise keep whoever watches it from ever sleeping.
+    u64 seen_at = __atomic_load_n(&a->seen_at, __ATOMIC_RELAXED), due = seen_at + PRESSURE_WALK_GAP_NS;
+    if (seen_at == 0u || timer_now_ns() >= due) return POLLIN;
+    poll_waiter_due(pw, due);
+    return 0;
 }
 
 void account_query2_fill(struct MemoryAccount *a, struct account_query2 *q) {
@@ -508,10 +520,10 @@ void account_retain_refund(struct MemoryAccount *a, u64 pages) {
 }
 
 // The limit at `by`, on `a` or above it, has refused `a`. Whoever reads that limit hears of it, and
-// `a` does too where a nearer limit hides this one from it. The caller holds the tree lock.
+// `a` does whether it reads that one or a nearer one. The caller holds the tree lock.
 static void limit_refused(struct MemoryAccount *a, struct MemoryAccount *by, unsigned cls) {
     pressure_bump(&by->pressure[cls]);
-    if (nearest(a, cls) != by) pressure_bump(&a->pressure[cls]);
+    refused(a);
 }
 
 void account_retain_refused(struct MemoryAccount *a, struct MemoryAccount *by) {
@@ -612,7 +624,7 @@ bool account_reserve(struct MemoryAccount *a, unsigned cls, u64 pages, bool exem
     unreserve(a, cls, pages);
     judge_chain(a, cls);
     account_tree_unlock(s);
-    if (pages <= capacity_pool_pages()) account_refused(a, cls);
+    if (pages <= capacity_pool_pages()) account_refused(a);
     return false;
 }
 

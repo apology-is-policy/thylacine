@@ -55,14 +55,14 @@ static u64 falls_below(u64 limit, u32 level) {
     return limit - share_up(limit, level == ACCOUNT_WARNING ? LEAVE_WARNING : LEAVE_CRITICAL) + 1u;
 }
 
-static void tell(void) {
+void pressure_tell(void) {
     __atomic_fetch_or(&g_due, DUE_TOLD, __ATOMIC_SEQ_CST);
     TOLD();
 }
 
 void pressure_bump(struct pressure *p) {
     __atomic_fetch_add(&p->gen, 1u, __ATOMIC_SEQ_CST);
-    tell();
+    pressure_tell();
 }
 
 #ifdef KERNEL_TESTS
@@ -107,7 +107,7 @@ void pressure_clear(struct pressure *p) {
 // it was read, somebody else has told, or a judgement made since then has counted this charge.
 void pressure_cross(u64 *threshold, u64 seen) {
     if (__atomic_compare_exchange_n(threshold, &seen, 0u, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
-        tell();
+        pressure_tell();
 }
 
 void pressure_deliver(void) {
@@ -141,4 +141,10 @@ void pressure_teller_main(void) {
 #ifdef KERNEL_TESTS
 u64 pressure_walks_for_test(void) { return __atomic_load_n(&g_walks, __ATOMIC_ACQUIRE); }
 u64 pressure_told_for_test(void) { return __atomic_load_n(&g_told, __ATOMIC_SEQ_CST); }
+bool pressure_teller_rests_for_test(void) {
+    irq_state_t s = spin_lock_irqsave(&g_teller.lock);
+    bool rests = g_teller.waiter != NULL && __atomic_load_n(&g_due, __ATOMIC_SEQ_CST) == 0u;
+    spin_unlock_irqrestore(&g_teller.lock, s);
+    return rests;
+}
 #endif

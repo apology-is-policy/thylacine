@@ -1976,9 +1976,11 @@ void test_devsrv_vouchers_cross_a_connection(void) {
     limit[CLASS_RETAIN] = ACCOUNT_LIMIT_NONE;
     VE(account_set_limits(f.sa, limit) == 0, "and then any number");
     VE(full == -T_E_NOMEM && out.reason == REASON_RETENTION_LIMIT, "makes no block of four, and says whose limit it was");
+    u64 told = f.ca->refused, untold = f.sa->refused;
     (void)hw_create_fault_arm_for_test(HW_FAULT_OOM, current_thread()->proc);
     s64 dry = voucher_fund(s, f.conn, FUND_GPU_BO, id, 3u * PAGE_SIZE, &out);
     VE(!hw_create_fault_arm_for_test(HW_FAULT_OOM, NULL) && dry == -T_E_NOMEM && out.reason == REASON_PHYSICAL_PRESSURE, "no pages");
+    VE(f.ca->refused == told + 1u && f.sa->refused == untold, "which the one who pays can poll for");
     VE(VE_HELD(f.ca) == 4u && VE_USED(f.ca) == 0u && kobj_dma_live_count() == f.live, "and nothing was spent");
 
     fd = (hidx_t)voucher_fund(s, f.conn, FUND_WEAVE, id, 3u * PAGE_SIZE, &out);

@@ -36,7 +36,12 @@ struct MemoryAccount {
     // outside the pool and the classes (section 15).
     u64 fids;
     struct pressure pressure[ACCOUNT_CLASSES];  // how near each limit is (section 18)
-    u64 seen;                       // the generation last read through the control handle, or 0
+    // What a query calls the generation (section 18): how many looks at this account have found
+    // something changed, 0 before the first. A look compares the counters it adds up, and whose
+    // they are, with what the last one left here. `refused`, this account's own refused requests, is
+    // one of them and is counted with no lock; the other three are under the tree lock.
+    u64 refused, generation, heard, reads;
+    u64 seen, seen_at;              // the generation last read through the control handle, and when
 };
 
 // The boot account, from which every other descends. Static, so a sponsor is never
@@ -82,10 +87,10 @@ void account_refund(struct MemoryAccount *a, unsigned cls, u64 pages);
 // charged at any level. The caller asks the pool afterwards, if it does at all, and gives the
 // charge back when the pool or the allocator refuses. May be called under as->lock.
 bool account_admit(struct MemoryAccount *a, unsigned cls, u64 pages);
-// The pool or the allocator has refused what `a` asked for in `cls`, although its limits had room:
-// its generation rises, for whoever reads it. NULL is nobody. A limit's refusal is told where it is
+// The pool or the allocator has refused what `a` asked for, although its limits had room: its own
+// generation rises, and no other account's. NULL is nobody. A limit's refusal is told where it is
 // made. May be called under as->lock, as a wakeup may.
-void account_refused(struct MemoryAccount *a, unsigned cls);
+void account_refused(struct MemoryAccount *a);
 // One fid slot on or off `a` and each ancestor, paired the same way. The count refuses
 // nothing, so an exempt payer's slot is charged like any other.
 void account_fid_charge(struct MemoryAccount *a);
@@ -117,7 +122,8 @@ void account_unreserve(struct MemoryAccount *a, unsigned cls, u64 pages);
 void account_query_fill(struct MemoryAccount *a, struct account_query *q);
 // Version 2: the same record followed by the fid slots.
 void account_query2_fill(struct MemoryAccount *a, struct account_query2 *q);
-// poll(2) on the control handle: POLLIN while the generation is not the one last read through it.
+// poll(2) on the control handle: POLLIN while the generation is not the one last read through it,
+// and that read is PRESSURE_WALK_GAP_NS old. A poll that is too early for it ends by itself then.
 short account_poll(struct MemoryAccount *a, short events, struct poll_waiter *pw);
 void account_seen(struct MemoryAccount *a, u64 generation);
 // The version `op`'s record of `size` bytes carries, or 0 when `op` has no record that size.

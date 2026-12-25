@@ -13510,7 +13510,7 @@ s64 sys_allocate_funded_for_proc(struct Proc *p, struct account_fund_rec *r) {
     struct KObj_DMA *k = kobj_dma_create_funded((size_t)r->size, gpu_bo, &err);
     if (!k) {
         rc = fund_refuse(r, REASON_PHYSICAL_PRESSURE, err);
-        account_refused(f.account, CLASS_ALLOC);
+        account_refused(f.account);
     } else {
         // The pages stay set aside until the handle stands, so that a refusal there gives the
         // voucher back all of them. A reference of the call's, because a sibling may close the
