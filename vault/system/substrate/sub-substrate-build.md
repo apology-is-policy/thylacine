@@ -294,8 +294,11 @@ since CMake refuses to configure it and the directory is only a cache; trees
 are compared by their real paths (`CDPATH` ignored, a name starting with a dash
 still a name), and nothing is dropped for a refused source, so a `STRATUM_SRC`
 that is briefly wrong costs no warm build. (A checkout pulled to the new layout
-drops its dirs once, since they were configured from its `v2/`.) A tree that is
-gone counts as another: build.sh runs under `set -euo pipefail`, so a failed
+drops its dirs once, since they were configured from its `v2/`.) A directory
+whose cache names another place is dropped as well: it came with a `build/`
+copied from another worktree, and CMake refuses it the first time a newer
+Stratum makes the tools stale, which can be days after the copy. A tree or a
+place that is gone counts as another: build.sh runs under `set -euo pipefail`, so a failed
 `cd` into it is caught, never left to end the build without a word, and a cache
 that cannot be read is kept for CMake to report. `test-stratum-src.sh` runs
 these rules against made-up checkouts (each call of the build-dir rule as
