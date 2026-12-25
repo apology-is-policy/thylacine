@@ -22,6 +22,25 @@ needed the operator.
 
 
 ---
+## 2026-12-25, from 15:28Z (leda): a refused call changes nothing, and the audit that said so
+
+Eighteenth run, on Opus 5.6. The code is on `long-loops` (fbcb310e1), this branch carries the journal alone.
+
+**What the audit found.** Round 28 (Opus 5.6, same family; 0 P0, 0 P1, 3 P2, 4 P3) ran the real `vma.c` and `burrow.c` on the Mac with a sibling's calls at every pause. No page was lost or refunded twice. But an unmap in pieces could be refused after its first piece, by what a sibling had mapped meanwhile or at the cap of mappings, and a `MAP_FIXED` refused that way had already dropped 800 of 1000 pages. ARCH 6.5 says that a refused call changes nothing. A release in pieces walked the list of mappings from its head once for each mapping: 66 ms in one hold for 65,536 of them, worse than what the change set out to cure. And the free of many small Burrows never offered the CPU, for each of them counted its pages alone.
+
+**What the unmap is now.** One hold again, however long the range is. The leaves go ahead in pieces, which nobody can see. In the hold 256 pages are released, and a mapping past that leaves the space's list as it is, with its pages, its charge and its hold on the Burrow; the call gives them back in pieces after the hold. A fork finishes what is leaving before it copies. The way through was to list what a later piece can be refused for: a reserved slot and struct answer two of the three, and the third (a sibling's shared mapping across the end) has no answer while the range goes in parts.
+
+**The wrong turns.**
+- The previous entry says that a piece can be a whole unmap of its own part. That was true, and not enough: I had shown it for the caller's own range and not for what a sibling puts there.
+- I first thought of moving the old mappings to addresses no program can reach. The merge of neighbours needs every mapping of a Burrow at one bias, so the moved ones would have ended it for good. In no list at all they need no address.
+- The measuring run was to start by itself after the planted faults and did not: its guard looked for the green boot in a log that never has that line.
+
+**What was run, on the Pi.** The unmap in pieces (95cd38831): 3044 of 3044, and its 19 planted faults red, each by its own test. `SYS_JIT_DESTROY` in pieces, inside the measuring kernel: 3050 of 3050. For 256 MiB: the unmap 39 ms with 281 microseconds as its longest piece, a change of permission 11.7 ms in one hold, a fork's copy 17.6 ms, of which 11 are the parent's own leaves. The change of permission goes in pieces since then (230b1fbd9).
+
+**Open.** The first boot of the unmap as it is now, and 23 planted faults; the capacity model and the dossiers; one sentence of ARCH 6.5 that the operator has to approve; round 29 on the cures. The follow-ups still wait for the Mac.
+
+---
+
 ## 2026-12-25, from 13:10Z (leda): a long call gives the CPU away, and the lock too
 
 Seventeenth run, on Opus 5.6. The code is on `long-loops` (over `one-stock`), this branch carries the journal alone.
