@@ -28,6 +28,7 @@
 #include <thylacine/caps.h>
 #include <thylacine/dev.h>
 #include <thylacine/devcap.h>
+#include <thylacine/errno.h>
 #include <thylacine/extinction.h>
 #include <thylacine/proc.h>
 #include <thylacine/spinlock.h>
@@ -558,7 +559,7 @@ static struct Walkqid *devcap_walk(struct Spoor *c, struct Spoor *nc,
     else                                       return NULL;
 
     struct devcap_leaf_ref *ref = kmalloc(sizeof(*ref), KP_ZERO);
-    if (!ref) return NULL;
+    if (!ref) { dev_walk_failed(-T_E_NOMEM); return NULL; }
     ref->magic = leaf_magic;
 
     struct Walkqid *w = walkqid_alloc(1);

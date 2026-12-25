@@ -108,7 +108,8 @@ It is a sequence of questions, not a form, so that it reads the same on a screen
    arrow key would leave in it unseen. That what it protects cannot be read without it is said here;
 4. the recovery phrase: 24 numbered words in columns, and that it is the only way back in;
 5. the screen is wiped, and two of the words are asked for by their numbers, drawn from
-   `/dev/random`. A wrong one shows the phrase again, and the next two are drawn anew;
+   `/dev/random`. A wrong one shows the phrase again, and the next two are drawn anew. `login` shows
+   the phrase that a recovery gives in the same way: the one before it opens nothing by then;
 6. the screen is wiped, and the login follows.
 
 The passphrase and the phrase are wiped from its memory on every way out, and from the screen, and it

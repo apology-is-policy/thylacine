@@ -37,17 +37,24 @@ the passphrase's length, makes the keys, and decides what "founded" means.
 
 ## Mechanism
 
-`founding::run` is the whole conversation, over a trait `Machine` with four calls: say, ask
-for a line, draw random bytes, exchange one request of `FOUND`. `main.rs` is that trait on
-the console, `/dev/random` and `/srv/corvus/ctl`; the tests are it on a script.
+`founding::run` is the whole conversation, over a trait `Terminal` with three calls (say, ask
+for a line, draw random bytes) and a trait `Machine` with one more (exchange one request of
+`FOUND`). `main.rs` is both on the console, `/dev/random` and `/srv/corvus/ctl`; the tests are
+them on a script.
 
 1. The name, until `name_fault` finds none. It agrees with corvus's `user_name_ok`.
 2. The passphrase twice, unseen: at least 8 characters, no control characters, and not
    longer than corvus takes. A line that has no room is refused whole, never cut.
 3. *Begin*. corvus answers with the phrase and has written nothing.
 4. The phrase in a table. After Enter the screen is wiped, and two of the words are asked
-   for. A wrong one shows the phrase again; the next two are drawn anew.
+   for. A wrong one shows the phrase again; the next two are drawn anew. Without random
+   numbers they are the first and the last, for which words are asked is no secret.
 5. *Commit*. The screen is wiped and the person is told to log in.
+
+`founding::in_force` is step 4 for a phrase that opens its account already: the one that a
+recovery gives ([[sub-stratum-session]]). It needs a `Terminal` only. The end of the input ends
+it, since nobody is there to read, and a `Terminal` must not take a failed read for one
+(`founding::one_byte`).
 
 ## Data structures
 

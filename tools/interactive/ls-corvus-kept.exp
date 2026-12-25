@@ -24,8 +24,13 @@
 #   boot 7  corvus refuses to start.
 #   repair  the files may be read again.
 #   damage  beside each file of corvus's lies what a power cut in the middle of a save leaves there.
-#   boot 8  the machine is whole, and dora's new passphrase opens her home. Nothing lies beside the
+#   boot 8  the machine is whole, and dora's new passphrase opens her home. The phrase that boot 4
+#           showed gives her another, and that opens it too. Nothing lies beside the
 #           files any more, though this start ends by a power cut too.
+#   damage  cora has another name in the table, as if it were one from before her.
+#   boot 9  the start makes a cora anew. The keys of the one before lie beside hers, byte for byte:
+#           they are the only ones to that home. The power is cut before that start logs cora in,
+#           which would fail: the home that lies there opens with the old keys alone.
 #
 # The image is one whose start tries corvus (BOOT_PROBES=y, as in --config ci).
 
@@ -129,6 +134,21 @@ proc beside {what} {
     return [regexp -all -inline {[^\s]+\.(?:tmp|old)\M} $said]
 }
 
+# A new passphrase for `name`, at the login. The new phrase, once two of its words went back.
+proc recover {name phrase pass phase} {
+    lc_send "!recover"
+    foreach {prompt text} [list "recover user: " $name "recovery phrase: " $phrase "new passphrase: " $pass "the same once more: " $pass] {
+        lc_expect $prompt "the recovery asks ($phase)"
+        lc_send $text
+    }
+    lc_expect "Passphrase reset." "the phrase gives $name a new passphrase ($phase)"
+    set new [lc_read_phrase $phase]
+    lc_send ""
+    lc_give_words $new $phase
+    lc_expect "Log in with your new passphrase." "the recovery is done ($phase)"
+    return $new
+}
+
 # ---------- boot 1 ----------
 lc_boot
 lc_start_says {Thylacine login: } {FATAL[^\r\n]*[\r\n]} "boot 1"
@@ -186,18 +206,7 @@ lc_expect "login incorrect" "a user whose wrap is gone is refused"
 lc_login michael correct-horse-battery-staple-v1
 lc_send "exit"
 lc_expect "Thylacine login: " "the login after michael"
-lc_send "!recover"
-lc_expect "recover user: " "whom to recover"
-lc_send "dora"
-lc_expect "recovery phrase: " "the phrase is asked for"
-lc_send $phrase
-lc_expect "new passphrase: " "a new passphrase is asked for"
-lc_send $NEW
-lc_expect "the same once more: " "the new passphrase is asked for again"
-lc_send $NEW
-lc_expect "Passphrase reset." "the phrase gives dora a new passphrase"
-lc_expect "Press Enter when you have written them down. " "the new phrase is shown until then"
-lc_send ""
+set second [recover dora $phrase $NEW "boot 4"]
 lc_login dora $NEW
 lc_run_expect "cat /home/dora/kept" $KEPT
 lc_cut_power "boot 4"
@@ -245,9 +254,40 @@ lc_boot
 lc_start_says [loaded $all 0] [not_loaded $all] "boot 8"
 lc_login dora $NEW
 lc_run_expect "cat /home/dora/kept" $KEPT
+lc_send "exit"
+lc_expect "Thylacine login: " "the login after dora"
+recover dora $second "$NEW." "boot 8"
+lc_login dora "$NEW."
+lc_run_expect "cat /home/dora/kept" $KEPT
 lc_cut_power "boot 8"
 set left [beside "after boot 8"]
 if {[llength $left]} { lc_fail "the start of boot 8 leaves beside its files: $left" }
 lc_pass "ls-corvus-kept: with the files back the machine is whole, and the new passphrase opens the home"
+
+# ---------- boot 9 ----------
+# Both key files of cora's, with `to` behind their names.
+proc keys_of_cora {to} {
+    set all {}
+    foreach f {hybrid.corvus recovery.corvus} {
+        lc_disk "cora's $f$to is read" "read $::C/users/cora/$f$to $::tmp"
+        lappend all [slurp $::tmp]
+        file delete $::tmp
+    }
+    return $all
+}
+lassign [table "before boot 9"] before
+set other [string map [list [named cora] [named corx]] $before]
+if {$other eq $before} { lc_fail "identity.db has no user cora" }
+set keys [keys_of_cora ""]
+if {"" in $keys} { lc_fail "cora has no keys before boot 9: the leg shows nothing" }
+stage $other
+lc_disk "the table is one without cora" "write $C/identity.db $tmp"
+lc_boot
+lc_start_says {corvus: users/cora had keys of nobody's; they are kept there, with \.1 behind their names[\r\n]} {USER_CREATE cora [^\r\n]*[\r\n]} "boot 9"
+lc_start_says {USER_CREATE cora ok[^\r\n]*[\r\n]} {USER_CREATE cora (already|unexpected|transport)[^\r\n]*[\r\n]} "boot 9"
+lc_cut_power "boot 9"
+if {[keys_of_cora ".1"] ne $keys} { lc_fail "the keys of the cora before are not what they were" }
+if {[keys_of_cora ""] eq $keys} { lc_fail "the new cora has the keys of the one before" }
+lc_pass "ls-corvus-kept: a user made anew does not cost the one before the only keys to a home"
 lc_pass "ls-corvus-kept: what corvus cannot read, it keeps"
 exit 0

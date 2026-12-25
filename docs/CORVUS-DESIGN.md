@@ -1379,13 +1379,27 @@ GROUP_CREATE:
    the load-bearing cross-reboot fixes were the Stratum bdev partial-tail RMW +
    read-offset alignment -- see `docs/reference/97-corvus-identity-db.md`.) **If any of
    these fails, abort the create before touching identity.db** — no orphan
-   identity record.
+   identity record. **Keys that lie there already are set aside, never removed:** they
+   are of nobody in the table, but only a creation that broke off leaves keys that open
+   nothing. With an `identity.db` from before put back they are the only keys to a home.
+   Both files get one number behind their names (`hybrid.corvus.1`,
+   `recovery.corvus.1`), the first that is free for both, and corvus says so on the
+   console. A home of that name that is there already does not open with the new keys, so the
+   new user cannot log in while it is there; one of the pairs with a number may be its own,
+   and it belongs to the old user's number. To have the old user back takes both, on a
+   system that is off: that pair under its own names, and the `identity.db` that has the
+   number. A creation is refused, and said to be, when the keys cannot be set aside. Both
+   files have their own names then, or corvus says which number one of them may still have.
+   Only a founding removes them:
+   on a system that was never founded no key opens anything (docs/FIRST-START.md).
 2. **Identity DB rewrite-swap:** serialize the full in-memory DB -> write it to
    `identity.db.tmp`, `SYS_FSYNC` -> write what the file holds now to
    `identity.db.old`, `SYS_FSYNC` -> `SYS_RENAME(identity.db.tmp -> identity.db)`
    (atomic replace) -> `SYS_FSYNC` the `/var/lib/corvus` **directory** fd (the
    dirent-durability barrier, §9.3) -> unlink `identity.db.old`, and `SYS_FSYNC`
-   again, so that an old wrap does not stay until somebody commits.
+   again, so that an old wrap does not stay until somebody commits. When one of the two
+   fails the change stands, corvus says that the old file is not gone yet, and it tries
+   again as for a debt (below), but holds no other change up for it.
    **The verb answers OK only when the `SYS_FSYNC` behind the rename did.** When it
    fails the new table has the name but may not be on the disk, and the file server
    keeps what it could not save: a commit that found no room for somebody's data
@@ -1412,8 +1426,8 @@ GROUP_CREATE:
 
 Ordering rationale: the keypair wrap is fsync'd BEFORE the identity record is
 committed, so a crash between them leaves an orphan wrap file (harmless — no
-identity record references it; the next USER_CREATE of the same name overwrites
-it) rather than an identity record pointing at a missing wrap. The identity.db
+identity record references it; the next USER_CREATE of the same name sets it
+aside) rather than an identity record pointing at a missing wrap. The identity.db
 swap is the **atomic commit point**: a new user either is fully in identity.db
 (and its wrap is already durable) or is not present at all.
 

@@ -26,8 +26,8 @@ is shown once and has to be written down. The questions come in this order:
    characters long. Control characters are refused; an arrow key sends some.
 3. The recovery phrase, as a table of 24 numbered words. Write down each word
    with its number, then press Enter. The screen is cleared.
-4. Two of the words, asked for by their numbers. A wrong answer shows the same
-   phrase again, and two other words are asked for after it.
+4. Two of the words, asked for by their numbers. An empty line or a wrong answer
+   shows the same phrase again, and two other words are asked for after it.
 
 An answer that cannot be used is asked for again, with the reason. When both
 words are right, the user is created and the login prompt follows. Log in with
@@ -67,14 +67,18 @@ prompt gives the number of the next word. The words are displayed while they are
 typed, so that a mistake in the current line can be corrected with Backspace, and
 the screen is cleared after the last one. An empty line ends the dialogue. The new
 passphrase is then asked for twice and is not displayed. When the phrase is right,
-`Passphrase reset.` is displayed together with a new recovery phrase, which stays
-on the screen until Enter is pressed. The phrase that was just used no longer
-works, so write the new one down first.
+`Passphrase reset.` is displayed together with a new recovery phrase, as a table of
+24 numbered words. The phrase that was just used no longer works, so write the new
+one down, then press Enter. Two of its words are asked for, as at the first start;
+an empty line or a wrong answer shows the table again. The login prompt follows when both are
+right.
 
 | Message | Meaning |
 | --- | --- |
 | `recovery failed (bad phrase, unknown user, or rate-limited)` | The name or the phrase is wrong, or it was wrong five times since the system was started. After five times, start the machine again. Nothing was changed. |
-| `recovery not finished: the new keys could not be saved.` | The disk refused a write. The recovery phrase in hand remains valid; the passphrase is the old one or the new one. |
+| `recovery not finished: the new keys could not be saved.` | The disk refused a write. The recovery phrase in hand remains valid. Try the new passphrase first, then the old one. |
+| `recovery not confirmed: corvus gave no whole answer.` | Whether the reset took place is not known. Try the new passphrase first, then the old one. The recovery phrase in hand may no longer be valid. |
+| `Another program is reading the keyboard.` | A program of an earlier session still reads the console. The new passphrase and the phrase that was shown are saved already. Write the words down and switch the machine off. |
 
 ### Start again with a new system
 
@@ -127,7 +131,8 @@ other end may keep a record of it. On a machine started with its screen as the
 console, as the Mac app starts it, the output of programs is no longer copied to
 the serial line once the screen is in use, and the phrase appears on the screen
 alone. The screen and its scrollback are cleared when Enter is pressed and again
-when the program ends.
+when the program ends. A new phrase after `!recover` is displayed and cleared in the
+same way.
 
 A phrase that is typed at `!recover` appears in the same places. After a
 successful reset it is worthless. If the reset fails, it still opens the account,

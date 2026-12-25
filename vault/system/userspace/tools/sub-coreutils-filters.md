@@ -49,7 +49,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-04
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -110,6 +110,10 @@ decoration, so it stays pipe-safe. The line counter and the blank-squeeze
 state run continuously across every operand rather than resetting per file,
 which is the behaviour that makes `cat -n a b` number the concatenation
 instead of each file.
+
+**`mv -n` asks before the move whether the name is taken**, without following a link: one that leads nowhere is
+there too. Only "no such name" is a free name; what cannot be looked at is an error, and nothing moves. A taken
+name is passed over without a word and with status 0, but a source that is not there is an error first.
 
 **Move is a rename within one device, a copy across two** (votes M15, M19-M21). It
 uses the runtime's rename, which maps onto the filesystem's atomic replace. When the

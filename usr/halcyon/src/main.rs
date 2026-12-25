@@ -43,6 +43,7 @@ static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::Th
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 
 use halcyon::{
     argv_of, device_layout_path, lint_active_lines, lint_files, list_rows, name_is_valid,
@@ -66,10 +67,9 @@ use libthyla_rs::{
 };
 
 const TAPESTRY_SRV: &str = "/srv/tapestry";
-/// The compositor tree dump is a few KB; cap generously against a runaway file.
+/// The compositor tree dump is a few KB, and a tag is what one write to it carried; cap generously
+/// against a runaway file. A tag over `layout::MAX_TAG_LEN` is read whole and then left out.
 const LAYOUT_READ_CAP: usize = 128 * 1024;
-/// A tag file is one command line plus a trailing '\n'.
-const TAG_READ_CAP: usize = layout::MAX_TAG_LEN + 8;
 /// The claim token's /env name (libtapestry reads it back on the child's
 /// first open) and its path.
 const CLAIM_ENV_PATH: &str = "/env/TAPESTRY_CLAIM";
@@ -413,7 +413,11 @@ fn read_theme(path: &str) -> core::result::Result<Option<String>, ()> {
     // cap, and it can only see that if the read hands it the extra byte.
     // Reading at exactly the cap would make an oversized file arrive looking
     // like one that just fits -- TH-4a's truncation hole, reopened here.
-    match read_capped(path, theme::THEME_MAX + 1) {
+    let opened = match File::open(path) {
+        Err(Error::NotFound) => return Ok(None),
+        opened => opened.map_err(|e| eprintln!("halcyon: {}: {}", path, e)),
+    };
+    match io::slurp_capped(&mut opened?, theme::THEME_MAX + 1) {
         Ok(bytes) => match String::from_utf8(bytes) {
             Ok(s) => Ok(Some(s)),
             Err(_) => {
@@ -421,7 +425,6 @@ fn read_theme(path: &str) -> core::result::Result<Option<String>, ()> {
                 Err(())
             }
         },
-        Err(Error::NotFound) => Ok(None),
         Err(Error::NoMemory) => {
             eprintln!(
                 "halcyon: {}: larger than the {}-byte theme cap",
@@ -470,8 +473,40 @@ fn layout_save(name: &str) -> i64 {
     // Fold it into a layout tree: each leaf's tag from pane/<id>/tag, and
     // its env marker from pane/<id>/owner against this process's principal.
     let me = identity::uid();
-    let leaf = |id| (read_tag(&tap, id), is_env_tile(&tap, id, me));
-    let tree = match layout::from_render_text(&render, leaf) {
+    let unread: RefCell<Option<String>> = RefCell::new(None);
+    let said = |r: core::result::Result<String, String>| {
+        r.unwrap_or_else(|why| {
+            unread.borrow_mut().get_or_insert(why);
+            String::new()
+        })
+    };
+    let leaf = |id| {
+        let owner = said(read_pane(&tap, id, "owner"));
+        // The tag file appends exactly one '\n'; strip only the trailing newline(s), never internal
+        // or leading bytes (a tag is a command line whose spaces are meaningful).
+        let tag = said(read_pane(&tap, id, "tag"));
+        let tag = tag.trim_end_matches(['\n', '\r']);
+        if tag.len() > layout::MAX_TAG_LEN {
+            eprintln!(
+                "halcyon: pane {}: its tag of {} bytes is not saved: a layout holds at most {}",
+                id,
+                tag.len(),
+                layout::MAX_TAG_LEN
+            );
+        }
+        (
+            String::from(tag),
+            owner_is_env(owner.trim().parse().ok(), me),
+        )
+    };
+    let tree = layout::from_render_text(&render, leaf);
+    // Without its command a tile is lost to the next session, and the layout that is saved
+    // already may have it.
+    if let Some(why) = unread.into_inner() {
+        eprintln!("halcyon: {}: nothing is saved", why);
+        return 1;
+    }
+    let tree = match tree {
         Ok(t) => t,
         Err(_) => {
             eprintln!("halcyon: could not parse the compositor layout");
@@ -493,35 +528,17 @@ fn layout_save(name: &str) -> i64 {
     0
 }
 
-/// Resolve a leaf pane's tag (its command line) from `pane/<id>/tag`.
-/// Fail-soft: any read/UTF-8 failure yields an empty tag, so a save never
-/// aborts on one unreadable leaf -- it becomes an empty placeholder.
-fn read_tag(tap: &Tap, id: u32) -> String {
-    match tap.read_capped(&format!("pane/{}/tag", id), TAG_READ_CAP) {
-        // The tag file appends exactly one '\n'; strip only the trailing
-        // newline(s), never internal/leading bytes (a tag is a command line
-        // whose spaces are meaningful).
-        Ok(bytes) => match String::from_utf8(bytes) {
-            Ok(s) => String::from(s.trim_end_matches(['\n', '\r'])),
-            Err(_) => String::new(),
-        },
-        Err(_) => String::new(),
+/// `pane/<id>/<file>`: empty for a pane that closed since the layout was read. Err: it is there and
+/// cannot be read. Whose tile it is (`owner`) says whether a restore may start it again: only the
+/// caller's own are (`owner_is_env`; an owner that is no number, or 0, is nobody's to start).
+fn read_pane(tap: &Tap, id: u32, file: &str) -> core::result::Result<String, String> {
+    let path = format!("pane/{}/{}", id, file);
+    match tap.read_capped(&path, LAYOUT_READ_CAP) {
+        Ok(bytes) => String::from_utf8(bytes)
+            .map_err(|_| format!("{}/{}: not valid UTF-8", TAPESTRY_SRV, path)),
+        Err(Error::NotFound) => Ok(String::new()),
+        Err(e) => Err(format!("{}/{}: {}", TAPESTRY_SRV, path, e)),
     }
-}
-
-/// Is leaf `id`'s tile the ENVIRONMENT's -- one a session restore must not
-/// respawn? Reads `pane/<id>/owner` and classifies via `owner_is_env`: env iff
-/// the owner is not the caller (a real other principal -- the console = SYSTEM,
-/// another user -- OR the unowned principal 0 -- OR unreadable, fail-CLOSED).
-/// Only the caller's OWN tiles are respawned.
-fn is_env_tile(tap: &Tap, id: u32, me: u32) -> bool {
-    let owner = tap.read_capped(&format!("pane/{}/owner", id), 32);
-    let owner = owner.ok().and_then(|bytes| {
-        core::str::from_utf8(&bytes)
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-    });
-    owner_is_env(owner, me)
 }
 
 fn read_capped(path: &str, cap: usize) -> Result<Vec<u8>> {
