@@ -41,11 +41,12 @@ stratum_src_ok() {   # SOURCE_DIR WHO
     return 1
 }
 
-# A CMake build dir remembers the source tree it was configured from and refuses any
-# other, so one left from a tree that has moved is dropped here: it is a cache, and
-# the next configure makes it again. Said aloud, because that build is a cold one.
+# A CMake build dir remembers the source tree it was configured from and its own place,
+# and refuses any other, so one left from a tree that has moved, or copied with the
+# build/ of another worktree, is dropped here: it is a cache, and the next configure
+# makes it again. Said aloud, because that build is a cold one.
 stratum_build_dir_fits() {   # BUILD_DIR SOURCE_DIR
-    local dir="$1" src="$2" cached was now
+    local dir="$1" src="$2" cached was now made here
     [[ -f "$dir/CMakeCache.txt" ]] || return 0
     # A source that is not Stratum's tree, or not there, is the caller's to report;
     # nothing is dropped for it.
@@ -59,7 +60,16 @@ stratum_build_dir_fits() {   # BUILD_DIR SOURCE_DIR
     # name that starts with a dash a name.
     was="$(CDPATH='' cd -- "$cached" 2>/dev/null && pwd -P)" || was=""
     now="$(CDPATH='' cd -- "$src" 2>/dev/null && pwd -P)" || now=""
-    [[ -n "$now" && "$was" != "$now" ]] || return 0
-    echo "==> stratum: $dir was configured from $cached, not $src -- dropping it for a fresh configure" >&2
+    if [[ -n "$now" && "$was" != "$now" ]]; then
+        echo "==> stratum: $dir was configured from $cached, not $src -- dropping it for a fresh configure" >&2
+        rm -rf "${dir:?}"
+        return 0
+    fi
+    made="$(sed -n 's/^CMAKE_CACHEFILE_DIR:INTERNAL=//p' "$dir/CMakeCache.txt" 2>/dev/null)" || made=""
+    [[ -n "$made" ]] || return 0
+    was="$(CDPATH='' cd -- "$made" 2>/dev/null && pwd -P)" || was=""
+    here="$(CDPATH='' cd -- "$dir" 2>/dev/null && pwd -P)" || here=""
+    [[ -n "$here" && "$was" != "$here" ]] || return 0
+    echo "==> stratum: $dir is a copy of $made -- dropping it for a fresh configure" >&2
     rm -rf "${dir:?}"
 }
