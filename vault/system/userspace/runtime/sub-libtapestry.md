@@ -9,6 +9,9 @@ code:
   - usr/lib/libtapestry/src/lib.rs
   - usr/lib/libtapestry/src/ring.rs
   - usr/lib/libtapestry/src/admission.rs
+  - usr/lib/libtapestry/src/relief.rs
+  - usr/lib/libtapestry/src/offers.rs
+  - usr/lib/libtapestry/src/window.rs
   - usr/lib/libtapestry/Cargo.toml
 audit: hard
 guarded-by: []
@@ -55,6 +58,22 @@ compositor gives, gets 25 tries 200 ms apart. Host tests:
 tree's `ctl` to read, which a dead session fails and a living one that refused
 the verb does not.
 
+## A program with one window that gives its pixels back (2026-12-25)
+
+`window::Window` is a fullscreen storage surface (TAPESTRY-STORAGE) on a private SQPOLL ring, with the answer to a
+refusal (SHARED-MEMORY-ACCOUNTING section 19) in it. `turn()` waits and takes the compositor's offers itself. It hands out
+`Paint` (the whole window, at the size it has now), `Dark(why)` once when the user is to be told that it has no pixels, and
+every other event. `follows` decides which: a stale offer and pixels given back are nothing to the program; a size refused for
+memory leaves the old pixels, which want the paint all the same; a resume that failed for good leaves it dark until it is
+shown anew; a size that failed for good ends it, as `handle_configure`'s error did. The ring is SQPOLL because the waits between
+two looks at the account have an end, and a plain ring's reads are driven only inside a wait that has none. Its pixels leave the account what
+a session's tile leaves (`own_room` and a quarter): a program of a session is on the session's account, and one that took the last of the room
+would have the kernel end the session at the next page it touches.
+
+`relief::Relief` (when to ask again for what was refused) and `offers::answer` (what an answer to an offer comes to) are halcyond's
+session's too, which has a pane for each tile ([[sub-halcyond]] says how it uses them). They came from there and are pure.
+Host tests: `relief::tests`, `offers::tests`, `window::tests`. `Window` itself has not run in a guest yet.
+
 ## Compositor gone, and the re-attach (December 15, vote M98)
 
 `TapError::Gone` says the compositor is gone; `Closed` keeps saying that the
@@ -94,7 +113,7 @@ keeper's horizon ([[sub-libdriver-discovery]]), pinned to libdriver's
 guest build does not link libdriver. Dropping every `Surface` of the old ring
 before the kernel's orphan reaper runs, 2 s after the death, is the client's
 part. `Surface::fullscreen_within(within_ms)` is the whole re-attach for a
-one-surface client (gallery, tapestry-demo): a fresh private ring by
+one-surface client (tapestry-demo; gallery by `Window`, below): a fresh private ring by
 `connect_within` and a fullscreen surface on it, a ring that dies before the
 surface is up tried again on the same pace, all within the one bound.
 

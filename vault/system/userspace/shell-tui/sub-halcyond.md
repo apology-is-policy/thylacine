@@ -16,8 +16,6 @@ code:
   - usr/halcyond/src/session_seat.rs
   - usr/halcyond/src/relink.rs
   - usr/halcyond/src/relayout.rs
-  - usr/halcyond/src/relief.rs
-  - usr/halcyond/src/offers.rs
   - tools/interactive/ls-halcyon-relief.exp
   - tools/interactive/ls-halcyon-under-pressure.exp
   - tools/interactive/under-limit.tcl
@@ -231,7 +229,7 @@ A resize that the program's account or the compositor refuses for want of memory
 rail keep the size they have and paint it again, and the compositor fits it into the pane. A session's tile does too,
 and is asked for again. A menu that cannot be made is tried once more after `drop_caches`.
 
-**The session answers a refusal** (`relief.rs`, SHARED-MEMORY-ACCOUNTING section 19). `Relief` keeps what was refused
+**The session answers a refusal** (`relief.rs` of [[sub-libtapestry]], SHARED-MEMORY-ACCOUNTING section 19). `Relief` keeps what was refused
 for each pane (`Ask`: an offer, a resume or a size, or a terminal to open), and says what to do: drop the caches once for each
 pane that begins to wait (`drop_caches`: `GlyphSource::give_back`, then the heap's `trim` if there is room to touch it anew), read the
 account at 0, 10, 30, 70 ... 1270 ms (`EventRing::figures`), and ask again when there is room. After a first try it asks only when the account

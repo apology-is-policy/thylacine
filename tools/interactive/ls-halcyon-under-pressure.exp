@@ -1,9 +1,12 @@
 #!/usr/bin/expect -f
 # What else has to work when a graphical session is short of memory (SHARED-MEMORY-ACCOUNTING 20): the
 # compositor's restart, and the trusted path. On a larger display than ls-halcyon-relief's, where a
-# full tile's three pictures are 23 MiB and a half's 11.
+# full tile's three pictures are 22 MiB and a half's 11.
 #
 #   start:   workspace 1 holds what the session starts with, workspace 2 one full terminal.
+#   gallery: a picture's window beside a terminal on workspace 3 holds no pixels while that is hidden,
+#            and has them again under a limit with room for neither: it is another program on the
+#            session's account, and asks for itself.
 #   restart: the compositor dies while the session has 8 MiB of room, which no tile fits in. The
 #            session comes back with every tile and none waits: what the dead compositor held was given
 #            back first. Both workspaces are shown, and the account counts what it did before.
@@ -117,6 +120,46 @@ after 1000
 key "meta_l+n"
 set two [list [terminal "the terminal of workspace 2"]]
 lc_step "workspace 1 has tiles {$one}, workspace 2 has {$two}"
+
+set refused {}
+set after {}
+key "meta_l+3"
+after 1000
+key "meta_l+n"
+set three [list [terminal "the terminal of workspace 3"]]
+typed "gallery /test.png\n"
+lc_within 60 {
+    -re {EXTINCTION:|gallery: /test\.png 640x400 shown [^\r\n]*[\r\n]} {
+        if {$expect_out(0,string) eq "EXTINCTION:"} { lc_extinction_fail "gallery" }
+    }
+    timeout { lc_fail "gallery shows nothing" }
+    eof { lc_fail "EOF at gallery" }
+}
+# The two halves of workspace 3 take what the one tile of workspace 2 does, so what the account counts
+# is the same on both, but for the picture's 11 MiB if its window keeps them or has not got them.
+proc beside {where shown now} {
+    if {abs($now - $shown) > 6000} { lc_fail "$where: [expr {$now - $shown}] KiB more than with the picture shown" }
+}
+after 3000
+set shown [room all]
+show 2 $two
+after 1500
+beside "the picture's window is hidden" $shown [room 8]
+show 3 $three
+after 1500
+beside "the picture's window is shown again" $shown [room all]
+key "esc"
+lc_within 20 {
+    -re "EXTINCTION:|halcyond: session tile leaf=[lindex $three 0] fit 1\\d\\d\\dx" {
+        if {$expect_out(0,string) eq "EXTINCTION:"} { lc_extinction_fail "gallery's end" }
+    }
+    timeout { lc_fail "gallery does not end, or its terminal has not got the workspace back" }
+    eof { lc_fail "EOF at gallery's end" }
+}
+show 2 $two
+typed "echo close [lindex $three 0] > /dev/tapestry/layout\n"
+after 1500
+lc_pass "a picture's window gives its pixels back while it is hidden, and has them again under a limit"
 
 room 8
 show 1 $one

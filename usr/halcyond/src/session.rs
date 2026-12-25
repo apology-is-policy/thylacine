@@ -44,16 +44,16 @@ use libthyla_rs::io::Write;
 use libthyla_rs::process::{Child, Command, Stdio};
 use libthyla_rs::time::{sleep, Duration};
 use libthyla_rs::{
-    t_account_query, t_getrandom, t_poll, t_read, t_write, TPollFd, T_MREPL, T_POLLHUP, T_POLLIN, T_POLLOUT,
+    t_getrandom, t_poll, t_read, t_write, TPollFd, T_MREPL, T_POLLHUP, T_POLLIN, T_POLLOUT,
 };
+use tapestry::offers;
+use tapestry::relief::{own_room, Answer, Relief};
 use tapestry::{
     DisplayInfo, EventRing, PresentWatch, Reattach, Surface, TapError, TEV_CLOSE, TEV_CONFIGURE,
     TEV_FOCUS, TEV_KEY, TEV_LAYOUT, TEV_PTR_BTN, TEV_PTR_MOVE, TEV_STORAGE,
 };
 use halcyond::rebinds::{Rebinds, Step};
 use halcyond::relayout::{self, Copies};
-use halcyond::offers;
-use halcyond::relief::{own_room, Answer, Relief};
 use libhalcyon::dump::{self, Dump};
 use libhalcyon::fund::Leaves;
 use libhalcyon::layout::LayoutNode;

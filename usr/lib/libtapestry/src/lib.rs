@@ -72,8 +72,11 @@ use libthyla_rs::{
 };
 
 pub mod admission;
+pub mod offers;
 pub mod ordered;
+pub mod relief;
 pub mod seat;
+pub mod window;
 mod ring;
 
 /// H-4b-3: the env var the layout-restore tool seeds into a spawned child's
@@ -628,13 +631,21 @@ impl Surface {
     /// the surface is up, for at most `within_ms` (`COMPOSITOR_RETURN_MS`).
     /// Drop the old surface first: its mapping must go before the reaper's.
     pub fn fullscreen_within(within_ms: u64) -> Result<Surface, TapError> {
+        Self::made_within(within_ms, 0, Self::fullscreen_on)
+    }
+
+    fn made_within(
+        within_ms: u64,
+        flags: u32,
+        make: impl Fn(&EventRing) -> Result<Surface, TapError>,
+    ) -> Result<Surface, TapError> {
         let start = libthyla_rs::time::monotonic_ns();
         let end = start.saturating_add(within_ms.saturating_mul(1_000_000));
         let mut pace = Reattach::within(start, within_ms);
         loop {
             let now = libthyla_rs::time::monotonic_ns();
-            let made = EventRing::connect_within(end.saturating_sub(now) / 1_000_000, 0)
-                .and_then(|ring| Self::fullscreen_on(&ring));
+            let made = EventRing::connect_within(end.saturating_sub(now) / 1_000_000, flags)
+                .and_then(|ring| make(&ring));
             match made {
                 Err(TapError::Gone) => {}
                 other => return other,

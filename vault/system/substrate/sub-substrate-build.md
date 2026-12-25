@@ -718,7 +718,8 @@ Raider fixture stages. Emulator opt-out also skips its game data. Missing
 external C++ tooling is announced as a skipped build, not emulator coverage.
 View, Gallery, Manual, Nocturne and their probes are curated into the native
 ramfs binary list. Under either Halcyon lever (`THYLACINE_HALCYON` or
-`THYLACINE_HALCYON_SESSION`) the pool also carries the inline-media fixtures
+`THYLACINE_HALCYON_SESSION`), and in a build that names a profile
+(`THYLACINE_HALCYON_PROFILE`), the pool also carries the inline-media fixtures
 from `usr/view/testdata`, each readback-verified: `/test.png` and `/test.jpg`
 (the 640x400 witness card) and, since 2026-09-29, `/test-large.png` (the same
 card at 2048x1536, which a pane shows only after `view` reduces it to the

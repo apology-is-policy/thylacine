@@ -2,7 +2,7 @@
 //! waits for pixels, and for how many bytes (SHARED-MEMORY-ACCOUNTING section 19).
 
 use crate::relief::Answer;
-use tapestry::{Event, TapError, TEV_CONFIGURE};
+use crate::{Event, TapError, TEV_CONFIGURE};
 
 /// What only the mapping of pixels that are paid for takes: its page tables, of
 /// which one is enough to say that some room is needed.
@@ -38,7 +38,7 @@ pub fn answer(
 mod tests {
     use super::*;
     use libhalcyon::fund::Leaves;
-    use tapestry::TEV_STORAGE;
+    use crate::TEV_STORAGE;
 
     #[test]
     fn what_each_answer_comes_to() {

@@ -65,7 +65,7 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**802 owned · 37 unowned · 839 files (95% owned) · ~14582 unswept lines.**
+**803 owned · 37 unowned · 840 files (95% owned) · ~14582 unswept lines.**
 
 Excluded as harness and counted here rather than dropped: **106 files, ~55031 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
@@ -77,7 +77,7 @@ Excluded as harness and counted here rather than dropped: **106 files, ~55031 li
 | kernel | 212 | 10 | 1237 |
 | usr/gl-sdl-prove | 0 | 1 | 262 |
 | usr/libthyla-rs | 38 | 1 | 196 |
-| usr/lib | 134 | 1 | 72 |
+| usr/lib | 137 | 1 | 72 |
 | usr/bus-probe-child | 0 | 1 | 63 |
 | usr/tapestryd | 20 | 1 | 2 |
 | arch | 43 | 0 | 0 |
@@ -90,7 +90,7 @@ Excluded as harness and counted here rather than dropped: **106 files, ~55031 li
 | usr/founding | 2 | 0 | 0 |
 | usr/gallery | 2 | 0 | 0 |
 | usr/halcyon | 2 | 0 | 0 |
-| usr/halcyond | 50 | 0 | 0 |
+| usr/halcyond | 48 | 0 | 0 |
 | usr/haul | 6 | 0 | 0 |
 | usr/httpd | 1 | 0 | 0 |
 | usr/https | 1 | 0 | 0 |

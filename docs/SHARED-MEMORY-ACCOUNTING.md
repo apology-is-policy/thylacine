@@ -1359,6 +1359,10 @@ for, a resume's offer is over, and the next one follows the next time the tile i
 says `NoRoom` for the first and `Map` for the second. A refused resize says `NoRoom` for both, since
 its offer stands either way. A refused create says `NoRoom` when either end had no memory.
 
+**Another program on the session's account** answers a refusal the same way if it has one window made by libtapestry's
+`Window` (`gallery` is the first). It leaves the account what a session's tile leaves. A program that keeps its pixels while it is hidden,
+as every SDL program does, still takes the room of what is shown (S29-514).
+
 ### Owed
 
 - The warning. With a handle to poll, a level that rises drops the caches once, before anybody is
@@ -1411,7 +1415,7 @@ The production gate, which needs guests, has less:
 | section 10 asks for | what there is |
 | --- | --- |
 | multiple users | `ls-session-account` has one session's account; two sessions beside each other: nothing |
-| retained old generations, resize, hide and reveal storms | `tapestry-storage`, `tile-follow`; a storm under a limit: `ls-halcyon-relief` changes the workspace forty times at once and reads the account before and after (not run) |
+| retained old generations, resize, hide and reveal storms | `tapestry-storage`, `tile-follow`; a storm under a limit: `ls-halcyon-relief` changes the workspace forty times at once and reads the account before and after; `ls-halcyon-under-pressure` hides and shows a program that is not the session (not run) |
 | multiple resolutions and the backend's limits | `ls-halcyon-relief` at 1280x800 and `ls-halcyon-under-pressure` at 1920x1080 read the account (neither run); the backend's limits: nothing |
 | the SAK under memory pressure | `ls-halcyon-under-pressure`: F10 while a tile waits at its session's limit, and with 24 MiB left in the machine, of which the key's check takes 16 (not run) |
 | a service that crashes and restarts | `ls-halcyon-session-rebuild` for the compositor, without a limit; `ls-halcyon-under-pressure` under one that no tile fits in, with the account read before and after (not run) |

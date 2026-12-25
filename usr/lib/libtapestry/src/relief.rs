@@ -1,8 +1,9 @@
-//! What the session does when there was no memory for the pixels of a tile
-//! (SHARED-MEMORY-ACCOUNTING section 19): it drops its caches once, watches
-//! what its account counts, and asks for the tile once more when enough of it
-//! has come back. It asks again only after a further release, so a session
-//! that cannot have the memory does not go on asking.
+//! What a program does when there was no memory for the pixels of one of its
+//! panes (SHARED-MEMORY-ACCOUNTING section 19): it drops its caches once,
+//! watches what its account counts, and asks for the pane once more when enough
+//! of it has come back. It asks again only after a further release, so a program
+//! that cannot have the memory does not go on asking. A session has a pane for
+//! each tile, a `Window` one.
 
 use alloc::vec::Vec;
 use libhalcyon::fund::Figures;

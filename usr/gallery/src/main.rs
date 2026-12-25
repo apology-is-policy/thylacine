@@ -22,9 +22,8 @@ use libthyla_rs::fs::File;
 use libthyla_rs::io;
 use libthyla_rs::time::{sleep, Duration};
 
-use tapestry::{
-    FrameIntent, Surface, TapError, COMPOSITOR_RETURN_MS, TEV_CLOSE, TEV_CONFIGURE, TEV_KEY,
-};
+use tapestry::window::{Turn, Window};
+use tapestry::{FrameIntent, Surface, TapError, COMPOSITOR_RETURN_MS, TEV_CLOSE, TEV_KEY};
 use view::confined::decode;
 use view::{sniff, Kind, Raster, NOT_A_PICTURE, READ_CAP};
 
@@ -52,6 +51,14 @@ const CONNECT_DELAY_MS: u64 = 200;
 // abandonment bound (30 s) it is dead and the refusal stands.
 const PRESENT_RETRY_MS: u64 = 31_000;
 const PRESENT_RETRY_DELAY_MS: u64 = 100;
+
+/// Paint the whole surface and present it. Every present paints the FULL buffer, so the multi-slot
+/// rotation caveat (GPU-DESIGN 4.5.8b) never applies: no partial rect relies on stale slot content.
+fn repaint(surf: &mut Surface, raster: &Raster) -> Result<gallery::Fit, TapError> {
+    let (w, h) = (surf.w, surf.h);
+    let fit = gallery::paint(surf.pixels(), w, h, &raster.argb, raster.w, raster.h);
+    present_retrying(surf).map(|()| fit)
+}
 
 fn present_retrying(surf: &mut Surface) -> Result<(), TapError> {
     let start = libthyla_rs::time::Instant::now();
@@ -111,13 +118,13 @@ pub extern "C" fn rs_main() -> i64 {
         }
     };
 
-    // Connect a fullscreen tapestryd surface (bounded retry, the tapestry-demo
-    // pattern). The loop YIELDS the Surface directly, so there is no post-loop
+    // Connect a fullscreen tapestryd window (bounded retry, the tapestry-demo
+    // pattern). The loop YIELDS the Window directly, so there is no post-loop
     // `unwrap` whose soundness would silently depend on CONNECT_TRIES being
     // non-zero (F3).
-    let surf = 'connect: {
+    let window = 'connect: {
         for i in 0..CONNECT_TRIES {
-            match Surface::fullscreen() {
+            match Window::fullscreen() {
                 Ok(s) => break 'connect s,
                 Err(e) => {
                     if i + 1 == CONNECT_TRIES {
@@ -135,21 +142,21 @@ pub extern "C" fn rs_main() -> i64 {
     };
     let title = alloc::format!("title Gallery · {}", path);
     // One pass per compositor. On `Gone` (COMPOSITOR-SUPERVISION 6) the pass
-    // ends, which drops the surface and its mapping before the kernel reaps
+    // ends, which drops the window and its mapping before the kernel reaps
     // them, and the next pass re-attaches to the compositor that comes back.
-    let mut next = Some(surf);
+    let mut next = Some(window);
     loop {
-        let mut surf = match next.take() {
-            Some(s) => s,
-            None => match Surface::fullscreen_within(COMPOSITOR_RETURN_MS) {
-                Ok(s) => s,
+        let mut window = match next.take() {
+            Some(w) => w,
+            None => match Window::fullscreen_within(COMPOSITOR_RETURN_MS) {
+                Ok(w) => w,
                 Err(e) => {
                     eprintln!("gallery: no compositor came back: {:?}", e);
                     return 1;
                 }
             },
         };
-        match show(&mut surf, path, &title, &raster) {
+        match show(&mut window, path, &title, &raster) {
             Ok(code) => return code,
             Err(Gone) => eprintln!("gallery: compositor gone; re-attaching"),
         }
@@ -159,9 +166,10 @@ pub extern "C" fn rs_main() -> i64 {
 /// The compositor went away under a pass (`TapError::Gone`).
 struct Gone;
 
-/// Name, paint and serve one surface until the viewer exits (`Ok`, its exit
+/// Name, paint and serve one window until the viewer exits (`Ok`, its exit
 /// code) or the compositor goes (`Err`).
-fn show(surf: &mut Surface, path: &str, title: &str, raster: &Raster) -> Result<i64, Gone> {
+fn show(window: &mut Window, path: &str, title: &str, raster: &Raster) -> Result<i64, Gone> {
+    let surf = window.surface();
     match surf.surface_ctl(title) {
         Ok(()) => {}
         Err(TapError::Gone) => return Err(Gone),
@@ -171,19 +179,17 @@ fn show(surf: &mut Surface, path: &str, title: &str, raster: &Raster) -> Result<
         }
     }
     // A still image: declare Static so the compositor does not pace us a frame
-    // clock (we present once, and again only on a resize).
+    // clock (we present once, and again only when the window says so).
     let _ = surf.intent(FrameIntent::Static);
 
-    let (mut dw, mut dh) = (surf.w, surf.h);
-    let fit = gallery::paint(surf.pixels(), dw, dh, &raster.argb, raster.w, raster.h);
-    match present_retrying(surf) {
-        Ok(()) => {}
+    let fit = match repaint(surf, raster) {
+        Ok(fit) => fit,
         Err(TapError::Gone) => return Err(Gone),
         Err(e) => {
             eprintln!("gallery: present failed: {:?}", e);
             return Ok(1);
         }
-    }
+    };
     say!(
         "gallery: {} {}x{} shown {}x{} at {},{} on {}x{}",
         path,
@@ -193,57 +199,36 @@ fn show(surf: &mut Surface, path: &str, title: &str, raster: &Raster) -> Result<
         fit.fh,
         fit.ox,
         fit.oy,
-        dw,
-        dh
+        surf.w,
+        surf.h
     );
 
     loop {
-        let ev = match surf.wait_event() {
-            Ok(ev) => ev,
-            Err(TapError::Gone) => return Err(Gone),
-            Err(e) => {
-                eprintln!("gallery: event stream ended: {:?}", e);
-                return Ok(1);
-            }
-        };
-        match ev.kind {
-            TEV_KEY => {
-                if gallery::is_exit_key(ev.code, ev.value, ev.rune) {
-                    return Ok(0);
-                }
-            }
-            TEV_CLOSE => return Ok(0),
-            // A CONFIGURE is either a resize (handle_configure reweaves + returns
-            // true) or a same-size full-REDRAW request (returns false after
-            // invalidating the slots). Either Ok obliges a full repaint +
-            // present (libtapestry's contract). Every present paints the FULL
-            // buffer, so the multi-slot rotation caveat (GPU-DESIGN 4.5.8b) never
-            // applies -- no partial rect relies on stale slot content. NoRoom
-            // keeps the size and wants the same repaint. Busy means the offer
-            // went stale mid-ack: drop it, a newer CONFIGURE carries the live
-            // geometry.
-            TEV_CONFIGURE => match surf.handle_configure(&ev) {
-                Ok(_) | Err(TapError::NoRoom) => {
-                    dw = surf.w;
-                    dh = surf.h;
-                    let _ = gallery::paint(surf.pixels(), dw, dh, &raster.argb, raster.w, raster.h);
-                    match present_retrying(surf) {
-                        Ok(()) => {}
-                        Err(TapError::Gone) => return Err(Gone),
-                        Err(e) => {
-                            eprintln!("gallery: re-present failed: {:?}", e);
-                            return Ok(1);
-                        }
-                    }
-                }
-                Err(TapError::Busy) => {}
+        match window.turn() {
+            Ok(Turn::Event(ev)) => match ev.kind {
+                TEV_KEY if gallery::is_exit_key(ev.code, ev.value, ev.rune) => return Ok(0),
+                TEV_CLOSE => return Ok(0),
+                _ => {}
+            },
+            Ok(Turn::Paint) => match repaint(window.surface(), raster) {
+                Ok(_) => {}
                 Err(TapError::Gone) => return Err(Gone),
                 Err(e) => {
-                    eprintln!("gallery: configure failed: {:?}", e);
+                    eprintln!("gallery: re-present failed: {:?}", e);
                     return Ok(1);
                 }
             },
-            _ => {}
+            Ok(Turn::Dark(TapError::NoRoom)) => {
+                eprintln!("gallery: no memory for its display; switch away and back to retry")
+            }
+            Ok(Turn::Dark(e)) => {
+                eprintln!("gallery: its display is unavailable ({:?}); switch away and back to retry", e)
+            }
+            Err(TapError::Gone) => return Err(Gone),
+            Err(e) => {
+                eprintln!("gallery: its window ended: {:?}", e);
+                return Ok(1);
+            }
         }
     }
 }

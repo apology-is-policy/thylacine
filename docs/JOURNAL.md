@@ -23,6 +23,24 @@ needed the operator.
 
 ---
 
+## 2026-12-25 (corona, 21:33Z-21:36Z): the picture viewer gives its pixels back while it is hidden (S29-514, first half)
+
+Opus 5.6. **Not run in a guest.** Until now only a session's own terminals did; a `gallery` left on another workspace held three buffers of its
+pane's size, 22 MiB for a whole one at 1920x1080.
+
+- **What asks again after a refusal is libtapestry's now** (`relief.rs`, `offers.rs`, moved as they were), and `Window` puts it together for
+  any program with one window. `gallery` lost its own handling of sizes to it.
+- **A program on the session's account can end the session.** While writing the scenario's leg I had `gallery` take whatever room there was. The
+  kernel ends whoever touches the next page past the limit, and that is as likely the session. A `Window` leaves what a
+  session's tile leaves.
+- **Not the SDL programs.** One may write through a pointer to its pixels while it is hidden. That needs its own answer.
+
+`ls-halcyon-under-pressure` has a leg for it: the account counts the same with the picture's workspace hidden and shown, and the picture
+comes back under a limit with room for neither window of its workspace at first. Host: 959 tests, and 87 planted faults red, 8 of them new. Against the
+scripted guest: the four faults of the new leg red.
+
+---
+
 ## 2026-12-25 (corona, 21:17Z-21:28Z): two of MM-4's production gates have a scenario, not a run
 
 Opus 5.6. **Nothing here has run in a guest.** `ls-halcyon-under-pressure.exp` is written for three things that nothing tested: the
