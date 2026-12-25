@@ -184,6 +184,11 @@ for the larger rings is kept without a table ([[sub-kernel-srvconn]] BULK).
   the root is closed first. There is no `pthread_cleanup` record, which a
   handler that leaves by `siglongjmp` would leave on a dead stack. What such a
   jump does leave is the root's number and a masked cancellation.
+  A thread that masks cancellation itself (`PTHREAD_CANCEL_MASKED`) is told of
+  one by either open, `ECANCELED`, and its state is off from then on, as after
+  every call of musl's. A cancellation that comes behind the open's number
+  does not end the call: `connect` answers 0, and the thread ends at its next
+  point.
 - `SO_PEERCRED` at the accepted end carries the connecting Proc's
   **kernel-stamped principal** (`SYS_SRV_PEER`), which that Proc cannot forge.
   A trusted-local server (a per-user stratumd) stamps create-ownership from

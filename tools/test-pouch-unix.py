@@ -21,7 +21,10 @@ MUTANTS={
  'root-leaks':(U,'\t\t__syscall(SYS_close, root);\n',''),
  'root-leaks-on-cancel':(U,'cs = __pouch_cancel_later();','cs = PTHREAD_CANCEL_ENABLE;'),
  'cancelled-is-refused':(U,'\t\tif (s == -ECANCELED) __pthread_testcancel();\n',''),
- 'cancellation-stays-off':(U,'\t\t__pthread_setcancelstate(cs, 0);\n',''),
+ 'cancellation-stays-off':(U,'\t\tif (cs != PTHREAD_CANCEL_MASKED) __pthread_setcancelstate(cs, 0);\n',''),
+ 'a-cancellation-told-twice':(U,'if (cs != PTHREAD_CANCEL_MASKED) __pthread_setcancelstate(cs, 0);','__pthread_setcancelstate(cs, 0);'),
+ 'a-masked-one-is-refused':(U,' || r == -ECANCELED;',';'),
+ 'ends-with-the-number':(U,'if (s == -ECANCELED) __pthread_testcancel();','__pthread_testcancel();'),
  'a-record-on-the-stack':(U,'\t\ts = __syscall_cp(SYS_open, root, file, left, (long)(POUCH_OPEN_OINTR | POUCH_SRV_ORDWR));\n','\t\tpthread_cleanup_push(0, 0);\n'
   '\t\ts = __syscall_cp(SYS_open, root, file, left, (long)(POUCH_OPEN_OINTR | POUCH_SRV_ORDWR));\n''\t\tpthread_cleanup_pop(0);\n'),
  'flags-of-the-start':(U,'static int still_fresh(','static long early;\nstatic int still_fresh(',

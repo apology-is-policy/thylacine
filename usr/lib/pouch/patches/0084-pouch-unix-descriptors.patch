@@ -763,7 +763,7 @@ diff -ruN a/src/network/_pouch_socket.c b/src/network/_pouch_socket.c
 diff -ruN a/src/network/_pouch_unix.c b/src/network/_pouch_unix.c
 --- a/src/network/_pouch_unix.c
 +++ b/src/network/_pouch_unix.c
-@@ -0,0 +1,260 @@
+@@ -0,0 +1,261 @@
 +/* pouch -- AF_UNIX by name (_pouch_unix.h).
 + *
 + * Every step makes its object on a number of its own and MOVEs it onto the socket's, in
@@ -985,15 +985,16 @@ diff -ruN a/src/network/_pouch_unix.c b/src/network/_pouch_unix.c
 + * come asks again on ECONNREFUSED, and must not on that. */
 +static int refused(long r)
 +{
-+	errno = r == -EACCES || r == -EMFILE || r == -ENOMEM || r == -EINTR ? (int)-r
-+	                                                                    : ECONNREFUSED;
++	int told = r == -EACCES || r == -EMFILE || r == -ENOMEM || r == -EINTR || r == -ECANCELED;
++	errno = told ? (int)-r : ECONNREFUSED;
 +	return -1;
 +}
 +
 +/* The two opens are where a caught signal and a cancellation end the call, as they end any
 + * open of a 9P file: before it is asked for, or by the service's answer. One that never
 + * answers fails the first within the 5 s that the kernel gives a new session, and holds
-+ * the second until it ends or the process is killed. */
++ * the second until it ends or the process is killed. A thread that masks cancellation is
++ * told of one, ECANCELED, and once: its state is off from then on, and stays so. */
 +hidden int __pouch_unix_connect(int fd, const struct sockaddr *addr, socklen_t len)
 +{
 +	struct pouch_pair p;
@@ -1018,7 +1019,7 @@ diff -ruN a/src/network/_pouch_unix.c b/src/network/_pouch_unix.c
 +		int root = (int)s, cs = __pouch_cancel_later();
 +		s = __syscall_cp(SYS_open, root, file, left, (long)(POUCH_OPEN_OINTR | POUCH_SRV_ORDWR));
 +		__syscall(SYS_close, root);
-+		__pthread_setcancelstate(cs, 0);
++		if (cs != PTHREAD_CANCEL_MASKED) __pthread_setcancelstate(cs, 0);
 +		if (s == -ECANCELED) __pthread_testcancel();
 +		if (s < 0) return refused(s);
 +	}

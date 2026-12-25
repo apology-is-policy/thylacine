@@ -32,11 +32,12 @@ static struct { int ends[2], waiting; long cap; } hy[FDS * 4];
 static struct { char name[80]; int bulk, bytes, calls; } posts[8];
 static int nhy, nposts, watch, unowned, stuck, numbers = FDS;
 static long fail_nonblock, fail_open, fail_file, fail_create, fail_accept, fail_dup, objects;
-/* The next call is a cancellation point; a cancellation comes at the cancel_at-th, or a
+/* The next call is a cancellation point; a cancellation comes at the cancel_at-th, or
+ * behind the number of the late-th open, too late to end it, or a
  * signal whose handler leaves by a jump at the jump_at-th; opens that wait for a server and
  * were no point, or did not let a signal in. When the kernel then answers EINTR is not
  * modelled: before the open is asked for, or when the service has answered. */
-int mock_cp, mock_records; static int cancel_at, jump_at, unmarked, pending, state;
+int mock_cp, mock_records; static int cancel_at, jump_at, late, unmarked, pending, state;
 static jmp_buf away;
 int mock_state(int now, int *old) { if (old) *old = state; state = now; return 0; }
 void mock_testcancel(void) { if (pending && state == PTHREAD_CANCEL_ENABLE) pthread_exit(0); }
@@ -136,7 +137,7 @@ long mock_syscall(long nr, ...) {
  if (watch && !live(watch)) unowned++;
  switch (nr) {
  case SYS_close: return k_close(a[0]);
- case SYS_open: return k_open(a[0], (const char *)a[1], (size_t)a[2], a[3], cp);
+ case SYS_open: { long n = k_open(a[0], (const char *)a[1], (size_t)a[2], a[3], cp); if (n >= 0 && late && !--late) pending = 1; return n; }
  case SYS_walk_create: return a[3] == 0 ? k_create(a[0], (const char *)a[1], (size_t)a[2], a[4]) : -EINVAL;
  case SYS_srv_accept: return k_accept(a[0]);
  case SYS_thyla_handle_flags_get: return live(a[0]) ? fds[a[0]].cloexec | (fds[a[0]].nowait ? 0x400 : 0) : -EBADF;
@@ -207,7 +208,7 @@ static void reset(void) {
  memset(fds, 0, sizeof fds); memset(hy, 0, sizeof hy); memset(posts, 0, sizeof posts);
  nhy = nposts = watch = unowned = stuck = 0; numbers = FDS; errno = EDOM; objects = 0;
  fail_nonblock = fail_open = fail_file = fail_create = fail_accept = fail_dup = 0;
- mock_cp = mock_records = cancel_at = jump_at = pending = unmarked = steal_at = stolen = say_at = 0;
+ mock_cp = mock_records = cancel_at = jump_at = late = pending = unmarked = steal_at = stolen = say_at = 0;
  state = PTHREAD_CANCEL_ENABLE;
 }
 static int is(int r, int e) { return r == -1 && errno == e; }
@@ -253,7 +254,8 @@ static int told(int call) {
  }
 }
 struct to { int fd; const char *name; };
-static void *connecting(void *p) { struct to *t = p; connects(t->fd, t->name); return &t->fd; }
+static int said, why;
+static void *connecting(void *p) { struct to *t = p; said = connects(t->fd, t->name); why = errno; return &t->fd; }
 static int cancelled(int fd, const char *s) {
  struct to to = { fd, s }; pthread_t t; void *r = &to;
  return pthread_create(&t, 0, connecting, &to) == 0 && pthread_join(t, &r) == 0 && !r;
@@ -343,6 +345,16 @@ int main(void) {
  state = PTHREAD_CANCEL_DISABLE; cancel_at = 1;
  CASE("connect-with-cancellation-off", connects(f, "svc/ctl") == 0 && pending && state == PTHREAD_CANCEL_DISABLE && open_now() == now);
  pending = 0; state = PTHREAD_CANCEL_ENABLE; k_close(f); f = sock(SOCK_CLOEXEC | SOCK_NONBLOCK);
+ for (int at = 0; at < 3; at++) {   /* nobody cancels, at the first open, at the second */
+  state = PTHREAD_CANCEL_MASKED; cancel_at = at; int ended = cancelled(f, "svc/ctl");
+  CASE("connect-with-cancellation-masked", !ended && open_now() == now && (at ? said == -1 && why == ECANCELED && state == PTHREAD_CANCEL_DISABLE && kind(f) == POUCH_UNIX_FRESH : !said && state == PTHREAD_CANCEL_MASKED));
+  watch = pending = 0; state = PTHREAD_CANCEL_ENABLE; if (!at) { k_close(f); f = sock(0); }
+ }
+ for (int at = 1; at < 4; at++) {   /* behind the root's number, the file's, the connection's */
+  late = at == 3 ? 1 : at; int r = cancelled(f, at == 3 ? "svc" : "svc/ctl");
+  CASE("connect-cancelled-too-late", !late && pending && state == PTHREAD_CANCEL_ENABLE && open_now() == now && r == (at == 1) && (r ? kind(f) == POUCH_UNIX_FRESH : fds[f].kind == (at == 2 ? FILE9 : CLIENT)));
+  watch = pending = 0; k_close(f); f = sock(SOCK_CLOEXEC | SOCK_NONBLOCK);
+ }
  jump_at = 2; if (!setjmp(away)) connects(f, "svc/ctl");
  watch = 0; CASE("connect-left-by-a-jump", !jump_at && !mock_records && kind(f) == POUCH_UNIX_FRESH);
  for (int i = 0; i < FDS; i++) if (fds[i].kind == ROOT) k_close(i);   /* a jump leaves the root */
