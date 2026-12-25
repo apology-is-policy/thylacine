@@ -52,7 +52,7 @@ rather than copied).
 numbers, rights, records, and limits that must stay below the kernel's) against the kernel's headers. WebKit cannot include
 those, and most builds do not compile it. `--self-test` first, which halves each of the kernel's
 numbers and wants its comparison to fail; a pattern that is found in no place or in two stops
-the build.
+the build. A limit that the kernel has raised prints a note and stops nothing.
 
 ## Purpose
 

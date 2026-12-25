@@ -4,7 +4,8 @@ numbers, and limits that they stay below. WebKit is built from its own tree and 
 include the kernel's headers, and a build without CHUNK_WEBKIT does not compile it at
 all, so a number that changes in the kernel would be noticed on a device, or never.
 
-  check-webkit-numbers.py [--root R]   compares each with its header
+  check-webkit-numbers.py [--root R]   compares each with its header. A limit that the
+                                       kernel has raised is a note, not a failure
   check-webkit-numbers.py --self-test  each comparison fails when the kernel's is halved
 """
 from pathlib import Path
@@ -34,12 +35,14 @@ NUMBERS = [
     ('the body of one message in MiB', r'largestBody = (\d+) \* MB;', 'burrow.h', r'#define WATERHOLE_PAGES_MAX\s+(\d+)u\b.*',
      lambda ours, kernel: ours * 256 <= kernel, 'fit in the pages that a process may share'),
     ('the files that wait to be sent', r'static_assert\(unsentLimitOfAll / bytesOfFile <= (\d+)\);', 'handle.h', r'#define PROC_HANDLE_LIMIT\s+(\d+)',
-     lambda ours, kernel: ours * 2 == kernel, 'be half of the handles of a process'),
+     lambda ours, kernel: ours * 2 <= kernel, 'be no more than half of the handles of a process'),
     ('what one run loop waits for', r'maxDescriptorSources = (\d+);', 'poll.h', r'#define POLL_MAX_NFDS\s+(\d+)',
-     lambda ours, kernel: ours + 1 == kernel, 'be one less than poll() takes, for the pipe that wakes the loop'),
+     lambda ours, kernel: ours + 1 <= kernel, 'leave room in one poll() for the pipe that wakes the loop'),
     ("a semaphore's queue in bytes", r'queueSize = (\d+);', 'hypha.h', r'#define HYPHA_QUEUE_MIN\s+\((\d+)u \* 1024u\)',
      lambda ours, kernel: ours == kernel * 1024, 'be the smallest that there is, given in KiB'),
 ]
+# What these two could be: WebKit gives up at them, so it should have what the kernel gives.
+COULD_BE = {'the files that wait to be sent': lambda kernel: kernel // 2, 'what one run loop waits for': lambda kernel: kernel - 1}
 
 
 def only(what, where, pattern, text):
@@ -72,6 +75,8 @@ def main():
                 continue
             print('check-webkit-numbers: %s: %d is still accepted when %s says %d' % (what, ours, header, kernel // 2))
         elif holds(ours, kernel):
+            if what in COULD_BE and COULD_BE[what](kernel) > ours:
+                print('check-webkit-numbers: note: %s: the patches say %d, and with %d in %s it could be %d' % (what, ours, kernel, header, COULD_BE[what](kernel)))
             continue
         else:
             print('check-webkit-numbers: %s: the patches say %d and %s says %d; the first must %s' % (what, ours, header, kernel, rule))
