@@ -175,6 +175,7 @@ set(KERNEL_TEST_SRCS
     test/test_switch_cost.c
     test/test_fp.c
     test/test_sched.c
+    test/test_sched_slice.c
     test/test_note_wait.c
     test/test_rendez.c
     test/test_tsleep.c

@@ -1129,7 +1129,13 @@ pub struct Vt {
     // A malformed sequence (a marker after a parameter, a parameter after an
     // intermediate): consumed through its final byte, then ignored whole.
     csi_bad: bool,
+    // The showing screen's saved cursor (DECSC, CSI s). Each screen has its own, as
+    // xterm's have: what a program saves on the alt screen must not become the place
+    // the main screen's cursor returns to.
     saved: (usize, usize),
+    // The main screen's cursor and autowrap while the alt screen shows (the implicit
+    // DECSC of 1049); without meaning otherwise.
+    main_saved: ((usize, usize), bool),
     // DECSTBM scroll region [scroll_top, scroll_bot], 0-based inclusive; default
     // full screen. LF at the bottom margin, RI at the top, and SU/SD scroll only
     // this band; xterm resets it to full on resize. aurora never sets DECSTBM, so
@@ -1266,6 +1272,7 @@ impl Vt {
             csi_inter: 0,
             csi_bad: false,
             saved: (0, 0),
+            main_saved: ((0, 0), true),
             scroll_top: 0,
             scroll_bot: rows - 1,
             origin: false,
@@ -1419,8 +1426,7 @@ impl Vt {
         }
         let blank = Cell::blank(self.pal.fg, self.pal.bg);
         let (main_cells, main_wrapped, main_cursor) = if self.on_alt {
-            // The implicit DECSC at alt-enter holds the main cursor.
-            (&self.alt_cells, &self.alt_wrapped, self.saved)
+            (&self.alt_cells, &self.alt_wrapped, self.main_saved.0)
         } else {
             (&self.cells, &self.wrapped, (self.cx, self.cy))
         };
@@ -1462,7 +1468,7 @@ impl Vt {
             self.alt_cells = rf.cells;
             self.alt_wrapped = rf.wrapped;
             // The main cursor, restored at alt-leave (which clamps).
-            self.saved = rf.cursor;
+            self.main_saved.0 = rf.cursor;
             self.cy = self.cy.saturating_sub(alt_shift).min(nrows - 1);
             if self.cx >= ncols {
                 self.cx = ncols - 1;
@@ -1473,9 +1479,9 @@ impl Vt {
             self.alt_cells = alt;
             self.alt_wrapped = alt_w;
             (self.cx, self.cy) = rf.cursor;
-            // DECSC's slot clamps (xterm): a saved position is not a cell.
-            self.saved = (self.saved.0.min(ncols - 1), self.saved.1.min(nrows - 1));
         }
+        // DECSC's slot clamps (xterm): a saved position is not a cell.
+        self.saved = (self.saved.0.min(ncols - 1), self.saved.1.min(nrows - 1));
         self.top_continues = rf.top_continues;
         self.cols = ncols;
         self.rows = nrows;
@@ -1936,13 +1942,16 @@ impl Vt {
             for w in self.wrapped.iter_mut() {
                 *w = false;
             }
-            self.saved = (self.cx, self.cy);
-            self.saved_wrap = self.wrap;
+            self.main_saved = ((self.cx, self.cy), self.wrap);
+            self.saved = (0, 0);
+            self.saved_wrap = true;
             self.cx = 0;
             self.cy = 0;
         } else {
             // Implicit DECRC: a TUI's ?7l inside the alt screen must not
-            // leak a wrap-off main screen (G-5 F5).
+            // leak a wrap-off main screen (G-5 F5). The main screen's slot holds
+            // what 1049 saved in it, as in xterm.
+            (self.saved, self.saved_wrap) = self.main_saved;
             self.cx = self.saved.0.min(self.cols - 1);
             self.cy = self.saved.1.min(self.rows - 1);
             self.wrap = self.saved_wrap;
@@ -1953,8 +1962,7 @@ impl Vt {
             // The consumer flushes its pending diff against the carried buffer,
             // then resets its shadow (blank alt on enter / restored main on leave).
             self.pending.push(if enter {
-                // self.saved holds the main cursor (implicit DECSC at enter).
-                Boundary::AltEnter(self.alt_cells.clone(), self.saved)
+                Boundary::AltEnter(self.alt_cells.clone(), self.main_saved.0)
             } else {
                 Boundary::AltLeave {
                     cells: self.cells.clone(),
@@ -2708,6 +2716,46 @@ mod tests {
         feed(&mut vt, b"\x1b[?1049l"); // leave: restore
         assert_eq!(vt.cells.len(), 18);
         assert_eq!(vt.cells[0].ch, 'm'); // the main buffer is back
+    }
+
+    // A program on the alt screen saves the cursor for itself (a size question, a menu).
+    // The main screen's cursor comes back where 1049 left it, also through a resize, which
+    // has to keep the main screen's own cursor row in view.
+    #[test]
+    fn a_cursor_saved_on_the_alt_screen_is_not_the_main_screens() {
+        for save in [&b"\x1b[s"[..], &b"\x1b7"[..]] {
+            let mut vt = Vt::new(10, 8);
+            vt.capture_events = true;
+            feed(&mut vt, b"one\r\ntwo\r\nab");
+            feed(&mut vt, b"\x1b[?1049h\x1b[?7l\x1b[8;5H");
+            feed(&mut vt, save);
+            let scrolled = |vt: &mut Vt| {
+                core::mem::take(&mut vt.pending)
+                    .iter()
+                    .any(|b| matches!(b, Boundary::Scroll(..)))
+            };
+            for rows in [6, 4] {
+                vt.resize(10, rows);
+                assert!(!scrolled(&mut vt), "three rows fit in {rows}: none goes to the history");
+                feed(&mut vt, alloc::format!("\x1b[{rows};5H").as_bytes());
+                feed(&mut vt, save);
+            }
+            feed(&mut vt, b"\x1b[?1049l");
+            assert_eq!((vt.cx, vt.cy), (2, 2), "behind the main screen's own text");
+            assert!(vt.wrap);
+            assert_eq!(vt.cells[0].ch, 'o');
+        }
+    }
+
+    // Nothing saved on this alt screen yet: a restore goes home, and not to where another
+    // screen's cursor was.
+    #[test]
+    fn a_restore_on_a_fresh_alt_screen_goes_home() {
+        let mut vt = Vt::new(10, 8);
+        feed(&mut vt, b"one\r\ntwo\x1b[?1049h\x1b[3;3H\x1b[u");
+        assert_eq!((vt.cx, vt.cy), (0, 0));
+        feed(&mut vt, b"\x1b[3;3H\x1b[s\x1b[?1049l\x1b[?1049h\x1b[5;5H\x1b[u");
+        assert_eq!((vt.cx, vt.cy), (0, 0), "nor to what the last program saved");
     }
 
     // G-5 F5: DECAWM rides the DECSC/DECRC saved-cursor state (DEC

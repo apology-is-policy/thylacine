@@ -1076,11 +1076,9 @@ void test_vivsock_sendto_recvfrom_narrow_fd(void) {
     // which re-derives the Proc from current_thread() (see viv_sock_sendto's
     // note) -- so the fixture Proc must be current for the fd to resolve, and
     // the discriminating refusal (sys_hidx_arg rejects > 0x7fffffff) lives in
-    // that handler. Saved and restored around the dispatches (the test_pts.c
-    // pattern); a zero-length op touches no user memory, so no TTBR0 swap.
-    struct Thread *th = current_thread();
-    struct Proc   *saved = th->proc;
-    th->proc = p;
+    // that handler. A zero-length op touches no user memory, so p's tables need
+    // not be installed.
+    struct test_lent lent = test_lend(p);
 
     // sendto: control (clean fd) then witness (junk high word). x1..x5 stay 0,
     // so this is a connected send() of length 0 -- no address, no buffer.
@@ -1107,7 +1105,7 @@ void test_vivsock_sendto_recvfrom_narrow_fd(void) {
     (void)viv_linux_dispatch_for_test(&rj, p);
     s64 r_junk = (s64)rj.regs[0];
 
-    th->proc = saved;
+    test_back(lent);
 
     TEST_EXPECT_EQ(s_clean, 0, "sendto: a zero-length connected send on a live fd is 0");
     TEST_EXPECT_EQ(s_junk, s_clean, "sendto narrows the fd: junk above bit 31 reaches the same socket");

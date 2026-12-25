@@ -837,20 +837,16 @@ void test_pts_teardown_hup_cont(void) {
 // HI-1 regressions are called from the existing pts test entries so the
 // separately preserved authority draft in test.c is never staged or rewritten.
 static long pti_test_read(struct Proc *p, struct Spoor *sp, void *out, long n) {
-    struct Thread *t = current_thread();
-    struct Proc *saved = t->proc;
-    t->proc = p;
+    struct test_lent l = test_lend(p);
     long result = sp->dev->read(sp, out, n, 0);
-    t->proc = saved;
+    test_back(l);
     return result;
 }
 
 static short pti_test_poll(struct Proc *p, struct Spoor *sp, struct poll_waiter *pw) {
-    struct Thread *t = current_thread();
-    struct Proc *saved = t->proc;
-    t->proc = p;
+    struct test_lent l = test_lend(p);
     short result = sp->dev->poll(sp, POLLIN, pw);
-    t->proc = saved;
+    test_back(l);
     return result;
 }
 

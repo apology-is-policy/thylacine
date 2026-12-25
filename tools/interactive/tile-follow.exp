@@ -1,0 +1,28 @@
+#!/usr/bin/expect -f
+# tile-follow -- prowl and quarry draw for the tile they are in after it was resized.
+#
+# Both wait for a key and for tty:winch in one call, and leave every other note at its default
+# (libthyla_rs::notes::PollNote). kaua-term-probe looks at that wait in a program of its own first,
+# and then runs the two in a tile, a kaua-term with ut in it, that gets more rows and fewer. What
+# it looks at is said in usr/kaua-term-probe/src/tile_follow.rs. No display is needed.
+
+set ::env(THYLACINE_ACCEL) hvf
+set ::env(THYLACINE_DISPLAY) console
+
+source [file join [file dirname [info script]] lib.exp]
+
+lc_require_image {shell}
+
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+lc_send "kaua-term-probe --tile-follow"
+lc_within 100 {
+    -re {tile-follow: PASS[^\r\n]*[\r\n]}        { }
+    -re {tile-follow: FAIL -- ([^\r\n]+)[\r\n]} { lc_fail "a program in a tile: $expect_out(1,string)" }
+    -re {EXTINCTION:} { lc_extinction_fail "extinction with prowl or quarry in a tile" }
+    timeout           { lc_fail "the probe of prowl and quarry in a tile did not finish" }
+    eof               { lc_fail "the guest is gone with prowl or quarry in a tile" }
+}
+lc_run_expect "echo after-the-tile | tr a-z A-Z" "AFTER-THE-TILE"
+lc_pass "tile-follow: prowl and quarry draw for their tile, and a note or a hangup still ends prowl"
+lc_quit

@@ -1,0 +1,44 @@
+A wait for a neighbour ends, and one that was forgotten may be asked for.
+
+A socket that found no hardware address for its packet waits a second and tries again. Only
+that neighbour's answer ended the state, so a socket that had given up meanwhile, or had sent
+to somebody else, stood there with a time that was past, and `poll_delay` was 0 with nothing
+to send: whoever goes by it looks without a pause. A name looked up while the router was away
+left the DNS socket so, which is never removed. The wait now only puts off what the socket
+itself has to do; with nothing to do there is no time at all.
+
+A changed address empties the neighbour cache, but the clock of the last question stayed: who
+was forgotten within a second of having been asked for could be neither used nor asked for. On
+a loopback interface, which a new lease gives its address too, that stopped every connection
+for the rest of the second.
+
+smoltcp 0.14.0 has the first cured in its own form (a wait that is over is not looked at) and the
+second as it was.
+
+--- a/src/iface/neighbor.rs	2026-12-25 11:13:45
++++ b/src/iface/neighbor.rs	2026-12-25 11:13:45
+@@ -189,7 +189,9 @@
+     }
+ 
+     pub(crate) fn flush(&mut self) {
+-        self.storage.clear()
++        self.storage.clear();
++        // What is forgotten may be asked for again.
++        self.silent_until.clear();
+     }
+ }
+ 
+--- a/src/iface/socket_meta.rs	2026-12-25 11:13:45
++++ b/src/iface/socket_meta.rs	2026-12-25 11:13:45
+@@ -52,7 +52,10 @@
+         match self.neighbor_state {
+             NeighborState::Active => socket_poll_at,
+             NeighborState::Waiting { neighbor, .. } if has_neighbor(neighbor) => socket_poll_at,
+-            NeighborState::Waiting { silent_until, .. } => PollAt::Time(silent_until),
++            // One that has nothing to send any more waits for nobody.
++            NeighborState::Waiting { silent_until, .. } => {
++                socket_poll_at.max(PollAt::Time(silent_until))
++            }
+         }
+     }
+ 
