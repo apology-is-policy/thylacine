@@ -13,7 +13,9 @@ curl tool, which is not what the browser links.
   curl-testlist.py --src TREE --build DIR --device DIR --out F
 
 --device is where DIR sits on the device: a file:// URL holds the path. What a
-test reads or is compared with is written under DIR/tests/run.
+test reads or is compared with is written under DIR/tests/in, and staged. A test
+runs in DIR/run/N, which is never staged: whoever runs the tests owns what they
+make, and the staged tree is not theirs.
 
 A test the harness would leave out for a feature this build has not is left out
 here too, but MISSING must hold each such feature: an option that switches one
@@ -102,7 +104,7 @@ class Description:
         self.n = n
         self.names = names
         self.certs = f"{build}/tests"
-        self.run = f"{device}/tests/run/{n}"
+        self.run = f"{device}/run/{n}"
         text = shown(open(path, encoding="latin-1").read(), on)
         # <file> before the run is an input, and after it an output.
         self.text, _, after = text.partition("<verify>")
@@ -155,15 +157,15 @@ def translate(d, tool, build):
         a = d.attrs(tag) or {}
         if set(a) - known or a.get("mode", "text") != "text" or a.get("option", "no-memdebug") != "no-memdebug":
             die(f"test{d.n}: <{tag}> has an attribute this does not know: {a}")
-    here = f"{build}/tests/run/{d.n}"
-    os.makedirs(f"{here}/log", exist_ok=True)
-    stage = []
+    here, given = f"{build}/run/{d.n}", f"{build}/tests/in/{d.n}"
+    stage, steps = [], [{"builtin": "mkdir", "argv": [f"{here}/log"]}]
 
     def put(name, data):
-        with open(f"{here}/{name}", "wb") as f:
+        os.makedirs(given, exist_ok=True)
+        with open(f"{given}/{name}", "wb") as f:
             f.write(data)
-        stage.append(f"{here}/{name}")
-        return f"{here}/{name}"
+        stage.append(f"{given}/{name}")
+        return f"{given}/{name}"
 
     def in_log(tag):
         name = d.expand(d.attrs(tag)["name"])
@@ -171,7 +173,8 @@ def translate(d, tool, build):
             die(f"test{d.n}: its file {name} is not in its log directory")
         return name
     if d.attrs("file"):
-        put(in_log("file"), d.bytes("file"))
+        name = in_log("file")
+        steps.append({"builtin": "copy", "argv": [put("file", d.bytes("file")), f"{here}/{name}"]})
     # The harness's word for no command is a dash.
     command = d.expand(d.part("command") or "-")
     if re.search(r"[\"'\\<>|;&$`*?]", command):
@@ -182,7 +185,7 @@ def translate(d, tool, build):
     step = {"argv": [f"{build}/{PROGRAMS[re.match('[a-z]+', tool)[0]]}", tool] + command.split()}
     if int(code[0]):
         step["status"] = int(code[0])
-    steps = [{"builtin": "mkdir", "argv": [f"{here}/log"]}, step]
+    steps.append(step)
     for out in ("stdout", "stderr"):
         want = d.bytes(out) if d.part(out) else b""
         if want:

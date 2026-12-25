@@ -8300,6 +8300,8 @@ lib_tests_muster() {
         || { echo "==> lib tests: tools/test-openssl-testlist.py failed" >&2; exit 1; }
     python3 "$REPO_ROOT/tools/test-curl-testlist.py" > /dev/null \
         || { echo "==> lib tests: tools/test-curl-testlist.py failed" >&2; exit 1; }
+    python3 "$REPO_ROOT/tools/test-check-libtests-writes.py" > /dev/null \
+        || { echo "==> lib tests: tools/test-check-libtests-writes.py failed" >&2; exit 1; }
     local lib lbase top dev json kind host devp d
     local -a extra skips
     : > "$out/writable"
@@ -8451,6 +8453,8 @@ lib_tests_muster() {
         fi
         grep -c '^test ' "$lt/$lib.manifest" > "$out/$lib.count"
     done
+    python3 "$REPO_ROOT/tools/check-libtests-writes.py" --stage "$stage" --writable "$out/writable" "$lt"/*.manifest \
+        || { echo "==> lib tests: a test makes something where no user may (above)" >&2; exit 1; }
     ledger "lib tests: muster lists STAGED (libpng $(cat "$out/libpng.count"), libjpeg-turbo $(cat "$out/libjpeg-turbo.count"), libwebp $(cat "$out/libwebp.count"), libxml2 $(cat "$out/libxml2.count"), freetype $(cat "$out/freetype.count"), harfbuzz $(cat "$out/harfbuzz.count"), fontconfig $(cat "$out/fontconfig.count"), sqlite $(cat "$out/sqlite.count"), openssl $(cat "$out/openssl.count"), libpsl $(cat "$out/libpsl.count"), curl $(cat "$out/curl.count") tests)"
     stage_font_runtime
 }

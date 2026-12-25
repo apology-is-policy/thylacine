@@ -18,6 +18,8 @@ code:
   - tools/test-openssl-testlist.py
   - tools/curl-testlist.py
   - tools/test-curl-testlist.py
+  - tools/check-libtests-writes.py
+  - tools/test-check-libtests-writes.py
 audit: none
 guarded-by: []
 validated-by: [prose, gate-interactive]
@@ -25,7 +27,7 @@ locks: []
 abis: []
 design: ["docs/BROWSER-DESIGN.md"]
 created: 2026-10-15
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -325,6 +327,13 @@ Upstream's harness makes a run directory for each recipe
 (`test-runs/<recipe>`) and starts its programs there. The stage has none:
 muster makes a test's `cwd` when it is missing, so the directory lands in the
 layer the scenario binds over the build tree, where the test's user can write.
+That layer covers the build tree's own directory and none of the staged ones below
+it, whose files are SYSTEM's: a test that makes something in one of those is refused.
+On the build host nothing shows it, since the whole tree is the tester's own.
+`tools/check-libtests-writes.py` reads it off the manifests at the end of the staging:
+whatever a step makes, and a `cwd` that is not staged, must have a directory from
+`writable` as its nearest staged parent. What a program writes by itself is in no
+manifest; curl's `cwd` and its `log` are made at run time, so there it can write.
 
 **libpsl and curl (B-3l).** libpsl's five test programs come from automake,
 which registers nothing a cross build could list; `tools/libtests-psl.json`
@@ -334,6 +343,8 @@ programs are compiled tests (`units`, `tunits`, `libtests`), and
 `tools/curl-testlist.py` reads the descriptions of every test that runs one of
 them and names no server: its command, its environment, its input file, the
 exact exit status, and the output or file it is judged by, each a `cmp` step.
+A test runs in `build/run/<n>`, which is not staged; its input and the bytes it is
+compared with are staged under `build/tests/in/<n>`, and the input is copied first.
 It reads as the harness does (the `%if` lines, the substitutions, a program
 named by the keyword), takes the features from the build's own `curl-config`
 and `src/curlinfo`, and leaves out what the harness would, but only for a

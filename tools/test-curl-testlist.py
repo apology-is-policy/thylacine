@@ -109,22 +109,24 @@ def main():
 
         def text(path):
             return open(path, "rb").read() if os.path.exists(path) else None
-        run_ = f"{b}/tests/run"
+        run_, in_ = f"{b}/run", f"{b}/tests/in"
         case("no command is a dash", steps("1-unit1") == [{"argv": [f"{b}/tests/unit/units", "unit1", "-"]}], steps("1-unit1"))
         case("a command and its status", steps("2-lib2") ==
              [{"argv": [f"{b}/tests/libtest/libtests", "lib2", "http://127.0.0.1:47/2", "a", "b"], "status": 7}], steps("2-lib2"))
         case("the environment", {k: got.get("3-tool3", {}).get("env", {}).get(k) for k in ("A", "LC_ALL", "COLUMNS", "CURL_TESTNUM", "HOME")} ==
              {"A": "b=c", "LC_ALL": "C", "COLUMNS": "79", "CURL_TESTNUM": "3", "HOME": f"{run_}/3"}, got.get("3-tool3"))
         case("an output compared", steps("3-tool3") == [{"argv": [f"{b}/tests/tunit/tunits", "tool3", "-"], "stdout": f"{run_}/3/log/stdout3"},
-             {"builtin": "cmp", "argv": [f"{run_}/3/log/stdout3", f"{run_}/3/stdout.want"]}], steps("3-tool3"))
-        case("what it is compared with", text(f"{run_}/3/stdout.want") == b"one\ttwo\nababab\n", text(f"{run_}/3/stdout.want"))
-        case("an input file", text(f"{run_}/4/log/f4") == b"in\n", text(f"{run_}/4/log/f4"))
-        case("a file it writes", steps("4-unit4")[-1] == {"builtin": "cmp", "argv": [f"{run_}/4/log/g4", f"{run_}/4/file.want"]}
-             and text(f"{run_}/4/file.want") == b"out" and not os.path.exists(f"{run_}/4/log/g4"), steps("4-unit4"))
-        case("what is staged", got.get("4-unit4", {}).get("stage") == [f"{run_}/4/log/f4", f"{run_}/4/file.want"], got.get("4-unit4"))
+             {"builtin": "cmp", "argv": [f"{run_}/3/log/stdout3", f"{in_}/3/stdout.want"]}], steps("3-tool3"))
+        case("what it is compared with", text(f"{in_}/3/stdout.want") == b"one\ttwo\nababab\n", text(f"{in_}/3/stdout.want"))
+        case("an input file", text(f"{in_}/4/file") == b"in\n" and
+             steps("4-unit4")[0] == {"builtin": "copy", "argv": [f"{in_}/4/file", f"{run_}/4/log/f4"]}, steps("4-unit4"))
+        case("a file it writes", steps("4-unit4")[-1] == {"builtin": "cmp", "argv": [f"{run_}/4/log/g4", f"{in_}/4/file.want"]}
+             and text(f"{in_}/4/file.want") == b"out", steps("4-unit4"))
+        case("nothing is made where the tests run", not os.path.exists(run_), run_)
+        case("what is staged", got.get("4-unit4", {}).get("stage") == [f"{in_}/4/file", f"{in_}/4/file.want"], got.get("4-unit4"))
         case("a test that names its tool", steps("5-lib2")[0].get("argv", [""] * 2)[1] == "lib2", steps("5-lib2"))
         case("the harness's own copy of stdout", steps("6-lib6")[0].get("stdout") == f"{run_}/6/log/stdout6"
-             and text(f"{run_}/6/file.want") == b"yes\n", steps("6-lib6"))
+             and text(f"{in_}/6/file.want") == b"yes\n", steps("6-lib6"))
         case("a certificate", steps("7-unit7")[0].get("argv", [""])[-1] == f"{b}/tests/certs/c.pem"
              and steps("7-unit7")[0].get("stderr") == f"{run_}/7/log/stderr7", steps("7-unit7"))
         for what, text_, words in BAD:
