@@ -1176,6 +1176,7 @@ void test_spawn_job_where_its_parent_is(void);
 void test_spawn_job_the_tail(void);
 void test_spawn_job_a_session(void);
 void test_spawn_job_a_refused_session(void);
+void test_spawn_job_a_login_ends_all(void);
 void test_devproc_debug_stop_start_resume(void);
 void test_devproc_debug_mem(void);
 void test_devproc_mem_waits_outside_the_hold(void);

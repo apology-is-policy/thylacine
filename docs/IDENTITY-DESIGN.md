@@ -2970,6 +2970,23 @@ under `g_proc_table_lock` per its contract); the spawn-flag grant/apply seam
 (`SPAWN_PERM_SESSION_HANGUP` per-bit gate; `proc_setsid` leader-guard passes
 post-rfork); no session-hangup on a non-login setsid (the flag is the gate).
 
+**What a program cannot leave (closes arm-6 F2; operator vote 2026-12-25,
+`dec-2026-12-25-logout-ends-all`).** The hangup went by `sid`, and a program that
+calls `setsid` has another one. Seen on a guest: such a program held the home's
+mount, so that login waited for the home's server and no login came any more; and
+one that let the home go kept its copy of the console's handle, and read a name and
+a passphrase that the next person typed at the login. So every Proc has a second
+number beside `sid`, `login_sid`: the pid of the leader of the login session it was
+started in, 0 for what no login started. `proc_arm_session_hangup` sets it on the
+leader, `rfork_internal` copies it to each child in the hold that links the child,
+and nothing else writes it, `setsid` included. A leader that was itself started in a
+login session keeps that session's number, or a program that may start sessions
+would have a way out. The hangup ends whoever has the leader's number in either
+field. It rests on pids that never recycle, as `sid` does (F1).
+
+The price is that nothing a person starts outlives the logout, also not on purpose.
+A door for that, by name, would be a step of its own (systemd's `enable-linger`).
+
 ### 9.10 A-6 -- the truthful identity calls + the NAMED Stratum admin (RESOLVED 2026-09-22, operator-voted)
 
 **The defect.** Pouch's libc lies about who you are. Patch 0001 parks

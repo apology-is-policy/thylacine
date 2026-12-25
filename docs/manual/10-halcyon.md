@@ -481,7 +481,8 @@ by the compositor. The end of the terminal is a hangup: the command in the
 foreground receives the `tty:hup` note and ends unless it handles the note. A
 job running in the background receives no note and keeps running, although
 its terminal is gone: a read from the terminal returns the end of the input,
-and a write to it transfers nothing.
+and a write to it transfers nothing. It ends when you log out, as every program
+that was started since you logged in.
 
 ### Workspaces
 

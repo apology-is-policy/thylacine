@@ -221,6 +221,89 @@ static void sj_sessions(void *arg) {
 }
 void test_spawn_job_a_session(void) { sj_run(sj_sessions); }
 
+// What a login's session started ends with it: a member, one that left with setsid, the
+// child of that one, and a leader of a session within. A Proc that no login started stays.
+enum { LS_MEMBER, LS_LEFT, LS_ITS_CHILD, LS_WITHIN, LS_OTHER, LS_N };
+static struct { int pid; u32 sid, login_sid; } g_ls[LS_N];
+static u32 g_ls_up, g_ls_told, g_ls_over;
+
+// Until its process is ended, the test is over, or its time is up.
+static void ls_live(int who) {
+    struct Proc *self = current_thread()->proc;
+    g_ls[who].pid = self->pid;
+    g_ls[who].sid = self->sid;
+    g_ls[who].login_sid = self->login_sid;
+    __atomic_or_fetch(&g_ls_up, 1u << who, __ATOMIC_ACQ_REL);
+    const u64 end = timer_now_ns() + SJ_BUDGET_NS;
+    bool told = false;
+    while (!told && !__atomic_load_n(&g_ls_over, __ATOMIC_ACQUIRE) && timer_now_ns() < end) {
+        told = __atomic_load_n(&self->group_exit_msg, __ATOMIC_ACQUIRE) != NULL;
+        if (!told) sched();
+    }
+    if (told) __atomic_or_fetch(&g_ls_told, 1u << who, __ATOMIC_ACQ_REL);
+    exits("ok");
+}
+static bool ls_wait(const u32 *word, u32 want) {
+    const u64 end = timer_now_ns() + SJ_BUDGET_NS / 2;
+    while ((__atomic_load_n(word, __ATOMIC_ACQUIRE) & want) != want && timer_now_ns() < end) sched();
+    return (__atomic_load_n(word, __ATOMIC_ACQUIRE) & want) == want;
+}
+static void ls_member(void *arg) { (void)arg; ls_live(LS_MEMBER); }
+static void ls_other(void *arg) { (void)arg; ls_live(LS_OTHER); }
+static void ls_its_child(void *arg) { (void)arg; ls_live(LS_ITS_CHILD); }
+static void ls_left(void *arg) {
+    (void)arg;
+    SJ_CHECK(proc_setsid(current_thread()->proc) > 0, "premise: a program leaves the session");
+    SJ_CHECK(rfork(RFPROC, ls_its_child, NULL) > 0, "premise: and starts another");
+    ls_live(LS_LEFT);
+}
+static void ls_within(void *arg) {
+    (void)arg;
+    struct Proc *self = current_thread()->proc;
+    SJ_CHECK(proc_setsid(self) > 0 && proc_arm_session_hangup(self), "premise: a session within the session");
+    ls_live(LS_WITHIN);
+}
+static void ls_leader(void *arg) {
+    (void)arg;
+    struct Proc *self = current_thread()->proc;
+    SJ_CHECK(self->login_sid == 0, "premise: no login started this one");
+    SJ_CHECK(proc_setsid(self) > 0 && proc_arm_session_hangup(self), "premise: a login's session");
+    SJ_CHECK(self->login_sid == (u32)self->pid, "its leader has its own number");
+    SJ_CHECK(rfork(RFPROC, ls_member, NULL) > 0 && rfork(RFPROC, ls_left, NULL) > 0 &&
+             rfork(RFPROC, ls_within, NULL) > 0, "premise: three children");
+    SJ_CHECK(ls_wait(&g_ls_up, (1u << LS_N) - 1), "premise: all of them are up");
+    exits("ok");
+}
+void test_spawn_job_a_login_ends_all(void) {
+    const u32 started = (1u << LS_OTHER) - 1;
+    int st = -1;
+    g_sj_why = NULL;
+    g_ls_up = g_ls_told = g_ls_over = 0;
+    for (int i = 0; i < LS_N; i++) g_ls[i].pid = 0;
+    const int other = rfork(RFPROC, ls_other, NULL), leader = rfork(RFPROC, ls_leader, NULL);
+    const bool logout = leader > 0 && wait_pid_for(leader, 0, &st) == leader && st == 0;
+    const bool all = ls_wait(&g_ls_told, started);
+    const u32 told = __atomic_load_n(&g_ls_told, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&g_ls_over, 1u, __ATOMIC_RELEASE);
+    // The orphans are the kernel's: these tests run before init is there to take them.
+    bool reaped = true;
+    for (int i = 0; i < LS_N; i++)
+        reaped = g_ls[i].pid > 0 && wait_pid_for(g_ls[i].pid, 0, &st) == g_ls[i].pid && reaped;
+
+    TEST_ASSERT(!g_sj_why, g_sj_why);
+    TEST_ASSERT(other > 0 && logout, "a login's session began and ended");
+    TEST_ASSERT(reaped, "every Proc of the test ran and is reaped");
+    for (int i = 0; i < LS_OTHER; i++)
+        TEST_ASSERT(g_ls[i].login_sid == (u32)leader, "each has the login's number");
+    TEST_ASSERT(g_ls[LS_LEFT].sid == (u32)g_ls[LS_LEFT].pid && g_ls[LS_ITS_CHILD].sid == g_ls[LS_LEFT].sid,
+                "premise: two of them are in another session");
+    TEST_ASSERT(told & (1u << LS_MEMBER), "control: a member is ended with the session");
+    TEST_ASSERT(told & (1u << LS_LEFT), "and one that left it");
+    TEST_ASSERT(told & (1u << LS_ITS_CHILD), "and what that one started");
+    TEST_ASSERT(told & (1u << LS_WITHIN), "and one that leads a session of its own within it");
+    TEST_ASSERT(all && g_ls[LS_OTHER].login_sid == 0 && !(told & (1u << LS_OTHER)), "what no login started stays");
+}
+
 // A child that was to start a session and leads a group by the time it would: another
 // thread of its spawner can do that between its birth and its first step. It gets no
 // session, so it is told not to run. One that leads no group is the control.

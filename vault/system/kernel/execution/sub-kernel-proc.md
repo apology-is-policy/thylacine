@@ -641,7 +641,7 @@ and 424 with the reaper's folds: `reaped_run_ns`, `reaped_kstack_peak`,
 `proc_cpu_ns` and `proc_kstack_peak` start from; 432 with thread-model C3's
 `threads_lock` and `live_threads`; 456 with C5's `exec_task` and `exec_rendez`,
 and still 456 with C6's `thread_budget`, in the pad after `page_budget` at
-offset 364; 552 with exec's turn, `exec_builder` and `exec_waiters`, at the end). Worth naming because the struct is
+offset 364; 552 with exec's turn, `exec_builder` and `exec_waiters`, 560 with `login_sid`, at the end). Worth naming because the struct is
 otherwise grown strictly by appending, with **every** load-bearing offset
 individually `_Static_assert`ed and each assert carrying the reason its field
 landed where it did. `magic` is at offset 0 so SLUB's
@@ -907,6 +907,11 @@ not being hot. `proc_alloc_in`'s fallible-first ordering costs nothing;
   [[sub-kernel-power]]) is the latest: stamped in the spawn thunk right after
   `proc_setsid` makes the child a session leader, never copied by `rfork`, and
   read on the death side by [[sub-kernel-death]]'s session hangup.
+- `login_sid` has two writers, both under the table lock: `proc_arm_session_hangup`,
+  only where it is still 0, and `rfork_internal`, which copies the parent's in the
+  hold that links the child. Another one would be a way out of a login session, and a
+  program that outlives its session keeps the console and the home
+  (`spawn_job.a_login_ends_all`).
 - `wait_pid_for`'s register-then-observe: the waiter registration and the
   no-zombie scan must stay in **one** critical section. `await_child_release`
   (the vfork suspend and the held spawn's birth wait) carries the same rule,

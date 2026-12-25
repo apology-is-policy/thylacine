@@ -4604,6 +4604,7 @@ struct test_case g_tests[] = {
     { "spawn_job.the_tail",                    test_spawn_job_the_tail,                    false, NULL },
     { "spawn_job.a_session",                    test_spawn_job_a_session,                    false, NULL },
     { "spawn_job.a_refused_session",            test_spawn_job_a_refused_session,            false, NULL },
+    { "spawn_job.a_login_ends_all",             test_spawn_job_a_login_ends_all,             false, NULL },
     { "userspace.stratumd_stub_round_trip",            test_stratumd_stub_round_trip,                      false, NULL },
     { "userspace.stratumd_stub_fs_round_trip",         test_stratumd_stub_fs_round_trip,                   false, NULL },
     { "userspace.stratumd_stub_walk_round_trip",       test_stratumd_stub_walk_round_trip,                 false, NULL },
