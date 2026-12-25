@@ -573,7 +573,9 @@ thread-local errno state is introduced.
    ([[sub-kernel-poll]]) and asks again; behind it calls `proc_job_read_behind` ([[sub-kernel-jobctl]]). So no
    request of a job that can take bytes stands at the server while the job is stopped ([[spec-pty-read]]).
    `Thread.job_continued` is cleared before each question: a continue after the question ends the next wait, one
-   before it has been seen by the question.
+   before it has been seen by the question. A thread whose Proc is stopped parks before it asks, and the read goes by
+   `p9_client_read_unless_stopped` ([[sub-kernel-ninep-client]]): one still unsent when a stop comes answers
+   `P9_CLIENT_STOPPED`, and everything is asked anew (`tty_read.stop_beats_the_request`).
 
 1. **cached-open serve**: the immutable open-time snapshot (no lock, no
    RPC).

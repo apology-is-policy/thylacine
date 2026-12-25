@@ -147,7 +147,12 @@ wire and turns its slot owed, and signals send progress when the slot turned, wh
 a STAGED waiter. `client_send_flow` pushes before a pending
 stop parks the sender. The push never sleeps, so only back-pressure keeps a stopped
 sender's frame off the wire, and a sender killed there is taken back
-(`client_take_back_unsent_locked`), which frees the slot and signals. The private progress
+(`client_take_back_unsent_locked`), which frees the slot and signals. One kind of request is taken back by a stop
+as well: `p9_client_read_unless_stopped` (`rpc->stop_ends`; a terminal's read, whose right to be made can end
+while its Proc is stopped) is not pushed once a stop has come since its thread cleared `job_continued`: the
+loop top of `client_send_flow` asks for a stop that is pending and then for the mark of one that is over
+(`client_stop_ends`), which covers the wait for a tag before it too. It answers `P9_CLIENT_STOPPED` with
+nothing at the server. A Tflush of such a read goes like any other. The private progress
 engine marks a frame the same way at its last byte (the cursor, and the handshake for
 its Tattach; R21), so a private walk on the wire reads OWED. No sync walk waits on a
 private session (`p9_client_walk` refuses one before the wait), and the async build

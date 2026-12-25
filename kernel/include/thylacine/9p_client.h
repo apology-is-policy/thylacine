@@ -182,6 +182,11 @@ struct p9_rpc {
     // request ring, it is refused with nothing on the wire instead.
     bool           no_wait;
     bool           no_mem;     // never sent for want of memory for its frame
+    // The caller may send this only if no stop of its Proc has come since it cleared
+    // its thread's job_continued: one that finds it unsent takes it back, and
+    // `stopped` says so.
+    bool           stop_ends;
+    bool           stopped;
 };
 
 // Receives a fid the server holds and nobody owns. Called under c->lock, so it
@@ -762,6 +767,15 @@ int  p9_client_lcreate(struct p9_client *c, u32 fid,
 // the caller doesn't need to know about the recv-buffer lifetime.
 int  p9_client_read(struct p9_client *c, u32 fid, u64 offset,
                      u32 count, u8 *out_data, u32 *out_count);
+
+// The same for a read whose right to be made can end while its Proc is stopped (a
+// terminal's, PTY-DESIGN 4.2). It is never sent once a stop has come since the caller
+// cleared its job_continued: one that met it in the wait for a tag or for room is
+// taken back, with nothing at the server, and this answers P9_CLIENT_STOPPED. The
+// caller parks, clears the mark and asks again whether it may read.
+#define P9_CLIENT_STOPPED 1
+int  p9_client_read_unless_stopped(struct p9_client *c, u32 fid, u64 offset,
+                                   u32 count, u8 *out_data, u32 *out_count);
 
 // The most one of them reads: what a message of the negotiated size carries.
 u32  p9_client_read_most(const struct p9_client *c);

@@ -12,6 +12,10 @@
 //                                       again; `fg` gives it what is queued
 //   tty_read.stopped_wait_takes_nothing ^Z on a waiting reader leaves the shell its line
 //   tty_read.resume_reaches_a_sleeper   a continue wakes a reader its stop never parked
+//   tty_read.fg_beats_the_stop          who was behind a moment ago and is in front now
+//                                       is neither stopped nor refused
+//   tty_read.stop_beats_the_request     a read not yet at the terminal when its job stops
+//                                       is asked for anew
 //   tty_read.refused_when_nothing_stops ignored, masked, orphaned: EIO and no note
 //   tty_read.caught                     a handler: EINTR; its own notes: the note and EIO
 //   tty_read.asks_its_own_session       masters, other sessions, readiness requests: free
@@ -45,6 +49,7 @@
 
 #define TT_MASTER 1u
 #define TT_SLAVE  0x10u     // the first name test_p9_handshake_reply walks to
+#define TT_PAD    0xfeu     // no 9P message: takes room in the ring, has no answer
 
 struct tt;
 struct tt_reader {
@@ -52,6 +57,7 @@ struct tt_reader {
     struct Spoor *sp;
     u64           off;
     bool          masks;    // the thread masks the tty family before it reads
+    bool          verdict;  // it has just been told that it is behind, and acts on that
     int           tid;
     u32           state;    // 1 in the read, 2 back from it (RELEASE)
     long          rc;
@@ -87,6 +93,7 @@ struct tt {
     u32                         asks;       // reads that do not wait
     u32                         plain;      // reads that would
     u32                         arms;
+    u32                         taken;      // frames off the ring, the one in hand too
     u8                          recv_buf[8192];
 };
 
@@ -173,6 +180,8 @@ static void tt_answer(struct tt *f, const u8 *req, u32 size) {
     case P9_TCLUNK:
         tt_send(f, P9_RCLUNK, tag, NULL, 0);
         return;
+    case TT_PAD:
+        return;
     default: {
         const u8 nosys[4] = { T_E_OPNOTSUPP };
         tt_send(f, P9_RLERROR, tag, nosys, 4);
@@ -193,6 +202,7 @@ static void tt_serve(void *arg) {
             if (got == P9_HDR_LEN && want == P9_HDR_LEN) want = tt_le32(req);
             if (want < P9_HDR_LEN || want > sizeof(req)) goto out;
         }
+        tt_count(&f->taken);
         tt_lock(f);
         tt_answer(f, req, want);
         tt_unlock(f);
@@ -357,7 +367,8 @@ static void tt_read_entry(void *arg) {
     struct tt_reader *r = arg;
     if (r->masks) current_thread()->note_mask |= 1ull << NOTE_BIT_TTY;
     __atomic_store_n(&r->state, 1u, __ATOMIC_RELEASE);
-    r->rc = dev9p.read(r->sp, r->buf, (long)sizeof(r->buf), (s64)r->off);
+    r->rc = r->verdict ? proc_job_read_behind(current_thread(), r->sp)
+                       : dev9p.read(r->sp, r->buf, (long)sizeof(r->buf), (s64)r->off);
     __atomic_store_n(&r->state, 2u, __ATOMIC_RELEASE);
     test_thread_park_terminal(&r->exited);
 }
@@ -513,6 +524,121 @@ static const char *tt_resume_reaches(struct tt *f) {
     return NULL;
 }
 void test_tty_read_resume_reaches_a_sleeper(void) { TT_CASE(tt_resume_reaches); }
+
+// The reader has found itself behind, and `fg` puts its job in front before it acts on
+// that. The job was not stopped, so the continue of `fg` did nothing, and no other comes.
+static const char *tt_acts_in_front(struct tt *f) {
+    f->r.verdict = true;
+    TT(tt_foreground(f, f->r.p) && tt_start(f), "the reader's set-up");
+    TT_SOON(tt_returned(&f->r) || tt_stopped(f), "the reader acts");
+    TT(tt_returned(&f->r) && f->r.rc == 0, "by asking again");
+    TT(f->r.p->job_stop_req == 0 && f->r.p->stop_report == 0, "nothing stopped");
+    TT(tt_notes(f->r.p, NOTE_NAME_TTY_TTIN) == 0, "and nobody was told of a read from behind");
+    return NULL;
+}
+static const char *tt_front_default(struct tt *f) {
+    TT(tt_job(f, true), "a job");
+    return tt_acts_in_front(f);
+}
+static const char *tt_front_masked(struct tt *f) {
+    TT(tt_job(f, true), "a job");
+    f->r.masks = true;
+    return tt_acts_in_front(f);
+}
+static const char *tt_front_handler(struct tt *f) {
+    TT(tt_job(f, true), "a job");
+    f->r.p->handler_va = 0x4000u;
+    return tt_acts_in_front(f);
+}
+void test_tty_read_fg_beats_the_stop(void) {
+    TT_CASE(tt_front_default);
+    TT_CASE(tt_front_masked);
+    TT_CASE(tt_front_handler);
+}
+
+// Leaves the ring to the server with no room for a read. The caller holds the server's
+// lock, so the server takes one frame more and stands there.
+static bool tt_fill(struct tt *f) {
+    u8 pad[P9_HDR_LEN + 64] = { 0 };
+    const u32 taken = tt_seen(&f->taken);
+    (void)test_p9_header_reply(pad, sizeof(pad), TT_PAD, 0);
+    pad[0] = (u8)sizeof(pad);
+    if (srvconn_client_send_frame(f->cn, pad, (long)sizeof(pad)) != (long)sizeof(pad)) return false;
+    TEST_YIELD_UNTIL_SOFT(tt_seen(&f->taken) == taken + 1u);
+    if (tt_seen(&f->taken) != taken + 1u) return false;
+    while (srvconn_client_send_frame(f->cn, pad, (long)sizeof(pad)) == (long)sizeof(pad)) { }
+    pad[0] = P9_HDR_LEN;
+    while (srvconn_client_send_frame(f->cn, pad, P9_HDR_LEN) == P9_HDR_LEN) { }
+    return true;
+}
+// ^Z, the shell takes the terminal back, and `bg`, all while the read cannot be sent.
+static const char *tt_stop_unsent(struct tt *f) {
+    TT(tt_start(f), "the reader");
+    TT_SOON(test_thread_sleeping(f->r.p, f->r.tid), "premise: the read waits to be sent");
+    TT(pts_tty_signal(f->server, (u64)f->id, TTY_SIG_TSTP) == 1, "^Z");
+    TT_SOON(tt_stopped(f), "stops it");
+    f->r.p->stop_report = 0;
+    TT(tt_foreground(f, f->shell) && tt_continue(f), "`bg`");
+    return NULL;
+}
+static const char *tt_line_is_whole(struct tt *f) {
+    TT_SOON(tt_returned(&f->r) || (f->r.p->stop_report == NOTE_SIG_TTIN && tt_stopped(f)), "the reader goes on");
+    TT(!tt_returned(&f->r), "and stops as one that reads from behind");
+    TT_SOON(__atomic_load_n(&f->cn->c2s.count, __ATOMIC_ACQUIRE) == 0, "the server has heard everything");
+    TT(tt_seen(&f->asks) == 0 && tt_seen(&f->plain) == 0 && tt_seen(&f->held) == 3, "and the shell's line is the shell's");
+    return NULL;
+}
+static const char *tt_no_room(struct tt *f) {
+    tt_type(f, "ls\n");
+    TT(tt_job(f, true) && tt_foreground(f, f->r.p), "a job in front");
+    tt_lock(f);
+    const char *why = tt_fill(f) ? tt_stop_unsent(f) : "premise: a full ring";
+    tt_unlock(f);
+    return why ? why : tt_line_is_whole(f);
+}
+static const char *tt_no_tag(struct tt *f) {
+    tt_type(f, "ls\n");
+    TT(tt_job(f, true) && tt_foreground(f, f->r.p), "a job in front");
+    const u32 most = f->client.session.ops_max;
+    f->client.session.ops_max = 0;
+    const char *why = tt_stop_unsent(f);
+    f->client.session.ops_max = most;
+    return why ? why : tt_line_is_whole(f);
+}
+// Stopped and continued before the thread that waits to send has looked. Set by hand:
+// the stop is raised with no wake.
+static const char *tt_stop_unseen(struct tt *f) {
+    tt_type(f, "ls\n");
+    TT(tt_job(f, true) && tt_foreground(f, f->r.p), "a job in front");
+    const char *why = NULL;
+    tt_lock(f);
+    if (!tt_fill(f) || !tt_start(f)) why = "premise: a full ring, and the reader";
+    TEST_YIELD_UNTIL_SOFT(why || test_thread_sleeping(f->r.p, f->r.tid));
+    if (!why && !test_thread_sleeping(f->r.p, f->r.tid)) why = "premise: the read waits to be sent";
+    if (!why) {
+        __atomic_store_n(&f->r.p->job_stop_req, 1u, __ATOMIC_RELEASE);
+        if (!tt_foreground(f, f->shell) || !tt_continue(f)) why = "the shell takes the terminal, and `bg`";
+    }
+    tt_unlock(f);
+    return why ? why : tt_line_is_whole(f);
+}
+static const char *tt_stopped_first(struct tt *f) {
+    tt_type(f, "ls\n");
+    TT(tt_job(f, true) && tt_foreground(f, f->r.p), "a job in front");
+    __atomic_store_n(&f->r.p->job_stop_req, 1u, __ATOMIC_RELEASE);   // ^Z, before its thread comes to the read
+    TT(tt_start(f), "the reader");
+    TT_SOON(tt_returned(&f->r) || tt_stopped(f), "comes to the read");
+    TT(tt_stopped(f), "and stops at it");
+    f->r.p->stop_report = 0;
+    TT(tt_foreground(f, f->shell) && tt_continue(f), "`bg`");
+    return tt_line_is_whole(f);
+}
+void test_tty_read_stop_beats_the_request(void) {
+    TT_CASE(tt_no_room);
+    TT_CASE(tt_no_tag);
+    TT_CASE(tt_stop_unseen);
+    TT_CASE(tt_stopped_first);
+}
 
 // ---------------------------------------------------------------------------
 // From behind, and nothing would stop it

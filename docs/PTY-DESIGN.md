@@ -341,6 +341,10 @@ take bytes waits at the server. The terminal's slave file says when it has bytes
 3. **Wait** for readiness, which takes nothing. The wait also ends when the Proc is continued after a stop, so a reader
    resumed by `bg` stops again at once and not at the next key. Then from 1.
 
+A stopped thread does not ask: it parks first. And a read that has asked, but has not left for the server when the stop
+comes, for want of a tag or of room in the request ring, is taken back and starts again from 1, also when the stop is over
+before the reader has run. The stop can last for hours, and by its end the terminal may be the shell's.
+
 `O_NONBLOCK` ends at 2 with EAGAIN. A death or a caught note ends 3, as it ends a poll.
 
 **A read from the background** posts the note `tty:ttin` (SIGTTIN, 21) to the caller's group, as `^Z` posts `tty:susp`:
@@ -352,7 +356,9 @@ take bytes waits at the server. The terminal's slave file says when it has bytes
 | reads its own notes | the note; the reader's call ends with EIO, for nothing would stop it from reading again |
 
 The read fails with EIO and posts nothing when the caller ignores the note, when the reading thread masks the `tty` family,
-or when the group is orphaned: nobody could continue it. A native program that masks the family only to wait for one of its
+or when the group is orphaned: nobody could continue it. Whether the caller is behind is asked again in the hold of the
+process-table lock that stops the group. An `fg` may have put it in front since, and as the job was not stopped, that
+continue did nothing and no other comes: it would stand in front, stopped. (Linux leaves that window open.) A native program that masks the family only to wait for one of its
 notes (`PollNote`: prowl, quarry) is meant to stop like any other, so kaua reads once more with the family let in.
 
 A program that polls the terminal is woken by the shell's keys too, and is stopped by the read that follows. After `fg` those
@@ -369,7 +375,8 @@ terminal's are a row, so with no memory to stage a long request it goes on in sm
 is gone has nobody to ask about, and is refused as from the background.
 
 **What is left open, and is the same on Linux.** A read that asked and is on its way when `^Z` arrives may still take bytes
-typed right behind the key. A stopped program has no such read: it is parked only after its request was answered.
+typed right behind the key. A stopped program has no such read: its request was answered before it parked, or was
+taken back.
 
 **The shell.** ut gives a background job the terminal as its input, and says `Stopped (tty input)` for a job that this
 stops.
@@ -377,8 +384,10 @@ stops.
 **Not here:** SIGTTOU, output from the background (off by default elsewhere too).
 
 **The model** is `specs/pty_read.tla`: a shell, a job, a server with a queue, keys, stop and continue. While the job is
-stopped no request of it that can take bytes is at the server, and a line typed at the shell goes to the shell. Its red
-configurations: a read that waits at the server; no second question after the wait; no end of the wait at a continue.
+stopped no request of it that can take bytes is at the server, a line typed at the shell goes to the shell, and no job
+stands stopped in front with nobody to continue it. Its red configurations: a read that waits at the server; no second
+question after the wait; no end of the wait at a continue; a read sent after a stop that it met unsent; a stop on an old
+answer.
 
 ## 5. The userspace `ptyfs` server (PTY-2)
 

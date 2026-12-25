@@ -45,7 +45,7 @@ from an interactive Ctrl-C.
 | `proc_job_stop_proc(m)` / `proc_job_cont_proc(m)` | the single-target `/proc` verbs — **unconditional**, no note, no gate |
 | `proc_orphan_rule_locked(dying)` | at every death, hangup-then-continue any group this death newly orphans |
 | `proc_pgrp_in_session(pgid, sid)` | the membership gate the terminal calls run *before* locking |
-| `proc_job_read_behind(t)` | a read of the caller's terminal from the background: the suspend fan with `tty:ttin` for the reader's own group, then the reader's park. 0 to ask again, or the error the read ends with |
+| `proc_job_read_behind(t, sp)` | a read of the caller's terminal from the background: the suspend fan with `tty:ttin` for the reader's own group, then the reader's park. 0 to ask again, or the error the read ends with |
 | `proc_job_stop_self(m, name)` | the **self-stop**: apply a *caught* suspend's default STOP to the caller — no note, no re-run of the catchability gate, gated instead on freshness + not-orphaned |
 
 The two fans are called from the terminal seam ([[sub-kernel-pts]]); the two
@@ -121,8 +121,10 @@ delivery argument the group-termination path rests on.
 The second thing that stops a job (2026-12-25, PTY-DESIGN 4.2, [[dec-2026-12-25-background-read]]). `dev9p_read`
 ([[sub-kernel-ninep-dev9p]]) asks the terminal registry who is in front, and a reader that is not calls
 `proc_job_read_behind`. The fan is the suspend's, `job_stop_fan_locked`, which takes the note's name; the member's gate,
-the orphan rule and the one reschedule are the same code. What is the reader's alone is asked first, in the same hold of the
-process-table lock: an ignored note, the reading thread's own mask, or an orphaned group end the read with EIO, and
+the orphan rule and the one reschedule are the same code. Whether the reader is behind at all is asked again first
+(`pts_reader_of`, table lock then `g_pts_lock`): `fg` moves the terminal and then continues, and its continue does nothing
+to a job that is not stopped yet, so a stop on the old answer would stand with nobody to end it
+(`tty_read.fg_beats_the_stop`). What is the reader's alone comes next, in the same hold of the process-table lock: an ignored note, the reading thread's own mask, or an orphaned group end the read with EIO, and
 no note goes out. After the fan:
 
 - the default stop: the reader parks here and not at its tail, for its read is not over, and returns 0;

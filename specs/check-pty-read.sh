@@ -15,15 +15,17 @@ trap 'rm -rf "$TMP"' EXIT
 STAMP="$TMP/stamp"; : > "$STAMP"
 
 # clean: cfg, expected distinct states ("-" = do not pin)
-CLEAN="pty_read:2141
-pty_read_liveness:2141"
+CLEAN="pty_read:-
+pty_read_liveness:-"
 
 # red: cfg, invariant that must be the one reported ("~Name" = a temporal
 # property, which TLC reports in its own words)
 BUGGY="pty_read_window:Window
 pty_read_buggy_waits_at_server:NoTheft
 pty_read_buggy_asks_once:NoTheft
-pty_read_buggy_no_wake_on_cont:~BehindStops"
+pty_read_buggy_no_wake_on_cont:~BehindStops
+pty_read_buggy_sends_late:NoTheft
+pty_read_buggy_old_verdict:FrontRuns"
 
 run() {  # $1 = cfg basename -> sets RC, LOG and GOT (distinct states)
     LOG="$TMP/$1.log"

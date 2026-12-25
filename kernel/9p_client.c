@@ -707,6 +707,15 @@ static bool client_stop_pending(struct Thread *t) {
     return t && t->proc && proc_stop_requested(t->proc);
 }
 
+// Must a request that a stop ends be taken back? The stop may be over: it parked the
+// thread in the wait for a tag, or came and went while the thread was still waking.
+// The mark of the continue says so (thread.h job_continued). The resume sets it before
+// it lifts the stop, so read in this order one of the two is seen.
+static bool client_stop_ends(const struct p9_rpc *rpc, struct Thread *t) {
+    return rpc->stop_ends && t &&
+           (client_stop_pending(t) || __atomic_load_n(&t->job_continued, __ATOMIC_ACQUIRE));
+}
+
 // 8c-3 (#89): park the calling thread on its debug_rendez for a pending stop
 // (either owner), with the reader role ALREADY released. Drops c->lock across
 // the blocking park (proc_stop_sleeper_park sleeps on debug_rendez until BOTH
@@ -1240,6 +1249,11 @@ static int client_send_flow(struct p9_client *c, size_t built_len,
         // reply read while the Tflush waited for ring space answers the op: the
         // demux took the Tflush back, and the reply completes the call.
         if (rpc->noted && rpc->done) { rc = CLIENT_SEND_NEVER; break; }
+        if (client_stop_ends(rpc, self)) {
+            rpc->stopped = true;
+            rc = CLIENT_SEND_NEVER;
+            break;
+        }
 
         // The push comes before a pending stop parks me: it is all-or-nothing
         // and never sleeps, and a frame left off the wire across a stop holds
@@ -1459,6 +1473,7 @@ static void client_charge_settle_locked(struct p9_client *c, u32 fid,
 // into rpc->out, as for any op. c->lock HELD on entry + exit.
 static int client_flush_wait(struct p9_client *c, struct p9_rpc *rpc) {
     rpc->noted     = true;
+    rpc->stop_ends = false;      // the op is at the server: its Tflush goes, stop or not
     rpc->sending   = true;       // until client_wait: see the handoff
     int flen;
     for (;;) {
@@ -1549,9 +1564,10 @@ static void client_abandon_forgets_locked(struct p9_client *c, u16 tag) {
 // interrupt the Thread is unwinding to its EL0-return die-check; the return is
 // immaterial (it never re-enters EL0). *unsent, when asked, is set when the
 // frame never reached the wire and its tag was taken back: the server never saw
-// the op, and the session may still be live.
+// the op, and the session may still be live. With `stop_ends` a stop of the
+// caller's Proc before the send is one such end, and answers P9_CLIENT_STOPPED.
 static int client_run_ex(struct p9_client *c, size_t built_len,
-                         struct p9_dispatch_result *out, bool *unsent) {
+                         struct p9_dispatch_result *out, bool *unsent, bool stop_ends) {
     u32 size; u8 type; u16 tag;
     if (p9_peek_header(c->out_buf, built_len, &size, &type, &tag) < 0) {
         // Unreachable by construction (session_send_* built the frame), but a
@@ -1603,6 +1619,8 @@ static int client_run_ex(struct p9_client *c, size_t built_len,
     rpc.stop_parked = false;
     rpc.no_wait     = false;
     rpc.no_mem      = false;
+    rpc.stop_ends   = stop_ends;
+    rpc.stopped     = false;
     rendez_init(&rpc.rendez);
     rpc.reply_buf = kmalloc(c->recv_cap, KP_ZERO);
     if (!rpc.reply_buf) {
@@ -1638,6 +1656,7 @@ static int client_run_ex(struct p9_client *c, size_t built_len,
         kfree(rpc.reply_buf);
         if (unsent) *unsent = true;
         int trc = client_take_back_unsent_locked(c, (u16)tag, type);
+        if (rpc.stopped) return P9_CLIENT_STOPPED;
         return rpc.no_mem ? client_no_memory_rc(type, trc) : trc;
     }
     if (sfr < 0) {
@@ -1785,7 +1804,7 @@ static int client_run_ex(struct p9_client *c, size_t built_len,
 
 static int client_run(struct p9_client *c, size_t built_len,
                       struct p9_dispatch_result *out) {
-    return client_run_ex(c, built_len, out, NULL);
+    return client_run_ex(c, built_len, out, NULL, false);
 }
 
 // =============================================================================
@@ -2858,8 +2877,8 @@ static u32 client_max_write_payload(const struct p9_client *c) {
     return (ms > P9_HDR_LEN + 16u) ? ms - (P9_HDR_LEN + 16u) : 0;
 }
 
-int p9_client_read(struct p9_client *c, u32 fid, u64 offset,
-                    u32 count, u8 *out_data, u32 *out_count) {
+static int client_read(struct p9_client *c, u32 fid, u64 offset, u32 count,
+                       u8 *out_data, u32 *out_count, bool stop_ends) {
     if (!c) return -P9_E_INVAL;
     if (c->magic != P9_CLIENT_MAGIC) return -P9_E_INVAL;
     if (count > 0 && !out_data) return -P9_E_INVAL;
@@ -2880,7 +2899,8 @@ int p9_client_read(struct p9_client *c, u32 fid, u64 offset,
                                     fid, offset, count);
     if (len < 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     struct p9_dispatch_result r;
-    int e = client_run(c, (size_t)len, &r);
+    int e = client_run_ex(c, (size_t)len, &r, NULL, stop_ends);
+    if (e == P9_CLIENT_STOPPED) CLIENT_UNLOCK_RET(c, e);
     c->total_ops++;
     if (e != 0) { c->total_errors++; CLIENT_UNLOCK_RET(c, e); }
     // Copy out the data (Rread's data_ptr aliases the transport's
@@ -2892,6 +2912,16 @@ int p9_client_read(struct p9_client *c, u32 fid, u64 offset,
     if (out_count) *out_count = r.read_count;
     client_unlock(c);
     return 0;
+}
+
+int p9_client_read(struct p9_client *c, u32 fid, u64 offset,
+                    u32 count, u8 *out_data, u32 *out_count) {
+    return client_read(c, fid, offset, count, out_data, out_count, false);
+}
+
+int p9_client_read_unless_stopped(struct p9_client *c, u32 fid, u64 offset,
+                                  u32 count, u8 *out_data, u32 *out_count) {
+    return client_read(c, fid, offset, count, out_data, out_count, true);
 }
 
 int p9_client_write(struct p9_client *c, u32 fid, u64 offset,
@@ -2991,7 +3021,7 @@ static int client_getattr(struct p9_client *c, u32 fid, u64 request_mask,
         if (len < 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
         struct p9_dispatch_result r;
         bool unsent = false;
-        int e = client_run_ex(c, (size_t)len, &r, &unsent);
+        int e = client_run_ex(c, (size_t)len, &r, &unsent, false);
         c->total_ops++;
         if (e == 0) {
             if (out_attr) copy_attr(out_attr, &r.attr);
@@ -3159,7 +3189,7 @@ int p9_client_unlock(struct p9_client *c, u32 fid, u64 start, u64 length,
         if (len < 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
         struct p9_dispatch_result r;
         bool unsent = false;
-        int e = client_run_ex(c, (size_t)len, &r, &unsent);
+        int e = client_run_ex(c, (size_t)len, &r, &unsent, false);
         c->total_ops++;
         if (e == 0) {
             *status = r.lock_status;

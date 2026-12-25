@@ -2563,15 +2563,18 @@ static inline bool proc_stop_requested(const struct Proc *p) {
 int proc_job_stop_pgrp(u32 pgid);
 
 // A read of the caller's controlling terminal while another group is in the
-// foreground (PTY-DESIGN 4.2). `t` is the reader, current. The fan above, for its
-// own group and with tty:ttin; it returns after a stop that it caused has ended.
-//   0            ask again: it was stopped and has been continued.
+// foreground (PTY-DESIGN 4.2). `t` is the reader, current, and `sp` the terminal.
+// The fan above, for its own group and with tty:ttin; it returns after a stop that
+// it caused has ended. Whether the reader is behind is asked again in the hold of the
+// table lock that stops it: the `fg` that has put it in front since is then followed
+// by its continue, which takes that lock, and nobody would continue it otherwise.
+//   0            ask again: it was stopped and has been continued, or is in front.
 //   -T_E_INTR    a handler has the note, or the thread is dying.
 //   -T_E_IO      nothing would stop it from reading on. The note is ignored or
 //                masked, or the group is orphaned: no note goes out. Or the Proc
 //                reads its own notes: it has this one to read.
 // Holds no lock on entry; may sleep.
-int proc_job_read_behind(struct Thread *t);
+int proc_job_read_behind(struct Thread *t, struct Spoor *sp);
 
 // #15: proc_job_stop_self -- the SELF job-stop, the STOP disposition of
 // SYS_NOTED(NDFLT). A Proc whose handler received tty:susp and then asked the

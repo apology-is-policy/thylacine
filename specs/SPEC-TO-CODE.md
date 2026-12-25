@@ -1429,26 +1429,31 @@ load-bearing invariant is I-9's deferred poll-wake (`cons_poll.tla`), not I-20.
 
 ## pty_read.tla -- whose line it is when a job reads the terminal (2026-12-25, `dec-2026-12-25-background-read`)
 
-Status: **TLC all cfgs as claimed (2026-12-25), written before the mechanism** (PTY-DESIGN 4.2). A server with one
-queue, a shell, a job with one reader.
+Status: **changed after the audit of 2026-12-25 (the wait for room, `fg` in two steps, the second question under the lock)
+and not run since**; before that TLC had all cfgs as claimed, written before the mechanism (PTY-DESIGN 4.2). A server with
+one queue, a shell, a job with one reader.
 
 | Spec | Code |
 |---|---|
 | `Ask` | `pts_reader_of` under `g_pts_lock`, from `dev9p_read` and `dev9p_read_tty` |
-| `Send` / `Answer` | the read with `P9_DATA_NOWAIT` in `dev9p_read_tty`; ptyfs's answer to it |
+| `Decide` / `StopSelf` | the two halves of `proc_job_read_behind`'s hold of the table lock: `pts_reader_of` again, then the fan of `tty:ttin` |
+| `Send` | `client_stop_ends`, asked before each push: a stop pending, or `job_continued` |
+| `Push` / `Answer` | the read with `P9_DATA_NOWAIT` in `dev9p_read_tty`; ptyfs's answer to it |
 | `WaitEnds` | `poll_readable` in `kernel/poll.c`: ready, hung up, or `Thread.job_continued` |
 | `Bg` / `Fg` set `again` | `proc_job_resume_one_locked` sets `job_continued` on every thread and wakes every sleeper |
-| the job stops at `Ask` | `proc_job_read_behind`: the fan of `tty:ttin`, then the reader's own park |
+| a stopped thread does not `Ask` | `proc_stop_sleeper_park` at the top of `dev9p_read_tty`'s loop and at the end of `proc_job_read_behind` |
 | `HeldAnswer` (only under `BUGGY_WAITS_AT_SERVER`) | what ptyfs's `poll_reads` did with a read that waited |
 
 | Config | Checked | Result | Distinct |
 |---|---|---|---|
-| `pty_read.cfg` | `TypeOk`, `NoTheft` | clean | 2141 |
-| `pty_read_liveness.cfg` | safety + `BehindStops` + `JobReads` | clean | 2141 |
+| `pty_read.cfg` | `TypeOk`, `NoTheft`, `FrontRuns` | clean | not run since the audit of 2026-12-25 |
+| `pty_read_liveness.cfg` | safety + `BehindStops` + `JobReads` | clean | not run since the audit of 2026-12-25 |
 | `pty_read_window.cfg` | `Window` | red on purpose | -- |
 | `pty_read_buggy_waits_at_server.cfg` | `NoTheft` | violation | -- |
 | `pty_read_buggy_asks_once.cfg` | `NoTheft` | violation | -- |
 | `pty_read_buggy_no_wake_on_cont.cfg` | `BehindStops` | violation | -- |
+| `pty_read_buggy_sends_late.cfg` | `NoTheft` | violation | -- |
+| `pty_read_buggy_old_verdict.cfg` | `FrontRuns` | violation | -- |
 
 `specs/check-pty-read.sh` checks every verdict.
 

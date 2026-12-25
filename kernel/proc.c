@@ -2580,7 +2580,7 @@ static struct {
     struct seat_view {
         u64 generation, sequence, client;
         u32 phase, masked;
-    } told;   // what the service was last told (seat_told_locked, SEAT_CLIENT)
+    } told;   // what the service was last told (proc_seat_op's status, SEAT_CLIENT)
 } g_seat;
 
 // The polls of /dev/seat. Beside g_seat, which a new service zeroes.
@@ -7105,17 +7105,20 @@ static void proc_job_resume_one_locked(struct Proc *m) {
     // job strands. Disarming here is what the cont means in that state.
     __atomic_store_n(&m->susp_stop_armed, 0u, __ATOMIC_RELEASE);
     if (__atomic_load_n(&m->job_stop_req, __ATOMIC_ACQUIRE) == 0) return;
-    // Clear BEFORE the wake walk (the I-9 register-then-observe close on the
-    // CLEAR -- proc_debug_resume's discipline verbatim, on the job owner).
-    __atomic_store_n(&m->job_stop_req, 0u, __ATOMIC_RELEASE);
     m->cont_report_pending = true;
     m->stop_report = 0;               // an unreported stop is superseded
     // Every sleeper and not only the parked: a wait that ends at a continue
     // (Thread.job_continued) can be one that the stop never reached, woken for it
     // and back in its sleep before it looked. For any other the wake is a hint.
+    // The marks go before the stop is lifted: a thread that sees neither has met no
+    // stop since it last cleared its own (client_stop_ends). The walk that wakes comes
+    // after (the I-9 register-then-observe close on the CLEAR -- proc_debug_resume's
+    // discipline verbatim, on the job owner).
     irq_state_t ts = proc_threads_lock(m);
-    for (struct Thread *peer = m->threads; peer; peer = peer->next_in_proc) {
+    for (struct Thread *peer = m->threads; peer; peer = peer->next_in_proc)
         __atomic_store_n(&peer->job_continued, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&m->job_stop_req, 0u, __ATOMIC_RELEASE);
+    for (struct Thread *peer = m->threads; peer; peer = peer->next_in_proc) {
         irq_state_t ws = spin_lock_irqsave(&peer->wait_lock);
         if (peer->rendez_blocked_on) wakeup(peer->rendez_blocked_on);
         spin_unlock_irqrestore(&peer->wait_lock, ws);
@@ -7361,10 +7364,14 @@ int proc_job_stop_pgrp(u32 pgid) {
 
 // Contract in proc.h. The reader's own mask is asked, as POSIX has it ("the reading
 // thread"), where the fan asks whether any thread would take the note.
-int proc_job_read_behind(struct Thread *t) {
+int proc_job_read_behind(struct Thread *t, struct Spoor *sp) {
     struct Proc *p = t->proc;
     const char *name = NOTE_NAME_TTY_TTIN;
     irq_state_t s = proc_table_lock_acquire();
+    if (pts_reader_of(p, sp) != PTS_READ_BEHIND) {
+        proc_table_lock_release(s);
+        return 0;
+    }
     if (notes_direct_ignored(p, name) || (t->note_mask & (1ull << NOTE_BIT_TTY)) != 0 ||
         pgrp_orphaned_locked(p->pgid, NULL)) {
         proc_table_lock_release(s);
