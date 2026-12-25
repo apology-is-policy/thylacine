@@ -1540,7 +1540,9 @@ static const char *ll_sparse(struct Proc *p, bool lent, bool fork) {
     if (!ok || rc != 0 || g_ll_pauses == 0)           return "fixture: a page touched in each of 300 GiB";
     if (g_ll_read_in_hold == 0)                       return "control: the hold reads something";
     if (g_ll_read_in_hold > 2ull * gibs * 24u)        return "a line of each table, and not the table";
-    if (g_ll_tables_in_hold > 3u * GONE_TABLES + 3u)  return "few tables go back in the hold";
+    // 64 leaf tables, and what they empty above them. A number, so that it does not follow the
+    // kernel's constant: all of the 300 GiB are 601.
+    if (g_ll_tables_in_hold > 200u)                   return "few tables go back in the hold";
     if (p->as->pgtable_pages != tables)               return "and all of them before the call returns";
     if (g_ll_tables_at_close != tables)               return "and before the file is closed";
     return NULL;

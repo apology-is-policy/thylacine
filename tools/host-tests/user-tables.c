@@ -438,7 +438,7 @@ static void hold_ends(void) {
     const u32 now = g_p->as->pgtable_pages, tables = g_tables_then > now ? g_tables_then - now : 0;
     if (g_unmapping && waits > tables + 1u) FAIL("one hold waited %llu times and gave back %u tables", waits, tables);
     if (g_unmapping && tables) {                // the unmap's own hold is the first of them
-        if (g_way_back == 0 && tables > 3 * GONE_TABLES + 3) FAIL("one hold gave back %u tables", tables);
+        if (g_way_back == 0 && tables > 200) FAIL("one hold gave back %u tables", tables);
         if (g_way_back > 1 && !g_offered)       FAIL("tables go back in two holds, and no offer between");
         g_way_back++;
         g_offered = false;
