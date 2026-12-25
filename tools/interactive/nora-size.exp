@@ -119,6 +119,10 @@ foreach form {whole slow late late-slow late-head halves} {
     # The status row ends with the cursor's column, and that is all of it that changes there.
     lc_expect "\x1b\[$ROWS;[expr {$COLS - 1}]H" "nora draws up to the right edge after an answer that comes $form"
     pump 40
+    # A size that nora has already is a whole repaint too: the terminal may have been smaller since.
+    answer whole
+    lc_expect "\x1b\[$ROWS;1H" "nora draws all of its screen again for the size it has"
+    pump 40
     write_and_leave
     lc_send "echo TEXT-$form | tr A-Z a-z; cat text"
     lc_within 20 {

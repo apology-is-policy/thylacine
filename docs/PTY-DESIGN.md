@@ -542,7 +542,9 @@ action map is as-built in `specs/SPEC-TO-CODE.md`.
   the existing sixteen-pair limit. Its shared-mount connection budgets seven
   fids per pts as the code opens them (master, three stdio slaves, the shell's
   control and readiness, the readiness file of the kaua program it runs), plus
-  sixteen root/transient entries: 128 fids. The old four-per-pair assumption
+  two for each pts that live for one call (a layout change resizes every tile at
+  once: the host writes the size, the program reads it) and sixteen root/transient
+  entries: 160 fids. The old four-per-pair assumption
   exhausted the 80-entry table at thirteen terminals.
   This repairs bookkeeping capacity, without expanding terminal authority or
   the pair limit. Independent additional opens remain bounded by the table.
@@ -1019,7 +1021,8 @@ Two userspace pieces, ZERO expected kernel bytes:
 **(b) the session host (`usr/ptyhost`; thematic candidate `den`, held per
 §10).** The native consumer of the master side: open `/dev/pts/ptmx` (the
 clone mint) → decode `N` from the fstat qid (the documented ptsname
-contract) → set the pts winsize (default 80×24; `-w`/`-h` args) → spawn the
+contract) → set the pts winsize (the size of the terminal it runs in; 80×24
+when that is not known) → spawn the
 hosted program (default `/bin/ut`, else argv) with the slave as fds 0/1/2
 (`Stdio::File`; the child runs the session dance itself, the pty-probe
 pattern) → pump bytes on two threads (console fd 0 → master; master → fd 1

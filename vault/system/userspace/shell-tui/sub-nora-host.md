@@ -76,23 +76,28 @@ first render, which is the whole basis of that global's soundness
 a Halcyon session tile follows the session theme without nora knowing anything
 about Halcyon beyond the role vocabulary.
 
-### Sizing is a round-trip, because there is no syscall to ask
+### The size is read from the terminal's file, and asked for only without one
 
-There is no window-size syscall, so the terminal's dimensions are measured at
-launch by a cursor-position round-trip with a deadline, clamped to sane bounds
+At launch the editor reads the size from its terminal's own file, the console's or the pts's
+([[sub-kaua]]). A serial console has none there. Then the dimensions are measured
+by a cursor-position round-trip with a deadline, clamped to sane bounds
 so a garbled reply cannot drive a huge allocation, and falling back to a fixed
 80x24 when nothing answers. A reply that arrives *after* the deadline is not
 lost: the input source delivers a late unsolicited report as a resize event, and
 the loop applies it — the steady-state backstop for a slow serial link under
 hypervisor emulation, where the launch probe alone was not enough. `nora-size.exp`
 is the witness on a guest without a display: it answers in one piece, a byte at a time,
-too late, and with the halves on both sides of the deadline, and looks at rows and columns. With a display the console's
-renderer answers as well, and the editor has the size of whichever answer came last.
+too late, and with the halves on both sides of the deadline, and looks at rows and columns.
 
-Live resize has a second source: the console posts a note when the renderer
-reweaves, and the loop re-reads the authoritative geometry file. On a serial
-console, where that file reports nothing, it falls back to re-issuing the
-round-trip — the same late-reply path, reused.
+Live resize: the terminal posts a note when its size changes, and the loop reads the file again.
+Should a pts's file not open then, it asks the terminal, and takes the answer as it takes a late one
+-- unless it is quitting, when the shell would read the answer. An answer says what was true when
+the terminal read the question, so by the time it comes the file is asked once more and goes before it.
+A serial console posts no such note: a resize there reaches the editor at its next start. Until
+2026-12-25 the editor in a Halcyon tile took the console's size; `nora-tile.exp` is the
+witness. **Every reported size is a whole repaint, also the size the editor already has**
+(`take_size`): the terminal may have been smaller for a moment, and what it cut off then is
+still in the front buffer.
 
 ### One poll covers the keyboard, the note queue and both children
 
@@ -457,24 +462,23 @@ look at the disk after every call: that a whole text is on it, and that the next
 
 ## Seams
 
-- **Live resize on a serial console** depends on the round-trip backstop rather
-  than a signal, because there is no window-size notification over a UART.
+- **No live resize on a serial console**: there is no window-size notification over a
+  UART, so the editor keeps the size it asked for at launch.
 - **The debugger's program and error streams are unified** into one scrollback.
 - **A jump into an unread file approximates the column** (above).
-- **The editor under a pseudoterminal would need to re-honour hangup.** Opening
-  the note queue makes nora self-managing, which queues hangup and quit instead
-  of terminating. That is sound on the console, where no hangup is posted — but a
-  future nora under a pts must tear down on one, and the code says so.
+- **A hangup reaches the editor as the end of its input.** Opening the note queue makes
+  nora self-managing, which queues hangup and quit instead of terminating. The console posts no
+  hangup. On a pts it is the master's close, so fd 0 reads as ended and the loop leaves by that.
 
 ## Caveats
 
 - **This layer has no tests, and that is the design rather than an omission.**
-  All 238 of nora's host tests live in the other nine files; these three have
-  none, verified by count. The split is deliberate and stated in the first
+  nora's host tests (307 on 2026-12-25) live in the library's files, `save.rs` among
+  them; `main.rs`, `disk.rs` and the three hosts have none. The split is deliberate and stated in the first
   paragraph of the crate: everything protocol-shaped is in the client library,
   everything terminal-shaped is here, and the engine in between is host-tested.
-  The consequence is worth naming anyway — the file that owns the console, spawns
-  children and performs every write is the one covered only by the interactive
+  The consequence is worth naming anyway — the file that owns the console and spawns
+  children is the one covered only by the interactive
   end-to-end scenario, so a regression here is caught by a booted VM or not at
   all.
 

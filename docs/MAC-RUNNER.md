@@ -585,7 +585,8 @@ its measurement on the Mac.
 answer comes in pieces, with the line quiet between them, and an editor that gave up at the
 first quiet moment stayed at 80x24 and could read the rest as keys. FIXED in the guest
 (2026-06-15, `usr/lib/kaua/src/{query,input}.rs`), and proven under HVF on 2026-12-25 (M-2,
-`tools/interactive/nora-size.exp`).
+`tools/interactive/nora-size.exp`). The Mac app shows nora in Halcyon's tiles, and there it had a
+fault of its own: after a resize it took the console's size for the tile's (`nora-tile.exp`).
 
 **H3. A QEMU-side HVF hang exists and UTM fixed it**: the WFI lost-kick race (C2) "stalls
 guest interrupts indefinitely and hangs pause_all_vcpus() on guest reset". Read again in
