@@ -71,14 +71,18 @@ pub const MAX_CONNS: usize = 8;
 /// and a ready-open failure degrades a native poller to polling fd 0, which a pts
 /// always reports readable (the item-10 F1/F3 cluster; kaua says so on the
 /// diagnostic UART). Scales with PTS_MAX.
-const MAX_FIDS: usize = PTS_MAX * FIDS_PER_PTS + 16;
+const MAX_FIDS: usize = PTS_MAX * FIDS_PER_PTS + FID_SLACK;
+
+/// Fids that live for one call. A layout change resizes every tile at once: each host
+/// opens its ctl to write the size, and each program opens it to read the size.
+const FID_SLACK: usize = 2 * PTS_MAX + 16;
 
 /// A live pts's fids, as the code opens them: the master; the slave once per
 /// stdio slot (ptyhold::spawn_on_slave opens it three times, and the hosted
 /// program holds all three for its life); the shell's ctl and item-10 ready
 /// files; the ready file of the kaua program it runs (one per program: the
-/// launch probe hands its fd to the source). A winsize write's ctl open is
-/// transient and rides the slack. A shell run from the shell adds two more, a
+/// launch probe hands its fd to the source). The ctl open of a winsize write, or
+/// of a kaua program's winsize read, is transient and rides the slack. A shell run from the shell adds two more, a
 /// kaua program run by another one more. The selftest binds this set.
 const FIDS_PER_PTS: usize = 7;
 
@@ -2119,14 +2123,15 @@ fn selftest_fid_capacity() -> Result<(), &'static str> {
     let mut ptys = Ptys::new();
     let mut conn = Conn::new(-1);
     for _ in 0..2 {
-        // Two retained roots are present in the real shared mount witness;
-        // another fourteen entries cover transient walks and temporary opens.
-        for fid in 0..16 {
+        // Two retained roots are present in the real shared mount witness; the
+        // rest of the slack covers transient walks and temporary opens.
+        let slack = FID_SLACK as u32;
+        for fid in 0..slack {
             if !conn.fid_set(&mut ptys, fid, P_ROOT) {
                 return Err("fid-headroom");
             }
         }
-        let mut fid = 16;
+        let mut fid = slack;
         // The FIDS_PER_PTS set: the shell's ready file and its kaua program's.
         let tile = [FK_MASTER, FK_SLAVE, FK_SLAVE, FK_SLAVE, FK_CTL, FK_READY, FK_READY];
         if tile.len() != FIDS_PER_PTS {

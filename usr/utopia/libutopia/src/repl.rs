@@ -114,6 +114,9 @@ pub struct Repl {
     /// tier per prompt -- a renderer swap resets the kernel tier, and a
     /// stale `/env/BEACON` would defeat that reset for every child.
     prompt_cycles: u64,
+    /// The session shell has asked for the terminal's width (`probe_winsize`): it is
+    /// read again after each command. A bare Repl never looks.
+    follows_width: bool,
     /// The paste key was pressed in the edit in progress. The binary owns the ring.
     paste_wanted: bool,
     /// Moves when an edit ends (accept, cancel, an interrupt). A paste asked for in
@@ -169,6 +172,7 @@ impl Repl {
             env,
             editor: LineEditor::new(),
             prompt_cycles: 0,
+            follows_width: false,
             paste_wanted: false,
             edit: 0,
             bin_commands: Vec::new(),
@@ -797,57 +801,62 @@ impl Repl {
     /// stdout, exactly like `open_notes` / `install_completion`, so the
     /// bare-spawn boot check + host tests never probe.
     pub fn probe_winsize(&mut self, out: &mut dyn IoWrite) {
-        // pts: the ldisc ctl render carries "... winsize <cols> <rows>". The
-        // fd the dance opened was already read at offset 0 by the startup probe
-        // (its offset is advanced), and ptyfs re-renders the ctl per read, so
-        // read at 0 EXPLICITLY (t_pread does not consume the fd offset) -- else a
-        // winch re-probe reads past the current render and never re-learns the
-        // resized width. No CPR.
-        if self.env.job_control.is_some() {
-            if let Some(fd) = self.env.consctl_fd {
-                let mut buf = [0u8; 128];
-                let n = unsafe { libthyla_rs::t_pread(fd as i64, buf.as_mut_ptr(), buf.len(), 0) };
-                if n > 0 {
-                    if let Some((c, r)) = parse_winsize(&buf[..n as usize]) {
-                        if c > 0 && r > 0 {
-                            self.editor.set_cols(c as usize);
-                        }
-                    }
-                }
-            }
+        self.follows_width = true;
+        if self.learn_width() || self.env.job_control.is_some() {
             return;
         }
-        // console: /dev/winsize, then CPR iff `winsize 0 0`.
-        let path = "/dev/winsize";
-        let mut cols_known = false;
-        let fd = unsafe {
-            libthyla_rs::t_open(
-                libthyla_rs::T_WALK_OPEN_FROM_ROOT,
-                path.as_ptr(),
-                path.len(),
-                libthyla_rs::T_OREAD,
-            )
-        };
-        if fd >= 0 {
-            let mut buf = [0u8; 64];
-            let n = unsafe { libthyla_rs::t_read(fd, buf.as_mut_ptr(), buf.len()) };
-            let _ = unsafe { libthyla_rs::t_close(fd) };
-            if n > 0 {
-                if let Some((c, r)) = parse_winsize(&buf[..n as usize]) {
-                    if c > 0 && r > 0 {
-                        self.editor.set_cols(c as usize);
-                        cols_known = true;
-                    }
-                }
+        // Ask the terminal: save cursor, jump to the far corner (clamps to
+        // the screen's bottom-right cell), request the position, restore.
+        // Emitted before the first prompt draw, so any residual cursor
+        // motion is undone by the prompt's own `\r` + clear.
+        let _ = out.write_all(b"\x1b[s\x1b[9999;9999H\x1b[6n\x1b[u");
+        let _ = out.flush();
+    }
+
+    /// Take the terminal's width from the file that holds it: the ctl of this
+    /// session's pts, or the console's `/dev/winsize`. False when it has none, and
+    /// the width stays what it was.
+    fn learn_width(&mut self) -> bool {
+        let mut buf = [0u8; 128];
+        let n = if self.env.job_control.is_some() {
+            // The fd the dance opened was already read at offset 0 by the startup
+            // probe (its offset is advanced), and ptyfs re-renders the ctl per
+            // read, so read at 0 EXPLICITLY: t_pread does not consume the offset.
+            match self.env.consctl_fd {
+                // SAFETY: SVC wrapper over this frame's own buffer.
+                Some(fd) => unsafe {
+                    libthyla_rs::t_pread(fd as i64, buf.as_mut_ptr(), buf.len(), 0)
+                },
+                None => return false,
             }
+        } else {
+            let path = "/dev/winsize";
+            // SAFETY: SVC wrappers over a valid path and this frame's own buffer;
+            // the fd is closed here.
+            unsafe {
+                let fd = libthyla_rs::t_open(
+                    libthyla_rs::T_WALK_OPEN_FROM_ROOT,
+                    path.as_ptr(),
+                    path.len(),
+                    libthyla_rs::T_OREAD,
+                );
+                if fd < 0 {
+                    return false;
+                }
+                let n = libthyla_rs::t_read(fd, buf.as_mut_ptr(), buf.len());
+                let _ = libthyla_rs::t_close(fd);
+                n
+            }
+        };
+        if n <= 0 {
+            return false;
         }
-        if !cols_known {
-            // Ask the terminal: save cursor, jump to the far corner (clamps to
-            // the screen's bottom-right cell), request the position, restore.
-            // Emitted before the first prompt draw, so any residual cursor
-            // motion is undone by the prompt's own `\r` + clear.
-            let _ = out.write_all(b"\x1b[s\x1b[9999;9999H\x1b[6n\x1b[u");
-            let _ = out.flush();
+        match parse_winsize(&buf[..n as usize]) {
+            Some((c, r)) if c > 0 && r > 0 => {
+                self.editor.set_cols(c as usize);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -966,6 +975,12 @@ impl Repl {
                     self.cwd_report(out);
                     self.prog_report(out);
                     self.set_line_running(false);
+                    // The terminal can have been resized while the command ran. Its
+                    // note went to the foreground group: to a job's own, or to this
+                    // shell, whose drain above has dropped it.
+                    if self.follows_width {
+                        self.learn_width();
+                    }
                     self.emit_prompt(out);
                     // H-2 F10: one completed cycle -- the caller's cue to
                     // re-check the renderer tier before this fresh prompt
@@ -1236,6 +1251,10 @@ impl Repl {
         if interrupted {
             self.end_edit();
             self.editor.reset();
+        }
+        // The batch may hold a tty:winch beside what was printed.
+        if self.follows_width {
+            self.learn_width();
         }
         // The leading `\r\n` + any notification moved the cursor to a fresh
         // line the editor did not see -> redraw the prompt as a fresh block.

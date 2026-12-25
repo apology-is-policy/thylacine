@@ -18,7 +18,7 @@ A DISCOVER that is sent again keeps its number, and so does the REQUEST after an
 4.1). With a new one each time, the answers of a server that needs longer than the pause between
 two never fitted the last question.
 
-0.14.0 is the same.
+0.14.0 is the same, but that its REQUEST keeps its number.
 
 --- a/src/socket/dhcpv4.rs	2026-12-25 08:59:18
 +++ b/src/socket/dhcpv4.rs	2026-12-25 09:24:02

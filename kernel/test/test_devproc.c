@@ -435,10 +435,10 @@ void test_proc_cpu_ns_accounting(void) {
 // A thread is charged while it runs, not only when it is switched out: one
 // that is never switched (a loop inside a syscall body, which the tick will not
 // preempt) would otherwise read as idle for as long as it ran. The window is
-// counted in ticks charged to this thread (its slice counts them down), not in
-// time, and the bounds are relations between values read in one masked
-// section, so a window the host stretched cannot break one.
-struct cpu_run_reading { u64 run_ns, stamp, nsched, now; s64 slice; };
+// counted in ticks of CPU 0, which the runner is pinned to, not in time, and the
+// bounds are relations between values read in one masked section, so a window the
+// host stretched cannot break one.
+struct cpu_run_reading { u64 run_ns, stamp, nsched, now; s64 slice, key; };
 static struct cpu_run_reading cpu_run_read(struct Thread *t) {
     struct cpu_run_reading r;
     irq_state_t s = spin_lock_irqsave(NULL);   // no tick between these reads
@@ -446,6 +446,7 @@ static struct cpu_run_reading cpu_run_read(struct Thread *t) {
     r.stamp  = t->switched_in_at;
     r.nsched = t->nsched;
     r.slice  = t->slice_remaining;
+    r.key    = t->vd_t;
     r.now    = timer_now_ns();
     spin_unlock_irqrestore(NULL, s);
     return r;
@@ -454,27 +455,27 @@ static struct cpu_run_reading cpu_run_read(struct Thread *t) {
 void test_proc_cpu_ns_running_thread(void) {
     struct Thread *t = current_thread();
     TEST_ASSERT(t != NULL, "current thread present");
-    _Static_assert(THREAD_DEFAULT_SLICE_TICKS > 3, "three ticks fit inside one slice");
+    _Static_assert(THREAD_SLICE_NS > 3 * SCHED_TICK_NS, "three ticks fit inside one slice");
     struct cpu_run_reading a = { 0 }, b = { 0 };
     bool judged = false;
     // A wake that displaces this thread mid-window would charge it at the
-    // switch and prove nothing, so only a window with no switch in it counts.
+    // switch and prove nothing, so only a window with no switch in it counts, nor
+    // a new slice, which this thread alone here gets without one.
     for (int attempt = 0; attempt < 8 && !judged; attempt++) {
         sched();                              // a fresh slice and a fresh stamp
         a = cpu_run_read(t);
         u64 cap = a.now + 500ull * 1000ull * 1000ull;
-        for (;;) {                            // keep the CPU for three ticks
-            s64 left = __atomic_load_n(&t->slice_remaining, __ATOMIC_RELAXED);
-            if (left > a.slice || a.slice - left >= 3 || timer_now_ns() >= cap) break;
-        }
+        u64 first = timer_get_ticks();
+        while (timer_get_ticks() - first < 3 && timer_now_ns() < cap) { }   // keep the CPU
         b = cpu_run_read(t);
-        judged = b.nsched == a.nsched && b.slice <= a.slice && a.slice - b.slice >= 3;
+        judged = timer_get_ticks() - first >= 3 && b.nsched == a.nsched && b.key == a.key;
     }
     TEST_ASSERT(judged, "one window in eight took three ticks without a switch");
     u64 gained = b.run_ns - a.run_ns;
     TEST_ASSERT(gained > 0, "a thread that kept its CPU across three ticks was charged");
     TEST_ASSERT(gained == b.stamp - a.stamp,
         "what it was charged is exactly how far the stamp moved (nothing twice, nothing lost)");
+    TEST_ASSERT(a.slice - b.slice == (s64)gained, "and as much came off its slice");
     TEST_ASSERT(b.stamp <= b.now, "and the stamp is not ahead of the clock");
     // Ticks are a period apart, so the third fold is two periods past the first.
     TEST_ASSERT(gained >= 1000ull * 1000ull, "three ticks charged it at least 1 ms");

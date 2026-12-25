@@ -64,6 +64,7 @@ if [ "$cmd" = tree ]; then
     exit 0
 fi
 if [ "$cmd" = build ]; then
+    [ -e "$STUB_LOG.crates" ] || { echo "stub cargo: the patched crates are not there" >&2; exit 101; }
     d="$USR_RS_BUILD/$USR_RS_TARGET/release"; mkdir -p "$d"
     for c in tapestryd halcyond lictor hello-rs; do
         isroot "$c" || continue
@@ -74,6 +75,13 @@ if [ "$cmd" = build ]; then
     exit 0
 fi
 echo "stub cargo: unexpected $cmd" >&2; exit 2
+'''
+
+# A stand-in for tools/patch-crates.py, which has to run before cargo builds.
+STUB_CRATES = '''import os, sys
+if os.environ.get("STUB_PATCH_FAIL"):
+    sys.exit(1)
+open(os.environ["STUB_LOG"] + ".crates", "w").close()
 '''
 
 # Each mutant: (name, anchor, replacement, the case that must turn red).
@@ -98,6 +106,11 @@ MUTANTS = [
     ("RQ readiness allowed under n",
      '    1) if (( levers == 0 )); then\n               echo "THYLACINE_READINESS_QUALIFICATION=1 cannot combine',
      '    1) if false; then\n               echo "THYLACINE_READINESS_QUALIFICATION=1 cannot combine', "A5"),
+    ("PC cargo builds without the patched crates",
+     '    python3 "$REPO_ROOT/tools/patch-crates.py" || return 1\n', '', "A1"),
+    ("PF a failed patch of the crates ignored",
+     '    python3 "$REPO_ROOT/tools/patch-crates.py" || return 1\n',
+     '    python3 "$REPO_ROOT/tools/patch-crates.py"\n', "A11"),
 ]
 
 
@@ -121,14 +134,18 @@ class Run:
         with open(stub, "w") as f:
             f.write(STUB_CARGO)
         os.chmod(stub, 0o755)
+        os.makedirs(os.path.join(self.t, "tools"))
+        with open(os.path.join(self.t, "tools", "patch-crates.py"), "w") as f:
+            f.write(STUB_CRATES)
         self.lib = os.path.join(self.t, "lib.sh")
         with open(self.lib, "w") as f:
             f.write(lift(src))
 
     def bash(self, body, env=None, stub=True, root=None):
         log = os.path.join(self.t, "cargo.log")
-        if os.path.exists(log):
-            os.remove(log)
+        for old in (log, log + ".crates"):
+            if os.path.exists(old):
+                os.remove(old)
         rsb = os.path.join(self.t, "build", "usr-rs")
         shutil.rmtree(rsb, ignore_errors=True)
         e = {k: v for k, v in os.environ.items() if not k.startswith(("THYLACINE_", "STUB_"))}
@@ -186,6 +203,8 @@ class Run:
         rc, out, b, _ = self.rust(THYLACINE_TEST_LEVERS="1", STUB_BUILD_FAIL="1")
         r["A10"] = (rc != 0 and "LEDGER" not in out,
                     "a failed workspace build stops the function without errexit (rc %d)" % rc)
+        rc, out, b, calls = self.rust(THYLACINE_TEST_LEVERS="1", STUB_PATCH_FAIL="1")
+        r["A11"] = (rc != 0 and not calls, "crates that cannot be patched stop it before cargo (rc %d, calls %s)" % (rc, calls))
         # The verdict, both ways, on fixture binaries.
         d = os.path.join(self.t, "fx")
         for sub, text in (("in", b"x\0test levers compiled in\0"), ("out", b"x\0none\0")):

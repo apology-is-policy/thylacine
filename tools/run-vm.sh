@@ -24,6 +24,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # THYLACINE_QEMU=<path> runs another QEMU than the one on PATH, such as the Mac
 # app's own (macrunner/helper/build.sh leaves it as helper/qemu-system-aarch64).
+# That one shares no folder: THYLACINE_NO_SHARE=1 goes with it.
 # One that cannot run is refused: the probes below read a QEMU that says nothing
 # as one without the accelerator, and would go on without it. So is one of
 # another name: tools/test-interactive.sh finds its guests, to end them, by this.

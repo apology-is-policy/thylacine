@@ -1,0 +1,198 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Fri, 25 Dec 2026 15:26:50 +0100
+Subject: [PATCH] audio: play what a stopped voice has left
+
+The mixer disables a stopped voice when its own buffer is empty. On a Mac the
+device's ring is still full then, 46 ms by default, for the mixer hands on all
+it has at each tick. AudioDeviceStop() left that unheard, and the ring kept it:
+the end of one sound was heard at the beginning of the next.
+
+A backend can say when all has been played now, and the voice is disabled
+after that. For Core Audio it is when the device has asked twice and there was
+nothing. The last samples, fewer than the device asks for at once, are played
+with silence behind them. They used to wait for the next sound.
+---
+ audio/audio-mixeng-be.c | 11 +++++--
+ audio/audio_int.h       |  6 ++++
+ audio/coreaudio.m       | 67 ++++++++++++++++++++++++++++++++++++-----
+ 3 files changed, 75 insertions(+), 9 deletions(-)
+
+diff --git a/audio/audio-mixeng-be.c b/audio/audio-mixeng-be.c
+index f7d73d8..efb72a1 100644
+--- a/audio/audio-mixeng-be.c
++++ b/audio/audio-mixeng-be.c
+@@ -908,6 +908,13 @@ static size_t audio_pcm_hw_run_out(HWVoiceOut *hw, size_t live)
+     return clipped;
+ }
+ 
++static bool audio_pcm_hw_drained_out(HWVoiceOut *hw)
++{
++    AudioMixengBackendClass *k = AUDIO_MIXENG_BACKEND_GET_CLASS(hw->s);
++
++    return !k->drained_out || k->drained_out(hw);
++}
++
+ static void audio_run_out(AudioMixengBackend *s)
+ {
+     AudioMixengBackendClass *k = AUDIO_MIXENG_BACKEND_GET_CLASS(s);
+@@ -923,7 +930,7 @@ static void audio_run_out(AudioMixengBackend *s)
+             /* there is exactly 1 sw for each hw with no mixeng */
+             sw = hw->sw_head.lh_first;
+ 
+-            if (hw->pending_disable) {
++            if (hw->pending_disable && audio_pcm_hw_drained_out(hw)) {
+                 hw->enabled = false;
+                 hw->pending_disable = false;
+                 if (k->enable_out) {
+@@ -973,7 +980,7 @@ static void audio_run_out(AudioMixengBackend *s)
+             continue;
+         }
+ 
+-        if (hw->pending_disable && !nb_live) {
++        if (hw->pending_disable && !nb_live && audio_pcm_hw_drained_out(hw)) {
+             SWVoiceCap *sc;
+ 
+             trace_audio_out_disable();
+diff --git a/audio/audio_int.h b/audio/audio_int.h
+index 290cf37..8e6c27d 100644
+--- a/audio/audio_int.h
++++ b/audio/audio_int.h
+@@ -201,6 +201,12 @@ struct AudioMixengBackendClass {
+      */
+     size_t (*put_buffer_out)(HWVoiceOut *hw, void *buf, size_t size);
+     void   (*enable_out)(HWVoiceOut *hw, bool enable);
++    /*
++     * Has the host played all that the voice was given? Asked at each tick once
++     * the voice has stopped, and it is disabled when the answer is yes. Optional,
++     * for a backend that throws away the rest when it is disabled.
++     */
++    bool   (*drained_out)(HWVoiceOut *hw);
+     void   (*volume_out)(HWVoiceOut *hw, Volume *vol);
+ 
+     int    (*init_in) (HWVoiceIn *hw, audsettings *as);
+diff --git a/audio/coreaudio.m b/audio/coreaudio.m
+index fbff449..9c47f6a 100644
+--- a/audio/coreaudio.m
++++ b/audio/coreaudio.m
+@@ -49,6 +49,14 @@ typedef struct coreaudioVoiceOut {
+     UInt32 device_frame_size;
+     AudioDeviceIOProcID ioprocid;
+     bool enabled;
++    /*
++     * The voice has stopped and the rest of its sound is being played. Then
++     * `quiet` is how often in a row the device found nothing more, and `unasked`
++     * for how many ticks it has not asked. Protected by buf_mutex.
++     */
++    bool draining;
++    unsigned int quiet;
++    unsigned int unasked;
+     QLIST_ENTRY(coreaudioVoiceOut) next;
+ } CoreaudioVoiceOut;
+ 
+@@ -301,13 +309,25 @@ static int coreaudio_voice_out_buf_unlock(CoreaudioVoiceOut *core,
+ COREAUDIO_WRAPPER_FUNC(buffer_get_free, size_t, (HWVoiceOut *hw), (hw))
+ COREAUDIO_WRAPPER_FUNC(get_buffer_out, void *, (HWVoiceOut *hw, size_t *size),
+                        (hw, size))
+-COREAUDIO_WRAPPER_FUNC(put_buffer_out, size_t,
+-                       (HWVoiceOut *hw, void *buf, size_t size),
+-                       (hw, buf, size))
+ COREAUDIO_WRAPPER_FUNC(write, size_t, (HWVoiceOut *hw, void *buf, size_t size),
+                        (hw, buf, size))
+ #undef COREAUDIO_WRAPPER_FUNC
+ 
++static size_t coreaudio_put_buffer_out(HWVoiceOut *hw, void *buf, size_t size)
++{
++    CoreaudioVoiceOut *core = (CoreaudioVoiceOut *)hw;
++    size_t ret;
++
++    if (coreaudio_voice_out_buf_lock(core, "coreaudio_put_buffer_out")) {
++        return 0;
++    }
++    /* There is more, so what is there is not the rest of a sound. */
++    core->draining = false;
++    ret = audio_generic_put_buffer_out(hw, buf, size);
++    coreaudio_voice_out_buf_unlock(core, "coreaudio_put_buffer_out");
++    return ret;
++}
++
+ /*
+  * callback to feed audiooutput buffer. called without BQL.
+  * allowed to lock "buf_mutex", but disallowed to have any other locks.
+@@ -321,7 +341,7 @@ static OSStatus out_device_ioproc(
+     const AudioTimeStamp *inOutputTime,
+     void *hwptr)
+ {
+-    UInt32 frame_size, pending_frames;
++    UInt32 frame_size, pending_frames, frames;
+     void *out = outOutputData->mBuffers[0].mData;
+     HWVoiceOut *hw = hwptr;
+     CoreaudioVoiceOut *core = hwptr;
+@@ -340,14 +360,22 @@ static OSStatus out_device_ioproc(
+     frame_size = core->device_frame_size;
+     pending_frames = hw->pending_emul / hw->info.bytes_per_frame;
+ 
+-    /* if there are not enough samples, set signal and return */
+-    if (pending_frames < frame_size) {
++    core->unasked = 0;
++    core->quiet = pending_frames ? 0 : core->quiet + 1;
++
++    /*
++     * if there are not enough samples, set signal and return, unless these are
++     * the last ones
++     */
++    if (pending_frames < frame_size && !(core->draining && pending_frames)) {
+         inInputTime = 0;
+         coreaudio_voice_out_buf_unlock(core, "out_device_ioproc(empty)");
+         return 0;
+     }
+ 
+-    len = frame_size * hw->info.bytes_per_frame;
++    frames = MIN(frame_size, pending_frames);
++    len = frames * hw->info.bytes_per_frame;
++    memset(out + len, 0, (frame_size - frames) * hw->info.bytes_per_frame);
+     while (len) {
+         size_t write_len, start;
+ 
+@@ -647,6 +675,30 @@ static void coreaudio_fini_out (HWVoiceOut *hw)
+     }
+ }
+ 
++/*
++ * What the device was given last is heard while it asks for more, so all has
++ * been played when it has found nothing twice. A device that does not ask for a
++ * hundred ticks, a second, is not waited for.
++ */
++static bool coreaudio_drained_out(HWVoiceOut *hw)
++{
++    CoreaudioVoiceOut *core = (CoreaudioVoiceOut *)hw;
++    bool drained;
++
++    if (!core->device_id ||
++        coreaudio_voice_out_buf_lock(core, "coreaudio_drained_out")) {
++        return true;
++    }
++    if (!core->draining) {
++        core->draining = true;
++        core->quiet = 0;
++        core->unasked = 0;
++    }
++    drained = core->quiet > 1 || core->unasked++ > 100;
++    coreaudio_voice_out_buf_unlock(core, "coreaudio_drained_out");
++    return drained;
++}
++
+ static void coreaudio_enable_out(HWVoiceOut *hw, bool enable)
+ {
+     CoreaudioVoiceOut *core = (CoreaudioVoiceOut *)hw;
+@@ -675,6 +727,7 @@ static void audio_coreaudio_class_init(ObjectClass *klass, const void *data)
+     /* wrapper for audio_generic_put_buffer_out */
+     k->put_buffer_out = coreaudio_put_buffer_out;
+     k->enable_out = coreaudio_enable_out;
++    k->drained_out = coreaudio_drained_out;
+ }
+ 
+ static const TypeInfo audio_types[] = {
+-- 
+2.43.0
+

@@ -2978,8 +2978,8 @@ fn dispatch_note(env: &mut Env, note: &Note) -> bool {
         // the master / the outer session died) -- end the shell, 128 + SIGHUP
         // (the bash convention). Every other unhandled tty:* (susp at the
         // prompt, winch, cont) is discarded here by falling through: a shell
-        // ignores its own SIGTSTP (the bash posture) and the v1.0 editor has
-        // no resize consumer. The fd-0 EOF path backstops the hup. An
+        // ignores its own SIGTSTP (the bash posture), and the Repl reads the
+        // width again before each prompt. The fd-0 EOF path backstops the hup. An
         // unhandled `term` falls through too: an interactive shell ignores
         // SIGTERM (the bash posture); a script never opens its notes, so a term
         // ends it by the kernel's default.

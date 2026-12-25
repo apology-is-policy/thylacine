@@ -120,6 +120,10 @@ makes that rule correct, because it makes `/dev/winsize` reflect the *primary*:
   `... winsize <cols> <rows>` in the ctl). No CPR round-trip; tmux/ssh set the
   pts winsize via TIOCSWINSZ→ptyfs.
 
+ut reads the file again after every command and on a `tty:winch` at the prompt. A
+winch goes to the foreground group, so the one that came under a command was not
+ut's to see, or was dropped with the notes it drained afterwards.
+
 The reply consumption is already built: the line editor's CSI parser recognizes
 `ESC[<rows>;<cols>R` → `set_cols` (landed dormant at `0a7e4c18`). A terminal that
 never answers (a dumb pipe) leaves cols `None` → the byte-identical no-wrap
@@ -194,9 +198,6 @@ round-trip); reading `/dev/winsize` first sidesteps both.
 
 ## 7. Owed / v1.x
 
-- winch-driven LIVE reflow (a resize mid-session) — the note is currently
-  discarded (`stmt.rs` `dispatch_note`, "the v1.0 editor has no resize
-  consumer"); a `tty:winch` re-probe is v1.x.
 - The `thylacine` production launcher (the QEMU-bundling `thylacine` command of
   mode 1) is a packaging deliverable, not this chunk.
 - The framebuffer SAK / trusted-sink enforcement (TRUSTED-PATH.md §7 "reserved

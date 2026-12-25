@@ -17,7 +17,7 @@ hazards: []
 abis: []
 design: ["docs/KAUA-TERM.md"]
 created: 2026-09-05
-updated: 2026-12-16
+updated: 2026-12-25
 ---
 ## Sealed terminal binding (October 1)
 
@@ -105,7 +105,8 @@ through [[sub-ptyhold]], spawns `prog` (default `/bin/ut`, `--home` forwarded
 verbatim) on the slave, and runs two threads: INPUT (fd 0 keys re-encoded to the
 master, `Input::Text` written verbatim; `Resize` -> the pts winsize; `Rebind`
 -> a fresh binding, announced) and OUTPUT (master -> vt -> Producer -> records
--> fd 1).
+-> fd 1). A size that the pts does not take is said on the diagnostic UART: the tile is drawn at the new
+size then, and its programs read the old one.
 
 ## Mechanism
 
