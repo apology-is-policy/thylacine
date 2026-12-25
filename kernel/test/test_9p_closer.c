@@ -2095,9 +2095,9 @@ void test_p9_closer_loom_register_flushes_staged_run(void) {
 // shrinks back to one idle closer, every spare reaped.
 // =============================================================================
 
-// A server that stops answering: while `stalled`, every send meets a full
-// c2s ring, and a recv waits until the test lets it go, then reports EOF --
-// the server died. Otherwise it is the mq loopback.
+// A server that stops answering: while `stalled`, the c2s ring is full, for who
+// asks and for who sends, and a recv waits until the test lets it go, then reports
+// EOF -- the server died. Otherwise it is the mq loopback.
 struct stall_tp {
     struct p9_mq_loopback   mq;
     struct p9_transport_ops inner;
@@ -2114,6 +2114,13 @@ static int stall_send(void *ctx, const u8 *buf, size_t len) {
     struct stall_tp *st = (struct stall_tp *)ctx;
     if (__atomic_load_n(&st->stalled, __ATOMIC_ACQUIRE)) return P9_TRANSPORT_EAGAIN;
     return st->inner.send(st->inner.ctx, buf, len);
+}
+
+// Files no hook, as the mq's own: whoever has to wait reads.
+static bool stall_send_ready(void *ctx, size_t need, struct poll_waiter *pw) {
+    struct stall_tp *st = (struct stall_tp *)ctx;
+    if (__atomic_load_n(&st->stalled, __ATOMIC_ACQUIRE)) return false;
+    return st->inner.send_ready(st->inner.ctx, need, pw);
 }
 
 static int stall_released(void *arg) {
@@ -2157,6 +2164,7 @@ static struct p9_transport_ops stall_init(struct stall_tp *st, struct srv_rec *r
     st->inner = p9_mq_loopback_ops_for(&st->mq);
     struct p9_transport_ops ops = st->inner;
     ops.send              = stall_send;
+    ops.send_ready        = stall_send_ready;
     ops.recv              = stall_recv;
     ops.close             = stall_close;
     ops.recv_ready        = stall_recv_ready;
@@ -2294,10 +2302,10 @@ void test_p9_closer_hand_off_inside_spawn_no_duplicate(void) {
 }
 
 // =============================================================================
-// A sender with no reader to wait behind reads the replies itself. Killed in
-// that read, it comes back with nothing read -- which is not a dead server --
-// so the session stays live and its Tclunk is taken back whole, the fid bound
-// again for the closer.
+// A sender that waits for room with no reader to wait behind reads the replies
+// itself. Killed in that read, it comes back with nothing read -- which is not a
+// dead server -- so the session stays live, and its Tclunk was never built: the fid
+// is still bound for the closer.
 // =============================================================================
 
 static struct test_dying   g_sp_dying;
@@ -2325,15 +2333,16 @@ static void self_pump_body(void) {
                 "sender");
     TEST_YIELD_UNTIL(test_dying_parked(&g_sp_dying) &&
                      __atomic_load_n(&g_stall.blocked, __ATOMIC_ACQUIRE));
-    TEST_ASSERT(!p9_session_fid_bound(&c->session, g_sp_fid), "the build unbound the fid");
+    TEST_ASSERT(p9_session_fid_bound(&c->session, g_sp_fid), "nothing is built while it waits");
+    TEST_EXPECT_EQ((u64)p9_session_inflight(&c->session), (u64)0, "and it holds no tag");
     test_dying_kill(&g_sp_dying);
     TEST_YIELD_UNTIL(test_dying_done(&g_sp_dying));
     test_dying_reap(&g_sp_dying);
-    TEST_EXPECT_EQ((u64)(s64)g_sp_rc, (u64)(s64)-P9_E_AGAIN, "taken back: -P9_E_AGAIN");
+    TEST_EXPECT_EQ((u64)(s64)g_sp_rc, (u64)(s64)-P9_E_AGAIN, "not sent: -P9_E_AGAIN");
     TEST_ASSERT(!c->dead, "a killed reader is not a dead server");
     TEST_ASSERT(!c->reader_active, "the reader role was let go");
-    TEST_ASSERT(p9_session_fid_bound(&c->session, g_sp_fid), "the fid is bound again");
-    TEST_EXPECT_EQ((u64)p9_session_inflight(&c->session), (u64)0, "the tag is free");
+    TEST_ASSERT(p9_session_fid_bound(&c->session, g_sp_fid), "the fid is still bound");
+    TEST_EXPECT_EQ((u64)p9_session_inflight(&c->session), (u64)0, "no tag is held");
     TEST_EXPECT_EQ((u64)p9_session_n_reserved_slots(&c->session), (u64)0, "no slot held");
 
     __atomic_store_n(&g_stall.stalled, false, __ATOMIC_RELEASE);
@@ -2644,9 +2653,10 @@ void test_p9_closer_close_unlock_waits_for_room(void) {
 }
 
 // An exit's close (exit_close_active, as proc_close_handles_at_exit sets it) waits
-// for room as any close does, until a kill reaches it. The unlock it could not
-// send stays owed, and with nothing else holding the open, the clunk that follows
-// releases it.
+// for room as any close does: its Proc is ending, and that death does not reach it.
+// A kill that finds the Proc ending forces the close (ARCH 7.9.1 part B). The unlock
+// it could not send stays owed, and with nothing else holding the open, the clunk
+// that follows releases it.
 static struct test_dying g_uo_dying;
 static volatile int      g_uo_dying_rc;
 
@@ -2673,7 +2683,7 @@ void test_p9_closer_exit_close_unlock_killed_stays_owed(void) {
         nlock0 = uo_nlock();
         g_uo_dying_rc = 1;
         closer_stall(c);
-        started = test_dying_start(&g_uo_dying, uo_exit_close, u.f, /*dead_now=*/false);
+        started = test_dying_start(&g_uo_dying, uo_exit_close, u.f, /*dead_now=*/true);
         if (started) {
             TEST_YIELD_UNTIL_SOFT(closer_send_waits(c) || test_dying_done(&g_uo_dying));
             waited = closer_send_waits(c) && !test_dying_done(&g_uo_dying);
@@ -2706,8 +2716,8 @@ void test_p9_closer_exit_close_unlock_killed_stays_owed(void) {
     TEST_ASSERT(opened, "a walked file on its own session");
     TEST_EXPECT_EQ((u64)(s64)trc, 0, "the take is granted");
     TEST_ASSERT(started, "a thread in its exit's close");
-    TEST_ASSERT(waited, "the exit's close waits while the ring is full");
-    TEST_ASSERT(returned, "a kill ends its wait");
+    TEST_ASSERT(waited, "the close of a Proc that is ending waits while the ring is full");
+    TEST_ASSERT(returned, "a kill that finds it ending ends the wait");
     TEST_EXPECT_EQ((u64)(s64)g_uo_dying_rc, 0, "and it reports nothing");
     TEST_EXPECT_EQ(nlock_starved, 0u, "its unlock never reached the server");
     TEST_ASSERT(owed, "and stays owed");

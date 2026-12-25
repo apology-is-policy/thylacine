@@ -8106,12 +8106,21 @@ static void rw_run(void *arg) {
                                 &g_rwop.accepted);
 }
 
+// The recording server, which takes the message size it is offered: the canonical one
+// answers 8192 to everybody.
+static int rw_responder(void *ctx, const u8 *req, size_t req_len, u8 *resp, size_t resp_cap) {
+    int n = recording_responder(ctx, req, req_len, resp, resp_cap);
+    if (n >= (int)P9_HDR_LEN + 4 && resp[4] == P9_RVERSION)
+        for (u32 i = 0; i < 4; i++) resp[P9_HDR_LEN + i] = req[P9_HDR_LEN + i];
+    return n;
+}
+
 // The same client with long frames, its receive buffer the scratch's.
 static int rw_client_open(u8 *recv) {
     g_rec_n = 0;
     g_rec_clunk_err = g_rec_read_err = false;
     g_rec_bad_reply_to = g_rec_hold = 0;
-    if (p9_mq_loopback_init(&g_mq, recording_responder, NULL) != 0) return -1;
+    if (p9_mq_loopback_init(&g_mq, rw_responder, NULL) != 0) return -1;
     if (p9_client_init(fx_client(), /*root_fid=*/0, RW_MSIZE, p9_mq_loopback_ops_for(&g_mq),
                        recv, RW_MSIZE) != 0) return -1;
     const u8 uname[] = {'r','o','o','t'};
