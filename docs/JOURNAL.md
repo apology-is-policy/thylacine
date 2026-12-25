@@ -22,6 +22,30 @@ needed the operator.
 
 
 ---
+## 2026-12-25 (corona, 08:30Z-13:04Z): the accounts and the socket branch, in one kernel that boots
+
+Branch corona/accounts-on-b3k, d96437779. Opus 5.6. Three merges (129046247 main 99259bcb0, 4079d3000 b3k-on-main
+26348fda4, 3d4c3221e b3k-on-main with main a62fe9f91) and two cures, none of which had met a guest until now.
+
+- **It boots.** On one ci image, at the default kernel and at the one with private rings, under GICv2 and GICv3: 3018 of
+  3018 in each of the four, no extinction. `tools/test.sh` passes, and `tapestry-storage` with its 7 legs.
+  `stalk.no_memory_is_said`, which refuses every allocation of an open union and which this branch had given more to refuse,
+  passes in each. aux ran small jobs beside some of these guests; nothing was measured for time.
+- **A resolution from another checkout came with the first merge.** git's rerere cache is shared by all worktrees. It
+  put a sentence into BROWSER-IPC-DESIGN, without a conflict to look at, that is true on leda's branch and false here. Found by
+  reading the merged text against both parents. Every merge since runs with rerere off.
+- **A count that only this branch upset.** main's new test balance counts what `kfree` gives back. `kmalloc_user`'s
+  blocks were never counted going out, so the test would have reported a leak that is none. thylacine-main found it; the
+  allocation is counted now, and it is the only one outside `kmalloc` whose blocks `kfree` takes back.
+- **The first try of this boot made no image** (11:15Z). A check that the WebKit patches and the kernel agree on numbers
+  still took a run loop's 63 descriptors as "what poll() takes", which is 512 with the socket branch. leda had cured
+  it already; c5d062398 is that commit, picked. The check runs in a bake and not among the host checks I had run
+  after the merge.
+- **A correction:** 129046247 says 20 native host checks passed; 21 ran and passed.
+- **Owed:** the programs' use of vouchers on this tip in more than capacity-probe and tapestry-storage; the landing,
+  which follows b3k-on-main and leda's (vote 230).
+
+---
 ## 2026-12-25 (aux): the kernel's half of switching off, and a limit that lets go again
 
 The Mac runner arc, station 6, on main cee73ed28. Opus 5.6. Quit in the Mac app presses the machine's power button. This is what the kernel does behind it; the programs wait for two answers of the operator's.
