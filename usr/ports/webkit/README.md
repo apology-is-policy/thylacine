@@ -11,7 +11,9 @@ tools/build.sh kernel --config ci --set CHUNK_WEBKIT=y   # ...and bake /webkit/j
 tools/test-interactive.sh ls-jsc       # the device gate
 ```
 
-`CHUNK_WEBKIT` defaults OFF (~40 min cold on an 8-core / 8 GiB host). The pins live in
+`CHUNK_WEBKIT` defaults OFF: on an 8-core / 8 GiB host ICU and JavaScriptCore took about 40 min
+cold when first measured, and 5 min on 2026-12-25, with nothing beside them and ICU's host tools
+already built. The pins live in
 `tools/build-manifest.toml` (`[source.webkit]`, `[cache.icu4c]`) and are mirrored by
 `WEBKIT_PIN` / `ICU_SHA256` in `tools/build.sh`; `tools/test-forage.sh` fails when they drift.
 
