@@ -889,6 +889,43 @@ void test_long_loops_beside_what_leaves(void) {
     TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
 }
 
+static u32 g_ll_gaps_then;
+static void ll_dying_fork_at_a_gap(u64 at) {
+    if (at || g_ll_did) return;
+    g_ll_did = true;
+    __atomic_store_n(&g_ll_p->group_exit_msg, "killed", __ATOMIC_RELEASE);
+    g_ll_child     = addrspace_clone(g_ll_p->as, true);
+    g_ll_gaps_then = g_ll_gaps;
+    ll_live_on(g_ll_p);
+}
+static void ll_dying_fork_child(void *arg) {
+    (void)arg;
+    struct Proc *self = current_thread()->proc;
+    s64 va = sys_burrow_attach_lazy_for_proc(self, 1600 * PAGE_SIZE);
+    g_ll[0] = va > 0 && ll_touch(self, (u64)va, 1600, PAGE_SIZE);
+    const u32 paid = self->as->page_count - self->as->pgtable_pages;
+    g_ll_beside = ll_dying_fork_at_a_gap;
+    g_ll[1] = g_ll[0] && ll_counted_detach(self, (u64)va, 1600 * PAGE_SIZE) == 0 && g_ll_did;
+    g_ll[2] = !g_ll_child;
+    g_ll[3] = self->as->page_count - self->as->pgtable_pages == paid - 1600u;
+    if (g_ll_child) addrspace_unref(g_ll_child);
+    exits("ok");
+}
+
+// Others may unmap for as long as they like, so the fork of a thread that is to die does
+// not wait until nothing is leaving. The unmap itself gives all of it back.
+void test_long_loops_dying_fork(void) {
+    for (u32 i = 0; i < 6; i++) g_ll[i] = false;
+    g_ll_child     = NULL;
+    g_ll_gaps_then = 0;
+    int pid = rfork(RFPROC, ll_dying_fork_child, NULL), st = -1;
+    int got = pid > 0 ? wait_pid_for(pid, 0, &st) : -1;
+    TEST_ASSERT(got == pid && st == 0 && g_ll[0] && g_ll[1], "fixture: a fork while 1600 pages leave");
+    TEST_ASSERT(g_ll[2], "a thread that is to die makes no copy");
+    TEST_EXPECT_EQ(g_ll_gaps_then, 2u, "it waited for one piece of 256, and 1088 more were leaving");
+    TEST_ASSERT(g_ll[3], "and the unmap gave every page back");
+}
+
 static struct Proc *g_ll_writes;
 static u64          g_ll_first;
 static bool         g_ll_wrote;

@@ -10,7 +10,7 @@ validated-by: [spec-cow, spec-capacity, spec-payer, gate-smp]
 locks: [lock-vma, lock-cow]
 design: ["docs/LINEAGE.md", "docs/ARCHITECTURE.md"]
 created: 2026-08-06
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 
 ## Shared retention design review
@@ -220,7 +220,8 @@ sibling's write may put a leaf back meanwhile, and phase 1 then takes it in the 
 it takes the last piece (`long_loops.fork_pieces`). Before the hold is final, the fork also
 finishes what other threads' unmaps have taken and not yet given back
 (`burrow_leaving_finish_in`; `long_loops.beside_what_leaves`), because the copy of a Burrow
-takes every page in it. A thread that is to die ends the fork there, with nothing cloned.
+takes every page in it. A thread that is to die ends the fork in either wait, with nothing
+cloned: others may go on unmapping for as long as they like (`long_loops.dying_fork`).
 
 Phase 3 is separate from phase 1 *despite both touching the parent*
 because the two are asymmetric in recoverability: the uninstall is undone

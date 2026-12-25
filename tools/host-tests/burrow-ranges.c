@@ -88,6 +88,11 @@ bool sched_loop_pause(size_t i) {
     return g_dying;
 }
 void sched_loop_offer(size_t i) { (void)i; }
+bool thread_die_pending(struct Thread *t) {
+    (void)t;
+    if (g_may_die && rnd(8) == 0) g_dying = true;
+    return g_dying;
+}
 
 // ---- Memory ---------------------------------------------------------------------------
 

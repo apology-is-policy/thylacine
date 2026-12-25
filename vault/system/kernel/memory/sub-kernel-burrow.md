@@ -1041,7 +1041,8 @@ call in the first step only, with nothing unmapped. The first form (2026-12-25, 
 after its first piece (audit round 28, F2).
 
 Two calls have to know of what is leaving. A fork copies whole Burrows, so it finishes it
-first (`burrow_leaving_finish_in`): a page on its way out would be the child's for life. The
+first (`burrow_leaving_finish_in`): a page on its way out would be the child's for life. A
+thread that is to die gives that wait up. The
 anonymous merge maps free slots of a live Burrow, so `burrow_lazy_extend` takes none that
 has more mappings than the list shows, and one with something leaving always has.
 

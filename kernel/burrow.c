@@ -1941,13 +1941,18 @@ void burrow_gone_end(struct AddrSpace *as, struct vma_gone *gone) {
     spin_unlock(&as->lock);
 }
 
-void burrow_leaving_finish_in(struct AddrSpace *as) {
+bool burrow_leaving_finish_in(struct AddrSpace *as) {
     struct vma_gone *g = as->leaving;
     while (g) {
         if (!g->leaving) { g = g->next; continue; }
         (void)leaving_piece(as, g);
+        if (thread_die_pending(current_thread())) {
+            spin_unlock(&as->lock);
+            return true;
+        }
         g = as->leaving;                 // the lock was free: its call may have returned
     }
+    return false;
 }
 
 int burrow_detach_range(struct Proc *p, u64 vaddr, u64 length) {

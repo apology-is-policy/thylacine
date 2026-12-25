@@ -1079,7 +1079,9 @@ void burrow_gone_end(struct AddrSpace *as, struct vma_gone *gone);
 // Gives back what other calls' unmaps have taken and still hold, for a fork: the copy of
 // a Burrow takes every page in it, and one that is leaving would be the child's for life.
 // Caller holds as->lock; it is let go between pieces, and held when nothing is leaving.
-void burrow_leaving_finish_in(struct AddrSpace *as);
+// Others may go on unmapping for as long as they like, so a thread that is to die does not
+// wait for that: true, and then the lock is free.
+bool burrow_leaving_finish_in(struct AddrSpace *as);
 
 // Takes the leaves of the memory a fork copies out ahead of its hold, all but the last
 // piece; a touch puts one back, and the fork's own hold takes what it finds. Called with

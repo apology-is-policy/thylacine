@@ -4445,6 +4445,7 @@ struct test_case g_tests[] = {
     { "long_loops.many_mappings",                             test_long_loops_many_mappings,                    false, NULL },
     { "long_loops.refused_by_a_sibling",                      test_long_loops_refused_by_a_sibling,             false, NULL },
     { "long_loops.beside_what_leaves",                        test_long_loops_beside_what_leaves,               false, NULL },
+    { "long_loops.dying_fork",                                test_long_loops_dying_fork,                       false, NULL },
     { "long_loops.small_burrows",                             test_long_loops_small_burrows,                    false, NULL },
     { "long_loops.map_file_over",                             test_long_loops_map_file_over,                    false, NULL },
     { "mycelium.a_file_crosses",                              test_mycelium_a_file_crosses,                      false, NULL },
