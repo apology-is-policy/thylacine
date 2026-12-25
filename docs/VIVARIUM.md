@@ -1514,9 +1514,9 @@ most.** Reporting a size for `/env` entries has a consequence beyond `fstat`:
 `exec_resolve_from_namespace` gates only on `dev->read` and a non-zero `st.size`,
 so a real size makes `exec("/env/FOO")` reach the REVENANT Image cache — which is
 keyed on `(dc, devno, qid_path, …)`. Every *other* Dev's qid namespace is global,
-so a static `devno == 0` still leaves that pair unique; **devenv's is per-Proc**
+so the Dev's one `devno` leaves that pair unique; **devenv's is per-Proc**
 (`next_id` restarts at 1 in every `Env`), so two Procs' unrelated variables both
-reported `(0, 1)`. The cache would then serve one Proc the text of another's
+reported the same pair. The cache would then serve one Proc the text of another's
 variable — an I-1 leak out of the one device whose entire premise is that a Proc
 sees only its own environment. `struct Env` now carries a `devno` minted at
 `env_alloc`, stamped onto the walked Spoor by `devenv_walk` (it has to land there:

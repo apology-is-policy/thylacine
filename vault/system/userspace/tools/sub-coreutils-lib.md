@@ -237,7 +237,8 @@ connection may stay. The scenario's fourth leg is a client that never ends.
 in each diagnostic). A file copy opens the source, creates the destination truncated with the source's mode under
 the umask, streams, and closes the destination checked (`File::close`): a write the server had not taken fails
 the copy there. Identity is (dev, qid path) -- for `cp` from a stat that follows links, for `mv` (`no_deref`) from
-one that does not: a destination that is its source is refused before the truncating open could empty it, a
+one that does not: a destination that is its source is refused before the truncating open could empty it, and under
+`cp -n` one that is there is left and one that cannot be looked at is an error (it may be there); a
 directory met again below itself (a symlink cycle) or the destination tree met inside the source is not descended.
 For `mv` and `cp -P` the source is walked by descriptor, as `rmtree` walks: the top is examined through a navigation handle
 that does not follow its last name (`File::open_link`), each entry below through one opened from its listed

@@ -2,6 +2,7 @@
 //! content.
 
 use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 /// The kernel's answer for a name that is not there.
@@ -36,8 +37,12 @@ pub struct Kept {
 }
 
 impl Kept {
-    fn name(&self) -> &'static str {
-        core::str::from_utf8(self.real).unwrap_or("?")
+    /// For a line on the console: the file, and the user whose it is.
+    fn of(&self, user: &[u8]) -> String {
+        match user {
+            [] => format!("{}", self.real.escape_ascii()),
+            _ => format!("{} of {}", self.real.escape_ascii(), user.escape_ascii()),
+        }
     }
 }
 
@@ -92,14 +97,15 @@ pub enum Unsaved {
     Lost,
 }
 
-/// Give the file `f` the content `new`. A crash leaves the one content or the other, whole.
+/// Give the file `f` the content `new`. A crash leaves the one content or the other, whole. Ok
+/// says whether the old content is gone for good: `clear`.
 ///
 /// An error means that the change was not made. But a server keeps what it could not save, and
 /// saves it with the next thing that it can save for anybody. So the old content is on the disk
 /// under a name of its own before the change is made, and has only to be renamed back: that needs
 /// no commit, and less room than to write it again. A server without that much refuses the rename
 /// too, and has done nothing then.
-pub fn replace(d: &mut impl Dir, f: Kept, new: &[u8], unread: Unread) -> Result<(), Unsaved> {
+pub fn replace(d: &mut impl Dir, f: Kept, new: &[u8], unread: Unread) -> Result<bool, Unsaved> {
     let old = match (d.read(f.real), unread) {
         (Read::Content(old), _) => Some(Some(old)),
         (Read::Absent, _) => Some(None),
@@ -118,11 +124,7 @@ pub fn replace(d: &mut impl Dir, f: Kept, new: &[u8], unread: Unread) -> Result<
         return Err(Unsaved::Untouched);
     }
     if d.sync() {
-        if d.unlink(f.old) {
-            // An old wrap opens with an old passphrase: it does not wait for the next commit.
-            let _ = d.sync();
-        }
-        return Ok(());
+        return Ok(clear(d, f));
     }
     let Some(old) = old else {
         return Err(Unsaved::Lost);
@@ -137,6 +139,12 @@ pub fn replace(d: &mut impl Dir, f: Kept, new: &[u8], unread: Unread) -> Result<
     } else {
         Unsaved::Owed(debt)
     })
+}
+
+/// Have nothing under `f.old`, on the disk too. An old wrap opens with an old passphrase, so this
+/// does not wait for the next commit.
+fn clear(d: &mut impl Dir, f: Kept) -> bool {
+    d.unlink(f.old) && d.sync()
 }
 
 /// Put the old content of `f` back. True: it is on the disk, and nothing is owed any more.
@@ -154,16 +162,66 @@ pub fn settle(d: &mut impl Dir, f: Kept, debt: &mut Debt) -> bool {
 /// Remove what a power cut can leave beside `f`, once that file is read: a content that never was
 /// the file's, or the one before. An old wrap would open with an old passphrase, so this too does
 /// not wait for the next commit.
-pub fn forget(d: &mut impl Dir, f: Kept) {
-    let mut gone = false;
+/// True: nothing of it is left.
+pub fn forget(d: &mut impl Dir, f: Kept) -> bool {
+    let mut there = false;
+    let mut gone = true;
     for name in [f.tmp, f.old] {
         if !matches!(d.read(name), Read::Absent) {
-            gone |= d.unlink(name);
+            there = true;
+            gone &= d.unlink(name);
         }
     }
-    if gone {
-        let _ = d.sync();
+    !there || d.sync() && gone
+}
+
+/// Give the mark `from` the name `to` for good. False: it has its own name, whoever saves next. A
+/// change that the disk refused is still the server's, so the mark gets its name back then; an
+/// empty one will do, for a file that says all by being there.
+pub fn turn(d: &mut impl Dir, from: &[u8], to: &[u8]) -> bool {
+    if d.rename(from, to) && d.sync() {
+        return true;
     }
+    let there = d.rename(to, from) || !matches!(d.read(from), Read::Absent);
+    let _ = there || d.write(from, b"");
+    let _ = d.sync();
+    false
+}
+
+/// The most generations of files that are kept under one name.
+const ASIDE_MAX: u32 = 99;
+
+/// Free `names` for new files: what lies there gets a number behind its name, the first one that is
+/// free for all of `names`, so that what belongs together has one number. 0: nothing was there. Err: it
+/// was not done, and nothing may be made there. All have their own names then, on the disk too, or
+/// one of them may still have the number that is given.
+pub fn set_aside(d: &mut impl Dir, names: &[&[u8]]) -> Result<u32, u32> {
+    let mut absent = |name: &[u8]| matches!(d.read(name), Read::Absent);
+    let there: Vec<&[u8]> = names.iter().copied().filter(|n| !absent(n)).collect();
+    if there.is_empty() {
+        return Ok(0);
+    }
+    let free = |n: &u32| names.iter().all(|name| absent(&numbered(name, *n)));
+    let Some(n) = (1..=ASIDE_MAX).find(free) else {
+        return Err(0);
+    };
+    for (i, name) in there.iter().enumerate() {
+        if d.rename(name, &numbered(name, n)) {
+            continue;
+        }
+        // All or none, and the last one may have moved for all that it says.
+        let mut back = true;
+        for moved in &there[..=i] {
+            let _ = d.rename(&numbered(moved, n), moved);
+            back &= !matches!(d.read(moved), Read::Absent);
+        }
+        return Err(if d.sync() && back { 0 } else { n });
+    }
+    Ok(n)
+}
+
+fn numbered(name: &[u8], n: u32) -> Vec<u8> {
+    [name, format!(".{n}").as_bytes()].concat()
 }
 
 /// What the list of debts needs of the program.
@@ -184,9 +242,11 @@ const WAIT_MS: (u64, u64) = (1_000, 60_000);
 
 /// The files that the disk refused to take back so far. Each is tried again after a while, and
 /// until then `replace` does nothing else with it. A machine that loses its power before that
-/// starts with the one content or the other.
+/// starts with the one content or the other. `left` are the files whose old content could not be
+/// removed, after a change that was saved or at a start: that is tried again too, and holds nothing up.
 pub struct Owed {
     all: Vec<(Vec<u8>, Kept, Debt)>,
+    left: Vec<(Vec<u8>, Kept)>,
     tried_ms: u64,
     wait_ms: u64,
 }
@@ -195,9 +255,15 @@ impl Owed {
     pub const fn new() -> Owed {
         Owed {
             all: Vec::new(),
+            left: Vec::new(),
             tried_ms: 0,
             wait_ms: WAIT_MS.0,
         }
+    }
+
+    /// Forget all of it: the files that it is about are void.
+    pub fn void(&mut self) {
+        *self = Owed::new();
     }
 
     /// Whether nothing is owed for a file. It is not tried out of turn for that: whoever asks may
@@ -228,8 +294,18 @@ impl Owed {
             return false;
         }
         let start = h.now_ms();
-        let then = match h.within(user, |d| replace(d, f, new, unread)) {
-            Some(Ok(())) => return true,
+        let got = h.within(user, |d| replace(d, f, new, unread));
+        if !matches!(got, None | Some(Err(Unsaved::Untouched | Unsaved::Lost))) {
+            // `f.old` is this change's now, and may be the one whole copy.
+            self.left.retain(|l| (&l.0[..], l.1) != (user, f));
+        }
+        let then = match got {
+            Some(Ok(gone)) => {
+                if !gone {
+                    self.stays(h, start, user, f);
+                }
+                return true;
+            }
             None | Some(Err(Unsaved::Untouched)) => return false,
             Some(Err(Unsaved::Back)) => "the old one is back",
             Some(Err(Unsaved::Lost)) => "the old one could not be read",
@@ -239,14 +315,36 @@ impl Owed {
                 "the old one is not back yet"
             }
         };
-        h.say(&format!("the disk did not save {}; {}", f.name(), then));
+        h.say(&format!("the disk did not save {}; {}", f.of(user), then));
         false
+    }
+
+    /// Remove what a power cut left beside a file of `user`, or of nobody, that was read (`forget`).
+    /// What the disk does not let go of is tried again with the rest.
+    pub fn leftover(&mut self, h: &mut impl Host, user: &[u8], f: Kept) {
+        let start = h.now_ms();
+        if h.within(user, |d| forget(d, f)) != Some(true) {
+            self.stays(h, start, user, f);
+        }
+    }
+
+    fn stays(&mut self, h: &mut impl Host, start: u64, user: &[u8], f: Kept) {
+        // The clock is that of what is owed already: this does not put a debt off.
+        if self.all.is_empty() && self.left.is_empty() {
+            self.tried(h, start);
+        }
+        self.left.push((user.to_vec(), f));
+        h.say(&format!(
+            "the old {} is not gone from the disk yet",
+            f.of(user)
+        ));
     }
 
     /// How long the server loop may wait before the next try. None: nothing is owed.
     pub fn wait_ms(&self, now: u64) -> Option<u64> {
         let since = now.saturating_sub(self.tried_ms);
-        (!self.all.is_empty()).then(|| self.wait_ms.saturating_sub(since))
+        let any = !(self.all.is_empty() && self.left.is_empty());
+        any.then(|| self.wait_ms.saturating_sub(since))
     }
 
     /// Try all of them, if it is time.
@@ -258,9 +356,17 @@ impl Owed {
         self.all.retain_mut(|(user, f, debt)| {
             let back = h.within(user, |d| settle(d, *f, debt)) == Some(true);
             if back {
-                h.say(&format!("the old {} is back", f.name()));
+                h.say(&format!("the old {} is back", f.of(user)));
             }
             !back
+        });
+        self.left.retain(|(user, f)| {
+            // It may have gone from the server and not from the disk.
+            let gone = h.within(user, |d| forget(d, *f) && d.sync()) == Some(true);
+            if gone {
+                h.say(&format!("the old {} is gone", f.of(user)));
+            }
+            !gone
         });
         self.tried(h, start);
     }
@@ -276,7 +382,7 @@ impl Default for Owed {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
-    use std::string::{String, ToString};
+    use std::string::ToString;
     use std::vec;
 
     /// What becomes of one step at the server.
@@ -432,7 +538,7 @@ mod tests {
 
     #[test]
     fn a_change_is_saved_or_taken_back() {
-        let mut seen = [0usize; 5];
+        let (mut seen, mut left) = ([0usize; 5], 0);
         for old in [None, Some(&b"the old content"[..])] {
             every_server(|acts| {
                 let mut s = Server::new(old, acts);
@@ -445,12 +551,14 @@ mod tests {
                 }
                 assert!(!s.late, "a way back that needs room: {acts:?}");
                 match got {
-                    Ok(()) => {
+                    Ok(said) => {
                         seen[0] += 1;
                         assert_eq!(real(&s.disk), Some(&b"new"[..]), "{acts:?}");
                         assert_eq!(real(&s.live), real(&s.disk), "{acts:?}");
-                        let gone = [F.tmp, F.old].iter().all(|n| !s.live.contains_key(*n));
-                        assert!(gone || !acts.is_empty());
+                        let gone = |m: &Files| ![F.tmp, F.old].iter().any(|n| m.contains_key(*n));
+                        assert!(!said || gone(&s.live) && gone(&s.disk), "{acts:?}");
+                        assert!(said || !acts.is_empty());
+                        left += usize::from(!said);
                     }
                     Err(Unsaved::Owed(mut debt)) => {
                         if debt.back {
@@ -485,7 +593,7 @@ mod tests {
             });
         }
         assert!(
-            seen.iter().all(|&n| n > 100),
+            seen.iter().all(|&n| n > 100) && left > 100,
             "a way out that no server led to: {seen:?}"
         );
     }
@@ -498,7 +606,7 @@ mod tests {
             Err(Unsaved::Untouched)
         );
         assert_eq!((s.n, real(&s.live)), (0, Some(&b"?"[..])));
-        assert_eq!(replace(&mut s, F, b"new", Unread::Goes), Ok(()));
+        assert_eq!(replace(&mut s, F, b"new", Unread::Goes), Ok(true));
         assert_eq!(real(&s.disk), Some(&b"new"[..]));
         let mut s = Server::new(Some(b"?"), &[(3, Fails)]);
         assert_eq!(replace(&mut s, F, b"new", Unread::Goes), Err(Unsaved::Lost));
@@ -518,14 +626,108 @@ mod tests {
             s.live.insert(name.to_vec(), left.to_vec());
         }
         s.disk = s.live.clone();
-        forget(&mut s, F);
+        assert!(forget(&mut s, F));
         for files in [&s.live, &s.disk] {
             assert_eq!((files.len(), real(files)), (1, Some(&b"new"[..])));
         }
         // With nothing there it costs no commit.
         let n = s.n;
-        forget(&mut s, F);
+        assert!(forget(&mut s, F));
         assert_eq!(s.n, n);
+        // It says whether all is gone, from the disk too.
+        every_server(|acts| {
+            let mut s = Server::new(Some(b"new"), acts);
+            for name in [F.tmp, F.old] {
+                s.live.insert(name.to_vec(), b"left".to_vec());
+            }
+            s.disk = s.live.clone();
+            if forget(&mut s, F) {
+                assert_eq!((s.live.len(), s.disk.len()), (1, 1), "{acts:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn nothing_that_was_there_is_lost_to_what_is_made_anew() {
+        let (a, b) = (&b"keys"[..], &b"phrase"[..]);
+        let has = |files: &Files, c: &[u8]| files.values().filter(|v| v[..] == *c).count();
+        for there in [&[a][..], &[b], &[a, b]] {
+            let mut whole = 0;
+            every_server(|acts| {
+                let mut s = Server::new(None, acts);
+                for name in there {
+                    s.live.insert(name.to_vec(), [b"old ", *name].concat());
+                }
+                s.disk = s.live.clone();
+                let got = set_aside(&mut s, &[a, b]);
+                let own = |files: &Files| there.iter().all(|name| files.contains_key(*name));
+                if got.is_ok() {
+                    whole += 1;
+                    assert!(got == Ok(1) && !s.live.contains_key(a) && !s.live.contains_key(b));
+                } else if got == Err(0) {
+                    assert!(own(&s.live) && own(&s.disk), "{acts:?}");
+                } else {
+                    // It took two refusals.
+                    assert!(
+                        got == Err(1) && acts.iter().filter(|a| a.1 != DoneAndSaved).count() > 1
+                    );
+                }
+                for (files, name) in [&s.live, &s.disk]
+                    .iter()
+                    .flat_map(|f| there.iter().map(move |n| (f, n)))
+                {
+                    assert_eq!(has(files, &[b"old ", *name].concat()), 1, "{acts:?}");
+                }
+            });
+            assert!(whole > 100);
+        }
+        // What was set aside together has one number, and no number is given twice.
+        let mut s = Server::new(None, &[]);
+        assert_eq!((set_aside(&mut s, &[a, b]), s.n), (Ok(0), 0));
+        for (round, names) in [&[a][..], &[a, b], &[b], &[a, b]].iter().enumerate() {
+            for name in *names {
+                s.live.insert(name.to_vec(), vec![round as u8]);
+            }
+            assert_eq!(set_aside(&mut s, &[a, b]), Ok(round as u32 + 1));
+        }
+        let of = |n: &str| s.live.get(n.as_bytes()).map(|c| c[0]);
+        assert_eq!(
+            ["keys.1", "keys.2", "keys.3", "keys.4"].map(of),
+            [Some(0), Some(1), None, Some(3)]
+        );
+        assert_eq!(
+            ["phrase.1", "phrase.2", "phrase.3", "phrase.4"].map(of),
+            [None, Some(1), Some(2), Some(3)]
+        );
+        // One that cannot be read is there, and with every number taken nothing is moved.
+        s.live.insert(a.to_vec(), b"?".to_vec());
+        for n in 5..=ASIDE_MAX {
+            s.live.insert(numbered(b, n), Vec::new());
+        }
+        let n = s.n;
+        assert_eq!((set_aside(&mut s, &[a, b]), s.n), (Err(0), n));
+        s.live.remove(&numbered(b, 7));
+        assert_eq!(set_aside(&mut s, &[a, b]), Ok(7));
+    }
+
+    #[test]
+    fn a_mark_has_one_name_or_the_other_for_whoever_saves_next() {
+        let at = |files: &BTreeMap<Vec<u8>, Vec<u8>>, name: &[u8]| files.contains_key(name);
+        every_server(|acts| {
+            let mut s = Server::new(Some(b"mark"), acts);
+            if turn(&mut s, F.real, b"founded") {
+                for files in [&s.live, &s.disk] {
+                    assert!(!at(files, F.real) && at(files, b"founded"), "{acts:?}");
+                }
+            } else if acts.iter().filter(|a| a.1 != DoneAndSaved).count() < 3 {
+                // The change, and both ways back.
+                assert!(at(&s.live, F.real), "{acts:?}");
+            }
+        });
+        // With nothing to turn it does not say that it is done.
+        let mut s = Server::new(None, &[]);
+        assert!(!turn(&mut s, F.real, b"founded"));
+        assert!(!at(&s.disk, b"founded"));
     }
 
     /// Two directories on one server that refuses every commit while it is `shut`.
@@ -588,8 +790,8 @@ mod tests {
             assert!(!owed.replace(&mut m, user, F, b"new", Unread::Stays));
             m.dirs.get_mut(user).unwrap().shut = true;
         }
-        let words = "the disk did not save f; the old one is not back yet";
-        assert_eq!(m.said, [words, words]);
+        let words = |file| format!("the disk did not save {file}; the old one is not back yet");
+        assert_eq!(m.said, [words("f"), words("f of cora")]);
         (m, owed)
     }
 
@@ -614,7 +816,7 @@ mod tests {
         m.clock += 1_000;
         assert!(owed.replace(&mut m, b"cora", F, b"newer", Unread::Stays));
         assert_eq!(real(&m.dirs[&b"cora"[..]].s.disk), Some(&b"newer"[..]));
-        assert_eq!(m.said[2..], ["the old f is back"]);
+        assert_eq!(m.said[2..], ["the old f of cora is back"]);
         // The other one is owed as before, and a directory out of reach settles nothing.
         m.clock += 1_000;
         assert!(!owed.settled(&mut m, b"", F) && owed.settled(&mut m, b"cora", F));
@@ -626,6 +828,100 @@ mod tests {
         assert!(owed.settled(&mut m, b"", F));
         assert_eq!(real(&m.dirs[&b""[..]].s.disk), Some(&b"old"[..]));
         assert_eq!(owed.wait_ms(m.clock), None);
+    }
+
+    /// The sixth step takes the old content away, and the seventh has that on the disk.
+    #[test]
+    fn an_old_copy_that_stays_is_tried_again_and_holds_nothing_up() {
+        for at in [6, 7] {
+            let (mut m, mut owed) = (Machine::default(), Owed::new());
+            let mut d = Pool::default();
+            d.s = Server::new(Some(b"old"), &[(at, Fails)]);
+            m.dirs.insert(b"cora".to_vec(), d);
+            assert!(owed.replace(&mut m, b"cora", F, b"new", Unread::Stays));
+            let disk = |m: &Machine| m.dirs[&b"cora"[..]].s.disk.clone();
+            assert_eq!((real(&disk(&m)), disk(&m).len()), (Some(&b"new"[..]), 2));
+            assert_eq!(m.said, ["the old f of cora is not gone from the disk yet"]);
+            assert_eq!(owed.wait_ms(m.clock), Some(1_000));
+            // The next change does not wait for it, and one that is owed keeps its only copy.
+            assert!(owed.settled(&mut m, b"cora", F));
+            let d = m.dirs.get_mut(&b"cora"[..]).unwrap();
+            d.s.acts = vec![
+                (d.s.n + 5, Fails),
+                (d.s.n + 6, Fails),
+                (d.s.n + 7, Fails),
+                (d.s.n + 8, Fails),
+                (d.s.n + 9, Fails),
+            ];
+            assert!(!owed.replace(&mut m, b"cora", F, b"newer", Unread::Stays));
+            assert!(owed.left.is_empty() && owed.all.len() == 1);
+            m.dirs.get_mut(&b"cora"[..]).unwrap().s.acts.clear();
+            m.clock += 1_000;
+            owed.retry(&mut m);
+            assert_eq!(real(&disk(&m)), Some(&b"new"[..]));
+            // One that stays goes at the next try.
+            let d = m.dirs.get_mut(&b"cora"[..]).unwrap();
+            d.s.acts = vec![(d.s.n + at, Fails)];
+            assert!(owed.replace(&mut m, b"cora", F, b"last", Unread::Stays));
+            m.clock += 999;
+            owed.retry(&mut m);
+            assert_eq!(disk(&m).len(), 2);
+            m.clock += 1;
+            owed.retry(&mut m);
+            assert_eq!((real(&disk(&m)), disk(&m).len()), (Some(&b"last"[..]), 1));
+            assert_eq!(
+                m.said.last().map(|s| &s[..]),
+                Some("the old f of cora is gone")
+            );
+            assert_eq!(owed.wait_ms(m.clock), None);
+        }
+    }
+
+    #[test]
+    fn what_a_start_cannot_remove_is_said_and_tried_again() {
+        // The unlink is refused, or the sync behind it.
+        let left = |at| {
+            let mut d = Pool::default();
+            d.s = Server::new(Some(b"new"), &[(at, Fails)]);
+            d.s.live.insert(F.old.to_vec(), b"old".to_vec());
+            d.s.disk = d.s.live.clone();
+            d
+        };
+        for at in [0, 1] {
+            let (mut m, mut owed) = (Machine::default(), Owed::new());
+            m.dirs.insert(b"cora".to_vec(), left(at));
+            owed.leftover(&mut m, b"cora", F);
+            assert_eq!(m.said, ["the old f of cora is not gone from the disk yet"]);
+            assert_eq!(owed.wait_ms(m.clock), Some(1_000));
+            m.clock += 1_000;
+            owed.retry(&mut m);
+            assert_eq!(m.said[1..], ["the old f of cora is gone"]);
+            let s = &m.dirs[&b"cora"[..]].s;
+            for files in [&s.live, &s.disk] {
+                assert_eq!((files.len(), real(files)), (1, Some(&b"new"[..])));
+            }
+            assert_eq!(owed.wait_ms(m.clock), None);
+            // Where nothing is left nothing is said.
+            owed.leftover(&mut m, b"cora", F);
+            assert_eq!((m.said.len(), owed.wait_ms(m.clock)), (2, None));
+        }
+        // One that comes while something else is owed does not put that off.
+        let (mut m, mut owed) = in_debt();
+        m.dirs.insert(b"dora".to_vec(), left(0));
+        m.clock += 999;
+        owed.leftover(&mut m, b"dora", F);
+        assert_eq!((m.said.len(), owed.wait_ms(m.clock)), (3, Some(1)));
+    }
+
+    #[test]
+    fn what_is_void_is_not_owed() {
+        let (mut m, mut owed) = in_debt();
+        m.dirs.values_mut().for_each(|d| d.shut = false);
+        assert!(!owed.replace(&mut m, b"", F, b"newer", Unread::Stays));
+        owed.void();
+        assert_eq!(owed.wait_ms(m.clock), None);
+        assert!(owed.replace(&mut m, b"", F, b"newer", Unread::Stays));
+        assert_eq!(real(&m.dirs[&b""[..]].s.disk), Some(&b"newer"[..]));
     }
 
     #[test]

@@ -4011,7 +4011,7 @@ static int do_login_e2e(void) {
 // A-5c-c-2: do_recover_e2e -- prove the /sbin/login `!recover` UX drives a LIVE
 // RECOVER(user). Seeded NON-interactively (the harness cannot type at the
 // console), mirroring do_login_e2e: a creds pipe feeds login's fd 0 the recovery
-// dialogue "!recover\n<user>\n<phrase>\n<new-pass>\n". Uses michael with
+// dialogue "!recover\n<user>\n<phrase>\n<new-pass>\n<new-pass>\n". Uses michael with
 // new_pass = pass_michael (RESTORE), so the subsequent do_login_e2e still
 // authenticates with pass_michael against the re-wrapped hybrid.corvus -- which
 // independently proves the live re-wrap is a valid argon2 round-trip. RECOVER
@@ -4031,7 +4031,7 @@ static int do_recover_e2e(void) {
         t_putstr("joey: recover-e2e creds t_pipe FAILED\n");
         return -1;
     }
-    // Seed "!recover\nmichael\n<phrase>\n<pass_michael>\n". The phrase is up to
+    // Seed "!recover\nmichael\n<phrase>\n<pass_michael>\n<pass_michael>\n". The phrase is up to
     // RECOVERY_PHRASE_MAX (215) bytes -> a 512 B buffer is ample.
     {
         unsigned char creds[512];
@@ -4040,8 +4040,10 @@ static int do_recover_e2e(void) {
         for (size_t i = 0; i < sizeof(sentinel) - 1; i++) creds[o++] = (unsigned char)sentinel[i];
         for (size_t i = 0; i < g_michael_phrase_len; i++) creds[o++] = g_michael_phrase[i];
         creds[o++] = (unsigned char)'\n';
-        for (size_t i = 0; i < sizeof(pass_michael) - 1; i++) creds[o++] = (unsigned char)pass_michael[i];
-        creds[o++] = (unsigned char)'\n';
+        for (int twice = 0; twice < 2; twice++) {
+            for (size_t i = 0; i < sizeof(pass_michael) - 1; i++) creds[o++] = (unsigned char)pass_michael[i];
+            creds[o++] = (unsigned char)'\n';
+        }
         int wr = write_all(cr_wr, creds, o);
         // creds held michael's recovery phrase; scrub before the buffer drops.
         (void)t_explicit_bzero(creds, sizeof(creds));
@@ -4169,7 +4171,45 @@ static void reap_adopted_orphans(void) {
 // R4-F2) so a degraded state cannot busy-spin init into CPU/Proc-table churn.
 // The "needs a sleep primitive" premise of the old deferral was wrong --
 // t_torpor_wait is already a pacer in this file (the stratumd retry).
+// A system without an owner is given one first: /bin/founding runs in login's place for
+// as long as corvus's mark is there (docs/FIRST-START.md section 4).
 #define GETTY_RESPAWN_BACKOFF_US 250000L /* 250 ms -> respawns bounded to ~4/sec */
+#define GETTY_UNREADABLE_US     2000000L /* between two looks at a disk that does not answer */
+#define GETTY_LOOKS             5        /* in a row without an answer: it is the disk */
+
+// Whether this system has no owner yet: corvus's mark says so (docs/FIRST-START.md). Only a name
+// that is not there is absent: UNREADABLE is for any other answer of the disk.
+enum owner { OWNER_THERE, OWNER_MISSING, OWNER_UNREADABLE };
+static enum owner owner_of_the_system(long *err) {
+    static const char mark[] = "/var/lib/corvus/unfounded";
+    long fd = t_open(T_WALK_OPEN_FROM_ROOT, mark, sizeof(mark) - 1, T_OREAD);
+    *err = fd;
+    if (fd < 0) return fd == -2 /* -T_E_NOENT */ ? OWNER_THERE : OWNER_UNREADABLE;
+    (void)t_close(fd);
+    return OWNER_MISSING;
+}
+
+// What joey says at the `looks`th look in a row that had no answer. A file server that failed to
+// save answers EIO to everybody from then on. Another error can be joey's own, for want of memory
+// or a descriptor, and pass: nobody is told to cut the power for that. Returns whether the person
+// has been told to switch the machine off.
+static int say_unreadable(long err, int looks, int told) {
+    if (looks == 1) {
+        char line[96] = "\njoey: cannot tell whether this system has an owner; it is tried again. Error ";
+        unsigned long n = (unsigned long)-err;
+        unsigned int at = 0, digits = 1;
+        while (line[at]) at++;
+        for (unsigned long r = n; r >= 10; r /= 10) digits++;
+        if (at + digits + 2 > sizeof(line)) return told;
+        for (unsigned int i = digits; i-- > 0; n /= 10) line[at + i] = (char)('0' + n % 10);
+        line[at + digits] = '\n';
+        t_putstr(line);
+    }
+    if (told || (err != -5 /* -T_E_IO */ && looks < GETTY_LOOKS)) return told;
+    t_putstr("joey: the disk does not answer, so nobody can log in. Switch the machine off and start it again.\n");
+    return 1;
+}
+
 // session_getty_loop -- the getty. `cfd` is the /dev/cons handle (fd 0/1/2);
 // `consctl_fd` is the /dev/consctl mode-control handle joey opened while still
 // console-attached (>= 0), or -1 if it could not be opened. When present, it is
@@ -4182,13 +4222,26 @@ static void reap_adopted_orphans(void) {
 static void session_getty_loop(long cfd, long consctl_fd) {
     static const char login_argv_bare[]    = "login\0";
     static const char login_argv_consctl[] = "login\0" "--consctl-fd\0" "3\0";
+    static const char founding_argv_bare[]    = "founding\0";
+    static const char founding_argv_consctl[] = "founding\0" "--consctl-fd\0" "3\0";
     const char login_name[] = "/bin/login";  // #58: resolved via the post-pivot /bin bind
+    const char founding_name[] = "/bin/founding";
     int with_cc = (consctl_fd >= 0);
     unsigned int fds[4] = { (unsigned int)cfd, (unsigned int)cfd, (unsigned int)cfd,
                             (unsigned int)consctl_fd };
     unsigned int getty_pacer = 0; /* never-woken pacer word for the backoff */
+    int looks = 0, told = 0;
     for (;;) {
         reap_adopted_orphans();
+        long err = 0;
+        enum owner owner = owner_of_the_system(&err);
+        if (owner == OWNER_UNREADABLE) {
+            told = say_unreadable(err, ++looks, told);
+            (void)t_torpor_wait(&getty_pacer, 0, GETTY_UNREADABLE_US);
+            continue;
+        }
+        looks = told = 0;
+        int founding = owner == OWNER_MISSING;
         struct t_sys_spawn_args req = {
             .name_va       = (unsigned long)login_name,
             .argv_data_va  = (unsigned long)(with_cc ? login_argv_consctl : login_argv_bare),
@@ -4202,8 +4255,20 @@ static void session_getty_loop(long cfd, long consctl_fd) {
             .ext_flags     = 0,
             .cap_mask      = LOGIN_CAPS,
         };
+        if (founding) {
+            req.name_va       = (unsigned long)founding_name;
+            req.name_len      = sizeof(founding_name) - 1;
+            req.argv_data_va  = (unsigned long)(with_cc ? founding_argv_consctl : founding_argv_bare);
+            req.argv_data_len = with_cc ? (unsigned int)(sizeof(founding_argv_consctl) - 1)
+                                        : (unsigned int)(sizeof(founding_argv_bare) - 1);
+            req.perm_flags    = 0;
+            req.cap_mask      = T_CAP_SET_IDENTITY;   // what corvus asks of the caller of FOUND
+        }
         long lpid = t_spawn_full_argv(&req);
-        if (lpid <= 0) break;
+        if (lpid <= 0) {
+            if (founding) t_putstr("joey: the system has no owner and /bin/founding does not start\n");
+            break;
+        }
         int st = 0;
         // Wait the session BY PID; on logout, loop -> sweep orphans -> fresh
         // login on the SAME cfd.

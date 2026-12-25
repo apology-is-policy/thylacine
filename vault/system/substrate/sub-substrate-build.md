@@ -234,6 +234,16 @@ last good build's record. Until 2026-10-29 the record was written before any
 stage ran, so either could leave it naming a config no image had been built
 from.
 
+`FIRST_START=y` makes an image without an owner (`docs/FIRST-START.md`): the pool gets the mark
+`/var/lib/corvus/unfounded` where it otherwise gets `corvus-mint`'s two identity files, and no
+recovery phrase is made or logged. `bc_resolve` refuses it beside anything that `BC_NOT_FOR_PEOPLE`
+names (accounts, tests, development levers, private interfaces, the console renderer that leaves the serial
+line on, the bundle that can carry the builder's token) and changes nothing for the caller. `bc_export` refuses
+it again, since a legacy variable that the caller had set wins over its symbol there. The pool's record says
+`owner=none` then, and `owner=baked` otherwise, and `not-for-people=` with the switches of that list that were on.
+Beside the kernel and the ramfs `bc_say_whom` writes `<file>.for`, `people` or `developer` with the file's digest: the
+three can be of three builds, and `pack-guest.py` asks each.
+
 `build/pool-contents` is the content record of the pool. The mint writes it
 fresh, and populate appends `payloads=` only after it has stat-verified each
 payload in the pool. Under `THYLACINE_MKFS_PRESERVE=1` neither runs, so the

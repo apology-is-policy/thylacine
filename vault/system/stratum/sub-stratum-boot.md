@@ -5,6 +5,8 @@ parent: moc-stratum
 title: "Bringup — spawn, wait for an event, attach, pivot"
 code:
   - usr/joey/joey.c
+  - tools/test-joey-owner.py
+  - tools/host-tests/joey-owner.c
 audit: hard
 guarded-by: [inv-i28, inv-i45]
 validated-by: [prose, gate-smp, gate-interactive]
@@ -582,6 +584,16 @@ zombie instead of joey's and extincted on "wrong pid" — destroying the
 diagnostic in precisely the branch whose diagnostic mattered most. The
 kernel now waits by pid (#94), so joey's own status is what the extinction
 reports.
+
+**An owner before a login.** Before each login the getty loop looks for corvus's mark
+`/var/lib/corvus/unfounded` (`owner_of_the_system`). While it is there `/bin/founding` runs in
+login's place, on the same descriptors, with `CAP_SET_IDENTITY` and no permission bits, paced as
+logins are ([[sub-founding]], `docs/FIRST-START.md`). Only ENOENT says that there is an owner. On any
+other failure joey offers nothing and looks again every 2 s (`say_unreadable`). EIO is a file server that failed
+to commit and answers nobody any more: the person is told at once to switch the machine off. Another error
+can be joey's own, for want of memory or a descriptor, and pass, so it is said with its number and only the
+fifth in a row is taken for the disk: whoever is told to cut the power may have unsaved work. Both functions run
+over a mocked open in `tools/test-joey-owner.py`.
 
 **The adopted-orphan reaper.** A Proc whose parent exits is reparented to joey,
 and its zombie waits in joey's children until joey reaps it.

@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md section 9", "docs/STALK-DESIGN.md"]
 created: 2026-08-03
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -111,8 +111,8 @@ unchanged, so this rule is what makes a mixed union's listing uniform.
 both `spoor_alloc` and `spoor_clone`: a `KP_ZERO` SLUB allocation from
 the `spoor` cache, then `magic`, `dc` (cached from the Dev for
 dispatch without a back-pointer chase), `dev`, a relaxed `ref = 1`, and
-explicit zeroing of `flag`/`mode`/`offset`/`aux`. `devno` is set to 0 —
-the static single-instance default; multi-instance Devs overwrite it at
+explicit zeroing of `flag`/`mode`/`offset`/`aux`. `devno` is the Dev's
+own, minted when it was registered; multi-instance Devs overwrite it at
 attach. The relaxed init store is correct because the Spoor is not
 reachable from another CPU until the caller publishes the pointer.
 
@@ -152,11 +152,15 @@ shares `dc='9'` and every session root has `qid.path == 0`, so without
 the mount table. Three identity keys rest on a live instance's devno
 being unique -- the mount key and `MNOEXEC` coverage
 ([[sub-kernel-territory]]) and the Image cache key ([[sub-kernel-image]])
--- and every Env and every dev9p / devsrv attach mints one, so an
+-- and every Dev at its registration, every Env and every dev9p / devsrv
+attach mints one, so an
 unprivileged fork loop drives the counter. It is therefore 64 bits wide
 (2^64 mints at one per nanosecond is ~584 years) and never reused: a
 recycled number could match an Image cache entry that outlived its Spoor.
-`t_stat.devno` carries all 64 bits ([[abi-t-stat]]).
+`t_stat.devno` carries all 64 bits ([[abi-t-stat]]). A stat reports no
+`dc`, so the static Devs need numbers of their own too: their qid paths
+are small numbers of a table each, and with one devno for all of them
+`/dev/consctl` and `/ctl/cons` passed for one file.
 `spoor_devno_advance_for_test` moves the counter forward, never back.
 
 **Walkqid** is the Plan 9 walk result, preserved verbatim: the Spoor at
@@ -320,7 +324,8 @@ here and conclude the answer is "nowhere".
 `spoor_alloc` returns NULL on a NULL Dev or SLUB exhaustion; every
 caller must handle it, and the walk syscalls do (a clone failure
 clunks the source and returns -1). `walkqid_alloc` returns NULL on a
-negative count or OOM. `spoor_stat_native` returns -1 when the Spoor,
+negative count or OOM, and records `ENOMEM` for the walk that asked
+([[sub-kernel-dev]]): without it a Dev's NULL reads as "no such name". `spoor_stat_native` returns -1 when the Spoor,
 the output buffer, or the Dev's `stat_native` slot is absent — the
 NULL-slot arm that makes an fstat on a slotless Dev fail, which has
 been a live bug class twice ([[sub-kernel-dev]], Caveats) — and

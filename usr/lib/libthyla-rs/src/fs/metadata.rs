@@ -229,8 +229,8 @@ impl Metadata {
 
     /// Per-instance device number (Plan 9 Chan.dev / POSIX st_dev, #100):
     /// the mount/session identity. `(dev(), qid_path())` uniquely names a
-    /// file ACROSS datasets (two datasets can reuse a qid.path); `0` for a
-    /// static single-instance Dev like the boot ramfs.
+    /// file ACROSS datasets (two datasets can reuse a qid.path). A
+    /// single-instance Dev like the boot ramfs has a number of its own.
     #[inline]
     #[must_use]
     pub const fn dev(&self) -> u64 {

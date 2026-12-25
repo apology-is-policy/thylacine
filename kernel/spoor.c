@@ -6,6 +6,7 @@
 // freed pointers.
 
 #include <thylacine/dev.h>
+#include <thylacine/errno.h>
 #include <thylacine/extinction.h>
 #include <thylacine/path.h>     // #66: the per-Spoor namespace-name Path (I-33)
 #include <thylacine/spinlock.h>
@@ -51,10 +52,9 @@ static struct Spoor *spoor_alloc_internal(struct Dev *d) {
 
     c->magic = SPOOR_MAGIC;
     c->dc    = d->dc;
-    c->devno = 0;            // static single-instance Dev default; multi-instance
-                             // Devs (dev9p) overwrite with spoor_next_devno() at
-                             // attach. The clone path copies it (a walked child
-                             // inherits its session's devno).
+    c->devno = d->devno;     // the Dev's own; multi-instance Devs (dev9p) overwrite
+                             // it with spoor_next_devno() at attach. The clone path
+                             // copies it (a walked child inherits its session's devno).
     c->dev   = d;
     spin_lock_init(&c->lock);
     // R15 F233 close: ref is updated atomically. Init is safe with a
@@ -340,8 +340,8 @@ struct Spoor *spoor_lend(struct Spoor *c) {
 }
 
 // spoor_next_devno -- mint a fresh per-instance device number (Plan 9 Chan.dev)
-// for a multi-instance Dev's attach. Monotonic from 1 (0 is the static
-// single-instance default set in spoor_alloc_internal).
+// for a Dev at its registration and for a multi-instance Dev's attach. Monotonic
+// from 1; 0 is nobody's.
 //
 // UNIQUE AMONG LIVE INSTANCES, and three identity keys rest on that: the mount
 // key (territory.c mhead_find), MNOEXEC coverage (mount_noexec_covers -- #217,
@@ -477,7 +477,9 @@ struct Walkqid *walkqid_alloc(int max_qids) {
     int slots = max_qids > 0 ? max_qids : 1;
     size_t bytes = sizeof(struct Walkqid) + (size_t)slots * sizeof(struct Qid);
     struct Walkqid *w = kmalloc(bytes, KP_ZERO);
-    if (!w) return NULL;
+    // Said here for every Dev: a walk's NULL without a reason is "no such name",
+    // and a caller may then make what is there already.
+    if (!w) { dev_walk_failed(-T_E_NOMEM); return NULL; }
     w->spoor = NULL;
     w->nqid  = 0;
     return w;
