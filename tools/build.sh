@@ -8075,6 +8075,12 @@ need_source() {
         || { echo "==> $name: $2 sha256 mismatch (got $have, want $3)" >&2; exit 1; }
 }
 
+# One sum of a recipe's own text and of every header it compiles against, for its stamp.
+recipe_sum() {
+    { declare -f "$1"; find "$BUILD_DIR/sysroot/include" -type f | LC_ALL=C sort | xargs shasum -a 256; } \
+        | shasum -a 256 | cut -c1-64
+}
+
 # libpsl, for curl's cookies and WebKit's: the public suffix list compiled in.
 # Its own list, not the system's: --disable-runtime needs no IDN library, and
 # WebKit hands it names in ASCII. Configured by a relative path, which is the
@@ -8094,7 +8100,7 @@ build_libpsl() {
     local in_sums; in_sums="$(shasum -a 256 "$cc" "$sysroot/lib/libc.a" | awk '{print $1}' | tr '\n' ' ')"
     options+=( --host=aarch64-linux-musl --prefix=/usr CC="$cc" CFLAGS="-O2 -fPIC"
         AR="$LLVM_PREFIX/bin/llvm-ar" RANLIB="$LLVM_PREFIX/bin/llvm-ranlib" )
-    local want_stamp="$PSL_SHA256 | $in_sums| ${options[*]}"
+    local want_stamp="$PSL_SHA256 | $in_sums$(recipe_sum build_libpsl) | ${options[*]}"
     local stamp="$stage/.thylacine-config"
     if [[ -f "$stamp" && "$(cat "$stamp")" == "$want_stamp" && ! "$fork/build/bin/clang" -nt "$stamp" ]]; then
         ledger "$name: REUSED (cached + up-to-date)"
@@ -8153,7 +8159,7 @@ build_curl() {
     local -a options=( --host=aarch64-linux-musl --prefix=/usr "${CURL_OPTIONS[@]}"
         --with-openssl="$ssl" --with-zlib="$sysroot" --with-libpsl="$psl" CC="$cc" CFLAGS="-O2 -fPIC"
         AR="$LLVM_PREFIX/bin/llvm-ar" RANLIB="$LLVM_PREFIX/bin/llvm-ranlib" )
-    local want_stamp="$CURL_SHA256 | $in_sums| ${found[*]} ${options[*]}"
+    local want_stamp="$CURL_SHA256 | $in_sums$(recipe_sum build_curl) | ${found[*]} ${options[*]}"
     local stamp="$stage/.thylacine-config"
     if [[ -f "$stamp" && "$(cat "$stamp")" == "$want_stamp" && ! "$fork/build/bin/clang" -nt "$stamp" ]]; then
         ledger "$name: REUSED (cached + up-to-date)"
@@ -8354,7 +8360,7 @@ lib_tests_muster() {
         elif [[ "$lib" == curl ]]; then
             json="$out/$lib.steps.json"
             python3 "$REPO_ROOT/tools/curl-testlist.py" --src "$lbase/src/$top" --build "$lbase/build" \
-                --device "$dev/build" --out "$json" > "$out/$lib.list.log" 2>&1 \
+                --hollow "$REPO_ROOT/usr/ports/curl/tests/hollow.txt" --device "$dev/build" --out "$json" > "$out/$lib.list.log" 2>&1 \
                 || { cat "$out/$lib.list.log" >&2; echo "==> lib tests: $lib's test descriptions could not be read" >&2; exit 1; }
             extra=( --steps "$json" )
         else

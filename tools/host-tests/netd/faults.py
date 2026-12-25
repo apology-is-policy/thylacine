@@ -247,6 +247,9 @@ NETD = [
     ('../../../tools/host-tests/netd/Cargo.toml', 'eight neighbours', '    "iface-neighbor-cache-count-256",\n', ''),
     # Names: smoltcp's 0007 and 0008, and /net/dns and /net/cs.
     ('../../../build/crates/smoltcp/src/socket/dns.rs', 'a stranger may answer', 'if !asked {', 'if false {'),
+    ('../../../build/crates/smoltcp/src/socket/dns.rs', 'a header alone is no refusal', 'let bare = p.question_count() == 0', 'let bare = false && p.question_count() == 0'),
+    ('../../../build/crates/smoltcp/src/socket/dns.rs', 'a header alone is a refusal, whatever it says', '            && !matches!(p.rcode(), Rcode::NoError | Rcode::NXDomain);', '            ;'),
+    ('server.rs', 'an IPv6 address is a name', "} else if host.contains(&b':') {", '} else if false {'),
     ('../../../build/crates/smoltcp/src/socket/dns.rs', 'too many aliases are no such name', 'lost |= pass == MAX_ALIASES;', ''),
     ('../../../build/crates/smoltcp/src/socket/dns.rs', 'a torn record says nothing', 'Err(_) if lost => break,', ''),
     ('../../../build/crates/smoltcp/src/rand.rs', 'the cipher is cut short', 'for _ in 0..10 {', 'for _ in 0..4 {'),
@@ -257,7 +260,7 @@ NETD = [
     ('../../../build/crates/smoltcp/src/socket/dns.rs', 'a name that is not there is a failure', '                } else {\n                    State::Failure(GetQueryResultError::NotFound)', '                } else {\n                    State::Failure(GetQueryResultError::Failed)'),
     ('../../../build/crates/smoltcp/src/socket/dns.rs', "a server's no is a failure", '                    q.set_state(State::Failure(GetQueryResultError::NotFound));', '                    q.set_state(State::Failure(GetQueryResultError::Failed));'),
     ('../../../build/crates/smoltcp/src/socket/dns.rs', 'half an answer is no such name', 'let mut lost = p.flags().contains(Flags::TRUNCATED);', 'let mut lost = false;'),
-    ('../../../build/crates/smoltcp/src/socket/dns.rs', 'that a server failed is forgotten', '                    pq.refused = true;\n', ''),
+    ('../../../build/crates/smoltcp/src/socket/dns.rs', 'that a server failed is forgotten', '        self.refused = true;\n', ''),
     ('../../../build/crates/smoltcp/src/socket/dns.rs', 'nobody answered, and it was a refusal', 'let refused = pq.refused || servers.is_empty();', 'let refused = true;'),
     ('../../../build/crates/smoltcp/src/socket/dns.rs', 'names are told apart by case', 'if !la.eq_ignore_ascii_case(lb) {', 'if la != lb {'),
     ('../../../build/crates/smoltcp/src/socket/dns.rs', 'an alias leads nowhere', 'for pass in 0..=MAX_ALIASES {', 'for pass in 0..1 {'),

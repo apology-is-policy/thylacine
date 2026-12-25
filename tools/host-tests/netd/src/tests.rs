@@ -2513,6 +2513,17 @@ fn answer(q: &(u16, Vec<u8>), flags: u16, records: &[(&str, Result<[u8; 4], &str
     packet([10, 0, 0, 2], [10, 0, 0, 1], 17, b, 6)
 }
 
+/// The frame of an answer that is a DNS header and nothing else.
+fn header_alone(q: &(u16, Vec<u8>), flags: u16) -> Vec<u8> {
+    let mut b = vec![0, 53];
+    b.extend(q.0.to_be_bytes());
+    b.extend([0, 20, 0, 0]);
+    b.extend(&q.1[..2]);
+    b.extend((0x8180 | flags).to_be_bytes());
+    b.extend([0; 8]);
+    packet([10, 0, 0, 2], [10, 0, 0, 1], 17, b, 6)
+}
+
 /// What /net/dns says of a.test when this is the resolver's answer.
 fn told(flags: u16, records: &[(&str, Result<[u8; 4], &str>)]) -> R<String> {
     let (mut m, far) = with_a_resolver();
@@ -2582,6 +2593,7 @@ fn a_listener_asks_for_every_address() {
         ("tcp!0.0.0.0!http", "/net/tcp/clone 0.0.0.0!80\n"),
         ("tcp!127.0.0.1!", ""),
         ("tcp!127.0.0.1!65536", ""),
+        ("tcp!::1!0", ""),
     ] {
         assert_eq!(m.write(d, 0, ask.as_bytes()), Ok(ask.len()));
         assert_eq!(m.read(d, 0, 99).unwrap(), line.as_bytes(), "{ask}");
@@ -2603,6 +2615,21 @@ fn no_such_name_is_not_nobody_knew() {
     assert_eq!(told(0, &[("a.test", Err("b.test"))]), Ok(String::new()));
     for refused in [1, 2, 4, 5] {
         assert_eq!(told(refused, &[]), Err(p9::E_IO));
+    }
+    // A server may refuse with its header alone; "no error" without the question is no answer.
+    for (code, end) in [
+        (1, Some(Err(p9::E_IO))),
+        (4, Some(Err(p9::E_IO))),
+        (0, None),
+    ] {
+        let (mut m, far) = with_a_resolver();
+        let d = m.open("dns").unwrap();
+        assert_eq!(m.write(d, 0, b"a.test"), Ok(6));
+        let t = m.start_read(d, 0, 99);
+        m.turn();
+        m.nic.bring(header_alone(&questions(&far)[0], code));
+        m.turn();
+        assert_eq!(m.answer(t), end, "{code}");
     }
     // Cut off before any address; with one the rest is not missed.
     assert_eq!(told(0x200, &[]), Err(p9::E_IO));
@@ -2643,7 +2670,15 @@ fn no_such_name_is_not_nobody_knew() {
     let (mut m, far) = with_a_resolver();
     let d = m.open("dns").unwrap();
     let long = "x".repeat(64) + ".test";
-    for ask in ["a..test", &long, "a.test aaaa", "a.test IPv6", ""] {
+    for ask in [
+        "a..test",
+        &long,
+        "a.test aaaa",
+        "a.test IPv6",
+        "",
+        "::1",
+        "2001:db8::1",
+    ] {
         assert_eq!(m.write(d, 0, ask.as_bytes()), Ok(ask.len()));
         assert_eq!(m.read(d, 0, 99), Ok(Vec::new()), "{ask}");
     }

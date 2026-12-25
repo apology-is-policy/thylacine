@@ -3,6 +3,7 @@
 as its Perl harness does, and refuses what it does not know. build.sh runs this
 before it uses the tool.
 """
+import hashlib
 import json
 import os
 import subprocess
@@ -77,7 +78,7 @@ def main():
             print(f"FAIL {what}: {str(got)[:400]}")
 
     with tempfile.TemporaryDirectory() as d:
-        def run(tests, info=INFO, config=CONFIG, servers=SERVERS):
+        def run(tests, info=INFO, config=CONFIG, servers=SERVERS, hollow=""):
             r = tempfile.mkdtemp(dir=d)
             for p in ("src/tests/data", "build/src"):
                 os.makedirs(f"{r}/{p}")
@@ -85,10 +86,13 @@ def main():
                 open(f"{r}/src/tests/data/test{num}", "w").write(text)
             open(f"{r}/src/tests/data/DISABLED", "w").write("# why\n14\n%if ftp\n16\n%endif\n")
             open(f"{r}/src/tests/servers.pm", "w").write(servers)
+            os.makedirs(f"{r}/src/tests/unit")
+            open(f"{r}/src/tests/unit/unit17.c", "w").write("#if 0\n")
+            open(f"{r}/hollow", "w").write("# why\n" + hollow)
             open(f"{r}/build/curl-config", "w").write(config)
             open(f"{r}/build/src/curlinfo", "wb").write(info)
             p = subprocess.run([sys.executable, f"{HERE}/curl-testlist.py", "--src", f"{r}/src", "--build", f"{r}/build",
-                                "--device", "/dev", "--out", f"{r}/out"], capture_output=True, text=True)
+                                "--device", "/dev", "--out", f"{r}/out", "--hollow", f"{r}/hollow"], capture_output=True, text=True)
             return p, r
 
         p, r = run(GOOD)
@@ -133,6 +137,14 @@ def main():
                 ("a harness that changed", "does not name its substitutions", {"servers": ""})):
             p, _ = run({1: desc()}, **kw)
             case(what, p.returncode == 1 and words in p.stderr, p.stderr or p.stdout)
+        empty = f"17 {hashlib.sha256(b'#if 0' + bytes([10])).hexdigest()} for others\n"
+        p, r = run({1: desc(), 17: desc()}, hollow=empty)
+        case("one that checks nothing is left out", p.returncode == 0 and "17-unit17: checks nothing in this build (for others)" in p.stdout
+             and [t["name"] for t in json.load(open(f"{r}/out"))["tests"]] == ["1-unit1"], p.stderr or p.stdout)
+        p, _ = run({1: desc(), 17: desc()}, hollow=empty.replace("17 ", "17 0", 1))
+        case("its source has changed", p.returncode == 1 and "read it again" in p.stderr, p.stderr or p.stdout)
+        p, _ = run({1: desc()}, hollow=empty)
+        case("it is not there any more", p.returncode == 1 and "but not listed: [17]" in p.stderr, p.stderr or p.stdout)
         p, _ = run({10: GOOD[10]})
         case("no tests at all", p.returncode == 1 and "no tests" in p.stderr, p.stderr)
     print(f"test-curl-testlist: {n - bad}/{n} cases")

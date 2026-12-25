@@ -2390,11 +2390,17 @@ fn a_program_that_waits_for_a_host_is_disturbed() {
     assert_eq!(p.lock().0.open_fds(), 0);
     // Nothing tells it before the answer is there, and that may be the end of its work.
     for code in [3, 2] {
+        p.lock().0.calls.clear();
         let (q, t) = p.thread(ask);
         let asked = next(&p, &far);
+        p.until("it reads", |k| k.calls.contains(&"read"));
         q.cancel();
         bring(&p, answer(&asked, code, &[]));
-        t.join().unwrap();
+        let end = t.join().unwrap();
+        assert!(
+            end.is_some(),
+            "it came out of the lookup, whose end is what is asked about"
+        );
         assert_eq!(p.lock().0.open_fds(), 0);
     }
 }

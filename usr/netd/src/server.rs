@@ -4078,7 +4078,8 @@ pub fn proto_selftest() -> bool {
     {
         return false;
     }
-    // dns_parse: bare name; A-type variants accepted (case-insensitive); else None.
+    // dns_parse: a bare name, or with a type of IPv4 in any case; IPv6 is the empty answer,
+    // another type an error.
     if !matches!(dns_parse(b"example.com"), Ok(b"example.com"))
         || !matches!(dns_parse(b"host a"), Ok(b"host"))
         || !matches!(dns_parse(b"host ipv4"), Ok(b"host"))
@@ -5007,6 +5008,9 @@ impl Conn {
         let resp = if file == P_CS && host == b"*" {
             // Whoever listens on every address asks for this, and `announce` knows it.
             Ok(answer_line(kind, host).as_slice().to_vec())
+        } else if host.contains(&b':') {
+            // An IPv6 address, which is no name to ask anybody for. This machine has none.
+            Ok(Vec::new())
         } else if let Some(ip) = parse_ipv4(host).or_else(|| crate::ndb::lookup_host(host)) {
             Ok(format_resolved(kind, &[ip]))
         } else {

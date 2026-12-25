@@ -22,6 +22,7 @@ not know is refused as well. HOLLOW names the tests that upstream's own #if leav
 without a check in this build; the harness would count them as passed.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -29,16 +30,7 @@ import sys
 
 PROGRAMS = {"unit": "tests/unit/units", "tool": "tests/tunit/tunits", "lib": "tests/libtest/libtests"}
 KEYWORDS = {"unittest": "unit", "libtest": "lib", "tunittest": "tool"}
-HOLLOW = {
-    1656: "a certificate's dates, for GnuTLS, Schannel, mbedTLS and rustls",
-    1657: "ASN.1, for the same",
-    1658: "HTTPS records",
-    1666: "object identifiers, for GnuTLS, Schannel, mbedTLS and rustls",
-    1667: "ASN.1 values, for the same",
-    1676: "a certificate's name, for the same",
-    3205: "cipher names, for mbedTLS and rustls",
-    3302: "GSS-API",
-}
+SOURCE = {"unit": "tests/unit/unit", "tool": "tests/tunit/tool", "lib": "tests/libtest/lib"}
 # The features and protocols this build is without, and why.
 MISSING = {
     "Debug": "a build that lets the environment change what the library does",
@@ -212,9 +204,14 @@ def translate(d, tool, build):
 
 def main():
     ap = argparse.ArgumentParser()
-    for a in ("--src", "--build", "--device", "--out"):
+    for a in ("--src", "--build", "--device", "--out", "--hollow"):
         ap.add_argument(a, required=True)
     args = ap.parse_args()
+    hollow = {}
+    for line in open(args.hollow):
+        if not line.startswith("#"):
+            number, digest, what = line.rstrip("\n").split(" ", 2)
+            hollow[int(number)] = digest, what
     on = features(args.build)
     if any(on.get(f) for f in MISSING):
         die(f"MISSING names what this build has: {' '.join(sorted(f for f in MISSING if on.get(f)))}")
@@ -249,12 +246,18 @@ def main():
                 die(f"{f} asks for {feat}, which this build has switched off")
         if d.n in disabled:
             lacks = ["DISABLED"]
-        elif d.n in HOLLOW:
-            lacks = [f"checks nothing in this build ({HOLLOW[d.n]})"]
+        elif d.n in hollow:
+            digest, what = hollow.pop(d.n)
+            kind, number = re.match(r"([a-z]+)(\d+)", tool[0]).groups()
+            if hashlib.sha256(open(f"{args.src}/{SOURCE[kind]}{number}.c", "rb").read()).hexdigest() != digest:
+                die(f"{tool[0]} is said to check nothing in this build, but its source has changed: read it again")
+            lacks = [f"checks nothing in this build ({what})"]
         if lacks:
             left[f"{d.n}-{tool[0]}"] = lacks
         else:
             tests.append(translate(d, tool[0], args.build))
+    if hollow:
+        die(f"said to check nothing in this build, but not listed: {sorted(hollow)}")
     if not tests:
         die("no tests")
     with open(args.out, "w") as f:

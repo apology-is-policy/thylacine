@@ -95,7 +95,8 @@ then optionally `builtin <kind>` (`copy`, `cmp`, `sha256`, `mkdir`, `rmtree`,
 `tap`), one `arg` per argv element or
 operand (for a program the first is the program), and for a program
 optionally `stdin`, `stdout`, `stderr` (paths) and one of `status any` (not
-checked) and `status fails` (it must fail, by a nonzero status or a note). A line
+checked), `status fails` (it must fail, by a nonzero status or a note) and
+`status <n>` (it must exit with n, 2 to 255). A line
 format, so the native parser is a split on the first space and no quoting
 exists to get wrong; a builtin with the wrong number of operands, or with a
 redirect, is refused at parse time.
@@ -338,8 +339,10 @@ named by the keyword), takes the features from the build's own `curl-config`
 and `src/curlinfo`, and leaves out what the harness would, but only for a
 feature that its table `MISSING` holds with a reason. So an option that
 switches something off stops the build. Eight unit tests that upstream's own
-`#if` leaves without a check under OpenSSL are left out by its table `HOLLOW`;
-the harness would count them as passed. What needs a server (349 tests) and the
+`#if` leaves without a check under OpenSSL are left out by
+`usr/ports/curl/tests/hollow.txt`, which holds the sha256 of each one's source: a
+source that changed, or a line that no test uses, stops the build. The harness
+would count them as passed. What needs a server (349 tests) and the
 curl tool's own command lines are not run; `ls-curl.exp` runs the tool and the
 library against a server on the host.
 

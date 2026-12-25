@@ -247,9 +247,11 @@ address, and for a malformed dial — the Plan 9 "no reachable path"
 signal; or the errno of a question nobody could answer (`ETIMEDOUT`, `EIO`,
 `ENETUNREACH` with no resolver, at once), which every read of it
 gets. A read gives one line, or a piece of one: Go takes each read for a
-line. The two are kept apart because a program remembers the first for a
+line. An IPv6 address, which a listener on `[::1]:0` asks `cs` for, is no name:
+no line, and nobody is asked. The two are kept apart because a program remembers the first for a
 while (NET-DESIGN 5). smoltcp tells netd which it was by the port's patch
-`0008`: a failing server is passed over, an alias's target is found wherever
+`0008`: a failing server is passed over, also one that says so with a header
+alone, an alias's target is found wherever
 in the answer it stands, names are compared without case, an answer cut
 off before an address or led over more than 16 aliases is no answer, and only
 the server that the question went to is heard. A question's port is drawn without a

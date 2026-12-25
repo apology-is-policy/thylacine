@@ -17,6 +17,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -96,16 +97,27 @@ func main() {
 	fmt.Printf("go-net: round-trip OK (%q)\n", rbuf)
 	anyAddress()
 	anyAddressPacket()
+	noSuchName()
 	fmt.Println("go-net: STAGE 3c OK")
 }
 
-// loopback is where a listener on every address is reached from here.
+// loopback is where a listener on every address, a, is reached from here.
 func loopback(stage string, a net.Addr) string {
-	_, port, err := net.SplitHostPort(a.String())
-	if err != nil || port == "0" {
-		fail(stage, fmt.Errorf("no port in %q: %v", a, err))
+	host, port, err := net.SplitHostPort(a.String())
+	if ip := net.ParseIP(host); err != nil || ip == nil || !ip.IsUnspecified() || port == "0" {
+		fail(stage, fmt.Errorf("%q is not every address and a port: %v", a, err))
 	}
 	return net.JoinHostPort("127.0.0.1", port)
+}
+
+// noSuchName asks for what netd refuses by itself: no name, or nobody known to ask.
+func noSuchName() {
+	addrs, err := net.LookupHost("a..b")
+	var d *net.DNSError
+	if !errors.As(err, &d) || !(d.IsNotFound || d.IsTemporary) || d.Name != "a..b" {
+		fail("a name that is none", fmt.Errorf("%q, %v", addrs, err))
+	}
+	fmt.Printf("go-net: a name that is none OK (%v)\n", err)
 }
 
 func anyAddress() {

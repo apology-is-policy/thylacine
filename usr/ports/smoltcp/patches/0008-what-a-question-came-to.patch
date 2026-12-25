@@ -3,7 +3,8 @@ What a name's question came to is told as it is.
 One failure stood for all: no such name, no address of the kind asked for, no server that
 answered in time, a server that said it could not find out, an answer too long for its packet.
 The caller has to know the first two from the others, since only those may be remembered.
-A server that could not find out is passed over for the next one, as a silent one is.
+A server that could not find out is passed over for the next one, as a silent one is, also
+when it says so with a header alone, as servers do of what they do not take.
 
 An alias was followed only to records behind it in the packet, and only when their owner was
 spelled exactly as the alias spelled it. Some resolvers put the address first, and names do not
@@ -18,8 +19,8 @@ goes on to the socket that has the port when it answers none.
 0.14.0 is the same.
 
 diff -ruN -x *.orig a/src/iface/interface/udp.rs b/src/iface/interface/udp.rs
---- a/src/iface/interface/udp.rs	2026-12-25 01:07:23
-+++ b/src/iface/interface/udp.rs	2026-12-25 01:07:23
+--- a/src/iface/interface/udp.rs	2026-12-25 01:38:51
++++ b/src/iface/interface/udp.rs	2026-12-25 01:38:51
 @@ -24,24 +24,27 @@
              &self.caps.checksum
          ));
@@ -59,8 +60,8 @@ diff -ruN -x *.orig a/src/iface/interface/udp.rs b/src/iface/interface/udp.rs
              }
          }
 diff -ruN -x *.orig a/src/socket/dns.rs b/src/socket/dns.rs
---- a/src/socket/dns.rs	2026-12-25 01:07:23
-+++ b/src/socket/dns.rs	2026-12-25 01:07:23
+--- a/src/socket/dns.rs	2026-12-25 01:38:51
++++ b/src/socket/dns.rs	2026-12-25 01:38:51
 @@ -19,6 +19,8 @@
  const RETRANSMIT_DELAY: Duration = Duration::from_millis(1_000);
  const MAX_RETRANSMIT_DELAY: Duration = Duration::from_millis(10_000);
@@ -99,7 +100,7 @@ diff -ruN -x *.orig a/src/socket/dns.rs b/src/socket/dns.rs
  }
  
  #[derive(Debug)]
-@@ -115,6 +123,8 @@
+@@ -115,9 +123,22 @@
      delay: Duration,
  
      server_idx: usize,
@@ -108,7 +109,21 @@ diff -ruN -x *.orig a/src/socket/dns.rs b/src/socket/dns.rs
      mdns: MulticastDns,
  }
  
-@@ -303,6 +313,7 @@
++impl PendingQuery {
++    /// The server could not find out. The next one may know; dispatch() sees when there is none.
++    fn refuse(&mut self) {
++        self.refused = true;
++        self.server_idx += 1;
++        self.timeout_at = None;
++        self.retransmit_at = Instant::ZERO;
++        self.delay = RETRANSMIT_DELAY;
++    }
++}
++
+ #[derive(Debug)]
+ pub enum MulticastDns {
+     Disabled,
+@@ -303,6 +324,7 @@
                  timeout_at: None,
                  retransmit_at: Instant::ZERO,
                  server_idx: 0,
@@ -116,7 +131,7 @@ diff -ruN -x *.orig a/src/socket/dns.rs b/src/socket/dns.rs
                  mdns,
              }),
              #[cfg(feature = "async")]
-@@ -332,9 +343,10 @@
+@@ -332,9 +354,10 @@
                  *slot = None; // Free up the slot for recycling.
                  Ok(res)
              }
@@ -129,7 +144,7 @@ diff -ruN -x *.orig a/src/socket/dns.rs b/src/socket/dns.rs
              }
          }
      }
-@@ -377,13 +389,14 @@
+@@ -377,13 +400,14 @@
              || (udp_repr.src_port == MDNS_DNS_PORT)
      }
  
@@ -145,7 +160,7 @@ diff -ruN -x *.orig a/src/socket/dns.rs b/src/socket/dns.rs
          debug_assert!(self.accepts(ip_repr, udp_repr));
  
          let size = payload.len();
-@@ -399,22 +412,22 @@
+@@ -399,22 +423,25 @@
              Ok(x) => x,
              Err(_) => {
                  net_trace!("dns packet malformed");
@@ -165,14 +180,18 @@ diff -ruN -x *.orig a/src/socket/dns.rs b/src/socket/dns.rs
 +            return false;
          }
  
-         if p.question_count() != 1 {
+-        if p.question_count() != 1 {
++        // A server may refuse with its header alone.
++        let bare = p.question_count() == 0
++            && !matches!(p.rcode(), Rcode::NoError | Rcode::NXDomain);
++        if p.question_count() != 1 && !bare {
              net_trace!("bad question count {:?}", p.question_count());
 -            return;
 +            return false;
          }
  
          // Find pending query
-@@ -423,112 +436,156 @@
+@@ -423,112 +450,157 @@
                  if udp_repr.dst_port != pq.port || p.transaction_id() != pq.txid {
                      continue;
                  }
@@ -198,6 +217,12 @@ diff -ruN -x *.orig a/src/socket/dns.rs b/src/socket/dns.rs
 +                    return true;
                  }
  
++                if bare {
++                    net_trace!("rcode {:?}, no question", p.rcode());
++                    pq.refuse();
++                    return true;
++                }
++
                  let payload = p.payload();
 -                let (mut payload, question) = match Question::parse(payload) {
 +                let (answers, question) = match Question::parse(payload) {
@@ -231,12 +256,7 @@ diff -ruN -x *.orig a/src/socket/dns.rs b/src/socket/dns.rs
  
 +                if p.rcode() != Rcode::NoError {
 +                    net_trace!("rcode {:?}", p.rcode());
-+                    // The next one may know. dispatch() sees when there is none.
-+                    pq.refused = true;
-+                    pq.server_idx += 1;
-+                    pq.timeout_at = None;
-+                    pq.retransmit_at = Instant::ZERO;
-+                    pq.delay = RETRANSMIT_DELAY;
++                    pq.refuse();
 +                    return true;
 +                }
 +
@@ -385,7 +405,7 @@ diff -ruN -x *.orig a/src/socket/dns.rs b/src/socket/dns.rs
      }
  
      pub(crate) fn dispatch<F, E>(&mut self, cx: &mut Context, emit: F) -> Result<(), E>
-@@ -574,14 +631,19 @@
+@@ -574,14 +646,19 @@
                  // Check if we've run out of servers to try.
                  if pq.server_idx >= servers.len() {
                      net_trace!("already tried all servers.");
@@ -407,7 +427,7 @@ diff -ruN -x *.orig a/src/socket/dns.rs b/src/socket/dns.rs
                      continue;
                  }
  
-@@ -620,7 +682,7 @@
+@@ -620,7 +697,7 @@
                      Some(src_addr) => src_addr,
                      None => {
                          net_trace!("no source address for destination {}", dst_addr);
@@ -416,7 +436,7 @@ diff -ruN -x *.orig a/src/socket/dns.rs b/src/socket/dns.rs
                          continue;
                      }
                  };
-@@ -660,7 +722,7 @@
+@@ -660,7 +737,7 @@
              .filter_map(|q| match &q.state {
                  State::Pending(pq) => Some(PollAt::Time(pq.retransmit_at)),
                  State::Completed(_) => None,
@@ -425,7 +445,7 @@ diff -ruN -x *.orig a/src/socket/dns.rs b/src/socket/dns.rs
              })
              .min()
              .unwrap_or(PollAt::Ingress)
-@@ -686,7 +748,7 @@
+@@ -686,7 +763,7 @@
  
              // Got two labels, check if they're equal
              (Some(Ok(la)), Some(Ok(lb))) => {

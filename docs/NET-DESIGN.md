@@ -517,7 +517,9 @@ lifecycle through Loom (§12) instead of blocking opens.
 - **What a read of either says** (B-3l). One line per address, up to 16, in the
   order they came, and one line a read, as Plan 9's give them: an answer is read
   until a read is empty. **No line** means that there is no such name, that it has
-  no IPv4 address, or that what was asked is no name; a caller may remember it.
+  no IPv4 address, that an IPv6 one was asked for (`aaaa`, or a literal), which
+  this machine has no use for yet, or that what was asked is no name; a caller may
+  remember it.
   **An error** means that nobody could say, and a caller may not: `ETIMEDOUT` no
   server answered in 10 s, `EIO` the server failed, its answer was cut off before
   an address, or it led over more than 16 aliases, `ENETUNREACH` no resolver is

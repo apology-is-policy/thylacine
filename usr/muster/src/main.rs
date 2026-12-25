@@ -26,7 +26,7 @@
 //   status any       its exit status is not checked (a step whose outputs
 //                    later steps compare)
 //   status fails     it must fail: a nonzero status, or death by a note
-//   status <n>       it must exit with n, 1 to 255
+//   status <n>       it must exit with n, 2 to 255 (a death by a note reads as 1)
 //   builtin copy     instead of a program: copy arg 1 to arg 2 (CMake's
 //                    `-E copy_if_different`)
 //   builtin cmp      pass when arg 1 and arg 2 hold the same bytes (CMake's

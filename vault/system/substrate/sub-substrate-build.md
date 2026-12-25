@@ -1021,7 +1021,9 @@ would call autoconf, and its tests hold their data's paths as configure was
 given them. `build_curl` stands on it, OpenSSL and zlib. Its protocols are
 file, http and https, WebKit's three, and it refuses a configure that found
 others or left out a feature the browser asks for (`curl-config` is a script,
-so the build reads it). Both stamps hold the whole configure line. Two functions
+so the build reads it). Both stamps hold the whole configure line, and one sum of
+the recipe's own text and of every header it compiles against (`recipe_sum`; the
+older recipes name what they hold). Two functions
 that musl has and Pouch answers ENOSYS
 are hidden from configure (`eventfd`, `accept4`); the archive is read
 afterwards for them, for `sendmsg`, `socketpair` and `pthread_cancel`, and for

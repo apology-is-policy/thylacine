@@ -92,7 +92,8 @@ static long cancel(void)
 
 long (__syscall_cp)(long n, long a, long b, long c, long d, long e, long f)
 {
-	if (self.state == PTHREAD_CANCEL_DISABLE) return host_call(n, a, b, c, d, e);
+	if (self.state == PTHREAD_CANCEL_DISABLE || (self.state && n == SYS_close))
+		return host_call(n, a, b, c, d, e);
 	if (k_cancelled()) return cancel();
 	long r = host_call(n, a, b, c, d, e);
 	return r == -EINTR && k_cancelled() ? cancel() : r;
