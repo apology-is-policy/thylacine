@@ -436,6 +436,10 @@ has no function for: make a hypha with a chosen queue, offer, claim, drop, and d
 with fewer rights. The patch also mends a fault of upstream's: the loop keeps its timers in WTF's `RedBlackTree`,
 whose `remove()` left the removed node checked pointers to its former children. A timer that had fired
 and outlived the next one then ended the process, `jsc` too.
+A loop takes 63 monitors at most (`maxDescriptorSources`), which with the wake pipe is a `poll()` of 64
+entries. The kernel takes more, but keeps only 64 without asking for memory, and the loop has no answer to
+`ENOMEM`: it would spin and call nobody. A connection's own loop has two. `tools/check-webkit-numbers.py`
+compares the number with `POLL_FEW_NFDS`.
 
 **WebKit's messages over hyphae (B-4, patch 0008, seventeen files).**
 `ConnectionThylacine.cpp` stands where `ConnectionUnix.cpp` stands elsewhere.
