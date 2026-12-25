@@ -17,16 +17,20 @@
 //                   two-byte pieces answers EAGAIN and writes NOTHING -- one
 //                   gathered write, which POSIX makes atomic at or under
 //                   PIPE_BUF. A write per piece would land "ab".
+//   writev-whole  : 300,000 bytes in three pieces into a pipe that another
+//                   thread drains: one blocking writev answers all of them, and
+//                   they come out in order. A copy through one buffer ended at
+//                   128 KiB.
 //   readv         : ten bytes in a pipe scatter across three iovecs in order.
 //                   A byte source cannot tell one gathered read from a read
 //                   per iovec; the read half of "one transfer" has no witness
 //                   here (a record source -- a datagram -- would be one).
-//   heap          : a 3 MiB two-piece pwritev, resumed after each short count
-//                   (one call moves at most one buffer, and the kernel and the
-//                   9P client cut a transfer shorter still), reads back
-//                   byte-exact through preadv, resumed the same way.
+//   long          : a 3 MiB two-piece pwritev into a file is whole in one call,
+//                   and one preadv reads all of it back, byte-exact.
 //   iov-errnos    : a negative count, a count past IOV_MAX, lengths summing
-//                   past SSIZE_MAX and a negative preadv offset are EINVAL.
+//                   past SSIZE_MAX and a negative preadv offset are EINVAL; a
+//                   vector, and a piece of one, that is no memory of the
+//                   program's is EFAULT, and an empty piece names none.
 //   v2            : preadv2 and pwritev2 without flags are preadv and pwritev:
 //                   offset -1 writes at the cursor and advances it, offset 0
 //                   reads without moving it, offset -2 is EINVAL; a flag
@@ -96,6 +100,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -191,6 +196,37 @@ static int leg_writev_atomic(void) {
     return 0;
 }
 
+#define WHOLE 300000u
+static unsigned char whole_byte(size_t i) { return (unsigned char)(i * 11u + (i >> 9)); }
+
+// Reads the pipe to its end; answers how many of its bytes were the ones expected there.
+static void *drain(void *arg) {
+    static unsigned char b[5000];
+    size_t at = 0, good = 0;
+    ssize_t r;
+    while ((r = read(*(int *)arg, b, sizeof b)) > 0)
+        for (ssize_t i = 0; i < r; i++, at++) good += b[i] == whole_byte(at);
+    return (void *)(uintptr_t)(at == good ? good : 0);
+}
+
+static int leg_writev_whole(void) {
+    static unsigned char all[WHOLE];
+    for (size_t i = 0; i < WHOLE; i++) all[i] = whole_byte(i);
+    int p[2];
+    if (pipe(p) != 0) return fail("whole pipe");
+    pthread_t t;
+    if (pthread_create(&t, NULL, drain, &p[0]) != 0) return fail("whole thread");
+    struct iovec v[3] = { { all, 7 }, { all + 7, 200000 }, { all + 200007, WHOLE - 200007 } };
+    ssize_t w = writev(p[1], v, 3);
+    close(p[1]);
+    void *good = NULL;
+    pthread_join(t, &good);
+    close(p[0]);
+    if (w != (ssize_t)WHOLE) return fail("whole: a blocking writev was short");
+    if ((uintptr_t)good != WHOLE) return fail("whole: bytes");
+    return 0;
+}
+
 static int leg_readv(void) {
     int p[2];
     if (pipe(p) != 0) return fail("readv pipe");
@@ -205,46 +241,21 @@ static int leg_readv(void) {
     return 0;
 }
 
-// Points v[0..cnt) past the first `skip` bytes; answers the first element
-// still holding any.
-static int iov_skip(struct iovec *v, int cnt, size_t skip) {
-    int i = 0;
-    while (i < cnt && skip >= v[i].iov_len) skip -= v[i++].iov_len;
-    if (i < cnt) {
-        v[i].iov_base = (char *)v[i].iov_base + skip;
-        v[i].iov_len -= skip;
-    }
-    return i;
-}
-
-static int leg_heap(void) {
+static int leg_long(void) {
     const size_t half = 3u << 19;   // 1.5 MiB: two pieces, 3 MiB in all
     unsigned char *a = malloc(half), *b = malloc(half);
     unsigned char *ra = malloc(half), *rb = malloc(half);
-    if (!a || !b || !ra || !rb) return fail("heap malloc");
+    if (!a || !b || !ra || !rb) return fail("long malloc");
     for (size_t i = 0; i < half; i++) {
         a[i] = (unsigned char)(i * 7u + 1u);
         b[i] = (unsigned char)(i * 13u + 5u);
     }
     int fd = open(PROBE, O_RDWR | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) return fail("heap open");
-    size_t put = 0;
-    while (put < 2 * half) {
-        struct iovec w[2] = { { a, half }, { b, half } };
-        int i = iov_skip(w, 2, put);
-        ssize_t n = pwritev(fd, w + i, 2 - i, 4096 + (off_t)put);
-        if (n <= 0) return fail("heap pwritev");
-        put += (size_t)n;
-    }
-    size_t got = 0;
-    while (got < 2 * half) {
-        struct iovec r[2] = { { ra, half }, { rb, half } };
-        int i = iov_skip(r, 2, got);
-        ssize_t n = preadv(fd, r + i, 2 - i, 4096 + (off_t)got);
-        if (n <= 0) return fail("heap preadv");
-        got += (size_t)n;
-    }
-    if (memcmp(a, ra, half) || memcmp(b, rb, half)) return fail("heap bytes");
+    if (fd < 0) return fail("long open");
+    struct iovec w[2] = { { a, half }, { b, half } }, r[2] = { { ra, half }, { rb, half } };
+    if (pwritev(fd, w, 2, 4096) != (ssize_t)(2 * half)) return fail("long pwritev");
+    if (preadv(fd, r, 2, 4096) != (ssize_t)(2 * half)) return fail("long preadv");
+    if (memcmp(a, ra, half) || memcmp(b, rb, half)) return fail("long bytes");
     close(fd);
     free(a); free(b); free(ra); free(rb);
     return 0;
@@ -264,6 +275,15 @@ static int leg_iov_errnos(void) {
     if (!refused(writev(fd, huge, 2), EINVAL)) return fail("writev sum past SSIZE_MAX");
     errno = 0;
     if (!refused(preadv(fd, &one, 1, -1), EINVAL)) return fail("preadv offset -1");
+    // The first page is never mapped.
+    void *volatile nowhere = (void *)16;
+    errno = 0;
+    if (!refused(writev(fd, nowhere, 1), EFAULT)) return fail("writev of no vector");
+    struct iovec bad[2] = { { (void *)"ok", 2 }, { nowhere, 1 } };
+    errno = 0;
+    if (!refused(pwritev(fd, bad, 2, 0), EFAULT)) return fail("pwritev of a bad piece");
+    bad[1].iov_len = 0;
+    if (pwritev(fd, bad, 2, 0) != 2) return fail("an empty piece names no memory");
     close(fd);
     return 0;
 }
@@ -642,7 +662,8 @@ int main(void) {
     static const struct { const char *name; int (*run)(void); } legs[] = {
         { "fsync", leg_fsync },           { "fsync-sock", leg_fsync_sock },
         { "writev", leg_writev },         { "writev-atomic", leg_writev_atomic },
-        { "readv", leg_readv },           { "heap", leg_heap },
+        { "writev-whole", leg_writev_whole },
+        { "readv", leg_readv },           { "long", leg_long },
         { "iov-errnos", leg_iov_errnos }, { "v2", leg_v2 },
         { "sock-seek", leg_sock_seek },   { "sock-fstat", leg_sock_fstat },
         { "dup", leg_dup },               { "dupfd", leg_dupfd },

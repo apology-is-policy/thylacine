@@ -1342,7 +1342,8 @@ There is one staging function each way, `spoor_write_staged` and `spoor_read_sta
 on a file the caller holds, at the cursor or at an offset. Each is one STEP of a
 transfer, and `spoor_rw_user` is the one loop over steps, for SYS_READ, SYS_PREAD,
 SYS_WRITE, SYS_PWRITE (by way of `sys_write_staged` / `sys_read_staged`, which look
-the handle up first) and a guest's readv and writev:
+the handle up first), SYS_VECTOR_IO, and a guest's readv and writev (by way of
+`sys_vector_io`):
 
 - A step stages `SYS_RW_MAX` (128 KiB) at most, and to or from a conversation
   `SYS_RW_CONV`: its largest datagram behind the header, and a byte more for netd to
@@ -1385,8 +1386,8 @@ descriptor and an unmapped buffer is EBADF, as on Linux; until 2026-12-23 the
 copy came first and it was EFAULT.) `viv_sock_dgram_send` and `viv_sock_recvmsg`
 take their message's room from the same `sys_stage`.
 
-The caller's side of a transfer is a `struct sys_user`: one buffer, or a Linux
-guest's vector from some byte of it on. `sys_user_move` copies between it and the
+The caller's side of a transfer is a `struct sys_user`: one buffer, or a vector from
+some byte of it on, native (`struct t_vec`) or a Linux guest's (the same sixteen bytes). `sys_user_move` copies between it and the
 stage and answers how many bytes went. It reads a vector's entries again, whatever
 judged them before, and checks each one's range right before it is used. A gather
 that comes up short is a fault, because it would send what the heap block held
@@ -1395,8 +1396,21 @@ the answer. A conversation's, a pipe's or a terminal's bytes are gone, and the c
 EFAULT. The cursor goes by the answer, once, after the copy (`rw_file_read_at`, then
 `spoor_read_done`). Until round 3 of the audit it went by what was read and came back
 (R2K-2), so a peer thread's lseek in between left it negative; and it asked `seekable`,
-which a terminal is (R3K-2). The vector calls are
-[[sub-kernel-vivarium]]'s (`viv_vector_io`).
+which a terminal is (R3K-2).
+
+**The vector calls are one function**, `sys_vector_io`: SYS_VECTOR_IO with a direction
+and perhaps a position, and a guest's readv and writev, which differ in the most
+entries they may have (1040 and 1024). It looks the descriptor up once, before the
+vector, and holds the Spoor for the whole call: a peer thread that closes the number
+and opens another file on it meets no later step. `sys_vector_check` then judges the
+whole array before a byte moves: its count, its own span (before the first copy, for
+the uaccess fixup covers the caller's half alone), the sum, and the range of every
+entry that has bytes. It keeps nothing, for 1040 entries are more than a kernel stack;
+`sys_user_move` reads them again and trusts none. A position asks the same two things
+as SYS_PREAD's, and a pipe has the same flat -1 for it. A call for no bytes ends in the
+gates (`rw_file_write`, `rw_file_read_at`) and reaches no Dev, but for a question to a
+conversation. Tests: `sys_hypha.native_vector_is_one_transfer`,
+`waterhole.a_vector_is_one_transfer`.
 
 ### The copy happens before the lock, on purpose
 

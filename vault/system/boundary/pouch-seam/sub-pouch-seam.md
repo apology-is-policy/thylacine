@@ -22,7 +22,7 @@ validated-by: [prose, gate-smp]
 locks: []
 design: ["docs/POUCH-DESIGN.md"]
 created: 2026-08-01
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## 0078: ioctl's descriptor requests (2026-12-22)
 
@@ -89,6 +89,9 @@ looking at the descriptor ([[sub-pouch-tty]]). `tools/test-pouch-fstat-ebadf.py`
 the real `fstat.c`, `ioctl.c`, `isatty.c` and `syscall_ret.c` over a mocked
 `SYS_fstat`. The census line `POUCH_CENSUS_FD` gains `fstat-ebadf` and
 `isatty-ebadf` ([[sub-pouch-fs]]).
+Since 0085 (2026-12-25) it names `writev-whole`, a blocking vector write of
+300,000 bytes that a pipe takes whole, and `long` in the place of `heap`: three
+MiB in one positioned vector call each way, which the library used to cut up.
 
 ## 0060: musl's raw opens through openat's translation (2026-10-20)
 

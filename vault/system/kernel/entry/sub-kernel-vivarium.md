@@ -12,10 +12,14 @@ design: ["docs/VIVARIUM.md", "docs/LINEAGE.md"]
 created: 2026-08-06
 updated: 2026-12-25
 ---
-## Native ceiling 145
+## Native ceiling 146
 
-The native ceiling is SYS_CLAIM, at 145 since 2026-12-22 (Linux's 145 is setreuid, no row;
-[[sub-kernel-mycelium]]). SYS_OFFER is 144, Linux's setgid: a TIER2 row, consumed before the
+The native ceiling is SYS_VECTOR_IO, at 146 since 2026-12-25 (operator vote 225). Linux's 146 is
+setuid, a TIER2 row like setgid: consumed before the native switch, so a Linux Proc never reaches
+the native call. A native program mis-declared as Linux has its fd read as a uid and gets EPERM,
+or 0 when that number is its own uid; 0 says that no byte moved, and none did.
+
+SYS_CLAIM is 145 since 2026-12-22 (Linux's 145 is setreuid, no row; [[sub-kernel-mycelium]]). SYS_OFFER is 144, Linux's setgid: a TIER2 row, consumed before the
 native switch, so a Linux Proc offers nothing, and a native program mis-declared as Linux reads
 EPERM or 0, neither of which is an offer's number. SYS_WATERHOLE is 143 (Linux's setregid, no
 row; [[sub-kernel-waterhole]]). SYS_HYPHA is 142 ([[sub-kernel-hypha]]); Linux's 142
@@ -27,7 +31,8 @@ SYS_ACCOUNT holds 140 under votes 47 and 48 (2026-11-03). It raised the ceiling 
 rt_sigreturn and setpriority, each argued per number in vivarium.c. setpriority has no row,
 so a Linux Proc takes ENOSYS before the native switch, reaches no account operation and is
 charged without one, and a native program mis-declared as Linux loses the call, which
-confers nothing. The ceiling argument now starts at setuid (146).
+confers nothing. The rows above the ceiling need no argument of their own; the lowest is
+setpgid (154).
 
 POSTNOTE_TID held it at 138 from vote 14 (2026-11-02). The rows that
 raise newly covers are argued per number in vivarium.c: rt_sigprocmask and rt_sigpending
@@ -274,7 +279,7 @@ they are the best short statement of what this layer is for:
   2 an **entry count**. The renumber would write `iovcnt` bytes of the
   guest's own iovec array to the fd.
 
-**`readv` and `writev` are one transfer**, `viv_vector_io` (below).
+**`readv` and `writev` are one transfer**, `sys_vector_io` (below).
 
 `F_DUPFD_CLOEXEC(fd, min)` is the third and the sharpest on authority:
 SYS_DUP's second argument is a **rights mask**, so a renumber would read
@@ -1589,14 +1594,14 @@ quiet:
   whichever came first. The program read a success.
 
 Now what the entries hold together is one write and what they have room for one
-read. `viv_iov_check` judges the whole array before a byte moves, as Linux's
+read. `sys_vector_check` judges the whole array before a byte moves, as Linux's
 `import_iovec` does (its span, the count, the sum, each entry's range), and keeps
 nothing: 1024 entries are a kernel stack's worth. `sys_user_move`
 ([[sub-kernel-syscall-dispatch]], "Staging") reads them again and trusts none, so a
 peer thread that rewrites the array between the two gets EFAULT or a short count,
 never the kernel's memory and never the stage's old content on the wire.
 
-`viv_vector_io` is both calls:
+`sys_vector_io` is both calls, and since 2026-12-25 the native SYS_VECTOR_IO too:
 
 - The descriptor comes before the vector (a dead one is EBADF whatever the vector
   is), and the Spoor is held for the whole call. The loops looked it up by number

@@ -23,6 +23,7 @@ code:
   - usr/lib/pouch/patches/0079-pouch-internet-sockets.patch
   - usr/lib/pouch/patches/0081-pouch-poll-every-descriptor.patch
   - usr/lib/pouch/patches/0084-pouch-unix-descriptors.patch
+  - usr/lib/pouch/patches/0085-pouch-vectors.patch
   - usr/pouch-hello/hello-sock.h
   - usr/pouch-hello/pouch-hello-dgram.c
   - usr/pouch-hello/pouch-hello-net.c
@@ -110,11 +111,15 @@ all the others.
   for. In a call of several steps, those after the first run with
   cancellation masked (`__pouch_cancel_later`): what was moved must be told.
 - A datagram with an address, in or out, has Plan 9's 52-byte header before
-  it, in one transfer. The two are staged on the stack up to 4 KiB and in a
-  mapping of their own beyond: these calls are async-signal-safe and `malloc`
-  is not. The longest datagram is 32,512 bytes, `EMSGSIZE` beyond.
-- A stream's small elements are staged together, so that they leave as one
-  segment; a large one goes from where it is.
+  it, in one transfer: an entry of its own in front of the caller's vector
+  (`SYS_VECTOR_IO`, 0085). The longest datagram is 32,512 bytes, `EMSGSIZE`
+  beyond.
+- **What the caller has no room for** goes into entries behind the caller's
+  own, which all name one 4 KiB buffer on the stack: a byte more tells that a
+  datagram was cut, `MSG_TRUNC` asks for the whole length, and a packet pair
+  gives up the rest of its message. No call here copies, allocates or maps.
+- A stream's vector is one call, and the kernel sends all of it.
+  `MSG_WAITALL` alone goes on by itself.
 - `recvmsg` gives `IP_PKTINFO` whenever there is room for it: the option that
   asks for it would be state.
 - `setsockopt` accepts what already holds (no Nagle, fixed buffers, no
@@ -381,4 +386,5 @@ the kernel byte-mode SrvConn; [[adt-sockets12-r1]] 2 P1) →
 [[chg-2026-09-21-pouch-b0-libc]] (0038, 0039; [[adt-pouchb0-r2]] to
 [[adt-pouchb0-r4]]) → [[chg-2026-09-21-srvconn-two-endpoint-poll]] (0041) →
 [[chg-2026-12-22-handle-table-grows]] (0074) → B-3k's internet sockets (0079)
-→ [[chg-2026-12-25-a-socket-is-a-descriptor]] (0084).
+→ [[chg-2026-12-25-a-socket-is-a-descriptor]] (0084) →
+[[chg-2026-12-25-one-call-for-several-buffers]] (0085).
