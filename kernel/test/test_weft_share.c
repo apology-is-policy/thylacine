@@ -1432,6 +1432,7 @@ static const char *map_retention(const struct share_pay *f, struct dev9p_priv *p
         MR(kmem_cache_test_refused() && no == -T_E_NOMEM, "a map whose claim is refused is not made");
         MR(!priv->weft && burrow_handle_count(v) == 0 && burrow_mapping_count(v) == 1 &&
            kept(f->maker) == 0u && kept(f->taker) == 0u, "and nobody pays for it");
+        MR(weft_map_claimed(c, priv, id, 0, 0) == -1, "nor is there a second map on one share");
         s64 again = sys_weft_share_for_proc(s, WEFT_TEST_VA, 2u * PAGE_SIZE);
         MR(again > 0, "shared again");
         id = (u64)again;

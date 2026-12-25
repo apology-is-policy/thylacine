@@ -12788,7 +12788,6 @@ static s64 sys_execve_core(struct exception_context *ctx,
     // BEFORE the trapframe rewrite below, so no instruction of the new image can
     // observe an fd that was supposed to be gone.
     (void)handle_close_on_exec(p);
-    proc_vouchers_end(p);       // their numbers went with the old image
 
     // 5. Rewrite the trapframe so this syscall's own eret enters the new image.
     //    KERNEL_EXIT (vectors.S) restores elr_el1 / sp_el0 / spsr_el1 from these

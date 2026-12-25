@@ -1043,6 +1043,8 @@ and the pool): it reclaims first, and at its size it refuses everybody but the s
 pool's until they are given back, or until the block that took them is freed. A server runs as the
 system and its device memory comes out of the reserve, so without this a client could have the reserve
 spent for it, which section 7 forbids. What a server allocates without a voucher stays outside the pool.
+While the pool reclaims, the reservation already stands on the chain. Another one under the same limit
+can be refused in that time for room that the first does not take in the end.
 
 An account on which nobody set a limit is not asked. The query shows the pool's size there, and that
 cannot decide: `used` has the device memory in it that never came out of the pool (section 14), so held

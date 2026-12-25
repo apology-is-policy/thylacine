@@ -2562,8 +2562,10 @@ pub fn run(home: Option<String>) -> i64 {
                                     break;
                                 }
                                 // The tile and its program stand: only this
-                                // size's pixels could not be had.
+                                // size's pixels could not be had. What it has is
+                                // painted again, as after any CONFIGURE.
                                 Err(e) => {
+                                    t.dirty = true;
                                     say!("halcyond: tile {} resize refused {:?}", leaf, e);
                                     status.notify("TILE DISPLAY UNAVAILABLE", true);
                                     relayout = true;

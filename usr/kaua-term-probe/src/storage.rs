@@ -3,6 +3,8 @@
 //! surface, process or kernel allocation limit is modified.
 use crate::fund::{self, Meter};
 use alloc::format;
+use alloc::vec::Vec;
+use libhalcyon::fund::weave_bytes;
 use libthyla_rs::fs::File;
 use libthyla_rs::handle::Rights;
 use libthyla_rs::io::Read;
@@ -209,6 +211,7 @@ fn run_inner() -> Result {
     drop(a);
     drop(b);
     raw_generations(&r)?;
+    no_room_beside(&r)?;
     fund::refusals(&r)
 }
 
@@ -240,6 +243,72 @@ fn resized_while_hidden(r: &EventRing, a: &mut Surface, al: u32, bl: u32) -> Res
     libthyla_rs::println!("FUND resume at another size PASS");
     Ok(())
 }
+// Drain `s` until it has another size, which `done` recognises, or fail after five seconds.
+fn until(r: &EventRing, s: &mut Surface, why: &'static str, done: impl Fn(&Surface) -> bool) -> Result {
+    let end = libthyla_rs::time::monotonic_ns() + 5_000_000_000;
+    loop {
+        r.poll().map_err(|_| "ring poll")?;
+        while let Some(e) = s.poll_event().map_err(|_| "event")? {
+            if e.kind == TEV_CONFIGURE {
+                configure(s, &e)?;
+            }
+        }
+        if done(s) {
+            return Ok(());
+        }
+        check(libthyla_rs::time::monotonic_ns() < end, why)?;
+        let _ = libthyla_rs::time::sleep(core::time::Duration::from_millis(1));
+    }
+}
+// Map the pixels that `s` has once more, and again, until the kernel has no room for them.
+fn map_until_refused(r: &EventRing, s: &Surface, held: &mut Vec<File>) -> Result {
+    for _ in 0..256 {
+        let f = open(r, &format!("surface/{}/weave", s.id), T_OREAD as u32)?;
+        if unsafe { t_weft_map(f.as_raw_fd() as u64, 0) } <= 0 {
+            return Ok(());
+        }
+        held.push(f);
+    }
+    Err("did not reach the mapping ceiling")
+}
+// `s` goes back from the whole display to its pane while the kernel has room for fewer pixels
+// than the pane needs: the new ones are refused beside the old, and mapped once those have gone.
+fn shrinks_without_room(r: &EventRing, s: &mut Surface, beside: &Surface) -> Result {
+    let small = weave_bytes(s.w, s.h);
+    let l = leaf(r, s)?;
+    pane(r, l, "focus")?;
+    pane(r, l, "zoom")?;
+    until(r, s, "zoomed", |s| weave_bytes(s.w, s.h) > small)?;
+    let big = weave_bytes(s.w, s.h);
+    let mut held = Vec::new();
+    map_until_refused(r, s, &mut held)?;
+    check(!held.is_empty(), "the same pixels are not mapped twice")?;
+    map_until_refused(r, beside, &mut held)?;
+    pane(r, l, "zoom")?;
+    until(r, s, "back in its pane", |s| weave_bytes(s.w, s.h) < big)?;
+    check(
+        weave_bytes(s.w, s.h) >= weave_bytes(beside.w, beside.h),
+        "there was room beside the old pixels",
+    )?;
+    check(s.is_drawable(), "a resize without room lost the pixels")?;
+    paint(s)
+}
+// Of the two kinds of surface, each in turn.
+fn no_room_beside(r: &EventRing) -> Result {
+    let mut a = Surface::open_storage_on(r, 640, 400).map_err(|_| "roomless A")?;
+    let al = leaf(r, &a)?;
+    pane(r, al, "focus")?;
+    until(r, &mut a, "A has a pane", |s| (s.w, s.h) != (640, 400))?;
+    let whole = weave_bytes(a.w, a.h);
+    pane(r, al, "split h")?;
+    let mut b = Surface::open_on(r, 640, 400).map_err(|_| "roomless B")?;
+    until(r, &mut b, "B has a pane", |s| (s.w, s.h) != (640, 400))?;
+    until(r, &mut a, "A makes way for B", |s| weave_bytes(s.w, s.h) < whole)?;
+    shrinks_without_room(r, &mut a, &b)?;
+    shrinks_without_room(r, &mut b, &a)?;
+    libthyla_rs::println!("STORAGE resize without room for both sizes PASS");
+    Ok(())
+}
 pub fn run() -> i64 {
     match run_inner() {
         Ok(()) => {
@@ -253,9 +322,8 @@ pub fn run() -> i64 {
     }
 }
 
-// The weave share is deliberately consume-once. Open a raw owned surface to
-// retain ITS single mapped fid; opening a second weave fid of a libtapestry
-// Surface cannot claim the already-consumed share a second time.
+// A raw owned surface keeps the mapped fids of generations that have gone, which a
+// libtapestry Surface closes.
 struct RawSurface {
     id: u32,
     ctl: File,

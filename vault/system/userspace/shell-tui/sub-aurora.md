@@ -34,7 +34,7 @@ stands), the fullscreen surface, its FRAME heartbeat, then the chords and
 gaps. The new surface's size is adopted as a reweave's is: the grid is
 re-derived, the terminal resized, the window size written, and the next
 present is a full frame. Past the horizon aurora exits 1. A resize refused for want of memory
-(`NoRoom`) leaves the console at the size it was; any other error on
+(`NoRoom`) leaves the console at the size it was and repaints every row; any other error on
 the stream still exits as before. No host test reaches the loop; the runtime
 witness is `ls-gpu-sever` with the keeper's restart leg (M86 e).
 

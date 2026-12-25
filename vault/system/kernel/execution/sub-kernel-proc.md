@@ -10,7 +10,7 @@ validated-by: [gate-smp]
 locks: [lock-proc-table]
 design: ["docs/ARCHITECTURE.md", "docs/IDENTITY-DESIGN.md", "docs/LINEAGE.md"]
 created: 2026-08-01
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Session posting ownership
 
@@ -623,7 +623,7 @@ a masked-window lever.
 
 **The fid payer (FT-3a2).** `Proc.fid_payer` follows `account`: the record its 9P walks are charged to (ARCH 21.12 part 5, [[sub-kernel-ninep-client]]), NULL until the first walk installs it by CAS. It holds one reference, which `proc_free` drops before the account's; slots still charged keep the record, and so the account, alive past the Proc.
 
-**The voucher maker (MM-2c).** `Proc.voucher_maker` follows `fid_payer`: what the program has set aside in vouchers over all its connections, NULL until its first one ([[sub-kernel-voucher]]). `proc_vouchers_end` gives back what is left at the last thread's exit and at exec, whose new image does not know the numbers. `sizeof(struct Proc)` is 536.
+**The voucher maker (MM-2c).** `Proc.voucher_maker` follows `fid_payer`: what the program has set aside in vouchers over all its connections, NULL until its first one ([[sub-kernel-voucher]]). `proc_vouchers_end` gives back what is left at the last thread's exit and at exec (in `proc_exec_replace`, after the swap), whose new image does not know the numbers. `sizeof(struct Proc)` is 560.
 
 ## Data structures
 

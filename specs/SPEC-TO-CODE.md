@@ -3389,7 +3389,10 @@ each fire their named invariant (`premature_reuse` → RecycleGate,
 `map_after_retire` → NoStaleMap, `drain_skipped` → NoTornCompose,
 `blit_during_fill`/`fill_during_blit` → NoStaleCompose, `readback_free` →
 NoTornReadback, `punbind_skipped`/`pdrain_skipped` → NoTornPresentable).
-Gate: `specs/check-tapestry.sh` (6 clean + 10 buggy; the composed pair now
+`ALLOW_ASK_AGAIN` (2026-12-25) adds `MapRefused` (kernel `weft_map_claimed`'s
+refusals, all after the share is taken) and `AskAgain` (tapestryd `share_anew`);
+with it off the counts above must not move.
+Gate: `specs/check-tapestry.sh` (7 clean + 10 buggy; the composed pair now
 pinned at 94680, the presentable pair at its first-measurement counts).
 
 ### The C-1 composed extension (model-first; no impl site yet)

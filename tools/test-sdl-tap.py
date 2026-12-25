@@ -11,6 +11,10 @@ MUTANTS = {     # what the client would do wrong; 'other-end' moves the Rust end
     'wraps': ('    if (h != 0 && row > UINT64_MAX / 4 / h)\n        return UINT64_MAX;\n', ''),
     'short-word': ('for (int shift = 60;', 'for (int shift = 56;'),
     'no-room-is-fatal': ('rc == -ENOMEM ? -3 : -1', '-1'),
+    'holds-both': ('    if (va == 0) {\n', '    if (0) {\n'),
+    'gives-up-for-anything': ('    if (va == 0) {\n', '    if (va <= 0) {\n'),
+    'keeps-the-refused': ('    if (va <= 0) {\n        t_close(*fd);\n        return 0;', '    if (va <= 0) {\n        return 0;'),
+    'names-the-old': ('        t->weave_fd = -1;\n        t->map_va = 0;\n', '        t->weave_fd = -1;\n'),
     'resize-unpaid': ('long rc = tap_write_funded(t->ctl, w, h, cmd, p);', 'long rc = t_write(t->ctl, cmd, (size_t)(p - cmd));'),
 }
 p = argparse.ArgumentParser(description=__doc__)

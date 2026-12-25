@@ -886,7 +886,8 @@ impl Surface {
     /// re-derive layout, then repaint). On ANY Ok return from a CONFIGURE
     /// the caller must fully repaint + present. `Err(Busy)` means the
     /// offer went stale mid-ack -- keep draining events; a newer
-    /// CONFIGURE carries the current offer. `Err(NoRoom)`: the surface stays as it was.
+    /// CONFIGURE carries the current offer. `Err(NoRoom)`: the surface keeps its size
+    /// and pixels, and wants the full repaint too: it was a CONFIGURE all the same.
     pub fn handle_configure(&mut self, ev: &Event) -> Result<bool, TapError> {
         if ev.kind != TEV_CONFIGURE {
             return Ok(false);
@@ -905,8 +906,13 @@ impl Surface {
             }
             return Ok(false);
         }
-        self.reweave(cw, ch, ev.code)?;
-        Ok(true)
+        let r = self.reweave(cw, ch, ev.code);
+        if matches!(r, Err(TapError::NoRoom)) {
+            // Declined, so nothing else marks what the compositor may have skipped
+            // (GPU-DESIGN 4.5.8b).
+            self.invalidate_slots();
+        }
+        r.map(|()| true)
     }
 
     /// Ack a resize offer and swap onto the new weave generation:
@@ -920,9 +926,8 @@ impl Surface {
     /// generation is untouched.
     ///
     /// A failure AFTER a successful ack (map/open trouble) leaves the
-    /// server on the new generation with this client still holding the
-    /// old mapping: presents would show the new generation's zeroed
-    /// slots. Callers treat an error as fatal for the surface unless it is
+    /// server on the new generation and this surface with no pixels.
+    /// Callers treat an error as fatal for the surface unless it is
     /// `Busy` or `NoRoom`, except on a storage surface, which stands: it keeps its old
     /// pixels when the compositor refused, and has none when the new ones could not
     /// be mapped, until the next CONFIGURE or the next hide and reveal.
@@ -951,7 +956,7 @@ impl Surface {
         match self.install_weave(Some((w,h))) {
             // The new pixels did not fit beside the old, which are no use to
             // the new generation: give those back and ask once more.
-            Err(TapError::Map) if self.storage_enabled => {
+            Err(TapError::Map) => {
                 self.unmap();
                 self.w=w; self.h=h; self.stride=w*4;
                 self.install_weave(Some((w,h)))
@@ -960,11 +965,13 @@ impl Surface {
         }
     }
 
-    /// Close the pixel fids; their clunk gives the mapping back.
+    /// Close the pixel fids; their clunk gives the mapping back. The present fid is one of
+    /// them on a storage surface alone, where each generation has its own.
     fn unmap(&mut self) {
         self.map_va=0; self.storage_ready=false; self.invalidate_slots();
-        for fd in [&mut self.weave_fd, &mut self.present_fd] {
-            let old=core::mem::replace(fd,-1);
+        let weave = core::mem::replace(&mut self.weave_fd, -1);
+        let present = if self.storage_enabled { core::mem::replace(&mut self.present_fd, -1) } else { -1 };
+        for old in [weave, present] {
             if old >= 0 { unsafe { t_close(old) }; }
         }
     }

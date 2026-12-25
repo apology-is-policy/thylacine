@@ -9,13 +9,15 @@
 #include <thyla/syscall.h>
 #include "thyla_tap.c"
 
-enum { ROOT = 40, CTL, WEAVE, PRESENT, EVENT };
+enum { ROOT = 40, CTL, PRESENT, EVENT, WEAVE };     /* and every later weave fid its own number */
 #define ID 0x00ab00000000cdefull
 static char line[128];          /* the last ctl line */
 static int  lines, open_vouchers, made, checks;
 static long refuse, answer;     /* what VOUCHER_CREATE and the ctl write say; 0: yes */
 static uint64_t aside;          /* bytes of the open voucher */
 static uint32_t geom_w, geom_h;
+static int  weaves, maps, room = 2;     /* weave fids open, mappings, and how many the kernel has room for */
+static char held[256];                  /* by fid: open, and 2 when mapped too */
 
 long t_open(long from, const char *path, unsigned long n, unsigned long mode)
 {
@@ -25,14 +27,32 @@ long t_open(long from, const char *path, unsigned long n, unsigned long mode)
     if (n == 11 && !memcmp(path, "surface/new", 11)) return CTL;
     assert(n > 10 && !memcmp(path, "surface/7/", 10));
     path += 10; n -= 10;
-    return n == 5 && !memcmp(path, "weave", 5) ? WEAVE : n == 7 && !memcmp(path, "present", 7) ? PRESENT : EVENT;
+    if (n == 5 && !memcmp(path, "weave", 5)) {
+        long fd = WEAVE;
+        while (held[fd]) fd++;
+        assert(fd < (long)sizeof(held) - 1);
+        held[fd] = 1; weaves++;
+        return fd;
+    }
+    return n == 7 && !memcmp(path, "present", 7) ? PRESENT : EVENT;
 }
-long t_close(long fd) { assert(fd >= ROOT && fd <= EVENT); return 0; }
-long t_weft_map(long fd, unsigned long flags) { assert(fd == WEAVE && !flags); return 0x100000; }
+long t_close(long fd)
+{
+    assert(fd >= ROOT && fd < (long)sizeof(held));
+    if (fd >= WEAVE) { assert(held[fd]); weaves--; maps -= held[fd] == 2; held[fd] = 0; }
+    return 0;
+}
+long t_weft_map(long fd, unsigned long flags)
+{
+    assert(fd >= WEAVE && held[fd] == 1 && !flags);
+    if (maps >= room) return -ENOMEM;
+    held[fd] = 2; maps++;
+    return 0x100000 * fd;
+}
 long t_read(long fd, void *buf, unsigned long cap)
 {
     if (fd == CTL) return snprintf(buf, cap, "7");
-    assert(fd == WEAVE);
+    assert(fd >= WEAVE && held[fd]);
     return snprintf(buf, cap, "%u %u %u %u 3 b8g8r8a8", geom_w, geom_h, geom_w * 4, geom_w * 4 * geom_h);
 }
 long t_write(long fd, const void *buf, unsigned long n)
@@ -63,6 +83,7 @@ long t_account(long who, unsigned long op, void *rec, unsigned long size)
 static int start(ThylaTap *t, uint32_t w, uint32_t h)
 {
     lines = made = 0; line[0] = 0; aside = 0; geom_w = w; geom_h = h;
+    memset(held, 0, sizeof(held)); weaves = maps = 0;       /* whatever the last window left */
     return thyla_tap_open(t, w, h);
 }
 int main(void)
@@ -80,9 +101,24 @@ int main(void)
     answer = -EIO;    C(thyla_tap_reweave(&t, 640, 400, 1) == -1 && open_vouchers == 0);
     /* No room for the new size: not fatal, and the window is as it was. */
     answer = -ENOMEM; C(thyla_tap_reweave(&t, 640, 400, 1) == -3 && open_vouchers == 0);
-    C(t.w == 1025 && t.h == 1 && t.weave_fd == WEAVE && t.map_va);
+    C(t.w == 1025 && t.h == 1 && held[t.weave_fd] == 2 && t.map_va);
+    C(weaves == 1 && maps == 1);
+    thyla_tap_close(&t); C(weaves == 0 && maps == 0);
     C(start(&t, 640, 400) == -1 && open_vouchers == 0);
     answer = 0;
+
+    /* Room for one mapping: the old pixels make way for the new. */
+    C(start(&t, 640, 400) == 0 && maps == 1);
+    room = 1; geom_w = 800; geom_h = 600;
+    C(thyla_tap_reweave(&t, 800, 600, 2) == 0 && t.w == 800 && t.h == 600 && t.stride == 3200);
+    C(weaves == 1 && maps == 1 && held[t.weave_fd] == 2 && t.map_va == 0x100000ull * (uint64_t)t.weave_fd);
+    /* Geometry of another size is no lack of room: the old stay. */
+    C(thyla_tap_reweave(&t, 640, 400, 3) == -1 && t.map_va && t.w == 800 && weaves == 1 && maps == 1);
+    /* Not even the new alone: no pixels, and nothing names the old. */
+    room = 0; geom_w = 640; geom_h = 400;
+    C(thyla_tap_reweave(&t, 640, 400, 4) == -1 && !t.map_va && t.weave_fd == -1 && weaves == 0 && maps == 0);
+    thyla_tap_close(&t);
+    room = 2;
 
     /* No voucher to be had here: the line goes without the word. */
     const long none[] = { -EBADF, -ENOSPC, -EAGAIN };

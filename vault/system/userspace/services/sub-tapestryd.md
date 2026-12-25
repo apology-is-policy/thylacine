@@ -12,7 +12,7 @@ hazards: [haz-driver-panic-dos]
 abis: []
 design: ["docs/TAPESTRY.md", "docs/AURORA-CONFIG.md"]
 created: 2026-08-02
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## The serve loop asks Lictor only on news (November 18, operator vote 147)
 
@@ -987,10 +987,18 @@ The weave lifecycle, which is the spec's state machine as built
 | `RetireDisplaced` | `present`'s tail | the first post-fence present drops the displaced generation |
 | `Destroy`/`ServerRelease` | `retire` / `release_gen` | the five-step teardown below |
 
-`armed` becomes real **lazily**, at the first `Tweft` (`weft_ensure` —
-the netd precedent): the share registers once and the stored id echoes
-thereafter. The spec's Map guard is indifferent to *when* registration
-happens; it cares only that retire disarms it.
+`armed` becomes real **lazily**, at a `Tweft` (`weft_ensure`), and anew at
+every one (`share_anew`, 2026-12-25): the last share is disarmed and another
+made. The kernel takes a share before it asks whether the program has room
+for the mapping, and does not tell this server of a refusal, so an id given
+out twice was good for nothing the second time, and a tile whose new pixels
+did not fit beside the old stayed blank until it was hidden and shown
+(S29-469). A program can so map its own pixels more than once; each mapping
+counts against its own bound. The same goes for a GPU buffer and for a
+command ring, and the broker does it by itself for the host's memory. netd's
+flow rings and nocturned's audio rings keep their one share, because one
+mapping alone may drive them. The spec's Map guard is indifferent to *when*
+registration happens; it cares only that retire disarms the last share.
 
 The weave is **zeroed at allocation** — a DMA chunk must never leak a
 prior occupant's bytes into a client mapping. It is triple-buffered: one
@@ -1142,7 +1150,7 @@ The CS ring proper lives past `WARP_RING_HDR` (`0x40`). A ring is capped
 at `WARP_RING_MAX` (1 MiB) and refused if zero, unaligned, over-max, at a
 `ring_idx >= 64`, or duplicating a live index (`wring_mint`). Mint zeroes
 `head/tail/seq` and parks `idle=1`. The Tweft share is lazy — minted at
-the first `Tweft` (the `weft_ensure` precedent) and disarmed at teardown
+each `Tweft` (`share_anew`) and disarmed at teardown
 BEFORE any backing free, so a client's live mapping survives via the #847
 dual count (`wring_teardown`). Rings issue no device fences at V-3a (no
 submit lands, the device never DMAs a ring blob), so no wedge posture
@@ -1598,7 +1606,7 @@ consent, and a heap row of 1024 BO slots allocated at mint.
 
 `WarpBo`: a kernel-minted GPU-BO DMA chunk attached as the backing of a
 device-global 3D resource and shared to the client by `Tweft`. The
-share is minted lazily and **disarmed at retire before any backing is
+share is minted at each `Tweft` and **disarmed at retire before any backing is
 freed** — the same ordering as the weave.
 
 Two counters deserve care. `fence_signaled` is a **dense per-context

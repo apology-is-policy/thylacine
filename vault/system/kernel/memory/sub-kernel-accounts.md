@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/SHARED-MEMORY-ACCOUNTING.md"]
 created: 2026-11-03
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -103,7 +103,8 @@ limit is not asked, and the pool's size does not stand in for it, because `used`
 never came out of the pool. The pool is charged beside it (`capacity_charge`, so it reclaims and refuses
 as for any other page) and holds the charge until the pages are given back or their block is freed:
 `account_sponsor_reserved` takes a block's pages from reserved to used in one hold of the tree lock and
-marks the block `PG_USER`. `account_pool_share` counts what is reserved, so the ledger still equals the pool. An account that dies with
+marks the block `PG_USER`. The limits are asked before the pool, so while a full pool reclaims for one
+reservation another under the same limit can be refused for room that nobody takes in the end. `account_pool_share` counts what is reserved, so the ledger still equals the pool. An account that dies with
 pages reserved is counted in `account_unpaired`.
 
 ## Concurrency

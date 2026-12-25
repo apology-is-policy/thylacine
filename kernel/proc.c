@@ -6078,6 +6078,7 @@ void proc_exec_replace(struct Proc *p, struct AddrSpace *nas, u32 new_pheno) {
         proc_table_lock_release(s);
     }
     pts_interaction_wake(&wakes);
+    proc_vouchers_end(p);       // their numbers went with the old image
 
     // Design D (VIVARIUM 13.10.4): the ONE store of the new image's phenotype,
     // here in the infallible commit region and nowhere earlier. Before the

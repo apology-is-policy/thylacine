@@ -6,6 +6,7 @@ models: [sub-tapestryd, sub-kernel-weft]
 pins: [inv-i40]
 cfgs:
   - "tapestry_present.cfg -- clean: destroy + reweave both enabled, 5413 states"
+  - "tapestry_present_ask_again.cfg -- clean: a map that is refused, and a client that asks for the pixels again whatever became of the last map"
   - "tapestry_present_liveness.cfg -- EventuallyRetired: a destroy always drains to gone"
   - "tapestry_present_buggy_premature_reuse.cfg -- RecycleGate violated: the slot recycles at submit-ack, not at the terminal CQE"
   - "tapestry_present_buggy_retire_during_transfer.cfg -- NoTornScanout violated: the destroy path frees pages the host is still reading"
@@ -13,7 +14,7 @@ cfgs:
   - "tapestry_present_buggy_map_after_retire.cfg -- NoStaleMap violated: a claim token resolves against a retiring weave"
 gate: "any change to the retire ordering, the reweave fence, or the present completion model — above all, any move to a pipelined controlq"
 created: 2026-08-02
-updated: 2026-08-02
+updated: 2026-12-25
 ---
 ## Abstraction
 
@@ -49,7 +50,8 @@ they are in.
 |---|---|
 | `WeaveFirst` | `tapestryd server.rs::Comp::create` → `alloc_weave` — DMA create + map + zero + `RESOURCE_CREATE_2D` + whole-weave `ATTACH_BACKING` |
 | `Reweave` | `Comp::resize_ack` — mint the new generation first, displace the old |
-| the arming half of `Map` | `Comp::weft_ensure` — `t_weft_share` once, the stored id echoed thereafter (lazy, at the first `Tweft`) |
+| the arming half of `Map`, and `AskAgain` | `Comp::weft_ensure` → `share_anew` — at every `Tweft` the last share is disarmed and a new one made |
+| `MapRefused` | kernel `weft_map_claimed` — the share is taken before the claims, the gap and the shared-in bound are asked |
 | `Submit` / `Complete` | `Conn::present` — validate → `transfer` → `flush` → `Rwrite`, all inside one dispatch |
 | `RetireDisplaced` | `present`'s tail — the first post-fence present drops the displaced generation |
 | `Destroy` / `ServerRelease` | `Comp::retire` and `Comp::release_gen` — the five-step order |

@@ -576,8 +576,8 @@ impl ChromeSet {
                         TEV_CONFIGURE => {
                             relayout = true;
                             match t.surf.handle_configure(&e) {
-                                Ok(_) => t.dirty = true,
-                                Err(TapError::Busy | TapError::NoRoom) => {}
+                                Ok(_) | Err(TapError::NoRoom) => t.dirty = true,
+                                Err(TapError::Busy) => {}
                                 Err(_) => t.dead = true,
                             }
                         }

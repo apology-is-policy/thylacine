@@ -761,7 +761,12 @@ Wayland-xdg-shell-class (configure/ack, serialized), realized Thylacine-shaped:
    fid carries no stale binding cache; the old weave fid is clunked as its
    presents drain. The `resize`-ack `Rwrite` reply completes only AFTER g2 is
    allocated (§18.12 R2-F5), so the client's fresh-fid re-open is guaranteed to
-   bind g2 and never resolve to g1.
+   bind g2 and never resolve to g1. The kernel may still refuse the mapping: the
+   program has no room for the new pixels beside the old. The client then closes the
+   old mapping, which g2 has no use for, and asks once more on another fresh fid; only
+   if that is refused as well does the surface have no pixels. A share is good for one
+   mapping, refused or not, and tapestryd is not told which it was, so every `Tweft` for a
+   weave or a GPU buffer gets a new share, and the one before can no longer be claimed.
 3. The client's first present into the new weave **completes** (its terminal
    CQE — the first frame has transferred) and tapestryd then switches scanout
    composition (`SET_SCANOUT`) to it (§18.11 F16 aligns this with the spec's
@@ -1095,9 +1100,9 @@ carries all its devices" binding is realized transport-shifted (PCI, per
 the G-1 rule). gpud retired (absorbed). Stage-0 realization notes: the
 present engine is SYNCHRONOUS (the quiesce set is empty at every retire
 by construction — the pipelined-controlq G-6 lift must land a real drain
-first, the recorded SPEC-TO-CODE obligation); the Tweft mint is lazy +
-idempotent per surface (`armed` at first Tweft; the Map guard is timing-
-indifferent); a retired surface's event stream ends in EOF (the
+first, the recorded SPEC-TO-CODE obligation); the Tweft mint is lazy
+(`armed` at the Tweft; the Map guard is timing-indifferent) and, since
+2026-12-25, new at every Tweft (§18.3 step 2); a retired surface's event stream ends in EOF (the
 queued-CLOSE record rides the pane layer, G-6); client event reads are
 single-shot re-armed (the multishot + provided-buffer-pool client lift
 is a G-6 seam; §18.4's multishot idiom stands as the design). The

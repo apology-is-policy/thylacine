@@ -181,6 +181,11 @@ acknowledged and maps nothing. A resident surface can lack a mapping too: when a
 new generation does not fit beside the old, `reweave_once` closes the old one
 (`unmap`) and maps once more, and if that fails the surface stands with no
 pixels until its next CONFIGURE, of the same size included, or its next reveal.
+A surface without storage maps once more too, and there a second refusal is its
+end. Until 2026-12-25 the second request could not succeed, because the
+compositor repeated a share that the first had used up ([[sub-tapestryd]]). The
+probe `kaua-term-probe --storage` fills its own shared-in bound and shrinks one
+surface of each kind (scenario `tapestry-storage`).
 Host test
 `a_suspend_offer_is_taken_ahead_of_a_size_offer_and_nothing_else_moves`, two
 mutants, each red.
@@ -466,7 +471,8 @@ it means a resize offer went stale and the caller should keep draining.
 the compositor had no memory, before anything changed. After a resize the surface keeps its size, its
 pixels and the standing offer, as one that never acks does (TAPESTRY.md 18.3), so the console
 renderers, the chrome sets and `gallery` go on where they took every error but `Busy` for the
-surface's end; a tile of a session says that its new size is unavailable, as before.
+surface's end; a tile of a session says that its new size is unavailable, as before. It was a
+CONFIGURE all the same, so `handle_configure` invalidates every slot and the caller repaints.
 
 `Mint` (internal) is what `create` mints: `Content`, `Chrome(pane_id)`,
 `Menu`, `Status`, or `Claim(token)`.

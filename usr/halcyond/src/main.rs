@@ -1882,8 +1882,9 @@ pub extern "C" fn rs_main() -> i64 {
                 }
                 TEV_CONFIGURE => {
                     match surf.handle_configure(&e) {
-                        Ok(false) => {
-                            dirty = true; // same-size redraw request
+                        // The same size asked for again, or another that was declined.
+                        Ok(false) | Err(TapError::NoRoom) => {
+                            dirty = true;
                             relayout = true; // a structural relayout fanned it
                         }
                         Ok(true) => {
@@ -1897,7 +1898,7 @@ pub extern "C" fn rs_main() -> i64 {
                             dirty = true;
                             relayout = true;
                         }
-                        Err(TapError::Busy | TapError::NoRoom) => {}
+                        Err(TapError::Busy) => {}
                         Err(TapError::Gone) => {
                             console = console_gone(&ring, &mut chrome, &mut menus, &mut status, &mut rail);
                             continue 'pass;

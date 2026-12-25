@@ -142,7 +142,8 @@ int thyla_tap_open_within(ThylaTap *t, uint32_t w, uint32_t h,
  * weave generation. Returns 0, -2 on a stale serial (E_AGAIN — drain
  * events, a newer CONFIGURE carries the current offer), -3 when there is no
  * memory for the new size (the program's account or the compositor refused:
- * the surface is as it was, and the offer stands), -1 fatal. */
+ * the surface is as it was, and the offer stands), -1 fatal: the surface may
+ * then have no pixels, with map_va 0. */
 int thyla_tap_reweave(ThylaTap *t, uint32_t w, uint32_t h, uint16_t serial);
 
 /* Request the compositor RETIRE this surface (ctl "destroy"). tapestryd

@@ -12,7 +12,7 @@ hazards: []
 abis: [abi-memory-account]
 design: ["docs/SHARED-MEMORY-ACCOUNTING.md"]
 created: 2026-12-24
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -133,5 +133,5 @@ Votes 47, 48 and 77 for the interface; MM-2 step (c), December 24.
 
 `voucher.*` (six, the core), `devsrv.vouchers_cross_a_connection` (both ends, every refusal and
 what it gives back, an allowance that goes on the way to the handle, a handle closed at once), `devsrv.vouchers_end_with_their_maker` (a file of a 9P session as the end, an
-exit), `dma_map.plan_is_what_an_object_takes`. `/capacity-probe vouchers`, which joey runs once the
+exit), `proc.exec_waits_for_exiting_peer` (an exec), `dma_map.plan_is_what_an_object_takes`. `/capacity-probe vouchers`, which joey runs once the
 disk is the root, has the records, a payer named by its handle, and an exec.

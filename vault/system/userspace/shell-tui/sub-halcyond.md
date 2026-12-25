@@ -223,7 +223,7 @@ owner's wiring is guest code with no host test.
 
 A resize that the program's account or the compositor refuses for want of memory (`TapError::NoRoom`,
 [[sub-libtapestry]]) changes nothing: the console, the chrome bars, the menu, the status line and the
-rail keep the pixels they have, and the compositor fits them into the pane. A session's tile keeps them too,
+rail keep the size they have and paint it again, and the compositor fits it into the pane. A session's tile does too,
 and the status line says `TILE DISPLAY UNAVAILABLE`.
 
 ## Compositor gone: the console renderer re-attaches (December 15, M86 d)

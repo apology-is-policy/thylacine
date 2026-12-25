@@ -272,7 +272,10 @@ static void THYLACINE_HandleEvent(SDL_Window *window, SDL_WindowData *wd,
             } else if (rc == -1) {
                 /* Any other reweave failure is fatal for the surface (the
                  * libtapestry contract); tell the app to close -- unless the
-                 * compositor is gone, which PumpEvents re-attaches. */
+                 * compositor is gone, which PumpEvents re-attaches. The
+                 * window's surface names the old pixels, which may have been
+                 * given back for the new ones. */
+                window->surface_valid = SDL_FALSE;
                 if (!THYLACINE_Gone(wd, THYLACINE_GONE_VERDICT_MS)) {
                     SDL_SendWindowEvent(window, SDL_WINDOWEVENT_CLOSE, 0, 0);
                 }

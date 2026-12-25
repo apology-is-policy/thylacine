@@ -148,6 +148,7 @@
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
 #include <thylacine/syscall.h>
+#include <thylacine/voucher.h>
 
 // ---------------------------------------------------------------------------
 // thread.create_user_ctx_layout
@@ -1101,6 +1102,7 @@ static struct Thread    *volatile g_ewp_peer;
 static struct AddrSpace *volatile g_ewp_old;
 static volatile bool g_ewp_ready, g_ewp_setup_failed, g_ewp_swapped, g_ewp_abandoned;
 static volatile int  g_ewp_count_after;
+static volatile bool g_ewp_maker_had, g_ewp_maker_left;     // the old image's vouchers (voucher.h)
 
 // The exec'ing thread. Its peer is FABRICATED: created, never readied, and
 // committed EXITING with on_cpu raised under the lock -- the state a real
@@ -1140,7 +1142,10 @@ static void ewp_entry(void *arg) {
         exits("abandoned");
     }
 
+    p->voucher_maker = voucher_maker_new();
+    g_ewp_maker_had  = p->voucher_maker != NULL;
     proc_exec_replace(p, nas, p->phenotype);
+    g_ewp_maker_left = p->voucher_maker != NULL;
     g_ewp_swapped = true;
     s = proc_threads_lock(p);
     g_ewp_count_after = p->thread_count;
@@ -1160,6 +1165,7 @@ void test_proc_exec_waits_for_exiting_peer(void) {
     g_ewp_peer = NULL;
     g_ewp_old  = NULL;
     g_ewp_ready = g_ewp_setup_failed = g_ewp_swapped = g_ewp_abandoned = false;
+    g_ewp_maker_had = g_ewp_maker_left = false;
     g_ewp_count_after = -1;
     u64 waits0 = proc_exec_peer_waits_for_test();
 
@@ -1203,6 +1209,7 @@ void test_proc_exec_waits_for_exiting_peer(void) {
     TEST_ASSERT(waited, "exec found the peer not yet freed and waited");
     TEST_ASSERT(g_ewp_swapped, "exec finished once the peer was freed");
     TEST_EXPECT_EQ(g_ewp_count_after, 1, "the new image starts alone");
+    TEST_ASSERT(g_ewp_maker_had && !g_ewp_maker_left, "and without the old one's vouchers");
 }
 
 // ---------------------------------------------------------------------------

@@ -218,15 +218,14 @@ fn show(surf: &mut Surface, path: &str, title: &str, raster: &Raster) -> Result<
             // invalidating the slots). Either Ok obliges a full repaint +
             // present (libtapestry's contract). Every present paints the FULL
             // buffer, so the multi-slot rotation caveat (GPU-DESIGN 4.5.8b) never
-            // applies -- no partial rect relies on stale slot content. Busy
-            // means the offer went stale mid-ack: drop it, a newer CONFIGURE
-            // carries the live geometry.
+            // applies -- no partial rect relies on stale slot content. NoRoom
+            // keeps the size and wants the same repaint. Busy means the offer
+            // went stale mid-ack: drop it, a newer CONFIGURE carries the live
+            // geometry.
             TEV_CONFIGURE => match surf.handle_configure(&ev) {
-                Ok(changed) => {
-                    if changed {
-                        dw = surf.w;
-                        dh = surf.h;
-                    }
+                Ok(_) | Err(TapError::NoRoom) => {
+                    dw = surf.w;
+                    dh = surf.h;
                     let _ = gallery::paint(surf.pixels(), dw, dh, &raster.argb, raster.w, raster.h);
                     match present_retrying(surf) {
                         Ok(()) => {}
@@ -237,7 +236,7 @@ fn show(surf: &mut Surface, path: &str, title: &str, raster: &Raster) -> Result<
                         }
                     }
                 }
-                Err(TapError::Busy | TapError::NoRoom) => {}
+                Err(TapError::Busy) => {}
                 Err(TapError::Gone) => return Err(Gone),
                 Err(e) => {
                     eprintln!("gallery: configure failed: {:?}", e);

@@ -76,7 +76,9 @@ word `fund=`, and closes the voucher after the answer, whatever it was. It is [[
 `send_funded` in C. A refused reservation fails the open or the reweave with nothing
 sent. A reweave that is refused for want of memory, there or by the compositor, answers -3 and not the
 fatal -1: nothing has changed, so the window keeps its size and declines the offer as a window of a
-fixed size does, where the program was told to close before (2026-12-25). Only `EBADF`, `ENOSPC` and `EAGAIN` from the voucher send the line without the word.
+fixed size does, where the program was told to close before (2026-12-25). When the kernel refuses to
+map the new pixels beside the old, the old go and the map is asked for once more; refused again, the
+window has no pixels (`map_va` 0, SDL's window surface no longer valid) and the program is told to close. Only `EBADF`, `ENOSPC` and `EAGAIN` from the voucher send the line without the word.
 `THYLA_WEAVE_SLOTS` and the word's form are [[sub-libhalcyon]]'s `fund`, and
 `tools/test-sdl-tap.py` fails the build when one end moves alone. In the guest `sdl-probe`
 reads its account before, during and after its window (scenario `tapestry-storage`).

@@ -382,6 +382,29 @@ int thyla_tap_frame(ThylaTap *t, int on)
     return t_write(t->ctl, "frame off", 9) < 0 ? -1 : 0;
 }
 
+/* The weave the server has now, mapped: *fd and its geometry. 0 when the kernel refused the
+ * mapping, -1 for anything else that is wrong; nothing is open then. */
+static long tap_map_weave(const ThylaTap *t, uint32_t w, uint32_t h, long *fd,
+                          uint64_t *slot_stride)
+{
+    uint32_t gw, gh, stride, nslots;
+    long va;
+    *fd = tap_open_leaf(t, "weave", T_OREAD);
+    if (*fd < 0)
+        return -1;
+    if (tap_read_geom(*fd, &gw, &gh, &stride, slot_stride, &nslots) ||
+        gw != w || gh != h || stride != w * 4 || nslots != t->nslots) {
+        t_close(*fd);
+        return -1;
+    }
+    va = t_weft_map(*fd, 0);
+    if (va <= 0) {
+        t_close(*fd);
+        return 0;
+    }
+    return va;
+}
+
 int thyla_tap_reweave(ThylaTap *t, uint32_t w, uint32_t h, uint16_t serial)
 {
     /* resize W H <serial>: the Rwrite is the server's generation fence. */
@@ -403,27 +426,26 @@ int thyla_tap_reweave(ThylaTap *t, uint32_t w, uint32_t h, uint16_t serial)
     /* Fresh weave fid (the old fid's kernel-side map binding is pinned to
      * the old generation); map new BEFORE clunking old so the client stays
      * mapped throughout. */
-    long new_fd = tap_open_leaf(t, "weave", T_OREAD);
-    if (new_fd < 0)
-        return -1;
-    uint32_t gw, gh, stride, nslots;
+    long new_fd;
     uint64_t slot_stride;
-    if (tap_read_geom(new_fd, &gw, &gh, &stride, &slot_stride, &nslots) ||
-        gw != w || gh != h || stride != w * 4 || nslots != t->nslots) {
-        t_close(new_fd);
-        return -1;
+    long va = tap_map_weave(t, w, h, &new_fd, &slot_stride);
+    if (va == 0) {
+        /* The new pixels did not fit beside the old, which are no use to
+         * the new generation: give those back and ask once more. */
+        t_close(t->weave_fd);
+        t->weave_fd = -1;
+        t->map_va = 0;
+        va = tap_map_weave(t, w, h, &new_fd, &slot_stride);
     }
-    long va = t_weft_map(new_fd, 0);
-    if (va <= 0) {
-        t_close(new_fd);
+    if (va <= 0)
         return -1;
-    }
-    t_close(t->weave_fd); /* drops the old generation's client mapping */
+    if (t->weave_fd >= 0)
+        t_close(t->weave_fd); /* drops the old generation's client mapping */
     t->weave_fd = new_fd;
     t->map_va = (uint64_t)va;
     t->w = w;
     t->h = h;
-    t->stride = stride;
+    t->stride = w * 4;
     t->slot_stride = slot_stride;
     return 0;
 }

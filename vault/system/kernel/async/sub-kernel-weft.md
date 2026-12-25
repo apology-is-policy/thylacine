@@ -17,7 +17,7 @@ design:
   - "docs/NET-THROUGHPUT.md"
   - "docs/reference/125-weft.md"
 created: 2026-08-02
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -525,9 +525,11 @@ hybrid split the orthodox 9P transport uses.
   caller; today's safety comes from the daemon copying.
 - **The reaper only sees observed deaths.** A client that maps and goes quiet is
   reclaimed at its own exit rather than at the grace.
-- **A transient allocation failure during map pins a flow to the copy path
+- **A map refused for want of memory pins a flow to the copy path
   permanently**, because the identifier was consumed but no binding installed and
-  the idempotent return re-reports it.
+  the idempotent return re-reports it. A flow's ring has one driver, so its server
+  gives out one share. The compositor's pixels and GPU buffers have no such rule, and
+  there every request has a share of its own ([[sub-tapestryd]], 2026-12-25).
 - **The mapping-Proc identity is a bare pid.** Sound while pids are monotonic and
   unreused, which is the tree-wide precedent: since thread-model C6 a pid is drawn
   once from the id space Procs and threads share (`proc_id_alloc`) and never

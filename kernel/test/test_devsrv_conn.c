@@ -1915,9 +1915,14 @@ void test_devsrv_vouchers_cross_a_connection(void) {
     s64 wide = sys_voucher_create_for_proc(c, f.ca, f.client_h, CLASS_ALLOC, 4u * PAGE_SIZE, &no);
     s64 fits = sys_voucher_create_for_proc(c, f.ca, f.client_h, CLASS_ALLOC, 2u * PAGE_SIZE, &no);
     s64 back = fits == 0 ? sys_voucher_close_for_proc(c, f.ca, f.client_h, no) : fits;
+    // The system's own programs are not, by this or by a full pool.
+    c->principal_id = PRINCIPAL_SYSTEM;
+    s64 theirs = sys_voucher_create_for_proc(c, f.ca, f.client_h, CLASS_ALLOC, 4u * PAGE_SIZE, &no);
+    if (theirs == 0) theirs = sys_voucher_close_for_proc(c, f.ca, f.client_h, no);
     c->page_budget = budget;
     c->principal_id = who;
     VE(wide == -T_E_NOMEM && fits == 0 && back == 0 && VE_HELD(f.ca) == 4u, "within its page budget, with the first");
+    VE(theirs == 0, "which binds nobody of the system's");
 
     VE(voucher_fund(c, f.client_h, FUND_WEAVE, id, PAGE_SIZE, &out) == -T_E_ACCES &&
        out.reason == REASON_PERMISSION_DENIED, "who may not make hardware memory may not make it here");
@@ -1933,6 +1938,14 @@ void test_devsrv_vouchers_cross_a_connection(void) {
     VE(copy >= 0, "in another Proc");
     VE(voucher_fund(c, copy, FUND_WEAVE, id, PAGE_SIZE, &out) == -T_E_ACCES &&
        out.reason == REASON_PERMISSION_DENIED, "is not the server's");
+    // A tag of 0 names nobody, on either side.
+    const u64 tag = c->stripes, owner = f.cn->server_stripes;
+    c->stripes = f.cn->server_stripes = 0;
+    s64 nobody = voucher_fund(c, copy, FUND_WEAVE, id, PAGE_SIZE, &out);
+    c->stripes = tag;
+    f.cn->server_stripes = owner;
+    if (nobody >= 0) (void)handle_close(c, (hidx_t)nobody);
+    VE(nobody == -T_E_ACCES, "nor anybody's when neither has a name");
     VE(voucher_fund(s, f.conn_stranger, FUND_WEAVE, id, PAGE_SIZE, &out) == -T_E_STALE &&
        out.reason == REASON_STALE_GRANT, "nor is the number good on another connection");
     VE(voucher_fund(s, f.conn, 3, id, PAGE_SIZE, &out) == -T_E_INVAL && out.reason == REASON_UNSUPPORTED_LAYOUT,

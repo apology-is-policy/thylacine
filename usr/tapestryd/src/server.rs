@@ -947,13 +947,30 @@ impl Tevent {
 // The surface table (the compositor's domain state).
 // =============================================================================
 
+/// A share is good for one SYS_WEFT_MAP, and that one may be refused: the program has no room
+/// for the mapping. This server is not told, so whoever asks again gets a share of its own,
+/// and the one before can no longer be claimed. Every mapping is counted against the program
+/// that has it. A flow's ring, which only one mapping may drive, is not given out like this.
+fn share_anew(last: &mut Option<u64>, va: u64, size: u64) -> Option<u64> {
+    if let Some(id) = last.take() {
+        let _ = unsafe { t_weft_unshare(id) };
+    }
+    let id = unsafe { t_weft_share(va, size) };
+    if id <= 0 {
+        say!("tapestryd: t_weft_share failed {}", id);
+        return None;
+    }
+    *last = Some(id as u64);
+    *last
+}
+
 /// The weave backing: one G-2 share-admissible DMA chunk (server-side
 /// handle + mapping + the lazily-minted share registration).
 struct Weave {
     handle: i64,
     va: u64,
     size: u64,
-    share_id: Option<u64>, // minted at the first Tweft (armed); idempotent
+    share_id: Option<u64>, // the last one given out (`share_anew`)
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -2578,7 +2595,7 @@ struct WarpBo {
     // plausible-looking base is what a future reader adds an offset to, which
     // now addresses another object's pages, because a GPU BO scatters.
     size: u64,
-    /// The lazy Tweft mint (the weft_ensure precedent); disarmed at retire
+    /// The last share given out (`share_anew`); disarmed at retire
     /// BEFORE any backing free (the R2-F5 ordering).
     share_id: Option<u64>,
     w: u32,
@@ -2635,9 +2652,9 @@ struct WarpRing {
     /// clears it.
     va: u64,
     size: u64,
-    /// The lazy Tweft mint (the weft_ensure precedent); disarmed at teardown
+    /// The last share given out (`share_anew`); disarmed at teardown
     /// BEFORE any backing free (I-7 #847: a client's live mapping survives).
-    /// A HOST3D ring's is the broker's, which disarms it at the retire.
+    /// None on a HOST3D ring: its shares are the broker's, which disarms the last at the retire.
     share_id: Option<u64>,
     /// Host shadow of the drained-to index (mirrors the blob's tail word).
     tail: u64,
@@ -2685,11 +2702,9 @@ struct WarpMem {
     pub_id: u32,
     /// The persistent-engine hostmem backing: the broker's mapping, named here
     /// by its resource id and size.
+    /// Its shares are the broker's, which disarms the last one at the retire BEFORE
+    /// the backing reclaim (I-7 #847: a client's live map survives via the park there).
     host3d: crate::gpu::HostObject,
-    /// The lazy Tweft mint (the weft_ensure precedent); the broker's, which
-    /// disarms it at the retire BEFORE the backing reclaim (I-7 #847: a client's
-    /// live map survives via the park there).
-    share_id: Option<u64>,
 }
 
 /// W-3c (WARP-WSI-DESIGN 4.1): a PRESENTABLE -- a venus swapchain image's
@@ -6057,22 +6072,12 @@ impl Comp {
         Ok(())
     }
 
-    /// The Tweft mint (the netd weft_ensure precedent): register the weave
-    /// once, echo the stored id thereafter. `armed` becomes TRUE here; the
+    /// The Tweft mint. `armed` becomes TRUE here, at every request; the
     /// kernel's claim consumes it (Map); retire disarms it (unshare).
     fn weft_ensure(&mut self, n: usize) -> Option<(u64, u32)> {
         let s = self.surf_mut(n)?;
         let w = s.weave.as_mut()?;
-        if let Some(id) = w.share_id {
-            return Some((id, w.size as u32));
-        }
-        let id = unsafe { t_weft_share(w.va, w.size) };
-        if id <= 0 {
-            say!("tapestryd: t_weft_share failed {}", id);
-            return None;
-        }
-        w.share_id = Some(id as u64);
-        Some((id as u64, w.size as u32))
+        Some((share_anew(&mut w.share_id, w.va, w.size)?, w.size as u32))
     }
 
     /// The resize ack `resize W H <serial>` (section 18.3; the spec's
@@ -13634,8 +13639,7 @@ impl Comp {
         }
     }
 
-    /// The BO Tweft mint (the weft_ensure precedent): share once, echo the
-    /// stored id thereafter.
+    /// The BO Tweft mint: a new share at every request (`share_anew`).
     fn wbo_weft_ensure(&mut self, bo_pub: u32, conn: u64) -> Option<(u64, u32)> {
         for c in self.warp_ctxs.iter_mut().flatten() {
             if c.owner_conn != conn || c.retiring {
@@ -13648,16 +13652,7 @@ impl Comp {
                 if b.dma_fd < 0 {
                     return None; // not built yet
                 }
-                if let Some(id) = b.share_id {
-                    return Some((id, b.size as u32));
-                }
-                let id = unsafe { t_weft_share(b.va, b.size) };
-                if id <= 0 {
-                    say!("tapestryd: warp t_weft_share failed {}", id);
-                    return None;
-                }
-                b.share_id = Some(id as u64);
-                return Some((id as u64, b.size as u32));
+                return Some((share_anew(&mut b.share_id, b.va, b.size)?, b.size as u32));
             }
         }
         None
@@ -13746,13 +13741,10 @@ impl Comp {
         Ok(())
     }
 
-    /// The ring Tweft mint (the weft_ensure precedent): share once, echo the
-    /// stored id thereafter. Lazy, exactly like `wbo_weft_ensure`.
+    /// The ring Tweft mint: a new share at every request, like `wbo_weft_ensure`.
+    /// The broker takes back the one before by itself.
     fn wring_weft_ensure(&mut self, ring_pub: u32, conn: u64) -> Option<(u64, u32)> {
         let r = Self::ring_among(&mut self.warp_ctxs, ring_pub, conn)?;
-        if let Some(id) = r.share_id {
-            return Some((id, r.size as u32));
-        }
         // A guest-blob ring shares its DMA backing (dma_fd >= 0). A Model B
         // HOST3D ring's mapping is the broker's, and so is its share, which the
         // claim routes to WEFT_BIND_HOSTMEM (weft.c, F1 arm), delivering the
@@ -13767,16 +13759,8 @@ impl Comp {
                 }
             },
             None if r.dma_fd < 0 => return None,
-            None => {
-                let id = unsafe { t_weft_share(r.va, r.size) };
-                if id <= 0 {
-                    say!("tapestryd: warp ring t_weft_share failed {}", id);
-                    return None;
-                }
-                id as u64
-            }
+            None => share_anew(&mut r.share_id, r.va, r.size)?,
         };
-        r.share_id = Some(id);
         Some((id, r.size as u32))
     }
 
@@ -14307,38 +14291,28 @@ impl Comp {
         None
     }
 
-    /// The same over the table alone, to change: its caller asks the broker with
-    /// the blob in hand.
-    fn mem_among(
-        ctxs: &mut [Option<WarpCtx>],
-        mem_pub: u32,
-        conn: u64,
-    ) -> Option<&mut WarpMem> {
-        ctxs.iter_mut()
+    /// The same over the table alone: its caller asks the broker with the blob in hand.
+    fn mem_among(ctxs: &[Option<WarpCtx>], mem_pub: u32, conn: u64) -> Option<&WarpMem> {
+        ctxs.iter()
             .flatten()
             .filter(|c| c.owner_conn == conn && !c.retiring)
-            .flat_map(|c| c.mems.iter_mut().flatten())
+            .flat_map(|c| c.mems.iter().flatten())
             .find(|m| m.pub_id == mem_pub)
     }
 
-    /// The mem Tweft mint (the weft_ensure precedent): share once, echo the
-    /// stored id thereafter. A device-memory blob is ALWAYS hostmem-backed, so
-    /// the share is the broker's, and the claim routes it to WEFT_BIND_HOSTMEM
-    /// (weft.c F1 arm), delivering it to the client at the host-dictated cache.
+    /// The mem Tweft mint: a new share at every request. A device-memory blob is
+    /// ALWAYS hostmem-backed, so the share is the broker's, which takes back the
+    /// one before, and the claim routes it to WEFT_BIND_HOSTMEM (weft.c F1 arm),
+    /// delivering it to the client at the host-dictated cache.
     fn wmem_weft_ensure(&mut self, mem_pub: u32, conn: u64) -> Option<(u64, u32)> {
-        let m = Self::mem_among(&mut self.warp_ctxs, mem_pub, conn)?;
-        let id = match m.share_id {
-            Some(id) => id,
-            None => match self.gpu.share_host3d_ring(&m.host3d) {
-                Ok(id) => id,
-                Err(e) => {
-                    say!("tapestryd: warp mem res {} not shared by the broker ({:?})", m.host3d.res_id, e);
-                    return None;
-                }
-            },
-        };
-        m.share_id = Some(id);
-        Some((id, m.host3d.size as u32))
+        let m = Self::mem_among(&self.warp_ctxs, mem_pub, conn)?;
+        match self.gpu.share_host3d_ring(&m.host3d) {
+            Ok(id) => Some((id, m.host3d.size as u32)),
+            Err(e) => {
+                say!("tapestryd: warp mem res {} not shared by the broker ({:?})", m.host3d.res_id, e);
+                None
+            }
+        }
     }
 
     /// The `mem/new` write verb: `"<bytes> <handle> <mem_id>"`. One-step mint
@@ -14446,7 +14420,6 @@ impl Comp {
                 c.mems[handle as usize] = Some(WarpMem {
                     pub_id,
                     host3d: hr,
-                    share_id: None,
                 });
             }
             None => {
@@ -15804,7 +15777,7 @@ impl Comp {
         // line says the clearing is untested.
         const SENTINEL: u64 = 0x00C0_FFEE_5EED_5EED;
         let (mut cleared, mut soiled) = (false, false);
-        let sentinel_ok = Self::mem_among(&mut self.warp_ctxs, mem_pub, SELFTEST_CONN)
+        let sentinel_ok = Self::mem_among(&self.warp_ctxs, mem_pub, SELFTEST_CONN)
             .is_some_and(|m| {
                 soiled = m.host3d.soiled;
                 let wrote = self.gpu.map_host3d_ring(&m.host3d).is_ok_and(|map| {
@@ -22381,8 +22354,8 @@ impl Conn {
         p9::build_rflush(&mut self.out_buf, tag)
     }
 
-    /// The Tweft handler (the netd h_weft shape): mint-or-echo the weave's
-    /// share registration. ring_entries = 0 is the WEAVE kind contract the
+    /// The Tweft handler (the netd h_weft shape): a share of the fid's pixels or
+    /// buffer, a new one each time. ring_entries = 0 is the WEAVE kind contract the
     /// kernel's weft_claimed_kind cross-checks (G-2).
     fn h_weft(&mut self, comp: &mut Comp, tmsg: &[u8], tag: u16) -> Result<usize, ()> {
         let fid = match p9::parse_tweft(tmsg) {

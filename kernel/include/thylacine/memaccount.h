@@ -84,6 +84,8 @@ void account_retain_refund(struct MemoryAccount *a, u64 pages);
 // ancestor in one hold of the tree lock, which these take, and for CLASS_ALLOC out of the
 // capacity pool, whose room `exempt` (proc_resource_exempt) does not need. False, with nothing
 // set aside, when a limit or the pool has no room. Giving back is paired as account_refund is.
+// The limits are asked first, so while a full pool reclaims for one request another under the
+// same limit can be refused, for room that the first may not take in the end.
 bool account_reserve(struct MemoryAccount *a, unsigned cls, u64 pages, bool exempt);
 void account_unreserve(struct MemoryAccount *a, unsigned cls, u64 pages);
 // Section 13's query, in bytes. A charge can land between two figures, so this informs and
