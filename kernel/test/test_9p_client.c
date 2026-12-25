@@ -8228,6 +8228,54 @@ void test_9p_client_stopped_waiting_sender_is_passed(void) {
     TEST_ASSERT(!dead && end == 0ull, "the session lives, every tag free");
 }
 
+// A walk found a tag and room and waits for a fid slot, which drops the lock. By the
+// time a slot is free the ring is full again: it waits for room once more, holding no
+// slot either, and is not pushed into a full ring, which would end the session.
+void test_9p_client_slot_wait_asks_for_room_again(void) {
+    int up = full_fid_up();
+    u32 walked = up == 0 ? full_fid_fill(FULL_FID_USER) : 0;
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_ASSERT(walked == FULL_FID_USER - 1, "the table filled with bound fids");
+    u64 sends = g_mq.sends;
+    // A queued fid is a slot to hope for, and no reply is owed: the walk parks.
+    TEST_EXPECT_EQ(p9_client_fid_queue(fx_client(), g_ff_fid[0], /*exempt=*/false), 0, "queued");
+    dy_hold_reader(true);
+    u64 parks = fx_client()->send_parks;
+    g_fw_rc = 0x7fffffff;
+    g_fw_fid = P9_NOFID;
+    TEST_ASSERT(test_dying_start(&g_fw, full_fid_walker, NULL, /*dead_now=*/false), "walker");
+    TEST_YIELD_UNTIL_SOFT(rw_parked(&g_fw, parks + 1));
+    bool waits_slot = rw_parked(&g_fw, parks + 1);
+    // A slot comes free, and the ring is full.
+    p9_mq_loopback_set_eagain_budget(&g_mq, 0xffffffffu);
+    u64 refusals = g_mq.refusals;
+    spin_lock(&fx_client()->lock);
+    int freed = p9_session_free_fid_for_test(&fx_client()->session, g_ff_fid[1]);
+    spin_unlock(&fx_client()->lock);
+    rw_progress();
+    TEST_YIELD_UNTIL_SOFT(!waits_slot || test_dying_done(&g_fw) || rw_parked(&g_fw, parks + 2));
+    bool waits_room = waits_slot && rw_parked(&g_fw, parks + 2);
+    refusals = g_mq.refusals - refusals;
+    u64 held  = (u64)p9_session_n_reserved_slots(&fx_client()->session);
+    u64 early = g_mq.sends - sends;
+    p9_mq_loopback_set_eagain_budget(&g_mq, 0);
+    dy_hold_reader(false);
+    rw_progress();
+    bool killed = false;
+    dy_finish_of(&g_fw, &killed);
+    u64  sent = g_mq.sends - sends;
+    bool live = !fx_client()->dead;
+    full_fid_down(up);
+    TEST_ASSERT(waits_slot, "premise: the walk waits for a slot");
+    TEST_EXPECT_EQ(freed, 0, "premise: one comes free");
+    TEST_ASSERT(waits_room && refusals > 0, "with a slot and no room it waits for room");
+    TEST_EXPECT_EQ(held, 0ull, "holding no slot");
+    TEST_EXPECT_EQ(early, 0ull, "with nothing sent");
+    TEST_ASSERT(!killed && g_fw_rc == 0, "with room it is sent and answered");
+    TEST_EXPECT_EQ(sent, 1ull, "once");
+    TEST_ASSERT(live, "the session lives");
+}
+
 // Somebody else writes into the client's ring between the look for room and the
 // push. On a pipe mount its attacher can. The frame then has a tag and no way out,
 // so the session ends as on any broken stream: the op fails, and so does the one

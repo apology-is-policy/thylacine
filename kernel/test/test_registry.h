@@ -2141,6 +2141,7 @@ void test_9p_client_note_flush_handoff_skips_staging(void);
 void test_9p_client_handoff_skips_send_parked(void);
 void test_9p_client_waiting_sender_holds_nothing(void);
 void test_9p_client_stopped_waiting_sender_is_passed(void);
+void test_9p_client_slot_wait_asks_for_room_again(void);
 void test_9p_client_stranger_in_the_ring_ends_the_session(void);
 void test_9p_client_every_op_asks_for_its_room(void);
 void test_9p_client_note_flush_staging_takes_pumped_tag(void);

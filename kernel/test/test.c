@@ -3732,6 +3732,8 @@ struct test_case g_tests[] = {
                                        test_9p_client_waiting_sender_holds_nothing, false, NULL },
     { "9p_client.stopped_waiting_sender_is_passed",
                                        test_9p_client_stopped_waiting_sender_is_passed, false, NULL },
+    { "9p_client.slot_wait_asks_for_room_again",
+                                       test_9p_client_slot_wait_asks_for_room_again, false, NULL },
     { "9p_client.stranger_in_the_ring_ends_the_session",
                                        test_9p_client_stranger_in_the_ring_ends_the_session, false, NULL },
     { "9p_client.every_op_asks_for_its_room",
