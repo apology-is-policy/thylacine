@@ -63,6 +63,12 @@ Boot three: 3004 of 3004. It then stops in user space, at `pouch-hello-malloc`, 
 
 **A limit of my own threw away fifty minutes of the Pi** (06:34Z to 07:25Z). The checker now runs its configurations side by side, and prints its verdicts after the last. Two of the fourteen were three times the size of the others, my own limit of 3000 s ended the script during the final check of the last one, and it printed nothing. Thirteen were done and as they must be; their logs were in a temporary directory that the end of the script had not reached. Another agent had asked for the machine after 06:35Z and waited fifty minutes for it. I had looked at the pace once, worked out that the rest would take half an hour, and not looked again. The two now run with one send for each thread. The checker's verdicts were tested on the Mac by giving it a `java` that repeats the kept logs, which takes a second.
 
+**The suite is green with the cures of both reviews** (07:48Z): 3009 of 3009 on the Pi at 9531f0231, the first boot of the test that counts the signals and of a corrected test about file slots. The boot stops after the suite as before, on programs of yesterday. The host fixture's 17 mutants all fail as they must on the changed client, and the 23 planted faults are running.
+
+**Main moved, and is merged** (44056536c, a copied system gets its owner): into `leda-next` (d5e4f6d2a) and from there into `room-first` (a7d6f1a48). It changes no kernel file, so the run on the Pi stands for the merged tree.
+
+**A checker of mine had been saying "0 red" without listening** (07:50Z). A wrapper runs the 14 static checkers of the build side by side. It handed their command lines to `xargs`, which takes the quotes away, so for ten of them the wrapper judged a python that was given nothing to do, and the real checker ran after it, uncounted. This time a FAIL stood in the text above the "0 red": a test on `room-first` kept its thread slot inside a function, which `check-test-dying-slots.py` refuses. The storage was right, and the image would not have been built. The wrapper is cured and was seen red on that file before the file was (66406feb0). With its verdicts back, both branches pass all 14. What landed before went through the build itself, which runs the same checkers.
+
 ---
 ## 2026-12-24, from 17:26Z (leda): the follow-ups' last boot, and WebKit's patches meet the kernel that landed
 
