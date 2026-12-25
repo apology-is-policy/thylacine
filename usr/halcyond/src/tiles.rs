@@ -103,10 +103,51 @@ pub fn plan_tiles(leaves: &[Leaf], have: &[u32], closed: &[u32], opened: &[u32])
     SessionPlan { create, drop }
 }
 
+/// What the session knows of the layout when it finds no terminal left.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Seen {
+    /// It was read just now, and what it asked for was opened or refused.
+    Now,
+    /// It may have changed since it was read.
+    Before,
+    /// There is no compositor to ask.
+    Nobody,
+}
+
+/// What a pass that may have taken the last terminal does next.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Next {
+    GoOn,
+    ReadLayout,
+    End,
+}
+
+/// The session ends with its last terminal, but a pane may have been split beside
+/// that one a moment before, and the session opens it. So the layout is read once
+/// more first. `waits`: a pane waits for the memory to open its terminal.
+pub fn when_none_is_left(runs: bool, waits: bool, seen: Seen) -> Next {
+    match seen {
+        _ if runs || waits => Next::GoOn,
+        Seen::Before => Next::ReadLayout,
+        Seen::Now | Seen::Nobody => Next::End,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn the_layout_is_read_once_before_the_session_ends() {
+        for seen in [Seen::Now, Seen::Before, Seen::Nobody] {
+            assert_eq!(when_none_is_left(true, false, seen), Next::GoOn);
+            assert_eq!(when_none_is_left(false, true, seen), Next::GoOn);
+        }
+        assert_eq!(when_none_is_left(false, false, Seen::Before), Next::ReadLayout);
+        assert_eq!(when_none_is_left(false, false, Seen::Now), Next::End);
+        assert_eq!(when_none_is_left(false, false, Seen::Nobody), Next::End);
+    }
 
     fn leaf(id: u32, focused: bool, surface: Option<u32>) -> Leaf {
         Leaf {

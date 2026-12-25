@@ -34,10 +34,11 @@ use halcyond::chrome::{
 };
 use halcyond::layout::Sheet;
 use halcyond::raster::GlyphSource;
+use libhalcyon::fund::Leaves;
 use libhalcyon::instrument::Profile;
 use libthyla_rs::{t_close, t_open, t_read, t_write, T_OREAD, T_OWRITE};
 use tapestry::{
-    EventRing, Surface, TapError, TEV_CLOSE, TEV_CONFIGURE, TEV_PTR_BTN, TEV_PTR_LEAVE,
+    Event, EventRing, Surface, TapError, TEV_CLOSE, TEV_CONFIGURE, TEV_PTR_BTN, TEV_PTR_LEAVE,
     TEV_PTR_MOVE,
 };
 
@@ -175,8 +176,22 @@ enum Kind {
     Placard { can_spawn: bool },
 }
 
+impl Kind {
+    /// What its pixels leave of the room the session keeps for itself
+    /// (SHARED-MEMORY-ACCOUNTING 19): a placard is as large as a terminal.
+    fn leaves(self) -> Leaves {
+        match self {
+            Kind::Strip | Kind::Header => Leaves::Nothing,
+            Kind::Placard { .. } => Leaves::Most,
+        }
+    }
+}
+
 struct Tile {
     surf: Surface,
+    /// The size last offered, until the reconcile, which knows what the
+    /// surface is now, has it. One there was no memory for stays.
+    offer: Option<Event>,
     kind: Kind,
     /// The legacy key (the strip's row).
     key: Key,
@@ -453,6 +468,11 @@ impl ChromeSet {
         // Gone (or bar-free): drop -- the tile lives on the shared session,
         // so its Drop says `destroy` (the explicit retire) before closing
         // its fds; a bare close would leak the slot server-side.
+        for w in &want {
+            if let Some(t) = self.tiles.get_mut(&w.id) {
+                t.take_size(w.kind);
+            }
+        }
         let keep: Vec<u32> = want.iter().map(|w| w.id).collect();
         self.tiles.retain(|id, t| keep.contains(id) && !t.dead);
         for w in want {
@@ -487,7 +507,7 @@ impl ChromeSet {
                         t.state.hover_close = false;
                     }
                     // A strip resize arrives as the surface's own CONFIGURE
-                    // (pump handles it); a same-size relayout needs a repaint
+                    // (`take_size`, above); a same-size relayout needs a repaint
                     // anyway -- the compositor's structural repaint blanked
                     // the strip to its resting fill.
                     t.dirty = true;
@@ -498,10 +518,11 @@ impl ChromeSet {
                 // and every further mint became a 5 s blocking connect
                 // inside this single-threaded loop; and (H-3c-2) a ring of
                 // its own left its events unread until a pane-tree RPC.
-                None => match Surface::chrome_on(&self.ring, w.id, w.w, w.h) {
+                None => match Surface::chrome_on(&self.ring, w.id, w.w, w.h, w.kind.leaves()) {
                     Ok(surf) => {
                         let mut t = Tile {
                             surf,
+                            offer: None,
                             kind: w.kind,
                             key: w.key,
                             state: w.state,
@@ -559,11 +580,13 @@ impl ChromeSet {
         }
     }
 
-    /// Drain every tile's events (non-blocking): a CONFIGURE reweaves to the
-    /// new strip size (the compositor sends one on a relayout AND on a focus
-    /// move -- same-size = the redraw request); a CLOSE or a dead stream
+    /// Drain every tile's events (non-blocking): a CONFIGURE is noted (the
+    /// compositor sends one on a relayout AND on a focus move -- same-size =
+    /// the redraw request); a CLOSE or a dead stream
     /// marks the tile. Returns true when any CONFIGURE was seen: the caller
-    /// then reconciles, which re-reads the layout (focus, statuses, names)
+    /// then reconciles, which re-reads the layout (focus, statuses, names),
+    /// takes the sizes offered, since only the layout says whether a pane was
+    /// filled or emptied and its strip is a placard now or the reverse,
     /// and paints -- painting here would flash the stale state first. FRAME
     /// is droppable and never queues up. The tiles share the console's ring,
     /// so a focus-only CONFIGURE (no console event) still wakes the loop's
@@ -586,10 +609,11 @@ impl ChromeSet {
                     Ok(Some(e)) => match e.kind {
                         TEV_CONFIGURE => {
                             relayout = true;
-                            match t.surf.handle_configure(&e) {
-                                Ok(_) | Err(TapError::NoRoom) => t.dirty = true,
-                                Err(TapError::Busy) => {}
-                                Err(_) => t.dead = true,
+                            if e.value == t.surf.w << 16 | t.surf.h {
+                                t.dead |= t.surf.handle_configure(&e).is_err();
+                                t.dirty = true;
+                            } else {
+                                t.offer = Some(e);
                             }
                         }
                         TEV_CLOSE => t.dead = true,
@@ -659,6 +683,19 @@ impl ChromeSet {
         }
         self.tiles.retain(|_, t| !t.dead);
         relayout
+    }
+}
+
+impl Tile {
+    /// Take the size the compositor offered, as the `kind` the surface is now.
+    fn take_size(&mut self, kind: Kind) {
+        self.surf.leave(kind.leaves());
+        let Some(e) = self.offer.take() else { return };
+        match self.surf.handle_configure(&e) {
+            Ok(_) | Err(TapError::Busy) => {}
+            Err(TapError::NoRoom) => self.offer = Some(e),
+            Err(_) => self.dead = true,
+        }
     }
 }
 

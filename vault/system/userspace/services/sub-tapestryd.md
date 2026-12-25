@@ -1794,7 +1794,8 @@ build, which compiles the feature out ([[sub-substrate-build]]).
 
 Any `gpu` submit failure latches `dead` — fail fast, never the
 zeroed-response cascade (below). Present errors surface as `EIO`;
-resize-ack "not now" verdicts as `EAGAIN` (stale serial, or a prior
+resize-ack "not now" verdicts as `EAGAIN` (stale serial, also when no offer
+stands any more, or a prior
 reweave still draining), which the client answers by draining events or
 presenting a frame and re-acking.
 
@@ -2995,8 +2996,10 @@ the compositor's is authoritative at the instant the chord fires.
 the close arm is the only caller that reads the answer. With no rail -- the
 legacy profile, or a seat whose rail is not up -- or onto a rail whose event
 queue was too full to take it (which retires the rail), the compositor closes
-the pane itself, exactly as it did before I-7b, so the chord can never degrade
-into a no-op. The picker (1) and help (2) chords have no such fallback BY
+the pane itself, exactly as it did before I-7b. Not so in a declared session under
+Instrument, since 2026-12-25 (S29-519): its rail may be down for want of
+memory, nobody can say whether the tile runs a program, and the chord is refused
+with `chord close refused: pane <id> and no rail to ask on`. The picker (1) and help (2) chords have no such fallback BY
 DESIGN: both live only in the environment, so a false there is said and
 dropped, unchanged.
 
@@ -3922,8 +3925,8 @@ to do:
    `menu_reassert` and now writes only between a save and its restore),
    TRANSFER `r`, and RESTORE `save`.
 
-An upload with more than 128 rows to touch goes in bands from the top down
-(`pane::overlay_bands`, `SAVE_ROWS`): each band has a plan of its own and takes
+An upload with more than `pane::save_rows` to touch, 128 up to 2730 pixels of width and 72 at 3840, goes in bands from the top down
+(`pane::overlay_bands`): each band has a plan of its own and takes
 the three steps by itself, and one flush of `r` follows the last. That shows
 what `r` would as a whole because the plan is exact for ANY rectangle (below);
 `an_upload_in_bands_shows_what_it_would_whole` is the witness, and
@@ -3969,9 +3972,9 @@ allocator, `ThylaAlloc`, was a fixed 4 MiB heap and a dialog's full-display
 save at 2560x1664 is 17 MiB, so a `Vec` save would have failed silently for
 exactly the class that needs it. Since B-1c the heap grows
 ([[sub-thyla-heap]]), and the region stays. `fx_save` is as large as one band's
-save can be, the display's width by 128 rows and twice the widest blur
-(`pane::save_scratch_bytes`): 1 MiB at 1280 and, rounded to a block, 4 MiB at
-3840. It is attached at the first card, again for a wider display, and whole at
+save can be, the display's width by `save_rows` and twice the widest blur
+(`pane::save_scratch_bytes`), and never more than 2 MiB up to 7000 pixels of width: the attach is one run of memory, and a larger
+one may not be had while much is free (`the_scratch_is_one_block_at_any_width`). It is attached at the first card, again for a wider display, and whole at
 once (`t_burrow_attach`): a card there is no memory for is refused, and no save
 meets a fault that finds none, which would end the compositor. Until
 2026-12-25 it was a lazy region of the display's size that kept whatever one

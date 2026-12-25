@@ -4,12 +4,18 @@
 
 #include "test.h"
 
+#include "../../arch/arm64/gic.h"
+#include "../../arch/arm64/timer.h"
+#include "../../arch/arm64/uart.h"
 #include "../../mm/phys.h"
 #include "../../mm/slub.h"
 
 #include <thylacine/memaccount.h>
 #include <thylacine/page.h>
 #include <thylacine/retain.h>
+#include <thylacine/sched.h>
+#include <thylacine/smp.h>
+#include <thylacine/thread.h>
 #include <thylacine/types.h>
 
 static u64 kept(const struct MemoryAccount *a) { return account_used(a, CLASS_RETAIN); }
@@ -488,4 +494,87 @@ void test_retain_a_hold_refused_leaves_nothing(void) {
     TEST_EXPECT_EQ(refused, 3u, "and refused the whole");
     TEST_EXPECT_EQ(clean, 3u, "with nothing charged or left behind");
     TEST_ASSERT(test_retained_same(&was), "all given back");
+}
+
+// Two siblings claim one object and let it go, each on a CPU of its own, and the parent has room
+// for that object once. Whoever comes first pays for both, so neither is ever refused, and the
+// parent is charged once whoever goes last. Every PAIR_MEETth time each waits for the other.
+#define PAIR       2u
+#define PAIR_TURNS 20000u
+#define PAIR_MEET  64u
+#define PAIR_PAGES 20ull
+#define PAIR_WAIT_NS 2000000000ull
+static struct MemoryAccount *g_pair_up, *g_pair_a[PAIR];
+static struct retain_unit *g_pair_obj;
+static volatile u32 g_pair_at[PAIR];
+static volatile bool g_pair_exited[PAIR];
+static u32 g_pair_met[PAIR];
+static const char *g_pair_error[PAIR];
+
+static const char *pair_turn(u32 id, u32 turn) {
+    struct MemoryAccount *a = g_pair_a[id];
+    if (!take(&g_pair_obj, PAIR_PAGES, a)) return "what the parent has room for is never refused";
+    const char *error = NULL;
+    __atomic_store_n(&g_pair_at[id], turn, __ATOMIC_SEQ_CST);
+    if (turn % PAIR_MEET == 0u) {
+        u64 since = timer_now_ns();
+        if (__atomic_load_n(&g_pair_at[1u - id], __ATOMIC_SEQ_CST) >= turn) g_pair_met[id]++;
+        while (__atomic_load_n(&g_pair_at[1u - id], __ATOMIC_SEQ_CST) < turn && !error)
+            if (timer_now_ns() - since > PAIR_WAIT_NS) error = "the other claims it at the same time";
+    }
+    if (!error && (kept(a) != PAIR_PAGES || kept(g_pair_up) != PAIR_PAGES))
+        error = "each pays for the object, and their parent once";
+    drop(&g_pair_obj, a);
+    if (!error && kept(a) != 0ull) error = "and nothing for what it has let go";
+    return error;
+}
+
+static void pair_run(void *arg) {
+    u32 id = (u32)(uintptr_t)arg;
+    for (u32 turn = 1; turn <= PAIR_TURNS && !g_pair_error[id]; turn++)
+        g_pair_error[id] = pair_turn(id, turn);
+    // One that failed keeps the other waiting for nothing.
+    __atomic_store_n(&g_pair_at[id], ~0u, __ATOMIC_SEQ_CST);
+    test_kthread_park_terminal(&g_pair_exited[id]);
+}
+
+void test_retain_siblings_pay_once_above(void) {
+    if (smp_cpu_online_count() < PAIR + 1u) {
+        uart_puts("    retain.siblings_pay_once_above: NOT RUN, fewer than three CPUs\n");
+        return;
+    }
+    struct test_retained was = test_retained_now();
+    struct MemoryAccount *p = account_child(account_root());
+    TEST_ASSERT(p != NULL, "a parent");
+    TEST_ASSERT(room(p, PAIR_PAGES), "with room for one object");
+    g_pair_up  = p;
+    g_pair_obj = NULL;
+    struct Thread *t[PAIR];
+    for (u32 i = 0; i < PAIR; i++) {
+        g_pair_a[i] = account_child(p);
+        TEST_ASSERT(g_pair_a[i] != NULL, "a child");
+        g_pair_at[i] = g_pair_met[i] = 0u;
+        g_pair_exited[i] = false;
+        g_pair_error[i] = NULL;
+        t[i] = test_kthread_create_with_arg(pair_run, (void *)(uintptr_t)i);
+        TEST_ASSERT(t[i] != NULL, "with a thread");
+    }
+    unsigned me = smp_cpu_idx_self(), ncpu = smp_cpu_count();
+    for (u32 i = 0; i < PAIR; i++) {
+        unsigned peer = (me + 1u + i) % ncpu;
+        ready_on(peer, t[i]);
+        (void)gic_send_ipi(peer, IPI_RESCHED);
+    }
+    bool joined = true;
+    for (u32 i = 0; i < PAIR; i++)
+        if (!test_kthread_join_free(t[i], &g_pair_exited[i])) joined = false;
+    if (!joined) return;                // the test has failed, and a sibling may still use the accounts
+    for (u32 i = 0; i < PAIR; i++) TEST_ASSERT(!g_pair_error[i], g_pair_error[i]);
+    TEST_ASSERT(g_pair_met[0] + g_pair_met[1] >= PAIR_TURNS / PAIR_MEET, "each time one found the other there");
+    TEST_EXPECT_EQ(kept(p), 0ull, "and nobody pays in the end");
+    retain_object_gone(&g_pair_obj);
+    account_unref(g_pair_a[0]);
+    account_unref(g_pair_a[1]);
+    account_unref(p);
+    TEST_ASSERT(test_retained_same(&was), "no record or account is left and every pair closed");
 }

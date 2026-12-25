@@ -21,10 +21,11 @@
 # Printable US-ASCII and '\n' (Enter): uppercase letters and the shifted
 # punctuation go under a held shift (the SHIFTED table). Anything else -- a
 # tab, a '\r', a non-ASCII character -- is a hard error, not a silent skip.
-# -k sends ONE chord: '+'-separated qcodes pressed in order, released in
+# -k sends a chord: '+'-separated qcodes pressed in order, released in
 # reverse (the G-6c Super-chord leg; qcodes pass through verbatim, e.g.
 # meta_l, shift, left/right/up/down, letters). A trailing @MS holds the
-# chord down for MS milliseconds first: -k "ctrl+alt+f10@6500".
+# chord down for MS milliseconds first: -k "ctrl+alt+f10@6500". Several, with
+# spaces between them, go one after the other in the SAME QMP session.
 # -c CHORD types TEXT after one chord in the SAME QMP session, so nothing but
 # the pacing lies between them (two processes put a start-up between them).
 # -p sends ONE pointer op to the virtio tablet (G-7c): `abs X Y` moves
@@ -239,18 +240,18 @@ if mode == "pointer":
 if mode == "chord":
     # CHORD@MS holds the whole chord for MS milliseconds before releasing it
     # (the held-attention leg: a chord kept down past the seat's deadline).
-    hold_ms = 0
-    if "@" in text:
-        text, _, ms = text.partition("@")
-        if not ms.isdigit():
+    chords = []
+    for one in text.split():
+        one, at, ms = one.partition("@")
+        if at and not ms.isdigit():
             print(f"qmp-sendtext: bad hold {ms!r}", file=sys.stderr)
             sys.exit(1)
-        hold_ms = int(ms)
-    codes = [c for c in text.split("+") if c]
-    if not codes:
+        chords.append(([c for c in one.split("+") if c], int(ms) if at else 0))
+    if not chords or not all(codes for codes, _ in chords):
         print("qmp-sendtext: empty chord", file=sys.stderr)
         sys.exit(1)
-    chord(codes, hold_ms)
+    for codes, hold_ms in chords:
+        chord(codes, hold_ms)
     print(f"qmp-sendtext: chorded {text!r}")
     sys.exit(0)
 text = text.replace("\\n", "\n")

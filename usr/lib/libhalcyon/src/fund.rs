@@ -46,6 +46,37 @@ pub struct Figures {
     pub room: u64,
 }
 
+/// What a program that keeps room for itself has left of it when it has paid for the pixels of a
+/// surface, by what the surface is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Leaves {
+    /// A window's, or a picture's as large as one: all that is kept, and a quarter more, which is
+    /// for the card that asks about it.
+    Most,
+    /// A card's: a quarter.
+    Quarter,
+    /// A bar's and a strip's: nothing. They are small, and the program speaks to its user on them.
+    Nothing,
+}
+
+impl Leaves {
+    /// The bytes to be left by the pixels of a `w` by `h` surface when `keep` are kept. One of a
+    /// single pixel only holds its place.
+    pub fn of(self, keep: u64, w: u32, h: u32) -> u64 {
+        match self {
+            _ if (w, h) == (1, 1) => 0,
+            Leaves::Most => keep.saturating_add(keep / 4),
+            Leaves::Quarter => keep / 4,
+            Leaves::Nothing => 0,
+        }
+    }
+
+    /// The room there has to be for those pixels: what they take, and what they leave.
+    pub fn need(self, keep: u64, w: u32, h: u32) -> u64 {
+        funded_bytes(w, h).saturating_add(self.of(keep, w, h))
+    }
+}
+
 impl Figures {
     /// From an account query. `used`, `reserved` and `limit` are those of the class pixels are
     /// charged to, `limit` all ones for none. `tightest` is the headroom the query names, when it is
@@ -54,11 +85,6 @@ impl Figures {
         let taken = used.saturating_add(reserved);
         let own = if limit == u64::MAX { u64::MAX } else { limit.saturating_sub(taken) };
         Figures { taken, room: own.min(tightest.unwrap_or(u64::MAX)) }
-    }
-
-    /// The same with `bytes` of the room kept for something else.
-    pub fn less(self, bytes: u64) -> Figures {
-        Figures { room: self.room.saturating_sub(bytes), ..self }
     }
 }
 
@@ -114,8 +140,26 @@ mod tests {
         assert_eq!(Figures::new(30, 20, u64::MAX, Some(70)), Figures { taken: 50, room: 70 });
         assert_eq!(Figures::new(30, 20, u64::MAX, None), Figures { taken: 50, room: u64::MAX });
         assert_eq!(Figures::new(90, 20, 100, None).room, 0, "past its limit");
-        assert_eq!(Figures::new(30, 20, 100, None).less(20), Figures { taken: 50, room: 30 });
-        assert_eq!(Figures::new(30, 20, 100, None).less(60).room, 0);
+    }
+
+    /// On the smallest display, where 2 MiB are kept: whatever was granted, the card that asks about
+    /// it still fits, and a bar that is made anew fits wherever it was.
+    #[test]
+    fn what_is_left_goes_with_what_the_surface_is() {
+        let keep = 2 << 20;
+        let (tile, card, bar) = ((1272, 701), (480, 192), (1280, 34));
+        assert_eq!(Leaves::Most.of(keep, tile.0, tile.1), keep + keep / 4);
+        assert_eq!(Leaves::Quarter.of(keep, card.0, card.1), keep / 4);
+        assert_eq!(Leaves::Nothing.of(keep, bar.0, bar.1), 0);
+        assert_eq!(Leaves::Most.of(keep, 1, 1), 0, "it holds a place");
+        assert_ne!(Leaves::Most.of(keep, 1, 2), 0);
+        assert_eq!(Leaves::Most.need(keep, tile.0, tile.1), funded_bytes(tile.0, tile.1) + keep + keep / 4);
+        assert_eq!(Leaves::Nothing.need(keep, bar.0, bar.1), funded_bytes(bar.0, bar.1));
+        assert!(Leaves::Quarter.need(keep, card.0, card.1) <= Leaves::Most.of(keep, tile.0, tile.1));
+        for l in [Leaves::Most, Leaves::Quarter, Leaves::Nothing] {
+            assert_eq!(l.need(0, 640, 400), funded_bytes(640, 400), "nothing is kept: {l:?}");
+        }
+        assert_eq!(Leaves::Most.need(u64::MAX, 640, 400), u64::MAX);
     }
 
     #[test]

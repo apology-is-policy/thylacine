@@ -6131,17 +6131,12 @@ impl Comp {
         if s.weave.is_none() && (!s.storage.enabled() || s.storage.resident()) {
             return Err(p9::E_INVAL); // no generation to reweave
         }
-        let (os, ow, oh) = s.offered.ok_or(p9::E_INVAL)?;
-        if serial != os {
-            // u16 compare; serial spaces are tiny per surface lifetime.
-            // A wrap-straddling stale reads as "unknown" -- fail-closed
-            // either way (both are rejections).
-            return Err(if serial < s.cfg_serial {
-                E_AGAIN
-            } else {
-                p9::E_INVAL
-            });
-        }
+        // u16 compare; serial spaces are tiny per surface lifetime. A
+        // wrap-straddling stale reads as "unknown" -- fail-closed either way
+        // (both are rejections). An offer that is over -- a resume was granted
+        // at the size it had overtaken -- left its serial just as stale.
+        let refused = if serial < s.cfg_serial { E_AGAIN } else { p9::E_INVAL };
+        let (_, ow, oh) = s.offered.filter(|o| o.0 == serial).ok_or(refused)?;
         if w != ow || h != oh {
             return Err(p9::E_INVAL); // the ack must echo the offer
         }
@@ -9379,7 +9374,7 @@ impl Comp {
         let touch = plan(r).map_or(Rect::ZERO, |p| p.touch);
         let mut sent = Push::Landed;
         let mut shown = false;
-        for band in pane::overlay_bands(r, touch, pane::SAVE_ROWS) {
+        for band in pane::overlay_bands(r, touch, pane::save_rows(dw)) {
             // Nothing is laid on without a save to take it off again.
             let laid = plan(band).filter(|p| self.fx_save_take(p.save));
             if let Some(p) = laid {
@@ -11678,9 +11673,11 @@ impl Comp {
                 // with the pane the compositor says is focused, and the owner
                 // closes by verb under its own authority (WITHOUT 6.5's
                 // final-tile protection: Super+Q is the structural act, 6.5).
-                // With no rail -- the legacy profile, or a seat whose rail is
-                // not up -- there is nobody to ask, so the compositor closes
-                // it here exactly as it always did.
+                // With no rail there is nobody to ask, and the compositor
+                // closes it here: under the legacy profile, which has none,
+                // and with no session declared. A declared session's rail may
+                // be gone for a while (there was no memory for it), and a
+                // pane of it is not closed unasked for that.
                 // 9.5 as amended 2026-11-13: never a pane that hosts a system
                 // surface (the console renderer's, where the login prompt is),
                 // with or without a session: closed with no rail, the renderer
@@ -11690,7 +11687,13 @@ impl Comp {
                     if self.layout.subtree_surfaces(f).into_iter().any(|n| self.system_surface(n)) {
                         say!("tapestryd: chord close refused: pane {} hosts a system surface", id);
                     } else if !self.deliver_chord(3, id) {
-                        let _ = self.pane_cmd(Actor::Renderer, (0, 0), id, "close");
+                        let asks = !self.session_conns.is_empty()
+                            && self.bundle.profile == libhalcyon::instrument::Profile::Instrument;
+                        if asks {
+                            say!("tapestryd: chord close refused: pane {} and no rail to ask on", id);
+                        } else {
+                            let _ = self.pane_cmd(Actor::Renderer, (0, 0), id, "close");
+                        }
                     }
                 }
             }
@@ -11725,7 +11728,7 @@ impl Comp {
     /// actually has it: false with no rail (the legacy profile, or a seat
     /// whose rail is not up) and false when the queue was too full to take
     /// it, which retires the rail. Only the CLOSE chord has anything to do
-    /// on a false -- the compositor closes the pane itself -- because the
+    /// on a false -- the compositor closes the pane itself, or refuses to -- because the
     /// picker and the reference live in the environment and nowhere else.
     fn deliver_chord(&mut self, code: u16, value: u32) -> bool {
         let name = match code {

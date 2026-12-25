@@ -805,7 +805,8 @@ command is RUNNING. The lack of a final-tile protection is preserved
 DELIBERATELY and explicitly — `pending_close` carries a `protected` flag
 that the header's × sets and the chord clears, so the two paths share one
 dialog and one resolution without sharing that rule. With no rail to ask,
-the compositor closes the pane itself, so the chord never becomes a no-op.
+the compositor closes the pane itself, but not in a declared session, where the
+chord is refused and said (§14.5 (i), as amended 2026-12-25).
 
 ### 6.6 Migration
 
@@ -1526,7 +1527,9 @@ from a `layout` file it may have read a wake ago. It is the one delivered
 chord with a fallback: the picker and the reference exist only in the
 environment, so with no rail there is nothing to do but say it, while a
 close with no rail (or onto a rail whose queue is too full, which retires
-it) is performed by the compositor itself, exactly as before I-7b. So
+it) is performed by the compositor itself, exactly as before I-7b -- in the
+legacy profile and with no session declared. In a declared session under
+Instrument it is refused and said since 2026-12-25 (§14.5). So
 `deliver_chord` returns whether the owner actually has the chord, and
 only the close arm reads that answer. Since 2026-11-13 neither happens for a
 pane that hosts a system surface: the compositor refuses the chord (9.5's
@@ -2671,7 +2674,12 @@ this same `Close <tile>?` dialog when that tile's last command is RUNNING
 — `Cancel` default and pre-focused, `Close tile` destructive — closing at
 once by verb otherwise. The chord's close carries NO final-tile
 protection (§6.5), which is the one way it differs from the header's ×;
-with no rail to ask, the compositor closes the pane itself as before. The dirty-close variant (`This tile has unsaved changes.`)
+with no rail to ask, the compositor closes the pane itself as before. **Amended
+2026-12-25 (audit round 6, S29-519): not in a declared session under this
+profile.** Its rail may be down for a while, since a memory limit can refuse it
+when a scale change has it made anew, and the compositor cannot tell whether
+the tile runs a program. The chord is refused and said, `tapestryd: chord close
+refused: pane <id> and no rail to ask on`, and the header's × is left. The dirty-close variant (`This tile has unsaved changes.`)
 and the one-line prompt have no producer yet (no program declares
 "unsaved"; Rename waits on the workspaces mechanism) and are not built.
 Test-mode says: the placement say with `for dialog <kind>`;

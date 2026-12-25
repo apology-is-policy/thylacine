@@ -356,6 +356,39 @@ fn shrinks_without_room(r: &EventRing, s: &mut Surface, beside: &Surface) -> Res
     check(s.is_drawable(), "a resize without room lost the pixels")?;
     paint(s)
 }
+// `s` grows from its pane to the whole display while the kernel has no room to map the new pixels,
+// also with the old ones gone: a storage surface stands without any. The compositor has granted the
+// size and keeps the old pixels until the new are presented. So the next CONFIGURE, whatever size it
+// names, maps those that stand, and the size of the pane comes behind their picture.
+fn grows_without_a_map(r: &EventRing, s: &mut Surface, beside: &Surface) -> Result {
+    let small = (s.w, s.h);
+    let l = leaf(r, s)?;
+    pane(r, l, "focus")?;
+    let mut held = Vec::new();
+    map_until_refused(r, s, &mut held)?;
+    map_until_refused(r, beside, &mut held)?;
+    pane(r, l, "zoom")?;
+    let size = another_size(r, s)?;
+    let big = (size.value >> 16, size.value & 0xffff);
+    check(weave_bytes(big.0, big.1) > 2 * weave_bytes(small.0, small.1), "control: twice the pixels")?;
+    check(
+        matches!(s.handle_configure(&size), Err(TapError::Map)) && !s.is_drawable() && (s.w, s.h) == big,
+        "pixels there is no room to map",
+    )?;
+    drop(held);
+    pane(r, l, "zoom")?;
+    let size = another_size(r, s)?;
+    check((size.value >> 16, size.value & 0xffff) == small, "control: the size of its pane")?;
+    check(
+        matches!(s.handle_configure(&size), Ok(true)) && s.is_drawable() && (s.w, s.h) == big,
+        "the pixels that stand come first",
+    )?;
+    paint(s)?;
+    until(r, s, "and then those of its pane", |s| (s.w, s.h) == small)?;
+    check(s.is_drawable(), "a size without a map lost the pixels")?;
+    libthyla_rs::println!("STORAGE a size there was no room to map PASS");
+    Ok(())
+}
 // Of the two kinds of surface, each in turn.
 fn no_room_beside(r: &EventRing) -> Result {
     let mut a = Surface::open_storage_on(r, 640, 400).map_err(|_| "roomless A")?;
@@ -369,6 +402,7 @@ fn no_room_beside(r: &EventRing) -> Result {
     until(r, &mut a, "A makes way for B", |s| weave_bytes(s.w, s.h) < whole)?;
     shrinks_without_room(r, &mut a, &b)?;
     shrinks_without_room(r, &mut b, &a)?;
+    grows_without_a_map(r, &mut a, &b)?;
     libthyla_rs::println!("STORAGE resize without room for both sizes PASS");
     Ok(())
 }

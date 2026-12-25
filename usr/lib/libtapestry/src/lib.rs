@@ -61,7 +61,7 @@ use core::cell::RefCell;
 #[cfg(feature = "guest")]
 use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "guest")]
-use libhalcyon::fund::{funded_bytes, Figures};
+use libhalcyon::fund::{funded_bytes, Figures, Leaves};
 #[cfg(feature = "guest")]
 use libthyla_rs::loom::{RegisteredBuffer, Ring, Sqe, ENTER_GETEVENTS, SETUP_SQPOLL};
 #[cfg(feature = "guest")]
@@ -514,6 +514,8 @@ pub struct Surface {
     /// rotation, so such a surface stays letterboxed however small its
     /// damage; a rotating client's partial present latches the crop.
     single_slot: bool,
+    /// What its pixels leave of the room the ring keeps.
+    leaves: Leaves,
     storage_enabled: bool,
     storage_ready: bool,
     /// The compositor holds no pixels for the surface (a suspend it accepted,
@@ -572,11 +574,24 @@ fn parse_one(text: &str, key: &str) -> Option<u32> {
 #[derive(Clone, Copy)]
 enum Mint {
     Content,
-    Chrome(u32),
+    Chrome(u32, Leaves),
     Menu,
     Status,
     Rail,
     Claim(u128),
+}
+
+#[cfg(feature = "guest")]
+impl Mint {
+    /// What the pixels leave of the room that `EventRing::keep_free` keeps.
+    fn leaves(self) -> Leaves {
+        match self {
+            Mint::Content | Mint::Claim(_) => Leaves::Most,
+            Mint::Chrome(_, leaves) => leaves,
+            Mint::Menu => Leaves::Quarter,
+            Mint::Status | Mint::Rail => Leaves::Nothing,
+        }
+    }
 }
 
 /// reference/139 "Frame intent": a surface's throttle posture. Static (default)
@@ -651,9 +666,21 @@ impl Surface {
     /// Renderer-gated server-side: E_PERM for a peer spawned without
     /// T_SPAWN_PERM_CONSOLE_RENDERER. A renderer owns one tag bar per
     /// visible leaf (the H-3b round R2-F2 put them on one session; the
-    /// H-3c-2 event set puts them on one ring too).
-    pub fn chrome_on(ring: &EventRing, pane_id: u32, w: u32, h: u32) -> Result<Surface, TapError> {
-        Self::open_on_bound(ring, w, h, Mint::Chrome(pane_id))
+    /// H-3c-2 event set puts them on one ring too). It `leaves` nothing as a
+    /// strip, and as much as a window where it fills an empty pane.
+    pub fn chrome_on(ring: &EventRing, pane_id: u32, w: u32, h: u32, leaves: Leaves) -> Result<Surface, TapError> {
+        Self::open_on_bound(ring, w, h, Mint::Chrome(pane_id, leaves))
+    }
+
+    /// What its pixels leave from the next size on: a pane that is filled or
+    /// emptied keeps its chrome surface, which is another thing then.
+    pub fn leave(&mut self, leaves: Leaves) {
+        self.leaves = leaves;
+    }
+
+    /// The room there has to be for its pixels at `w` by `h`, with what they leave.
+    pub fn needs(&self, w: u32, h: u32) -> u64 {
+        self.leaves.need(self.ring.core.borrow().keep, w, h)
     }
 
     /// H-3c: a Role::Menu surface on `ring` -- the one ephemeral menu the
@@ -785,7 +812,7 @@ impl Surface {
         let _ = core::fmt::write(&mut cmd, format_args!("create {} {}", w, h));
         match mint {
             Mint::Content => {}
-            Mint::Chrome(pid) => {
+            Mint::Chrome(pid, _) => {
                 let _ = core::fmt::write(&mut cmd, format_args!(" role=chrome bind={}", pid));
             }
             Mint::Menu => cmd.push_str(" role=menu"),
@@ -797,7 +824,8 @@ impl Surface {
                 let _ = core::fmt::write(&mut cmd, format_args!(" claim={:032x}", tok));
             }
         }
-        let rc = ring.pay(ctl, w, h, &mut cmd).unwrap_or_else(|rc| rc);
+        let leaves = mint.leaves();
+        let rc = ring.pay(ctl, leaves, w, h, &mut cmd).unwrap_or_else(|rc| rc);
         if rc < 0 {
             // The mint already took a server-side slot (the per-conn cap
             // counts a Minted surface): say `destroy`, or a refused create
@@ -884,6 +912,7 @@ impl Surface {
             presents: 0,
             slot_seen: [SLOT_UNSEEN; MAX_SLOTS],
             single_slot: false,
+            leaves,
             storage_enabled,
             storage_ready: !storage_enabled,
             dormant: false,
@@ -966,7 +995,7 @@ impl Surface {
         let rc = if self.dormant || (w, h) == (self.w, self.h) {
             unsafe { t_write(self.ctl, cmd.as_ptr(), cmd.len()) }
         } else {
-            self.ring.pay(self.ctl, w, h, &mut cmd).unwrap_or_else(|rc| rc)
+            self.ring.pay(self.ctl, self.leaves, w, h, &mut cmd).unwrap_or_else(|rc| rc)
         };
         if rc < 0 {
             return Err(errno_to_taperror(rc));
@@ -1099,7 +1128,7 @@ impl Surface {
                 // Paid for at the size last acknowledged. If the pane has another by now the
                 // answer is Busy, and the next offer comes behind the new size.
                 let mut cmd = alloc::format!("storage resume {}", token);
-                match self.ring.pay(self.ctl, self.w, self.h, &mut cmd) {
+                match self.ring.pay(self.ctl, self.leaves, self.w, self.h, &mut cmd) {
                     Err(rc) => return Err(errno_to_taperror(rc)),
                     Ok(rc) if rc < 0 => return Err(resume_refused(rc)),
                     Ok(_) => {}
@@ -1726,15 +1755,16 @@ impl EventRing {
         Ok(EventRing { core: Rc::new(RefCell::new(core)) })
     }
 
-    /// Keep `bytes` of the room that this program's account has: pixels that would leave less are
-    /// refused here as the account itself refuses them, with nothing sent. Heap and pixels are paid
-    /// by one account, and the kernel ends a program that touches a heap page there is no room for.
+    /// Keep `bytes` of the room that this program's account has: pixels that would leave less than
+    /// their surface has to (`Leaves`) are refused here as the account itself refuses them, with
+    /// nothing sent. Heap and pixels are paid by one account, and the kernel ends a program that
+    /// touches a heap page there is no room for.
     pub fn keep_free(&self, bytes: u64) {
         self.core.borrow_mut().keep = bytes;
     }
 
-    /// What this program's account says of the memory for pixels, the room less what is kept. No
-    /// room when it cannot be asked.
+    /// What this program's account says of the memory for pixels, with nothing taken off for what is
+    /// kept. No room when it cannot be asked.
     pub fn figures(&self) -> Figures {
         let mut q = AccountQuery::default();
         if t_account_query(&mut q) != 0 {
@@ -1742,18 +1772,33 @@ impl EventRing {
         }
         let c = &q.c[CLASS_ALLOC as usize];
         Figures::new(c.used, c.reserved, c.limit, (q.limiting == CLASS_ALLOC).then_some(q.headroom))
-            .less(self.core.borrow().keep)
     }
 
-    /// Whether there is room for the pixels of a `w` by `h` surface beside what is kept. True when
-    /// nothing is: the account then answers when it is asked for them.
+    /// The room there has to be for a window of `w` by `h`, with what it leaves.
+    pub fn needs(&self, w: u32, h: u32) -> u64 {
+        Leaves::Most.need(self.core.borrow().keep, w, h)
+    }
+
+    /// Whether there is that room. True when nothing is kept: the account then answers when it is
+    /// asked for the pixels.
     pub fn has_room(&self, w: u32, h: u32) -> bool {
-        self.core.borrow().keep == 0 || self.figures().room >= funded_bytes(w, h)
+        self.admits(Leaves::Most, w, h)
     }
 
-    /// `send_paid`, short of what is kept.
-    fn pay(&self, ctl: i64, w: u32, h: u32, line: &mut alloc::string::String) -> Result<i64, i64> {
-        if self.has_room(w, h) { send_paid(ctl, w, h, line) } else { Err(E_NOMEM) }
+    fn admits(&self, leaves: Leaves, w: u32, h: u32) -> bool {
+        let keep = self.core.borrow().keep;
+        leaves.of(keep, w, h) == 0 || self.figures().room >= leaves.need(keep, w, h)
+    }
+
+    /// Whether the account has left what the pixels of such a surface leave.
+    pub fn has_left(&self, leaves: Leaves) -> bool {
+        let room = self.figures().room;
+        room > 0 && room >= leaves.of(self.core.borrow().keep, 0, 0)
+    }
+
+    /// `send_paid`, for pixels that leave what they have to.
+    fn pay(&self, ctl: i64, leaves: Leaves, w: u32, h: u32, line: &mut alloc::string::String) -> Result<i64, i64> {
+        if self.admits(leaves, w, h) { send_paid(ctl, w, h, line) } else { Err(E_NOMEM) }
     }
 
     /// The session root fd (for the pane-tree files, `ctl`, ...). Owned by

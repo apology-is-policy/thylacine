@@ -2193,6 +2193,7 @@ struct test_case g_tests[] = {
     { "account.a_kernel_thread_names_the_payer", test_account_a_kernel_thread_names_the_payer, false, NULL },
     { "account.a_late_limit_counts_what_was_on_its_way", test_account_a_late_limit_counts_what_was_on_its_way, false, NULL },
     { "account.one_page_has_one_owner", test_account_one_page_has_one_owner, false, NULL },
+    { "account.siblings_share_one_limit", test_account_siblings_share_one_limit, false, NULL },
     { "pressure.thresholds_are_where_the_level_changes", test_pressure_thresholds_are_where_the_level_changes, false, NULL },
     { "pressure.a_level_is_left_later_than_it_is_entered", test_pressure_a_level_is_left_later_than_it_is_entered, false, NULL },
     { "pressure.flapping_over_a_threshold_tells_once", test_pressure_flapping_over_a_threshold_tells_once, false, NULL },
@@ -2219,6 +2220,7 @@ struct test_case g_tests[] = {
     { "retain.a_hold_is_one_claim_for_many", test_retain_a_hold_is_one_claim_for_many, false, NULL },
     { "retain.a_list_owes_what_lost_its_last", test_retain_a_list_owes_what_lost_its_last, false, NULL },
     { "retain.a_hold_refused_leaves_nothing", test_retain_a_hold_refused_leaves_nothing, false, NULL },
+    { "retain.siblings_pay_once_above", test_retain_siblings_pay_once_above, false, NULL },
     { "voucher.sets_pages_aside", test_voucher_sets_pages_aside, false, NULL },
     { "voucher.pays_for_a_block", test_voucher_pays_for_a_block, false, NULL },
     { "voucher.ends_under_a_draw", test_voucher_ends_under_a_draw, false, NULL },
@@ -5459,6 +5461,18 @@ void test_run_all(void) {
         uart_puts(" ... ");
 
         current_test->fn();
+
+        // A spinlock first, since what follows may sleep, which ends the boot under one.
+        // An assertion between a lock and its unlock leaves it held, and every demand
+        // fault is refused from there on. Whose lock it was the count does not say.
+        if (current_thread()->preempt_count != 0u) {
+            uart_puts("LOCK-HELD(");
+            uart_putdec(current_thread()->preempt_count);
+            uart_puts(") ");
+            current_thread()->preempt_count = 0u;
+            if (!current_test->failed)
+                test_fail("test left a spinlock held (see LOCK-HELD)");
+        }
 
         // #130-R2 F2: release console/UART state the test left armed, and FAIL
         // the test that left it. Every one of these is armed for a window and

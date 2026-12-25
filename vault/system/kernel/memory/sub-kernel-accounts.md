@@ -168,7 +168,8 @@ is still in a charge that it was in at the announcement (`await_admitting`), and
 fence on each side orders count against announcement. Whoever takes an announcement away counts it in
 `withdrawn`, and the waiter announces again (`account.a_late_limit_counts_what_was_on_its_way`). Until
 2026-12-25 a late charge was taken back instead, and could refuse another that fitted. A refund takes no
-lock: it can only make room.
+lock: it can only make room. Two programs with an account each under one limited parent, drawing on its room in all
+three ways from two CPUs, is `account.siblings_share_one_limit`.
 
 `g_account_tree_lock` guards `limit`, `reserved` and the levels, and the records of [[sub-kernel-retention]], which takes it
 through `account_tree_lock`: `account_set_limits` and `account_query_fill`

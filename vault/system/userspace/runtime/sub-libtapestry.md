@@ -316,7 +316,7 @@ ring — the session closes with the last handle. Surfaces are then minted on
 the ring:
 
 - `Surface::fullscreen_on(ring)` / `open_on(ring, w, h)` — a content surface.
-- `Surface::chrome_on(ring, pane_id, w, h)` — a `Role::Chrome` tag bar bound
+- `Surface::chrome_on(ring, pane_id, w, h, leaves)` — a `Role::Chrome` tag bar bound
   to a pane (H-3b); renderer-gated server-side.
 - `Surface::menu_on(ring, w, h)` — the one ephemeral `Role::Menu` surface
   (H-3c); invisible until the compositor places it, and torn down by the
@@ -485,14 +485,17 @@ surface's end; a tile of a session says that its new size is unavailable, as bef
 CONFIGURE all the same, so `handle_configure` invalidates every slot and the caller repaints.
 `Surface::pixel_bytes` is what the pixels a surface holds take on the account of who made it, 0 without a mapping.
 `EventRing::keep_free(bytes)` keeps that much of the account's room: `pay`, through which every surface of the ring has its
-pixels allocated, answers `ENOMEM` with nothing sent when less would be left (`has_room`; `figures` is the reading). A query and
+pixels allocated, answers `ENOMEM` with nothing sent when less would be left than the surface leaves. That goes with what it is
+(`Leaves`, [[sub-libhalcyon]]; `Mint::leaves`): a window all that is kept and a quarter more, a menu a quarter, the bar and the rail nothing, a
+chrome surface what its owner says (`chrome_on`, and `leave` when the pane was filled or emptied). `needs(w, h)` is the room there has to be, on a surface for its
+own kind and on the ring for a window, and `figures` the reading, with nothing taken off. A query and
 not a second voucher, which would for a moment hold the room that another thread's next page needs. 0 by default, and then
 the account alone answers.
 A storage surface that is not dormant and has no pixels, since a granted resize could not be mapped, answers any
 `CONFIGURE` by mapping the generation that stands: the compositor grants no other until that one has been presented, and then
 offers the newer size again.
 
-`Mint` (internal) is what `create` mints: `Content`, `Chrome(pane_id)`,
+`Mint` (internal) is what `create` mints: `Content`, `Chrome(pane_id, leaves)`,
 `Menu`, `Status`, or `Claim(token)`.
 
 ## Concurrency
@@ -703,9 +706,10 @@ environment, so with no registered rail there is nothing to do but say so and
 drop them. A close must still HAPPEN: [[sub-tapestryd]]'s `deliver_chord`
 therefore reports whether the rail actually took the event, and its `Close`
 arm performs the structural close itself when there is no rail (the legacy
-profile, or a seat whose rail is not up) or when the rail's queue was too full
-to take it -- which retires that rail. So the chord can never degrade into a
-no-op, which is the property a client of this ABI should rely on.
+profile, or no session) or when the rail's queue was too full
+to take it -- which retires that rail. In a declared session under Instrument
+it is refused and said instead (2026-12-25): nobody can say whether the tile
+runs a program, and a running one is never closed unasked.
 
 The owner's half belongs to [[sub-halcyond]]: it asks with the
 HALCYON-INSTRUMENT 14.5 running-close dialog when the named tile's last

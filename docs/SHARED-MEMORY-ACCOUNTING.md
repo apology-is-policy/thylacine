@@ -1257,21 +1257,44 @@ for the same way.
 are not dropped again while the same tile waits, also when a newer size of it is refused: a cache
 dropped at each look, or at each step of a drag, would be drawn anew for each frame.
 
-**The session keeps room for itself whenever it asks for pixels.** Its heap is charged to the same
+**The session keeps room for itself when it asks for a terminal's pixels.** Its heap is charged to the same
 account, page by page as each is first touched, and the kernel ends a program that touches one past
-the limit: here with every terminal. So pixels are asked for only when at least 2 MiB would be left,
-or a byte for each pixel of the display when that is more. What the session touches next is above all the glyphs of what
-it shows, and those cover no more than the display. libtapestry keeps the figure (`EventRing::keep_free`)
-and refuses what would go below it as the account would, with nothing sent: so it holds for tiles,
-chrome, menus and the bars alike, the first time and later. Without it a tile could take the very bytes that the caches
-had just given back, and the first glyph painted in it would end the session. For the same reason the
-heap gives back what it has free only while that much room is left; else it is what the session lives on.
+the limit: here with every terminal. What it touches next is above all the glyphs of what it shows, and
+those cover no more than the display. So it keeps a byte for each pixel of the display, and 2 MiB at
+the least. Without that a tile could take the very bytes that the caches had just given back, and the
+first glyph painted in it would end the session.
+
+**What a surface has to leave goes with what it is** (`libhalcyon::fund::Leaves`). The room is there to
+be used: once a tile was granted, the heap and the other programs grow into it, so room below 2 MiB is
+the ordinary state after a shortage. To keep it from everything would keep it from the bars, which are
+made anew when the scale changes, and from the dialog that asks whether a running tile may be closed.
+
+| surface | leaves | at 1280x800 |
+|---|---|---|
+| a terminal, and a placard, which is as large as one | what is kept and a quarter of it | 2.5 MiB |
+| a menu, a dialog, the help card | a quarter | 0.5 MiB |
+| the bar, the rail, a header, and a surface of one pixel that holds a place | nothing | 0 |
+
+A dialog of 2 MiB so fits after every grant to a tile. libtapestry keeps the figure (`EventRing::keep_free`)
+and refuses what would leave less as the account would, with nothing sent, the first time and later.
+The room itself is read as the account says it; what is to be left is part of what a waiting tile needs. The
+heap gives back what it has free only while the account has the room left that the surface it is done for
+leaves; else it is what the session lives on.
+
+A chrome surface outlives what it shows: a pane that is filled turns its placard into a header, and one
+that is emptied turns the header into a placard. So the size it is offered is taken by the reconcile, which has read the layout and
+knows which of the two it is now, and not where the event is read.
+
+**The compositor does not close a tile unasked for want of a rail.** Super+Q goes to the rail's owner, who
+asks when a program runs. With a declared session under Instrument whose rail is not up, for want of memory or
+otherwise, the chord is refused and said (HALCYON-INSTRUMENT 14.5).
 
 **A tile is asked for again once memory has come back,** as the account counts it. The session
 keeps the offer that was refused, which still stands, and asks again when it reads room enough:
 for what the kernel sets aside, whole blocks of 2 MiB and a last one rounded up, which for half a
 display is 6 MiB where the pictures are 5.1. After that it asks only when less is taken than at the last try or there is more
-room, which another account may have made. So each try has a release behind it, and a session that cannot
+room, which another account may have made. A resize that was granted and only not mapped needs a page
+table, and gives the old pixels back: that one waits for any room at all. So each try has a release behind it, and a session that cannot
 have the memory for a reason the room does not show does not go on asking: every refusal is heard by
 all who read the limit (section 18).
 
@@ -1308,7 +1331,14 @@ It is looked for behind the reading of the layout, which drops a pane that went,
 hidden, so nothing opens where nobody sees it. The room is read before the pane is claimed: a claim
 reserves its pane, and a workspace with one in it does not vanish when it is left. A pane is closed for want of memory only
 while it still gives a claim, that is while it is empty and the session's own. A session whose last terminal ends while
-another waits goes on with that one, whose memory the last may have held.
+another waits goes on with that one, whose memory the last may have held. The display is then not the
+session's alone for a moment: the console's own surface comes forward beside the empty pane. So the
+terminal opens on a surface of one pixel, as in a rebuild, and is given its size when the pane has the
+display again, with nothing else held.
+
+**Nobody waits for a pane that another fills.** Before a wait begins, `pane/<id>/owner` says whether another
+principal made the pane. Among a user's own programs only a claim tells, as when a restore tool holds
+the panes it builds. A pane that gave none when the wait was over is remembered, and has to give one before it is waited for again.
 
 **It is asked for at the size of its pane.** The compositor carves no body for a pane that shows its
 placard, so `geometry` is zero there, and the size is the placard's less the header. The session used
@@ -1338,14 +1368,20 @@ its offer stands either way. A refused create says `NoRoom` when either end had 
   heap held before the caches went and after.
 - It is kept when pixels are asked for, and only then. What the session's heap grows by later, and what
   other programs of the account take, can still use the room up, and then whoever touches the next page
-  is ended. A heap that is refused instead needs a way to ask for its pages before it touches them.
+  is ended. A heap that is refused instead needs a way to ask for its pages before it touches them (S29-518).
+- The room is read from the class pixels are charged to. When an account further up is limited and another class
+  is the nearest to its end, the query does not say how near this one is there, and the room is read too large. A query
+  with the headroom of each class is ABI (S29-520). Until login sets limits nothing has two of them.
 - The run in a guest: `ls-halcyon-relief.exp`, where `capacity-probe under` starts a session in an
-  account of its own and narrows it. Nothing else can limit a session from outside login yet.
+  account of its own and narrows it. Nothing else can limit a session from outside login yet. It needs an image
+  with the Instrument profile. Each time a tile has its pixels after a refusal the session says what is left,
+  and the scenario holds it to the table.
 
 ## 20. MM-4: what each gate has
 
 Section 10 names what must have been shown before the 128 MiB constant leaves the admission path. This
-is what shows it, matched on 2026-12-25 by reading the tests. "Kernel" is the kernel's own suite.
+is what shows it, matched on 2026-12-25 by reading the tests. "Kernel" is the kernel's own suite, green that
+evening on the Pi (KVM, 4 CPUs): 3079 of 3079 with the constant and 3079 of 3079 on the branch without it.
 
 | section 10 asks for | what there is |
 | --- | --- |
@@ -1356,14 +1392,14 @@ is what shows it, matched on 2026-12-25 by reading the tests. "Kernel" is the ke
 | stale vouchers, cross-session attempts, duplicate consume | kernel: `devsrv.vouchers_cross_a_connection`, `voucher.pays_for_a_block` |
 | failed multi-block allocation | kernel: `account.own_device_memory_is_asked_whole`, the first block refused and the second |
 | physical rounding | kernel: `account.rounded_block_charges_its_whole_order`, `dma_map.plan_is_what_an_object_takes` |
-| concurrent sibling reservations | kernel: `account.one_page_has_one_owner`, one CPU charging and one setting aside. Two programs of two accounts under one parent: not shown |
+| concurrent sibling reservations | kernel: `account.one_page_has_one_owner`, one CPU charging and one setting aside; `account.siblings_share_one_limit`, two programs of two accounts under one parent, each on a CPU of its own, with pages of their own, vouchers and blocks bought with them; `retain.siblings_pay_once_above`, two that claim one object at once where the parent has room for it once |
 | quota lowering | kernel: `account.limits_change_whole_or_not_at_all`, `account.a_late_limit_counts_what_was_on_its_way`, `retain.past_a_limit_is_refused_whole` |
 | fork, RFMEM, exec | kernel: `account.fork_keeps_the_account`, `account.fork_does_not_copy_the_handle`, `shared_anon.one_account_pays_for_a_fork`; a guest: `capacity-probe vouchers` has an exec |
 | full metadata and notification queues | kernel: `account.threads_and_children_stop_at_the_meta_limit`, `voucher.bounds`; pressure has no queue (section 18) |
 | 1000 reallocate, cancel and reconnect rounds | kernel: `devsrv.a_thousand_rounds_leave_nothing` |
 | pool exhaustion against fragmentation | kernel: `devsrv.vouchers_cross_a_connection` tells them apart (below), `voucher.comes_out_of_the_pool` is the first |
 | a permission failure that tells nothing | kernel: `devsrv.vouchers_cross_a_connection`, `account.syscall_refuses_by_name`, `devproc.account_read_gated` |
-| mutants: refund before the fence, uncharged orphan, alias counted twice, a budget that a fork resets | the first and a leak of one page in 512 closes are planted against the two new tests. The others: not found under those names, to be planted |
+| mutants: refund before the fence, uncharged orphan, alias counted twice, a budget that a fork resets | all four, and a leak of one page in 512 closes. Two more need siblings to be seen: room asked in one hold of the tree lock and taken in the next, by callers that a lock of their own account keeps apart, and a claim that decides before the lock whether the parent pays already. Each was booted alone on the Pi, and seven more against these tests: all 14 red, each by the test named for it |
 
 **Enough memory and no block is said as such.** A buffer is made of 2 MiB blocks and a last one that is
 smaller. When a block cannot be had, `ALLOCATE_FUNDED` compares what the buddy has free with what the buffer
@@ -1375,7 +1411,7 @@ The production gate, which needs guests, has less:
 | section 10 asks for | what there is |
 | --- | --- |
 | multiple users | `ls-session-account` has one session's account; two sessions beside each other: nothing |
-| retained old generations, resize, hide and reveal storms | `tapestry-storage`, `tile-follow`; a storm under a limit: nothing |
+| retained old generations, resize, hide and reveal storms | `tapestry-storage`, `tile-follow`; a storm under a limit: `ls-halcyon-relief` changes the workspace forty times at once and reads the account before and after (not run) |
 | multiple resolutions and the backend's limits | nothing that reads the account |
 | the SAK under memory pressure | nothing: `ls-graphical-sak` runs with room |
 | a service that crashes and restarts | `ls-halcyon-session-rebuild` for the compositor, without a limit |

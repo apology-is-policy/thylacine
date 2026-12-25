@@ -607,13 +607,22 @@ pub fn overlay_plan(r: Rect, fx: Option<&MenuEffects>, card: Rect, disp_w: u32, 
     })
 }
 
-/// The most rows a card or an effect may change in one band of an upload.
-pub const SAVE_ROWS: u32 = 128;
+/// The widest margin a blur reads above and below a band, both together.
+const SAVE_MARGIN: u32 = 2 * cartoon::GLOW_RADIUS_MAX;
+/// The save scratch is one run of memory, and the kernel's own largest block is
+/// this: a larger one may not be had while much is free.
+const SAVE_RUN: u64 = 2 << 20;
 
-/// What one band's save needs at most on a display `disp_w` wide, in bytes:
-/// its rows and the widest margin a blur reads above and below them.
+/// The most rows a card or an effect may change in one band of an upload on a
+/// display `disp_w` wide: 128, or as many as a save fits one block with.
+pub fn save_rows(disp_w: u32) -> u32 {
+    let rows = SAVE_RUN / (disp_w.max(1) as u64 * 4);
+    rows.saturating_sub(SAVE_MARGIN as u64).clamp(8, 128) as u32
+}
+
+/// What one band's save needs at most on a display `disp_w` wide, in bytes.
 pub fn save_scratch_bytes(disp_w: u32) -> u64 {
-    disp_w as u64 * 4 * (SAVE_ROWS + 2 * cartoon::GLOW_RADIUS_MAX) as u64
+    disp_w as u64 * 4 * (save_rows(disp_w) + SAVE_MARGIN) as u64
 }
 
 /// `r` in bands from the top down, with at most `rows` rows of `touch` in
@@ -4548,7 +4557,7 @@ mod tests {
                     let r = Rect { x: 0, y, w: dw, h };
                     let touch = overlay_plan(r, fx.as_ref(), card, dw, dh).map_or(Rect::ZERO, |p| p.touch);
                     let (mut next, mut bands, mut touched) = (r.y, 0, 0);
-                    for b in overlay_bands(r, touch, SAVE_ROWS) {
+                    for b in overlay_bands(r, touch, save_rows(dw)) {
                         assert_eq!((b.x, b.y, b.w), (r.x, next, r.w), "{:?} {} {:?}", class, pct, r);
                         assert!(b.h > 0);
                         next += b.h;
@@ -4561,7 +4570,7 @@ mod tests {
                     }
                     assert_eq!(next, r.y + r.h, "to the last row");
                     assert_eq!(touched, touch.h, "what the card can change, once");
-                    assert_eq!(bands, touch.h.div_ceil(SAVE_ROWS).max(1), "no more bands than needed");
+                    assert_eq!(bands, touch.h.div_ceil(save_rows(dw)).max(1), "no more bands than needed");
                     many += u32::from(bands > 1);
                 }
             }
@@ -4569,10 +4578,23 @@ mod tests {
         assert!(many > 10, "uploads of several bands: {}", many);
         // An upload no card meets is one.
         let r = Rect { x: 5, y: 7, w: 30, h: 2000 };
-        assert_eq!(overlay_bands(r, Rect::ZERO, SAVE_ROWS).collect::<Vec<_>>(), [r]);
+        assert_eq!(overlay_bands(r, Rect::ZERO, 128).collect::<Vec<_>>(), [r]);
         // One whose touched rows end with a band has none after it.
-        let two = Rect { x: 0, y: 10, w: 30, h: 2 * SAVE_ROWS };
-        assert_eq!(overlay_bands(r, two, SAVE_ROWS).count(), 2);
+        let two = Rect { x: 0, y: 10, w: 30, h: 2 * 128 };
+        assert_eq!(overlay_bands(r, two, 128).count(), 2);
+    }
+
+    /// The scratch is one run of memory at every width a display may have, and
+    /// up to 2730 pixels a band has all its 128 rows.
+    #[test]
+    fn the_scratch_is_one_block_at_any_width() {
+        for w in 1..=7000u32 {
+            assert!(save_scratch_bytes(w) <= SAVE_RUN, "{w}");
+            assert!((8..=128).contains(&save_rows(w)), "{w}");
+        }
+        assert_eq!([1280, 2560, 2730, 2731, 3840].map(save_rows), [128, 128, 128, 127, 72]);
+        assert_eq!(save_rows(u32::MAX), 8);
+        assert_eq!(save_rows(0), 128);
     }
 
     /// The bands laid on, carried and taken off one after the other show what

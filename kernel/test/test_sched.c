@@ -1863,28 +1863,42 @@ void test_spinlock_preempt_count_balance(void) {
     spin_lock_t a = SPIN_LOCK_INIT;
     spin_lock_t b = SPIN_LOCK_INIT;
 
+    // Read under the locks and judged behind them: an assertion returns.
     spin_lock(&a);
-    TEST_EXPECT_EQ(me->preempt_count, base + 1u, "spin_lock increments");
-    TEST_EXPECT_EQ(spin_trylock(&b), true, "trylock acquires a free lock");
-    TEST_EXPECT_EQ(me->preempt_count, base + 2u, "trylock-success increments");
-    TEST_EXPECT_EQ(spin_trylock(&b), false, "trylock on a held lock fails");
-    TEST_EXPECT_EQ(me->preempt_count, base + 2u, "trylock-failure is balanced");
-    spin_unlock(&b);
-    TEST_EXPECT_EQ(me->preempt_count, base + 1u, "spin_unlock decrements");
+    u32  lock    = me->preempt_count;
+    bool took    = spin_trylock(&b);
+    u32  taken   = me->preempt_count;
+    bool again   = spin_trylock(&b);
+    u32  refused = me->preempt_count;
+    if (took) spin_unlock(&b);
+    u32  unlock  = me->preempt_count;
 
     irq_state_t s1 = spin_lock_irqsave(&b);
-    TEST_EXPECT_EQ(me->preempt_count, base + 2u, "irqsave-with-lock increments");
+    u32  save    = me->preempt_count;
     spin_unlock_irqrestore(&b, s1);
-    TEST_EXPECT_EQ(me->preempt_count, base + 1u, "irqrestore-with-lock decrements");
+    u32  restore = me->preempt_count;
 
     spin_lock_raw(&b);
-    TEST_EXPECT_EQ(me->preempt_count, base + 1u, "raw lock does NOT count");
+    u32  raw     = me->preempt_count;
     spin_unlock_raw(&b);
-    TEST_EXPECT_EQ(me->preempt_count, base + 1u, "raw unlock does NOT count");
+    u32  unraw   = me->preempt_count;
 
     spin_unlock(&a);
-    TEST_EXPECT_EQ(me->preempt_count, base, "balanced at exit");
+    u32  end     = me->preempt_count;
+    me->preempt_count = base;
     spin_unlock_irqrestore(NULL, s0);
+
+    TEST_EXPECT_EQ(lock, base + 1u, "spin_lock increments");
+    TEST_EXPECT_EQ(took, true, "trylock acquires a free lock");
+    TEST_EXPECT_EQ(taken, base + 2u, "trylock-success increments");
+    TEST_EXPECT_EQ(again, false, "trylock on a held lock fails");
+    TEST_EXPECT_EQ(refused, base + 2u, "trylock-failure is balanced");
+    TEST_EXPECT_EQ(unlock, base + 1u, "spin_unlock decrements");
+    TEST_EXPECT_EQ(save, base + 2u, "irqsave-with-lock increments");
+    TEST_EXPECT_EQ(restore, base + 1u, "irqrestore-with-lock decrements");
+    TEST_EXPECT_EQ(raw, base + 1u, "raw lock does NOT count");
+    TEST_EXPECT_EQ(unraw, base + 1u, "raw unlock does NOT count");
+    TEST_EXPECT_EQ(end, base, "balanced at exit");
 }
 
 // scheduler.preempt_gate_defers_while_locked -- the #360 gate regression.

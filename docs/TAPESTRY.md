@@ -1243,7 +1243,9 @@ failure leaves the current one untouched, the offer standing), swaps the
 surface onto it, and ONLY THEN sends the Rwrite (reply-after-alloc,
 R2-F5); the conn stream is FIFO, so every post-ack present validates +
 blits against the new geometry. Bounded to <=2 generations
-(`old_weave.is_some()` → E_AGAIN); a stale serial → E_AGAIN, an
+(`old_weave.is_some()` → E_AGAIN); a stale serial → E_AGAIN, also when
+the offer that overtook it is over (a resume granted at the client's own size
+ends it), an
 unknown/mismatched echo → E_INVAL — none consume the offer. AS-BUILT
 (the H-arc round-1 audit, A-F2, 2026-09-05): an ack refused for the
 DRAINING reason is re-offered by the compositor when the drain

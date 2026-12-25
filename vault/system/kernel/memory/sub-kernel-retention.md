@@ -159,15 +159,17 @@ table that is cleared.
 On the host the claim, the accountant and `test_retain.c` run under ASan and UBSan with a lock that
 refuses nesting, allocation and freeing inside; 300 random runs over 14 accounts and 5 objects
 agree with a direct count of the union (4.2 million comparisons), and 43 planted faults are all
-seen. One processor only: two CPUs on one unit are owed to the guest.
+seen. One processor only. Two CPUs on one unit is `retain.siblings_pay_once_above`: two siblings claim one
+object at once, where their parent has room for it once, and neither may be refused.
 
 ## Seams
 
 The queued backend command, CPU composition borrow and display or GPU pin of the
 design's section 6 have no kernel type: each reaches the kernel as a DMA handle or a
 shared-in mapping held by a userspace service, lictor or tapestryd. Section 12 says
-which, and what it has not yet read. The account, voucher
-and pressure ABI layouts are not reserved, and no syscall number is taken.
+which, and what it has not yet read. A claim
+has no ABI of its own; what an account may keep is a class of `SYS_ACCOUNT`'s limits
+([[sub-kernel-accounts]]).
 
 ## Caveats
 
