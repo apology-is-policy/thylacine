@@ -446,11 +446,10 @@ impl Repl {
             return false;
         }
         // Open the poll-readiness sibling (item 10): ut POLLS this for fd-0 input
-        // readiness because the pts slave itself is not pollable (dev9p.poll is
-        // always-ready for it, so a poll on fd 0 returns at once and the shell
-        // blocks in read() -- where a caught `interrupt` note cannot wake it). A
-        // ready open failure degrades to polling fd 0 (today's behavior); it does
-        // NOT fail the dance (job control is unaffected).
+        // readiness. It dates from when a poll of the slave itself was always
+        // ready; the slave answers now, from the same queue, so a failed open
+        // degrades to polling fd 0 and does NOT fail the dance (job control is
+        // unaffected).
         let mut rpath = String::new();
         {
             use core::fmt::Write as _;
@@ -1143,7 +1142,7 @@ impl Repl {
         // refresh (`builtin::reap_background`); the drain-and-print half is the
         // prompt-cycle's own. One poll per live pid -- never a busy-loop.
         builtin::reap_background(&mut self.env);
-        self.env.jobs_mut().take_done_notifications()
+        self.env.jobs_mut().take_notifications()
     }
 
     /// Open the shell's own note queue so `on note` / `mask note` handlers
@@ -1178,9 +1177,9 @@ impl Repl {
     }
 
     /// The fd the shell's idle loop should POLL for fd-0 input readiness
-    /// (item 10). Some(`/dev/pts/<n>ready`) when pts-hosted -- the pts slave is
-    /// not directly pollable; None otherwise, so the caller polls fd 0 itself
-    /// (the console, made pollable by LS-8a). ut always READS fd 0 regardless.
+    /// (item 10). Some(`/dev/pts/<n>ready`) when pts-hosted; None otherwise, so
+    /// the caller polls fd 0 itself (the slave answers a poll too, and LS-8a made
+    /// the console do so). ut always READS fd 0 regardless.
     pub fn poll_in_fd(&self) -> Option<i32> {
         self.env.job_control.as_ref().and_then(|jc| jc.poll_in_fd)
     }

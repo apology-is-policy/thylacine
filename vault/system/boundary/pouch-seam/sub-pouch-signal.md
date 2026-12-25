@@ -10,13 +10,14 @@ code:
   - usr/pouch-hello/pouch-hello-signals.c
   - usr/lib/pouch/patches/0070-pouch-note-table.patch
   - usr/lib/pouch/patches/0072-pouch-note-wait.patch
+  - usr/lib/pouch/patches/0086-pouch-sigttin.patch
 audit: hard
 guarded-by: [inv-i24]
 validated-by: [prose, gate-smp]
 locks: []
 design: ["docs/POUCH-DESIGN.md", "docs/PTY-DESIGN.md"]
 created: 2026-08-01
-updated: 2026-11-04
+updated: 2026-12-25
 ---
 ## kill(pid, 0) is the kernel's probe (B-3b, vote 6, 2026-10-15)
 
@@ -187,6 +188,12 @@ connection first.
 shared `interrupt`: the dispatcher guessed by handler-presence (SIGINT's if
 installed, else SIGTERM's), blocking SIGINT blocked SIGTERM, and a child
 killed with SIGTERM read `WTERMSIG == SIGINT`.
+
+**SIGTTIN is `tty:ttin`** since 0086 (2026-12-25, PTY-DESIGN 4.2): caught, ignored
+and blocked like the rest of the tty family, whose one mask bit it shares, and stopping
+the group by default. `kill` and `raise` of it are EPERM. A signal is a row in six tables
+and in `sigaction`'s list; `tools/test-pouch-signal-tables.py` takes every signal around
+through them, and holds the set against the kernel's notes and take rows (nine faults).
 
 **SIGUSR1 and SIGUSR2 have a note each** since 0068 (operator vote 15, 2026-11-02):
 `usr1` and `usr2`, bits 8 and 9, which took the supported mask to 0x3af. `sigaction`,

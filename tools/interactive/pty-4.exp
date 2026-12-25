@@ -8,11 +8,10 @@
 # session dance and takes job control -> stop / jobs / fg / re-stop / bg /
 # fg + ^C -> `exit` unwinds back to the outer prompt.
 #
-# The stoppable job is `debug-child fgtick` (NOT `cat`): a v1.0 pts has no
-# foreground-read arbitration (TTIN), so a stopped job holding an outstanding
-# terminal read would steal the shell's input; this job holds no terminal read
-# and exercises the whole stop/report/resume machinery cleanly (interactive
-# `cat`-under-^Z is the documented TTIN follow-up). It writes FGTICK only while
+# The stoppable job is `debug-child fgtick`: it reads nothing, so the legs show
+# the stop/report/resume machinery alone. Who may read the terminal (a stopped
+# `cat`, `cat &`) is the subject of jc-probe's cat legs (PTY-DESIGN 4.2). It
+# writes FGTICK only while
 # it holds the terminal, so each stop key is typed when the job can take it
 # (lc_expect_fgtick) and no key waits on a clock: a key typed before the job
 # has the terminal reaches ut, and the leg hangs on a job that runs on.

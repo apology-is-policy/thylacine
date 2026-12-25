@@ -4,13 +4,10 @@
 // the slave (the ptyhost shape, minus the pumps -- the probe IS the outer
 // terminal), and script the job-control ladder against the master.
 //
-// The stoppable foreground job is `debug-child tick` (NOT `cat`): a v1.0 pts
-// has no foreground-read arbitration (TTIN), so a stopped job holding an
-// outstanding terminal READ would steal the shell's subsequent input off the
-// shared pts slave. The tick child only writes, holds no terminal read, and
-// stops/resumes cleanly -- so it exercises the whole stop/report/resume
-// machinery without depending on TTIN (the documented follow-up; see
-// docs/reference/136-ptyfs.md "Known caveats"). It is ended by `^C`, never by
+// The stoppable foreground job is `debug-child tick`: it only writes, so what
+// those legs show is the stop/report/resume machinery and nothing of who may
+// read the terminal. That is the cat legs' subject (PTY-DESIGN 4.2). The tick
+// child is ended by `^C`, never by
 // its own limit (60 s, past the watchdog): a short job's wall deadline keeps
 // running WHILE the job is stopped, so the stop window and the post-resume
 // window both race the expiry -- the PTY-4e F2 right edge, and the repro
@@ -54,6 +51,15 @@
 //          Post-resume signal delivery, the F4 leg -- no deadline reliance.
 //   health `echo fgok | tr a-z A-Z` -> FGOK (the shell owns the terminal and
 //          still runs pipelines after the whole stop/resume cycle)
+//   catstop `^Z` on a `cat` that waits for a line. The next line goes to the
+//          SHELL, which runs it (TYPED); after `fg` the next one goes to cat.
+//          A reader that waited in ptyfs would take the shell's line: its read
+//          was let through while it was in front, and a stop does not recall it.
+//   ahead  The same with the `^Z` and the shell's line in ONE write, so no time
+//          passes between the stop and the line behind it (AHEAD).
+//   ttin   `cat &` reads the terminal from behind: `tty:ttin` stops it. `wait`
+//          ends at the stop with 149, 128 + SIGTTIN, and the next prompt says
+//          `Stopped (tty input)`. `fg` gives it the terminal: it reads a line.
 //   spinint `debug-child spin-tty` writes SPINNING and spins with no syscall;
 //          `^C` must end it and give a prompt. Only an IRQ return reaches a
 //          thread that never traps (ARCH 8.8.3, #964: the IRQ tail had no
@@ -131,7 +137,7 @@ const SETTLE: Duration = Duration::from_millis(400);
 const MASK_HOLD_TICKS: usize = 3;
 
 /// The silent-hang watchdog (PTY-4e F2): a mis-routed signal leaves the ladder
-/// blocked in `t_read` with no further bytes ever arriving -- ptyfs is
+/// blocked in `t_read` with no further bytes ever arriving -- the master is
 /// deliberately non-QTPOLL, so no read timeout exists. 40 s covers heavy-host
 /// dilation while still converting a hang into a clean named FAIL well inside
 /// the 90 s boot timeout.
@@ -476,7 +482,7 @@ impl Driver {
 
     /// How many times `needle` occurs since `mark`. The quiet-window assertion
     /// reads this AFTER a positively-terminated window, never as a blocking
-    /// wait -- ptyfs is non-QTPOLL, so "read and hope nothing comes" would park
+    /// wait -- the master is non-QTPOLL, so "read and hope nothing comes" would park
     /// forever exactly when the code under test is WORKING.
     fn count_since(&self, mark: usize, needle: &[u8]) -> usize {
         occurrences(&self.acc[mark..], needle)
@@ -514,6 +520,21 @@ impl Driver {
             .position(|w| w == needle)
             .map(|i| mark + i + needle.len())
     }
+}
+
+/// A `cat` in front gets `line` and writes it back: once as the terminal's echo
+/// of the typing, once as cat's own output.
+fn cat_answers(d: &mut Driver, line: &[u8], leg: &str) -> bool {
+    let m = d.mark();
+    d.send(line, leg) && d.send(b"\r", leg) && d.read_until(m, line, 2, leg)
+}
+
+/// End-of-input ends the `cat` in front, and ut has the terminal again.
+fn cat_ends(d: &mut Driver, shell_fg: i64, leg: &str) -> bool {
+    let m = d.mark();
+    d.send(&[0x04], leg)
+        && d.read_until(m, PROMPT, 1, leg)
+        && await_terminal(d.mfd, shell_fg, false, leg)
 }
 
 fn run() -> i64 {
@@ -718,6 +739,94 @@ fn run() -> i64 {
         return 10;
     }
 
+    // (h1) WHO READS THE TERMINAL (PTY-DESIGN 4.2). `cat` in front waits for a
+    //      line; `^Z`; the line typed next is the shell's. Its only witness is
+    //      uppercase: had cat taken it, the shell would run nothing and the
+    //      watchdog would name this leg.
+    leg("catstop");
+    let m = d.mark();
+    if !d.send(b"cat\r", "catstop-spawn")
+        || !await_handoff(d.mfd, shell_fg, "catstop")
+        || !cat_answers(&mut d, b"firstline", "catstop-first")
+    {
+        return 16;
+    }
+    // cat has answered: time for it to wait for its next line, which is the
+    // reader the leg is about. Too short a time fails nothing.
+    settle();
+    let m2 = d.mark();
+    if !d.send(&[0x1a], "catstop")
+        || !d.read_until(m2, b"Stopped  cat", 1, "catstop")
+        || !d.read_until(m2, PROMPT, 1, "catstop-prompt")
+        || !d.send(b"echo typed | tr a-z A-Z\r", "catstop-line")
+        || !d.read_until(m, b"TYPED", 1, "catstop-line")
+    {
+        return 16;
+    }
+    let after = d.past(m, b"TYPED").unwrap_or(m);
+    if !d.read_until(after, PROMPT, 1, "catstop-line-prompt")
+        || !await_terminal(d.mfd, shell_fg, false, "catstop-line")
+        || !d.send(b"fg\r", "catstop-fg")
+        || !await_handoff(d.mfd, shell_fg, "catstop-fg")
+        || !cat_answers(&mut d, b"secondline", "catstop-second")
+    {
+        return 16;
+    }
+
+    // (h1b) The same, the stop and the line behind it in one write. cat has
+    //       answered and has nothing to read, so 400 ms later it waits for a
+    //       line and has no read under way; only one under way at that moment
+    //       could still take what is typed behind the `^Z`.
+    leg("ahead");
+    settle();
+    let m = d.mark();
+    if !d.send(b"\x1aecho ahead | tr a-z A-Z\r", "ahead")
+        || !d.read_until(m, b"Stopped  cat", 1, "ahead-stop")
+        || !d.read_until(m, b"AHEAD", 1, "ahead-line")
+    {
+        return 17;
+    }
+    let after = d.past(m, b"AHEAD").unwrap_or(m);
+    if !d.read_until(after, PROMPT, 1, "ahead-prompt")
+        || !await_terminal(d.mfd, shell_fg, false, "ahead")
+        || !d.send(b"fg\r", "ahead-fg")
+        || !await_handoff(d.mfd, shell_fg, "ahead-fg")
+        || !cat_answers(&mut d, b"thirdline", "ahead-third")
+        || !cat_ends(&mut d, shell_fg, "ahead-eof")
+    {
+        return 17;
+    }
+
+    // (h1c) A reader that never was in front. `wait` is what makes this exact:
+    //       it ends when the job has stopped, whenever that is, and a job that
+    //       went on (or read end-of-input at once) gives another status.
+    leg("ttin");
+    let m = d.mark();
+    if !d.send(b"cat &\r", "ttin-spawn")
+        || !d.read_until(m, b"[1] ", 1, "ttin-spawn")
+        || !d.send(b"wait\r", "ttin-wait")
+        || !d.read_until(m, b"Stopped (tty input)  cat", 1, "ttin-stop")
+        || !d.send(b"wait; echo ttin-$status | tr a-z A-Z\r", "ttin-status")
+        || !d.read_until(m, b"TTIN-149", 1, "ttin-status")
+    {
+        return 18;
+    }
+    let after = d.past(m, b"TTIN-149").unwrap_or(m);
+    if !d.read_until(after, PROMPT, 1, "ttin-prompt")
+        || !await_terminal(d.mfd, shell_fg, false, "ttin")
+        || !d.send(b"fg\r", "ttin-fg")
+        || !await_handoff(d.mfd, shell_fg, "ttin-fg")
+        || !cat_answers(&mut d, b"fourthline", "ttin-fourth")
+        || !cat_ends(&mut d, shell_fg, "ttin-eof")
+    {
+        return 18;
+    }
+    // Said once: the second `wait` found it stopped, and told nobody again.
+    if d.count_since(m, b"Stopped (tty input)") != 1 {
+        t_putstr("jc-probe: FAIL (the stop was not announced exactly once) at leg ttin\n");
+        return 18;
+    }
+
     // (h2) A foreground job that never enters the kernel takes `^C`. Only an
     //      IRQ return can deliver the interrupt to it (ARCH 8.8.3, #964), and
     //      the kick sends its CPU one at once. SPINNING reaches us from inside
@@ -911,7 +1020,7 @@ fn run() -> i64 {
 
     WD_DISARM.store(true, core::sync::atomic::Ordering::Release);
     t_putstr(
-        "jc-probe: PASS (run/stop/jobs/fg-restop/bg/fg-int/spinint/spinnote/maskstop/exit/killst over a hosted ut)\n",
+        "jc-probe: PASS (run/stop/jobs/fg-restop/bg/fg-int/catstop/ahead/ttin/spinint/spinnote/maskstop/exit/killst over a hosted ut)\n",
     );
     0
 }

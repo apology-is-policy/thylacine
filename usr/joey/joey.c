@@ -14096,10 +14096,12 @@ static int joey_main(void) {
         // `exit` -> drain-then-EOF + a clean reap (incl. the orphan-rule
         // teardown of the session); then `killst`: a job-stopped child
         // holding a staged 9P write is killed and must be reaped with no
-        // resume, its write flushed (DEBUG-FS-DESIGN 5g). Boot-fatal;
+        // resume, its write flushed (DEBUG-FS-DESIGN 5g). Between `health` and
+        // `spinint` the cat legs show who may read the terminal (PTY-DESIGN
+        // 4.2): the line typed at a stopped `cat` is the shell's, also when it
+        // comes in one write with the ^Z, and `cat &` stops at its first read
+        // (tty:ttin) and reads after `fg`. Boot-fatal;
         // a silent hang is converted to a named FAIL by the probe's watchdog.
-        // (Interactive `cat`-under-^Z stays the documented TTIN follow-up --
-        // task #18; see docs/reference/136-ptyfs.md.)
         {
             const char jc_name[] = "/bin/jc-probe";
             long jc_pid = t_spawn(jc_name, sizeof(jc_name) - 1);
@@ -14114,7 +14116,8 @@ static int joey_main(void) {
                 return 1;
             }
             t_putstr("joey: PTY-4 job-control E2E OK (hosted ut: run/stop/"
-                     "jobs/fg-restop/bg/fg-int/spinint/spinnote/maskstop/"
+                     "jobs/fg-restop/bg/fg-int/catstop/ahead/ttin/"
+                     "spinint/spinnote/maskstop/"
                      "exit over a live "
                      "pts; killst)\n");
         }

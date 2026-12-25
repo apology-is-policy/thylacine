@@ -46,6 +46,34 @@ and for a name with a `/` only where it points. When the program was to
 read or write a file with `<` or `>` and that file cannot be opened, the line
 names the file, the program does not run, and `$status` is 1.
 
+### Stop a job and continue it
+
+Press Ctrl-Z to stop the program in the foreground. `ut` prints the job's number
+and returns to the prompt:
+
+```text
+[1]+  Stopped  cat
+```
+
+Run `fg` to continue the job in the foreground, or `bg` to continue it in the
+background. Both take a job number, as in `fg %1`, and choose the newest job
+without one. `jobs` lists the jobs with their state.
+
+A program started with `&` that reads the terminal is stopped at the read, so
+that it takes none of the text typed at the prompt. Its line is printed before
+the next prompt that follows a command:
+
+```text
+[1]+  Stopped (tty input)  cat
+```
+
+Run `fg` and type the input. `wait` returns when each job it waits for has
+finished or is stopped, and `$status` is then 149 for a job stopped at a read of
+the terminal, and 148 for one stopped with Ctrl-Z.
+
+A shell on the serial console has no job control. Ctrl-Z stops nothing there, and
+the input of a program started with `&` is empty.
+
 ### List the processes
 
 Run `ps`. It prints one row per process:
@@ -234,7 +262,11 @@ number a group that a process in the same session is already in. A group with
 nobody in it makes `posix_spawn` fail with `EPERM`. A child outside the
 terminal's foreground group does not receive Ctrl-C or Ctrl-Z, and `kill` and
 `killpg` refuse a process group with `EPERM`, so the program ends such a child by
-its process ID. `POSIX_SPAWN_SETSID` makes `posix_spawn` fail with `ENOSYS`, and
+its process ID. A read of the terminal by such a child stops its whole group with
+the note `tty:ttin`, which is `SIGTTIN` to a ported program. When the program
+handles the note, the read fails with `EINTR`. When it ignores or blocks the note,
+or no process is left in the session to continue the group, the read fails with
+`EIO` and nothing stops. `POSIX_SPAWN_SETSID` makes `posix_spawn` fail with `ENOSYS`, and
 `POSIX_SPAWN_SETSIGMASK` has no effect: a new process starts with no signal
 blocked.
 

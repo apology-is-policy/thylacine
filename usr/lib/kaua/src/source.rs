@@ -23,11 +23,10 @@ use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
 use crate::event::Event;
 use crate::intake::{Burst, Fd0, Intake, Readiness, Wait, ESC_HOLDOFF_MS};
 
-// F2 -- the pts readiness fd. A pts slave's DATA fd is not pollable: dev9p.poll
-// reports POLLIN-always for it (kernel/dev9p_poll.c), so a readiness wait on
-// fd 0 never sees "not readable" and the read blocks on an empty ring. The
-// per-pts `/dev/pts/<n>ready` file (PTY item 10, a QTPOLL sibling) reports
-// ACCURATE readiness, so the source waits on THAT and reads fd 0. Since #98 a
+// F2 -- the pts readiness fd. The per-pts `/dev/pts/<n>ready` file (PTY item 10,
+// a QTPOLL file) reports the slave's readiness, so the source waits on THAT and
+// reads fd 0. It dates from when a poll of the slave itself was always readable;
+// ptyfs marks the slave too now, and both answer from the same queue. Since #98 a
 // zero-timeout poll of it answers from a fresh SNAPSHOT, never a cache, so the
 // app's own mux and this source may both poll it (NoFalseNotReady /
 // NoFalseReady, sub-kernel-ninep-dev9p-poll). Ported from libutopia

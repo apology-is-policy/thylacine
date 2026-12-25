@@ -65,14 +65,14 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**798 owned · 37 unowned · 835 files (95% owned) · ~14578 unswept lines.**
+**798 owned · 37 unowned · 835 files (95% owned) · ~14582 unswept lines.**
 
-Excluded as harness and counted here rather than dropped: **104 files, ~53651 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
+Excluded as harness and counted here rather than dropped: **104 files, ~53760 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
 | area | owned | unowned | unswept lines |
 |---|---:|---:|---:|
 | usr/warp-prove | 1 | 1 | 7733 |
-| usr/pouch-hello | 27 | 16 | 3149 |
+| usr/pouch-hello | 27 | 16 | 3153 |
 | usr/ports | 19 | 5 | 1864 |
 | kernel | 210 | 10 | 1237 |
 | usr/gl-sdl-prove | 0 | 1 | 262 |
@@ -143,7 +143,7 @@ Excluded as harness and counted here rather than dropped: **104 files, ~53651 li
 | usr/pouch-hello/pouch-hello.c | 277 |
 | kernel/include/thylacine/smp.h | 274 |
 | usr/gl-sdl-prove/gl-sdl-prove.c | 262 |
-| usr/pouch-hello/pouch-hello-pty.c | 238 |
+| usr/pouch-hello/pouch-hello-pty.c | 242 |
 | usr/ports/rust/r1-hello/src/main.rs | 233 |
 | usr/lib/libthyla-rs/src/sync.rs | 196 |
 | usr/pouch-hello/pouch-hello-sodium.c | 196 |

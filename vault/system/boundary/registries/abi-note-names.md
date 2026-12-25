@@ -13,6 +13,7 @@ pinned-by:
 mirrors:
   - "usr/lib/pouch/patches/0007-pouch-signals.patch: __pouch_sig_to_note, the open class"
   - "usr/lib/pouch/patches/0021-pouch-pty.patch: __pouch_sig_to_note, the tty: class"
+  - "usr/lib/pouch/patches/0086-pouch-sigttin.patch: SIGTTIN -> tty:ttin, a row in each of the six tables (tools/test-pouch-signal-tables.py holds them against this set)"
   - "usr/lib/pouch/patches/0011-pouch-abort.patch: abort() = brk #0xab06 (the SNARE_ABORT_BRK_IMM literal)"
   - "usr/lib/pouch/patches/0049-pouch-sigterm-term-note.patch: SIGTERM -> term, POUCH_NOTE_BIT_TERM; raise/kill of self with SIGABRT -> abort()"
   - "kernel/vivarium.c: viv_signal_note / viv_notebit_map (the Linux phenotype's mirror, SIGTERM -> term)"
@@ -29,7 +30,7 @@ Names are strings, not numbers — the Plan 9 model — bounded by
 `NOTE_NAME_MAX = 16` bytes including the NUL.
 
 `g_known_notes[]` in `kernel/notes.c` is the authoritative set: a name not in
-it is refused at post. Thirteen names are deliverable, in classes that differ by
+it is refused at post. Fourteen names are deliverable, in classes that differ by
 **who may post** and **what an uncaught one does**: the open class, the `tty:`
 class and `sak` (all below). The table also records, per name, the POSIX signal
 a death by that note reports to a packed wait (gcpark-b; "The death signal"
@@ -225,15 +226,15 @@ bits are tolerated rather than validated.
 `sys_postnote_handler` described "the v1.0 supported set" as
 `"interrupt"/"kill"/"pipe"/"child_exit"` until 2026-10-13, when `term` made
 that list wrong as "what this path accepts" too; the comment now points at
-`g_known_notes` and names no set. The deliverable set is thirteen names; the
-userspace-postable subset is the open class's seven, since the other six are
+`g_known_notes` and names no set. The deliverable set is fourteen names; the
+userspace-postable subset is the open class's seven, since the other seven are
 gated (the `tty:` prefix and `sak`'s exact name).
 
 ## The POSIX mapping, and what it loses
 
 `__pouch_sig_to_note` is the mirror, split across boundary-line patches: the
 open class in `0007-pouch-signals.patch`, the tty class in
-`0021-pouch-pty.patch`, `term` in `0049` and `usr1` and `usr2` in `0068`.
+`0021-pouch-pty.patch` and `0086` (`tty:ttin`), `term` in `0049` and `usr1` and `usr2` in `0068`.
 
 | signal | note | note |
 |---|---|---|
@@ -246,7 +247,7 @@ open class in `0007-pouch-signals.patch`, the tty class in
 | SIGKILL | `kill` | non-catchable; `sigaction()` returns `EINVAL` |
 | SIGQUIT | `tty:quit` | |
 | SIGTSTP | `tty:susp` | |
-| SIGTTIN | `tty:ttin` | the kernel's and the phenotype's; Pouch's table does not have it yet |
+| SIGTTIN | `tty:ttin` | default stop, as SIGTSTP; since 0086 (2026-12-25) |
 | SIGCONT | `tty:cont` | |
 | SIGWINCH | `tty:winch` | |
 | SIGHUP | `tty:hup` | |

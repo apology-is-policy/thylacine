@@ -22,6 +22,19 @@ needed the operator.
 
 
 ---
+## 2026-12-25 (corona, 14:05Z-14:55Z): a stopped `cat`, and who gets the next line
+
+Branch corona/tty-rest, on corona/tty-ttin. Opus 5.6. Votes 10 to 12 of this day: a program reads its terminal only while its group is in the foreground. The kernel's half was green before; this is ptyfs (46f131b9c), the shell and the mirrors.
+
+**The shell.** A background job has the terminal as its input now, as in bash, and is stopped at its first read: `Stopped (tty input)`. It got an empty pipe before, because nothing would have stopped it. The job table keeps the signal that stopped each element and says a stop once per job. `wait` ends when a job is stopped, with 128 plus the signal, with no argument too: bash answers 0 there, and a 0 that also means "it waits for you" is worth nothing in a script.
+
+**A small find.** `wait %1` on a pipeline answered 0 for an element that an earlier sweep had reaped, whatever it exited with: the kernel no longer knew it and nobody asked the table. It asks the table now.
+
+**Pouch** (0086) has SIGTTIN. A signal is a row in six tables and a list, and nothing held them together, so `tools/test-pouch-signal-tables.py` takes every signal around through all of them and compares the set with the kernel's own. Nine faults, nine seen, and the library before the patch is red.
+
+**Evidence.** libutopia's host tests 452 of 452. The shell, jc-probe and u-job-test build for the guest. **Not run: anything of this in a guest.** jc-probe has three new legs (catstop, ahead, ttin) that have only been compiled; the C library with 0086 has not been built.
+
+---
 ## 2026-12-25 (corona, 13:01Z-13:21Z): two kernels' first boots, and four tests that were wrong
 
 Branches corona/own-limit and corona/pollable-waits. Opus 5.6. Both kernels were red at their first boot, under both

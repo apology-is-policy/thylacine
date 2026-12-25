@@ -102,7 +102,7 @@ fn reap_once(env: &mut Env) -> Vec<String> {
             env.jobs_mut().mark_reaped(pid, 0);
         }
     }
-    env.jobs_mut().take_done_notifications()
+    env.jobs_mut().take_notifications()
 }
 
 /// Reap a standalone Env's jobs to completion, collecting every `[N]+ Done`

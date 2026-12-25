@@ -939,6 +939,7 @@ pub const T_NOTE_TAKE_TTY_SUSP: u64  = 1 << 17;
 pub const T_NOTE_TAKE_TTY_CONT: u64  = 1 << 18;
 pub const T_NOTE_TAKE_TTY_QUIT: u64  = 1 << 19;
 pub const T_NOTE_TAKE_TTY_HUP: u64   = 1 << 20;
+pub const T_NOTE_TAKE_TTY_TTIN: u64  = 1 << 21;
 
 // NOTE_BIT_* — bit position of each supported note in the per-Thread
 // note_mask. Bit set = defer delivery of that note. Per-Thread, NOT
@@ -948,7 +949,7 @@ pub const T_NOTE_BIT_KILL:       u8 = 1;
 pub const T_NOTE_BIT_PIPE:       u8 = 2;
 pub const T_NOTE_BIT_CHILD_EXIT: u8 = 3;
 pub const T_NOTE_BIT_SNARE:      u8 = 4;
-// The tty:* family -- ONE bit for winch / susp / cont / quit / hup. Unlike
+// The tty:* family -- ONE bit for winch / susp / cont / quit / hup / ttin. Unlike
 // SNARE (bit 4, reserved for v1.x) this one is LOAD-BEARING at v1.0: the
 // tty:* names are in the kernel's g_known_notes, so masking the bit really
 // does defer a ^Z, and the kernel routes an all-masked pgrp's tty:susp to a
@@ -3961,13 +3962,19 @@ pub const T_WAIT_CONTINUED: i32 = 4;
 /// The packed encoding with no stop or continue reports: a child that died of
 /// a note reads as signalled (docs/ERRORS.md "The wait status").
 pub const T_WAIT_PACKED: i32 = 8;
-pub const T_WAIT_STATUS_STOPPED: i32 = 0x7f | (20 << 8);
+/// A stop report: 0x7f, and the signal that stopped the child above it: 20 for
+/// `tty:susp`, 21 for `tty:ttin` (a read of the terminal from the background).
+pub const fn t_wait_status_stopped_by(sig: i32) -> i32 {
+    0x7f | (sig << 8)
+}
+pub const T_WAIT_STATUS_STOPPED: i32 = t_wait_status_stopped_by(20);
 pub const T_WAIT_STATUS_CONTINUED: i32 = 0xffff;
 #[inline(always)] pub fn t_wait_if_exited(st: i32) -> bool { (st & 0x7f) == 0 }
 #[inline(always)] pub fn t_wait_exitstatus(st: i32) -> i32 { (st >> 8) & 0xff }
 #[inline(always)] pub fn t_wait_if_signaled(st: i32) -> bool { (st & 0x7f) != 0 && (st & 0x7f) != 0x7f }
 #[inline(always)] pub fn t_wait_termsig(st: i32) -> i32 { st & 0x7f }
 #[inline(always)] pub fn t_wait_if_stopped(st: i32) -> bool { (st & 0xff) == 0x7f }
+#[inline(always)] pub fn t_wait_stopsig(st: i32) -> i32 { (st >> 8) & 0xff }
 #[inline(always)] pub fn t_wait_if_continued(st: i32) -> bool { st == 0xffff }
 
 // t_wait_pid_for — reap a ZOMBIE child, filtered by pid and/or flags.

@@ -28,7 +28,7 @@ abis: []
 design:
   - "docs/UTOPIA-SHELL-DESIGN.md sections 5-10"
 created: 2026-08-03
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## October 1 spawn and foreground recheck
 
@@ -335,10 +335,28 @@ test; `pty-4.exp` requires 130 after `fg` + Ctrl-C, and 139 for
 `pouch-hello-fault` in a `let x = $(...)` and as a script's exit code (a
 failed command ends a script, which exits with that `$status`).
 
-The pts slave is not directly pollable — `dev9p.poll` reports it always-ready —
-so for fd-0 input readiness the shell polls a side fd, `/dev/pts/<n>ready`
+**Who reads the terminal** (2026-12-25, PTY-DESIGN 4.2). Under job control the
+first element of a pipeline has the terminal as its input in the background too.
+One that reads it there is stopped by `tty:ttin`, so it takes nothing typed at the
+prompt. Until then it got an empty pipe, because nothing would have stopped it; the
+console path still does that.
+
+A stop is kept per element (`JobPid.stop`, the signal) and announced per job, once:
+`mark_stopped` notes the step from running to stopped, `take_notifications` says it,
+and a continue before that takes it back. `set_stopped` is for the caller that prints
+the stop itself, `fg`'s wait: the group wait takes one element's report, the others'
+stay latched in the kernel, and the next sweep reads them as the same stop.
+`job_pid_news` is the one by-pid wait of the reaper and of `wait`
+(`T_WAIT_UNTRACED | T_WAIT_CONTINUED | T_WAIT_PACKED`); the kernel keeps only the
+latest of a child's stops and continues, so one call per sweep has the news. `wait`
+ends at a stop, with 128 plus the signal, since only this shell would continue the
+job. A stop posts no `child_exit`, so what finds one is the note poll's own 100 ms
+timeout, and an idle prompt prints it only after the next command. On the device:
+`jc-probe`'s legs catstop, ahead and ttin.
+
+For fd-0 input readiness the shell polls a side fd, `/dev/pts/<n>ready`
 (`JobControlState.poll_in_fd`), while still reading fd 0 itself; a failed
-ready-open degrades to polling fd 0, the prior behaviour. That bridge is what
+ready-open degrades to polling fd 0, which ptyfs answers as well. That is what
 lets a native `ut` service Ctrl-C at an otherwise-idle pts prompt.
 
 ### The raw-mode set is a closed allowlist, and joining it is a deliberate act
@@ -496,7 +514,8 @@ next page.
   readings) and `eval_depth` are `Cell`s so the `&Env` expression path can
   write them; every other field is plain.
 - **`JobTable` / `Job`** — a job is a `&`-launched *pipeline*, so it tracks N
-  pids and is Done only when all of them are reaped. Specs climb while jobs
+  pids and is Done only when all of them are reaped, and stopped as soon as one is.
+  Specs climb while jobs
   coexist and reset to 1 when the table drains.
 - **`StatementFlow`** — the four-way control-flow result the block walker
   interprets.

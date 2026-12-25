@@ -1630,13 +1630,17 @@ static inline long t_spawn(const char *name, size_t name_len) {
 
 // The packed status encoding (only under WAIT_UNTRACED/WAIT_CONTINUED/
 // WAIT_PACKED; the Linux wait(2) layout; no core-dump bit).
-#define WAIT_STATUS_STOPPED       (0x7f | (20 << 8))
+// A stop report has the signal that stopped the child: 20 for tty:susp, 21 for
+// tty:ttin (a read of the terminal from the background).
+#define WAIT_STATUS_STOPPED_BY(sig) (0x7f | ((sig) << 8))
+#define WAIT_STATUS_STOPPED       WAIT_STATUS_STOPPED_BY(20)
 #define WAIT_STATUS_CONTINUED     0xffff
 #define WAIT_IF_EXITED(st)        (((st) & 0x7f) == 0)
 #define WAIT_EXITSTATUS(st)       (((st) >> 8) & 0xff)
 #define WAIT_IF_SIGNALED(st)      (((st) & 0x7f) != 0 && ((st) & 0x7f) != 0x7f)
 #define WAIT_TERMSIG(st)          ((st) & 0x7f)
 #define WAIT_IF_STOPPED(st)       (((st) & 0xff) == 0x7f)
+#define WAIT_STOPSIG(st)          (((st) >> 8) & 0xff)
 #define WAIT_IF_CONTINUED(st)     ((st) == 0xffff)
 
 // t_wait_pid_for — reap a ZOMBIE child, filtered by pid and/or flags.
@@ -2839,6 +2843,7 @@ static inline long t_note_dispose(const char *name, unsigned long name_len,
 #define T_NOTE_TAKE_TTY_CONT  (1ul << 18)
 #define T_NOTE_TAKE_TTY_QUIT  (1ul << 19)
 #define T_NOTE_TAKE_TTY_HUP   (1ul << 20)
+#define T_NOTE_TAKE_TTY_TTIN  (1ul << 21)
 static inline long t_note_wait(unsigned long how, unsigned long set, void *record, long timeout_ns) {
     register long x0 __asm__("x0") = (long)how;
     register long x1 __asm__("x1") = (long)set;

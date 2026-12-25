@@ -211,12 +211,16 @@ int main(int argc, char **argv)
 	sa.sa_handler = SIG_DFL;
 	CHECK(sigaction(SIGTSTP, &sa, 0) == 0, "sigaction(SIGTSTP) accepted");
 	CHECK(sigaction(SIGQUIT, &sa, 0) == 0, "sigaction(SIGQUIT) accepted");
+	CHECK(sigaction(SIGTTIN, &sa, 0) == 0, "sigaction(SIGTTIN) accepted");
 	errno = 0;
 	CHECK(kill(0, SIGHUP) == -1 && errno == EPERM,
 	      "kill(SIGHUP) is EPERM (receive-only; the kernel POST gate)");
 	errno = 0;
 	CHECK(raise(SIGTSTP) == -1 && errno == EPERM,
 	      "raise(SIGTSTP) is EPERM (receive-only)");
+	errno = 0;
+	CHECK(raise(SIGTTIN) == -1 && errno == EPERM,
+	      "raise(SIGTTIN) is EPERM (receive-only)");
 
 	/* --- J. forkpty: honest-fail (fork is ENOSYS in pouch) --------- */
 	{

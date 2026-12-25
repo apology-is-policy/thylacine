@@ -527,12 +527,10 @@ pub extern "C" fn rs_main() -> i64 {
     let cons_fd = io::stdin().as_raw_fd();
     let mut beacon_cycles: u64 = 0;
     // item 10: the fd to POLL for stdin readiness. When pts-hosted this is the
-    // `/dev/pts/<n>ready` file, NOT fd 0 -- the pts slave is not directly
-    // pollable (dev9p.poll is always-ready for it), so polling fd 0 would return
-    // at once and the shell would block in read(), where a caught `interrupt`
-    // note cannot wake it. On the console (or a degraded ready open) this is
-    // cons_fd itself (pollable via LS-8a) -- the loop is then byte-identical to
-    // pre-item-10. The READ is always fd 0.
+    // `/dev/pts/<n>ready` file, which reports the slave's input and nothing else.
+    // On the console (or a degraded ready open) this is cons_fd itself, which
+    // answers a poll too: the console via LS-8a, the slave since ptyfs marks it.
+    // The READ is always fd 0.
     let poll_in_fd = repl.poll_in_fd().unwrap_or(cons_fd);
     let mut notes_fd = repl.notes_fd();
     let mut poll = PollSet::new();

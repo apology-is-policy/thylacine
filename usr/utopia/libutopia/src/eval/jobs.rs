@@ -5,7 +5,7 @@
 // U-7a is "job table + `&` background + foreground pid-demux + lazy reap"
 // (UTOPIA-SHELL-DESIGN.md section 10.1 + 10.5). This module is the PURE
 // half: it records the pids of `&`-launched jobs, decides when a job is
-// "done", and formats the `[N]+ Done` notification line. It performs NO
+// "done" or "stopped", and formats the notification lines. It performs NO
 // syscalls -- the actual reaping (`wait_pid_for` WNOHANG) is driven by the
 // `ut` REPL's prompt-cycle reaper, which feeds reap results back via
 // `mark_reaped`. Keeping the table pure makes it host-testable against
@@ -16,14 +16,16 @@
 // background job and it is tracked in the one place the shell's state
 // lives.
 //
-// === The bash job model, minus process groups ===
+// === The bash job model ===
 //
 // A `&`-launched PIPELINE (`a | b &`) is ONE job tracking N pids -- bash's
 // model. The `[N] pid` launch announcement prints the LAST element's pid
 // (bash's `$!`), and the job is "done" only when EVERY element has been
-// reaped. Process-group machinery (`setpgid`, the controlling-terminal
-// foreground pgid, `SIGTSTP`/`SIGCONT` stop/resume) is U-PTY territory; at
-// U-7a a job is just a set of pids the shell reaps in the background.
+// reaped. On a pts each job is a process group (PTY-4b), and the kernel stops
+// all of it: at `^Z` in the foreground, and when it reads the terminal from the
+// background. The stop reports arrive one per element, so a stop is kept per
+// element and announced per job. On the console a job is a set of pids, and
+// nothing stops one.
 //
 // === Spec (`[N]`) assignment ===
 //
@@ -44,6 +46,9 @@ struct JobPid {
     reaped: bool,
     /// The reaped exit status (meaningful once `reaped`).
     status: i32,
+    /// The signal that stopped it (20 for `^Z`, 21 for a read of the terminal
+    /// from the background); 0 while it runs.
+    stop: i32,
 }
 
 /// One background job: a `&`-launched pipeline of 1+ external commands.
@@ -61,12 +66,22 @@ pub struct Job {
     /// path, where jobs are never pgrp-formed). `fg`/`bg` resume via
     /// `SYS_TTY_CONT` on this group; `fg` hands it the terminal.
     pgid: u64,
-    /// PTY-4b: the job is job-stopped (a `^Z` `WAIT_UNTRACED` stop-report
-    /// moved it here from the foreground, or a re-stop after `fg`). A
-    /// stopped job always has unreaped pids, so it can never satisfy
-    /// `is_complete` -- the Done notification is structurally excluded.
-    stopped: bool,
+    /// The job stopped in the background and nobody has been told yet.
+    say_stop: bool,
 }
+
+/// The state word of a job that `sig` stopped, as `jobs` and the notices print it.
+#[must_use]
+pub fn stop_word(sig: i32) -> &'static str {
+    if sig == SIGTTIN {
+        "Stopped (tty input)"
+    } else {
+        "Stopped"
+    }
+}
+
+/// `tty:ttin`'s signal number, as the kernel packs it into a stop report.
+const SIGTTIN: i32 = 21;
 
 impl Job {
     /// The `[N]` jobspec.
@@ -96,11 +111,17 @@ impl Job {
         self.pids.iter().any(|p| !p.reaped)
     }
 
-    /// PTY-4b: whether the job is job-stopped (`^Z`). Only meaningful while
-    /// `is_running` (a fully-reaped job cannot be stopped).
+    /// The signal that stopped the job; 0 when none of it is stopped. One element
+    /// is enough: the others wait for it, and `fg` and `bg` continue the group. An
+    /// exited element is not stopped, so a finished job never is.
     #[must_use]
-    pub fn stopped(&self) -> bool {
-        self.stopped
+    pub fn stop_signal(&self) -> i32 {
+        self.pids
+            .iter()
+            .filter(|p| !p.reaped)
+            .map(|p| p.stop)
+            .find(|&s| s != 0)
+            .unwrap_or(0)
     }
 
     /// PTY-4b: the job's process group (0 = none recorded).
@@ -152,11 +173,12 @@ impl JobTable {
                     pid,
                     reaped: false,
                     status: 0,
+                    stop: 0,
                 })
                 .collect(),
             notified: false,
             pgid: 0,
-            stopped: false,
+            say_stop: false,
         });
         spec
     }
@@ -176,12 +198,62 @@ impl JobTable {
         self.jobs.iter().find(|j| j.spec == spec).map(|j| j.pgid)
     }
 
-    /// PTY-4b: flip job `spec`'s stopped state (a `^Z` stop-report sets it;
-    /// `fg`/`bg`'s `SYS_TTY_CONT` resume clears it).
-    pub fn set_stopped(&mut self, spec: u32, stopped: bool) {
+    /// The whole of job `spec` stopped by `sig`, or running again (0). For the
+    /// caller that has the word itself: `fg`'s wait prints the stop, `fg` and `bg`
+    /// continue the group. The other elements' own reports come later and change
+    /// nothing.
+    pub fn set_stopped(&mut self, spec: u32, sig: i32) {
         if let Some(j) = self.jobs.iter_mut().find(|j| j.spec == spec) {
-            j.stopped = stopped;
+            for p in &mut j.pids {
+                p.stop = sig;
+            }
+            j.say_stop = false;
         }
+    }
+
+    /// A stop report for `pid`. The job's first one is announced, once.
+    pub fn mark_stopped(&mut self, pid: i32, sig: i32) {
+        for job in &mut self.jobs {
+            let ran = job.stop_signal() == 0;
+            if let Some(p) = job.pids.iter_mut().find(|p| p.pid == pid && !p.reaped) {
+                p.stop = sig;
+                job.say_stop = job.say_stop || ran;
+                return;
+            }
+        }
+    }
+
+    /// A continue report for `pid`. A stop that is over is not announced.
+    pub fn mark_continued(&mut self, pid: i32) {
+        for job in &mut self.jobs {
+            if let Some(p) = job.pids.iter_mut().find(|p| p.pid == pid && !p.reaped) {
+                p.stop = 0;
+                if job.stop_signal() == 0 {
+                    job.say_stop = false;
+                }
+                return;
+            }
+        }
+    }
+
+    /// The signal that stopped `pid`, 0 if it runs, has exited or is in no job.
+    #[must_use]
+    pub fn stop_signal_of_pid(&self, pid: i32) -> i32 {
+        self.jobs
+            .iter()
+            .flat_map(|j| j.pids.iter())
+            .find(|p| p.pid == pid && !p.reaped)
+            .map_or(0, |p| p.stop)
+    }
+
+    /// The status `pid` was reaped with, if the table saw that.
+    #[must_use]
+    pub fn reaped_status(&self, pid: i32) -> Option<i32> {
+        self.jobs
+            .iter()
+            .flat_map(|j| j.pids.iter())
+            .find(|p| p.pid == pid && p.reaped)
+            .map(|p| p.status)
     }
 
     /// PTY-4b: whether job `spec` is job-stopped (false for an unknown spec).
@@ -190,7 +262,7 @@ impl JobTable {
         self.jobs
             .iter()
             .find(|j| j.spec == spec)
-            .is_some_and(|j| j.stopped)
+            .is_some_and(|j| j.stop_signal() != 0)
     }
 
     /// PTY-4b: the not-yet-reaped element pids of job `spec`, in element
@@ -242,14 +314,20 @@ impl JobTable {
         out
     }
 
-    /// Drain the `[N]+ Done  cmd` notification lines for every job whose
-    /// elements have ALL been reaped and that has not yet been reported, and
-    /// REMOVE those jobs from the table. One-shot per job. Each returned
-    /// string is a complete line (trailing newline included), ready to write
-    /// to the terminal.
-    pub fn take_done_notifications(&mut self) -> Vec<String> {
+    /// Drain the notification lines: `[N]+  Stopped (tty input)  cmd` for a job
+    /// that stopped in the background since the last call, which stays in the
+    /// table, and `[N]+ Done  cmd` for one whose elements have ALL been reaped,
+    /// which is REMOVED. Each is said once. Each returned string is a complete
+    /// line (trailing newline included), ready to write to the terminal.
+    pub fn take_notifications(&mut self) -> Vec<String> {
         let mut lines = Vec::new();
         for job in &mut self.jobs {
+            let sig = job.stop_signal();
+            if core::mem::take(&mut job.say_stop) && sig != 0 {
+                let mut line = String::new();
+                let _ = write!(&mut line, "[{}]+  {}  {}\n", job.spec, stop_word(sig), job.cmd);
+                lines.push(line);
+            }
             if job.is_complete() && !job.notified {
                 job.notified = true;
                 let mut line = String::new();
@@ -339,7 +417,7 @@ impl JobTable {
 /// The `$status` a wait word yields: the code for an exit, 128 plus the signal
 /// for a death by note (130 for an interrupted job, 137 for a killed one, as
 /// bash). Every ut wait asks for the kernel's packed layout (docs/ERRORS.md "The
-/// wait status"); a job-control caller reads a stop report before it gets here.
+/// wait status"); a caller that asks for stop reports reads one before it gets here.
 pub fn status_of_packed(st: i32) -> i32 {
     let sig = st & 0x7f;
     if sig != 0 && sig != 0x7f {
@@ -386,10 +464,10 @@ mod tests {
         let spec = t.add(vec![42], "echo hi".to_string());
         assert_eq!(spec, 1);
         // Not done before reaping -- no notification yet.
-        assert!(t.take_done_notifications().is_empty());
+        assert!(t.take_notifications().is_empty());
         assert_eq!(t.len(), 1);
         t.mark_reaped(42, 0);
-        let lines = t.take_done_notifications();
+        let lines = t.take_notifications();
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("Done"));
         assert!(lines[0].contains("echo hi"));
@@ -404,10 +482,10 @@ mod tests {
         t.add(vec![50, 51], "echo hi | tr a-z A-Z".to_string());
         t.mark_reaped(50, 0);
         // One of two reaped -- still running, no notification.
-        assert!(t.take_done_notifications().is_empty());
+        assert!(t.take_notifications().is_empty());
         assert_eq!(t.len(), 1);
         t.mark_reaped(51, 0);
-        let lines = t.take_done_notifications();
+        let lines = t.take_notifications();
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("echo hi | tr a-z A-Z"));
         assert!(t.is_empty());
@@ -422,7 +500,7 @@ mod tests {
         t.mark_reaped(60, 9);
         // An unknown pid is a no-op (a foreground child's already-reaped pid).
         t.mark_reaped(999, 1);
-        let lines = t.take_done_notifications();
+        let lines = t.take_notifications();
         assert_eq!(lines.len(), 1);
     }
 
@@ -431,9 +509,9 @@ mod tests {
         let mut t = JobTable::new();
         t.add(vec![70], "y".to_string());
         t.mark_reaped(70, 0);
-        assert_eq!(t.take_done_notifications().len(), 1);
+        assert_eq!(t.take_notifications().len(), 1);
         // Already reported + removed; a second drain yields nothing.
-        assert!(t.take_done_notifications().is_empty());
+        assert!(t.take_notifications().is_empty());
     }
 
     #[test]
@@ -443,7 +521,7 @@ mod tests {
         assert_eq!(t.add(vec![2], "b".to_string()), 2);
         t.mark_reaped(1, 0);
         t.mark_reaped(2, 0);
-        let _ = t.take_done_notifications();
+        let _ = t.take_notifications();
         assert!(t.is_empty());
         // Drained -> the next job is [1] again (bash-like reset).
         assert_eq!(t.add(vec![3], "c".to_string()), 1);
@@ -456,7 +534,7 @@ mod tests {
         assert_eq!(t.add(vec![2], "b".to_string()), 2);
         // Finish + remove [1]; [2] still live -> next is max+1 = 3.
         t.mark_reaped(1, 0);
-        let _ = t.take_done_notifications();
+        let _ = t.take_notifications();
         assert_eq!(t.len(), 1);
         assert_eq!(t.add(vec![3], "c".to_string()), 3);
     }
@@ -508,9 +586,81 @@ mod tests {
         assert!(t.remove(1));
         assert!(t.is_empty());
         // A removed job emits NO Done line (fg consumed it).
-        assert!(t.take_done_notifications().is_empty());
+        assert!(t.take_notifications().is_empty());
         // Removing a non-existent spec is a no-op false.
         assert!(!t.remove(7));
+    }
+
+    #[test]
+    fn a_background_stop_is_said_once() {
+        let mut t = JobTable::new();
+        t.add(vec![10, 11], "cat | wc".to_string());
+        t.mark_stopped(10, 21);
+        assert!(t.is_stopped(1));
+        t.mark_stopped(11, 21);
+        assert_eq!(t.take_notifications(), vec!["[1]+  Stopped (tty input)  cat | wc\n"]);
+        // Said, and still in the table, stopped.
+        assert!(t.take_notifications().is_empty());
+        assert_eq!(t.len(), 1);
+        assert_eq!(t.iter().next().unwrap().stop_signal(), 21);
+        // The other element's report, read a sweep later, is the same stop.
+        t.mark_stopped(11, 21);
+        assert!(t.take_notifications().is_empty());
+        // Continued and stopped again is another one.
+        t.set_stopped(1, 0);
+        assert!(!t.is_stopped(1));
+        t.mark_stopped(10, 21);
+        assert_eq!(t.take_notifications().len(), 1);
+    }
+
+    #[test]
+    fn a_stop_the_caller_printed_is_not_said_again() {
+        let mut t = JobTable::new();
+        t.add(vec![10, 11], "a | b".to_string());
+        t.set_stopped(1, 20);
+        // The group wait took 10's report; 11's was left for the sweep.
+        t.mark_stopped(11, 20);
+        assert!(t.take_notifications().is_empty());
+        assert_eq!(stop_word(t.iter().next().unwrap().stop_signal()), "Stopped");
+    }
+
+    #[test]
+    fn a_stop_that_is_over_is_not_said() {
+        let mut t = JobTable::new();
+        t.add(vec![10, 11], "a | b".to_string());
+        t.mark_stopped(10, 21);
+        t.mark_stopped(11, 21);
+        t.mark_continued(10);
+        // One of it is stopped still.
+        assert!(t.is_stopped(1));
+        t.mark_continued(11);
+        assert!(!t.is_stopped(1));
+        assert!(t.take_notifications().is_empty());
+    }
+
+    #[test]
+    fn a_stopped_element_that_dies_is_not_stopped() {
+        let mut t = JobTable::new();
+        t.add(vec![10], "cat".to_string());
+        t.mark_stopped(10, 21);
+        assert_eq!(t.stop_signal_of_pid(10), 21);
+        t.mark_reaped(10, 137);
+        assert_eq!(t.stop_signal_of_pid(10), 0);
+        assert_eq!(t.reaped_status(10), Some(137));
+        // One line, for the end; the stop was never said and is over.
+        assert_eq!(t.take_notifications(), vec!["[1]+ Done  cat\n"]);
+    }
+
+    #[test]
+    fn a_report_for_a_pid_of_no_job_changes_nothing() {
+        let mut t = JobTable::new();
+        t.add(vec![10], "cat".to_string());
+        t.mark_stopped(99, 21);
+        t.mark_continued(99);
+        assert!(!t.is_stopped(1));
+        assert_eq!(t.stop_signal_of_pid(99), 0);
+        assert_eq!(t.reaped_status(10), None);
+        assert!(t.take_notifications().is_empty());
     }
 
     #[test]

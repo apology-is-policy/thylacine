@@ -126,11 +126,14 @@ use libthyla_rs::handle::Rights;
 use libthyla_rs::io::Read as _;
 use libthyla_rs::err::Error;
 use libthyla_rs::notes::{self, NoteTarget};
-use libthyla_rs::{t_wait_pid_for, T_WAIT_PACKED, T_WAIT_WNOHANG};
+use libthyla_rs::{
+    t_wait_if_continued, t_wait_if_stopped, t_wait_pid_for, t_wait_stopsig, T_WAIT_CONTINUED,
+    T_WAIT_PACKED, T_WAIT_UNTRACED, T_WAIT_WNOHANG,
+};
 
 use super::env::Env;
 use super::error::EvalResult;
-use super::jobs::status_of_packed;
+use super::jobs::{status_of_packed, stop_word};
 use super::mountargs;
 use super::umaskargs;
 use super::stmt::{
@@ -754,90 +757,110 @@ fn bi_type(env: &mut Env, args: &[String]) -> EvalResult<StatementFlow> {
 // Job control (U-7b): jobs / fg / bg / wait / kill
 // ---------------------------------------------------------------------
 
+/// What one by-pid wait found, once the job table has it.
+enum PidNews {
+    /// It exited, or is no child of ours any more; its status.
+    Ended(i32),
+    /// It is stopped, by this signal.
+    Stopped(i32),
+    /// It runs.
+    Running,
+}
+
+/// The flags of a job's wait: exits, stops and continues, in the packed layout.
+const JOB_WAIT: i32 = T_WAIT_UNTRACED | T_WAIT_CONTINUED | T_WAIT_PACKED;
+
+/// Ask the kernel about one background pid and tell the job table. The kernel
+/// keeps only the latest of a child's stops and continues, so one call has the
+/// news. `flags` is `T_WAIT_WNOHANG` or 0.
+fn job_pid_news(env: &mut Env, pid: i32, flags: i32) -> PidNews {
+    let mut st: i32 = 0;
+    // SAFETY: t_wait_pid_for is the SYS_WAIT_PID SVC wrapper; &mut st is a
+    // valid writable i32.
+    let rc = unsafe { t_wait_pid_for(pid, JOB_WAIT | flags, &mut st as *mut i32) };
+    if rc < 0 {
+        // No longer our child. Reaped, so the job can complete and be removed;
+        // a status the table already has stands.
+        env.jobs_mut().mark_reaped(pid, 0);
+        return PidNews::Ended(env.jobs().reaped_status(pid).unwrap_or(0));
+    }
+    if rc > 0 && t_wait_if_continued(st) {
+        env.jobs_mut().mark_continued(pid);
+    } else if rc > 0 && t_wait_if_stopped(st) {
+        env.jobs_mut().mark_stopped(pid, t_wait_stopsig(st));
+        return PidNews::Stopped(t_wait_stopsig(st));
+    } else if rc > 0 {
+        let st = status_of_packed(st);
+        env.jobs_mut().mark_reaped(pid, st);
+        return PidNews::Ended(st);
+    }
+    match env.jobs().stop_signal_of_pid(pid) {
+        0 => PidNews::Running,
+        sig => PidNews::Stopped(sig),
+    }
+}
+
 /// WNOHANG-poll every live background pid and feed the result into the job
-/// table (the U-7-pre `wait_pid_for` ground truth). Marks reaped pids; does
-/// NOT drain `[N]+ Done` notifications -- the REPL prompt cycle (`reap_jobs`)
+/// table (the U-7-pre `wait_pid_for` ground truth): exits, and the stops and
+/// continues of a job that reads the terminal from the background. Does
+/// NOT drain the notifications -- the REPL prompt cycle (`reap_jobs`)
 /// and the `jobs` builtin own that, so a job is announced exactly once.
 /// Shared by `Repl::reap_jobs` and the `jobs` refresh. ONE poll per pid --
 /// never a busy-loop (U-7-pre F1: a hot WNOHANG loop can starve the awaited
 /// child).
 pub fn reap_background(env: &mut Env) {
     for pid in env.jobs().live_pids() {
-        let mut st: i32 = 0;
-        // SAFETY: t_wait_pid_for is the SYS_WAIT_PID SVC wrapper; &mut st is a
-        // valid writable i32. WNOHANG -> pid (reaped) / 0 (alive) / -1 (gone).
-        let rc = unsafe {
-            t_wait_pid_for(pid, T_WAIT_WNOHANG | T_WAIT_PACKED, &mut st as *mut i32)
-        };
-        if rc > 0 {
-            env.jobs_mut().mark_reaped(pid, status_of_packed(st));
-        } else if rc < 0 {
-            // No longer our child (already gone). Treat as reaped so the job
-            // can complete + be removed -- never left dangling.
-            env.jobs_mut().mark_reaped(pid, 0);
-        }
-        // rc == 0: still running -- leave it for a later poll.
+        let _ = job_pid_news(env, pid, T_WAIT_WNOHANG);
     }
 }
 
-/// The `wait`-builtin reap: block until every pid exits, feeding reaps into
-/// the table -- INTERRUPTIBLE when the shell has a live note queue. A `^C`
+/// How the `wait` builtin's wait ended.
+struct Waited {
+    /// The last pid's status: its exit, or 128 plus the signal that stopped it.
+    last: i32,
+    /// 128 plus the signal of one that is stopped; 0 if all exited.
+    stopped: i32,
+    interrupted: bool,
+}
+
+/// The `wait`-builtin reap: block until every pid has exited or is stopped,
+/// feeding what it learns into the table -- INTERRUPTIBLE when the shell has a
+/// live note queue. A stopped job does not exit until somebody continues it, and
+/// that is this shell, so waiting on would never end (PTY-4e F1). A `^C`
 /// (`interrupt` note) ABORTS the builtin (bash: `wait` is interruptible,
 /// returning 128+SIGINT) rather than forwarding it -- background jobs are
-/// keyboard-immune, and under job control a job-STOPPED pid never exits, so
-/// an uninterruptible `wait` on one was an unrecoverable self-deadlock: the
-/// wedged shell reads no input and is itself the only resumer of the stopped
-/// job (PTY-4e F1). `child_exit` is swallowed (the WNOHANG sweep is the reap
+/// keyboard-immune. `child_exit` is swallowed (the WNOHANG sweep is the reap
 /// ground truth; consuming it clears POLLIN so the next poll genuinely
-/// parks); other notes defer to the post-command drain. DEGRADES to the
+/// parks); other notes defer to the post-command drain. A stop posts no note:
+/// the poll's own timeout is what finds one. DEGRADES to the
 /// plain blocking by-pid wait when no note queue is open (host tests / the
-/// bare-spawn boot check -- no console, so no `^C` can arrive). Returns
-/// (last reaped status, interrupted); an already-reaped / vanished pid is
-/// marked reaped + skipped (never spins), matching the prior loop.
-fn wait_pids_reaping(env: &mut Env, pids: &[i32]) -> (i32, bool) {
-    let mut last = 0;
-    if env.notes().is_none() {
-        for &pid in pids {
-            let mut st: i32 = 0;
-            // SAFETY: SYS_WAIT_PID SVC wrapper; &mut st is a valid writable i32.
-            let rc = unsafe { t_wait_pid_for(pid, T_WAIT_PACKED, &mut st as *mut i32) };
-            if rc > 0 {
-                let st = status_of_packed(st);
-                env.jobs_mut().mark_reaped(pid, st);
-                last = st;
-            } else if rc < 0 {
-                env.jobs_mut().mark_reaped(pid, 0);
-            }
-        }
-        return (last, false);
-    }
-    let mut reaped: Vec<bool> = (0..pids.len()).map(|_| false).collect();
-    let mut remaining = pids.len();
-    while remaining > 0 {
+/// bare-spawn boot check -- no console, so no `^C` can arrive). An
+/// already-reaped / vanished pid counts as ended (never spins).
+fn wait_pids_reaping(env: &mut Env, pids: &[i32]) -> Waited {
+    let has_notes = env.notes().is_some();
+    let mut ends: Vec<Option<i32>> = pids.iter().map(|_| None).collect();
+    let mut stopped = 0;
+    loop {
         for (i, &pid) in pids.iter().enumerate() {
-            if reaped[i] {
+            if ends[i].is_some() {
                 continue;
             }
-            let mut st: i32 = 0;
-            // SAFETY: SYS_WAIT_PID SVC wrapper; &mut st is a valid writable i32.
-            let rc = unsafe {
-                t_wait_pid_for(pid, T_WAIT_WNOHANG | T_WAIT_PACKED, &mut st as *mut i32)
-            };
-            if rc == 0 {
-                continue; // still alive (or stopped -- either way, not exited)
+            let mut news = job_pid_news(env, pid, T_WAIT_WNOHANG);
+            while !has_notes && matches!(news, PidNews::Running) {
+                news = job_pid_news(env, pid, 0); // comes back for a continue too
             }
-            if rc > 0 {
-                let st = status_of_packed(st);
-                env.jobs_mut().mark_reaped(pid, st);
-                last = st;
-            } else {
-                env.jobs_mut().mark_reaped(pid, 0);
+            match news {
+                PidNews::Ended(st) => ends[i] = Some(st),
+                PidNews::Stopped(sig) => {
+                    stopped = 128 + sig;
+                    ends[i] = Some(stopped);
+                }
+                PidNews::Running => {}
             }
-            reaped[i] = true;
-            remaining -= 1;
         }
-        if remaining == 0 {
-            break;
+        let last = ends.last().copied().flatten().unwrap_or(0);
+        if ends.iter().all(Option::is_some) {
+            return Waited { last, stopped, interrupted: false };
         }
         poll_notes_once(env);
         loop {
@@ -850,13 +873,12 @@ fn wait_pids_reaping(env: &mut Env, pids: &[i32]) -> (i32, bool) {
                 _ => break,
             };
             match note.name.as_str() {
-                "interrupt" => return (130, true),
+                "interrupt" => return Waited { last: 130, stopped, interrupted: true },
                 "child_exit" => {}
                 _ => env.defer_note(note),
             }
         }
     }
-    (last, false)
 }
 
 /// Resolve a `%`-prefixed jobspec to an EXISTING job's `[N]` spec. Accepts
@@ -923,7 +945,7 @@ fn resolve_target_job(env: &Env, arg: Option<&str>, builtin: &str) -> Result<u32
 
 /// `jobs` -- list the tracked background jobs. Refreshes against current truth
 /// (a WNOHANG poll) so a job that finished since the last prompt shows as Done,
-/// then CONSUMES the reported-Done jobs (one-shot `notified`) so the prompt
+/// then CONSUMES the Done and Stopped notices so the prompt
 /// cycle does not re-announce them -- exactly-once reporting whether observed
 /// here or at the prompt (bash semantics).
 fn bi_jobs(env: &mut Env, _args: &[String]) -> EvalResult<StatementFlow> {
@@ -939,23 +961,24 @@ fn bi_jobs(env: &mut Env, _args: &[String]) -> EvalResult<StatementFlow> {
         } else {
             ' '
         };
-        // PTY-4b: a live job may be job-stopped (`^Z`); Done only when fully
+        // PTY-4b: a live job may be job-stopped; Done only when fully
         // reaped (a stopped job structurally cannot be, see jobs.rs).
         let state = if !job.is_running() {
             "Done"
-        } else if job.stopped() {
-            "Stopped"
         } else {
-            "Running"
+            match job.stop_signal() {
+                0 => "Running",
+                sig => stop_word(sig),
+            }
         };
         let _ = write!(&mut out, "[{}]{}  {:7}  {}\n", job.spec(), mark, state, job.cmd());
     }
     if !out.is_empty() {
         env.emit_line(&out);
     }
-    // Consume the Done jobs we just listed (discard the formatted lines -- the
+    // Consume what we just listed (discard the formatted lines -- the
     // listing above already reported them) so the prompt cycle stays quiet.
-    let _ = env.jobs_mut().take_done_notifications();
+    let _ = env.jobs_mut().take_notifications();
     env.status_set(0);
     Ok(StatementFlow::Normal)
 }
@@ -998,7 +1021,7 @@ fn bi_fg(env: &mut Env, args: &[String]) -> EvalResult<StatementFlow> {
             env.status_set(0);
             return Ok(StatementFlow::Normal);
         }
-        env.jobs_mut().set_stopped(spec, false);
+        env.jobs_mut().set_stopped(spec, 0);
         let statuses = run_foreground_jc(env, &pids, pgid, cmd, true, Some(spec));
         // A re-stop keeps the job in the table (run_foreground_jc re-marked
         // it); a finish removed it. $status: the last element's outcome.
@@ -1034,7 +1057,7 @@ fn bi_bg(env: &mut Env, args: &[String]) -> EvalResult<StatementFlow> {
         .filter(|&g| g != 0);
     if env.jobs().is_stopped(spec) {
         if let Some(pgid) = jc_pgid {
-            env.jobs_mut().set_stopped(spec, false);
+            env.jobs_mut().set_stopped(spec, 0);
             // SAFETY: t_tty_cont is the SYS_TTY_CONT SVC wrapper on fd 0
             // (the pts slave the session dance validated).
             let _ = unsafe { libthyla_rs::t_tty_cont(0, pgid) };
@@ -1060,14 +1083,16 @@ fn bi_bg(env: &mut Env, args: &[String]) -> EvalResult<StatementFlow> {
 /// `wait [id...]` -- block until the named jobs/pids finish, or ALL background
 /// jobs with no argument. A `%`-prefixed id is a jobspec; a bare decimal is a
 /// child pid (bash). $status is the last id's reported exit (0 for the
-/// wait-all form). The completed jobs stay in the table; the prompt cycle (or
-/// a later `jobs`) emits their `[N]+ Done` lines -- bash prints those after
-/// `wait` too.
+/// wait-all form). A job that is stopped, or stops, ends the wait for it:
+/// $status is then 128 plus the signal, for the wait-all form too, so that
+/// `wait` with 0 means that all have finished. The completed jobs stay in the
+/// table; the prompt cycle (or a later `jobs`) emits their `[N]+ Done` lines --
+/// bash prints those after `wait` too.
 fn bi_wait(env: &mut Env, args: &[String]) -> EvalResult<StatementFlow> {
     if args.is_empty() {
         let pids = env.jobs().live_pids();
-        let (_, intr) = wait_pids_reaping(env, &pids);
-        env.status_set(if intr { 130 } else { 0 });
+        let w = wait_pids_reaping(env, &pids);
+        env.status_set(if w.interrupted { 130 } else { w.stopped });
         return Ok(StatementFlow::Normal);
     }
     let mut last = 0;
@@ -1092,12 +1117,12 @@ fn bi_wait(env: &mut Env, args: &[String]) -> EvalResult<StatementFlow> {
                 }
             }
         };
-        let (st, intr) = wait_pids_reaping(env, &pids);
-        if intr {
+        let w = wait_pids_reaping(env, &pids);
+        if w.interrupted {
             env.status_set(130);
             return Ok(StatementFlow::Normal);
         }
-        last = st;
+        last = w.last;
     }
     env.status_set(last);
     Ok(StatementFlow::Normal)

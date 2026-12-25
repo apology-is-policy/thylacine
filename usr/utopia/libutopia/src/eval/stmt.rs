@@ -150,7 +150,7 @@ use libthyla_rs::process::{pipe, Stdio};
 use libthyla_rs::notes::{send, Note, NoteClass, NoteTarget};
 use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
 use libthyla_rs::{
-    t_putstr, t_tty_cont, t_tty_set_fg, t_wait_if_stopped, t_wait_pid_for,
+    t_putstr, t_tty_cont, t_tty_set_fg, t_wait_if_stopped, t_wait_pid_for, t_wait_stopsig,
     T_WAIT_PACKED, T_WAIT_UNTRACED, T_WAIT_WNOHANG,
 };
 
@@ -160,7 +160,7 @@ use super::env::Env;
 use super::error::{EvalError, EvalErrorKind, EvalResult};
 use super::expr::{eval_expr, pattern_matches};
 use super::glob;
-use super::jobs::status_of_packed;
+use super::jobs::{status_of_packed, stop_word};
 use super::pathname;
 use super::value::Value;
 
@@ -1022,13 +1022,12 @@ fn spawn_pipeline_elements(
                     spawn_cmd.stdin(Stdio::File(f));
                 }
                 None => {
-                    // Element 0's outer stdin. PTY-4b: a FOREGROUND job under
-                    // job control reads the terminal (the pts) -- that is what
-                    // makes `cat` interactive and `^Z`-stoppable. Background
-                    // (and the console path) keep the U-6c Piped-drop: with no
-                    // TTIN at v1.0 a background reader on fd 0 would steal
-                    // prompt keystrokes, so it must not inherit the terminal.
-                    if foreground && env.job_control.is_some() {
+                    // Element 0's outer stdin. PTY-4b: under job control it
+                    // is the terminal (the pts), for a background job too: one
+                    // that reads it there is stopped (`tty:ttin`) until `fg`,
+                    // and takes no key typed at the prompt. The console path
+                    // keeps the U-6c Piped-drop: nothing stops a reader there.
+                    if env.job_control.is_some() {
                         spawn_cmd.stdin(Stdio::Inherit);
                     } else {
                         spawn_cmd.stdin(Stdio::Piped);
@@ -2613,10 +2612,6 @@ fn poll_loop_interrupt(env: &mut Env) -> bool {
 // (`WAIT_UNTRACED`) -- no note forwarding. Every helper here is inert while
 // `env.job_control` is `None` (the console path stays byte-identical).
 
-/// The `$status` of a job the terminal stopped (128 + SIGTSTP -- the bash
-/// value; SIGTSTP == 20 everywhere, matching the kernel's packed encoding).
-const STATUS_STOPPED: i32 = 148;
-
 /// Render a single command's argv for the job table (space-joined).
 fn render_argv_cmd(argv: &[String]) -> String {
     let mut s = String::new();
@@ -2633,10 +2628,11 @@ fn render_argv_cmd(argv: &[String]) -> String {
 enum FgOutcome {
     /// Every element exited; per-element unpacked exit statuses.
     Done(Vec<i32>),
-    /// A member job-stopped (`^Z`). `finished[i]` marks elements that had
-    /// already exited (their `statuses[i]` is real); unfinished elements'
-    /// statuses are not meaningful yet.
+    /// A member job-stopped, by `sig` (20 for `^Z`). `finished[i]` marks
+    /// elements that had already exited (their `statuses[i]` is real);
+    /// unfinished elements' statuses are not meaningful yet.
     Stopped {
+        sig: i32,
         statuses: Vec<i32>,
         finished: Vec<bool>,
     },
@@ -2663,7 +2659,7 @@ fn wait_fg_job_jc(pids: &[i32], job_pgid: u64) -> FgOutcome {
         let rc = unsafe { t_wait_pid_for(-(job_pgid as i32), T_WAIT_UNTRACED, &mut st as *mut i32) };
         if rc > 0 {
             if t_wait_if_stopped(st) {
-                return FgOutcome::Stopped { statuses, finished };
+                return FgOutcome::Stopped { sig: t_wait_stopsig(st), statuses, finished };
             }
             if let Some(i) = pids.iter().position(|&p| p == rc as i32) {
                 if !finished[i] {
@@ -2687,7 +2683,7 @@ fn wait_fg_job_jc(pids: &[i32], job_pgid: u64) -> FgOutcome {
                 let rc2 =
                     unsafe { t_wait_pid_for(pids[i], T_WAIT_UNTRACED, &mut st2 as *mut i32) };
                 if rc2 > 0 && t_wait_if_stopped(st2) {
-                    return FgOutcome::Stopped { statuses, finished };
+                    return FgOutcome::Stopped { sig: t_wait_stopsig(st2), statuses, finished };
                 }
                 // Reaped (unpack) or vanished (0, matching the reap loops).
                 statuses[i] = if rc2 > 0 { status_of_packed(st2) } else { 0 };
@@ -2711,7 +2707,8 @@ fn mode_after_child(env: &Env) -> &'static [u8] {
 /// The jc foreground run around an already-spawned job, which has the terminal
 /// from birth: the stop-aware wait -> terminal back -> what follows a child. A
 /// `resume`d one is given the terminal first, then `SYS_TTY_CONT`. Returns
-/// per-element statuses (a stopped element reports `STATUS_STOPPED`).
+/// per-element statuses (a stopped element reports 128 plus the signal, 148 for
+/// `^Z`, as bash does).
 ///
 /// Table maintenance is folded in, keyed by `existing`:
 ///   - `None` (a job born in the foreground): a STOP registers it in the
@@ -2772,6 +2769,7 @@ pub(crate) fn run_foreground_jc(
             statuses
         }
         FgOutcome::Stopped {
+            sig,
             mut statuses,
             finished,
         } => {
@@ -2785,18 +2783,19 @@ pub(crate) fn run_foreground_jc(
                 }
             }
             env.jobs_mut().set_pgid(spec, job_pgid);
-            env.jobs_mut().set_stopped(spec, true);
+            env.jobs_mut().set_stopped(spec, sig);
             let mut line = String::new();
             let _ = write!(
                 &mut line,
-                "\r\n[{}]+  Stopped  {}\r\n",
+                "\r\n[{}]+  {}  {}\r\n",
                 spec,
+                stop_word(sig),
                 env.jobs().cmd_of(spec).unwrap_or("")
             );
             env.emit_line(&line);
             for (i, st) in statuses.iter_mut().enumerate() {
                 if !finished[i] {
-                    *st = STATUS_STOPPED;
+                    *st = 128 + sig;
                 }
             }
             statuses
