@@ -380,3 +380,97 @@ fn a_held_datagram_does_not_use_a_lost_address() {
         far.lose();
     }
 }
+
+/// Who shut its own half first sits out a time after the peer's end. What came before that end
+/// is read however late it is asked for, and then the end.
+#[test]
+fn an_end_waits_for_a_slow_reader() {
+    for late in [2, 60] {
+        let (mut a, mut b) = two();
+        let (ln, _) = listen(&mut b, "*!80");
+        let (an, ad) = dial(&mut a, "10.0.0.2!80", &mut [&mut b]).unwrap();
+        let (bn, bd) = accept(&mut b, ln, &mut [&mut a]).unwrap();
+        a.verb("tcp", an, "shutdown write").unwrap();
+        assert_eq!(read_from(&mut b, bd, 9, &mut [&mut a]).unwrap(), b"");
+        assert_eq!(b.write(bd, 0, b"the answer"), Ok(10));
+        b.verb("tcp", bn, "shutdown write").unwrap();
+        until(&mut [&mut a, &mut b], |m| m[0].size(ad) == 10);
+        for _ in 0..late {
+            later(&mut a, 1);
+            later(&mut b, 1);
+            turn(&mut [&mut a, &mut b]);
+        }
+        assert_eq!(a.read(ad, ASK, 4).unwrap(), b"the ", "{late}");
+        assert_eq!(a.read(ad, ASK, 99).unwrap(), b"answer", "{late}");
+        assert_eq!(a.read(ad, ASK, 99).unwrap(), b"", "{late}");
+    }
+}
+
+/// The peer has all of our bytes and not our end, and says three times over which byte it
+/// waits for: the end goes again.
+#[test]
+fn an_end_that_is_asked_for_goes_again() {
+    let (mut m, far) = on_a_cable();
+    let (ln, _) = listen(&mut m, "*!80");
+    let peer = [10, 0, 0, 2];
+    let (d, ours) = called_by_hand(&mut m, &far, ln, peer, 6);
+    assert_eq!(m.write(d, ASK, b"abc"), Ok(3));
+    m.verb("tcp", ln + 1, "shutdown write").unwrap();
+    m.turn();
+    for _ in 0..5 {
+        m.nic.bring(Seg::new(peer, 7, ours + 4, ACK).frame());
+        m.turn();
+    }
+    far.lose();
+    for _ in 0..30 {
+        later(&mut m, 1);
+        m.turn();
+    }
+    assert!(carried(&far).contains(&(ours + 4, vec![], true)));
+}
+
+/// A server that sends back what it reads, and reads nothing while it cannot write: both
+/// directions are full, and it goes on without a wait for a clock.
+#[test]
+fn full_both_ways_goes_on() {
+    let (mut a, mut b) = two();
+    let (ln, _) = listen(&mut b, "*!80");
+    let (_, ad) = dial(&mut a, "10.0.0.2!80", &mut [&mut b]).unwrap();
+    let (_, bd) = accept(&mut b, ln, &mut [&mut a]).unwrap();
+    const ALL: usize = 4 << 20;
+    let piece = vec![7u8; 16_001];
+    let (mut sent, mut back, mut held) = (0, 0, Vec::new());
+    let (mut still, mut full) = (0, 0);
+    while back < ALL {
+        let mut moved = 0;
+        if sent < ALL {
+            if let Ok(k) = a.write(ad, NOWAIT, &piece[..piece.len().min(ALL - sent)]) {
+                sent += k;
+                moved += k;
+            }
+        }
+        if held.is_empty() {
+            held = b.read(bd, ASK | NOWAIT, 7_777).unwrap_or_default();
+            moved += held.len();
+        }
+        if !held.is_empty() {
+            match b.write(bd, NOWAIT, &held) {
+                Ok(k) => {
+                    held.drain(..k);
+                    moved += k;
+                }
+                Err(_) => full += (sent < ALL && b.size(bd) >= 65_535) as u32,
+            }
+        }
+        // The client reads only when it can send no more.
+        if moved == 0 || sent == ALL {
+            let k = a.read(ad, ASK | NOWAIT, 15_999).map_or(0, |v| v.len());
+            back += k;
+            moved += k;
+        }
+        turn(&mut [&mut a, &mut b]);
+        still = if moved == 0 { still + 1 } else { 0 };
+        assert!(still < 200, "still after {sent} there and {back} back");
+    }
+    assert!(full > 9, "it was full {full} times");
+}
