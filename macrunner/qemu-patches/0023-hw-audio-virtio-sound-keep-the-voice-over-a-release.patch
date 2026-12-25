@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Fri, 25 Dec 2026 13:49:02 +0100
+Subject: [PATCH] hw/audio/virtio-sound: keep the voice over a release
+
+A RELEASE closed the host's voice, and so did SET_PARAMS. A message is
+answered when the mixer has it, not when it is heard, so that the end of
+each sound was cut off, and a wav file was begun anew at each PREPARE. The
+voice stays open until the device is reset, as it was before the states.
+PREPARE opens it with the parameters of the day.
+
+The number of channels of one stream was written into what the device says
+of itself, and a guest that had played one channel could not play two after
+a reboot. That was so before the states, too.
+---
+ hw/audio/virtio-snd.c | 9 ++++-----
+ 1 file changed, 4 insertions(+), 5 deletions(-)
+
+diff --git a/hw/audio/virtio-snd.c b/hw/audio/virtio-snd.c
+index cb12761..3e87970 100644
+--- a/hw/audio/virtio-snd.c
++++ b/hw/audio/virtio-snd.c
+@@ -407,8 +407,6 @@ uint32_t virtio_snd_set_pcm_params(VirtIOSound *s,
+         virtio_snd_pcm_flush(stream);
+     }
+ 
+-    virtio_snd_pcm_close(stream);
+-
+     stream->state = VIRTIO_SND_PCM_STATE_PARAMS_SET;
+ 
+     return cpu_to_le32(VIRTIO_SND_S_OK);
+@@ -521,7 +519,6 @@ static void virtio_snd_get_qemu_audsettings(audsettings *as,
+ static void virtio_snd_pcm_open(VirtIOSoundPCMStream *stream)
+ {
+     virtio_snd_get_qemu_audsettings(&stream->as, &stream->params);
+-    stream->info.channels_max = stream->as.nchannels;
+ 
+     if (stream->info.direction == VIRTIO_SND_D_OUTPUT) {
+         stream->voice.out = audio_be_open_out(stream->s->audio_be,
+@@ -819,8 +816,10 @@ static void virtio_snd_handle_pcm_release(VirtIOSound *s,
+         virtio_snd_pcm_flush(stream);
+     }
+ 
+-    virtio_snd_pcm_close(stream);
+-
++    /*
++     * The voice stays open, and the host plays what it has already been given.
++     * PREPARE takes the same voice again, or another if the parameters differ.
++     */
+     stream->state = VIRTIO_SND_PCM_STATE_RELEASED;
+ 
+     cmd->resp.code = cpu_to_le32(VIRTIO_SND_S_OK);
+-- 
+2.43.0
+

@@ -49,7 +49,9 @@ command; an empty file starts the session with the shell tile alone.
 To log out, close every tile, on every workspace. Super+Shift+Q closes the
 focused tile, and when the last tile closes, the session ends and the console
 shows the login prompt again. The command running in a tile is ended when the tile closes; a job
-started in the background keeps running (see When a Tile's Program Ends).
+started in the background keeps running until you log out (see When a Tile's Program Ends).
+Save your work before you close the last tile. The logout ends every program at once, an editor
+that is still writing its files among them.
 
 Typing `exit` in a shell ends the shell but keeps its tile on the screen, with
 its output and a final line such as `Process ended · exit 0`. A kept tile can
@@ -481,7 +483,13 @@ by the compositor. The end of the terminal is a hangup: the command in the
 foreground receives the `tty:hup` note and ends unless it handles the note. A
 job running in the background receives no note and keeps running, although
 its terminal is gone: a read from the terminal returns the end of the input,
-and a write to it transfers nothing.
+and a write to it transfers nothing. It ends when you log out, as every program
+that was started since you logged in.
+
+A logout waits until the files of the home directory are closed, for ten seconds
+at most. After that `login: logout: the home is still in use after 10 s; its
+server is ended` appears on the console, the logout goes on, and the next login
+opens the home directory anew. What programs had written is not lost.
 
 ### Workspaces
 

@@ -66,7 +66,8 @@ A test is one or more steps (`step` in the manifest); every shape above but
 the two libxml2 scripts is one.
 
 A --steps test has a name, a cwd, its steps (argv; builtin; stdin; stdout;
-status `ok`, `any`, or `fails` for a program that must fail), its env, the
+stderr; status `ok`, `any`, `fails` for a program that must fail, or the number
+it must exit with), its env, the
 tests it follows and `stage`, the files and directories it reads that its
 steps do not show. Its cwd need not exist: the device makes it. Refused: any
 other key, and a directory argument that `stage` does not cover (a directory
@@ -180,10 +181,9 @@ def wrapper(name, cmd):
     return base
 
 
-def step(argv, builtin=None, stdin=None, stdout=None, stderr=None, any_status=False,
-         fails=False):
+def step(argv, builtin=None, stdin=None, stdout=None, stderr=None, status="ok"):
     return {"argv": argv, "builtin": builtin, "stdin": stdin, "stdout": stdout,
-            "stderr": stderr, "any": any_status, "fails": fails}
+            "stderr": stderr, "status": status}
 
 
 def steps_of(test, args, props, host_cwd):
@@ -220,7 +220,7 @@ def steps_of(test, args, props, host_cwd):
         d = defines(name, cmd, ["PROG", "STDIN", "XML", "STDOUT", "STDERR",
                                 "EXPECTED_STDOUT", "EXPECTED_STDERR", "WORKDIR"])
         st = [step([d["PROG"], "--shell", d["XML"]], stdin=d["STDIN"], stdout=d["STDOUT"],
-                   stderr=d["STDERR"], any_status=True),
+                   stderr=d["STDERR"], status="any"),
               step([d["STDOUT"], d["EXPECTED_STDOUT"]], "cmp")]
         if os.path.exists(d["EXPECTED_STDERR"]):
             st.append(step([d["STDERR"], d["EXPECTED_STDERR"]], "cmp"))
@@ -562,7 +562,7 @@ def meson_list(args, mapper):
     return out, skipped, not_ran
 
 
-STEP_KEYS = {"argv", "builtin", "stdin", "stdout", "status"}
+STEP_KEYS = {"argv", "builtin", "stdin", "stdout", "stderr", "status"}
 STEPS_KEYS = {"name", "cwd", "env", "steps", "depends", "stage"}
 
 
@@ -603,7 +603,9 @@ def steps_list(args, mapper):
             trees.append(os.path.realpath(p))
         steps = []
         for s in t["steps"]:
-            if set(s) - STEP_KEYS or s.get("status", "ok") not in ("ok", "any", "fails"):
+            status = s.get("status", "ok")
+            if set(s) - STEP_KEYS or status not in ("ok", "any", "fails") and \
+                    not (type(status) is int and 1 < status < 256):
                 die(f"test {name!r}: a step is {s}")
             for a in s["argv"][1:] if "builtin" not in s else []:
                 a = os.path.realpath(os.path.join(t["cwd"], a))
@@ -611,7 +613,7 @@ def steps_list(args, mapper):
                                                 for r in trees):
                     die(f"test {name!r}: the argument {a} is a directory that `stage` does not name")
             steps.append(step(s["argv"], s.get("builtin"), s.get("stdin"), s.get("stdout"),
-                              any_status=s.get("status") == "any", fails=s.get("status") == "fails"))
+                              s.get("stderr"), status))
         env = sorted(t["env"].items())
         tr, st = lower(name, t["cwd"], steps, [(k, v) for k, v in env if not names_dir(v)],
                        follows(name), args, mapper)
@@ -717,10 +719,8 @@ def main():
                 for k in ("stdin", "stdout", "stderr"):
                     if s[k] is not None:
                         f.write(f"{k} {s[k]}\n")
-                if s["any"]:
-                    f.write("status any\n")
-                if s["fails"]:
-                    f.write("status fails\n")
+                if s["status"] != "ok":
+                    f.write(f"status {s['status']}\n")
             f.write("end\n")
     with open(args.stage, "w") as f:
         for dev in sorted(stage):

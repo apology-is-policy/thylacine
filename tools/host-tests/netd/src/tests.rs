@@ -1077,23 +1077,50 @@ fn anyone_dials_and_the_system_alone_changes_the_address() {
     let mut m = alone();
     let (n, _) = m.socket("tcp").unwrap();
     let conn = |file: &str| format!("tcp/{n}/{file}");
-    for path in ["tcp/clone", "udp/clone", "icmp/clone", "cs", "dns"]
+    for path in ["cs", "dns"] {
+        assert_eq!(
+            m.mode_and_owner(path),
+            (0o020666, T_PRINCIPAL_SYSTEM),
+            "{path}"
+        );
+    }
+    for path in ["tcp/clone", "udp/clone", "icmp/clone"]
         .map(String::from)
         .into_iter()
         .chain([conn("ctl"), conn("listen")])
     {
-        assert_eq!(m.mode(&path), (0o100666, T_PRINCIPAL_SYSTEM), "{path}");
+        assert_eq!(
+            m.mode_and_owner(&path),
+            (0o100666, T_PRINCIPAL_SYSTEM),
+            "{path}"
+        );
     }
-    assert_eq!(m.mode(&conn("data")), (0o140666, T_PRINCIPAL_SYSTEM));
-    assert_eq!(m.mode("ipifc/0/ctl"), (0o100644, T_PRINCIPAL_SYSTEM));
-    for path in ["ipifc/0/status", "ipifc/0/local", "ndb", "summary", "tcp/stats"]
-        .map(String::from)
-        .into_iter()
-        .chain([conn("status"), conn("local"), conn("remote")])
+    assert_eq!(
+        m.mode_and_owner(&conn("data")),
+        (0o140666, T_PRINCIPAL_SYSTEM)
+    );
+    assert_eq!(
+        m.mode_and_owner("ipifc/0/ctl"),
+        (0o100644, T_PRINCIPAL_SYSTEM)
+    );
+    for path in [
+        "ipifc/0/status",
+        "ipifc/0/local",
+        "ndb",
+        "summary",
+        "tcp/stats",
+    ]
+    .map(String::from)
+    .into_iter()
+    .chain([conn("status"), conn("local"), conn("remote")])
     {
-        assert_eq!(m.mode(&path), (0o100444, T_PRINCIPAL_SYSTEM), "{path}");
+        assert_eq!(
+            m.mode_and_owner(&path),
+            (0o100444, T_PRINCIPAL_SYSTEM),
+            "{path}"
+        );
     }
-    assert_eq!(m.mode("ipifc/0"), (0o040555, T_PRINCIPAL_SYSTEM));
+    assert_eq!(m.mode_and_owner("ipifc/0"), (0o040555, T_PRINCIPAL_SYSTEM));
 }
 
 #[test]
@@ -1459,6 +1486,57 @@ fn a_number_is_not_soon_given_again() {
     let more = [(); 3].map(|_| m.socket("tcp").unwrap().0);
     assert_eq!(more, [N_MASK as u32, 1, 3]);
     assert_eq!(m.end("tcp", N_MASK as u32, "status"), "Closed");
+}
+
+/// A note may end a read or write only where it can wait, and the kernel knows that by the
+/// file's type. A listing gives the same type as a stat.
+#[test]
+fn a_file_that_can_wait_says_so() {
+    let mut m = alone();
+    m.socket("tcp").unwrap();
+    m.socket("udp").unwrap();
+    let mut can = Vec::new();
+    let mut dirs = vec![String::new()];
+    let mut seen = 0;
+    while let Some(dir) = dirs.pop() {
+        let (fid, t) = m.start_open(&dir, 0).unwrap();
+        m.wait(t).unwrap();
+        let mut ask = fid.to_le_bytes().to_vec();
+        ask.extend([0; 8]);
+        ask.extend(4096u32.to_le_bytes());
+        let t = m.start(p9::P9_TREADDIR, &ask);
+        let all = m.wait(t).unwrap();
+        let mut at = 4;
+        while at < all.len() {
+            // qid[13] cookie[8] kind[1] name[s]
+            let kind = all[at + 21] as u32;
+            let n = u16::from_le_bytes([all[at + 22], all[at + 23]]) as usize;
+            let name = std::str::from_utf8(&all[at + 24..at + 24 + n]).unwrap();
+            let path = format!("{dir}{name}");
+            at += 24 + n;
+            seen += 1;
+            let fid = m.walk(&path).unwrap();
+            let mode = m.mode(fid);
+            assert_eq!(kind, mode >> 12, "{path}");
+            match kind {
+                4 => dirs.push(path + "/"),
+                8 => {}
+                _ => can.push((path, mode)),
+            }
+        }
+    }
+    can.sort();
+    let is = |path: &str, mode| (path.to_string(), mode);
+    assert_eq!(
+        can,
+        [
+            is("cs", 0o020666),
+            is("dns", 0o020666),
+            is("tcp/1/data", 0o140666),
+            is("udp/2/data", 0o140666),
+        ]
+    );
+    assert!(seen > 25, "{seen}");
 }
 
 #[test]
@@ -2396,6 +2474,448 @@ fn nothing_that_comes_ends_the_machine() {
     later(&mut m, 60);
     m.turn();
     called_by_hand(&mut m, &far, ln, [10, 0, 0, 77], 5);
+}
+
+/// A machine that knows a resolver at 10.0.0.2, whose hardware address it knows too.
+fn with_a_resolver() -> (Box9, crate::NicDevice) {
+    let (mut m, far) = on_a_cable();
+    m.net.reseed_resolver(Some([10, 0, 0, 2]));
+    m.nic.bring(arp_reply([10, 0, 0, 2]));
+    m.turn();
+    far.lose();
+    (m, far)
+}
+
+/// The questions that wait at the resolver: the port each came from, and its message.
+fn questions(far: &crate::NicDevice) -> Vec<(u16, Vec<u8>)> {
+    let mut rx = far.rx.borrow_mut();
+    let asked = |f: &Vec<u8>| f[12..14] == [8, 0] && f[23] == 17 && f[36..38] == [0, 53];
+    let port = |f: &Vec<u8>| u16::from_be_bytes([f[34], f[35]]);
+    let all = rx.iter().filter(|f| asked(f));
+    let all = all.map(|f| (port(f), f[42..].to_vec())).collect();
+    rx.clear();
+    all
+}
+
+fn labels(name: &str) -> Vec<u8> {
+    let mut b = Vec::new();
+    for l in name.split('.') {
+        b.push(l.len() as u8);
+        b.extend(l.as_bytes());
+    }
+    b.push(0);
+    b
+}
+
+/// The answer to `q`, with these flags and records: whose, and an address or an alias's target.
+fn answer(q: &(u16, Vec<u8>), flags: u16, records: &[(&str, Result<[u8; 4], &str>)]) -> Vec<u8> {
+    let mut b = vec![0, 53];
+    b.extend(q.0.to_be_bytes());
+    b.extend([0; 4]);
+    b.extend(&q.1[..2]);
+    b.extend((0x8180 | flags).to_be_bytes());
+    b.extend([0, 1, 0, records.len() as u8, 0, 0, 0, 0]);
+    b.extend(&q.1[12..]);
+    for (name, what) in records {
+        let (kind, data) = match what {
+            Ok(ip) => (1, ip.to_vec()),
+            Err(target) => (5, labels(target)),
+        };
+        b.extend(labels(name));
+        b.extend([0, kind, 0, 1, 0, 0, 0, 60, 0, data.len() as u8]);
+        b.extend(data);
+    }
+    let len = (b.len() as u16).to_be_bytes();
+    b[4..6].copy_from_slice(&len);
+    packet([10, 0, 0, 2], [10, 0, 0, 1], 17, b, 6)
+}
+
+/// The frame of an answer that is a DNS header and nothing else.
+fn header_alone(q: &(u16, Vec<u8>), flags: u16) -> Vec<u8> {
+    let mut b = vec![0, 53];
+    b.extend(q.0.to_be_bytes());
+    b.extend([0, 20, 0, 0]);
+    b.extend(&q.1[..2]);
+    b.extend((0x8180 | flags).to_be_bytes());
+    b.extend([0; 8]);
+    packet([10, 0, 0, 2], [10, 0, 0, 1], 17, b, 6)
+}
+
+/// What /net/dns says of a.test when this is the resolver's answer.
+fn told(flags: u16, records: &[(&str, Result<[u8; 4], &str>)]) -> R<String> {
+    let (mut m, far) = with_a_resolver();
+    let d = m.open("dns").unwrap();
+    assert_eq!(m.write(d, 0, b"a.test"), Ok(6));
+    let t = m.start_read(d, 0, 999);
+    m.turn();
+    assert!(m.answer(t).is_none());
+    let q = questions(&far);
+    assert_eq!(q.len(), 1);
+    assert_eq!(
+        q[0].1[12..],
+        [&labels("a.test")[..], &[0, 1, 0, 1]].concat()
+    );
+    m.nic.bring(answer(&q[0], flags, records));
+    m.turn();
+    let r = m.answer(t).expect("answered at once");
+    // Whoever reads on gets the next line and then the end, or the same errno.
+    let mut all = match r {
+        Ok(b) => b[4..].to_vec(),
+        Err(e) => {
+            assert_eq!(m.read(d, 0, 9), Err(e));
+            return Err(e);
+        }
+    };
+    let mut more = all.clone();
+    while !more.is_empty() {
+        assert_eq!(more.iter().position(|&b| b == b'\n'), Some(more.len() - 1));
+        more = m.read(d, 0, 999).unwrap();
+        all.extend(&more);
+    }
+    Ok(String::from_utf8(all).unwrap())
+}
+
+#[test]
+fn a_name_leads_to_all_its_addresses() {
+    let three = [[1, 2, 3, 4], [5, 6, 7, 8], [1, 1, 1, 1]].map(|ip| ("a.test", Ok(ip)));
+    assert_eq!(told(0, &three).unwrap(), "1.2.3.4\n5.6.7.8\n1.1.1.1\n");
+    let many: Vec<_> = (0..20).map(|n| ("a.test", Ok([9, 9, 9, n]))).collect();
+    assert_eq!(told(0, &many).unwrap().lines().count(), 16);
+
+    let (mut m, far) = with_a_resolver();
+    let d = m.open("cs").unwrap();
+    assert_eq!(m.write(d, 0, b"tcp!a.test!http"), Ok(15));
+    let t = m.start_read(d, 0, 999);
+    m.turn();
+    m.nic.bring(answer(&questions(&far)[0], 0, &three));
+    m.turn();
+    assert_eq!(m.wait(t).unwrap()[4..], *b"/net/tcp/clone 1.2.3.4!80\n");
+    // A line that is longer than the read comes in pieces.
+    assert_eq!(m.read(d, 0, 20).unwrap(), b"/net/tcp/clone 5.6.7");
+    assert_eq!(m.read(d, 0, 20).unwrap(), b".8!80\n");
+    let last = b"/net/tcp/clone 1.1.1.1!80\n";
+    assert_eq!(m.read(d, 0, 99).unwrap(), last);
+    assert_eq!(m.read(d, 0, 99).unwrap(), b"");
+}
+
+/// Go asks `cs` for what it hands to `announce` too: every address, and any port.
+#[test]
+fn a_listener_asks_for_every_address() {
+    let mut m = alone();
+    let d = m.open("cs").unwrap();
+    for (ask, line) in [
+        ("tcp!*!8080", "/net/tcp/clone *!8080\n"),
+        ("udp!*!0", "/net/udp/clone *!0\n"),
+        ("tcp!127.0.0.1!0", "/net/tcp/clone 127.0.0.1!0\n"),
+        ("tcp!0.0.0.0!http", "/net/tcp/clone 0.0.0.0!80\n"),
+        ("tcp!127.0.0.1!", ""),
+        ("tcp!127.0.0.1!65536", ""),
+        ("tcp!::1!0", ""),
+    ] {
+        assert_eq!(m.write(d, 0, ask.as_bytes()), Ok(ask.len()));
+        assert_eq!(m.read(d, 0, 99).unwrap(), line.as_bytes(), "{ask}");
+        if let Some((_, at)) = line.trim().split_once(' ') {
+            let proto = &ask[..3];
+            let (n, _) = m.socket(proto).unwrap();
+            m.verb(proto, n, &format!("announce {at}")).unwrap();
+        }
+    }
+}
+
+/// The empty answer says that there is no such name: a program remembers that. Everything
+/// else that came to nothing is an error.
+#[test]
+fn no_such_name_is_not_nobody_knew() {
+    assert_eq!(told(3, &[]), Ok(String::new()));
+    assert_eq!(told(0, &[]), Ok(String::new()));
+    assert_eq!(told(0, &[("b.test", Ok([1, 2, 3, 4]))]), Ok(String::new()));
+    assert_eq!(told(0, &[("a.test", Err("b.test"))]), Ok(String::new()));
+    for refused in [1, 2, 4, 5] {
+        assert_eq!(told(refused, &[]), Err(p9::E_IO));
+    }
+    // A server may refuse with its header alone; "no error" without the question is no answer.
+    for (code, end) in [
+        (1, Some(Err(p9::E_IO))),
+        (4, Some(Err(p9::E_IO))),
+        (0, None),
+    ] {
+        let (mut m, far) = with_a_resolver();
+        let d = m.open("dns").unwrap();
+        assert_eq!(m.write(d, 0, b"a.test"), Ok(6));
+        let t = m.start_read(d, 0, 99);
+        m.turn();
+        m.nic.bring(header_alone(&questions(&far)[0], code));
+        m.turn();
+        assert_eq!(m.answer(t), end, "{code}");
+    }
+    // Cut off before any address; with one the rest is not missed.
+    assert_eq!(told(0x200, &[]), Err(p9::E_IO));
+    assert_eq!(told(0x200, &[("a.test", Err("b.test"))]), Err(p9::E_IO));
+    let cut = told(0x200, &[("a.test", Ok([1, 2, 3, 4]))]);
+    assert_eq!(cut.unwrap(), "1.2.3.4\n");
+
+    // Nobody answers.
+    let (mut m, far) = with_a_resolver();
+    let d = m.open("dns").unwrap();
+    assert_eq!(m.write(d, 0, b"a.test a"), Ok(8));
+    let t = m.start_read(d, 0, 99);
+    m.turn();
+    later(&mut m, 9);
+    m.turn();
+    assert!(m.answer(t).is_none());
+    assert!(questions(&far).len() > 1);
+    later(&mut m, 2);
+    m.turn();
+    assert_eq!(m.answer(t), Some(Err(p9::E_TIMEDOUT)));
+
+    // There is nobody to ask, from the start or since the lease said so.
+    let (mut none, _) = on_a_cable();
+    m.net.reseed_resolver(None);
+    for m in [&mut none, &mut m] {
+        for (file, ask) in [("dns", "a.test"), ("cs", "tcp!a.test!80")] {
+            let d = m.open(file).unwrap();
+            assert_eq!(m.write(d, 0, ask.as_bytes()), Ok(ask.len()));
+            assert_eq!(m.read(d, 0, 99), Err(p9::E_NETUNREACH));
+            // What needs nobody is known all the same.
+            let ask = ask.replace("a.test", "LocalHost");
+            assert_eq!(m.write(d, 0, ask.as_bytes()), Ok(ask.len()));
+            assert!(!m.read(d, 0, 99).unwrap().is_empty());
+        }
+    }
+
+    // What is no name, or a kind of address this machine has not.
+    let (mut m, far) = with_a_resolver();
+    let d = m.open("dns").unwrap();
+    let long = "x".repeat(64) + ".test";
+    for ask in [
+        "a..test",
+        &long,
+        "a.test aaaa",
+        "a.test IPv6",
+        "",
+        "::1",
+        "2001:db8::1",
+    ] {
+        assert_eq!(m.write(d, 0, ask.as_bytes()), Ok(ask.len()));
+        assert_eq!(m.read(d, 0, 99), Ok(Vec::new()), "{ask}");
+    }
+    // Of these netd knows nothing, and says so.
+    for ask in ["a.test mx", "4.3.2.1.in-addr.arpa ptr", "localhost txt"] {
+        assert_eq!(m.write(d, 0, ask.as_bytes()), Ok(ask.len()));
+        assert_eq!(m.read(d, 0, 99), Err(p9::E_OPNOTSUPP), "{ask}");
+    }
+    assert_eq!(m.write(d, 0, b"\xff\xfe"), Ok(2));
+    assert_eq!(m.read(d, 0, 99), Ok(Vec::new()));
+    assert!(questions(&far).is_empty());
+}
+
+#[test]
+fn an_alias_leads_to_its_target_wherever_that_stands() {
+    let ip = [1, 2, 3, 4];
+    let (a, b) = (("a.test", Err("b.test")), ("b.test", Err("c.test")));
+    let c = ("c.test", Ok(ip));
+    for order in [
+        [a, b, c],
+        [a, c, b],
+        [b, a, c],
+        [b, c, a],
+        [c, a, b],
+        [c, b, a],
+    ] {
+        assert_eq!(told(0, &order).unwrap(), "1.2.3.4\n");
+    }
+    let spelled = [("A.TEST", Err("Www.B.test")), ("www.b.TEST", Ok(ip))];
+    assert_eq!(told(0, &spelled).unwrap(), "1.2.3.4\n");
+    // A way that is given up says nothing of the name: round in a circle, or too long.
+    let circle = [a, ("b.test", Err("a.test"))];
+    assert_eq!(told(0, &circle), Err(p9::E_IO));
+    let names: Vec<_> = (0..18).map(|i| format!("{i}.test")).collect();
+    let way = |aliases: usize| {
+        let mut all = vec![("a.test", Err(names[1].as_str()))];
+        all.extend((1..aliases).map(|i| (names[i].as_str(), Err(names[i + 1].as_str()))));
+        all.push((names[aliases].as_str(), Ok(ip)));
+        told(0, &all)
+    };
+    assert_eq!(way(16).unwrap(), "1.2.3.4\n");
+    assert_eq!(way(17), Err(p9::E_IO));
+}
+
+/// Who asked one server hears no other, whoever speaks from where, and a question takes no
+/// other socket's datagrams.
+#[test]
+fn only_the_server_that_was_asked_may_answer() {
+    let (mut m, far) = with_a_resolver();
+    let d = m.open("dns").unwrap();
+    assert_eq!(m.write(d, 0, b"a.test"), Ok(6));
+    let t = m.start_read(d, 0, 99);
+    m.turn();
+    let q = questions(&far).remove(0);
+    // A conversation has the port that was drawn for the question.
+    let (n, c) = m.socket("udp").unwrap();
+    m.verb("udp", n, &format!("announce *!{}", q.0)).unwrap();
+    let theirs = answer(&q, 0, &[("a.test", Ok([6, 6, 6, 6]))])[34..].to_vec();
+    let mut told = 0;
+    for (from, port, id) in [
+        ([10, 0, 0, 77], 53u16, 0),
+        ([10, 0, 0, 77], 5353, 0),
+        ([10, 0, 0, 2], 5353, 0),
+        ([10, 0, 0, 2], 53, 1),
+    ] {
+        for flags in [0, 3] {
+            let mut b = theirs.clone();
+            b[..2].copy_from_slice(&port.to_be_bytes());
+            b[6..8].fill(0);
+            b[8] ^= id;
+            b[11] |= flags;
+            m.nic.bring(packet(from, [10, 0, 0, 1], 17, b, 6));
+            m.turn();
+            told += 1;
+            assert!(m.answer(t).is_none(), "{from:?} {port} {id} {flags}");
+        }
+    }
+    assert_eq!(m.ready(c) & POLLIN, POLLIN);
+    let mut heard = 0;
+    while m.ready(c) & POLLIN != 0 {
+        m.read(c, ASK, 999).unwrap();
+        heard += 1;
+    }
+    assert_eq!(heard, told);
+    m.nic.bring(answer(&q, 0, &[("a.test", Ok([1, 2, 3, 4]))]));
+    m.turn();
+    assert_eq!(m.answer(t).unwrap().unwrap()[4..], *b"1.2.3.4\n");
+    assert_eq!(m.ready(c) & POLLIN, 0);
+}
+
+/// An answer that breaks off changes nothing: the question is still the same.
+#[test]
+fn half_an_answer_is_none() {
+    let (mut m, far) = with_a_resolver();
+    let d = m.open("dns").unwrap();
+    assert_eq!(m.write(d, 0, b"a.test"), Ok(6));
+    let t = m.start_read(d, 0, 99);
+    m.turn();
+    let q = questions(&far).remove(0);
+    let whole = answer(
+        &q,
+        0,
+        &[("a.test", Err("b.test")), ("b.test", Ok([1, 2, 3, 4]))],
+    );
+    let mut part = whole[34..whole.len() - 5].to_vec();
+    let len = (part.len() as u16).to_be_bytes();
+    part[4..6].copy_from_slice(&len);
+    part[6..8].fill(0);
+    m.nic
+        .bring(packet([10, 0, 0, 2], [10, 0, 0, 1], 17, part, 6));
+    m.turn();
+    assert!(m.answer(t).is_none());
+    later(&mut m, 2);
+    m.turn();
+    assert_eq!(questions(&far), [q]);
+    m.nic.bring(whole);
+    m.turn();
+    assert_eq!(m.answer(t).unwrap().unwrap()[4..], *b"1.2.3.4\n");
+
+    // The server says that it broke off: that is the answer, with what came before.
+    for (aliases, want) in [(true, Err(p9::E_IO)), (false, Ok(b"5.6.7.8\n".to_vec()))] {
+        assert_eq!(m.write(d, 0, b"a.test"), Ok(6));
+        let t = m.start_read(d, 0, 99);
+        m.turn();
+        let q = questions(&far).remove(0);
+        let first = if aliases {
+            Err("b.test")
+        } else {
+            Ok([5, 6, 7, 8])
+        };
+        let last = if aliases { "b.test" } else { "a.test" };
+        let whole = answer(&q, 0x200, &[("a.test", first), (last, Ok([1, 2, 3, 4]))]);
+        let mut part = whole[34..whole.len() - 5].to_vec();
+        let len = (part.len() as u16).to_be_bytes();
+        part[4..6].copy_from_slice(&len);
+        part[6..8].fill(0);
+        m.nic
+            .bring(packet([10, 0, 0, 2], [10, 0, 0, 1], 17, part, 6));
+        m.turn();
+        assert_eq!(m.answer(t).unwrap().map(|b| b[4..].to_vec()), want);
+    }
+}
+
+/// A reader whom a signal took away comes back and reads the answer to the same question.
+#[test]
+fn a_reader_who_comes_back_gets_the_answer() {
+    let (mut m, far) = with_a_resolver();
+    let d = m.open("dns").unwrap();
+    assert_eq!(m.write(d, 0, b"a.test"), Ok(6));
+    let t = m.start_read(d, 0, 99);
+    m.turn();
+    m.flush(t);
+    let t = m.start_read(d, 0, 99);
+    m.turn();
+    assert!(m.answer(t).is_none());
+    // One waits; the other is told so.
+    assert_eq!(m.read(d, 0, 99), Err(p9::E_BUSY));
+    let q = questions(&far);
+    assert_eq!(q.len(), 1);
+    m.nic
+        .bring(answer(&q[0], 0, &[("a.test", Ok([1, 2, 3, 4]))]));
+    m.turn();
+    assert_eq!(m.answer(t).unwrap().unwrap()[4..], *b"1.2.3.4\n");
+
+    // The answer may come while nobody reads, and nobody may be left to read it.
+    assert_eq!(m.write(d, 0, b"a.test"), Ok(6));
+    let t = m.start_read(d, 0, 99);
+    m.turn();
+    m.flush(t);
+    let q = questions(&far);
+    m.nic
+        .bring(answer(&q[0], 0, &[("a.test", Ok([5, 6, 7, 8]))]));
+    m.turn();
+    assert_eq!(m.read(d, 0, 99), Ok(b"5.6.7.8\n".to_vec()));
+    assert_eq!(m.write(d, 0, b"a.test"), Ok(6));
+    let t = m.start_read(d, 0, 99);
+    m.turn();
+    m.flush(t);
+    m.close(d);
+    later(&mut m, 2);
+    m.turn();
+    assert_eq!(questions(&far).len(), 1); // the first; none is sent again
+}
+
+/// ChaCha20's key stream under the key of 32 ones, as OpenSSL makes it.
+const STREAM: [&str; 6] = [
+    "023f37203a2476c42566a61cc55c3ca875dbb4cc41c0deb789f8e7bf88183638",
+    "1ecc3686b60ee3b84b6c7d321d70d5c06e9dac63a4d0a79d731b17c0d04d030d",
+    "01274dd1ee5216c204fb698daea45b52e98b6f0fdd046dcc3a86bb079e36f024",
+    "147e4b875d59a9ef432b8e45b04a98c4b19dc8c7475f5dce4259b4ca2dd67282",
+    "b478b8702c1d2569fe52e5d7dbadec6223cd10fd4b504dabac7fff23a37363d1",
+    "7a6be91ffe4a647d174bda477f2bbda5839c502d174ebc8d1d856f3651ad13d5",
+];
+
+/// What a question carries that a forged answer would have to guess comes from there.
+#[test]
+fn the_random_numbers_are_a_cipher_s() {
+    let hex = STREAM.concat();
+    let word = |i: usize| {
+        let b: [u8; 4] = std::array::from_fn(|j| {
+            let at = (i * 4 + j) * 2;
+            u8::from_str_radix(&hex[at..at + 2], 16).unwrap()
+        });
+        let n = u32::from_le_bytes(b);
+        (n ^ n >> 16) as u16
+    };
+    let (mut m, far) = with_a_resolver();
+    let mut said = Vec::new();
+    for _ in 0..20 {
+        let d = m.open("dns").unwrap();
+        assert_eq!(m.write(d, 0, b"a.test"), Ok(6));
+        m.turn();
+        let (port, message) = questions(&far).remove(0);
+        said.extend([u16::from_be_bytes([message[0], message[1]]), port]);
+        m.close(d);
+    }
+    // The stack may have used some before the first question.
+    let from = (0..8).find(|&i| word(i) == said[0]).unwrap();
+    let stream: Vec<_> = (from..from + 40).map(word).collect();
+    assert_eq!(said, stream);
 }
 
 /// What is tested here is what netd is built with.

@@ -30,7 +30,7 @@ hazards: []
 abis: [abi-caps]
 design: ["docs/LLVM-DESIGN.md", "docs/GPU-DESIGN.md"]
 created: 2026-09-07
-updated: 2026-12-16
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -115,8 +115,8 @@ exists to carry exactly that kind of fact.
 **This grants nothing** (the soundness claim). SDL only *asks*:
 `thyla_acquire_cap_jit` reaches corvus, which decides against the **calling
 principal's own eligibility** and refuses cleanly when the user has no jit
-clearance. A program that acquired CAP_JIT itself (gl-sdl-prove does, to print
-which form won) finds this a no-op, and vice versa. No authority is manufactured
+clearance. A program that acquired CAP_JIT itself (gl-sdl-prove does, to tell a
+refusal here from a failure of GL's) finds this a no-op, and vice versa. No authority is manufactured
 in SDL; the kernel's I-2/I-6 monotonicity is untouched.
 
 **Ordering** (`:199-201`): *after* `THYLACINE_GL_Available()`, so a program
@@ -128,19 +128,23 @@ NULL, no context, no leak.
 pulls in no library SDL lacks): it reaches corvus with raw `svc` for the two
 syscalls musl does not carry, opening `/srv/corvus` with **`SYS_OPEN`(65), not
 `SYS_WALK_OPEN`(34)** — 34 walks one component and cannot resolve the
-multi-segment `/srv/corvus`. It tries the **SELF form** (verb 18, no bearer
-secret — corvus authorizes the connection's own principal) before the bearer
-form, redeems via `SYS_CAP_USE`, and returns 0 when the Proc holds CAP_JIT else
-a distinct non-zero per failure (`ENOSRV`/`ENOCTL`/`EGRANT`/`EREDEEM`). The
-`jit` clearance level (`name b"jit", caps T_CAP_JIT`) and its default eligibility
-are corvus policy ([[sub-corvus]]). The CAP_JIT bit is `1<<11` ([[abi-caps]]).
-A program that must carry no credential defines `THYLA_CAPJIT_SELF_ONLY` before
-the include: the bearer form and its demo password compile out, a refused SELF
-form returns `ECLEAR`, and every report goes to stderr, so a program whose stdout
-is its output (`jsc`, [[sub-webkit]]) stays clean. SDL keeps both forms.
-The duplication between this header and thylajit's own copy is deliberate and
-bounded — if the corvus wire or the clearance name changes, both move
-(grep-anchored).
+multi-segment `/srv/corvus`. It sends the **SELF form** (verb 18: corvus
+authorizes the connection's own principal), redeems via `SYS_CAP_USE`, and
+returns 0 when the Proc holds CAP_JIT else a distinct non-zero per failure
+(`ENOSRV`/`ENOCTL`/`ECLEAR`/`EGRANT`/`EREDEEM`). The `jit` clearance level
+(`name b"jit", caps T_CAP_JIT`) and its default eligibility are corvus policy
+([[sub-corvus]]). The CAP_JIT bit is `1<<11` ([[abi-caps]]).
+**It quotes no credential.** Until 2026-12-25 a refused SELF form was followed
+by a login as the test account `michael`, with the password that stands in this
+repository, for programs that joey starts as `PRINCIPAL_SYSTEM`. No program that
+includes the header is started that way, and all of them go into images for
+people, DOSBox and every SDL program among them. The bake refuses such an image
+with that password in it (`no_builder_paths`), and leaves `jit-prover` and
+`legate-prover` out, which log in with it for the boot probes.
+`THYLA_CAPJIT_SELF_ONLY` sends the reports to stderr, so a program whose stdout
+is its output (`jsc`, [[sub-webkit]]) stays clean. Mesa's `osmesa-prove` runs at
+boot and has a walk of its own, with a login: if the corvus wire or the
+clearance name changes, both move (grep-anchored).
 
 **I-42 enforcement is the kernel's**, not SDL's: [[sub-kernel-mmu]] (the
 dual-mapped `BURROW_TYPE_CODE` RW/RX aliases, `arch_icache_sync_range` at
@@ -471,7 +475,7 @@ Three witnesses, at three link tiers. `glapi-probe.c` (#109) is a compile-and-
 link assertion that never runs: it proves a stock SDL-GL program (the
 `SDL_GL_*` call set from TyrQuake's `vid_sgl.c`) recompiles against the shipped
 `libSDL2.a`, and `#error`s if `SDL_VIDEO_OPENGL` is off. `gl-sdl-prove` (#138)
-is the GL-runs prover — it acquires CAP_JIT itself and prints which form won, so
+is the GL-runs prover — it acquires CAP_JIT itself and says so or why not, so
 the backend's acquisition is a proven no-op for a program that already holds it.
 `thylacine_vk_sdl_prove.c` (mesa fork, W-3e) is the first-Vulkan-frame witness:
 an SDL window → the glue → an instance via the SDL-handed gipa → the W-3d

@@ -158,6 +158,8 @@ pub struct Stats {
     pub tx_errors: u64,
     pub bad_used: u64,
     pub last_latency_bytes: u32,
+    /// Periods that were played a second time, because the graph was held for too long.
+    pub periods_repeated: u64,
     /// Capture (RX, N-3c-2): periods the device filled and we copied out.
     pub periods_captured: u64,
     pub rx_errors: u64,
@@ -786,11 +788,19 @@ impl VirtioSnd {
         self.tx_inflight = 0;
     }
 
-    /// Reap completed TX messages (the period clock) and re-post each slot with
-    /// the next period from `next_period`. Returns the number of periods reaped.
+    /// The periods that the device has not given back yet. A count of the device's
+    /// that makes no sense only makes this smaller.
+    pub fn queued(&self) -> usize {
+        let used = self.pool_va() + TXQ_USED_OFF as u64;
+        let back = unsafe { r16(used + 2) }.wrapping_sub(self.tx_used_idx);
+        (self.tx_inflight.count_ones() as usize).saturating_sub(usize::from(back))
+    }
+
+    /// Reap at most `max` completed TX messages (the period clock) and re-post each slot
+    /// with the next period from `next_period`. Returns the number of periods reaped.
     /// Called on every IRQ wake AND opportunistically (a late used entry costs
     /// nothing to look for).
-    pub fn pump<F: FnMut(&mut [u8]) -> bool>(&mut self, mut next_period: F) -> usize {
+    pub fn pump<F: FnMut(&mut [u8]) -> bool>(&mut self, max: usize, mut next_period: F) -> usize {
         // Level hygiene: read-to-clear the ISR byte.
         self.irq_acknowledger().acknowledge();
         let pv = self.pool_va();
@@ -801,7 +811,7 @@ impl VirtioSnd {
         loop {
             let cur = unsafe { r16(used + 2) };
             virtio_rmb();
-            if cur == self.tx_used_idx {
+            if cur == self.tx_used_idx || reaped == max {
                 break;
             }
             // A hostile device that keeps advancing used.idx must not livelock

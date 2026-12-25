@@ -40,7 +40,7 @@ that would catch it — has the owning dossier been updated since the row last
 changed on main? — is the next increment, tracked as task #169.
 
 <!-- generated:begin -->
-**277 declared surfaces · 266 covered by a hard-audit dossier · 9 soft-owned · 0 unowned · 2 unparsed · 29 cited path(s) that do not resolve.**
+**278 declared surfaces · 268 covered by a hard-audit dossier · 9 soft-owned · 0 unowned · 1 unparsed · 29 cited path(s) that do not resolve.**
 
 ### Cited paths that do not resolve
 
@@ -88,7 +88,6 @@ changed on main? — is the next increment, tracked as task #169.
 | Rust registered payload ownership | soft-owned | owned by [[sub-libthyla-rs]], none `audit: hard` |
 | The Mac app's boundary with QEMU: the display listener, the upload, the keys (the Mac runn… | soft-owned | owned by [[sub-libhalcyon]], none `audit: hard` |
 | The Mac app's end of the line: the 9P2000.L server over snarf and the shared folders (the … | soft-owned | owned by [[sub-libthyla-rs]], none `audit: hard` |
-| The Mac app's machine: the hidden helper, our QEMU's patches, and how the app starts and e… | **unparsed** | no path token extracted — the ledger cannot judge this row |
 | Thylacine mkfs RNG seed pinning | soft-owned | owned by [[sub-substrate-build]], none `audit: hard` |
 | mesa W-3d: the WSI DIRECT path -- vn_wsi_thylacine + the no-eager-mint marker + the img cl… | soft-owned | owned by [[sub-substrate-remote-host]], none `audit: hard` |
 <!-- generated:end -->

@@ -11117,8 +11117,8 @@ int spawn_perm_grant_check(struct Proc *p, u32 perm_flags) {
     // arm-6: SESSION_HANGUP takes the MAY_POST_SERVICE one-hop shape (a
     // console-attached granter OR a holder of the post-service bit) -- login's
     // session-management authority. The
-    // hangup terminates only same-session members (a Proc's own descendants),
-    // so it confers no cross-authority reach; the gate just scopes WHO may set
+    // hangup terminates only what the leader's session started (a Proc's own
+    // descendants), so it confers no cross-authority reach; the gate just scopes WHO may set
     // up a self-reclaiming session to the login-shaped callers that need it.
     if ((perm_flags & SPAWN_PERM_SESSION_HANGUP)
             && !proc_is_console_attached(p)
@@ -14665,7 +14665,7 @@ static s64 viv_sock_getsockopt(struct Proc *p, u64 fd_raw, u64 level,
 static s64 sys_vector_check(u64 vec_va, u64 count_raw, u32 most, u32 *count, u64 *total) {
     *total = 0;
     if (count_raw > most)                            return -(s64)T_E_INVAL;
-    *count = (u32)count_raw;
+    *count = (u32)count_raw;                  // width: at most `most`, a u32
     if (!sys_validate_user_buf(vec_va, (u64)*count * sizeof(struct t_vec)))
         return -(s64)T_E_FAULT;
     for (u32 i = 0; i < *count; i++) {

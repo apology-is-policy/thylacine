@@ -239,6 +239,8 @@
 0081-pouch-poll-every-descriptor.patch
 # 0082 (operator vote 216, OPEN-BUGS (fv)): unlink, mkdir, rename and open(O_CREAT) hand the kernel a whole path and take no descriptor of their own.
 0082-pouch-whole-path-calls.patch
+# 0083 (OPEN-BUGS (ij), (ik), B-3l): getaddrinfo asks netd through /net/dns, and says why a name has no address.
+0083-pouch-names-through-net-dns.patch
 # 0084 (operator votes 219 and 222, B-3k): an AF_UNIX socket by name is a plain descriptor: a hypha's end, the service's post, a connection. The slots of 0006, 0041 and 0056 are gone.
 0084-pouch-unix-descriptors.patch
 # 0085 (operator vote 225, B-3k): readv, writev, preadv, pwritev, and what sendmsg and recvmsg build on them, are the kernel's one call over several buffers (SYS_VECTOR_IO). No copy, no malloc.

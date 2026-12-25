@@ -2311,6 +2311,7 @@ static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
     }
     child->sid  = parent->sid;
     child->pgid = pgid;
+    child->login_sid = parent->login_sid;
 
     // The debug taint reaches the child, in the SAME lock hold as the
     // publication, so no gate or sweep can see a child that is linked but not
@@ -3745,6 +3746,10 @@ void proc_mark_may_post_service(struct Proc *p) {
 // p->sid == p->pid, so a stray flag on a non-leader (a setsid that somehow
 // failed) is inert.
 //
+// The leader's own login_sid is its pid, and all that it starts has it from there.
+// One that was itself started in a login session keeps that session's: a program
+// that may start sessions would otherwise have a way out of its own.
+//
 // False once the machine is closing (proc_sessions_close), and nothing is
 // stamped. Asked under the lock of that call's walk, so a session is refused
 // here or seen there.
@@ -3756,8 +3761,10 @@ bool proc_arm_session_hangup(struct Proc *p) {
         extinction("proc_arm_session_hangup on non-ALIVE Proc");
     irq_state_t s = proc_table_lock_acquire();
     bool open = g_sessions_end == SESSIONS_OPEN;
-    if (open)
+    if (open) {
         __atomic_or_fetch(&p->proc_flags, PROC_FLAG_SESSION_HANGUP, __ATOMIC_RELAXED);
+        if (p->login_sid == 0) p->login_sid = (u32)p->pid;
+    }
     proc_table_lock_release(s);
     return open;
 }
@@ -4558,16 +4565,17 @@ void proc_legate_teardown_if_root(struct Proc *p) {
 // structural sibling of proc_legate_teardown_if_root. If `p` leads its own
 // session (sid == pid) armed with PROC_FLAG_SESSION_HANGUP (set from
 // SPAWN_PERM_SESSION_HANGUP on the login shell), group-terminate every OTHER
-// ALIVE Proc sharing its sid. This is a kernel-driven session-LIFECYCLE
+// ALIVE Proc that shares its sid or was started in its login session (login_sid,
+// which a setsid does not change). This is a kernel-driven session-LIFECYCLE
 // termination (like the legate teardown / orphan rule / #811 cascade), NOT a
 // userspace cross-Proc kill -- so it is NOT I-26-gated (login lacks CAP_KILL by
 // design; the kernel does the hangup). It implements A-5 decision (3)'s "no
 // orphaned session Proc": logout reclaims the user's session so its per-user
 // encrypted-home mount is released for the in-session process tree (with Part D,
-// each terminated member releases its mount ref at its own exit). A member that
-// SYS_SETSID's out of the session escapes this sweep and keeps its mount ref
-// pinned -- the narrow residual tracked as arm-6 F2 (the robust cure bounds the
-// mount to the DEK lease, not to session membership). `except = p`: the leader
+// each terminated member releases its mount ref at its own exit). A program that
+// had left the session and lived on would hold the home, so that no login came any
+// more, and the console, where it could read what the next person types at the
+// login. `except = p`: the leader
 // dies via the surrounding
 // zombie transition. A non-armed Proc, or an armed non-leader (a setsid that
 // somehow did not take), is a no-op. PRECONDITION: caller holds
@@ -4582,7 +4590,7 @@ static int session_hangup_cb(struct Proc *m, void *arg) {
     struct session_hangup_ctx *ctx = arg;
     if (m == ctx->except)  return 0;
     if (m == g_kproc)      return 0;
-    // ISOLATION DEPENDENCY (arm-6 F1): sid == leader-pid identifies EXACTLY the
+    // ISOLATION DEPENDENCY (arm-6 F1), of login_sid as of sid: sid == leader-pid identifies EXACTLY the
     // leader's genuine fork-descendants ONLY because pids never recycle
     // (the id space is strictly monotonic and ends at PROC_ID_LAST, where
     // proc_alloc refuses, rather than wrapping; an exec moves a pid between
@@ -4593,14 +4601,14 @@ static int session_hangup_cb(struct Proc *m, void *arg) {
     // same-numbered session could alias here -> a cross-session termination.
     // Unlike the legate teardown this mirrors (which keys on a dedicated
     // non-reusable legate_scope_id), this path leans on the pid property.
-    if (m->state == PROC_STATE_ALIVE && (u32)m->sid == ctx->sid)
+    if (m->state == PROC_STATE_ALIVE && (m->sid == ctx->sid || m->login_sid == ctx->sid))
         proc_group_terminate(m, NOTE_SIG_HUP, "session leader exit");
     return 0;   // visit every Proc
 }
 
 // arm-6 (IDENTITY-DESIGN §9.9.1) -- if `p` leads its own session (sid == pid)
 // armed with PROC_FLAG_SESSION_HANGUP, group-terminate every OTHER ALIVE Proc
-// sharing its sid. The session-lifecycle sibling of the legate teardown above
+// sharing its sid or started in its login session. The session-lifecycle sibling of the legate teardown above
 // (same chokepoint, same held-lock contract, NOT I-26-gated). A non-armed Proc
 // or an armed non-leader is a no-op. PRECONDITION: caller holds g_proc_table_lock.
 static void proc_session_hangup_if_leader(struct Proc *p) {

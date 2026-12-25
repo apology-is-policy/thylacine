@@ -22,6 +22,66 @@ needed the operator.
 
 
 ---
+## 2026-12-25 (aux): an image that does not name its builder
+
+The Mac runner arc, station 10, on main a09430c67. Opus 5.6.
+
+**What came out.** An image that the Mac app gives to people carried the home directory of whoever built it, 5,055 times in 181 files of the ramfs, and more in the pool (OPEN-BUGS 2026-12-23T00:17Z). The compilers are told other names now, and what goes into the image is looked at on its way in. The first image for people that was baked with it was refused all the same, by the check at the packing: the public password of the test account stood in six of its programs (17:08:49Z). DOSBox, Quake and two SDL probes had it from the header that asks corvus for the right to make code at run time, and would have tried a login with it on a stranger's machine. The header asks for the program's own user alone now. The second image passed.
+
+**Numbers.** Packed, 210 MiB, `builder-paths=none`, `test-secrets=none`. On a ci image of the same commit four guest scenarios of the Go tree and the editor pass, and DOSBox with its dynamic core.
+
+**Wrong turns.**
+- The first look at the pool's single files came after they had been removed. Every bake of every configuration would have ended in a refusal, with the pool made anew and no ramfs. The first review found it by running the script's own lines (1 P0). No test had driven that part of `build.sh`, so one does now, before each target.
+- That test held one thing fixed, a source tree inside the builder's home, and so did not try half of the look. The second review found that.
+- I had looked for the builder's name and had not asked what else a stranger's image must not have. The packing's check asked, and only for the ramfs. The pool is encrypted by then; so the bake looks for the password too, before it writes.
+- The landing before this one, the logout's, broke every kernel that is built without its tests, which is what an image for people has: `9p_attach.c` named a Dev that other files see with the tests alone. I had compiled the shape with the tests only. leda found it ten minutes later and wrote the cure (a09430c67), and the bake for people stopped at the same line. The runs of a kernel branch build both shapes now.
+- /r1hello kept the C library of before, whatever changed in it (15:06:41Z). It is static, and nobody had put `libc.a` among what it is made from.
+- The third review searched the finished image for the password in every form it could think of and found none. It also found that a pool of before the second look was not to be told from one that had been looked at.
+
+**What is not covered.** `ls-gfx-gl` needs an image with the clade, and was not run. The clade itself still names its builder, so an image for people goes without it.
+
+## 2026-12-25 (aux): a logout that ends what the session started
+
+The Mac runner arc, station 6, on main a30d50e40. Opus 5.6. The operator voted on the rule (M129): nothing that a person starts outlives the logout.
+
+**What came out.** Three defects of the logout, all older than this arc and all seen on a guest. A program that had called `setsid` kept the home's mount, and no login came any more (OPEN-BUGS 2026-12-25T08:05:00Z). One that had let the home go kept its handle to the console, and printed the name and the passphrase that the next person typed at the login (07:24:00Z). And `cp /bin/echo ~/e; ~/e hi; exit` was enough to lock everybody out: no program was left, but the image cache kept the file, the file kept the home's 9P session, and login waited for the server of that session without a limit (15:10:19Z).
+
+A process has a second session number now, `login_sid`, that it cannot change and hands to its children. The logout ends whoever has the leader's number in either field. A 9P session counts its holders apart from the image cache's opens, and the last holder has the cache drop the session's files. joey reaps while a session runs, for a program that has ended keeps its mappings until then. login waits ten seconds for the home's server, ends it, and goes on to evict the key.
+
+**Numbers.** Kernel suite 2985 of 2985; 24 planted faults, each red. On guests `ls-logout`, `ls-3b` and two scenarios of one case each pass; those two are red on the system as it was, and red with the new login on the old kernel, with `still in use after 10 s`.
+
+**Wrong turns.**
+- The first scenario for the console handle passed and was wrong: it typed nothing after the first attempt. The third run typed two, and the left-over program printed the second one's name and passphrase whole.
+- My first proposal was a console handle that ends with its session. It cures the second defect alone. The number cures the first two, and the operator chose it.
+- The third defect was found by reading, by the review of the cure for the first two. I had taken "no program is left" for "nobody holds the home".
+- In the cure for that one I missed a way into the count: a walk that is answered after its thread was killed. Each such walk made the holders one fewer, for good. The count is loud now: below 0, or other than 0 at the session's end, is an extinction.
+- The ten seconds made three older scenarios blind. They took the login's return for the proof that nothing held the home, and it returns in every case now. The line about a held home fails every scenario, whatever it waits for.
+- The first boot of the new kernel ended at a boot check of a UDP socket. The image was from before main's change of the wire between the two. A new base was baked, and all the runs were made on that.
+
+**What is not covered.** The models `specs/burrow.tla` and `specs/fid_table.tla` were not run again; there is no host for TLC at present, their text is unchanged, and they do not model the holders' count. A graphical logout now also ends an editor that is still saving unsaved text; the manual says so.
+
+## 2026-12-25 (aux): a sound device that a guest could crash, and 10 ms that were played twice
+
+The Mac runner arc, station 6 again, on main 1a0fb5b7f. Opus 5.6. The shutdown's programs and what a logout ends still wait for the operator.
+
+**What came out.** The app's QEMU can save a machine with its sound device. The series for that is Alexander Mikhalitsyn's, on Volker Ruemelin's, ten patches that upstream has not merged. Its review came first, since a guest talks to that code, and it found a P0. The guest chooses where the answer to a sound message is written. If it chooses the device's own registers, the answer resets the device while the message is still on its list. QEMU as we ship it hangs there, for its mutexes are taken twice. The series takes the mutexes away, and with them the hang: what is left is a use after free. Nine patches of ours follow the ten. An answered message is taken off every list and put into the ring from a bottom half, behind the guard that QEMU has for this. What a guest can have allocated has a bound. The messages are saved themselves, where the series saved how many they were.
+
+**The test** plays the guest over qtest, without a kernel, in under a minute: 25 cases, one of them a guest that does random things and is saved in between. The device that we ship fails 16 of the 19 it was tried with, and the series alone fails as many. On a guest a file of 17.3 s that `cat` plays comes out of the new QEMU whole and once, and the gate for sound (`tools/test-audio.sh`) passes. A machine that was saved in the middle of that file went on in another QEMU 5.8 ms behind the place where it had stopped; that was measured with 0012 to 0027, and what came after them was tried without a guest only, for the Mac's disk had no room for a saved guest.
+
+**nocturned.** The saved machine's recordings had shown something else: 10.7 ms of a sound that were there twice, once in 17 s (OPEN-BUGS 2026-12-25T12:23:32Z). The cycle thread asks for the graph with a try_lock. When the control thread had it, for the microseconds of a copy, every free slot was filled with the last period again. It waits a millisecond now, and repeats a period only at the second miss in a row, with fewer than two left at the device. With the graph held for 5 ms at each write, a planted fault, the old program played a piece of that file twice 521 times, and the new one once, at the beginning, where the writer fills the voice without a pause. `info` counts as many as the whole recording has: 6 and 6, and with 40 ms 1,922 and 1,922. Without the fault it is none.
+
+**The second review**, of our six patches and of that wait: no P0, P1 or P2, and 6 P3. Beside them it found that a guest can end any QEMU through a device's doorbells: a ring on the device's own registers stops the ioeventfds from within their stop, and QEMU asserts. All seven are mended, the last three as 0028 to 0030.
+
+**Wrong turns.**
+- I built QEMU with six jobs beside another agent's run, where two were agreed. The script takes its count from `THYLACINE_MACRUNNER_JOBS`, and I had set `JOBS`. It ran for 6 s; I stopped it and said so.
+- A copy of the old QEMU, as the control, did not start: its libraries stand beside it and I had copied the program alone.
+- The test's case for a save allowed no byte to be missing at the seam, and 11.3 ms were. They are in QEMU's own mixer when the machine stops, and are played by nobody. The case allows 4096 bytes now and says why.
+- Two cases passed on the code without its cure. One looked only at whether the machine went on after a queue was reset, and not at whether the memory came back. The other took a correct refusal for a failure, and would have taken any failure for a refusal. Both are red now where they have to be.
+- The first proof for nocturned was none: the old program played the file whole that time too. The fault comes about once in 17 s. The second proof holds the graph for 5 ms at each write.
+- The review proposed to clear the flag `ioeventfd_started` before the ioeventfds are stopped. Then a guest could have started them within the stop. A flag of its own stands during the stop now.
+- The first build of the last patches refused every saved state, the good ones too. The sound device has two descriptions of its state, one inside the other, and I had raised the version of the outer one alone. Three cases that want a refusal passed, since all was refused. Each has to see the same state taken first now, and so one of them turned out to want what cannot happen: QEMU maps a device's registers at any length, so that a message whose address is something else in the new machine is taken, and does no harm.
+**What is not covered.** A change of the Mac's output device while a sound plays (0027). A Mac that sleeps, the app's display after a restore, and OpenGL, which no QEMU can save.
+
 ## 2026-12-25 (aux): two programs that did not hear a resize, and a machine that was saved to a file
 
 The Mac runner arc, station 9 and a look ahead at suspend, on main 971dc8f4a. Opus 5.6. The shutdown's programs and what a logout ends still wait for the operator.

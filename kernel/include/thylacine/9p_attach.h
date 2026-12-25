@@ -102,6 +102,10 @@ struct SrvAgain;
 struct p9_attached {
     u32                          magic;
     int                          ref;          // F2: refcount; init 1; last-unref destroys
+    // Of `ref`, the ones that are not opens handed over to the image cache
+    // (p9_attached_unhold). At 0 no name and no descriptor leads to the session, and
+    // the cache is told to let its idle images of it go.
+    int                          held;
     struct p9_client            *client;       // heap-allocated by create
     u8                          *recv_buf;     // heap-allocated; sized to msize
     size_t                       recv_cap;
@@ -212,8 +216,21 @@ struct Spoor *p9_attached_root_spoor(struct p9_attached *a);
 // by SYS_ATTACH_9P) also holds one ref. The construction ref (the one
 // returned by p9_attached_create) is the caller's; for SYS_ATTACH_9P it
 // is transferred to the root dev9p_priv's attached_owner stash.
+//
+// p9_attached_unhold: one reference turns into one only the image cache needs (its open
+// was handed over). It is dropped with p9_attached_unref_unheld, not p9_attached_unref.
+// The last holder to go, by either of p9_attached_unref and p9_attached_unhold, has the
+// cache drop the session's idle images (ARCH 21.12 part 7), which closes files: like the
+// last unref, it may sleep.
+// p9_attached_unheld: does nothing but such references hold the session? Once true it
+// stays true for every opener: a walk needs a holder's Spoor. (A fid the closer sends
+// off holds the session for that long, one that a late walk bound among them, and its
+// end asks the cache again.)
 void p9_attached_ref(struct p9_attached *a);
 void p9_attached_unref(struct p9_attached *a);
+void p9_attached_unhold(struct p9_attached *a);
+void p9_attached_unref_unheld(struct p9_attached *a);
+bool p9_attached_unheld(const struct p9_attached *a);
 
 // Install transport ownership (P5-stratumd-stub-bringup audit close F2).
 // Transfers ownership of `adapter` (which will be kfree'd on last unref)
