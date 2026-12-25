@@ -319,16 +319,17 @@ lc_pass "a letter and its mark are one character, and a syllable's parts one syl
 
 # The tile beside closes under a pointer that rests on it.
 key "meta_l+h"
-want {halcyond: session tile leaf=[0-9]+ spawned pid=[0-9]+[^\r\n]*/bin/ut} "a tile beside"
+regexp {leaf=([0-9]+)} [want {halcyond: session tile leaf=[0-9]+ spawned pid=[0-9]+[^\r\n]*/bin/ut} "a tile beside"] -> CLOSES
 settle 3
 key "meta_l+left"
 fill
-# The last place this tile is told, on another row.
-to $X [expr {$Y - 160}]
+# The last place this tile is told, on another row. It is the middle one of three now.
+to 640 [expr {$Y - 160}]
 key "meta_l+right"
 to 1180 $Y
-type "exit\n"
-want {halcyond: session tile leaf=[0-9]+ exited \(code 0\) -- closing} "the tile beside closes"
+# A shell that ends leaves its tile on the screen; the key takes the tile away.
+key "meta_l+shift+q"
+want "halcyond: tile $CLOSES (hung up|killed after the hangup grace)" "the tile beside closes"
 settle 2
 inject -p "dblclick left"
 set rested [selected $S "a click where the pointer rested reaches the tile that is there now"]
