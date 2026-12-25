@@ -1328,6 +1328,10 @@ then nothing ran it, and it went stale for nine days: f48fc214c made run-vm.sh
 declare an MSI controller for GICv3 under hvf, and the check still wanted none
 (fixed in 35af3e4ce). The operator put it in the build (vote M39, 2026-11-19).
 
+Beside it runs `tools/test-regen-halls-symtab.py`, under a stand-in compiler driver and symbol lister: the second
+link, which puts the symbol table into the kernel ([[sub-kernel-halls]]), has to end the build when it fails. Until
+2026-12-25 it did not, and a UBSan build that was over the linker's floor ended green with no ELF.
+
 ## The kernel test registry check (2026-10-28)
 
 `build_kernel` runs `tools/check-test-registry.py` after the cross-file

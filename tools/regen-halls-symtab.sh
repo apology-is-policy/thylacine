@@ -13,6 +13,8 @@
 # BEST-EFFORT: a missing llvm-nm / python3, or a generation failure, keeps the
 # existing (stub or prior) table and exits 0 -- symbolization is ergonomics,
 # never a build gate (HX-2 design, docs/HALLS-OF-EXTINCTION.md section 3).
+# A re-link that fails is no matter of symbols: the linker has taken the ELF of
+# the first link away, and the flat binary beside it is the old one. Exits 1.
 set -u
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -44,7 +46,10 @@ for pass in 1 2 3; do
     fi
     mv "$tmp" "$gen"
     echo "==> HX-2: regenerated in-kernel symbol table (pass $pass) -- re-linking"
-    cmake --build "$kbuild" $verbose
+    if ! cmake --build "$kbuild" $verbose || [[ ! -f "$elf" ]]; then
+        echo "==> HX-2: the re-link with the symbol table failed: there is no kernel in $kbuild" >&2
+        exit 1
+    fi
 done
 echo "==> HX-2: WARNING symbol table did not converge in 3 passes (using last)" >&2
 exit 0
