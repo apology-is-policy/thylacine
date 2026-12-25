@@ -1,0 +1,161 @@
+#!/usr/bin/expect -f
+# nora-size -- nora asks the terminal how large it is, and takes a late or broken-up answer too.
+#
+# On the serial console there is no other way to know: nora writes ESC[6n and reads ESC[<rows>;<cols>R
+# back (kaua::query). It waits 150 ms. A real terminal's answer can come later, or in pieces, with
+# the line quiet between them. An editor that takes such an answer for keys draws at 80x24 for good.
+#
+#   (a) an answer in one piece, one byte at a time, too late, too late and one byte at a time, with
+#       its escape alone in front, and with its first half in time and the other half too late:
+#       nora draws its last rows where the terminal has them and its status up to the right edge,
+#       and no byte of the answer is a key
+#   (b) a key held down for 3 s, and 1000 keys at once, are all in the file
+#   (c) the same at the shell's own line, and a line typed behind 300 arrows, ahead of a program
+#       that is still printing, is whole
+#
+# An escape that stands alone for 50 ms is the Escape key and what follows it is text. That is the
+# editor's rule (kaua::intake), so the pause behind it is 10 ms here.
+#
+# The machine has no display. With one the console's renderer answers too, with the size of its own
+# screen, and nora has whichever came last. HVF, because that is where people use it.
+
+set ::env(THYLACINE_ACCEL) hvf
+set ::env(THYLACINE_DISPLAY) console
+
+source [file join [file dirname [info script]] lib.exp]
+
+lc_require_image {shell}
+
+set LEAVE "\x1b\[?1049l"
+set ROWS 40
+set COLS 120
+
+# Reads what the guest writes for `ms`, so that its line never waits for this script.
+proc pump {ms} {
+    global timeout
+    set end [expr {[clock milliseconds] + $ms}]
+    set was $timeout
+    set timeout 0
+    while {[clock milliseconds] < $end} {
+        expect {
+            -re {EXTINCTION:} { lc_extinction_fail "extinction while keys come" }
+            -re {.+}          { }
+            timeout           { }
+            eof               { lc_fail "the guest is gone while keys come" }
+        }
+        after 3
+    }
+    set timeout $was
+}
+
+proc hold {key n} {
+    for {set i 0} {$i < $n} {incr i} {
+        lc_raw_send $key "a key held down"
+        pump 33
+    }
+}
+
+# The whole of a run of x between two Qs on a line of its own: what the shell wrote, not its editor.
+proc all_there {n what} {
+    lc_within 20 {
+        -re {\nQ(x*)Q\r}  { set got [string length $expect_out(1,string)] }
+        -re {EXTINCTION:} { lc_extinction_fail "extinction: $what" }
+        timeout           { lc_fail "$what: the shell does not answer" }
+        eof               { lc_fail "$what: the guest is gone" }
+    }
+    if {$got != $n} { lc_fail "$what: $got keys of $n arrived" }
+    lc_step "$what: $n of $n"
+}
+
+proc answer {form} {
+    set a "\x1b\[$::ROWS;${::COLS}R"
+    switch -- $form {
+        whole      { lc_raw_send $a $form }
+        slow       { foreach c [split $a ""] { lc_raw_send $c $form; after 8 } }
+        late       { pump 400; lc_raw_send $a $form }
+        late-slow  { pump 400; foreach c [split $a ""] { pump 12; lc_raw_send $c $form } }
+        late-head  { pump 400; lc_raw_send "\x1b" $form; pump 10; lc_raw_send [string range $a 1 end] $form }
+        halves     { lc_raw_send [string range $a 0 3] $form; pump 300; lc_raw_send [string range $a 4 end] $form }
+        default    { lc_fail "no such form of answer: $form" }
+    }
+}
+
+# nora is up and has drawn one of its last two rows where a terminal of this size has them.
+proc open_nora {file form} {
+    lc_send "nora $file"
+    lc_expect "\x1b\[6n" "nora asks how large the terminal is"
+    answer $form
+    lc_within 10 {
+        -re "\x1b\\\[($::ROWS|[expr {$::ROWS - 1}]);\[0-9\]+H" { }
+        -re {EXTINCTION:} { lc_extinction_fail "extinction as nora starts" }
+        timeout           { lc_fail "nora does not take the size from an answer that comes $form" }
+        eof               { lc_fail "the guest is gone as nora starts" }
+    }
+}
+
+# An escape with a character right behind it is one key: the pause ends the insertion.
+proc write_and_leave {} {
+    lc_raw_send "\x1b" "the end of the insertion"
+    pump 200
+    lc_raw_send ":wq\r" "write and quit"
+    lc_expect $::LEAVE "nora has left"
+}
+
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+
+# The shell asks too, once, for its own lines. This answer comes when it comes, and is no key either.
+lc_expect "\x1b\[6n" "the shell asks how large the terminal is"
+answer whole
+lc_send "echo after-the-answer | tr a-z A-Z"
+lc_expect_re {\nAFTER-THE-ANSWER\r} "the shell read its own line, and nothing in front of it"
+
+foreach form {whole slow late late-slow late-head halves} {
+    lc_send "echo alpha > text"
+    open_nora text $form
+    lc_raw_send "i" "insert"
+    pump 80
+    lc_raw_send "Z" "one letter"
+    # The status row ends with the cursor's column, and that is all of it that changes there.
+    lc_expect "\x1b\[$ROWS;[expr {$COLS - 1}]H" "nora draws up to the right edge after an answer that comes $form"
+    pump 40
+    write_and_leave
+    lc_send "echo TEXT-$form | tr A-Z a-z; cat text"
+    lc_within 20 {
+        -re "\ntext-$form\[\r\n\]+(\[^\r\n\]*)\r" { set got $expect_out(1,string) }
+        timeout { lc_fail "no text after an answer that comes $form" }
+    }
+    if {$got ne "Zalpha"} { lc_fail "an answer that comes $form was read as keys: the text is \[$got\]" }
+}
+lc_pass "nora-size: the size is taken from an answer in one piece, in pieces and too late, and no byte of it is a key"
+
+foreach {n what} {90 "a key held down" 1000 "1000 keys at once"} {
+    open_nora keys$n whole
+    lc_raw_send "iQ" "insert"
+    if {$n == 1000} {
+        lc_raw_send [string repeat x $n] $what
+        pump 2000
+    } else {
+        hold x $n
+    }
+    lc_raw_send "Q" "the last letter"
+    pump 40
+    write_and_leave
+    lc_send "cat keys$n"
+    all_there $n "nora, $what"
+}
+lc_pass "nora-size: every key held down or sent at once is in the file"
+
+lc_raw_send "echo Q" "the start of a line"
+hold x 90
+lc_raw_send "Q\r" "its end"
+all_there 90 "the shell, a key held down"
+hold "\x1b\[B" 60
+for {set i 0} {$i < 3} {incr i} {
+    lc_raw_send [string repeat "\x1b\[B" 300] "300 arrows at once"
+    lc_send "ls -l /bin"
+    lc_send "echo Q[string repeat x 200]Q"
+    all_there 200 "the shell, behind 300 arrows and a program that prints"
+}
+lc_pass "nora-size: the shell has every key held down, and the whole of a line typed behind 300 arrows"
+lc_quit

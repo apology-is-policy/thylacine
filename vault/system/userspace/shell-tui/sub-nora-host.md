@@ -84,7 +84,10 @@ so a garbled reply cannot drive a huge allocation, and falling back to a fixed
 80x24 when nothing answers. A reply that arrives *after* the deadline is not
 lost: the input source delivers a late unsolicited report as a resize event, and
 the loop applies it — the steady-state backstop for a slow serial link under
-hypervisor emulation, where the launch probe alone was not enough.
+hypervisor emulation, where the launch probe alone was not enough. `nora-size.exp`
+is the witness on a guest without a display: it answers in one piece, a byte at a time,
+too late, and with the halves on both sides of the deadline, and looks at rows and columns. With a display the console's
+renderer answers as well, and the editor has the size of whichever answer came last.
 
 Live resize has a second source: the console posts a note when the renderer
 reweaves, and the loop re-reads the authoritative geometry file. On a serial

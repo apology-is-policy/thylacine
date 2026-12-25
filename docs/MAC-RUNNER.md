@@ -571,22 +571,21 @@ system unless the user grants that permission (optional "full grab" setting).
 **H1. freeze-172 / flood-174** (`tree:tools/interactive/freeze-172.exp:1-12`,
 `flood-174.exp:1-10`): both were GUEST bugs on the serial path (PL011 ICR cleared after the
 FIFO drain; the 256-byte cons ring dropping under a flood), both FIXED; the scenarios are
-pinned to TCG because TCG's serialised vCPU makes the burst deterministic
-(`tree:docs/TOOLING.md:709-710`). The product's keyboard is virtio-input, not PL011, so
-the live twin is the open bug "keys are lost behind a client's GPU queue" (OPEN-BUGS
-2026-11-05, corona's): Lictor's one thread drains the input eventq once per serve pass, so
-a client with GPU work queued delays the drain, QEMU drops a whole report when the queue
-is full and tells nobody, and a lost release leaves a key held and parks the seat. A
-first fix (eventq 16 -> 64 plus releasing every held key when the queue runs low) did NOT
-end it: measured on thyla-pi 2026-11-05, 6 of 9 command lines arrived whole behind a
-60-deep chain and the ring read 0 free of 64 three times. It is open, and a Mac app makes
-it a daily bug: every keystroke crosses this path. Route: guest (corona and Lictor),
-gated by M-9.
+pinned to TCG because TCG's serialised vCPU makes the burst deterministic. Under HVF a key
+held for 10 s and floods of 300 arrows lose nothing (M-2). The product's keyboard is
+virtio-input, not PL011, and there the twin was "keys are lost behind a client's GPU queue":
+Lictor's one thread drained the input eventq once per serve pass, so a client with GPU work
+queued delayed the drain, QEMU drops a whole report when the queue is full and tells nobody,
+and a lost release leaves a key held and parks the seat. A deeper eventq did not end it
+(thyla-pi 2026-11-05: 6 of 9 command lines whole behind a 60-deep chain). A thread of its own
+for the input devices did (`usr/lictor/src/backend/intake.rs`, GPU-DESIGN 4.5.15). M-9 is
+its measurement on the Mac.
 
-**H2. nora-demo** (`tree:tools/interactive/nora-demo.exp:15-16`): "nora's launch CPR
-handshake is reliable on TCG and breaks under HVF (bug_nora_hvf_cpr_handshake)". A guest
-race exposed by HVF's real parallelism. Route: guest (owned under that memory file; a race
-to be hunted per CLAUDE.md, not avoided by TCG).
+**H2. nora's size.** nora asks the terminal how large it is and reads the answer. Under HVF the
+answer comes in pieces, with the line quiet between them, and an editor that gave up at the
+first quiet moment stayed at 80x24 and could read the rest as keys. FIXED in the guest
+(2026-06-15, `usr/lib/kaua/src/{query,input}.rs`), and proven under HVF on 2026-12-25 (M-2,
+`tools/interactive/nora-size.exp`).
 
 **H3. A QEMU-side HVF hang exists and UTM fixed it**: the WFI lost-kick race (C2) "stalls
 guest interrupts indefinitely and hangs pause_all_vcpus() on guest reset". Read again in
@@ -1411,11 +1410,12 @@ to print the ID registers from a scratch vCPU); it costs seconds per machine.
 
 | symptom in the tree | nature | route | gate |
 |---|---|---|---|
-| "HVF wedges on a mere held key" (freeze-172/flood-174 pinned to TCG) | fixed guest PL011/cons bugs; the live twin is keys lost behind a client's GPU queue (H1), OPEN | guest: corona's and Lictor's (a deeper eventq did not end it); also run both .exp forced-HVF under the in-kernel GIC | M-9 |
-| nora-demo breaks under HVF (CPR handshake) | guest race exposed by real SMP | guest: hunt it (elusive-bug-hunt; `bug_nora_hvf_cpr_handshake`) | M-2 |
-| GICv2 only under HVF | a GUEST bug: a post-indexed store to `GICD_ICFGR` that no hypervisor can emulate (D1a) | fixed in the kernel (`arch/arm64/mmio.h` everywhere, gated); GICv3 now runs under HVF on QEMU 10.0.2 (emulated, ITS) and 11.1.3 (in-kernel, GICv2m with `its=auto`) | M-1, done; owed: `run-vm.sh` declares `thylacine.msi` for GICv3 under HVF so the MSI tests stop skipping there |
+| a key held down wedges the serial console (freeze-172/flood-174 pinned to TCG) | guest PL011/cons bugs, fixed; nothing is lost under HVF | done; `nora-size.exp` holds keys down under HVF | M-2 |
+| keys lost behind a client's GPU queue (H1) | the guest drained its input devices between GPU waits | done: an input thread in Lictor | M-9 |
+| nora at 80x24, with stray keys (H2) | the guest gave up on an answer that came in pieces | done; `nora-size.exp` | M-2 |
+| GICv2 only under HVF | a GUEST bug: a post-indexed store to `GICD_ICFGR` that no hypervisor can emulate (D1a) | fixed in the kernel (`arch/arm64/mmio.h` everywhere, gated); GICv3 now runs under HVF on QEMU 10.0.2 (emulated, ITS) and 11.1.3 (in-kernel, GICv2m with `its=auto`), and `run-vm.sh` declares `thylacine.msi` there | M-1, done |
 | QEMU aborts on an access it cannot decode | `assert(isv)` in the fork's base (H4) | fork patch: report it and inject an external abort into the guest | M-2 |
-| an unexplained HVF hang, if one recurs | UTM's WFI lost-kick race (H3) | carry UTM's hvf.c patch; re-run every wedge repro with it | M-2 |
+| QEMU waits for ever for a vCPU, or a vCPU stands still | two defects of Hypervisor.framework, seen and reproduced; UTM's WFI race is gone upstream (H3) | done: the fork's patches 0006 and 0007 (4.6) | `leave.py` |
 
 ## 7. Scripture and coordination owed (before the code each item governs)
 
@@ -1496,6 +1496,16 @@ M-2 **The HVF wedge class under the new GIC.** Run `freeze-172.exp`, `flood-174.
 `nora-demo.exp` with `THYLACINE_ACCEL=hvf` on the M-1 build, 10 boots each; then apply
 UTM's WFI-kick patch and repeat. Verdict per scenario: pass count, and for nora a
 reproduction log of the CPR handshake race (a hunt, not a count).
+**Ran 2026-12-25** on QEMU 11.1.3 with its emulated GICv2, and the short form, `nora-size.exp`, on
+the fork with the in-kernel GICv3 too. Both faults were one of a key press or of one start of nora,
+so a guest that repeats those says more than ten boots. Nothing was lost of a key held for 10 s (300
+of 300), of 300 and 1000 keys at once, of 200 typed ahead of a program that prints (ten times),
+behind 20 floods of 80 and 20 of 300 arrows, or in nora. nora asked for the size of the terminal 48
+times and was answered in one piece, a byte at a time, 400 ms late, late and a byte at a time, late
+with the escape alone in front, and with the halves on both sides of its deadline: it took the size
+48 times and read no byte of an answer as a key. The same nora with the input code of before June
+took it 10 times. It lost 6 of 8 late answers that were sent in one piece: under HVF the line goes
+quiet between two bytes by itself.
 
 M-3 **D-Bus p2p + Unix.Map on macOS.** `-display dbus,p2p=on` + a 150-line zbus client
 (socketpair, `getfd`/`add_client` over QMP with SCM_RIGHTS, `RegisterListener`,
@@ -1648,6 +1658,13 @@ M-9 **Input under load.** 120 Hz host autorepeat of a held key into a guest with
 GPU-busy client (H1's repro) on whatever fix corona's arc has by then. Verdict: lost
 keys and lost releases (counts), seat parked or not. Also Cmd-Tab/Cmd-H/Cmd-Q routing in fullscreen with the
 presentation options, with and without the optional event tap.
+**Ran 2026-12-25, the part with the busy GPU** (`ls-graphical-keys-behind.exp` on the fork, 11.1.4
+with virgl on ANGLE and the in-kernel GICv3; the keys come over QMP at 30 ms a character, which is
+faster than a person). Every command line arrived whole: 6 of 6 with no client, 12 of 12 behind a
+queue that is kept full for 60 s, 8 of 8 behind one with reads of the screen in it. The display's
+synchronous commands missed their 500 ms 27 and 12 times meanwhile, and the queue of input events
+never ran low. A physical key's autorepeat through the app, and the routing of the Command keys,
+are not in this.
 
 M-10 **Suspend/resume and sleep.** `migrate "exec:cat > state"` under the in-kernel GIC
 (vGIC vmstate), `-incoming` restore; the guest's monotonic and wall clocks before/after a
