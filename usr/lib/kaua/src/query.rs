@@ -145,9 +145,8 @@ pub fn terminal_size(timeout_ms: u32) -> ProbeResult {
     use crate::encode::{PARK_CURSOR_FAR, REQUEST_CURSOR_POS, RESTORE_CURSOR, SAVE_CURSOR};
     use libthyla_rs::io::{stdout, Write};
 
-    // On a pts slave the data fd polls as always readable (kernel/dev9p_poll.c),
-    // so a read would wait for a reply or a key past the deadline: the probe
-    // polls the ready sibling, as kaua::source does, and hands it on.
+    // On a pts slave the deadline is kept by a poll of the ready sibling, as
+    // kaua::source keeps it, and the source is handed that file on.
     let ready = crate::source::pts_ready_fd();
     if let Some(size) = read_winsize() {
         return ProbeResult {

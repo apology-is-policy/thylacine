@@ -233,10 +233,18 @@ control -- a fresh reserve lands at the first base again -- is unchanged.
 ## `under`: a program in an account with a limit (2026-12-25)
 
 `capacity-probe under <program> [argument...]` makes a child account, runs the program in it and takes its limit from
-lines on its own input: `room N` sets the allocation class's limit N MiB above what is taken now, `room -N` below it,
-`room all` lifts it. `window` opens a window of the probe's own, whose pixels are on no account below, and `no window`
+lines on its own input, which has to be a terminal: ut gives a program that it runs from the console an input that has
+ended, so the scenarios start it as `ptyhost /bin/capacity-probe under ...`. `room N` sets the allocation class's limit
+N MiB above what is taken now, `room -N` below it, `room all` lifts it. `window` opens a window of the probe's own, whose pixels are on no account below, and `no window`
 closes it. `free N` leaves the machine's pool N MiB: the probe gives back what it held and attaches blocks of 16 MiB
 and less, each committed whole, until the headroom of its own account, which has no limit, is less than 1 MiB above
-that. It says what is left and the pressure level; `free all` gives everything back. It ends with the program and its
-status. It is the one way to narrow a whole session, whose own account only login can limit; `ls-halcyon-relief.exp`
-and `ls-halcyon-under-pressure.exp` run `halcyond --session` with it.
+that. It says what is left and the pressure level; `free all` gives everything back. `footprint` says what the account
+has taken, what that was at most since the last such line, looked at each tenth of a second, and what `/ctl/memory`
+has free in the whole machine. It ends with the program and its
+status. It is the one way to narrow a whole session, whose own account only login can limit; `ls-halcyon-relief.exp`,
+`ls-halcyon-under-pressure.exp` and `ls-halcyon-footprint.exp` run `halcyond --session` with it.
+
+`capacity-probe session` says what account it is on, what that has taken and what it may still have, in KiB, on its
+output and on the serial line. `capacity-probe hold N` attaches N MiB, sets N more aside at the root file system's
+connection, which all sessions share, says the same line and stays until it is ended; it looks at its bytes each
+second. joey uses both to look at four sessions at once ([[sub-stratum-boot]]).

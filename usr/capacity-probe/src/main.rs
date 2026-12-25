@@ -40,9 +40,9 @@ use libthyla_rs::{
     t_account, t_account_child, t_account_query, t_account_query_of, t_account_set_limits,
     t_burrow_attach, t_burrow_detach, t_burrow_protect, t_burrow_reserve, t_close, t_execve,
     t_getpid, t_handle_flags_get, t_handle_flags_set, t_open, t_pipe, t_poll, t_putstr, t_read,
-    t_spawn_full_argv, t_wait_pid_for, t_write, TPollFd, TSpawnArgs, TSpawnExtAccount,
-    T_BURROW_PROT_READ, T_BURROW_PROT_WRITE, T_ORDWR, T_OREAD, T_POLLIN, T_SPAWN_EXT_ACCOUNT,
-    T_WALK_OPEN_FROM_ROOT,
+    t_spawn_full_argv, t_voucher_create, t_wait_pid_for, t_write, TPollFd, TSpawnArgs,
+    TSpawnExtAccount, T_BURROW_PROT_READ, T_BURROW_PROT_WRITE, T_ORDWR, T_OREAD, T_POLLIN,
+    T_SPAWN_EXT_ACCOUNT, T_WALK_OPEN_FROM_ROOT,
 };
 use tapestry::Surface;
 
@@ -623,11 +623,7 @@ fn account_debug_legs(h: u32, made: u64) -> i64 {
 // or below it for a negative N, and `room all` for no limit.
 fn set_room(h: u32, made: u64, line: &[u8]) -> bool {
     let Some(room) = line.strip_prefix(b"room ") else { return false };
-    let mut q = AccountQuery::default();
-    if t_account_query_of(h as i32, made, &mut q) != 0 {
-        return false;
-    }
-    let taken = q.c[CLASS_ALLOC as usize].used + q.c[CLASS_ALLOC as usize].reserved;
+    let Some(taken) = taken_of(h, made) else { return false };
     let mib = |n: &[u8]| parse_num(n).and_then(|n| n.checked_mul(MIB));
     let limit = match room {
         b"all" => Some(ACCOUNT_LIMIT_NONE),
@@ -696,7 +692,7 @@ fn leave_free(held: &mut alloc::vec::Vec<(u64, u64)>, line: &[u8]) -> bool {
 // `capacity-probe under <program> [argument...]`: runs it in an account of its own, whose limit
 // comes by lines on this program's input. A scenario narrows a whole session with it. The line
 // `window` opens one of this program's own, whose pixels are on no account below, and `no window`
-// closes it. What `free` holds is on no account below either.
+// closes it. What `free` holds is on no account below either. `footprint` says what the account takes.
 fn under_mode<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> i64 {
     let mut made = 0u64;
     let h = t_account_child(ACCOUNT_SELF, 0, &mut made);
@@ -722,7 +718,9 @@ fn under_mode<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> i64 {
     let mut window = None;
     let mut held = alloc::vec::Vec::new();
     let mut input = true;
+    let mut most = 0u64;
     loop {
+        most = most.max(taken_of(h, made).unwrap_or(0));
         match child.try_wait() {
             Ok(Some(s)) => return s.code().unwrap_or(1) as i64,
             Ok(None) => {}
@@ -752,6 +750,7 @@ fn under_mode<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> i64 {
                         window.is_some()
                     }
                     b"no window" => window.take().is_some(),
+                    b"footprint" => say_footprint(h, made, &mut most),
                     other => set_room(h, made, other) || leave_free(&mut held, other),
                 };
                 if !done {
@@ -766,6 +765,89 @@ fn under_mode<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> i64 {
                 line.clear();
             }
         }
+    }
+}
+
+// What the account has taken, in bytes, what it set aside included. None once it cannot be asked.
+fn taken_of(h: u32, made: u64) -> Option<u64> {
+    let mut q = AccountQuery::default();
+    let ok = t_account_query_of(h as i32, made, &mut q) == 0;
+    ok.then(|| q.c[CLASS_ALLOC as usize].used + q.c[CLASS_ALLOC as usize].reserved)
+}
+
+// The line `footprint`: what the account has taken now and, seen each tenth of a second, at most
+// since the last such line, and what the whole machine has free, the kernel's own memory counted.
+fn say_footprint(h: u32, made: u64, most: &mut u64) -> bool {
+    let mut buf = [0u8; 1024];
+    let Some(now) = taken_of(h, made) else { return false };
+    let Some(n) = read_path(b"/ctl/memory", &mut buf) else { return false };
+    let Some(free) = field(&buf[..n], b"free:") else { return false };
+    t_putstr(&alloc::format!(
+        "capacity-probe: under footprint: {} KiB taken, {} at most, {} free\n",
+        now >> 10,
+        now.max(*most) >> 10,
+        free * PAGE >> 10
+    ));
+    *most = 0;
+    true
+}
+
+// What the program's account has taken, and what it may still have, in KiB, on the program's own
+// output, for a reader that has no serial line, and on that line too.
+fn say_memory(mode: &str) -> i64 {
+    let mut q = AccountQuery::default();
+    let rc = t_account_query(&mut q);
+    if rc != 0 {
+        return fail_rc("session-query", rc, 0);
+    }
+    let alloc = &q.c[CLASS_ALLOC as usize];
+    let line = alloc::format!(
+        "capacity-probe: {mode} account={} taken={} left={}\n",
+        q.h.incarnation,
+        (alloc.used + alloc.reserved) >> 10,
+        q.headroom >> 10
+    );
+    t_putstr(&line);
+    if unsafe { t_write(1, line.as_ptr(), line.len()) } != line.len() as i64 {
+        return fail("session-output");
+    }
+    0
+}
+
+// `capacity-probe hold <N>`: N MiB of its own and N more set aside at the root file system's
+// connection, which every session shares, until something ends it. It looks at its bytes each
+// second and ends by itself only if one is another.
+fn hold_mode(mib: u64) -> i64 {
+    let Some(bytes) = mib.checked_mul(MIB).filter(|&b| b != 0) else { return fail("hold-what") };
+    let root = unsafe { t_open(T_WALK_OPEN_FROM_ROOT, b"/".as_ptr(), 1, T_OREAD) };
+    if root < 0 {
+        return fail_rc("hold-root", root, 0);
+    }
+    let mut id = 0u64;
+    let rc = t_voucher_create(ACCOUNT_SELF, 0, root as i32, bytes, &mut id);
+    if rc != 0 {
+        return fail_rc("hold-set-aside", rc, 0);
+    }
+    let mut pieces = alloc::vec::Vec::new();
+    for _ in 0..mib {
+        let va = unsafe { t_burrow_attach(MIB) };
+        if va <= 0 {
+            return fail_rc("hold-attach", va, 0);
+        }
+        pieces.push(va as u64);
+    }
+    let words = || pieces.iter().flat_map(|&va| (0..MIB / PAGE).map(move |p| (va + p * PAGE) as *mut u64));
+    for w in words() {
+        unsafe { write_volatile(w, PATTERN ^ w as u64) };
+    }
+    if say_memory("hold") != 0 {
+        return 1;
+    }
+    loop {
+        if words().any(|w| unsafe { read_volatile(w) } != PATTERN ^ w as u64) {
+            return fail("hold-bytes");
+        }
+        let _ = sleep(Duration::from_millis(1000));
     }
 }
 
@@ -1387,6 +1469,15 @@ pub extern "C" fn rs_main() -> i64 {
         return match (limit, past) {
             (Some(l), Some(p)) => account_own_mode(l, p),
             _ => 21,
+        };
+    }
+    if mode == Some(&b"session"[..]) {
+        return say_memory("session");
+    }
+    if mode == Some(&b"hold"[..]) {
+        return match args.next().and_then(parse_num) {
+            Some(mib) => hold_mode(mib),
+            None => 35,
         };
     }
     if mode == Some(&b"account-wait"[..]) {

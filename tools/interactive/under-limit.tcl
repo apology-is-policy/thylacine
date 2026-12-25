@@ -123,9 +123,11 @@ proc instrument_or_skip {} {
         exit 77
     }
 }
-# Starts the session from the console's shell. The panes of the terminals it comes up with.
+# Starts the session from the console's shell, on a terminal of the probe's own: that shell gives a
+# program it runs an input that has ended, and the probe takes its lines from there. The panes of the
+# terminals the session comes up with.
 proc session_under_a_limit {} {
-    lc_send "capacity-probe under /bin/halcyond --session"
+    lc_send "ptyhost /bin/capacity-probe under /bin/halcyond --session"
     set first [terminal "the session's first terminal"]
     lc_within 40 {
         -re {halcyond: session up \d+x\d+ px[\r\n]} { lc_step "the session is up, in an account of its own" }

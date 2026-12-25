@@ -3950,6 +3950,91 @@ static int registry_probe_finish(struct registry_login_probe *p) {
     p->pid = -1;
     return rc > 0 && status == 0 ? 0 : -1;
 }
+// Users' memory, side by side (SHARED-MEMORY-ACCOUNTING 20). What `capacity-probe` says of the
+// account that a session is on, in KiB.
+struct session_memory { long account, taken, left; };
+#define SESSION_SLACK_KIB 8192L     // what a session at rest may take or give back meanwhile
+#define MACHINE_SLACK_KIB 32768L    // and the whole machine, whose file cache is in the same pool
+// Runs `command` in the session, and reads the line that starts with `says` and three numbers.
+static int session_memory(struct registry_login_probe *p, const char *command, const char *says,
+                          struct session_memory *m) {
+    size_t len = 0, matched = 0;
+    long numbers[3] = {0, 0, 0};
+    int at = -1, digits = 0;        // the number that is being read, and how many digits it has
+    while (command[len]) len++;
+    if (registry_probe_send(p, command, len) < 0) return -1;
+    for (int turns = 0; turns < 120; turns++) {
+        struct pollfd pf = {.fd = (int)p->output, .events = POLLIN, .revents = 0};
+        long n = t_poll(&pf, 1, 500);
+        if (n < 0) return -1;
+        if (!n) continue;
+        unsigned char buf[256];
+        long got = t_read(p->output, buf, sizeof(buf));
+        if (got <= 0) return -1;
+        for (long j = 0; j < got; j++) {
+            unsigned char c = buf[j];
+            if (says[matched]) {
+                matched = c == (unsigned char)says[matched] ? matched + 1 : c == (unsigned char)says[0];
+                if (!says[matched]) at = 0;
+            } else if (c >= '0' && c <= '9' && digits < 16) {
+                numbers[at] = numbers[at] * 10 + (c - '0');
+                digits++;
+            } else if (digits) {
+                digits = 0;
+                if (++at < 3) { if (c == '\n') return -1; continue; }
+                m->account = numbers[0]; m->taken = numbers[1]; m->left = numbers[2];
+                return 0;
+            } else if (c == '\n') {
+                return -1;
+            }
+        }
+    }
+    return -1;
+}
+static int sessions_failed(const char *what, long got) {
+    char num[24];
+    t_putstr("joey: sessions beside each other FAILED: "); t_putstr(what);
+    t_putstr(", "); t_putstr(itoa_dec(got, num, sizeof(num))); t_putstr("\n");
+    return -1;
+}
+// `ps` holds michael, cora, susan and michael again, each logged in by /bin/login. Two of them take
+// memory and set as much aside. It is on their own accounts and on nobody else's, and cora's logout,
+// with a program that still holds it, gives it back.
+static int sessions_beside_each_other(struct registry_login_probe *ps) {
+    static const char ask[] = "capacity-probe session\r", session[] = "capacity-probe: session account=";
+    static const char hold[] = "capacity-probe: hold account=";
+    static const long takes[4] = {2 * 32 * 1024L, 2 * 64 * 1024L, 0, 0};
+    struct session_memory was[4], now[4], m;
+    for (int i = 0; i < 4; i++) {
+        if (session_memory(&ps[i], ask, session, &was[i])) return sessions_failed("no word from session", i);
+        // 1 is the root and 2 the system cache, which no session is on.
+        if (was[i].account <= 2) return sessions_failed("a session on a static account", was[i].account);
+        for (int j = 0; j < i; j++)
+            if (was[j].account == was[i].account) return sessions_failed("two sessions on account", was[i].account);
+    }
+    if (session_memory(&ps[1], "capacity-probe hold 64 &\r", hold, &m)) return sessions_failed("64 MiB not had by session", 1);
+    if (session_memory(&ps[0], "capacity-probe hold 32 &\r", hold, &m)) return sessions_failed("32 MiB not had by session", 0);
+    for (int i = 0; i < 4; i++) {
+        if (session_memory(&ps[i], ask, session, &now[i])) return sessions_failed("no word meanwhile from session", i);
+        if (now[i].account != was[i].account) return sessions_failed("another account than before", now[i].account);
+        long off = now[i].taken - was[i].taken - takes[i];
+        if (off < -SESSION_SLACK_KIB || off > SESSION_SLACK_KIB)
+            return sessions_failed(takes[i] ? "what a session took is not on its account, off by KiB"
+                                            : "a session at rest pays for another, KiB", off);
+    }
+    long gone = was[2].left - now[2].left;
+    if (gone < takes[0] + takes[1] - MACHINE_SLACK_KIB) return sessions_failed("the machine has not less, KiB", gone);
+    if (registry_probe_finish(&ps[1])) return sessions_failed("the logout of session", 1);
+    if (session_memory(&ps[2], ask, session, &m)) return sessions_failed("no word after a logout from session", 2);
+    long back = m.left - now[2].left;
+    if (back < takes[1] - MACHINE_SLACK_KIB) return sessions_failed("a logout gave back KiB", back);
+    if (session_memory(&ps[0], ask, session, &m)) return sessions_failed("no word after a logout from session", 0);
+    long off = m.taken - now[0].taken;
+    if (off < -SESSION_SLACK_KIB || off > SESSION_SLACK_KIB)
+        return sessions_failed("another's logout changed an account by KiB", off);
+    t_putstr("joey: four sessions, four accounts; each pays for its own memory and a logout returns it\n");
+    return 0;
+}
 static int registry_login_overlap(void) {
     struct registry_login_probe ps[4];
     for (int i = 0; i < 4; i++) ps[i].pid = ps[i].input = ps[i].output = -1;
@@ -3963,6 +4048,7 @@ static int registry_login_overlap(void) {
     t_putstr("joey: D7 three distinct login sessions simultaneously ready\n");
     if (registry_probe_start(&ps[3], a, sizeof(a)-1)) goto done;
     t_putstr("joey: D7 second same-user session ready\n");
+    if (sessions_beside_each_other(ps)) goto done;
     if (registry_probe_finish(&ps[3])) goto done;
     // The surviving login must retain its home/DEK and ability to execute.
     static const char check[] = "echo d7-survived > /home/michael/d7-survived\rcat /home/michael/d7-survived | tr a-z A-Z\r";

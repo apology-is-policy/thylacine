@@ -23,6 +23,28 @@ needed the operator.
 
 ---
 
+## 2026-12-25 (corona, 21:40Z-21:58Z): two sessions side by side and a long run have a check, and two scenarios were deaf
+
+Opus 5.6. **Nothing here has run in a guest.** Section 20 of the memory design had two rows with nothing in them.
+
+- **The find first (S29-523): both pressure scenarios would have failed at their first line.** They narrow the session by lines
+  typed to `capacity-probe under`, which the console's shell runs. That shell gives an ordinary program an input that has
+  already ended (`exec_external`), so the probe heard nothing. I met it while looking for a way to talk to a program
+  in a login over a pipe, where the same holds. The probe is started as `ptyhost /bin/capacity-probe under ...` now.
+- **Why 67 planted faults had not shown it:** the scripted guests answered the lines themselves. They stood in for the shell and did
+  not have its rule. With the rule in them both scenarios went red at once, and are green with the cure. All their faults ran again.
+- **Two sessions can stand side by side after all**, though one display and one console make it look otherwise: joey's boot check
+  already holds four logins open over pipes, three users and one of them twice. It asks each for its account now, has two of them
+  take memory and set as much aside, and logs one out with the memory still held. Run on the host over mocked logins: 17 broken systems,
+  each said by its own message, and 12 faults in the check itself.
+- **A long run** is `ls-halcyon-footprint.exp`: 30 rounds of ordinary use after five that fill the caches, then two minutes of rest. The
+  first five counted rounds are held against the last five, so with 30 of them a loss of about 40 KiB a round is seen and a smaller one is not. Its bounds are
+  chosen. The first run gives the numbers to set them by.
+
+What two users share at the compositor stays untested: one seat shows one session.
+
+---
+
 ## 2026-12-25 (corona, 21:33Z-21:36Z): the picture viewer gives its pixels back while it is hidden (S29-514, first half)
 
 Opus 5.6. **Not run in a guest.** Until now only a session's own terminals did; a `gallery` left on another workspace held three buffers of its

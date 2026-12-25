@@ -3,8 +3,8 @@
 # tile there was no memory for gets its pixels once memory comes back, and what cannot have
 # any says so and leaves the session standing.
 #
-# `capacity-probe under` runs the session's compositor in an account of its own, from the
-# console's shell, and narrows it by lines on the console: `room N` leaves it N MiB above
+# `capacity-probe under` runs the session's compositor in an account of its own, on a terminal that
+# `ptyhost` makes from the console's, and narrows it by lines typed there: `room N` leaves it N MiB above
 # what it has taken, and never less than that has here: a program over its limit is ended
 # at the next page it touches. A full tile at 1280x800 has three pictures, about 10 MiB, and the
 # session leaves itself two and a half whenever it asks for one: each time one has its pixels after a

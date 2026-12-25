@@ -1414,12 +1414,12 @@ The production gate, which needs guests, has less:
 
 | section 10 asks for | what there is |
 | --- | --- |
-| multiple users | `ls-session-account` has one session's account; two sessions beside each other: nothing |
+| multiple users | `ls-session-account` has one session's account. joey's boot check has four logins at once, three users and one of them twice (`sessions_beside_each_other`): each on an account of its own, what a session holds and sets aside on that one alone, and a logout with all of it still held gives it back (not run). One seat shows one session, so no two of them meet at the compositor; two accounts do, in `ls-halcyon-relief`, where the probe's window opens while the session has no room |
 | retained old generations, resize, hide and reveal storms | `tapestry-storage`, `tile-follow`; a storm under a limit: `ls-halcyon-relief` changes the workspace forty times at once and reads the account before and after; `ls-halcyon-under-pressure` hides and shows a program that is not the session (not run) |
 | multiple resolutions and the backend's limits | `ls-halcyon-relief` at 1280x800 and `ls-halcyon-under-pressure` at 1920x1080 read the account (neither run); the backend's limits: nothing |
 | the SAK under memory pressure | `ls-halcyon-under-pressure`: F10 while a tile waits at its session's limit, and with 24 MiB left in the machine, of which the key's check takes 16 (not run) |
 | a service that crashes and restarts | `ls-halcyon-session-rebuild` for the compositor, without a limit; `ls-halcyon-under-pressure` under one that no tile fits in, with the account read before and after (not run) |
-| idle and peak footprint over a long run | nothing |
+| idle and peak footprint over a long run | `ls-halcyon-footprint`: 30 rounds of a terminal opened, filled, given a picture, hidden, shown and ended, after five that fill the caches, then 120 s of rest. What the session has at rest, what it took at most, looked at ten times a second, and what the machine has free may not have moved past a bound between the first five rounds and the last five (not run; the bounds are chosen, not measured). Longer runs by its two settings |
 
 What takes the constant's place is section 11's capacity-derived ceiling: the budget of shared-in mappings
 would be the address space's page budget, as a waterhole's mapping has it already

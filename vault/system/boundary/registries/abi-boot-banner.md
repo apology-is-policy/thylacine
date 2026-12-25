@@ -69,6 +69,7 @@ mirrors:
   - "tools/interactive/nora-tile.exp (EXTINCTION: only -- the editor in a tile that is resized)"
   - "tools/interactive/tile-follow.exp (EXTINCTION: only -- prowl and quarry in a tile that is resized, and behind the shell)"
   - "tools/interactive/ls-halcyon-relief.exp (EXTINCTION: only -- a graphical session whose memory account has a limit)"
+  - "tools/interactive/ls-halcyon-footprint.exp (EXTINCTION: only -- what a session takes over a long run)"
   - "tools/interactive/ls-halcyon-under-pressure.exp (EXTINCTION: only -- a compositor's restart and the trusted path with little memory)"
   - "tools/interactive/under-limit.tcl (EXTINCTION: only -- what the two scenarios above share)"
   - "tools/interactive/sched-fair.exp (EXTINCTION: only -- a program that computes beside programs that wake each other)"

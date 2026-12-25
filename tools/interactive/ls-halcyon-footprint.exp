@@ -1,0 +1,143 @@
+#!/usr/bin/expect -f
+# What a graphical session takes over a long run (SHARED-MEMORY-ACCOUNTING 20): at rest no more
+# after the last rounds of use than after the first, at its most no more either, and the machine,
+# the compositor and the kernel with it, has no less left. Nor does a session that is left alone grow.
+#
+#   round: a terminal is opened over the one of workspace 2, prints 2000 lines, shows a picture and
+#          takes its place back, is hidden and shown, loses its history and ends. Then the session's
+#          account is read, which `capacity-probe under` has watched each tenth of a second.
+#   idle:  nobody touches the session, whose clock runs on.
+#
+# The first rounds fill the caches and are not counted. LS_FOOTPRINT_ROUNDS is how many are, 30 unless
+# set, and LS_FOOTPRINT_IDLE the seconds of rest, 120. The first five of the counted rounds are held
+# against the last five, so what is lost each round is seen from the bound over the rounds between:
+# about 40 KiB with 30 of them, and less with more. The bounds are chosen, not measured.
+#
+# Needs an image with the Instrument profile, whose login starts the shell:
+# THYLACINE_HALCYON_PROFILE=instrument tools/build.sh kernel --config ci
+set ::env(THYLACINE_ACCEL) hvf
+source [file join [file dirname [info script]] lib.exp]
+source [file join [file dirname [info script]] under-limit.tcl]
+set repo $lc_repo
+set qmp [lc_qmp_sock]
+set rounds [expr {[info exists ::env(LS_FOOTPRINT_ROUNDS)] ? $::env(LS_FOOTPRINT_ROUNDS) : 30}]
+set idle [expr {[info exists ::env(LS_FOOTPRINT_IDLE)] ? $::env(LS_FOOTPRINT_IDLE) : 120}]
+set warm 5
+if {$rounds < 10} { lc_fail "$rounds rounds: the first five and the last five have to be others" }
+
+# What the session takes now, what it took at most since the last time, what the machine has free: KiB.
+proc footprint {where} {
+    set all {}
+    lc_raw_send "footprint\r" "the footprint: $where"
+    lc_within 20 {
+        -re {capacity-probe: under footprint: (\d+) KiB taken, (\d+) at most, (\d+) free} {
+            set all [list $expect_out(1,string) $expect_out(2,string) $expect_out(3,string)]
+        }
+        -re {capacity-probe: FAIL[^\r\n]*[\r\n]} { lc_fail "$where: [string trim $expect_out(0,string)]" }
+        -re {EXTINCTION:} { lc_extinction_fail $where }
+        timeout { lc_fail "$where: no footprint" }
+        eof { lc_fail "EOF: $where" }
+    }
+    send_user "\nLS-CI FOOTPRINT $where: [lindex $all 0] KiB taken, [lindex $all 1] at most, [lindex $all 2] free\n"
+    return $all
+}
+# Waits for the one line that `pattern` is, with an end of the session or a refusal before it a failure.
+proc comes {where pattern secs} {
+    set line ""
+    while {$line eq ""} {
+        lc_within $secs {
+            -re {EXTINCTION:|(?:halcyond|gallery|capacity-probe): [^\r\n]*[\r\n]} {
+                set said [string trim $expect_out(0,string)]
+                switch -glob -- $said {
+                    "EXTINCTION:" { lc_extinction_fail $where }
+                    "*refused*" - "*waits for memory*" - "*session logout*" - "*crashed*" - "*disconnected*" - "*: FAIL*" {
+                        lc_fail "$where: $said"
+                    }
+                }
+                if {[string match $pattern $said]} { set line $said }
+            }
+            timeout { lc_fail "$where: nothing like \"$pattern\"" }
+            eof { lc_fail "EOF: $where" }
+        }
+    }
+    return $line
+}
+proc a_round {where} {
+    global one two account refused after
+    key "meta_l+n"
+    set new [terminal "$where: the terminal"]
+    lit $where [list $new]
+    typed "seq 2000; capacity-probe session\n"
+    set on [comes "$where: 2000 lines" "capacity-probe: session account=*" 40]
+    regexp {account=(\d+)} $on -> of
+    if {$account eq ""} { set account $of }
+    if {$of ne $account || $of <= 2} { lc_fail "$where: the terminal is on account $of, and the first one was on $account" }
+    typed "gallery /test.png\n"
+    comes "$where: the picture" "gallery: /test.png 640x400 shown *" 40
+    key "esc"
+    comes "$where: the picture's end" "halcyond: session tile leaf=$new fit 1???x*" 20
+    show 1 $one
+    show 2 [list $new]
+    typed "clear\n"
+    after 500
+    key "meta_l+k"
+    comes "$where: the history" "halcyond: session tile leaf=$new history forgotten" 20
+    typed "exit\n"
+    comes "$where: the terminal's end" "halcyond: session tile leaf=$new exited (code 0) -- closing" 20
+    lit "$where: the terminal beneath" $two
+    after 1000
+    return [footprint $where]
+}
+# The most of column `i` in the rounds from `a` to `b`, or the least.
+proc most {i a b {least 0}} {
+    global seen
+    set all {}
+    foreach r [lrange $seen $a $b] { lappend all [lindex $r $i] }
+    return [lindex [lsort -integer $all] [expr {$least ? "0" : "end"}]]
+}
+
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+instrument_or_skip
+set one [session_under_a_limit]
+key "meta_l+2"
+after 1000
+key "meta_l+n"
+set two [list [terminal "the terminal of workspace 2"]]
+set refused {}
+set after {}
+lit "workspace 2" $two
+set account ""
+for {set i 1} {$i <= $warm} {incr i} { a_round "warm-up $i" }
+set seen {}
+for {set i 1} {$i <= $rounds} {incr i} { lappend seen [a_round "round $i"] }
+if {[llength $refused]} { lc_fail "tiles {$refused} were refused memory in a session without a limit" }
+
+set rest [expr {[most 0 end-4 end] - [most 0 0 4]}]
+set peak [expr {[most 1 end-4 end] - [most 1 0 4]}]
+set lost [expr {[most 2 0 4 1] - [most 2 end-4 end 1]}]
+if {$rest > 1024} { lc_fail "$rounds rounds left $rest KiB more on the session's account at rest" }
+if {$peak > 8192} { lc_fail "$rounds rounds took the session's most $peak KiB higher" }
+if {$lost > 8192} { lc_fail "$rounds rounds left the machine $lost KiB less" }
+if {[most 1 0 end] < [most 0 0 end 1] + 2048} { lc_fail "the session's most is what it takes at rest, so nobody watched it" }
+lc_pass "$rounds rounds of use: at rest $rest KiB more, at most $peak KiB more, and the machine has $lost KiB less"
+
+set from [footprint "before the rest"]
+lc_within $idle {
+    -re {EXTINCTION:|halcyond: (?:session logout|tile \d+ waits)[^\r\n]*[\r\n]} {
+        if {$expect_out(0,string) eq "EXTINCTION:"} { lc_extinction_fail "the rest" }
+        lc_fail "the rest: [string trim $expect_out(0,string)]"
+    }
+    timeout {}
+    eof { lc_fail "EOF at rest" }
+}
+set to [footprint "after $idle s of rest"]
+set rest [expr {[lindex $to 0] - [lindex $from 0]}]
+set peak [expr {[lindex $to 1] - [lindex $from 0]}]
+set lost [expr {[lindex $from 2] - [lindex $to 2]}]
+if {$rest > 256} { lc_fail "$idle s of rest left $rest KiB more on the session's account" }
+if {$peak > 1024} { lc_fail "a session at rest took $peak KiB more for a while" }
+if {$lost > 4096} { lc_fail "$idle s of rest left the machine $lost KiB less" }
+lc_pass "$idle s of rest: $rest KiB more, at most $peak KiB more, and the machine has $lost KiB less"
+lc_quit
+exit 0

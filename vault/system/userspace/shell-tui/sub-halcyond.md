@@ -18,6 +18,7 @@ code:
   - usr/halcyond/src/relayout.rs
   - tools/interactive/ls-halcyon-relief.exp
   - tools/interactive/ls-halcyon-under-pressure.exp
+  - tools/interactive/ls-halcyon-footprint.exp
   - tools/interactive/under-limit.tcl
   - usr/halcyond/src/rebinds.rs
   - usr/halcyond/src/lib.rs
@@ -276,7 +277,9 @@ Host tests: `offers::tests` and `relief::tests`, one of them over random histori
 `ls-halcyon-relief.exp` runs a session in an account that `capacity-probe under` narrows, and `ls-halcyon-under-pressure.exp`
 restarts the compositor under such a limit: every surface of the dead one is dropped before the first is asked for on the new one
 (`session_gone`), so with room for no tile the session comes back whole and none waits. It also presses F10 while a tile waits, and
-with 24 MiB left in the machine. Both share `under-limit.tcl`. Neither has run in a guest yet.
+with 24 MiB left in the machine. `ls-halcyon-footprint.exp` sets no limit: it uses the session for 30 rounds and leaves it alone for
+two minutes, and holds what the session has at rest, what it took at most and what the machine has free in the first five rounds
+against the last five. The three share `under-limit.tcl`. None has run in a guest yet.
 
 ## Compositor gone: the console renderer re-attaches (December 15, M86 d)
 
