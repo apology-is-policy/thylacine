@@ -22,6 +22,29 @@ needed the operator.
 
 
 ---
+## 2026-12-25, from 16:22Z (leda): what leaves must be counted by somebody, and a fault that booted green
+
+Twentieth run, on Opus 5.6. The code is on `long-loops`, this branch carries the journal alone.
+
+**The first boot of 26a565b96 is green** (Pi, 16:26:31Z, 3057 of 3057, kernel cedcbf4c). Of its planted faults twelve ran before I ended the run, because the audit had changed the code: eleven red, one green.
+
+**The green one was my test.** `p_fork_tables_go` lets a fork give the parent's tables back, and `long_loops.fork_pieces` was to notice. In that test a sibling writes to a page at the first pause, and that write kept a leaf in the very table that should have emptied. The test now forks once with nobody beside. Reading it had not shown me this, the boot did.
+
+**Audit round 29** (Opus 5.6, same family; 0 P0, 1 P1, 1 P2, 5 P3), cured in e037c42aa, not booted yet. The rebuilt unmap itself held.
+
+- *F1, the P1, is older than the branch and on `main`.* A page fault that makes a space the payer of shared memory looked for each of the space's mappings from the head of the list, with interrupts masked. The reviewer's program, an unprivileged one, kept a CPU for 5.3 s that way. The one-line cure was to walk once. I took the other half too: the leaves need not go at all. They are counted and refunded where they are, and each leaf table already knows its number.
+- *F2 is mine.* A mapping that leaves is out of the list and out of the count, so every thread in an unmap could hold 65,280 of them, counted nowhere. The reviewer proposed to count them; then a sibling's `mmap` at the cap would be refused for memory on its way out. Instead a long unmap finishes what others left before it takes its own, in the same hold. One call at a time has more than a piece to give back.
+- *F3 came from helping.* A fork that finishes another call's unmap also frees its dead memory, and the owner could return before that. The charge now goes back in the hold that ends the memory. The free may still be under way, and the header says so.
+- I had found one thing the round did not: the fork's wait never asked whether its thread was to die (9027a837f).
+
+**The shadow test grew** by shared anonymous memory, its payer, the hand-over and guards, after the reviewer's own extension: 22 planted faults red, 60 sanitized random runs clean. Two of the new faults first survived, because no generator let a sharer outlive the payer with leaves in hand; it is a call of its own now.
+
+**Two numbers I got wrong and corrected.** I told the queue that 16 faults had run and 15 were red; it was 12 and 11. I had not counted.
+
+**The operator's vote grows by a sentence.** ARCH 25.4 says that the adoption "uninstalls" the leaves. The draft beside the ARCH 6.5 one has both, and what follows if it is refused.
+
+**Round 30** runs on these cures.
+
 ## 2026-12-25, from 15:58Z (leda): the rebuilt unmap boots, and every address has a shadow
 
 Nineteenth run, on Opus 5.6. The code is on `long-loops`, this branch carries the journal alone.
