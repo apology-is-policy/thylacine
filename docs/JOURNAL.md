@@ -23,6 +23,24 @@ needed the operator.
 
 ---
 
+## 2026-12-25 (corona, 21:17Z-21:28Z): two of MM-4's production gates have a scenario, not a run
+
+Opus 5.6. **Nothing here has run in a guest.** `ls-halcyon-under-pressure.exp` is written for three things that nothing tested: the
+compositor's restart while its session has room for no tile, F10 while a tile waits for memory, and F10 with 24 MiB left in the
+whole machine, of which the check of the key takes 16. Its display is 1920x1080; the scenario beside it has 1280x800.
+
+- **What it shares with `ls-halcyon-relief` moved to `under-limit.tcl`**, so that scenario's faults all ran again.
+- **The probe can empty the machine.** `capacity-probe under` takes a line `free N`. It attaches blocks that are committed whole,
+  so where there is no memory left it is refused; touching reserved pages would have ended it, and the session with it.
+- **Two answers from the code that the run has to confirm.** The session drops every surface of the dead compositor before it asks the
+  new one for the first, so a restart should need no more room than there was. Corvus and Lictor are the system's own, whose
+  memory the pool counts and never refuses, so F10 should work to the end of the pool. If either is refused, that is a finding.
+
+Against a scripted guest: green for two healthy sessions that differ in the order of their lines, red for each of 37 faults (17 of the
+restart, 20 of the two F10 legs), and skipped on an image with the legacy profile.
+
+---
+
 ## 2026-12-25 (corona, 20:57Z-21:14Z): MM-4's kernel gates on the Pi, a lock that a red test kept, and a session that ended too early
 
 Opus 5.6. The kernel half ran on the Pi (KVM, 4 CPUs). **The session half has not run in a guest.**

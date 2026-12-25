@@ -19,6 +19,8 @@ code:
   - usr/halcyond/src/relief.rs
   - usr/halcyond/src/offers.rs
   - tools/interactive/ls-halcyon-relief.exp
+  - tools/interactive/ls-halcyon-under-pressure.exp
+  - tools/interactive/under-limit.tcl
   - usr/halcyond/src/rebinds.rs
   - usr/halcyond/src/lib.rs
   - usr/halcyond/src/clipboard.rs
@@ -273,7 +275,10 @@ holds when the last pane that waited for memory was given up. A pane that its sp
 its `tagbar`, since the compositor carves no body there.
 
 Host tests: `offers::tests` and `relief::tests`, one of them over random histories of an account that several programs share. In a guest
-`ls-halcyon-relief.exp` runs a session in an account that `capacity-probe under` narrows. Not run in a guest yet.
+`ls-halcyon-relief.exp` runs a session in an account that `capacity-probe under` narrows, and `ls-halcyon-under-pressure.exp`
+restarts the compositor under such a limit: every surface of the dead one is dropped before the first is asked for on the new one
+(`session_gone`), so with room for no tile the session comes back whole and none waits. It also presses F10 while a tile waits, and
+with 24 MiB left in the machine. Both share `under-limit.tcl`. Neither has run in a guest yet.
 
 ## Compositor gone: the console renderer re-attaches (December 15, M86 d)
 

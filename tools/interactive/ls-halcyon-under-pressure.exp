@@ -1,0 +1,218 @@
+#!/usr/bin/expect -f
+# What else has to work when a graphical session is short of memory (SHARED-MEMORY-ACCOUNTING 20): the
+# compositor's restart, and the trusted path. On a larger display than ls-halcyon-relief's, where a
+# full tile's three pictures are 23 MiB and a half's 11.
+#
+#   start:   workspace 1 holds what the session starts with, workspace 2 one full terminal.
+#   restart: the compositor dies while the session has 8 MiB of room, which no tile fits in. The
+#            session comes back with every tile and none waits: what the dead compositor held was given
+#            back first. Both workspaces are shown, and the account counts what it did before.
+#   limit:   F10 while a tile waits for memory its session cannot have. The trusted display comes and
+#            goes, the tile waits on, and has its pixels once there is room.
+#   pool:    F10 with 24 MiB left in the whole machine, which is CRITICAL. The key's check takes 16 of
+#            them. The authority is conferred, the elevated shell opens and is left again.
+#
+# THYLACINE_TEST_GPU_SEVER=1 arms the lever ls-gpu-sever describes: the create of a 61x53 surface
+# loses the compositor's transport, and its loop then ends.
+#
+# Needs an image with the Instrument profile, whose login starts the shell:
+# THYLACINE_HALCYON_PROFILE=instrument tools/build.sh kernel --config ci
+set ::env(THYLACINE_ACCEL) hvf
+set ::env(THYLACINE_TEST_GPU_SEVER) 1
+set ::env(THYLACINE_SERIAL_SAK) 0
+if {![info exists ::env(THYLACINE_GPU_RES)]} { set ::env(THYLACINE_GPU_RES) 1920x1080 }
+source [file join [file dirname [info script]] lib.exp]
+source [file join [file dirname [info script]] under-limit.tcl]
+set repo $lc_repo
+set qmp [lc_qmp_sock]
+
+# Leaves the machine `n` MiB for programs, or `all`. The level it is at then.
+proc free {n} {
+    set level ""
+    lc_raw_send "free $n\r" "the machine: free $n"
+    lc_within 60 {
+        -re "capacity-probe: under free $n: (\\d+) KiB left, level (\\d)" {
+            set kib $expect_out(1,string)
+            set level $expect_out(2,string)
+        }
+        -re {capacity-probe: FAIL[^\r\n]*[\r\n]} { lc_fail "free $n: [string trim $expect_out(0,string)]" }
+        -re {EXTINCTION:} { lc_extinction_fail "free $n" }
+        timeout { lc_fail "free $n was not done" }
+        eof { lc_fail "EOF at free $n" }
+    }
+    if {$n ne "all" && ($kib < $n * 1024 || $kib >= ($n + 2) * 1024)} { lc_fail "free $n left $kib KiB" }
+    lc_step "free $n: $kib KiB left, level $level"
+    return $level
+}
+# Shows workspace `n` after the restart, and the `count` tiles that have their pixels then: their panes
+# are new ones.
+proc tiles_of {n count} {
+    set tiles {}
+    key "meta_l+$n"
+    while {[llength $tiles] < $count} {
+        lc_within 20 {
+            -re {EXTINCTION:|halcyond: (tile \d+ (?:pixels resident|storage refused|refused again|waits)|session (?:tile leaf=\d+ (?:spawned|refused)|logout))[^\r\n]*[\r\n]} {
+                set line [string trim $expect_out(0,string)]
+                if {$line eq "EXTINCTION:"} { lc_extinction_fail "workspace $n after the restart" }
+                if {[regexp {: tile (\d+) pixels resident$} $line -> tile]} {
+                    if {$tile ni $tiles} { lappend tiles $tile }
+                } elseif {![string match "*storage refused NoRoom" $line]} {
+                    lc_fail "workspace $n after the restart: $line"
+                }
+            }
+            timeout { lc_fail "workspace $n has [llength $tiles] of its $count tiles after the restart" }
+            eof { lc_fail "EOF at workspace $n after the restart" }
+        }
+    }
+    return $tiles
+}
+# Until corvus has said `want` and the trusted display has closed through its restore, in either
+# order. A verdict stands until a key is pressed, so Return is given every 5 seconds until it is said.
+proc episode {what want} {
+    set seen {}
+    set tries 0
+    while {[llength $seen] < 2} {
+        lc_within 5 {
+            -re {EXTINCTION:|(?:corvus: imperium: |lictor: (?:seat failed|episode closed))[^\r\n]*[\r\n]} {
+                set line [string trim $expect_out(0,string)]
+                if {$line eq "EXTINCTION:"} { lc_extinction_fail $what }
+                if {[string match "lictor: episode closed: frame rebound generation=*" $line]} {
+                    set k closed
+                } elseif {[string match "corvus: imperium: $want*" $line]} {
+                    set k said
+                } else {
+                    lc_fail "$what: $line"
+                }
+                if {$k ni $seen} { lappend seen $k }
+            }
+            timeout {
+                if {[incr tries] > 8} { lc_fail "$what: of the verdict and the close only {$seen}" }
+                if {"said" ni $seen} { key "ret" }
+            }
+            eof { lc_fail "EOF: $what" }
+        }
+    }
+    lc_step "$what: $want, and the trusted display has closed"
+}
+# What the shell of the focused tile may do, by its own trial.
+proc witness {stage} {
+    typed "caps-probe --seat-$stage\n"
+    lc_within 30 {
+        -re {EXTINCTION:|seat-probe: (?:PASS|FAIL)[^\r\n]*[\r\n]} {
+            set line [string trim $expect_out(0,string)]
+            if {$line eq "EXTINCTION:"} { lc_extinction_fail "the $stage shell" }
+            if {![string match "seat-probe: PASS $stage (*" $line]} { lc_fail "the $stage shell: $line" }
+        }
+        timeout { lc_fail "the $stage shell runs nothing" }
+        eof { lc_fail "EOF at the $stage shell" }
+    }
+}
+
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+instrument_or_skip
+set one [session_under_a_limit]
+key "meta_l+2"
+after 1000
+key "meta_l+n"
+set two [list [terminal "the terminal of workspace 2"]]
+lc_step "workspace 1 has tiles {$one}, workspace 2 has {$two}"
+
+room 8
+show 1 $one
+show 2 $two
+after 1500
+set calm [room 8]
+typed "echo 'create 61 53' > /dev/tapestry/surface/new\n"
+set severed 0
+set back ""
+while {$back eq ""} {
+    lc_within 60 {
+        -re {EXTINCTION:|(?:test-gpu-sever: the transport|warden: compositor gave up|halcyond: (?:session (?:re-attached|logout)|the compositor did not come back|workspace \d+ (?:not rebuilt|rebuild stopped)|tile \d+ (?:waits|refused again)|[^\r\n]*placed anew))[^\r\n]*[\r\n]} {
+            set line [string trim $expect_out(0,string)]
+            switch -glob -- $line {
+                "EXTINCTION:" { lc_extinction_fail "the compositor's restart" }
+                "*and the gpu client latched" { set severed 1 }
+                "*session re-attached*" { set back $line }
+                default { lc_fail "the compositor's restart: $line" }
+            }
+        }
+        timeout { lc_fail "the session did not come back to a compositor that died (severed: $severed)" }
+        eof { lc_fail "EOF at the compositor's restart" }
+    }
+}
+if {!$severed} { lc_fail "the compositor restarted, and not by the lever" }
+set count [expr {[llength $one] + [llength $two]}]
+if {![string match "*re-attached ($count tile(s), 0 waiting for a pane)" $back]} { lc_fail "of $count tiles: $back" }
+until_quiet "the compositor's restart" {"*waits for memory*" "*refused again*"}
+set one [tiles_of 1 [llength $one]]
+set two [tiles_of 2 [llength $two]]
+foreach tile $two { if {$tile in $one} { lc_fail "tile $tile is on both workspaces" } }
+set refused {}
+set after {}
+show 1 $one
+show 2 $two
+after 1500
+set left [expr {[room 8] - $calm}]
+# A tile's pixels are 11 MiB at the least here.
+if {abs($left) > 8000} { lc_fail "the compositor's restart left $left KiB on the account" }
+lc_pass "the compositor restarted under a limit: $count tiles have their pixels, and the account counts $left KiB more than before"
+
+key "meta_l+3"
+after 1000
+window open
+after 1000
+room 3
+key "meta_l+1"
+lc_within 20 {
+    -re {EXTINCTION:|halcyond: tile \d+ (waits for memory for its pixels|pixels resident)} {
+        if {$expect_out(0,string) eq "EXTINCTION:"} { lc_extinction_fail "a tile without memory" }
+        if {$expect_out(1,string) eq "pixels resident"} { lc_fail "a tile has pixels that there was no room for" }
+    }
+    timeout { lc_fail "no tile waits, so nothing here was put to the test" }
+    eof { lc_fail "EOF at a tile without memory" }
+}
+key "ctrl+alt+f10"
+after 1500
+key "ret"
+episode "F10 at the session's limit" "SAK with nothing pending"
+lc_within 4 {
+    -re {EXTINCTION:|halcyond: (?:tile \d+ (?:pixels resident|refused again)|session logout)[^\r\n]*[\r\n]} {
+        if {$expect_out(0,string) eq "EXTINCTION:"} { lc_extinction_fail "after F10 at the session's limit" }
+        lc_fail "after F10 at the session's limit: [string trim $expect_out(0,string)]"
+    }
+    timeout {}
+    eof { lc_fail "EOF after F10 at the session's limit" }
+}
+room all
+window closed
+show 2 $two
+show 1 $one
+show 2 $two
+lc_pass "F10 while a tile waits for memory: the trusted display comes and goes, and the tile has its pixels once there is room"
+
+if {[free 24] != 2} { lc_fail "24 MiB left in the machine is not CRITICAL" }
+typed "imperium chown dac\n"
+lc_within 30 {
+    -re {EXTINCTION:|corvus: imperium: request from michael [^\r\n]*awaiting the SAK} {
+        if {$expect_out(0,string) eq "EXTINCTION:"} { lc_extinction_fail "a request for authority with no memory" }
+    }
+    timeout { lc_fail "a request for authority does not reach corvus" }
+    eof { lc_fail "EOF at a request for authority" }
+}
+key "ctrl+alt+f10"
+after 1500
+typed "imperium-key-michael-v1"
+key "ret"
+episode "F10 with 24 MiB left" "CONFERRED to michael"
+after 1000
+witness elevated
+typed "abdicate\n"
+after 1200
+witness restored
+free all
+show 1 $one
+show 2 $two
+lc_pass "F10 with 24 MiB left in the machine: the key is checked, the authority conferred, used and given back"
+lc_quit
+exit 0

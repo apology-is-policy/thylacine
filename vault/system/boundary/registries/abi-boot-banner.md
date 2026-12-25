@@ -69,6 +69,8 @@ mirrors:
   - "tools/interactive/nora-tile.exp (EXTINCTION: only -- the editor in a tile that is resized)"
   - "tools/interactive/tile-follow.exp (EXTINCTION: only -- prowl and quarry in a tile that is resized, and behind the shell)"
   - "tools/interactive/ls-halcyon-relief.exp (EXTINCTION: only -- a graphical session whose memory account has a limit)"
+  - "tools/interactive/ls-halcyon-under-pressure.exp (EXTINCTION: only -- a compositor's restart and the trusted path with little memory)"
+  - "tools/interactive/under-limit.tcl (EXTINCTION: only -- what the two scenarios above share)"
   - "tools/interactive/sched-fair.exp (EXTINCTION: only -- a program that computes beside programs that wake each other)"
   - "tools/interactive/ls-first-start.exp (EXTINCTION: only -- a system without an owner gets one, across power cuts)"
   - "tools/warp/warp-pair-restart.exp (EXTINCTION: only -- a display broker started after one that was ended)"
@@ -167,7 +169,7 @@ literal-mentions:
   - "tools/interactive/go8d.exp (a prose note)"
   - "tools/check-console-lines.py (exempts the base line by its text; a reword only drops the exemption, and the check then fails)"
 created: 2026-08-01
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## The surface
 

@@ -648,10 +648,55 @@ fn set_room(h: u32, made: u64, line: &[u8]) -> bool {
     true
 }
 
+// What the machine has left for programs from now on, by a line `free N`: N MiB, the rest being
+// held here, and `free all` for all of it. Memory is taken whole at each attach, so where there is
+// none this is refused and not ended.
+fn leave_free(held: &mut alloc::vec::Vec<(u64, u64)>, line: &[u8]) -> bool {
+    let least = match line.strip_prefix(b"free ") {
+        Some(b"all") => u64::MAX,
+        Some(n) => match parse_num(n).and_then(|n| n.checked_mul(MIB)) {
+            Some(n) => n,
+            None => return false,
+        },
+        None => return false,
+    };
+    for (va, len) in held.drain(..) {
+        if unsafe { t_burrow_detach(va, len) } != 0 {
+            return false;
+        }
+    }
+    let mut q = AccountQuery::default();
+    let mut piece = 16 * MIB;
+    loop {
+        if t_account_query(&mut q) != 0 {
+            return false;
+        }
+        while piece > q.headroom.saturating_sub(least) {
+            piece /= 2;
+        }
+        if piece < MIB {
+            break;
+        }
+        let va = unsafe { t_burrow_attach(piece) };
+        if va > 0 {
+            held.push((va as u64, piece));
+        } else {
+            piece /= 2; // no block of that size
+        }
+    }
+    t_putstr(&alloc::format!(
+        "capacity-probe: under {}: {} KiB left, level {}\n",
+        core::str::from_utf8(line).unwrap_or("?"),
+        q.headroom >> 10,
+        q.level
+    ));
+    true
+}
+
 // `capacity-probe under <program> [argument...]`: runs it in an account of its own, whose limit
 // comes by lines on this program's input. A scenario narrows a whole session with it. The line
 // `window` opens one of this program's own, whose pixels are on no account below, and `no window`
-// closes it.
+// closes it. What `free` holds is on no account below either.
 fn under_mode<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> i64 {
     let mut made = 0u64;
     let h = t_account_child(ACCOUNT_SELF, 0, &mut made);
@@ -675,6 +720,7 @@ fn under_mode<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> i64 {
     };
     let mut line = alloc::vec::Vec::new();
     let mut window = None;
+    let mut held = alloc::vec::Vec::new();
     let mut input = true;
     loop {
         match child.try_wait() {
@@ -706,11 +752,11 @@ fn under_mode<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> i64 {
                         window.is_some()
                     }
                     b"no window" => window.take().is_some(),
-                    room => set_room(h, made, room),
+                    other => set_room(h, made, other) || leave_free(&mut held, other),
                 };
                 if !done {
                     fail("under-line");
-                } else if !line.starts_with(b"room") {
+                } else if line.ends_with(b"window") {
                     t_putstr(if window.is_some() {
                         "capacity-probe: under window: open\n"
                     } else {

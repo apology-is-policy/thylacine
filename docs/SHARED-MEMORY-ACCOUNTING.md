@@ -1412,9 +1412,9 @@ The production gate, which needs guests, has less:
 | --- | --- |
 | multiple users | `ls-session-account` has one session's account; two sessions beside each other: nothing |
 | retained old generations, resize, hide and reveal storms | `tapestry-storage`, `tile-follow`; a storm under a limit: `ls-halcyon-relief` changes the workspace forty times at once and reads the account before and after (not run) |
-| multiple resolutions and the backend's limits | nothing that reads the account |
-| the SAK under memory pressure | nothing: `ls-graphical-sak` runs with room |
-| a service that crashes and restarts | `ls-halcyon-session-rebuild` for the compositor, without a limit |
+| multiple resolutions and the backend's limits | `ls-halcyon-relief` at 1280x800 and `ls-halcyon-under-pressure` at 1920x1080 read the account (neither run); the backend's limits: nothing |
+| the SAK under memory pressure | `ls-halcyon-under-pressure`: F10 while a tile waits at its session's limit, and with 24 MiB left in the machine, of which the key's check takes 16 (not run) |
+| a service that crashes and restarts | `ls-halcyon-session-rebuild` for the compositor, without a limit; `ls-halcyon-under-pressure` under one that no tile fits in, with the account read before and after (not run) |
 | idle and peak footprint over a long run | nothing |
 
 What takes the constant's place is section 11's capacity-derived ceiling: the budget of shared-in mappings
