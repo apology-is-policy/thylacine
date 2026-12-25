@@ -3277,8 +3277,6 @@ struct test_case g_tests[] = {
                                        test_9p_session_flushed_walk_late_reply_binds, false, NULL },
     { "9p_session.flushed_reply_honoured_for_waiting_owner",
                                        test_9p_session_flushed_reply_honoured_for_waiting_owner, false, NULL },
-    { "9p_session.flush_retract_restores_live_op",
-                                       test_9p_session_flush_retract_restores_live_op, false, NULL },
     { "9p_session.flush_owner_waits_keeps_fid_live",
                                        test_9p_session_flush_owner_waits_keeps_fid_live, false, NULL },
     { "9p_session.flush_names_no_fid",
@@ -3370,8 +3368,8 @@ struct test_case g_tests[] = {
     { "9p_session.late_reply_does_not_free_awaiting_flush",
                                        test_9p_session_late_reply_does_not_free_awaiting_flush,
                                                                            false, NULL },
-    { "9p_session.abort_unsent_reclaims_tag",
-                                       test_9p_session_abort_unsent_reclaims_tag, false, NULL },
+    { "9p_session.retract_unsent_reclaims_tag",
+                                       test_9p_session_retract_unsent_reclaims_tag, false, NULL },
     { "9p_session.flush_rollback_restores_victim",
                                        test_9p_session_flush_rollback_restores_victim, false, NULL },
     { "9p_transport.init_destroy",     test_9p_transport_init_destroy,     false, NULL },
@@ -3644,8 +3642,6 @@ struct test_case g_tests[] = {
                                        test_9p_client_full_fid_staged_slot_parks, false, NULL },
     { "9p_client.full_fid_push_wakes_staged_walk",
                                        test_9p_client_full_fid_push_wakes_staged_walk, false, NULL },
-    { "9p_client.full_fid_push_precedes_stop",
-                                       test_9p_client_full_fid_push_precedes_stop, false, NULL },
     { "9p_client.full_fid_slot_wait_stop_parks",
                                        test_9p_client_full_fid_slot_wait_stop_parks, false, NULL },
     { "9p_client.full_fid_slot_wait_session_death",
@@ -3683,8 +3679,8 @@ struct test_case g_tests[] = {
                                        test_9p_client_clunk_killed_in_tag_drain, false, NULL },
     { "9p_client.nowait_clunk_full_share_defers",
                                        test_9p_client_nowait_clunk_full_share_defers, false, NULL },
-    { "9p_client.nowait_clunk_full_ring_takes_back",
-                                       test_9p_client_nowait_clunk_full_ring_takes_back, false, NULL },
+    { "9p_client.nowait_clunk_full_ring_defers",
+                                       test_9p_client_nowait_clunk_full_ring_defers, false, NULL },
     { "9p_client.clunk_dying_waiter_sends_no_flush",
                                        test_9p_client_clunk_dying_waiter_sends_no_flush, false, NULL },
     { "9p_client.flushed_walk_late_reply_to_sink",
@@ -3732,6 +3728,14 @@ struct test_case g_tests[] = {
                                        test_9p_client_note_flush_handoff_skips_staging, false, NULL },
     { "9p_client.handoff_skips_send_parked",
                                        test_9p_client_handoff_skips_send_parked, false, NULL },
+    { "9p_client.waiting_sender_holds_nothing",
+                                       test_9p_client_waiting_sender_holds_nothing, false, NULL },
+    { "9p_client.stopped_waiting_sender_is_passed",
+                                       test_9p_client_stopped_waiting_sender_is_passed, false, NULL },
+    { "9p_client.stranger_in_the_ring_ends_the_session",
+                                       test_9p_client_stranger_in_the_ring_ends_the_session, false, NULL },
+    { "9p_client.every_op_asks_for_its_room",
+                                       test_9p_client_every_op_asks_for_its_room, false, NULL },
     { "9p_client.note_flush_staging_takes_pumped_tag",
                                        test_9p_client_note_flush_staging_takes_pumped_tag, false, NULL },
     { "9p_client.async_clunk_drain_takes_pumped_tag",
@@ -3758,10 +3762,10 @@ struct test_case g_tests[] = {
                                        test_9p_client_loom_enter_sees_a_sibling_submit, false, NULL },
     { "9p_client.pump_ready_never_waits_inside_a_frame",
                                        test_9p_client_pump_ready_never_waits_inside_a_frame, false, NULL },
-    { "9p_client.guessed_reply_to_an_unsent_clunk_kills",
-                                       test_9p_client_guessed_reply_to_an_unsent_clunk_kills, false, NULL },
-    { "9p_client.note_guessed_reply_to_an_unsent_flush_kills",
-                                       test_9p_client_note_guessed_reply_to_an_unsent_flush_kills, false, NULL },
+    { "9p_client.guessed_reply_to_a_waiting_clunk_answers_nobody",
+                                       test_9p_client_guessed_reply_to_a_waiting_clunk_answers_nobody, false, NULL },
+    { "9p_client.note_guessed_reply_to_a_waiting_flush_answers_nobody",
+                                       test_9p_client_note_guessed_reply_to_a_waiting_flush_answers_nobody, false, NULL },
     { "9p_client.loom_quiesce_drains_the_late_reply",
                                        test_9p_client_loom_quiesce_drains_the_late_reply, false, NULL },
     { "9p_client.transport_walk_runs_after_the_client_lock",
@@ -3774,8 +3778,8 @@ struct test_case g_tests[] = {
                                        test_9p_client_send_backpressure_self_pump, false, NULL },
     { "9p_client.send_backpressure_multi_waiter",
                                        test_9p_client_send_backpressure_multi_waiter, false, NULL },
-    { "9p_client.send_backpressure_spill_survives_outbuf_reuse",
-                                       test_9p_client_send_backpressure_spill_survives_outbuf_reuse, false, NULL },
+    { "9p_client.room_wait_comes_before_the_build",
+                                       test_9p_client_room_wait_comes_before_the_build, false, NULL },
     { "9p_client.abandon_async_eagain_keeps_session_alive",
                                        test_9p_client_abandon_async_eagain_keeps_session_alive,
                                                                            false, NULL },
@@ -4282,7 +4286,7 @@ struct test_case g_tests[] = {
     { "9p_srvconn_transport.backpressured_send_wakes_on_room_nonblock_drain",  test_9p_srvconn_transport_backpressured_send_wakes_on_room_nonblock_drain,  false, NULL },
     { "9p_srvconn_transport.backpressured_send_wakes_on_room_self_pump",  test_9p_srvconn_transport_backpressured_send_wakes_on_room_self_pump,  false, NULL },
     { "9p_srvconn_transport.backpressured_open_session_takes_no_deadline",  test_9p_srvconn_transport_backpressured_open_session_takes_no_deadline,  false, NULL },
-    { "9p_srvconn_transport.backpressured_guessed_reply_kills_the_session",  test_9p_srvconn_transport_backpressured_guessed_reply_kills_the_session,  false, NULL },
+    { "9p_srvconn_transport.backpressured_guessed_reply_answers_nobody",  test_9p_srvconn_transport_backpressured_guessed_reply_answers_nobody,  false, NULL },
     { "9p_srvconn_transport.backpressured_send_wakes_on_room_observe_park",  test_9p_srvconn_transport_backpressured_send_wakes_on_room_observe_park,  false, NULL },
     { "9p_srvconn_transport.backpressured_send_wakes_on_room_observe_pump",  test_9p_srvconn_transport_backpressured_send_wakes_on_room_observe_pump,  false, NULL },
     { "spoor_transport.backpressured_send_wakes_on_room",  test_spoor_transport_backpressured_send_wakes_on_room,  false, NULL },
@@ -4290,10 +4294,11 @@ struct test_case g_tests[] = {
     { "spoor_transport.backpressured_send_wakes_on_room_observe_park",  test_spoor_transport_backpressured_send_wakes_on_room_observe_park,  false, NULL },
     { "spoor_transport.backpressured_send_wakes_on_room_observe_pump",  test_spoor_transport_backpressured_send_wakes_on_room_observe_pump,  false, NULL },
     { "spoor_transport.backpressured_send_fails_once_the_server_stops_reading",  test_spoor_transport_backpressured_send_fails_once_the_server_stops_reading,  false, NULL },
+    { "spoor_transport.longest_write_waits_for_an_empty_pipe",  test_spoor_transport_longest_write_waits_for_an_empty_pipe,  false, NULL },
     { "spoor_transport.backpressured_self_pump_ends_at_a_death",  test_spoor_transport_backpressured_self_pump_ends_at_a_death,  false, NULL },
     { "9p_srvconn_transport.second_attach_refused",  test_9p_srvconn_transport_second_attach_refused,  false, NULL },
     { "9p_srvconn_transport.handshake_room_wait_ends_at_the_deadline",  test_9p_srvconn_transport_handshake_room_wait_ends_at_the_deadline,  false, NULL },
-    { "9p_srvconn_transport.handshake_early_rattach_fails_the_attach",  test_9p_srvconn_transport_handshake_early_rattach_fails_the_attach,  false, NULL },
+    { "9p_srvconn_transport.handshake_early_rattach_is_no_attach",  test_9p_srvconn_transport_handshake_early_rattach_is_no_attach,  false, NULL },
     { "9p_srvconn_transport.pts_slave_spoor_classifies_t", test_9p_srvconn_transport_pts_slave_spoor_classifies_t, false, NULL },
     { "pipe.smoke",                                         test_pipe_smoke,                                         false, NULL },
     { "pipe.read_on_empty_returns_zero",                    test_pipe_read_on_empty_returns_zero,                    false, NULL },
@@ -5474,14 +5479,6 @@ void test_run_all(void) {
             uart_puts(") ");
             if (!current_test->failed)
                 test_fail("test left a closer or write-behind test knob set (see CLOSER-KNOB)");
-        }
-
-        // And the 9P client's send knobs: the back-pressure hook, left armed, would run a
-        // frame that has returned, and an unsent client never sends again.
-        if (p9_client_test_backpressure_hook_release()) {
-            uart_puts("P9-KNOB(backpressure) ");
-            if (!current_test->failed)
-                test_fail("test left a 9P send knob armed (see P9-KNOB)");
         }
 
         // And the 9P client suite's Loom fan-in knobs: a thread held at the

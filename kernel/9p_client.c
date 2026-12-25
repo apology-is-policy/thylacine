@@ -1197,10 +1197,18 @@ static int client_push_locked(struct p9_client *c, size_t len) {
 _Static_assert(P9_FRAME_FIXED >= P9_HDR_LEN + 18u + 2u * P9_MAX_WALK,
                "the longest walk's fixed part fits what every op asks for");
 
-// What to ask room for: never more than the buffer the frame is built in, which an
-// empty ring always takes.
+// The longest frame the session may send: its message size, or less where the buffer
+// for a bulk one could not be had. Every ring takes a frame of the message size once
+// it is empty, so a wait for room can end; a longer one it might never take.
+static size_t client_frame_cap(const struct p9_client *c) {
+    const u32 ms = c->session.negotiated_msize ? c->session.negotiated_msize
+                                               : c->session.msize;
+    return ms < c->out_buf_cap ? ms : c->out_buf_cap;
+}
+
+// What to ask room for: never more than the build may use.
 static size_t client_frame_most(const struct p9_client *c, size_t vary) {
-    const size_t cap = c->out_buf_cap;
+    const size_t cap = client_frame_cap(c);
     return vary >= cap || P9_FRAME_FIXED >= cap - vary ? cap : P9_FRAME_FIXED + vary;
 }
 
@@ -1427,7 +1435,7 @@ static int client_flush_wait(struct p9_client *c, struct p9_rpc *rpc) {
         if (client_self_dying()) return CLIENT_WAIT_DIED;
         const bool room = p9_transport_send_ready(&c->transport, P9_TFLUSH_LEN, NULL);
         if (room) {
-            int flen = p9_session_send_flush(&c->session, c->out_buf, c->out_buf_cap,
+            int flen = p9_session_send_flush(&c->session, c->out_buf, client_frame_cap(c),
                                              rpc->tag);
             if (flen > 0) {
                 // While my owner waits, the op may still act on its fid.
@@ -1597,7 +1605,7 @@ static int client_run_ex(struct p9_client *c, size_t built_len,
         client_unregister(c, tag, &rpc);
         client_abandon_forgets_locked(c, (u16)tag);
         int flen = p9_session_send_flush(&c->session, c->out_buf,
-                                         c->out_buf_cap, (u16)tag);
+                                         client_frame_cap(c), (u16)tag);
         const char *flush_note = ", no flush staged)\n";
         if (flen <= 0) {
             // R2-F1: no flush could be staged (no tag at the abandon instant:
@@ -1737,7 +1745,7 @@ int p9_client_submit_async(struct p9_client *c, struct p9_rpc *rpc,
     }
     // Build the Tmsg into the shared out_buf under the lock (allocating the tag
     // + marking it outstanding); a >0 return is a well-formed frame.
-    int built = build(&c->session, c->out_buf, c->out_buf_cap, build_ctx);
+    int built = build(&c->session, c->out_buf, client_frame_cap(c), build_ctx);
     if (built <= 0) {
         // A walk with no free fid slot is a shortage too (ARCH 21.12): the
         // retryable -P9_E_AGAIN while a reply owed will free one, -P9_E_NFILE
@@ -2047,7 +2055,7 @@ void p9_client_abandon_async(struct p9_client *c, struct p9_rpc *rpc) {
         if (p9_session_entry(&c->session, tag)->kind != P9_TCLUNK &&
             !c->dead && p9_session_is_open(&c->session)) {
             int flen = p9_session_send_flush(&c->session, c->out_buf,
-                                             c->out_buf_cap, tag);
+                                             client_frame_cap(c), tag);
             if (flen <= 0) {
                 // R2-F1: flush-less abandon (see the DIED-path twin).
                 p9_session_mark_abandoned(&c->session, tag);
@@ -2309,7 +2317,7 @@ int p9_client_handshake(struct p9_client *c,
     // Phase 1: Tversion → Rversion (drives INIT → VERSIONED). Tversion is the
     // only NOTAG message; client_run's NOTAG branch keeps it serial.
     int len = p9_session_send_version(&c->session, c->out_buf,
-                                       c->out_buf_cap, NULL, 0);
+                                       client_frame_cap(c), NULL, 0);
     if (len < 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     struct p9_dispatch_result r;
     int e = client_run(c, (size_t)len, &r);
@@ -2322,7 +2330,7 @@ int p9_client_handshake(struct p9_client *c,
     e = client_await_send_locked(c, uname_len + aname_len);
     if (e != 0) CLIENT_UNLOCK_RET(c, e);
     len = p9_session_send_attach(&c->session, c->out_buf,
-                                  c->out_buf_cap,
+                                  client_frame_cap(c),
                                   uname, uname_len, aname, aname_len,
                                   n_uname);
     if (len < 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
@@ -2393,10 +2401,10 @@ static int client_walk(struct p9_client *c, struct p9_walk_hold *h,
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     if (payer && fid_payer_charge(payer, !exempt) != 0) CLIENT_UNLOCK_RET(c, -P9_E_MFILE);
     u32 nf = P9_NOFID;
-    int len = h ? p9_session_send_walk_held(&c->session, c->out_buf, c->out_buf_cap,
+    int len = h ? p9_session_send_walk_held(&c->session, c->out_buf, client_frame_cap(c),
                                             src_fid, exempt, h->fid,
                                             nwname, names, name_lens)
-                : p9_session_send_walk(&c->session, c->out_buf, c->out_buf_cap,
+                : p9_session_send_walk(&c->session, c->out_buf, client_frame_cap(c),
                                        src_fid, exempt, &nf,
                                        nwname, names, name_lens);
     client_charge_settle_locked(c, len < 0 ? P9_NOFID : nf, payer, !exempt);
@@ -2483,7 +2491,7 @@ int p9_client_walkgetattr(struct p9_client *c,
     if (payer && fid_payer_charge(payer, !exempt) != 0) CLIENT_UNLOCK_RET(c, -P9_E_MFILE);
     u32 nf = P9_NOFID;
     int len = p9_session_send_walkgetattr(&c->session, c->out_buf,
-                                          c->out_buf_cap,
+                                          client_frame_cap(c),
                                           src_fid, exempt, new_fid ? &nf : NULL,
                                           request_mask,
                                           nwname, names, name_lens);
@@ -2519,7 +2527,7 @@ int p9_client_clunk(struct p9_client *c, u32 fid) {
     int de = client_await_frame_locked(c, P9_GROW_RECLAIM, P9_TCLUNK_LEN, /*may_wait=*/true);
     if (de != 0) CLIENT_UNLOCK_RET(c, de);
     int len = p9_session_send_clunk(&c->session, c->out_buf,
-                                     c->out_buf_cap, fid,
+                                     client_frame_cap(c), fid,
                                      p9_client_caller_exempt());
     if (len < 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     struct p9_dispatch_result r;
@@ -2568,7 +2576,7 @@ static int client_clunk_async(struct p9_client *c, u32 fid, bool no_wait,
     if (de != 0) CLIENT_UNLOCK_RET(c, de);
 
     int len = p9_session_send_clunk(&c->session, c->out_buf,
-                                     c->out_buf_cap, fid, exempt);
+                                     client_frame_cap(c), fid, exempt);
     // send_clunk fails only for a non-tag reason now (fid unbound / root / a live
     // op targets the fid) -- all cases where the fid should NOT be clunked here;
     // the caller ignores the error exactly as it ignored a sync-clunk error.
@@ -2609,7 +2617,7 @@ int p9_client_lopen(struct p9_client *c, u32 fid, u32 flags,
     int te = client_await_send_locked(c, 0);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     int len = p9_session_send_lopen(&c->session, c->out_buf,
-                                     c->out_buf_cap, fid, flags);
+                                     client_frame_cap(c), fid, flags);
     if (len < 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     struct p9_dispatch_result r;
     int e = client_run(c, (size_t)len, &r);
@@ -2634,7 +2642,7 @@ int p9_client_lcreate(struct p9_client *c, u32 fid,
     int te = client_await_send_locked(c, name_len);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     int len = p9_session_send_lcreate(&c->session, c->out_buf,
-                                       c->out_buf_cap, fid,
+                                       client_frame_cap(c), fid,
                                        name, name_len, flags, mode, gid);
     if (len < 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     struct p9_dispatch_result r;
@@ -2664,9 +2672,7 @@ u32 p9_client_read_most(const struct p9_client *c) {
 }
 
 static u32 client_max_write_payload(const struct p9_client *c) {
-    u32 ms = c->session.negotiated_msize ? c->session.negotiated_msize
-                                         : c->session.msize;
-    if (ms > (u32)c->out_buf_cap) ms = (u32)c->out_buf_cap;
+    const u32 ms = (u32)client_frame_cap(c);
     // Twrite framing: hdr(7) + fid(4) + offset(8) + count(4).
     return (ms > P9_HDR_LEN + 16u) ? ms - (P9_HDR_LEN + 16u) : 0;
 }
@@ -2689,7 +2695,7 @@ int p9_client_read(struct p9_client *c, u32 fid, u64 offset,
     int te = client_await_send_locked(c, 0);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     int len = p9_session_send_read(&c->session, c->out_buf,
-                                    c->out_buf_cap,
+                                    client_frame_cap(c),
                                     fid, offset, count);
     if (len < 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     struct p9_dispatch_result r;
@@ -2719,7 +2725,7 @@ int p9_client_write(struct p9_client *c, u32 fid, u64 offset,
     int te = client_await_send_locked(c, count);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     int len = p9_session_send_write(&c->session, c->out_buf,
-                                     c->out_buf_cap,
+                                     client_frame_cap(c),
                                      fid, offset, count, data);
     if (len < 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     struct p9_dispatch_result r;
@@ -2749,7 +2755,7 @@ int p9_client_getattr(struct p9_client *c, u32 fid,
     int te = client_await_send_locked(c, 0);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     int len = p9_session_send_getattr(&c->session, c->out_buf,
-                                       c->out_buf_cap,
+                                       client_frame_cap(c),
                                        fid, request_mask);
     if (len < 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     struct p9_dispatch_result r;
@@ -2772,7 +2778,7 @@ int p9_client_setattr(struct p9_client *c, u32 fid,
     int te = client_await_send_locked(c, 0);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     int len = p9_session_send_setattr(&c->session, c->out_buf,
-                                       c->out_buf_cap, fid, attr);
+                                       client_frame_cap(c), fid, attr);
     if (len < 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     struct p9_dispatch_result r;
     int e = client_run(c, (size_t)len, &r);
@@ -2794,7 +2800,7 @@ int p9_client_readdir(struct p9_client *c, u32 fid, u64 offset,
     int te = client_await_send_locked(c, 0);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     int len = p9_session_send_readdir(&c->session, c->out_buf,
-                                       c->out_buf_cap,
+                                       client_frame_cap(c),
                                        fid, offset, count);
     if (len < 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     struct p9_dispatch_result r;
@@ -2819,7 +2825,7 @@ int p9_client_statfs(struct p9_client *c, u32 fid,
     int te = client_await_send_locked(c, 0);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     int len = p9_session_send_statfs(&c->session, c->out_buf,
-                                      c->out_buf_cap, fid);
+                                      client_frame_cap(c), fid);
     if (len < 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     struct p9_dispatch_result r;
     int e = client_run(c, (size_t)len, &r);
@@ -2841,7 +2847,7 @@ int p9_client_fsync(struct p9_client *c, u32 fid, u32 datasync) {
     int te = client_await_send_locked(c, 0);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     int len = p9_session_send_fsync(&c->session, c->out_buf,
-                                     c->out_buf_cap, fid, datasync);
+                                     client_frame_cap(c), fid, datasync);
     if (len < 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     struct p9_dispatch_result r;
     int e = client_run(c, (size_t)len, &r);
@@ -2865,7 +2871,7 @@ int p9_client_lock(struct p9_client *c, u32 fid, u8 type, u32 flags,
     if (!p9_session_is_open(&c->session)) CLIENT_UNLOCK_RET(c, -P9_E_BUSY);
     int te = client_await_send_locked(c, client_len);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
-    int len = p9_session_send_lock(&c->session, c->out_buf, c->out_buf_cap,
+    int len = p9_session_send_lock(&c->session, c->out_buf, client_frame_cap(c),
                                    fid, type, flags, start, length,
                                    client, client_len);
     if (len < 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
@@ -2891,7 +2897,7 @@ int p9_client_getlock(struct p9_client *c, u32 fid, u8 type,
     int te = client_await_send_locked(c, client_len);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     int len = p9_session_send_getlock(&c->session, c->out_buf,
-                                      c->out_buf_cap, fid, type, start, length,
+                                      client_frame_cap(c), fid, type, start, length,
                                       client, client_len);
     if (len < 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     struct p9_dispatch_result r;
@@ -2922,7 +2928,7 @@ int p9_client_weft(struct p9_client *c, u32 fid,
     int te = client_await_send_locked(c, 0);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     int len = p9_session_send_weft(&c->session, c->out_buf,
-                                    c->out_buf_cap, fid);
+                                    client_frame_cap(c), fid);
     if (len < 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     struct p9_dispatch_result r;
     int e = client_run(c, (size_t)len, &r);
@@ -2948,7 +2954,7 @@ int p9_client_weftio(struct p9_client *c, u32 fid,
     int te = client_await_send_locked(c, 0);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     int slen = p9_session_send_weftio(&c->session, c->out_buf,
-                                       c->out_buf_cap, fid, off, len, dir);
+                                       client_frame_cap(c), fid, off, len, dir);
     if (slen < 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     struct p9_dispatch_result r;
     int e = client_run(c, (size_t)slen, &r);
@@ -2976,7 +2982,7 @@ int p9_client_readlink(struct p9_client *c, u32 fid,
     int te = client_await_send_locked(c, 0);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     int len = p9_session_send_readlink(&c->session, c->out_buf,
-                                        c->out_buf_cap, fid);
+                                        client_frame_cap(c), fid);
     if (len < 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     // Caller's `out_target` is assumed to be sized for P9_NAME_MAX
     // (255 bytes) by convention; *out_target_len on entry admits smaller
@@ -3004,7 +3010,7 @@ int p9_client_mkdir(struct p9_client *c, u32 dfid,
     int te = client_await_send_locked(c, name_len);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     int len = p9_session_send_mkdir(&c->session, c->out_buf,
-                                     c->out_buf_cap,
+                                     client_frame_cap(c),
                                      dfid, name, name_len, mode, gid);
     if (len < 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     struct p9_dispatch_result r;
@@ -3029,7 +3035,7 @@ int p9_client_renameat(struct p9_client *c, u32 olddirfid,
     int te = client_await_send_locked(c, oldname_len + newname_len);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     int len = p9_session_send_renameat(&c->session, c->out_buf,
-                                        c->out_buf_cap,
+                                        client_frame_cap(c),
                                         olddirfid, oldname, oldname_len,
                                         newdirfid, newname, newname_len);
     if (len < 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
@@ -3052,7 +3058,7 @@ int p9_client_unlinkat(struct p9_client *c, u32 dfid,
     int te = client_await_send_locked(c, name_len);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     int len = p9_session_send_unlinkat(&c->session, c->out_buf,
-                                        c->out_buf_cap,
+                                        client_frame_cap(c),
                                         dfid, name, name_len, flags);
     if (len < 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     struct p9_dispatch_result r;

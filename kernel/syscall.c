@@ -3038,6 +3038,8 @@ s64 sys_readlink_handler(u64 path_va, u64 path_len_raw, u64 buf_va, u64 bufsiz) 
 // must match what dev9p / sys_read_handler scratch buffers can hold.
 // 4 KiB matches PIPE_BUF_SIZE + SYS_RW_STACK; aligns with the design.
 #define SYS_ATTACH_DEFAULT_MSIZE     4096u
+_Static_assert(SYS_ATTACH_DEFAULT_MSIZE <= PIPE_BUF_SIZE,
+               "an empty pipe takes the longest frame, or its sender waits for ever");
 #define SYS_ATTACH_DEFAULT_ROOT_FID  1u
 
 // Map a p9_attached_create out-err to a syscall return (A-3c / M6). Surface a

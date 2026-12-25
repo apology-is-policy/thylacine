@@ -1530,7 +1530,7 @@ static long devsrv_write(struct Spoor *c, const void *buf, long n, s64 off) {
     // a 0 from a full s2c ring -- its write_full treats 0 as EPIPE and
     // CLOSES the kernel-attached mount mid-build. srvconn_server_send_
     // blocking parks the writer until the kernel client drains s2c (the s2c
-    // twin of #349's c2s client_send_flow). A 2nd concurrent blocking writer
+    // twin of #349's wait for room in c2s). A 2nd concurrent blocking writer
     // PARKS until the first releases the role (#354 close -- pre-fix it was
     // refused -1, sound only while stratumd's own write_mu serialized its
     // CF-2 worker threads' replies; the kernel no longer leans on that).

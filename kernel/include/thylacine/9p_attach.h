@@ -234,7 +234,7 @@ bool p9_attached_is_open(const struct p9_attached *a);
 // =============================================================================
 // The closer (docs/FID-LIFECYCLE-DESIGN.md section 9; dec-2026-09-28-tclunk-
 // closer). A Tclunk its caller could not send on a live session -- the caller
-// is dying, or a spill buffer could not be allocated -- is sent by a pool of
+// is dying, or may not wait for a tag or for room -- is sent by a pool of
 // kernel threads that never die: Plan 9's closeproc, one closer per session.
 // =============================================================================
 

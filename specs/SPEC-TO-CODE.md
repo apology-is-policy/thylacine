@@ -2388,7 +2388,7 @@ Spec action ↔ impl mapping (`kernel/dev9p_poll.c` unless noted):
   is that entry, and the job's Twrites are not modelled (they precede the
   Tclunk on the same closer, so `CloserSend` still clunks each entry once).
   That is the safety half; the liveness half weakens (below).
-- `CloserSend` = `closer_serve` -> `closer_send` -> `p9_client_clunk_async` on a
+- `CloserSend` = `closer_serve` -> `p9_client_clunk_async_for` on a
   closer thread (kproc, never dying); the entry's session reference keeps the
   client alive until it is dropped after the send. Its weak fairness is the
   closer pool's liveness: a session with pending closes is served by one
