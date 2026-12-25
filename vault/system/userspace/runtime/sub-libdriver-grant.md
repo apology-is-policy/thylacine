@@ -16,7 +16,7 @@ hazards: []
 abis: []
 design: ["docs/MENAGERIE.md section 6"]
 created: 2026-08-03
-updated: 2026-12-24
+updated: 2026-12-25
 area: userspace
 ---
 ## A refused probe (2026-12-15; COMPOSITOR-SUPERVISION.md section 3)
@@ -129,12 +129,14 @@ are an exact inverse pair, so `to_text` round-trips the field; a name repeated
 within the list, or a repeated `caps` key in the block, is a parse error (fail
 closed on both). See [[sub-warden]] for the name→bit resolution and the I-2 chain.
 
-### What a standing driver without a name is
+### Which standing drivers are kept
 
 `serves = "none"` says that the driver posts no service. Two questions are asked of a manifest
 in one place each: `serves_a_name`, by which the warden gives the right to post, and `is_kept`:
-persistent, without a name, and to be started again when it ends. A driver that serves a name
-is not kept, because its clients hold connections to the incarnation that ended.
+persistent, a restart policy other than `never`, and either no name or `clients = reopen`. That
+word (`reopen`; the default is `lost`) says that whoever mounted the name opens it again. Any
+other driver with a name is not kept, because what its clients hold died with the incarnation
+that ended.
 
 ### The two consumers deliberately disagree by exactly one page
 
@@ -170,7 +172,7 @@ somewhere real.
 ## Data structures
 
 - **`Manifest`** — name, `abi`, `binds`, `Needs`, `serves`, `restart`,
-  `lifecycle`, `gather`, `caps` (a `Vec<Cap>`, empty by default), and an optional
+  `lifecycle`, `gather`, `reopen`, `caps` (a `Vec<Cap>`, empty by default), and an optional
   `sig` carried verbatim.
 - **`Cap`** — the closed fork-grantable-capability vocabulary (`Csprng`, `Power`, `TcbDial`);
   named not numbered, resolved to a `T_CAP_*` bit by the warden.

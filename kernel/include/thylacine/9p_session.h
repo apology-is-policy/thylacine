@@ -734,6 +734,10 @@ int p9_session_send_weftio(struct p9_session *s,
 // applies a state mutation) OR an Rlerror (which surfaces the server-
 // supplied Linux ecode without mutating fid state, except for clunk
 // where the Send-time unbind already happened).
+//
+// Two of these lie on the deepest chains of the kernel stack: the waiting op's own,
+// and the one of the reader that takes somebody else's frame below it. So the large
+// parts share their room.
 struct p9_dispatch_result {
     u8   kind;       // op kind that was completed (echoes the original Tmsg's type)
     u32  fid;        // primary fid of the completed op
@@ -747,9 +751,14 @@ struct p9_dispatch_result {
     u32            bound_new_fid;
     // Whether the walk that bound bound_new_fid was for an exempt Proc.
     bool           bound_exempt;
-    // For walk, the parsed qids (capacity P9_MAX_WALK).
-    u16            nwqid;
-    struct p9_qid  qids[P9_MAX_WALK];
+    u16            nwqid;          // of a walk: how many of body.qids it filled
+    // `kind` says which of these a reply has filled; every byte of the others, and
+    // of the padding, is 0 or that one's (a ring copies attr and statfs out whole).
+    union {
+        struct p9_qid    qids[P9_MAX_WALK];   // walk, walkgetattr
+        struct p9_attr   attr;                // getattr: the Linux statx-shaped record
+        struct p9_statfs statfs;              // statfs
+    } body;
     // For attach + version, the parsed result.
     struct p9_qid  attach_qid;
     u32            version_msize;  // valid iff kind == P9_TVERSION
@@ -764,10 +773,6 @@ struct p9_dispatch_result {
                                    // not free rmsg while consuming
     // For write, the parsed accepted count.
     u32            write_count;
-    // For getattr, the parsed Linux statx-shaped record.
-    struct p9_attr attr;
-    // For statfs, the parsed filesystem statistics.
-    struct p9_statfs statfs;
     // For readdir, the parsed count + zero-copy data pointer (dirent stream
     // — consumer parses entries via p9_unpack_dirent).
     u32            readdir_count;
@@ -793,7 +798,7 @@ struct p9_dispatch_result {
     // For Twalkgetattr (POUNCE), the per-component attr elements: nwqid
     // fixed-stride (P9_WGA_BODY_LEN) Rgetattr bodies aliasing the input
     // rmsg (frame validated by p9_parse_rwalkgetattr; the qids land in
-    // `qids` above). The caller extracts each element via
+    // `body.qids` above). The caller extracts each element via
     // p9_parse_getattr_body while rmsg stays alive (done_reply_buf).
     const u8      *wga_data;
 };

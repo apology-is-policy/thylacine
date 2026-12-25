@@ -12,7 +12,7 @@ hazards: [haz-shared-stream-desync]
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-21
+updated: 2026-12-25
 ---
 ## The kernel's hand-overs (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
@@ -166,8 +166,10 @@ retirement rules are mechanically enforced.
   `-1`.
 - Receive side: `p9_session_dispatch_rmsg(s, rmsg, len, out)` — tag-indexed
   pairing, per-kind parse + state mutation, results surfaced in
-  `struct p9_dispatch_result` (zeroed on every call by the dispatcher; the
-  caller must not read fields after a `-1`).
+  `struct p9_dispatch_result` (cleared on every call by the dispatcher, padding
+  included; the caller must not read fields after a `-1`). Its large parts, a
+  walk's qids, a getattr's record and a statfs's, share one room (`body`), and
+  `kind` says whose it is.
   `p9_session_dispatch_flushed_rmsg` (2026-09-30) is its flush(5) twin for an
   `awaiting_flush` tag whose owner still waits: the same parse, mutation and
   result, but the tag is not freed (`-1` on a tag with no flush); it clears
@@ -496,8 +498,18 @@ and an 8 KiB directory once -- and frees at destroy.
 
 ## Caveats
 
-- `p9_dispatch_result` is a large zeroed-per-call struct; never read fields
-  after a `-1` return.
+- `p9_dispatch_result` is cleared per call; never read fields after a `-1`
+  return, nor a member of `body` that is not the reply's kind. It is a caller's
+  local, and two of them lie on the deepest chains of the kernel stack (the
+  waiting op's, and the elected reader's that takes another op's frame below it),
+  which is why `body` is a union.
+- `zero_result` clears by words, not by fields, and the word is a type that may
+  alias them (`__may_alias__`): the kernel is built with strict aliasing, so a
+  plain `u64` store could be moved behind a field's. A ring's getattr and statfs copy
+  their record to user memory as it lies here, and `struct p9_attr` has 7 bytes of
+  padding and `struct p9_statfs` 4: cleared by fields (until 2026-12-25), those
+  carried what the kernel stack had held. `9p_session.getattr_round_trip` and
+  `.statfs_round_trip` soil the result before the dispatch and look at the padding.
 - Tversion is unflushable (NOTAG, never in the tag table) — `send_flush`
   rejects it structurally; it is also valid in VERSIONED (so a hung Tattach
   IS flushable).

@@ -16,7 +16,7 @@ p=argparse.ArgumentParser(description=__doc__);p.add_argument('musl',type=Path);
 a.output.mkdir(parents=True,exist_ok=False);inputs=[Path(__file__),r/'tools/host-tests/pouch-open-cloexec.c']
 for source,dest in [('src/internal/_pouch_fs.h','fs-under-test.h'),('src/fcntl/_pouch_fs.c','fs-under-test.c'),('src/internal/_pouch_descriptor.h','descriptor-under-test.h'),('src/fcntl/openat.c','openat-under-test.c')]:
  f=a.musl/source;inputs.append(f);s=f.read_text()
- for h in ['syscall.h','_pouch_descriptor.h','_pouch_socket.h','_pouch_fs.h']:s=re.sub(r'(?m)^#include "'+re.escape(h)+'"','/* host boundary */',s)
+ for h in ['syscall.h','_pouch_descriptor.h','_pouch_fs.h']:s=re.sub(r'(?m)^#include "'+re.escape(h)+'"','/* host boundary */',s)
  if a.mutant and source.endswith('openat.c'):
   for old,new in MUTANTS[a.mutant]:
    assert s.count(old)==1,(a.mutant,old);s=s.replace(old,new)

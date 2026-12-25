@@ -202,6 +202,31 @@ static struct Spoor *stalk_stand_on(struct Spoor *src, bool lend, int *why) {
     return q;
 }
 
+// Stand on the source of a mount in `t`. Only here is a session whose server is gone replaced
+// by the one that serves its name now: an open file, a working directory and every other Spoor
+// of the old session stay what they are (I-11). The new root goes into `t`'s entries in the old
+// one's place, so what is asked of an entry's source (I-3's cycle check, MNOEXEC, the shed) is
+// asked of the tree the paths go into; other namespaces learn of it on a path of their own (I-1).
+static struct Spoor *stalk_stand_on_source(struct Territory *t, struct Spoor *src, bool lend,
+                                           int *why) {
+    int out = 0;
+    struct Spoor *now = (src && src->dev && src->dev->again) ? src->dev->again(src, &out) : NULL;
+    int rc = now ? mount_source_replace(t, src, now) : 0;
+    if (rc != 0) {
+        spoor_clunk(now);
+        now = NULL;
+        out = rc == MOUNT_REPLACE_RING ? T_E_LOOP : 0;      // else the mount stays the dead one it is
+    }
+    if (!now) {
+        if (out == 0) return stalk_stand_on(src, lend, why);
+        if (why) *why = out;
+        return NULL;
+    }
+    struct Spoor *q = stalk_stand_on(now, lend, why);
+    spoor_clunk(now);
+    return q;
+}
+
 // stalk_cross_mounts -- Plan 9 domount (public; also used by the single-hop
 // SYS_WALK_OPEN handler so it crosses identically to stalk). Test `probe`'s
 // (dc, devno, qid.path) identity
@@ -234,7 +259,9 @@ static struct Spoor *stalk_cross_src(struct Proc *p, struct Spoor *src, u32 src_
                                      bool lend, bool *crossed_pheno, int *why) {
     if (why) *why = T_E_IO;
     if (!p || !p->territory || !src) return NULL;
-    struct Spoor *cur = stalk_stand_on(src, lend, why);
+    // A covered member is its point's own directory, not a tree that somebody serves here.
+    struct Spoor *cur = (src_flags & MCOVERED) ? stalk_stand_on(src, lend, why)
+                                               : stalk_stand_on_source(p->territory, src, lend, why);
     if (!cur) return NULL;
     if (src_flags & MCOVERED) return cur;
     struct Spoor *id = cur;                        // identity to re-test each round
@@ -244,7 +271,7 @@ static struct Spoor *stalk_cross_src(struct Proc *p, struct Spoor *src, u32 src_
         if (!next) break;                          // the crossed link is not itself a point
         if (mflags & MCOVERED) { spoor_clunk(next); break; }   // `cur` is that directory
         if ((mflags & MPHENO_LINUX) && crossed_pheno) *crossed_pheno = true;
-        struct Spoor *crossed = stalk_stand_on(next, lend, why);
+        struct Spoor *crossed = stalk_stand_on_source(p->territory, next, lend, why);
         spoor_clunk(next);
         if (!crossed) { spoor_clunk(cur); return NULL; }
         spoor_clunk(cur);                          // keep only the latest link
@@ -693,6 +720,20 @@ static void stalk_expand_free(struct stalk_expand *ex) {
     if (ex->owned_base)   spoor_clunk(ex->owned_base);
     if (ex->owned_anchor) spoor_clunk(ex->owned_anchor);
     proc_call_free(current_thread()->proc, ex, sizeof(*ex));
+}
+
+// What the batched walk gathers and is told: the run's names, where each ends in the path, and
+// the server's record of each. Two KiB that everything below a crossing or a link would else have
+// above it on the kernel stack. Without memory for it a path is walked one name at a time.
+struct stalk_run {
+    const char   *names[DEV_WALK_ATTRS_MAX];
+    size_t        lens [DEV_WALK_ATTRS_MAX];
+    u64           ends [DEV_WALK_ATTRS_MAX];
+    struct t_stat sts  [DEV_WALK_ATTRS_MAX];
+};
+
+static void stalk_run_free(struct stalk_run *run) {
+    proc_call_free(current_thread()->proc, run, sizeof(*run));
 }
 
 // The logical offset of the current buffer's first byte: the consumed record
@@ -1271,6 +1312,7 @@ static struct Spoor *stalk_resolve(struct Proc *p, struct Spoor *start,
 
     struct Spoor *trail[STALK_MAX_DEPTH];
     int           depth  = 0;
+    struct stalk_run *run = NULL;   // the batched walk's, once one is made
     struct Spoor *quarry = NULL;
     u32           snap_pages = 0;   // the quarry's snapshot, counted on p's calls until this ends
     // DISTRO 4.6: which trail entries a mount crossing produced, for a served
@@ -1614,16 +1656,18 @@ restart:
         // the slot -- those take the per-component loop unchanged.
         // =====================================================================
         if (pounce_ok && !pounce_skip_one && !union_base && parent->dev &&
-            parent->dev->walk_attrs && logical_depth < STALK_MAX_DEPTH) {
+            parent->dev->walk_attrs && logical_depth < STALK_MAX_DEPTH &&
+            (run || (run = proc_call_alloc(current_thread()->proc, sizeof(*run))))) {
             // -- Gather the run. The already-tokenized component is names[0];
             // keep consuming real components (a '.' / '..' / over-long token
             // ends the run and is LEFT for the outer loop, preserving its
             // existing disposition + ordering). ends[j] = the scan position
             // just past component j -- the split-resume point.
-            const char  *names[DEV_WALK_ATTRS_MAX];
-            size_t       lens [DEV_WALK_ATTRS_MAX];
-            u64          ends [DEV_WALK_ATTRS_MAX];
-            int          nrun = 1;
+            const char   **names = run->names;
+            size_t        *lens  = run->lens;
+            u64           *ends  = run->ends;
+            struct t_stat *sts   = run->sts;
+            int            nrun  = 1;
             names[0] = &path[s]; lens[0] = (size_t)clen; ends[0] = i;
             int budget = STALK_MAX_DEPTH - logical_depth;
             if (budget > DEV_WALK_ATTRS_MAX) budget = DEV_WALK_ATTRS_MAX;
@@ -1667,8 +1711,6 @@ restart:
                 }
                 if (perm_check(p, &pst, PERM_X) != 0)    { err = T_E_ACCES;    goto fail; }
             }
-
-            struct t_stat sts[DEV_WALK_ATTRS_MAX];
 
             // ================================================================
             // FID-LIFECYCLE cached-open (docs/FID-LIFECYCLE-DESIGN.md §3.3):
@@ -1753,6 +1795,7 @@ restart:
                         }
                         stalk_unwind(trail, depth);
                         stalk_expand_free(ex);
+                        stalk_run_free(run);
                         return co;
                     }
                     spoor_clunk(co);   // a mount in the run: the normal path
@@ -2113,6 +2156,7 @@ restart:
                 *stat_done = true;
                 stalk_unwind(trail, depth);
                 stalk_expand_free(ex);
+                stalk_run_free(run);
                 return NULL;
             }
             walkqid_free(w);
@@ -2575,6 +2619,7 @@ per_component:
 
     stalk_unwind(trail, depth);   // release the ancestors; quarry survives
     stalk_expand_free(ex);        // D-1: owned_base ref + the state buffers
+    stalk_run_free(run);
     proc_call_uncharge(p, snap_pages);
     return quarry;
 
@@ -2584,6 +2629,7 @@ fail:
     if (quarry) spoor_clunk(quarry);   // quarry was popped off the trail
     stalk_unwind(trail, depth);        // release any remaining ancestors
     stalk_expand_free(ex);             // D-1
+    stalk_run_free(run);
     proc_call_uncharge(p, snap_pages);
     return NULL;
 }

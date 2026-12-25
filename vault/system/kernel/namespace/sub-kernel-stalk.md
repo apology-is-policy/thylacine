@@ -264,6 +264,24 @@ an opened file, and one that its Dev does not lend (`Dev.lends`: that of a 9P se
 has gone, and every other Dev's). `stalk_cross_mounts`, the
 public entry, always clones.
 
+**A source whose server is gone is replaced (vote 226, `docs/NET-SUPERVISION-DESIGN.md`).**
+`stalk_stand_on_source` is `stalk_stand_on` with one question before it, `Dev.again`
+([[sub-kernel-dev]]): is there a session that took this one's place? Both hops of
+`stalk_cross_src` ask it, the first source and each one mounted over it. With an answer the new
+root goes into the caller's own mount entries in the old one's place
+(`mount_source_replace`, [[sub-kernel-territory]]) and the path goes on in it. Would the new
+root close a ring of mounts, the crossing fails with `ELOOP`; has this namespace a mount upon a
+directory of the old tree, the old source stays and the crossing fails as a dead mount's does. A
+caller out of memory or interrupted gets that errno, and the server itself `EIO`. In every other case the old source is crossed as before, whose
+walk says why it fails. A covered member (`MCOVERED`) is never asked: it is the mount point's own
+directory, not a tree somebody serves here. Nothing else in the resolver asks: an open file, a
+working directory, a root and a dirfd stay in the session they were opened in (I-11).
+
+A session is replaced only when the kernel knows that its server is gone
+(`p9_client_is_gone`). A server that vanished without its connection saying so fails one
+crossing with `EIO`; that failure marks the session dead, and the next crossing opens the
+name again.
+
 ### Union resolution (the UM arc)
 
 A mount point with >= 2 members is a **union** (grafted sources, plus, since
@@ -813,10 +831,13 @@ the open's wait then takes it. Test: `stalk.open_is_the_only_interruptible_step`
 
 None persistent. Per call: `struct Spoor *trail[STALK_MAX_DEPTH]` (40
 pointers), `char namebuf[SYS_WALK_OPEN_NAME_MAX + 1]` per component, and
-the POUNCE run arrays (`names`/`lens`/`ends[16]` + `struct t_stat sts[16]`
-≈ 1.6 KiB), and `struct stalk_anchors` (three `u64` masks + 40 `u16`
+`struct stalk_anchors` (three `u64` masks + 40 `u16`
 logical offsets = 104 B, the served-link anchor record) — all on the 16 KiB
-kernel stack. `stalk_landed` adds a `struct stalk_name` on its own frame (40
+kernel stack. The POUNCE run (`struct stalk_run`: `names`/`lens`/`ends[16]` +
+`struct t_stat sts[16]`, 1.8 KiB) is not: every crossing, link and 9P call of a
+resolution would lie below it. The first batched run takes it (`proc_call_alloc`,
+counted on the Proc), each way out gives it back, and without memory for it the
+path is walked one name at a time, which refuses nothing. `stalk_landed` adds a `struct stalk_name` on its own frame (40
 `u16` ends + the caller's buffer pointer, ~104 B); the name buffer is the
 caller's. Symlink expansion allocates a
 `struct stalk_expand` on demand (two call pages of the walking thread's Proc, [[inv-i32]]; the double path buffer it flips
@@ -961,6 +982,12 @@ resolve locally.
 Standing obligations for any change (the ARCH §25.4 POUNCE row is the
 authoritative audit-trigger copy):
 
+- **Each source that a path crosses is asked for its newer session, the covered member is
+  not.** `stalk_cross_src` has two such places, the first hop and each mount upon a mount
+  (`srv_again.a_mount_upon_a_mount_is_followed`). A replacement that would close a ring of
+  mounts ends the path with `ELOOP` and leaves the entry as it was
+  (`srv_again.a_ring_through_the_newer_tree_is_refused`). A restart uncovers nothing that a
+  namespace had covered (`srv_again.a_covered_directory_stays_covered`).
 - **Every trail push, pop and restart moves the landed name with it.** A new
   push site without `stalk_name_push`, or a new re-anchor without setting
   `nm->base`, stores a cwd that names a different directory from the one the
