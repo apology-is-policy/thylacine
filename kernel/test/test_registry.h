@@ -2636,6 +2636,8 @@ void test_long_loops_map_over(void);
 void test_long_loops_last_drop(void);
 void test_long_loops_no_struct(void);
 void test_long_loops_refused_at_the_end(void);
+void test_long_loops_joined_from_below(void);
+void test_long_loops_map_file_over(void);
 void test_waterhole_map_limit(void);
 void test_waterhole_map_within_the_budget(void);
 void test_waterhole_fork_refused_while_mapped(void);

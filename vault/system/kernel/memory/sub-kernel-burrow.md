@@ -1017,16 +1017,18 @@ phenotype's `munmap`, in the same pieces (`piece_end_in`; an eager block has no
 pagemap and is all there, so its leaves are counted by length; a mapping shared in is
 never cut). Each piece is a whole `vma_detach_range_in` of its own part, from the low
 end up: at any moment an address is mapped with what it holds, or not mapped. The
-refusal is asked for the whole range before the first piece. The first piece can cut a
-mapping in its middle where the range as a whole only trims it; with no slot or no
-struct for that tail the range goes in one hold, as it always did.
+refusal is asked for the whole range before the first piece. A piece can cut a mapping
+in its middle where all that is left only trims it: the first one does when the range
+starts inside a mapping, and any later one does when a sibling's new mapping took the
+place of the pieces before and merged with the rest ([[sub-kernel-vma]], the anonymous
+merge). With no slot or no struct for that tail, what is left goes in one hold.
 
 A `MAP_FIXED` may not leave a hole for a sibling's `mmap` to land in, so it cannot go
 that way. `burrow_release_ahead` takes the leaves and the lazy pages out in pieces and
 leaves the mappings, and the replace exchanges those in one hold. A sibling that uses
 the memory meanwhile reads zeroes, which for an anonymous mapping is what it is about
 to hold. Tests: `long_loops.detach`, `.detach_pieces`, `.map_over`, `.no_struct`,
-`.refused_at_the_end`. Still one hold for any length: a fork's clone of the space
+`.refused_at_the_end`, `.joined_from_below`, `.map_file_over`. Still one hold for any length: a fork's clone of the space
 (19 ms for 256 MiB) and `SYS_JIT_DESTROY`.
 
 `burrow_map_fixed_in` gained `payer` and lost its unconditional PTE teardown:

@@ -1936,11 +1936,12 @@ int burrow_detach_range(struct Proc *p, u64 vaddr, u64 length) {
     int rc = upto < end ? vma_detach_refusal_in(as, exempt, vaddr, length, 0) : 0;
     for (u64 at = vaddr; rc == 0; upto = piece_end_in(as, at, end)) {
         rc = vma_detach_range_in(as, exempt, p, at, upto - at, 0, &dead);
-        // The first piece may cut a mapping in its middle where the range as a whole only
-        // trims it. With no slot or no struct for that tail, the range goes in one hold.
-        if (rc == -(int)T_E_NOMEM && at == vaddr && upto < end) {
+        // A piece may cut a mapping in its middle where all that is left only trims it: the
+        // first one, or any once a sibling's new mapping has joined what is left from below.
+        // With no slot or no struct for that tail, what is left goes in one hold.
+        if (rc == -(int)T_E_NOMEM && upto < end) {
             upto = end;
-            rc = vma_detach_range_in(as, exempt, p, vaddr, length, 0, &dead);
+            rc = vma_detach_range_in(as, exempt, p, at, end - at, 0, &dead);
         }
         if (rc != 0 || upto >= end) break;
         if (piece_pause(as, upto, dead)) return -(int)T_E_IO;

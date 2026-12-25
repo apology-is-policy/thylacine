@@ -15,6 +15,7 @@
 #include <thylacine/elf.h>
 #include <thylacine/errno.h>
 #include <thylacine/exec.h>
+#include <thylacine/handle.h>
 #include <thylacine/image.h>
 #include <thylacine/page.h>
 #include <thylacine/proc.h>
@@ -22,6 +23,7 @@
 #include <thylacine/spinlock.h>
 #include <thylacine/spoor.h>
 #include <thylacine/syscall.h>
+#include <thylacine/territory.h>
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
 #include <thylacine/vivarium.h>
@@ -143,7 +145,8 @@ static long ll_dev_read(struct Spoor *c, void *buf, long n, s64 off) {
         ((u8 *)buf)[i] = off + i < (s64)PAGE_SIZE ? g_ll_head[off + i] : (u8)0x5A;
     return n;
 }
-static struct Dev g_ll_dev = { .dc = '?', .name = "long file", .read = ll_dev_read };
+static struct Dev g_ll_dev = { .dc = '?', .name = "long file", .read = ll_dev_read,
+                               .may_back_mapping = true };
 
 static bool ll_copy(struct Proc *self, size_t pages) {
     struct Spoor *s = spoor_alloc(&g_ll_dev);
@@ -357,6 +360,8 @@ static struct Proc *g_ll_other;      // whose sibling maps something else at the
 static u64          g_ll_tail;       // from here on, 100 pages
 static s64          g_ll_block;
 
+static struct Proc *g_ll_joins;      // whose sibling maps the first piece's place again
+static bool         g_ll_joined;
 static bool         g_ll_clean;      // at each pause: gone below it, whole from it on
 
 static void ll_count_pause(struct AddrSpace *as, u64 at) {
@@ -365,7 +370,15 @@ static void ll_count_pause(struct AddrSpace *as, u64 at) {
         (v->burrow->type == BURROW_TYPE_ANON_LAZY &&
          !burrow_lazy_slot_for_test(v->burrow, (size_t)((v->burrow_offset + at - v->vaddr_start) / PAGE_SIZE))))
         g_ll_clean = false;
-    if (g_ll_pauses++ != 0 || !g_ll_other || at > g_ll_tail) return;
+    if (g_ll_pauses++ != 0) return;
+    if (g_ll_joins) {
+        const u64 length = SCHED_LOOP_STRIDE * PAGE_SIZE;
+        s64 va = sys_burrow_attach_lazy_for_proc(g_ll_joins, length);
+        g_ll_joined = va > 0 && (u64)va + length == at && vma_lookup_in(as, (u64)va) == vma_lookup_in(as, at);
+        vma_refuse_alloc_for_test(true);
+        return;
+    }
+    if (!g_ll_other || at > g_ll_tail) return;
     if (sys_burrow_detach_for_proc(g_ll_other, g_ll_tail, 100 * PAGE_SIZE) != 0) return;
     g_ll_block = sys_burrow_attach_for_proc(g_ll_other, 100 * PAGE_SIZE);
     if (g_ll_block > 0 && !ll_touch(g_ll_other, (u64)g_ll_block, 1, PAGE_SIZE)) g_ll_block = 0;
@@ -436,7 +449,7 @@ void test_long_loops_decommit_of_what_changed(void) {
     TEST_ASSERT(ok && g_ll_block == (s64)g_ll_tail, "fixture: an eager block took the range's tail at a pause");
     TEST_EXPECT_EQ(rc, 0, "the call that was admitted ends well");
     TEST_ASSERT(there && tables > 0, "and leaves the block alone, the page that was touched mapped");
-    TEST_EXPECT_EQ(paid, 100u, "its pages are all that is paid for");
+    TEST_EXPECT_EQ(paid, (u32)burrow_backing_pages(100 * PAGE_SIZE), "its pages are all that is paid for");
     TEST_EXPECT_EQ(next, (s64)-1, "control: a call that finds it there is refused");
     TEST_ASSERT(gone == 0 && after == 0, "and nothing is left to pay for");
     TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nor any memory");
@@ -533,4 +546,63 @@ void test_long_loops_refused_at_the_end(void) {
     TEST_ASSERT(rc == -1 && pauses == 0, "a range that ends in a code region is refused");
     TEST_EXPECT_EQ(after, before, "with nothing changed");
     TEST_EXPECT_EQ(short_of, 0, "control: short of it, the range goes");
+}
+
+// A sibling's mapping can take the place of the first piece and join what is left. The
+// next piece then ends inside a mapping: with no struct for a tail, the rest goes whole.
+void test_long_loops_joined_from_below(void) {
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    s64 lazy = sys_burrow_attach_lazy_for_proc(p, 700 * PAGE_SIZE);
+    bool ok = lazy > 0 && ll_touch(p, (u64)lazy, 700, PAGE_SIZE);
+    g_ll_joins  = p;
+    g_ll_joined = false;
+    s64 rc = ok ? ll_counted_detach(p, (u64)lazy, 700 * PAGE_SIZE) : -1;
+    vma_refuse_alloc_for_test(false);
+    g_ll_joins = NULL;
+    const u32 pauses = g_ll_pauses, paid = p->as->page_count;
+    struct Vma *v = vma_lookup(p, (u64)lazy);
+    const u64 stays = v ? v->vaddr_end - v->vaddr_start : 0;
+    p->state = PROC_STATE_ZOMBIE;
+    proc_free(p);
+    TEST_ASSERT(ok && g_ll_joined, "fixture: the sibling's mapping lies below the rest and is one with it");
+    TEST_EXPECT_EQ(rc, 0, "the call takes its range");
+    TEST_EXPECT_EQ(pauses, 1u, "the rest in one hold");
+    TEST_EXPECT_EQ(stays, (u64)SCHED_LOOP_STRIDE * PAGE_SIZE, "and leaves the sibling's mapping");
+    TEST_EXPECT_EQ(paid, 0u, "which holds nothing yet");
+}
+
+static hidx_t g_ll_fd;
+static s64 ll_map_file_fixed(struct Proc *p, u64 va, u64 length) {
+    return sys_mmap_fixed_file_for_proc(p, va, (u64)g_ll_fd, length,
+                                        VIV_PROT_READ | VIV_PROT_WRITE, (u64)LL_DATA);
+}
+
+// A file's private copy over touched memory: what was there goes in pieces, and the
+// copy is all that is there and paid for.
+void test_long_loops_map_file_over(void) {
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    u64 live = burrow_total_created() - burrow_total_destroyed();
+    p->territory = territory_alloc();
+    struct Spoor *f = spoor_alloc(&g_ll_dev);
+    g_ll_size = LL_DATA + 600 * (s64)PAGE_SIZE;
+    g_ll_fd = p->territory && f ? handle_alloc(p, KOBJ_SPOOR, RIGHT_READ, f) : -1;
+    s64 va = sys_burrow_attach_lazy_for_proc(p, 600 * PAGE_SIZE);
+    bool ok = g_ll_fd >= 0 && va > 0 && ll_touch(p, (u64)va, 600, PAGE_SIZE);
+    const u32 before = p->as->page_count - p->as->pgtable_pages;
+    s64 at = ok ? ll_counted(ll_map_file_fixed, p, (u64)va, 600 * PAGE_SIZE) : -1;
+    const u32 pauses = g_ll_pauses, after = p->as->page_count - p->as->pgtable_pages;
+    struct Vma *v = vma_lookup(p, (u64)va);
+    struct page *pg = v && v->burrow && v->burrow->type == BURROW_TYPE_ANON_LAZY
+                    ? burrow_lazy_slot_for_test(v->burrow, 599) : NULL;
+    const u8 last = pg ? ((const u8 *)pa_to_kva(page_to_pa(pg)))[PAGE_SIZE - 1] : 0;
+    p->state = PROC_STATE_ZOMBIE;
+    proc_free(p);
+    TEST_ASSERT(ok, "fixture: a file, and 600 touched pages to map it over");
+    TEST_EXPECT_EQ(at, va, "it is mapped there");
+    TEST_EXPECT_EQ(pauses, 2u, "the pages there went in three pieces");
+    TEST_EXPECT_EQ((u32)last, 0x5Au, "the file's bytes are there");
+    TEST_EXPECT_EQ(after, before, "and are all that is paid for");
+    TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
 }

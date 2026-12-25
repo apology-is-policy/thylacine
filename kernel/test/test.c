@@ -4432,6 +4432,8 @@ struct test_case g_tests[] = {
     { "long_loops.last_drop",                                 test_long_loops_last_drop,                        false, NULL },
     { "long_loops.no_struct",                                 test_long_loops_no_struct,                        false, NULL },
     { "long_loops.refused_at_the_end",                        test_long_loops_refused_at_the_end,               false, NULL },
+    { "long_loops.joined_from_below",                         test_long_loops_joined_from_below,                false, NULL },
+    { "long_loops.map_file_over",                             test_long_loops_map_file_over,                    false, NULL },
     { "mycelium.a_file_crosses",                              test_mycelium_a_file_crosses,                      false, NULL },
     { "mycelium.groups",                                      test_mycelium_groups,                              false, NULL },
     { "mycelium.opt_in",                                      test_mycelium_opt_in,                              false, NULL },
