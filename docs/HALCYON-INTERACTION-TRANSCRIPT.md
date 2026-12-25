@@ -4,8 +4,8 @@ How sections 3 to 6 of [HALCYON-INTERACTION](HALCYON-INTERACTION.md) (approved
 2026-09-24) are built for the transcript: a character caret, word motion, search,
 mouse selection and copying in the read-only output of a terminal tile and of the
 console renderer. Written 2026-12-24 on main cf01f8fa9, before the code. It adds no
-syscall, no wire operation and no authority. Section 10 lists the three points the
-approved text does not settle; the operator decides those.
+syscall, no wire operation and no authority. Section 10 has the three points the
+approved text did not settle, and what the operator decided.
 
 ## 1. What it replaces
 
@@ -233,24 +233,21 @@ terminal.
 - **Without a session clipboard** all four say so. That is every image today but the
   one built to qualify it.
 
-## 10. For the operator
+## 10. Decided by the operator
 
-1. **`y` and `p` in a transcript.** The tile's register has no route into ut: ut takes
-   no bracketed paste, paste is never replayed keys, and Alt-P fetches the shared
-   clipboard. Recommended, and built: each names its key with Space and does nothing
-   else, and a tile keeps no register. The alternative is a new operation by which ut
-   fetches the register.
-2. **Expired history.** Section 6 of the approved text says to cancel the oldest
-   inspection. Taken literally the tile falls back to INS, and the reader's next `j`
-   goes to the shell. Section 2 above keeps the tile in NOR and drops only what expired.
+On 2026-12-25, each as built (`dec-2026-12-25-transcript-selection`):
 
-3. **What admits a reader's own copy.** Section 9 of the approved text has the
-   compositor check focus for every copy. Recommended, and built: the key itself stands
-   for that check, as section 9 above says. The alternative is a new request on the
-   compositor's control channel; it would refuse a copy when focus moved on before the
-   check.
-
-Steps a to d below depend on none of them.
+1. **`y` and `p` in a transcript** each name their key with Space and do nothing else,
+   and a tile keeps no register. The register would have no route into ut: ut takes no
+   bracketed paste, paste is never replayed keys, and Alt-P fetches the shared
+   clipboard. The other choice was a new operation by which ut fetches the register.
+2. **Expired history** leaves the tile in NOR and drops only what expired (section 2
+   above). The approved text said to cancel the inspection: the tile would fall back to
+   INS and the reader's next `j` would go to the shell. Its section 6 is corrected.
+3. **What admits a reader's own copy** is the key (section 9 above). The approved text
+   had the compositor check focus for every copy. The other choice was a new request on
+   the compositor's control channel, which would refuse a copy when focus moved on
+   before the check. Its section 9 now says so.
 
 ## 11. Order
 

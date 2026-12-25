@@ -210,10 +210,13 @@ Starting NOR inspection captures the current live grid into an immutable text
 snapshot and anchors the view. New output continues being consumed; it neither
 steals the view nor mutates the selection. Existing frozen transcript blocks can
 be referenced by stable ID. Inspection uses the existing transcript budget,
-not a second unbounded history. Pinned history counts toward that budget. If
-retention would exceed it, cancel the oldest inspection snapshot, explain
-'History expired', and clear invalid selection/search references. Never stop
-draining the producer to preserve a selection indefinitely.
+not a second unbounded history, and pins no history against it. When the budget
+drops text that is being inspected, clear every selection, caret and search
+reference on it, put the caret on the oldest line left, explain 'History expired',
+and stay in NOR: the reader's next key is still the reader's and never reaches the
+shell. Never stop draining the producer to preserve a selection indefinitely.
+(Corrected 2026-12-25 by the operator's vote; the text first said to cancel the
+inspection.)
 
 Search covers retained text and the captured live snapshot, not hidden Beacon
 attributes. v1 search is literal UTF-8 text, case-sensitive, with forward/backward
@@ -380,6 +383,13 @@ an admitted read may finish after focus changes, within its bounded lifetime.
 This explicitly permits completion, not fresh background reads. A stale reply,
 dead controller or session teardown discards the pending operation. This order
 must be represented in the implementation tests, not approximated by timing.
+
+A copy the reader makes from a transcript (section 5) is the renderer's own and has
+no such request. The key admits it: the compositor gives a key only to the focused
+tile of the normal seat, so a key that arrived is its focus decision, made in the
+order of its event loop. The seat is asked once more when the copy is published:
+nothing is copied while a trusted SAK episode owns it. (Operator's vote,
+2026-12-25.)
 
 This is a foreground-application boundary, not a claim that a focused malicious
 application is harmless. Boosty's privileged chrome is the clipboard participant;
