@@ -1774,26 +1774,11 @@ static bool dontneed_admits(const struct Vma *v) {
     return v->burrow->type == BURROW_TYPE_ANON_SHARED;
 }
 
-// burrow_advise_release_in: the madvise(MADV_DONTNEED) analog (SYS_BURROW_DECOMMIT).
-// See burrow_decommit and burrow_dontneed in burrow.h for the contracts. B-1a': the range may span the pieces a protect
-// cut, so it is walked as a range -- one scan from the head, then successors
-// (the B-1a audit's F2 shape) -- with every refusal decided before the first
-// PTE goes, so a refused call changes nothing. `shared_ok` is the phenotype's
-// MADV_DONTNEED, which admits shared anonymous ranges too and releases only
-// the private ones (burrow_release_lazy_range_in refuses the rest).
-static int burrow_advise_release_in(struct AddrSpace *as, u64 vaddr, size_t length,
-                                    bool shared_ok) {
-    if (!as)                         return -(int)T_E_INVAL;
-    if (length == 0)                 return -(int)T_E_INVAL;
-    if (vaddr & (PAGE_SIZE - 1))     return -(int)T_E_INVAL;
-    if (length & (PAGE_SIZE - 1))    return -(int)T_E_INVAL;
-    u64 end = vaddr + length;
-    if (end < vaddr)                 return -(int)T_E_INVAL;     // overflow
-    if (end > USER_VA_TOP)           return -(int)T_E_INVAL;
-
-    // 1. Admission: contiguous cover by plain ANON_LAZY mappings, nothing else.
-    //    The two refusals carry Linux's madvise errnos (B-1b): a hole is ENOMEM,
-    //    a mapping the release cannot apply to is EINVAL.
+// Whether an advice applies to all of [vaddr, end): contiguous cover by mappings it
+// admits, nothing else. The two refusals carry Linux's madvise errnos (B-1b): a hole
+// is ENOMEM, a mapping the release cannot apply to is EINVAL. One scan from the head,
+// then successors (the B-1a audit's F2 shape).
+static int advise_admits_in(struct AddrSpace *as, u64 vaddr, u64 end, bool shared_ok) {
     u64 cur = vaddr;
     for (struct Vma *v = vma_next_overlap_in(as, vaddr, end);
          v && v->vaddr_start < end; v = v->next) {
@@ -1802,36 +1787,107 @@ static int burrow_advise_release_in(struct AddrSpace *as, u64 vaddr, size_t leng
             return -(int)T_E_INVAL;                                  // not ours to release
         cur = v->vaddr_end;
     }
-    if (cur < end)                         return -(int)T_E_NOMEM;   // a hole at the tail
+    return cur < end ? -(int)T_E_NOMEM : 0;                          // a hole at the tail
+}
 
-    // 2. Clear every leaf PTE in the range + broadcast TLBI -- BEFORE any page is
-    //    freed to the buddy, so no stale PTE/TLB entry aliases a recycled page (the
-    //    burrow_unmap / "MMU user-PTE clear + TLBI" discipline). Idempotent on
-    //    never-faulted pages; absent subtrees are skipped. asid arg vestigial.
-    (void)vma_uninstall_range_in(as, vaddr, end);
+#ifdef KERNEL_TESTS
+// Between two pieces, where a release holds no lock: a sibling's turn.
+static void (*release_pause_hook)(struct AddrSpace *, u64);
+void burrow_release_pause_hook_for_test(void (*hook)(struct AddrSpace *, u64)) {
+    __atomic_store_n(&release_pause_hook, hook, __ATOMIC_RELEASE);
+}
+#endif
 
-    // 3. Release each mapping's overlap: pages + emptied nodes freed, page_count
-    //    uncharged for both. A later touch re-faults a fresh zero page + re-charges.
-    //    A shared overlap is not released (another space may map its pages,
-    //    I-7): step 2's uninstall was the whole of its advice, and refunded
-    //    a sharer's leaves.
-    for (struct Vma *v = vma_next_overlap_in(as, vaddr, end);
+// Lets go of as->lock between two pieces of a release that goes on at `at`, for a
+// sibling's fault and for the CPU. True: the thread is to die, and the lock is not held.
+static bool release_pause(struct AddrSpace *as, u64 at) {
+    spin_unlock(&as->lock);
+#ifdef KERNEL_TESTS
+    void (*hook)(struct AddrSpace *, u64) = __atomic_load_n(&release_pause_hook, __ATOMIC_ACQUIRE);
+    if (hook) hook(as, at);
+#else
+    (void)at;
+#endif
+    if (sched_loop_pause(SCHED_LOOP_STRIDE - 1u)) return true;
+    spin_lock(&as->lock);
+    return false;
+}
+
+// One piece of an advice: SCHED_LOOP_STRIDE resident pages from `at` on, a mapping
+// with none counting for one. Returns where the next piece starts, `end` when there
+// is none. The lock was free since the range was admitted, so a mapping the advice
+// does not admit any more is passed over, and a hole is nothing to release.
+//
+// In each mapping the leaf PTEs go first (+ broadcast TLBI), then the pages: no stale
+// entry aliases a recycled page. A shared overlap is not released (another space may
+// map its pages, I-7): the uninstall is the whole of its advice, and refunds a
+// sharer's leaves.
+static u64 advise_piece_in(struct AddrSpace *as, u64 at, u64 end, bool shared_ok) {
+    size_t left = SCHED_LOOP_STRIDE;
+    for (struct Vma *v = vma_next_overlap_in(as, at, end);
          v && v->vaddr_start < end; v = v->next) {
-        u64 lo = v->vaddr_start > vaddr ? v->vaddr_start : vaddr;
-        u64 hi = v->vaddr_end   < end   ? v->vaddr_end   : end;
-        (void)burrow_release_lazy_range_in(as, v, lo, hi);
+        if (left == 0) return at;
+        const u64 lo = v->vaddr_start > at  ? v->vaddr_start : at;
+        const u64 hi = v->vaddr_end   < end ? v->vaddr_end   : end;
+        size_t n = 0;
+        u64 upto = hi;
+        if (shared_ok ? dontneed_admits(v) : lazy_release_admits(v)) {
+            const size_t slot = (size_t)((v->burrow_offset + (lo - v->vaddr_start)) / PAGE_SIZE);
+            const size_t stop = slot + (size_t)((hi - lo) / PAGE_SIZE);
+            n = stop - slot;
+            if (n > left) {
+                size_t past = slot;
+                for (n = 0; n < left; n++) {
+                    past = pagemap_next_resident(&v->burrow->pm, &v->burrow->lock, past, stop);
+                    if (past >= stop) break;
+                    past++;
+                }
+                if (past < stop) upto = lo + (u64)(past - slot) * PAGE_SIZE;
+            }
+            (void)vma_uninstall_range_in(as, lo, upto);
+            (void)burrow_release_lazy_range_in(as, v, lo, upto);
+        }
+        at = upto;
+        if (upto < hi) return at;
+        left -= n ? n : 1u;
     }
-    return 0;
+    return end;
+}
+
+// The madvise(MADV_DONTNEED) analog (SYS_BURROW_DECOMMIT). See burrow_decommit and
+// burrow_dontneed in burrow.h for the contracts. `shared_ok` is the phenotype's
+// MADV_DONTNEED, which admits shared anonymous ranges too and releases only the
+// private ones. Every refusal is decided before the first PTE goes, so a refused call
+// changes nothing. What a range holds is the program's choice, so it goes in pieces.
+static int burrow_advise_release(struct AddrSpace *as, u64 vaddr, size_t length,
+                                 bool shared_ok) {
+    if (!as)                         return -(int)T_E_INVAL;
+    if (length == 0)                 return -(int)T_E_INVAL;
+    if (vaddr & (PAGE_SIZE - 1))     return -(int)T_E_INVAL;
+    if (length & (PAGE_SIZE - 1))    return -(int)T_E_INVAL;
+    const u64 end = vaddr + length;
+    if (end < vaddr)                 return -(int)T_E_INVAL;     // overflow
+    if (end > USER_VA_TOP)           return -(int)T_E_INVAL;
+
+    spin_lock(&as->lock);
+    int rc = advise_admits_in(as, vaddr, end, shared_ok);
+    for (u64 at = vaddr; rc == 0; ) {
+        at = advise_piece_in(as, at, end, shared_ok);
+        if (at >= end) break;
+        if (release_pause(as, at)) return -(int)T_E_IO;
+    }
+    spin_unlock(&as->lock);
+    return rc;
 }
 
 int burrow_decommit(struct Proc *p, u64 vaddr, size_t length) {
-    if (!p || !p->as) return -(int)T_E_INVAL;
-    return burrow_advise_release_in(p->as, vaddr, length, false);
+    if (!p) return -(int)T_E_INVAL;
+    return burrow_advise_release(p->as, vaddr, length, false);
 }
 
 int burrow_dontneed(struct Proc *p, u64 vaddr, size_t length) {
-    if (!p || !p->as) return -(int)T_E_INVAL;
-    return burrow_advise_release_in(p->as, vaddr, length, true);
+    if (!p) return -(int)T_E_INVAL;
+    return burrow_advise_release(p->as, vaddr, length, true);
 }
 
 #ifdef KERNEL_TESTS

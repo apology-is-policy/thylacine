@@ -8456,13 +8456,10 @@ static s64 advise_release_core(struct Proc *p, u64 vaddr_raw, u64 length_raw,
     if (vaddr_raw < EXEC_USER_BURROW_BASE)           return -(s64)T_E_NOSYS;
     if (vaddr_raw > EXEC_USER_BURROW_TOP - length)   return -(s64)T_E_NOSYS;
 
-    spin_lock(&p->as->lock);
     // The release does the range's PTE clear (+ TLBI before any free),
     // the per-slot page + node free and the page_count uncharge for both.
-    int rc = shared_ok ? burrow_dontneed(p, vaddr_raw, length)
-                       : burrow_decommit(p, vaddr_raw, length);
-    spin_unlock(&p->as->lock);
-    return (s64)rc;
+    return shared_ok ? burrow_dontneed(p, vaddr_raw, length)
+                     : burrow_decommit(p, vaddr_raw, length);
 }
 
 VISIBLE_IF_KERNEL_TESTS

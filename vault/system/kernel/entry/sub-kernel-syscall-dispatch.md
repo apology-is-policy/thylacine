@@ -2148,7 +2148,7 @@ slot is touched, so `page_count` (pages and nodes, at fault) and `PROC_VMA_MAX`
 bound the real resource use, never the reservation's byte size -- which is why
 a JS engine's 4 GiB region and a Wasm linear memory's reservation are both
 admitted. `sys_burrow_decommit_for_proc` is bounded by the window too and, via
-`burrow_decommit_in`, spans the pieces a protect cut -- refusing, changing
+`burrow_advise_release`, spans the pieces a protect cut -- refusing, changing
 nothing, a hole or any mapping in the range that is not a plain ANON_LAZY one
 ([[sub-kernel-burrow]]). The spawn validator
 (`sys_spawn_full_argv_validate_req`) refuses a `page_budget` over

@@ -202,7 +202,7 @@ writable-segment fill) with the mapping address space; and
 `burrow_file_install_page_for_test`. Take: `burrow_lazy_populate`'s
 all-or-nothing unwind. Take-next: `burrow_release_lazy_range_in`, the
 per-mapping release the range detach ([[sub-kernel-vma]]) and
-`burrow_decommit_in` both loop over. Swap: `burrow_lazy_swap_slot`, the COW
+`burrow_advise_release` both loop over. Swap: `burrow_lazy_swap_slot`, the COW
 break's commit. Mirror: `burrow_clone_cow` (Plan 9's `dupseg`), under
 `src->lock`, with `clone_take_share` as the hook. Destroy:
 `burrow_free_internal`'s FILE arm (`file_put_page`: a plain `free_pages`)

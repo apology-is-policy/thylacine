@@ -1028,17 +1028,22 @@ int burrow_unmap_in(struct AddrSpace *as, u64 vaddr, size_t length);
 // pages AND the nodes. The mappings + the reservation stay; a later touch
 // re-faults a fresh zero page. Idempotent on never-faulted slots.
 //
-// Returns 0 on success (>= 0 pages released); -T_E_INVAL on a bad range or a
+// The admission is one look under as->lock. The release then goes in pieces of
+// SCHED_LOOP_STRIDE resident pages, and between two of them the lock is let go and the
+// CPU offered (sched_loop_pause). So a sibling thread's fault waits for a piece, not for
+// the range; and what a sibling maps into the range meanwhile is released like the rest
+// if it is plain lazy memory, else left alone.
+//
+// Returns 0 on success (>= 0 pages released); -T_E_IO if the calling thread is to die
+// (some pieces were released, some not); -T_E_INVAL on a bad range or a
 // mapping that is not plain lazy anonymous memory (Linux's "advice not
 // applicable to this mapping"); -T_E_NOMEM on a hole (B-1b: the errno reaches
 // the phenotype madvise row; the native SYS_BURROW_DECOMMIT flattens to -1).
 //
-// PRECONDITION: the caller MUST hold as->lock (a vmas reader + a pagemap
-// mutator — the #713 discipline, like burrow_unmap). Decommit relies on as->lock
-// excluding concurrent faulters (the single-address-space invariant of an
-// ANON_LAZY Burrow), so the take is race-free; free_pages runs under as->lock
-// (the established attach/unmap order), never under v->lock. Lock order
-// as->lock -> v->lock for the per-slot take.
+// The caller holds no lock. Each piece runs under as->lock, which excludes concurrent
+// faulters (the single-address-space invariant of an ANON_LAZY Burrow), so a take is
+// race-free; free_pages runs under as->lock (the established attach/unmap order), never
+// under v->lock. Lock order as->lock -> v->lock for the per-slot take.
 int burrow_decommit(struct Proc *p, u64 vaddr, size_t length);
 
 // burrow_dontneed: the phenotype's madvise(MADV_DONTNEED) (votes 117 + 119;
@@ -1046,7 +1051,7 @@ int burrow_decommit(struct Proc *p, u64 vaddr, size_t length);
 // the range is admitted too, and only unmapped: its pages stay in the Burrow
 // (another space may map them, I-7), its leaves are refunded if this space is
 // not the payer, and the next touch reads what is there -- Linux's zap. Same
-// errnos, same precondition.
+// errnos, same locks.
 int burrow_dontneed(struct Proc *p, u64 vaddr, size_t length);
 
 // The per-mapping half of the above, for vma.c's range detach: release the
@@ -1058,6 +1063,10 @@ u32 burrow_release_lazy_range_in(struct AddrSpace *as, const struct Vma *v,
                                  u64 lo, u64 hi);
 
 #ifdef KERNEL_TESTS
+// Called between two pieces of a long release, with no lock held and the address the
+// next piece starts at. NULL takes it out.
+void burrow_release_pause_hook_for_test(void (*hook)(struct AddrSpace *as, u64 at));
+
 // burrow_lazy_resident_count: the number of resident (faulted-in, not-decommitted)
 // pages in a lazy Burrow (ANON_LAZY, CODE or ANON_SHARED) — O(1) since B-1a' (the pagemap keeps
 // the count). Read under v->lock (lock order as->lock -> v->lock; the caller

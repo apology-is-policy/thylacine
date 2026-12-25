@@ -1690,10 +1690,8 @@ void test_demand_page_lazy_decommit_refault(void) {
     TEST_ASSERT(burrow_lazy_slot_for_test(v, 2) != NULL, "slot 2 resident");
     TEST_ASSERT(burrow_lazy_slot_for_test(v, 3) == NULL, "slot 3 sparse");
 
-    // Decommit the whole 4-page range (under as->lock, like the syscall path).
-    spin_lock(&p->as->lock);
+    // Decommit the whole 4-page range.
     int drc = burrow_decommit(p, USER_VA, FOUR_PAGES);
-    spin_unlock(&p->as->lock);
     TEST_EXPECT_EQ(drc, 0, "decommit succeeds");
     TEST_EXPECT_EQ((u64)p->as->page_count, 0ull, "decommit uncharges the 3 resident pages");
     TEST_ASSERT(burrow_lazy_slot_for_test(v, 0) == NULL, "slot 0 released");

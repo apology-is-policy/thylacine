@@ -9,7 +9,7 @@ guarded-by: [inv-i7, inv-i32, inv-i44]
 validated-by: [spec-burrow, spec-cow, spec-capacity, spec-payer, gate-smp]
 locks: [lock-burrow]
 created: 2026-08-02
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -68,14 +68,15 @@ address over whatever is there (the MAP_FIXED primitive; since B-1a'
 only the address arithmetic and answers `-T_E_*`; the PTE teardown that used to
 run here unconditionally is the detach's own, after its refusals).
 `burrow_share_into(dst, v, vaddr, prot)` is the cross-Proc form.
-`burrow_decommit(p, ..)` / `burrow_decommit_in(as, vaddr, length)` release the
-resident pages of lazy mappings without unmapping them -- since B-1a' across the
-pieces a protect cut, every refusal decided before the first release, and since
+`burrow_decommit(p, vaddr, length)` releases the resident pages of lazy mappings
+without unmapping them -- since B-1a' across the pieces a protect cut, every
+refusal decided before the first release, since 2026-12-25 in pieces with the
+space's lock let go between them (the caller holds no lock), and since
 B-1b speaking errno (`-T_E_NOMEM` for a hole, `-T_E_INVAL` for a mapping the
 release cannot apply to) for the phenotype `madvise` row and the Pouch wrapper
 -- the native `SYS_BURROW_DECOMMIT` still flattens to -1;
 `burrow_dontneed(p, vaddr, length)` (2026-11-14, the phenotype's
-`MADV_DONTNEED`) is the same core, `burrow_advise_release_in`, with shared
+`MADV_DONTNEED`) is the same core, `burrow_advise_release`, with shared
 ranges admitted: over an ANON_SHARED mapping it only uninstalls this space's
 leaves (a sharer's refunded, [[sub-kernel-vma]]) and releases no page, so the
 next touch maps the page that is there; the decommit (`MADV_FREE`, the native
@@ -984,17 +985,28 @@ a reservation costs nothing and may be the whole window: a release must cost
 what was touched, the bound `mmu_uninstall_user_range` keeps for the PTEs (the
 B-1a audit's F2 shape) and `pagemap_walk_steps` witnesses.
 
-`burrow_decommit_in` is the same release over a RANGE of mappings: an
-admission pass (contiguous cover by plain ANON_LAZY mappings from
+`burrow_advise_release` is the same release over a RANGE of mappings: an
+admission pass (`advise_admits_in`: contiguous cover by plain ANON_LAZY mappings from
 `vma_next_overlap_in` and successors; a hole at the head, between or at the
 tail, or any other kind of mapping -- eager ANON, FILE, hardware, a shared-in,
 a guard -- answers with nothing changed: since B-1b `-T_E_NOMEM` for a hole
 and `-T_E_INVAL` for another kind of mapping, Linux's madvise errnos, which
 `sys_burrow_decommit_core` extends with the window's `-T_E_NOSYS` and the
-native 84 flattens to -1), then the range's PTEs cleared
-(the burrow_unmap discipline: TLBI before any page reaches the buddy), then
-each mapping's overlap released. It spans the pieces a protect cut, as Linux's
-`madvise` spans VMAs. `burrow_decommit(p, ..)` wraps it on `p->as`.
+native 84 flattens to -1), then the release, piece by piece
+(`advise_piece_in`): in each mapping the leaf PTEs first (the burrow_unmap
+discipline: TLBI before any page reaches the buddy), then its pages. It spans the
+pieces a protect cut, as Linux's `madvise` spans VMAs.
+
+A piece is 256 resident pages, a mapping with none counting for one, so its cost
+is what it holds and not the addresses it covers. Between two pieces the lock is
+free and `sched_loop_pause` offers the CPU. Until 2026-12-25 the whole range went
+under one hold of `as->lock`: every page fault of the process waited for it, and the
+CPU ran nothing else. What a sibling maps into the rest of the range meanwhile is
+released if it is plain lazy memory, and passed over if it is not: each mapping is
+asked again. That is no promise lost. The advice and the sibling's calls overlap in
+time, and `Decommit` in `specs/capacity.tla` takes one slot at a time. A thread that
+is to die ends the call between two pieces with `-T_E_IO`
+(`long_loops.decommit`, `.decommit_pieces`, `.decommit_of_what_changed`).
 
 `burrow_map_fixed_in` gained `payer` and lost its unconditional PTE teardown:
 the surgery is `vma_replace_range_in`, whose detach uninstalls after its
