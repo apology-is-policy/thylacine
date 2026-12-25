@@ -66,8 +66,9 @@ bool account_within(const struct MemoryAccount *a, const struct MemoryAccount *t
 // Section 4's limit change: the whole vector or nothing, and -1 when a class would exceed
 // the ceiling of any ancestor. Lowering below what is in use is allowed: what is there stays,
 // and only what would add to it is refused (retain.h, voucher.h). Rounded down to pages. A class's
-// first limit waits a moment for the charges that are being made without the lock, so the caller
-// holds none that an account_admit could want.
+// first limit waits a moment for the charges that are being made without the tree lock. Those take
+// no lock but can be interrupted, so the caller holds neither that lock nor one that an interrupt
+// handler takes.
 int account_set_limits(struct MemoryAccount *a, const u64 limit[ACCOUNT_CLASSES]);
 
 // Adds to or takes from `a` and each ancestor. A parent's total covers its child's, so a

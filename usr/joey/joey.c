@@ -14100,7 +14100,9 @@ static int joey_main(void) {
         // `spinint` the cat legs show who may read the terminal (PTY-DESIGN
         // 4.2): the line typed at a stopped `cat` is the shell's, also when it
         // comes in one write with the ^Z, and `cat &` stops at its first read
-        // (tty:ttin) and reads after `fg`. Boot-fatal;
+        // (tty:ttin) and reads after `fg`. A shell in a script (`nested`) gives
+        // the terminal back to the script, and not when the outer one has it.
+        // Boot-fatal;
         // a silent hang is converted to a named FAIL by the probe's watchdog.
         {
             const char jc_name[] = "/bin/jc-probe";
@@ -14116,7 +14118,7 @@ static int joey_main(void) {
                 return 1;
             }
             t_putstr("joey: PTY-4 job-control E2E OK (hosted ut: run/stop/"
-                     "jobs/fg-restop/bg/fg-int/catstop/ahead/ttin/"
+                     "jobs/fg-restop/bg/fg-int/catstop/ahead/ttin/nested/"
                      "spinint/spinnote/maskstop/"
                      "exit over a live "
                      "pts; killst)\n");

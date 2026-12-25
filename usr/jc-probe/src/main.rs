@@ -60,6 +60,10 @@
 //   ttin   `cat &` reads the terminal from behind: `tty:ttin` stops it. `wait`
 //          ends at the stop with 149, 128 + SIGTTIN, and the next prompt says
 //          `Stopped (tty input)`. `fg` gives it the terminal: it reads a line.
+//   nested A shell inside a script. The one that leaves gives the terminal back
+//          to the script's group, whose next command reads it. Then the script is
+//          stopped under the shell: the outer shell has the terminal, the inner
+//          one ends at its first read, and must not hand the terminal on.
 //   spinint `debug-child spin-tty` writes SPINNING and spins with no syscall;
 //          `^C` must end it and give a prompt. Only an IRQ return reaches a
 //          thread that never traps (ARCH 8.8.3, #964: the IRQ tail had no
@@ -89,6 +93,7 @@
 extern crate alloc;
 
 use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::time::Duration;
 use libthyla_rs::fs::{self, File, OpenOptions};
@@ -203,6 +208,50 @@ fn await_terminal(mfd: i64, shell_fg: i64, to_job: bool, leg: &str) -> bool {
     } else {
         ": ut never took the terminal back)\n"
     });
+    false
+}
+
+/// Wait until a group that is none of `known` has the terminal, and say which.
+fn await_new_group(mfd: i64, known: &[i64], leg: &str) -> Option<i64> {
+    let start = Instant::now();
+    while start.elapsed() < HANDOFF_LIMIT {
+        // SAFETY: SVC wrapper on the live master.
+        let fg = unsafe { t_tty_get_fg(mfd) };
+        if fg > 0 && !known.contains(&fg) {
+            return Some(fg);
+        }
+        let _ = libthyla_rs::time::sleep(HANDOFF_POLL);
+    }
+    t_putstr(&format!("jc-probe: FAIL ({}: no new group took the terminal)\n", leg));
+    None
+}
+
+fn await_group(mfd: i64, group: i64, leg: &str) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < HANDOFF_LIMIT {
+        // SAFETY: SVC wrapper on the live master.
+        if unsafe { t_tty_get_fg(mfd) } == group {
+            return true;
+        }
+        let _ = libthyla_rs::time::sleep(HANDOFF_POLL);
+    }
+    t_putstr(&format!("jc-probe: FAIL ({}: group {} never had the terminal)\n", leg, group));
+    false
+}
+
+/// Wait until `pid` has ended: a zombie, or reaped.
+fn await_end(pid: i64, leg: &str) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < HANDOFF_LIMIT {
+        let mut status = String::new();
+        let read = File::open(&format!("/proc/{}/status", pid))
+            .and_then(|mut f| f.read_to_string(&mut status));
+        if read.is_err() || status.contains("ZOMBIE") {
+            return true;
+        }
+        let _ = libthyla_rs::time::sleep(HANDOFF_POLL);
+    }
+    t_putstr(&format!("jc-probe: FAIL ({}: the inner shell did not end)\n", leg));
     false
 }
 
@@ -538,6 +587,95 @@ fn cat_ends(d: &mut Driver, shell_fg: i64, leg: &str) -> bool {
         && await_terminal(d.mfd, shell_fg, false, leg)
 }
 
+/// The nested rung's script. It says when it runs, and reading up to that empties the
+/// master's ring of the editor's redraws. Its first `head` ends with a line, so the script's
+/// group is known before the shell inside takes the terminal.
+const NEST_PATH: &str = "/jc-nest.ut";
+const NEST_SCRIPT: &[u8] = b"echo nesting | tr a-z A-Z\nhead -n 1\nut\nhead -n 1\n";
+const NEST_LINE: &[u8] = b"ut /jc-nest.ut\r";
+
+/// As `cat_answers`, and the offset just past the answer: what follows can come in the
+/// same read, so a mark taken afterwards may lie behind it.
+fn answered(d: &mut Driver, line: &[u8], leg: &str) -> Option<usize> {
+    let m = d.mark();
+    if !cat_answers(d, line, leg) {
+        return None;
+    }
+    let echo = d.past(m, line)?;
+    d.past(echo, line)
+}
+
+/// Runs the script up to the prompt of the shell inside it: (the script's group, the
+/// inner shell's).
+fn nest(d: &mut Driver, shell_fg: i64, line: &[u8]) -> Option<(i64, i64)> {
+    let m = d.mark();
+    if !d.send(NEST_LINE, "nested-spawn") || !d.read_until(m, b"NESTING", 1, "nested-spawn") {
+        return None;
+    }
+    let script = await_new_group(d.mfd, &[shell_fg], "nested-script")?;
+    let m = answered(d, line, "nested-first")?;
+    let inner = await_new_group(d.mfd, &[shell_fg, script], "nested-inner")?;
+    d.read_until(m, PROMPT, 1, "nested-inner-prompt")
+        .then_some((script, inner))
+}
+
+/// The script's last command reads `line`, and the outer shell has the terminal again.
+fn nest_ends(d: &mut Driver, shell_fg: i64, line: &[u8]) -> bool {
+    let Some(m) = answered(d, line, "nested-last") else {
+        return false;
+    };
+    d.read_until(m, PROMPT, 1, "nested-end")
+        && await_terminal(d.mfd, shell_fg, false, "nested-end")
+}
+
+fn nested(d: &mut Driver, shell_fg: i64) -> bool {
+    let made = File::create(NEST_PATH).and_then(|mut f| f.write_all(NEST_SCRIPT));
+    if made.is_err() {
+        t_putstr("jc-probe: FAIL (cannot write the script) at leg nested\n");
+        return false;
+    }
+    let ok = nested_gives_back(d, shell_fg) && nested_leaves_alone(d, shell_fg);
+    let _ = fs::remove_file(NEST_PATH);
+    ok
+}
+
+fn nested_gives_back(d: &mut Driver, shell_fg: i64) -> bool {
+    let Some((script, _)) = nest(d, shell_fg, b"nestone") else {
+        return false;
+    };
+    // The inner shell's group is empty once it has gone. Had it kept the terminal, the
+    // script's `head` would read from behind and be stopped.
+    d.send(b"exit\r", "nested-exit")
+        && await_group(d.mfd, script, "nested-back")
+        && nest_ends(d, shell_fg, b"nesttwo")
+}
+
+fn nested_leaves_alone(d: &mut Driver, shell_fg: i64) -> bool {
+    let Some((script, inner)) = nest(d, shell_fg, b"nestthree") else {
+        return false;
+    };
+    let m = d.mark();
+    if !ctl_write(script as i32, b"suspend") {
+        t_putstr("jc-probe: FAIL (the /proc suspend write was refused) at leg nested\n");
+        return false;
+    }
+    if !d.read_until(m, b"Stopped  ut", 1, "nested-stop")
+        || !await_terminal(d.mfd, shell_fg, false, "nested-stop")
+        || !d.send(b"echo outer | tr a-z A-Z\r", "nested-outer")
+        || !d.read_until(m, b"OUTER", 1, "nested-outer")
+        || !await_end(inner, "nested-inner-end")
+    {
+        return false;
+    }
+    // The inner shell has done all it will ever do. Whoever has the terminal now keeps it.
+    let after = d.past(m, b"OUTER").unwrap_or(m);
+    d.read_until(after, PROMPT, 1, "nested-outer-prompt")
+        && await_terminal(d.mfd, shell_fg, false, "nested-outer")
+        && d.send(b"fg\r", "nested-fg")
+        && await_group(d.mfd, script, "nested-fg")
+        && nest_ends(d, shell_fg, b"nestfour")
+}
+
 fn run() -> i64 {
     // The watchdog first: every later hang mode becomes a named FAIL. A
     // spawn failure degrades to the boot-timeout backstop (reported).
@@ -828,6 +966,12 @@ fn run() -> i64 {
         return 18;
     }
 
+    // (h1d) A shell in a script: which group has the terminal after it.
+    leg("nested");
+    if !nested(&mut d, shell_fg) {
+        return 19;
+    }
+
     // (h2) A foreground job that never enters the kernel takes `^C`. Only an
     //      IRQ return can deliver the interrupt to it (ARCH 8.8.3, #964), and
     //      the kick sends its CPU one at once. SPINNING reaches us from inside
@@ -1021,7 +1165,7 @@ fn run() -> i64 {
 
     WD_DISARM.store(true, core::sync::atomic::Ordering::Release);
     t_putstr(
-        "jc-probe: PASS (run/stop/jobs/fg-restop/bg/fg-int/catstop/ahead/ttin/spinint/spinnote/maskstop/exit/killst over a hosted ut)\n",
+        "jc-probe: PASS (run/stop/jobs/fg-restop/bg/fg-int/catstop/ahead/ttin/nested/spinint/spinnote/maskstop/exit/killst over a hosted ut)\n",
     );
     0
 }

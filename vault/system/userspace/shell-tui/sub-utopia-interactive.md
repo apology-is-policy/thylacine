@@ -406,7 +406,8 @@ parent's next command a cooked terminal. It also seats the group it found in fro
 once the shell has gone, and every later reader would be in the background. It does both only while its own group has
 the terminal: an outer shell takes it back when the program between the two stops, and must not lose it to that program.
 The terminal is taken as the last step of `init_pts_session`, and a nested shell that cannot take it goes back into the
-group it came from. A pts read that ends on a line limit is a
+group it came from. On the device: `jc-probe`'s leg nested, a shell in a script that leaves once in front and once
+with the outer shell in front. A pts read that ends on a line limit is a
 known gap: a canonical read is not yet bounded to one line, and the line limit is 256
 bytes (OPEN-BUGS 2026-11-03T23:41:33Z).
 
