@@ -22,7 +22,7 @@ locks: []
 abis: [abi-boot-banner]
 design: ["docs/TOOLING.md", "docs/PORTABILITY.md", "docs/DEBUGGING-PLAYBOOK.md"]
 created: 2026-08-01
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -60,7 +60,7 @@ them run on no machine at all.
   sources declare that compiled into no pass. Stranded tests and warnings are
   reported, never fatal. On a Mac it also runs the Mac app's tests
   (`macrunner/app`, its own workspace); on another host it reports them
-  stranded.
+  stranded. On every host it runs netd's server (`tools/host-tests/netd`).
 
 ## Mechanism
 
@@ -540,8 +540,9 @@ directories; each package name comes from that directory's own `cargo metadata`,
 and a directory that names none stops the script. On a host whose triple ends
 in `host`, the crate's tests run as `cargo test` in its directory, every target,
 since it is a std program whose harness links. On any other host it is NO-HOST,
-and every test it declares is stranded. `macrunner/app` is the one entry, the Mac
-app (AppKit and Metal), on `apple-darwin`. Until then nothing routine ran its
+and every test it declares is stranded; an empty host is every host. The second entry,
+`tools/host-tests/netd`, is such a one ([[sub-netd-server]]). `macrunner/app` is the Mac
+app (AppKit and Metal), on `apple-darwin`. Until 2026-11-14 nothing routine ran its
 tests, and the pin on tapestryd's axis placement stood red for a day after
 39d8ca95b moved the line it read. The warning count reads cargo's footer for a
 bin's harness as well as a lib's. The app compiles libhalcyon's `scale.rs` in

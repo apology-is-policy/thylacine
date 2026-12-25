@@ -818,6 +818,39 @@ and exercised by the `usr/virtio-net-*` probes:
 - netd's fid state machine (§3.4) wraps smoltcp sockets; smoltcp owns the wire
   protocol correctness (its authors spec'd it — ROADMAP §9.3's "protocol
   correctness is smoltcp's responsibility" stands).
+- Where it is wrong for a machine with many conversations, netd builds it
+  patched: `usr/ports/smoltcp/patches` over the published crate, which stays as
+  it is in `third_party/rust` (`tools/patch-crates.py`, 2026-12-25). Six patches:
+  - A hardware address is asked for once a second **for each address** (RFC 1122
+    2.3.2.1), not once a second for the interface. With one clock for all, a
+    half-open call from an address nobody has, or a peer that left the network,
+    kept every other address from being found, the router's too.
+  - Six packets that ended netd, and `/net` with it, end nothing: a SYN from
+    `0.0.0.0`, a segment out of order where the sequence numbers begin anew, a lease
+    renewed after its end, a lease from a server at `0.0.0.0`, bytes that fit the
+    receive buffer but not the window that was told last, and an acknowledgment 25 days
+    late. The first three are upstream's own fixes. The window was a difference of two
+    sequence numbers below zero, which smoltcp answers with a panic; in a release build it
+    is 0 now, so the next wrong difference is one connection's loss. A sum that overflows
+    still ends netd: the device's programs are built with overflow checks. A host test
+    looks for the next one: `nothing_that_comes_ends_the_machine` sends what a stranger
+    might (`NETD_FRAMES`, `NETD_SEED`).
+  - The answer to a FIN is awaited from the moment it is queued, not from the
+    connection's last packet: a half that was shut down after a long quiet became a
+    reset. (Only with a time limit set, which netd does not do yet.)
+  - What is in flight is sent again when it is lost, and only then: the timer goes by RFC
+    6298 (it runs while anything is in flight and starts anew with every acknowledgment of
+    something new), and three duplicate acknowledgments bring the first segment again, not
+    the window. Before, an acknowledgment of a part stopped the timer after the peer's end,
+    so one lost segment cut the answer to a client that had shut down its half; and one lost
+    segment cost a whole window and up to 0.9 s. `a_long_answer_is_sent_once` counts what
+    goes over a long cable.
+  - Every socket has its turn when the card is full: a pass goes on with the socket that
+    found no room, not with the first of the set, which with fifteen others could have kept
+    every later one from sending.
+  - A keep-alive that was turned off is not sent once more. (netd sets none yet.)
+  The crate's own tests pass on the patched tree (596, run by hand: they want packages that
+  are not in `third_party`).
 - **Fallback** (ROADMAP §9.5 risk): if smoltcp can't cover a needed surface, a
   Plan 9 IP-stack port is the recorded fallback; the fid state machine (§3.4) is
   stack-agnostic by design (it wraps *a* socket abstraction), so the fallback

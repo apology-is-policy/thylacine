@@ -3,7 +3,7 @@ id: sub-netd-nic
 type: sub
 title: "netd/nic — the driver, the stack bring-up, and the serve loop"
 parent: moc-userspace-netd
-code: [usr/netd/src/main.rs, usr/netd/Cargo.toml]
+code: [usr/netd/src/main.rs, usr/netd/Cargo.toml, usr/ports/smoltcp/patches/0001-one-request-a-second-for-each-address.patch]
 audit: hard
 guarded-by: []
 validated-by: [prose, gate-smp]
@@ -12,7 +12,7 @@ hazards: [haz-driver-panic-dos]
 abis: []
 design: ["docs/NET-DESIGN.md", "docs/NET-THROUGHPUT.md", "docs/NET-CLOSE-DESIGN.md"]
 created: 2026-07-31
-updated: 2026-12-01
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -77,9 +77,29 @@ acceptable because smoltcp retransmits).
 polls): `iface.poll` + drain the `dhcpv4::Socket` for
 `Event::Configured`, then install the address + default route and fold
 the lease into the `IfConfig` snapshot (address/prefix/gateway/primary
-resolver + `dynamic=true`) — the net-4c "lease into ipifc/ndb" path. The
+resolver + `dynamic=true`) — the net-4c "lease into ipifc/ndb" path. A lease of an
+address no machine can have is no lease (`server::is_ours`), and a router that is none is
+dropped (`server::is_host`): smoltcp panics at the first packet for it. The
 interface seed (`config.random_seed`, the DHCP xid + TCP ISN source)
 comes from the kernel CSPRNG.
+
+**Neighbours.** netd builds smoltcp patched (`usr/ports/smoltcp/patches`, applied by
+`tools/patch-crates.py`; the crate in `third_party/rust` stays as published). The
+published one asks for a hardware address once a second for the WHOLE interface, and the
+first waiting socket of the set gets that request. So one address nobody answers for, a
+half-open call's for 20 s or a vanished peer's for 924, kept every other from being found,
+and at the 60 s expiry of its entry the router's too: DNS died of it once (#293, where
+only the dials were cured). The clock is now kept for each address. Its list has the
+cache's size; when full, the address asked for longest ago gives way, because a refusal
+would let as many strangers who ping from addresses nobody has do what one could before.
+What bounds the requests then is that every socket still waits a second after each, and
+that a stranger's packet brings one at most.
+
+**A pass has an end.** `Net::poll` takes at most `INGRESS_STEPS` (64) frames from the card
+and sends at most `EGRESS_STEPS` (32) packets a socket, and `Net::behind` says whether
+there may be more: the loop then serves the programs and comes back at once (`t_poll` with
+0 ms). Until 2026-12-25 a pass went on while frames came, so whoever sent them faster than
+netd took them kept every program waiting.
 
 **DHCP re-apply (the resident twin — #293-adjacent, landed with it).**
 The DHCP socket stays in the set, and smoltcp drives the RENEW/REBIND
@@ -327,8 +347,9 @@ battery + the DHCP bring-up.
 
 ## Tests
 
-No host tests (netd is a `no_std` aarch64 bin — the named
-[[seam-netd-host-tests]]). The in-guest roster, asserted as boot lines
+On the host, `tools/host-tests/netd` compiles the server and drives its `Net`
+([[sub-netd-server]]); main.rs itself, the driver and the loop, has none. The in-guest
+roster, asserted as boot lines
 every boot: `net-3d loopback E2E` · `net-8a resident lo E2E` ·
 `net-6a recv-blocking E2E` · `net-6a-3 echo E2E` · `net-6b ready E2E` ·
 `net-4c ipifc E2E` · `#293 connect-sweep selftest` · `dial-verdict

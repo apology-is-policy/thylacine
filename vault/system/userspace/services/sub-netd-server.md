@@ -12,7 +12,7 @@ hazards: [haz-driver-panic-dos]
 abis: []
 design: ["docs/NET-DESIGN.md", "docs/NET-THROUGHPUT.md", "docs/NET-CLOSE-DESIGN.md"]
 created: 2026-07-31
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -394,6 +394,14 @@ construction. Three obligations a concurrency lift must re-establish
   bounded + checked; malformed → the empty answer or an honest
   Rlerror, never a silent accept, never a panic (`parse_mask` rejects
   >32 so smoltcp's `Ipv4Cidr` assert is unreachable).
+- **No address reaches smoltcp that would panic it** (`is_host`): it asserts that an
+  interface address and a next hop are unicast, and netd is one process for the box.
+  `ipifc` refuses others, a lease of one is no lease (`is_ours`), and a lease's router that
+  is none is dropped. What packets could end the stack otherwise is patched in the crate
+  (NET-DESIGN 14). Until 2026-12-25 `add 224.0.0.1 24` written to `/net/ipifc/0/ctl`, which
+  anyone may write, ended netd.
+- **A count that is full stays full** (`opened` of each protocol): the device's programs are
+  built with overflow checks, so the conversation after the 2^32nd ended netd.
 - **The security trio** on every Rgetattr (A-3 X-search compatibility).
 
 ## Error paths
@@ -506,8 +514,10 @@ net-2d/3d/4d/8d/weft-7):
   walk filter re-validates), a dir-read atomicity snapshot is v1.x.
 - **The dns `queries` Vec** is a bounded reused high-water
   (≤ MAX_CONNS×MAX_FIDS), not a leak (net-4d F3).
-- **ICMP data is bounded by the socket tx buffer** (oversize →
-  send_slice Err → 0, fail-closed); a non-EchoReply consumed while
+- **An echo request goes whole or not at all** (over the socket's 2 KiB → 0 and the
+  connection's error), before a packet is made of it: through a mapped ring one write
+  brings up to 255 KiB, more than smoltcp's checksum can add up in 32 bits, and that
+  overflow was the end of netd; a non-EchoReply consumed while
   waiting reads as WouldBlock (keep waiting). The client-side consequence
   is `ping`'s seam #256: an ICMP *error* (Destination Unreachable) that
   quotes our ident also makes the socket readable, so a `recv` that
@@ -550,7 +560,14 @@ the existing ICMP caveat.
 
 ## Tests
 
-In-guest only ([[seam-netd-host-tests]]): the [[sub-netd-nic]] battery
+**On the host** (`tools/host-tests/netd`, run by `tools/test-rust.sh`): the whole server
+compiled against a stand-in for the kernel's calls, its `Net` driven directly, with frames
+made by hand or a second smoltcp stack at the other end of the cable. There is a test for
+each way the network or a program could end netd or keep it busy, and
+`nothing_that_comes_ends_the_machine` sends 30,000 frames a stranger might (`NETD_FRAMES`,
+`NETD_SEED`). The 9P half is not driven there.
+
+In the guest: the [[sub-netd-nic]] battery
 drives THIS module's real methods (`loopback_e2e`/`echo_e2e`/
 `lo_establish_pair` drive clone/announce/connect/`poll_accepts`/
 `accept_swap`; `recv_blocking_e2e`/`ready_e2e` drive
