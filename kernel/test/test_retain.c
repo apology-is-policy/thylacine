@@ -22,6 +22,11 @@ static bool take(struct retain_unit **obj, u64 pages, struct MemoryAccount *a) {
     retain_spares_free(&s);
     return ok;
 }
+static u64 told_of(struct MemoryAccount *a) {
+    struct account_query q;
+    account_query_fill(a, &q);
+    return q.generation;
+}
 static struct retain_claim name(struct retain_unit **obj, struct MemoryAccount *a) {
     return retain_name((struct retainee){ obj, 1 }, a);
 }
@@ -176,8 +181,16 @@ void test_retain_past_a_limit_is_refused_whole(void) {
     RC(a && b && room(p, 10), "a parent that may keep ten pages, and two children");
     RC(take(&x, 10, a) && ++xs, "control: ten pages are within ten");
     RC(retain_refused_for_test() == refused, "and nothing was refused");
+    RC(room(b, 5), "a child with a limit of its own");
+    u64 at_a = told_of(a), at_b = told_of(b);
     RC(!take(&y, 1, a), "one more is past the parent's limit alone");
     RC(retain_refused_for_test() == refused + 1u, "for its limit and not for want of memory");
+    RC(told_of(a) == at_a + 1u, "whoever reads that limit can poll for it");
+    RC(told_of(b) == at_b, "and one with a nearer limit does not hear of it");
+    RC(!take(&y, 1, b) && told_of(b) == at_b + 1u, "but it does when it is the one refused");
+    RC(account_set_limits(b, (const u64[ACCOUNT_CLASSES]){ ACCOUNT_LIMIT_NONE, ACCOUNT_LIMIT_NONE,
+                                                           ACCOUNT_LIMIT_NONE, ACCOUNT_LIMIT_NONE }) == 0,
+       "its own limit goes again");
     RC(kept(p) == 10u && kept(a) == 10u && !y, "and the child, which has room, pays nothing either");
     RC(!retain_hold_new((struct retainee){ &y, 1 }, b, &h) && !h && !y, "nor is there a hold on it");
     RC(take(&x, 10, a) && ++xs, "an alias costs nothing");

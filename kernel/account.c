@@ -286,7 +286,7 @@ int account_set_limits(struct MemoryAccount *a, const u64 limit[ACCOUNT_CLASSES]
     for (unsigned cls = 0; cls < ACCOUNT_CLASSES; cls++) {
         bool had = a->limit[cls] != ACCOUNT_LIMIT_NONE, has = want[cls] != ACCOUNT_LIMIT_NONE;
         if (had == has) continue;
-        u64 beyond = has && a->parent ? generations(a->parent, cls) : 0u;
+        u64 beyond = has ? generations(a, cls) - generation_at(a, cls) : 0u;
         __atomic_fetch_add(&a->pressure[cls].gen, beyond, __ATOMIC_SEQ_CST);
         pressure_bump(&a->pressure[cls]);
         if (!has) pressure_clear(&a->pressure[cls]);
@@ -455,15 +455,23 @@ void account_retain_refund(struct MemoryAccount *a, u64 pages) {
                       __atomic_sub_fetch(&a->used[CLASS_RETAIN], pages, __ATOMIC_SEQ_CST));
 }
 
-void account_retain_refused(struct MemoryAccount *a) { pressure_bump(&a->pressure[CLASS_RETAIN]); }
+// The limit at `by`, on `a` or above it, has refused `a`. Whoever reads that limit hears of it, and
+// `a` does too where a nearer limit hides this one from it. The caller holds the tree lock.
+static void limit_refused(struct MemoryAccount *a, struct MemoryAccount *by, unsigned cls) {
+    pressure_bump(&by->pressure[cls]);
+    if (nearest(a, cls) != by) pressure_bump(&a->pressure[cls]);
+}
+
+void account_retain_refused(struct MemoryAccount *a, struct MemoryAccount *by) {
+    limit_refused(a, by, CLASS_RETAIN);
+}
 
 // Whether every limit set on `a` or above it has room for `pages` beside what is used and set
-// aside there. The one that has not is refusing, and its generation says so. The caller holds the
-// tree lock.
+// aside there. One that has not is told of as refusing. The caller holds the tree lock.
 static bool chain_fits(struct MemoryAccount *a, unsigned cls, u64 pages) {
-    for (; a; a = a->parent) {
-        if (limit_fits(a, cls, account_used(a, cls) + a->reserved[cls], pages)) continue;
-        pressure_bump(&a->pressure[cls]);
+    for (struct MemoryAccount *at = a; at; at = at->parent) {
+        if (limit_fits(at, cls, account_used(at, cls) + at->reserved[cls], pages)) continue;
+        limit_refused(a, at, cls);
         return false;
     }
     return true;

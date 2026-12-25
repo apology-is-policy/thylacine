@@ -80,8 +80,8 @@ void account_refund(struct MemoryAccount *a, unsigned cls, u64 pages);
 // charge back when the pool or the allocator refuses. May be called under as->lock.
 bool account_admit(struct MemoryAccount *a, unsigned cls, u64 pages);
 // The pool or the allocator has refused what `a` asked for in `cls`, although its limits had room:
-// its generation rises, which its own watchers see and nobody else's. NULL is nobody. A limit's
-// refusal is counted where it is made. May be called under as->lock, as a wakeup may.
+// its generation rises, for whoever reads it. NULL is nobody. A limit's refusal is told where it is
+// made. May be called under as->lock, as a wakeup may.
 void account_refused(struct MemoryAccount *a, unsigned cls);
 // One fid slot on or off `a` and each ancestor, paired the same way. The count refuses
 // nothing, so an exempt payer's slot is charged like any other.
@@ -98,7 +98,8 @@ void account_tree_unlock(irq_state_t irq);
 bool account_retain_fits(const struct MemoryAccount *a, u64 pages);
 void account_retain_charge(struct MemoryAccount *a, u64 pages);
 void account_retain_refund(struct MemoryAccount *a, u64 pages);
-void account_retain_refused(struct MemoryAccount *a);
+// `by`, which is `a` or above it, has no room for a claim of `a`'s.
+void account_retain_refused(struct MemoryAccount *a, struct MemoryAccount *by);
 // Section 5's reservation: `pages` of `cls` that nobody has allocated yet, on `a` and each
 // ancestor in one hold of the tree lock, which these take, and for CLASS_ALLOC out of the
 // capacity pool, whose room `exempt` (proc_resource_exempt) does not need. False, with nothing

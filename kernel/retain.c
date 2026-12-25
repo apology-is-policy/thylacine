@@ -147,7 +147,7 @@ static bool unit_claim(struct retain_unit *u, struct MemoryAccount *a, struct re
     chain_find(u, a, at);
     struct MemoryAccount *full = chain_full(at, a, u->pages);
     if (full) {
-        account_retain_refused(full);
+        account_retain_refused(a, full);
 #ifdef KERNEL_TESTS
         g_refused++;
 #endif

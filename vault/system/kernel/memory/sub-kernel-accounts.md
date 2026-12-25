@@ -107,11 +107,12 @@ Whoever crosses takes it down by compare-and-swap (0 is down) and sets `g_due`, 
 the teller, a kproc thread, which clears `g_due`, walks the one list of all who poll an account, and rests 10 ms.
 So an unwatched level is told of once, and nothing is told while a threshold is down.
 
-A limit's refusal raises the generation of the account that refused, in `chain_fits` here and `unit_claim` in
+A limit's refusal raises the generation of the account that refused, and the asker's own where a nearer limit
+hides that one from it (`limit_refused`), in `chain_fits` here and `unit_claim` in
 [[sub-kernel-retention]]. `account_refused` raises the asker's own, for the pool's refusals and the buddy's:
 `alloc_user_pages_for`, `account_reserve`, `thread_new`, `account_child_as`, `dma_create_body` and
 `sys_allocate_funded_for_proc`. When an account gets its first limit in a class, `account_set_limits` adds to
-its generation what it read above, so that the sum below it does not fall.
+its generation what it read above, the pool included, so that the sum below it does not fall.
 
 ## Data structures
 

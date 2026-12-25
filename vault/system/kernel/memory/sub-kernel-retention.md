@@ -102,7 +102,8 @@ pointer to its unit, NULL until the first claim. `struct retain_spares` and
 `struct retain_claim` live on the caller's stack.
 
 A claim that a limit refuses raises that account's generation of memory pressure (`account_retain_refused`), so
-whoever polls an account under the limit hears of it ([[sub-kernel-accounts]]).
+whoever polls an account that reads the limit hears of it, and so does the account that claimed
+([[sub-kernel-accounts]]).
 
 ## Concurrency
 

@@ -175,13 +175,13 @@ done:
     TEST_ASSERT(error == NULL, error);
 }
 
-// Who hears of a refusal: whoever is under the limit that refused, or the asker's own account when
-// it was the pool.
+// Who hears of a refusal: whoever reads the limit that refused, and always the one that asked.
 void test_pressure_a_refusal_is_heard_where_it_was_made(void) {
     struct press o;
     const char *error = NULL;
     struct page *got = NULL;
     u32 parked = 0;
+    u64 beside = 0;
     PC(press_begin(&o), "three accounts");
     PC(limit(o.up, CLASS_ALLOC, LIM), "a limit above both");
     u64 a = gen(o.a), b = gen(o.b), root = gen(account_root());
@@ -195,6 +195,17 @@ void test_pressure_a_refusal_is_heard_where_it_was_made(void) {
     PC(gen(o.a) == a + 1u && gen(o.b) == b + 2u, "which is its own affair");
     PC(ask(o.a).level == ACCOUNT_NORMAL, "a refusal is no level");
     PC(gen(account_root()) == root, "and nobody else's");
+
+    // The limit above has two pages left, and the asker's own, which is all it reads, has them all.
+    PC(limit(o.a, CLASS_ALLOC, LIM), "a limit of its own as high as the one above");
+    account_charge(o.b, CLASS_ALLOC, beside = LIM - 2u);
+    a = gen(o.a), b = gen(o.b);
+    PC(ask(o.a).headroom == LIM << PAGE_SHIFT, "it reads its own room alone");
+    PC(!account_admit(o.a, CLASS_ALLOC, 3), "but the one above has less");
+    PC(gen(o.a) == a + 1u, "the one that asked hears of a refusal that it cannot read of");
+    PC(gen(o.b) == b + 1u, "and its sibling, which reads that limit, does");
+    account_refund(o.b, CLASS_ALLOC, beside);
+    beside = 0;
     PC(limit(o.a, CLASS_ALLOC, ACCOUNT_LIMIT_NONE) && limit(o.up, CLASS_ALLOC, ACCOUNT_LIMIT_NONE), "no limits");
 
     parked = capacity_pool_pages() - capacity_pool_charged();
@@ -213,6 +224,7 @@ void test_pressure_a_refusal_is_heard_where_it_was_made(void) {
     PC(ask(o.b).level == ACCOUNT_NORMAL, "the pool has room again");
 done:
     if (got) free_pages(got, 0);
+    if (beside) account_refund(o.b, CLASS_ALLOC, beside);
     error = press_end(&o, error);
     TEST_ASSERT(error == NULL, error);
 }
@@ -222,6 +234,18 @@ void test_pressure_no_generation_comes_back(void) {
     struct press o;
     const char *error = NULL;
     PC(press_begin(&o), "three accounts");
+    // The root has nothing above it but the pool, whose level has changed twice here.
+    u32 parked = capacity_pool_pages() - capacity_pool_charged();
+    capacity_pool_park_for_test(parked);
+    u64 full = gen(account_root());
+    capacity_pool_unpark_for_test(parked);
+    u64 before = gen(account_root());
+    bool set = limit(account_root(), CLASS_ALLOC, 1ull << 40);
+    u64 hidden = gen(account_root());
+    bool unset = limit(account_root(), CLASS_ALLOC, ACCOUNT_LIMIT_NONE);
+    PC(set && unset, "a limit on the root comes and goes");
+    PC(before > full && hidden > before && gen(account_root()) > hidden, "it rises there too");
+
     struct MemoryAccount *const at[] = { o.a, o.up };
     u64 seen = gen(o.a);
     u32 x = 12345u;

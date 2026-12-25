@@ -1178,10 +1178,12 @@ request is refused, and is never 0. It is the sum over what the account reads, s
 of a limit beyond the nearest. An account that gets a limit of its own takes up what it no longer
 reads, so no earlier value comes back. Compare it for equality: how far it rose means nothing.
 
-**A refusal is heard where it was made.** One by a limit is heard by everybody under that limit.
-One by the pool or the page allocator, with room under every limit, is heard by the account that
-asked, and by nobody else: the others read the pool's level, and a program that asks for too much
-again and again does not wake them.
+**A refusal is heard where it was made, and by the account that asked.** One by a limit raises that
+limit's generation, so everybody who reads the limit hears of it. An account with a nearer limit
+of its own does not read that one, and when it is the one refused its own generation rises too: the
+room that it reads was more than it had. One by the pool or the page allocator, with room under
+every limit, raises the generation of the account that asked and no other: the rest read the
+pool's level, and a program that asks for too much again and again does not wake them.
 
 **`poll` on a `KOBJ_ACCOUNT` handle** answers `POLLIN` while the generation is not the one last
 read through that handle, so always before the first read. `ACCOUNT_QUERY` through the handle is
