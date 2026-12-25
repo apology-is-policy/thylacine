@@ -66,19 +66,25 @@ wz_type_hint() {
 }
 
 # --- live constraints (4.6 step 3) ------------------------------------------
-# MVP has exactly one: BOOT_PROBES=y implies DEV_ACCOUNTS=y (the boot-test ladder
-# authenticates the dev accounts, so it cannot run without them). Mirrors the
+# There are two. BOOT_PROBES=y implies DEV_ACCOUNTS=y (the boot-test ladder
+# authenticates the dev accounts, so it cannot run without them), and FIRST_START=y
+# goes with nothing that BC_NOT_FOR_PEOPLE names: what is asked before it pins it, and it
+# pins what is asked after it. Mirrors the
 # authoritative enforcement in bc_resolve -- the wizard announces + pins it live
 # so the newcomer sees WHY, rather than being silently overridden at resolve.
 wz_forced_value() {
     case "$1" in
         DEV_ACCOUNTS) [[ "$(bc_get BOOT_PROBES)" == y ]] && echo y ;;
+        FIRST_START)  [[ "$(bc_get DEV_ACCOUNTS)$(bc_get BOOT_PROBES)$(bc_get TESTS)" != nnn ]] && echo n ;;
+        *) [[ "$(bc_get FIRST_START)" == y && " $BC_NOT_FOR_PEOPLE " == *" $1 "* ]] && echo n ;;
     esac
     return 0
 }
 wz_forced_reason() {
     case "$1" in
         DEV_ACCOUNTS) echo "BOOT_PROBES=y requires it" ;;
+        FIRST_START)  echo "y needs DEV_ACCOUNTS=n, BOOT_PROBES=n and TESTS=n" ;;
+        *)            echo "FIRST_START=y goes without it" ;;
     esac
 }
 wz_after_set() {

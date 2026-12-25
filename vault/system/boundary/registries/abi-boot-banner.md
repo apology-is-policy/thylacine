@@ -64,6 +64,7 @@ mirrors:
   - "tools/interactive/ut-errors.exp (EXTINCTION: only -- ut's line for a command that is not started)"
   - "tools/interactive/net-reset.exp (EXTINCTION: only -- nc and tcpproxy against a peer that answers and resets)"
   - "tools/interactive/ls-nora-kept.exp (EXTINCTION: only -- files the editor cannot read or save)"
+  - "tools/interactive/ls-first-start.exp (EXTINCTION: only -- a system without an owner gets one, across power cuts)"
   - "tools/warp/warp-pair-restart.exp (EXTINCTION: only -- a display broker started after one that was ended)"
   - "tools/interactive/ls-mac-line.exp (EXTINCTION: only -- the line to the Mac, /srv/mac, against a fake app)"
   - "tools/interactive/ls-mac-folders.exp (EXTINCTION: only -- the shared folders through the guest's kernel, against the Mac app)"

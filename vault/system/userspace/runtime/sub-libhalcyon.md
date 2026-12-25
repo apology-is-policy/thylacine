@@ -40,7 +40,7 @@ hazards: []
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md section 13", "docs/HALCYON-VISUAL.md", "docs/HALCYON-INSTRUMENT.md", "docs/AURORA-CONFIG.md"]
 created: 2026-09-05
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## `fund` -- who pays for a surface's pixels (2026-12-24)
 
@@ -949,6 +949,13 @@ failure the other four would all still pass under.
 ([[sub-libthyla-rs]]): a write that the server lost ends it before the rename, and the tool exits
 with an error over an old layout that is whole. The first fsync's answer used to be dropped, so
 the rename could put a broken layout in the place of a good one and report success.
+
+A tile's `tag` or `owner` that is there and cannot be read ends the save before anything is
+written. The tag is the command that the next session starts in the tile; it was saved as an empty
+one, over a layout that had it. A pane that closed since the layout was read is an empty tile.
+A tag longer than `MAX_TAG_LEN` is named with its pane and left out, and the rest is saved: no
+layout can have held it (`ls-gfx-restore`).
+Nothing drives the failed read: the compositor gives a scenario no way to refuse one.
 
 ## The tool's help outlived the rule it described (2026-09-15, round 2, F7)
 

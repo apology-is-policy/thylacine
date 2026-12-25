@@ -8,6 +8,8 @@ code:
   - usr/corvus/src/provincia.rs
   - usr/corvus/src/sessions.rs
   - usr/corvus/src/store.rs
+  - usr/corvus/src/founding.rs
+  - usr/corvus/src/secret.rs
   - usr/corvus/src/lib.rs
   - tools/test-corvus-sessions.py
   - usr/corvus/Cargo.toml
@@ -17,9 +19,9 @@ validated-by: [spec-corvus, prose, gate-smp]
 locks: []
 hazards: []
 abis: []
-design: ["docs/CORVUS-DESIGN.md", "docs/IDENTITY-DESIGN.md", "docs/USER-AUTHORITY-DESIGN.md"]
+design: ["docs/CORVUS-DESIGN.md", "docs/IDENTITY-DESIGN.md", "docs/USER-AUTHORITY-DESIGN.md", "docs/FIRST-START.md"]
 created: 2026-08-04
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 
 ## Administrative authority specification
@@ -138,21 +140,47 @@ kernel-internal 9P client the transport drives, which reads each reply
 whole.
 
 **A response frame** is three bytes — status, 16-bit payload length —
-plus payload. Seven statuses: OK, BadAuth, PermissionDenied, NotFound,
-RateLimited, BadFormat, InternalError. The distinction between BadAuth and
+plus payload. Ten statuses: OK, BadAuth, PermissionDenied, NotFound,
+RateLimited, BadFormat, InternalError, Timeout and Busy (a deferred reply's
+outcomes), and Unfounded. The distinction between BadAuth and
 NotFound is deliberately *not* preserved at the AUTH boundary — an unknown
 user and a wrong passphrase both return BadAuth, so the wire does not
 enumerate accounts.
 
-**The verb space is 1..18 with fifteen built.** Verbs 2
+**The verb space is 1..21 with eighteen built.** Verbs 2
 (`CHANGE_PASSPHRASE`), 6 (`USER_DELETE`) and 9 (`ROTATE_KEY`) are rows in
 `CORVUS-DESIGN.md` §6.4's table — with byte-level payload formats, in the
-same table and the same style as the fifteen that exist — and no handler.
-Neither the table nor the source marks them, and the seven statuses have no
+same table and the same style as the eighteen that exist — and no handler.
+Neither the table nor the source marks them, and the ten statuses have no
 way to say "unbuilt": a spec-conformant `CHANGE_PASSPHRASE` lands on the
 dispatcher's default arm and gets **`BadFormat`**, which means *your framing
 is wrong* when the framing was right. The absence of verb 2 in particular is
 a user-visible consequence and not just a gap in a table — see the caveats.
+
+**A system without an owner is served one verb.** The mark `unfounded` in the store,
+looked for once at the start, says that nobody owns this system yet. Then corvus loads no
+identity, no user and no clearance, whatever lies there, and every verb but `FOUND` (21)
+answers `Unfounded` (9): above all `USER_CREATE`, whose bootstrap would let the first caller
+make itself the first user. `FOUND` has two steps on one connection. *Begin* takes a name
+and a passphrase, makes the user's and the system's key pairs, keeps their four wraps in
+memory for that connection alone and answers with the one phrase of both; it writes
+nothing. *Commit* removes whatever has the names of the four files, readable or not, since
+nothing there was ever loaded, and voids what the disk still owes of them (`Owed::void`); then it writes the user's wraps and `identity.db`, then the
+system's two wraps, then renames the mark to `founded`, each step synced before the next. That last step
+is the founding: a cut before it leaves a system that asks again. `store::turn` gives the mark
+its name back when the disk refuses to save that: the
+server would save the change with the next sync of anybody, and joey, which looks for the
+mark, would offer a login that corvus refuses to everybody. Where `founded` lies there must be an
+`identity.db`, or corvus does not start: the empty table of a lost one would take the next caller for
+the first user. The caller has to
+be of the system's principal and hold `CAP_SET_IDENTITY`, read of the living peer at each
+step (`founding::may`). On a system with an owner `FOUND` is refused whoever asks. A store with neither the
+mark nor an identity is a damaged one, and corvus still refuses to start on it
+([[dec-2026-12-24-first-start]], [[sub-founding]]).
+
+**A new name has at most 24 bytes** (`MAX_NEW_USER_LEN`), for `FOUND` and `USER_CREATE` alike. The
+user's services have it in theirs, and the kernel takes 32 bytes for a service: with 28 nobody of that
+name could log in. A table and every other verb still take 32.
 
 **A session** is one user, one 33-byte opaque token, and one unwrapped
 keypair. `AUTH` mints it and returns the token; `WRAP` / `UNWRAP` present
@@ -246,18 +274,25 @@ again after ten times as long as the last try took, from a second to a minute, f
 the whole pool in the loop that serves everybody. No verb tries out of turn: anybody can send `RECOVER`
 with a junk phrase. A power cut before that leaves the one content or the other, whole; what it leaves
 beside the file goes when the next start has read the file (`store::forget`), and that removal is synced
-too, for an old wrap opens with an old passphrase. A file that
+too, for an old wrap opens with an old passphrase. When a change is saved and its `<file>.old` cannot be
+removed, or the disk does not take the removal, corvus says so and tries again on the same clock
+(`Owed::left`, `store::clear`); the change stands, and no other waits for that. What a power cut left beside
+a file is removed at the start that reads it, with the same words and the same second try (`Owed::leftover`). A file that
 cannot be read is left alone, and so is the change, unless the caller has its content in memory (the
 two system wraps) or says that it may go (the wrap that RECOVER replaces because it cannot be read).
 The steps, the list and its clock are `corvus::store`, over two traits, and its host tests let every
 step fail, up to three in one run, let others commit between them, and refuse more than one try to settle. The first wrap and keyslot of a
-user are created, not swapped, and past the list: a debt is a user's, and no verb takes a user away. A present-but-corrupt
+user are created, not swapped, and past the list: a debt is a user's, and no verb takes a user away. What
+lies at their names already is set aside first, both files under one number (`store::set_aside`,
+`hybrid.corvus.1`), and never removed: a creation that broke off leaves keys that open nothing, but
+beside an `identity.db` from before they are the only ones to a home. Only a founding removes them, on a
+system where no key opens anything yet. A present-but-corrupt
 database aborts the boot rather than silently re-bootstrapping — which
 matters because the first user creation is the one that needs no
 authority, so a database that reads as empty would hand the next caller a
 free hostowner candidate. A database that cannot be opened is no empty one either:
 `store::opened` takes only the kernel's ENOENT for absence, and any other failure
-refuses the start, for both databases.
+refuses the start, for both databases and for the mark of a system without an owner.
 
 **The on-disk split is a secret boundary.** Two kinds of artifact persist: a
 central identity database, and per user a keypair wrap. The identity
@@ -376,7 +411,10 @@ process-unique identifier assigned at accept, the peer snapshot, the 9P
 protocol state (version negotiated, fid table), and four buffers —
 incoming 9P bytes, outgoing 9P bytes, the verb-frame accumulator, and the
 staged response with its drain offset. Plus one flag: tear down once the
-staged response has drained.
+staged response has drained. The two that take in what a client sends are of
+the type `Secret`, a buffer of a fixed room that never moves and wipes every
+byte it gives up: the consumed front, a cleared content, what a failed read
+left behind. The accumulator's room is two frames.
 
 **`CorvusUserState`** — the per-user record: name, principal and group
 identifiers, and the wrap parameters (Argon2 costs, salt, nonce,
@@ -523,9 +561,11 @@ copy, and the token entropy independently, because each is reached before
 the others exist. The pattern is uniform enough that its absence would be
 conspicuous.
 
-Connection teardown wipes all four per-connection buffers, because each
-can hold a secret: the accumulator holds a passphrase frame, the staged
-response holds a token or a DEK.
+A frame is wiped when it has been dispatched and a reply when it has been
+written, not only at the end of the connection: the request is read where it
+lies in the incoming buffer and the reply is written from the outgoing one, so
+neither has a copy to forget. Connection teardown wipes all four buffers once
+more, because a client may leave in the middle of either.
 
 ## Performance
 
@@ -559,8 +599,11 @@ idle in `poll` between logins.
 - **Wipe on every path.** A new early return inside a verb must scrub
   whatever secrets already exist at that point. The existing paths scrub
   the derived key, the keypair copy, the token, the payload buffer and the
-  response buffer at distinct points, and a `clear()` without a preceding
-  wipe leaves the bytes in the vector's capacity.
+  response buffer at distinct points. On a plain vector `clear()`, `drain()`
+  and `truncate()` only shorten it: the bytes stay in its capacity, and a
+  later wipe of the vector does not reach them, because it goes by the length.
+  A growing vector leaves its old bytes in the heap. What takes a secret in is
+  therefore a `Secret`.
 - **The accumulator cap must stay reset-on-overflow.** Latching it wedges
   the connection for every subsequent write, which is the bug the current
   form was written to close.
@@ -570,6 +613,10 @@ idle in `poll` between logins.
   boot rather than reading as empty, and why a user who cannot be read still
   counts. `ls-corvus-kept` damages the disk between starts and asks for both, and for
   what a start removes beside each file.
+- **Only the mark means "no owner".** A founding that could be reached by a missing file
+  would turn a damaged system into one that takes the next comer for its owner. The mark
+  goes last at a commit, comes back when that was not saved, and nothing is loaded while it is
+  there.
 
 ## Seams
 
@@ -637,7 +684,7 @@ AUTH attempts are bounded only by the cost of Argon2id itself.
   still teach the next reader the same false thing.
 
 - **Three verbs are fully specified and unbuilt, and the wire cannot say
-  so.** `CORVUS-DESIGN.md` §6.4's table has eighteen rows; fifteen have
+  so.** `CORVUS-DESIGN.md` §6.4's table has twenty-one rows; eighteen have
   handlers. Verbs 2 (`CHANGE_PASSPHRASE`), 6 (`USER_DELETE`) and 9
   (`ROTATE_KEY`) carry byte-level payload formats and no implementation, and
   nothing in the table or the source marks them. A client written from the

@@ -3847,8 +3847,8 @@ struct t_stat {
     u32 gid;             // 76: A-2a owning group (GID_SYSTEM/NONE/real)
     u64 devno;           // 80: #100 -- per-instance device number (Plan 9 Chan.dev /
                          //     POSIX st_dev): the mount/session identity that makes a
-                         //     qid.path unambiguous ACROSS datasets. A static single-
-                         //     instance Dev reports 0; dev9p mints one per attach
+                         //     qid.path unambiguous ACROSS datasets. A single-instance
+                         //     Dev has one of its own; dev9p mints one per attach
                          //     session (spoor_next_devno), inherited by walked/cloned
                          //     descendants. Consumers key file identity on (devno,
                          //     qid.path) -- e.g. gopls robustio FileID. 64 bits since

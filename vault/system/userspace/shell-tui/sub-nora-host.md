@@ -18,7 +18,7 @@ hazards: []
 abis: [abi-halcyon-palette]
 design: []
 created: 2026-08-03
-updated: 2026-12-24
+updated: 2026-12-25
 area: userspace
 ---
 ## Purpose
@@ -405,7 +405,8 @@ library so that a host can run it; `disk.rs` makes the calls of the system's fil
 steps. The new text goes into a new file beside it (`<name>.nora-save`, 0600, exclusive) and is
 synced. Then the file itself is written over and synced. Then the copy goes, and that is synced too:
 nobody else saves the removal, and a copy that a power cut brings back is, one save later, another text
-than the file's. So at every moment the disk has the old text whole or the new one, and the file stays the one that it was, with its mode, its
+than the file's. That sync is of the copy's directory (`Files::settle`), for the copy can lie with another
+server than the file. So a save is three commits. At every moment the disk has the old text whole or the new one, and the file stays the one that it was, with its mode, its
 owner, its other names.
 
 There is no rename in it, on purpose. A name is not the file of its own directory here: it may be
@@ -435,7 +436,7 @@ text.
 the file may be empty or have a part. So whoever opens a file looks for its copies in the three places
 (`left_over`; only under names that no other file's copy can have, and no further than three numbers
 without one). Others may make files there too: a copy is a regular file of the caller's own, and no link
-(`Sight::copy`), and nothing else is opened. The newest one with a text that the
+(`Sight::copy`, which asks both once more of the file that it opened), and nothing else is opened. The newest one with a text that the
 file does not have is named in the status line, each time, until the person removes it: as another text,
 for nobody knows whether it was saved since. `:help` says how to take it back. A `.nora-save`
 that says what the file says, or nothing, is left of a save that was done or did not begin: opening

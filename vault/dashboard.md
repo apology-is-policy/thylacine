@@ -119,12 +119,12 @@ Generated — do not edit between the markers (`quaestor render`).
 
 ## Recent changes
 
+- 2026-12-25 [[chg-2026-12-25-first-start]] — A copied system gets its owner at its first start
+- 2026-12-25 [[chg-2026-12-25-no-memory-is-said]] — Four answers that said something else than what had happened
+- 2026-12-25 [[chg-2026-12-25-only-keys]] — The only keys to a home are not thrown away
 - 2026-12-25 [[chg-2026-12-25-saved-means-saved]] — What was not saved is said not to be saved: corvus, nora, and the programs that replace a file
 - 2026-12-24 [[chg-2026-12-24-limits]] — A limit on a memory account refuses: the claim past it, whole, and nobody it binds can drive the holder of its control
 - 2026-12-24 [[chg-2026-12-24-r42]] — Review round 42: what a borrowed root may not do, and what a stall uses up
 - 2026-12-24 [[chg-2026-12-24-r43]] — Review round 43: what stood beside each fix of round 42 and of the Mac's OpenGL
 - 2026-12-24 [[chg-2026-12-24-r44]] — Review round 44: who reads the answer that round 43 made honest
-- 2026-12-24 [[chg-2026-12-24-r45]] — Review rounds 45 and 46: what a bound costs those who did nothing
-- 2026-12-24 [[chg-2026-12-24-vouchers]] — A client's account pays for what a server allocates for it: the three voucher operations
-- 2026-12-23 [[chg-2026-12-23-b4-audit-r4-fixes]] — B-4 audit round 4: a hard link is a name too, and SYS_PIPE's errno leaves the kernel
 <!-- generated:end -->

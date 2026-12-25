@@ -770,7 +770,7 @@ Verb table:
 | 2 | CHANGE_PASSPHRASE | `user_len u8` + `user` + `old_len u16` + `old` + `new_len u16` + `new` |
 | 3 | SESSION_CLOSE | `token` (33 bytes: "s" + 32-char hex) |
 | 4 | UNWRAP | `token` (33) + `dataset_len u8` + `dataset` + `key_id u64 LE` + `wrapped_len u16` + `wrapped` |
-| 5 | USER_CREATE | `user_len u8` + `user` + `pass_len u16` + `passphrase` + `backend u8` + *(A-1b append-only)* `supp_gid_count u8` + `supp_gids[count] u32 LE` (absent tail => 0). *(A-5c)* also mints the per-user recovery wrap; the OK response returns the minted 24-word phrase (mandatory enrollment) |
+| 5 | USER_CREATE | `user_len u8` + `user` (a new name: at most 24 bytes, FIRST-START.md 3) + `pass_len u16` + `passphrase` + `backend u8` + *(A-1b append-only)* `supp_gid_count u8` + `supp_gids[count] u32 LE` (absent tail => 0). *(A-5c)* also mints the per-user recovery wrap; the OK response returns the minted 24-word phrase (mandatory enrollment) |
 | 6 | USER_DELETE | `user_len u8` + `user` |
 | 7 | ADMIN_ELEVATE | `token` + `sys_pass_len u16` + `sys_passphrase` |
 | 8 | RECOVER | *(A-5c)* `subject_kind u8` (0=system, 1=user) + *(if user)* `user_len u8` + `user` + `phrase_len u16` + `phrase` + `new_pass_len u16` + `new_passphrase`. OK response returns the freshly-rolled 24-word recovery phrase (the used one is retired). Gate: phrase + rate-limit, no token, no cap; `subject_kind=0` additionally requires console attachment (section 5.6) |
@@ -786,13 +786,14 @@ Verb table:
 | 18 | CLEARANCE_ACTIVATE_SELF | `level_len u8` + `level` + `self_restrict u64 LE` + `valid_until_req u64 LE`. *(#139)* Verb 15 with the token removed: identity comes from the connection's kernel-stamped principal (`SYS_SRV_PEER`) instead of a bearer secret. Same OK reply, same policy. Gate: the caller's principal must resolve to a corvus user, be eligible for the level, and have a **live session of its own** -- that last is what satisfies `auth_required = RE_AUTH` without anything being quoted |
 | 19 | IMPERIUM_REQUEST | *(IM-3, `IMPERIUM-DESIGN.md` §11.5)* the verb-18 payload (`level_len u8` + `level` + `self_restrict u64 LE` + `valid_until_req u64 LE`) for a `DISTINCT_SECRET` level. Identity = the kernel-stamped principal; NO token and NO live-session requirement (the SAK plus the distinct key ARE the authentication). Gates, in order: a live peer whose principal is a corvus user; a known level that is `DISTINCT_SECRET` (a `RE_AUTH` level -> `PermissionDenied`: use 18); eligible; enrolled (a key verifier exists); `self_restrict` non-empty; ONE pending slot system-wide (else `Busy` at once). The reply is **DEFERRED**: corvus stages nothing and the requester's next `Tread` on `ctl` is PARKED (a 0-byte `Rread` would be EOF) until the SAK episode concludes -- `OK` {`legate_session_id u32` + `granted_caps u64`, the 15/18 shape} / `BadAuth` (denied: wrong key, declined, requester changed) / `RateLimited` / `Timeout` (no SAK within 60 s, or no key within the 60-s prompt). A `Tflush` of the parked tag, a `Tversion` reset, or the connection's close abandons the request |
 | 20 | CLEARANCE_LIST_SELF | *(IM-4, `IMPERIUM-DESIGN.md` §11.6)* the SELF form of `CLEARANCE_LIST` (14): NO payload and NO token -- identity is the connection's kernel-stamped principal (`SYS_SRV_PEER`), the verb-18 shape. Read-only disclosure of the caller's OWN eligibility ladder ("what could I become"), so NO re-auth (listing is not activation): a live corvus user reads its own ladder; `PRINCIPAL_SYSTEM` and any principal without a corvus user record get `PermissionDenied`. The `OK` reply is byte-identical to verb 14 (`count u8`, then per eligible level `name_len u8` + `name` + `auth_required u8` + `time_bound u64 LE` + `caps_tlv_len u16 LE` + `caps_tlv`) -- the two verbs share the `emit_eligible_levels` encoder so the wire forms cannot drift. Backs `imperium --list`'s eligibility half |
+| 21 | FOUND | *(vote M126, `FIRST-START.md` section 3)* the one verb of a system without an owner, in two steps on one connection. `1` + `user_len u8` + `user` + `pass_len u16` + `passphrase` begins it: OK carries `phrase_len u16` + the 24-word phrase, and nothing is written. `2` commits it: OK carries `principal_id u32` + `primary_gid u32`. Gate: the peer's principal is the system's AND it holds `CAP_SET_IDENTITY`, both read live at each step; on a system that has an owner, `PermissionDenied`. A commit without a begin of the same connection: `NotFound`. |
 
 Verbs 11-13 + the USER_CREATE extension are the A-1b identity surface; full semantics + OK-response payloads + the byte format + persistence are in §16.
 
 Response frame:
 
 ```
-[0]      status            u8  (0=OK, 1=BadAuth, 2=PermissionDenied, 3=NotFound, 4=RateLimited, 5=BadFormat, 6=InternalError, 7=Timeout, 8=Busy -- 7/8 are IM-3's deferred-reply outcomes, wire-additive)
+[0]      status            u8  (0=OK, 1=BadAuth, 2=PermissionDenied, 3=NotFound, 4=RateLimited, 5=BadFormat, 6=InternalError, 7=Timeout, 8=Busy -- 7/8 are IM-3's deferred-reply outcomes, wire-additive; 9=Unfounded -- every verb but FOUND, on a system without an owner)
 [1..3)   payload_len       u16 LE
 [3..)    payload           status-specific (e.g., session token on AUTH OK, DEK on UNWRAP OK; A-1b: {principal_id,primary_gid} on USER_CREATE OK, the resolved record on RESOLVE_* OK, the gid on GROUP_CREATE OK — see §16.7; A-5c: USER_CREATE OK and RECOVER OK additionally carry the freshly-minted 24-word recovery phrase as a trailing `phrase_len u16` + `phrase` — the OK payload grows append-only; callers updated in lockstep)
 ```
@@ -1338,12 +1339,14 @@ never a half-written tmp).
    replaced: the two databases, the two system wraps and both files of every user. An
    old wrap would open with an old passphrase, and it would be back after the next
    power cut if nobody had saved its removal.
-3. Open `identity.db`. Absent -> empty DB (`next_auto_id = 1000`). Present -> read
+3. Open `identity.db`. Absent -> empty DB (`next_auto_id = 1000`), but where the file
+   `founded` lies it is a refusal: a founding wrote the table first (FIRST-START.md 2). Present -> read
    fully, verify CRVS/v2, parse `next_auto_id` + user + group records. **Only
    `ENOENT` is absence.** Any other failure to open it (a damaged block, a mode, a
    file server in trouble) refuses the start, as a corrupt file does: an empty table
    lets the first caller make the first user, and the next save would write over
-   every record that could not be read. `clearance.db` is opened by the same rule.
+   every record that could not be read. `clearance.db` and the mark of a system
+   without an owner are opened by the same rule.
 4. For each user record, open `users/<name>/hybrid.corvus` and parse the CRVS v1
    wrap into the user record (so AUTH works this boot). A user record whose wrap
    file is missing/corrupt is logged + dropped from the live table **fail-closed** —
@@ -1376,13 +1379,27 @@ GROUP_CREATE:
    the load-bearing cross-reboot fixes were the Stratum bdev partial-tail RMW +
    read-offset alignment -- see `docs/reference/97-corvus-identity-db.md`.) **If any of
    these fails, abort the create before touching identity.db** — no orphan
-   identity record.
+   identity record. **Keys that lie there already are set aside, never removed:** they
+   are of nobody in the table, but only a creation that broke off leaves keys that open
+   nothing. With an `identity.db` from before put back they are the only keys to a home.
+   Both files get one number behind their names (`hybrid.corvus.1`,
+   `recovery.corvus.1`), the first that is free for both, and corvus says so on the
+   console. A home of that name that is there already does not open with the new keys, so the
+   new user cannot log in while it is there; one of the pairs with a number may be its own,
+   and it belongs to the old user's number. To have the old user back takes both, on a
+   system that is off: that pair under its own names, and the `identity.db` that has the
+   number. A creation is refused, and said to be, when the keys cannot be set aside. Both
+   files have their own names then, or corvus says which number one of them may still have.
+   Only a founding removes them:
+   on a system that was never founded no key opens anything (docs/FIRST-START.md).
 2. **Identity DB rewrite-swap:** serialize the full in-memory DB -> write it to
    `identity.db.tmp`, `SYS_FSYNC` -> write what the file holds now to
    `identity.db.old`, `SYS_FSYNC` -> `SYS_RENAME(identity.db.tmp -> identity.db)`
    (atomic replace) -> `SYS_FSYNC` the `/var/lib/corvus` **directory** fd (the
    dirent-durability barrier, §9.3) -> unlink `identity.db.old`, and `SYS_FSYNC`
-   again, so that an old wrap does not stay until somebody commits.
+   again, so that an old wrap does not stay until somebody commits. When one of the two
+   fails the change stands, corvus says that the old file is not gone yet, and it tries
+   again as for a debt (below), but holds no other change up for it.
    **The verb answers OK only when the `SYS_FSYNC` behind the rename did.** When it
    fails the new table has the name but may not be on the disk, and the file server
    keeps what it could not save: a commit that found no room for somebody's data
@@ -1409,8 +1426,8 @@ GROUP_CREATE:
 
 Ordering rationale: the keypair wrap is fsync'd BEFORE the identity record is
 committed, so a crash between them leaves an orphan wrap file (harmless — no
-identity record references it; the next USER_CREATE of the same name overwrites
-it) rather than an identity record pointing at a missing wrap. The identity.db
+identity record references it; the next USER_CREATE of the same name sets it
+aside) rather than an identity record pointing at a missing wrap. The identity.db
 swap is the **atomic commit point**: a new user either is fully in identity.db
 (and its wrap is already durable) or is not present at all.
 

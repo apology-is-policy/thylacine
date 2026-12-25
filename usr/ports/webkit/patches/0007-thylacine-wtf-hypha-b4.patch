@@ -1,0 +1,739 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Michal Frdlik <noreply@example.invalid>
+Date: Fri, 25 Dec 2026 03:06:25 +0100
+Subject: [PATCH] thylacine: B-4 the run loop waits on descriptors; the native
+ calls for hyphae
+
+WebKit's processes talk over hyphae (docs/BROWSER-IPC-DESIGN.md). A connection
+reads and writes on its own queue without waiting, so that queue's run loop has
+to wait until a descriptor is ready.
+
+DescriptorMonitor is the generic run loop's counterpart of GSocketMonitor. A run
+loop that has no monitor waits on its condition as before. One that has some
+polls them and a pipe of its own, and another thread that changes the loop's
+state writes a byte there, only while the loop polls. A user that must not end
+the process for want of descriptors asks prepare() before its first monitor.
+
+HyphaCalls holds the four native calls that Pouch does not cover: make a hypha,
+offer files at an end, claim them at the other, and duplicate a descriptor with
+fewer rights.
+
+A node that is removed from WTF's red-black tree forgets its children. It kept
+checked pointers to them, and the run loop's timers are such nodes: when one that
+had fired outlived the next one, the process ended.
+
+Whoever settles a NativePromise with a function may give it a gate as well. It is
+asked on the target's queue before the result is delivered there, and may deliver
+it later, unless the promise is disconnected. A connection does so while messages
+that came before the reply wait for room.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ Source/WTF/wtf/NativePromise.h             |  44 +++-
+ Source/WTF/wtf/PlatformJSCOnly.cmake       |  12 ++
+ Source/WTF/wtf/RedBlackTree.h              |   2 +
+ Source/WTF/wtf/RunLoop.h                   |  20 ++
+ Source/WTF/wtf/generic/DescriptorMonitor.h |  64 ++++++
+ Source/WTF/wtf/generic/RunLoopGeneric.cpp  | 223 ++++++++++++++++++++-
+ Source/WTF/wtf/thylacine/HyphaCalls.cpp    |  90 +++++++++
+ Source/WTF/wtf/thylacine/HyphaCalls.h      |  85 ++++++++
+ 8 files changed, 530 insertions(+), 10 deletions(-)
+ create mode 100644 Source/WTF/wtf/generic/DescriptorMonitor.h
+ create mode 100644 Source/WTF/wtf/thylacine/HyphaCalls.cpp
+ create mode 100644 Source/WTF/wtf/thylacine/HyphaCalls.h
+
+diff --git a/Source/WTF/wtf/NativePromise.h b/Source/WTF/wtf/NativePromise.h
+index c9a495f792..d73cc879f7 100644
+--- a/Source/WTF/wtf/NativePromise.h
++++ b/Source/WTF/wtf/NativePromise.h
+@@ -523,6 +523,20 @@ private:
+         settleImpl(std::forward<ResultRunnable>(result), lock);
+     }
+ 
++#if OS(THYLACINE)
++    // Asked once on the target's queue, when the result would be delivered there. It may keep the function, which
++    // delivers the result when it is called later on that queue, and returns true then. Not asked when no queue is named, when
++    // the promise is disconnected, or when it runs synchronously on the target.
++    using DeliveryGate = Function<bool(Function<void()>& deliver)>;
++
++    void setDeliveryGate(DeliveryGate&& gate)
++    {
++        Locker lock { m_lock };
++        ASSERT(isNothing());
++        m_deliveryGate = WTF::move(gate);
++    }
++#endif
++
+     template<typename StorageType>
+     void settleAsChainedPromise(StorageType&& storage, const Logger::LogSiteIdentifier& site)
+     {
+@@ -746,7 +760,7 @@ private:
+                 }
+                 return;
+             }
+-            m_targetQueue->dispatch([protectedThis = Ref { *this }, promise = Ref { promise }] () mutable {
++            auto deliver = [protectedThis = Ref { *this }, promise = Ref { promise }] () mutable {
+                 if (protectedThis->m_disconnected) {
+                     PROMISE_LOG("ThenCallback disconnected from ", promise.get(), " aborting [callback:", (const void*)protectedThis.ptr(), " callSite:", protectedThis->m_logSiteIdentifier, "]");
+                     return;
+@@ -760,7 +774,17 @@ private:
+                     else
+                         protectedThis->processResult(promise, promise->result());
+                 }
+-            });
++            };
++#if OS(THYLACINE)
++            if (promise.m_deliveryGate) {
++                m_targetQueue->dispatch([protectedThis = Ref { *this }, gate = std::exchange(promise.m_deliveryGate, nullptr), deliver = Function<void()> { WTF::move(deliver) }] () mutable {
++                    if (protectedThis->m_disconnected || !gate(deliver))
++                        deliver();
++                });
++                return;
++            }
++#endif
++            m_targetQueue->dispatch(WTF::move(deliver));
+         }
+ 
+         void disconnect() override
+@@ -1218,6 +1242,9 @@ private:
+         assertIsHeld(m_lock);
+         ASSERT(!isNothing());
+         auto producer = WTF::move(other);
++#if OS(THYLACINE)
++        producer.promise()->setDeliveryGate(std::exchange(m_deliveryGate, nullptr));
++#endif
+         producer.promise()->settleAsChainedPromise(maybeMove(m_result), { "<chained promise>", 0 });
+     }
+ 
+@@ -1306,6 +1333,9 @@ private:
+     // So '3' is a good value to avoid heap allocation in most cases.
+     Vector<Ref<ThenCallbackBase>, IsExclusive ? 1 : 3> m_thenCallbacks WTF_GUARDED_BY_LOCK(m_lock);
+     Vector<Producer> m_chainedPromises WTF_GUARDED_BY_LOCK(m_lock);
++#if OS(THYLACINE)
++    DeliveryGate m_deliveryGate WTF_GUARDED_BY_LOCK(m_lock);
++#endif
+     bool m_haveRequest WTF_GUARDED_BY_LOCK(m_lock) { false };
+     std::atomic<PromiseDispatchMode> m_dispatchMode { PromiseDispatchMode::Default };
+ };
+@@ -1436,6 +1466,16 @@ public:
+         protect(m_promise)->settleWithFunction(WTF::move(resultRunnable), site);
+     }
+ 
++#if OS(THYLACINE)
++    template<typename = std::enable_if<PromiseType::IsExclusive>>
++    void settleWithFunction(typename PromiseType::ResultRunnable&& resultRunnable, typename PromiseType::DeliveryGate&& gate, const Logger::LogSiteIdentifier& site = DEFAULT_LOGSITEIDENTIFIER)
++    {
++        ASSERT(isNothing());
++        protect(m_promise)->setDeliveryGate(WTF::move(gate));
++        settleWithFunction(WTF::move(resultRunnable), site);
++    }
++#endif
++
+     operator Ref<PromiseType>() const
+     {
+         ASSERT(m_promise, "used after move");
+diff --git a/Source/WTF/wtf/PlatformJSCOnly.cmake b/Source/WTF/wtf/PlatformJSCOnly.cmake
+index fe97ed9c9c..62945dca5c 100644
+--- a/Source/WTF/wtf/PlatformJSCOnly.cmake
++++ b/Source/WTF/wtf/PlatformJSCOnly.cmake
+@@ -121,6 +121,15 @@ else ()
+     )
+ endif ()
+ 
++if (CMAKE_SYSTEM_NAME STREQUAL "Thylacine")
++    list(APPEND WTF_PUBLIC_HEADERS
++        thylacine/HyphaCalls.h
++    )
++    list(APPEND WTF_SOURCES
++        thylacine/HyphaCalls.cpp
++    )
++endif ()
++
+ if (LOWERCASE_EVENT_LOOP_TYPE STREQUAL "glib")
+     list(APPEND WTF_PUBLIC_HEADERS
+         glib/FilePathWatcher.h
+@@ -156,6 +165,9 @@ if (LOWERCASE_EVENT_LOOP_TYPE STREQUAL "glib")
+         GLib::GioUnix
+     )
+ else ()
++    list(APPEND WTF_PUBLIC_HEADERS
++        generic/DescriptorMonitor.h
++    )
+     list(APPEND WTF_SOURCES
+         generic/RunLoopGeneric.cpp
+     )
+diff --git a/Source/WTF/wtf/RedBlackTree.h b/Source/WTF/wtf/RedBlackTree.h
+index 3a122a4d99..aef56a66b4 100644
+--- a/Source/WTF/wtf/RedBlackTree.h
++++ b/Source/WTF/wtf/RedBlackTree.h
+@@ -286,6 +286,8 @@ public:
+         } else if (y->color() == Black)
+             removeFixup(x, xParent);
+ 
++        // Its former children may be destroyed before it is.
++        z->reset();
+         return z;
+     }
+     
+diff --git a/Source/WTF/wtf/RunLoop.h b/Source/WTF/wtf/RunLoop.h
+index e29c37ed27..3fec0a725d 100644
+--- a/Source/WTF/wtf/RunLoop.h
++++ b/Source/WTF/wtf/RunLoop.h
+@@ -391,9 +391,29 @@ private:
+     };
+     void runImpl(RunMode);
+     bool populateTasks(RunMode, Status&, Deque<Ref<TimerBase::ScheduledTask>>&);
++    void notifyWithLock() WTF_REQUIRES_LOCK(m_loopLock);
+ 
+     friend class TimerBase;
+ 
++#if OS(UNIX)
++    friend class DescriptorMonitor;
++    class DescriptorSource;
++    bool openWakePipe();
++    void addDescriptorSource(Ref<DescriptorSource>&&);
++    void removeDescriptorSource(DescriptorSource&);
++    void pollDescriptors(RunMode, Status&);
++    void dispatchReadyDescriptors();
++
++    // Touched on the loop's own thread alone.
++    Vector<Ref<DescriptorSource>> m_descriptorSources;
++
++    // Set once, under the lock. A thread that sees m_isPolling under the lock may write one byte.
++    int m_wakeReader { -1 };
++    int m_wakeWriter { -1 };
++    bool m_isPolling { false };
++    bool m_isWakeSent { false };
++#endif
++
+     Lock m_loopLock;
+     Condition m_readyToRun;
+     Condition m_stopCondition;
+diff --git a/Source/WTF/wtf/generic/DescriptorMonitor.h b/Source/WTF/wtf/generic/DescriptorMonitor.h
+new file mode 100644
+index 0000000000..6127da7c0d
+--- /dev/null
++++ b/Source/WTF/wtf/generic/DescriptorMonitor.h
+@@ -0,0 +1,64 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#pragma once
++
++#include <wtf/Forward.h>
++#include <wtf/Noncopyable.h>
++#include <wtf/RefPtr.h>
++#include <wtf/RunLoop.h>
++
++namespace WTF {
++
++// Calls back on a run loop's thread while a file descriptor is ready, as GSocketMonitor
++// does for GLib's loop. Level-triggered: the callback runs again on the loop's next turn
++// until it has consumed what made the descriptor ready, or has stopped the monitor.
++//
++// start(), stop() and the destructor belong to the run loop's thread. The callback may
++// stop, restart or destroy its own monitor. The descriptor stays the caller's, who stops
++// the monitor before closing it.
++class DescriptorMonitor {
++    WTF_MAKE_NONCOPYABLE(DescriptorMonitor);
++public:
++    // Makes what the loop needs before its first monitor, from any thread. False when there are no
++    // descriptors left. start() has no such answer: it ends the process.
++    [[nodiscard]] WTF_EXPORT_PRIVATE static bool prepare(RunLoop&);
++
++    WTF_EXPORT_PRIVATE DescriptorMonitor();
++    WTF_EXPORT_PRIVATE ~DescriptorMonitor();
++
++    // events and revents are poll()'s. POLLERR, POLLHUP and POLLNVAL arrive unasked.
++    WTF_EXPORT_PRIVATE void start(int fileDescriptor, short events, RunLoop&, Function<void(short revents)>&&);
++    WTF_EXPORT_PRIVATE void stop();
++    bool isActive() const { return !!m_source; }
++
++private:
++    RefPtr<RunLoop::DescriptorSource> m_source;
++    RefPtr<RunLoop> m_runLoop;
++};
++
++} // namespace WTF
++
++using WTF::DescriptorMonitor;
+diff --git a/Source/WTF/wtf/generic/RunLoopGeneric.cpp b/Source/WTF/wtf/generic/RunLoopGeneric.cpp
+index 7ac74579c7..bc01daa3a3 100644
+--- a/Source/WTF/wtf/generic/RunLoopGeneric.cpp
++++ b/Source/WTF/wtf/generic/RunLoopGeneric.cpp
+@@ -30,8 +30,20 @@
+ #include <wtf/DataLog.h>
+ #include <wtf/NeverDestroyed.h>
+ #include <wtf/ProcessID.h>
++#include <wtf/TZoneMalloc.h>
+ #include <wtf/TZoneMallocInlines.h>
+ 
++#if OS(UNIX)
++#include <algorithm>
++#include <cmath>
++#include <limits>
++#include <poll.h>
++#include <unistd.h>
++#include <wtf/SetForScope.h>
++#include <wtf/UniStdExtras.h>
++#include <wtf/generic/DescriptorMonitor.h>
++#endif
++
+ namespace WTF {
+ 
+ static constexpr bool report = false;
+@@ -127,20 +139,212 @@ RunLoop::RunLoop() = default;
+ 
+ RunLoop::~RunLoop()
+ {
+-    Locker locker { m_loopLock };
+-    m_shutdown = true;
++    {
++        Locker locker { m_loopLock };
++        m_shutdown = true;
++        notifyWithLock();
++
++        // Here is running main loops. Wait until all the main loops are destroyed.
++        if (!m_mainLoops.isEmpty())
++            m_stopCondition.wait(m_loopLock);
++    }
++
++#if OS(UNIX)
++    if (m_wakeReader >= 0) {
++        closeWithRetry(m_wakeReader);
++        closeWithRetry(m_wakeWriter);
++    }
++#endif
++}
++
++void RunLoop::notifyWithLock()
++{
+     m_readyToRun.notifyOne();
+ 
+-    // Here is running main loops. Wait until all the main loops are destroyed.
+-    if (!m_mainLoops.isEmpty())
+-        m_stopCondition.wait(m_loopLock);
++#if OS(UNIX)
++    if (!m_isPolling || m_isWakeSent)
++        return;
++    m_isWakeSent = true;
++    ssize_t result;
++    do {
++        result = write(m_wakeWriter, "", 1);
++    } while (result == -1 && errno == EINTR);
++    RELEASE_ASSERT(result == 1);
++#endif
++}
++
++#if OS(UNIX)
++class RunLoop::DescriptorSource final : public ThreadSafeRefCounted<DescriptorSource> {
++    WTF_MAKE_TZONE_ALLOCATED(DescriptorSource);
++    WTF_MAKE_NONCOPYABLE(DescriptorSource);
++public:
++    static Ref<DescriptorSource> create(int fileDescriptor, short events, Function<void(short)>&& callback)
++    {
++        return adoptRef(*new DescriptorSource(fileDescriptor, events, WTF::move(callback)));
++    }
++
++    int fileDescriptor() const { return m_fileDescriptor; }
++    short events() const { return m_events; }
++
++    void setReadyEvents(short readyEvents) { m_readyEvents = readyEvents; }
++    short takeReadyEvents() { return std::exchange(m_readyEvents, 0); }
++
++    void call(short readyEvents)
++    {
++        SetForScope isCalling { m_isCalling, true };
++        m_callback(readyEvents);
++    }
++    bool isCalling() const { return m_isCalling; }
++
++private:
++    DescriptorSource(int fileDescriptor, short events, Function<void(short)>&& callback)
++        : m_callback(WTF::move(callback))
++        , m_fileDescriptor(fileDescriptor)
++        , m_events(events)
++    {
++    }
++
++    Function<void(short)> m_callback;
++    int m_fileDescriptor;
++    short m_events;
++    short m_readyEvents { 0 };
++    bool m_isCalling { false };
++};
++
++WTF_MAKE_TZONE_ALLOCATED_IMPL(RunLoop::DescriptorSource);
++
++// With the wake pipe, as many as poll() takes on Thylacine. It would refuse more, and the loop would
++// then neither wait nor call anyone.
++static constexpr size_t maxDescriptorSources = 63;
++
++bool RunLoop::openWakePipe()
++{
++    Locker locker { m_loopLock };
++    if (m_wakeReader >= 0)
++        return true;
++    std::array<int, 2> ends;
++    if (pipe(ends.data()))
++        return false;
++    for (int end : ends)
++        RELEASE_ASSERT(setCloseOnExec(end) && setNonBlock(end));
++    m_wakeReader = ends[0];
++    m_wakeWriter = ends[1];
++    return true;
++}
++
++void RunLoop::addDescriptorSource(Ref<DescriptorSource>&& source)
++{
++    releaseAssertIsCurrent(*this);
++    RELEASE_ASSERT(openWakePipe());
++    RELEASE_ASSERT(m_descriptorSources.size() < maxDescriptorSources);
++    m_descriptorSources.append(WTF::move(source));
++}
++
++void RunLoop::removeDescriptorSource(DescriptorSource& source)
++{
++    releaseAssertIsCurrent(*this);
++    source.setReadyEvents(0);
++    m_descriptorSources.removeFirstMatching([&](auto& other) {
++        return other.ptr() == &source;
++    });
++}
++
++// Waits as populateTasks() does without descriptors, and also until one is ready. The wake byte is
++// for a thread that changes the loop's state after the lock is dropped here and before poll() sleeps.
++void RunLoop::pollDescriptors(RunMode runMode, Status& statusOfThisLoop)
++{
++    Vector<struct pollfd, 8> descriptors;
++    descriptors.append({ m_wakeReader, POLLIN, 0 });
++    for (auto& source : m_descriptorSources) {
++        // A nested loop leaves out the source whose callback started it: it is still ready.
++        descriptors.append({ source->isCalling() ? -1 : source->fileDescriptor(), source->events(), 0 });
++    }
++
++    MonotonicTime sleepUntil = MonotonicTime::now();
++    {
++        Locker locker { m_loopLock };
++        if (runMode == RunMode::Drain && !m_shutdown && !m_pendingTasks && statusOfThisLoop != Status::Stopping) {
++            sleepUntil = m_schedules.isEmpty() ? MonotonicTime::infinity() : m_schedules.first()->scheduledTimePoint();
++            m_isPolling = true;
++        }
++    }
++
++    int timeout = -1;
++    if (!sleepUntil.isInfinity()) {
++        // Rounded up: a wait that ends before the timer is due would only be repeated.
++        double milliseconds = std::ceil((sleepUntil - MonotonicTime::now()).milliseconds());
++        timeout = static_cast<int>(std::clamp<double>(milliseconds, 0, std::numeric_limits<int>::max()));
++    }
++    poll(descriptors.mutableSpan().data(), descriptors.size(), timeout);
++
++    {
++        Locker locker { m_loopLock };
++        m_isPolling = false;
++        if (std::exchange(m_isWakeSent, false)) {
++            char byte;
++            RELEASE_ASSERT(read(m_wakeReader, &byte, 1) == 1);
++        }
++    }
++
++    for (size_t i = 0; i < m_descriptorSources.size(); ++i)
++        m_descriptorSources[i]->setReadyEvents(descriptors[i + 1].revents);
+ }
+ 
++void RunLoop::dispatchReadyDescriptors()
++{
++    // A callback may stop any source, start another, or run a nested loop that polls again.
++    auto sources = m_descriptorSources;
++    for (auto& source : sources) {
++        if (short readyEvents = source->takeReadyEvents())
++            source->call(readyEvents);
++    }
++}
++
++bool DescriptorMonitor::prepare(RunLoop& runLoop)
++{
++    return runLoop.openWakePipe();
++}
++
++DescriptorMonitor::DescriptorMonitor() = default;
++
++DescriptorMonitor::~DescriptorMonitor()
++{
++    stop();
++}
++
++void DescriptorMonitor::start(int fileDescriptor, short events, RunLoop& runLoop, Function<void(short)>&& callback)
++{
++    stop();
++    m_source = RunLoop::DescriptorSource::create(fileDescriptor, events, WTF::move(callback));
++    m_runLoop = &runLoop;
++    runLoop.addDescriptorSource(*m_source);
++}
++
++void DescriptorMonitor::stop()
++{
++    // The callback may hold the last reference to this monitor's owner, so nothing here is
++    // touched once it is released. A callback that is running stays alive in dispatchReadyDescriptors().
++    RefPtr source = std::exchange(m_source, nullptr);
++    if (!source)
++        return;
++    RefPtr runLoop = std::exchange(m_runLoop, nullptr);
++    runLoop->removeDescriptorSource(*source);
++}
++#endif // OS(UNIX)
++
+ inline bool RunLoop::populateTasks(RunMode runMode, Status& statusOfThisLoop, Deque<Ref<TimerBase::ScheduledTask>>& firedTimers)
+ {
++#if OS(UNIX)
++    bool hasPolled = !m_descriptorSources.isEmpty();
++    if (hasPolled)
++        pollDescriptors(runMode, statusOfThisLoop);
++#else
++    constexpr bool hasPolled = false;
++#endif
++
+     Locker locker { m_loopLock };
+ 
+-    if (runMode == RunMode::Drain) {
++    if (runMode == RunMode::Drain && !hasPolled) {
+         MonotonicTime sleepUntil = MonotonicTime::infinity();
+         if (!m_schedules.isEmpty())
+             sleepUntil = m_schedules.first()->scheduledTimePoint();
+@@ -228,6 +432,9 @@ void RunLoop::runImpl(RunMode runMode)
+                 scheduleWithLock(task.get());
+             }
+         }
++#if OS(UNIX)
++        dispatchReadyDescriptors();
++#endif
+         performWork();
+     }
+ }
+@@ -255,14 +462,14 @@ void RunLoop::stop()
+     Status* status = m_mainLoops.last();
+     if (*status != Status::Stopping) {
+         *status = Status::Stopping;
+-        m_readyToRun.notifyOne();
++        notifyWithLock();
+     }
+ }
+ 
+ void RunLoop::wakeUpWithLock()
+ {
+     m_pendingTasks = true;
+-    m_readyToRun.notifyOne();
++    notifyWithLock();
+ 
+     if (m_wakeUpCallback)
+         m_wakeUpCallback();
+diff --git a/Source/WTF/wtf/thylacine/HyphaCalls.cpp b/Source/WTF/wtf/thylacine/HyphaCalls.cpp
+new file mode 100644
+index 0000000000..5c07c5c300
+--- /dev/null
++++ b/Source/WTF/wtf/thylacine/HyphaCalls.cpp
+@@ -0,0 +1,90 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include "config.h"
++#include <wtf/thylacine/HyphaCalls.h>
++
++#if OS(THYLACINE)
++
++namespace WTF::Hypha {
++
++enum : long {
++    SysDup = 12,
++    SysHypha = 142,
++    SysOffer = 144,
++    SysClaim = 145,
++};
++constexpr uint64_t claimDrop = 2;
++
++struct Answer {
++    long x0;
++    long x1;
++};
++
++static Answer call(long number, long a0, long a1 = 0, long a2 = 0, long a3 = 0, long a4 = 0)
++{
++    register long x0 __asm__("x0") = a0;
++    register long x1 __asm__("x1") = a1;
++    register long x2 __asm__("x2") = a2;
++    register long x3 __asm__("x3") = a3;
++    register long x4 __asm__("x4") = a4;
++    register long x8 __asm__("x8") = number;
++    __asm__ volatile("svc #0" : "+r"(x0), "+r"(x1) : "r"(x2), "r"(x3), "r"(x4), "r"(x8) : "memory", "cc");
++    return { x0, x1 };
++}
++
++int64_t create(uint64_t flags, size_t queueSize, int (&ends)[2])
++{
++    auto answer = call(SysHypha, flags, queueSize);
++    if (answer.x0 < 0)
++        return answer.x0;
++    ends[0] = answer.x0;
++    ends[1] = answer.x1;
++    return 0;
++}
++
++int64_t offer(int end, const OfferedFile* files, size_t count)
++{
++    return call(SysOffer, end, reinterpret_cast<long>(files), count).x0;
++}
++
++int64_t claim(int end, int64_t number, ClaimedFile* files, size_t count)
++{
++    return call(SysClaim, end, number, reinterpret_cast<long>(files), count, closeOnExec).x0;
++}
++
++int64_t dropOffer(int end, int64_t number)
++{
++    return call(SysClaim, end, number, 0, 0, claimDrop).x0;
++}
++
++int64_t duplicateWithRights(int fileDescriptor, uint32_t rights)
++{
++    return call(SysDup, fileDescriptor, rights).x0;
++}
++
++} // namespace WTF::Hypha
++
++#endif // OS(THYLACINE)
+diff --git a/Source/WTF/wtf/thylacine/HyphaCalls.h b/Source/WTF/wtf/thylacine/HyphaCalls.h
+new file mode 100644
+index 0000000000..9e5caff7c6
+--- /dev/null
++++ b/Source/WTF/wtf/thylacine/HyphaCalls.h
+@@ -0,0 +1,85 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <wtf/ExportMacros.h>
++
++// The native calls of Thylacine that WebKit's processes use on the channels between them.
++// A channel is a hypha, a block of shared memory a waterhole; an open file crosses to the
++// other end of a hypha by being offered there and claimed (docs/BROWSER-IPC-DESIGN.md).
++// The numbers and records are the kernel's ABI.
++
++namespace WTF::Hypha {
++
++enum Right : uint32_t {
++    RightRead = 1 << 0,
++    RightWrite = 1 << 1,
++    RightTransfer = 1 << 3,
++};
++
++struct OfferedFile {
++    uint32_t fileDescriptor;
++    uint32_t rights;
++};
++static_assert(sizeof(OfferedFile) == 8);
++
++enum Kind : uint32_t {
++    KindHypha = 1 << 0,
++    KindWaterhole = 1 << 1,
++};
++
++struct ClaimedFile {
++    uint32_t kinds;
++    uint32_t rights;
++    uint64_t size;
++    int32_t fileDescriptor;
++    uint32_t reserved;
++};
++static_assert(sizeof(ClaimedFile) == 24);
++
++constexpr uint64_t closeOnExec = 1;
++
++// Every call answers a negated errno when it fails, but duplicateWithRights() often only -1.
++
++// Two ends, whose queues hold queueSize bytes for each direction.
++WTF_EXPORT_PRIVATE int64_t create(uint64_t flags, size_t queueSize, int (&ends)[2]);
++
++// The offer's number, never 0, for the message that tells the other end about it. An offer
++// that nobody claims ends when this process closes its last descriptor of the end.
++WTF_EXPORT_PRIVATE int64_t offer(int end, const OfferedFile*, size_t count);
++
++// Takes all the files of an offer, or none.
++WTF_EXPORT_PRIVATE int64_t claim(int end, int64_t number, ClaimedFile*, size_t count);
++WTF_EXPORT_PRIVATE int64_t dropOffer(int end, int64_t number);
++
++// A duplicate that has fewer rights than the descriptor it came from, and keeps them.
++WTF_EXPORT_PRIVATE int64_t duplicateWithRights(int fileDescriptor, uint32_t rights);
++
++} // namespace WTF::Hypha
++
++namespace Hypha = WTF::Hypha;

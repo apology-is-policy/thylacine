@@ -568,10 +568,10 @@ void test_devenv_stat_native_shapes(void) {
     TEST_EXPECT_EQ(devenv.stat_native(vf, &st), 0, "re-stat ok");
     TEST_EXPECT_EQ(st.size, (u64)8, "size tracks the value");
 
-    // The FILE IDENTITY must be unique tree-wide. Every other Dev's qid namespace
-    // is global, so its Spoors carry the static devno 0 and (devno, qid.path)
+    // The FILE IDENTITY must be unique tree-wide. Another Dev's qid namespace
+    // is global, so its Spoors carry the Dev's one number and (devno, qid.path)
     // still names one file; devenv's ids are PER-PROC and restart at 1, so
-    // without a per-Env devno two Procs' unrelated variables both report (0, 1)
+    // without a per-Env devno two Procs' unrelated variables both report 1
     // and claim to be the same file -- a wrong fstat, and (because the REVENANT
     // Image cache is keyed on that pair) an exec of an /env path serving one Proc
     // another's bytes. spoor_stat_native reports the SPOOR's devno (#100), so the

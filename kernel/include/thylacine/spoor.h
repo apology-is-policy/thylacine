@@ -244,8 +244,13 @@ struct Spoor {
                                // pair -- e.g. every dev9p session shares dc='9'
                                // but gets a distinct devno (spoor_next_devno),
                                // so two attach sessions' roots (both qid.path=0)
-                               // do not collide. Static single-instance Devs
-                               // (devramfs/devproc/...) leave it 0. 64 bits:
+                               // do not collide. A single-instance Dev's Spoors
+                               // (devramfs/devproc/...) have the Dev's own, since
+                               // a stat reports no dc: (devno, qid.path) has to
+                               // name one file without it. What is no file may
+                               // share a pair: all connections to /srv have
+                               // devsrv's number and qid.path 0, and all note
+                               // descriptors devnotes's. 64 bits:
                                // the minter never wraps (spoor.c), which is
                                // what keeps (dc, devno, qid.path) an identity.
                                // The mount table keys on (dc, devno, qid.path)
