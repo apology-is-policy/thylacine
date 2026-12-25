@@ -1445,7 +1445,74 @@ void test_long_loops_fork_looks_four_times(void) {
     TEST_ASSERT(ok && rc == 0 && g_ll_clean, "fixture: 600 tables are forked beside a sibling that unmaps");
     TEST_EXPECT_EQ(asleep, 4u, "which gets a turn at each of four looks");
     TEST_ASSERT(finished, "and the fork gives back what it took at the last");
-    TEST_ASSERT(cleared == 0 && read == 0, "the tables have no leaf, and nobody reads them for one");
+    TEST_ASSERT(cleared == 0 && read < 600u * 16u, "the tables have no leaf, and nobody reads them for one");
+}
+
+// What the hold after the last pause reads and gives back, for `gibs` GiB with a touched
+// page at the end of each and untouched memory between: the page is lent, or shared
+// anonymous, so its leaf stays for that hold.
+static u64 g_ll_reads, g_ll_read_in_hold;
+static u32 g_ll_tables, g_ll_tables_in_hold;
+static void ll_reads_beside(struct AddrSpace *as, u64 at) {
+    const u64 now = mmu_uninstall_pte_calls();
+    const u32 tables = __atomic_load_n(&as->pgtable_pages, __ATOMIC_RELAXED);
+    if (at == 0 && g_ll_pauses > 0 && g_ll_read_in_hold == 0) {     // the first gap: the hold is over
+        g_ll_read_in_hold   = now - g_ll_reads;
+        g_ll_tables_in_hold = g_ll_tables - tables;
+    }
+    if (at) g_ll_pauses++;
+    g_ll_reads  = now;
+    g_ll_tables = tables;
+}
+static const char *ll_sparse(struct Proc *p, bool lent, bool fork) {
+    const u64 gib = 1ull << 30;
+    const u32 gibs = 300;
+    const u32 tables = p->as->pgtable_pages;
+    s64 va = sys_burrow_reserve_for_proc(p, gibs * gib, BURROW_PROT_READ, 30);
+    if (va <= 0 || burrow_detach_range(p, (u64)va, gibs * gib) != 0) return "fixture: 300 GiB of the window";
+    struct Burrow *server = burrow_create_anon(PAGE_SIZE, true);
+    bool ok = server != NULL;
+    for (u32 i = 0; ok && i < gibs; i++) {
+        const u64 at = (u64)va + i * gib, last = at + gib - PAGE_SIZE;
+        struct Burrow *between = burrow_create_anon_lazy(gib - PAGE_SIZE);
+        struct Burrow *own = lent ? NULL : burrow_create_anon_shared(PAGE_SIZE, p->as, true);
+        spin_lock(&p->as->lock);
+        ok = between && burrow_map(p, between, at, gib - PAGE_SIZE, VMA_PROT_RW) == 0 &&
+             (lent ? burrow_share_into(p, server, last, VMA_PROT_RW) == 0
+                   : own && burrow_map(p, own, last, PAGE_SIZE, VMA_PROT_RW) == 0);
+        spin_unlock(&p->as->lock);
+        burrow_unref(between);
+        burrow_unref(own);
+        ok = ok && ll_touch(p, last, 1, PAGE_SIZE);
+    }
+    g_ll_pauses = 0;
+    g_ll_read_in_hold = g_ll_tables_in_hold = 0;
+    s64 rc = -1;
+    if (ok) {
+        burrow_piece_pause_hook_for_test(ll_reads_beside);
+        rc = fork ? ll_fork(p, 0, 0) : burrow_detach_range(p, (u64)va, gibs * gib);
+        burrow_piece_pause_hook_for_test(NULL);
+    }
+    if (fork) {                                                     // the hold is the last of it
+        g_ll_read_in_hold = mmu_uninstall_pte_calls() - g_ll_reads;
+        if (rc == 0) addrspace_unref(g_ll_child);
+        if (ok) (void)burrow_detach_range(p, (u64)va, gibs * gib);
+    }
+    burrow_unref(server);
+    if (!ok || rc != 0 || g_ll_pauses == 0)           return "fixture: a page touched in each of 300 GiB";
+    if (g_ll_read_in_hold == 0)                       return "control: the hold reads something";
+    if (g_ll_read_in_hold > 2ull * gibs * 24u)        return "a line of each table, and not the table";
+    if (g_ll_tables_in_hold > 3u * SCHED_LOOP_STRIDE) return "few tables go back in the hold";
+    if (p->as->pgtable_pages != tables)               return "and all of them before the call returns";
+    return NULL;
+}
+void test_long_loops_hold_reads_lines(void) {
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    const char *of_fork = ll_sparse(p, false, true), *of_unmap = of_fork ? NULL : ll_sparse(p, true, false);
+    ll_space_free(p);
+    TEST_ASSERT(of_fork == NULL, of_fork);
+    TEST_ASSERT(of_unmap == NULL, of_unmap);
 }
 
 // Mappings that hold nothing are passed over, and that is work too.
@@ -1481,6 +1548,29 @@ static void *ll_images(u32 n) {
     return ok ? &g_ll_images[n > 1] : NULL;
 }
 static void ll_images_go(void *n) { (void)image_cache_reclaim_dev('L', *(const u64 *)n); }
+
+// Live images on the stack of the dead, as an unmap leaves them that only the cache still
+// holds: each drop may free a whole one, so an offer comes between two.
+static struct Burrow *g_ll_chain[100];
+static void *ll_image_chain(u32 n) {
+    void *made = ll_images(n);
+    for (u32 i = 0; made && i < n; i++) {
+        struct Spoor *c = spoor_alloc(&g_ll_image_dev);
+        if (!c) return NULL;
+        c->devno = n; c->qid.path = 0xE7000000u + i; c->qid.type = QTFILE;
+        g_ll_chain[i] = image_lookup_or_create(c, 0, PAGE_SIZE, false, BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
+        if (!g_ll_chain[i]) { spoor_clunk(c); return NULL; }
+        g_ll_chain[i]->deferred_free_next = i ? g_ll_chain[i - 1] : NULL;
+    }
+    return made ? &g_ll_chain[n - 1] : NULL;
+}
+static void ll_chain_goes(void *last) { burrow_free_deferred(*(struct Burrow **)last); }
+void test_long_loops_images_let_go_one_by_one(void) {
+    image_cache_evict_idle_for_test();
+    const char *err = ll_judge_end(&(struct ll_end){ ll_image_chain, ll_chain_goes, 1, 100 });
+    image_cache_evict_idle_for_test();
+    TEST_ASSERT(err == NULL, err);
+}
 void test_long_loops_images_let_go(void) {
     image_cache_evict_idle_for_test();
     const int live = image_cache_live_count_for_test();

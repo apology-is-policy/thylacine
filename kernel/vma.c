@@ -690,7 +690,18 @@ static int detach_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
     // would alias a recycled page). Absent subtrees are skipped; the asid arg
     // is vestigial (all-ASID tlbi vaae1is). Mapping by mapping, so a FILE
     // mapping's leaves refund this space's holder charge (audit F8).
-    (void)vma_uninstall_range_in(as, vaddr, end);
+    struct user_clear clear = { .tables = at_once ? ~0u : GONE_TABLES };
+    for (struct Vma *v = first; v && v->vaddr_start < end; v = v->next) {
+        const u64 lo = v->vaddr_start > vaddr ? v->vaddr_start : vaddr;
+        const u64 hi = v->vaddr_end   < end   ? v->vaddr_end   : end;
+        const long n = mmu_clear_user_range(as, lo, hi, &clear);
+        if (n > 0) vma_leaves_refund_in(as, v, (u32)n);
+    }
+    mmu_clear_end(&clear);
+    if (clear.kept) {
+        gone->tables     = clear.kept;
+        gone->tables_end = end;
+    }
 
     // PHASE 3 -- release, then re-shape. The successor is read before a whole
     // mapping is freed; the piece is consumed by the one shape that needs it.

@@ -220,12 +220,13 @@ geometry check, the #190 verify-and-bail, correct against a concurrent cut);
 a guard's tail is a guard (`vma_alloc_guard`). A refusal therefore changes
 nothing, not even a PTE.
 
-*Phase 2 uninstalls the range's leaf PTEs* (`vma_uninstall_range_in(as, ..)`:
-the range clear mapping by mapping, so a FILE mapping's leaves refund the
+*Phase 2 uninstalls the range's leaf PTEs* (`mmu_clear_user_range`, then one
+`mmu_clear_end`: the range clear mapping by mapping, with one wait for the other CPUs, so a FILE mapping's leaves refund the
 holder's charge -- the round-2 close, `addrspace_uncharge_file` -- and a
 non-payer's shared anonymous leaves refund the sharer's -- by subtree,
-reclaiming the tables it empties -- [[sub-kernel-mmu]]) BEFORE any page is freed or any mapping
-changes: hardware resolves a PTE without `as->lock`, so a stale PTE or TLB
+reclaiming the tables it empties, but past `GONE_TABLES` only after the hold, in
+`burrow_gone_end` (`vma_gone.tables`) -- [[sub-kernel-mmu]]) BEFORE any page is freed or any
+mapping changes: hardware resolves a PTE without `as->lock`, so a stale PTE or TLB
 entry would alias a recycled page.
 
 *Phase 3 releases, then re-shapes*, mapping by mapping, the successor read

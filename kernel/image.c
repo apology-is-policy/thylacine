@@ -309,11 +309,11 @@ static u32 image_cache_reclaim(u32 want) {
     while (freed < want) {
         // The least recently used IDLE entry that still holds pages. An idle
         // entry ({1,0}) gets no user under g_image_lock -- the file header's
-        // eviction proof: a mapper must pass through this lock first, and the one
-        // reference taken without it touches no page -- so the strip below, under
-        // the lock, runs against a map nothing else can reach: no PTE names its
-        // pages (the last mapping's teardown cleared them), no fault is filling
-        // it (a filler holds a handle ref).
+        // eviction proof: a mapper must pass through this lock first, and neither
+        // reference taken without it puts a page of the image into a page table --
+        // so the strip below, under the lock, takes pages that no PTE names (the
+        // last mapping's teardown cleared them). A fault that still pins it, read
+        // here as idle, finds no mapping when it looks again under as->lock.
         int victim = -1;
         u64 best = (u64)-1;
         for (int i = 0; i < IMAGE_CACHE_MAX; i++) {

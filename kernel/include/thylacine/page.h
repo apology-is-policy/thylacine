@@ -77,7 +77,11 @@ struct page {
     // lock: two sharers of one page hold DIFFERENT Burrow locks, so no
     // per-Burrow lock could serialise the break's decide. See cow.h.
     u32 cow_share;
-    void *slab_freelist;        // SLUB: head of free objects in this slab
+    // Which of these: PG_SLAB, or a table of a user address space, which is never a slab's.
+    union {
+        void *slab_freelist;    // SLUB: head of free objects in this slab
+        u64   table_lines;      // the table's cache lines that hold a valid entry (arch/arm64/mmu.c)
+    };
     // Which of these a block holds is the head page's flags: PG_SLAB or PG_SPONSORED,
     // never both, because a slab comes from alloc_pages and is never sponsored.
     union {

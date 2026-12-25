@@ -497,10 +497,24 @@ long mmu_uninstall_user_range(struct AddrSpace *as,
 long mmu_uninstall_user_range_keep_tables(struct AddrSpace *as,
                                           u64 vaddr_start, u64 vaddr_end);
 
-// What a piece of leaves may still hold: so many leaves, and so many steps to find them.
-// An entry of a leaf table read is a step, and so is an entry passed over above it (2 MiB
-// and up at once). A leaf table with no leaf, which a fork may have kept, is
-// MMU_EMPTY_TABLE_STEPS: nothing in it is read, and a clear may give it back.
+// The same clear for a hold that others wait for, over several ranges: of the leaf tables it
+// empties, `tables` go back at once and the rest stay linked, `kept` the first of them (0:
+// none), for mmu_reclaim_tables. No translation is known to be gone, and no page may be
+// freed, before mmu_clear_end, which waits for the other CPUs once for all.
+struct user_clear { u32 tables; bool waits; u64 kept; };
+long mmu_clear_user_range(struct AddrSpace *as, u64 vaddr_start, u64 vaddr_end,
+                          struct user_clear *c);
+void mmu_clear_end(struct user_clear *c);
+
+// Gives back the leaf tables of the range that have no leaf, and what they empty above
+// them. Returns where it stopped, at most `steps` further (a table given back is
+// MMU_EMPTY_TABLE_STEPS); vaddr_end when it is through. The caller holds as->lock.
+u64 mmu_reclaim_tables(struct AddrSpace *as, u64 vaddr_start, u64 vaddr_end, u32 steps);
+
+// What a piece of leaves may still hold: so many leaves, and so many steps to find them. A
+// step is a walk from the root, or an entry read that is not valid; no line of a table
+// without a valid entry is read (page->table_lines). A leaf table with no leaf, which a
+// fork may have kept, is MMU_EMPTY_TABLE_STEPS: a clear may give it back.
 struct leaf_budget { u32 leaves, steps; };
 #define MMU_EMPTY_TABLE_STEPS 256u
 
@@ -512,9 +526,9 @@ u64 mmu_leaves_end(struct AddrSpace *as, u64 vaddr_start, u64 vaddr_end,
                    struct leaf_budget *left);
 
 #ifdef KERNEL_TESTS
-// Diagnostic (B-1a audit F2): leaf visits so far -- one per page visited
-// inside a PRESENT table by the range clear -- the witness that it skips
-// absent subtrees instead of visiting pages.
+// Diagnostic (B-1a audit F2): what range clears have read so far -- the leaves they
+// cleared, the entries that were not valid, a walk from the root for one -- the witness
+// that they skip what is empty instead of visiting pages.
 u64 mmu_uninstall_pte_calls(void);
 
 // Walks from the root that range clears have made so far: one for a leaf table, and one

@@ -1089,7 +1089,10 @@ anonymous merge maps free slots of a live Burrow, so `burrow_lazy_extend` takes 
 has more mappings than the list shows, and one with something leaving always has.
 
 Two parts no piece cuts, and they go in the hold. A shared-in mapping's leaves: at most the
-shared budget's 32768, about 6 ms on the Pi by the rate measured for a protect. And a device
+shared budget's 32768. One in each GiB, so each in two tables of its own, is 5.3 ms of hold in
+a host program on a Mac, without the invalidates; not measured on the Pi. Of the tables they
+empty, `GONE_TABLES` (64) go back in the hold, and the rest after it, in pieces
+(`burrow_gone_end`). And a device
 window (MMIO, DMA, host memory), its leaves and itself: only the holder of a hardware claim
 has one, and the claim is free when the call returns.
 

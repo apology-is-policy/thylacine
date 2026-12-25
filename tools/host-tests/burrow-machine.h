@@ -1,7 +1,8 @@
 // The rest of the kernel to kernel/burrow.c, vma.c, pagemap.c and addrspace.c when they are
 // compiled for the host: locks that are counted, pages and structs that are watched, and
-// nothing that sleeps. For burrow-ranges.c and burrow-files.c, which add what a file is to
-// them, and look_at_records(), called wherever the CPU is offered with no lock held.
+// nothing that sleeps. For burrow-ranges.c, burrow-files.c and user-tables.c, which add what
+// a file is to them, and look_at_records(), called wherever the CPU is offered with no lock
+// held. REAL_TABLES: the page tables are the kernel's own; table_page_freed() and hold_ends() are told.
 #pragma once
 
 #include <thylacine/types.h>
@@ -57,7 +58,15 @@ void spin_preempt_inc(void) {
     g_no_struct = false;
     for (int i = 0; i < COSTS; i++) g_hold[i] = 0;
 }
-void spin_preempt_dec(void) { if (--g_locks < 0) FAIL("an unlock of nothing"); }
+#ifdef REAL_TABLES
+static void hold_ends(void);
+#else
+static void hold_ends(void) {}
+#endif
+void spin_preempt_dec(void) {
+    if (g_locks == 1) hold_ends();
+    if (--g_locks < 0) FAIL("an unlock of nothing");
+}
 
 static bool g_may_die, g_dying;
 bool sched_loop_pause(size_t i) {
@@ -86,6 +95,7 @@ static bool  g_used[PAGES];
 static bool  g_data[PAGES];             // a program's page, not an index node (a few to a page at most)
 static u32   g_leaves_of[PAGES];        // how many leaves name the page
 static u32   g_nused, g_fail_pages, g_fail_structs;
+static bool  g_wait_owed;               // leaves were cleared, and nobody has waited for the CPUs yet
 
 static u64 *words(const struct page *pg) { return (u64 *)pa_to_kva(page_to_pa(pg)); }
 static void fill(const struct page *pg, u64 with) {
@@ -115,10 +125,17 @@ struct page *alloc_user_pages_for(struct MemoryAccount *a, unsigned order, unsig
     (void)a;
     return alloc_user_pages(order, flags, exempt);
 }
+#ifdef REAL_TABLES
+static void table_page_freed(void);
+#endif
 void free_pages(struct page *p, unsigned order) {
     const u32 at = (u32)(p - _g_struct_pages), n = 1u << order;
+#ifdef REAL_TABLES
+    if (!g_data[at]) table_page_freed();
+#endif
     for (u32 k = at; k < at + n; k++) {
         if (!g_used[k])     FAIL("page %u is freed twice", k);
+        if (g_wait_owed)    FAIL("page %u is freed before the wait for the other CPUs", k);
         if (g_leaves_of[k]) FAIL("page %u is freed while %u leaves name it", k, g_leaves_of[k]);
         g_used[k] = false;
         fill(&_g_struct_pages[k], 0xDEADDEADDEADDEADull);
@@ -185,15 +202,17 @@ NOT_REACHED(kobj_pci_ref)
 NOT_REACHED(kobj_pci_unref)
 NOT_REACHED(kobj_pci_user_range)
 
+#ifndef REAL_TABLES
 int mmu_install_user_run(struct AddrSpace *as, bool exempt, u64 vaddr,
                          const paddr_t *pa, u32 n, u32 prot, u32 mair_idx) {
     FAIL("mmu_install_user_run was called");
 }
+paddr_t proc_pgtable_create(void)                { return 0x1000; }
+void    proc_pgtable_destroy(paddr_t root)       { (void)root; }
+#endif
 struct MemoryAccount *account_current(void)      { return NULL; }
 struct MemoryAccount *account_system_cache(void) { return NULL; }
 struct Burrow *vdso_clock_burrow(void)           { return NULL; }
-paddr_t proc_pgtable_create(void)                { return 0x1000; }
-void    proc_pgtable_destroy(paddr_t root)       { (void)root; }
 int     addrspace_quiesce_mapped_devices(struct AddrSpace *as) { (void)as; return 0; }
 bool    proc_resource_exempt(const struct Proc *p) { (void)p; return false; }
 bool proc_shared_map_charge(struct Proc *p, u32 n)   { return addrspace_charge_shared_map(p->as, n, false); }

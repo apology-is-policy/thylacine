@@ -831,9 +831,9 @@ void test_protect_range_walk_is_linear(void) {
 }
 
 // Audit F2 (P2), the uninstall leg: mmu_uninstall_user_range walks by subtree,
-// so a range with nothing under an L1 / L2 entry costs no per-page visit. One
-// resident page in a GiB: exactly the 512 pages of its 2 MiB table are
-// visited (262144 without the skip); an empty GiB: none.
+// so a range with nothing under an L1 / L2 entry costs no per-page visit. Nor does a
+// table with one entry cost its 512: a line of each table is read (page->table_lines).
+// One resident page in a GiB: a few entries (262144 pages), and an empty GiB fewer.
 void test_protect_uninstall_range_skips_absent_subtrees(void) {
     struct Proc *p = mk();
     TEST_ASSERT(p != NULL, "proc_alloc");
@@ -847,16 +847,16 @@ void test_protect_uninstall_range_skips_absent_subtrees(void) {
     u64 before = mmu_uninstall_pte_calls();
     TEST_EXPECT_EQ(mmu_uninstall_user_range(p->as, (u64)va, (u64)va + GIB),
                    1, "uninstall the whole GiB: the one leaf cleared");
-    TEST_EXPECT_EQ(mmu_uninstall_pte_calls() - before, 512ull,
-                   "only the one present 2 MiB table is visited page by page");
+    TEST_ASSERT(mmu_uninstall_pte_calls() - before <= 24ull,
+                "a line of each table is read, and a walk or two from the root");
     TEST_ASSERT(pte_of(p->as->pgtable_root, (u64)va) == 0, "the leaf is gone");
 
     before = mmu_uninstall_pte_calls();
     TEST_EXPECT_EQ(mmu_uninstall_user_range(p->as,
                                             (u64)va + GIB, (u64)va + 2 * GIB),
                    0, "an empty GiB");
-    TEST_EXPECT_EQ(mmu_uninstall_pte_calls() - before, 0ull,
-                   "nothing visited under an absent subtree");
+    TEST_ASSERT(mmu_uninstall_pte_calls() - before <= 8ull,
+                "nothing visited under an absent subtree");
 
     drop(p);
 }

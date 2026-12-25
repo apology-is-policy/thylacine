@@ -102,6 +102,9 @@ static struct Spoor *file_open(int s, u32 path) {
 long mmu_uninstall_user_range(struct AddrSpace *as, u64 lo, u64 hi) { (void)as; (void)lo; (void)hi; return 0; }
 long mmu_uninstall_user_range_keep_tables(struct AddrSpace *as, u64 lo, u64 hi) { (void)as; (void)lo; (void)hi; return 0; }
 u64  mmu_leaves_end(struct AddrSpace *as, u64 lo, u64 hi, struct leaf_budget *left) { (void)as; (void)lo; (void)left; return hi; }
+long mmu_clear_user_range(struct AddrSpace *as, u64 lo, u64 hi, struct user_clear *c) { (void)c; return mmu_uninstall_user_range(as, lo, hi); }
+void mmu_clear_end(struct user_clear *c) { (void)c; }
+u64  mmu_reclaim_tables(struct AddrSpace *as, u64 lo, u64 hi, u32 steps) { FAIL("no table was kept"); }
 void capacity_set_reclaim(u32 (*fn)(u32)) { (void)fn; }
 
 // ---- The calls ------------------------------------------------------------------------

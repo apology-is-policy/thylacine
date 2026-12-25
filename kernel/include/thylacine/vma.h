@@ -373,6 +373,8 @@ struct vma_gone {
     struct Burrow   *dead;      // whose last mapping went: burrow_free_deferred
     struct Vma      *leaving;   // mappings in no list of the space, linked by `next`
     struct vma_gone *next;      // AddrSpace.leaving
+    u64              tables;    // from here to tables_end empty tables are still linked
+    u64              tables_end;
     bool             settles;   // the detach had a payer
     bool             linked;    // in AddrSpace.leaving: set by the unmap, cleared by the call
 };
@@ -389,7 +391,9 @@ struct vma_gone {
 //     (burrow_fork_ahead).
 // With no struct for a part, that part is released in the hold. A shared-in mapping never
 // leaves, for its sharer's teardown looks for it in the list or not at all; nor does a
-// device window, whose claim is free when the unmap returns.
+// device window, whose claim is free when the unmap returns. The leaves of either go in the
+// hold, and past GONE_TABLES the tables they empty after it.
+#define GONE_TABLES 64u
 //
 // *out is written on every path. Caller holds as->lock, then calls burrow_gone_end.
 int vma_unmap_in(struct AddrSpace *as, bool exempt, struct Proc *payer,

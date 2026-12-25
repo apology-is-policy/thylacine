@@ -1344,8 +1344,12 @@ void burrow_free_deferred(struct Burrow *v) {
             extinction("burrow_free_deferred of corrupted BURROW (double free?)");
         struct Burrow *n = v->deferred_free_next;
         v->deferred_free_next = NULL;
-        if (burrow_handle_count(v) > 0) burrow_unref(v);
-        else                            burrow_free_counted(v, &put);
+        if (burrow_handle_count(v) > 0) {
+            burrow_unref(v);
+            if (n) put |= SCHED_LOOP_STRIDE - 1u;       // its pages are in no count: an offer
+        } else {
+            burrow_free_counted(v, &put);
+        }
         sched_loop_offer(put++);
         v = n;
     }
@@ -2032,15 +2036,23 @@ int burrow_protect(struct Proc *p, u64 vaddr, size_t length, u32 prot, bool seal
 void burrow_gone_end(struct AddrSpace *as, struct vma_gone *gone) {
     burrow_free_deferred(gone->dead);
     gone->dead = NULL;
-    if (!gone->linked) return;
-    spin_lock(&as->lock);
-    while (gone->leaving && leaving_piece(as, gone)) { }
-    struct vma_gone **at = &as->leaving;
-    while (*at && *at != gone) at = &(*at)->next;
-    if (!*at) extinction("burrow_gone_end: an unmap its space does not know");
-    *at = gone->next;
-    gone->linked = false;
-    spin_unlock(&as->lock);
+    if (gone->linked) {
+        spin_lock(&as->lock);
+        while (gone->leaving && leaving_piece(as, gone)) { }
+        struct vma_gone **at = &as->leaving;
+        while (*at && *at != gone) at = &(*at)->next;
+        if (!*at) extinction("burrow_gone_end: an unmap its space does not know");
+        *at = gone->next;
+        gone->linked = false;
+        spin_unlock(&as->lock);
+    }
+    // Others may have mapped the range again, and touched it: such a table has a leaf.
+    while (gone->tables < gone->tables_end) {
+        spin_lock(&as->lock);
+        gone->tables = mmu_reclaim_tables(as, gone->tables, gone->tables_end, PIECE_STEPS);
+        spin_unlock(&as->lock);
+        sched_loop_offer(SCHED_LOOP_STRIDE - 1u);
+    }
 }
 
 int burrow_detach_range(struct Proc *p, u64 vaddr, u64 length) {

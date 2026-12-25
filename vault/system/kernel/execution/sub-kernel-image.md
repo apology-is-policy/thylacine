@@ -289,7 +289,9 @@ detached under the lock and freed outside it, as the install's eviction does); a
 uses it to give back the fids of its session's idle images. It answers how many files that closed: an
 entry whose file a descriptor or another window still holds goes too, and counts for nothing.
 In a system call it offers the CPU between two images (`sched_loop_offer`): 128 of them can go in one
-call, and one of fewer than 256 pages does not offer it itself (`long_loops.images_let_go`).
+call, and one of fewer than 256 pages does not offer it itself (`long_loops.images_let_go`). An unmap or
+an exit lets each image go in a call of its own, and the offer between them is `burrow_free_deferred`'s
+(`long_loops.images_let_go_one_by_one`).
 Witnesses: `image.handover_when_only_the_cache_is_left`, `image.reclaim_counts_what_it_closes`,
 `image.reclaim_dev_takes_only_its_idle`, `image.bypass_takes_a_payer`,
 `dev9p.image_keeps_charge_while_open`.
@@ -352,8 +354,8 @@ with both. What can be wrong by one is the number `image_cache_reclaim_dev` answ
 themselves unreachable: no PTE names them, because every mapping teardown
 clears its leaves (and invalidates) before it releases the mapping reference,
 and a dead space's stale translations cannot go live under its retired ASID;
-and no fault is filling the map, because a filler holds a handle reference
-(`file_demand_page_slow`'s pin) and so is not idle. What the reclaim may hold
+and a fault that still pins the image (`file_demand_page_slow`), read as idle, looks for its
+mapping again under `as->lock` before it installs anything, and finds none. What the reclaim may hold
 when it runs -- the allocator's caller's `as->lock` -- sits ABOVE the cache
 lock in the order; nothing takes the cache lock or a Burrow lock and then
 allocates a user page (the lookup creates outside the lock; the pagemap

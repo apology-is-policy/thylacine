@@ -597,14 +597,31 @@ across it, because a free-then-realloc of the table leaves every count equal
 
 **`mmu_leaves_end(as, lo, hi, &left)`** says where a piece of a range's leaves ends, and
 clears nothing. `struct leaf_budget` has two limits: the leaves, and the steps that finding
-them may take, an entry read or passed over being one. So the walk is as long as the budget
-and not as the range, however far the leaves are apart. A leaf table with no leaf, as a fork
-leaves them, counts `MMU_EMPTY_TABLE_STEPS`, and neither this walk nor the range clear reads
-it (`long_loops.fork_looks_four_times`). It is how a call that sends its leaves ahead cuts its pieces
+them may take, an entry read that is not valid being one, and a walk from the root. So the walk
+is as long as the budget and not as the range, however far the leaves are apart. A leaf table
+with no leaf, as a fork leaves them, counts `MMU_EMPTY_TABLE_STEPS`; neither this walk nor the
+range clear reads it. It is how a call that sends its leaves ahead cuts its pieces
 ([[sub-kernel-burrow]], `leaves_ahead`).
 
+**`page->table_lines`** says which cache lines of a user table, 8 entries each, hold a valid
+entry: a bit for each of the 64, beside the count, in the word that is SLUB's free list in a
+slab. An install sets the bit and a clear drops it with the line's last entry
+(`table_entry_put`, `table_entries_gone`, under `as->lock` like the count); the root has
+neither. `table_next` is the one search that all walks use, and it reads no line without an
+entry. Without it a program that keeps one leaf in each of many tables made every walk pass 511
+entries of two tables for each of them, 33 million in the one hold of a fork or an unmap that
+the pieces go ahead of (audit round 33, F1). `long_loops.hold_reads_lines` pins the reads of
+that hold. `tools/test-user-tables.py` runs this file's table code on the host at every build,
+with random installs and clears: count, lines, the leaves that are there, the invalidate and
+the wait of each that went, and every piece's end against a second walk.
+
+**`mmu_clear_user_range` and `mmu_clear_end`** are the clear for a hold that others wait for:
+one wait for the other CPUs at its end, however many tables, and only so many of the emptied
+tables given back in it. The first that stays is named, and `mmu_reclaim_tables` gives those
+back later, in pieces. An unmap's one hold uses them ([[sub-kernel-vma]]).
+
 **`mmu_uninstall_user_range_keep_tables`** is the same range clear without the
-reclaim (a static `uninstall_range(as, lo, hi, reclaim)` sits behind both public
+reclaim (a static `uninstall_range` sits behind all three public
 forms, which now return the number of valid leaves cleared -- what a FILE
 mapping's holder is refunded, [[sub-kernel-vma]]). The clone's phase 1 uses it:
 every leaf it takes the parent re-faults, so the emptied tables stay linked --
@@ -616,8 +633,7 @@ death frees it with the rest); its parents' counts are untouched because
 nothing was unlinked, so a kept L3 keeps its L2 occupied. What it costs: the
 parent's `pgtable_pages` (and `tables:`) over-report by the kept tables until
 its next range clear or its death -- telemetry, no policy reads it -- and a
-range clear visits the 512 slots of a kept table exactly as it visits any
-present table (the B-1a F2 bound is per PRESENT table and unchanged).
+range clear passes a kept table without reading it.
 Witnesses: `capacity.fork_clone_charges_pages_and_nodes` and
 `capacity.fork_costs_the_pool_only_its_nodes` (the parent's six and three
 tables stay across the fork; the pool pays the child only its node mirror),

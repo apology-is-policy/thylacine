@@ -1,6 +1,6 @@
 """Compiles kernel files for the host with tools/host-tests/NAME.c, runs that over a few seeds, and, for
 --mutants, once more with each fault planted, which must stop it. Loaded by path (importlib) from
-test-burrow-ranges.py and test-burrow-files.py.
+test-burrow-ranges.py, test-burrow-files.py and test-user-tables.py.
 """
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -12,8 +12,11 @@ OVERRIDES=[('page.h',r'(#define KERNEL_DIRECT_MAP_BASE\s+)0x[0-9A-Fa-f]+ull',r'\
            ('thread.h',r'__asm__ __volatile__\("mrs %0, tpidr_el1" : "=r"\(v\)\);','v = 0;')]
 SEEDS=range(1,7)
 # a: the driver's options, declared there because the gates look for them in its text;
-# kinds: how a clean run is started, by name; events: how many things such a run counts
-def main(a,name,sources,kinds,events,mutants):
+# kinds: how a clean run is started, by name, and how many things it counts; cut: a source that
+# cannot be compiled whole, its path and what makes it one that can
+def main(a,name,sources,kinds,mutants,cut={}):
+    def original(f):return (ROOT/(cut[f][0] if f in cut else f'kernel/{f}.c')).read_text()
+    def source(f,s):return cut[f][1](s) if f in cut else s
     a.logs.mkdir(parents=True,exist_ok=True)
     cc,extra=sanitizer_cc.select(a.logs,a.sanitize)
     with tempfile.TemporaryDirectory(prefix=name+'-') as tmp:
@@ -26,10 +29,11 @@ def main(a,name,sources,kinds,events,mutants):
         def link(exe,objs):
             exe=tmp/exe;sanitizer_cc.build([cc,'-o',str(exe)]+[str(o) for o in objs]+extra+(sanitizer_cc.SANITIZE if a.sanitize else []),a.logs/(exe.name+'-link.log'));return exe
         def run(exe,label,seed,kind):
-            r=subprocess.run([str(exe),str(seed)]+kinds[kind],capture_output=True,text=True,timeout=120);(a.logs/f'{label}.log').write_text(r.stdout+r.stderr);return r
+            r=subprocess.run([str(exe),str(seed)]+kinds[kind][0],capture_output=True,text=True,timeout=120);(a.logs/f'{label}.log').write_text(r.stdout+r.stderr);return r
         good={n:tmp/f'{n}.o' for n in sources+['harness']}
         with ThreadPoolExecutor(4) as pool:
-            list(pool.map(lambda n:compile_(ROOT/f'kernel/{n}.c' if n!='harness' else ROOT/f'tools/host-tests/{name}.c',good[n],['-w'] if n!='harness' else ['-Wall','-Wextra','-Werror','-Wno-unused-parameter']),good))
+            for n in cut:(tmp/(n+'.c')).write_text(source(n,original(n)))
+            list(pool.map(lambda n:compile_(tmp/(n+'.c') if n in cut else ROOT/f'kernel/{n}.c' if n!='harness' else ROOT/f'tools/host-tests/{name}.c',good[n],['-w'] if n!='harness' else ['-Wall','-Wextra','-Werror','-Wno-unused-parameter']),good))
             exe=link('clean',good.values())
             def clean(leg):
                 s,kind=leg;label=f'clean-{s}-{kind}';r=run(exe,label,s,kind);sanitizer_cc.check(label,r,None)
@@ -39,10 +43,10 @@ def main(a,name,sources,kinds,events,mutants):
                 print(line,flush=True)
                 for n,what in counts:seen[kind,what]=seen.get((kind,what),0)+int(n)
             # What never happened in any run of a kind was not tested.
-            assert len(seen)==events*len(kinds) and all(seen.values()),[x for x,n in seen.items() if not n] or len(seen)
+            assert len(seen)==sum(k[1] for k in kinds.values()) and all(seen.values()),[x for x,n in seen.items() if not n] or len(seen)
             def fault(m):
-                label,f,old,new,kind,want=m;s=(ROOT/f'kernel/{f}.c').read_text();assert s.count(old)==1,(label,s.count(old))
-                src=tmp/(label+'.c');src.write_text(s.replace(old,new));obj=tmp/(label+'.o');compile_(src,obj,['-w']);bad=link(label,[obj if n==f else o for n,o in good.items()])
+                label,f,old,new,kind,want=m;s=original(f);assert s.count(old)==1,(label,s.count(old))
+                src=tmp/(label+'.c');src.write_text(source(f,s.replace(old,new)));obj=tmp/(label+'.o');compile_(src,obj,['-w']);bad=link(label,[obj if n==f else o for n,o in good.items()])
                 for seed in SEEDS:
                     r=run(bad,label,seed,kind)
                     if r.returncode:break

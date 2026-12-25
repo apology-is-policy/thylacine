@@ -185,8 +185,11 @@ BSS tax): `next`/`prev` (free-list), `order`, `flags`
 (`PG_FREE`/`PG_RESERVED`/`PG_KERNEL`/`PG_SLAB`/`PG_USER` — the last on
 a user allocation's HEAD page, B-1a'), `refcount`,
 **`cow_share`**, plus the two SLUB fields (`slab_freelist`,
-`slab_cache` — valid only under `PG_SLAB`; a deliberate no-union
-choice).
+`slab_cache` — valid only under `PG_SLAB`).
+
+`slab_freelist` is a union with `table_lines`: in a table of a user address space, which is
+never a slab's, the word says which cache lines of the table hold a valid entry
+([[sub-kernel-mmu]]). Set to 0 when the table is made, and left as it is when the page goes.
 
 **The pad is spent.** `cow_share` took the former 4-byte alignment
 slack, so the struct is still 48 bytes and the per-RAM reservation did
