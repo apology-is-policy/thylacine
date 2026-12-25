@@ -324,31 +324,46 @@ done:
 }
 
 // One page of room, one CPU that charges it and one that sets it aside. Whoever has it is
-// alone with it, and each has to have found it taken, or nothing here raced.
+// alone with it. It is had for a few instructions, fewer than the lock takes to change
+// hands, so the first time, and once in RACE_KEPT, it is kept until the other has been refused.
 #define RACERS    2u
 #define RACES     40000u
+#define RACE_KEPT 64u
 #define RACE_WAIT_NS 2000000000ull
 static struct MemoryAccount *volatile g_race_a;
 static volatile bool g_race_exited[RACERS];
-static volatile u32  g_race_here, g_race_bad, g_race_had[RACERS], g_race_taken[RACERS];
+static volatile bool g_race_done[RACERS];
+static volatile u32  g_race_here, g_race_bad, g_race_vain, g_race_had[RACERS], g_race_taken[RACERS];
+
+// Whoever calls has the page. False: the other neither was refused nor is through.
+static bool race_keep(u32 other) {
+    u32 before = __atomic_load_n(&g_race_taken[other], __ATOMIC_ACQUIRE);
+    u64 since = timer_now_ns();
+    while (__atomic_load_n(&g_race_taken[other], __ATOMIC_ACQUIRE) == before &&
+           !__atomic_load_n(&g_race_done[other], __ATOMIC_ACQUIRE))
+        if (timer_now_ns() - since > RACE_WAIT_NS) return false;
+    return true;
+}
 
 static void racer(void *arg) {
-    u32 id = (u32)(uintptr_t)arg, had = 0, taken = 0;
+    u32 id = (u32)(uintptr_t)arg;
+    bool stuck = false;
     struct MemoryAccount *a = g_race_a;
     __atomic_fetch_add(&g_race_here, 1u, __ATOMIC_ACQ_REL);
     u64 born = timer_now_ns();
     while (__atomic_load_n(&g_race_here, __ATOMIC_ACQUIRE) < RACERS && timer_now_ns() - born < RACE_WAIT_NS)
         ;
-    for (u32 i = 0; i < RACES; i++) {
+    for (u32 i = 0; i < RACES && !stuck; i++) {
         bool got = id ? account_reserve(a, CLASS_ALLOC, 1, true) : account_admit(a, CLASS_ALLOC, 1);
-        if (!got) { taken++; continue; }
-        had++;
+        if (!got) { __atomic_fetch_add(&g_race_taken[id], 1u, __ATOMIC_ACQ_REL); continue; }
+        u32 had = g_race_had[id]++;
         if (USED(a) + HELD(a) != 1u) __atomic_fetch_add(&g_race_bad, 1u, __ATOMIC_RELAXED);
+        else if (had % RACE_KEPT == 0) stuck = !race_keep(1u - id);
         if (id) account_unreserve(a, CLASS_ALLOC, 1);
         else    account_refund(a, CLASS_ALLOC, 1);
     }
-    g_race_had[id] = had;
-    g_race_taken[id] = taken;
+    if (stuck) __atomic_fetch_add(&g_race_vain, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_race_done[id], true, __ATOMIC_RELEASE);
     test_kthread_park_terminal(&g_race_exited[id]);
 }
 
@@ -360,10 +375,10 @@ void test_account_one_page_has_one_owner(void) {
     OC(own_begin(&o), "two accounts");
     OC(own_limit(o.up, CLASS_ALLOC, 1), "one page");
     g_race_a = o.a;
-    g_race_here = g_race_bad = 0;
+    g_race_here = g_race_bad = g_race_vain = 0;
     unsigned me = smp_cpu_idx_self(), ncpu = smp_cpu_count();
     for (u32 i = 0; i < RACERS; i++) {
-        g_race_exited[i] = false;
+        g_race_exited[i] = g_race_done[i] = false;
         g_race_had[i] = g_race_taken[i] = 0;
         t[i] = test_kthread_create_with_arg(racer, (void *)(uintptr_t)i);
         OC(t[i], "a racer");
@@ -378,6 +393,7 @@ void test_account_one_page_has_one_owner(void) {
         if (!test_kthread_join_free(t[i], &g_race_exited[i])) joined = false;
     if (!joined) return;                // the test has failed, and a racer may still use the accounts
     OC(g_race_bad == 0u, "a page was charged and set aside at once");
+    OC(g_race_vain == 0u, "the one without the page is refused while the other has it");
     for (u32 i = 0; i < RACERS; i++) {
         OC(g_race_had[i] != 0u, "each has it at times");
         OC(g_race_taken[i] != 0u, "and finds it taken at others");
