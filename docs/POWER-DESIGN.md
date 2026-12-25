@@ -32,7 +32,7 @@ Writing takes one word or two, whole in one write; anything else is `EINVAL` and
 
 | Written | Does |
 |---|---|
-| `hangup off`, `hangup reboot` | begins the shutdown (section 4) and keeps which of the two it ends in. The first asker's choice stands; asking again ends whatever session is there still |
+| `hangup off`, `hangup reboot` | begins the shutdown (section 4) and keeps which of the two it ends in. The first asker's choice stands. Asking again ends what is there still, and no longer waits for a program that hangs in its last close |
 | `off` | PSCI `SYSTEM_OFF`, at once |
 | `reboot` | PSCI `SYSTEM_RESET`, at once |
 
@@ -44,12 +44,16 @@ begun, as Plan 9's do not. A machine without PSCI answers `EOPNOTSUPP`.
 it will be ended with its own session. So it answers `EOPNOTSUPP` unless a process with `CAP_POWER` has
 the file open for writing, which is how `power-key` says that it will carry the shutdown through.
 
+No program can make that request today. `CAP_HOSTOWNER` does not pass to a child (I-2), so a `fshalt`
+that the host owner's shell starts does not have it, and the write asks the process that writes. How a
+person at a shell shuts the machine down is open (section 9).
+
 Until `joey` has said that the start is over (`SYS_BOOT_COMPLETE`), `hangup` answers `EAGAIN` and ends
 nothing: the file server would be stopped under a `joey` that still needs it, and an init that fails
 its boot is an extinction, not a machine switched off.
 
 Reading is open to everyone and gives one line: `starting`, `open`, `closing off N` or
-`closing reboot N`, where N counts the sessions that are not taken down yet. `poll` reports the file
+`closing reboot N`, where N counts the homes that are not taken down yet (section 4). `poll` reports the file
 writable once the machine is up, so that a `hangup` is taken, and readable once it is closing.
 
 The state is not kept over a start and has no way back: once closing, a machine ends or is switched
@@ -62,21 +66,33 @@ off by hand.
 1. The state becomes closing. From here a process that is to lead a login session is refused: it is
    ended at its birth, before its first instruction, as one that cannot start a session is today.
    The state is read where the session is armed, under the same lock, so a session is either refused
-   or seen by the walk.
+   or seen by the walk. A process that is to take a user's identity is refused in the same way: a login
+   that has the passphrase already, and no child yet, starts nothing any more.
 2. Every leader of a login session is ended with the hangup note. The kernel then ends the rest of
    that session, as it does at every logout.
 3. Every other process of a user's is ended too, wherever it went: a program that made a session of
-   its own is outside step 2. One kind is left alone, a login's own child that leads no session. That
-   is the server of the user's home, which has to take what the ended programs still write as their
-   files close. Its login ends it after them.
+   its own is outside step 2. One kind is left alone, the server of a user's home, which has to take
+   what the ended programs still write as their files close. Its login ends it after them. The kernel
+   knows it by a mark that it gets at its birth: a login's child that takes a user's identity, may post
+   a service and leads no session. Whose child it is at the time of the walk says nothing, since its
+   login may have died, and a login has other children that run as the user.
 
 A user's process is one whose principal is not the system's. The walk is not a kill by the asker
 (I-26 does not apply): the kernel ends sessions here as it does when a leader exits, and only a
 holder of the right can cause it.
 
-N of section 3 counts the logins (the holders of the session factory's role) that have a child. A
-login has one from the moment it starts the home's server until it has unmounted the home and reaped
-it. N is 0 when every home is unmounted.
+Each is ended with the hangup note and has its last close: what it still holds back is written. Such a
+close can wait for a server that will not answer, the program itself among them. So a second `hangup`
+kills what the walk still finds, which forces a close that is under way (ARCHITECTURE.md 7.9.1 part B).
+What such a program held back goes to the kernel's closer, whose hold on the connection keeps the home's
+server, and so N, until it is written. It is lost if the server refuses it or is gone.
+
+N of section 3 counts the logins (the holders of the session factory's role) that have a child, and
+the servers of homes whose login is gone. A login has a child from the moment it starts the home's
+server until it has unmounted the home and reaped it. At 0 every home is taken down, and none is put up
+any more. N can still rise for a few seconds after that: a child whose identity was refused is its
+login's child until the login gives up on it. It has run nothing and holds no home. And a home's server
+that never got its client, because its login gave up or died before, counts for as long as it waits.
 
 `joey` reads the state before it offers a new login prompt, and offers none when it is closing.
 
@@ -90,7 +106,8 @@ As `power-key` starts it (`fshalt -k`), in this order:
 1. It opens `/ctl/power`. After step 4 no file can be opened through the root.
 2. It writes `hangup off`, unless the state is closing already. A machine that is still starting is
    waited for first, without a bound: its start ends or fails by itself.
-3. It waits until N is 0, for 10 seconds at most.
+3. It waits until N is 0, for 10 seconds at most. Halfway it writes the `hangup` once more, for a
+   program that hangs in its last close (section 4).
 4. It reads the daemon's pid from the file server's `halt` file and writes `halt` to it (section 6). The
    answer comes when everything written so far is on the disk. It then waits for that process to end,
    for 20 seconds at most. A machine whose file server is gone has nothing left that could be saved:
@@ -153,7 +170,7 @@ display too.
 
 | What | Then |
 |---|---|
-| a program that does not end | cannot be: the kernel ends a process at its next return to user mode, and every sleep on that way is woken |
+| a program that does not end | the kernel ends a process at its next return to user mode and wakes every sleep on that way but one: its last close waits for the server of the file. The second `hangup` ends that wait too |
 | a home's server that does not end | N stays above 0; 10 seconds, then on |
 | the file server refuses the commit | `fshalt` stops and says so; the machine stays up without logins |
 | an earlier write was lost | asked again at once; then on, and the console says it |
@@ -167,8 +184,19 @@ The Mac app has its own bound over all of it (MAC-RUNNER 4.4).
 
 ## 9. State
 
-Nothing is built yet. Order: the right and the file with the walk; Stratum's stop and its `halt`;
-`fshalt`; `power-key`; the app. The kernel part and Stratum's each have an audit round.
+Built: the right, the file and the walk (sections 2 to 4, the kernel's part). Not yet: Stratum's
+`halt`, `fshalt`, `power-key`, `joey`'s part of section 4, the app. Until then nothing holds
+`CAP_POWER` but `joey`, which gives it to nobody.
+
+Open, for the operator:
+
+- Section 7 has the driver start `fshalt`, and invariant I-34 lets no process with a hardware
+  allowance start another. Sections 2, 5 and 7 are settled anew with the answer.
+- Which right a person at a shell gets to shut the machine down with. The first form of `fshalt`
+  (section 5) needs one that passes to it, and `CAP_HOSTOWNER` does not. The proposal is that
+  `imperium` confers `CAP_POWER`.
+
+What the kernel does is the same with either answer to the first. The second may add to it.
 
 Not in this version: a warning to the user's programs before they are ended; the power button of a
 board whose key hangs on another controller; suspending.

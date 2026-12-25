@@ -84,6 +84,7 @@ Generated from note fields — do not edit between the markers
 | [[sub-kernel-perm]] | kernel/perm.c, kernel/include/thylacine/perm.h, kernel/test/test_perm.c |  | - No `principal_id` may ever be special-cased here. Adding a |
 | [[sub-kernel-pipe]] | kernel/pipe.c, kernel/include/thylacine/pipe.h, kernel/test/test_pipe.c | inv-i9 | - Every mutation that can enable a waiter must keep its wake — the |
 | [[sub-kernel-poll]] | kernel/poll.c, kernel/include/thylacine/poll.h, kernel/test/test_poll.c | inv-i9 | - The sweep's three phases must keep their order: unregister → |
+| [[sub-kernel-power]] | kernel/power.c, kernel/include/thylacine/power.h, arch/arm64/psci.c, arch/arm64/psci.h, kernel/test/test_power.c |  | - **What the walk spares.** Each exception is a program that survives a shutdown with |
 | [[sub-kernel-proc]] | kernel/proc.c, kernel/include/thylacine/proc.h, kernel/test/test_proc.c, kernel/test/test_resource.c | inv-i1, inv-i32, inv-i33, inv-i44, inv-i48 | - The `rfork` ledger: every field is inherited, freshened or stripped |
 | [[sub-kernel-pts]] | kernel/pts.c, kernel/include/thylacine/pts.h, kernel/test/test_pts.c | inv-i20, inv-i1, inv-i22, inv-i9 | - The signal call must never grow a target parameter. The invariant is the |
 | [[sub-kernel-rendez]] | kernel/sched.c, kernel/include/thylacine/rendez.h, kernel/test/test_rendez.c | inv-i9, inv-i8 | - **The unconditional `r->lock` acquire in `wakeup` is LOAD-BEARING** |

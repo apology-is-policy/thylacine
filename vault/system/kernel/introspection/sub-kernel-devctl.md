@@ -2,7 +2,7 @@
 id: sub-kernel-devctl
 type: sub
 parent: moc-kernel-introspection
-title: "/ctl — machine-wide stats, two gated leaves, and counters with owners"
+title: "/ctl — machine-wide stats, two gated leaves, counters with owners, and the one that is written"
 code:
   - kernel/devctl.c
   - kernel/include/thylacine/devctl.h
@@ -14,7 +14,7 @@ locks: [lock-proc-table]
 abis: []
 design: ["docs/ARCHITECTURE.md section 9.4", "docs/PROWL-DESIGN.md section 3.4", "docs/VIVARIUM.md section 6.17", "docs/IMPERIUM-DESIGN.md section 11.3 item 10"]
 created: 2026-08-02
-updated: 2026-11-13
+updated: 2026-12-25
 ---
 ## Session transport accounting
 
@@ -66,8 +66,7 @@ the registered Devs, the KASLR base, scheduler stats, per-CPU meters, the
 console's admission and loss counters (`/ctl/cons`, `rx_drop_side` among them
 since vote 73), and the live 9P sessions.
 
-Read-only. Admin *commands* were deferred and never landed; `write` refuses
-unconditionally.
+One leaf is written, `/ctl/power` (below). Every other write is refused.
 
 ## Contract
 
@@ -96,10 +95,27 @@ three in the same commit, while the leading-column readers (Halcyon's loaded
 systems, diorama) need nothing.
 
 **The header.** Nothing outside devctl.c calls into /ctl but the in-kernel
-tests, so `devctl.h` holds only their reach, under `#ifdef KERNEL_TESTS`
-([[sub-kernel-declarations]]); the Dev is declared with the others in `dev.h`.
+tests and `spoor_open_errno`, so `devctl.h` holds `devctl_open_errno` and the tests' reach,
+under `#ifdef KERNEL_TESTS` ([[sub-kernel-declarations]]); the Dev is declared with the others in `dev.h`.
 
 ## Mechanism
+
+### One leaf is written
+
+`/ctl/power` is how the machine is ended ([[sub-kernel-power]] has its words). It is the
+exception to three rules of this Dev:
+
+- its open for writing is refused to a caller without the right, with `EACCES`. The name of
+  the refusal comes from `devctl_open_errno`, which `spoor_open_errno` ([[sub-kernel-dev]])
+  asks; it goes by the leaf and knows no cause for any other, so a leaf that begins to
+  refuse opens has to name its own;
+- an open for writing by a holder of `CAP_POWER` is counted. The Spoor's `aux` is then a
+  tag's address, and the last close, which knows it from a `/ctl/procs` snapshot by that
+  address, uncounts it;
+- its `.poll` waits. Every other leaf is always ready, as a plain file is.
+
+A word is one whole write, wherever the cursor is. Its mode is 0644, and the mode is not what
+guards it.
 
 ### One table drives everything
 
@@ -581,8 +597,8 @@ Composes **I-1**: reachability is namespace visibility.
 ## Error paths
 
 `-1` for: a read of the apex directory, a qid this Dev does not serve, a denied
-`kernel-base` read, and every write. No errno distinction, matching the sibling
-Dev.
+`kernel-base` read, and every write but `/ctl/power`'s. No errno distinction, matching the
+sibling Dev. `/ctl/power` has causes of its own ([[sub-kernel-power]]).
 
 ## Performance
 
@@ -632,7 +648,7 @@ the same offset-aware multi-read that `/proc` wants would fix both.
 
 - **Writes.** The admin command surface (scrub, allocator controls, scheduler
   tunables) was deferred to the phase that would expose `/ctl` to operators and
-  has not landed; `write` refuses.
+  has not landed, but for `/ctl/power`.
 - **Nested directories.** The architecture describes `/ctl/kernel/...`; the
   as-built layout is flat, pending a Dev that walks more than one level.
 - **The whole-file re-render per read**, shared with `/proc`.

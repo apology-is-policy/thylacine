@@ -17,6 +17,7 @@
 #include <thylacine/extinction.h>
 #include <thylacine/spinlock.h>
 #include <thylacine/spoor.h>
+#include <thylacine/devctl.h>
 #include <thylacine/stalk.h>
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
@@ -244,8 +245,9 @@ void dev_simple_close(struct Spoor *c) {
 // (stalk's resolver tail + the single-hop SYS_WALK_OPEN) read it back through
 // here. dev9p carries the server's bounded Rlerror ecode; devsrv carries a
 // refused connect (T_E_ACCES -- the (U) connect gate, STALK-DESIGN section 5.2 /
-// D8). Every other Dev has no channel and reads -1, which the call sites render
-// as the generic EIO -- the pre-existing behaviour, unchanged.
+// D8); devctl names the refusal of /ctl/power. Every other Dev has no channel and
+// reads -1, which the call sites render as the generic EIO -- the pre-existing
+// behaviour, unchanged.
 //
 // Dispatch on `dc` rather than probing each Dev's aux: each channel is gated on
 // its own Dev char + magic, so a Spoor of the wrong Dev can never be coerced
@@ -255,6 +257,7 @@ s64 spoor_open_errno(struct Spoor *c) {
     if (!c) return -1;
     if (c->dc == DEV9P_DC) return dev9p_open_errno(c);
     if (c->dc == 's')      return devsrv_open_errno(c);   // devsrv's Dev char
+    if (c->dc == 'C')      return devctl_open_errno(c);   // devctl's
     return -1;
 }
 

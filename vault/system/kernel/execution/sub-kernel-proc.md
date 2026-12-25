@@ -10,7 +10,7 @@ validated-by: [gate-smp]
 locks: [lock-proc-table]
 design: ["docs/ARCHITECTURE.md", "docs/IDENTITY-DESIGN.md", "docs/LINEAGE.md"]
 created: 2026-08-01
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Session posting ownership
 
@@ -161,7 +161,9 @@ explicit at both ends, and the paired ACQUIRE load lives in `devproc_debug_autho
 | `proc_held_limit(p)` / `_for(principal, budget)` | the most memory of files a Proc's handle table may name: 128 MiB, or its page budget if smaller; none for the system principal. The count is the table's ([[sub-kernel-handle]]) |
 | `proc_thread_cap_ok` / `proc_child_cap_ok` | the I-32 creation gates (take the table lock themselves) |
 | `proc_exec_claim(p)` / `proc_exec_dooms(p, t)` | exec's claim on a process with live peers (thread-model C5, ARCH 7.3.3): -1 while a group claim or another exec holds it, or the Proc's death is committed (ARCH 8.8.2; a commit landing after the read crosses the exec, and the new image dies of it at its first EL0 return); otherwise it dooms every other thread, wakes them, and sleeps death-only until the caller is the only live thread, returning -1 only if group death ends the wait. `proc_exec_dooms` is the pointer compare every death predicate reads |
-| `proc_apply_identity` | the single audited identity-mutation site |
+| `proc_apply_identity` | the single audited identity-mutation site; static but for the tests, called by `proc_spawn_identity` alone |
+| `proc_spawn_identity` | `proc_apply_identity` for a spawned child, under `g_proc_table_lock`: false, and nothing stamped, once the machine is closing, and the thunk ends the child with `fail-closing`. It also marks the server of a user's home, `PROC_FLAG_HOME_SERVER` (bit 27): a login's child that may post a service and leads no session ([[sub-kernel-power]]) |
+| `proc_sessions_close` / `proc_sessions_left` / `proc_sessions_end` | the end of every login session at once, how many homes are still up, and whether the machine is closing ([[sub-kernel-power]]) |
 | `proc_seal` | the only writer of `PROC_FLAG_NODUMP`/`NOTRACE`: OR-only, under `g_proc_table_lock`, both SEAL bits in one critical section |
 | `proc_mark_*` / `proc_is_*` | the one-way `proc_flags` stamps and their fail-closed readers |
 
@@ -887,7 +889,8 @@ not being hot. `proc_alloc_in`'s fallible-first ordering costs nothing;
   from inheriting the local-console trust anchor. A new flag added to the
   word must be atomic-RMW (the word is multi-writer since the SAK) — the arm-6
   `PROC_FLAG_SESSION_HANGUP` (bit 19, set by `proc_arm_session_hangup`'s
-  `__atomic_or`) is the latest: stamped in the spawn thunk right after
+  `__atomic_or`, under the table lock and only while the machine is not closing:
+  [[sub-kernel-power]]) is the latest: stamped in the spawn thunk right after
   `proc_setsid` makes the child a session leader, never copied by `rfork`, and
   read on the death side by [[sub-kernel-death]]'s session hangup.
 - `wait_pid_for`'s register-then-observe: the waiter registration and the

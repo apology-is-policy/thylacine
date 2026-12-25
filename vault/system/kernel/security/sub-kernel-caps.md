@@ -16,7 +16,7 @@ locks: []
 abis: []
 design: ["docs/CORVUS-DESIGN.md section 5.5", "docs/IDENTITY-DESIGN.md section 9.8", "specs/corvus.tla", "specs/handles.tla", "docs/USER-AUTHORITY-DESIGN.md"]
 created: 2026-08-02
-updated: 2026-11-14
+updated: 2026-12-24
 ---
 ## Registry creation is a role, not an Imperium capability
 
@@ -73,7 +73,13 @@ the per-user home proxy login spawns. That proxy runs as the USER, so the
 authority to dial cannot be an identity check; a clearance would be the wrong
 shape too, since the proxy is SPAWNED rather than elevated.
 
-The same chunk replaced the `CAP_ALL` assert, which compared the macro against
+**`CAP_POWER` (vote M124).** Bit 15, the sixteenth capability: the authority to end every
+login session and to switch the machine off or start it anew, by writing `/ctl/power`
+([[sub-kernel-power]]). Fork-grantable for the reason above: its holders are programs the
+system starts, and `CAP_HOSTOWNER`, which opens the file as well, is elevation-only. A spawn
+mask that must not confer it has to leave the bit out; nothing in the build checks that.
+
+The chunk of `CAP_TCB_DIAL` replaced the `CAP_ALL` assert, which compared the macro against
 its own definition token for token (`X == X`) and could not fail, with a real
 COVERAGE assert `(CAP_ALL | CAP_ELEVATION_ONLY) == CAP_DEFINED`. Its two sides
 are independent lists, so omitting a new bit from either one now fails the

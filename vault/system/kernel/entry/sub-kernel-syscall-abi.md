@@ -24,7 +24,7 @@ abis: [abi-t-stat, abi-handle-rights, abi-errno, abi-pty-interaction, abi-memory
 design:
   - "docs/ARCHITECTURE.md section 13"
 created: 2026-08-03
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -369,6 +369,9 @@ syscall or argument record: the syscall number space and every argument shape
 are unchanged, so this is an additive mirror update, not an ABI break. The
 authoritative partition (fork-grantable vs elevation-only) lives in [[abi-caps]];
 the gate it feeds is in [[sub-kernel-devsrv]].
+
+**`T_CAP_POWER` (vote M124, 2026-12-25).** Bit 15 joins the same two copies in the same
+way. Its gate is [[sub-kernel-power]].
 
 **`T_SPAWN_PERM_SEAL` ((U) F1, 2026-09-23; renamed from `T_SPAWN_PERM_NOTRACE` and widened to stamp NODUMP as well by F5, 2026-09-24, before the bit was ever pushed; its NODUMP half acquired REAL EFFECT 2026-09-24).**
 

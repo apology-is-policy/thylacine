@@ -25,7 +25,7 @@ design:
   - "docs/VIVARIUM.md"
   - "docs/LINEAGE.md"
 created: 2026-08-03
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -721,7 +721,9 @@ load-bearing:
   setsid (another thread of the spawner made the child a group leader before its thunk
   ran) makes `apply_spawn_perms` answer false, and both thunks end the child with
   `fail-session`: its spawner holds the pid and would take it for a session's leader, and
-  its jobs would outlive it. The [[sub-kernel-death]] hangup hook re-checks `sid == pid`
+  its jobs would outlive it. An arming that is refused because the machine is closing
+  ([[sub-kernel-power]]) ends the child the same way, and so does an identity that is refused
+  for that reason (`proc_spawn_identity`), with `fail-closing`. The [[sub-kernel-death]] hangup hook re-checks `sid == pid`
   regardless. Test: `spawn_job.a_refused_session`.
   The bit confers no cross-authority reach: a hangup-armed leader can only
   terminate members of *its own* fresh session (its descendants), so the gate —

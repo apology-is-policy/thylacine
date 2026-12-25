@@ -1,0 +1,124 @@
+// The end of the machine as a file, /ctl/power (docs/POWER-DESIGN.md).
+//
+// The kernel does two things that no program can: it ends the login sessions
+// (proc_sessions_close) and it asks the firmware to switch off. The order around
+// them -- homes unmounted, the file server stopped, then the power -- is
+// fshalt's. devctl.c has the file; this has what its words do.
+
+#include <thylacine/caps.h>
+#include <thylacine/cons.h>
+#include <thylacine/errno.h>
+#include <thylacine/joey.h>
+#include <thylacine/poll.h>
+#include <thylacine/power.h>
+#include <thylacine/proc.h>
+#include <thylacine/types.h>
+
+#include "../arch/arm64/psci.h"
+#include "../arch/arm64/uart.h"
+
+static struct poll_waiter_list g_power_waiters = POLL_WAITER_LIST_INIT;
+static u32 g_power_keepers;
+
+static int firmware(bool reboot) {
+    return reboot ? psci_system_reset() : psci_system_off();
+}
+
+#ifdef KERNEL_TESTS
+static int (*g_firmware)(bool reboot) = firmware;
+void power_firmware_for_test(int (*fn)(bool reboot)) { g_firmware = fn ? fn : firmware; }
+u32  power_keepers_for_test(void) { return __atomic_load_n(&g_power_keepers, __ATOMIC_ACQUIRE); }
+static int g_up = -1;
+void power_up_for_test(int up) { g_up = up; }
+static bool is_up(void) { return g_up < 0 ? boot_is_complete() : g_up != 0; }
+#else
+#define g_firmware firmware
+#define is_up      boot_is_complete
+#endif
+
+void power_machine_up(void) {
+    poll_waiter_list_wake(&g_power_waiters);
+}
+
+static u64 caps_of(const struct Proc *p) {
+    return p ? __atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) : 0;
+}
+
+bool power_may_write(const struct Proc *p) {
+    return (caps_of(p) & (CAP_POWER | CAP_HOSTOWNER)) != 0;
+}
+
+bool power_keeper_open(const struct Proc *p) {
+    if (!(caps_of(p) & CAP_POWER)) return false;
+    __atomic_fetch_add(&g_power_keepers, 1u, __ATOMIC_ACQ_REL);
+    return true;
+}
+
+void power_keeper_close(void) {
+    __atomic_fetch_sub(&g_power_keepers, 1u, __ATOMIC_ACQ_REL);
+}
+
+static bool said(const char *buf, long n, const char *word) {
+    long i = 0;
+    while (i < n && word[i] && buf[i] == word[i]) i++;
+    return word[i] == '\0' && (i == n || (i + 1 == n && buf[i] == '\n'));
+}
+
+static long hangup(const struct Proc *p, enum sessions_end end, long n) {
+    // init would find its file server gone and fail its boot, which ends in an
+    // extinction instead of a switched-off machine.
+    if (!is_up()) return -(long)T_E_AGAIN;
+    // The caller is ended with its own session, so somebody else has to go on.
+    if (!(caps_of(p) & CAP_POWER) &&
+        __atomic_load_n(&g_power_keepers, __ATOMIC_ACQUIRE) == 0)
+        return -(long)T_E_OPNOTSUPP;
+    proc_sessions_close(end);
+    poll_waiter_list_wake(&g_power_waiters);
+    return n;
+}
+
+// What fshalt has said last is on the wire before the power goes.
+static long finish(bool reboot) {
+    cons_kernel_flush();
+    uart_puts(reboot ? "power: restarting\n" : "power: switching off\n");
+    uart_tx_drain_sync();
+    (void)g_firmware(reboot);
+    uart_puts("power: the firmware refused\n");
+    return -(long)T_E_OPNOTSUPP;
+}
+
+long power_write(const struct Proc *p, const char *buf, long n) {
+    if (!power_may_write(p)) return -(long)T_E_ACCES;
+    if (said(buf, n, "hangup off"))    return hangup(p, SESSIONS_END_OFF, n);
+    if (said(buf, n, "hangup reboot")) return hangup(p, SESSIONS_END_REBOOT, n);
+    if (said(buf, n, "off"))           return finish(false);
+    if (said(buf, n, "reboot"))        return finish(true);
+    return -(long)T_E_INVAL;
+}
+
+size_t power_format(const struct Proc *reader, char *buf, size_t cap) {
+    (void)reader;
+    enum sessions_end end = proc_sessions_end();
+    const char *s = end == SESSIONS_OPEN ? (is_up() ? "open" : "starting")
+                  : end == SESSIONS_END_OFF ? "closing off " : "closing reboot ";
+    char num[10];
+    size_t digits = 0, n = 0;
+    if (end != SESSIONS_OPEN) {
+        u32 left = proc_sessions_left();
+        do { num[digits++] = (char)('0' + left % 10u); left /= 10u; } while (left);
+    }
+    while (*s && n < cap) buf[n++] = *s++;
+    while (digits && n < cap) buf[n++] = num[--digits];
+    if (n < cap) buf[n++] = '\n';
+    return n;
+}
+
+// Listed first, looked at second: a hangup, and the end of the start, set the
+// state and then walk the list, so they find the hook or the look finds the state.
+short power_poll(short events, struct poll_waiter *pw) {
+    if (pw) poll_waiter_list_register(&g_power_waiters, pw);
+    short ready = 0;
+    if (proc_sessions_end() != SESSIONS_OPEN) ready |= POLLIN;
+    if (is_up())                              ready |= POLLOUT;
+    return (short)(events & ready);
+}
