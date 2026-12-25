@@ -5,6 +5,7 @@
 #include <poll.h>
 #include <sys/resource.h>
 #include <unistd.h>
+#include <wtf/RedBlackTree.h>
 #include <wtf/RunLoop.h>
 #include <wtf/Threading.h>
 #include <wtf/UniStdExtras.h>
@@ -263,5 +264,47 @@ TEST(DescriptorMonitor, QueueGoesAwayWhileItsLoopPolls)
         if (i & 1)
             WTF::sleep(100_us);
         onQueue(queue, [&] { m.stop(); });
+    }
+}
+
+class TreeNode final : public RedBlackTree<TreeNode, int>::ThreadSafeNode {
+    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(TreeNode);
+    WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(TreeNode);
+public:
+    explicit TreeNode(int key) : m_key(key) { }
+    int key() const { return m_key; }
+private:
+    int m_key;
+};
+
+// A node that was removed may outlive those that were below it.
+TEST(RedBlackTree, RemovedNodeHoldsNoOther)
+{
+    RedBlackTree<TreeNode, int> tree;
+    std::array<std::unique_ptr<TreeNode>, 3> nodes;
+    for (int i = 0; i < 3; ++i) {
+        nodes[i] = makeUnique<TreeNode>(i);
+        tree.insert(nodes[i].get());
+    }
+    for (int i : { 1, 0, 2 })
+        tree.remove(nodes[i].get());
+    EXPECT_TRUE(tree.isEmpty());
+    for (int i : { 0, 2, 1 })
+        nodes[i] = nullptr;
+}
+
+TEST(RunLoopTimer, OutlivesTheOneAfterIt)
+{
+    auto queue = WorkQueue::create("q"_s);
+    BinarySemaphore fired;
+    RunLoop::Timer first { Ref { queue->runLoop() }, "first"_s, [&] { fired.signal(); } };
+    {
+        RunLoop::Timer second { Ref { queue->runLoop() }, "second"_s, [] { } };
+        onQueue(queue, [&] {
+            first.startOneShot(5_ms);
+            second.startOneShot(10_s);
+        });
+        fired.wait();
+        onQueue(queue, [&] { second.stop(); });
     }
 }

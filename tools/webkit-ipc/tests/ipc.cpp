@@ -12,6 +12,7 @@
 #include <WebCore/SharedMemory.h>
 #include <fcntl.h>
 #include <malloc.h>
+#include <dirent.h>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -1170,6 +1171,7 @@ TEST_F(RawEndTest, FlagThatTheNameMayNotHave)
         queue.go();
         otherQueue.go();
     }
+    EXPECT_TRUE(sleepUntil([&] { return !b()->isValid() && !other.connection->isValid(); }));
     EXPECT_TRUE(runUntil([&] { return bClient().gotDidClose() && other.client->gotDidClose(); }));
     for (MockConnectionClient* client : { &bClient(), other.client.ptr() }) {
         EXPECT_EQ(client->takeMessages().size(), 1u);
@@ -2257,6 +2259,41 @@ TEST_P(RawEndEachReplyTest, InvalidatedAfterTheOtherSideClosed)
     EXPECT_EQ(got, (Vector<uint64_t> { 0 }));
 }
 
+// But a reply that came in its order stays, however late somebody asks for it.
+TEST_F(RawEndReplyTest, PromiseAskedAfterTheEnd)
+{
+    auto promise = b()->sendWithPromisedReply(AsyncTestMessage { }, 1);
+    auto request = readAsyncRequest();
+    putGood(1);
+    putAsyncReply(request, 7);
+    put({ Closing, 0, 0, 0 });
+    EXPECT_TRUE(runUntil([&] { return bClient().gotDidClose(); }, waitTime / 4));
+    promise->whenSettled(RunLoop::mainSingleton(), [&](auto&& result) { got.append(result ? *result : 0); });
+    EXPECT_TRUE(runUntil([&] { return got.size() == 2; }));
+    EXPECT_EQ(got, (Vector<uint64_t> { 1, 7 }));
+}
+
+// So it does when its turn has not come yet. One for another thread never had an order with those before it.
+TEST_P(RawEndEachReplyTest, InvalidatedBeforeItsTurn)
+{
+    Ref queue = WorkQueue::create("Replies"_s);
+    BinarySemaphore go;
+    std::atomic<uint64_t> elsewhere { 0 };
+    auto request = ask(GetParam());
+    auto another = ask<AsyncTestMessage>(GetParam(), queue, [&](uint64_t value) { elsewhere = value + 1; });
+    queue->dispatch([&] { go.wait(); });
+    putGood(1);
+    putAsyncReply(request, 7);
+    putAsyncReply(another, 8);
+    put({ Closing, 0, 0, 0 });
+    EXPECT_TRUE(sleepUntil([&] { return !b()->isValid(); }));
+    b()->invalidate();
+    go.signal();
+    EXPECT_TRUE(runUntil([&] { return got.size() && elsewhere; }));
+    EXPECT_EQ(got, (Vector<uint64_t> { 0 }));
+    EXPECT_EQ(elsewhere, 9u);
+}
+
 // On its way to a thread that is busy it goes with its connection, and does not come any more.
 TEST_P(RawEndEachReplyTest, InvalidatedBeforeItsThreadHasIt)
 {
@@ -2412,6 +2449,44 @@ TEST_F(RawEndReplyTest, RefusedByItsHandler)
     EXPECT_TRUE(runUntil([&] { return bClient().gotDidClose(); }, waitTime / 4));
     EXPECT_EQ(bClient().takeInvalidMessages().size(), 1u);
     EXPECT_TRUE(isClosedWithin(1_s));
+}
+
+TEST_F(RawEndReplyTest, RefusedByTheFunctionOfAPromise)
+{
+    b()->sendWithPromisedReply(AsyncTestMessage { }, 1)->whenSettled(RunLoop::mainSingleton(), [&](auto&&) {
+        b()->markCurrentlyDispatchedMessageAsInvalid("refused"_s);
+    });
+    putAsyncReply(readAsyncRequest(), 7);
+    EXPECT_TRUE(runUntil([&] { return bClient().gotDidClose(); }, waitTime / 4));
+    EXPECT_EQ(bClient().takeInvalidMessages().size(), 1u);
+    EXPECT_TRUE(isClosedWithin(1_s));
+}
+
+TEST_F(RawEndReplyTest, SyncReplyThatCannotBeDecoded)
+{
+    Ref peer = Thread::create("peer"_s, [&] { readRequestAndReply([] { }); });
+    EXPECT_EQ(b()->sendSync(SyncTestMessageForAFile { }, 1, waitTime).error(), IPC::Error::FailedToDecodeReplyArguments);
+    peer->waitForCompletion();
+    EXPECT_TRUE(runUntil([&] { return bClient().gotDidClose(); }, waitTime / 4));
+    EXPECT_EQ(bClient().takeInvalidMessages().size(), 1u);
+    EXPECT_TRUE(isClosedWithin(1_s));
+}
+
+// Nobody wants its reply, so that needs no room, and nothing waits behind it.
+TEST_F(RawEndReplyTest, DisconnectedOneNeedsNoRoom)
+{
+    Ref request = NativePromiseRequest::create();
+    b()->sendWithPromisedReply(AsyncTestMessageForAFile { }, 1)->whenSettled(RunLoop::mainSingleton(), [&](auto&&) {
+        got.append(7);
+    })->track(request);
+    auto number = readAsyncRequest();
+    request->disconnect();
+    g_claimsToRefuse = always;
+    putFileReply(number, AsyncTestMessage::asyncMessageReplyName());
+    putGood(2);
+    EXPECT_TRUE(runUntil([&] { return got.size(); }, longestWait / 4));
+    EXPECT_EQ(got, (Vector<uint64_t> { 2 }));
+    EXPECT_EQ(g_claimsToRefuse, always);
 }
 
 TEST_F(RawEndReplyTest, WaitedForAndNotDecoded)
@@ -2581,38 +2656,95 @@ TEST_F(RawEndTest, LargeAnswersThatHardlyAnybodyReads)
     EXPECT_TRUE(sleepUntil([&] { return !b()->unsentBytesForTesting(); }));
 }
 
-// Then the one ends that has read nothing for the longest time. That is neither the one that holds the most nor the
-// one that was given its first message first.
+// Then the one ends for which more than its own limit has waited for the longest time. That is neither the one that holds
+// the most, nor the first that ever held so much, nor the one that was given nothing since.
 TEST_F(RawEndTest, WhoReadsDoesNotEnd)
 {
-    static_assert((20 + 60 + 20) * MB < unsentLimitOfAll && (20 + 60 + 20 + 40) * MB > unsentLimitOfAll + 1 * MB);
+    static_assert((20 + 70) * MB < unsentLimitOfAll && (20 + 70 + 40) * MB > unsentLimitOfAll + 1 * MB && 20 * MB > unsentLimit);
     OtherConnection other;
-    EXPECT_TRUE(sendLarge(*other.connection, 60 * MB));
-    ensureConnectionWorkQueueEmpty(*other.connection);
-    EXPECT_TRUE(sendLarge(*b(), 20 * MB));
-    ensureConnectionWorkQueueEmpty(*b());
-    other.readSome(1 * MB);
-    EXPECT_TRUE(sendLarge(*b(), 20 * MB));
+    EXPECT_TRUE(sendLarge(*b(), 60 * MB));
+    readAll(*b());
+    EXPECT_TRUE(sendLarge(*other.connection, 20 * MB));
+    EXPECT_TRUE(sendLarge(*b(), 70 * MB));
     EXPECT_TRUE(sendLarge(*other.connection, 40 * MB));
-    EXPECT_TRUE(runUntil([&] { return bClient().gotDidClose(); }, waitTime / 4));
-    EXPECT_EQ(b()->unsentBytesForTesting(), 0u);
-    other.readAll(*other.connection);
+    EXPECT_TRUE(runUntil([&] { return other.client->gotDidClose(); }, waitTime / 4));
     EXPECT_EQ(other.connection->unsentBytesForTesting(), 0u);
-    EXPECT_TRUE(other.connection->isValid());
+    readAll(*b());
+    EXPECT_EQ(b()->unsentBytesForTesting(), 0u);
+    EXPECT_TRUE(b()->isValid());
 }
 
-// Several that read nothing may stay below that together. When more is given to one that reads, one of them ends.
+// To take a little now and then does not help, and who holds little does not end for the others.
+TEST_F(RawEndTest, WhoReadsALittleEnds)
+{
+    OtherConnection other;
+    EXPECT_TRUE(sendLarge(*other.connection, 1 * MB));
+    ensureConnectionWorkQueueEmpty(*other.connection);
+    size_t given = 0;
+    for (; given < unsentLimitOfAll + 20 * MB && b()->isValid() && other.connection->isValid(); given += 10 * MB) {
+        EXPECT_TRUE(sendLarge(*b(), 10 * MB));
+        ensureConnectionWorkQueueEmpty(*b());
+        readSome(1);
+        ensureConnectionWorkQueueEmpty(*b());
+    }
+    EXPECT_GT(given, unsentLimitOfAll - 10 * MB);
+    EXPECT_FALSE(b()->isValid());
+    EXPECT_TRUE(other.connection->isValid());
+    EXPECT_GT(other.connection->unsentBytesForTesting(), 1 * MB);
+}
+
+// Many may be below their own limits, and too much waits for them together.
+TEST_F(RawEndTest, LargestEndsWhenNoneIsFull)
+{
+    static_assert(15 * MB < unsentLimit && (8 * 13 + 15) * MB < unsentLimitOfAll && (8 * 13 + 15 + 12) * MB > unsentLimitOfAll + 1 * MB);
+    std::array<OtherConnection, 9> others;
+    for (size_t i = 0; i < 9; ++i)
+        EXPECT_TRUE(sendLarge(*others[i].connection, (i == 4 ? 15 : 13) * MB));
+    EXPECT_TRUE(sendLarge(*b(), 12 * MB));
+    for (size_t i = 0; i < 9; ++i)
+        EXPECT_EQ(others[i].connection->isValid(), i != 4);
+    EXPECT_TRUE(b()->isValid());
+}
+
+// Nobody could take what waited before the connection was opened.
+TEST_F(RawEndTest, OpenedWithMuchWaiting)
+{
+    static_assert((20 + 40) * MB < unsentLimitOfAll && (20 + 40 + 70) * MB > unsentLimitOfAll + 1 * MB);
+    auto pair = IPC::Connection::createConnectionIdentifierPair();
+    UnixFileDescriptor end { pair->client.release(), UnixFileDescriptor::Adopt };
+    Ref connection = IPC::Connection::createServerConnection(WTF::move(pair->server));
+    EXPECT_TRUE(sendLarge(connection, 20 * MB));
+    EXPECT_TRUE(sendLarge(*b(), 40 * MB));
+    Ref client = MockConnectionClient::create();
+    EXPECT_TRUE(connection->open(client));
+    EXPECT_TRUE(sendLarge(*b(), 70 * MB));
+    EXPECT_FALSE(b()->isValid());
+    EXPECT_TRUE(connection->isValid());
+    connection->invalidate();
+}
+
+// Several that read nothing may stay below that together, whatever waits for one that reads. When more is given to one of
+// them, the one ends that holds the most.
 TEST_F(RawEndTest, WhoReadsNothingForLongEnds)
 {
-    constexpr std::array<size_t, 4> sizes { 13, 14, 16, 13 };
-    static_assert(56 * MB < unsentLimitOfIdle && (56 + 20) * MB > unsentLimitOfIdle && (56 - 16 + 20) * MB < unsentLimitOfIdle);
+    constexpr std::array<size_t, 4> sizes { 13, 14, 20, 13 };
+    static_assert(60 * MB < unsentLimitOfIdle && (60 + 5) * MB > unsentLimitOfIdle && (60 + 30 + 5) * MB < unsentLimitOfAll);
     std::array<OtherConnection, 4> others;
-    for (size_t i = 0; i < 4; ++i)
+    for (size_t i = 0; i < 4; ++i) {
+        others[i].putGood(1);
         EXPECT_TRUE(sendLarge(*others[i].connection, sizes[i] * MB));
-    WTF::sleep(longestWait * 1.1);
-    EXPECT_TRUE(sendLarge(*b(), 20 * MB));
+    }
+    putGood(1);
+    EXPECT_TRUE(runUntil([&] { return bClient().takeMessages().size() == 1; }));
+    WTF::sleep(longestWait * 0.6);
+    EXPECT_TRUE(sendLarge(*others[2].connection, 1 * KB)); // Does not make it look better.
+    WTF::sleep(longestWait * 0.5);
+    EXPECT_TRUE(sendLarge(*b(), 30 * MB));
+    for (auto& other : others)
+        EXPECT_TRUE(other.connection->isValid());
+    EXPECT_TRUE(sendLarge(*others[0].connection, 5 * MB));
     for (size_t i = 0; i < 4; ++i)
-        EXPECT_EQ(others[i].connection->isValid(), sizes[i] < 16);
+        EXPECT_EQ(others[i].connection->isValid(), i != 2);
     readAll(*b());
     EXPECT_TRUE(b()->isValid());
 }
@@ -2621,11 +2753,66 @@ TEST_F(RawEndTest, WhoReadsNothingForLongEnds)
 TEST_F(RawEndTest, WhoStopsReadingEnds)
 {
     static_assert(70 * MB > unsentLimitOfIdle + 1 * MB);
+    putGood(1);
+    EXPECT_TRUE(runUntil([&] { return bClient().takeMessages().size() == 1; }));
     EXPECT_TRUE(sendLarge(*b(), 70 * MB));
     WTF::sleep(longestWait / 2);
     readSome(1 * MB);
     EXPECT_FALSE(runUntil([&] { return bClient().gotDidClose(); }, longestWait * 0.8));
     EXPECT_TRUE(runUntil([&] { return bClient().gotDidClose(); }, longestWait * 2));
+}
+
+// One that has neither sent nor taken anything may still be starting. To take something is a sign too.
+TEST_F(RawEndTest, StartingTakesItsTime)
+{
+    static_assert(70 * MB > unsentLimitOfIdle + 1 * MB && 70 * MB < unsentLimitOfAll);
+    EXPECT_TRUE(sendLarge(*b(), 70 * MB));
+    EXPECT_FALSE(runUntil([&] { return bClient().gotDidClose(); }, longestWait * 1.6));
+    readSome(1 * MB);
+    EXPECT_FALSE(runUntil([&] { return bClient().gotDidClose(); }, longestWait * 0.6));
+    EXPECT_TRUE(runUntil([&] { return bClient().gotDidClose(); }, longestWait * 2.5));
+}
+
+// To send something is one, and the time begins with it.
+TEST_F(RawEndTest, StartingToSendIsASign)
+{
+    static_assert(5 * 14 * MB > unsentLimitOfIdle + 1 * MB && 4 * 15 * MB < unsentLimitOfIdle && 14 * MB < unsentLimit);
+    std::array<OtherConnection, 5> others;
+    auto validOnes = [&] {
+        size_t count = 0;
+        for (auto& other : others)
+            count += other.connection->isValid();
+        return count;
+    };
+    for (auto& other : others)
+        EXPECT_TRUE(sendLarge(*other.connection, 14 * MB));
+    EXPECT_FALSE(sleepUntil([&] { return validOnes() < 5; }, longestWait * 1.6));
+    for (auto& other : others)
+        other.putGood(1);
+    EXPECT_FALSE(sleepUntil([&] { return validOnes() < 5; }, longestWait * 0.6));
+    EXPECT_TRUE(sleepUntil([&] { return validOnes() == 4; }, longestWait * 2.5));
+}
+
+static size_t numberOfThreads()
+{
+    size_t count = 0;
+    DIR* directory = opendir("/proc/self/task");
+    while (readdir(directory))
+        ++count;
+    closedir(directory);
+    return count;
+}
+
+// Neither its thread nor what that waits with. The other side may open and close them as fast as it likes.
+TEST_F(RawEndTest, NothingIsLeftOfThoseThatEnded)
+{
+    size_t before = numberOfThreads();
+    for (int i = 0; i < 20; ++i) {
+        OtherConnection other;
+        EXPECT_TRUE(sendLarge(*other.connection, 1 * MB));
+        ensureConnectionWorkQueueEmpty(*other.connection);
+    }
+    EXPECT_TRUE(runUntil([&] { return numberOfThreads() <= before + 2; }, longestWait / 2));
 }
 
 // One that is closing still sends what it was given.
@@ -2640,6 +2827,28 @@ TEST_F(RawEndTest, ClosingOneThatNobodyReads)
     EXPECT_TRUE(sendLarge(*other.connection, 70 * MB));
     EXPECT_TRUE(sleepUntil([&] { return !b()->unsentBytesForTesting(); }, longestWait / 4));
     EXPECT_TRUE(other.connection->isValid());
+}
+
+// It does not when a receiver has refused a message meanwhile, and then it holds nothing any more.
+TEST_F(RawEndTest, ClosingOneThatIsCutOff)
+{
+    Ref receiver = QueueReceiver::create(*b(), QueueReceiver::Files::No);
+    BinarySemaphore isHandling, go;
+    receiver->whileHandling = [&](IPC::Connection& connection) {
+        isHandling.signal();
+        go.wait();
+        connection.markCurrentlyDispatchedMessageAsInvalid("refused"_s);
+    };
+    putGood(1);
+    isHandling.wait();
+    EXPECT_TRUE(sendLarge(*b(), 20 * MB));
+    b()->invalidate();
+    ensureConnectionWorkQueueEmpty(*b());
+    EXPECT_GT(b()->unsentBytesForTesting(), 10 * MB);
+    go.signal();
+    EXPECT_TRUE(sleepUntil([&] { return !b()->unsentBytesForTesting(); }, longestWait / 4));
+    receiver->finish();
+    b()->removeWorkQueueMessageReceiver(IPC::ReceiverName::IPCTester);
 }
 
 // What waits may be files, and each is a descriptor of this process.
@@ -2662,6 +2871,7 @@ TEST_F(RawEndTest, FilesThatNobodyReads)
 TEST_F(RawEndTest, LargeFilesThatNobodyReads)
 {
     static_assert(3 * 45 * MB > unsentLimitOfAll);
+    putGood(1);
     while (b()->flushSentMessages(50_ms) == IPC::Error::NoError)
         EXPECT_TRUE(sendLarge(*b(), 4 * KB));
     for (int i = 0; i < 3; ++i)

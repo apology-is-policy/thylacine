@@ -422,7 +422,7 @@ exit status 0 as well as its reading: with upstream's thread walk restored,
 those two printed their readings and then died of `snare:abort` at a
 background BBQ install, and passed. `tiers` reads every tier on.
 
-**The run loop waits on descriptors (B-4, patch 0007, six files in WTF).** WebKit's
+**The run loop waits on descriptors (B-4, patch 0007, eight files in WTF).** WebKit's
 JSCOnly port has a run loop that sleeps on a condition and cannot see a file. A
 `DescriptorMonitor` (`wtf/generic/DescriptorMonitor.h`, GLib's `GSocketMonitor` in its
 place) registers a descriptor with one loop. A loop with no monitor sleeps as before,
@@ -432,7 +432,9 @@ loop's lock and only while the loop polls. Readiness is a level: the callback ru
 turn until it has read, or stopped the monitor. A nested loop leaves out the source whose
 callback started it. `wtf/thylacine/HyphaCalls.{h,cpp}` holds the native calls that Pouch
 has no function for: make a hypha with a chosen queue, offer, claim, drop, and duplicate
-with fewer rights.
+with fewer rights. The patch also mends a fault of upstream's: the loop keeps its timers in WTF's `RedBlackTree`,
+whose `remove()` left the removed node checked pointers to its former children. A timer that had fired
+and outlived the next one then ended the process, `jsc` too.
 
 **WebKit's messages over hyphae (B-4, patch 0008, fifteen files).**
 `ConnectionThylacine.cpp` stands where `ConnectionUnix.cpp` stands elsewhere.
@@ -470,7 +472,9 @@ the message, and so does the client then:
   After a message was lost the handler is told that there is no reply. `invalidate()` posts the functions of those that
   wait, without their messages (`cancelWaitingReplies`).
 - So for a promise with a dispatcher. `NativePromise` (0007) has a `DeliveryGate`, which `settleWithFunction` takes and
-  which is asked once on the target's queue; it may keep the delivery, which looks at `m_disconnected` when it runs.
+  which is asked once on the target's queue, unless the promise is disconnected; it may keep the delivery, which looks at
+  `m_disconnected` again when it runs. The connection puts the delivery into a `MessageScope` (`putOffPromisedReply`), so the
+  function that gets the value can refuse it.
   The gate goes along when a promise is passed on to another of its type. One that is turned into another type names no
   queue, and is settled on the connection's, where `mayReceive` does not sleep: without room it ends the connection.
 - A message that a thread has waited for by its name, such a reply, and a reply to a handler with a dispatcher go
@@ -482,7 +486,8 @@ What is on its way to a queue of its receiver's, or of its reply's handler, stay
 `m_messagesForReceivers`), and the function in that queue has only its number. So it goes with `cutOff()`, and with an
 `invalidate()` by this side (`dropMessagesForReceivers`), whatever the queue does, and none is kept that is being read
 at the time. It also goes with that function, for a promise that nobody asks. After a close by the peer the messages for
-receivers stay, count, and are received.
+receivers stay, count, and are received; if this side then invalidates the connection and drops
+messages, a reply for the same thread goes with them (`m_droppedMessagesOn`).
 
 `dispatchDidCloseAndInvalidate` goes behind every message that is still there, with throttling too.
 `Pause::isShortForTooLong` adds up attempts, each for 32 ms at most, so a busy thread uses up nobody's ten
@@ -497,11 +502,13 @@ waits to be sent the side that made the connection stops reading (`mayRead`), un
 dispatcher waits (`SyncMessageState::isWaiting`) or the peer has closed. At each further MiB of any connection
 `isRoomLeftInAll` takes the sum, without connections that were cut off. Past 256 MiB the connection waits, except for the oldest unfinished message
 while less than 16 MiB of all is complete. `cutOff()` ends one that is still unfinished after ten seconds of reading, or the largest
-if the thread waits, and frees its messages from its own queue, without the dispatcher. What waits to be sent has two limits over all (`limitUnsent`), asked where a
-message is appended, and every ten seconds while an output is pending (`limitUnsentLater`). `m_lastTaken` is when the peer
-last took something: a write that succeeded, or the first message after an empty queue, set before its bytes. Past 64 MiB
-with the files' sizes the connection ends that has taken nothing for ten seconds and holds the most of such; past 512 MiB without
-those sizes, the one with the oldest `m_lastTaken`. One that is closing goes at once then, and one that is not open yet does not count. `maySend` refuses a message of more than 128 MiB or 254 attachments in
+if the thread waits, and frees its messages from its own queue, without the dispatcher; one that is closing goes at once as well. What waits to be sent
+has two limits over all (`limitUnsent`), asked where a connection's own sum passes another MiB, and every ten seconds while an output is
+pending (`m_unsentLimitTimer`, which stops with the descriptor: a delayed function would keep the queue's thread). `m_lastTaken` is when the peer
+last took something: a write that succeeded, or the first message after an empty queue, set before its bytes; it means nothing before
+`m_isOtherSideThere`, the first thing that the peer sent or took. Past 64 MiB, with the files' sizes, of those that have taken nothing for ten seconds the one of
+them ends that holds the most. Past 512 MiB of all, without those sizes, the one ends that has had more than 16 MiB for the longest time (`m_fullSince`), or the
+one that holds the most when none has: a peer that takes a little now and then does not get out of that. One that is not open yet does not count. `maySend` refuses a message of more than 128 MiB or 254 attachments in
 the call that sends it; a reply of that size ends the connection.
 
 In `Connection.cpp` the patch mends five faults of upstream's. An ordinary message with the flag "receive
