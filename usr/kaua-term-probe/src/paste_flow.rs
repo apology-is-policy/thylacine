@@ -14,8 +14,8 @@ const EOPNOTSUPP: i32 = -95;
 const EPERM: i64 = -1;
 
 /// The scenario's keyboard has no tab and reads `\\n` as Enter, so a line break and a tab
-/// travel as `%n` and `%t`.
-fn unescape(text: &[u8]) -> Vec<u8> {
+/// travel as `%n` and `%t`, and any other byte as `%x` with its two hex digits.
+fn unescape(text: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len());
     let mut bytes = text.iter().copied();
     while let Some(b) = bytes.next() {
@@ -26,11 +26,18 @@ fn unescape(text: &[u8]) -> Vec<u8> {
         match bytes.next() {
             Some(b'n') => out.push(b'\n'),
             Some(b't') => out.push(b'\t'),
+            Some(b'x') => {
+                let mut digit = || (bytes.next()? as char).to_digit(16);
+                match (digit(), digit()) {
+                    (Some(high), Some(low)) => out.push((high << 4 | low) as u8),
+                    _ => return Err("%x without two hex digits"),
+                }
+            }
             Some(other) => out.extend_from_slice(&[b'%', other]),
             None => out.push(b'%'),
         }
     }
-    out
+    Ok(out)
 }
 
 fn count(text: &[u8], word: &[u8]) -> usize {
@@ -83,9 +90,18 @@ fn ring() -> core::result::Result<(), i32> {
 fn verb(verb: &[u8]) -> Result<()> {
     match verb {
         b"mark" => Ok(()),
-        b"put" => clipboard_client::publish(&unescape(arg(4, "no text")?)),
+        b"put" => clipboard_client::publish(&unescape(arg(4, "no text")?)?),
+        // Into the tile, a byte a write: a letter and its mark may arrive apart.
+        b"say" => {
+            for byte in unescape(arg(4, "no text")?)?.iter().chain(b"\n") {
+                if unsafe { t_write(1, byte, 1) } != 1 {
+                    return Err("the tile did not take the text");
+                }
+            }
+            Ok(())
+        }
         b"same" => {
-            if clipboard_client::current()? == unescape(arg(4, "no text")?) {
+            if clipboard_client::current()? == unescape(arg(4, "no text")?)? {
                 Ok(())
             } else {
                 Err("the clipboard holds something else")

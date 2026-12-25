@@ -22,6 +22,8 @@
 #   - Output that arrives meanwhile moves nothing: the copy is what was selected. While
 #     the command runs Space p says that there is no prompt.
 #   - `y` and `p` alone name the keys that do it.
+#   - A letter and the mark that follows it are one character, and the parts of a Korean
+#     syllable one syllable two columns wide, on the screen and in the copy.
 #   - A click after the tile beside closed under a resting pointer lands where the pointer
 #     is, not at the last place the tile was told (S29-428).
 #   - A drag ends when its tile goes to another workspace, and so does one whose button is
@@ -29,8 +31,9 @@
 #   - Ctrl+Shift+Escape reads a full-screen program, whose own Escape stays its own.
 #   - History that goes while it is read says so, and the reader stays in Normal mode.
 #
-# Not here: text beyond ASCII, which this keyboard cannot type, and wrapped lines and
-# tables; those are halcyond's host tests. A trusted episode is ls-halcyon-paste-flow's.
+# Not here: wrapped lines and tables, which are halcyond's host tests. This keyboard
+# types ASCII only, so the probe's --paste-flow say prints what is not. A trusted episode
+# is ls-halcyon-paste-flow's.
 set ::env(THYLACINE_ACCEL) [expr {[info exists ::env(LS_CI_GFX_ACCEL)] ? $::env(LS_CI_GFX_ACCEL) : "hvf"}]
 set ::env(THYLACINE_GPU_RES) 1280x800
 set ::env(THYLACINE_SCALE) 100
@@ -283,6 +286,21 @@ if {[copy "output meanwhile"] != 2} { lc_fail "the copy is not the 75 that was s
 typing "output meanwhile"
 same meanwhile 75
 lc_pass "a hundred lines arrived under the reader and moved nothing"
+
+# Text as macOS spells it: an e and its accent, and a syllable in three parts. The
+# command says %x71 for a q, so the search finds what was printed and not what was typed.
+type "kaua-term-probe --paste-flow say said '%x71qz cafe%xcc%x81 %xe1%x84%x92%xe1%x85%xa1%xe1%x86%xab end'\n"
+verdict said
+settle 1
+read_text "marks"
+set at [row_of "qqz"]
+type "/end\n"
+want "halcyond: session tile leaf=$S search ended at row $at column 12\[\r\n\]" "the accent takes no column, and the syllable two"
+type "0v\$"
+if {[copy "marks"] != 17} { lc_fail "the copy is not the 17 bytes of the line in whole characters" }
+typing "marks"
+same marks {{qqz caf%xc3%xa9 %xed%x95%x9c end}}
+lc_pass "a letter and its mark are one character, and a syllable's parts one syllable"
 
 # The tile beside closes under a pointer that rests on it.
 key "meta_l+h"

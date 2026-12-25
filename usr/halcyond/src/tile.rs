@@ -5259,6 +5259,22 @@ mod tests {
         assert!(left_over > 0, "premise: some did not fit");
     }
 
+    /// The line that ls-halcyon-transcript prints, and what it wants of it: text as
+    /// macOS spells it is found and copied in whole characters.
+    #[test]
+    fn text_in_parts_is_copied_and_found_in_whole_characters() {
+        let (sheet, mut gs) = (&inst_sheet(), GlyphSource::new_vendored(512));
+        let (mut t, ..) = seam_tile(40, 4, "qqz cafe\u{301} \u{1112}\u{1161}\u{11ab} end".as_bytes());
+        t.inspect();
+        let text = whole(&t);
+        assert_eq!((text.as_str(), text.len()), ("qqz caf\u{e9} \u{d55c} end", 17));
+        press(&mut t, "gg0/end\n", sheet, &mut gs);
+        while t.insp.as_ref().unwrap().searching() {
+            t.search();
+        }
+        assert_eq!(t.insp.as_ref().unwrap().caret(), (0, 12), "the accent takes no column, the syllable two");
+    }
+
     #[test]
     fn a_wide_line_is_the_same_text_after_any_resizes() {
         let line = "日本語 ok 中a文字 b";
