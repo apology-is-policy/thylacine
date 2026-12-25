@@ -988,18 +988,26 @@ fn a_thread_is_cancelled() {
         (first, m, may!(ty_recv(b, m.as_mut_ptr(), 9, WAITALL)))
     });
     assert_eq!(r, (Some(Ok(3)), *b"abc\0\0\0\0\0\0", None));
-    let sent = move || {
-        let mut long = pattern(100_000);
+    // Two buffers are one call. Cancelled under way it is told whole if it need not wait,
+    // and cut short if it does.
+    let sent = move |len: usize, soon: bool| {
+        let mut long = pattern(len);
         let (x, y) = long.split_at_mut(10);
         let mut v = [iov(x), iov(y)];
         let m = msg(&mut v);
-        // It is cancelled while the first of two steps is under way.
-        here().lock().0.before = Some(("write", Box::new(|p| p.cancel())));
+        if soon {
+            here().lock().0.before = Some(("write", Box::new(|p| p.cancel())));
+        }
         let first = may!(ty_sendmsg(a, &m as *const Msg, 0));
         (first, may!(ty_send(a, b"x".as_ptr(), 1, 0)))
     };
-    assert_eq!(p.thread(sent).1.join().unwrap(), (Some(Ok(4096)), None));
-    assert_eq!(recv(b, 4096, WAITALL).unwrap(), &pattern(100_000)[..4096]);
+    let r = p.thread(move || sent(100_000, true)).1.join().unwrap();
+    assert_eq!(r, (Some(Ok(100_000)), None));
+    assert_eq!(recv(b, 100_000, WAITALL).unwrap(), pattern(100_000));
+    let (first, next) = ended(&p, move || sent(500_000, false));
+    let k = first.unwrap().unwrap() as usize;
+    assert!((11..500_000).contains(&k) && next.is_none());
+    assert_eq!(recv(b, k, WAITALL).unwrap(), &pattern(500_000)[..k]);
     p.turns(5);
     assert_eq!((waiting(a), waiting(b)), (Ok(0), Ok(0)));
     // A thread that cannot be cancelled now goes on, and stays so.
@@ -1202,26 +1210,22 @@ fn an_error_after_some_bytes_is_told_next() {
     let (x, y, z) = t.join().unwrap();
     assert!((1..500_000).contains(&x.unwrap()));
     assert_eq!((y, z), (Err(ECONNRESET), Ok(vec![])));
-    // The same if it comes between two steps.
+    // The same of two buffers, cut short in the second.
     let (a, b) = connection();
     PORT.with(|v| v.set(me(a).unwrap().1));
     let _ = b;
-    let mut long = pattern(500_000);
-    let (x, y) = long.split_at_mut(10);
-    let mut v = [iov(x), iov(y)];
-    let second: Box<dyn FnOnce(&Proc)> = Box::new(move |p| {
-        reset(p, a);
-        p.turns(5);
+    let (_, t) = p.thread(move || {
+        let mut long = pattern(500_000);
+        let (x, y) = long.split_at_mut(10);
+        let mut v = [iov(x), iov(y)];
+        let sent = c!(ty_sendmsg(a, &msg(&mut v), 0));
+        (sent, recv(a, 9, 0), recv(a, 9, 0))
     });
-    p.lock().0.before = Some((
-        "write",
-        Box::new(|p| p.lock().0.before = Some(("write", second))),
-    ));
-    assert_eq!(c!(ty_sendmsg(a, &msg(&mut v), 0)), Ok(4096));
-    assert_eq!(
-        (recv(a, 9, 0), recv(a, 9, 0)),
-        (Err(ECONNRESET), Ok(vec![]))
-    );
+    std::thread::sleep(Wait::from_millis(100));
+    reset(&p, a);
+    let (x, y, z) = t.join().unwrap();
+    assert!((11..500_000).contains(&x.unwrap()));
+    assert_eq!((y, z), (Err(ECONNRESET), Ok(vec![])));
     // One of several steps that moves nothing is told it, and takes it.
     for out in [true, false] {
         let (a, _b) = connection();
