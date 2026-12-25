@@ -23,7 +23,7 @@ needed the operator.
 
 ---
 
-## 2026-12-25 (corona, 20:57Z-21:06Z): MM-4's kernel gates on the Pi, a lock that a red test kept, and a session that ended too early
+## 2026-12-25 (corona, 20:57Z-21:14Z): MM-4's kernel gates on the Pi, a lock that a red test kept, and a session that ended too early
 
 Opus 5.6. The kernel half ran on the Pi (KVM, 4 CPUs). **The session half has not run in a guest.**
 
@@ -40,6 +40,12 @@ Opus 5.6. The kernel half ran on the Pi (KVM, 4 CPUs). **The session half has no
 
 The kernel suite with the moved assertions and the runner's new check: 3079 of 3079 on the Pi. Host: halcyond 633, libhalcyon
 266, libtapestry 48; the scenario's new step green in three orders and red for eight faults against a scripted session.
+
+Then once more, each boot to its end. A lock left held at the end of a test that passes: that test red by `LOCK-HELD(1)`, the other 3078
+green. The kernel without the constant with the same tests (corona/mm4-ceiling, 015902681): 3079 of 3079, and its four faults red in every test
+named for them: the constant put back in 3 tests, no bound in 5, each mapping asked for alone in 5, the system's own memory held to
+the budget in 1. My first plant of the lock was wrong (it kept the space's own lock, and the test waited for itself until the
+boot script's 200 seconds were over).
 
 ---
 
