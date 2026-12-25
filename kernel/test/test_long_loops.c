@@ -1567,25 +1567,30 @@ static void ll_images_go(void *n) { (void)image_cache_reclaim_dev('L', *(const u
 
 // Live images on the stack of the dead, as an unmap leaves them that only the cache still
 // holds: each drop may free a whole one, so an offer comes between two.
-static struct Burrow *g_ll_chain[100];
+static struct Burrow *g_ll_chain[2];                        // the head of each chain
 static void *ll_image_chain(u32 n) {
     void *made = ll_images(n);
+    struct Burrow *head = NULL;
     for (u32 i = 0; made && i < n; i++) {
         struct Spoor *c = spoor_alloc(&g_ll_image_dev);
         if (!c) return NULL;
         c->devno = n; c->qid.path = 0xE7000000u + i; c->qid.type = QTFILE;
-        g_ll_chain[i] = image_lookup_or_create(c, 0, PAGE_SIZE, false, BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
-        if (!g_ll_chain[i]) { spoor_clunk(c); return NULL; }
-        g_ll_chain[i]->deferred_free_next = i ? g_ll_chain[i - 1] : NULL;
+        struct Burrow *b = image_lookup_or_create(c, 0, PAGE_SIZE, false, BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
+        if (!b) { spoor_clunk(c); return NULL; }
+        b->deferred_free_next = head;
+        head = b;
     }
-    return made ? &g_ll_chain[n - 1] : NULL;
+    g_ll_chain[n > 1] = head;
+    return made ? &g_ll_chain[n > 1] : NULL;
 }
-static void ll_chain_goes(void *last) { burrow_free_deferred(*(struct Burrow **)last); }
+static void ll_chain_goes(void *head) { burrow_free_deferred(*(struct Burrow **)head); }
 void test_long_loops_images_let_go_one_by_one(void) {
     image_cache_evict_idle_for_test();
+    const u64 live = burrow_total_created() - burrow_total_destroyed();
     const char *err = ll_judge_end(&(struct ll_end){ ll_image_chain, ll_chain_goes, 1, 100 });
     image_cache_evict_idle_for_test();
     TEST_ASSERT(err == NULL, err);
+    TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "each of them has gone");
 }
 void test_long_loops_images_let_go(void) {
     image_cache_evict_idle_for_test();
