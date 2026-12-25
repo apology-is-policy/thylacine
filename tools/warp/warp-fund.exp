@@ -38,6 +38,7 @@ lc_boot
 lc_login michael correct-horse-battery-staple-v1
 
 if {$lc_cmd_timeout < 120} { set lc_cmd_timeout 120 }
-lc_run_expect_hardfail "warp-prove fund" "WARP-FUND PASS" "WARP-FUND FAIL"
+# The whole line, or the verdict has no reason.
+lc_run_expect_hardfail_re "warp-prove fund" "WARP-FUND PASS" {WARP-FUND FAIL[^\r\n]*[\r\n]}
 
 lc_pass "warp-fund: a GPU buffer is paid for by the client whose voucher its line names"

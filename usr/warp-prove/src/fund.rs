@@ -78,7 +78,11 @@ pub fn prove() -> i64 {
     };
     let word = |id: u64| format!(" fund={id:016x}");
     let make = |tail: &str| build_bo(root, ctx, &line(tail)).0;
-    let ring = |data: &str| write_rc(root, &format!("ctx/{ctx}/ring/new"), data.as_bytes());
+    // A refused write is a count below zero, not an open that failed.
+    let ring = |data: &str| match write_rc(root, &format!("ctx/{ctx}/ring/new"), data.as_bytes()) {
+        Ok(n) if n == data.len() as i64 => Ok(()),
+        Ok(rc) | Err(rc) => Err(rc),
+    };
 
     // Without the word the buffer is the compositor's cost: the control for all that follows.
     let (before, aside) = paid();
