@@ -22,7 +22,7 @@ builds the ledger and lets it watch. Nothing here refuses an allocation.
 
 ## Contract
 
-MM-1a and MM-1b booted; MM-1c written, not booted. `docs/SHARED-MEMORY-ACCOUNTING.md`
+MM-1 and MM-2's steps (a) to (e) booted. `docs/SHARED-MEMORY-ACCOUNTING.md`
 section 14 is the as-built statement; sections 3 and 4 are the design it serves.
 
 - Every buddy block the capacity pool counts, and every DMA block, carries a sponsor on

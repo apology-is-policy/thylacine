@@ -663,8 +663,8 @@ can exceed what its ancestors or the pool have left. That is honest for a figure
 nothing. MM-2 must not admit on it, and critical device DMA stays outside the pool even after
 section 7's routing.
 
-**MM-1c gives sessions and resident services accounts of their own: written, not yet
-booted (votes 58 and 59).** `ACCOUNT_CHILD`, on the self selector or a handle, subdivides
+**MM-1c gives sessions and resident services accounts of their own (votes 58 and 59);
+booted.** `ACCOUNT_CHILD`, on the self selector or a handle, subdivides
 that account and returns a `KOBJ_ACCOUNT` handle. No handle crosses a Proc boundary: the
 kind is its own non-transferable partition, so it has no dup, fork does not copy it and
 spawn's descriptor array refuses it, and an exec closes it whatever its flag says. A
@@ -1088,6 +1088,11 @@ the server's account for every client's surface; step (e) says what bounds that.
 What a line without a voucher gets is tapestryd's own cost, as before. Until that has a bound of its
 own, section 5's rule, that the operating budget is no excuse for unlimited client-selected surfaces,
 holds for the programs that use the library and not against one that writes the lines itself.
+
+This half runs in a guest (2026-12-25, aa8229ab9). `tapestry-storage` reads the account of the program
+that asks: its window is on it while it has one, a voucher that does not pay gets nothing, and a refused
+reservation sends no line. The scenario is red under each of seven planted faults, for the reason written down
+beforehand. `ls-gfx-session` is a whole session whose windows are paid for so, with no voucher refused.
 
 ### The use: a GPU buffer
 

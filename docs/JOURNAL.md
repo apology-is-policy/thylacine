@@ -22,6 +22,35 @@ needed the operator.
 
 
 ---
+## 2026-12-25 (corona, 04:55Z-06:00Z): the programs that pay, in a guest, after two things a kernel run had not told me
+
+Branch corona/accounts-on-b3k, with main fdeba67cf merged. No kernel code changed in this run.
+
+- **The first bake stopped after 27 seconds (S29-474).** Three host checks cut kernel code and give it mocked
+  owners, and MM-2 had taught that code to name a claim and settle it. The mocks had never heard of either. My
+  green kernel run of 02:38Z was on an older image, which starts no `build.sh` and so none of these checks:
+  what I had written down as "the kernel half is green" was the suites and nothing more. accbead9a teaches the mocks the rule and
+  not only the name: a claim is named while the slot still holds the object, and settled once, after its
+  pages are back; a buffer's pin goes only with its own hold. 52 planted faults in the three checks, all refused.
+  One of the new faults did not compile at first, and so had shown nothing; it was seen because its reason is read.
+- **Then the whole boot was red before it began (S29-475).** `tools/test.sh` builds the kernel's rarer configurations,
+  and a header compiled only for the private rings' tests still made a call with two arguments of three.
+  aa8229ab9. That showed a larger gap: the private rings' suite had not run since the accounts came.
+- **Kernel, green**: 3,003 of 3,003 under both interrupt controllers, as shipped and with the private rings. The
+  whole boot passes, and in it a program of user space makes vouchers and has them end, for the first time.
+- **The windows, green, at the first try.** `tapestry-storage`: an SDL program's window is on its own account for as
+  long as it has one; a voucher that does not pay gets nothing; a refused reservation sends nothing. Its second
+  question after a refused map, S29-469's cure, is answered in a guest. Each of seven planted faults turned
+  the scenario red with the sentence predicted for it. `ls-gfx-session`, a whole session on paid windows: 12 checks, and
+  the compositor refused no voucher.
+
+What it cost: an hour of the Mac, of which the two omissions took about 20 minutes. Both would have been
+found without a machine by building what a bake builds.
+
+Open: GPU buffers on real hardware (the Pi); Mesa's archives, which make its programs pay; a limit on what a program
+allocates for itself (step (f), a question for the operator); a bound for a line that names nobody.
+
+---
 ## 2026-12-25 (corona, 01:34Z-02:42Z): audit round 4, and a cure for a refusal that could not have worked
 
 Branch corona/accounts-on-b3k. Opus 5.6, reviewed by Opus 5.6: the same family, so the brief asked it to
