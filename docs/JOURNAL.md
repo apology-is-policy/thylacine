@@ -22,6 +22,24 @@ needed the operator.
 
 
 ---
+## 2026-12-25 (aux): the kernel's half of switching off, and a limit that lets go again
+
+The Mac runner arc, station 6, on main cee73ed28. Opus 5.6. Quit in the Mac app presses the machine's power button. This is what the kernel does behind it; the programs wait for two answers of the operator's.
+
+**What it is.** /ctl/power takes four words. `hangup` ends every login session, `off` and `reboot` ask the firmware. CAP_POWER opens it, a right that can be handed down, because the host owner's cannot and a driver could then never have it (vote M124). And corvus lets a name go again: five wrong recovery phrases closed it until the next restart, which let anyone who could reach corvus lock a person out.
+
+**Wrong turns.**
+- I spared the server of a home by asking whose child it is. The review found two holes in that. login has another child that runs as the user and reads files of the user's choosing, so that one was spared as well. And when a login has died, init is the server's parent, so the server was ended in the same walk as the programs that still had to write through it. It has a mark from its birth now.
+- I had the state asked where a session is armed, and thought that nothing could start behind it. A login that had the passphrase and no child yet started the home's server all the same, after the count had read 0. The taking of a user's identity asks now.
+- "Asking again ends whatever is there still" stood in the design. It did not: a program that hangs in its last close stays there under a second hangup, by a rule of our own that only a kill forces it. The second request is a kill now.
+- The design has `fshalt` started from the host owner's shell. It could never work: that right does not pass to a child. I had written the file's contract and the program's without putting the two beside each other. Which right a person gets is with the operator.
+
+**Reviews.** R over the kernel's part and the limit: 0 P0, 0 P1, 1 P2 (the shell's right, open), 7 P3, all answered. S over the answers: 0 P0, 0 P1, 0 P2, 7 P3. Five are answered here. One is Stratum's: a home's server whose client never came waited for ever and was counted as long, and it gives up after a minute now (its branch `halt`, tested, not landed). One comes with the programs. What S led to has been read by me alone: the wait for the serial line has a clock, also waits for the last byte, and says whether the line took it, and the flush stops at the first wait that ran out. Both by Opus 5.6 with a fresh context, the author's own family.
+
+**Evidence.** The kernel suite passes on a guest under HVF, 2920 of 2920, with `ls-3b` behind it. 48 planted kernel faults, each its own kernel on a short suite: every one is red in the test meant for it, and the copy without a fault is green (12 of 12). corvus's host tests 27 of 27, with ten faults red. On a guest, five wrong phrases closed a name to its right one, and that one opened it 65 seconds after the first of them. The corvus from before, in the same scenario, still refused it then. The source checkers 18/18. The runs stood on 99259bcb0; what main has got since is netd's and its tests', and no kernel file. No full gate, and no image was baked.
+
+**What is not covered.** Nothing writes the file yet but tests: no guest has been switched off by it on this base. A login that dies during a shutdown, a forced last close and a home's server that never ends are made-up processes in a test, not a guest's. PSCI on real firmware is not tried.
+
 ## 2026-12-25 (aux): the only keys to a home, and four answers that said something else
 
 The Mac runner arc, station 6, on main 44056536c. Opus 5.6. What the reviews of the first start had left for later, and what they found beside it. None of it needs an answer of the operator's, and Quit does.
