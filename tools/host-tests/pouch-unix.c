@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -31,16 +32,23 @@ static struct { int ends[2], waiting; long cap; } hy[FDS * 4];
 static struct { char name[80]; int bulk, bytes, calls; } posts[8];
 static int nhy, nposts, watch, unowned, stuck, numbers = FDS;
 static long fail_nonblock, fail_open, fail_file, fail_create, fail_accept, fail_dup, objects;
-/* The next call is a cancellation point; the thread ends at the cancel_at-th; opens that
- * wait for a server and were none, or that no signal ends. */
-int mock_cp; static int cancel_at, unmarked;
+/* The next call is a cancellation point; a cancellation comes at the cancel_at-th, or a
+ * signal whose handler leaves by a jump at the jump_at-th; opens that wait for a server and
+ * were no point, or did not let a signal in. When the kernel then answers EINTR is not
+ * modelled: before the open is asked for, or when the service has answered. */
+int mock_cp, mock_records; static int cancel_at, jump_at, unmarked, pending, state;
+static jmp_buf away;
+int mock_state(int now, int *old) { if (old) *old = state; state = now; return 0; }
+void mock_testcancel(void) { if (pending && state == PTHREAD_CANCEL_ENABLE) pthread_exit(0); }
 struct sigaction __pouch_sigtab[NSIG];
 
 static int live(long fd) { return fd >= 0 && fd < FDS && fds[fd].kind != NONE; }
 static long lowest(void) { for (int i = 3; i < numbers; i++) if (fds[i].kind == NONE) return i; return -EMFILE; }
 static long make(int kind) {
  long i = lowest(); if (i < 0) return i;
- memset(&fds[i], 0, sizeof fds[i]); fds[i].kind = kind; fds[i].rights = RW | 8; fds[i].ino = ++objects; return i;
+ memset(&fds[i], 0, sizeof fds[i]); fds[i].kind = kind; fds[i].rights = RW | 8;
+ fds[i].ino = kind == CLIENT || kind == ACCEPTED ? 0 : ++objects;   /* they all have one */
+ return i;
 }
 static long k_close(long fd) {
  if (!live(fd)) return -EBADF;
@@ -51,8 +59,10 @@ static long k_close(long fd) {
  * socket; and opens a file, or makes a socket, on that number; or it binds or connects it.
  * An object of /srv may have the number that a hypha has on its own device. */
 enum { GONE, A_FILE, ANOTHER, BOUND, JOINED, THIEVES };
-static int steal_at, thief, stolen;
+static int steal_at, thief, stolen, say_at, since;
 static void steal(void) {
+ since++;   /* or it says both flags of the descriptor, before the say_at-th */
+ if (say_at && live(watch) && !--say_at) fds[watch].cloexec = fds[watch].nowait = 1, since = 0;
  if (!steal_at || !live(watch) || --steal_at) return;
  struct fd n = { .rights = RW | 8, .ino = ++objects };
  if (thief == A_FILE) n.kind = PIPE;
@@ -118,7 +128,10 @@ static int hung(long fd) { return fds[fd].kind == END && !hy[fds[fd].hypha].ends
 long mock_syscall(long nr, ...) {
  long a[5]; va_list ap; va_start(ap, nr); for (int i = 0; i < 5; i++) a[i] = va_arg(ap, long); va_end(ap);
  int cp = mock_cp; mock_cp = 0;
- if (cp && cancel_at && !--cancel_at) pthread_exit(0);
+ if (cp && jump_at && !--jump_at) longjmp(away, 1);
+ if (cp && cancel_at && !--cancel_at) pending = 1;
+ if (cp) mock_testcancel();
+ if (cp && pending && state == PTHREAD_CANCEL_MASKED) { state = PTHREAD_CANCEL_DISABLE; return -ECANCELED; }
  if (nr != SYS_thyla_handle_dup_to || a[1] != watch) steal();
  if (watch && !live(watch)) unowned++;
  switch (nr) {
@@ -194,7 +207,8 @@ static void reset(void) {
  memset(fds, 0, sizeof fds); memset(hy, 0, sizeof hy); memset(posts, 0, sizeof posts);
  nhy = nposts = watch = unowned = stuck = 0; numbers = FDS; errno = EDOM; objects = 0;
  fail_nonblock = fail_open = fail_file = fail_create = fail_accept = fail_dup = 0;
- mock_cp = cancel_at = unmarked = steal_at = stolen = 0;
+ mock_cp = mock_records = cancel_at = jump_at = pending = unmarked = steal_at = stolen = say_at = 0;
+ state = PTHREAD_CANCEL_ENABLE;
 }
 static int is(int r, int e) { return r == -1 && errno == e; }
 static int kind(int fd) { struct pouch_pair p; return __pouch_pair_of(fd, &p) < 0 ? -1 : (int)p.kind; }
@@ -226,6 +240,16 @@ static int robbed(int call, int how) {
   if (n < 5) { if (r != -1 && call != LARGE) return 0; }
   /* A number that is free the call's own object may have had, and is taken for. */
   else if (r != -1 || (e != (how == JOINED ? joined : how == BOUND ? bound : EBADF) && !(how == GONE && e == (call == BIND ? bound : joined)))) return 0;
+ }
+}
+/* What another thread says of the descriptor while the call goes on is not lost, but in the
+ * one step between the look and the MOVE. */
+static int told(int call) {
+ for (int n = 1; ; n++) {
+  reset(); binds(sock(0), "svc"); int fd = sock(0), before = open_now();
+  say_at = n; if (step(call, fd) != 0 || open_now() != before) return 0;
+  if (say_at) return n > 7;
+  if (since && !(fds[fd].cloexec && fds[fd].nowait)) return 0;
  }
 }
 struct to { int fd; const char *name; };
@@ -309,13 +333,20 @@ int main(void) {
  CASE("connect-nobody", is(connects(f, "/srv/nobody"), ECONNREFUSED) && kind(f) == POUCH_UNIX_FRESH && open_now() == now);
  fail_open = -EACCES; CASE("connect-may-not", is(connects(f, "svc"), EACCES));
  fail_open = -EMFILE; CASE("connect-no-number", is(connects(f, "svc"), EMFILE));
- fail_open = -EINTR; CASE("connect-interrupted", is(connects(f, "svc"), EINTR) && is(connects(f, "svc/ctl"), EINTR)); fail_open = 0;
- fail_file = -EINTR; CASE("connect-to-a-file-interrupted", is(connects(f, "svc/ctl"), EINTR) && open_now() == now && kind(f) == POUCH_UNIX_FRESH); fail_file = 0;
+ fail_open = -EINTR; CASE("connect-told-eintr", is(connects(f, "svc"), EINTR) && is(connects(f, "svc/ctl"), EINTR)); fail_open = 0;
+ fail_file = -EINTR; CASE("connect-to-a-file-told-eintr", is(connects(f, "svc/ctl"), EINTR) && open_now() == now && kind(f) == POUCH_UNIX_FRESH); fail_file = 0;
  for (int at = 1; at < 4; at++) {
   cancel_at = at; int r = cancelled(f, at == 3 ? "svc" : "svc/ctl"); if (at == 3) r = !r, cancel_at = 0;
-  watch = 0; CASE("connect-cancelled", r && open_now() == now && (at == 3 ? kind(f) == POUCH_UNIX_CONN : kind(f) == POUCH_UNIX_FRESH));
+  watch = pending = 0; CASE("connect-cancelled", r && open_now() == now && state == PTHREAD_CANCEL_ENABLE && (at == 3 ? kind(f) == POUCH_UNIX_CONN : kind(f) == POUCH_UNIX_FRESH));
  }
- CASE("every-open-of-a-service-is-a-point", !unmarked); k_close(f); f = sock(SOCK_CLOEXEC | SOCK_NONBLOCK);
+ CASE("every-open-of-a-service-is-a-point", !unmarked); k_close(f); f = sock(0);
+ state = PTHREAD_CANCEL_DISABLE; cancel_at = 1;
+ CASE("connect-with-cancellation-off", connects(f, "svc/ctl") == 0 && pending && state == PTHREAD_CANCEL_DISABLE && open_now() == now);
+ pending = 0; state = PTHREAD_CANCEL_ENABLE; k_close(f); f = sock(SOCK_CLOEXEC | SOCK_NONBLOCK);
+ jump_at = 2; if (!setjmp(away)) connects(f, "svc/ctl");
+ watch = 0; CASE("connect-left-by-a-jump", !jump_at && !mock_records && kind(f) == POUCH_UNIX_FRESH);
+ for (int i = 0; i < FDS; i++) if (fds[i].kind == ROOT) k_close(i);   /* a jump leaves the root */
+ state = PTHREAD_CANCEL_ENABLE;
  CASE("connect-no-such-file", is(connects(f, "/srv/svc/other"), ECONNREFUSED) && open_now() == now && kind(f) == POUCH_UNIX_FRESH);
  CASE("connect-bad-file", is(connects(f, "svc/a/b"), EINVAL) && is(connects(f, "svc/"), EINVAL) && is(connects(f, "/x"), EINVAL));
  fail_nonblock = -ENOMEM; CASE("connect-flag-fails", is(connects(f, "svc"), ENOMEM) && open_now() == now && kind(f) == POUCH_UNIX_FRESH); fail_nonblock = 0;
@@ -341,6 +372,8 @@ int main(void) {
   static const char *const calls[] = { "bind", "connect", "connect-to-a-file", "large-buffer" }, *const what[] = { "gone", "a-file", "another", "bound", "connected" };
   char m[64]; snprintf(m, sizeof m, "%s-finds-it-%s", calls[call], what[how]); CASE(m, robbed(call, how));
  }
+ CASE("large-buffer-hears-what-is-said", told(LARGE)); CASE("bind-hears-what-is-said", told(BIND));
+ CASE("connect-hears-what-is-said", told(CONNECT)); CASE("connect-to-a-file-hears-what-is-said", told(TO_A_FILE));
  /* What a file's calls say of a socket. */
  reset(); s = sock(0); t = sock(0); binds(t, "file"); int c1 = sock(0); connects(c1, "file");
  int a1 = t_accept(t, 0, 0), end[2]; char b = 0; __pouch_hypha(0, 32 << 10, end);
@@ -366,6 +399,8 @@ int main(void) {
  CASE("a-file-without-the-right", is((int)t_pread(21, &b, 1, 0), EBADF));
  CASE("a-closed-number", is((int)t_lseek(30, 0, SEEK_SET), EBADF) && is((int)t_pread(30, &b, 1, 0), EBADF) && is(t_fsync(30), EBADF) && is(t_fdatasync(30), EBADF));
  CASE("a-negative-offset", is((int)t_pread(s, &b, 1, -1), EINVAL) && is((int)t_pwrite(s, &b, 1, -1), EINVAL) && is(t_fsync(-1), EBADF));
+ /* accept(2)'s wait, on a number that became somebody else's. */
+ CASE("a-wait-on-no-listener-of-the-net", is(t_conv_wait(s, POLLIN), EBADF) && is(t_conv_wait(t, POLLIN), EBADF) && is(t_conv_wait(30, POLLIN), EBADF));
  /* And a socket's. */
  struct msghdr m = { .msg_iov = &v1, .msg_iovlen = 1 }; char by[16]; struct iovec v2 = { by, sizeof by }; struct msghdr m2 = { .msg_iov = &v2, .msg_iovlen = 1 };
  int joined[] = { c1, a1, end[0] };

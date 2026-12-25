@@ -12,10 +12,12 @@ sockets at most, and no dup, fcntl, close-on-exec, select or fstat of one.
   src/internal/_pouch_unix.h, src/network/_pouch_unix.c   NEW
       socket, bind, listen, accept, connect. Each makes its object on a number of its own
       and has the kernel MOVE it onto the socket's (SYS_HANDLE_DUP_TO), so that another
-      thread never meets a number that is nobody's. O_NONBLOCK and FD_CLOEXEC go along.
-      The last thing before the MOVE is to see that the number is the same object still, for
-      the other thread may have closed it. connect(2) is a cancellation point, and a caught
-      signal ends it (EINTR): a 9P service may leave it waiting.
+      thread never meets a number that is nobody's. O_NONBLOCK and FD_CLOEXEC go along, as
+      they are by then. The last thing before the MOVE is to see that the number is the same
+      object still, for the other thread may have closed it. connect(2) is a cancellation
+      point and a caught signal may end it (EINTR), as with any open of a 9P file: a service
+      that never answers fails the first open within 5 s, and holds the second, for a file
+      of its, until it ends.
   src/network/*.c, src/unistd/*.c, src/stdio/*.c, src/misc/ioctl.c, src/stat/fstat.c, src/select/*.c
       No question for a tag. SO_ACCEPTCONN; SOCK_NONBLOCK of socket(2).
   src/unistd/{read,write,lseek,pread,pwrite,fsync,fdatasync}.c
@@ -34,6 +36,7 @@ the number is that file's, and send(2) says ENOTSOCK: write(2) is its call.
 Two seams. close(2) of a listener does not take its name back, as before. And the look at
 the number and the MOVE are two calls: a close(2) and an open(2) of other threads that both
 fall between them are overwritten. That wants a MOVE that compares, which the kernel lacks.
+A handler that leaves connect(2) by siglongjmp leaves the service's root open.
 
 Witnesses: tools/test-pouch-unix.py, tools/test-pouch-pair.py, and pouch-hello-sockets in
 the guest.
@@ -204,8 +207,8 @@ diff -ruN a/src/internal/_pouch_pair.h b/src/internal/_pouch_pair.h
 +	int    bulk;      /* FRESH: see above */
  	size_t largest;   /* message */
  	size_t waiting;   /* what is left of the first message that came */
-+	dev_t  dev;       /* which object it is: no other has these two, and it keeps them */
-+	ino_t  ino;
++	dev_t  dev;       /* FRESH and PAIR: which object it is. No other has these two, */
++	ino_t  ino;       /* and it keeps them; all connections have the same. */
  };
  
 -/* 0 and *p, or -1 with EBADF, or ENOTSOCK for a descriptor that is none. */
@@ -502,6 +505,19 @@ diff -ruN a/src/misc/ioctl.c b/src/misc/ioctl.c
  			if (!arg) { errno = EFAULT; return -1; }
  			*(int *)arg = (int)p.waiting;
  			return 0;
+diff -ruN a/src/network/_pouch_net.c b/src/network/_pouch_net.c
+--- a/src/network/_pouch_net.c
++++ b/src/network/_pouch_net.c
+@@ -208,7 +208,8 @@
+ static int conv_wait(int fd, int events)
+ {
+ 	unsigned now;
+-	ssize_t r = pread(fd, &now, sizeof now, POUCH_ASK_READY | events);
++	ssize_t r = __syscall_ret(__syscall_cp(SYS_pread, fd, &now, sizeof now,
++	                                       POUCH_ASK_READY | events));
+ 	if (r < 0) return -1;
+ 	if (r == sizeof now && now) return (int)now;
+ 	errno = r == sizeof now ? EAGAIN : EIO;
 diff -ruN a/src/network/_pouch_pair.c b/src/network/_pouch_pair.c
 --- a/src/network/_pouch_pair.c
 +++ b/src/network/_pouch_pair.c
@@ -747,7 +763,7 @@ diff -ruN a/src/network/_pouch_socket.c b/src/network/_pouch_socket.c
 diff -ruN a/src/network/_pouch_unix.c b/src/network/_pouch_unix.c
 --- a/src/network/_pouch_unix.c
 +++ b/src/network/_pouch_unix.c
-@@ -0,0 +1,272 @@
+@@ -0,0 +1,260 @@
 +/* pouch -- AF_UNIX by name (_pouch_unix.h).
 + *
 + * Every step makes its object on a number of its own and MOVEs it onto the socket's, in
@@ -794,14 +810,14 @@ diff -ruN a/src/network/_pouch_unix.c b/src/network/_pouch_unix.c
 +	return 0;
 +}
 +
-+/* `from`, whose number goes, becomes `fd` with the flag word `flags` of fd: if that is the
-+ * socket it was, which is asked last. The kernel has no MOVE that compares, so a close(2)
-+ * between these two calls is not seen. */
-+static int become(int from, int fd, const struct pouch_pair *was, long flags,
-+                  int bound, int joined)
++/* `from`, whose number goes, becomes `fd` with fd's flags as they are now: if that is the
++ * socket it was, which is asked last. The kernel has no MOVE that compares, so what another
++ * thread does to fd between these calls is not seen. */
++static int become(int from, int fd, const struct pouch_pair *was, int bound, int joined)
 +{
-+	long r = 0;
-+	if (flags & POUCH_HANDLE_NONBLOCK)
++	long flags = pouch_descriptor_result(__syscall(SYS_thyla_handle_flags_get, fd));
++	long r = flags;
++	if (r >= 0 && flags & POUCH_HANDLE_NONBLOCK)
 +		r = pouch_descriptor_result(__syscall(SYS_thyla_set_nonblock, from, 1));
 +	if (r >= 0 && !is_still(fd, was, bound, joined)) r = -errno;
 +	if (r >= 0)
@@ -812,11 +828,6 @@ diff -ruN a/src/network/_pouch_unix.c b/src/network/_pouch_unix.c
 +		return (int)__syscall_ret(r);
 +	}
 +	return 0;
-+}
-+
-+static long flags_of(int fd)
-+{
-+	return pouch_descriptor_result(__syscall(SYS_thyla_handle_flags_get, fd));
 +}
 +
 +/* An end that is nobody's peer, on the lowest number free. */
@@ -857,9 +868,8 @@ diff -ruN a/src/network/_pouch_unix.c b/src/network/_pouch_unix.c
 +
 +hidden int __pouch_unix_bulk(int fd, const struct pouch_pair *was)
 +{
-+	long flags = flags_of(fd);
-+	long s = flags < 0 ? flags : fresh(1);
-+	return s < 0 ? (int)__syscall_ret(s) : become((int)s, fd, was, flags, EINVAL, EINVAL);
++	long s = fresh(1);
++	return s < 0 ? (int)__syscall_ret(s) : become((int)s, fd, was, EINVAL, EINVAL);
 +}
 +
 +/* The name in *addr and how long it is, NUL not counted; or 0 with EFAULT, EAFNOSUPPORT
@@ -924,15 +934,13 @@ diff -ruN a/src/network/_pouch_unix.c b/src/network/_pouch_unix.c
 +		errno = EINVAL;
 +		return -1;
 +	}
-+	long flags = flags_of(fd);
-+	if (flags < 0) return (int)__syscall_ret(flags);
 +	long srv = __syscall(SYS_open, -1L, "/srv", 4UL, (long)POUCH_SRV_OPATH);
 +	if (srv < 0) return unposted(srv);
 +	long s = __syscall(SYS_walk_create, srv, name, n, (long)POUCH_SRV_OREAD,
 +	                   SRV_BYTE | (p.bulk ? SRV_BULK : 0));
 +	__syscall(SYS_close, srv);
 +	if (s < 0) return unposted(s);
-+	return become((int)s, fd, &p, flags, EINVAL, EINVAL);
++	return become((int)s, fd, &p, EINVAL, EINVAL);
 +}
 +
 +hidden int __pouch_unix_listen(int fd)
@@ -982,13 +990,10 @@ diff -ruN a/src/network/_pouch_unix.c b/src/network/_pouch_unix.c
 +	return -1;
 +}
 +
-+static void hang_up(void *fd)
-+{
-+	__syscall(SYS_close, *(int *)fd);
-+}
-+
-+/* A 9P service that does not answer holds the two opens for as long as it likes. So they
-+ * are where a caught signal and a cancellation end the call. */
++/* The two opens are where a caught signal and a cancellation end the call, as they end any
++ * open of a 9P file: before it is asked for, or by the service's answer. One that never
++ * answers fails the first within the 5 s that the kernel gives a new session, and holds
++ * the second until it ends or the process is killed. */
 +hidden int __pouch_unix_connect(int fd, const struct sockaddr *addr, socklen_t len)
 +{
 +	struct pouch_pair p;
@@ -1003,8 +1008,6 @@ diff -ruN a/src/network/_pouch_unix.c b/src/network/_pouch_unix.c
 +		errno = EINVAL;
 +		return -1;
 +	}
-+	long flags = flags_of(fd);
-+	if (flags < 0) return (int)__syscall_ret(flags);
 +
 +	char path[5 + NAME_ROOM] = "/srv/";
 +	memcpy(path + 5, name, (size_t)first);
@@ -1012,13 +1015,14 @@ diff -ruN a/src/network/_pouch_unix.c b/src/network/_pouch_unix.c
 +	                      (long)(POUCH_OPEN_OINTR | (more ? POUCH_SRV_OREAD : POUCH_SRV_ORDWR)));
 +	if (s < 0) return refused(s);
 +	if (more) {   /* the root of a 9P service, and the file in it */
-+		int root = (int)s;
-+		pthread_cleanup_push(hang_up, &root);
++		int root = (int)s, cs = __pouch_cancel_later();
 +		s = __syscall_cp(SYS_open, root, file, left, (long)(POUCH_OPEN_OINTR | POUCH_SRV_ORDWR));
-+		pthread_cleanup_pop(1);
++		__syscall(SYS_close, root);
++		__pthread_setcancelstate(cs, 0);
++		if (s == -ECANCELED) __pthread_testcancel();
 +		if (s < 0) return refused(s);
 +	}
-+	return become((int)s, fd, &p, flags, EINVAL, EISCONN);
++	return become((int)s, fd, &p, EINVAL, EISCONN);
 +}
 diff -ruN a/src/network/accept.c b/src/network/accept.c
 --- a/src/network/accept.c

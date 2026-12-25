@@ -138,10 +138,14 @@ works).
 **A step makes its object on a number of its own and MOVEs it onto the
 socket's** (`become`, `SYS_HANDLE_DUP_TO` with `MOVE`), in one step of the
 kernel's. A call on another thread meets the socket as it was or as it is,
-never a number that is nobody's. Close-on-exec and "do not wait" go along.
+never a number that is nobody's. Close-on-exec and "do not wait" go along, read
+only when the object is there: what another thread says of the descriptor while
+`connect` waits is kept.
 Right before the MOVE the step looks at the socket once more (`is_still`): the
-device and inode number that `fstat` gives are the object's own for good, and
-an object that is nothing yet stays that. Another object there is another
+device and inode number that `fstat` gives of a fresh socket are its own for
+good, and an object that is nothing yet stays that. (They are a pair's own too,
+but no connection's: all connections have number 0 of one device.) Another
+object there is another
 thread's doing. If it closed the socket, the call is `EBADF` and whatever has
 the number now is not touched; if it bound or connected it first, the call
 answers what it would have on such a socket. Two threads that bind one fresh
@@ -166,11 +170,20 @@ for the larger rings is kept without a table ([[sub-kernel-srvconn]] BULK).
   distinction is behavioural: `ECONNREFUSED` is the transient error a client
   retries on, and a permanent denial told that way makes it spin. What the
   program ran short of (`EMFILE`, `ENOMEM`) is told as it is.
-- `connect` is a cancellation point, and a caught signal ends it (`EINTR`, or
-  the kernel begins the open again with `SA_RESTART`): a service that speaks
-  9P answers the open itself, and may leave it waiting. The service's root,
-  open while its file is asked for, is closed when a cancellation ends the
-  thread there.
+- `connect` is a cancellation point, and a caught signal may end it (`EINTR`, or
+  the kernel begins the open again with `SA_RESTART`), under the rule of every
+  open of a 9P file (ARCHITECTURE.md section 8.8.3): before the open is asked
+  for, or when the service has answered the flush. **A service that never
+  answers is not left by a signal nor by a cancellation.** The first open, of
+  `/srv/NAME`, fails by itself when the kernel's time for a new session is over
+  (`SRVCONN_HANDSHAKE_DEADLINE_NS`, `ECONNREFUSED`). The second, of a file of
+  the service, waits until the service answers or ends, or the process is
+  killed.
+- While the service's file is asked for its root is open, and a cancellation is
+  told by the call instead of ending the thread there (`__pouch_cancel_later`);
+  the root is closed first. There is no `pthread_cleanup` record, which a
+  handler that leaves by `siglongjmp` would leave on a dead stack. What such a
+  jump does leave is the root's number and a masked cancellation.
 - `SO_PEERCRED` at the accepted end carries the connecting Proc's
   **kernel-stamped principal** (`SYS_SRV_PEER`), which that Proc cannot forge.
   A trusted-local server (a per-user stratumd) stamps create-ownership from
@@ -366,7 +379,9 @@ same (CF-3 B).
   kernel one (`POUCH_ASK`), and it looks at the descriptor's rights before the
   offset. So a refusal by rights is answered with what the descriptor is
   (`ENOTCONN`, `ENOTSOCK`), and never by `__pouch_at`, which says `ESPIPE`
-  (0085 before its first boot).
+  (0085 before its first boot). The waits of `accept`, `connect` and
+  `MSG_WAITALL` make the raw call for that reason, and `test-pouch-unix.py`
+  refuses a `pread` in `_pouch_*.c`.
 - **Asking changes errno.** `__pouch_pair_of` and `__pouch_sock_unjoined` are
   asked only after the kernel has refused, and the caller's error must survive.
 - **A fresh socket must never look like an end of file.** Its descriptor's
@@ -384,7 +399,8 @@ same (CF-3 B).
 
 On the host: `tools/test-pouch-unix.py` (AF_UNIX by name over a model of
 `/srv` and of the handle table, with a second thread that takes the socket's
-number at every step of a call but the last), `test-pouch-pair.py` (a model of a hypha),
+number, or says something of it, at every step of a call but the last),
+`test-pouch-pair.py` (a model of a hypha),
 `test-pouch-select.py` (a scripted poll), `test-pouch-net.py` (the internet
 sockets over netd's own server; all its planted faults by
 `tools/test-netd-faults.py pouch` and `dgram`). Each carries planted faults.

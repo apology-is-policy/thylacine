@@ -402,7 +402,7 @@ diff -ruN a/src/network/_pouch_pair_msg.c b/src/network/_pouch_pair_msg.c
 diff -ruN a/src/network/_pouch_stream.c b/src/network/_pouch_stream.c
 --- a/src/network/_pouch_stream.c
 +++ b/src/network/_pouch_stream.c
-@@ -1,118 +1,47 @@
+@@ -1,118 +1,48 @@
  /* pouch -- bytes out and in on a connection, whose socket is its `data` file. See
 - * _pouch_net.h.
 - *
@@ -534,7 +534,8 @@ diff -ruN a/src/network/_pouch_stream.c b/src/network/_pouch_stream.c
 +	int cs = __pouch_cancel_later();
 +	while (got < len) {
 +		for (; at >= iov->iov_len; iov++, cnt--) at -= iov->iov_len;
-+		ssize_t r = at ? pread(fd, (char *)iov->iov_base + at, iov->iov_len - at, ask)
++		ssize_t r = at ? __syscall_ret(__syscall_cp(SYS_pread, fd, (char *)iov->iov_base + at,
++		                                            iov->iov_len - at, ask))
 +		               : __pouch_iov_rw(fd, iov, cnt, ask, POUCH_IOV_AT);
 +		if (r <= 0) break;
 +		got += (size_t)r;
@@ -546,7 +547,7 @@ diff -ruN a/src/network/_pouch_stream.c b/src/network/_pouch_stream.c
  }
  
  /* MSG_WAITALL goes on until the vector is full; together with MSG_PEEK it would see the
-@@ -124,15 +53,9 @@
+@@ -124,15 +54,9 @@
  		errno = EOPNOTSUPP;
  		return -1;
  	}

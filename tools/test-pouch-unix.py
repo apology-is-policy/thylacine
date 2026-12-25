@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Exercise Pouch's AF_UNIX sockets by name against a small model of /srv and of the handle table."""
 if not __debug__:raise SystemExit(__file__+': run without -O or PYTHONOPTIMIZE: its verdicts are asserts')
-import argparse,hashlib,json,platform,subprocess
+import argparse,hashlib,json,platform,re,subprocess
 from pathlib import Path
 U='src/network/_pouch_unix.c';P='src/network/_pouch_pair.c';G='src/network/getsockopt.c';I='src/unistd/_pouch_iov.c'
 MUTANTS={
  'cloexec-forgotten':(U,'POUCH_HANDLE_MOVE | (flags & POUCH_HANDLE_CLOSE_ON_EXEC)','POUCH_HANDLE_MOVE'),
- 'nowait-forgotten':(U,'\tif (flags & POUCH_HANDLE_NONBLOCK)\n','\tif (0)\n'),
+ 'nowait-forgotten':(U,'\tif (r >= 0 && flags & POUCH_HANDLE_NONBLOCK)\n','\tif (0)\n'),
  'become-leaks':(U,'\tif (r < 0) {\n\t\t__syscall(SYS_close, from);\n','\tif (r < 0) {\n'),
- 'a-number-of-nobodys':(U,'\tlong r = 0;\n\tif (flags & POUCH_HANDLE_NONBLOCK)\n','\tlong r = 0;\n\t__syscall(SYS_close, fd);\n\tif (flags & POUCH_HANDLE_NONBLOCK)\n'),
+ 'a-number-of-nobodys':(U,'\tlong r = flags;\n','\tlong r = flags;\n\t__syscall(SYS_close, fd);\n'),
  'nobody-reads-an-end':(U,'#define RIGHT_TRANSFER 8L','#define RIGHT_TRANSFER 11L'),
  'other-end-open':(U,'\t__syscall(SYS_close, p[1]);\n',''),
  'no-second-number-leaks':(U,'\tif (r < 0) {\n\t\t__syscall(SYS_close, p[0]);\n','\tif (r < 0) {\n'),
@@ -18,8 +18,16 @@ MUTANTS={
  'bulk-forgotten':(U,'(p.bulk ? SRV_BULK : 0)','0'),
  'speaks-9p':(U,'SRV_BYTE | (p.bulk','0 | (p.bulk'),
  'srv-leaks':(U,'\t__syscall(SYS_close, srv);\n',''),
- 'root-leaks':(U,'pthread_cleanup_pop(1)','pthread_cleanup_pop(0)'),
- 'root-leaks-on-cancel':(U,'\t\tpthread_cleanup_push(hang_up, &root);\n\t\ts = __syscall_cp(SYS_open, root, file, left, (long)(POUCH_OPEN_OINTR | POUCH_SRV_ORDWR));\n\t\tpthread_cleanup_pop(1);\n','\t\ts = __syscall_cp(SYS_open, root, file, left, (long)(POUCH_OPEN_OINTR | POUCH_SRV_ORDWR));\n\t\thang_up(&root);\n'),
+ 'root-leaks':(U,'\t\t__syscall(SYS_close, root);\n',''),
+ 'root-leaks-on-cancel':(U,'cs = __pouch_cancel_later();','cs = PTHREAD_CANCEL_ENABLE;'),
+ 'cancelled-is-refused':(U,'\t\tif (s == -ECANCELED) __pthread_testcancel();\n',''),
+ 'cancellation-stays-off':(U,'\t\t__pthread_setcancelstate(cs, 0);\n',''),
+ 'a-record-on-the-stack':(U,'\t\ts = __syscall_cp(SYS_open, root, file, left, (long)(POUCH_OPEN_OINTR | POUCH_SRV_ORDWR));\n','\t\tpthread_cleanup_push(0, 0);\n'
+  '\t\ts = __syscall_cp(SYS_open, root, file, left, (long)(POUCH_OPEN_OINTR | POUCH_SRV_ORDWR));\n''\t\tpthread_cleanup_pop(0);\n'),
+ 'flags-of-the-start':(U,'static int still_fresh(','static long early;\nstatic int still_fresh(',
+  '\tif (p->kind == POUCH_UNIX_FRESH) return 0;\n','\tif (p->kind == POUCH_UNIX_FRESH) {\n\t\tearly = __syscall(SYS_thyla_handle_flags_get, fd);\n\t\treturn 0;\n\t}\n',
+  'long flags = pouch_descriptor_result(__syscall(SYS_thyla_handle_flags_get, fd));','long flags = early;'),
+ 'a-wait-says-espipe':('src/network/_pouch_net.c','__syscall_ret(__syscall_cp(SYS_pread, fd, &now, sizeof now,\n\t                                       POUCH_ASK_READY | events))','pread(fd, &now, sizeof now, POUCH_ASK_READY | events)'),
  'connect-is-no-point':(U,'long s = __syscall_cp(SYS_open','long s = __syscall(SYS_open'),
  'a-file-is-no-point':(U,'\t\ts = __syscall_cp(SYS_open','\t\ts = __syscall(SYS_open'),
  'no-signal-ends-it':(U,'(POUCH_OPEN_OINTR | (more','(0 | (more'),
@@ -28,9 +36,9 @@ MUTANTS={
  'moves-unasked':(U,'!is_still(fd, was, bound, joined)','0'),
  'moves-onto-any-of-that-device':(U,' && st.st_ino == was->ino',''),
  'moves-onto-any-of-that-number':(U,'st.st_dev == was->dev && ',''),
- 'asked-too-early':(U,'\tif (flags & POUCH_HANDLE_NONBLOCK)\n\t\tr = pouch_descriptor_result(__syscall(SYS_thyla_set_nonblock, from, 1));\n\tif (r >= 0 && !is_still(fd, was, bound, joined)) r = -errno;\n','\tif (!is_still(fd, was, bound, joined)) r = -errno;\n\tif (r >= 0 && (flags & POUCH_HANDLE_NONBLOCK))\n\t\tr = pouch_descriptor_result(__syscall(SYS_thyla_set_nonblock, from, 1));\n'),
+ 'asked-too-early':(U,'\tif (r >= 0 && flags & POUCH_HANDLE_NONBLOCK)\n\t\tr = pouch_descriptor_result(__syscall(SYS_thyla_set_nonblock, from, 1));\n\tif (r >= 0 && !is_still(fd, was, bound, joined)) r = -errno;\n','\tif (r >= 0 && !is_still(fd, was, bound, joined)) r = -errno;\n\tif (r >= 0 && flags & POUCH_HANDLE_NONBLOCK)\n\t\tr = pouch_descriptor_result(__syscall(SYS_thyla_set_nonblock, from, 1));\n'),
  'another-is-not-told':(U,'\tif (still_fresh(fd, &now, bound, joined) == 0 || errno == ENOTSOCK) errno = EBADF;\n','\tstill_fresh(fd, &now, bound, joined);\n'),
- 'joined-meanwhile-is-einval':(U,'&p, flags, EINVAL, EISCONN)','&p, flags, EINVAL, EINVAL)'),
+ 'joined-meanwhile-is-einval':(U,'become((int)s, fd, &p, EINVAL, EISCONN)','become((int)s, fd, &p, EINVAL, EINVAL)'),
  'no-number-for-srv-is-may-not':(U,'return unposted(srv);','return unposted(-1);'),
  'send-has-no-offset':(I,' && off < POUCH_ASK',''),
  'send-by-the-rights':(I,'(flags & POUCH_IOV_AT) && r == -EBADF','0'),
@@ -99,8 +107,15 @@ io=['read','write','readv','writev','lseek','pread','pwrite','preadv','pwritev',
 #define MSG_NOSIGNAL 0x4000000
 #endif
 #define PTHREAD_CANCEL_MASKED 2
-#define __pthread_setcancelstate(new, old) ((void)(old), 0)
-#define __pthread_testcancel() ((void)0)
+#define __pthread_setcancelstate(new, old) mock_state(new, old)
+#define __pthread_testcancel() mock_testcancel()
+int mock_state(int, int *);
+void mock_testcancel(void);
+extern int mock_records;
+#undef pthread_cleanup_push
+#undef pthread_cleanup_pop
+#define pthread_cleanup_push(f, x) do { void (*rec_f)(void *) = (f); void *rec_x = (x); mock_records++;
+#define pthread_cleanup_pop(run) mock_records--; if (run) rec_f(rec_x); } while (0)
 #ifndef SO_PEERCRED
 #define SO_PEERCRED 0x7001
 #define SO_DOMAIN 0x7002
@@ -146,6 +161,7 @@ ssize_t t_readv(int, const struct iovec *, int);
 ssize_t t_writev(int, const struct iovec *, int);
 ssize_t t_preadv(int, const struct iovec *, int, off_t);
 ssize_t t_pwritev(int, const struct iovec *, int, off_t);
+int t_conv_wait(int, int);
 int t_fsync(int);
 int t_fdatasync(int);
 int t_socket(int, int, int);
@@ -175,8 +191,12 @@ for f in files+['src/internal/_pouch_fd.h','src/internal/_pouch_net.h','src/inte
  # An address of the host's has its length in front of its family.
  if f.endswith('_pouch_net.c'):
   assert s.count('hidden void __pouch_name_none(')==1;s=s.replace('hidden void __pouch_name_none(','void not_used_here(')
+  s+='\nint t_conv_wait(int fd, int events) { return conv_wait(fd, events); }\n'
+ # An offset that asks is the library's, and pread(2) would explain its refusal as the program's.
+ assert not(f.startswith('src/network/_pouch_') and re.search(r'\bp(read|write)v?\(',s)),f
  if mutant and mutant[0]==f:
-  assert s.count(mutant[1])==1,mutant;s=s.replace(mutant[1],mutant[2])
+  for old,new in zip(mutant[1::2],mutant[2::2]):
+   assert s.count(old)==1,(old,new);s=s.replace(old,new)
  dest=o/('under-test-'+Path(f).name if f.endswith('.c') else Path(f).name);dest.write_text(s)
  if f.endswith('.c'):cs.append(str(dest))
 (o/'inputs.json').write_text(json.dumps({str(q):hashlib.sha256(q.read_bytes()).hexdigest() for q in inputs},indent=2)+'\n')

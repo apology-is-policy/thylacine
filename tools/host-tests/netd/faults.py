@@ -394,7 +394,7 @@ POUCH = [
     ('network/_pouch_net.c', 'the ends not asked for', "POUCH_ASK | POUCH_ASK_ENDS", "POUCH_ASK"),
     ('network/_pouch_net.c', 'SO_ERROR asks nothing', "fd, &none, 0, POUCH_ASK)", "fd, &none, 0, 0)"),
     ('network/_pouch_net.c', 'a wait of nothing is an answer', "if (r == sizeof now && now) return (int)now;", "if (r == sizeof now) return (int)now;"),
-    ('network/_pouch_net.c', 'nobody waits', "POUCH_ASK_READY | events);", "POUCH_ASK_READY | POUCH_ASK_NOWAIT | events);"),
+    ('network/_pouch_net.c', 'nobody waits', "POUCH_ASK_READY | events));", "POUCH_ASK_READY | POUCH_ASK_NOWAIT | events));"),
     ('network/_pouch_net.c', 'nothing there yet is broken', "errno = r == sizeof now ? EAGAIN : EIO;", "errno = EIO;"),
     ('network/_pouch_net.c', 'the wait asks for nothing', "POUCH_ASK_READY | events", "POUCH_ASK_READY"),
     ('network/_pouch_net.c', "a socket's flags left out", "return flag(fd, type) >= 0 ? fd : undo(fd);", "return fd;"),
@@ -471,7 +471,7 @@ POUCH = [
     ('network/_pouch_stream.c', 'the end of the stream is waited past', "if (r <= 0) break;", "if (r < 0) break;"),
     ('network/_pouch_stream.c', 'a look goes on', "(flags & (MSG_WAITALL | MSG_PEEK)) != MSG_WAITALL", "!(flags & MSG_WAITALL)"),
     ('network/_pouch_stream.c', 'the rest starts an element late', "at >= iov->iov_len; iov++", "at > iov->iov_len; iov++"),
-    ('network/_pouch_stream.c', 'the rest goes over what came', "(char *)iov->iov_base + at, iov->iov_len - at", "(char *)iov->iov_base, iov->iov_len - at"),
+    ('network/_pouch_stream.c', 'the rest goes over what came', "SYS_pread, fd, (char *)iov->iov_base + at,", "SYS_pread, fd, (char *)iov->iov_base,"),
     ('network/_pouch_stream.c', 'the rest forgets what it moved', "\t\tat += (size_t)r;\n", ""),
 
     ('network/_pouch_dgram.c', 'NOWAIT not asked', "(flags & MSG_DONTWAIT ? POUCH_ASK_NOWAIT : 0) |", "0 |"),
