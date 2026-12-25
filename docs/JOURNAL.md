@@ -35,7 +35,7 @@ faults at P2 and six at P3. Each reference was read again in the code before its
   room is kept where the pixels are paid for, in libtapestry, for every surface of the ring. A second voucher as a probe was
   considered and dropped: it would hold, for a moment, the room that another thread's next page needs.
 - **A size that lost its race ended the wait for the pixels (P2),** and **a pane that came back to its size was waited for
-  for ever (P2, on main too).** One tile was modelled (the reviewer's script, with the cures as switches): with them no dark
+  for ever (P2, since MM-2(c), so on the accounts' branches and not on main, which the review and my first note of it had said).** One tile was modelled (the reviewer's script, with the cures as switches): with them no dark
   end in 707,445 states at six outside changes and three refusals; without each one, a dark end. The third switch is the deep
   case, a resize granted and not mapped with another size behind it, which needs that depth to show.
 - **P3:** waiting terminals are looked for behind the reading of the layout; what is needed is reckoned as the kernel does,
