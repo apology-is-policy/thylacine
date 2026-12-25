@@ -12,7 +12,7 @@ hazards: [haz-shared-stream-desync]
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -69,19 +69,23 @@ struct p9_transport_ops {
   [[sub-kernel-ninep-dev9p-poll]] kthread) pump a client only when it says
   ready and otherwise sleep on the hook. `p9_transport_init` refuses an ops
   table without it; `p9_transport_recv_ready` is the core's forwarder.
-- `send_ready` (vote M65, 2026-12-02; NULL-permitted): whether a send of one
+- `send_ready` (vote M65, 2026-12-02; mandatory since 2026-12-25): whether a send of one
   whole frame of `need` bytes would not back-pressure now -- the frame fits,
   or the next send fails at once (a torn or closed backend). With `pw` it
   files the hook on the backend's room list in the same critical section as
   the sample; every drain of the client->server direction walks that list,
   as does whatever fails the next send at once, and nothing else does (vote
-  M66, 2026-12-03). Called under `c->lock`, like `recv_ready`. A back-pressured sender
-  waits on it beside reply progress ([[sub-kernel-ninep-client]]): a server
+  M66, 2026-12-03). Called under `c->lock`, like `recv_ready`. Every sender asks it before it
+  builds (ARCH 21.13), and one that is told no waits on the hook beside reply progress
+  ([[sub-kernel-ninep-client]]): a server
   may read requests and hold their replies, and the room it frees is
-  announced by no reply. A backend that cannot say leaves it NULL (loopback,
-  mq, the Loom protocol client's unused table): no hook, and its sender waits
-  for a reply as before. `p9_transport_send_ready` forwards it (a CLOSED
-  transport is ready; a NULL op is false with no hook).
+  announced by no reply. Its yes binds: the push comes in the same hold of `c->lock`, and a
+  refusal then ends the session as a stranger's bytes in the stream. So a backend that fails
+  the next send at once says yes, and so does one that takes every frame (the loopback, the
+  Loom protocol client's unused table, a spoor transport whose tx is no pipe). A no with no
+  hook filed (the mq double's) makes the sender read a reply instead of waiting for room.
+  `p9_transport_init` refuses an ops table without it. `p9_transport_send_ready` forwards it
+  (a CLOSED transport is ready).
 - `recv_now` (LOOM.md 8.6, the 2026-10-06 S-3 amendment): read what is
   waiting, never sleeping -- `1..cap`, `0` EOF, `-1` error, or
   `P9_TRANSPORT_EAGAIN` when nothing is. The pump reads with it alone, so no
@@ -112,11 +116,10 @@ struct p9_transport_ops {
   Same lock rule as `hangup`.
 - `deadline` (vote M70, 2026-12-07; NULL-permitted): the instant
   (`timer_now_ns`) at which the backend's blocking recv gives up, 0 for none.
-  While the session is not yet OPEN, the 9P client's back-pressured room wait
+  While the session is not yet OPEN, the 9P client's wait for room
   ends there too ([[sub-kernel-ninep-client]]), so a server that answers
   Tversion before it reads its requests and then goes quiet cannot hold the
-  handshake past its recv's deadline; one that answers the unsent Tattach
-  early kills the session at the demux (R19).
+  handshake past its recv's deadline, nor can one that answers a Tattach not yet sent.
   Called under `c->lock`: it must not sleep or take a lock.
   `p9_transport_deadline` answers 0 for a NULL op and for a CLOSED transport,
   whose next send fails at once. Only srvconn has one; spoor, loopback and mq
@@ -236,9 +239,11 @@ paths find the session dead.
 
 **The mq backend** (test, Loom-6c): a spinlocked linear byte-FIFO staging N
 replies concurrently — the multi-in-flight harness. Knobs the audits lean
-on: `eagain_budget` (reject the next N sends with `P9_TRANSPORT_EAGAIN`,
-synthesizing nothing — models #349 back-pressure where a real full ring
-drops nothing). A send decrements it under the mq lock, so a test sets and
+on: `eagain_budget`, a ring that is full and alive. While it lasts `send_ready` says no,
+files no hook, and counts the refusal (`refusals`); it falls by one with each reply read
+after such a no, so a sender that asks waits for N replies, and with each push refused
+(`P9_TRANSPORT_EAGAIN`, nothing synthesized), so one that does not ask is refused N times (a real full ring
+drops nothing). Both decrement it under the mq lock, so a test sets and
 reads it through `p9_mq_loopback_set_eagain_budget` /
 `p9_mq_loopback_eagain_budget`, which take that lock; only a responder,
 already under it, stores it directly. A plain store from a test thread can
@@ -252,8 +257,9 @@ the **#375 scribble knob** (`scribble_buf`/`len`/`arm`, armed through
 `p9_mq_loopback_scribble_armed`, as a recv decrements it under the same
 lock): on the next recv — which runs inside the client's pump/park window
 where `c->lock` is dropped — overwrite the given buffer with 0x5A,
-deterministically modeling a peer rebuilding the shared `out_buf`; the
-`send_backpressure_spill_survives_outbuf_reuse` regression is built on it.
+deterministically modeling a peer rebuilding the shared `out_buf`;
+`9p_client.room_wait_comes_before_the_build` is built on it: a frame built before the wait
+would go out scribbled.
 A read of either knob on a loopback that is not live dies: every value is
 one a test may arm, so none can stand for "not live". The destroy takes
 the lock too, as a test whose wait for its closer ran out destroys the
@@ -304,7 +310,7 @@ under its spinlock).
 None directly — the transport upholds the *framing* precondition the
 session's I-10/I-11 reasoning rests on (a frame boundary is never split or
 merged), and the EAGAIN-at-zero-bytes contract is the premise that makes
-the session's `abort_unsent` (#52) I-10-safe. Both are prose + test
+the session's `retract_unsent` (#52) I-10-safe. Both are prose + test
 validated; the spec models neither (below the abstraction —
 [[spec-9p-client]]).
 

@@ -7,7 +7,7 @@ guards: [sub-kernel-ninep-client, sub-kernel-ninep-session]
 validated-by: [spec-9p-client]
 strength: spec
 created: 2026-07-31
-updated: 2026-07-31
+updated: 2026-12-25
 ---
 ## Statement
 
@@ -18,7 +18,9 @@ dying owner — its `Rflush` arrives (#845: the abandoned tag stays reserved
 `awaiting_flush`, so a late original reply can never be mis-attributed to a
 reused tag); or — for an op whose frame never reached the wire — immediately
 (#52: the transport's all-or-nothing contract means zero bytes were pushed,
-so the server never saw the tag and `p9_session_abort_unsent` reclaims it);
+so the server never saw the tag and `p9_session_retract_unsent` reclaims it in
+the lock hold that built the frame; a sync op is built only when it can be sent,
+ARCH 21.13);
 or — for an op whose owner is gone with no flush in flight — its late
 original reply, drained ownerlessly (the `abandoned` bit, #53).
 
@@ -28,8 +30,10 @@ original reply, drained ownerlessly (the `abandoned` bit, #53).
 `clear_outstanding` · the `awaiting_flush` reservation + the `Rflush`-only
 free (`p9_session_send_flush` / the ownerless demux TFLUSH arm) · the
 `abandoned` bit (`p9_session_mark_abandoned`, `p9_session_flush_rollback`) ·
-`p9_session_abort_unsent` gated on the never-sent classification
-(`CLIENT_SEND_NEVER` in `client_send_flow`).
+`p9_session_retract_unsent`, for a push refused with zero bytes in the hold that
+built the frame (`p9_client_submit_async`) · build and push in one hold of `c->lock`
+(`client_push_locked`), so a tag in the table is a request on the wire, but for the private
+engine's, whose entries the demux knows by `sent`.
 
 ## Validation
 

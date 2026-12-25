@@ -12,7 +12,7 @@ hazards: [haz-shared-stream-desync]
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## The kernel's hand-overs (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
@@ -112,7 +112,9 @@ session on a reply to an active tag that is not yet sent
 ## The slot room (FT-2, 2026-11-30; ARCH 21.12)
 
 Each reservation (`slot_reserve`, FID-LIFECYCLE section 9) starts unsent: `slot_unsent`
-on its outstanding entry, counted in the session's `n_unsent_slots`.
+on its outstanding entry, counted in the session's `n_unsent_slots`. A blocking sender marks
+it in the hold that built it (ARCH 21.13), so only the private engine's frames are seen
+unsent.
 `p9_session_mark_sent(s, tag)` clears the mark once the whole frame is on the wire, and
 returns true only when it changed. `slot_release` clears it too, and the
 reset paths zero the counter. `p9_session_slot_room(s, exempt)` answers a walk that names
@@ -123,7 +125,8 @@ a new fid (the growth and class rules are above):
 - `P9_SLOT_OWED` -- at the limit, a reservation it may wait for is held and some
   reservation is on the wire (`n_reserved_slots > n_unsent_slots`), so a reply will free
   or bind a slot.
-- `P9_SLOT_STAGED` -- at the limit, every reservation is still off the wire.
+- `P9_SLOT_STAGED` -- at the limit, no reply is owed: a fid queued to the closer is what could
+  free a slot, or a private engine's frame that is not yet whole on the wire.
 - `P9_SLOT_FULL` -- nothing it may wait for is reserved, or the session is foreign or
   destroyed.
 
@@ -174,8 +177,7 @@ retirement rules are mechanically enforced.
   result, but the tag is not freed (`-1` on a tag with no flush); it clears
   `owner_waits`, because the op has now acted.
 - Repair surface (#845/#52/#53): `p9_session_send_flush(oldtag)`,
-  `p9_session_abort_unsent(tag)`, `p9_session_retract_unsent(tag)`,
-  `p9_session_flush_rollback(oldtag)`, `p9_session_flush_retract(oldtag)`,
+  `p9_session_retract_unsent(tag)`, `p9_session_flush_rollback(oldtag)`,
   `p9_session_flush_owner_waits(oldtag, waits)`,
   `p9_session_mark_abandoned(tag)`.
 - Queries: `is_open`, `fid_bound`, `inflight`, `has_free_tag` (an op would
@@ -276,8 +278,7 @@ the fid its build unbound until its reply or a take-back. A new reservation
 needs a FREE slot below the walker's limit (`slot_room`); a walk's bind or a
 take-back only turns a reserved slot into a bound one (`slot_bind`, by number). So bound plus
 reserved never exceeds the table, and neither a walk's Rwalk nor a take-back
-can find it full, even when the caller dropped `c->lock` to park after the
-build. This retired the walk's old dispatch-time capacity race (a peer
+can find it full. This retired the walk's old dispatch-time capacity race (a peer
 bound the last slot while the walk waited, and the walk failed with EIO
 although the server had bound its fid). `clear_outstanding` releases a slot
 still held. The dispatch-side bind failure that remains is only a duplicate
@@ -344,18 +345,15 @@ pre-existing since #845; flush(5) made flushes routine).
    type check, per-kind parse, mutation and result -- runs in full, and the
    tag stays reserved all the same. The walk arms' `slot_bind` releases the
    slot, so a duplicate still binds nothing.
-3. It was never sent (#52): `abort_unsent` clears it immediately — sound
+3. It was never sent (#52): `retract_unsent` clears it immediately — sound
    only because the transport send contract is all-or-nothing (zero bytes
    pushed ⇒ the server never saw the tag ⇒ no late reply can exist).
    Fail-soft guards: inactive / `awaiting_flush` / `abandoned` tags are left
-   alone.
-   `retract_unsent` (NP-4b, the async submit's full-ring path) also re-binds
-   the fid a never-sent Tclunk unbound at build, into the slot the Tclunk
+   alone. It is for an async submit that met a full ring, in the lock hold that built the
+   frame: a sync op builds only when there is a tag and room (ARCH 21.13). It also re-binds
+   the fid a Tclunk unbound at build, into the slot the Tclunk
    kept: the server still holds it, and 9p_client.tla has no step for a send
-   that never happened. Since 2026-09-29 every never-sent Tclunk on a live
-   session is taken back this way (the client then returns `-P9_E_AGAIN` and
-   the fid goes to the closer, [[sub-kernel-ninep-attach]]); `abort_unsent`
-   keeps a dead session's, whose fids died with it.
+   that never happened.
 4. Its owner is gone with NO flush in flight (#53): `flush_rollback` (the
    flush frame itself hit EAGAIN — undo: free the never-sent flush tag,
    clear `awaiting_flush`, set `abandoned`) or `mark_abandoned` (the flush
@@ -364,11 +362,8 @@ pre-existing since #845; flush(5) made flushes routine).
    bit exists because a rolled-back victim without it counts LIVE in
    `any_outstanding_on_fid` and refuses the #294 cancel-then-close Tclunk —
    re-opening the netd slot leak on exactly the congestion path #53 targets
-   (the #53-audit F1). Its owner STILL WAITS and the flush never left
-   (2026-09-30): `flush_retract` frees the flush's tag and clears
-   `awaiting_flush` WITHOUT setting `abandoned`, so the victim is an ordinary
-   live op again, guards its fid, and is freed by its reply (case 1). Both
-   undo through `flush_unstage`.
+   (the #53-audit F1). An owner that STILL WAITS builds its Tflush only when it can be sent, so
+   nothing of its is undone.
 
 **Rflush residual** (documented in the dispatch arm): a NON-conformant
 server's duplicate Rflush after the flush tag was freed+reused is
@@ -481,7 +476,7 @@ chunk and an 8 KiB directory once -- and frees at destroy.
 - **The retirement matrix**: any new path that clears an `awaiting_flush`
   tag outside the Rflush arm is an I-10 break (`dispatch_flushed_rmsg` applies
   a reply and must never free its tag); any path that widens
-  `abort_unsent` beyond the zero-bytes-pushed set mis-reclaims a live tag
+  `retract_unsent` beyond the zero-bytes-pushed set mis-reclaims a live tag
   (a misclassified partial push breaks the stream AND I-10).
 - **`any_outstanding_on_fid` caller-list currency** (seven today) and its
   exclusions (an `abandoned` op, a flushed op whose owner is gone, a Tflush
@@ -550,7 +545,7 @@ conflicts, state gates), dispatch rejection (wrong tag / wrong type /
 inactive), and the flush machinery regressions
 (`9p_session.flush_reclaims_both`,
 `9p_session.late_reply_does_not_free_awaiting_flush`,
-`9p_session.abort_unsent_reclaims_tag`,
+`9p_session.retract_unsent_reclaims_tag`,
 `9p_session.flush_rollback_restores_victim` — the last two revert-probed at
 their landing). The reservation and flush(5) (2026-09-29, each seen RED by a
 sabotage): `9p_session.walk_fid_full_no_latch` (leg (b): a peer's walk cannot
@@ -559,9 +554,8 @@ take a walk's reserved slot, and the Rwalk binds into it),
 `9p_session.flushed_walk_late_reply_binds`. The living owner's flush(5)
 (2026-09-30): `9p_session.flushed_reply_honoured_for_waiting_owner` (the whole
 reply is applied, the tag stays reserved, a duplicate binds nothing, a
-wrong-type reply is refused, an Rlerror is honoured) and
-`9p_session.flush_retract_restores_live_op` (the retracted op still guards
-its fid, and its reply frees it), `9p_session.flush_owner_waits_keeps_fid_live`
+wrong-type reply is refused, an Rlerror is honoured),
+`9p_session.flush_owner_waits_keeps_fid_live`
 (a waiting owner's op guards its fid until it has acted; a dead owner's does
 not) and `9p_session.flush_names_no_fid` (a Tflush in flight does not hold the
 root fid; a live op on it does).

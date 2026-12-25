@@ -2055,7 +2055,7 @@ memory.
 
 | Spec action | Implementation site |
 |---|---|
-| `Take(s)` | a sync op's `alloc_tag(s, false)` in `p9_session_send_*`, behind `client_await_tag_locked` -> `client_drain_until_free_tag` (TP-2) |
+| `Take(s)` | a sync op's `alloc_tag(s, false)` in `p9_session_send_*`, behind `client_await_frame_locked` (TP-2; ARCH 21.13) |
 | `ReplySync(s)` | `demux_frame_locked` dispatching a sync reply into the op's result (TP-1) |
 | `Die(s)` / `Rflush(s)` | `client_run`'s `CLIENT_WAIT_DIED` abandon (`p9_session_send_flush`) / the ownerless Rflush arm of `demux_frame_locked` |
 | `Submit(a)` / `ReplyAsync(a)` | `p9_client_submit_async` (refused `-P9_E_AGAIN` past `P9_ASYNC_MAX`, TP-3) / the async arm of `demux_frame_locked` |
@@ -2166,6 +2166,7 @@ their identity, `tag_pool.tla` the shares and the memory), fid slots are
 
 Bounds: three threads (two of them send large frames), one async request, two sends
 each, a ring of 4 units, 3 tags. With one send each every verdict is the same.
+Checker: `specs/check-send-room.sh`.
 
 | Cfg | Verdict | States |
 |---|---|---|

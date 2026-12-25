@@ -5035,7 +5035,8 @@ void test_9p_client_loom_multi_inflight_read_e2e(void) {
 // and p9_session_send_clunk returned BEFORE fid_unbind, so closes 65..N left
 // their fids bound forever (-> fid-table exhaustion -> a shared-mount DoS).
 // The mq transport stages every unread Rclunk (a single-slot loopback cannot),
-// so the pool genuinely fills; the fix's client_drain_until_free_tag pumps one
+// so the pool genuinely fills; the wait before the build
+// (client_await_frame_locked) pumps one
 // ownerless reply to free a tag before each over-full send. NON-VACUOUS: with
 // the drain reverted, n_bound_fids stays at 1 + (N - 64) instead of 1.
 void test_9p_client_async_clunk_burst_no_fid_leak(void) {

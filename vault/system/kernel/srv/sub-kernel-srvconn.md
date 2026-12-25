@@ -12,7 +12,7 @@ hazards: [haz-single-waiter-rendez, haz-death-path-wake]
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-21
+updated: 2026-12-25
 ---
 ## Admission (October 1, D7)
 
@@ -390,8 +390,9 @@ must never return 0 on a live connection):
 - The kernel 9P client's c2s send — NOT here: `srvconn_client_send_frame`
   is deliberately non-blocking ALL-OR-NOTHING (a partial frame on the
   shared stream would desync it — [[haz-shared-stream-desync]]); its 0
-  return maps to `P9_TRANSPORT_EAGAIN` and the #349 `client_send_flow`
-  park/self-pump machinery lives in [[sub-kernel-ninep-client]]. The
+  return maps to `P9_TRANSPORT_EAGAIN`. The client asks for room before it builds a frame
+  (`srvconn_client_send_ready`, ARCH 21.13), so only its async submit and a dying
+  thread's Tflush meet that 0; the wait lives in [[sub-kernel-ninep-client]]. The
   free-space check reads `ch->cap` (the CF-3 B wedge: a stale
   compile-time `SRVCONN_RING_CAP` bound made the first bulk frame "never
   fit" — an eternal-EAGAIN boot wedge; [[fnd-cf3b-self-freeb]]).

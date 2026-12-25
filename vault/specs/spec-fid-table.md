@@ -14,18 +14,20 @@ cfgs:
   - "fid_table_buggy_enomem_while_owed.cfg -- buggy, safety: Truthful violated (ENOMEM for want of a chunk while a reply is owed)"
   - "fid_table_buggy_no_reclaim.cfg -- buggy, safety: Truthful violated (ENFILE while the kernel parks or queues a fid it will give back)"
   - "fid_table_buggy_no_reserve.cfg -- buggy, safety: ReserveHolds violated (a walk from a Proc that is not exempt takes the reserve)"
-gate: "Re-run specs/check-fid-table.sh for any change to fid-slot admission (P9_SESSION_MAX_FIDS, slot_available, what reserves a slot, when a reservation counts as on the wire), to who reads replies (the elected reader, the slot wait, the stop park in client_send_flow), or to what a full table answers; and for the table's growth, the reclaim of the kernel's fids, the closer's queue, the reserve boundary and the class each reservation records (ARCH 21.12 parts 3 to 7)."
+gate: "Re-run specs/check-fid-table.sh for any change to fid-slot admission (P9_SESSION_MAX_FIDS, slot_available, what reserves a slot, when a reservation counts as on the wire), to who reads replies (the elected reader, the slot wait, the stop park of a waiter), or to what a full table answers; and for the table's growth, the reclaim of the kernel's fids, the closer's queue, the reserve boundary and the class each reservation records (ARCH 21.12 parts 3 to 7)."
 created: 2026-11-25
-updated: 2026-12-15
+updated: 2026-12-25
 ---
 ## Abstraction
 
 One session with `Cap` fid slots, counted rather than named. A slot is bound,
 or reserved by a request that may leave a fid bound when it ends: a walk
 naming a new fid, and a Tclunk until its Rclunk is read. The build reserves
-before the push, so a reservation is staged (its sender stopped or
+before the push, so in the model a reservation is staged (its sender stopped or
 back-pressured between the two; owed no reply; taken back with no frame if the
-sender is killed) or on the wire. Three sync issuers walk, hold the fid as long
+sender is killed) or on the wire. Since ARCH 21.13 the code has no step between the two but in
+a private session's engine: the model allows what the code no longer does, and is kept so,
+as its closer's queue and the engine still need the staged state. Three sync issuers walk, hold the fid as long
 as they like (no fairness on closing: a process may hold its files forever),
 may use it with a sync op, and close it with a Tclunk they do not wait for. A
 closer killed between build and push hands its fid to the closer kthread,
@@ -80,8 +82,8 @@ Eleven throwaway reachability probes show no claim passes vacuously.
 | Spec action | Impl |
 |---|---|
 | `Take(s)` | `p9_session_send_walk` / `p9_session_send_walkgetattr` taking the lowest FREE slot below the walker's limit (`walk_slot`) as the fid's number and reserving it (`slot_reserve`, `slot_unsent`, `slot_exempt`), behind the slot wait in `p9_client_walk` / `p9_client_walkgetattr`; a Loom walk's build in `loom_private_wire_build` |
-| `WPush(s)` / `CPush(s)` | the whole-frame push in `client_send_flow` (before a pending stop parks the sender) or `p9_client_submit_async`, then `client_frame_pushed_locked` -> `p9_session_mark_sent` (which turns the slot owed) + a progress signal |
-| `WTakeBack(s)` / `CTakeBack(s)` / `KClose(s)` | `CLIENT_SEND_NEVER` -> `client_take_back_unsent_locked` (`abort_unsent` / `retract_unsent`) + a progress signal; the closer kthread's Tclunk for the handed fid |
+| `WPush(s)` / `CPush(s)` | the whole-frame push in `client_push_locked` or `p9_client_submit_async`, in the hold that built the frame, then `client_frame_pushed_locked` -> `p9_session_mark_sent` (which turns the slot owed) + a progress signal |
+| `WTakeBack(s)` / `CTakeBack(s)` / `KClose(s)` | a dying caller: `client_await_frame_locked` / `client_await_slot_locked` refuse it before the build, so nothing is staged and a close's fid goes to the closer still bound; an async submit's `retract_unsent` + a progress signal; the closer kthread's Tclunk for the handed fid |
 | `Refuse(s)` | `client_await_slot_locked`'s `P9_SLOT_FULL` -> `-P9_E_NFILE`: `slot_room` at the walker's limit with nothing it may wait for -- at the cap no reservation, at the reserve boundary (`P9_FID_RESERVE`, a Proc not `proc_resource_exempt`) no reservation of such a Proc (`n_reserved_nonexempt`); `BUGGY_WAIT_ON_TCB` is the cap's count used at the boundary; `BUGGY_REFUSE_AT_ONCE` is the pre-FT-2 `if (!slot_available(s)) return -1;` mapped to `-P9_E_IO`. The parked and queued terms land with part 7's code |
 | `Grow(s)` / `NoMem(s)` | `p9_session_fid_room`: `P9_SLOT_GROW` -> `fid_grow` (a chunk of `P9_FID_CHUNK` under `c->lock`, kept until destroy); a chunk not had is `slot_wait` over every reservation (`P9_SLOT_OWED` / `P9_SLOT_STAGED`) and `P9_SLOT_NOMEM` -> `-P9_E_NOMEM` with none; `fid_alloc_limit` caps it (`p9_session_reserve_fids` for a private session; tests). The parked and queued terms land with part 7's code |
 | `Park(s)` / `Reclaim(s)` / `KReadN` / `KReadX` | PENDING, FT-3a's code (part 7): the dir-fid and image-cache hand-overs; the pass that drops this session's parked dir fids, then its idle image entries; their ownerless Rclunks; the session's pass count each waiter samples |

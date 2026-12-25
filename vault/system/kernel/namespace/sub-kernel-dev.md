@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md section 9.2"]
 created: 2026-08-03
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## The handover slot (FT-3a3, 2026-12-15)
 
@@ -27,10 +27,9 @@ sleeps.
 
 Five slots serve [[sub-kernel-filelock]] (ARCH 9.6.11):
 - `lock(c, type, start, len, test)` acts as the open file `c` and never
-  waits on a conflict: a conflict is `-T_E_AGAIN`. An unlock that could not be
-  sent for want of memory is sent again, after a wait only a death ends, until
-  the server answers it or drops the owner's locks anyway (2026-11-06). In an
-  exit's close it is sent once, and what it owes goes to a closer while something
+  waits on a conflict: a conflict is `-T_E_AGAIN`. A request waits until its server's ring
+  has room for it and is then sent once. An exit's close waits so too, until a kill forces it;
+  what it owes then goes to a closer while something
   else holds the open, a reference or the image cache's keep, and otherwise with
   the fid's clunk (2026-11-09; `spoor_others_hold`, 2026-12-21).
 - `lock_owner(c, &err)` mints an unpublished Spoor naming the same file

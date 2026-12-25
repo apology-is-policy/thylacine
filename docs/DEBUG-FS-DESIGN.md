@@ -1549,11 +1549,12 @@ mechanisms:
    the flags in `reader_recv_frame` gives the block-through to every caller, and
    each handles its stop-return without killing the shared session or spinning:
    the `client_pump_or_park_locked` self-pump skips `client_mark_dead_locked` on a
-   `client_stop_pending` unwind; `client_send_flow` (spilling `out_buf` FIRST, the
-   #375 discipline, since `client_debug_stop_park` drops `c->lock`) +
-   `client_drain_until_free_tag` PARK a stopped sender at their loop top — WITHOUT
-   this a stop-unwound self-pump drains nothing, so `c2s` never frees, every send
-   EAGAINs, the Proc never fully-stops, and the debugger's stop HANGS. The
+   `client_stop_pending` unwind; the wait for a tag and for room
+   (`client_await_frame_locked`, ARCH 21.13; until 2026-12-25 `client_send_flow` and
+   `client_drain_until_free_tag`) PARKS a stopped sender at its loop top, before
+   anything is built — WITHOUT
+   this a stop-unwound self-pump drains nothing, so `c2s` never frees, the wait
+   spins, the Proc never fully-stops, and the debugger's stop HANGS. The
    fourth site is the waiters' pump, `p9_client_reader_pump_ready` (LOOM.md 8.6,
    as built 2026-10-06; it replaced `pump_once` and the kproc-only
    `pump_once_deadline`), which serves EL0 and kproc callers alike. It reads
