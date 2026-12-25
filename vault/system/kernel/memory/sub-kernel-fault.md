@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md", "docs/EXEC-LOAD-DESIGN.md"]
 created: 2026-08-03
-updated: 2026-12-22
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -177,6 +177,12 @@ The pin is what makes step 3 safe against both use-after-free and address
 reuse: the Burrow cannot be freed *or* have its allocator slot recycled under
 us. It is dropped exactly once, outside `as->lock`, because the last reference
 may sleep.
+
+That drop can also be long. An unmap leaves the pages of an image resident, so a sibling
+that unmaps the last piece of a private one during the read leaves the fault to free all of
+them, and a fault from EL0 runs with interrupts masked. So the drop runs as a syscall body
+does (`sched_body_begin`, [[sub-kernel-sched]]): interrupts served, and the free offers the
+CPU as it goes. Regression: `long_loops.drop_by_a_fault` (audit round 31, F1).
 
 **Nothing past the EXITING commit sleeps (thread-model C3).** The FILE miss is
 the one fault arm that sleeps (the backing read, and the pin's last unref), so

@@ -26,6 +26,7 @@
 #include <thylacine/proc.h>
 #include <thylacine/notes.h>      // thread_die_pending: a page-in failed by a death
 #include <thylacine/smp.h>
+#include <thylacine/sched.h>
 #include <thylacine/spinlock.h>
 #include <thylacine/spoor.h>         // REVENANT R-2: struct Spoor for the pinned backing Chan
 #include <thylacine/thread.h>
@@ -1483,7 +1484,11 @@ static enum fault_result file_demand_page_slow(struct Proc *p,
         r = FAULT_USER_BUS;
     else
         r = file_demand_page_cluster(p, fi, freq);
+    // The last drop, if a sibling unmapped the image during the read: it frees every page
+    // of it, and a fault from EL0 runs with interrupts masked.
+    const struct sched_body drop = sched_body_begin();
     burrow_unref(freq->burrow);
+    sched_body_end(drop);
     return r;
 }
 

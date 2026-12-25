@@ -319,7 +319,7 @@ The close is as long as what the Proc holds, and a thread that dies on its way b
 EL0 comes to it with interrupts masked. Since 2026-12-25 it runs as a syscall body does
 (ARCH 8.12): interrupts served, `in_syscall` set so that no switch comes but the frees' own
 offers ([[sub-kernel-sched]], `sched_loop_offer`), and both put back at its end
-(`exit_step_begin`, `exit_step_end`; `long_loops.exit_close`; audit round 28, F4).
+(`sched_body_begin`, `sched_body_end`; `long_loops.exit_close`; audit round 28, F4).
 
 A second kill ends that hold (ARCH 7.9.1 part B, `dec-2026-10-07-exit-close`).
 `proc_group_kill` -- the `kill` note's cascade (syscall.c), the `/proc` ctl
@@ -374,7 +374,7 @@ login's synchronous `proxy.wait()` at logout then deadlocked on an orphan the
 kernel could not reap in time (joey blocked in `wait(login)`; login blocked in
 `proxy.wait`). `proc_release_territory_at_exit` releases it in the SAME
 last-live-thread window as the handle close, and like it with interrupts served
-(`exit_step_begin`; a namespace holds up to 1,024 mounts, and their release offers the CPU;
+(`sched_body_begin`; a namespace holds up to 1,024 mounts, and their release offers the CPU;
 audit round 29, F5), with one added subtlety: devproc's
 ns read (which takes a weak ref on the Territory there) and `format_cwd` read
 `p->territory` under [[lock-proc-table]] (the #66c envelope), so the free cannot

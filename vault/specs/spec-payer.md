@@ -8,7 +8,7 @@ cfgs:
   - "payer.cfg -- clean, three spaces x two slots: RecordIsResidency + ChargeExact + NoFreedLeaf + PayerIsLive + DeadUntouched + LapseOnlyAtDeath; 15827 distinct states and 90131 generated, by an explorer written apart from the module (TLC has not run on this form yet; 15603 and 89443 while the adoption took the leaves out, pinned at the first TLC run, 2026-11-14)"
   - "payer_buggy_handover_no_owed.cfg -- the faulter that takes over a lapsed record pays only the page it mints, not the residency its dead predecessor paid: ChargeExact"
   - "payer_buggy_no_adopt.cfg -- the new payer keeps its leaves charged, though its mint now pays every page (each such page paid twice): ChargeExact"
-  - "payer_buggy_fork_copies_payer.cfg -- the child's mapping inherits the parent's payer flag, so its leaves are free and nobody pays them: ChargeExact"
+  - "payer_buggy_fork_copies_payer.cfg -- the child's stake pays because the parent's does, so its leaves are free and nobody pays them: ChargeExact"
   - "payer_buggy_loser_keeps_charge.cfg -- the faulter that loses the install keeps its mint: RecordIsResidency, with ChargeExact listed ahead and HOLDING (the payer pays the record exactly; the record is what is wrong)"
   - "payer_buggy_unmap_releases.cfg -- an unmap releases the slot as a private lazy detach does, every book kept exact: NoFreedLeaf, with RecordIsResidency and ChargeExact listed ahead and HOLDING (no counter can see a freed page a peer still maps)"
   - "payer_buggy_no_lapse.cfg -- death leaves the record naming the dead space: PayerIsLive"

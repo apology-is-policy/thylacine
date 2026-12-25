@@ -4994,22 +4994,6 @@ static void proc_become_zombie_locked(struct Proc *p, int status, int sig,
     proc_exit_notify_parent_locked(p);
 }
 
-// The steps of an exit that are as long as what the Proc holds: its handles, its mounts. A
-// thread that dies on its way back to EL0 comes to them with interrupts masked. They run
-// like a syscall body (ARCH 8.12): interrupts served, no switch but their own
-// (sched_loop_offer), and all as it was afterwards.
-struct exit_step { bool masked; u8 marker; };
-static struct exit_step exit_step_begin(struct Thread *t) {
-    const struct exit_step was = { irqs_masked(), t->in_syscall };
-    t->in_syscall = 1u;
-    irq_unmask_local();
-    return was;
-}
-static void exit_step_end(struct Thread *t, struct exit_step was) {
-    if (was.masked) irq_mask_local();
-    t->in_syscall = was.marker;
-}
-
 // #926 (U-6f command-substitution prerequisite): close + free a SINGLE-thread
 // Proc's handle table at process exit, NOT deferred to reap. A process's
 // inherited file descriptors -- pipe write ends, sockets, /srv connections --
@@ -5084,7 +5068,9 @@ static void proc_close_handles_at_exit(struct Proc *p) {
         struct Thread *closer = current_thread();
         __atomic_or_fetch(&p->proc_flags, PROC_FLAG_EXIT_CLOSING, __ATOMIC_RELEASE);
         closer->exit_close_active = true;
-        const struct exit_step step = exit_step_begin(closer);
+        // As long as what the Proc holds, and a thread that dies on its way back to EL0
+        // comes here with interrupts masked. Its mounts below, too.
+        const struct sched_body step = sched_body_begin();
         // RW-7 R3-F1: stop this Proc's virtio devices before its fds (and the
         // KObj_DMA pages they hold) close -- the at-exit leg of the
         // device-death quiesce. proc_free covers the orphan/rollback paths.
@@ -5097,7 +5083,7 @@ static void proc_close_handles_at_exit(struct Proc *p) {
         // it -- the reason the handle table itself closes here. Inside exit_close_active for the same
         // close-time Tclunk. NULL-safe (a native Proc has no table).
         viv_socktab_reset(__atomic_load_n(&p->socktab, __ATOMIC_ACQUIRE));
-        exit_step_end(closer, step);
+        sched_body_end(step);
         closer->exit_close_active = false;
     }
 }
@@ -5188,10 +5174,9 @@ static void proc_release_territory_at_exit(struct Proc *p, irq_state_t *s) {
     if (!dead) return;
     p->territory = NULL;                                  // detach UNDER the lock
     proc_table_lock_release(*s);
-    struct Thread *t = current_thread();
-    const struct exit_step step = exit_step_begin(t);
+    const struct sched_body step = sched_body_begin();
     territory_unref(dead);                                // sleep-legal, lock dropped
-    exit_step_end(t, step);
+    sched_body_end(step);
     *s = proc_table_lock_acquire();
 }
 

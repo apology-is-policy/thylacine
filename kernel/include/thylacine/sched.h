@@ -236,6 +236,14 @@ bool sched_loop_pause(size_t i);
 // takes the switch where a syscall body may take one, and goes on where a lock is held.
 void sched_loop_offer(size_t i);
 
+// A stretch as long as its program chose, where a thread runs with interrupts masked: the
+// steps of an exit, a page fault's last drop of a Burrow. Between these two it runs like a
+// syscall body (ARCH 8.12): interrupts served, no switch but its own (sched_loop_offer).
+// The caller may sleep there; the end puts back what the begin found.
+struct sched_body { bool masked; u8 marker; };
+struct sched_body sched_body_begin(void);
+void sched_body_end(struct sched_body was);
+
 // Mark `t` runnable and insert into its band's run tree.
 //
 // Preconditions:

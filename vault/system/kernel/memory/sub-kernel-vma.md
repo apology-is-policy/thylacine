@@ -367,8 +367,8 @@ cached image has no record and no stake, and its leaves are charged and given ba
 way, uncounted. `pays` is set in two places, and never taken back while the space lives:
 
 - `vma_payer_mark_fresh`, for a just-allocated mapping, which holds no leaf, when the payer
-  is the space being mapped into. `burrow_map_in` and `vma_replace_range_in` call it after
-  `vma_alloc`.
+  is the space being mapped into. `burrow_map_in` and both forms of the MAP_FIXED replace call it
+  after `vma_alloc`.
 - `vma_payer_adopt_in`, under `as->lock`, when a space has become the payer by a hand-over.
   It gives back what the stake counts. The leaves stay where they are.
 

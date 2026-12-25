@@ -3216,6 +3216,19 @@ void sched_loop_offer(size_t i) {
     if (t && t->in_syscall && t->preempt_count == 0u) sched_yield_if_asked();
 }
 
+struct sched_body sched_body_begin(void) {
+    struct Thread *t = current_thread();
+    const struct sched_body was = { irqs_masked(), t->in_syscall };
+    t->in_syscall = 1u;
+    irq_unmask_local();
+    return was;
+}
+
+void sched_body_end(struct sched_body was) {
+    if (was.masked) irq_mask_local();
+    current_thread()->in_syscall = was.marker;
+}
+
 // The thread-context twin, for a preempt hold that drops with IRQs on (the
 // console gate's per-byte hold): a preempt deferred while the hold was up fires
 // here, not at whichever IRQ happens to land between two holds. An IRQ taken on

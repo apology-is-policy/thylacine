@@ -486,6 +486,12 @@ static volatile int g_rev_gave_up;
 static struct AddrSpace *g_rev_probe_as = NULL;
 static int               g_rev_probe_ok = -1;
 
+// A sibling's fault on the same page while the read sleeps: it reads too, and installs the
+// leaf first. Set to the Proc; the stub takes that fault once.
+static struct Proc             *g_rev_sibling_proc = NULL;
+static const struct fault_info *g_rev_sibling_fi   = NULL;
+static enum fault_result        g_rev_sibling_got;
+
 static long rev_test_read(struct Spoor *c, void *buf, long n, s64 off) {
     (void)c;
     g_rev_read_calls++;
@@ -511,6 +517,11 @@ static long rev_test_read(struct Spoor *c, void *buf, long n, s64 off) {
         g_rev_probe_ok = addrspace_charge_pages(g_rev_probe_as, 1, false) ? 1 : 0;
         if (g_rev_probe_ok) addrspace_uncharge_pages(g_rev_probe_as, 1);
         g_rev_probe_as = NULL;           // probe ONCE
+    }
+    if (g_rev_sibling_proc) {
+        struct Proc *p = g_rev_sibling_proc;
+        g_rev_sibling_proc = NULL;       // ONCE: its own read comes here again
+        g_rev_sibling_got  = userland_demand_page(p, g_rev_sibling_fi);
     }
     if (g_rev_read_fail) return -1;
     long m = n;
@@ -2015,8 +2026,7 @@ void test_demand_page_file_pages_charge_the_holder(void) {
     TEST_EXPECT_EQ(p->as->page_count - p->as->pgtable_pages, data0 + 2, "two file pages charged");
     TEST_EXPECT_EQ(p->as->file_pages, 2u, "file: 2");
 
-    // A re-fault on a mapped page charges nothing more: the install finds the
-    // leaf already there (1) and the charge taken for it goes back.
+    // A re-fault on a mapped page charges nothing: the leaf is found before an install.
     make_fi(&fi, USER_VA + 0x100, /*is_write=*/false, /*is_instr=*/true);
     TEST_EXPECT_EQ(userland_demand_page(p, &fi), FAULT_HANDLED, "page 0 re-faults");
     TEST_EXPECT_EQ(p->as->page_count - p->as->pgtable_pages, data0 + 2, "a re-fault charges nothing");
@@ -2062,6 +2072,79 @@ void test_demand_page_file_pages_charge_the_holder(void) {
 
     drop_proc(p);
     burrow_unref(v);
+}
+
+// A leaf that was charged for and does not go in is not paid for: a sibling's is there
+// already, or the space has room for the leaf and none for its table.
+void test_demand_page_file_leaf_not_installed_costs_nothing(void) {
+    static const size_t pages[2] = { 1, 8 };        // the single fill, and the cluster's
+    enum fault_result got[2], sibling[2], refused = FAULT_HANDLED, then = FAULT_UNHANDLED_USER;
+    u32  leaf[2], file[2], back[2], held = 0, short_file = 0, after = 0;
+    int  reads[2];
+    bool made = true, second = false;
+    g_rev_read_fail  = false;
+    g_rev_read_eof   = -1;
+    g_rev_read_chunk = 0;
+    for (u32 i = 0; i < 2 && made; i++) {
+        struct Proc *p = make_proc(), *q = i ? make_proc() : NULL;
+        struct Spoor *s = spoor_alloc(&g_rev_test_dev);
+        struct Burrow *v = s ? burrow_create_file(s, 0, pages[i] * ONE_PAGE, true) : NULL;
+        made = p && v && (!i || q) &&
+               burrow_map(p, v, USER_VA, pages[i] * ONE_PAGE, VMA_PROT_RX) == 0;
+        if (made) {
+            const u32 d0 = p->as->page_count - p->as->pgtable_pages;
+            struct fault_info fi;
+            make_fi(&fi, USER_VA, /*is_write=*/false, /*is_instr=*/true);
+            g_rev_sibling_got  = FAULT_UNHANDLED_USER;
+            g_rev_sibling_fi   = &fi;
+            g_rev_sibling_proc = p;
+            g_rev_read_calls   = 0;
+            got[i]     = userland_demand_page(p, &fi);
+            sibling[i] = g_rev_sibling_got;
+            reads[i]   = g_rev_read_calls;
+            leaf[i]    = p->as->page_count - p->as->pgtable_pages - d0;
+            file[i]    = p->as->file_pages;
+            struct Burrow *dead = NULL;
+            spin_lock(&p->as->lock);
+            (void)vma_detach_range_in(p->as, false, NULL, USER_VA, pages[i] * ONE_PAGE, 0, &dead);
+            spin_unlock(&p->as->lock);
+            burrow_free_deferred(dead);
+            back[i] = p->as->page_count - p->as->pgtable_pages - d0;
+        }
+        // The other: the page is resident, so nothing but the leaf and its tables is asked for.
+        second = made && q && burrow_map(q, v, USER_VA, pages[i] * ONE_PAGE, VMA_PROT_RX) == 0;
+        if (second) {
+            struct fault_info fi;
+            make_fi(&fi, USER_VA, /*is_write=*/false, /*is_instr=*/true);
+            const u32 budget = q->as->page_budget;
+            held = q->as->page_count;
+            q->as->page_budget = held + 1u;
+            refused    = userland_demand_page(q, &fi);
+            after      = q->as->page_count;
+            short_file = q->as->file_pages;
+            q->as->page_budget = budget;
+            then       = userland_demand_page(q, &fi);
+        }
+        if (p) drop_proc(p);
+        if (q) drop_proc(q);
+        if (v) burrow_unref(v);
+        else if (s) spoor_clunk(s);
+    }
+    g_rev_sibling_proc = NULL;
+    g_rev_sibling_fi   = NULL;
+    TEST_ASSERT(made && second, "fixture: three spaces with an image");
+    for (u32 i = 0; i < 2; i++) {
+        TEST_EXPECT_EQ(sibling[i], FAULT_HANDLED, "the sibling's fault puts the leaf in");
+        TEST_EXPECT_EQ(reads[i], 2, "premise: both read, so the first came to its install late");
+        TEST_EXPECT_EQ(got[i], FAULT_HANDLED, "and the first is served by it");
+        TEST_EXPECT_EQ(leaf[i], 1u, "one leaf is one page of the budget");
+        TEST_EXPECT_EQ(file[i], 1u, "and one of the file's");
+        TEST_EXPECT_EQ(back[i], 0u, "which the unmap gives back");
+    }
+    TEST_EXPECT_EQ(refused, FAULT_UNHANDLED_USER, "room for a leaf and none for its table: refused");
+    TEST_EXPECT_EQ(after, held, "the refused leaf costs nothing");
+    TEST_EXPECT_EQ(short_file, 0u, "nor is it counted as the file's");
+    TEST_EXPECT_EQ(then, FAULT_HANDLED, "control: with room for the table it goes in");
 }
 
 // =============================================================================

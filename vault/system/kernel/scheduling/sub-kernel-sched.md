@@ -61,10 +61,14 @@ machinery around it.
   no counted spin lock, and is nothing anywhere else. A thread that is not in a
   syscall is preempted by the tick and needs no offer. Callers: the pages of a
   dead Burrow ([[sub-kernel-burrow]]), what an unmap took and gives back, the mappings
-  and the tables of a dead space ([[sub-kernel-vma]], [[sub-kernel-mmu]]). The last close
-  of a dying Proc runs marked as a syscall body, so that these offers count
-  ([[sub-kernel-death]]). Tests: `long_loops.last_drop`, `.small_burrows`,
-  `.drain_of_mappings`, `.tables`, `.exit_close`.
+  and the tables of a dead space ([[sub-kernel-vma]], [[sub-kernel-mmu]]). Tests: `long_loops.last_drop`,
+  `.small_burrows`, `.drain_of_mappings`, `.tables`.
+- `sched_body_begin()`, `sched_body_end(was)` — around a stretch as long as its program
+  chose, where a thread runs with interrupts masked. Between them it runs like a syscall
+  body: marked, so that the offers above count, and with interrupts served. The end puts
+  both back as they were. The caller holds no lock. Callers: the last close of a dying Proc
+  and the release of its namespace ([[sub-kernel-death]]), and a page fault's last drop of
+  a Burrow ([[sub-kernel-fault]]). Tests: `long_loops.exit_close`, `.drop_by_a_fault`.
 - `sched_tick()` — called from every timer IRQ. Ages the slice and, at
   expiry, requests preemption.
 - `preempt_check_irq()` — called from the IRQ-return and syscall-return

@@ -467,6 +467,95 @@ void test_long_loops_last_drop(void) {
     TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
 }
 
+// A page fault sleeps in its read with a hold on the image, and a sibling may unmap what is
+// left of it meanwhile. Then the fault's is the last drop, which frees every page of it.
+static u64 g_ll_drop_va;             // the read of the page there unmaps it: the sibling
+static s64 g_ll_drop_off;
+static long ll_drop_read(struct Spoor *c, void *buf, long n, s64 off) {
+    (void)c;
+    if (off == g_ll_drop_off) {
+        struct AddrSpace *as = current_thread()->proc->as;
+        struct Burrow *dead = NULL;
+        spin_lock(&as->lock);
+        (void)vma_detach_range_in(as, true, NULL, g_ll_drop_va, PAGE_SIZE, 0, &dead);
+        spin_unlock(&as->lock);
+        burrow_free_deferred(dead);
+    }
+    for (long i = 0; i < n; i++) ((u8 *)buf)[i] = 0x5A;
+    return n;
+}
+static struct Dev g_ll_drop_dev = { .dc = '?', .name = "a file", .read = ll_drop_read };
+
+// As a fault from EL0 comes: interrupts masked, and no syscall's marker.
+static bool ll_fault_from_el0(struct Proc *self, u64 va, enum fault_result want) {
+    struct Thread *t = current_thread();
+    const u8 marker = t->in_syscall;
+    struct fault_info fi;
+    for (u32 k = 0; k < sizeof(fi); k++) ((u8 *)&fi)[k] = 0;
+    fi.vaddr       = va;
+    fi.ec          = 0x24;
+    fi.fsc         = 0x07;
+    fi.fault_level = 3;
+    fi.from_user   = fi.is_translation = true;
+    const bool masked = irqs_masked();
+    irq_mask_local();
+    t->in_syscall = 0u;
+    const enum fault_result got = userland_demand_page(self, &fi);
+    const bool as_it_was = irqs_masked() && t->in_syscall == 0u;
+    t->in_syscall = marker;
+    if (!masked) irq_unmask_local();
+    return got == want && as_it_was;
+}
+
+// An image of `pages` and one more, resident but for that one, which alone is still mapped.
+static bool ll_image_dropped_by_a_fault(struct Proc *self, size_t pages) {
+    const u64 va = 0x40000000ull, last = va + pages * PAGE_SIZE;
+    struct Spoor *s = spoor_alloc(&g_ll_drop_dev);
+    struct Burrow *b = s ? image_lookup_or_create(s, 0, (pages + 1) * PAGE_SIZE, false,
+                                                  BURROW_FILE_LIMIT_UNKNOWN, self->as, true) : NULL;
+    if (!b) { if (s) spoor_clunk(s); return false; }
+    g_ll_drop_off = -1;
+    spin_lock(&self->as->lock);
+    bool ok = burrow_map(self, b, va, (pages + 1) * PAGE_SIZE, VMA_PROT_READ) == 0;
+    spin_unlock(&self->as->lock);
+    for (size_t i = 0; ok && i < pages; i++)
+        ok = ll_fault_from_el0(self, va + i * PAGE_SIZE, FAULT_HANDLED);
+    ok = ok && burrow_image_resident_count(b) == pages;
+    struct Burrow *dead = NULL;
+    spin_lock(&self->as->lock);
+    ok = ok && vma_detach_range_in(self->as, true, NULL, va, pages * PAGE_SIZE, 0, &dead) == 0;
+    spin_unlock(&self->as->lock);
+    burrow_free_deferred(dead);
+    burrow_unref(b);
+    g_ll_drop_va  = last;
+    g_ll_drop_off = (s64)(pages * PAGE_SIZE);
+    return ok && !test_beside_ran() && ll_fault_from_el0(self, last, FAULT_UNHANDLED_USER);
+}
+
+static void ll_fault_child(void *arg) {
+    (void)arg;
+    struct Proc *self = current_thread()->proc;
+    const u32 paid = self->as->page_count - self->as->pgtable_pages;
+    g_ll[0] = test_beside_start();
+    g_ll[1] = ll_image_dropped_by_a_fault(self, 64) && !test_beside_ran();
+    g_ll[2] = ll_image_dropped_by_a_fault(self, 640) && test_beside_ran();
+    g_ll[3] = self->as->page_count - self->as->pgtable_pages == paid;
+    exits("ok");
+}
+
+void test_long_loops_drop_by_a_fault(void) {
+    for (u32 i = 0; i < 6; i++) g_ll[i] = false;
+    u64 live = burrow_total_created() - burrow_total_destroyed();
+    int pid = rfork(RFPROC, ll_fault_child, NULL), st = -1;
+    int got = pid > 0 ? wait_pid_for(pid, 0, &st) : -1;
+    bool beside = test_beside_end();
+    TEST_ASSERT(got == pid && st == 0 && beside && g_ll[0], "fixture: a child, and a thread beside it");
+    TEST_ASSERT(g_ll[1], "control: a fault frees an image of 64 pages in one go");
+    TEST_ASSERT(g_ll[2], "one of 640 lets the thread beside it run, and all is as it was");
+    TEST_ASSERT(g_ll[3], "every page is given back to the budget");
+    TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
+}
+
 // A space that holds no page: mappings that were never touched, or tables whose leaves
 // name a page that is not the space's.
 static struct Proc *ll_space(size_t mappings, size_t tables) {
