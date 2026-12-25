@@ -72,9 +72,11 @@ Row text is what is copied:
   `REST` for them, which joins the character before. Copying, searching and the word
   rules leave them out.
 
-The terminal keeps one character in a cell and drops a combining mark, so text with
-marks in a tile is read, found and copied without them (S29-445). The console
-renderer's transcript has them.
+The terminal keeps one character in a cell. A combining mark becomes one character with
+the letter before it where Unicode has one for the two (e and U+0301 are U+00E9), and a
+tile's text is read, found and copied so: the same text to Unicode, not the same bytes. A
+mark for which there is none is dropped (S29-445). The console renderer's transcript has
+every character as it came.
 
 ## 4. Word rules shared with Nora
 

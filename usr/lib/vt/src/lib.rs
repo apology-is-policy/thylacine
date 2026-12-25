@@ -25,6 +25,8 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+mod compose;
+
 // Bonfire (UTOPIA-VISUAL.md section 1). The 16-color map derives from the
 // section-1.4 role table (slate=blue, sage=cyan, sand=yellow, moss/fen=green,
 // dusk=magenta, cinnabar=red); the bright tier lifts each role toward fg
@@ -427,6 +429,7 @@ const COMBINING: &[(u32, u32)] = &[
     (0x1085, 0x1086),
     (0x108D, 0x108D),
     (0x109D, 0x109D),
+    (0x1160, 0x11FF), // Hangul vowels and finals, which join the leading consonant
     (0x135D, 0x135F),
     (0x1712, 0x1714),
     (0x1732, 0x1734),
@@ -1144,6 +1147,9 @@ pub struct Vt {
     /// H-4d: the current span serial (see `Cell.span`) + the counter.
     span: u32,
     span_serial: u32,
+    /// The cell of the last character printed, as long as nothing has moved the
+    /// cursor or changed the screen since: where a mark that follows belongs.
+    last: Option<usize>,
     state: State,
     params: [u32; MAX_PARAMS],
     nparams: usize,
@@ -1286,6 +1292,7 @@ impl Vt {
             attrs: 0,
             span: 0,
             span_serial: 0,
+            last: None,
             state: State::Ground,
             params: [0; MAX_PARAMS],
             nparams: 0,
@@ -1446,6 +1453,7 @@ impl Vt {
         if (ncols == self.cols && nrows == self.rows) || ncols == 0 || nrows == 0 {
             return;
         }
+        self.last = None;
         let blank = Cell::blank(self.pal.fg, self.pal.bg);
         let (main_cells, main_wrapped, main_cursor) = if self.on_alt {
             // The implicit DECSC at alt-enter holds the main cursor.
@@ -1610,6 +1618,7 @@ impl Vt {
     /// CSI alike (DEC STD-070), so a control never cuts a sequence short and
     /// spills its tail as text. ESC is the caller's.
     fn execute(&mut self, b: u8) {
+        self.last = None;
         match b {
             b'\n' => self.line_feed(),
             b'\r' => {
@@ -1635,6 +1644,9 @@ impl Vt {
 
     fn esc(&mut self, b: u8) {
         self.state = State::Ground;
+        if b != b'[' && b != b']' {
+            self.last = None;
+        }
         match b {
             b'[' => {
                 self.nparams = 0;
@@ -1778,6 +1790,9 @@ impl Vt {
     }
 
     fn dispatch_csi(&mut self, fin: u8) {
+        if fin != b'm' {
+            self.last = None;
+        }
         if self.csi_bad {
             return;
         }
@@ -2014,9 +2029,15 @@ impl Vt {
     fn put_char(&mut self, ch: char) {
         let w = char_width(ch);
         if w == 0 {
-            // Combining / zero-width: no column of its own, no advance. (A
-            // fuller impl folds it into the preceding cell; either way the
-            // grid stays width-correct -- the invariant is it takes no column.)
+            // No column of its own, no advance. A cell holds one character, so
+            // the mark stays where there is one for it and what it follows,
+            // and is lost where there is none.
+            if let Some(i) = self.last {
+                if let Some(both) = compose::compose(self.cells[i].ch, ch) {
+                    self.cells[i].ch = both;
+                    self.mark(i / self.cols);
+                }
+            }
             return;
         }
         // A double-width glyph in a terminal too narrow to ever hold one shows
@@ -2057,6 +2078,7 @@ impl Vt {
                 let (cx, cy) = (self.cols - 1, self.cy);
                 self.write_cell(cx, cy, ch, self.attrs);
                 self.cx = self.cols - 1;
+                self.last = Some(cy * self.cols + cx);
                 return;
             }
         }
@@ -2083,6 +2105,7 @@ impl Vt {
             // reverse video / bg covers both cells), NOT marked wide.
             self.write_cell(cx + 1, cy, ' ', self.attrs);
         }
+        self.last = Some(cy * self.cols + cx);
         self.cx += w;
     }
 
@@ -3027,6 +3050,8 @@ mod tests {
         assert_eq!(char_width('\u{FF21}'), 2); // fullwidth A
         assert_eq!(char_width('\u{1F600}'), 2); // emoji
         assert_eq!(char_width('\u{1100}'), 2); // Hangul Jamo leading
+        assert_eq!(char_width('\u{1161}'), 0); // a vowel joins it
+        assert_eq!(char_width('\u{11A8}'), 0); // and so does a final
         assert_eq!(char_width('\u{303F}'), 1); // the Kuhn wide-range exclusion
     }
 
@@ -3068,12 +3093,88 @@ mod tests {
     #[test]
     fn combining_mark_takes_no_column() {
         let mut vt = Vt::new(4, 2);
-        feed(&mut vt, b"e"); // 'e' at col 0; cx = 1
-        feed(&mut vt, b"\xcc\x81"); // U+0301 combining acute -> width 0
-        assert_eq!(vt.cells[0].ch, 'e');
-        assert_eq!(vt.cx, 1); // no advance for the combining mark
+        feed(&mut vt, "q\u{301}".as_bytes()); // no one character for the two: the mark is lost
+        assert_eq!((vt.cells[0].ch, vt.cx), ('q', 1));
         feed(&mut vt, b"x"); // lands at col 1, not col 2
         assert_eq!(vt.cells[1].ch, 'x');
+    }
+
+    /// The text of the first row, and the column of the cursor.
+    fn shown(cols: usize, text: &str) -> (String, usize) {
+        let mut vt = Vt::new(cols, 2);
+        feed(&mut vt, text.as_bytes());
+        let row = vt.cells[..cols].iter().map(|c| c.ch).collect::<String>();
+        (String::from(row.trim_end()), vt.cx)
+    }
+
+    #[test]
+    fn a_mark_and_its_character_are_one() {
+        assert_eq!(shown(6, "cafe\u{301}!"), (String::from("caf\u{e9}!"), 5));
+        // Two marks, one after the other: Vietnamese in the order that a normalized text has.
+        assert_eq!(shown(6, "e\u{323}\u{302}"), (String::from("\u{1ec7}"), 1));
+        // A wide character stays wide: kana with its voicing mark, and a syllable from its three parts.
+        assert_eq!(shown(6, "\u{304b}\u{3099}x"), (String::from("\u{304c} x"), 3));
+        assert_eq!(shown(6, "\u{1112}\u{1161}\u{11ab}x"), (String::from("\u{d55c} x"), 3));
+        // In the last column, where the cursor waits to wrap, and in the one that a glyph sticks to.
+        assert_eq!(shown(3, "abe\u{301}"), (String::from("ab\u{e9}"), 3));
+        assert_eq!(shown(3, "\x1b[?7lab\u{1112}\u{1161}"), (String::from("ab\u{d558}"), 2));
+    }
+
+    #[test]
+    fn a_mark_belongs_to_what_was_printed_last() {
+        for (moved, why) in [
+            ("e\r\u{301}", "the cursor went to the start of the line"),
+            ("e\x1b[D\u{301}", "one to the left"),
+            ("e\x1b[C\u{301}", "one to the right"),
+            ("e\x1b7\u{301}", "an escape sequence of two characters"),
+            ("e\x08\u{301}", "a backspace"),
+            ("\u{301}e", "a mark that came first"),
+        ] {
+            assert_eq!(shown(6, moved).0, "e", "{why}");
+        }
+        assert_eq!(shown(6, "e\x1b[1m\u{301}").0, "\u{e9}", "a colour or a weight moves nothing");
+        assert_eq!(shown(6, "e\x1b]0;t\x07\u{301}").0, "\u{e9}", "nor does a title");
+        let mut vt = Vt::new(6, 2);
+        feed(&mut vt, b"abcde");
+        vt.resize(3, 2);
+        feed(&mut vt, "\u{301}".as_bytes());
+        assert!(vt.cells.iter().all(|c| c.ch.is_ascii()), "the cells were laid out again");
+    }
+
+    #[test]
+    fn a_mark_shows_the_row_again() {
+        let mut vt = Vt::new(6, 2);
+        feed(&mut vt, b"\r\ne");
+        vt.dirty.iter_mut().for_each(|d| *d = false);
+        feed(&mut vt, "\u{301}".as_bytes());
+        assert_eq!(vt.dirty, [false, true]);
+    }
+
+    #[test]
+    fn one_character_is_as_wide_as_the_two() {
+        assert!(compose::PAIRS.windows(2).all(|w| (w[0].0, w[0].1) < (w[1].0, w[1].1)), "sorted, each pair once");
+        assert!(compose::PAIRS.len() > 900);
+        let wide = |cp: u32| char_width(char::from_u32(cp).unwrap());
+        for &(base, mark, both) in compose::PAIRS {
+            assert_eq!((wide(base), wide(mark)), (wide(both), 0), "{base:#x} {mark:#x} {both:#x}");
+        }
+        let (mut n, mut last) = (0, 0xABFF);
+        for l in 0x1100..0x1113 {
+            for v in 0x1161..0x1176 {
+                let lv = compose::compose(char::from_u32(l).unwrap(), char::from_u32(v).unwrap()).unwrap();
+                for t in 0x11A7..0x11C3 {
+                    let t = char::from_u32(t).unwrap();
+                    let s = if t == '\u{11a7}' { lv } else { compose::compose(lv, t).unwrap() };
+                    assert_eq!((s as u32, char_width(s)), (last + 1, 2));
+                    (n, last) = (n + 1, s as u32);
+                }
+            }
+        }
+        assert_eq!((n, last), (11_172, 0xD7A3), "every syllable, each once");
+        for (a, b) in [('\u{1112}', '\u{1160}'), ('\u{1113}', '\u{1161}'), ('\u{1112}', '\u{1176}'), ('\u{d558}', '\u{11a7}'),
+                       ('\u{d558}', '\u{11c3}'), ('\u{d55c}', '\u{11ab}'), ('\u{d7a4}', '\u{11a8}'), ('\u{abff}', '\u{11a8}')] {
+            assert_eq!(compose::compose(a, b), None, "{a:?} {b:?}");
+        }
     }
 
     #[test]
