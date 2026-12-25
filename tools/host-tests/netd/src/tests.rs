@@ -2099,6 +2099,10 @@ fn an_echo_has_its_size() {
         let d = m.open(&format!("icmp/{n}/data")).unwrap();
         assert_eq!(m.write(d, 0, &vec![7; most]), Ok(most));
         assert_eq!(m.write(d, 0, &vec![7; most + 1]), Err(p9::E_MSGSIZE));
+        if to == "127.0.0.1" {
+            // Its own request lies before the answer in what the conversation received.
+            assert_eq!(m.read(d, ASK, 4096).unwrap(), vec![7; most]);
+        }
         let t = m.start(p9::P9_TWEFT, &d.to_le_bytes());
         m.wait(t).unwrap();
         let ring = m.net.slots[m.slot(n) as usize].weft.unwrap();
