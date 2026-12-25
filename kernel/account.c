@@ -1,11 +1,13 @@
 // The memory account tree and its physical ledger, MM-1: see <thylacine/memaccount.h>.
 #include <thylacine/memaccount.h>
 
+#include <thylacine/dtb.h>
 #include <thylacine/extinction.h>
 #include <thylacine/page.h>
 #include <thylacine/poll.h>
 #include <thylacine/pressure.h>
 #include <thylacine/proc.h>
+#include <thylacine/smp.h>
 #include <thylacine/spinlock.h>
 #include <thylacine/thread.h>
 
@@ -261,24 +263,79 @@ static u64 generations(struct MemoryAccount *a, unsigned cls) {
     return sum;
 }
 
-// Every class against every ancestor under one hold, so an ancestor lowered at the same
-// moment is ordered with this: before it, this answer sees the lowered ceiling, and after
+// A charge that takes no lock looks for a limit and charges with its CPU's count odd and with
+// preemption off, so it is over in a moment. Whoever is about to set a limit announces that first
+// (`bounded`), which sends every later charge to the lock, and then waits for the ones that looked
+// before. So no charge is on its way when the limit comes, and none has to be taken back.
+static struct { _Alignas(64) u32 n; } g_admitting[DTB_MAX_CPUS];
+#ifdef KERNEL_TESTS
+static u32 g_limit_waits;
+u32 account_limit_waits_for_test(void) { return __atomic_load_n(&g_limit_waits, __ATOMIC_ACQUIRE); }
+bool account_announced_for_test(const struct MemoryAccount *a, unsigned cls) {
+    return (__atomic_load_n(&a->bounded, __ATOMIC_ACQUIRE) >> cls) & 1u;
+}
+#endif
+
+static void await_admitting(void) {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);        // the announcement before these looks
+    for (u32 cpu = 0; cpu < DTB_MAX_CPUS; cpu++) {
+        u32 n = __atomic_load_n(&g_admitting[cpu].n, __ATOMIC_ACQUIRE);
+        while ((n & 1u) && __atomic_load_n(&g_admitting[cpu].n, __ATOMIC_ACQUIRE) == n)
+            __asm__ __volatile__("yield" ::: "memory");
+    }
+#ifdef KERNEL_TESTS
+    __atomic_fetch_add(&g_limit_waits, 1u, __ATOMIC_RELEASE);
+#endif
+}
+
+static u32 limited_classes(const u64 limit[ACCOUNT_CLASSES]) {
+    u32 classes = 0;
+    for (unsigned cls = 0; cls < ACCOUNT_CLASSES; cls++)
+        if (limit[cls] != ACCOUNT_LIMIT_NONE) classes |= 1u << cls;
+    return classes;
+}
+
+// Under the tree lock. Whoever waits on an announcement that this takes away makes it again.
+static void announce(struct MemoryAccount *a, u32 classes) {
+    if (a->bounded & ~classes) a->withdrawn++;
+    __atomic_store_n(&a->bounded, classes, __ATOMIC_RELAXED);
+}
+
+// Every class against every ancestor under one hold with the store, so an ancestor lowered at the
+// same moment is ordered with this: before it, this answer sees the lowered ceiling, and after
 // it, the lowering leaves a child above its parent, so a refusal has to read every ancestor.
+static bool below_ceilings(const struct MemoryAccount *a, const u64 want[ACCOUNT_CLASSES]) {
+    for (unsigned cls = 0; cls < ACCOUNT_CLASSES; cls++) {
+        if (want[cls] == ACCOUNT_LIMIT_NONE) continue;
+        for (const struct MemoryAccount *up = a->parent; up; up = up->parent)
+            if (want[cls] > own_limit(up, cls)) return false;
+    }
+    return true;
+}
+
 int account_set_limits(struct MemoryAccount *a, const u64 limit[ACCOUNT_CLASSES]) {
     u64 want[ACCOUNT_CLASSES];
     for (unsigned cls = 0; cls < ACCOUNT_CLASSES; cls++) {
         want[cls] = limit[cls] == ACCOUNT_LIMIT_NONE ? ACCOUNT_LIMIT_NONE
                                                      : limit[cls] & ~(u64)(PAGE_SIZE - 1u);
     }
-    irq_state_t s = spin_lock_irqsave(&g_account_tree_lock);
-    for (unsigned cls = 0; cls < ACCOUNT_CLASSES; cls++) {
-        if (want[cls] == ACCOUNT_LIMIT_NONE) continue;
-        for (const struct MemoryAccount *up = a->parent; up; up = up->parent) {
-            if (want[cls] > own_limit(up, cls)) {
-                spin_unlock_irqrestore(&g_account_tree_lock, s);
-                return -1;
-            }
+    bool waited = false;
+    u32 withdrawn = 0;
+    irq_state_t s = account_tree_lock();
+    for (;;) {
+        if (!below_ceilings(a, want)) {
+            announce(a, limited_classes(a->limit));
+            account_tree_unlock(s);
+            return -1;
         }
+        u32 first = limited_classes(want) & ~limited_classes(a->limit);
+        if (!first || (waited && a->withdrawn == withdrawn)) break;
+        announce(a, a->bounded | first);
+        withdrawn = a->withdrawn;
+        account_tree_unlock(s);
+        await_admitting();
+        waited = true;
+        s = account_tree_lock();
     }
     // Whoever reads this level reads less far from now on when it gets a limit, and further when it
     // loses one. The generation takes up what is no longer read, so that no sum of them that a
@@ -291,11 +348,11 @@ int account_set_limits(struct MemoryAccount *a, const u64 limit[ACCOUNT_CLASSES]
         pressure_bump(&a->pressure[cls]);
         if (!has) pressure_clear(&a->pressure[cls]);
     }
-    for (unsigned cls = 0; cls < ACCOUNT_CLASSES; cls++)
-        __atomic_store_n(&a->limit[cls], want[cls], __ATOMIC_RELAXED);
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);        // the limit before any count held against it
-    for (unsigned cls = 0; cls < ACCOUNT_CLASSES; cls++)
+    announce(a, limited_classes(want));
+    for (unsigned cls = 0; cls < ACCOUNT_CLASSES; cls++) {
+        a->limit[cls] = want[cls];
         judge(a, cls);
+    }
     account_tree_unlock(s);
     return 0;
 }
@@ -477,10 +534,9 @@ static bool chain_fits(struct MemoryAccount *a, unsigned cls, u64 pages) {
     return true;
 }
 
-static bool chain_limited(const struct MemoryAccount *a, unsigned cls) {
-    for (; a; a = a->parent) {
-        if (__atomic_load_n(&a->limit[cls], __ATOMIC_RELAXED) != ACCOUNT_LIMIT_NONE) return true;
-    }
+static bool chain_bounded(const struct MemoryAccount *a, unsigned cls) {
+    for (; a; a = a->parent)
+        if (__atomic_load_n(&a->bounded, __ATOMIC_RELAXED) & (1u << cls)) return true;
     return false;
 }
 
@@ -501,18 +557,27 @@ static void admit_test_window(struct MemoryAccount *a) {
 static inline void admit_test_window(const struct MemoryAccount *a) { (void)a; }
 #endif
 
-// Every charge of a chain with a limit is made under the tree lock, with the question, so two
-// cannot both take the last room. A refund takes no lock and can only make room. A chain without
-// one is charged without the lock and looked at again: either that look finds a limit set since,
-// and the charge is taken back to be asked for, or whoever asks that limit counts this charge.
-bool account_admit(struct MemoryAccount *a, unsigned cls, u64 pages) {
-    if (!chain_limited(a, cls)) {
+// False, with nothing charged, when a limit is set or announced on the chain. See g_admitting.
+static bool charge_unbounded(struct MemoryAccount *a, unsigned cls, u64 pages) {
+    spin_preempt_inc();
+    u32 *n = &g_admitting[smp_cpu_idx_self()].n;
+    __atomic_store_n(n, *n + 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);        // the count before the look
+    bool unbounded = !chain_bounded(a, cls);
+    if (unbounded) {
         admit_test_window(a);
-        account_charge(a, cls, pages);
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);    // the charge before the look
-        if (!chain_limited(a, cls)) return true;
-        account_refund(a, cls, pages);
+        charge(a, cls, pages);
     }
+    __atomic_store_n(n, *n + 1u, __ATOMIC_RELEASE); // the charge before the count
+    spin_preempt_dec();
+    if (unbounded) pressure_deliver();
+    return unbounded;
+}
+
+// Every charge of a chain with a limit is made under the tree lock, with the question, so two
+// cannot both take the last room. A refund takes no lock and can only make room.
+bool account_admit(struct MemoryAccount *a, unsigned cls, u64 pages) {
+    if (charge_unbounded(a, cls, pages)) return true;
     irq_state_t s = account_tree_lock();
     bool room = chain_fits(a, cls, pages);
     if (room) charge(a, cls, pages);

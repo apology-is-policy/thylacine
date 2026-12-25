@@ -324,33 +324,78 @@ done:
     TEST_ASSERT(error == NULL, error);
 }
 
-// A limit lands between the look that found none and the charge, and its room goes to another.
-static volatile bool g_late_had;
-static void late_limit(struct MemoryAccount *a) {
-    g_late_had = own_limit(a->parent, CLASS_ALLOC, 10) && account_admit(a, CLASS_ALLOC, 10);
+// A limit is set while a charge that found none is on its way: it comes after that charge and counts
+// it. In the second round another caller takes the limit away again before it has come.
+#define LATE_WAIT_NS 2000000000ull
+static struct {
+    struct MemoryAccount *up;
+    volatile bool go, set, exited;
+    bool withdraw, announced, early;
+} g_late;
+static void late_setter(void *arg) {
+    (void)arg;
+    u64 since = timer_now_ns();
+    while (!__atomic_load_n(&g_late.go, __ATOMIC_ACQUIRE) && timer_now_ns() - since < 2u * LATE_WAIT_NS) { }
+    __atomic_store_n(&g_late.set, own_limit(g_late.up, CLASS_ALLOC, 10), __ATOMIC_RELEASE);
+    test_kthread_park_terminal(&g_late.exited);
 }
-void test_account_a_late_limit_has_one_taker(void) {
+static void late_window(struct MemoryAccount *a) {
+    (void)a;
+    __atomic_store_n(&g_late.go, true, __ATOMIC_RELEASE);
+    u64 since = timer_now_ns();
+    while (!(g_late.announced = account_announced_for_test(g_late.up, CLASS_ALLOC)))
+        if (timer_now_ns() - since > LATE_WAIT_NS) return;
+    if (g_late.withdraw) (void)own_limit(g_late.up, CLASS_ALLOC, ACCOUNT_LIMIT_NONE);
+    since = timer_now_ns();             // time enough for a setter that does not wait
+    while (!g_late.early && timer_now_ns() - since < 2000000ull)
+        g_late.early = __atomic_load_n(&g_late.set, __ATOMIC_ACQUIRE);
+}
+void test_account_a_late_limit_counts_what_was_on_its_way(void) {
+    if (smp_cpu_online_count() < 2u) {
+        uart_puts("    account.a_late_limit_counts_what_was_on_its_way: NOT RUN, one CPU\n");
+        return;
+    }
     struct own o;
     const char *error = NULL;
-    u64 ours = 0, theirs = 0;
+    u64 ours = 0;
     OC(own_begin(&o), "two accounts");
-    for (u32 more = 0; more < 2u; more++) {
-        g_late_had = false;
-        account_admit_hook_for_test(o.a, late_limit);
-        ours = account_admit(o.a, CLASS_ALLOC, more ? 1 : 10) ? (more ? 1 : 10) : 0;
+    for (u32 round = 0; round < 2u; round++) {
+        g_late.up = o.up;
+        g_late.withdraw = round != 0u;
+        g_late.go = g_late.set = g_late.exited = g_late.announced = g_late.early = false;
+        u32 waits = account_limit_waits_for_test();
+        struct Thread *t = test_kthread_create_with_arg(late_setter, NULL);
+        OC(t, "the one that sets the limit");
+        unsigned peer = (smp_cpu_idx_self() + 1u) % smp_cpu_count();
+        ready_on(peer, t);
+        (void)gic_send_ipi(peer, IPI_RESCHED);
+        account_admit_hook_for_test(o.a, late_window);
+        ours = account_admit(o.a, CLASS_ALLOC, 10) ? 10 : 0;
         account_admit_hook_for_test(NULL, NULL);
-        theirs = g_late_had ? 10 : 0;
-        OC(theirs == 10u, "the room of the new limit is had once");
-        OC(ours == 0u, "and not again by the charge that had looked before it was set");
-        OC(USED(o.a) == 10u && USED(o.up) == 10u, "which is taken back at every level");
-        account_refund(o.a, CLASS_ALLOC, theirs);
-        theirs = 0;
+        if (!test_kthread_join_free(t, &g_late.exited)) TEST_ASSERT(false, "the setter ends");
+        waits = account_limit_waits_for_test() - waits;
+        OC(g_late.announced, "a limit is announced before it is set");
+        OC(!g_late.early, "and set only when no charge is on its way");
+        OC(ours == 10u && USED(o.a) == 10u && USED(o.up) == 10u, "the charge that found none stands");
+        OC(g_late.set && waits == 1u + round, "and the limit comes, announced again if that was undone");
+        OC(!account_admit(o.a, CLASS_ALLOC, 1), "with all of its room taken by that charge");
+        account_refund(o.a, CLASS_ALLOC, ours);
+        ours = account_admit(o.a, CLASS_ALLOC, 10) ? 10 : 0;
+        OC(ours == 10u, "control: which can be had again once it is back");
+        account_refund(o.a, CLASS_ALLOC, ours);
+        ours = 0;
         OC(own_limit(o.up, CLASS_ALLOC, ACCOUNT_LIMIT_NONE), "the limit goes");
+        OC(!account_announced_for_test(o.up, CLASS_ALLOC), "and with it the way by the lock");
+        ours = account_admit(o.a, CLASS_ALLOC, 11) ? 11 : 0;
+        OC(ours == 11u, "control: with no limit the charge stands");
+        account_refund(o.a, CLASS_ALLOC, ours);
+        ours = 0;
     }
-    OC(account_admit(o.a, CLASS_ALLOC, 11), "control: with no limit the charge stands");
-    ours = 11;
+    // What is refused announces nothing that stays.
+    OC(own_limit(o.up, CLASS_ALLOC, 4) && !own_limit(o.a, CLASS_ALLOC, 5), "a limit above its parent's is refused");
+    OC(!account_announced_for_test(o.a, CLASS_ALLOC), "and is not announced for ever");
 done:
-    if (ours + theirs) account_refund(o.a, CLASS_ALLOC, ours + theirs);
+    if (ours) account_refund(o.a, CLASS_ALLOC, ours);
     error = own_end(&o, error);
     TEST_ASSERT(error == NULL, error);
 }

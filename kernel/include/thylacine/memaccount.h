@@ -19,9 +19,8 @@
 struct page;
 struct poll_waiter;
 
-// Everything here but `refs`, `used`, `reserved`, `fids`, `limit`, `pressure` and `seen` is
-// immutable once the account is reachable, so a charge can walk the ancestors with no lock. The walk is bounded by
-// ACCOUNT_MAX_DEPTH.
+// `incarnation`, `parent` and `depth` are immutable once the account is reachable, so a charge can
+// walk the ancestors with no lock. The walk is bounded by ACCOUNT_MAX_DEPTH.
 struct MemoryAccount {
     u64 incarnation;                // never repeats; a recycled slot gets a new one
     struct MemoryAccount *parent;   // holds a reference; NULL only at the root
@@ -29,9 +28,10 @@ struct MemoryAccount {
     u32 depth;                      // the root's is 0
     u64 used[ACCOUNT_CLASSES];      // pages, this account's and every descendant's
     u64 reserved[ACCOUNT_CLASSES];  // pages set aside for a voucher; under the tree lock
-    // Bytes, ACCOUNT_LIMIT_NONE if unset. Written under the tree lock; account_admit looks without
-    // it for whether there is one at all.
-    u64 limit[ACCOUNT_CLASSES];
+    u64 limit[ACCOUNT_CLASSES];     // bytes, ACCOUNT_LIMIT_NONE if unset; under the tree lock
+    // The classes that have a limit here or are about to get one, a bit each: what makes
+    // account_admit take the tree lock. Written under it, and `withdrawn` counts the bits that went.
+    u32 bounded, withdrawn;
     // 9P fid slots charged to this account and every descendant: slots, not pages, so
     // outside the pool and the classes (section 15).
     u64 fids;
@@ -65,7 +65,9 @@ bool account_within(const struct MemoryAccount *a, const struct MemoryAccount *t
 
 // Section 4's limit change: the whole vector or nothing, and -1 when a class would exceed
 // the ceiling of any ancestor. Lowering below what is in use is allowed: what is there stays,
-// and only what would add to it is refused (retain.h, voucher.h). Rounded down to pages.
+// and only what would add to it is refused (retain.h, voucher.h). Rounded down to pages. A class's
+// first limit waits a moment for the charges that are being made without the lock, so the caller
+// holds none that an account_admit could want.
 int account_set_limits(struct MemoryAccount *a, const u64 limit[ACCOUNT_CLASSES]);
 
 // Adds to or takes from `a` and each ancestor. A parent's total covers its child's, so a
@@ -152,6 +154,8 @@ u64 account_used(const struct MemoryAccount *a, unsigned cls);
 u64 account_reserved_for_test(const struct MemoryAccount *a, unsigned cls);
 // Calls `fn` once, in the next account_admit on `a` that sees no limit, before it charges.
 void account_admit_hook_for_test(struct MemoryAccount *a, void (*fn)(struct MemoryAccount *a));
+u32 account_limit_waits_for_test(void);     // waits for charges on their way, since boot
+bool account_announced_for_test(const struct MemoryAccount *a, unsigned cls);
 #endif
 
 #endif // THYLACINE_MEMACCOUNT_H

@@ -766,7 +766,7 @@ void test_account_threads_and_children_stop_at_the_meta_limit(void);
 void test_account_a_fault_stops_at_the_limit(void);
 void test_account_own_device_memory_is_asked_whole(void);
 void test_account_a_kernel_thread_names_the_payer(void);
-void test_account_a_late_limit_has_one_taker(void);
+void test_account_a_late_limit_counts_what_was_on_its_way(void);
 void test_pressure_thresholds_are_where_the_level_changes(void);
 void test_pressure_a_level_is_left_later_than_it_is_entered(void);
 void test_pressure_flapping_over_a_threshold_tells_once(void);

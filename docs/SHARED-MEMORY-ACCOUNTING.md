@@ -969,6 +969,10 @@ charges nothing. Four places call it, which are all the charges that are not a v
 - **Only a limit that somebody set is asked**, at every level, as in (e). A chain without one is charged
   as before, by atomics and with no lock. A limit binds the system's programs as well; what they are
   exempt from is the pool.
+- **A class's first limit is announced before it is set.** From the announcement on every charge goes by
+  the lock. The charges that looked before are made with preemption off and counted per CPU, and the limit
+  is set when each of them has landed. So a limit counts all that was there when it came. Taking a late
+  charge back instead would refuse, for that moment, another program's page for which there is room.
 - **Used and reserved are held against the limit together, in one hold of the tree lock** with the charge.
   A voucher's reservation and a program's own page cannot both see the last room. Refused at one level,
   nothing is charged at any.

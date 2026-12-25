@@ -2191,7 +2191,7 @@ struct test_case g_tests[] = {
     { "account.a_fault_stops_at_the_limit", test_account_a_fault_stops_at_the_limit, false, NULL },
     { "account.own_device_memory_is_asked_whole", test_account_own_device_memory_is_asked_whole, false, NULL },
     { "account.a_kernel_thread_names_the_payer", test_account_a_kernel_thread_names_the_payer, false, NULL },
-    { "account.a_late_limit_has_one_taker", test_account_a_late_limit_has_one_taker, false, NULL },
+    { "account.a_late_limit_counts_what_was_on_its_way", test_account_a_late_limit_counts_what_was_on_its_way, false, NULL },
     { "account.one_page_has_one_owner", test_account_one_page_has_one_owner, false, NULL },
     { "pressure.thresholds_are_where_the_level_changes", test_pressure_thresholds_are_where_the_level_changes, false, NULL },
     { "pressure.a_level_is_left_later_than_it_is_entered", test_pressure_a_level_is_left_later_than_it_is_entered, false, NULL },

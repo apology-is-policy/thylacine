@@ -153,10 +153,14 @@ the run queue's lock before (`sched_resume_tail`).
 A charge on a chain with a limit is made under the tree lock, in one hold with the question, and so is
 a reservation: neither can take room that the other saw. It lands under whatever the allocator's caller
 holds, `as->lock` in a fault, and that is the one lock the tree lock may be taken under (section 6's
-exception, operator 2026-12-25). `account_admit` looks for a limit without the lock. Where it sees none
-it charges and looks again, a full fence between: a limit set in the meantime is found then, and the charge
-is taken back and asked for under the lock (`account.a_late_limit_has_one_taker`, 2026-12-25; before that
-the charge stood above the limit beside one that had asked it). A refund takes no lock: it can only make room.
+exception, operator 2026-12-25). A chain with no limit is charged without the lock (`charge_unbounded`): with
+preemption off and this CPU's count in `g_admitting` odd, it looks for a limit (`bounded`, a bit a class) and
+charges. `account_set_limits` announces a class's first limit in `bounded`, drops the lock, waits until no CPU
+is still in a charge that it was in at the announcement (`await_admitting`), and only then sets it. A full
+fence on each side orders count against announcement. Whoever takes an announcement away counts it in
+`withdrawn`, and the waiter announces again (`account.a_late_limit_counts_what_was_on_its_way`). Until
+2026-12-25 a late charge was taken back instead, and could refuse another that fitted. A refund takes no
+lock: it can only make room.
 
 `g_account_tree_lock` guards `limit`, `reserved` and the levels, and the records of [[sub-kernel-retention]], which takes it
 through `account_tree_lock`: `account_set_limits` and `account_query_fill`
