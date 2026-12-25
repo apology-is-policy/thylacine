@@ -4451,11 +4451,12 @@ server's calls and two numbers on one connection, with a limit of three pages.
 | `Free` | `account_release_block` |
 | `Close`, `ConnectionEnds` | `voucher_close` and `voucher_take_maker`; `voucher_list_close` |
 | `VoucherEnds` | `vouchers_end` |
+| `Own`, `OwnFree` | `account_admit` where a limit is set, and the refund of what it charged |
 
 | property | what it says |
 |---|---|
 | `Conserved` | reserved is what the vouchers and the draws hold |
-| `UsedIsBlocks` | used is the blocks that were paid for |
+| `UsedIsBlocks` | used is the blocks that were paid for and the pages that programs took themselves |
 | `WithinLimit` | the two together stay within the limit |
 | `NoneAfterEnd`, `OneNumber` | an ended connection has no voucher; a number names one |
 

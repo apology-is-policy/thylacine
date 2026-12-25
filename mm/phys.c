@@ -370,6 +370,11 @@ u32 capacity_pool_unpark_all_for_test(void) {
 
 static capacity_reclaim_fn g_capacity_reclaim;
 void capacity_set_reclaim(capacity_reclaim_fn fn) { g_capacity_reclaim = fn; }
+#ifdef KERNEL_TESTS
+capacity_reclaim_fn capacity_swap_reclaim_for_test(capacity_reclaim_fn fn) {
+    return __atomic_exchange_n(&g_capacity_reclaim, fn, __ATOMIC_RELAXED);
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // Public alloc / free API.
@@ -443,13 +448,21 @@ struct page *alloc_user_pages_for(struct MemoryAccount *sponsor, unsigned order,
                                   unsigned flags, bool exempt) {
     if (order > MAX_ORDER) return NULL;
     u32 n = 1u << order;
-    if (!capacity_charge(n, exempt)) return NULL;
-    struct page *p = alloc_pages(order, flags);
-    if (!p) { pool_uncharge(n); return NULL; }
+    // The account's limits before the pool, which reclaims before it refuses.
+    if (!account_admit(sponsor, CLASS_ALLOC, n)) return NULL;
+    struct page *p = NULL;
+    if (capacity_charge(n, exempt)) {
+        p = alloc_pages(order, flags);
+        if (!p) pool_uncharge(n);
+    }
+    if (!p) {
+        account_refund(sponsor, CLASS_ALLOC, n);
+        return NULL;
+    }
     // The tag rides the block's HEAD page: the descriptor the buddy keys
     // everything on (flags, order, refcount) and the one free_pages is given.
     p->flags |= PG_USER;
-    account_sponsor_block(p, sponsor);
+    account_sponsor_admitted(p, sponsor);
     return p;
 }
 

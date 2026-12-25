@@ -3,7 +3,7 @@ id: sub-kernel-accounts
 type: sub
 title: "Memory accounts -- the durable tree and its physical ledger"
 parent: moc-kernel-memory
-code: [kernel/account.c, kernel/include/thylacine/memaccount.h, kernel/test/test_account.c]
+code: [kernel/account.c, kernel/include/thylacine/memaccount.h, kernel/test/test_account.c, kernel/test/test_account_own.c]
 audit: hard
 guarded-by: [inv-i7, inv-i32]
 validated-by: [prose]
@@ -17,12 +17,12 @@ updated: 2026-12-25
 ## Purpose
 
 Say who paid for every page a user induced, in a tree that outlives the Procs that
-used it. The 128 MiB limit can only be replaced once this is known to be exact, so MM-1
-builds the ledger and lets it watch. Nothing here refuses an allocation.
+used it, and refuse what would go past a limit that somebody set in that tree. The 128 MiB
+limit on shared mappings can only be replaced once this is known to be exact.
 
 ## Contract
 
-MM-1 and MM-2's steps (a) to (e) booted. `docs/SHARED-MEMORY-ACCOUNTING.md`
+MM-1 and MM-2's steps (a) to (e) booted; step (f), `account_admit`, has not yet. `docs/SHARED-MEMORY-ACCOUNTING.md`
 section 14 is the as-built statement; sections 3 and 4 are the design it serves.
 
 - Every buddy block the capacity pool counts, and every DMA block, carries a sponsor on
@@ -49,7 +49,10 @@ section 14 is the as-built statement; sections 3 and 4 are the design it serves.
   account they are charged to.
 - `account_set_limits` replaces every class or none, and refuses a figure above any
   ancestor's. A limit refuses a voucher ([[sub-kernel-voucher]]) and a claim ([[sub-kernel-retention]])
-  past it, and nothing else. Where none was set nothing is refused, whatever the query shows there.
+  past it, and what a program allocates for itself: `account_admit`, from `alloc_user_pages_for`,
+  `dma_create_body` without a voucher, `thread_new` and `account_child_as`. The caller sees what it sees
+  when the pool is full. Where none was set nothing is refused, whatever the query shows there.
+- A limit does not bind the pages of files, which are the system cache's whoever faulted them in.
 - Whoever holds an account's control cannot be debugged: `sys_account_child_for_proc` seals the caller
   `NOTRACE` before the handle stands, because a program born under the child has its principal and
   may have its capabilities, and would have the limit lifted.
@@ -109,12 +112,16 @@ pages reserved is counted in `account_unpaired`.
 
 ## Concurrency
 
-No lock on a charge. It lands under whatever the allocator's caller holds, `as->lock` in a
-fault, and section 6 forbids taking an account lock there. Every field but `refs`, `used`,
+A charge on a chain where nobody set a limit takes no lock. Every field but `refs`, `used`,
 `reserved`, `fids` and `limit` is immutable once the account can be reached, so the walk up needs nothing, and
-depth bounds it. The counters are relaxed atomics. A reservation decides on them under the tree
-lock, which a charge does not take, so a charge can pass the limit it kept to:
-a charge asks no account.
+depth bounds it. The counters are relaxed atomics.
+
+A charge on a chain with a limit is made under the tree lock, in one hold with the question, and so is
+a reservation: neither can take room that the other saw. It lands under whatever the allocator's caller
+holds, `as->lock` in a fault, and that is the one lock the tree lock may be taken under (section 6's
+exception, operator 2026-12-25). `account_admit` looks for a limit without the lock. Where it sees none
+the charge came before that limit, and stands above it as what was there when a limit is lowered does.
+A refund takes no lock: it can only make room.
 
 `g_account_tree_lock` guards `limit` and `reserved`, and the records of [[sub-kernel-retention]], which takes it
 through `account_tree_lock`: `account_set_limits` and `account_query_fill`
@@ -127,22 +134,23 @@ returns the two in sequence. The reconcile test retries until the pool holds sti
 
 ## Invariants enforced
 
-None yet. [[inv-i32]] is still enforced by the pool and the budgets, and [[inv-i7]]
-decides when a page can go; the ledger only follows.
+[[inv-i32]]'s bound on a subtree of Procs, where somebody set one. Everywhere else the pool and the
+budgets enforce it. [[inv-i7]] decides when a page can go; the ledger only follows.
 
 ## Error paths
 
-`account_child` answers NULL past `ACCOUNT_MAX_DEPTH`, when the pool refuses or when
+`account_child` answers NULL past `ACCOUNT_MAX_DEPTH`, when a limit on `CLASS_META` or the pool refuses or when
 memory is short, with no reference kept and no charge left. An allocation that fails charges nothing and keeps no reference. A
 refund past zero is counted in `account_unpaired` and goes no further up; an account dying
-charged and a block freed at the wrong order are counted there too. None stops the kernel,
-because nothing depends on this ledger yet, so the test runner reddens the test during
-which one happened.
+charged and a block freed at the wrong order are counted there too. None stops the kernel:
+a figure that is too low lets an account have more than it should, which harms no memory. The
+test runner reddens the test during which one happened.
 
 ## Performance
 
 Two relaxed atomics per level per allocation, with a tree at most 16 deep, beside a page
-zero. The page struct does not grow. `cpubench faults` measured MM-1a and MM-1b on HVF, medians
+zero, and since step (f) one relaxed load per level before them, which is not measured. A chain with a
+limit adds one hold of the tree lock. The page struct does not grow. `cpubench faults` measured MM-1a and MM-1b on HVF, medians
 of 12 sets: +7.2% one thread, +10.8% threads of one space, +4.1% separate spaces, with a
 tree of one level. A session's chain is one level deeper, and that is not measured.
 
@@ -165,8 +173,8 @@ because the claim walks the chain itself. Its holders are listed in [[sub-kernel
 1. A page table is sponsored by whoever faulted it, which is right: it dies with that
    space. A FILE Burrow's map nodes are the system cache's, through `pm.node_sponsor`.
 2. A kthread that allocates user pages for a Proc charges the root, since its Proc is
-   kproc. `thread_create_kthread_for` already pays by its owner for the thread itself.
-   Not yet inventoried for pages.
+   kproc, and so passes that Proc's limit by. `thread_create_kthread_for` already pays by its owner
+   for the thread itself. Not yet inventoried for pages (OPEN-BUGS S29-479).
 3. `kstack_alloc`, `proc_pgtable_create` and slabs are not sponsored. The thread's stack
    is in the ledger through its pool pages; the rest are section 12's metadata rows.
 
@@ -180,9 +188,9 @@ because the claim walks the chain itself. Its holders are listed in [[sub-kernel
 6. `headroom` can read low: `CLASS_ALLOC` counts DMA blocks outside the pool, against a limit
    that is the pool. And high, by caveat 4. MM-2 must not admit on it, and its refusal has to
    read every ancestor and the pool.
-7. A DMA create that fails part way releases sponsors through `dma_free_blocks`, with no test
-   or injection reaching that unwind. MM-2 routes DMA through the pool, which makes it
-   injectable.
+7. A DMA create that fails part way releases its blocks' charges through `dma_free_blocks` and the
+   rest itself. `HW_FAULT_OOM_LATER` refuses its second block, and
+   `account.own_device_memory_is_asked_whole` reads the ledger after it.
 
 ## Provenance
 

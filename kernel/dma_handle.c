@@ -268,6 +268,15 @@ static struct KObj_DMA *dma_create_body(size_t size, size_t max_size, enum dma_s
     struct KObj_DMA *k = kmalloc(sizeof(*k), KP_ZERO);
     if (!k) return dma_refuse(err, -T_E_NOMEM);
 
+    // The whole buddy blocks, tail included: section 7 of SHARED-MEMORY-ACCOUNTING charges
+    // what is taken, not the logical length. All of it before the first block is zeroed.
+    struct MemoryAccount *payer = funded ? NULL : account_current();
+    u64 unmarked = funded ? 0 : kobj_dma_plan_pages(aligned_size);
+    if (!account_admit(payer, CLASS_ALLOC, unmarked)) {
+        kfree(k);
+        return dma_refuse(err, -T_E_NOMEM);
+    }
+
     // Allocate the backing runs. KP_ZERO so the driver sees zeroed memory
     // (matches the security expectation that DMA-reachable pages don't
     // carry residual data from prior users — defense against driver-bug
@@ -293,7 +302,7 @@ static struct KObj_DMA *dma_create_body(size_t size, size_t max_size, enum dma_s
 
         struct page *pages = alloc_pages(order, KP_ZERO);
 #ifdef KERNEL_TESTS
-        if (pages && hw_create_fault_take_for_test(HW_FAULT_OOM)) {
+        if (pages && hw_create_fault_take_for_test(i ? HW_FAULT_OOM_LATER : HW_FAULT_OOM)) {
             free_pages(pages, order);
             pages = NULL;
         }
@@ -303,12 +312,14 @@ static struct KObj_DMA *dma_create_body(size_t size, size_t max_size, enum dma_s
             // would strand up to 62 MiB in the buddy for the object's life --
             // and the object is never returned, so nothing would ever free it.
             dma_free_blocks(k, i);
+            account_refund(payer, CLASS_ALLOC, unmarked);
             kfree(k);
             return dma_refuse(err, -T_E_NOMEM);
         }
-        // The whole buddy block, tail included: section 7 of
-        // SHARED-MEMORY-ACCOUNTING charges what was taken, not the logical length.
-        if (!funded) account_sponsor_block(pages, account_current());
+        if (!funded) {
+            account_sponsor_admitted(pages, payer);
+            unmarked -= 1ull << order;
+        }
         k->blk[i].pages = pages;
         k->blk[i].order = order;
         k->blk[i].pa    = page_to_pa(pages);

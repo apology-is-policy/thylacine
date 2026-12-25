@@ -220,7 +220,9 @@ unlock, perform resource work and either commit or roll back. Account destructio
 waits on explicit refs/reservations. Account ancestry is immutable. Quota-unit arithmetic and actual-page arithmetic remain separate,
 with checked 64-bit counters and no saturating refund that hides an underflow.
 Never acquire account locks while holding Burrow/VMA/driver locks; take charge tokens first,
-then mutate those structures, then settle outside their locks. Charge tokens
+then mutate those structures, then settle outside their locks. One exception (operator, 2026-12-25):
+the charge of a program's own allocation (section 16, step (f)) may take the tree lock under the
+address space's lock, `as->lock`, and under no other. Charge tokens
 carry their own references, so races cannot free their ledgers beneath rollback.
 A fixed maximum hierarchy depth 16 bounds one transaction; configuration rejects
 a deeper tree rather than silently flattening it. This is a proposed metadata
@@ -821,18 +823,19 @@ of memory. `retain_take` then runs under the tree lock, allocates nothing, uses 
 needs and leaves the rest to be freed outside. The claim stands before the reference is
 reachable; if the operation fails later, it is dropped by the three steps.
 
-The tree lock is a leaf and nothing takes it under a Burrow, VMA, handle-table or driver lock
-(section 6). Step 3 runs outside those locks too. An unmap drops its references under
-`as->lock` and learns only there which mappings go, so it cannot name their claims first. So a
-mapping carries its hold in its own descriptor, and a cut's tail piece shares it, which is why a
-mapping's claim is a hold at all. Only a mapping that can have a claim has room for one: `vma_alloc`
-asks whether the Burrow has been claimed, and the claim is taken before the mapping is made. What a
-removal leaves to be done after the unlock is one record of the remover's own, `struct vma_gone`:
-the Burrows that lost their last mapping, and the holds that did. `vma_gone_finish` frees the first
-and only then settles the second. No other thread can see that record, so nobody settles a claim
-while another is still freeing the pages, which is step 3 before step 2. (The first form of this
-was a list in the address space, searched by object at each removal. It cost half a second under
-`as->lock` for 32768 mappings, and it had to say whose each owed hold was.)
+The tree lock is a leaf and nothing takes it under a Burrow, handle-table or driver lock, nor under
+an address space's but for the charge of step (f) (section 6). Step 3 runs outside those locks too.
+An unmap drops its references under `as->lock` and learns only there which mappings go, so it cannot
+name their claims first. So a mapping carries its hold in its own descriptor, and a cut's tail piece
+shares it, which is why a mapping's claim is a hold at all. Only a mapping that can have a claim has
+room for one: `vma_alloc` asks whether the Burrow has been claimed, and the claim is taken before
+the mapping is made. What a removal leaves to be done after the unlock is one record of the
+remover's own, `struct vma_gone`: the Burrows that lost their last mapping, and the holds that did.
+`vma_gone_finish` frees the first and only then settles the second. No other thread can see that
+record, so nobody settles a claim while another is still freeing the pages, which is step 3 before
+step 2. (The first form of this was a list in the address space, searched by object at each removal.
+It cost half a second under `as->lock` for 32768 mappings, and it had to say whose each owed hold
+was.)
 
 The memberships of a chain are found in one walk of the unit's list, which holds one entry for each
 account on the chains of its holders. That is as long as the number of Procs sharing the object in the
@@ -946,42 +949,53 @@ capabilities, and have it allocate there. The gate would have to ask whether the
 debugger's own or below it. I-39 is binding, so that is the operator's to decide; until then a program
 that is confined against its will needs a namespace without `/proc`, which is what a container has.
 
-### Step (f), not built: a limit on what a program allocates for itself
+### Step (f): a limit on what a program allocates for itself
 
-Section 10 puts class-aware allocation in MM-2. After (e) a `CLASS_ALLOC` limit refuses what a server
-allocates for a program by voucher, and nothing refuses what the program takes itself: its page budget and the
-pool are asked, its account is not. A session or a sandbox is therefore confined by address space
-and not as one. The step is small, because one function charges every page of the pool to its
-account (`alloc_user_pages_for`), and its callers all have a refusal already, the pool's. Three charges
-stand beside it: a thread's pages and a child account's page (`CLASS_META`), and a program's own device
-memory (`dma_create_body` without a voucher).
+After (e) a `CLASS_ALLOC` limit refused what a server allocates for a program by voucher, and nothing
+refused what the program takes itself: its page budget and the pool were asked, its account was not. A
+session or a sandbox was therefore confined by address space and not as one.
 
-What it must be:
+`account_admit` is the one step: it asks the limits of the whole chain and charges the pages, or
+charges nothing. Four places call it, which are all the charges that are not a voucher's or a claim's:
 
-- **Only a limit that somebody set is asked**, at every level, as in (e). A chain without one is charged as
-  now, with no lock. A limit binds the system's programs as well; exemption is from the pool.
-- **Used and reserved are held against the limit together, in one step.** A voucher's reservation and a
-  program's own page must not both see the last room. Refused at one level, nothing is charged at any.
-- **The pool is asked last**, since a charge that finds it full reclaims first.
+| what is allocated | class | where |
+|---|---|---|
+| every page of the pool: heap, stack, page tables, map nodes, rings, pipes, large kernel buffers of a program | `CLASS_ALLOC` | `alloc_user_pages_for` |
+| a program's own device memory, without a voucher | `CLASS_ALLOC` | `dma_create_body` |
+| a thread's stack and slot | `CLASS_META` | `thread_new` |
+| the page of a child account | `CLASS_META` | `account_child_as` |
+
+- **Only a limit that somebody set is asked**, at every level, as in (e). A chain without one is charged
+  as before, by atomics and with no lock. A limit binds the system's programs as well; what they are
+  exempt from is the pool.
+- **Used and reserved are held against the limit together, in one hold of the tree lock** with the charge.
+  A voucher's reservation and a program's own page cannot both see the last room. Refused at one level,
+  nothing is charged at any.
+- **The pool is asked last**, since a charge that finds it full reclaims first, which a request past
+  somebody's limit should not set off. If the pool refuses, the charge is taken back. While it reclaims,
+  another request under the same limit can be refused for room that the first does not take in the end.
 - **A refusal is the pool's refusal to the caller**: `-ENOMEM`, or for a page fault what section 8
   leaves as it is, the end of the program.
+- **Device memory is asked for whole**, before its first block is allocated and zeroed.
 
-**The open question is where the tree lock is taken, and it is the operator's.** Most of these allocations are
-made with no lock held. A page fault, a fork's copy of the page map, the page tables and an attach
-allocate under the address space's lock, and section 6 says that no account lock is taken there: set the
-pages aside first, then take the lock, then settle. A fault does not know beforehand whether it takes one page
-or six (a map node, up to three tables). Set the most aside, and two threads near the limit refuse
-each other for pages that neither will use, and a refused fault ends the program. Set aside exactly
-what is needed, and the fault has to run, find out, let go and run again.
+**The tree lock is taken under `as->lock` here, and only here** (section 6's exception). A page fault,
+a fork's copy of the page map, the page tables and an attach allocate under the address space's lock. A
+fault does not know beforehand whether it takes one page or six (a map node, up to three tables). Set the
+most aside, and two threads near the limit refuse each other for pages that neither will use, and a
+refused fault ends the program. The tree lock is a leaf: a few loads and adds for at most 16 levels,
+interrupts off, nothing allocated and no lock taken inside, so no order can turn round.
 
-1. *Ask under the address space's lock (recommended).* The tree lock is a leaf: a few loads and adds for
-   at most 16 levels, interrupts off, nothing allocated and no lock taken inside, so no order can
-   turn round. It is exact, and only a program under a limit pays for it. Section 6's sentence would then say:
-   never under a Burrow or driver lock, and under an address space's only for this charge.
-2. *Keep the rule.* The fault runs with a purse of exactly the pages it was found to need, once more for each. Exact
-   as well; more code in the fault path, and a second run for each page near a limit and far from it.
-3. *Counters without a lock*, level by level, undone when a higher one refuses. No lock at all, and a small charge
-   can be refused because a large one that will be undone stands there for a moment. Not exact.
+**A limit that is set while a charge is on its way** binds the next one. The charge reads each level's
+limit without the lock, and one that found none is charged without it. If a limit lands in between, the
+charge stands above it, as it would had it been made a moment earlier: lowering a limit below what is in
+use is allowed, and net-new pages are refused from then on.
+
+**What a limit does not bind.** A file's pages and the nodes that index them are the system cache
+account's, whoever faulted them in (section 3), and nobody can limit that one: a program under a limit can
+still fill the cache, and the pool reclaims it. A page that a fork shares stays on the account that
+allocated it until the last sharer lets go, so a child under another account pays for its own copy and
+not for what it only reads. An exec that replaces a large image pays for both until the old one is
+gone, as it does in the pool.
 
 ## 17. MM-2c: vouchers
 

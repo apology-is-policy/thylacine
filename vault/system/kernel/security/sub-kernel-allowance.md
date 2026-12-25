@@ -14,7 +14,7 @@ locks: []
 abis: []
 design: ["docs/MENAGERIE.md section 4", "specs/allowance.tla"]
 created: 2026-08-02
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -165,7 +165,8 @@ p's allowance at p's next commit, before the re-check: the race a device
 removal wins, out of a test's reach otherwise. It is keyed on one Proc and
 spent once, so another Proc's create cannot consume it; arming NULL disarms.
 `hw_create_fault_arm_for_test(f, p)` lives beside it on the same terms: it arms
-one fault for p's next hardware create -- an allocation that fails, a PCI claim
+one fault for p's next hardware create -- an allocation that fails, the second of a DMA
+object's blocks that fails, a PCI claim
 table with no free slot, a transport that does not reset -- and
 `hw_create_fault_take_for_test(f)`, called at that step in `mmio_handle.c`,
 `irqfwd.c`, `dma_handle.c` and `pci_handle.c`, spends it for the current Proc

@@ -69,10 +69,14 @@ static bool account_payer_exempt(void) {
 VISIBLE_IF_KERNEL_TESTS
 struct MemoryAccount *account_child_as(struct MemoryAccount *parent, bool exempt) {
     if (parent->depth + 1u >= ACCOUNT_MAX_DEPTH) return NULL;
-    if (!capacity_charge(ACCOUNT_META_PAGES, exempt)) return NULL;
-    struct MemoryAccount *a = kmem_cache_alloc(g_account_cache, KP_ZERO);
+    if (!account_admit(parent, CLASS_META, ACCOUNT_META_PAGES)) return NULL;
+    struct MemoryAccount *a = NULL;
+    if (capacity_charge(ACCOUNT_META_PAGES, exempt)) {
+        a = kmem_cache_alloc(g_account_cache, KP_ZERO);
+        if (!a) capacity_uncharge(ACCOUNT_META_PAGES);
+    }
     if (!a) {
-        capacity_uncharge(ACCOUNT_META_PAGES);
+        account_refund(parent, CLASS_META, ACCOUNT_META_PAGES);
         return NULL;
     }
     a->incarnation = __atomic_fetch_add(&g_account_incarnation, 1u, __ATOMIC_RELAXED);
@@ -82,7 +86,6 @@ struct MemoryAccount *account_child_as(struct MemoryAccount *parent, bool exempt
     for (unsigned cls = 0; cls < ACCOUNT_CLASSES; cls++)
         a->limit[cls] = ACCOUNT_LIMIT_NONE;
     account_ref(parent);
-    account_charge(parent, CLASS_META, ACCOUNT_META_PAGES);
     return a;
 }
 
@@ -193,7 +196,7 @@ int account_set_limits(struct MemoryAccount *a, const u64 limit[ACCOUNT_CLASSES]
         }
     }
     for (unsigned cls = 0; cls < ACCOUNT_CLASSES; cls++)
-        a->limit[cls] = want[cls];
+        __atomic_store_n(&a->limit[cls], want[cls], __ATOMIC_RELAXED);
     spin_unlock_irqrestore(&g_account_tree_lock, s);
     return 0;
 }
@@ -312,6 +315,37 @@ void account_retain_refund(struct MemoryAccount *a, u64 pages) {
         __atomic_fetch_sub(&a->used[CLASS_RETAIN], pages, __ATOMIC_RELAXED);
 }
 
+// Whether every limit set on `a` or above it has room for `pages` beside what is used and set
+// aside there. The caller holds the tree lock.
+static bool chain_fits(const struct MemoryAccount *a, unsigned cls, u64 pages) {
+    for (; a; a = a->parent) {
+        if (!limit_fits(a, cls, account_used(a, cls) + a->reserved[cls], pages)) return false;
+    }
+    return true;
+}
+
+static bool chain_limited(const struct MemoryAccount *a, unsigned cls) {
+    for (; a; a = a->parent) {
+        if (__atomic_load_n(&a->limit[cls], __ATOMIC_RELAXED) != ACCOUNT_LIMIT_NONE) return true;
+    }
+    return false;
+}
+
+// Every charge of a chain with a limit is made under the tree lock, with the question, so two
+// cannot both take the last room. A refund takes no lock and can only make room. One look for a
+// limit without the lock is enough: where it sees none, this charge came before that limit.
+bool account_admit(struct MemoryAccount *a, unsigned cls, u64 pages) {
+    if (!chain_limited(a, cls)) {
+        account_charge(a, cls, pages);
+        return true;
+    }
+    irq_state_t s = account_tree_lock();
+    bool room = chain_fits(a, cls, pages);
+    if (room) account_charge(a, cls, pages);
+    account_tree_unlock(s);
+    return room;
+}
+
 // The caller holds the tree lock.
 static void unreserve(struct MemoryAccount *a, unsigned cls, u64 pages) {
     for (; a; a = a->parent) {
@@ -324,10 +358,8 @@ static void unreserve(struct MemoryAccount *a, unsigned cls, u64 pages) {
 }
 
 bool account_reserve(struct MemoryAccount *a, unsigned cls, u64 pages, bool exempt) {
-    bool room = true;
     irq_state_t s = account_tree_lock();
-    for (const struct MemoryAccount *up = a; up && room; up = up->parent)
-        room = limit_fits(up, cls, account_used(up, cls) + up->reserved[cls], pages);
+    bool room = chain_fits(a, cls, pages);
     for (struct MemoryAccount *up = a; up && room; up = up->parent)
         up->reserved[cls] += pages;
     account_tree_unlock(s);
@@ -389,10 +421,8 @@ static void sponsor_mark(struct page *head, struct MemoryAccount *a, u64 pages) 
     head->flags |= PG_SPONSORED;
 }
 
-void account_sponsor_block(struct page *head, struct MemoryAccount *a) {
-    u64 pages = 1ull << head->order;
-    account_charge(a, CLASS_ALLOC, pages);
-    sponsor_mark(head, a, pages);
+void account_sponsor_admitted(struct page *head, struct MemoryAccount *a) {
+    sponsor_mark(head, a, 1ull << head->order);
 }
 
 void account_sponsor_reserved(struct page *head, struct MemoryAccount *a) {

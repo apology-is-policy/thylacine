@@ -19,7 +19,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md"]
 created: 2026-09-23
-updated: 2026-11-04
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -41,7 +41,10 @@ is stopped on the way out, which is what the kernel suite cannot reach from a th
 no user memory. The account is shared with every other Proc while it runs, so a figure is
 asserted only where they cannot move it past the test ([[sub-kernel-accounts]]). Since MM-1c
 The tails leg's child also checks the environment and cwd its spawn named, and the parent prints what it reports. `account_control_legs` adds CHILD and SET_LIMITS from EL0, and spawns `capacity-probe
-account-child` under a new account, whose exit status names the fault.
+account-child` under a new account, whose exit status names the fault. Then a limit of 8 MiB on that
+account and `capacity-probe account-own` twice: it is refused a mapping of 8 MiB, has one of 1 MiB, and
+touches a reservation to within 16 pages of the limit. The first ends there with 0; the second goes on
+64 pages and dies of the fault, status 1, so that only the pages past the limit differ.
 
 ## Contract
 

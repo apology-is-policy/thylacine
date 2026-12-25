@@ -36,10 +36,12 @@ voucher_buggy_rest_to_number:Conserved
 voucher_buggy_close_gives_drawn:Conserved
 voucher_buggy_enter_after_end:NoneAfterEnd
 voucher_buggy_number_taken:OneNumber
+voucher_buggy_own_forgets_reserved:WithinLimit
 voucher_reach_home_again:NeverHomeAgain
 voucher_reach_outlived:NeverOutlived
 voucher_reach_anothers_now:NeverAnothersNow
-voucher_reach_full_twice:NeverFullTwice"
+voucher_reach_full_twice:NeverFullTwice
+voucher_reach_all_three:NeverAllThree"
 
 # A cfg nobody judges is a cfg nobody runs.
 for f in voucher*.cfg; do

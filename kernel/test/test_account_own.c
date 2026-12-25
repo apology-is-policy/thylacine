@@ -1,0 +1,360 @@
+// A limit on what a program allocates for itself, MM-2 step (f) (docs/SHARED-MEMORY-ACCOUNTING.md
+// section 16): account_admit and its four callers. What a voucher or a claim asks of a limit is
+// test_voucher.c's and test_retain.c's.
+#include "test.h"
+
+#include <thylacine/addrspace.h>
+#include <thylacine/allowance.h>
+#include <thylacine/burrow.h>
+#include <thylacine/dma_handle.h>
+#include <thylacine/errno.h>
+#include <thylacine/memaccount.h>
+#include <thylacine/page.h>
+#include <thylacine/proc.h>
+#include <thylacine/sched.h>
+#include <thylacine/smp.h>
+#include <thylacine/syscall.h>
+#include <thylacine/thread.h>
+#include <thylacine/types.h>
+#include <thylacine/vma.h>
+
+#include "../../arch/arm64/fault.h"
+#include "../../arch/arm64/gic.h"
+#include "../../arch/arm64/timer.h"
+#include "../../mm/phys.h"
+
+#define USED(a) account_used((a), CLASS_ALLOC)
+#define META(a) account_used((a), CLASS_META)
+#define HELD(a) account_reserved_for_test((a), CLASS_ALLOC)
+#define OWN_META 1u         // what an account costs the one above it, and the pool
+#define OC(c, msg) do { if (!(c)) { error = msg; goto done; } } while (0)
+
+// An account below another, and what the machine counted before them.
+struct own {
+    struct MemoryAccount *up, *a;
+    u64 metas, unpaired;
+    u32 pool;
+};
+static bool own_begin(struct own *o) {
+    *o = (struct own){ .metas = META(account_root()), .unpaired = account_unpaired(), .pool = capacity_pool_charged() };
+    o->up = account_child(account_root());
+    o->a  = o->up ? account_child(o->up) : NULL;
+    return o->a != NULL;
+}
+static const char *own_end(struct own *o, const char *error) {
+    if (!error && o->a && (USED(o->a) || USED(o->up) || HELD(o->a) || HELD(o->up) || META(o->a)))
+        error = "a charge is left on an account";
+    if (o->a) account_unref(o->a);
+    if (o->up) account_unref(o->up);
+    if (!error && META(account_root()) != o->metas) error = "an account is left";
+    if (!error && account_unpaired() != o->unpaired) error = "a refund had no charge";
+    if (!error && capacity_pool_charged() != o->pool) error = "a page is left on the pool";
+    return error;
+}
+static bool own_limit(struct MemoryAccount *a, unsigned cls, u64 pages) {
+    u64 lim[ACCOUNT_CLASSES];
+    for (unsigned c = 0; c < ACCOUNT_CLASSES; c++) lim[c] = ACCOUNT_LIMIT_NONE;
+    if (pages != ACCOUNT_LIMIT_NONE) lim[cls] = pages << PAGE_SHIFT;
+    return account_set_limits(a, lim) == 0;
+}
+static struct page *own_block(struct MemoryAccount *a, unsigned order, bool exempt) {
+    return alloc_user_pages_for(a, order, 0, exempt);
+}
+
+void test_account_own_pages_stop_at_the_limit(void) {
+    struct own o;
+    const char *error = NULL;
+    struct page *two = NULL, *more = NULL, *no = NULL;
+    OC(own_begin(&o), "two accounts");
+    OC(own_limit(o.a, CLASS_ALLOC, 4), "four pages");
+    OC((two = own_block(o.a, 1, false)) && (more = own_block(o.a, 1, false)), "are had in two blocks");
+    OC(USED(o.a) == 4u && USED(o.up) == 4u && capacity_pool_charged() == o.pool + 2u * OWN_META + 4u,
+       "and counted once at each level and in the pool");
+    OC(!(no = own_block(o.a, 0, false)), "a fifth is refused");
+    OC(!(no = own_block(o.a, 0, true)), "to a payer that the pool never refuses too");
+    OC(USED(o.a) == 4u && USED(o.up) == 4u && capacity_pool_charged() == o.pool + 2u * OWN_META + 4u,
+       "and charged nowhere");
+    free_pages(two, 1);
+    two = NULL;
+    OC(!(no = own_block(o.a, 2, false)) && USED(o.a) == 2u, "a block is refused whole");
+    OC((two = own_block(o.a, 1, false)), "what was freed may be had again");
+    free_pages(two, 1);
+    two = NULL;
+
+    // The limit of the account above binds this one, which has none of its own.
+    OC(own_limit(o.a, CLASS_ALLOC, ACCOUNT_LIMIT_NONE) && own_limit(o.up, CLASS_ALLOC, 3), "three for all below");
+    OC(!(no = own_block(o.a, 1, false)), "two more are over that");
+    OC(USED(o.a) == 2u && USED(o.up) == 2u, "and the account below was not charged for them");
+    // Lowered below what is used: that stays, and nothing is added.
+    OC(own_limit(o.up, CLASS_ALLOC, 1) && USED(o.a) == 2u && !(no = own_block(o.a, 0, false)), "one, and two are in use");
+    OC(own_limit(o.up, CLASS_META, 1) && (two = own_block(o.a, 1, false)), "another class's limit is not asked");
+done:
+    if (no) free_pages(no, no->order);
+    if (two) free_pages(two, 1);
+    if (more) free_pages(more, 1);
+    error = own_end(&o, error);
+    TEST_ASSERT(error == NULL, error);
+}
+
+void test_account_own_pages_see_what_is_set_aside(void) {
+    struct own o;
+    const char *error = NULL;
+    struct page *one = NULL, *no = NULL;
+    u64 aside = 0;
+    OC(own_begin(&o), "two accounts");
+    OC(own_limit(o.up, CLASS_ALLOC, 4), "four pages");
+    OC(account_reserve(o.a, CLASS_ALLOC, 3, true), "three are set aside for a voucher");
+    aside = 3;
+    OC(!(no = own_block(o.a, 1, false)), "two of its own would take the third");
+    OC((one = own_block(o.a, 0, false)), "one would not");
+    OC(!account_reserve(o.a, CLASS_ALLOC, 1, true), "and leaves nothing to set aside");
+    account_unreserve(o.a, CLASS_ALLOC, 3);
+    aside = 0;
+    OC(account_reserve(o.a, CLASS_ALLOC, 3, true), "until the three are given back");
+    aside = 3;
+done:
+    if (aside) account_unreserve(o.a, CLASS_ALLOC, aside);
+    if (one) free_pages(one, 0);
+    if (no) free_pages(no, no->order);
+    error = own_end(&o, error);
+    TEST_ASSERT(error == NULL, error);
+}
+
+// The limit is asked before the pool, whose refusal comes after a reclaim, and what the pool or
+// the allocator refuses is taken off the account again.
+static void own_never(void *arg) { (void)arg; }
+static u32 g_own_reclaims;
+static u32 own_reclaim(u32 npages) { (void)npages; g_own_reclaims++; return 0; }
+
+void test_account_own_limit_is_asked_before_the_pool(void) {
+    struct own o;
+    const char *error = NULL;
+    struct page *no = NULL;
+    struct Thread *t = NULL;
+    u32 parked = 0;
+    g_own_reclaims = 0;
+    capacity_reclaim_fn was = capacity_swap_reclaim_for_test(own_reclaim);
+    struct Proc *p = proc_alloc();
+    OC(own_begin(&o) && p, "two accounts and a Proc");
+    test_proc_adopt(p, o.a);
+    OC(own_limit(o.a, CLASS_ALLOC, 2), "two pages");
+    parked = capacity_pool_pages() - capacity_pool_charged();
+    capacity_pool_park_for_test(parked);
+    OC(!(no = own_block(o.a, 2, false)) && g_own_reclaims == 0u, "four are refused, and a full pool is not asked");
+    OC(!(no = own_block(o.a, 1, false)) && g_own_reclaims == 1u, "two are the pool's to refuse, after a reclaim");
+    OC(USED(o.a) == 0u && USED(o.up) == 0u, "and are not charged");
+    OC(own_limit(o.a, CLASS_ALLOC, ACCOUNT_LIMIT_NONE) && !(no = own_block(o.a, 0, false)) && USED(o.a) == 0u,
+       "nor without a limit");
+    OC(!account_child_as(o.a, false) && META(o.a) == 0u, "nor an account");
+    t = thread_create_with_arg(p, own_never, NULL);
+    OC(!t && META(o.a) == 0u, "nor a thread");
+done:
+    if (t) thread_free(t);
+    if (parked) capacity_pool_unpark_for_test(parked);
+    (void)capacity_swap_reclaim_for_test(was);
+    if (p) {
+        p->state = PROC_STATE_ZOMBIE;
+        proc_free(p);
+    }
+    if (no) free_pages(no, no->order);
+    error = own_end(&o, error);
+    TEST_ASSERT(error == NULL, error);
+}
+
+void test_account_threads_and_children_stop_at_the_meta_limit(void) {
+    struct own o;
+    const char *error = NULL;
+    struct Thread *t = NULL, *second = NULL;
+    struct MemoryAccount *c = NULL, *no = NULL;
+    struct Proc *p = proc_alloc();
+    OC(own_begin(&o) && p, "two accounts and a Proc");
+    test_proc_adopt(p, o.a);
+    OC(own_limit(o.a, CLASS_META, THREAD_POOL_PAGES + OWN_META), "a thread's pages and an account's");
+    OC((t = thread_create_with_arg(p, own_never, NULL)), "a thread");
+    OC(!(second = thread_create_with_arg(p, own_never, NULL)), "a second is refused");
+    OC(META(o.a) == (u64)THREAD_POOL_PAGES, "and not charged");
+    OC((c = account_child_as(o.a, true)), "an account");
+    OC(!(no = account_child_as(o.a, true)), "a second is refused, to a payer that the pool never refuses");
+    OC(META(o.a) == (u64)THREAD_POOL_PAGES + OWN_META, "and not charged");
+    thread_free(t);
+    t = NULL;
+    OC((no = account_child_as(o.a, true)), "what the thread gave back may be had again");
+done:
+    if (t) thread_free(t);
+    if (second) thread_free(second);
+    if (c) account_unref(c);
+    if (no) account_unref(no);
+    if (p) {
+        p->state = PROC_STATE_ZOMBIE;
+        proc_free(p);
+    }
+    error = own_end(&o, error);
+    TEST_ASSERT(error == NULL, error);
+}
+
+// What asks the current Proc's account runs in a Proc of its own, under `a`.
+static const char *(*volatile g_own_body)(struct MemoryAccount *a);
+static struct MemoryAccount *volatile g_own_account;
+static const char *volatile g_own_error;
+
+static void own_child(void *arg) {
+    (void)arg;
+    test_proc_adopt(current_thread()->proc, g_own_account);
+    g_own_error = g_own_body(g_own_account);
+    exits("ok");
+}
+static const char *own_run(const char *(*body)(struct MemoryAccount *a)) {
+    struct own o;
+    const char *error = NULL;
+    OC(own_begin(&o), "two accounts");
+    g_own_body = body;
+    g_own_account = o.a;
+    g_own_error = "the Proc did not get to its end";
+    int pid = rfork(RFPROC, own_child, NULL), status = -1;
+    OC(pid > 0 && wait_pid(&status) == pid, "a Proc");
+    error = g_own_error;
+done:
+    return own_end(&o, error);
+}
+
+static enum fault_result own_touch(struct Proc *p, u64 va) {
+    struct fault_info fi = { .vaddr = va, .ec = 0x24, .fsc = 0x07, .fault_level = 3,
+                             .from_user = true, .is_write = true, .is_translation = true };
+    return userland_demand_page(p, &fi);
+}
+
+// A first touch takes five: the page, the map's node and three tables. Refused at any of them,
+// the fault says what it says for want of memory, and the next try goes on from there.
+#define OWN_FIRST 5u
+#define OWN_LEN   (256u * (u64)PAGE_SIZE)
+static const char *own_faults(struct MemoryAccount *a) {
+    const char *error = NULL;
+    s64 va = -1;
+    struct Proc *p = proc_alloc();
+    OC(p, "a Proc to fault for");
+    u64 base = USED(a);
+    for (u64 room = 0; room < OWN_FIRST; room++) {
+        OC(own_limit(a, CLASS_ALLOC, ACCOUNT_LIMIT_NONE), "no limit");
+        va = sys_burrow_reserve_for_proc(p, OWN_LEN, VMA_PROT_RW, 0);
+        OC(va > 0 && USED(a) == base, "a reservation takes no page");
+        OC(own_limit(a, CLASS_ALLOC, base + room), "less than a first touch takes");
+        OC(own_touch(p, (u64)va) == FAULT_UNHANDLED_USER, "is refused");
+        OC(USED(a) <= base + room, "within the limit");
+        OC(own_limit(a, CLASS_ALLOC, base + OWN_FIRST), "as much as it takes");
+        OC(own_touch(p, (u64)va) == FAULT_HANDLED && USED(a) == base + OWN_FIRST, "is had, and no more");
+        OC(own_touch(p, (u64)va + PAGE_SIZE) == FAULT_UNHANDLED_USER, "the page beside it is not");
+        OC(own_limit(a, CLASS_ALLOC, base + OWN_FIRST + 1u) && own_touch(p, (u64)va + PAGE_SIZE) == FAULT_HANDLED,
+           "until there is room for one");
+        OC(sys_burrow_detach_for_proc(p, (u64)va, OWN_LEN) == 0 && USED(a) == base, "all of it comes back");
+        va = -1;
+    }
+done:
+    (void)own_limit(a, CLASS_ALLOC, ACCOUNT_LIMIT_NONE);
+    if (p) {
+        if (va > 0) (void)sys_burrow_detach_for_proc(p, (u64)va, OWN_LEN);
+        p->state = PROC_STATE_ZOMBIE;
+        proc_free(p);
+    }
+    return error;
+}
+void test_account_a_fault_stops_at_the_limit(void) {
+    const char *error = own_run(own_faults);
+    TEST_ASSERT(error == NULL, error);
+}
+
+// Two full blocks and one of four pages, for a buffer of three pages more than the two.
+#define OWN_DMA_SIZE  (2u * SKEIN_BLOCK + 3u * PAGE_SIZE)
+#define OWN_DMA_PAGES (2u * SKEIN_BLOCK_PAGES + 4u)
+static const char *own_device_memory(struct MemoryAccount *a) {
+    const char *error = NULL;
+    struct KObj_DMA *k = NULL;
+    int err = 0;
+    u64 base = USED(a), made = kobj_dma_live_count();
+    struct Proc *self = current_thread()->proc;
+    OC(own_limit(a, CLASS_ALLOC, base + OWN_DMA_PAGES - 1u), "a page less than it takes");
+    OC(!(k = kobj_dma_create_gpu_bo(OWN_DMA_SIZE, &err)) && err == -T_E_NOMEM && USED(a) == base, "is refused whole");
+    OC(own_limit(a, CLASS_ALLOC, base + OWN_DMA_PAGES), "what it takes");
+    static const enum hw_fault dry[] = { HW_FAULT_OOM, HW_FAULT_OOM_LATER };     // the first block, the second
+    for (u32 i = 0; i < 2u; i++) {
+        (void)hw_create_fault_arm_for_test(dry[i], self);
+        k = kobj_dma_create_gpu_bo(OWN_DMA_SIZE, &err);
+        OC(!hw_create_fault_arm_for_test(dry[i], NULL) && !k && err == -T_E_NOMEM, "without memory for a block");
+        OC(USED(a) == base && kobj_dma_live_count() == made, "is not charged");
+    }
+    OC((k = kobj_dma_create_gpu_bo(OWN_DMA_SIZE, &err)) && USED(a) == base + OWN_DMA_PAGES, "is had, and no more");
+    kobj_dma_unref(k);
+    k = NULL;
+    OC(USED(a) == base, "and comes back");
+done:
+    if (k) kobj_dma_unref(k);
+    (void)own_limit(a, CLASS_ALLOC, ACCOUNT_LIMIT_NONE);
+    return error;
+}
+void test_account_own_device_memory_is_asked_whole(void) {
+    const char *error = own_run(own_device_memory);
+    TEST_ASSERT(error == NULL, error);
+}
+
+// One page of room, one CPU that charges it and one that sets it aside. Whoever has it is
+// alone with it, and each has to have found it taken, or nothing here raced.
+#define RACERS    2u
+#define RACES     40000u
+#define RACE_WAIT_NS 2000000000ull
+static struct MemoryAccount *volatile g_race_a;
+static volatile bool g_race_exited[RACERS];
+static volatile u32  g_race_here, g_race_bad, g_race_had[RACERS], g_race_taken[RACERS];
+
+static void racer(void *arg) {
+    u32 id = (u32)(uintptr_t)arg, had = 0, taken = 0;
+    struct MemoryAccount *a = g_race_a;
+    __atomic_fetch_add(&g_race_here, 1u, __ATOMIC_ACQ_REL);
+    u64 born = timer_now_ns();
+    while (__atomic_load_n(&g_race_here, __ATOMIC_ACQUIRE) < RACERS && timer_now_ns() - born < RACE_WAIT_NS)
+        ;
+    for (u32 i = 0; i < RACES; i++) {
+        bool got = id ? account_reserve(a, CLASS_ALLOC, 1, true) : account_admit(a, CLASS_ALLOC, 1);
+        if (!got) { taken++; continue; }
+        had++;
+        if (USED(a) + HELD(a) != 1u) __atomic_fetch_add(&g_race_bad, 1u, __ATOMIC_RELAXED);
+        if (id) account_unreserve(a, CLASS_ALLOC, 1);
+        else    account_refund(a, CLASS_ALLOC, 1);
+    }
+    g_race_had[id] = had;
+    g_race_taken[id] = taken;
+    test_kthread_park_terminal(&g_race_exited[id]);
+}
+
+void test_account_one_page_has_one_owner(void) {
+    if (smp_cpu_online_count() < RACERS + 1u) return;   // the racers have a CPU each, and the suite one
+    struct own o;
+    const char *error = NULL;
+    struct Thread *t[RACERS] = { NULL };
+    OC(own_begin(&o), "two accounts");
+    OC(own_limit(o.up, CLASS_ALLOC, 1), "one page");
+    g_race_a = o.a;
+    g_race_here = g_race_bad = 0;
+    unsigned me = smp_cpu_idx_self(), ncpu = smp_cpu_count();
+    for (u32 i = 0; i < RACERS; i++) {
+        g_race_exited[i] = false;
+        g_race_had[i] = g_race_taken[i] = 0;
+        t[i] = test_kthread_create_with_arg(racer, (void *)(uintptr_t)i);
+        OC(t[i], "a racer");
+    }
+    for (u32 i = 0; i < RACERS; i++) {
+        unsigned peer = (me + 1u + i) % ncpu;
+        ready_on(peer, t[i]);
+        (void)gic_send_ipi(peer, IPI_RESCHED);
+    }
+    bool joined = true;
+    for (u32 i = 0; i < RACERS; i++)
+        if (!test_kthread_join_free(t[i], &g_race_exited[i])) joined = false;
+    if (!joined) return;                // the test has failed, and a racer may still use the accounts
+    OC(g_race_bad == 0u, "a page was charged and set aside at once");
+    for (u32 i = 0; i < RACERS; i++) {
+        OC(g_race_had[i] != 0u, "each has it at times");
+        OC(g_race_taken[i] != 0u, "and finds it taken at others");
+    }
+done:
+    error = own_end(&o, error);
+    TEST_ASSERT(error == NULL, error);
+}

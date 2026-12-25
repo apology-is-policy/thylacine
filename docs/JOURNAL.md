@@ -22,6 +22,19 @@ needed the operator.
 
 
 ---
+## 2026-12-25 (corona, 11:16Z-11:34Z): Mesa built with the paying client, and a limit that binds the program itself
+
+Opus 5.6. The operator answered twelve questions at 11:05Z to 11:12Z. This is the first two of them put to work, while the merged accounts branch waited for the Mac.
+
+**Mesa.** The rebuild was granted for an hour and took five minutes on the cloud builder. The builder's Mesa tree had fourteen changed files and ten new ones that no commit held; `git write-tree` on a copy of the index showed them to be patches 0010 to 0023 to the byte, and six files of macOS's own. So they were committed as they stood and 0024 to 0026 went on top, giving the tree that the series gives here (`311183f29`).
+
+Patch 0025 did not compile: `vn_device_memory.c` writes to the instance and never included its header. It had a test, fifteen planted faults and a review. The test takes the functions out of the file and brings its own declarations, so it could not see a missing one. Cured as 0027 (S29-478), which aux takes to main. Both archive sets have `warp_again` and the `fund=` word in them; no program linked from them has run in a guest.
+
+**Step (f).** A `CLASS_ALLOC` limit bound what a server allocated for a program and not what the program took itself. `account_admit` is the question and the charge in one hold of the tree lock, for the four charges that are neither a voucher's nor a claim's. The operator allowed the one exception it needs: that lock under an address space's, for a page fault. A chain without a limit takes no lock, as before.
+
+Seven kernel tests, nineteen planted faults (they compile; none has run), an action and two cfgs in `voucher.tla` (not run), and two legs of `capacity-probe` that put a real program under 8 MiB. **Nothing of this has booted.** Found while writing it: a kthread that allocates for a program charges the root, so it passes that program's limit by (S29-479, to be listed before the audit).
+
+---
 ## 2026-12-25 (aux): the kernel's half of switching off, and a limit that lets go again
 
 The Mac runner arc, station 6, on main cee73ed28. Opus 5.6. Quit in the Mac app presses the machine's power button. This is what the kernel does behind it; the programs wait for two answers of the operator's.

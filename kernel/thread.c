@@ -613,9 +613,9 @@ static void thread_pool_return(u32 pool, struct MemoryAccount *sponsor) {
 // A new thread of `proc` whose kernel memory `payer` is charged for, with the
 // fields every create shares set: the tid, the pool charge, the slot and the
 // stack, in that order, each undone if a later one fails. NULL when the id
-// space is spent, the pool refuses `payer`, or memory is short. kproc pays
-// nothing (its threads are the reserve's); an exempt payer is counted, never
-// refused, as in alloc_user_pages.
+// space is spent, a limit on `payer`'s account or the pool refuses, or memory is
+// short. kproc pays nothing (its threads are the reserve's); the pool counts an
+// exempt payer and never refuses it, as in alloc_user_pages.
 static struct Thread *thread_new(struct Proc *proc, struct Proc *payer) {
     // The tid first: a spent id space refuses before anything is allocated
     // (one a later failure burns is skipped, never reused).
@@ -623,12 +623,13 @@ static struct Thread *thread_new(struct Proc *proc, struct Proc *payer) {
     if (tid < 0) return NULL;
 
     u32 pool = (payer == kproc()) ? 0u : THREAD_POOL_PAGES;
-    if (pool && !capacity_charge(pool, proc_resource_exempt(payer))) return NULL;
     struct MemoryAccount *sponsor = pool ? payer->account : NULL;
-    if (sponsor) {
-        account_ref(sponsor);
-        account_charge(sponsor, CLASS_META, pool);
+    if (!account_admit(sponsor, CLASS_META, pool)) return NULL;
+    if (pool && !capacity_charge(pool, proc_resource_exempt(payer))) {
+        account_refund(sponsor, CLASS_META, pool);
+        return NULL;
     }
+    if (sponsor) account_ref(sponsor);
 
     struct Thread *t = kmem_cache_alloc(g_thread_cache, KP_ZERO);
     if (!t) {

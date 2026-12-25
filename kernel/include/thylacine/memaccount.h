@@ -1,11 +1,9 @@
-// The durable memory account, docs/SHARED-MEMORY-ACCOUNTING.md sections 3, 4 and 14.
+// The durable memory account, docs/SHARED-MEMORY-ACCOUNTING.md sections 3, 4, 14 and 16.
 //
-// At MM-1 an account only observes. Nothing here refuses an allocation or changes who
-// may map what; PROC_SHARED_MAP_MAX_PAGES and the capacity pool still decide, and a limit
-// is recorded and reported, not enforced. Charges land under whatever lock the allocator's
-// caller holds (as->lock in a fault), so they are atomics and never a lock. Section 6's
-// tree lock guards the limits today and takes the first reservation at MM-2, before those
-// locks, never under them.
+// A limit that somebody set refuses what would go past it: a program's own allocation
+// (account_admit), what is set aside for a voucher (account_reserve) and a claim on memory
+// that others allocated (retain.h). A chain on which nobody set one is charged by atomics
+// and with no lock. PROC_SHARED_MAP_MAX_PAGES and the capacity pool decide beside it.
 #ifndef THYLACINE_MEMACCOUNT_H
 #define THYLACINE_MEMACCOUNT_H
 
@@ -29,7 +27,9 @@ struct MemoryAccount {
     u32 depth;                      // the root's is 0
     u64 used[ACCOUNT_CLASSES];      // pages, this account's and every descendant's
     u64 reserved[ACCOUNT_CLASSES];  // pages set aside for a voucher; under the tree lock
-    u64 limit[ACCOUNT_CLASSES];     // bytes, ACCOUNT_LIMIT_NONE if unset; under the tree lock
+    // Bytes, ACCOUNT_LIMIT_NONE if unset. Written under the tree lock; account_admit looks without
+    // it for whether there is one at all.
+    u64 limit[ACCOUNT_CLASSES];
     // 9P fid slots charged to this account and every descendant: slots, not pages, so
     // outside the pool and the classes (section 15).
     u64 fids;
@@ -66,13 +66,18 @@ int account_set_limits(struct MemoryAccount *a, const u64 limit[ACCOUNT_CLASSES]
 // and a block freed at another order than it has.
 void account_charge(struct MemoryAccount *a, unsigned cls, u64 pages);
 void account_refund(struct MemoryAccount *a, unsigned cls, u64 pages);
+// The charge of a program's own allocation: account_charge, unless a limit set on `a` or above
+// it has no room for `pages` beside what is used and set aside there. Then false, with nothing
+// charged at any level. The caller asks the pool afterwards, if it does at all, and gives the
+// charge back when the pool or the allocator refuses. May be called under as->lock.
+bool account_admit(struct MemoryAccount *a, unsigned cls, u64 pages);
 // One fid slot on or off `a` and each ancestor, paired the same way. The count refuses
 // nothing, so an exempt payer's slot is charged like any other.
 void account_fid_charge(struct MemoryAccount *a);
 void account_fid_refund(struct MemoryAccount *a);
 // Section 6's tree lock, for retain.c, whose records it also guards. A leaf: nothing inside
-// allocates, frees, sleeps or takes another lock, and it is never taken under a Burrow, VMA,
-// handle-table or driver lock.
+// allocates, frees, sleeps or takes another lock. It is never taken under a Burrow, handle-table
+// or driver lock, and under an address space's only by account_admit.
 irq_state_t account_tree_lock(void);
 void account_tree_unlock(irq_state_t irq);
 // One level of a retention claim (retain.c), under the tree lock, which every claim is made
@@ -105,11 +110,12 @@ void account_count_unpaired(void);
 // capacity_pool_charged except while a block is landing or leaving.
 u64 account_pool_share(void);
 
-// The ledger's one way on and off a buddy block, keyed on its head page like PG_USER:
-// charges the whole block to `a`, holds a reference for as long as the block lives, and
-// free_pages hands it back. So an account outlives every Proc that used it until its
-// last page has really returned, which is section 4's orphan rule.
-void account_sponsor_block(struct page *head, struct MemoryAccount *a);
+// The ledger's one way on and off a buddy block, keyed on its head page like PG_USER. The
+// whole block, 1 << order pages of CLASS_ALLOC, is on `a` already (account_admit). It holds a
+// reference for as long as it lives, and free_pages hands both back. So an account outlives
+// every Proc that used it until its last page has really returned, which is section 4's orphan
+// rule.
+void account_sponsor_admitted(struct page *head, struct MemoryAccount *a);
 // The same for a raw block that `a` has reserved: its pages go from reserved to used in one
 // hold of the tree lock, so that no query and no admission counts them twice or not at all.
 // The pool has counted them since they were set aside, so the block is the pool's from here on.

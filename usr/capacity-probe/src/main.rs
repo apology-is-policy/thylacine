@@ -55,8 +55,14 @@ const EBADF: i64 = 9;
 const EACCES: i64 = 13;
 const EFAULT: i64 = 14;
 const EINVAL: i64 = 22;
+const ENOMEM: i64 = 12;
 const ESTALE: i64 = 116;
 const ENOSPC: i64 = 28;
+
+// What a program under a limit may have, how near it goes, and how far past it then tries.
+const OWN_LIMIT: u64 = 8 * MIB;
+const OWN_NEAR: u64 = 16;
+const OWN_PAST: u64 = 64;
 
 const RECORD: u64 = core::mem::size_of::<AccountQuery>() as u64;
 const SELF: i64 = ACCOUNT_SELF as i64;
@@ -490,11 +496,16 @@ fn spawn_under(
     told_handle: u64,
     told_incarnation: u64,
 ) -> i64 {
-    const NAME: &[u8] = b"capacity-probe";
     let mut argv = alloc::vec::Vec::new();
     argv.extend_from_slice(b"capacity-probe\0account-child\0");
     push_num(&mut argv, told_handle);
     push_num(&mut argv, told_incarnation);
+    spawn_with(handle, flags, expected, &argv)
+}
+
+// The same with a mode and two numbers of the caller's choice.
+fn spawn_with(handle: u32, flags: u32, expected: u64, argv: &[u8]) -> i64 {
+    const NAME: &[u8] = b"capacity-probe";
     // SAFETY: every field of TSpawnArgs is an integer, and zero is each one's default.
     let mut rec: AccountSpawn = unsafe { core::mem::zeroed() };
     rec.base.name_va = NAME.as_ptr() as u64;
@@ -824,6 +835,42 @@ fn account_control_legs(pool: u64) -> i64 {
     }
     ok("account-spawn-under");
 
+    // What the program takes itself is held to its account's limit. The first child stops just
+    // short of it, which shows that the second, one number away, dies of the pages past it.
+    lim = [ACCOUNT_LIMIT_NONE; ACCOUNT_CLASSES];
+    lim[CLASS_ALLOC as usize] = OWN_LIMIT;
+    let rc = t_account_set_limits(hi, made, &lim);
+    if rc != 0 {
+        return fail_rc("account-own-limit", rc, 0);
+    }
+    for (leg, past, want) in [
+        ("account-own-within", 0u64, 0i32),
+        ("account-own-past", OWN_PAST, 1),
+    ] {
+        let mut argv = alloc::vec::Vec::new();
+        argv.extend_from_slice(b"capacity-probe\0account-own\0");
+        push_num(&mut argv, OWN_LIMIT);
+        push_num(&mut argv, past);
+        let pid = spawn_with(h as u32, 0, made, &argv);
+        if pid <= 0 {
+            return fail_rc(leg, pid, 0);
+        }
+        let mut status = -1i32;
+        let reaped = unsafe { t_wait_pid_for(pid as i32, 0, &mut status) };
+        if reaped != pid || status != want {
+            return fail_num(leg, status as u32 as u64, want as u64);
+        }
+        let rc = t_account_query_of(hi, made, &mut q);
+        if rc != 0 || q.c[CLASS_ALLOC as usize].used != 0 {
+            return fail_num("account-own-refunds", q.c[CLASS_ALLOC as usize].used, 0);
+        }
+        ok(leg);
+    }
+    let rc = t_account_set_limits(hi, made, &[ACCOUNT_LIMIT_NONE; ACCOUNT_CLASSES]);
+    if rc != 0 {
+        return fail_rc("account-own-unlimited", rc, 0);
+    }
+
     // Behind a cwd tail and an env tail, where only the sum of the lower tails finds it. Joey
     // starts this program with no stdio, so a Command has nothing to inherit: it pipes all three.
     let mut cmd = Command::new("/bin/capacity-probe");
@@ -960,6 +1007,51 @@ fn account_child_mode(told_handle: u64, told_incarnation: u64, tails: bool) -> i
     0
 }
 
+// `capacity-probe account-own <limit> <pages past it>`, born under an account with that limit.
+// A fault that the limit refuses ends the program with status 1, so no check here answers 1.
+fn account_own_mode(limit: u64, past: u64) -> i64 {
+    let mut q = AccountQuery::default();
+    if t_account_query(&mut q) != 0 || q.c[CLASS_ALLOC as usize].limit != limit {
+        return 14;
+    }
+    // A mapping that is made whole says so; a smaller one, one variable away, is had.
+    if unsafe { t_burrow_attach(limit) } != -ENOMEM {
+        return 15;
+    }
+    let small = unsafe { t_burrow_attach(MIB) };
+    if small <= 0 || unsafe { t_burrow_detach(small as u64, MIB) } != 0 {
+        return 16;
+    }
+    // A reservation is free, and its pages are charged as they are touched.
+    let va = unsafe { t_burrow_reserve(2 * limit, RW, 0) };
+    if va <= 0 {
+        return 17;
+    }
+    let mut page = 0;
+    loop {
+        if t_account_query(&mut q) != 0 {
+            return 18;
+        }
+        // A touch takes a page, and now and then a table or a node of the map beside it.
+        if q.c[CLASS_ALLOC as usize].used + OWN_NEAR * PAGE > limit {
+            break;
+        }
+        if page * PAGE >= 2 * limit {
+            return 19;
+        }
+        unsafe { write_volatile((va as u64 + page * PAGE) as *mut u64, PATTERN | page) };
+        page += 1;
+    }
+    for more in 0..past {
+        unsafe { write_volatile((va as u64 + (page + more) * PAGE) as *mut u64, PATTERN) };
+    }
+    if past == 0 {
+        0
+    } else {
+        20
+    }
+}
+
 // `capacity-probe account-exec`: a handle that works, its flag cleared, then an exec told its
 // number. An exec closes control whatever the flag says.
 fn account_exec_mode() -> i64 {
@@ -1020,6 +1112,14 @@ pub extern "C" fn rs_main() -> i64 {
         return match (handle, incarnation) {
             (Some(h), Some(i)) => account_after_exec_mode(h, i),
             _ => 12,
+        };
+    }
+    if mode == Some(&b"account-own"[..]) {
+        let limit = args.next().and_then(parse_num);
+        let past = args.next().and_then(parse_num);
+        return match (limit, past) {
+            (Some(l), Some(p)) => account_own_mode(l, p),
+            _ => 21,
         };
     }
     if mode == Some(&b"account-child"[..]) {

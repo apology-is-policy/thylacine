@@ -9,7 +9,7 @@ guarded-by: [inv-i21, inv-i31, inv-i32, inv-i44, inv-i48]
 validated-by: [gate-smp, spec-thread-reap]
 locks: [lock-proc-threads, lock-proc-table]
 created: 2026-08-01
-updated: 2026-12-14
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -55,7 +55,8 @@ tid changes. Its old tid is retired, never reused.
 stack block and its slot: `THREAD_POOL_PAGES` = 5, four stack pages and the
 slot charged as a whole page though the slab packs two (both pinned by
 `_Static_assert`). `thread_new` is the one place every create takes, in order,
-the tid, the pool charge (`capacity_charge`, [[sub-kernel-mm-phys]]), the slot
+the tid, the charge to the payer's account (`account_admit`, which a limit on `CLASS_META`
+refuses, [[sub-kernel-accounts]]), the pool charge (`capacity_charge`, [[sub-kernel-mm-phys]]), the slot
 and the stack, undoing each on a later failure. Its band starts NORMAL, and
 `thread_link_into_proc_locked` writes INTERACTIVE for one joining the Proc warden
 designated as the compositor with fewer than two live ([[sub-kernel-sched]]), the one
@@ -65,8 +66,8 @@ A kthread charged to the compositor lives in kproc and stays NORMAL. The charge 
 `thread_create_kthread_for(owner, ...)`, whose thread lives in kproc and is
 charged to `owner` (the SQPOLL poller and a private ring's executor,
 [[sub-kernel-loom]]). kproc pays
-nothing, since its threads are reserve memory; an exempt payer is counted and
-never refused; a non-exempt one is refused at the pool's bound and the create
+nothing, since its threads are reserve memory; the pool counts an exempt payer and
+never refuses it; a non-exempt one is refused at the pool's bound and the create
 returns NULL with nothing charged. The thread keeps the count in `pool_pages`
 and returns it exactly once.
 

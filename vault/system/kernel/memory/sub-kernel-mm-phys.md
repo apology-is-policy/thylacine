@@ -9,7 +9,7 @@ guarded-by: [inv-i32]
 validated-by: [gate-smp, spec-capacity, gate-magazines-tsan]
 locks: [lock-buddy-zone, lock-magazine-set]
 created: 2026-08-01
-updated: 2026-11-12
+updated: 2026-12-25
 ---
 
 ## Shared-memory accounting review
@@ -136,7 +136,7 @@ batch. The bulk-op under one hold is the named lift
 so it is safe while peers allocate. It does not give a stable global
 count: a peer may refill its set the moment the drain lets go.
 
-**The account ledger (MM-1).** `alloc_user_pages` sponsors its block to the current account and `alloc_user_pages_for` to a named one. `free_pages` refunds it before clearing PG_USER, since the ledger reads that flag. `struct page` stays 48 bytes: `holder` is a union of `slab_cache` and `sponsor`, told apart by PG_SLAB and PG_SPONSORED. [[sub-kernel-accounts]]. `phys_block_pages_for_test` walks every frame so a test can hold the ledger to the blocks that exist, and `holder` is the one overlay in `struct page`, its flags saying which member it is.
+**The account ledger (MM-1, MM-2 step (f)).** `alloc_user_pages` sponsors its block to the current account and `alloc_user_pages_for` to a named one. The account is asked and charged first (`account_admit`), so a request past a limit reclaims nothing, and the charge goes back when the pool or the buddy refuses. `free_pages` refunds it before clearing PG_USER, since the ledger reads that flag. `struct page` stays 48 bytes: `holder` is a union of `slab_cache` and `sponsor`, told apart by PG_SLAB and PG_SPONSORED. [[sub-kernel-accounts]]. `phys_block_pages_for_test` walks every frame so a test can hold the ledger to the blocks that exist, and `holder` is the one overlay in `struct page`, its flags saying which member it is.
 
 ## Data structures
 
@@ -326,7 +326,7 @@ stay the cache's.
 Proc's cached text held the pool -- pool-charged, counted against no space,
 evicted only when 120 more distinct images pushed it out of the table -- so
 every later user allocation was refused while free-able memory existed).
-`capacity_set_reclaim(fn)` registers one function; `alloc_user_pages` asks
+`capacity_set_reclaim(fn)` registers one function (`capacity_swap_reclaim_for_test` puts another in its place for a test); `alloc_user_pages` asks
 it for the charge's SHORTFALL -- the pages that have to leave the pool for
 the charge to land, never 0 (`pool_shortfall`; the round-4 audit's F19: an
 exempt overshoot used to cost one full scan of the cache per PAGE, each under
