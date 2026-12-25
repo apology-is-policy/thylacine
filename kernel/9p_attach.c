@@ -328,7 +328,7 @@ static void attached_destroy_inner(struct p9_attached *a) {
 // what the other did. The caller's own reference keeps `a`.
 static void attached_let_go(struct p9_attached *a) {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    (void)image_cache_reclaim_dev(dev9p.dc, a->client->spoor_devno);
+    (void)image_cache_reclaim_dev(DEV9P_DC, a->client->spoor_devno);
 }
 
 // One holder less: was it the last? One too few would have a mounted session count as
