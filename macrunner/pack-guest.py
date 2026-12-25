@@ -96,14 +96,17 @@ def contains(path, words):
     return False
 
 
+WORDS = ("owner=", "not-for-people=", "builder-paths=", "test-secrets=")
+
+
 def ownerless(build, key):
     """Whether the pool with this key was baked without an owner. The word of the last bake counts only
     when the pool is that bake's: one that was cut short leaves its word beside the pool of the one before."""
     try:
         with open(os.path.join(build, CONTENTS)) as f:
-            said = [line for line in f.read().splitlines() if line.startswith(("owner=", "not-for-people="))]
+            said = [line for line in f.read().splitlines() if line.startswith(WORDS)]
         with open(os.path.join(build, LAST_KEY), "rb") as f:
-            return said == ["owner=none", "not-for-people="] and f.read() == key
+            return said == ["owner=none", "not-for-people=", "builder-paths=none", "test-secrets=none"] and f.read() == key
     except FileNotFoundError:
         return False
 

@@ -51,6 +51,12 @@ set(CMAKE_C_FLAGS_INIT   "${THYLACINE_COMMON} -isystem ${THYLACINE_SYSROOT}/incl
 set(CMAKE_CXX_FLAGS_INIT "${THYLACINE_COMMON} -isystem ${THYLACINE_SYSROOT}/include/c++/v1 -isystem ${THYLACINE_SYSROOT}/include")
 set(CMAKE_ASM_FLAGS_INIT "${THYLACINE_COMMON} -isystem ${THYLACINE_SYSROOT}/include")
 set(CMAKE_EXE_LINKER_FLAGS_INIT "-static")
+# tools/build.sh SOURCE_NAMES, given as in Toolchain-aarch64-pouch.cmake and for its reason.
+get_filename_component(_thylacine_repo "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+get_filename_component(_thylacine_repo_real "${_thylacine_repo}" REALPATH)
+get_filename_component(_thylacine_home_real "$ENV{HOME}" REALPATH)
+add_compile_options("-ffile-prefix-map=$ENV{HOME}=/build" "-ffile-prefix-map=${_thylacine_home_real}=/build"
+    "-ffile-prefix-map=${_thylacine_repo}=/thylacine" "-ffile-prefix-map=${_thylacine_repo_real}=/thylacine")
 # -DTHYLACINE_EXTRA_INCLUDES=<;-list>: more system include roots (JavaScriptCore takes the
 # in-repo JIT headers from usr/lib/thylajit). A normal variable rather than a _FLAGS_INIT
 # cache seed, so a reconfigure of an existing tree always sees the current list.

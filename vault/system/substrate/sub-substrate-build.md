@@ -23,6 +23,8 @@ code:
   - tools/test-configure.sh
   - tools/check-flag-words.py
   - tools/check-audit-rows.py
+  - tools/check-builder-paths.py
+  - tools/test-builder-paths.py
   - tools/check-doc-tables.sh
   - tools/check-test-registry.py
   - tools/check-test-dying-slots.py
@@ -254,6 +256,52 @@ it again, since a legacy variable that the caller had set wins over its symbol t
 `owner=none` then, and `owner=baked` otherwise, and `not-for-people=` with the switches of that list that were on.
 Beside the kernel and the ramfs `bc_say_whom` writes `<file>.for`, `people` or `developer` with the file's digest: the
 three can be of three builds, and `pack-guest.py` asks each.
+
+**No program of the image says on whose machine it was built, or where.** Panic messages, `__FILE__`, debug
+information and Go's line tables hold the paths of the sources, and an image had some 5,000 of them in its ramfs
+and 8,000 in the Go tree of its pool, each with the name of the account that built it. The source tree reads as
+`/thylacine` now and everything else in the builder's home as `/build`. `SOURCE_NAMES` has the maps for clang, each
+directory as it was given and as it is without links, since cargo takes its directory from the system and a shell
+remembers how it came there. `tools/pouch-clang` and the guest's three cmake toolchains have the same; the two for Pouch give them by
+`add_compile_options`, for CMake keeps `CMAKE_C_FLAGS_INIT` of a build directory's first configuration. The libraries that
+`meson` builds get them in the compiler's own words, and ICU and musl in their flags. The builds of
+`usr/` get them by `cargo --config`, which joins its array to the flags in `usr/.cargo/config.toml`; `RUSTFLAGS` in the
+environment would replace those, the linker script and the hardening among them. Go has `-trimpath`: the `go` command
+of the image then finds its GOROOT by its own place, which is what it did before, since the path built into it did not
+exist there. Only the cache at `/go-cache` is made without it, for a package's place in the cache follows from the
+flags, and the device's builds have none; it is warmed by the packages' names, since a program compiled for the
+purpose was the one entry with a path in it.
+
+`no_builder_paths` looks through what is staged with `tools/check-builder-paths.py`: the bytes of the files, the names
+of files and directories as the image has them, and what links point at. It looks at the kernel, at the ramfs before it
+is packed, and at the pool. Everything enters the pool by one of two functions. `pool_put` looks at a tree where it is
+staged. `pool_write` keeps a copy of each single file in `build/pool-files`, under the name that the file has in the
+pool, and writes the pool from that copy; the copies are looked at together at the end and removed, for many of the
+sources are temporary and gone by then. A directory is found when it stands whole: `/home/ann` is in `/home/ann=/build`
+and in `/home/ann/x`, and `/home/anna` is another one.
+
+An image for people (`FIRST_START=y`) is refused with one path in it, and so it is with the password or the imperium key
+of the test account michael, which stand in this repository (`--text`): a program that has them would log in as that user. At the end
+its pool's record says `builder-paths=none` and `test-secrets=none`, which `pack-guest.py` asks for, each by itself. A developer's image is made all the same and says which files have one: the clade
+takes hours to build, is mostly fetched and has no maps, and an image for people that is asked to have it is refused when
+it names the builder. What cannot be looked at goes into neither. The two
+Vulkan boot probes, which are fetched, are left out of an image for people. The look sees nothing in what is compressed or
+encrypted, and of directories it asks for the two only, so a fork or a cargo home outside both keeps its path. The other test
+secrets are words that stand in other texts too; joey alone has them, and has these two beside them.
+
+The maps are an input of what the build keeps. The sysroot says in `.source-names` which names it was compiled with and
+is stale with others; making it anew empties `build/pouch`, and all that was linked with it follows. The file has the
+names alone and not the directories they stand for, so a clone of `build/` in another worktree stays fresh. `/r1hello` is
+now compared with `libc.a` and with `libunwind.a`, both of which it holds: a new C++ runtime replaces `libunwind.a` without
+a new sysroot, and the program kept the old one.
+
+`tools/test-builder-paths.py` runs before every target but `clean`, with the checker's own test. It takes the names, `no_builder_paths`,
+the two ways into the pool and the look at the end out of `build.sh` and drives them against a stand-in for `stratum-fs`,
+for a tree inside the builder's home and for one outside it, each reached by a link. It reads the three toolchains with
+`cmake`, and in `build.sh` it refuses a compiler for the guest without the names, a third way into the pool, a call of
+the two that does not stop the bake when it fails, and anything between the look at the ramfs and its packing.
+`pool_write` refuses a file that comes behind the last look. `--mutants` plants a fault for each case and fails when a
+case has none that turns it red.
 
 `build/pool-contents` is the content record of the pool. The mint writes it
 fresh, and populate appends `payloads=` only after it has stat-verified each
