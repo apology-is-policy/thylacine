@@ -202,7 +202,8 @@ static struct test_case *current_test;   // defined with the runner, below
 // otherwise stops the suite. Every free of a kproc thread takes the lock
 // (test_kthread_forget, from thread_release before the Thread can be
 // recycled), so a Thread read under it is not a freed one. It nests outside a
-// CPU's run-tree lock (the sweep's walk) and inside none.
+// CPU's run-tree lock (the sweep's walk), and inside whatever an allocation of
+// user pages is made under (test_kthread_is_listed).
 #define TEST_KTHREADS_MAX 256u      // above test_kstack's largest batch (KST_N, 130)
 static spin_lock_t g_kthreads_lock = SPIN_LOCK_INIT;
 static struct {
@@ -254,6 +255,14 @@ void test_kthread_forget(struct Thread *t) {
         break;
     }
     spin_unlock_irqrestore(&g_kthreads_lock, s);
+}
+
+bool test_kthread_is_listed(const struct Thread *t) {
+    bool found = false;
+    irq_state_t s = spin_lock_irqsave(&g_kthreads_lock);
+    for (u32 i = 0; i < g_nkthreads && !found; i++) found = g_kthreads[i].t == t;
+    spin_unlock_irqrestore(&g_kthreads_lock, s);
+    return found;
 }
 
 u32 test_kthreads_listed(void) {
@@ -2145,6 +2154,7 @@ struct test_case g_tests[] = {
     { "account.threads_and_children_stop_at_the_meta_limit", test_account_threads_and_children_stop_at_the_meta_limit, false, NULL },
     { "account.a_fault_stops_at_the_limit", test_account_a_fault_stops_at_the_limit, false, NULL },
     { "account.own_device_memory_is_asked_whole", test_account_own_device_memory_is_asked_whole, false, NULL },
+    { "account.a_kernel_thread_names_the_payer", test_account_a_kernel_thread_names_the_payer, false, NULL },
     { "account.one_page_has_one_owner", test_account_one_page_has_one_owner, false, NULL },
     { "retain.an_alias_costs_nothing", test_retain_an_alias_costs_nothing, false, NULL },
     { "retain.a_parent_pays_for_the_union", test_retain_a_parent_pays_for_the_union, false, NULL },
@@ -5431,6 +5441,13 @@ void test_run_all(void) {
             uart_puts("ADDRSPACE-OVERREFUND ");
             if (!current_test->failed)
                 test_fail("an address space count was refunded past zero (see ADDRSPACE-OVERREFUND)");
+        }
+
+        // A kernel thread took pages and did not say whose they are, so no limit was asked.
+        if (account_unnamed_take_for_test() != 0u) {
+            uart_puts("ACCOUNT-UNNAMED ");
+            if (!current_test->failed)
+                test_fail("a kernel thread allocated user pages without naming an account (see ACCOUNT-UNNAMED)");
         }
 
         // A ticking secondary steals test threads (the #810 class), and a test

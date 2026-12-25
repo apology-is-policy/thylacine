@@ -1093,6 +1093,7 @@ bool thread_free_allowed(const struct Thread *t);
 // test.c): thread_release takes each kproc thread off it before the Thread can
 // be recycled, so an entry never names a freed one.
 void test_kthread_forget(struct Thread *t);
+bool test_kthread_is_listed(const struct Thread *t);
 #endif // KERNEL_TESTS
 
 // How many thread_free calls waited out an in-flight switch away from their

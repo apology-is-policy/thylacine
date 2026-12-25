@@ -41,7 +41,8 @@ struct MemoryAccount *account_root(void);
 // Section 3's bounded system cache account: shared file backing, which belongs to no
 // one who happened to fault it first.
 struct MemoryAccount *account_system_cache(void);
-// The current thread's Proc's account, or the root before there is a thread.
+// The current thread's Proc's account, or the root before there is a thread. A kernel thread
+// that works for a program names that program's account instead (alloc_user_pages_for).
 struct MemoryAccount *account_current(void);
 
 void account_init(void);            // after slub_init, before the first child
@@ -127,6 +128,9 @@ void account_release_block(struct page *head, unsigned order);
 struct MemoryAccount *account_child_as(struct MemoryAccount *parent, bool exempt);
 // Tests that break the pairing on purpose put the count back before the runner reads it.
 void account_unpaired_rewind_for_test(u64 count);
+// How often a kernel thread has asked for the current account since the last take. The runner
+// takes it after every test, and any at all fails that test.
+u32 account_unnamed_take_for_test(void);
 u64 account_used(const struct MemoryAccount *a, unsigned cls);
 u64 account_reserved_for_test(const struct MemoryAccount *a, unsigned cls);
 #endif

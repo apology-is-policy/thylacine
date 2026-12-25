@@ -32,7 +32,9 @@ Patch 0025 did not compile: `vn_device_memory.c` writes to the instance and neve
 
 **Step (f).** A `CLASS_ALLOC` limit bound what a server allocated for a program and not what the program took itself. `account_admit` is the question and the charge in one hold of the tree lock, for the four charges that are neither a voucher's nor a claim's. The operator allowed the one exception it needs: that lock under an address space's, for a page fault. A chain without a limit takes no lock, as before.
 
-Seven kernel tests, nineteen planted faults (they compile; none has run), an action and two cfgs in `voucher.tla` (not run), and two legs of `capacity-probe` that put a real program under 8 MiB. **Nothing of this has booted.** Found while writing it: a kthread that allocates for a program charges the root, so it passes that program's limit by (S29-479, to be listed before the audit).
+Seven kernel tests, nineteen planted faults (they compile; none has run), an action and two cfgs in `voucher.tla` (not run), and two legs of `capacity-probe` that put a real program under 8 MiB. **Nothing of this has booted.** Found while writing it: a kthread that allocates for a program charges the root, so it passes that program's limit by (S29-479).
+
+**S29-479, read at 11:38Z to 11:42Z: a hole that nothing goes through yet.** Every caller of `alloc_user_pages*` against every kernel thread there is (the console manager, the 9P poll pump, the Weft reaper, the Loom retirer, the 9P closers, a ring's poll thread, a private ring's executor): none reaches one. They take memory with `kmalloc`, which is on nobody's account (section 12). Nothing would have said so on the day one does, so a test kernel now counts it in `account_current` and the runner fails the test it happened in (`ACCOUNT-UNNAMED`). One test is its control, with three planted faults: eight tests and twenty-two faults in all, none of them run.
 
 ---
 ## 2026-12-25 (aux): the kernel's half of switching off, and a limit that lets go again

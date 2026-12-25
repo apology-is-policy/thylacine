@@ -172,9 +172,14 @@ because the claim walks the chain itself. Its holders are listed in [[sub-kernel
 
 1. A page table is sponsored by whoever faulted it, which is right: it dies with that
    space. A FILE Burrow's map nodes are the system cache's, through `pm.node_sponsor`.
-2. A kthread that allocates user pages for a Proc charges the root, since its Proc is
-   kproc, and so passes that Proc's limit by. `thread_create_kthread_for` already pays by its owner
-   for the thread itself. Not yet inventoried for pages (OPEN-BUGS S29-479).
+2. A kernel thread's Proc is kproc, whose account is the root, so user pages that one took for a
+   program without naming that program's account would pass its limits by. None does today: the
+   console manager, the 9P poll pump, the Weft reaper, the Loom retirer, the 9P closers, a ring's
+   poll thread and a private ring's executor were read on 2026-12-25 and reach no caller of
+   `alloc_user_pages*`. In a test kernel `account_current` counts a kernel thread that asks (the
+   boot thread and the suite's own threads aside), and the runner fails the test it happened in
+   (`ACCOUNT-UNNAMED`; the control is `account.a_kernel_thread_names_the_payer`). What these
+   threads take with `kmalloc` is on nobody's account: caveat 3.
 3. `kstack_alloc`, `proc_pgtable_create` and slabs are not sponsored. The thread's stack
    is in the ledger through its pool pages; the rest are section 12's metadata rows.
 

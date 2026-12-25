@@ -295,6 +295,34 @@ void test_account_own_device_memory_is_asked_whole(void) {
     TEST_ASSERT(error == NULL, error);
 }
 
+// A kernel thread has no account of its own. The suite's threads are on its list and are not
+// counted, so the one that stands for the kernel's own is taken off it.
+static volatile bool g_payer_exited;
+static struct MemoryAccount *volatile g_payer_found;
+static void payer_asks(void *arg) {
+    (void)arg;
+    g_payer_found = account_current();
+    test_kthread_park_terminal(&g_payer_exited);
+}
+
+void test_account_a_kernel_thread_names_the_payer(void) {
+    const char *error = NULL;
+    for (u32 own = 0; own < 2u; own++) {
+        g_payer_exited = false;
+        g_payer_found = NULL;
+        struct Thread *t = test_kthread_create_with_arg(payer_asks, NULL);
+        OC(t, "a thread");
+        if (own) test_kthread_forget(t);
+        ready(t);
+        if (!test_kthread_join_free(t, &g_payer_exited)) return;    // the test has failed
+        u32 counted = account_unnamed_take_for_test();
+        OC(g_payer_found == account_root(), "it is given the root");
+        OC(counted == own, own ? "the kernel's own is counted" : "the suite's is not");
+    }
+done:
+    TEST_ASSERT(error == NULL, error);
+}
+
 // One page of room, one CPU that charges it and one that sets it aside. Whoever has it is
 // alone with it, and each has to have found it taken, or nothing here raced.
 #define RACERS    2u

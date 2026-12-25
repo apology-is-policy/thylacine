@@ -758,6 +758,7 @@ void test_account_own_limit_is_asked_before_the_pool(void);
 void test_account_threads_and_children_stop_at_the_meta_limit(void);
 void test_account_a_fault_stops_at_the_limit(void);
 void test_account_own_device_memory_is_asked_whole(void);
+void test_account_a_kernel_thread_names_the_payer(void);
 void test_account_one_page_has_one_owner(void);
 void test_retain_an_alias_costs_nothing(void);
 void test_retain_a_parent_pays_for_the_union(void);

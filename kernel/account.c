@@ -44,9 +44,26 @@ static struct MemoryAccount g_account_system_cache = {
 struct MemoryAccount *account_root(void) { return &g_account_root; }
 struct MemoryAccount *account_system_cache(void) { return &g_account_system_cache; }
 
+#ifdef KERNEL_TESTS
+// A kernel thread's Proc is kproc, whose account is the root. So a page that one takes for a
+// program without naming that program's account passes every limit on it by. The suite's own
+// threads, the boot thread and those on its list, take pages for nobody.
+static u32 g_account_unnamed;
+static void count_unnamed(const struct Thread *t) {
+    if (t->proc == kproc() && t->tid != 0 && !test_kthread_is_listed(t))
+        __atomic_fetch_add(&g_account_unnamed, 1u, __ATOMIC_RELAXED);
+}
+u32 account_unnamed_take_for_test(void) {
+    return __atomic_exchange_n(&g_account_unnamed, 0u, __ATOMIC_RELAXED);
+}
+#else
+static inline void count_unnamed(const struct Thread *t) { (void)t; }
+#endif
+
 struct MemoryAccount *account_current(void) {
     struct Thread *t = current_thread();
     if (!t || !t->proc || !t->proc->account) return &g_account_root;
+    count_unnamed(t);
     return t->proc->account;
 }
 
