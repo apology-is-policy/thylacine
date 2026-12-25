@@ -331,7 +331,7 @@ The numbers are Linux's aarch64 numbering, which is the numbering of the
 packed wait word below, so the Pouch and phenotype boundary-lines pass them
 through unchanged. The table is `notes_death_signal` in `kernel/notes.c`,
 beside the note table whose terminating rows it covers; a note that cannot
-kill (`child_exit`, `tty:winch`, `tty:susp`, `tty:cont`, `sak`) has no signal
+kill (`child_exit`, `tty:winch`, `tty:susp`, `tty:ttin`, `tty:cont`, `sak`) has no signal
 there.
 
 A fault still announces itself on the console before the Proc dies:

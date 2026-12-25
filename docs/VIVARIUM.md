@@ -2605,6 +2605,7 @@ rather than new machinery:
 | `SIGCHLD` | `child_exit` | catchable; default ignore |
 | `SIGSEGV`/`SIGBUS`/`SIGILL`/`SIGFPE` | `snare:*` | never caught or ignored (a handler is refused); the fault ends the Proc |
 | `SIGHUP`/`SIGQUIT`/`SIGWINCH`/`SIGTSTP`/`SIGCONT` | `tty:*` | PTY-1 semantics |
+| `SIGTTIN` | `tty:ttin` | catchable; default stop (PTY-DESIGN 4.2, operator vote 2026-12-25) |
 | `SIGABRT` | none; a self-directed one ends the caller as `snare:abort` | default only; see below |
 | `SIGUSR1`, `SIGUSR2` | `usr1`, `usr2` | catchable; default terminate (operator vote 2026-11-02) |
 | `SIGALRM` | — | no note exists; see below |

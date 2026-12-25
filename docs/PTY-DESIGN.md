@@ -318,12 +318,61 @@ it is made whole before the group is judged, and an id is never used again.
 
 **Not here.** A new session at birth is not part of the vote, and a spawn that asks for one with
 `SPAWN_PERM_SESSION_HANGUP` may not carry this tail (`-T_E_INVAL`): a child that already leads a group cannot start a
-session, and the hangup would not be armed. Nor is a read from the background (vote 102), which will find
-the group and the terminal already right.
+session, and the hangup would not be armed. A read from the background is 4.2; it finds the group and the terminal already
+right.
 
 **The models.** `pty.tla` and `pty_stop.tla` have one foreground group, fixed for the whole run, and no birth. No action of
 theirs changes, so there is nothing to run again; what this section claims is held by the kernel tests `spawn_job.*` and
 `pts.interaction_wakes_for_a_birth`.
+
+### 4.2 A read from the background (operator votes 10, 11 and 12, 2026-12-25)
+
+**The defect.** A read of an empty terminal waited at ptyfs, and ptyfs gave the next bytes to the first read that waited,
+whoever had sent it. `^Z` stops `cat` in the kernel and leaves its read at the server, so the next line typed at the shell
+went to the stopped `cat`. A check at the start of a read does not cure that: this read started in the foreground.
+
+**The rule.** A program reads its controlling terminal only while its group is the foreground group, and no read that can
+take bytes waits at the server. The terminal's slave file says when it has bytes, as a socket's file does. A read goes:
+
+1. **Ask.** Is this the terminal that controls the caller's session, and is another group in the foreground? Then the read
+   is from the background, below. Any other terminal has no job control for this caller, and its read waits at the server
+   as before.
+2. **Read without waiting** (`P9_DATA_NOWAIT`). Bytes, end of input or an error is the answer.
+3. **Wait** for readiness, which takes nothing. The wait also ends when the Proc is continued after a stop, so a reader
+   resumed by `bg` stops again at once and not at the next key. Then from 1.
+
+`O_NONBLOCK` ends at 2 with EAGAIN. A death or a caught note ends 3, as it ends a poll.
+
+**A read from the background** posts the note `tty:ttin` (SIGTTIN, 21) to the caller's group, as `^Z` posts `tty:susp`:
+
+| The member | What happens |
+|---|---|
+| default | it stops; the parent's wait reports a stop by 21. The reader asks again when it is continued |
+| has a handler | the note; the reader's call ends with EINTR, or starts again if the handler says so |
+| reads its own notes | the note; the reader's call ends with EIO, for nothing would stop it from reading again |
+
+The read fails with EIO and posts nothing when the caller ignores the note, when the reading thread masks the `tty` family,
+or when the group is orphaned: nobody could continue it.
+
+**What ptyfs answers.** The slave file carries `P9_QTPOLL`. A Tread with `P9_DATA_READY` is the readiness request that
+`<n>ready` takes; `P9_DATA_NOWAIT` turns a wait into EAGAIN; any other mark but those of a long write is refused. A poll of
+the terminal itself is therefore true now. It used to say "ready" always.
+
+**A Loom read** is one request and cannot ask twice. One that would wait on the caller's controlling terminal is refused
+(EINVAL); with `P9_DATA_NOWAIT` it is asked once, at the submit, and a background one ends with EIO. A ring whose creator
+is gone has nobody to ask about, and is refused as from the background.
+
+**What is left open, and is the same on Linux.** A read that asked and is on its way when `^Z` arrives may still take bytes
+typed right behind the key. A stopped program has no such read: it is parked only after its request was answered.
+
+**The shell.** ut gives a background job the terminal as its input, and says `Stopped (tty input)` for a job that this
+stops.
+
+**Not here:** SIGTTOU, output from the background (off by default elsewhere too).
+
+**The model** is `specs/pty_read.tla`: a shell, a job, a server with a queue, keys, stop and continue. While the job is
+stopped no request of it that can take bytes is at the server, and a line typed at the shell goes to the shell. Its red
+configurations: a read that waits at the server; no second question after the wait; no end of the wait at a continue.
 
 ## 5. The userspace `ptyfs` server (PTY-2)
 
@@ -1128,4 +1177,5 @@ pts slave, so interactive `cat`-under-`^Z` does not work; the fix is a
 `SYS_READ`-on-a-pts-slave pgrp gate (task #18, a new kernel mechanism --
 scope the user should weigh). The E2E + LS-CI drive `sleep` (no terminal
 read), exercising the full stop / re-stop / bg / fg / interrupt cycle
-without depending on TTIN.
+without depending on TTIN. **Answered 2026-12-25: 4.2.** A gate on the read
+alone is half of it, since the read that steals began in the foreground.

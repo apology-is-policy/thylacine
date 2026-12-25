@@ -392,8 +392,8 @@ TIOCGWINSZ/TIOCSWINSZ and serves them on the CONSOLE only (gated by the unforgea
   C2-k1c is a Linux-phenotype enabler exclusively.
 - **C2-k3 (the follow-on):** the Linux job-control ioctls
   {TIOCSPGRP/TIOCGPGRP/TIOCSCTTY} -> the existing native `pts_tty_*` cores, for a
-  phenotype `bash`'s fg/bg/^Z. NOT required for the substrate MVP. (SIGTTIN/SIGTTOU
-  foreground-read arbitration is absent at every layer -- a separate v1.0 gap.)
+  phenotype `bash`'s fg/bg/^Z. NOT required for the substrate MVP. (SIGTTIN is
+  PTY-DESIGN 4.2; SIGTTOU is absent at every layer.)
 
 **Audit posture (both are audit-trigger surfaces -- the vivarium phenotype branch,
 I-43, plus the pts seam).** A phenotype ioctl must not reach a pts the fd does not

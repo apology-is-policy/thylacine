@@ -1001,7 +1001,7 @@ Two delivery paths consume the same queue; **every posted non-`kill` note is con
 | `pipe` | 2 | kernel-synthetic on write to closed pipe peer | yes | `exits("pipe")` if unmasked+unhandled (#237 as-built: `PROC_FLAG_PIPE_TERMINATE_PENDING`); the native runtimes (libthyla-rs / libt / Go rt0) **and** musl mask `NOTE_BIT_PIPE` at startup, so a program's observable default is EPIPE-not-death |
 | `child_exit` | 3 | kernel-synthetic on child `exits()` | yes | ignored (#15, `NOTE_DFL_IGNORE`: `SIGCHLD`'s POSIX default) |
 | `snare:*` | 4 | kernel-synthetic at an EL0 fault | no: the fault ends the Proc; the bit is reserved (ERRORS.md) | `exits("snare:...")` at the fault |
-| `tty:*` | 5 | kernel-synthetic (the PTY line discipline and job control) | yes | per note: `tty:quit`/`tty:hup` terminate, `tty:susp` stops, `tty:winch`/`tty:cont` are ignored |
+| `tty:*` | 5 | kernel-synthetic (the PTY line discipline and job control) | yes | per note: `tty:quit`/`tty:hup` terminate, `tty:susp` and `tty:ttin` (a read from the background, PTY-DESIGN 4.2) stop, `tty:winch`/`tty:cont` are ignored |
 | `sak` | 6 | kernel-synthetic (the secure attention key, IM-1) | yes | ignored |
 | `term` | 7 | `SYS_POSTNOTE` (`SIGTERM` from Pouch and the Linux phenotype) | yes | `exits("term")`, the death recorded as `SIGTERM` (operator vote 2026-10-13) |
 | `usr1` | 8 | `SYS_POSTNOTE` (`SIGUSR1` from Pouch and the Linux phenotype) | yes | `exits("usr1")`, the death recorded as `SIGUSR1` (operator vote 2026-11-02) |

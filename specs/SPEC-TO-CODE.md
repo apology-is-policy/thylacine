@@ -1411,6 +1411,31 @@ load-bearing invariant is I-9's deferred poll-wake (`cons_poll.tla`), not I-20.
 | `SlaveSleep` / `MasterSleep` (a reader parks on empty-but-open) | `server.rs::Conn::h_read` — `RecvOutcome::WouldBlock` → a `PendingRead` parks (`Disp::Deferred`); `Conn::poll_reads` at the serve-loop top re-drains + delivers the held `Rread` | `NoStuckMasterReader`/`SlaveCanRead` (the I-9 family): ptyfs is single-threaded, a ring fills only via a serviced frame, so every parked read is re-checked before the loop parks. |
 | `CloseMaster` / `CloseSlave` (an endpoint fully closes) | `server.rs::Conn::close_endpoint` at every opened-endpoint drop (`fid_clunk` / `fid_set` / `teardown` / `drop_all_fids` — a dying emulator connection IS carrier loss); `ring_drain`'s `other_open == 0` arm returns `Eof` only on an EMPTY ring | drain-then-EOF as above. The `CloseMaster` → `tty:hup` raise (PTY-2d): `open_dec` reports the `n_master` 1→0 edge and `close_endpoint` raises `TTY_SIG_HUP` before the unref. `HupAtMostOnce` is BY CONSTRUCTION — exactly one master fd per pts can ever exist (mint-only; no walk resolves a master path; 9P forbids walking FROM an opened fid; a walk to an existing newfid is rejected), so the edge fires at most once per pts lifetime. |
 
+## pty_read.tla -- whose line it is when a job reads the terminal (2026-12-25, `dec-2026-12-25-background-read`)
+
+Status: **TLC all cfgs as claimed (2026-12-25), written before the mechanism** (PTY-DESIGN 4.2). A server with one
+queue, a shell, a job with one reader.
+
+| Spec | Code |
+|---|---|
+| `Ask` | `pts_reader_of` under `g_pts_lock`, from `dev9p_read` and `dev9p_read_tty` |
+| `Send` / `Answer` | the read with `P9_DATA_NOWAIT` in `dev9p_read_tty`; ptyfs's answer to it |
+| `WaitEnds` | `poll_readable` in `kernel/poll.c`: ready, hung up, or `Thread.job_continued` |
+| `Bg` / `Fg` set `again` | `proc_job_resume_one_locked` sets `job_continued` on every thread and wakes every sleeper |
+| the job stops at `Ask` | `proc_job_read_behind`: the fan of `tty:ttin`, then the reader's own park |
+| `HeldAnswer` (only under `BUGGY_WAITS_AT_SERVER`) | what ptyfs's `poll_reads` did with a read that waited |
+
+| Config | Checked | Result | Distinct |
+|---|---|---|---|
+| `pty_read.cfg` | `TypeOk`, `NoTheft` | clean | 2141 |
+| `pty_read_liveness.cfg` | safety + `BehindStops` + `JobReads` | clean | 2141 |
+| `pty_read_window.cfg` | `Window` | red on purpose | -- |
+| `pty_read_buggy_waits_at_server.cfg` | `NoTheft` | violation | -- |
+| `pty_read_buggy_asks_once.cfg` | `NoTheft` | violation | -- |
+| `pty_read_buggy_no_wake_on_cont.cfg` | `BehindStops` | violation | -- |
+
+`specs/check-pty-read.sh` checks every verdict.
+
 ## pty_stop.tla — PTY-1f (the job-control stop OWNERSHIP; the debug_stop.tla sibling, LANDED)
 
 A focused SIBLING of `debug_stop.tla` (NOT an extension — `debug_stop`'s cfgs
