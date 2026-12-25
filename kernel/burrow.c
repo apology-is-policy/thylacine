@@ -1189,9 +1189,9 @@ void burrow_ref(struct Burrow *v) {
     spin_unlock(&v->lock);
 }
 
-void burrow_note_offered(struct Burrow *v) {
+void burrow_note_written_past(struct Burrow *v) {
     spin_lock(&v->lock);
-    v->offered = true;
+    v->written_past = true;
     spin_unlock(&v->lock);
 }
 

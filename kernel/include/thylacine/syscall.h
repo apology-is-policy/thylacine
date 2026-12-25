@@ -1552,6 +1552,8 @@ enum {
     //                  semantics); each registered handle is resolved + its
     //                  rights snapshotted (the I-30 submit-time-pin substrate).
     //                  LOOM_REGISTER_BUFFERS -> a struct loom_buf_reg[nargs].
+    //                  A block with a registered buffer is shared by no fork from
+    //                  then on, sealed or not: the ring writes it past the mapping.
     //   x3 = nargs   : 0..LOOM_MAX_REG_HANDLES (or LOOM_MAX_REG_BUFFERS).
     // -EBADF: loom_fd names no ring (closed, or not a Loom), or a listed fd is
     // not open or not a Spoor. -EFAULT: the array is unreadable. A dev9p
@@ -1726,7 +1728,9 @@ enum {
     //   session this Proc serves, or that relays it (SYS_WEFT_MAP). Needs CAP_HW_CREATE, because the registry is
     //   small and global. -1 on: NULL Proc / no CAP_HW_CREATE /
     //   ring_va not an ANON-Burrow VMA start / ring_size != the Burrow size /
-    //   an exec mapping / a full registry.
+    //   a mapping that is not the whole region, or that the caller may not write
+    //   (so no executable one) / a full registry. A block offered here is shared by
+    //   no fork from then on, sealed or not.
     SYS_WEFT_SHARE = 81,   // arg: ring_va (x0), ring_size (x1)
 
     // SYS_WEFT_MAP(data_fd, hint_va) -> ring_va / -1  (Weft-6a-2;

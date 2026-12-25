@@ -393,7 +393,7 @@ void test_exec_vma_refused_says_enomem(void) {
         TEST_EXPECT_EQ(rc, -(int)T_E_NOMEM, "a refused Vma says ENOMEM");
     }
     TEST_EXPECT_EQ(refused, 4u, "two segments, the stack and its guard each asked for one");
-    TEST_ASSERT(best_effort <= 1u, "only the vDSO may refuse and exec go on");
+    TEST_EXPECT_EQ(best_effort, 1u, "the vDSO, and nothing else, may refuse and exec go on");
 }
 
 // The same on the file's arm, the one sys_execve takes, where a -1 reads as EINVAL. Text
@@ -429,7 +429,7 @@ void test_exec_load_vma_refused_says_enomem(void) {
     (void)image_cache_evict_idle_for_test();
     spoor_clunk(exe);
     TEST_EXPECT_EQ(refused, 5u, "three segments, the stack and its guard each asked for one");
-    TEST_ASSERT(best_effort <= 1u, "only the vDSO may refuse and the load go on");
+    TEST_EXPECT_EQ(best_effort, 1u, "the vDSO, and nothing else, may refuse and the load go on");
 }
 
 void test_exec_setup_smoke(void) {

@@ -370,7 +370,9 @@ a run with no whole record: EIO), `9p_client.loom_readdir_refusal_cancels_chain`
 
 The registered buffer's kernel address is taken from the backing region's
 direct-map base rather than the user virtual address, so the pin survives the
-caller unmapping its own view.
+caller unmapping its own view. For the same reason sealing the mapping stops no write of the
+ring: a registered block, and the ring's own, are marked `written_past`, and a fork refuses to
+share them ([[sub-kernel-burrow]]; `loom.a_block_it_writes_is_not_forked`).
 
 **A READ's or a WRITE's offset passes the gates of the synchronous calls.** One that
 runs past `INT64_MAX` is EINVAL. An offset mark (`P9_DATA_ASK` and above, NET-DESIGN

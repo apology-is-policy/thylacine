@@ -898,6 +898,31 @@ void test_mycelium_ends_with_the_makers_handle(void) {
     TEST_ASSERT(clean, "nothing is left, each time");
 }
 
+// A move is no close: what was offered over the end waits on, and a child born after the
+// move pays for what its parent does.
+void test_mycelium_a_moved_end_keeps_its_offers(void) {
+    enum { AT = 40 };
+    struct my_books before = my_read();
+    struct my_two s;
+    struct Proc *kid = my_proc(100);
+    const bool fix = my_two_make(&s, 100, 100) && kid;
+    const hidx_t w = fix ? (hidx_t)sys_waterhole_for_proc(s.a, 2 * PAGE_SIZE, 0) : -1;
+    const u64  n     = fix ? (u64)my_offer(s.a, s.ea, w, MY_R) : 0;
+    const int  moved = fix ? handle_move_to(s.a, s.ea, AT, false) : -1;
+    const bool waits = mycelium_offers_live() == before.offers + 1;
+    const bool held  = fix && my_held(s.a, 3);
+    if (fix) (void)handle_table_copy_into(kid, s.a);
+    const bool born  = fix && my_held(kid, 3);
+    const s64  got   = fix ? my_take(s.b, s.eb, n, 1) : -1;
+    my_end(kid);
+    my_two_end(&s);
+
+    TEST_ASSERT(fix && w >= 0 && n == 1, "an end, and a file of two pages offered over it");
+    TEST_ASSERT(moved == AT && waits && got >= 0, "the end has another number, and its offer is there to be taken");
+    TEST_ASSERT(held && born, "three pages, for the Proc and for its child");
+    TEST_ASSERT(my_books_are(&before), "nothing is left");
+}
+
 void test_mycelium_ends_with_the_receiving_end(void) {
     struct my_books before = my_read();
     struct my_two s;

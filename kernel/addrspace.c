@@ -375,8 +375,8 @@ static bool clone_one_vma(struct AddrSpace *dst, bool exempt,
         // R) into every address space by exec_map_vdso, so without this arm
         // addrspace_clone refuses every REAL fork and succeeds only on the
         // synthetic spaces the unit tests build for themselves.
-        // Nor may another space, which it can once this one has offered it for a share.
-        if ((vma_prot_max(src_vma) & VMA_PROT_WRITE) || backing->offered) return false;
+        // Nor may anything write it past the mapping, a share's guest or an I/O ring.
+        if ((vma_prot_max(src_vma) & VMA_PROT_WRITE) || backing->written_past) return false;
         // The other such block is an executable segment no file page can back, which
         // its space paid for (exec_segment_whole). The child holds it as well, after
         // the parent has gone too: it pays the same, as for its COW pages below. The

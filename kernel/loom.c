@@ -331,6 +331,7 @@ static struct Loom *loom_create_layout(u32 sq_entries, u32 cq_entries, bool exem
     rendez_init(&l->sqpoll_park);            // Loom-4c SQPOLL park (no kthread until loom_start_sqpoll)
     rendez_init(&l->sqpoll_join);            // the join Rendez loom_free blocks on
     l->ring     = r;
+    burrow_note_written_past(r);             // the completions, sealed mapping or not
     // The ring Burrow is anonymous + physically contiguous (alloc_pages chunk);
     // its direct-map base is stable for the Burrow's lifetime (the Loom holds a
     // handle_count ref so the pages are never freed under us). exec.c sets the
@@ -1400,6 +1401,7 @@ static int loom_resolve_buf(struct Proc *p, const struct loom_buf_reg *b,
     out->kva    = base + boff;
     out->len    = (u32)len;
     out->_pad   = 0;
+    burrow_note_written_past(vma->burrow);   // in this as->lock hold: no fork may come between
     burrow_ref(vma->burrow);     // the table's pin (released at re-register / loom_unref)
     return 0;
 }

@@ -393,10 +393,11 @@ int main(void) {
 
 	// --- no descriptor left: a name can still be made, renamed and removed, and one
 	//     free descriptor is enough to create a file ---
-	static int full[8192];
+	enum { MOST = 32768 };	/* more than any process may have, a system service too */
+	static int full[MOST];
 	int nfull = 0, last = open("u216", O_WRONLY | O_CREAT, 0644);
 	if (last < 0 || close(last) != 0) return fail("full", "create u216");
-	while (nfull < 8192 && (last = dup(1)) >= 0) full[nfull++] = last;
+	while (nfull < MOST && (last = dup(1)) >= 0) full[nfull++] = last;
 	int full_errno = errno;
 	int ctl = open("b.txt", O_RDONLY), ctl_errno = errno;
 	int mk = mkdir("n216", 0755), mk_errno = errno;

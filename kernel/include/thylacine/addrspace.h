@@ -376,7 +376,9 @@ void addrspace_destroy(struct AddrSpace *as);
 //                          One whose ceiling excludes it can never be written by
 //                          either side -- the ceiling is what makes read-only
 //                          permanent now that burrow_protect exists (B-1a) -- and
-//                          is SHARED, on exactly the FILE reasoning above. The
+//                          is SHARED, on exactly the FILE reasoning above, unless
+//                          something writes it past the mapping (written_past: a
+//                          share's guest, an I/O ring): then it is REFUSED. The
 //                          vDSO clock page is this case, and it is in EVERY
 //                          address space, so without the read-only arm no real
 //                          fork clones at all (#136).

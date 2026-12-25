@@ -92,8 +92,9 @@ void kmem_cache_destroy(struct kmem_cache *c);
 void *kmem_cache_alloc(struct kmem_cache *c, unsigned flags);
 
 #ifdef KERNEL_TESTS
-// Refuse the calling thread's allocation from the cache named `name`, once, after
-// `skip` that succeed. Another thread's allocations are not touched.
+// Refuse the calling thread's allocation from the cache named `name`, or from one of its
+// kinds (`name` "vma": also "vma-block"), once, after `skip` that succeed. Another thread's
+// allocations are not touched.
 void kmem_cache_test_refuse(const char *name, u32 skip);
 // Whether the refusal fired. Disarms it either way.
 bool kmem_cache_test_refused(void);

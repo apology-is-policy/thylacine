@@ -94,6 +94,8 @@ fn read_all(path: &str) -> Option<Vec<u8>> {
 }
 
 const EMFILE: i64 = -24;
+// More numbers than any process may have, a system service (as joey's child is) too.
+const MOST: usize = 32768;
 
 // What a one-step walk-and-open with OTRUNC of B answers with the table full, and
 // the dup that filled it.
@@ -111,10 +113,10 @@ fn no_number_left() -> Option<(i64, i64)> {
     if dir < 0 {
         return None;
     }
-    let mut taken = Vec::with_capacity(1024);
+    let mut taken = Vec::new();
     let last = loop {
         let fd = unsafe { libthyla_rs::t_dup(dir, libthyla_rs::T_RIGHT_READ) };
-        if fd < 0 || taken.len() >= 1024 {
+        if fd < 0 || taken.len() >= MOST {
             break fd;
         }
         taken.push(fd);

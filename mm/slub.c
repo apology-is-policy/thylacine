@@ -257,7 +257,7 @@ static bool refuse_this(const struct kmem_cache *c) {
     if (!name || current_thread() != g_refuse_thread) return false;
     const char *a = name, *b = c->name;
     while (*a && *a == *b) { a++; b++; }
-    if (*a != *b) return false;
+    if (*a || (*b && *b != '-')) return false;
     if (g_refuse_skip) { g_refuse_skip--; return false; }
     g_refuse_fired = true;
     __atomic_store_n(&g_refuse_name, NULL, __ATOMIC_RELEASE);

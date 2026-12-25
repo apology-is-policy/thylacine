@@ -262,6 +262,11 @@ fn a_closed_port_is_told_once_and_only_to_the_connected() {
     assert_eq!(t.send(0, None, b"x", &HOST), Ok(Way::Done));
     let l = t.level(0);
     assert!(l.failed && l.readable);
+    // A read that already has bytes to answer with leaves it for the next.
+    assert_eq!(
+        t.recv_rest(0, &mut [0; 4], false, false),
+        Recv::Fail(E_CONNREFUSED)
+    );
     assert_eq!(
         t.recv(0, &mut [0; 4], false, false),
         Recv::Fail(E_CONNREFUSED)

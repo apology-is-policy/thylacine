@@ -216,11 +216,12 @@ void test_weft_syscall_share(void) {
 // can no more be shared by a fork as a block that nobody writes.
 void test_weft_share_gives_what_it_has(void) {
     struct Proc *netd = make_proc();
-    TEST_ASSERT(netd != NULL && vdso_clock_burrow() != NULL, "a Proc, and the clock page");
-    netd->caps = CAP_HW_CREATE;
+    struct Proc *other = make_proc();       // the clock page alone, so that no fork below meets it
+    TEST_ASSERT(netd != NULL && other != NULL && vdso_clock_burrow() != NULL, "two Procs, and the clock page");
+    netd->caps = other->caps = CAP_HW_CREATE;
     const u64 size = 2u * PAGE_SIZE;
-    const bool clock = burrow_map(netd, vdso_clock_burrow(), WEFT_TEST_VA, PAGE_SIZE, VMA_PROT_READ) == 0;
-    const s64 page = sys_weft_share_for_proc(netd, WEFT_TEST_VA, PAGE_SIZE);
+    const bool clock = burrow_map(other, vdso_clock_burrow(), WEFT_TEST_VA, PAGE_SIZE, VMA_PROT_READ) == 0;
+    const s64 page = sys_weft_share_for_proc(other, WEFT_TEST_VA, PAGE_SIZE);
     const s64 va = sys_burrow_attach_for_proc(netd, size);
     s64 piece = 0, only = 0, id = -1;
     bool ok = clock && va > 0;
@@ -244,6 +245,7 @@ void test_weft_share_gives_what_it_has(void) {
     if (torn) { vma_drain_in(torn); addrspace_unref(torn); }
     if (id > 0) (void)weft_share_unregister(netd, (u64)id);
     drop_proc(still);
+    drop_proc(other);
     drop_proc(netd);
 
     TEST_ASSERT(ok, "the clock page, and two blocks of two pages");
