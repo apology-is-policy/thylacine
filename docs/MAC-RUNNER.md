@@ -663,7 +663,8 @@ As built (2026-12-23):
   its guest had done a quarter of a start that takes the same QEMU 92 seconds as a plain
   program, and the helper as it is now 93, or 92 with the app hidden.
   While a machine runs the app also holds an activity (`NSProcessInfo`), so that macOS does
-  not slow the two down when no window is in sight; the Mac may still go to sleep.
+  not slow the two down when no window is in sight; the Mac may still go to sleep. Without it
+  the same guest starts in 230 seconds instead of 95 when the app is hidden.
   The message counts for the connection that started the machine; any other one gets an
   error, and is owed nothing.
 - **Three sockets are inherited**: the display (`-display dbus,p2p=on,fd=N`), the monitor,

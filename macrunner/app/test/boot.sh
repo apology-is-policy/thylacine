@@ -5,6 +5,8 @@
 #             in the window at that size; its line to the Mac is up; macOS has run it as it runs an
 #             app, and not as work in the background; SIGTERM ends the app as Quit does, and with it
 #             the helper and the line's directory. The guest's console is in the log.
+#   hidden    the app is hidden as Command-H does it, and the guest boots no slower: macOS puts an app that
+#             nobody sees, and its helper, in the background after some 40 s, unless the app asks it not to;
 #   gl        the same guest drawing by OpenGL (--gl): its frames come on surfaces and nothing copies
 #             them, and the picture is the one the guest draws without, the right way up and with its
 #             colours in their places;
@@ -34,7 +36,7 @@
 #   noroom    a disk it does not fit on: the app says so and ends with 1, and leaves nothing of it. SIGTERM
 #             ends the one that says it to a person, in an alert.
 # A window opens for each but `line` and does not take focus. One guest at a time, but for `twice`.
-# `boot`, the two of `gl`, `restart`, `full`, `first` and `cut` wait for a guest to have booted, which takes one that runs its tests
+# `boot`, `hidden`, the two of `gl`, `restart`, `full`, `first` and `cut` wait for a guest to have booted, which takes one that runs its tests
 # at each boot a minute or two, and `lost` for one that writes.
 #
 #   macrunner/app/test/boot.sh <build directory> [<leg>...]    exit 0 pass, 1 fail, 3 the bundle has no guest: not all was run
@@ -47,7 +49,7 @@ bundle=${THYLACINE_MAC_BUNDLE:-$repo/build/macrunner/Thylacine.app}
 app=$bundle/Contents/MacOS/Thylacine
 helper=$bundle/Contents/XPCServices/thylacine-vmm.xpc/Contents/MacOS/thylacine-vmm
 build=${1:?usage: boot.sh <build directory> [<leg>...]}; shift
-legs=${*:-boot gl gl-memory restart stopped orphan twice refused full lost off line}
+legs=${*:-boot hidden gl gl-memory restart stopped orphan twice refused full lost off line}
 packed=$bundle/Contents/Resources/guest/data
 unrun=
 if [ $# = 0 ]; then
@@ -136,6 +138,25 @@ not_in_the_background() {
     local h part; h=$(helpers); part=$(in_the_background ${h:-0}) || { bad "no helper to look at"; return; }
     echo "      $leg: $part% of the helper's time was background work"
     [ "$part" -le 5 ] || bad "macOS runs the helper in the background"
+}
+hide() { # the app, as Command-H does; macOS asks nobody for a permission
+    python3 -I - "$pid" <<'PY'
+import ctypes, sys, time
+ctypes.CDLL("/System/Library/Frameworks/AppKit.framework/AppKit")
+objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+objc.objc_getClass.restype = objc.sel_registerName.restype = ctypes.c_void_p
+objc.objc_getClass.argtypes = objc.sel_registerName.argtypes = [ctypes.c_char_p]
+def ask(whom, what, answer, *args):
+    call = ctypes.CFUNCTYPE(answer, ctypes.c_void_p, ctypes.c_void_p, *(type(a) for a in args))(("objc_msgSend", objc))
+    return call(whom, objc.sel_registerName(what), *args)
+apps = objc.objc_getClass(b"NSRunningApplication")
+app = ask(apps, b"runningApplicationWithProcessIdentifier:", ctypes.c_void_p, ctypes.c_int(int(sys.argv[1])))
+if not app:
+    sys.exit("no app with this number")
+ask(app, b"hide", ctypes.c_bool)
+time.sleep(1)
+sys.exit(0 if ask(app, b"isHidden", ctypes.c_bool) else "it is not hidden")
+PY
 }
 alone() { [ -z "$(helpers)" ]; }
 one_helper() { [ "$(helpers | wc -l)" -eq 1 ]; }
@@ -229,6 +250,15 @@ leg_boot() {
     ends_with 15 0; shown a; clean_console a; nothing_left
     grep -q 'connected' "$d/a.line" || bad "the line to the Mac was never up"
     [ "$(stat -f %Lp "$d/a/console.log")" = 600 ] || bad "the console's log is open to others: $(stat -f %Sp "$d/a/console.log")"
+}
+leg_hidden() {
+    start a --exit-after $LONG
+    until_true 20 runs a || { bad "no guest"; return; }
+    hide || { bad "the app does not hide"; return; }
+    boots a "no boot in $BOOT s" || return
+    ! booted a || echo "      $leg: booted after $((SECONDS - t0)) s"
+    not_in_the_background; quit
+    ends_with 15 0; clean_console a; nothing_left
 }
 by_gl() { # <words>: a guest that draws by OpenGL, whose frames come that way
     start a --gl --exit-after $LONG --dump "$d/a.ppm"
