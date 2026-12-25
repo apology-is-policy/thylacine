@@ -300,9 +300,10 @@ with a 9P client under it takes up to seven. So:
   `newfstatat`, `faccessat`, `fchmodat`, `readlinkat`, `utimensat`) keep its copy in functions of
   their own (`viv_open_path` and its neighbours). A buffer in `viv_tier2` lay under every call of
   either ABI, since the compiler gives a function one frame for all its cases.
-- An `execve`'s path, a relative program name's join, a link's target and the join of an entry
-  to remove are the call's own memory, counted on the Proc; without it the call answers
-  `-T_E_NOMEM` before it has done anything.
+- An `execve`'s path (either ABI's), a relative program name's join, a link's target, the join of
+  an entry to remove, and a create's join and leaf name (`struct create_path`) are the call's own
+  memory, counted on the Proc; without it the call answers `-T_E_NOMEM` before it has done
+  anything.
 
 ## The sync create chokepoint: session ends, the created mode, SYS_UMASK (2026-10-19, B-3e M7 + M8)
 

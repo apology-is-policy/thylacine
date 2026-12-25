@@ -2526,7 +2526,7 @@ static int client_walk(struct p9_client *c, struct p9_walk_hold *h,
     if (out_nwqid) *out_nwqid = r.nwqid;
     if (out_qids) {
         for (u16 i = 0; i < r.nwqid; i++) {
-            copy_qid(&out_qids[i], &r.qids[i]);
+            copy_qid(&out_qids[i], &r.body.qids[i]);
         }
     }
     client_unlock(c);
@@ -2612,7 +2612,7 @@ int p9_client_walkgetattr(struct p9_client *c,
     if (out_nwqid) *out_nwqid = r.nwqid;
     if (out_qids) {
         for (u16 i = 0; i < r.nwqid; i++)
-            copy_qid(&out_qids[i], &r.qids[i]);
+            copy_qid(&out_qids[i], &r.body.qids[i]);
     }
     if (out_attrs && r.wga_data) {
         // The reply frame is retained (done_reply_buf) until the NEXT op
@@ -2991,7 +2991,7 @@ static int client_getattr(struct p9_client *c, u32 fid, u64 request_mask,
         int e = client_run_ex(c, (size_t)len, &r, &unsent);
         c->total_ops++;
         if (e == 0) {
-            if (out_attr) copy_attr(out_attr, &r.attr);
+            if (out_attr) copy_attr(out_attr, &r.body.attr);
             client_unlock(c);
             return 0;
         }
@@ -3080,7 +3080,7 @@ int p9_client_statfs(struct p9_client *c, u32 fid,
     int e = client_run(c, (size_t)len, &r);
     c->total_ops++;
     if (e != 0) { c->total_errors++; CLIENT_UNLOCK_RET(c, e); }
-    if (out_statfs) copy_statfs(out_statfs, &r.statfs);
+    if (out_statfs) copy_statfs(out_statfs, &r.body.statfs);
     client_unlock(c);
     return 0;
 }

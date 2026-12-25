@@ -2148,7 +2148,7 @@ static s32 loom_payload_result(struct loom_async_op *op, int status,
         // reports -- on a caped session the cape's, marked valid like any
         // server-filled field.
         struct p9_attr a;
-        loom_bufcopy((u8 *)&a, (const u8 *)&dr->attr, (u32)sizeof(a));
+        loom_bufcopy((u8 *)&a, (const u8 *)&dr->body.attr, (u32)sizeof(a));
         if (op->client->cape) {
             a.uid    = op->client->cape_uid;
             a.gid    = op->client->cape_gid;
@@ -2165,7 +2165,7 @@ static s32 loom_payload_result(struct loom_async_op *op, int status,
         u32 got = (u32)sizeof(struct p9_statfs);
         if (got > op->op_count) got = op->op_count;
         if (got != 0 && op->buf_kva)
-            loom_bufcopy(op->buf_kva, (const u8 *)&dr->statfs, got);
+            loom_bufcopy(op->buf_kva, (const u8 *)&dr->body.statfs, got);
         return loom_count_result(got);
     }
     default:

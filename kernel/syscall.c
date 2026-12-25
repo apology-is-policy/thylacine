@@ -5437,10 +5437,32 @@ static s64 sys_open_create_kpath_how(struct Proc *p, u64 start_fd_raw,
     return rc;
 }
 
+// What a create makes of its path. Not on the stack: the caller's own copy lies there
+// already, with a resolution under both.
+struct create_path {
+    char joined[SYS_OPEN_PATH_MAX + 1];
+    char leaf[SYS_WALK_OPEN_NAME_MAX + 1];
+};
+
+static s64 sys_open_create_names(struct Proc *p, struct Spoor *start, u64 start_fd_raw,
+                                 const char *kpath, u64 klen, u64 omode_raw, u64 perm_raw,
+                                 const struct sys_open_finish *how, struct create_path *own_path);
+
 // The rest, from a base the caller holds.
 static s64 sys_open_create_from(struct Proc *p, struct Spoor *start, u64 start_fd_raw,
                                 const char *kpath, u64 klen, u64 omode_raw, u64 perm_raw,
                                 const struct sys_open_finish *how) {
+    struct create_path *own_path = proc_call_alloc(p, sizeof(*own_path));
+    if (!own_path)                                  return -(s64)T_E_NOMEM;
+    s64 rc = sys_open_create_names(p, start, start_fd_raw, kpath, klen, omode_raw, perm_raw,
+                                   how, own_path);
+    proc_call_free(p, own_path, sizeof(*own_path));
+    return rc;
+}
+
+static s64 sys_open_create_names(struct Proc *p, struct Spoor *start, u64 start_fd_raw,
+                                 const char *kpath, u64 klen, u64 omode_raw, u64 perm_raw,
+                                 const struct sys_open_finish *how, struct create_path *own_path) {
     // width: sys_open_create_kpath_how refused every bit outside the valid set
     u32  perm  = (u32)perm_raw;
     bool excl  = (omode_raw & SYS_WALK_OPEN_OEXCL) != 0;
@@ -5450,11 +5472,10 @@ static s64 sys_open_create_from(struct Proc *p, struct Spoor *start, u64 start_f
     // parent resolve see the same base. The joined path is absolute, so the
     // open leg's own join no-ops — a concurrent chdir between the bounded
     // retries CANNOT re-aim them (the cwd is pinned at this first join).
-    char joined[SYS_OPEN_PATH_MAX + 1];
     const char *rpath;
     u64 rlen;
-    if (sys_join_cwd_if_relative(p, start_fd_raw, kpath, klen,
-                                 joined, sizeof(joined), &rpath, &rlen) != 0)
+    if (sys_join_cwd_if_relative(p, start_fd_raw, kpath, klen, own_path->joined,
+                                 sizeof(own_path->joined), &rpath, &rlen) != 0)
         return -(s64)T_E_NAMETOOLONG;
 
     // Classify the leaf LEXICALLY (kpath_split_leaf). The create rows:
@@ -5477,7 +5498,7 @@ static s64 sys_open_create_from(struct Proc *p, struct Spoor *start, u64 start_f
         leaf_err = -(s64)T_E_NAMETOOLONG;
 
     // NUL-terminated leaf copy (dev->create scans by strlen).
-    char leaf_scratch[SYS_WALK_OPEN_NAME_MAX + 1];
+    char *leaf_scratch = own_path->leaf;
     if (leaf_err != 0) leaf_len = 0;
     for (u64 i = 0; i < leaf_len; i++) leaf_scratch[i] = rpath[leaf_start + i];
     leaf_scratch[leaf_len] = '\0';
@@ -15708,30 +15729,28 @@ static s64 viv_execve(struct exception_context *ctx, u64 path_va, u64 argv_va,
     u32 path_len = 0;
     s64 m = viv_measure_user_path(path_va, &path_len);
     if (m != 0) return m;
-    char path[SYS_OPEN_PATH_MAX + 1];
-    for (u32 i = 0; i < path_len; i++) {
-        u8 b = 0;
-        if (uaccess_load_u8(path_va + i, &b) != 0)  return -(s64)T_E_FAULT;
-        path[i] = (char)b;
-    }
-    path[path_len] = '\0';
+    // Not on the stack, as sys_execve_handler's is not: the exec's own frames come below it.
+    struct Proc *p = current_thread()->proc;
+    struct call_copy path, argv, env = { 0 };
+    m = call_copy_in(p, &path, path_va, path_len, 1u);
+    if (m != 0) return m;
+    path.at[path_len] = '\0';
 
     // Both vectors through the same packer, with their own bounds. argv is
     // packed first only because a failure there costs less work; neither order
     // is required.
-    struct Proc *p = current_thread()->proc;
-    struct call_copy argv, env;
     u64 argv_len = 0, argc = 0;
     s64 r = viv_pack_strv(p, argv_va, SYS_SPAWN_ARGV_MAX, SYS_SPAWN_ARGV_DATA_MAX,
                           &argv, &argv_len, &argc);
-    if (r != 0) return r;
 
     u64 env_len = 0, envc = 0;
-    r = viv_pack_strv(p, envp_va, EXEC_ENV_MAX, EXEC_ENV_DATA_MAX,
-                      &env, &env_len, &envc);
     if (r == 0)
-        r = sys_execve_core(ctx, path, path_len, argv.at, argv_len, argc,
+        r = viv_pack_strv(p, envp_va, EXEC_ENV_MAX, EXEC_ENV_DATA_MAX,
+                          &env, &env_len, &envc);
+    if (r == 0)
+        r = sys_execve_core(ctx, path.at, path_len, argv.at, argv_len, argc,
                             env.at, env_len, envc);
+    call_copy_drop(p, &path);
     call_copy_drop(p, &argv);
     call_copy_drop(p, &env);
     return r;
