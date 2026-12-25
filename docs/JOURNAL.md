@@ -34,7 +34,11 @@ Fifteenth run, on Opus 5.6. The work is on `room-first` (59b3ced21, over `leda-n
 
 **Main was asked before the code** and has nothing planned there. It gave three points: whether a server could take a waiting client for one that does not read (it cannot: who waits for room reads every reply that comes), an error that must go instead of staying unreachable (gone), and whether a note ends the wait (it does not, as until now; ARCH 21.13 part 3 says so).
 
-**Open:** four test files still name what is gone and do not compile; new tests, planted faults, dossiers, the boot and the audit round are to come. The operator has not seen the text of ARCH 21.13, and nothing of it goes to `main` before that.
+**Reading the tests found a write that would wait for ever** (from 05:15Z; f229ea9ae). The wait asks for up to 105 bytes more than the frame takes, and the bound on that was the buffer in which frames are built, 32 KiB. A pipe mount's message size is 4096 bytes, which is the whole pipe, and a pipe answered no to anything longer than itself. So a write of more than 3968 bytes over such a mount asked for room that no pipe has. No model could show it: `send_room.tla` takes for granted that a frame fits an empty ring, and the text of ARCH 21.13 said the same of the wrong number. Requests are now bounded by the session's message size, when they ask and when they are built, and a pipe says yes to a frame it can never hold, whose write then fails at once.
+
+**What the tests show changed with the rule.** A server that guesses the tag of a request it has not seen used to end the session, because the tag was held by a frame still to go out. Nobody holds it now, so the reply answers nobody and the session goes on; three tests say so under new names. A test for "a sender pushes before a stop parks it" lost its subject, since a stopped sender holds nothing, and is gone. The hook in the send path that let a test drain the ring between two looks is gone too: the test gives the client a transport whose first look misses the room. New are six tests of what a waiting sender holds and seventeen planted faults (4e9eb1e5f), all of which compile and none of which has run.
+
+**Open:** the first boot runs on the Pi as this is written; then the planted faults, the dossiers and the audit round. The operator has not seen the text of ARCH 21.13, and nothing of it goes to `main` before that.
 
 ---
 ## 2026-12-24, from 17:26Z (leda): the follow-ups' last boot, and WebKit's patches meet the kernel that landed
