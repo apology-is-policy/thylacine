@@ -92,6 +92,12 @@ MUTANTS = [
     ("SM2 workspace build keeps the lever crates",
      '        for lb in "${TEST_LEVER_BINS[@]}"; do ws_sel+=(--exclude "$lb"); strip_sel+=(-p "$lb"); done\n',
      '        for lb in "${TEST_LEVER_BINS[@]}"; do strip_sel+=(-p "$lb"); done\n', "A2"),
+    ("SN the stripped build names the builder",
+     'cargo build --config "$(rust_source_names "$USR_RS_TARGET")" --release $verbose "${strip_sel[@]}"',
+     'cargo build --release $verbose "${strip_sel[@]}"', "A2"),
+    ("SW the workspace build names the builder",
+     'cargo build --config "$(rust_source_names "$USR_RS_TARGET")" --release $verbose ${ws_sel',
+     'cargo build --release $verbose ${ws_sel', "A1"),
     ("YC no dependency-level control",
      '        if [[ "$tm_pkgs " != *" lictor "* ]]; then\n',
      '        if false; then\n', "A7"),
@@ -120,7 +126,8 @@ def lift(src):
     b = src.index("\nbuild_ramfs() {", a)
     c = src.index("\nbuild_userspace_rust() {")
     d = src.index("\n}\n", c) + 3
-    return src[a:b] + "\n" + src[c:d]
+    n = src.index("\nrust_source_names() {")
+    return src[a:b] + "\n" + src[n:src.index("\n}\n", n) + 3] + src[c:d]
 
 
 class Run:
@@ -153,7 +160,7 @@ class Run:
         if stub:
             e["PATH"] = os.path.join(self.t, "bin") + ":" + e["PATH"]
         e.update(env or {})
-        script = ('set -uo pipefail\nREPO_ROOT=%s\nUSR_RS_TARGET=%s\nUSR_RS_BUILD=%s\nverbose=""\n'
+        script = ('set -uo pipefail\nREPO_ROOT=%s REPO_REAL=/real/tree HOME_REAL=/real/home\nUSR_RS_TARGET=%s\nUSR_RS_BUILD=%s\nverbose=""\n'
                   'ledger() { echo "LEDGER: $*"; }\nsource %s\n%s\n') % (
                       root or self.t, TARGET, rsb, self.lib, body)
         p = subprocess.run(["bash", "-c", script], env=e, capture_output=True, text=True)
@@ -163,7 +170,12 @@ class Run:
     def rust(self, **env):
         rc, out, calls = self.bash('build_userspace_rust; echo "RC=$?"', env)
         m = re.search(r"RC=(\d+)", out)
-        return (int(m.group(1)) if m else 99), out, [c for c in calls if c.startswith("build")], calls
+        # What every build is told besides: the names that the sources have in the image.
+        names = ("build --config target.%s.rustflags=['--remap-path-prefix=%s=/build','--remap-path-prefix=/real/home=/build',"
+                 "'--remap-path-prefix=%s=/thylacine','--remap-path-prefix=/real/tree=/thylacine'] "
+                 % (TARGET, os.environ["HOME"], self.t))
+        b = ["build " + c[len(names):] if c.startswith(names) else "(no names) " + c for c in calls if c.startswith("build")]
+        return (int(m.group(1)) if m else 99), out, b, calls
 
     def cases(self):
         """name -> (ok, detail). Every case is a claim that can be made to fail."""

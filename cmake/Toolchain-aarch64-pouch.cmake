@@ -119,6 +119,13 @@ set(_pouch_c_flags
     "-Xclang -fstack-clash-protection"
     "-mbranch-protection=pac-ret+bti"
 )
+# tools/build.sh SOURCE_NAMES. Not among the flags above: CMake keeps those of a build directory's
+# first configuration, and these are to reach the directories that are there already.
+get_filename_component(_thylacine_repo "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+get_filename_component(_thylacine_repo_real "${_thylacine_repo}" REALPATH)
+get_filename_component(_thylacine_home_real "$ENV{HOME}" REALPATH)
+add_compile_options("-ffile-prefix-map=$ENV{HOME}=/build" "-ffile-prefix-map=${_thylacine_home_real}=/build"
+    "-ffile-prefix-map=${_thylacine_repo}=/thylacine" "-ffile-prefix-map=${_thylacine_repo_real}=/thylacine")
 string(JOIN " " CMAKE_C_FLAGS_INIT ${_pouch_c_flags})
 # No -moutline-atomics for ASM: it is a codegen flag with nothing to
 # lower. Hand-written .S that wants LSE must state its own `.arch`.

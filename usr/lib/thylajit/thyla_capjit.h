@@ -12,19 +12,14 @@
  * carry), so a pouch C program can `#include` it and call
  * `thyla_acquire_cap_jit()` once at startup.
  *
- * THIS IS A SECOND COPY. The first lives inside `osmesa_prove.c` in the Mesa
- * fork (usr/ports/mesa/patches/0005), and it has to: that tree is built on the
- * GCP builder with no include path into this repo, so it cannot share a header
- * with us. The duplication is deliberate and bounded -- if the corvus wire
- * protocol or the clearance name changes, BOTH copies move. Grep for
- * `CLEARANCE_ACTIVATE` to find them.
- *
- * #139 did NOT move the fork's copy, and that is correct rather than an
- * oversight: verb 18 is an ADDITION, verb 15 is byte-unchanged, and
- * osmesa-prove runs at boot as PRINCIPAL_SYSTEM where only the bearer form can
- * work anyway. The fork's copy keeps taking the path it always took. It should
- * be brought forward when it is next rebuilt for some other reason -- not
- * sooner, since a builder round costs real money and buys nothing here.
+ * It quotes no credential, and must not: what includes this goes into images
+ * that people get. corvus authorizes the connection's own kernel-stamped
+ * principal (CLEARANCE_ACTIVATE_SELF, verb 18), so it works for a program that
+ * a user runs while they are logged in, and for none that joey starts as
+ * PRINCIPAL_SYSTEM, which is no corvus user. Mesa's osmesa-prove is one of those (usr/ports/mesa/patches/0005)
+ * and has a walk of its own, with verb 15 and a test account's password; so has
+ * /bin/jit-prover. If the corvus wire protocol or the clearance's name changes,
+ * all three move: grep for `CLEARANCE_ACTIVATE`.
  */
 #ifndef THYLA_CAPJIT_H
 #define THYLA_CAPJIT_H
@@ -35,9 +30,9 @@
 #include <string.h>
 #include <unistd.h>
 
-/* THYLA_CAPJIT_SELF_ONLY: the SELF form alone, for a program that must carry no
- * credential (jsc); its reports go to stderr, so a program whose stdout is its
- * output (a script's print) stays clean. */
+/* THYLA_CAPJIT_SELF_ONLY sends the reports to stderr, for a program whose stdout
+ * is its output (jsc: a script's print). The name is from when this header had
+ * another form of the walk beside that one. */
 #ifdef THYLA_CAPJIT_SELF_ONLY
 #define THYLA_CAPJIT_OUT stderr
 #else
@@ -144,42 +139,35 @@ static int thyla_capjit_rpc(int fd, unsigned char verb, const unsigned char *pl,
  * station (THYLA_CAPJIT_E*). The station must be readable from the return
  * value and not only from stdout: the console truncates short lines
  * nondeterministically (task #95 -- observed losing 2, 0 and 4 bytes off the
- * end of this very function's AUTH message across three identical runs), so a
+ * end of one message of this function's across three identical runs), so a
  * diagnosis that lives only in printf output is a diagnosis that sometimes
- * does not arrive. The status byte corvus returned is printed too, because
- * "AUTH failed" without it names the step but not the reason. */
+ * does not arrive. A refusal prints the status that corvus gave; that no whole
+ * answer came is said in other words, for a status of 0 would be corvus's OK. */
 #define THYLA_CAPJIT_OK        0
 #define THYLA_CAPJIT_ENOSRV    11 /* /srv/corvus unreachable        */
 #define THYLA_CAPJIT_ENOCTL    12 /* corvus ctl would not open      */
-#define THYLA_CAPJIT_EAUTH     13 /* AUTH refused                   */
 #define THYLA_CAPJIT_ECLEAR    14 /* CLEARANCE_ACTIVATE(jit) refused*/
 #define THYLA_CAPJIT_EGRANT    15 /* granted mask was not CAP_JIT   */
 #define THYLA_CAPJIT_EREDEEM   16 /* SYS_CAP_USE refused the grant  */
 
-/* One CLEARANCE_ACTIVATE, either form. `token` NULL selects the #139 SELF form
- * (verb 18, no bearer secret -- corvus authorizes the connection's own
- * kernel-stamped principal); non-NULL selects the bearer form (verb 15).
- * Returns 0 and fills *granted on OK. */
-static int thyla_capjit_activate(int ctl, const unsigned char *token,
-                                 unsigned long long *granted, unsigned char *st)
+/* One CLEARANCE_ACTIVATE_SELF. 0 with *granted filled; 1 with *st, corvus's status of a
+ * refusal; -1 without an answer that is whole. */
+static int thyla_capjit_activate(int ctl, unsigned long long *granted, unsigned char *st)
 {
-    unsigned char pl[128], rx[256];
-    size_t o = 0, rl;
+    unsigned char pl[20], rx[256];
+    size_t rl;
     int i, rc;
 
-    if (token) {
-        memcpy(pl, token, 33);
-        o = 33;
-    }
-    pl[o++] = 3;
-    memcpy(pl + o, "jit", 3);
-    o += 3;
-    memset(pl + o, 0, 16); /* self_restrict, valid_until_req */
-    o += 16;
+    pl[0] = 3;
+    memcpy(pl + 1, "jit", 3);
+    memset(pl + 4, 0, 16); /* self_restrict, valid_until_req */
 
-    rc = thyla_capjit_rpc(ctl, token ? 15 : 18, pl, o, rx, sizeof rx, &rl, st);
-    if (rc != 0 || *st != 0 || rl != 12) {
+    rc = thyla_capjit_rpc(ctl, 18, pl, sizeof pl, rx, sizeof rx, &rl, st);
+    if (rc != 0 || (*st == 0 && rl != 12)) {
         return -1;
+    }
+    if (*st != 0) {
+        return 1;
     }
     *granted = 0;
     for (i = 0; i < 8; i++) {
@@ -195,7 +183,7 @@ static int thyla_capjit_activate(int ctl, const unsigned char *token,
  * program: libSDL2.a's GL backend acquires the capability so that STOCK
  * SDL-GL programs need no Thylacine-specific code at all (LLVM-DESIGN section
  * 9 step 2), while gl-sdl-prove also calls it directly, because its gate
- * asserts WHICH form won and only the direct call prints that. A
+ * tells a refusal here from a failure of GL's. A
  * function-static would be per-TU and let the walk run twice in that binary --
  * a second corvus round-trip whose only two possible outcomes are "the same
  * answer again" and "a NEW failure on a path that had already succeeded".
@@ -211,40 +199,13 @@ static int thyla_capjit_activate(int ctl, const unsigned char *token,
  * SDL_GL_CreateContext is documented main-thread-only. */
 __attribute__((weak)) int thyla_capjit_held;
 
-/* Acquire CAP_JIT, trying the SELF form before the bearer form.
- *
- * Both are needed, and which one works is a property of HOW THE CALLER WAS
- * SPAWNED, not of the caller's code:
- *
- *   - Post-login (a program the user ran): the kernel stamped this Proc with
- *     the user's principal at spawn (login uses SPAWN_IDENTITY_SET), so the
- *     SELF form authorizes it directly. No secret is quoted, sent, or held.
- *   - At boot (jit-prover, osmesa-prove, and anything else joey spawns with a
- *     plain t_spawn): the Proc runs as PRINCIPAL_SYSTEM, which is not a corvus
- *     user and has no eligibility. The SELF form correctly refuses it; the
- *     bearer form is the bootstrap path, and its demo credentials are exactly
- *     that -- a prover's credentials, not a login.
- *
- * The fallback cannot mask a real failure, which is why it is safe to have:
- * both forms end in the SAME eligibility + auth_required checks against the
- * same level, so anything that refuses on policy grounds refuses BOTH. The
- * only failures the fallback converts are the two identity mismatches -- "you
- * are not the session user" and "no session is bound" -- and in exactly those
- * cases the bearer form is the correct next question to ask. On a double
- * failure both statuses are reported; one alone would name the wrong door. */
+/* Acquire CAP_JIT for this process, once. */
 static int thyla_acquire_cap_jit(const char *who)
 {
-#ifndef THYLA_CAPJIT_SELF_ONLY
-    static const char PASS[] = "correct-horse-battery-staple-v1";
-    unsigned char pl[128], rx[256], token[33];
-    unsigned char st = 0;
-    size_t o, rl, pw;
-    int rc;
-#endif
     unsigned long long granted = 0;
-    unsigned char st_self = 0;
+    unsigned char st = 0;
     long root = -1, ctl;
-    int i, self_ok;
+    int i, rc;
 
     if (thyla_capjit_held) {
         return THYLA_CAPJIT_OK;
@@ -265,73 +226,35 @@ static int thyla_acquire_cap_jit(const char *who)
         return THYLA_CAPJIT_ENOCTL;
     }
 
-    /* The SELF form first -- the one that quotes nothing. */
-    self_ok = (thyla_capjit_activate((int)ctl, NULL, &granted, &st_self) == 0);
-
-#ifdef THYLA_CAPJIT_SELF_ONLY
-    if (!self_ok) {
-        fprintf(THYLA_CAPJIT_OUT, "%s: FAIL self=%u corvus CLEARANCE (the SELF form only)\n",
-                who, (unsigned)st_self);
+    rc = thyla_capjit_activate((int)ctl, &granted, &st);
+    if (rc != 0) {
+        close((int)ctl);
+        if (rc > 0) {
+            fprintf(THYLA_CAPJIT_OUT, "%s: FAIL corvus refused the jit clearance, status %u\n", who,
+                   (unsigned)st);
+        } else {
+            fprintf(THYLA_CAPJIT_OUT, "%s: FAIL corvus gave no answer about the jit clearance\n", who);
+        }
         return THYLA_CAPJIT_ECLEAR;
     }
-#else
-    if (!self_ok) {
-        /* AUTH, then the bearer form. CLEARANCE_LIST is skipped on purpose --
-         * ACTIVATE fails identically if the principal is not eligible, and
-         * /jit-prover exercises the listing machinery exhaustively in the same
-         * boot. */
-        o = 0;
-        pl[o++] = 7;
-        memcpy(pl + o, "michael", 7);
-        o += 7;
-        pw = sizeof(PASS) - 1;
-        pl[o++] = (unsigned char)(pw & 0xff);
-        pl[o++] = (unsigned char)((pw >> 8) & 0xff);
-        memcpy(pl + o, PASS, pw);
-        o += pw;
-        /* The numbers come FIRST. #95 truncates line TAILS, and on the very
-         * run this was written for it ate the tail of this exact message --
-         * "FAIL corvus AU" -- destroying the only evidence that distinguished
-         * "SELF was refused, here is why" from "the transport broke". A
-         * diagnostic whose discriminator sits after the prose is a diagnostic
-         * that sometimes is not there. */
-        rc = thyla_capjit_rpc((int)ctl, 1, pl, o, rx, sizeof rx, &rl, &st);
-        if (rc != 0 || st != 0 || rl != sizeof token) {
-            fprintf(THYLA_CAPJIT_OUT, "%s: FAIL self=%u auth=%u rc=%d rl=%u corvus AUTH\n", who,
-                   (unsigned)st_self, (unsigned)st, rc, (unsigned)rl);
-            return THYLA_CAPJIT_EAUTH;
-        }
-        memcpy(token, rx, sizeof token);
-
-        if (thyla_capjit_activate((int)ctl, token, &granted, &st) != 0) {
-            fprintf(THYLA_CAPJIT_OUT, "%s: FAIL self=%u clear=%u corvus CLEARANCE\n", who,
-                   (unsigned)st_self, (unsigned)st);
-            return THYLA_CAPJIT_ECLEAR;
-        }
-    }
-#endif
 
     if (granted != THYLA_CAP_JIT) {
+        close((int)ctl);
         fprintf(THYLA_CAPJIT_OUT, "%s: FAIL clearance granted 0x%llx, want CAP_JIT\n", who,
                granted);
         return THYLA_CAPJIT_EGRANT;
     }
     if (thyla_capjit_cap_use(granted) != 0) {
+        close((int)ctl);
         fprintf(THYLA_CAPJIT_OUT, "%s: FAIL redeeming the CAP_JIT grant\n", who);
         return THYLA_CAPJIT_EREDEEM;
     }
     /* ctl is deliberately left open for the life of the process, as
      * /jit-prover does: the capability is already ours (a legate scope is torn
      * down by the holder's own death, not by a session close) and the jit level
-     * carries time_bound_ns 0, so nothing expires underneath us.
-     *
-     * WHICH form won is reported, and reported EARLY in the line: a gate that
-     * only sees "CAP_JIT acquired" cannot tell the #139 path from the boot path
-     * that always worked, and #95 eats line TAILS -- a discriminator parked at
-     * the end is a discriminator that sometimes is not there. */
+     * carries time_bound_ns 0, so nothing expires underneath us. */
     thyla_capjit_held = 1;
-    fprintf(THYLA_CAPJIT_OUT, "%s: CAP_JIT acquired (%s) via the corvus jit clearance\n", who,
-           self_ok ? "SELF" : "bearer");
+    fprintf(THYLA_CAPJIT_OUT, "%s: CAP_JIT acquired (SELF) via the corvus jit clearance\n", who);
     fflush(THYLA_CAPJIT_OUT);
     return THYLA_CAPJIT_OK;
 }

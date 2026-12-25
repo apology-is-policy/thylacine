@@ -56,6 +56,10 @@ set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
 set(THYLACINE_USERSPACE_TARGET_TRIPLE "aarch64-none-elf"
     CACHE STRING "Target triple for userspace cross-compile")
 
+get_filename_component(_thylacine_repo "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+get_filename_component(_thylacine_repo_real "${_thylacine_repo}" REALPATH)
+get_filename_component(_thylacine_home_real "$ENV{HOME}" REALPATH)
+
 set(THYLACINE_USERSPACE_C_FLAGS
     "--target=${THYLACINE_USERSPACE_TARGET_TRIPLE}"
     # W1u (#71): the ARMv8.0 floor, matching the kernel. `+lse` inlined
@@ -88,6 +92,11 @@ set(THYLACINE_USERSPACE_C_FLAGS
     "-std=c99"
     "-O2"
     "-g"
+    # No program says on whose machine it was built: tools/build.sh SOURCE_NAMES.
+    "-ffile-prefix-map=$ENV{HOME}=/build"
+    "-ffile-prefix-map=${_thylacine_home_real}=/build"
+    "-ffile-prefix-map=${_thylacine_repo}=/thylacine"
+    "-ffile-prefix-map=${_thylacine_repo_real}=/thylacine"
 )
 
 # Linker flags.
