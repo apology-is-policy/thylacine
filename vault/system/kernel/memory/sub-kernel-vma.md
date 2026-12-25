@@ -178,11 +178,20 @@ is three phases under one `as->lock` hold, and the order of the last two is the
 accounting law of [[spec-capacity]].
 
 What a range holds is the program's choice: 256 MiB of touched memory took 32 ms
-under that hold on the Pi (2026-12-25), and a syscall body is not preempted. So the
-unmapping syscalls call it a piece at a time (`burrow_detach_range`,
-[[sub-kernel-burrow]]), and each call is a whole detach of its own part. The whole
-range is asked first: `vma_detach_refusal_in` is phase 1 alone (`detach_decide_in`,
-shared by both), with the structs it allocated freed again.
+under that hold on the Pi (2026-12-25), and a syscall body is not preempted. So there
+are two forms over one body (`detach_in`). `vma_detach_range_in` releases everything in
+the hold, for a caller that knows its range to be short: weft, Loom, a hardware window.
+`vma_unmap_in` is for a program's own range ([[sub-kernel-burrow]], `burrow_detach_range`).
+It decides and re-shapes the same way but releases 256 pages at most
+(`SCHED_LOOP_STRIDE`), a mapping that holds none counting for one.
+
+A mapping past that *leaves*. It goes out of `as->vmas` as it is, onto
+`struct vma_gone.leaving`, and keeps its pages, its charge and its hold on the Burrow; a
+mapping that the range only cuts leaves in part, as a mapping of its own. No address names
+it any more. `vma_leaving_piece_in` gives it back, 256 pages at each call, and a page that
+is leaving counts as mapped for `NoOrphan` ([[spec-capacity]], `Unmap` and `ReleaseLeft`).
+With no struct for a part, that part is released in the hold (`long_loops.no_struct`). A
+shared-in mapping never leaves: its sharer's teardown finds it in the list or not at all.
 
 *Phase 1 decides every refusal and mutates nothing.* The shape first
 (`-T_E_INVAL`: a zero length, an unaligned base or length, a wrap, an end above
@@ -262,7 +271,8 @@ followed by an insert: the new mapping is allocated FIRST (a slab shortfall
 changes nothing; it holds its mapping ref on the new Burrow across the
 detach), the window is detached with `extra_vmas = 1`, and the insert into the
 range just vacated cannot fail (no overlap; the headroom reserved) and
-extincts if it does. So every shape the detach serves is served here -- free
+extincts if it does. (`vma_replace_gone_in` is the same over the `vma_unmap_in` form,
+for a program's `MAP_FIXED`; weft's replace keeps this one.) So every shape the detach serves is served here -- free
 space (Linux MAP_FIXED does not require the target mapped; refusing it
 answered `ENOMEM`, which an allocator reads as OOM, #196), a window wholly
 inside one mapping, a span across several, a cut at either end -- and the
@@ -963,7 +973,8 @@ kernel places beside it may extend it, like any lazy mapping in the window.
 Both arms pass `burrow_lazy_extend` the Burrow's mappings in this space
 (`mappings_here`, one walk of the list under the same hold), which it holds
 against the Burrow's `mapping_count`: a Burrow another space maps is never
-extended (`anon_merge.another_space_is_never_extended`).
+extended (`anon_merge.another_space_is_never_extended`), nor one of which an unmap still
+has something to give back (`long_loops.beside_what_leaves`).
 
 What makes "the addresses are free" imply "no mapping covers those offsets" is
 the ONE BIAS rule: every mapping of an `ANON_LAZY` Burrow sits at one

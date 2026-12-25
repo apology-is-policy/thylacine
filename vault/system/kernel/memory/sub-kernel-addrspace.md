@@ -212,6 +212,16 @@ as Linux keeps them across fork; reclaiming them made every break free and
 rebuild the path, and at the pool's edge could refuse a page the parent
 already held ([[sub-kernel-mmu]]).
 
+The clone is one hold of `src->lock`, and the program chooses how much there is to
+clone. So the long part of phase 1 goes ahead of the hold (2026-12-25,
+`burrow_fork_leaves_ahead`, [[sub-kernel-burrow]]): 256 leaves at a time, with the lock
+free and the CPU offered in between. That takes nothing from the argument above. A
+sibling's write may put a leaf back meanwhile, and phase 1 then takes it in the hold, as
+it takes the last piece (`long_loops.fork_pieces`). Before the hold is final, the fork also
+finishes what other threads' unmaps have taken and not yet given back
+(`burrow_leaving_finish_in`; `long_loops.beside_what_leaves`), because the copy of a Burrow
+takes every page in it. A thread that is to die ends the fork there, with nothing cloned.
+
 Phase 3 is separate from phase 1 *despite both touching the parent*
 because the two are asymmetric in recoverability: the uninstall is undone
 by re-faulting, and `VMA_FLAG_COW` is never cleared. So a failed fork
@@ -300,7 +310,7 @@ have a buggy cfg in [[spec-cow]].
 
 ## Data structures
 
-`struct AddrSpace` — 120 bytes, asserted (a drift alarm, not an ABI).
+`struct AddrSpace` — 128 bytes, asserted (a drift alarm, not an ABI).
 `ref` / `lock` / `pgtable_root` / `context_id` / `vmas` / `page_count` /
 `vma_count` / `shared_map_pages` / `page_budget` / `page_peak` /
 `pgtable_pages` (B-1a' audit F1: the hardware tables inside `page_count`,
@@ -337,7 +347,9 @@ private images since vote 118, shared anonymous memory since vote 119 -- under
 `g_payer_lock`, never `as->lock`; [[sub-kernel-burrow]]).
 `keyed` is the head of the list of mappings whose futexes are named by their Burrow, kept under
 `lock` in the same two places and tested against NULL without it ([[sub-kernel-vma]],
-[[sub-kernel-torpor]]). The struct is 120 bytes. `addrspace_destroy` calls
+[[sub-kernel-torpor]]). `leaving` links, under `lock`, what each unmap in progress has taken
+and not yet given back ([[sub-kernel-vma]], `struct vma_gone`); the final drop asserts that it
+is empty. `addrspace_destroy` calls
 `burrow_payers_lapse` after `vma_drain_in`: the record-paid Burrows only this
 space held were freed by the drain (refunding a count that dies with the
 space), and every record left -- an image or a shared region surviving in a

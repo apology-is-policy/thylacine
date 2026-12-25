@@ -5,14 +5,35 @@ title: "capacity.tla"
 models: [sub-kernel-vma, sub-kernel-burrow, sub-kernel-pagemap, sub-kernel-fault, sub-kernel-addrspace]
 pins: [inv-i32]
 cfgs:
-  - "capacity.cfg -- clean, four addresses x two Burrows: TypeOk + ChargeConserved + NoOrphan + LiveIsMapped + NoAlias + ZeroRead; 625 distinct states and 5785 generated, both pinned (B-3e's Extend adds transitions, not states)"
+  - "capacity.cfg -- clean, four addresses x two Burrows: TypeOk + ChargeConserved + NoOrphan + LiveIsMapped + NoAlias + ZeroRead; 121841 distinct states and 1219489 generated, both pinned"
   - "capacity_buggy_replace_orphans.cfg -- the D-3b window keeps the old Burrow's slots resident and charged after the swap (the B-1a audit's F5): NoOrphan, at the first Replace of a touched slot; ChargeConserved listed ahead of it and HOLDING"
   - "capacity_buggy_detach_no_refund.cfg -- a detach unmaps a resident slot without releasing it (the pre-B-1a piece-detach shape): NoOrphan, at the first Detach of a touched slot; ChargeConserved listed ahead of it and HOLDING"
   - "capacity_buggy_extend_alias.cfg -- B-3e: the anonymous-mapping merge's extension maps whatever offset it is handed instead of the one the Burrow's bias names: NoAlias, at the first Extend onto a mapped offset; ChargeConserved, NoOrphan and ZeroRead listed ahead of it and HOLDING (the accounting cannot see an alias)"
-gate: "any change to vma_detach_range_in's phase order (the release BEFORE the reshape), to vma_replace_range_in, to burrow_release_lazy_range_in / burrow_decommit_in, to the ANON_LAZY fault arm's charge, to burrow_free_internal's Proc-agnostic free, or to alloc_user_pages / free_pages' pool charge and return (mm/phys.c), or to the MMU's table charge and reclaim; specs/check-capacity.sh runs the three cfgs, pins the clean count and judges each buggy cfg by the NAME of the invariant TLC reports"
+  - "capacity_buggy_extend_over_leaving.cfg -- 2026-12-25: the extension takes a Burrow of which a long unmap still has something to give back, whose release then takes the new mapping's page: NoAlias, at the first Extend after an Unmap; ChargeConserved, NoOrphan and ZeroRead listed ahead of it and HOLDING"
+gate: "any change to vma_detach_range_in's phase order (the release BEFORE the reshape), to vma_unmap_in / vma_replace_range_in / vma_replace_gone_in and what they leave (struct vma_gone, vma_leaving_piece_in), to the merge's look at mapping_count (burrow_lazy_extend), to burrow_release_lazy_range_in / advise_release, to the ANON_LAZY fault arm's charge, to burrow_free_internal's Proc-agnostic free, or to alloc_user_pages / free_pages' pool charge and return (mm/phys.c), or to the MMU's table charge and reclaim; specs/check-capacity.sh runs the five cfgs, pins the clean count and judges each buggy cfg by the NAME of the invariant TLC reports"
 created: 2026-09-23
-updated: 2026-09-23
+updated: 2026-12-25
 ---
+## The unmap that gives back afterwards (2026-12-25)
+
+A long unmap takes its range from the addresses in one step and frees the pages
+afterwards, a piece at a time with the lock free ([[sub-kernel-burrow]]). The module
+gained `leaving`, the offsets that a mapping without an address still holds, and three
+actions: `Unmap(a)` (the address is free at once; page, charge and Burrow stay),
+`ReplaceLeft(a)` (the same under a `MAP_FIXED` window) and `ReleaseLeft(m)` (the page and
+its charge, then the hold on the Burrow). The laws changed with it. `NoOrphan`: a resident
+offset is mapped *or leaving*. `LiveIsMapped`: a live Burrow is mapped or something of it is
+leaving. `NoAlias`: no offset is mapped twice, *nor mapped while it is leaving*. `ZeroRead`
+speaks of the Burrows an extension may take, which are those with nothing leaving.
+
+The model names one Burrow, "new", for every window, where the kernel mints one for each.
+Without a guard it maps "new" again while an earlier window's pages are leaving, and
+breaks `NoAlias` by itself. So neither replace runs while some of "new" is leaving. That is
+the model's limit and not a rule of the kernel's.
+
+The counts come from a small explorer of the same actions, written apart from the module.
+With the new actions left out it gives the old model's 625 and 5785. (TLC: @TLC@)
+
 ## B-3e: the merge that reuses offsets (2026-10-19, model-first)
 
 ARCH 6.5's "Adjacent anonymous mappings merge"
@@ -86,7 +107,8 @@ handle count is already zero throughout.
 - **metadata.** The pagemap's node pages are charged and released by the
   same paths as the pages they index and are not modelled separately: they
   ride the slot ([[sub-kernel-pagemap]]);
-- **the fork.** One address space, so no clone of the pagemap;
+- **the fork.** One address space, so no clone of the pagemap, nor the fork that finishes what is
+  leaving before it copies (`long_loops.beside_what_leaves`);
   `pagemap_mirror` and the per-page share counts are `cow.tla`'s territory;
 - **the user pool**, the second bound above `page_count` -- PHYSICAL since the
   round-1 close, charged at `alloc_user_pages` and returned at `free_pages`
@@ -123,6 +145,8 @@ handle count is already zero throughout.
 
 | Action | Site |
 |---|---|
+| `Unmap(a)`, `ReplaceLeft(a)` | `detach_in` without `at_once`, from `vma_unmap_in` and `vma_replace_gone_in`: past the first 256 pages a mapping goes onto `vma_gone.leaving` as it is ([[sub-kernel-vma]]) |
+| `ReleaseLeft(m)` | `vma_leaving_piece_in`, called by `burrow_gone_end` and, for a fork, by `burrow_leaving_finish_in` ([[sub-kernel-burrow]]) |
 | `Init` | a fresh lazy reservation: `burrow_create_anon_lazy` + `burrow_map`; no slot resident, `page_count` untouched |
 | `Touch(b, s)` | `arch/arm64/fault.c`, the ANON_LAZY miss in `demand_page_locked`: the data page charged first (`proc_page_charge(p, 1)`), then `pagemap_install(&v->pm, .., p->as, ..)` charges the node pages it allocates to the SAME address space; a refused charge installs nothing and takes the graceful per-Proc terminate ([[sub-kernel-fault]]) |
 | `Decommit(b, s)` | `advise_release` (`SYS_BURROW_DECOMMIT` 84): admission over every mapping in the range, the PTEs cleared, then `burrow_release_lazy_range_in` per mapping -- take, free, uncharge per slot; the mapping kept ([[sub-kernel-burrow]]) |
@@ -165,7 +189,7 @@ the code that could be forgotten.
 ## The gate
 
 `specs/check-capacity.sh` is `specs/check-cow.sh`'s shape: the clean cfg
-explores the whole state space, so its distinct-state count (625, four slots
+explores the whole state space, so its distinct-state count (four slots
 by two Burrows) is a deterministic fingerprint -- a change means the MODEL
 changed; each buggy cfg halts at the first violation and is judged on its
 verdict, the exit status plus the NAME of the invariant that fired. A
@@ -173,7 +197,4 @@ violation drops a `capacity_TTrace_*` pair beside the spec; the script sweeps
 only the ones its own run made, because quaestor's spec census counts files.
 **blind-to:** everything under "deliberately beneath the model" above -- one
 address space, no metadata, no pool, no death, no walk bound, no lock; the
-kernel tests on [[sub-kernel-pagemap]] are their witness. The header comment
-of `capacity.tla` names `burrow_decommit_in` as the Detach's release site;
-the site as built is `burrow_release_lazy_range_in`, the per-mapping half
-that `advise_release` also loops over.
+kernel tests on [[sub-kernel-pagemap]] are their witness.

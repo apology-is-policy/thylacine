@@ -381,7 +381,7 @@ to anonymous demand. What is still missing then comes out of the pages that user
 sessions cache (`larder_reclaim`, [[sub-kernel-larder]]: `g_pooled_lock` -> one
 `l->lock` -> the allocator's own locks). A thread create reaches it too, through
 `capacity_charge`, holding no lock. It runs in the allocating context, under whatever that
-holds (`as->lock` for a fault or an attach), takes `g_image_lock` -> the
+holds (`as->lock` for a fault), takes `g_image_lock` -> the
 victim's `v->lock` -> the buddy, and allocates nothing; no allocator caller
 holds any of those (the pagemap allocates its nodes outside `v->lock`; the
 cache creates outside its own lock). An exempt charge never refuses, so the

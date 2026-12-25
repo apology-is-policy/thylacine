@@ -4017,6 +4017,18 @@ second invariant and why both buggy cfgs are judged on it.
   piece, `vma_detach_range_in(.., extra_vmas = 1, ..)` the window (which
   releases the window's slots of the OLD Burrow), insert. F5 closed by
   construction: there is no second copy of the release to forget.
+- **`Unmap(a)`, `ReplaceLeft(a)`** (2026-12-25, the long unmap) ->
+  `kernel/vma.c::detach_in` without `at_once`, from `vma_unmap_in` and
+  `vma_replace_gone_in`: past the first 256 pages a mapping goes onto
+  `vma_gone.leaving` with its pages, its charge and its hold on the Burrow.
+  The one hold that decides the refusals also takes the range.
+- **`ReleaseLeft(m)`** -> `kernel/vma.c::vma_leaving_piece_in`, called by
+  `kernel/burrow.c::burrow_gone_end` before the call returns and by
+  `burrow_leaving_finish_in` before a fork copies. The model's guard on
+  `Extend`, nothing of the Burrow leaving, is `burrow_lazy_extend`'s
+  `maps != maps_here`: a mapping that is leaving counts in `mapping_count`
+  and not in the list. Witnesses: `long_loops.beside_what_leaves`,
+  `.detach_pieces`, `.map_over_in_one_step`.
 - **`FreeIfLast`** -> `burrow_free_internal` (`pagemap_destroy` with the COW
   put): Proc-agnostic, refunds nothing. The load-bearing fact.
 - **The address space's death** (not modelled: one address space that never
@@ -4091,15 +4103,14 @@ model too: its Burrows have a fixed number of slots and no handles
 may reuse any live Burrow, a superset of the kernel's neighbour.
 
 Gate: `specs/check-capacity.sh`. `capacity.cfg` clean, pinned at
-**625 distinct and 5785 generated states** (4 addresses x 2 Burrows; the
-generated count is the pin that sees an action change -- without `Extend`
-it is 5001, with the distinct count unmoved);
+**121841 distinct and 1219489 generated states** (4 addresses x 2 Burrows; the
+generated count is the pin that sees an action change that adds no state);
 `capacity_buggy_replace_orphans.cfg` and `capacity_buggy_detach_no_refund.cfg`
 must each violate `NoOrphan` with `ChargeConserved` listed ahead of it and
 HOLDING -- a run that reported the counter instead would mean the model no
 longer says the counter is blind; `capacity_buggy_extend_alias.cfg` must
 violate `NoAlias` with `ChargeConserved`, `NoOrphan` and `ZeroRead` ahead of
-it and holding.
+it and holding, and so must `capacity_buggy_extend_over_leaving.cfg`.
 
 ## `payer.tla` -- the payer record: pages that outlive the mapping that faulted them (vote 119, 2026-11-14)
 

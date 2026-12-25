@@ -2141,8 +2141,10 @@ a span past `EXEC_USER_BURROW_TOP` (`-T_E_NOMEM`); the W-to-RW promotion
 (B-1a's F4) stays. `sys_mmap_fixed_file_for_proc` and
 `sys_mmap_fixed_anon_for_proc` return `burrow_map_fixed`'s `-T_E_*` (INVAL for
 the shape, ACCES for a CODE alias or a cut shared-in mapping, NOMEM for
-headroom or slab) where they answered a flat ENOMEM, and the anon arm's
-replaced Burrows are a chain, freed past the unlock. A writable file arm that
+headroom or slab) where they answered a flat ENOMEM. What was there goes as an unmap's
+range does ([[sub-kernel-burrow]]): its leaves ahead, itself in the hold that puts the new
+mapping in, and what it held given back after it (`burrow_leaves_ahead`,
+`burrow_map_fixed`, `burrow_gone_end`). A writable file arm that
 fails after its copy gives back the copy's footprint, pages and pagemap nodes
 (`mmap_eager_unwind`; `demand_page.eager_copy_charge_pairing` asks it of a
 run with nodes and of one without).
@@ -2281,7 +2283,7 @@ cores, with a readable descriptor reaching the `may_back_mapping` floor as the
 control), the window check
 (`mmap_fixed_window`: `[EXEC_USER_BURROW_BASE, EXEC_USER_BURROW_TOP]`), the
 vouching (`exec_map_vouched`: a `may_back_exec` Dev AND a mount not marked
-`MNOEXEC` AND a Proc that is not confined, `proc_confined`) and the replace (`burrow_map_fixed` -> `vma_replace_range_in`, the
+`MNOEXEC` AND a Proc that is not confined, `proc_confined`) and the replace (`burrow_map_fixed` -> `vma_replace_gone_in`, the
 B-1a' range detach, whose refusal set is the munmap gate's). The prot word
 passes straight through: a `_Static_assert` pins `BURROW_PROT_*` equal to
 `VIV_PROT_*`. One answer does not: the cores refuse an unvouched exec map with

@@ -53,15 +53,18 @@ machinery around it.
   lock whether or not a switch is due, so a caller that holds one is found by its
   first long call. Callers: the eager attach, the populate, the waterhole
   ([[sub-kernel-burrow]]), the two copies out of a file that may be cached
-  (`mmap_eager_copy`, exec's writable segments), `SYS_ICACHE_SYNC`, and the
-  releases in pieces. Tests: `long_loops.*`, `waterhole.making_one_gives_way`.
+  (`mmap_eager_copy`, exec's writable segments), `SYS_ICACHE_SYNC`, and
+  `burrow_piece_pause`: the decommit, and the leaves that go ahead of an unmap, a
+  protect, a `MAP_FIXED`, a fork and the end of a code region. Tests: `long_loops.*`, `waterhole.making_one_gives_way`.
 - `sched_loop_offer(i)` — the same stride for a free, which cannot stop half way
   and does not know who called it: it takes the switch in a syscall body that holds
   no counted spin lock, and is nothing anywhere else. A thread that is not in a
   syscall is preempted by the tick and needs no offer. Callers: the pages of a
-  dead Burrow ([[sub-kernel-burrow]]), the mappings and the tables of a dead space
-  ([[sub-kernel-vma]], [[sub-kernel-mmu]]). Tests: `long_loops.last_drop`,
-  `.drain_of_mappings`, `.tables`.
+  dead Burrow ([[sub-kernel-burrow]]), what an unmap took and gives back, the mappings
+  and the tables of a dead space ([[sub-kernel-vma]], [[sub-kernel-mmu]]). The last close
+  of a dying Proc runs marked as a syscall body, so that these offers count
+  ([[sub-kernel-death]]). Tests: `long_loops.last_drop`, `.small_burrows`,
+  `.drain_of_mappings`, `.tables`, `.exit_close`.
 - `sched_tick()` — called from every timer IRQ. Ages the slice and, at
   expiry, requests preemption.
 - `preempt_check_irq()` — called from the IRQ-return and syscall-return

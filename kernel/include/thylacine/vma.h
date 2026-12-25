@@ -414,7 +414,7 @@ bool vma_leaving_piece_in(struct AddrSpace *as, struct vma_gone *gone, struct Bu
 // are refused by vma_alloc as NOMEM, so I-12 needs no separate gate here).
 // `*out_free` (mandatory; written on every path) receives the dead-Burrow chain
 // for burrow_free_deferred AFTER the unlock. CALLER MUST HOLD as->lock --
-// burrow_map_fixed_in is the wrapper callers outside vma.c use.
+// burrow_map_fixed is the wrapper callers outside vma.c use.
 int vma_replace_range_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
                          u64 vaddr, u64 length,
                          struct Burrow *nb, u32 prot, u64 nb_offset,

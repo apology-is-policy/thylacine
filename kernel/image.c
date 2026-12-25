@@ -286,8 +286,8 @@ struct Burrow *image_lookup_or_create_at(struct Spoor *spoor, u64 file_offset,
 // on the next pick. The entry stays cached, and empty once every page has
 // gone; the next mapper pages it in again (the Plan 9 imagereclaim shape: the
 // Image outlives its pages). Returns the pages freed. Runs in the
-// allocating context under whatever that holds (as->lock for a fault or an
-// attach); takes g_image_lock -> v->lock -> the buddy, never the cache's own
+// allocating context under whatever that holds (as->lock for a
+// fault); takes g_image_lock -> v->lock -> the buddy, never the cache's own
 // allocation path, and allocates nothing.
 static u32 image_cache_reclaim(u32 want) {
     u32 freed = 0;

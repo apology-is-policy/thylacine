@@ -25,7 +25,7 @@
 //     refcount lifecycle in isolation per specs/burrow.tla.
 //
 // At v1.0 P3-Db:
-//   - BURROW_TYPE_ANON only. Eager allocation via alloc_pages(order, KP_ZERO)
+//   - BURROW_TYPE_ANON only. Eager allocation of one block, zeroed after it,
 //     where order = ceil_log2(page_count). Size rounded up to page_count
 //     * PAGE_SIZE. Wasted memory possible for non-power-of-two page_count
 //     (acceptable for tests; production-grade per-page allocation deferred).

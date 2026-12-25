@@ -40,7 +40,7 @@
 //     vma_remove_in + vma_free. Returns 0/-1.
 //
 // At v1.0 P3-Db:
-//   - Anonymous VMOs only. alloc_pages(order, KP_ZERO) for the chunk.
+//   - Anonymous VMOs only: one block of the buddy, zeroed.
 //   - burrow_map installs a VMA only — no PTE installation. Demand paging
 //     via the user-mode fault path lands at P3-Dc.
 //   - Single-CPU lifecycle; Phase 5+ adds atomic ops.
@@ -132,9 +132,8 @@ static unsigned order_for_pages(size_t page_count) {
 // OCCUPIES -- the buddy's power-of-two rounding, not the page-rounded request.
 // Every I-32 charge site must use this, never size / PAGE_SIZE.
 //
-// alloc_pages(order) takes 1 << order pages out of the buddy -- its KP_ZERO
-// loop zeroes (1 << order) << PAGE_SHIFT bytes, which is the allocation's own
-// statement of its size -- so a 2049-page request occupies 4096. Charging the
+// An allocation of `order` takes 1 << order pages out of the buddy, all of which
+// burrow_create_anon zeroes, so a 2049-page request occupies 4096. Charging the
 // request instead of the occupancy let a Proc hold up to ~2x its I-32 budget:
 // page_count could read at most the budget while real occupancy approached
 // twice that. Bounded at 2x (the next order is never more than double), which
