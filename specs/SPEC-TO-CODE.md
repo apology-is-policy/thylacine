@@ -4429,3 +4429,27 @@ give the counts they had before it (7,429 / 63,356 and 606,053 / 5,808,370).
 
 `hypha_mixed` and `mycelium_loops_form` are red on purpose and are no bugs: each
 proves that the clean cfgs reach the state their model exists for.
+
+## srv_again.tla -- a mount finds its service again (operator vote 226, model-first, 2026-12-25)
+
+`docs/NET-SUPERVISION-DESIGN.md` sections 4 and 7, I-9. The record that all
+sessions made from one opened `/srv` name share: `next`, `busy`, the waiters.
+One action is one critical section under its lock; the handshake lies between
+two of them.
+
+| action | binds to |
+|---|---|
+| `TakesNext` | `kernel/9p_attach.c::again_next`: the newest session's root, if its server is there |
+| `Sleeps` | `p9_attached_again`: on the list first, then `busy` under the lock, then `tsleep_noteintr` |
+| `Elect` | the same look with `busy` clear: it sets it. With no post of the name `devsrv_open_again` answers at once, which the model folds into the look |
+| `ShakeOk`, `ShakeFails`, `ShakeLimit` | `again_open`: one way out, which sets `next` or counts a time limit, clears `busy` and wakes the list |
+| `Killed` | a death or a caught note, in the wait (`TSLEEP_INTR`, `TSLEEP_NOTEINTR`) or in the handshake, which returns through the same way out |
+| `Post`, `Dies`, `Breaks` | the service posted; its poster dead; one connection broken while the server lives (`p9_client_is_gone`) |
+
+The mount table is not in it. `mount_source_replace` is an unmount and a mount
+of each entry in one hold of `ns_lock`, with `mount`'s own cycle check, so what
+it reaches `territory.tla`'s two actions reach.
+
+Gate: `specs/check-srv-again.sh`. Clean counts (distinct / generated):
+- `srv_again`: 19,088 / 50,368, with `Ends`
+- `srv_again_four`: 273,231 / 855,909, safety alone

@@ -2566,7 +2566,7 @@ After step 5, the kernel has no further involvement in the hot path. The driver 
 2. All 9P sessions to the driver are clunked; affected `Spoor`s in clients are marked invalid (return `-EIO` on subsequent ops).
 3. Handles held by the driver are released (the `KObj_*` resources go back to the kernel free pool).
 4. `init` (or a designated supervisor) detects the crash and restarts the driver. New driver process gets fresh handles for the same hardware.
-5. Clients reconnect; resume.
+5. Clients reconnect; resume. A mount of a `/srv` name does so by itself: the next path that crosses it opens the name again (operator vote 226; `NET-SUPERVISION-DESIGN.md`). What was open before stays dead.
 
 This is the same shape as MINIX 3's reincarnation server. Implemented as a userspace supervisor (Phase 6+); kernel exposes the necessary signals (`/ctl/proc-events/exit`).
 
