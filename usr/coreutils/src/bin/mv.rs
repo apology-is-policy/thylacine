@@ -121,8 +121,24 @@ fn run(args: Args) -> i64 {
         } else {
             String::from(dest)
         };
-        if no_clobber && fs::metadata(target.as_str()).is_ok() {
-            continue; // -n: never overwrite an existing destination
+        if no_clobber {
+            // A link is there itself, wherever it leads. A name that cannot be looked at may be taken.
+            match File::open_link(target.as_str()) {
+                Ok(_) => {
+                    // Nothing is moved, but a source that is not there is wrong all the same.
+                    if let Err(e) = File::open_link(src) {
+                        eprintln!("mv: cannot stat '{}': {}", src, e);
+                        status = 1;
+                    }
+                    continue;
+                }
+                Err(Error::NotFound) => {}
+                Err(e) => {
+                    eprintln!("mv: cannot stat '{}': {}", target, e);
+                    status = 1;
+                    continue;
+                }
+            }
         }
         match fs::rename(src, target.as_str()) {
             Ok(()) => {

@@ -512,11 +512,9 @@ static void srv_abort(struct SrvService *svc, enum srv_state prior) {
 }
 
 // devsrv_post_listener — the create=post path (stalk-3b, STALK-DESIGN.md
-// §5.3 / D2). Mirrors sys_post_service_core's reserve -> install(KObj_Srv)
-// -> commit two-phase, but bound to the registry behind the /srv directory
-// Spoor `root` (resolved from its aux) rather than the boot registry, and
-// reached through SYS_WALK_CREATE on a /srv dir rather than the SYS_POST_-
-// SERVICE syscall. The listener handle's obj is the registry entry; the entry
+// §5.3 / D2): reserve -> install(KObj_Srv) -> commit, bound to the registry
+// behind the /srv directory Spoor `root` (resolved from its aux), and reached
+// through SYS_WALK_CREATE on a /srv dir. The listener handle's obj is the registry entry; the entry
 // stays allocated for the registry's lifetime. Each listener and borrowed
 // handle snapshot pins that registry; closing a listener does not unpost it
 // or release its trusted name reservation.
@@ -542,9 +540,9 @@ int devsrv_post_listener(struct Proc *p, struct Spoor *root,
     // elevation-only capability. srv_reserve_in applies their bounded quota.
     if (!proc_may_post_service(p) && (__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & CAP_POST_SERVICE) == 0) return -1;
 
-    // Service-name hygiene, identical to sys_post_service_core: printable
-    // ASCII, no '/' (a /srv path separator), no control bytes -- so the name
-    // can never be mis-parsed once it is a path component.
+    // Service-name hygiene: printable ASCII, no '/' (a /srv path separator),
+    // no control bytes -- so the name can never be mis-parsed once it is a
+    // path component.
     for (size_t i = 0; i < name_len; i++) {
         unsigned char c = (unsigned char)name[i];
         if (c < 0x21u || c > 0x7eu || c == '/')          return -1;
