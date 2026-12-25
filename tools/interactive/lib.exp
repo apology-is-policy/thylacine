@@ -1068,6 +1068,65 @@ proc lc_cut_power {phase} {
     lc_vm_kill
 }
 
+# Press the button and watch for the machine's end, for `watch` seconds. The answer comes into a
+# file: the serial is read here meanwhile. With `-n` it only watches.
+proc lc_power_button {{watch 120} args} {
+    set ::lc_power_end /tmp/lc-power-[pid].end
+    file delete -force $::lc_power_end
+    exec python3 $::lc_repo/tools/qmp-powerdown.py -s [lc_qmp_sock] -w $watch {*}$args > $::lc_power_end 2>@1 &
+    lc_step [expr {"-n" in $args ? "the machine is watched" : "the power button is pressed"}]
+}
+
+# What the watcher has said, once it holds `word`. The monitor is free again after its last line.
+proc lc_power_watcher {word} {
+    set why ""
+    for {set i 0} {$i < 100} {incr i} {
+        set f [open $::lc_power_end r]; set why [read $f]; close $f
+        if {[string match "*$word*" $why]} { break }
+        after 100
+    }
+    return $why
+}
+
+# Everything the serial says from here to the machine's end, which has to come by itself.
+proc lc_until_off {seconds phase} {
+    global timeout
+    set timeout $seconds
+    expect {
+        -re {EXTINCTION:} { lc_extinction_fail "kernel extinction ($phase)" }
+        timeout           { lc_fail "the machine is still on after $seconds s ($phase)" }
+        eof               { lc_step "the machine is off ($phase)" }
+    }
+    set said [string map {\r ""} $expect_out(buffer)]
+    set why [lc_power_watcher "ended "]
+    if {![string match "pressed\nended guest-shutdown\n" $why]} {
+        lc_fail "the guest did not switch the machine off ($phase): [string map {\n { }} [string trim $why]]"
+    }
+    lc_vm_kill
+    return $said
+}
+
+# Each of the lines, after the one before it.
+proc lc_in_order {said phase lines} {
+    set at 0
+    foreach line $lines {
+        set next [string first "$line" $said $at]
+        if {$next < 0} { lc_fail "'[string trim $line]' is not there after what goes before it ($phase)" }
+        set at [expr {$next + [string length $line]}]
+    }
+}
+
+# What a shutdown by the button says, in this order (docs/POWER-DESIGN.md section 2).
+set lc_power_steps {
+    "shutdown: the power button was pressed\n"
+    "shutdown: switching off: ending the sessions\n"
+    "shutdown: every session has ended\n"
+    "shutdown: the file server is saving\n"
+    "shutdown: everything is saved\n"
+    "shutdown: the file server has stopped\n"
+    "power: switching off\n"
+}
+
 # Wait for `good` in what the start says; `bad` before it is the defect.
 proc lc_start_says {good bad phase} {
     global lc_boot_timeout timeout

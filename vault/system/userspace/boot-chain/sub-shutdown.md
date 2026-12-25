@@ -164,8 +164,9 @@ A shutdown takes a second or two, most of it the file server's commit.
 ## Caveats
 
 - `device.rs` has no host test: it is the kernel's files, the file server and two threads. `ls-power.exp`
-  drives it, with a disk that stops taking writes (`tools/qmp-fail-writes.py`). No scenario has a file
-  server that hangs, and none has a pool that is wedged.
+  drives it, with a disk that stops taking writes (`tools/qmp-fail-writes.py`), and `ls-power-session.exp`
+  presses the button in a graphical session, on an image that has one. No scenario has a file server that
+  hangs, and none has a pool that is wedged.
 
 ## Provenance
 (generated -- incoming `touched` backlinks, newest first; never hand-written)
