@@ -18,8 +18,9 @@ pub const TELL_NS: u64 = 70_000_000;
 /// The least that `own_room` keeps.
 const OWN_ROOM: u64 = 2 << 20;
 
-/// What the session keeps for itself of the room in its account whenever it asks
-/// for pixels, on a display of this size. What it touches next is above all the
+/// What the session keeps for itself of the room in its account when it asks for
+/// a terminal's pixels, on a display of this size, and a quarter of it when it
+/// asks for a dialog's (`libhalcyon::fund::Leaves`). What it touches next is above all the
 /// glyphs of what it shows, which cover no more than the display at one byte a
 /// pixel; the least is for all else, on a small one. Without it a tile could
 /// take the bytes that the caches had just given back, and the first glyph
@@ -314,6 +315,11 @@ mod tests {
         assert_eq!(r.deadline(), Some(9_001 * MS));
         assert_eq!(look(&mut r, 60, 9_001 * MS), [7]);
         assert_eq!(r.deadline(), Some(9_011 * MS), "from the first pause");
+        while let Some(t) = r.deadline() {
+            look(&mut r, 90, t);
+        }
+        r.holds(0, 20_000 * MS);
+        assert_eq!(r.deadline(), Some(20_000 * MS), "the last tile went while this one waits");
     }
 
     #[test]

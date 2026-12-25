@@ -23,6 +23,31 @@ needed the operator.
 
 ---
 
+## 2026-12-25 (corona, 20:37Z-20:54Z): what a second review of the answer to a refusal found (S29-519)
+
+Opus 5.6. The review read the cures of S29-517, the overlay's bands and the kernel's reason for a refused allocation: nothing
+at P0 or P1, two at P2, seven at P3. **None of the cures has run in a guest.** The kernel they stand on has (below).
+
+- **What was kept for the session was kept from its own bars and dialogs (P2).** The cure before this one refused any
+  pixels that would leave less than 2 MiB. But that room is there to be used, so less than it is the ordinary state after a
+  shortage, and then no rail could be made anew after a change of scale. Super+Q finds no rail, and the compositor closed the tile
+  itself, a running one too, unasked. What a surface leaves goes with what it is now: a tile leaves room for the dialog that closes it, a bar
+  leaves nothing. And in a declared session the compositor refuses a close it cannot ask about, whatever the rail's reason.
+- **The scenario could not have passed on a sound system (P2),** and I had it green against a scripted guest. That guest
+  answered as I thought a session does. One leg needs the Instrument profile's placard, another the legacy profile's `exit`. It names its image now, skips on
+  another, and asserts what it was for: what a grant leaves, a size overtaken before it was answered, the last terminal with the console beside it.
+- **A placard turns into a header in place,** which the decided cure (an open function for each) did not see: the surface would have kept
+  the other's rule. The size is taken by the reconcile now, which has read the layout and knows what the surface has become.
+- **P3:** the last terminal's successor opens on one pixel and is sized after; what is only not mapped waits for any room;
+  a pane that gave no claim has to give one before it is waited for again, and another principal's never is; a stale size is stale also when
+  no offer stands (48 false "display unavailable" in the one-tile model, none now); the save scratch is at most one 2 MiB block; four missing tests.
+- **Open:** the room when an account further up is limited in another class needs a figure for each class, which is ABI (S29-520).
+
+Host: halcyond 632, libhalcyon 266, libtapestry 48, tapestryd 172; 79 and 13 planted faults red; the one-tile model without a dark end in
+64,195 states. The kernel suite of 35e220e48 on the Pi (KVM, 4 CPUs): 3079 of 3079.
+
+---
+
 ## 2026-12-25 (corona, 20:16Z-20:34Z): what MM-4 still owed its gates, while a review read the last cures
 
 Opus 5.6. **Nothing here has run in a guest.** Compiled, with no warning.

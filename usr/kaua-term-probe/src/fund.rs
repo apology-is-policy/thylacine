@@ -169,9 +169,38 @@ pub fn reckoned(r: &EventRing) -> Result {
     check(r.has_room(320, 200) && open().is_ok(), "control: there is room")?;
     r.keep_free(u64::MAX);
     check(!r.has_room(320, 200) && matches!(open(), Err(TapError::NoRoom)), "all the room is kept")?;
+    on_the_edge(r)?;
     r.keep_free(0);
     check(open().is_ok(), "none is kept")?;
     libthyla_rs::println!("FUND reckoned PASS");
+    Ok(())
+}
+
+/// So much is kept that a surface has an eighth of a MiB more than it needs, then as much less, which
+/// is less than its last block is rounded up by. What other programs take meanwhile moves the edge,
+/// and is seen by reading the room on both sides of the question.
+fn on_the_edge(r: &EventRing) -> Result {
+    const OFF: u64 = 128 << 10;
+    let (w, h) = (320, 200);
+    let takes = funded_bytes(w, h);
+    check(takes - weave_bytes(w, h) > OFF, "control: the last block is rounded up")?;
+    for (fits, what) in [(true, "room for it and what it leaves"), (false, "too little by less than a block")] {
+        let mut steady = false;
+        for _ in 0..16 {
+            let room = r.figures().room;
+            check(room > 2 * takes, "control: room to keep")?;
+            let need = if fits { room - OFF } else { room + OFF };
+            // A window leaves what is kept and a quarter of it.
+            r.keep_free((need - takes) / 5 * 4);
+            let says = r.has_room(w, h);
+            if r.figures().room.abs_diff(room) < OFF / 2 {
+                check(says == fits, what)?;
+                steady = true;
+                break;
+            }
+        }
+        check(steady, "the room does not hold still")?;
+    }
     Ok(())
 }
 

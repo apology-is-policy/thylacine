@@ -24,6 +24,7 @@ use halcyond::layout::Sheet;
 use halcyond::menu::{menu_key, menu_list, menu_size, Action, Menu};
 use halcyond::picker::{self, Picker};
 use halcyond::raster::GlyphSource;
+use libhalcyon::fund::Leaves;
 use tapestry::{
     EventRing, Surface, TapError, TEV_CLOSE, TEV_CONFIGURE, TEV_KEY, TEV_PTR_BTN, TEV_PTR_MOVE,
     TEV_SCROLL,
@@ -184,7 +185,7 @@ impl MenuSet {
         let mut surf = Surface::menu_on(&self.ring, w, h);
         if matches!(surf, Err(TapError::NoRoom)) {
             // It may be the dialog that ends what holds the memory.
-            crate::session::drop_caches(&self.ring, gs);
+            crate::session::drop_caches(&self.ring, gs, Leaves::Quarter);
             surf = Surface::menu_on(&self.ring, w, h);
         }
         let surf = match surf {

@@ -2,7 +2,6 @@
 //! waits for pixels, and for how many bytes (SHARED-MEMORY-ACCOUNTING section 19).
 
 use crate::relief::Answer;
-use libhalcyon::fund::funded_bytes;
 use tapestry::{Event, TapError, TEV_CONFIGURE};
 
 /// What only the mapping of pixels that are paid for takes: its page tables, of
@@ -10,18 +9,26 @@ use tapestry::{Event, TapError, TEV_CONFIGURE};
 const MAPPING: u64 = 4096;
 
 /// `took` is how the offer `e` went. After it the tile has pixels or not
-/// (`drawable`), and its surface is `w` by `h`.
-pub fn answer(e: &Event, took: &Result<(), TapError>, drawable: bool, (w, h): (u32, u32)) -> Answer {
+/// (`drawable`), and its surface is `w` by `h`. `needs` is the room there has to
+/// be for its pixels at a size.
+pub fn answer(
+    e: &Event,
+    took: &Result<(), TapError>,
+    drawable: bool,
+    (w, h): (u32, u32),
+    needs: impl Fn(u32, u32) -> u64,
+) -> Answer {
     let size = e.kind == TEV_CONFIGURE;
     match took {
         // A tile with no pixels has only taken note of its size: what it waits
         // for is still on offer, at that size.
-        Ok(()) if size && !drawable => Answer::Noted(funded_bytes(w, h)),
+        Ok(()) if size && !drawable => Answer::Noted(needs(w, h)),
         Ok(()) => Answer::Done,
         Err(TapError::Busy) => Answer::Stale,
-        Err(TapError::NoRoom) if size => Answer::Refused(funded_bytes(e.value >> 16, e.value & 0xffff)),
-        Err(TapError::NoRoom) => Answer::Refused(funded_bytes(w, h)),
-        // A resume whose pixels could not be mapped was given up; a size stands.
+        Err(TapError::NoRoom) if size => Answer::Refused(needs(e.value >> 16, e.value & 0xffff)),
+        Err(TapError::NoRoom) => Answer::Refused(needs(w, h)),
+        // A resume whose pixels could not be mapped was given up; a size stands, and to map
+        // it gives the old pixels back, so nothing has to be left.
         Err(TapError::Map) if size => Answer::Refused(MAPPING),
         Err(_) => Answer::Over,
     }
@@ -30,6 +37,7 @@ pub fn answer(e: &Event, took: &Result<(), TapError>, drawable: bool, (w, h): (u
 #[cfg(test)]
 mod tests {
     use super::*;
+    use libhalcyon::fund::Leaves;
     use tapestry::TEV_STORAGE;
 
     #[test]
@@ -37,7 +45,8 @@ mod tests {
         let e = |kind| Event { kind, code: 1, value: 640 << 16 | 400, rune: 0, mods: 0, flags: 0, tick: 0 };
         let (size, pixels) = (e(TEV_CONFIGURE), e(TEV_STORAGE));
         let has = (320, 200);
-        let (offered, own) = (funded_bytes(640, 400), funded_bytes(320, 200));
+        let needs = |w, h| Leaves::Most.need(2 << 20, w, h);
+        let (offered, own) = (needs(640, 400), needs(320, 200));
         assert!(offered > own && own > MAPPING && MAPPING > 0);
         for (e, took, drawable, want) in [
             (&size, Ok(()), true, Answer::Done),
@@ -53,7 +62,7 @@ mod tests {
             (&pixels, Err(TapError::Map), false, Answer::Over),
             (&pixels, Err(TapError::Protocol), false, Answer::Over),
         ] {
-            assert_eq!(answer(e, &took, drawable, has), want, "{} {took:?}", e.kind);
+            assert_eq!(answer(e, &took, drawable, has, needs), want, "{} {took:?}", e.kind);
         }
     }
 }

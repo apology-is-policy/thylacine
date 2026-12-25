@@ -1285,6 +1285,14 @@ pub extern "C" fn rs_main() -> i64 {
             return 1;
         }
     }
+    // With that offer taken none stands, and an older serial is stale all the same.
+    match b.reweave(1, 1, 0) {
+        Err(TapError::Busy) => {}
+        r => {
+            say!("tapestry-battery: FAIL stale serial with no offer {:?}", r);
+            return 1;
+        }
+    }
     // Scenario 2a (the H-arc round-1 audit, A-F2): the DRAINING refusal.
     // B has acked (the old generation drains until B's first present) but
     // not presented; a second, different-size offer arrives meanwhile (the

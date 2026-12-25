@@ -238,9 +238,13 @@ summed before the looks and before each wait, so no path that frees them has to 
 once, after 70 ms: "No memory for this tile's display; switch away and back to retry". The layout is read first, since
 nothing tells a tile without pixels that it was hidden.
 
-`own_room` is what the session keeps of its account's room whenever it asks for pixels: a byte for each pixel of the
+`own_room` is what the session keeps of its account's room: a byte for each pixel of the
 display, at least 2 MiB. `new_ring` gives it to each ring (`keep_free`), and the layout pass anew when the display changes. The heap is
-charged to the same account at first touch, and a touch past the limit ends the session.
+charged to the same account at first touch, and a touch past the limit ends the session. A tile and a placard leave that and a
+quarter more, a dialog a quarter, the bars and headers nothing (`Leaves`, [[sub-libtapestry]]), so what a tile left has room for
+the dialog that closes it and for a rail made anew. `ChromeSet::pump` only notes the size a chrome surface is offered; `reconcile` takes it
+(`Tile::take_size`), since the layout says whether the pane shows a placard or a header now, and tries one there was no memory for again each time.
+`drop_caches` trims the heap only while the account has left what the surface it is called for leaves.
 
 `offers::answer` says what a tile's answer to an offer comes to (`Answer`), and `Relief::came` and `asked` what follows,
 for an event and for a look. An offer outlives its refusal after `NoRoom`, and after `Map` for a size, which was accepted
@@ -254,7 +258,9 @@ first time and by the looks after that; `reconcile` only corrects the size, and 
 filled or hidden. So the looks come behind it in the loop. `open_tile` reads the room before it mints the claim, which would
 reserve the pane and keep its workspace from vanishing. `ChromeSet::reconcile` makes no placard for such a pane (`opening`). When no look is left
 `refuse_tile` tells the user, closes the pane and puts it in `closed`, if the pane still gives a claim: it may have been
-filled, or be another program's. The session does not end with its last tile while `opening` names a pane. The same is done when the program cannot be
+filled, or be another program's. Such a pane goes into `not_ours`, and has to give a claim before it is waited for again; one of another
+principal (`may_be_ours`, by `pane/<id>/owner`) is never waited for. The session does not end with its last tile while `opening` names a pane, and with no tile left `open_tile`
+makes the surface at `UNSIZED`: the console's surface has come forward beside the pane, and the size follows when the display is the session's again (`sized`). The same is done when the program cannot be
 started: there the pane goes with its surface, and the user was not told (S29-511).
 
 `leaf_size` is the size a terminal is made at: `geometry`, or for a pane that shows its placard `body_of_placard` of
