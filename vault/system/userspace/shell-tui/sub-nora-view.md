@@ -18,7 +18,7 @@ hazards: []
 abis: [abi-halcyon-palette]
 design: []
 created: 2026-08-03
-updated: 2026-11-03
+updated: 2026-12-25
 area: userspace
 ---
 ## Purpose
@@ -100,8 +100,13 @@ what it acts on.
 Within `render_editor` the overlays are ordered by who owns the cursor. The
 completion popup, the which-key menu and the two pickers each *return* their own
 cursor position and stop; the command popup and the hint draw and fall through;
-hover paints last, over everything including the block cursor, and deliberately
-does not take the cursor because it is non-modal and the next key dismisses it.
+hover paints after them, over everything including the block cursor, and deliberately
+does not take the cursor because it is non-modal and the next key dismisses it. Only the
+box for long status words comes later.
+
+Status words that are longer than the status row are shown twice: their beginning in the row,
+and all of them in a box titled `message` over the text, drawn as the hover is (`render_box`).
+A refused save says where the text is, and that must not be cut off.
 
 ### The scroll offset is computed, not stored
 
