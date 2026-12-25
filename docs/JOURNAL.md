@@ -22,6 +22,27 @@ needed the operator.
 
 
 ---
+## 2026-12-25 (aux): two programs that did not hear a resize, and a machine that was saved to a file
+
+The Mac runner arc, station 9 and a look ahead at suspend, on main 971dc8f4a. Opus 5.6. The shutdown's programs and what a logout ends still wait for the operator.
+
+**What came out.** prowl and quarry follow their tile when it is resized. That was the piece left over from nora's sizes this morning (OPEN-BUGS 2026-12-25T11:16:25Z). nora hears of a resize through its note queue, and I did not want that for these two: a program that opens its queue is ended by `kill` alone. The kernel had all that was needed, a table of defaults for each note, a handler, and a poll that lets a class of notes in for as long as it waits. `PollNote` in libthyla-rs puts them together, and the kernel is unchanged.
+
+**The review** (0 P0, 0 P1, 1 P2, 5 P3) found what the change had not looked at. Behind a benchmark quarry drew only what differed from its last picture, over the engine's text. That was so before too, and stayed hidden because quarry called the bench "piped" and it was not. It draws the whole screen now. An Escape that is pressed while a divider is dragged was held for as long as the sizes came. And a stop that is posted just as a wait puts its mask in is held until that wait ends. That one is the kernel's and older than this change, in every ppoll that lets SIGTSTP in. The cure is written and waits for a run of `pty_stop.tla`, and Kora is off (OPEN-BUGS 2026-12-25T12:09:24Z).
+
+**Suspend.** Close is to save the machine to disk (vote M4), and nobody had tried it. The app's own machine is refused, for its sound device alone. Without that device 463 MB are saved in 3.7 s and loaded in under a second. A `sleep` ends on time, and twelve file copies that were cut in their middle end whole. The wall clock is behind by the time the machine was away. What stays open is OpenGL: QEMU's display device cannot be saved once it has virgl, in any version, so that Close and OpenGL exclude each other until something is decided. For the sound device there is a series on QEMU's list. Ported to our version it saves the machine, and a file that was playing goes on in the new one with 5.8 ms missing at the seam. It is not in our queue yet: a guest talks to that code, and a review comes first.
+
+**Wrong turns.**
+- My witness read a wait status below ten as a word of the program's own. A program that a note ended has the raw status 1. It asks for the packed word now, which names the signal.
+- In the first run prowl.exp and quarry.exp never started: their directories had the names of the two programs that were copied beside them.
+- The leg for the benchmark waited for quarry's line of keys. Behind a benchmark the result stands there. The fault that this leg is for would have been red as well, for the wrong reason, and only the healthy run said so.
+- The same fault was then red in words that no other run had, "the shell is not back". I took it for a lost key, and read the kernel's poll before I looked at the name: I had called the program `quarry-old`, and `ut` gives raw input by name. The `q` stood in a cooked line and waited for Enter. Under its real name the fault is red in its own words, and 160 rounds of starting and quitting the two programs lost no key, 120 of them with two resizes just before it.
+- The leg for `interrupt` ran prowl in a tile without the shell, and nothing ended it. That is how Halcyon runs a program that a pane's tag names. Only `ut` claims the terminal, so such a program hears no resize, no Ctrl-C and no hangup. It is a defect of its own and older (OPEN-BUGS 2026-12-25T12:37:27Z). The leg goes through the shell now.
+- My first test of a sound across a save passed and had shown nothing: the file with what the second machine played held 44 bytes, a header. QEMU begins that file anew whenever the guest stops its stream. The second test ends in the middle of the sound and compares the bytes.
+- A saved machine comes back paused, as it was saved, and my first script waited for it to go on.
+
+**What is not covered.** `term`, a quit and a stop have no leg against prowl. That an equal size draws nothing twice was read. A Mac that sleeps, and the app's display after a restore, were not tried.
+
 ## 2026-12-25 (aux): two faults that were blamed on Apple's hypervisor, and one of the editor's own
 
 The Mac runner arc, station 9, on main 009551e66. Opus 5.6. The shutdown's programs wait for the operator, and this needed neither an answer nor a new image. The plan still listed two faults of the guest under HVF as open: a key held down wedges the console, and nora comes up at the wrong size with stray keys. The Mac app runs under HVF only.
