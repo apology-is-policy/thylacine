@@ -1193,7 +1193,7 @@ static void ll_dying_unmap_at_a_gap(u64 at) {
     if (at || g_ll_did) return;
     g_ll_did = true;
     __atomic_store_n(&g_ll_p->group_exit_msg, "killed", __ATOMIC_RELEASE);
-    g_ll_made      = sys_burrow_detach_for_proc(g_ll_p, g_ll_second, 600 * PAGE_SIZE);
+    g_ll_made      = burrow_detach_range(g_ll_p, g_ll_second, 600 * PAGE_SIZE);   // the call says -1 for each refusal
     g_ll_gaps_then = g_ll_gaps;
     ll_live_on(g_ll_p);
 }
