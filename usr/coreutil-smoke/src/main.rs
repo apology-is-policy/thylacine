@@ -747,6 +747,7 @@ pub extern "C" fn rs_main() -> i64 {
     write_fails(&mut c, "head reports a banner it could not write", "head", &["-n", "1", "/dev/null", "/dev/null"]);
     write_fails(&mut c, "tail reports a banner it could not write", "tail", &["-n", "1", "/dev/null", "/dev/null"]);
     write_fails(&mut c, "ns reports raw text it could not write", "ns", &["--color=never"]);
+    write_fails(&mut c, "echo reports a line it could not write", "echo", &["a", "b"]);
     null_stdio(&mut c);
 
     // --- LS-3c misc coreutils ---

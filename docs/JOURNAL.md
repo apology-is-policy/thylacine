@@ -46,6 +46,9 @@ Opus 5.6. Both were left open by the entry below.
   may end what a member owes; `paneplace` chose the death. The session's own words were already that it goes on without the service.
   It gives the seat back first now (`leave_seat`, at most 4 s), and a retired member owes nothing (`Participant::may_owe`, a planted fault red).
   Shown on the Pi: the session comes up in an account of its own and says `inline-media service unavailable`.
+- **`ls-halcyon-relief` ran whole for the first time (23:31Z, the Pi): seven of its eight legs pass.** The eighth was red for a defect outside of it
+  (S29-534): `echo` wrote each word by itself and exited 0 whatever came of it, so `echo close 10 > /dev/tapestry/layout` was three bad commands. Plan 9's
+  makes one write and fails with it, and so does ours now. That the leg is green with it is not shown yet.
 - **The scenarios say at once that their session has ended.** `under-limit.tcl` hears the probe's `under ended` wherever it waits for the session: four
   planted endings are red with that reason. With them, 98 faults are planted for the three scenarios, and all are red.
 
