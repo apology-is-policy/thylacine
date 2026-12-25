@@ -1108,8 +1108,10 @@ refused has not, and the answer does not say which. So tapestryd never finds the
 the close gives back what was not spent. `tools/test-warp-client.py` runs that client against the
 kernel's own `kobj_dma_plan_pages`.
 
-Neither half has run in a guest. `warp-prove fund` is the server's proof and needs a GL host, and Mesa pays only
-once its archives are built again: until then its lines come without the word.
+The server's half runs on the Pi's GPU (2026-12-25, e2a8ebddb). `warp-prove fund` reads its own account round every
+step: one voucher pays for two buffers and has nothing for a third or for a ring, a wrong word takes nothing, and
+the price comes back when the buffer goes and not when the voucher does. It is red when the compositor ignores the
+voucher. Mesa pays only once its archives are built again: until then its lines come without the word.
 
 ### Owed
 

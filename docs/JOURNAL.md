@@ -47,7 +47,13 @@ Branch corona/accounts-on-b3k, with main fdeba67cf merged. No kernel code change
 What it cost: an hour of the Mac, of which the two omissions took about 20 minutes. Both would have been
 found without a machine by building what a bake builds.
 
-Open: GPU buffers on real hardware (the Pi); Mesa's archives, which make its programs pay; a limit on what a program
+**GPU buffers, on the Pi (06:09Z-07:41Z).** The first run was red, and by the test's own fault (S29-476): `write_rc` says
+Ok(-12) for a refused write, and the leg compared it with Err(-12). The same slip had made a control that no refusal
+could turn red. The scenario had stopped at the word FAIL and left the reason in the guest, so it took a reading of both
+sides to find. e2a8ebddb; the program was swapped into the image with the tree's own packer, after the packer had
+given back the old image byte for byte. Second run: green, and red as predicted when the compositor ignores the voucher.
+
+Open: Mesa's archives, which make its programs pay; a limit on what a program
 allocates for itself (step (f), a question for the operator); a bound for a line that names nobody.
 
 ---
