@@ -20,7 +20,7 @@ use alloc::vec::Vec;
 
 use alloc::string::String;
 use beacon::verbs::{parse as parse_verbs, Rule};
-use halcyond::chrome::{abbrev_home, parse_leaves_all, parse_rect, program_name};
+use halcyond::chrome::{abbrev_home, body_of_placard, parse_leaves_all, parse_rect, program_name};
 use halcyond::downq::DownQueue;
 use halcyond::input::{map_key, normal_key, Mode, NormalAct};
 use halcyond::layout::{sheet_for, Sheet};
@@ -246,18 +246,18 @@ fn mint_claim(troot: i64, id: u32) -> Option<u128> {
     u128::from_str_radix(s.trim(), 16).ok()
 }
 
-/// The leaf's content rect (w, h) from `pane/<id>/geometry`, so a claim-placed
-/// surface is minted at the leaf's exact size -- no display-sized transient
-/// that a follow-up CONFIGURE would immediately shrink. None (fall back to the
-/// display size) if the file is absent or degenerate; a CONFIGURE still
-/// corrects any staleness.
-fn leaf_geometry(troot: i64, id: u32) -> Option<(u32, u32)> {
-    let s = read_file(troot, &format!("pane/{}/geometry", id))?;
-    let r = parse_rect(&s)?;
-    if r.2 == 0 || r.3 == 0 {
-        return None;
-    }
-    Some((r.2, r.3))
+/// The size (w, h) that a terminal in the empty leaf `id` gets, so that its
+/// surface is minted at it: one of the display's size would be made anew at
+/// once, with both held meanwhile. `geometry` says it, or for a pane that shows
+/// its placard and has no body yet, `tagbar`. The display's size if neither can
+/// be read; a CONFIGURE corrects any staleness.
+fn leaf_size(troot: i64, id: u32, geom: Geom, sheet: &Sheet) -> (u32, u32) {
+    let rect = |name| read_file(troot, &format!("pane/{}/{}", id, name)).and_then(|s| parse_rect(&s));
+    rect("geometry")
+        .filter(|r| r.2 != 0 && r.3 != 0)
+        .map(|r| (r.2, r.3))
+        .or_else(|| body_of_placard(rect("tagbar")?, sheet.metrics.header_h))
+        .unwrap_or((geom.disp_w, geom.disp_h))
 }
 
 /// One session tile: a `kaua-term` child hosting `ut`, its content Surface in
@@ -1379,12 +1379,10 @@ fn reconcile(
     geom: Geom,
     home: Option<&str>,
     places: &mut Option<PanePlaceServer>,
-    // The session's resolved terminal palette: a tile created LATER must be
-    // born in the same theme as the ones already up.
-    palette: vt::Palette,
+    sheet: &Sheet,
     status: &mut statusset::StatusBar,
     dying: &mut Vec<Dying>,
-    gs: &mut GlyphSource,
+    relief: &mut Relief<Ask>,
 ) -> Option<String> {
     let layout = read_file(troot, "layout")?;
     let leaves = parse_leaves_all(&layout);
@@ -1392,9 +1390,6 @@ fn reconcile(
     let closed_v: Vec<u32> = closed.iter().copied().collect();
     let opened_v: Vec<u32> = opened.iter().copied().collect();
     let plan = plan_tiles(&leaves, &have, &closed_v, &opened_v);
-    // The tiles that are not on screen, the first to give memory back.
-    let shown = |leaf: u32| leaves.iter().any(|l| l.id == leaf && !l.hidden && !l.backgrounded);
-    let off: Vec<u32> = have.iter().copied().filter(|&leaf| !shown(leaf)).collect();
 
     for leaf in plan.drop {
         // A tile waiting for a pane is in no layout.
@@ -1441,71 +1436,17 @@ fn reconcile(
             dying.push(t.hang_up(libthyla_rs::time::monotonic_ns()));
         }
     }
+    // One that waits is asked for by the looks, for the size its pane has now;
+    // one whose pane went, was filled or is hidden waits no more.
+    relief.keep(|leaf, ask| !matches!(ask, Ask::Open) || plan.create.contains(&leaf));
     for leaf in plan.create {
-        // The claim IS the owner+emptiness authority: a leaf that is not ours
-        // (or already taken) fails here and is skipped.
-        let token = match mint_claim(troot, leaf) {
-            Some(t) => t,
-            None => continue,
-        };
-        // H-4d: the leaf's tag is the tile's command line (a restore tool
-        // names the leaves it builds and leaves them to us); empty = the
-        // shell. Read AFTER the mint: the mint is the ownership proof, and a
-        // tag written before the tool's conn went is what the mint's
-        // reservation guaranteed we did not race.
-        let tag = read_file(troot, &format!("pane/{}/tag", leaf)).unwrap_or_default();
-        let argv = tile_command(tag.trim_end_matches('\n'), home, |p| fs::exists(p));
-        // Mint at the leaf's own content rect (a CONFIGURE still corrects any
-        // staleness); fall back to the display size if geometry is unreadable.
-        let (w, h) = leaf_geometry(troot, leaf).unwrap_or((geom.disp_w, geom.disp_h));
-        let mut opened = Surface::open_storage_claim_on(ring, w, h, token);
-        if matches!(opened, Err(TapError::NoRoom)) && make_room(tiles, &off, gs, weave_bytes(w, h)) {
-            opened = Surface::open_storage_claim_on(ring, w, h, token);
-        }
-        let surf = match opened {
-            Ok(s) => s,
-            Err(e) => {
-                // A leaf the compositor cannot host (the surface pool is at
-                // its cap) must not stay empty and focused with the keyboard
-                // routed into it: say once and close it.
-                say!(
-                    "halcyond: session tile leaf={} refused {:?} -- closing",
-                    leaf,
-                    e
-                );
-                let why = if matches!(e, TapError::NoRoom) { "no memory for its display" } else { "display resources unavailable" };
-                status.notify(&format!("Cannot open terminal: {}", why), true);
-                let mut cmd = alloc::string::String::new();
-                let _ = core::fmt::write(&mut cmd, format_args!("close {}", leaf));
-                layout_verb(troot, &cmd);
-                continue;
-            }
-        };
-        let budget = SESSION_SCROLLBACK_BUDGET / (tiles.len() + 1);
-        // I-47 (14.7.2): mint + register this pane's inline-media channel and
-        // pass its /env address to the spawn (child snapshots it).
-        let place_addr = pane_channel(places, leaf);
-        match SessionTile::spawn(
-            leaf,
-            surf,
-            geom,
-            &argv,
-            tag.trim_end_matches('\n'),
-            budget,
-            place_addr.as_deref(),
-            palette,
-        ) {
-            Some(t) => {
-                tiles.insert(leaf, t);
-            }
-            None => {
-                // The token was registered; the tile never lived -- drop the
-                // route so a stale token cannot resolve.
-                if let Some(p) = places.as_mut() {
-                    p.unregister_leaf(leaf);
-                }
-                say!("halcyond: session tile leaf={} spawn failed", leaf);
-            }
+        let now = libthyla_rs::time::monotonic_ns();
+        if relief.waiting().any(|(pane, _)| pane == leaf) {
+            let (w, h) = leaf_size(troot, leaf, geom, sheet);
+            relief.needs(leaf, weave_bytes(w, h), now);
+        } else if let Err(need) = open_tile(ring, troot, leaf, tiles, closed, geom, home, places, sheet, status) {
+            say!("halcyond: pane {} waits for memory to open its terminal", leaf);
+            relief.refused(leaf, Ask::Open, need, now);
         }
     }
     // Every tile's share of the ONE scrollback budget follows the tile count.
@@ -1514,6 +1455,83 @@ fn reconcile(
         t.tile.set_content_budget(share);
     }
     Some(layout)
+}
+
+/// Open a terminal in the empty pane `leaf`: its surface, and in that its
+/// program. `Err` when there was no memory for the pixels, this many bytes:
+/// nothing was opened and the pane stands. All else is dealt with here.
+fn open_tile(
+    ring: &EventRing,
+    troot: i64,
+    leaf: u32,
+    tiles: &mut BTreeMap<u32, SessionTile>,
+    closed: &mut BTreeSet<u32>,
+    geom: Geom,
+    home: Option<&str>,
+    places: &mut Option<PanePlaceServer>,
+    sheet: &Sheet,
+    status: &mut statusset::StatusBar,
+) -> Result<(), u64> {
+    // The claim IS the owner+emptiness authority: a leaf that is not ours
+    // (or already taken) fails here and is skipped.
+    let token = match mint_claim(troot, leaf) {
+        Some(t) => t,
+        None => return Ok(()),
+    };
+    // H-4d: the leaf's tag is the tile's command line (a restore tool
+    // names the leaves it builds and leaves them to us); empty = the
+    // shell. Read AFTER the mint: the mint is the ownership proof, and a
+    // tag written before the tool's conn went is what the mint's
+    // reservation guaranteed we did not race.
+    let tag = read_file(troot, &format!("pane/{}/tag", leaf)).unwrap_or_default();
+    let argv = tile_command(tag.trim_end_matches('\n'), home, |p| fs::exists(p));
+    let (w, h) = leaf_size(troot, leaf, geom, sheet);
+    let surf = match Surface::open_storage_claim_on(ring, w, h, token) {
+        Ok(s) => s,
+        Err(TapError::NoRoom) => return Err(weave_bytes(w, h)),
+        Err(e) => {
+            say!("halcyond: session tile leaf={} refused {:?} -- closing", leaf, e);
+            refuse_tile(troot, closed, status, leaf, "display resources unavailable");
+            return Ok(());
+        }
+    };
+    let budget = SESSION_SCROLLBACK_BUDGET / (tiles.len() + 1);
+    // I-47 (14.7.2): mint + register this pane's inline-media channel and
+    // pass its /env address to the spawn (child snapshots it).
+    let place_addr = pane_channel(places, leaf);
+    match SessionTile::spawn(
+        leaf,
+        surf,
+        geom,
+        &argv,
+        tag.trim_end_matches('\n'),
+        budget,
+        place_addr.as_deref(),
+        sheet.theme.terminal,
+    ) {
+        Some(t) => {
+            tiles.insert(leaf, t);
+        }
+        None => {
+            // The token was registered; the tile never lived -- drop the
+            // route so a stale token cannot resolve.
+            if let Some(p) = places.as_mut() {
+                p.unregister_leaf(leaf);
+            }
+            say!("halcyond: session tile leaf={} spawn failed -- closing", leaf);
+            refuse_tile(troot, closed, status, leaf, "its program did not start");
+        }
+    }
+    Ok(())
+}
+
+/// A leaf no terminal can be had for must not stay empty and focused with the
+/// keyboard routed into it: say so once and close it. Like any closed leaf it is
+/// not filled again unasked, also when the verb is refused.
+fn refuse_tile(troot: i64, closed: &mut BTreeSet<u32>, status: &mut statusset::StatusBar, leaf: u32, why: &str) {
+    closed.insert(leaf);
+    status.notify(&format!("Cannot open terminal: {}", why), true);
+    layout_verb(troot, &format!("close {}", leaf));
 }
 
 /// HALCYON-THEME 3.4: push our RESOLVED theme to the compositor, so the
@@ -2134,8 +2152,8 @@ pub fn run(home: Option<String>) -> i64 {
     // the terminals hung up and not yet reaped.
     let mut rebinds = Rebinds::new();
     let mut waiting_due: u64 = 0;
-    // The tiles whose pixels there was no memory for.
-    let mut relief: Relief<tapestry::Event> = Relief::new();
+    // The panes whose pixels there was no memory for.
+    let mut relief: Relief<Ask> = Relief::new();
     let mut dying: Vec<Dying> = Vec::new();
     // The session init child (H-4c: rio's `-i` idiom), spawned once after the
     // first present; reaped at the loop top; killed at logout.
@@ -2586,7 +2604,7 @@ pub fn run(home: Option<String>) -> i64 {
                                         say!("halcyond: tile {} {} refused {:?}", leaf,
                                             if size { "resize" } else { "storage" }, why);
                                         if offer_stands(&e, &why) {
-                                            relief.refused(leaf, e, t.offer_bytes(&e, &why),
+                                            relief.refused(leaf, Ask::Offer(e), t.offer_bytes(&e, &why),
                                                 libthyla_rs::time::monotonic_ns());
                                         } else {
                                             relief.settled(leaf);
@@ -2688,7 +2706,7 @@ pub fn run(home: Option<String>) -> i64 {
                     &ring, &mut tiles, &mut places, &mut chrome, &mut menus, &mut status, &mut rail,
                 ));
                 rebinds.clear();
-                relief.keep(|_| false);
+                relief.keep(|_, _| false);
                 menu_leaf = None;
                 pending_close = None;
                 restart_req = None;
@@ -2709,23 +2727,38 @@ pub fn run(home: Option<String>) -> i64 {
             if gone {
                 continue;
             }
-            // (2a) The tiles there was no memory for (SHARED-MEMORY-ACCOUNTING
-            // 19), asked for again when enough has come back.
+            // (2a) What there was no memory for (SHARED-MEMORY-ACCOUNTING 19),
+            // asked for again when enough has come back.
             let now = libthyla_rs::time::monotonic_ns();
-            relief.keep(|leaf| tiles.contains_key(&leaf));
-            relief.holds(pixels_held(&tiles), now);
+            relief.keep(|leaf, ask| matches!(ask, Ask::Open) || tiles.contains_key(&leaf));
+            relief.holds(pixels_held(&tiles, &chrome, &menus), now);
             if relief.take_caches() {
                 drop_caches(&mut gs);
             }
             let mut lost = false;
             while relief.due(now) {
-                let Some((leaf, e)) = relief.look(account_figures(), now) else { break };
+                let Some((leaf, ask)) = relief.look(account_figures(), now) else { break };
+                let Ask::Offer(e) = ask else {
+                    match open_tile(
+                        &ring, troot, leaf, &mut tiles, &mut closed, geom, home.as_deref(), &mut places, &sheet, &mut status,
+                    ) {
+                        Ok(()) => {
+                            relief.settled(leaf);
+                            relayout = true;
+                        }
+                        Err(need) => relief.needs(leaf, need, now),
+                    }
+                    continue;
+                };
                 let Some(t) = tiles.get_mut(&leaf) else { continue };
                 match t.take_offer(&e, geom, &mut wire_out) {
                     Ok(()) => {
                         relief.settled(leaf);
                         relayout |= e.kind == TEV_CONFIGURE;
-                        say!("halcyond: tile {} has its pixels after a refusal", leaf);
+                        // One that was hidden meanwhile has only noted its size.
+                        if t.drawable() {
+                            say!("halcyond: tile {} has its pixels after a refusal", leaf);
+                        }
                     }
                     Err(TapError::Busy) => relief.settled(leaf),
                     Err(TapError::Gone) => {
@@ -2743,7 +2776,27 @@ pub fn run(home: Option<String>) -> i64 {
             if lost {
                 continue; // the next pass takes the death in
             }
+            if relief.deadline().is_none() {
+                // No look is left, and a terminal without a display is not opened.
+                for leaf in opening(&relief) {
+                    relief.settled(leaf);
+                    say!("halcyond: session tile leaf={} refused NoRoom -- closing", leaf);
+                    refuse_tile(troot, &mut closed, &mut status, leaf, "no memory for its display");
+                    relayout = true;
+                }
+            }
             while let Some(leaf) = relief.tell(now) {
+                if opening(&relief).contains(&leaf) {
+                    continue; // told of when it is given up
+                }
+                // Nothing tells a tile without pixels that it was hidden.
+                let hidden = |text: String| {
+                    !parse_leaves_all(&text).iter().any(|l| l.id == leaf && !l.hidden && !l.backgrounded)
+                };
+                if read_file(troot, "layout").is_some_and(hidden) {
+                    relief.settled(leaf);
+                    continue;
+                }
                 say!("halcyond: tile {} waits for memory for its pixels", leaf);
                 status.notify(no_pixels(&TapError::NoRoom), true);
             }
@@ -2810,10 +2863,10 @@ pub fn run(home: Option<String>) -> i64 {
                     geom,
                     home.as_deref(),
                     &mut places,
-                    sheet.theme.terminal,
+                    &sheet,
                     &mut status,
                     &mut dying,
-                    &mut gs,
+                    &mut relief,
                 ) {
                     copies.note(&text);
                 }
@@ -3037,7 +3090,7 @@ pub fn run(home: Option<String>) -> i64 {
                             }
                         })
                     };
-                    chrome.reconcile(troot, u32::MAX, &sheet, &mut gs, &describe, true);
+                    chrome.reconcile(troot, u32::MAX, &sheet, &mut gs, &describe, true, &opening(&relief));
                     for t in tiles.values_mut() {
                         t.trail_painted = String::from(t.tile.scrollback.cwd());
                     }
@@ -3379,6 +3432,8 @@ pub fn run(home: Option<String>) -> i64 {
             timeout,
             (!dying.is_empty()).then_some(TEARDOWN_POLL_MS as i32),
         );
+        // Again, for what went since (2a).
+        relief.holds(pixels_held(&tiles, &chrome, &menus), hold_now);
         let due = [
             rebinds.deadline(),
             (down.is_none() && tiles.keys().any(|&k| relayout::is_waiting(k))).then_some(waiting_due),
@@ -4214,7 +4269,7 @@ fn account_figures() -> Figures {
 
 /// Give back what can be made again (SHARED-MEMORY-ACCOUNTING 19): the caches
 /// of the renderer, then what the heap has free and still holds.
-fn drop_caches(gs: &mut GlyphSource) {
+pub(crate) fn drop_caches(gs: &mut GlyphSource) {
     #[cfg(feature = "test-mode")]
     let before = libthyla_rs::alloc::footprint();
     gs.give_back();
@@ -4223,37 +4278,28 @@ fn drop_caches(gs: &mut GlyphSource) {
     say!("halcyond: caches dropped, heap {} -> {} KiB", before >> 10, libthyla_rs::alloc::footprint() >> 10);
 }
 
-/// `need` bytes were refused to a pane that has nothing to show without them:
-/// whether there is room once the caches and the tiles in `off`, which are off
-/// screen, have given theirs back. Waits for that `GIVE_BACK_NS` and a moment.
-fn make_room(tiles: &mut BTreeMap<u32, SessionTile>, off: &[u32], gs: &mut GlyphSource, need: u64) -> bool {
-    if give_back_pixels(tiles, off).is_err() {
-        return false;
-    }
-    drop_caches(gs);
-    let mut relief = Relief::new();
-    relief.refused(0, (), need, libthyla_rs::time::monotonic_ns());
-    while let Some(at) = relief.deadline() {
-        let now = libthyla_rs::time::monotonic_ns();
-        if now < at {
-            let _ = sleep(Duration::from_nanos(at - now));
-        } else if relief.look(account_figures(), now).is_some() {
-            return true;
-        } else if relief.tell(now).is_some() {
-            break;
-        }
-    }
-    false
+/// What a pane there was no memory for waits for.
+#[derive(Clone, Copy)]
+enum Ask {
+    /// The size or the residency its tile was offered.
+    Offer(tapestry::Event),
+    /// To have a terminal opened in it.
+    Open,
 }
 
-/// The bytes of the pixels the tiles hold.
-fn pixels_held(tiles: &BTreeMap<u32, SessionTile>) -> u64 {
-    tiles
-        .values()
-        .filter_map(|t| t.surf.as_ref())
-        .filter(|s| s.is_drawable())
-        .map(|s| weave_bytes(s.w, s.h))
-        .sum()
+/// The bytes of the pixels the session holds that come and go.
+fn pixels_held(
+    tiles: &BTreeMap<u32, SessionTile>,
+    chrome: &chromeset::ChromeSet,
+    menus: &menuset::MenuSet,
+) -> u64 {
+    let of_tiles: u64 = tiles.values().filter_map(|t| t.surf.as_ref()).map(Surface::pixel_bytes).sum();
+    of_tiles + chrome.pixel_bytes() + menus.pixel_bytes()
+}
+
+/// The empty panes where a terminal waits to be opened.
+fn opening(relief: &Relief<Ask>) -> Vec<u32> {
+    relief.waiting().filter(|(_, ask)| matches!(ask, Ask::Open)).map(|(leaf, _)| leaf).collect()
 }
 
 /// The tiles off screen give their pixels back before any tile takes its size:

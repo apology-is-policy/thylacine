@@ -14,7 +14,9 @@
 #   refused: with less room than any tile needs, the user is told, and nothing comes. With the
 #            limit gone, to leave the workspace and to come back brings the pixels.
 #   open:    a terminal there is no memory for is not opened, the user is told, and the next
-#            one opens once there is room.
+#            one opens once there is room, at the size of its pane from the start.
+#   empty:   what an empty pane shows is as large as the terminal that opens there. With room
+#            for one of the two the terminal waits, and opens when that has gone.
 #
 # Needs the gate image (`tools/build.sh kernel --config ci`), whose login starts the shell.
 set ::env(THYLACINE_ACCEL) hvf
@@ -159,6 +161,47 @@ room all
 after 1000
 key "meta_l+h"
 set beside [terminal "a terminal once there is room"]
+# Made at another size it would hold both for a moment.
+lc_within 3 {
+    -re "halcyond: session tile leaf=$beside fit \[^\r\n]*\[\r\n]" { lc_fail "made at the wrong size: [string trim $expect_out(0,string)]" }
+    -re {EXTINCTION:} { lc_extinction_fail "a terminal once there is room" }
+    timeout {}
+    eof { lc_fail "EOF after a terminal opened" }
+}
 lc_pass "a terminal there is no memory for is not opened, and terminal $beside opens once there is"
+
+key "meta_l+3"
+set empty 0
+while {!$empty} {
+    lc_within 20 {
+        -re {EXTINCTION:|halcyond: chrome \d+ for pane \d+ at \d+,\d+ \d+x(\d+)[\r\n]} {
+            if {$expect_out(0,string) eq "EXTINCTION:"} { lc_extinction_fail "an empty workspace" }
+            if {$expect_out(1,string) > 400} { set empty 1 }
+        }
+        timeout { lc_fail "the empty workspace shows nothing in its pane" }
+        eof { lc_fail "EOF at an empty workspace" }
+    }
+}
+after 1500
+room 4
+key "meta_l+n"
+set waited 0
+set there 0
+while {!$there} {
+    lc_within 20 {
+        -re {EXTINCTION:|halcyond: (pane \d+ waits for memory to open its terminal|session tile leaf=\d+ (?:spawned|refused)[^\r\n]*)[\r\n]} {
+            if {$expect_out(0,string) eq "EXTINCTION:"} { lc_extinction_fail "a terminal in an empty pane" }
+            switch -glob -- $expect_out(1,string) {
+                "pane*waits*" { set waited 1 }
+                "*spawned*" { set there 1 }
+                default { lc_fail "a terminal in an empty pane: $expect_out(1,string)" }
+            }
+        }
+        timeout { lc_fail "no terminal in the empty pane" }
+        eof { lc_fail "EOF at a terminal in an empty pane" }
+    }
+}
+if {!$waited} { lc_fail "there was room for both, so nothing here was put to the test" }
+lc_pass "a terminal opens in an empty pane under a limit with room for one"
 lc_quit
 exit 0

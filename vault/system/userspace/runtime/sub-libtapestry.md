@@ -483,6 +483,7 @@ pixels and the standing offer, as one that never acks does (TAPESTRY.md 18.3), s
 renderers, the chrome sets and `gallery` go on where they took every error but `Busy` for the
 surface's end; a tile of a session says that its new size is unavailable, as before. It was a
 CONFIGURE all the same, so `handle_configure` invalidates every slot and the caller repaints.
+`Surface::pixel_bytes` is what the pixels a surface holds take on the account of who made it, 0 without a mapping.
 
 `Mint` (internal) is what `create` mints: `Content`, `Chrome(pane_id)`,
 `Menu`, `Status`, or `Claim(token)`.

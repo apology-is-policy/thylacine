@@ -181,7 +181,13 @@ impl MenuSet {
         gs: &mut GlyphSource,
     ) -> bool {
         self.close();
-        let surf = match Surface::menu_on(&self.ring, w, h) {
+        let mut surf = Surface::menu_on(&self.ring, w, h);
+        if matches!(surf, Err(TapError::NoRoom)) {
+            // It may be the dialog that ends what holds the memory.
+            crate::session::drop_caches(gs);
+            surf = Surface::menu_on(&self.ring, w, h);
+        }
+        let surf = match surf {
             Ok(s) => s,
             Err(e) => {
                 say(&format!("halcyond: menu surface failed {:?}", e));
@@ -297,6 +303,11 @@ impl MenuSet {
             }
         }
         MenuEvent::None
+    }
+
+    /// The bytes of the pixels it holds.
+    pub fn pixel_bytes(&self) -> u64 {
+        self.open.as_ref().map_or(0, |o| o.surf.pixel_bytes())
     }
 
     /// This side's dismiss (after a choice): tell the compositor, drop the

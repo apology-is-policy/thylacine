@@ -485,6 +485,14 @@ pub fn parse_tree(layout: &str) -> Vec<TileInfo> {
 }
 
 /// "x y w h" (the `tagbar` / `geometry` file text).
+/// The size of the tile that opens in an empty lone pane, whose `tagbar` is
+/// all of the pane inside its frame: that, less the header the tile gets.
+pub fn body_of_placard(tagbar: (u32, u32, u32, u32), header_h: i32) -> Option<(u32, u32)> {
+    let (_, _, w, h) = tagbar;
+    let h = h.checked_sub(header_h.max(0) as u32)?;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
 pub fn parse_rect(s: &str) -> Option<(u32, u32, u32, u32)> {
     let mut it = s.split_ascii_whitespace();
     let x = it.next()?.parse().ok()?;
@@ -1097,6 +1105,16 @@ mod tests {
   3* leaf empty [644,24,632,772]\n\
   4 leaf surface=2 [0,0,0,0] hidden\n\
   x leaf empty [0,0,0,0]\n";
+
+    #[test]
+    fn the_body_of_a_placard_is_what_the_compositor_carves_once_hosted() {
+        // tapestryd's pane.rs has the same pane empty and hosted.
+        let header = libhalcyon::instrument::INSTRUMENT_BASE.header_h;
+        assert_eq!(body_of_placard((4, 38, 1272, 733), header), Some((1272, 701)));
+        assert_eq!(body_of_placard((4, 38, 1272, 32), header), None, "no body left");
+        assert_eq!(body_of_placard((4, 38, 1272, 31), header), None);
+        assert_eq!(body_of_placard((0, 0, 0, 0), header), None, "a pane that is not shown");
+    }
 
     #[test]
     fn leaves_parse_focus_surface_and_skip_hidden() {

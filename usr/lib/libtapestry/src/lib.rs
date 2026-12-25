@@ -1058,6 +1058,10 @@ impl Surface {
     }
 
     pub fn is_drawable(&self) -> bool { self.map_va != 0 }
+    /// The bytes of memory its pixels take, on the account of who made it.
+    pub fn pixel_bytes(&self) -> u64 {
+        if self.is_drawable() { libhalcyon::fund::weave_bytes(self.w, self.h) } else { 0 }
+    }
     /// False until the first completed full repaint after reveal.
     pub fn is_ready(&self) -> bool { self.is_drawable() && self.storage_ready }
     fn storage_command(&mut self, verb: &str, token: u64) -> Result<(), TapError> {

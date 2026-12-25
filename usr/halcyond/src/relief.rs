@@ -33,11 +33,11 @@ impl Figures {
     }
 }
 
-/// A tile that waits for its pixels.
+/// A pane that waits for pixels.
 #[derive(Clone, Copy, Debug)]
 struct Want<T> {
     pane: u32,
-    /// The offer that was refused and still stands.
+    /// What was refused and can be asked for again.
     offer: T,
     need: u64,
     /// It is asked for again when less than this is taken: than at the last
@@ -53,7 +53,7 @@ struct Want<T> {
 pub struct Relief<T> {
     wants: Vec<Want<T>>,
     caches: bool,
-    /// The pixels the session's tiles held when it last said.
+    /// The pixels the session held when it last said.
     held: u64,
     looks: u32,
     look_at: Option<u64>,
@@ -89,7 +89,7 @@ impl<T: Copy> Relief<T> {
 
     /// The pane has its pixels, is hidden or gone, or has a newer offer.
     pub fn settled(&mut self, pane: u32) {
-        self.keep(|p| p != pane);
+        self.keep(|p, _| p != pane);
     }
 
     /// What the pane waits for takes `need` bytes from now on: its size changed
@@ -103,16 +103,21 @@ impl<T: Copy> Relief<T> {
         }
     }
 
+    /// The panes that wait, and for what.
+    pub fn waiting(&self) -> impl Iterator<Item = (u32, T)> + '_ {
+        self.wants.iter().map(|w| (w.pane, w.offer))
+    }
+
     /// Only these panes still wait.
-    pub fn keep(&mut self, still: impl Fn(u32) -> bool) {
-        self.wants.retain(|w| still(w.pane));
+    pub fn keep(&mut self, still: impl Fn(u32, &T) -> bool) {
+        self.wants.retain(|w| still(w.pane, &w.offer));
         if self.wants.is_empty() {
             self.look_at = None;
             self.caches = false;
         }
     }
 
-    /// The bytes of pixels the session's tiles hold now. Fewer than before is
+    /// The bytes of pixels the session holds now. Fewer than before is
     /// memory on its way back.
     pub fn holds(&mut self, bytes: u64, now: u64) {
         if bytes < self.held && !self.wants.is_empty() {
@@ -308,8 +313,23 @@ mod tests {
             r.refused(pane, 'a', 30, 0);
         }
         r.settled(2);
-        r.keep(|p| p != 1);
+        r.keep(|p, _| p != 1);
         assert_eq!(look(&mut r, 60, 0), [3]);
+    }
+
+    #[test]
+    fn those_that_wait_are_named_with_what_they_wait_for() {
+        let mut r = Relief::new();
+        r.refused(1, 'a', 30, 0);
+        r.refused(2, 'b', 30, 0);
+        r.refused(3, 'a', 30, 0);
+        r.refused(1, 'c', 30, 0);
+        r.keep(|_, offer| *offer != 'b');
+        assert!(r.waiting().eq([(3, 'a'), (1, 'c')]));
+        while let Some(t) = r.deadline() {
+            look(&mut r, 90, t);
+        }
+        assert_eq!(r.waiting().count(), 2, "also when no look is left");
     }
 
     #[test]

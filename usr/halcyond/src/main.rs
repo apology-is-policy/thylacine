@@ -1070,7 +1070,7 @@ pub extern "C" fn rs_main() -> i64 {
             };
             if relayout {
                 relayout = false;
-                chrome.reconcile(troot, surf.id, &sheet, &mut gs, &describe, false);
+                chrome.reconcile(troot, surf.id, &sheet, &mut gs, &describe, false, &[]);
                 trail_painted = alloc::string::String::from(t.cwd());
                 hints = hints_from_chords(&chromeset::read_file(troot, "chords").unwrap_or_default());
             }
@@ -1092,7 +1092,7 @@ pub extern "C" fn rs_main() -> i64 {
                 let st = if code == 0 { "ok" } else { "err" };
                 pending_exit = None;
                 match surf.global_ctl(&alloc::format!("tag {} status {}", pane, st)) {
-                    Ok(()) => chrome.reconcile(troot, surf.id, &sheet, &mut gs, &describe, false),
+                    Ok(()) => chrome.reconcile(troot, surf.id, &sheet, &mut gs, &describe, false, &[]),
                     Err(e) => {
                         if !status_refusal_said {
                             status_refusal_said = true;

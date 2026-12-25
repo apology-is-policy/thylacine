@@ -1213,7 +1213,8 @@ refusal is section 19.
 ## 19. MM-3b: Halcyon answers a refusal
 
 Section 8's response order, as far as it needs no account handle: what the session does when it
-asked for the pixels of a tile and there was no memory for them.
+asked for the pixels of a tile and there was no memory for them. The terminal of a new tile is asked
+for the same way.
 
 **What there is to give back.** Read from the code, in section 8's order:
 
@@ -1238,9 +1239,10 @@ limit (section 18). A pane that changes its size while its tile waits keeps the 
 and the tile is asked for at the new size as if for the first time.
 
 **It looks for that eight times in 1.3 seconds,** at once, after 10 ms, and then after twice as long
-each time, since a buffer that was given back is counted as free only when its last holder lets go. The looks begin again whenever the session's own tiles hold fewer pixels than before: one
-was hidden, closed or made smaller. After the last look nothing runs. A look reads the account and
-asks for nothing.
+each time, since a buffer that was given back is counted as free only when its last holder lets go.
+The looks begin again whenever the session itself holds fewer pixels than before: a tile was hidden,
+closed or made smaller, a menu or a card closed, an empty pane's placard went. After the last look
+nothing runs. A look reads the account and asks for nothing.
 
 **This also settles the order of a change of workspace.** The tile that comes may be asked for
 before the one that goes has been given back, and under a limit with room for one of them that was
@@ -1248,11 +1250,26 @@ a refusal that stood until the user switched away and back.
 
 **The user is told once,** when a tile has waited 70 ms, so a picture that comes a moment late says
 nothing. The words name the way out that is left, to hide the tile and show it again, which makes
-the compositor offer anew.
+the compositor offer anew. Of a tile that was hidden meanwhile nothing is said.
 
-**A new terminal** has no pixels to keep, so the session stops for it: the tiles off screen give
-theirs back, for which it waits half a second at most, then the caches go, and the terminal is tried
-once more when there is room within 70 ms. If there is none its pane is closed, as before.
+**A new terminal waits in the same looks.** Nothing is started before it has its pixels: its pane
+stands empty, and when no look is left the user is told and the pane is closed, as before. The
+session does not stop for it, since what it waits for may be the session's own to give: a tile that a
+split made smaller gives its old pixels back once it has drawn the new ones. While it waits the pane
+shows no placard. A placard fills an empty pane, so it can take as much as the terminal does.
+
+**It is asked for at the size of its pane.** The compositor carves no body for a pane that shows its
+placard, so `geometry` is zero there, and the size is the placard's less the header. The session used
+to ask for a surface of the display's size and to change it at once, with both held meanwhile.
+
+**A menu, a dialog or a card** there is no memory for is asked for once more when the caches have
+gone. It may be the dialog that closes what holds the memory. If it is refused again, what it was to
+confirm is not done.
+
+**A change of size needs the old pixels and the new ones at once,** also when the tile becomes
+smaller. Under a limit with less room than that the tile keeps the size it has, cropped to its pane or
+smaller than it, until memory comes back or the user hides it and shows it again: then the old ones
+go first.
 
 **Whose refusal it was decides whether the offer stands.** When the program's own account refuses,
 nothing has been sent and the offer stands. When the compositor could not allocate what was paid
@@ -1265,4 +1282,5 @@ its offer stands either way. A refused create says `NoRoom` when either end had 
 - The warning. With a handle to poll, a level that rises drops the caches once, before anybody is
   refused, and one that falls begins the looks again, so that memory given back by another program
   of the session is seen without a tile being hidden.
-- A guest leg. Nothing can set a session's limit from outside login yet.
+- The run in a guest: `ls-halcyon-relief.exp`, where `capacity-probe under` starts a session in an
+  account of its own and narrows it. Nothing else can limit a session from outside login yet.

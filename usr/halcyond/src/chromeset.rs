@@ -316,7 +316,9 @@ impl ChromeSet {
     /// the trail (section 4.1), its fate and its command facts under
     /// Instrument; a leaf it does not describe shows its `tag` text as the
     /// name and no trail. `can_spawn`: whether this owner may fill an empty
-    /// pane (the placard's action shows only then).
+    /// pane (the placard's action shows only then). `opening`: the empty panes
+    /// where a terminal waits for memory. A placard may take as much as the
+    /// terminal, so they show none.
     pub fn reconcile(
         &mut self,
         troot: i64,
@@ -325,6 +327,7 @@ impl ChromeSet {
         gs: &mut GlyphSource,
         describe: Describe,
         can_spawn: bool,
+        opening: &[u32],
     ) {
         if troot < 0 {
             return;
@@ -418,6 +421,9 @@ impl ChromeSet {
             let kind = if !inst {
                 Kind::Strip
             } else if t.empty && t.count == 1 {
+                if opening.contains(&l.id) {
+                    continue;
+                }
                 Kind::Placard { can_spawn }
             } else {
                 Kind::Header
@@ -538,6 +544,11 @@ impl ChromeSet {
                 paint(t, sheet, gs);
             }
         }
+    }
+
+    /// The bytes of the pixels it holds.
+    pub fn pixel_bytes(&self) -> u64 {
+        self.tiles.values().map(|t| t.surf.pixel_bytes()).sum()
     }
 
     /// Every strip repaints on the next reconcile (a sheet change: the
