@@ -623,8 +623,7 @@ discipline) -- unchanged.
 (`SYS_SRV_PEER`)", and that is `CLEARANCE_ACTIVATE_SELF` (verb 18): the caller quotes
 nothing and corvus authorizes the principal the kernel stamped on the connection. It is the
 form the diagram's actor -- `[user shell]`, i.e. any ordinary program a logged-in user runs
--- must use, because such a program cannot obtain a token at all (`handle_auth` refuses
-while a session is bound, §4.4).
+-- must use, because such a program has no credential to AUTH with, and so no token.
 
 `CLEARANCE_ACTIVATE` (verb 15) is the **bearer** form, and it exists for callers whose own
 principal is *not* the user being authorized: the boot provers run as `PRINCIPAL_SYSTEM` and
