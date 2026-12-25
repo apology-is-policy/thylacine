@@ -21,6 +21,7 @@
 #include "../../arch/arm64/fault.h"
 #include "../../arch/arm64/gic.h"
 #include "../../arch/arm64/timer.h"
+#include "../../arch/arm64/uart.h"
 #include "../../mm/phys.h"
 
 #define USED(a) account_used((a), CLASS_ALLOC)
@@ -323,6 +324,37 @@ done:
     TEST_ASSERT(error == NULL, error);
 }
 
+// A limit lands between the look that found none and the charge, and its room goes to another.
+static volatile bool g_late_had;
+static void late_limit(struct MemoryAccount *a) {
+    g_late_had = own_limit(a->parent, CLASS_ALLOC, 10) && account_admit(a, CLASS_ALLOC, 10);
+}
+void test_account_a_late_limit_has_one_taker(void) {
+    struct own o;
+    const char *error = NULL;
+    u64 ours = 0, theirs = 0;
+    OC(own_begin(&o), "two accounts");
+    for (u32 more = 0; more < 2u; more++) {
+        g_late_had = false;
+        account_admit_hook_for_test(o.a, late_limit);
+        ours = account_admit(o.a, CLASS_ALLOC, more ? 1 : 10) ? (more ? 1 : 10) : 0;
+        account_admit_hook_for_test(NULL, NULL);
+        theirs = g_late_had ? 10 : 0;
+        OC(theirs == 10u, "the room of the new limit is had once");
+        OC(ours == 0u, "and not again by the charge that had looked before it was set");
+        OC(USED(o.a) == 10u && USED(o.up) == 10u, "which is taken back at every level");
+        account_refund(o.a, CLASS_ALLOC, theirs);
+        theirs = 0;
+        OC(own_limit(o.up, CLASS_ALLOC, ACCOUNT_LIMIT_NONE), "the limit goes");
+    }
+    OC(account_admit(o.a, CLASS_ALLOC, 11), "control: with no limit the charge stands");
+    ours = 11;
+done:
+    if (ours + theirs) account_refund(o.a, CLASS_ALLOC, ours + theirs);
+    error = own_end(&o, error);
+    TEST_ASSERT(error == NULL, error);
+}
+
 // One page of room, one CPU that charges it and one that sets it aside. Whoever has it is
 // alone with it. It is had for a few instructions, fewer than the lock takes to change
 // hands, so the first time, and once in RACE_KEPT, it is kept until the other has been refused.
@@ -368,7 +400,10 @@ static void racer(void *arg) {
 }
 
 void test_account_one_page_has_one_owner(void) {
-    if (smp_cpu_online_count() < RACERS + 1u) return;   // the racers have a CPU each, and the suite one
+    if (smp_cpu_online_count() < RACERS + 1u) {         // the racers have a CPU each, and the suite one
+        uart_puts("    account.one_page_has_one_owner: NOT RUN, fewer than three CPUs\n");
+        return;
+    }
     struct own o;
     const char *error = NULL;
     struct Thread *t[RACERS] = { NULL };

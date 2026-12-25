@@ -136,6 +136,8 @@ void account_unpaired_rewind_for_test(u64 count);
 u32 account_unnamed_take_for_test(void);
 u64 account_used(const struct MemoryAccount *a, unsigned cls);
 u64 account_reserved_for_test(const struct MemoryAccount *a, unsigned cls);
+// Calls `fn` once, in the next account_admit on `a` that sees no limit, before it charges.
+void account_admit_hook_for_test(struct MemoryAccount *a, void (*fn)(struct MemoryAccount *a));
 #endif
 
 #endif // THYLACINE_MEMACCOUNT_H

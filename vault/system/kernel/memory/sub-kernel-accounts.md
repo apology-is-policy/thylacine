@@ -123,8 +123,9 @@ A charge on a chain with a limit is made under the tree lock, in one hold with t
 a reservation: neither can take room that the other saw. It lands under whatever the allocator's caller
 holds, `as->lock` in a fault, and that is the one lock the tree lock may be taken under (section 6's
 exception, operator 2026-12-25). `account_admit` looks for a limit without the lock. Where it sees none
-the charge came before that limit, and stands above it as what was there when a limit is lowered does.
-A refund takes no lock: it can only make room.
+it charges and looks again, a full fence between: a limit set in the meantime is found then, and the charge
+is taken back and asked for under the lock (`account.a_late_limit_has_one_taker`, 2026-12-25; before that
+the charge stood above the limit beside one that had asked it). A refund takes no lock: it can only make room.
 
 `g_account_tree_lock` guards `limit` and `reserved`, and the records of [[sub-kernel-retention]], which takes it
 through `account_tree_lock`: `account_set_limits` and `account_query_fill`

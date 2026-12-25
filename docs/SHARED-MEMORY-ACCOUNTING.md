@@ -986,10 +986,12 @@ most aside, and two threads near the limit refuse each other for pages that neit
 refused fault ends the program. The tree lock is a leaf: a few loads and adds for at most 16 levels,
 interrupts off, nothing allocated and no lock taken inside, so no order can turn round.
 
-**A limit that is set while a charge is on its way** binds the next one. The charge reads each level's
-limit without the lock, and one that found none is charged without it. If a limit lands in between, the
-charge stands above it, as it would had it been made a moment earlier: lowering a limit below what is in
-use is allowed, and net-new pages are refused from then on.
+**A limit that is set while a charge is on its way.** The charge reads each level's limit without the
+lock, and one that found none is charged without it. Then it looks once more. If it finds a limit now, it
+takes the charge back and asks for it; if not, whoever asks that limit later counts this charge. So two
+never both have the last room of a new limit. For the moment between, another request can be refused for
+room that this one does not keep. Lowering a limit below what is in use is allowed as before, and net-new
+pages are refused from then on.
 
 **What a limit does not bind.** A file's pages and the nodes that index them are the system cache
 account's, whoever faulted them in (section 3), and nobody can limit that one: a program under a limit can
@@ -1135,6 +1137,3 @@ voucher. Mesa pays only once its archives are built again: until then its lines 
 The same for a GPU buffer and a ring, whose lines without a voucher are still tapestryd's own cost. It
 waits for the images: Mesa's archives are built (2026-12-25), and until a program's are the new ones its
 lines come without the word, so a refusal would take its rendering away. The test programs send some too.
-
-A limit in `CLASS_ALLOC` that also binds what a program allocates for itself. Section 10 puts
-class-aware allocation in MM-2, and none of the steps (a) to (e) has it.

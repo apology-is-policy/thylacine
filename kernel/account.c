@@ -219,6 +219,7 @@ int account_set_limits(struct MemoryAccount *a, const u64 limit[ACCOUNT_CLASSES]
     }
     for (unsigned cls = 0; cls < ACCOUNT_CLASSES; cls++)
         __atomic_store_n(&a->limit[cls], want[cls], __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);        // the limit before any count held against it
     spin_unlock_irqrestore(&g_account_tree_lock, s);
     return 0;
 }
@@ -353,13 +354,34 @@ static bool chain_limited(const struct MemoryAccount *a, unsigned cls) {
     return false;
 }
 
+#ifdef KERNEL_TESTS
+static void (*g_admit_hook)(struct MemoryAccount *a);
+static struct MemoryAccount *g_admit_hook_a;
+void account_admit_hook_for_test(struct MemoryAccount *a, void (*fn)(struct MemoryAccount *a)) {
+    __atomic_store_n(&g_admit_hook, fn, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_admit_hook_a, fn ? a : NULL, __ATOMIC_RELEASE);
+}
+// Between a look that found no limit and its charge, once.
+static void admit_test_window(struct MemoryAccount *a) {
+    struct MemoryAccount *want = a;
+    if (a && __atomic_compare_exchange_n(&g_admit_hook_a, &want, NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        __atomic_load_n(&g_admit_hook, __ATOMIC_RELAXED)(a);
+}
+#else
+static inline void admit_test_window(const struct MemoryAccount *a) { (void)a; }
+#endif
+
 // Every charge of a chain with a limit is made under the tree lock, with the question, so two
-// cannot both take the last room. A refund takes no lock and can only make room. One look for a
-// limit without the lock is enough: where it sees none, this charge came before that limit.
+// cannot both take the last room. A refund takes no lock and can only make room. A chain without
+// one is charged without the lock and looked at again: either that look finds a limit set since,
+// and the charge is taken back to be asked for, or whoever asks that limit counts this charge.
 bool account_admit(struct MemoryAccount *a, unsigned cls, u64 pages) {
     if (!chain_limited(a, cls)) {
+        admit_test_window(a);
         account_charge(a, cls, pages);
-        return true;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);    // the charge before the look
+        if (!chain_limited(a, cls)) return true;
+        account_refund(a, cls, pages);
     }
     irq_state_t s = account_tree_lock();
     bool room = chain_fits(a, cls, pages);
