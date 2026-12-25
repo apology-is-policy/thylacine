@@ -640,6 +640,8 @@ void test_spawn_env_one_image_at_a_time(void) {
     struct Proc *p = g_oi.p = test_caught_proc(/*linux_pheno=*/false);
     TEST_ASSERT(p != NULL, "proc_alloc");
     const bool rooted = test_caught_root(p);
+    // Without a table no caught note ends any wait of a Proc.
+    const bool caught = sys_note_dispose_for_proc(p, NOTE_NAME_INTERRUPT, NOTE_DISP_CAUGHT, 0) == 0;
     g_oi.va = test_user_pages(p, sizeof(oi_name));
     g_exec_build_for_test = oi_build;
     struct Thread *t = rooted && g_oi.va ? thread_create(p, oi_first) : NULL;
@@ -657,6 +659,7 @@ void test_spawn_env_one_image_at_a_time(void) {
     if (!t || g_oi.exited) test_caught_proc_free(p, &leg);
 
     TEST_ASSERT(rooted && building, "a thread of the Proc's own builds an image");
+    TEST_ASSERT(caught && leg.posted, "and catches the note that comes");
     TEST_ASSERT(leg.parked && leg.rode_out && !leg.on_post, "a second waits, and a caught note does not end it");
     TEST_EXPECT_EQ(g_oi.seen, 1u, "it built nothing meanwhile");
     TEST_ASSERT(leg.joined, "and it went on once the first was done");
