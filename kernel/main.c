@@ -805,6 +805,13 @@ void boot_main(void) {
         if (!console_mgr) extinction("boot_main: console_mgr alloc failed");
         ready(console_mgr);
     }
+    // Tells whoever polls an account that a level of memory pressure has changed. Asleep until one
+    // that somebody looked at does.
+    {
+        struct Thread *teller = thread_create(kproc(), pressure_teller_main);
+        if (!teller) extinction("boot_main: pressure_teller alloc failed");
+        ready(teller);
+    }
     // net-6b-2b: the global dev9p.poll-pump kthread. Drives the 9P elected reader
     // for outstanding readiness probes (a poll() caller parks, so nothing else
     // pumps the reader) + walks the poll hook lists in process context. Parked

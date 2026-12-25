@@ -13,7 +13,7 @@ mirrors:
   - usr/lib/libthyla-rs/src/account.rs
   - usr/lib/libthyla-rs/src/lib.rs
 created: 2026-11-03
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Layout / semantics
 
@@ -35,7 +35,12 @@ selector; `-ESTALE` for an incarnation that is another account's (operator vote 
 
 QUERY returns 0 and replaces the record. A class's `limit` is its nearest limit. `headroom`
 reads each class up to that limit and no further, and the pool only for a RAM class that met none, so it can
-overstate the room; `limiting` names the class of the tightest of those. A version-2 query is
+overstate the room. `level`, `limiting`, `headroom` and `reclaim_target` speak of one limit, the one at the
+highest level and among equals with the least room, and `limiting` is ALLOC for the pool. `reclaim_target` is what
+would have to be freed there for NORMAL. `generation` is compared for equality only: another value than before
+means that a level changed or a request was refused. It is never 0. `retained_after_exit` and `awaiting_device`
+are 0. `poll` on the handle is POLLIN while the generation is not the one that the last QUERY through it returned,
+and before the first. A version-2 query is
 answered in version 2: the version-1 record, its header saying version 2 and 192 bytes, then the
 fid triple, whose `used` is the 9P fid slots charged to the account and its descendants (a count,
 not bytes), `reserved` 0, and `limit` `ACCOUNT_LIMIT_NONE` while the count refuses nothing

@@ -101,6 +101,9 @@ with a reference; claims, never 0 in a list), both private to `retain.c`. The ob
 pointer to its unit, NULL until the first claim. `struct retain_spares` and
 `struct retain_claim` live on the caller's stack.
 
+A claim that a limit refuses raises that account's generation of memory pressure (`account_retain_refused`), so
+whoever polls an account under the limit hears of it ([[sub-kernel-accounts]]).
+
 ## Concurrency
 
 Everything is under the account tree lock (`account_tree_lock`), a leaf with IRQs masked. It

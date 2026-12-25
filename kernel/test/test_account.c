@@ -454,8 +454,8 @@ void test_account_query_reports_bytes_up_the_chain(void) {
     TEST_EXPECT_EQ(plain.c[CLASS_RETAIN].limit, pool, "every RAM class");
     TEST_EXPECT_EQ(plain.c[CLASS_META].limit, pool, "every RAM class");
     TEST_EXPECT_EQ(plain.c[CLASS_DEVICE].limit, ~0ull, "nothing bounds device storage here");
-    TEST_EXPECT_EQ(plain.level, (u32)ACCOUNT_NORMAL, "no pressure machinery yet");
-    TEST_EXPECT_EQ(plain.generation, 0ull, "so no generation either");
+    TEST_EXPECT_EQ(plain.level, (u32)ACCOUNT_NORMAL, "with room, and no limit, the level is NORMAL");
+    TEST_ASSERT(plain.generation != 0u, "and a generation is never 0, which a handle starts from");
 
     TEST_EXPECT_EQ(by_alloc.headroom, five_pages, "the tightest ancestor bounds the child");
     TEST_EXPECT_EQ(by_alloc.limiting, (u32)CLASS_ALLOC, "and the class it is tight in is named");
@@ -559,7 +559,7 @@ void test_account_child_costs_its_parent_meta(void) {
     account_unref(parent);
 }
 
-static void limits_read(const struct MemoryAccount *a, u64 out[ACCOUNT_CLASSES]) {
+static void limits_read(struct MemoryAccount *a, u64 out[ACCOUNT_CLASSES]) {
     struct account_query q;
     account_query_fill(a, &q);
     for (unsigned cls = 0; cls < ACCOUNT_CLASSES; cls++) out[cls] = q.c[cls].limit;
@@ -941,7 +941,7 @@ void test_account_syscall_refuses_by_name(void) {
 }
 
 // Section 15's fid count, read as the query reports it.
-static u64 fids_of(const struct MemoryAccount *a) {
+static u64 fids_of(struct MemoryAccount *a) {
     struct account_query2 q;
     account_query2_fill(a, &q);
     return q.fids.used;

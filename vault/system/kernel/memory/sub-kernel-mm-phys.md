@@ -136,7 +136,7 @@ batch. The bulk-op under one hold is the named lift
 so it is safe while peers allocate. It does not give a stable global
 count: a peer may refill its set the moment the drain lets go.
 
-**The account ledger (MM-1, MM-2 step (f)).** `alloc_user_pages` sponsors its block to the current account and `alloc_user_pages_for` to a named one. The account is asked and charged first (`account_admit`), so a request past a limit reclaims nothing, and the charge goes back when the pool or the buddy refuses. `free_pages` refunds it before clearing PG_USER, since the ledger reads that flag. `struct page` stays 48 bytes: `holder` is a union of `slab_cache` and `sponsor`, told apart by PG_SLAB and PG_SPONSORED. [[sub-kernel-accounts]]. `phys_block_pages_for_test` walks every frame so a test can hold the ledger to the blocks that exist, and `holder` is the one overlay in `struct page`, its flags saying which member it is.
+**The account ledger (MM-1, MM-2 step (f)).** `alloc_user_pages` sponsors its block to the current account and `alloc_user_pages_for` to a named one. The account is asked and charged first (`account_admit`), so a request past a limit reclaims nothing, and the charge goes back when the pool or the buddy refuses, which `account_refused` tells the account. `free_pages` refunds it before clearing PG_USER, since the ledger reads that flag. `struct page` stays 48 bytes: `holder` is a union of `slab_cache` and `sponsor`, told apart by PG_SLAB and PG_SPONSORED. [[sub-kernel-accounts]]. `phys_block_pages_for_test` walks every frame so a test can hold the ledger to the blocks that exist, and `holder` is the one overlay in `struct page`, its flags saying which member it is.
 
 ## Data structures
 
@@ -212,7 +212,8 @@ clamps at 0 rather than wrapping. The allocation and the free of one
 page may run on different CPUs under different locks (a fault under one
 address space's lock, a Loom close under another's, a reap under none),
 which is why the charge rides the PAGE (`PG_USER`) and not a caller's
-counter.
+counter. Since MM-3a both CASes are sequentially consistent, and what each leaves is compared with a
+threshold of the pool's level (`capacity_pressure`), which [[sub-kernel-accounts]] judges and tells of.
 
 ## Invariants enforced
 

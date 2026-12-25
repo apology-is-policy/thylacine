@@ -13510,6 +13510,7 @@ s64 sys_allocate_funded_for_proc(struct Proc *p, struct account_fund_rec *r) {
     struct KObj_DMA *k = kobj_dma_create_funded((size_t)r->size, gpu_bo, &err);
     if (!k) {
         rc = fund_refuse(r, REASON_PHYSICAL_PRESSURE, err);
+        account_refused(f.account, CLASS_ALLOC);
     } else {
         // The pages stay set aside until the handle stands, so that a refusal there gives the
         // voucher back all of them. A reference of the call's, because a sibling may close the
@@ -13592,12 +13593,14 @@ static s64 sys_account_op(struct Proc *p, struct MemoryAccount *a, bool self, u6
         struct account_query2 q;
         account_query2_fill(a, &q);
         if (uaccess_copy_out(rec_va, &q, sizeof(q)) != 0) return -(s64)T_E_FAULT;
+        if (!self) account_seen(a, q.q.generation);
         return 0;
     }
     if (op == ACCOUNT_QUERY) {
         struct account_query q;
         account_query_fill(a, &q);
         if (uaccess_copy_out(rec_va, &q, sizeof(q)) != 0) return -(s64)T_E_FAULT;
+        if (!self) account_seen(a, q.generation);
         return 0;
     }
 

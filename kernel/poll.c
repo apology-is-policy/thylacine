@@ -46,6 +46,7 @@
 #include <thylacine/handle.h>
 #include <thylacine/irqfwd.h>    // kobj_irq_poll -- KObj_IRQ .poll
 #include <thylacine/loom.h>       // loom_poll -- KObj_Loom .poll (KT-1.5)
+#include <thylacine/memaccount.h> // account_poll -- KObj_Account
 #include <thylacine/notes.h>      // thread_die_pending
 #include <thylacine/proc.h>
 #include <thylacine/rendez.h>
@@ -710,9 +711,14 @@ static void poll_scan_one(struct Proc *p, struct pollfd *pfd, struct Spoor *pre,
                   ? (s16)kobj_irq_poll((struct KObj_IRQ *)hh.obj, pfd->events, pw_or_null)
                   : POLLNVAL;
         break;
+    case KOBJ_ACCOUNT:
+        // Its list is everybody's and is never freed, so the reference kept across the sleep is
+        // for what the pass after it reads.
+        revents = account_poll((struct MemoryAccount *)hh.obj, pfd->events, pw_or_null);
+        break;
     default:
         // Every other kobj kind (Burrow / Mmio / Dma / Interrupt / Process /
-        // Thread / Account) has no readiness.
+        // Thread) has no readiness.
         revents = POLLNVAL;
         break;
     }

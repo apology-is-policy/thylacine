@@ -38,9 +38,10 @@ use libthyla_rs::process::{Child, Command, Stdio};
 use libthyla_rs::{
     t_account, t_account_child, t_account_query, t_account_query_of, t_account_set_limits,
     t_burrow_attach, t_burrow_detach, t_burrow_protect, t_burrow_reserve, t_close, t_execve,
-    t_getpid, t_handle_flags_get, t_handle_flags_set, t_open, t_pipe, t_putstr, t_read,
-    t_spawn_full_argv, t_wait_pid_for, t_write, TSpawnArgs, TSpawnExtAccount, T_BURROW_PROT_READ,
-    T_BURROW_PROT_WRITE, T_ORDWR, T_OREAD, T_SPAWN_EXT_ACCOUNT, T_WALK_OPEN_FROM_ROOT,
+    t_getpid, t_handle_flags_get, t_handle_flags_set, t_open, t_pipe, t_poll, t_putstr, t_read,
+    t_spawn_full_argv, t_wait_pid_for, t_write, TPollFd, TSpawnArgs, TSpawnExtAccount,
+    T_BURROW_PROT_READ, T_BURROW_PROT_WRITE, T_ORDWR, T_OREAD, T_POLLIN, T_SPAWN_EXT_ACCOUNT,
+    T_WALK_OPEN_FROM_ROOT,
 };
 
 const PAGE: u64 = 4096;
@@ -63,6 +64,8 @@ const ENOSPC: i64 = 28;
 const OWN_LIMIT: u64 = 8 * MIB;
 const OWN_NEAR: u64 = 16;
 const OWN_PAST: u64 = 64;
+// Until then the program under the limit has run short, or never will.
+const PRESSURE_WAIT_MS: i32 = 30_000;
 
 const RECORD: u64 = core::mem::size_of::<AccountQuery>() as u64;
 const SELF: i64 = ACCOUNT_SELF as i64;
@@ -932,9 +935,32 @@ fn account_control_legs(pool: u64) -> i64 {
         argv.extend_from_slice(b"capacity-probe\0account-own\0");
         push_num(&mut argv, OWN_LIMIT);
         push_num(&mut argv, past);
+        // Once read, the handle has nothing to say until the child has nearly used the limit up.
+        let mut watch = [TPollFd {
+            fd: hi,
+            events: T_POLLIN,
+            revents: 0,
+        }];
+        let rc = t_account_query_of(hi, made, &mut q);
+        if rc != 0 || q.level != ACCOUNT_NORMAL {
+            return fail_num("account-pressure-before", q.level as u64, ACCOUNT_NORMAL as u64);
+        }
+        let read = q.generation;
+        let n = unsafe { t_poll(watch.as_mut_ptr(), 1, 0) };
+        if n != 0 {
+            return fail_rc("account-pressure-read", n, 0);
+        }
         let pid = spawn_with(h as u32, 0, made, &argv);
         if pid <= 0 {
             return fail_rc(leg, pid, 0);
+        }
+        let n = unsafe { t_poll(watch.as_mut_ptr(), 1, PRESSURE_WAIT_MS) };
+        if n != 1 || watch[0].revents != T_POLLIN {
+            return fail_rc("account-pressure-poll", n, 1);
+        }
+        let rc = t_account_query_of(hi, made, &mut q);
+        if rc != 0 || q.generation == read {
+            return fail("account-pressure-generation");
         }
         let mut status = -1i32;
         let reaped = unsafe { t_wait_pid_for(pid as i32, 0, &mut status) };
@@ -944,6 +970,9 @@ fn account_control_legs(pool: u64) -> i64 {
         let rc = t_account_query_of(hi, made, &mut q);
         if rc != 0 || q.c[CLASS_ALLOC as usize].used != 0 {
             return fail_num("account-own-refunds", q.c[CLASS_ALLOC as usize].used, 0);
+        }
+        if q.level != ACCOUNT_NORMAL {
+            return fail_num("account-pressure-after", q.level as u64, ACCOUNT_NORMAL as u64);
         }
         ok(leg);
     }

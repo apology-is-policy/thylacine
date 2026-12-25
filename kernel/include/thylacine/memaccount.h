@@ -8,6 +8,7 @@
 #define THYLACINE_MEMACCOUNT_H
 
 #include <thylacine/account.h>
+#include <thylacine/pressure.h>
 #include <thylacine/spinlock.h>
 #include <thylacine/types.h>
 #include <thylacine/visibility.h>
@@ -16,9 +17,10 @@
 #define ACCOUNT_MAX_DEPTH 16u
 
 struct page;
+struct poll_waiter;
 
-// Everything here but `refs`, `used`, `reserved`, `fids` and `limit` is immutable once the account is
-// reachable, so a charge can walk the ancestors with no lock. The walk is bounded by
+// Everything here but `refs`, `used`, `reserved`, `fids`, `limit`, `pressure` and `seen` is
+// immutable once the account is reachable, so a charge can walk the ancestors with no lock. The walk is bounded by
 // ACCOUNT_MAX_DEPTH.
 struct MemoryAccount {
     u64 incarnation;                // never repeats; a recycled slot gets a new one
@@ -33,6 +35,8 @@ struct MemoryAccount {
     // 9P fid slots charged to this account and every descendant: slots, not pages, so
     // outside the pool and the classes (section 15).
     u64 fids;
+    struct pressure pressure[ACCOUNT_CLASSES];  // how near each limit is (section 18)
+    u64 seen;                       // the generation last read through the control handle, or 0
 };
 
 // The boot account, from which every other descends. Static, so a sponsor is never
@@ -75,13 +79,18 @@ void account_refund(struct MemoryAccount *a, unsigned cls, u64 pages);
 // charged at any level. The caller asks the pool afterwards, if it does at all, and gives the
 // charge back when the pool or the allocator refuses. May be called under as->lock.
 bool account_admit(struct MemoryAccount *a, unsigned cls, u64 pages);
+// The pool or the allocator has refused what `a` asked for in `cls`, although its limits had room:
+// its generation rises, which its own watchers see and nobody else's. NULL is nobody. A limit's
+// refusal is counted where it is made. May be called under as->lock, as a wakeup may.
+void account_refused(struct MemoryAccount *a, unsigned cls);
 // One fid slot on or off `a` and each ancestor, paired the same way. The count refuses
 // nothing, so an exempt payer's slot is charged like any other.
 void account_fid_charge(struct MemoryAccount *a);
 void account_fid_refund(struct MemoryAccount *a);
 // Section 6's tree lock, for retain.c, whose records it also guards. A leaf: nothing inside
 // allocates, frees, sleeps or takes another lock. It is never taken under a Burrow, handle-table
-// or driver lock, and under an address space's only by account_admit.
+// or driver lock, and under an address space's only by account_admit. The unlock delivers what
+// was to be told of a level meanwhile (pressure.h).
 irq_state_t account_tree_lock(void);
 void account_tree_unlock(irq_state_t irq);
 // One level of a retention claim (retain.c), under the tree lock, which every claim is made
@@ -89,6 +98,7 @@ void account_tree_unlock(irq_state_t irq);
 bool account_retain_fits(const struct MemoryAccount *a, u64 pages);
 void account_retain_charge(struct MemoryAccount *a, u64 pages);
 void account_retain_refund(struct MemoryAccount *a, u64 pages);
+void account_retain_refused(struct MemoryAccount *a);
 // Section 5's reservation: `pages` of `cls` that nobody has allocated yet, on `a` and each
 // ancestor in one hold of the tree lock, which these take, and for CLASS_ALLOC out of the
 // capacity pool, whose room `exempt` (proc_resource_exempt) does not need. False, with nothing
@@ -99,10 +109,13 @@ bool account_reserve(struct MemoryAccount *a, unsigned cls, u64 pages, bool exem
 void account_unreserve(struct MemoryAccount *a, unsigned cls, u64 pages);
 // Section 13's query, in bytes. A charge can land between two figures, so this informs and
 // decides nothing: section 4's admission rechecks live state. Takes the tree lock, so the
-// limits it reports are one vector.
-void account_query_fill(const struct MemoryAccount *a, struct account_query *q);
+// limits it reports are one vector, and judges the levels it reads.
+void account_query_fill(struct MemoryAccount *a, struct account_query *q);
 // Version 2: the same record followed by the fid slots.
-void account_query2_fill(const struct MemoryAccount *a, struct account_query2 *q);
+void account_query2_fill(struct MemoryAccount *a, struct account_query2 *q);
+// poll(2) on the control handle: POLLIN while the generation is not the one last read through it.
+short account_poll(struct MemoryAccount *a, short events, struct poll_waiter *pw);
+void account_seen(struct MemoryAccount *a, u64 generation);
 // The version `op`'s record of `size` bytes carries, or 0 when `op` has no record that size.
 u32 account_record_version(u64 op, u64 size);
 // Section 13's header rule: that version, that size, and flags and pad zero.

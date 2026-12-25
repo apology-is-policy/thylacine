@@ -104,6 +104,8 @@ paddr_t phys_ram_end(void);
 void capacity_init(void);           // after phys_init, before the first Proc
 u32  capacity_pool_pages(void);     // RAM minus the reserve: the default budget and the hard max
 u32  capacity_pool_charged(void);   // user pages allocated and not yet freed, exempt included
+struct pressure;
+struct pressure *capacity_pressure(void);   // the pool's level; judged under the account tree's lock
 u32  capacity_reserve_pages(void);  // the TCB reserve
 
 // A user allocation: charged to the pool (refused past it unless `exempt`),

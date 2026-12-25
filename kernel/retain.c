@@ -132,11 +132,12 @@ static void chain_find(const struct retain_unit *u, const struct MemoryAccount *
 
 // Whether each account that a claim by `a` would charge has room, under the tree lock. One with
 // a membership is not asked: the claim costs it nothing, however far past its limit it stands.
-static bool chain_fits(struct retain_member *const at[ACCOUNT_MAX_DEPTH], const struct MemoryAccount *a,
-                       u64 pages) {
+// Returns the account that has no room, or NULL.
+static struct MemoryAccount *chain_full(struct retain_member *const at[ACCOUNT_MAX_DEPTH],
+                                        struct MemoryAccount *a, u64 pages) {
     for (; a; a = a->parent)
-        if (!at[a->depth] && !account_retain_fits(a, pages)) return false;
-    return true;
+        if (!at[a->depth] && !account_retain_fits(a, pages)) return a;
+    return NULL;
 }
 
 // One more claim on u for a and everything above it, under the tree lock. False, with nothing
@@ -144,7 +145,9 @@ static bool chain_fits(struct retain_member *const at[ACCOUNT_MAX_DEPTH], const 
 static bool unit_claim(struct retain_unit *u, struct MemoryAccount *a, struct retain_spares *s) {
     struct retain_member *at[ACCOUNT_MAX_DEPTH];
     chain_find(u, a, at);
-    if (!chain_fits(at, a, u->pages)) {
+    struct MemoryAccount *full = chain_full(at, a, u->pages);
+    if (full) {
+        account_retain_refused(full);
 #ifdef KERNEL_TESTS
         g_refused++;
 #endif
@@ -191,12 +194,12 @@ bool retain_take(struct retainee r, struct MemoryAccount *a, struct retain_spare
     return ok;
 }
 
-bool retain_fits(struct retainee r, const struct MemoryAccount *a) {
+bool retain_fits(struct retainee r, struct MemoryAccount *a) {
     if (r.pages == 0u) return true;
     struct retain_member *at[ACCOUNT_MAX_DEPTH] = { 0 };
     irq_state_t irq = account_tree_lock();
     if (*r.slot) chain_find(*r.slot, a, at);
-    bool fits = chain_fits(at, a, r.pages);
+    bool fits = !chain_full(at, a, r.pages);
     account_tree_unlock(irq);
     return fits;
 }

@@ -61,6 +61,7 @@ set(KERNEL_SRCS
     filelock.c
     handle.c
     account.c
+    pressure.c
     retain.c
     voucher.c
     fid_payer.c
@@ -301,6 +302,7 @@ set(KERNEL_TEST_SRCS
     test/test_mm0_holders.c
     test/test_account.c
     test/test_account_own.c
+    test/test_pressure.c
     test/test_retain.c
     test/test_voucher.c
     test/test_fid_payer.c

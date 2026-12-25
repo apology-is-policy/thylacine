@@ -3,10 +3,10 @@ id: sub-kernel-accounts
 type: sub
 title: "Memory accounts -- the durable tree and its physical ledger"
 parent: moc-kernel-memory
-code: [kernel/account.c, kernel/include/thylacine/memaccount.h, kernel/test/test_account.c, kernel/test/test_account_own.c]
+code: [kernel/account.c, kernel/include/thylacine/memaccount.h, kernel/pressure.c, kernel/include/thylacine/pressure.h, kernel/test/test_account.c, kernel/test/test_account_own.c, kernel/test/test_pressure.c]
 audit: hard
 guarded-by: [inv-i7, inv-i32]
-validated-by: [prose]
+validated-by: [prose, spec-pressure]
 locks: []
 hazards: []
 abis: []
@@ -59,6 +59,12 @@ section 14 is the as-built statement; sections 3 and 4 are the design it serves.
 - `account_within(a, top)` says whether `a` is `top` or below it, by the chain that never changes, with no
   lock. The debug gate's owner axis asks it, so a program debugs nobody beside or above its own account
   (I-39, [[sub-kernel-devproc]]).
+- A limit has a level, NORMAL, WARNING or CRITICAL, and an account reads the levels of the limits that bound
+  it. The query's `level`, `limiting`, `headroom` and `reclaim_target` speak of one of them: the highest
+  level, and among equals the least room; the pool speaks as ALLOC. `generation` rises when one of those
+  levels changes and when a request is refused, is never 0 and never comes back to an earlier value.
+- `account_poll` is POLLIN while the generation is not the one that the last query through the control
+  handle returned (`account_seen`). A change that lands before or while the poller goes to sleep wakes it.
 - A child costs its parent one `CLASS_META` page and the pool one page, until its last
   reference goes.
 
@@ -91,11 +97,28 @@ subtree's slots, `reserved` 0 and `limit` `ACCOUNT_LIMIT_NONE`. `account_record_
 gives the version each operation's record size carries and `account_rec_hdr_ok` holds a
 header to it, so a version-1 caller still gets exactly its 168 bytes ([[abi-memory-account]]).
 
+**Levels (MM-3a, `kernel/pressure.c`).** `look` judges each class at its nearest limit, and the pool where a
+RAM class met none, then sums the generations. It runs in a query and in each pass of a poll.
+`account_set_limits`, `account_reserve`, `account_unreserve` and `account_sponsor_reserved` judge too, since
+they move the limit or what is reserved. `pressure_judge` sets the level by section 8's fractions and leaves
+two thresholds, `rise` and `fall`, in terms of `used` alone; `judge` then reads `used` once more against them.
+`charge`, `account_refund` and the two retention halves compare what they leave with one threshold a level.
+Whoever crosses takes it down by compare-and-swap (0 is down) and sets `g_due`, and `pressure_deliver` calls
+the teller, a kproc thread, which clears `g_due`, walks the one list of all who poll an account, and rests 10 ms.
+So an unwatched level is told of once, and nothing is told while a threshold is down.
+
+A limit's refusal raises the generation of the account that refused, in `chain_fits` here and `unit_claim` in
+[[sub-kernel-retention]]. `account_refused` raises the asker's own, for the pool's refusals and the buddy's:
+`alloc_user_pages_for`, `account_reserve`, `thread_new`, `account_child_as`, `dma_create_body` and
+`sys_allocate_funded_for_proc`. When an account gets its first limit in a class, `account_set_limits` adds to
+its generation what it read above, so that the sum below it does not fall.
+
 ## Data structures
 
 `struct MemoryAccount`: incarnation, parent, refs, depth, `used[ACCOUNT_CLASSES]` in
-pages, `limit[ACCOUNT_CLASSES]` in bytes with `ACCOUNT_LIMIT_NONE` for unset, and `fids` in
-slots. Each level's `used` and `fids` include its descendants'. The root and the system cache are
+pages, `limit[ACCOUNT_CLASSES]` in bytes with `ACCOUNT_LIMIT_NONE` for unset, `fids` in
+slots, a `struct pressure` (level, generation, two thresholds) for each class, and `seen`, the generation last
+read through the control handle. Each level's `used` and `fids` include its descendants'. The root and the system cache are
 static, with incarnations 1 and 2, and start with a reference nothing drops.
 
 `struct page` keeps its 48 bytes. `holder` is a union of `slab_cache` and `sponsor`, and
@@ -116,8 +139,15 @@ pages reserved is counted in `account_unpaired`.
 ## Concurrency
 
 A charge on a chain where nobody set a limit takes no lock. Every field but `refs`, `used`,
-`reserved`, `fids` and `limit` is immutable once the account can be reached, so the walk up needs nothing, and
-depth bounds it. The counters are relaxed atomics.
+`reserved`, `fids`, `limit`, `pressure` and `seen` is immutable once the account can be reached, so the walk up needs nothing, and
+depth bounds it. `used` is sequentially consistent since MM-3a, as are the thresholds: a charge writes `used` and
+reads a threshold, a judgement writes the threshold and reads `used`, and one of the two has to see the other
+([[spec-pressure]], `pressure.a_charge_beside_a_judgement_is_not_missed`).
+
+`level` is under the tree lock, which stays a leaf: what is told under it is delivered by
+`account_tree_unlock`. `pressure_deliver` is a `wakeup`, so any lock may be held but a run queue's. That matters
+because a refund comes from any caller of `free_pages`; the resume path that frees a dead thread has dropped
+the run queue's lock before (`sched_resume_tail`).
 
 A charge on a chain with a limit is made under the tree lock, in one hold with the question, and so is
 a reservation: neither can take room that the other saw. It lands under whatever the allocator's caller
@@ -127,7 +157,7 @@ it charges and looks again, a full fence between: a limit set in the meantime is
 is taken back and asked for under the lock (`account.a_late_limit_has_one_taker`, 2026-12-25; before that
 the charge stood above the limit beside one that had asked it). A refund takes no lock: it can only make room.
 
-`g_account_tree_lock` guards `limit` and `reserved`, and the records of [[sub-kernel-retention]], which takes it
+`g_account_tree_lock` guards `limit`, `reserved` and the levels, and the records of [[sub-kernel-retention]], which takes it
 through `account_tree_lock`: `account_set_limits` and `account_query_fill`
 take it, a leaf with IRQs masked, and `format_account` reaches it under `g_proc_table_lock`.
 Holding it across every class and every ancestor is what orders a limit with an ancestor
@@ -153,7 +183,8 @@ test runner reddens the test during which one happened.
 ## Performance
 
 Two relaxed atomics per level per allocation, with a tree at most 16 deep, beside a page
-zero, and since step (f) one relaxed load per level before them, which is not measured. A chain with a
+zero, and since step (f) one relaxed load per level before them, which is not measured. MM-3a makes the
+counter's update sequentially consistent and adds an acquiring load per level; not measured either. A chain with a
 limit adds one hold of the tree lock. The page struct does not grow. `cpubench faults` measured MM-1a and MM-1b on HVF, medians
 of 12 sets: +7.2% one thread, +10.8% threads of one space, +4.1% separate spaces, with a
 tree of one level. A session's chain is one level deeper, and that is not measured.

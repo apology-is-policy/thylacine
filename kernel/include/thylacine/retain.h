@@ -49,7 +49,7 @@ bool retain_take(struct retainee r, struct MemoryAccount *a, struct retain_spare
 // object with no pages.
 bool retain(struct retainee r, struct MemoryAccount *a);
 // Whether a claim of `a`'s would find room now, to say why one was refused.
-bool retain_fits(struct retainee r, const struct MemoryAccount *a);
+bool retain_fits(struct retainee r, struct MemoryAccount *a);
 
 // Somebody has claimed it, now or before.
 static inline bool retain_claimed(struct retainee r) {

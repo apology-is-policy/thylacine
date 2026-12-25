@@ -33,6 +33,9 @@ client's lock are deferred past it (Concurrency below).
 
 ## Contract
 
+- **Memory accounts** (MM-3a): `KOBJ_ACCOUNT` goes to `account_poll`, POLLIN while the account's generation is not the
+  one last read through the handle ([[sub-kernel-accounts]]). All of them share one static hook list, walked by a kernel
+  thread at most once in 10 ms, so a wake is often another account's and the pass finds nothing.
 - **Interrupt handles** (2026-12-25, `dec-2026-12-25-pollable-waits`): `KOBJ_IRQ` goes to
   `kobj_irq_poll`, with `RIGHT_SIGNAL` or POLLNVAL. Its list is walked by an interrupt handler, so it
   takes one call's hook: `poll_waiter_list_register_sole` lists `pw` only on an empty list, answers
@@ -128,7 +131,7 @@ client's lock are deferred past it (Concurrency below).
   `POLLNVAL`, never always-ready (a buggy caller must not spin on fake
   readiness); `KOBJ_SRV` dispatches through `srv_handle_poll` (magic
   discriminates listener vs connection); every other kobj kind ⇒
-  `POLLNVAL`, `KOBJ_ACCOUNT` among them until MM-3 gives it pressure to report. No `RIGHT_READ`/`RIGHT_WRITE` gate — polling asks about
+  `POLLNVAL`. No `RIGHT_READ`/`RIGHT_WRITE` gate — polling asks about
   readiness, not access, and POSIX permits polling a write-only fd.
 - The `Dev.poll` vtable op: `dev->poll(spoor, events, pw)` returns
   current revents and, iff `pw != NULL`, registers it — **atomically

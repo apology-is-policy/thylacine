@@ -626,12 +626,14 @@ static struct Thread *thread_new(struct Proc *proc, struct Proc *payer) {
     if (!account_admit(sponsor, CLASS_META, pool)) return NULL;
     if (pool && !capacity_charge(pool, proc_resource_exempt(payer))) {
         account_refund(sponsor, CLASS_META, pool);
+        account_refused(sponsor, CLASS_META);
         return NULL;
     }
     if (sponsor) account_ref(sponsor);
 
     struct Thread *t = kmem_cache_alloc(g_thread_cache, KP_ZERO);
     if (!t) {
+        account_refused(sponsor, CLASS_META);
         thread_pool_return(pool, sponsor);
         return NULL;
     }
@@ -640,6 +642,7 @@ static struct Thread *thread_new(struct Proc *proc, struct Proc *payer) {
     void *kalloc_base = kstack_alloc();
     if (!kalloc_base) {
         kmem_cache_free(g_thread_cache, t);
+        account_refused(sponsor, CLASS_META);
         thread_pool_return(pool, sponsor);
         return NULL;
     }

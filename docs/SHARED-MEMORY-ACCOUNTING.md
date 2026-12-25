@@ -640,9 +640,9 @@ ancestor's, which is what bounds it. A class that meets none reads section 4's d
 pool for a RAM class, and all ones for device storage, which has no budget yet. `headroom` is the
 least of each class's room at its nearest limit, or at the root when it meets none, and the
 pool's own room when a RAM class met none, floored at zero. `limiting` names the class of the
-tightest of those rooms even when the pool is tighter still, because the pool is no class.
-`generation`, `level` and the three reclaim figures are zero, as no pressure machinery
-exists. The header is read once and the whole record then written, so a peer thread
+tightest of those rooms, and `CLASS_ALLOC` when that is the pool. `generation`, `level` and
+`reclaim_target` are section 18's; `retained_after_exit` and `awaiting_device` are still zero.
+The header is read once and the whole record then written, so a peer thread
 cannot steer a check, and a fault on the way out may leave a part-written record, which
 `-EFAULT` tells the caller not to trust.
 
@@ -711,7 +711,7 @@ gives one such a child yet. What a diorama Proc reaches, measured on this branch
 headroom is the session's chain and the pool (1.74 GB of a 2 GiB machine), and the total it
 reads is the machine's (2097152 kB, which viv-run checks against `/ctl/memory`'s pages). A
 container sees its session's figures, as vote 59 left it, until one gets limits of its own.
-Polling the kind is `POLLNVAL` until MM-3.
+Polling the kind is section 18's.
 
 ## 15. A count class: 9P fid slots (FT-3; votes M77 and M88)
 
@@ -1137,3 +1137,59 @@ voucher. Mesa pays only once its archives are built again: until then its lines 
 The same for a GPU buffer and a ring, whose lines without a voucher are still tapestryd's own cost. It
 waits for the images: Mesa's archives are built (2026-12-25), and until a program's are the new ones its
 lines come without the word, so a refusal would take its rendering away. The test programs send some too.
+
+## 18. MM-3a: a level that can be polled
+
+Section 8's kernel half. A program can wait until the memory it may still have runs short, and
+until it no longer does.
+
+**A level belongs to a limit.** Each class of each account has one, and so has the pool. An
+account reads the levels of the limits that bound it, each class up to its nearest limit and the
+pool where a RAM class meets none, which is what vote 65 lets it read. The answer names one of
+them: the highest level first, and among equals the least room. The pool answers as
+`CLASS_ALLOC`. The fractions are section 8's: WARNING with less than an eighth of the limit free,
+CRITICAL with less than a thirty-second, and each is left when a sixty-fourth more than that is
+free. A limit of zero is NORMAL until something counts against it. `reclaim_target` is what would
+have to go for that limit to be NORMAL again.
+
+**A level is judged when somebody looks,** under the tree lock: by a query, by a poll, and when a
+limit or a reservation under it changes. Charges and refunds judge nothing. A judgement leaves two
+thresholds beside the count, the use at which the level would rise and the one below which it
+would fall. A charge or refund takes no lock: it compares the new count with one of them, and the
+one that crosses it takes the threshold down and has the teller called. So a refund, which can
+come from any caller of `free_pages`, needs no exception from section 6's rule, and an account
+that nobody looks at costs one load a level and is told of once at most.
+
+**The teller is a kernel thread,** asleep until it is called. It wakes everybody who polls an
+account, and each looks again. One list serves all accounts, so no list dies with an account. It
+walks at most once in 10 ms, whatever flaps, so a program that flaps its own level costs the
+others a bounded number of looks. It is called with a wakeup, which is lawful under every lock
+except a run queue's. The tree lock stays a leaf: what is told under it is delivered by its unlock.
+
+**Nobody misses a change.** The count and the thresholds are sequentially consistent, and a
+judgement reads the count again after it has put the thresholds up. So a charge that lands beside
+a judgement has met the new thresholds or is seen by that second look. A judgement that finds the
+level changed tells too, since it may have been made by a program that only asked, while another
+sleeps on the change. `specs/pressure.tla` has this, with a configuration for each of five ways to
+get it wrong.
+
+**`generation` says that there is something unread.** It rises when a level changes and when a
+request is refused, and is never 0. It is the sum over what the account reads, so it never tells
+of a limit beyond the nearest. An account that gets a limit of its own takes up what it no longer
+reads, so no earlier value comes back. Compare it for equality: how far it rose means nothing.
+
+**A refusal is heard where it was made.** One by a limit is heard by everybody under that limit.
+One by the pool or the page allocator, with room under every limit, is heard by the account that
+asked, and by nobody else: the others read the pool's level, and a program that asks for too much
+again and again does not wake them.
+
+**`poll` on a `KOBJ_ACCOUNT` handle** answers `POLLIN` while the generation is not the one last
+read through that handle, so always before the first read. `ACCOUNT_QUERY` through the handle is
+that read; one through the self selector is not. There is one handle to an account, as it has no
+dup and no fork copies it, so what has been read is the account's own field.
+
+### Owed
+
+Only the maker of an account holds its handle, which for a session is login. A program cannot yet
+wait on the account that it is charged to. How it gets a handle for that is the operator's
+question. Halcyon's half, which gives memory back, waits for it.

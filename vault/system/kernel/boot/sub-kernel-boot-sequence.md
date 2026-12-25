@@ -257,6 +257,8 @@ the subsystems they serve exist. The private-ring retirer joins the weft reaper
 there: `loom_retire_init()` then a `thread_create(kproc(), loom_retirer_main)`
 made `ready`, with an `extinction` on allocation failure because a boot that
 cannot create its service threads has no sound state to continue into.
+The teller of memory pressure (`pressure_teller_main`, MM-3a, [[sub-kernel-accounts]]) is made beside the console
+manager, before the suite, whose polls on an account it ends.
 
 WHY THE TEARDOWN NEEDS A THREAD AT ALL, since that is the part a reader will
 question. A private Loom's last reference can be dropped by a thread that must

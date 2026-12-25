@@ -284,6 +284,8 @@ paddr_t phys_ram_end(void) {
 static u32 g_user_pool_pages;
 static u32 g_user_reserve_pages;
 static u32 g_user_pool_charged;
+// The pool's own level (thylacine/pressure.h), judged by account.c for whoever reads the pool.
+static struct pressure g_user_pool_pressure;
 
 void capacity_init(void) {
     if (g_user_pool_pages) extinction("capacity_init called twice");
@@ -301,8 +303,9 @@ void capacity_init(void) {
 u32 capacity_pool_pages(void)    { return g_user_pool_pages; }
 u32 capacity_reserve_pages(void) { return g_user_reserve_pages; }
 u32 capacity_pool_charged(void)  {
-    return __atomic_load_n(&g_user_pool_charged, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&g_user_pool_charged, __ATOMIC_SEQ_CST);
 }
+struct pressure *capacity_pressure(void) { return &g_user_pool_pressure; }
 
 // Refuses a non-exempt charge that would take the pool past its size, counts
 // every charge that proceeds. Returns false having changed nothing.
@@ -313,8 +316,11 @@ static bool pool_charge(u32 npages, bool exempt) {
         if (npages > 0xFFFFFFFFu - cur)      return false;   // counter overflow (refuse)
         if (!exempt && cur + npages > pool)  return false;   // the machine-wide bound
         if (__atomic_compare_exchange_n(&g_user_pool_charged, &cur, cur + npages,
-                                        true, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+                                        true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+            pressure_rose(&g_user_pool_pressure, cur + npages);
+            pressure_deliver();
             return true;
+        }
     }
 }
 
@@ -326,8 +332,11 @@ static void pool_uncharge(u32 npages) {
     for (;;) {
         u32 nv = (cur >= npages) ? cur - npages : 0;
         if (__atomic_compare_exchange_n(&g_user_pool_charged, &cur, nv,
-                                        true, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+                                        true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+            pressure_fell(&g_user_pool_pressure, nv);
+            pressure_deliver();
             return;
+        }
     }
 }
 
@@ -457,6 +466,7 @@ struct page *alloc_user_pages_for(struct MemoryAccount *sponsor, unsigned order,
     }
     if (!p) {
         account_refund(sponsor, CLASS_ALLOC, n);
+        account_refused(sponsor, CLASS_ALLOC);
         return NULL;
     }
     // The tag rides the block's HEAD page: the descriptor the buddy keys

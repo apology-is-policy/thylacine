@@ -1427,6 +1427,32 @@ load-bearing invariant is I-9's deferred poll-wake (`cons_poll.tla`), not I-20.
 | `SlaveSleep` / `MasterSleep` (a reader parks on empty-but-open) | `server.rs::Conn::h_read` — `RecvOutcome::WouldBlock` → a `PendingRead` parks (`Disp::Deferred`); `Conn::poll_reads` at the serve-loop top re-drains + delivers the held `Rread` | `NoStuckMasterReader`/`SlaveCanRead` (the I-9 family): ptyfs is single-threaded, a ring fills only via a serviced frame, so every parked read is re-checked before the loop parks. |
 | `CloseMaster` / `CloseSlave` (an endpoint fully closes) | `server.rs::Conn::close_endpoint` at every opened-endpoint drop (`fid_clunk` / `fid_set` / `teardown` / `drop_all_fids` — a dying emulator connection IS carrier loss); `ring_drain`'s `other_open == 0` arm returns `Eof` only on an EMPTY ring | drain-then-EOF as above. The `CloseMaster` → `tty:hup` raise (PTY-2d): `open_dec` reports the `n_master` 1→0 edge and `close_endpoint` raises `TTY_SIG_HUP` before the unref. `HupAtMostOnce` is BY CONSTRUCTION — exactly one master fd per pts can ever exist (mint-only; no walk resolves a master path; 9P forbids walking FROM an opened fid; a walk to an existing newfid is rejected), so the edge fires at most once per pts lifetime. |
 
+## pressure.tla -- who is told that a level of memory pressure has changed (2026-12-25)
+
+Status: **written beside the mechanism (SHARED-MEMORY-ACCOUNTING 18), not run yet.** One limit, two chargers, a poller,
+another program that only asks, and the teller.
+
+| Spec | Code |
+|---|---|
+| `Move` / `Look` / `Cross` / `Done` | `charge` or `account_refund`: the count, `pressure_rose` or `pressure_fell`, `pressure_cross`, `pressure_deliver` |
+| `Take` / `Judge` / `Fall` | `judge` under the tree lock: `pressure_judge` |
+| `Again` | `pressure_moved` with the count read once more |
+| `Drop` / `Decide` | `generations`, `account_tree_unlock` and its `pressure_deliver`; then `account_poll`'s answer |
+| `Register` | `pressure_watch`, before `look` in `account_poll` |
+| `Check` / `Clear` / `Walk` | `pressure_teller_main` |
+
+| Config | Checked | Result | Distinct |
+|---|---|---|---|
+| `pressure.cfg` | `TypeOk`, `NothingMissed`, `Rested` | clean | not run yet |
+| `pressure_reached.cfg` | `Reached` | red on purpose | -- |
+| `pressure_one_look_buggy.cfg` | `NothingMissed` | violation | -- |
+| `pressure_clears_late_buggy.cfg` | `NothingMissed` | violation | -- |
+| `pressure_looks_first_buggy.cfg` | `NothingMissed` | violation | -- |
+| `pressure_quiet_judge_buggy.cfg` | `NothingMissed` | violation | -- |
+| `pressure_blind_clear_buggy.cfg` | `NothingMissed` | violation | -- |
+
+`specs/check-pressure.sh` checks every verdict.
+
 ## pty_read.tla -- whose line it is when a job reads the terminal (2026-12-25, `dec-2026-12-25-background-read`)
 
 Status: **changed after the audit of 2026-12-25 (the wait for room, `fg` in two steps, the second question under the lock)
