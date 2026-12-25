@@ -121,10 +121,10 @@ Generated — do not edit between the markers (`quaestor render`).
 
 - 2026-12-25 [[chg-2026-12-25-a-limit-that-lets-go]] — Five wrong recovery phrases close a name for a minute
 - 2026-12-25 [[chg-2026-12-25-a-size-of-its-own]] — A program on a pts takes its size from that pts, and each screen keeps its own cursor
+- 2026-12-25 [[chg-2026-12-25-a-sound-device-that-can-be-saved]] — The Mac app's QEMU saves a machine with its sound device, that device does not trust its guest, and nocturned plays no period twice
 - 2026-12-25 [[chg-2026-12-25-first-start]] — A copied system gets its owner at its first start
 - 2026-12-25 [[chg-2026-12-25-no-memory-is-said]] — Four answers that said something else than what had happened
 - 2026-12-25 [[chg-2026-12-25-one-note-ends-a-poll]] — One note can end a program's poll while the others keep their defaults, and prowl and quarry follow a resize with it
 - 2026-12-25 [[chg-2026-12-25-only-keys]] — The only keys to a home are not thrown away
 - 2026-12-25 [[chg-2026-12-25-room-before-the-frame]] — A 9P request waits for a tag and for room before its frame is built
-- 2026-12-25 [[chg-2026-12-25-saved-means-saved]] — What was not saved is said not to be saved: corvus, nora, and the programs that replace a file
 <!-- generated:end -->

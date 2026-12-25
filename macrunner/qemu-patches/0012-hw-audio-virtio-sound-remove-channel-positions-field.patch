@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alexander Mikhalitsyn <aleksandr.mikhalitsyn@futurfusion.io>
+Date: Mon, 13 Jul 2026 10:42:58 +0200
+Subject: [PATCH] hw/audio/virtio-sound: remove channel positions field from
+ VirtIOSoundPCMStream
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+This field seems to be useless currently, as we
+don't implement VIRTIO_SND_R_CHMAP_INFO.
+
+Suggested-by: Marc-André Lureau <marcandre.lureau@redhat.com>
+Signed-off-by: Alexander Mikhalitsyn <aleksandr.mikhalitsyn@futurfusion.io>
+Reviewed-by: Manos Pitsidianakis <manos.pitsidianakis@linaro.org>
+Reviewed-by: Marc-André Lureau <marcandre.lureau@redhat.com>
+---
+ hw/audio/virtio-snd.c         | 2 --
+ include/hw/audio/virtio-snd.h | 2 --
+ 2 files changed, 4 deletions(-)
+
+diff --git a/hw/audio/virtio-snd.c b/hw/audio/virtio-snd.c
+index 694bceb..46d81cc 100644
+--- a/hw/audio/virtio-snd.c
++++ b/hw/audio/virtio-snd.c
+@@ -463,8 +463,6 @@ static uint32_t virtio_snd_pcm_prepare(VirtIOSound *s, uint32_t stream_id)
+     stream->info.rates = supported_rates;
+     stream->params = *params;
+ 
+-    stream->positions[0] = VIRTIO_SND_CHMAP_FL;
+-    stream->positions[1] = VIRTIO_SND_CHMAP_FR;
+     stream->as = as;
+ 
+     if (stream->info.direction == VIRTIO_SND_D_OUTPUT) {
+diff --git a/include/hw/audio/virtio-snd.h b/include/hw/audio/virtio-snd.h
+index e28f1be..f8bb5c9 100644
+--- a/include/hw/audio/virtio-snd.h
++++ b/include/hw/audio/virtio-snd.h
+@@ -137,8 +137,6 @@ struct VirtIOSoundPCMStream {
+     virtio_snd_pcm_info info;
+     virtio_snd_pcm_set_params params;
+     uint32_t id;
+-    /* channel position values (VIRTIO_SND_CHMAP_XXX) */
+-    uint8_t positions[VIRTIO_SND_CHMAP_MAX_SIZE];
+     VirtIOSound *s;
+     bool flushing;
+     audsettings as;
+-- 
+2.43.0
+

@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Fri, 25 Dec 2026 15:26:50 +0100
+Subject: [PATCH] audio: say once that a voice cannot be opened
+
+A guest can open a voice as often as it likes, and each time that fails a line
+was written. Core Audio has no input here, so that a PREPARE of the sound
+device's capture stream did it.
+---
+ audio/audio_template.h | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/audio/audio_template.h b/audio/audio_template.h
+index 398a727..b8879f3 100644
+--- a/audio/audio_template.h
++++ b/audio/audio_template.h
+@@ -442,7 +442,8 @@ static SW *glue(audio_pcm_create_voice_pair_, TYPE)(
+ 
+     hw = glue(audio_pcm_hw_add_, TYPE)(s, &hw_as);
+     if (!hw) {
+-        error_report("audio: Could not create a backend for voice '%s'", sw_name);
++        error_report_once("audio: Could not create a backend for voice '%s'",
++                          sw_name);
+         goto err1;
+     }
+ 
+@@ -513,7 +514,8 @@ static SW *glue(audio_mixeng_backend_open_, TYPE) (
+     }
+ 
+     if (!glue(k->init_, TYPE)) {
+-        error_report("audio: Can not open `%s' (no host audio driver)", name);
++        error_report_once("audio: Can not open `%s' (no host audio driver)",
++                          name);
+         goto fail;
+     }
+ 
+-- 
+2.43.0
+

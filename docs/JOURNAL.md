@@ -22,6 +22,113 @@ needed the operator.
 
 
 ---
+## 2026-12-25, from 11:08Z (leda): each CPU's stock holds single pages alone
+
+Sixteenth run, on Opus 5.6. The work is on `one-stock` (over `room-first`), this branch carries the journal alone. The operator's vote: the per-CPU stock of 2 MiB blocks goes, the single pages stay.
+
+**The change is small** (5a991da38 scripture, b556f59be code): one magazine for each CPU, order 0. A larger block comes from the buddy and is back there when it is freed. The last try before a refusal stays, since one parked page keeps the block around it from merging.
+
+**The tests were harder than the code, and were wrong four times.**
+- The test for the last try had used the parked halves of a 4 MiB block and lost its premise. Its first new form freed 1024 single pages: any thread that took one meanwhile and kept it would have turned it red. Found by reading.
+- Three tries were to cure that (f92082714), and the commit said they did. The audit (round 27: 0 P0, 0 P1, 0 P2, 6 P3) showed that they did not: the count of free pages at the end lay outside the tries. Its harness ran the real allocator on the host with a peer that takes one page at each possible moment: 969 of 972 red.
+- The new test, that a big block is never parked, looked at 2 MiB alone. A stock for any other order went unseen.
+- The cure of these two (9e1734d31) opened a hole of its own. A planted fault that takes eight blocks for one had been red and turned green: the first try filled the stock, and the second then saw one block go for one asked. Only running all the faults again, after a change to the tests alone, showed it. Each try starts with the stocks empty now (eb251fbdc).
+
+**The host model** of the magazines built the source from before the lock with today's header, which no longer fits it; it takes both from one commit now. The audit found that it left out any function it did not know, without a word. It refuses such a source, and it has a leg for a last try that empties its own CPU's stock alone.
+
+**An older fault came out with it** (1ea39d3e3): a small allocation dropped its caller's word that it can do without, so it could send the page allocator round all CPUs under a cache's lock. It cost speed alone. No test can see it, since a slab is one page and the difference shows only with the buddy empty.
+
+**What was run.** The whole boot on the Pi, 3025 of 3025, at eb251fbdc; six planted faults, each red by its own test; the host model with ten legs under ThreadSanitizer, two clean and eight red.
+
+**Merged meanwhile:** the socket branch at 20da3b33f and main at 009551e66 into the follow-ups (`leda-next` 52f71647f), nothing of the kernel among it. Main reports the operator's answer to vote 230, so the socket branch lands next and the follow-ups after it.
+
+**Open.** The follow-ups' own bake, boot and 50 SMP boots, once the socket branch is on main; `room-first` and `one-stock` behind them.
+
+---
+## 2026-12-25, from 04:55Z (leda): a 9P request waits for room before it is built
+
+Fifteenth run, on Opus 5.6. The work is on `room-first` (59b3ced21, over `leda-next` 7e7f3f2c9), not booted and not finished; this branch carries the journal alone. B-4's kernel follow-ups still wait for the operator's answer to main's vote 230.
+
+**A planned change was dropped after reading what it needed.** The socket branch lets `poll()` take 1024 entries, and WebKit's run loop was to go from 63 monitors to 1023. But the kernel keeps only 64 entries without asking for memory, a longer call may answer `ENOMEM`, and the loop does not look at the answer: it would spin and call nobody. No loop has more than two monitors, since each connection has a queue of its own. The limit stays. Its comment says why, and `tools/check-webkit-numbers.py` now compares it with the 64 (7e7f3f2c9).
+
+**The model that never passed was wrong twice, and the design once less than feared.** `send_room.tla` had failed on 2026-12-24 for the variant that must hold. The replies were a set, from which a reader could take others' for ever, and the senders never stopped, which starves a large frame in any design without a queue. With replies in order and senders that stop, all seven configurations say what they must, with one send each (about 6,600 to 7,200 states where the property is checked to the end) and with two (106,558 states for the design). The bound is kept as a configuration that has to fail. The space was also at least four times as large (434,000 states and still growing after a minute on the Mac) until two variables were cleared when nobody reads them any more.
+
+**The change is smaller than the draft, and takes more away.** The draft wanted an async submit, a clunk that may not wait and a dying thread's Tflush to ask for room too. They already build, push and take back in one hold of the lock, which is the rule. What goes is what a sync request needed because its frame could be built and unsent: the copy, the take-back, the resend loop of an unlock, an error number of its own (`P9_E_UNSENT`), and the closer's bounded resend. In the kernel without its tests, 811 lines out and 389 in.
+
+**Main was asked before the code** and has nothing planned there. It gave three points: whether a server could take a waiting client for one that does not read (it cannot: who waits for room reads every reply that comes), an error that must go instead of staying unreachable (gone), and whether a note ends the wait (it does not, as until now; ARCH 21.13 part 3 says so).
+
+**Reading the tests found a write that would wait for ever** (from 05:15Z; f229ea9ae). The wait asks for up to 105 bytes more than the frame takes, and the bound on that was the buffer in which frames are built, 32 KiB. A pipe mount's message size is 4096 bytes, which is the whole pipe, and a pipe answered no to anything longer than itself. So a write of more than 3968 bytes over such a mount asked for room that no pipe has. No model could show it: `send_room.tla` takes for granted that a frame fits an empty ring, and the text of ARCH 21.13 said the same of the wrong number. Requests are now bounded by the session's message size, when they ask and when they are built, and a pipe says yes to a frame it can never hold, whose write then fails at once.
+
+**What the tests show changed with the rule.** A server that guesses the tag of a request it has not seen used to end the session, because the tag was held by a frame still to go out. Nobody holds it now, so the reply answers nobody and the session goes on; three tests say so under new names. A test for "a sender pushes before a stop parks it" lost its subject, since a stopped sender holds nothing, and is gone. The hook in the send path that let a test drain the ring between two looks is gone too: the test gives the client a transport whose first look misses the room. New are six tests of what a waiting sender holds and seventeen planted faults (4e9eb1e5f), all of which compile and none of which has run.
+
+**The first boots found faults of the tests, not of the send path** (05:28Z to 05:41Z). Boot one stopped at the new assertion that no frame is longer than what its request asked room for. The assertion was wrong: while a walk waits for a fid slot, the closes it sends meanwhile overwrote the size it is checked against (bb55cc207). Boot two ran the whole kernel suite, 2995 of 3004, and the nine had four causes (b8c3d7265):
+
+- A test server that refuses every frame still answered that there was room, so the client took it for a stranger in the ring and ended the session, as it should. Six tests.
+- The test that a waiting sender keeps no copy of a 128 KiB frame had frames of 8 KiB, since the canonical test server answers a message size of 8192 to everybody. Its check of the free memory could not have failed. A line beside it, on how much was written, is what went red.
+- A test killed a process once and expected its exit's close to end. The first death never reaches an exit's close; a kill that finds the process ending does (ARCH 7.9.1 part B).
+- The Pi's image had a `pipe-probe` older than the table of 16,384 descriptors.
+
+Boot three: 3004 of 3004. It then stops in user space, at `pouch-hello-malloc`, for the last reason again: a kernel of today on programs of yesterday. So the kernel suite is green and the rest of the boot is owed, on an image baked from this branch.
+
+**The documents follow in one pass** (79efed2d7): nine dossiers, two invariants, four spec notes and a new one for the model with its checker, and the two rows of the audit triggers, which now say which of their older addenda are history.
+
+**Open:** the planted faults run on the Pi, judged by the kernel suite; audit round 25 reads a frozen checkout of 79efed2d7. Then an image of the branch, a whole boot, and the operator's word on ARCH 21.13. Nothing of it goes to `main` before that.
+
+**The review found no defect of the change, and seven small things around it** (round 25, Opus 5.6 as reviewer and implementer; 0 P0, 0 P1, 0 P2, 7 P3; from 05:43Z). Two of them are older than the change and are one: a waiter that has taken the reader's role slept on less than a waiter parked behind a reader. It read a reply to its end once one byte of it was there, and nothing woke it when its room came meanwhile; and a slot that another thread gave back without a reply did not reach it at all. My own reading of the same diff had passed both places: I had asked whether each wake is delivered, and not whether each waiter listens for all of them. ARCH 21.13 promises exactly this, in the text the operator is to approve, so the code changes and not the text (64cf3ad00, WIP: compiled, four new tests, not booted yet). The waiting reader now takes only the bytes that are there, and sleeps on everything that wakes a parked one. The model could not show it, because its replies arrive whole.
+
+**A number that carried an argument was wrong for one of two transports.** The text accepts that small frames can keep a large one out, since about a thousand of them would have to be in flight. On a pipe mount the message size is the whole pipe, so one is enough. The behaviour is as it was before; the text will say so.
+
+**Six of the seventeen planted faults ran on the old code before I stopped the run:** all six red, four by the test I had named and two by other tests of the same property, because the boot hangs before it reaches the named one. The run was stopped because the review had changed the code under test, and another agent waited for the Pi with a job of fifteen minutes.
+
+**The cure of a waiter that heard too little made it hear too much** (audit round 26, on the cure of round 25; 0 P0, 0 P1, 0 P2, 3 P3; from 06:19Z). The waiting reader had been put on the senders' list so that a slot given back would reach it. It then woke at every signal on that list, also when all it lacked was room, which no signal brings. For each file that another program opened or closed it gave up its role, woke every waiting sender once more and took the role back. It hung nothing, so no test and no model could show it; the reviewer counted the wakes. It now listens for what can bring what it lacks, all of that and nothing more (9531f0231), with a test that counts the signals.
+
+**The model learned what the first review said it could not show:** a reply that comes in two parts, a call that a note interrupts, and something another thread gives back without a reply. Each has a configuration that must hold and one that must hang; in the three that hang, the trace ends as its description says, with an empty ring and a reader that sleeps on.
+
+**A limit of my own threw away fifty minutes of the Pi** (06:34Z to 07:25Z). The checker now runs its configurations side by side, and prints its verdicts after the last. Two of the fourteen were three times the size of the others, my own limit of 3000 s ended the script during the final check of the last one, and it printed nothing. Thirteen were done and as they must be; their logs were in a temporary directory that the end of the script had not reached. Another agent had asked for the machine after 06:35Z and waited fifty minutes for it. I had looked at the pace once, worked out that the rest would take half an hour, and not looked again. The two now run with one send for each thread. The checker's verdicts were tested on the Mac by giving it a `java` that repeats the kept logs, which takes a second.
+
+**The suite is green with the cures of both reviews** (07:48Z): 3009 of 3009 on the Pi at 9531f0231, the first boot of the test that counts the signals and of a corrected test about file slots. The boot stops after the suite as before, on programs of yesterday. The host fixture's 17 mutants all fail as they must on the changed client, and the 23 planted faults are running.
+
+**Main moved, and is merged** (44056536c, a copied system gets its owner): into `leda-next` (d5e4f6d2a) and from there into `room-first` (a7d6f1a48). It changes no kernel file, so the run on the Pi stands for the merged tree.
+
+**A checker of mine had been saying "0 red" without listening** (07:50Z). A wrapper runs the 14 static checkers of the build side by side. It handed their command lines to `xargs`, which takes the quotes away, so for ten of them the wrapper judged a python that was given nothing to do, and the real checker ran after it, uncounted. This time a FAIL stood in the text above the "0 red": a test on `room-first` kept its thread slot inside a function, which `check-test-dying-slots.py` refuses. The storage was right, and the image would not have been built. The wrapper is cured and was seen red on that file before the file was (66406feb0). With its verdicts back, both branches pass all 14. What landed before went through the build itself, which runs the same checkers.
+
+**The whole boot is green** (08:11Z to 08:24Z, `room-first` 66406feb0 with main 44056536c): the first image of the branch, 3009 of 3009, every probe after the suite, and beside it the host set, 34 checkers and 314 legs. The image is on the Pi, so its boots go past the suite again.
+
+**Main moved once more, and one line of the merge was wrong without a conflict** (99259bcb0). Main now records ENOMEM where a walk asks for memory; `leda-next` had the same line in the same function, found on its own. Main's test counts what a thread allocates and frees, in `kmalloc` and in `kfree`. The follow-ups have a second allocator, `kmalloc_user`, whose pages `kfree` takes back, and git put the two together without a word: every union walk would have freed one more than it took. It counts now, and can be refused (b83d9a56a, and 850c21899 for `room-first`).
+
+**A replayed resolution, which corona found.** All worktrees share git's memory of resolved conflicts, and git filled a paragraph on one branch with the text of another, without a marker. Mine were compared with merges made without that memory: nothing had come in unread. The paragraph itself said too little on `leda-next`: a thread whose request finds the connection full keeps a copy of it there, up to 128 KiB (ea2dda60f).
+
+**The 23 planted faults: 20 red by the test named for them, one by other tests of the same rule, one green by design, and one that showed a blind test** (07:50Z to 08:44Z). A copy of the waiting request was planted, and 3009 of 3009 stayed green. The test read the free memory once the sender waited, when the copy was already made, and again later, so both readings had it. The sender takes the first reading itself now, before it calls in (af633d719). The same test had been blind earlier that day for another reason, frames that were too short.
+
+**The merge with main boots whole on the Pi** (08:55Z, `room-first` af633d719, main 99259bcb0): 3012 of 3012 and all that follows. `check-decls.py` agrees over 283 files. Then 48 faults, an hour: the copy is seen now, and of 47 older ones 46 are red by their own test and one (`r_left_registered`) by five earlier tests of the same rule, after which the boot dies, as its description says. A boot that hangs in the suite is now ended after two silent minutes instead of at its limit of 400 s.
+
+**Main twice more, and both branches boot whole on it** (09:49Z to 10:05Z). Main went to a62fe9f91 with netd's cures and the kernel's half of switching off. A trial merge gave twenty conflicts, most in netd; main had resolved those already on the socket branch, so that branch went in first (7da5c996a) and main after it (3c9d4b6e6), with one generated view in conflict. The numbers handed out meanwhile (capability bit 15, process flag 27) were free here. On the Pi: `leda-next` before that merge 3004 of 3004 (ea2dda60f), `room-first` after it 3024 of 3024 (2c932f70e), every probe after the suite green in both. The programs on the Pi are of this morning's image, older than main's new ones, and `leda-next` itself has not booted since the last merge.
+
+**The operator decided three things** (11:03Z). The text of ARCH 21.13 is approved, so `room-first` waits for nothing but its turn behind the follow-ups. The page allocator's stock of 2 MiB blocks for each CPU goes, and the single pages stay (ARCH 6.3). And two bugs of WebKit's own are written up as a draft for them to read and send; nothing was sent. For the draft both were read again in WebKit's main of today, where they still are. That gave one thing the notes did not have: on Apple's systems the lock that is taken twice is of a kind that ends the process instead of hanging it.
+
+---
+## 2026-12-25 (aux): a sound device that a guest could crash, and 10 ms that were played twice
+
+The Mac runner arc, station 6 again, on main 1a0fb5b7f. Opus 5.6. The shutdown's programs and what a logout ends still wait for the operator.
+
+**What came out.** The app's QEMU can save a machine with its sound device. The series for that is Alexander Mikhalitsyn's, on Volker Ruemelin's, ten patches that upstream has not merged. Its review came first, since a guest talks to that code, and it found a P0. The guest chooses where the answer to a sound message is written. If it chooses the device's own registers, the answer resets the device while the message is still on its list. QEMU as we ship it hangs there, for its mutexes are taken twice. The series takes the mutexes away, and with them the hang: what is left is a use after free. Nine patches of ours follow the ten. An answered message is taken off every list and put into the ring from a bottom half, behind the guard that QEMU has for this. What a guest can have allocated has a bound. The messages are saved themselves, where the series saved how many they were.
+
+**The test** plays the guest over qtest, without a kernel, in under a minute: 25 cases, one of them a guest that does random things and is saved in between. The device that we ship fails 16 of the 19 it was tried with, and the series alone fails as many. On a guest a file of 17.3 s that `cat` plays comes out of the new QEMU whole and once, and the gate for sound (`tools/test-audio.sh`) passes. A machine that was saved in the middle of that file went on in another QEMU 5.8 ms behind the place where it had stopped; that was measured with 0012 to 0027, and what came after them was tried without a guest only, for the Mac's disk had no room for a saved guest.
+
+**nocturned.** The saved machine's recordings had shown something else: 10.7 ms of a sound that were there twice, once in 17 s (OPEN-BUGS 2026-12-25T12:23:32Z). The cycle thread asks for the graph with a try_lock. When the control thread had it, for the microseconds of a copy, every free slot was filled with the last period again. It waits a millisecond now, and repeats a period only at the second miss in a row, with fewer than two left at the device. With the graph held for 5 ms at each write, a planted fault, the old program played a piece of that file twice 521 times, and the new one once, at the beginning, where the writer fills the voice without a pause. `info` counts as many as the whole recording has: 6 and 6, and with 40 ms 1,922 and 1,922. Without the fault it is none.
+
+**The second review**, of our six patches and of that wait: no P0, P1 or P2, and 6 P3. Beside them it found that a guest can end any QEMU through a device's doorbells: a ring on the device's own registers stops the ioeventfds from within their stop, and QEMU asserts. All seven are mended, the last three as 0028 to 0030.
+
+**Wrong turns.**
+- I built QEMU with six jobs beside another agent's run, where two were agreed. The script takes its count from `THYLACINE_MACRUNNER_JOBS`, and I had set `JOBS`. It ran for 6 s; I stopped it and said so.
+- A copy of the old QEMU, as the control, did not start: its libraries stand beside it and I had copied the program alone.
+- The test's case for a save allowed no byte to be missing at the seam, and 11.3 ms were. They are in QEMU's own mixer when the machine stops, and are played by nobody. The case allows 4096 bytes now and says why.
+- Two cases passed on the code without its cure. One looked only at whether the machine went on after a queue was reset, and not at whether the memory came back. The other took a correct refusal for a failure, and would have taken any failure for a refusal. Both are red now where they have to be.
+- The first proof for nocturned was none: the old program played the file whole that time too. The fault comes about once in 17 s. The second proof holds the graph for 5 ms at each write.
+- The review proposed to clear the flag `ioeventfd_started` before the ioeventfds are stopped. Then a guest could have started them within the stop. A flag of its own stands during the stop now.
+- The first build of the last patches refused every saved state, the good ones too. The sound device has two descriptions of its state, one inside the other, and I had raised the version of the outer one alone. Three cases that want a refusal passed, since all was refused. Each has to see the same state taken first now, and so one of them turned out to want what cannot happen: QEMU maps a device's registers at any length, so that a message whose address is something else in the new machine is taken, and does no harm.
+**What is not covered.** A change of the Mac's output device while a sound plays (0027). A Mac that sleeps, the app's display after a restore, and OpenGL, which no QEMU can save.
+
 ## 2026-12-25 (aux): two programs that did not hear a resize, and a machine that was saved to a file
 
 The Mac runner arc, station 9 and a look ahead at suspend, on main 971dc8f4a. Opus 5.6. The shutdown's programs and what a logout ends still wait for the operator.
@@ -160,6 +267,8 @@ A side quest off the Mac runner arc, on main c30a37fbf. Opus 5.6. While going ov
 **Evidence.** On guests: `ls-corvus-kept` through eight starts over a damaged disk, twice; `ls-nora-kept` with a power cut right behind a save; `ls-lean-accounts`; halcyon's layout save, aurora's settings and `tee` in `ls-gfx-session`, `ls-gfx-osd-persist` and `ls-3b`; `curl` and `wget` against a web server on the host, by a scenario that is not in the tree. 30 faults planted in the programs are each red for their own reason, beside two clean runs. With a kernel that answers EIO to corvus's syncs after the commit, the old table is back at once after one refusal and a second later after three, and both runs are red without the code that does it. On a host: 9 tests of corvus and 304 of nora, 78 of 78 planted faults red; 52 of 52 in the dry runs of the scenarios. The baked image with the whole series: kernel suite 2905 of 2905, no extinction, nine scenarios of nine (590846b62, 2026-12-25T02:06Z to 02:29Z).
 
 **Open.** The kernel's rename and unlink look at no mount (EBUSY and EXDEV as on Linux: a question to the operator). An old key can stay beside its file until the next start when the server refuses to remove it, and nothing is said (OPEN-BUGS 2026-12-24T22:19:31Z). A `jit` right that was revoked comes back with the next start (23:21Z; it was so before). No scenario makes an fsync of aurora, halcyon, tee, curl or wget fail.
+
+---
 ## 2026-12-24, from 17:26Z (leda): the follow-ups' last boot, and WebKit's patches meet the kernel that landed
 
 Fourteenth run, on Opus 5.6, branch thylacine-leda, 0d9ba435c to the commit that adds this entry.
