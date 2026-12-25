@@ -17,7 +17,6 @@
 #include "_pouch_fs.h"
 #include "_pouch_pair.h"
 #include "_pouch_signal.h"
-#include "_pouch_socket.h"
 
 extern long k_open(const char *path, size_t len, unsigned omode);
 extern long k_close(int fd);
@@ -126,7 +125,6 @@ int ty_errno(void) { return err; }
 
 int close(int fd)
 {
-	if (fd >= 0 && fd & POUCH_SOCK_TAG) return pouch_sock_close(fd);
 	return (int)__syscall_ret(__syscall(SYS_close, fd));
 }
 

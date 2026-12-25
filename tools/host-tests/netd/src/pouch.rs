@@ -1537,7 +1537,11 @@ fn a_file_is_no_socket() {
         assert_eq!(r, nothing);
     }
     // One of another family is a socket until it is closed.
-    let s = c!(ty_socket(1, STREAM, 0)).unwrap() as i32;
+    let s = p.open_end(End {
+        accepted: true,
+        largest: 4096,
+        ..End::default()
+    });
     for want in [Ok(0), Err(EBADF)] {
         let null = std::ptr::null_mut();
         assert_eq!(c!(ty_sendmmsg(s, std::ptr::null_mut(), 0, 0)), want);
@@ -1606,10 +1610,10 @@ fn an_end_of_a_pair_is_told_from_a_conversation() {
         for how in 0..3 {
             assert_eq!(c!(ty_shutdown(s, how)), Err(EOPNOTSUPP));
         }
-        assert_eq!(bind(s, HERE, 0), Err(EOPNOTSUPP));
-        assert_eq!(connect(s, HERE, 1), Err(EOPNOTSUPP));
-        assert_eq!(c!(ty_listen(s, 1)), Err(EOPNOTSUPP));
-        assert_eq!(accept(s), Err(EOPNOTSUPP));
+        assert_eq!(bind(s, HERE, 0), Err(EINVAL));
+        assert_eq!(connect(s, HERE, 1), Err(EISCONN));
+        assert_eq!(c!(ty_listen(s, 1)), Err(EINVAL));
+        assert_eq!(accept(s), Err(EINVAL));
 
         // It has its peer: a name is refused, one of its own family and any other.
         let family = [1u8, 0, b'/', 0];

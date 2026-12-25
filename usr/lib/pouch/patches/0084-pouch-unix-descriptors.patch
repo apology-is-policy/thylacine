@@ -170,7 +170,13 @@ diff -ruN a/src/internal/_pouch_pair.h b/src/internal/_pouch_pair.h
   *
   * A hypha keeps message boundaries, and a short read leaves the rest for the next one.
   * That is a byte stream already, but for a write longer than one message. For
-@@ -32,16 +36,42 @@
+@@ -27,21 +31,49 @@
+ #define SYS_thyla_waterhole  143  /* (size, flags) -> fd | -errno */
+ #define SYS_thyla_fd_devclass 80  /* fd -> the letter of the device behind it | -errno */
+ #define POUCH_DEVCLASS_HYPHA 'y'
++#define POUCH_DEVCLASS_SRV   's'  /* a connection, either end; a listener is no device's */
+ 
+ /* The type of a pair is the size of its queues. fstat shows every holder the largest
   * message, half a queue of up to 64 KiB, so a child that inherited an end can tell. */
  #define POUCH_PAIR_STREAM_QUEUE  (32u << 10)
  #define POUCH_PAIR_PACKET_QUEUE  (64u << 10)
@@ -195,7 +201,9 @@ diff -ruN a/src/internal/_pouch_pair.h b/src/internal/_pouch_pair.h
  	size_t waiting;   /* what is left of the first message that came */
  };
  
- /* 0 and *p, or -1 with EBADF, or ENOTSOCK for a descriptor that is none. */
+-/* 0 and *p, or -1 with EBADF, or ENOTSOCK for a descriptor that is none. */
++/* 0 and *p, or -1 with EBADF, or ENOTSOCK for a descriptor that is none. One of netd's
++ * reads as a connection: __pouch_sock_kind (_pouch_net.h) tells them apart. */
  hidden int __pouch_pair_of(int fd, struct pouch_pair *p);
 +/* 0 for one that has another end, else -1 with ENOTCONN. */
 +hidden int __pouch_pair_joined(const struct pouch_pair *p);
@@ -2126,8 +2134,8 @@ diff -ruN a/src/select/poll.c b/src/select/poll.c
 + * sockets expects POLLIN|POLLHUP after an orderly close (read() will not block, it
 + * returns 0) and takes POLLERR for a pending error. The loop every port has -- `if
 + * (revents & POLLIN) { n = read(...); if (n == 0) closed; }` -- would spin on POLLHUP
-+ * alone for ever. So an entry that comes back with POLLHUP is asked what it is, and a
-+ * connection gains the POLLIN and POLLOUT the caller asked for and sheds POLLERR:
++ * alone for ever. So an entry that comes back with POLLHUP is asked whose it is, and a
++ * connection of /srv's gains the POLLIN and POLLOUT the caller asked for and sheds POLLERR:
 + * POLLOUT as Linux's unix_poll sets it after a peer's close, where the write then fails
 + * and reports the close. A listener's POLLHUP, that its service is gone, is no end of a
 + * stream and stays as it is. For an AF_INET socket netd answers.
@@ -2193,28 +2201,25 @@ diff -ruN a/src/select/poll.c b/src/select/poll.c
  #include "_pouch_signal.h"
  
  #define NORMAL (POLLRDNORM | POLLWRNORM)
-@@ -78,6 +36,20 @@
+@@ -78,6 +36,17 @@
  		ms < 0 ? -1LL : ms * 1000000LL, n);
  }
  
 +/* What a connection whose peer has closed says. */
 +static void shape(struct pollfd *k, nfds_t n)
 +{
-+	int e = errno;
 +	for (nfds_t i = 0; i < n; i++) {
-+		struct pouch_pair p;
 +		if (!(k[i].revents & POLLHUP)) continue;
-+		if (__pouch_pair_of(k[i].fd, &p) < 0 || p.kind != POUCH_UNIX_CONN) continue;
++		if (__syscall(SYS_thyla_fd_devclass, k[i].fd) != POUCH_DEVCLASS_SRV) continue;
 +		k[i].revents |= k[i].events & (POLLIN | POLLOUT);
 +		k[i].revents &= ~POLLERR;
 +	}
-+	errno = e;
 +}
 +
  int poll(struct pollfd *fds, nfds_t n, int timeout)
  {
  	return __pouch_poll(fds, n, timeout, 0);
-@@ -98,56 +70,26 @@
+@@ -98,56 +67,26 @@
  		return -1;
  	}
  
@@ -2281,7 +2286,7 @@ diff -ruN a/src/select/poll.c b/src/select/poll.c
  		kfds[nk].events  = fds[i].events | (fds[i].events & POLLRDNORM ? POLLIN : 0) |
  		                   (fds[i].events & POLLWRNORM ? POLLOUT : 0);
  		kfds[nk].revents = 0;
-@@ -161,16 +103,9 @@
+@@ -161,16 +100,9 @@
  	}
  
  	int r = __pouch_poll_wait(kfds, nk, timeout, mask);

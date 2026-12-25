@@ -310,6 +310,11 @@ same (CF-3 B).
   name, is a stranger's.** Every use of N as a name needs the device compared
   and the descriptor asked again; faults for each are in
   `tools/host-tests/netd/faults.py` (`pouch`).
+- **Whose a socket is comes before what it is.** `__pouch_pair_of` reads a
+  conversation of netd's as a connection of `/srv`'s, so whoever asks it without
+  `__pouch_sock_kind` before must mean that. `poll` did not: it took `POLLERR`
+  from an internet socket whose dial had failed (0084 before its first boot;
+  found by `tools/test-pouch-net.py`).
 - **Asking changes errno.** `__pouch_pair_of` and `__pouch_sock_unjoined` are
   asked only after the kernel has refused, and the caller's error must survive.
 - **A fresh socket must never look like an end of file.** Its descriptor's
