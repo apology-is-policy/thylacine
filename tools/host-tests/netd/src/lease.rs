@@ -8,7 +8,8 @@ const SERVER: [u8; 4] = [10, 0, 0, 2];
 const MINE: [u8; 4] = [10, 0, 0, 7];
 
 /// What a DHCP server at `source` answers to `f`, and whether that asks for an offer. It gives
-/// `address` and `router`, for ten minutes; `times` are its T1 and T2.
+/// `address` and `router`, for ten minutes, and names itself to resolve names; `times` are its
+/// T1 and T2.
 fn dhcp_answer(
     f: &[u8],
     source: [u8; 4],
@@ -23,6 +24,7 @@ fn dhcp_answer(
     q.extend([99, 130, 83, 99, 53, 1, kind, 54, 4, 10, 0, 0, 2]);
     q.extend([1, 4, 255, 255, 255, 0, 51, 4, 0, 0, 2, 88, 3, 4]);
     q.extend(router);
+    q.extend([6, 4, 10, 0, 0, 2]);
     for (code, t) in [58, 59].into_iter().zip(times) {
         if let Some(t) = t {
             q.extend([code, 4]);
@@ -780,7 +782,7 @@ fn nothing_a_server_says_ends_the_machine() {
         }
         let mut k = 0;
         while k < queries.len() {
-            if matches!(m.net.dns_poll(queries[k]), DnsPoll::Pending) {
+            if m.net.dns_poll(queries[k]).is_none() {
                 k += 1;
             } else {
                 queries.swap_remove(k);

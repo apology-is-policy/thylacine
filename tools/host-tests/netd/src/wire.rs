@@ -48,7 +48,7 @@ pub fn begun(k: u8, mut nic: NicDevice, base: Instant, leases: bool) -> Box9 {
     };
     let mut sockets = SocketSet::new(Vec::new());
     let client = leases.then(|| sockets.add(dhcpv4::Socket::new()));
-    let mut net = Net::new(iface, sockets, base, ifc, client);
+    let net = Net::new(iface, sockets, base, ifc, client);
     let mut clients = Clients::new(-1);
     let (own, end) = connect(&mut clients);
     let mut m = Box9 {
