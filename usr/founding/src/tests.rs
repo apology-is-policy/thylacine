@@ -48,7 +48,7 @@ fn fake(keys: &[Key]) -> Fake {
     }
 }
 
-impl Machine for Fake {
+impl Terminal for Fake {
     fn say(&mut self, text: &[u8]) {
         let text = std::str::from_utf8(text).unwrap();
         self.said.push_str(text);
@@ -94,7 +94,9 @@ impl Machine for Fake {
         }
         true
     }
+}
 
+impl Machine for Fake {
     fn found(&mut self, request: &[u8], reply: &mut Secret) -> Option<u8> {
         self.requests.push(request.to_vec());
         let begin = request[0] == STEP_BEGIN;
@@ -261,9 +263,92 @@ fn what_fails_is_said() {
     failing(|m| m.begin = Some(6), 1, "keys could not be made");
     failing(|m| m.begin = None, 1, "keys could not be made");
     failing(|m| m.reply.truncate(20), 1, "no recovery phrase");
-    failing(|m| m.dice.clear(), 1, "no random numbers");
     failing(|m| m.commit = Some(6), 2, "worth nothing");
     failing(|m| m.commit = None, 2, "worth nothing");
+}
+
+#[test]
+fn without_random_numbers_the_first_and_the_last_word_are_asked_for() {
+    let mut m = fake(&GOOD);
+    m.dice.clear();
+    assert!(run(&mut m), "{}", m.said);
+    assert!(m.said.contains("word  1: ") && m.said.contains("word 24: "));
+    // Eight draws without two places in them are none either.
+    let mut m = fake(&GOOD);
+    m.dice = (0..9).map(|_| vec![5, 5]).collect();
+    assert!(run(&mut m), "{}", m.said);
+    assert!(m.said.contains("word  1: ") && m.said.contains("word 24: "));
+}
+
+const BEFORE: &str = "The old one is void.";
+
+#[test]
+fn a_phrase_in_force_stays_until_two_words_come_back() {
+    for (hasty, shown) in [
+        (&[][..], 1),
+        (&[Text(""), Text("")], 2),
+        (&[Text(""), Long], 2),
+        (&[Text(""), Text(""), Text(""), Right, Text("zoo")], 3),
+    ] {
+        let mut keys = hasty.to_vec();
+        keys.extend_from_slice(&[Text(""), Right, Right, Text("the next reader's")]);
+        // The input may end anywhere: that ends it, and nothing stays on the screen.
+        for n in 0..=keys.len() {
+            let mut m = fake(&keys[..n]);
+            let reply = m.reply.clone();
+            assert!(in_force(&mut m, BEFORE, &reply));
+            assert_eq!(m.keys.len(), n.saturating_sub(keys.len() - 1));
+            assert_eq!((m.said.matches(BEFORE).count(), m.screen.as_str()), (1, ""));
+            assert!(m.requests.is_empty() && m.hidden.is_empty());
+            if n == keys.len() {
+                assert_eq!(m.said.matches(" 1. abandon").count(), shown);
+            }
+        }
+    }
+}
+
+#[test]
+fn what_is_no_phrase_is_not_shown_as_one_in_force() {
+    let mut m = fake(&GOOD);
+    let mut reply = m.reply.clone();
+    reply.pop();
+    assert!(!in_force(&mut m, BEFORE, &reply));
+    assert_eq!((m.said.as_str(), m.keys.len()), ("", GOOD.len()));
+}
+
+#[test]
+fn a_read_that_fails_is_no_end() {
+    let mut answers = [-1, -11, 1, -1, 0].into_iter();
+    let mut pauses = Vec::new();
+    let mut byte = || {
+        let read = |b: &mut [u8; 1]| {
+            b[0] = b'x';
+            answers.next().unwrap()
+        };
+        one_byte(read, |n| pauses.push(n))
+    };
+    assert_eq!((byte(), byte()), (Some(b'x'), None));
+    assert_eq!(pauses, [1, 2, 1]);
+}
+
+#[test]
+fn a_line() {
+    let mut text = b"ab\ncde\r\nabcdef\nxy".iter().copied();
+    let mut next = || text.next();
+    let mut into = Secret::with_room(3);
+    let mut read = || {
+        let kind = match read_line(&mut next, &mut into) {
+            Line::Whole => 'w',
+            Line::TooLong => 'l',
+            Line::End => 'e',
+        };
+        (kind, into.to_vec())
+    };
+    assert_eq!(read(), ('w', b"ab".to_vec()));
+    assert_eq!(read(), ('w', b"cde".to_vec()));
+    assert_eq!(read(), ('w', b"".to_vec()));
+    assert_eq!(read(), ('l', b"abc".to_vec()));
+    assert_eq!(read().0, 'e');
 }
 
 #[test]

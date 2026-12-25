@@ -319,12 +319,18 @@ it exits, then reaps it.
 `!recover` asks for the name and the phrase in sight, because 24 words cannot be typed blind, and
 wipes the screen and its scrollback once the phrase is read. The words may come over several lines: a backspace does
 not go back over the edge of a screen, so in one long line the eye would see another phrase than login. The new
-passphrase is typed unseen, twice. The new phrase stands there until Enter, and is wiped like the old one.
+passphrase is typed unseen, twice. The new phrase is shown by the first start's own code
+(`founding::in_force`, [[sub-founding]]): it stands there until two of its words come back right, and is wiped
+like the old one. The old one opens nothing by then, so an Enter typed while corvus was at work must not take
+the new one away; until 2026-12-25 it did. A read that fails is tried again: on the console it says that
+another program holds the one reader's place. After three seconds login says so once, and that the machine
+can be switched off when the words are written down. The window that stays is corvus's: it saves the new phrase
+before it answers, so a machine that goes off before the words are written down has a passphrase and no phrase.
 It tells two failures apart. When corvus refuses, login names the
 phrase, the user and the rate limit in one line, so that a guess learns
 nothing. When corvus could not get at its files (status 6), login says that:
-the person keeps the recovery phrase, since no other was given, and the
-passphrase is the old one or the new one, because corvus saves the file of the
+the person keeps the recovery phrase, since no other was given, and tries the new
+passphrase before the old one, because corvus saves the file of the
 passphrase first and the file of the phrase last.
 
 ## Performance

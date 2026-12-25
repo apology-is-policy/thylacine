@@ -861,6 +861,46 @@ proc lc_run_expect {cmd expected} {
     lc_expect $expected "output-of: $cmd"
 }
 
+# The 24 words of a recovery phrase, by their numbers, from the table that stands on the screen now.
+proc lc_read_phrase {phase} {
+    global lc_cmd_timeout timeout
+    lc_expect "Your recovery phrase." "the phrase is shown ($phase)"
+    set timeout $lc_cmd_timeout
+    expect {
+        -ex "Press Enter when you have written them down. " {}
+        -re {EXTINCTION:} { lc_extinction_fail "extinction while the phrase is shown ($phase)" }
+        timeout           { lc_fail "the phrase does not end ($phase)" }
+        eof               { lc_fail "unexpected EOF while the phrase is shown ($phase)" }
+    }
+    array set word {}
+    foreach {- n w} [regexp -all -inline {([0-9]+)\. ([a-z]+)} $expect_out(buffer)] { set word($n) $w }
+    set words {}
+    for {set n 1} {$n <= 24} {incr n} {
+        if {![info exists word($n)]} { lc_fail "word $n of the phrase is not in the table ($phase)" }
+        lappend words $word($n)
+    }
+    if {[array size word] != 24} { lc_fail "the table holds [array size word] numbers, want 24 ($phase)" }
+    lc_step "read a phrase of 24 words ($phase)"
+    return $words
+}
+
+# The number of the word that is asked for, and the answer to both such questions.
+proc lc_asked_word {phase} {
+    global lc_cmd_timeout timeout
+    set timeout $lc_cmd_timeout
+    expect {
+        -re {word +([0-9]+): } { set n $expect_out(1,string) }
+        -re {EXTINCTION:}      { lc_extinction_fail "extinction before a word is asked for ($phase)" }
+        timeout                { lc_fail "no word is asked for ($phase)" }
+        eof                    { lc_fail "unexpected EOF before a word is asked for ($phase)" }
+    }
+    lc_step "word $n is asked for ($phase)"
+    return $n
+}
+proc lc_give_words {words phase} {
+    foreach - {1 2} { lc_send [lindex $words [expr {[lc_asked_word $phase] - 1}]] }
+}
+
 # Like lc_run_expect, but a line matching `failpat` fails the scenario
 # IMMEDIATELY instead of waiting out the timeout. For provers that print
 # their own FAIL line and return to the prompt: without a fail arm their

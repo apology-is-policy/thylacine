@@ -57,46 +57,6 @@ proc answer {prompt text what} {
     lc_send $text
 }
 
-# The 24 words, by their numbers, from the table that stands on the screen now.
-proc read_phrase {phase} {
-    global lc_cmd_timeout timeout
-    lc_expect "Your recovery phrase." "the phrase is shown ($phase)"
-    set timeout $lc_cmd_timeout
-    expect {
-        -ex "Press Enter when you have written them down. " {}
-        -re {EXTINCTION:} { lc_extinction_fail "extinction while the phrase is shown ($phase)" }
-        timeout           { lc_fail "the phrase does not end ($phase)" }
-        eof               { lc_fail "unexpected EOF while the phrase is shown ($phase)" }
-    }
-    array set word {}
-    foreach {- n w} [regexp -all -inline {([0-9]+)\. ([a-z]+)} $expect_out(buffer)] { set word($n) $w }
-    set words {}
-    for {set n 1} {$n <= 24} {incr n} {
-        if {![info exists word($n)]} { lc_fail "word $n of the phrase is not in the table ($phase)" }
-        lappend words $word($n)
-    }
-    if {[array size word] != 24} { lc_fail "the table holds [array size word] numbers, want 24 ($phase)" }
-    lc_step "read a phrase of 24 words ($phase)"
-    return $words
-}
-
-# The number of the word that is asked for.
-proc asked_word {phase} {
-    global lc_cmd_timeout timeout
-    set timeout $lc_cmd_timeout
-    expect {
-        -re {word +([0-9]+): } { set n $expect_out(1,string) }
-        -re {EXTINCTION:}      { lc_extinction_fail "extinction before a word is asked for ($phase)" }
-        timeout                { lc_fail "no word is asked for ($phase)" }
-        eof                    { lc_fail "unexpected EOF before a word is asked for ($phase)" }
-    }
-    lc_step "word $n is asked for ($phase)"
-    return $n
-}
-proc give_words {words phase} {
-    foreach - {1 2} { lc_send [lindex $words [expr {[asked_word $phase] - 1}]] }
-}
-
 proc name_and_passphrase {phase} {
     answer "name: " $::NAME "a name ($phase)"
     answer "passphrase (not shown): " $::PASS "a passphrase ($phase)"
@@ -157,7 +117,7 @@ answer "the same once more: " "a first passphrasf" "the passphrase again"
 lc_expect "The two are not the same." "two that differ are refused"
 answer "passphrase (not shown): " $PASS "a passphrase for the third time"
 answer "the same once more: " $PASS "the passphrase again"
-set first [read_phrase "boot 1"]
+set first [lc_read_phrase "boot 1"]
 lc_cut_power "boot 1"
 lc_pass "ls-first-start: a system without an owner asks for one, and says why an answer will not do"
 
@@ -173,15 +133,15 @@ file delete $left
 lc_boot
 must_ask "boot 2"
 name_and_passphrase "boot 2"
-set second [read_phrase "boot 2"]
+set second [lc_read_phrase "boot 2"]
 if {$first eq $second} { lc_fail "a second founding shows the first one's phrase" }
 lc_send ""
-asked_word "boot 2"
+lc_asked_word "boot 2"
 lc_send "thylacine"
-set again [read_phrase "boot 2, after a wrong word"]
+set again [lc_read_phrase "boot 2, after a wrong word"]
 if {$again ne $second} { lc_fail "a wrong word changes the phrase" }
 lc_send ""
-give_words $second "boot 2"
+lc_give_words $second "boot 2"
 lc_expect "Saving." "the founding is being written"
 after $cut
 lc_cut_power "boot 2"
@@ -192,9 +152,9 @@ lc_boot
 set phrase $second
 if {[asked "boot 3"]} {
     name_and_passphrase "boot 3"
-    set phrase [read_phrase "boot 3"]
+    set phrase [lc_read_phrase "boot 3"]
     lc_send ""
-    give_words $phrase "boot 3"
+    lc_give_words $phrase "boot 3"
     lc_expect "This system is yours, $NAME." "the founding is done"
     if {[asked "boot 3, founded"]} { lc_fail "a founded system asks for an owner again (boot 3)" }
     lc_step "MEASURED the cut after $cut ms left a system that asks again"
@@ -238,8 +198,17 @@ answer "the same once more: " "$NEW." "the new passphrase again"
 lc_expect "The two are not the same." "two that differ are refused"
 answer "new passphrase: " $NEW "a new passphrase, for the second time"
 answer "the same once more: " $NEW "the new passphrase again"
+# Another Enter while corvus is at work, and then a wrong word. The old phrase opens nothing any more,
+# so neither may take the new one away.
+lc_send ""
 lc_expect "Passphrase reset." "the phrase that was shown opens the account"
-answer "Press Enter when you have written them down. " "" "whether the new phrase is written down"
+set new [lc_read_phrase "boot 4"]
+if {$new eq $phrase} { lc_fail "the recovery gives the old phrase again" }
+lc_asked_word "boot 4"
+lc_send "thylacine"
+if {[lc_read_phrase "boot 4, after a wrong word"] ne $new} { lc_fail "a wrong word changes the new phrase" }
+lc_send ""
+lc_give_words $new "boot 4"
 lc_expect "Log in with your new passphrase." "the new phrase is off the screen"
 lc_expect "Thylacine login: " "the login after the recovery"
 lc_send $NAME

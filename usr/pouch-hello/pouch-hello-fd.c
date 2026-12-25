@@ -35,8 +35,8 @@
 //                   pread or pwrite offset on a socket EINVAL, as Linux checks
 //                   the offset before the descriptor.
 //   sock-fstat    : fstat of a socket is S_ISSOCK on st_dev all bits set (a
-//                   devno the kernel never issues: static Devs report 0 and
-//                   its counter starts at 1), two sockets differ in st_ino,
+//                   devno the kernel never issues: its counter starts at 1
+//                   and gives static Devs theirs too), two sockets differ in st_ino,
 //                   and a closed socket's number is EBADF.
 //   dup           : dup takes the LOWEST free number (a hole made below
 //                   two fresh opens), names the SAME open file (a write

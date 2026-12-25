@@ -1278,8 +1278,8 @@ static struct Spoor *stalk_resolve(struct Proc *p, struct Spoor *start,
     struct stalk_anchors an;
     // Errno-rollout: the cause of a NULL return, written to *errp at `fail`.
     // Set precisely before each `goto fail` (T_E_NOENT walk-miss, T_E_ACCES
-    // perm denial, T_E_INVAL structural, propagated for a stat/open failure);
-    // T_E_IO is the generic default for an OOM / transport / cross failure.
+    // perm denial, T_E_INVAL structural, T_E_NOMEM where a Spoor could not be
+    // made, propagated for a stat/open failure); T_E_IO is the default for the rest.
     int           err    = T_E_IO;
 
     // D-1: the resolution BASE. `start` (borrowed) until an absolute symlink

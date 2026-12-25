@@ -101,6 +101,8 @@ int dev_register(struct Dev *d) {
         }
     }
 
+    d->devno = spoor_next_devno();
+
     int idx = g_dev_count;
     bestiary[idx] = d;
     g_dev_count++;
@@ -126,6 +128,10 @@ struct Dev *dev_lookup_by_name(const char *name) {
 
 int dev_count(void) {
     return g_dev_count;
+}
+
+struct Dev *dev_at(int i) {
+    return bestiary[i];
 }
 #endif // KERNEL_TESTS
 

@@ -560,7 +560,7 @@ own handles). `fstat` of a socket answers a zeroed stat with
 `S_IFSOCK | 0777`, one link, the slot (plus one) as `st_ino`, and all bits
 set as `st_dev` -- a device number the kernel's counter (from 1, upward)
 never issues, so no file or pipe shares the `(st_dev, st_ino)` pair (static
-Devs report 0).
+Devs have theirs from the same counter).
 
 ### musl's raw opens (0060)
 
