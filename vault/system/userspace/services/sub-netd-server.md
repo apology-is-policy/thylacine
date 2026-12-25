@@ -12,7 +12,7 @@ hazards: [haz-driver-panic-dos]
 abis: []
 design: ["docs/NET-DESIGN.md", "docs/NET-THROUGHPUT.md", "docs/NET-CLOSE-DESIGN.md"]
 created: 2026-07-31
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -72,12 +72,6 @@ only. Metadata is preallocated; public slot reuse cannot reach an old transport.
 conversation's `data`. `accept` never holds its reply (`tcp_accept_now`): `EAGAIN`
 without a call, `ENOBUFS` without a slot. `P9_DATA_ENDS` on a read gives both ends
 (`Net::ends`), so whoever holds only the descriptor needs no name for them.
-
-**No address reaches smoltcp that would panic it** (`is_host`): it asserts that an
-interface address and a next hop are unicast, and netd is one process for the box.
-`ipifc` refuses others, a lease of one is no lease (`is_ours`), and a lease's router that is
-none is dropped. What packets could end the stack otherwise is patched in the crate
-(NET-DESIGN 14).
 
 **What a client leaves in netd is bounded per conversation and in all**:
 `MAX_HELD_WRITES_ONE`, `MAX_HELD_ONE` and `MAX_HELD` for held requests,
@@ -318,7 +312,7 @@ taken gets a new one before the next SYN is looked at (`tcp_tend`). Then
 quiet, its packets having arrived when they are sent.
 
 It takes `INGRESS_STEPS` (64) at most: frames that come as fast as they are taken
-would leave no turn to a program or a timer. `behind()` says that some were left, or that
+would leave no turn to a program or a timer. `Net.behind` says that some were left, or that
 the `EGRESS_STEPS` rounds were not enough for what is to be sent, and the serve loop comes
 back without waiting.
 
@@ -425,6 +419,16 @@ construction. Three obligations a concurrency lift must re-establish
   bounded + checked; malformed → the empty answer or an honest
   Rlerror, never a silent accept, never a panic (`parse_mask` rejects
   >32 so smoltcp's `Ipv4Cidr` assert is unreachable).
+- **No address reaches smoltcp that would panic it** (`is_host`): it asserts that an
+  interface address and a next hop are unicast, and netd is one process for the box.
+  `ipifc` refuses others, a lease of one is refused and asked for anew (`is_ours`,
+  [[sub-netd-nic]]), and a lease's router that is none is dropped (`is_gate`). Both also refuse the first and the last address of the
+  network, which mean the network and everybody on it: no panic, but a machine nobody can
+  answer. What packets could end the stack otherwise is patched in the crate
+  (NET-DESIGN 14). Until 2026-12-25 `add 224.0.0.1 24` written to `/net/ipifc/0/ctl`, which
+  anyone may write, ended netd.
+- **A count that is full stays full** (`opened` of each protocol): the device's programs are
+  built with overflow checks, so the conversation after the 2^32nd ended netd.
 - **The security trio** on every Rgetattr (A-3 X-search compatibility).
 
 ## Error paths
@@ -531,7 +535,8 @@ net-2d/3d/4d/8d/weft-7):
 - **An echo request goes whole or is refused** (`E_MSGSIZE`: over the link's packet, or
   2 KiB on loopback), before a packet is made of it: through a mapped ring one write
   brings up to 255 KiB, more than smoltcp's checksum can add up in 32 bits, and that
-  overflow was the end of netd; a non-EchoReply consumed while
+  overflow was the end of netd. On loopback the conversation hears its own request beside
+  the answer, so its receive buffer holds twice what it sends; a non-EchoReply consumed while
   waiting reads as WouldBlock (keep waiting). The client-side consequence
   is `ping`'s seam #256: an ICMP *error* (Destination Unreachable) that
   quotes our ident also makes the socket readable, so a `recv` that

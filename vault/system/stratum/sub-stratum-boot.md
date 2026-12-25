@@ -5,6 +5,8 @@ parent: moc-stratum
 title: "Bringup — spawn, wait for an event, attach, pivot"
 code:
   - usr/joey/joey.c
+  - tools/test-joey-owner.py
+  - tools/host-tests/joey-owner.c
 audit: hard
 guarded-by: [inv-i28, inv-i45]
 validated-by: [prose, gate-smp, gate-interactive]
@@ -12,7 +14,7 @@ locks: []
 abis: []
 design: ["docs/reference/86-pouch-stratumd-boot.md (the 16c design section)"]
 created: 2026-08-02
-updated: 2026-12-21
+updated: 2026-12-25
 ---
 ## Session factory handoff
 
@@ -521,6 +523,17 @@ root; its post-pivot spawns name `/bin/<prog>`, which also resolves before the
 pivot. A pre-pivot probe therefore sees `/bin` as its working directory (the
 `coreutil-smoke` `pwd` leg).
 
+**The `/net` probes are for QEMU's network.** They ask for its addresses and are boot-fatal,
+so joey first reads `/net/ipifc/0/status` and leaves them out, with a line that says so, where
+the address is another or there is none (`net_is_qemus`). `tools/test.sh` fails on that line.
+
+**A lean start provisions, and does not insist.** Without the probe ladder,
+`provision_dev_accounts` makes michael and cora on a fresh pool, and a failure there stops the
+start, for nobody could log in. On a pool in use the accounts are their owners': when michael
+does not log in with the default passphrase, or the system passphrase is not the default one, it
+says so, leaves the accounts as they are and goes on. Before, one damaged wrap or one changed
+passphrase stopped the machine for everybody. The ladder still insists (OPEN).
+
 **The resident services share a memory account (MM-1c, vote 58).** Joey makes it in `main`
 before its probes, and a failure is fatal. Corvus, ptyfs, diorama and the console renderer are
 born under it through `joey_spawn_service`, and `stratumd` through its own record. Under
@@ -571,6 +584,16 @@ zombie instead of joey's and extincted on "wrong pid" — destroying the
 diagnostic in precisely the branch whose diagnostic mattered most. The
 kernel now waits by pid (#94), so joey's own status is what the extinction
 reports.
+
+**An owner before a login.** Before each login the getty loop looks for corvus's mark
+`/var/lib/corvus/unfounded` (`owner_of_the_system`). While it is there `/bin/founding` runs in
+login's place, on the same descriptors, with `CAP_SET_IDENTITY` and no permission bits, paced as
+logins are ([[sub-founding]], `docs/FIRST-START.md`). Only ENOENT says that there is an owner. On any
+other failure joey offers nothing and looks again every 2 s (`say_unreadable`). EIO is a file server that failed
+to commit and answers nobody any more: the person is told at once to switch the machine off. Another error
+can be joey's own, for want of memory or a descriptor, and pass, so it is said with its number and only the
+fifth in a row is taken for the disk: whoever is told to cut the power may have unsaved work. Both functions run
+over a mocked open in `tools/test-joey-owner.py`.
 
 **The adopted-orphan reaper.** A Proc whose parent exits is reparented to joey,
 and its zombie waits in joey's children until joey reaps it.

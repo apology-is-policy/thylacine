@@ -21,6 +21,7 @@
 //   /ctl/cons           — console byte-loss counters, RX + TX (#95)
 //   /ctl/9p-sessions    — live 9P sessions + srvconn ring counters (#210)
 //   /ctl/kstack         — the kernel-stack watermark (ARCH 8.12)
+//   /ctl/power          — how the machine is ended (kernel/power.c)
 //
 // dc='C' (uppercase to leave 'c' for cons + 'r' for random).
 //
@@ -35,7 +36,10 @@
 #include <thylacine/cons.h>      // #95: cons_rx_drops + cons_tx_drops (/ctl/cons)
 #include <thylacine/memaccount.h>  // MM-1: the ledger lines of /ctl/memory
 #include <thylacine/dev.h>
+#include <thylacine/errno.h>
 #include <thylacine/extinction.h>
+#include <thylacine/poll.h>
+#include <thylacine/power.h>
 #include <thylacine/proc.h>
 #include <thylacine/sched.h>
 #include <thylacine/smp.h>
@@ -73,6 +77,7 @@ enum {
     CTL_KIND_CONS       = 7,   // #95: console byte-loss counters (RX + TX)
     CTL_KIND_9P         = 8,   // #210: live 9P sessions + srvconn ring counters
     CTL_KIND_KSTACK     = 9,   // ARCH 8.12: the kernel-stack watermark
+    CTL_KIND_POWER      = 10,  // docs/POWER-DESIGN.md: the one leaf that is written
 };
 
 #define CTL_QID_ROOT_PATH  0ULL
@@ -1014,6 +1019,7 @@ static const struct ctl_leaf g_ctl_leaves[] = {
     { "cons",        CTL_KIND_CONS,        format_cons        },
     { "9p-sessions", CTL_KIND_9P,          format_9p_sessions },
     { "kstack",      CTL_KIND_KSTACK,      format_kstack      },
+    { "power",       CTL_KIND_POWER,       power_format       },
 };
 
 #define CTL_LEAF_COUNT  (sizeof(g_ctl_leaves) / sizeof(g_ctl_leaves[0]))
@@ -1191,12 +1197,29 @@ static int devctl_stat_native(struct Spoor *c, struct t_stat *out) {
 
     out->mode     = T_S_IFREG |
                     ((kind == CTL_KIND_KERNEL_BASE ||
-                      kind == CTL_KIND_KSTACK) ? 0400u : 0444u);
+                      kind == CTL_KIND_KSTACK) ? 0400u :
+                      kind == CTL_KIND_POWER   ? 0644u : 0444u);
     out->qid_type = QTFILE;
     return 0;
 }
 
+// The aux of an open /ctl/power that power_keeper_open counted. Never read.
+static const u8 g_power_keeper_tag;
+
+s64 devctl_open_errno(const struct Spoor *c) {
+    return c->qid.path == CTL_KIND_POWER ? -T_E_ACCES : -1;
+}
+
+// /ctl/power is refused here to a writer without the right, so that the open says
+// it; the write asks again, of the process that writes. No other leaf refuses an open.
 static struct Spoor *devctl_open(struct Spoor *c, int omode) {
+    if (c && c->qid.path == CTL_KIND_POWER) {
+        struct Thread *t = current_thread();
+        const struct Proc *p = t ? t->proc : NULL;
+        const bool writes = (omode & 3) != 0;
+        if (writes && !power_may_write(p)) return NULL;
+        if (writes && power_keeper_open(p)) c->aux = (void *)&g_power_keeper_tag;
+    }
     return dev_simple_open(c, omode);
 }
 
@@ -1300,8 +1323,9 @@ static long procs_snap_serve(const struct procs_snap *s, u8 *out, long n, s64 of
 }
 
 static int devctl_close(struct Spoor *c) {
-    if (c->aux) {   // a /ctl/procs snapshot; the last reference is ours
-        procs_snap_free(c->aux);
+    if (c->aux) {   // the last reference is ours
+        if (c->aux == (const void *)&g_power_keeper_tag) power_keeper_close();
+        else procs_snap_free(c->aux);   // a /ctl/procs snapshot
         c->aux = NULL;
     }
     dev_simple_close(c);
@@ -1383,12 +1407,18 @@ static struct Block *devctl_bread(struct Spoor *c, long n, s64 off) {
     return NULL;
 }
 
-// Writes are rejected at v1.0 P4-D. Admin commands (e.g., "scrub now",
-// "freeze allocator", scheduler-tunables) hold to Phase 5+ alongside
-// the syscall surface that exposes /ctl/ to userspace operators.
+// Only /ctl/power is written. A word is a whole write wherever the cursor is.
 static long devctl_write(struct Spoor *c, const void *buf, long n, s64 off) {
-    (void)c; (void)buf; (void)n; (void)off;
-    return -1;
+    (void)off;
+    if (!c || !buf || n < 0 || c->qid.path != CTL_KIND_POWER) return -1;
+    struct Thread *t = current_thread();
+    return power_write(t ? t->proc : NULL, buf, n);
+}
+
+// Every leaf but /ctl/power is a plain file: a read or a write never waits.
+static short devctl_poll(struct Spoor *c, short events, struct poll_waiter *pw) {
+    if (c && c->qid.path == CTL_KIND_POWER) return power_poll(events, pw);
+    return (short)(events & POLL_REQUESTABLE);
 }
 
 static long devctl_bwrite(struct Spoor *c, struct Block *bp, s64 off) {
@@ -1435,4 +1465,5 @@ struct Dev devctl = {
     .remove   = devctl_remove,
     .wstat    = devctl_wstat,
     .power    = devctl_power,
+    .poll     = devctl_poll,
 };

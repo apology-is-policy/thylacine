@@ -1,0 +1,144 @@
+# The First Start
+
+A system image that is made to be copied has no user, because every copy would
+otherwise begin with the same account and the same keys. The first start of such
+a copy asks for them: a program named `founding` takes the place of the login
+prompt, asks for a name and a passphrase, shows a recovery phrase of 24 words,
+and creates the first user. The person who answers becomes the owner of that
+copy. An image that already has accounts starts with the login prompt instead,
+and nothing in this section applies to it except the use of a recovery phrase.
+
+The passphrase protects the owner's home directory, which is encrypted with a
+key of its own. The recovery phrase opens the same key, so it replaces a
+passphrase that has been forgotten. No other copy of either is kept anywhere: if
+both are lost, the files in the home directory cannot be read again.
+
+## In Practice
+
+### Answer the questions
+
+Have paper and a pen ready before the first start, because the recovery phrase
+is shown once and has to be written down. The questions come in this order:
+
+1. The name to log in with. It consists of letters, digits, `.`, `_` and `-`, and
+   is at most 24 characters long. The names `system`, `.` and `..` are refused.
+2. The passphrase, typed twice. It is not displayed, and it must be at least 8
+   characters long. Control characters are refused; an arrow key sends some.
+3. The recovery phrase, as a table of 24 numbered words. Write down each word
+   with its number, then press Enter. The screen is cleared.
+4. Two of the words, asked for by their numbers. An empty line or a wrong answer
+   shows the same phrase again, and two other words are asked for after it.
+
+An answer that cannot be used is asked for again, with the reason. When both
+words are right, the user is created and the login prompt follows. Log in with
+the name and the passphrase.
+
+Making the keys takes a few seconds, during which the program displays `Making
+your keys.` and accepts no input.
+
+### Continue after an interruption
+
+The first start can be interrupted at any point, for example by switching the
+machine off. If the login prompt is offered at the next start, the user exists
+and the recovery phrase that was written down is valid. If the questions are
+asked again, nothing was created: answer them again, and throw the earlier
+recovery phrase away, because each run makes a new one.
+
+The same rule applies when the program displays `This system did not say that it
+was saved.` It appears when the disk refused a write or the answer was lost.
+Press Enter, and the next prompt shows which case applies. If the message `the
+disk does not answer` appears instead of a prompt, or a login that is answered with
+`this system has no owner yet`, switch the machine off and start it again; the
+prompt after that start shows which case applies.
+
+### Reset a forgotten passphrase
+
+At the login prompt, type `!recover` in place of a name:
+
+```
+Thylacine login: !recover
+recover user: ada
+recovery phrase: 
+```
+
+Type the 24 words in the order of their numbers, separated by blanks. They can be
+typed in several lines, for example six words at a time: after each Enter the
+prompt gives the number of the next word. The words are displayed while they are
+typed, so that a mistake in the current line can be corrected with Backspace, and
+the screen is cleared after the last one. An empty line ends the dialogue. The new
+passphrase is then asked for twice and is not displayed. When the phrase is right,
+`Passphrase reset.` is displayed together with a new recovery phrase, as a table of
+24 numbered words. The phrase that was just used no longer works, so write the new
+one down, then press Enter. Two of its words are asked for, as at the first start;
+an empty line or a wrong answer shows the table again. The login prompt follows when both are
+right.
+
+| Message | Meaning |
+| --- | --- |
+| `recovery failed (bad phrase, unknown user, or rate-limited)` | The name or the phrase is wrong, or it was wrong five times within a minute. After five times, wait a minute and try again. Nothing was changed. |
+| `recovery not finished: the new keys could not be saved.` | The disk refused a write. The recovery phrase in hand remains valid. Try the new passphrase first, then the old one. |
+| `recovery not confirmed: corvus gave no whole answer.` | Whether the reset took place is not known. Try the new passphrase first, then the old one. The recovery phrase in hand may no longer be valid. |
+| `Another program is reading the keyboard.` | A program of an earlier session still reads the console. The new passphrase and the phrase that was shown are saved already. Write the words down and switch the machine off. |
+
+### Start again with a new system
+
+A system that has an owner never asks for one again, whoever runs `founding`. To
+begin anew, replace the disk image with a fresh copy; everything stored in the
+old one is lost with it. The Mac app keeps its image in the folder
+`Library/Application Support/Thylacine` of the Mac's home folder. When the app is
+not running, that folder can be deleted, and the next start of the app makes a
+fresh copy, which asks for its owner.
+
+## Technical Details
+
+### How a system without an owner is recognised
+
+`corvus`, the service that keeps the accounts and their keys, looks for the file
+`/var/lib/corvus/unfounded` when it starts. The image contains it in place of the
+files that describe the accounts. While the file is there, `corvus` refuses every
+request except the one that creates the first user, so nobody can log in and no
+service can create an account. The first process looks for the same file each time
+it is about to offer a login, and starts `founding` in the login's place if it
+finds it.
+
+A system that has neither that file nor the files that describe its accounts is
+damaged, as is one whose file `founded` says that an owner was made and whose table of
+users is gone. `corvus` refuses to start on either, because a system that has lost its files
+must not accept the next person at the console as its owner.
+
+### What is written, and when
+
+The keys are made before the recovery phrase is shown, and they are kept in
+memory until both words have been confirmed. They are then written in a fixed
+order: first the user, then the system's own identity. Last, the file `unfounded`
+is renamed to `founded`. Each step is on the disk before the next one begins. An
+interruption before the last step therefore leaves a system that asks again and
+replaces whatever the interrupted run had written, and an interruption after it
+leaves a complete one.
+
+### Who may create the first user
+
+The request is accepted only from a process that runs as the system's own
+identity and holds the capability to start programs as any user. `founding`
+receives that capability from the first process, and the services that are
+started before the login do not have it.
+
+### Where the recovery phrase appears
+
+The phrase is displayed on the console and stored in no file. When the console is
+a serial line, it is sent over that line, and a terminal or an emulator at the
+other end may keep a record of it. On a machine started with its screen as the
+console, as the Mac app starts it, the output of programs is no longer copied to
+the serial line once the screen is in use, and the phrase appears on the screen
+alone. The screen and its scrollback are cleared when Enter is pressed and again
+when the program ends. A new phrase after `!recover` is displayed and cleared in the
+same way.
+
+A phrase that is typed at `!recover` appears in the same places. After a
+successful reset it is worthless. If the reset fails, it still opens the account,
+so a record that a terminal has kept of it should be deleted.
+
+The first user's keys and the system identity are separate after this step, although
+the same passphrase and phrase were used to make them. Resetting the user's
+passphrase gives the user a new recovery phrase and leaves the system identity
+as it was.

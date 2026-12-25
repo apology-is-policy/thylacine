@@ -107,8 +107,8 @@ distinguish two concurrent 9P sessions' mount points -- exactly the A-5b case
 (corvus + a per-user stratum-fs, both mounted in one Territory). Plan 9's `Chan`
 carries a per-instance `dev` number for this reason; Thylacine adds `u32 devno`
 to `struct Spoor`, minted per attach session by `spoor_next_devno()` (dev9p
-stamps the attach root; walked/cloned descendants inherit it; static
-single-instance Devs leave it 0). The mount key is the full `(dc, devno,
+stamps the attach root; walked/cloned descendants inherit it; a
+single-instance Dev gets one when it is registered, for all its Spoors). The mount key is the full `(dc, devno,
 qid.path)` triple.
 
 `stalk`, after resolving a component to Spoor `S`, scans the table

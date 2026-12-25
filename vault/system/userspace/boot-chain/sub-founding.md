@@ -1,0 +1,113 @@
+---
+id: sub-founding
+type: sub
+parent: moc-userspace-boot-chain
+title: "The first start — /bin/founding gives a copied system its owner"
+code:
+  - usr/founding/src/lib.rs
+  - usr/founding/src/main.rs
+  - usr/founding/src/tests.rs
+  - usr/founding/Cargo.toml
+audit: hard
+guarded-by: [inv-i22]
+validated-by: [prose]
+locks: []
+hazards: []
+abis: []
+design: ["docs/FIRST-START.md"]
+created: 2026-12-24
+updated: 2026-12-25
+---
+## Purpose
+
+An image that others copy has no account and no system identity. This program asks the
+person at the console for a name and a passphrase, shows a recovery phrase, and has
+[[sub-corvus]] make the first user and the system identity from them
+([[dec-2026-12-24-first-start]]).
+
+## Contract
+
+`founding [--consctl-fd N]`. [[sub-stratum-boot]] starts it on the console in login's place,
+with login's descriptors, `CAP_SET_IDENTITY` and no other right, for as long as corvus's
+mark `/var/lib/corvus/unfounded` is there. Status 0: the system has an owner. Any other:
+none is known, and joey starts it again.
+
+It holds no authority of its own over the result. corvus checks the caller, the name and
+the passphrase's length, makes the keys, and decides what "founded" means.
+
+## Mechanism
+
+`founding::run` is the whole conversation, over a trait `Terminal` with three calls (say, ask
+for a line, draw random bytes) and a trait `Machine` with one more (exchange one request of
+`FOUND`). `main.rs` is both on the console, `/dev/random` and `/srv/corvus/ctl`; the tests are
+them on a script.
+
+1. The name, until `name_fault` finds none. It agrees with corvus's `user_name_ok`.
+2. The passphrase twice, unseen: at least 8 characters, no control characters, and not
+   longer than corvus takes. A line that has no room is refused whole, never cut.
+3. *Begin*. corvus answers with the phrase and has written nothing.
+4. The phrase in a table. After Enter the screen is wiped, and two of the words are asked
+   for. A wrong one shows the phrase again; the next two are drawn anew. Without random
+   numbers they are the first and the last, for which words are asked is no secret.
+5. *Commit*. The screen is wiped and the person is told to log in.
+
+`founding::in_force` is step 4 for a phrase that opens its account already: the one that a
+recovery gives ([[sub-stratum-session]]). It needs a `Terminal` only. The end of the input ends
+it, since nobody is there to read, and a `Terminal` must not take a failed read for one
+(`founding::one_byte`).
+
+## Data structures
+
+What is typed and what corvus answers is held in corvus's own `Secret` ([[sub-corvus]]): a
+byte vector that never grows past the room it was made with, so it is never moved and leaves
+no copy, and that is wiped when it is cleared or dropped.
+
+## Concurrency
+
+One thread. corvus answers nobody else while it derives the four keys of a *begin*.
+
+## Invariants enforced
+
+[[inv-i22]]: the program is trusted with a passphrase, not with a right. Its one capability
+is the one corvus asks of the caller, and lets its holder start a program as any user
+already.
+
+## Error paths
+
+The end of the input, at any question, ends the program with the screen wiped and nothing
+committed. A *begin* that fails is said, and nothing was saved. For a *commit* without an
+OK the system may have an owner or not, so the text says what holds in both cases. After a
+broken exchange the connection is dropped, and corvus forgets what was begun on it.
+
+## Performance
+
+Four Argon2id derivations, a few seconds. The program says so before it asks for them.
+
+## Prosecution
+
+- **Nothing may be committed before two words came back.** The phrase is the only way back
+  into an encrypted home, and nobody can show it a second time.
+- **The phrase's way off the screen.** Every way out wipes the screen and what scrolled off
+  it, the way through `Stop::End` too.
+- **Unseen means before the prompt.** The console's mode is set first, then the prompt is
+  written.
+- **The mode comes before the first word too.** Until somebody sets it a line end does not return to
+  the left edge of the screen, and the serial line, which returns by itself, does not show that.
+
+## Seams
+
+- An optional key for `imperium` (`docs/FIRST-START.md` section 8).
+
+## Caveats
+
+- What services write about themselves ([[sub-tapestryd]], [[sub-aurora]]) comes up between the
+  questions, the first one above all: the compositor starts at the same moment.
+- `founding` typed at a user's prompt on the console ends at its first question: `ut` gives a program
+  there a closed input unless it knows it by name ([[sub-utopia-eval]]). With its answers in a file it
+  goes on, and corvus refuses it, which is how `ls-first-start` asks.
+- On a machine whose console is a serial line the phrase goes out on that line.
+- Without the console's control descriptor there is no line editing: a backspace is a
+  control character then, and a passphrase that holds one is refused.
+
+## Provenance
+(generated -- incoming `touched` backlinks, newest first; never hand-written)

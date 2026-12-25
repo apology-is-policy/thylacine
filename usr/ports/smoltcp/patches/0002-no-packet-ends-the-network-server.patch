@@ -18,7 +18,8 @@ with it /net for the whole machine:
   socket that listens, for the next one's acknowledgment to stop.
 
 The first three are upstream's own fixes: ffeaf62943 and 25d4f7c51a (0.13.1) and pull request
-1029 (0.13.0). The offer, the window and the round trip are in 0.14.0 as they were.
+1029 (0.13.0). 0.14.0 takes no byte past the window it told; the offer and the round trip are
+as they were there.
 
 The window was a difference of two sequence numbers, which panics when it is negative. In a
 release build it is now 0 instead: whatever sum is wrong next is one connection's loss.

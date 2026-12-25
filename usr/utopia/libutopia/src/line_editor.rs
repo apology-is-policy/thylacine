@@ -1523,9 +1523,12 @@ impl LineEditor {
                 // here byte-at-a-time, so a reply dribbled across reads (the
                 // HVF serial round-trip) reassembles for free; absorbed as
                 // NoChange, never surfaced as a phantom key. Two non-zero
-                // params required (rows;cols); the width is params[1].
+                // params required (rows;cols); the width is params[1]. F3 with a
+                // modifier is ESC[1;<2..16>R in xterm and its kin, and no terminal
+                // is one row of so few columns: that is a key without a meaning here.
                 self.parser = ParserState::Ground;
-                if param_count >= 1 && current_has_digits && params[0] != 0 && params[1] != 0 {
+                let f3 = params[0] == 1 && (2..=16).contains(&params[1]);
+                if param_count >= 1 && current_has_digits && params[0] != 0 && params[1] != 0 && !f3 {
                     self.set_cols(params[1] as usize);
                 }
                 Action::Ignore
@@ -4017,6 +4020,7 @@ mod tests {
         let mut le = LineEditor::new();
         feed(&mut le, b"\x1b[80R"); // one param -> not a CPR
         feed(&mut le, b"\x1b[0;0R"); // zero size -> rejected
+        feed(&mut le, b"\x1b[1;2R"); // Shift+F3
         assert_eq!(le.cols(), None);
     }
 

@@ -328,15 +328,19 @@ fn list(src: &str, at: At, nav: Option<&File>, id: Id, o: &Opts) -> Option<ReadD
 
 fn copy_file(src: &str, dst: &str, m: &Metadata, at: At, o: &Opts, w: &mut Walk) -> bool {
     if !o.excl {
-        if let Ok(dm) = fs::metadata(dst) {
+        match fs::metadata(dst) {
             // -n: never overwrite an existing destination (skip silently).
-            if o.no_clobber {
-                return true;
-            }
-            if id_of(&dm) == id_of(m) {
+            Ok(_) if o.no_clobber => return true,
+            Ok(dm) if id_of(&dm) == id_of(m) => {
                 eprintln!("{}: '{}' and '{}' are the same file", o.tool, src, dst);
                 return false;
             }
+            // A name that cannot be looked at may be taken.
+            Err(e) if o.no_clobber && !matches!(e, Error::NotFound) => {
+                eprintln!("{}: cannot stat '{}': {}", o.tool, dst, e);
+                return false;
+            }
+            _ => {}
         }
     }
     let opened = match at {

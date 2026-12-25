@@ -213,10 +213,11 @@ A terminal-agnostic event model the backend produces:
   where the encoding allows (C0 control bytes -> CTRL+letter; CSI modifier
   params).
 - **`Event::{Key(KeyEvent), Resize(u16,u16), Tick}`** — the loop's message type.
-  `Resize` is a v1.0 seam (no `SIGWINCH` analog yet — the console size is read
-  once at startup; a `/dev/cons` size-query + a resize note is a documented
-  follow-on). `Tick` is an optional timer message (for cursor blink / animations;
-  v1.0 may omit).
+  `Resize` is a terminal's answer to the size question (§3.5) that came after the
+  launch probe's deadline, or to a question asked after a `tty:winch`. The note
+  itself is not an event: with `PollSource::follow_size` it becomes a `Resize` with
+  the size in the terminal's file, and nora reads it from its own note queue. `Tick`
+  is an optional timer message (for cursor blink / animations; v1.0 may omit).
 
 ### 3.5 `kaua::term` — the backend (audit-bearing)
 
@@ -227,7 +228,10 @@ The only device/capability-touching layer, and the only audit-bearing one. It:
   cursor (`ESC[?25l`), clear — and reads the console size. The *line discipline*
   (cooked vs raw termios) is **not** Kaua's to set: it is owned by `ut` via the
   consctl fd and established by the dance (§5) *before* nora is spawned. Kaua
-  reads fd 0 assuming the bytes already arrive raw.
+  reads fd 0 assuming the bytes already arrive raw. The size, at launch and after a
+  `tty:winch`, is in the terminal's own file: `/dev/winsize` for the console, a
+  pts's `/dev/pts/<n>ctl` (PTY-DESIGN §5), opened for reading and closed again. Only
+  a terminal without a size there is asked for it (`ESC[6n`, ARCH §23.5.3).
 - **Parses input.** Reads fd 0 one byte at a time (the pollable cons, LS-8a,
   or a pts's ready sibling; §4.4's rule) and runs a VT/ANSI state machine: UTF-8 text → `Char`; C0 controls → `Enter`
   (CR/LF), `Backspace` (DEL/BS), `Tab`, `Esc`, `Ctrl+letter`; CSI sequences
@@ -502,8 +506,7 @@ from the aux `libtapestry` POC, which is the *graphics* weave (Tapestry,
 | audit | **closed** @77386f7 -- Opus-4.8-max, 0 P0 / 0 P1 / 0 P2 / 3 P3 (I-27 preserved + restore backstop complete on the dance path + VT-parser memory-safe; the 3 P3 robustness notes closed at #106: drain-before-flush input, consctl-less degrade keeps the backstop, const-assert + host-test pin the restore mirror) |
 
 The `Weft` name is reserved (§1.1). The full-`unicode-width` table, the richer
-layout solver, `Resize`/`SIGWINCH`, an indexed-color fallback, the Loom event
-source (§4.4), and the SAK-via-Kaua rework (§7) are documented seams.
+layout solver, an indexed-color fallback, the Loom event source (§4.4), and the SAK-via-Kaua rework (§7) are documented seams.
 
 **Syntax highlighting** is a v1.x `nora` feature, not v1.0, and its substrate is
 a deliberate fork in the road:

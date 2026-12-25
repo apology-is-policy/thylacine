@@ -49,6 +49,9 @@ structs; requests above `SLUB_MAX_OBJECT_SIZE` (2048) bypass to
   proc, vma and territory caches panicked until 2026-11-05. `slab_refusal.*`
   injects the shortfall one allocation at a time, on the calling thread only
   (`kmem_cache_test_refuse`, tests build), and asserts each unwind leaves nothing.
+  `kmem_cache_test_balance` is what the thread has allocated since then, less what it has
+  freed. Both see kmalloc's requests above 2048 bytes too, which no cache serves: the
+  refusal has the name `kmalloc-large` for them.
   The lever sits beside the real allocation, so a refusal leaves by the path a
   shortfall takes. A thread's fork shape, with a copied handle table, is not driven.
 - `kmem_cache_destroy(c)` (tests build only) — **caller-quiesce contract** (RW-1 F-S2:

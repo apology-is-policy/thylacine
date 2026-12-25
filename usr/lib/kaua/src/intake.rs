@@ -60,6 +60,28 @@ pub enum Wait {
 pub struct Readiness {
     pub readable: bool,
     pub hup: bool,
+    /// The terminal has this size now, `(cols, rows)`: the wait ended for that, and
+    /// says nothing about fd 0.
+    pub size: Option<(u16, u16)>,
+}
+
+/// When the holdoff of a held ESC is over. It begins once: a size that comes meanwhile
+/// does not begin it again, or a stream of sizes would hold the ESC as long as it lasts.
+#[derive(Default)]
+pub struct Holdoff {
+    began: Option<u64>,
+}
+
+impl Holdoff {
+    /// Its end, in the nanoseconds of the clock that `now` is from.
+    pub fn end(&mut self, now: u64) -> u64 {
+        *self.began.get_or_insert(now) + u64::from(ESC_HOLDOFF_MS) * 1_000_000
+    }
+
+    /// No ESC is held, or a byte has come: the next holdoff is another one.
+    pub fn over(&mut self) {
+        self.began = None;
+    }
 }
 
 /// The terminal side of the intake: a readiness wait and a one-byte read.
@@ -123,6 +145,11 @@ impl Intake {
                 wait
             };
             let r = fd.ready(w)?;
+            // Before the flush below: a held ESC has not had its holdoff yet, and the
+            // next call gives it the rest.
+            if let Some((cols, rows)) = r.size {
+                return Ok(Some(Event::Resize(cols, rows)));
+            }
             if !r.readable {
                 // A hang-up that is still readable (a pts whose master is gone
                 // reads as EOF) is read below; only an unreadable one ends here.
@@ -248,15 +275,15 @@ mod tests {
             match self.script.front() {
                 Some(Some(_)) => Ok(Readiness {
                     readable: true,
-                    hup: false,
+                    ..Readiness::default()
                 }),
                 Some(None) => {
                     self.script.pop_front();
                     Ok(Readiness::default())
                 }
                 None => Ok(Readiness {
-                    readable: false,
                     hup: self.hup_when_empty,
+                    ..Readiness::default()
                 }),
             }
         }
@@ -303,6 +330,45 @@ mod tests {
         );
         assert_eq!(t.waits, [Wait::Caller, Wait::Holdoff]);
         assert_eq!(i.next(&mut t, Wait::Caller), Ok(key(' ')));
+    }
+
+    #[test]
+    fn a_new_size_is_an_event_and_leaves_a_held_escape_its_holdoff() {
+        // ESC, the terminal is resized, and then nothing.
+        struct Resized(Vec<Wait>);
+        impl Fd0 for Resized {
+            type Error = ();
+            fn ready(&mut self, wait: Wait) -> Result<Readiness, ()> {
+                self.0.push(wait);
+                Ok(Readiness {
+                    readable: self.0.len() == 1,
+                    size: (self.0.len() == 2).then_some((90, 20)),
+                    ..Readiness::default()
+                })
+            }
+            fn read_byte(&mut self) -> Result<Option<u8>, ()> {
+                Ok(Some(0x1b))
+            }
+        }
+        let mut fd = Resized(Vec::new());
+        let mut i = Intake::new(Vec::new());
+        assert_eq!(i.next(&mut fd, Wait::Caller), Ok(Some(Event::Resize(90, 20))));
+        assert_eq!(
+            i.next(&mut fd, Wait::Zero),
+            Ok(Some(Event::Key(KeyEvent::new(KeyCode::Esc))))
+        );
+        assert_eq!(fd.0, [Wait::Caller, Wait::Holdoff, Wait::Holdoff]);
+    }
+
+    #[test]
+    fn a_holdoff_begins_once_until_it_is_over() {
+        const MS: u64 = 1_000_000;
+        let mut h = Holdoff::default();
+        assert_eq!(h.end(100 * MS), 150 * MS);
+        assert_eq!(h.end(149 * MS), 150 * MS);
+        assert_eq!(h.end(400 * MS), 150 * MS);
+        h.over();
+        assert_eq!(h.end(400 * MS), 450 * MS);
     }
 
     #[test]
@@ -406,6 +472,7 @@ mod tests {
                 Ok(Readiness {
                     readable: true,
                     hup: true,
+                    size: None,
                 })
             }
             fn read_byte(&mut self) -> Result<Option<u8>, ()> {

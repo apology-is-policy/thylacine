@@ -1908,7 +1908,7 @@ void test_cons_stat_native_qid_contract(void) {
     TEST_ASSERT(st._pad_qid[0] == 0 && st._pad_qid[1] == 0 && st._pad_qid[2] == 0,
                 "qid pad zero-filled");
     TEST_ASSERT(st._pad_blksize == 0, "blksize pad zero-filled");
-    TEST_ASSERT(st.devno == 0, "all 64 bits of devno zero (a static Dev; no poison in the high half)");
+    TEST_ASSERT(st.devno == 0, "all 64 bits of devno zero (the slot leaves it to the stamp; no poison in the high half)");
 
     spoor_unref(cs);
 }

@@ -91,3 +91,5 @@ cornucopia = { path = "../lib/cornucopia", features = ["ttf", "scale"] }
 # the fixture here and NOT in [dependencies] is what makes a production
 # reference fail to compile in the shipped build.
 libhalcyon = { path = "../lib/libhalcyon", features = ["theme-fixture"] }
+# The rule for a new user's name, which the name of the session's service has to take whole.
+corvus = { path = "../corvus", default-features = false }

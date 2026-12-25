@@ -8,5 +8,6 @@ name = "ptyhost"
 path = "src/main.rs"
 
 [dependencies]
+kaua = { path = "../lib/kaua" }
 libthyla-rs = { path = "../lib/libthyla-rs" }
 ptyhold = { path = "../lib/ptyhold" }

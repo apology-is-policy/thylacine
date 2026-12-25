@@ -4,6 +4,8 @@
 // criterion). Nine tests:
 //
 //   dev.boot_registration_smoke — devnone is in bestiary at boot.
+//   dev.every_dev_has_a_number  — no two registered Devs report one device.
+//   dev.walk_without_memory     — no Dev's walk calls it "no such name".
 //   dev.lookup_unknown          — lookup misses return NULL.
 //   dev.devnone_ops_smoke       — every devnone op returns its
 //                                 documented sentinel (NULL / -1 / void).
@@ -27,6 +29,7 @@
 // zero / random / proc / ctl / ramfs).
 
 #include "test.h"
+#include "../../mm/slub.h"
 
 #include <thylacine/dev.h>
 #include <thylacine/dev9p.h>       // dev9p: one of the two Devs that back mappings
@@ -121,6 +124,81 @@ void test_dev_boot_registration_smoke(void) {
     // devnone identity self-checks.
     TEST_EXPECT_EQ(devnone.dc, '-', "devnone.dc == '-'");
     TEST_ASSERT(devnone.name != NULL, "devnone.name non-NULL");
+}
+
+// A stat reports (devno, qid.path) and no dc, and the qid paths of the static Devs are
+// small numbers of a table each: with one devno for all, two files of two Devs pass for one.
+void test_dev_every_dev_has_a_number(void) {
+    int n = dev_count();
+    TEST_ASSERT(n > 10, "the Devs are registered");
+    for (int i = 0; i < n; i++) {
+        struct Dev *d = dev_at(i);
+        TEST_ASSERT(d->devno != 0, "a registered Dev has a device number");
+        for (int j = 0; j < i; j++)
+            TEST_ASSERT(dev_at(j)->devno != d->devno, "no two Devs have the same");
+    }
+
+    struct Spoor *a = devctl.attach(""), *b = devdev.attach("");
+    struct t_stat sa, sb;
+    long ra = a ? spoor_stat_native(a, &sa) : -1, rb = b ? spoor_stat_native(b, &sb) : -1;
+    if (a) spoor_unref(a);
+    if (b) spoor_unref(b);
+    TEST_ASSERT(ra == 0 && rb == 0, "/ctl and /dev answer a stat");
+    TEST_EXPECT_EQ(sa.qid_path, sb.qid_path, "their roots have one qid path");
+    TEST_ASSERT(sa.devno != sb.devno, "and two device numbers");
+}
+
+// A walk of `root` to `name` (NULL: to itself), with the first allocation from `cache` refused
+// (NULL: none). Whether it arrived; *why is dev_walk's.
+static bool walk_refused(struct Spoor *root, const char *name, const char *cache, bool *fired, int *why) {
+    *fired = false;
+    *why = 0;
+    struct Spoor *nc = spoor_clone(root);
+    if (!nc) return false;
+    if (cache) kmem_cache_test_refuse(cache, 0);
+    struct Walkqid *w = dev_walk(root, nc, name ? &name : NULL, name ? 1 : 0, why);
+    if (cache) *fired = kmem_cache_test_refused();
+    bool there = w && w->spoor == nc;
+    walkqid_free(w);
+    if (there) {
+        spoor_clunk(nc);
+    } else {
+        nc->aux = NULL;   // still the root's
+        spoor_unref(nc);
+    }
+    return there;
+}
+
+// "No such name" lets a caller make what is there already, so want of memory has to be said.
+void test_dev_walk_without_memory(void) {
+    static const char *const caches[] = { "kmalloc-8", "kmalloc-16", "kmalloc-32", "kmalloc-64", "kmalloc-128" };
+    int walked = 0, silent = 0, unasked = 0, grant = 0;
+    bool fired;
+    int why;
+    for (int i = 0; i < dev_count(); i++) {
+        struct Dev *d = dev_at(i);
+        struct Spoor *root = d->attach && d->walk ? d->attach("") : NULL;
+        if (!root) continue;
+        for (int leaf = 0; leaf <= (d->dc == 'k'); leaf++) {   // the leaves of /cap allocate their own
+            const char *name = leaf ? "grant" : NULL;
+            if (!walk_refused(root, name, NULL, &fired, &why)) continue;
+            int refused = 0;
+            for (unsigned c = 0; c < sizeof(caches) / sizeof(caches[0]); c++) {
+                bool there = walk_refused(root, name, caches[c], &fired, &why);
+                if (!fired) continue;
+                refused++;
+                if (there || why != T_E_NOMEM) silent++;
+            }
+            walked++;
+            if (!refused) unasked++;
+            if (leaf) grant = refused;
+        }
+        spoor_clunk(root);
+    }
+    TEST_ASSERT(walked >= 10, "the Devs' roots are walked");
+    TEST_EXPECT_EQ(unasked, 0, "each of these walks allocates");
+    TEST_EXPECT_EQ(grant, 2, "/cap/grant twice, from two caches");
+    TEST_EXPECT_EQ(silent, 0, "a walk that finds no memory says so");
 }
 
 void test_dev_lookup_unknown(void) {

@@ -1033,6 +1033,8 @@ void test_elf_brand_hint(void);
 void test_elf_pie_load_bias(void);
 void test_elf_read_interp(void);
 void test_dev_boot_registration_smoke(void);
+void test_dev_every_dev_has_a_number(void);
+void test_dev_walk_without_memory(void);
 void test_dev_lookup_unknown(void);
 void test_dev_devnone_ops_smoke(void);
 void test_dev_vtable_slot_coverage(void);
@@ -1427,6 +1429,18 @@ void test_devctl_counters_gated(void);         // IMPERIUM 11.3 item 10: owner/s
 void test_devctl_procs_rows_whole(void);       // a /ctl/procs row is committed whole
 void test_devctl_procs_snapshot(void);        // /ctl/procs: one rendering per open file
 void test_devctl_backs_no_mapping(void);      // /ctl: no mapping keeps a snapshot
+void test_power_words(void);
+void test_power_right(void);
+void test_power_hangup_ends_sessions(void);
+void test_power_login_died(void);
+void test_power_no_session_after(void);
+void test_power_no_spawn_after(void);
+void test_power_home_is_marked(void);
+void test_power_first_end_stands(void);
+void test_power_keeper(void);
+void test_power_poll(void);
+void test_power_starting(void);
+void test_power_file(void);
 void test_dev_mapping_is_opt_in(void);        // vote 113: only dev9p + devramfs map
 void test_devctl_read_memory_format(void);
 void test_devctl_read_devices_format(void);
@@ -1602,6 +1616,7 @@ void test_stalk_mount_amode_no_cross(void);
 void test_stalk_cross_mount_chain(void);
 void test_stalk_cross_mount_no_leak(void);
 void test_stalk_cross_mount_reason(void);
+void test_stalk_no_memory_is_said(void);
 void test_stalk_cross_takes_no_fid(void);
 void test_stalk_crossed_answer_has_its_own_fid(void);
 void test_stalk_opened_source_is_not_lent(void);

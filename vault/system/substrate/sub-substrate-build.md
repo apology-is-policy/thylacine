@@ -9,6 +9,7 @@ code:
   - third_party/rust/thiserror/build/probe.rs
   - third_party/libsodium/builds/msvc/build/buildall.bat
   - third_party/libsodium/builds/msvc/build/buildbase.bat
+  - tools/patch-crates.py
   - tools/build.sh
   - tools/patch-crates.py
   - tools/mkcpio.py
@@ -44,7 +45,7 @@ locks: []
 abis: []
 design: ["docs/TOOLING.md"]
 created: 2026-08-01
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## The fid cap check (2026-12-15)
 
@@ -54,6 +55,15 @@ form check: `--self-test` first, then `--stratum "$(stratum_src_dir)"` compares
 `STM_9P_MAX_FIDS` (`include/stratum/9p.h`); a difference, a missing or doubled define, or
 an unreadable header stops the build (ARCH 21.12 part 3: the cap is Stratum's, compared
 rather than copied).
+
+## The WebKit number check (2026-12-25)
+
+`tools/check-webkit-numbers.py`, after the expect form check, on every build with or without
+`CHUNK_WEBKIT`: the numbers of the kernel's in the added lines of `usr/ports/webkit/patches` (call
+numbers, rights, records, and limits that must stay below the kernel's) against the kernel's headers. WebKit cannot include
+those, and most builds do not compile it. `--self-test` first, which halves each of the kernel's
+numbers and wants its comparison to fail; a pattern that is found in no place or in two stops
+the build. A limit that the kernel has raised prints a note and stops nothing.
 
 ## Purpose
 
@@ -90,7 +100,8 @@ know the resulting state rather than inferring it from the target name.
 `build/crates/CRATE` from both, and `[patch.crates-io]` in `usr/Cargo.toml` (and in
 `tools/host-tests/netd/Cargo.toml`) names that directory. So **cargo needs it to exist
 before any command in `usr/`**, a `cargo check -p` of another crate too: `build.sh`,
-`test-rust.sh`, `test-loom-client.sh`, `test-pouch-net.py` and `test-netd-faults.py` run it
+`test-rust.sh`, `test-loom-client.sh`, `test-tapestry-payload-borrow.py`,
+`test-test-levers.py`, `test-pouch-net.py` and `test-netd-faults.py` run it
 first, and a person who gets "failed to load source for dependency" runs it by hand. It is
 stateless: it makes the whole crate again in a temporary directory (0.1 s), moves over what
 differs and removes what does not belong, so a fault planted in the copy does not outlive
@@ -233,6 +244,16 @@ config resolves and moves it into place after its target returns, so
 last good build's record. Until 2026-10-29 the record was written before any
 stage ran, so either could leave it naming a config no image had been built
 from.
+
+`FIRST_START=y` makes an image without an owner (`docs/FIRST-START.md`): the pool gets the mark
+`/var/lib/corvus/unfounded` where it otherwise gets `corvus-mint`'s two identity files, and no
+recovery phrase is made or logged. `bc_resolve` refuses it beside anything that `BC_NOT_FOR_PEOPLE`
+names (accounts, tests, development levers, private interfaces, the console renderer that leaves the serial
+line on, the bundle that can carry the builder's token) and changes nothing for the caller. `bc_export` refuses
+it again, since a legacy variable that the caller had set wins over its symbol there. The pool's record says
+`owner=none` then, and `owner=baked` otherwise, and `not-for-people=` with the switches of that list that were on.
+Beside the kernel and the ramfs `bc_say_whom` writes `<file>.for`, `people` or `developer` with the file's digest: the
+three can be of three builds, and `pack-guest.py` asks each.
 
 `build/pool-contents` is the content record of the pool. The mint writes it
 fresh, and populate appends `payloads=` only after it has stat-verified each

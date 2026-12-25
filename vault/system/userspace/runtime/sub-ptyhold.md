@@ -14,7 +14,7 @@ hazards: []
 abis: []
 design: ["docs/PTY-DESIGN.md section 5", "docs/PTY-DESIGN.md section 10"]
 created: 2026-09-05
-updated: 2026-09-06
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -34,7 +34,7 @@ that sequence is written down once and correct.
 
 `Master::mint()` opens the clone file and validates it, returning
 `Master { mfd, n }` or a `HoldError`. `Master::seed_winsize(cols, rows)` and
-the free `set_winsize(n, cols, rows)` set the slave size best-effort.
+the free `set_winsize(n, cols, rows)` set the slave size; the latter answers whether it did.
 `Master::spawn_on_slave(argv)` opens the slave three times and spawns `argv`
 on it as fd 0/1/2.
 
@@ -81,8 +81,9 @@ the slaves opened so far are closed by `File`'s `Drop`.
 **`set_winsize` is standalone on purpose.** A party that holds only the pts
 index -- the kaua-term's input thread reacting to a Resize record, not the
 `Master` owner -- can set the size without a `Master`, via `/dev/pts/<n>ctl`.
-It is best-effort, and a winsize change raises the kernel's TTY_SIG_WINCH ->
-SIGWINCH to the foreground process group.
+It answers false when the ctl did not open or did not take the whole line: the programs on the
+pts then keep the size they had, since they read it from there and ask nobody. A winsize change
+raises the kernel's TTY_SIG_WINCH -> SIGWINCH to the foreground process group.
 
 ## Data structures
 
@@ -111,8 +112,9 @@ descriptors and a spawn. Its own rules:
 
 Every failure is a `HoldError` documenting the fd state (above); nothing
 panics except the deliberately-guarded empty-argv case, which returns
-`HoldError::Spawn` instead. `seed_winsize` / `set_winsize` swallow a
-ctl-open-or-write failure (the ptyfs default size is the fallback).
+`HoldError::Spawn` instead. `seed_winsize` swallows a ctl-open-or-write failure: a pts
+that nobody has sized says `winsize 0 0`, and a program on it asks the terminal. `set_winsize`
+returns it, and [[sub-kaua-term]] says so on the diagnostic UART.
 
 ## Performance
 

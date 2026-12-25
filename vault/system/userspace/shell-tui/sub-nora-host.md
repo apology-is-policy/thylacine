@@ -5,6 +5,8 @@ title: "nora's process half — the only file that touches a terminal, and two c
 parent: moc-userspace-shell-tui
 code:
   - usr/nora/src/main.rs
+  - usr/nora/src/save.rs
+  - usr/nora/src/disk.rs
   - usr/nora/src/lsp_host.rs
   - usr/nora/src/dap_host.rs
   - usr/nora/src/clip_host.rs
@@ -16,7 +18,7 @@ hazards: []
 abis: [abi-halcyon-palette]
 design: []
 created: 2026-08-03
-updated: 2026-11-03
+updated: 2026-12-25
 area: userspace
 ---
 ## Purpose
@@ -74,20 +76,28 @@ first render, which is the whole basis of that global's soundness
 a Halcyon session tile follows the session theme without nora knowing anything
 about Halcyon beyond the role vocabulary.
 
-### Sizing is a round-trip, because there is no syscall to ask
+### The size is read from the terminal's file, and asked for only without one
 
-There is no window-size syscall, so the terminal's dimensions are measured at
-launch by a cursor-position round-trip with a deadline, clamped to sane bounds
+At launch the editor reads the size from its terminal's own file, the console's or the pts's
+([[sub-kaua]]). A serial console has none there. Then the dimensions are measured
+by a cursor-position round-trip with a deadline, clamped to sane bounds
 so a garbled reply cannot drive a huge allocation, and falling back to a fixed
 80x24 when nothing answers. A reply that arrives *after* the deadline is not
 lost: the input source delivers a late unsolicited report as a resize event, and
 the loop applies it — the steady-state backstop for a slow serial link under
-hypervisor emulation, where the launch probe alone was not enough.
+hypervisor emulation, where the launch probe alone was not enough. `nora-size.exp`
+is the witness on a guest without a display: it answers in one piece, a byte at a time,
+too late, and with the halves on both sides of the deadline, and looks at rows and columns.
 
-Live resize has a second source: the console posts a note when the renderer
-reweaves, and the loop re-reads the authoritative geometry file. On a serial
-console, where that file reports nothing, it falls back to re-issuing the
-round-trip — the same late-reply path, reused.
+Live resize: the terminal posts a note when its size changes, and the loop reads the file again.
+Should a pts's file not open then, it asks the terminal, and takes the answer as it takes a late one
+-- unless it is quitting, when the shell would read the answer. An answer says what was true when
+the terminal read the question, so by the time it comes the file is asked once more and goes before it.
+A serial console posts no such note: a resize there reaches the editor at its next start. Until
+2026-12-25 the editor in a Halcyon tile took the console's size; `nora-tile.exp` is the
+witness. **Every reported size is a whole repaint, also the size the editor already has**
+(`take_size`): the terminal may have been smaller for a moment, and what it cut off then is
+still in the front buffer.
 
 ### One poll covers the keyboard, the note queue and both children
 
@@ -334,14 +344,16 @@ buffer, created on save. A server that cannot start is a status line and a
 supported state. A broken pipe reaps the session (kill, then wait) before the
 session is dropped. Losing stdin exits cleanly rather than spinning.
 
-Saves are durable: create-truncate, write, then sync. A server that rejects the
-sync is tolerated, since the bytes are already written and the barrier is
-best-effort.
+Saves are durable, and a save that fails costs nothing: the old text goes only when the new one
+is on the disk (next section but one). An editor whose terminal goes away keeps each changed text
+as `<name>.nora-kept` before it ends the language server, says where, with a name from the root, and
+exits 1. It tries the file's directory, the home and the working directory, and takes the first that
+has a disk behind it.
 
 **Every exit path names itself (s7 F3).** The six ways the editor leaves each
 emit one `nora: EXIT path=<name> code=<n> [err=<e>]` line via `t_putstr` before
 returning: `redraw1`/`redraw2` (an initial or steady-state repaint failed,
-code 1), `eof` (stdin closed, code 0), `pollnone`/`pollerr` (the one poll
+code 1), `eof` (stdin closed, code 1 when a changed text had to be kept), `pollnone`/`pollerr` (the one poll
 returned nothing or an error, code 1), and `quit` (`:q`, code 0). They are the
 discriminating witness the s7 gate keys on — "one frame then exit" vs a clean
 hold are two different `path=` values, not one anonymous exit. `t_putstr` is a
@@ -380,30 +392,93 @@ twice.
   is invisible on ASCII.
 - **A new child's output must be sanitized before it can reach the screen** —
   see Caveats; today it is not, and this is the layer where it enters.
+- **A new way to end must keep the texts.** `run` returns from many places; what is unsaved is
+  written behind it, once, whenever the person did not ask to quit.
 - **A formatter must never block a save.** The current shape degrades on every
   failure mode; a future one that refuses to save on a formatter error inverts
   the priority.
 
+## What it concludes from a file's server
+
+Only `NotFound` makes a new file. Any other failure of the open or the read is said, and no
+buffer is opened: an empty one would hide what is there, and `:w` would replace it (`load`).
+A save is done when the bytes are written and the server has answered the fsync. `EOPNOTSUPP` and
+`ENOSYS` say that the server knows none: the text is taken, and no disk has it (`Saved::Taken`).
+Every other error means that the text is not on the disk, and the editor says so.
+
+## How a text gets into its file
+
+`save.rs` is the algorithm, over a trait of seven calls (`Files`) and one of three looks (`Sight`), in the
+library so that a host can run it; `disk.rs` makes the calls of the system's files. A save of a file that is there has three
+steps. The new text goes into a new file beside it (`<name>.nora-save`, 0600, exclusive) and is
+synced. Then the file itself is written over and synced. Then the copy goes, and that is synced too:
+nobody else saves the removal, and a copy that a power cut brings back is, one save later, another text
+than the file's. That sync is of the copy's directory (`Files::settle`), for the copy can lie with another
+server than the file. So a save is three commits. At every moment the disk has the old text whole or the new one, and the file stays the one that it was, with its mode, its
+owner, its other names.
+
+There is no rename in it, on purpose. A name is not the file of its own directory here: it may be
+bound to another, or lie in a union. A rename looks at no mount, so a new file under such a name
+takes the place of the one underneath, which nobody has read, and the file that was read keeps the old
+text.
+
+- **The copy** goes to the home, then to the working directory, where the file's own directory takes no
+  new file. There it has the whole name of its file, with `%` for every `/`
+  (`~/%etc%motd.nora-save`), so that it is known whose it is. A disk without room for it ends the save before the file is touched. A copy that is there
+  already stays, and the next one is `-2`: it may be the only whole text of an earlier day. Where a
+  server knows no fsync there is no copy.
+- **`Untouched`** is an error from before the file was opened to be written over. **`Unsaved`** is every
+  later one, and one of a file that was not there. The words are whole, however long: the name of the copy
+  comes first, and what does not fit into the status row is also in a box above it, " message "
+  (`view.rs`).
+- **Making the copy takes time**, a commit of the whole pool, in which another program can write the file.
+  So the file is looked at again before it is emptied, and the editor asks if it has changed.
+- **Two editors that save one file in the same moment** empty it both and write it both, and no call
+  fails: what is left is a mixture. So a save ends with reading the file back. If it has not exactly this
+  text the save has failed, and the copy stays. Of a file that cannot be read back only the length is
+  compared.
+- **A name that the text did not come from** is created exclusively, so a file that appeared meanwhile
+  is not lost; `:w!` takes the other way.
+
+**A copy that was left is found by the next editor.** After a power cut nobody is there to name it, and
+the file may be empty or have a part. So whoever opens a file looks for its copies in the three places
+(`left_over`; only under names that no other file's copy can have, and no further than three numbers
+without one). Others may make files there too: a copy is a regular file of the caller's own, and no link
+(`Sight::copy`, which asks both once more of the file that it opened), and nothing else is opened. The newest one with a text that the
+file does not have is named in the status line, each time, until the person removes it: as another text,
+for nobody knows whether it was saved since. `:help` says how to take it back. A `.nora-save`
+that says what the file says, or nothing, is left of a save that was done or did not begin: opening
+changes nothing, but the buffer remembers it with its own copies, and the next save of this file that a
+disk has removes it, if it still has that content (`tidy`). A `.nora-kept` was named to its user, and is
+never removed.
+
+Three kinds of copies are not found from their file: one whose name had to be cut or has a `%` in it, one
+that lies beside a link to the file, and one in a working directory, unless the editor starts there again.
+Each was named when it was made. And of several texts only the newest is named.
+
+The tests in `save.rs` run it against a server whose calls fail in every way, up to three at a time, and
+look at the disk after every call: that a whole text is on it, and that the next editor would name it.
+`ls-nora-kept` is the witness on a guest.
+
 ## Seams
 
-- **Live resize on a serial console** depends on the round-trip backstop rather
-  than a signal, because there is no window-size notification over a UART.
+- **No live resize on a serial console**: there is no window-size notification over a
+  UART, so the editor keeps the size it asked for at launch.
 - **The debugger's program and error streams are unified** into one scrollback.
 - **A jump into an unread file approximates the column** (above).
-- **The editor under a pseudoterminal would need to re-honour hangup.** Opening
-  the note queue makes nora self-managing, which queues hangup and quit instead
-  of terminating. That is sound on the console, where no hangup is posted — but a
-  future nora under a pts must tear down on one, and the code says so.
+- **A hangup reaches the editor as the end of its input.** Opening the note queue makes
+  nora self-managing, which queues hangup and quit instead of terminating. The console posts no
+  hangup. On a pts it is the master's close, so fd 0 reads as ended and the loop leaves by that.
 
 ## Caveats
 
 - **This layer has no tests, and that is the design rather than an omission.**
-  All 238 of nora's host tests live in the other nine files; these three have
-  none, verified by count. The split is deliberate and stated in the first
+  nora's host tests (307 on 2026-12-25) live in the library's files, `save.rs` among
+  them; `main.rs`, `disk.rs` and the three hosts have none. The split is deliberate and stated in the first
   paragraph of the crate: everything protocol-shaped is in the client library,
   everything terminal-shaped is here, and the engine in between is host-tested.
-  The consequence is worth naming anyway — the file that owns the console, spawns
-  children and performs every write is the one covered only by the interactive
+  The consequence is worth naming anyway — the file that owns the console and spawns
+  children is the one covered only by the interactive
   end-to-end scenario, so a regression here is caught by a booted VM or not at
   all.
 

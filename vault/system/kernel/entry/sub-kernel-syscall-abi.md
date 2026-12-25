@@ -24,7 +24,7 @@ abis: [abi-t-stat, abi-handle-rights, abi-errno, abi-pty-interaction, abi-memory
 design:
   - "docs/ARCHITECTURE.md section 13"
 created: 2026-08-03
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -378,6 +378,9 @@ are unchanged, so this is an additive mirror update, not an ABI break. The
 authoritative partition (fork-grantable vs elevation-only) lives in [[abi-caps]];
 the gate it feeds is in [[sub-kernel-devsrv]].
 
+**`T_CAP_POWER` (vote M124, 2026-12-25).** Bit 15 joins the same two copies in the same
+way. Its gate is [[sub-kernel-power]].
+
 **`T_SPAWN_PERM_SEAL` ((U) F1, 2026-09-23; renamed from `T_SPAWN_PERM_NOTRACE` and widened to stamp NODUMP as well by F5, 2026-09-24, before the bit was ever pushed; its NODUMP half acquired REAL EFFECT 2026-09-24).**
 
 **What the bit now means for a caller, which is an ABI-doc change and not only an
@@ -598,7 +601,8 @@ without a fifth register, since the refusal of unknown bits already made the wor
 extensible. A native handler's `x2` is the row's flags. `SYS__NATIVE_TOP` was 142 and
 `VIV_NATIVE_CEILING` 141 then. 140 is `SYS_ACCOUNT` since the aux join brought corona/async-memory
 (2026-11-05). libt and
-libthyla-rs have `t_note_wait`. Pouch's `0072` carries `__NR_note_wait`.
+libthyla-rs have `t_note_wait`. Pouch's `0072` carries `__NR_note_wait`. The poll form takes a fifth
+register, `nfds` in `x4`: libthyla-rs has `t_note_poll` for it, and `t_notify` for `SYS_NOTIFY`.
 
 **Merge of main (2026-10-21).** corona/async-memory merged main `cba52ec9f`, so
 the three appends above meet: `SYS_JIT_CREATE_SEALED` = 127,

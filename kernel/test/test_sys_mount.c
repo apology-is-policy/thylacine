@@ -86,7 +86,7 @@
 #include "../../mm/slub.h"       // kcalloc: points as many as the cap
 
 // Mint a synthetic mount-point Spoor with a distinct identity (devnone dc '-',
-// devno 0, the given qid.path). The mount table keys on (dc, devno, qid.path).
+// devnone's devno, the given qid.path). The mount table keys on (dc, devno, qid.path).
 static struct Spoor *mkmp(u64 qid_path) {
     struct Spoor *mp = spoor_alloc(&devnone);
     if (mp) mp->qid.path = qid_path;

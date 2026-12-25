@@ -76,3 +76,11 @@ int psci_cpu_on(u64 target, u64 entry_point, u64 context_id) {
     s64 ret = smccc_call(PSCI_CPU_ON_64, target, entry_point, context_id);
     return (int)ret;
 }
+
+int psci_system_off(void) {
+    return (int)smccc_call(PSCI_SYSTEM_OFF, 0, 0, 0);
+}
+
+int psci_system_reset(void) {
+    return (int)smccc_call(PSCI_SYSTEM_RESET, 0, 0, 0);
+}

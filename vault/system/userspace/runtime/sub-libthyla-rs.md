@@ -52,7 +52,7 @@ design:
   - "docs/UTOPIA-SHELL-DESIGN.md section 15"
   - "docs/ARCHITECTURE.md section 3.5"
 created: 2026-08-03
-updated: 2026-12-22
+updated: 2026-12-25
 ---
 ## A hardware create's refusal says why (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -157,6 +157,18 @@ dies of a `term` by the kernel's default, as of an `interrupt`.
 **The `usr1` and `usr2` notes (2026-11-02).** `T_NOTE_BIT_USR1` is 8, `T_NOTE_BIT_USR2`
 is 9 and `T_NOTE_MASK_SUPPORTED` 0x3ff; `NoteClass::ALL` has ten classes. Bit positions
 are `u8` here, and every mask built from one shifts a `u64`, so nothing narrows them.
+
+**`PollNote`, one note that ends a poll (2026-12-25).** A program that opens its note queue is
+ended by `kill` alone. `PollNote::catch` leaves it an ordinary program: the first row it writes
+makes the kernel's table govern, the handler (`SYS_NOTIFY`) does nothing and is entered for the one
+caught row only, and the note's class is masked on this thread but for the time inside
+`PollSet::poll_or_note`, which is `SYS_NOTE_WAIT`'s poll form. So a note that comes while the program
+works ends its next poll that finds no fd ready, and no other call is interrupted by it. A ready fd is
+answered first: beside an fd that always polls ready the note is never seen. The mask holds the whole
+class: with `tty:winch` a hangup, a stop and a quit wait for the next poll too, which is why it is
+dropped before a wait for a child. A stop that is posted just as a poll puts its mask in can wait
+until that poll ends. The drop gives the note its default action back and the thread its mask.
+`tile-follow.exp` is the witness, with a program of its own for the contract.
 
 **`notes::send` reports the kernel's reason (2026-10-14).** `SYS_POSTNOTE`
 answers errnos ([[dec-2026-10-14-postnote-errnos]]), and `send` maps them
@@ -529,6 +541,11 @@ None crossing a boundary; every ABI record belongs to
   - It also returns true on the kernel poll bridge's always-ready fallback when
     it cannot allocate the probe (`dev9p_poll.c`). There `finish` still blocks,
     until netd settles the dial.
+- **`TcpStream::try_write` / `UdpSocket::try_send`** (`net.rs`) — a write that takes
+  what the network has room for now (`P9_DATA_NOWAIT`) and says `WouldBlock` otherwise;
+  poll `ready_fd()` for POLLOUT in between. `write` and `send` wait for room, so a
+  program that has to go on reading meanwhile (`udp_pump`, [[sub-coreutils-lib]]) uses
+  these.
 - **`Stdio` / `PreparedStdio`** — the spawn plumbing. The prepared form splits
   what the parent must hold *through* the syscall from what it keeps *after*,
   which is the distinction that gets end-of-file semantics right.
@@ -934,6 +951,13 @@ stat of its path, which a rename in between could point at another directory (M1
 `File::open_at(name, omode)` (SYS_OPENAT relative to the handle; `T_OPATH | T_ONOFOLLOW` examines an entry without
 following it), `unlink_at(name, dir)`, `rename_at(old, &to, new)`, `File::sync_all()` (SYS_FSYNC) and
 `ReadDir::from_file(f)` (the listing of a directory already opened for reading).
+`fs::install(f, tmp, path, data)` gives a file new content, whole or not at all: it writes `data` to `f`, just created
+as `tmp` beside `path`, syncs, renames, and syncs again on the same handle, which follows the file. Both answers count.
+A server tells a lost write once, at the first sync after it, so a caller that drops that answer renames a broken file
+over a good one and hears success from the second. An error of the first three steps leaves `path` as it was. One of the
+last sync does not: the new content has the name, and nobody knows what the disk has. aurora, halcyon and halcyond save
+through it. It is for a file that the caller owns by its whole path: a rename looks at no mount, so under a bound name it
+replaces the file underneath. nora, which saves whatever a person names, writes in place ([[sub-nora-host]]).
 
 2026-10-22: `Error::Unsupported` (95), "operation not supported". G12 made
 `SYS_WSTAT` answer `T_E_OPNOTSUPP` for a Dev with no metadata slot (every Dev

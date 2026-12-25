@@ -1346,11 +1346,9 @@ fn dice(seed: u64) -> Dice {
 
 /// Where the dice stand in the end, and the sum of all that netd said to the card.
 fn storm(seed: u64, passes: u32) -> (u64, u64) {
-    let (mut m, far) = on_a_cable();
+    let (mut m, far) = lease::asks();
     let d = &mut dice(seed);
     let mut said = std::hash::DefaultHasher::new();
-    m.net.ifc_clear();
-    m.net.dhcp = Some(m.net.sockets.add(dhcpv4::Socket::new()));
     let mut world = Network {
         last: Vec::new(),
         windows: HashMap::new(),
@@ -1467,7 +1465,8 @@ fn storm(seed: u64, passes: u32) -> (u64, u64) {
     );
     assert_eq!(net.udp_leaving.len(), 0);
     assert_eq!(net.lo.as_ref().unwrap().sockets.iter().count(), 0);
-    let own = 1 + net.dns.is_some() as usize;
+    // An address set by hand ends the DHCP client.
+    let own = [net.dhcp, net.dns].iter().flatten().count();
     assert_eq!(net.sockets.iter().count(), own);
     (d.0, said.finish())
 }

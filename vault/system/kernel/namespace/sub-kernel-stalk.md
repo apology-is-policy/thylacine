@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/STALK-DESIGN.md", "docs/POUNCE-DESIGN.md", "docs/FID-LIFECYCLE-DESIGN.md", "docs/DISTRO.md", "docs/VIVARIUM.md"]
 created: 2026-08-01
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -311,7 +311,7 @@ per member in declared order, and returns the **first hit**:
   `stalk_union_has_child` (`-T_E_INTR`). Pinned by
   `stalk.union_note_ends_the_search`: a noted arm and a control one variable
   away (the same refusal as a server's own) at each site, and a death arm.
-- **A shortage of the caller's is no hole** (2026-12-24). `stalk_shortage(why)` is
+- **A shortage of the caller's is no hole** (operator vote 230, 2026-12-25). `stalk_shortage(why)` is
   true of `EMFILE` (its fid share), `ENFILE` (the session's table) and `ENOMEM`. The
   member is whole and may hold the name; the next one's entry would be a file the
   path does not name, and until then a Proc at its share could open or remove it.
@@ -908,14 +908,18 @@ logical-depth overflow, Dev without walk/open, a NUL-bearing symlink target),
 `T_E_LOOP` (D-1: the symlink follow budget of 40 exhausted, or `O_NOFOLLOW`
 meeting a final symlink under `STALK_OPEN`), a propagated stat errno
 via `err_code` (magnitude of `[-4095,-2]`; `-1` and out-of-range collapse
-to `T_E_IO` — never errno 1), or `T_E_IO` (OOM, a cross failure with no recorded
-reason, transport).
+to `T_E_IO` — never errno 1), `T_E_NOMEM` (no Spoor, no Walkqid, no room for a link's
+text or a union's members), or `T_E_IO` (a cross failure with no recorded reason,
+transport). Until 2026-12-25 a Spoor that could not be made read `EIO`, against ERRORS.md;
+`stalk.no_memory_is_said` refuses each allocation of nine resolutions in its turn, by runs
+and name by name, and wants the same file or `ENOMEM`, and nothing left behind.
 `stalk_stat` additionally returns `-1` with `*errp` on a NULL `out`.
 The kernel's own `perm_check` is the ACCES authority for what the resolver gates; a
 server's own `EACCES` crosses by value like any other reason, and so does a cross
 failure's (FT-2, 2026-11-30): `clone_walk_zero(src, int *why)` walks through `dev_walk`,
 and when the Dev refuses with a recorded reason (a full fid table's `T_E_NFILE`, ARCH
-21.12) sets `*why` to it; a malformed reply or no reason leaves `T_E_IO`, and success
+21.12) sets `*why` to it; a Spoor that cannot be made is `T_E_NOMEM`, there and in
+`stalk_stand_on`; a malformed reply or no reason leaves `T_E_IO`, and success
 sets 0. `stalk_cross_src`, `stalk_cross_from` and the public
 `stalk_cross_mounts(p, probe, out, crossed_pheno, int *why)` thread it. Every resolve
 site starts a local at `T_E_IO` and fails the walk with it, quarry clones and union

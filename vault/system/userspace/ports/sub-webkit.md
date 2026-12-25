@@ -11,21 +11,29 @@ code:
   - usr/ports/webkit/patches/0004-thylacine-jsc-dfg-b2d.patch
   - usr/ports/webkit/patches/0005-thylacine-jsc-ftl-b2e1.patch
   - usr/ports/webkit/patches/0006-thylacine-jsc-wasm-b2e3.patch
+  - usr/ports/webkit/patches/0007-thylacine-wtf-hypha-b4.patch
+  - usr/ports/webkit/patches/0008-thylacine-webkit-ipc-b4.patch
   - cmake/Toolchain-aarch64-pouch-cxx.cmake
   - cmake/Platform/Thylacine.cmake
   - usr/ports/webkit/sunspider-run.js
   - usr/lib/thylajit/thyla_jit_thunk.h
   - usr/pouch-hello/pouch-hello-jitthunk.c
   - tools/interactive/ls-jsc.exp
+  - tools/check-webkit-numbers.py
+  - tools/webkit-ipc.py
+  - tools/webkit-ipc/hypha-linux.cpp
+  - tools/webkit-ipc/faults.py
+  - tools/webkit-ipc/tests/ipc.cpp
+  - tools/webkit-ipc/tests/loop.cpp
 audit: hard
 guarded-by: [inv-i12]
 validated-by: [prose, gate-interactive]
 locks: []
 hazards: []
 abis: []
-design: [docs/BROWSER-DESIGN.md]
+design: [docs/BROWSER-DESIGN.md, docs/BROWSER-IPC-DESIGN.md]
 created: 2026-09-21
-updated: 2026-10-13
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -41,6 +49,10 @@ region whose writer is reachable only through a sealed write thunk, and since
 B-2d the DFG, since B-2e1 the FTL, and since B-2e3 Wasm's BBQ and OMG: every
 tier upstream builds, each held off at run time until its own chunk opened it
 ([[dec-2026-10-08-jsc-tiers-run-time]]).
+
+Since B-4 the series also carries the first part of the engine above it: how WebKit's
+processes talk (patches 0007 and 0008). `jsc` contains 0007. Nothing builds 0008 until
+WebCore is here (B-5).
 
 The source is NOT vendored. WebKit is about 13 GB; it lives in a sparse,
 partial clone beside the other forks (`~/projects/webkit-thylacine`, branch
@@ -411,6 +423,119 @@ exit status 0 as well as its reading: with upstream's thread walk restored,
 those two printed their readings and then died of `snare:abort` at a
 background BBQ install, and passed. `tiers` reads every tier on.
 
+**The run loop waits on descriptors (B-4, patch 0007, eight files in WTF).** WebKit's
+JSCOnly port has a run loop that sleeps on a condition and cannot see a file. A
+`DescriptorMonitor` (`wtf/generic/DescriptorMonitor.h`, GLib's `GSocketMonitor` in its
+place) registers a descriptor with one loop. A loop with no monitor sleeps as before,
+which is every loop `jsc` has. One with a monitor calls `poll` over them and over a pipe
+of its own; a thread that changes the loop's state writes one byte there, under the
+loop's lock and only while the loop polls. Readiness is a level: the callback runs on each
+turn until it has read, or stopped the monitor. A nested loop leaves out the source whose
+callback started it. `wtf/thylacine/HyphaCalls.{h,cpp}` holds the native calls that Pouch
+has no function for: make a hypha with a chosen queue, offer, claim, drop, and duplicate
+with fewer rights. The patch also mends a fault of upstream's: the loop keeps its timers in WTF's `RedBlackTree`,
+whose `remove()` left the removed node checked pointers to its former children. A timer that had fired
+and outlived the next one then ended the process, `jsc` too.
+A loop takes 63 monitors at most (`maxDescriptorSources`), which with the wake pipe is a `poll()` of 64
+entries. The kernel takes more, but keeps only 64 without asking for memory, and the loop has no answer to
+`ENOMEM`: it would spin and call nobody. A connection's own loop has two. `tools/check-webkit-numbers.py`
+compares the number with `POLL_FEW_NFDS`.
+
+**WebKit's messages over hyphae (B-4, patch 0008, seventeen files).**
+`ConnectionThylacine.cpp` stands where `ConnectionUnix.cpp` stands elsewhere.
+One IPC message is one or more messages of a hypha. Each has a 24-byte header; the first has a
+byte of rights for each attachment and as much of the body as fits in the block size of the
+end (32 KiB), the others have the rest. No body goes in shared memory, where it would count against
+the sender until a peer takes it. The files are offered first, the first header carries the offer's
+number, and the receiver claims them when the whole message is there. A connection reads and writes
+without waiting, on its own queue. When it is invalidated it sends what it was given before; one that
+has offered files, or whose end a message still holds that nobody has received, then says that it is
+closing and keeps its end until the other side is
+closed, because its offers end with it. That lasts ten seconds at most, and for 32 connections of a
+process at once. An end that this side decides on (`EndedBy::ThisSide`: a broken rule, a lost message, a
+limit) closes the descriptor at once, under `End::lock`, whoever still has files to claim from it. A message that cannot be sent, or whose files
+cannot be claimed, ends the connection, so a receiver can see a stream stop early and
+never one with a gap.
+
+Files wait at the cost of the side that is trusted less. Every decoder has an `AttachmentSource`, which
+here is `WaitingFiles`. The client side of a connection claims through it when it has read the message
+(`takeAhead`), for the whole process at most 256 files and 32 MiB that nobody has received, and goes on if
+there is no room, so that a reply behind them finds some. The side that made the connection (`m_isServer`) claims when a thread receives
+the message, and so does the client then:
+
+- `Connection::mayReceive`, on a thread that waits or belongs to a work queue, sleeps between attempts, for
+  one second, or ten while another thread is not done with a message that has files (`handlingThreads`).
+- The dispatcher does not sleep. Each function of a connection that comes there has a `Turn`: a message, the
+  messages of `SyncMessageState`, or the close. When the first message of a turn finds no room, the turn waits
+  in `m_waitingTurns`, and so do all that come after it (`isTurn`), in their order. `takeNextTurn` comes again
+  after 4 ms, and takes one turn at a time once there is room. What is left of a turn for many messages goes
+  back to the front (`isIncomingMessageWaitingForRoom`, `putBack`). With throttling one turn is for all
+  ordinary messages, so it waits there once.
+- A reply whose handler was given a dispatcher goes there past the message queues. `putOffReply` puts it behind
+  the turns that wait when that dispatcher is the connection's own (`Turn::Reply`, `m_waitingReplies`: a number and the
+  function that delivers it). On any other it is delivered at once: upstream keeps no order between two threads.
+  After a message was lost the handler is told that there is no reply. `invalidate()` posts the functions of those that
+  wait, without their messages (`cancelWaitingReplies`).
+- So for a promise with a dispatcher. `NativePromise` (0007) has a `DeliveryGate`, which `settleWithFunction` takes and
+  which is asked once on the target's queue, unless the promise is disconnected; it may keep the delivery, which looks at
+  `m_disconnected` again when it runs. The connection puts the delivery into a `MessageScope` (`putOffPromisedReply`), so the
+  function that gets the value can refuse it.
+  The gate goes along when a promise is passed on to another of its type. One that is turned into another type names no
+  queue, and is settled on the connection's, where `mayReceive` does not sleep: without room it ends the connection.
+- A message that a thread has waited for by its name, such a reply, and a reply to a handler with a dispatcher go
+  through `handleMessage`, which ends the connection when they are refused or cannot be decoded. `sendSync` does the same
+  for its reply. A stream decodes the reply to its own synchronous message by itself and tells nobody of one that it
+  cannot decode.
+- Every road asks `mayReceive` before it decodes, `sendSync` and both sides of a stream too (`StreamClientConnection::sendSync`,
+  `StreamServerConnection::processOutOfStreamMessage`): a file that is gone is the end of the connection and no invalid
+  message, of which the client would be told.
+- `MessageScope` says for each thread which message `markCurrentlyDispatchedMessageAsInvalid` means, since a handler may
+  run the loop that brings the next one (`m_threadsOfReceivers`).
+
+What is on its way to a queue of its receiver's, or of its reply's handler, stays in the connection (`KeptMessage`,
+`m_messagesForReceivers`), and the function in that queue has only its number. So it goes with `cutOff()`, and with an
+`invalidate()` by this side (`dropMessagesForReceivers`), whatever the queue does, and none is kept that is being read
+at the time. It also goes with that function, for a promise that nobody asks. After a close by the peer the messages for
+receivers stay, count, and are received; if this side then invalidates the connection and drops
+messages, a reply for the same thread goes with them (`m_droppedMessagesOn`).
+
+`dispatchDidCloseAndInvalidate` goes behind every message that is still there, with throttling too.
+`Pause::isShortForTooLong` adds up attempts, each for 32 ms at most, so a busy thread uses up nobody's ten
+seconds. `WaitingFiles` holds the end (`Connection::End`) by reference, and its destructor drops an offer
+that nobody received.
+
+`m_unreceived` counts the bytes that have arrived and not been received, with those of an unfinished
+message, 1 KiB for each message and the room for attachments; the share of a message goes with its decoder.
+`m_unsent` counts what this side was given to send, by pages and with 256 KiB for each file, and `m_unsentInFiles` the
+files' sizes; an encoder's share goes with the encoder (`CountedBytes`, for all of them). At 16 MiB of what came or of what
+waits to be sent the side that made the connection stops reading (`mayRead`), unless a thread of its
+dispatcher waits (`SyncMessageState::isWaiting`) or the peer has closed. At each further MiB of any connection
+`isRoomLeftInAll` takes the sum, without connections that were cut off. Past 256 MiB the connection waits, except for the oldest unfinished message
+while less than 16 MiB of all is complete. `cutOff()` ends one that is still unfinished after ten seconds of reading, or the largest
+if the thread waits, and frees its messages from its own queue, without the dispatcher. What an invalidated connection has still to send
+stays then (`Unsent::Stays`), also when a claim was lost; it goes when the peer sent what was refused, or for the limits that follow (`Unsent::Goes`, `m_dropsUnsent`). What waits to be sent
+has two limits over all (`limitUnsent`, which ends one connection after another until they hold), asked where a connection's own sum passes another 256 KiB (so with every file), and every ten seconds while an output is
+pending (`m_unsentLimitTimer`, which stops with the descriptor: a delayed function would keep the queue's thread). `m_lastTaken` is when the peer
+last took something: a write that succeeded, or the first message after an empty queue, set before its bytes; it means nothing before
+`m_isOtherSideThere`, the first thing that the peer sent, or took out of a full queue. Past 64 MiB, with the files' sizes, of those that have taken nothing for ten seconds the one of
+them ends that holds the most. Past 512 MiB of all, without those sizes, the one ends that has had more than 16 MiB for the longest time (`m_fullSince`), or the
+one that holds the most when none has: a peer that takes a little now and then does not get out of that. One that is not open yet does not count. `maySend` refuses a message of more than 128 MiB or 254 attachments in
+the call that sends it; a reply of that size ends the connection.
+
+In `Connection.cpp` the patch mends five faults of upstream's. An ordinary message with the flag "receive
+while waiting for a reply" made the receiver take a lock that it held; here it also ends the connection, since
+each such message would leave a function behind, and so does one that its receiver refuses,
+on a queue of its own too (upstream only marks the dispatcher's message). In the second case
+nobody receives what comes after it (`endAfterRefusedMessage`, `cutOff`). `flushSentMessages` did not wait for the message that is being
+sent. A connection that a message's
+handler invalidated was used through a null pointer when the reply was there too. Messages that nobody
+would receive any more stayed after an invalidation; the messages before a reply are now found by order, not by
+the last one of them, which may be gone. A connection whose `open()` failed still
+called itself valid. `IPCSemaphoreThylacine.cpp` is a hypha with the smallest queue, a
+signal one byte; the side that made it keeps both ends and signals both ways.
+`SharedMemoryUnix.cpp` makes a read-only handle by taking the write right off, which
+upstream's Unix ports leave open (their bug 131542).
+
 ## Data structures
 
 None of its own.
@@ -571,6 +696,12 @@ gain needs a longer benchmark.
   that publishes BBQ or OMG code or retargets a call to it reaches the space
   sync after the write and before the publishing store; no tier drops a null
   check on a fault; a refused stub reaches a `CompileError` on every route.
+- The message layer (patches 0007 and 0008) has its own row. The other side may be
+  hostile: every field of a header can hold any value, and a claim names exact rights and
+  kinds. Prosecute also what a peer can make this process hold, how a closing connection ends, that a
+  monitor is stopped before its descriptor closes, that no wake is lost between the
+  loop's lock and `poll`, and that a claimed end is made not to wait by the side that
+  claimed it.
 - Writer-address residue beyond the scrubbed struct and array (compiler
   temporaries, the kernel's out-struct copy) and a `CAP_JIT` that is never
   dropped are recorded (Fable r1 F4); the answer is a kernel-emitted thunk
@@ -600,6 +731,13 @@ check with no fault handler and the exit stubs that crashed on a full pool
 - `tools/forage.sh webkit` widens an existing checkout's sparse cone with
   `sparse-checkout add`, never `set`, so a directory added by hand survives
   a re-forage.
+- The patches carry numbers of the kernel's: call numbers, rights, and limits that they stay below. WebKit cannot
+  include the kernel's headers, so `tools/check-webkit-numbers.py` compares them in every build. It was written when
+  a program's 1024 handles had become 4096 and the patches still said 1024.
+- Patch 0008 has never been compiled for the device as part of WebKit. Its evidence is
+  WebKit's own tests and ours on Linux over a stand-in for the calls (`tools/webkit-ipc.py`); `docs/BROWSER-IPC-DESIGN.md`
+  section 12 lists what waits for B-5. What it has inside `ENABLE(IPC_TESTING_API)` was compiled by nothing: no
+  build here turns that flag on.
 - A long BBQ or OMG loop polls no trap, upstream too (the signal path of
   `VMTraps` handles JS only), so once they run the only way to stop one is to
   kill the process.
