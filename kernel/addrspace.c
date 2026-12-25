@@ -15,7 +15,7 @@
 #include <thylacine/burrow.h>    // L-4b: burrow_clone_cow + the type dispatch
 #include <thylacine/extinction.h>
 #include <thylacine/page.h>
-#include <thylacine/proc.h>      // PROC_VMA_MAX / PROC_SHARED_MAP_MAX_PAGES
+#include <thylacine/proc.h>      // PROC_VMA_MAX
 #include <thylacine/spinlock.h>
 #include <thylacine/types.h>
 #include <thylacine/vdso.h>        // the one shared page nobody pays for
@@ -752,20 +752,12 @@ bool addrspace_charge_shared_map(struct AddrSpace *as, u32 npages, bool exempt) 
     u32 cur = __atomic_load_n(&as->shared_map_pages, __ATOMIC_RELAXED);
     for (;;) {
         if (npages > 0xFFFFFFFFu - cur) return false; // counter overflow (refuse)
-        if (!exempt && cur + npages > PROC_SHARED_MAP_MAX_PAGES)
-            return false;                             // over cap -> the share fails clean
+        if (!exempt && cur + npages > __atomic_load_n(&as->page_budget, __ATOMIC_ACQUIRE))
+            return false;                             // over budget -> the share fails clean
         if (__atomic_compare_exchange_n(&as->shared_map_pages, &cur, cur + npages,
                                         true, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
             return true;
     }
-}
-
-bool addrspace_charge_waterhole_map(struct AddrSpace *as, u32 npages, bool exempt) {
-    if (!as) return false;
-    u32 budget = __atomic_load_n(&as->page_budget, __ATOMIC_ACQUIRE);
-    u32 cur    = __atomic_load_n(&as->shared_map_pages, __ATOMIC_RELAXED);
-    if (!exempt && (npages > budget || cur > budget - npages)) return false;
-    return addrspace_charge_shared_map(as, npages, exempt);
 }
 
 void addrspace_uncharge_shared_map(struct AddrSpace *as, u32 npages) {

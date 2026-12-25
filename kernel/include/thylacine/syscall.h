@@ -2552,7 +2552,7 @@ enum {
     //   (-EACCES); X is refused (-EACCES), as is a range past the waterhole's last
     //   page, one that has no size yet, W without R, and BURROW_MAP_FIXED or an addr
     //   (-EINVAL). The page tables are built and the whole object is counted against
-    //   the 128 MiB of shared memory one address space may map, for each mapping
+    //   the shared memory one address space may map, its page budget, for each mapping
     //   (-ENOMEM, nothing mapped), so no touch of it can fail. The mapping stays as
     //   made: SYS_BURROW_PROTECT refuses it and SYS_BURROW_DETACH takes it whole. It
     //   outlives the handle. A fork is refused while one is mapped.

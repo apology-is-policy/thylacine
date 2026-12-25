@@ -644,9 +644,9 @@ void test_weft_unshare_disarm(void) {
     drop_proc(b);
 }
 
-// The R2-F3 budget cap: a non-exempt client at the shared-in cap cannot take
-// another share (fails clean: -1, no VMA, no ref, no charge); the SYSTEM TCB
-// is exempt. Fails on pre-fix code (no budget existed: the share succeeded).
+// The R2-F3 budget: a non-exempt client whose shared-in pages fill its space's page budget
+// cannot take another share (fails clean: -1, no VMA, no ref, no charge), and one with more than
+// the 128 MiB that used to be everybody's bound can. The SYSTEM TCB is exempt.
 void test_weft_shared_map_budget_cap(void) {
     struct Proc *client = make_proc();     // principal 0 -> NON-exempt
     TEST_ASSERT(client != NULL, "proc_alloc failed");
@@ -656,17 +656,25 @@ void test_weft_shared_map_budget_cap(void) {
     TEST_ASSERT(v != NULL, "burrow_create_anon");
     int m0 = burrow_mapping_count(v);
 
-    // Pre-load the counter to the cap: the next share must fail CLEAN.
+    // Pre-load the counter to the budget: the next share must fail CLEAN.
     u32 sm0 = client->as->shared_map_pages;
-    client->as->shared_map_pages = PROC_SHARED_MAP_MAX_PAGES;
+    const u32 full = client->as->page_budget, once = 128u * 256u;
+    TEST_ASSERT(full > once, "(premise) a budget past the old bound");
+    client->as->shared_map_pages = full;
     spin_lock(&client->as->lock);
     TEST_EXPECT_EQ(burrow_share_into(client, v, WEFT_TEST_VA, VMA_PROT_RW), -1,
         "an over-budget share is refused");
     spin_unlock(&client->as->lock);
     TEST_EXPECT_EQ(burrow_mapping_count(v), m0, "no mapping ref taken");
     TEST_ASSERT(vma_lookup(client, WEFT_TEST_VA) == NULL, "no VMA installed");
-    TEST_EXPECT_EQ(client->as->shared_map_pages, PROC_SHARED_MAP_MAX_PAGES,
-        "the refused share charged nothing");
+    TEST_EXPECT_EQ(client->as->shared_map_pages, full, "the refused share charged nothing");
+    client->as->shared_map_pages = once;
+    spin_lock(&client->as->lock);
+    TEST_EXPECT_EQ(burrow_share_into(client, v, WEFT_TEST_VA, VMA_PROT_RW), 0,
+        "past 128 MiB there is room while the budget has it");
+    spin_unlock(&client->as->lock);
+    vma_drain(client);
+    TEST_EXPECT_EQ(client->as->shared_map_pages, once, "and it comes back");
 
     // Back under the cap: the share succeeds + charges; the drain uncharges.
     client->as->shared_map_pages = sm0;
@@ -1438,7 +1446,7 @@ static const char *map_retention(const struct share_pay *f, struct dev9p_priv *p
         id = (u64)again;
     }
     u32 count = c->as->shared_map_pages;
-    c->as->shared_map_pages = PROC_SHARED_MAP_MAX_PAGES;
+    c->as->shared_map_pages = c->as->page_budget;
     s64 no = weft_map_claimed(c, priv, id, 0, 0);
     c->as->shared_map_pages = count;
     MR(no == -1 && !priv->weft && kept(f->maker) == 0u && kept(f->taker) == 0u,
@@ -1553,7 +1561,7 @@ static const char *retention_ends_last(const struct share_pay *f, struct dev9p_p
             ok = weft_map_claimed(c, priv, id, 0, 0) == -T_E_NOMEM && kmem_cache_test_refused();
             break;
         case LAST_LIMIT:
-            c->as->shared_map_pages = PROC_SHARED_MAP_MAX_PAGES;
+            c->as->shared_map_pages = c->as->page_budget;
             ok = weft_map_claimed(c, priv, id, 0, 0) == -1;
             c->as->shared_map_pages = count;
             break;

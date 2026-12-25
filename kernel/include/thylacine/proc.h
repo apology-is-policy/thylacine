@@ -199,20 +199,11 @@ u32 proc_thread_budget_hard_max(void); // = capacity_pool_pages() / THREAD_POOL_
 // Vma slab is the per-Proc ceiling (5.6 MiB if every one is a struct KeyedVma, 88 B; 6.1 if
 // a struct BlockVma, 96 B).
 #define PROC_VMA_MAX    65536u
-// PROC_SHARED_MAP_MAX_PAGES -- cross-Proc shared-in mappings (G-2; the I-32
-// FIFTH axis; TAPESTRY.md §18.12 R2-F3). burrow_share_into maps ANOTHER Proc's
-// memory (a netd flow ring, a tapestryd weave) into this one: those pages are
-// charged to the SHARER's own budget (netd's SYS_BURROW_ATTACH page_count /
-// tapestryd's DMA pool), NOT the client's page_count -- so without this axis a
-// client's shared-in footprint is unbounded AND (the R2-F3 crash leg) a client
-// mapping pins a crashed compositor's DMA pages charged to nothing live. 128 MiB
-// = room for two live weave generations of a large surface (≤ 2 x 64 MiB across
-// a reweave) + a full complement of flow rings; a DoS floor, not an accountant.
-// Charged in burrow_share_into / uncharged at the SHARED_IN-flagged VMA's
-// teardown (burrow_unmap / vma_drain), all under p->as->lock; TCB-exempt. A waterhole's
-// mapping is on this axis too, and only while the total also fits the page_budget
-// (addrspace_charge_waterhole_map).
-#define PROC_SHARED_MAP_MAX_PAGES  32768u   // 128 MiB at 4-KiB pages
+// The pages of other Procs' memory that one address space maps (AddrSpace.shared_map_pages; the
+// I-32 FIFTH axis; TAPESTRY.md 18.12 R2-F3) have no constant of their own: they fit a second
+// page_budget beside the space's own pages, each mapping counted whole. What the memory costs is
+// on the accounts of who made it and who holds it (docs/SHARED-MEMORY-ACCOUNTING.md); this bounds
+// what one space maps for a program whose budget somebody narrowed. TCB-exempt.
 // PROC_HELD_MAX_PAGES -- the memory of the files a Proc's handle table names
 // (Dev.held: the ends of hyphae), or its page_budget if that is smaller
 // (proc_held_limit; BROWSER-IPC-DESIGN section 9). Apart from the axis above, so
@@ -1858,7 +1849,7 @@ void proc_vma_uncharge(struct Proc *p);
 //   (burrow_share_into's precondition -- the same domain as the flagged-VMA
 //   teardown sites), so the check + charge is atomic against sibling shares and
 //   the cap is EXACT. charge returns true (and adds npages) if the Proc is
-//   exempt OR the new total fits PROC_SHARED_MAP_MAX_PAGES; false (charging
+//   exempt OR the new total fits the space's page_budget; false (charging
 //   nothing) on exceed/overflow (the share fails clean, -1 -- the flow stays
 //   byte-copy / the surface map fails, never a box event). uncharge
 //   clamp-subtracts (never underflows past 0).

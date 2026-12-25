@@ -3,7 +3,7 @@
 // A limit that somebody set refuses what would go past it: a program's own allocation
 // (account_admit), what is set aside for a voucher (account_reserve) and a claim on memory
 // that others allocated (retain.h). A chain on which nobody set one is charged by atomics
-// and with no lock. PROC_SHARED_MAP_MAX_PAGES and the capacity pool decide beside it.
+// and with no lock. An address space's page budget and the capacity pool decide beside it.
 #ifndef THYLACINE_MEMACCOUNT_H
 #define THYLACINE_MEMACCOUNT_H
 
