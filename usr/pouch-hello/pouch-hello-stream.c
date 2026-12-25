@@ -15,6 +15,7 @@
 
 #define LONG  (1 << 20)
 #define MANY  60           /* connections at once; poll takes 64 descriptors */
+#define MOST  32768        /* more than a process may have, a system service too */
 
 static unsigned char pattern(size_t i) { return (unsigned char)(i * 7 + i / 251); }
 
@@ -426,12 +427,12 @@ static void test_many(void)
 /* With no number to spare a call stays where it is. */
 static void test_full(void)
 {
-	static int kept[8192];
+	static int kept[MOST];
 	struct sockaddr_in s;
 	int n = 0, l = listener(0, &s), d = dial(&s);
 	OK(send(d, "here", 4, 0) == 4, "send before it is accepted");
-	while (n < 8192 && (kept[n] = fcntl(l, F_DUPFD_CLOEXEC, 0)) >= 0) n++;
-	if (OK(n > 1 && n < 8192 && errno == EMFILE, "as many descriptors as there may be")) {
+	while (n < MOST && (kept[n] = fcntl(l, F_DUPFD_CLOEXEC, 0)) >= 0) n++;
+	if (OK(n > 1 && n < MOST && errno == EMFILE, "as many descriptors as there may be")) {
 		REFUSED(accept(l, 0, 0), EMFILE, "accept with no number left");
 		REFUSED(socket(AF_INET, SOCK_STREAM, 0), EMFILE, "socket with no number left");
 		OK(close(kept[--n]) == 0, "close");
