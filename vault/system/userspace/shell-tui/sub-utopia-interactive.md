@@ -405,9 +405,10 @@ parent's next command a cooked terminal. It also seats the group it found in fro
 (`JobControlState.found_pgid`), when it had made a group of its own: that one is empty
 once the shell has gone, and every later reader would be in the background. It does both only while its own group has
 the terminal: an outer shell takes it back when the program between the two stops, and must not lose it to that program.
-The terminal is taken as the last step of `init_pts_session`, and a nested shell asks again right before whether its
-starter's group still has it: a `^Z` can have stopped the starter while the ctl was opened. One that cannot take it goes
-back into the group it came from. Between the question and the step a few instructions stay, which only a hand-over that
+The terminal is taken as the last step of `init_pts_session`, and every shell asks again right before whether the group it
+was started in still has it, or its own where it leads that one (a job's first program, as in `ut | tee log`): a `^Z` can
+have stopped the job while the ctl was opened. One that cannot take it goes back into the group it came from. No test
+reaches that question, whose moment is the open of the ctl. Between the question and the step a few instructions stay, which only a hand-over that
 names the group it expects could close (OPEN-BUGS S29-502). On the device: `jc-probe`'s leg nested, a shell in a script that leaves once in front and once
 with the outer shell in front. A pts read that ends on a line limit is a
 known gap: a canonical read is not yet bounded to one line, and the line limit is 256

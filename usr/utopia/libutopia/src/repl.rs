@@ -473,16 +473,13 @@ impl Repl {
         }
         // Opening the ctl went to a server, and in that time a `^Z` can have stopped the program
         // this shell was started by. Its parent has the terminal then, and must not lose it to a
-        // shell that nobody waits for.
-        let still = match found_pgid {
-            Some(group) => {
-                // SAFETY: the SYS_TTY_GET_FG wrapper on fd 0, the shell's terminal.
-                let front = unsafe { libthyla_rs::t_tty_get_fg(0) };
-                front == group as i64
-            }
-            None => true,
-        };
-        if !still || unsafe { libthyla_rs::t_tty_set_fg(0, own_pgid) } < 0 {
+        // shell that nobody waits for. The group in front is the one this shell was started in, or
+        // its own where it leads that one: a job's first program, and the terminal's first shell.
+        // SAFETY: the SYS_TTY_GET_FG wrapper on fd 0, the shell's terminal.
+        let front = unsafe { libthyla_rs::t_tty_get_fg(0) };
+        if front != found_pgid.unwrap_or(own_pgid) as i64
+            || unsafe { libthyla_rs::t_tty_set_fg(0, own_pgid) } < 0
+        {
             t_putstr("ut: pts session: tty_set_fg failed\n");
             // SAFETY: closes the fd opened above, which nobody else has.
             let _ = unsafe { libthyla_rs::t_close(ctl) };

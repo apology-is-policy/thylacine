@@ -130,6 +130,8 @@ const TICK: &[u8] = b"TICK";
 /// count of polls, so a slow guest cannot stretch it past the watchdog.
 const HANDOFF_POLL: Duration = Duration::from_millis(5);
 const HANDOFF_LIMIT: Duration = Duration::from_secs(8);
+/// Sixteen in that limit, which the redraws of a line leave room for in the terminal's 4 KiB.
+const KEY_EVERY: Duration = Duration::from_millis(500);
 
 /// A pause AFTER a job is known to hold the terminal, for the spin legs' own
 /// reason (a spinner past its write's return tail). Nothing fails if it is too
@@ -239,15 +241,24 @@ fn await_group(mfd: i64, group: i64, leg: &str) -> bool {
     false
 }
 
-/// Wait until `pid` has ended: a zombie, or reaped.
-fn await_end(pid: i64, leg: &str) -> bool {
+/// Wait until `pid`, a shell that is behind, has ended: a zombie, or reaped. It ends at a read,
+/// which it makes when it sees that there is something to read. The shell in front can have taken
+/// all of that before it looks, so a space is typed now and then.
+fn await_end(d: &Driver, pid: i64, leg: &str) -> bool {
     let start = Instant::now();
+    let mut keys = 0;
     while start.elapsed() < HANDOFF_LIMIT {
         let mut status = String::new();
         let read = File::open(&format!("/proc/{}/status", pid))
             .and_then(|mut f| f.read_to_string(&mut status));
         if read.is_err() || status.contains("ZOMBIE") {
             return true;
+        }
+        if start.elapsed() >= KEY_EVERY * (keys + 1) {
+            keys += 1;
+            if !d.send(b" ", leg) {
+                return false;
+            }
         }
         let _ = libthyla_rs::time::sleep(HANDOFF_POLL);
     }
@@ -665,7 +676,7 @@ fn nested_leaves_alone(d: &mut Driver, shell_fg: i64) -> bool {
         || !await_terminal(d.mfd, shell_fg, false, "nested-stop")
         || !d.send(b"echo outer | tr a-z A-Z", "nested-outer")
         || !d.read_until(m, b"outer", 1, "nested-outer")
-        || !await_end(inner, "nested-inner-end")
+        || !await_end(d, inner, "nested-inner-end")
     {
         return false;
     }
