@@ -22,6 +22,29 @@ needed the operator.
 
 
 ---
+## 2026-12-25, from 16:43Z (leda): a red boot, and a number that nothing has to walk for
+
+Twenty-first run, on Opus 5.6. The code is on `long-loops` and, for one cure, on `leda-next`; this branch carries the journal alone.
+
+**e037c42aa booted red**, 3061 of 3067, and both causes were mine. The end of an address space gave the CPU away once after its last piece of records, so five controls ("a small one goes in one go") failed. And one test's own sum forgot the pages that index the memory. bb556a1ca cures both and is green on the Pi (16:53:37Z, 3067 of 3067, kernel 079f92fb). Sixteen planted faults ran, sixteen are red, from seventeen different kernels with the control's; among them `p_fork_tables_go`, which had booted green the time before.
+
+**main's b3l is in the follow-ups** (cdbd48a9b, dbbcfb982). They need a bake again.
+
+**The P1 of round 29 does not wait for the vote.** It is on `main`, and `long-loops` cannot land before the operator has read ARCH 25.4. So `leda-next` has the smallest cure that keeps what ARCH says (f1aecb991): the leaves still go, in one walk of the list. The reviewer judged it: nothing but one sentence, which told a host program's time as something a machine had done.
+
+**Audit round 30** (Opus 5.6, same family; 0 P0, 0 P1, 1 P2, 3 P3), cured in 1e71c1db8, not booted yet.
+
+- *F1, the P2, says that my cure of the P1 was half of one.* I had made the hand-over count the leaves instead of taking them out. The count still walked the page tables, with interrupts masked: 512 steps for a page in each GiB, 100 ms for a program that touches 64 TiB that thinly. The reviewer offered a better walk as the small step. I looked for the case it would not cover and found one at once, leaf tables that two mappings share. A walk in that place can always be made long, so there is none now. What a space has in one Burrow is one small record for all pieces of its mapping, and the hand-over reads a number from it.
+- *It took more out than it put in.* The record answers what the ring of a block's pieces answered (a day old, and on `main`), what a flag on each mapping said, and what the counting walk found. All three are gone.
+- *F2:* a long unmap sent its leaves ahead and then waited for others, and what a sibling touched during that wait was left for the one hold. The wait comes first now.
+- *F3:* four arms had no test that could fail. They have one each.
+
+**What the shadow test could not build.** With the record in, a planted fault that had always been found survived six seeds: the second long unmap that does not wait for the first. I counted: 1 seed of 40 found it, and none found an unmap that waits only once. A call that runs to its end inside another's pause can never be asleep between its hold and its end, which is the whole point of the rule. There is a sleeper now, and each of the 27 planted faults is stopped.
+
+**A placeholder and a date.** Two notes said that TLC had run on models it has not run on, one by an old date and one by a mark I meant to fill in. They say now what is true: the counts are my Python's.
+
+**Round 31** runs on 1e71c1db8.
+
 ## 2026-12-25, from 16:22Z (leda): what leaves must be counted by somebody, and a fault that booted green
 
 Twentieth run, on Opus 5.6. The code is on `long-loops`, this branch carries the journal alone.
