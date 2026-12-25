@@ -466,8 +466,8 @@ survivor by the private images and shared anonymous Burrows it maps.
 
 `BURROW_TYPE_WATERHOLE` is the memory behind an open file ([[sub-kernel-waterhole]]): the
 sparse pagemap with every page installed at creation, nodes charged to the pool alone, no
-payer. `burrow_create_waterhole` yields every 256 pages, so its caller holds no lock, and
-answers NULL to a thread that is to die. `burrow_map_waterhole` is its only way into a space. It installs every leaf in the
+payer. `burrow_create_waterhole` asks `sched_loop_pause` after each page ([[sub-kernel-sched]]),
+so its caller holds no lock, and answers NULL to a thread that is to die. `burrow_map_waterhole` is its only way into a space. It installs every leaf in the
 hold that inserts the VMA, 128 at a time (`mmu_install_user_run`, [[sub-kernel-mmu]]), marks it
 `VMA_FLAG_SHARED_IN` and charges the whole object (`addrspace_charge_waterhole_map`), so
 nothing is charged or allocated at a touch. `futex_id` names it and an ANON_SHARED Burrow to a
@@ -793,6 +793,18 @@ Refcount operations are a spinlock acquire around a few integer operations. The
 free path is the expensive one and it is off the lock. The eager constructors
 zero their whole chunk at create; the sparse types zero one page per fault,
 which is the point.
+
+A chunk can be 256 MiB (`SYS_BURROW_ATTACH`), and a populate the whole budget.
+`burrow_create_anon` takes its block unzeroed and zeroes it 256 pages at a time
+(`pages_zero`), and `burrow_lazy_populate` fills page by page; both ask
+`sched_loop_pause` in between and answer a dying thread as they answer a full pool,
+with everything given back. So neither may be called under a spin lock.
+`SYS_BURROW_ATTACH` zeroed under `as->lock` until 2026-12-25, and every page fault
+of the process waited for it. It charges under the lock, makes the block without it,
+and takes it again to find a place and map. With no place left the block and the
+charge go back (`long_loops.attach_with_no_room`). The creator's handle is dropped
+in that second hold: after it, a sibling's detach could drop the mapping first, and
+the handle's drop, which settles no charge, would be the last.
 
 ## Prosecution
 

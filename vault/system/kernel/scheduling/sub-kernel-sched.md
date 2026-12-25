@@ -46,6 +46,15 @@ machinery around it.
   which `preempt_check_irq` leaves to the EL0 return (ARCH 8.12). The loop
   over a transfer's steps calls it, since one call moves up to 2 GiB
   ([[sub-kernel-syscall-dispatch]]). Test: `sys_prw.a_long_call_gives_way`.
+- `sched_loop_pause(i)` — the same for a loop whose length the caller's program
+  chose, asked after step `i`: every `SCHED_LOOP_STRIDE` (256) steps it takes the
+  switch that was asked for, then looks for a death. True means the thread is to
+  die, so the loop stops and undoes what it did. It extincts under a counted spin
+  lock whether or not a switch is due, so a caller that holds one is found by its
+  first long call. Callers: the eager attach, the populate, the waterhole
+  ([[sub-kernel-burrow]]), the two copies out of a file that may be cached
+  (`mmap_eager_copy`, exec's writable segments) and `SYS_ICACHE_SYNC`. Tests:
+  `long_loops.*`, `waterhole.making_one_gives_way`.
 - `sched_tick()` — called from every timer IRQ. Ages the slice and, at
   expiry, requests preemption.
 - `preempt_check_irq()` — called from the IRQ-return and syscall-return

@@ -43,7 +43,7 @@ its page tables are [[sub-kernel-burrow]]'s (`BURROW_TYPE_WATERHOLE`); this is t
 first (`handle_held_reserve`, [[sub-kernel-handle]]). Otherwise many threads could each
 allocate the limit and only then be refused. The later size takes the same road and ends in
 `handle_held_give`, which publishes it under the table lock. The allocation itself holds no lock:
-every 256 pages it gives its CPU away, and stops with nothing left when its thread is to die
+every 256 pages it gives its CPU away if it was asked to, and stops with nothing left when its thread is to die
 (`waterhole.making_one_gives_way`).
 
 **The memory goes with the last descriptor** (`fd_close`), as a hypha's queue does: any
