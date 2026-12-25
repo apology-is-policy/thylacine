@@ -895,17 +895,30 @@ fn a_full_card_is_looked_at_again_soon() {
     assert_eq!(m.net.data_put(n, b"x"), Ok(1));
     let mut card = Fickle {
         nic: m.nic,
+        takes: 0,
         refuses: 1,
     };
     m.net.poll(&mut card);
     assert_eq!((far.lose(), m.net.hurry_ms()), (0, Some(CARD_FULL_MS)));
     m.net.poll(&mut card);
     assert_eq!((far.lose(), m.net.hurry_ms()), (1, None));
+    // Nor is one made good in the same pass a reason to look again.
+    let other = m.net.udp_clone().unwrap();
+    m.net.slot_ref(other);
+    m.net.udp_connect(other, [10, 0, 0, 2], 9).unwrap();
+    for n in [n, other] {
+        assert_eq!(m.net.data_put(n, b"x"), Ok(1));
+    }
+    card.nic.room = usize::MAX;
+    (card.takes, card.refuses) = (1, 1);
+    m.net.poll(&mut card);
+    assert_eq!((card.refuses, far.lose(), m.net.hurry_ms()), (0, 2, None));
 }
 
-/// A card that refuses so many packets and then has room.
+/// A card that takes so many packets, refuses so many and then has room.
 struct Fickle {
     nic: NicDevice,
+    takes: usize,
     refuses: usize,
 }
 
@@ -918,7 +931,9 @@ impl Device for Fickle {
     }
 
     fn transmit(&mut self, now: SmolInstant) -> Option<crate::Tx> {
-        if self.refuses > 0 {
+        if self.takes > 0 {
+            self.takes -= 1;
+        } else if self.refuses > 0 {
             self.refuses -= 1;
             return None;
         }
@@ -1296,6 +1311,21 @@ fn no_answer_makes_the_client_ask_faster() {
         s.go(11, honest);
         assert_eq!(s.leased(), Some((MINE, Some(SERVER))));
     }
+}
+
+/// Nor does one that gives a lease and takes it back when it is to be renewed, a second later.
+#[test]
+fn a_lease_that_is_taken_back_is_not_asked_for_at_once() {
+    let mut s = Served::new();
+    s.step = 1;
+    s.go(100, |f| {
+        let a = dhcp_answer(f, SERVER, [MINE, SERVER], [Some(1), Some(2)]);
+        // A renewal says which address it is from.
+        let renews = f[42 + 12..42 + 16] != [0; 4];
+        Some(if renews { altered(a, 6, 600) } else { a })
+    });
+    assert!((9..=11).contains(&s.offers), "{}", s.offers);
+    assert!(s.told[0].abs_diff(s.offers) <= 1 && s.told[0].abs_diff(s.told[2]) <= 1);
 }
 
 /// An address set by hand is no lease: it does not end with one, and none takes its place. One
