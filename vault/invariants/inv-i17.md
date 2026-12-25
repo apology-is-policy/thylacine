@@ -7,7 +7,7 @@ guards: [sub-kernel-sched, sub-kernel-timer]
 validated-by: [spec-scheduler, gate-smp]
 strength: prose
 created: 2026-08-01
-updated: 2026-08-02
+updated: 2026-12-25
 ---
 ## Statement
 
@@ -23,8 +23,9 @@ rather than measured.
 **It is not enforced.** This entry exists to record that honestly, because
 the surrounding vocabulary (bands, `vd_t`, "EEVDF") implies otherwise.
 
-What is built is a monotonic yield counter: on yield, `vd_t` is stamped
-past every currently-queued thread, so a band rotates FIFO. There is no
+What is built is a rotation by grant: `vd_t` is the time the thread's slice
+was granted, the oldest grant runs first, and a slice is charged for all its
+thread runs, across sleeps. There is no
 weight in the calculation — `Thread.weight` exists, defaults to 1, and is
 read by nothing. The as-built guarantee is therefore [[inv-i8]]'s
 qualitative one plus a 6 ms slice; the *bound* is a target.
@@ -38,10 +39,10 @@ with it:
   cross-CPU branch requested a reschedule. Now a same-CPU wake that
   outranks the running thread sets `need_resched`, and the
   syscall-return preempt point consumes it as the waker returns to EL0.
-- **The `vd_t` clamp on cross-CPU wake** (RW-2 2A-F1) stops a stale key
-  minted by a foreign CPU's clock from tailing a thread behind every
-  fresh yielder — a starvation bounded only by the inter-CPU counter
-  gap, which is an I-17 violation in the strict sense.
+- **One clock for every key** (S29-482). A key is a time read off the counter
+  all CPUs share, so a thread that moves keeps its place. Each CPU had its own
+  count until 2026-12-25, and a clamp at the wake (RW-2 2A-F1) kept a key from
+  a faster CPU from tailing its thread behind every fresh yielder.
 - **The cross-CPU `need_resched`** ([[fnd-866-r1-f1]]) closes the same
   leak on the placement path.
 

@@ -1316,8 +1316,8 @@ impl Net {
     }
 
     /// How soon the card needs a pass: at once if the last one left frames behind, soon if the
-    /// card refused some. What it refused is no timer of the stack's: it counts as sent for this
-    /// pass.
+    /// card refused some. The stack has no answer to that: what the card refused stays due, so
+    /// for as long as it refuses the stack says "now".
     fn hurry_ms(&self) -> Option<u64> {
         if self.behind {
             return Some(0);
@@ -2260,6 +2260,10 @@ impl Net {
         if !self.routes(to.ip) {
             return Put::Fail(p9::E_NETUNREACH);
         }
+        // Lost while the write waited: another machine may have it by now.
+        if self.here().nic != Some(from.ip) {
+            return Put::Fail(p9::E_ADDRNOTAVAIL);
+        }
         let Some(h) = self.slot_socket(n) else {
             return Put::Fail(p9::E_PIPE); // hung up while the write waited
         };
@@ -2462,6 +2466,10 @@ impl Net {
             Some(r) => r,
             None => return Put::Taken(0), // no target: `connect` first
         };
+        // smoltcp drops what has no way, or keeps it for ever, and says that it went.
+        if ip[0] != 127 && !self.slot_on_lo(n) && !self.routes(ip) {
+            return Put::Fail(p9::E_NETUNREACH);
+        }
         // Before anything is made of it: the ring of a mapped conversation holds more than
         // a checksum can add up.
         let link = match self.ifc.mtu as usize {

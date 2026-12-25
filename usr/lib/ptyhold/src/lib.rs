@@ -101,15 +101,18 @@ fn open_rdwr(path: &str) -> i64 {
 /// party that holds only the pts index -- the kaua-term's input thread reacting
 /// to a Resize record, not the Master owner -- can set it without a Master.
 /// A winsize change raises the kernel's TTY_SIG_WINCH -> SIGWINCH to the fg pgrp.
-pub fn set_winsize(n: u64, cols: u16, rows: u16) {
+/// False when it was not set: the programs on the pts then keep the size they had.
+pub fn set_winsize(n: u64, cols: u16, rows: u16) -> bool {
     let ctl_path = format!("/dev/pts/{}ctl", n);
     let ctl = open_rdwr(&ctl_path);
-    if ctl >= 0 {
-        let ws = format!("winsize {} {}", cols, rows);
-        // SAFETY: SVC wrapper; ws is a valid byte buffer for its len.
-        let _ = unsafe { t_write(ctl, ws.as_ptr(), ws.len()) };
-        let _ = unsafe { t_close(ctl) };
+    if ctl < 0 {
+        return false;
     }
+    let ws = format!("winsize {} {}", cols, rows);
+    // SAFETY: SVC wrapper; ws is a valid byte buffer for its len.
+    let wrote = unsafe { t_write(ctl, ws.as_ptr(), ws.len()) };
+    let _ = unsafe { t_close(ctl) };
+    wrote == ws.len() as i64
 }
 
 impl Master {
@@ -142,7 +145,7 @@ impl Master {
     /// Seed the slave winsize via /dev/pts/<n>ctl. Best-effort: a ctl-open or
     /// write failure is swallowed (the ptyfs default size is the fallback).
     pub fn seed_winsize(&self, cols: u16, rows: u16) {
-        set_winsize(self.n, cols, rows);
+        let _ = set_winsize(self.n, cols, rows);
     }
 
     /// Open the slave three times over (one File per stdio slot) and spawn

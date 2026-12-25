@@ -84,7 +84,7 @@ changed on main? — is the next increment, tracked as task #169.
 | **HI-1 HIN1 bodies, framing and clipboard text validation** | soft-owned | owned by [[sub-libhalcyon]], none `audit: hard` |
 | HI-1 native readiness worker | soft-owned | owned by [[sub-libthyla-rs]], none `audit: hard` |
 | Host-side pool populate via existing `stratumd + stratum-fs` (host build infra) | soft-owned | owned by [[sub-substrate-build]], none `audit: hard` |
-| Kaua console-TUI substrate: the cons/consctl backend + the ut raw-mode dance (LS-7) | soft-owned | owned by [[sub-kaua]], [[sub-nora-engine]], [[sub-nora-host]], [[sub-nora-view]] (+2 more), none `audit: hard` |
+| Kaua console-TUI substrate: the cons/consctl backend + the ut raw-mode dance (LS-7) | soft-owned | owned by [[sub-kaua]], [[sub-lib-vt]], [[sub-nora-engine]], [[sub-nora-host]] (+3 more), none `audit: hard` |
 | OpenGL for the Mac app's guest: virglrenderer, ANGLE and epoxy in the helper, and a frame'… | **unparsed** | no path token extracted — the ledger cannot judge this row |
 | Rust registered payload ownership | soft-owned | owned by [[sub-libthyla-rs]], none `audit: hard` |
 | The Mac app's boundary with QEMU: the display listener, the upload, the keys (the Mac runn… | soft-owned | owned by [[sub-libhalcyon]], none `audit: hard` |

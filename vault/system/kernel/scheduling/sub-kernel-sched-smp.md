@@ -9,7 +9,7 @@ guarded-by: [inv-i21, inv-i18, inv-i8, inv-i9, inv-i48]
 validated-by: [spec-sched-alpha, spec-sched-oncpu, spec-sched-tickless, spec-sched-rebalance, spec-sched-ctxsw, spec-thread-reap, gate-smp]
 locks: [lock-runq]
 created: 2026-08-01
-updated: 2026-12-14
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -110,8 +110,8 @@ mid-steal. With it, a racing `thread_free` either unlinked the thread
 first (so the steal does not find it) or observes the claim after its own
 walk and waits the steal out on its `on_cpu` spin.
 
-The stolen thread is then rebased into the stealer's clock
-(`vd_t = cs->vd_counter++`).
+The stolen thread keeps its key and what is left of its slice: a key is a
+time, the same on every CPU ([[sub-kernel-sched]]).
 
 `try_steal` distinguishes "all peers empty" from "some peer's lock was
 held" via `contended_out`, because on the blocking path the two mean

@@ -28,11 +28,13 @@ pub struct Box9 {
 
 pub fn machine(ip: [u8; 4], nic: NicDevice, base: Instant) -> Box9 {
     let mut m = begun(ip[3], nic, base, false);
+    m.net.enable_loopback();
     m.net.ifc_set_static(ip, 24, None);
     m
 }
 
-/// As main.rs begins: without an address, with a DHCP client or with none.
+/// As main.rs begins: without an address, with a DHCP client or with none. main.rs asks for
+/// its first lease then, and makes the loopback after it.
 pub fn begun(k: u8, mut nic: NicDevice, base: Instant, leases: bool) -> Box9 {
     let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress([
         0x02, 0, 0, 0, 0, k,
@@ -47,7 +49,6 @@ pub fn begun(k: u8, mut nic: NicDevice, base: Instant, leases: bool) -> Box9 {
     let mut sockets = SocketSet::new(Vec::new());
     let client = leases.then(|| sockets.add(dhcpv4::Socket::new()));
     let mut net = Net::new(iface, sockets, base, ifc, client);
-    net.enable_loopback();
     let mut clients = Clients::new(-1);
     let (own, end) = connect(&mut clients);
     let mut m = Box9 {

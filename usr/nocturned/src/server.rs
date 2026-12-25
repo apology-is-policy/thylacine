@@ -336,7 +336,7 @@ pub struct Graph {
 
 /// The daemon's cross-thread state (N-2c). The graph lives behind a try-lockable
 /// mutex the CYCLE thread takes non-blockingly (a miss = "graph edit in
-/// progress, replay last period") and the CONTROL thread takes blockingly for
+/// progress, look again soon") and the CONTROL thread takes blockingly for
 /// brief edits, never across a 9P reply.
 pub struct Shared {
     pub graph: Mutex<Graph>,
@@ -719,7 +719,7 @@ impl Graph {
         // property and side-channel who is recording. They stay in `Stats` for the
         // driver's own use; authorized capture-state observability is a -ctl seam.
         let text = alloc::format!(
-            "device virtio-snd stream 0 playback\nformat s16c2r{}\nvoices {}\nbufsize {}\nbuffered {}\nperiod-bytes {}\nbuffer-bytes {}\nperiods {}\nstarted {}\nperiods-played {}\nsilence-periods {}\ntx-errors {}\nbad-used {}\nlatency-bytes {}\n",
+            "device virtio-snd stream 0 playback\nformat s16c2r{}\nvoices {}\nbufsize {}\nbuffered {}\nperiod-bytes {}\nbuffer-bytes {}\nperiods {}\nstarted {}\nperiods-played {}\nsilence-periods {}\ntx-errors {}\nbad-used {}\nlatency-bytes {}\nperiods-repeated {}\n",
             RATE_HZ,
             self.voices.len(),
             PERIOD_BYTES,
@@ -733,6 +733,7 @@ impl Graph {
             s.tx_errors,
             s.bad_used,
             s.last_latency_bytes,
+            s.periods_repeated,
         );
         out.extend_from_slice(text.as_bytes());
     }

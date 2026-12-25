@@ -388,7 +388,7 @@ Seven scenarios therefore stay on TCG, and the list is **mechanical rather
 than "whatever nobody got round to flipping"** — each has a recorded reason
 and several are the *only* remaining coverage of an open bug: two whose
 trigger IS TCG's serialized vCPU, one pinning tcg for a deterministic
-split, one that breaks under HVF outright, the tickless-idle guard (whose
+split, one whose subject takes seconds only on a slow machine, the tickless-idle guard (whose
 HVF side is covered by a separate gate), a TCG-only watchpoint livelock
 whose regression would otherwise be retired, and a bug that reproduces only
 under TCG gate load. Together they keep GICv3 and `-cpu max` live in every
