@@ -22,6 +22,27 @@ needed the operator.
 
 
 ---
+## 2026-12-25 (aux): the only keys to a home, and four answers that said something else
+
+The Mac runner arc, station 6, on main 44056536c. Opus 5.6. What the reviews of the first start had left for later, and what they found beside it. None of it needs an answer of the operator's, and Quit does.
+
+**What it is.** Two ways to lose a home are closed. After `!recover` the new phrase stood there until Enter, so an Enter typed while corvus was at work wiped it unseen, and the old phrase opens nothing by then. login asks for two of its words now. And a user made anew where an older one's keys lay removed those keys, which beside an older table of users are the only ones to a home. They are set aside. The other four: every static Dev reported the device number 0, so /dev/consctl and /ctl/cons passed for one file; a walk that found no memory said "no such name"; `mv -n` and `cp -n` took any error for a free name; `halcyon layout save` wrote an empty tile over a command that it could not read.
+
+**Wrong turns.**
+- I let `spoor_clone` record the want of memory too, for good measure. A Dev's cached open clones as well, and its contract is to decline, so that the walk can still do. With a reason recorded the open ended there. I had told main that it was right. The review found it, and the test that covers it refuses the first Spoor of a cached open.
+- For the phrase I first let the input end eight times before login gave up, against a stray Ctrl-D. This console has no such key: a read ends when the program does. I had written the reason down before I had looked, and took both out.
+- A test of mine that nothing stays behind counted Spoors only, and after the review what comes from every cache. A planted leak still passed. The resolver's buffers for a link are more than a cache holds, so kmalloc takes pages for them, and neither the refusal nor the count saw those. They do now, and the test is red when no such request was made.
+
+**What is not in here.** A union's member that finds no memory is passed over for the next one, so a merged directory can be listed short, and a name can lead to another member's file. Main has that written on its own branch.
+
+**Reviews.** Three rounds, O, P and Q, by Opus 5.6 with a fresh context each: 0 P0 and 0 P1 in all, 4 + 1 + 0 P2, 7 + 9 + 6 P3. All are answered in code or text but two things. A union's member that finds no memory waits on main's branch. And corvus saves the new phrase before login shows it; a second step in the request would close that window, and it is wire format.
+
+**Found on the way, not cured here.** A program that starts a session of its own outlives the logout and keeps the console's handle, so it could read what the next person types at the login. The SAK covers corvus's prompts and not that one. On a guest it showed something else first: login waits without a limit for the server of the home that such a program still holds, and no login comes any more. Both are in the list of open bugs, with a design that waits for an answer.
+
+**Evidence.** The tree of the six commits on HVF guests: kernel suite 2908/2908, `ls-3b`, `ls-gfx-restore`, `ls-corvus-kept` (nine boots), `ls-first-start`, all rc 0. Planted faults: six on guests and 22 in host tests, each red where it should be; the old `corvus` is red at boot 9. The source checkers 18/18. No full gate, and no image was baked: the disk is under the build's floor, so the changed programs and kernel stood beside an image that was there.
+
+**What "fixed" does not cover.** The window between corvus's save and the phrase on the screen. A program of an earlier session at the console, on a guest. A tag that the compositor refuses to read.
+
 ## 2026-12-25 (aux): a copied system gets its owner
 
 The Mac runner arc, station 6, on main 3da278a37. Opus 5.6. The first test version for the Mac is a file that people copy. The operator had settled how it gets an owner (votes M126, M127): a text screen in the guest, one new command of corvus, and the disk's shared key said to be shared. Quit was to land first. The first start needs nothing of Quit, and Quit waits for an answer, so I turned the order round.
