@@ -522,7 +522,8 @@ Some kernel memory is in none of these, under limits of its own. The 4096 handle
 process (1024 for a Linux program) bound its pipes, 8 KiB each from the user pool, and the kernel's
 record of a Loom ring, one or two pages: together at most 32 MiB. Each thread has a kernel stack of
 16 KiB. A 9P session has its buffers and tables: ARCH 21.10 and 21.12 have those. A thread that waits
-for a file server's answer adds nothing to them. A ring's operations, held
+for a file server's answer adds nothing to them, but one whose request finds the connection full
+keeps a copy of it until there is room, up to 128 KiB. A ring's operations, held
 back or under way, are made with the ring and counted with it. That count is on the address
 space, so a ring kept across `exec` is no longer counted (an open bug; a confined child cannot
 `exec`).
