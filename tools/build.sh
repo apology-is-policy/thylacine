@@ -3978,7 +3978,10 @@ build_stratum_pool_fixture() {
         # within stratum-mkfs's parse_hex64 bound.
         mkfs_seed="0x$(od -An -N8 -tx8 /dev/urandom | tr -d ' \n')"
     fi
-    echo "==> stratum pool fixture: seed=$mkfs_seed (set THYLACINE_MKFS_SEED=<hex64> to pin, THYLACINE_MKFS_PRESERVE=1 to reuse existing files)"
+    # The image's own choice, never the build machine's: mkfs's default asks the
+    # processor it runs on, and the pool is read on another one.
+    local mkfs_cipher="${THYLACINE_MKFS_CIPHER:-aegis256}"
+    echo "==> stratum pool fixture: cipher=$mkfs_cipher, seed=$mkfs_seed (set THYLACINE_MKFS_SEED=<hex64> to pin, THYLACINE_MKFS_PRESERVE=1 to reuse existing files)"
 
     # Reproducible regenerate: blow away existing files so stratum-mkfs
     # doesn't reuse the previous keyfile (which would otherwise mismatch
@@ -4104,11 +4107,13 @@ build_stratum_pool_fixture() {
     disk_floor_check "the pool generate ($pool_img, size=$pool_size)"
     echo "==> generating stratum pool fixture ($pool_img, system.key, size=$pool_size)"
     "$mkfs_bin" "$pool_img" --size "$pool_size" --keyfile "$keyfile" \
-            --seed "$mkfs_seed" --root-uid "$bake_owner" --root-gid "$bake_owner" \
+            --seed "$mkfs_seed" --cipher "$mkfs_cipher" \
+            --root-uid "$bake_owner" --root-gid "$bake_owner" \
             >/dev/null 2>&1 || {
         echo "==> stratum-mkfs failed; rerunning with stderr visible" >&2
         "$mkfs_bin" "$pool_img" --size "$pool_size" --keyfile "$keyfile" \
-            --seed "$mkfs_seed" --root-uid "$bake_owner" --root-gid "$bake_owner"
+            --seed "$mkfs_seed" --cipher "$mkfs_cipher" \
+            --root-uid "$bake_owner" --root-gid "$bake_owner"
         exit 2
     }
 
@@ -4117,7 +4122,7 @@ build_stratum_pool_fixture() {
         exit 1
     fi
     echo "==> stratum pool fixture: $(wc -c < "$pool_img" | tr -d ' ') bytes ($pool_img), $(wc -c < "$keyfile" | tr -d ' ') bytes ($keyfile)"
-    ledger "pool.img + system.key: REGENERATED (fresh random key, seed=$mkfs_seed) -- the ramfs MUST be re-baked so /bin/system.key matches"
+    ledger "pool.img + system.key: REGENERATED (fresh random key, seed=$mkfs_seed, cipher=$mkfs_cipher) -- the ramfs MUST be re-baked so /bin/system.key matches"
 
     # WHAT ACTUALLY WENT INTO THIS POOL, written where a HOST-side gate can read
     # it. The #101/#139 family keeps recurring because the optional payloads have
@@ -4131,7 +4136,7 @@ build_stratum_pool_fixture() {
     # cannot tell "not built" from "broken" reports the wrong one, loudly.
     #
     # A guard must ask what the MINT decided, not re-derive it from an input.
-    printf 'clade=%s\ngoroot=%s\nowner=%s\nnot-for-people=%s\n' "$bake_clade" "$bake_goroot" \
+    printf 'cipher=%s\nclade=%s\ngoroot=%s\nowner=%s\nnot-for-people=%s\n' "$mkfs_cipher" "$bake_clade" "$bake_goroot" \
         "$([[ "$first_start" == ON ]] && echo none || echo baked)" "$(bc_not_for_people | sed 's/=n//g')" > "$BUILD_DIR/pool-contents"
 
     # P6-pouch-stratumd-boot 16c: populate the freshly-formatted pool with

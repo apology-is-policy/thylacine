@@ -716,6 +716,17 @@ corpus file through the audited 9P client, stratumd is stopped. No
 Stratum-side code exists for it, so the bake exercises the same Twrite /
 Tlcreate paths the guest does.
 
+**The image names the pool's cipher.** A pool is sealed with one cipher for its
+whole life, and `stratum-mkfs` left to itself picks the one that suits the
+processor it runs on, which is the build machine's. `MKFS_CIPHER`
+(`THYLACINE_MKFS_CIPHER`) is therefore always passed as `--cipher`: `aegis256`
+in every preset, `xchacha20-siv` from the `pi` fragment, for a processor without
+AES instructions. `auto` is no value of the symbol. `cipher=` in
+`build/pool-contents` and the ledger's line say what a pool was made with; under
+`THYLACINE_MKFS_PRESERVE=1` the pool keeps its cipher whatever the symbol says.
+The option needs a Stratum that has it: an older `stratum-mkfs` refuses the
+argument and the bake stops there.
+
 **The bake stamps `PRINCIPAL_SYSTEM` ownership (A-3, the no-brick pass).** So
 the boot chain owns its own tree once dev9p enforces per-file rwx (A-3b), the
 pool bake stamps `PRINCIPAL_SYSTEM` (`4294967294`) everywhere: `stratum-mkfs
