@@ -569,7 +569,8 @@ What a change must re-establish:
 
 - **The clone's unbounded walk.** Three passes under one hold of the
   parent's lock, linear in VMA count (the build was quadratic until the
-  tail cursor, 2026-11-14). The [[lock-vma]] discipline requires consumers
+  tail cursor, 2026-11-14): 68 ms on the Pi for 32768 mappings, half of the cap
+  (2026-12-25). The [[lock-vma]] discipline requires consumers
   to bound their own walks, and this one does not. Two /proc readers still
   wait on a space's lock while holding `g_proc_table_lock` with interrupts
   off (`format_maps`, the mem copy), so a long clone stalls them and every

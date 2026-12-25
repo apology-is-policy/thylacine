@@ -1090,8 +1090,8 @@ anonymous merge maps free slots of a live Burrow, so `burrow_lazy_extend` takes 
 has more mappings than the list shows, and one with something leaving always has.
 
 Two parts no piece cuts, and they go in the hold. A shared-in mapping's leaves: at most the
-shared budget's 32768. One in each GiB, so each in two tables of its own, is 5.3 ms of hold in
-a host program on a Mac, without the invalidates; not measured on the Pi. Of the tables they
+shared budget's 32768. With 16384 of them, one in each GiB (so each in two tables of its own) and an
+untouched mapping before each, the hold is 27 ms on the Pi and the whole unmap 159 ms. Of the tables they
 empty, `GONE_TABLES` (64) go back in the hold, and the rest after it, in pieces
 (`burrow_gone_end`). And a device
 window (MMIO, DMA, host memory), its leaves and itself: only the holder of a hardware claim
@@ -1103,7 +1103,8 @@ land in. `burrow_protect` and `SYS_JIT_DESTROY` send their leaves ahead and chan
 in one hold ([[sub-kernel-syscall-dispatch]]). A fork sends the leaves of the memory it
 copies ahead (`burrow_fork_ahead`; the tables stay, [[sub-kernel-addrspace]]), and its
 copy is still one hold for any length: 7.8 ms for 256 MiB on the Pi, and 7.0 ms with no leaf
-in place.
+in place. It is as long as the mappings are many, too: 68 ms for 32768 of them (the space above, its
+pages the program's own; the whole fork 141 ms, and no other piece of it past 1.5 ms).
 
 Tests: `long_loops.detach`, `.detach_pieces`, `.kinds_that_leave`, `.dying_file_map`,
 `.protect_refused_late`, `.map_over`, `.map_over_in_one_step`,
