@@ -1180,6 +1180,14 @@ DOSBOXCONF
              echo "==> skip verdict check FAILED -- see tools/test-skip-verdict.py" >&2
              echo "    and $BUILD_DIR/skip-verdict.log" >&2
              exit 1; }
+
+    # The symbol table's second link (regen-halls-symtab.sh): it went on when the
+    # link failed, with no kernel left and exit 0. Under stand-ins; a second.
+    python3 "$REPO_ROOT/tools/test-regen-halls-symtab.py" --logs "$BUILD_DIR/regen-halls-symtab" \
+        > "$BUILD_DIR/regen-halls-symtab.log" 2>&1 \
+        || { tail -20 "$BUILD_DIR/regen-halls-symtab.log" >&2
+             echo "==> symbol table link check FAILED -- see tools/test-regen-halls-symtab.py" >&2
+             exit 1; }
 }
 
 # GOOS=thylacine Go-port (Stage 1): cross-compile the runtime-direct Go probe

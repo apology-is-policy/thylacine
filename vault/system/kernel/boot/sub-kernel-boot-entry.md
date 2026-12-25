@@ -15,7 +15,7 @@ design:
   - "docs/ARCHITECTURE.md section 5"
   - "docs/reference/08-exception.md"
 created: 2026-08-02
-updated: 2026-12-14
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -128,7 +128,7 @@ spillover — I-12 (W^X) begins as a *layout* property here, before any PTE
 exists; its enforcement home is the MMU, unswept. The boot stack lives in BSS with a guard page immediately below it, so an
 overflow takes a translation fault instead of quietly eating BSS.
 
-The image, with the firmware's reservation in front of it, must fit the 8 MiB region the MMU maps at page grain (ARCH 6.2), and one assertion fails a link that overflows it. A second fails 256 KiB earlier. The UBSan test image is the largest, every test static grows it, and the gates that build it run rarely, so without the floor the first warning was every sanitizer build failing at once. The floor is a build-policy margin, not the limit ARCH 6.2 names: that stays the window assertion. The remedy the floor's message names is moving large test buffers to the heap through the harness's `test_scratch`, or `test_fixture` for one a kernel thread may still reach after its test ([[sub-substrate-kernel-suite]]), as ARCH 6.2 already asks, not lowering the floor.
+The image, with the firmware's reservation in front of it, must fit the 8 MiB region the MMU maps at page grain (ARCH 6.2), and one assertion fails a link that overflows it. A second fails 256 KiB earlier. The UBSan test image is the largest, every test static grows it, and the gates that build it run rarely, so without the floor the first warning was every sanitizer build failing at once. The floor is a build-policy margin, not the limit ARCH 6.2 names: that stays the window assertion. The remedy the floor's message names is moving large test buffers to the heap through the harness's `test_scratch`, or `test_fixture` for one a kernel thread may still reach after its test ([[sub-substrate-kernel-suite]]), as ARCH 6.2 already asks, not lowering the floor. The suite's files inline only what is marked `inline` (`-fno-inline-functions`, `kernel/CMakeLists.txt`), the kernel's own are compiled as they ship: the tests are half of the image, and their helpers inlined at each use were 406 KiB of the UBSan one (2026-12-25). `-Os` would save 40 more and does not link: it calls `memcpy` and `memset`, which the kernel has not. What counts is the link with the symbol table, which is the second one and some 270 KiB larger than the first.
 
 Read-only metadata tables — the uaccess fixup table, the alternatives table and
 its replacements — are placed inside `.rodata` with bracketing symbols. All three
