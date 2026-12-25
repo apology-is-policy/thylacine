@@ -494,6 +494,7 @@ void test_shared_anon_nodes_paid_by_record(void);
 void test_shared_anon_node_charge_hand_over_adopts(void);
 void test_shared_anon_node_charge_takes_all_or_none(void);
 void test_shared_anon_node_leftovers_refunded(void);
+void test_shared_anon_hand_over_is_one_walk(void);
 void test_demand_page_idle_image_reclaimed_under_pressure(void);
 void test_demand_page_reclaim_asks_for_the_shortfall(void);
 void test_demand_page_alignment_abort_is_bus_not_handled(void);

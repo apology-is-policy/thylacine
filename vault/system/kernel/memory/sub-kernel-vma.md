@@ -354,7 +354,10 @@ places set it:
 - `vma_payer_adopt_in`, under `as->lock`, runs when a space has become
   the payer by a hand-over. It uninstalls every leaf of each of the space's
   unflagged mappings of the Burrow, each refunded because the mapping is still
-  unflagged, and then flags them.
+  unflagged, and then flags them. It is one walk of the list. Until 2026-12-25 it looked
+  for each mapping from the list's head: a fault does this with interrupts masked, and a
+  sharer that had cut its view into 65,533 pieces kept its CPU for 5.3 s on a fast host
+  (B-4's audit round 29, F1; `shared_anon.hand_over_is_one_walk`).
 
 It is never derived onto an existing mapping: that mapping's leaves were
 charged, and their uninstall must refund them. A split piece copies it with
