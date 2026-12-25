@@ -16,6 +16,7 @@
 //   tty_read.caught                     a handler: EINTR; its own notes: the note and EIO
 //   tty_read.asks_its_own_session       masters, other sessions, readiness requests: free
 //   tty_read.loom                       one request cannot ask twice
+//   tty_read.short_of_memory            a long read goes on with less; a message's cannot
 
 #include "test.h"
 
@@ -39,6 +40,7 @@
 #include <thylacine/types.h>
 #include <thylacine/vivarium.h>
 
+#include "../../arch/arm64/uaccess.h"
 #include "../../mm/slub.h"
 
 #define TT_MASTER 1u
@@ -671,3 +673,52 @@ static const char *tt_loom(struct tt *f) {
     return NULL;
 }
 void test_tty_read_loom(void) { TT_CASE(tt_loom); }
+
+// ---------------------------------------------------------------------------
+// No room to stage a long read in: past the bounce budget, and past what the Proc's
+// calls may hold. The same call on a file that carries the mark and is no terminal is
+// the control: its bytes may be one datagram.
+// ---------------------------------------------------------------------------
+#define TT_LONG (4u * PAGE_SIZE)
+static struct {
+    struct Proc *p;
+    hidx_t       fd;
+    u64          va;
+    s64          message, line;
+    u8           got[3];
+    bool         there;
+} g_tt_long;
+
+static long tt_long_reads(void *arg) {
+    struct tt *f    = arg;
+    struct Proc *p  = g_tt_long.p;
+    const u32 whole = p->page_budget;
+    g_tt_long.there = test_user_pages_in(g_tt_long.va, TT_LONG);
+    p->bounce_bytes = PROC_BOUNCE_MAX;
+    p->page_budget  = 1u;
+    f->slave->qid.path = 0x99;
+    g_tt_long.message  = sys_read_staged(p, g_tt_long.fd, g_tt_long.va, TT_LONG, false, 0);
+    f->slave->qid.path = TT_SLAVE;
+    g_tt_long.line     = sys_read_staged(p, g_tt_long.fd, g_tt_long.va, TT_LONG, false, 0);
+    p->page_budget  = whole;
+    p->bounce_bytes = 0;
+    g_tt_long.there = g_tt_long.there && uaccess_copy_in(g_tt_long.got, g_tt_long.va, 3) == 0;
+    return 0;
+}
+static const char *tt_short_of_memory(struct tt *f) {
+    for (size_t i = 0; i < sizeof(g_tt_long); i++) ((u8 *)&g_tt_long)[i] = 0;
+    struct Proc *p = g_tt_long.p = test_caught_proc(/*linux_pheno=*/false);
+    TT(p, "a Proc");
+    spoor_ref(f->slave);
+    g_tt_long.fd = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ, f->slave);
+    if (g_tt_long.fd < 0) spoor_clunk(f->slave);
+    g_tt_long.va = g_tt_long.fd >= 0 ? test_user_pages(p, TT_LONG) : 0;
+    tt_type(f, "ls\n");
+    struct test_caught_leg leg = test_caught_run(g_tt_long.va ? p : NULL, tt_long_reads, NULL, NULL, f, false);
+    test_caught_proc_free(p, &leg);
+    TT(leg.joined && g_tt_long.there, "the terminal, pages and a thread on them");
+    TT(g_tt_long.message == -T_E_NOMEM, "control: a message's read is refused, for there is no room");
+    TT(g_tt_long.line == 3 && g_tt_long.got[0] == 'l' && g_tt_long.got[2] == '\n', "the terminal's brings the line");
+    return NULL;
+}
+void test_tty_read_short_of_memory(void) { TT_CASE(tt_short_of_memory); }

@@ -241,11 +241,11 @@ const FK_CTL: u64 = 3;
 // The per-pts poll-readiness file /dev/pts/<n>ready (item 10; the netd
 // /net/<proto>/N/ready precedent, net-6b-2b). A QTPOLL node: dev9p.poll reads it
 // with a Tread whose offset carries the poll mask, and it replies the LE revents
-// as p9::ready_answer decides (a snapshot at once, an arm when satisfiable). A
-// native poller (ut) polls THIS file for its SLAVE fd's readiness -- the slave
-// DATA file stays non-QTPOLL (its reads park server-side), so a data read is
-// never misread as a readiness read. Not an EOF-counted endpoint; a hidden
-// companion (walkable, not in readdir).
+// as p9::ready_answer decides (a snapshot at once, an arm when satisfiable). It
+// reports the SLAVE's readiness. The slave DATA file is a QTPOLL node too and
+// answers the same request there, told from a read by P9_DATA_READY; this file is
+// for a poller that holds no slave fd of its own to ask. Not an EOF-counted
+// endpoint; a hidden companion (walkable, not in readdir).
 const FK_READY: u64 = 4;
 
 // The poll event bits the `<n>ready` file speaks (item 10; the kernel poll.h
@@ -275,6 +275,10 @@ fn is_master_path(path: u64) -> bool {
     is_pts(path) && pts_filekind(path) == FK_MASTER
 }
 
+fn is_slave_path(path: u64) -> bool {
+    is_pts(path) && pts_filekind(path) == FK_SLAVE
+}
+
 fn is_ctl_path(path: u64) -> bool {
     is_pts(path) && pts_filekind(path) == FK_CTL
 }
@@ -288,6 +292,19 @@ fn is_ready_path(path: u64) -> bool {
 /// this keeps an opened ctl from corrupting the peer-closed EOF signal.
 fn is_endpoint_path(path: u64) -> bool {
     is_pts(path) && (pts_filekind(path) == FK_MASTER || pts_filekind(path) == FK_SLAVE)
+}
+
+/// May this Tread or Twrite of a slave's data file wait? (PTY-DESIGN 4.2.) Its
+/// offset carries the marks of `p9::data_ask`: the kernel reads a controlling
+/// terminal only with P9_DATA_NOWAIT, so that no read of a stopped job is here when
+/// the next line is typed, and marks what goes on with a long write. A terminal has
+/// no sender's address, no two ends and nothing to peek at.
+fn slave_may_wait(offset: u64) -> Result<bool, u32> {
+    let ask = p9::data_ask(offset).ok_or(p9::E_INVAL)?;
+    if ask.addr || ask.peek || ask.ends {
+        return Err(p9::E_NOTSOCK);
+    }
+    Ok(!ask.nowait)
 }
 
 /// The pts number a path names (a master or slave endpoint), or None for a static
@@ -973,9 +990,11 @@ impl Ptys {
         revents
     }
 
+    /// Room for whatever byte comes first: a newline becomes two (ONLCR). With less, a
+    /// writer that does not wait would be told "writable" and EAGAIN by turns.
     fn slave_writable(&self, n: u32) -> bool {
         match self.slot(n) {
-            Some(p) => p.s2m.len() < RING_CAP,
+            Some(p) => RING_CAP.saturating_sub(p.s2m.len()) >= 2,
             None => false, // slot gone: nothing to write into
         }
     }
@@ -1399,10 +1418,10 @@ impl Conn {
         } else {
             p9::P9_QTFILE
         };
-        // The poll-readiness file carries P9_QTPOLL so dev9p caches QTPOLL on the
-        // Spoor -> dev9p.poll reads it (item 10). Single source for walk +
-        // getattr qids, so both agree.
-        if is_ready_path(path) {
+        // P9_QTPOLL: this file answers readiness requests and reads the marks at the
+        // top of an offset; dev9p sends them to no other (9p_wire.h). Single source
+        // for walk + getattr qids, so both agree.
+        if is_ready_path(path) || is_slave_path(path) {
             kind |= p9::P9_QTPOLL;
         }
         p9::Qid {
@@ -1643,8 +1662,10 @@ impl Conn {
             let k = (len - off).min(a.count as usize);
             return p9::build_rread(&mut self.out_buf, tag, &lb[off..off + k]);
         }
-        if is_ready_path(f.path) {
+        let slave = is_slave_path(f.path);
+        if is_ready_path(f.path) || (slave && a.offset & p9::P9_DATA_READY != 0) {
             // The NON-consuming readiness read (item 10; the netd ready-file shape),
+            // of the ready file or of the slave itself,
             // decided by p9::ready_answer: a SNAPSHOT is answered at once, 0
             // included; an ARM is answered at once if the slave is already ready,
             // else held until poll_reads sees it ready -- level-triggered, so a
@@ -1665,7 +1686,7 @@ impl Conn {
                     self.pending_reads.push(PendingRead {
                         fid: a.fid,
                         slot_n: n,
-                        master: false, // a ready file reports SLAVE readiness (item 10)
+                        master: false, // the readiness asked about is the SLAVE's
                         tag,
                         cap: len,
                         probe: true,
@@ -1681,7 +1702,16 @@ impl Conn {
         }
         let n = pts_n(f.path);
         let master = is_master_path(f.path);
-        // A pts is a byte STREAM: the Tread offset is meaningless (no seek).
+        // A pts is a byte STREAM: the Tread offset is no position. A slave's says
+        // whether the read may wait.
+        let waits = if slave {
+            match slave_may_wait(a.offset) {
+                Ok(waits) => waits,
+                Err(ecode) => return self.err(tag, ecode),
+            }
+        } else {
+            true
+        };
         let cap = (self.msize as usize)
             .saturating_sub(p9::P9_HDR_LEN + 4)
             .min(a.count as usize)
@@ -1700,6 +1730,7 @@ impl Conn {
         match outcome {
             RecvOutcome::Data(k) => p9::build_rread(&mut self.out_buf, tag, &scratch[..k]),
             RecvOutcome::Eof => p9::build_rread(&mut self.out_buf, tag, &[]),
+            RecvOutcome::WouldBlock if !waits => self.err(tag, p9::E_AGAIN),
             RecvOutcome::WouldBlock => {
                 if self.pending_reads.len() >= MAX_PENDING {
                     return self.err(tag, p9::E_PROTO);
@@ -1753,6 +1784,14 @@ impl Conn {
             };
         }
         let n = pts_n(f.path);
+        let waits = if is_slave_path(f.path) {
+            match slave_may_wait(a.offset) {
+                Ok(waits) => waits,
+                Err(ecode) => return self.err(tag, ecode),
+            }
+        } else {
+            true
+        };
         // PTY-2b: a master write runs the INPUT cook (toward m2s + the echo);
         // a slave write runs the OUTPUT cook (ONLCR toward s2m).
         let pushed = if is_master_path(f.path) {
@@ -1797,6 +1836,9 @@ impl Conn {
             } else {
                 ptys.slave_write(n, a.data)
             };
+            if consumed == 0 && !waits {
+                return self.err(tag, p9::E_AGAIN);
+            }
             if consumed == 0 {
                 // The binding bound is the SHARED kernel 9P tag pool, NOT this
                 // per-Conn MAX_PENDING: a parked write holds its tag until
@@ -2165,9 +2207,157 @@ fn selftest_pending_capacity() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// One Tread, or Twrite when there is data, for fid 1 through the real dispatcher.
+/// `Err` is the Rlerror's code, `Ok(None)` a held request, else the reply's bytes: what
+/// was read, or the count taken.
+fn selftest_ask(
+    conn: &mut Conn,
+    ptys: &mut Ptys,
+    offset: u64,
+    count: u32,
+    data: Option<&[u8]>,
+) -> Result<Option<Vec<u8>>, u32> {
+    let body = data.unwrap_or(&[]);
+    let mut frame = alloc::vec![0u8; 23];
+    frame.extend_from_slice(body);
+    let len = frame.len() as u32;
+    frame[0..4].copy_from_slice(&len.to_le_bytes());
+    frame[4] = if data.is_some() { p9::P9_TWRITE } else { p9::P9_TREAD };
+    frame[5..7].copy_from_slice(&7u16.to_le_bytes());
+    frame[7..11].copy_from_slice(&1u32.to_le_bytes());
+    frame[11..19].copy_from_slice(&offset.to_le_bytes());
+    let n = if data.is_some() { body.len() as u32 } else { count };
+    frame[19..23].copy_from_slice(&n.to_le_bytes());
+    let hdr = p9::peek_header(&frame).map_err(|_| u32::MAX)?;
+    match conn.dispatch(ptys, &frame, hdr) {
+        Disp::Fatal => Err(u32::MAX),
+        Disp::Deferred => Ok(None),
+        Disp::Reply(rlen) => {
+            let word = u32::from_le_bytes([
+                conn.out_buf[7], conn.out_buf[8], conn.out_buf[9], conn.out_buf[10],
+            ]);
+            match conn.out_buf[4] {
+                p9::P9_RLERROR => Err(word),
+                p9::P9_RREAD if rlen == 11 + word as usize => Ok(Some(conn.out_buf[11..rlen].to_vec())),
+                p9::P9_RWRITE => Ok(Some(word.to_le_bytes().to_vec())),
+                _ => Err(u32::MAX),
+            }
+        }
+    }
+}
+
+/// What a slave's data file answers to the marks at the top of an offset
+/// (PTY-DESIGN 4.2): a request that may not wait is never held, readiness takes
+/// nothing, and an unknown request is refused before it moves a byte.
+fn selftest_marks() -> Result<(), &'static str> {
+    const NOWAIT: u64 = p9::P9_DATA_NOWAIT;
+    const MORE: u64 = p9::P9_DATA_ASK | p9::P9_DATA_REST;
+    const SAMPLE: u64 = p9::P9_DATA_READY | p9::P9_POLL_SNAPSHOT;
+    let took = |n: u32| Ok(Some(n.to_le_bytes().to_vec()));
+    let says = |rv: u16| Ok(Some((rv as u32).to_le_bytes().to_vec()));
+
+    let mut ptys = Ptys::new();
+    let n = ptys.mint().ok_or("marks-mint")? as u32;
+    ptys.open_inc(n, true);
+    ptys.open_inc(n, false);
+    let mut conn = Conn::new(-1);
+    for (kind, marked) in [(FK_SLAVE, true), (FK_READY, true), (FK_MASTER, false), (FK_CTL, false)] {
+        if (conn.qid_of(&ptys, make_pts(n, kind)).kind & p9::P9_QTPOLL != 0) != marked {
+            return Err("marks-qid");
+        }
+    }
+    if !conn.fid_set(&mut ptys, 1, make_pts(n, FK_SLAVE)) {
+        return Err("marks-fid");
+    }
+    let i = conn.fid_find(1).ok_or("marks-find")?;
+    conn.fids[i].as_mut().unwrap().opened = true;
+
+    // Nothing typed: EAGAIN, a sample of 0, and neither is held.
+    if selftest_ask(&mut conn, &mut ptys, NOWAIT, 16, None) != Err(p9::E_AGAIN)
+        || selftest_ask(&mut conn, &mut ptys, SAMPLE | POLLIN as u64, 4, None) != says(0)
+        || !conn.pending_reads.is_empty()
+    {
+        return Err("marks-empty-nowait");
+    }
+    // One that may wait is held, and so is an arm, which will drain nothing.
+    if selftest_ask(&mut conn, &mut ptys, 0, 16, None) != Ok(None)
+        || conn.pending_reads.pop().map(|pr| pr.probe) != Some(false)
+        || selftest_ask(&mut conn, &mut ptys, p9::P9_DATA_READY | POLLIN as u64, 4, None) != Ok(None)
+        || conn.pending_reads.pop().map(|pr| (pr.probe, pr.mask)) != Some((true, POLLIN))
+    {
+        return Err("marks-empty-held");
+    }
+
+    // A line typed: readiness says so and leaves it, a refused request leaves it, and
+    // the read that does not wait takes it.
+    if ptys.master_write(n, b"ls\n") != 3 {
+        return Err("marks-type");
+    }
+    for _ in 0..2 {
+        if selftest_ask(&mut conn, &mut ptys, SAMPLE | POLLIN as u64, 4, None) != says(POLLIN) {
+            return Err("marks-line-sample");
+        }
+    }
+    for (mark, code) in [
+        (p9::P9_DATA_PEEK, p9::E_NOTSOCK),
+        (p9::P9_DATA_ADDR | NOWAIT, p9::E_NOTSOCK),
+        (p9::P9_DATA_ASK | p9::P9_DATA_ENDS, p9::E_NOTSOCK),
+        (p9::P9_DATA_ASK | 1, p9::E_INVAL),
+    ] {
+        if selftest_ask(&mut conn, &mut ptys, mark, 16, None) != Err(code)
+            || selftest_ask(&mut conn, &mut ptys, mark, 0, Some(b"no")) != Err(code)
+        {
+            return Err("marks-refused");
+        }
+    }
+    if selftest_ask(&mut conn, &mut ptys, NOWAIT, 16, None) != Ok(Some(b"ls\n".to_vec())) {
+        return Err("marks-line-read");
+    }
+    let mut echo = [0u8; 16];
+    match ptys.master_read(n, &mut echo) {
+        RecvOutcome::Data(4) if &echo[..4] == b"ls\r\n" => {} // the echo, and no "no"
+        _ => return Err("marks-refused-wrote"),
+    }
+
+    // Output. The rest of a long write is a write; room for one byte is none for a
+    // newline, so the file is not writable; past that only a write that may wait is held.
+    let fill = alloc::vec![b'x'; RING_CAP - 1];
+    if selftest_ask(&mut conn, &mut ptys, MORE, 0, Some(&fill)) != took(RING_CAP as u32 - 1)
+        || selftest_ask(&mut conn, &mut ptys, SAMPLE | POLLOUT as u64, 4, None) != says(0)
+        || selftest_ask(&mut conn, &mut ptys, NOWAIT, 0, Some(b"\n")) != Err(p9::E_AGAIN)
+        || !conn.pending_writes.is_empty()
+        || selftest_ask(&mut conn, &mut ptys, MORE, 0, Some(b"\n")) != Ok(None)
+        || conn.pending_writes.len() != 1
+    {
+        return Err("marks-full");
+    }
+    // Room again, with a write still queued: one that does not wait does not pass it.
+    let mut sink = alloc::vec![0u8; RING_CAP];
+    if !matches!(ptys.master_read(n, &mut sink), RecvOutcome::Data(k) if k == RING_CAP - 1)
+        || selftest_ask(&mut conn, &mut ptys, NOWAIT, 0, Some(b"late")) != Err(p9::E_AGAIN)
+    {
+        return Err("marks-overtaken");
+    }
+    conn.pending_writes.clear();
+    if selftest_ask(&mut conn, &mut ptys, SAMPLE | POLLOUT as u64, 4, None) != says(POLLOUT)
+        || selftest_ask(&mut conn, &mut ptys, NOWAIT, 0, Some(b"ok")) != took(2)
+    {
+        return Err("marks-room");
+    }
+
+    // The master gone: end of input, not EAGAIN.
+    ptys.open_dec(n, true);
+    if selftest_ask(&mut conn, &mut ptys, NOWAIT, 16, None) != Ok(Some(Vec::new())) {
+        return Err("marks-hangup");
+    }
+    conn.teardown(&mut ptys);
+    Ok(())
+}
+
 pub fn selftest() -> Result<(), &'static str> {
     selftest_fid_capacity()?;
     selftest_pending_capacity()?;
+    selftest_marks()?;
     let mut ptys = Ptys::new();
     let n = ptys.mint().ok_or("mint")? as u32;
     // Simulate both ends open (a real pts opens the master via clone + the slave

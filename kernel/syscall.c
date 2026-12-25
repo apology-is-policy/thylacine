@@ -2033,9 +2033,11 @@ static bool off_asks_a_stranger(const struct Spoor *c, s64 off) {
 
 // Is one call on `c` one message, which may be refused but never cut? The files of a
 // Dev that keeps whole messages, and a conversation's (QTPOLL), whose bytes can be one
-// datagram: what is cut off it is lost while the caller reads success.
-static bool spoor_keeps_messages(const struct Spoor *c) {
-    return (c->qid.type & QTPOLL) || (c->dev && c->dev->whole_messages);
+// datagram: what is cut off it is lost while the caller reads success. A terminal's
+// server marks its file too, and its bytes are a row that may be cut anywhere.
+static bool spoor_keeps_messages(struct Spoor *c) {
+    if (c->qid.type & QTPOLL) return pts_resolve_spoor(c, NULL) <= 0;
+    return c->dev && c->dev->whole_messages;
 }
 
 // Every gate a write passes once the Spoor is in hand, on a Spoor the caller holds
@@ -2294,7 +2296,8 @@ static s64 spoor_read_staged(struct Proc *p, struct rw_file f, const struct sys_
 // what stopped the rest, POSIX's rule: they cannot be undone.
 //
 // With O_NONBLOCK a short write is the answer, but for a file's: a server that does
-// not know the flag (ptyfs) takes what fits and would hold the next one.
+// not know the flag (ptyfs, for a terminal's master) takes what fits and would hold
+// the next one.
 static s64 spoor_rw_user(struct Proc *p, struct rw_file f, struct sys_user u, u64 total,
                          bool write, bool positioned, s64 off) {
     struct Spoor *c = f.c;

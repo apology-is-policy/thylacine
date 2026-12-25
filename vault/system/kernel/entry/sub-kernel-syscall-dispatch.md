@@ -1329,7 +1329,9 @@ What happens when neither has room depends on the file. A file's step may be
 smaller, so it goes on with the 4 KiB of the frame. A message's
 may not (`spoor_keeps_messages`): a Dev may keep whole messages
 ([[sub-kernel-dev]], `whole_messages`), and a conversation's bytes (`QTPOLL` on the qid)
-can be one datagram. A cut one is lost in part while the caller reads success. Such a
+can be one datagram. A terminal's slave carries that bit too and is asked for by name
+(`pts_resolve_spoor`): its bytes are a row, so a long write or read of it goes on by
+the frame (`tty_read.short_of_memory`). A cut message is lost in part while the caller reads success. Such a
 call answers `-T_E_NOMEM` and the
 Dev is not asked. Judge and transfer have the same Spoor in hand, so a number that
 changes hands in between decides nothing. Until 2026-12-23 the
@@ -1355,9 +1357,9 @@ the handle up first) and a guest's readv and writev:
 - **A write goes on until all of it is taken**, as write(2) has it. A Dev that took
   some is asked again, and waits, or says why it takes no more. With `O_NONBLOCK` (the
   handle's on a Dev with `read_now`, the open file's on every other) a
-  short step is the answer, unless the file is stored: only pipes, `/srv` connections
-  and conversations know the flag, and a terminal's server takes what fits and would
-  hold the next step.
+  short step is the answer, unless the file is stored: only pipes, `/srv` connections,
+  conversations and a terminal's slave know the flag, and the server of a terminal's
+  master takes what fits and would hold the next step.
 - **A read goes on only where the bytes are stored** (`Dev.stored`,
   [[sub-kernel-dev]]): a page of a cached file, or a 9P message, ends such a read
   short of what it asked for, with more behind it. Every other read is one question.

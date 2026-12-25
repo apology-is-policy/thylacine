@@ -2714,6 +2714,7 @@ void test_tty_read_refused_when_nothing_stops(void);
 void test_tty_read_caught(void);
 void test_tty_read_asks_its_own_session(void);
 void test_tty_read_loom(void);
+void test_tty_read_short_of_memory(void);
 void test_poll_long_call_sleeps_and_wakes(void);
 void test_poll_pre_resolved_spoor(void);                            // NP-5
 void test_poll_wake_reaches_every_hook_in_batches(void);

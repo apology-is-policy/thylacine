@@ -354,6 +354,7 @@ another session, one that ends between the question and the birth, and a refused
 child that takes nothing.
 
 `tty_read.asks_its_own_session` holds the table of `pts_reader_of` (kernel/test/test_tty_read.c, this dossier's).
+`tty_read.short_of_memory` holds that a slave's file is told from a conversation by its binding.
 
 **Not covered:** the dead-session acquisition refusal above, and the
 leader-death hangup that does not exist. Both are absences, and a test suite

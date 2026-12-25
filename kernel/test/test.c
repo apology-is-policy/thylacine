@@ -4509,6 +4509,7 @@ struct test_case g_tests[] = {
     { "tty_read.caught", test_tty_read_caught, false, NULL },
     { "tty_read.asks_its_own_session", test_tty_read_asks_its_own_session, false, NULL },
     { "tty_read.loom", test_tty_read_loom, false, NULL },
+    { "tty_read.short_of_memory", test_tty_read_short_of_memory, false, NULL },
     { "poll.wake_reaches_every_hook_in_batches", test_poll_wake_reaches_every_hook_in_batches, false, NULL },
     { "poll.wake_batches_owe_only_older_hooks", test_poll_wake_batches_owe_only_older_hooks, false, NULL },
     { "poll.wake_steps_over_another_walks_bookmark", test_poll_wake_steps_over_another_walks_bookmark, false, NULL },

@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/PTY-DESIGN.md"]
 created: 2026-08-02
-updated: 2026-10-22
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -123,18 +123,31 @@ stale bytes into a live terminal; the property holds because ptyfs
 declines the capability rather than because a consumer opts out of it,
 which is the prosecuted shape — a fail-*safe*, not a fail-open.
 
-**The `<n>ready` companion is why a native slave poller does not spin.** A
-pts slave (`/dev/pts/<n>`) is a non-QTPOLL file, which `dev9p_poll`
-reports as always-ready — so a native poller of its slave fd would
-`poll()` ready, `read()`, and block server-side, where a caught
-`interrupt` note cannot wake it (the "^C eats the next line" shape). The
-fix is netd's `ready`-file precedent: a **separate** per-pts
+**The slave file answers for itself (PTY-DESIGN 4.2, 2026-12-25).** Its qid
+carries QTPOLL, so the kernel polls it truly and puts marks at the top of a
+request's offset (`P9_DATA_*`, [[sub-kernel-ninep-wire]]); `slave_may_wait` reads
+them. `P9_DATA_READY` makes a Tread the readiness request below.
+`P9_DATA_NOWAIT` turns every park into `EAGAIN`, for a read of an empty ring and
+for a write that finds no room or an earlier write still queued. `P9_DATA_REST`,
+what goes on with a long write, asks for nothing here. PEEK, ADDR and ENDS are
+`ENOTSOCK`, an unknown mark `EINVAL`, both before a byte moves. The kernel reads
+the terminal that controls a session only with NOWAIT, which is what keeps a
+stopped job's read from standing here and taking the shell's next line
+([[sub-kernel-pts]]). A reader of another session still parks. The master's and
+the ctl file carry no QTPOLL: their requests have no marks and wait as before.
+
+**The `<n>ready` companion** is for a poller with no slave fd of its own to ask,
+and is what `ut` and kaua poll. It is older than the marks: until them a poll of the
+slave said "ready" always, so a poller read, and blocked server-side, where a caught
+`interrupt` note cannot wake it (the "^C eats the next line" shape). It is a
+**separate** per-pts
 `/dev/pts/<n>ready` whose qid carries QTPOLL, walkable but hidden from
 readdir (the master precedent). A read on it carries the wanted poll mask
 in the Tread *offset* and gets back the revents as a u32 LE, cut to the
 read's count — POLLIN iff a line is queued or the master is gone
-(EOF-as-readable), POLLOUT iff `s2m` has room or the master is gone (the
-write then returns at once), POLLHUP and POLLERR iff the master is gone (both
+(EOF-as-readable), POLLOUT iff `s2m` has room for two bytes or the master is gone
+(the write then returns at once; two, because ONLCR makes two of a newline, and a
+writer that does not wait would be told "writable" and `EAGAIN` by turns), POLLHUP and POLLERR iff the master is gone (both
 always, the poll(2) contract; Linux's hung-up terminal answers the four bits
 too, and `select` wakes a writer by POLLERR, never by POLLHUP). `ninep::ready_answer` decides, as for
 netd's `ready` ([[sub-netd-server]]): a SNAPSHOT (offset bit 16) replies at
@@ -142,9 +155,8 @@ once even when zero; any other bit above the mask is refused `EINVAL`; an
 ARM replies now if satisfied, else **parks as a `PendingRead{probe: true,
 mask, cap}` in the same flat Vec** as data reads, so `poll_reads`
 re-evaluates it non-consumingly and the same Tflush/clunk/teardown cancel
-paths dispose it — no separate machinery to miss. It is a distinct fid,
-never the slave's, because the slave's read offset is real data and a
-4-byte data read must never be misread as a probe. Scope is SLAVE
+paths dispose it — no separate machinery to miss. On the slave's own fid the
+READY mark tells the request from a 4-byte read of data. Scope is SLAVE
 readiness only (ptyhost pumps the master with blocking threads); pts is
 `dev9p_poll`'s second QTPOLL client after netd, kernel-side unchanged.
 `ut`'s idle loop polls `<n>ready`, not fd 0; a ready-open failure degrades
@@ -442,7 +454,10 @@ bound, one excess fid refusal, clunk/reuse and complete pair reclamation over tw
 waves. Its local pairs have no kernel IDs, so it cannot unregister live terminals
 or signal real process groups. Three actual-handler parking legs also prove
 80 accepted data reads, readiness reads or writes, refusal of operation 81,
-and teardown reclamation. The October 4 graphical capacity scenario retains
+and teardown reclamation. The marks leg (`selftest_marks`) drives the same handlers
+with every mark on a slave, empty, with a line, with a full ring, behind a queued
+write and after the hang-up, and checks which qids carry QTPOLL; 13 planted faults,
+one a claim, each fail it (on a host, with the calls stubbed). The October 4 graphical capacity scenario retains
 14 authenticated controller processes across all 16 live terminal pairs; this
 is not a thirty-two-controller qualification.
 

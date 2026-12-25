@@ -356,7 +356,9 @@ or when the group is orphaned: nobody could continue it.
 
 **What ptyfs answers.** The slave file carries `P9_QTPOLL`. A Tread with `P9_DATA_READY` is the readiness request that
 `<n>ready` takes; `P9_DATA_NOWAIT` turns a wait into EAGAIN; any other mark but those of a long write is refused. A poll of
-the terminal itself is therefore true now. It used to say "ready" always.
+the terminal itself is therefore true now. It used to say "ready" always. "Writable" means room for two bytes, for a
+newline becomes two. The mark means elsewhere that a file's bytes may be one message, which the kernel never cuts; a
+terminal's are a row, so with no memory to stage a long request it goes on in smaller ones.
 
 **A Loom read** is one request and cannot ask twice. One that would wait on the caller's controlling terminal is refused
 (EINVAL); with `P9_DATA_NOWAIT` it is asked once, at the submit, and a background one ends with EIO. A ring whose creator

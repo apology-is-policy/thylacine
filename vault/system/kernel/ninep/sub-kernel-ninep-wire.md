@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: [docs/9P-EXTENSIONS.md]
 created: 2026-07-31
-updated: 2026-12-23
+updated: 2026-12-25
 ---
 ## Tlock and Tgetlock (B-3h, 2026-10-29)
 
@@ -140,6 +140,8 @@ signed. `P9_DATA_ENDS` (56: a read of both ends, beside `ASK`), `P9_DATA_REST` (
 52-byte `Udphdr` stands in front), `P9_DATA_READY` (62). The kernel sends a
 marked offset only to a file whose qid carries `QTPOLL` and answers ENOTSOCK for
 any other, so a mark never reaches a server as a position in a file.
+A terminal's slave file takes the same marks but PEEK, ADDR and ENDS
+(PTY-DESIGN 4.2, [[sub-ptyfs]]).
 `P9_DATAGRAM_MAX` is the largest datagram a server takes, chosen so that one
 byte more still fits a frame: the server refuses it, nothing on the way cuts it.
 
