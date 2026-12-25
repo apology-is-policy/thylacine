@@ -22,6 +22,42 @@ needed the operator.
 
 
 ---
+## 2026-12-25 (corona, 00:38Z-01:33Z): the merged accounts boot, and a window that need not have closed
+
+Branch corona/accounts-on-b3k: the memory accounts, the programs that pay, and b3k-on-main f99ac0d7d.
+
+- **While the Mac was main's I read the merge again, as a prosecutor would**: claims, vouchers, the
+  account's pool, mappings, handles, offers, a union's members, exec's commit, DMA, Loom, Weft, and the
+  three programs' halves. No finding in the mechanism. My first reading of the account code printed
+  nothing, because I had named a file that does not exist (kernel/account.c, not memaccount.c); the
+  brief I was writing for the reviewer had the same name in it, and that is how it was noticed.
+- **One finding beside it (S29-468, P3, on main too).** A resize that was refused for want of memory
+  closed the window: SDL's client called it fatal, and libtapestry said Protocol, on which aurora,
+  halcyond's console and bars and gallery gave the surface up. The compositor had kept the old pixels and
+  the offer all along. Limits that refuse make that an ordinary answer. c4364711b: `TapError::NoRoom`, and
+  the window stays the size it is. Host tests and one new mutant; not run in a guest.
+- **The first boot was red in six tests of 3,003**, the same six under both interrupt controllers. Each was
+  the test's own fault (b45db09fb): a slab renamed by the merge, a debugger without the capabilities that
+  it has to have, a counter that answers 0 for shared memory, a voucher forgotten in a sum, a 9P client
+  destroyed and not closed, a mapping without CAP_HW_CREATE. Five of the six had never run: they compiled,
+  and had been read, and were wrong all the same.
+- **The host model of the claims runs over the merged tree** (W/mm2e/mut.py): 15 faults of step (e) and
+  the 41 of step (a) that still mean something, all red. Eight of the old ones no longer found their
+  place in the code; six were moved and two had become faults of step (e).
+- **Then green: 3,003 of 3,003 under both interrupt controllers** (b45db09fb, 20fbc608e, 3ab89bd08), on an
+  image that has none of the new programs. Planted: 96 + 6 faults of the claims and the merge's 3, all seen.
+- **The vouchers' 83 looked red and were not worth it.** Three tests that belonged to no fault were red too. One
+  fault replaced `SKEIN_BLOCK * SKEIN_BLOCK_PAGES + last` in `size / SKEIN_BLOCK * SKEIN_BLOCK_PAGES + last`,
+  and its brackets divided by the whole of it, for every test and not only for its own. So most of the
+  others had failed at the first sum they came to. Planted right, one of the 83 was seen by nobody: a right
+  that does not exist, for which the test had no question (3ab89bd08). The rule: a run whose log has other
+  reds than its own faults says nothing about why the faults were red.
+
+Open: the whole boot with capacity-probe's vouchers, the windows' and the GPU buffers' scenarios, all of
+which need a bake, and the disk has no room for one; round 4 of the audit.
+
+---
+
 ## 2026-12-24 (corona, 22:48Z-22:57Z): GPU buffers are paid for too
 
 The Mac was aux's again. corona/fund-weave is at 66b27c9a8, and nothing of this has booted.
