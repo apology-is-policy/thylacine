@@ -2637,10 +2637,11 @@ pub const T_SRV_PEER_FLAG_CONSOLE_OWNER: u32 = 1 << 1;
 // concurrency lands at v1.x. At v1.0 corvus serves all conns single-
 // threaded via t_poll.
 //
-// Returns the connection Spoor fd (>=0) on success, -1 on:
+// Returns the connection Spoor fd (>=0) on success, -T_E_INTR when a caught note
+// ended the wait, -T_E_AGAIN on a listener that does not wait (t_set_nonblock) when no
+// client stands there, -1 on:
 //   - service_handle is not a KObj_Srv listener
 //   - listener torn down (poster exited / unposted)
-//   - blocked accept woken by signal (v1.x — at v1.0 there are none)
 #[inline(always)]
 pub unsafe fn t_srv_accept(service_handle: i64) -> i64 {
     let mut x0: i64 = service_handle;

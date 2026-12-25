@@ -2181,12 +2181,27 @@ int handle_get_cloexec(struct Proc *p, hidx_t h) {
     return on;
 }
 
+// The /srv listener that slot names, with a hold on its registry (handle_release_obj),
+// or NULL. Its flag stands under the registry's lock, which is taken with this table's
+// given back.
+static struct SrvService *listener_hold_locked(const struct Handle *slot) {
+    if (slot->kind != KOBJ_SRV || !slot->obj ||
+        *(const u64 *)slot->obj != SRV_SERVICE_MAGIC) return NULL;
+    handle_acquire_obj(slot->kind, slot->obj);
+    return (struct SrvService *)slot->obj;
+}
+
+static bool listener_nowait(struct Proc *p, struct SrvService *svc) {
+    bool on = srv_listener_nowait(svc, proc_stripes(p));
+    (void)handle_release_obj(KOBJ_SRV, svc);
+    return on;
+}
+
 // #91-follow (git-stash / non-blocking pipes): O_NONBLOCK is a per-open-file
 // (per-Spoor) status flag -- CNONBLOCK on the Spoor -- unlike FD_CLOEXEC, which
 // is per-fd (the cloexec bitmap above). handle_set_nonblock sets/clears it on
-// the fd's Spoor. A NON-Spoor fd (a KObj) is a no-op SUCCESS: Linux permits
-// F_SETFL on any fd, and only the pipe Dev (devpipe_read/write) acts on the
-// bit. The table lock pins the slot -- and thus the Spoor ref -- across the
+// the fd's Spoor, or on a /srv listener, which is no Spoor and keeps it itself
+// (vote 222). Any other KObj is a no-op SUCCESS: Linux permits F_SETFL on any fd. The table lock pins the slot -- and thus the Spoor ref -- across the
 // mutation, which is a LIFETIME guarantee only (a concurrent close needs the
 // same lock to clear the slot, so the Spoor cannot be freed under us). It does
 // NOT serialize the RMW against other writers: fork SHARES the Spoor with a peer
@@ -2211,7 +2226,12 @@ int handle_set_nonblock(struct Proc *p, hidx_t h, bool on) {
         else if (on)                  spoor_flag_set(s, CNONBLOCK);
         else                          spoor_flag_clear(s, CNONBLOCK);
     }
+    struct SrvService *svc = listener_hold_locked(slot);
     spin_unlock(&t->lock);
+    if (svc) {
+        srv_listener_set_nowait(svc, proc_stripes(p), on);
+        (void)handle_release_obj(KOBJ_SRV, svc);
+    }
     return 0;
 }
 
@@ -2244,7 +2264,13 @@ int handle_get_status_flags(struct Proc *p, hidx_t h,
         if (omode_out)    *omode_out    = s->mode & 3;   // mode is open-time, plain
         if (nonblock_out) *nonblock_out = nonblock_locked(t, h, s);
     }
+    struct SrvService *svc = listener_hold_locked(slot);
     spin_unlock(&t->lock);
+    if (svc) {
+        bool on = listener_nowait(p, svc);
+        if (omode_out)    *omode_out    = 2;             // a socket is open both ways
+        if (nonblock_out) *nonblock_out = on;
+    }
     return 0;
 }
 
@@ -2266,7 +2292,12 @@ int handle_get_status(struct Proc *p, hidx_t h, struct handle_status *out) {
         out->omode    = (u32)s->mode;                        // open-time, plain
         out->nonblock = nonblock_locked(t, h, s);
     }
+    struct SrvService *svc = listener_hold_locked(slot);
     spin_unlock(&t->lock);
+    if (svc) {
+        out->omode    = 2;                                   // a socket is open both ways
+        out->nonblock = listener_nowait(p, svc);
+    }
     return 0;
 }
 

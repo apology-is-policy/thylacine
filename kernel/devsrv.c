@@ -72,6 +72,7 @@ struct SrvRegistry {
     int               ref;            // instance refcount (atomic)
     spin_lock_t       lock;
     u64               last_qid_path;  // the last service qid.path handed out
+    u64               devno;          // of the listeners, which no root's walk reaches
     struct SrvService entries[SRV_MAX_SERVICES];
     struct SrvDomain *domain; // NULL for boot/internal test registries
     struct SrvRegistry *source; // owned boot reference; never exposed
@@ -163,6 +164,7 @@ static void srv_clear_locked(struct SrvService *e) {
     e->ring_msize     = 0;
     e->cape           = false;
     e->remote         = false;
+    e->nowait         = false;
     e->backlog_head   = 0;
     e->backlog_tail   = 0;
     e->backlog_count  = 0;
@@ -246,6 +248,7 @@ struct SrvRegistry *srv_registry_create(void) {
     reg->magic = SRV_REGISTRY_MAGIC;
     spin_lock_init(&reg->lock);
     __atomic_store_n(&reg->ref, 1, __ATOMIC_RELAXED);
+    reg->devno = spoor_next_devno();
 
     // Stamp each entry's permanent type tag, reg back-pointer, and
     // poll-list (the list lock is the all-zero SPIN_LOCK_INIT from
@@ -460,6 +463,7 @@ static int srv_reserve_in(struct SrvRegistry *reg,
     e->ring_msize     = ring_msize;
     e->cape           = cape;
     e->remote         = remote;
+    e->nowait         = false;
     *svc_out = e;
 
     spin_unlock_irqrestore(&reg->lock, s);
@@ -761,20 +765,33 @@ static int accept_cond_is_ready(void *arg) {
 // Sleep returns on death; every exit below releases the pin before the
 // EL0-return die check. With `noted`, a caught note ends the wait too, and sets it
 // with nothing taken (ARCH 8.8.3).
+//
+// A listener that does not wait looks once, in one hold of the lock: there is no sleep
+// to pin, so it answers beside an accepter that waits. `empty` says that is what
+// NULL means.
 static struct SrvConn *srv_accept_wait(struct SrvService *svc, u64 poster_stripes,
-                                       bool *noted) {
+                                       bool *noted, bool *empty) {
     if (!svc || svc->magic != SRV_SERVICE_MAGIC || !svc->reg || !poster_stripes)
         return NULL;
     irq_state_t s = spin_lock_irqsave(&svc->reg->lock);
-    if (svc->state != SRV_STATE_LIVE || svc->poster_stripes != poster_stripes ||
-        svc->accept_active) {
+    if (svc->state != SRV_STATE_LIVE || svc->poster_stripes != poster_stripes) {
+        spin_unlock_irqrestore(&svc->reg->lock, s);
+        return NULL;
+    }
+    struct SrvConn *cn = NULL;
+    if (empty && svc->nowait) {
+        cn = srv_backlog_pop_locked(svc);
+        *empty = cn == NULL;
+        spin_unlock_irqrestore(&svc->reg->lock, s);
+        return cn;
+    }
+    if (svc->accept_active) {
         spin_unlock_irqrestore(&svc->reg->lock, s);
         return NULL;
     }
     svc->accept_active = true;
     spin_unlock_irqrestore(&svc->reg->lock, s);
 
-    struct SrvConn *cn = NULL;
     for (;;) {
         s = spin_lock_irqsave(&svc->reg->lock);
         enum srv_state st = svc->state;
@@ -799,12 +816,47 @@ static struct SrvConn *srv_accept_wait(struct SrvService *svc, u64 poster_stripe
 }
 
 struct SrvConn *srv_accept_blocking(struct SrvService *svc, u64 poster_stripes) {
-    return srv_accept_wait(svc, poster_stripes, NULL);
+    return srv_accept_wait(svc, poster_stripes, NULL, NULL);
 }
 
 struct SrvConn *srv_accept_interruptible(struct SrvService *svc, u64 poster_stripes,
-                                         bool *noted) {
-    return srv_accept_wait(svc, poster_stripes, noted);
+                                         bool *noted, bool *empty) {
+    return srv_accept_wait(svc, poster_stripes, noted, empty);
+}
+
+// The caller's own live post, under reg->lock?
+static bool srv_is_posted_by_locked(const struct SrvService *svc, u64 poster_stripes) {
+    return poster_stripes && svc->state == SRV_STATE_LIVE &&
+           svc->poster_stripes == poster_stripes;
+}
+
+bool srv_listener_nowait(struct SrvService *svc, u64 poster_stripes) {
+    irq_state_t s = spin_lock_irqsave(&svc->reg->lock);
+    bool on = srv_is_posted_by_locked(svc, poster_stripes) && svc->nowait;
+    spin_unlock_irqrestore(&svc->reg->lock, s);
+    return on;
+}
+
+void srv_listener_set_nowait(struct SrvService *svc, u64 poster_stripes, bool on) {
+    irq_state_t s = spin_lock_irqsave(&svc->reg->lock);
+    if (srv_is_posted_by_locked(svc, poster_stripes)) svc->nowait = on;
+    spin_unlock_irqrestore(&svc->reg->lock, s);
+}
+
+// A listener is a socket and not the file /srv/<name>: the registry's listeners have a
+// device number of their own, and in it the post's path. A handle whose post is gone
+// has path 0, which is no post's.
+void srv_listener_stat(struct SrvService *svc, u64 poster_stripes, struct t_stat *out) {
+    for (size_t i = 0; i < sizeof(*out); i++) ((u8 *)out)[i] = 0;
+    irq_state_t s = spin_lock_irqsave(&svc->reg->lock);
+    if (srv_is_posted_by_locked(svc, poster_stripes)) out->qid_path = svc->qid_path;
+    spin_unlock_irqrestore(&svc->reg->lock, s);
+    out->mode     = T_S_IFSOCK | 0666u;
+    out->nlink    = 1;
+    out->devno    = svc->reg->devno;
+    out->blksize  = 4096;
+    out->uid      = PRINCIPAL_SYSTEM;
+    out->gid      = GID_SYSTEM;
 }
 
 struct Spoor *devsrv_make_conn_spoor(struct SrvConn *cn) {

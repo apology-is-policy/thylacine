@@ -277,6 +277,12 @@ struct SrvService {
                                      // and part of the IDENTITY on a
                                      // tombstone rebind, like `cape`.
 
+    bool           nowait;           // the listener's O_NONBLOCK (vote 222).
+                                     // It is the open file's flag, and a post
+                                     // has one: its handle cannot be copied.
+                                     // Under the registry lock; off at every
+                                     // post.
+
     // Accept backlog — a bounded FIFO ring of kernel-minted connections
     // awaiting SYS_SRV_ACCEPT. A client open enqueues one (holding a
     // srvconn_ref); the poster's accept dequeues it (the ref transfers to
@@ -507,11 +513,20 @@ s64 devsrv_open_errno(struct Spoor *c);
 // Caller ownership and one-active-accepter are checked under the registry
 // lock. A concurrent accept returns NULL; the identity pin blocks rebind until
 // the first call unwinds, including tombstone and interrupted-sleep paths.
+struct t_stat;
 struct SrvConn *srv_accept_blocking(struct SrvService *svc, u64 poster_stripes);
 // As above, and a caught note ends the wait: NULL with *noted set, nothing taken
 // (SYS_SRV_ACCEPT, ARCH 8.8.3). *noted is the caller's to initialize.
+// *empty true: the listener does not wait (O_NONBLOCK) and no client stands there.
 struct SrvConn *srv_accept_interruptible(struct SrvService *svc, u64 poster_stripes,
-                                         bool *noted);
+                                         bool *noted, bool *empty);
+
+// The listener as an open file (vote 222). `poster_stripes` is the caller's: a handle
+// whose service was tombstoned may name an entry that is another poster's by now, and
+// must neither read nor write that one's flag. Such a handle is a socket that waits.
+bool srv_listener_nowait(struct SrvService *svc, u64 poster_stripes);
+void srv_listener_set_nowait(struct SrvService *svc, u64 poster_stripes, bool on);
+void srv_listener_stat(struct SrvService *svc, u64 poster_stripes, struct t_stat *out);
 
 // devsrv_make_conn_spoor — wrap an accepted SrvConn in a devsrv connection
 // Spoor (dc='s', pre-opened). The Spoor's read/write route to the SrvConn

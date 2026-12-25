@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/STALK-DESIGN.md", "docs/CORVUS-DESIGN.md"]
 created: 2026-07-31
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## D7 implementation (October 1)
 
@@ -199,9 +199,9 @@ boundary).
 
 **`SYS_SRV_ACCEPT`** (`sys_srv_accept_for_proc`) — the poster's blocking
 accept. Gates: a KObj_Srv handle with `RIGHT_READ` whose obj magic is
-`SRV_SERVICE_MAGIC` (a #844 by-value handle snapshot; the borrow is
-released immediately — the registry entry is registry-owned and outlives
-the handle), PLUS the stripes match `svc->poster_stripes == proc_stripes(p)`
+`SRV_SERVICE_MAGIC` (a #844 by-value handle snapshot, held until the wait is
+over: it pins the registry the entry lies in, as the poster's membership does),
+PLUS the stripes match `svc->poster_stripes == proc_stripes(p)`
 (rejects a stale handle into a tombstoned-and-rebound service). Blocks
 in `srv_accept_interruptible`, which a caught note ends with nothing taken (item 11c;
 `srv_accept_blocking` is the same wait with no such end); wraps the dequeued SrvConn in a pre-opened
@@ -209,6 +209,19 @@ server-endpoint conn Spoor (`devsrv_make_conn_spoor`) installed as a
 KOBJ_SPOOR handle; on any endpoint-build failure the connection is torn
 down so the client wakes with EOF rather than waiting on a server it
 will never reach.
+
+**The listener as an open file (vote 222).** `SYS_FSTAT` on a listener answers
+`S_IFSOCK | 0666` (`srv_listener_stat`): the registry's listeners have a device
+number of their own (`reg->devno`), and the path is the post's `qid_path`, so it is
+neither the file `/srv/<name>` nor another listener. `SYS_SET_NONBLOCK` sets
+`svc->nowait` under the registry lock, `F_GETFL`'s native half reports it with
+ORDWR, and `srv_accept_interruptible` then looks once in one hold of that lock and
+answers `-T_E_AGAIN` when no client stands there. It takes no accept pin, so it answers
+beside a thread that waits. All three compare the caller's stripes with the post's: a
+handle whose post was tombstoned can name an entry that is another poster's by now, and
+neither reads nor writes that one's flag; it is a socket with path 0 that waits. Every
+post starts with the flag off. Tests `devsrv.listener_is_a_socket`,
+`devsrv.listener_nowait`, `devsrv.accept_lifetime`.
 
 **`SYS_SRV_PEER`** (`sys_srv_peer_for_proc`) — the kernel's unforgeable
 "who is on the other end". Resolves the conn Spoor (RIGHT_READ), rejects

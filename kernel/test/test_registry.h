@@ -1723,6 +1723,8 @@ void test_devsrv_stat_native_root(void);
 void test_devsrv_post_gate(void);
 void test_devsrv_cap_post_bounds(void);
 void test_devsrv_accept_lifetime(void);
+void test_devsrv_listener_is_a_socket(void);
+void test_devsrv_listener_nowait(void);
 void test_devsrv_post_basic(void);
 void test_devsrv_tombstone(void);
 void test_devsrv_registry_full(void);

@@ -2973,6 +2973,8 @@ struct test_case g_tests[] = {
     { "devsrv.post_gate",              test_devsrv_post_gate,              false, NULL },
     { "devsrv.cap_post_bounds", test_devsrv_cap_post_bounds, false, NULL },
     { "devsrv.accept_lifetime", test_devsrv_accept_lifetime, false, NULL },
+    { "devsrv.listener_is_a_socket", test_devsrv_listener_is_a_socket, false, NULL },
+    { "devsrv.listener_nowait", test_devsrv_listener_nowait, false, NULL },
     { "devsrv.post_basic",             test_devsrv_post_basic,             false, NULL },
     { "devsrv.tombstone",              test_devsrv_tombstone,              false, NULL },
     { "devsrv.registry_full",          test_devsrv_registry_full,          false, NULL },

@@ -2546,8 +2546,8 @@ s64 sys_close_for_test(struct Proc *p, u64 h) { return sys_close_in(p, h); }
 // implements it except devcap (the /cap elevation leaves); the other slotless
 // Devs (devnull, devzero, devfull, devrandom, devnone) are reached only by a
 // direct attach, since /dev/* fds carry devdev. A slotless Dev answers
-// -T_E_IO. A handle that names no Spoor answers -T_E_BADF, a KOBJ_SRV listener
-// included (the kind gate); a devsrv conn SPOOR (dc='s') serves fstat via
+// -T_E_IO. A /srv listener, which is no Spoor, is a socket (vote 222); a handle of any
+// other kind answers -T_E_BADF. A devsrv conn SPOOR (dc='s') serves fstat via
 // devsrv_stat_native since #957.
 //
 // SYS_LSEEK manipulates the per-Spoor `s64 offset` cursor that SYS_READ /
@@ -2591,6 +2591,17 @@ u64 spoor_file_size(struct Spoor *c) {
     return spoor_file_size_vers(c, NULL);
 }
 
+// The /srv listener that handle h of p names, or NULL. *hh is the snapshot: it holds the
+// registry the service is an entry of, so handle_put waits until the service is done
+// with, over a sleep too.
+static struct SrvService *listener_of_handle(struct Proc *p, hidx_t h, struct Handle *hh) {
+    if (handle_get(p, h, hh) < 0) return NULL;
+    if (hh->kind == KOBJ_SRV && hh->obj && *(const u64 *)hh->obj == SRV_SERVICE_MAGIC)
+        return (struct SrvService *)hh->obj;
+    handle_put(hh);
+    return NULL;
+}
+
 // Inner — kernel-side core (the #37 *_for_proc testable shape): resolve `hraw`
 // in `p`'s handle table and fill a KERNEL `struct t_stat`. Extracted at V-1b so
 // the native handler and the VIVARIUM `fstat` translator share ONE body: the
@@ -2598,8 +2609,9 @@ u64 spoor_file_size(struct Spoor *c) {
 // for a phenotyped and a native caller, which is how I-43 ("shape, never
 // authority") holds by construction rather than by review.
 //
-// Returns 0, -T_E_BADF for a handle that names no Spoor (empty, closed, out of
-// range, or another kind), or the Dev's refusal mapped as stalk's err_code maps
+// Returns 0, -T_E_BADF for a handle that names neither a Spoor nor a /srv listener
+// (empty, closed, out of range, or another kind), or the Dev's refusal mapped as
+// stalk's err_code maps
 // it, so fstat and stat answer one object's failure alike: a real -errno in
 // [-4095,-2] crosses as itself, and the generic -1 (no stat_native slot, or a
 // Dev's flat failure -- the value a server EPERM also arrives as) reads -T_E_IO.
@@ -2627,12 +2639,19 @@ s64 sys_fstat_for_proc(struct Proc *p, u64 hraw, struct t_stat *out_k) {
     // file now reveals its metadata -- is ACCEPTED by the POSIX/Plan 9
     // fd-passing precedent (a passed fd conveys fstat; the endower chose to
     // pass it; rights-stripping bounds read/write/transfer, never metadata
-    // secrecy). Kind-gate only (KOBJ_SPOOR; rejects KOBJ_SRV) -- the
+    // secrecy). Kind-gate only (KOBJ_SPOOR, or a /srv listener below) -- the
     // SYS_LSEEK rights-0 precedent. #844: c is REF-HELD; spoor_clunk on
     // every exit -- the ref keeps c alive across the (possibly blocking)
     // dev->stat_native.
     struct Spoor *c = sys_lookup_rw_handle(p, sys_hidx_arg(hraw), 0);
-    if (!c)                                           return -(s64)T_E_BADF;
+    if (!c) {
+        struct Handle hh;
+        struct SrvService *svc = listener_of_handle(p, sys_hidx_arg(hraw), &hh);
+        if (!svc)                                     return -(s64)T_E_BADF;
+        srv_listener_stat(svc, proc_stripes(p), out_k);
+        handle_put(&hh);
+        return 0;
+    }
 
     int sr = spoor_stat_native(c, out_k);
     spoor_clunk(c);
@@ -9977,9 +9996,9 @@ static s64 sys_torpor_wake_handler(u64 addr_va, u64 count_raw) {
     return sys_torpor_wake_for_proc(t->proc, addr_va, (u32)count_raw);
 }
 
-// Read only slot metadata under the existing handle-table lock. No object
-// reference, capability, or rights are acquired; allocation pressure cannot
-// turn a live descriptor into an invalid one. Range-check before narrowing.
+// Read only slot metadata under the existing handle-table lock. No capability or
+// rights are acquired, no object reference outlives the call, and allocation pressure
+// cannot turn a live descriptor into an invalid one. Range-check before narrowing.
 static s64 sys_handle_flags_get_in(struct Proc *p, u64 hraw) {
     if (hraw >= (u64)HANDLE_NUMBER_MAX) return -(s64)T_E_BADF;
     struct handle_status st;
@@ -13054,7 +13073,9 @@ static s64 sys_wait_pid_handler(u64 want_pid_u, u64 flags_u, u64 status_out_va) 
 // kernel already bound). The connection transport is kernel-created and
 // kernel-owned throughout (invariant C-23).
 //
-// Returns the connection handle (hidx ≥ 0) on success, -1 on failure.
+// Returns the connection handle (hidx ≥ 0) on success, -T_E_INTR when a caught note
+// ended the wait, -T_E_AGAIN when the listener does not wait (SYS_SET_NONBLOCK) and no
+// client stands there, -1 on any other failure.
 VISIBLE_IF_KERNEL_TESTS
 int sys_srv_accept_for_proc(struct Proc *p, hidx_t service_h) {
     if (!p) return -1;
@@ -13063,36 +13084,32 @@ int sys_srv_accept_for_proc(struct Proc *p, hidx_t service_h) {
     // obj is a service registry entry. The first u64 discriminates a
     // service object (SRV_SERVICE_MAGIC) from a connection object
     // (SRV_CONN_MAGIC) — accept requires a service.
-    // #844: snapshot the slot (closes the torn-read TOCTOU vs a sibling close).
-    // The KOBJ_SRV service obj is registry-owned (tombstoned at poster exit,
-    // never freed by handle close -- handle_release_obj for it is a no-op), so
-    // svc stays valid after handle_put; release the borrow immediately.
+    // The service is an entry of its registry, and the snapshot holds the registry: it
+    // goes back only when the wait below is over, as poll's does. (The poster's own
+    // membership holds it as well, up to its last thread's exit.)
     struct Handle hh;
-    if (handle_get(p, service_h, &hh) < 0)              return -1;
-    if (hh.kind != KOBJ_SRV ||
-        (hh.rights & RIGHT_READ) != RIGHT_READ ||
-        !hh.obj ||
-        *(const u64 *)hh.obj != SRV_SERVICE_MAGIC) {
+    struct SrvService *svc = listener_of_handle(p, service_h, &hh);
+    if (!svc)                                           return -1;
+    if ((hh.rights & RIGHT_READ) != RIGHT_READ) {
         handle_put(&hh);
         return -1;
     }
-    struct SrvService *svc = (struct SrvService *)hh.obj;
-    handle_put(&hh);
 
     // Poster gate: only the Proc currently posting this service may accept
     // its connections. Holding the service handle is already evidence; the
     // stripes match additionally rejects a stale handle into a service
     // that was tombstoned and rebound by a different poster.
-    u64 caller = proc_stripes(p);
-    if (caller == 0)                                    return -1;
-
+    // (A caller without stripes is nobody's poster, and is refused there.)
+    //
     // Block until a connection is on the backlog. NULL means the service
     // stopped being LIVE while we blocked (the poster exited / a test
     // reset the registry) — fail closed. Or a caught note ended the wait with
-    // nothing taken (ARCH 8.8.3).
-    bool noted = false;
-    struct SrvConn *cn = srv_accept_interruptible(svc, caller, &noted);
+    // nothing taken (ARCH 8.8.3), or the listener does not wait.
+    bool noted = false, empty = false;
+    struct SrvConn *cn = srv_accept_interruptible(svc, proc_stripes(p), &noted, &empty);
+    handle_put(&hh);
     if (noted) return -(int)T_E_INTR;
+    if (empty) return -(int)T_E_AGAIN;
     if (!cn) return -1;
 
     // Wrap the accepted SrvConn in a devsrv connection Spoor — corvus's

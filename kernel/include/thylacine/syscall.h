@@ -427,6 +427,9 @@ enum {
     // Gated to the service's poster — the caller must hold the service
     // handle AND its stripes must match the registry entry's poster.
     //
+    // A listener that does not wait (SYS_SET_NONBLOCK) answers at once: -T_E_AGAIN
+    // when no client stands there. A caught note ends a wait with -T_E_INTR.
+    //
     // Returns the connection handle (hidx ≥ 0) on success, -1 on:
     //   - service_handle is not a KObj_Srv service handle the caller holds
     //   - the caller is not the service's current poster
@@ -1053,8 +1056,8 @@ enum {
     // bounds read/write/transfer, never metadata secrecy).
     //
     // Returns 0 on success (out_stat populated), or:
-    //   - -T_E_BADF: spoor_fd names no Spoor (empty, closed, out of range, or
-    //     another kind -- a KOBJ_SRV listener)
+    //   - -T_E_BADF: spoor_fd names no Spoor and no /srv listener, which is a
+    //     socket (empty, closed, out of range, or another kind)
     //   - -T_E_FAULT: stat_va outside the user-VA bound / unmapped at store time
     //   - the Dev's refusal: its -errno when in [-4095,-2] (dev9p carries the
     //     server's), else -T_E_IO (no stat_native slot, or a flat Dev failure);
@@ -2478,7 +2481,7 @@ enum {
     // handle to that open file shares it, as Unix has it -- except on an end of a
     // hypha, where it is the handle's: a duplicate and a fork's child start with a
     // copy, a file handed over at a spawn or by SYS_CLAIM starts waiting, and no
-    // holder can change another's.
+    // holder can change another's. A /srv listener keeps it too, for SYS_SRV_ACCEPT.
     SYS_SET_NONBLOCK = 123,
 
     // B-1a -- the permission ceiling (ARCH 6.5 "The permission ceiling",
