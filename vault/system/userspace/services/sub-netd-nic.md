@@ -12,7 +12,7 @@ hazards: [haz-driver-panic-dos]
 abis: []
 design: ["docs/NET-DESIGN.md", "docs/NET-THROUGHPUT.md", "docs/NET-CLOSE-DESIGN.md"]
 created: 2026-07-31
-updated: 2026-12-23
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -44,9 +44,8 @@ admission or a TIME-WAIT one fails to. See
   (`Error::NoMatch`). Then `VirtioNetPci::open()` (claim + BAR map +
   VIRTIO init — [[sub-netdev]], audited at net-1).
 - **`NetD::serve(self, res)`** — never returns on success. Ordering
-  contract (each step gates the next): DHCP lease (bounded; FAIL exits
-  non-zero → the warden's bounded restart, then soft give-up — the box
-  boots without `/net`) → `Net::new` + `enable_loopback` → the selftest
+  contract: `Net::new` → `Net::first_lease` (5 s at most; without a lease the
+  start goes on and the client goes on asking) → `enable_loopback` → the selftest
   battery (PASS/FAIL boot lines). The resident-lo and TCP-retirement FAILs end
   netd; the others log and proceed ([[seam-242-selftest-nonfatal]]). Since
   2026-09-24, any of them fails the `tools/test.sh` boot gate, which keys on
@@ -68,31 +67,43 @@ one `&mut self`. `capabilities()` reports `Medium::Ethernet` and
 `max_transmission_unit = netdev::MAX_FRAME` — the largest L2 frame
 `nic.send` accepts, so smoltcp never builds a frame the NIC would drop
 and the derived IP MTU (`MAX_FRAME − 14`) is exact. `TxToken::consume`
-clamps `len` to `MAX_FRAME`. `transmit()` is None while the TX ring is full
-(`can_send`, which reclaims first), so what would leave stays in its socket until
-the next pass; only the answer to a frame, whose token comes with it, can still
-find the ring full and is dropped. Until 2026-12-23 every frame past the sixteenth
-of a burst was, when the host was slower than the pass, and TCP had to send it again.
-The next pass begins with the socket that found no room (smoltcp patch 0005): from the
-first of the set again, sixteen senders would keep every later socket from sending.
-Meanwhile the loop looks again after 1 ms, held request or not (`delay_ms`).
+clamps `len` to `MAX_FRAME`. `transmit` gives no token while the TX ring is
+full (`VirtioNetPci::can_send`), so a packet that finds no room stays with its
+socket, and the next pass goes on there (smoltcp patch 0005). Only the answer
+to a frame just received can meet a full ring and be dropped: the peer asks
+again. Until 2026-12-25 `transmit` never refused, and what a pass sent beyond
+the ring's 16 frames was gone, though the stack counted it as sent.
 
-**DHCP bring-up.** A bounded sleep-poll loop (`POLL_MS`=10 ×
-`MAX_POLLS`=500 ≈ 5 s fail-closed backstop; slirp answers in a few
-polls): `iface.poll` + drain the `dhcpv4::Socket` for
-`Event::Configured`, then install the address + default route and fold
-the lease into the `IfConfig` snapshot (address/prefix/gateway/primary
-resolver + `dynamic=true`) — the net-4c "lease into ipifc/ndb" path. A router no
-machine can be (`server::is_host`) is dropped: smoltcp panics at the first packet for it. The
+**DHCP bring-up.** `Net::first_lease` is the resident loop in small: the same
+`poll` and `poll_dhcp`, with a rest of 10 ms (none while frames wait), for
+`FIRST_LEASE_MS` (5 s) at most. slirp answers in a few passes. A network
+whose server is slow, silent or wrong is no reason to have no `/net`: loopback
+and an address set by hand work without it. Until 2026-12-25 netd ended there, and
+after four starts the warden gave up. `poll_dhcp` installs the address + default route
+and folds the lease into the `IfConfig` snapshot (address/prefix/gateway/primary
+resolver + `dynamic=true`) — the net-4c "lease into ipifc/ndb" path. The
 interface seed (`config.random_seed`, the source of the DHCP and DNS transaction
 ids and of TCP's initial sequence numbers) comes from the kernel CSPRNG, and
 netd does not start without it. The call needs `CAP_CSPRNG_READ`, which the
 warden confers on a driver whose manifest says `caps = ["csprng"]`. Until
 2026-12-22 the manifest did not say it and the refusal was dropped, so the seed was
 0 on every boot of every device; host tests could not see it, since their stand-in
-for the call always answers.
+for the call always answers. The programs that want `/net` wait meanwhile, and the
+warden gives a start 10 s (`READY_WAIT_MS`): the 5 s and the battery have to fit.
 
-**DHCP re-apply (the resident twin — #293-adjacent, landed with it).**
+**A pass has an end.** `Net::poll` takes at most `INGRESS_STEPS` (64) frames from the card
+and sends at most `EGRESS_STEPS` (32) packets a socket. `Net::hurry_ms` says how soon the
+card needs the next one: at once when there may be more, after 1 ms when it refused a packet,
+for what it refused is no timer of the stack's. The refusal is noted where it happens (`Card`,
+around the device for the egress of a pass): a card asked afterwards may have room again, and
+what is left would wait for the next timer. A card that takes nothing is asked again after as
+long as it has taken nothing (`Net.stuck_since`), at most 50 ms (`CARD_STUCK_MS`): by the
+clock, because passes come as often as programs ask. `Net::rest_ms` takes the smaller of that
+and the time the stack and the waiting programs need, so a card that is stuck slows nobody on
+the loopback; what the answers of this pass left to send is looked at after 1 ms. `Clients`
+asks it. The loop serves the programs in between. Until 2026-12-25 a pass went on while frames came, so
+whoever sent them faster than netd took them kept every program waiting.
+
 **Neighbours.** netd builds smoltcp patched (`usr/ports/smoltcp/patches`, applied by
 `tools/patch-crates.py`; the crate in `third_party/rust` stays as published). The
 published one asks for a hardware address once a second for the WHOLE interface, and the
@@ -108,6 +119,7 @@ at most. The cache itself holds 256 neighbours (`iface-neighbor-cache-count-256`
 manifests: a host test compares them), one for each conversation; with the crate's eight,
 nine busy peers on one network push each other out, and each then waits out its second.
 
+**DHCP re-apply (the resident twin — #293-adjacent, landed with it).**
 The DHCP socket stays in the set, and smoltcp drives the RENEW/REBIND
 exchange inside `iface.poll` — but the resulting `Configured`/
 `Deconfigured` EVENTS are only delivered via the socket's `poll()`, and
@@ -121,6 +133,31 @@ auto-renews (no event — a no-op there), but a real DHCP server's expiry
 would otherwise kill the link at T1. `dhcp_renew` (the `ipifc` `renew`
 ctl verb → `ipconfig renew`) forces a fresh DISCOVER by resetting the
 client; the next `poll_dhcp` re-applies the result.
+
+**A lease this machine cannot take** (`server::is_ours`: its address is no one
+machine's, or is the network's own) is refused and said so on the console. The address
+from before is given up with it, because the client knows only the new lease and nobody
+would tell of the old one's end, and the client asks anew. An address set by hand is no
+lease's and stays (`lease_gone`), here and when a lease ends. A router packets cannot go by (`server::is_gate`) is dropped from an
+otherwise good lease: smoltcp panics at the first packet for one that is no host.
+
+**No answer sets the pace of the questions** (smoltcp patch 0009). After a NAK, a refusal
+or the end of a lease the next DISCOVER goes no sooner than the client's `discover_timeout`
+(10 s) after the last one. Before, a server that offered and then said no, or gave leases of
+0 seconds, had an answer to every question and a question for every answer. An OFFER is taken
+only for a DISCOVER that went (`DiscoverState.asked`): the number of the last REQUEST fitted
+one too, so a server could answer each REQUEST with a no and the next offer. A lease is
+renewed ten seconds after it was given at the soonest (`MIN_RENEW_DURATION`), or after half of
+a shorter one, whatever the server says of the time. An ACK or a NAK is an answer only while a
+REQUEST stands (`RenewState.asked`): the first one's number was broadcast, and until the
+renewal whoever had heard it could end the lease or change the address. `renew` by hand is due
+at once. A DISCOVER sent again keeps its number, and so does the REQUEST after an OFFER, so
+that a start, which asks once a second, takes the answer of a server that needs longer than
+that; a renewal sent again, a minute later or more, has a new one.
+
+**An address set by hand ends the client** (`dhcp_stop`, by `add` and `remove`): it stays
+until somebody writes `renew`, which makes a new one. Before, the end of a lease from
+hours ago took it away.
 
 **The resident serve loop** (the order is load-bearing — it IS the
 no-lost-wakeup argument, see Concurrency). `main.rs` holds the network and the
@@ -161,8 +198,8 @@ wait: the passes of step 3 skipped a full Conn, and `service` filled it again be
 they came round.
 
 **The poll-cadence policy (#221 trim / the in-code #291 constant).**
-The `t_poll` timeout is smoltcp's `poll_delay` hint clamped into one of
-two bands: with NO pending probe, `[IDLE_POLL_MIN_MS=50,
+The `t_poll` timeout (`Net::rest_ms`, server.rs) is smoltcp's `poll_delay`
+hint clamped into one of two bands, or `hurry_ms` where that is sooner: with NO pending probe, `[IDLE_POLL_MIN_MS=50,
 IDLE_POLL_MAX_MS=1000]` (idle netd wakes ~1/s; ≤50 ms RX latency under
 load); with ANY pending probe (a deferred read/readiness/accept/
 connect/weftio on any Conn), `[1, ACTIVE_POLL_MAX_MS=2]`. The active
@@ -202,9 +239,9 @@ round-trip is not a sound boot gate.
   `NicTxToken<'a> { nic: &'a mut VirtioNetPci }` — the phy tokens.
 - The loop locals: `conns: Vec<server::Conn>` (the accepted 9P
   connections) + `pollfds: [TPollFd; 1 + MAX_CONNS]` (listener first).
-- Constants: `VIRTIO_ID_NET=1`, `ETHERNET_HEADER=14`, `POLL_MS=10`,
-  `MAX_POLLS=500`, `IDLE_POLL_MIN_MS=50`, `IDLE_POLL_MAX_MS=1000`,
-  `ACTIVE_POLL_MAX_MS=2`.
+- Constants: `VIRTIO_ID_NET=1`, `ETHERNET_HEADER=14`. Those of the delay
+  (`IDLE_POLL_MIN_MS=50`, `IDLE_POLL_MAX_MS=1000`, `ACTIVE_POLL_MAX_MS=2`) are
+  server.rs's, beside `Net::rest_ms`.
 
 ## Concurrency
 
@@ -240,15 +277,19 @@ The serve loop is the whole concurrency story:
 - **Fail-closed post**: a `post_srv_net` failure (most likely a missing
   `MAY_POST_SERVICE`) means no READY — the warden logs gave-up and the
   box boots without `/net`, never with a half-up netd.
-- **Bounded bring-up**: the DHCP loop cannot hang (wall-bounded); a
-  no-lease boot exits non-zero (restart-then-soft-give-up).
+- **Bounded bring-up**: the wait for a lease ends by the clock, each pass in it is
+  bounded like any other, and a boot without a lease serves. The client asks once a second
+  in it (`FIRST_LEASE_ASK`): its own ten seconds are more than the start waits, and one lost
+  frame would be a start without a lease. joey leaves its `/net` probes out where the
+  address is not the one QEMU gives, and `tools/test.sh` fails such a boot.
 
 ## Error paths
 
 - `probe`: mis-bind → `Error::NoMatch`; NIC open failure →
   `Error::Hardware` (both logged).
-- `serve`: no DHCP lease after the bound → `Error::Hardware`;
-  `post_srv_net` Err → `Error::Hardware` (no READY).
+- `serve`: `post_srv_net` Err → `Error::Hardware` (no READY); no random numbers, the same.
+  No lease is no error: a line on the console, and the probes of what lies beyond the card
+  are left out.
 - `Clients::take`: a handle that cannot be made non-blocking is closed again.
 - Loop: a Conn whose peer is full is asked for room (`T_POLLOUT`) instead of requests;
   after a pass that left frames behind the poll does not wait. `t_poll` rc<0 → backoff sleep + continue (never exit, never
@@ -306,12 +347,6 @@ On any change, prosecute:
 
 ## Caveats
 
-- **A stale in-code comment**: the bring-up comment above `Net::new`
-  ("the resident loop does NOT re-drain the dhcp Configured event …
-  a DHCP renewal re-application is a v1.x seam") predates the #293-era
-  `poll_dhcp` re-apply pass and is now wrong in both claims; the loop
-  comment at the `poll_dhcp` call site is the accurate one. Fix on the
-  next main-track netd touch.
 - The commit that landed the cadence trim is titled `netd #221` while
   the in-code constant comment says `#291` — two task numbers for the
   same facet family (the kernel pump half stayed #221 and remains open:
@@ -350,8 +385,9 @@ battery + the DHCP bring-up.
 
 ## Tests
 
-No host tests (netd is a `no_std` aarch64 bin — the named
-[[seam-netd-host-tests]]). The in-guest roster, asserted as boot lines
+On the host, `tools/host-tests/netd` compiles the server and drives its `Net`
+([[sub-netd-server]]); main.rs itself, the driver and the loop, has none. The in-guest
+roster, asserted as boot lines
 every boot: `net-3d loopback E2E` · `net-8a resident lo E2E` ·
 `net-6a recv-blocking E2E` · `net-6a-3 echo E2E` · `net-6b ready E2E` ·
 `net-4c ipifc E2E` · `#293 connect-sweep selftest` · `dial-verdict

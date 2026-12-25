@@ -94,7 +94,7 @@ void *kmem_cache_alloc(struct kmem_cache *c, unsigned flags);
 #ifdef KERNEL_TESTS
 // Refuse the calling thread's allocation from the cache named `name`, or from one of its
 // kinds (`name` "vma": also "vma-block"), once, after `skip` that succeed. "kmalloc-large"
-// names kmalloc's requests above SLUB_MAX_OBJECT_SIZE, which no cache serves, and all of
+// names what no cache serves: kmalloc's requests above SLUB_MAX_OBJECT_SIZE, and
 // kmalloc_user's. Another thread's allocations are not touched.
 void kmem_cache_test_refuse(const char *name, u32 skip);
 // Whether the refusal fired. Disarms it either way.

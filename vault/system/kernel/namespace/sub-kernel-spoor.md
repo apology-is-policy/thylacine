@@ -337,9 +337,9 @@ here and conclude the answer is "nowhere".
 `spoor_alloc` returns NULL on a NULL Dev or SLUB exhaustion; every
 caller must handle it, and the walk syscalls do (a clone failure
 clunks the source and returns -1). `walkqid_alloc` returns NULL on a
-negative count or OOM, and for the latter records `ENOMEM` as the walk's reason
-([[sub-kernel-dev]], `dev_walk_failed`): most Devs answer NULL for it and say nothing, which a
-caller would read as a name that is not there (`stalk.no_memory_is_no_miss`). `spoor_stat_native` returns -1 when the Spoor,
+negative count or OOM, and for the latter records `ENOMEM` for the walk that asked
+(`dev_walk_failed`, [[sub-kernel-dev]]): without it a Dev's NULL reads as "no such name"
+(`stalk.no_memory_is_said`, `stalk.no_memory_is_no_miss`). `spoor_stat_native` returns -1 when the Spoor,
 the output buffer, or the Dev's `stat_native` slot is absent — the
 NULL-slot arm that makes an fstat on a slotless Dev fail, which has
 been a live bug class twice ([[sub-kernel-dev]], Caveats) — and

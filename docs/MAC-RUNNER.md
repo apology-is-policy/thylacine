@@ -1126,10 +1126,12 @@ press reaches the device tree's `gpio-keys` node, `KEY_POWER` on the PL061
 - A new guest power-key driver, warden-bound to the PL061, turns the press into an orderly
   shutdown. Power control therefore rides no interop file and needs no interop line.
 - The shutdown is Plan 9's (vote M16). The driver starts `fshalt`, a userspace program that
-  stops the services, syncs and halts stratumd, then writes `off` to a kernel control file
-  that only the host owner can open. `off` powers the machine off (PSCI `SYSTEM_OFF`) and
-  `reboot` restarts it (PSCI `SYSTEM_RESET`), as Plan 9's `/dev/reboot` is the host owner's
-  alone. A shutdown asked from the guest's own shell takes the same path.
+  stops the services, syncs and halts stratumd, then writes `off` to a kernel control file,
+  `/ctl/power`. `off` powers the machine off (PSCI `SYSTEM_OFF`) and `reboot` restarts it
+  (PSCI `SYSTEM_RESET`). The file opens for writing to the host owner, as Plan 9's
+  `/dev/reboot` does, and to a holder of `CAP_POWER`, a right of its own for the driver and
+  `fshalt` (vote M124). `docs/POWER-DESIGN.md` has all of it, and in its section 9 what is
+  still open.
 - If the guest has not powered off within a bound the app chooses, the app asks the person
   before it stops QEMU.
 

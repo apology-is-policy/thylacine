@@ -14,6 +14,7 @@ pub const MAX_PASS_LEN: usize = 256;
 pub const MAX_CONNS: usize = 8;
 
 pub mod founding;
+pub mod limit;
 pub mod secret;
 pub mod sessions;
 pub mod store;

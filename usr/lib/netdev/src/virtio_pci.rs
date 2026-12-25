@@ -225,8 +225,8 @@ pub enum PciOpenError {
 // =============================================================================
 
 /// A claimed + initialized virtio-net-pci device. The API mirrors
-/// `crate::virtio::VirtioNet` exactly (`send` / `poll_rx` / `drain_tx` /
-/// `wait_irq` / `mac` / `link_up`); only the transport underneath differs.
+/// `crate::virtio::VirtioNet` (`send` / `poll_rx` / `drain_tx` / `wait_irq` /
+/// `mac` / `link_up`) and has `can_send` besides; the transport underneath differs.
 pub struct VirtioNetPci {
     // RAII handles. Held for the driver's lifetime; their `Drop` runs AFTER
     // `VirtioNetPci::drop` quiesces the device (Rust runs the outer drop before
