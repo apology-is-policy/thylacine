@@ -119,10 +119,17 @@ WAIT NEVER RE-ARMS. This separates sleeping from the authority-bearing operation
 and prevents the current implicit wait/unmask bug. Duplicate, stale, wrong-mode
 and cross-endpoint tickets fail without changing state. Sequence wrap is a
 terminal endpoint error, not ABA reuse. Count saturation is explicit and cannot
-alias an errno. Readiness is derived from a pending event; implement real poll
-readiness for these endpoints if exposed as pollable, with registration-before-
-check and close wakeups. Do not add an AsFd implementation over a non-pollable
-handle again.
+alias an errno.
+
+`poll` takes the endpoint (operator vote, 2026-12-25; ARCHITECTURE section 23.3).
+POLLIN means that WAIT would return a ticket at once, POLLERR that the endpoint
+has faulted and POLLHUP that it is revoked. It is derived from the endpoint's
+state under its lock, in the step that registers the hook, so no delivery falls
+between. A ticket held back until a time (`retry`, `cooldown`) is not ready
+before then, and the poll ends its sleep at that time. A poll spends no ticket
+and arms nothing: the driver polls, WAITs for the ticket it was told of, drains,
+acknowledges and COMPLETEs. One poll at a time, beside one WAIT, because the
+wake runs in the interrupt handler and must have a bound.
 
 Drivers may coalesce multiple device queues onto one MSI-X entry. Initial
 Nocturne uses one config/control/TX/RX event endpoint; Tapestry's GPU uses one

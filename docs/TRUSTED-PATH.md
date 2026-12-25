@@ -292,6 +292,17 @@ way. Rejected:
 - restarting Lictor and Tapestry after READY, which is a change to warden, and
   rebuilding the GPU state after a restart is unproven.
 
+**How the owner learns of a change** (operator vote, 2026-12-25). The seat's phase
+moves without the owner: Corvus posts a frame or ends the episode, a participant
+dies, a deadline passes. The owner used to ask for the status every 10 ms, day and
+night. It now polls `/dev/seat` beside its connections (ARCHITECTURE section 23.3).
+The file is ready while SEAT_STATUS or SEAT_CLIENT would tell the owner something
+it has not been told. The kernel still applies a deadline only when it is asked, so
+the file is also ready at the phase's deadline, and a sleeping owner wakes to ask.
+Only the seat service can open the file, and each
+poll checks that again. It carries no content: what changed is asked for with the
+calls above, whose checks are unchanged.
+
 **Where the episode runs** (operator vote 37, 2026-11-02). Both SAKs post Corvus
 the same `sak` note, and Corvus used to read the medium off the seat's phase:
 normal meant serial. A seat can reach normal between a graphical SAK's note and
