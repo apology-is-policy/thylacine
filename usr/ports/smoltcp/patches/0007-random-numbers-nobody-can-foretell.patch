@@ -1,0 +1,155 @@
+Random numbers that nobody can foretell from the ones they saw.
+
+They came from a generator of 64 bits of state with public constants, which gives out half of
+its state at a time. Every server this machine calls sees some of them, as sequence numbers;
+two or three in a row fix the state, and with it the number and the port of the next DNS
+question and the sequence numbers of the connections to others. A forged answer or a forged
+segment then needs no guess. Now it is ChaCha20's key stream under a key of 256 bits.
+
+0.14.0 is the same.
+
+diff -ruN -x *.orig a/src/iface/interface/mod.rs b/src/iface/interface/mod.rs
+--- a/src/iface/interface/mod.rs	2026-12-25 00:03:48
++++ b/src/iface/interface/mod.rs	2026-12-25 00:03:48
+@@ -157,8 +157,9 @@
+     /// It is strongly recommended that the random seed is different on each boot,
+     /// to avoid problems with TCP port/sequence collisions.
+     ///
+-    /// The seed doesn't have to be cryptographically secure.
+-    pub random_seed: u64,
++    /// Nobody else may know it: from it come the numbers that a forged segment or a forged
++    /// answer to a DNS question would have to carry.
++    pub random_seed: [u8; 32],
+ 
+     /// Set the Hardware address the interface will use.
+     ///
+@@ -176,7 +177,7 @@
+ impl Config {
+     pub fn new(hardware_addr: HardwareAddress) -> Self {
+         Config {
+-            random_seed: 0,
++            random_seed: [0; 32],
+             hardware_addr,
+             #[cfg(feature = "medium-ieee802154")]
+             pan_id: None,
+diff -ruN -x *.orig a/src/iface/rpl/trickle.rs b/src/iface/rpl/trickle.rs
+--- a/src/iface/rpl/trickle.rs	2026-12-25 00:03:48
++++ b/src/iface/rpl/trickle.rs	2026-12-25 00:03:48
+@@ -172,7 +172,7 @@
+ 
+     #[test]
+     fn trickle_timer_intervals() {
+-        let mut rand = Rand::new(1234);
++        let mut rand = Rand::new([12; 32]);
+         let mut now = Instant::ZERO;
+         let mut trickle = TrickleTimer::default(now, &mut rand);
+ 
+@@ -200,7 +200,7 @@
+ 
+     #[test]
+     fn trickle_timer_hear_inconsistency() {
+-        let mut rand = Rand::new(1234);
++        let mut rand = Rand::new([12; 32]);
+         let mut now = Instant::ZERO;
+         let mut trickle = TrickleTimer::default(now, &mut rand);
+ 
+@@ -234,7 +234,7 @@
+ 
+     #[test]
+     fn trickle_timer_hear_consistency() {
+-        let mut rand = Rand::new(1234);
++        let mut rand = Rand::new([12; 32]);
+         let mut now = Instant::ZERO;
+         let mut trickle = TrickleTimer::default(now, &mut rand);
+ 
+diff -ruN -x *.orig a/src/rand.rs b/src/rand.rs
+--- a/src/rand.rs	2026-12-25 00:03:48
++++ b/src/rand.rs	2026-12-25 00:03:49
+@@ -1,27 +1,74 @@
+ #![allow(unsafe_code)]
+ #![allow(unused)]
+ 
++/// ChaCha20's key stream (RFC 8439) under a key nobody else knows: whoever saw any of these
++/// numbers cannot tell the others.
+ #[derive(Debug)]
+ pub(crate) struct Rand {
+-    state: u64,
++    key: [u32; 8],
++    /// The next block's number.
++    block: u64,
++    words: [u32; 16],
++    /// How many of `words` were given out.
++    used: usize,
+ }
+ 
+ impl Rand {
+-    pub(crate) const fn new(seed: u64) -> Self {
+-        Self { state: seed }
++    pub(crate) const fn new(seed: [u8; 32]) -> Self {
++        let mut key = [0; 8];
++        let mut i = 0;
++        while i < 8 {
++            let at = i * 4;
++            key[i] = u32::from_le_bytes([seed[at], seed[at + 1], seed[at + 2], seed[at + 3]]);
++            i += 1;
++        }
++        Self {
++            key,
++            block: 0,
++            words: [0; 16],
++            used: 16,
++        }
+     }
+ 
+-    pub(crate) fn rand_u32(&mut self) -> u32 {
+-        // sPCG32 from https://www.pcg-random.org/paper.html
+-        // see also https://nullprogram.com/blog/2017/09/21/
+-        const M: u64 = 0xbb2efcec3c39611d;
+-        const A: u64 = 0x7590ef39;
++    fn refill(&mut self) {
++        let mut first = [0; 16];
++        // "expand 32-byte k"
++        first[..4].copy_from_slice(&[0x61707865, 0x3320646e, 0x79622d32, 0x6b206574]);
++        first[4..12].copy_from_slice(&self.key);
++        first[12] = self.block as u32;
++        first[13] = (self.block >> 32) as u32;
++        let mut x = first;
++        let mut quarter = |a: usize, b: usize, c: usize, d: usize| {
++            for (left, right) in [(16, 12), (8, 7)] {
++                x[a] = x[a].wrapping_add(x[b]);
++                x[d] = (x[d] ^ x[a]).rotate_left(left);
++                x[c] = x[c].wrapping_add(x[d]);
++                x[b] = (x[b] ^ x[c]).rotate_left(right);
++            }
++        };
++        for _ in 0..10 {
++            quarter(0, 4, 8, 12);
++            quarter(1, 5, 9, 13);
++            quarter(2, 6, 10, 14);
++            quarter(3, 7, 11, 15);
++            quarter(0, 5, 10, 15);
++            quarter(1, 6, 11, 12);
++            quarter(2, 7, 8, 13);
++            quarter(3, 4, 9, 14);
++        }
++        for (word, (x, first)) in self.words.iter_mut().zip(x.iter().zip(first)) {
++            *word = x.wrapping_add(first);
++        }
++        self.block += 1;
++        self.used = 0;
++    }
+ 
+-        let s = self.state.wrapping_mul(M).wrapping_add(A);
+-        self.state = s;
+-
+-        let shift = 29 - (s >> 61);
+-        (s >> shift) as u32
++    pub(crate) fn rand_u32(&mut self) -> u32 {
++        if self.used == self.words.len() {
++            self.refill();
++        }
++        self.used += 1;
++        self.words[self.used - 1]
+     }
+ 
+     pub(crate) fn rand_u16(&mut self) -> u16 {

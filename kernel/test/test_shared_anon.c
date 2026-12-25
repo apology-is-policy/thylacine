@@ -905,3 +905,53 @@ void test_shared_anon_node_leftovers_refunded(void) {
     TEST_EXPECT_EQ(d1, d0 + 4u, "the payer pays the record");
     TEST_EXPECT_EQ(dc, c0 + 1u, "the child paid its one leaf");
 }
+
+// The hand-over is one walk of the mappings, however many the new payer has cut its view
+// into, and every leaf it had paid for is refunded.
+#define SA_HELD   1100u
+#define SA_CUTS   1024u
+#define SA_WIDE   (SA_HELD + SA_CUTS + 8u)
+void test_shared_anon_hand_over_is_one_walk(void) {
+    struct Proc *p = proc_alloc(), *q = proc_alloc();
+    if (!p || !q) { sa_drop(q); sa_drop(p); TEST_ASSERT(false, "proc_alloc"); }
+    s64 at = sys_mmap_anon_core(p, (u64)SA_WIDE * PAGE_SIZE, VMA_PROT_RW, VMA_PROT_RW, true);
+    const u64 va = at > 0 ? (u64)at : 0, cuts = va + SA_HELD * PAGE_SIZE;
+    bool ok = va != 0;
+    for (u32 i = 0; ok && i < SA_HELD; i++) ok = sa_fault(p, va + i * PAGE_SIZE, true) == FAULT_HANDLED;
+    struct AddrSpace *qown = NULL, *c = ok ? sa_fork(p, q, &qown) : NULL;
+    ok = ok && c;
+    bool floored = false, all_payer = true, handed = false;
+    u32 c0 = 0, hits = 0, then = 0, record = 0, pieces = 0;
+    u64 steps = 0;
+    if (ok) {
+        floored = sa_floor(c);
+        c0 = sa_data(c);
+        for (u32 i = 0; ok && i < SA_HELD; i++) ok = sa_fault(q, va + i * PAGE_SIZE, false) == FAULT_HANDLED;
+        for (u32 i = SA_CUTS; ok && i > 0; i -= 2)
+            ok = burrow_protect(q, cuts + (i - 1) * PAGE_SIZE, PAGE_SIZE, VMA_PROT_READ, false) == 0;
+        hits = sa_data(c) - c0;
+        struct Burrow *b = sa_burrow(q, va);
+        sa_drop(p);                                     // the payer dies
+        p = NULL;
+        steps = vma_scan_steps();
+        ok = ok && sa_fault(q, va + (SA_WIDE - 1u) * PAGE_SIZE, true) == FAULT_HANDLED;
+        steps = vma_scan_steps() - steps;
+        then   = sa_data(c) - c0;
+        record = b ? burrow_payer_charge_pages_for_test(b) : 0;
+        handed = b && burrow_payer_for_test(b) == c;
+        for (struct Vma *v = c->vmas; v; v = v->next) {
+            pieces++;
+            all_payer = all_payer && (v->flags & VMA_FLAG_PAYER);
+        }
+        sa_unfloor(c, floored);
+    }
+    sa_unfork(q, qown, c);
+    sa_drop(q);
+    sa_drop(p);
+    TEST_ASSERT(ok && floored && handed, "fixture: a sharer of 1100 pages takes the record over");
+    TEST_EXPECT_EQ(hits, SA_HELD, "it paid for each leaf it had");
+    TEST_ASSERT(pieces > SA_CUTS, "fixture: its view is in more than 1024 pieces");
+    TEST_ASSERT(steps < 64ull * SA_CUTS, "the hand-over's list scans are linear in them");
+    TEST_ASSERT(all_payer, "and every one is a payer's");
+    TEST_EXPECT_EQ(then, record, "it pays the record, and for no leaf");
+}

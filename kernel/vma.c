@@ -284,7 +284,7 @@ static struct Burrow *vma_free_settled_deferred(struct Vma *v, const struct Addr
         vma_block_leave(v);
         to_free = burrow_release_mapping_settled_deferred(
             v->burrow, payer, last, (v->flags & VMA_FLAG_WHOLE) != 0, out_refund);
-        if (out_freed) *out_freed = (to_free != NULL);
+        if (out_freed) *out_freed = to_free && burrow_handle_count(to_free) == 0;
         v->burrow = NULL;
     }
 
@@ -788,26 +788,29 @@ bool vma_range_is_mapped_in(struct AddrSpace *as, u64 lo, u64 hi) {
     return false;                                     // a gap at the tail
 }
 
+long vma_uninstall_one_in(struct AddrSpace *as, const struct Vma *v, u64 lo, u64 hi) {
+    u64 a = v->vaddr_start > lo ? v->vaddr_start : lo;
+    u64 b = v->vaddr_end   < hi ? v->vaddr_end   : hi;
+    if (a >= b) return 0;
+    long n = mmu_uninstall_user_range(as, a, b);
+    if (n <= 0) return 0;
+    // The leaves the fault charged per leaf, refunded per leaf: a FILE
+    // mapping's (audit F8) and a shared anonymous one's (votes 117 + 119),
+    // each unless it is the payer's mapping, whose mints paid instead.
+    if (v->burrow && !(v->flags & VMA_FLAG_PAYER)) {
+        if (v->burrow->type == BURROW_TYPE_FILE)
+            addrspace_uncharge_file(as, (u32)n);
+        else if (v->burrow->type == BURROW_TYPE_ANON_SHARED)
+            addrspace_uncharge_pages(as, (u32)n);
+    }
+    return n;
+}
+
 long vma_uninstall_range_in(struct AddrSpace *as, u64 lo, u64 hi) {
     long total = 0;
     for (struct Vma *v = vma_next_overlap_in(as, lo, hi);
-         v && v->vaddr_start < hi; v = v->next) {
-        u64 a = v->vaddr_start > lo ? v->vaddr_start : lo;
-        u64 b = v->vaddr_end   < hi ? v->vaddr_end   : hi;
-        if (a >= b) continue;
-        long n = mmu_uninstall_user_range(as, a, b);
-        if (n <= 0) continue;
-        // The leaves the fault charged per leaf, refunded per leaf: a FILE
-        // mapping's (audit F8) and a shared anonymous one's (votes 117 + 119),
-        // each unless it is the payer's mapping, whose mints paid instead.
-        if (v->burrow && !(v->flags & VMA_FLAG_PAYER)) {
-            if (v->burrow->type == BURROW_TYPE_FILE)
-                addrspace_uncharge_file(as, (u32)n);
-            else if (v->burrow->type == BURROW_TYPE_ANON_SHARED)
-                addrspace_uncharge_pages(as, (u32)n);
-        }
-        total += n;
-    }
+         v && v->vaddr_start < hi; v = v->next)
+        total += vma_uninstall_one_in(as, v, lo, hi);
     return total;
 }
 
@@ -821,8 +824,10 @@ void vma_payer_adopt_in(struct AddrSpace *as, struct Burrow *b) {
     for (struct Vma *v = as->vmas; v; v = v->next) {
         if (v->burrow != b || (v->flags & VMA_FLAG_PAYER)) continue;
         // Unflagged, so the uninstall refunds each leaf it clears; the space
-        // re-faults them as payer leaves, which the mint has paid for.
-        (void)vma_uninstall_range_in(as, v->vaddr_start, v->vaddr_end);
+        // re-faults them as payer leaves, which the mint has paid for. A fault runs
+        // this with interrupts masked, over as many pieces as the program cut: no walk
+        // from the head for each.
+        (void)vma_uninstall_one_in(as, v, v->vaddr_start, v->vaddr_end);
         v->flags |= VMA_FLAG_PAYER;
     }
 }

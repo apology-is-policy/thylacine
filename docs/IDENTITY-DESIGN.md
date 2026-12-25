@@ -2929,6 +2929,7 @@ deadlock -- logout hangs, no getty respawn, no new prompt.
   becomes a zombie, `proc_become_zombie_locked` -- right after
   `proc_legate_teardown_if_root`, the **exact structural sibling** -- terminates
   the remaining session members (`proc_for_each_walk` for `sid == leader->sid`,
+  and since 2026-12-25 `login_sid == leader->sid`, below;
   `proc_group_terminate` each), which with Part D release their mount refs at
   exit. **A1 closes the bghome (alive-orphan) case.**
 
@@ -2948,7 +2949,7 @@ reusing `sid`; no session object is added.
 **Invariants.** I-24 (group termination atomic + exactly-once; no EL0 after
 ZOMBIE) is the mechanism A1 rides, now also triggered by session-leader exit.
 I-25/legate is the pattern template. I-26 is untouched (kernel session-lifecycle,
-not a userspace kill). I-1 holds (A1 terminates only same-session members;
+not a userspace kill). I-1 holds (A1 terminates only what the leader's session started;
 Part D releases only the dying Proc's own Territory). I-28 holds (a zombie
 resolves no paths; live Procs' Territories are unchanged). The A-5 DEK
 session-lifetime property is *restored* -- logout now actually reclaims the
@@ -2965,10 +2966,48 @@ FUSE-dead-server were the rejected Option C.
 clears) then A1 (verify `ls-bghome-stall` clears) -- plus the suite + the SMP
 gate. Prosecute: the Part D detach/unref split (no `format_ns` UAF/NULL-deref; no
 double-`territory_unref`; the sleep is outside the lock); the A1 session-walk
-(only same-`sid` ALIVE members, never the leader/kproc; `proc_group_terminate`
+(only ALIVE Procs with the leader's number in `sid` or `login_sid`, never the leader/kproc; `proc_group_terminate`
 under `g_proc_table_lock` per its contract); the spawn-flag grant/apply seam
 (`SPAWN_PERM_SESSION_HANGUP` per-bit gate; `proc_setsid` leader-guard passes
 post-rfork); no session-hangup on a non-login setsid (the flag is the gate).
+
+**What a program cannot leave (closes arm-6 F2; operator vote 2026-12-25,
+`dec-2026-12-25-logout-ends-all`).** The hangup went by `sid`, and a program that
+calls `setsid` has another one. Seen on a guest: such a program held the home's
+mount, so that login waited for the home's server and no login came any more; and
+one that let the home go kept its copy of the console's handle, and read a name and
+a passphrase that the next person typed at the login. So every Proc has a second
+number beside `sid`, `login_sid`: the pid of the leader of the login session it was
+started in, 0 for what no login started. `proc_arm_session_hangup` sets it on the
+leader, `rfork_internal` copies it to each child in the hold that links the child,
+and nothing else writes it, `setsid` included. A leader that was itself started in a
+login session keeps that session's number, or a program that may start sessions
+would have a way out. The hangup ends whoever has the leader's number in either
+field. It rests on pids that never recycle, as `sid` does (F1).
+
+The end of a leader within a login session reaches its own members, by `sid`, and not a
+program that left that inner session: that one has the outer login's number, and goes
+with the outer login.
+
+The price is that nothing a person starts outlives the logout, also not on purpose,
+and not a program that is still saving: an editor writes its unsaved texts when its
+terminal goes, and at a graphical logout the terminal and the session go within
+moments of each other. A door for the first, by name, would be a step of its own
+(systemd's `enable-linger`).
+
+**The home is let go of, or login takes it back (2026-12-25).** login ends when the
+home's server has ended, and that one ends with the last hold on the home's 9P
+session. Not only programs hold it. The image cache keeps the file of a program that
+was run from the home; the cache now lets a session go that nobody else holds
+(ARCHITECTURE 21.12 part 7). A program that the logout ended keeps its mappings until
+it is reaped; joey, whose child it is by then, reaps while a session runs. And a close
+that does not end, of a program that waits for a server which is itself, has no cure
+from outside: so login waits ten seconds for its server, then ends it, which a parent
+may do to its child. The server is a relay without a state of its own; the kernel's side of
+the session is dead with it, and what still holds a file of the home gets errors. No write is
+lost: login attaches a home strictly, so the kernel holds none back, and a write that returned
+has been answered. A home attached loosely would need another end than this one. The
+eviction of the home's key and the next login come after that in every case.
 
 ### 9.10 A-6 -- the truthful identity calls + the NAMED Stratum admin (RESOLVED 2026-09-22, operator-voted)
 

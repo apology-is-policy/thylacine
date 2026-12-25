@@ -22,6 +22,115 @@ needed the operator.
 
 
 ---
+## 2026-12-25, from 16:43Z (leda): a red boot, and a number that nothing has to walk for
+
+Twenty-first run, on Opus 5.6. The code is on `long-loops` and, for one cure, on `leda-next`; this branch carries the journal alone.
+
+**e037c42aa booted red**, 3061 of 3067, and both causes were mine. The end of an address space gave the CPU away once after its last piece of records, so five controls ("a small one goes in one go") failed. And one test's own sum forgot the pages that index the memory. bb556a1ca cures both and is green on the Pi (16:53:37Z, 3067 of 3067, kernel 079f92fb). Sixteen planted faults ran, sixteen are red, from seventeen different kernels with the control's; among them `p_fork_tables_go`, which had booted green the time before.
+
+**main's b3l is in the follow-ups** (cdbd48a9b, dbbcfb982). They need a bake again.
+
+**The P1 of round 29 does not wait for the vote.** It is on `main`, and `long-loops` cannot land before the operator has read ARCH 25.4. So `leda-next` has the smallest cure that keeps what ARCH says (f1aecb991): the leaves still go, in one walk of the list. The reviewer judged it: nothing but one sentence, which told a host program's time as something a machine had done.
+
+**Audit round 30** (Opus 5.6, same family; 0 P0, 0 P1, 1 P2, 3 P3), cured in 1e71c1db8, not booted yet.
+
+- *F1, the P2, says that my cure of the P1 was half of one.* I had made the hand-over count the leaves instead of taking them out. The count still walked the page tables, with interrupts masked: 512 steps for a page in each GiB, 100 ms for a program that touches 64 TiB that thinly. The reviewer offered a better walk as the small step. I looked for the case it would not cover and found one at once, leaf tables that two mappings share. A walk in that place can always be made long, so there is none now. What a space has in one Burrow is one small record for all pieces of its mapping, and the hand-over reads a number from it.
+- *It took more out than it put in.* The record answers what the ring of a block's pieces answered (a day old, and on `main`), what a flag on each mapping said, and what the counting walk found. All three are gone.
+- *F2:* a long unmap sent its leaves ahead and then waited for others, and what a sibling touched during that wait was left for the one hold. The wait comes first now.
+- *F3:* four arms had no test that could fail. They have one each.
+
+**What the shadow test could not build.** With the record in, a planted fault that had always been found survived six seeds: the second long unmap that does not wait for the first. I counted: 1 seed of 40 found it, and none found an unmap that waits only once. A call that runs to its end inside another's pause can never be asleep between its hold and its end, which is the whole point of the rule. There is a sleeper now, and each of the 27 planted faults is stopped.
+
+**A placeholder and a date.** Two notes said that TLC had run on models it has not run on, one by an old date and one by a mark I meant to fill in. They say now what is true: the counts are my Python's.
+
+**Round 31** runs on 1e71c1db8.
+
+## 2026-12-25, from 16:22Z (leda): what leaves must be counted by somebody, and a fault that booted green
+
+Twentieth run, on Opus 5.6. The code is on `long-loops`, this branch carries the journal alone.
+
+**The first boot of 26a565b96 is green** (Pi, 16:26:31Z, 3057 of 3057, kernel cedcbf4c). Of its planted faults twelve ran before I ended the run, because the audit had changed the code: eleven red, one green.
+
+**The green one was my test.** `p_fork_tables_go` lets a fork give the parent's tables back, and `long_loops.fork_pieces` was to notice. In that test a sibling writes to a page at the first pause, and that write kept a leaf in the very table that should have emptied. The test now forks once with nobody beside. Reading it had not shown me this, the boot did.
+
+**Audit round 29** (Opus 5.6, same family; 0 P0, 1 P1, 1 P2, 5 P3), cured in e037c42aa, not booted yet. The rebuilt unmap itself held.
+
+- *F1, the P1, is older than the branch and on `main`.* A page fault that makes a space the payer of shared memory looked for each of the space's mappings from the head of the list, with interrupts masked. The reviewer's program, an unprivileged one, kept a CPU for 5.3 s that way. The one-line cure was to walk once. I took the other half too: the leaves need not go at all. They are counted and refunded where they are, and each leaf table already knows its number.
+- *F2 is mine.* A mapping that leaves is out of the list and out of the count, so every thread in an unmap could hold 65,280 of them, counted nowhere. The reviewer proposed to count them; then a sibling's `mmap` at the cap would be refused for memory on its way out. Instead a long unmap finishes what others left before it takes its own, in the same hold. One call at a time has more than a piece to give back.
+- *F3 came from helping.* A fork that finishes another call's unmap also frees its dead memory, and the owner could return before that. The charge now goes back in the hold that ends the memory. The free may still be under way, and the header says so.
+- I had found one thing the round did not: the fork's wait never asked whether its thread was to die (9027a837f).
+
+**The shadow test grew** by shared anonymous memory, its payer, the hand-over and guards, after the reviewer's own extension: 22 planted faults red, 60 sanitized random runs clean. Two of the new faults first survived, because no generator let a sharer outlive the payer with leaves in hand; it is a call of its own now.
+
+**Two numbers I got wrong and corrected.** I told the queue that 16 faults had run and 15 were red; it was 12 and 11. I had not counted.
+
+**The operator's vote grows by a sentence.** ARCH 25.4 says that the adoption "uninstalls" the leaves. The draft beside the ARCH 6.5 one has both, and what follows if it is refused.
+
+**Round 30** runs on these cures.
+
+## 2026-12-25, from 15:58Z (leda): the rebuilt unmap boots, and every address has a shadow
+
+Nineteenth run, on Opus 5.6. The code is on `long-loops`, this branch carries the journal alone.
+
+**The first boot.** The unmap as it was rebuilt after round 28 (fbcb310e1) booted whole on the Pi at 16:02Z, 3055 of 3055, at its first try. Its planted faults wait: corona needed the Pi for a short run and stood first in the queue, which I had passed over when I renewed.
+
+**New on the branch, not booted yet.** A fork takes its parent's leaves out ahead of its one hold and keeps the tables (f21d7d12a): 11 of the 17.6 ms for 256 MiB were those leaves. The close of a Proc that dies with interrupts masked has its test. `specs/capacity.tla` knows what is leaving (53e68dbc3): three actions, wider `NoOrphan`, `LiveIsMapped` and `NoAlias`, and a fifth cfg. The dossiers describe the unmap as it is.
+
+**A shadow of every address.** The reviewer of round 28 had written a small program that runs the real `vma.c` and `burrow.c` on the Mac. It is a host test of the tree now (`tools/test-burrow-ranges.py`): random calls, more of them at every pause, and after each one every address, leaf, page and charge is compared with what it should be. 120 runs under the sanitizers are clean and 17 planted faults are red. It also measures: with nobody else about, no hold of the space's lock takes more than 256 leaves or 256 pages.
+
+**The wrong turns.**
+- TLC needs a turn on a machine that is taken, so I wrote the model's actions a second time as a few lines of Python. It broke `NoAlias` in the clean model at once: the model has one name for all windows, and mapped it again while an earlier window was leaving. The kernel makes a new Burrow each time, so the model got a guard and a sentence that says so. With the new actions off, the Python gives the old pins, 625 and 5785. TLC itself is still owed.
+- The first draft of the model's dossier said that TLC had confirmed the counts. It had not run. The sentence went before the commit.
+- A commit message says that the image cache's dossier never named an attach under the lock. It did; the next commit corrects both (9361c4e89).
+- The new test cleared only the first word of a page that must be zero. The sanitizer saw it; without one the test was green.
+
+**Open.** 30 planted faults and the boot of the branch's tip; TLC; audit round 29, which is running; the sentence of ARCH 6.5 for the operator. The follow-ups still wait for the Mac.
+
+---
+
+## 2026-12-25, from 15:28Z (leda): a refused call changes nothing, and the audit that said so
+
+Eighteenth run, on Opus 5.6. The code is on `long-loops` (fbcb310e1), this branch carries the journal alone.
+
+**What the audit found.** Round 28 (Opus 5.6, same family; 0 P0, 0 P1, 3 P2, 4 P3) ran the real `vma.c` and `burrow.c` on the Mac with a sibling's calls at every pause. No page was lost or refunded twice. But an unmap in pieces could be refused after its first piece, by what a sibling had mapped meanwhile or at the cap of mappings, and a `MAP_FIXED` refused that way had already dropped 800 of 1000 pages. ARCH 6.5 says that a refused call changes nothing. A release in pieces walked the list of mappings from its head once for each mapping: 66 ms in one hold for 65,536 of them, worse than what the change set out to cure. And the free of many small Burrows never offered the CPU, for each of them counted its pages alone.
+
+**What the unmap is now.** One hold again, however long the range is. The leaves go ahead in pieces, which nobody can see. In the hold 256 pages are released, and a mapping past that leaves the space's list as it is, with its pages, its charge and its hold on the Burrow; the call gives them back in pieces after the hold. A fork finishes what is leaving before it copies. The way through was to list what a later piece can be refused for: a reserved slot and struct answer two of the three, and the third (a sibling's shared mapping across the end) has no answer while the range goes in parts.
+
+**The wrong turns.**
+- The previous entry says that a piece can be a whole unmap of its own part. That was true, and not enough: I had shown it for the caller's own range and not for what a sibling puts there.
+- I first thought of moving the old mappings to addresses no program can reach. The merge of neighbours needs every mapping of a Burrow at one bias, so the moved ones would have ended it for good. In no list at all they need no address.
+- The measuring run was to start by itself after the planted faults and did not: its guard looked for the green boot in a log that never has that line.
+
+**What was run, on the Pi.** The unmap in pieces (95cd38831): 3044 of 3044, and its 19 planted faults red, each by its own test. `SYS_JIT_DESTROY` in pieces, inside the measuring kernel: 3050 of 3050. For 256 MiB: the unmap 39 ms with 281 microseconds as its longest piece, a change of permission 11.7 ms in one hold, a fork's copy 17.6 ms, of which 11 are the parent's own leaves. The change of permission goes in pieces since then (230b1fbd9).
+
+**Open.** The first boot of the unmap as it is now, and 23 planted faults; the capacity model and the dossiers; one sentence of ARCH 6.5 that the operator has to approve; round 29 on the cures. The follow-ups still wait for the Mac.
+
+---
+
+## 2026-12-25, from 13:10Z (leda): a long call gives the CPU away, and the lock too
+
+Seventeenth run, on Opus 5.6. The code is on `long-loops` (over `one-stock`), this branch carries the journal alone.
+
+**What was wrong.** A system call is not preempted (ARCH 8.12), so a loop whose length a program chooses kept its CPU for all of it. Several held the address space's lock as well, and then every page fault of the process waited too. Two entries in the bug list named the loops from reading; nobody had measured them. For 256 MiB on the Pi: attach 643 ms, decommit 45 ms, unmap 32 ms, the last free 27 ms, exit 27 ms, a fork's copy of the space 19 ms.
+
+**What they do now.** Every 256 pages a loop takes the switch that a tick asked for, and a call can end there when its thread is to die (`sched_loop_pause`). The attach makes its memory without the lock. A decommit and an unmap go in pieces with the lock free in between. A free cannot stop half way and does not know its caller, so it offers the CPU where a syscall body may give it, and goes on where a lock is held (`sched_loop_offer`). The Loom chain walk goes on from the entry it sent and no longer starts from the head for each one.
+
+**The wrong turns.**
+- I built a yield beside one that was there (`sched_yield_if_asked`), because I had searched for a name and not in the dossier.
+- The first form of the long unmap released the pages in pieces and then unmapped the range. It compiled, and its commit said plainly that a sibling could read zeroes from memory that was going away. Asking what the operator would have to approve about that showed that nothing had to be approved: a piece can be a whole unmap of its own part. Only `MAP_FIXED` keeps the first form, since it may not leave a hole.
+- Two planted faults had not been compiled and did not build on the Pi. The run reports them as not run; its end line still said 0.
+- A test may start its other thread too early: the loop that prepares the memory gives the CPU away as well, and the test then shows a yield that is not the one it is about.
+
+**Found on the way.**
+- The follow-ups' first bake stopped at Stratum's host tools: my `build/` is a copy of another worktree's, and CMake refuses a cache made in another place the first time the tools are rebuilt, which was three days after the copy. The script drops such a directory now (branch `copied-build-dir`, 64 cases, three of them red without the change). The room is told.
+- Two more loops of a length the program chooses, at the end of an address space: up to 65,536 mappings dropped in one hold, and one page table for each 2 MiB touched. Neither was in the bug list.
+
+**What was run.** The follow-ups at eb8ba5a93: ci bake, the whole boot (3016 of 3016), the host set (34 checkers, 314 legs), one planted fault red by its own test with a green control. `long-loops` on the Pi: whole boots of its first two versions (3033 of 3033 each) and twelve planted faults, each red by its own test. The first boot of the pieces was 3041 of 3042: a test of mine expected a block of 100 pages to be billed as 100, and it is billed as the 128 the allocator takes.
+
+**Open.** The follow-ups' 50 SMP boots and three pictures, then their landing. For `long-loops`: the boot after that correction, its planted faults, the second measurement, audit round 28. A fork's copy of the space and the end of a code region stay in one hold.
+
+---
+
 ## 2026-12-25, from 11:08Z (leda): each CPU's stock holds single pages alone
 
 Sixteenth run, on Opus 5.6. The work is on `one-stock` (over `room-first`), this branch carries the journal alone. The operator's vote: the per-CPU stock of 2 MiB blocks goes, the single pages stay.
@@ -107,6 +216,27 @@ Boot three: 3004 of 3004. It then stops in user space, at `pouch-hello-malloc`, 
 **The operator decided three things** (11:03Z). The text of ARCH 21.13 is approved, so `room-first` waits for nothing but its turn behind the follow-ups. The page allocator's stock of 2 MiB blocks for each CPU goes, and the single pages stay (ARCH 6.3). And two bugs of WebKit's own are written up as a draft for them to read and send; nothing was sent. For the draft both were read again in WebKit's main of today, where they still are. That gave one thing the notes did not have: on Apple's systems the lock that is taken twice is of a kind that ends the process instead of hanging it.
 
 ---
+
+## 2026-12-25 (aux): a logout that ends what the session started
+
+The Mac runner arc, station 6, on main a30d50e40. Opus 5.6. The operator voted on the rule (M129): nothing that a person starts outlives the logout.
+
+**What came out.** Three defects of the logout, all older than this arc and all seen on a guest. A program that had called `setsid` kept the home's mount, and no login came any more (OPEN-BUGS 2026-12-25T08:05:00Z). One that had let the home go kept its handle to the console, and printed the name and the passphrase that the next person typed at the login (07:24:00Z). And `cp /bin/echo ~/e; ~/e hi; exit` was enough to lock everybody out: no program was left, but the image cache kept the file, the file kept the home's 9P session, and login waited for the server of that session without a limit (15:10:19Z).
+
+A process has a second session number now, `login_sid`, that it cannot change and hands to its children. The logout ends whoever has the leader's number in either field. A 9P session counts its holders apart from the image cache's opens, and the last holder has the cache drop the session's files. joey reaps while a session runs, for a program that has ended keeps its mappings until then. login waits ten seconds for the home's server, ends it, and goes on to evict the key.
+
+**Numbers.** Kernel suite 2985 of 2985; 24 planted faults, each red. On guests `ls-logout`, `ls-3b` and two scenarios of one case each pass; those two are red on the system as it was, and red with the new login on the old kernel, with `still in use after 10 s`.
+
+**Wrong turns.**
+- The first scenario for the console handle passed and was wrong: it typed nothing after the first attempt. The third run typed two, and the left-over program printed the second one's name and passphrase whole.
+- My first proposal was a console handle that ends with its session. It cures the second defect alone. The number cures the first two, and the operator chose it.
+- The third defect was found by reading, by the review of the cure for the first two. I had taken "no program is left" for "nobody holds the home".
+- In the cure for that one I missed a way into the count: a walk that is answered after its thread was killed. Each such walk made the holders one fewer, for good. The count is loud now: below 0, or other than 0 at the session's end, is an extinction.
+- The ten seconds made three older scenarios blind. They took the login's return for the proof that nothing held the home, and it returns in every case now. The line about a held home fails every scenario, whatever it waits for.
+- The first boot of the new kernel ended at a boot check of a UDP socket. The image was from before main's change of the wire between the two. A new base was baked, and all the runs were made on that.
+
+**What is not covered.** The models `specs/burrow.tla` and `specs/fid_table.tla` were not run again; there is no host for TLC at present, their text is unchanged, and they do not model the holders' count. A graphical logout now also ends an editor that is still saving unsaved text; the manual says so.
+
 ## 2026-12-25 (aux): a sound device that a guest could crash, and 10 ms that were played twice
 
 The Mac runner arc, station 6 again, on main 1a0fb5b7f. Opus 5.6. The shutdown's programs and what a logout ends still wait for the operator.

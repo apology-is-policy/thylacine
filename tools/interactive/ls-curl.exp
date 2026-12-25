@@ -1,0 +1,131 @@
+#!/usr/bin/expect -f
+#
+# ls-curl.exp -- Boosty B-3l: curl and libpsl on the device's own network.
+#
+# Upstream's compiled tests run without a server and stand in ls-libs. This is
+# what needs one: tools/interactive/curl-peer.py on this host, reached as
+# 10.0.2.2, with a CA made for the run that the guest fetches over http first.
+#
+#   the tool    3 MB over https, sent back in a POST and compared by the peer;
+#               the wrong CA refused, and no CA refused as a certificate nobody
+#               signed (60) and not as a missing bundle (77); gzip; eight
+#               transfers at once
+#   names       localhost through getaddrinfo and netd's hosts table, to the
+#               device's own httpd; a name under .invalid is no such host (6)
+#   cookies     one for a public suffix is refused, one for the domain below it
+#               kept (libpsl's list)
+#   file://     and a protocol this curl is built without (1)
+#   curl-embed  what WebKit does with the library (usr/ports/curl/tests)
+#   the world   https://example.com with the public roots, when this host can
+#               reach it; else the leg says that it did not run
+#
+# Every verdict is asserted in upper case through `tr`: the terminal echoes what
+# is typed, and ut writes `x-$status` as two words, "X- 0".
+
+set ::env(THYLACINE_ACCEL) hvf
+source [file join [file dirname [info script]] lib.exp]
+
+if {![lc_pool_has CURLTOOL]} {
+    puts "LS-CI SKIP: this pool holds no curl (build/pool-contents has no CURLTOOL payload -- THYLACINE_BAKE_LIBS unset, or an older pool)"
+    exit 77
+}
+if {![lc_pool_has CURLEMBED]} {
+    puts "LS-CI FAIL: this pool holds curl but not its CURLEMBED payload (a partial bake; rebake with THYLACINE_BAKE_LIBS=1)"
+    exit 1
+}
+
+set dir [string trim [exec mktemp -d /tmp/ls-curl.XXXXXX]]
+set peerlog $dir/peer.out
+set peerpid [exec python3 $lc_repo/tools/interactive/curl-peer.py $dir > $peerlog 2> $dir/peer.err &]
+proc peer_stop {} {                 ;# after a failure it goes by itself: its parent is gone
+    global peerpid
+    catch {exec kill -TERM $peerpid}
+}
+proc lc_text {path} {
+    if {[catch {set f [open $path r]}]} { return "" }
+    set t [read $f]
+    close $f
+    return $t
+}
+set ports {}
+for {set i 0} {$i < 200 && ![llength $ports]} {incr i} {
+    if {![regexp {ports ([0-9]+) ([0-9]+)} [lc_text $peerlog] -> a b]} { after 100; continue }
+    set ports [list $a $b]
+}
+if {![llength $ports]} { peer_stop; lc_fail "the peer did not start: [lc_text $dir/peer.err]" }
+lassign $ports plain tls
+set H http://10.0.2.2:$plain
+set S https://10.0.2.2:$tls
+set C /var/lib_tests/bin/curl
+
+# A command, and the exit status it must have.
+proc leg {tag cmd want what} {
+    global lc_cmd_timeout timeout
+    set up [string toupper $tag]
+    set timeout $lc_cmd_timeout
+    lc_send "$cmd; echo $tag-\$status | tr a-z A-Z"
+    expect {
+        -re "$up- (\[0-9\]+)\r" {
+            if {$expect_out(1,string) ne $want} { lc_fail "$what: exit $expect_out(1,string), not $want" }
+            lc_step "saw: $what (exit $want)"
+        }
+        -re {EXTINCTION:} { lc_extinction_fail "kernel extinction: $what" }
+        timeout           { lc_fail "timeout (${lc_cmd_timeout}s): $what" }
+        eof               { lc_fail "unexpected EOF: $what" }
+    }
+}
+
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+lc_send "mkdir -p /tmp/lscurl; cd /tmp/lscurl"
+
+leg curlca "$C -sS -o ca.pem $H/ca.pem" 0 "the run's CA over http"
+leg curlot "$C -sS -o other.pem $H/other.pem" 0 "a second CA"
+
+leg curlbig "$C -sS --cacert ca.pem -o big $S/bytes/3000000" 0 "3 MB over https"
+lc_run_expect "$C -sS --cacert ca.pem --data-binary @big $S/same/3000000 | tr a-z A-Z" "SAME 3000000"
+leg curlwr "$C -sS --cacert other.pem $S/bytes/10" 60 "a certificate of another CA refused"
+leg curlno "$C -sS $S/bytes/10" 60 "a certificate of no public CA refused by the device's own bundle"
+leg curlgz "$C -sS --cacert ca.pem --compressed -o gz $S/gzip/200000" 0 "a gzip body"
+lc_run_expect "$C -sS --data-binary @gz $H/same/200000 | tr a-z A-Z" "SAME 200000"
+leg curlpa "$C -sS -Z --cacert ca.pem -o 'p#1' '$S/bytes/\[100001-100008\]'" 0 "eight transfers at once"
+for {set n 100001} {$n <= 100008} {incr n} {
+    lc_run_expect "$C -sS --data-binary @p$n $H/same/$n | tr a-z A-Z" "SAME $n"
+}
+lc_pass "curl over http and https: 3 MB, gzip, eight at once, two refusals"
+
+# --retry: the device's httpd may not listen yet.
+lc_send "httpd -p 8099 /tmp/lscurl > /tmp/lscurl-httpd.log &"
+leg curllo "$C -sS --retry 10 --retry-connrefused --retry-delay 1 -o lo http://localhost:8099/big" 0 "localhost by name"
+lc_run_expect "$C -sS --data-binary @lo $H/same/3000000 | tr a-z A-Z" "SAME 3000000"
+# Also when no server answers: the public host below is what tells whether one did.
+leg curlnx "$C -sS http://no-such-host.invalid/" 6 "a host without an address"
+lc_pass "curl's names: localhost through netd's table, and a host without an address"
+
+set shop "--resolve a.shop.co.uk:$plain:10.0.2.2"
+leg curljr "$C -sS -c jar $shop -o none 'http://a.shop.co.uk:$plain/cookies?domain=co.uk'" 0 "a cookie for all of co.uk"
+lc_run_expect "$C -sS -b jar $shop http://a.shop.co.uk:$plain/echo | tr a-z A-Z" "COOKIES: OWN=1\r"
+leg curljk "$C -sS -c jar2 $shop -o none 'http://a.shop.co.uk:$plain/cookies?domain=shop.co.uk'" 0 "a cookie for shop.co.uk"
+lc_run_expect "$C -sS -b jar2 $shop http://a.shop.co.uk:$plain/echo | tr a-z A-Z" "WIDE=1"
+lc_pass "curl's cookies: none for a public suffix"
+
+leg curlfi "$C -sS -o copy file:///tmp/lscurl/big" 0 "a file by its URL"
+lc_run_expect "$C -sS --data-binary @copy $H/same/3000000 | tr a-z A-Z" "SAME 3000000"
+leg curlft "$C -sS ftp://10.0.2.2/x" 1 "ftp, which is not built in"
+lc_pass "curl: file:// and an unknown protocol"
+
+set ::lc_cmd_timeout 240
+leg curlem "/var/lib_tests/bin/curl-embed $S ca.pem $H" 0 "libcurl as WebKit drives it"
+lc_pass "curl-embed: every check"
+
+if {[catch {exec curl -sS --max-time 20 -o /dev/null https://example.com/ 2>@1} why]} {
+    lc_step "NOT RUN: https://example.com with the public roots (this host cannot reach it: $why)"
+} else {
+    leg curlpu "$C -sS --max-time 60 -o pub https://example.com/" 0 "https://example.com with the public roots"
+    lc_pass "curl: a public host by its name, with the device's own roots"
+    leg curlnn "/var/lib_tests/bin/curl-embed -n no-such-host.invalid" 0 "a name that is not there, told from one that nobody could look up"
+    lc_pass "getaddrinfo: no such name"
+}
+
+peer_stop
+lc_quit

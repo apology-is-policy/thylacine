@@ -120,6 +120,7 @@ Generated — do not edit between the markers (`quaestor render`).
 ## Recent changes
 
 - 2026-12-25 [[chg-2026-12-25-a-limit-that-lets-go]] — Five wrong recovery phrases close a name for a minute
+- 2026-12-25 [[chg-2026-12-25-a-logout-that-ends]] — A logout ends all that the session started, and the home is let go of when nobody uses it
 - 2026-12-25 [[chg-2026-12-25-a-size-of-its-own]] — A program on a pts takes its size from that pts, and each screen keeps its own cursor
 - 2026-12-25 [[chg-2026-12-25-a-sound-device-that-can-be-saved]] — The Mac app's QEMU saves a machine with its sound device, that device does not trust its guest, and nocturned plays no period twice
 - 2026-12-25 [[chg-2026-12-25-first-start]] — A copied system gets its owner at its first start

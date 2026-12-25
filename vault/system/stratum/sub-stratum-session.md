@@ -35,8 +35,8 @@ it with MAY_POST_SERVICE), which a route may resolve; a capability-posted
 `halcyon` would be refused. The route is not authority and adds no gate: the
 place channel has no peer gate and serves one connection at a time, so any
 process of a login that routes it can hold its slot, fill its accept backlog or
-place into the console transcript, and a process that outlives its login keeps
-that reach against the next console user. A session compositor's panes use
+place into the console transcript. No process of a login outlives it
+(`dec-2026-12-25-logout-ends-all`), so none keeps that reach against the next console user. A session compositor's panes use
 the session's own `halcyon-<user>`, a local posting and never a route, and
 `view` without that address finds no console channel there, also when the
 image runs halcyond as the console renderer; the fallback shell of a session
@@ -259,14 +259,20 @@ and additionally refuse a `(uid_t)-1` sentinel that arrives alongside a
 success return — which cannot happen on Linux or BSD, and is pinned so a
 future platform shim cannot slip through.
 
-**`--single-session` is not an optimisation. It is the only teardown
-available.** The proxy serves login's one attach and exits when login
-closes it; login then reaps it. The reason it must be cooperative is a
-direct consequence of the capability model: `login` runs as
-`PRINCIPAL_SYSTEM`, and the kill axes are owner / `CAP_HOSTOWNER` /
-`CAP_KILL` — **none of which login holds against a user-owned Proc**. There
-is no ambient root here to fall back on, so serve-one-and-exit is the
-mechanism rather than a preference.
+**`--single-session` is the teardown.** The proxy serves login's one attach and exits
+when the last hold on it goes: login's own, a program's, or that of the kernel's closer, which
+sends the closes of programs that were ended. The image cache holds no session alone
+([[sub-kernel-ninep-attach]]). login then reaps the proxy and says `home proxy reaped`. Since
+2026-12-25 the wait has a limit: after `HOME_LET_GO`, ten seconds, login ends the proxy and
+says that instead, which every scenario takes for a defect (`lc_boot` in
+`tools/interactive/lib.exp`). `login` runs as `PRINCIPAL_SYSTEM` and holds none of the kill axes (owner /
+`CAP_HOSTOWNER` / `CAP_KILL`) against a user-owned Proc, but a note to one's own child
+needs none of them, whoever owns the child ([[inv-i26]]). With the proxy goes only the transport:
+the kernel marks the session dead, and what still holds a file of the home gets errors. No write
+is lost, because login attaches the home strictly: only a loose session holds writes back in the
+kernel ([[sub-kernel-ninep-dev9p]]), and the proxy answers a write when the coordinator has. The key's eviction and the next login come after it in every case. The
+same end takes a proxy whose home was never attached; one that has ended by itself is
+noticed at the next try, and the wait for its service with it.
 
 login confers `MAY_POST_SERVICE` on the proxy by the one-hop delegation it
 holds from joey, and does **not** confer console trust.
@@ -288,6 +294,10 @@ applies the same control-byte refusal to the user string.
 
 `HomeSession` holds what logout must undo: the proxy `Child` (reaped), the
 mount, and the `/ctl` attach whose lifetime *is* the DEK lease.
+
+`aurora-push`, which login runs as the user before the shell, is sealed like the proxy: it has the
+console and the home, and as login's own child no login session's number, so a program that another one of
+the user's made of it with a debugger would have outlived every logout.
 
 ## Concurrency
 
@@ -313,8 +323,8 @@ can log in yet instead of `login incorrect` ([[sub-founding]]).
 
 Any failure to bind the home fails the login — a home that cannot be bound
 is a failed session, not a degraded one. If the proxy never posts its
-service, login closes the attach, which EOFs the still-in-`accept` proxy so
-it exits, then reaps it.
+service, login ends it and reaps it. If it ends before the home is attached, login says that and
+does not wait out its bound.
 
 `!recover` asks for the name and the phrase in sight, because 24 words cannot be typed blind, and
 wipes the screen and its scrollback once the phrase is read. The words may come over several lines: a backspace does

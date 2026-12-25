@@ -161,6 +161,10 @@ starts the driver again, and that one finds the state closing.
 `off` and `reboot` print a line before the call and another if the firmware came back.
 There is no way back from closing.
 
+A program that is to lead a session, started while the machine closes, ends before its first
+instruction with `fail-session`, by either of the two ways a program is started, and has let its
+file go by then (`power.no_session_starts`).
+
 ## Performance
 
 One walk for a `hangup`, one for each read while it is closing. fshalt reads twenty

@@ -24,9 +24,16 @@ gate is computed directly rather than through the filesystem permission check.
 ## Enforcement
 
 `kernel/devproc.c`, at the write site of `/proc/<pid>/ctl` — the only place in
-the tree where one Proc can terminate another. Containment is namespace
+the tree where one Proc can terminate another that is not its own child. Containment is namespace
 visibility ([[inv-i1]]): a Proc that cannot name `/proc` cannot reach the gate at
 all.
+
+A child is its parent's to end by another door: `SYS_POSTNOTE` (`kernel/syscall.c`,
+`postnote_walk_cb`) asks for `target->parent == caller` and for no axis, whoever owns the
+child. It is narrower than either axis, since it reaches only what the caller itself started or
+was given at an orphan's death (joey, for the orphans of the whole system). login needs it: the
+server of a home runs as the home's user, and login ends it when it has not gone by itself
+([[sub-stratum-session]]).
 
 Four things about the shape are decisions rather than incidentals:
 
@@ -40,8 +47,8 @@ Four things about the shape are decisions rather than incidentals:
   says so at the gate, and the same refusal is repeated at the debug gate
   ([[inv-i39]]).
 - **The owner axis is expressible as ownership, not as parenthood.** Killing your
-  own child is permitted because you own it, not because you spawned it, so the
-  rule needs no separate parent case.
+  own child here is permitted because you own it, not because you spawned it, so this
+  gate has no parent case; a parent that does not own its child posts it a note (above).
 - **The kernel process is refused before the axes are consulted**, and so is any
   target that is not alive. A capability holder cannot kill the kernel.
 
