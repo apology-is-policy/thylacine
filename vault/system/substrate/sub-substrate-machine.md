@@ -258,6 +258,9 @@ past its deadline (`tools/interactive/ls-gpu-gap-late.exp`).
 `THYLACINE_TEST_SET_ASIDE=1` appends `thylacine.test-set-aside`, which has a test-mode
 Lictor take one free of its first retire as refused
 (`tools/interactive/ls-gpu-set-aside.exp`).
+`THYLACINE_TEST_DEAF_INPUT=1` appends `thylacine.test-deaf-input`, which has a test-mode
+Lictor switch off the interrupts of its input devices
+(`tools/interactive/ls-graphical-keys-deaf.exp`).
 `THYLACINE_TEST_STALL_FOR=1` appends `thylacine.test-stall-for`, which allows
 `warp-prove stall MS` to have a test-mode Lictor stall its engine for that long
 (`tools/interactive/ls-gpu-stall.exp`, `ls-halcyon-session-stall.exp`).

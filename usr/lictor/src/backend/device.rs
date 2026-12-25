@@ -446,6 +446,25 @@ impl Device {
         }
         self.leftover_rests = Some(libthyla_rs::time::Instant::now());
     }
+    /// Milliseconds to `retire_leftover`'s next look, while there is something to look for.
+    pub fn leftover_look(&self) -> Option<u64> {
+        if self.gpu.engine_dead() || (self.leftover == 0 && !self.gpu.rings_parked()) { return None; }
+        // No rest yet: a step was taken, or the engine takes none.
+        Some(self.leftover_rests.map_or(crate::rest::PACE_MS as u64,
+            |t| LEFTOVER_LOOK_MS.saturating_sub(t.elapsed().as_millis() as u64)))
+    }
+    /// Retirements or frees the device can still finish.
+    pub fn owes(&self) -> bool {
+        self.gpu.owes_frees() || (!self.gpu.engine_dead() && self.retiring.iter().any(|r| r.done))
+    }
+    /// This boot declared levers, whose shots end on clocks no poll knows.
+    pub fn levers(&self) -> bool {
+        #[cfg(feature = "test-mode")]
+        return self.test_declared || self.test_chained_declared || self.test_restore_declared || self.test_gap_late
+            || self.test_stall_for_declared || self.test_owed_defer.is_some() || self.test_owed_stall.is_some();
+        #[cfg(not(feature = "test-mode"))]
+        false
+    }
     fn refused_of(&self, owner: u64) -> Vec<RetireStep> {
         self.retire_refused.iter().filter(|r| r.owner == owner).map(|r| r.step).collect()
     }

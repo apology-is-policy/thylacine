@@ -2667,8 +2667,9 @@ slow to answer.
 - **Abandoned prefix.** A readback must not run while a chain abandoned ahead of
   it may still be running. That chain may never retire, though, and a parked
   chain has no abandonment clock of its own. Left parked, it would count in the
-  lane until its context died: Lictor's serve loop polls at 1 ms while any fenced
-  chain is outstanding in a normal seat (tapestryd kept that pace until operator
+  lane until its context died: Lictor's serve loop goes round every 1 ms while a
+  chain is parked in a normal seat, since only a pump publishes one (a chain on the
+  device wakes the loop by its interrupt; tapestryd kept the pace until operator
   vote 147 moved it into Lictor; audit F6 bounded it), and slots held by parked
   chains hide the lane's exhaustion from its clients. So when a context has an
   abandoned chain not yet retired, the completion pump releases every parked
@@ -3084,8 +3085,8 @@ block the serve loop, and seat input with it. Neither was taken.
   above.
 - **Input does not wait for the serve loop** (operator vote 72, second half). A
   synchronous wait still holds the serve loop up to `SUBMIT_DEADLINE_MS`, so Lictor's
-  input thread (`backend/intake.rs`) drains every eventq every 4 ms into a 4096-entry
-  queue, and the serve loop takes it whole each pass. The thread never prints and never
+  input thread (`backend/intake.rs`) drains every eventq into a 4096-entry queue when a
+  device interrupts, and the serve loop takes it whole each pass. The thread never prints and never
   calls the seat endpoint; every seat decision stays on the serve loop. A full queue
   drops the entry and releases that device's held keys where it was dropped.
 - **The cursor lane stalls and comes back.** A serving `cursor_command` never widens:

@@ -849,6 +849,11 @@ esac
 if [[ "${THYLACINE_TEST_SET_ASIDE:-0}" == "1" ]]; then
     append_tokens+=("thylacine.test-set-aside")
 fi
+# Test lever (ls-graphical-keys-deaf): a test-mode Lictor switches off the interrupts of
+# its input devices as its input thread starts. Gated off by default.
+if [[ "${THYLACINE_TEST_DEAF_INPUT:-0}" == "1" ]]; then
+    append_tokens+=("thylacine.test-deaf-input")
+fi
 # Test lever (ls-graphical-sak-client-death): a test-mode tapestryd dies, saying nothing,
 # in the boot's first trusted episode. Gated off by default.
 if [[ "${THYLACINE_TEST_EPISODE_DEATH:-0}" == "1" ]]; then

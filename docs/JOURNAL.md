@@ -22,6 +22,33 @@ needed the operator.
 
 
 ---
+## 2026-12-25 (corona, 12:26Z-12:44Z): Lictor sleeps
+
+Branch corona/pollable-waits. Opus 5.6. The user of the entry below: both of Lictor's threads sleep in poll. The
+input thread used to look at its three rings every 4 ms, the serve loop at everything every 10 ms, and every
+1 ms while a GPU chain was out. **Not run in a guest**; it compiles for the guest with and without the test
+feature, and Lictor's 195 and libhalcyon's host tests of the display pass.
+
+- **A printed line would have eaten a wakeup.** `/dev/seat` compares what the kernel has told the service with
+  what is. `diagnostic` asks for the status before it prints, so a phase that moved between the seat's step and a
+  printed line was told to the line, and nothing would have reported it to the loop. At a pace of 10 ms this could
+  not be seen: the next pass asked again. The loop now asks both questions last thing before it sleeps, and
+  goes round again if the answer is not the one it acted on. The rule is in TRUSTED-PATH, since the next user of the file can
+  make the same mistake.
+- **The reasons to wake are a struct without a default** (`rest::Left`). Eleven things in a pass end on a clock
+  or are signalled by nobody: they were found by reading every `Instant` in the driver, and the twelfth would hang the
+  display. The compiler can hold the list to be filled in, not to be complete; the audit has to try that.
+- **A count of passes stops working when passes stop.** The seat waited for two more passes of the input thread before it
+  gave keys back to the compositor. A sleeping thread makes none. It is an ask with an answer now, and an ask
+  wakes the thread.
+- **An interrupt that fails must not cost the keyboard**, which is the way to the trusted screen. The device is
+  read on a clock from then on. A lever makes every endpoint fail, so the arm is not one that nothing constructs.
+- **Two scenarios**, `ls-graphical-rest` and `ls-graphical-keys-deaf`, run so far against a scripted guest only: four healthy
+  shapes pass and ten faults are each named. Fourteen at once ran the Mac's expect out of terminals; three that
+  failed so looked like failures of the scenario until their output was read.
+- **Owed:** a guest run of all of it, the idle floor measured, specs/poll_due.tla, the audit round.
+
+---
 ## 2026-12-25 (corona, 12:10Z-12:25Z): a driver waits for its interrupts and the seat in one poll
 
 Branch corona/pollable-waits, on corona/own-limit. Opus 5.6. Operator's vote of the same day. The kernel half

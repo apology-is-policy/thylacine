@@ -780,7 +780,8 @@ change; and the count may wrap, since only a change of it is read. `Follow::new`
 starts at a count of zero, as the driver does, so a first count that is not zero
 is an event since the driver's own first question. `unpin` does not ask by
 itself (its caller does) and leaves an event that is still waiting out its quiet
-time to be asked for when it ends. A clock that reads earlier than the event is
+time to be asked for when it ends. `rests(count)` says that no event waits, so that a
+caller that sleeps between events knows when it may ([[sub-lictor]]). A clock that reads earlier than the event is
 a `Wait`, not a wrap.
 
 An asking can be pointless to make, or fail, for a reason that passes, and the

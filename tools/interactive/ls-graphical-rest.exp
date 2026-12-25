@@ -1,0 +1,26 @@
+#!/usr/bin/expect -f
+# ls-graphical-rest -- the seat's owner sleeps when nothing is left to do, and wakes for
+# what matters (docs/TRUSTED-PATH.md "How the owner learns of a change").
+#
+# Lictor used to look at everything 100 times a second, and at the keyboard 250 times.
+# Now its two threads sleep in poll until a device interrupts, a client writes or
+# /dev/seat has news. A test-mode Lictor says once that its serve loop sleeps without a
+# timeout. Then, each out of a sleep of three seconds: a typed line must run (the
+# keyboard's interrupt and the input thread's pipe), the chord must open the trusted
+# screen and Return must end it (/dev/seat), and a line typed afterwards must arrive (the
+# sweep the seat asks for as it returns: without its answer every key stays kept back).
+# No device may have lost its interrupt, or the clock would be what was tested.
+#
+# Runs under HVF on the ci image.
+set ::env(THYLACINE_ACCEL) hvf
+set ::env(THYLACINE_SERIAL_SAK) 0
+source [file join [file dirname [info script]] lib.exp]
+source [file join [file dirname [info script]] serve-rest.tcl]
+lc_require_image {shell}
+
+boot_heard
+if {[llength $up] == 0} { lc_fail "no input device came up" }
+if {[llength $deaf] != 0} { lc_fail "REST RED: input devices {$deaf} lost their interrupts on an ordinary boot" }
+rest_legs
+lc_quit
+exit 0

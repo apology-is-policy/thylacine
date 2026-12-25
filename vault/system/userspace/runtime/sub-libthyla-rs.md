@@ -984,8 +984,11 @@ tests pass; resident driver migration is boot- and Instrument-verified on HVF.
 ## PCI interrupt tickets and cleanup (2026-09-17)
 
 `hardware::PciIrq` exposes create, initial arm, replayable ticket wait, complete,
-terminal disable and info. It has no AsFd. EAGAIN completion leaves the source
-masked and WAIT delivers a timed retry. Drop disables the endpoint before its
+terminal disable and info. EAGAIN completion leaves the source
+masked and WAIT delivers a timed retry. `PciIrq` and `Irq` are `AsFd` since 2026-12-25: a
+driver polls them beside its other handles (POLLIN while WAIT would return at once, a
+retry that falls due included; [[sub-kernel-irqfwd]]). One poll call at a time may have an
+endpoint. POLLERR and POLLHUP never clear, so its owner drops it from the set. Drop disables the endpoint before its
 handle closes. `PciDev::drop` now detaches its mapped windows; its parent handle
 then closes, while an endpoint or hostmem mapping may still retain the function.
 Drivers must reset before DMA buffers are destroyed. [[abi-pci-irq]].

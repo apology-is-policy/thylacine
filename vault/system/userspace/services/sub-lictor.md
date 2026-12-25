@@ -49,6 +49,9 @@ code:
   - tools/interactive/ls-graphical-sak.exp
   - tools/interactive/ls-graphical-keys-overrun.exp
   - tools/interactive/ls-graphical-keys-behind.exp
+  - tools/interactive/ls-graphical-keys-deaf.exp
+  - tools/interactive/ls-graphical-rest.exp
+  - tools/interactive/serve-rest.tcl
   - tools/interactive/ls-graphical-sak-states.exp
   - tools/interactive/ls-graphical-sak-recover.exp
   - tools/interactive/ls-graphical-sak-dead.exp
@@ -59,6 +62,7 @@ code:
   - tools/interactive/ls-graphical-sak-unread.exp
   - tools/interactive/ls-graphical-sak-scale.exp
   - usr/lictor/src/gap.rs
+  - usr/lictor/src/rest.rs
   - usr/lictor/src/rpc_client.rs
   - usr/lictor/src/skein.rs
   - usr/lictor/src/wire.rs
@@ -77,9 +81,10 @@ updated: 2026-12-25
 
 The ledger's owner is the compositor incarnation, by its stripes, that first
 bound it. Lictor learns of that incarnation's death from the kernel. Once the
-owner holds no connection, Lictor asks `SEAT_CLIENT` at most every 100 ms; the
-kernel clears the designation at the client's exit and reports only a live one,
-so an answer that is not the owner's stripes is its death. A designated peer
+owner holds no connection, Lictor compares it with `SEAT_CLIENT`, which it asks in every
+pass; the kernel clears the designation at the client's exit and reports only a live one,
+so an answer that is not the owner's stripes is its death. The last hang-up can be seen
+before that, and then `/dev/seat` wakes the loop at the exit. A designated peer
 whose stripes are not the owner's says the same at its accept, since the kernel
 designates no other compositor while the owner lives. A connection that closes
 while its compositor lives is only a closed connection.
@@ -296,8 +301,8 @@ the serve thread, the only one that calls the seat endpoint, can ACK into EXCLUS
 ## October 1 production-debt recheck
 
 The stable Main/Aux tree retains the open defaults/geometry/lifecycle items
-listed below: test features enabled by default, 800x720 minimum, 10 ms broker
-poll interval with no measured idle cost, and no supervision/reap after
+listed below: test features enabled by default, 800x720 minimum, a 10 ms broker
+poll interval (gone since 2026-12-25, see Rest) and no supervision/reap after
 successful compositor readiness. Tapestry's idle throttle and GPU resource
 reaping do not close the latter two findings. Pi 400/500 qualification remains
 open. The solid backdrop is the operator-selected presentation; blur is not an
@@ -698,11 +703,35 @@ had; a display that changes during entry or restoration; and the EDID's
 millimetres on this path. `backend/screen.rs` is in no host build, and no lever stalls one of
 Lictor's own commands.
 
-## The kernel can wake it (2026-12-25, the kernel's half only)
+## Rest (2026-12-25)
 
-`seat.h` has `proc_seat_poll`: `/dev/seat` is ready while SEAT_STATUS or SEAT_CLIENT would tell the
-service something new, and at a phase's deadline ([[sub-kernel-proc]]). Lictor does not use it yet:
-its serve loop still asks every 10 ms and its input thread still looks every 4 ms.
+Both threads sleep in poll until something happens. NOT YET RUN IN A GUEST: the code compiles for the
+guest with and without the test feature, and the parts that build on the host are tested there.
+
+**The input thread** polls the interrupt endpoint of each virtio-input function and a pipe of its own.
+It takes the ticket, reads the ISR on a shared line, drains the ring and completes the ticket, in that
+order. What a device posts meanwhile raises the source again at COMPLETE, so no report waits for the
+next one. An endpoint that fails is dropped (`InputDev::deafen`) and that device's ring is read every
+4 ms from then on: the keyboard is the way to the trusted screen, so a failed interrupt must not cost
+it. The serve thread says so once (`lost its interrupt`).
+
+**The serve loop** polls its listener, its connections, the input thread's pipe, `/dev/seat` and the
+GPU's endpoint. The pump takes the GPU's ticket (`service_completions`), as it did, so a fenced chain
+is news as soon as the device says so and not at the next millisecond. A dead engine's endpoint is not
+polled, since nothing takes its tickets.
+
+**The timeout** is `rest::Left::sleep_ms`. `Left` has a field for everything a pass can leave that no
+poll entry reports, and no default, so a new field has to be filled in where the loop builds it.
+Nothing left is -1. An episode, a gap, a parked request, a display event that has not stood, owed
+frees, a stalled lane and a declared lever are 10 ms; one step a pass (a retire, a parked chain) is
+1 ms; chains on the device are 100 ms, for the bound on one that never retires. Host rings that
+programs still map are looked at once a second, because nothing tells when a program lets go of one.
+
+**The answer another caller took.** The kernel counts a change as told once any SEAT_STATUS or
+SEAT_CLIENT has answered with it, and `diagnostic` asks for the status before it prints. A phase that
+moved between `Seat::step` and a printed line would be told to the line and never reported. So the pass
+ends with both questions: SEAT_CLIENT, and `Seat::moved_unseen`, which compares the status with what
+`step` adopted and has the loop go round again if they differ. Whatever moves after them is news.
 
 ## Purpose
 
@@ -1160,9 +1189,10 @@ recovers the seat, not the keystrokes: a report the device dropped is gone
 (`ls-graphical-keys-overrun`, and `ls-graphical-keys-behind` for a real client's
 queue). The same release runs where an entry found the input queue full (see
 Concurrency). Whatever the devices had placed as the seat returns was pressed at a trusted
-screen, and the input thread may not have moved it yet: until a pass of the input
-thread begun after the return has been taken (`intake::passes`, `Seat::tail_until`), what
-it hands over reaches the kernel and `held`, not the compositor, and the seat says how
+screen, and the input thread may not have moved it yet. The seat asks for a sweep
+(`intake::ask`), and until one begun after that has been taken (`intake::answered`,
+`Seat::tail_until`), what the thread
+hands over reaches the kernel and `held`, not the compositor, and the seat says how
 much it kept back (`ls-graphical-sak-dead` leg H, whose lever stops the input thread
 through the held restore). A paint in phase 2 retries after a
 stall and fails the episode on an answer, and in neither case does VISIBLE go out for
@@ -1453,7 +1483,8 @@ generation, phase, semantic frame/visibility sequence, held keys and secret FIFO
 ## Concurrency
 
 Lictor runs two threads. The input thread (`backend/intake.rs`, operator vote 72,
-2026-11-05) owns the virtio-input devices from the end of probe. Every 4 ms it drains
+2026-11-05) owns the virtio-input devices from the end of probe. When one interrupts, or
+the serve loop asks, it drains
 each eventq into one queue of 4096 entries behind a futex `Mutex`, so a serve loop held
 in a synchronous GPU wait (up to `SUBMIT_DEADLINE_MS` behind a stall) leaves no ring
 undrained. It never calls the seat endpoint and never prints: a console write parks in
@@ -1473,11 +1504,9 @@ that read it, before that batch is queued, and the serve loop resumes it after i
 five-second stop, so `ls-graphical-keys-overrun` still overruns the ring.
 
 The input thread writes one byte to a nonblocking pipe the serve loop polls each
-time it queues a batch, after the push, and the loop empties the pipe before its
-next take, so input news waits on the thread's 4 ms pace and not on the loop's.
-While a fenced chain is outstanding on a live engine in a normal seat the loop
-polls at 1 ms (the GPU interrupt is not pollable, so this pace is what finds a
-chain retired and makes it news); otherwise at 10 ms.
+time it queues a batch, after the push, and once more when a sweep has answered an ask,
+and the loop empties the pipe before its next take. How long each thread sleeps is
+under Rest.
 
 The event loop polls physical input independently of broker reply progress.
 Accepted endpoints are nonblocking, so a stalled normal reader cannot park the
@@ -1844,10 +1873,12 @@ Open after that review:
 - There is no layout under 800x720 layout pixels. A display smaller than that
   is given a screen of twice or more its size (since 2026-11-11; before that it
   refused the whole seat at startup), which the frontend shows scaled down.
-- The main loop still wakes at 100 Hz when nothing happens (the seat endpoint
-  is not pollable, so the loop samples it), and the input thread polls the
-  eventqs every 4 ms (vote 72). With the compositor quiet (see News) the ci image
-  idles at 8-10% CPU under HVF.
+- What the machine idles at with both threads asleep is not measured yet. Before,
+  with the main loop at 100 Hz, the input thread at 250 Hz and the compositor quiet
+  (see News), the ci image idled at 8-10% CPU under HVF.
+- A boot that declares a test lever keeps the 10 ms pace, since the levers' shots end on
+  clocks of their own. So no lever scenario shows that the loop wakes from a rest;
+  `ls-graphical-rest` and `ls-graphical-keys-deaf` do.
 - Warden starts the compositor after the service signals READY and never reaps
   it.
 

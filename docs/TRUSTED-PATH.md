@@ -233,8 +233,8 @@ command behind a stall holds the loop about 600 ms. Keys typed meanwhile wait in
 input device's 64-event ring, which fills in about that time at 30 ms a character, the
 pace of a paste or a password manager's auto-type; keys were measured lost that way behind
 a deep client queue, and none at 100 ms a character. Vote 72's second half closes that:
-Lictor's input thread drains the rings every 4 ms into a 4096-entry queue, whatever the
-serve loop is waiting on, and the serve loop takes the queue whole on its next pass. Seat
+Lictor's input thread drains the rings into a 4096-entry queue when a device interrupts,
+whatever the serve loop is waiting on, and the serve loop takes the queue whole on its next pass. Seat
 logic stays on the serve loop. A key is lost now only if the input thread itself stops
 draining for about half a second at that pace, or if the queue fills: about a thousand
 keys behind a serve loop that stands still. An entry that finds the queue full is
@@ -302,6 +302,14 @@ the file is also ready at the phase's deadline, and a sleeping owner wakes to as
 Only the seat service can open the file, and each
 poll checks that again. It carries no content: what changed is asked for with the
 calls above, whose checks are unchanged.
+
+The kernel counts a change as told when any of those calls has answered with it, not
+when the owner's loop has acted on it. An owner that asks in more than one place
+therefore asks once more, last thing before it sleeps, and goes round again if the
+answer is not the one it acted on.
+
+An input device whose interrupt fails is read every 4 ms from then on. The keyboard is
+the way to the trusted screen, so a failed interrupt must not cost it.
 
 **Where the episode runs** (operator vote 37, 2026-11-02). Both SAKs post Corvus
 the same `sak` note, and Corvus used to read the medium off the seat's phase:

@@ -55,6 +55,7 @@ mirrors:
   - "tools/interactive/ls-gpu-sever-boot.exp (EXTINCTION: only -- a compositor that dies under joey's boot check)"
   - "tools/interactive/ls-gpu-gap-late.exp (EXTINCTION: only -- a device that answers every command between two compositors late)"
   - "tools/interactive/ls-gpu-set-aside.exp (EXTINCTION: only -- an object the device will not free, and the next compositor)"
+  - "tools/interactive/serve-rest.tcl (EXTINCTION: only -- what ls-graphical-rest and ls-graphical-keys-deaf share)"
   - "tools/interactive/ls-graphical-sak-client-death.exp (EXTINCTION: only -- a compositor that dies in a trusted episode)"
   - "tools/interactive/ls-graphical-sak-no-compositor.exp (EXTINCTION: only -- the secure attention key after the keeper gave up)"
   - "tools/interactive/ls-halcyon-session-restart.exp (EXTINCTION: only -- a session across a compositor restart)"
