@@ -3094,6 +3094,7 @@ void test_p9_closer_dying_last_close_with_cache_keep(void);
 void test_p9_closer_unheld_session_ends_at_a_close(void);
 void test_p9_closer_unheld_session_ends_at_a_hand_over(void);
 void test_p9_closer_unheld_session_ends_at_an_unmap(void);
+void test_p9_closer_unheld_session_ends_at_a_long_unmap(void);
 void test_p9_closer_unheld_session_ends_at_a_handle(void);
 void test_p9_closer_unheld_session_ends_behind_a_closer(void);
 void test_p9_closer_unheld_counts_an_open_once(void);

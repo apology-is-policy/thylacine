@@ -36,6 +36,7 @@
 
 #include "../../arch/arm64/uart.h"
 #include <thylacine/types.h>
+#include <thylacine/vma.h>
 
 #include "../../mm/phys.h"           // the user pool, full
 
@@ -3653,6 +3654,52 @@ static void unheld_unmap_leg(bool deferred) {
 void test_p9_closer_unheld_session_ends_at_an_unmap(void) {
     unheld_unmap_leg(false);
     unheld_unmap_leg(true);
+}
+
+// An unmap of more than a piece gives most of it back after its hold, in pieces, and the
+// image is among those: 300 mappings of a page stand before it.
+static u32 g_uh_gaps;
+static void uh_gap(struct AddrSpace *as, u64 at) { (void)as; if (at == 0) g_uh_gaps++; }
+
+void test_p9_closer_unheld_session_ends_at_a_long_unmap(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    struct uh u = {0};
+    bool opened = uh_open(&u), mapped = opened, kept = false, on = false, ended = false, gone = false;
+    s64 va = 0, rc = -1;
+    for (u32 i = 0; mapped && i < 300u; i++) {
+        s64 at = sys_burrow_reserve_for_proc(p, PAGE_SIZE, i % 2 ? BURROW_PROT_READ
+                                             : BURROW_PROT_READ | BURROW_PROT_WRITE, 0);
+        if (i == 0) va = at;
+        mapped = at > 0 && at == va + (s64)(i * PAGE_SIZE);
+    }
+    if (mapped) {
+        spin_lock(&p->as->lock);
+        mapped = burrow_map(p, u.b, (u64)va + 300u * PAGE_SIZE, PAGE_SIZE, VMA_PROT_READ) == 0;
+        spin_unlock(&p->as->lock);
+    }
+    if (opened) burrow_unref(u.b);
+    if (mapped) {
+        uh_drop(&u.o.f);
+        uh_drop(&u.o.root);
+        kept      = uh_kept(&u);
+        on        = !uh_ended();
+        g_uh_gaps = 0;
+        burrow_piece_pause_hook_for_test(uh_gap);
+        rc = burrow_detach_range(p, (u64)va, 301u * PAGE_SIZE);
+        burrow_piece_pause_hook_for_test(NULL);
+        ended = uh_ended();
+        gone  = image_cache_live_count_for_test() == u.live0;
+    }
+    p->state = PROC_STATE_ZOMBIE;
+    proc_free(p);
+    uh_end(&u);
+    TEST_ASSERT(mapped, "a file of the session is mapped behind 300 mappings");
+    TEST_ASSERT(kept && on, "control: a mapped image keeps its session, with no other holder");
+    TEST_ASSERT(rc == 0 && g_uh_gaps == 1u, "one unmap takes all, the last 45 after its hold");
+    TEST_ASSERT(gone, "the cache lets the image go");
+    TEST_ASSERT(ended, "and the session ends");
 }
 
 // An open leaves the session's holders once, at its hand-over, and not again when the cache

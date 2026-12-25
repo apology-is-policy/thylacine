@@ -131,6 +131,8 @@ the Burrow's, and the file's close may sleep. So it takes a handle reference and
 stack as a dead Burrow does, alive, and `burrow_free_deferred` drops that reference, which asks. What
 reports a freed region (`burrow_release_mapping_freed`, `vma_free_deferred`'s `out_freed`) therefore looks
 whether the Burrow handed back is dead, and not only whether there is one.
+An unmap that gives back in pieces hands such an image back with the piece it is in
+(`p9_closer.unheld_session_ends_at_a_long_unmap`).
 
 **Charge attribution** is `burrow_charge_record` plus the settled drops —
 `burrow_unref_settled` / `burrow_unref_settled_in` and
@@ -1090,7 +1092,7 @@ has one, and the claim is free when the call returns.
 land in. `burrow_protect` and `SYS_JIT_DESTROY` send their leaves ahead and change the rest
 in one hold ([[sub-kernel-syscall-dispatch]]). A fork sends the leaves of the memory it
 copies ahead (`burrow_fork_ahead`; the tables stay, [[sub-kernel-addrspace]]), and its
-copy is still one hold for any length: 6.7 ms for 256 MiB on the Pi, measured with no leaf
+copy is still one hold for any length: 7.8 ms for 256 MiB on the Pi, and 7.0 ms with no leaf
 in place.
 
 Tests: `long_loops.detach`, `.detach_pieces`, `.kinds_that_leave`, `.dying_file_map`,

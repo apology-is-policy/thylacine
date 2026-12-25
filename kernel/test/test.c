@@ -4301,6 +4301,8 @@ struct test_case g_tests[] = {
                                        test_p9_closer_unheld_session_ends_at_a_hand_over, false, NULL },
     { "p9_closer.unheld_session_ends_at_an_unmap",
                                        test_p9_closer_unheld_session_ends_at_an_unmap, false, NULL },
+    { "p9_closer.unheld_session_ends_at_a_long_unmap",
+                                       test_p9_closer_unheld_session_ends_at_a_long_unmap, false, NULL },
     { "p9_closer.unheld_session_ends_at_a_handle",
                                        test_p9_closer_unheld_session_ends_at_a_handle, false, NULL },
     { "p9_closer.unheld_session_ends_behind_a_closer",
