@@ -22,6 +22,31 @@ needed the operator.
 
 
 ---
+## 2026-12-25 (corona, 19:37Z-19:52Z): what the compositor holds, and what MM-4 still needs
+
+Branch corona/relief, on 6f1ca3525, while audit round 5 reads that commit. Opus 5.6. Nothing here has run in a guest.
+c7386466f and 6d6670851.
+
+**A dialog cost the compositor a display of memory for good.** The survey that section 8 asked for (what tapestryd
+could give back) found one thing of its own: the scratch into which an upload saves the pixels under a card. It was a
+lazy region of the display's size, so one dialog committed 3.9 MiB at 1280x800, 31.6 MiB at 3840x2160, and nothing let
+go of it. The worse half is how the pages came: by faults, and a fault that finds no memory ends the program, so a dialog
+opened on a full machine would have taken the display down instead of being refused. I had first queued it as a P3 to be
+written later. It turned out to be small, because the plan of an upload is exact for any rectangle and has had a test for
+that since September: a tall upload goes in bands of 128 rows, and the scratch holds one band (1 MiB at 1280).
+
+**A test that looked at 80 rows.** The scenario for a dialog's dim samples a strip at mid-height, so a band left out
+above or below would have passed it. It reads every 32-row slice of the column now.
+
+**The list for MM-4 is written down (section 20).** Matching section 10's required tests against the tree found two that
+nobody had written, one buffer let go by its three holders in every order and a thousand rounds of use, and one reason
+in the ABI that nothing ever answered: a buffer refused because memory is in pieces said that memory was out. All three
+are in 6d6670851. The kernel compiles and nine planted faults compile; neither the suite nor the faults have run. Of the
+production gate most lines are open, among them two sessions side by side and the SAK under memory pressure.
+
+**Open.** Hidden windows of the picture viewer and of SDL programs keep three buffers each (S29-514).
+
+---
 ## 2026-12-25 (corona, 19:19Z-19:34Z): the same, read as an adversary
 
 Branch corona/relief. Opus 5.6. Nothing here has run in a guest. The commit is 4197dc99b.
