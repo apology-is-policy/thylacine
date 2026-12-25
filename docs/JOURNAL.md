@@ -69,6 +69,10 @@ Boot three: 3004 of 3004. It then stops in user space, at `pouch-hello-malloc`, 
 
 **A checker of mine had been saying "0 red" without listening** (07:50Z). A wrapper runs the 14 static checkers of the build side by side. It handed their command lines to `xargs`, which takes the quotes away, so for ten of them the wrapper judged a python that was given nothing to do, and the real checker ran after it, uncounted. This time a FAIL stood in the text above the "0 red": a test on `room-first` kept its thread slot inside a function, which `check-test-dying-slots.py` refuses. The storage was right, and the image would not have been built. The wrapper is cured and was seen red on that file before the file was (66406feb0). With its verdicts back, both branches pass all 14. What landed before went through the build itself, which runs the same checkers.
 
+**The whole boot is green** (08:11Z to 08:24Z, `room-first` 66406feb0 with main 44056536c): the first image of the branch, 3009 of 3009, every probe after the suite, and beside it the host set, 34 checkers and 314 legs. The image is on the Pi, so its boots go past the suite again.
+
+**Main moved once more, and one line of the merge was wrong without a conflict** (99259bcb0). Main now records ENOMEM where a walk asks for memory; `leda-next` had the same line in the same function, found on its own. Main's test counts what a thread allocates and frees, in `kmalloc` and in `kfree`. The follow-ups have a second allocator, `kmalloc_user`, whose pages `kfree` takes back, and git put the two together without a word: every union walk would have freed one more than it took. It counts now, and can be refused (b83d9a56a, and 850c21899 for `room-first`). Neither merge has been booted yet.
+
 ---
 ## 2026-12-24, from 17:26Z (leda): the follow-ups' last boot, and WebKit's patches meet the kernel that landed
 
