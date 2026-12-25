@@ -252,6 +252,7 @@ const FK_READY: u64 = 4;
 // values, so the 4-byte revents bitmap is what dev9p_poll_revents_of parses).
 const POLLIN: u16 = 0x001;
 const POLLOUT: u16 = 0x004;
+const POLLERR: u16 = 0x008;
 const POLLHUP: u16 = 0x010;
 
 fn is_pts(path: u64) -> bool {
@@ -950,20 +951,24 @@ impl Ptys {
 
     /// The poll revents for a SLAVE poller of pts `n` (item 10; the netd
     /// check_ready convention -- POLLIN/POLLOUT masked to the request, POLLHUP
-    /// always reported). Non-consuming: it only reads ring state. POLLIN mirrors
-    /// read_ready (a line queued OR the master gone => the slave read is
-    /// non-blocking, EOF-as-readable included); POLLOUT is s2m room; POLLHUP is
-    /// carrier loss (n_master == 0).
+    /// and POLLERR always reported). Non-consuming: it only reads ring state.
+    /// POLLIN mirrors read_ready (a line queued OR the master gone => the slave
+    /// read is non-blocking, EOF-as-readable included); POLLOUT is s2m room, or
+    /// the master gone, when a write returns at once whatever the ring holds.
+    /// POLLHUP is carrier loss (n_master == 0), and POLLERR goes with it, as on
+    /// Linux: `select` takes a POLLHUP into its read set only, so a writer
+    /// waiting on a full ring would sleep on without it.
     fn ready_revents(&self, n: u32, mask: u16) -> u16 {
         let mut revents = 0u16;
         if mask & POLLIN != 0 && self.read_ready(n, false) {
             revents |= POLLIN;
         }
-        if mask & POLLOUT != 0 && self.slave_writable(n) {
+        let gone = self.master_gone(n);
+        if mask & POLLOUT != 0 && (gone || self.slave_writable(n)) {
             revents |= POLLOUT;
         }
-        if self.master_gone(n) {
-            revents |= POLLHUP;
+        if gone {
+            revents |= POLLHUP | POLLERR;
         }
         revents
     }
@@ -3078,6 +3083,11 @@ pub fn selftest() -> Result<(), &'static str> {
         if ptys.ready_revents(r, POLLOUT) & POLLOUT == 0 {
             return Err("ready-pollout-clear");
         }
+        // A full ring: a POLLOUT poller would park.
+        while ptys.slave_write(r, &[b'y'; 64]) != 0 {}
+        if ptys.ready_revents(r, POLLOUT) != 0 {
+            return Err("ready-full-ring-pollout-set");
+        }
         // Master gone: POLLHUP always reported, and the slave read is then
         // EOF-readable (POLLIN set even on an empty ring). This is the ^C-idle
         // teardown edge -- ut wakes on the ready file and its fd-0 read EOFs.
@@ -3088,6 +3098,10 @@ pub fn selftest() -> Result<(), &'static str> {
         }
         if rv & POLLIN == 0 {
             return Err("ready-eof-not-readable");
+        }
+        // And the writer wakes, though the ring is as full as before.
+        if ptys.ready_revents(r, POLLOUT) != POLLOUT | POLLHUP | POLLERR {
+            return Err("ready-hup-writer-not-woken");
         }
     }
 

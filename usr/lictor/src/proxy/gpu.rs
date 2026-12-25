@@ -6,7 +6,7 @@ use libdriver::Error;
 use libthyla_rs::{t_weft_share, t_weft_unshare};
 use super::hostmem::Rings;
 use crate::{rpc_client::Client, gpu_api::{Info, First, Stats, Frees, TextureUse, Request, BufferRef, RingInfo}, wire::Wire};
-pub use crate::gpu_api::{FenceTag, FenceVindication, FencedErr, Engine, FailureCause, failure_cause};
+pub use crate::gpu_api::{FenceTag, FenceVindication, FencedErr, Engine, FailureCause, failure_cause, Unmade, unmade};
 pub use super::hostmem::{HostMap, HostObject};
 pub const PAGE_SIZE: u64 = 4096;
 pub const RING_DMA_SIZE: usize = 8192;
@@ -51,6 +51,10 @@ pub struct Gpu {
     /// an accepted one is the last word. Kept here, where every scanout
     /// command passes, by the test the broker parks a resource by.
     pub scanout_unsettled: bool,
+    /// The last command to turn the display off was not accepted, and no scanout command
+    /// has been since: what it was to end may still be shown
+    /// (`gpu_api::scanout_off_owed_after`).
+    pub scanout_off_owed: bool,
     pub num_capsets: u32,
     pub capset_blob: alloc::vec::Vec<u8>,
     pub capset_id: u32,
@@ -84,6 +88,7 @@ impl Gpu {
             restores_blank: stats.restores_blank,
             restore_blanked: false,
             scanout_unsettled: false,
+            scanout_off_owed: false,
             num_capsets: info.num_capsets,
             capset_blob: info.capset_blob,
             capset_id: info.capset_id,
@@ -120,9 +125,11 @@ impl Gpu {
     /// A scanout command's verdict, read against its own request's span
     /// (`gpu_api::scanout_unsettled_after`): a stall the broker met between
     /// two requests (its owed-free pass's, its own screen's) staged none of it.
-    fn scanout_answered(&mut self, accepted: bool) {
+    fn scanout_answered(&mut self, resource_id: u32, accepted: bool) {
         self.scanout_unsettled = crate::gpu_api::scanout_unsettled_after(
             self.scanout_unsettled, accepted, self.stalls_begun, self.stalls);
+        self.scanout_off_owed = crate::gpu_api::scanout_off_owed_after(
+            self.scanout_off_owed, accepted, resource_id == 0);
         if accepted { self.restore_blanked = false; }
     }
     /// The broker's count of display events as of its last reply of any kind:
@@ -153,8 +160,9 @@ impl Gpu {
         unsafe { t_weft_unshare(share as u64); }
         result?
     }
-    /// A host object, cleared. `len` is rounded up to whole pages. `TooManyResources`:
-    /// nothing was made, because the context has not yet got rid of what it gave back.
+    /// A host object, cleared. `len` is rounded up to whole pages. `Later`: nothing was
+    /// sent, because the device has yet to let go of what the context gave back, or a
+    /// chain of the context's is parked that a create naming `blob_id` must not pass.
     pub fn mint_host3d_ring(&mut self, res_id: u32, ctx_id: u32, len: u32, blob_id: u64) -> Result<HostObject, Error> {
         let info: Result<RingInfo, Error> = self.invoke(Request::MintHost3dRing { res_id, ctx_id, len, blob_id })?;
         let info = info?;
@@ -249,14 +257,20 @@ impl Gpu {
     }
     /// `payer`: who answers for the host memory (`texture::payer`), 0 for the
     /// compositor's own. `TooManyResources`: that program, or all, has its share;
-    /// nothing was made.
+    /// `Later`: it has, with what it gave back and the device still keeps. Nothing was made.
     #[allow(clippy::too_many_arguments)]
     pub fn resource_create_3d(&mut self, payer: u64, resource_id: u32, target: u32, format: u32, bind: u32, width: u32, height: u32, depth: u32, array_size: u32, last_level: u32, nr_samples: u32, flags: u32) -> Result<(), Error> {
         self.invoke(Request::ResourceCreate3d { resource_id, target, format, bind, width, height, depth, array_size, last_level, nr_samples, flags, payer }).unwrap_or_else(Err)
     }
+    /// What `resource_create_3d` would say of the room for this shape, asked before a
+    /// backing is made for it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn texture_room(&self, payer: u64, target: u32, format: u32, width: u32, height: u32, depth: u32, array_size: u32, last_level: u32, nr_samples: u32) -> Result<(), Error> {
+        self.query(Request::TextureRoom { target, format, width, height, depth, array_size, last_level, nr_samples, payer }).unwrap_or_else(Err)
+    }
     pub fn set_scanout(&mut self, resource_id: u32, w: u32, h: u32) -> Result<(), Error> {
         let r: Result<(), Error> = self.invoke(Request::SetScanout { resource_id, w, h }).unwrap_or(Err(Error::Hardware));
-        self.scanout_answered(r.is_ok());
+        self.scanout_answered(resource_id, r.is_ok());
         r
     }
     pub fn cursor(&mut self, shape: u8, scale: u16, x: u32, y: u32, visible: bool) -> Result<(), Error> {
@@ -264,12 +278,12 @@ impl Gpu {
     }
     pub fn set_scanout_blob(&mut self, resource_id: u32, w: u32, h: u32, format: u32, stride: u32) -> Result<(), Error> {
         let r: Result<(), Error> = self.invoke(Request::SetScanoutBlob { resource_id, w, h, format, stride }).unwrap_or(Err(Error::Hardware));
-        self.scanout_answered(r.is_ok());
+        self.scanout_answered(resource_id, r.is_ok());
         r
     }
     pub fn set_scanout_blob_then_flush(&mut self, resource_id: u32, w: u32, h: u32, format: u32, stride: u32) -> Result<(), Error> {
         let r: Result<(), Error> = self.invoke(Request::SetScanoutBlobThenFlush { resource_id, w, h, format, stride }).unwrap_or(Err(Error::Hardware));
-        self.scanout_answered(r.is_ok());
+        self.scanout_answered(resource_id, r.is_ok());
         r
     }
     /// Refused as `mint_host3d_ring` is.

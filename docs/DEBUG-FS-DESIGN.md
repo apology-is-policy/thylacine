@@ -2219,7 +2219,25 @@ any thread of a multi-threaded spawner can consume).
    found the child still unborn; #811 unwinds it, for group death alone since
    §5g). The child's death wakes it for
    free (`proc_become_zombie_locked`), and every write to the mark wakes it too,
-   under the lock, so no path out of UNBORN can strand the spawner. When the pid
+   under the lock, so no path out of UNBORN can strand the spawner. A job stop
+   of the child alone ends the wait as well (2026-12-24): one that
+   `SPAWN_EXT_JOB` put in front of the terminal can be stopped by its key while it
+   loads its image. It then sleeps short of the birth park until it is continued,
+   and the spawner, whose terminal it has, is the one to do that. Its hold stands,
+   so once continued it still parks before its first instruction. **The pid then
+   names an unborn child:** a debugger looks at the
+   child's state, and continues it, before it asks for a stop, because a stop now
+   finds no EL0 frame and takes the hold. That is so for every held child, not only
+   for one with a group of its own: somebody can stop it by its pid. A child that is
+   stopped with its spawner is continued with it, so that does not end the wait: `^Z` and `fg`
+   while a debugger launches its target cost it nothing. For that the two must be
+   stopped together. A spawner that catches the key, or holds it back, is not
+   stopped by it, and its shell then has nothing to continue; so the child, whose
+   default would be to stop, is passed over as well while it is UNBORN. It loads
+   on, the spawn returns, and the spawner's handler decides with the pid in hand.
+   Somebody may also resume one of the two by its pid (`/proc/<pid>/ctl`): a resume
+   of the spawner wakes its wait, which finds the child stopped alone, and ends.
+   Otherwise, when the pid
    comes back, the child's image is loaded and the child has executed nothing,
    which is the macOS contract. A late exec failure still reports as the child's
    exit status, as it does for any spawn.

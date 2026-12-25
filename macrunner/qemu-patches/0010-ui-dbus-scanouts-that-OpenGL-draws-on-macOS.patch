@@ -1,0 +1,1044 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Wed, 23 Dec 2026 00:35:44 +0100
+Subject: [PATCH] ui/dbus: scanouts that OpenGL draws, on macOS
+
+With gl=on the listener had an arm for GBM and one for Direct3D, and on macOS
+sent a client nothing. A texture is now copied, on the GPU, into one of three
+IOSurfaces; when a Metal shared event says the copy is finished the client is
+told the surface's number, and it gives the surface back when it has shown a
+later one. Nobody waits for the GPU. While no surface is free the device stops,
+as it does until a dma-buf is answered.
+
+The guest's own texture is not shared: a client would then show it while the
+guest draws the next frame in it.
+
+An IOSurface crosses between processes as a Mach object. qemu-xpc sends it on
+its connection to the application. A surface's global ID would do without, but
+any program on the Mac can open a surface that has one. With another program, or
+a client without the interface, a texture is read back into the shared memory a
+client maps already. The rectangle is the guest's, and is cut to the scanout.
+A plain surface goes from its memory as it does without OpenGL.
+---
+ include/ui/egl-helpers.h      |  11 ++
+ include/ui/iosurface-frames.h |  46 +++++
+ system/main-xpc.c             |  38 +++-
+ ui/dbus-display1.xml          |  42 ++++
+ ui/dbus-listener.c            | 218 ++++++++++++++++++++-
+ ui/dbus.c                     |   8 +
+ ui/egl-helpers.c              |  40 ++++
+ ui/iosurface-frames.m         | 354 ++++++++++++++++++++++++++++++++++
+ ui/meson.build                |   6 +
+ ui/trace-events               |   3 +
+ 10 files changed, 763 insertions(+), 3 deletions(-)
+ create mode 100644 include/ui/iosurface-frames.h
+ create mode 100644 ui/iosurface-frames.m
+
+diff --git a/include/ui/egl-helpers.h b/include/ui/egl-helpers.h
+index c62c0c0..deb3ec6 100644
+--- a/include/ui/egl-helpers.h
++++ b/include/ui/egl-helpers.h
+@@ -33,6 +33,9 @@ void egl_fb_setup_for_tex(egl_fb *fb, int width, int height,
+                           GLuint texture, bool delete);
+ void egl_fb_setup_new_tex(egl_fb *fb, int width, int height);
+ void egl_fb_blit(egl_fb *dst, egl_fb *src, bool flip);
++/* A scanout at its own size into dst, its top row in dst's row 0. */
++void egl_fb_blit_scanout(egl_fb *dst, egl_fb *src,
++                         const ScanoutTexture *scanout);
+ void egl_fb_read(DisplaySurface *dst, egl_fb *src);
+ void egl_fb_read_rect(DisplaySurface *dst, egl_fb *src, int x, int y, int w, int h);
+ 
+@@ -42,6 +45,14 @@ void egl_texture_blend(QemuGLShader *gls, egl_fb *dst, egl_fb *src, bool flip,
+ 
+ extern EGLContext qemu_egl_rn_ctx;
+ 
++/*
++ * Work in QEMU's own context: a framebuffer belongs to the context it was made
++ * in, and whose is current when a display is called is the device's affair.
++ * What enter returns is given to leave.
++ */
++EGLContext egl_enter_rn_ctx(void);
++void egl_leave_rn_ctx(EGLContext was);
++
+ #ifdef CONFIG_GBM
+ 
+ extern int qemu_egl_rn_fd;
+diff --git a/include/ui/iosurface-frames.h b/include/ui/iosurface-frames.h
+new file mode 100644
+index 0000000..154bb34
+--- /dev/null
++++ b/include/ui/iosurface-frames.h
+@@ -0,0 +1,46 @@
++/*
++ * OpenGL ES frames for another process, as IOSurfaces
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef UI_IOSURFACE_FRAMES_H
++#define UI_IOSURFACE_FRAMES_H
++
++#include <IOSurface/IOSurfaceRef.h>
++#include "ui/console.h"
++
++/*
++ * macOS has no descriptor for a texture. What two processes share is an
++ * IOSurface, and it crosses as a Mach object, which no socket carries. So a
++ * scanout is copied, on the GPU, into one of a few surfaces that the other side
++ * was sent when they were made, and from then on a frame is a surface's number.
++ *
++ * All of this is called on the main loop's thread.
++ */
++typedef struct IOSurfaceFrames IOSurfaceFrames;
++
++/*
++ * How a surface reaches the other process, and false if it cannot: set by the
++ * program that has a way, before the display starts. Surfaces are numbered as
++ * they are made, and those with a number below @first are not used again.
++ */
++extern bool (*iosurface_frames_send)(uint32_t id, uint32_t first,
++                                     IOSurfaceRef surface);
++
++/* The GPU has finished frame @id, which is the taker's until it is released. */
++typedef void IOSurfaceFrameReady(void *opaque, uint32_t id);
++
++IOSurfaceFrames *iosurface_frames_new(uint32_t width, uint32_t height,
++                                      IOSurfaceFrameReady *ready, void *opaque,
++                                      Error **errp);
++void iosurface_frames_free(IOSurfaceFrames *frames);
++bool iosurface_frames_fit(IOSurfaceFrames *frames,
++                          uint32_t width, uint32_t height);
++
++/* Copy a scanout into a surface nobody has; false if there is none now. */
++bool iosurface_frames_draw(IOSurfaceFrames *frames,
++                           const ScanoutTexture *scanout);
++void iosurface_frames_release(IOSurfaceFrames *frames, uint32_t id);
++
++#endif /* UI_IOSURFACE_FRAMES_H */
+diff --git a/system/main-xpc.c b/system/main-xpc.c
+index bfdc300..4259041 100644
+--- a/system/main-xpc.c
++++ b/system/main-xpc.c
+@@ -11,6 +11,11 @@
+  *           -chardev socket,id=mon,fd=@fd:mon@
+  *   "log"   a file descriptor that becomes stdout and stderr (optional)
+  *
++ * On the same connection the application is sent the surfaces that OpenGL frames
++ * come in, a dictionary for each: "surface", an IOSurface, "id", the number
++ * org.qemu.Display1.Listener.Darwin.IOSurface has for it, and "first": those
++ * with a lower number than that are not used again.
++ *
+  * The reply is a dictionary with "error", a string, if the message was not
+  * taken, and without it if a machine is being started. What QEMU then says of
+  * its command line goes to the log. An application whose machine is more than
+@@ -36,6 +41,31 @@
+ #include "system/replay.h"
+ #include "system/runstate.h"
+ #include "system/system.h"
++#ifdef CONFIG_OPENGL
++#include <IOSurface/IOSurfaceAPI.h>
++#include "ui/iosurface-frames.h"
++
++/* Whose machine it is; set before the machine's thread is started. */
++static xpc_connection_t application;
++
++static bool send_surface(uint32_t id, uint32_t first, IOSurfaceRef surface)
++{
++    xpc_object_t object = IOSurfaceCreateXPCObject(surface);
++    xpc_object_t msg;
++
++    if (!object) {
++        return false;
++    }
++    msg = xpc_dictionary_create(NULL, NULL, 0);
++    xpc_dictionary_set_uint64(msg, "id", id);
++    xpc_dictionary_set_uint64(msg, "first", first);
++    xpc_dictionary_set_value(msg, "surface", object);
++    xpc_connection_send_message(application, msg);
++    xpc_release(msg);
++    xpc_release(object);
++    return true;
++}
++#endif
+ 
+ /*
+  * The machine's thread stands in for the main thread of an ordinary QEMU, and
+@@ -139,7 +169,7 @@ static char **machine_argv(xpc_object_t msg, const char **why)
+ }
+ 
+ /* Start the machine a message describes; the reason if it is not taken. */
+-static const char *start_machine(xpc_object_t msg)
++static const char *start_machine(xpc_connection_t peer, xpc_object_t msg)
+ {
+     const char *why = NULL;
+     char **argv;
+@@ -162,6 +192,10 @@ static const char *start_machine(xpc_object_t msg)
+         dup2(log, STDERR_FILENO);
+         close(log);
+     }
++#ifdef CONFIG_OPENGL
++    application = xpc_retain(peer);
++    iosurface_frames_send = send_surface;
++#endif
+     /* A service with nothing in progress may be ended; this one is busy. */
+     xpc_transaction_begin();
+ 
+@@ -193,7 +227,7 @@ static void accept_application(xpc_connection_t peer)
+         } else if (type == XPC_TYPE_DICTIONARY) {
+             const char *why = xpc_dictionary_get_bool(event, "wait")
+                 ? "there is no machine of yours here to wait for"
+-                : start_machine(event);
++                : start_machine(peer, event);
+             xpc_object_t reply = xpc_dictionary_create_reply(event);
+ 
+             if (!why) {
+diff --git a/ui/dbus-display1.xml b/ui/dbus-display1.xml
+index d96bae2..8517e31 100644
+--- a/ui/dbus-display1.xml
++++ b/ui/dbus-display1.xml
+@@ -516,6 +516,48 @@
+   </interface>
+   <?endif?>
+ 
++  <!--
++      org.qemu.Display1.Listener.Darwin.IOSurface:
++
++      This optional client-side interface can complement
++      org.qemu.Display1.Listener on ``/org/qemu/Display1/Listener`` for scanouts
++      that OpenGL draws on macOS. A frame is copied, on the GPU, into one of a few
++      IOSurfaces. The surfaces do not come this way, since a socket does not carry
++      them: the program that is QEMU has to have sent them to the client, each
++      with its number, as qemu-xpc does over its connection.
++  -->
++  <?if $(env.HOST_OS) == darwin?>
++  <interface name="org.qemu.Display1.Listener.Darwin.IOSurface">
++    <!--
++        ScanoutIOSurface:
++        @id: the number of the surface.
++        @width: display width, in pixels.
++        @height: display height, in pixels.
++
++        Resize and update the display content with a surface. The GPU has finished
++        it, and QEMU leaves it alone until it is released. Its first row is the
++        top one. The surface itself may arrive after this call, or be one that is
++        not used again by the time the call is read: another size has been set.
++    -->
++    <method name="ScanoutIOSurface">
++      <arg type="u" name="id" direction="in"/>
++      <arg type="u" name="width" direction="in"/>
++      <arg type="u" name="height" direction="in"/>
++    </method>
++
++    <!--
++        ReleaseIOSurface:
++        @id: the number of the surface.
++
++        The client reads the surface no more, on the GPU neither, until it is
++        handed it again. While the client has all of them QEMU's device stops.
++    -->
++    <signal name="ReleaseIOSurface">
++      <arg type="u" name="id"/>
++    </signal>
++  </interface>
++  <?endif?>
++
+   <!--
+       org.qemu.Display1.Listener.Win32.Map:
+ 
+diff --git a/ui/dbus-listener.c b/ui/dbus-listener.c
+index 2e2f6ba..58123b6 100644
+--- a/ui/dbus-listener.c
++++ b/ui/dbus-listener.c
+@@ -40,6 +40,9 @@
+ #include "ui/egl-helpers.h"
+ #include "ui/egl-context.h"
+ #include "ui/qemu-pixman.h"
++#ifdef CONFIG_DARWIN
++#include "ui/iosurface-frames.h"
++#endif
+ #endif
+ #include "trace.h"
+ 
+@@ -87,6 +90,17 @@ struct _DBusDisplayListener {
+     QemuDBusDisplay1ListenerUnixMap *map_proxy;
+     QemuDBusDisplay1ListenerUnixScanoutDMABUF2 *scanout_dmabuf_v2_proxy;
+ #endif
++#if defined(CONFIG_DARWIN) && defined(CONFIG_OPENGL)
++    QemuDBusDisplay1ListenerDarwinIOSurface *iosurface_proxy;
++    ScanoutTexture texture;   /* backing_id is 0 while a surface is shown */
++    IOSurfaceFrames *frames;  /* NULL: textures are read back into the surface */
++    uint32_t refused_width;   /* no frames of this size could be made */
++    uint32_t refused_height;
++    int64_t refused_until;    /* nor is another size tried before this time */
++    bool frame_waits;         /* the texture has a frame and no surface is free */
++    egl_fb source;            /* these two for reading back */
++    egl_fb fb;
++#endif
+ 
+     guint dbus_filter;
+     guint32 display_serial_to_discard;
+@@ -115,10 +129,121 @@ static void ddl_discard_cursor_messages(DBusDisplayListener *ddl)
+ }
+ 
+ #ifdef CONFIG_OPENGL
++#ifdef CONFIG_DARWIN
++/* The guest draws no further while its last frame has nowhere to go. */
++static void dbus_frame_waits(DBusDisplayListener *ddl, bool waits)
++{
++    if (ddl->frame_waits != waits) {
++        trace_dbus_iosurface_wait(waits);
++        ddl->frame_waits = waits;
++        qemu_console_hw_gl_block(ddl->dcl.con, waits);
++    }
++}
++
++static void dbus_forget_texture(DBusDisplayListener *ddl)
++{
++    ddl->texture.backing_id = 0;
++    dbus_frame_waits(ddl, false);
++}
++
++static void dbus_frame_draw(DBusDisplayListener *ddl)
++{
++    dbus_frame_waits(ddl, !iosurface_frames_draw(ddl->frames, &ddl->texture));
++}
++
++static void dbus_frame_ready(void *opaque, uint32_t id)
++{
++    DBusDisplayListener *ddl = opaque;
++
++    if (!ddl->texture.backing_id) {
++        /* A frame of a scanout that is no more. */
++        iosurface_frames_release(ddl->frames, id);
++        return;
++    }
++    trace_dbus_scanout_iosurface(id, ddl->texture.width, ddl->texture.height);
++    qemu_dbus_display1_listener_darwin_iosurface_call_scanout_iosurface(
++        ddl->iosurface_proxy, id, ddl->texture.width, ddl->texture.height,
++        G_DBUS_CALL_FLAGS_NONE, DBUS_DEFAULT_TIMEOUT, NULL, NULL, NULL);
++}
++
++static void
++dbus_frame_released(QemuDBusDisplay1ListenerDarwinIOSurface *proxy,
++                    guint id, DBusDisplayListener *ddl)
++{
++    trace_dbus_release_iosurface(id);
++    iosurface_frames_release(ddl->frames, id);
++    if (ddl->frame_waits) {
++        dbus_frame_draw(ddl);
++    }
++}
++
++/*
++ * Whether there are frames of the texture's size; they are made if there are
++ * none. A size that cannot be had, perhaps for want of memory, is not tried
++ * again. Another one is, but not at once: the guest chooses the sizes, and each
++ * try costs the main thread time and the log a line.
++ */
++static bool dbus_frames_fit(DBusDisplayListener *ddl)
++{
++    uint32_t w = ddl->texture.width, h = ddl->texture.height;
++    int64_t now = g_get_monotonic_time();
++    Error *err = NULL;
++
++    if (iosurface_frames_fit(ddl->frames, w, h)) {
++        return true;
++    }
++    g_clear_pointer(&ddl->frames, iosurface_frames_free);
++    if (!ddl->iosurface_proxy || now < ddl->refused_until ||
++        (w == ddl->refused_width && h == ddl->refused_height)) {
++        return false;
++    }
++    ddl->refused_width = ddl->refused_height = 0;
++    ddl->frames = iosurface_frames_new(w, h, dbus_frame_ready, ddl, &err);
++    if (!ddl->frames) {
++        warn_reportf_err(err, "dbus: frames are copied by the CPU: ");
++        ddl->refused_width = w;
++        ddl->refused_height = h;
++        ddl->refused_until = now + 10 * G_USEC_PER_SEC;
++    }
++    return ddl->frames;
++}
++
++/* What of a texture's rectangle the display shows goes into the surface. */
++static void dbus_frame_read(DBusDisplayListener *ddl, int x, int y, int w, int h)
++{
++    const ScanoutTexture *t = &ddl->texture;
++    int64_t left = MAX((int64_t)x - t->x, 0);
++    int64_t top = MAX((int64_t)y - t->y, 0);
++    int64_t right = MIN((int64_t)x + w - t->x, t->width);
++    int64_t bottom = MIN((int64_t)y + h - t->y, t->height);
++    EGLContext was;
++
++    if (left >= right || top >= bottom || !ddl->ds ||
++        surface_width(ddl->ds) != t->width ||
++        surface_height(ddl->ds) != t->height) {
++        return;
++    }
++
++    was = egl_enter_rn_ctx();
++    if (ddl->fb.width != t->width || ddl->fb.height != t->height) {
++        egl_fb_destroy(&ddl->fb);
++        egl_fb_setup_new_tex(&ddl->fb, t->width, t->height);
++    }
++    egl_fb_blit_scanout(&ddl->fb, &ddl->source, t);
++    egl_fb_read_rect(ddl->ds, &ddl->fb, left, top, right - left, bottom - top);
++    egl_leave_rn_ctx(was);
++
++    dbus_gfx_update(&ddl->dcl, left, top, right - left, bottom - top);
++}
++#endif /* CONFIG_DARWIN */
++
+ static void dbus_scanout_disable(DisplayChangeListener *dcl)
+ {
+     DBusDisplayListener *ddl = container_of(dcl, DBusDisplayListener, dcl);
+ 
++#ifdef CONFIG_DARWIN
++    dbus_forget_texture(ddl);
++#endif
+     ddl_discard_display_messages(ddl);
+ 
+     qemu_dbus_display1_listener_call_disable(
+@@ -249,12 +374,23 @@ static void dbus_update_gl_cb(GObject *source_object,
+ static void dbus_call_update_gl(DisplayChangeListener *dcl,
+                                 int x, int y, int w, int h)
+ {
+-#if defined(CONFIG_GBM) || defined(WIN32)
++#if defined(CONFIG_GBM) || defined(WIN32) || defined(CONFIG_DARWIN)
+     DBusDisplayListener *ddl = container_of(dcl, DBusDisplayListener, dcl);
+ #endif
+ 
+     trace_dbus_update_gl(x, y, w, h);
+ 
++#ifdef CONFIG_DARWIN
++    if (!ddl->texture.backing_id) {
++        dbus_gfx_update(dcl, x, y, w, h);
++    } else if (dbus_frames_fit(ddl)) {
++        dbus_frame_draw(ddl);
++    } else {
++        dbus_frame_read(ddl, x, y, w, h);
++    }
++    return;
++#endif
++
+     glFlush();
+ #ifdef CONFIG_GBM
+     qemu_console_hw_gl_block(ddl->dcl.con, true);
+@@ -626,6 +762,22 @@ static void dbus_scanout_texture(DisplayChangeListener *dcl,
+         egl_fb_setup_for_tex(&ddl->fb, backing_width, backing_height, tex_id, false);
+     }
+ #endif
++
++#ifdef CONFIG_DARWIN
++    DBusDisplayListener *ddl = container_of(dcl, DBusDisplayListener, dcl);
++
++    ddl->texture = (ScanoutTexture) {
++        tex_id, backing_y_0_top, backing_width, backing_height, x, y, w, h,
++    };
++    /* What was owed was the surface's, or the last texture's. */
++    dbus_frame_waits(ddl, false);
++#ifdef CONFIG_PIXMAN
++    pixman_region32_clear(&ddl->gl_damage);
++#else
++    ddl->gl_damage = 0;
++#endif
++    dbus_frames_fit(ddl);
++#endif
+ }
+ 
+ #ifdef CONFIG_GBM
+@@ -713,6 +865,12 @@ static void dbus_gl_refresh(DisplayChangeListener *dcl)
+ 
+     qemu_console_hw_update(dcl->con);
+ 
++#ifdef CONFIG_DARWIN
++    if (ddl->frame_waits) {
++        /* A surface comes back by a release, or is given up for lost. */
++        dbus_frame_draw(ddl);
++    }
++#endif
+     if (!ddl->ds || qemu_console_is_gl_blocked(ddl->dcl.con)) {
+         return;
+     }
+@@ -823,11 +981,23 @@ static void dbus_gfx_update(DisplayChangeListener *dcl,
+                             int x, int y, int w, int h)
+ {
+     DBusDisplayListener *ddl = container_of(dcl, DBusDisplayListener, dcl);
++    int64_t right, bottom;
+ 
+     assert(ddl->ds);
+ 
+     trace_dbus_update(x, y, w, h);
+ 
++    /* The guest names the rectangle, and may name more than there is. */
++    right = MIN((int64_t)x + w, surface_width(ddl->ds));
++    bottom = MIN((int64_t)y + h, surface_height(ddl->ds));
++    x = MAX(x, 0);
++    y = MAX(y, 0);
++    if (x >= right || y >= bottom) {
++        return;
++    }
++    w = right - x;
++    h = bottom - y;
++
+     if (dbus_scanout_map(ddl)) {
+ #ifdef WIN32
+         qemu_dbus_display1_listener_win32_map_call_update_map(
+@@ -862,6 +1032,11 @@ static void dbus_gl_gfx_switch(DisplayChangeListener *dcl,
+ 
+     ddl->ds = new_surface;
+     ddl->ds_share = SHARE_KIND_NONE;
++#ifdef CONFIG_DARWIN
++    /* It is in memory, and goes from there: dbus_call_update_gl(). */
++    dbus_forget_texture(ddl);
++    return;
++#endif
+     if (ddl->ds) {
+         int width = surface_width(ddl->ds);
+         int height = surface_height(ddl->ds);
+@@ -957,6 +1132,23 @@ dbus_display_listener_dispose(GObject *object)
+ {
+     DBusDisplayListener *ddl = DBUS_DISPLAY_LISTENER(object);
+ 
++#if defined(CONFIG_DARWIN) && defined(CONFIG_OPENGL)
++    if (ddl->dcl.con) {
++        dbus_forget_texture(ddl);
++    }
++    g_clear_pointer(&ddl->frames, iosurface_frames_free);
++    if (ddl->iosurface_proxy) {
++        g_signal_handlers_disconnect_by_data(ddl->iosurface_proxy, ddl);
++        g_clear_object(&ddl->iosurface_proxy);
++    }
++    if (ddl->source.framebuffer) {
++        EGLContext was = egl_enter_rn_ctx();
++
++        egl_fb_destroy(&ddl->source);
++        egl_fb_destroy(&ddl->fb);
++        egl_leave_rn_ctx(was);
++    }
++#endif
+     qemu_console_unregister_listener(&ddl->dcl);
+     g_clear_object(&ddl->conn);
+     g_clear_pointer(&ddl->bus_name, g_free);
+@@ -1147,6 +1339,29 @@ dbus_display_listener_setup_shared_map(DBusDisplayListener *ddl)
+ #endif
+ }
+ 
++static void dbus_display_listener_setup_iosurface(DBusDisplayListener *ddl)
++{
++#if defined(CONFIG_DARWIN) && defined(CONFIG_OPENGL)
++    g_autoptr(GError) err = NULL;
++
++    if (!display_opengl || !iosurface_frames_send ||
++        !dbus_display_listener_implements(
++            ddl, "org.qemu.Display1.Listener.Darwin.IOSurface")) {
++        return;
++    }
++    ddl->iosurface_proxy =
++        qemu_dbus_display1_listener_darwin_iosurface_proxy_new_sync(
++            ddl->conn, G_DBUS_PROXY_FLAGS_DO_NOT_AUTO_START, NULL,
++            "/org/qemu/Display1/Listener", NULL, &err);
++    if (!ddl->iosurface_proxy) {
++        g_debug("Failed to setup Darwin IOSurface proxy: %s", err->message);
++        return;
++    }
++    g_signal_connect(ddl->iosurface_proxy, "release-iosurface",
++                     G_CALLBACK(dbus_frame_released), ddl);
++#endif
++}
++
+ static void dbus_display_listener_setup_scanout_dmabuf_v2(DBusDisplayListener *ddl)
+ {
+ #ifndef WIN32
+@@ -1272,6 +1487,7 @@ dbus_display_listener_new(const char *bus_name,
+     trace_dbus_can_share_map(ddl->can_share_map);
+     dbus_display_listener_setup_d3d11(ddl);
+     dbus_display_listener_setup_scanout_dmabuf_v2(ddl);
++    dbus_display_listener_setup_iosurface(ddl);
+ 
+     con = qemu_console_lookup_by_index(dbus_display_console_get_index(console));
+     assert(con);
+diff --git a/ui/dbus.c b/ui/dbus.c
+index d93b16e..998a02e 100644
+--- a/ui/dbus.c
++++ b/ui/dbus.c
+@@ -61,6 +61,7 @@ dbus_is_compatible_dcl(DisplayGLCtx *dgc,
+         dcl->ops == &dbus_console_dcl_ops;
+ }
+ 
++#ifndef CONFIG_DARWIN
+ static void
+ dbus_create_texture(DisplayGLCtx *ctx, DisplaySurface *surface)
+ {
+@@ -79,15 +80,22 @@ dbus_update_texture(DisplayGLCtx *ctx, DisplaySurface *surface,
+ {
+     surface_gl_update_texture(ctx->gls, surface, x, y, w, h);
+ }
++#endif
+ 
+ static const DisplayGLCtxOps dbus_gl_ops = {
+     .dpy_gl_ctx_is_compatible_dcl = dbus_is_compatible_dcl,
+     .dpy_gl_ctx_create       = dbus_create_context,
+     .dpy_gl_ctx_destroy      = qemu_egl_destroy_context,
+     .dpy_gl_ctx_make_current = qemu_egl_make_context_current,
++#ifndef CONFIG_DARWIN
++    /*
++     * There the listener takes a surface from memory. It also changes on a
++     * vCPU's thread, which has no context to delete a texture in.
++     */
+     .dpy_gl_ctx_create_texture = dbus_create_texture,
+     .dpy_gl_ctx_destroy_texture = dbus_destroy_texture,
+     .dpy_gl_ctx_update_texture = dbus_update_texture,
++#endif
+ };
+ #endif
+ 
+diff --git a/ui/egl-helpers.c b/ui/egl-helpers.c
+index 04d3def..b6ed8de 100644
+--- a/ui/egl-helpers.c
++++ b/ui/egl-helpers.c
+@@ -172,6 +172,28 @@ void egl_fb_blit(egl_fb *dst, egl_fb *src, bool flip)
+                       GL_COLOR_BUFFER_BIT, GL_LINEAR);
+ }
+ 
++void egl_fb_blit_scanout(egl_fb *dst, egl_fb *src,
++                         const ScanoutTexture *scanout)
++{
++    GLint left = scanout->x;
++    GLint top = scanout->y;
++    GLint bottom = top + scanout->height;
++
++    if (scanout->backing_y_0_top) {
++        /* The texture has the picture as OpenGL does, the last row first. */
++        top = scanout->backing_height - top;
++        bottom = scanout->backing_height - bottom;
++    }
++
++    egl_fb_setup_for_tex(src, scanout->backing_width, scanout->backing_height,
++                         scanout->backing_id, false);
++    glBindFramebuffer(GL_READ_FRAMEBUFFER, src->framebuffer);
++    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dst->framebuffer);
++    glBlitFramebuffer(left, top, left + scanout->width, bottom,
++                      0, 0, scanout->width, scanout->height,
++                      GL_COLOR_BUFFER_BIT, GL_NEAREST);
++}
++
+ void egl_fb_read(DisplaySurface *dst, egl_fb *src)
+ {
+     glBindFramebuffer(GL_READ_FRAMEBUFFER, src->framebuffer);
+@@ -226,6 +248,24 @@ void egl_texture_blend(QemuGLShader *gls, egl_fb *dst, egl_fb *src, bool flip,
+ 
+ EGLContext qemu_egl_rn_ctx;
+ 
++EGLContext egl_enter_rn_ctx(void)
++{
++    EGLContext was = eglGetCurrentContext();
++
++    if (was != qemu_egl_rn_ctx) {
++        eglMakeCurrent(qemu_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
++                       qemu_egl_rn_ctx);
++    }
++    return was;
++}
++
++void egl_leave_rn_ctx(EGLContext was)
++{
++    if (was != EGL_NO_CONTEXT && was != qemu_egl_rn_ctx) {
++        eglMakeCurrent(qemu_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, was);
++    }
++}
++
+ #ifdef CONFIG_GBM
+ 
+ int qemu_egl_rn_fd;
+diff --git a/ui/iosurface-frames.m b/ui/iosurface-frames.m
+new file mode 100644
+index 0000000..ea7b0fe
+--- /dev/null
++++ b/ui/iosurface-frames.m
+@@ -0,0 +1,354 @@
++/*
++ * OpenGL ES frames for another process, as IOSurfaces
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++
++#import <Foundation/Foundation.h>
++#import <Metal/Metal.h>
++
++#include "qapi/error.h"
++#include "qemu/aio.h"
++#include "qemu/error-report.h"
++#include "qemu/main-loop.h"
++#include "ui/egl-helpers.h"
++#include "ui/iosurface-frames.h"
++
++/* EGL_ANGLE_iosurface_client_buffer */
++#ifndef EGL_IOSURFACE_ANGLE
++#define EGL_IOSURFACE_ANGLE                                0x3454
++#define EGL_IOSURFACE_PLANE_ANGLE                          0x345A
++#define EGL_TEXTURE_TYPE_ANGLE                             0x345C
++#define EGL_TEXTURE_INTERNAL_FORMAT_ANGLE                  0x345D
++#endif
++/* EGL_ANGLE_device_metal */
++#ifndef EGL_METAL_DEVICE_ANGLE
++#define EGL_METAL_DEVICE_ANGLE                             0x34A6
++#endif
++/* EGL_ANGLE_metal_shared_event_sync */
++#ifndef EGL_SYNC_METAL_SHARED_EVENT_ANGLE
++#define EGL_SYNC_METAL_SHARED_EVENT_ANGLE                  0x34D8
++#define EGL_SYNC_METAL_SHARED_EVENT_OBJECT_ANGLE           0x34D9
++#define EGL_SYNC_METAL_SHARED_EVENT_SIGNAL_VALUE_LO_ANGLE  0x34DA
++#define EGL_SYNC_METAL_SHARED_EVENT_SIGNAL_VALUE_HI_ANGLE  0x34DB
++#endif
++
++/* One is on the glass, one is on its way there, and one is drawn into. */
++#define SURFACES 3
++
++/*
++ * A frame the GPU has not finished after this long is one it never will: its
++ * work was thrown away with that of a program that hung the GPU.
++ */
++#define LOST_AFTER_US (2 * G_USEC_PER_SEC)
++
++typedef enum SurfaceState {
++    SURFACE_FREE,
++    SURFACE_DRAWING, /* the GPU has it */
++    SURFACE_AWAY,    /* the other process has it */
++} SurfaceState;
++
++typedef struct Surface {
++    IOSurfaceRef surface;
++    EGLSurface pbuffer;
++    egl_fb fb;
++    uint32_t id;
++    SurfaceState state;
++    uint64_t number; /* of the frame it was drawn into last */
++    int64_t since;
++} Surface;
++
++struct IOSurfaceFrames {
++    int refs; /* the owner's, and one for every frame the GPU may yet finish */
++    uint32_t width;
++    uint32_t height;
++    Surface surfaces[SURFACES];
++    egl_fb source;
++    /* The GPU sets it to a frame's number when that is finished. */
++    id<MTLSharedEvent> finished;
++    MTLSharedEventListener *listener;
++    uint64_t number;
++    IOSurfaceFrameReady *ready;
++    void *opaque;
++};
++
++typedef struct Finished {
++    IOSurfaceFrames *frames;
++    uint64_t number;
++    bool drawn; /* false: a later one is, and this one perhaps never was */
++} Finished;
++
++bool (*iosurface_frames_send)(uint32_t id, uint32_t first,
++                              IOSurfaceRef surface);
++
++/* The number of the surface that was made last, whatever its size. */
++static uint32_t last_id;
++
++static id<MTLDevice> metal_device(void)
++{
++    EGLAttrib egl_device = 0, device = 0;
++
++    if (!epoxy_has_egl_extension(qemu_egl_display, "EGL_EXT_device_query") ||
++        !eglQueryDisplayAttribEXT(qemu_egl_display, EGL_DEVICE_EXT,
++                                  &egl_device) ||
++        !eglQueryDeviceAttribEXT((EGLDeviceEXT)egl_device,
++                                 EGL_METAL_DEVICE_ANGLE, &device)) {
++        return nil;
++    }
++    return (id<MTLDevice>)(void *)device;
++}
++
++static bool surface_init(Surface *s, uint32_t first,
++                         uint32_t width, uint32_t height, Error **errp)
++{
++    const EGLint attribs[] = {
++        EGL_WIDTH,                         width,
++        EGL_HEIGHT,                        height,
++        EGL_IOSURFACE_PLANE_ANGLE,         0,
++        EGL_TEXTURE_TARGET,                EGL_TEXTURE_2D,
++        EGL_TEXTURE_FORMAT,                EGL_TEXTURE_RGBA,
++        EGL_TEXTURE_INTERNAL_FORMAT_ANGLE, GL_BGRA_EXT,
++        EGL_TEXTURE_TYPE_ANGLE,            GL_UNSIGNED_BYTE,
++        EGL_NONE,
++    };
++    size_t stride = IOSurfaceAlignProperty(kIOSurfaceBytesPerRow,
++                                           (size_t)width * 4);
++    NSDictionary *properties = @{
++        (id)kIOSurfaceWidth : @(width),
++        (id)kIOSurfaceHeight : @(height),
++        (id)kIOSurfaceBytesPerElement : @4,
++        (id)kIOSurfaceBytesPerRow : @(stride),
++        (id)kIOSurfacePixelFormat : @((uint32_t)'BGRA'),
++    };
++    GLuint texture;
++
++    s->surface = IOSurfaceCreate((CFDictionaryRef)properties);
++    if (!s->surface) {
++        error_setg(errp, "no IOSurface of %ux%u", width, height);
++        return false;
++    }
++    s->pbuffer = eglCreatePbufferFromClientBuffer(
++        qemu_egl_display, EGL_IOSURFACE_ANGLE, (EGLClientBuffer)s->surface,
++        qemu_egl_config, attribs);
++    if (s->pbuffer == EGL_NO_SURFACE) {
++        error_setg(errp, "ANGLE does not take an IOSurface of %ux%u: %s",
++                   width, height, qemu_egl_get_error_string());
++        return false;
++    }
++    glGenTextures(1, &texture);
++    glBindTexture(GL_TEXTURE_2D, texture);
++    if (!eglBindTexImage(qemu_egl_display, s->pbuffer, EGL_BACK_BUFFER)) {
++        error_setg(errp, "an IOSurface does not become a texture: %s",
++                   qemu_egl_get_error_string());
++        glDeleteTextures(1, &texture);
++        return false;
++    }
++    egl_fb_setup_for_tex(&s->fb, width, height, texture, true);
++    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
++        error_setg(errp, "an IOSurface of %ux%u cannot be drawn into",
++                   width, height);
++        return false;
++    }
++
++    s->id = ++last_id;
++    if (!iosurface_frames_send(s->id, first, s->surface)) {
++        error_setg(errp, "an IOSurface could not be sent");
++        return false;
++    }
++    return true;
++}
++
++static void surface_fini(Surface *s)
++{
++    if (s->fb.framebuffer) {
++        glBindTexture(GL_TEXTURE_2D, s->fb.texture);
++        eglReleaseTexImage(qemu_egl_display, s->pbuffer, EGL_BACK_BUFFER);
++        egl_fb_destroy(&s->fb);
++    }
++    if (s->pbuffer) {
++        eglDestroySurface(qemu_egl_display, s->pbuffer);
++        s->pbuffer = NULL;
++    }
++    g_clear_pointer(&s->surface, CFRelease);
++}
++
++static void frames_unref(IOSurfaceFrames *frames)
++{
++    if (--frames->refs == 0) {
++        [frames->listener release];
++        [frames->finished release];
++        g_free(frames);
++    }
++}
++
++IOSurfaceFrames *iosurface_frames_new(uint32_t width, uint32_t height,
++                                      IOSurfaceFrameReady *ready, void *opaque,
++                                      Error **errp)
++{
++    IOSurfaceFrames *frames;
++    uint32_t first = last_id + 1;
++    EGLContext was;
++    bool ok = true;
++
++    if (!iosurface_frames_send) {
++        error_setg(errp, "this program has nobody to send an IOSurface to");
++        return NULL;
++    }
++
++    frames = g_new0(IOSurfaceFrames, 1);
++    frames->refs = 1;
++    frames->width = width;
++    frames->height = height;
++    frames->ready = ready;
++    frames->opaque = opaque;
++
++    @autoreleasepool {
++        was = egl_enter_rn_ctx();
++        frames->finished = [metal_device() newSharedEvent];
++        frames->listener = [[MTLSharedEventListener alloc] init];
++        if (!frames->finished || !frames->listener) {
++            error_setg(errp, "ANGLE's Metal device gives no shared event");
++            ok = false;
++        }
++        for (int i = 0; ok && i < SURFACES; i++) {
++            ok = surface_init(&frames->surfaces[i], first, width, height,
++                              errp);
++        }
++        egl_leave_rn_ctx(was);
++    }
++    if (!ok) {
++        iosurface_frames_free(frames);
++        return NULL;
++    }
++    return frames;
++}
++
++void iosurface_frames_free(IOSurfaceFrames *frames)
++{
++    EGLContext was;
++
++    if (!frames) {
++        return;
++    }
++    was = egl_enter_rn_ctx();
++    for (int i = 0; i < SURFACES; i++) {
++        surface_fini(&frames->surfaces[i]);
++        frames->surfaces[i].state = SURFACE_FREE;
++    }
++    egl_fb_destroy(&frames->source);
++    egl_leave_rn_ctx(was);
++    frames->ready = NULL;
++    frames_unref(frames);
++}
++
++bool iosurface_frames_fit(IOSurfaceFrames *frames,
++                          uint32_t width, uint32_t height)
++{
++    return frames && frames->width == width && frames->height == height;
++}
++
++/* A frame is finished: those before it that are not were thrown away. */
++static void frame_finished(void *opaque)
++{
++    Finished *f = opaque;
++    IOSurfaceFrames *frames = f->frames;
++
++    for (int i = 0; i < SURFACES; i++) {
++        Surface *s = &frames->surfaces[i];
++
++        if (s->state != SURFACE_DRAWING || s->number > f->number) {
++            continue;
++        }
++        s->state = SURFACE_FREE;
++        if (s->number == f->number && f->drawn && frames->ready) {
++            s->state = SURFACE_AWAY;
++            frames->ready(frames->opaque, s->id);
++        }
++    }
++    frames_unref(frames);
++    g_free(f);
++}
++
++static Surface *free_surface(IOSurfaceFrames *frames)
++{
++    int64_t now = g_get_monotonic_time();
++
++    for (int i = 0; i < SURFACES; i++) {
++        Surface *s = &frames->surfaces[i];
++
++        if (s->state == SURFACE_FREE ||
++            (s->state == SURFACE_DRAWING && now - s->since > LOST_AFTER_US)) {
++            return s;
++        }
++    }
++    return NULL;
++}
++
++bool iosurface_frames_draw(IOSurfaceFrames *frames,
++                           const ScanoutTexture *scanout)
++{
++    Surface *s = free_surface(frames);
++    uint64_t number = frames->number + 1;
++    const EGLAttrib attribs[] = {
++        EGL_SYNC_METAL_SHARED_EVENT_OBJECT_ANGLE, (EGLAttrib)frames->finished,
++        EGL_SYNC_METAL_SHARED_EVENT_SIGNAL_VALUE_HI_ANGLE, number >> 32,
++        EGL_SYNC_METAL_SHARED_EVENT_SIGNAL_VALUE_LO_ANGLE, (uint32_t)number,
++        EGL_NONE,
++    };
++    EGLContext was;
++    EGLSync sync;
++    Finished *f;
++
++    if (!s) {
++        return false;
++    }
++
++    was = egl_enter_rn_ctx();
++    egl_fb_blit_scanout(&s->fb, &frames->source, scanout);
++    sync = eglCreateSync(qemu_egl_display, EGL_SYNC_METAL_SHARED_EVENT_ANGLE,
++                         attribs);
++    glFlush();
++    if (sync == EGL_NO_SYNC) {
++        /* Without the event there is only the long way to know. */
++        warn_report_once("egl: no sync on a shared event (%s): waiting",
++                         qemu_egl_get_error_string());
++        glFinish();
++        [frames->finished setSignaledValue:number];
++    } else {
++        eglDestroySync(qemu_egl_display, sync);
++    }
++    egl_leave_rn_ctx(was);
++
++    s->state = SURFACE_DRAWING;
++    s->number = frames->number = number;
++    s->since = g_get_monotonic_time();
++
++    f = g_new(Finished, 1);
++    f->frames = frames;
++    f->number = number;
++    frames->refs++;
++    @autoreleasepool {
++        [frames->finished
++            notifyListener:frames->listener
++                   atValue:number
++                     block:^(id<MTLSharedEvent> event, uint64_t value) {
++                         f->drawn = event.signaledValue == f->number;
++                         aio_bh_schedule_oneshot(qemu_get_aio_context(),
++                                                 frame_finished, f);
++                     }];
++    }
++    return true;
++}
++
++void iosurface_frames_release(IOSurfaceFrames *frames, uint32_t id)
++{
++    for (int i = 0; frames && i < SURFACES; i++) {
++        Surface *s = &frames->surfaces[i];
++
++        if (s->id == id && s->state == SURFACE_AWAY) {
++            s->state = SURFACE_FREE;
++        }
++    }
++}
+diff --git a/ui/meson.build b/ui/meson.build
+index d345f6c..a47b764 100644
+--- a/ui/meson.build
++++ b/ui/meson.build
+@@ -104,6 +104,12 @@ if opengl.found()
+   opengl_ss.add(gbm, pixman)
+   opengl_ss.add(when: [opengl],
+                if_true: files('shader.c', 'console-gl.c', 'egl-helpers.c', 'egl-context.c'))
++  if host_os == 'darwin'
++    opengl_ss.add(when: [opengl],
++                  if_true: [files('iosurface-frames.m'),
++                            dependency('appleframeworks',
++                                       modules: ['Foundation', 'IOSurface', 'Metal'])])
++  endif
+   ui_modules += {'opengl' : opengl_ss}
+ endif
+ 
+diff --git a/ui/trace-events b/ui/trace-events
+index 339a61f..94f68fa 100644
+--- a/ui/trace-events
++++ b/ui/trace-events
+@@ -204,6 +204,9 @@ dbus_clipboard_qemu_request(int type) "type=%d"
+ dbus_clipboard_register(const char *bus_name) "peer %s"
+ dbus_clipboard_unregister(const char *bus_name) "peer %s"
+ dbus_scanout_texture(uint32_t tex_id, bool backing_y_0_top, uint32_t backing_width, uint32_t backing_height, uint32_t x, uint32_t y, uint32_t w, uint32_t h) "tex_id:%u y0top:%d back:%ux%u %u+%u-%ux%u"
++dbus_scanout_iosurface(uint32_t id, uint32_t w, uint32_t h) "id:%u %ux%u"
++dbus_release_iosurface(uint32_t id) "id:%u"
++dbus_iosurface_wait(bool waits) "waits: %d"
+ dbus_gl_gfx_switch(void *p) "surf: %p"
+ dbus_filter(unsigned int serial, unsigned int filter) "serial=%u (<= %u)"
+ dbus_can_share_map(bool share) "can_share_map: %d"

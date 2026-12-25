@@ -121,6 +121,9 @@ static void spoor_free_internal(struct Spoor *c) {
     union_snap_free(c->union_snap);
     c->union_snap = NULL;
 
+    struct Spoor *lender = c->lender;
+    c->lender = NULL;
+
     // Clobber magic explicitly so a stale-pointer dereference between
     // free and SLUB-list-write extincts on the magic check rather than
     // returning plausible-looking stale fields.
@@ -128,6 +131,9 @@ static void spoor_free_internal(struct Spoor *c) {
 
     kmem_cache_free(g_spoor_cache, c);
     g_spoor_freed++;
+    // Last: this may be the lender's end too, and its close hook may sleep. A lender is
+    // never lent itself, so this goes one level deep.
+    if (lender) spoor_clunk(lender);
 }
 
 void spoor_ref(struct Spoor *c) {
@@ -160,7 +166,7 @@ bool spoor_tryref(struct Spoor *c) {
 // storage intact.
 static int spoor_close_and_free(struct Spoor *c) {
     int rc = 0;
-    if (c->dev && c->dev->close) rc = c->dev->close(c);
+    if (!c->lender && c->dev && c->dev->close) rc = c->dev->close(c);   // lent: nothing of its own
     spoor_free_internal(c);
     return rc;
 }
@@ -193,6 +199,7 @@ void spoor_keep(struct Spoor *c) {
     if (c->magic != SPOOR_MAGIC)  extinction("spoor_keep of corrupted Spoor");
     if (__atomic_load_n(&c->ref, __ATOMIC_ACQUIRE) <= 0)
         extinction("spoor_keep without a reference");
+    if (c->lender)                extinction("spoor_keep of a lent Spoor");
     if (t_atomic_fetch_add_acqrel_int(&c->kept, 1) <= 0)
         extinction("spoor_keep of a Spoor nothing holds");
     spoor_clunk(c);       // the keep holds c, so this closes nothing
@@ -324,6 +331,14 @@ struct Spoor *spoor_clone(struct Spoor *c) {
     return nc;
 }
 
+struct Spoor *spoor_lend(struct Spoor *c) {
+    struct Spoor *nc = spoor_clone(c);
+    if (!nc) return NULL;
+    nc->lender = c->lender ? c->lender : c;
+    spoor_ref(nc->lender);
+    return nc;
+}
+
 // spoor_next_devno -- mint a fresh per-instance device number (Plan 9 Chan.dev)
 // for a multi-instance Dev's attach. Monotonic from 1 (0 is the static
 // single-instance default set in spoor_alloc_internal).
@@ -394,6 +409,7 @@ void spoor_clunk(struct Spoor *c) {
 
 void spoor_fd_ref(struct Spoor *c) {
     if (c->magic != SPOOR_MAGIC) extinction("spoor_fd_ref of corrupted Spoor");
+    if (c->lender) extinction("spoor_fd_ref: a descriptor for a lent Spoor");
     (void)t_atomic_fetch_add_acqrel_int(&c->fd_refs, 1);
 }
 

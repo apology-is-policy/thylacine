@@ -134,7 +134,7 @@ not yet shown, never of a terminal: no program is told of it.
 ## Backend lifetime proof
 
 Invisible is not a release fence. Tapestry's current normal present dispatch
-completes transfers/composition synchronously, and its bound_res check prevents
+completes transfers/composition synchronously, and its check of what is bound prevents
 retiring scanout. Lictor separately pins imported backing. Device retirement
 requests require quiescence; a failed detach retains its pin; an unref may be
 deferred, and Device::reap drops backing only after a completed retirement

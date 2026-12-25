@@ -7,6 +7,8 @@ code:
   - macrunner/app/src/main.rs
   - macrunner/app/src/view.rs
   - macrunner/app/src/display.rs
+  - macrunner/app/src/folders.rs
+  - macrunner/app/src/surfaces.rs
   - macrunner/app/src/keymap.rs
   - macrunner/app/test/headless.sh
   - macrunner/app/test/as_guest.py
@@ -18,7 +20,7 @@ hazards: []
 abis: []
 design: ["docs/MAC-RUNNER.md"]
 created: 2026-11-11
-updated: 2026-11-14
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -26,18 +28,33 @@ The macOS program a person sees: one window that shows gpu0 and sends the
 keyboard and the pointer to the guest. It is the first station of
 [[arc-mac-runner]] (`docs/MAC-RUNNER.md` 4.2 and 4.5), a Rust crate
 (`thylacine-mac`) on AppKit and Metal through `objc2`, with no window toolkit
-between. It does not start QEMU yet: it attaches to one that runs with
+between. It starts its own QEMU, hidden in the app's bundle
+([[sub-mac-app-machine]]), or attaches to one that runs with
 `-display dbus,p2p=on`, which is what `THYLACINE_DISPLAY=app` and `=dbus` give
 ([[sub-substrate-machine]]).
 
 ## Contract
 
+- **`thylacine-mac --boot <build directory>`** starts a machine on that
+  directory's images and shows it. `--cpus` (4; 1 to 8), `--memory` in MiB
+  (2048), `--silent` (a sound device that plays to nobody), `--gl` (the guest
+  draws by OpenGL, on the Mac's graphics chip; off by default,
+  `docs/GPU-DESIGN.md` 9.2), `--logs <directory>`
+  (`~/Library/Logs/Thylacine`), `--boot-word <word>` (one more for the guest's
+  boot arguments, as often as given). It serves the line to the Mac without
+  being asked, at `--mac-line`'s path or at one of its own. A test has
+  `--print-machine` (QEMU's arguments, one a line, and nothing is started) and
+  `--answer <button>` (a sheet's button of that name is pressed two seconds after the
+  sheet came up; the first one given for the first sheet, and so on). It needs the
+  bundle: the service is found by the app's own. The window's size is told
+  before the machine runs; the machine's end and Quit are in
+  [[sub-mac-app-machine]].
 - **`thylacine-mac --attach <qmp socket>`** connects to QMP, hands QEMU one end
   of a socket pair (`getfd` under the name `thylacine-display`, then
   `add_client` with protocol `@dbus-display`), finds out what the pointer's
   events will reach (whether `gpu0` head 0 is a display of this QEMU, and
   whether the tablet `tab-pci0` is bound to it), and keeps the monitor: the
-  pointer's events go through it.
+  keys' and the pointer's events go through it.
   QEMU's monitor serves one client at a time, so that socket serves nobody
   else while the app runs: QEMU takes a second client's connect and does not
   greet it while the app holds the monitor, so a tool pointed at the same
@@ -126,11 +143,10 @@ between. It does not start QEMU yet: it attaches to one that runs with
   unaddressed. Over the letterbox bars nothing is the guest's: a move,
   a press and a scroll there send nothing. A release is sent exactly when its
   press was, with its place over the picture and with none off it. QEMU
-  refuses the pointer while its machine is stopped: a place or a press it
-  refuses is dropped, and so is the release of a press it refused, which the
-  guest never saw. A release it refuses is kept and goes to the guest before
-  the next event of any kind the app has for it, and nothing of the pointer's
-  goes ahead of it. Buttons:
+  refuses the keys and the pointer while its machine is stopped: a place or a
+  press it refuses is dropped, and so is the release of a press it refused,
+  which the guest never saw. A release it refuses is kept and goes to the guest
+  as soon as the machine runs again, and nothing goes ahead of it. Buttons:
   left, middle, right and the two side buttons (the view counts them in
   QEMU's numbers 0, 1, 2, 5, 6); any other button sends nothing. The wheel:
   one notch per wheel event, and one per ten points of trackpad scroll, at
@@ -180,6 +196,27 @@ between. It does not start QEMU yet: it attaches to one that runs with
   when a menu opens, and when the app quits. A modifier whose release the app
   never saw is let go of at the next event of any kind (a key, a click, a
   move, a scroll) whose flags show it up.
+- **The Folders menu**, there when the line to the Mac is served
+  ([[sub-mac-app-line]]), changes what the guest finds in `/mnt/mac/folders`
+  while it runs. Share a Folder asks for one in a sheet; the guest may read
+  and change it. Each shared folder is a submenu, with its path as the tip:
+  Read Only, and Stop Sharing. A folder has its own name there, or the first
+  free one of `name-2`, `name-3` and on; a `/`, `=`, line end or NUL in it
+  becomes `-`. The same path is not shared twice.
+- **What a person shares is kept** when the system is their own
+  ([[sub-mac-app-machine]]): the file `folders` beside it, a line for each: its
+  volume's UUID or `-`, and the folder as `--share` takes it. It is written anew
+  at every change (another file, synced and renamed). When a change that takes
+  something away cannot be written, the old file is removed, and the write is
+  tried again as the app ends. A new file that has the old one's place stays,
+  also when the directory cannot be flushed: the person is told that a loss of
+  power may undo the change. A line that is wrong costs that folder, is said in
+  a sheet at the start (`Folders::all_taken`), and stays in the file; the others
+  are shared. One whose first word is no volume is wrong: without it any disk of
+  that name would do. A path that is there and may not be opened is kept as where
+  it leads now, and no link in it is followed later. A path that cannot be a line of text is shared for this run, and the
+  person is told that it will not be remembered. A folder from `--share` is
+  this run's alone and is not written there.
 - **The click that activates the window is not sent** to the guest (AppKit's
   `acceptsFirstMouse:` default).
 - **A test's arguments** (`view::Options`): `--stats`, `--no-activate`,
@@ -214,7 +251,8 @@ between. It does not start QEMU yet: it attaches to one that runs with
   it meant only if that is the pixel the view sent for it, and otherwise as
   what it meant and what was sent; the steps are apart because a compositor
   says where its pointer is once a frame); `THYLACINE_NO_MAP=1`, which stops
-  the listener advertising `Unix.Map`; and `THYLACINE_ECHO_POINTER=1`, which
+  the listener advertising `Unix.Map`; `THYLACINE_NO_SURFACE=1`, which does the
+  same for the surfaces of OpenGL's frames; and `THYLACINE_ECHO_POINTER=1`, which
   prints each place QEMU gives for the guest's pointer (`MouseSet`), for a
   test that wants to see where an event landed. A thread of its own prints
   them, so that a reader of the app's output that stalls holds up no frame;
@@ -222,14 +260,20 @@ between. It does not start QEMU yet: it attaches to one that runs with
 
 ## Mechanism
 
-**Three threads.** The main thread has AppKit, Metal and the display link. A
+**Four threads.** The main thread has AppKit, Metal and the display link. A
 `display` thread owns both D-Bus connections (the one the app calls QEMU on,
-and the one QEMU calls the listener on) and never leaves `zbus::block_on`. An
-`input` thread talks to QEMU an event at a time, each answered before the
-next is sent: a key or the window's size is a call on the display connection,
-and a position, a button or a notch is one command on the monitor (a run of
-positions is sent as its last). One thread sends both kinds, so QEMU takes
-keys and the pointer in the order they happened. A guest of ours does not
+and the one QEMU calls the listener on) and stays in `zbus::block_on` until
+one side closes them. An `input` thread talks to QEMU an event at a time, each
+answered before the next is sent: the window's size is a call on the display
+connection, and a key, a position, a button or a notch is one command on the
+monitor (a run of positions is sent as its last). One thread sends them all,
+so QEMU takes keys and the pointer in the order they happened. A `monitor`
+thread (`listen`) reads all QEMU says there, from the greeting to the end: the
+answers it hands to whoever asked, the reason of a `SHUTDOWN` it keeps, a
+`STOP` after a write that failed is told as a pause, and a `RESUME` is an event
+for the input thread (`Input::Runs`). It reads whether or not a command is
+asked, because QEMU keeps what is not read without a bound, and a guest that
+starts over and over decides how much that is. A guest of ours does not
 keep that order between devices: Lictor drains its input devices one after
 another each pass (`usr/lictor/src/backend/seat.rs`), and the compositor
 takes the keyboard's events, then the tablet's, then the mouse's
@@ -265,7 +309,7 @@ place (seen in QEMU's trace of its queues, 10.0.2 and 11.1.3). Nothing
 orders two devices for a guest. The launcher binds the tablet; and where the
 app finds it is not bound (`tablet_bound`, at the attach) it sends a place
 the guest was not sent yet in a command of its own, then the place again
-with the button (`Pointing::with_place`). The guest then has a round trip
+with the button (`Hands::with_place`). The guest then has a round trip
 through QEMU's monitor to take the place in before the button's report
 exists, where the two reports of one command are handed over in one pass of
 QEMU's input layer. The place stays in the second command for a tablet that
@@ -278,22 +322,27 @@ and fails when either is no longer there. It read `main.rs` alone until
 
 **A release QEMU refuses.** QEMU refuses `input-send-event` for a machine
 that is stopped (`ui/input.c`, "VM not running"), and by then the view has
-counted the button as let go of. So the input thread keeps an account of its
-own (`Pointing`): the buttons the guest holds, which are those whose press
-QEMU took and whose release it has not, and the releases QEMU refused,
-oldest first, each with the place it had. A press QEMU refuses is forgotten,
-and its release is not sent when it comes. A refused release is owed. Before
-every event of the pointer's the owed releases are tried again, and while
-QEMU refuses one the event is not sent (it is counted as refused, with
-QEMU's reason): nothing of the pointer's reaches the guest ahead of a
-release that happened before it. They are tried before a key or a size too,
-and when the app waits for its input to have been sent (quit); a key goes
-whether or not QEMU took them, because QEMU drops a key for a stopped
-machine without a word and one kept back by the app would be lost to a
-machine that had just been continued. QEMU's monitor says when the machine
-runs again (the RESUME event); the app reads the monitor only while it waits
-for an answer and passes events over, so an owed release waits for the app's
-next event (Caveats).
+counted the button or the key as let go of. So the input thread keeps an
+account of its own (`Hands`): the buttons and the keys the guest holds, which
+are those whose press QEMU took and whose release it has not, and the
+releases QEMU refused, oldest first, a button's with the place it had. A
+press QEMU refuses is forgotten, and its release is not sent when it comes. A
+refused release is owed. Before every key and every event of the pointer's
+the owed releases are tried again, and while QEMU refuses one the event is
+not sent (it is counted as refused, with QEMU's reason): nothing reaches the
+guest ahead of a release that happened before it. They are tried before a
+size too, when the app waits for its input to have been sent (quit), after
+the app's own `cont`, and when QEMU says that the machine runs again.
+
+**Why the keys go over the monitor too.** The display connection takes
+`Keyboard.Release` at any time, and QEMU drops it without a word while the
+machine is stopped (`qemu_input_event_send`); it also counts the key as up from
+then on, and filters a second release (`ui/kbd-state.c`). So a key let go of
+during a pause stayed down in the guest, and nothing the app could send on that
+connection but a new press would have lifted it. The monitor refuses the
+event, which is what the account rests on. What is lost by it: QEMU lifts the
+keys a display client held when that client goes, and knows of none now, so
+an app that is killed leaves its keys down in a machine somebody else started.
 
 **The captured pointer.** Its motion is the guest's mouse's, and with a tablet
 bound to the display QEMU has one way to hand a mouse anything: an
@@ -410,7 +459,7 @@ the window's thread must never wait for QEMU. Both interfaces are served with
 `spawn = false`, so one call is finished before the next is looked at: a
 scanout and the updates to it only mean something in the order QEMU sent them.
 
-**The scanout arrives one of two ways.** `Listener.Unix.Map.ScanoutMap(fd,
+**The scanout arrives one of three ways.** `Listener.Unix.Map.ScanoutMap(fd,
 offset, width, height, stride, format)`: the app checks the geometry, checks
 with `fstat` that the file holds the frame (`offset + (height - 1) * stride +
 4 * width` bytes: the last row has no padding to count, which a frame at the
@@ -422,12 +471,30 @@ damaged rectangle; it is cut to the surface, unioned into one pending rectangle
 and a `dirty` flag is set. An `Update` whose pixels are in another byte order
 than the scanout's is not copied in.
 
+**The third is a surface**, for a frame that OpenGL drew in a machine of the
+app's own. The helper sends each IOSurface once, over XPC, with its number
+([[sub-mac-app-machine]]); `Listener.Darwin.IOSurface.ScanoutIOSurface(id,
+width, height)` then says that a finished frame is in one, and QEMU leaves that
+surface alone until the signal `ReleaseIOSurface(id)`. The two ways are not
+ordered against each other, so a frame waits for its surface, half a second at
+most: QEMU waits a second for the answer to `ScanoutMap`, which may be behind
+it. A `Frame` stands for the turn: it gives its surface back when it is dropped,
+and its holders are the scanout, the renderer, and each command buffer that
+reads it, until Metal says that is done. Every path out of the call goes
+through a `Frame` or gives the number back by hand, because with all three
+surfaces away the guest's drawing stops. A frame that is replaced before a tick
+drew it goes back then, so a window that is hidden, which has no ticks, stops
+nobody. With each surface the helper says the first number still in use, and
+the app lets go of those below it: a guest decides how often its size changes,
+and sizes alone do not tell an old surface from a new one of the same size.
+
 **A frame.** Both the upload and the presentation run from a display-link
 tick. With the flag set, the main thread uploads the pending rectangle into a
 `BGRA8Unorm` texture (`replaceRegion`, straight from QEMU's memory or from the
 copy, `stride` bytes a row). The texture is made for the scanout's byte order:
 its swizzle says which stored byte each colour is read from, so the bytes are
-never rearranged. It then draws one triangle that covers the target through
+never rearranged. A frame on a surface is not copied: the texture is the
+surface's own, made once for each. It then draws one triangle that covers the target through
 a letterboxed viewport, and presents through a `CAMetalLayer` tagged sRGB. If
 the layer has no drawable to give, the frame stays owed and the next tick tries
 again. A display link does not tick while the display sleeps (0 ticks in 4 s
@@ -562,22 +629,28 @@ cannot hold, is cut to the alpha before AppKit sees it.
 
 ## Data structures
 
-`display::Shared` (one mutex): the current `Scanout` (`Pixels::Mapped(Arc<Region>)`
-or `Pixels::Owned(Vec<u8>)`, width, height, stride, its byte `Order`, and a
+`display::Shared` (one mutex): the current `Scanout` (`Pixels::Mapped(Arc<Region>)`,
+`Pixels::Owned(Vec<u8>)` or `Pixels::Surface(Arc<Frame>)`, width, height, stride, its byte `Order`, and a
 serial that changes with every scanout the guest sets), the pending damage rectangle, the guest's
 `Pointer`, whether it is shown and where the guest last said it has it, and two counters. `Region` is a mapping
 (its base, its length, and where in it the frame starts) and unmaps on drop.
-`view::Renderer` holds the Metal objects, the texture and the size and byte
-order it was made for, and the guest's pointer as the pass draws it (`Drawn`); `view::Worn` the `NSCursor` and what it was made from;
-`keymap::Held` the keys that are down. `display::Pointing`, the input
+`surfaces::Surfaces` (its own mutex and condition) is one machine's surfaces by
+number and the first number in use. `view::Renderer` holds the Metal objects, the texture and the size and byte
+order it was made for, the `Frame` it shows if it is a surface's, the textures of
+the surfaces it has seen (those nobody else holds are dropped when another is
+made), and the guest's pointer as the pass draws it (`Drawn`); `view::Worn` the `NSCursor` and what it was made from;
+`keymap::Held` the keys that are down. `display::Hands`, the input
 thread's alone, is the monitor and what the attach found out (whether events
 are addressed to the display, whether the tablet is bound to it), whether
 the pointer is captured, the buttons the guest holds, each with the device
-its press went to, the releases it is owed, and the place QEMU last took
+its press went to, the keys it holds, the releases it is owed, and the place QEMU last took
 while the guest's pointer is still there. The view keeps whether the pointer
 is captured, whether the Mac's is held, when it last changed hands, whether
 the next move is the jump's, and the part of a guest pixel of its motion
 not sent yet.
+`folders::Folders` is what the line shares (`interop::Shares`), the file it is
+kept in, if there is one, and the names that came from `--share`; the menu is
+made anew from it at every change.
 `display::UiInfo` is a size as the
 guest is told it (millimetres and pixels); the view keeps the last one told,
 how many were, and the timer that waits for the size to stand.
@@ -601,7 +674,11 @@ how many were, and the timer that waits for the size to stand.
   reference.
 - A frame is presented without waiting for the GPU, and the next upload writes
   the same texture. A frame still being drawn can show part of the next one's
-  pixels; the next frame is whole.
+  pixels; the next frame is whole. A frame on a surface has neither fault: it is
+  whole when it is told, and nobody draws there until it is given back.
+- A `Frame` is dropped on whichever thread lets go last, one of Metal's among
+  them. It only puts its number into a channel; the thread `surfaces` sends the
+  signals, so nobody who lets go waits for QEMU.
 - The input queue is an unbounded channel from the main thread to the input
   thread, which sends a run of adjacent pointer positions as its last one.
 
@@ -614,18 +691,19 @@ app's own defence against a QEMU that sends something wrong.
   whose file holds the bytes: `geometry` (sizes, stride, the frame's length),
   `Region::map` (the file's length), `Rect::clamp` (every rectangle), the
   per-row bounds in `Update`, the bound in `replace` (the upload's copy), and
-  `Pointer::new` (the pointer's image). Metal reads the rectangle it is given
+  `Pointer::new` (the pointer's image). A surface is shown only if its own
+  size, format and row length are those of the frame that was told
+  (`Surface::is`). Metal reads the rectangle it is given
   and no byte past its last pixel, rows further apart than they are wide
   included: measured, by a test that puts an unreadable page there.
 - A key or a button the guest saw go down is seen coming up, as far as the app
   is told: when its release arrives, when the keys are lost, a menu opens or
   the app quits, and, for a modifier, at the next event of any kind that shows
-  it up. A button's release that QEMU refuses is kept until QEMU takes it; a
-  key's has no such account (Caveats, a machine that is stopped).
+  it up. A release that QEMU refuses is kept until QEMU takes it.
   What is left: an ordinary key or a button whose release some other
   part of the system takes while the window stays key and no menu opens stays
   down in the guest until the keys are next lost; and an app that is killed
-  lets go of nothing (QEMU lifts the keys itself then, and not the buttons).
+  lets go of nothing.
 
 ## Error paths
 
@@ -644,20 +722,29 @@ app's own defence against a QEMU that sends something wrong.
   the window is blank.
 - A texture that cannot be made leaves the window blank; each later damage
   tries again.
+- A frame in a surface that does not come, or that has another size than was
+  told, is logged, the window is blank until the next, and the surface goes
+  back. One in a surface that is not used any more is passed over: the first
+  frame of the size that replaced it is behind it.
 - An event QEMU refuses, a call on the display connection or a command on
   the monitor, is logged with QEMU's reason (the first, and then each time
-  the count doubles) and the next event is tried. The monitor refuses the
-  pointer while the machine is stopped ("VM not running") and when the guest
+  the count doubles) and the next event is tried. The monitor refuses input
+  while the machine is stopped ("VM not running") and when the guest
   has no device for it; a release it refuses is kept for the guest
   (Mechanism). An I/O error on either connection means QEMU is gone:
-  it is logged and the input thread stops. The display thread stays parked
-  and the window keeps its last frame; nothing in the window says so yet.
+  it is logged and the input thread stops, and reads what QEMU's monitor said
+  last (`Display::ended`: the reason of its `SHUTDOWN` event). The display
+  thread ends with its connections and the window keeps its last frame. A
+  `Display` that is dropped shuts its three sockets (`Ends`), so its threads end
+  whatever QEMU does, and with them the mapping of the last frame; so does an
+  attach that is given up. A machine of the
+  app's own is then a sheet over the window; of one it attached to nothing in
+  the window says so.
 - A console whose device takes no size answers `SetUIInfo` with an error. It
   is counted and logged with the other calls QEMU refuses, and nothing else
   changes.
 - A file QEMU truncates after the map faults the app on its next read. This is
-  inherent to mapping a file a peer owns; the IOSurface scanout
-  (`docs/MAC-RUNNER.md` 4.2) replaces the mapping.
+  inherent to mapping a file a peer owns. A frame on a surface has no such file.
 
 ## Performance
 
@@ -696,19 +783,21 @@ every step of a drag is a mode the guest sets at every step.
   app knows nothing of the guest.
 - The line to the Mac ([[sub-mac-app-line]]): `--mac-line <socket>` serves it
   beside the window, on its own thread, or alone without `--attach`; `--share`,
-  `--line-log`, `--snarf-memory` and `--line-once` are its arguments.
+  `--line-log`, `--snarf-memory` and `--line-once` are its arguments. The
+  Folders menu changes what it shares, on the main thread.
 
 ## Caveats
 
 - **Not there yet:** a program in the guest asking for the pointer
   (`docs/MAC-RUNNER.md` 4.2 has it as the end state; it needs the interop
-  service and a word of the compositor's protocol), the clipboard, starting
-  and stopping QEMU, the XPC helper, the 9P server, a window that says it is
-  connecting or that QEMU has gone.
+  service and a word of the compositor's protocol), a window that says it is
+  connecting.
+- **Nobody has clicked the Folders menu.** Tests cover the list, what a
+  session answers after a change of it, and the file; the menu, the sheet that
+  asks for a folder and the one that says what went wrong are untried.
 - **Where it departs from the design's text.** `docs/MAC-RUNNER.md` 4.2 has the
   mapped scanout uploaded into an IOSurface-backed texture; the app uses an
-  ordinary texture and `replaceRegion`, and the IOSurface arrives with the
-  fork's scanout. 4.5 names the `qemu-display` crate; the app makes its few
+  ordinary texture and `replaceRegion`. 4.5 names the `qemu-display` crate; the app makes its few
   calls itself (`call_method`) and serves the listener with `zbus::interface`.
 - **The path with pixels in the messages is the lesser one.** Read in zbus
   6.2.1 and QEMU 11.1.3, not run: a frame of more than 64 MiB cannot be
@@ -874,17 +963,12 @@ every step of a drag is a mode the guest sets at every step.
   that is bound and has another name than `tab-pci0` is taken for one bound
   to nothing: the app says so, and each press at a new place costs it one
   report more.
-- **A machine that is stopped.** QEMU refuses the pointer and drops keys
-  without a word. The app logs the refusals and the window says nothing. A
-  button's release is kept and sent once QEMU takes it (Mechanism). What
-  that leaves: the release waits for the app's next event (a move over the
-  picture, a key, a size, quit), because the app does not follow the
-  monitor's RESUME; keys have no account, so a key let go of while the
-  machine was stopped stays down in the guest until the window next loses
-  the keys, and one pressed then is lost; and an app that quits while the
-  machine is stopped waits its half second and leaves with the release
-  still owed. Following the machine's run state from the monitor's events
-  cures the three, and belongs with pausing (OPEN-BUGS 2026-11-12T10:47Z).
+- **A machine somebody else stopped.** QEMU refuses the keys and the pointer.
+  The app logs the refusals and the window says nothing (of a machine QEMU
+  stopped itself, for want of room on the Mac's disk, the app says so:
+  [[sub-mac-app-machine]]). What was pressed then is lost. A release is sent
+  once the machine runs; an app that quits before that waits its half second
+  and leaves with the release still owed.
 - **`gpu0` head 0 and console 0 are taken to be one display.** The picture
   is the display connection's `Console_0` and the pointer is addressed to
   `gpu0` head 0. The attach checks that the second is a display, not that it
@@ -916,9 +1000,9 @@ every step of a drag is a mode the guest sets at every step.
   second, none included); that the size is told before any input (no leg has
   both); a console whose device takes no size; the half second the releases
   are given at quit (that the wait ends when asked has a unit test); a
-  machine that is stopped and continued under the app (the account of
-  releases has unit tests against a scripted monitor that answers in QEMU's
-  own lines, taken from 10.0.2 and 11.1.3); a display asleep while a script
+  button held while the machine is stopped and continued (a key is; the
+  buttons' account has unit tests against a scripted monitor that answers in
+  QEMU's own lines, taken from 10.0.2 and 11.1.3); a display asleep while a script
   runs. An
   upload of part of a frame, after the first, has no unit test and no
   headless leg (QEMU's placeholder is one frame); the guest run of M-3 drove

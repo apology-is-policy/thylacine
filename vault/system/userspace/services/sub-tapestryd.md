@@ -3,7 +3,7 @@ id: sub-tapestryd
 type: sub
 title: "tapestryd — the compositor: the weave lifecycle, the present engine, and the retire ordering"
 parent: moc-userspace
-code: [usr/tapestryd/src/epoch.rs, usr/tapestryd/src/pointer.rs, usr/tapestryd/src/display_stall.rs, usr/tapestryd/src/owed.rs, tools/interactive/ls-halcyon-login-close.exp, tools/interactive/ls-gfx-console-close.exp, tools/interactive/ls-halcyon-scale-fitted.exp, tools/interactive/ls-display-follow-declared.exp, tools/interactive/ls-display-follow.exp, tools/interactive/rfb_resize.py, usr/tapestryd/src/storage.rs, usr/kaua-term-probe/src/storage.rs, tools/interactive/tapestry-storage.exp, usr/kaua-term-probe/src/seat_control.rs, usr/kaua-term-probe/src/admission.rs, tools/interactive/interaction-seat.exp, usr/tapestryd/src/seat_coordinator.rs, usr/tapestryd/src/interaction.rs, usr/tapestryd/src/server.rs, usr/tapestryd/src/gpu.rs, usr/tapestryd/src/pane.rs, usr/tapestryd/src/va.rs, usr/tapestryd/src/input.rs, usr/tapestryd/src/main.rs, usr/tapestryd/src/chords.rs, usr/tapestryd/src/keymap.rs, usr/tapestryd/Cargo.toml, usr/tapestryd/src/motion.rs, usr/tapestryd/src/lib.rs, usr/tapestryd/src/frame_clock.rs, usr/tapestryd/src/warp_ids.rs]
+code: [usr/ports/mesa/test/memory-spent.c, usr/tapestryd/src/epoch.rs, usr/tapestryd/src/pointer.rs, usr/tapestryd/src/display_stall.rs, usr/tapestryd/src/owed.rs, tools/interactive/ls-halcyon-login-close.exp, tools/interactive/ls-gfx-console-close.exp, tools/interactive/ls-halcyon-scale-fitted.exp, tools/interactive/ls-display-follow-declared.exp, tools/interactive/ls-display-follow.exp, tools/interactive/rfb_resize.py, usr/tapestryd/src/storage.rs, usr/kaua-term-probe/src/storage.rs, tools/interactive/tapestry-storage.exp, usr/kaua-term-probe/src/seat_control.rs, usr/kaua-term-probe/src/admission.rs, tools/interactive/interaction-seat.exp, usr/tapestryd/src/seat_coordinator.rs, usr/tapestryd/src/interaction.rs, usr/tapestryd/src/server.rs, usr/tapestryd/src/gpu.rs, usr/tapestryd/src/pane.rs, usr/tapestryd/src/va.rs, usr/tapestryd/src/input.rs, usr/tapestryd/src/main.rs, usr/tapestryd/src/chords.rs, usr/tapestryd/src/keymap.rs, usr/tapestryd/Cargo.toml, usr/tapestryd/src/motion.rs, usr/tapestryd/src/bound.rs, usr/tapestryd/src/lib.rs, usr/tapestryd/src/frame_clock.rs, usr/tapestryd/src/warp_ids.rs]
 audit: hard
 guarded-by: [inv-i40, inv-i5, inv-i34, inv-i1, inv-i45, inv-i9]
 validated-by: [spec-tapestry-storage, spec-tapestry-present, prose, gate-smp]
@@ -12,7 +12,7 @@ hazards: [haz-driver-panic-dos]
 abis: []
 design: ["docs/TAPESTRY.md", "docs/AURORA-CONFIG.md"]
 created: 2026-08-02
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## The serve loop asks Lictor only on news (November 18, operator vote 147)
 
@@ -535,6 +535,15 @@ seat's that ended on a blank output unsettles it too (R4-F3): the broker counts
 those (`Stats::restores_blank`), every reply carries the count, and the proxy
 marks the scanout unknown on a reply where it moved.
 
+The command that turns the display off is owed on its own (`Gpu::scanout_off_owed`,
+`gpu_api::scanout_off_owed_after`): set when one was not accepted, whatever kept it, and
+cleared by any scanout command that is accepted. `scanout_unsettled` cannot say it. A
+disable sent while the engine is stalled already is refused before it is staged, so the
+count does not move inside it and the flag keeps its value, while the picture that was to go is
+still scanned; and `display_disable` has cleared `bound` by then. `bind_pump` sends the
+disable again while nothing is meant to be shown, also under a pending switch to direct, whose client
+may never draw. Witness: `ls-gpu-stall` leg C.
+
 Round 2 had the compositor keep a flag of its own, set by hand at the three
 places that bind a screen. Round 3 found a fourth bind that nobody had marked:
 the switch to direct binds a client's buffer while the scanout still reads
@@ -544,34 +553,47 @@ device could scan the client's buffer while the compositor composed into its
 screen, and nothing looked again. So the fact is read where every such command
 passes, and the by-hand flag is gone.
 
-`bound_res` is what the device is taken to scan: the resource of the last bind
-that was accepted, or 0 after a disable, accepted or not (a disable that was
-refused has its resource parked at the broker). Whether a bind is needed is
-decided only through `scans(res)`, which is `bound_res == res` with the
-scanout not unsettled. Four places read it so. `composed_bound()` is true when
+`bound` (`usr/tapestryd/src/bound.rs`) is what the device is taken to scan: the
+resource of the last bind that was accepted, with the surface it is a frame of,
+or none after a disable, accepted or not (a disable that was refused has its
+resource parked at the broker). The screen and a self-test's image are the
+compositor's own and are no surface's. Whether a bind is needed is decided only
+through `scans(res)`, which is that resource with the scanout not unsettled. Four places read it so. `composed_bound()` is true when
 the display is not composed, or has no screen, or `scans` the screen's
 resource. And the three places where the direct state skips a bind, because
 the device already scans the resource (a 2D present of the slot that is bound,
 a present of an adopted GL source, an image poke), bind when `scans` is false,
 so the first present after a bind that was not answered settles the scanout.
 
-Seven other places read `bound_res` without the flag, each to decide whether a
+Other places read `bound` without the flag, each to decide whether a
 resource may be let go or whether a disable is owed: `release_displaced_gen`,
 `storage_unbound` (which gates a storage offer's suspend and its abort),
-`retire`'s test of whether the dying surface's GL source is the one bound,
+`reconcile`'s Off arm and `retire` (next paragraph),
 `gl_evict_res`, the eviction at a context's retirement and at a buffer's
 destroy, and the `bound` field a client reads of its image. The field does not
 make them safe and does not need to: a resource the device may still scan was
 parked by the broker when its bind or its disable was not answered, and the
 broker defers its unref until a later scanout command is accepted
 (`docs/GPU-DESIGN.md` 4.5.15). What they can get wrong is what the glass
-shows. One case is known and open. A surface whose GL source was re-targeted
-(the scanout is then off, with a switch pending) and which retires before its
-next present leaves the old source's last frame shown, because `retire`
-compares the new source with `bound_res` and sends no disable; a switch whose
-bind was not answered leaves the new source's frame the same way. It ends when
-anything else is shown or the buffer is destroyed. Audit round 4 found it; its
-path runs only on a GL host, so it is not changed with this section.
+shows.
+
+**A surface's picture goes with it.** While a surface changes its source (its
+client names another buffer, or withdraws the one it had) the scanout reads off
+and the old picture stays up on purpose, until the next present binds the new
+one. A surface that retires in that window will present nothing more. So `retire`
+asks `bound.shows(n)`, whose picture the device has, and disables the display if
+it is the dying surface's; it asked the client's present consent before, which by
+then names another resource or none, and the picture of a program that was gone
+stayed up until something else was bound. A console that has nothing to print
+binds nothing. `reconcile`'s Off arm disables for the same reason where the
+scanout reads off and something is bound. Where the bind or the disable was
+itself not answered, `bind_pump` sends the disable again while the display is
+meant to be off, the scanout is unsettled and no switch is pending. `retire`'s own
+disable decides only where the surface that is left can be shown directly and has
+not presented yet: a composed screen or an empty workspace replaces the picture in
+`reconcile`. Witness: `warp-prove img-close` (`tools/warp/warp-img.exp`, a Venus
+host): two windows of the display's size on a workspace of their own; the upper
+one's image is withdrawn, still up, and off the display once that window is closed.
 
 `composed_bind_holds()` binds the screen again when `composed_bound()` is
 false and says `tapestryd: scanout composed (WxH) res N bound, late`. It says
@@ -730,9 +752,11 @@ pixels high stalls the bind of its mode's new screen (the change's own bind
 from the composed state, the bind on entering it from the direct state; a bind
 that was owed before the change takes no shot), one for a host 787 high stalls
 the bind of the next 2D switch to direct, which is the one that follows the
-change, and one for a host 1277 high stalls the EDID query the followed change
+change, one for a host 1277 high stalls the EDID query the followed change
 ends with (`StallStep::Edid`, the shot taken in `display_read` after a
-declared scale is derived; `ls-display-follow-edid.exp`'s). A shot is not kept
+declared scale is derived; `ls-display-follow-edid.exp`'s), and one for a host
+777 high stalls the next command by which `reconcile` turns the display off
+(`StallStep::Off`; leg E: the pump sends it again). A shot is not kept
 for another display: a display event for another host clears a pending one,
 the next aim clears one that found no step, and so does a change that fails.
 Until round R3 F8 an aim whose change ended before its step (the EDID's, when
@@ -884,7 +908,25 @@ open `bo/new` and write a geometry → `Tweft` the BO's `map` fid and
 completions. A `create3d` names the client's process to Lictor as the payer of the
 host memory (`lictor::texture::payer`). Past that program's share it is refused as
 `E_NOMEM` with nothing made (vote M117; [[sub-lictor]]), and the global `ctl` shows the
-share, the whole and the peaks (`tex-share` to `tex-peak-all`).
+share, the whole and the peaks (`tex-share` to `tex-peak-all`). A `ctx/new`, a
+`create3d`, a ring, device memory or a presentable that a stall kept from the device is
+`E_AGAIN` (`Comp::mint_errno`): nothing is installed, no refusal is counted, and the
+client asks again by the clock, from `bo/new` for a `create3d`, whose record is used up
+either way. Device memory or a presentable that names a memory object (`mem_id` not 0) is
+`E_STALE` instead when a stall began inside the request (`Comp::export_errno`): the late
+create uses up the one export the host gives that object, so its client allocates the memory
+anew. Mesa then frees the spent object behind a round trip on the virtqueue, since the late
+create still names it (`usr/ports/mesa/test/memory-spent.py`). `lictor::gpu_api::unmade` decides all of these and is tested on the host; the broker's
+`Later`, for a request it held back for the client's own work, is `E_AGAIN` in each. A
+context whose last `create3d` was told `Later` asks for the room first (`WarpCtx::asks_room`,
+`TextureRoom`), before the backing is made: it asks many times, and a
+backing is a DMA buffer that would be made and thrown away each time. While the engine stands stalled no backing is made for a `create3d` or a ring in guest
+memory at all, since a client asks many times. A context's 1024 textures
+and buffers are `lictor::limits::CTX_BUFFERS`, which Lictor sizes its ledger by. The
+daemon's own objects have a part of that ledger that no client's can fill, and an
+assertion beside the caps in `server.rs` adds up those that are alive. Entries whose free is
+owed and what an earlier compositor left use the margin above that sum, which nothing bounds;
+a part that is full refuses cleanly.
 `present-to <surface> <bo>` (Warp-4) is how a GL client
 gets its result on screen: the ctx *consents* to displaying one of its
 BOs on one surface.
@@ -1288,7 +1330,9 @@ destroyable; only an answered refusal or a dead engine is final, and an
 answered refusal condemns the slot for good, an owed venus one included. A
 create a stall met (`wctx_mint`, `wctx_venus_ensure`) owes its id a destroy
 too, its dev slot condemned meanwhile, and so do the vindication's destroys,
-since no later vindication of that ctx comes. A create's or a destroy's
+since no later vindication of that ctx comes. While that debt stands the connection that
+asked gets no other slot (`warp_ctx_slot_asker`, `warp_ids::waits_for_its_own`): it is told
+`E_AGAIN`, or one client asking again through many stalls would take them all. A create's or a destroy's
 failure is read on that reply's own span (`Gpu::stalls_begun`, the count as
 the broker began the request), as Lictor reads it, so a stall the broker met
 between two requests never has the seam owe a destroy for an id Lictor
@@ -1331,10 +1375,11 @@ the shots, twelve a boot, each gone in two seconds), which the YIELD, APART and
 LIFT arms use. The test-mode `warp-stall-create`, `warp-stall-destroy`,
 `warp-stall-free`, `warp-stall-mint` and `warp-stall-release` verbs arm one stall shot at
 the caller's own next create (of its GL ctx; the venus create is not aimed), its own
-ctx's destroy, the free of the next BO it destroys, the device create of the next BO it
-builds, or the detach of the next import it withdraws
+ctx's destroy, the free of the next BO it destroys, the device create of the next BO,
+device memory or presentable it builds, or the detach of the next import it withdraws
 (`TEST_STALL_SHOTS` per boot, one connection at a time), which the readback leg's CREATE,
-DESTROY, FREE, MINT, LINK, AGAIN, YIELD and APART arms use. A resource create that a stall failed is the
+DESTROY, FREE, MINT, LINK, AGAIN, YIELD and APART arms use, and `ring-xproc`'s last phase
+on a Venus host. A resource create that a stall failed is the
 broker's to free, not tapestryd's; an attach that a stall failed
 is detached by tapestryd, and a detach whose answer was lost is the broker's to
 make up once the resource is freed ([[sub-lictor]]). Until then the broker holds the pair
@@ -2588,7 +2633,7 @@ re-implemented) BEFORE `resource_unref`. That order is `specs/tapestry_present.t
 W-3b presentable-class `PUnbound` conjunct as code, whose `buggy_punbind_skipped`
 cfg proves the omission violates `NoTornPresentable`. The unbind issues
 UNCONDITIONALLY, never gated on the per-object `bound` flag: `gl_evict_res`
-self-guards on the authoritative `Comp.bound_res`, so a redundant no-op is
+self-guards on the authoritative `Comp.bound`, so a redundant no-op is
 free while trusting a second copy of the fact costs the display (the
 #230/#847 by-meaning discipline).
 
@@ -2597,8 +2642,8 @@ holistic cap covers the class; `WARP_IMG` = `1 << 45`, a new qid tag under the
 existing 8-way disjointness `assert!` (WARP_CTX/BO/RING/MEM/IMG + SURF + PANE
 + FLAG). `warp_img_selftest` proves it with four arms -- `shape=` (three
 refusals one variable away, the accept-set discriminator), `mint=`, `bind=`,
-`unbind=` (the ORDERING witness: destroy WHILE BOUND, observe `bound_res` back
-to 0 -- the modeled bug's ABSENCE, not a generic teardown success). The
+`unbind=` (the ORDERING witness: destroy WHILE BOUND, observe `bound` empty
+again -- the modeled bug's ABSENCE, not a generic teardown success). The
 AUDIT-TRIGGERS row the W-3a closer deferred to this chunk was added here.
 
 ## The generalized present source -- Bo | Img (2026-08-31, Warp-WSI W-3c-2)
@@ -2619,7 +2664,7 @@ later tenant can never inherit a consent (pub ids monotonic, never reused --
 the pin `gen` gives the surface half). `enum AdoptSrc { Bo, Img{stride} }` +
 `GlAdopt.kind`; `gl_adoption` gains the img arm (geometry vs the CURRENT
 surface incarnation -- the display-MODE half of the accept set, discharged
-per-use where the bind is chosen). `Comp::direct_bind_adopted(g, w, h)` is ONE
+per-use where the bind is chosen). `Comp::direct_bind_adopted(n, g, w, h)` is ONE
 copy of the family dispatch (SET_SCANOUT for Bo, SET_SCANOUT_BLOB at the
 declared shape for Img -- the spec's `PPresentBind`; a post-bind full flush
 per #57 on both).
@@ -2639,7 +2684,7 @@ composed-mode surface whose consent names an img is LOUD once per ctx
 
 **Seam (owed, load-bearing).** `wimg_teardown`'s `PDrained` conjunct: the
 Direct adoption creates NO pinflight member (the standing binding is tracked
-by `Comp.bound_res`, completed inside one dispatch). THE W-3d COMPOSE ARM IS
+by `Comp.bound`, completed inside one dispatch). THE W-3d COMPOSE ARM IS
 THE FIRST PINFLIGHT PRODUCER AND MUST LAND THE DRAIN IN `wimg_teardown` IN THE
 SAME COMMIT (`tapestry_present_buggy_pdrain_skipped.cfg` is the counterexample;
 a green suite between the two proves nothing). Constraint carried for the

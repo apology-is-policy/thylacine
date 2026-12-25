@@ -365,7 +365,7 @@ proc want_probe {x y color stage} {
     global want_via probes_ok last_gpu last_cpu dev
     set timeout 60
     expect {
-        -re {tapestryd: screen-probe \((\d+),(\d+)\) = #([0-9a-f]{6}) via (.+?) \[scanout ([^;]+); composed gpu (\d+) cpu (\d+)\][\r\n]} {
+        -re {tapestryd: screen-probe \((\d+),(\d+)\) = #([0-9a-f]{6}) via ([^\[\r\n]+) \[scanout ([^;\r\n]+); composed gpu (\d+) cpu (\d+)\][\r\n]} {
             set px $expect_out(1,string)
             set py $expect_out(2,string)
             set got $expect_out(3,string)

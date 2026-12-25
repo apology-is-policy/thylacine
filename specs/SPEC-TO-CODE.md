@@ -491,7 +491,7 @@ MM-1c (2026-11-04) adds `AccountKObjs`, `BuggyAccountTransfer` and `AccountHandl
 
 | Spec action | Source location | Notes |
 |---|---|---|
-| `Init` | `kernel/handle.c::handle_init` (P2-Fc) + `kernel/proc.c::proc_init` (kproc.caps = CAP_ALL at line 199) | Per-Proc handle table allocated empty; kproc (= ProcRoot) starts with `caps = CAP_ALL` and `proc_ceiling = Caps`. Every other Proc starts with `caps = {}` and `proc_ceiling = {}` (via `KP_ZERO` in `proc_alloc`). |
+| `Init` | `kernel/handle.c::handle_table_alloc` + `kernel/proc.c::proc_init` (kproc.caps = CAP_ALL at line 199) | Per-Proc handle table allocated empty; kproc (= ProcRoot) starts with `caps = CAP_ALL` and `proc_ceiling = Caps`. Every other Proc starts with `caps = {}` and `proc_ceiling = {}` (via `KP_ZERO` in `proc_alloc`). |
 | `HandleAlloc(p, k, granted)` | `kernel/handle.c::handle_alloc(struct Proc *, kobj_kind, kobj_t, rights_t)` (P2-Fc) + cap-gated entries in `kernel/syscall.c::sys_mmio_create_handler` / `sys_irq_create_handler` (P4-Ib) / `sys_dma_create_handler` (P4-Ic5b1b) | Kernel allocates a fresh kobj k of statically-typed kind, grants `granted` rights to proc p. Sets origin_rights[k] = granted permanently. The P4-Ib hw-kobj precondition `CapHwCreate \in proc_caps[p]` is enforced syscall-side via `__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & CAP_HW_CREATE`. P4-Ic5b1b: the DMA-side `sys_dma_create_handler` allocates buddy pages via `alloc_pages` and wraps the resulting contiguous PA range in a `KObj_DMA` via `kobj_dma_create(size)` before calling `handle_alloc(p, KOBJ_DMA, rights, k)`. Distinct from MMIO: the PA is chosen by the kernel (not the caller), guaranteeing freshness; the buddy allocator's per-allocation partitioning is the structural enforcement of `HwResourceExclusive` for DMA kobjs (no shared global claim table needed). |
 | `HandleClose(p, h)` | `kernel/handle.c::handle_close(struct Proc *, hidx_t)` (P2-Fc) | Releases h from p's table. Decrements kobj's refcount; cascades to burrow_unref / kobj_mmio_unref / kobj_irq_unref / kobj_dma_unref (P4-Ic5b1b) if last handle. |
 | `HandleDup(p, h, new_rights)` | `kernel/handle.c::handle_dup(struct Proc *, hidx_t, rights_t new_rights)` (P2-Fc + P4-Ib hw reject) | Creates a fresh handle in p's table sharing h's kobj with rights ⊆ h.rights. Rejects elevated rights with -EINVAL; **rejects hw-kobj kinds entirely** (NoHwDup, P4-Ib). |
@@ -543,7 +543,7 @@ MM-1c (2026-11-04) adds `AccountKObjs`, `BuggyAccountTransfer` and `AccountHandl
 ### P2-Fc impl targets (next chunk)
 
 - `kernel/include/thylacine/handle.h` — Handle struct (kobj_kind + rights + kobj pointer).
-- `kernel/handle.c` — `handle_init`, `handle_alloc`, `handle_close`, `handle_dup`, `handle_get`. Per-Proc fixed-size handle table at v1.0 (growable Phase 5+).
+- `kernel/handle.c` — `handle_table_alloc`, `handle_alloc`, `handle_close`, `handle_dup`, `handle_get`. A per-Proc table that grows by blocks, up to the Proc's limit.
 - `struct Proc` extended with `struct HandleTable handles`.
 - New tests: `handles.alloc_close_smoke`, `handles.rights_monotonic`, `handles.dup_elevate_rejected`, `handles.full_table_oom`.
 - `_Static_assert(KIND_COUNT == ...)` over the kobj_kind enum to pin the type set at compile time.
@@ -552,7 +552,7 @@ MM-1c (2026-11-04) adds `AccountKObjs`, `BuggyAccountTransfer` and `AccountHandl
 
 - **Offers**: the model lets one offer wait at a time and does not say which connection it waits on. `mycelium.tla` does.
 - **rfork capability mask (Phase 5+)**: `proc_caps` and ReduceCaps actions are forward-looking. v1.0 rfork only supports RFPROC; capability mask via syscall surface in Phase 5+.
-- **Per-Proc handle-table growth (Phase 5+)**: v1.0 P2-Fc has a fixed-size table (PROC_HANDLE_MAX); Phase 5+ refactors to growable. The spec is agnostic to the table representation — handles[p] is just a set.
+- **Per-Proc handle-table growth**: the table grows on demand (vote M116). This spec is agnostic to the table's representation, since handles[p] is just a set; the growth is in handle_slots.tla.
 - **What a crossing costs**: `Offer` leaves the sender's handle where it is, and an offer holds a reference of its own. Counting both is `mycelium.tla`'s `Paid` and `WithinLimit`.
 
 ## burrow.tla — P2-Fb spec (impl at P2-Fd; finalized at P4-N)
@@ -4326,14 +4326,24 @@ Those require separate source review, native witnesses and runtime gates.
 
 | Spec | Code | Notes |
 |---|---|---|
-| `CTake` (correct arm) | `kernel/handle.c::handle_reserve` | the lowest free number becomes RESERVED |
+| `CTake` (correct arm) | `kernel/handle.c::handle_reserve`, `handle_dup_common` | the lowest free number becomes RESERVED, or a dup's; the look at the numbers and at the source shares the hold |
+| `CLook`, `CGrow`, `CNoPage` | `free_number_locked` naming a missing block, then `table_grow` with the lock dropped, then the loop from its top | `ENOMEM` changes nothing |
+| `CBadSource` | `handle_dup_common`, `handle_dup_to_checked` | a source closed before either look is EBADF |
+| `PGrow` | `table_grow` by any other maker of a number | a block a peer made first is kept, and ours is freed |
 | `CInstall` | `handle_install_reserved`, `handle_dup_into_reserved` | fills only this call's reservation |
 | `CUnreserve` | `handle_unreserve` | a failed call returns its number |
 | `PClose` | `handle_close` | a reserved number is not live: EBADF |
-| `PAlloc` | `handle_install_locked`'s scan, `handle_reserve` | both want magic 0 |
+| `PAlloc` | `handle_alloc_cloexec`, `handle_reserve`, both by `free_number_locked` | both want magic 0 |
 | `PDup3` | `handle_dup_to` | a reserved target answers `HANDLE_DUP_TO_BUSY` (the phenotype's EBUSY) |
 | `CTake` + `CFailByNumber` (BUGGY_CLOSE_BY_NUMBER) | the twelve pre-sweep sites | `handle_slots_buggy_close_by_number.cfg` (NoForeignClose) and `handle_slots_buggy_published.cfg` (FailedPublishesNothing) |
 | `PDup3` without the refusal (BUGGY_DUP3_TAKES_RESERVED) | -- | `handle_slots_buggy_dup3.cfg` (InstallFillsOwnReservation) |
+| `CTakeStale` filling the first look's number (BUGGY_STALE_NUMBER) | -- | `handle_slots_buggy_stale_number.cfg` (NoPeerOverwritten) |
+| `CTakeStale` without a second look at the source (BUGGY_STALE_SOURCE) | -- | `handle_slots_buggy_stale_source.cfg` (SourceLiveAtTake) |
+
+The growth is modelled for one call. Two calls growing at once each look again,
+so each is this call beside a peer; a fork's copy, which looks and copies in one
+hold, and the freeing of the blocks after the owners are not modelled (kernel
+tests `handles.grow_*`).
 
 The model has one failing call and one peer thread; the sites, the finish
 policy and the vivarium shells are in the sub-kernel-handle /
@@ -4361,7 +4371,7 @@ Written before the code, for `docs/BROWSER-IPC-DESIGN.md` section 6 and ARCH
 | `MakeHypha`, `MakeWater` | `sys_hypha_for_proc`, `sys_waterhole_for_proc`; the count against the maker's limit (`held_charge_locked`) |
 | `Dup`, `Close`, `Spawn`, `Exit` | the handle table's own paths, with the count kept beside the table. `Close` and `Exit` also end the offers the process made: `mycelium_left_locked`, from `held_leave_locked` and `handle_table_free` |
 | `Offer` | `mycelium_offer` |
-| `Claim`, `Drop` | `mycelium_claim`, `mycelium_drop`. A claim is ONE step here: the code allocates first and then checks, counts, installs and removes the offer in one hold of the claimer's table and the box |
+| `Claim`, `Drop` | `mycelium_claim`, `mycelium_drop`. A claim is ONE step here: the code allocates first and then checks, counts, installs and removes the offer in one hold of the claimer's table and the box. When the table must grow (`-T_E_AGAIN`), that hold has changed nothing: both locks go, `handle_group_grow` makes a block, which is no state of this model, and the next hold checks everything again. So a claim is the one hold that succeeds or refuses |
 | `Settle` | `mycelium_release`, a work list: ending an offer can close an end, which ends the offers waiting there (`offer_box_shut`) |
 
 | property | what it says |

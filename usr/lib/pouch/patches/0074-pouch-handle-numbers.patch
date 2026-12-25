@@ -1,0 +1,154 @@
+pouch boundary-line patch 0074 - handle numbers go past 64 and past 1024.
+
+Operator vote M116: the kernel's handle table grows on demand (docs/ARCHITECTURE.md 18.2,
+kernel handle.h). A user's program may hold 4096 handles and a system service 16384, and
+every number stays below HANDLE_NUMBER_MAX, 65536. PROC_HANDLE_MAX, which these files
+named, is gone.
+
+  src/select/select.c            select and pselect refused any fd of 64 or more with EBADF,
+      as a number no program could hold. That was true while the table had 64 slots; from
+      then on a correct call was refused, and only its number was at fault. The 64 is the
+      kernel's bound on how MANY fds one poll takes. So every fd below n is read, n is at
+      most FD_SETSIZE as before, and a 65th fd set is EINVAL with the sets as they were. A
+      closed fd is still EBADF, whatever its number: the kernel's POLLNVAL says so (0072).
+  src/legacy/getdtablesize.c     1024 becomes 16384, the furthest any table grows. The call
+      has no error channel, and libc cannot ask which limit its program has. The larger one
+      errs on the side that costs nothing but time: a caller that closes every fd below the
+      answer must not stop short of one it holds.
+  src/select/poll.c, src/internal/_pouch_socket.h
+                                 Comments: the poll bound and the number bound by their
+      names of today.
+
+src/legacy and src/select were entered by 0037 and 0005, src/internal by 0001.
+
+Witnesses: pouch-hello-poll `high-fd`, `many-fds`, `high-closed`; pouch-hello-malloc
+`dtablesize`, which asks the kernel for a copy at the last number and past it;
+pouch-hello-fd `dupfd`.
+
+--- a/src/internal/_pouch_socket.h
++++ b/src/internal/_pouch_socket.h
+@@ -24,7 +24,7 @@
+  *
+  * Tag encoding: POUCH_SOCK_TAG | slot_idx, with slot_idx in
+  * [0, POUCH_SOCK_MAX). The tag bit (0x40000000) sits above the
+- * kernel's PROC_HANDLE_MAX so no real kernel fd ever overlaps a
++ * kernel's HANDLE_NUMBER_MAX so no real kernel fd ever overlaps a
+  * pouch socket fd.
+  *
+  * Constraints accepted at v1.0:
+@@ -57,7 +57,7 @@
+ #include <sys/un.h>
+ 
+ /* Tag bit identifying a pouch-managed socket fd. Sits in the
+- * unused-by-kernel bit range above PROC_HANDLE_MAX. */
++ * unused-by-kernel bit range above HANDLE_NUMBER_MAX. */
+ #define POUCH_SOCK_TAG       0x40000000
+ 
+ /* Upper bound on concurrent unbound + listening + connecting sockets
+--- a/src/legacy/getdtablesize.c
++++ b/src/legacy/getdtablesize.c
+@@ -7,9 +7,12 @@
+ {
+ 	struct rlimit rl;
+ 	/* pouch: getrlimit is a sentinel and this API has no error channel.
+-	 * The kernel's per-Proc handle table is PROC_HANDLE_MAX = 1024
+-	 * (kernel handle.h) -- a MIRROR with no runtime source to check it
+-	 * against; INT_MAX would turn every close-all-fds loop into a hang. */
+-	if (getrlimit(RLIMIT_NOFILE, &rl)) return 1024;
++	 * How far a handle table grows depends on who runs the program, and
++	 * no call says which. This is the furthest any grows, a system
++	 * service's (kernel handle.h, PROC_HANDLE_LIMIT_EXEMPT): a caller that
++	 * closes every fd below it misses none, where a user's program
++	 * (PROC_HANDLE_LIMIT, 4096) only closes numbers it cannot have.
++	 * INT_MAX would turn that loop into a hang. */
++	if (getrlimit(RLIMIT_NOFILE, &rl)) return 16384;
+ 	return rl.rlim_cur < INT_MAX ? rl.rlim_cur : INT_MAX;
+ }
+--- a/src/select/poll.c
++++ b/src/select/poll.c
+@@ -5,7 +5,7 @@
+  * to translate pouch-tagged socket fds to their kernel handles via
+  * pouch_sock_kernel_fd before crossing the syscall seam. poll(2) was
+  * left pristine -- passing a tagged fd to SYS_poll causes the kernel
+- * to see fd >= 0x40000000 (above PROC_HANDLE_MAX = 64), handle_get
++ * to see fd >= 0x40000000 (above HANDLE_NUMBER_MAX), handle_get
+  * fails, kernel/poll.c::poll_scan_one writes POLLNVAL into revents,
+  * and the caller's `if (revents & (POLLERR|POLLHUP|POLLNVAL)) break`
+  * idiom (used by stratumd's stm_stratumd_accept_loop and any other
+@@ -30,7 +30,7 @@
+  *                                       POLLNVAL, the correct POSIX answer
+  *                                       for an unconnected/invalid socket)
+  *
+- * Stack-bounded scratch: PROC_HANDLE_MAX = 64 entries (~ 1 KiB).
++ * Stack-bounded scratch: POLL_MAX_NFDS = 64 entries (~ 1 KiB).
+  * nfds > 64 returns -EINVAL pre-syscall (the kernel rejects the same
+  * shape; the shim mirrors the bound so the tagged-translation path
+  * doesn't need a heap allocation that pre-mallocng-init Procs would
+@@ -71,7 +71,7 @@
+ #include "_pouch_socket.h"
+ #include "_pouch_signal.h"
+ 
+-/* Mirrors kernel/include/thylacine/proc.h PROC_HANDLE_MAX. The kernel
++/* Mirrors kernel/include/thylacine/poll.h POLL_MAX_NFDS. The kernel
+  * already rejects nfds > 64 at sys_poll_for_proc; we mirror to bound
+  * the stack allocation. */
+ #define POUCH_POLL_NFDS_MAX 64u
+--- a/src/select/select.c
++++ b/src/select/select.c
+@@ -3,14 +3,14 @@
+  * select's fd_set ↔ pollfd translation is done here in userspace — the
+  * kernel only speaks the pollfd ABI. The translation:
+  *
+- *   - Each fd in [0, min(n, POUCH_POLL_NFDS_MAX)) is scanned. If set in
++ *   - Each fd in [0, n) is scanned, and n is at most FD_SETSIZE. If set in
+  *     rfds the fd contributes POLLIN; in wfds → POLLOUT; in efds →
+  *     POLLPRI. POLLERR / POLLHUP are output-only — the kernel reports
+  *     them on any contributing fd irrespective of the events bitmask.
+- *   - The aggregated pollfd[] array is bounded by POUCH_POLL_NFDS_MAX
+- *     (= 64; PROC_HANDLE_MAX, the kernel's SYS_POLL ceiling). An fd
+- *     >= POUCH_POLL_NFDS_MAX set in any input set returns -EBADF —
+- *     the handle would be unreachable through any Thylacine syscall.
++ *   - The bound is on how MANY fds are set, never on their numbers: the
++ *     pollfd[] array holds POUCH_POLL_NFDS_MAX (= 64; POLL_MAX_NFDS, the
++ *     kernel's SYS_POLL ceiling). A 65th is EINVAL, as poll()'s is, with
++ *     the sets as they were.
+  *   - n == 0 (or no fds set in any input set) sleeps for tv, the "portable
+  *     nanosleep via select" pattern: SYS_POLL over no fds is that sleep.
+  *   - On return the output sets are CLEARED in-place and only fds whose
+@@ -28,7 +28,7 @@
+ #include "syscall.h"
+ #include "_pouch_signal.h"
+ 
+-/* The kernel ceiling on nfds (PROC_HANDLE_MAX). See
++/* The kernel ceiling on nfds (POLL_MAX_NFDS). See
+  * kernel/include/thylacine/poll.h. */
+ #define POUCH_POLL_NFDS_MAX 64
+ 
+@@ -60,25 +60,15 @@
+ 		timeout_ms = (int)ms;
+ 	}
+ 
+-	int cap = n > POUCH_POLL_NFDS_MAX ? POUCH_POLL_NFDS_MAX : n;
+-
+-	/* Reject high fds the kernel can't represent. */
+-	for (int fd = cap; fd < n; fd++) {
+-		if ((rfds && FD_ISSET(fd, rfds)) ||
+-		    (wfds && FD_ISSET(fd, wfds)) ||
+-		    (efds && FD_ISSET(fd, efds))) {
+-			return __syscall_ret(-EBADF);
+-		}
+-	}
+-
+ 	struct pollfd pfds[POUCH_POLL_NFDS_MAX];
+ 	int npfd = 0;
+-	for (int fd = 0; fd < cap; fd++) {
++	for (int fd = 0; fd < n; fd++) {
+ 		short events = 0;
+ 		if (rfds && FD_ISSET(fd, rfds)) events |= POLLIN;
+ 		if (wfds && FD_ISSET(fd, wfds)) events |= POLLOUT;
+ 		if (efds && FD_ISSET(fd, efds)) events |= POLLPRI;
+ 		if (!events) continue;
++		if (npfd == POUCH_POLL_NFDS_MAX) return __syscall_ret(-EINVAL);
+ 		pfds[npfd].fd = fd;
+ 		pfds[npfd].events = events;
+ 		pfds[npfd].revents = 0;

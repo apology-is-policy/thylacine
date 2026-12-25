@@ -14,8 +14,8 @@
 # and exercises the whole stop/report/resume machinery cleanly (interactive
 # `cat`-under-^Z is the documented TTIN follow-up). It writes FGTICK only while
 # it holds the terminal, so each stop key is typed when the job can take it
-# (lc_expect_fgtick) and no key waits on a clock: a key typed before ut has
-# handed the terminal over reaches ut, and the leg hangs on a job that runs on.
+# (lc_expect_fgtick) and no key waits on a clock: a key typed before the job
+# has the terminal reaches ut, and the leg hangs on a job that runs on.
 # The job is ended by ^C, never by a deadline: its limit is a count of its own
 # ticks, which a stopped job does not spend, so neither the stop window nor the
 # post-resume window races an expiry (the PTY-4e F2 right edge -- the artifact
@@ -140,14 +140,12 @@ lc_run_expect_hardfail_re "echo pty-fg-\$status | tr a-z A-Z" "PTY-FG- 130" {PTY
 
 # THE VEHICLE'S OWN CLAIM. An FGTICK says "this job holds the terminal", and
 # every wait above rests on it. A job started in the background never holds
-# the terminal, so it writes none until `fg`. ut puts a job in its group only
-# after the spawn has returned; until then the job sits in the shell's group,
-# which does hold the terminal, and a job that compared only its group with
-# the foreground group would tick there. On an unmodified shell that window is
-# a few instructions wide, so this is the leg a slowed shell turns red. The
-# FGTICK arm is armed from the command on: the ticks of that window come
-# before the job line. The two positives around the quiet window are the job
-# line and the ticks after `fg`.
+# the terminal, so it writes none until `fg`. ut starts it in a group of its
+# own and asks no terminal for it: a shell that gave a background job the
+# terminal at its start, or left it in the shell's group for a while, turns
+# this leg red. The FGTICK arm is armed from the command on, because such
+# ticks come before the job line. The two positives around the quiet window
+# are the job line and the ticks after `fg`.
 lc_send "debug-child fgtick &"
 set timeout $lc_cmd_timeout
 expect {
@@ -182,6 +180,32 @@ lc_run_expect_hardfail_re "echo pty-bq-\$status | tr a-z A-Z" "PTY-BQ- 130" {PTY
 lc_run_expect_hardfail_re "let sx = \$(pouch-hello-fault); echo pty-cs-\$status | tr a-z A-Z" "PTY-CS- 139" {PTY-CS- ?[0-9]+[\r\n]}
 lc_send "echo 'pouch-hello-fault' > /tmp/sigst.ut"
 lc_run_expect_hardfail_re "ut /tmp/sigst.ut; echo pty-sx-\$status | tr a-z A-Z" "PTY-SX- 139" {PTY-SX- ?[0-9]+[\r\n]}
+
+# A HERE-DOCUMENT NOBODY READS. The job has the terminal from its birth, so ^Z reaches it
+# whatever the shell is doing. A shell that hands the text over through a pipe waits in its
+# write once the pipe is full (4096 bytes); the stopped job reads nothing, the shell sees no
+# stop, and the terminal has no key left that helps. The first command is the premise (the text
+# is longer than a pipe holds, and arrives whole); its size is in no line that is typed.
+lc_send "let hd = '0123456789abcdef'"
+lc_send "let hd = \"\$hd\$hd\$hd\$hd\$hd\$hd\$hd\$hd\""
+lc_send "let hd = \"\$hd\$hd\$hd\$hd\$hd\$hd\$hd\$hd\""
+lc_send "let hd = \"\$hd\$hd\$hd\$hd\$hd\$hd\$hd\$hd\""
+lc_send "wc -c << EOF"
+lc_send "\$hd"
+lc_send "EOF"
+lc_expect_re {[^0-9]8193[^0-9]} "a here-document of 8193 bytes arrives whole"
+lc_send "debug-child fgtick << EOF"
+lc_send "\$hd"
+lc_send "EOF"
+lc_expect_fgtick 1 "a job that does not read its here-document holds the terminal"
+send "\x1a"
+lc_expect "Stopped" "^Z stops it, and the shell sees that"
+lc_send "fg"
+lc_expect_re $fg_echo "fg echoes it"
+lc_expect_fgtick 1 "it holds the terminal again"
+send "\x03"
+sleep 1
+lc_run_expect_hardfail_re "echo pty-hd-\$status | tr a-z A-Z" "PTY-HD- 130" {PTY-HD- ?[0-9]+[\r\n]}
 
 # THE TYPE-AHEAD LEG (PTY-DESIGN "Mode writes deliver, never discard",
 # 2026-08-17). A line typed WHILE a foreground job runs is assembled by the

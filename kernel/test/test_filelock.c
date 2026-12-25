@@ -1265,7 +1265,7 @@ static void last_descriptor_count_body(struct Proc *parent, struct Proc *child,
 // the last, however soon it comes, and a child that is never born closes them.
 static void endowment_body(struct Proc *parent, struct Proc **child, struct Spoor *s,
                            hidx_t fd) {
-    const u32 bad[2]   = { (u32)fd, PROC_HANDLE_MAX }, wild[2] = { (u32)fd, ~0u };
+    const u32 bad[2]   = { (u32)fd, HANDLE_TEST_LIMIT }, wild[2] = { (u32)fd, ~0u };
     const u32 empty[2] = { (u32)fd, (u32)fd + 1 },     good[1] = { (u32)fd };
     struct handle_endowment give = { .from = parent, .fds = bad, .n = 2, .limit = ~0u };
     TEST_EXPECT_EQ(handle_table_endow(*child, &give), -1, "a number out of range");

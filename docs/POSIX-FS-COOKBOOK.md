@@ -86,16 +86,17 @@ runtime-boundary fix.
 a normal OS; often a bare-`-1` EPERM (P1) at a table-full boundary.
 
 **Cause.** Several v1.0 limits are deliberately small and were never sized for
-a demanding FS consumer: `PROC_HANDLE_MAX` (open-fd count per Proc),
-`POLL_MAX_NFDS` (fds polled at once), `SYS_RW_MAX` (per-call I/O). The Go
+a demanding FS consumer: the open-fd count per Proc (until its table grew on
+demand, below), `POLL_MAX_NFDS` (fds polled at once), `SYS_RW_MAX` (per-call I/O). The Go
 toolchain (`cmd/go` + `compile`/`asm`/`link`, fd-hungry) is the canonical
 stress case.
 
 **Fix.** Raise the limit to a realistic value, *and* mind the ripples — a
 fixed-size limit is often the size of stack arrays / slab objects elsewhere
-(raising `PROC_HANDLE_MAX` 64->256 tripped the SLUB 2048-byte object cap *and*
+(raising the handle table 64->256 tripped the SLUB 2048-byte object cap *and*
 a poll-syscall stack overflow; see #355 + the handle-table change). The real
-v1.x fix is a growable structure (the growable fd-table, #355).
+fix is a growable structure, which the handle table now is: 4096 handles for a
+program, made a page at a time (ARCHITECTURE 18.2).
 
 ### P5 — Unsupported ops, fail-closed
 

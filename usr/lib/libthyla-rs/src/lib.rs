@@ -630,13 +630,21 @@ pub const T_SPAWN_EXT_ACCOUNT: u32 = 1 << 3;
 // open for reading, or none, after every lower tail whose bit is set. Not with
 // T_SPAWN_EXT_CWD: the child starts at its own "/".
 pub const T_SPAWN_EXT_ROOT: u32 = 1 << 4;
+// T_SPAWN_EXT_JOB: a TSpawnExtJob names the child's process group, and whether that group
+// takes a terminal, after every lower tail whose bit is set.
+pub const T_SPAWN_EXT_JOB: u32 = 1 << 5;
 // Every bit the kernel knows (mirror SPAWN_EXT_FLAGS_ALL); a bit outside it is
 // refused with -1. tools/check-spawn-args-mirrors.py holds the members and this
 // mask to the kernel's.
-pub const T_SPAWN_EXT_FLAGS_ALL: u32 = T_SPAWN_EXT_CWD | T_SPAWN_EXT_THREADS | T_SPAWN_EXT_ENV | T_SPAWN_EXT_ACCOUNT | T_SPAWN_EXT_ROOT;
+pub const T_SPAWN_EXT_FLAGS_ALL: u32 = T_SPAWN_EXT_CWD | T_SPAWN_EXT_THREADS | T_SPAWN_EXT_ENV | T_SPAWN_EXT_ACCOUNT | T_SPAWN_EXT_ROOT | T_SPAWN_EXT_JOB;
 // No root: the child finds nothing by path, and no file can become code in it or in what
 // descends from it.
 pub const T_SPAWN_ROOT_NONE: u32 = 1 << 0;
+// TSpawnExtJob.job_flags. MINT_IF_GONE: when the group to join has no live member left, the
+// child leads a new one instead of the spawn failing. FOREGROUND: the child's group becomes
+// the foreground group of the terminal tty_fd names.
+pub const T_SPAWN_JOB_MINT_IF_GONE: u32 = 1 << 0;
+pub const T_SPAWN_JOB_FOREGROUND: u32 = 1 << 1;
 
 /// The T_SPAWN_EXT_CWD tail, directly after the record (mirror
 /// `struct sys_spawn_ext_cwd`; tools/check-spawn-args-mirrors.py compares them).
@@ -693,6 +701,20 @@ pub struct TSpawnExtRoot {
 }
 const _: () = assert!(core::mem::size_of::<TSpawnExtRoot>() == 8);
 const _: () = assert!(core::mem::offset_of!(TSpawnExtRoot, root_flags) == 4);
+
+/// The T_SPAWN_EXT_JOB tail (mirror `struct sys_spawn_ext_job`;
+/// tools/check-spawn-args-mirrors.py compares the two).
+#[repr(C)]
+pub struct TSpawnExtJob {
+    pub pgid: u32,          // 0: a new group; else the group to join
+    pub job_flags: u32,     // T_SPAWN_JOB_*
+    pub tty_fd: u32,        // 0 without T_SPAWN_JOB_FOREGROUND
+    pub job_reserved: u32,  // must be 0
+}
+const _: () = assert!(core::mem::size_of::<TSpawnExtJob>() == 16);
+const _: () = assert!(core::mem::offset_of!(TSpawnExtJob, job_flags) == 4);
+const _: () = assert!(core::mem::offset_of!(TSpawnExtJob, tty_fd) == 8);
+const _: () = assert!(core::mem::offset_of!(TSpawnExtJob, job_reserved) == 12);
 
 // VIVARIUM V-1b: pheno_flags bits (mirror SPAWN_PHENO_* in the kernel header).
 pub const T_SPAWN_PHENO_LINUX: u32 = 1 << 0;
@@ -1870,7 +1892,7 @@ pub struct TPollFd {
 // Returns the number of pollfds with `revents != 0` (≥ 0), or -1 on
 // error (nfds == 0 or > 64, or fds points outside user-VA).
 //
-// `nfds` is bounded by the kernel at PROC_HANDLE_MAX (64). The kernel
+// `nfds` is bounded by the kernel at POLL_MAX_NFDS (64). The kernel
 // writes `revents` back to each pollfd in `fds` in place.
 //
 // Safety: `fds` must point to `nfds` writable `TPollFd` records in

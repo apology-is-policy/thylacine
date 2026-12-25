@@ -432,13 +432,21 @@ static inline long t_torpor_wake(unsigned int *addr_va, unsigned int count) {
 // spawner holds open for reading, or none, after every lower tail whose bit is set. Not
 // with T_SPAWN_EXT_CWD: the child starts at its own "/".
 #define T_SPAWN_EXT_ROOT               (1u << 4)
+// T_SPAWN_EXT_JOB: a struct t_sys_spawn_ext_job names the child's process group, and
+// whether that group takes a terminal, after every lower tail whose bit is set.
+#define T_SPAWN_EXT_JOB                (1u << 5)
 // Every bit the kernel knows (mirror SPAWN_EXT_FLAGS_ALL); a bit outside it is
 // refused with -1. tools/check-spawn-args-mirrors.py holds the members and this
 // mask to the kernel's.
-#define T_SPAWN_EXT_FLAGS_ALL          (T_SPAWN_EXT_CWD | T_SPAWN_EXT_THREADS | T_SPAWN_EXT_ENV | T_SPAWN_EXT_ACCOUNT | T_SPAWN_EXT_ROOT)
+#define T_SPAWN_EXT_FLAGS_ALL          (T_SPAWN_EXT_CWD | T_SPAWN_EXT_THREADS | T_SPAWN_EXT_ENV | T_SPAWN_EXT_ACCOUNT | T_SPAWN_EXT_ROOT | T_SPAWN_EXT_JOB)
 // No root: the child finds nothing by path, and no file can become code in it or in what
 // descends from it.
 #define T_SPAWN_ROOT_NONE              (1u << 0)
+// t_sys_spawn_ext_job.job_flags. MINT_IF_GONE: when the group to join has no live member
+// left, the child leads a new one instead of the spawn failing. FOREGROUND: the child's
+// group becomes the foreground group of the terminal tty_fd names.
+#define T_SPAWN_JOB_MINT_IF_GONE       (1u << 0)
+#define T_SPAWN_JOB_FOREGROUND         (1u << 1)
 
 // SYS_SPAWN_FULL_ARGV bounds — must mirror SYS_SPAWN_ARGV_MAX +
 // SYS_SPAWN_ARGV_DATA_MAX in kernel/include/thylacine/syscall.h.
@@ -603,6 +611,17 @@ struct t_sys_spawn_ext_root {
 };
 _Static_assert(sizeof(struct t_sys_spawn_ext_root) == 8,
                "t_sys_spawn_ext_root ABI: 8 bytes");
+
+// The T_SPAWN_EXT_JOB tail (mirror struct sys_spawn_ext_job;
+// tools/check-spawn-args-mirrors.py compares them).
+struct t_sys_spawn_ext_job {
+    unsigned int pgid;           // 0 -- 0: a new group; else the group to join
+    unsigned int job_flags;      // 4 -- T_SPAWN_JOB_*
+    unsigned int tty_fd;         // 8 -- 0 without T_SPAWN_JOB_FOREGROUND
+    unsigned int job_reserved;   // 12 -- must be 0
+};
+_Static_assert(sizeof(struct t_sys_spawn_ext_job) == 16,
+               "t_sys_spawn_ext_job ABI: 16 bytes");
 
 // Menagerie step 5: T_SPAWN_ALLOWANCE_SET (mirror SPAWN_ALLOWANCE_SET) + the
 // hardware-allowance descriptor (mirror struct t_allowance_desc). A C caller

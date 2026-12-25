@@ -2012,6 +2012,174 @@ void test_dev9p_dirfid_reissue_at_the_share(void) {
     TEST_ASSERT(live, "the session lives");
 }
 
+// A lookup by name through a mounted 9P tree, on the caller's Territory.
+static struct share_mount {
+    struct Spoor *src, *at;      // the tree, and the directory it is mounted on
+    const char   *path;
+    u64           len;
+    bool          open;          // STALK_OPEN; else a stat
+    struct t_stat st;
+} g_share_mount;
+
+static void share_through_mount(void *arg) {
+    (void)arg;
+    struct share_mount *m = &g_share_mount;
+    struct Proc *p = current_thread()->proc;
+    struct FidPayer *fp = proc_fid_payer(p);
+    p->caps      = CAP_DAC_OVERRIDE;     // the fake's modes let nobody search
+    p->territory = territory_alloc();
+    if (!fp || !p->territory || mount(p->territory, m->src, m->at, 0) != 0) return;
+    u32 n = share_fill(fp, g_share.leave);
+    g_share.ran = __atomic_load_n(&fp->count, __ATOMIC_RELAXED) == PROC_FID_SHARE - g_share.leave;
+    int e = 0;
+    if (m->open) {
+        struct Spoor *q = stalk_err(p, g_share.root, m->path, m->len, STALK_OPEN, 0, &e);
+        g_share.ok = q != NULL;
+        if (q) spoor_clunk(q);
+    } else {
+        g_share.ok = stalk_stat(p, g_share.root, m->path, m->len, 0, &m->st, &e) == 0;
+    }
+    g_share.err = e;
+    for (u32 i = 0; i < n; i++) fid_payer_uncharge(fp, true);
+}
+
+static struct share_leg share_mount_leg(const char *path, u64 len, bool open, u32 leave,
+                                        struct Spoor *root) {
+    g_share_mount.path = path;
+    g_share_mount.len  = len;
+    g_share_mount.open = open;
+    g_share_mount.st   = (struct t_stat){ 0 };
+    share_run(share_through_mount, leave, root);
+    return g_share;
+}
+
+static struct Spoor *share_bind(struct Spoor *root, const char **names, int n) {
+    const size_t lens[2] = { 1, 1 };
+    struct t_stat sts[2];
+    struct Spoor *nc = spoor_clone(root);
+    struct Walkqid *w = nc ? dev9p.walk_attrs(root, nc, names, lens, n, sts) : NULL;
+    bool bound = w && w->spoor == nc;
+    if (w) walkqid_free(w);
+    if (nc && !bound) { nc->aux = NULL; spoor_unref(nc); }
+    return bound ? nc : NULL;
+}
+
+// A lookup through a mount binds nothing on the way (spoor_lend), so a Proc at its share
+// can still ask about what lies below one, and about the mounted root itself. An open needs
+// a fid, and no more than that one: with a single slot left it goes through the mount, and
+// at the share it is refused EMFILE.
+void test_dev9p_lookup_through_a_mount_at_the_share(void) {
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    const char *tree[1] = { "s" }, *at[2] = { "c", "d" };
+    g_wga_type_ov = P9_QTDIR;
+    g_wga_path_base = 0x40;                      // s: 0x40, apart from c, d and what is below
+    struct Spoor *src = share_bind(root, tree, 1);
+    g_wga_path_base = 0x20;                      // c: 0x20, d: 0x21; x is 0x22 below d, 0x20 below s
+    struct Spoor *mp  = share_bind(root, at, 2);
+    g_share_mount = (struct share_mount){ .src = src, .at = mp };
+    struct share_leg below = { 0 }, itself = { 0 }, last = { 0 }, full = { 0 };
+    struct t_stat st = { 0 };
+    u32 wga = 0, zero = 0, clunks = 0, nofid = 0;
+    if (src && mp) {
+        g_wga_seen = g_clunk_seen = g_twalk_clone_seen = g_wga_newfid_n = 0;
+        below  = share_mount_leg("c/d/x", 5, false, 0, root);
+        st     = g_share_mount.st;
+        wga    = g_wga_seen;
+        for (u32 i = 0; i < g_wga_newfid_n; i++) nofid += g_wga_newfids[i] == P9_NOFID;
+        itself = share_mount_leg("c/d", 3, false, 0, root);
+        zero   = g_twalk_clone_seen;
+        clunks = g_clunk_seen;
+        last   = share_mount_leg("c/d/x", 5, true, 1, root);
+        full   = share_mount_leg("c/d/x", 5, true, 0, root);
+    }
+    bool live = !fx_client()->dead, bound = src && mp;
+    g_wga_type_ov = 0;
+    g_share_mount = (struct share_mount){ 0 };
+    if (src) spoor_clunk(src);
+    if (mp) spoor_clunk(mp);
+    if (!g_share_thread.proc) teardown(root);
+
+    TEST_ASSERT(bound, "premise: s, and c/d to mount it on");
+    TEST_ASSERT(below.ran && itself.ran && last.ran && full.ran, "every caller ran at the count it asked for");
+    TEST_EXPECT_EQ((u64)below.err, 0ull, "at its share a Proc is not refused a stat below the mount");
+    TEST_ASSERT(below.ok, "which succeeds");
+    TEST_EXPECT_EQ(st.qid_path, 0x20ull, "and finds the mounted tree's file, not the covered one's");
+    TEST_EXPECT_EQ((u64)wga, 2ull, "with one question on each side of the mount");
+    TEST_EXPECT_EQ((u64)nofid, 2ull, "neither binding a fid");
+    TEST_ASSERT(itself.ok, "nor is it refused a stat of the mounted root");
+    TEST_EXPECT_EQ((u64)zero, 0ull, "no fid was cloned for either");
+    TEST_EXPECT_EQ((u64)clunks, 0ull, "or let go");
+    TEST_EXPECT_EQ((u64)last.err, 0ull, "one free slot is enough for an open through the mount");
+    TEST_ASSERT(last.ok, "which succeeds");
+    TEST_ASSERT(!full.ok, "control: with none it is refused");
+    TEST_EXPECT_EQ((u64)full.err, (u64)T_E_MFILE, "EMFILE, the caller's own limit");
+    TEST_ASSERT(live, "the session lives");
+}
+
+// What the Larder holds of a tree outlives its server, and is not the server's word. A
+// lookup through a mount of a server that has gone fails, as the clone of the mount's source
+// does (dev9p_lends). It goes here as one that is killed does, with nothing on the wire to tell
+// the client: the first lookup has to find out, and the second meets a session that is dead.
+// While the server is there the cache may answer the same two alone.
+void test_dev9p_lookup_through_a_mount_of_a_dead_session(void) {
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    const char *tree[1] = { "s" }, *at[2] = { "c", "d" };
+    const char *ask[2] = { ".", "x" };           // from the mount point: the mounted root, and below it
+    g_wga_type_ov = P9_QTDIR;
+    g_wga_path_base = 0x40;                      // s: 0x40
+    struct Spoor *src = share_bind(root, tree, 1);
+    g_wga_path_base = 0x20;                      // c: 0x20, d: 0x21
+    struct Spoor *mp  = share_bind(root, at, 2);
+    g_wga_path_base = 0x60;                      // x: 0x60
+    struct Proc *p = proc_alloc();
+    if (p) {
+        p->caps      = CAP_DAC_OVERRIDE;         // the fake's modes let nobody search
+        p->territory = territory_alloc();
+    }
+    bool mounted = src && mp && p && p->territory && mount(p->territory, src, mp, 0) == 0;
+    int rc[3][2] = { { 0 } }, err[3][2] = { { 0 } };
+    u64 found[2] = { 0 };
+    u32 asked = 0;
+    bool unaware = false;
+    for (int round = 0; mounted && round < 3; round++) {     // the server's answer, the cache's, none
+        u32 before = g_wga_seen + g_tgetattr_seen + g_twalk_clone_seen;
+        if (round == 2) {
+            g_loopback.closed = true;
+            unaware = !fx_client()->dead;
+        }
+        for (int i = 0; i < 2; i++) {
+            struct t_stat st = { 0 };
+            rc[round][i] = stalk_stat(p, mp, ask[i], 1, 0, &st, &err[round][i]);
+            if (round == 1) found[i] = st.qid_path;
+        }
+        if (round == 1) asked = g_wga_seen + g_tgetattr_seen + g_twalk_clone_seen - before;
+    }
+    g_wga_type_ov = 0;
+    g_wga_path_base = 0x20;
+    bool found_out = fx_client()->dead;
+    if (p) { p->state = PROC_STATE_ZOMBIE; proc_free(p); }
+    if (src) spoor_clunk(src);
+    if (mp) spoor_clunk(mp);
+    teardown(root);
+
+    TEST_ASSERT(mounted, "premise: s, mounted on c/d");
+    TEST_ASSERT(unaware, "premise: the server goes and nobody has told the client");
+    for (int i = 0; i < 2; i++) {
+        TEST_EXPECT_EQ((u64)(s64)rc[0][i], 0ull, "control: a live session answers");
+        TEST_EXPECT_EQ((u64)(s64)rc[1][i], 0ull, "control: and answers again");
+    }
+    TEST_EXPECT_EQ(found[0], 0x40ull, "control: '.' is the mounted root");
+    TEST_EXPECT_EQ(found[1], 0x60ull, "control: x is the mounted tree's");
+    TEST_EXPECT_EQ((u64)asked, 0ull, "control: from the cache alone the second time");
+    TEST_EXPECT_EQ((u64)(s64)rc[2][0], (u64)-1ll, "the mounted root of a server that has gone is not answered from the cache");
+    TEST_EXPECT_EQ((u64)err[2][0], (u64)T_E_IO, "it is EIO");
+    TEST_EXPECT_EQ((u64)(s64)rc[2][1], (u64)-1ll, "nor is a name below it");
+    TEST_EXPECT_EQ((u64)err[2][1], (u64)T_E_IO, "EIO again, not an answer about the name");
+    TEST_ASSERT(found_out, "and the session knows that it is dead");
+}
+
 // dev9p.fsync routes through p9_client_fsync -> Tsync; the responder Rfsync
 // makes it return 0 (durability barrier; FS-mutation foundation).
 void test_dev9p_fsync(void) {
@@ -2376,14 +2544,14 @@ static struct p9_mq_loopback g_np_mq;
 static u8                    g_np_recv_buf[8192];
 
 // The scripted server. The file's readiness is `g_np_level`, or `g_np_rise_level`
-// once the clock passes `g_np_rise_ns` (0 = never). A snapshot is answered at
+// once it has answered `g_np_rise_after` snapshots (0 = never). A snapshot is answered at
 // once unless the server is hung (`g_np_hung`); an arm is answered at once if the
 // level already covers it, else held. `g_np_eagain_after_snap` != 0 refuses that
 // many sends after every answered snapshot -- so the pass's arm meets a full ring.
 // Every frame it sees takes the next `g_np_seq`, so a test can order two.
 static volatile u16  g_np_level;
 static volatile u16  g_np_rise_level;
-static volatile u64  g_np_rise_ns;
+static volatile u32  g_np_rise_after;
 static volatile bool g_np_hung;
 static volatile u32  g_np_eagain_after_snap;
 static volatile u32  g_np_snaps, g_np_arms, g_np_flushes, g_np_clunks, g_np_bad_offsets;
@@ -2393,8 +2561,8 @@ static volatile u32  g_np_ready_fid;
 static volatile bool g_np_ready_clunked;
 
 static u16 np_level_now(void) {
-    u64 rise = g_np_rise_ns;
-    if (rise != 0 && timer_now_ns() >= rise) return g_np_rise_level;
+    u32 after = g_np_rise_after;
+    if (after != 0 && g_np_snaps >= after) return g_np_rise_level;
     return g_np_level;
 }
 
@@ -2565,7 +2733,7 @@ static struct np_fixture *np_setup(void) {
     struct np_fixture *f = &g_np;
     *f = (struct np_fixture){0};
     g_np_live = true;               // from here the teardown owns what is set up
-    g_np_level = 0; g_np_rise_level = 0; g_np_rise_ns = 0; g_np_hung = false;
+    g_np_level = 0; g_np_rise_level = 0; g_np_rise_after = 0; g_np_hung = false;
     g_np_eagain_after_snap = 0;
     g_np_snaps = 0; g_np_arms = 0; g_np_flushes = 0; g_np_clunks = 0; g_np_bad_offsets = 0;
     g_np_seq = 0; g_np_arm_seq = 0; g_np_flush_seq = 0;
@@ -2964,26 +3132,24 @@ void test_dev9p_poll_arm_wakes_the_parked_poller(void) {
 // An arm a full ring kept off the wire leaves the fd uncovered, so the park is
 // bounded by the retry timer -- and that timer's expiry is a WAKE, not the call's
 // timeout (poll buggy_no_retry, buggy_retry_is_timeout). Every arm here meets a
-// full ring; the socket readies 60 ms in. Without the timer the call sleeps to
-// its 500 ms deadline; taking the timer for the timeout returns 0 at ~10 ms.
+// full ring; the socket is ready for the fifth look. Without the timer the call
+// sleeps to its deadline and has looked twice; taking the timer for the timeout
+// ends it after one look. Both return 0. Counted in looks and not in time: a
+// host may give this CPU no time for tens of milliseconds.
 void test_dev9p_poll_retry_timer_is_a_wake(void) {
     struct np_fixture *f = np_setup();
     TEST_ASSERT(f != NULL, "fixture");
     g_np_eagain_after_snap = 1;
-    u64 t0 = timer_now_ns();
     g_np_rise_level = POLLIN;
-    g_np_rise_ns    = t0 + 60ull * 1000ull * 1000ull;
+    g_np_rise_after = 4;
     u64 retries0 = poll_total_arm_retries();
     u64 fs0      = poll_total_snap_failsafes();
     struct pollfd pfd = { .fd = f->fd, .events = POLLIN, .revents = 0 };
-    s64 r = sys_poll_for_proc(f->proc, &pfd, 1, 500);
-    u64 took = timer_now_ns() - t0;
+    s64 r = sys_poll_for_proc(f->proc, &pfd, 1, 10000);
     TEST_EXPECT_EQ(r, 1L, "the retry woke a pass that found the socket ready");
     TEST_EXPECT_EQ((s64)pfd.revents, (s64)POLLIN, "revents POLLIN");
-    TEST_ASSERT(took < 250ull * 1000ull * 1000ull,
-                "served by the retry timer, not the 500 ms deadline");
-    TEST_ASSERT(poll_total_arm_retries() >= retries0 + 2u,
-                "non-vacuous: the park was bounded by the timer, repeatedly");
+    TEST_EXPECT_EQ((u64)g_np_snaps, (u64)5, "four looks found nothing, the fifth the socket");
+    TEST_EXPECT_EQ(poll_total_arm_retries(), retries0 + 4u, "and the timer bounded each park between them");
     TEST_EXPECT_EQ((u64)g_np_arms, (u64)0, "no arm ever reached the server");
     TEST_EXPECT_EQ(poll_total_snap_failsafes(), fs0, "no fail-safe");
     TEST_ASSERT(!fx_np_client()->dead, "the session survived every refused arm");
@@ -9931,14 +10097,18 @@ void test_dev9p_lock_owner_never_parks(void) {
 
 // Mint a loose cached open of fileA (the responder's qid.path 0x20) whose file
 // has generation `gen`. No wire op: the Larder's hint serves the whole open.
-static struct Spoor *co_loose_mint(struct Spoor *root, const u8 *data, u32 n, u64 gen) {
+static void co_loose_prime(struct Spoor *dir, const u8 *data, u32 n, u64 gen) {
     struct larder *l = &fx_client()->larder;
+    g_ga_gen = gen;
+    co_prime(dir, "fileA", 5);
+    larder_page_install(l, larder_gen_snapshot(l), 0x20, 0, 0, data, n);
+}
+
+static struct Spoor *co_loose_mint(struct Spoor *root, const u8 *data, u32 n, u64 gen) {
     const char *names[1] = { "fileA" };
     size_t lens[1] = { 5 };
     struct t_stat sts[DEV_WALK_ATTRS_MAX];
-    g_ga_gen = gen;
-    co_prime(root, "fileA", 5);
-    larder_page_install(l, larder_gen_snapshot(l), 0x20, 0, 0, data, n);
+    co_loose_prime(root, data, n, gen);
     fx_client()->loose = true;
     struct Spoor *co = dev9p.open_cached(root, (const char *const *)names, lens, 1, sts);
     fx_client()->loose = false;
@@ -10169,6 +10339,70 @@ void test_dev9p_image_hands_over_every_fid(void) {
         __atomic_store_n(&fx_client()->cacheable, false, __ATOMIC_RELAXED);
         teardown(root);
     }
+}
+
+// The directory a loose open was made from can be a mounted root, which the resolver stands on
+// by a loan of the mount's source (spoor_lend). The loan goes back with the lookup. The open
+// keeps the source, and closing the mapped file hands the source's fid over with its own.
+void test_dev9p_open_through_a_mount_keeps_its_source(void) {
+    static u8 data[0x200];
+    for (u32 i = 0; i < sizeof(data); i++) data[i] = (u8)(i * 3 + 5);
+    image_cache_evict_idle_for_test();
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    struct Thread *t = current_thread();
+    void *own = t && t->proc ? proc_fid_payer(t->proc) : NULL;
+    const char *tree[1] = { "s" }, *at[2] = { "c", "d" };
+    g_wga_type_ov = P9_QTDIR;
+    g_wga_path_base = 0x40;                      // s: 0x40
+    struct Spoor *src = share_bind(root, tree, 1);
+    g_wga_path_base = 0x60;                      // c: 0x60, d: 0x61
+    struct Spoor *mp  = share_bind(root, at, 2);
+    g_wga_type_ov = 0;
+    g_wga_path_base = 0x20;                      // fileA: 0x20
+    struct Proc *p = proc_alloc();
+    if (p) {
+        p->caps      = CAP_DAC_OVERRIDE;         // the fake's modes let nobody search
+        p->territory = territory_alloc();
+    }
+    bool mounted = src && mp && p && p->territory && mount(p->territory, src, mp, 0) == 0;
+    int err = 0;
+    struct Spoor *f = NULL;
+    if (mounted) {
+        co_loose_prime(src, data, (u32)sizeof(data), 0x77);
+        fx_client()->loose = true;
+        f = stalk_err(p, mp, "fileA", 5, STALK_OPEN, 0, &err);
+        fx_client()->loose = false;
+    }
+    struct dev9p_priv *fp = f ? dev9p_priv_of(f) : NULL;
+    u32  sfid   = src ? dev9p_priv_of(src)->fid : P9_NOFID;
+    bool loose  = fp && fp->cached_open && fp->fid == P9_NOFID;
+    bool source = loose && fp->co_start == src;
+    // The file is all that holds the source from here on.
+    if (p) { p->state = PROC_STATE_ZOMBIE; proc_free(p); }
+    if (src) spoor_clunk(src);
+    if (mp) spoor_clunk(mp);
+    bool  cached = source && image_map_once(f);
+    void *open   = source ? fid_payer_of(sfid) : NULL;
+    if (f) spoor_clunk(f);
+    void *closed = source ? fid_payer_of(sfid) : own;
+    bool  bound  = source && fid_is_bound(sfid);
+    int   n      = source ? image_cache_reclaim_dev(dev9p.dc, fx_client()->spoor_devno) : 0;
+    image_cache_evict_idle_for_test();
+    lock_wire_reset();
+    larder_destroy(&fx_client()->larder);
+    __atomic_store_n(&fx_client()->cacheable, false, __ATOMIC_RELAXED);
+    teardown(root);
+
+    TEST_ASSERT(mounted, "premise: s, mounted on c/d");
+    TEST_EXPECT_EQ((u64)err, 0ull, "the file opens through the mount");
+    TEST_ASSERT(loose, "premise: from the cache, with no fid of its own");
+    TEST_ASSERT(source, "and it keeps the mount's source, not the loan the lookup stood on");
+    TEST_ASSERT(cached, "mapped, cached and unmapped");
+    TEST_ASSERT(own != NULL && open == own, "the source's fid is its walker's while the file is open");
+    TEST_ASSERT(closed == NULL, "and the kernel's once only the cache holds the file");
+    TEST_ASSERT(bound, "still bound");
+    TEST_EXPECT_EQ(n, 1, "the reclaim closes the file");
 }
 
 // A loose cached open owns no fid and holds the directory it was opened from: when

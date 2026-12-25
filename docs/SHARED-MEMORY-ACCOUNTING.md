@@ -558,7 +558,7 @@ adjusts their own account. Login makes the session's child and holds its control
 joey makes the resident services'. Each level subdivides what it has, so authority only
 narrows, and no handle crosses a Proc boundary. Genode's quota trading has this shape:
 budget flows down the parent chain, with no ambient id. Each account pays META, and a
-Proc's breadth is bounded by `PROC_HANDLE_MAX` while its handles hold them; depth is
+Proc's breadth is bounded by its handle limit while its handles hold them; depth is
 section 6's sixteen.
 
 If the creator exits, the limits it set stay and nobody can change them. Halcyon settings

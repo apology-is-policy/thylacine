@@ -409,8 +409,9 @@ static const char *loom_setup_identity_fixture_run(void) {
     u64 b_destroyed = loom_total_destroyed() - destroyed0;
     u32 b_settled = p->as->page_count;
 
+    handle_table_limit_for_test(p, HANDLE_TEST_LIMIT);
     // C: a setup refused for a slot after a sibling trimmed its ring.
-    for (int i = 0; !pipe_rc && i < PROC_HANDLE_MAX; i++)
+    for (int i = 0; !pipe_rc && i < HANDLE_TEST_LIMIT; i++)
         if (handle_dup(p, rd, RIGHT_READ) < 0) break;
     setup_trim_va = 0;
     setup_trim_rc = -1;

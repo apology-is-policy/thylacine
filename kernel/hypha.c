@@ -441,9 +441,9 @@ static long devhypha_write_now(struct Spoor *c, const void *buf, long n, s64 off
     return end_send(c, buf, n, /*wait=*/false);
 }
 
-// Writable means that the largest message would fit, so a program that asks
-// first is never refused. Readable means that a read answers at once, with a message
-// or with the end.
+// Writable means that the largest message would fit, so a program that asks first never
+// waits, or that the other end is closed, which its send then says. Readable means that a
+// read answers at once, with a message or with the end.
 static short devhypha_poll(struct Spoor *c, short events, struct poll_waiter *pw) {
     struct hypha_end *e = end_of(c);
     if (!e) return POLLERR;
@@ -456,8 +456,8 @@ static short devhypha_poll(struct Spoor *c, short events, struct poll_waiter *pw
         spin_unlock(&h->lock);
         return POLLNVAL;
     }
-    if (queue_readable(&h->in[me]))                 revents |= POLLIN;
-    if (h->closed[!me])                             revents |= POLLIN | POLLHUP;
+    if (queue_readable(&h->in[me]))                  revents |= POLLIN;
+    if (h->closed[!me])                              revents |= POLLIN | POLLOUT | POLLHUP;
     else if (queue_fits(h, &h->in[!me], h->msg_max)) revents |= POLLOUT;
     if (pw) poll_waiter_list_register(&h->waiters[me], pw);
     spin_unlock(&h->lock);

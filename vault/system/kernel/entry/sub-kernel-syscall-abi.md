@@ -24,7 +24,7 @@ abis: [abi-t-stat, abi-handle-rights, abi-errno, abi-pty-interaction, abi-memory
 design:
   - "docs/ARCHITECTURE.md section 13"
 created: 2026-08-03
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -337,6 +337,14 @@ each; `SPAWN_ROOT_NONE` is bit 0), 8 bytes. Mirrors: libt `T_SPAWN_EXT_ROOT`,
 `TSpawnExtRoot`, sent by `Command::root` and `Command::no_root`. The go fork and pouch do not
 send it.
 
+`SPAWN_EXT_JOB` (bit 5, operator vote 101, [[dec-2026-11-13-spawn-job]]) announces a `struct
+sys_spawn_ext_job` after every lower tail whose bit is set: `pgid`, `job_flags`
+(`SPAWN_JOB_MINT_IF_GONE` bit 0, `SPAWN_JOB_FOREGROUND` bit 1), `tty_fd` and `job_reserved`
+(u32 each), 16 bytes. Mirrors: libt `T_SPAWN_EXT_JOB`, the two `T_SPAWN_JOB_*` flags +
+`struct t_sys_spawn_ext_job`, libthyla-rs the same constants + `TSpawnExtJob`, sent by
+`Command::job`. The go fork does not send it. `tools/check-flag-words.py` holds the flags'
+word, and `tools/check-spawn-args-mirrors.py` the bit, the size and the offsets.
+
 **Behaviour changes on existing numbers (B-4, 2026-12-22, votes 14, 15 and 17;
 [[dec-2026-12-22-b4-confinement]]).** No number and no record changed.
 
@@ -350,7 +358,8 @@ send it.
 - The spawn calls look the program up before the files they are to hand over, so with both wrong
   the answer is the program's. The calls that take files pass up `-T_E_NOMEM` (the child may not
   hold their memory) and `-T_E_OPNOTSUPP` (a `/srv` file).
-- `poll` on a hypha whose other end is closed answers `POLLIN` with `POLLHUP`.
+- `poll` on a hypha whose other end is closed answers `POLLIN` and `POLLOUT`, each if asked for,
+  with `POLLHUP`.
 
 **`T_CAP_TCB_DIAL` (U, 2026-09-23).** Bit 14 joins the `T_CAP_*` mirror set in
 both userspace copies -- `usr/lib/libthyla-rs/src/lib.rs` and
@@ -1349,7 +1358,8 @@ One flag, `BURROW_MAP_FIXED` = 1; `addr` is read only under it.
   mapping, [[inv-i36]]).
 - **With FIXED:** `[addr, addr + length)` inside the burrow window is mapped
   over whatever the caller held there (a CODE alias or a cut shared-in mapping
-  refuses, as munmap does). An R or R|X file window rides the Image cache; an
+  refuses, as munmap does; a refusal changes no mapping and leaves nothing
+  charged). An R or R|X file window rides the Image cache; an
   RW file window is an eager private copy; fd -1 is an anonymous demand-zero
   window at none, R or RW (X is `-EACCES`: anonymous code comes only from the
   JIT syscalls, I-42; a nonzero offset is `-EINVAL`).

@@ -84,7 +84,10 @@
 // POSIX pthread_kill(pthread_self()): open main must leave it alone. kill-blocked:
 // the worker is in nanosleep when the note is posted; it takes it no later than
 // the call's end (a native wait rides a caught note out, item 11c, and this leg
-// does not pin which). kill-answers: signal 0 probes and posts nothing, a signal
+// does not pin which). A main that is woken late may post after that end, which
+// proves nothing of the sleep: the leg knows the two times, asks of a late note
+// only that the worker's next call takes it, and tries a longer sleep.
+// kill-answers: signal 0 probes and posts nothing, a signal
 // with no note is EINVAL (SIGALRM has none), and a tty signal is EPERM. kill-usr:
 // kill-worker's leg with SIGUSR1, the classic use, whose family bit a byte cannot hold.
 
@@ -213,7 +216,8 @@ static volatile int g_kill_count;
 static volatile int g_kill_ready;
 static volatile int g_kill_go;
 static volatile int g_kill_stop;
-static volatile int g_kill_worker_saw;   // what the worker read after unblocking
+static volatile int g_kill_worker_saw;   // what the worker read after unblocking, or after its sleep
+static volatile long long g_kill_sleeps_till;   // the sleep does not end before this
 
 static void kill_handler(int sig) {
     (void)sig;
@@ -249,11 +253,24 @@ static void *kill_masked_worker(void *arg) {
     return NULL;
 }
 
+static long long kill_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+// Sleeps for arg milliseconds and reads the count its own handler must have moved
+// if the note was there by then. It stays, at EL0, until main has posted, and
+// makes one call more, whose end takes a note that came after the sleep.
 static void *kill_sleeper(void *arg) {
-    (void)arg;
+    long ms = (long)arg;
+    struct timespec ts = { .tv_sec = ms / 1000, .tv_nsec = ms % 1000 * 1000000 };
+    g_kill_sleeps_till = kill_now() + ms * 1000000LL;
     __atomic_store_n(&g_kill_ready, 1, __ATOMIC_SEQ_CST);
-    struct timespec ts = { .tv_sec = 0, .tv_nsec = 150 * 1000 * 1000 };
     nanosleep(&ts, NULL);
+    g_kill_worker_saw = __atomic_load_n(&g_kill_count, __ATOMIC_SEQ_CST);
+    while (!__atomic_load_n(&g_kill_go, __ATOMIC_SEQ_CST)) { }
+    usleep(1000);
     return NULL;
 }
 
@@ -322,21 +339,33 @@ static int kill_leg_masked(int raises, const char *leg) {
 }
 
 static int kill_leg_blocked(void) {
-    kill_reset();
-    pthread_t w;
-    if (pthread_create(&w, NULL, kill_sleeper, NULL) != 0) return -1;
-    int ready = kill_wait_ready();
-    usleep(20 * 1000);
-    int rc = ready == 1 ? pthread_kill(w, SIGINT) : -2;
-    pthread_join(w, NULL);
-    int count = __atomic_load_n(&g_kill_count, __ATOMIC_SEQ_CST);
-    int on_worker = count > 0 && pthread_equal(g_kill_ran_on, w);
-    if (rc != 0 || count != 1 || !on_worker) {
-        printf("pouch-hello-threads: kill-blocked: rc=%d count=%d on_worker=%d, want 0 1 1 (FAIL)\n",
-               rc, count, on_worker);
-        return 1;
+    for (long ms = 150; ms <= 4800; ms *= 2) {
+        kill_reset();
+        pthread_t w;
+        if (pthread_create(&w, NULL, kill_sleeper, (void *)ms) != 0) return -1;
+        int ready = kill_wait_ready();
+        usleep(20 * 1000);
+        int rc = ready == 1 ? pthread_kill(w, SIGINT) : -2;
+        long long posted = kill_now();
+        __atomic_store_n(&g_kill_go, 1, __ATOMIC_SEQ_CST);
+        pthread_join(w, NULL);
+        int count = __atomic_load_n(&g_kill_count, __ATOMIC_SEQ_CST);
+        int on_worker = count > 0 && pthread_equal(g_kill_ran_on, w);
+        int saw = g_kill_worker_saw;
+        int early = posted < g_kill_sleeps_till;
+        if (rc != 0 || count != 1 || !on_worker || (early && saw != 1)) {
+            printf("pouch-hello-threads: kill-blocked: rc=%d count=%d on_worker=%d saw=%d, want 0 1 1 1 "
+                   "(posted %lld us %s the end of a sleep of %ld ms) (FAIL)\n", rc, count, on_worker, saw,
+                   (early ? g_kill_sleeps_till - posted : posted - g_kill_sleeps_till) / 1000,
+                   early ? "before" : "after", ms);
+            return 1;
+        }
+        if (early) return 0;
+        printf("pouch-hello-threads: kill-blocked: the post came %lld us after the end of a sleep of %ld ms\n",
+               (posted - g_kill_sleeps_till) / 1000, ms);
     }
-    return 0;
+    printf("pouch-hello-threads: kill-blocked: no post came within the sleep (FAIL)\n");
+    return 1;
 }
 
 static int kill_leg_answers(void) {

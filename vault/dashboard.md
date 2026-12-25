@@ -42,7 +42,7 @@ Generated — do not edit between the markers (`quaestor render`).
 | [[arc-vivarium]] | active | 2 |
 | [[arc-weft]] | active | 4 |
 
-## Open seams: 77
+## Open seams: 76
 
 - [[seam-220-netd-listener-poll]] (sub-netd-server)
 - [[seam-240-lo-redial]] (sub-netd-server)
@@ -99,7 +99,6 @@ Generated — do not edit between the markers (`quaestor render`).
 - [[seam-pouch-forkpty]] (sub-pouch-tty)
 - [[seam-pouch-process-shared]] (sub-pouch-thread)
 - [[seam-pouch-readyfd-aba]] (sub-pouch-net)
-- [[seam-pouch-select-fd-bound]] (sub-pouch-net)
 - [[seam-pouch-sendmsg]] (sub-pouch-net)
 - [[seam-pouch-sigmask-per-thread]] (sub-pouch-signal)
 - [[seam-pouch-sock-single-user]] (sub-pouch-net)
@@ -124,12 +123,12 @@ Generated — do not edit between the markers (`quaestor render`).
 
 ## Recent changes
 
+- 2026-12-24 [[chg-2026-12-24-r42]] — Review round 42: what a borrowed root may not do, and what a stall uses up
+- 2026-12-24 [[chg-2026-12-24-r43]] — Review round 43: what stood beside each fix of round 42 and of the Mac's OpenGL
+- 2026-12-24 [[chg-2026-12-24-r44]] — Review round 44: who reads the answer that round 43 made honest
+- 2026-12-24 [[chg-2026-12-24-r45]] — Review rounds 45 and 46: what a bound costs those who did nothing
 - 2026-12-23 [[chg-2026-12-23-b4-audit-r4-fixes]] — B-4 audit round 4: a hard link is a name too, and SYS_PIPE's errno leaves the kernel
 - 2026-12-23 [[chg-2026-12-23-b4-audit-r5-fixes]] — B-4 audit round 5: a ring's driver sees what a sibling gave back, and an ENTER does not sleep over its own entries
 - 2026-12-23 [[chg-2026-12-23-b4-audit-r6-fixes]] — B-4 audit round 6: the poll thread does not follow its owner's address space, and no ENTER sleeps over what it could take
 - 2026-12-23 [[chg-2026-12-23-b4-audit-r7-fixes]] — B-4 audit round 7: an ENTER on a polled ring tells the poll thread of room before it sleeps
-- 2026-12-23 [[chg-2026-12-23-b4-audit-r8]] — B-4 audit round 8: clean; the threaded ring model sees every reason for the second kick
-- 2026-12-23 [[chg-2026-12-23-loom-host-models]] — Loom's ring code runs under real threads on the host, on every build
-- 2026-12-23 [[chg-2026-12-23-loom-ring-ops]] — A Loom ring's operations are its own, and as many as its completion queue has entries
-- 2026-12-15 [[chg-2026-12-15-account-query-fids]] — The memory account counts its fid slots, and ACCOUNT_QUERY version 2 reports them
 <!-- generated:end -->

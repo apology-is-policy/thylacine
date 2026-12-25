@@ -171,6 +171,7 @@ void test_allowance_handle_alloc_revoked_aborts(void) {
 void test_allowance_handle_alloc_full_is_not_revoked(void) {
     struct Proc *p = amk();
     TEST_ASSERT(p != NULL, "proc_alloc");
+    handle_table_limit_for_test(p, HANDLE_TEST_LIMIT);
     u32 irq[1] = { 40 };
     TEST_ASSERT(proc_confer_allowance(p, NULL, 0, irq, 1, 0, NULL, 0) == 0, "confer");
     int filled = 0;
@@ -178,9 +179,9 @@ void test_allowance_handle_alloc_full_is_not_revoked(void) {
     hidx_t full = allowance_handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL);
     proc_revoke_allowance(p);
     hidx_t revoked = allowance_handle_alloc(p, KOBJ_THREAD, RIGHT_READ, NULL);
-    for (int i = 0; i < PROC_HANDLE_MAX; i++) (void)handle_close(p, (hidx_t)i);
+    for (int i = 0; i < HANDLE_TEST_LIMIT; i++) (void)handle_close(p, (hidx_t)i);
     adrop(p);
-    TEST_EXPECT_EQ(filled, PROC_HANDLE_MAX, "the fill took every slot");
+    TEST_EXPECT_EQ(filled, HANDLE_TEST_LIMIT, "the fill took every slot");
     TEST_EXPECT_EQ(full, -T_E_MFILE, "a full table under a live allowance answers EMFILE");
     TEST_EXPECT_EQ(revoked, -T_E_ACCES, "a revoked allowance answers EACCES, full table or not");
 }
@@ -361,7 +362,7 @@ static s64 g_pci_irq_no_cap_rc;
 
 static void pci_irq_no_cap_thunk(void *arg) {
     (void)arg;
-    g_pci_irq_no_cap_rc = pci_irq_create_call(PROC_HANDLE_MAX - 1u, 0);
+    g_pci_irq_no_cap_rc = pci_irq_create_call(HANDLE_TEST_LIMIT - 1u, 0);
     exits("ok");
 }
 
@@ -381,7 +382,7 @@ void test_allowance_pci_irq_create_refuses_by_name(void) {
     TEST_ASSERT(h >= 0, "the rng's function");
 
     s64 past_gates = pci_irq_create_call((u64)h, 0);
-    s64 no_handle = pci_irq_create_call(PROC_HANDLE_MAX - 1u, 0);
+    s64 no_handle = pci_irq_create_call(HANDLE_TEST_LIMIT - 1u, 0);
 
     u32 other[1] = { PCI_BDF_PACK(rb, rd, (u8)(rf ^ 1)) };
     TEST_ASSERT(proc_confer_allowance(me, NULL, 0, NULL, 0, 0, other, 1) == 0, "narrow to other fn");

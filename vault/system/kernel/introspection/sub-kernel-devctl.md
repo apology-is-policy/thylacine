@@ -412,8 +412,8 @@ Three things keep it one open file's and freed once:
 
 A snapshot costs one page per open file that has been read, uncharged, like a
 pipe ring. It lives as long as a reference to the open file does. A descriptor
-is one (at most `PROC_HANDLE_MAX`, 1024, per Proc), a mount entry another (at
-most `PGRP_MOUNT_CAP`, 1024, per territory), and so is a Loom registration. A
+is one (at most a Proc's handle limit: 4096, a system service 16384, a Linux
+program 1024), a mount entry another (at most `PGRP_MOUNT_CAP`, 1024, per territory), and so is a Loom registration. A
 file mapping would be one too, kept in the Image cache past the mapper and past
 every close, one per mapping up to 65536 per address space: so devctl leaves
 `may_back_mapping` unset (opt-in, vote 113), and both mapping cores answer `ENODEV` (a `/ctl` leaf's size

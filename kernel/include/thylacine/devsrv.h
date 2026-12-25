@@ -391,7 +391,7 @@ u64 srv_registry_total_destroyed(void);
 //
 //   srv_reserve()  — claim a slot + name; the entry goes RESERVING.
 //   srv_commit()   — RESERVING -> LIVE (handle allocated; post succeeded).
-//   srv_abort()    — RESERVING -> prior (handle_alloc failed; rolled back).
+//   srv_abort()    — RESERVING -> prior (no handle number; rolled back).
 
 #ifdef KERNEL_TESTS
 // srv_lookup_in — find a service by name in an explicit `reg` (the devsrv

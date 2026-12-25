@@ -320,8 +320,8 @@ enum {
     SYS_SPAWN        = 21,   // arg: name_va (x0), name_len (x1)
 
     // SYS_WAIT_PID(want_pid, flags, status_out_va) → reaped_pid / 0 / -1
-    //   x0 = want_pid (-1 = any child; >0 = that child; 0/<-1 reserved →
-    //                  match nothing → -1)
+    //   x0 = want_pid (-1 = any child; >0 = that child; 0 = any child in the
+    //                  caller's process group; <-1 = any in group -want_pid)
     //   x1 = flags (WAIT_WNOHANG = 1: do not block — return 0 if no
     //               matching zombie is ready; any other bit set → -1)
     //   x2 = status_out_va (user-VA; 4-byte int destination, or 0 to skip)
@@ -461,7 +461,7 @@ enum {
     // P5-poll-a: SYS_POLL(fds_va, nfds, timeout_ms) → ready-fd count / -1
     //   x0 = fds_va        user-VA pointer to a `struct pollfd[nfds]` array
     //                      (8 B each; layout pinned by <thylacine/poll.h>)
-    //   x1 = nfds          0..PROC_HANDLE_MAX = 64. 0 sleeps for the timeout, and
+    //   x1 = nfds          0..POLL_MAX_NFDS = 64. 0 sleeps for the timeout, and
     //                      x0 is not read: a caught note ends it with -T_E_INTR.
     //   x2 = timeout_ms    s32: <0 = block indefinitely, 0 = non-blocking,
     //                           >0 = block at most this many milliseconds
@@ -472,7 +472,7 @@ enum {
     // per pollfd; a partial write fault scrubs already-written bytes.
     //
     // Returns -1 on:
-    //   - nfds > PROC_HANDLE_MAX
+    //   - nfds > POLL_MAX_NFDS
     //   - fds_va outside the user-VA bound (or fds_va == 0 with nfds > 0)
     //   - a partial-write fault on the revents writeback
     //
@@ -1856,7 +1856,8 @@ enum {
     // SYS_SETSID() -> new sid (> 0) / -T_E_ACCES / -1 (POSIX setsid(2)).
     //   The caller becomes the leader of a NEW session and a NEW process
     //   group (sid = pgid = pid) with NO controlling terminal. Fails
-    //   -T_E_ACCES if the caller is already a process-group leader.
+    //   -T_E_ACCES if the caller is already a process-group leader, or if another
+    //   process is in the group that has the caller's number.
     SYS_SETSID = 89,   // no args
 
     // SYS_SETPGID(pid, pgid) -> 0 / -T_E_SRCH / -T_E_ACCES / -T_E_INVAL
@@ -3369,7 +3370,8 @@ _Static_assert(__builtin_offsetof(struct t_pci_info, shm)         == 208, "t_pci
 #define SPAWN_PERM_MAY_RAISE_PAGE_BUDGET (1u << 4)
 // SPAWN_PERM_SESSION_HANGUP (arm-6, IDENTITY-DESIGN §9.9.1): make the child a
 // NEW session leader (proc_setsid in the spawn thunk -- the leader-guard passes
-// post-rfork since the child still carries the parent's pgid) AND arm
+// post-rfork since the child still carries the parent's pgid; SPAWN_EXT_JOB beside
+// this bit is -T_E_INVAL) AND arm
 // PROC_FLAG_SESSION_HANGUP on it, so when that leader exits the kernel
 // terminates the remaining members of its session (the legate-teardown pattern
 // applied to the login session -- proc_become_zombie_locked). This is what
@@ -3593,7 +3595,21 @@ _Static_assert(__builtin_popcount(SPAWN_PERM_ALL) ==
 // will not have that directory walked from. Ungated: the child can only end up with less
 // than the spawner has. docs/BROWSER-IPC-DESIGN.md section 10.
 #define SPAWN_EXT_ROOT               (1u << 4)
-#define SPAWN_EXT_FLAGS_ALL          (SPAWN_EXT_CWD | SPAWN_EXT_THREADS | SPAWN_EXT_ENV | SPAWN_EXT_ACCOUNT | SPAWN_EXT_ROOT)
+// SPAWN_EXT_JOB: a struct sys_spawn_ext_job names the child's process group, and whether that
+// group takes a terminal, both set before anybody can see the child. The group follows
+// SYS_SETPGID's rule and the terminal SYS_TTY_SET_FG's, with their errnos, and a refusal
+// leaves no child. Ungated beyond them: the spawner could make both calls a moment later.
+// -T_E_INVAL beside SPAWN_PERM_SESSION_HANGUP: that child starts a session, and is alone there.
+// docs/PTY-DESIGN.md, "A job at birth".
+#define SPAWN_EXT_JOB                (1u << 5)
+#define SPAWN_EXT_FLAGS_ALL          (SPAWN_EXT_CWD | SPAWN_EXT_THREADS | SPAWN_EXT_ENV | SPAWN_EXT_ACCOUNT | SPAWN_EXT_ROOT | SPAWN_EXT_JOB)
+
+// sys_spawn_ext_job.job_flags. MINT_IF_GONE: when the group to join has no live member left,
+// the child leads a new one instead of the spawn failing. FOREGROUND: the child's group
+// becomes the foreground group of the terminal tty_fd names.
+#define SPAWN_JOB_MINT_IF_GONE       (1u << 0)
+#define SPAWN_JOB_FOREGROUND         (1u << 1)
+#define SPAWN_JOB_FLAGS_ALL          (SPAWN_JOB_MINT_IF_GONE | SPAWN_JOB_FOREGROUND)
 
 // sys_spawn_ext_root.root_flags: no root. Every lookup by path is ENOENT, and the child is
 // confined for its whole life: it cannot turn a file into code, whatever it opens later;
@@ -4563,6 +4579,27 @@ _Static_assert(__builtin_offsetof(struct sys_spawn_ext_root, root_fd) == 0,
 _Static_assert(__builtin_offsetof(struct sys_spawn_ext_root, root_flags) == 4,
                "sys_spawn_ext_root.root_flags at ABI offset 4");
 
+// The SPAWN_EXT_JOB tail, after every lower tail whose bit is set, else directly after
+// the record.
+struct sys_spawn_ext_job {
+    u32 pgid;           // 0: the child leads a new group; else the group it joins
+    u32 job_flags;      // SPAWN_JOB_*; another bit -> -1, the unknown-bits rule
+    u32 tty_fd;         // the spawner's terminal; 0 without SPAWN_JOB_FOREGROUND
+    u32 job_reserved;   // must be 0 -> else -1
+};
+_Static_assert(sizeof(struct sys_spawn_ext_job) == 16,
+               "struct sys_spawn_ext_job is a SYS_SPAWN_FULL_ARGV ABI type -- "
+               "16 bytes, no implicit padding; tools/check-spawn-args-mirrors.py "
+               "compares its mirrors with it.");
+_Static_assert(__builtin_offsetof(struct sys_spawn_ext_job, pgid) == 0,
+               "sys_spawn_ext_job.pgid at ABI offset 0");
+_Static_assert(__builtin_offsetof(struct sys_spawn_ext_job, job_flags) == 4,
+               "sys_spawn_ext_job.job_flags at ABI offset 4");
+_Static_assert(__builtin_offsetof(struct sys_spawn_ext_job, tty_fd) == 8,
+               "sys_spawn_ext_job.tty_fd at ABI offset 8");
+_Static_assert(__builtin_offsetof(struct sys_spawn_ext_job, job_reserved) == 12,
+               "sys_spawn_ext_job.job_reserved at ABI offset 12");
+
 struct exception_context;
 
 // Dispatch entry called from arch/arm64/exception.c::exception_sync_lower_el
@@ -4609,6 +4646,7 @@ struct AddrSpace;
 struct Burrow;
 struct KObj_PCI;
 struct Proc;
+struct pollfd;
 struct spawn_allowance;
 struct srv_route;
 
@@ -4616,7 +4654,7 @@ struct srv_route;
 // The in-kernel tests' reach into syscall.c (.claude/rules/kernel-code.md,
 // "Cross-file declarations"): hooks compiled only with the tests, and
 // functions that are static in a production build (VISIBLE_IF_KERNEL_TESTS).
-void apply_spawn_perms(struct Proc *p, u32 perm_flags);
+bool apply_spawn_perms(struct Proc *p, u32 perm_flags);
 u64 burrow_lazy_len_from_args(u64 x0, u64 x1, u64 flags, u64 fd_raw);
 s64 exec_claim_or_drop_for_test(struct Proc *p, struct AddrSpace *nas, struct Spoor *exe);
 s64 hostmem_refcount_query(struct Proc *p, u64 va, u64 len);
@@ -4725,6 +4763,7 @@ int sys_spawn_full_argv_cwd_for_proc(struct Proc *p,
         u32 req_budget, u32 pheno_flags, u32 debug_flags,
         const char *cwd, u32 cwd_len, u32 req_threads);
 struct MemoryAccount;
+struct proc_birth_job;
 int sys_spawn_full_argv_env_for_proc(struct Proc *p,
         const char *name, size_t name_len,
         const char *argv_data, u32 argv_data_len, u32 argc,
@@ -4736,7 +4775,8 @@ int sys_spawn_full_argv_env_for_proc(struct Proc *p,
         u32 req_budget, u32 pheno_flags, u32 debug_flags,
         const char *cwd, u32 cwd_len, u32 req_threads,
         bool env_set, const char *env_block, u32 env_len,
-        struct MemoryAccount *account, bool root_set, struct Spoor *root);
+        struct MemoryAccount *account, bool root_set, struct Spoor *root,
+        const struct proc_birth_job *job);
 int sys_spawn_full_argv_debug_for_proc(struct Proc *p,
         const char *name, size_t name_len,
         const char *argv_data, u32 argv_data_len, u32 argc,
@@ -4843,6 +4883,8 @@ s64 sys_umask_handler(u64 a0, u64 a1, u64 a2, u64 a3);
 s64 sys_wstat_spoor_for_proc(struct Proc *p, struct Spoor *c,
                              u32 valid, u32 mode, u32 uid, u32 gid,
                              const struct t_timespec *times);
+s64 viv_select_wait(struct Proc *p, struct pollfd *kfds, u32 count, u32 set_bytes,
+                    u8 *rd, u8 *wr, u8 *ex, s32 timeout_ms, u32 *bits);
 s64 viv_umask_for_test(struct Proc *p, u64 mask);
 #endif // KERNEL_TESTS
 

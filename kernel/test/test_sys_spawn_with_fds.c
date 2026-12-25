@@ -62,7 +62,7 @@ void test_sys_spawn_with_fds_rejects_bad_fd(void) {
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
 
-    // PROC_HANDLE_MAX is the upper bound; an fd of UINT32_MAX is
+    // HANDLE_TEST_LIMIT is the upper bound; an fd of UINT32_MAX is
     // clearly out of range. handle_get returns NULL → handler returns -1.
     u32 fds[1] = { 0xFFFFFFFFu };
     int rc = sys_spawn_with_fds_for_proc(t->proc, "hello", 5, fds, 1);

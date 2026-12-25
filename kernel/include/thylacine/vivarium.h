@@ -1598,7 +1598,7 @@ enum viv_sock_state {
 };
 
 // Bounded: a guest must not be able to grow kernel memory without bound (the
-// I-32 posture). 64 is generous against PROC_HANDLE_MAX (256) while keeping the
+// I-32 posture). 64 keeps the
 // table under a page; a guest that exhausts it gets EMFILE, which is a POSIX
 // answer rather than an extinction.
 #define VIV_SOCK_MAX 64u
@@ -2171,9 +2171,9 @@ bool vivarium_ppoll_decide(u64 nfds, u64 sigmask_va, u64 sigsetsize, s32 *out_er
 //
 //   * IT CAPS THE WRONG AXIS. It rejects any fd >= 64 with EBADF, on the stated
 //     grounds that "the handle would be unreachable through any Thylacine
-//     syscall". That was true when PROC_HANDLE_MAX was 64; commit ffcc64b7 split
-//     PROC_HANDLE_MAX (256, the fd-VALUE ceiling) from POLL_MAX_NFDS (64, the
-//     pollfd-ARRAY ceiling) and made it false. The cap belongs on the COUNT of
+//     syscall". That was true while a table held 64; fd VALUES now go to the
+//     Proc's handle limit, and only POLL_MAX_NFDS (64, the pollfd-ARRAY
+//     ceiling) is left of it. The cap belongs on the COUNT of
 //     contributing fds -- a select over fds 200 and 201 is two pollfds and is
 //     fine; a select over 65 low fds is not.
 //   * IT TRANSLATES exceptfds TO POLLPRI, which native poll has no bit for, so
@@ -2192,7 +2192,8 @@ bool vivarium_ppoll_decide(u64 nfds, u64 sigmask_va, u64 sigsetsize, s32 *out_er
 
 // An fd_set is a fixed 1024-bit bitmap (musl `include/sys/select.h`:
 // FD_SETSIZE 1024). The ABI is the caller's `fd_set *`, so this is the size of
-// the object, not a tunable.
+// the usual object, not a tunable. A caller may pass larger ones, and the call
+// reads and writes what its clamped nfds covers.
 #define VIV_FD_SETSIZE   1024
 #define VIV_FD_SET_BYTES (VIV_FD_SETSIZE / 8)
 
@@ -2209,17 +2210,16 @@ bool vivarium_ppoll_decide(u64 nfds, u64 sigmask_va, u64 sigsetsize, s32 *out_er
 //
 // CLAMPING IS LINUX'S BEHAVIOUR, NOT A SHORTCUT. `core_sys_select` does
 // `if (n > max_fds) n = max_fds;` -- bits above the fd table are simply not
-// scanned. Our handle table is a FIXED PROC_HANDLE_MAX entries (never grown), so
-// "max_fds" here is a constant, and clamping to it is exactly what Linux does on
-// a process whose table happens to be that size. A bit set above the clamp names
-// an fd that cannot exist, so ignoring it loses nothing; a bit set BELOW it that
-// names no open handle still becomes POLLNVAL -> EBADF, which is also Linux.
-bool vivarium_pselect6_decide(u64 nfds_raw, u32 *out_nfds, s32 *out_err);
+// scanned. `max_fds` is the table's size when the call is made
+// (handle_table_span), so a bit above the clamp names an fd that is not open, and
+// ignoring it loses nothing; a bit set BELOW it that names no open handle still
+// becomes POLLNVAL -> EBADF, which is also Linux.
+bool vivarium_pselect6_decide(u64 nfds_raw, u32 max_fds, u32 *out_nfds, s32 *out_err);
 
 // How many bytes of an fd_set cover the low `nfds` bits, rounded up to the
 // 8-byte granule Linux uses (FDS_BYTES: FDS_LONGS(nr) * sizeof(long)). PURE.
 //
-// Copying only these bytes rather than the full 128 is fidelity, not thrift:
+// Copying only these bytes rather than a whole fd_set is fidelity, not thrift:
 // Linux's get_fd_set/set_fd_set touch exactly this much, so a caller that sized
 // its allocation to its nfds -- legal, and done by code that keeps fd_sets in
 // packed structs -- must not take a fault here that it would not take there.
@@ -2247,7 +2247,8 @@ bool vivarium_fdset_to_pollfds(const u8 *rd, const u8 *wr, const u8 *ex,
 
 // Map poll results back into three fd_sets and count the ready BITS. PURE.
 //
-// The three output buffers are ZEROED FIRST and then have only ready bits set --
+// Each buffer is `set_bytes` long, and no fd past it is written. They are ZEROED
+// FIRST and then have only ready bits set --
 // select reports its result by overwriting the caller's sets, so a bit the
 // caller asked about and did not get back must come home clear.
 //
@@ -2272,8 +2273,13 @@ bool vivarium_fdset_to_pollfds(const u8 *rd, const u8 *wr, const u8 *ex,
 // entire call. Returns false with EBADF, leaving the output buffers untouched --
 // on an error Linux does not write the sets back at all.
 bool vivarium_pollfds_to_fdset(const struct pollfd *pfds, u32 count,
-                               u8 *rd, u8 *wr, u8 *ex, u32 *out_bits,
+                               u32 set_bytes, u8 *rd, u8 *wr, u8 *ex, u32 *out_bits,
                                s32 *out_err);
+
+// After a pass that answered and set no bit: take what answered out of the wait (fd -1,
+// which viv_poll_translated leaves alone). PURE. Such an entry said POLLHUP to a writer; it
+// would answer at once again, for ever, and a hang-up is not taken back.
+void vivarium_select_drop_answered(struct pollfd *pfds, u32 count);
 
 // The reverse step: which note kind is this note NAME? PURE.
 //
@@ -3040,7 +3046,7 @@ enum {
 // *cloexec_out / *min_fd_out that op uses), or VIV_FORWARD for an unserved cmd.
 //
 // RANGE VALIDATION OF min_fd IS NOT DONE HERE, deliberately: "is this fd index
-// too large" is a question about PROC_HANDLE_MAX, i.e. about the handle table,
+// too large" is a question about the Proc's handle limit, i.e. about the handle table,
 // and this layer does not know about tables. The shell answers it, the same way
 // openat's shell owns the path measurement its decide refuses to do.
 enum viv_verdict vivarium_fcntl_decide(u64 cmd, u64 arg,

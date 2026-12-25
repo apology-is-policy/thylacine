@@ -591,6 +591,14 @@ None crossing a boundary; every ABI record belongs to
   the child finds nothing by path, turns no file into code, starts no child and no session with
   a file server, cannot use `SYS_PUTS` or control a terminal, and is killed when its parent ends.
   Its standard files are the parent's where nothing else is said (`Stdio::Inherit`).
+- `Command::job(group, terminal)` and `Child::group()` -- the child's process group before it
+  runs, 0 for a new one, sent as the `T_SPAWN_EXT_JOB` tail. A new group takes `terminal`; a
+  group that is joined leaves the terminal alone. When a group to join has nobody left in it,
+  `spawn` asks a second time, for a new group, and `Child::group` says which one it was.
+  `T_SPAWN_JOB_MINT_IF_GONE` would do that in one call, but the kernel does not say which
+  happened, and `getpgid` afterwards may read a group the child has moved itself to. A program
+  that may not be run gives the same `Error::PermissionDenied` as such a group, and then both
+  calls give it.
 - `Command::page_budget(pages)` and `Command::thread_budget(n)` -- the record's `page_budget`
   and the `T_SPAWN_EXT_THREADS` tail; 0 is the caller's own. A page budget over the caller's
   comes back as the kernel's -1, `Error::Io`.

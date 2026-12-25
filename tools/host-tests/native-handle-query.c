@@ -5,7 +5,7 @@
 typedef uint64_t u64; typedef int64_t s64; typedef uint32_t u32; typedef int hidx_t;
 #define T_E_INVAL 22
 #define T_E_BADF 9
-#define PROC_HANDLE_MAX 1024
+#define HANDLE_NUMBER_MAX 1024
 #define SYS_HANDLE_CLOSE_ON_EXEC 1u
 #define SYS_HANDLE_STATUS_OMODE_SHIFT 8u
 #define SYS_HANDLE_STATUS_NONBLOCK (1u << 10)
@@ -18,7 +18,7 @@ static struct Thread *current = &thread; static int lookups;
 static struct Thread *current_thread(void) { return current; }
 /* 3: plain; 4: close-on-exec; 6: ORDWR|OAPPEND, nonblock; 7: OEXEC|OTRUNC. */
 static int handle_get_status(struct Proc *p, hidx_t fd, struct handle_status *st) {
- assert(p == &proc && fd >= 0 && fd < PROC_HANDLE_MAX); ++lookups;
+ assert(p == &proc && fd >= 0 && fd < HANDLE_NUMBER_MAX); ++lookups;
  st->cloexec = false; st->omode = 0; st->nonblock = false;
  if (fd == 3) return 0;
  if (fd == 4) { st->cloexec = true; return 0; }
