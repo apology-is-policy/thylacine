@@ -2561,8 +2561,11 @@ static int g_recover_armed = 0;
 //     the caller to hold CAP_HOSTOWNER, so cora can only be created AFTER joey elevates
 //     -- AUTH michael -> ADMIN_ELEVATE(system passphrase) -> t_cap_use(HOSTOWNER).
 // On a persistent pool each USER_CREATE returns st==2 (already-exists / admin-gated) --
-// also success. Any other outcome fails the boot loudly (return -1 -> joey exits) rather
-// than boot an unloginnable system.
+// also success. The accounts of such a pool are their owners': michael may have another
+// passphrase by now, or a wrap that cannot be read, and the system passphrase may have been
+// changed. Then they are left as they are, for one user's account must not keep the others from
+// the login. Any other outcome fails the boot loudly (return -1 -> joey exits) rather than boot
+// an unloginnable system.
 //
 // susan/wheel + the ladder's E2E assertions stay BOOT_PROBES-only. Option F: the
 // CONTROL FLOW here is self-contained (a clean spine, no test assertions), duplicating
@@ -2655,6 +2658,7 @@ static int provision_dev_accounts(void) {
     unsigned char token[33];
     unsigned char st;
     size_t rlen, o;
+    int rc = -1;
     // A future longer credential must not silently overflow tx -- refuse at build time.
     _Static_assert(1 + (sizeof(DEV_MICHAEL_USER) - 1) + 2 + (sizeof(DEV_MICHAEL_PASS) - 1) + 1
                        <= sizeof(tx), "USER_CREATE michael frame must fit tx");
@@ -2671,15 +2675,16 @@ static int provision_dev_accounts(void) {
                               DEV_MICHAEL_PASS, sizeof(DEV_MICHAEL_PASS) - 1);
     if (pda_exchange(conn, 5, tx, o, rx, sizeof(rx), &st, &rlen) != 0) {
         t_putstr("joey: provision_dev_accounts: USER_CREATE michael transport FAILED\n");
-        goto fail;
+        goto out;
     }
     pda_scrub(rx, sizeof(rx));   // the OK frame carried michael's recovery phrase
     if (st != 0 && st != 2) {
         t_putstr("joey: provision_dev_accounts: USER_CREATE michael unexpected status\n");
-        goto fail;
+        goto out;
     }
-    t_putstr(st == 0 ? "joey: provision_dev_accounts: created michael (fresh pool)\n"
-                     : "joey: provision_dev_accounts: an account already exists (persistent pool)\n");
+    int fresh = st == 0;
+    t_putstr(fresh ? "joey: provision_dev_accounts: created michael (fresh pool)\n"
+                   : "joey: provision_dev_accounts: an account already exists (persistent pool)\n");
 
     // 2. AUTH michael -> 33-byte session token (prefix 's'); proves michael's wrap is
     //    loadable and the password matches.
@@ -2691,12 +2696,16 @@ static int provision_dev_accounts(void) {
     for (size_t i = 0; i < sizeof(DEV_MICHAEL_PASS) - 1; i++) tx[o++] = (unsigned char)DEV_MICHAEL_PASS[i];
     if (pda_exchange(conn, 1, tx, o, rx, sizeof(rx), &st, &rlen) != 0) {
         t_putstr("joey: provision_dev_accounts: AUTH michael transport FAILED\n");
-        goto fail;
+        goto out;
+    }
+    if (st == 1 && !fresh) {   // BadAuth, and nothing else
+        t_putstr("joey: provision_dev_accounts: michael has no login by the default passphrase; the accounts are left as they are\n");
+        rc = 0;
+        goto out;
     }
     if (st != 0 || rlen != 33 || rx[3] != 's') {
         t_putstr("joey: provision_dev_accounts: AUTH michael FAILED\n");
-        pda_scrub(rx, sizeof(rx));
-        goto fail;
+        goto out;
     }
     for (int i = 0; i < 33; i++) token[i] = rx[3 + i];
     pda_scrub(rx, sizeof(rx));
@@ -2711,15 +2720,20 @@ static int provision_dev_accounts(void) {
     pda_scrub(token, sizeof(token));   // the token is consumed into the ELEVATE frame
     if (pda_exchange(conn, 7, tx, o, rx, sizeof(rx), &st, &rlen) != 0) {
         t_putstr("joey: provision_dev_accounts: ADMIN_ELEVATE transport FAILED\n");
-        goto fail;
+        goto out;
+    }
+    if (st == 1 && !fresh) {
+        t_putstr("joey: provision_dev_accounts: the system passphrase is not the default one; the accounts are left as they are\n");
+        rc = 0;
+        goto out;
     }
     if (st != 0) {
         t_putstr("joey: provision_dev_accounts: ADMIN_ELEVATE FAILED\n");
-        goto fail;
+        goto out;
     }
     if (t_cap_use(T_CAP_HOSTOWNER) != 0) {
         t_putstr("joey: provision_dev_accounts: t_cap_use(HOSTOWNER) FAILED\n");
-        goto fail;
+        goto out;
     }
 
     // 4. USER_CREATE cora -- joey now holds hostowner, so the admin gate admits it.
@@ -2728,26 +2742,25 @@ static int provision_dev_accounts(void) {
                               DEV_CORA_PASS, sizeof(DEV_CORA_PASS) - 1);
     if (pda_exchange(conn, 5, tx, o, rx, sizeof(rx), &st, &rlen) != 0) {
         t_putstr("joey: provision_dev_accounts: USER_CREATE cora transport FAILED\n");
-        goto fail;
+        goto out;
     }
     pda_scrub(rx, sizeof(rx));
     if (st != 0 && st != 2) {
         t_putstr("joey: provision_dev_accounts: USER_CREATE cora unexpected status\n");
-        goto fail;
+        goto out;
     }
     t_putstr(st == 0 ? "joey: provision_dev_accounts: created cora (fresh pool)\n"
                      : "joey: provision_dev_accounts: cora already provisioned (persistent pool)\n");
 
-    pda_scrub(tx, sizeof(tx));       // tx still holds token bytes behind the last frame
-    (void)t_close(conn);
     t_putstr("joey: provision_dev_accounts: michael + cora ready\n");
-    return 0;
-fail:
-    pda_scrub(rx, sizeof(rx));       // symmetric hygiene: leave no credential on any exit
-    pda_scrub(tx, sizeof(tx));       // an ELEVATE-fail path can leave the full token in tx
+    rc = 0;
+out:
+    // Leave no credential on any exit: tx still holds token bytes behind the last frame.
+    pda_scrub(rx, sizeof(rx));
+    pda_scrub(tx, sizeof(tx));
     pda_scrub(token, sizeof(token));
     (void)t_close(conn);
-    return -1;
+    return rc;
 }
 #endif /* THYLA_DEV_ACCOUNTS && !THYLA_BOOT_PROBES */
 
