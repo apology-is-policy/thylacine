@@ -1032,7 +1032,8 @@ lc_step "the restore built leaf $R3 ${rc}x$rr ($rcmd) beside leaf $W3"
 # restore builds there. Its tile must start with no Open shell pressed -- the
 # pane the restore leaves is one it asked for; the restore above, onto the
 # workspace the layout was saved from, is the control. The bar and the spawn
-# may be said in either order.
+# may be said in either order, so one pattern reads both: of two, the first would
+# throw the other's line away when both are there.
 drain
 type "halcyon workspace 4; halcyon layout restore manualtest\n"
 set r4_bar 0
@@ -1040,8 +1041,9 @@ set R4 ""
 set timeout 40
 while {!$r4_bar || $R4 eq ""} {
     expect {
-        -re {halcyond: status bar \d+ painted [^\r\n]*workspaces 1,3,4 active0 2} { set r4_bar 1 }
-        -re {halcyond: session tile leaf=([0-9]+) spawned pid=[0-9]+ } { set R4 $expect_out(1,string) }
+        -re {halcyond: (status bar \d+ painted [^\r\n]*workspaces 1,3,4 active0 2|session tile leaf=([0-9]+) spawned pid=[0-9]+ )} {
+            if {[string match "status bar*" $expect_out(1,string)]} { set r4_bar 1 } else { set R4 $expect_out(2,string) }
+        }
         -re {EXTINCTION:} { lc_extinction_fail "the restore onto workspace 4" }
         timeout { lc_fail "the restore onto workspace 4: bar $r4_bar, tile '$R4' (the restored pane left waiting?)" }
         eof { lc_fail "EOF during the restore onto workspace 4" }
