@@ -93,10 +93,14 @@ void *kmem_cache_alloc(struct kmem_cache *c, unsigned flags);
 
 #ifdef KERNEL_TESTS
 // Refuse the calling thread's allocation from the cache named `name`, once, after
-// `skip` that succeed. Another thread's allocations are not touched.
+// `skip` that succeed. "kmalloc-large" names kmalloc's requests above SLUB_MAX_OBJECT_SIZE,
+// which no cache serves. Another thread's allocations are not touched.
 void kmem_cache_test_refuse(const char *name, u32 skip);
 // Whether the refusal fired. Disarms it either way.
 bool kmem_cache_test_refused(void);
+// What the thread has allocated since it armed the last refusal, from all caches and by
+// kmalloc from the buddy, less what it has freed.
+long kmem_cache_test_balance(void);
 #endif
 void  kmem_cache_free(struct kmem_cache *c, void *obj);
 

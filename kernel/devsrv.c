@@ -1004,7 +1004,7 @@ static struct Walkqid *devsrv_walk(struct Spoor *c, struct Spoor *nc,
     }
 
     struct devsrv_svc_ref *ref = kmalloc(sizeof(*ref), KP_ZERO);
-    if (!ref) return NULL;
+    if (!ref) { dev_walk_failed(-T_E_NOMEM); return NULL; }
     ref->magic    = DEVSRV_SVC_MAGIC;
     ref->name_len = (u8)len;
     for (u32 i = 0; i < len; i++) ref->name[i] = s[i];

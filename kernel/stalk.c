@@ -162,12 +162,13 @@ static void stalk_unwind(struct Spoor **trail, int depth) {
 // Used for the 0-component quarry (clone of `start`) and for a mount cross whose
 // result leaves the resolver (clone of the mount source). On NULL, *why (when given) is the reason the Dev
 // recorded (dev_walk_failed: a full fid table's ENFILE, a caught note's EINTR),
-// else EIO: the clone binds a fresh fid, so it meets every refusal a walk does.
+// ENOMEM for the clone itself, else EIO: the clone binds a fresh fid, so it meets
+// every refusal a walk does.
 static struct Spoor *clone_walk_zero(struct Spoor *src, int *why) {
     if (why) *why = T_E_IO;
     if (!src || !src->dev || !src->dev->walk) return NULL;
     struct Spoor *q = spoor_clone(src);
-    if (!q) return NULL;
+    if (!q) { if (why) *why = T_E_NOMEM; return NULL; }
     int reason = 0;
     struct Walkqid *w = dev_walk(src, q, (const char **)0, 0, &reason);
     // Validate the reply shape with the same rigor as the main resolution loop
@@ -197,7 +198,7 @@ static struct Spoor *stalk_stand_on(struct Spoor *src, bool lend, int *why) {
         (spoor_flag_get(src) & COPEN))
         return clone_walk_zero(src, why);
     struct Spoor *q = spoor_lend(src);
-    if (why) *why = q ? 0 : T_E_IO;
+    if (why) *why = q ? 0 : T_E_NOMEM;
     return q;
 }
 
@@ -1230,8 +1231,8 @@ static struct Spoor *stalk_resolve(struct Proc *p, struct Spoor *start,
     struct stalk_anchors an;
     // Errno-rollout: the cause of a NULL return, written to *errp at `fail`.
     // Set precisely before each `goto fail` (T_E_NOENT walk-miss, T_E_ACCES
-    // perm denial, T_E_INVAL structural, propagated for a stat/open failure);
-    // T_E_IO is the generic default for an OOM / transport / cross failure.
+    // perm denial, T_E_INVAL structural, T_E_NOMEM where a Spoor could not be
+    // made, propagated for a stat/open failure); T_E_IO is the default for the rest.
     int           err    = T_E_IO;
 
     // D-1: the resolution BASE. `start` (borrowed) until an absolute symlink
@@ -1722,7 +1723,7 @@ restart:
             if (!query) {
                 if (depth >= STALK_MAX_DEPTH)            { err = T_E_INVAL; goto fail; }
                 nc = spoor_clone(parent);
-                if (!nc) goto fail;
+                if (!nc)                                 { err = T_E_NOMEM; goto fail; }
             }
             int why = 0;
             struct Walkqid *w = dev_walk_attrs(parent, nc, names, lens, nrun, sts, &why);
@@ -1851,7 +1852,7 @@ restart:
                 // identity and its name finds the mount, and is thrown away. Only
                 // a union is searched from its point.
                 struct Spoor *at = spoor_clone(parent);
-                if (!at) goto fail;
+                if (!at)                                 { err = T_E_NOMEM; goto fail; }
                 at->aux = NULL;              // the run parent's
                 at->qid = at_qid;
                 for (int j = 0; j <= split_at; j++)
@@ -1884,7 +1885,7 @@ restart:
                 // cross-on-descent (or the quarry cross) then crosses it and
                 // X-checks the MOUNTED root.
                 struct Spoor *mc = spoor_clone(parent);
-                if (!mc) goto fail;
+                if (!mc)                                 { err = T_E_NOMEM; goto fail; }
                 // Reuse sts -- the consumed prefix's records are spent.
                 int rwhy = 0;
                 struct Walkqid *rw = dev_walk_attrs(parent, mc, names, lens,
@@ -1965,7 +1966,7 @@ restart:
                 if (link_at > 0) {
                     if (depth >= STALK_MAX_DEPTH)    { err = T_E_INVAL; goto fail; }
                     struct Spoor *lc = spoor_clone(parent);
-                    if (!lc) goto fail;
+                    if (!lc)                         { err = T_E_NOMEM; goto fail; }
                     // Reuse sts -- the consumed prefix's records are spent.
                     int rwhy = 0;
                     struct Walkqid *rw = dev_walk_attrs(parent, lc, names, lens,
@@ -2135,7 +2136,7 @@ per_component:
             if (!parent->dev || !parent->dev->walk)  { err = T_E_INVAL; goto fail; }
 
             nc = spoor_clone(parent);
-            if (!nc) goto fail;
+            if (!nc)                                 { err = T_E_NOMEM; goto fail; }
 
             const char *names[1] = { namebuf };
 

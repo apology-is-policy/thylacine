@@ -405,8 +405,11 @@ Two disciplines, split by who is at fault:
   reports errnos goes through `dev_walk` or `dev_walk_attrs`, which clear the slot,
   call the vtable and hand the reason through `*why` (0: a plain miss), ahead of any
   cleanup that could walk again. Per thread rather than an out-param on the vtable:
-  only dev9p has a reason, every other Dev would carry a parameter it ignores, and a
-  caller that skips the wrapper keeps today's miss, which fails safe. A value the Dev
+  dev9p has many reasons and every other Dev one, no memory, which is recorded where the
+  memory is asked for (`walkqid_alloc`, and the private structs of /cap's
+  leaves and /srv's services), so a new Dev need not think of it. `spoor_clone` records
+  nothing: `open_cached` clones too, and a reason there would end an open that the walk
+  can still do; the resolver's own clones say `ENOMEM` themselves. A value the Dev
   passes is bounded by `stalk_err_code`: `-1` and anything outside `[-4095,-2]` read
   `T_E_IO`. ERRORS.md ER-2. `open_cached` uses the same slot: a NULL after
   `dev_walk_failed` fails the open with that errno, a NULL without it takes the normal

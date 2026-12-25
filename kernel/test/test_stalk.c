@@ -46,6 +46,7 @@
 #include <thylacine/types.h>
 
 #include "../../arch/arm64/uart.h"
+#include "../../mm/slub.h"
 
 // POUNCE (docs/POUNCE-DESIGN.md): stalkfix implements Dev.walk_attrs, so the
 // ENTIRE pre-existing battery below now resolves through the pounce fast path
@@ -1650,6 +1651,86 @@ void test_stalk_cross_mount_reason(void) {
     TEST_EXPECT_EQ(e3, T_E_NFILE, "so does a zero-component quarry's clone");
     TEST_EXPECT_EQ(e4, T_E_IO, "control: a clone refused with no reason reads EIO");
     TEST_EXPECT_EQ(crossed, (u64)2, "control: with the clone allowed, loop/b crosses to a/b");
+}
+
+struct refusals { int wrong, leaked, large; };
+
+// Each allocation of a resolution refused in its turn; how many there were. The name is
+// there, so the answer is its file, or that there is no memory: "no such name" lets a
+// caller make it anew, and EIO blames the disk. And what was made on the way is let go again.
+static int refuse_each(struct Proc *p, struct Spoor *root, const char *path, int amode,
+                       struct refusals *r) {
+    static const char *const caches[] = { "spoor", "kmalloc-8", "kmalloc-16", "kmalloc-32", "kmalloc-64",
+                                          "kmalloc-128", "kmalloc-256", "kmalloc-512", "kmalloc-1024",
+                                          "kmalloc-2048", "kmalloc-large" };
+    enum { CACHES = sizeof(caches) / sizeof(caches[0]) };
+    u64 len = 0;
+    while (path[len]) len++;
+    int refused = 0, err = 0;
+    struct Spoor *q = stalk_err(p, root, path, len, amode, 0, &err);
+    if (!q) return 0;
+    const u64 file = q->qid.path;
+    spoor_clunk(q);
+    for (unsigned c = 0; c < CACHES; c++) {
+        for (u32 skip = 0; skip < 64; skip++) {
+            err = 0;
+            kmem_cache_test_refuse(caches[c], skip);
+            q = stalk_err(p, root, path, len, amode, 0, &err);
+            bool fired = kmem_cache_test_refused();
+            if (q ? q->qid.path != file : !fired || err != T_E_NOMEM) r->wrong++;
+            if (q) spoor_clunk(q);
+            if (kmem_cache_test_balance() != 0) r->leaked++;
+            if (!fired) break;
+            refused++;
+            if (c == CACHES - 1) r->large++;
+        }
+    }
+    return refused;
+}
+
+void test_stalk_no_memory_is_said(void) {
+    static const struct { const char *path; int amode; } legs[] = {
+        { "a/deep/leaf", STALK_OPEN },     // a run
+        { "a/deep/leaf", STALK_WALK },
+        { "a/deep/lnleaf", STALK_OPEN },   // split at a link
+        { ".", STALK_OPEN },               // no name: the base's clone
+        { "loop/b", STALK_OPEN },          // through a mount
+        { "loop", STALK_OPEN },            // to one
+        { "umpt/only1", STALK_OPEN },      // the first member of a union, and the second
+        { "umpt/only2", STALK_OPEN },
+        { "umpt", STALK_OPEN },
+    };
+    struct refusals r[2] = { { 0, 0, 0 }, { 0, 0, 0 } };
+    int unasked = 0, mounted = 0, held = 0;
+    for (int nowa = 0; nowa < 2; nowa++) {   // name by name too, as most Devs are walked
+        const u64 live = spoor_total_allocated() - spoor_total_freed();
+        struct Proc p;
+        mkproc_system(&p);
+        p.territory = territory_alloc();
+        struct Spoor *root = nowa ? fix_root_nowa() : fix_root();
+        if (!p.territory || !root) continue;
+        struct Spoor *a = stalk(&p, root, "a", 1, STALK_WALK, 0), *loop = stalk(&p, root, "loop", 4, STALK_MOUNT, 0);
+        struct Spoor *um1 = stalk(&p, root, "um1", 3, STALK_WALK, 0), *um2 = stalk(&p, root, "um2", 3, STALK_WALK, 0);
+        struct Spoor *pt = stalk(&p, root, "umpt", 4, STALK_MOUNT, 0);
+        if (a && loop && um1 && um2 && pt && mount(p.territory, a, loop, 0) == 0 &&
+            mount(p.territory, um1, pt, MBEFORE) == 0 && mount(p.territory, um2, pt, MAFTER) == 0) {
+            mounted++;
+            for (unsigned i = 0; i < sizeof(legs) / sizeof(legs[0]); i++)
+                if (!refuse_each(&p, root, legs[i].path, legs[i].amode, &r[nowa])) unasked++;
+        }
+        territory_unref(p.territory);
+        struct Spoor *all[] = { a, loop, um1, um2, pt };
+        for (unsigned i = 0; i < 5; i++) if (all[i]) spoor_clunk(all[i]);
+        spoor_unref(root);
+        if (spoor_total_allocated() - spoor_total_freed() != live) held++;
+    }
+    TEST_EXPECT_EQ(mounted, 2, "both trees have their mounts");
+    TEST_EXPECT_EQ(unasked, 0, "each path is there, and asks for memory");
+    TEST_ASSERT(r[0].large && r[1].large, "what a link needs is more than a cache has, and is refused too");
+    TEST_EXPECT_EQ(r[0].wrong, 0, "in a run, want of memory is said to be that");
+    TEST_EXPECT_EQ(r[1].wrong, 0, "and so name by name");
+    TEST_ASSERT(r[0].leaked == 0 && r[1].leaked == 0, "nothing stays behind");
+    TEST_EXPECT_EQ(held, 0, "and nothing that was there before is held");
 }
 
 // A crossed root that the resolver only walks from, or whose metadata is the answer, stands
@@ -4312,6 +4393,17 @@ void test_stalk_cached_open_arm(void) {
     TEST_ASSERT((q->flag & COPEN) != 0, "fallback parity: opened");
     TEST_EXPECT_EQ((u64)g_fix_co_calls, 1ull, "the slot was consulted");
     TEST_ASSERT(g_fix_walkattrs_calls > wa0, "the batched walk ran (fallback)");
+    spoor_clunk(q);
+
+    // For want of a Spoor it declines too: it is a shortcut, and the walk may still do.
+    g_fix_co_enable = true;
+    g_fix_co_calls = 0; g_fix_co_minted = 0;
+    kmem_cache_test_refuse("spoor", 0);
+    q = stalk(&p, root, "a/b", 3, STALK_OPEN, 0);
+    bool fired = kmem_cache_test_refused();
+    g_fix_co_enable = false;
+    TEST_ASSERT(fired && g_fix_co_calls == 1 && g_fix_co_minted == 0, "the slot found no Spoor");
+    TEST_ASSERT(q != NULL && q->qid.path == 2, "and the walk opened the leaf");
     spoor_clunk(q);
 
     spoor_unref(root);

@@ -6,6 +6,7 @@
 // freed pointers.
 
 #include <thylacine/dev.h>
+#include <thylacine/errno.h>
 #include <thylacine/extinction.h>
 #include <thylacine/path.h>     // #66: the per-Spoor namespace-name Path (I-33)
 #include <thylacine/spinlock.h>
@@ -476,7 +477,9 @@ struct Walkqid *walkqid_alloc(int max_qids) {
     int slots = max_qids > 0 ? max_qids : 1;
     size_t bytes = sizeof(struct Walkqid) + (size_t)slots * sizeof(struct Qid);
     struct Walkqid *w = kmalloc(bytes, KP_ZERO);
-    if (!w) return NULL;
+    // Said here for every Dev: a walk's NULL without a reason is "no such name",
+    // and a caller may then make what is there already.
+    if (!w) { dev_walk_failed(-T_E_NOMEM); return NULL; }
     w->spoor = NULL;
     w->nqid  = 0;
     return w;
