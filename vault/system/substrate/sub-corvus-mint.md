@@ -14,7 +14,7 @@ hazards: []
 abis: []
 design: ["docs/CORVUS-DESIGN.md", "docs/reference/105-corvus-recovery.md"]
 created: 2026-09-06
-updated: 2026-09-06
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -42,7 +42,7 @@ it lives among the build tools and never runs on the device.
 
 ## Contract
 
-Two modes, selected by the first argument:
+Three modes, selected by the first argument:
 
 - `corvus-mint <out-dir>` — the **bake**. Generate the keypair, seal both
   wraps, self-verify both open the same keypair, write the two blobs into
@@ -53,6 +53,14 @@ Two modes, selected by the first argument:
   CORVUS_SYSTEM_RECOVERY_PHRASE "..."`). No keypair, no pool — pure
   derivation, so it can run *before* the userspace build, which is when joey
   needs to `#include` the phrase.
+- `corvus-mint user <name> <hybrid.corvus> <recovery.corvus>` -- make the two
+  files of a new user, as [[sub-corvus]] makes them: a new keypair under the
+  passphrase (`CORVUS_USER_PASSPHRASE`) in the first file, under fresh random
+  entropy in the second, and the 24 words alone on stdout. The build never calls
+  it: `ls-corvus-kept.exp` does, and puts the files and a record for the user on
+  the disk of a machine that is off. It needs a user whom the start's own checks
+  do not know, and a phrase that no console has shown. It gives nobody anything:
+  who can write that disk can make a user without it.
 
 `tools/build.sh` runs `emit-phrase` before the userspace build and the bake
 during the pool populate. The tool must be launched from the repo **root**,

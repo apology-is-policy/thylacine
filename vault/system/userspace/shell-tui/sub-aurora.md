@@ -217,6 +217,11 @@ fatal: a failed configuration save logs, a refused mode push heals the
 persisted setting back to automatic, a failed window-size write degrades
 clients to their own probe.
 
+**A config that was not read is not saved over.** `save` writes what is in memory, so after a load
+that failed for any reason but absence, or that met a file longer than its buffer, it refuses
+(`UNREAD`): the defaults would take the place of a hand-written file. The swap itself is
+`fs::install` ([[sub-libthyla-rs]]), which stops before the rename when the server lost a write.
+
 **A present failure is a dropped frame, not a death.** The dirty rows stay
 set so the next pass re-renders and re-presents; only failures without a break
 for 60 s exit (libtapestry's `PresentWatch`, longer than any GPU stall). A dead compositor answers `Gone`, and aurora

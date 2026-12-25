@@ -49,7 +49,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-04
-updated: 2026-11-19
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -75,7 +75,8 @@ stderr as a write error (`cat`, `head` and `tail` add its cause) and exits one,
 and the tool stops there, since nothing more reaches stdout. A banner is
 written the way the payload is, so it fails the same way. Three kinds of tool
 differ. `tee` goes on copying its input to its files once stdout has failed,
-as POSIX has it, and stops early only when every file has failed too.
+as POSIX has it, and stops early only when every file has failed too. It closes each file and
+looks at the answer, for a server may take the last bytes, and refuse them, only then.
 Fifteen one-shot tools here (`basename`, `clear`, `cmp`, `cp`, `date`,
 `dirname`, `echo`, `id`, `mkdir`, `mv`, `pwd`, `rm`, `uname`, `which` and
 `whoami`) still write through the swallowing `io::out` or `print!`, so a

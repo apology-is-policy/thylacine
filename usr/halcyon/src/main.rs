@@ -61,7 +61,7 @@ use libthyla_rs::io::{self, Write};
 use libthyla_rs::process::Command;
 use libthyla_rs::time::{sleep, Duration};
 use libthyla_rs::{
-    env, eprintln, identity, println, t_close, t_fsync, t_open, t_read, t_write, T_ORDWR, T_OREAD,
+    env, eprintln, identity, println, t_close, t_open, t_read, t_write, T_ORDWR, T_OREAD,
     T_OWRITE, T_WALK_OPEN_FROM_ROOT,
 };
 
@@ -547,28 +547,14 @@ fn mkdir_p(home: &str) -> bool {
     true
 }
 
-/// The aurora-config durability discipline (gfx-status cfg-2a): write-tmp,
-/// content fsync, atomic rename, then a STRICT metadata fsync on the SAME
-/// OWRITE fd -- the fid follows the file across the rename, and a fresh OREAD
-/// reopen would fail SYS_FSYNC's RIGHT_WRITE gate. A crash before the
-/// post-rename barrier rolls back to the old file, never a torn one.
+/// A crash or a lost write leaves the old file, never a torn one.
 fn durable_write(path: &str, bytes: &[u8]) -> bool {
     let mut tmp = String::from(path);
     tmp.push_str(SAVE_TMP_SUFFIX);
-    let mut f = match File::create(&tmp) {
-        Ok(f) => f,
-        Err(_) => return false,
-    };
-    if f.write_all(bytes).is_err() {
-        return false;
+    match File::create(&tmp) {
+        Ok(f) => fs::install(f, &tmp, path, bytes).is_ok(),
+        Err(_) => false,
     }
-    let _ = unsafe { t_fsync(f.as_raw_fd() as i64, 0) };
-    if fs::rename(&tmp, path).is_err() {
-        return false;
-    }
-    let ok = unsafe { t_fsync(f.as_raw_fd() as i64, 0) == 0 };
-    drop(f);
-    ok
 }
 
 // =============================================================================

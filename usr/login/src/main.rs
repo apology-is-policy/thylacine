@@ -58,6 +58,7 @@ const VERB_RESOLVE_ID: u8 = 11;
 const VERB_RESOLVE_NAME: u8 = 12;
 const CORVUS_PROTOCOL_VERSION: u8 = 1;
 const STATUS_OK: u8 = 0;
+const STATUS_INTERNAL_ERROR: u8 = 6;
 const TOKEN_LEN: usize = 33;
 
 // A-5c-c: the `!recover` login sentinel enters the passphrase-recovery UX. `!`
@@ -424,6 +425,14 @@ unsafe fn do_recover_flow() -> i64 {
             let _ = t_explicit_bzero(resp.as_mut_ptr(), resp.len());
             write_out(b"recovery failed (malformed response)\n");
             t_putstr("login: recovery FAILED (malformed response)\n");
+            1
+        }
+        // corvus could not get at its files, before or after it looked at the phrase. It saves the
+        // wrap of the passphrase first and that of the phrase last, and no new phrase was given.
+        Some((STATUS_INTERNAL_ERROR, _resp)) => {
+            write_out(b"recovery not finished: the new keys could not be saved.\n\
+                Keep the recovery phrase that you have. Your passphrase is the old one or the new one.\n");
+            t_putstr("login: recovery FAILED (corvus could not save the new keys)\n");
             1
         }
         Some((_st, _resp)) => {

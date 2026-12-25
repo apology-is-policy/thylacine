@@ -15,7 +15,7 @@ locks: []
 abis: []
 design: ["docs/IDENTITY-DESIGN.md section 9.9", "docs/CORVUS-DESIGN.md"]
 created: 2026-08-02
-updated: 2026-11-16
+updated: 2026-12-24
 ---
 ## Route to the console renderer's place channel
 
@@ -312,6 +312,13 @@ Any failure to bind the home fails the login — a home that cannot be bound
 is a failed session, not a degraded one. If the proxy never posts its
 service, login closes the attach, which EOFs the still-in-`accept` proxy so
 it exits, then reaps it.
+
+`!recover` tells two failures apart. When corvus refuses, login names the
+phrase, the user and the rate limit in one line, so that a guess learns
+nothing. When corvus could not get at its files (status 6), login says that:
+the person keeps the recovery phrase, since no other was given, and the
+passphrase is the old one or the new one, because corvus saves the file of the
+passphrase first and the file of the phrase last.
 
 ## Performance
 

@@ -943,6 +943,13 @@ Five parser tests, one of them the control: `workspace` must be its OWN
 subcommand and not fall through to the unknown-command arm, which is the
 failure the other four would all still pass under.
 
+## A saved layout is on the disk, or the old one stands
+
+`halcyon save` and its kin write a layout with `durable_write`, which is `fs::install`
+([[sub-libthyla-rs]]): a write that the server lost ends it before the rename, and the tool exits
+with an error over an old layout that is whole. The first fsync's answer used to be dropped, so
+the rename could put a broken layout in the place of a good one and report success.
+
 ## The tool's help outlived the rule it described (2026-09-15, round 2, F7)
 
 S4 retired "only the next free number may be made" -- a property of the old

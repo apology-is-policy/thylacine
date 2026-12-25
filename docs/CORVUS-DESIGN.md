@@ -961,7 +961,7 @@ These are runtime + audit guarantees at v1.0. `specs/corvus.tla` formalizes the 
 | C-23 | The kernel is corvus's sole 9P client; every `/srv/corvus` connection's transport is kernel-created and kernel-owned, never in any handle table | `SYS_POST_SERVICE` (kernel owns all transport); `specs/corvus.tla` (`ConnTransportKernelOwned`), `specs/handles.tla` (`KObj_Srv` / `SrvHandlesAtOrigin`) |
 | C-24 | The identity DB is corvus's authoritative `id <-> name <-> group` map and is **non-secret** — it never contains a key, passphrase, or wrap (secrets live only in the per-user CRVS-v1 `hybrid.corvus`); `RESOLVE_ID`/`RESOLVE_NAME` are therefore ungated | `identity.db` content discipline (§16.1); ungated RESOLVE verbs (§16.7) |
 | C-25 | principal_ids and gids are assigned from ONE monotonic counter (`>= FIRST_AUTO_ID = 1000`); a UPG has `uid == gid`; reserved sentinels (`0` / `PRINCIPAL_SYSTEM` / `PRINCIPAL_NONE` + gid equivalents) are never assigned — an assigned id confers no ambient authority (ARCH I-22) | corvus ID allocator (§16.3) |
-| C-26 | The identity DB is persisted by **atomic rename-swap** (write `identity.db.tmp` -> fsync -> `SYS_RENAME` -> fsync the parent dir); a crash never yields a torn DB — load recovers the last atomically-committed `identity.db` and discards any stale `.tmp` | A-1.6 / FS-gamma `SYS_RENAME`+`SYS_UNLINK`; corvus persist + load (§16.5/§16.6) |
+| C-26 | The identity DB is persisted by **atomic rename-swap** (write `identity.db.tmp` -> fsync -> `SYS_RENAME` -> fsync the parent dir); a crash never yields a torn DB — load recovers the last atomically-committed `identity.db` and discards any stale `.tmp` and `.old` | A-1.6 / FS-gamma `SYS_RENAME`+`SYS_UNLINK`; corvus persist + load (§16.5/§16.6) |
 | C-27 | The per-user recovery keyslot (`users/<name>/recovery.corvus`, A-5c) wraps the SAME hybrid keypair as `hybrid.corvus`, under a recovery-phrase-derived KEK with domain-separated AD (`"thylacine-corvus-recovery-v1"`); it is minted mandatorily at USER_CREATE; `RECOVER(subject=user)` is gated by phrase-knowledge + the rate-limit ONLY (no session, no `CAP_HOSTOWNER`), re-wraps the keypair under a new passphrase, and rolls a fresh phrase; `RECOVER(subject=system)` additionally requires console attachment | A-5c RECOVER verb (section 5.6 / 6.4); the recovery keyslot |
 | C-28 | **No escrow**: corvus stores no copy of any user's keypair or DEK recoverable by any authority other than that user's own passphrase OR own recovery phrase; the hostowner has no verb that recovers or decrypts a user's data — D3's mutually-encrypted-homes survives a malicious hostowner (user-held vote, 2026-06-05) | corvus key-store discipline; the absence of any hostowner-escrow wrap/verb |
 
@@ -1332,14 +1332,28 @@ never a half-written tmp).
    `/var/lib/corvus`, `/var/lib/corvus/users` (idempotent — a `SYS_WALK_CREATE`
    that hits EEXIST falls back to `SYS_WALK_OPEN`). The baked pool ships only
    `/thylacine-version`; corvus builds its own tree on first boot.
-2. **`SYS_UNLINK` any stale `identity.db.tmp`** (rc ignored) — cleans a tmp left
-   by a crash between create-tmp and rename.
+2. Once a file has been read, **`SYS_UNLINK` its `.tmp` and its `.old`**, and
+   `SYS_FSYNC` once if one of them was there (both results ignored): what a crash in
+   the middle of a save left (section 16.6). That goes for every file that is
+   replaced: the two databases, the two system wraps and both files of every user. An
+   old wrap would open with an old passphrase, and it would be back after the next
+   power cut if nobody had saved its removal.
 3. Open `identity.db`. Absent -> empty DB (`next_auto_id = 1000`). Present -> read
-   fully, verify CRVS/v2, parse `next_auto_id` + user + group records.
+   fully, verify CRVS/v2, parse `next_auto_id` + user + group records. **Only
+   `ENOENT` is absence.** Any other failure to open it (a damaged block, a mode, a
+   file server in trouble) refuses the start, as a corrupt file does: an empty table
+   lets the first caller make the first user, and the next save would write over
+   every record that could not be read. `clearance.db` is opened by the same rule.
 4. For each user record, open `users/<name>/hybrid.corvus` and parse the CRVS v1
    wrap into the user record (so AUTH works this boot). A user record whose wrap
-   file is missing/corrupt is logged + dropped **fail-closed** — that identity has
-   no usable secret, so it is not authoritative for login.
+   file is missing/corrupt is logged + dropped from the live table **fail-closed** —
+   its passphrase opens nothing, so it is not authoritative for login, and no verb
+   but RECOVER finds it. It is still a user: every save writes its record with the
+   others, its name stays taken, it counts towards the bound on users, and nobody is
+   the first user beside it. Two ways lead back, both to the home that the old key
+   opens: the wrap can be read again, and the next start has the user; or the user
+   gives the recovery phrase, which opens the second wrap of the same keypair (section
+   5.6), and RECOVER writes the lost one anew and has the user back at once.
 
 ### 16.6 Persist — atomic rename-swap (the A-1.6 substrate)
 
@@ -1363,10 +1377,35 @@ GROUP_CREATE:
    read-offset alignment -- see `docs/reference/97-corvus-identity-db.md`.) **If any of
    these fails, abort the create before touching identity.db** — no orphan
    identity record.
-2. **Identity DB rewrite-swap:** serialize the full in-memory DB ->
-   `SYS_WALK_CREATE` `identity.db.tmp` -> write -> `SYS_FSYNC(tmp)` ->
-   `SYS_RENAME(identity.db.tmp -> identity.db)` (atomic replace) -> `SYS_FSYNC`
-   the `/var/lib/corvus` **directory** fd (the dirent-durability barrier, §9.3).
+2. **Identity DB rewrite-swap:** serialize the full in-memory DB -> write it to
+   `identity.db.tmp`, `SYS_FSYNC` -> write what the file holds now to
+   `identity.db.old`, `SYS_FSYNC` -> `SYS_RENAME(identity.db.tmp -> identity.db)`
+   (atomic replace) -> `SYS_FSYNC` the `/var/lib/corvus` **directory** fd (the
+   dirent-durability barrier, §9.3) -> unlink `identity.db.old`, and `SYS_FSYNC`
+   again, so that an old wrap does not stay until somebody commits.
+   **The verb answers OK only when the `SYS_FSYNC` behind the rename did.** When it
+   fails the new table has the name but may not be on the disk, and the file server
+   keeps what it could not save: a commit that found no room for somebody's data
+   fails without ending the pool, and the next commit that passes saves the new table
+   with it. Anybody makes one with an fsync, and Stratum makes one by itself when an
+   operation finds no room. So corvus renames `identity.db.old` back at once. That
+   needs no commit, and less room than to write the old content again; a server
+   without even that much refuses the rename and has changed nothing. From the rename
+   on every commit saves the old content. corvus takes its change back in memory and
+   answers an error.
+   **`identity.db.old` is only ever renamed, and never written a second time:** until
+   the name is back it is the one whole copy. When its rename is refused, corvus
+   writes the old content from memory to `identity.db.tmp` and renames that.
+   One `SYS_FSYNC` is then still owed: until it has gone well the disk may hold the one
+   content or the other. corvus tries again after a second, and then after ten times as
+   long as the last try took, up to a minute, because each try is a commit of the whole
+   pool in the loop that serves everybody. The change that failed counts as a try. No
+   verb asks for one out of turn: anybody can send RECOVER. corvus takes no further
+   change of the file until the old content is on the disk. A machine that loses its
+   power before that may start with the change.
+   `clearance.db` and the four files of RECOVER are replaced by the same routine
+   (`corvus::store`), and RECOVER refuses while a recovery wrap is owed. The files of
+   step 1 need none of this: a debt is a user's, and no verb takes a user away.
 
 Ordering rationale: the keypair wrap is fsync'd BEFORE the identity record is
 committed, so a crash between them leaves an orphan wrap file (harmless — no
@@ -1378,7 +1417,8 @@ swap is the **atomic commit point**: a new user either is fully in identity.db
 Crash-safety (C-26): a crash during the tmp write leaves a partial
 `identity.db.tmp` + the intact old `identity.db` (rename never happened) — load
 reads the old DB + unlinks the stale tmp. A crash during/after the rename: rename
-is atomic, so load reads either the old or the new **complete** DB. There is never
+is atomic, so load reads either the old or the new **complete** DB, and removes the
+other names. There is never
 a torn `identity.db` — which is the entire reason the substrate is rename-swap, not
 a whole-file in-place rewrite (which has no atomic point without `SYS_RENAME`).
 
