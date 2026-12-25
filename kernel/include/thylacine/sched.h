@@ -226,6 +226,12 @@ void sched(void);
 // (ARCH 8.12). The caller holds no lock.
 void sched_yield_if_asked(void);
 
+// The same for a loop whose length the caller's program chose. Ask after step
+// `i` (from 0), holding no spin lock: every SCHED_LOOP_STRIDE steps it takes the
+// switch, then looks for a death. True: the thread is to die, so stop and undo.
+#define SCHED_LOOP_STRIDE 256u
+bool sched_loop_pause(size_t i);
+
 // Mark `t` runnable and insert into its band's run tree.
 //
 // Preconditions:
@@ -433,13 +439,6 @@ u64 sched_cpu_ctxt(unsigned cpu);
 // cpu_has_queued_work head predicate); a hint, never a fairness guarantee.
 // Returns whether it dispatched.
 bool sched_yield_hint(void);
-
-// A syscall body is not preempted (ARCH 8.12), so a loop whose length the
-// caller's program chose gives its CPU up by itself. Ask this after step `i`
-// (from 0), holding no lock: every SCHED_LOOP_STRIDE steps it yields as above,
-// then looks for a death. True: the thread is to die, so stop and undo.
-#define SCHED_LOOP_STRIDE 256u
-bool sched_loop_pause(size_t i);
 
 
 // A thread switching in on `cpu`: its dispatch count, migrations and last

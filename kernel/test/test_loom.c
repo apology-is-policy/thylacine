@@ -3058,14 +3058,15 @@ static const char *look_case(u32 kind) {
     struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
     const struct loom_cqe *cqes = (const struct loom_cqe *)(l->ring_kva + l->cqe_off);
     const char *err = NULL;
-    // 0: a barrier that is done; an entry in flight; the one linked to it; one more.
+    // 0: a barrier that is done; an entry in flight; the one linked to it; one more, which
+    //    is sent first; a barrier, which is to wait for all of them.
     // 1: a barrier alone.
-    const u32 n = kind == 0 ? 4 : 1;
+    const u32 n = kind == 0 ? 5 : 1;
     spin_lock(&l->lock);
     l->admitting = 1;
     spin_unlock(&l->lock);
     for (u32 i = 0; i < n; i++)
-        loom_stage_sqe(l, i, LOOM_OP_NOP, i == 0 ? LOOM_SQE_DRAIN : i == 1 ? LOOM_SQE_LINK : 0,
+        loom_stage_sqe(l, i, LOOM_OP_NOP, i % 4u == 0 ? LOOM_SQE_DRAIN : i == 1 ? LOOM_SQE_LINK : 0,
                        0, 0, 0xB0u + i);
     __atomic_store_n(&h->sq_tail, n, __ATOMIC_RELEASE);
     if (loom_enter(l, n, 0, LOOM_ENTER_NONBLOCK) != (int)n || l->chain_len != n || l->cq_tail != 0)
@@ -3084,8 +3085,9 @@ static const char *look_case(u32 kind) {
     loom_look_hook_for_test(NULL);
     u32 sent = l->cq_tail;
     if (!err && g_look_n < 2) err = "fixture: a second look was due";
-    if (!err && kind == 0 && !(sent == 2 && cqes[0].user_data == 0xB3u && cqes[1].user_data == 0xB2u))
-        err = "an entry that opened behind the look is sent by the same call";
+    if (!err && kind == 0 && !(sent == 3 && cqes[0].user_data == 0xB3u && cqes[1].user_data == 0xB2u &&
+                               cqes[2].user_data == 0xB4u))
+        err = "an entry that opened behind the look is sent by the same call, before the barrier";
     if (!err && kind == 1 && !(sent == 1 && cqes[0].user_data == 0xB0u))
         err = "entries that went back to the ring are not sent again";
     if (!err && !loom_idle_for_test(l)) err = "the entries are back";

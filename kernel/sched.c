@@ -3052,12 +3052,6 @@ bool sched_yield_hint(void) {
     return true;
 }
 
-bool sched_loop_pause(size_t i) {
-    if (i % SCHED_LOOP_STRIDE != SCHED_LOOP_STRIDE - 1u) return false;
-    (void)sched_yield_hint();
-    return thread_die_pending(current_thread());
-}
-
 // sched_preempt_point is GONE (ARCH 8.12). It unmasked a window inside an
 // IRQ-masked syscall so a looping poll could not hold its CPU's interrupts --
 // the SAK included -- for as long as an unprivileged producer kept it awake.
@@ -3206,6 +3200,14 @@ void preempt_check_irq(void) {
 // the EL0 return.
 void sched_yield_if_asked(void) {
     if (need_resched_pending(smp_cpu_idx_self())) sched();
+}
+
+bool sched_loop_pause(size_t i) {
+    if (i % SCHED_LOOP_STRIDE != SCHED_LOOP_STRIDE - 1u) return false;
+    struct Thread *t = current_thread();
+    ASSERT_OR_DIE(!t || t->preempt_count == 0u, "sched_loop_pause under a spin lock");
+    sched_yield_if_asked();
+    return thread_die_pending(t);
 }
 
 // The thread-context twin, for a preempt hold that drops with IRQs on (the

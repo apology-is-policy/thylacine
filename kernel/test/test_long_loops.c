@@ -52,7 +52,6 @@ static bool ll_run(const struct ll_case *c, size_t pages, int what) {
 static void ll_child(void *arg) {
     const struct ll_case *c = (const struct ll_case *)arg;
     struct Proc *self = current_thread()->proc;
-    current_thread()->in_syscall = 1u;               // no tick takes the CPU
     const u32 paid = self->as->page_count;
     g_ll[0] = ll_run(c, 64, LL_BESIDE) && g_ll_started && !test_beside_ran();
     g_ll[1] = ll_run(c, 600, LL_NOTHING) && test_beside_ran();

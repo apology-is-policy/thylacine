@@ -381,7 +381,9 @@ bool test_beside_start(void) {
     g_beside = test_kthread_create(test_beside_entry);
     if (!g_beside) return false;
     g_beside->cpu_pinned = true;
+    current_thread()->in_syscall = 1u;
     ready_on(smp_cpu_idx_self(), g_beside);
+    sched_set_need_resched_for_test(smp_cpu_idx_self());
     return true;
 }
 
