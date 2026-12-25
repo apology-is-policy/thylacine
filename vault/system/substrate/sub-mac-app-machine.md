@@ -182,9 +182,19 @@ command line, where the person's own system comes from, and what is done when ei
   One that is paused again within 10 s of Continue is said to be paused still, and the sheet says to
   quit and open the app again if there is room by now.
   There is one sheet at a time; a new one takes the last one's place, which is not an answer to it.
-  Quit works under each, and under the alert of a start that failed. Quit is the monitor's
-  `quit`, waited for: a power cut to the guest, after which QEMU has closed its disks. SIGTERM, SIGINT
-  and SIGHUP are a Quit: a thread waits for them, and every other one has them blocked. An app with no
+  Quit works under each, and under the alert of a start that failed. **Quit asks the guest**
+  (`ask_guest`, MAC-RUNNER 4.4): the keys that are held come up, the machine's power button is
+  pressed (`system_powerdown`), and `applicationShouldTerminate:` answers later. `Leaving` keeps how
+  far it is; `leave` gives AppKit its answer, once, at the machine's end or when nobody wants to wait.
+  The person is asked after `GUEST_LEAVES` (20 s), or at a second Quit, and Keep Waiting presses the
+  button anew. The power is cut by the monitor's `quit`, waited for, in
+  `applicationWillTerminate:`, whenever a machine is still there: one that is paused, one that a
+  person or a second signal gives up, a timed run at its deadline, one that has nobody to ask and is
+  late. `Application` holds a second `terminate:` back while the first one waits, because AppKit
+  would take it for a yes. SIGTERM, SIGINT
+  and SIGHUP are a Quit: a thread waits for them, and every other one has them blocked. They reach
+  `terminate:` through the run loop, in its common modes: from the main queue's own work the wait would
+  keep the queue from bringing the machine's end. An app with no
   window, which serves the line alone, has them unblocked and is ended by them as any program is. While a machine runs the app holds
   an `NSProcessInfo` activity, so that macOS does not put it to rest when its window is out of sight
   (Performance has what that costs a guest); the activity does not keep the Mac awake.
@@ -444,8 +454,9 @@ at any point and leaves a `system` that is not whole, or two apps on one.
 
 - **Any program of the same user can take the line to the Mac** (MAC-RUNNER 4.1): QEMU serves whoever
   connects first, and nothing checks who that is.
-- **Quit is a power cut** until the guest can be asked to shut down (votes M12, M16). Stratum's commits
-  survive it; what a program had not written yet is lost.
+- **A Quit during the guest's start** waits until the start is over, which can take longer than the 20 s:
+  the question comes then, and Power Off is a power cut. Stratum's commits survive it.
+- **A guest from before the power button had a driver** does not hear the press, with the same result.
 - **Images on a file system that reports a full disk at the flush** (a network share may; the Mac's own
   disk refuses the write): QEMU remembers a failed `fsync` for as long as it has the file open, so
   Continue pauses again at once, with room or without, and only a new start helps. No such file system

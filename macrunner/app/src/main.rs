@@ -12,6 +12,7 @@ mod interop;
 mod keymap;
 mod private;
 mod record;
+mod stuck;
 mod surfaces;
 mod view;
 mod vm;
@@ -27,6 +28,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -45,8 +47,9 @@ use objc2_app_kit::{
     NSWindowStyleMask,
 };
 use objc2_foundation::{
-    ns_string, MainThreadMarker, NSActivityOptions, NSNotification, NSNotificationCenter, NSObject,
-    NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSSize, NSString,
+    ns_string, MainThreadMarker, NSActivityOptions, NSArray, NSNotification, NSNotificationCenter,
+    NSObject, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSRunLoopCommonModes,
+    NSSize, NSString, NSTimer,
 };
 
 use display::{Display, Qemu};
@@ -56,6 +59,7 @@ use install::{Home, Template};
 use interop::Share;
 use private::{Private, LINE};
 use record::{Logs, Record};
+use stuck::Stuck;
 use surfaces::Surfaces;
 use view::{GuestView, Options};
 use vm::{Guest, Machine};
@@ -79,6 +83,17 @@ define_class!(
                 }
             }
             let _: () = unsafe { msg_send![super(self), sendEvent: ev] };
+        }
+
+        // While a Quit waits for its answer, AppKit takes another one from the menu for a yes and
+        // asks nobody. The guest may be saving then.
+        #[unsafe(method(terminate:))]
+        fn terminate(&self, sender: Option<&AnyObject>) {
+            // SAFETY: the delegate is this app's own, and has the method.
+            let waits = self.delegate().is_some_and(|d| unsafe { msg_send![&*d, quitAgain] });
+            if !waits {
+                let _: () = unsafe { msg_send![super(self), terminate: sender] };
+            }
         }
     }
 );
@@ -109,6 +124,7 @@ struct Running {
     number: u64,
     _helper: Helper,
     said: Record,
+    console: Record,
     _awake: Awake,
 }
 
@@ -132,6 +148,15 @@ impl Drop for Awake {
     }
 }
 
+// How far a Quit has come.
+#[derive(Clone, Copy, PartialEq)]
+enum Leaving {
+    No,
+    // The guest has been asked to shut down, and AppKit is told once it has.
+    Asked,
+    Over,
+}
+
 struct Ivars {
     window: OnceCell<Retained<NSWindow>>,
     view: OnceCell<Retained<GuestView>>,
@@ -143,7 +168,11 @@ struct Ivars {
     bar: OnceCell<Retained<NSMenu>>,
     starts: Cell<u64>, // how many machines have been started; a machine's number
     sheet: RefCell<Option<Retained<NSAlert>>>, // the question that is asked now
+    paused: Cell<bool>, // the machine is there and does not run: the Mac's disk is full
     went_on: Cell<Option<(u64, Instant)>>, // the machine that was last told to go on, and when
+    leaving: Cell<Leaving>,
+    pressed: Cell<u64>, // where the guest's console was when its power button was pressed last
+    looks: RefCell<Option<Retained<NSTimer>>>, // looks after a guest that was asked to shut down
     answers: RefCell<VecDeque<String>>, // a test's: the buttons it presses, in order
     opts: Options,
     activate: bool,
@@ -153,6 +182,9 @@ struct Ivars {
 const LAST_LINE: Duration = Duration::from_secs(1);
 // A machine that is paused again this soon after it was told to go on had no room, or cannot.
 const AT_ONCE: Duration = Duration::from_secs(10);
+// How long a guest that was asked to shut down is waited for before the person is asked. It takes a second
+// or two; what it gives a program and its file server to end is longer than this, and seldom needed.
+const GUEST_LEAVES: Duration = Duration::from_secs(20);
 // A test's run ends with this when its machine ended first.
 const MACHINE_STOPPED: i32 = 3;
 // A test presses its button this many seconds after the question came up.
@@ -182,9 +214,18 @@ define_class!(
             self.let_go();
         }
 
-        // Quit and a closed window both end here.
+        // Quit, a closed window, a signal and the end of the Mac's session come here. A guest that
+        // runs shuts down first.
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
+            match self.ask_guest() {
+                true => NSApplicationTerminateReply::TerminateLater,
+                false => NSApplicationTerminateReply::TerminateNow,
+            }
+        }
+
+        #[unsafe(method(applicationWillTerminate:))]
+        fn will_terminate(&self, _n: &NSNotification) {
             if let Some(v) = self.ivars().view.get() {
                 v.part();
                 // No machine of this app's outlives it, and QEMU is waited for so that what it
@@ -198,7 +239,19 @@ define_class!(
                 all.end();
             }
             self.tidy();
-            NSApplicationTerminateReply::TerminateNow
+        }
+    }
+
+    impl Delegate {
+        // Another Quit. Whether one is waiting for the guest already: the person is asked now what is
+        // to become of it, and need not wait until it is late.
+        #[unsafe(method(quitAgain))]
+        fn quit_again(&self) -> bool {
+            let waits = self.ivars().leaving.get() == Leaving::Asked;
+            if waits && self.has_a_person() {
+                self.guest_stays();
+            }
+            waits
         }
     }
 
@@ -269,9 +322,12 @@ define_class!(
             self.give_pointer_back();
         }
 
-        #[unsafe(method(windowWillClose:))]
-        fn will_close(&self, _n: &NSNotification) {
+        // The window stays until the machine has ended: the guest's last words are in it, and a
+        // question needs it.
+        #[unsafe(method(windowShouldClose:))]
+        fn should_close(&self, _window: &NSWindow) -> bool {
             NSApplication::sharedApplication(self.mtm()).terminate(None);
+            false
         }
     }
 );
@@ -589,19 +645,155 @@ impl Delegate {
             .map_err(|e| and_last(&format!("{e}."), said.last_words(LAST_LINE)))?;
         guests.came_up();
         said.came_up();
+        iv.paused.set(false);
         iv.running.replace(Some(Running {
             number,
             _helper: helper,
             said,
+            console: guests,
             _awake: Awake::new(),
         }));
         Ok(shown)
     }
 
-    // A signal that ends a program. A timed run leaves its picture and its figures, as at its deadline.
+    // A signal that ends a program: a Quit, and the second one does not wait for the guest any more. A
+    // timed run leaves its picture and its figures, as at its deadline.
     fn asked_to_quit(&self) {
-        match self.ivars().view.get() {
-            Some(view) if self.ivars().opts.exit_after.is_some() => view.finish(),
+        if self.ivars().leaving.get() == Leaving::Asked {
+            eprintln!("thylacine-mac: told to end again: the machine's power is cut");
+            return self.leave();
+        }
+        if let (Some(view), true) = (
+            self.ivars().view.get(),
+            self.ivars().opts.exit_after.is_some(),
+        ) {
+            view.finish();
+        }
+        NSApplication::sharedApplication(self.mtm()).terminate(None);
+    }
+
+    // Press the machine's power button, if it is this app's and its guest runs. The app then stays until
+    // the machine has ended or nobody wants to wait for it any more. A timed run at its end does not wait.
+    fn ask_guest(&self) -> bool {
+        let iv = self.ivars();
+        let Some(view) = iv.view.get() else {
+            return false;
+        };
+        let runs = iv.running.borrow().is_some() && !iv.paused.get();
+        if iv.leaving.get() == Leaving::Over || !runs || view.overdue() {
+            return false;
+        }
+        // The keys of the Quit itself, which the guest saw go down, and a captured pointer.
+        view.part();
+        eprintln!("thylacine-mac: the guest is asked to shut down");
+        if let Some(window) = iv.window.get() {
+            window.setTitle(&NSString::from_str(view::LEAVING_TITLE));
+        }
+        iv.leaving.set(Leaving::Asked);
+        self.press_power();
+        true
+    }
+
+    // A guest that is shutting down takes no notice of another press. One that has said what the next press
+    // does is not pressed before the person has read that.
+    fn press_power(&self) {
+        let iv = self.ivars();
+        if let Some(run) = iv.running.borrow().as_ref() {
+            iv.pressed.set(run.console.now());
+        }
+        if let Some(view) = iv.view.get() {
+            view.press_power();
+        }
+        self.wait_for_guest();
+    }
+
+    fn wait_for_guest(&self) {
+        let (this, since) = (self.retain(), Instant::now());
+        let look = RcBlock::new(move |timer: NonNull<NSTimer>| {
+            let late = since.elapsed() >= GUEST_LEAVES;
+            if this.ivars().leaving.get() != Leaving::Asked
+                || ((late || this.stuck().is_some()) && this.guest_stays())
+            {
+                // SAFETY: the timer that fires, on the thread of its run loop.
+                unsafe { timer.as_ref() }.invalidate();
+            }
+        });
+        // SAFETY: the block runs on this thread, whose run loop the timer is added to. All its common modes:
+        // a run loop that waits for the answer to a Quit is in one of its own.
+        let timer = unsafe {
+            let timer = NSTimer::timerWithTimeInterval_repeats_block(1.0, true, &look);
+            NSRunLoop::currentRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+            timer
+        };
+        if let Some(before) = self.ivars().looks.replace(Some(timer)) {
+            before.invalidate();
+        }
+    }
+
+    // What the guest says of a shutdown that did not come to its end since the last press.
+    fn stuck(&self) -> Option<Stuck> {
+        let iv = self.ivars();
+        let said = iv
+            .running
+            .borrow()
+            .as_ref()?
+            .console
+            .since(iv.pressed.get());
+        Stuck::of(&said)
+    }
+
+    // The guest has been asked to shut down and is there still. False: the person cannot be asked yet.
+    fn guest_stays(&self) -> bool {
+        let (stuck, person) = (self.stuck(), self.has_a_person());
+        // The question that is up may be why the guest is late.
+        if person && self.ivars().sheet.borrow().is_some() {
+            return false;
+        }
+        match &stuck {
+            Some(s) => eprintln!("thylacine-mac: the guest could not shut down: {}", s.why),
+            None if person => eprintln!("thylacine-mac: the guest has not shut down yet"),
+            None => eprintln!(
+                "thylacine-mac: the guest has not shut down in {} s",
+                GUEST_LEAVES.as_secs()
+            ),
+        }
+        if !person {
+            eprintln!("thylacine-mac: the machine's power is cut");
+            self.leave();
+            return true;
+        }
+        let cut = |this: &Delegate| {
+            eprintln!("thylacine-mac: the machine's power is cut");
+            this.leave()
+        };
+        match stuck {
+            Some(s) => self.ask(
+                "Thylacine could not shut down",
+                &s.told(),
+                ("Press Power Button", Delegate::press_power),
+                ("Power Off", cut),
+            ),
+            None => self.ask(
+                "Thylacine has not shut down yet",
+                "It may still be saving. If its power is cut now, what it has not saved is lost.",
+                ("Keep Waiting", Delegate::wait_for_guest),
+                ("Power Off", cut),
+            ),
+        }
+        true
+    }
+
+    // The Quit that waits has its answer: the app ends, and with it a machine that is there still.
+    fn leave(&self) {
+        if self.ivars().leaving.replace(Leaving::Over) == Leaving::Asked {
+            NSApplication::sharedApplication(self.mtm()).replyToApplicationShouldTerminate(true);
+        }
+    }
+
+    // A question's Quit: about a machine that does not run, so there is no guest to wait for.
+    fn quit(&self) {
+        match self.ivars().leaving.get() {
+            Leaving::Asked => self.leave(),
             _ => NSApplication::sharedApplication(self.mtm()).terminate(None),
         }
     }
@@ -617,10 +809,14 @@ impl Delegate {
         let why = iv.view.get().and_then(|v| v.why_ended());
         if why.as_deref() == Some("guest-shutdown") {
             eprintln!("thylacine-mac: the guest powered off");
-            NSApplication::sharedApplication(self.mtm()).terminate(None);
-            return;
+            return self.quit();
         }
-        self.stopped(&stop_reason(why.as_deref(), run.said.last_words(LAST_LINE)));
+        let why = stop_reason(why.as_deref(), run.said.last_words(LAST_LINE));
+        if iv.leaving.get() == Leaving::Asked {
+            eprintln!("thylacine-mac: the machine stopped before its guest had shut down: {why}");
+            return self.leave();
+        }
+        self.stopped(&why);
     }
 
     // The machine is not there any more and nobody asked for that. The window keeps the last picture.
@@ -630,7 +826,12 @@ impl Delegate {
             self.tidy();
             std::process::exit(MACHINE_STOPPED);
         }
-        self.ask("Thylacine stopped", why, "Restart", Delegate::restart);
+        self.ask(
+            "Thylacine stopped",
+            why,
+            ("Restart", Delegate::restart),
+            ("Quit", Delegate::quit),
+        );
     }
 
     // QEMU could not write to an image: the Mac's disk is full. The machine is there and does not run,
@@ -639,6 +840,7 @@ impl Delegate {
         if self.ivars().running.borrow().as_ref().map(|r| r.number) != Some(number) {
             return;
         }
+        self.ivars().paused.set(true);
         let went_on = self.ivars().went_on.get();
         let again = went_on.is_some_and(|(n, at)| n == number && at.elapsed() < AT_ONCE);
         let still = if again { "still " } else { "" };
@@ -654,17 +856,34 @@ impl Delegate {
             "Make room on the Mac's disk, and Thylacine goes on from where it was."
         };
         let why = format!("The Mac could not write to Thylacine's disk ({why}). {what}");
-        self.ask("Thylacine is paused", &why, "Continue", move |this| {
-            this.ivars().went_on.set(Some((number, Instant::now())));
-            if let Some(view) = this.ivars().view.get() {
+        let go_on = move |this: &Delegate| {
+            let iv = this.ivars();
+            iv.went_on.set(Some((number, Instant::now())));
+            iv.paused.set(false);
+            if let Some(view) = iv.view.get() {
                 view.run_machine();
             }
-        });
+            if iv.leaving.get() == Leaving::Asked {
+                this.wait_for_guest();
+            }
+        };
+        self.ask(
+            "Thylacine is paused",
+            &why,
+            ("Continue", go_on),
+            ("Quit", Delegate::quit),
+        );
     }
 
-    // Ask something in a sheet on the window. It has two answers, `go_on` and Quit. A question that is
-    // up already is taken back.
-    fn ask(&self, what: &str, why: &str, go_on: &str, then: impl Fn(&Delegate) + 'static) {
+    // Ask something in a sheet on the window. It has two answers, and what follows each. A question that
+    // is up already is taken back.
+    fn ask(
+        &self,
+        what: &str,
+        why: &str,
+        first: (&str, impl Fn(&Delegate) + 'static),
+        second: (&str, impl Fn(&Delegate) + 'static),
+    ) {
         let iv = self.ivars();
         let Some(window) = iv.window.get() else {
             return;
@@ -675,17 +894,17 @@ impl Delegate {
             window.endSheet_returnCode(&asked.window(), NSModalResponseAbort);
         }
         let alert = alert(self.mtm(), what, why);
-        alert.addButtonWithTitle(&NSString::from_str(go_on));
-        alert.addButtonWithTitle(&NSString::from_str("Quit"));
-        let this = self.retain();
+        alert.addButtonWithTitle(&NSString::from_str(first.0));
+        alert.addButtonWithTitle(&NSString::from_str(second.0));
+        let (this, first, second) = (self.retain(), first.1, second.1);
         let answer = RcBlock::new(move |button: NSModalResponse| {
             // Any other is no person's answer: this one was taken back.
             if button == NSAlertFirstButtonReturn {
                 this.ivars().sheet.take();
-                then(&this);
+                first(&this);
             } else if button == NSAlertSecondButtonReturn {
                 this.ivars().sheet.take();
-                NSApplication::sharedApplication(this.mtm()).terminate(None);
+                second(&this);
             }
         });
         alert.beginSheetModalForWindow_completionHandler(window, Some(&answer));
@@ -773,6 +992,12 @@ fn first_run_window(mtm: MainThreadMarker) -> (Retained<NSWindow>, Retained<NSPr
     (window, bar)
 }
 
+// Every mode the main run loop waits in, one that waits for the answer to a Quit included.
+fn common_modes() -> Retained<NSArray<NSString>> {
+    // SAFETY: a constant of the system's.
+    NSArray::from_slice(&[unsafe { NSRunLoopCommonModes }])
+}
+
 // A test's press of a button, as a person's reaches it, in a while.
 fn press(alert: &NSAlert, title: &str) {
     match alert
@@ -782,7 +1007,7 @@ fn press(alert: &NSAlert, title: &str) {
     {
         // SAFETY: the selector is NSButton's own and takes any sender. The run loop keeps the button.
         Some(button) => unsafe {
-            msg_send![&*button, performSelector: sel!(performClick:), withObject: std::ptr::null::<NSObject>(), afterDelay: THINKING]
+            msg_send![&*button, performSelector: sel!(performClick:), withObject: std::ptr::null::<NSObject>(), afterDelay: THINKING, inModes: &*common_modes()]
         },
         None => eprintln!("thylacine-mac: --answer: there is no button {title}"),
     }
@@ -914,9 +1139,9 @@ const USAGE: &str = "usage: thylacine-mac [--home <directory> | --boot <build di
     [--snarf-memory <text>] [--line-once]";
 
 // The signals that ask a program to end: kill's, a terminal's Control-C, and a terminal that closes.
-// Each ends the app as Quit does: the machine is halted in order and nothing of the app's is left
-// behind. They are blocked before there is a second thread, so that each one is born with them blocked
-// and the one thread that waits for them gets them.
+// Each ends the app as Quit does: the guest shuts down and nothing of the app's is left behind. The
+// second one cuts the machine's power. They are blocked before there is a second thread, so that each
+// one is born with them blocked and the one thread that waits for them gets them.
 fn block_ends() -> libc::sigset_t {
     // SAFETY: a set of this function's own, made empty before anything is added.
     unsafe {
@@ -941,8 +1166,16 @@ fn quit_on(ends: libc::sigset_t, delegate: Retained<Delegate>) {
             while unsafe { libc::sigwait(&ends, &mut which) } == 0 {
                 let this = this.clone();
                 DispatchQueue::main().exec_async(move || {
-                    let mtm = MainThreadMarker::new().expect("the main queue's thread");
-                    this.get(mtm).asked_to_quit();
+                    let quit = RcBlock::new(move || {
+                        let mtm = MainThreadMarker::new().expect("the main queue's thread");
+                        this.get(mtm).asked_to_quit();
+                    });
+                    // By the run loop and not in the queue: a Quit waits for the guest in here, and the
+                    // queue, which tells of the machine's end, brings nothing while a block of its own runs.
+                    // SAFETY: this is the main thread already.
+                    unsafe {
+                        NSRunLoop::currentRunLoop().performInModes_block(&common_modes(), &quit)
+                    };
                 });
             }
         })
@@ -1287,7 +1520,11 @@ fn main() {
             running: RefCell::new(None),
             starts: Cell::new(0),
             sheet: RefCell::new(None),
+            paused: Cell::new(false),
             went_on: Cell::new(None),
+            leaving: Cell::new(Leaving::No),
+            pressed: Cell::new(0),
+            looks: RefCell::new(None),
             answers: RefCell::new(answers),
             opts,
             activate,

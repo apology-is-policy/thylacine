@@ -395,6 +395,7 @@ pub enum Input {
     Capture(bool),
     Size(UiInfo),
     Run,  // a machine that was started stopped runs from here
+    PowerButton, // of the machine: the guest hears it and shuts down, if it can
     Halt, // the machine ends here, as if its power were cut
     Runs, // not sent: the machine runs again, whoever told it to
     Sync, // not sent: answered once everything before it has been
@@ -1203,6 +1204,10 @@ impl Hands {
             Input::Run => {
                 self.monitor.cmd(r#"{"execute":"cont"}"#, None, None)?;
                 self.settle()?
+            }
+            Input::PowerButton => {
+                self.monitor
+                    .cmd(r#"{"execute":"system_powerdown"}"#, None, None)?
             }
             Input::Halt => self.monitor.cmd(r#"{"execute":"quit"}"#, None, None)?,
             other => {
@@ -3148,6 +3153,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         let (_, mut hands) = attach_qmp(qemu, deadline, mpsc::channel().0).unwrap();
         assert_eq!(hands.take(Input::Run).unwrap(), None);
+        assert_eq!(hands.take(Input::PowerButton).unwrap(), None);
         assert_eq!(hands.take(Input::Halt).unwrap(), None);
         drop(hands);
         assert_eq!(
@@ -3158,6 +3164,7 @@ mod tests {
                 "qom-get",
                 "qom-get",
                 "cont",
+                "system_powerdown",
                 "quit"
             ]
         );

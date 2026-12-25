@@ -78,6 +78,7 @@ fn locked(path: &Path) -> Result<File, TryLockError> {
 #[derive(Default)]
 struct Last {
     bytes: Vec<u8>,
+    all: u64,            // how many came, with those that are not held any more
     at: Option<Instant>, // when the last of them came
     ended: bool,         // nothing more comes
 }
@@ -232,6 +233,7 @@ impl Record {
                     {
                         let mut last = heard.0.lock().unwrap();
                         last.at = Some(Instant::now());
+                        last.all += n as u64;
                         let tail = &mut last.bytes;
                         tail.extend_from_slice(&buf[..n]);
                         let over = tail.len().saturating_sub(TAIL_MAX);
@@ -255,6 +257,18 @@ impl Record {
     /// waited for, for at most `limit`. None if it was said long before.
     pub fn last_words(&self, limit: Duration) -> Option<String> {
         self.last_line(limit, RECENT)
+    }
+
+    /// How far it has come, for `since`.
+    pub fn now(&self) -> u64 {
+        self.last.0.lock().unwrap().all
+    }
+
+    /// What was said after that, as far as it is held.
+    pub fn since(&self, mark: u64) -> String {
+        let last = self.last.0.lock().unwrap();
+        let new = last.all.saturating_sub(mark).min(last.bytes.len() as u64) as usize;
+        String::from_utf8_lossy(&last.bytes[last.bytes.len() - new..]).into_owned()
     }
 
     fn last_line(&self, limit: Duration, recent: Duration) -> Option<String> {
@@ -453,6 +467,35 @@ mod tests {
         assert_eq!(r.last_line(LONG, LONG).as_deref(), Some("a warning"));
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(r.last_line(LONG, Duration::from_millis(10)), None);
+    }
+
+    #[test]
+    fn what_came_after_a_mark() {
+        let d = Dir::new("mark");
+        let (mut said, heard) = UnixStream::pair().unwrap();
+        let r = Record::keep_under("test", heard, &d.0.join("a.log"), 1 << 20).unwrap();
+        assert_eq!((r.now(), r.since(0).as_str()), (0, ""));
+        said.write_all(b"before\n").unwrap();
+        until("it is heard", || r.now() == 7);
+        let mark = r.now();
+        assert_eq!(r.since(mark), "");
+        said.write_all(b"after\n").unwrap();
+        until("it is heard", || r.now() == 13);
+        assert_eq!(
+            (r.since(mark).as_str(), r.since(0).as_str()),
+            ("after\n", "before\nafter\n")
+        );
+        // More than is held.
+        said.write_all(&[b'x'; 2 * TAIL_MAX]).unwrap();
+        said.write_all(b"end").unwrap();
+        until("it is heard", || r.now() == 16 + 2 * TAIL_MAX as u64);
+        let held = r.since(mark);
+        assert!(
+            held.len() == TAIL_MAX && held.ends_with("xend"),
+            "{}",
+            held.len()
+        );
+        assert_eq!(r.since(r.now() + 5), "");
     }
 
     #[test]
