@@ -375,9 +375,9 @@ way, uncounted. `pays` is set in two places, and never taken back while the spac
 A fault makes that hand-over with interrupts masked, so it must not depend on what the
 program has built, and it does not: it reads one number (`shared_anon.hand_over_in_one_step`).
 It took two rounds of audit to get there. Until 2026-12-25 each mapping carried the fact as a
-flag. The hand-over took the leaves out and looked for each mapping from the list's head: a
-sharer that had cut its view into 65,533 pieces kept its CPU for 5.3 s on a fast host (round
-29, F1). Then it counted the leaves where they were, in one walk of the list; but a view with
+flag. The hand-over took the leaves out and looked for each mapping from the list's head: for a
+sharer that has cut its view into 65,533 pieces the walks alone take 5.3 s in a host program
+(round 29, F1). Then it counted the leaves where they were, in one walk of the list; but a view with
 one page in each GiB still cost 512 steps for each, 100 ms for 64 TiB (round 30, F1).
 
 The pieces of a cut mapping have one stake, so a cut and a merge change nothing in it.
