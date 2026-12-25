@@ -67,7 +67,8 @@ int p9_client_reader_pump_ready(struct p9_client *c) {
 /* ACTUAL_CLIENT */
 #include "private_client_fixture.h"
 int main(void) {
-    const char *err=private_client_fixture_run();
+    static struct pc_fixture storage;
+    const char *err=private_client_fixture_run(&storage);
     if(err){fprintf(stderr,"FAIL: %s\n",err);return 1;}
     for(unsigned i=0;i<128;i++) if(allocations[i]) { fputs("leaked client storage\n",stderr);return 1; }
     puts("PASS actual private client partial TX/RX, duplex, cancellation and malformed peer");return 0;

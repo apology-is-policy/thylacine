@@ -201,7 +201,12 @@ void test_pipe_write_short_when_partially_full(void) {
 // `pipe` note comes with the refusal of the rest, which write(2) asks for (`g_wl_fd`):
 // one, though the Dev was asked twice.
 #define WL_LEN (3u * PIPE_BUF_SIZE + 100u)
-static u8            g_wl_out[WL_LEN], g_wl_in[WL_LEN];
+// Kept for the life of the kernel, off its image: a writer that is stranded still reads it.
+struct wl_buf { u8 out[WL_LEN], in[WL_LEN]; };
+static struct wl_buf *wl_buf(void) {
+    static void *slot;
+    return test_fixture(&slot, sizeof(struct wl_buf));
+}
 static u32           g_wl_got, g_wl_notes;
 static struct Spoor *g_wl_rd, *g_wl_wr;
 static struct Proc  *g_wl_proc;
@@ -210,15 +215,15 @@ static u64           g_wl_va;
 
 static long wl_write(void *arg) {
     (void)arg;
-    if (g_wl_fd < 0) return dev_write(g_wl_wr, g_wl_out, (long)WL_LEN);
-    if (uaccess_copy_out(g_wl_va, g_wl_out, WL_LEN) != 0) return -99;
+    if (g_wl_fd < 0) return dev_write(g_wl_wr, wl_buf()->out, (long)WL_LEN);
+    if (uaccess_copy_out(g_wl_va, wl_buf()->out, WL_LEN) != 0) return -99;
     return sys_write_staged(g_wl_proc, g_wl_fd, g_wl_va, WL_LEN, false, 0);
 }
 static void wl_drain(void *arg) {
     (void)arg;
     const u64 end = timer_now_ns() + TEST_YIELD_BUDGET_NS;
     while (g_wl_got < WL_LEN && timer_now_ns() < end) {
-        long n = pipe_read_now(g_wl_rd, g_wl_in + g_wl_got, (long)(WL_LEN - g_wl_got));
+        long n = pipe_read_now(g_wl_rd, wl_buf()->in + g_wl_got, (long)(WL_LEN - g_wl_got));
         if (n > 0) g_wl_got += (u32)n;
         else       sched();
     }
@@ -232,7 +237,7 @@ static void wl_hang_up(void *arg) {
 
 void test_pipe_a_long_write_is_whole(void) {
     enum { WHOLE, CLOSED, CAUGHT, CALL, LEGS };
-    for (u32 i = 0; i < WL_LEN; i++) g_wl_out[i] = (u8)(i ^ (i >> 8));
+    for (u32 i = 0; i < WL_LEN; i++) wl_buf()->out[i] = (u8)(i ^ (i >> 8));
     struct test_caught_leg leg[LEGS];
     bool up = true, same = true;
     u32  noted[LEGS] = { 0 };
@@ -259,7 +264,7 @@ void test_pipe_a_long_write_is_whole(void) {
         if (g_wl_rd) spoor_clunk(g_wl_rd);
         spoor_clunk(g_wl_wr);
     }
-    for (u32 i = 0; i < WL_LEN; i++) same &= g_wl_in[i] == g_wl_out[i];
+    for (u32 i = 0; i < WL_LEN; i++) same &= wl_buf()->in[i] == wl_buf()->out[i];
 
     TEST_ASSERT(up, "four pipes, each with a writer that came back");
     for (u32 k = 0; k < LEGS; k++)
