@@ -2098,7 +2098,7 @@ a slot is owed).
 |---|---|
 | `Take(s)` | `p9_session_send_walk` / `_walkgetattr`'s `slot_reserve` (the slot starts `slot_unsent`), behind the slot wait in `p9_client_walk` / `p9_client_walkgetattr` |
 | `WPush(s)` / `CPush(s)` | `client_push_locked`, in the hold of `c->lock` that built the frame (ARCH 21.13: `Take` and the push are one step of a blocking sender, so the model allows more than the code does), or `p9_client_submit_async`'s, then `client_frame_pushed_locked` -> `p9_session_mark_sent` (which turns the slot owed) + a progress signal |
-| `WTakeBack(s)` / `CTakeBack(s)` | none of a blocking sender's since ARCH 21.13; `p9_client_submit_async` takes a refused frame back (`p9_session_retract_unsent`) + a progress signal; `KClose(s)` the closer kthread's Tclunk for the handed fid |
+| `WTakeBack(s)` / `CTakeBack(s)` | none of a blocking sender's since ARCH 21.13; `p9_client_submit_async` takes a refused frame back in the hold that built it (`p9_session_retract_unsent`; no signal, since nobody saw the slot taken); `KClose(s)` the closer kthread's Tclunk for the handed fid |
 | `Refuse(s)` | `client_await_slot_locked`'s `P9_SLOT_FULL` -> `-P9_E_NFILE`; `BUGGY_REFUSE_AT_ONCE` = the as-built `return -1` -> `-P9_E_IO` |
 | `Recv(s)` | `P9_SLOT_OWED` -> `client_pump_or_park_locked` (reader when none is active); with `P9_SLOT_STAGED` the waiter parks (`client_park_for_progress_locked`); `BUGGY_PUMP_STAGED` pumps on STAGED too |
 | `ReplyWalk(s)` | `slot_bind` / `clear_outstanding` -> `slot_release` |
@@ -2166,7 +2166,7 @@ give a tag back with no reply (`Kept`; in the code it is a fid slot).
 | `Wait(t)` | the same loop with a tag or room missing: `client_pump_or_park_locked` with `room` = the frame's size when room is missing |
 | `Read(t)` / `RoomFirst(t)` | `client_reply_or_need_locked`: `NEED_READ`, then `do_reader_recv_frame` with `now` until a frame is whole / `NEED_ASK` with room (`BUGGY_TO_THE_END`: a recv that blocks for the rest of a frame) |
 | `Wake(t)`, `WakeAll`, `WakeRoom` | `send_progress` and `send_waiters_list`; the hook that `send_ready` files on the transport's room list |
-| `Give`, `WakeGiven` | `p9_session_drop_held` or `p9_session_fid_unqueue`, then `client_send_progress_signal`: a parked waiter's hook and the reading one's (`BUGGY_READER_DEAF`: the parked alone) |
+| `Give`, `WakeGiven` | `p9_session_drop_held` or `p9_session_fid_unqueue`, then `client_send_progress_signal`: heard by a parked waiter and by one that reads and does not lack room (`BUGGY_READER_DEAF`: by the parked alone) |
 | `Note(t)`, `Send(t)` from `fwant` | a caught note ends `client_wait`; `client_flush_wait`: `p9_transport_send_ready` for `P9_TFLUSH_LEN`, the build and the push in one hold, else `client_pump_or_park_locked` (`BUGGY_FLUSH_DEAF`: `room` 0) |
 | `SendAsync(a)` | `p9_client_submit_async`, which takes a refused frame back in the hold that built it |
 | `Leave(t)` | a death, or a stop that never ends: `client_self_dying`, `client_debug_stop_park`; from the flush wait the request's tag stays taken until its answer |
@@ -2182,6 +2182,7 @@ Checker: `specs/check-send-room.sh`.
 | `send_room_relay.cfg` | clean, with a server that answers a large request only when it has read a small one | @send_room_relay@ distinct |
 | `send_room_torn.cfg` | clean, with a server that stops inside the reply to a large request until it has read a small one | @send_room_torn@ distinct |
 | `send_room_flush.cfg` | clean, FlushProgress too: a call whose reply the server holds is interrupted | @send_room_flush@ distinct |
+| `send_room_torn_flush.cfg` | clean, FlushProgress too: a call is interrupted whose reply comes in two parts | @send_room_torn_flush@ distinct |
 | `send_room_given_back.cfg` | clean: a tag that another thread gives back with no reply | @send_room_given_back@ distinct |
 | `send_room_tight_ends.cfg` | clean: a ring that one large frame fills, and competitors that stop | @send_room_tight_ends@ distinct |
 | `send_room_tight.cfg` | SyncProgress violated, as accepted (ARCH 21.13 part 7): small senders that never stop keep the large frame out | @send_room_tight@ distinct |

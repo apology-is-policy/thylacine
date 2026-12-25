@@ -399,16 +399,17 @@ with tests dies on a frame longer than its op asked for (`room_asked`), and
 `9p_client.every_op_asks_for_its_room` drives every op past it.
 
 The wait itself, `client_pump_or_park_locked`: (1) if no reader is active, the waiter takes
-the role and waits for **a reply's bytes, room for its frame, or progress that another thread
-made** (a slot or a fid given back), whichever comes first (`client_reply_or_need_locked`; vote
-M65, and audit round 25 for the third). Its three hooks, on the transport's readiness list, its
+the role and waits for **a reply's bytes or for what it lacks**, whichever comes first
+(`client_reply_or_need_locked`): room for its frame (vote M65) or, with no lack of room, progress
+that another thread made (a slot or a fid given back; audit round 25). A sender that lacks room
+does not hear progress, which cannot make any (round 26). Its three hooks, on the transport's readiness list, its
 room list and the senders' list, share one rendez, and it counts in `send_waiters` as a parked
 sender does, so `/ctl/9p-sessions` shows it. Of a reply it takes only the bytes that are there
 (`do_reader_recv_frame`, `now` = true): with a frame still short it waits on, and what it has
 read stays in the client's buffer for whoever reads next. So no sender ever sleeps in the
 transport's recv, where neither room nor progress would reach it; `client_wait`'s elected
-reader alone does. A whole frame is applied (it can only be another op's), room or progress ends
-the turn unread; then the role is released, progress signalled and the role handed off; (2) else it
+reader alone does. A whole frame is applied (another op's, or for a flush(5) waiter perhaps its
+own), room or progress ends the turn unread; then the role is released, progress signalled and the role handed off; (2) else it
 **parks** on `c->send_waiters_list` — a multi-waiter `poll_waiter_list`, each
 sender on its own stack rendez ([[haz-single-waiter-rendez]]) — with a second
 hook on the transport's room list (`p9_transport_send_ready`), until
@@ -420,8 +421,9 @@ for a reply alone left such a sender asleep over an empty ring (ARCH 21.10,
 M65). Only a drain or a close walks a room list (vote M66: the writers' list
 apart from the readers', Plan 9's `q->wr`), so a woken park retries into room
 unless another sender took it first, and a woken pump samples both hooks
-again instead of trusting a flag: each wake is room, a reply or progress that appeared,
-never a spin. A waiter that lacks a tag or a fid slot alone passes no room: a reply frees what
+again instead of trusting a flag. On srvconn the reply hook shares its list with every
+mutation of the rings, so a wake may be for another edge (ARCH 21.10 M66): the pump samples and
+sleeps again, and never spins. A waiter that lacks a tag or a fid slot alone passes no room: a reply frees what
 it needs, or another thread gives it back.
 There is no queue: small frames that never stop can keep a large one out (part 7 of ARCH
 21.13 says why that is accepted, and `send_room_tight.cfg` shows it). Until the session is OPEN the pump's wait also ends at
@@ -443,7 +445,8 @@ drain and no reply: the tx hang-up's room walk and the senders' list reach the p
 two pipes (ARCH 21.10 M66). Of the reader's part: `9p_srvconn_transport.room_wakes_a_reader_inside_a_frame`
 and its spoor twin (the server stops inside a reply, then drains c2s),
 `9p_client.slot_given_back_wakes_a_reading_walk` (a held slot given back while a walk reads for
-want of one). Of the wait itself: `9p_client.waiting_sender_holds_nothing` (tags, slots and
+want of one), `9p_srvconn_transport.progress_leaves_a_reader_that_lacks_room` (the same slot, and
+a reader that lacks room keeps the role and signals nobody). Of the wait itself: `9p_client.waiting_sender_holds_nothing` (tags, slots and
 the free memory stand as before while a large write waits),
 `9p_client.room_wait_comes_before_the_build` and `9p_client.stopped_waiting_sender_is_passed`
 (a sender stopped for good keeps nobody else out).
@@ -621,8 +624,8 @@ that turns its test RED. They run a Linux-phenotype
 `test_dying` thread whose SIGCHLD is caught and post a real child_exit through
 the exit path.
 
-**Every freed tag, and every pump's departure, signals send progress
-(2026-09-30, the flush(5) round-1 F1).** A sender parked in
+**Every freed tag that somebody can have seen taken, and every pump's departure, signals send
+progress (2026-09-30, the flush(5) round-1 F1).** A sender parked in
 `client_pump_or_park_locked` -- on back-pressure, or draining a full tag pool --
 sleeps on the multi-waiter send list and wakes only on
 `client_send_progress_signal` or death. Before, only `client_wait`'s reader (per
@@ -630,9 +633,11 @@ demux, and on departure) and the self-pump signalled, so a tag freed anywhere el
 no waiter, and one parked on a full pool could sleep on with a free tag in the table.
 Worse, the kthreads' pumps of then departed without signalling,
 so every sender that parked while a pump held the role slept until an
-unrelated op arrived. Each of those sites signals now: a Tflush's roll-back (the death
-abandon's and `p9_client_abandon_async`'s), an async submit's retract, a hold given back, a
-fid unqueued, every departure. Each runs under `c->lock`; `CLIENT_UNLOCK_RET` evaluates its
+unrelated op arrived. Those sites signal: a hold given back, a fid unqueued, every departure. A tag taken and given
+back in ONE hold of `c->lock` does not (a Tflush that does not fit, rolled back by the death
+abandon or `p9_client_abandon_async`; an async submit's retract): no waiter can have seen it
+taken, and until 2026-12-25 such a submit in a loop woke every waiting sender of the session
+(audit round 25 F4). Each runs under `c->lock`; `CLIENT_UNLOCK_RET` evaluates its
 value AFTER the unlock, so a `*_locked` call written as its argument would run unlocked
 (flush(5) round 2 F1, a P1). The regressions are
 `.note_flush_pump_wakes_parked_flush`, a flush that waits on a full pool,
@@ -920,9 +925,9 @@ The discipline lives in [[lock-9p-client-c-lock]]; load-bearing here:
   there (`do_reader_recv_frame`), and every exit without a whole frame leaves
   what it read there, so any reader may depart at any byte.
 - The reader role is released across a death, a debug/job stop or a caught
-  note at any byte; both blocking `reader_active` sites (election, self-pump)
-  handle a stop-unwound recv without latching the session, and the third,
-  `p9_client_reader_pump_ready`, never sleeps in a recv; `client_await_frame_locked`, the slot
+  note at any byte; the one blocking `reader_active` site (the election)
+  handles a stop-unwound recv without latching the session, and the other two, a waiting
+  sender's turn and `p9_client_reader_pump_ready`, never sleep in a recv; `client_await_frame_locked`, the slot
   wait and the flush(5) wait park a stopped thread at the top of their loop, holding nothing,
   so a stop can't spin or hang.
 - No client waiter parks in place for a stop (DEBUG-FS 5c.6, the
@@ -1078,13 +1083,14 @@ this surface):
   arm in `client_fill_into_locked`; nothing may read the alias after the reader
   lets `c->lock` go. The destination is kernel memory of the submitter's, good
   until its registration is dropped, and the bound is what the op asked for.
-- **The progress signal** (2026-09-30): a new path that frees a tag, or a new
+- **The progress signal** (2026-09-30): a new path that frees a tag in a later hold of
+  `c->lock` than the one that took it, or a new
   reader that departs, must call `client_send_progress_signal`, or a sender
   parked for a tag or ring space sleeps on beside a free one. A new path
   that reads a sync reply must apply it then (`client_apply_reply_locked`),
   not store it for its owner: a stored reply's tag is freed by no frame, so a
-  drainer self-pumping for it waits in the transport recv on unrelated
-  traffic, and a stopped owner would hold it (OPEN-BUGS 2026-09-30 11:01Z, the
+  waiter that reads for it sleeps on until unrelated
+  traffic comes, and a stopped owner would hold it (OPEN-BUGS 2026-09-30 11:01Z, the
   #349 root; ARCH 21.11 part 4).
 - **The flush(5) arm** (2026-09-30): a reply on a flushing owner's tag must be
   applied BEFORE any later frame (the Rflush frees the tag); the owner may

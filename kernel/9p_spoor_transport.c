@@ -104,8 +104,8 @@ static int spoor_transport_close(void *ctx) {
 // The rx Spoor's own poll: POLLIN, or the HUP/ERR of a closed writer (whose
 // recv returns EOF at once). EL0 attaches pipes only (sys_attach_9p_ends_are_
 // pipes), whose poll registers the hook with its sample under the ring lock.
-// A Dev with no poll cannot say, so it reads as ready and the pump blocks in
-// its recv as an unconditional reader does.
+// A Dev with no poll cannot say, so it reads as ready: an op's own reader then
+// waits in its recv, and a read that must not sleep is refused (recv_now below).
 static bool spoor_transport_recv_ready(void *ctx, struct poll_waiter *pw) {
     struct p9_spoor_transport *st = (struct p9_spoor_transport *)ctx;
     if (!st || st->magic != P9_SPOOR_TRANSPORT_MAGIC) return true;

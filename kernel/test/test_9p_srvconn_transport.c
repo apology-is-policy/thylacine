@@ -2174,6 +2174,50 @@ static void bp_torn_leg(bool pipe) {
     TEST_ASSERT(status >= 0, "with its own answer");
 }
 
+// What another thread gives back makes no room, so a waiter that reads and lacks room
+// sleeps through it: its leaving would wake every parked sender once more, for each
+// walk and clunk another program sends. A second sender, parked beside it, hears the
+// signal and parks again: that shows the walk of the list has been and gone. A reader
+// that left has signalled too. Then room wakes it (ARCH 21.13 part 3).
+void test_9p_srvconn_transport_progress_leaves_a_reader_that_lacks_room(void) {
+    struct bp_rig r;
+    bp_setup(&r, false);
+    r.drain = BP_DRAIN_RECV;
+    struct p9_client *c = fx_sc_client();
+    bool premise = bp_premise(&r);
+    bool submitted = premise;
+    for (u32 i = 0; submitted && i < r.fit; i++) submitted = bp_submit_write(&r);
+    bool no_reader = submitted && bp_c2s_full(&r) && !c->reader_active;
+    bool spawned = no_reader && bp_spawn(&r);
+    if (spawned)
+        TEST_YIELD_UNTIL_SOFT(bp_all_asleep(&r) && c->reader_active && c->send_waiters == 1u);
+    bool pumping = spawned && bp_all_asleep(&r) && c->reader_active && c->send_waiters == 1u;
+    bool second = pumping && bp_spawn(&r);
+    if (second) TEST_YIELD_UNTIL_SOFT(bp_all_asleep(&r) && c->send_waiters == 2u);
+    bool both = second && bp_all_asleep(&r) && bp_c2s_full(&r) && c->send_waiters == 2u &&
+                g_bp_returned == 0u;
+    struct p9_walk_hold h = { .fid = P9_NOFID };
+    bool held = both && p9_client_walk_hold(c, &h) == 0;
+    u64 progress = c->send_progress, parks = c->send_parks;
+    if (held) {
+        p9_client_walk_unhold(c, &h);
+        TEST_YIELD_UNTIL_SOFT(c->send_parks > parks && bp_all_asleep(&r));
+    }
+    bool heard = held && c->send_parks > parks && bp_all_asleep(&r) && c->reader_active &&
+                 c->send_waiters == 2u && bp_c2s_full(&r);
+    u64 signals = c->send_progress - progress;
+    bool arrived = heard && bp_drain_then_frame(&r);
+    bp_teardown(&r);
+    TEST_ASSERT(premise, "premise: an OPEN client whose c2s holds >= 2 Twrites and a Tfsync more");
+    TEST_ASSERT(no_reader, "premise: c2s full of async Twrites, and no reader elected");
+    TEST_ASSERT(pumping, "premise: a sync writer asleep holding the reader role it took");
+    TEST_ASSERT(both, "premise: and one parked behind it");
+    TEST_ASSERT(held, "premise: a fid slot held, to be given back");
+    TEST_ASSERT(heard, "the parked one woke at the slot given back, and parked again");
+    TEST_EXPECT_EQ(signals, 1ull, "the reader slept on: nobody signalled but who gave the slot back");
+    TEST_ASSERT(arrived, "room wakes them: a frame of theirs reached c2s once the server drained it");
+}
+
 void test_9p_srvconn_transport_room_wakes_a_reader_inside_a_frame(void) {
     bp_torn_leg(false);
 }

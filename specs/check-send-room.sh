@@ -5,7 +5,8 @@
 # space, so its distinct-state count is a deterministic fingerprint (a change means
 # the MODEL changed); a BUGGY cfg is judged on its verdict -- the exit status plus
 # the NAME of the property that fired. Every run is `-workers 1 -lncheck final`, so
-# each count is the one specs/SPEC-TO-CODE.md records.
+# each count is the one specs/SPEC-TO-CODE.md records. JOBS of them run side by side
+# (2 unless set; each is one core and a heap of its own: JAVA_TOOL_OPTIONS=-Xmx900m).
 #
 # What this script CANNOT see: the model counts tags rather than naming them, has
 # no fid slots and no memory (what a thread gives back with no reply is a tag here,
@@ -18,13 +19,13 @@ export PATH="/opt/homebrew/opt/openjdk/bin:$PATH"
 JAR=${TLA_JAR:-/tmp/tla2tools.jar}
 TMP=$(mktemp -d) || exit 1
 trap 'rm -rf "$TMP"' EXIT
-STAMP="$TMP/stamp"; : > "$STAMP"
 
 # clean: cfg, expected distinct states ("-" = do not pin)
 CLEAN="send_room:-
 send_room_relay:-
 send_room_torn:-
 send_room_flush:-
+send_room_torn_flush:-
 send_room_given_back:-
 send_room_tight_ends:-"
 
@@ -41,11 +42,17 @@ send_room_buggy_to_the_end:SyncProgress:-
 send_room_buggy_reader_deaf:SyncProgress:-
 send_room_buggy_flush_deaf:FlushProgress:-"
 
+# All of them first; the verdicts below read what each left. No trace specs: their
+# names have a resolution of one second, which runs side by side would share.
+export JAR TMP
+printf '%s\n' "$CLEAN" "$BUGGY" "$TEMPORAL" | cut -d: -f1 | xargs -n 1 -P "${JOBS:-2}" sh -c '
+    java -cp "$JAR" tlc2.TLC -workers 1 -deadlock -noGenerateSpecTE -lncheck final \
+        -metadir "$TMP/$1.meta" -config "$1.cfg" send_room.tla > "$TMP/$1.log" 2>&1
+    echo $? > "$TMP/$1.rc"' sh
+
 run() {  # $1 = cfg basename -> sets RC, LOG and GOT (distinct states)
     LOG="$TMP/$1.log"
-    java -cp "$JAR" tlc2.TLC -workers 1 -deadlock -lncheck final -metadir "$TMP/$1.meta" \
-        -config "$1.cfg" send_room.tla > "$LOG" 2>&1
-    RC=$?
+    RC=$(cat "$TMP/$1.rc" 2>/dev/null || echo 127)
     GOT=$(grep -o '[0-9]* distinct states found' "$LOG" | tail -1 | awk '{print $1}')
     [ -n "${KEEP_LOGS:-}" ] && cp "$LOG" "$KEEP_LOGS/"
 }
@@ -106,11 +113,6 @@ echo "$TEMPORAL" | while IFS=: read -r cfg prop want; do
         echo "ok   $cfg: rc=$RC, $prop violated as claimed, $GOT distinct states"
     fi
 done
-
-# A violation drops a <module>_TTrace_<epoch>.{tla,bin} pair beside the spec.
-# They are gitignored, but quaestor's spec census counts files: sweep the ones
-# THIS run made, and only those.
-find . -maxdepth 1 -name 'send_room_TTrace_*' -newer "$STAMP" -exec rm -f {} +
 
 status=0
 [ -f "$TMP/failed" ] && status=1

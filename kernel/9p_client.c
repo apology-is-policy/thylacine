@@ -1012,8 +1012,8 @@ static void client_park_for_progress_locked(struct p9_client *c, size_t room, u6
 }
 
 // The waiter that has the reader's role sleeps until a reply's bytes are there or
-// what ends a parked waiter's sleep is: progress that another thread made (a slot
-// given back, a fid let go) or, for one that lacks room, the room itself. A server
+// what it lacks may be: room, for one that lacks it, and else progress that another
+// thread made (a slot given back, a fid let go), which cannot make room. A server
 // that reads requests and holds their replies -- a relay to a stopped peer, a server
 // that answers one request only once another arrives -- frees room no reply
 // announces, and a pump blocked in recv never sees it. All hooks share one Rendez:
@@ -1034,10 +1034,11 @@ static void client_park_for_progress_locked(struct p9_client *c, size_t room, u6
 // built answers a tag that no op holds.
 // `again` is when to ask again whatever happens (0: never), as for a parked waiter.
 enum { NEED_READ, NEED_ASK, NEED_UNWIND };
-struct need_wait_ctx { struct send_wait_ctx send; struct poll_waiter *reply; };
+struct need_wait_ctx { struct p9_client *c; u64 gen; struct poll_waiter *reply, *room; };
 static int need_wait_cond(void *arg) {
     struct need_wait_ctx *w = (struct need_wait_ctx *)arg;
-    return w->reply->ready || send_wait_cond(&w->send);
+    return w->reply->ready || w->c->dead ||
+           (w->room ? w->room->ready : w->c->send_progress != w->gen);
 }
 
 static int client_reply_or_need_locked(struct p9_client *c, size_t room, u64 again, u64 gen) {
@@ -1054,16 +1055,17 @@ static int client_reply_or_need_locked(struct p9_client *c, size_t room, u64 aga
         bool reply = p9_transport_recv_ready(&c->transport, &rh);
         bool fits  = !reply && room && p9_transport_send_ready(&c->transport, room, &sh);
         int  out   = -1;
-        if (reply)                                     out = NEED_READ;
-        else if (fits || c->send_progress != gen)      out = NEED_ASK;
+        if (reply)                                      out = NEED_READ;
+        else if (room ? fits : c->send_progress != gen) out = NEED_ASK;
         else if (c->dead || client_self_dying() ||
-                 client_stop_pending(t))               out = NEED_UNWIND;
+                 client_stop_pending(t))                out = NEED_UNWIND;
         if (out >= 0) {
             poll_waiter_list_unregister(&rh);
             poll_waiter_list_unregister(&sh);
             return out;
         }
-        struct need_wait_ctx w = { { c, gen, room ? &sh : NULL }, &rh };
+        struct need_wait_ctx w = { c, gen, &rh, room ? &sh : NULL };
+        // Listed whatever it lacks: a session's death wakes the list.
         poll_waiter_list_register(&c->send_waiters_list, &ph);
         c->send_waiters++;
         client_unlock(c);

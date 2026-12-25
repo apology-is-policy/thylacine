@@ -1548,8 +1548,9 @@ mechanisms:
 4. **F2 — the role-release covers ALL FOUR `reader_active` sites.** Centralizing
    the flags in `reader_recv_frame` gives the block-through to every caller, and
    each handles its stop-return without killing the shared session or spinning:
-   the `client_pump_or_park_locked` self-pump skips `client_mark_dead_locked` on a
-   `client_stop_pending` unwind; the wait for a tag and for room
+   the `client_pump_or_park_locked` self-pump skipped `client_mark_dead_locked` on a
+   `client_stop_pending` unwind (since 2026-12-25 it sleeps outside the transport, so no
+   stop can unwind its read: ARCH 21.13 part 3); the wait for a tag and for room
    (`client_await_frame_locked`, ARCH 21.13; until 2026-12-25 `client_send_flow` and
    `client_drain_until_free_tag`) PARKS a stopped sender at its loop top, before
    anything is built — WITHOUT

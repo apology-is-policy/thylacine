@@ -4300,6 +4300,7 @@ struct test_case g_tests[] = {
     { "spoor_transport.backpressured_send_wakes_on_room_observe_park",  test_spoor_transport_backpressured_send_wakes_on_room_observe_park,  false, NULL },
     { "spoor_transport.backpressured_send_wakes_on_room_observe_pump",  test_spoor_transport_backpressured_send_wakes_on_room_observe_pump,  false, NULL },
     { "spoor_transport.backpressured_send_fails_once_the_server_stops_reading",  test_spoor_transport_backpressured_send_fails_once_the_server_stops_reading,  false, NULL },
+    { "9p_srvconn_transport.progress_leaves_a_reader_that_lacks_room",  test_9p_srvconn_transport_progress_leaves_a_reader_that_lacks_room,  false, NULL },
     { "9p_srvconn_transport.room_wakes_a_reader_inside_a_frame",  test_9p_srvconn_transport_room_wakes_a_reader_inside_a_frame,  false, NULL },
     { "spoor_transport.room_wakes_a_reader_inside_a_frame",  test_spoor_transport_room_wakes_a_reader_inside_a_frame,  false, NULL },
     { "spoor_transport.longest_write_waits_for_an_empty_pipe",  test_spoor_transport_longest_write_waits_for_an_empty_pipe,  false, NULL },

@@ -212,8 +212,8 @@ duplex case). Its `recv_ready` asks the rx Spoor's own Dev `poll` (POLLIN,
 or the HUP/ERR of a closed writer, whose recv returns EOF at once); EL0
 attaches pipes only (`sys_attach_9p_ends_are_pipes`), whose poll files the
 hook with its sample under the ring lock. A Dev with no `poll` cannot say, so
-it reads as ready and the pump blocks in its recv as an unconditional reader
-would (the tests' mocks only). Its `send_ready` asks the tx pipe whether the
+it reads as ready: an op's own reader waits in its recv, and a sender that waits as the
+reader ends the session, since `recv_now` refuses such a Dev (the tests' mocks only). Its `send_ready` asks the tx pipe whether the
 whole frame fits (`pipe_frame_fits`, the `CNBFRAME` write's own test under the
 ring lock, the hook filed on the ring's room list with the sample; votes M65,
 M66); a tx that is not a pipe

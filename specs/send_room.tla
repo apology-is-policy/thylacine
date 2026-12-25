@@ -23,13 +23,14 @@
 (*                                                                         *)
 (* A waiter samples what it lacks and then either parks or, with no reader *)
 (* elected, takes the role. What wakes it:                                 *)
-(*   - a freed tag, or a reader leaving: every waiter (progress);          *)
+(*   - a freed tag, or a reader leaving: every parked waiter (progress);   *)
 (*   - room freed in the ring, those that lack room (their hook on the     *)
 (*     room list, filed with the sample).                                  *)
-(* Both wake a waiter that has the reader's role as they wake a parked one *)
-(* (audit round 25): it waits for a reply, for room and for progress, and  *)
-(* reads only what is there. A frame that a server has begun stays with    *)
-(* the client until the rest comes, whoever reads it.                      *)
+(* A waiter that has the reader's role waits for a reply and for what it   *)
+(* lacks: room, or, with no lack of room, progress, which can make none    *)
+(* (audit rounds 25 and 26). It reads only what is there. A frame that a   *)
+(* server has begun stays with the client until the rest comes, whoever    *)
+(* reads it.                                                               *)
 (*                                                                         *)
 (* Buggy cfgs:                                                             *)
 (*   BUGGY_ASK_APART   -- the tag and the room are asked in two holds and  *)
@@ -148,9 +149,10 @@ Init ==
 
 \* The reader's role given up, or a tag freed by the reader: the parked wake.
 WakeAll(w) == [t \in Threads |-> w[t] \/ st[t] \in Parked]
-\* Progress that another thread made: whoever waits, the reader too.
+\* Progress that another thread made: the parked, and a reader that has room.
 WakeGiven(w) == [t \in Threads |->
-    w[t] \/ st[t] \in Parked \/ (~BUGGY_READER_DEAF /\ st[t] \in Reading)]
+    w[t] \/ st[t] \in Parked
+         \/ (~BUGGY_READER_DEAF /\ st[t] \in Reading /\ "room" \notin lacks[t])]
 \* Room: the hook of each parked waiter that lacked room at its sample. (That of
 \* the waiter that reads is RoomFirst.)
 WakeRoom(w) == [t \in Threads |->
@@ -322,16 +324,18 @@ Relay  == {<<CHOOSE x \in BigThreads : TRUE, CHOOSE y \in Threads : y \notin Big
 Answered     == {replies[i] : i \in 1..Len(replies)}
 CanAnswer(x) == \A p \in HoldsUntil : p[1] = x => p[2] \in held \cup Answered
 
+\* What a thread does by itself, but for the send. In each of its states every one
+\* of these that is enabled leads out of it (or, for an op's own reader, takes one
+\* reply), so one condition over all is as strong as one each.
+Step(t) == AskApart(t) \/ Wait(t) \/ Wake(t) \/ Elect(t) \/ Read(t) \/ RoomFirst(t)
+
 Fair ==
     /\ WF_vars(ServerReads)
     /\ WF_vars(Give)
     /\ WF_vars(part /\ CanAnswer(replies[Len(replies)]) /\ AnswerRest)
     /\ \A t \in Noted : WF_vars(Answer(F(t)))
     /\ \A t \in Threads \ HeldBack : WF_vars(CanAnswer(t) /\ Answer(t))
-    /\ \A t \in Threads :
-         /\ SF_vars(Send(t))
-         /\ WF_vars(AskApart(t)) /\ WF_vars(Wait(t)) /\ WF_vars(Wake(t))
-         /\ WF_vars(Elect(t)) /\ WF_vars(Read(t)) /\ WF_vars(RoomFirst(t))
+    /\ \A t \in Threads : SF_vars(Send(t)) /\ WF_vars(Step(t))
 
 Spec == Init /\ [][Next]_vars /\ Fair
 
