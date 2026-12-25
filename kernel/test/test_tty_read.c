@@ -369,8 +369,10 @@ static void tt_read_entry(void *arg) {
     struct tt_reader *r = arg;
     if (r->masks) current_thread()->note_mask |= 1ull << NOTE_BIT_TTY;
     __atomic_store_n(&r->state, 1u, __ATOMIC_RELEASE);
+    current_thread()->note_interruptible = true;    // the dispatcher, for a read of a terminal
     r->rc = r->verdict ? proc_job_read_behind(current_thread(), r->sp)
                        : dev9p.read(r->sp, r->buf, (long)sizeof(r->buf), (s64)r->off);
+    current_thread()->note_interruptible = false;
     __atomic_store_n(&r->state, 2u, __ATOMIC_RELEASE);
     test_thread_park_terminal(&r->exited);
 }
