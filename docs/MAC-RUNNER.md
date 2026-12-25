@@ -487,9 +487,11 @@ drives virtio-sound. Either the helper plays through `-audiodev coreaudio` direc
 `-audiodev dbus` streams to the app over `org.qemu.Display1.AudioOutListener` (B1) and the
 app plays via CoreAudio.
 
-**E4. Suspend / snapshot.** The HVF vGIC has vmstate (D1), so `migrate "exec:..."` to a
-file and `-incoming` restore (UTM's suspend model) is viable; the disk must be quiesced or
-the state paired with the disk image. UNVERIFIED end to end (M-10).
+**E4. Suspend / snapshot.** The HVF vGIC has vmstate (D1), and `migrate "file:..."` with an
+`-incoming` restore works under it (measured 2026-12-25, M-10). Two devices stand in the way.
+QEMU 11.1.4 marks virtio-sound as a device that cannot be saved; a series on its list ends that.
+And virtio-gpu adds a migration blocker as soon as it has virgl, in every QEMU there is: a
+machine with OpenGL cannot be saved. The state has to be paired with the disk image as it was.
 
 **E5. Disk image.** The pool image is sparse (5 GB apparent, 906 MB real) and must be
 copied with `cp -c` (`tree:docs/GPU-HOST-SETUP.md:43-47`); `clonefile(2)` on APFS gives an
@@ -1383,8 +1385,13 @@ Size: section 3.6 P4.
   initiated shutdown -> QEMU exits -> XPC invalidation -> the window closes cleanly. Sleep
   ahead: `NSWorkspace.willSleepNotification` -> `/mnt/mac/power` event -> guest flushes;
   resume -> time resync.
-- Suspend to disk (vote M4: Close = suspend, like Parallels): `migrate "exec:zstd > state"` with
-  the disk images untouched, restore with `-incoming` (E4) -- the vGIC vmstate exists (D1).
+- Suspend to disk (vote M4: Close = suspend, like Parallels): `migrate "file:state"` with
+  the disk images untouched, restore with `-incoming` (E4), then `cont`: a machine that was
+  stopped for the save comes back stopped. What the app owes besides: the state goes before the
+  machine runs on, since it belongs to the disk as it was; a machine type with a version, since an
+  update of the app brings another QEMU; the guest's clock, which is behind by the time it was
+  saved; and a file that nobody else can read, since it holds the guest's memory. With OpenGL
+  there is no save (E4): what Close does then is open.
 
 ---
 
@@ -1671,6 +1678,17 @@ M-10 **Suspend/resume and sleep.** `migrate "exec:cat > state"` under the in-ker
 (vGIC vmstate), `-incoming` restore; the guest's monotonic and wall clocks before/after a
 5-minute Mac sleep; a `date`-equivalent in the guest after resume with and without the
 `/mnt/mac/time` resync.
+**Ran 2026-12-25, the save and the restore** (the app's own machine on the fork, 11.1.4 without
+virgl, in-kernel GICv3, 4 CPUs and 2 GiB on an M2 Air). As it is the machine is refused, for
+`virtio-sound-device` alone, and the guest goes on. Without a sound device 463 MB were saved in
+3.7 s at QEMU's default rate and loaded in 0.5 to 0.7 s. A `sleep` that was running ended on
+time by the guest's own clock, the shell, `ps` and `/net` answered, and twelve copies of files
+that were saved in their middle ended whole. The wall clock was behind by the time that the
+machine was saved (68.8 s and 27.3 s): it is the boot's time plus the counter, and nobody steps
+it. With the series for virtio-sound, ported to 11.1.4 and not in the queue yet, the machine with
+its sound device was saved as well. A sound that was playing went on in the new machine, 5.8 ms
+behind the place where it had stopped, and its player ended on time. A Mac that sleeps, and the
+display of the app after a restore, are not in this.
 
 M-11 **IPA / BAR fit.** `-device virtio-gpu-gl-pci,blob=on,hostmem=1G` on the 36-bit M2:
 the `virt_set_high_memmap` outcome with and without UTM's PCIe-window patch.
@@ -1753,7 +1771,7 @@ virtio transport code beyond `sys_attach_9p` (E1); `docs/AUDIT-TRIGGERS.md` beyo
 grep. UNVERIFIED and how to settle: rutabaga/gfxstream on macOS QEMU (M-5 optional);
 per-generation ID registers and IPA sizes on M1/M3/M4/M5 (M-1's probe on those Macs);
 `kIOSurfaceIsGlobal` still functional on macOS 26 (irrelevant if F1(a)); the App Management
-prompt for a self-updating ad-hoc app (M-7); the guest counter across host sleep (M-10);
+prompt for a self-updating ad-hoc app (M-7); the guest counter across a sleep of the Mac (M-10);
 whether `-display dbus,gl=on` has any further macOS-specific trap after `egl_init` (M-4);
 QEMU's exact deployment-target floor for v11.1 (`__builtin_available` guards suggest 12+;
 the policy doc gives no number); app size (M-12); whether UTM has sent its PCIe-window and
