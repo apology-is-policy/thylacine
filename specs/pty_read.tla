@@ -41,6 +41,9 @@
 (*                          before it took the lock: fg has moved the      *)
 (*                          terminal and continued a job that was not      *)
 (*                          stopped yet, and now it is (FrontRuns).        *)
+(*   BUGGY_LIFTS_FIRST      a resume lifts the stop before it leaves its   *)
+(*                          mark: a read that waits for room looks in      *)
+(*                          between, sees neither, and is sent (NoTheft).  *)
 (*                                                                         *)
 (* ASSUMPTIONS                                                             *)
 (*                                                                         *)
@@ -51,7 +54,9 @@
 (*   and looks at the stop, and at the mark of one that is over, before it *)
 (*   goes ("push"); its answer is applied while the thread is parked, as   *)
 (*   client_wait has it. fg moves the terminal and then continues, in two  *)
-(*   steps. "stopping" is the hold of the table lock in which the reader   *)
+(*   steps. A resume is two stores, the mark and the lift, and the look    *)
+(*   before a request goes is two loads, the stop and then the mark.       *)
+(*   "stopping" is the hold of the table lock in which the reader          *)
 (*   stops its group: a continue waits for it, moving the terminal does    *)
 (*   not.                                                                  *)
 (*   The wake of the wait itself is poll.tla's.                            *)
@@ -65,30 +70,34 @@ CONSTANTS
     BUGGY_ASKS_ONCE,
     BUGGY_NO_WAKE_ON_CONT,
     BUGGY_SENDS_LATE,
-    BUGGY_OLD_VERDICT
+    BUGGY_OLD_VERDICT,
+    BUGGY_LIFTS_FIRST
 
 VARIABLES
     front,    \* "shell" or "job": the foreground group
     stopped,  \* the job's stop request (job_stop_req)
-    pc,       \* the job's thread: "ask", "behind", "stopping", "send", "push", "sent", "held", "wait"
+    pc,       \* the job's thread: "ask", "behind", "stopping", "send", "mark", "push", "sent", "held",
+              \* "wait"
     again,    \* the job was continued since the thread last asked (job_continued)
     owed,     \* fg has moved the terminal and has not continued yet
+    lifting,  \* a resume has made the first of its two stores
     wrong,    \* a read from the background stopped a job in front for good
     ring,     \* lines not yet read: [to, let]
     typed,    \* lines typed so far
     keys,     \* ^Z pressed so far
     theft     \* a line went to the wrong reader outside the window
 
-vars == <<front, stopped, pc, again, owed, wrong, ring, typed, keys, theft>>
+vars == <<front, stopped, pc, again, owed, lifting, wrong, ring, typed, keys, theft>>
 
 Line == [to : {"shell", "job"}, let : BOOLEAN]
 
 TypeOk ==
     /\ front \in {"shell", "job"}
     /\ stopped \in BOOLEAN
-    /\ pc \in {"ask", "behind", "stopping", "send", "push", "sent", "held", "wait"}
+    /\ pc \in {"ask", "behind", "stopping", "send", "mark", "push", "sent", "held", "wait"}
     /\ again \in BOOLEAN
     /\ owed \in BOOLEAN
+    /\ lifting \in BOOLEAN
     /\ wrong \in BOOLEAN
     /\ ring \in Seq(Line)
     /\ typed \in 0..LINES
@@ -101,6 +110,7 @@ Init ==
     /\ pc = "ask"
     /\ again = FALSE
     /\ owed = FALSE
+    /\ lifting = FALSE
     /\ wrong = FALSE
     /\ ring = <<>>
     /\ typed = 0
@@ -111,17 +121,21 @@ Init ==
 (* The user and the shell.                                                 *)
 (***************************************************************************)
 
-\* A line is for the job while the job runs in front. Behind ^Z it is for the
-\* shell, also before the shell has taken the terminal back.
+\* A line is for the job while the job runs in front, or is about to because fg has
+\* given it the terminal. Behind ^Z it is for the shell, also before the shell has
+\* taken the terminal back.
 Type ==
     /\ typed < LINES
     /\ typed' = typed + 1
-    /\ ring' = Append(ring, [to  |-> IF front = "job" /\ ~stopped THEN "job" ELSE "shell",
-                             let |-> pc \in {"push", "sent"}])
+    /\ ring' = Append(ring, [to  |-> IF front = "job" /\ (~stopped \/ owed) THEN "job" ELSE "shell",
+                             let |-> pc \in {"mark", "push", "sent"}])
     /\ UNCHANGED <<front, stopped, pc, again, owed, wrong, keys, theft>>
 
+\* Whoever stops, continues or decides holds the table lock, so none of them comes
+\* between a resume's two stores.
 StopKey ==
     /\ keys < STOPS
+    /\ ~lifting
     /\ front = "job"
     /\ ~stopped
     /\ keys' = keys + 1
@@ -136,30 +150,43 @@ TakeBack ==
     /\ front' = "shell"
     /\ UNCHANGED <<stopped, pc, again, owed, wrong, ring, typed, keys, theft>>
 
-\* A continue takes the table lock. One of a job that is not stopped does nothing.
-Lift ==
+\* A continue: the mark of it for the job's thread, then the stop is lifted. One of a job
+\* that is not stopped does nothing.
+Marks == again' = (again \/ ~BUGGY_NO_WAKE_ON_CONT) /\ UNCHANGED stopped
+Lifts == stopped' = FALSE /\ UNCHANGED again
+Begin ==
     /\ pc # "stopping"
-    /\ stopped' = FALSE
-    /\ again' = (again \/ (stopped /\ ~BUGGY_NO_WAKE_ON_CONT))
+    /\ ~lifting
+    /\ stopped
+    /\ lifting' = TRUE
+    /\ IF BUGGY_LIFTS_FIRST THEN Lifts ELSE Marks
+End ==
+    /\ lifting
+    /\ lifting' = FALSE
+    /\ IF BUGGY_LIFTS_FIRST THEN Marks ELSE Lifts
+    /\ owed' = FALSE
+    /\ UNCHANGED <<front, pc, wrong, ring, typed, keys, theft>>
 
 \* fg, of a stopped job or of one that runs: the terminal, then the continue. What the
 \* shell has not read when it hands the terminal over was typed ahead, and is for the
 \* job it puts in front.
 Fg ==
     /\ front = "shell"
+    /\ ~lifting
     /\ front' = "job"
     /\ owed' = TRUE
     /\ ring' = [i \in 1..Len(ring) |-> [ring[i] EXCEPT !.to = "job"]]
     /\ UNCHANGED <<stopped, pc, again, wrong, typed, keys, theft>>
 FgContinues ==
     /\ owed
-    /\ owed' = FALSE
-    /\ Lift
+    /\ \/ Begin /\ UNCHANGED owed
+       \/ /\ ~stopped /\ ~lifting /\ pc # "stopping"
+          /\ owed' = FALSE
+          /\ UNCHANGED <<stopped, again, lifting>>
     /\ UNCHANGED <<front, pc, wrong, ring, typed, keys, theft>>
 Bg ==
-    /\ stopped
     /\ front = "shell"
-    /\ Lift
+    /\ Begin
     /\ UNCHANGED <<front, pc, owed, wrong, ring, typed, keys, theft>>
 
 ShellReads ==
@@ -184,6 +211,7 @@ Ask ==
 \* default).
 Decide ==
     /\ pc = "behind"
+    /\ ~lifting
     /\ pc' = IF front = "shell" \/ BUGGY_OLD_VERDICT THEN "stopping" ELSE "ask"
     /\ UNCHANGED <<front, stopped, again, owed, wrong, ring, typed, keys, theft>>
 StopSelf ==
@@ -193,10 +221,15 @@ StopSelf ==
     /\ wrong' = (wrong \/ (front = "job" /\ ~owed))
     /\ UNCHANGED <<front, again, owed, ring, typed, keys, theft>>
 
-\* Room, or a stop that is on or over.
+\* Room. Is a stop on? Then: has one ended? In this order, since a resume marks before it
+\* lifts.
 Send ==
     /\ pc = "send"
-    /\ pc' = IF (stopped \/ again) /\ ~BUGGY_SENDS_LATE THEN "ask" ELSE "push"
+    /\ pc' = IF BUGGY_SENDS_LATE THEN "push" ELSE IF stopped THEN "ask" ELSE "mark"
+    /\ UNCHANGED <<front, stopped, again, owed, wrong, ring, typed, keys, theft>>
+Mark ==
+    /\ pc = "mark"
+    /\ pc' = IF again THEN "ask" ELSE "push"
     /\ UNCHANGED <<front, stopped, again, owed, wrong, ring, typed, keys, theft>>
 Push ==
     /\ pc = "push"
@@ -233,11 +266,13 @@ WaitEnds ==
     /\ again' = FALSE
     /\ UNCHANGED <<front, stopped, owed, wrong, ring, typed, keys, theft>>
 
-Job  == Ask \/ Decide \/ StopSelf \/ Send \/ Push \/ WaitEnds
-Next == Type \/ StopKey \/ TakeBack \/ Fg \/ FgContinues \/ Bg \/ ShellReads \/ Job \/ Answer \/ HeldAnswer
+Job  == Ask \/ Decide \/ StopSelf \/ Send \/ Mark \/ Push \/ WaitEnds
+Next == \/ (Type \/ StopKey \/ TakeBack \/ Fg \/ ShellReads \/ Job \/ Answer \/ HeldAnswer) /\ UNCHANGED lifting
+        \/ FgContinues \/ Bg \/ End
 
 Spec      == Init /\ [][Next]_vars
 Spec_Live == Spec /\ WF_vars(Job) /\ WF_vars(Answer) /\ WF_vars(HeldAnswer) /\ WF_vars(FgContinues)
+                  /\ WF_vars(End)
 
 NoTheft   == ~theft
 FrontRuns == ~wrong

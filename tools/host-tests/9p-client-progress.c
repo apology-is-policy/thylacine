@@ -47,6 +47,9 @@ static void uart_putdec(u64 n) { (void)n; }
 static int client_run(struct p9_client *c,size_t n,struct p9_dispatch_result *r) {
     (void)c;(void)n;(void)r;fputs("blocking engine reached\n",stderr);exit(1);
 }
+static int client_run_ex(struct p9_client *c,size_t n,struct p9_dispatch_result *r,bool *unsent,bool stop_ends) {
+    (void)unsent;(void)stop_ends;return client_run(c,n,r);
+}
 // A sync op's wait for a free tag is the same blocking engine (sleep, reader
 // election); client_await_tag_locked reaches it only when no tag is free.
 static int client_drain_until_free_tag(struct p9_client *c,struct p9_rpc *rpc) {

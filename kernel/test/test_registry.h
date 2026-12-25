@@ -2720,6 +2720,8 @@ void test_tty_read_stopped_wait_takes_nothing(void);
 void test_tty_read_resume_reaches_a_sleeper(void);
 void test_tty_read_fg_beats_the_stop(void);
 void test_tty_read_stop_beats_the_request(void);
+void test_tty_read_resume_marks_first(void);
+void test_tty_read_a_handler_goes_first(void);
 void test_tty_read_refused_when_nothing_stops(void);
 void test_tty_read_caught(void);
 void test_tty_read_asks_its_own_session(void);

@@ -2575,6 +2575,11 @@ int proc_job_stop_pgrp(u32 pgid);
 //                reads its own notes: it has this one to read.
 // Holds no lock on entry; may sleep.
 int proc_job_read_behind(struct Thread *t, struct Spoor *sp);
+#ifdef KERNEL_TESTS
+// `resume` runs in a resume between the marks and the lift of the stop, under the table lock and
+// the member's threads_lock. `behind` runs in proc_job_read_behind before it takes the table lock.
+void proc_job_hooks_for_test(void (*resume)(struct Proc *m), void (*behind)(struct Thread *t));
+#endif
 
 // #15: proc_job_stop_self -- the SELF job-stop, the STOP disposition of
 // SYS_NOTED(NDFLT). A Proc whose handler received tty:susp and then asked the

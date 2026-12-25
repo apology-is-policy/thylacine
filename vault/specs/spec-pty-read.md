@@ -13,6 +13,7 @@ cfgs:
   - "pty_read_buggy_no_wake_on_cont.cfg -- the wait outlives a continue (BehindStops counterexample)"
   - "pty_read_buggy_sends_late.cfg -- a read that waited for room goes out after a stop it met there (NoTheft counterexample)"
   - "pty_read_buggy_old_verdict.cfg -- the stop acts on the answer from before the lock (FrontRuns counterexample)"
+  - "pty_read_buggy_lifts_first.cfg -- a resume lifts the stop before it leaves its mark (NoTheft counterexample)"
 gate: "any change to who may read a terminal, to where such a read waits, or to what ends that wait -- specs/check-pty-read.sh"
 created: 2026-12-25
 updated: 2026-12-25
@@ -31,8 +32,8 @@ behind. The reader asks whether it is in front, reads without waiting, waits for
 - **JobReads** -- a line typed to a job that goes on reading in front is read.
 - **FrontRuns** -- a read from the background never stops a job that is in front with no continue on its way.
 
-What is queued when `fg` hands the terminal over belongs to the job. The first version called it the shell's, and was red on
-a theft that is none.
+What is queued when `fg` hands the terminal over belongs to the job, and so does what is typed before its continue. The
+model called each the shell's once, and was red on a theft that is none.
 
 ## What it cannot see
 

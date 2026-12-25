@@ -3128,6 +3128,9 @@ static long dev9p_read_tty(struct Spoor *c, struct dev9p_priv *p, void *buf, u32
         // next wait, and one before both has been seen by the question.
         __atomic_store_n(&t->job_continued, false, __ATOMIC_RELEASE);
         if (pts_reader_of(t->proc, c) == PTS_READ_BEHIND) {
+            // A handler goes first: the next stop would put it off until somebody continues
+            // the job, and whoever sent its note may have continued it for that already.
+            if (thread_caught_note_unwinds(t)) return -T_E_INTR;
             int rc = proc_job_read_behind(t, c);
             if (rc != 0) return rc;
             continue;

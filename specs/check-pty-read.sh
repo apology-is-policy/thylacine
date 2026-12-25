@@ -25,7 +25,8 @@ pty_read_buggy_waits_at_server:NoTheft
 pty_read_buggy_asks_once:NoTheft
 pty_read_buggy_no_wake_on_cont:~BehindStops
 pty_read_buggy_sends_late:NoTheft
-pty_read_buggy_old_verdict:FrontRuns"
+pty_read_buggy_old_verdict:FrontRuns
+pty_read_buggy_lifts_first:NoTheft"
 
 run() {  # $1 = cfg basename -> sets RC, LOG and GOT (distinct states)
     LOG="$TMP/$1.log"

@@ -623,7 +623,7 @@ struct Thread {
     u16                note_claim;
     // Has a job stop of this Proc ended since this thread last asked whether it may
     // read its terminal (PTY-DESIGN 4.2)? Set by the resume under p->threads_lock,
-    // before its walk; cleared by the thread, before it asks.
+    // before it lifts the stop; cleared by the thread, before it asks.
     bool               job_continued;
     u8                 _pad_prowl3[3];
 

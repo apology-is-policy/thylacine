@@ -4544,6 +4544,8 @@ struct test_case g_tests[] = {
     { "tty_read.resume_reaches_a_sleeper", test_tty_read_resume_reaches_a_sleeper, false, NULL },
     { "tty_read.fg_beats_the_stop", test_tty_read_fg_beats_the_stop, false, NULL },
     { "tty_read.stop_beats_the_request", test_tty_read_stop_beats_the_request, false, NULL },
+    { "tty_read.resume_marks_first", test_tty_read_resume_marks_first, false, NULL },
+    { "tty_read.a_handler_goes_first", test_tty_read_a_handler_goes_first, false, NULL },
     { "tty_read.refused_when_nothing_stops", test_tty_read_refused_when_nothing_stops, false, NULL },
     { "tty_read.caught", test_tty_read_caught, false, NULL },
     { "tty_read.asks_its_own_session", test_tty_read_asks_its_own_session, false, NULL },

@@ -1429,18 +1429,18 @@ load-bearing invariant is I-9's deferred poll-wake (`cons_poll.tla`), not I-20.
 
 ## pty_read.tla -- whose line it is when a job reads the terminal (2026-12-25, `dec-2026-12-25-background-read`)
 
-Status: **changed after the audit of 2026-12-25 (the wait for room, `fg` in two steps, the second question under the lock)
-and not run since**; before that TLC had all cfgs as claimed, written before the mechanism (PTY-DESIGN 4.2). A server with
+Status: **changed after the two audits of 2026-12-25 (the wait for room, `fg` and the resume in two steps each, the second
+question under the lock) and not run since**; an explicit-state search of the same actions agrees with every row below; before that TLC had all cfgs as claimed, written before the mechanism (PTY-DESIGN 4.2). A server with
 one queue, a shell, a job with one reader.
 
 | Spec | Code |
 |---|---|
 | `Ask` | `pts_reader_of` under `g_pts_lock`, from `dev9p_read` and `dev9p_read_tty` |
 | `Decide` / `StopSelf` | the two halves of `proc_job_read_behind`'s hold of the table lock: `pts_reader_of` again, then the fan of `tty:ttin` |
-| `Send` | `client_stop_ends`, asked before each push: a stop pending, or `job_continued` |
+| `Send` / `Mark` | `client_stop_ends`, asked before each push: a stop pending, then `job_continued` |
 | `Push` / `Answer` | the read with `P9_DATA_NOWAIT` in `dev9p_read_tty`; ptyfs's answer to it |
 | `WaitEnds` | `poll_readable` in `kernel/poll.c`: ready, hung up, or `Thread.job_continued` |
-| `Bg` / `Fg` set `again` | `proc_job_resume_one_locked` sets `job_continued` on every thread and wakes every sleeper |
+| `Begin` / `End` | `proc_job_resume_one_locked`: `job_continued` on every thread, then the stop lifted, then every sleeper woken |
 | a stopped thread does not `Ask` | `proc_stop_sleeper_park` at the top of `dev9p_read_tty`'s loop and at the end of `proc_job_read_behind` |
 | `HeldAnswer` (only under `BUGGY_WAITS_AT_SERVER`) | what ptyfs's `poll_reads` did with a read that waited |
 
@@ -1454,6 +1454,7 @@ one queue, a shell, a job with one reader.
 | `pty_read_buggy_no_wake_on_cont.cfg` | `BehindStops` | violation | -- |
 | `pty_read_buggy_sends_late.cfg` | `NoTheft` | violation | -- |
 | `pty_read_buggy_old_verdict.cfg` | `FrontRuns` | violation | -- |
+| `pty_read_buggy_lifts_first.cfg` | `NoTheft` | violation | -- |
 
 `specs/check-pty-read.sh` checks every verdict.
 
