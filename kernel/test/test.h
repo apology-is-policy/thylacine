@@ -227,6 +227,14 @@ struct Thread *test_kthread_create_for(struct Proc *owner, void (*entry)(void *)
 // run tree. A peer may take it from there, and with it the test's own pinned thread
 // at the switch home; and thread_free refuses a thread a tree has held.
 void test_thread_direct(struct Thread *t);
+// The calling thread as a thread of `p`, until test_back. A switch installs the
+// root of the Proc its thread is in, and nothing installs a kernel thread's own
+// again, so one in between would leave the runner on the page tables of a Proc its
+// test goes on to free. Interrupts stay masked, so no tick makes one, and nothing
+// called in between may sleep.
+struct test_lent { struct Proc *own; irq_state_t irq; };
+struct test_lent test_lend(struct Proc *p);
+void test_back(struct test_lent l);
 u32 test_kthreads_listed(void);
 // The runner's check (test_run_all, after test_dying_sweep). Returns the test
 // that started a thread still running or asleep, with *why saying which, and

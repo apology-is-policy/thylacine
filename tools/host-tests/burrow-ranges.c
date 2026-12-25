@@ -212,6 +212,7 @@ NOT_REACHED(kobj_pci_ref)
 NOT_REACHED(kobj_pci_unref)
 NOT_REACHED(kobj_pci_user_range)
 void spoor_clunk(struct Spoor *c)  { (void)c; FAIL("spoor_clunk was called"); }
+int image_cache_reclaim_dev(int dc, u64 devno) { (void)dc; (void)devno; FAIL("the image cache was asked"); return 0; }
 void spoor_keep(struct Spoor *c)   { (void)c; FAIL("spoor_keep was called"); }
 void spoor_unkeep(struct Spoor *c) { (void)c; FAIL("spoor_unkeep was called"); }
 

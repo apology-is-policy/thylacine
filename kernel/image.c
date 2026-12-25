@@ -24,22 +24,34 @@
 //
 // EVICTION SAFETY (the SMP proof). Eviction picks only an IDLE victim
 // (handle_count==1 [cache-only] && mapping_count==0 [unmapped]). Under
-// g_image_lock both counts of such an entry are STABLE: to add a ref or a
-// mapping a Proc must first image_lookup_or_create (which takes g_image_lock,
-// burrow_ref -> handle_count>=2) THEN burrow_map — and it is locked out of
-// g_image_lock while we evict. So a handle_count==1 entry has NO in-flight
-// mapper, mapping_count cannot rise (only fall via an unmap that does not touch
-// the cache), and the victim — once its slot is cleared under the lock — is
-// reachable by no other path, so the burrow_unref OUTSIDE the lock cannot race a
-// free. Lock order: g_image_lock -> v->lock (burrow_ref/unref take v->lock);
-// never the reverse (the FILE free arm never re-enters the cache — the entry is
-// always detached BEFORE the ref that frees is dropped).
+// g_image_lock such an entry gets no user: to map it a Proc must first
+// image_lookup_or_create (which takes g_image_lock, burrow_ref ->
+// handle_count>=2) THEN burrow_map — and it is locked out of g_image_lock while
+// we evict. A fork's mapping and a fault's pin come only from a mapping that
+// stands, so a handle_count==1 entry has NO in-flight mapper and mapping_count
+// cannot rise.
+//
+// One reference is taken without g_image_lock: the last unmap of an image whose
+// session nobody else holds turns its mapping into a handle, in one hold of
+// v->lock, and drops that handle once it holds no lock
+// (burrow_release_mapping_settled_deferred). The counts are read here one after
+// the other and without v->lock, so {2,0} can be read as {1,0}. The eviction is
+// good all the same: that reference maps nothing and reads no page, the slot is
+// cleared under the lock, so no lookup finds the Burrow again, and which of the
+// two unrefs is the last is decided under v->lock. Only the number that
+// image_cache_reclaim_dev returns can then be one too many.
+//
+// So the victim's burrow_unref OUTSIDE the lock frees at most once. Lock order:
+// g_image_lock -> v->lock (burrow_ref/unref take v->lock); never the reverse (the
+// FILE free arm never re-enters the cache — the entry is always detached BEFORE
+// the ref that frees is dropped).
 
 #include <thylacine/burrow.h>
 #include <thylacine/dev.h>           // Dev.content_versioned
 #include <thylacine/extinction.h>
 #include <thylacine/image.h>
 #include <thylacine/page.h>          // PAGE_SIZE
+#include <thylacine/sched.h>         // sched_loop_offer
 #include <thylacine/spinlock.h>
 #include <thylacine/spoor.h>         // struct Spoor + spoor_clunk + SPOOR_MAGIC + qid
 #include <thylacine/types.h>         // SIZE_MAX
@@ -293,12 +305,13 @@ static u32 image_cache_reclaim(u32 want) {
     u32 freed = 0;
     spin_lock(&g_image_lock);
     while (freed < want) {
-        // The least recently used IDLE entry that still holds pages. Idle
-        // ({1,0}) is STABLE under g_image_lock -- the file header's eviction
-        // proof: a mapper must pass through this lock first -- so the strip
-        // below, under the lock, runs against a map nothing else can reach:
-        // no PTE names its pages (the last mapping's teardown cleared them),
-        // no fault is filling it (a filler holds a handle ref).
+        // The least recently used IDLE entry that still holds pages. An idle
+        // entry ({1,0}) gets no user under g_image_lock -- the file header's
+        // eviction proof: a mapper must pass through this lock first, and the one
+        // reference taken without it touches no page -- so the strip below, under
+        // the lock, runs against a map nothing else can reach: no PTE names its
+        // pages (the last mapping's teardown cleared them), no fault is filling
+        // it (a filler holds a handle ref).
         int victim = -1;
         u64 best = (u64)-1;
         for (int i = 0; i < IMAGE_CACHE_MAX; i++) {
@@ -343,6 +356,7 @@ int image_cache_reclaim_dev(int dc, u64 devno) {
             // Spoor, and then this entry gives nothing back.
             if (spoor_keep_is_last(victims[i]->spoor)) total++;
             burrow_unref(victims[i]);
+            sched_loop_offer(SCHED_LOOP_STRIDE - 1u);   // each may be too short to do it itself
         }
         if (nv < IMAGE_RECLAIM_BATCH) return total;
     }

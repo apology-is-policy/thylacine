@@ -21,6 +21,7 @@ code:
   - usr/lib/pouch/patches/0074-pouch-handle-numbers.patch
   - usr/lib/pouch/patches/0075-pouch-select-answers.patch
   - usr/lib/pouch/patches/0081-pouch-poll-every-descriptor.patch
+  - usr/lib/pouch/patches/0083-pouch-names-through-net-dns.patch
   - usr/pouch-hello/pouch-hello-sockets.c
   - usr/pouch-hello/pouch-hello-poll.c
   - usr/pouch-hello/pouch-hello-pair.c
@@ -190,6 +191,33 @@ A native hypha with a queue of 17 to 32 KiB, handed to a ported program, reads a
 Tests: `tools/test-pouch-pair.py`, the files against a model of a hypha on the host, with 33
 planted faults (with an accepted connection beside the pair); `/bin/pouch-hello-pair` at every boot, between processes. The `ioctl` half is
 in `tools/test-pouch-fstat-ebadf.py`, which runs the real `ioctl.c`.
+
+## Names (0083)
+
+`getaddrinfo` asks `/net/dns` in the caller's own name space (NET-DESIGN 5)
+where musl would send datagrams to the servers of `/etc/resolv.conf`, which this
+system has not, and wait for `127.0.0.1` until it gave up. The numeric forms and
+`/etc/hosts` stay musl's and come first. What `getaddrinfo` answers:
+
+| `/net/dns` | `getaddrinfo` |
+|---|---|
+| lines | the addresses, sorted as musl does |
+| no line | `EAI_NONAME`: a caller may remember it |
+| an error of the write or the read | `EAI_AGAIN`: it may not |
+| not to be opened (a name space without a network) | `EAI_SYSTEM` and the errno |
+| lines that hold no address | `EAI_FAIL` |
+
+`AF_INET6` is `EAI_NODATA` without a question, netd having no such address, and
+a name with a blank is `EAI_NONAME`, a blank being what ends the name in a
+question. A signal's handler runs during the wait, `/net/dns` being a character
+device, and does not end the lookup: the question stays asked and the read is
+made again. `getaddrinfo` is a cancellation point; the
+descriptor goes with a cancelled thread, and is closed by the system call itself:
+`close` is a cancellation point too, and a thread that ends in it has closed
+nothing. The canonical name is the name that was asked, `/net/dns` not telling an
+alias's target. `getnameinfo` gives the number at once
+(`NI_NAMEREQD`: `EAI_NONAME`), netd having no `ptr`. `res_query` and its
+relatives are musl's and still look for a server that is not there.
 
 ## Data structures
 

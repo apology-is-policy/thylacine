@@ -9,7 +9,7 @@ code:
 audit: none
 guarded-by: []
 validated-by: [prose, gate-smp]
-updated: 2026-12-22
+updated: 2026-12-25
 ---
 
 ## Purpose
@@ -1365,3 +1365,9 @@ through `test_probe_lookup`. The guest runner also requires:
 `extinction.tx_wait_waits_out_a_peer_byte`, `vivarium.t1_keeps_guest_registers`.
 
 **Append (2026-10-22).** New test: `dtb.bootargs_whole_words` ([[sub-kernel-dtb]]).
+
+**A test that acts as another Proc.** `test_lend(p)` makes the calling thread a thread of `p` until `test_back`, with
+interrupts masked between them. A switch installs the page-table root of the Proc its thread is in, and nothing installs a
+kernel thread's own again; one tick in such a window left the runner on the tables of a Proc its test then freed, and the
+suite died hundreds of tests later, in one that stored to a user address (S29-483, seen once in ten boots). After
+every test the runner looks at its own root: `RUNNER-OFF-ITS-ROOT` names the test that lost it, and puts it back.

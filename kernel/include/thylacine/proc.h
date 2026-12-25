@@ -1116,6 +1116,13 @@ struct Proc {
     // and never dereferenced.
     struct Thread          *exec_builder;
     struct poll_waiter_list exec_waiters;
+
+    // The login session this Proc was started in: the pid of the session's leader, or 0
+    // for what no login started (IDENTITY-DESIGN 9.9.1). `sid` above is POSIX's and a
+    // program leaves it with setsid; this one it cannot leave. Set where the leader is
+    // armed, unless there is one already, and copied to every child; nothing else writes
+    // it. Under g_proc_table_lock.
+    u32                     login_sid;
 };
 
 #define BIRTH_HOLD_NONE    0u
@@ -1305,8 +1312,10 @@ static inline u32 phenotype_decide(bool crossed_pheno, bool territory_linux) {
 // that makes the child a session leader). When a Proc carrying this flag AND
 // leading its own session (p->sid == p->pid) becomes a zombie,
 // proc_become_zombie_locked terminates the remaining ALIVE members of its
-// session -- the legate-teardown pattern applied to the login session, so
-// logout reclaims the user's session (A-5 decision (3)). Set-once, never
+// session, and whatever else the session started (Proc.login_sid; of a leader within
+// a login's session, only the members, for what left them is the outer login's) -- the
+// legate-teardown pattern applied to the login session, so logout reclaims
+// the user's session (A-5 decision (3)). Set-once, never
 // cleared, NOT propagated by rfork (proc_flags is not copied), so only the
 // armed leader carries it. Bit 19: it was placed above the caught-note
 // sub-field (then 11..17) and the pipe latch (18); PROC_FLAGS_ALL's assert
@@ -1522,8 +1531,9 @@ _Static_assert(__builtin_popcount(PROC_FLAGS_ALL) ==
 // message prose carries only each field's landing RATIONALE. Absolute offsets
 // were deliberately stripped from that prose -- duplicating the number in a
 // comment is what made it go stale here in the first place.
-_Static_assert(sizeof(struct Proc) == 552,
- "struct Proc size: exec's turn appended exec_builder (a pointer) and exec_waiters (a "
+_Static_assert(sizeof(struct Proc) == 560,
+ "struct Proc size: login_sid (a u32, padded to the next 8-byte boundary) at the end: "
+ "552 -> 560. Before that: exec's turn appended exec_builder (a pointer) and exec_waiters (a "
  "16-byte list): 528 -> 552. Before that: the fid share appended fid_payer (a pointer) after account: "
  "520 -> 528. Before that: MM-1 appended account (a pointer) after M8's creation mask "
  "(umask u32, padded to the next 8-byte boundary): 504 -> 520. Before that: "

@@ -358,7 +358,9 @@ struct Burrow {
     // as->lock.
     // Meaningful ONLY while a Burrow sits on such a stack -- {handle:0,map:0},
     // unreachable by any other path, so the write needs no lock; NULL always
-    // otherwise. This is the teardown twin of #193 (which hoisted the mmap
+    // otherwise. (Or a cached image whose session nobody else holds, with a handle
+    // reference of the stack's own. No second stack takes it: a drop pushes at a
+    // handle count of 1 only, and this reference makes it 2.) This is the teardown twin of #193 (which hoisted the mmap
     // success-path construction-handle unref outside the lock for the same
     // reason). Freeing inline was the pre-D-3 norm because every detachable
     // Burrow's free was non-sleeping (ANON free_pages); D-3 put a 9P-backed
@@ -761,6 +763,8 @@ bool burrow_release_mapping_freed(struct Burrow *v);
 // Burrow (or NULL) WITHOUT freeing; the caller, once it has dropped as->lock,
 // frees it here. Together they keep the FILE arm's sleeping spoor_clunk off the
 // locked teardown path (the twin of #193). See the deferred_free_next field.
+// An image that only the image cache holds, of a session nobody can open again, comes
+// back the same way, alive and with a handle reference, for the cache to let go here.
 // Frees `v` and every Burrow chained behind it on deferred_free_next (B-1a': a
 // range detach drops several last refs in one locked pass and hands back the
 // chain). NULL-safe; unlinks as it goes.
@@ -810,7 +814,8 @@ void burrow_charge_record(struct Burrow *v, const struct Proc *p, u32 pages);
 // burrow_unref_settled*: handle drop. Qualifies iff this drop frees the region.
 // burrow_release_mapping_settled_deferred: mapping drop, DEFERRED (D-3c F1,
 // above) -- returns the now-dead Burrow without freeing it, for a caller
-// holding as->lock to free after the unlock. Qualifies iff this drop
+// holding as->lock to free after the unlock (or an image the cache should let go,
+// with a handle reference: burrow_free_deferred takes both). Qualifies iff this drop
 // frees the region OR it is the payer's last mapping and the region survives
 // elsewhere (the payer's own detach must settle then, because the surviving
 // foreign mapping cannot name the payer): shared out, or with no handle on it;

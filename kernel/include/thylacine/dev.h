@@ -494,8 +494,15 @@ struct Dev {
     // open (the image cache; spoor_keep): whatever c holds stops counting
     // against whoever opened it (ARCH 21.12 part 7). At most once for a Spoor,
     // on the thread that dropped the reference, and before c's close.
-    // NULL-permitted. May take a leaf lock; never sleeps.
+    // NULL-permitted. May sleep, as a close may: with c's session left to the cache
+    // alone, the cache closes what it keeps of it (unheld, below).
     void           (*handover)(struct Spoor *c);
+
+    // unheld(c) -- does nothing but the image cache hold c's session, so that nobody can
+    // open a file of it any more? Then an image of it is not kept past its last unmap
+    // (ARCH 21.12 part 7). NULL-permitted: a NULL slot is never unheld. Read under a
+    // Burrow's lock: takes none, never sleeps. Never goes back to false for good.
+    bool           (*unheld)(struct Spoor *c);
 
     // File locks (B-3h; ARCH 9.6.11). The lock state lives in the file's
     // server; these slots only forward to it. The first four are NULL-permitted

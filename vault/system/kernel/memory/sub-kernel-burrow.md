@@ -123,6 +123,15 @@ the `out_free` out-parameter every teardown path must thread and must never drop
 locked pass), NULL-safe, unlinking as it goes. One count runs through the chain, so many
 small Burrows offer the CPU as often as one large one (`long_loops.small_burrows`).
 
+**An image nobody can open again is not kept (2026-12-25).** When a drop leaves the image cache's
+own hold as the only one, on a file whose session nothing else holds (`Dev.unheld`, asked under
+`v->lock` by `burrow_only_cached_locked`), the cache is asked to let it go ([[sub-kernel-image]]). A
+handle's drop asks itself, once it holds no lock. A mapping's drop cannot: the cache's lock comes before
+the Burrow's, and the file's close may sleep. So it takes a handle reference and comes back on the same
+stack as a dead Burrow does, alive, and `burrow_free_deferred` drops that reference, which asks. What
+reports a freed region (`burrow_release_mapping_freed`, `vma_free_deferred`'s `out_freed`) therefore looks
+whether the Burrow handed back is dead, and not only whether there is one.
+
 **Charge attribution** is `burrow_charge_record` plus the settled drops —
 `burrow_unref_settled` / `burrow_unref_settled_in` and
 `burrow_release_mapping_settled_deferred`, which settle the record inside the

@@ -48,7 +48,9 @@
 #include "../arch/arm64/mmu.h"        // R12-vaddr: USER_VA_TOP for burrow_map upper bound
 #include <thylacine/addrspace.h>     // LINEAGE L-4a: addrspace_charge_pages for the populate charge
 #include <thylacine/cow.h>           // LINEAGE L-4b: the per-page COW share count
+#include <thylacine/dev.h>           // Dev.unheld
 #include <thylacine/extinction.h>
+#include <thylacine/image.h>         // image_cache_reclaim_dev
 #include <thylacine/memaccount.h>
 #include <thylacine/mmio_handle.h>   // P4-Ic1: kobj_mmio_ref/unref for MMIO Burrows
 #include <thylacine/dma_handle.h>    // P4-Ic5b1b: kobj_dma_ref/unref for DMA Burrows
@@ -423,7 +425,9 @@ void burrow_keep_spoor(struct Burrow *v) {
     if (!v || v->magic != VMO_MAGIC || v->type != BURROW_TYPE_FILE || !v->spoor)
         extinction("burrow_keep_spoor of no live FILE BURROW");
     if (v->spoor_kept) extinction("burrow_keep_spoor twice");
-    // The caller's handle reference keeps v from its free, which alone reads this.
+    // Read by the free and by burrow_only_cached_locked. The caller's handle reference
+    // keeps v from the first, and beside the cache's own it keeps the second from asking:
+    // that one looks at a count of 1 only.
     v->spoor_kept = true;
     spoor_keep(v->spoor);
 }
@@ -1316,10 +1320,10 @@ void burrow_acquire_mapping(struct Burrow *v) {
 // burrow_release_mapping_settled_deferred; this is it with no payer, plus the
 // inline free its non-deferred contract promises.
 bool burrow_release_mapping_freed(struct Burrow *v) {
-    struct Burrow *dead = burrow_release_mapping_settled_deferred(v, NULL, false, false, NULL);
-    if (dead)
-        burrow_free_internal(dead);
-    return dead != NULL;
+    struct Burrow *owed = burrow_release_mapping_settled_deferred(v, NULL, false, false, NULL);
+    bool freed = owed && burrow_handle_count(owed) == 0;
+    burrow_free_deferred(owed);
+    return freed;
 }
 
 #ifdef KERNEL_TESTS
@@ -1330,7 +1334,8 @@ void burrow_release_mapping(struct Burrow *v) { (void)burrow_release_mapping_fre
 // same burrow_free_internal every unref/release-mapping funnels into -- but at
 // a point where NO lock is held, so a sleeping teardown is legal. The {0,0}
 // state was established under v->lock by burrow_release_mapping_settled_deferred
-// and nothing else can reach the Burrow, so no re-check is needed.
+// and nothing else can reach the Burrow, so no re-check is needed. One that came with a
+// handle reference is alive: that reference's drop asks the image cache to let it go.
 // One count for the chain, a Burrow counting for a page: many small ones are as long.
 void burrow_free_deferred(struct Burrow *v) {
     size_t put = 0;
@@ -1339,7 +1344,8 @@ void burrow_free_deferred(struct Burrow *v) {
             extinction("burrow_free_deferred of corrupted BURROW (double free?)");
         struct Burrow *n = v->deferred_free_next;
         v->deferred_free_next = NULL;
-        burrow_free_counted(v, &put);
+        if (burrow_handle_count(v) > 0) burrow_unref(v);
+        else                            burrow_free_counted(v, &put);
         sched_loop_offer(put++);
         v = n;
     }
@@ -1388,6 +1394,20 @@ static u32 burrow_charge_claim_locked(struct Burrow *v, const struct AddrSpace *
     return 0;
 }
 
+// Under v->lock, after a drop: is the cache's own hold on this image all that is left,
+// on a file of a session nobody can open again (Dev.unheld)? Then no lookup will find it,
+// and the cache is asked to let it go. The session's last holder reads these counts once
+// it is gone (attached_let_go): the fences make one of the two see the other.
+static bool burrow_only_cached_locked(const struct Burrow *v) {
+    if (v->type != BURROW_TYPE_FILE || v->handle_count != 1 || v->mapping_count != 0 ||
+        !v->spoor_kept)
+        return false;
+    const struct Dev *d = v->spoor->dev;
+    if (!d || !d->unheld) return false;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return d->unheld(v->spoor);
+}
+
 // AS-R9: the settled handle drop. The decrement, the dual-counter free decision
 // and the charge claim all run in ONE hold of v->lock, so no other holder can
 // interleave between "this drop was not the last" and the settlement of the
@@ -1415,10 +1435,15 @@ bool burrow_unref_charged(struct Burrow *v, struct burrow_charge *out) {
         v->charge_as_id = 0;
         v->charge_pages = 0;
     }
+    bool let_go = !should_free && burrow_only_cached_locked(v);
+    int  dc     = let_go ? v->spoor->dc    : 0;
+    u64  devno  = let_go ? v->spoor->devno : 0;
     spin_unlock(&v->lock);
 
     if (should_free)
         burrow_free_internal(v);
+    else if (let_go)
+        (void)image_cache_reclaim_dev(dc, devno);
     return should_free;
 }
 
@@ -1465,6 +1490,10 @@ struct Burrow *burrow_release_mapping_settled_deferred(struct Burrow *v,
     bool settles = should_free || (last && (v->handle_count == 0 || v->shared_out));
     u32  refund  = settles ? burrow_charge_claim_locked(v, payer) : 0;
     if (whole && last) refund += (u32)burrow_backing_pages(v->size);
+    // The cache cannot be asked from here: its lock comes before this one, and the file's
+    // close may sleep. A handle reference carries the question to burrow_free_deferred.
+    bool let_go = !should_free && burrow_only_cached_locked(v);
+    if (let_go) v->handle_count++;
     spin_unlock(&v->lock);
     // A payer's record goes back here too, like every other charge, and not with the free:
     // that comes after the hold, and may be another call's to do (a fork's, a longer
@@ -1472,7 +1501,7 @@ struct Burrow *burrow_release_mapping_settled_deferred(struct Burrow *v,
     if (should_free && v->payer_record) burrow_payer_release(v);
 
     if (out_refund) *out_refund = refund;
-    return should_free ? v : NULL;
+    return should_free || let_go ? v : NULL;
 }
 
 // =============================================================================
@@ -2411,9 +2440,10 @@ size_t burrow_get_size(const struct Burrow *v) {
 // it holds an EXTERNAL lock that makes the value stable, plus a ref-discipline
 // argument for why no untracked party can bump it. image.c is the one
 // production caller and it has both: under g_image_lock, handle_count == 1
-// means the cache's own ref is the only one, because an in-flight mapper would
+// means that nobody maps the image or is about to, because an in-flight mapper would
 // hold >= 2 (it takes its ref before mapping), so {1, 0} really is an idle
-// image and evicting it is safe -- the I-36 eviction-safety proof, audited.
+// image and evicting it is safe -- the I-36 eviction-safety proof in image.c's
+// header, which names the one reference that this reading can miss.
 // State the precondition, not the prohibition: a flat "never" here would send
 // the next reader to "fix" correct code.
 int burrow_handle_count(const struct Burrow *v) {

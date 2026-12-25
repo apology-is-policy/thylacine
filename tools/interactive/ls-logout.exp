@@ -1,0 +1,94 @@
+#!/usr/bin/expect -f
+# A logout ends all that the login's session started, also a program that has left the session.
+# Such a one could read what the next person types at the login, and one that kept the home
+# kept it open, and with it every later login waiting.
+set ::env(THYLACINE_ACCEL) hvf
+source [file join [file dirname [info script]] lib.exp]
+
+# How many leavers there are. ps's rows end with its own name, so its end is certain.
+proc leavers {when want} {
+    lc_send "ps --beacon=never | grep ALIVE; echo rows-$when-end"
+    set n 0
+    set shell 0
+    set row [format {[0-9]+ +[0-9]+ +(debug-child|ut) |[\r\n]rows-%s-end} $when]
+    lc_within 30 {
+        -re $row {
+            if {[string match *end $expect_out(0,string)]} {
+                # The last of them.
+            } elseif {$expect_out(1,string) eq "ut"} {
+                incr shell; exp_continue
+            } else {
+                incr n; exp_continue
+            }
+        }
+        -re {EXTINCTION:} { lc_extinction_fail "extinction in ps ($when)" }
+        timeout           { lc_fail "no end of ps ($when)" }
+        eof               { lc_fail "qemu exited in ps ($when)" }
+    }
+    if {$shell == 0} { lc_fail "ps names no shell, so it says nothing of the rest ($when)" }
+    if {$n != $want} { lc_fail "$n programs outside the session, not $want ($when)" }
+    lc_step "$n programs outside the session ($when)"
+}
+
+# A line of the login's dialogue. TOOK first: it says who else was reading.
+proc login_says {pat what} {
+    lc_within 30 {
+        -re {TOOK ([^\r\n]*)[\r\n]} { lc_fail "a program of the session before was given what was typed at the login: $expect_out(1,string) ($what)" }
+        -ex $pat          { }
+        -re {EXTINCTION:} { lc_extinction_fail "extinction at the login ($what)" }
+        timeout           { lc_fail "the login did not say '$pat' ($what)" }
+        eof               { lc_fail "qemu exited at the login ($what)" }
+    }
+}
+
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+leavers "before" 0
+
+lc_send "debug-child leaver drop"
+lc_expect_re {LEFT[\r\n]} "a program leaves the session and lets the home go"
+leavers "drop" 1
+lc_send "exit"
+# Between two attempts nobody holds the console, so the second one is what a reader would get.
+foreach attempt {first second third} {
+    login_says "Thylacine login: " "$attempt attempt"
+    lc_raw_send "michael\r" "a name, $attempt attempt"
+    login_says "password: " "$attempt attempt"
+    lc_raw_send "not-the-passphrase\r" "a wrong passphrase, $attempt attempt"
+    login_says "login incorrect" "$attempt attempt"
+}
+lc_login michael correct-horse-battery-staple-v1
+leavers "after-drop" 0
+
+lc_send "debug-child leaver keep"
+lc_expect_re {LEFT[\r\n]} "a program leaves the session with the home"
+leavers "keep" 1
+lc_send "exit"
+login_says "reaping the home proxy" "the logout"
+login_says "Thylacine login: " "the login after a program that kept the home"
+lc_raw_send "\r" "an empty name, for a new prompt"
+lc_login michael correct-horse-battery-staple-v1
+leavers "after-keep" 0
+
+# No program is left of these two sessions, but the kernel kept the files of what was run from
+# the home: of a program that had ended, and of one that the logout ended.
+foreach {leg lines said} {
+    "a program that was run from the home" {
+        "cp /bin/echo /home/michael/e"
+        "/home/michael/e RAN-AND-ENDED | tr A-Z a-z"
+    } ran-and-ended
+    "a program from the home still running" {
+        "cp /bin/sleep /home/michael/s"
+        "/home/michael/s 1000 &"
+        "echo RUNS-ON | tr A-Z a-z"
+    } runs-on
+} {
+    foreach line $lines { lc_send $line }
+    lc_expect $said $leg
+    lc_send "exit"
+    login_says "reaping the home proxy" $leg
+    login_says "login: logout: dek evicted" $leg
+    lc_login michael correct-horse-battery-staple-v1
+}
+lc_pass "a logout ends what has left its session: the console and the home are free"
+lc_quit

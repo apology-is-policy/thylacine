@@ -1,0 +1,314 @@
+pouch boundary-line patch 0083 - a host's name is netd's to resolve.
+
+musl asks the name servers of /etc/resolv.conf over UDP. There is no such file: names are
+netd's (NET-DESIGN 5), and a program sees the network that its name space shows it. So
+getaddrinfo asked a server on this machine that does not exist, and gave up after five seconds.
+
+  src/network/lookup_name.c   The question goes to /net/dns: the name in, one address a line
+      out. No line is EAI_NONAME, which callers remember for a while; an error, that is
+      nobody who could say, is EAI_AGAIN. No /net and no descriptor left are EAI_SYSTEM. There
+      are no search domains, and IPv6 alone is EAI_NODATA at once: netd has no such address.
+  src/network/getnameinfo.c   An address stays a number, at once: /net/dns answers no question
+      about one.
+
+res_query and its relatives still go to the servers of /etc/resolv.conf.
+
+Witness: tools/test-pouch-net.py (tools/host-tests/netd/src/pouch.rs, a_program_finds_a_host on).
+
+diff -ruN a/src/network/getnameinfo.c b/src/network/getnameinfo.c
+--- a/src/network/getnameinfo.c
++++ b/src/network/getnameinfo.c
+@@ -8,13 +8,9 @@
+ #include <arpa/inet.h>
+ #include <net/if.h>
+ #include <ctype.h>
+-#include <resolv.h>
+ #include "lookup.h"
+ #include "stdio_impl.h"
+ 
+-#define PTR_MAX (64 + sizeof ".in-addr.arpa")
+-#define RR_PTR 12
+-
+ static char *itoa(char *p, unsigned x) {
+ 	p += 3*sizeof(int);
+ 	*--p = 0;
+@@ -25,23 +21,6 @@
+ 	return p;
+ }
+ 
+-static void mkptr4(char *s, const unsigned char *ip)
+-{
+-	sprintf(s, "%d.%d.%d.%d.in-addr.arpa",
+-		ip[3], ip[2], ip[1], ip[0]);
+-}
+-
+-static void mkptr6(char *s, const unsigned char *ip)
+-{
+-	static const char xdigits[] = "0123456789abcdef";
+-	int i;
+-	for (i=15; i>=0; i--) {
+-		*s++ = xdigits[ip[i]&15]; *s++ = '.';
+-		*s++ = xdigits[ip[i]>>4]; *s++ = '.';
+-	}
+-	strcpy(s, "ip6.arpa");
+-}
+-
+ static void reverse_hosts(char *buf, const unsigned char *a, unsigned scopeid, int family)
+ {
+ 	char line[512], *p, *z;
+@@ -109,22 +88,11 @@
+ 	__fclose_ca(f);
+ }
+ 
+-static int dns_parse_callback(void *c, int rr, const void *data, int len, const void *packet, int plen)
+-{
+-	if (rr != RR_PTR) return 0;
+-	if (__dn_expand(packet, (const unsigned char *)packet + plen,
+-	    data, c, 256) <= 0)
+-		*(char *)c = 0;
+-	return 0;
+-	
+-}
+-
+ int getnameinfo(const struct sockaddr *restrict sa, socklen_t sl,
+ 	char *restrict node, socklen_t nodelen,
+ 	char *restrict serv, socklen_t servlen,
+ 	int flags)
+ {
+-	char ptr[PTR_MAX];
+ 	char buf[256], num[3*sizeof(int)+1];
+ 	int af = sa->sa_family;
+ 	unsigned char *a;
+@@ -134,16 +102,11 @@
+ 	case AF_INET:
+ 		a = (void *)&((struct sockaddr_in *)sa)->sin_addr;
+ 		if (sl < sizeof(struct sockaddr_in)) return EAI_FAMILY;
+-		mkptr4(ptr, a);
+ 		scopeid = 0;
+ 		break;
+ 	case AF_INET6:
+ 		a = (void *)&((struct sockaddr_in6 *)sa)->sin6_addr;
+ 		if (sl < sizeof(struct sockaddr_in6)) return EAI_FAMILY;
+-		if (memcmp(a, "\0\0\0\0\0\0\0\0\0\0\xff\xff", 12))
+-			mkptr6(ptr, a);
+-		else
+-			mkptr4(ptr, a+12);
+ 		scopeid = ((struct sockaddr_in6 *)sa)->sin6_scope_id;
+ 		break;
+ 	default:
+@@ -155,18 +118,8 @@
+ 		if (!(flags & NI_NUMERICHOST)) {
+ 			reverse_hosts(buf, a, scopeid, af);
+ 		}
+-		if (!*buf && !(flags & NI_NUMERICHOST)) {
+-			unsigned char query[18+PTR_MAX], reply[512];
+-			int qlen = __res_mkquery(0, ptr, 1, RR_PTR,
+-				0, 0, 0, query, sizeof query);
+-			query[3] = 0; /* don't need AD flag */
+-			int rlen = __res_send(query, qlen, reply, sizeof reply);
+-			buf[0] = 0;
+-			if (rlen > 0) {
+-				if (rlen > sizeof reply) rlen = sizeof reply;
+-				__dns_parse(reply, rlen, dns_parse_callback, buf);
+-			}
+-		}
++		/* pouch: netd names no address (/net/dns has no such question), and musl's own
++		 * would go to a name server that is not there. */
+ 		if (!*buf) {
+ 			if (flags & NI_NAMEREQD) return EAI_NONAME;
+ 			inet_ntop(af, a, buf, sizeof buf);
+diff -ruN a/src/network/lookup_name.c b/src/network/lookup_name.c
+--- a/src/network/lookup_name.c
++++ b/src/network/lookup_name.c
+@@ -10,7 +10,6 @@
+ #include <unistd.h>
+ #include <pthread.h>
+ #include <errno.h>
+-#include <resolv.h>
+ #include "lookup.h"
+ #include "stdio_impl.h"
+ #include "syscall.h"
+@@ -98,139 +97,53 @@
+ 	return cnt ? cnt : badfam;
+ }
+ 
+-struct dpc_ctx {
+-	struct address *addrs;
+-	char *canon;
+-	int cnt;
+-	int rrtype;
+-};
++/* pouch: names are netd's to resolve (docs/NET-DESIGN.md 5). The question goes to a file in
++ * the caller's own name space, one address a line comes back, and none for a name that does
++ * not exist. Whether nobody could say is an error of its own: callers remember the other. */
+ 
+-#define RR_A 1
+-#define RR_CNAME 5
+-#define RR_AAAA 28
+-
+-#define ABUF_SIZE 4800
+-
+-static int dns_parse_callback(void *c, int rr, const void *data, int len, const void *packet, int plen)
++/* close() may itself be the end of a cancelled thread, and then nothing was closed. */
++static void hang_up(void *fd)
+ {
+-	char tmp[256];
+-	int family;
+-	struct dpc_ctx *ctx = c;
+-	if (rr == RR_CNAME) {
+-		if (__dn_expand(packet, (const unsigned char *)packet + plen,
+-		    data, tmp, sizeof tmp) > 0 && is_valid_hostname(tmp))
+-			strcpy(ctx->canon, tmp);
+-		return 0;
+-	}
+-	if (ctx->cnt >= MAXADDRS) return 0;
+-	if (rr != ctx->rrtype) return 0;
+-	switch (rr) {
+-	case RR_A:
+-		if (len != 4) return -1;
+-		family = AF_INET;
+-		break;
+-	case RR_AAAA:
+-		if (len != 16) return -1;
+-		family = AF_INET6;
+-		break;
+-	}
+-	ctx->addrs[ctx->cnt].family = family;
+-	ctx->addrs[ctx->cnt].scopeid = 0;
+-	memcpy(ctx->addrs[ctx->cnt++].addr, data, len);
+-	return 0;
++	__syscall(SYS_close, *(int *)fd);
+ }
+ 
+-static int name_from_dns(struct address buf[static MAXADDRS], char canon[static 256], const char *name, int family, const struct resolvconf *conf)
++static int name_from_net(struct address buf[static MAXADDRS], char canon[static 256], const char *name, int family)
+ {
+-	unsigned char qbuf[2][280], abuf[2][ABUF_SIZE];
+-	const unsigned char *qp[2] = { qbuf[0], qbuf[1] };
+-	unsigned char *ap[2] = { abuf[0], abuf[1] };
+-	int qlens[2], alens[2], qtypes[2];
+-	int i, nq = 0;
+-	struct dpc_ctx ctx = { .addrs = buf, .canon = canon };
+-	static const struct { int af; int rr; } afrr[2] = {
+-		{ .af = AF_INET6, .rr = RR_A },
+-		{ .af = AF_INET, .rr = RR_AAAA },
+-	};
++	char got[MAXADDRS * sizeof "255.255.255.255" + 1], *p, *z;
++	size_t l = strlen(name), n = 0, i;
++	ssize_t r;
++	int fd, cnt = 0;
+ 
+-	for (i=0; i<2; i++) {
+-		if (family != afrr[i].af) {
+-			qlens[nq] = __res_mkquery(0, name, 1, afrr[i].rr,
+-				0, 0, 0, qbuf[nq], sizeof *qbuf);
+-			if (qlens[nq] == -1)
+-				return 0;
+-			qtypes[nq] = afrr[i].rr;
+-			qbuf[nq][3] = 0; /* don't need AD flag */
+-			/* Ensure query IDs are distinct. */
+-			if (nq && qbuf[nq][0] == qbuf[0][0])
+-				qbuf[nq][0]++;
+-			nq++;
+-		}
+-	}
++	/* A final dot asks for the name as it stands, as every question here does. */
++	if (name[l-1] == '.') l--;
++	if (!l || name[l-1] == '.') return EAI_NONAME;
++	/* In a question a blank ends the name. */
++	for (i=0; i<l; i++) if ((unsigned char)name[i] <= ' ') return EAI_NONAME;
++	memcpy(canon, name, l);
++	canon[l] = 0;
++	/* netd has no address of another kind. */
++	if (family == AF_INET6) return EAI_NODATA;
+ 
+-	if (__res_msend_rc(nq, qp, qlens, ap, alens, sizeof *abuf, conf) < 0)
+-		return EAI_SYSTEM;
+-
+-	for (i=0; i<nq; i++) {
+-		if (alens[i] < 4 || (abuf[i][3] & 15) == 2) return EAI_AGAIN;
+-		if ((abuf[i][3] & 15) == 3) return 0;
+-		if ((abuf[i][3] & 15) != 0) return EAI_FAIL;
++	if ((fd = open("/net/dns", O_RDWR|O_CLOEXEC)) < 0) return EAI_SYSTEM;
++	pthread_cleanup_push(hang_up, &fd);
++	while ((r = write(fd, canon, l)) < 0 && errno == EINTR);
++	while (r > 0 && n < sizeof got - 1) {
++		r = pread(fd, got+n, sizeof got - 1 - n, n);
++		if (r > 0) n += r;
++		/* The question stays asked when a signal ends the wait for its answer. */
++		else if (r < 0 && errno == EINTR) r = 1;
+ 	}
++	pthread_cleanup_pop(1);
++	if (r < 0) return EAI_AGAIN;
+ 
+-	for (i=nq-1; i>=0; i--) {
+-		ctx.rrtype = qtypes[i];
+-		if (alens[i] > sizeof(abuf[i])) alens[i] = sizeof abuf[i];
+-		__dns_parse(abuf[i], alens[i], dns_parse_callback, &ctx);
++	got[n] = 0;
++	for (p=got; cnt < MAXADDRS && (z=strchr(p, '\n')); p=z+1) {
++		*z = 0;
++		if (__lookup_ipliteral(buf+cnt, p, AF_INET) == 1) cnt++;
+ 	}
+-
+-	if (ctx.cnt) return ctx.cnt;
+-	return EAI_NODATA;
++	return n && !cnt ? EAI_FAIL : cnt;
+ }
+ 
+-static int name_from_dns_search(struct address buf[static MAXADDRS], char canon[static 256], const char *name, int family)
+-{
+-	char search[256];
+-	struct resolvconf conf;
+-	size_t l, dots;
+-	char *p, *z;
+-
+-	if (__get_resolv_conf(&conf, search, sizeof search) < 0) return -1;
+-
+-	/* Count dots, suppress search when >=ndots or name ends in
+-	 * a dot, which is an explicit request for global scope. */
+-	for (dots=l=0; name[l]; l++) if (name[l]=='.') dots++;
+-	if (dots >= conf.ndots || name[l-1]=='.') *search = 0;
+-
+-	/* Strip final dot for canon, fail if multiple trailing dots. */
+-	if (name[l-1]=='.') l--;
+-	if (!l || name[l-1]=='.') return EAI_NONAME;
+-
+-	/* This can never happen; the caller already checked length. */
+-	if (l >= 256) return EAI_NONAME;
+-
+-	/* Name with search domain appended is setup in canon[]. This both
+-	 * provides the desired default canonical name (if the requested
+-	 * name is not a CNAME record) and serves as a buffer for passing
+-	 * the full requested name to name_from_dns. */
+-	memcpy(canon, name, l);
+-	canon[l] = '.';
+-
+-	for (p=search; *p; p=z) {
+-		for (; isspace(*p); p++);
+-		for (z=p; *z && !isspace(*z); z++);
+-		if (z==p) break;
+-		if (z-p < 256 - l - 1) {
+-			memcpy(canon+l+1, p, z-p);
+-			canon[z-p+1+l] = 0;
+-			int cnt = name_from_dns(buf, canon, canon, family, &conf);
+-			if (cnt) return cnt;
+-		}
+-	}
+-
+-	canon[l] = 0;
+-	return name_from_dns(buf, canon, name, family, &conf);
+-}
+-
+ static const struct policy {
+ 	unsigned char addr[16];
+ 	unsigned char len, mask;
+@@ -331,7 +244,7 @@
+ 	if (!cnt) cnt = name_from_numeric(buf, name, family);
+ 	if (!cnt && !(flags & AI_NUMERICHOST)) {
+ 		cnt = name_from_hosts(buf, canon, name, family);
+-		if (!cnt) cnt = name_from_dns_search(buf, canon, name, family);
++		if (!cnt) cnt = name_from_net(buf, canon, name, family);
+ 	}
+ 	if (cnt<=0) return cnt ? cnt : EAI_NONAME;
+ 
