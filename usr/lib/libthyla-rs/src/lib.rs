@@ -1030,6 +1030,8 @@ pub const T_CAP_POST_SERVICE: u64 = 1 << 13; // elevated /srv posting, propagate
 // (STALK-DESIGN 5.2 / D8). joey -> login -> the per-user home proxy; the
 // user's shell is deliberately NOT given it.
 pub const T_CAP_TCB_DIAL: u64        = 1 << 14;
+/// Fork-grantable: writes `/ctl/power` (docs/POWER-DESIGN.md).
+pub const T_CAP_POWER: u64           = 1 << 15;
 pub const T_CAP_JIT: u64             = 1 << 11;  // elevation-only; code-Burrow creation (I-42)
 pub const T_CAP_AUDIO_GRAPH: u64     = 1 << 12;  // elevation-only; Nocturne whole-sink authority (I-46; NOCTURNE.md 6.8)
 

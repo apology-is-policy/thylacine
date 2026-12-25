@@ -1429,6 +1429,18 @@ void test_devctl_counters_gated(void);         // IMPERIUM 11.3 item 10: owner/s
 void test_devctl_procs_rows_whole(void);       // a /ctl/procs row is committed whole
 void test_devctl_procs_snapshot(void);        // /ctl/procs: one rendering per open file
 void test_devctl_backs_no_mapping(void);      // /ctl: no mapping keeps a snapshot
+void test_power_words(void);
+void test_power_right(void);
+void test_power_hangup_ends_sessions(void);
+void test_power_login_died(void);
+void test_power_no_session_after(void);
+void test_power_no_spawn_after(void);
+void test_power_home_is_marked(void);
+void test_power_first_end_stands(void);
+void test_power_keeper(void);
+void test_power_poll(void);
+void test_power_starting(void);
+void test_power_file(void);
 void test_dev_mapping_is_opt_in(void);        // vote 113: only dev9p + devramfs map
 void test_devctl_read_memory_format(void);
 void test_devctl_read_devices_format(void);
