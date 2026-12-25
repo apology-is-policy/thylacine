@@ -6,7 +6,7 @@ title: "poll — one thread waiting on N readiness sources"
 code: ["kernel/poll.c", "kernel/include/thylacine/poll.h", "kernel/test/test_poll.c"]
 audit: hard
 guarded-by: [inv-i9]
-validated-by: [spec-poll, spec-poll-walk, spec-poll-owed, spec-poll-defer, spec-tsleep, gate-smp]
+validated-by: [spec-poll, spec-poll-due, spec-poll-walk, spec-poll-owed, spec-poll-defer, spec-tsleep, gate-smp]
 locks: [lock-poll-list, lock-rendez, lock-wait, lock-timerwait]
 created: 2026-08-01
 updated: 2026-12-25
@@ -45,7 +45,9 @@ client's lock are deferred past it (Concurrency below).
   timer's: the next pass samples, and only the clock says that the call timed out. A due time is
   cleared with its hook, so a time that no longer holds bounds no later park. The contract on the
   object: name the time only while it is ahead and the object is not ready, and walk the list when it
-  moves. `/dev/seat` and a PCI interrupt endpoint use it. `specs/poll_due.tla` is owed.
+  moves EARLIER. A later time (a renewed seat deadline, a PCI ticket put back for a retry) or none
+  owes no walk: the park ends at the old time, for nothing, and the next pass names the new one.
+  `/dev/seat` and a PCI interrupt endpoint use it ([[spec-poll-due]]).
 
 - `sys_poll_for_proc(p, kfds, nfds, timeout_ms)` → count of pollfds
   with `revents != 0`, or -1 (bad args). `timeout_ms < 0` blocks

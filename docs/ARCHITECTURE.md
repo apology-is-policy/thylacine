@@ -5165,7 +5165,7 @@ A poll takes nothing: the count or the ticket stays until WAIT takes it, and onl
 
 *The wake comes from an interrupt handler.* It is the only one that does. A hook list has no bound (the walk goes in batches because of that), and a handler cannot walk one with interrupts masked. So an interrupt handle takes the hook of one `poll` call at a time, as it takes one WAIT. A second call gets `POLLERR` for the entry; the same handle twice in one call is one hook.
 
-*Readiness that falls due.* A ticket may be held back by the clock (100 us for a retry, 1 ms for the cooldown of a storm), and a seat's phase ends at a deadline that the kernel applies at the next call. No producer signals either. So a `.poll` that finds a time instead of an event names it (`poll_waiter_due`), and the park ends at the earliest of those times, the retry timer and the call's own deadline. The end of such a park is a wake like any other: the next pass samples, and only the clock says whether the call has timed out (`specs/poll_due.tla`).
+*Readiness that falls due.* A ticket may be held back by the clock (100 us for a retry, 1 ms for the cooldown of a storm), and a seat's phase ends at a deadline that the kernel applies at the next call. No producer signals either. So a `.poll` that finds a time instead of an event names it (`poll_waiter_due`), and the park ends at the earliest of those times, the retry timer and the call's own deadline. The object walks its list when the time moves earlier; a later time costs one wake for nothing. The end of such a park is a wake like any other: the next pass samples, and only the clock says whether the call has timed out (`specs/poll_due.tla`).
 
 `poll` is an audit-trigger surface (§25.4): the wakeup race between a thread parking on multiple fds and the poll-hook list lifetime are classic missed-wakeup / use-after-free sources. `specs/poll.tla` proves missed-wakeup-freedom across N fds (I-9), no-stale-hook, and no-spurious-zero; the spec is mandated before merge.
 
@@ -5609,6 +5609,7 @@ impl (spec-first re-enabled 2026-09-07; clean + `imperium_buggy_straggler` /
 | `specs/burrow.tla` | P2/P3 | Dual refcount + mapping lifecycle (I-7) |
 | `specs/9p_client.tla` | P4/P5 | Tag uniqueness (I-10), fid lifecycle (I-11), flow control |
 | `specs/poll.tla` | P5; the re-arm 2026-09-21; re-registration + death/stop, audit round 4 | Missed-wakeup-freedom across N fds (I-9); no stale hook; `poll` returns 0 only at its deadline (`NoSpuriousZero`) -- readiness a LEVEL, a flag a HINT; a dying or stopped poller is not held by a producer's noise (`DeathTerminates`, `StopHonoured`) |
+| `specs/poll_due.tla` | 2026-12-25, `dec-2026-12-25-pollable-waits` | Readiness that falls due by the clock (I-9): no park outlasts a time an object named (`NoMissedDue`) or the call's deadline (`DeadlineKept`); the end of a park is a wake, never the timeout (`NoSpuriousZero`); a time does not outlive its pass (`ParkIsAhead`). A walk is owed only when a time moves earlier |
 | `specs/pipe.tla` | P5 | Pipe two-direction wait/wake (I-9 specialized) |
 | `specs/tsleep.tla` | P5 | Deadline-bounded Rendez sleep |
 | `specs/corvus.tla` | P5 | Key-agent session/identity/elevation protocol |

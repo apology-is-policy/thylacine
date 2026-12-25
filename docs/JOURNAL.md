@@ -22,6 +22,22 @@ needed the operator.
 
 
 ---
+## 2026-12-25 (corona, 12:49Z-12:56Z): the model of a time that nobody announces
+
+Branch corona/pollable-waits. Opus 5.6. `specs/poll_due.tla`, owed by the two entries below: one poll call, two
+objects, a clock. Four clean cfgs, one red on purpose, seven with a planted fault, each red by the property it names
+(TLC, one worker, 166,168 and 208,609 distinct states). It was written after the code, which SPEC-POLICY allows
+here; it is in `specs/check-poll.sh`, and that script as a whole has not been run since.
+
+- **The contract I had written down was not the one the code keeps.** `poll.h` said an object walks its hook list
+  when its time moves, and the first model said so too and was clean. Reading each place that sets such a time against the
+  model's `Move` found two that do not walk: SEAT_RENEW, and the retry of a PCI ticket. Both only ever move the
+  time later. The model now allows that and is still clean; an earlier time without a walk is red. So the code
+  was sound and the comment too strong. A clean model whose rule is stronger than the code's proves nothing about
+  the code.
+- **Owed:** as below, less this model.
+
+---
 ## 2026-12-25 (corona, 12:26Z-12:44Z): Lictor sleeps
 
 Branch corona/pollable-waits. Opus 5.6. The user of the entry below: both of Lictor's threads sleep in poll. The

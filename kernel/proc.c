@@ -2589,8 +2589,8 @@ static struct poll_owed        g_seat_news = { .list = &g_seat_watchers };
 
 static void proc_seat_fail_locked(void);
 
-// The phase, its deadline, the generation, the frame, the mask or the compositor
-// has changed. The walk begins when the table lock is released.
+// The phase, the generation, the frame, the mask or the compositor has changed, or
+// the deadline is earlier. The walk begins when the table lock is released.
 static void seat_moved_locked(void) {
     proc_wake_or_owe(&g_seat_news);
 }
@@ -3587,6 +3587,7 @@ int proc_seat_op(struct Proc *p, u32 op, struct seat_message *m) {
     if (op == SEAT_RENEW && service && g_seat.phase == SEAT_QUIESCING) {
         if (now >= g_seat.quiesce_limit) goto done;
         u64 renewed = now + SEAT_QUIESCE_NS;
+        // Never earlier, so no walk is owed (specs/poll_due.tla Move).
         g_seat.deadline = renewed < g_seat.quiesce_limit ? renewed : g_seat.quiesce_limit;
         rc = 0; goto status;
     }

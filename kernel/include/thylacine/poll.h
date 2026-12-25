@@ -345,8 +345,9 @@ bool poll_waiter_list_register_sole(struct poll_waiter_list *l,
 // at `ns` on the timer_now_ns timebase, and no producer will say so (a ticket
 // held back, a deadline applied when next asked). The park then ends by `ns`,
 // and the pass after it samples again. Name it only while it is ahead and the
-// object is not ready; walk the list when it moves. A NULL `pw` is a pass that
-// will not park (specs/poll_due.tla).
+// object is not ready; walk the list when it moves earlier. A later time, or none,
+// owes no walk: the park ends at the old one, for nothing. A NULL `pw` is a pass
+// that will not park (specs/poll_due.tla).
 static inline void poll_waiter_due(struct poll_waiter *pw, u64 ns) {
     if (pw && (pw->due_ns == 0 || ns < pw->due_ns)) pw->due_ns = ns ? ns : 1;
 }

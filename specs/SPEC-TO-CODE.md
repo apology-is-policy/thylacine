@@ -1180,6 +1180,40 @@ hook. The batching itself is `poll_walk.tla`'s. Clean counts re-pinned in the
 vault note from the 2026-10-27 run (poll 22276, poll_armfail 461108, ...);
 check-poll.sh does not pin them.
 
+## poll_due.tla -- readiness that falls due (2026-12-25, `dec-2026-12-25-pollable-waits`)
+
+Status: **TLC all cfgs as claimed (2026-12-25), written after the mechanism.** One
+poller, two objects, a clock. An object is ready at a time that nobody announces, so
+`.poll` names it and the park ends there. No kernel test has run in a guest yet.
+
+| Spec | Code |
+|---|---|
+| `Ask(o)` (sample, hook and time in one step) | `pci_irq_ready_locked` under `rendez.lock` (from `kobj_irq_poll`); `proc_seat_poll` under `g_proc_table_lock`; both call `poll_waiter_due` |
+| a last pass names no time | `poll_waiter_due` with a NULL `pw` |
+| `Begin` (hooks off, times cleared) | `poll_unhook_all` in `kernel/poll.c`, then `poll_expired` |
+| `Park` / `ParkEnd` | `poll_first_due` and the two comparisons before `tsleep_noteintr` in `sys_poll_for_proc_spoors` |
+| `WakeClock` goes round | the loop: whatever `tsleep` returned, the next pass samples |
+| `Deliver`, `Move` to an earlier time (a walk) | `kobj_irq_wake` after a dispatch; `seat_moved_locked` |
+| `Move` to a later time (no walk) | the retry arm of `pci_irq_complete`; SEAT_RENEW in `proc_seat_op` |
+| `Drop` (no walk) | COMPLETE that re-arms; a seat phase that ends |
+
+| Config | Checked | Result | Distinct |
+|---|---|---|---|
+| `poll_due.cfg` (DEADLINE = 3) | safety | clean | 166168 |
+| `poll_due_notimeout.cfg` (poll(-1)) | safety | clean | 208609 |
+| `poll_due_liveness.cfg` | safety + `TimedReturns` + `DueReturns` | clean | 166168 |
+| `poll_due_liveness_notimeout.cfg` | safety + `DueReturns` | clean | 208609 |
+| `poll_due_clock_wakes.cfg` | `ClockNeverHelps` | red on purpose | -- |
+| `poll_due_buggy_ignored.cfg` / `_ignored_live.cfg` | `NoMissedDue` / `DueReturns` | violation | -- |
+| `poll_due_buggy_is_timeout.cfg` | `NoSpuriousZero` | violation | -- |
+| `poll_due_buggy_no_walk_earlier.cfg` | `NoMissedDue` | violation | -- |
+| `poll_due_buggy_replaces.cfg` | `DeadlineKept` | violation | -- |
+| `poll_due_buggy_last.cfg` | `NoMissedDue` | violation | -- |
+| `poll_due_buggy_kept.cfg` | `ParkIsAhead` | violation | -- |
+
+The first version had every move of a time walk the list, as `poll.h` said. The code
+does not walk for a later one, and the model shows that it need not.
+
 ## poll_walk.tla — the poll chunk P-a/P-b (operator vote 12, 2026-10-27; spec-first)
 
 Status: **spec landed 49c3e034b; mechanism 73fc51435; TLC all cfgs as claimed
