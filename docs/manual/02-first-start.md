@@ -75,7 +75,7 @@ right.
 
 | Message | Meaning |
 | --- | --- |
-| `recovery failed (bad phrase, unknown user, or rate-limited)` | The name or the phrase is wrong, or it was wrong five times since the system was started. After five times, start the machine again. Nothing was changed. |
+| `recovery failed (bad phrase, unknown user, or rate-limited)` | The name or the phrase is wrong, or it was wrong five times within a minute. After five times, wait a minute and try again. Nothing was changed. |
 | `recovery not finished: the new keys could not be saved.` | The disk refused a write. The recovery phrase in hand remains valid. Try the new passphrase first, then the old one. |
 | `recovery not confirmed: corvus gave no whole answer.` | Whether the reset took place is not known. Try the new passphrase first, then the old one. The recovery phrase in hand may no longer be valid. |
 | `Another program is reading the keyboard.` | A program of an earlier session still reads the console. The new passphrase and the phrase that was shown are saved already. Write the words down and switch the machine off. |

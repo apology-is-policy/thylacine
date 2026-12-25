@@ -35,6 +35,7 @@
 #define PL011_DR    0x000
 #define PL011_FR    0x018
 #define PL011_FR_TXFF  (1u << 5)   // TX FIFO full / busy
+#define PL011_FR_BUSY  (1u << 3)   // a character is still in the shift register
 
 // A-4c-1: RX-side register layout (ARM DDI 0183 PrimeCell PL011 TRM).
 #define PL011_FR_RXFE     (1u << 4)    // RX FIFO empty
@@ -197,6 +198,11 @@ void uart_test_tx_stall(bool on) {
 bool uart_test_tx_stalled(void) {
     return __atomic_load_n(&g_uart_tx_test_stalled, __ATOMIC_RELAXED);
 }
+
+static uint32_t g_uart_tx_waits_out;   // the waits of uart_tx_drain_sync that a stall ended
+uint32_t uart_test_tx_waits_out(void) {
+    return __atomic_load_n(&g_uart_tx_waits_out, __ATOMIC_RELAXED);
+}
 #endif // KERNEL_TESTS
 
 // True once the TX FIFO has fully drained to the wire.
@@ -258,7 +264,7 @@ void uart_putc(char c) {
 // and this hangs the boot -- the regression guard for the wiring, not just the
 // bound arithmetic. Lives in uart.c for access to the static base + PL011 offsets
 // (the #101 g_thread_switch_test_window_ns precedent: a test-only hook in a
-// production file).
+// production file). uart_tx_drain_sync on the same region has to end and say false.
 bool uart_selftest_tx_bounded(void) {
     // scratch[16] covers offsets 0x000..0x03c -- enough for uart_putc, which
     // touches only FR (0x18) + DR (0x00). Sizing is load-bearing on the IRQ mask
@@ -274,9 +280,10 @@ bool uart_selftest_tx_bounded(void) {
     irq_state_t s = spin_lock_irqsave(NULL);
     pl011_base = (uintptr_t)scratch;
     uart_putc('x');                          // MUST terminate via the bound
+    bool drained = uart_tx_drain_sync();     // likewise
     pl011_base = saved;
     spin_unlock_irqrestore(NULL, s);
-    return scratch[PL011_DR / 4] == 0xdeadu; // true iff the byte was dropped (DR untouched)
+    return scratch[PL011_DR / 4] == 0xdeadu && !drained; // the byte was dropped (DR untouched)
 }
 #endif // KERNEL_TESTS
 
@@ -389,10 +396,24 @@ static void uart_tx_init(void) {
 // calls this BEFORE its own direct-DR dump so pre-crash ring output is not lost,
 // and it must stay bounded for the same reason uart_putc is (HX-I: a dying
 // machine runs IRQ-masked and must never spin unboundedly).
-void uart_tx_drain_sync(void) {
-    for (uint32_t i = 0; i < UART_TX_SPIN_MAX_ITERS; i++) {
-        if (uart_tx_fifo_empty()) return;
+#define UART_TX_DRAIN_MAX_NS (50ull * 1000ull * 1000ull)   // 32 characters at 9600 baud take 34 ms
+
+bool uart_tx_drain_sync(void) {
+#ifdef KERNEL_TESTS
+    if (uart_test_tx_stalled()) {
+        __atomic_fetch_add(&g_uart_tx_waits_out, 1u, __ATOMIC_RELAXED);
+        return false;
     }
+#endif
+    uint64_t t0 = 0;   // as in uart_putc_wire: the clock governs once there is one
+    for (uint32_t i = 0; i < UART_TX_SPIN_MAX_ITERS; i++) {
+        uint32_t fr = mmio_read32(pl011_base, PL011_FR);
+        if ((fr & (PL011_FR_TXFE | PL011_FR_BUSY)) == PL011_FR_TXFE) return true;
+        uint64_t now = timer_now_ns();
+        if (t0 == 0) t0 = now;
+        else if (now - t0 >= UART_TX_DRAIN_MAX_NS) return false;
+    }
+    return false;
 }
 
 void uart_puts(const char *s) {

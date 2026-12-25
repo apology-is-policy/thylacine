@@ -8,10 +8,8 @@
 // and stores the conduit (HVC vs SMC); psci_cpu_on() issues the
 // CPU_ON_64 call to wake a secondary at a given entry-point PA.
 //
-// At v1.0 this is enough to wake secondaries to a per-CPU init loop.
-// CPU_OFF / SUSPEND / SYSTEM_RESET / SYSTEM_OFF are not used by the
-// kernel itself; halcyon and a future post-v1.0 powerdown chunk
-// would extend this.
+// psci_system_off() and psci_system_reset() end the machine (kernel/power.c).
+// CPU_OFF and SUSPEND are not used.
 
 #ifndef THYLACINE_PSCI_H
 #define THYLACINE_PSCI_H
@@ -64,5 +62,11 @@ bool psci_is_ready(void);
 // CPU state and may return ON_PENDING / ALREADY_ON. Caller should
 // serialize bring-up requests.
 int psci_cpu_on(u64 target, u64 entry_point, u64 context_id);
+
+// Switch the machine off, or start it anew. From any CPU; the others are not
+// asked. Neither returns when the firmware does it: a return is its refusal, a
+// negative PSCI code, PSCI_NOT_SUPPORTED too when there is no conduit.
+int psci_system_off(void);
+int psci_system_reset(void);
 
 #endif // THYLACINE_PSCI_H
