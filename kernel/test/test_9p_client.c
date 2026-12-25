@@ -8098,10 +8098,11 @@ void test_9p_client_full_fid_slot_wait_stop_parks(void) {
 
 // A write as long as the session's longest frame, on its own thread.
 #define RW_MSIZE (128u * 1024u)
-static struct { u32 fid, count, accepted; const u8 *data; int rc; } g_rwop;
+static struct { u32 fid, count, accepted; const u8 *data; int rc; u64 free_before; } g_rwop;
 
 static void rw_run(void *arg) {
     (void)arg;
+    g_rwop.free_before = phys_free_pages();     // past what the thread itself took
     g_rwop.rc = p9_client_write(fx_client(), g_rwop.fid, 0, g_rwop.count, g_rwop.data,
                                 &g_rwop.accepted);
 }
@@ -8191,7 +8192,9 @@ void test_9p_client_waiting_sender_holds_nothing(void) {
                                       : "with a tag alone it waits for room");
         TEST_EXPECT_EQ(early, 0ull, "nothing sent");
         TEST_EXPECT_EQ(held, (u64)(TP_POOL - (room_first ? 0u : 1u)), "it holds no tag");
-        TEST_ASSERT(free1 + RW_MSIZE / PAGE_SIZE / 2 > free0, "and no copy of its frame");
+        const u64 half = RW_MSIZE / PAGE_SIZE / 2;
+        TEST_ASSERT(free0 + half > g_rwop.free_before, "lacking both, it holds no copy of its frame");
+        TEST_ASSERT(free1 + half > g_rwop.free_before, "nor lacking one");
         TEST_ASSERT(!killed && g_rwop.rc == 0, "with both it is sent and answered");
         TEST_EXPECT_EQ(sent, 1ull, "once");
         TEST_EXPECT_EQ(g_rwop.accepted, RW_MSIZE - 23u, "as long as the session allows");
