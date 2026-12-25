@@ -21,26 +21,26 @@ TMP=$(mktemp -d) || exit 1
 trap 'rm -rf "$TMP"' EXIT
 
 # clean: cfg, expected distinct states ("-" = do not pin)
-CLEAN="send_room:-
-send_room_relay:-
-send_room_torn:-
-send_room_flush:-
-send_room_torn_flush:-
-send_room_given_back:-
-send_room_tight_ends:-"
+CLEAN="send_room:170671
+send_room_relay:155719
+send_room_torn:103526
+send_room_flush:29736
+send_room_torn_flush:35767
+send_room_given_back:107522
+send_room_tight_ends:110357"
 
 # buggy: cfg, invariant that must be the one reported, distinct states at the
 # halt (deterministic under -workers 1; "-" = do not pin)
-BUGGY="send_room_buggy_ask_apart:PushFits:-"
+BUGGY="send_room_buggy_ask_apart:PushFits:1321"
 
 # temporal: cfg, the property that must be the one reported, expected distinct
 # states ("-" = do not pin)
-TEMPORAL="send_room_tight:SyncProgress:-
-send_room_buggy_reply_only:SyncProgress:-
-send_room_buggy_pump_blocks:SyncProgress:-
-send_room_buggy_to_the_end:SyncProgress:-
-send_room_buggy_reader_deaf:SyncProgress:-
-send_room_buggy_flush_deaf:FlushProgress:-"
+TEMPORAL="send_room_tight:SyncProgress:28299
+send_room_buggy_reply_only:SyncProgress:6638
+send_room_buggy_pump_blocks:SyncProgress:6622
+send_room_buggy_to_the_end:SyncProgress:7443
+send_room_buggy_reader_deaf:SyncProgress:7520
+send_room_buggy_flush_deaf:FlushProgress:30384"
 
 # All of them first; the verdicts below read what each left. No trace specs: their
 # names have a resolution of one second, which runs side by side would share.

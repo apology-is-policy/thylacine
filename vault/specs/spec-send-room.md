@@ -8,8 +8,8 @@ cfgs:
   - "send_room.cfg -- clean: INVARIANTS TypeOK + Cleared + RingHolds + PushFits + TagsHold; PROPERTY SyncProgress -- a thread that wants to send does, or is stopped for good or dies; three threads, two of them with large frames, one async op that may never be answered, a ring of 4 units, 3 tags; every reply may come in two parts"
   - "send_room_relay.cfg -- clean, with a server that answers a large request only once it has read a small one"
   - "send_room_torn.cfg -- clean, with a server that stops inside the reply to a large request until it has read a small one; 4 tags"
-  - "send_room_flush.cfg -- clean, PROPERTY FlushProgress too: a note interrupts a call whose reply the server holds, and its Tflush goes, or its answer came, or its thread left; a ring of 3 units"
-  - "send_room_torn_flush.cfg -- clean, FlushProgress too: a note interrupts a call whose reply comes in two parts, before, between and after them; a ring of 3 units"
+  - "send_room_flush.cfg -- clean, PROPERTY FlushProgress too: a note interrupts a call whose reply the server holds, and its Tflush goes, or its answer came, or its thread left; a ring of 3 units, one send for each thread"
+  - "send_room_torn_flush.cfg -- clean, FlushProgress too: a note interrupts a call whose reply comes in two parts, before, between and after them; a ring of 3 units, one send for each thread"
   - "send_room_given_back.cfg -- clean: 2 tags, one of which another thread holds and gives back with no reply"
   - "send_room_tight_ends.cfg -- clean: a ring that one large frame fills, and small senders that stop in the end"
   - "send_room_tight.cfg -- temporal, violated as accepted: SyncProgress fails when small senders never stop, for there is no queue (ARCH 21.13 part 7)"
@@ -64,9 +64,9 @@ the end, and `send_room_tight.cfg` shows where there never is.
 | `PushFits` | `client_push_locked`: a push refused after room was seen ends the session |
 
 Checker: `specs/check-send-room.sh` (each cfg's verdict by name, the counts pinned). TLC 2.19 on
-thyla-pi, 2026-12-25, distinct states: clean @send_room@; relay @send_room_relay@; torn @send_room_torn@; flush @send_room_flush@;
-torn_flush @send_room_torn_flush@; given_back @send_room_given_back@; tight_ends @send_room_tight_ends@; tight @send_room_tight@; ask_apart @send_room_buggy_ask_apart@; reply_only @send_room_buggy_reply_only@;
-pump_blocks @send_room_buggy_pump_blocks@; to_the_end @send_room_buggy_to_the_end@; reader_deaf @send_room_buggy_reader_deaf@; flush_deaf @send_room_buggy_flush_deaf@.
+thyla-pi, 2026-12-25, distinct states: clean 170,671; relay 155,719; torn 103,526; flush 29,736;
+torn_flush 35,767; given_back 107,522; tight_ends 110,357; tight 28,299; ask_apart 1,321; reply_only 6,638;
+pump_blocks 6,622; to_the_end 7,443; reader_deaf 7,520; flush_deaf 30,384.
 Runtime regressions: ask_apart, `9p_client.slot_wait_asks_for_room_again` and
 `9p_client.room_wait_comes_before_the_build`; reply_only,
 `9p_srvconn_transport.backpressured_send_wakes_on_room` and its spoor twin; pump_blocks, their
