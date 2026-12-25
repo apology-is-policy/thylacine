@@ -1167,6 +1167,16 @@ static void client_frame_pushed_locked(struct p9_client *c, const u8 *frame, siz
     if (p9_session_mark_sent(&c->session, tag)) client_send_progress_signal(c);
 }
 
+// The room that a frame of `bytes` needs was seen, in this hold of c->lock: what
+// the push checks its frame against, in a kernel with tests.
+static void client_room_seen_locked(struct p9_client *c, size_t bytes) {
+#ifdef KERNEL_TESTS
+    c->room_asked = bytes;
+#else
+    (void)c; (void)bytes;
+#endif
+}
+
 // Push the frame just built in c->out_buf. Its sender asked for its size in this
 // hold of c->lock (client_await_frame_locked) and no frame is built before that
 // and left for later, so nobody copies one and out_buf is free again when this
@@ -1243,9 +1253,7 @@ static int client_await_frame_locked(struct p9_client *c, enum p9_grow how,
         const bool tag  = p9_session_tag_room(&c->session, how);
         const bool room = p9_transport_send_ready(&c->transport, bytes, NULL);
         if (tag && room) {
-#ifdef KERNEL_TESTS
-            c->room_asked = bytes;
-#endif
+            client_room_seen_locked(c, bytes);
             return 0;
         }
         if (!may_wait)           return -P9_E_AGAIN;
@@ -1368,15 +1376,18 @@ static int client_await_slot_locked(struct p9_client *c, bool exempt) {
 // lock hold. Either wait may drop the lock, so each is asked again after the
 // other's wait.
 static int client_await_walk_locked(struct p9_client *c, bool exempt, size_t vary) {
+    const size_t bytes = client_frame_most(c, vary);
     for (;;) {
         int e = client_await_send_locked(c, vary);
         if (e != 0) return e;
         e = client_await_slot_locked(c, exempt);
         if (e != 0) return e;
         if (p9_session_has_free_tag(&c->session) &&
-            p9_transport_send_ready(&c->transport, client_frame_most(c, vary), NULL) &&
-            p9_session_slot_room(&c->session, exempt) == P9_SLOT_FREE)
+            p9_transport_send_ready(&c->transport, bytes, NULL) &&
+            p9_session_slot_room(&c->session, exempt) == P9_SLOT_FREE) {
+            client_room_seen_locked(c, bytes);   // the slot's wait let others push
             return 0;
+        }
     }
 }
 
@@ -1440,9 +1451,7 @@ static int client_flush_wait(struct p9_client *c, struct p9_rpc *rpc) {
             if (flen > 0) {
                 // While my owner waits, the op may still act on its fid.
                 p9_session_flush_owner_waits(&c->session, rpc->tag, true);
-#ifdef KERNEL_TESTS
-                c->room_asked = P9_TFLUSH_LEN;
-#endif
+                client_room_seen_locked(c, P9_TFLUSH_LEN);
                 // From here the demux applies my reply on arrival. A push that
                 // broke the session has marked rpc dead, which client_wait answers.
                 if (client_push_locked(c, (size_t)flen) == 0) rpc->flushing = true;
