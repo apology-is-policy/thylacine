@@ -22,6 +22,29 @@ needed the operator.
 
 
 ---
+## 2026-12-25, from 11:08Z (leda): each CPU's stock holds single pages alone
+
+Sixteenth run, on Opus 5.6. The work is on `one-stock` (over `room-first`), this branch carries the journal alone. The operator's vote: the per-CPU stock of 2 MiB blocks goes, the single pages stay.
+
+**The change is small** (5a991da38 scripture, b556f59be code): one magazine for each CPU, order 0. A larger block comes from the buddy and is back there when it is freed. The last try before a refusal stays, since one parked page keeps the block around it from merging.
+
+**The tests were harder than the code, and were wrong four times.**
+- The test for the last try had used the parked halves of a 4 MiB block and lost its premise. Its first new form freed 1024 single pages: any thread that took one meanwhile and kept it would have turned it red. Found by reading.
+- Three tries were to cure that (f92082714), and the commit said they did. The audit (round 27: 0 P0, 0 P1, 0 P2, 6 P3) showed that they did not: the count of free pages at the end lay outside the tries. Its harness ran the real allocator on the host with a peer that takes one page at each possible moment: 969 of 972 red.
+- The new test, that a big block is never parked, looked at 2 MiB alone. A stock for any other order went unseen.
+- The cure of these two (9e1734d31) opened a hole of its own. A planted fault that takes eight blocks for one had been red and turned green: the first try filled the stock, and the second then saw one block go for one asked. Only running all the faults again, after a change to the tests alone, showed it. Each try starts with the stocks empty now (eb251fbdc).
+
+**The host model** of the magazines built the source from before the lock with today's header, which no longer fits it; it takes both from one commit now. The audit found that it left out any function it did not know, without a word. It refuses such a source, and it has a leg for a last try that empties its own CPU's stock alone.
+
+**An older fault came out with it** (1ea39d3e3): a small allocation dropped its caller's word that it can do without, so it could send the page allocator round all CPUs under a cache's lock. It cost speed alone. No test can see it, since a slab is one page and the difference shows only with the buddy empty.
+
+**What was run.** The whole boot on the Pi, 3025 of 3025, at eb251fbdc; six planted faults, each red by its own test; the host model with ten legs under ThreadSanitizer, two clean and eight red.
+
+**Merged meanwhile:** the socket branch at 20da3b33f and main at 009551e66 into the follow-ups (`leda-next` 52f71647f), nothing of the kernel among it. Main reports the operator's answer to vote 230, so the socket branch lands next and the follow-ups after it.
+
+**Open.** The follow-ups' own bake, boot and 50 SMP boots, once the socket branch is on main; `room-first` and `one-stock` behind them.
+
+---
 ## 2026-12-25, from 04:55Z (leda): a 9P request waits for room before it is built
 
 Fifteenth run, on Opus 5.6. The work is on `room-first` (59b3ced21, over `leda-next` 7e7f3f2c9), not booted and not finished; this branch carries the journal alone. B-4's kernel follow-ups still wait for the operator's answer to main's vote 230.
