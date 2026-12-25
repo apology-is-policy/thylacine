@@ -946,6 +946,43 @@ capabilities, and have it allocate there. The gate would have to ask whether the
 debugger's own or below it. I-39 is binding, so that is the operator's to decide; until then a program
 that is confined against its will needs a namespace without `/proc`, which is what a container has.
 
+### Step (f), not built: a limit on what a program allocates for itself
+
+Section 10 puts class-aware allocation in MM-2. After (e) a `CLASS_ALLOC` limit refuses what a server
+allocates for a program by voucher, and nothing refuses what the program takes itself: its page budget and the
+pool are asked, its account is not. A session or a sandbox is therefore confined by address space
+and not as one. The step is small, because one function charges every page of the pool to its
+account (`alloc_user_pages_for`), and its callers all have a refusal already, the pool's. Three charges
+stand beside it: a thread's pages and a child account's page (`CLASS_META`), and a program's own device
+memory (`dma_create_body` without a voucher).
+
+What it must be:
+
+- **Only a limit that somebody set is asked**, at every level, as in (e). A chain without one is charged as
+  now, with no lock. A limit binds the system's programs as well; exemption is from the pool.
+- **Used and reserved are held against the limit together, in one step.** A voucher's reservation and a
+  program's own page must not both see the last room. Refused at one level, nothing is charged at any.
+- **The pool is asked last**, since a charge that finds it full reclaims first.
+- **A refusal is the pool's refusal to the caller**: `-ENOMEM`, or for a page fault what section 8
+  leaves as it is, the end of the program.
+
+**The open question is where the tree lock is taken, and it is the operator's.** Most of these allocations are
+made with no lock held. A page fault, a fork's copy of the page map, the page tables and an attach
+allocate under the address space's lock, and section 6 says that no account lock is taken there: set the
+pages aside first, then take the lock, then settle. A fault does not know beforehand whether it takes one page
+or six (a map node, up to three tables). Set the most aside, and two threads near the limit refuse
+each other for pages that neither will use, and a refused fault ends the program. Set aside exactly
+what is needed, and the fault has to run, find out, let go and run again.
+
+1. *Ask under the address space's lock (recommended).* The tree lock is a leaf: a few loads and adds for
+   at most 16 levels, interrupts off, nothing allocated and no lock taken inside, so no order can
+   turn round. It is exact, and only a program under a limit pays for it. Section 6's sentence would then say:
+   never under a Burrow or driver lock, and under an address space's only for this charge.
+2. *Keep the rule.* The fault runs with a purse of exactly the pages it was found to need, once more for each. Exact
+   as well; more code in the fault path, and a second run for each page near a limit and far from it.
+3. *Counters without a lock*, level by level, undone when a higher one refuses. No lock at all, and a small charge
+   can be refused because a large one that will be undone stands there for a moment. Not exact.
+
 ## 17. MM-2c: vouchers
 
 Section 16's step (c), of section 5's contract and section 13's interface (votes 47, 48 and 77).

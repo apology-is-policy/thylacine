@@ -22,6 +22,81 @@ needed the operator.
 
 
 ---
+## 2026-12-24 (corona, 22:48Z-22:57Z): GPU buffers are paid for too
+
+The Mac was aux's again. corona/fund-weave is at 66b27c9a8, and nothing of this has booted.
+
+- **tapestryd's lines for a GPU buffer and for a guest ring take the word** that a surface's lines take.
+  One voucher pays for buffer after buffer, so the answer for a voucher that has too little left had to
+  be one of its own: ENOMEM, where a buffer's other refusals from the kernel are EIO.
+- **Mesa's client, which is what almost every GPU program uses, does its half in patch 0026.** The first
+  shape made a new voucher when the server said the old one was short. That is wrong twice: ENOMEM is
+  also the device's own answer, and a create that the device refused has spent the voucher without
+  saying so. So the client counts a buffer off before the answer, whatever it will be. It may count
+  too much and never too little, and the close gives the rest back.
+- **No Mesa tree is needed to test it.** The series creates the client's files, so
+  tools/test-warp-client.py makes them from the patches and runs them against the kernel's own rounding
+  function: 236 checks, ten planted faults, each red for its own reason, two seconds on every build.
+- **What is not shown.** The server's proof (`warp-prove fund`) needs a GL host and an image baked here.
+  Mesa's half is in no archive until the archives are built again, on a rented builder, which is the
+  operator's to spend; 0026 was applied to the files the series makes and not to a whole Mesa tree.
+
+Open: the same as below, less GPU buffers, plus those two runs.
+
+---
+## 2026-12-24 (corona, 22:30Z-22:45Z): SDL pays too, and what a limit still does not bind
+
+The Mac was aux's throughout, so nothing of this has booted. corona/fund-weave is at ffdc6e9c8.
+
+- **The merge with main's next branch, once more** (fb9ff14a5, outside the tree): a mapping of an eager
+  block has a descriptor of its own there, chosen by the block's type, and mine keeps a claim in the
+  wide one. Such a block can be shared in and so be claimed, so main's descriptor gets the claim's
+  field and one function knows both. 291 objects, 182 faults plant, registry 3001. This time every file
+  that both sides touch was compared, my change alone against my change on top of theirs: a clean
+  automatic merge says nothing about where a hunk went.
+- **DOSBox's and Quake's windows were still the compositor's cost.** SDL's backend speaks the display
+  protocol in C, by itself. It names a voucher now, rule for rule as the native library does, and a
+  host test on every build holds the two ends to one word and one size (seven mutants, each red for
+  its own reason). Its first clean run failed: the client compared with a bare -11, which is EAGAIN here
+  and not on the machine that ran the test. The seven reds before that said nothing, and were run again.
+- **A probe that reads a shared account has to say only what its neighbours cannot change.** My first
+  check in sdl-probe wanted exact figures, and a session's programs share one account: it would have
+  failed now and then for somebody else's window. It waits for a settled state and asks for bounds.
+- **My stand-in guest was wrong three times** before the scenario was: a canonical terminal that never saw a
+  carriage return, a one-line `expect` whose arms read as a flag, bash changing the terminal at each
+  read. A Python guest gave the same seven answers three times over.
+- **What a limit does not bind yet:** what a program allocates for itself. Section 10 asks for it, and none
+  of the steps (a) to (e) has it. It is a small step with one real question, whether the tree lock may
+  be taken under an address space's lock, which section 6 forbids. The document has the three forms
+  and which one I would take (section 16, step (f)). Not built: the rule is the operator's.
+
+Open: the first boot of (c) to (e), the use in a guest (W/q56.sh, its judgement tried with stand-in
+tools), GPU buffers, and a bound for lines that name no voucher.
+
+---
+## 2026-12-24 (corona, 22:08Z-22:28Z): limits refuse, and the first program that pays
+
+The memory accounts are whole in the tree (2bf4e84a2, registry 2946): what a fork shares needs no claim
+of its own (44ef91fc0), and a claim past a limit is refused. Neither these two steps nor the vouchers
+have booted; the Mac was others' all this time.
+
+- **Writing the ABI's record down found a gap.** The vault's lint asked for six mirrors and the change
+  note had three. In reading the other three it showed that no header told a programmer what
+  `ACCOUNT_CHILD` does to its caller since the limits bind: nobody can debug it again. All three
+  languages say it now. Its callers today are login, sealed before, joey and a probe, and a child does
+  not inherit the seal.
+- **The merge with main's next branch was rehearsed again** (df8ce18da, outside the tree): six code
+  conflicts for four, a drop that settles by "is this the space's last mapping of the block" beside my
+  batch of what is freed and owed, struct Proc at 560 bytes. It compiles and 182 faults plant. An hour
+  later main's review replaced that part of theirs (fb9ff14a5), so vma.c has to be read once more.
+- **The use is written, on a branch of its own** (corona/fund-weave, d5e1dc154): a program pays for the
+  pixels it has the compositor allocate, by one more word on the ctl line, and no program changes. The
+  one hard place was a hidden pane that comes back at another size: the compositor allocates at the size
+  of that moment, and who pays has to know it first. It now refuses, tells the size, and offers again after
+  the acknowledgement. Host tests with nine planted faults, one of which lived at first: the test's size
+  wrapped around to another huge number. In the guest: not run.
+
+---
 ## 2026-12-24 (corona, 21:32Z-22:06Z): the claims' first boot, and a kernel that was not the one I had built
 
 The committed half of the memory accounts (who can keep shared memory alive, counted once per account)
