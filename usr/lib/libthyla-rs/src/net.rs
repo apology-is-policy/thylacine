@@ -294,10 +294,7 @@ impl TcpStream {
     /// Write what fits now, `WouldBlock` if nothing does. For a program that must go on
     /// reading while it writes, or gives up after a time: poll for POLLOUT in between.
     pub fn try_write(&mut self, buf: &[u8]) -> Result<usize> {
-        let fd = self.data.as_raw_fd() as i64;
-        let now = ninep::P9_DATA_NOWAIT as i64;
-        let rc = unsafe { t_pwrite(fd, buf.as_ptr(), buf.len(), now) };
-        Error::from_syscall_return(rc).map(|n| n as usize)
+        write_now(&self.data, buf)
     }
 
     /// Write the whole buffer.
@@ -453,6 +450,13 @@ impl TcpListener {
     }
 }
 
+/// Write what the conversation has room for now, `WouldBlock` if it has none.
+fn write_now(data: &File, buf: &[u8]) -> Result<usize> {
+    let (fd, now) = (data.as_raw_fd() as i64, ninep::P9_DATA_NOWAIT as i64);
+    let rc = unsafe { t_pwrite(fd, buf.as_ptr(), buf.len(), now) };
+    Error::from_syscall_return(rc).map(|n| n as usize)
+}
+
 /// A connected UDP socket over netd's `/net/udp` tree (net-7a). The Plan 9
 /// datagram model is connection-oriented at the `/net` layer: `connect`
 /// records the remote (and binds a local ephemeral port), `data` writes send a
@@ -483,8 +487,15 @@ impl UdpSocket {
 
     /// Send a datagram to the connected remote. The whole buffer is one
     /// datagram (UDP has no coalescing); returns the bytes accepted.
+    /// Waits while the network has no room for it.
     pub fn send(&mut self, buf: &[u8]) -> Result<usize> {
         self.data.write(buf)
+    }
+
+    /// Send a datagram if there is room for it now, else `WouldBlock`: poll `ready_fd()`
+    /// for POLLOUT in between.
+    pub fn try_send(&mut self, buf: &[u8]) -> Result<usize> {
+        write_now(&self.data, buf)
     }
 
     /// Receive one datagram into `buf` (returns its length). BLOCKS until a

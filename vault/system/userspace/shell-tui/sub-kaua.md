@@ -25,7 +25,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-03
-updated: 2026-10-08
+updated: 2026-12-25
 area: userspace
 ---
 ## Purpose
@@ -120,7 +120,19 @@ holds one ready fid, the one ptyfs's budget of seven per pts counts
 pts slave whose ready file will not open falls back to polling fd 0, where no
 timeout ever lapses, and kaua says so on the diagnostic UART.
 
-**The size handshake.** The console has no winsize syscall, so `terminal_size`
+**The size is read from a file, and each terminal has its own** (ARCH 23.5.3). The
+console's is `/dev/winsize`. A pts's is in `/dev/pts/<n>ctl`, where whoever hosts the terminal
+writes it before `tty:winch` goes out: a Halcyon tile's kaua-term, as `TIOCSWINSZ` would.
+`read_winsize` asks `pts_slave_n` which of the two fd 0 is and opens that file for one read;
+ptyfs's fid budget counts on the open being short. `parse_winsize` reads both lines, the
+ctl's having the modes in front. It is asked at launch (`terminal_size`) and after a
+`tty:winch`. Until 2026-12-25 the console's file was read on a pts too, and an editor in a
+resized Halcyon tile drew for the console.
+
+**The size question is for a terminal that has no size in its file.** That is a serial console,
+whose leaf reports `0 0` because the host terminal owns the geometry, or a pts whose ctl
+will not open (a narrow namespace, ptyfs's fid table full). A serial console raises no
+`tty:winch`, so there the question at launch is the only one. `terminal_size` then
 does the standard CPR round-trip: save the cursor, park it at a far corner (the
 terminal clamps to bottom-right), request its position, and parse the
 `ESC[<rows>;<cols>R` reply — the clamped position *is* the screen size. Two
@@ -139,10 +151,20 @@ kernel ring. If the reply is slower than the whole budget, the steady-state
 parser recognizes a late CPR as a resize — so the size still arrives and never
 mis-keys.
 
-Since the kernel grew a `/dev/winsize` leaf, `read_winsize` reads the
-authoritative geometry directly, and the CPR path is the fallback for the serial
-posture (where the leaf reports `0 0` because the host terminal owns the
-geometry) and for a namespace too narrow to reach it.
+**`PollSource::follow_size` makes a `tty:winch` an event.** The wait for a key is also the wait
+for that note (`PollNote`, [[sub-libthyla-rs]]), and what comes out is `Event::Resize` with the size
+in the file. The program opens no note queue, so `interrupt`, `term` and a hangup end it as before.
+A size other than the one that the program drew at is the first event. The terminal's other notes are
+held between two waits while it follows, so a program that will wait for a child calls `leave_size`
+first. On a pts without its ready file nothing is followed: the data fd always polls readable there,
+and the program would wait in the read, which the note does not end. One line on the serial console
+says so. A resize that comes while the parser holds an ESC is handed out before the ESC. The ESC's
+50 ms begin once (`intake::Holdoff`), and a wait has one deadline however often a note ends the poll
+before it, so that a stream of sizes prolongs neither.
+
+**F3 with a modifier has a report's shape.** xterm sends it as `ESC[1;<2..16>R`. No terminal
+is one row of 2 to 16 columns, so `is_modified_f3` takes these for the key, in the parser and in
+the launch probe alike. F1 to F4 with a modifier are CSI sequences; alone they are SS3.
 
 **Layout** is a single-axis greedy solver, not a constraint system: fixed sizes
 resolve first, the remainder is shared among the flexible slots. It covers an
@@ -186,9 +208,10 @@ None. Single-threaded by construction: an app owns one `Terminal` and one
 
 Two ordering obligations are documented rather than enforced. `request_resize_probe`
 emits a save/park/request/restore pair that must not interleave with a frame
-emit, so it is single-threaded-callers-only. And the launch probe must run before
+emit, so it is single-threaded-callers-only; and its answer goes to whoever reads fd 0
+next, so a program that is about to end must not ask. And the launch probe must run before
 the `PollSource` exists, handing over its leftover bytes, or type-ahead is lost —
-the `with_pending` constructor is what makes that transfer explicit rather than
+the `with_probe` constructor is what makes that transfer explicit rather than
 implicit.
 
 The crate consumes [[inv-i9]] rather than establishing it: the readiness wait's
@@ -198,7 +221,8 @@ sample and the block. Reads are death-interruptible, so a dying app unwinds.
 ## Invariants enforced
 
 None of its own — but the relationship to [[inv-i27]] is worth stating precisely
-because it is a *negative* one. kaua touches fd 0 and fd 1 and nothing else. It
+because it is a *negative* one. kaua touches fd 0, fd 1 and two files of its own
+terminal: a pts's ready sibling, and the file that holds the size, for one read. It
 never opens consctl, never becomes console-attached, and cannot mint either. That
 is why a kaua app is safe to run untrusted, and why the trusted-path gate is
 unaffected by anything in this crate. The property is preserved by omission,
@@ -216,7 +240,7 @@ bounded run and resets.
 Uniformly degrade-not-fail. A failed size probe returns `None` and the caller
 uses a fixed default. A ready file that will not open degrades the readiness
 wait to fd 0, and says so on the diagnostic UART rather than on the screen the
-app owns. An unreachable or malformed `/dev/winsize` returns `None`
+app owns. An unreachable, malformed or unset size file returns `None`
 and falls back to CPR. A write error during `enter` leaves `entered` false so the
 restore does not fire on a screen never taken. `leave` is guarded by `entered` so
 a double call is a no-op, and `Drop` ignores its result because there is nothing
@@ -266,8 +290,9 @@ for 4 KiB, against a handful of reads before).
 - **Does every app stop asking at an event that may end it?** The intake leaves
   bytes unread only while the app stops pulling: an app that collects a burst
   before acting on it reintroduces the loss. prowl, quarry and lantern return
-  from inside the burst on their quit key, quarry also stops at Play, and nora
-  stops at the key that sets its quit flag.
+  from inside the burst on their quit key, quarry also stops at every key that
+  runs a child (Enter, `d`, `b`), and nora stops at the key that sets its quit
+  flag.
 - **Is a half-collected sequence still kept, not flushed, when input pauses?**
   Flushing it is how a split key becomes mis-keyed input.
 
@@ -280,9 +305,9 @@ for 4 KiB, against a handful of reads before).
   time by a multishot Loom read; v1.0 has one implementation.
 - **The layout solver is greedy and single-axis.** A cassowary-class solver is
   the documented richer version.
-- **Resize is half-built.** `Terminal::resize` exists and `Event::Resize` is
-  produced, but delivering a winch and handling it is the consumer's business —
-  the crate provides the mechanism.
+- **nora takes its `tty:winch` from its note queue**, prowl and quarry through
+  `follow_size`. The queue came first, for the resize, and it also keeps a stray
+  `interrupt` from ending an editor with unsaved text ([[sub-nora-host]]).
 
 ## Caveats
 

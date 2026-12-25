@@ -22,7 +22,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-03
-updated: 2026-12-22
+updated: 2026-12-25
 area: userspace
 ---
 ## Graphical elevation banner
@@ -111,6 +111,17 @@ consulted for a tile). If the inherited word is `rich` AND stdout is a terminal
 decided once at startup -- a tile's tier is fixed for its host's life, so there is
 no per-prompt re-read. Degradation as everywhere: an unadvertised word or a
 non-terminal fd yields plain.
+
+**The width is read again after every command.** The session shell learns its terminal's width at
+the start (`probe_winsize`): from the ctl of its pts, or from `/dev/winsize`, and only when the
+console's says `0 0` by the size question, whose answer the line editor's parser takes. `tty:winch`
+goes to the foreground group. A resize at the prompt reaches the shell, which reads the size again. One under a
+command reaches the command's group, or is dropped with the other notes when the shell drains them
+after it. So `learn_width` reads the file before each prompt, and beside a job's report. A shell that kept the old
+width drew a wrapped line again below itself or erased output above it. `nora-tile.exp` is the
+witness: it resizes a tile under nora and types a line that wraps once nora has gone. On a serial console the
+file has no size, and the answer from the start stands. F3 with a modifier has the shape of that answer
+and is not taken for one ([[sub-kaua]]).
 
 **Degradation is the house style.** Every optional facility — completion, history,
 the pts dance, the consctl mode-set, `$home` — fails to *absent*, never to fatal.

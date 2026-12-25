@@ -22,6 +22,53 @@ needed the operator.
 
 
 ---
+## 2026-12-25 (aux): two programs that did not hear a resize, and a machine that was saved to a file
+
+The Mac runner arc, station 9 and a look ahead at suspend, on main 971dc8f4a. Opus 5.6. The shutdown's programs and what a logout ends still wait for the operator.
+
+**What came out.** prowl and quarry follow their tile when it is resized. That was the piece left over from nora's sizes this morning (OPEN-BUGS 2026-12-25T11:16:25Z). nora hears of a resize through its note queue, and I did not want that for these two: a program that opens its queue is ended by `kill` alone. The kernel had all that was needed, a table of defaults for each note, a handler, and a poll that lets a class of notes in for as long as it waits. `PollNote` in libthyla-rs puts them together, and the kernel is unchanged.
+
+**The review** (0 P0, 0 P1, 1 P2, 5 P3) found what the change had not looked at. Behind a benchmark quarry drew only what differed from its last picture, over the engine's text. That was so before too, and stayed hidden because quarry called the bench "piped" and it was not. It draws the whole screen now. An Escape that is pressed while a divider is dragged was held for as long as the sizes came. And a stop that is posted just as a wait puts its mask in is held until that wait ends. That one is the kernel's and older than this change, in every ppoll that lets SIGTSTP in. The cure is written and waits for a run of `pty_stop.tla`, and Kora is off (OPEN-BUGS 2026-12-25T12:09:24Z).
+
+**Suspend.** Close is to save the machine to disk (vote M4), and nobody had tried it. The app's own machine is refused, for its sound device alone. Without that device 463 MB are saved in 3.7 s and loaded in under a second. A `sleep` ends on time, and twelve file copies that were cut in their middle end whole. The wall clock is behind by the time the machine was away. What stays open is OpenGL: QEMU's display device cannot be saved once it has virgl, in any version, so that Close and OpenGL exclude each other until something is decided. For the sound device there is a series on QEMU's list. Ported to our version it saves the machine, and a file that was playing goes on in the new one with 5.8 ms missing at the seam. It is not in our queue yet: a guest talks to that code, and a review comes first.
+
+**Wrong turns.**
+- My witness read a wait status below ten as a word of the program's own. A program that a note ended has the raw status 1. It asks for the packed word now, which names the signal.
+- In the first run prowl.exp and quarry.exp never started: their directories had the names of the two programs that were copied beside them.
+- The leg for the benchmark waited for quarry's line of keys. Behind a benchmark the result stands there. The fault that this leg is for would have been red as well, for the wrong reason, and only the healthy run said so.
+- The same fault was then red in words that no other run had, "the shell is not back". I took it for a lost key, and read the kernel's poll before I looked at the name: I had called the program `quarry-old`, and `ut` gives raw input by name. The `q` stood in a cooked line and waited for Enter. Under its real name the fault is red in its own words, and 160 rounds of starting and quitting the two programs lost no key, 120 of them with two resizes just before it.
+- The leg for `interrupt` ran prowl in a tile without the shell, and nothing ended it. That is how Halcyon runs a program that a pane's tag names. Only `ut` claims the terminal, so such a program hears no resize, no Ctrl-C and no hangup. It is a defect of its own and older (OPEN-BUGS 2026-12-25T12:37:27Z). The leg goes through the shell now.
+- My first test of a sound across a save passed and had shown nothing: the file with what the second machine played held 44 bytes, a header. QEMU begins that file anew whenever the guest stops its stream. The second test ends in the middle of the sound and compares the bytes.
+- A saved machine comes back paused, as it was saved, and my first script waited for it to go on.
+
+**What is not covered.** `term`, a quit and a stop have no leg against prowl. That an equal size draws nothing twice was read. A Mac that sleeps, and the app's display after a restore, were not tried.
+
+## 2026-12-25 (aux): two faults that were blamed on Apple's hypervisor, and one of the editor's own
+
+The Mac runner arc, station 9, on main 009551e66. Opus 5.6. The shutdown's programs wait for the operator, and this needed neither an answer nor a new image. The plan still listed two faults of the guest under HVF as open: a key held down wedges the console, and nora comes up at the wrong size with stray keys. The Mac app runs under HVF only.
+
+**What came out.** Both are gone, and now something says so. No key is lost at the shell or in nora, held down, in floods, or typed ahead of a program that prints. nora asked for the size of the terminal 48 times and took it 48 times, however the answer came. The same nora with the input code of before June took it 10 times. `nora-size.exp` is the short form, on the app's own QEMU as well. Keys typed behind a program that keeps the GPU busy arrive too, 20 command lines of 20, while the display's own commands missed their deadline 39 times. The input thread of November had not been measured on the Mac.
+
+**One that was real, and one behind it.** In a Halcyon tile that is resized nora asked /dev/winsize, which is the console's, and drew for a screen that was not its own. I had found and measured that in October, cured it on a branch for a demonstration, and left it there. My first cure let nora ask the terminal instead, as on a serial line. The review followed that question into the terminal: it saves the cursor, vt had one slot for both screens, and the shell's prompt came back at the editor's last row. The size stands in the tile's own ctl file, where ut reads it. nora reads it there now, and each screen has its own saved cursor, as in xterm.
+
+**The second review found the same fault once more, in the shell.** ut took a new size at its prompt and dropped one that came while a command ran. So nora drew for the tile, the prompt came back in the right place, and the shell wrapped its next long line at the old width. It reads the width after every command now. The other findings were small: at launch the size had two sources that nothing ordered, and an old answer could beat the file; Shift+F3 has the shape of an answer and made nora two columns wide; three rules had no test. Reading the file at launch had a consequence in ptyhost, which gave its pts 80x24 whatever it ran in. It hands on its own terminal's size.
+
+`nora-tile.exp` is the witness on a guest: a tile larger and one smaller than the console, the line where the shell goes on, and a line that wraps there. It is red with the console's file, red with the first cure on the old vt, and red with the old ut.
+
+**Wrong turns.**
+- I wrote that no scenario answers nora's question and that all of them see 80x24. On a machine with a display the console's renderer answers, 128x36, and in my first runs two terminals did, the last one winning. The dossier said so and I had not read it. `nora-size.exp` boots without a display now, so that one answers.
+- My first run reported 40 floods of arrows as survived and had looked at none. An `expect` whose arms all stand on one line takes them for one text and waits its time out. `tools/check-expect-forms.py` knows this form. I had not run it over a scenario that I meant to throw away.
+- I had asked the operator for disk space, because the run that was owed for the DOSBox scenario needed a new image. It did not. The session and its profile are three files on the disk, `tools/pool-edit.sh` writes them into a copy, and the one program that changed goes into a copy of the archive.
+- I wrote that only the terminal's answer to ESC[6n is a tile's size. The ctl file has it, three documents say so, and ut's own comment does.
+- I gave ptyfs more room for fids and did not look for who else knew the number. Its self-test did, and said `fid-table-unbounded` at the next boot of a guest. The run was lost, the fault was not.
+- The app's own QEMU ended at once under the harness, which said "qemu exited before login prompt". The reason stood in a file in /tmp that no report names. The report quotes it now.
+
+**Also in here.** halcyond's test line for the Instrument bar is said again when only the title of the focused pane changed. Corona had found in the code that the DOSBox scenario could wait for ever on a healthy machine. On a guest, three lines in a row differ in the title alone.
+
+**And a check that nobody ran.** `tools/test-test-levers.py` was red on main since this morning: `build.sh` patches the crates before cargo now, and the check's own tree had no script for that. It is part of no build. The source checks before a landing are where it showed. corona's patch 0027 for Mesa is in here too. My 0025 did not compile, and my check of it could not see that, because it lifts the functions out of their file.
+
+**What is not covered.** prowl and quarry keep the size they were started with (OPEN-BUGS 2026-12-25T11:16:25Z). That a nora which is quitting asks the terminal nothing was read, not seen. The pieces in which the answer comes are made by the scenario. A person's own terminal over a slow line was not tried. A program that a `ut` script starts in a tile still gets a terminal that is not raw (OPEN-BUGS 2026-10-19).
+
 ## 2026-12-25 (aux): the kernel's half of switching off, and a limit that lets go again
 
 The Mac runner arc, station 6, on main cee73ed28. Opus 5.6. Quit in the Mac app presses the machine's power button. This is what the kernel does behind it; the programs wait for two answers of the operator's.

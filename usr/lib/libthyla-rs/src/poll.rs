@@ -24,7 +24,8 @@
 //   before each kernel call so callers get clean semantics.
 
 use crate::err::{Error, Result};
-use crate::{t_poll, TPollFd, T_POLLERR, T_POLLHUP, T_POLLIN, T_POLLNVAL, T_POLLOUT};
+use crate::notes::PollNote;
+use crate::{t_note_poll, t_poll, TPollFd, T_POLLERR, T_POLLHUP, T_POLLIN, T_POLLNVAL, T_POLLOUT};
 use alloc_crate::vec::Vec;
 
 // =============================================================================
@@ -311,10 +312,7 @@ impl PollSet {
                 remaining: 0,
             });
         }
-        for (i, p) in self.pollfds.iter_mut().enumerate() {
-            p.events = self.events[i];
-            p.revents = 0;
-        }
+        self.rearm();
         let timeout_ms = timeout.to_kernel_ms();
         // SAFETY: pollfds.as_mut_ptr() is a writable user-VA pointer
         // to pollfds.len() consecutive TPollFd records (Vec invariant).
@@ -333,6 +331,49 @@ impl PollSet {
             pos: 0,
             remaining: nready as usize,
         })
+    }
+
+    /// As [`poll`](Self::poll), and `None` when `note` came and no fd is ready: while this
+    /// waits, or since the last call on this thread. An empty set waits for the note alone.
+    pub fn poll_or_note(
+        &mut self,
+        timeout: PollTimeout,
+        note: &PollNote,
+    ) -> Result<Option<PollResults<'_>>> {
+        const EINTR: i64 = 4;
+        self.rearm();
+        let timeout_ns = match timeout.to_kernel_ms() {
+            ms if ms < 0 => -1,
+            ms => ms as i64 * 1_000_000,
+        };
+        // SAFETY: as in `poll`; with no fds the kernel reads no record.
+        let nready = unsafe {
+            t_note_poll(
+                note.mask_inside().bits(),
+                self.pollfds.as_mut_ptr(),
+                self.pollfds.len(),
+                timeout_ns,
+            )
+        };
+        if nready == -EINTR {
+            return Ok(None);
+        }
+        if nready < 0 {
+            return Err(Error::InvalidArgument);
+        }
+        Ok(Some(PollResults {
+            pollfds: &self.pollfds,
+            pos: 0,
+            remaining: nready as usize,
+        }))
+    }
+
+    /// The kernel writes `revents`, and a caller sees `events` as it asked for them.
+    fn rearm(&mut self) {
+        for (p, events) in self.pollfds.iter_mut().zip(&self.events) {
+            p.events = *events;
+            p.revents = 0;
+        }
     }
 }
 

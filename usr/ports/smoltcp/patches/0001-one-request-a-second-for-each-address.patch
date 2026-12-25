@@ -10,7 +10,7 @@ The clock is now kept for each address, as RFC 1122 2.3.2.1 has it ("1 per secon
 destination"). Its list is as long as the neighbour cache; when it is full, the address asked
 for longest ago gives way, since a refusal would bring the old fault back.
 
-smoltcp 0.13.1 still has the one clock.
+0.14.0 still has the one clock.
 
 diff -ruN a/src/iface/interface/mod.rs b/src/iface/interface/mod.rs
 --- a/src/iface/interface/mod.rs

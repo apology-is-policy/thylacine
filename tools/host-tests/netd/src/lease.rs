@@ -75,7 +75,9 @@ fn discovers(f: &[u8]) -> bool {
 pub fn asks() -> (Box9, NicDevice) {
     on_our_own();
     let (near, far) = crate::cable();
-    (begun(1, near, Instant::now(), true), far)
+    let mut m = begun(1, near, Instant::now(), true);
+    m.net.enable_loopback();
+    (m, far)
 }
 
 /// A machine that is served by a DHCP server.
@@ -150,7 +152,10 @@ impl Served {
         // What this machine says to its own address stays at home.
         let lo = self.m.net.lo.as_ref().unwrap().iface.ip_addrs();
         let home = [Some([127, 0, 0, 1]), on_card].into_iter().flatten();
-        assert!(lo.iter().map(|c| c.address()).eq(home.map(|a| IpAddress::Ipv4(a.into()))));
+        assert!(lo
+            .iter()
+            .map(|c| c.address())
+            .eq(home.map(|a| IpAddress::Ipv4(a.into()))));
         ifc.up.then_some((ifc.addr, ifc.gw))
     }
 }
@@ -589,6 +594,32 @@ fn a_start_waits_five_seconds_for_a_lease() {
     assert!((29..=36).contains(&s.offers), "{}", s.offers);
     s.go(60, honest);
     assert_eq!(s.leased(), Some((MINE, Some(SERVER))));
+}
+
+/// The loopback is made after the first lease, and answers for its address like for a later
+/// one: what this machine says to itself does not go out on the wire.
+#[test]
+fn the_loopback_knows_the_first_lease() {
+    on_our_own();
+    let (near, far) = crate::cable();
+    let mut m = begun(1, near, Instant::now(), true);
+    let nic = card_of(&mut m);
+    let mut f = Answers {
+        nic,
+        far,
+        said: 0,
+        lost: None,
+        takes: 0,
+        late: VecDeque::new(),
+    };
+    assert!(m.net.first_lease(&mut f, |_| ()));
+    m.net.enable_loopback();
+    f.far.lose();
+    let (ln, _) = listen(&mut m, "*!80");
+    let own = format!("{}!80", MINE.map(|b| b.to_string()).join("."));
+    dial(&mut m, &own, &mut []).unwrap();
+    accept(&mut m, ln, &mut []).unwrap();
+    assert_eq!(f.far.lose(), 0);
 }
 
 /// A cable with a DHCP server at its other end.

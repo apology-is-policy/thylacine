@@ -731,9 +731,9 @@ So eight scenarios stay on TCG, and the list is enforced rather than
 documented — `LS_CI_TCG_ANCHORS` in the wrapper, which **refuses to run** if an
 anchor's `.exp` carries an hvf directive. A coverage rule that depends on
 nobody editing the wrong file is not a rule. Four are pinned by necessity
-(`freeze-172`/`flood-174` need TCG's serialized vCPU as their *trigger* —
-"HVF wedges on a mere held key"; `split173` for a deterministic split;
-`nora-demo` breaks under HVF outright), and three by coverage: `idle-probe`
+(`freeze-172`/`flood-174` need TCG's serialized vCPU as their *trigger*;
+`split173` for a deterministic split; `nora-demo` needs a slow machine, where a
+language server takes seconds to end), and three by coverage: `idle-probe`
 (the tickless-idle guard is timer/interrupt-shaped, and `make idle-gate`
 covers the HVF side), `ls-7` (#70 was a TCG-only watchpoint livelock — moving
 it retires that regression's only coverage), and `pty-4` (#162 reproduces only

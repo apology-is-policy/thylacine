@@ -275,20 +275,20 @@ else
 fi
 # --- G-3: the TCG anchor set -------------------------------------------------
 # Accel is not only a speed knob. tools/run-vm.sh derives the CPU model AND the
-# GIC version from it -- hvf gives `-cpu host` + GICv2, tcg gives `-cpu max` +
-# GICv3 (HVF cannot do v3 here at all: its emulated GICv3 distributor trips an
-# `isv` data-abort assert). So every scenario moved to HVF stops covering
+# GIC version from it -- hvf gives `-cpu host` + GICv2 (THYLACINE_GIC=3 for the
+# other), tcg gives `-cpu max` + GICv3. So every scenario moved to HVF stops covering
 # GICv3 and `-cpu max`, and #166 is the standing proof that a scenario can go
 # INERT under HVF while still reporting PASS -- the worst outcome available, a
 # green test that quietly stopped testing.
 #
 # These scenarios therefore stay on TCG, and the list is MECHANICAL rather than
 # "whatever nobody got round to flipping":
-#   freeze-172 / flood-174  TCG's serialized vCPU + main loop IS their trigger
-#                           ("HVF wedges on a mere held key"); they also spawn
-#                           run-vm.sh themselves with accel pinned.
+#   freeze-172 / flood-174  TCG's serialized vCPU + main loop IS their trigger;
+#                           they also spawn run-vm.sh themselves with accel
+#                           pinned. nora-size has keys and floods under HVF.
 #   split173                pins tcg for a deterministic split.
-#   nora-demo               breaks under HVF (bug_nora_hvf_cpr_handshake).
+#   nora-demo               its subject is how a language server ends, and that
+#                           takes seconds only on a slow machine.
 #   idle-probe              the tickless-idle guard is timer/interrupt-shaped;
 #                           `make idle-gate` covers the HVF side separately.
 #   ls-7                    #70 was a TCG-ONLY watchpoint livelock -- moving it
