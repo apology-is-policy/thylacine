@@ -22,6 +22,36 @@ needed the operator.
 
 
 ---
+## 2026-12-25 (corona, 02:30Z-09:00Z): a letter and its mark, and text selection seen in a real session
+
+Branch corona/transcript-text (HI-3), now with main 44056536c merged (19d2ad5c7). Opus 5.6.
+
+- **An accent was lost between the program and the reader (S29-445).** macOS spells a name with an accent as a
+  letter and a mark after it. A cell of the terminal holds one character, and the mark was dropped: the name was
+  shown and copied without its accents. ee44a96d6 folds the mark into the letter where Unicode has one
+  character for the two (903 pairs, generated). Beside it a Korean syllable in parts took a column for each part
+  (S29-473); it is put together by arithmetic now. **Half of S29-445 stays open**: a mark that has no such
+  character is still dropped. Carrying it changes the record between a tile's terminal and halcyond.
+- **The proof typed ASCII only.** The scenario types over QMP, which knows no accent. d7144150b lets the probe
+  print any byte into its tile, one a write, so the letter and its mark arrive apart.
+- **The merge first, then the run.** Waiting for the Mac, I merged main, so one turn covered both. Each side had
+  cured a defect that the other's text of nora still listed; both notes went.
+- **Green: `ls-halcyon`, 49 checks, and `ls-halcyon-transcript`, all nine legs.** The second had never got past
+  its login. Today it took three runs, and what stopped the first two was the scenario (S29-477). It read the
+  first answer of a search that answers at every key, so "7" stood for "75" and a right double click was called
+  wrong. It waited for a tile to close that the instrument profile keeps on purpose. And a place meant for the
+  reader's tile lay in its neighbour's.
+- **Two of these a run had not shown yet.** Mending the search I saw that a wrapped search finds the oldest copy of
+  a number that several legs print; a scripted guest with two copies then showed that my cure held only from
+  the end of the history. The misplaced click was found by reading the leg that had failed for something else.
+- **The image was baked once for the last two runs.** The scenario is no part of it, so W/q52b.sh repeats a scenario
+  alone, and refuses a commit that changes what the image holds.
+
+Open: three questions for the operator (section 10 of HALCYON-INTERACTION-TRANSCRIPT.md); marks without a
+character of their own; no fault was planted in a guest, only on the host. The clipboard stays nondefault.
+
+---
+
 ## 2026-12-25 (aux): a copied system gets its owner
 
 The Mac runner arc, station 6, on main 3da278a37. Opus 5.6. The first test version for the Mac is a file that people copy. The operator had settled how it gets an owner (votes M126, M127): a text screen in the guest, one new command of corvus, and the disk's shared key said to be shared. Quit was to land first. The first start needs nothing of Quit, and Quit waits for an answer, so I turned the order round.

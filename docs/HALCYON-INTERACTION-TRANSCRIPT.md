@@ -257,9 +257,8 @@ Steps a to d below depend on none of them.
 Each step is its own commit with its host tests, and each new test is shown to fail
 against a planted fault.
 
-Steps a to e are built (2026-12-24) and one audit round's findings are fixed; b to e
-have not run in a guest yet. A tile whose
-program has ended is inspected since b.
+Steps a to e are built (2026-12-24), the findings of both audit rounds are fixed, and all
+of it has run in a guest (2026-12-25). A tile whose program has ended is inspected since b.
 
 | Step | What |
 |---|---|

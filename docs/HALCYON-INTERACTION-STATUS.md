@@ -20,7 +20,7 @@ see ASYNC-SERVICE-BUFFERS.md and AS-R7/AS-R8 in the async status. No async priva
 scopes, new memory accounts or clipboard client activation are claimed implemented.
 The existing storage repair and its verified matrix remain separate evidence.
 
-## Text selection in a transcript, HI-3 (December 24, built, not yet proven in a guest)
+## Text selection in a transcript, HI-3 (December 25, proven in a guest)
 
 Design: [HALCYON-INTERACTION-TRANSCRIPT](HALCYON-INTERACTION-TRANSCRIPT.md), on
 `corona/transcript-text`, with main 44056536c merged. A tile's text can be read with a character caret,
@@ -28,18 +28,23 @@ selected with keys or the mouse, searched, copied to the clipboard and pasted at
 full-screen program's screen can be read with Ctrl+Shift+Escape. Both audit rounds are closed.
 Section 10 holds three questions for the operator.
 
-First guest run, at 118e8ec08, one image for each scenario, no kernel fault in any:
+Guest runs, one image for each scenario, no kernel fault in any. The first three at 118e8ec08, before
+main 44056536c was merged; the last two at 19d2ad5c7, with it (the scenario as of 70008885e):
 
 | Scenario | Result |
 | --- | --- |
 | `ls-gfx-session` | 12 checks passed |
 | `ls-halcyon-manual` | 33 passed |
 | `ls-halcyon-lantern` | 11 passed |
-| `ls-halcyon` (console) | 42 passed, then red on a fault of the scenario (S29-460), fixed in bc66e034b |
-| `ls-halcyon-transcript` | red at the login on a fault of the scenario (S29-461), fixed in 0f3b4be17: **none of its own checks has run** |
+| `ls-halcyon` (console) | 49 passed |
+| `ls-halcyon-transcript` | all 9 legs passed |
 
-The first four say that nothing around the feature broke. The fifth is the feature's own proof, and
-is owed, with the console's again. The clipboard stays nondefault either way.
+The first four say that nothing around the feature broke. The fifth is the feature's own proof: a double
+click, a drag past the tile's edge and one held at it, output that arrives under the reader, an accent and
+a Korean syllable in parts, a tile that closes under a resting pointer, a button let go elsewhere, a
+full-screen program, and history that expires while it is read. It took four runs, and each stop was the
+scenario's own (S29-461, S29-477). What each leg would miss is known from the host tests' planted faults;
+none was planted in a guest. The clipboard stays nondefault until its whole arc is verified.
 
 ## Hidden terminal storage (October 4, matrix verified)
 

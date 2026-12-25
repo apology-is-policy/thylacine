@@ -119,7 +119,10 @@ the copied text must be, and the probe's `same` verb compares that with the clip
 over a connection of its own. QMP types ASCII only, so the probe's `say` verb prints the
 rest: it writes its text into the tile a byte a write, any byte given as `%x` and two hex
 digits. One leg prints a letter with a combining accent and a Korean syllable in three
-parts, and wants them found and copied as two characters. It has not yet run.
+parts, and wants them found and copied as two characters. A search is live and says a row
+for each key of its text, so `look_for` awaits one answer a key, and `row_of` goes on to the
+newest match (`G`, the search, `N`), for legs print the same numbers again. It ran green on
+2026-12-25.
 
 A bounded wait with a braced block goes through `lc_within`. `expect -timeout N {arms}`
 reads the block as one pattern and arms nothing, so it waits out its time and returns,
