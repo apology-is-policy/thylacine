@@ -111,11 +111,26 @@ proc copy {what} {
     regexp {copy of ([0-9]+) bytes} $m -> n
     return $n
 }
-# The row on which the search text stands, from wherever the caret is.
-proc row_of {text} {
-    type "/$text\n"
-    set m [want {halcyond: session tile leaf=[0-9]+ search ended at row [0-9]+ column [0-9]+} "the search for $text"]
+# Where a search has put the caret, as {row column}: each key of its text begins it anew and
+# has an answer of its own, so one is awaited for each.
+proc ended {what} {
+    set m [want "halcyond: session tile leaf=\[0-9\]+ search ended at row \[0-9\]+ column \[0-9\]+\[\r\n\]" $what]
     regexp {row ([0-9]+) column ([0-9]+)} $m -> r c
+    return [list $r $c]
+}
+proc look_for {text} {
+    type "/"
+    foreach c [split $text ""] { type $c; set at [ended "the search for $text, at its $c"] }
+    type "\n"
+    return $at
+}
+# The row where the text stands last. From the end of the history a search comes round to the
+# oldest, and N goes back round to the newest.
+proc row_of {text} {
+    type "G"
+    look_for $text
+    type "N"
+    lassign [ended "the newest $text"] r c
     if {$c != 0} { lc_fail "$text was found at column $c, not at its line's start" }
     return $r
 }
@@ -270,7 +285,7 @@ typing "the edge"
 lc_pass "a drag held at the upper edge went on through [expr {[lindex $sel 2] - [lindex $sel 0]}] rows"
 
 # Output meanwhile, the two keys without Space, and no prompt.
-type "seq 1 150; sleep 12; seq 9001 9100\n"
+type "seq 1 150; sleep 20; seq 9001 9100\n"
 settle 3
 read_text "output meanwhile"
 set at [row_of 75]
@@ -294,8 +309,8 @@ verdict said
 settle 1
 read_text "marks"
 set at [row_of "qqz"]
-type "/end\n"
-want "halcyond: session tile leaf=$S search ended at row $at column 12\[\r\n\]" "the accent takes no column, and the syllable two"
+set end [look_for "end"]
+if {$end ne [list $at 12]} { lc_fail "`end` was found at {$end}, not at row $at column 12: the accent takes no column, and the syllable two" }
 type "0v\$"
 if {[copy "marks"] != 17} { lc_fail "the copy is not the 17 bytes of the line in whole characters" }
 typing "marks"
