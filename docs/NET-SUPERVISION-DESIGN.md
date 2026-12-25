@@ -23,8 +23,8 @@ saving TCP's state across a crash is not proposed. The question is only whether 
 ## 3. Who starts it again: warden
 
 warden keeps every service whose manifest asks for it, each with its own restart limit and back-off; 60 s of service clear
-the count (vote M92). A service that posts a name is kept only if its manifest says so in a word of its own, because somebody
-has to find it again: netd says it. nocturned and virtio-serial do not, until it is settled who reconnects to them.
+the count (vote M92). A service that posts a name is kept only if its manifest says so in a word of its own
+(`clients = reopen`), because somebody has to find it again: netd says it. nocturned and virtio-serial do not, until it is settled who reconnects to them.
 
 netd's allowance (its NIC, its DMA pool) is cut from the grant again, as at every restart during bring-up. The old one's
 descriptors do no harm: the kernel takes the device's bus mastering away when its driver dies, before the pages are freed,

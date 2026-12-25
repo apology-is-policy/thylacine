@@ -15,8 +15,9 @@ abis: []
 design:
   - docs/MENAGERIE.md sections 3-6
   - docs/COMPOSITOR-SUPERVISION.md section 3
+  - docs/NET-SUPERVISION-DESIGN.md section 3
 created: 2026-08-04
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Trusted graphical seat bootstrap
 
@@ -36,7 +37,7 @@ After the bind phase it writes `READY` on its stdout, which init gave it as a
 pipe (fd 1; 0 and 2 are `/dev/null`), closes that descriptor, and waits for any
 child (`t_wait_pid_for(-1, WAIT_PACKED)`). The compositor's exit is fed to
 `libdriver::Keeper` ([[sub-libdriver-discovery]]): exit 0 stops the keeper; a
-crash restarts it with `start_compositor` under the driver budget
+crash restarts it (`Kept::begin`) under the driver budget
 (`RESTART_LIMIT`, `backoff_ms`), and an incarnation that served 60 s first clears
 the count (vote M92); an exit `EXIT_REFUSED` (the seat broker refused its
 connect, so the seat could not designate it) is retried on the same back-off
@@ -57,12 +58,24 @@ horizon, which clients wait out, is built on.
 **A driver starts no process** ([[inv-i34]]). The power button's driver, too, does all of its work itself
 ([[sub-shutdown]], vote M131).
 
-**Standing drivers without a name are kept too** (`Manifest::is_kept`, [[sub-libdriver-grant]]),
-each by a `Keeper` of its own with the same budget and back-off, on the grant that was computed
-at its bind. The power button's driver is the one there is ([[sub-shutdown]]): a machine whose
-button is dead looks like one that works. A warden that keeps such drivers and no compositor
-stays as well, and writes `STAYING` in the place of `READY`, by which init knows that there is
-no display to wait for.
+**Standing drivers are kept too, where a new process mends what the old one's death broke**
+(`Manifest::is_kept`, [[sub-libdriver-grant]]): those without a name, and those whose manifest
+says that their clients open the name again (`clients = reopen`). Each has the same budget and
+back-off, on the grant that was computed at its bind. There is one of each: the power button's
+driver ([[sub-shutdown]]), since a machine whose button is dead looks like one that works, and
+netd ([[sub-netd-server]]), since the mount at `/net` finds the new one by its name
+([[sub-kernel-ninep-attach]]). A warden that keeps drivers and no compositor stays as well, and
+writes `STAYING` in the place of `READY`, by which init knows that there is no display to wait
+for. nocturned and virtio-serial are not kept: their clients hold connections of their own.
+
+**One loop keeps them all** (`keep`). Where each stands is a `libdriver::Watch`
+([[sub-libdriver-discovery]]): running, in its back-off, started and not ready, or told to end.
+While every one runs, the warden sleeps in `t_wait_pid_for(-1)`. Otherwise it listens to the
+readiness pipes of those that are starting (`listen`), at most until the nearest time of any and
+at most `READY_POLL_MS`; reaps every child that has ended (`reap`, `WNOHANG`); and then starts
+what is due, or ends what said nothing for `READY_WAIT_MS`. So a slow start or a long back-off
+of one delays neither the reaping nor the restart of another. The bind phase before it is still
+one driver after another (`supervise`), as the boot's order depends on it.
 
 ## Purpose
 
@@ -187,7 +200,11 @@ never bind.
 ## Concurrency
 
 Single-threaded, and the only concurrency is with the children it spawns.
-Two places matter.
+Three places matter.
+
+**Several children that start, wait and die at once.** The keeper's loop never blocks on one
+of them: a wait without a limit is taken only while each of them runs or is being ended, when
+the next event can be nothing but an exit.
 
 **Reading a helper's output before reaping it.** The bounded read drains the
 pipe while the helper still runs, so a helper producing more than a pipe's

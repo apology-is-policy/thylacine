@@ -61,6 +61,7 @@ mirrors:
   - "tools/interactive/gpu-stall.tcl (EXTINCTION: only -- a display device that answers nothing for seconds)"
   - "tools/interactive/ls-halcyon-session-stall.exp (EXTINCTION: only -- the same in a graphical session)"
   - "tools/interactive/ut-errors.exp (EXTINCTION: only -- ut's line for a command that is not started)"
+  - "tools/interactive/net-again.exp (EXTINCTION: only -- the network service is killed and comes back)"
   - "tools/interactive/net-reset.exp (EXTINCTION: only -- nc and tcpproxy against a peer that answers and resets)"
   - "tools/interactive/ls-nora-kept.exp (EXTINCTION: only -- files the editor cannot read or save)"
   - "tools/interactive/nora-size.exp (EXTINCTION: only -- the terminal's answer to the editor's question for its size, and keys held down)"

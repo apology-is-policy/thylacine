@@ -1,0 +1,132 @@
+#!/usr/bin/expect -f
+# net-again -- the network service is killed, and the network works again.
+#
+# netd holds the machine's TCP and its lease. Until vote 226 nothing started it again after
+# it had said READY, and the mount at /net, which every process has a copy of, stayed on the
+# dead session: no network until a restart of the machine. Now warden starts it again
+# (`clients = reopen` in its manifest) and the next path that crosses the mount opens
+# /srv/net again (docs/NET-SUPERVISION-DESIGN.md).
+#
+# Asserted, all in one shell, whose own mount outlives every netd:
+#   1. a killed netd is started again under a new pid, by its budget;
+#   2. a file under /net answers in that shell again, with the lease, and a ping goes out
+#      by the network card, which the new netd had to claim;
+#   3. a path asked for while there is no netd is answered, whatever the answer;
+#   4. when the budget is spent warden says so, a path under /net fails at once, and the
+#      shell goes on.
+#
+# `cat < FILE` is the point of 2: the shell opens the file, no child of its does.
+
+set ::env(THYLACINE_ACCEL) hvf
+
+source [file join [file dirname [info script]] lib.exp]
+
+# Waits for one of the patterns in `arms` (pattern, value, ...): the value.
+proc one_of {seconds what arms} {
+    set body "\n"                       ;# a list that begins with a dash is a flag to expect
+    append body [list -re {EXTINCTION:} [list lc_extinction_fail "kernel extinction: $what"]] "\n"
+    foreach {re value} $arms {
+        append body [list -re $re [list return $value]] "\n"
+    }
+    append body [list timeout [list lc_fail "timeout (${seconds}s): $what"]] "\n"
+    append body [list eof [list lc_fail "unexpected EOF: $what"]] "\n"
+    global timeout expect_out
+    set timeout $seconds
+    expect $body
+}
+
+# The pid of the netd that runs, by the process list.
+proc netd_pid {} {
+    global expect_out
+    lc_send "ps --color=never | grep netd"
+    one_of 20 "netd in the process list" {{[\r\n] *([0-9]+) +[0-9]+ +netd +[A-Z]+} found}
+    return $expect_out(1,string)
+}
+
+# Kills it: "again" where warden will start another, "gave-up" where it will not.
+proc kill_netd {pid} {
+    global expect_out
+    lc_send "echo killgrp > /proc/$pid/ctl"
+    one_of 20 "warden reaps netd $pid" [list "warden: netd pid=$pid exited code=" reaped]
+    set step [one_of 20 "warden's word on netd" {
+        {warden: netd -> restart ([0-9]+)/[0-9]+ after [0-9]+ms} again
+        {warden: netd gave up after [0-9]+ restart} gave-up
+    }]
+    lc_step "netd $pid killed: $step"
+    return $step
+}
+
+proc netd_up {} {
+    global expect_out
+    one_of 30 "a new netd is ready" {{warden: netd pid=([0-9]+) up again \(READY\)} up}
+    return $expect_out(1,string)
+}
+
+# Asks in this shell until the interface has its lease, at most `tries` times.
+proc lease {tries what} {
+    for {set i 1} {$i <= $tries} {incr i} {
+        lc_send "cat < /net/ipifc/0/status | tr a-z A-Z; echo asked-$i-$tries | tr a-z A-Z"
+        set got [one_of 10 "/net answers ($what)" [list \
+            {ADDR 10\.0\.2\.15/24} lease "ASKED-$i-$tries" none]]
+        if {$got eq "lease"} {
+            lc_expect "ASKED-$i-$tries" "the shell goes on ($what)"
+            lc_step "the lease after $i question(s) ($what)"
+            return
+        }
+        after 500
+    }
+    lc_fail "no lease after $tries questions ($what)"
+}
+
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+
+lease 1 "before"
+lc_run_expect "ping --color=never -c 1 10.0.2.2" "1 transmitted, 1 received"
+lc_pass "net-again: the network works before"
+
+# ---- the right to kill a process of the system's ------------------------------
+lc_send "imperium kill"
+lc_expect "as pid" "the request is posted"
+lc_raw_send "\001b" "monitor BREAK"
+lc_expect_re {cons: SAK \(episode\)} "the trusted episode begins"
+lc_expect "imperium key: " "the key prompt"
+lc_raw_send "imperium-key-michael-v1\r" "the fixture key"
+lc_expect "Authority conferred to the requesting process." "corvus's verdict"
+lc_raw_send "\r" "Enter closes the verdict"
+lc_expect "imperium: conferred" "the shell may kill"
+
+# ---- killed once: the same shell has its network back --------------------------
+set pid [netd_pid]
+if {[kill_netd $pid] ne "again"} { lc_fail "warden did not start netd again" }
+set new [netd_up]
+if {$new eq $pid} { lc_fail "netd $pid is said to be new" }
+lease 20 "after a new netd"
+lc_run_expect "ping --color=never -c 1 10.0.2.2" "1 transmitted, 1 received"
+lc_pass "net-again: netd was killed, and the same shell has the network back"
+
+# ---- until the budget is spent -------------------------------------------------
+# A path is asked for right after the kill, so it may meet no netd, a dying one or a new
+# one: it is answered in any case.
+for {set n 2} {[kill_netd $new] eq "again"} {incr n} {
+    if {$n > 6} { lc_fail "warden starts netd without an end" }
+    lc_send "cat < /net/ipifc/0/status > /dev/null; echo between-$n | tr a-z A-Z"
+    # Two processes write these, in either order: one pattern finds the earlier.
+    foreach line {first second} {
+        one_of 30 "a path between two netds is answered, and a new netd is ready" [list \
+            "BETWEEN-$n|warden: netd pid=\[0-9\]+ up again \\(READY\\)" $line]
+        regexp {pid=([0-9]+) up} $expect_out(0,string) -> new
+    }
+}
+lc_pass "net-again: [expr {$n - 1}] restarts, and then no more"
+
+for {set i 1} {$i <= 3} {incr i} {
+    lc_send "cat < /net/ipifc/0/status || echo no-net-$i | tr a-z A-Z"
+    one_of 5 "a path under /net fails at once" [list "NO-NET-$i" failed]
+}
+lc_run_expect "echo still-here | tr a-z A-Z" "STILL-HERE"
+lc_pass "net-again: without a netd a path fails at once and the shell goes on"
+
+lc_quit
+lc_pass "LS-CI net-again: the network service dies, and the network works again"
+exit 0

@@ -3,8 +3,8 @@
 #
 # The address is the whole machine's, so /net/ipifc/0/ctl is the system's to write (mode
 # 0644, vote 224). Until 2026-12-25 any program could, and one line there with an address no
-# machine can have ended netd, which nothing starts again. joey writes such lines at every
-# boot, as the system; tools/host-tests/netd has the rest of what could end it.
+# machine can have ended netd, and every program's connections with it. joey writes such lines
+# at every boot, as the system; tools/host-tests/netd has the rest of what could end it.
 #
 # Asserted:
 #   1. a user reads the file, and is refused a write to it by the shell and by ipconfig,

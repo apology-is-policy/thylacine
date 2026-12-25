@@ -25,7 +25,8 @@
 // AND on the bus source. Runs PRE-pivot (so the driver + source binaries resolve
 // in devramfs by absolute path). Exit 1 = a bound driver failed. Otherwise it stays
 // resident for what it keeps: the compositor (COMPOSITOR-SUPERVISION.md section 3)
-// and each standing driver without a name (`Manifest::is_kept`). It writes one line
+// and each standing driver without a name, or whose clients open its name again
+// (`Manifest::is_kept`; NET-SUPERVISION-DESIGN.md). It writes one line
 // on its stdout, joey's readiness pipe -- READY when it keeps the compositor, STAYING
 // when it keeps only drivers -- and restarts what dies under the driver policy until
 // a clean stop or the budget is spent; with nothing left to keep it exits 0. With
@@ -48,7 +49,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use libthyla_rs::fs::OpenOptions;
+use libthyla_rs::fs::{File, OpenOptions};
 use libthyla_rs::io::{slurp_capped, Read, Write};
 use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
 use libthyla_rs::process::{Child, Command, ExitStatus, Stdio};
@@ -60,9 +61,9 @@ use libthyla_rs::{
 use libdriver::driver::to_allowance;
 use libdriver::{
     best_match, feed_ready_line, next_step, reconcile_reported_node, resolve, resolve_gathered,
-    BoundResources, DeviceId, DeviceNode, DiscoverySource, Disposition, DtbSource, Keeper,
+    BoundResources, DeviceId, DeviceNode, DiscoverySource, Disposition, DtbSource, Due,
     KeeperStep, KeptExit, Lifecycle, Manifest, PciSource, ReadyLine, Restart, RunOutcome,
-    SuperviseStep, EXIT_REFUSED, READY_LINE_MAX, RESTART_LIMIT,
+    SuperviseStep, Watch, EXIT_REFUSED, READY_LINE_MAX, RESTART_LIMIT,
 };
 
 #[global_allocator]
@@ -153,6 +154,7 @@ driver "netd" {
     serves    = "/net"
     restart   = on-crash
     lifecycle = persistent
+    clients   = reopen
     # Sequence numbers, transaction ids and local ports nobody can guess.
     caps      = ["csprng"]
 }
@@ -751,16 +753,19 @@ struct Residents {
     services: Vec<(i32, String)>,
 }
 
-/// One process the warden starts again when it dies: its pid, when it became
-/// ready, the grant a restart is cut from again, and its restart budget.
+/// One process the warden starts again when it dies.
 struct Kept {
     what: Keep,
+    /// Its incarnation, until that is reaped; 0 while there is none.
     pid: i32,
-    ready_ns: u64,
+    /// Where it stands, and its restart budget.
+    watch: Watch,
+    /// What a restart is cut from again.
     grant: BoundResources,
-    keeper: Keeper,
     /// Refusals in a row, so a long run of them is said sparsely.
     refusals: u32,
+    /// Its incarnation while that is not ready yet.
+    start: Option<Start>,
 }
 
 enum Keep {
@@ -768,24 +773,28 @@ enum Keep {
     Driver(Manifest),
 }
 
-/// How a start ended.
-enum Started {
-    /// It wrote READY and runs.
-    Ready(Child),
-    /// It exited before readiness with this code (`None`: it was killed for no
-    /// readiness, or could not be spawned).
-    Exited(Option<i32>),
+/// An incarnation that has not said READY yet.
+struct Start {
+    child: Child,
+    /// Its readiness pipe, until no such line can come any more.
+    pipe: Option<File>,
+    said: Vec<u8>,
+}
+
+fn now_ms() -> u64 {
+    monotonic_ns() / 1_000_000
 }
 
 impl Kept {
+    /// One that is ready already.
     fn new(what: Keep, pid: i32, grant: &BoundResources) -> Kept {
         Kept {
             what,
             pid,
-            ready_ns: monotonic_ns(),
+            watch: Watch::running(now_ms()),
             grant: grant.clone(),
-            keeper: Keeper::new(),
             refusals: 0,
+            start: None,
         }
     }
 
@@ -796,13 +805,57 @@ impl Kept {
         }
     }
 
-    fn start(&self) -> Started {
-        match &self.what {
-            Keep::Compositor => start_compositor(&self.grant),
-            Keep::Driver(m) => match spawn_driver(m, &self.grant, true) {
-                Ok(child) => await_started(m.name.as_str(), child),
-                Err(_) => Started::Exited(None),
-            },
+    /// Starts its next incarnation. False: it is not kept any longer.
+    fn begin(&mut self) -> bool {
+        let spawned = match &self.what {
+            Keep::Compositor => spawn_compositor(&self.grant),
+            Keep::Driver(m) => spawn_driver(m, &self.grant, true).ok(),
+        };
+        let Some(mut child) = spawned else {
+            return self.ended(None);
+        };
+        self.pid = child.pid();
+        self.watch.started(now_ms());
+        self.start = Some(Start { pipe: child.stdout.take(), child, said: Vec::new() });
+        true
+    }
+
+    /// The readiness pipe, while there is something to hear.
+    fn pipe(&self) -> Option<&File> {
+        self.start.as_ref()?.pipe.as_ref()
+    }
+
+    /// Takes what its incarnation has said: one read, which does not block where
+    /// the pipe is readable.
+    fn hear(&mut self) {
+        let Some(s) = self.start.as_mut() else { return };
+        let Some(pipe) = s.pipe.as_mut() else { return };
+        let mut chunk = [0u8; READY_LINE_MAX];
+        let heard = match pipe.read(&mut chunk) {
+            Ok(n) if n != 0 => feed_ready_line(&mut s.said, &chunk[..n]),
+            _ => ReadyLine::Garbled, // closed or broken: no line can come
+        };
+        match heard {
+            ReadyLine::NeedMore => {}
+            ReadyLine::Garbled => s.pipe = None, // its exit or its time decides
+            ReadyLine::Line(line) if line == "READY" => {
+                self.start = None;
+                self.watch.ready(now_ms());
+                match self.what {
+                    Keep::Compositor => say_compositor_up(self.pid),
+                    Keep::Driver(_) => say!("warden: {} pid={} up again (READY)", self.name(), self.pid),
+                }
+            }
+            ReadyLine::Line(_) => self.end(),
+        }
+    }
+
+    /// Ends an incarnation that did not get ready. It is reaped as any other.
+    fn end(&mut self) {
+        if let Some(s) = self.start.take() {
+            say!("warden: {} failed readiness", self.name());
+            let _ = s.child.kill();
+            self.watch.ending();
         }
     }
 
@@ -817,88 +870,127 @@ impl Kept {
         }
     }
 
-    /// Start it again under the keeper's policy, after it exited with `code`
-    /// having served `served_ms`. False: it is not kept any longer.
-    fn again(&mut self, code: Option<i32>, mut served_ms: u64) -> bool {
-        let mut exit = self.exit(code);
-        loop {
-            let before = self.keeper.restarts();
-            match self
-                .keeper
-                .next(exit, served_ms, monotonic_ns() / 1_000_000)
-            {
-                KeeperStep::Stop => {
-                    say!("warden: {} stopped cleanly -> not restarted", self.name());
-                    return false;
-                }
-                KeeperStep::GiveUp => {
-                    say!(
-                        "warden: {} gave up after {} restart(s) -- {}",
-                        self.name(),
-                        self.keeper.restarts(),
-                        match self.what {
-                            Keep::Compositor => "the display stays Lictor's",
-                            Keep::Driver(_) => "device unavailable",
-                        }
-                    );
-                    return false;
-                }
-                KeeperStep::Restart { delay_ms } => {
-                    if exit == KeptExit::Refused && self.keeper.restarts() == before {
-                        self.refusals = self.refusals.saturating_add(1);
-                        if self.refusals.is_power_of_two() {
-                            say!(
-                                "warden: {} refused by the seat ({} so far) -> retry after {}ms, not counted",
-                                self.name(),
-                                self.refusals,
-                                delay_ms
-                            );
-                        }
-                    } else {
-                        self.refusals = 0;
+    /// Its incarnation has exited with `code` (`None`: it was killed, or could not
+    /// be spawned), so the next one starts after a back-off. False: it is not kept
+    /// any longer.
+    fn ended(&mut self, code: Option<i32>) -> bool {
+        self.pid = 0;
+        self.start = None;
+        let exit = self.exit(code);
+        let before = self.watch.restarts();
+        match self.watch.ended(exit, now_ms()) {
+            KeeperStep::Stop => {
+                say!("warden: {} stopped cleanly -> not restarted", self.name());
+                false
+            }
+            KeeperStep::GiveUp => {
+                say!(
+                    "warden: {} gave up after {} restart(s) -- {}",
+                    self.name(),
+                    self.watch.restarts(),
+                    match self.what {
+                        Keep::Compositor => "the display stays Lictor's",
+                        Keep::Driver(_) => "device unavailable",
+                    }
+                );
+                false
+            }
+            KeeperStep::Restart { delay_ms } => {
+                if exit == KeptExit::Refused && self.watch.restarts() == before {
+                    self.refusals = self.refusals.saturating_add(1);
+                    if self.refusals.is_power_of_two() {
                         say!(
-                            "warden: {} -> restart {}/{} after {}ms",
+                            "warden: {} refused by the seat ({} so far) -> retry after {}ms, not counted",
                             self.name(),
-                            self.keeper.restarts(),
-                            RESTART_LIMIT,
+                            self.refusals,
                             delay_ms
                         );
                     }
-                    let _ = sleep(Duration::from_millis(delay_ms as u64));
-                    match self.start() {
-                        Started::Ready(child) => {
-                            self.pid = child.pid();
-                            self.ready_ns = monotonic_ns();
-                            return true;
-                        }
-                        Started::Exited(c) => {
-                            exit = self.exit(c);
-                            served_ms = 0;
-                        }
-                    }
+                } else {
+                    self.refusals = 0;
+                    say!(
+                        "warden: {} -> restart {}/{} after {}ms",
+                        self.name(),
+                        self.watch.restarts(),
+                        RESTART_LIMIT,
+                        delay_ms
+                    );
                 }
+                true
             }
         }
     }
 }
 
-/// Wait for the exits of what is kept and start it again under the keeper's policy
-/// (`libdriver::Keeper`: the driver budget, cleared by an incarnation that served
-/// 60 s; a start the seat broker refused is retried apart from it for 30 s). One is
-/// started at a time; an exit that falls into that time is reaped after it. The
-/// other services left running are the warden's children too: one that exits is
-/// reaped here and named, and none is restarted. Returns the warden's exit status
-/// once there is nothing to keep.
+/// Keeps what is to be kept: starts each again after it has ended, under its own
+/// `libdriver::Watch` (the driver budget, cleared by an incarnation that served 60 s;
+/// a start the seat broker refused is retried apart from it for 30 s). One loop serves
+/// all, so an end is reaped whatever another waits for. The other services left running
+/// are the warden's children too: one that exits is reaped here and named, and none is
+/// restarted. Returns the warden's exit status once there is nothing to keep.
 fn keep(residents: Residents) -> i64 {
     let Residents { mut kept, services } = residents;
     while !kept.is_empty() {
-        let mut word: i32 = 0;
-        // SAFETY: SVC wrapper; `word` outlives the call.
-        let got = unsafe { libthyla_rs::t_wait_pid_for(-1, libthyla_rs::T_WAIT_PACKED, &mut word) };
-        if got <= 0 {
-            say!("warden: no child left to keep (wait {}); exiting", got);
+        let now = now_ms();
+        let idle = kept.iter().filter_map(|k| k.watch.idle_ms(now)).min();
+        if let Some(ms) = idle {
+            listen(&mut kept, ms.min(READY_POLL_MS as u64) as u32);
+        }
+        if !reap(&mut kept, &services, idle.is_none()) {
             return 0;
         }
+        kept.retain_mut(|k| match k.watch.due(now_ms()) {
+            Due::Start => k.begin(),
+            Due::End => {
+                k.end();
+                true
+            }
+            Due::Nothing => true,
+        });
+    }
+    0
+}
+
+/// Waits for at most `ms`, or until one that is not ready yet says something, and
+/// takes what was said. No pipe reports that its writer has exited while another
+/// holds it, so the caller looks for ends in between.
+fn listen(kept: &mut [Kept], ms: u32) {
+    let mut ps = PollSet::with_capacity(kept.len());
+    for pipe in kept.iter().filter_map(|k| k.pipe()) {
+        ps.add(pipe, PollEvents::READ);
+    }
+    let mut fds: Vec<i32> = Vec::new();
+    if ps.len() != 0 {
+        if let Ok(results) = ps.poll(PollTimeout::Millis(ms)) {
+            fds.extend(results.filter(|ev| ev.is_readable() || ev.is_hup()).map(|ev| ev.fd));
+        }
+    } else {
+        let _ = sleep(Duration::from_millis(ms as u64));
+    }
+    for k in kept.iter_mut() {
+        if k.pipe().is_some_and(|p| fds.contains(&p.as_raw_fd())) {
+            k.hear();
+        }
+    }
+}
+
+/// Reaps every child that has ended; `wait`: waits for one where none has. False:
+/// there is none to wait for.
+fn reap(kept: &mut Vec<Kept>, services: &[(i32, String)], mut wait: bool) -> bool {
+    loop {
+        let mut word: i32 = 0;
+        let hang = if wait { 0 } else { libthyla_rs::T_WAIT_WNOHANG };
+        // SAFETY: SVC wrapper; `word` outlives the call.
+        let got = unsafe {
+            libthyla_rs::t_wait_pid_for(-1, libthyla_rs::T_WAIT_PACKED | hang, &mut word)
+        };
+        if got <= 0 {
+            if wait {
+                say!("warden: no child left to keep (wait {}); exiting", got);
+            }
+            return !wait;
+        }
+        wait = false;
         let code = if libthyla_rs::t_wait_if_exited(word) {
             Some(libthyla_rs::t_wait_exitstatus(word))
         } else {
@@ -920,72 +1012,80 @@ fn keep(residents: Residents) -> i64 {
             );
             continue;
         };
-        let served_ms = monotonic_ns().saturating_sub(kept[i].ready_ns) / 1_000_000;
-        say!(
-            "warden: {} pid={} exited code={:?} signal={:?} after {} ms",
-            kept[i].name(),
-            got,
-            code,
-            signal,
-            served_ms
-        );
-        if !kept[i].again(code, served_ms) {
-            kept.remove(i);
-        }
-    }
-    0
-}
-
-/// Wait until a started child says READY, ends, or is ended for saying nothing.
-fn await_started(name: &str, mut child: Child) -> Started {
-    match await_readiness(&mut child) {
-        Readiness::Signalled(ref line) if line == "READY" => Started::Ready(child),
-        Readiness::Exited(status) => {
+        let k = &mut kept[i];
+        if k.start.is_some() {
+            say!("warden: {} pid={} exited code={:?} before readiness", k.name(), got, code);
+        } else {
             say!(
-                "warden: {} pid={} exited code={:?} before readiness",
-                name,
-                child.pid(),
-                status.code()
+                "warden: {} pid={} exited code={:?} signal={:?} after {} ms",
+                k.name(),
+                got,
+                code,
+                signal,
+                k.watch.served_ms(now_ms())
             );
-            Started::Exited(status.code())
         }
-        _ => {
-            say!("warden: {} failed readiness", name);
-            let _ = child.kill();
-            let _ = child.wait();
-            Started::Exited(None)
+        if !k.ended(code) {
+            kept.remove(i);
         }
     }
 }
 
 /// The normal compositor is a separate DMA-only leaf, never a child of the
 /// hardware service. Kernel designation binds its actual process incarnation.
-fn start_compositor(grant: &BoundResources) -> Started {
+fn spawn_compositor(grant: &BoundResources) -> Option<Child> {
     let mut normal = grant.clone();
     normal.mmio.clear(); normal.irq.clear(); normal.pci = None; normal.pci_extra.clear();
     let Ok(desc) = normal.to_descriptor() else {
         say!("warden: compositor descriptor encode failed");
-        return Started::Exited(None);
+        return None;
     };
     let open_null = || OpenOptions::new().read(true).write(true).open("/dev/null");
     let (Ok(nin), Ok(nerr)) = (open_null(), open_null()) else {
         say!("warden: /dev/null open failed; cannot spawn the compositor");
-        return Started::Exited(None);
+        return None;
     };
     let mut cmd = Command::new("/bin/tapestryd");
     cmd.arg(desc).caps(T_CAP_HW_CREATE | T_CAP_CSPRNG_READ)
         .allowance(to_allowance(&normal))
         .perm(T_SPAWN_PERM_MAY_POST_SERVICE | libthyla_rs::T_SPAWN_PERM_SEAT_CLIENT)
         .stdin(Stdio::File(nin)).stdout(Stdio::Piped).stderr(Stdio::File(nerr));
-    let child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(error) => { say!("warden: compositor spawn failed {:?}", error); return Started::Exited(None); }
-    };
-    let started = await_started("compositor", child);
-    if let Started::Ready(child) = &started {
-        say!("warden: Tapestry pid={} READY with DMA-only allowance", child.pid());
+    match cmd.spawn() {
+        Ok(child) => Some(child),
+        Err(error) => {
+            say!("warden: compositor spawn failed {:?}", error);
+            None
+        }
     }
-    started
+}
+
+fn say_compositor_up(pid: i32) {
+    say!("warden: Tapestry pid={} READY with DMA-only allowance", pid);
+}
+
+/// Start the compositor in the bind phase, and wait until it says READY: its pid.
+/// One that ends before, or says nothing, is reaped here.
+fn start_compositor(grant: &BoundResources) -> Option<i32> {
+    let mut child = spawn_compositor(grant)?;
+    match await_readiness(&mut child) {
+        Readiness::Signalled(ref line) if line == "READY" => {
+            say_compositor_up(child.pid());
+            return Some(child.pid());
+        }
+        Readiness::Exited(status) => {
+            say!(
+                "warden: compositor pid={} exited code={:?} before readiness",
+                child.pid(),
+                status.code()
+            );
+        }
+        _ => {
+            say!("warden: compositor failed readiness");
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    None
 }
 
 /// Spawn the driver for a conferred grant: the confer. Encodes the grant into the
@@ -1144,18 +1244,12 @@ fn run_once(m: &Manifest, grant: &BoundResources, residents: &mut Residents, aga
                         pid
                     );
                     if m.name == "lictor" {
-                        match start_compositor(grant) {
-                            Started::Ready(c) => {
-                                residents
-                                    .kept
-                                    .push(Kept::new(Keep::Compositor, c.pid(), grant));
-                            }
-                            Started::Exited(_) => {
-                                let _ = child.kill();
-                                let _ = child.wait();
-                                return RunOutcome::Exited(None);
-                            }
-                        }
+                        let Some(pid) = start_compositor(grant) else {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return RunOutcome::Exited(None);
+                        };
+                        residents.kept.push(Kept::new(Keep::Compositor, pid, grant));
                     }
                     if m.is_kept() {
                         residents
