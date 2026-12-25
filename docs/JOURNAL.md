@@ -79,6 +79,8 @@ Boot three: 3004 of 3004. It then stops in user space, at `pouch-hello-malloc`, 
 
 **The merge with main boots whole on the Pi** (08:55Z, `room-first` af633d719, main 99259bcb0): 3012 of 3012 and all that follows. `check-decls.py` agrees over 283 files. Then 48 faults, an hour: the copy is seen now, and of 47 older ones 46 are red by their own test and one (`r_left_registered`) by five earlier tests of the same rule, after which the boot dies, as its description says. A boot that hangs in the suite is now ended after two silent minutes instead of at its limit of 400 s.
 
+**Main twice more, and both branches boot whole on it** (09:49Z to 10:05Z). Main went to a62fe9f91 with netd's cures and the kernel's half of switching off. A trial merge gave twenty conflicts, most in netd; main had resolved those already on the socket branch, so that branch went in first (7da5c996a) and main after it (3c9d4b6e6), with one generated view in conflict. The numbers handed out meanwhile (capability bit 15, process flag 27) were free here. On the Pi: `leda-next` before that merge 3004 of 3004 (ea2dda60f), `room-first` after it 3024 of 3024 (2c932f70e), every probe after the suite green in both. The programs on the Pi are of this morning's image, older than main's new ones, and `leda-next` itself has not booted since the last merge.
+
 ---
 ## 2026-12-24, from 17:26Z (leda): the follow-ups' last boot, and WebKit's patches meet the kernel that landed
 
