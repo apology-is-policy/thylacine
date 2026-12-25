@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Fri, 25 Dec 2026 03:06:26 +0100
+Date: Fri, 25 Dec 2026 03:57:55 +0100
 Subject: [PATCH] thylacine: B-4 WebKit's connections, semaphores and shared
  memory over hyphae
 
@@ -17,9 +17,9 @@ reads no further, and for all of them together: past that they wait for each
 other, and one that began a message and stopped ends. Only where a thread waits
 for what may be behind all this does the largest end. A peer that never reads
 its answers is read no further either. Past a limit for those that have read
-nothing for ten seconds one of them ends, and past a larger one for all of them
-the one that has been past its own limit for the longest time, and more of them
-until the rest is within it. What a connection has read goes at once when it is
+nothing for ten seconds the largest of them ends, and past a larger one for all
+of them the one that has been past its own limit for the longest time; in both
+cases more of them, until the rest is within it. What a connection has read goes at once when it is
 ended for a limit or invalidated here, also what is on its way to a work queue,
 a reply too.
 
@@ -67,12 +67,12 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  .../Platform/IPC/MessageReceiveQueues.h       |   14 +
  .../Platform/IPC/StreamClientConnection.cpp   |    4 +
  .../Platform/IPC/StreamClientConnection.h     |    4 +
- .../Platform/IPC/StreamServerConnection.cpp   |    5 +
- .../IPC/thylacine/ConnectionThylacine.cpp     | 1225 +++++++++++++++++
+ .../Platform/IPC/StreamServerConnection.cpp   |    8 +
+ .../IPC/thylacine/ConnectionThylacine.cpp     | 1226 +++++++++++++++++
  .../Platform/IPC/thylacine/CountedBytes.h     |   72 +
  .../IPC/thylacine/IPCSemaphoreThylacine.cpp   |  136 ++
  .../Platform/IPC/unix/IPCUtilitiesUnix.cpp    |    2 +-
- 17 files changed, 2222 insertions(+), 30 deletions(-)
+ 17 files changed, 2226 insertions(+), 30 deletions(-)
  create mode 100644 Source/WebKit/Platform/IPC/thylacine/ConnectionThylacine.cpp
  create mode 100644 Source/WebKit/Platform/IPC/thylacine/CountedBytes.h
  create mode 100644 Source/WebKit/Platform/IPC/thylacine/IPCSemaphoreThylacine.cpp
@@ -1532,27 +1532,30 @@ index 46a08b190f..0375769eb2 100644
      decoder.get() >> replyArguments;
      if (!replyArguments)
 diff --git a/Source/WebKit/Platform/IPC/StreamServerConnection.cpp b/Source/WebKit/Platform/IPC/StreamServerConnection.cpp
-index 3e5a602ae1..442fc9951d 100644
+index 3e5a602ae1..5cb279021d 100644
 --- a/Source/WebKit/Platform/IPC/StreamServerConnection.cpp
 +++ b/Source/WebKit/Platform/IPC/StreamServerConnection.cpp
-@@ -252,6 +252,11 @@ bool StreamServerConnection::processOutOfStreamMessage(Decoder& decoder)
+@@ -252,6 +252,14 @@ bool StreamServerConnection::processOutOfStreamMessage(Decoder& decoder)
          receiver = m_receivers.get(key);
      }
      if (receiver) {
 +#if OS(THYLACINE)
-+        // The connection has ended then. Its mark stays in the buffer, so nothing behind it is received either.
-+        if (!m_connection->mayReceive(*message))
++        // The connection has ended then, and the stream with it: the next message that has no receiver would take
++        // this one's mark away, and what is behind it would be received.
++        if (!m_connection->mayReceive(*message)) {
++            invalidate();
 +            return false;
++        }
 +#endif
          if (!dispatchStreamMessage(*message, *receiver))
              return false;
      }
 diff --git a/Source/WebKit/Platform/IPC/thylacine/ConnectionThylacine.cpp b/Source/WebKit/Platform/IPC/thylacine/ConnectionThylacine.cpp
 new file mode 100644
-index 0000000000..2bf8ec3978
+index 0000000000..eb49628278
 --- /dev/null
 +++ b/Source/WebKit/Platform/IPC/thylacine/ConnectionThylacine.cpp
-@@ -0,0 +1,1225 @@
+@@ -0,0 +1,1226 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -1681,14 +1684,14 @@ index 0000000000..2bf8ec3978
 +// When more than this waits there is no time to see who reads. Of the connections that hold more than unsentLimit the one
 +// ends that has done so for the longest time: its other side does not get out of that by taking a little now and then. When
 +// none holds as much, the one ends that holds the most. More of them end until this is enough, so what waits passes it by
-+// no more than one message of each thread that sends. The sizes of files do not count here: the process holds each file
++// no more than one message of each thread that sends, and less than bytesOfFile for each connection. The sizes of files do not count here: the process holds each file
 +// once, and may be sending it to many.
 +static constexpr size_t unsentLimitOfAll = 512 * MB;
 +
-+// What a file counts beside its size. A process may hold 1024 descriptors, and at most half of them wait to be sent, with
-+// those of one message more.
-+static constexpr size_t bytesOfFile = 1 * MB;
-+static_assert(unsentLimitOfAll / bytesOfFile <= 512);
++// What a file counts beside its size. A process may hold 4096 descriptors, and at most half of them wait to be sent, with
++// those of one message more for each thread that sends.
++static constexpr size_t bytesOfFile = 256 * KB;
++static_assert(unsentLimitOfAll / bytesOfFile <= 2048);
 +
 +// What the other side claims before anybody receives the message, of the room that this process has for all.
 +static constexpr size_t filesAheadLimit = 256;
@@ -2556,7 +2559,8 @@ index 0000000000..2bf8ec3978
 +    // The other side may have taken some since the first look.
 +    if (passesLimit(before))
 +        m_fullSince = MonotonicTime::now();
-+    return m_isServer && (before + bytes.inMemory) / MB > before / MB;
++    // Every file passes one of these, or many connections with a few files each would hold more than one can.
++    return m_isServer && (before + bytes.inMemory) / bytesOfFile > before / bytesOfFile;
 +}
 +
 +RefPtr<Connection> Connection::connectionWithTooMuchUnsent()

@@ -19,6 +19,7 @@ code:
   - usr/lib/thylajit/thyla_jit_thunk.h
   - usr/pouch-hello/pouch-hello-jitthunk.c
   - tools/interactive/ls-jsc.exp
+  - tools/check-webkit-numbers.py
   - tools/webkit-ipc.py
   - tools/webkit-ipc/hypha-linux.cpp
   - tools/webkit-ipc/faults.py
@@ -501,7 +502,7 @@ that nobody received.
 
 `m_unreceived` counts the bytes that have arrived and not been received, with those of an unfinished
 message, 1 KiB for each message and the room for attachments; the share of a message goes with its decoder.
-`m_unsent` counts what this side was given to send, by pages and with 1 MiB for each file, and `m_unsentInFiles` the
+`m_unsent` counts what this side was given to send, by pages and with 256 KiB for each file, and `m_unsentInFiles` the
 files' sizes; an encoder's share goes with the encoder (`CountedBytes`, for all of them). At 16 MiB of what came or of what
 waits to be sent the side that made the connection stops reading (`mayRead`), unless a thread of its
 dispatcher waits (`SyncMessageState::isWaiting`) or the peer has closed. At each further MiB of any connection
@@ -509,7 +510,7 @@ dispatcher waits (`SyncMessageState::isWaiting`) or the peer has closed. At each
 while less than 16 MiB of all is complete. `cutOff()` ends one that is still unfinished after ten seconds of reading, or the largest
 if the thread waits, and frees its messages from its own queue, without the dispatcher. What an invalidated connection has still to send
 stays then (`Unsent::Stays`), also when a claim was lost; it goes when the peer sent what was refused, or for the limits that follow (`Unsent::Goes`, `m_dropsUnsent`). What waits to be sent
-has two limits over all (`limitUnsent`, which ends one connection after another until they hold), asked where a connection's own sum passes another MiB, and every ten seconds while an output is
+has two limits over all (`limitUnsent`, which ends one connection after another until they hold), asked where a connection's own sum passes another 256 KiB (so with every file), and every ten seconds while an output is
 pending (`m_unsentLimitTimer`, which stops with the descriptor: a delayed function would keep the queue's thread). `m_lastTaken` is when the peer
 last took something: a write that succeeded, or the first message after an empty queue, set before its bytes; it means nothing before
 `m_isOtherSideThere`, the first thing that the peer sent, or took out of a full queue. Past 64 MiB, with the files' sizes, of those that have taken nothing for ten seconds the one of
@@ -726,6 +727,9 @@ check with no fault handler and the exit stubs that crashed on a full pool
 - `tools/forage.sh webkit` widens an existing checkout's sparse cone with
   `sparse-checkout add`, never `set`, so a directory added by hand survives
   a re-forage.
+- The patches carry numbers of the kernel's: call numbers, rights, and limits that they stay below. WebKit cannot
+  include the kernel's headers, so `tools/check-webkit-numbers.py` compares them in every build. It was written when
+  a program's 1024 handles had become 4096 and the patches still said 1024.
 - Patch 0008 has never been compiled for the device as part of WebKit. Its evidence is
   WebKit's own tests and ours on Linux over a stand-in for the calls (`tools/webkit-ipc.py`); `docs/BROWSER-IPC-DESIGN.md`
   section 12 lists what waits for B-5. What it has inside `ENABLE(IPC_TESTING_API)` was compiled by nothing: no

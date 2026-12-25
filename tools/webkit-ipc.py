@@ -54,11 +54,8 @@ EDITS = [
     # And less memory, for a host that has little. One of their replies has 100 MB.
     (CONNECTION, 1, r'(unreceivedLimitOfAll = )256', r'\g<1>128'),
     # Our tests alone have less of this one, 128 MiB. WebKit's have what the product has.
-    (CONNECTION, 1, r'(static_assert\(unsentLimitOfAll / bytesOfFile <= 512\);\n)',
+    (CONNECTION, 1, r'(static_assert\(unsentLimitOfAll / bytesOfFile <= 2048\);\n)',
      r'\1extern std::atomic<size_t> g_unsentLimitOfAll;\n#define unsentLimitOfAll g_unsentLimitOfAll.load()\n'),
-    # They give 2004 files at once. A process has 1024 descriptors, and here a connection ends when 512 wait to be
-    # sent, which they do when the other side is the slower one, under TSan every time.
-    (TESTS + 'Tests/IPC/StreamConnectionTests.cpp', 1, r'(SendAndInvalidate\)\n\{\n    const uint64_t messageCount = )2004', r'\g<1>500'),
     # Two threads send while this one goes from opening the connection to its first wait. When both messages are there
     # before it, the wait hands out the first itself and says so. With 20 ms between the two that is what always happens.
     (TESTS + 'Tests/IPC/ConnectionTests.cpp', 1, r'(i < 30u; i \+= 3\) \{\n.*\n\s+EXPECT_TRUE\(result == IPC::Error::NoError)\);',

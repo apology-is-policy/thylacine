@@ -42,7 +42,7 @@ static constexpr size_t unreceivedLimit = 16 * MB;
 static constexpr size_t unsentLimit = 16 * MB;
 static constexpr size_t unsentLimitOfIdle = 64 * MB;
 static constexpr size_t unsentLimitOfAll = 128 * MB;
-static constexpr size_t bytesOfFile = 1 * MB;
+static constexpr size_t bytesOfFile = 256 * KB;
 static constexpr size_t bytesOfMessage = 1 * KB;
 static constexpr int always = std::numeric_limits<int>::max();
 
@@ -175,7 +175,7 @@ public:
     {
         size_t count = 0;
         struct stat status;
-        for (int fd = 0; fd < 1024; ++fd)
+        for (int fd = 0; fd < 4096; ++fd)
             count += !fstat(fd, &status) && !S_ISFIFO(status.st_mode); // a run loop keeps its wake pipe
         return count;
     }
@@ -2958,6 +2958,59 @@ TEST_F(RawEndTest, ClosingOneThatFoundNoRoom)
     b()->removeWorkQueueMessageReceiver(IPC::ReceiverName::IPCTester);
 }
 
+// The dispatcher finds that a file is gone when its connection has ended by itself. The files that were sent before are
+// the other side's for some time more.
+TEST_F(RawEndTest, ClosingOneWhoseDispatcherLosesAFile)
+{
+    putFile(1);
+    EXPECT_TRUE(waitForPending(*b(), 1));
+    sendFile(*b(), 1);
+    EXPECT_EQ(b()->flushSentMessages(waitTime), IPC::Error::NoError);
+    auto reply = makeUniqueRef<IPC::Encoder>(IPC::MessageName::SyncMessageReply, 1);
+    for (size_t i = 0; i < 255; ++i)
+        reply->addAttachment({ });
+    b()->sendSyncReply(WTF::move(reply));
+    EXPECT_TRUE(sleepUntil([&] { return !b()->isValid(); }));
+    ensureConnectionWorkQueueEmpty(*b());
+    g_refusedClaimError = ENOENT;
+    g_claimsToRefuse = 1;
+    EXPECT_TRUE(runUntil([&] { return !g_claimsToRefuse; }));
+    ensureConnectionWorkQueueEmpty(*b());
+    EXPECT_FALSE(isClosedWithin(20_ms));
+    std::array<uint8_t, 4096> bytes;
+    ASSERT_GT(read(raw.value(), bytes.data(), bytes.size()), static_cast<ssize_t>(sizeof(Header)));
+    Header header;
+    memcpySpan(asMutableByteSpan(header), std::span<const uint8_t> { bytes }.first(sizeof(Header)));
+    Hypha::ClaimedFile file { Hypha::KindWaterhole, 9, 1 << 20, 0, 0 };
+    EXPECT_EQ(Hypha::claim(raw.value(), header.offerNumber, &file, 1), 0);
+    close(file.fileDescriptor);
+    EXPECT_TRUE(bClient().takeMessages().isEmpty());
+}
+
+// Two threads find at the same time that too much waits.
+TEST_F(RawEndTest, TwoThreadsPassTheLimit)
+{
+    std::array<OtherConnection, 4> others;
+    auto sum = [&] {
+        size_t bytes = 0;
+        for (auto& other : others)
+            bytes += other.connection->unsentBytesForTesting();
+        return bytes;
+    };
+    std::array<RefPtr<Thread>, 2> threads;
+    for (size_t t = 0; t < 2; ++t) {
+        threads[t] = Thread::create("sender"_s, [&, t] {
+            for (size_t i = 0; i < 10; ++i)
+                sendLarge(*others[t * 2 + i % 2].connection, 20 * MB);
+        });
+    }
+    for (auto& thread : threads)
+        thread->waitForCompletion();
+    EXPECT_TRUE(sleepUntil([&] { return sum() <= unsentLimitOfAll; }, longestWait / 4));
+    EXPECT_TRUE(std::ranges::any_of(others, [](auto& other) { return other.connection->isValid(); }));
+    EXPECT_FALSE(std::ranges::all_of(others, [](auto& other) { return other.connection->isValid(); }));
+}
+
 // What waits may be files, and each is a descriptor of this process.
 TEST_F(RawEndTest, FilesThatNobodyReads)
 {
@@ -2968,10 +3021,31 @@ TEST_F(RawEndTest, FilesThatNobodyReads)
     size_t count = 0;
     while (count < most * 2 && trySendFile(*b(), 1))
         ++count;
-    EXPECT_GE(count, most - 2);
+    // Each message takes a page beside its file, and a little more.
+    EXPECT_GE(count, most - most / 32);
     EXPECT_LE(count, most);
     EXPECT_TRUE(runUntil([&] { return bClient().gotDidClose(); }, waitTime / 4));
     EXPECT_TRUE(sleepUntil([&] { return openDescriptors() <= before; }, waitTime / 4));
+}
+
+// Several connections hold no more together than one, however few each has.
+TEST_F(RawEndTest, FewFilesForEachOfSeveral)
+{
+    static_assert(126 * MB < unsentLimitOfAll && 126 * MB + 4 * 3 * bytesOfFile > unsentLimitOfAll && 4 * bytesOfFile <= 1 * MB);
+    OtherConnection others[4];
+    for (auto& other : others) {
+        while (other.connection->flushSentMessages(50_ms) == IPC::Error::NoError)
+            EXPECT_TRUE(sendLarge(*other.connection, 4 * KB));
+    }
+    EXPECT_TRUE(sendLarge(*b(), 126 * MB));
+    EXPECT_TRUE(b()->isValid());
+    for (auto& other : others) {
+        for (int i = 0; i < 3; ++i)
+            EXPECT_TRUE(trySendFile(*other.connection, 1));
+    }
+    EXPECT_TRUE(runUntil([&] { return bClient().gotDidClose(); }, longestWait / 4));
+    for (auto& other : others)
+        EXPECT_TRUE(other.connection->isValid());
 }
 
 // Large ones may wait for many at once, and this side holds them once. But not for ever.
@@ -3204,6 +3278,12 @@ struct StreamSyncMessageForAFile {
     template<typename Encoder> void encode(Encoder&) { }
 };
 
+struct StreamMessageInTheBuffer {
+    static constexpr bool isSync = false, isStreamEncodable = true, isStreamBatched = false;
+    static constexpr IPC::MessageName name() { return IPC::MessageName::IPCStreamTester_AsyncPing; }
+    template<typename Encoder> void encode(Encoder&) { }
+};
+
 // Receives what a stream brings, and answers with a file.
 class StreamReceiver final : public IPC::StreamServerConnection::Client {
     WTF_DEPRECATED_MAKE_FAST_ALLOCATED(StreamReceiver);
@@ -3216,7 +3296,7 @@ public:
             auto memory = WebCore::SharedMemory::allocate(64);
             memory->mutableSpan()[0] = RawEnd::valueOfFile;
             connection.sendSyncReply<StreamSyncMessageForAFile>(decoder.syncRequestID(), MaybeFile { memory->createHandle(WebCore::SharedMemory::Protection::ReadOnly) });
-        } else
+        } else if (decoder.messageName() == StreamTestMessage::name())
             files += HyphaConnectionTest::hasItsFile(decoder);
         ++got;
     }
@@ -3263,13 +3343,13 @@ public:
         });
         isDone.wait();
     }
-    void sendFileBeside()
+    void sendFileBeside(uint64_t receiverID = 1)
     {
         stream->send(StreamTestMessage { { [](auto& encoder) {
             auto memory = WebCore::SharedMemory::allocate(64);
             memory->mutableSpan()[0] = 1;
             encoder << *memory->createHandle(WebCore::SharedMemory::Protection::ReadOnly);
-        } } }, destination);
+        } } }, ObjectIdentifier<StreamTestMessage> { receiverID });
     }
     const ObjectIdentifier<StreamTestMessage> destination { 1 };
     const Ref<IPC::StreamConnectionWorkQueue> queue { IPC::StreamConnectionWorkQueue::create("StreamFileTest"_s) };
@@ -3287,7 +3367,8 @@ TEST_F(StreamFileTest, FilesArrive)
     EXPECT_EQ(receiver->files, 1u);
 }
 
-// The other side may have ended. Nobody calls its message invalid, and nothing behind that is received.
+// The other side may have ended. Nobody calls its message invalid, and nothing behind that is received, also when the
+// message after it has no receiver and is skipped.
 TEST_F(StreamFileTest, MessageWhoseFileIsGone)
 {
     BinarySemaphore isHeld, go;
@@ -3299,15 +3380,28 @@ TEST_F(StreamFileTest, MessageWhoseFileIsGone)
     // Its side takes files as they come, unless there is no room.
     g_claimsToRefuse = 2;
     sendFileBeside();
-    sendFileBeside();
+    stream->send(StreamMessageInTheBuffer { }, destination);
+    sendFileBeside(2);
     EXPECT_TRUE(sleepUntil([&] { return !g_claimsToRefuse; }));
     ensureConnectionWorkQueueEmpty(server->connection());
     g_refusedClaimError = ENOENT;
     g_claimsToRefuse = 1;
     go.signal();
     EXPECT_TRUE(runUntil([&] { return client->gotDidClose(); }));
-    onQueue([] { });
+    // Each of these looks at the streams once more.
+    for (int i = 0; i < 4; ++i)
+        onQueue([] { });
     EXPECT_EQ(receiver->got, 0u);
+    EXPECT_EQ(receiver->invalid, 0u);
+}
+
+// What the test above has, without the loss.
+TEST_F(StreamFileTest, MessageWithoutAReceiverIsSkipped)
+{
+    stream->send(StreamMessageInTheBuffer { }, destination);
+    sendFileBeside(2);
+    EXPECT_TRUE(RawEnd::isFileOfAReply(std::get<0>(stream->sendSync(StreamSyncMessageForAFile { }, destination).takeReply())));
+    EXPECT_EQ(receiver->got, 2u);
     EXPECT_EQ(receiver->invalid, 0u);
 }
 

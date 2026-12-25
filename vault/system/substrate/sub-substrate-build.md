@@ -34,7 +34,7 @@ locks: []
 abis: []
 design: ["docs/TOOLING.md"]
 created: 2026-08-01
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## The fid cap check (2026-12-15)
 
@@ -44,6 +44,15 @@ form check: `--self-test` first, then `--stratum "$(stratum_src_dir)"` compares
 `STM_9P_MAX_FIDS` (`include/stratum/9p.h`); a difference, a missing or doubled define, or
 an unreadable header stops the build (ARCH 21.12 part 3: the cap is Stratum's, compared
 rather than copied).
+
+## The WebKit number check (2026-12-25)
+
+`tools/check-webkit-numbers.py`, after the expect form check, on every build with or without
+`CHUNK_WEBKIT`: the numbers of the kernel's in the added lines of `usr/ports/webkit/patches` (call
+numbers, rights, records, and limits that must stay below the kernel's) against the kernel's headers. WebKit cannot include
+those, and most builds do not compile it. `--self-test` first, which halves each of the kernel's
+numbers and wants its comparison to fail; a pattern that is found in no place or in two stops
+the build.
 
 ## Purpose
 

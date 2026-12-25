@@ -1056,6 +1056,14 @@ DOSBOXCONF
         || { echo "==> expect form check FAILED -- see tools/check-expect-forms.py" >&2
              exit 1; }
 
+    # WebKit's patches carry call numbers and limits of the kernel's, and most builds
+    # do not compile WebKit.
+    echo "==> WebKit number check (the patches and the kernel's headers agree)"
+    python3 "$REPO_ROOT/tools/check-webkit-numbers.py" --self-test \
+        && python3 "$REPO_ROOT/tools/check-webkit-numbers.py" --root "$REPO_ROOT" \
+        || { echo "==> WebKit number check FAILED -- see tools/check-webkit-numbers.py" >&2
+             exit 1; }
+
     # The scenarios that read the glass take the trusted screen's ground colour
     # from the renderer's source; a reworded declaration fails them minutes in.
     echo "==> trusted ground check (the glass scenarios can read lictor's colour)"
