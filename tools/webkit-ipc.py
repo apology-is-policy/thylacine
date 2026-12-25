@@ -51,9 +51,9 @@ CONNECTION = 'Source/WebKit/Platform/IPC/thylacine/ConnectionThylacine.cpp'
 EDITS = [
     # Ten seconds in the connection are two here: several tests wait for them.
     (CONNECTION, 1, r'(longestWait = )10_s', r'\g<1>2_s'),
-    # And half of the memory, for a host that has little. One of their replies has 100 MB.
+    # And less memory, for a host that has little. One of their replies has 100 MB.
     (CONNECTION, 1, r'(unreceivedLimitOfAll = )256', r'\g<1>128'),
-    (CONNECTION, 1, r'(unsentLimitOfAll = )256', r'\g<1>128'),
+    (CONNECTION, 1, r'(unsentLimitOfAll = )512', r'\g<1>128'),
     # A reply of 100 MB takes 0.45 s, and longer beside other work, so 1 s proves nothing.
     # A wake-up that is lost still fails at 10 s.
     (TESTS + 'Tests/IPC/ConnectionTests.cpp', 1, r'(kDefaultWaitForTimeout = )1_s', r'\g<1>10_s'),
@@ -110,15 +110,15 @@ def stage(d, fork, commit):
     if not (d / CONNECTION).is_file():
         fail('%s has no message layer for Thylacine: patch 0008 is not applied' % fork)
     guarded = 0
-    for part in ('WebKit', 'WebCore'):
-        for f in (d / 'Source' / part).rglob('*'):
-            if f.suffix not in ('.h', '.cpp', '.in'):
-                continue
-            text = f.read_text()
-            new = re.sub(r'(?<!\()OS\(THYLACINE\)', '(OS(THYLACINE) || defined(HYPHA_EMULATION))', text)
-            if new != text:
-                guarded += 1
-                f.write_text(new)
+    # WTF's other lines for Thylacine are about its memory and its threads, not about messages.
+    for f in [d / 'Source/WTF/wtf/NativePromise.h'] + [f for part in ('WebKit', 'WebCore') for f in (d / 'Source' / part).rglob('*')]:
+        if f.suffix not in ('.h', '.cpp', '.in'):
+            continue
+        text = f.read_text()
+        new = re.sub(r'(?<!\()OS\(THYLACINE\)', '(OS(THYLACINE) || defined(HYPHA_EMULATION))', text)
+        if new != text:
+            guarded += 1
+            f.write_text(new)
     if not guarded:
         fail('nothing in the fork says OS(THYLACINE)')
     for f, count, old, new in EDITS:
