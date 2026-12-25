@@ -1,0 +1,10 @@
+# Tests of curl's that pass and check nothing in this build: their body stands under an #if for something else.
+# number, sha256 of the source it was read in, what it is for. tools/curl-testlist.py refuses a line that no longer fits.
+1656 7929c44851497aba32143c146cd9a3aed822345fd69508d7d8b285b72333ed18 a certificate's dates, for GnuTLS, Schannel, mbedTLS and rustls
+1657 40d520135a506376f820dc68bdeb3fea750b7f13c9e7c2afb8ce9ff5b7264a28 ASN.1, for the same
+1658 6a9f3460b2241417cebf2909a2f8c0a94dcc4b3d089b03f6f7790f24f5f46304 HTTPS records
+1666 b26c5b48f7d49a683ee68b11cccc8abcb6d34c98ac33e775b6cc65804d7b0fce object identifiers, for GnuTLS, Schannel, mbedTLS and rustls
+1667 b384486c83f18f32bcc060f978517f2ecef352fb143ff38d8adc542c55a159ed ASN.1 values, for the same
+1676 e34a8543a731426e36858bef36b523d1ecc196864d4a0ce774cd40ebf22a6879 a certificate's name, for the same
+3205 8e679366117622da9ee7cafdd4f30201b059900bf336fa6222a773d5b82a9b39 cipher names, for mbedTLS and rustls
+3302 2076fe52e7d1d109445b244d0f7ec01946ede2a0e13eef7fba756077f0bce77b GSS-API

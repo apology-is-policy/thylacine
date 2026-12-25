@@ -16,6 +16,10 @@ code:
   - usr/ports/sqlite/tests/sqlite-modes.c
   - tools/openssl-testlist.py
   - tools/test-openssl-testlist.py
+  - tools/curl-testlist.py
+  - tools/test-curl-testlist.py
+  - tools/check-libtests-writes.py
+  - tools/test-check-libtests-writes.py
 audit: none
 guarded-by: []
 validated-by: [prose, gate-interactive]
@@ -23,7 +27,7 @@ locks: []
 abis: []
 design: ["docs/BROWSER-DESIGN.md"]
 created: 2026-10-15
-updated: 2026-12-22
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -93,7 +97,8 @@ then optionally `builtin <kind>` (`copy`, `cmp`, `sha256`, `mkdir`, `rmtree`,
 `tap`), one `arg` per argv element or
 operand (for a program the first is the program), and for a program
 optionally `stdin`, `stdout`, `stderr` (paths) and one of `status any` (not
-checked) and `status fails` (it must fail, by a nonzero status or a note). A line
+checked), `status fails` (it must fail, by a nonzero status or a note) and
+`status <n>` (it must exit with n, 2 to 255). A line
 format, so the native parser is a split on the first space and no quoting
 exists to get wrong; a builtin with the wrong number of operands, or with a
 redirect, is refused at parse time.
@@ -312,7 +317,8 @@ reason. Each command is one muster
 test, `<recipe>.<k>`, after the one before it. What a recipe's Perl does beside
 starting programs is carried as steps: a file it made for a program to read is
 copied first, an output it compared is compared with the same bytes, a program
-it expected to fail is `status fails`. Perl that judges anything in another way
+it expected to fail is `status fails` (`status <n>`, for curl, is one that must
+exit with n, from 2 on: a program that a note ended reads as 1). Perl that judges anything in another way
 is refused by the words it uses, so a release that adds such a check stops the
 build instead of losing it. `tools/test-openssl-testlist.py` holds these rules'
 cases, and the build runs it first.
@@ -321,6 +327,35 @@ Upstream's harness makes a run directory for each recipe
 (`test-runs/<recipe>`) and starts its programs there. The stage has none:
 muster makes a test's `cwd` when it is missing, so the directory lands in the
 layer the scenario binds over the build tree, where the test's user can write.
+That layer covers the build tree's own directory and none of the staged ones below
+it, whose files are SYSTEM's: a test that makes something in one of those is refused.
+On the build host nothing shows it, since the whole tree is the tester's own.
+`tools/check-libtests-writes.py` reads it off the manifests at the end of the staging:
+whatever a step makes, and a `cwd` that is not staged, must have a directory from
+`writable` as its nearest staged parent. What a program writes by itself is in no
+manifest; curl's `cwd` and its `log` are made at run time, so there it can write.
+
+**libpsl and curl (B-3l).** libpsl's five test programs come from automake,
+which registers nothing a cross build could list; `tools/libtests-psl.json`
+names them. curl's suite is a Perl harness over one description a test
+(`tests/data/testN`), most of which its own servers answer. Three of its
+programs are compiled tests (`units`, `tunits`, `libtests`), and
+`tools/curl-testlist.py` reads the descriptions of every test that runs one of
+them and names no server: its command, its environment, its input file, the
+exact exit status, and the output or file it is judged by, each a `cmp` step.
+A test runs in `build/run/<n>`, which is not staged; its input and the bytes it is
+compared with are staged under `build/tests/in/<n>`, and the input is copied first.
+It reads as the harness does (the `%if` lines, the substitutions, a program
+named by the keyword), takes the features from the build's own `curl-config`
+and `src/curlinfo`, and leaves out what the harness would, but only for a
+feature that its table `MISSING` holds with a reason. So an option that
+switches something off stops the build. Eight unit tests that upstream's own
+`#if` leaves without a check under OpenSSL are left out by
+`usr/ports/curl/tests/hollow.txt`, which holds the sha256 of each one's source: a
+source that changed, or a line that no test uses, stops the build. The harness
+would count them as passed. What needs a server (349 tests) and the
+curl tool's own command lines are not run; `ls-curl.exp` runs the tool and the
+library against a server on the host.
 
 The programs are links to one ([[sub-substrate-build]]), so a manifest's `link`
 entries are what puts them on the device, and muster passes each its own name as

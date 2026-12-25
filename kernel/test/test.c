@@ -49,6 +49,7 @@
 #include <thylacine/vivarium.h>     // test_caught: a Linux Proc's handler row
 #include "../../mm/slub.h"          // test_caught: the sigtab proc_free frees
 #include "../../arch/arm64/uaccess.h"   // a caller's memory, by its own rights
+#include "../../arch/arm64/mmu.h"       // the kernel's user-half root
 
 // ---------------------------------------------------------------------------
 // Terminal park + reap for in-kernel test kthreads (#108/#109).
@@ -243,6 +244,27 @@ struct Thread *test_kthread_create_for(struct Proc *owner, void (*entry)(void *)
 // The count is the thread's own to change, and it is not running yet (or is the caller).
 void test_thread_direct(struct Thread *t) {
     t->preempt_count = 1;
+}
+
+struct test_lent test_lend(struct Proc *p) {
+    irq_state_t s = spin_lock_irqsave(NULL);
+    struct test_lent l = { current_thread()->proc, s };
+    current_thread()->proc = p;
+    return l;
+}
+
+void test_back(struct test_lent l) {
+    current_thread()->proc = l.own;
+    spin_unlock_irqrestore(NULL, l.irq);
+}
+
+// Is the runner still on the kernel's page tables? If not, it is put back.
+static bool runner_kept_its_root(void) {
+    u64 want = (u64)mmu_kernel_ttbr0_pa(), live;
+    __asm__ __volatile__("mrs %0, ttbr0_el1" : "=r"(live));
+    if (live == want) return true;
+    __asm__ __volatile__("msr ttbr0_el1, %0\n\tisb" : : "r"(want) : "memory");
+    return false;
 }
 
 void test_kthread_forget(struct Thread *t) {
@@ -5396,6 +5418,14 @@ void test_run_all(void) {
         }
         if (handle_refuse_install_disarm_for_test() && !current_test->failed)
             test_fail("test left a refused install armed, which the next open would have met");
+
+        // Its next store to a user address would walk tables that may be freed by
+        // then, and die in whichever test makes it.
+        if (!runner_kept_its_root()) {
+            uart_puts("RUNNER-OFF-ITS-ROOT ");
+            if (!current_test->failed)
+                test_fail("the runner was switched out while lent to another Proc (see test_lend)");
+        }
 
         // A charge and its return no longer pair. Nothing else would say so, because at
         // MM-1 no decision reads this ledger.

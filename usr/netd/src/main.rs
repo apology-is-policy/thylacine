@@ -302,7 +302,7 @@ impl Driver for NetD {
         // seed (the DHCP xid + TCP ISN source; from the kernel CSPRNG).
         let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
         // Without it whoever guesses them forges an answer, so netd does not run.
-        let mut seed = [0u8; 8];
+        let mut seed = [0u8; 32];
         libthyla_rs::rand::fill_bytes(&mut seed).map_err(|e| {
             say!(
                 "netd: no random numbers ({:?}; needs caps = [\"csprng\"]) -- refusing",
@@ -310,7 +310,7 @@ impl Driver for NetD {
             );
             Error::Hardware
         })?;
-        config.random_seed = u64::from_le_bytes(seed);
+        config.random_seed = seed;
 
         // smoltcp's clock: a monotonic millisecond count off a base Instant.
         let base = Instant::now();
