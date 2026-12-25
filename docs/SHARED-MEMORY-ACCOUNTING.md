@@ -943,11 +943,12 @@ may have its capabilities, which is all the debug gate compares (I-39). `ACCOUNT
 outlives the handle. `NODUMP` is not set: a handle is no secret, and reading the holder gives nobody its
 use. Section 14 owed this, and section 15's ceiling waits for the same seal.
 
-The seal protects the limit and not the account next to it. A confined program can still debug another
-program of its principal that holds no control and is born outside its account, when it has that one's
-capabilities, and have it allocate there. The gate would have to ask whether the target's account is the
-debugger's own or below it. I-39 is binding, so that is the operator's to decide; until then a program
-that is confined against its will needs a namespace without `/proc`, which is what a container has.
+The seal protects the limit and not the account next to it. A confined program could still debug another
+program of its principal that holds no control and is born outside its account, when it had that one's
+capabilities, and have it allocate there. So the owner axis of the debug gate asks one thing more: that
+the target is charged to the debugger's own account or to one below it (I-39, `docs/DEBUG-FS-DESIGN.md`
+section 3.5; operator, 2026-12-25). `CAP_DEBUG` and `CAP_HOSTOWNER` are not bound by it, and the seal is
+still what stands between them and the holder.
 
 ### Step (f): a limit on what a program allocates for itself
 

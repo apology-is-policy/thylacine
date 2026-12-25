@@ -152,7 +152,10 @@ refused with `permission denied`, and a thread directory they name answers
 `no such file or namespace entry`, as a thread that does not exist answers
 everyone. Reading `kstack` needs the authority to debug the process: its owner,
 while holding every capability the process holds, or a holder of `CAP_DEBUG` or
-`CAP_HOSTOWNER`. No one may read the stack of a process that has made itself
+`CAP_HOSTOWNER`. An owner's authority also ends at its memory account: the
+process must be charged to the same account as the program that asks, or to one
+below it. Each login has an account of its own, so a program of one login cannot
+debug a program of another. No one may read the stack of a process that has made itself
 untraceable, such as the login session. A thread that exits leaves the listing,
 and a `kstack` opened before it exited then fails with `I/O error`.
 

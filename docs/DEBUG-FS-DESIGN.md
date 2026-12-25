@@ -100,7 +100,9 @@ loop with no blockers:
 > owner OR the domain cap, as the kill gate is owner OR
 > `CAP_HOSTOWNER`/`CAP_KILL`) **with the owner axis narrowed by the
 > capability-cover rule of §3.1 — debug is the one axis where same-principal is
-> necessary but not sufficient.** `CAP_HOSTOWNER` is a debug axis (the Plan 9 "eve"
+> necessary but not sufficient — and by the account rule of §3.5: the target is
+> charged to the caller's memory account or to one below it.** `CAP_HOSTOWNER` is a
+> debug axis (the Plan 9 "eve"
 > super-user shape; the host owner already kills/chowns/DAC-overrides any target,
 > and debug is strictly less invasive than kill — user-voted 2026-07-15);
 > `CAP_DEBUG` is the clearance-grantable cross-identity axis for a non-hostowner
@@ -917,6 +919,58 @@ call the carve, as it does.
   traffic.
 - A COW child's *private* copies are untouched: whether a copy of a secret is
   itself secret is still decision A.
+
+### 3.5 The account rule (operator-voted 2026-12-25)
+
+> **The owner axis admits only a target that is charged to the caller's memory
+> account or to an account below it.** A same-principal caller anywhere else in the
+> tree needs `CAP_DEBUG`/`CAP_HOSTOWNER`, as one that does not cover the target does.
+
+**The defect.** A limit on a memory account binds the programs born under it
+(SHARED-MEMORY-ACCOUNTING section 16). Such a program has its maker's principal and
+may have all of its capabilities, so cover admitted it to any peer of equal
+authority outside the account. It could attach, write that peer's registers and
+memory, and have it allocate there. A limit was then no boundary against the other
+programs of the same user. This is the general shape 3.1 names, authority that is
+not a capability: which account a Proc is charged to is one more thing that cover
+cannot see.
+
+**Why the tree and not the limits.** The rule asks where the two accounts stand and
+never whether a limit is set. Limits change while a debugger is attached, and a
+debugger would learn from a refusal that somebody had set one. Where an account
+stands never changes: a Proc's account is set at its birth, and an account's parent
+when it is made. So the answer for one pair of Procs is the same for as long as both
+live, and nothing has to be asked again when a limit moves.
+
+**Why only the owner axis.** `CAP_DEBUG` and `CAP_HOSTOWNER` are authority over
+Procs of any owner, given through the trusted path. A session and the boot services
+are charged to accounts beside each other, so the rule on those axes would leave
+nobody able to debug a service from a session. A program that is to be confined must
+not be given either, which I-2 sees to at every fork.
+
+**The image needs no join here.** Every other guard on an image is asked over all
+who map it (3.3, 3.4). All who map one have one account: a fork gives the child its
+parent's, with the space shared or copied, and only a spawn names another, for a
+child that starts with an empty space. `rfork_internal` ends the kernel on a birth
+that names an account and shares or copies memory, so a new caller cannot make the
+sentence false in silence. Memory passed by offer and claim, and a Weft ring, is
+shared across accounts and is outside the join for 3.4's reason.
+
+**What it costs.** Each login has an account of its own, so a user logged in twice
+cannot debug a program of one login from the other without `CAP_DEBUG`. A shell
+still debugs everything it starts, under its own account or under a child account
+that it made. The diagnostics behind the same predicate go the same way: `kstack`,
+`wait`, and the addresses of code rows in `maps`.
+
+**What it does not close.** Run control rests on the attach slot alone (4.3), so a
+control file that is already attached and is then handed to a confined program still
+stops and resumes its target. It writes neither registers nor memory for that
+program: each of those asks the gate of whoever calls.
+
+**Prior art.** Linux's Landlock lets a sandboxed process trace another only when the
+tracee is in the tracer's own domain or one nested in it, which is this rule for
+another kind of confinement. Linux cgroups have no such rule, and a process there
+may drive a peer outside its memory cgroup.
 
 ## 4. 8a-1 — the software-checkpoint tier
 
