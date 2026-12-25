@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Fri, 25 Dec 2026 15:26:50 +0100
+Subject: [PATCH] hw/virtio: stop the ioeventfds of a device once
+
+Stopping them hands on the notifications that are still pending. The queue's
+handler takes a message, and with VIRTIO_RING_F_EVENT_IDX that writes to the
+used ring, which the guest may have put on the registers of the same device or
+into its PCI configuration space. The write could stop the ioeventfds again
+from within the first stop, and memory_region_del_eventfd() asserted. A guest
+could end QEMU that way, also while its machine was being saved.
+
+A stop or a start from within a stop does nothing now.
+---
+ hw/virtio/virtio-bus.c         | 4 +++-
+ include/hw/virtio/virtio-bus.h | 7 +++++++
+ 2 files changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/hw/virtio/virtio-bus.c b/hw/virtio/virtio-bus.c
+index 9b545ac..46c734e 100644
+--- a/hw/virtio/virtio-bus.c
++++ b/hw/virtio/virtio-bus.c
+@@ -253,7 +253,7 @@ void virtio_bus_stop_ioeventfd(VirtioBusState *bus)
+     VirtIODevice *vdev;
+     VirtioDeviceClass *vdc;
+ 
+-    if (!bus->ioeventfd_started) {
++    if (!bus->ioeventfd_started || bus->ioeventfd_stopping) {
+         return;
+     }
+ 
+@@ -261,7 +261,9 @@ void virtio_bus_stop_ioeventfd(VirtioBusState *bus)
+     if (!bus->ioeventfd_grabbed) {
+         vdev = virtio_bus_get_device(bus);
+         vdc = VIRTIO_DEVICE_GET_CLASS(vdev);
++        bus->ioeventfd_stopping = true;
+         vdc->stop_ioeventfd(vdev);
++        bus->ioeventfd_stopping = false;
+     }
+     bus->ioeventfd_started = false;
+ }
+diff --git a/include/hw/virtio/virtio-bus.h b/include/hw/virtio/virtio-bus.h
+index f80fd71..43c9785 100644
+--- a/include/hw/virtio/virtio-bus.h
++++ b/include/hw/virtio/virtio-bus.h
+@@ -105,6 +105,13 @@ struct VirtioBusState {
+      */
+     bool ioeventfd_started;
+ 
++    /*
++     * Set while ioeventfd is being stopped. That hands on the notifications
++     * that are still pending, and what the guest makes of them can ask for a
++     * stop or a start again.
++     */
++    bool ioeventfd_stopping;
++
+     /*
+      * Set if ioeventfd has been grabbed by vhost.  When ioeventfd
+      * is grabbed by vhost, we track its started/stopped state (which
+-- 
+2.43.0
+

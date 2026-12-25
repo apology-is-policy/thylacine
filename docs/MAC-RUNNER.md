@@ -489,7 +489,7 @@ app plays via CoreAudio.
 
 **E4. Suspend / snapshot.** The HVF vGIC has vmstate (D1), and `migrate "file:..."` with an
 `-incoming` restore works under it (measured 2026-12-25, M-10). Two devices stand in the way.
-QEMU 11.1.4 marks virtio-sound as a device that cannot be saved; a series on its list ends that.
+QEMU 11.1.4 marks virtio-sound as a device that cannot be saved; patches 0012 to 0026 end that (4.6).
 And virtio-gpu adds a migration blocker as soon as it has virgl, in every QEMU there is: a
 machine with OpenGL cannot be saved. The state has to be paired with the disk image as it was.
 
@@ -1172,7 +1172,7 @@ in-kernel GICv3 + vGIC save/restore + nested + SME are upstream (D1-D3), so the 
 starts small. Patch queue (git branch `thylacine/11.1`, one patch per file-topic,
 `git format-patch` into `macrunner/qemu-patches/`, rebased per stable point release).
 
-As built (2026-12-23), ten patches:
+As built (2026-12-25), 30 patches:
 
 - `0001` `ui/dbus.c`: `-display dbus,p2p=on,fd=N`, item 6 below.
 - `0002` `system/main-xpc.c`, the program `qemu-xpc-aarch64`: QEMU as an XPC service (4.1).
@@ -1202,6 +1202,30 @@ As built (2026-12-23), ten patches:
   ten seconds. A program that draws wrongly had one for each draw, and pushed QEMU's own words out.
   The few lines that virglrenderer has about the host itself (fences, the switching of contexts) are
   counted apart, and a reset tells what was left out.
+- `0012` to `0021` `hw/audio/virtio-snd.c`: the sound device can be saved (E4). This is Alexander
+  Mikhalitsyn's series of 2026-07-13, its fourth version, on Volker Ruemelin's; upstream had not merged
+  it. It gives a stream its states and takes the device's mutexes away. `0014`, `0018` and `0021` are
+  ported by hand, for 11.1.4 checks a message's size in a place of its own.
+- `0022` to `0026`, the same file, ours, for what a guest could do. The mutexes had made a hang of a
+  message whose answer points at the device's own registers. Without them it was a use after free, so
+  that answered messages now go into the ring from a guarded bottom half, when nothing else of the
+  device is at work (`0022`). The voice stays open over a release, or the end of each sound is cut off
+  (`0023`). A command at the wrong time is refused, and the device goes on (`0024`). A message has at
+  most 1 MiB and memory of its own only while it is played, what is left of one below a whole frame is
+  nothing to wait for, and the reset of one queue lets its messages go (`0025`). The messages themselves
+  are saved, with how far each was played; the series saved how many they were. A state that is cut off,
+  or that names memory which is not there, is refused, where QEMU ended by an assert (`0026`).
+  `macrunner/helper/test/sound.py` is the test of all of them: it plays the guest, over qtest.
+- `0027` `audio/coreaudio.m`: what macOS calls when the Mac's sound goes to another device had a pointer
+  to a voice that may have been closed meanwhile.
+- `0028` `audio/audio-mixeng-be.c` and `audio/coreaudio.m`: a voice that has stopped is disabled when the
+  Mac has played what it was given. QEMU disabled it when its own mixer was empty, with up to 46 ms still
+  in the ring for Core Audio, and those were heard at the beginning of the next sound.
+- `0029` `audio/audio_template.h`: that a voice cannot be opened is said once. A guest can ask for one as
+  often as it likes.
+- `0030` `hw/virtio/virtio-bus.c`: a stop of a device's ioeventfds does nothing within another stop of
+  them. The first hands on what is pending, and a guest whose ring lies on the device's own registers
+  could end QEMU by an assert there, also while its machine was being saved.
 
 virglrenderer (upstream's main at a pinned commit: 1.3.0 lacks bounds checks made since) has
 nineteen, `macrunner/virgl-patches`: six of UTM's, by their authors, for a host with OpenGL ES
@@ -1685,8 +1709,7 @@ virgl, in-kernel GICv3, 4 CPUs and 2 GiB on an M2 Air). As it is the machine is 
 time by the guest's own clock, the shell, `ps` and `/net` answered, and twelve copies of files
 that were saved in their middle ended whole. The wall clock was behind by the time that the
 machine was saved (68.8 s and 27.3 s): it is the boot's time plus the counter, and nobody steps
-it. With the series for virtio-sound, ported to 11.1.4 and not in the queue yet, the machine with
-its sound device was saved as well. A sound that was playing went on in the new machine, 5.8 ms
+it. With patches `0012` to `0027` (4.6) the machine with its sound device was saved as well. A sound that was playing went on in the new machine, 5.8 ms
 behind the place where it had stopped, and its player ended on time. A Mac that sleeps, and the
 display of the app after a restore, are not in this.
 
