@@ -1,0 +1,594 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Fri, 25 Dec 2026 13:59:50 +0100
+Subject: [PATCH] hw/audio/virtio-sound: save the messages, not their number
+
+The state had the number of messages that the device held, and
+virtqueue_rewind() went back in the ring by so many. That names the right
+ones only if they are the ones that were taken last. With two streams on one
+queue they are not, and then a message that had been answered was taken
+again and another was lost for ever. They were also taken only when the
+guest's queues ran again, behind the control queue: a RELEASE could be
+answered while the stream's messages were still to come. Nothing told of a
+rewind that failed.
+
+The messages themselves are in the state now, as those of virtio-blk are,
+with how far each has been played, and they are at their streams before
+anything runs. A sound goes on at the sample that the device had come to;
+what the mixer had taken by then and not yet played is lost, less than its
+buffer has room for. latency_bytes follows from the messages. The number of
+streams must be the same in both machines, and parameters that no guest
+could have set are refused.
+
+qemu_get_virtqueue_element() ends QEMU with an assert when a state is cut off
+in a message or its counts are wrong, and with exit(1) when an address in it
+cannot be mapped. qemu_try_get_virtqueue_element() says so instead, and the
+state is refused. The state has another layout than
+before, so it has another version.
+---
+ hw/audio/virtio-snd.c         | 247 +++++++++++++++++++++++++---------
+ hw/virtio/virtio.c            | 104 +++++++++++---
+ include/hw/audio/virtio-snd.h |   1 -
+ include/hw/virtio/virtio.h    |   3 +
+ 4 files changed, 270 insertions(+), 85 deletions(-)
+
+diff --git a/hw/audio/virtio-snd.c b/hw/audio/virtio-snd.c
+index cea8e26..ea7dd1b 100644
+--- a/hw/audio/virtio-snd.c
++++ b/hw/audio/virtio-snd.c
+@@ -23,6 +23,7 @@
+ #include "system/runstate.h"
+ #include "trace.h"
+ #include "qapi/error.h"
++#include "migration/qemu-file-types.h"
+ #include "hw/audio/virtio-snd.h"
+ 
+ #define VIRTIO_SOUND_JACK_DEFAULT 0
+@@ -78,10 +79,25 @@ static uint32_t supported_rates = BIT(VIRTIO_SND_PCM_RATE_5512)
+                                 | BIT(VIRTIO_SND_PCM_RATE_192000)
+                                 | BIT(VIRTIO_SND_PCM_RATE_384000);
+ 
++static int virtio_snd_put_messages(QEMUFile *f, void *pv, size_t size,
++                                   const VMStateField *field,
++                                   JSONWriter *vmdesc);
++static int virtio_snd_get_messages(QEMUFile *f, void *pv, size_t size,
++                                   const VMStateField *field);
++static int virtio_snd_stream_post_load(void *opaque, int version_id);
++static int virtio_snd_pre_save(void *opaque);
++
++static const VMStateInfo vmstate_info_virtio_snd_messages = {
++    .name = "virtio-sound-messages",
++    .get = virtio_snd_get_messages,
++    .put = virtio_snd_put_messages,
++};
++
+ static const VMStateDescription vmstate_virtio_snd_stream = {
+     .name = "virtio-sound-stream",
+     .version_id = 1,
+     .minimum_version_id = 1,
++    .post_load = virtio_snd_stream_post_load,
+     .fields = (const VMStateField[]) {
+         VMSTATE_UINT32(state, VirtIOSoundPCMStream),
+         VMSTATE_UINT32(params.buffer_bytes, VirtIOSoundPCMStream),
+@@ -90,17 +106,23 @@ static const VMStateDescription vmstate_virtio_snd_stream = {
+         VMSTATE_UINT8(params.channels, VirtIOSoundPCMStream),
+         VMSTATE_UINT8(params.format, VirtIOSoundPCMStream),
+         VMSTATE_UINT8(params.rate, VirtIOSoundPCMStream),
+-        VMSTATE_UINT32(latency_bytes, VirtIOSoundPCMStream),
++        {
++            .name = "messages",
++            .info = &vmstate_info_virtio_snd_messages,
++            .flags = VMS_SINGLE,
++            .offset = 0,
++        },
+         VMSTATE_END_OF_LIST()
+     },
+ };
+ 
+ static const VMStateDescription vmstate_virtio_snd_device = {
+     .name = "virtio-sound-device",
+-    .version_id = 1,
+-    .minimum_version_id = 1,
++    .version_id = 2,
++    .minimum_version_id = 2,
++    .pre_save = virtio_snd_pre_save,
+     .fields = (const VMStateField[]) {
+-        VMSTATE_UINT32_ARRAY(queue_inuse, VirtIOSound, VIRTIO_SND_VQ_MAX),
++        VMSTATE_UINT32_EQUAL(snd_conf.streams, VirtIOSound),
+         VMSTATE_STRUCT_VARRAY_POINTER_UINT32(streams, VirtIOSound,
+             snd_conf.streams,
+             vmstate_virtio_snd_stream, VirtIOSoundPCMStream),
+@@ -110,8 +132,8 @@ static const VMStateDescription vmstate_virtio_snd_device = {
+ 
+ static const VMStateDescription vmstate_virtio_snd = {
+     .name = "virtio-sound",
+-    .version_id = 1,
+-    .minimum_version_id = 1,
++    .version_id = 2,
++    .minimum_version_id = 2,
+     .fields = (const VMStateField[]) {
+         VMSTATE_VIRTIO_DEVICE,
+         VMSTATE_END_OF_LIST()
+@@ -189,8 +211,6 @@ static void virtio_snd_push_done(void *opaque)
+         int i = virtio_get_queue_index(done->vq);
+ 
+         QSIMPLEQ_REMOVE_HEAD(&s->done, entry);
+-        g_assert(s->queue_inuse[i] > 0);
+-        s->queue_inuse[i] -= 1;
+         s->notify[i] = true;
+         virtqueue_push(done->vq, done->elem, done->len);
+         g_free(done->elem);
+@@ -251,6 +271,15 @@ static void virtio_snd_bad_state(VirtIOSoundPCMStream *stream,
+                   func, stream->state);
+ }
+ 
++/*
++ * The queue that a stream's I/O messages come from.
++ */
++static VirtQueue *virtio_snd_pcm_vq(VirtIOSoundPCMStream *stream)
++{
++    return stream->s->queues[stream->info.direction == VIRTIO_SND_D_OUTPUT ?
++                             VIRTIO_SND_VQ_TX : VIRTIO_SND_VQ_RX];
++}
++
+ /*
+  * Get params for a specific stream.
+  *
+@@ -366,6 +395,31 @@ static void virtio_snd_handle_pcm_info(VirtIOSound *s,
+                  cmd->payload_size);
+ }
+ 
++/*
++ * Can the device play or record with these parameters?
++ */
++static bool virtio_snd_pcm_params_ok(const virtio_snd_pcm_set_params *params)
++{
++    if (params->channels < 1 || params->channels > AUDIO_MAX_CHANNELS) {
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "Number of channels is not supported.\n");
++        return false;
++    }
++    if (params->format >= sizeof(supported_formats) * BITS_PER_BYTE ||
++        !(supported_formats & BIT(params->format))) {
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "Stream format is not supported.\n");
++        return false;
++    }
++    if (params->rate >= sizeof(supported_rates) * BITS_PER_BYTE ||
++        !(supported_rates & BIT(params->rate))) {
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "Stream rate is not supported.\n");
++        return false;
++    }
++    return true;
++}
++
+ /*
+  * Set the given stream params.
+  * Returns the response status code. (VIRTIO_SND_S_*).
+@@ -400,21 +454,7 @@ uint32_t virtio_snd_set_pcm_params(VirtIOSound *s,
+         return cpu_to_le32(VIRTIO_SND_S_BAD_MSG);
+     }
+ 
+-    if (params->channels < 1 || params->channels > AUDIO_MAX_CHANNELS) {
+-        qemu_log_mask(LOG_GUEST_ERROR,
+-                      "Number of channels is not supported.\n");
+-        return cpu_to_le32(VIRTIO_SND_S_NOT_SUPP);
+-    }
+-    if (params->format >= sizeof(supported_formats) * BITS_PER_BYTE ||
+-        !(supported_formats & BIT(params->format))) {
+-        qemu_log_mask(LOG_GUEST_ERROR,
+-                      "Stream format is not supported.\n");
+-        return cpu_to_le32(VIRTIO_SND_S_NOT_SUPP);
+-    }
+-    if (params->rate >= sizeof(supported_rates) * BITS_PER_BYTE ||
+-        !(supported_rates & BIT(params->rate))) {
+-        qemu_log_mask(LOG_GUEST_ERROR,
+-                      "Stream rate is not supported.\n");
++    if (!virtio_snd_pcm_params_ok(params)) {
+         return cpu_to_le32(VIRTIO_SND_S_NOT_SUPP);
+     }
+ 
+@@ -942,7 +982,6 @@ static void virtio_snd_handle_ctrl(VirtIODevice *vdev, VirtQueue *vq)
+             .resp.code = cpu_to_le32(VIRTIO_SND_S_OK),
+         };
+ 
+-        s->queue_inuse[VIRTIO_SND_VQ_CONTROL] += 1;
+         process_cmd(s, &cmd);
+     }
+ }
+@@ -961,46 +1000,55 @@ static void virtio_snd_handle_event(VirtIODevice *vdev, VirtQueue *vq)
+ }
+ 
+ /*
+- * Queue an I/O message at the stream that it is for.
+- * Returns NULL, and has done nothing, if the message is invalid.
++ * The stream that an I/O message is for. NULL if there is none.
+  *
+  * @s: VirtIOSound device
+  * @vq: the tx or the rx virtqueue
+  * @elem: the message
+  */
+-static VirtIOSoundPCMBuffer *virtio_snd_pcm_enqueue(VirtIOSound *s,
+-                                                    VirtQueue *vq,
++static VirtIOSoundPCMStream *virtio_snd_pcm_xfer_stream(VirtIOSound *s,
++                                                        VirtQueue *vq,
++                                                        VirtQueueElement *elem)
++{
++    VirtIOSoundPCMStream *stream;
++    virtio_snd_pcm_xfer hdr;
++
++    if (iov_to_buf(elem->out_sg, elem->out_num, 0, &hdr, sizeof(hdr))
++        != sizeof(hdr)) {
++        return NULL;
++    }
++    stream = virtio_snd_pcm_get_stream(s, le32_to_cpu(hdr.stream_id));
++    return stream && vq == virtio_snd_pcm_vq(stream) ? stream : NULL;
++}
++
++/*
++ * Queue an I/O message at its stream.
++ * Returns NULL, and has done nothing, if the message's size is wrong.
++ *
++ * @stream: VirtIOSoundPCMStream *stream
++ * @elem: the message
++ */
++static VirtIOSoundPCMBuffer *virtio_snd_pcm_enqueue(VirtIOSoundPCMStream *stream,
+                                                     VirtQueueElement *elem)
+ {
+-    bool tx = vq == s->queues[VIRTIO_SND_VQ_TX];
++    bool tx = stream->info.direction == VIRTIO_SND_D_OUTPUT;
+     /* What stands beside the PCM data in the part that holds them. */
+     size_t extra = tx ? sizeof(virtio_snd_pcm_xfer)
+                       : sizeof(virtio_snd_pcm_status);
+     size_t size = tx ? iov_size(elem->out_sg, elem->out_num)
+                      : iov_size(elem->in_sg, elem->in_num);
+-    VirtIOSoundPCMStream *stream;
+     VirtIOSoundPCMBuffer *buffer;
+-    virtio_snd_pcm_xfer hdr;
+ 
+-    if (iov_to_buf(elem->out_sg, elem->out_num, 0, &hdr, sizeof(hdr))
+-        != sizeof(hdr) || size < extra ||
+-        size - extra > VIRTIO_SND_MAX_MSG_BYTES) {
+-        return NULL;
+-    }
+-    size -= extra;
+-
+-    stream = virtio_snd_pcm_get_stream(s, le32_to_cpu(hdr.stream_id));
+-    if (!stream || stream->info.direction != (tx ? VIRTIO_SND_D_OUTPUT
+-                                                 : VIRTIO_SND_D_INPUT)) {
++    if (size < extra || size - extra > VIRTIO_SND_MAX_MSG_BYTES) {
+         return NULL;
+     }
+ 
+     buffer = g_new0(VirtIOSoundPCMBuffer, 1);
+     buffer->elem = elem;
+-    buffer->vq = vq;
++    buffer->vq = virtio_snd_pcm_vq(stream);
+     if (tx) {
+-        buffer->size = size;
+-        stream->latency_bytes += size;
++        buffer->size = size - extra;
++        stream->latency_bytes += buffer->size;
+     }
+     QSIMPLEQ_INSERT_TAIL(&stream->queue, buffer, entry);
+     return buffer;
+@@ -1028,8 +1076,10 @@ static void virtio_snd_handle_xfer(VirtIODevice *vdev, VirtQueue *vq)
+     }
+ 
+     while ((elem = virtqueue_pop(vq, sizeof(VirtQueueElement)))) {
+-        s->queue_inuse[virtio_get_queue_index(vq)] += 1;
+-        if (!virtio_snd_pcm_enqueue(s, vq, elem)) {
++        VirtIOSoundPCMStream *stream;
++
++        stream = virtio_snd_pcm_xfer_stream(s, vq, elem);
++        if (!stream || !virtio_snd_pcm_enqueue(stream, elem)) {
+             virtio_snd_pcm_status resp = {
+                 .status = cpu_to_le32(VIRTIO_SND_S_BAD_MSG),
+             };
+@@ -1371,7 +1421,6 @@ static void virtio_snd_drop_messages(VirtIOSound *s, VirtQueue *vq)
+     }
+     for (int i = 0; i < VIRTIO_SND_VQ_MAX; i++) {
+         if (!vq || vq == s->queues[i]) {
+-            s->queue_inuse[i] = 0;
+             s->notify[i] = false;
+         }
+     }
+@@ -1423,32 +1472,98 @@ static void virtio_snd_unrealize(DeviceState *dev)
+     virtio_cleanup(vdev);
+ }
+ 
+-static int virtio_snd_post_load(VirtIODevice *vdev)
++/*
++ * The messages of a stream are saved themselves, and not how many they are:
++ * they need not be the ones that were taken from the ring last. They are put
++ * into the stream before anything of the queues runs, a command least of all.
++ */
++static int virtio_snd_put_messages(QEMUFile *f, void *pv, size_t size,
++                                   const VMStateField *field,
++                                   JSONWriter *vmdesc)
+ {
+-    VirtIOSound *s = VIRTIO_SND(vdev);
+-    uint32_t i;
++    VirtIOSoundPCMStream *stream = pv;
++    VirtIOSoundPCMBuffer *buffer;
+ 
+-    for (i = 0; i < s->snd_conf.streams; i++) {
+-        struct VirtIOSoundPCMStream *stream;
++    qemu_put_be32(f, virtio_snd_pcm_get_io_msgs_count(stream));
++    QSIMPLEQ_FOREACH(buffer, &stream->queue, entry) {
++        /*
++         * How far a message has been played. What was recorded into one is not
++         * in the guest's memory yet, and is left out like the time that the
++         * machine is away.
++         */
++        qemu_put_be64(f, buffer->offset);
++        qemu_put_virtqueue_element(VIRTIO_DEVICE(stream->s), f, buffer->elem);
++    }
++    return 0;
++}
+ 
+-        stream = virtio_snd_pcm_get_stream(s, i);
+-        if (virtio_snd_pcm_state_prepared(stream->state)) {
+-            virtio_snd_pcm_open(stream);
++static int virtio_snd_get_messages(QEMUFile *f, void *pv, size_t size,
++                                   const VMStateField *field)
++{
++    VirtIOSoundPCMStream *stream = pv;
++    VirtIODevice *vdev = VIRTIO_DEVICE(stream->s);
++    uint32_t count = qemu_get_be32(f);
+ 
+-            if (stream->state == VIRTIO_SND_PCM_STATE_STARTED) {
+-                virtio_snd_pcm_set_active(stream, true);
+-            }
++    if (count > VIRTQUEUE_MAX_SIZE) {
++        return -EINVAL;
++    }
++    while (count--) {
++        uint64_t offset = qemu_get_be64(f);
++        VirtQueueElement *elem;
++        VirtIOSoundPCMBuffer *buffer;
++
++        elem = qemu_try_get_virtqueue_element(vdev, f,
++                                              sizeof(VirtQueueElement));
++        if (!elem) {
++            return -EINVAL;
++        }
++        buffer = virtio_snd_pcm_enqueue(stream, elem);
++        if (!buffer) {
++            virtqueue_detach_element(virtio_snd_pcm_vq(stream), elem, 0);
++            g_free(elem);
++            return -EINVAL;
++        }
++        if (offset > buffer->size) {
++            return -EINVAL;
+         }
++        buffer->offset = offset;
++        buffer->size -= offset;
++        update_latency(stream, offset);
+     }
++    return 0;
++}
+ 
+-    for (i = 0; i < VIRTIO_SND_VQ_MAX; i++) {
+-        if (s->queue_inuse[i]) {
+-            if (!virtqueue_rewind(s->queues[i], s->queue_inuse[i])) {
+-                error_report(
+-                    "virtio-snd: could not rewind %u elements in queue %u",
+-                    s->queue_inuse[i], i);
+-            }
+-            s->queue_inuse[i] = 0;
++static int virtio_snd_stream_post_load(void *opaque, int version_id)
++{
++    VirtIOSoundPCMStream *stream = opaque;
++
++    if (stream->state > VIRTIO_SND_PCM_STATE_RELEASED ||
++        (stream->state != VIRTIO_SND_PCM_STATE_UNINIT &&
++         !virtio_snd_pcm_params_ok(&stream->params))) {
++        return -EINVAL;
++    }
++    return 0;
++}
++
++static int virtio_snd_pre_save(void *opaque)
++{
++    VirtIOSound *s = opaque;
++
++    /* virtio_snd_set_status() saw to it when the machine stopped. */
++    return QSIMPLEQ_EMPTY(&s->done) ? 0 : -EBUSY;
++}
++
++static int virtio_snd_post_load(VirtIODevice *vdev)
++{
++    VirtIOSound *s = VIRTIO_SND(vdev);
++
++    for (uint32_t i = 0; i < s->snd_conf.streams; i++) {
++        VirtIOSoundPCMStream *stream = &s->streams[i];
++
++        if (virtio_snd_pcm_state_prepared(stream->state)) {
++            virtio_snd_pcm_open(stream);
++            virtio_snd_pcm_set_active(stream, stream->state ==
++                                      VIRTIO_SND_PCM_STATE_STARTED);
+         }
+     }
+ 
+diff --git a/hw/virtio/virtio.c b/hw/virtio/virtio.c
+index daa5607..eb93563 100644
+--- a/hw/virtio/virtio.c
++++ b/hw/virtio/virtio.c
+@@ -1712,6 +1712,41 @@ void virtqueue_map(VirtIODevice *vdev, VirtQueueElement *elem)
+                                                                         false);
+ }
+ 
++/*
++ * Map the buffers of an element that comes from a saved state. The state may be
++ * damaged, so this can fail. Nothing stays mapped then.
++ */
++static bool virtqueue_try_map(VirtIODevice *vdev, VirtQueueElement *elem)
++{
++    unsigned int i, num = elem->out_num + elem->in_num;
++
++    for (i = 0; i < num; i++) {
++        bool in = i >= elem->out_num;
++        unsigned int k = in ? i - elem->out_num : i;
++        struct iovec *iov = in ? &elem->in_sg[k] : &elem->out_sg[k];
++        DMADirection dir = in ? DMA_DIRECTION_FROM_DEVICE :
++                                DMA_DIRECTION_TO_DEVICE;
++        hwaddr len = iov->iov_len;
++
++        iov->iov_base = dma_memory_map(vdev->dma_as,
++                                       in ? elem->in_addr[k] :
++                                            elem->out_addr[k],
++                                       &len, dir, MEMTXATTRS_UNSPECIFIED);
++        if (iov->iov_base && len == iov->iov_len) {
++            continue;
++        }
++        if (iov->iov_base) {
++            dma_memory_unmap(vdev->dma_as, iov->iov_base, len, dir, 0);
++        }
++        /* The ones before it: some of out_sg, and in_sg only behind all of it. */
++        virtqueue_undo_map_desc(vdev->dma_as, MIN(i, elem->out_num), 0,
++                                elem->out_sg);
++        virtqueue_undo_map_desc(vdev->dma_as, 0, in ? k : 0, elem->in_sg);
++        return false;
++    }
++    return true;
++}
++
+ static void *virtqueue_alloc_element(size_t sz, unsigned out_num, unsigned in_num)
+ {
+     VirtQueueElement *elem;
+@@ -2163,53 +2198,86 @@ typedef struct VirtQueueElementOld {
+     struct iovec out_sg[VIRTQUEUE_MAX_SIZE];
+ } VirtQueueElementOld;
+ 
+-void *qemu_get_virtqueue_element(VirtIODevice *vdev, QEMUFile *f, size_t sz)
++/* The element without its buffers mapped. The counts are within bounds. */
++static VirtQueueElement *
++virtqueue_element_from_old(VirtIODevice *vdev, QEMUFile *f,
++                           const VirtQueueElementOld *data, size_t sz)
+ {
+     VirtQueueElement *elem;
+-    VirtQueueElementOld data;
+     int i;
+ 
+-    qemu_get_buffer(f, (uint8_t *)&data, sizeof(VirtQueueElementOld));
+-
+-    /* TODO: teach all callers that this can fail, and return failure instead
+-     * of asserting here.
+-     * This is just one thing (there are probably more) that must be
+-     * fixed before we can allow NDEBUG compilation.
+-     */
+-    assert(ARRAY_SIZE(data.in_addr) >= data.in_num);
+-    assert(ARRAY_SIZE(data.out_addr) >= data.out_num);
+-
+-    elem = virtqueue_alloc_element(sz, data.out_num, data.in_num);
+-    elem->index = data.index;
++    elem = virtqueue_alloc_element(sz, data->out_num, data->in_num);
++    elem->index = data->index;
+ 
+     for (i = 0; i < elem->in_num; i++) {
+-        elem->in_addr[i] = data.in_addr[i];
++        elem->in_addr[i] = data->in_addr[i];
+     }
+ 
+     for (i = 0; i < elem->out_num; i++) {
+-        elem->out_addr[i] = data.out_addr[i];
++        elem->out_addr[i] = data->out_addr[i];
+     }
+ 
+     for (i = 0; i < elem->in_num; i++) {
+         /* Base is overwritten by virtqueue_map.  */
+         elem->in_sg[i].iov_base = 0;
+-        elem->in_sg[i].iov_len = data.in_sg[i].iov_len;
++        elem->in_sg[i].iov_len = data->in_sg[i].iov_len;
+     }
+ 
+     for (i = 0; i < elem->out_num; i++) {
+         /* Base is overwritten by virtqueue_map.  */
+         elem->out_sg[i].iov_base = 0;
+-        elem->out_sg[i].iov_len = data.out_sg[i].iov_len;
++        elem->out_sg[i].iov_len = data->out_sg[i].iov_len;
+     }
+ 
+     if (virtio_host_has_feature(vdev, VIRTIO_F_RING_PACKED)) {
+         qemu_get_be32s(f, &elem->ndescs);
+     }
++    return elem;
++}
+ 
++void *qemu_get_virtqueue_element(VirtIODevice *vdev, QEMUFile *f, size_t sz)
++{
++    VirtQueueElement *elem;
++    VirtQueueElementOld data;
++
++    qemu_get_buffer(f, (uint8_t *)&data, sizeof(VirtQueueElementOld));
++
++    /* TODO: teach all callers that this can fail, and return failure instead
++     * of asserting here.
++     * This is just one thing (there are probably more) that must be
++     * fixed before we can allow NDEBUG compilation.
++     */
++    assert(ARRAY_SIZE(data.in_addr) >= data.in_num);
++    assert(ARRAY_SIZE(data.out_addr) >= data.out_num);
++
++    elem = virtqueue_element_from_old(vdev, f, &data, sz);
+     virtqueue_map(vdev, elem);
+     return elem;
+ }
+ 
++void *qemu_try_get_virtqueue_element(VirtIODevice *vdev, QEMUFile *f,
++                                     size_t sz)
++{
++    g_autofree VirtQueueElementOld *data = g_new0(VirtQueueElementOld, 1);
++    VirtQueueElement *elem;
++
++    if (qemu_get_buffer(f, (uint8_t *)data, sizeof(*data)) != sizeof(*data) ||
++        data->in_num > ARRAY_SIZE(data->in_addr) ||
++        data->out_num > ARRAY_SIZE(data->out_addr)) {
++        return NULL;
++    }
++    elem = virtqueue_element_from_old(vdev, f, data, sz);
++    if (!virtio_host_has_feature(vdev, VIRTIO_F_RING_PACKED)) {
++        /* Not in the state, and virtqueue_detach_element() reads it. */
++        elem->ndescs = 1;
++    }
++    if (qemu_file_get_error(f) || !virtqueue_try_map(vdev, elem)) {
++        g_free(elem);
++        return NULL;
++    }
++    return elem;
++}
++
+ void qemu_put_virtqueue_element(VirtIODevice *vdev, QEMUFile *f,
+                                 VirtQueueElement *elem)
+ {
+diff --git a/include/hw/audio/virtio-snd.h b/include/hw/audio/virtio-snd.h
+index 540e4d5..a5dd56e 100644
+--- a/include/hw/audio/virtio-snd.h
++++ b/include/hw/audio/virtio-snd.h
+@@ -174,7 +174,6 @@ struct VirtIOSound {
+     VirtIODevice parent_obj;
+ 
+     VirtQueue *queues[VIRTIO_SND_VQ_MAX];
+-    uint32_t queue_inuse[VIRTIO_SND_VQ_MAX];
+     uint64_t features;
+     VirtIOSoundPCMStream *streams;
+     AudioBackend *audio_be;
+diff --git a/include/hw/virtio/virtio.h b/include/hw/virtio/virtio.h
+index c99cb19..cb113da 100644
+--- a/include/hw/virtio/virtio.h
++++ b/include/hw/virtio/virtio.h
+@@ -324,6 +324,9 @@ void virtqueue_map(VirtIODevice *vdev, VirtQueueElement *elem);
+ void *virtqueue_pop(VirtQueue *vq, size_t sz);
+ unsigned int virtqueue_drop_all(VirtQueue *vq);
+ void *qemu_get_virtqueue_element(VirtIODevice *vdev, QEMUFile *f, size_t sz);
++/* The same, or NULL if the state is damaged or a buffer cannot be mapped. */
++void *qemu_try_get_virtqueue_element(VirtIODevice *vdev, QEMUFile *f,
++                                     size_t sz);
+ void qemu_put_virtqueue_element(VirtIODevice *vdev, QEMUFile *f,
+                                 VirtQueueElement *elem);
+ int virtqueue_avail_bytes(VirtQueue *vq, unsigned int in_bytes,
+-- 
+2.43.0
+
