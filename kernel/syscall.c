@@ -13476,6 +13476,13 @@ struct Proc *fund_closed_at_once_for_test(struct Proc *p) {
 }
 #endif
 
+// Why `pages` of a buffer could not be had while `free` are: it is made of contiguous blocks, so
+// there can be memory enough and no block. A reading of that moment, for whoever reports it.
+VISIBLE_IF_KERNEL_TESTS
+u32 fund_shortage(u64 pages, u64 free) {
+    return free >= pages ? REASON_CONTIGUOUS_UNAVAILABLE : REASON_PHYSICAL_PRESSURE;
+}
+
 // The gates of SYS_DMA_CREATE_WEAVE and SYS_DMA_CREATE_GPU_BO, then the voucher's: who asked
 // for the memory pays for it, and who may make such an object is decided as before.
 VISIBLE_IF_KERNEL_TESTS
@@ -13509,7 +13516,7 @@ s64 sys_allocate_funded_for_proc(struct Proc *p, struct account_fund_rec *r) {
     int err = 0;
     struct KObj_DMA *k = kobj_dma_create_funded((size_t)r->size, gpu_bo, &err);
     if (!k) {
-        rc = fund_refuse(r, REASON_PHYSICAL_PRESSURE, err);
+        rc = fund_refuse(r, fund_shortage(pages, phys_free_pages()), err);
         account_refused(f.account);
     } else {
         // The pages stay set aside until the handle stands, so that a refusal there gives the

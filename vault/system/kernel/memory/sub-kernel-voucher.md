@@ -99,7 +99,8 @@ have the reserve spent for it, and cannot set aside more than its page budget at
 `-T_E_NOMEM` past a limit, past the program's budget or for want of a record; `-T_E_NOSPC` past a bound; `-T_E_AGAIN` with no
 random source; `-T_E_PIPE` when the connection has ended; `-T_E_STALE` for a number that is not on
 this connection, or not of this account at a close. `ALLOCATE_FUNDED` writes the reason beside the
-errno. A number that cannot be written to the caller's record ends its voucher.
+errno. When no block can be had it is ContiguousUnavailable if the buddy has as many pages free as
+the buffer takes, and PhysicalPressure if not (`fund_shortage`), a reading of that moment. A number that cannot be written to the caller's record ends its voucher.
 
 ## Performance
 
@@ -113,11 +114,10 @@ program's bound and the pool's part came after it, and a round is owed on those.
 
 ## Seams
 
-- What a program allocates for itself asks no account and no voucher: used and reserved together can
-  pass a limit by it. The page budget and the pool are what refuse that.
 - A program that forks can fill a connection's 64, eight for each child, and the next client of the
   session gets `-ENOSPC`. Eight to a program is for one that forgets to close.
-- No service asks for vouchers yet; tapestryd is the first (libtapestry computes the price).
+- tapestryd is the one service that asks for vouchers (libtapestry computes the price): for pixels it
+  requires one, for a GPU buffer it takes one if it is sent (S29-480).
 - A `KOBJ_LOOM` that carries a private service connection is not taken as an end.
 
 ## Caveats
@@ -133,5 +133,7 @@ Votes 47, 48 and 77 for the interface; MM-2 step (c), December 24.
 
 `voucher.*` (six, the core), `devsrv.vouchers_cross_a_connection` (both ends, every refusal and
 what it gives back, an allowance that goes on the way to the handle, a handle closed at once), `devsrv.vouchers_end_with_their_maker` (a file of a 9P session as the end, an
-exit), `proc.exec_waits_for_exiting_peer` (an exec), `dma_map.plan_is_what_an_object_takes`. `/capacity-probe vouchers`, which joey runs once the
+exit), `devsrv.a_buffer_is_paid_for_until_its_last_holder_goes` (a server, a client's mapping and the
+driver's import, in every order), `devsrv.a_thousand_rounds_leave_nothing` (given up, had, refused, asked
+for twice, hung up on), `proc.exec_waits_for_exiting_peer` (an exec), `dma_map.plan_is_what_an_object_takes`. `/capacity-probe vouchers`, which joey runs once the
 disk is the root, has the records, a payer named by its handle, and an exec.

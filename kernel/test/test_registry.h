@@ -1870,6 +1870,8 @@ void test_devsrv_srv_peer_bad_args(void);
 void test_devsrv_seat_import_gates(void);
 void test_devsrv_vouchers_cross_a_connection(void);
 void test_devsrv_vouchers_end_with_their_maker(void);
+void test_devsrv_a_buffer_is_paid_for_until_its_last_holder_goes(void);
+void test_devsrv_a_thousand_rounds_leave_nothing(void);
 void test_srv_client_no_per_proc_cap(void);
 void test_srv_client_byte_mode_propagates_to_conn(void);
 void test_srv_client_byte_mode_conn_dispatch(void);

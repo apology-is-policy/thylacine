@@ -1310,3 +1310,46 @@ its offer stands either way. A refused create says `NoRoom` when either end had 
   of the session is seen without a tile being hidden.
 - The run in a guest: `ls-halcyon-relief.exp`, where `capacity-probe under` starts a session in an
   account of its own and narrows it. Nothing else can limit a session from outside login yet.
+
+## 20. MM-4: what each gate has
+
+Section 10 names what must have been shown before the 128 MiB constant leaves the admission path. This
+is what shows it, matched on 2026-12-25 by reading the tests. "Kernel" is the kernel's own suite.
+
+| section 10 asks for | what there is |
+| --- | --- |
+| aliases | kernel: `retain.an_alias_costs_nothing`, `retain.a_parent_pays_for_the_union`; `mm0.today_alias_charges_each_mapping` pins the old budget, which counts each |
+| subrange pins | kernel: `vma.pieces_share_a_claim`, `mm0.today_partial_map_retains_the_whole` |
+| wrapper aliases | kernel: `mm0.today_partial_map_retains_the_whole` (the object), `devsrv.a_buffer_is_paid_for_until_its_last_holder_goes` (a wrapper and two handles on it) |
+| mapper and sponsor exit in both orders; the last backend user after both | kernel: `devsrv.a_buffer_is_paid_for_until_its_last_holder_goes`, all six orders of a server, a client and the display driver; `account.orphan_stays_charged_until_its_last_page` when the account goes first. What the hardware still reads is the backend's own proof (TAPESTRY-STORAGE), not shown here |
+| stale vouchers, cross-session attempts, duplicate consume | kernel: `devsrv.vouchers_cross_a_connection`, `voucher.pays_for_a_block` |
+| failed multi-block allocation | kernel: `account.own_device_memory_is_asked_whole`, the first block refused and the second |
+| physical rounding | kernel: `account.rounded_block_charges_its_whole_order`, `dma_map.plan_is_what_an_object_takes` |
+| concurrent sibling reservations | kernel: `account.one_page_has_one_owner`, one CPU charging and one setting aside. Two programs of two accounts under one parent: not shown |
+| quota lowering | kernel: `account.limits_change_whole_or_not_at_all`, `account.a_late_limit_counts_what_was_on_its_way`, `retain.past_a_limit_is_refused_whole` |
+| fork, RFMEM, exec | kernel: `account.fork_keeps_the_account`, `account.fork_does_not_copy_the_handle`, `shared_anon.one_account_pays_for_a_fork`; a guest: `capacity-probe vouchers` has an exec |
+| full metadata and notification queues | kernel: `account.threads_and_children_stop_at_the_meta_limit`, `voucher.bounds`; pressure has no queue (section 18) |
+| 1000 reallocate, cancel and reconnect rounds | kernel: `devsrv.a_thousand_rounds_leave_nothing` |
+| pool exhaustion against fragmentation | kernel: `devsrv.vouchers_cross_a_connection` tells them apart (below), `voucher.comes_out_of_the_pool` is the first |
+| a permission failure that tells nothing | kernel: `devsrv.vouchers_cross_a_connection`, `account.syscall_refuses_by_name`, `devproc.account_read_gated` |
+| mutants: refund before the fence, uncharged orphan, alias counted twice, a budget that a fork resets | the first and a leak of one page in 512 closes are planted against the two new tests. The others: not found under those names, to be planted |
+
+**Enough memory and no block is said as such.** A buffer is made of 2 MiB blocks and a last one that is
+smaller. When a block cannot be had, `ALLOCATE_FUNDED` compares what the buddy has free with what the buffer
+takes: with enough of it the reason is ContiguousUnavailable, else PhysicalPressure. Until 2026-12-25 it
+said PhysicalPressure for both. It is a reading of that moment and decides nothing.
+
+The production gate, which needs guests, has less:
+
+| section 10 asks for | what there is |
+| --- | --- |
+| multiple users | `ls-session-account` has one session's account; two sessions beside each other: nothing |
+| retained old generations, resize, hide and reveal storms | `tapestry-storage`, `tile-follow`; a storm under a limit: nothing |
+| multiple resolutions and the backend's limits | nothing that reads the account |
+| the SAK under memory pressure | nothing: `ls-graphical-sak` runs with room |
+| a service that crashes and restarts | `ls-halcyon-session-rebuild` for the compositor, without a limit |
+| idle and peak footprint over a long run | nothing |
+
+What takes the constant's place is section 11's capacity-derived ceiling: the budget of shared-in mappings
+would be the address space's page budget, as a waterhole's mapping has it already
+(`addrspace_charge_waterhole_map`), beside the RETAIN limit of the account. Not written.

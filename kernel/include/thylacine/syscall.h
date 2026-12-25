@@ -4885,6 +4885,7 @@ s64 sys_voucher_create_for_proc(struct Proc *p, struct MemoryAccount *a, hidx_t 
 s64 sys_voucher_close_for_proc(struct Proc *p, struct MemoryAccount *a, hidx_t conn, u64 id);
 s64 sys_allocate_funded_for_proc(struct Proc *p, struct account_fund_rec *r);
 struct Proc *fund_closed_at_once_for_test(struct Proc *p);
+u32 fund_shortage(u64 pages, u64 free);
 int sys_srv_peer_for_proc(struct Proc *p, hidx_t conn_h,
                           struct srv_peer_info *out);
 s64 sys_srv_registry_new_for_proc(struct Proc *p, u64 source_fd,

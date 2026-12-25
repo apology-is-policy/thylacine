@@ -3219,6 +3219,8 @@ struct test_case g_tests[] = {
     { "devsrv.seat_import_gates",      test_devsrv_seat_import_gates,      false, NULL },
     { "devsrv.vouchers_cross_a_connection", test_devsrv_vouchers_cross_a_connection, false, NULL },
     { "devsrv.vouchers_end_with_their_maker", test_devsrv_vouchers_end_with_their_maker, false, NULL },
+    { "devsrv.a_buffer_is_paid_for_until_its_last_holder_goes", test_devsrv_a_buffer_is_paid_for_until_its_last_holder_goes, false, NULL },
+    { "devsrv.a_thousand_rounds_leave_nothing", test_devsrv_a_thousand_rounds_leave_nothing, false, NULL },
     { "srv_client.no_per_proc_cap",
                                        test_srv_client_no_per_proc_cap,
                                                                            false, NULL },
