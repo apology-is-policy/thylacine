@@ -35,6 +35,7 @@ code:
   - macrunner/helper/test/leave.py
   - macrunner/helper/test/net.py
   - macrunner/helper/test/renew.py
+  - macrunner/helper/test/sound.py
   - macrunner/helper/test/virgl.m
   - macrunner/qemu-patches/0001-ui-dbus-take-the-first-p2p-client-as-an-inherited-so.patch
   - macrunner/qemu-patches/0002-system-a-program-that-runs-QEMU-as-a-macOS-XPC-servi.patch
@@ -47,6 +48,25 @@ code:
   - macrunner/qemu-patches/0009-ui-egl-OpenGL-ES-by-ANGLE-on-macOS.patch
   - macrunner/qemu-patches/0010-ui-dbus-scanouts-that-OpenGL-draws-on-macOS.patch
   - macrunner/qemu-patches/0011-virtio-gpu-virgl-bound-what-a-guest-has-written-to-t.patch
+  - macrunner/qemu-patches/0012-hw-audio-virtio-sound-remove-channel-positions-field.patch
+  - macrunner/qemu-patches/0013-hw-audio-virtio-sound-drop-unused-struct-VirtIOSound.patch
+  - macrunner/qemu-patches/0014-hw-audio-virtio-sound-remove-command-and-stream-mute.patch
+  - macrunner/qemu-patches/0015-hw-audio-virtio-sound-allocate-an-array-of-streams.patch
+  - macrunner/qemu-patches/0016-hw-audio-virtio-sound-free-all-stream-buffers-on-res.patch
+  - macrunner/qemu-patches/0017-hw-audio-virtio-sound-split-out-virtio_snd_pcm_start.patch
+  - macrunner/qemu-patches/0018-hw-audio-virtio-sound-add-stream-state-variable.patch
+  - macrunner/qemu-patches/0019-hw-audio-virtio-sound-introduce-virtio_snd_pcm_open.patch
+  - macrunner/qemu-patches/0020-hw-audio-virtio-sound-introduce-virtio_snd_set_activ.patch
+  - macrunner/qemu-patches/0021-hw-audio-virtio-sound-add-missing-vmstate-fields.patch
+  - macrunner/qemu-patches/0022-hw-audio-virtio-sound-put-answered-messages-into-the.patch
+  - macrunner/qemu-patches/0023-hw-audio-virtio-sound-keep-the-voice-over-a-release.patch
+  - macrunner/qemu-patches/0024-hw-audio-virtio-sound-refuse-a-command-without-break.patch
+  - macrunner/qemu-patches/0025-hw-audio-virtio-sound-bound-what-a-guest-can-have-al.patch
+  - macrunner/qemu-patches/0026-hw-audio-virtio-sound-save-the-messages-not-their-nu.patch
+  - macrunner/qemu-patches/0027-audio-coreaudio-do-not-hand-a-voice-to-the-listener.patch
+  - macrunner/qemu-patches/0028-audio-play-what-a-stopped-voice-has-left.patch
+  - macrunner/qemu-patches/0029-audio-say-once-that-a-voice-cannot-be-opened.patch
+  - macrunner/qemu-patches/0030-hw-virtio-stop-the-ioeventfds-of-a-device-once.patch
   - macrunner/virgl-patches/0001-vrend-Relax-the-GLSL-ES-version-requirement.patch
   - macrunner/virgl-patches/0002-vrend-Use-integer-vertex-attribute-on-ANGLE-on-Apple.patch
   - macrunner/virgl-patches/0003-vrend-detect-missing-feat_draw_elements_base_vertex.patch
@@ -245,6 +265,29 @@ command line, where the person's own system comes from, and what is done when ei
    `helper/test/bounds.py` runs both bounds against a clock of its own, asks `kind_of_line` about
    every line in virglrenderer's source, and refuses a source in which a line begins with a `%s` that is not
    the function's name.
+12. `hw/audio/virtio-snd.c`, 0012 to 0026: the sound device has states and can be saved. A message is on
+   one list at a time: its stream's, from the ring until it is played, recorded or flushed, then `done`,
+   from which a guarded bottom half puts it into the used ring. `virtqueue_push()` and `virtio_notify()`
+   write where the guest says, at the device's own registers too, and a reset can come of it; nothing is
+   held over them. When the machine stops, `virtio_snd_set_status()` empties `done`, for the memory is
+   saved next. A stream's messages are saved as they are (`qemu_put_virtqueue_element`), with how far
+   each was played; what was recorded into one is not, nor what QEMU's mixer had taken and not played. One message has at most 1 MiB, and memory of its
+   own only while the backend is at it. What is left of a message below a whole frame counts as played, for the
+   backend takes and gives whole frames. The voice is open from the first PREPARE to a reset of the device.
+   `qemu_try_get_virtqueue_element()` reads a message from a state and answers NULL where
+   `qemu_get_virtqueue_element()` ends QEMU: when the state is cut off, when its counts are out of bounds, and
+   when an address in it cannot be mapped. The state is refused then.
+13. `audio/coreaudio.m`, 0027 and 0028: one listener for the Mac's default output, which goes through the open
+   voices once it has the BQL. And a voice says whether the device has played all that it was given
+   (`drained_out`, which `audio_run_out` asks at each tick once the voice has stopped): it has when the device
+   asked twice and found nothing, or did not ask for a second. The last frames, fewer than the device asks for,
+   are given to it with silence behind them. `draining`, `quiet` and `unasked` belong to `buf_mutex`, for the
+   device's thread writes them too.
+14. `audio/audio_template.h`, 0029: the two lines about a voice that cannot be opened are said once.
+15. `hw/virtio/virtio-bus.c`, 0030: `ioeventfd_stopping` stands while `stop_ioeventfd` runs, and a stop within
+   it returns. A start within it returns too, since `ioeventfd_started` stands until the outer stop is through.
+   Stopping hands on the pending notifications, whose handlers take messages, and taking one writes to the ring
+   where the guest has put it.
 
 **OpenGL in the helper** (`docs/MAC-RUNNER.md` 4.3). virglrenderer turns what the guest sends into OpenGL
 ES calls; ANGLE carries them out on Metal; epoxy finds ANGLE's functions, by opening `libangle.dylib` at

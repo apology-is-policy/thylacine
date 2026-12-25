@@ -333,6 +333,7 @@ macrunner/app/test/machine.py $M/Thylacine.app/Contents/MacOS/Thylacine  # its m
 macrunner/helper/test/abort.sh          # accesses QEMU cannot carry out end in the guest
 macrunner/helper/test/net.py            # no way from the guest's network to the Mac's loopback
 macrunner/helper/test/leave.py          # a vCPU leaves the guest when asked, and a busy one is left alone
+macrunner/helper/test/sound.py          # the sound device against a guest that keeps the rules and one that does not
 macrunner/helper/test/angle.sh          # OpenGL in the helper, without a machine
 macrunner/helper/test/bounds.py         # what a guest can have QEMU write and try in turn
 macrunner/helper/test/renew.py build    # a guest goes on while its memory is taken and given back
