@@ -51,6 +51,12 @@ Boot three: 3004 of 3004. It then stops in user space, at `pouch-hello-malloc`, 
 
 **Open:** the planted faults run on the Pi, judged by the kernel suite; audit round 25 reads a frozen checkout of 79efed2d7. Then an image of the branch, a whole boot, and the operator's word on ARCH 21.13. Nothing of it goes to `main` before that.
 
+**The review found no defect of the change, and seven small things around it** (round 25, Opus 5.6 as reviewer and implementer; 0 P0, 0 P1, 0 P2, 7 P3; from 05:43Z). Two of them are older than the change and are one: a waiter that has taken the reader's role slept on less than a waiter parked behind a reader. It read a reply to its end once one byte of it was there, and nothing woke it when its room came meanwhile; and a slot that another thread gave back without a reply did not reach it at all. My own reading of the same diff had passed both places: I had asked whether each wake is delivered, and not whether each waiter listens for all of them. ARCH 21.13 promises exactly this, in the text the operator is to approve, so the code changes and not the text (64cf3ad00, WIP: compiled, four new tests, not booted yet). The waiting reader now takes only the bytes that are there, and sleeps on everything that wakes a parked one. The model could not show it, because its replies arrive whole.
+
+**A number that carried an argument was wrong for one of two transports.** The text accepts that small frames can keep a large one out, since about a thousand of them would have to be in flight. On a pipe mount the message size is the whole pipe, so one is enough. The behaviour is as it was before; the text will say so.
+
+**Six of the seventeen planted faults ran on the old code before I stopped the run:** all six red, four by the test I had named and two by other tests of the same property, because the boot hangs before it reaches the named one. The run was stopped because the review had changed the code under test, and another agent waited for the Pi with a job of fifteen minutes.
+
 ---
 ## 2026-12-24, from 17:26Z (leda): the follow-ups' last boot, and WebKit's patches meet the kernel that landed
 
