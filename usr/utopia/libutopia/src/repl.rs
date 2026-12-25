@@ -1622,6 +1622,14 @@ mod tests {
         assert_eq!(repl.env().get("2").as_scalar(), "bar");
     }
 
+    /// `let` in a loop's body sets the variable the condition reads.
+    #[test]
+    fn a_counted_loop_ends_at_its_count() {
+        let mut repl = Repl::new();
+        let src = "let i = 0; while ($i < 100) { let i = (( $i + 1 )) }; exit $i\n";
+        assert_eq!(repl.run_script("/s.ut", &[], src), 100);
+    }
+
     #[test]
     fn run_script_returns_exit_builtin_code() {
         // An explicit `exit N` wins the script's exit code.
