@@ -977,12 +977,14 @@ void burrow_payers_lapse(struct AddrSpace *as) {
     if (!as) return;
     // In pieces, for every mint of the machine takes this lock. Nobody adds a record to a
     // space whose last owner is gone; others may take theirs off meanwhile.
-    for (bool more = true; more; sched_loop_offer(SCHED_LOOP_STRIDE - 1u)) {
+    for (;;) {
         spin_lock(&g_payer_lock);
         for (u32 i = 0; i < SCHED_LOOP_STRIDE && as->paid_burrows; i++)
             paid_unlink_locked(as->paid_burrows);   // the record keeps its count
-        more = as->paid_burrows != NULL;
+        const bool more = as->paid_burrows != NULL;
         spin_unlock(&g_payer_lock);
+        if (!more) return;
+        sched_loop_offer(SCHED_LOOP_STRIDE - 1u);
     }
 }
 

@@ -1006,13 +1006,13 @@ static void ll_dying_fork_at_a_gap(u64 at) {
 static void ll_dying_fork_child(void *arg) {
     (void)arg;
     struct Proc *self = current_thread()->proc;
+    const u32 paid = ll_data(self);
     s64 va = sys_burrow_attach_lazy_for_proc(self, 1600 * PAGE_SIZE);
-    g_ll[0] = va > 0 && ll_touch(self, (u64)va, 1600, PAGE_SIZE);
-    const u32 paid = self->as->page_count - self->as->pgtable_pages;
+    g_ll[0] = va > 0 && ll_touch(self, (u64)va, 1600, PAGE_SIZE) && ll_data(self) >= paid + 1600u;
     g_ll_beside = ll_dying_fork_at_a_gap;
     g_ll[1] = g_ll[0] && ll_counted_detach(self, (u64)va, 1600 * PAGE_SIZE) == 0 && g_ll_did;
     g_ll[2] = !g_ll_child;
-    g_ll[3] = self->as->page_count - self->as->pgtable_pages == paid - 1600u;
+    g_ll[3] = ll_data(self) == paid;
     if (g_ll_child) addrspace_unref(g_ll_child);
     exits("ok");
 }
