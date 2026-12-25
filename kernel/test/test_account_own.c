@@ -17,6 +17,7 @@
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
 #include <thylacine/vma.h>
+#include <thylacine/voucher.h>
 
 #include "../../arch/arm64/fault.h"
 #include "../../arch/arm64/gic.h"
@@ -493,5 +494,150 @@ void test_account_one_page_has_one_owner(void) {
     }
 done:
     error = own_end(&o, error);
+    TEST_ASSERT(error == NULL, error);
+}
+
+// Two programs with an account each, under one parent, draw on its room in the three ways there
+// are: pages of their own, pages set aside, and a block bought with those. What only one of them
+// changes reads exactly as it left it, and both together are never past the limit.
+#define SIBS      2u
+#define SIB_ROOM  8u
+#define SIB_HOLDS 4u
+#define SIB_TURNS 10000u
+struct sib_hold {
+    struct page *block;
+    u64          id;            // or a voucher's number
+    u32          pages;         // 0: nothing
+};
+static struct sib {
+    struct MemoryAccount *a;
+    struct voucher_maker *maker;
+    struct voucher_list   l;
+    struct sib_hold       hold[SIB_HOLDS];
+    u32                   had, refused, beside;
+    const char           *error;
+    volatile bool         exited;
+} g_sib[SIBS];
+static struct MemoryAccount *g_sib_up;
+static volatile u32 g_sib_here;
+
+static bool sib_take(struct sib *s, struct sib_hold *h, u32 way, u32 order) {
+    struct page *block = NULL;
+    u64 id = 0, left = 0;
+    u32 pages = 1u << order;
+    if (way == 0u)
+        block = own_block(s->a, order, true);
+    else if (voucher_make(&s->l, s->a, s->maker, VOUCHER_EXEMPT, CLASS_ALLOC, pages, &id) != 0)
+        id = 0;
+    if (way == 1u && id) {
+        struct funding f = { 0 };
+        if (voucher_draw(&s->l, id, CLASS_ALLOC, pages, &f, &left) == 0 && (block = alloc_pages(order, 0)))
+            funding_spend(&f, block);
+        funding_end(&f, &s->l);
+        (void)voucher_close(&s->l, id, s->a);
+        id = 0;
+    }
+    h->block = block;
+    h->id    = id;
+    h->pages = block || id ? pages : 0u;
+    return h->pages != 0u;
+}
+
+static void sib_give(struct sib *s, struct sib_hold *h, u32 order) {
+    if (h->block) free_pages(h->block, order);
+    else if (h->id && voucher_close(&s->l, h->id, s->a) != 0) s->error = "a voucher is there until it is closed";
+    h->pages = 0u;
+}
+
+static void sib_run(void *arg) {
+    struct sib *s = arg;
+    u32 rnd = 0x9e3779b9u * (u32)(1 + (s - g_sib));
+    u64 aside = 0, used = 0;
+    __atomic_fetch_add(&g_sib_here, 1u, __ATOMIC_ACQ_REL);
+    u64 born = timer_now_ns();
+    while (__atomic_load_n(&g_sib_here, __ATOMIC_ACQUIRE) < SIBS && timer_now_ns() - born < RACE_WAIT_NS)
+        ;
+    for (u32 i = 0; i < SIB_TURNS && !s->error; i++) {
+        rnd = rnd * 1664525u + 1013904223u;
+        struct sib_hold *h = &s->hold[(rnd >> 30) % SIB_HOLDS];
+        u32 pages = h->pages;
+        if (pages) {
+            *(h->id ? &aside : &used) -= pages;
+            sib_give(s, h, h->block ? h->block->order : 0u);
+        } else if (sib_take(s, h, (rnd >> 24 & 0xffu) % 3u, (rnd >> 16 & 0xffu) % 3u)) {
+            *(h->id ? &aside : &used) += h->pages;
+            s->had++;
+        } else {
+            s->refused++;
+        }
+        struct account_query q;
+        account_query_fill(g_sib_up, &q);
+        u64 all = (q.c[CLASS_ALLOC].used + q.c[CLASS_ALLOC].reserved) >> PAGE_SHIFT;
+        if (s->error) break;
+        if (USED(s->a) != used || HELD(s->a) != aside) s->error = "each account counts what its own program has";
+        else if (all > SIB_ROOM)     s->error = "both together are never past their parent's limit";
+        else if (all < used + aside) s->error = "which counts what each of them has";
+        else if (all > used + aside) s->beside++;
+    }
+    for (u32 i = 0; i < SIB_HOLDS; i++)
+        if (s->hold[i].pages) sib_give(s, &s->hold[i], s->hold[i].block ? s->hold[i].block->order : 0u);
+    test_kthread_park_terminal(&s->exited);
+}
+
+void test_account_siblings_share_one_limit(void) {
+    if (smp_cpu_online_count() < SIBS + 1u) {
+        uart_puts("    account.siblings_share_one_limit: NOT RUN, fewer than three CPUs\n");
+        return;
+    }
+    struct own o;
+    const char *error = NULL;
+    struct MemoryAccount *b = NULL;
+    struct Thread *t[SIBS] = { NULL };
+    struct page *whole = NULL;
+    u64 vouchers = voucher_live_for_test(), makers = voucher_makers_live_for_test();
+    for (u32 i = 0; i < SIBS; i++) {
+        struct sib *s = &g_sib[i];
+        s->maker = NULL;
+        s->error = NULL;
+        s->had = s->refused = s->beside = 0u;
+        s->exited = false;
+        for (u32 j = 0; j < SIB_HOLDS; j++) s->hold[j].pages = 0u;
+    }
+    OC(own_begin(&o) && (b = account_child(o.up)), "two accounts under one");
+    OC(own_limit(o.up, CLASS_ALLOC, SIB_ROOM), "room for eight pages above them");
+    g_sib_up = o.up;
+    g_sib[0].a = o.a;
+    g_sib[1].a = b;
+    g_sib_here = 0;
+    for (u32 i = 0; i < SIBS; i++) {
+        OC((g_sib[i].maker = voucher_maker_new()), "a program");
+        t[i] = test_kthread_create_with_arg(sib_run, &g_sib[i]);
+        OC(t[i], "with a thread");
+    }
+    unsigned me = smp_cpu_idx_self(), ncpu = smp_cpu_count();
+    for (u32 i = 0; i < SIBS; i++) {
+        unsigned peer = (me + 1u + i) % ncpu;
+        ready_on(peer, t[i]);
+        (void)gic_send_ipi(peer, IPI_RESCHED);
+    }
+    bool joined = true;
+    for (u32 i = 0; i < SIBS; i++)
+        if (!test_kthread_join_free(t[i], &g_sib[i].exited)) joined = false;
+    if (!joined) return;                // the test has failed, and a program may still use the accounts
+    for (u32 i = 0; i < SIBS; i++) {
+        OC(!g_sib[i].error, g_sib[i].error);
+        OC(g_sib[i].had && g_sib[i].refused, "each had some of the room, and was refused some");
+        OC(g_sib[i].beside, "while the other had some too");
+        OC(g_sib[i].l.n == 0u, "and leaves no voucher");
+    }
+    OC(USED(o.up) == 0u && HELD(o.up) == 0u && USED(b) == 0u && HELD(b) == 0u, "all of it is back");
+    OC((whole = own_block(b, 3, true)) && !own_block(o.a, 0, true), "one alone may have the whole, and the other then nothing");
+done:
+    if (whole) free_pages(whole, 3);
+    for (u32 i = 0; i < SIBS; i++)
+        if (g_sib[i].maker) voucher_maker_unref(g_sib[i].maker);
+    if (b) account_unref(b);
+    error = own_end(&o, error);
+    if (!error && (voucher_live_for_test() != vouchers || voucher_makers_live_for_test() != makers)) error = "a voucher is left";
     TEST_ASSERT(error == NULL, error);
 }

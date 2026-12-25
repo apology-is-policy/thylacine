@@ -13,6 +13,8 @@
 #   change:  with 4 MiB of room the workspaces are changed to and fro. The tile that comes is
 #            asked for before the one that goes has been given back, is refused, and has its
 #            pixels all the same. At least one refusal has to be seen, or this shows nothing.
+#   storm:   forty changes faster than anybody answers. Both workspaces have their pixels
+#            afterwards, and the account counts what it did before, but for less than one tile's.
 #   refused: from a workspace that has only the probe's own window, which the session does not
 #            pay for, to one whose tiles there is no room for. The user is told, and nothing comes.
 #   again:   two terminals are asked for beside the tile that waits, and given up. Its pane has
@@ -53,16 +55,19 @@ proc window {state} {
         eof { lc_fail "EOF at the probe's window" }
     }
 }
-# The limit, from now on: `n` MiB above what is taken, or `all` for none.
+# The limit, from now on: `n` MiB above what is taken, or `all` for none. The KiB that are taken.
 proc room {n} {
+    set taken 0
     lc_raw_send "room $n\r" "the limit: room $n"
     lc_within 20 {
-        -re "capacity-probe: under room $n: (\\d+) KiB taken" { lc_step "room $n, $expect_out(1,string) KiB taken" }
+        -re "capacity-probe: under room $n: (\\d+) KiB taken" { set taken $expect_out(1,string) }
         -re {capacity-probe: FAIL[^\r\n]*[\r\n]} { lc_fail "room $n: [string trim $expect_out(0,string)]" }
         -re {EXTINCTION:} { lc_extinction_fail "room $n" }
         timeout { lc_fail "room $n was not set" }
         eof { lc_fail "EOF at room $n" }
     }
+    lc_step "room $n, $taken KiB taken"
+    return $taken
 }
 # A terminal that opens: its pane.
 proc terminal {what} {
@@ -147,6 +152,30 @@ for {set i 0} {$i < 4} {incr i} {
 }
 if {![llength $refused]} { lc_fail "no tile was refused in eight changes, so nothing here was put to the test" }
 lc_pass "eight changes of workspace under a limit with room for one: [llength $refused] refusals, and every tile had its pixels ([llength $after] after a refusal)"
+
+after 1500
+set calm [room 4]
+for {set i 0} {$i < 20} {incr i} {
+    key "meta_l+1"
+    key "meta_l+2"
+}
+set still 0
+while {!$still} {
+    lc_within 4 {
+        -re {EXTINCTION:} { lc_extinction_fail "a storm of changes" }
+        -re {halcyond: session logout[^\r\n]*[\r\n]} { lc_fail "a storm of changes ended the session" }
+        -re {halcyond: [^\r\n]*[\r\n]} {}
+        timeout { set still 1 }
+        eof { lc_fail "EOF in a storm of changes" }
+    }
+}
+show 1 $one
+show 2 $two
+after 1500
+# A tile's pixels are 6 MiB at the least here, and the caches, which may fill meanwhile, about 4.
+set left [expr {[room 4] - $calm}]
+if {abs($left) > 5000} { lc_fail "a storm of changes left $left KiB on the account" }
+lc_pass "forty changes at once under the same limit: every tile has its pixels, and the account counts $left KiB more than before"
 
 # Less than any tile needs, and nothing of the session's own to give back.
 key "meta_l+3"

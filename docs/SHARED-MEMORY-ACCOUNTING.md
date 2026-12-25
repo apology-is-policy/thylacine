@@ -1356,14 +1356,14 @@ is what shows it, matched on 2026-12-25 by reading the tests. "Kernel" is the ke
 | stale vouchers, cross-session attempts, duplicate consume | kernel: `devsrv.vouchers_cross_a_connection`, `voucher.pays_for_a_block` |
 | failed multi-block allocation | kernel: `account.own_device_memory_is_asked_whole`, the first block refused and the second |
 | physical rounding | kernel: `account.rounded_block_charges_its_whole_order`, `dma_map.plan_is_what_an_object_takes` |
-| concurrent sibling reservations | kernel: `account.one_page_has_one_owner`, one CPU charging and one setting aside. Two programs of two accounts under one parent: not shown |
+| concurrent sibling reservations | kernel: `account.one_page_has_one_owner`, one CPU charging and one setting aside; `account.siblings_share_one_limit`, two programs of two accounts under one parent, each on a CPU of its own, with pages of their own, vouchers and blocks bought with them; `retain.siblings_pay_once_above`, two that claim one object at once where the parent has room for it once |
 | quota lowering | kernel: `account.limits_change_whole_or_not_at_all`, `account.a_late_limit_counts_what_was_on_its_way`, `retain.past_a_limit_is_refused_whole` |
 | fork, RFMEM, exec | kernel: `account.fork_keeps_the_account`, `account.fork_does_not_copy_the_handle`, `shared_anon.one_account_pays_for_a_fork`; a guest: `capacity-probe vouchers` has an exec |
 | full metadata and notification queues | kernel: `account.threads_and_children_stop_at_the_meta_limit`, `voucher.bounds`; pressure has no queue (section 18) |
 | 1000 reallocate, cancel and reconnect rounds | kernel: `devsrv.a_thousand_rounds_leave_nothing` |
 | pool exhaustion against fragmentation | kernel: `devsrv.vouchers_cross_a_connection` tells them apart (below), `voucher.comes_out_of_the_pool` is the first |
 | a permission failure that tells nothing | kernel: `devsrv.vouchers_cross_a_connection`, `account.syscall_refuses_by_name`, `devproc.account_read_gated` |
-| mutants: refund before the fence, uncharged orphan, alias counted twice, a budget that a fork resets | the first and a leak of one page in 512 closes are planted against the two new tests. The others: not found under those names, to be planted |
+| mutants: refund before the fence, uncharged orphan, alias counted twice, a budget that a fork resets | all four, and a leak of one page in 512 closes. Two more need siblings to be seen: room asked in one hold of the tree lock and taken in the next, by callers that a lock of their own account keeps apart, and a claim that decides before the lock whether the parent pays already |
 
 **Enough memory and no block is said as such.** A buffer is made of 2 MiB blocks and a last one that is
 smaller. When a block cannot be had, `ALLOCATE_FUNDED` compares what the buddy has free with what the buffer
@@ -1375,7 +1375,7 @@ The production gate, which needs guests, has less:
 | section 10 asks for | what there is |
 | --- | --- |
 | multiple users | `ls-session-account` has one session's account; two sessions beside each other: nothing |
-| retained old generations, resize, hide and reveal storms | `tapestry-storage`, `tile-follow`; a storm under a limit: nothing |
+| retained old generations, resize, hide and reveal storms | `tapestry-storage`, `tile-follow`; a storm under a limit: `ls-halcyon-relief` changes the workspace forty times at once and reads the account before and after (not run) |
 | multiple resolutions and the backend's limits | nothing that reads the account |
 | the SAK under memory pressure | nothing: `ls-graphical-sak` runs with room |
 | a service that crashes and restarts | `ls-halcyon-session-rebuild` for the compositor, without a limit |

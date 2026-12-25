@@ -23,6 +23,25 @@ needed the operator.
 
 ---
 
+## 2026-12-25 (corona, 20:16Z-20:34Z): what MM-4 still owed its gates, while a review read the last cures
+
+Opus 5.6. **Nothing here has run in a guest.** Compiled, with no warning.
+
+- **Two programs of two accounts under one parent, at once** (S29-516). `account.siblings_share_one_limit` draws on eight pages
+  from two CPUs by pages, vouchers and blocks bought with them; `retain.siblings_pay_once_above` has two siblings claim one object
+  where the parent has room for it once. The older race test has both CPUs on ONE account, so a lock of the account's own would
+  have satisfied it: that is the fault planted for the first.
+- **The three mutants section 10 names** that nobody had planted: an orphan nobody is charged for, an alias counted twice, a budget
+  a fork resets.
+- **A storm under a limit**, a leg of `ls-halcyon-relief`: forty changes of workspace without waiting for one, then the account read
+  against what it said before. Against the scripted guest it is green, and red for a leak, a dark tile and an ended session. The
+  same evening's review showed that this scenario cannot be green in a guest at all, for two older legs (S29-519).
+- **The 128 MiB constant** is gone on a branch of its own (corona/mm4-ceiling, 739023346), which does not land before the gates.
+
+Read before the slot and not in it: three of the twenty scenarios meant for the gate image only skip there, and need the session image.
+
+---
+
 ## 2026-12-25 -- corona: what the review of the answer to a refusal found (S29-517)
 
 An independent review (Opus 5.6, the implementer's family) of Halcyon's answer to a refusal found nothing at P0 or P1, three
