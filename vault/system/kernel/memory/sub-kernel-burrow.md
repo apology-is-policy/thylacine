@@ -1017,7 +1017,9 @@ phenotype's `munmap`, in the same pieces (`piece_end_in`; an eager block has no
 pagemap and is all there, so its leaves are counted by length; a mapping shared in is
 never cut). Each piece is a whole `vma_detach_range_in` of its own part, from the low
 end up: at any moment an address is mapped with what it holds, or not mapped. The
-refusal is asked for the whole range before the first piece. A piece can cut a mapping
+refusal is asked for the whole range before the first piece. Only a sibling can have a
+later piece refused: it unmaps some of the rest meanwhile and puts a code region there,
+and the pieces before are gone by then. A piece can cut a mapping
 in its middle where all that is left only trims it: the first one does when the range
 starts inside a mapping, and any later one does when a sibling's new mapping took the
 place of the pieces before and merged with the rest ([[sub-kernel-vma]], the anonymous

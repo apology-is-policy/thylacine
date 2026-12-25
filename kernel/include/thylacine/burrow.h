@@ -1056,10 +1056,12 @@ int burrow_dontneed(struct Proc *p, u64 vaddr, size_t length);
 
 // The unmap of any page range (SYS_BURROW_DETACH and munmap in the burrow window):
 // vma_detach_range_in over [vaddr, vaddr+length), in pieces as above, each a whole
-// detach of its own part. A refusal is asked for the whole range first, so a refused
-// call changes nothing. A sibling thread sees the range go from its low end up: any
-// address is either mapped with what it holds or not mapped. The dead Burrows are freed
-// here, with no lock held.
+// detach of its own part. A refusal is asked for the whole range first, so a call that
+// is refused for what it finds changes nothing. (A sibling that unmaps some of the rest
+// between two pieces and puts a code region there has the call refused at that piece,
+// with the ones before it gone.) A sibling thread sees the range go from its low end up:
+// any address is either mapped with what it holds or not mapped. The dead Burrows are
+// freed here, with no lock held.
 //
 // The caller holds no lock and has checked that the range may go. Returns 0; the
 // detach's refusal; -T_E_IO for a thread that is to die, whose range went in part.
