@@ -959,7 +959,8 @@ void test_long_loops_the_older_ends_first(void) {
 
 // Every kind of memory may leave: a block paid for whole, shared memory, a guard, a file.
 // What each cost comes back with it. A device's window may not: its claim is free when the
-// call returns, whatever came first.
+// call returns, whatever came first. What leaves last goes back first, and the look comes
+// after a piece: 300 mappings behind the window have it still there if it left with them.
 static u32 g_ll_devices;
 static void ll_no_device_at_a_gap(u64 at) {
     if (at) return;
@@ -992,15 +993,16 @@ void test_long_loops_kinds_that_leave(void) {
     else if (f) spoor_clunk(f);
     if (window) burrow_unref(window);
     if (k)      kobj_dma_unref(k);
+    ok = ok && ll_many(p, 300) == at + 18 * PAGE_SIZE;
     const u32 then = ll_data(p);
     g_ll_devices = 0;
     g_ll_beside  = ll_no_device_at_a_gap;
-    s64 rc = ok ? ll_counted_detach(p, va, 318 * PAGE_SIZE) : -1;
+    s64 rc = ok ? ll_counted_detach(p, va, 618 * PAGE_SIZE) : -1;
     const u32 gaps = g_ll_gaps, after = ll_data(p);
     const bool none = !p->as->vmas && p->as->vma_count == 0;
     ll_space_free(p);
-    TEST_ASSERT(ok && then >= paid + 12, "fixture: 300 mappings, a block, shared memory, a guard, a file and a window");
-    TEST_ASSERT(rc == 0 && gaps == 1 && none, "256 go in the hold, the rest in a piece");
+    TEST_ASSERT(ok && then >= paid + 12, "fixture: a block, shared memory, a guard, a file and a window between 300 mappings and 300");
+    TEST_ASSERT(rc == 0 && gaps == 2 && none, "256 go in the hold, the rest in two pieces");
     TEST_EXPECT_EQ(g_ll_devices, 0u, "but the window in the hold");
     TEST_EXPECT_EQ(after, paid, "and every page they cost is back");
     TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
