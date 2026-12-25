@@ -22,7 +22,7 @@ locks: []
 abis: [abi-boot-banner]
 design: ["docs/TOOLING.md", "docs/PORTABILITY.md", "docs/DEBUGGING-PLAYBOOK.md"]
 created: 2026-08-01
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -60,7 +60,7 @@ them run on no machine at all.
   sources declare that compiled into no pass. Stranded tests and warnings are
   reported, never fatal. On a Mac it also runs the Mac app's tests
   (`macrunner/app`, its own workspace); on another host it reports them
-  stranded.
+  stranded. On every host it runs netd's server (`tools/host-tests/netd`).
 
 ## Mechanism
 
@@ -357,13 +357,18 @@ string matches joey's text.
 `netd: <name> PASS/FAIL` line per selftest, and no gate read them. A netd whose
 selftest regressed booted green. The TCP-retirement FAIL of 2026-09-21
 (`20f73f27`, one boot in ~85) was noticed only because an extinction brought
-the log under review. Once netd has started (`netd: up mac=`), the verdict fails if netd prints any
+the log under review. Once netd has started (`netd: grant compat=`, printed before
+it opens its card, so a card it cannot open fails too), the verdict fails if netd prints any
 `netd: .*FAIL` line, never serves `/net`, or omits `netd: dial-verdict selftest
 PASS` by name (an absent line passes a no-FAIL check). It keys on netd STARTING,
 never on serving. Two selftests (resident lo, TCP retirement) end netd before it
 posts `/net`, joey treats a missing `/net` as non-fatal, and the banner still
 prints, so a check keyed on serving would skip exactly the deterministic
-failure. [[seam-242-selftest-nonfatal]] (the other selftests proceed after a
+failure. A boot that got no lease from QEMU in its time fails too: joey leaves its `/net`
+probes out (`joey: /net probes left out`, [[sub-stratum-boot]]), and netd says `netd: no DHCP
+lease`, which is there also when a lease came before joey looked and in an image without the
+probes. So does one whose lease is lost or refused later (`netd: DHCP lease LOST`, `REFUSED`):
+QEMU's is good and outlasts the boot. [[seam-242-selftest-nonfatal]] (the other selftests proceed after a
 FAIL) is narrowed by this capture, not closed.
 
 **The full-pool rung's lines are required by name (2026-11-10).** joey's
@@ -491,7 +496,8 @@ userspace ran only when someone transcribed a command out of a `Cargo.toml`
 comment. `test-rust.sh` runs every workspace crate's lib tests on the host --
 `cargo test -p <crate> --lib --no-default-features --target <host>`, the triple
 read from `rustc -vV`, the crate list from `cargo metadata` so a new crate is
-picked up without an edit -- and puts each crate in ONE of five buckets: PASS,
+picked up without an edit, the patched crates written first ([[sub-substrate-build]]) --
+and puts each crate in ONE of five buckets: PASS,
 FAIL, NO-LIB (bin-only: every probe, smoke and bench), NO-HOST (links
 `libthyla-rs` unconditionally: a Mach-O host cannot assemble its `_start`, and an
 ELF host refuses its panic handler beside std's in the harness), NO-TESTS. Only
@@ -540,8 +546,9 @@ directories; each package name comes from that directory's own `cargo metadata`,
 and a directory that names none stops the script. On a host whose triple ends
 in `host`, the crate's tests run as `cargo test` in its directory, every target,
 since it is a std program whose harness links. On any other host it is NO-HOST,
-and every test it declares is stranded. `macrunner/app` is the one entry, the Mac
-app (AppKit and Metal), on `apple-darwin`. Until then nothing routine ran its
+and every test it declares is stranded; an empty host is every host. The second entry,
+`tools/host-tests/netd`, is such a one ([[sub-netd-server]]). `macrunner/app` is the Mac
+app (AppKit and Metal), on `apple-darwin`. Until 2026-11-14 nothing routine ran its
 tests, and the pin on tapestryd's axis placement stood red for a day after
 39d8ca95b moved the line it read. The warning count reads cargo's footer for a
 bin's harness as well as a lib's. The app compiles libhalcyon's `scale.rs` in

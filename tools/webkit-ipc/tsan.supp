@@ -1,0 +1,14 @@
+# WebKit's checker of reference counts, in builds with assertions alone: plain flags that every thread writes.
+race:RefCountDebugger.h
+# The stand-in for the kernel looks at every descriptor of the process (hypha-linux.cpp).
+race:endOffersOfClosedEnds
+race:^isOpen$
+# WebKit's test client waits on a flag without the lock that its writer holds (their FIXME).
+race:WaitForMessageMixin
+# So does our own test that counts them.
+race:openDescriptors
+# Two of WebKit's tests ask for the size of a set that another thread adds to.
+race:SendWithAsyncReplyOnDispatcher
+race:RunLoopSendAsyncOnTarget
+# WebKit's stream tests give the server its handler while its thread already runs.
+race:MockStreamServerConnectionClient::didReceiveStreamMessage

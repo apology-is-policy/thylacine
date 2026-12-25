@@ -9,7 +9,7 @@ guarded-by: [inv-i9]
 validated-by: [spec-pipe, gate-smp]
 locks: [lock-pipe-ring, lock-poll-list]
 created: 2026-08-01
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -38,13 +38,19 @@ byte-transport under the 9P spoor-transport adapter.
   `-T_E_BADF` for anything but a pipe.
 - **write**: a write of n ≤ `PIPE_BUF_SIZE` (4096) proceeds only when
   all n fit — the POSIX PIPE_BUF atomicity, so two writers sharing a pipe
-  (`make -j | tee`) never interleave mid-write (holotype F4); a larger
-  write fills what room there is and returns short. It **blocks on the
-  `poll_list`** when it cannot proceed and the read end is open;
-  `-EAGAIN` instead when `CNONBLOCK`; `-T_E_PIPE` (EPIPE) when `read_eof`
+  (`make -j | tee`) never interleave mid-write (holotype F4). A larger
+  write takes what room there is and goes on until all of it is in, as
+  write(2) and Plan 9's pipe have it; other writers' bytes may come between
+  its parts. Until 2026-12-23 it returned short after the first part (B-3k
+  audit R2K-1). It **blocks on the
+  `poll_list`** when it cannot proceed and the read end is open. What stops
+  it answers for it only when nothing went in, else the count does:
+  `-EAGAIN` instead of the wait when `CNONBLOCK`; `-T_E_PIPE` (EPIPE) when `read_eof`
   or `write_eof` (a hung-up write end refuses like a closed read end: EOF is
   final, so no byte may follow it), and it synthesizes the `pipe` note to
-  the writing Proc (13a; the note is
+  the writing Proc (with the refusal only, never beside a count: write(2)
+  asks for the rest of a long write, and two refusals of one call were two
+  notes; 13a; the note is
   informational, and the return is the load-bearing EPIPE, a flat -1 that
   reached a guest as EIO or EPERM until #100). A mounted queue posts no
   note: the `CNBFRAME` arm, which only the 9P transport's tx takes, refuses

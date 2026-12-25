@@ -2613,10 +2613,10 @@ unsafe fn run_linux() -> ! {
         svc6(NR_PPOLL, pfd.as_mut_ptr() as u64, 0, ts_zero.as_ptr() as u64, 0, 8, 0) == 0,
         b"L97\n"
     );
-    // Over the native cap: a genuinely out-of-range argument, so EINVAL.
+    // One entry more than there can be descriptors: EINVAL, before any is read.
     leg!(
         rep,
-        svc6(NR_PPOLL, pfd.as_mut_ptr() as u64, 65, ts_zero.as_ptr() as u64, 0, 8, 0) == -22,
+        svc6(NR_PPOLL, pfd.as_mut_ptr() as u64, 1025, ts_zero.as_ptr() as u64, 0, 8, 0) == -22,
         b"L98\n"
     );
     // A mask with a zero timeout changes nothing about the answer. What the mask
@@ -3701,13 +3701,9 @@ unsafe fn run_linux() -> ! {
     // socket polled by its own fd reads as always ready (it names an ordinary
     // /net file). An idle listener behind a -1 must wait out the timeout (L297),
     // and once a call is pending it must answer at ITS index (L298). Then the
-    // listener's dups: a socket has one readiness file at netd however many
-    // numbers name it, so 62 dups polled at once hold one netd fid -- one each
-    // would overflow netd's fid table, which the whole box shares, and the
-    // entries past it would come back POLLNVAL (L300). L299 checks the premise
-    // that makes L300 bite: the table held only the listener and its client.
-    // The other premise is netd's: L300 overflows its fid table only while
-    // MAX_FIDS (usr/netd/src/server.rs) is below 66.
+    // listener's dups, a full table of them polled at once: each answers (L300).
+    // L299 checks that the table is full. That they share one readiness file at
+    // netd is the kernel test vivarium's to show: netd has room for one each.
     const EMFILE: i64 = 24;
     let lsn4 = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
     let lsn4_sa: [u8; 16] = [
@@ -3774,6 +3770,222 @@ unsafe fn run_linux() -> ! {
     }
     svc3(NR_CLOSE, cli4 as u64, 0, 0);
     svc3(NR_CLOSE, lsn4 as u64, 0, 0);
+
+    // --- L300b-L300h: a vector is one transfer -------------------------------
+    //
+    // readv and writev went entry by entry until 2026-12-23: a pipe that held just
+    // the first entry's bytes put readv to sleep for the second's, and each entry of
+    // a writev on a datagram socket went out as a datagram of its own. recvmsg took
+    // what the vector had no room for off a datagram and did not say so. The other
+    // end here is a conversation this program holds as files, reading and writing
+    // with the address header in front (NET-DESIGN 3.5): it answers whoever asked.
+    // Every wait on it is a poll of two seconds first, so that a loss is a leg.
+    const NR_READV: u64 = 65;
+    const NR_WRITEV: u64 = 66;
+    const NR_PREAD64: u64 = 67;
+    const NR_PWRITE64: u64 = 68;
+    const DATA_ADDR: u64 = 1 << 61;
+    const HDR: usize = 52;
+    const MSG_TRUNC: u64 = 0x20;
+    let mut vp = [0i32; 2];
+    let (mut v1, mut v2) = ([0u8; 4], [0u8; 40]);
+    let short_iov: [u64; 4] = [v1.as_mut_ptr() as u64, 4, v2.as_mut_ptr() as u64, 4];
+    leg!(
+        rep,
+        svc3(NR_PIPE2, vp.as_mut_ptr() as u64, 0, 0) == 0
+            && svc3(NR_WRITE, vp[1] as u64, b"abcd".as_ptr() as u64, 4) == 4
+            && svc3(NR_READV, vp[0] as u64, short_iov.as_ptr() as u64, 2) == 4
+            && v1 == *b"abcd",
+        b"L300b\n"
+    );
+    svc3(NR_CLOSE, vp[0] as u64, 0, 0);
+    svc3(NR_CLOSE, vp[1] as u64, 0, 0);
+
+    // A write goes on until all of it is taken. Four entries of 2 KiB on a pipe that
+    // holds 4 KiB: the child reads them, and answers how many bytes came and whether
+    // they came in order.
+    const BIG_LEN: u64 = 2 * 1024 * 1024 + 4096;
+    static mut WV: [u8; 256 * 1024] = [0; 256 * 1024];
+    let wv = core::ptr::addr_of_mut!(WV) as u64;
+    let mut i = 0usize;
+    while i < 256 * 1024 {
+        core::ptr::write((wv as *mut u8).add(i), (i ^ (i >> 8)) as u8);
+        i += 1;
+    }
+    let four: [u64; 8] = [wv, 2048, wv + 2048, 2048, wv + 4096, 2048, wv + 6144, 2048];
+    let up = svc3(NR_PIPE2, vp.as_mut_ptr() as u64, 0, 0) == 0;
+    let kid = if up { svc6(NR_CLONE, SIGCHLD, 0, 0, 0, 0, 0) } else { -1 };
+    if kid == 0 {
+        svc3(NR_CLOSE, vp[1] as u64, 0, 0);
+        let (mut got, mut same) = (0usize, true);
+        loop {
+            let mut b = [0u8; 1000];
+            let n = svc3(NR_READ, vp[0] as u64, b.as_mut_ptr() as u64, b.len() as u64);
+            if n <= 0 {
+                break;
+            }
+            for &c in &b[..n as usize] {
+                same &= c == (got ^ (got >> 8)) as u8;
+                got += 1;
+            }
+        }
+        linux_exit(if got == 8192 && same { 0 } else { 1 });
+    }
+    let wrote = if kid > 0 { svc3(NR_WRITEV, vp[1] as u64, four.as_ptr() as u64, 4) } else { -1 };
+    svc3(NR_CLOSE, vp[0] as u64, 0, 0);
+    svc3(NR_CLOSE, vp[1] as u64, 0, 0);
+    let mut wst: i32 = -1;
+    leg!(
+        rep,
+        kid > 0
+            && wait4_r(kid as u64, &mut wst as *mut i32 as u64, 0) == kid
+            && wrote == 8192
+            && wst == 0,
+        b"L300b2\n"
+    );
+
+    // A file: 200 KiB in one writev, which is more than one step and more than one 9P
+    // message; then all of it in one readv, page by page out of the cache.
+    let two: [u64; 4] = [wv, 100 * 1024, wv + 100 * 1024, 100 * 1024];
+    // The report file serves, behind its first page: it is made anew for every run.
+    let vf = svc4(NR_OPENAT, AT_FDCWD, SCRATCH_PATH.as_ptr() as u64, 2, 0);
+    svc3(NR_LSEEK, vf as u64, 4096, 0);
+    let wrote = svc3(NR_WRITEV, vf as u64, two.as_ptr() as u64, 2);
+    i = 0;
+    while i < 200 * 1024 {
+        core::ptr::write((wv as *mut u8).add(i), 0);
+        i += 1;
+    }
+    svc3(NR_LSEEK, vf as u64, 4096, 0);
+    let read = svc3(NR_READV, vf as u64, two.as_ptr() as u64, 2);
+    let mut same = true;
+    i = 0;
+    while i < 200 * 1024 {
+        same &= core::ptr::read((wv as *const u8).add(i)) == (i ^ (i >> 8)) as u8;
+        i += 1;
+    }
+    let end = svc3(NR_READV, vf as u64, two.as_ptr() as u64, 2);
+    svc3(NR_CLOSE, vf as u64, 0, 0);
+    leg!(rep, vf >= 0 && wrote == 200 * 1024, b"L300b3\n");
+    leg!(rep, read == 200 * 1024 && same && end == 0, b"L300b4\n");
+
+    // The most one call moves, Linux's MAX_RW_COUNT: 1024 entries of 2 MiB and a page,
+    // which are one buffer, on a file that takes anything.
+    let big = svc6(NR_MMAP, 0, BIG_LEN, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON,
+                   (-1i64) as u64, 0);
+    static mut MANY: [u64; 2048] = [0; 2048];
+    let many = core::ptr::addr_of_mut!(MANY) as *mut u64;
+    i = 0;
+    while i < 1024 {
+        core::ptr::write(many.add(2 * i), big as u64);
+        core::ptr::write(many.add(2 * i + 1), BIG_LEN);
+        i += 1;
+    }
+    let nul = svc4(NR_OPENAT, AT_FDCWD, b"/dev/null\0".as_ptr() as u64, 2, 0);
+    leg!(
+        rep,
+        big > 0 && nul >= 0 && svc3(NR_WRITEV, nul as u64, many as u64, 1024) == 0x7fff_f000,
+        b"L300b5\n"
+    );
+    svc3(NR_CLOSE, nul as u64, 0, 0);
+    svc3(NR_MUNMAP, big as u64, BIG_LEN, 0);
+
+    let vs_ctl = svc4(NR_OPENAT, AT_FDCWD, b"/net/udp/clone\0".as_ptr() as u64, 2, 0);
+    let mut path = *b"/net/udp/\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+    let mut num = [0u8; 8];
+    let got = svc3(NR_READ, vs_ctl as u64, num.as_mut_ptr() as u64, num.len() as u64);
+    let mut at = 9;
+    for &c in num.iter().take(if got > 0 { got as usize } else { 0 }) {
+        if c.is_ascii_digit() {
+            path[at] = c;
+            at += 1;
+        }
+    }
+    path[at..at + 5].copy_from_slice(b"/data");
+    let verb = b"announce 127.0.0.1!7795";
+    let vs = if svc3(NR_WRITE, vs_ctl as u64, verb.as_ptr() as u64, verb.len() as u64) > 0 {
+        svc4(NR_OPENAT, AT_FDCWD, path.as_ptr() as u64, 2, 0)
+    } else {
+        -1
+    };
+    leg!(rep, vs_ctl >= 0 && at > 9 && vs >= 0, b"L300c\n");
+    let vs_sa: [u8; 16] = [
+        AF_INET as u8, 0, // sin_family
+        0x1E, 0x73, // sin_port = 7795, network order
+        127, 0, 0, 1, // sin_addr
+        0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let mut dg = [0u8; HDR + 64];
+    let mut ps = [PollFd { fd: vs as i32, events: POLLIN, revents: 0 }];
+
+    // One vector of three entries, one of them empty: one datagram.
+    let du = svc3(NR_SOCKET, AF_INET, SOCK_DGRAM, 0);
+    let out_iov: [u64; 6] = [b"one ".as_ptr() as u64, 4, 0, 0, b"datagram".as_ptr() as u64, 8];
+    leg!(
+        rep,
+        du >= 0
+            && svc3(NR_CONNECT, du as u64, vs_sa.as_ptr() as u64, vs_sa.len() as u64) == 0
+            && svc3(NR_WRITEV, du as u64, out_iov.as_ptr() as u64, 3) == 12
+            && svc6(NR_PPOLL, ps.as_mut_ptr() as u64, 1, ts_2s.as_ptr() as u64, 0, 8, 0) == 1
+            && svc4(NR_PREAD64, vs as u64, dg.as_mut_ptr() as u64, dg.len() as u64, DATA_ADDR)
+                == HDR as i64 + 12
+            && dg[HDR..HDR + 12] == *b"one datagram",
+        b"L300d\n"
+    );
+    svc3(NR_CLOSE, du as u64, 0, 0);
+
+    // An unconnected socket asks; the answers are 40 bytes and 14, the room is 14.
+    let du = svc3(NR_SOCKET, AF_INET, SOCK_DGRAM, 0);
+    ps[0].revents = 0;
+    leg!(
+        rep,
+        du >= 0
+            && svc6(NR_SENDTO, du as u64, b"ask".as_ptr() as u64, 3, 0,
+                    vs_sa.as_ptr() as u64, vs_sa.len() as u64) == 3
+            && svc6(NR_PPOLL, ps.as_mut_ptr() as u64, 1, ts_2s.as_ptr() as u64, 0, 8, 0) == 1
+            && svc4(NR_PREAD64, vs as u64, dg.as_mut_ptr() as u64, dg.len() as u64, DATA_ADDR)
+                == HDR as i64 + 3,
+        b"L300e\n"
+    );
+    let mut i = 0;
+    while i < 40 {
+        dg[HDR + i] = 0x40 + i as u8;
+        i += 1;
+    }
+    leg!(
+        rep,
+        svc4(NR_PWRITE64, vs as u64, dg.as_ptr() as u64, HDR as u64 + 40, DATA_ADDR)
+            == HDR as i64 + 40
+            && svc4(NR_PWRITE64, vs as u64, dg.as_ptr() as u64, HDR as u64 + 14, DATA_ADDR)
+                == HDR as i64 + 14,
+        b"L300f\n"
+    );
+    let mut from = [0u8; 16];
+    let in_iov: [u64; 6] =
+        [v1.as_mut_ptr() as u64, 4, 0, 0, v2.as_mut_ptr() as u64, 10];
+    let mut pd = [PollFd { fd: du as i32, events: POLLIN, revents: 0 }];
+    let mut k = 0;
+    while k < 2 {
+        let mut mv: [u64; 7] = [from.as_mut_ptr() as u64, 16, in_iov.as_ptr() as u64, 3, 0, 9, 0x7777];
+        from = [0; 16];
+        v2 = [0; 40];
+        pd[0].revents = 0;
+        let ok = svc6(NR_PPOLL, pd.as_mut_ptr() as u64, 1, ts_2s.as_ptr() as u64, 0, 8, 0) == 1
+            && svc3(NR_RECVMSG, du as u64, mv.as_mut_ptr() as u64, 0) == 14
+            && v1 == [0x40, 0x41, 0x42, 0x43]
+            && v2[0] == 0x44
+            && v2[9] == 0x4D
+            && v2[10] == 0
+            && from == vs_sa
+            && mv[1] as u32 == 16
+            && mv[5] == 0
+            && mv[6] as u32 as u64 == if k == 0 { MSG_TRUNC } else { 0 };
+        leg!(rep, ok, if k == 0 { b"L300g\n" } else { b"L300h\n" });
+        k += 1;
+    }
+    svc3(NR_CLOSE, du as u64, 0, 0);
+    svc3(NR_CLOSE, vs as u64, 0, 0);
+    svc3(NR_CLOSE, vs_ctl as u64, 0, 0);
 
     // --- L170-L176 (LINEAGE L-6b): wait4 -------------------------------------
     //

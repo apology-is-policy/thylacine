@@ -127,6 +127,20 @@ int main(void)
 	FD_SET(4, &w); FD_SET(5, &r); says(4, 0, POLLHUP); says(5, 9, POLLNVAL);
 	IS(call(-1), -1); IS(errno, EBADF); IS(has(4, &w) && has(5, &r), 1);
 
+	begin("every number at once");
+	for (int fd = 0; fd < FD_SETSIZE; fd++) FD_SET(fd, &r);
+	says(0, 9, POLLIN); says(FD_SETSIZE - 1, 9, POLLIN);
+	IS(pouch_select(FD_SETSIZE, &r, 0, 0, 0), 2); IS(clock_ms, 9);
+	IS(has(0, &r) && has(FD_SETSIZE - 1, &r), 1);
+	for (int fd = 1; fd < FD_SETSIZE - 1; fd++) IS(has(fd, &r), 0);
+
+	begin("a set as long as it needs");
+	int whole = 128;   /* a whole number of words, whatever a word is */
+	for (int fd = 0; fd < FD_SETSIZE; fd++) FD_SET(fd, &r);
+	says(70, 0, POLLIN);
+	IS(pouch_select(whole, &r, 0, 0, 0), 1); IS(has(70, &r), 1);
+	for (int fd = 0; fd < FD_SETSIZE; fd++) if (fd != 70) IS(has(fd, &r), fd >= whole);
+
 	begin("nothing asked");
 	IS(call(15), 0); IS(clock_ms, 15); IS(rounds, 1);
 

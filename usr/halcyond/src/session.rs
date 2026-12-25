@@ -109,8 +109,9 @@ struct Geom {
 /// tiles come and go).
 const SESSION_SCROLLBACK_BUDGET: usize = 32 << 20;
 
-/// The kernel's `POLL_MAX_NFDS` (poll.h): a larger set is refused -1 before
-/// any fd is looked at, and the loop reads -1 as "compositor gone". At most
+/// The most entries this loop gives one poll: as many as the kernel polls
+/// without a block of its heap (poll.h `POLL_FEW_NFDS`). The loop reads a
+/// refused poll as "compositor gone", and that one cannot be refused. At most
 /// 30 tiles exist (`MAX_PANES` 32 holds the root container + the console
 /// leaf), so the ring + one POLLIN + one POLLOUT per tile is 61 -- the
 /// ceiling below is a defence against a raised pane cap, not a live bound.
@@ -1269,20 +1270,12 @@ fn end_terminal(child: &mut Child, leaf: u32) {
 
 /// The session's user name for `/srv/halcyon-<user>` (I-47, 14.7.2), from the
 /// `/env/USER` login seeds. None -> no per-user place service (inline media
-/// unavailable, a clean degrade). Validated to a safe path component
-/// (`[A-Za-z0-9_-]`, bounded) as defense-in-depth even though login is trusted.
+/// unavailable, a clean degrade). Validated to a safe path component as
+/// defense-in-depth even though login is trusted.
 fn session_user() -> Option<String> {
     let raw = read_file(libthyla_rs::T_WALK_OPEN_FROM_ROOT, "/env/USER")?;
     let u = raw.trim();
-    if u.is_empty()
-        || u.len() > 64
-        || !u
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
-    {
-        return None;
-    }
-    Some(String::from(u))
+    halcyond::user_ok(u).then(|| String::from(u))
 }
 
 /// A fresh unguessable per-pane token from the kernel CSPRNG (I-47, 14.7.2).
@@ -1576,8 +1569,7 @@ pub(crate) fn gallery_bundle(id: &str, profile: instrument::Profile) -> Option<(
 }
 
 /// Durable-write the picker's word to `$HOME/lib/halcyon/theme` (9.4): mkdir
-/// -p the two components, then tmp + fsync + rename + fsync on the SAME
-/// OWRITE fd (the aurora-config idiom). False on any failure -- the theme is
+/// -p the two components, then the swap. False on any failure -- the theme is
 /// in force either way; only its persistence failed.
 fn write_user_pick(home: Option<&str>, id: &str) -> bool {
     let Some(home) = home else { return false };
@@ -1592,20 +1584,10 @@ fn write_user_pick(home: Option<&str>, id: &str) -> bool {
     }
     let path = alloc::format!("{}/theme", dir);
     let tmp = alloc::format!("{}.tmp", path);
-    let mut f = match File::create(&tmp) {
-        Ok(f) => f,
-        Err(_) => return false,
-    };
-    if f.write_all(id.as_bytes()).is_err() {
-        return false;
+    match File::create(&tmp) {
+        Ok(f) => fs::install(f, &tmp, &path, id.as_bytes()).is_ok(),
+        Err(_) => false,
     }
-    let _ = unsafe { libthyla_rs::t_fsync(f.as_raw_fd() as i64, 0) };
-    if fs::rename(&tmp, &path).is_err() {
-        return false;
-    }
-    let ok = unsafe { libthyla_rs::t_fsync(f.as_raw_fd() as i64, 0) == 0 };
-    drop(f);
-    ok
 }
 
 /// HALCYON-SCALE 6: the scale this session states at its start, written

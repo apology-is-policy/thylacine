@@ -1,0 +1,25 @@
+A FIN is owed an answer from the moment it is queued.
+
+With a timeout set, a connection is given up when the peer was silent for that long while
+something was owed to it. The clock starts at the last packet, and send() starts it afresh when
+there was nothing to send, or the first byte after a long idle time would end the connection.
+close() did not: a program that shut down its half of a connection idle for longer than the
+timeout got a reset instead of a FIN, and so did the peer.
+
+0.14.0 is the same.
+
+diff -ruN a/src/socket/tcp.rs b/src/socket/tcp.rs
+--- a/src/socket/tcp.rs	2026-12-23 04:53:50
++++ b/src/socket/tcp.rs	2026-12-23 04:54:39
+@@ -1003,6 +1003,11 @@
+     /// connection; only the remote end can close it. If you no longer wish to receive any
+     /// data and would like to reuse the socket right away, use [abort](#method.abort).
+     pub fn close(&mut self) {
++        // As in `send_impl`: a FIN is owed an answer from now on, not since the last packet
++        // of a connection that may have been idle for long.
++        if self.may_send() && self.tx_buffer.is_empty() {
++            self.remote_last_ts = None;
++        }
+         match self.state {
+             // In the LISTEN state there is no established connection.
+             State::Listen => self.set_state(State::Closed),

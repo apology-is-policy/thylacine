@@ -2,13 +2,15 @@
 # tools/interactive/pts-probe.exp -- a kaua app's launch size probe is bounded
 # on a pts too.
 #
-# A kaua app asks its terminal for its size at launch (a CPR round trip,
-# kaua::query) and falls back to 80x24 when no reply arrives within its budget.
+# A kaua app whose terminal has no size in its file asks the terminal at launch
+# (a CPR round trip, kaua::query) and falls back to 80x24 when no reply arrives
+# within its budget.
 # On a pts the slave's data fd polls as always readable (kernel/dev9p_poll.c),
 # so a probe that polled it went straight to a one-byte read and waited for the
 # reply or a key, past any budget. The probe now polls the pts's ready sibling.
 #
-# The leg needs a pts whose far side never answers. On a boot with a display,
+# The leg needs a pts that has no size, so ptyhost's is taken away again, and whose
+# far side never answers. On a boot with a display,
 # aurora answers every CPR on the console, so a request a pts forwards there is
 # answered too. THYLACINE_DISPLAY=console drops the GPU stack and joey skips
 # aurora (its "/srv/tapestry absent" line is asserted below), so nothing on the
@@ -36,6 +38,9 @@ lc_login michael correct-horse-battery-staple-v1
 
 lc_send "ptyhost"
 lc_expect "job control active" "pts-probe the hosted shell's session dance"
+lc_send "echo winsize 0 0 > /dev/pts/0ctl"
+lc_send "cat /dev/pts/0ctl"
+lc_expect "winsize 0 0\r" "pts-probe the pts has no size now"
 lc_send "prowl"
 set timeout 20
 expect {

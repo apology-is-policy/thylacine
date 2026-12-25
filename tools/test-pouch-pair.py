@@ -8,9 +8,9 @@ MUTANTS={
  'type-swapped':(P,'p->largest == POUCH_PAIR_STREAM_QUEUE / 2','p->largest != POUCH_PAIR_STREAM_QUEUE / 2'),
  'kind-unasked':(P,'p->accepted = kind != POUCH_DEVCLASS_HYPHA;','p->accepted = 0 * kind;'),
  'accepted-doubled':(M,'\tif (p->accepted) return -EOPNOTSUPP;\n',''),
- 'accepted-has-a-size':(G,'if (p.accepted) {','if (0) {'),
+ 'accepted-has-a-size':(G,'if (p.accepted) break;',''),
  'slot-is-a-pair':(G,'\t\tif (fd & POUCH_SOCK_TAG) {','\t\tif (0) {'),
- 'pair-peer-no-socket':(G,'!tagged && __pouch_pair_of(fd, &p) == 0 ? ENOPROTOOPT : ENOTSOCK','ENOTSOCK'),
+ 'pair-peer-no-socket':(G,'__pouch_pair_of(fd, &p) == 0) errno = ENOPROTOOPT','__pouch_pair_of(fd, &p) == 0) errno = ENOTSOCK'),
  'any-file-is-a-pair':(P,'!S_ISSOCK(st.st_mode)','0'),
  'packet-split':(P,' || p.type != SOCK_STREAM',''),
  'long-write-once':(P,'while (done < len) {','if (done < len) {'),
@@ -30,9 +30,9 @@ MUTANTS={
  'waitall-loses-count':(M,'if (r < 0) return got ? (ssize_t)got : -1;','if (r < 0) return -1;'),
  'peek-taken':(M,'if (flags & ~known)','if (0 & known)'),
  'any-send-flag':(M,'if (flags & ~(MSG_NOSIGNAL | MSG_DONTWAIT | MSG_EOR))','if (0)'),
- 'rights-dropped':('src/network/sendmsg.c','if (msg->msg_controllen)','if (0)'),
- 'destination-dropped':('src/network/sendmsg.c','if (msg->msg_name && msg->msg_namelen)','if (0)'),
- 'name-left':('src/network/recvmsg.c','\tmsg->msg_namelen = 0;\n',''),
+ 'rights-dropped':('src/network/sendmsg.c','if (msg->msg_controllen || (msg','if ((msg'),
+ 'destination-dropped':('src/network/sendmsg.c','if (msg->msg_controllen || (msg->msg_name && msg->msg_namelen))','if (msg->msg_controllen)'),
+ 'name-left':('src/network/recvmsg.c','else msg->msg_namelen = 0;',''),
  'socketpair-one-flag':('src/network/socketpair.c','i < 2 && !wait','i < 1 && !wait'),
  'socketpair-cloexec':('src/network/socketpair.c','cloexec ? POUCH_HANDLE_CLOSE_ON_EXEC : 0','0 & cloexec'),
  'socketpair-leaks':('src/network/socketpair.c','\t\t\tif (r != -EBADF || i != 1) __syscall(SYS_close, p[1]);\n',''),
@@ -68,6 +68,8 @@ names=['write','read','readv','writev','sendmsg','recvmsg','socketpair','getsock
 #define SO_PEERCRED 0x7001
 #define SO_DOMAIN 0x7002
 #define SO_PROTOCOL 0x7003
+#define IP_MTU_DISCOVER 0x7004
+#define IP_PMTUDISC_DO 2
 #endif
 enum { SYS_read = 1, SYS_write, SYS_close, SYS_thyla_handle_flags_get, SYS_thyla_handle_flags_set, SYS_thyla_set_nonblock, SYS_srv_peer };
 long mock_syscall(long, ...);
@@ -98,12 +100,12 @@ int t_socketpair(int, int, int, int[2]);
 int t_getsockopt(int, int, int, void *restrict, socklen_t *restrict);
 #endif
 ''')
-(o/'_pouch_socket.h').write_text('#pragma once\n#define POUCH_SOCK_TAG 0x40000000\nenum { POUCH_SOCK_FAM_UNIX, POUCH_SOCK_FAM_INET, POUCH_NET_UDP, POUCH_SOCK_CONNECTED };\nstruct pouch_sock_slot { int family, net_proto, state, kernel_fd; };\nstruct pouch_sock_slot *pouch_sock_resolve(int fd);\nstatic inline int pouch_sock_kernel_fd(int fd) { (void)fd; return -1; }\n')
+(o/'_pouch_socket.h').write_text('#pragma once\n#define POUCH_SOCK_TAG 0x40000000\nenum { POUCH_SOCK_CONNECTED = 1 };\nstruct pouch_sock_slot { int state, kernel_fd; };\nstruct pouch_sock_slot *pouch_sock_resolve(int fd);\nstatic inline int pouch_sock_kernel_fd(int fd) { (void)fd; return -1; }\n')
 (o/'_pouch_signal.h').write_text('#pragma once\n#include <signal.h>\nextern struct sigaction __pouch_sigtab[];\n')
 files=[P,M,G,'src/network/sendmsg.c','src/network/recvmsg.c','src/network/socketpair.c','src/unistd/write.c','src/unistd/read.c','src/unistd/readv.c','src/unistd/writev.c','src/unistd/_pouch_iov.c']
 mutant=MUTANTS.get(a.mutant);cs=[]
-for f in files+['src/internal/_pouch_pair.h','src/internal/_pouch_fd.h','src/internal/_pouch_descriptor.h']:
- path=a.musl/f;inputs.append(path);s=path.read_text()
+for f in files+['src/internal/_pouch_net.h','src/internal/_pouch_pair.h','src/internal/_pouch_fd.h','src/internal/_pouch_descriptor.h']:
+ path=a.musl/f;inputs.append(path);s=path.read_text().replace('#define _GNU_SOURCE\n','')
  if mutant and mutant[0]==f:
   assert s.count(mutant[1])==1,mutant;s=s.replace(mutant[1],mutant[2])
  if f.endswith('socketpair.c'):

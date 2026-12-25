@@ -18,7 +18,7 @@
 //!   `announce a.b.c.d!port`) to `ctl`.
 //! - accept: open `/net/tcp/N/listen` (blocks until an inbound call; the opened
 //!   fid is the new connection M's `ctl`), read M, open `/net/tcp/M/data`.
-//! - data: read/write `data` (read blocks until bytes or EOF -- net-6a-1).
+//! - data: read/write `data` (a read waits for bytes or EOF, a write for room).
 //! - close: drop the `TcpStream`/`TcpListener` (closes ctl + data).
 
 use crate::err::{Error, Result};
@@ -26,7 +26,7 @@ use crate::fs::{File, OpenOptions};
 use crate::io::{Read, Write};
 use crate::loom::{self, BufReg, Cqe, Ring, Sqe};
 use crate::poll::{PollEvents, PollSet, PollTimeout};
-use crate::t_weft_map;
+use crate::{ninep, t_pwrite, t_weft_map};
 use crate::weft;
 use alloc_crate::format;
 use alloc_crate::string::String;
@@ -285,12 +285,19 @@ impl TcpStream {
         self.data.read(buf)
     }
 
-    /// Write to the connection.
+    /// Write to the connection, waiting while its send buffer is full. A buffer in the
+    /// flow's Weft ring never waits: there `0` says that nothing fits now.
     pub fn write(&mut self, buf: &[u8]) -> Result<usize> {
         self.data.write(buf)
     }
 
-    /// Write the whole buffer, retrying short writes.
+    /// Write what fits now, `WouldBlock` if nothing does. For a program that must go on
+    /// reading while it writes, or gives up after a time: poll for POLLOUT in between.
+    pub fn try_write(&mut self, buf: &[u8]) -> Result<usize> {
+        write_now(&self.data, buf)
+    }
+
+    /// Write the whole buffer.
     pub fn write_all(&mut self, buf: &[u8]) -> Result<()> {
         self.data.write_all(buf)
     }
@@ -320,9 +327,7 @@ impl TcpStream {
 
     /// Open the QTPOLL `ready` sibling (`/net/tcp/N/ready`) for a bounded poll
     /// on readiness (net-6b dev9p.poll): POLLIN fires when bytes are queued,
-    /// POLLOUT when the send window has room. A bulk sender polls POLLOUT before
-    /// retrying a write that returned 0 -- netd's data write is non-blocking, so
-    /// a full send buffer returns a 0-count `Rwrite`, not a deferred reply.
+    /// POLLOUT when the send buffer has room for a good piece (`try_write`).
     pub fn ready_fd(&self) -> Result<File> {
         open_conn_file("tcp", self.n, "ready", true, false)
     }
@@ -445,6 +450,13 @@ impl TcpListener {
     }
 }
 
+/// Write what the conversation has room for now, `WouldBlock` if it has none.
+fn write_now(data: &File, buf: &[u8]) -> Result<usize> {
+    let (fd, now) = (data.as_raw_fd() as i64, ninep::P9_DATA_NOWAIT as i64);
+    let rc = unsafe { t_pwrite(fd, buf.as_ptr(), buf.len(), now) };
+    Error::from_syscall_return(rc).map(|n| n as usize)
+}
+
 /// A connected UDP socket over netd's `/net/udp` tree (net-7a). The Plan 9
 /// datagram model is connection-oriented at the `/net` layer: `connect`
 /// records the remote (and binds a local ephemeral port), `data` writes send a
@@ -475,8 +487,15 @@ impl UdpSocket {
 
     /// Send a datagram to the connected remote. The whole buffer is one
     /// datagram (UDP has no coalescing); returns the bytes accepted.
+    /// Waits while the network has no room for it.
     pub fn send(&mut self, buf: &[u8]) -> Result<usize> {
         self.data.write(buf)
+    }
+
+    /// Send a datagram if there is room for it now, else `WouldBlock`: poll `ready_fd()`
+    /// for POLLOUT in between.
+    pub fn try_send(&mut self, buf: &[u8]) -> Result<usize> {
+        write_now(&self.data, buf)
     }
 
     /// Receive one datagram into `buf` (returns its length). BLOCKS until a

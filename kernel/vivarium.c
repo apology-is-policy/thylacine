@@ -5,6 +5,7 @@
 
 #include <thylacine/vivarium.h>
 
+#include <thylacine/9p_wire.h>          // the address header's length
 #include <thylacine/exec.h>             // B-1a': the burrow window bounds the fixed arms
 #include <thylacine/handle.h>
 #include <thylacine/notes.h>            // V-6b: the canonical note-name literals
@@ -2805,17 +2806,15 @@ bool vivarium_sendto_decide(enum viv_net_proto proto, u8 state, u64 flags,
     // sendto WITH a destination -- the connectionless datagram shape, which is
     // exactly what musl's DNS resolver uses (res_msend.c:189: one bound UDP
     // socket, a sendto per nameserver). SERVED FOR UDP (N-2a): the shell writes
-    // `connect ip!port` to the ctl fd per datagram (netd re-points conn N) and
-    // moves the bytes on a transient data fid. It requires a socket whose fd is
-    // still its `ctl` -- FRESH: a CONNECTED fd has already been swapped onto
-    // `data` (no ctl to dial), and a LISTENING one is a server. TCP has no
+    // the datagram with its destination in front, on a transient data fid. It
+    // requires a FRESH socket: a CONNECTED one has its peer, and a LISTENING one
+    // is a server. TCP has no
     // connectionless send, so it stays ENOSYS -- census-visible unbuilt, not a
     // fake state errno.
     if (addr_va != 0 || addrlen != 0) {
         if (proto != VIV_NET_UDP)             return false;   // ENOSYS
-        // Only a FRESH socket's ctl is free to re-point: a CONNECTING one's is
-        // mid-connect() on another thread, and answers as the connected socket
-        // it is becoming.
+        // A CONNECTING socket is mid-connect() on another thread, and answers as
+        // the connected socket it is becoming.
         if (state != (u8)VIV_SOCK_FRESH)     { *out_err = T_E_ISCONN; return false; }
         *out_err = 0;
         return true;
@@ -2945,6 +2944,26 @@ static u32 viv_put_char(char *buf, u32 buflen, u32 off, char c) {
     if (off >= buflen) return buflen + 1;
     buf[off] = c;
     return off + 1;
+}
+
+_Static_assert(P9_DATA_ADDR_LEN == 52u, "the header helpers' array bound");
+
+void vivarium_dgram_header_put(u8 out[52], const u8 ip4[4], u16 port) {
+    for (u32 i = 0; i < 52; i++) out[i] = 0;
+    out[10] = 0xff;
+    out[11] = 0xff;
+    for (u32 i = 0; i < 4; i++) out[12 + i] = ip4[i];
+    out[48] = (u8)(port >> 8);
+    out[49] = (u8)port;
+}
+
+bool vivarium_dgram_header_get(const u8 hdr[52], u8 out_ip4[4], u16 *out_port) {
+    for (u32 i = 0; i < 12; i++) {
+        if (hdr[i] != (i < 10 ? 0x00 : 0xff)) return false;
+    }
+    for (u32 i = 0; i < 4; i++) out_ip4[i] = hdr[12 + i];
+    *out_port = (u16)(((u16)hdr[48] << 8) | hdr[49]);
+    return true;
 }
 
 u32 vivarium_net_cmd_ipport(char *buf, u32 buflen, const char *verb,

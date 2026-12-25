@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md section 9", "docs/STALK-DESIGN.md"]
 created: 2026-08-03
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -111,8 +111,8 @@ unchanged, so this rule is what makes a mixed union's listing uniform.
 both `spoor_alloc` and `spoor_clone`: a `KP_ZERO` SLUB allocation from
 the `spoor` cache, then `magic`, `dc` (cached from the Dev for
 dispatch without a back-pointer chase), `dev`, a relaxed `ref = 1`, and
-explicit zeroing of `flag`/`mode`/`offset`/`aux`. `devno` is set to 0 —
-the static single-instance default; multi-instance Devs overwrite it at
+explicit zeroing of `flag`/`mode`/`offset`/`aux`. `devno` is the Dev's
+own, minted when it was registered; multi-instance Devs overwrite it at
 attach. The relaxed init store is correct because the Spoor is not
 reachable from another CPU until the caller publishes the pointer.
 
@@ -152,11 +152,15 @@ shares `dc='9'` and every session root has `qid.path == 0`, so without
 the mount table. Three identity keys rest on a live instance's devno
 being unique -- the mount key and `MNOEXEC` coverage
 ([[sub-kernel-territory]]) and the Image cache key ([[sub-kernel-image]])
--- and every Env and every dev9p / devsrv attach mints one, so an
+-- and every Dev at its registration, every Env and every dev9p / devsrv
+attach mints one, so an
 unprivileged fork loop drives the counter. It is therefore 64 bits wide
 (2^64 mints at one per nanosecond is ~584 years) and never reused: a
 recycled number could match an Image cache entry that outlived its Spoor.
-`t_stat.devno` carries all 64 bits ([[abi-t-stat]]).
+`t_stat.devno` carries all 64 bits ([[abi-t-stat]]). A stat reports no
+`dc`, so the static Devs need numbers of their own too: their qid paths
+are small numbers of a table each, and with one devno for all of them
+`/dev/consctl` and `/ctl/cons` passed for one file.
 `spoor_devno_advance_for_test` moves the counter forward, never back.
 
 **Walkqid** is the Plan 9 walk result, preserved verbatim: the Spoor at
@@ -189,12 +193,22 @@ struct Spoor {
     struct Spoor *lender;  // non-NULL iff lent: whose `aux` this one stands on
 };
 
-struct union_snap { struct Spoor *point; int n; struct union_member m[]; };
+struct union_snap { struct Spoor *point, *self; struct union_list *list; u32 pages; };
+struct union_list { int refs; int n; struct union_member m[]; };
 ```
+
+**The list lives with the descriptors, the rest with the Spoor** (2026-12-24). `list` holds every
+member twice, opened for the listing and unopened for the look for a name, and each table that names
+the handle pays for it (`pages`, [[sub-kernel-handle]]). When the last descriptor closes,
+`spoor_union_left` takes the list away, though a mount, a root or a ring keeps the Spoor: none of
+them lists through it, and nobody would be counted. A listing in flight holds the list by itself
+(`union_list_ref`, under one lock for all lists, `g_union_lists`, held for a few loads), so a peer
+thread's close cannot free it underneath; one that comes too late reads `-T_E_BADF`. `self` is the
+unopened twin of the member that the handle stands on, for resolution after the union has dissolved.
 
 `union_snap` was missing from this listing until 2026-09-21, and the
 header's own comment on it was wrong in a way that mattered. It said
-"ONLY `spoor_readdir_run` consults it". True of the MEMBERS (`m[]`, the
+"ONLY `spoor_readdir_run` consults it". True of the MEMBERS (the list, the
 per-member directories opened at open time, merged by readdir); false of
 the retained **`point`** since UM-8c F5: stalk reads it whenever a union
 dirfd — or a union ROOT — is a resolution base
@@ -207,13 +221,16 @@ resolution consults without having walked to it — in exactly two places
 the point still hosts a member in the caller's Territory: it names the
 directory the union was mounted OVER, so a dissolved union degrades to
 member[0], never to it ([[sub-kernel-stalk]]). A POINT-ONLY snap
-(`n == 0`) tags an `O_PATH` (STALK_WALK) open of a union; a STALK_OPEN
+(no list) tags an `O_PATH` (STALK_WALK) open of a union; a STALK_OPEN
 carries the full one — the header comment said "opened (STALK_OPEN)" alone
 until 2026-09-21. The snap is set once before
 the Spoor is published, never inherited by `spoor_clone` (a clone is a
-walk position, not a union open), and freed — members and point clunked —
-at `spoor_free_internal`; that lifetime is why readers need no lock
-beyond a ref on the Spoor.
+walk position, not a union open), and freed at `spoor_free_internal`,
+which is why the point needs no lock beyond a ref on the Spoor. Its list
+goes earlier, with the last descriptor, under a lock of its own (above).
+An open that gets no descriptor (`sys_open_private`, the resolution of a
+program) drops the whole snap at once, `spoor_union_forget`: nobody would
+list through it, and no table would pay for its members.
 
 `magic` at offset 0 is pinned by a `_Static_assert` whose message names
 the mechanism it defends: SLUB's freelist write at free lands at offset
@@ -320,7 +337,9 @@ here and conclude the answer is "nowhere".
 `spoor_alloc` returns NULL on a NULL Dev or SLUB exhaustion; every
 caller must handle it, and the walk syscalls do (a clone failure
 clunks the source and returns -1). `walkqid_alloc` returns NULL on a
-negative count or OOM. `spoor_stat_native` returns -1 when the Spoor,
+negative count or OOM, and for the latter records `ENOMEM` for the walk that asked
+(`dev_walk_failed`, [[sub-kernel-dev]]): without it a Dev's NULL reads as "no such name"
+(`stalk.no_memory_is_said`, `stalk.no_memory_is_no_miss`). `spoor_stat_native` returns -1 when the Spoor,
 the output buffer, or the Dev's `stat_native` slot is absent — the
 NULL-slot arm that makes an fstat on a slotless Dev fail, which has
 been a live bug class twice ([[sub-kernel-dev]], Caveats) — and

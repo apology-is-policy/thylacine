@@ -183,8 +183,11 @@ replacement.
 | Contents | one directory per crate release, exactly as `cargo vendor` wrote it |
 | Integrity | per-crate `.cargo-checksum.json` (per-file sha256; cargo REFUSES a tampered tree) |
 | Licenses | per-crate (each carries its upstream license files) |
-| Patch series | none — **never hand-edit a vendored crate**; any edit is a checksum failure by design |
-| Regenerate | edit the consumer's `Cargo.toml`, then from `usr/`: `cargo vendor ../third_party/rust` (network); commit the regenerated tree + `Cargo.lock` |
+| Patch series | none in place — **never hand-edit a vendored crate**; any edit is a checksum failure by design. A crate Thylacine changes (smoltcp) has its series in `usr/ports/CRATE/patches`; `tools/patch-crates.py` writes the patched copy to `build/crates/CRATE`, which `[patch.crates-io]` names |
+| Regenerate | edit the consumer's `Cargo.toml`, then from `usr/`: `cargo vendor --no-delete ../third_party/rust` (network), and take out the releases it replaced; commit the regenerated tree + `Cargo.lock`. Without `--no-delete` cargo removes the published files of the patched crates, which it no longer selects |
+
+`Cargo.lock` has no checksum for a patched crate, so `tools/patch-crates.py` keeps that of
+the release.
 
 Unlike the tarball vendors above there is no single upstream checksum:
 `usr/Cargo.lock` is the pin (crate versions + registry checksums), and

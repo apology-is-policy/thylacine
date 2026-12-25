@@ -71,6 +71,17 @@ because the handle table already has the right lifetime and sharing.
   file. A dead entry is never found again.
 - `lock_sync_table` walks slot by slot: a cached open minted after the walk passed
   its slot and before a take's grant keeps its snapshot under the lock (ARCH 9.6.11).
+  An open that was there before is met whatever number it has meanwhile. A walk
+  stands in the table's `walks` list while it is at work, and a dup or a move that
+  gives an open of the walk's file a number behind it (`lock_walks_note_locked`)
+  sends it back to that number: the old one may be gone before the walk gets there,
+  and the open's staged writes would then miss the unlock (B-3k audit K-F5). Only
+  where the walk has still to come to the old number, counted from where it is to go
+  back to if it is: an open whose number it has passed was flushed there, and a
+  program that goes on duplicating it cannot keep the walk at work (R2K-5). Each
+  return yields the CPU, for a program that keeps moving its open keeps its own walk
+  going. `filelock.walk_meets_an_open_that_moves`,
+  `filelock.walk_goes_back_for_what_it_missed`.
   A take's release (`handle_lock_sync_file` with `stop_cancelled`) stops at a flush
   a caught note cancelled and answers `-T_E_INTR` with the call's mark still set,
   since one more answered RPC would clear it; an unlock and the close paths walk to
@@ -104,7 +115,10 @@ first block is still there: the Proc's own teardown has not run.
 
 A Proc pays for the memory of the files that its slots or its own waiting offers name:
 `Dev.held_pages`, today a waterhole's size ([[sub-kernel-waterhole]]) and the queue
-each hypha end reads from ([[sub-kernel-hypha]]). `HandleTable.held_pages` is the sum, under
+each hypha end reads from ([[sub-kernel-hypha]]), and for any Dev's Spoor what the open of a union
+keeps for its listings (`union_snap.pages`, [[sub-kernel-spoor]]). `obj_held_pages` adds the two,
+and is asked again at the last close, so neither may change while a slot names the file.
+`HandleTable.held_pages` is the sum, under
 the table lock, each file once however many slots and offers name it. It sits here and not on the
 [[sub-kernel-addrspace]] because exec replaces that and keeps the table. The bound is
 `proc_held_limit`: 128 MiB or the Proc's `page_budget` if that is smaller, none for the
@@ -112,9 +126,12 @@ system principal.
 
 - **In.** `handle_alloc` and `handle_replace_hooked` charge before the slot names the file and
   answer `-T_E_NOMEM` or -1 with nothing changed. `handle_install_reserved_files` installs a
-  group in one hold, or none of it. `handle_install_reserved` cannot fail, so such a file
-  extincts there. A dup charges nothing: its source names the file already. The fork copy
-  takes the parent's count without asking, since the child has the parent's limit and files.
+  group in one hold, or none of it; `handle_install_reserved_file` is an open's own, whose
+  number was reserved before the file was asked for and whose file may be a union.
+  `handle_install_reserved` cannot fail, so a counted file extincts there. A dup charges nothing: its source names the file already. The fork copy
+  takes the parent's count without asking, since the child has the parent's limit and files:
+  less what the parent is still releasing, and less the holes, whose files (a `/srv` handle,
+  counted when it is a union's) the child does not get.
 - **Out.** The slot that was the last to name a file takes its pages along to
   `handle_fd_left`, which gives them back after the release. The count can run high for a
   moment and never low. `held_loose` is what no slot names, being released or being made, so
@@ -160,6 +177,29 @@ Native 130 (HANDLE_FLAGS_SET; codex/astra 129) uses the existing locked
 live-slot flag setter; 131 (HANDLE_DUP_TO; codex/astra 130) uses the checked
 replacement core. Both are caller-local. See `docs/NATIVE-DESCRIPTOR-OPERATIONS-REVIEW.md`
 for concurrency/refcount witnesses and qualification limits.
+
+## A descriptor that changes its number (B-3k, operator vote 219)
+
+`handle_move_to` (HANDLE_DUP_TO with `SYS_HANDLE_MOVE`; refused together with
+`SYS_HANDLE_DUP_LOWEST`) is the same core with the source slot vacated in the
+same hold of the table lock (`handle_to_checked`, `move`). At no moment do two
+slots name the object, and at none does neither.
+
+- **The alias gate is not asked**, because it forbids a SECOND handle and a move
+  makes none. So the kinds a dup refuses (a `/srv` listener or connection) can be
+  moved, which is what the call is for: `connect` and `bind` of a Unix socket
+  replace what stands at the number `socket` gave.
+- **Nothing is acquired.** The object's reference count, its count of
+  descriptors (`fd_refs`), its rights and the table's live count stand; only an
+  occupant of the target number is closed, outside the lock.
+- Close-on-exec comes from the argument, and the vacated number is clean, as
+  after a close (`handle_vacate_locked`, which both use).
+- A peer thread already at work on the object goes on: it holds the reference
+  its `handle_get` took.
+- Refusals as the dup's (EBADF, EINVAL for the same number, EBUSY for a
+  reserved one), less EACCES; a refusal leaves both numbers as they were.
+
+Witness: `handles.move`.
 
 ## A full table answers EMFILE (December 10, operator vote M75)
 
@@ -620,6 +660,11 @@ It is Linux's `get_unused_fd_flags` -> `fd_install` / `put_unused_fd` split
 fail after it knows its number: a copy-out of the number (pipe2), a peer
 address copy-out (accept), a socket-table row keyed on the number (socket,
 accept, the dup alias).
+
+Every open and create takes its number the same way, before a server is asked
+(`sys_open_number`, B-3k): POSIX has a refused open make and truncate nothing, and
+a full table is a refusal. Until then the file was created or emptied first and
+EMFILE answered after. Witness: `stalk.open_full_table_is_emfile`.
 
 - `handle_reserve(p, from)` takes the lowest free index at or above `from`.
 - `handle_install_reserved` fills it and cannot fail. A bad argument, or a

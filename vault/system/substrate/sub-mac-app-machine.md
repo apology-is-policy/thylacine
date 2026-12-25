@@ -77,7 +77,7 @@ hazards: []
 abis: []
 design: ["docs/MAC-RUNNER.md"]
 created: 2026-12-23
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -136,7 +136,12 @@ command line, where the person's own system comes from, and what is done when ei
   `run <offset> <length>`, in order and apart, then `end <bytes>`; `data` is the runs' bytes one
   after another. What is in no run is zero. The app takes a manifest whole or not at all. `for` beside them
   says whom the guest is for, `people` or `a developer`. `pack-guest.py --check`, which `dmg.sh` runs, lets
-  only the first through, and nothing writes that yet: a guest that says nothing is refused too.
+  only the first through; a guest that says nothing is refused too. Without `--developer` only an image
+  without an owner is packed ([[sub-founding]]), and it is then for people. The kernel, the ramfs
+  and the pool can be of three builds, so each says it for itself: `pool-contents` for the pool (`owner=none` and
+  an empty `not-for-people=`), if the key beside it is that bake's, and a file `.for` beside the kernel and the ramfs, with
+  the digest of what it is said of (`bc_say_whom`, [[sub-substrate-build]]). The ramfs may hold neither the public password
+  nor the words of the test levers.
 - **`record::Record::keep`** reads a descriptor to its end on a thread of its own and keeps what
   came: in a file of mode 0600 under 4 MiB with one older one beside it (`<name>.old`), and its last
   8 KiB in memory. Until `came_up` is called, once the machine's display is there, there is memory
@@ -161,8 +166,8 @@ command line, where the person's own system comes from, and what is done when ei
   `quit`, waited for: a power cut to the guest, after which QEMU has closed its disks. SIGTERM, SIGINT
   and SIGHUP are a Quit: a thread waits for them, and every other one has them blocked. An app with no
   window, which serves the line alone, has them unblocked and is ended by them as any program is. While a machine runs the app holds
-  an `NSProcessInfo` activity, so that macOS does not put it to rest when its window is out of sight;
-  the activity does not keep the Mac awake.
+  an `NSProcessInfo` activity, so that macOS does not put it to rest when its window is out of sight
+  (Performance has what that costs a guest); the activity does not keep the Mac awake.
 - **`macrunner/helper/build.sh`** builds glib, pixman, libslirp, libfdt, ANGLE, epoxy, virglrenderer and
   QEMU for macOS 15.0 from what `sources` pins: tarballs by SHA-256, and ANGLE and virglrenderer as a
   commit whose files, those that are taken of it, must have the git tree that is written there
@@ -359,8 +364,15 @@ time on the way there is macOS's own account of the process.
 | the helper, the app hidden | 91.6 | 98% | 5.8 G |
 | the plain program, held in macOS's background class (`taskpolicy -c background`) | 244.6 | 0% | 2.2 G |
 | a helper that owes no answer (`wait` not sent) | a quarter done in 120 | 0% | 1.5 G |
+| the helper, the app hidden, 2026-12-25 | 95.1 | 94% | 5.9 G |
+| the same, the app without its activity | 229.6 | 32% | 3.1 G |
 
-The last row shared the Mac with three busy programs; a second run without them had 0% on the fast cores
+The last two rows are of another image, and of an app started as a click starts it. Some 40 s after it
+is hidden macOS takes an app without the activity for one at rest, and puts it and its helper in the
+background class: both get priority 4, and with the activity the app has 20 and the helper 31. A leg of
+[[gate-mac-app-boot]] looks at it.
+
+The row without `wait` shared the Mac with three busy programs; a second run without them had 0% on the fast cores
 too, and ended at a check of the guest's own that took a fast machine for granted. The row above it is
 the same image with that check mended. Most of a boot is waiting (0.55 cores busy of the guest's four),
 so the time says less than the last two columns. After the boot an idle guest takes 0.04 cores.

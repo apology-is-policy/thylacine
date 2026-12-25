@@ -203,6 +203,33 @@ static void slab_drain(struct kmem_cache *c, struct page *slab) {
 // kmem_cache_alloc / kmem_cache_free.
 // ---------------------------------------------------------------------------
 
+#ifdef KERNEL_TESTS
+static const char    *g_refuse_name;
+static struct Thread *g_refuse_thread;
+static u32            g_refuse_skip;
+static bool           g_refuse_fired;
+static long           g_refuse_balance;
+
+static bool refuse_this(const char *cache) {
+    const char *name = __atomic_load_n(&g_refuse_name, __ATOMIC_ACQUIRE);
+    if (!name || current_thread() != g_refuse_thread) return false;
+    while (*name && *name == *cache) { name++; cache++; }
+    if (*name || (*cache && *cache != '-')) return false;
+    if (g_refuse_skip) { g_refuse_skip--; return false; }
+    g_refuse_fired = true;
+    __atomic_store_n(&g_refuse_name, NULL, __ATOMIC_RELEASE);
+    return true;
+}
+
+static void refuse_count(long n) {
+    if (g_refuse_thread && current_thread() == g_refuse_thread)
+        __atomic_fetch_add(&g_refuse_balance, n, __ATOMIC_RELAXED);
+}
+#else
+static inline bool refuse_this(const char *cache) { (void)cache; return false; }
+static inline void refuse_count(long n) { (void)n; }
+#endif
+
 static void *cache_alloc_locked(struct kmem_cache *c) {
     struct page *slab;
 
@@ -220,6 +247,7 @@ static void *cache_alloc_locked(struct kmem_cache *c) {
     slab->slab_freelist = *(void **)obj;
     slab->refcount++;
     c->alloc_count++;
+    refuse_count(1);
 
     // If the slab is now full, move it from partial → full list (F33).
     // Tracking full slabs explicitly closes the destroy-time leak that
@@ -235,44 +263,28 @@ static void *cache_alloc_locked(struct kmem_cache *c) {
 }
 
 #ifdef KERNEL_TESTS
-static const char    *g_refuse_name;
-static struct Thread *g_refuse_thread;
-static u32            g_refuse_skip;
-static bool           g_refuse_fired;
-
 void kmem_cache_test_refuse(const char *name, u32 skip) {
     g_refuse_thread = current_thread();
     g_refuse_skip = skip;
     g_refuse_fired = false;
+    g_refuse_balance = 0;
     __atomic_store_n(&g_refuse_name, name, __ATOMIC_RELEASE);
+}
+
+long kmem_cache_test_balance(void) {
+    return g_refuse_balance;
 }
 
 bool kmem_cache_test_refused(void) {
     __atomic_store_n(&g_refuse_name, NULL, __ATOMIC_RELEASE);
     return g_refuse_fired;
 }
-
-static bool refuse_this(const struct kmem_cache *c) {
-    const char *name = __atomic_load_n(&g_refuse_name, __ATOMIC_ACQUIRE);
-    if (!name || current_thread() != g_refuse_thread) return false;
-    const char *a = name, *b = c->name;
-    while (*a && *a == *b) { a++; b++; }
-    if (*a != *b) return false;
-    if (g_refuse_skip) { g_refuse_skip--; return false; }
-    g_refuse_fired = true;
-    __atomic_store_n(&g_refuse_name, NULL, __ATOMIC_RELEASE);
-    return true;
-}
 #endif
 
 void *kmem_cache_alloc(struct kmem_cache *c, unsigned flags) {
     irq_state_t s = spin_lock_irqsave(&c->lock);
-    void *obj = NULL;
-#ifdef KERNEL_TESTS
     // Beside the real allocation, so a refusal takes the same way out as a shortfall.
-    if (!refuse_this(c))
-#endif
-        obj = cache_alloc_locked(c);
+    void *obj = refuse_this(c->name) ? NULL : cache_alloc_locked(c);
     spin_unlock_irqrestore(&c->lock, s);
 
     if (!obj) return NULL;
@@ -291,6 +303,7 @@ static void cache_free_locked(struct kmem_cache *c, void *obj, struct page *slab
     slab->slab_freelist = obj;
     slab->refcount--;
     c->free_count++;
+    refuse_count(-1);
 
     if (was_full) {
         // slab transitions from full → has-free: move full → partial (F33).
@@ -431,8 +444,28 @@ void *kmalloc(size_t n, unsigned flags) {
     if (n > (~(size_t)0) - (PAGE_SIZE - 1)) return NULL;
     size_t pages = (n + PAGE_SIZE - 1) >> PAGE_SHIFT;
     unsigned order = (unsigned)ceil_log2_u64((u64)pages);
-    struct page *p = alloc_pages(order, flags);
+    struct page *p = refuse_this("kmalloc-large") ? NULL : alloc_pages(order, flags);
     if (!p) return NULL;
+    refuse_count(1);
+    return pa_to_kva(page_to_pa(p));
+}
+
+static unsigned kmalloc_user_order(size_t n) {
+    if (n == 0 || n > (~(size_t)0) - (PAGE_SIZE - 1)) return MAX_ORDER + 1u;
+    return (unsigned)ceil_log2_u64((u64)((n + PAGE_SIZE - 1) >> PAGE_SHIFT));
+}
+
+u32 kmalloc_user_pages(size_t n) {
+    unsigned order = kmalloc_user_order(n);
+    return order > MAX_ORDER ? 0 : 1u << order;
+}
+
+void *kmalloc_user(size_t n, unsigned flags, bool exempt) {
+    unsigned order = kmalloc_user_order(n);
+    if (order > MAX_ORDER) return NULL;
+    struct page *p = refuse_this("kmalloc-large") ? NULL : alloc_user_pages(order, flags, exempt);
+    if (!p) return NULL;
+    refuse_count(1);        // kfree takes it back
     return pa_to_kva(page_to_pa(p));
 }
 
@@ -521,6 +554,7 @@ void kfree(void *p) {
                        "(interior pointer?)");
         }
         kfree_large_watch_note(p);
+        refuse_count(-1);
         free_pages(page, page->order);
     }
 }

@@ -1,0 +1,26 @@
+From: Michal Frdlik <noreply@example.invalid>
+Subject: [PATCH] bss_dgram: send with sendto and recvfrom on Thylacine
+
+A datagram BIO takes sendmmsg() and recvmmsg() where the headers have
+MSG_WAITFORONE. musl's have it, and Pouch answers the calls ENOSYS, so no
+DTLS or QUIC connection over a UDP socket could send a packet. sendmsg() and
+recvmsg(), OpenSSL's second choice, are missing too. sendto() and recvfrom()
+work; with them a BIO sends one datagram a call and cannot choose or tell the
+local address of one.
+
+--- a/crypto/bio/bss_dgram.c
++++ b/crypto/bio/bss_dgram.c
+@@ -73,6 +73,13 @@
+ #undef NO_RECVMMSG
+ #define NO_RECVMMSG
+ #endif
++#if defined(__thylacine__)
++/* Pouch declares sendmmsg, recvmmsg, sendmsg and recvmsg, and has none */
++#undef NO_RECVMMSG
++#define NO_RECVMMSG
++#undef NO_RECVMSG
++#define NO_RECVMSG
++#endif
+ #if !defined(M_METHOD)
+ #if defined(OPENSSL_SYS_WINDOWS) && defined(BIO_HAVE_WSAMSG) && !defined(NO_WSARECVMSG)
+ #define M_METHOD M_METHOD_WSARECVMSG

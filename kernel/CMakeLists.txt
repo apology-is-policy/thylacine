@@ -112,6 +112,7 @@ set(KERNEL_SRCS
     chacha20.c
     devproc.c
     devctl.c
+    power.c
     devramfs.c
     devsrv.c
     devcap.c
@@ -218,6 +219,7 @@ set(KERNEL_TEST_SRCS
     test/test_spawn_job.c
     test/test_cons.c
     test/test_devctl.c
+    test/test_power.c
     test/test_devdev.c
     test/test_devhw.c
     test/test_devpci.c

@@ -20,20 +20,23 @@ MUTANTS = {
     'null-before-fd': [('ioctl.c', '\t\tif (pts_resolve(fd, &n, &fk) != 0) return refuse_fd(fd);\n\t\tif (!tio) { errno = EFAULT; return -1; }\n\t\tif (pts_ctl_read',
                         '\t\tif (!tio) { errno = EINVAL; return -1; }\n\t\tif (pts_resolve(fd, &n, &fk) != 0) return refuse_fd(fd);\n\t\tif (pts_ctl_read')],
     'cons-null-eperm': [('ioctl.c', 'errno = ws ? EPERM : EFAULT;', 'errno = EPERM;')],
-    'pair-null-enotty': [('ioctl.c', '__pouch_pair_of(fd, &p) == 0 && !p.accepted) {\n\t\t\tif (!arg) { errno = EFAULT; return -1; }\n',
-                          'arg && __pouch_pair_of(fd, &p) == 0 && !p.accepted) {\n')],
+    'fionread-stream-lost': [('ioctl.c', 'ssize_t r = v.waiting;', 'ssize_t r = 0;')],
+    'fionread-empty-fails': [('ioctl.c', 'if (r < 0) r = 0;', 'if (r < 0) return -1;')],
+    'fionread-not-a-socket': [('ioctl.c', 'if (kind < 0) return refuse_fd(fd);', 'if (kind < 0) return -1;')],
     'pair-any-file': [('_pouch_pair.c', '\tif (!S_ISSOCK(st.st_mode)) {\n', '\tif (0) {\n')],
-    'pair-unread-truth': [('ioctl.c', '\t\t\t*(int *)arg = (int)p.waiting;\n', '\t\t\t*(int *)arg = p.waiting != 0;\n')],
-    'pair-tag-asks-kernel': [('ioctl.c', 'if (!(fd & POUCH_SOCK_TAG) && __pouch_pair_of(fd, &p) == 0 && !p.accepted', 'if (__pouch_pair_of(fd, &p) == 0 && !p.accepted')],
-    'pair-accepted-too': [('ioctl.c', ' && !p.accepted)', ')')],
+    'pair-null': [('ioctl.c', 'return refuse_fd(fd);\n\t\t\tif (!arg) { errno = EFAULT; return -1; }\n\t\t\t*(int *)arg = (int)p.waiting;', 'return refuse_fd(fd);\n\t\t\tif (arg) *(int *)arg = (int)p.waiting;')],
+    'pair-unread-truth': [('ioctl.c', '*(int *)arg = (int)p.waiting;', '*(int *)arg = p.waiting != 0;')],
+    'pair-tag-asks-kernel': [('ioctl.c', 'int kind = fd & POUCH_SOCK_TAG ? -1 : __pouch_sock_kind(fd, &v);', 'int kind = __pouch_sock_kind(fd, &v);')],
+    'pair-accepted-too': [('ioctl.c', '|| p.accepted) return', ') return')],
     'cloexec-unknown': [('ioctl.c', '\tcase FIOCLEX:\n\tcase FIONCLEX:\n', '\tcase -1:\n')],
     'cloexec-one-way': [('ioctl.c', 'req == FIOCLEX ? FD_CLOEXEC : 0', 'FD_CLOEXEC')],
     'cloexec-socket-refused': [('ioctl.c', '\t\tif (req == FIOCLEX && pouch_sock_resolve(fd)) return 0;\n', '')],
     'cloexec-socket-lies': [('ioctl.c', 'if (req == FIOCLEX && pouch_sock_resolve(fd))', 'if (pouch_sock_resolve(fd))')],
     'cloexec-any-tag': [('ioctl.c', 'if (req == FIOCLEX && pouch_sock_resolve(fd))', 'if (req == FIOCLEX && (fd & POUCH_SOCK_TAG))')],
-    'nonblock-sockets-only': [('ioctl.c', '\t\tif (!(fd & POUCH_SOCK_TAG)) {\n', '\t\tif (0) {\n')],
-    'nonblock-null-first': [('ioctl.c', '\t\t\tint fl = fcntl(fd, F_GETFL);\n\t\t\tif (fl < 0) return -1;\n\t\t\tif (!arg) { errno = EFAULT; return -1; }\n',
-                             '\t\t\tif (!arg) { errno = EFAULT; return -1; }\n\t\t\tint fl = fcntl(fd, F_GETFL);\n\t\t\tif (fl < 0) return -1;\n')],
+    'nonblock-files-refused': [('ioctl.c', '\t\tint fl = fcntl(fd, F_GETFL);\n', '\t\treturn refuse_fd(fd);\n\t\tint fl = fcntl(fd, F_GETFL);\n')],
+    'nonblock-slot-asks-fcntl': [('ioctl.c', '\t\tif ((fd & POUCH_SOCK_TAG) != 0) return refuse_fd(fd);\n', '')],
+    'nonblock-null-first': [('ioctl.c', '\t\tint fl = fcntl(fd, F_GETFL);\n\t\tif (fl < 0) return -1;\n\t\tif (!arg) { errno = EFAULT; return -1; }\n',
+                             '\t\tif (!arg) { errno = EFAULT; return -1; }\n\t\tint fl = fcntl(fd, F_GETFL);\n\t\tif (fl < 0) return -1;\n')],
     'nonblock-one-way': [('ioctl.c', ': fl & ~O_NONBLOCK);', ': fl);')],
     'nonblock-drops-append': [('ioctl.c', '? fl | O_NONBLOCK :', '? O_NONBLOCK :')],
     'fstat-flat': [('fstat.c', '\tif (rc < 0)    return __syscall_ret(rc);\n', '\tif (rc < 0)    return __syscall_ret(-1);\n')],
@@ -113,7 +116,7 @@ ioctl = ioctl.replace('#include <bits/ioctl_fix.h>\n', bits('ioctl_fix.h'))
 for rel, dest in [('src/stat/fstat.c', 'fstat-under-test.c'), ('src/misc/ioctl.c', 'ioctl-under-test.c'),
                   ('src/unistd/isatty.c', 'isatty-under-test.c'), ('src/network/_pouch_pair.c', 'pair-under-test.c'), ('src/internal/syscall_ret.c', 'syscall-ret-under-test.c')]:
     under_test(rel, dest)
-for rel in ('src/internal/_pouch_fd.h', 'src/internal/_pouch_socket.h', 'src/internal/_pouch_pair.h'):
+for rel in ('src/internal/_pouch_fd.h', 'src/internal/_pouch_socket.h', 'src/internal/_pouch_net.h', 'src/internal/_pouch_pair.h'):
     (a.output/Path(rel).name).write_text(read(rel))
 
 (a.output/'inputs.json').write_text(json.dumps({str(x): hashlib.sha256(x.read_bytes()).hexdigest() for x in inputs}, indent=2)+'\n')

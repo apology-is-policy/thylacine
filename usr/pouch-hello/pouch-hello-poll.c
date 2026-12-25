@@ -34,9 +34,9 @@
 //   6. select on the read end's copies at 64, 200 and FD_SETSIZE - 1, the
 //      byte waiting                                        -> expect 3, all
 //      set; the copy at 200 closed                         -> expect EBADF;
-//      65 fds set                                          -> expect EINVAL
-//      with the set as it was, and 64 of them              -> expect 64
-//      (pouch 0074: the bound of 64 is on how many, not on the number)
+//      65 fds set                                          -> expect 65,
+//      all set, and with one of them out                   -> expect 64
+//      (pouch 0081: the count has no bound of its own)
 //   7. a plain file in both sets                           -> expect 2;
 //      a pipe's read end in both, its writer gone          -> expect 1, the
 //      read bit alone (pouch 0075)
@@ -54,7 +54,7 @@
 //   pouch-hello-poll: huge select -> 1 (ok)
 //   pouch-hello-poll: huge pselect -> 1 (ok)
 //   pouch-hello-poll: select past fd 64 -> 3 (ok)
-//   pouch-hello-poll: select on 65 fds -> EINVAL, on 64 -> 64 (ok)
+//   pouch-hello-poll: select on 65 fds -> 65, on 64 -> 64 (ok)
 //   pouch-hello-poll: select counts bits; a hang-up is not writable (ok)
 //   pouch-hello-poll: select waits on past a hang-up (ok)
 //   pouch-hello-poll: legs=...: exit 0
@@ -353,7 +353,7 @@ int main(void) {
         const fd_set many = rfds;
         errno = 0;
         rc = select(129, &rfds, NULL, NULL, &tv);
-        if (rc != -1 || errno != EINVAL || memcmp(&rfds, &many, sizeof rfds) != 0) {
+        if (rc != 65 || memcmp(&rfds, &many, sizeof rfds) != 0) {
             printf("pouch-hello-poll: FAIL select on 65 fds rc=%d errno=%d\n", rc, errno);
             fflush(stdout);
             return 24;
@@ -372,7 +372,7 @@ int main(void) {
             fflush(stdout);
             return 26;
         }
-        printf("pouch-hello-poll: select on 65 fds -> EINVAL, on 64 -> 64 (ok)\n");
+        printf("pouch-hello-poll: select on 65 fds -> 65, on 64 -> 64 (ok)\n");
         fflush(stdout);
     }
 

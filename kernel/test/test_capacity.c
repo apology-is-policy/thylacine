@@ -75,6 +75,7 @@
 #include "../../arch/arm64/fault.h"
 #include "../../arch/arm64/mmu.h"
 #include "../../mm/phys.h"
+#include "../../mm/slub.h"
 
 #include <thylacine/addrspace.h>
 #include <thylacine/burrow.h>
@@ -455,6 +456,21 @@ void test_detach_range_refusals_change_nothing(void) {
     TEST_EXPECT_EQ(count_vmas(p->as), vmas0 + 3u, "refused: nothing cut");
     TEST_EXPECT_EQ(detach(p, X + 16 * P, P), (s64)0, "control: a head trim at the cap needs no slot");
     TEST_EXPECT_EQ(count_vmas(p->as), vmas0 + 3u, "still three mappings");
+    // A fixed mapping takes a slot of its own unless it replaces a whole one.
+    const u32 rw = (u32)(VIV_PROT_READ | VIV_PROT_WRITE);
+    TEST_EXPECT_EQ(sys_mmap_fixed_anon_for_proc(p, X + 24 * P, P, rw), ERR(T_E_NOMEM),
+                   "a fixed mapping into free space at the cap is refused");
+    TEST_EXPECT_EQ(count_vmas(p->as), vmas0 + 3u, "refused: nothing mapped");
+    TEST_EXPECT_EQ(sys_mmap_fixed_anon_for_proc(p, X + 16 * P, 2 * P, rw), ERR(T_E_NOMEM),
+                   "and one that begins in free space and ends in a mapping's head");
+    TEST_EXPECT_EQ(detach(p, X + 24 * P, P), (s64)0, "a removal of nothing needs no slot");
+    __atomic_store_n(&p->as->vma_count, (u32)PROC_VMA_MAX - 1u, __ATOMIC_RELAXED);
+    TEST_EXPECT_EQ(sys_mmap_fixed_anon_for_proc(p, X + 24 * P, P, rw), (s64)(X + 24 * P),
+                   "control: the last slot serves it");
+    TEST_EXPECT_EQ(sys_mmap_fixed_anon_for_proc(p, X + 24 * P, P, rw), (s64)(X + 24 * P),
+                   "and at the cap again it can be replaced");
+    TEST_EXPECT_EQ(detach(p, X + 24 * P, P), (s64)0, "it goes");
+    TEST_EXPECT_EQ(pages_of(p->as), pages, "and none of it cost a page");
     __atomic_store_n(&p->as->vma_count, saved, __ATOMIC_RELAXED);
     TEST_EXPECT_EQ(detach(p, X + 18 * P, P), (s64)0, "with headroom the middle cut proceeds");
     TEST_EXPECT_EQ(count_vmas(p->as), vmas0 + 4u, "one more mapping");
@@ -1144,4 +1160,100 @@ void test_vma_range_is_mapped(void) {
     TEST_EXPECT_EQ(sys_burrow_decommit_for_proc(p, lo, 4 * P), (s64)-1,
                    "the native 84 flattens the refusal to -1");
     drop(p);
+}
+
+// Kernel memory a sleeping call holds: whole pages on the pool, back at kfree.
+void test_capacity_kmalloc_user_is_the_pools(void) {
+    (void)image_cache_evict_idle_for_test();
+    const u32 pool0 = capacity_pool_charged();
+    static const struct { u64 n; u32 pages; } want[] = {
+        { 1, 1 }, { PAGE_SIZE, 1 }, { PAGE_SIZE + 1, 2 }, { 5 * PAGE_SIZE, 8 },
+    };
+    for (u32 i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        void *m = kmalloc_user(want[i].n, 0, false);
+        TEST_ASSERT(m != NULL, "a block");
+        u32 held = capacity_pool_charged() - pool0;
+        kfree(m);
+        TEST_EXPECT_EQ(held, want[i].pages, "is charged by its real size");
+        TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "and returned by kfree");
+    }
+    TEST_ASSERT(kmalloc_user(0, 0, false) == NULL, "nothing is no block");
+    TEST_ASSERT(kmalloc_user(~(size_t)0, 0, false) == NULL, "nor is what wraps");
+
+    const u32 room = capacity_pool_pages() - pool0 - 1u;
+    capacity_pool_park_for_test(room);
+    void *two   = kmalloc_user(PAGE_SIZE + 1, 0, false);
+    u32   after = capacity_pool_charged();
+    void *one   = kmalloc_user(PAGE_SIZE, 0, false);
+    void *tcb   = kmalloc_user(PAGE_SIZE + 1, 0, true);
+    kfree(two);
+    kfree(one);
+    kfree(tcb);
+    capacity_pool_unpark_for_test(room);
+    TEST_ASSERT(two == NULL, "two pages where one is left are refused");
+    TEST_EXPECT_EQ(after, pool0 + room, "with nothing charged");
+    TEST_ASSERT(one != NULL, "one is given");
+    TEST_ASSERT(tcb != NULL, "and the TCB is not refused");
+    TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "the pool is back");
+}
+
+// The same memory counted on the Proc whose call holds it (I-32): at most its page
+// budget, over all of its calls, and none of that out of what its own memory may be.
+void test_capacity_call_pages_are_the_procs(void) {
+    struct Proc *p = mk();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    p->principal_id = 0x1234u;
+    (void)image_cache_evict_idle_for_test();
+    const u32 pool0 = capacity_pool_charged(), whole = p->page_budget;
+    p->page_budget = 8;
+    const bool memory = addrspace_charge_pages(p->as, 8, false);
+    void *all  = proc_call_alloc(p, 5 * PAGE_SIZE);
+    const u32 c_all = p->call_pages, p_all = capacity_pool_charged() - pool0;
+    void *more = proc_call_alloc(p, 1);
+    const u32 c_more = p->call_pages, p_more = capacity_pool_charged() - pool0;
+    proc_call_free(p, all, 5 * PAGE_SIZE);
+    const u32 c_back = p->call_pages, p_back = capacity_pool_charged() - pool0;
+    void *a = proc_call_alloc(p, 4 * PAGE_SIZE), *b = proc_call_alloc(p, 3 * PAGE_SIZE);
+    void *c = proc_call_alloc(p, PAGE_SIZE);
+    const u32 c_two = p->call_pages;
+    // A budget cut below what is held already refuses, and does not wrap.
+    p->page_budget = 2;
+    void *cut = proc_call_alloc(p, 1);
+    p->page_budget = 7;
+    proc_call_free(p, a, 4 * PAGE_SIZE);
+    proc_call_free(p, b, 3 * PAGE_SIZE);
+    proc_call_free(p, c, PAGE_SIZE);
+    proc_call_free(p, NULL, PAGE_SIZE);
+    const u32 c_none = p->call_pages;
+    void *over = proc_call_alloc(p, 5 * PAGE_SIZE);
+    void *none = proc_call_alloc(p, 0), *wrap = proc_call_alloc(p, ~(size_t)0);
+    if (memory) addrspace_uncharge_pages(p->as, 8);
+
+    const u32 room = capacity_pool_pages() - pool0;
+    capacity_pool_park_for_test(room);
+    void *full = proc_call_alloc(p, 1);
+    const u32 c_full = p->call_pages;
+    capacity_pool_unpark_for_test(room);
+    p->principal_id = PRINCIPAL_SYSTEM;
+    void *tcb = proc_call_alloc(p, 9 * PAGE_SIZE);
+    const u32 c_tcb = p->call_pages;
+    proc_call_free(p, tcb, 9 * PAGE_SIZE);
+    p->principal_id = 0x1234u;
+    p->page_budget  = whole;
+    const u32 end = p->call_pages, pool1 = capacity_pool_charged();
+    drop(p);
+
+    TEST_ASSERT(memory, "its own memory is used up, and");
+    TEST_ASSERT(all != NULL && c_all == 8 && p_all == 8, "a call still gets five pages, which are eight");
+    TEST_ASSERT(more == NULL, "with the budget reached a second call gets none");
+    TEST_ASSERT(c_more == 8 && p_more == 8, "and nothing is counted for it");
+    TEST_ASSERT(c_back == 0 && p_back == 0, "both counts go back");
+    TEST_ASSERT(a && b && !c && c_two == 8, "four and three, which are four, and not one more");
+    TEST_ASSERT(cut == NULL, "nor below what is held");
+    TEST_EXPECT_EQ(c_none, 0u, "nothing is left of them");
+    TEST_ASSERT(over == NULL, "eight pages do not fit seven");
+    TEST_ASSERT(none == NULL && wrap == NULL, "a size there is no block of");
+    TEST_ASSERT(full == NULL && c_full == 0, "refused by the pool, nothing is counted");
+    TEST_ASSERT(tcb != NULL && c_tcb == 0, "the TCB is neither refused nor counted");
+    TEST_ASSERT(end == 0 && pool1 == pool0, "all of it is back");
 }

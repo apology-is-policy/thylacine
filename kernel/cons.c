@@ -709,9 +709,8 @@ bool cons_tx_claimed_for_dump(void) {
 // banner and TEAR that tooling-ABI line (TOOLING.md section 10; a torn banner =
 // a false boot-failure, the #74 gate-blindness class). Draining the ring to the
 // wire before the banner closes that window. Bounded: each iteration drains >= 1
-// FIFO or the ring is empty; uart_tx_drain_sync is itself bounded. Blocking-lock
-// is safe here -- the banner runs in the quiescing boot context (cpu0), the ring
-// is uncontended.
+// FIFO or the ring is empty, and a wait that runs out ends it, since nobody reads
+// then. Blocking-lock is safe: the ring lock is held for one FIFO's worth.
 static void cons_tx_flush(void) {
     for (u32 i = 0; i < CONS_TX_RING_SIZE + 1u; i++) {
         irq_state_t s = spin_lock_irqsave(&g_cons_tx.lock);
@@ -719,7 +718,7 @@ static void cons_tx_flush(void) {
         bool empty = (tx_count_load() == 0u);
         spin_unlock_irqrestore(&g_cons_tx.lock, s);
         if (empty) return;
-        uart_tx_drain_sync();            // FIFO full -> wait it out, then drain more
+        if (!uart_tx_drain_sync()) return;   // FIFO full -> wait it out, then drain more
     }
 }
 
@@ -896,6 +895,8 @@ bool cons_kernel_writer_begin(void) {
 }
 
 void cons_kernel_writer_end(void) { cons_tx_role_release(); }
+
+void cons_kernel_flush(void) { cons_tx_flush(); }
 
 #ifdef KERNEL_TESTS
 // #75 test hook -- the release half of cons_test_tx_role_hold.

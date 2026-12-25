@@ -1,0 +1,144 @@
+One neighbour that does not answer holds up no other.
+
+smoltcp asks for a hardware address at most once a second. Its limit was one clock for the
+whole interface, and the request it let through was always the first waiting socket's. So a
+half-open call from an address nobody has, or a peer that left the network while we owed it
+bytes, took every turn, and no other address was found until that socket was given up: 20
+seconds for the one, 924 for the other, with the router's address among those that waited.
+
+The clock is now kept for each address, as RFC 1122 2.3.2.1 has it ("1 per second per
+destination"). Its list is as long as the neighbour cache; when it is full, the address asked
+for longest ago gives way, since a refusal would bring the old fault back.
+
+0.14.0 still has the one clock.
+
+diff -ruN a/src/iface/interface/mod.rs b/src/iface/interface/mod.rs
+--- a/src/iface/interface/mod.rs
++++ b/src/iface/interface/mod.rs
+@@ -1111,8 +1111,8 @@
+             _ => (),
+         }
+ 
+-        // The request got dispatched, limit the rate on the cache.
+-        self.neighbor_cache.limit_rate(self.now);
++        // The request got dispatched, limit the rate for this address.
++        self.neighbor_cache.limit_rate(dst_addr, self.now);
+         Err(DispatchError::NeighborPending)
+     }
+ 
+diff -ruN a/src/iface/neighbor.rs b/src/iface/neighbor.rs
+--- a/src/iface/neighbor.rs
++++ b/src/iface/neighbor.rs
+@@ -27,7 +27,7 @@
+     /// The neighbor address is not in the cache, or has expired.
+     NotFound,
+     /// The neighbor address is not in the cache, or has expired,
+-    /// and a lookup has been made recently.
++    /// and a lookup of it has been made recently.
+     RateLimited,
+ }
+ 
+@@ -45,11 +45,14 @@
+ #[derive(Debug)]
+ pub struct Cache {
+     storage: LinearMap<IpAddress, Neighbor, IFACE_NEIGHBOR_CACHE_COUNT>,
+-    silent_until: Instant,
++    /// The addresses last asked for, each with the time before which it is not
++    /// asked for again. One that nobody answers for holds up no other.
++    silent_until: LinearMap<IpAddress, Instant, IFACE_NEIGHBOR_CACHE_COUNT>,
+ }
+ 
+ impl Cache {
+-    /// Minimum delay between discovery requests, in milliseconds.
++    /// Minimum delay between discovery requests for one address, in milliseconds
++    /// (RFC 1122 2.3.2.1: "1 per second per destination").
+     pub(crate) const SILENT_TIME: Duration = Duration::from_millis(1_000);
+ 
+     /// Neighbor entry lifetime, in milliseconds.
+@@ -59,7 +62,7 @@
+     pub fn new() -> Self {
+         Self {
+             storage: LinearMap::new(),
+-            silent_until: Instant::from_millis(0),
++            silent_until: LinearMap::new(),
+         }
+     }
+ 
+@@ -160,15 +163,29 @@
+             }
+         }
+ 
+-        if timestamp < self.silent_until {
+-            Answer::RateLimited
+-        } else {
+-            Answer::NotFound
++        match self.silent_until.get(protocol_addr) {
++            Some(&silent_until) if timestamp < silent_until => Answer::RateLimited,
++            _ => Answer::NotFound,
+         }
+     }
+ 
+-    pub(crate) fn limit_rate(&mut self, timestamp: Instant) {
+-        self.silent_until = timestamp + Self::SILENT_TIME;
++    pub(crate) fn limit_rate(&mut self, protocol_addr: IpAddress, timestamp: Instant) {
++        let silent_until = timestamp + Self::SILENT_TIME;
++        if let Err((protocol_addr, silent_until)) =
++            self.silent_until.insert(protocol_addr, silent_until)
++        {
++            // Full: the address asked for longest ago gives way. To refuse the new one
++            // would let many that nobody answers for hold up every other again. Each
++            // socket still waits out its own silence (`Meta::neighbor_missing`).
++            let oldest = *self
++                .silent_until
++                .iter()
++                .min_by_key(|(_, silent_until)| **silent_until)
++                .expect("empty neighbor cache storage")
++                .0;
++            self.silent_until.remove(&oldest);
++            let _ = self.silent_until.insert(protocol_addr, silent_until);
++        }
+     }
+ 
+     pub(crate) fn flush(&mut self) {
+@@ -291,15 +308,40 @@
+             Answer::NotFound
+         );
+ 
+-        cache.limit_rate(Instant::from_millis(0));
++        cache.limit_rate(MOCK_IP_ADDR_1.into(), Instant::from_millis(0));
+         assert_eq!(
+             cache.lookup(&MOCK_IP_ADDR_1.into(), Instant::from_millis(100)),
+             Answer::RateLimited
+         );
+         assert_eq!(
++            cache.lookup(&MOCK_IP_ADDR_2.into(), Instant::from_millis(100)),
++            Answer::NotFound
++        );
++        assert_eq!(
+             cache.lookup(&MOCK_IP_ADDR_1.into(), Instant::from_millis(2000)),
+             Answer::NotFound
+         );
++    }
++
++    #[test]
++    fn test_hush_full() {
++        let mut cache = Cache::new();
++
++        cache.limit_rate(MOCK_IP_ADDR_1.into(), Instant::from_millis(20));
++        cache.limit_rate(MOCK_IP_ADDR_2.into(), Instant::from_millis(10));
++        cache.limit_rate(MOCK_IP_ADDR_3.into(), Instant::from_millis(30));
++        cache.limit_rate(MOCK_IP_ADDR_4.into(), Instant::from_millis(40));
++        for (addr, answer) in [
++            (MOCK_IP_ADDR_1, Answer::RateLimited),
++            (MOCK_IP_ADDR_2, Answer::NotFound),
++            (MOCK_IP_ADDR_3, Answer::RateLimited),
++            (MOCK_IP_ADDR_4, Answer::RateLimited),
++        ] {
++            assert_eq!(
++                cache.lookup(&addr.into(), Instant::from_millis(100)),
++                answer
++            );
++        }
+     }
+ 
+     #[test]

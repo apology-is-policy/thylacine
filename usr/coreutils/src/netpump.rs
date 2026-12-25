@@ -3,13 +3,10 @@
 //! byte pumps. Backend-gated -- needs the libthyla-rs syscall surface, like
 //! `meta`/`usage`.
 //!
-//! The load-bearing subtlety the pumps encode: netd's data write is NON-BLOCKING
-//! -- a full send window returns a 0-count write, not a deferred reply
-//! (`net.rs`). So a sender waits on POLLOUT (via the connection's `/net/<p>/N/
-//! ready` sibling, net-6b) before retrying, and pumps half-duplex-buffered (one
-//! in-flight chunk per direction). A naive `write_all` would spuriously fail the
-//! instant the first window fills -- exactly the bulk-transfer case these tools
-//! exist to drive.
+//! A pump serves both directions from one thread, so it must never wait for one of
+//! them alone: a peer that writes before it reads would then wait for this end, and this
+//! end for the peer. It writes with `try_write` once POLLOUT says there is room, and
+//! keeps one chunk in flight per direction.
 
 use libthyla_rs::eprintln;
 use libthyla_rs::err::{Error, Result};
@@ -22,6 +19,9 @@ use libthyla_rs::time::{Duration, Instant};
 // Staging size. Larger than netd's 4 KiB TCP window (so a read rarely fragments
 // a chunk) but small enough to keep stack frames modest.
 const BUF: usize = 8 * 1024;
+// The most a datagram carries over Ethernet: 1500 bytes less the IP and UDP headers. netd
+// refuses a longer one.
+const DATAGRAM: usize = 1472;
 // fd 0 is stdin (the literal avoids importing the AsFd trait for a constant).
 const STDIN_FD: i32 = 0;
 
@@ -128,10 +128,10 @@ pub fn stdio_pump(stream: &mut TcpStream, prog: &str) -> i64 {
             }
         }
 
-        // Outbound: obuf -> socket. A 0-count means the send window is full.
+        // Outbound: obuf -> socket.
         if pending && sock_w {
-            match stream.write(&obuf[o_off..o_len]) {
-                Ok(0) => {}
+            match stream.try_write(&obuf[o_off..o_len]) {
+                Err(Error::WouldBlock) => {}
                 Ok(n) => {
                     o_off += n;
                     if o_off >= o_len {
@@ -167,30 +167,6 @@ pub fn stdio_pump(stream: &mut TcpStream, prog: &str) -> i64 {
             }
         }
     }
-}
-
-/// Write the whole of `buf` to a TCP connection, waiting on POLLOUT under window
-/// backpressure (netd's data write is non-blocking -- a full window returns a
-/// 0-count write, not a deferred reply). `ready_fd` is the connection's readiness
-/// sibling (`stream.ready_fd()`), opened once by the caller and reused across
-/// chunks. Returns `true` on success, `false` on a write/poll error. The workhorse
-/// for a streaming server (`httpd`) sending a response larger than one window.
-pub fn send_all(stream: &mut TcpStream, mut buf: &[u8], ready_fd: i32) -> bool {
-    while !buf.is_empty() {
-        match stream.write(buf) {
-            Ok(0) => {
-                // Window full: block until the peer's ACKs reopen it.
-                let mut ps = PollSet::new();
-                ps.add_raw(ready_fd, PollEvents::WRITE);
-                if ps.poll(PollTimeout::Block).is_err() {
-                    return false;
-                }
-            }
-            Ok(n) => buf = &buf[n..],
-            Err(_) => return false,
-        }
-    }
-    true
 }
 
 /// One direction of a socket-to-socket splice: a fixed staging buffer with a
@@ -368,8 +344,8 @@ fn pump_leg(
 ) -> bool {
     let mut wrote = false;
     if leg.pending() && dst_w {
-        match dst.write(&leg.buf[leg.off..leg.len]) {
-            Ok(0) => {}
+        match dst.try_write(&leg.buf[leg.off..leg.len]) {
+            Err(Error::WouldBlock) => {}
             Ok(n) => {
                 wrote = true;
                 leg.off += n;
@@ -405,12 +381,12 @@ fn pump_leg(
 const UDP_DRAIN_MS: u32 = 2000;
 
 /// Pump datagrams between stdin/stdout and a connected UDP socket (the `nc -u`
-/// core). Each stdin read becomes one datagram to the connected peer; each
-/// received datagram is written to stdout. UDP has no connection close, so on
-/// stdin EOF this drains replies for `UDP_DRAIN_MS` (extended by each arrival)
-/// then exits. Sends are best-effort (UDP semantics -- a full netd buffer drops
-/// the datagram rather than blocking). Returns 0 on a clean finish, 1 on a
-/// poll/stdout error.
+/// core). Each stdin read, of `DATAGRAM` bytes at most, becomes one datagram to the
+/// connected peer; each received datagram is written to stdout. UDP has no connection
+/// close, so on stdin EOF this drains replies for `UDP_DRAIN_MS` (extended by each
+/// arrival) then exits. A datagram netd has no room for waits here for POLLOUT, and what
+/// comes in is printed meanwhile; one that netd refuses ends the pump. Returns 0 on a clean
+/// finish, 1 on a poll/stdout error or a refused datagram.
 pub fn udp_pump(sock: &mut UdpSocket, prog: &str) -> i64 {
     let ready = match sock.ready_fd() {
         Ok(r) => r,
@@ -422,16 +398,21 @@ pub fn udp_pump(sock: &mut UdpSocket, prog: &str) -> i64 {
     let rfd = ready.as_raw_fd();
 
     let mut rbuf = [0u8; BUF];
-    let mut obuf = [0u8; BUF];
+    let mut obuf = [0u8; DATAGRAM];
+    let mut held = 0; // the length of the datagram in `obuf` that has not left
     let mut stdin_open = true;
 
     loop {
         let mut ps = PollSet::new();
-        if stdin_open {
-            ps.add_raw(STDIN_FD, PollEvents::READ);
+        if held > 0 {
+            ps.add_raw(rfd, PollEvents::READ | PollEvents::WRITE);
+        } else {
+            if stdin_open {
+                ps.add_raw(STDIN_FD, PollEvents::READ);
+            }
+            ps.add_raw(rfd, PollEvents::READ);
         }
-        ps.add_raw(rfd, PollEvents::READ);
-        let timeout = if stdin_open {
+        let timeout = if stdin_open || held > 0 {
             PollTimeout::Block
         } else {
             PollTimeout::Millis(UDP_DRAIN_MS)
@@ -472,14 +453,21 @@ pub fn udp_pump(sock: &mut UdpSocket, prog: &str) -> i64 {
             }
         }
 
-        // Outbound: one stdin chunk -> one datagram (best-effort).
-        if stdin_open && in_r {
+        // Outbound: one stdin chunk -> one datagram.
+        if held == 0 && in_r {
             match io::stdin().read(&mut obuf) {
-                Ok(0) => stdin_open = false, // EOF: enter the drain window
-                Ok(n) => {
-                    let _ = sock.send(&obuf[..n]);
+                Ok(0) | Err(_) => stdin_open = false, // EOF: enter the drain window
+                Ok(n) => held = n,
+            }
+        }
+        if held > 0 {
+            match sock.try_send(&obuf[..held]) {
+                Ok(_) => held = 0,
+                Err(Error::WouldBlock) => {}
+                Err(_) => {
+                    eprintln!("{}: the network refused a datagram", prog);
+                    return 1;
                 }
-                Err(_) => stdin_open = false,
             }
         } else if !stdin_open && !any {
             // The drain window elapsed with no datagram: the transfer is done.

@@ -17,9 +17,9 @@ updated: 2026-12-24
 ## Purpose
 
 The kernel side of remote readiness: makes `poll()` on a file whose readiness
-lives in the server that serves it — a netd `ready` file
-(`/net/<proto>/N/ready`) or a ptyfs `<n>ready` file, their qids marked
-`QTPOLL` — answer truthfully and block until the file is ready. Since #98
+lives in the server that serves it — a netd conversation
+(`/net/<proto>/N/data`, or its older `ready` file) or a ptyfs `<n>ready` file,
+their qids marked `QTPOLL` — answer truthfully and block until the file is ready. Since #98
 (NP-4c, 2026-09-28) it does that with TWO reads, one per job: a SNAPSHOT the
 server answers at once, which is the only thing a verdict rests on, and an
 ARM the server holds until the file is ready, which is only ever a wake. The
@@ -44,7 +44,10 @@ and the vivarium widened a zero timeout to 10 ms to hide it.
   remote too): POSIX always-ready (`events & POLL_REQUESTABLE`), `s->state`
   ANSWERED, no request. Otherwise it sets `s->remote`, builds the request on
   first use (reused on a resend), marks the slot SENT and submits a Tread at
-  offset `mask | P9_POLL_SNAPSHOT`, count 4. A shortage leaves the slot
+  offset `P9_DATA_READY | P9_POLL_SNAPSHOT | mask`, count 4 (the arm's has no
+  snapshot bit). `P9_DATA_READY` is in both, whatever the file: a conversation's
+  `data` answers reads of its bytes too and tells the two apart by it, and a
+  file that answers nothing else ignores it. A shortage leaves the slot
   UNSENT for the core to resend.
 - `dev9p_poll_snapshot_release(c, s)` — `.poll_snapshot_release`. The
   barrier: after it returns no answer can write the slot, and a snapshot

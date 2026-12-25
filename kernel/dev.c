@@ -17,6 +17,7 @@
 #include <thylacine/extinction.h>
 #include <thylacine/spinlock.h>
 #include <thylacine/spoor.h>
+#include <thylacine/devctl.h>
 #include <thylacine/stalk.h>
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
@@ -68,7 +69,7 @@ int dev_register(struct Dev *d) {
     if (d->may_back_exec && !d->may_back_mapping)
         extinction("dev_register: .may_back_exec without .may_back_mapping");
 
-    // The positioned calls may shorten any seekable Dev's op without asking.
+    // A message has no offset.
     if (d->whole_messages && d->seekable)
         extinction("dev_register: .whole_messages beside .seekable");
     if (d->held_pages && !d->fd_close)
@@ -101,6 +102,8 @@ int dev_register(struct Dev *d) {
         }
     }
 
+    d->devno = spoor_next_devno();
+
     int idx = g_dev_count;
     bestiary[idx] = d;
     g_dev_count++;
@@ -126,6 +129,10 @@ struct Dev *dev_lookup_by_name(const char *name) {
 
 int dev_count(void) {
     return g_dev_count;
+}
+
+struct Dev *dev_at(int i) {
+    return bestiary[i];
 }
 #endif // KERNEL_TESTS
 
@@ -223,6 +230,11 @@ struct Spoor *dev_simple_open(struct Spoor *c, int omode) {
     return c;
 }
 
+bool dev_all_stored(struct Spoor *c) {
+    (void)c;
+    return true;
+}
+
 // dev_simple_close: clear COPEN. Per-Dev close hooks that need to
 // release aux state should call dev_simple_close last (or first;
 // order doesn't matter at v1.0 since aux is dev-private).
@@ -238,8 +250,9 @@ void dev_simple_close(struct Spoor *c) {
 // (stalk's resolver tail + the single-hop SYS_WALK_OPEN) read it back through
 // here. dev9p carries the server's bounded Rlerror ecode; devsrv carries a
 // refused connect (T_E_ACCES -- the (U) connect gate, STALK-DESIGN section 5.2 /
-// D8). Every other Dev has no channel and reads -1, which the call sites render
-// as the generic EIO -- the pre-existing behaviour, unchanged.
+// D8); devctl names the refusal of /ctl/power. Every other Dev has no channel and
+// reads -1, which the call sites render as the generic EIO -- the pre-existing
+// behaviour, unchanged.
 //
 // Dispatch on `dc` rather than probing each Dev's aux: each channel is gated on
 // its own Dev char + magic, so a Spoor of the wrong Dev can never be coerced
@@ -249,6 +262,7 @@ s64 spoor_open_errno(struct Spoor *c) {
     if (!c) return -1;
     if (c->dc == DEV9P_DC) return dev9p_open_errno(c);
     if (c->dc == 's')      return devsrv_open_errno(c);   // devsrv's Dev char
+    if (c->dc == 'C')      return devctl_open_errno(c);   // devctl's
     return -1;
 }
 

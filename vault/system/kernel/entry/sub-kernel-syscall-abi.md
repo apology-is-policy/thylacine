@@ -24,7 +24,7 @@ abis: [abi-t-stat, abi-handle-rights, abi-errno, abi-pty-interaction, abi-memory
 design:
   - "docs/ARCHITECTURE.md section 13"
 created: 2026-08-03
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -117,6 +117,14 @@ is -EFAULT, checked before the handle. Otherwise the Dev's refusal crosses: its
 A Dev's -EBADF reads -EIO too, since the handle is live, so -EBADF from
 SYS_FSTAT always means the handle names nothing. No number, record or layout
 changes.
+
+`SYS_NAME_IS_PATH` (`(u64)-2`, beside `SYS_WALK_OPEN_FROM_ROOT`'s `-1`) in the
+directory argument of 54, 57 and 58 makes the name a whole path (vote 216,
+2026-12-22; IDENTITY-DESIGN 9.3.1); 54 is then mkdir and answers 0, no handle.
+Mirrors: `T_NAME_IS_PATH` in libt and libthyla-rs, `POUCH_NAME_IS_PATH` in
+Pouch's `_pouch_fs.h` (0082). An older kernel answers `EINVAL` or `EBADF`. No
+number, record or layout changes. SYS_OPEN_CREATE answers `ENOENT` for an empty
+path and `ENAMETOOLONG` for one too long, where it said `EINVAL`.
 
 A 9P server's EBADF reads -EIO on every call that reaches a server (operator
 vote 2026-10-21 #16; `docs/ERRORS.md`: only the kernel's handle gate answers
@@ -370,6 +378,9 @@ are unchanged, so this is an additive mirror update, not an ABI break. The
 authoritative partition (fork-grantable vs elevation-only) lives in [[abi-caps]];
 the gate it feeds is in [[sub-kernel-devsrv]].
 
+**`T_CAP_POWER` (vote M124, 2026-12-25).** Bit 15 joins the same two copies in the same
+way. Its gate is [[sub-kernel-power]].
+
 **`T_SPAWN_PERM_SEAL` ((U) F1, 2026-09-23; renamed from `T_SPAWN_PERM_NOTRACE` and widened to stamp NODUMP as well by F5, 2026-09-24, before the bit was ever pushed; its NODUMP half acquired REAL EFFECT 2026-09-24).**
 
 **What the bit now means for a caller, which is an ABI-doc change and not only an
@@ -590,7 +601,8 @@ without a fifth register, since the refusal of unknown bits already made the wor
 extensible. A native handler's `x2` is the row's flags. `SYS__NATIVE_TOP` was 142 and
 `VIV_NATIVE_CEILING` 141 then. 140 is `SYS_ACCOUNT` since the aux join brought corona/async-memory
 (2026-11-05). libt and
-libthyla-rs have `t_note_wait`. Pouch's `0072` carries `__NR_note_wait`.
+libthyla-rs have `t_note_wait`. Pouch's `0072` carries `__NR_note_wait`. The poll form takes a fifth
+register, `nfds` in `x4`: libthyla-rs has `t_note_poll` for it, and `t_notify` for `SYS_NOTIFY`.
 
 **Merge of main (2026-10-21).** corona/async-memory merged main `cba52ec9f`, so
 the three appends above meet: `SYS_JIT_CREATE_SEALED` = 127,
@@ -841,9 +853,11 @@ else on the surface, and nothing but that comment binds them.
 Oversize arguments get one of two dispositions, and the file is explicit about
 which is right for which kind of call.
 
-**Clamp** is correct for byte I/O: read, write, pread and pwrite clamp to the
-128 KiB transfer maximum and return the count, because a short transfer is what
-POSIX promises and the caller loops.
+**Go on** is correct for byte I/O: read, write, pread and pwrite move a longer call
+in steps of the 128 KiB transfer maximum ([[sub-kernel-syscall-dispatch]]). A write
+returns once all of it is taken. Only the call's whole length is clamped, at
+0x7ffff000 as on Linux. Until 2026-12-23 one step was the call, and the caller was to
+loop, which a program that takes a short write for a full disk does not.
 
 **Refuse** is correct where a short result is meaningless or dangerous, and the
 header argues this twice, in two separate chunks, about two different fields.
@@ -882,7 +896,7 @@ assertion naming it, but the descriptor that contains an array of eight of them
 asserts that the following field sits at offset 128, which forces each window to
 be exactly 16 bytes. That is real pinning, just indirect.
 
-The bounds constants are the other half of the ABI: a 128 KiB transfer maximum,
+The bounds constants are the other half of the ABI: a 128 KiB transfer step,
 a 4 KiB stack-scratch bound that three calls are deliberately held at, a 1 KiB
 path maximum, a 256-byte binary name, 512 argv entries in 64 KiB of data, 16
 inheritable descriptors.
@@ -1358,7 +1372,8 @@ One flag, `BURROW_MAP_FIXED` = 1; `addr` is read only under it.
   mapping, [[inv-i36]]).
 - **With FIXED:** `[addr, addr + length)` inside the burrow window is mapped
   over whatever the caller held there (a CODE alias or a cut shared-in mapping
-  refuses, as munmap does). An R or R|X file window rides the Image cache; an
+  refuses, as munmap does; a refusal changes no mapping and leaves nothing
+  charged). An R or R|X file window rides the Image cache; an
   RW file window is an eager private copy; fd -1 is an anonymous demand-zero
   window at none, R or RW (X is `-EACCES`: anonymous code comes only from the
   JIT syscalls, I-42; a nonzero offset is `-EINVAL`).

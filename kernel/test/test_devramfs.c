@@ -137,6 +137,7 @@ void test_devramfs_read_welcome(void) {
 
     struct Spoor *c = open_ramfs_file("welcome");
     TEST_ASSERT(c != NULL, "open welcome");
+    TEST_ASSERT(devramfs.stored && devramfs.stored(c), "its bytes are stored");
 
     char buf[128];
     long got = devramfs.read(c, buf, 128, 0);
@@ -247,15 +248,15 @@ void test_devramfs_stat_native_system_owned(void) {
 // #100: spoor_stat_native (the wrapper behind SYS_FSTAT + the stat leaf-Spoor
 // fallback) stamps t_stat.devno from the Spoor's per-instance device number
 // (Plan 9 Chan.dev), so (devno, qid.path) uniquely names a file across mount
-// sessions. Proven for the static-Dev value (0) and a simulated session value.
+// sessions. Proven for the Dev's own value and a simulated session value.
 void test_spoor_stat_native_stamps_devno(void) {
     struct Spoor *root = devramfs.attach("");
     TEST_ASSERT(root != NULL, "attach root");
 
     struct t_stat st;
-    TEST_EXPECT_EQ((u64)root->devno, (u64)0, "devramfs Spoor devno defaults to 0");
+    TEST_EXPECT_EQ((u64)root->devno, devramfs.devno, "devramfs Spoor devno defaults to the Dev's");
     TEST_EXPECT_EQ((u64)spoor_stat_native(root, &st), (u64)0, "stat_native -> 0");
-    TEST_EXPECT_EQ((u64)st.devno, (u64)0, "t_stat.devno == 0 for a static Dev");
+    TEST_EXPECT_EQ((u64)st.devno, devramfs.devno, "t_stat.devno is the Dev's for a static Dev");
 
     // Simulate a live per-attach session id (dev9p mints one via
     // spoor_next_devno): the wrapper must copy c->devno verbatim. Pre-#100 the

@@ -1,0 +1,26 @@
+From: Michal Frdlik <noreply@example.invalid>
+Subject: [PATCH] armcap: read the CPU's features from getauxval on Thylacine
+
+OpenSSL asks the kernel for the CPU's features only where it knows that
+getauxval() exists: glibc, Android, FreeBSD and OpenBSD. Everywhere else a
+constructor runs one instruction of each extension and catches the SIGILL of
+those the CPU has not. Thylacine delivers no SIGILL that a program can catch,
+so on a CPU without SHA-512 or SVE every program that links libcrypto would
+die before main. Its libc is musl, which has getauxval(), and its kernel
+publishes AT_HWCAP.
+
+--- a/crypto/armcap.c
++++ b/crypto/armcap.c
+@@ -101,6 +101,12 @@
+  * getauxval is supported starting with API level 18
+  */
+ #if defined(__ANDROID__) && defined(__ANDROID_API__) && __ANDROID_API__ >= 18
++#include <sys/auxv.h>
++#define OSSL_IMPLEMENT_GETAUXVAL
++#endif
++
++/* Thylacine: the kernel publishes AT_HWCAP, and no SIGILL can be caught */
++#if defined(__thylacine__)
+ #include <sys/auxv.h>
+ #define OSSL_IMPLEMENT_GETAUXVAL
+ #endif

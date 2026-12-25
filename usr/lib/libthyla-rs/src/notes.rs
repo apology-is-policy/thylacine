@@ -17,7 +17,9 @@
 //   opt-in (pouch wraps that path for musl). Native Thylacine programs
 //   should use the fd-shaped path here — no async-cancel-safety hell,
 //   no signal-restart torture, the same poll() loop everything else
-//   uses. NOVEL.md §3.1 documents the choice.
+//   uses. NOVEL.md §3.1 documents the choice. `PollNote` below uses the
+//   handler path with a handler that does nothing, for a program that
+//   wants one note and leaves the others their default action.
 //
 // PERMISSION GATE:
 //   `send` accepts NoteTarget::SelfProc unconditionally and
@@ -36,13 +38,13 @@ use crate::err::{Error, Result};
 use crate::handle::{Handle, Rights};
 use crate::poll::AsFd;
 use crate::{
-    t_note_dispose, t_note_mask, t_note_open, t_postnote, t_read, t_poll, TNoteRecord, TPollFd,
+    t_note_dispose, t_note_mask, t_note_open, t_notify, t_postnote, t_read, t_poll, TNoteRecord, TPollFd,
     T_NOTE_BIT_CHILD_EXIT, T_NOTE_BIT_INTERRUPT, T_NOTE_BIT_KILL, T_NOTE_BIT_PIPE,
     T_NOTE_BIT_SAK, T_NOTE_BIT_SNARE, T_NOTE_BIT_TERM, T_NOTE_BIT_TTY, T_NOTE_BIT_USR1,
     T_NOTE_BIT_USR2, T_NOTE_MASK_SUPPORTED,
     T_NOTE_DISP_CAUGHT, T_NOTE_DISP_DEFAULT, T_NOTE_DISP_IGNORE, T_NOTE_DISP_RESTART,
-    T_NOTE_NAME_MAX,
-    T_POLLIN, T_POSTNOTE_SELF_PID,
+    T_NOTE_NAME_MAX, T_NOTED_NCONT,
+    T_POLLIN, T_POSTNOTE_SELF_PID, T_SYS_NOTED,
 };
 use alloc_crate::string::String;
 use core::mem;
@@ -589,6 +591,92 @@ impl Drop for MaskGuard {
             // user-VA, which we don't pass here).
             let _ = set_mask(self.prev);
         }
+    }
+}
+
+// =============================================================================
+// PollNote — one note that ends a poll, while the others keep their defaults.
+// =============================================================================
+
+/// One note that ends this thread's [`PollSet::poll_or_note`](crate::poll::PollSet::poll_or_note),
+/// while every other note keeps its default action.
+///
+/// A program that opens its note queue ([`Notes::open_self`]) takes all of them on
+/// itself, and `interrupt`, `term` or a hangup no longer end it. This one stays an
+/// ordinary program. The note has a row in the table and a handler that does nothing.
+/// Its class is masked on this thread but for the time inside the poll, so a note that
+/// comes while the program works is not lost: it ends the next poll that finds no fd
+/// ready. A ready fd is answered first, and with an fd that always is, the note is never
+/// seen.
+///
+/// What else has the note's class is masked with it: with `tty:winch` a hangup, a stop
+/// and a quit of the terminal wait for the next poll too, and a stop that comes just as
+/// it begins can wait until it ends. A program that will wait for something else, a
+/// child for instance, drops the `PollNote` first.
+///
+/// One at a time, and in a program with no note handler of its own. Notes go to the
+/// whole Proc, so make it before other threads start: they inherit the mask.
+pub struct PollNote {
+    name: &'static str,
+    outside: NoteMask,
+    inside: NoteMask,
+    /// The mask is the thread's.
+    _thread: core::marker::PhantomData<*const ()>,
+}
+
+/// Ends at once: the note has done its work by ending the poll.
+extern "C" fn note_done() -> ! {
+    // SAFETY: SYS_NOTED puts back the context that the note came in on, so nothing
+    // after it runs in a handler.
+    unsafe {
+        core::arch::asm!(
+            svc_noreturn!(),
+            "brk #1",
+            in("x0") T_NOTED_NCONT,
+            in("x8") T_SYS_NOTED,
+            options(noreturn)
+        )
+    }
+}
+
+impl PollNote {
+    /// Catch the note `name`, whose class is `class`.
+    ///
+    /// Errors: as [`dispose`]. The thread has its mask back then, and `name` its default
+    /// action.
+    pub fn catch(name: &'static str, class: NoteClass) -> Result<PollNote> {
+        // The mask can only be read by a swap, so for a moment every note waits.
+        let outside = set_mask(NoteMask::from_bits(T_NOTE_MASK_SUPPORTED))?;
+        let caught = set_mask(outside.with(class))
+            // This row makes the table govern the Proc. From here on the handler is
+            // entered for a caught row only, and there is none yet.
+            .and_then(|_| dispose(name, Disposition::Default))
+            // SAFETY: note_done ends with SYS_NOTED and touches nothing.
+            .and_then(|()| Error::from_syscall_return(unsafe { t_notify(note_done as *const () as u64) }))
+            .and_then(|_| dispose(name, Disposition::Caught { restart: false }));
+        if let Err(e) = caught {
+            let _ = set_mask(outside);
+            return Err(e);
+        }
+        Ok(PollNote {
+            name,
+            outside,
+            inside: outside.without(class),
+            _thread: core::marker::PhantomData,
+        })
+    }
+
+    pub(crate) fn mask_inside(&self) -> NoteMask {
+        self.inside
+    }
+}
+
+impl Drop for PollNote {
+    /// The note has its default action again, and the thread its mask. The handler
+    /// stays registered: with no caught row nothing enters it.
+    fn drop(&mut self) {
+        let _ = dispose(self.name, Disposition::Default);
+        let _ = set_mask(self.outside);
     }
 }
 

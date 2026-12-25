@@ -86,10 +86,10 @@
 # freads buffer too). Found by 0034's device pin.
 0035-pouch-stdio-read-refill.patch
 # 0036: B-0 audit r1 F2 -- tmpfile() never unlinked (raw SYS_unlinkat is a
-# sentinel, result ignored), and an honest unlink-at-creation cannot work here:
-# Stratum rejects I/O on an unlinked fid by design. tmpfile() is now
-# delete-on-close: the name goes at fclose() and at a normal exit().
-0036-pouch-tmpfile-delete-on-close.patch
+# sentinel, result ignored). It unlinks at once now, as upstream does: an open
+# file outlives its last name since Stratum's T0.28. (Before that the patch kept
+# the name until fclose() or exit().)
+0036-pouch-tmpfile-unlink.patch
 # 0037: B-0 audit r1 F1+F6 -- sysconf(_SC_OPEN_MAX/_SC_CHILD_MAX), getloadavg,
 # getdtablesize, ulimit, getdomainname all read an out-struct a sentinel-parked
 # wrapper never filled (0034's defect, five more times; ualarm, the sixth, was
@@ -232,3 +232,10 @@
 0077-pouch-spawn-group.patch
 # 0078: ioctl's FIOCLEX, FIONCLEX and FIONBIO work on any open file.
 0078-pouch-ioctl-descriptor.patch
+# 0079 (operator vote 218, B-3k): an internet socket is its conversation's data descriptor; the slot
+# table keeps AF_UNIX. It stands on 0073: a call asks the conversation first, then the pair.
+0079-pouch-internet-sockets.patch
+# 0081 (OPEN-BUGS (ge), B-3k): poll and select take 1024 descriptors, as the kernel now does.
+0081-pouch-poll-every-descriptor.patch
+# 0082 (operator vote 216, OPEN-BUGS (fv)): unlink, mkdir, rename and open(O_CREAT) hand the kernel a whole path and take no descriptor of their own.
+0082-pouch-whole-path-calls.patch

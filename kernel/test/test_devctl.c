@@ -126,7 +126,7 @@ void test_devctl_walk_to_each_leaf(void) {
     // that is not added here is simply not walk-covered -- add yours.
     static const char *leaf_names[] = {
         "procs", "memory", "devices", "kernel-base", "sched", "cpu", "cons",
-        "9p-sessions",
+        "9p-sessions", "kstack", "power",
     };
     for (size_t i = 0; i < sizeof(leaf_names) / sizeof(leaf_names[0]); i++) {
         struct Spoor *root = devctl.attach("");

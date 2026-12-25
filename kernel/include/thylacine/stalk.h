@@ -166,12 +166,12 @@ struct Spoor *stalk_landed(struct Proc *p, struct Spoor *start,
 // stalk_union_dissolved -- true iff `h` is a union handle whose union has
 // DISSOLVED in p's Territory (its point hosts no member). The handle is then a
 // plain handle on member[0] (ARCH 9.6.10), and *member0 receives a FRESH,
-// unopened clone of it for a mutation to act on (NULL on OOM / walk failure --
-// the caller answers T_E_IO). false: not a union handle, or its union lives, and
+// unopened clone of it for a mutation to act on, or NULL with the reason in *why.
+// false: not a union handle, or its union lives, and
 // *member0 is NULL. A union that dissolves after a false answer makes the
 // member selection that follows find no member: ENOENT / EACCES, never the
 // covered directory.
-bool stalk_union_dissolved(struct Proc *p, struct Spoor *h, struct Spoor **member0);
+bool stalk_union_dissolved(struct Proc *p, struct Spoor *h, struct Spoor **member0, int *why);
 
 // stalk_unopened -- the directory that handle `h` is open on, as a FRESH, unopened Spoor
 // a Dev lets anybody walk from (Plan 9 cclone). Not a lookup: it asks no permission,
@@ -236,14 +236,21 @@ int stalk_stat(struct Proc *p, struct Spoor *start,
 int stalk_cross_mounts(struct Proc *p, struct Spoor *probe, struct Spoor **out,
                        bool *crossed_pheno, int *why);
 
+// Is this T_E_* a shortage of handles, fids or memory? A union skips a member that is
+// broken. One that could not be asked for want of these is whole, and may hold the name:
+// the next member's entry would be a file the path does not name, and a listing without
+// the member is short. So a shortage ends a union's search, open or listing.
+bool stalk_shortage(int why);
+
 // stalk_union_has_child (UM) -- does the directory `dir` (a crossed member root)
 // contain an entry named `name` (length `namelen`, NOT NUL-terminated)? A raw
 // Dev.walk existence probe: NO permission check and NO symlink expansion (dedup
 // is about NAME PRESENCE, not access). Used by the union readdir merge to drop a
 // later member's entry whose name an earlier member already provides (first-
 // member-wins). Returns 1 when present, 0 on any miss / walk failure / over-long
-// name, -T_E_INTR when a caught note or a death ended the probe (the caller then
-// ends its call with it).
+// name, -T_E_INTR when a caught note or a death ended the probe, -T_E_MFILE,
+// -T_E_NFILE or -T_E_NOMEM when it could not be made for want of a fid or memory (the
+// caller then ends its call with it).
 int stalk_union_has_child(struct Proc *p, struct Spoor *dir,
                           const char *name, u32 namelen);
 
@@ -261,7 +268,9 @@ bool stalk_call_ended(void);
 // ROOT (ref-held, mount-point name transplanted) -- the directory a remove of
 // `leaf` must act on. Plan 9 union skip: a member that fails to cross / is not
 // a directory / denies X-search / lacks `leaf` is SKIPPED; NULL means no member
-// holds it (caller answers -T_E_NOENT). *errp is set only on an allocation failure.
+// holds it (caller answers -T_E_NOENT). *errp is set at a shortage of the caller's
+// (stalk_shortage), when no member held it and one could not say, and to T_E_INTR when a
+// caught note or a death ended the search.
 struct Spoor *stalk_union_member_holding(struct Proc *p, struct Spoor *point,
                                          const char *leaf, int *errp);
 

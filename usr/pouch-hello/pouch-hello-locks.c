@@ -100,10 +100,13 @@ static int lk(int fd, int cmd, char type, long long start, long long len) {
 
 // Spawn self with argv[1..]; `out` (or -1) becomes the child's stdout. The
 // child's pid, or -1.
-static pid_t spawn_child(char *const av[], int out) {
+// posix_spawn here hands on descriptors 0 to 2 and what the actions name: `out` is the
+// child's 1 and `two` its 2, unless they are -1.
+static pid_t spawn_child(char *const av[], int out, int two) {
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
     if (out >= 0) posix_spawn_file_actions_adddup2(&fa, out, 1);
+    if (two >= 0) posix_spawn_file_actions_adddup2(&fa, two, 2);
     pid_t pid = -1;
     int rc = posix_spawn(&pid, SELF, &fa, NULL, av, environ);
     posix_spawn_file_actions_destroy(&fa);
@@ -122,7 +125,7 @@ static int child(const char *a1, const char *a2, const char *a3, const char *a4,
                  const char *a5, const char *a6) {
     char *av[] = { SELF, (char *)a1, (char *)a2, (char *)a3, (char *)a4,
                    (char *)a5, (char *)a6, NULL };
-    pid_t pid = spawn_child(av, -1);
+    pid_t pid = spawn_child(av, -1, -1);
     return pid < 0 ? -1 : reap(pid);
 }
 
@@ -214,7 +217,7 @@ static int other_get(char type, long long start, long long len, char wtype,
     char t[2] = { type, 0 }, w[2] = { wtype, 0 };
     char *av[] = { SELF, "get", t, (char *)num(0, start), (char *)num(1, len), w,
                    (char *)num(2, wstart), (char *)num(3, wlen), NULL };
-    pid_t pid = spawn_child(av, -1);
+    pid_t pid = spawn_child(av, -1, -1);
     return pid < 0 ? -1 : reap(pid);
 }
 
@@ -312,7 +315,7 @@ static int leg_wait(int fd) {
     int p[2];
     if (pipe(p) != 0) return fail("wait: pipe");
     char *av[] = { SELF, "setw", "w", "0", "1", NULL };
-    pid_t pid = spawn_child(av, p[1]);
+    pid_t pid = spawn_child(av, p[1], -1);
     close(p[1]);
     if (pid < 0) return fail("wait: spawn");
     char b = 0;
@@ -401,7 +404,9 @@ static int leg_cached_inherited(int fd) {
     close(p0);
     int ro = open(FILE_A, O_RDONLY);
     if (ro < 0) return fail("cached-inherited: open");
-    if (child("wbyte", 0, 0, 0, 0, 0) != 0) return fail("cached-inherited: the child's locked write");
+    char *av[] = { SELF, "wbyte", NULL };
+    pid_t pid = spawn_child(av, -1, ro);
+    if (pid < 0 || reap(pid) != 0) return fail("cached-inherited: the child's locked write");
     char b = 0;
     if (pread(ro, &b, 1, 0) != 1 || b != 'x') return fail("cached-inherited: the child's take left this open on its snapshot");
     if (close(ro) != 0) return fail("cached-inherited: close");

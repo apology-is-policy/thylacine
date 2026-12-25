@@ -114,6 +114,13 @@ struct Dev {
     // flag decouples "can fstat" from "can seek".
     bool         seekable;
 
+    // Optional: whether `c` is a file whose bytes are there to be read: stored, or made
+    // up by the kernel (/dev/zero). A read of one never makes the caller wait and ends
+    // short at a page's or a message's end as well as at the file's, so a read of the
+    // user's goes on until it has all it asked for or gets nothing. Without the hook, or
+    // with a no, it is one question: the next could sleep with bytes in hand.
+    bool  (*stored)(struct Spoor *c);
+
     // May this Dev's files back EXECUTABLE pages -- exec resolution, or a
     // file-backed PROT_EXEC mapping? An ALLOWLIST: devramfs + dev9p (the two
     // Devs that serve real file content) set it true; every other Dev leaves the
@@ -162,9 +169,9 @@ struct Dev {
     // to be had, because the caller loops; here that would send half a message, or
     // answer a short read the caller takes for a message's end. Such a call fails
     // with -T_E_NOMEM instead and moves nothing. A message has no offset, so
-    // dev_register refuses this beside `seekable`; pread and pwrite rest on that.
-    // The largest message must be under SYS_RW_MAX, to which a longer write is
-    // clamped before the Dev sees it: it then refuses that write too.
+    // dev_register refuses this beside `seekable`. The largest message must be under
+    // SYS_RW_MAX, the most one step of a call moves: a longer write reaches the Dev as
+    // a first step of that size, and it refuses that.
     u32          whole_messages;
 
     // devno_per_walker -- this Dev's walk stamps a devno that depends on WHO is
@@ -177,6 +184,11 @@ struct Dev {
     // reachable one). A new per-walk stamper that leaves this false makes the
     // shed drop live mounts.
     bool         devno_per_walker;
+
+    // The device number of this Dev's Spoors, minted by dev_register. An attach of a
+    // Dev with several instances gives its root one of its own instead. A Dev that
+    // was never registered (a test's) has 0.
+    u64          devno;
 
     // lends(c) -- may the resolver stand on `c`'s own position (spoor_lend) where it only
     // walks on from it or asks for its metadata? For a Dev whose walk takes something
@@ -365,7 +377,8 @@ struct Dev {
     //     never waits. A Dev that has it gives those pages back in fd_close, which it
     //     must have too (dev_register): whatever else still refers to c by then
     //     (a call in flight, a mount, a Loom registration) is counted nowhere.
-    //     NULL-permitted: nothing is counted.
+    //     NULL-permitted: nothing is counted. What the open of a union keeps is
+    //     counted beside it, whatever the Dev (union_snap.pages).
     u32           (*held_pages)(struct Spoor *c);
     //   offer_kind(c, &size) -- which kind of file c is to a process that is offered
     //     it (SYS_OFFER_HYPHA, ...), and its size; 0 while it is not ready to be. A
@@ -658,8 +671,10 @@ bool devramfs_truncated(void);         // the archive overflowed the entry table
 //
 // dev_simple_close: clear COPEN. Per-Dev close hooks that need to
 // release aux state should call dev_simple_close last.
+// dev_all_stored: the .stored of a Dev that has no file of another kind.
 struct Spoor *dev_simple_attach(struct Dev *d, u8 qtype);
 struct Spoor *dev_simple_open(struct Spoor *c, int omode);
+bool          dev_all_stored(struct Spoor *c);
 void          dev_simple_close(struct Spoor *c);
 
 // Bring up the device subsystem. Sequence:
@@ -694,6 +709,8 @@ struct Dev *dev_lookup_by_name(const char *name);
 // Number of Devs registered (excluding the sentinel). Tests use this to
 // verify boot-time registration count.
 int dev_count(void);
+// The i-th registered Dev, in the order of registration.
+struct Dev *dev_at(int i);
 #endif // KERNEL_TESTS
 
 // spoor_open_errno — the cause a FAILED `Dev.open` left on `c`, dispatched by

@@ -17,6 +17,10 @@ updated: 2026-12-22
   never reaches a kernel syscall.
 - `SCM_RIGHTS` is `EOPNOTSUPP` everywhere.
 
+OpenSSL (B-3j) is the first library that would take them: its QUIC and DTLS
+sockets by `sendmmsg`, QUIC's wakeup by `socketpair`. Its port patches use
+`sendto`/`recvfrom` and a pipe, and go away with this seam.
+
 ## The lift
 
 The first is a loop over the iovec array onto the slot's data fd, and goes away with the slots

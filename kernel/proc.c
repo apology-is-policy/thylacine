@@ -76,6 +76,10 @@ static struct Proc       *g_kproc;
 // the lock-free accessor proc_init_proc() pairs acquire with the
 // store-release.
 static struct Proc       *g_init_proc;
+
+// How the machine is to end, once somebody has asked (docs/POWER-DESIGN.md).
+// Leaves SESSIONS_OPEN once and never returns. Written under g_proc_table_lock.
+static enum sessions_end  g_sessions_end;
 // The one id space Procs and threads draw from (proc_id_alloc): the next id
 // to hand out. A refused draw leaves it where it is, and it never moves past
 // PROC_ID_LAST + 1.
@@ -235,6 +239,7 @@ static void proc_init_fields(struct Proc *p, int pid) {
     p->umask = PROC_UMASK_DEFAULT;
     poll_waiter_list_init(&p->child_waiters);   // #344: multi-waiter child-reap
     poll_owed_init(&p->child_owed, &p->child_waiters);
+    poll_waiter_list_init(&p->exec_waiters);
     // P3-Bcb: pgtable_root + context_id left at 0 by KP_ZERO. proc_alloc
     // (post-phys_init) installs a real pgtable_root and leaves context_id 0
     // for the rolling allocator to stamp at first switch; proc_init (kproc,
@@ -794,6 +799,10 @@ void proc_free(struct Proc *p) {
     if (p->threads)               extinction("proc_free with non-NULL threads list");
     if (p->live_threads)          extinction("proc_free with live_threads != 0");
     if (p->children)              extinction("proc_free with live children (caller must reap or re-parent)");
+    if (__atomic_load_n(&p->call_pages, __ATOMIC_RELAXED))
+        extinction("proc_free of a Proc whose calls still hold memory");
+    if (__atomic_load_n(&p->exec_builder, __ATOMIC_RELAXED))
+        extinction("proc_free of a Proc whose exec's turn was not given back");
     // P2-D: state must be ZOMBIE (came through exits) — no other path
     // legitimately reaches proc_free in the lifecycle. ALIVE means we
     // forgot exits; INVALID means we're freeing an uninitialized Proc.
@@ -1313,6 +1322,42 @@ bool proc_resource_exempt(const struct Proc *p) {
     // (CAP_SET_IDENTITY rejects it), and principal_id is immutable on a running
     // Proc -> a plain read is sound. NULL -> non-exempt (fail-closed).
     return p && p->principal_id == PRINCIPAL_SYSTEM;
+}
+
+bool proc_call_charge(struct Proc *p, u32 pages) {
+    if (!p) return false;
+    if (proc_resource_exempt(p)) return true;
+    const u32 most = __atomic_load_n(&p->page_budget, __ATOMIC_RELAXED);
+    u32 cur = __atomic_load_n(&p->call_pages, __ATOMIC_RELAXED);
+    do {
+        if (cur > most || pages > most - cur) return false;
+    } while (!__atomic_compare_exchange_n(&p->call_pages, &cur, cur + pages, false,
+                                          __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+    return true;
+}
+
+void proc_call_uncharge(struct Proc *p, u32 pages) {
+    if (pages == 0 || proc_resource_exempt(p)) return;
+    if (__atomic_fetch_sub(&p->call_pages, pages, __ATOMIC_RELAXED) < pages)
+        extinction("proc_call_uncharge: more pages given back than the calls held");
+}
+
+static void *call_block(struct Proc *p, size_t n, unsigned flags) {
+    u32 pages = kmalloc_user_pages(n);
+    // Counted before it is taken, so peers cannot each find room for the last block.
+    if (pages == 0 || !proc_call_charge(p, pages)) return NULL;
+    void *block = kmalloc_user(n, flags, proc_resource_exempt(p));
+    if (!block) proc_call_uncharge(p, pages);
+    return block;
+}
+
+void *proc_call_alloc(struct Proc *p, size_t n) { return call_block(p, n, 0); }
+void *proc_call_try(struct Proc *p, size_t n)   { return call_block(p, n, KP_NOWAIT); }
+
+void proc_call_free(struct Proc *p, void *block, size_t n) {
+    if (!block) return;
+    kfree(block);
+    proc_call_uncharge(p, kmalloc_user_pages(n));
 }
 
 // LINEAGE L-2: these six are now POLICY ONLY. The counters live in the
@@ -3702,13 +3747,22 @@ void proc_mark_may_post_service(struct Proc *p) {
 // never cleared, never propagated by rfork. The death hook additionally gates on
 // p->sid == p->pid, so a stray flag on a non-leader (a setsid that somehow
 // failed) is inert.
-void proc_arm_session_hangup(struct Proc *p) {
+//
+// False once the machine is closing (proc_sessions_close), and nothing is
+// stamped. Asked under the lock of that call's walk, so a session is refused
+// here or seen there.
+bool proc_arm_session_hangup(struct Proc *p) {
     if (!p)                    extinction("proc_arm_session_hangup(NULL)");
     if (p->magic != PROC_MAGIC)
         extinction("proc_arm_session_hangup on corrupted Proc");
     if (p->state != PROC_STATE_ALIVE)
         extinction("proc_arm_session_hangup on non-ALIVE Proc");
-    __atomic_or_fetch(&p->proc_flags, PROC_FLAG_SESSION_HANGUP, __ATOMIC_RELAXED);
+    irq_state_t s = proc_table_lock_acquire();
+    bool open = g_sessions_end == SESSIONS_OPEN;
+    if (open)
+        __atomic_or_fetch(&p->proc_flags, PROC_FLAG_SESSION_HANGUP, __ATOMIC_RELAXED);
+    proc_table_lock_release(s);
+    return open;
 }
 
 // CL-5: resolve a spawn's requested page_budget against the parent's authority.
@@ -4309,9 +4363,10 @@ bool proc_service_snapshot_by_stripes(u64 stripes, const struct AddrSpace *as,
 }
 
 // A-1a: proc_apply_identity — the single audited identity mutation site.
-// See <thylacine/proc.h> for the full contract. Called from the spawn
-// thunk in the CHILD's context before userland_enter, only after the
-// parent verified CAP_SET_IDENTITY + value bounds.
+// See <thylacine/proc.h> for the full contract. Called by proc_spawn_identity
+// from the spawn thunk, in the CHILD's context before userland_enter, only
+// after the parent verified CAP_SET_IDENTITY + value bounds.
+VISIBLE_IF_KERNEL_TESTS
 void proc_apply_identity(struct Proc *p, u32 principal_id, u32 primary_gid,
                          const u32 *supp_gids, u8 supp_gid_count) {
     if (!p || p->magic != PROC_MAGIC)
@@ -4557,6 +4612,88 @@ static void proc_session_hangup_if_leader(struct Proc *p) {
     struct session_hangup_ctx sctx = { .sid = (u32)p->sid, .except = p };
     proc_for_each_walk(g_kproc, session_hangup_cb, &sctx);
 }
+
+// A login: a holder of the session factory's role. joey holds the role too, to
+// confer it, and is everybody's parent of last resort, so its children say
+// nothing. Caller holds g_proc_table_lock.
+static bool proc_is_login_locked(const struct Proc *p) {
+    return p && p != g_init_proc && proc_may_create_srv_registry(p);
+}
+
+// Under the lock of the closing walk, so a child is refused here or found there. The
+// mark is asked of the parent now, while it is the one that spawned.
+bool proc_spawn_identity(struct Proc *p, u32 principal_id, u32 primary_gid,
+                         const u32 *supp_gids, u8 supp_gid_count) {
+    irq_state_t s = proc_table_lock_acquire();
+    bool open = g_sessions_end == SESSIONS_OPEN;
+    if (open) {
+        u32 born = __atomic_load_n(&p->proc_flags, __ATOMIC_ACQUIRE) &
+            (PROC_FLAG_MAY_POST_SERVICE | PROC_FLAG_SESSION_HANGUP);
+        if (born == PROC_FLAG_MAY_POST_SERVICE && proc_is_login_locked(p->parent))
+            __atomic_or_fetch(&p->proc_flags, PROC_FLAG_HOME_SERVER, __ATOMIC_RELAXED);
+        proc_apply_identity(p, principal_id, primary_gid, supp_gids, supp_gid_count);
+    }
+    proc_table_lock_release(s);
+    return open;
+}
+
+// `arg`: whether the machine was closing already. Then a program that stands in its last
+// close, for a server that is itself perhaps, is not waited for any longer (ARCH 7.9.1
+// part B).
+static int sessions_close_cb(struct Proc *m, void *arg) {
+    if (m == g_kproc || m->state != PROC_STATE_ALIVE) return 0;
+    u32 flags = __atomic_load_n(&m->proc_flags, __ATOMIC_ACQUIRE);
+    bool leads = m->sid == (u32)m->pid && (flags & PROC_FLAG_SESSION_HANGUP);
+    if (!leads) {
+        if (__atomic_load_n(&m->principal_id, __ATOMIC_ACQUIRE) == PRINCIPAL_SYSTEM) return 0;
+        if (flags & PROC_FLAG_HOME_SERVER) return 0;
+    }
+    if (*(const bool *)arg) proc_group_kill(m);
+    else                    proc_group_terminate(m, NOTE_SIG_HUP, "shutdown");
+    return 0;
+}
+
+static int sessions_count_cb(struct Proc *m, void *arg) {
+    if (m->state != PROC_STATE_ALIVE) return 0;
+    bool left = proc_is_login_locked(m) ? m->children != NULL :
+        (__atomic_load_n(&m->proc_flags, __ATOMIC_ACQUIRE) & PROC_FLAG_HOME_SERVER) &&
+        !proc_is_login_locked(m->parent);
+    if (left) (*(u32 *)arg)++;
+    return 0;
+}
+
+// docs/POWER-DESIGN.md section 4. One hold of the lock covers the state and the
+// walk. A child being forked meanwhile is no gap: rfork_internal links it under
+// this lock and refuses a parent that is ending. Like the hangup above this is
+// the kernel ending sessions, not a kill by the caller, so I-26 is not asked;
+// the caller has shown CAP_POWER or CAP_HOSTOWNER (power_write).
+void proc_sessions_close(enum sessions_end end) {
+    if (end != SESSIONS_END_OFF && end != SESSIONS_END_REBOOT)
+        extinction("proc_sessions_close: no such end");
+    irq_state_t s = proc_table_lock_acquire();
+    bool again = g_sessions_end != SESSIONS_OPEN;
+    if (!again) __atomic_store_n(&g_sessions_end, end, __ATOMIC_RELEASE);
+    proc_for_each_walk(g_kproc, sessions_close_cb, &again);
+    proc_table_lock_release(s);
+}
+
+enum sessions_end proc_sessions_end(void) {
+    return __atomic_load_n(&g_sessions_end, __ATOMIC_ACQUIRE);
+}
+
+u32 proc_sessions_left(void) {
+    u32 n = 0;
+    irq_state_t s = proc_table_lock_acquire();
+    proc_for_each_walk(g_kproc, sessions_count_cb, &n);
+    proc_table_lock_release(s);
+    return n;
+}
+
+#ifdef KERNEL_TESTS
+void proc_sessions_reopen_for_test(void) {
+    __atomic_store_n(&g_sessions_end, SESSIONS_OPEN, __ATOMIC_RELEASE);
+}
+#endif
 
 // P6-pouch-threads (sub-chunk 9a) audit F1 close: cross-module
 // acquire/release for g_proc_table_lock. thread.c's thread_link_into_proc
@@ -5657,6 +5794,41 @@ static void proc_death_wake_locked(struct Proc *p) {
         if (r) wakeup(r);
         spin_unlock_irqrestore(&peer->wait_lock, ws);
     }
+}
+
+static int proc_exec_turn_free_cond(void *arg) {
+    const struct Proc *p = arg;
+    return __atomic_load_n(&p->exec_builder, __ATOMIC_ACQUIRE) == NULL;
+}
+
+int proc_exec_turn_take(struct Proc *p) {
+    struct Thread *self = current_thread();
+    if (!p || p->magic != PROC_MAGIC || !self || self->proc != p)
+        extinction("proc_exec_turn_take: not a thread of the Proc");
+    for (;;) {
+        struct Thread *none = NULL;
+        if (__atomic_compare_exchange_n(&p->exec_builder, &none, self, false,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            return 0;
+        // Registered before the condition is read: a turn given back in between is either
+        // read here or wakes this hook (I-9, as srvconn.c's roles). Several may wake; one
+        // swaps itself in and the others come round again.
+        struct Rendez      r;
+        struct poll_waiter w;
+        rendez_init(&r);
+        poll_waiter_init(&w, &r);
+        poll_waiter_list_register(&p->exec_waiters, &w);
+        int rc = sleep(&r, proc_exec_turn_free_cond, p);
+        poll_waiter_list_unregister(&w);
+        if (rc != SLEEP_OK) return -(int)T_E_INTR;
+    }
+}
+
+void proc_exec_turn_give(struct Proc *p) {
+    if (__atomic_load_n(&p->exec_builder, __ATOMIC_RELAXED) != current_thread())
+        extinction("proc_exec_turn_give: not the thread that took it");
+    __atomic_store_n(&p->exec_builder, NULL, __ATOMIC_RELEASE);
+    poll_waiter_list_wake(&p->exec_waiters);
 }
 
 // ARCH 7.3.3 (thread-model C5, LINEAGE L-2b; specs/thread_reap.tla ExecClaim,

@@ -589,8 +589,9 @@ that round: the socket arms split Linux's two "no socket here" errnos — a CLOS
 `EBADF` (the fd lookup fails first), a live non-socket fd is `ENOTSOCK` (`viv_sock_row`);
 every row-less fd answered `ENOTSOCK` before.
 
-**The verb arms no longer cross that gap (17:09Z, 2026-10-19).** The arms that write netd
-a ctl verb — connect's dial, listen's announce, the datagram sendto's re-dial — read the
+**The verb arms no longer cross that gap (17:09Z, 2026-10-19).** The arms that need the
+socket's own ctl — connect's dial, listen's announce, the datagram sendto, which holds its
+conversation by it (until B-3k it re-dialed it there) — read the
 row by number and then the fd's slot by number, and `dup3` installs before it drops the
 old row, so a peer thread's `dup3` between the two left the socket's row over a slot that
 held a file, and the verb went into the file. Each socket()-born row now carries its ctl
@@ -600,8 +601,10 @@ the Spoor it pinned is that one before it writes (`ENOTSOCK` otherwise, `EBADF` 
 closed number). connect's swap and its CONNECTED transition run in one handle-table hold
 (`handle_replace_hooked`), so the check never refuses a peer's legitimate verb while the
 fd moves to data, and the transition lands on a row a peer re-made with the same identity
-(a dup dup3'd back onto the number). The arms that open a /net file by path from the
-row's `N` (`accept`, `recvmsg`) still trust the row, so for them the F2 gap above stands.
+(a dup dup3'd back onto the number). `recvmsg` on an unconnected socket opens `N/data` by
+its number and holds that same ctl from before the open to its end. `accept` opens the
+listen file by path from the row's `N` and still trusts the row, so for it the F2 gap
+above stands.
 
 It is unavoidable, and the alternatives were measured rather than assumed:
 
@@ -908,14 +911,18 @@ nameserver it queried. Four kernel pieces close it:
   for a non-blocking socket and got a blocking one hangs the drain loop below.
 - **N-2a** — the **unconnected UDP `sendto(dest)`**. `vivarium_sendto_decide`
   gained the `proto` argument and admits the datagram shape for a `FRESH` udp
-  socket; the shell dials `connect ip!port` on the `ctl` fd (netd re-points the
-  connection **per datagram**, `server.rs`) and moves the payload on a **`data`
-  Spoor opened for exactly that datagram** (a private Spoor since NP-5b, never a
-  guest fd). The destination is recorded in
+  socket; the shell writes the payload with its destination in front, one request
+  (NET-DESIGN 3.5; until B-3k it wrote `connect` before every datagram, which now
+  means "hear this peer only" and would lose the first of two nameservers), on a
+  **`data` Spoor opened for exactly that datagram** (a private Spoor since NP-5b,
+  never a guest fd). The destination is recorded in
   the socktab (`remote_addr`/`remote_port`, growing `viv_sock` 16→24).
 - **N-2b** — `recvmsg` (nr 212, previously blanket ENOSYS). Reads one datagram
-  into a kernel bounce, scatters it across the guest iovecs, and synthesizes
-  `msg_name` = the recorded remote as a **byte-exact `sockaddr_in`** (musl
+  into a kernel bounce, scatters it across the guest iovecs, says `MSG_TRUNC` when
+  there was no room for all of it (since B-3k; before, the rest was dropped in
+  silence, and so was everything past 4 KiB), and writes
+  `msg_name` = the datagram's own sender (a connected socket's recorded remote)
+  as a **byte-exact `sockaddr_in`** (musl
   `memcmp`s it, so any deviation silently drops the reply). Every copy-out is
   bounded by `sys_validate_user_buf` — the same guard the native `getdents64` arm
   carries, because this is the identical variable-length-copy-to-a-guest-pointer
@@ -949,23 +956,20 @@ same rule: every file they open on the way (`data` before the swap; the accepted
 connection's `ctl`, `remote` and `data`; the `ctl` a verb is written to) is a
 private Spoor until the one that becomes the guest's fd is installed.
 
-**Honest ceilings.** With one nameserver (the staged `/etc/resolv.conf` =
-`10.0.2.3`) this is exact. With **several**, netd's connected-UDP filters by peer
-and the per-datagram re-dial leaves the connection pointed at the *last* server,
-so it degrades to **last-nameserver-wins** — a lost redundancy, never a misroute
-(each `sendto`'s bytes go to its own destination). True multi-server parallelism
-needs netd's headers-mode, deliberately out of scope. The **TCP DNS fallback**
+**Several nameservers (B-3k, 2026-12-22).** Each datagram carries its destination
+in a header of its own and each answer its sender (NET-DESIGN 3.5), and the socket
+never has a peer, so every server that was asked is heard. (Until then `sendto`
+re-dialed the conversation, and only the last server counted.)
+
+**Honest ceilings.** The **TCP DNS fallback**
 (musl's `start_tcp`/`sendmsg`, taken only on a truncated `TC`-bit reply) stays
 ENOSYS — off the `git clone` happy path, where an A record fits one UDP datagram.
 A datagram larger than `VIV_RECV_DGRAM_MAX` (4 KiB, matching netd's `UDP_RX_BUF`)
 is truncated **without** `MSG_TRUNC` — so a guest that advertises an EDNS0 UDP
 buffer above 4 KiB could see a reply silently truncated; correct DNS therefore
 requires the guest's EDNS0 size ≤ `VIV_RECV_DGRAM_MAX` (revisit `MSG_TRUNC` when
-netd reports the discarded tail). A recvmsg on an **empty blocking** datagram
-socket returns 0 rather than blocking (netd's `data` read is non-blocking, and
-there is no readiness-gated block on this path) — correct for the resolver, which
-is non-blocking; a general blocking datagram consumer would see an empty-datagram
-shape. And `connect()` now **preserves** the socket's `CNONBLOCK` across its
+netd reports the discarded tail). A recvmsg on an empty blocking datagram socket
+waits at netd until one comes. And `connect()` now **preserves** the socket's `CNONBLOCK` across its
 `ctl`→`data` swap, which N-1a's admission would otherwise silently drop.
 
 **What N-3 unlocks.** N-1a..N-2b make musl's *single-threaded* `getaddrinfo`
@@ -1514,9 +1518,9 @@ most.** Reporting a size for `/env` entries has a consequence beyond `fstat`:
 `exec_resolve_from_namespace` gates only on `dev->read` and a non-zero `st.size`,
 so a real size makes `exec("/env/FOO")` reach the REVENANT Image cache — which is
 keyed on `(dc, devno, qid_path, …)`. Every *other* Dev's qid namespace is global,
-so a static `devno == 0` still leaves that pair unique; **devenv's is per-Proc**
+so the Dev's one `devno` leaves that pair unique; **devenv's is per-Proc**
 (`next_id` restarts at 1 in every `Env`), so two Procs' unrelated variables both
-reported `(0, 1)`. The cache would then serve one Proc the text of another's
+reported the same pair. The cache would then serve one Proc the text of another's
 variable — an I-1 leak out of the one device whose entire premise is that a Proc
 sees only its own environment. `struct Env` now carries a `devno` minted at
 `env_alloc`, stamped onto the walked Spoor by `devenv_walk` (it has to land there:
@@ -3024,6 +3028,13 @@ is a bounded client loop.** There is no third idiom.
    - `renameat`(38) + `renameat2`(276, flags==0 only): two parent splits →
      the native rename mechanics (Linux replace-existing atomicity IS
      `SYS_RENAME`'s documented contract — 1:1).
+   - **(2026-12-22, vote 216)** The three shells share the native whole-path
+     form (`SYS_NAME_IS_PATH`, IDENTITY-DESIGN 9.3.1): one parent resolver, one
+     table of answers for the last component. They answered `EINVAL` for every
+     `.`, `..` and root, and `ENOTDIR` for every rename with an ending `/`,
+     where Linux has `EISDIR` / `EBUSY` / `ENOTEMPTY` and allows a directory's
+     `rename("d/", "e")`; now they answer as Linux does, but for `rmdir("..")`
+     (`EEXIST`).
 
 **Documented degradations (loud or cosmetic, none silent-wrong):**
 - A **dangling** final symlink + `O_CREAT` answers EEXIST where Linux creates
@@ -3837,7 +3848,8 @@ degradation; anything that changes what the guest can *reach* is not, and is OUT
 |---|---|
 | **Memory protection is advisory below `PROT_EXEC`** (§6.21) | Thylacine anonymous memory is always RW/XN and there is no prot-mutation syscall (an I-12 design choice), so a phenotyped `mmap` grants read+write whatever `prot` asks. Guard pages are therefore **not protective**, and a `PROT_READ` mapping is writable. `mprotect` answers `ENOSYS`, which musl anticipates (`mallocng/malloc.c:92`). `PROT_EXEC` is refused outright rather than degraded — that is I-42/`CAP_JIT` territory. Self-harm only: the pages are the guest's own. **ENDED at B-1a (landed 2026-09-23): `burrow_protect` (ARCH §6.5) makes the mint exact and 226 a translated row — guard pages ARE protective and a `PROT_READ` mapping is read-only under the Linux phenotype now. The row stays as the record of the degradation and its sanction.** |
 | **`exit(N)` is boolean** (task #91) | Any nonzero status reports 1, a Thylacine-wide v1.0 property (`sys_exit_group_handler` collapses to `exits("fail")`). A shell reading `$?` in a container sees 0-or-1 |
-| **`lseek` on a non-seekable fd reports `EPERM`, not `ESPIPE`** (V-8 F1, tasks #100/#106) | The refusal is CORRECT — a pipe, socket or `/proc` file is not seekable and the call must fail — but the code naming it is wrong. `T_E_SPIPE` (29) is not in the errno registry and appending one is signoff-bearing, so `sys_lseek_handler`'s non-seekable arm still returns a bare `-1`, which stock musl's `__syscall_ret` reads as `errno = 1` = `EPERM`. Substituting `EINVAL` would be the "differently wrong" answer #100 explicitly declined: a caller that special-cases `ESPIPE` (the standard "this stream is not seekable, fall back to reading forward" idiom) sees a permission error instead and may report it as one. `pread`/`pwrite` carry the same residual in `spoor_read_common`/`spoor_write_common` but are not table rows yet, so today only `lseek` is reachable from a guest. Every OTHER error on the T1 byte-I/O surface names itself correctly as of #100 |
+| **`lseek` on a non-seekable fd reports `EPERM`, not `ESPIPE`** (V-8 F1, tasks #100/#106) | The refusal is CORRECT — a pipe, socket or `/proc` file is not seekable and the call must fail — but the code naming it is wrong. `T_E_SPIPE` (29) is not in the errno registry and appending one is signoff-bearing, so `sys_lseek_handler`'s non-seekable arm still returns a bare `-1`, which stock musl's `__syscall_ret` reads as `errno = 1` = `EPERM`. Substituting `EINVAL` would be the "differently wrong" answer #100 explicitly declined: a caller that special-cases `ESPIPE` (the standard "this stream is not seekable, fall back to reading forward" idiom) sees a permission error instead and may report it as one. `pread`/`pwrite` carry the same residual in `spoor_read_on`/`spoor_write_on` but are not table rows yet, so today only `lseek` is reachable from a guest. Every OTHER error on the T1 byte-I/O surface names itself correctly as of #100 |
+| **`recvmsg` with more than 1024 entries reports `EINVAL`, not `EMSGSIZE`** (B-3k) | The refusal is Linux's, its name is not: 90 is not in the errno registry and appending one is signoff-bearing. `readv` and `writev` answer `EINVAL` on Linux too |
 | **`/proc/self` names the mounter** (task #90) | The per-container diorama reports `viv` rather than the reading Proc |
 | **A handler's `ucontext` carries no FPSIMD record** (§6.22, task #96) | **NARROWED at V-8 -- the register corruption it used to describe is FIXED.** Note delivery now saves and restores Q0-Q31 + FPSR + FPCR around a handler (`fp_save_area`/`fp_restore_area`, a 520-byte block on `struct Thread`), so a handler may use floating point and autovectorised routines freely and the interrupted computation resumes intact. This was never an authority question -- the registers are the Proc's own -- but it was silent data corruption, PRE-EXISTING on the native note path and made reachable by ordinary compiled C once the phenotype landed. What REMAINS degraded is only the *reporting*: the frame's `_aarch64_ctx` chain is still terminated immediately rather than carrying an `fpsimd_context`, so a guest that walks `__reserved` looking for its FP state is told the record is absent rather than being handed one. Absent-and-honest, not present-and-wrong; and the state itself is now genuinely preserved underneath |
 | **`siginfo` carries the signal number only** (§6.22) | `si_signo`/`si_errno`/`si_code` are filled and the `_sifields` union is zeroed, with `si_code = SI_KERNEL` -- the one value that claims nothing about the union. A note carries a 16-byte name and one u32 arg, so `si_pid`, `si_uid`, `si_status` and `si_addr` have no source. Queued `siginfo` is the Tier-2 item §5.4 already names |
@@ -3856,7 +3868,7 @@ degradation; anything that changes what the guest can *reach* is not, and is OUT
 | **~~`ppoll` with a `sigmask` is refused~~** (§5.5.4, V-5c; lifted by operator vote 28, 2026-11-04) | It was refused because doing the swap non-atomically would re-open the race the caller chose ppoll to close. `SYS_NOTE_WAIT`'s core does it atomically. It was: `ENOSYS` rather than an approximation; only a program using ppoll *for its signal semantics* was |
 | **~~`pselect6` with a `sigmask` is refused~~** (§5.5.4, V-5c-2; lifted by operator vote 28, 2026-11-04) | Same reason as `ppoll`'s. The sixth argument is a POINTER to `{ss, ss_len}`, since aarch64 caps a syscall at six registers, and it is now read. It was: a non-NULL pair declined without being dereferenced |
 | **A set `exceptfds` bit is refused** (§5.5.4, V-5c-2) | Native poll has no `POLLPRI`: the requestable set is `(POLLIN\|POLLOUT)`, full stop. Dropping the bit silently — what pouch's userspace `select` does (task #99 F-b) — turns a *pure* `exceptfds` wait into an infinite block rather than an error, and mapping it to `POLLIN` would report ordinary data as an exception. A NULL or all-zero `exceptfds` is not a request and passes through |
-| **More than 64 CONTRIBUTING fds is refused** (§5.5.4, V-5c-2) | `POLL_MAX_NFDS` bounds the pollfd ARRAY. Note this is a bound on the *count*, not on fd *values*: a `select` over fds 200 and 201 is two pollfds and is fine. (pouch's `select` caps the wrong axis and returns `EBADF` for any fd ≥ 64 — task #99 F-a) |
+| **~~More than 64 CONTRIBUTING fds is refused~~** (§5.5.4, V-5c-2; lifted 2026-12-22) | `POLL_MAX_NFDS` is the number of descriptors a Proc can have, so a `select` cannot name too many and only a `ppoll` array longer than that is `EINVAL`, which is Linux's answer past `RLIMIT_NOFILE` |
 | **An `nfds` above the fd table is CLAMPED, not refused** (§5.5.4, V-5c-2) | Which is Linux's own `if (n > max_fds) n = max_fds`. A bit above the table names an fd that cannot exist, so it is simply not scanned. A bit *below* the clamp naming no open handle still becomes `POLLNVAL` → `EBADF`, which is also Linux |
 | **`pipe2` admits `{0, O_CLOEXEC}` and nothing else** (#155) | `O_NONBLOCK` and `O_DIRECT` are flags Linux's `pipe2` genuinely accepts, and both answer `ENOSYS` here — devpipe has no non-blocking read and no packet framing, so admitting either would tell a guest something false about the pipe it just received. An allow-list rather than a deny-list, for the reason V-2d's `mmap` recorded: aarch64 defines flags a deny-list admits by omission. The two admitted values are not a conservative subset — they are what the gate's own busybox issues, measured off the binary (four sites through musl's `pipe()` with a hardcoded `mov x1, #0`, two through `pipe2()` with `mov w1, #0x80000`), and on aarch64 there is no legacy `pipe` number to reach instead |
 | **`dup3` / `dup` / `F_DUPFD` of a socket ALIAS the row (#157 retired 2026-09-01; the socktab-across-images vote)** | `dup2(sockfd, 0)` — the inetd idiom — works: the target number gets its OWN copy of the socket's `(proto, N, state)` row with a fresh epoch (`viv_socktab_alias`), `fork` copies the table (`viv_socktab_fork_*`, snapshotted inside the handle copy's lock hold), and `close` of an alias drops only its own row. What stays DEGRADED, and is now a statement rather than a decline: two aliases are two independent state machines over one connection — a `connect` through alias A advances A's row and swaps A's handle `ctl`→`data` while B still names `ctl` and still reads FRESH (the Plan 9 APE per-process rock; Linux shares one file description, so a state change through one alias is visible through all). Every fork shape that occurs (accept-then-fork, prefork accept, dup2 onto 0/1) works under the copy; only a program that mutates a socket's state through one alias and then acts on that state through another diverges. The faithful resolution is a refcounted socket OBJECT that an fd names and that indirects ctl-or-data itself (the design memo's option C) — the same object #98's Spoor-holding poll core wants; it is the DEGRADED tier's proper close and is recorded here, not built. |

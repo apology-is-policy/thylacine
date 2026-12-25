@@ -82,6 +82,13 @@ struct Thread;
 // it is never derived onto an existing mapping, whose leaves were charged.
 #define VMA_FLAG_PAYER   (1u << 3)
 
+// VMA_FLAG_WHOLE (I-32): this VMA maps an eager block whose pages the space paid for,
+// all of them, though no record on the Burrow names it: a fork's child, which shares the
+// block its parent's record names, and an executable's segment. A cut copies it, a
+// clone sets it anew, and the range detach gives the block's pages back with the space's
+// last mapping of it, whoever holds the block by a handle: such a mapping can never be
+// written, and a ring registers only what can, so the handle is not this space's.
+#define VMA_FLAG_WHOLE   (1u << 4)
 
 // The permission CEILING (B-1a; ARCH 6.5 "The permission ceiling"; I-12): bits
 // 8..10 of `flags` hold the VMA_PROT_* set this mapping may never be raised past.
@@ -99,12 +106,11 @@ struct Thread;
 // when its CEILING excludes WRITE, since the current prot can be raised back.
 //
 // Lives in `flags` so struct Vma stays 64 bytes. The low bits below it are the
-// mapping's STATE (shared-in, COW, private ring); the D-3b split's "no flags" refusal reads
-// the state bits only (VMA_FLAG_STATE_MASK).
+// mapping's STATE (VMA_FLAG_STATE_MASK).
 #define VMA_FLAG_MAX_SHIFT  8
 #define VMA_FLAG_MAX_MASK   (7u << VMA_FLAG_MAX_SHIFT)
 #define VMA_FLAG_STATE_MASK (VMA_FLAG_SHARED_IN | VMA_FLAG_COW | VMA_FLAG_PRIVATE_RING | \
-                             VMA_FLAG_PAYER)
+                             VMA_FLAG_PAYER | VMA_FLAG_WHOLE)
 
 // VMA_MAGIC at offset 0 — SLUB freelist clobber defense (mirrors
 // struct Proc / struct Thread / struct Burrow / struct Handle pattern).
@@ -135,13 +141,27 @@ _Static_assert(__builtin_offsetof(struct Vma, magic) == 0,
 // The descriptor of a mapping whose Burrow names its futexes (Burrow.futex_id): the
 // same, with a second pair of links, which join a space's few such mappings so that a
 // futex call searches those and not the whole space. vma_alloc chooses by the Burrow,
-// so a Vma of such a Burrow is always one of these; every other mapping keeps to one
+// so a Vma of such a Burrow is always one of these; an ordinary mapping keeps to one
 // cache line. The links are part of the descriptor because a mapping can be cut in two
 // where nothing may fail.
 struct KeyedVma {
     struct Vma       v;
     struct KeyedVma *knext;
     struct KeyedVma *kprev;
+};
+
+// The descriptor of a mapping of an eager block (BURROW_TYPE_ANON, fixed at the block's
+// birth): the same, and a place in the ring of this space's pieces of that block, in the
+// order of their addresses. They are one mapping that a detach or a protect cut: nothing
+// maps a block into a space twice, but as somebody's share, which cannot be cut and so
+// stands alone. So a mapping that goes knows without a search whether it is the space's
+// last, which gives back what the space paid for the block (I-32), and a clone knows the
+// first, for which the child pays. Under as->lock, as the list is.
+struct BlockVma {
+    struct Vma       v;
+    struct BlockVma *bnext;     // itself, when it is the only one
+    struct BlockVma *bprev;
+    struct BlockVma *twin;      // the child's, while addrspace_clone makes it; else NULL
 };
 
 // What `v` was counted for against its space's shared-in limit, and so what its
@@ -314,9 +334,10 @@ void vma_drain(struct Proc *p);
 // anon region's pages are one block and go with its LAST mapping: a whole
 // mapping that goes settles the region's charge record inside its own drop
 // (AS-R9), matched against `as`: it claims and refunds iff that drop freed the
-// pages or the region survives only in another Proc (shared out), and
-// otherwise leaves the record for the drop that does end it (#130/#131). A
-// trimmed eager mapping refunds nothing -- its pages are still
+// pages or no other mapping of `as` names them and the region survives only in
+// another space, and otherwise leaves the record for the drop that does end it
+// (#130/#131). A space that paid without a record (VMA_FLAG_WHOLE) is refunded by the
+// same rule. A trimmed eager mapping refunds nothing -- its pages are still
 // allocated. A SHARED_IN mapping that goes whole uncharges the shared-in budget
 // for its span; a guard goes with no accounting at all; a DMA / MMIO / HOSTMEM
 // window's pages are the device object's.
@@ -433,6 +454,17 @@ bool vma_range_is_mapped_in(struct AddrSpace *as, u64 lo, u64 hi);
 // mapping of a private image (VMA_FLAG_PAYER) refunds no leaf: none was
 // charged (vote 118).
 long vma_uninstall_range_in(struct AddrSpace *as, u64 lo, u64 hi);
+
+// The space has paid for the whole eager block that the mapping at `vaddr` names.
+// CALLER holds as->lock, or a space nobody else has.
+void vma_paid_whole_in(struct AddrSpace *as, u64 vaddr);
+
+// For addrspace_clone, of a mapping of an eager block: whether it is the first of its
+// space's pieces; to put the child's piece `nv` in the child's ring, piece after piece in
+// the order of the addresses; and to forget the child's again, whatever became of it.
+bool vma_block_first(const struct Vma *v);
+void vma_block_cloned(struct Vma *v, struct Vma *nv);
+void vma_block_clone_done(struct Vma *v);
 
 // Vote 118. vma_payer_mark_fresh: `v` was just allocated and holds no
 // leaf; flag it if it maps a private image into that image's payer `as`.

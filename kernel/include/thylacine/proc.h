@@ -184,8 +184,10 @@ u32 proc_thread_budget_hard_max(void); // = capacity_pool_pages() / THREAD_POOL_
 // build workloads (84% of ops run at in-flight depth 1) while bounding
 // the order-5 heap a Proc's BLOCKED ops can pin (a held-open pipe / idle
 // socket / hung server holds its bounce for the block's duration) at
-// 64x below the unbudgeted threads x SYS_RW_MAX. Over-budget ops degrade
-// to the 4-KiB stack tier -- shorter, never failed.
+// 64x below the unbudgeted threads x SYS_RW_MAX. An op past the budget takes its
+// block out of the user pool; if that refuses too, a file's op goes on with the
+// 4-KiB stack tier (shorter, never failed) and a conversation's, whose bytes may
+// be one datagram, is refused with ENOMEM.
 #define PROC_BOUNCE_MAX (512u * 1024u)
 #define PROC_CHILD_MAX  256
 // PROC_VMA_MAX -- live VMAs (the I-32 FOURTH axis; overcommit, ARCH section 6.5).
@@ -194,7 +196,8 @@ u32 proc_thread_budget_hard_max(void); // = capacity_pool_pages() / THREAD_POOL_
 // lazy reservation (SYS_BURROW_ATTACH_LAZY -- uncharged at attach) reopens a
 // VMA-slab DoS this axis closes. Charged at vma_insert / uncharged at vma_remove_in,
 // both under p->as->lock; TCB-exempt. 65536 * sizeof(struct Vma) (64 B) = 4 MiB of
-// Vma slab is the per-Proc ceiling (5 MiB if every one is a struct KeyedVma).
+// Vma slab is the per-Proc ceiling (5 MiB if every one is a struct KeyedVma, 5.5 if a
+// struct BlockVma).
 #define PROC_VMA_MAX    65536u
 // PROC_SHARED_MAP_MAX_PAGES -- cross-Proc shared-in mappings (G-2; the I-32
 // FIFTH axis; TAPESTRY.md §18.12 R2-F3). burrow_share_into maps ANOTHER Proc's
@@ -1050,6 +1053,15 @@ struct Proc {
     // copies the parent's, SYS_UMASK exchanges it. Atomic (proc_umask /
     // proc_umask_exchange): any thread may exchange it while another creates.
     u32                umask;
+
+    // I-32: pages of the user pool that this Proc's calls hold while they sleep
+    // (proc_call_alloc): a transfer's stage past the bounce budget, poll's arrays, what a
+    // spawn, an exec or a walk keeps of its arguments and answers.
+    // At most page_budget, and a count of its own: a Proc that has used up its
+    // memory must still be able to read, write and close. __atomic, no lock. An
+    // exempt Proc's are not counted. KP_ZERO-fresh, never rfork-inherited.
+    u32                call_pages;
+
     // What the threads thread_reap_dead has freed leave behind, so the Proc's
     // on-CPU time (proc_cpu_ns) and its kernel-stack watermark
     // (proc_kstack_peak, ARCH 8.12: the deepest any of its threads EVER
@@ -1097,6 +1109,12 @@ struct Proc {
     // The record this Proc's fid slots are charged to (ARCH 21.12 part 5), made
     // at its first walk (proc_fid_payer). Holds a reference, released at proc_free.
     struct FidPayer *fid_payer;
+
+    // exec's turn (I-32): the thread that builds this Proc's next image, or NULL, and
+    // those that wait for it. Taken by compare-and-swap (proc_exec_turn_take), compared
+    // and never dereferenced.
+    struct Thread          *exec_builder;
+    struct poll_waiter_list exec_waiters;
 };
 
 #define BIRTH_HOLD_NONE    0u
@@ -1424,6 +1442,12 @@ bool proc_may_create_srv_registry(const struct Proc *p);
 // never cleared: a root that it takes later from a directory it holds changes nothing here.
 #define PROC_FLAG_CONFINED           (1u << 26)
 
+// The server of a user's home: a login's child that took a user's identity with the right to
+// post a service and leads no session (proc_spawn_identity). The end of the machine spares it,
+// since the ended programs still write through it as their files close. A mark, because its
+// login may die before it. One-way; not inherited.
+#define PROC_FLAG_HOME_SERVER        (1u << 27)
+
 // ARCH 8.8.2 (vote 35): a death a terminate latch began is committed. Set once,
 // by the compare-and-swap in thread_die_pending that also leaves armed only the
 // latch it acted on, which names the note (notes_death_committed); never cleared.
@@ -1463,8 +1487,9 @@ bool proc_may_create_srv_registry(const struct Proc *p);
      PROC_FLAG_EXIT_CLOSE_FORCED | PROC_FLAG_EXIT_CLOSING | PROC_FLAG_MAIN_TID | \
      PROC_FLAG_MAY_RAISE_THREAD_BUDGET | PROC_FLAG_SESSION_REGISTRY | \
      PROC_FLAG_USR1_TERMINATE_PENDING | PROC_FLAG_USR2_TERMINATE_PENDING | \
-     PROC_FLAG_NOTE_TABLE | PROC_FLAG_TERMINATE_COMMITTED)
+     PROC_FLAG_NOTE_TABLE | PROC_FLAG_TERMINATE_COMMITTED | PROC_FLAG_HOME_SERVER)
 _Static_assert(__builtin_popcount(PROC_FLAGS_ALL) ==
+    __builtin_popcount(PROC_FLAG_HOME_SERVER) +
     __builtin_popcount(PROC_FLAG_NODUMP) + __builtin_popcount(PROC_FLAG_NOTRACE) +
     __builtin_popcount(PROC_FLAG_MLOCKED) + __builtin_popcount(PROC_FLAG_CONSOLE_ATTACHED) +
     __builtin_popcount(PROC_FLAG_MAY_POST_SERVICE) + __builtin_popcount(PROC_FLAG_LEGATE_ROOT) +
@@ -1496,8 +1521,9 @@ _Static_assert(__builtin_popcount(PROC_FLAGS_ALL) ==
 // message prose carries only each field's landing RATIONALE. Absolute offsets
 // were deliberately stripped from that prose -- duplicating the number in a
 // comment is what made it go stale here in the first place.
-_Static_assert(sizeof(struct Proc) == 528,
- "struct Proc size: the fid share appended fid_payer (a pointer) after account: "
+_Static_assert(sizeof(struct Proc) == 552,
+ "struct Proc size: exec's turn appended exec_builder (a pointer) and exec_waiters (a "
+ "16-byte list): 528 -> 552. Before that: the fid share appended fid_payer (a pointer) after account: "
  "520 -> 528. Before that: MM-1 appended account (a pointer) after M8's creation mask "
  "(umask u32, padded to the next 8-byte boundary): 504 -> 520. Before that: "
  "the poll hook chunk appended child_owed (a 32-byte "
@@ -1647,8 +1673,10 @@ _Static_assert(__builtin_offsetof(struct Proc, umask) == 424,
  "M8's creation mask appends after D7's 16-byte posting ledger; the thread "
  "reap's block follows it at the next 8-byte boundary.");
 _Static_assert(__builtin_offsetof(struct Proc, reaped_run_ns) == 432,
- "the thread reap's block starts at the 8-byte boundary after umask; the "
- "4 bytes between them are pad.");
+ "the thread reap's block starts at the 8-byte boundary after umask and "
+ "call_pages.");
+_Static_assert(__builtin_offsetof(struct Proc, call_pages) == 428,
+ "call_pages fills the 4 bytes after umask: no growth, nothing moves.");
 // CL-5 page_budget, placed by the aux-2 merge. On main it sat at 392 in a
 // 400-byte Proc; aux's L-1 had moved the whole address-space block OUT of Proc
 // (pgtable_root, vma_lock, vma_count, page_count, shared_map_pages,
@@ -1765,6 +1793,21 @@ void proc_free(struct Proc *p);
 //   principal_id is immutable on a running Proc, so a plain read is sound. A
 //   NULL p is treated as non-exempt (fail-closed).
 bool proc_resource_exempt(const struct Proc *p);
+
+// Kernel memory that a call of p's holds while it may sleep: a kmalloc_user block of n
+// bytes, counted on p->call_pages for as long. NULL, with nothing held or counted, when
+// p's calls hold page_budget already or the pool or the buddy refuses. The free is told
+// the same n; NULL is no block.
+// proc_call_try is for a call that can do without: a buddy with no such block
+// refuses at once (KP_NOWAIT).
+void *proc_call_alloc(struct Proc *p, size_t n);
+void *proc_call_try(struct Proc *p, size_t n);
+void  proc_call_free(struct Proc *p, void *block, size_t n);
+
+// The same count for memory that a call takes by other means. False, with nothing
+// counted, past page_budget or without a Proc.
+bool  proc_call_charge(struct Proc *p, u32 pages);
+void  proc_call_uncharge(struct Proc *p, u32 pages);
 
 // proc_page_charge / proc_page_uncharge -- the SYS_BURROW_ATTACH anon-page
 //   counter. The CALLER MUST HOLD p->as->lock (the lock that serializes the
@@ -2238,7 +2281,8 @@ void proc_group_terminate(struct Proc *p, int sig, const char *msg);
 // records no signal: its callers (SYS_EXIT_GROUP) are exits.
 void proc_group_terminate_code(struct Proc *p, int code, const char *msg);
 
-// A kill (SYS_POSTNOTE "kill", the /proc/<pid>/ctl kill verb):
+// A kill (SYS_POSTNOTE "kill", the /proc/<pid>/ctl kill verb, a second
+// proc_sessions_close):
 // proc_group_terminate(p, "killed"), and when p is already terminating -- its
 // group exiting, or its last thread in the final close -- it also
 // forces p's final close (ARCH 7.9.1 part B; PROC_FLAG_EXIT_CLOSE_FORCED),
@@ -2250,6 +2294,18 @@ void proc_group_kill(struct Proc *p);
 
 // LINEAGE L-2 (docs/LINEAGE.md section 5.2, I-44): execve's address-space swap.
 //
+// proc_exec_turn_take -- the right to build a new image for `p`, one thread at a time
+// (I-32), as Linux's cred_guard_mutex gives it: the image is charged to a space of its
+// own with the whole page budget, and it is built asleep on the file's server, so threads
+// building at once would each hold a budget. Taken once the program is found, given back
+// when the load or the claim fails and after the swap. 0, or -T_E_INTR for a thread that
+// is dying: an exec that got its image ends the ones that wait. A caught note does not
+// end the wait, as it ends no other wait of an exec. A thread that serves the file
+// another one executes must not exec meanwhile: it would wait for its own answer, until
+// the Proc is killed (Linux's would too).
+int  proc_exec_turn_take(struct Proc *p);
+void proc_exec_turn_give(struct Proc *p);
+
 // proc_exec_claim -- exec's claim on `p` (ARCH 7.3.3, LINEAGE L-2b), taken by
 // the calling thread once its new image has loaded: dooms every other thread
 // of `p`, wakes them as group termination does, and sleeps until the caller
@@ -3030,8 +3086,8 @@ bool proc_peer_snapshot_by_stripes(u64 stripes, caps_t *caps_out,
 // proc_apply_identity — overwrite `p`'s durable identity with the given
 // principal_id / primary_gid / supplementary gids. The ONLY function that
 // mutates a Proc's identity after proc_init/rfork (which set it via
-// stamp/inherit). Called from the spawn thunk BEFORE userland_enter, only
-// after the parent verified CAP_SET_IDENTITY + value bounds. Copies the
+// stamp/inherit). proc_spawn_identity below is its one caller, in the spawn
+// thunk BEFORE userland_enter, only after the parent verified CAP_SET_IDENTITY + value bounds. Copies the
 // first `supp_gid_count` gids and zeroes the tail so no stale inherited
 // gid survives past the count. Extincts on a kernel-internal contract
 // violation (the caller should already have gated these): a NULL/corrupted
@@ -3041,7 +3097,15 @@ bool proc_peer_snapshot_by_stripes(u64 stripes, caps_t *caps_out,
 // pre-validates real ids / NONE). Supplementary-gid VALUES are the caller's
 // (the spawn gate's) responsibility -- this site bounds the count only.
 // Confers NO caps (I-22).
+#ifdef KERNEL_TESTS
 void proc_apply_identity(struct Proc *p, u32 principal_id, u32 primary_gid,
+                         const u32 *supp_gids, u8 supp_gid_count);
+#endif
+
+// proc_spawn_identity -- proc_apply_identity for a child that is being spawned, called by the
+// thunk after the child's perms are stamped. False, and nothing stamped, once the machine is
+// closing: no program starts as a user then, and the caller ends the child.
+bool proc_spawn_identity(struct Proc *p, u32 principal_id, u32 primary_gid,
                          const u32 *supp_gids, u8 supp_gid_count);
 
 // Set seal bits (PROC_FLAG_NODUMP and/or PROC_FLAG_NOTRACE; zero bits, or any other
@@ -3231,8 +3295,32 @@ bool proc_may_raise_thread_budget(const struct Proc *p);
 // SPAWN_PERM_SESSION_HANGUP in the spawn thunk (after proc_setsid makes the
 // child a session leader). One-way, idempotent, never propagated by rfork.
 // Fail-loud on NULL/corrupt/non-ALIVE (a trust-conferring stamp on a live
-// child, like proc_mark_may_post_service).
-void proc_arm_session_hangup(struct Proc *p);
+// child, like proc_mark_may_post_service). False, and nothing stamped, once the
+// machine is closing: the caller's child then leads no session and must not run.
+bool proc_arm_session_hangup(struct Proc *p);
+
+// The end of the machine, as the sessions see it (docs/POWER-DESIGN.md).
+enum sessions_end {
+    SESSIONS_OPEN = 0,
+    SESSIONS_END_OFF,
+    SESSIONS_END_REBOOT,
+};
+
+// proc_sessions_close -- from here no program starts as a user, and every login
+// session ends, with every other process of a user's but the servers of the users'
+// homes. The first caller's `end` stands; a later call ends what is there still,
+// and forces the last close of a program that waits in it.
+void proc_sessions_close(enum sessions_end end);
+enum sessions_end proc_sessions_end(void);
+
+// The logins that have a child, and the servers of homes whose login has died. A
+// login has a child from the moment it starts the home's server until it has
+// unmounted the home and reaped it. Walks the process table.
+u32 proc_sessions_left(void);
+
+#ifdef KERNEL_TESTS
+void proc_sessions_reopen_for_test(void);
+#endif
 
 // proc_spawn_budget_resolve -- the single authority decision for a spawn's
 // requested page_budget. `req` is the caller's ABI field: 0 means "inherit"

@@ -52,6 +52,7 @@ use core::time::Duration;
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
 use libthyla_rs::env;
+use libthyla_rs::err::Error;
 use libthyla_rs::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream, WeftFlow};
 use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
 use libthyla_rs::thread;
@@ -241,11 +242,8 @@ fn m2_throughput(total: u64) -> Result<(), &'static str> {
 
     let mut client = TcpStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, M2_PORT))
         .map_err(|_| "connect")?;
-    // netd's data write is non-blocking: a full 4 KiB send window returns a
-    // 0-count Rwrite (NOT a deferred reply), so a bulk sender must wait for
-    // POLLOUT on the QTPOLL `ready` sibling (net-6b) before retrying. This is
-    // the realistic streaming path -- the poll-per-window cost IS part of the
-    // throughput M2 measures.
+    // The sender polls for POLLOUT itself instead of waiting in the write, so that
+    // the time the data takes and the time spent waiting are told apart.
     let ready = client.ready_fd().map_err(|_| "ready fd")?;
     let ready_raw = ready.as_raw_fd();
     let mut ps = PollSet::new();
@@ -266,11 +264,11 @@ fn m2_throughput(total: u64) -> Result<(), &'static str> {
         let mut stalls = 0u32;
         while off < take {
             let op_t = Instant::now();
-            let r = client.write(&scratch[off..take]);
+            let r = client.try_write(&scratch[off..take]);
             send_us += op_t.elapsed().as_micros() as u64;
             ops += 1;
             match r {
-                Ok(0) => {
+                Err(Error::WouldBlock) => {
                     stall_count += 1;
                     let poll_t = Instant::now();
                     // Window full: block on POLLOUT until the server drains.
@@ -579,9 +577,10 @@ fn connect_with_admission(addr: SocketAddrV4) -> Result<TcpStream, &'static str>
                 }
                 return Ok(stream);
             }
-            Err(libthyla_rs::err::Error::NoMemory) => {
+            // No slot is ENOMEM, no transport ENOBUFS.
+            Err(libthyla_rs::err::Error::NoMemory | libthyla_rs::err::Error::Other(105)) => {
                 if refused == 0 {
-                    t_putstr("netperf: admission resource exhaustion (ENOMEM); waiting for transport retirement\n");
+                    t_putstr("netperf: admission resource exhaustion; waiting for transport retirement\n");
                 }
                 refused += 1;
                 if start.elapsed() >= Duration::from_secs(35) {
@@ -850,8 +849,8 @@ fn m6_throughput(addr: SocketAddrV4, total: u64) -> Result<(), &'static str> {
         let mut off = 0usize;
         let mut stalls = 0u32;
         while off < take {
-            match client.write(&scratch[off..take]) {
-                Ok(0) => {
+            match client.try_write(&scratch[off..take]) {
+                Err(Error::WouldBlock) => {
                     let woke = ps
                         .poll(PollTimeout::Millis(M6_POLL_MS))
                         .map(|r| r.into_iter().any(|e| e.is_writable()))

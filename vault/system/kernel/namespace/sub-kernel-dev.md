@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md section 9.2"]
 created: 2026-08-03
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## The handover slot (FT-3a3, 2026-12-15)
 
@@ -116,12 +116,13 @@ open stashes it on the Spoor and the two open call sites -- stalk's resolver
 tail and the single-hop `SYS_WALK_OPEN` -- read it back through this one
 dispatcher. It switches on the Spoor's Dev char: `dev9p` carries the server's
 bounded `Rlerror` ecode, `devsrv` carries a refused connect (`T_E_ACCES`, the
-connect gate -- [[sub-kernel-devsrv]]). Every other Dev has no channel and reads
+connect gate -- [[sub-kernel-devsrv]]), and `devctl` answers `T_E_ACCES` for `/ctl/power`,
+the one leaf that it refuses ([[sub-kernel-devctl]]), and -1 for the others. Every other Dev has no channel and reads
 -1, which the call sites render as the generic EIO -- the pre-existing
 behaviour, unchanged.
 
 Dispatch is on `dc`, not on probing each Dev's `aux`, and that is deliberate:
-both channels hang off `aux`, so a Spoor of the wrong Dev must never be coerced
+the first two channels hang off `aux`, so a Spoor of the wrong Dev must never be coerced
 into the wrong private struct. Each accessor re-checks its own Dev char and
 magic behind this. Read it ONLY after an open returned NULL, and BEFORE the
 Spoor is clunked -- a clunk frees the Dev-private struct holding the cause.
@@ -142,20 +143,21 @@ extern struct Dev *bestiary[];                     // BESTIARY_MAX + 1, NULL-ter
 extern struct Walkqid dev_walk_attrs_unsupported;  // address-compared sentinel
 ```
 
-`dev_register` does not return errors — every rejection is an
+`dev_register` gives the Dev its device number (`Dev.devno`, which its Spoors carry unless an
+attach gives them one of their own). It does not return errors — every rejection is an
 extinction: a NULL Dev, a `dc` collision, a `name` collision, a full
 bestiary, a `.wstat_native` slot on a Dev that does not set
 `.perm_enforced`, or a partial remote-readiness triple. The last two
 are structural gates rather than hygiene checks, and the first of them
 is the most interesting line in the file (Mechanism).
 
-**Sixteen of the 46 slots are mandatory; thirty are NULL-permitted.**
+**Sixteen of the 47 slots are mandatory; thirty-one are NULL-permitted.**
 The optional set is `stat_native`, `wstat_native`, `walk_attrs`,
 `open_cached`, `fsync`, `fsync_report`, `readdir`, `rename`, `unlink`,
 `readlink`, `remote`, `poll`, the remote-readiness triple `poll_snapshot` /
 `poll_snapshot_release` / `poll_arm`, and the slots their own sections give:
 the five lock slots, `wstat_bind`, `fd_close`, `lock_held`, `held_pages`,
-`offer_kind`, `offers`, `read_now`, `write_now`, `content_versioned` and `handover` (`dev.vtable_slot_coverage` asserts the sixteen). A NULL slot has a defined meaning per slot, and the
+`offer_kind`, `offers`, `read_now`, `write_now`, `content_versioned`, `stored` and `handover` (`dev.vtable_slot_coverage` asserts the sixteen). A NULL slot has a defined meaning per slot, and the
 meanings are not uniform: a NULL `poll` (with no triple) means ALWAYS
 READY (the POSIX-correct answer for a regular file), while a NULL
 `fsync` or `readdir` makes its syscall answer -T_E_OPNOTSUPP, a NULL
@@ -340,6 +342,16 @@ phenotype maps executables through the mapping cores. `dev.mapping_is_opt_in`
 holds the registered set to exactly dev9p and devramfs, holds that no Dev
 outside it answers `content_versioned`, and that devramfs files answer yes.
 
+`stored` (B-3k audit R2K-1, 2026-12-23) answers per file whether its bytes are there to
+be read, stored or made up by the kernel: a read of it never makes the caller wait and may end short at a page's or a message's
+end. A user's read of such a file goes on until it has all it asked for or gets
+nothing ([[sub-kernel-syscall-dispatch]]). NULL means no: the read is one question.
+devramfs answers yes; dev9p yes for a plain file of a session that versions content, no
+for a directory, a `QTPOLL` file and every file of a server that streams (netd, ptyfs).
+It is not `seekable` by another name: every dev9p file is that, a terminal among them.
+`/dev/zero`, `full`, `random` and `urandom` answer yes, in [[sub-kernel-devdev]] and as
+Devs of their own (`dev_all_stored`); `dev.mapping_is_opt_in` holds that nobody else does.
+
 `whole_messages` (2026-12-22) says that a write to this Dev's files is one message and a
 read returns bytes of one, so a call's length is part of its meaning. The syscall layer
 shortens a byte stream's call when it has no kernel buffer; on such a file it answers
@@ -347,12 +359,13 @@ shortens a byte stream's call when it has no kernel buffer; on such a file it an
 read is staged as one of that size. Opt-in, and only [[sub-kernel-hypha]] sets it
 (`hypha.whole_messages_is_opt_in`). `dev_register` refuses it beside `seekable`, which is
 what lets the positioned calls shorten without asking. The Dev's largest message must be
-under `SYS_RW_MAX`: a longer write is clamped to that and must still be refused.
+under `SYS_RW_MAX`, the most one step of a call moves: a longer write arrives as a first
+step of that size and must be refused.
 
 `read_now` and `write_now` (2026-12-22) are `read` and `write` for a handle that does not wait:
 `-T_E_AGAIN` where the others sleep. A Dev that has them keeps "do not wait" for each handle
 ([[sub-kernel-handle]], `nowait[]`) and never reads `CNONBLOCK`, because processes that share one
-of its files need not trust each other. The syscall layer chooses the pair (`rw_file_read`,
+of its files need not trust each other. The syscall layer chooses the pair (`rw_file_read_at`,
 `rw_file_write`). `dev_register` refuses one without the other. Only the hypha has them.
 
 `bestiary[]` is `BESTIARY_MAX + 1` (33) pointers with a NULL sentinel
@@ -404,8 +417,11 @@ Two disciplines, split by who is at fault:
   reports errnos goes through `dev_walk` or `dev_walk_attrs`, which clear the slot,
   call the vtable and hand the reason through `*why` (0: a plain miss), ahead of any
   cleanup that could walk again. Per thread rather than an out-param on the vtable:
-  only dev9p has a reason, every other Dev would carry a parameter it ignores, and a
-  caller that skips the wrapper keeps today's miss, which fails safe. A value the Dev
+  dev9p has many reasons and every other Dev one, no memory, which is recorded where the
+  memory is asked for (`walkqid_alloc`, and the private structs of /cap's
+  leaves and /srv's services), so a new Dev need not think of it. `spoor_clone` records
+  nothing: `open_cached` clones too, and a reason there would end an open that the walk
+  can still do; the resolver's own clones say `ENOMEM` themselves. A value the Dev
   passes is bounded by `stalk_err_code`: `-1` and anything outside `[-4095,-2]` read
   `T_E_IO`. ERRORS.md ER-2. `open_cached` uses the same slot: a NULL after
   `dev_walk_failed` fails the open with that errno, a NULL without it takes the normal

@@ -514,6 +514,7 @@ errno almost always already exists at the failure source — it is only
 | `SYS_WALK_CREATE` | missing parent component | `-T_E_NOENT` (2) |
 | `SYS_WALK_CREATE` | not a directory | `-T_E_NOTDIR` (20) |
 | `SYS_UNLINK` (rmdir) | directory not empty | the server's `ENOTEMPTY` (39), by value: no `T_E_*` names it (#80, below) |
+| `SYS_UNLINK` / `SYS_RENAME` / `SYS_WALK_CREATE` with a whole path (`SYS_NAME_IS_PATH`) | the last component is the root, `.` or `..`, or ends in `/`; the path is empty or too long | IDENTITY-DESIGN 9.3.1's table: `EISDIR`, `EBUSY`, `EINVAL`, `EEXIST`, `ENOTDIR`, `ENOENT`, `-T_E_NAMETOOLONG` (36) |
 | `SYS_FSTAT` / `SYS_*` | bad / wrong-kind handle | `-T_E_BADF` (9) |
 | `SYS_WSTAT` | not the owner (chmod, chown, a time), or no write permission (the touch: both times to "now") | `-T_E_ACCES` (13); the POSIX front ends answer `EPERM` for the owner-only kinds |
 | `SYS_WSTAT` | the Dev has no metadata slot | `-T_E_OPNOTSUPP` (95) |
@@ -581,6 +582,10 @@ trigger surfaces; self + Fable audit before the arc closes):
   `-1`. A
   union keeps Plan 9's skip: a member that cannot answer does not hide a name a
   later member holds, and its cause is reported only when no member holds the name.
+  **A shortage is no such cause (operator vote 230, 2026-12):** `EMFILE`, `ENFILE` and
+  `ENOMEM` say that a member was not asked, so skipping it would answer with a later
+  member's file, and a removal would remove that one. The search, the open and the
+  listing end with that error, whoever ran short, the caller or the member's server.
 - **ER-3** — the rest of the surface: the local-validation `-1` sites
   (`EBADF`/`EINVAL`/`ACCES`/`FAULT`/...) across the syscall families.
   **The four FS name-op handlers LANDED at #80** (`SYS_WALK_OPEN`,

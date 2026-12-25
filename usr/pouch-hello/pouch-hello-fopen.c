@@ -18,12 +18,10 @@
 //   unlink   : unlink() (the unlinkat boundary-line: parent T_OPATH +
 //              SYS_UNLINK) — a re-open must ENOENT.
 //   remove   : remove() on a fresh file — the stdio-facing arm.
-//   tmpfile  : tmpfile() is delete-on-close: three pages round-trip to a
-//              clean EOF over the wire, and the /tmp name is gone after
-//              fclose() and after a child's exit(). (This leg used to claim
-//              "the fid survives the unlink". It does not on this root
-//              filesystem -- Stratum rejects I/O on an unlinked fid -- and
-//              the leg was green only because libc never issued the unlink.)
+//   tmpfile  : tmpfile() has no name from the start, and its file lives as
+//              long as somebody holds it: the stream, a dup() of it after
+//              fclose(), a child it was handed to. A child that dies by
+//              _exit() leaves no name either.
 //   scan     : fscanf over a real FILE, three pushbacks deep (0035): the
 //              read backend must leave the last byte at rpos[-1] or every
 //              pushed-back delimiter is re-read as a stale buffer byte.
@@ -44,6 +42,10 @@
 #define PROBE "/pouch-fopen-probe.txt"
 #define PROBE2 "/pouch-fopen-probe2.txt"
 #define SELF "/bin/pouch-hello-fopen"
+#define TMP_CONTROL "/tmp/tmpfile_control"
+#define TMP_GATE 3
+
+enum { TMP_BYTES = 3 * 4096 + 5 };
 
 extern char **environ;
 
@@ -57,6 +59,20 @@ static int count_tmpfiles(void) {
         if (!strncmp(e->d_name, "tmpfile_", 8)) n++;
     closedir(d);
     return n;
+}
+
+static unsigned char tmp_byte(unsigned i) { return (unsigned char)(i * 131u + 7u); }
+
+// 0 if `fd` reads as the tmpfile legs wrote it, whatever its offset is.
+static int tmp_reads(int fd) {
+    static unsigned char in[TMP_BYTES];
+    size_t got = 0;
+    ssize_t k;
+    while (got < TMP_BYTES && (k = pread(fd, in + got, TMP_BYTES - got, (off_t)got)) > 0)
+        got += (size_t)k;
+    for (unsigned i = 0; i < got; i++)
+        if (in[i] != tmp_byte(i)) return -1;
+    return got == TMP_BYTES ? 0 : -1;
 }
 
 static int fail(const char *leg) {
@@ -128,13 +144,18 @@ static int scan_pass(size_t vsize) {
 }
 
 int main(int argc, char **argv) {
-    // CHILD (self-respawn, the tmpfile exit leg): leave a tmpfile OPEN and return.
-    if (argc >= 2 && !strcmp(argv[1], "tmpleak")) {
-        // 42, not 0: the parent must see that THIS arm ran (argv arrived), not
-        // merely that some run of this binary exited cleanly.
+    // CHILDREN (self-respawn, the tmpfile legs). 42 and 43, not 0: the parent
+    // must see that THESE arms ran (argv arrived), not merely that some run of
+    // this binary exited cleanly.
+    if (argc >= 2 && !strcmp(argv[1], "tmpdies")) {
         FILE *t = tmpfile();
-        if (!t || fputs("left open on purpose\n", t) == EOF) return 2;
-        return 42;
+        if (!t || fputs("left open on purpose\n", t) == EOF || fflush(t)) _exit(2);
+        _exit(42);
+    }
+    if (argc >= 2 && !strcmp(argv[1], "tmpstdin")) {
+        char g = 0;
+        if (read(TMP_GATE, &g, 1) != 1 || g != 'g') _exit(3);
+        _exit(tmp_reads(0) ? 4 : 43);
     }
 
     // create
@@ -220,28 +241,46 @@ int main(int argc, char **argv) {
     if (f || errno != ENOENT) return fail("remove reopen not-ENOENT");
     puts("pouch-hello-fopen: remove OK");
 
-    // tmpfile: delete-on-close (pouch 0036). Three claims, each checked by
-    // COUNTING /tmp/tmpfile_* names rather than by "absent" -- a preserved pool
-    // may carry residue from before the fix, and only growth across THESE calls
-    // is these calls' doing:
-    //   1. the stream WORKS past the page cache: three pages out, back to a clean
-    //      EOF. (The EOF probe is a wire read; on a file already unlinked the
-    //      filesystem refuses it -- which is why upstream's create-then-unlink
-    //      cannot be used here, and what the first version of this fix hit.)
-    //   2. fclose() removes the name.
-    //   3. a stream still open at exit() has its name removed too: a child is
-    //      respawned with "tmpleak", opens a tmpfile and returns from main.
+    // tmpfile: the name goes at creation and the file stays while anyone holds
+    // it (pouch 0036; Stratum T0.28). Names are COUNTED before and after, not
+    // asked for: a preserved pool may carry residue of older images.
+    //   1. the counter sees a tmpfile_* name (a control: a blind counter would
+    //      read "unchanged" on a libc that leaks);
+    //   2. the stream works with no name: three pages out, back to a clean EOF
+    //      (that last read goes over the wire);
+    //   3. a dup() keeps the file past fclose() (GNU make's os_anontmp);
+    //   4. so does a child given it as stdin, which reads after the parent
+    //      closed;
+    //   5. a child that ends by _exit() leaves no name.
     int tmp_before = count_tmpfiles();
     if (tmp_before < 0) return fail("tmpfile opendir /tmp (before)");
+    {
+        int c = open(TMP_CONTROL, O_CREAT | O_EXCL | O_RDWR, 0600);
+        if (c < 0) return fail("tmpfile control create");
+        int n = count_tmpfiles();
+        close(c);
+        if (unlink(TMP_CONTROL)) return fail("tmpfile control unlink");
+        if (n != tmp_before + 1) {
+            printf("pouch-hello-fopen: /tmp tmpfile_* names %d -> %d with one made\n",
+                   tmp_before, n);
+            return fail("the tmpfile counter is blind");
+        }
+    }
     f = tmpfile();
     if (!f) return fail("tmpfile");
     {
-        enum { TMP_BYTES = 3 * 4096 + 5 };
-        static unsigned char out[TMP_BYTES], in[TMP_BYTES];
-        for (unsigned i = 0; i < TMP_BYTES; i++) out[i] = (unsigned char)(i * 131u + 7u);
+        static unsigned char out[TMP_BYTES];
+        for (unsigned i = 0; i < TMP_BYTES; i++) out[i] = tmp_byte(i);
         if (fwrite(out, 1, TMP_BYTES, f) != TMP_BYTES) return fail("tmpfile fwrite");
         if (fflush(f)) return fail("tmpfile fflush");
+        int n = count_tmpfiles();
+        if (n != tmp_before) {
+            printf("pouch-hello-fopen: /tmp tmpfile_* names %d -> %d while one is open\n",
+                   tmp_before, n);
+            return fail("tmpfile kept its name");
+        }
         rewind(f);
+        static unsigned char in[TMP_BYTES];
         size_t got = 0, k;
         while ((k = fread(in + got, 1, TMP_BYTES - got, f)) > 0) got += k;
         if (got != TMP_BYTES || memcmp(in, out, TMP_BYTES)) {
@@ -254,40 +293,53 @@ int main(int argc, char **argv) {
                    feof(f), ferror(f), errno);
             return fail("tmpfile clean EOF");
         }
-        // The positive control for the two counts below: while the stream is
-        // open the counter must SEE the name. A counter blind to it (a changed
-        // prefix or directory) would read "unchanged" on a libc that leaks.
-        int during = count_tmpfiles();
-        if (during != tmp_before + 1) {
-            printf("pouch-hello-fopen: /tmp tmpfile_* names %d -> %d while one is open\n",
-                   tmp_before, during);
-            return fail("the tmpfile counter cannot see an open tmpfile");
-        }
-    }
-    if (fclose(f)) return fail("tmpfile fclose");
-    {
-        int n = count_tmpfiles();
-        if (n != tmp_before) {
-            printf("pouch-hello-fopen: /tmp tmpfile_* names %d -> %d across tmpfile+fclose\n",
-                   tmp_before, n);
-            return fail("tmpfile left its name after fclose");
-        }
     }
     {
-        char *cargv[] = { (char *)SELF, (char *)"tmpleak", NULL };
+        int d = dup(fileno(f));
+        if (d < 0) return fail("tmpfile dup");
+        if (fclose(f)) return fail("tmpfile fclose");
+        if (tmp_reads(d)) return fail("tmpfile read by a dup after fclose");
+        unsigned char b = 0x5A, r = 0;
+        if (pwrite(d, &b, 1, TMP_BYTES) != 1 || pread(d, &r, 1, TMP_BYTES) != 1 || r != b)
+            return fail("tmpfile write by a dup after fclose");
+
+        // The child's copy comes from the dup; ours is closed before it reads.
+        int gate[2], st = 0;
+        pid_t pid;
+        posix_spawn_file_actions_t fa;
+        char *cargv[] = { (char *)SELF, (char *)"tmpstdin", NULL };
+        if (pipe(gate)) return fail("tmpfile pipe");
+        if (posix_spawn_file_actions_init(&fa) ||
+            posix_spawn_file_actions_adddup2(&fa, d, 0) ||
+            posix_spawn_file_actions_adddup2(&fa, gate[0], TMP_GATE))
+            return fail("tmpfile file actions");
+        if (posix_spawn(&pid, SELF, &fa, NULL, cargv, environ) != 0)
+            return fail("tmpfile spawn with it as stdin");
+        posix_spawn_file_actions_destroy(&fa);
+        close(gate[0]);
+        if (close(d)) return fail("tmpfile close of the dup");
+        if (write(gate[1], "g", 1) != 1) return fail("tmpfile gate");
+        close(gate[1]);
+        if (waitpid(pid, &st, 0) != pid || !WIFEXITED(st) || WEXITSTATUS(st) != 43) {
+            printf("pouch-hello-fopen: tmpstdin child status %#x\n", st);
+            return fail("tmpfile read by a child after the last close here");
+        }
+    }
+    {
+        char *cargv[] = { (char *)SELF, (char *)"tmpdies", NULL };
         pid_t pid;
         int st = 0;
         if (posix_spawn(&pid, SELF, NULL, NULL, cargv, environ) != 0)
             return fail("tmpfile respawn");
         if (waitpid(pid, &st, 0) != pid || !WIFEXITED(st) || WEXITSTATUS(st) != 42) {
-            printf("pouch-hello-fopen: tmpleak child status %#x\n", st);
+            printf("pouch-hello-fopen: tmpdies child status %#x\n", st);
             return fail("tmpfile child");
         }
         int n = count_tmpfiles();
         if (n != tmp_before) {
-            printf("pouch-hello-fopen: /tmp tmpfile_* names %d -> %d across a child's exit\n",
+            printf("pouch-hello-fopen: /tmp tmpfile_* names %d -> %d in all\n",
                    tmp_before, n);
-            return fail("tmpfile left its name after exit()");
+            return fail("tmpfile left a name");
         }
     }
     puts("pouch-hello-fopen: tmpfile OK");

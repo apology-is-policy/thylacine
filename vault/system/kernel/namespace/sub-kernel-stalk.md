@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/STALK-DESIGN.md", "docs/POUNCE-DESIGN.md", "docs/FID-LIFECYCLE-DESIGN.md", "docs/DISTRO.md", "docs/VIVARIUM.md"]
 created: 2026-08-01
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -68,7 +68,8 @@ int           stalk_cross_mounts(p, probe, struct Spoor **out, bool *crossed_phe
 // union helpers (UM), exposed for the fd/rename create-dest and remove-parent:
 struct Spoor *stalk_union_member_holding(p, point, const char *leaf, int *errp);
 struct Spoor *stalk_union_create_member (p, point, int *errp);
-int           stalk_union_has_child(p, dir, const char *name, u32 namelen);  // 1 / 0 / -T_E_INTR
+int           stalk_union_has_child(p, dir, const char *name, u32 namelen);  // 1 / 0 / -T_E_INTR / a shortage
+bool          stalk_shortage(int why);  // EMFILE, ENFILE, ENOMEM: no hole in a union
 bool          stalk_call_ended(void);   // a caught note or a death ended this call
 ```
 
@@ -284,13 +285,13 @@ per member in declared order, and returns the **first hit**:
   the members or none (`union_members_take`, below), so a union is never
   searched cut short.
 - **Plan 9 union-skip on every non-fatal outcome.** A member that fails to cross
-  (a dead 9P session, a transient clone OOM — UM-8 F8), is not a directory,
+  (a dead 9P session — UM-8 F8), is not a directory,
   denies X-search, or simply lacks the component is **skipped**, not an error —
   unlike a lone directory, where an X denial is `EACCES`. Only exhausting all
   members is a miss (`ENOENT`), unless a member could not say: a failed cross or
   X-stat, or a walk whose reason is not `ENOENT`. Then "absent" is not known, and
   `*errp` carries the first such reason when no member holds the name
-  (`union_walk_failure`); it is also set on a clone OOM. The skip is the correction
+  (`union_walk_failure`). The skip is the correction
   for the bug where an earlier member's fault hid a name a later member held, and
   the reason keeps a lookup that could not answer from creating the file in an
   `MCREATE` member (`stalk.union_walk_failure`,
@@ -310,6 +311,17 @@ per member in declared order, and returns the **first hit**:
   `stalk_union_has_child` (`-T_E_INTR`). Pinned by
   `stalk.union_note_ends_the_search`: a noted arm and a control one variable
   away (the same refusal as a server's own) at each site, and a death arm.
+- **A shortage of the caller's is no hole** (operator vote 230, 2026-12-25). `stalk_shortage(why)` is
+  true of `EMFILE` (its fid share), `ENFILE` (the session's table) and `ENOMEM`. The
+  member is whole and may hold the name; the next one's entry would be a file the
+  path does not name, and until then a Proc at its share could open or remove it.
+  So the path walk and `stalk_union_member_holding` end with that reason, at the
+  cross, the X-stat and the walk alike; the union open fails rather than list
+  short; `stalk_union_has_child` answers it, and the listing stops there. By value,
+  not by origin: a server that says it is short is taken at its word. Every other
+  failure stays a hole. Pinned by `stalk.union_shortage_is_no_hole` (each reason at
+  each site; the control is the same refusal as `EIO`). Known: a dead FIRST member
+  fails the open of the whole union, since the fd itself is that member.
 - **First-hit wins**, in declared order, mirroring the readdir dedup —
   `stalk_union_has_child` is the name-presence probe that merge uses (no perm
   check, no symlink follow, because dedup is about presence, not access).
@@ -348,6 +360,14 @@ I-3 acyclicity and I-1 isolation stay the territory's to keep (a union is a
 member SET at one identity, added under `ns_lock`); stalk only *resolves* across
 it. `union_snap_point_only` (UM-8c R2-F2) is the point-only retained snapshot a
 union DIRFD holds so the union can be re-reached off the handle.
+
+`stalk_build_union_snap` adds the list of opened members for an OREAD open. What the list costs
+(`union_list_pages`) is counted on the caller's calls before the first member is opened, and stays
+so until the resolution ends: the members' server may be slow to answer, and many threads could
+stand there. From then on the table that names the handle pays ([[inv-i32]]). No room is
+`T_E_NOMEM`, with nothing opened. `union_snap_attach` also keeps, apart from the list, the unopened
+twin of the member the handle was opened on: the handle resolves from it once its union has
+dissolved, also when the list is gone.
 
 **The POINT is consulted in exactly two places, and each carries two
 obligations** (2026-09-21; ARCH 9.6.10). The places: the base-set `union_base`
@@ -412,6 +432,8 @@ obligations:
    session gone) still yields member[0] for `"."`, probing the table for a
    member before giving up. A `STALK_REMOVE` parent that is a union point is
    reported by the resolver itself (`stalk_remove_parent`'s `union_point`),
+   whose one caller is `dir_entry_of_kpath` ([[sub-kernel-syscall-dispatch]]: every
+   unlink, rmdir and rename by path, native and phenotype),
    because the consumer's old re-probe of the table after `stalk` returned read
    a dissolve to ZERO members as "an ordinary directory" -- the covered one (r3
    F3). And the syscall consumers of a union dirfd (fd-relative unlink / rename
@@ -664,6 +686,11 @@ returning each walked component's full attributes. Then:
   clone, rewind to `ends[0]`, `goto per_component` — the whole resolution
   degrades to the per-component loop with identical results, so its X gates and
   mount split run in order. Leg: `stalk.walk_attrs_unknown_failure`.
+  The re-walk of a prefix, at a mount or link split, takes the same fallback: it
+  binds a fid of its own, which the caller's share can refuse although the batch
+  went through. Until 2026-12-24 it failed closed instead, and a program at its share read
+  `T_E_IO` for any path whose mount point lies two names deep (`/home/NAME`), where
+  `/tmp` gave `T_E_MFILE`. Leg: `stalk.walk_attrs_unknown_mount_split`.
 - **The shape contract** (P-3 SA-11): a full BIND walk must have
   transitioned `nc` (`w->spoor == nc`); partial and query forms must carry
   `w->spoor == NULL`. Violations fail closed — pushing an untransitioned
@@ -792,17 +819,18 @@ logical offsets = 104 B, the served-link anchor record) — all on the 16 KiB
 kernel stack. `stalk_landed` adds a `struct stalk_name` on its own frame (40
 `u16` ends + the caller's buffer pointer, ~104 B); the name buffer is the
 caller's. Symlink expansion allocates a
-`struct stalk_expand` on demand (`kmalloc`; the double path buffer it flips
+`struct stalk_expand` on demand (two call pages of the walking thread's Proc, [[inv-i32]]; the double path buffer it flips
 between, a target scratch, a consumed-prefix record, the follow counter, the
 ref-held `owned_base` re-anchor root, and the ref-held `owned_anchor` served
 re-anchor with its `anchor_pheno`) — freed at `stalk_expand_free`;
 resolutions that never cross a symlink allocate nothing. A union component
 snapshots its member sources into a `struct union_members`: 16 inline, on the
-stack, and for a larger union a `kmalloc`'d array sized from the count that
+stack, and for a larger union an array of call pages sized from the count that
 `mount_members_snapshot` answers, taken again if the union grew in between
 (the room doubles, up to `PGRP_MOUNT_CAP`). No stack array is sized from the
 cap, which a 16 KiB kernel stack could not hold at 1024. That allocation is
-the one a union walk can fail: `union_members_take` answers `T_E_NOMEM` with
+one a union walk can fail (the other is a member's Spoor, whose refusal ends the walk
+with `T_E_NOMEM` too, lent or cloned): `union_members_take` answers `T_E_NOMEM` with
 nothing held, and each of its four callers (the union walk, the create
 member, the remove holder, the union-open snapshot) ends the resolution with
 it. The mount-table entry
@@ -880,29 +908,34 @@ logical-depth overflow, Dev without walk/open, a NUL-bearing symlink target),
 `T_E_LOOP` (D-1: the symlink follow budget of 40 exhausted, or `O_NOFOLLOW`
 meeting a final symlink under `STALK_OPEN`), a propagated stat errno
 via `err_code` (magnitude of `[-4095,-2]`; `-1` and out-of-range collapse
-to `T_E_IO` — never errno 1), or `T_E_IO` (OOM, a cross failure with no recorded
-reason, transport).
+to `T_E_IO` — never errno 1), `T_E_NOMEM` (no Spoor, no Walkqid, no room for a link's
+text or a union's members), or `T_E_IO` (a cross failure with no recorded reason,
+transport). Until 2026-12-25 a Spoor that could not be made read `EIO`, against ERRORS.md;
+`stalk.no_memory_is_said` refuses each allocation of nine resolutions in its turn, by runs
+and name by name, and wants the same file or `ENOMEM`, and nothing left behind.
 `stalk_stat` additionally returns `-1` with `*errp` on a NULL `out`.
 The kernel's own `perm_check` is the ACCES authority for what the resolver gates; a
 server's own `EACCES` crosses by value like any other reason, and so does a cross
 failure's (FT-2, 2026-11-30): `clone_walk_zero(src, int *why)` walks through `dev_walk`,
 and when the Dev refuses with a recorded reason (a full fid table's `T_E_NFILE`, ARCH
-21.12) sets `*why` to it; a malformed reply or no reason leaves `T_E_IO`, and success
+21.12) sets `*why` to it; a Spoor that cannot be made is `T_E_NOMEM`, there and in
+`stalk_stand_on`; a malformed reply or no reason leaves `T_E_IO`, and success
 sets 0. `stalk_cross_src`, `stalk_cross_from` and the public
 `stalk_cross_mounts(p, probe, out, crossed_pheno, int *why)` thread it. Every resolve
 site starts a local at `T_E_IO` and fails the walk with it, quarry clones and union
-members included (`union_walk_failure` takes the member's reason); readdir paths pass
-NULL. Until this a crossing or a zero-component walk answered `EIO` for every refusal,
+members included (`union_walk_failure` takes the member's reason). Until this a crossing or a zero-component walk answered `EIO` for every refusal,
 so a full table read as a device fault. Test: `stalk.cross_mount_reason` (the tip
 crossing, the final quarry and a "." quarry each answer `ENFILE`; a refusal with no
 reason answers `EIO`; with the clone allowed the walk reaches its target).
-`stalk_union_has_child` calls the vtable raw on purpose: the readdir merge's presence
-probe reports nothing. A member
-that cannot answer that probe reads as not holding the name, so the later entry is still
-listed: a name may show twice in a listing, and is never lost to a member that could not
-say. A probe a caught note or a death ended answers `-T_E_INTR` instead, and its caller
-fails the call: the merged readdir returns what it has gathered, else `EINTR`, and
-create's existence check returns `EINTR` ([[sub-kernel-syscall-dispatch]]). No create or
+`stalk_union_has_child` is the readdir merge's presence probe. A broken member that
+cannot answer it reads as not holding the name, so the later entry is still
+listed: a name may show twice. The listing's cookie is an ordinal into the merged
+sequence, so a member that answers on one page and not on the next moves it by one, and
+a name can be passed over: known for a broken member, and why a shortage ends the
+listing. A probe a caught note or a death ended answers `-T_E_INTR`, one the caller was
+short for that reason, and the caller fails the call with it: the merged readdir returns
+what it has gathered, else the reason, and create's existence check returns it
+([[sub-kernel-syscall-dispatch]]). No create or
 unlink follows from it; both ask `stalk_union_member_holding`.
 A failure past the first name of a batched walk reaches the walk-NULL arm only from the
 per-component loop, after dev9p's sentinel or the arm's own fallback, so the gate before
@@ -943,8 +976,8 @@ authoritative audit-trigger copy):
   battery runs THROUGH the pounce (the fixture implements `walk_attrs`)
   plus the explicit A/B `stalk.pounce_parity_nowa`.
 - **The three-shape lifetime discipline** (detach-vs-clunk on every
-  failure branch; the sentinel intercepted before `walkqid_free` at BOTH
-  call sites; the split re-walk's four exit shapes).
+  failure branch; the sentinel intercepted before `walkqid_free` at ALL
+  THREE call sites; the split re-walk's four exit shapes).
 - **The amode guard**: a new amode must extend the entry guard AND land a
   final-hop arm — a missed arm must fail closed, not skip an open / a
   cross / a parent check (stalk-1 F1).

@@ -474,6 +474,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dgram"
+version = "0.1.0"
+dependencies = [
+ "ninep",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -619,6 +626,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "founding"
+version = "0.1.0"
+dependencies = [
+ "corvus",
+ "corvus-crypto",
+ "libthyla-rs",
+]
+
+[[package]]
 name = "fs-mut-smoke"
 version = "0.1.0"
 dependencies = [
@@ -700,6 +716,7 @@ dependencies = [
  "beacon",
  "cartoon",
  "cornucopia",
+ "corvus",
  "inlinewire",
  "kaua",
  "kaua-term",
@@ -1036,6 +1053,7 @@ dependencies = [
 name = "login"
 version = "0.1.0"
 dependencies = [
+ "founding",
  "libthyla-rs",
 ]
 
@@ -1176,6 +1194,7 @@ dependencies = [
 name = "netd"
 version = "0.1.0"
 dependencies = [
+ "dgram",
  "libdriver",
  "libthyla-rs",
  "netdev",
@@ -1574,6 +1593,7 @@ dependencies = [
 name = "ptyhost"
 version = "0.1.0"
 dependencies = [
+ "kaua",
  "libthyla-rs",
  "ptyhold",
 ]
@@ -1890,8 +1910,6 @@ checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
 [[package]]
 name = "smoltcp"
 version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dad095989c1533c1c266d9b1e8d70a1329dd3723c3edac6d03bbd67e7bf6f4bb"
 dependencies = [
  "bitflags",
  "byteorder",

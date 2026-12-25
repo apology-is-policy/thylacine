@@ -272,7 +272,12 @@ void test_mycelium_groups(void) {
         my_accept(i, SYS_OFFER_HYPHA, i % 2 ? MY_R : MY_RW, 4096);
     }
     g_my_of[7].fd = (u32)h[3];
+    const u32 whole = s.a->page_budget;
+    s.a->page_budget = 0;                              // more records than the stack has room for
+    s64  shut = sys_offer_for_proc(s.a, s.ea, g_my_of, SYS_OFFER_FILES_MAX, 0);
+    s.a->page_budget = whole;
     s64  n    = sys_offer_for_proc(s.a, s.ea, g_my_of, SYS_OFFER_FILES_MAX, 0);
+    const u32 left = s.a->call_pages;
     bool free1 = my_held(s.a, 257) && my_held(s.b, 2);
     s64  c    = my_claim(s.b, s.eb, (u64)n, SYS_OFFER_FILES_MAX, 0);
     bool all  = c == 0, order = true, low = g_my_cf[0].fd == gap;
@@ -293,6 +298,8 @@ void test_mycelium_groups(void) {
     my_two_end(&s);
 
     TEST_ASSERT(made && was5 >= 0, "128 hyphae");
+    TEST_EXPECT_EQ(shut, -(s64)T_E_NOMEM, "its records are counted while the call reads them");
+    TEST_EXPECT_EQ(left, 0u, "and no longer");
     TEST_ASSERT(n == 1 && free1, "the largest group is offered, for nothing more");
     TEST_ASSERT(all, "and claimed: each handle is the file its entry said, with its rights");
     TEST_ASSERT(low && order, "at the lowest free numbers");
@@ -891,6 +898,31 @@ void test_mycelium_ends_with_the_makers_handle(void) {
     TEST_ASSERT(clean, "nothing is left, each time");
 }
 
+// A move is no close: what was offered over the end waits on, and a child born after the
+// move pays for what its parent does.
+void test_mycelium_a_moved_end_keeps_its_offers(void) {
+    enum { AT = 40 };
+    struct my_books before = my_read();
+    struct my_two s;
+    struct Proc *kid = my_proc(100);
+    const bool fix = my_two_make(&s, 100, 100) && kid;
+    const hidx_t w = fix ? (hidx_t)sys_waterhole_for_proc(s.a, 2 * PAGE_SIZE, 0) : -1;
+    const u64  n     = fix ? (u64)my_offer(s.a, s.ea, w, MY_R) : 0;
+    const int  moved = fix ? handle_move_to(s.a, s.ea, AT, false) : -1;
+    const bool waits = mycelium_offers_live() == before.offers + 1;
+    const bool held  = fix && my_held(s.a, 3);
+    if (fix) (void)handle_table_copy_into(kid, s.a);
+    const bool born  = fix && my_held(kid, 3);
+    const s64  got   = fix ? my_take(s.b, s.eb, n, 1) : -1;
+    my_end(kid);
+    my_two_end(&s);
+
+    TEST_ASSERT(fix && w >= 0 && n == 1, "an end, and a file of two pages offered over it");
+    TEST_ASSERT(moved == AT && waits && got >= 0, "the end has another number, and its offer is there to be taken");
+    TEST_ASSERT(held && born, "three pages, for the Proc and for its child");
+    TEST_ASSERT(my_books_are(&before), "nothing is left");
+}
+
 void test_mycelium_ends_with_the_receiving_end(void) {
     struct my_books before = my_read();
     struct my_two s;
@@ -1167,7 +1199,7 @@ void test_mycelium_one_winner(void) {
 // The system calls, from a child with memory of its own.
 // =============================================================================
 
-#define MY_LEGS 24
+#define MY_LEGS 29
 static volatile s64 g_my_leg[MY_LEGS];
 static u32 g_my_nlegs;
 static void my_note(s64 v) {
@@ -1240,10 +1272,33 @@ static void my_caller(void *arg) {
     my_note(in && f[0].kinds == SYS_OFFER_WATERHOLE && f[0].fd == -1);      // 19
     my_note(my_call(SYS_CLAIM, y, 3, u, 0, SYS_CLAIM_DROP));                // 20
     my_note(my_call(SYS_CLAIM, y, 3, 0, 0, SYS_CLAIM_DROP));                // 21
+    // More files than the calls have room for on their stacks: the records are call pages
+    // of the Proc, here one that is not the system's. Two blocks each way, a page each.
+    for (u32 i = 0; i < 9u; i++) {
+        g_my_of[i] = (struct t_offer_file){ .fd = (u32)w, .rights = MY_R };
+        my_accept(i, SYS_OFFER_WATERHOLE, MY_R, 100);
+    }
+    if (uaccess_copy_out(u, g_my_of, 9 * sizeof(g_my_of[0])) != 0 ||
+        uaccess_copy_out(u + PAGE_SIZE, g_my_cf, 9 * sizeof(g_my_cf[0])) != 0) exits("fixture");
+    const u32 who = self->principal_id, budget = self->page_budget;
+    self->principal_id = 0xC0FFEEu;
+    for (u32 k = 0, no = 0; k < 2u; k++, no = 0) {
+        s64 rc = 0;
+        for (self->page_budget = 0; self->page_budget < 3u && rc <= 0; self->page_budget++) {
+            rc = k == 0 ? my_call(SYS_OFFER, x, u, 9, 0, 0)
+                        : my_call(SYS_CLAIM, y, 4, u + PAGE_SIZE, 9, 0) == 0 ? 1 : -T_E_NOMEM;
+            no += rc == -T_E_NOMEM;
+        }
+        my_note(no);                                                        // 22, 24
+        my_note(rc);                                                        // 23 number 4, 25
+    }
+    my_note(self->call_pages);                                              // 26
+    self->principal_id = who;
+    self->page_budget  = budget;
     // Linux's setgid has offer's number.
     self->phenotype = PHENO_LINUX;
-    my_note(my_call(SYS_OFFER, x, u, 2, 0, 0) > 0);                         // 22
-    my_note(my_call(SYS_CLAIM, y, 1, u + PAGE_SIZE, 1, 0));                 // 23
+    my_note(my_call(SYS_OFFER, x, u, 2, 0, 0) > 0);                         // 27
+    my_note(my_call(SYS_CLAIM, y, 1, u + PAGE_SIZE, 1, 0));                 // 28
     self->phenotype = PHENO_NATIVE;
     exits("ok");
 }
@@ -1270,7 +1325,10 @@ void test_mycelium_system_calls(void) {
     TEST_ASSERT(g_my_leg[17] == 3 && g_my_leg[18] == -T_E_INVAL && g_my_leg[19] == 1,
                 "one that is not accepted says what it is");
     TEST_ASSERT(g_my_leg[20] == -T_E_INVAL && g_my_leg[21] == 0, "and waits until it is dropped, with no array");
-    TEST_ASSERT(g_my_leg[22] == 0 && g_my_leg[23] == -T_E_NOSYS, "a Linux process has neither call");
+    TEST_ASSERT(g_my_leg[22] == 2 && g_my_leg[23] == 4, "nine files are offered with room for two pages");
+    TEST_ASSERT(g_my_leg[24] == 2 && g_my_leg[25] == 1, "and claimed with as much");
+    TEST_EXPECT_EQ(g_my_leg[26], (s64)0, "and none of it stays counted");
+    TEST_ASSERT(g_my_leg[27] == 0 && g_my_leg[28] == -T_E_NOSYS, "a Linux process has neither call");
     TEST_ASSERT(my_books_are(&before), "nothing is left");
 }
 

@@ -713,7 +713,7 @@ void test_burrow_settled_mapping_drop_defers_free(void) {
     // the dead Burrow rather than free it under the caller's as->lock, and
     // settle in the same interval that decided it.
     u32 r2 = 0;
-    struct Burrow *dead = burrow_release_mapping_settled_deferred(v, p->as, &r2);
+    struct Burrow *dead = burrow_release_mapping_settled_deferred(v, p->as, false, false, &r2);
     TEST_ASSERT(dead == v, "the last mapping drop hands back the dead Burrow");
     TEST_EXPECT_EQ(r2, 1u, "the freeing mapping drop settles the record");
     TEST_EXPECT_EQ(destroyed_since_snap(), (u64)0,

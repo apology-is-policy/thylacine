@@ -196,8 +196,8 @@ done
 
 # A bare invocation (no config-selecting flag) keeps the historical dev/CI shape.
 if [[ "$config_selected" == 0 ]]; then bc_apply_preset default; fi
-bc_resolve
-bc_export                 # -> build_type/kernel_tests/boot_probes/dev_accounts/
+bc_resolve || exit 1
+bc_export || exit 1       # -> build_type/kernel_tests/boot_probes/dev_accounts/
                           #    sanitize/no_tickless + bake env vars
 # build/.config is the record of the image in build/: a build writes it aside and
 # moves it into place only once its target succeeds (after the dispatch below),
@@ -369,6 +369,7 @@ build_kernel() {
     # HX-2: bake the live symbol table from the linked ELF + re-link (two-pass;
     # shared with tools/test-fault.sh so every dump path is symbolized).
     "$REPO_ROOT/tools/regen-halls-symtab.sh" "$KERNEL_BUILD" "$verbose"
+    bc_say_whom "$KERNEL_BUILD/thylacine.bin"
 
     # Cross-file declarations (.claude/rules/kernel-code.md; votes 19 + 20). C
     # compares a declaration with its definition only inside one TU, so a name
@@ -744,7 +745,7 @@ EOF
     # P4-Ia2: copy any built Rust-side userspace binaries from
     # build/usr-rs/<target>/release/. Same curation discipline.
     # Binary name = crate's [[bin]] name = directory under usr/.
-    local usr_rs_bins=( "hello-rs" "mmio-probe" "irq-probe" "virtio-blk-probe" "virtio-blk-rw" "virtio-net-probe" "virtio-net-arp" "virtio-net-loop" "netdev-driver" "netd" "nocturned" "virtio-serial" "mac-line-probe" "newns" "nocturne-probe" "nocturne-vol" "nocturne-vol-probe" "nocturne-tap-probe" "nocturne-capture-probe" "ring-voice-probe" "lictor" "tapestryd" "tapestry-demo" "tapestry-battery" "aurora" "halcyon" "halcyond" "view" "view-decode" "gallery" "manual" "lantern" "warden" "menagerie-probe" "crash-probe" "virtio-mmio-source" "virtio-input" "virtio-gpu" "irq-bench" "corvus" "ptyfs" "pty-probe" "diorama" "diorama-probe" "viv" "viv-probe" "viv-pheno-probe" "ptyhost" "jc-probe" "susp-mask-child" "alloc-smoke" "protect-probe" "protect-guard-child" "bus-probe-child" "capacity-probe" "srvfull-probe" "heap-probe" "burrow-torture" "u-test" "u-redir-test" "u-builtin-test" "u-readdir-test" "u-glob-test" "u-subst-test" "u-repl-test" "u-6-test" "u-job-test" "u-7-test" "argv-smoke" "exec-probe" "fork-probe" "mycelium-probe" "coreutil-smoke" "fs-mut-smoke" "symlink-probe" "echo" "cat" "wc" "head" "tail" "true" "false" "seq" "sort" "uniq" "tr" "cut" "grep" "ls" "ps" "stat" "chmod" "clear" "mkdir" "rmdir" "rm" "touch" "cp" "mv" "tee" "basename" "dirname" "pwd" "sleep" "hexdump" "cmp" "yes" "realpath" "which" "env" "uname" "ns" "pelt" "qid" "realm" "ipconfig" "netstat" "nslookup" "ping" "nc" "dial" "con" "tcpproxy" "id" "whoami" "date" "aurora-push" "pipe-src" "pipe-sink" "legate-prover" "imperium-probe" "imperium" "jit-prover" "login" "ut" "nora" "prowl" "quarry" "loom-smoke" "loom-stress" "loom-bench" "loom-fixture" "loom-native-probe" "loom-death-probe" "debug-child" "debug-probe" "stack-child" "stack-probe" "hwbp-verify" "parley-echo" "parley-probe" "lsp-probe" "ambush-probe" "dap-probe" "cpubench" "fsbench" "net-echo" "netperf" "tlsperf" "sntp" "tls-smoke" "https" "curl" "wget" "httpd" "nettest" "weft-bench" "warp-prove" "haul" "kaua-term" "kaua-term-probe" "caps-probe" )
+    local usr_rs_bins=( "hello-rs" "mmio-probe" "irq-probe" "virtio-blk-probe" "virtio-blk-rw" "virtio-net-probe" "virtio-net-arp" "virtio-net-loop" "netdev-driver" "netd" "nocturned" "virtio-serial" "founding" "mac-line-probe" "newns" "nocturne-probe" "nocturne-vol" "nocturne-vol-probe" "nocturne-tap-probe" "nocturne-capture-probe" "ring-voice-probe" "lictor" "tapestryd" "tapestry-demo" "tapestry-battery" "aurora" "halcyon" "halcyond" "view" "view-decode" "gallery" "manual" "lantern" "warden" "menagerie-probe" "crash-probe" "virtio-mmio-source" "virtio-input" "virtio-gpu" "irq-bench" "corvus" "ptyfs" "pty-probe" "diorama" "diorama-probe" "viv" "viv-probe" "viv-pheno-probe" "ptyhost" "jc-probe" "susp-mask-child" "alloc-smoke" "protect-probe" "protect-guard-child" "bus-probe-child" "capacity-probe" "srvfull-probe" "heap-probe" "burrow-torture" "u-test" "u-redir-test" "u-builtin-test" "u-readdir-test" "u-glob-test" "u-subst-test" "u-repl-test" "u-6-test" "u-job-test" "u-7-test" "argv-smoke" "exec-probe" "fork-probe" "mycelium-probe" "coreutil-smoke" "fs-mut-smoke" "symlink-probe" "echo" "cat" "wc" "head" "tail" "true" "false" "seq" "sort" "uniq" "tr" "cut" "grep" "ls" "ps" "stat" "chmod" "clear" "mkdir" "rmdir" "rm" "touch" "cp" "mv" "tee" "basename" "dirname" "pwd" "sleep" "hexdump" "cmp" "yes" "realpath" "which" "env" "uname" "ns" "pelt" "qid" "realm" "ipconfig" "netstat" "nslookup" "ping" "nc" "dial" "con" "tcpproxy" "id" "whoami" "date" "aurora-push" "pipe-src" "pipe-sink" "legate-prover" "imperium-probe" "imperium" "jit-prover" "login" "ut" "nora" "prowl" "quarry" "loom-smoke" "loom-stress" "loom-bench" "loom-fixture" "loom-native-probe" "loom-death-probe" "debug-child" "debug-probe" "stack-child" "stack-probe" "hwbp-verify" "parley-echo" "parley-probe" "lsp-probe" "ambush-probe" "dap-probe" "cpubench" "fsbench" "net-echo" "netperf" "tlsperf" "sntp" "tls-smoke" "https" "curl" "wget" "httpd" "nettest" "weft-bench" "warp-prove" "haul" "kaua-term" "kaua-term-probe" "caps-probe" )
     local rs_release="$USR_RS_BUILD/$USR_RS_TARGET/release"
     for bin in "${usr_rs_bins[@]}"; do
         local src="$rs_release/$bin"
@@ -875,7 +876,7 @@ EOF
     # build_rust_progs, staged into $pouch_progs like the pouch binaries). The
     # -f guard in the copy loop below stages nothing when build_rust_progs
     # self-skipped off the track-R box, so this entry is inert there.
-    local pouch_bins=( "pouch-hello" "pouch-hello-stdio" "pouch-hello-printf" "pouch-hello-malloc" "pouch-hello-mallocng-torture" "pouch-hello-threads" "pouch-hello-exitgroup" "pouch-hello-poll" "pouch-hello-getrandom" "pouch-hello-sockets" "pouch-hello-net" "pouch-hello-signals" "pouch-hello-sodium" "pouch-hello-argv" "pouch-hello-fault" "pouch-hello-pty" "pouch-hello-fopen" "pouch-hello-fd" "pouch-hello-links" "pouch-hello-times" "pouch-hello-tz" "pouch-hello-locks" "pouch-hello-pair" "pouch-hello-fs" "pouch-hello-env" "pouch-hello-spawn" "pouch-hello-susp" "pouch-hello-reentry" "pouch-hello-identity" "pouch-hello-mem" "pouch-hello-guard" "pouch-hello-jitthunk" "pouch-hello-descriptor-ops" "pouch-hello-dup2-self" "pouch-hello-handle-query" "pouch-hello-spawn-actions" "pouch-hello-fdfull" "pouch-hello-dlopen" "pouch-hello-cxx" "sdl-probe" "sdl-audio-probe" "tyr-quake" "tyr-glquake" "make" "r1hello" )
+    local pouch_bins=( "pouch-hello" "pouch-hello-stdio" "pouch-hello-printf" "pouch-hello-malloc" "pouch-hello-mallocng-torture" "pouch-hello-threads" "pouch-hello-exitgroup" "pouch-hello-poll" "pouch-hello-getrandom" "pouch-hello-sockets" "pouch-hello-net" "pouch-hello-pair" "pouch-hello-dgram" "pouch-hello-stream" "pouch-hello-signals" "pouch-hello-sodium" "pouch-hello-argv" "pouch-hello-fault" "pouch-hello-pty" "pouch-hello-fopen" "pouch-hello-fd" "pouch-hello-links" "pouch-hello-times" "pouch-hello-tz" "pouch-hello-locks" "pouch-hello-fs" "pouch-hello-env" "pouch-hello-spawn" "pouch-hello-susp" "pouch-hello-reentry" "pouch-hello-identity" "pouch-hello-mem" "pouch-hello-guard" "pouch-hello-jitthunk" "pouch-hello-descriptor-ops" "pouch-hello-dup2-self" "pouch-hello-handle-query" "pouch-hello-spawn-actions" "pouch-hello-fdfull" "pouch-hello-dlopen" "pouch-hello-cxx" "sdl-probe" "sdl-audio-probe" "tyr-quake" "tyr-glquake" "make" "r1hello" )
     local pouch_progs="$BUILD_DIR/pouch/progs"
     # DX-2 (Cryptid): dosbox-x (17.6 MB) is DEFAULT-ON (operator direction
     # 2026-09-03; mirrors build_go_goroot's opt-out). THYLACINE_BAKE_DOSBOX=0
@@ -1003,6 +1004,7 @@ DOSBOXCONF
 
     python3 "$REPO_ROOT/tools/mkcpio.py" "$ramfs_src" "$ramfs_out" \
         ${cpio_require[@]+"${cpio_require[@]}"}
+    bc_say_whom "$ramfs_out"
     echo "==> ramfs cpio: $ramfs_out"
     ledger "ramfs.cpio: REBUILT (bakes the current userspace binaries + system.key)"
 
@@ -1054,6 +1056,14 @@ DOSBOXCONF
     python3 "$REPO_ROOT/tools/check-expect-forms.py" --self-test \
         && python3 "$REPO_ROOT/tools/check-expect-forms.py" --root "$REPO_ROOT" \
         || { echo "==> expect form check FAILED -- see tools/check-expect-forms.py" >&2
+             exit 1; }
+
+    # WebKit's patches carry call numbers and limits of the kernel's, and most builds
+    # do not compile WebKit.
+    echo "==> WebKit number check (the patches and the kernel's headers agree)"
+    python3 "$REPO_ROOT/tools/check-webkit-numbers.py" --self-test \
+        && python3 "$REPO_ROOT/tools/check-webkit-numbers.py" --root "$REPO_ROOT" \
+        || { echo "==> WebKit number check FAILED -- see tools/check-webkit-numbers.py" >&2
              exit 1; }
 
     # The scenarios that read the glass take the trusted screen's ground colour
@@ -1466,6 +1476,7 @@ emit_corvus_recovery_header() {
 # stub cargo.
 build_userspace_rust() {
     echo "==> Building userspace Rust (target=$USR_RS_TARGET, dir=$USR_RS_BUILD)"
+    python3 "$REPO_ROOT/tools/patch-crates.py" || return 1
     # TEST_LEVERS=n (BUILD-CONFIG-DESIGN.md 4.2): the workspace build
     # leaves out the lever crates, which take test-mode by default, and
     # one stripped invocation builds them without it. Leaving them out
@@ -1541,7 +1552,7 @@ build_userspace_rust() {
 
 build_userspace() {
     # A-5c-c: the generated recovery-phrase header must exist before joey compiles.
-    emit_corvus_recovery_header
+    [[ "$first_start" == ON ]] || emit_corvus_recovery_header
     # C side — CMake.
     echo "==> Building userspace C (dir=$USR_BUILD, boot_probes=$boot_probes)"
     cmake -S "$REPO_ROOT/usr" -B "$USR_BUILD" \
@@ -4061,7 +4072,8 @@ build_stratum_pool_fixture() {
     # cannot tell "not built" from "broken" reports the wrong one, loudly.
     #
     # A guard must ask what the MINT decided, not re-derive it from an input.
-    printf 'clade=%s\ngoroot=%s\n' "$bake_clade" "$bake_goroot" > "$BUILD_DIR/pool-contents"
+    printf 'clade=%s\ngoroot=%s\nowner=%s\nnot-for-people=%s\n' "$bake_clade" "$bake_goroot" \
+        "$([[ "$first_start" == ON ]] && echo none || echo baked)" "$(bc_not_for_people | sed 's/=n//g')" > "$BUILD_DIR/pool-contents"
 
     # P6-pouch-stratumd-boot 16c: populate the freshly-formatted pool with
     # the boot binary corpus + a sentinel for joey's post-pivot probe. The
@@ -4110,15 +4122,17 @@ populate_stratum_pool() {
     # for it). cargo's incremental build handles staleness. corvus-mint reuses
     # corvus's crypto via corvus-crypto, so the wraps it mints are byte-identical
     # to what the on-device corvus reads at boot.
+    # An image without an owner gets no identity from here.
     local cm_manifest="$REPO_ROOT/tools/corvus-mint/Cargo.toml"
     local cm_bin="$REPO_ROOT/tools/corvus-mint/target/release/corvus-mint"
-    echo "==> populate pool: building corvus-mint (host system-identity minter)"
+    [[ "$first_start" == ON ]] || echo "==> populate pool: building corvus-mint (host system-identity minter)"
     # From the REPO ROOT, whatever the caller's cwd: cargo discovers its config
     # from the cwd, and usr/.cargo/config.toml replaces crates-io with the
     # vendored tree (aegis 0.9.8) while this host tool's lock wants the
     # registry's 0.9.12 -- a bake launched from usr/ failed exactly here
     # (H-4d, 2026-09-05) while the same bake from the root passed.
-    (cd "$REPO_ROOT" && cargo build --manifest-path "$cm_manifest" --release) \
+    [[ "$first_start" == ON ]] \
+        || (cd "$REPO_ROOT" && cargo build --manifest-path "$cm_manifest" --release) \
         || { echo "==> populate pool: corvus-mint BUILD FAILED" >&2; exit 1; }
 
     # MANUAL-DESIGN 6: check docs/manual with the reader's own checker, built for
@@ -4374,18 +4388,25 @@ populate_stratum_pool() {
     # a fresh BIP-39 recovery phrase) and self-verifies both unwrap. The files are
     # INERT until the A-5c-b corvus runtime (system_identity_load + the real
     # ADMIN_ELEVATE) lands -- baking them now changes no boot behavior.
+    # With FIRST_START=y none of it is made: the pool gets the mark that says so, and the
+    # system's first start makes the identity (docs/FIRST-START.md).
     local cm_out="$fixtures/corvus-identity.$$"
     rm -rf "$cm_out"; mkdir -p "$cm_out"
     # corvus-mint prints the system recovery phrase to stdout -- log it (forensic,
     # like the mkfs seed). CORVUS_SYSTEM_PASSPHRASE overrides the "thylacine"
     # default (kept the known constant at v1.0 so joey's ADMIN_ELEVATE E2E stays
     # green + the build reproducible; the WRAP is real Argon2id+AEGIS regardless).
-    local sys_recovery_phrase
-    if ! sys_recovery_phrase="$("$cm_bin" "$cm_out")"; then
-        echo "==> populate pool: corvus-mint RUN FAILED" >&2
-        kill -TERM "$stratumd_pid"; exit 1
+    local sys_recovery_phrase identity_files="system-wrap system-recovery-wrap" f
+    if [[ "$first_start" == ON ]]; then
+        identity_files=unfounded
+        echo "This system has no owner yet." > "$cm_out/unfounded"
+    else
+        if ! sys_recovery_phrase="$("$cm_bin" "$cm_out")"; then
+            echo "==> populate pool: corvus-mint RUN FAILED" >&2
+            kill -TERM "$stratumd_pid"; exit 1
+        fi
+        echo "==> populate pool: system recovery phrase (hostowner-c): $sys_recovery_phrase"
     fi
-    echo "==> populate pool: system recovery phrase (hostowner-c): $sys_recovery_phrase"
     # Skeleton dirs (stratum-fs mkdir is single-level, no -p; joey's runtime
     # mkdir_or_open of the same chain then no-ops, idempotent):
     #   /tmp            -- ut MREPL-binds each user's private <home>/tmp over it
@@ -4400,21 +4421,20 @@ populate_stratum_pool() {
         "$stratum_fs_bin" -s "$sock_path" mkdir "$d" \
             || { echo "==> populate pool: mkdir $d FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
     done
-    "$stratum_fs_bin" -s "$sock_path" write /var/lib/corvus/system-wrap < "$cm_out/system-wrap" \
-        || { echo "==> populate pool: write system-wrap FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-    "$stratum_fs_bin" -s "$sock_path" write /var/lib/corvus/system-recovery-wrap < "$cm_out/system-recovery-wrap" \
-        || { echo "==> populate pool: write system-recovery-wrap FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
+    for f in $identity_files; do
+        "$stratum_fs_bin" -s "$sock_path" write "/var/lib/corvus/$f" < "$cm_out/$f" \
+            || { echo "==> populate pool: write $f FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
+    done
     "$stratum_fs_bin" -s "$sock_path" sync \
         || { echo "==> populate pool: sync (system identity) FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
     # Byte-verify the round-trip through the pool (catches any binary mangling on
-    # the stratum-fs write path NOW, not at the A-5c-b boot-unwrap in the runtime
-    # sub-commit). read the blob back + cmp against the minted file.
-    "$stratum_fs_bin" -s "$sock_path" read /var/lib/corvus/system-wrap | cmp -s - "$cm_out/system-wrap" \
-        || { echo "==> populate pool: system-wrap readback MISMATCH" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-    "$stratum_fs_bin" -s "$sock_path" read /var/lib/corvus/system-recovery-wrap | cmp -s - "$cm_out/system-recovery-wrap" \
-        || { echo "==> populate pool: system-recovery-wrap readback MISMATCH" >&2; kill -TERM "$stratumd_pid"; exit 1; }
+    # the stratum-fs write path NOW, not at the boot that reads them).
+    for f in $identity_files; do
+        "$stratum_fs_bin" -s "$sock_path" read "/var/lib/corvus/$f" | cmp -s - "$cm_out/$f" \
+            || { echo "==> populate pool: $f readback MISMATCH" >&2; kill -TERM "$stratumd_pid"; exit 1; }
+    done
     rm -rf "$cm_out"
-    echo "==> populate pool: system identity baked + readback-verified at /var/lib/corvus (system-wrap + system-recovery-wrap, SYSTEM-owned)"
+    echo "==> populate pool: written + readback-verified at /var/lib/corvus, SYSTEM-owned: $identity_files"
 
     # --- Boosty B-3: the browser libraries' compiled upstream tests (staged by
     # build_lib_tests). ICU's test programs carry their data root compiled in
@@ -5100,7 +5120,13 @@ FTFONT /var/lib_tests/freetype/src/freetype-$FT_VER/tests/data/As.I.Lay.Dying.tt
 HBTESTS /var/lib_tests/harfbuzz.manifest
 HBFONTS /var/lib_tests/harfbuzz/src/harfbuzz-$HB_VER/perf/fonts/Roboto-Regular.ttf
 FCTESTS /var/lib_tests/fontconfig.manifest
-FCDATA /var/lib_tests/fontconfig/src/fontconfig-$FC_VER/test/4x6.pcf"
+FCDATA /var/lib_tests/fontconfig/src/fontconfig-$FC_VER/test/4x6.pcf
+SQLTESTS /var/lib_tests/sqlite.manifest
+SQLDATA /var/lib_tests/sqlite/src/sqlite-src-$SQLITE_VNUM/test/fuzzdata8.db
+SQLSUBS /var/lib_tests/sqlite/src/sqlite-src-$SQLITE_VNUM/mptest/crash02.subtest
+SSLTESTS /var/lib_tests/openssl.manifest
+SSLPROGS /var/lib_tests/openssl/build/test/openssl-tests
+SSLDATA /var/lib_tests/openssl/src/openssl-$OPENSSL_VER/test/recipes/30-test_evp_data/evpciph_aes_common.txt"
     fi
     if [[ "${THYLACINE_BAKE_LIBS:-0}" == "1" && -x "$vp_libtests/usr/bin/fc-match" ]]; then
         bake_want="$bake_want
@@ -5425,7 +5451,7 @@ build_pouch_progs() {
     rm -f "$progs_out"/pouch-hello*.o "$progs_out"/pouch-hello*
 
     local prog
-    for prog in pouch-hello pouch-hello-stdio pouch-hello-printf pouch-hello-malloc pouch-hello-mallocng-torture pouch-hello-threads pouch-hello-exitgroup pouch-hello-poll pouch-hello-getrandom pouch-hello-sockets pouch-hello-net pouch-hello-signals pouch-hello-sodium pouch-hello-argv pouch-hello-fault pouch-hello-pty pouch-hello-fopen pouch-hello-fd pouch-hello-links pouch-hello-times pouch-hello-tz pouch-hello-locks pouch-hello-pair pouch-hello-fs pouch-hello-env pouch-hello-spawn pouch-hello-susp pouch-hello-reentry pouch-hello-identity pouch-hello-mem pouch-hello-guard pouch-hello-jitthunk pouch-hello-descriptor-ops pouch-hello-dup2-self pouch-hello-handle-query pouch-hello-spawn-actions pouch-hello-fdfull; do
+    for prog in pouch-hello pouch-hello-stdio pouch-hello-printf pouch-hello-malloc pouch-hello-mallocng-torture pouch-hello-threads pouch-hello-exitgroup pouch-hello-poll pouch-hello-getrandom pouch-hello-sockets pouch-hello-net pouch-hello-pair pouch-hello-dgram pouch-hello-stream pouch-hello-signals pouch-hello-sodium pouch-hello-argv pouch-hello-fault pouch-hello-pty pouch-hello-fopen pouch-hello-fd pouch-hello-links pouch-hello-times pouch-hello-tz pouch-hello-locks pouch-hello-fs pouch-hello-env pouch-hello-spawn pouch-hello-susp pouch-hello-reentry pouch-hello-identity pouch-hello-mem pouch-hello-guard pouch-hello-jitthunk pouch-hello-descriptor-ops pouch-hello-dup2-self pouch-hello-handle-query pouch-hello-spawn-actions pouch-hello-fdfull; do
         echo "==> pouch prog: $prog"
         # 1. compile (clang). -nostdinc + -isystem: pouch owns the include
         #    path. -fno-pie: non-PIC codegen for a fixed-address ET_EXEC.
@@ -6456,6 +6482,15 @@ DOSBOXSYSCONF
     ledger "dosbox-x: system config rendered (preset $preset -> cycles=fixed $cycles)"
 }
 
+# The browser's archives are position independent, so that its programs and a
+# shared library can both link them (dec-2026-10-14-b3-port-policy). The
+# compiler's default for this target is not, and nothing else would notice.
+require_pic() {
+    local name="$1"; shift
+    python3 "$REPO_ROOT/tools/check-pic-archives.py" --lld "$LLD_PREFIX/bin/ld.lld" "$@" \
+        || { echo "==> $name: an archive a shared library could not link" >&2; exit 1; }
+}
+
 build_zlib() {
     # zlib 1.3.1 for aarch64-thylacine -- a dependency of the DOSBox-X (Cryptid)
     # port: cdrom_image.cpp unity-includes libchdr (CHD disk images) and
@@ -6489,7 +6524,7 @@ build_zlib() {
     echo "==> building zlib 1.3.1 (aarch64-thylacine)"
     rm -rf "$obj"; mkdir -p "$obj" "$sysroot/lib" "$sysroot/include"
     local cflags=( --target=aarch64-thylacine -march=armv8-a -moutline-atomics
-                   -std=gnu11 -O2 -fno-pie -DNDEBUG -DZ_HAVE_UNISTD_H=1
+                   -std=gnu11 -O2 -fPIC -DNDEBUG -DZ_HAVE_UNISTD_H=1
                    -nostdlibinc -isystem "$sysroot/include" -I"$vendor" )
     local zc n=0 f
     local zsrc=( adler32 compress crc32 deflate gzclose gzlib gzread gzwrite
@@ -6499,6 +6534,7 @@ build_zlib() {
         n=$((n + 1))
     done
     "$ar_tool" rcs "$archive.tmp" "$obj"/*.o
+    require_pic zlib "$archive.tmp"
     mv "$archive.tmp" "$archive"
     cp "$vendor/zlib.h" "$vendor/zconf.h" "$sysroot/include/"
     # zlib's own zlib.pc.in, filled in (the vendored tree omits it): libpng's
@@ -7340,6 +7376,23 @@ FC_SHA256="4f7b554a38cdf78c033f666c8871f3749e14a094f65a07f630c91ed0b43d35e3"
 DEJAVU_VER="2.37"
 DEJAVU_TARBALL="dejavu-fonts-ttf-2.37.tar.bz2"
 DEJAVU_SHA256="fa9ca4d13871dd122f61258a80d01751d603b4d3ee14095d65453b4e846e17d7"
+# --- Boosty B-3i: SQLite. The source zip, not the amalgamation: only it has the
+# test programs and their data. Pins mirror [cache.sqlite]. ---
+SQLITE_VER="3.55.0"
+SQLITE_VNUM="3550000"
+SQLITE_ZIP="sqlite-src-3550000.zip"
+SQLITE_SHA256="253298b330bb5c78035db3334610b7aad3f03f92f6079a667ab22d58e3c91a8f"
+# --- Boosty B-3j: OpenSSL, the long-term release line. Pins mirror
+# [cache.openssl]. usr/ports/openssl/tests holds upstream's test suite as it
+# was recorded with this release and these options: with others
+# tools/openssl-testlist.py stops the build until it is recorded again. ---
+OPENSSL_VER="3.5.10"
+OPENSSL_TARBALL="openssl-3.5.10.tar.gz"
+OPENSSL_SHA256="809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03"
+# Static: no shared libraries, no loadable modules, nothing that calls dlopen.
+# async switches stacks with ucontext, which musl has not; afalg is a Linux
+# socket family.
+OPENSSL_OPTIONS=( linux-aarch64 no-shared no-module no-dso no-async no-afalgeng )
 
 webkit_jobs() {
     # JSC's unified sources peak well over 1 GiB per job; this host has 8 GiB.
@@ -7389,8 +7442,8 @@ build_icu() {
     # mapped MAP_SHARED. --enable-tests only generates the test makefiles
     # (build_lib_tests runs them); `make all` builds no test.
     local tflags="--target=aarch64-thylacine -march=armv8-a -moutline-atomics"
-    local cflags="-O2 -fno-pie -nostdlibinc -D_GNU_SOURCE=1 -DU_HAVE_MMAP=0 -isystem $sysroot/include"
-    local cxxflags="-O2 -fno-pie -nostdlibinc -D_GNU_SOURCE=1 -DU_HAVE_MMAP=0 -isystem $sysroot/include/c++/v1 -isystem $sysroot/include"
+    local cflags="-O2 -fPIC -nostdlibinc -D_GNU_SOURCE=1 -DU_HAVE_MMAP=0 -isystem $sysroot/include"
+    local cxxflags="-O2 -fPIC -nostdlibinc -D_GNU_SOURCE=1 -DU_HAVE_MMAP=0 -isystem $sysroot/include/c++/v1 -isystem $sysroot/include"
     local cfgargs=( --host=aarch64-unknown-linux-musl --with-cross-build="$host"
           --disable-shared --enable-static --with-data-packaging=static --enable-tests
           --disable-samples --disable-extras --disable-icuio --disable-layoutex
@@ -7432,6 +7485,7 @@ build_icu() {
         || { echo "==> icu: CROSS build failed -- see $base/cross/{configure,build,install}.log" >&2; exit 1; }
     [[ -f "$stage/lib/libicuuc.a" && -f "$stage/include/unicode/uversion.h" ]] \
         || { echo "==> icu: install produced no libicuuc.a / headers under $stage" >&2; exit 1; }
+    require_pic icu "$stage"/lib/*.a
     printf '%s' "$want_stamp" > "$stamp"
     echo "    icu: $(du -sh "$stage/lib" | cut -f1) of static libs at $stage"
     ledger "icu $ICU_VER: BUILT (static, data packaged in libicudata.a)"
@@ -7494,7 +7548,8 @@ cmake_lib() {
             dep_sums="$dep_sums$(shasum -a 256 "$val" | awk '{print $1}') "
         fi
     done
-    local want_stamp="$sha | $patch_sums | ${extras[*]-} | $dep_sums| $*"
+    local -a common=( -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON )
+    local want_stamp="$sha | $patch_sums | ${extras[*]-} | $dep_sums| ${common[*]} | $*"
     local stamp="$stage/.thylacine-config"
     if [[ -f "$stamp" && "$(cat "$stamp")" == "$want_stamp" \
           && ! "$sysroot/lib/libc.a" -nt "$stamp" && ! "$sysroot/lib/libc++.a" -nt "$stamp" \
@@ -7517,7 +7572,7 @@ cmake_lib() {
     done
     cmake -S "$src" -B "$bdir" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$toolchain" \
         -DLLVMFORK="$fork/build" -DHOSTLLVM="$LLVM_PREFIX" -DTHYLACINE_SYSROOT="$sysroot" \
-        -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$stage" "$@" \
+        "${common[@]}" -DCMAKE_INSTALL_PREFIX="$stage" "$@" \
         > "$base/configure.log" 2>&1 \
         || { echo "==> $name: cmake configure failed -- see $base/configure.log" >&2; tail -20 "$base/configure.log" >&2; exit 1; }
     ninja -C "$bdir" -j"$jobs" > "$base/build.log" 2>&1 \
@@ -7528,6 +7583,7 @@ cmake_lib() {
         || { echo "==> $name: install failed -- see $base/install.log" >&2; exit 1; }
     [[ -d "$stage/lib" && -d "$stage/include" ]] \
         || { echo "==> $name: the install left no lib/ and include/ under $stage" >&2; exit 1; }
+    require_pic "$name" "$stage"/lib/*.a
     printf '%s' "$want_stamp" > "$stamp"
     ledger "$name: BUILT (static, $(du -sh "$stage/lib" | cut -f1) of libs at $stage)"
 }
@@ -7733,6 +7789,7 @@ endian = 'little'
     fi
     [[ -d "$root/lib" && -d "$root/include" ]] \
         || { echo "==> $name: the install left no lib/ and include/ under $root" >&2; exit 1; }
+    require_pic "$name" "$root"/lib/*.a
     printf '%s' "$want_stamp" > "$stamp"
     ledger "$name: BUILT (static, meson $MESON_VER, $(du -sh "$root/lib" | cut -f1) of libs at $root)"
 }
@@ -7838,6 +7895,171 @@ build_fontconfig() {
         -Ddefault-fonts-dirs=/lib/font -Dadditional-fonts-dirs=no
 }
 
+# SQLite, for WebKit (dec-2026-10-14-b3-sqlite-9p-locks), by upstream's own
+# configure and Makefile: it has neither CMake nor meson. One source tree,
+# unpatched, and two build directories, because the library and its tests want
+# opposite locking modes:
+#   lib    what the browser links, installed into the stage: EXCLUSIVE by
+#          default, no extension loading.
+#   build  upstream's test programs with upstream's default, NORMAL. mptester
+#          is several processes on one database, which EXCLUSIVE would answer
+#          SQLITE_BUSY, and speedtest1 opens a second connection.
+# Neither maps a file (Pouch has no MAP_SHARED, and 3.55.0's default is to map).
+# The port's own test is linked against each (modes-exclusive, modes-normal).
+# The generated sqlite3.c is the same for both, so it is made once.
+build_sqlite() {
+    build_zlib
+    local name=sqlite top="sqlite-src-$SQLITE_VNUM"
+    local sysroot="$BUILD_DIR/sysroot"
+    local base="$BUILD_DIR/pouch/$name"
+    local src="$base/src/$top" stage="$base/stage"
+    local file="$BUILD_DIR/cache/$SQLITE_ZIP"
+    local cc="$REPO_ROOT/tools/pouch-clang"
+    local fork="${LLVMFORK:-$HOME/projects/llvm-thylacine}"
+    local modes="$REPO_ROOT/usr/ports/sqlite/tests/sqlite-modes.c"
+    local jobs; jobs="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
+
+    [[ -x "$fork/build/bin/clang" ]] \
+        || { echo "==> $name: fork clang not found at $fork/build/bin/clang (build the LLVM fork)" >&2; exit 1; }
+    [[ -f "$file" ]] \
+        || { echo "==> $name: $file is absent -- run 'tools/forage.sh cache.$name'" >&2; exit 1; }
+    local have; have="$(shasum -a 256 "$file" | awk '{print $1}')"
+    [[ "$have" == "$SQLITE_SHA256" ]] \
+        || { echo "==> $name: $SQLITE_ZIP sha256 mismatch (got $have, want $SQLITE_SHA256)" >&2; exit 1; }
+
+    local -a common=( --host=aarch64-unknown-linux-musl --disable-tcl --disable-readline --disable-shared --disable-rpath )
+    local test_opts="-DSQLITE_MAX_MMAP_SIZE=0"
+    local lib_opts="-DSQLITE_DEFAULT_LOCKING_MODE=1 -DSQLITE_MAX_MMAP_SIZE=0"
+    local cflags="-O2 -fPIC" ldflags="-static"
+    # Every input by content: the pin, the port's test, the compiler wrapper,
+    # and the archives linked.
+    local in_sums; in_sums="$(shasum -a 256 "$modes" "$cc" "$sysroot/lib/libc.a" "$sysroot/lib/libz.a" | awk '{print $1}' | tr '\n' ' ')"
+    local want_stamp="$SQLITE_SHA256 | $in_sums| ${common[*]} | $cflags | $ldflags | build $test_opts | lib --disable-load-extension $lib_opts"
+    local stamp="$stage/.thylacine-config"
+    if [[ -f "$stamp" && "$(cat "$stamp")" == "$want_stamp" && ! "$fork/build/bin/clang" -nt "$stamp" ]]; then
+        ledger "$name: REUSED (cached + up-to-date)"
+        return 0
+    fi
+
+    echo "==> building $name $SQLITE_VER (static, with upstream's test programs, -j$jobs)"
+    rm -rf "$base"; mkdir -p "$base/src" "$base/build" "$base/lib"
+    unzip -q "$file" -d "$base/src" \
+        || { echo "==> $name: $SQLITE_ZIP does not unpack" >&2; exit 1; }
+    [[ -f "$src/main.mk" && -f "$src/configure" ]] \
+        || { echo "==> $name: unexpected zip layout (no $top/main.mk)" >&2; exit 1; }
+
+    # autosetup looks for <host>-ar and falls back to the host's own, which
+    # writes no index for ELF members: AR names LLVM's.
+    local d; local -a more
+    for d in build lib; do
+        more=(); [[ "$d" == lib ]] && more=( --disable-load-extension --prefix="$stage" )
+        ( cd "$base/$d" && env CC="$cc" CC_FOR_BUILD=cc AR="$LLVM_PREFIX/bin/llvm-ar" \
+            CFLAGS="$cflags" LDFLAGS="$ldflags" \
+            "$src/configure" "${common[@]}" ${more[@]+"${more[@]}"} ) > "$base/$d-configure.log" 2>&1 \
+            || { echo "==> $name: configure ($d) failed -- see $base/$d-configure.log" >&2; tail -20 "$base/$d-configure.log" >&2; exit 1; }
+    done
+    make -C "$base/build" -j"$jobs" sqlite3.c sqlite3.h > "$base/generate.log" 2>&1 \
+        || { echo "==> $name: sqlite3.c was not generated -- see $base/generate.log" >&2; tail -20 "$base/generate.log" >&2; exit 1; }
+    make -C "$base/build" -j"$jobs" OPTIONS="$test_opts" libsqlite3.a fuzzcheck sessionfuzz mptester speedtest1 \
+        > "$base/build.log" 2>&1 \
+        || { echo "==> $name: the test programs did not build -- see $base/build.log" >&2; tail -30 "$base/build.log" >&2; exit 1; }
+    make -C "$base/lib" -j"$jobs" OPTIONS="$lib_opts" install-lib install-headers install-pc \
+        > "$base/lib.log" 2>&1 \
+        || { echo "==> $name: the library did not build -- see $base/lib.log" >&2; tail -30 "$base/lib.log" >&2; exit 1; }
+    [[ -f "$stage/lib/libsqlite3.a" && -f "$stage/include/sqlite3.h" && -f "$stage/lib/pkgconfig/sqlite3.pc" ]] \
+        || { echo "==> $name: the install left no library, header or .pc under $stage" >&2; exit 1; }
+    require_pic "$name" "$stage/lib/libsqlite3.a"
+    cmp -s "$base/build/sqlite3.c" "$base/lib/sqlite3.c" \
+        || { echo "==> $name: the two build directories generated different sqlite3.c" >&2; exit 1; }
+    local m from
+    for m in exclusive normal; do
+        from="$base/build"; [[ "$m" == exclusive ]] && from="$base/lib"
+        "$cc" $cflags $ldflags -I"$from" -o "$base/build/modes-$m" "$modes" "$from/libsqlite3.a" -lm \
+            > "$base/modes-$m.log" 2>&1 \
+            || { echo "==> $name: modes-$m did not link -- see $base/modes-$m.log" >&2; tail -20 "$base/modes-$m.log" >&2; exit 1; }
+    done
+    printf '%s' "$want_stamp" > "$stamp"
+    ledger "$name $SQLITE_VER: BUILT (static, $(du -sh "$stage/lib" | cut -f1) of libs at $stage)"
+}
+
+# OpenSSL, for WebKit's curl (dec-2026-10-14-b3-port-policy), by upstream's own
+# Configure and Makefile. The port's patches are for what upstream does only on
+# the systems it knows: read the CPU's features from getauxval, and take the
+# seed from getrandom. Both are checked in the archive, where a build that lost
+# one would still work on this machine. The device paths are compiled in
+# (/etc/ssl, /usr/lib), so it installs under the stage with DESTDIR. The test
+# programs become one (tools/openssl-onebin.py).
+build_openssl() {
+    if sysroot_is_stale; then build_sysroot; fi
+    local name=openssl top="openssl-$OPENSSL_VER"
+    local sysroot="$BUILD_DIR/sysroot"
+    local base="$BUILD_DIR/pouch/$name"
+    local src="$base/src/$top" stage="$base/stage"
+    local file="$BUILD_DIR/cache/$OPENSSL_TARBALL"
+    local cc="$REPO_ROOT/tools/pouch-clang"
+    local fork="${LLVMFORK:-$HOME/projects/llvm-thylacine}"
+    local rec="$REPO_ROOT/usr/ports/openssl/tests" onebin="$REPO_ROOT/tools/openssl-onebin.py"
+    local jobs; jobs="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
+    local -a patches=( "$REPO_ROOT/usr/ports/$name/patches"/*.patch )
+
+    [[ -x "$fork/build/bin/clang" ]] \
+        || { echo "==> $name: fork clang not found at $fork/build/bin/clang (build the LLVM fork)" >&2; exit 1; }
+    [[ -f "$file" ]] \
+        || { echo "==> $name: $file is absent -- run 'tools/forage.sh cache.$name'" >&2; exit 1; }
+    local have; have="$(shasum -a 256 "$file" | awk '{print $1}')"
+    [[ "$have" == "$OPENSSL_SHA256" ]] \
+        || { echo "==> $name: $OPENSSL_TARBALL sha256 mismatch (got $have, want $OPENSSL_SHA256)" >&2; exit 1; }
+
+    # Every input by content: the pin, the patches, the recording (it names the
+    # programs to link), the linking tool, the compiler wrapper, and libc.
+    local in_sums; in_sums="$(shasum -a 256 "${patches[@]}" "$rec/recording.json" "$onebin" "$cc" "$sysroot/lib/libc.a" | awk '{print $1}' | tr '\n' ' ')"
+    local want_stamp="$OPENSSL_SHA256 | $in_sums| ${OPENSSL_OPTIONS[*]}"
+    local stamp="$stage/.thylacine-config"
+    if [[ -f "$stamp" && "$(cat "$stamp")" == "$want_stamp" && ! "$fork/build/bin/clang" -nt "$stamp" ]]; then
+        ledger "$name: REUSED (cached + up-to-date)"
+        return 0
+    fi
+
+    echo "==> building $name $OPENSSL_VER (static, with upstream's test programs, -j$jobs)"
+    rm -rf "$base"; mkdir -p "$base/src" "$base/build"
+    tar -xf "$file" -C "$base/src"
+    [[ -f "$src/Configure" ]] \
+        || { echo "==> $name: unexpected tarball layout (no $top/Configure)" >&2; exit 1; }
+    local p
+    for p in "${patches[@]}"; do
+        apply_patch_exact "$src" "$p" "$name"
+    done
+    # No LDFLAGS=-static here: Configure answers it by leaving out threads and
+    # -fPIC, that is by a library without locks.
+    ( cd "$base/build" && env -u LDFLAGS CC="$cc" AR="$LLVM_PREFIX/bin/llvm-ar" RANLIB="$LLVM_PREFIX/bin/llvm-ranlib" \
+        perl "../src/$top/Configure" "${OPENSSL_OPTIONS[@]}" --prefix=/usr --openssldir=/etc/ssl --libdir=lib ) \
+        > "$base/configure.log" 2>&1 \
+        || { echo "==> $name: Configure failed -- see $base/configure.log" >&2; tail -20 "$base/configure.log" >&2; exit 1; }
+    make -C "$base/build" -j"$jobs" build_libs > "$base/build.log" 2>&1 \
+        || { echo "==> $name: the libraries did not build -- see $base/build.log" >&2; tail -30 "$base/build.log" >&2; exit 1; }
+    make -C "$base/build" install_dev DESTDIR="$stage" > "$base/install.log" 2>&1 \
+        || { echo "==> $name: install failed -- see $base/install.log" >&2; tail -20 "$base/install.log" >&2; exit 1; }
+    local lib="$stage/usr/lib" fn
+    [[ -f "$lib/libcrypto.a" && -f "$lib/libssl.a" && -f "$stage/usr/include/openssl/ssl.h" ]] \
+        || { echo "==> $name: the install left no libraries or headers under $stage/usr" >&2; exit 1; }
+    grep -Eq '^# *define OPENSSL_THREADS$' "$stage/usr/include/openssl/configuration.h" \
+        || { echo "==> $name: configured without threads: its locks would do nothing" >&2; exit 1; }
+    require_pic "$name" "$lib/libcrypto.a" "$lib/libssl.a"
+    "$LLVM_PREFIX/bin/llvm-nm" "$lib/libcrypto.a" "$lib/libssl.a" > "$base/symbols" 2>/dev/null
+    for fn in getauxval getrandom pipe2; do
+        grep -Eq "^ +U $fn\$" "$base/symbols" \
+            || { echo "==> $name: the libraries do not call $fn: a patch of the port has no effect" >&2; exit 1; }
+    done
+    if grep -Eq "^ +U (send|recv)m?msg\$" "$base/symbols"; then
+        echo "==> $name: the libraries call sendmsg or a relative of it, which Pouch answers ENOSYS" >&2; exit 1
+    fi
+    "$onebin" --build "$base/build" --recording "$rec" --cc "$cc" --lld "$LLD_PREFIX/bin/ld.lld" \
+        --objcopy "$LLVM_PREFIX/bin/llvm-objcopy" --jobs "$jobs" --log "$base/tests.log" \
+        || { echo "==> $name: the test programs did not link -- see $base/tests.log" >&2; exit 1; }
+    printf '%s' "$want_stamp" > "$stamp"
+    ledger "$name $OPENSSL_VER: BUILT (static, $(du -sh "$lib" | cut -f1) of libs at $lib)"
+}
+
 build_lib_tests() {
     # Boosty B-3 (dec-2026-10-14-b3-test-bar): each browser library's compiled
     # upstream test programs, cross-built against the same static archives the
@@ -7904,6 +8126,8 @@ lib_tests_muster() {
     build_libwebp           # libpng and libjpeg-turbo first
     build_libxml2
     build_fontconfig        # FreeType, HarfBuzz and FreeType's first pass first
+    build_sqlite
+    build_openssl
     local meson; meson="$(meson_tool)" || exit 1
     local out="$BUILD_DIR/pouch/lib-tests"
     local stage="$out/stage"
@@ -7918,10 +8142,16 @@ lib_tests_muster() {
     # checked before it is trusted.
     python3 "$REPO_ROOT/tools/test-libtests-manifest.py" > /dev/null \
         || { echo "==> lib tests: tools/test-libtests-manifest.py failed" >&2; exit 1; }
+    LLVM_PREFIX="$LLVM_PREFIX" LLD_PREFIX="$LLD_PREFIX" python3 "$REPO_ROOT/tools/test-check-pic-archives.py" > /dev/null \
+        || { echo "==> lib tests: tools/test-check-pic-archives.py failed" >&2; exit 1; }
+    python3 "$REPO_ROOT/tools/test-sqlite-testlist.py" > /dev/null \
+        || { echo "==> lib tests: tools/test-sqlite-testlist.py failed" >&2; exit 1; }
+    python3 "$REPO_ROOT/tools/test-openssl-testlist.py" > /dev/null \
+        || { echo "==> lib tests: tools/test-openssl-testlist.py failed" >&2; exit 1; }
     local lib lbase top dev json kind host devp d
     local -a extra skips
     : > "$out/writable"
-    for lib in libpng libjpeg-turbo libwebp libxml2 freetype harfbuzz fontconfig; do
+    for lib in libpng libjpeg-turbo libwebp libxml2 freetype harfbuzz fontconfig sqlite openssl; do
         lbase="$BUILD_DIR/pouch/$lib"
         top="$(basename "$(find "$lbase/src" -mindepth 1 -maxdepth 1 -type d)")"
         dev="/var/lib_tests/$lib"
@@ -7959,13 +8189,29 @@ lib_tests_muster() {
         elif [[ "$lib" == libwebp ]]; then
             sed -e "s|@BUILD@|$lbase/build|g" -e "s|@SRC@|$lbase/src/$top|g" \
                 "$REPO_ROOT/tools/libtests-webp.json" > "$json"
+        elif [[ "$lib" == sqlite ]]; then
+            python3 "$REPO_ROOT/tools/sqlite-testlist.py" --src "$lbase/src/$top" \
+                --build "$lbase/build" --out "$json" > "$out/$lib.list.log" 2>&1 \
+                || { cat "$out/$lib.list.log" >&2; echo "==> lib tests: $lib's recipes could not be read" >&2; exit 1; }
+            # A database in WAL mode that several processes open needs the -shm
+            # file mapped shared by all of them.
+            for d in crash01 multiwrite01; do
+                skips+=( --not-run "mptest-$d-wal=several processes in WAL mode need a shared mapping of the -shm file, which this system has not (dec-2026-10-14-b3-sqlite-9p-locks)" )
+            done
+        elif [[ "$lib" == openssl ]]; then
+            json="$out/$lib.steps.json"
+            python3 "$REPO_ROOT/tools/openssl-testlist.py" steps --recording "$REPO_ROOT/usr/ports/openssl/tests" \
+                --src "$lbase/src/$top" --build "$lbase/build" --pin "$OPENSSL_VER:$OPENSSL_SHA256" \
+                --options "${OPENSSL_OPTIONS[*]}" --out "$json" > "$out/$lib.list.log" 2>&1 \
+                || { cat "$out/$lib.list.log" >&2; echo "==> lib tests: $lib's recorded tests cannot be used" >&2; exit 1; }
+            extra=( --steps "$json" --map "$REPO_ROOT/usr/ports/openssl/tests/data=$dev/data" )
         else
             ( cd "$lbase/build" && ctest --show-only=json-v1 ) > "$json" \
                 || { echo "==> lib tests: ctest could not list $lib's tests" >&2; exit 1; }
         fi
         # The build and source trees map side by side, so a path one test
         # names relative to its directory resolves the same on the device.
-        [[ "${extra[0]:-}" == --meson ]] || extra=( --json "$json" ${extra[@]+"${extra[@]}"} )
+        [[ "${extra[0]:-}" == --meson || "${extra[0]:-}" == --steps ]] || extra=( --json "$json" ${extra[@]+"${extra[@]}"} )
         python3 "$REPO_ROOT/tools/libtests-manifest.py" --lib "$lib" \
             --map "$lbase/build=$dev/build" --map "$lbase/src=$dev/src" \
             --logs "/tmp/muster-$lib" ${extra[@]+"${extra[@]}"} ${skips[@]+"${skips[@]}"} \
@@ -7977,6 +8223,7 @@ lib_tests_muster() {
                 exe)  "$LLVM_PREFIX/bin/llvm-strip" -o "$stage$devp" "$host" \
                           || { echo "==> lib tests: llvm-strip $host failed" >&2; exit 1; } ;;
                 file) cp "$host" "$stage$devp" ;;
+                link) ln -s "$host" "$stage$devp" ;;
                 # A tar pipe merges: `cp -R dir existing-dir` would nest.
                 tree) mkdir -p "$stage$devp"
                       ( cd "$host" && tar -cf - . ) | ( cd "$stage$devp" && tar -xf - ) \
@@ -8014,6 +8261,13 @@ lib_tests_muster() {
             cp "$lbase/src/$top/test/4x6.pcf" "$stage$dev/src/$top/test/4x6.pcf" \
                 || { echo "==> lib tests: $lib's test/4x6.pcf did not stage" >&2; exit 1; }
         fi
+        if [[ "$lib" == sqlite ]]; then
+            # mptester's scripts --source others beside them, which the test
+            # list does not carry.
+            mkdir -p "$stage$dev/src/$top"
+            ( cd "$lbase/src/$top" && tar -cf - mptest ) | ( cd "$stage$dev/src/$top" && tar -xf - ) \
+                || { echo "==> lib tests: $lib's mptest/ did not stage" >&2; exit 1; }
+        fi
         if [[ "$lib" == harfbuzz ]]; then
             # The thread tests read fonts and texts their source names
             # (test/threads/*.cc default_tests), run from the source top.
@@ -8025,7 +8279,7 @@ lib_tests_muster() {
         fi
         grep -c '^test ' "$lt/$lib.manifest" > "$out/$lib.count"
     done
-    ledger "lib tests: muster lists STAGED (libpng $(cat "$out/libpng.count"), libjpeg-turbo $(cat "$out/libjpeg-turbo.count"), libwebp $(cat "$out/libwebp.count"), libxml2 $(cat "$out/libxml2.count"), freetype $(cat "$out/freetype.count"), harfbuzz $(cat "$out/harfbuzz.count"), fontconfig $(cat "$out/fontconfig.count") tests)"
+    ledger "lib tests: muster lists STAGED (libpng $(cat "$out/libpng.count"), libjpeg-turbo $(cat "$out/libjpeg-turbo.count"), libwebp $(cat "$out/libwebp.count"), libxml2 $(cat "$out/libxml2.count"), freetype $(cat "$out/freetype.count"), harfbuzz $(cat "$out/harfbuzz.count"), fontconfig $(cat "$out/fontconfig.count"), sqlite $(cat "$out/sqlite.count"), openssl $(cat "$out/openssl.count") tests)"
     stage_font_runtime
 }
 
@@ -9108,6 +9362,8 @@ case "$target" in
     codecs)      build_libwebp     ;;
     libxml2)     build_libxml2     ;;
     fonts)       build_fontconfig  ;;
+    sqlite)      build_sqlite      ;;
+    openssl)     build_openssl     ;;
     jsc)         build_jsc         ;;
     quake-host)  build_quake_host  ;;
     clade)       build_clade       ;;
@@ -9133,7 +9389,7 @@ case "$target" in
     clean)       clean             ;;
     *)
         echo "Unknown target: $target" >&2
-        echo "Valid: kernel, ramfs, sysroot, pouch-progs, rust-progs, sdl2, tyrquake, vkquake, dosbox-x, gnumake, libcxx, icu, lib-tests, codecs, libxml2, fonts, jsc, stratumd, userspace, disk, pool, go-probes, all, clean" >&2
+        echo "Valid: kernel, ramfs, sysroot, pouch-progs, rust-progs, sdl2, tyrquake, vkquake, dosbox-x, gnumake, libcxx, icu, lib-tests, codecs, libxml2, fonts, sqlite, openssl, jsc, stratumd, userspace, disk, pool, go-probes, all, clean" >&2
         exit 1
         ;;
 esac

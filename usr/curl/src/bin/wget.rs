@@ -118,7 +118,7 @@ fn download(raw: &str, out: Option<&str>, quiet: bool) -> i64 {
 
     match File::create(&target) {
         Ok(mut f) => {
-            if f.write_all(body).is_err() {
+            if f.write_all(body).and_then(|()| f.close()).is_err() {
                 return die(&format!("write to {} failed", target));
             }
         }

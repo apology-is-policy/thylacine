@@ -169,7 +169,7 @@ static struct Walkqid *devenv_walk(struct Spoor *c, struct Spoor *nc,
 
     // Stamp the Env device number of whatever resolved the position (V-4b-5).
     // Every other Dev's qid namespace is global, so its Spoors can carry the
-    // static devno 0 and (devno, qid.path) still names one file tree-wide.
+    // Dev's devno and (devno, qid.path) still names one file tree-wide.
     // devenv's is PER-PROC -- entry ids restart at 1 in every Env -- so without
     // this two Procs' unrelated variables both report (0, 1) and claim to be the
     // same file. That is not only a wrong `fstat`: the REVENANT Image cache is

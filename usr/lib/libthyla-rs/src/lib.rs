@@ -508,6 +508,13 @@ pub const T_WALK_CREATE_DMSRVREMOTE: u32 = 0x0040_0000;
 // root_spoor.
 pub const T_WALK_OPEN_FROM_ROOT: i64  = -1;
 
+// For t_unlink, t_rename (either side) and t_walk_create in place of the
+// directory: the name beside it is a whole path, absolute or relative to the
+// current directory (SYS_NAME_IS_PATH; IDENTITY-DESIGN.md 9.3.1).
+// t_walk_create is then mkdir: omode 0, perm with T_WALK_CREATE_DMDIR, and it
+// answers 0 instead of a handle.
+pub const T_NAME_IS_PATH: i64         = -2;
+
 // Maximum single-component name length for SYS_WALK_OPEN. Multi-
 // component paths split at '/' and call SYS_WALK_OPEN per component.
 pub const T_WALK_OPEN_NAME_MAX: usize = 255;
@@ -1023,6 +1030,8 @@ pub const T_CAP_POST_SERVICE: u64 = 1 << 13; // elevated /srv posting, propagate
 // (STALK-DESIGN 5.2 / D8). joey -> login -> the per-user home proxy; the
 // user's shell is deliberately NOT given it.
 pub const T_CAP_TCB_DIAL: u64        = 1 << 14;
+/// Fork-grantable: writes `/ctl/power` (docs/POWER-DESIGN.md).
+pub const T_CAP_POWER: u64           = 1 << 15;
 pub const T_CAP_JIT: u64             = 1 << 11;  // elevation-only; code-Burrow creation (I-42)
 pub const T_CAP_AUDIO_GRAPH: u64     = 1 << 12;  // elevation-only; Nocturne whole-sink authority (I-46; NOCTURNE.md 6.8)
 
@@ -1829,9 +1838,8 @@ pub unsafe fn t_dup(oldfd: i64, rights: u32) -> i64 {
 //   = 0  : EOF (peer closed write side)
 //   < 0  : error (-1 on invalid fd / bad buf / fault)
 //
-// Per-call cap is 128 KiB (kernel-side SYS_RW_MAX, CF-3 A; the 9P
-// transport clamps a single RPC's payload below that, so short reads
-// stay normal); userspace loops for larger transfers.
+// A file whose bytes are stored is read to `len` or its end. A pipe, a
+// terminal, a socket or a served file gives what it has: loop for more.
 //
 // Safety: caller must ensure `buf` points to at least `len` writable
 // bytes in valid user-VA memory.
@@ -1890,9 +1898,10 @@ pub struct TPollFd {
 //   > 0 → block for at most `timeout_ms` milliseconds.
 //
 // Returns the number of pollfds with `revents != 0` (≥ 0), or -1 on
-// error (nfds == 0 or > 64, or fds points outside user-VA).
+// error (nfds > 1024, or fds points outside user-VA), or -T_E_NOMEM for
+// more than 64 without kernel memory.
 //
-// `nfds` is bounded by the kernel at POLL_MAX_NFDS (64). The kernel
+// `nfds` is bounded by the kernel at POLL_MAX_NFDS (1024). The kernel
 // writes `revents` back to each pollfd in `fds` in place.
 //
 // Safety: `fds` must point to `nfds` writable `TPollFd` records in
@@ -2030,6 +2039,52 @@ pub unsafe fn t_note_wait(how: u64, set: u64, record: *mut TNoteRecord, timeout_
         in("x2") record as u64,
         in("x3") timeout_ns,
         in("x8") T_SYS_NOTE_WAIT,
+        options(nostack)
+    );
+    x0
+}
+
+// t_note_poll -- t_note_wait's third form (T_NOTE_WAIT_POLL): poll `nfds` records
+// under the note mask `mask`, with no window between the mask and the wait.
+// `timeout_ns` < 0 waits without end, 0 does not wait. The caller's mask is back
+// when it returns.
+//
+// Returns the count of ready fds, 0 at the deadline; -T_E_INTR when a caught note the
+// mask admits ended it, whose handler has run; -T_E_INVAL, -T_E_FAULT as t_poll.
+//
+// Safety: `fds` must point to `nfds` writable TPollFd records in user-VA memory.
+#[inline(always)]
+pub unsafe fn t_note_poll(mask: u64, fds: *mut TPollFd, nfds: usize, timeout_ns: i64) -> i64 {
+    let mut x0: i64 = T_NOTE_WAIT_POLL as i64;
+    asm!(
+        svc!(),
+        inlateout("x0") x0,
+        in("x1") mask,
+        in("x2") fds as u64,
+        in("x3") timeout_ns,
+        in("x4") nfds as u64,
+        in("x8") T_SYS_NOTE_WAIT,
+        options(nostack)
+    );
+    x0
+}
+
+// t_notify -- register the Proc's note handler, or take it back with 0. The kernel
+// enters it on the user stack with x0 = the note's name, x1 = its argument and x2 = its
+// row's flags, and it ends with SYS_NOTED. With no table (t_note_dispose) it catches
+// every note.
+//
+// Returns 0, or -1 for an address that is none of the caller's or not 4-aligned.
+//
+// Safety: `handler_va` must be a function that ends with SYS_NOTED and touches nothing
+// that the code it interrupts may hold.
+#[inline(always)]
+pub unsafe fn t_notify(handler_va: u64) -> i64 {
+    let mut x0: i64 = handler_va as i64;
+    asm!(
+        svc!(),
+        inlateout("x0") x0,
+        in("x8") T_SYS_NOTIFY,
         options(nostack)
     );
     x0
@@ -3627,7 +3682,7 @@ pub unsafe fn t_lseek(spoor_fd: i64, offset: i64, whence: u32) -> i64 {
 // offset `off` (#37). The per-Spoor cursor is neither read nor advanced.
 // Returns bytes read (>0), 0 at EOF, -1 / -errno on error -- including
 // off < 0 and a non-seekable Dev (the POSIX ESPIPE shape: pread on a
-// pipe fails). Per-call cap is SYS_RW_MAX (128 KiB, CF-3 A); loop for more.
+// pipe fails). As t_read for how much one call gives.
 #[inline(always)]
 pub unsafe fn t_pread(spoor_fd: i64, buf: *mut u8, len: usize, off: i64) -> i64 {
     let mut x0: i64 = spoor_fd;
@@ -4484,6 +4539,9 @@ pub const T_SYS_HANDLE_FLAGS_GET: u64 = 129;
 pub const T_HANDLE_CLOSE_ON_EXEC: u64 = 1;
 /// `t_handle_dup_to` only: the target is a floor (lowest free at or above).
 pub const T_HANDLE_DUP_LOWEST: u64 = 2;
+/// `t_handle_dup_to` only, without `T_HANDLE_DUP_LOWEST`: the source number is
+/// free afterwards.
+pub const T_HANDLE_MOVE: u64 = 4;
 /// `t_handle_flags_get`'s open-file status beside bit0 (kernel SYS_HANDLE_STATUS_*).
 pub const T_HANDLE_STATUS_OMODE_SHIFT: u64 = 8;
 pub const T_HANDLE_STATUS_OMODE_MASK: u64 = 0x300;

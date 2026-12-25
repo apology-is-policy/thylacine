@@ -9,7 +9,7 @@ guarded-by: []
 validated-by: [gate-smp]
 locks: [lock-kmem-cache, lock-cache-list, lock-buddy-zone]
 created: 2026-08-01
-updated: 2026-11-03
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -28,6 +28,13 @@ structs; requests above `SLUB_MAX_OBJECT_SIZE` (2048) bypass to
   page-rounding of an n within `PAGE_SIZE-1` of SIZE_MAX wrapped to a
   1-page success — which also defeated `kcalloc`'s n*size overflow
   check for size == 1 — now rejected before rounding.
+- `kmalloc_user(n, exempt)` — kernel memory that a call holds for a user Proc while
+  it sleeps: whole pages out of `alloc_user_pages`, so charged to the user pool by
+  the block's real size and refused with it ([[inv-i32]]). `kfree` returns the block
+  and, through `free_pages`, the charge. For poll's long calls and for a transfer
+  past the bounce budget. `capacity.kmalloc_user_is_the_pools`. A call takes it through
+  `proc_call_alloc`, which counts it on the Proc as well ([[inv-i32]]);
+  `kmalloc_user_pages(n)` says what such a block takes, 0 where there is none.
 - `kzalloc` = `| KP_ZERO`; `kcalloc` (tests build only) overflow-checks n*size.
 - `kfree(p)` — NULL no-op; slab pages validate **slot-boundary**
   (F32: an interior pointer would corrupt the freelist or deref the
@@ -42,6 +49,10 @@ structs; requests above `SLUB_MAX_OBJECT_SIZE` (2048) bypass to
   proc, vma and territory caches panicked until 2026-11-05. `slab_refusal.*`
   injects the shortfall one allocation at a time, on the calling thread only
   (`kmem_cache_test_refuse`, tests build), and asserts each unwind leaves nothing.
+  `kmem_cache_test_balance` is what the thread has allocated since then, less what it has
+  freed. Both see kmalloc's requests above 2048 bytes too, which no cache serves: the
+  refusal has the name `kmalloc-large` for them. `kmalloc_user` takes part in both under that
+  name, since `kfree` counts what it gave.
   The lever sits beside the real allocation, so a refusal leaves by the path a
   shortfall takes. A thread's fork shape, with a copied handle table, is not driven.
 - `kmem_cache_destroy(c)` (tests build only) — **caller-quiesce contract** (RW-1 F-S2:

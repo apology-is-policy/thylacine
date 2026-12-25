@@ -338,6 +338,15 @@ struct Burrow {
     // refunds). Read under `lock`.
     bool             shared_out;
 
+    // Set once: something writes the block past the mapping of the space that attached it.
+    // The guests of a share do (SYS_WEFT_SHARE), and so does an I/O ring, which reaches its
+    // own block and its registered buffers by the kernel's address, whatever has become of
+    // the mapping since. Such a block can never again be one "that nobody writes", which is
+    // what lets a fork share an eager block outright (clone_one_vma). Set under `lock`, first
+    // in an as->lock hold of that space or before anybody maps the block, so that lock is
+    // enough for the fork to read it.
+    bool             written_past;
+
     // D-3c F1: a single-linked stack for DEFERRED free. A teardown that runs
     // under as->lock cannot free a Burrow inline -- the FILE arm's spoor_clunk
     // may sleep (a 9P Tclunk), and sleeping under a plain spinlock is the
@@ -681,6 +690,9 @@ void *burrow_lazy_slot_kva(struct Burrow *v, size_t slot);
 // Extincts on NULL or corrupted magic (UAF defense).
 void burrow_ref(struct Burrow *v);
 
+// From now on something writes `v` past its mapping (Burrow.written_past, which names the lock).
+void burrow_note_written_past(struct Burrow *v);
+
 // Decrement handle_count. If both counts reach 0, free pages and the
 // struct. Maps to spec's HandleClose action. Called by handle_close
 // for KOBJ_BURROW handles.
@@ -793,8 +805,9 @@ void burrow_charge_record(struct Burrow *v, const struct Proc *p, u32 pages);
 // burrow_release_mapping_settled_deferred: mapping drop, DEFERRED (D-3c F1,
 // above) -- returns the now-dead Burrow without freeing it, for a caller
 // holding as->lock to free after the unlock. Qualifies iff this drop
-// frees the region OR the region is shared out (the sharer's own detach must
-// settle then, because the surviving foreign mapping cannot name the payer);
+// frees the region OR it is the payer's last mapping and the region survives
+// elsewhere (the payer's own detach must settle then, because the surviving
+// foreign mapping cannot name the payer): shared out, or with no handle on it;
 // shared_out is observed under that same lock, and being monotonic false->true
 // a later observation can only ADD a reason to settle.
 //
@@ -807,8 +820,15 @@ bool burrow_unref_settled_in(struct Burrow *v, const struct AddrSpace *payer,
                              u32 *out_refund);
 bool burrow_unref_settled(struct Burrow *v, const struct Proc *payer,
                           u32 *out_refund);
+// `last`: no other mapping of `payer` names the region. What it paid comes back then,
+// though another space maps the region yet, unless a handle holds it: that may be the
+// payer's own (a Loom's registered buffer), whose drop settles when it frees the region.
+// Of a region shared out the handle is not asked, so there a Loom of the payer's goes on
+// holding what nobody counts (a known caveat of sub-kernel-loom). `whole`: no record names `payer`, which
+// paid for the whole block all the same (VMA_FLAG_WHOLE); no handle is its own.
 struct Burrow *burrow_release_mapping_settled_deferred(struct Burrow *v,
                                                        const struct AddrSpace *payer,
+                                                       bool last, bool whole,
                                                        u32 *out_refund);
 
 // Votes 118 + 119: the payer record of a PRIVATE FILE Burrow (ARCH 25.4

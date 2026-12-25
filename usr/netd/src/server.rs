@@ -9,15 +9,11 @@
 // fids that name its subtree; the LAST clunk frees N (the only free path, the
 // I-10/I-11 invariant). Treaddir lists the live N directories.
 //
-// net-2c-2 makes the connection LIVE: clone reserves a real smoltcp TCP socket
-// (the section-3.4 ALLOCATED state), and the `Net` table now OWNS the smoltcp
-// interface + socket set (moved in after DHCP) so the 9P dispatch reaches them.
-// Writing `ctl` "connect a.b.c.d!port" active-opens the socket (CONNECTING);
-// `status`/`local`/`remote` report the live state + endpoints; `data` read/write
-// IS recv/send on the byte stream. Last clunk frees N; the socket transfers
-// to bounded private retirement (NET-CLOSE-DESIGN). `data` I/O is non-blocking at net-2c-2 (a 0-length read is
-// ambiguous between "no data yet" and EOF); blocking/readiness is the dev9p.poll
-// leg (net-6). `announce`/`listen` (the server side) is net-3.
+// The `Net` table OWNS the smoltcp interface + socket set (moved in after DHCP) so
+// the 9P dispatch reaches them. What a TCP conversation does is in stream.rs
+// (section 3.6), what a datagram conversation does in the dgram crate (3.5). Last
+// clunk frees N; a TCP socket transfers to bounded private retirement
+// (NET-CLOSE-DESIGN).
 //
 // netd is single-threaded (one Proc, one serve() loop): every 9P frame across
 // every session is processed sequentially, so the global connection table (the
@@ -32,6 +28,7 @@
 // every Proc in the namespace is multiplexed. The codec is libthyla_rs::ninep.
 
 use crate::NicDevice;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use libthyla_rs::ninep as p9;
 use libthyla_rs::time::{sleep, Duration, Instant};
@@ -40,53 +37,70 @@ use libthyla_rs::{
     t_close, t_open, t_walk_create, T_GID_SYSTEM, T_OPATH, T_OREAD, T_PRINCIPAL_SYSTEM,
     T_WALK_OPEN_FROM_ROOT,
 };
-use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
-use smoltcp::phy::{ChecksumCapabilities, Device, Loopback, Medium};
+use smoltcp::iface::{
+    Config, Interface, PollIngressSingleResult, PollResult, SocketHandle, SocketSet,
+};
+use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Loopback, Medium};
 use smoltcp::socket::{dhcpv4, dns, icmp, tcp, udp};
-use smoltcp::time::Instant as SmolInstant;
+use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
 use smoltcp::wire::{
     DnsQueryType, EthernetAddress, HardwareAddress, Icmpv4Packet, Icmpv4Repr, IpAddress, IpCidr,
     IpEndpoint, IpListenEndpoint, Ipv4Address, Ipv4Cidr,
 };
 
+#[path = "stream.rs"]
+mod stream;
+use stream::{Listener, Stage, Stream};
+
+#[path = "clients.rs"]
+mod clients;
+pub use clients::Clients;
+
 /// Max concurrent 9P connections the accept loop tracks. In practice the dev9p
 /// mount drives ONE kernel-client session; the headroom covers a future direct
 /// open=connect consumer (a native /net client that does not cross the mount).
-pub const MAX_CONNS: usize = 8;
+const MAX_CONNS: usize = 8;
 
-/// Per-connection fid-table size: one fid per open file/dir the client holds.
-/// DERIVED from the slot bound, so that the slot table, not this one, is what a
-/// busy box runs out of. The whole box reaches /net over ONE kernel session, so
-/// this table is shared by every Proc. A pouch socket holds three fids (its
-/// ctl, data and ready fds, shared by every Proc that inherits them); a
-/// vivarium socket holds one ctl-or-data fid, shared the same way, plus one
-/// `ready` fid per Proc that polls it (the kernel caches one per connection per
-/// Proc, however many dup'd numbers name it). A fourth per slot covers the walks
-/// and short-lived opens in flight, so every socket fits while at most two Procs
-/// poll it. It is a pool, not a per-client quota: one Proc holding many /net
-/// files can still fill it. A full table answers a Twalk E_NOMEM.
-/// viv-pheno-probe's L300 turns red on a per-row readiness cache only while
-/// this is below 66 (the attach root, a listener's ctl, its client's data and
-/// 63 ready fids): raising MAX_SLOTS re-derives that leg.
+/// Fids one 9P connection may hold. DERIVED from the slot bound, so that the slot
+/// table, not this one, is what a busy box runs out of. The whole box reaches /net
+/// over ONE kernel session, so this bound is shared by every Proc. A socket holds one
+/// fid, its `data`, however many Procs and numbers share it; one of the C library's
+/// older kind holds its ctl and a `ready` besides, and a vivarium socket a `ready` per
+/// Proc that polls it. The rest covers the walks and short opens in flight. It is a
+/// pool, not a per-client quota: one Proc holding many /net files can still fill it.
+/// Past it a Twalk gets E_NOMEM.
 const MAX_FIDS: usize = MAX_SLOTS * 4;
 
-/// Max live `/net/tcp/N/` connection slots. A bound, not headroom: an unbounded
-/// connection table is a DoS vector (#65 resource floor), so clone-minting fails
-/// (ENFILE) past this. Raise as the workload demands.
-const MAX_SLOTS: usize = 16;
+/// Conversations of all protocols together. A bound, not headroom: an unbounded table
+/// is a DoS vector (#65 resource floor), so clone-minting fails past this.
+const MAX_SLOTS: usize = 256;
 
 // Public slots and transport buffers have separate lifetimes. The event loop
-// owns both; admission counts every TCP socket before allocation. A last clunk
+// owns both; admission counts every TCP socket before allocation, a listener's
+// ears included (stream.rs). A last clunk
 // transfers a handle, never buffers, into preallocated retirement metadata.
-// No slot/generation/Weft mapping survives this transfer. See NET-CLOSE-DESIGN.
-const MAX_TCP_TRANSPORTS: usize = 64;
+// No slot, number or Weft mapping survives this transfer. See NET-CLOSE-DESIGN.
+const MAX_TCP_TRANSPORTS: usize = 320;
 const TCP_RETIRE_MS: u64 = 30_000;
+/// How long a reset may take to leave: smoltcp sends it when it next looks at the socket.
+const TCP_RESET_MS: u64 = 1_000;
 
 #[derive(Clone, Copy)]
 struct RetiredTcp {
     handle: SocketHandle,
     lo: bool,
     deadline_ms: u64,
+    /// Bytes came that nobody will read: their sender is to hear of it.
+    lost: bool,
+}
+
+/// Throw away what came, and say whether anything had.
+fn discard_rx(socket: &mut tcp::Socket) -> bool {
+    let any = socket.can_recv();
+    while socket.can_recv() {
+        let _ = socket.recv(|bytes| (bytes.len(), ()));
+    }
+    any
 }
 
 /// Max deferred accepts in flight (one held listen Rlopen per entry). Bounds the
@@ -106,38 +120,81 @@ const SRV_MSIZE_USIZE: usize = SRV_MSIZE as usize;
 /// Per-connection smoltcp TCP socket buffer sizes (rx/tx) -- the TCP window. 64
 /// KiB each (Weft-0 / NET-THROUGHPUT.md Tier A) covers the bandwidth-delay
 /// product at the Tier-A target over the NIC round-trip, 2x the 32 KiB per-op
-/// chunk so the NIC pipeline stays full while the next 9P op crosses. MAX_SLOTS
-/// is the public slot limit; MAX_TCP_TRANSPORTS * (rx + tx) bounds live plus
-/// retiring TCP buffers at 8 MiB.
+/// chunk so the NIC pipeline stays full while the next 9P op crosses.
+/// MAX_TCP_TRANSPORTS * (rx + tx) bounds all TCP buffers at 40 MiB.
 const TCP_RX_BUF: usize = 65536;
 const TCP_TX_BUF: usize = 65536;
+
+/// How long the network may hold a datagram back (nobody answers for the next
+/// hop) before it and those behind it are given up: smoltcp would ask for that
+/// neighbour for ever.
+const UDP_UNSENT_MS: u64 = 3_000;
+/// Sockets of conversations that ended, or moved to loopback, with something unsent. Past
+/// it the oldest is given up.
+const MAX_UDP_LEAVING: usize = 64;
+
+struct UdpLeaving {
+    socket: SocketHandle,
+    end: u64,
+    /// What it owes has no bytes, so nobody can tell when it has left.
+    empty: bool,
+}
+
+/// Held reads, and held readiness requests, of the box; the most one conversation has of
+/// either; and the held writes of one, which keep their bytes here.
+const MAX_HELD: usize = 4096;
+const MAX_HELD_ONE: usize = 1024;
+const MAX_HELD_WRITES_ONE: usize = 64;
+/// Packets a socket may send in one pass over the stack.
+const EGRESS_STEPS: usize = 32;
+/// The most frames one pass takes from the network, however fast they come: the programs
+/// and the timers have their turn.
+const INGRESS_STEPS: usize = 64;
+/// How long netd sleeps, by smoltcp's own hint within these bounds. While a request is held it
+/// looks again after ACTIVE_POLL_MAX_MS at the latest: what answers it comes from the network,
+/// or on loopback from a pass over the stack, and neither wakes a poll.
+const IDLE_POLL_MIN_MS: u64 = 50;
+const IDLE_POLL_MAX_MS: u64 = 1000;
+const ACTIVE_POLL_MAX_MS: u64 = 2;
+/// How long until a card that refused a packet is asked again: as long as it has taken none,
+/// from CARD_FULL_MS up to CARD_STUCK_MS.
+const CARD_FULL_MS: u64 = 1;
+const CARD_STUCK_MS: u64 = 50;
+/// The IPv4 and UDP headers of a datagram.
+const UDP_OVERHEAD: usize = 28;
 
 /// Per-connection smoltcp UDP socket buffer sizes (net-3b). A UDP PacketBuffer
 /// stores whole datagrams WITH per-packet metadata (sender endpoint), unlike
 /// TCP's byte stream: UDP_META_SLOTS datagrams each up to UDP_*_BUF payload
 /// bytes. 8 slots x 4 KiB holds a burst of small datagrams (DNS, NTP) plus a
 /// full-MTU packet.
-const UDP_META_SLOTS: usize = 8;
-const UDP_RX_BUF: usize = 4096;
-const UDP_TX_BUF: usize = 4096;
+const UDP_META_SLOTS: usize = 16;
+const UDP_RX_BUF: usize = 4096; // drained after every packet: Net::poll
+const UDP_TX_BUF: usize = 24_576;
 
 /// Per-connection smoltcp ICMP socket buffer sizes (net-3c). Like UDP, an ICMP
 /// PacketBuffer stores whole packets (an echo request/reply) with per-packet
-/// metadata (the peer IP). A ping is tiny, so 4 slots x 2 KiB is ample.
+/// metadata (the peer IP). A ping is tiny, so 4 slots x 2 KiB is ample. On loopback a
+/// conversation hears its own request beside the answer.
 const ICMP_META_SLOTS: usize = 4;
-const ICMP_RX_BUF: usize = 2048;
+const ICMP_RX_BUF: usize = 2 * ICMP_TX_BUF;
 const ICMP_TX_BUF: usize = 2048;
+const ICMP_HDR: usize = 8;
+const IP_HDR: usize = 20;
+
+/// How long a start waits for its first lease, and how often it looks. The programs that want
+/// `/net` wait meanwhile, and the warden gives a start ten seconds.
+pub const FIRST_LEASE_MS: u64 = 5_000;
+const LEASE_POLL_MS: u64 = 10;
+/// How long a question waits for its answer meanwhile. The client's own times are longer than
+/// the start waits, and one lost frame would be a start without a lease.
+const FIRST_LEASE_ASK: SmolDuration = SmolDuration::from_secs(1);
 
 /// The largest `data` chunk a single Tread drains from a socket's rx buffer.
 /// 32 KiB (Weft-0) matches SRV_MSIZE so one Tread moves a full msize payload.
 /// The recv scratch is heap-allocated per op (a 32 KiB stack array would
 /// overflow netd's 256 KiB stack and terminate the NIC owner).
 const DATA_CHUNK: usize = 32768;
-
-/// The ephemeral local-port range floor (IANA 49152..=65535). smoltcp's
-/// `connect` requires a non-zero local port (it auto-selects only the local
-/// ADDRESS), so netd assigns one from this range, rotating per active open.
-const EPHEMERAL_LO: u16 = 49152;
 
 /// net-3b UDP round-trip demo (a DNS query to slirp's resolver). BEST-EFFORT,
 /// logged, never asserted: slirp FORWARDS DNS to the host's resolver (unlike its
@@ -228,7 +285,8 @@ const P9_GETATTR_SIZE: u64 = 0x200;
 //   - Static skeleton nodes occupy the small fixed range [0, STATIC_MAX).
 //   - A live connection N under protocol `proto` encodes as
 //       CONN_FLAG | (proto << PROTO_SHIFT) | (n << FILE_BITS) | filekind
-//     so a connection's directory and its files are each one stable qid.
+//     so a connection's directory and its files are each one stable qid. In a qid
+//     n is the connection's number; the paths in here have its slot there (`seen`).
 //
 // The ranges never collide (CONN_FLAG is bit 40; STATIC_MAX is small). A walk
 // only resolves a connection node when its slot is LIVE, so a stale/forged
@@ -254,6 +312,8 @@ const P_IPIFC_0_CTL: u64 = 15; //    /net/ipifc/0/ctl (add/remove static config)
 const P_IPIFC_0_STATUS: u64 = 16; // /net/ipifc/0/status (the live config view)
 const P_IPIFC_0_LOCAL: u64 = 17; //  /net/ipifc/0/local (the interface address)
 const P_SUMMARY: u64 = 18; //   /net/summary (net-7b: the observability rollup)
+const P_TCP_SOCKET: u64 = 19; // /net/tcp/socket (as clone, but the fid becomes `data`)
+const P_UDP_SOCKET: u64 = 20; // /net/udp/socket
 
 const CONN_FLAG: u64 = 1 << 40;
 const PROTO_SHIFT: u64 = 32;
@@ -278,6 +338,7 @@ const FK_STATUS: u64 = 5; // /net/tcp/N/status
 const FK_ERR: u64 = 6; //    /net/tcp/N/err
 const FK_LISTEN: u64 = 7; // /net/tcp/N/listen (the server accept file; net-3a)
 const FK_READY: u64 = 8; //  /net/tcp/N/ready (the dev9p.poll readiness file; net-6b)
+const FK_ACCEPT: u64 = 9; // /net/tcp/N/accept (as listen, but the fid becomes `data`; no wait)
 
 // The poll event bits the `ready` file speaks (net-6b). A read on
 // /net/<proto>/N/ready carries the requested mask in its Tread OFFSET (POLLIN |
@@ -345,7 +406,6 @@ fn proto_name(proto: u64) -> &'static [u8] {
 // connections (the /net namespace is one tree); passed &mut to Conn::service.
 // =============================================================================
 
-#[derive(Copy, Clone)]
 struct Slot {
     used: bool,
     refs: u32,
@@ -359,25 +419,20 @@ struct Slot {
     local: Option<([u8; 4], u16)>,
     remote: Option<([u8; 4], u16)>,
     err: Option<&'static str>,
-    // The announce endpoint (Some once `announce` made this connection's socket
-    // listen): the listener N re-arms a fresh socket on this endpoint after each
-    // accept, so N stays ANNOUNCED for the next call (NET-DESIGN 3.4). TCP only.
-    listen_ep: Option<IpListenEndpoint>,
+    tcp: Stream,
     // The ICMP Echo identifier this slot's socket is bound to (net-3c): an echo
     // request carries it so the matching reply routes back to this slot.
     // Meaningless unless proto == PROTO_ICMP.
     icmp_ident: u16,
-    // A monotonic mint generation (net-3d): every mint of this slot index stamps
-    // a fresh value from `Net.mint_seq`. A deferred accept records its listener's
-    // gen at registration; poll_accepts drops the pending if the slot's CURRENT
-    // gen differs (the slot was freed + re-minted out from under the pending), so
-    // a re-used index can never type-confuse the listener's `get::<tcp::Socket>`.
-    // 0 == a free / never-minted slot (next_gen never returns 0).
-    gen: u32,
+    // The connection's number, which is its name in /net/<proto>; 0 for a free slot. A
+    // slot is soon used again, a number is not (next_number). A deferred accept records
+    // its listener's, and poll_accepts drops the pending if the slot's is another by
+    // then, so a re-used index can never type-confuse the listener's
+    // `get::<tcp::Socket>`.
+    number: u32,
     // Which smoltcp stack this slot's socket lives in (net-8a). false == the NIC
-    // stack (`Net.sockets`/`Net.iface`, the default at clone); true == the
-    // resident loopback stack (`Net.lo`), set by ensure_lo_stack when a 127.x
-    // dial/announce migrates the fresh socket there. The set a slot's
+    // stack (`Net.sockets`/`Net.iface`); true == the resident loopback stack
+    // (`Net.lo`), where a dial to this machine goes. The set a slot's
     // SocketHandle is valid in -- `set_ref`/`set_mut` route every socket access
     // by it, since a handle is set-specific (a get on the wrong set panics). Only
     // ever true when `Net.lo` is Some, so the lo-branch unwrap is unreachable.
@@ -387,18 +442,6 @@ struct Slot {
     // last unref. None until a flow goes zero-copy -- the hybrid threshold keeps
     // small-payload flows on the byte-copy path, so most slots never allocate one.
     weft: Option<WeftFlow>,
-    // The abort deadline for an in-flight TCP connect (#293). Set to
-    // `now_ms + CONNECT_TIMEOUT_MS` when `connect` puts the socket in SynSent;
-    // 0 once it establishes / aborts / is non-TCP. The serve loop sweeps it
-    // (sweep_stale_connects): a socket still SynSent past the deadline is aborted
-    // so an abandoned dial to an UNREACHABLE host cannot leave the socket
-    // re-ARPing forever -- which (smoltcp's single global ARP rate-limit) starves
-    // every other neighbor lookup once its cache entry expires (the live #293:
-    // the M6 boot probe to 10.0.2.100 killed DNS at 60s). Independent of the
-    // PendingConnect deadline, which only exists on the deferred data-open path.
-    connect_deadline_ms: u64,
-    // The verdict of this slot's outbound dial, for the `data` open (see Dial).
-    dial: Dial,
     // #52: the connection is in nonblocking-read mode (set by the `nonblock 1`
     // ctl verb; the pouch FIONBIO / a native nonblock socket). When set, an
     // empty-but-open `data` read answers E_AGAIN (Rlerror 11 -> the guest's
@@ -411,6 +454,10 @@ struct Slot {
     // EIO on every data read). poll()/select() (the readiness bridge) is
     // independent and unaffected -- POSIX O_NONBLOCK governs read/write, not poll.
     nonblock: bool,
+    // UDP: Plan 9's `headers`, the address header before every datagram.
+    headers: bool,
+    // UDP: the bytes smoltcp has not sent yet, and since when none has moved.
+    unsent: Option<(usize, u64)>,
 }
 
 /// The per-flow ring geometry netd allocates (Weft-6b). 256 KiB total (64 pages,
@@ -447,14 +494,21 @@ impl Slot {
             local: None,
             remote: None,
             err: None,
-            listen_ep: None,
+            tcp: Stream {
+                stage: Stage::Idle,
+                bound: None,
+                refused: None,
+                tell: None,
+                news: false,
+                deaf: false,
+            },
             icmp_ident: 0,
-            gen: 0,
+            number: 0,
             lo: false,
             weft: None,
-            connect_deadline_ms: 0,
-            dial: Dial::None,
             nonblock: false,
+            headers: false,
+            unsent: None,
         }
     }
 }
@@ -473,7 +527,7 @@ struct PendingAccept {
     tag: u16,         // the held Tlopen tag to reply to
     fid: u32,         // the fid to rebind onto the accepted connection's ctl
     listening_n: u32, // the ANNOUNCED connection whose socket accepts the call
-    listening_gen: u32, // the listener slot's mint generation at registration;
+    listening_number: u32, // the listener's number at registration;
                       // poll_accepts drops the pending if it no longer matches
                       // (the slot was freed + re-minted), so a re-used index
                       // cannot type-confuse the listener's get::<tcp::Socket>.
@@ -485,70 +539,60 @@ struct PendingAccept {
 /// poll_data sends the held Rread when bytes arrive (or 0 on EOF). This makes
 /// `recv()` block (the net-5 audit F2 seam) over the existing dev9p client
 /// (match-by-tag, no per-op deadline, death-interruptible) -- no kernel surface.
-/// One per outstanding blocked read; multiple on one fid (a multi-thread Proc
-/// reading a shared fd) are FIFO-delivered. Bounded by MAX_FIDS per connection.
+/// One per outstanding blocked read, those of one conversation answered in the order
+/// they came. Bounded by MAX_HELD per connection and MAX_HELD_ONE per conversation.
+///
+/// A blocking Tweftio(READ) is held here too: it receives IN PLACE into the flow's shared
+/// ring and its reply is the byte count (a count of 0 would look like EOF to the guest).
 #[derive(Copy, Clone)]
 struct PendingRead {
     fid: u32,    // the fid the read is on (cancelled on its clunk)
     slot_n: u32, // the connection slot to recv from when ready
-    tag: u16,    // the held Tread tag (cancelled by a Tflush on it)
-    cap: usize,  // the negotiated max bytes to return
+    tag: u16,    // the held tag (cancelled by a Tflush on it)
+    cap: usize,  // the most bytes to return
+    into: ReadInto,
 }
 
-/// The connect state of a TCP slot's socket, for the deferred `data` open.
-#[derive(Copy, Clone, PartialEq, Eq)]
-enum ConnectState {
-    Pending, // SynSent/SynReceived -- the handshake is in flight
-    Ready,   // ESTABLISHED (or a non-TCP slot) -- `data` is usable
-    Failed,  // Closed/aborted -- the connect was refused/reset/gave up
+/// Where the bytes of a read go.
+#[derive(Copy, Clone)]
+enum ReadInto {
+    Reply(p9::DataAsk),
+    /// The ring of a mapped conversation, at this offset of its payload.
+    Ring(u32),
 }
 
-/// How a slot's outbound dial ended, kept for the `data` open that has to report
-/// it. The socket cannot say: a refusal leaves it Closed, the #293 deadline drop
-/// leaves no socket at all, and a slot that never dialed reads Failed too -- so
-/// without this a refused dial whose RST landed BEFORE the client's data open got
-/// a live Rlopen on a dead connection, and a timed-out one was reported refused.
-#[derive(Copy, Clone, PartialEq, Eq)]
-enum Dial {
-    None,     // never dialed, or the dial ESTABLISHED
-    InFlight, // `connect` accepted; no verdict seen by the sweep yet
-    Refused,  // the handshake failed (RST/reset) -> ECONNREFUSED
-    TimedOut, // no answer by the connect deadline -> ETIMEDOUT
+/// A write that waits for room, on its way to the network or in a stream.
+struct PendingWrite {
+    fid: u32,
+    slot_n: u32,
+    tag: u16,
+    /// A datagram's two ends.
+    ends: Option<(dgram::Addr, dgram::Addr)>,
+    ask: p9::DataAsk,
+    body: Vec<u8>,
+    count: u32,
 }
 
 /// What a `data` open on a connection gets right now.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum DataOpen {
-    Hold,        // the handshake is in flight: poll_connects answers the open
-    Refuse(u32), // the dial failed: Rlerror with this ecode
-    Open,        // established, non-TCP, or never dialed: Rlopen at once
+    Hold,        // a dial is under way: poll_connects answers the open
+    Refuse(u32), // the last dial failed: Rlerror with this ecode
+    Open,        // anything else: Rlopen at once
 }
 
-/// A deferred TCP `data` open held until the connection reaches ESTABLISHED
-/// (the net-3a/net-6a deferred-reply pattern applied to the outbound connect).
-/// A real outbound connection has RTT, so `data` is NOT usable the instant
-/// `connect` is issued (the socket is SynSent); replying Rlopen immediately lets
-/// the client write into a SynSent socket, where `send_slice` fails -- the
-/// outbound-connect bug the loopback-only E2Es (0 RTT -> established within a
-/// poll) masked. netd HOLDS the Rlopen until the handshake completes (deliver
-/// the held Rlopen -> `data` is live), the connect fails (RST/reset -> Rlerror
-/// ECONNREFUSED), or the deadline expires (abort -> Rlerror ETIMEDOUT, so a SYN
-/// to an unreachable host cannot hang the open forever). Loopback establishes
-/// within a poll, so it resolves on the first poll there (the E2Es are
-/// behavior-identical). Cancelled by the fid's clunk / a Tflush on its tag /
-/// teardown / Tversion, exactly like PendingRead. Bounded by MAX_FIDS (#65).
+/// An open of `data` held while its conversation dials: the wait of a blocking
+/// connect. The dial's end answers it (CONNECT_TIMEOUT_MS at the latest), its fid's
+/// clunk, a Tflush of its tag, a teardown or a Tversion cancel it. Bounded by MAX_FIDS.
 #[derive(Copy, Clone)]
 struct PendingConnect {
-    fid: u32,         // the data fid (cancelled on its clunk)
-    slot_n: u32,      // the connection slot whose handshake we await
-    tag: u16,         // the held Tlopen tag (cancelled by a Tflush on it)
-    path: u64,        // the data file path (to compute the held Rlopen's qid)
-    deadline_ms: u64, // abort + Rlerror ETIMEDOUT if still Pending past this
+    fid: u32,
+    slot_n: u32,
+    tag: u16,
+    path: u64, // of the data file, for the held Rlopen's qid
 }
 
-/// How long netd holds a deferred `data` open before giving up on an
-/// unreachable peer (a SYN that never gets a SYN-ACK). A refusal (RST) fails
-/// immediately via ConnectState::Failed; this bounds only the silent case.
+/// How long a dial may stay without an answer (a SYN that never gets a SYN-ACK).
 const CONNECT_TIMEOUT_MS: u64 = 15_000;
 
 /// A held readiness ARM (NET-DESIGN 12.2): a `read(/net/<proto>/N/ready)` without
@@ -570,25 +614,6 @@ struct PendingReady {
     len: usize,  // the reply's bytes: the u32 revents cut to the Tread count + msize
 }
 
-/// A blocking weft `data` read holding its Rweftio (Weft-6b-3, RX). The kernel
-/// issues Tweftio(READ) on a weft-bound flow's data fd; netd recvs IN PLACE into
-/// the flow's shared ring at `[off, off+len)`. If the socket's rx is empty but the
-/// connection is still open, the read DEFERS (park this, return Disp::Deferred)
-/// instead of replying Rweftio(0) -- a 0 would look like EOF to the guest's
-/// `recv()`. poll_weftio re-resolves the ring + recvs when bytes arrive (or 0 on
-/// EOF), then sends the held Rweftio. This is the weft twin of PendingRead: the
-/// recv target is the shared ring (not a 9P-body scratch) and the reply is the
-/// byte count (not the bytes). Cancelled by the fid's clunk / a Tflush on its tag
-/// / teardown / Tversion, exactly like PendingRead. Bounded by MAX_FIDS (#65).
-#[derive(Copy, Clone)]
-struct PendingWeftRead {
-    fid: u32,    // the data fid the read is on (cancelled on its clunk)
-    slot_n: u32, // the connection slot to recv from + whose ring to write into
-    tag: u16,    // the held Tweftio tag (cancelled by a Tflush on it)
-    off: u32,    // the ring payload offset to recv into (validated at park time)
-    len: u32,    // the recv window length (the Tweftio len; the recv cap)
-}
-
 /// The result of a non-blocking dequeue from a connection's rx (net-6a). The
 /// blocking read path needs to distinguish "no data yet, the connection is open"
 /// (DEFER) from "end of stream" (return 0) -- a distinction the older `data_recv`
@@ -602,6 +627,32 @@ enum RecvOutcome {
     // empty UDP datagram)
     WouldBlock, // no data yet, the connection is open -- the caller may defer
     Eof,        // end of stream (TCP FIN drained / socket gone) -- read returns 0
+    Fail(u32),  // what an earlier datagram met, or a request that cannot be served
+}
+
+/// What became of one write to `data`.
+enum Put {
+    Taken(usize),
+    /// There is no room now. A datagram goes out with [`Net::udp_out`] between these
+    /// ends when there is, a stream's bytes with [`Net::tcp_put`].
+    Full(Option<(dgram::Addr, dgram::Addr)>),
+    Fail(u32),
+}
+
+/// The `err` file's word for a datagram conversation's last failure.
+fn udp_why(e: u32) -> &'static str {
+    match e {
+        p9::E_ADDRINUSE => "port in use",
+        p9::E_ADDRNOTAVAIL => "not an address of this machine",
+        p9::E_CONNREFUSED => "connection refused",
+        p9::E_DESTADDRREQ => "no destination",
+        p9::E_HOSTUNREACH => "no answer from the next hop",
+        p9::E_ISCONN => "connected to another address",
+        p9::E_MSGSIZE => "datagram too large",
+        p9::E_NETUNREACH => "no route",
+        p9::E_PIPE => "hung up",
+        _ => "bad request",
+    }
 }
 
 /// Recv from connection `n`'s socket directly INTO its weft ring at
@@ -609,7 +660,7 @@ enum RecvOutcome {
 /// the window on every call, so a slot freed/re-minted mid-defer is safe -- a
 /// vanished or shrunk ring yields Eof, never an OOB write (the net-3d slot-reuse
 /// discipline). On Data(k) the k bytes are already in the guest's shared mapping
-/// (zero-copy). Used by both h_weftio's first attempt and poll_weftio's deferred
+/// (zero-copy). Used by both h_weftio's first attempt and poll_data's deferred
 /// delivery. SAFETY: ring_va is netd's live mapping of the flow's ring (held
 /// while the slot is live); `[payload_off+off, +len)` is bounds-checked here
 /// before the &mut slice is built, against geometry derived from the flow's own
@@ -635,7 +686,7 @@ fn weft_recv_into_ring(net: &mut Net, n: u32, off: u32, len: u32) -> RecvOutcome
     // the &mut net for data_recv_outcome does not alias it. INVARIANT (Weft-7 F4):
     // ring_va's liveness against a concurrent slot_unref -> t_burrow_detach rests
     // on netd being SINGLE-THREADED -- this runs synchronously inside the serve
-    // loop (h_weftio / poll_weftio), so no slot_unref can interleave. The VALUE
+    // loop (h_weftio / poll_data), so no slot_unref can interleave. The VALUE
     // safety (a vanished/shrunk ring yields Eof above, never an OOB) already holds
     // unconditionally; only the mapping LIVENESS needs single-threadedness, so a
     // future netd-concurrency lift (A-5b per-user-netd) MUST add a per-slot guard
@@ -661,16 +712,14 @@ fn weft_recv_into_ring(net: &mut Net, n: u32, off: u32, len: u32) -> RecvOutcome
     outcome
 }
 
-/// A completed accept ready to deliver: the serve loop rebinds `fid` onto the
-/// new connection's ctl and sends the held Rlopen on `conn_id`. Opaque to the
-/// serve loop (main.rs) -- it only routes the token by `conn_id()`.
+/// The end of a held open of `listen`: `fid` becomes the new conversation's ctl, or the
+/// open is refused. Opaque to the serve loop (main.rs), which routes it by `conn_id()`.
 #[derive(Copy, Clone)]
 pub struct AcceptDone {
     conn_id: i64,
     tag: u16,
     fid: u32,
-    new_n: u32,
-    ctl_qid_path: u64,
+    new_n: Result<u32, u32>,
 }
 
 impl AcceptDone {
@@ -725,7 +774,7 @@ pub enum DnsProbeResult {
     NoServer,
 }
 
-/// The outcome of draining the DHCP socket in the resident loop (#293).
+/// The outcome of draining the DHCP socket (#293).
 pub enum DhcpDelta {
     /// No pending lease event this tick (the common case).
     None,
@@ -734,8 +783,12 @@ pub enum DhcpDelta {
     Renewed {
         addr: [u8; 4],
         prefix: u8,
-        dns_changed: bool,
+        gw: Option<[u8; 4]>,
+        dns: Option<[u8; 4]>,
     },
+    /// The lease has an address this machine cannot have. It is not taken, the one from before
+    /// is given up, and the client asks anew at its own pace.
+    Refused { addr: [u8; 4], prefix: u8 },
     /// The lease was lost (expired / NAK); the address + default route were
     /// cleared and the link marked down until a fresh lease re-applies.
     Lost,
@@ -794,8 +847,10 @@ pub struct Net {
     iface: Interface,
     sockets: SocketSet<'static>,
     base: Instant,
-    next_local_port: u16,
-    slots: [Slot; MAX_SLOTS],
+    // Ends with one in use; a conversation gets the lowest free number.
+    slots: Vec<Slot>,
+    // The conversations that listen (stream.rs).
+    listeners: Vec<Listener>,
     retired: Vec<RetiredTcp>,
     tcp_retire_expired: u32,
     tcp_timewait_yielded: u32,
@@ -807,8 +862,7 @@ pub struct Net {
     icmp_opened: u32,     // total ICMP connections ever minted
     next_icmp_ident: u16, // rotating Echo identifier for the next icmp_clone
     icmp_seq: u16,        // rotating echo sequence number across all icmp sends
-    mint_seq: u32,        // monotonic slot mint generation (net-3d; stamped at
-    // every clone/accept_swap; the deferred-accept guard)
+    last_number: u32,     // the number given last (next_number)
     // Deferred accepts: held listen Rlopens awaiting an inbound call (net-3a).
     pending: Vec<PendingAccept>,
     // The shared DNS resolver socket (net-4b): one smoltcp dns::Socket seeded
@@ -822,20 +876,68 @@ pub struct Net {
     // (poll_dhcp) and re-applies them to the live iface/route/resolver -- without
     // that the link silently dies at the first lease event (T1 ~= 60s on slirp's
     // 120s default lease). None for a statically-configured iface (the selftests).
+    // An address set by hand ends the client, and `renew` makes a new one.
     dhcp: Option<SocketHandle>,
+    // Whether this machine may ask for a lease at all.
+    leases: bool,
     // The live interface-config snapshot (net-4c): the lease (or static) facts,
     // surfaced read-only through /net/ipifc/0 + /net/ndb. Kept coherent with the
     // iface by ifc_set_static / ifc_clear.
     ifc: IfConfig,
+    // The datagram conversations, by slot (NET-DESIGN 3.5). A UDP slot's own
+    // `socket` is only its ear on the network, and only while it needs one.
+    udp: dgram::Table,
+    // Sockets whose conversation is gone but whose datagrams are not out yet,
+    // each with the time it is given up. What the network still brings them is
+    // for whoever has the port now.
+    udp_leaving: VecDeque<UdpLeaving>,
     // The resident loopback stack (net-8a). None until enable_loopback (the
     // resident netd opts in; the E2E selftests leave it None). A slot's socket
     // lives here iff its `lo` flag is set (a 127.x dial migrated it).
     lo: Option<LoStack>,
+    // The last pass left frames behind.
+    behind: bool,
+    // It ended with a card that takes no more: since when it has taken nothing.
+    stuck_since: Option<u64>,
+}
+
+/// The card as one pass asks it.
+struct Card<'a, D: ?Sized> {
+    device: &'a mut D,
+    // It took a packet; it refused the last one.
+    took: bool,
+    full: bool,
+}
+
+impl<D: Device + ?Sized> Device for Card<'_, D> {
+    type RxToken<'b>
+        = D::RxToken<'b>
+    where
+        Self: 'b;
+    type TxToken<'b>
+        = D::TxToken<'b>
+    where
+        Self: 'b;
+
+    fn receive(&mut self, now: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        self.device.receive(now)
+    }
+
+    fn transmit(&mut self, now: SmolInstant) -> Option<Self::TxToken<'_>> {
+        let token = self.device.transmit(now);
+        self.full = token.is_none();
+        self.took |= token.is_some();
+        token
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        self.device.capabilities()
+    }
 }
 
 impl Net {
-    /// Build the connection table around the already-configured smoltcp
-    /// interface + socket set (moved in after DHCP bring-up). `base` is the
+    /// Build the connection table around the smoltcp interface + socket set
+    /// (moved in; the DHCP client, if any, is in the set). `base` is the
     /// monotonic anchor for smoltcp's millisecond clock. `ifc` is the live
     /// interface-config snapshot (net-4c): its `dns` field (the DHCP-learned
     /// primary resolver) installs the shared DNS socket -- None leaves `dns`
@@ -858,8 +960,8 @@ impl Net {
             iface,
             sockets,
             base,
-            next_local_port: EPHEMERAL_LO,
-            slots: [Slot::empty(); MAX_SLOTS],
+            slots: Vec::new(),
+            listeners: Vec::new(),
             retired: Vec::with_capacity(MAX_TCP_TRANSPORTS),
             tcp_retire_expired: 0,
             tcp_timewait_yielded: 0,
@@ -871,27 +973,61 @@ impl Net {
             icmp_opened: 0,
             next_icmp_ident: ICMP_IDENT_BASE,
             icmp_seq: 0,
-            mint_seq: 0,
+            last_number: 0,
             pending: Vec::new(),
             dns,
             dhcp,
+            leases: dhcp.is_some(),
             ifc,
+            udp: dgram::Table::new(),
+            udp_leaving: VecDeque::new(),
             lo: None,
+            behind: false,
+            stuck_since: None,
         }
     }
 
-    /// Drain + re-apply the DHCP socket's pending event each resident-loop tick.
-    /// smoltcp drives the RENEW/REBIND request/ack exchange inside `iface.poll`,
-    /// but the resulting `Configured`/`Deconfigured` EVENTS are delivered only via
-    /// this `poll()` -- and the bring-up apply (main.rs) ran ONCE. On QEMU slirp the
-    /// lease auto-renews silently (no event ever fires, so this is a no-op there),
-    /// but a REAL DHCP server's lease genuinely expires/re-leases; without re-
-    /// applying here, that renewed/re-acquired lease would never reach the live
-    /// iface address / default route / resolver. This is the resident twin of the
-    /// bring-up apply. Returns a (rare) delta for the caller to log. (NOTE: this is
-    /// NOT the #293 fix -- that DNS death was the unbounded connect ARP-storm, see
-    /// sweep_stale_connects; this is the companion DHCP-renewal-correctness path
-    /// that also backs the `ipconfig renew` ctl verb.)
+    /// Serve the stack until the first lease, FIRST_LEASE_MS at most; whether there is one.
+    /// `told` hears of what comes. A start without a lease goes on: the client goes on asking.
+    pub fn first_lease<D: Device + ?Sized>(
+        &mut self,
+        device: &mut D,
+        told: impl Fn(&DhcpDelta),
+    ) -> bool {
+        let until = self.now_ms() + FIRST_LEASE_MS;
+        let Some(h) = self.dhcp else {
+            return false;
+        };
+        let client = self.sockets.get_mut::<dhcpv4::Socket>(h);
+        let usual = client.get_retry_config();
+        let mut soon = usual;
+        soon.discover_timeout = FIRST_LEASE_ASK;
+        soon.initial_request_timeout = FIRST_LEASE_ASK;
+        client.set_retry_config(soon);
+        let mut leased = false;
+        while !leased && self.now_ms() < until {
+            self.poll(device);
+            let delta = self.poll_dhcp();
+            told(&delta);
+            leased = matches!(delta, DhcpDelta::Renewed { .. });
+            if !leased && !self.behind {
+                let _ = sleep(Duration::from_millis(LEASE_POLL_MS));
+            }
+        }
+        self.sockets
+            .get_mut::<dhcpv4::Socket>(h)
+            .set_retry_config(usual);
+        leased
+    }
+
+    /// Drain + apply the DHCP socket's pending event, at the start and each
+    /// resident-loop tick. smoltcp drives the RENEW/REBIND request/ack exchange inside
+    /// `iface.poll`, but the resulting `Configured`/`Deconfigured` EVENTS are delivered
+    /// only via this `poll()`. On QEMU slirp the lease auto-renews silently (no event
+    /// ever fires after the first), but a REAL DHCP server's lease genuinely
+    /// expires/re-leases; without applying that here, a renewed/re-acquired lease would
+    /// never reach the live iface address / default route / resolver. Returns a (rare)
+    /// delta for the caller to log.
     pub fn poll_dhcp(&mut self) -> DhcpDelta {
         let h = match self.dhcp {
             Some(h) => h,
@@ -899,11 +1035,10 @@ impl Net {
         };
         let ev = self.sockets.get_mut::<dhcpv4::Socket>(h).poll();
         match ev {
-            Some(dhcpv4::Event::Configured(cfg)) => {
+            Some(dhcpv4::Event::Configured(cfg)) if is_ours(cfg.address) => {
                 let cidr = cfg.address;
-                let router = cfg.router;
+                let router = cfg.router.filter(|r| is_gate(r.octets(), cidr));
                 let new_dns = cfg.dns_servers.first().map(|d| d.octets());
-                let dns_changed = new_dns != self.ifc.dns;
                 self.iface.update_ip_addrs(|a| {
                     a.clear();
                     let _ = a.push(IpCidr::Ipv4(cidr));
@@ -914,7 +1049,7 @@ impl Net {
                 if let Some(r) = router {
                     let _ = self.iface.routes_mut().add_default_ipv4_route(r);
                 }
-                if dns_changed {
+                if new_dns != self.ifc.dns {
                     self.reseed_resolver(new_dns);
                 }
                 self.ifc.addr = cidr.address().octets();
@@ -923,24 +1058,52 @@ impl Net {
                 self.ifc.dns = new_dns;
                 self.ifc.up = true;
                 self.ifc.dynamic = true;
+                self.lo_follow();
                 DhcpDelta::Renewed {
-                    addr: cidr.address().octets(),
-                    prefix: cidr.prefix_len(),
-                    dns_changed,
+                    addr: self.ifc.addr,
+                    prefix: self.ifc.prefix,
+                    gw: self.ifc.gw,
+                    dns: self.ifc.dns,
                 }
             }
+            Some(dhcpv4::Event::Configured(cfg)) => {
+                let (addr, prefix) = (cfg.address.address().octets(), cfg.address.prefix_len());
+                // The client knows only the new lease: nobody would tell of the end of the one
+                // from before.
+                self.lease_gone();
+                self.sockets.get_mut::<dhcpv4::Socket>(h).restart();
+                DhcpDelta::Refused { addr, prefix }
+            }
             Some(dhcpv4::Event::Deconfigured) => {
-                // Lease lost (expired / NAK). Drop the address + default route and
-                // mark the link down; smoltcp re-DISCOVERs and a fresh Configured
-                // re-applies above. ifc.dns is left intact (a numeric path is
-                // unaffected); the resolver socket keeps its server.
-                self.iface.update_ip_addrs(|a| a.clear());
-                let _ = self.iface.routes_mut().remove_default_ipv4_route();
-                self.ifc.up = false;
-                DhcpDelta::Lost
+                // Lease lost (expired / NAK). smoltcp re-DISCOVERs and a fresh
+                // Configured re-applies above. One that was refused, or was over
+                // before anybody had it, is no loss.
+                if self.lease_gone() {
+                    DhcpDelta::Lost
+                } else {
+                    DhcpDelta::None
+                }
             }
             None => DhcpDelta::None,
         }
+    }
+
+    /// Give up the address of a lease; whether there was one. One set by hand stays.
+    fn lease_gone(&mut self) -> bool {
+        let had = self.ifc.up && self.ifc.dynamic;
+        if had {
+            self.address_gone();
+        }
+        had
+    }
+
+    /// Drop the address + default route and mark the link down. ifc.dns is left intact (a
+    /// numeric path is unaffected); the resolver socket keeps its server.
+    fn address_gone(&mut self) {
+        self.iface.update_ip_addrs(|a| a.clear());
+        let _ = self.iface.routes_mut().remove_default_ipv4_route();
+        self.ifc.up = false;
+        self.lo_follow();
     }
 
     /// (Re)seed the shared DNS resolver socket with the lease's primary resolver.
@@ -969,23 +1132,31 @@ impl Net {
     /// Manual DHCP renew (ipconfig renew / the ipifc `renew` ctl verb, #293):
     /// reset the DHCP client to Discovering, forcing a fresh DISCOVER -> lease.
     /// The next `poll_dhcp` drains the resulting `Configured` and re-applies it.
-    /// Returns false on a statically-configured iface (no DHCP socket).
+    /// An address set by hand stays until there is a lease. Returns false on a
+    /// machine that asks for none (the selftests).
     pub fn dhcp_renew(&mut self) -> bool {
         match self.dhcp {
-            Some(h) => {
-                self.sockets.get_mut::<dhcpv4::Socket>(h).reset();
-                true
+            Some(h) => self.sockets.get_mut::<dhcpv4::Socket>(h).reset(),
+            None if self.leases => {
+                self.dhcp = Some(self.sockets.add(dhcpv4::Socket::new()));
             }
-            None => false,
+            None => return false,
+        }
+        true
+    }
+
+    /// The address is somebody's own doing from now on, and no lease or its end changes it.
+    fn dhcp_stop(&mut self) {
+        if let Some(h) = self.dhcp.take() {
+            self.sockets.remove(h);
         }
     }
 
     /// Stand up the resident loopback stack (net-8a): a second isolated smoltcp
-    /// interface on a `Loopback` device, addressed `127.0.0.1/8`. Idempotent. The
-    /// resident netd opts in (main.rs, after `new`); the E2E selftests do NOT (they
-    /// pass a loopback-configured iface as the PRIMARY stack + leave `lo` None, so
-    /// their 127.x dials stay on `self.sockets` and `set_*` is behavior-identical
-    /// for them -- the audited E2E paths are untouched). A fixed seed is sound for
+    /// interface on a `Loopback` device, for 127.0.0.0/8 and this machine's own
+    /// leased address. Idempotent. The resident netd opts in (main.rs, after `new`);
+    /// the E2E selftests do NOT (they pass a loopback-configured iface as the PRIMARY
+    /// stack + leave `lo` None, so their 127.x dials stay on `self.sockets`). A fixed seed is sound for
     /// loopback (no off-path attacker on the wire to predict an ISN), matching the
     /// E2E precedent.
     pub fn enable_loopback(&mut self) {
@@ -1002,106 +1173,70 @@ impl Net {
         iface.update_ip_addrs(|a| {
             let _ = a.push(IpCidr::new(IpAddress::v4(127, 0, 0, 1), 8));
         });
+        // All of 127.0.0.0/8 is this machine, not only the address it answers with.
+        iface.set_any_ip(true);
+        iface.routes_mut().update(|r| {
+            let _ = r.push(smoltcp::iface::Route {
+                cidr: IpCidr::new(IpAddress::v4(127, 0, 0, 0), 8),
+                via_router: IpAddress::v4(127, 0, 0, 1),
+                preferred_until: None,
+                expires_at: None,
+            });
+        });
         self.lo = Some(LoStack {
             iface,
             sockets: SocketSet::new(Vec::new()),
             device,
         });
+        self.lo_follow();
     }
 
-    /// Migrate a fresh connection slot onto the loopback stack (net-8a) -- a
-    /// dial/announce to `127.x`. The slot's socket is fresh (clone reserved it on
-    /// the NIC set; only status/check_ready have read it, never connected it), and
-    /// the smoltcp `Socket` enum is not re-`add`able (AnySocket is impl'd only for
-    /// the concrete types), so we DROP the NIC-set socket and mint an equivalent
-    /// one on the lo set -- a never-connected socket carries no state worth
-    /// preserving. No-op (returns true) if already on lo. Returns TRUE with no
-    /// migration when there is no resident lo stack: that is the single-stack E2E
-    /// config, where the PRIMARY stack already IS a 127.0.0.1/8 loopback (so a 127.x
-    /// dial stays on `self.sockets` and works) -- the resident netd always has a lo
-    /// stack (enable_loopback), so a 127.x dial there migrates. Returns false only
-    /// on a dead slot or an ICMP rebind failure (fail-closed). The per-protocol
-    /// buffer shapes MUST mirror the clone sites.
-    fn ensure_lo_stack(&mut self, n: u32) -> bool {
-        let i = n as usize;
-        if !self.slot_live(n) {
-            return false;
+    /// The loopback stack answers for the leased address too, as it is now: the NIC's
+    /// stack would send what this machine says to itself out on the wire.
+    fn lo_follow(&mut self) {
+        let nic = self.iface.ipv4_addr();
+        if let Some(lo) = &mut self.lo {
+            lo.iface.update_ip_addrs(|a| {
+                a.truncate(1);
+                if let Some(ip) = nic {
+                    let _ = a.push(IpCidr::new(IpAddress::Ipv4(ip), 32));
+                }
+            });
         }
-        if self.slots[i].lo {
+    }
+
+    /// Give an ICMP conversation its socket on the stack its target is on. The socket
+    /// carries nothing but its ident, so an equal one replaces it. False on a refused
+    /// bind.
+    fn icmp_move(&mut self, n: u32, lo: bool) -> bool {
+        let i = n as usize;
+        if self.slots[i].lo == lo {
             return true;
         }
-        let lo = match self.lo.as_mut() {
-            Some(l) => l,
-            // No resident lo stack: the primary stack serves 127.x (the E2E config).
-            None => return true,
+        let buffer = |bytes| {
+            icmp::PacketBuffer::new(
+                alloc::vec![icmp::PacketMetadata::EMPTY; ICMP_META_SLOTS],
+                alloc::vec![0u8; bytes],
+            )
         };
-        let proto = self.slots[i].proto;
-        // Drop the NIC-set socket (fresh -- nothing to preserve). Done before the
-        // lo borrow so the two field borrows do not overlap.
-        let nh = match proto {
-            PROTO_UDP => {
-                let rx = udp::PacketBuffer::new(
-                    alloc::vec![udp::PacketMetadata::EMPTY; UDP_META_SLOTS],
-                    alloc::vec![0u8; UDP_RX_BUF],
-                );
-                let tx = udp::PacketBuffer::new(
-                    alloc::vec![udp::PacketMetadata::EMPTY; UDP_META_SLOTS],
-                    alloc::vec![0u8; UDP_TX_BUF],
-                );
-                lo.sockets.add(udp::Socket::new(rx, tx))
-            }
-            PROTO_ICMP => {
-                let rx = icmp::PacketBuffer::new(
-                    alloc::vec![icmp::PacketMetadata::EMPTY; ICMP_META_SLOTS],
-                    alloc::vec![0u8; ICMP_RX_BUF],
-                );
-                let tx = icmp::PacketBuffer::new(
-                    alloc::vec![icmp::PacketMetadata::EMPTY; ICMP_META_SLOTS],
-                    alloc::vec![0u8; ICMP_TX_BUF],
-                );
-                let mut sock = icmp::Socket::new(rx, tx);
-                if sock
-                    .bind(icmp::Endpoint::Ident(self.slots[i].icmp_ident))
-                    .is_err()
-                {
-                    return false;
-                }
-                lo.sockets.add(sock)
-            }
-            _ => {
-                // Move the fresh TCP socket between sets. Allocating a replacement
-                // first would transiently exceed the admitted transport budget.
-                let old = match self.slots[i].socket.take() {
-                    Some(h) => h,
-                    None => return false,
-                };
-                match self.sockets.remove(old) {
-                    smoltcp::socket::Socket::Tcp(socket) => lo.sockets.add(socket),
-                    _ => unreachable!("TCP slot held another protocol"),
-                }
-            }
-        };
-        // Drop the old NIC-set socket now that the lo socket is in hand.
-        if let Some(oldh) = self.slots[i].socket.take() {
-            let _ = self.sockets.remove(oldh);
+        let mut sock = icmp::Socket::new(buffer(ICMP_RX_BUF), buffer(ICMP_TX_BUF));
+        let ident = icmp::Endpoint::Ident(self.slots[i].icmp_ident);
+        if sock.bind(ident).is_err() {
+            return false;
         }
-        self.slots[i].socket = Some(nh);
-        self.slots[i].lo = true;
+        if let Some(old) = self.slots[i].socket.take() {
+            let _ = self.set_mut(n).remove(old);
+        }
+        self.slots[i].socket = Some(self.stack_mut(lo).add(sock));
+        self.slots[i].lo = lo;
         true
     }
 
-    /// The socket set a live slot's socket lives in: the loopback stack iff the
-    /// slot was migrated by a 127.x dial (net-8a), else the NIC stack. A handle is
-    /// set-specific (a typed get on the wrong set panics), so EVERY socket access
-    /// routes through `set_ref`/`set_mut`. `slot.lo` is set true only by
-    /// ensure_lo_stack, which runs only when `self.lo` is Some, so the lo-branch
-    /// access is unreachable when `slot.lo` is false.
+    /// The socket set a live slot's socket lives in. A handle is set-specific (a typed
+    /// get on the wrong set panics), so EVERY access to a slot's socket goes through
+    /// `set_ref`/`set_mut`.
     fn set_ref(&self, n: u32) -> &SocketSet<'static> {
-        if (n as usize) < MAX_SLOTS && self.slots[n as usize].lo {
-            &self.lo.as_ref().unwrap().sockets
-        } else {
-            &self.sockets
-        }
+        self.stack(self.slots.get(n as usize).map_or(false, |s| s.lo))
     }
 
     /// Whether a live slot's socket lives on the loopback stack (net-8a) -- the
@@ -1111,22 +1246,19 @@ impl Net {
     }
 
     fn set_mut(&mut self, n: u32) -> &mut SocketSet<'static> {
-        if (n as usize) < MAX_SLOTS && self.slots[n as usize].lo {
-            &mut self.lo.as_mut().unwrap().sockets
-        } else {
-            &mut self.sockets
-        }
+        self.stack_mut(self.slots.get(n as usize).map_or(false, |s| s.lo))
     }
 
-    /// Stamp the next monotonic mint generation (net-3d). Never 0 (0 marks a free
-    /// / never-minted slot), so a freed slot's gen can never match a pending's
-    /// recorded generation by accident.
-    fn next_gen(&mut self) -> u32 {
-        self.mint_seq = self.mint_seq.wrapping_add(1);
-        if self.mint_seq == 0 {
-            self.mint_seq = 1;
+    /// The number of a new conversation. They are given in turn, as process numbers are,
+    /// and come round after 2^24: a name read before its conversation ended is not soon
+    /// another's (NET-DESIGN 3.4). Never 0, which a free slot has.
+    fn next_number(&mut self) -> u32 {
+        loop {
+            self.last_number = self.last_number % N_MASK as u32 + 1;
+            if self.slots.iter().all(|s| s.number != self.last_number) {
+                return self.last_number;
+            }
         }
-        self.mint_seq
     }
 
     /// smoltcp's monotonic timestamp (ms since `base`).
@@ -1139,165 +1271,111 @@ impl Net {
         self.base.elapsed().as_millis() as u64
     }
 
-    /// The connect state of a TCP slot, for the deferred `data` open: Pending
-    /// while the handshake is in flight (SynSent/SynReceived), Ready once
-    /// ESTABLISHED (`accept_ready` = is_active past the SYN exchange), Failed
-    /// once Closed/aborted. A non-TCP slot (UDP/ICMP) has no handshake -> Ready.
-    fn tcp_connect_state(&self, n: u32) -> ConnectState {
-        let h = match self.slot_socket(n) {
-            Some(h) => h,
-            None => return ConnectState::Failed,
-        };
-        if self.slot_proto(n) != Some(PROTO_TCP) {
-            return ConnectState::Ready;
-        }
-        let s = self.set_ref(n).get::<tcp::Socket>(h);
-        if accept_ready(s) {
-            ConnectState::Ready
-        } else if s.is_active() {
-            ConnectState::Pending
-        } else {
-            ConnectState::Failed
-        }
-    }
-
-    /// The ecode a FAILED dial on slot `n` reports, or None if the slot has no
-    /// failed dial to report (it never dialed, or the dial established). A Failed
-    /// socket whose dial is still InFlight failed after the last sweep: refused.
-    fn dial_failure(&self, n: u32) -> Option<u32> {
-        match self.slots.get(n as usize).map(|s| s.dial) {
-            Some(Dial::InFlight) | Some(Dial::Refused) => Some(p9::E_CONNREFUSED),
-            Some(Dial::TimedOut) => Some(p9::E_TIMEDOUT),
-            _ => None,
-        }
-    }
-
-    /// What a `data` open on connection `n` gets now. The answer to a failed dial
-    /// is the same whether the failure arrived before the open or while it was
-    /// held: the order of a RST and a Tlopen is a race, and the verdict must not be.
-    fn data_open_verdict(&self, n: u32) -> DataOpen {
-        match self.tcp_connect_state(n) {
-            ConnectState::Pending => DataOpen::Hold,
-            ConnectState::Ready => DataOpen::Open,
-            ConnectState::Failed => match self.dial_failure(n) {
-                Some(e) => DataOpen::Refuse(e),
-                None => DataOpen::Open,
-            },
-        }
-    }
-
-    /// Abort a TCP slot's in-flight connect (on a deadline expiry) so the socket
-    /// leaves SynSent -> the next poll_connects sees Failed and replies Rlerror.
-    fn tcp_abort_connect(&mut self, n: u32) {
-        if self.slot_proto(n) != Some(PROTO_TCP) {
-            return;
-        }
-        if let Some(h) = self.slot_socket(n) {
-            self.set_mut(n).get_mut::<tcp::Socket>(h).abort();
-        }
-        if (n as usize) < MAX_SLOTS {
-            self.slots[n as usize].connect_deadline_ms = 0;
-            self.slots[n as usize].dial = Dial::TimedOut;
-        }
-    }
-
-    /// #293: fully drop a TCP connect stuck SynSent past its deadline by REMOVING
-    /// its socket from the SocketSet -- NOT abort(). abort() makes smoltcp try to
-    /// send a RST, which to an UNREACHABLE peer needs the same unresolved neighbor,
-    /// so the socket keeps re-ARPing FOREVER (the live bug: the sweep's abort()
-    /// left the 10.0.2.100 ARP storm running, and smoltcp's single global ARP
-    /// rate-limit then still starved DNS). Removing the socket leaves nothing to
-    /// dispatch -> the ARP stops at once. The slot stays allocated while a fid
-    /// still refs it (a stranded QTPOLL `ready` fid, #293 part B); `err` is set so
-    /// check_ready reports POLLERR (completing any held readiness arm), and a
-    /// later slot_unref finds socket=None and frees the slot with no double-remove.
-    fn tcp_drop_stuck_connect(&mut self, n: u32) {
-        let i = n as usize;
-        if i >= MAX_SLOTS {
-            return;
-        }
-        let h = self.slots[i].socket.take();
-        if let Some(h) = h {
-            let _ = self.set_mut(n).remove(h);
-        }
-        self.slots[i].err = Some("connect timed out");
-        self.slots[i].connect_deadline_ms = 0;
-        self.slots[i].dial = Dial::TimedOut;
-    }
-
-    /// #293: sweep every TCP slot with an armed connect deadline. A slot that has
-    /// ESTABLISHED (left SynSent/SynReceived) clears its deadline; a slot still
-    /// handshaking PAST the deadline is aborted. This bounds EVERY outbound
-    /// connect -- not only the deferred-data-open path that registers a
-    /// PendingConnect (the ready-poll path does not). Without it, a dial to an
-    /// unreachable host stays SynSent and re-ARPs forever, and smoltcp's SINGLE
-    /// GLOBAL ARP rate-limit (silent_until) then starves every other neighbor
-    /// lookup once its 60s cache entry expires -- the live #293 (the M6 boot probe
-    /// to 10.0.2.100 killed DNS at 60s). Cheap: MAX_SLOTS (=16) is a tiny scan.
-    /// The owning Conn's poll_connects still delivers the Rlerror to a client that
-    /// is waiting on the data-open; a client that abandoned the dial (the M6 gate)
-    /// just gets its now-Failed socket aborted here, ending the ARP storm.
-    pub fn sweep_stale_connects(&mut self) {
-        let now = self.now_ms();
-        for n in 0..MAX_SLOTS as u32 {
-            let i = n as usize;
-            if !self.slots[i].used
-                || self.slots[i].proto != PROTO_TCP
-                || self.slots[i].connect_deadline_ms == 0
-            {
-                continue;
-            }
-            match self.tcp_connect_state(n) {
-                // Still handshaking (SynSent/SynReceived). Abort iff past deadline.
-                ConnectState::Pending => {
-                    if now >= self.slots[i].connect_deadline_ms {
-                        self.tcp_drop_stuck_connect(n);
-                    }
-                }
-                // ESTABLISHED or already Closed/aborted: the connect resolved, so
-                // disarm (tcp_abort_connect already disarms the Failed-by-abort
-                // case; this also disarms a normal establish + a peer RST), and
-                // keep the verdict for a data open that has not happened yet.
-                ConnectState::Ready => {
-                    self.slots[i].connect_deadline_ms = 0;
-                    self.slots[i].dial = Dial::None;
-                }
-                ConnectState::Failed => {
-                    self.slots[i].connect_deadline_ms = 0;
-                    if self.slots[i].dial == Dial::InFlight {
-                        self.slots[i].dial = Dial::Refused;
-                    }
-                }
-            }
-        }
-    }
-
-    /// Service the stack once: TX flush + RX drain across every socket. Called
-    /// at the top of each serve-loop iteration and again after dispatching a
-    /// batch of 9P requests, so a just-enqueued connect/send egresses this tick
-    /// rather than waiting for the next poll timeout. `device` stays owned by
-    /// the serve loop (only `iface.poll` borrows it).
+    /// Service both stacks once: what came, what waits to go, and what that did to the
+    /// conversations. Called at the top of each serve-loop pass and again after a batch
+    /// of 9P requests, so what they enqueued leaves this tick rather than after the next
+    /// poll timeout. `device` stays owned by the serve loop.
     pub fn poll<D: Device + ?Sized>(&mut self, device: &mut D) {
         self.reap_retired(self.now_ms());
         let ts = self.now();
-        self.iface.poll(ts, device, &mut self.sockets);
-        // Service the resident loopback stack on its own device/iface/set
-        // (net-8a). Disjoint fields of `lo`, so no aliasing with the NIC poll.
-        if let Some(lo) = self.lo.as_mut() {
-            lo.iface.poll(ts, &mut lo.device, &mut lo.sockets);
+        self.behind = true;
+        for _ in 0..INGRESS_STEPS {
+            let step = self
+                .iface
+                .poll_ingress_single(ts, device, &mut self.sockets);
+            match step {
+                PollIngressSingleResult::None => {
+                    self.behind = false;
+                    break;
+                }
+                PollIngressSingleResult::PacketProcessed => {}
+                PollIngressSingleResult::SocketStateChanged => {
+                    self.udp_take();
+                    self.tcp_tend(false);
+                }
+            }
         }
+        self.tcp_settle(false, false);
+        // One step sends one packet a socket.
+        let mut card = Card {
+            device,
+            took: false,
+            full: false,
+        };
+        let sent_all = (0..EGRESS_STEPS)
+            .any(|_| self.iface.poll_egress(ts, &mut card, &mut self.sockets) == PollResult::None);
+        self.behind |= !sent_all;
+        let (Card { took, full, .. }, now) = (card, self.now_ms());
+        let since = self.stuck_since.filter(|_| !took).unwrap_or(now);
+        self.stuck_since = full.then_some(since);
+        self.tcp_settle(false, true);
+        self.udp_tend();
+        self.poll_lo(ts);
+        self.tcp_tend(false);
         self.reap_retired(self.now_ms());
     }
 
-    /// Number of actual TCP transports, including unreferenced mints and
-    /// retirees. Timed-out connects with no socket do not consume capacity.
+    /// How soon the card needs a pass: at once if the last one left frames behind, soon if the
+    /// card refused some. The stack has no answer to that: what the card refused stays due, so
+    /// for as long as it refuses the stack says "now".
+    fn hurry_ms(&self) -> Option<u64> {
+        if self.behind {
+            return Some(0);
+        }
+        let stuck = self.now_ms().saturating_sub(self.stuck_since?);
+        Some(stuck.clamp(CARD_FULL_MS, CARD_STUCK_MS))
+    }
+
+    /// How long the serve loop may wait for a request: until the stack or the card needs a
+    /// pass, whichever is sooner. While somebody waits for an answer (`pending`) that is 1 to
+    /// ACTIVE_POLL_MAX_MS, and also where the answers just given left something to send; a card
+    /// that takes nothing has its own time. Only frames left behind are a reason not to wait
+    /// at all.
+    fn rest_ms(&mut self, pending: bool) -> u64 {
+        let hint = self.poll_delay_ms();
+        let due = hint == Some(0) && self.stuck_since.is_none();
+        let (min, max) = if pending || due {
+            (1, ACTIVE_POLL_MAX_MS)
+        } else {
+            (IDLE_POLL_MIN_MS, IDLE_POLL_MAX_MS)
+        };
+        let rest = hint.unwrap_or(max).clamp(min, max);
+        self.hurry_ms().map_or(rest, |soon| soon.min(rest))
+    }
+
+    /// A pass over the loopback stack, whose packets have arrived when they are sent.
+    fn poll_lo(&mut self, ts: SmolInstant) {
+        for _ in 0..EGRESS_STEPS {
+            let mut quiet = true;
+            while let Some(lo) = &mut self.lo {
+                let step = lo
+                    .iface
+                    .poll_ingress_single(ts, &mut lo.device, &mut lo.sockets);
+                if step == PollIngressSingleResult::None {
+                    break;
+                }
+                quiet = false;
+                self.tcp_tend(true);
+            }
+            self.tcp_settle(true, false);
+            let Some(lo) = &mut self.lo else {
+                return;
+            };
+            let step = lo.iface.poll_egress(ts, &mut lo.device, &mut lo.sockets);
+            self.tcp_settle(true, true);
+            if quiet && step == PollResult::None {
+                break;
+            }
+        }
+        self.tcp_tend(true);
+    }
+
+    /// Every TCP socket there is: the conversations', the listeners' ears and the
+    /// retirees.
     fn tcp_transports(&self) -> usize {
-        self.retired.len()
-            + self
-                .slots
-                .iter()
-                .filter(|s| s.used && s.proto == PROTO_TCP && s.socket.is_some())
-                .count()
+        let slots = self.slots.iter().filter(|s| s.proto == PROTO_TCP);
+        let ears: usize = self.listeners.iter().map(|l| l.ears.len()).sum();
+        self.retired.len() + ears + slots.filter(|s| s.socket.is_some()).count()
     }
 
     /// Make room for one new TCP transport (NET-CLOSE-DESIGN, the 2026-09-21
@@ -1316,7 +1394,10 @@ impl Net {
         let mut oldest: Option<(usize, u64)> = None;
         for i in 0..self.retired.len() {
             let r = self.retired[i];
-            let state = self.retired_set(r.lo).get_mut::<tcp::Socket>(r.handle).state();
+            let state = self
+                .stack_mut(r.lo)
+                .get_mut::<tcp::Socket>(r.handle)
+                .state();
             if state == tcp::State::TimeWait && oldest.map_or(true, |(_, d)| r.deadline_ms < d) {
                 oldest = Some((i, r.deadline_ms));
             }
@@ -1325,61 +1406,76 @@ impl Net {
             return false;
         };
         let r = self.retired.swap_remove(i);
-        self.retired_set(r.lo).remove(r.handle);
+        self.stack_mut(r.lo).remove(r.handle);
         self.tcp_timewait_yielded = self.tcp_timewait_yielded.saturating_add(1);
         true
     }
 
-    fn retired_set(&mut self, lo: bool) -> &mut SocketSet<'static> {
-        if lo {
-            &mut self.lo.as_mut().expect("retired lo stack").sockets
-        } else {
-            &mut self.sockets
+    /// Close a TCP transport nobody owns any more: at once if nothing is owed on it.
+    /// All callers run on the same event loop. No allocation: a transport that was held
+    /// already counts against the capacity.
+    fn retire_tcp(&mut self, handle: SocketHandle, lo: bool) {
+        let socket = self.stack_mut(lo).get_mut::<tcp::Socket>(handle);
+        socket.close();
+        discard_rx(socket);
+        let owes = socket.local_endpoint().is_some();
+        match socket.state() {
+            tcp::State::Closed if owes => self.retire(handle, lo, TCP_RESET_MS),
+            tcp::State::Closed => {
+                let _ = self.stack_mut(lo).remove(handle);
+            }
+            _ => self.retire(handle, lo, TCP_RETIRE_MS),
         }
     }
 
-    /// All callers run on the same event loop. No allocation on last close:
-    /// a publicly held transport already owns one of the 64 capacity units.
-    fn retire_tcp(&mut self, handle: SocketHandle, lo: bool) {
-        let socket = self.retired_set(lo).get_mut::<tcp::Socket>(handle);
-        socket.close();
-        if socket.state() == tcp::State::Closed {
-            self.retired_set(lo).remove(handle);
-            return;
-        }
+    fn retire(&mut self, handle: SocketHandle, lo: bool, ms: u64) {
         assert!(self.retired.len() < MAX_TCP_TRANSPORTS);
         self.retired.push(RetiredTcp {
             handle,
             lo,
-            deadline_ms: self.now_ms().saturating_add(TCP_RETIRE_MS),
+            deadline_ms: self.now_ms().saturating_add(ms),
+            lost: false,
         });
     }
 
-    /// Drain abandoned RX so its window cannot pin FIN, then reap Closed or
+    /// Drain abandoned RX so its window cannot pin FIN, reset a peer that writes to
+    /// nobody (RFC 1122, 4.2.2.13) once it has all of ours, then reap Closed or
     /// expired transports. The explicit time argument permits deterministic
     /// deadline controls without sleeping through the 30-second policy.
     fn reap_retired(&mut self, now_ms: u64) {
         let mut i = 0;
         while i < self.retired.len() {
-            let retired = self.retired[i];
+            let mut retired = self.retired[i];
             let socket = self
-                .retired_set(retired.lo)
+                .stack_mut(retired.lo)
                 .get_mut::<tcp::Socket>(retired.handle);
-            while socket.can_recv() {
-                let _ = socket.recv(|bytes| (bytes.len(), ()));
-            }
-            let closed = socket.state() == tcp::State::Closed;
-            let expired = !closed && now_ms >= retired.deadline_ms;
-            if expired {
+            retired.lost |= discard_rx(socket);
+            stream::ask_what_is_owed(socket);
+            // FIN-WAIT-2: every byte of ours and our FIN are acknowledged.
+            if retired.lost && socket.state() == tcp::State::FinWait2 {
                 socket.abort();
+                retired.deadline_ms = now_ms.saturating_add(TCP_RESET_MS);
             }
-            if closed || expired {
-                self.retired_set(retired.lo).remove(retired.handle);
+            // A socket that has a reset to send still knows its ends.
+            let closed = socket.state() == tcp::State::Closed && socket.local_endpoint().is_none();
+            let over = now_ms >= retired.deadline_ms;
+            let expired = over && socket.state() != tcp::State::Closed;
+            // Whom we owe something hears that no more comes, if the next pass can still reach
+            // it. Who has everything, our FIN too, waits for nothing: a reset would cost it
+            // what it has not read yet.
+            let told = over && stream::fin_is_owed(socket);
+            if told {
+                socket.abort();
+                retired.deadline_ms = now_ms.saturating_add(TCP_RESET_MS);
+            }
+            if expired {
+                self.tcp_retire_expired = self.tcp_retire_expired.saturating_add(1);
+            }
+            if closed || (over && !told) {
+                self.stack_mut(retired.lo).remove(retired.handle);
                 self.retired.swap_remove(i);
-                if expired {
-                    self.tcp_retire_expired = self.tcp_retire_expired.saturating_add(1);
-                }
             } else {
+                self.retired[i] = retired;
                 i += 1;
             }
         }
@@ -1387,8 +1483,8 @@ impl Net {
 
     /// smoltcp's poll-delay hint (ms): how long until the stack next needs
     /// servicing -- the SOONER of the NIC and loopback stacks (net-8a). None ==
-    /// both idle (no deadline). The serve loop clamps it.
-    pub fn poll_delay_ms(&mut self) -> Option<u64> {
+    /// both idle (no deadline).
+    fn poll_delay_ms(&mut self) -> Option<u64> {
         let ts = self.now();
         let nic = self
             .iface
@@ -1578,81 +1674,58 @@ impl Net {
         result
     }
 
-    /// Mint a TCP connection: claim a free slot, refs=0 (the opener takes the
-    /// first ref). Returns the connection number N, or None if the table is
-    /// full. The slot is NOT yet freeable -- only slot_unref frees, and the
-    /// caller refs it before any unref can occur.
-    fn tcp_clone(&mut self) -> Option<u32> {
-        // The free slot first: a clone refused for want of a SLOT must not
-        // have cost a TIME-WAIT retiree its quiet time.
-        if !self.slots.iter().any(|s| !s.used) || !self.tcp_admit() {
-            return None;
-        }
-        let n = self.slots.iter().position(|s| !s.used)?;
-        // Reserve the smoltcp socket now (the section-3.4 ALLOCATED state: one
-        // socket bound to the connection for its whole open lifetime). It is
-        // removed only when the last fid clunks (slot_unref -> refs 0).
-        let rx = tcp::SocketBuffer::new(alloc::vec![0u8; TCP_RX_BUF]);
-        let tx = tcp::SocketBuffer::new(alloc::vec![0u8; TCP_TX_BUF]);
-        let gen = self.next_gen();
-        let h = self.sockets.add(tcp::Socket::new(rx, tx));
-        self.slots[n] = Slot {
-            used: true,
-            refs: 0,
-            proto: PROTO_TCP,
-            socket: Some(h),
-            local: None,
-            remote: None,
-            err: None,
-            listen_ep: None,
-            icmp_ident: 0,
-            gen,
-            lo: false,
-            weft: None,
-            connect_deadline_ms: 0,
-            dial: Dial::None,
-            nonblock: false,
+    /// The first free slot, empty.
+    fn free_slot(&mut self) -> Option<u32> {
+        let n = match self.slots.iter().position(|s| !s.used) {
+            Some(n) => n,
+            None if self.slots.len() < MAX_SLOTS => {
+                self.slots.push(Slot::empty());
+                self.slots.len() - 1
+            }
+            None => return None,
         };
-        self.tcp_active += 1;
-        self.tcp_opened += 1;
         Some(n as u32)
     }
 
-    /// Mint a UDP connection (net-3b): the datagram analog of tcp_clone. A UDP
-    /// socket buffers whole datagrams with per-packet metadata (sender endpoint),
-    /// so its PacketBuffer carries metadata slots alongside the payload bytes.
-    fn udp_clone(&mut self) -> Option<u32> {
-        let n = self.slots.iter().position(|s| !s.used)?;
-        let rx = udp::PacketBuffer::new(
-            alloc::vec![udp::PacketMetadata::EMPTY; UDP_META_SLOTS],
-            alloc::vec![0u8; UDP_RX_BUF],
-        );
-        let tx = udp::PacketBuffer::new(
-            alloc::vec![udp::PacketMetadata::EMPTY; UDP_META_SLOTS],
-            alloc::vec![0u8; UDP_TX_BUF],
-        );
-        let gen = self.next_gen();
-        let h = self.sockets.add(udp::Socket::new(rx, tx));
-        self.slots[n] = Slot {
+    /// Empty slot `n`, and forget the free ones behind the last in use.
+    fn slot_clear(&mut self, n: u32) {
+        self.slots[n as usize] = Slot::empty();
+        while self.slots.last().map_or(false, |s| !s.used) {
+            self.slots.pop();
+        }
+    }
+
+    /// Mint a TCP conversation, refs=0 (the opener takes the first ref; only slot_unref
+    /// frees). It has no transport until it dials or a listener takes a call for it.
+    fn tcp_clone(&mut self) -> Option<u32> {
+        let n = self.free_slot()?;
+        let number = self.next_number();
+        self.slots[n as usize] = Slot {
             used: true,
-            refs: 0,
-            proto: PROTO_UDP,
-            socket: Some(h),
-            local: None,
-            remote: None,
-            err: None,
-            listen_ep: None,
-            icmp_ident: 0,
-            gen,
-            lo: false,
-            weft: None,
-            connect_deadline_ms: 0,
-            dial: Dial::None,
-            nonblock: false,
+            proto: PROTO_TCP,
+            number,
+            ..Slot::empty()
         };
+        self.tcp_active += 1;
+        self.tcp_opened = self.tcp_opened.saturating_add(1);
+        Some(n)
+    }
+
+    /// Mint a UDP conversation. Its port, peer and queue live in `self.udp`; it
+    /// has no smoltcp socket until the network has something to bring it.
+    fn udp_clone(&mut self) -> Option<u32> {
+        let n = self.free_slot()?;
+        let number = self.next_number();
+        self.slots[n as usize] = Slot {
+            used: true,
+            proto: PROTO_UDP,
+            number,
+            ..Slot::empty()
+        };
+        self.udp.open(n);
         self.udp_active += 1;
-        self.udp_opened += 1;
-        Some(n as u32)
+        self.udp_opened = self.udp_opened.saturating_add(1);
+        Some(n)
     }
 
     /// Mint an ICMP connection (net-3c): an icmp::Socket bound to a unique Echo
@@ -1661,7 +1734,7 @@ impl Net {
     /// /net/icmp shape: `connect ip` records the target, a `data` write is an
     /// echo-request payload, a `data` read is the echo-reply payload.
     fn icmp_clone(&mut self) -> Option<u32> {
-        let n = self.slots.iter().position(|s| !s.used)?;
+        let n = self.free_slot()?;
         let rx = icmp::PacketBuffer::new(
             alloc::vec![icmp::PacketMetadata::EMPTY; ICMP_META_SLOTS],
             alloc::vec![0u8; ICMP_RX_BUF],
@@ -1677,32 +1750,23 @@ impl Net {
             return None;
         }
         self.next_icmp_ident = self.next_icmp_ident.wrapping_add(1);
-        let gen = self.next_gen();
+        let number = self.next_number();
         let h = self.sockets.add(sock);
-        self.slots[n] = Slot {
+        self.slots[n as usize] = Slot {
             used: true,
-            refs: 0,
             proto: PROTO_ICMP,
             socket: Some(h),
-            local: None,
-            remote: None,
-            err: None,
-            listen_ep: None,
             icmp_ident: ident,
-            gen,
-            lo: false,
-            weft: None,
-            connect_deadline_ms: 0,
-            dial: Dial::None,
-            nonblock: false,
+            number,
+            ..Slot::empty()
         };
         self.icmp_active += 1;
-        self.icmp_opened += 1;
-        Some(n as u32)
+        self.icmp_opened = self.icmp_opened.saturating_add(1);
+        Some(n)
     }
 
     fn slot_live(&self, n: u32) -> bool {
-        (n as usize) < MAX_SLOTS && self.slots[n as usize].used
+        self.slots.get(n as usize).map_or(false, |s| s.used)
     }
 
     /// #52: is a live slot in nonblocking-read mode? A dead slot is never
@@ -1728,11 +1792,11 @@ impl Net {
 
     /// Drop one reference to connection N. When the last reference goes, the
     /// connection is freed (the I-10/I-11 invariant: clunk is the only free
-    /// path; N is reusable once public ownership is fully torn down). TCP's
-    /// private retirement owner cannot access N, its generation or its Weft.
+    /// path; the slot is reusable once public ownership is fully torn down). TCP's
+    /// private retirement owner cannot access N or its Weft.
     fn slot_unref(&mut self, n: u32) {
         let i = n as usize;
-        if i < MAX_SLOTS && self.slots[i].used && self.slots[i].refs > 0 {
+        if self.slot_live(n) && self.slots[i].refs > 0 {
             self.slots[i].refs -= 1;
             if self.slots[i].refs == 0 {
                 // Last public owner leaves. TCP buffers belong to the private
@@ -1745,15 +1809,20 @@ impl Net {
                 // pin transferred to the kernel at the guest's claim (dropped at
                 // the guest's dev9p_close); netd only owns its own mapping.
                 let weft = self.slots[i].weft;
-                if let Some(h) = self.slots[i].socket.take() {
-                    if proto == PROTO_TCP {
-                        self.retire_tcp(h, self.slots[i].lo);
+                if proto == PROTO_TCP {
+                    self.tcp_drop(n);
+                } else if let Some(h) = self.slots[i].socket.take() {
+                    if proto == PROTO_UDP {
+                        self.udp_drop(h, self.slots[i].unsent.is_some());
                     } else {
                         let _ = self.set_mut(n).remove(h);
                     }
                 }
-                self.slots[i] = Slot::empty();
+                self.slot_clear(n);
                 self.dec_active(proto);
+                if proto == PROTO_UDP {
+                    self.udp.close(n);
+                }
                 if let Some(w) = weft {
                     // SYS_BURROW_DETACH netd's own ring mapping. ring_size is
                     // page-aligned (== the attach mapped size), so it matches.
@@ -1777,7 +1846,7 @@ impl Net {
     /// missing ring is never fatal; that is the hybrid threshold's whole point).
     fn weft_ensure(&mut self, n: u32) -> Option<u64> {
         let i = n as usize;
-        if i >= MAX_SLOTS || !self.slots[i].used {
+        if !self.slot_live(n) {
             return None;
         }
         if let Some(w) = self.slots[i].weft {
@@ -1825,7 +1894,7 @@ impl Net {
     /// ring in place (a raw-pointer slice) and then calls data_send(&mut self).
     fn weft_flow(&self, n: u32) -> Option<WeftFlow> {
         let i = n as usize;
-        if i >= MAX_SLOTS || !self.slots[i].used {
+        if !self.slot_live(n) {
             return None;
         }
         self.slots[i].weft
@@ -1844,9 +1913,6 @@ impl Net {
     /// (frees the slot + removes its socket + decrements the active counter via
     /// slot_unref) AND uncount the mint, so a rolled-back clone does not inflate
     /// the `opened` stat. Reads the slot's protocol BEFORE slot_unref frees it.
-    /// The ephemeral allocator is liveness-unchecked (49152..=65535 rotation); at
-    /// MAX_SLOTS connections a post-wrap collision is astronomically unlikely (a
-    /// liveness-checked allocator is a v1.x refinement).
     fn clone_rollback(&mut self, n: u32) {
         let proto = self.slot_proto(n);
         self.slot_unref(n);
@@ -1865,55 +1931,64 @@ impl Net {
         }
     }
 
-    /// The `connect` ctl verb (section 3.3): dial `(ip, port)` on the connection.
-    /// TCP active-opens (CONNECTING); UDP binds a local port + records the remote
-    /// for subsequent `data` sends. Dispatched on the slot's protocol so the
-    /// type-recovering socket access matches.
-    fn ctl_connect(&mut self, n: u32, ip: [u8; 4], port: u16) -> Result<(), ()> {
+    /// The `connect` ctl verb (section 3.3), dispatched on the slot's protocol.
+    fn ctl_connect(&mut self, n: u32, ip: [u8; 4], port: u16) -> Result<(), u32> {
         match self.slot_proto(n) {
             Some(PROTO_UDP) => self.udp_connect(n, ip, port),
             Some(PROTO_TCP) => self.tcp_connect(n, ip, port),
             Some(PROTO_ICMP) => self.icmp_connect(n, ip),
-            _ => Err(()),
+            _ => Err(p9::E_INVAL),
+        }
+    }
+
+    /// `connect ip!port [local]`: the second operand is the end to dial from, as `bind`
+    /// would take it. A dial that is refused leaves the conversation as it was.
+    fn dial_from(
+        &mut self,
+        n: u32,
+        ip: [u8; 4],
+        port: u16,
+        local: Option<dgram::Addr>,
+    ) -> Result<(), u32> {
+        match (self.slot_proto(n), local) {
+            (Some(PROTO_TCP), at) => self.tcp_connect_from(n, at, ip, port),
+            (Some(PROTO_UDP), Some(at)) if !self.udp.has(n, at) => {
+                // What the dial would say, before the end is taken.
+                self.udp_verb(n, |_, host| {
+                    let to = if ip == dgram::ANY {
+                        dgram::LOCALHOST
+                    } else {
+                        ip
+                    };
+                    host.source(at.ip, to).map(|_| ())
+                })?;
+                self.udp_verb(n, |t, host| t.announce(n, at, host))?;
+                self.udp_connect(n, ip, port)
+            }
+            _ => self.ctl_connect(n, ip, port),
         }
     }
 
     /// ICMP `connect` (net-3c): record the ping target. ICMP is portless and has
     /// no handshake (the socket was bound to its Echo ident at clone), so this
     /// only fixes the destination subsequent `data` echo-requests are sent to.
-    fn icmp_connect(&mut self, n: u32, ip: [u8; 4]) -> Result<(), ()> {
-        if self.slot_proto(n) != Some(PROTO_ICMP) {
-            return Err(());
-        }
-        // A 127.x ping migrates this slot's socket onto the loopback stack (net-8a)
-        // so the echo loops in-guest; the lo iface auto-answers an echo-request to
-        // its own 127.0.0.1.
-        if is_loopback_v4(ip) && !self.ensure_lo_stack(n) {
-            return Err(());
-        }
-        let la = self.iface_ipv4_for(n).unwrap_or([0, 0, 0, 0]);
-        self.slots[n as usize].local = Some((la, 0)); // ICMP has no local port
-        self.slots[n as usize].remote = Some((ip, 0));
-        self.slots[n as usize].err = None;
-        Ok(())
-    }
-
-    /// The first IPv4 address bound on the stack a slot's socket lives on (net-8a):
-    /// the loopback iface's `127.0.0.1` for a migrated slot, else the NIC iface's
-    /// leased address (None pre-lease). UDP/ICMP report it as the connection's
-    /// `local` address (the source the stack will select); TCP reads its selected
-    /// source straight off the socket post-connect.
-    fn iface_ipv4_for(&self, n: u32) -> Option<[u8; 4]> {
-        let iface = if (n as usize) < MAX_SLOTS && self.slots[n as usize].lo {
-            &self.lo.as_ref().unwrap().iface
+    fn icmp_connect(&mut self, n: u32, ip: [u8; 4]) -> Result<(), u32> {
+        // As for the other protocols 0.0.0.0 is this machine; smoltcp has no way there.
+        let ip = if ip == dgram::ANY {
+            dgram::LOCALHOST
         } else {
-            &self.iface
+            ip
         };
-        iface.ip_addrs().iter().find_map(|c| match c.address() {
-            IpAddress::Ipv4(v4) => Some(v4.octets()),
-            #[allow(unreachable_patterns)]
-            _ => None,
-        })
+        // The loopback stack answers an echo-request to this machine by itself.
+        if !self.icmp_move(n, self.by_lo(ip)) {
+            return Err(p9::E_INVAL);
+        }
+        let from = self.here().source(dgram::ANY, ip);
+        let slot = &mut self.slots[n as usize];
+        slot.local = Some((from.unwrap_or(dgram::ANY), 0)); // ICMP has no local port
+        slot.remote = Some((ip, 0));
+        slot.err = None;
+        Ok(())
     }
 
     // -------------------------------------------------------------------------
@@ -1928,6 +2003,9 @@ impl Net {
     ///   add <ip> <mask> [gw]  -- static address (mask = dotted-quad or a /N or
     ///                            bare prefix length); replaces any current addr.
     ///   remove | unbind       -- clear the address + default route.
+    ///   renew                 -- ask for a lease (again).
+    /// The first two end the DHCP client: an address set by hand stays, and one
+    /// that was removed stays away, until `renew`.
     /// `bind ether <dev>` is a v1.x seam (the single NIC is bound at probe), so
     /// it (and any other verb) is rejected honestly rather than silently dropped.
     fn ipifc_ctl(&mut self, data: &[u8]) -> Result<(), ()> {
@@ -1943,6 +2021,10 @@ impl Net {
                     Some(g) => Some(parse_ipv4(g).ok_or(())?),
                     None => None,
                 };
+                let at = Ipv4Cidr::new(ip.into(), prefix);
+                if !is_ours(at) || !gw.is_none_or(|g| is_gate(g, at)) {
+                    return Err(());
+                }
                 self.ifc_set_static(ip, prefix, gw);
                 Ok(())
             }
@@ -1950,9 +2032,8 @@ impl Net {
                 self.ifc_clear();
                 Ok(())
             }
-            // `renew` (ipconfig renew, #293): reset the DHCP client so it
-            // re-DISCOVERs a lease; the resident loop's poll_dhcp re-applies the
-            // result. Err on a no-DHCP (statically configured) iface.
+            // `renew` (ipconfig renew, #293): the DHCP client (re-)DISCOVERs a
+            // lease; the resident loop's poll_dhcp applies the result.
             b"renew" => {
                 if self.dhcp_renew() {
                     Ok(())
@@ -1968,6 +2049,7 @@ impl Net {
     /// (ifc.dns) is retained -- a static address change does not by itself
     /// change the DNS server (a v1.x `/net/ndb` write would).
     fn ifc_set_static(&mut self, ip: [u8; 4], prefix: u8, gw: Option<[u8; 4]>) {
+        self.dhcp_stop();
         let cidr = Ipv4Cidr::new(Ipv4Address::new(ip[0], ip[1], ip[2], ip[3]), prefix);
         self.iface.update_ip_addrs(|a| {
             a.clear();
@@ -1985,13 +2067,13 @@ impl Net {
         self.ifc.gw = gw;
         self.ifc.up = true;
         self.ifc.dynamic = false;
+        self.lo_follow();
     }
 
     /// Clear the interface address + default route (the `remove`/`unbind` verb).
     fn ifc_clear(&mut self) {
-        self.iface.update_ip_addrs(|a| a.clear());
-        let _ = self.iface.routes_mut().remove_default_ipv4_route();
-        self.ifc.up = false;
+        self.dhcp_stop();
+        self.address_gone();
         self.ifc.gw = None;
         self.ifc.dynamic = false;
     }
@@ -2056,204 +2138,243 @@ impl Net {
         }
     }
 
-    /// UDP `connect` (net-3b): bind a local ephemeral port (smoltcp requires a
-    /// bound socket before send/recv) and record the remote for `data` sends. A
-    /// datagram socket is connectionless, so this only fixes the default
-    /// destination; a re-dial on an already-bound socket just updates the remote.
-    fn udp_connect(&mut self, n: u32, ip: [u8; 4], port: u16) -> Result<(), ()> {
-        // A 127.x destination migrates this slot's socket onto the loopback stack
-        // (net-8a) BEFORE the bind, so the datagram loops in-guest.
-        if is_loopback_v4(ip) && !self.ensure_lo_stack(n) {
-            return Err(());
+    /// This machine as the datagram conversations need to know it.
+    fn here(&self) -> dgram::Host {
+        dgram::Host {
+            nic: self.iface.ipv4_addr().map(|a| a.octets()),
+            nic_max: self.ifc.mtu.saturating_sub(UDP_OVERHEAD),
+            random: 0,
         }
-        let h = match self.slot_socket(n) {
-            Some(h) => h,
-            None => return Err(()),
-        };
-        let local_port = self.next_local_port;
-        // Bind on the slot's stack (lo or NIC) if not already open. Block-scoped so
-        // the set_mut borrow ends before we mutate self.slots / self.next_local_port.
-        // Some(true)=newly bound, Some(false)=already open, None=bind rejected.
-        let bound = {
-            let ep = IpListenEndpoint {
-                addr: None,
-                port: local_port,
-            };
-            let set = self.set_mut(n);
-            if set.get::<udp::Socket>(h).is_open() {
-                Some(false)
-            } else if set.get_mut::<udp::Socket>(h).bind(ep).is_err() {
-                None
-            } else {
-                Some(true)
-            }
-        };
-        match bound {
-            None => {
-                self.slots[n as usize].err = Some("udp bind rejected");
-                return Err(());
-            }
-            Some(true) => {
-                self.next_local_port = ephemeral_after(local_port);
-                let la = self.iface_ipv4_for(n).unwrap_or([0, 0, 0, 0]);
-                self.slots[n as usize].local = Some((la, local_port));
-            }
-            Some(false) => {}
+    }
+
+    /// The same for conversation `n`, which picks a port if it has none.
+    fn udp_host(&self, n: u32) -> dgram::Host {
+        let mut r = [0u8; 2];
+        if self.udp.local(n).is_none() {
+            // netd does not start without this call (main.rs).
+            let _ = unsafe { libthyla_rs::t_getrandom(r.as_mut_ptr(), r.len(), 0) };
         }
-        self.slots[n as usize].remote = Some((ip, port));
-        self.slots[n as usize].err = None;
+        dgram::Host {
+            random: u16::from_le_bytes(r),
+            ..self.here()
+        }
+    }
+
+    /// A verb that changes a datagram conversation, and what follows from it: its
+    /// ear on the network, and the reason for `err`.
+    fn udp_verb(
+        &mut self,
+        n: u32,
+        verb: impl FnOnce(&mut dgram::Table, &dgram::Host) -> Result<(), u32>,
+    ) -> Result<(), u32> {
+        let host = self.udp_host(n);
+        let r = verb(&mut self.udp, &host).and_then(|()| self.udp_ear(n));
+        self.slots[n as usize].err = r.err().map(udp_why);
+        r
+    }
+
+    fn udp_connect(&mut self, n: u32, ip: [u8; 4], port: u16) -> Result<(), u32> {
+        self.udp_verb(n, |t, host| t.connect(n, dgram::Addr::new(ip, port), host))
+    }
+
+    /// Open or close the conversation's smoltcp socket as its address asks.
+    fn udp_ear(&mut self, n: u32) -> Result<(), u32> {
+        let i = n as usize;
+        match (self.udp.nic_port(n), self.slots[i].socket) {
+            (Some(port), None) => {
+                let buffer = |bytes| {
+                    udp::PacketBuffer::new(
+                        alloc::vec![udp::PacketMetadata::EMPTY; UDP_META_SLOTS],
+                        alloc::vec![0u8; bytes],
+                    )
+                };
+                let mut sock = udp::Socket::new(buffer(UDP_RX_BUF), buffer(UDP_TX_BUF));
+                sock.bind(port).map_err(|_| p9::E_ADDRINUSE)?;
+                self.slots[i].socket = Some(self.sockets.add(sock));
+            }
+            (None, Some(h)) => {
+                self.slots[i].socket = None;
+                let owes = self.slots[i].unsent.take().is_some();
+                self.udp_drop(h, owes);
+            }
+            _ => {}
+        }
         Ok(())
     }
 
-    /// TCP `connect`: active-open the connection's socket to `(ip, port)`. Records
-    /// the resolved local + remote endpoints in the slot, so `local`/`remote`
-    /// report a stable tuple regardless of the live socket's later transitions.
-    /// Err on a smoltcp connect rejection.
-    fn tcp_connect(&mut self, n: u32, ip: [u8; 4], port: u16) -> Result<(), ()> {
-        // A 127.x destination migrates this slot's socket onto the loopback stack
-        // (net-8a) BEFORE the open, so the connect routes via the lo iface (whose
-        // 127.0.0.1/8 is on-link) -- the NIC iface would route 127.x to the default
-        // gateway with the wrong source address (net-3d).
-        if is_loopback_v4(ip) && !self.ensure_lo_stack(n) {
-            return Err(());
+    /// Remove a datagram conversation's socket, at once or when it owes nothing.
+    fn udp_drop(&mut self, h: SocketHandle, owes: bool) {
+        if !owes {
+            let _ = self.sockets.remove(h);
+            return;
         }
-        let h = match self.slot_socket(n) {
-            Some(h) => h,
-            None => return Err(()),
-        };
-        // Peek the next ephemeral port; commit the rotation only if connect
-        // succeeds, so a rejected open (e.g. an already-open socket) does not
-        // burn a port out of the 16k-wide pool.
-        let local_port = self.next_local_port;
-        let remote = IpEndpoint::new(IpAddress::v4(ip[0], ip[1], ip[2], ip[3]), port);
-        let local = IpListenEndpoint {
-            addr: None, // smoltcp selects the source address from the route
-            port: local_port,
-        };
-        let lo = self.slots[n as usize].lo;
-        // Connect + read back the tuple on the slot's stack (lo or NIC). Block-
-        // scoped so the (set, iface) borrow ends before we mutate self.slots. The
-        // socket + the iface context are disjoint fields within each stack.
-        let endpoints = {
-            let (set, iface): (&mut SocketSet<'static>, &mut Interface) = if lo {
-                let l = self.lo.as_mut().unwrap();
-                (&mut l.sockets, &mut l.iface)
-            } else {
-                (&mut self.sockets, &mut self.iface)
-            };
-            match set
-                .get_mut::<tcp::Socket>(h)
-                .connect(iface.context(), remote, local)
-            {
-                Ok(()) => {
-                    // connect() set the tuple synchronously: remote is what we
-                    // dialed; local is the selected source addr + our ephemeral port.
-                    let le = set.get::<tcp::Socket>(h).local_endpoint();
-                    let re = set.get::<tcp::Socket>(h).remote_endpoint();
-                    Some((le, re))
-                }
-                Err(_) => None,
+        if self.udp_leaving.len() >= MAX_UDP_LEAVING {
+            if let Some(oldest) = self.udp_leaving.pop_front() {
+                let _ = self.sockets.remove(oldest.socket);
             }
-        };
-        match endpoints {
-            Some((le, re)) => {
-                self.next_local_port = ephemeral_after(local_port);
-                self.slots[n as usize].local = le.map(endpoint_octets);
-                self.slots[n as usize].remote = re.map(endpoint_octets);
-                self.slots[n as usize].err = None;
-                // #293: arm the connect-abort deadline. A 127.x dial establishes
-                // synchronously over lo (the sweep then sees !SynSent and clears
-                // it next tick); a NIC dial is SynSent until the handshake, and an
-                // UNREACHABLE peer would stay SynSent + re-ARP forever without this.
-                self.slots[n as usize].connect_deadline_ms = self.now_ms() + CONNECT_TIMEOUT_MS;
-                self.slots[n as usize].dial = Dial::InFlight;
-                Ok(())
+        }
+        self.udp_leaving.push_back(UdpLeaving {
+            socket: h,
+            end: self.now_ms() + UDP_UNSENT_MS,
+            empty: self.sockets.get::<udp::Socket>(h).send_queue() == 0,
+        });
+    }
+
+    /// Whether the network has a way to `ip`.
+    fn routes(&self, ip: [u8; 4]) -> bool {
+        let mask = u32::MAX.checked_shl(32 - u32::from(self.ifc.prefix.min(32)));
+        let on = |a: [u8; 4]| u32::from_be_bytes(a) & mask.unwrap_or(0);
+        self.ifc.up && (self.ifc.gw.is_some() || ip == [255; 4] || on(ip) == on(self.ifc.addr))
+    }
+
+    /// One write to a datagram conversation: `data` is the datagram, after its
+    /// address header where the writer asked for one. The count is of the write.
+    fn udp_put(&mut self, n: u32, data: &[u8], header: bool) -> Put {
+        let (named, body) = if header {
+            match dgram::Header::get(data) {
+                Ok(h) => (Some(h), &data[dgram::Header::LEN..]),
+                Err(e) => return Put::Fail(e),
             }
-            None => {
-                self.slots[n as usize].err = Some("connect rejected");
-                Err(())
+        } else {
+            (None, data)
+        };
+        let host = self.udp_host(n);
+        let r = self.udp.send(n, named.as_ref(), body, &host);
+        let r = r.and_then(|way| self.udp_ear(n).map(|()| way));
+        match r {
+            Ok(dgram::Way::Done) => Put::Taken(data.len()),
+            Ok(dgram::Way::Out { from, to }) => match self.udp_out(n, from, to, body) {
+                Put::Taken(_) => Put::Taken(data.len()),
+                other => other,
+            },
+            Err(e) => {
+                self.slots[n as usize].err = Some(udp_why(e));
+                Put::Fail(e)
             }
         }
     }
 
-    /// The `hangup` ctl verb: close the connection's socket. TCP drains + FINs;
-    /// UDP just unbinds. The fid clunk later frees N and removes the socket.
-    fn ctl_hangup(&mut self, n: u32) {
-        // A dial the client hung up on itself is not a refusal: its later data
-        // open keeps the pre-existing answer rather than ECONNREFUSED.
-        if let Some(s) = self.slots.get_mut(n as usize) {
-            if s.dial == Dial::InFlight {
-                s.dial = Dial::None;
+    /// Hand one datagram to the network.
+    fn udp_out(&mut self, n: u32, from: dgram::Addr, to: dgram::Addr, body: &[u8]) -> Put {
+        let i = n as usize;
+        if !self.routes(to.ip) {
+            return Put::Fail(p9::E_NETUNREACH);
+        }
+        // Lost while the write waited: another machine may have it by now.
+        if self.here().nic != Some(from.ip) {
+            return Put::Fail(p9::E_ADDRNOTAVAIL);
+        }
+        let Some(h) = self.slot_socket(n) else {
+            return Put::Fail(p9::E_PIPE); // hung up while the write waited
+        };
+        let addr = |a: [u8; 4]| IpAddress::v4(a[0], a[1], a[2], a[3]);
+        let meta = udp::UdpMetadata {
+            endpoint: IpEndpoint::new(addr(to.ip), to.port),
+            local_address: Some(addr(from.ip)),
+            meta: Default::default(),
+        };
+        let sock = self.sockets.get_mut::<udp::Socket>(h);
+        let waited = sock.send_queue() > 0;
+        match sock.send_slice(body, meta) {
+            Ok(()) => {
+                let now = self.now_ms();
+                // smoltcp counts bytes: that an empty datagram left nobody can tell, so
+                // its time is not that of what comes after it.
+                let before = self.slots[i].unsent.filter(|_| waited);
+                let (held, since) = before.unwrap_or((0, now));
+                self.slots[i].unsent = Some((held + body.len(), since));
+                Put::Taken(body.len())
+            }
+            Err(udp::SendError::BufferFull) => Put::Full(Some((from, to))),
+            Err(udp::SendError::Unaddressable) => Put::Fail(p9::E_NETUNREACH),
+        }
+    }
+
+    /// What the last packet from the network brought the datagram conversations.
+    /// smoltcp's buffers are emptied after each one, so the only queue that can
+    /// fill is the conversation's own.
+    fn udp_take(&mut self) {
+        let host = self.here();
+        let ears = self.slots.iter().filter(|s| s.proto == PROTO_UDP);
+        let ears = ears.filter_map(|s| s.socket);
+        for h in ears.chain(self.udp_leaving.iter().map(|l| l.socket)) {
+            let sock = self.sockets.get_mut::<udp::Socket>(h);
+            let port = sock.endpoint().port;
+            while let Ok((body, meta)) = sock.recv() {
+                let (ip, from_port) = endpoint_octets(meta.endpoint);
+                let from = dgram::Addr::new(ip, from_port);
+                if let Some(IpAddress::Ipv4(to)) = meta.local_address {
+                    let to = dgram::Addr::new(to.octets(), port);
+                    self.udp.arrive(from, to, body, &host);
+                }
             }
         }
-        let h = match self.slot_socket(n) {
-            Some(h) => h,
-            None => return,
+    }
+
+    /// Give up what the network has not sent for [`UDP_UNSENT_MS`].
+    fn udp_tend(&mut self) {
+        let now = self.now_ms();
+        let sockets = &mut self.sockets;
+        self.udp_leaving.retain(|l| {
+            let queue = sockets.get::<udp::Socket>(l.socket).send_queue();
+            let owes = (queue > 0 || l.empty) && now < l.end;
+            if !owes {
+                let _ = sockets.remove(l.socket);
+            }
+            owes
+        });
+        for i in 0..self.slots.len() {
+            let (Some((held, since)), Some(h)) = (self.slots[i].unsent, self.slots[i].socket)
+            else {
+                continue;
+            };
+            let left = self.sockets.get::<udp::Socket>(h).send_queue();
+            if left < held {
+                self.slots[i].unsent = (left > 0).then_some((left, now));
+            } else if now.saturating_sub(since) >= UDP_UNSENT_MS {
+                // smoltcp can only drop all that waits, by closing the socket.
+                let port = self.sockets.get::<udp::Socket>(h).endpoint();
+                let sock = self.sockets.get_mut::<udp::Socket>(h);
+                sock.close();
+                let _ = sock.bind(port);
+                self.slots[i].unsent = None;
+                if left > 0 {
+                    self.udp.fail(i as u32, p9::E_HOSTUNREACH);
+                    self.slots[i].err = Some(udp_why(p9::E_HOSTUNREACH));
+                }
+            }
+        }
+    }
+
+    /// The `hangup` ctl verb. The fid clunk later frees N.
+    fn ctl_hangup(&mut self, n: u32) {
+        match self.slot_proto(n) {
+            Some(PROTO_UDP) => {
+                self.udp.hangup(n);
+                let _ = self.udp_ear(n);
+            }
+            Some(PROTO_TCP) => self.tcp_hangup(n),
+            // ICMP is connectionless, and smoltcp's icmp socket has no close.
+            _ => {}
+        }
+    }
+
+    /// The `shutdown` ctl verb.
+    fn ctl_shutdown(&mut self, n: u32, how: Option<&[u8]>) -> Result<(), u32> {
+        let (read, write) = match how {
+            Some(b"read") => (true, false),
+            Some(b"write") => (false, true),
+            Some(b"both") => (true, true),
+            _ => return Err(p9::E_INVAL),
         };
         match self.slot_proto(n) {
-            Some(PROTO_UDP) => self.set_mut(n).get_mut::<udp::Socket>(h).close(),
-            // ICMP is connectionless (no close/unbind on smoltcp's icmp socket):
-            // the fid clunk frees the slot + removes the socket. Nothing to do.
-            Some(PROTO_ICMP) => {}
-            _ => self.set_mut(n).get_mut::<tcp::Socket>(h).close(),
-        }
-    }
-
-    /// The `announce` ctl verb (NET-DESIGN 3.3): put the connection's socket into
-    /// LISTEN on `ep`. The connection becomes ANNOUNCED, so `open(listen)` blocks
-    /// for an inbound call. The endpoint is recorded so the listener re-arms a
-    /// fresh socket after each accept (it stays ANNOUNCED for the next call).
-    fn ctl_announce(&mut self, n: u32, ep: IpListenEndpoint) -> Result<(), ()> {
-        // Only TCP accepts inbound connections; a UDP slot has no listen socket
-        // (and get::<tcp::Socket> on a UDP handle would panic). UDP receive-from-
-        // any (bind without a remote) is a net-3c+ refinement.
-        if self.slot_proto(n) != Some(PROTO_TCP) {
-            return Err(());
-        }
-        // An announce on an EXPLICIT loopback address migrates the listener onto
-        // the lo stack (net-8a), so a 127.x client reaches it. A `*` announce
-        // (addr None = any local) stays on the NIC -- a `*` listener does NOT span
-        // loopback at v1.0 (a loopback server binds 127.0.0.1 explicitly; the
-        // wildcard-spans-both refinement is a v1.x seam).
-        if let Some(IpAddress::Ipv4(a)) = ep.addr {
-            if is_loopback_v4(a.octets()) && !self.ensure_lo_stack(n) {
-                self.slots[n as usize].err = Some("announce rejected");
-                return Err(());
+            Some(PROTO_TCP) => self.tcp_shutdown(n, read, write),
+            Some(PROTO_UDP) if self.udp.peer(n).is_none() => Err(p9::E_NOTCONN),
+            Some(PROTO_UDP) if read && write => {
+                self.ctl_hangup(n);
+                Ok(())
             }
-        }
-        let h = match self.slot_socket(n) {
-            Some(h) => h,
-            None => return Err(()),
-        };
-        let listened = self.set_mut(n).get_mut::<tcp::Socket>(h).listen(ep).is_ok();
-        if listened {
-            self.slots[n as usize].listen_ep = Some(ep);
-            // Record the bound local endpoint so `/net/tcp/N/local` reports the
-            // listen address. A plan9 net client (Go's net.Listen, via
-            // listenPlan9 -> readPlan9Addr) reads `local` immediately after
-            // `announce`; without this it sees an empty file -> EOF. A wildcard
-            // announce (addr None) binds 0.0.0.0. (The native libthyla-rs client
-            // never read `local` post-announce, so this gap stayed latent until
-            // the Go port exercised the full Plan 9 listen sequence.)
-            let local_ip = match ep.addr {
-                Some(IpAddress::Ipv4(a)) => a.octets(),
-                _ => [0u8; 4],
-            };
-            self.slots[n as usize].local = Some((local_ip, ep.port));
-            self.slots[n as usize].err = None;
-            Ok(())
-        } else {
-            // Already open/connected, or port 0: cannot listen.
-            self.slots[n as usize].err = Some("announce rejected");
-            Err(())
-        }
-    }
-
-    fn slot_listen_ep(&self, n: u32) -> Option<IpListenEndpoint> {
-        if self.slot_live(n) {
-            self.slots[n as usize].listen_ep
-        } else {
-            None
+            _ => Err(p9::E_OPNOTSUPP),
         }
     }
 
@@ -2268,24 +2389,15 @@ impl Net {
         if self.pending.len() >= MAX_PENDING_ACCEPTS {
             return false;
         }
-        // Record the listener's CURRENT mint generation: if the slot is freed +
-        // re-minted before the call lands, poll_accepts will see the gen differ
-        // and drop the pending rather than type-confuse the re-used index.
-        // listening_n is always a live in-range slot here (it is conn_n of a
-        // FK_LISTEN fid, parse_dec-bounded < MAX_SLOTS); the else is a fail-safe
-        // for an impossible input -- gen 0 is never a live slot's gen, so a stray
-        // pending recorded that way is dropped by poll_accepts, never a panic.
-        let listening_gen = if (listening_n as usize) < MAX_SLOTS {
-            self.slots[listening_n as usize].gen
-        } else {
-            0
-        };
+        // The slot is live: the listen fid refs it. Gen 0 is no live slot's.
+        let slot = self.slots.get(listening_n as usize);
+        let listening_number = slot.map_or(0, |s| s.number);
         self.pending.push(PendingAccept {
             conn_id,
             tag,
             fid,
             listening_n,
-            listening_gen,
+            listening_number,
         });
         true
     }
@@ -2313,457 +2425,197 @@ impl Net {
         self.pending.retain(|p| p.conn_id != conn_id);
     }
 
-    /// A call landed on listener N: mint a NEW connection M that takes N's now-
-    /// established socket, and re-arm N with a fresh listening socket on its
-    /// announced endpoint (N stays ANNOUNCED for the next call). M is born
-    /// refs==0; the caller refs it immediately by rebinding the listen fid onto
-    /// M's ctl. None if the slot table is full (the call stays buffered in N's
-    /// socket) or the re-arm fails (N keeps the call; the accept retries).
-    fn accept_swap(&mut self, n: u32) -> Option<u32> {
-        // Every other refusal first, so a swap that cannot happen yields nothing.
-        let m = self.slots.iter().position(|s| !s.used)?;
-        let established = self.slots[n as usize].socket?;
-        let ep = self.slots[n as usize].listen_ep?;
-        if !self.tcp_admit() {
-            return None;
-        }
-        // N's stack (lo or NIC): the established + re-armed sockets all live here.
-        // M inherits it -- a loopback listener accepts loopback calls (net-8a).
-        let nlo = self.slots[n as usize].lo;
-        let rx = tcp::SocketBuffer::new(alloc::vec![0u8; TCP_RX_BUF]);
-        let tx = tcp::SocketBuffer::new(alloc::vec![0u8; TCP_TX_BUF]);
-        // Mint the re-arm listener + read the established endpoints on N's set.
-        // Block-scoped so the set borrow ends before we mutate self.slots. None ==
-        // the re-arm listen failed (the fresh socket is dropped; N keeps the call).
-        let swap = {
-            let set = if nlo {
-                &mut self.lo.as_mut().unwrap().sockets
-            } else {
-                &mut self.sockets
-            };
-            let fresh = set.add(tcp::Socket::new(rx, tx));
-            if set.get_mut::<tcp::Socket>(fresh).listen(ep).is_err() {
-                let _ = set.remove(fresh);
-                None
-            } else {
-                let le = set.get::<tcp::Socket>(established).local_endpoint();
-                let re = set.get::<tcp::Socket>(established).remote_endpoint();
-                Some((fresh, le, re))
-            }
-        };
-        // Re-arm failed: leave N holding the call so the accept retries next poll
-        // (no socket leaked; N still active).
-        let (fresh, le, re) = swap?;
-        // N takes the fresh listener; M takes the established socket. Accept is
-        // TCP-only (UDP never announces), so M is a TCP slot. N keeps its gen (it
-        // is the same listener, re-armed); only M, a freshly-minted slot, stamps
-        // a new one.
-        let mgen = self.next_gen();
-        self.slots[n as usize].socket = Some(fresh);
-        self.slots[m] = Slot {
-            used: true,
-            refs: 0,
-            proto: PROTO_TCP,
-            socket: Some(established),
-            local: le.map(endpoint_octets),
-            remote: re.map(endpoint_octets),
-            err: None,
-            listen_ep: None,
-            icmp_ident: 0,
-            gen: mgen,
-            lo: nlo,
-            weft: None,
-            connect_deadline_ms: 0,
-            dial: Dial::None,
-            nonblock: false,
-        };
-        self.tcp_active += 1;
-        self.tcp_opened += 1;
-        Some(m as u32)
-    }
-
-    /// Scan the deferred accepts; for each whose listener has established an
-    /// inbound call, mint the accepted connection (accept_swap) and emit an
-    /// AcceptDone for the serve loop to deliver. Removes the completed entries.
-    pub fn poll_accepts(&mut self) -> Vec<AcceptDone> {
-        let mut done: Vec<AcceptDone> = Vec::new();
-        let mut i = 0;
-        while i < self.pending.len() {
-            let pa = self.pending[i];
-            // The listener must still be the SAME live TCP slot the pending
-            // registered against (net-3d F1/F2): the proto must be TCP (else the
-            // typed get::<tcp::Socket> below would PANIC on a re-minted UDP/ICMP
-            // slot) AND the mint generation must match (else the slot was freed +
-            // re-minted out from under a stranded pending). Either mismatch drops
-            // the pending. The deferred-listen fid is held busy (opened +
-            // clunk-cancel) AND pins N's refcount for the pending's whole
-            // lifetime, so a strand cannot arise today -- the proto arm makes the
-            // typed get::<tcp::Socket> below locally sound regardless, and the gen
-            // arm is the belt against a FUTURE refcount-pin regression.
-            if self.slot_proto(pa.listening_n) != Some(PROTO_TCP)
-                || self.slots[pa.listening_n as usize].gen != pa.listening_gen
-            {
-                self.pending.remove(i);
-                continue;
-            }
-            let ready = match self.slot_socket(pa.listening_n) {
-                Some(h) => accept_ready(self.set_ref(pa.listening_n).get::<tcp::Socket>(h)),
-                None => {
-                    // Unreachable after the TCP+gen guard (a live TCP slot always
-                    // has a socket); drop defensively so it cannot spin.
-                    self.pending.remove(i);
-                    continue;
-                }
-            };
-            if !ready {
-                i += 1;
-                continue;
-            }
-            match self.accept_swap(pa.listening_n) {
-                Some(m) => {
-                    done.push(AcceptDone {
-                        conn_id: pa.conn_id,
-                        tag: pa.tag,
-                        fid: pa.fid,
-                        new_n: m,
-                        ctl_qid_path: make_conn(PROTO_TCP, m, FK_CTL),
-                    });
-                    self.pending.remove(i);
-                    // do not advance i: remove() shifted the next entry into i.
-                }
-                None => i += 1, // slot table full: leave pending, retry next poll
-            }
-        }
-        done
-    }
-
-    /// Free a just-minted accepted connection whose delivery could not complete
-    /// (its 9P connection vanished, or the listen fid was clunked mid-accept).
-    /// Only frees a slot still at refs==0 (an unowned mint) -- a slot the listen
-    /// fid already rebound onto is owned and must not be freed here.
+    /// Free a conversation nobody owns: an accepted one whose delivery could not
+    /// complete (its 9P connection vanished, or the listen fid was clunked mid-accept).
+    /// Only frees a slot still at refs==0 -- a slot the listen fid already rebound onto
+    /// is owned and must not be freed here.
     fn free_orphan_mint(&mut self, n: u32) {
-        let i = n as usize;
-        if i < MAX_SLOTS && self.slots[i].used && self.slots[i].refs == 0 {
-            let proto = self.slots[i].proto;
-            if let Some(h) = self.slots[i].socket.take() {
-                let _ = self.set_mut(n).remove(h); // the slot's stack (net-8a)
-            }
-            self.slots[i] = Slot::empty();
-            self.dec_active(proto);
+        if self.slot_live(n) && self.slots[n as usize].refs == 0 {
+            self.slot_ref(n);
+            self.slot_unref(n);
         }
     }
 
     /// Discard a completed accept the serve loop could not deliver (its 9P
     /// connection had already closed): free the unowned minted connection.
     pub fn discard_accept(&mut self, d: AcceptDone) {
-        self.free_orphan_mint(d.new_n);
+        if let Ok(m) = d.new_n {
+            self.free_orphan_mint(m);
+        }
     }
 
-    /// Write `data` to the connection. TCP enqueues onto the byte stream
-    /// (returns bytes accepted). UDP sends one datagram to the recorded remote
-    /// (all-or-nothing: returns data.len() on success, 0 if it could not send).
-    /// Non-blocking.
+    /// One write to `data`. A stream takes what fits, or with `wait` nothing before
+    /// enough fits; a datagram goes whole or not at all.
+    fn data_put(&mut self, n: u32, data: &[u8], ask: p9::DataAsk, wait: bool) -> Put {
+        let proto = self.slot_proto(n);
+        let headers = proto == Some(PROTO_UDP) && self.slots[n as usize].headers;
+        if proto == Some(PROTO_UDP) {
+            return self.udp_put(n, data, ask.addr || headers);
+        }
+        if ask.addr {
+            return Put::Fail(p9::E_OPNOTSUPP);
+        }
+        if proto == Some(PROTO_TCP) {
+            return self.tcp_put(n, data, ask.rest, wait);
+        }
+        let h = match self.slot_socket(n) {
+            Some(h) => h,
+            None => return Put::Taken(0),
+        };
+        let (ip, _) = match self.slots[n as usize].remote {
+            Some(r) => r,
+            None => return Put::Taken(0), // no target: `connect` first
+        };
+        // smoltcp drops what has no way, or keeps it for ever, and says that it went.
+        if ip[0] != 127 && !self.slot_on_lo(n) && !self.routes(ip) {
+            return Put::Fail(p9::E_NETUNREACH);
+        }
+        // Before anything is made of it: the ring of a mapped conversation holds more than
+        // a checksum can add up.
+        let link = match self.ifc.mtu as usize {
+            mtu if mtu > IP_HDR && !self.slot_on_lo(n) => mtu - IP_HDR,
+            _ => ICMP_TX_BUF,
+        };
+        if data.len() + ICMP_HDR > ICMP_TX_BUF.min(link) {
+            return Put::Fail(p9::E_MSGSIZE);
+        }
+        let ident = self.slots[n as usize].icmp_ident;
+        let seq = self.icmp_seq;
+        self.icmp_seq = self.icmp_seq.wrapping_add(1);
+        // Build the echo-request packet from `data` (the payload). The
+        // socket re-parses the queued bytes and the iface computes the checksum
+        // on egress; the packet only needs valid EchoRequest structure.
+        let repr = Icmpv4Repr::EchoRequest {
+            ident,
+            seq_no: seq,
+            data,
+        };
+        let mut pkt_buf = alloc::vec![0u8; repr.buffer_len()];
+        let mut pkt = Icmpv4Packet::new_unchecked(&mut pkt_buf[..]);
+        repr.emit(&mut pkt, &ChecksumCapabilities::ignored());
+        let dst = IpAddress::v4(ip[0], ip[1], ip[2], ip[3]);
+        let sock = self.set_mut(n).get_mut::<icmp::Socket>(h);
+        match sock.send_slice(&pkt_buf, dst) {
+            Ok(()) => Put::Taken(data.len()),
+            Err(_) => {
+                self.slots[n as usize].err = Some("icmp send failed");
+                Put::Taken(0)
+            }
+        }
+    }
+
+    /// The bytes [`Net::data_put`] took, for a caller with no error to give.
     fn data_send(&mut self, n: u32, data: &[u8]) -> usize {
-        let h = match self.slot_socket(n) {
-            Some(h) => h,
-            None => return 0,
-        };
+        match self.data_put(n, data, p9::DataAsk::default(), false) {
+            Put::Taken(k) => k,
+            Put::Full(_) | Put::Fail(_) => 0,
+        }
+    }
+
+    /// The error that stands on conversation `n` and that no request was told; this one
+    /// is, so it no longer stands.
+    fn take_error(&mut self, n: u32) -> Option<u32> {
         match self.slot_proto(n) {
-            Some(PROTO_UDP) => {
-                let (ip, port) = match self.slots[n as usize].remote {
-                    Some(r) => r,
-                    None => return 0, // no destination: `connect` first
-                };
-                let remote = IpEndpoint::new(IpAddress::v4(ip[0], ip[1], ip[2], ip[3]), port);
-                match self
-                    .set_mut(n)
-                    .get_mut::<udp::Socket>(h)
-                    .send_slice(data, remote)
-                {
-                    Ok(()) => data.len(),
-                    Err(_) => {
-                        self.slots[n as usize].err = Some("udp send failed");
-                        0
-                    }
-                }
+            Some(PROTO_TCP) => {
+                self.tcp_told(n);
+                self.tcp_tell(n, false)
             }
-            Some(PROTO_ICMP) => {
-                let (ip, _) = match self.slots[n as usize].remote {
-                    Some(r) => r,
-                    None => return 0, // no target: `connect` first
-                };
-                let ident = self.slots[n as usize].icmp_ident;
-                let seq = self.icmp_seq;
-                self.icmp_seq = self.icmp_seq.wrapping_add(1);
-                // Build the echo-request packet from `data` (the payload). The
-                // socket re-parses the queued bytes and the iface recomputes the
-                // checksum on egress, so emit with default caps; the packet only
-                // needs valid EchoRequest structure.
-                let repr = Icmpv4Repr::EchoRequest {
-                    ident,
-                    seq_no: seq,
-                    data,
-                };
-                let mut pkt_buf = alloc::vec![0u8; repr.buffer_len()];
-                let mut pkt = Icmpv4Packet::new_unchecked(&mut pkt_buf[..]);
-                repr.emit(&mut pkt, &ChecksumCapabilities::default());
-                let dst = IpAddress::v4(ip[0], ip[1], ip[2], ip[3]);
-                match self
-                    .set_mut(n)
-                    .get_mut::<icmp::Socket>(h)
-                    .send_slice(&pkt_buf, dst)
-                {
-                    Ok(()) => data.len(),
-                    Err(_) => {
-                        self.slots[n as usize].err = Some("icmp send failed");
-                        0
-                    }
-                }
-            }
-            _ => self
-                .set_mut(n)
-                .get_mut::<tcp::Socket>(h)
-                .send_slice(data)
-                .unwrap_or(0),
+            Some(PROTO_UDP) => self.udp.take_error(n),
+            _ => None,
         }
     }
 
-    /// `data_send` for a client's write. 0 says that the window is full, and the writer waits
-    /// for POLLOUT; a TCP connection that sends no more is EPIPE.
-    fn data_put(&mut self, n: u32, data: &[u8]) -> Result<usize, u32> {
-        match self.data_send(n, data) {
-            0 if !data.is_empty() && self.slot_is_mute(n) => Err(p9::E_PIPE),
-            k => Ok(k),
-        }
-    }
-
-    /// Non-consuming readiness: are bytes ready to recv on connection `n`? (TCP
-    /// can_recv / a queued UDP/ICMP packet.) Lets a caller wait for data without
-    /// dequeuing it -- used by the net-6a recv-blocking selftest, and the
-    /// readiness substrate the net-6b dev9p.poll bridge will query.
-    fn slot_can_recv(&self, n: u32) -> bool {
-        let h = match self.slot_socket(n) {
-            Some(h) => h,
-            None => return false,
-        };
-        let set = self.set_ref(n);
-        match self.slot_proto(n) {
-            Some(PROTO_UDP) => set.get::<udp::Socket>(h).can_recv(),
-            Some(PROTO_ICMP) => set.get::<icmp::Socket>(h).can_recv(),
-            _ => set.get::<tcp::Socket>(h).can_recv(),
-        }
-    }
-
-    /// Non-consuming POLLIN readiness (net-6b): would a `read` on connection `n`
-    /// return WITHOUT blocking -- data available OR end-of-stream? The poll twin
-    /// of data_recv_outcome (net-6a), but NON-consuming via can_recv + the TCP
-    /// state machine. (peek_slice cannot see EOF -- it returns Ok(0) for BOTH an
-    /// empty-but-open socket and a drained-FIN one, unlike recv_slice's Finished;
-    /// the state is the only non-consuming EOF signal.) A read returns Data when
-    /// can_recv, and EOF (recv -> 0, no block) once the recv side is finished --
-    /// the peer closed (CloseWait/Closing/LastAck/TimeWait) or the socket is
-    /// Closed. While connecting (SynSent/SynReceived) or open with an empty rx
-    /// (Established/FinWait, where the peer may still send), a recv WOULD block,
-    /// so it is NOT readable. EOF counts as readable so a poller waiting on a peer
-    /// disconnect wakes. UDP/ICMP readability is a queued datagram (can_recv).
-    fn slot_poll_readable(&self, n: u32) -> bool {
-        let h = match self.slot_socket(n) {
-            Some(h) => h,
-            None => return false,
-        };
-        let set = self.set_ref(n);
-        match self.slot_proto(n) {
-            Some(PROTO_UDP) => set.get::<udp::Socket>(h).can_recv(),
-            Some(PROTO_ICMP) => set.get::<icmp::Socket>(h).can_recv(),
-            _ => {
-                let s = set.get::<tcp::Socket>(h);
-                // An ANNOUNCED slot is a LISTENER, and POSIX defines POLLIN on a
-                // listener as "a connection is pending -- accept will not
-                // block", not as "bytes are buffered". Without this a
-                // select()-style server never wakes on an inbound call: the
-                // listening socket's can_recv() is false, and its state
-                // (Listen, then Established once the handshake lands) is in
-                // neither branch below -- so check_ready returned 0 and the
-                // readiness Tread deferred forever while a real client sat
-                // waiting (#220, a documented seam since net-6b-4 and live the
-                // moment a Linux guest could poll at all).
-                //
-                // accept_ready is the SAME predicate poll_accepts uses to
-                // decide a deferred accept may complete, so a poller and an
-                // accepter cannot disagree about whether a call has arrived.
-                // The window is not narrow: poll_accepts only swaps when some
-                // fid is already blocked in open(listen), so a server that
-                // polls FIRST leaves the established call sitting in the
-                // listener's socket until it chooses to accept -- which is
-                // exactly the pattern this fixes.
-                if self.slot_listen_ep(n).is_some() {
-                    return accept_ready(s);
-                }
-                if s.can_recv() {
-                    return true; // buffered data -> a read returns it (Data)
-                }
-                // No data buffered: readable iff a recv would return EOF (not
-                // block). These terminal/closing states have a finished recv
-                // side; Established/FinWait may still receive (block), and a
-                // connecting socket's recv is InvalidState (block).
-                matches!(
-                    s.state(),
-                    tcp::State::CloseWait
-                        | tcp::State::Closing
-                        | tcp::State::LastAck
-                        | tcp::State::TimeWait
-                        | tcp::State::Closed
-                )
-            }
-        }
-    }
-
-    /// Non-consuming POLLOUT readiness (net-6b): can connection `n` accept bytes
-    /// to send right now? TCP can_send (established with send-buffer room);
-    /// UDP/ICMP are writable whenever the socket is open (datagram sends never
-    /// block in smoltcp). A connecting/closed TCP socket is not writable.
-    fn slot_can_send(&self, n: u32) -> bool {
-        let h = match self.slot_socket(n) {
-            Some(h) => h,
-            None => return false,
-        };
-        let set = self.set_ref(n);
-        match self.slot_proto(n) {
-            Some(PROTO_UDP) => set.get::<udp::Socket>(h).is_open(),
-            Some(PROTO_ICMP) => set.get::<icmp::Socket>(h).is_open(),
-            _ => set.get::<tcp::Socket>(h).can_send(),
-        }
-    }
-
-    /// Non-consuming POLLHUP readiness (net-6b; an always-reported output-only
-    /// bit): the TCP connection is fully closed (the socket left the active set
-    /// for good). A peer half-close (CloseWait) is NOT a HUP -- it reads EOF
-    /// (POLLIN via slot_poll_readable) while the local side can still send; HUP
-    /// fires once the socket is Closed. UDP/ICMP are connectionless -> never HUP.
-    fn slot_is_hup(&self, n: u32) -> bool {
-        let h = match self.slot_socket(n) {
-            Some(h) => h,
-            None => return false,
-        };
-        match self.slot_proto(n) {
-            Some(PROTO_TCP) => !self.set_ref(n).get::<tcp::Socket>(h).is_open(),
-            _ => false,
-        }
-    }
-
-    /// A TCP connection that sends no more: closed, or its own FIN is on the way. One still
-    /// connecting, and a listener, are not.
-    fn slot_is_mute(&self, n: u32) -> bool {
-        let Some(h) = self.slot_socket(n) else {
-            return false;
-        };
-        self.slot_proto(n) == Some(PROTO_TCP)
-            && matches!(
-                self.set_ref(n).get::<tcp::Socket>(h).state(),
-                tcp::State::Closed
-                    | tcp::State::FinWait1
-                    | tcp::State::FinWait2
-                    | tcp::State::Closing
-                    | tcp::State::LastAck
-                    | tcp::State::TimeWait
-            )
-    }
-
-    /// The net-6b readiness computation: the satisfied poll `revents` for
-    /// connection `n` against the requested `mask`. POLLIN/POLLOUT are gated by
-    /// the request (so a poll(POLLIN) on a writable-but-empty socket reports
-    /// nothing -> an arm waits, never a busy loop); POLLERR/POLLHUP are always reported
-    /// (the output-only bits). A non-zero result answers the read at once; zero
-    /// is a snapshot's answer and holds an arm (a PendingReady).
+    /// The poll `revents` of conversation `n` for `mask`, with nothing taken (net-6b).
+    /// POLLIN and POLLOUT only if asked for, so a poll(POLLIN) on a writable-but-empty
+    /// socket reports nothing and an arm waits; POLLERR and POLLHUP always. A non-zero
+    /// result answers the read at once; zero is a snapshot's answer and holds an arm (a
+    /// PendingReady).
     fn check_ready(&self, n: u32, mask: u16) -> u16 {
-        let mut revents: u16 = 0;
-        if mask & POLLIN != 0 && self.slot_poll_readable(n) {
-            revents |= POLLIN;
+        self.events(n) & (mask & (POLLIN | POLLOUT) | POLLERR | POLLHUP)
+    }
+
+    fn events(&self, n: u32) -> u16 {
+        let bit = |set: bool, bit: u16| if set { bit } else { 0 };
+        let socket = self.slot_socket(n);
+        match self.slot_proto(n) {
+            Some(PROTO_TCP) => self.tcp_events(n),
+            Some(PROTO_UDP) => {
+                // A local datagram never waits; one for the network needs its queue.
+                let level = self.udp.level(n);
+                let room = |h| self.sockets.get::<udp::Socket>(h).can_send();
+                let writable = level.writable && socket.map_or(true, room);
+                bit(level.readable, POLLIN) | bit(writable, POLLOUT) | bit(level.failed, POLLERR)
+            }
+            Some(PROTO_ICMP) => socket.map_or(0, |h| {
+                let s = self.set_ref(n).get::<icmp::Socket>(h);
+                bit(s.can_recv(), POLLIN)
+                    | bit(s.is_open(), POLLOUT)
+                    | bit(self.slot_err(n).is_some(), POLLERR)
+            }),
+            _ => 0,
         }
-        let hup = self.slot_is_hup(n);
-        // One that sends no more is writable: the write answers at once, with EPIPE (data_put).
-        if mask & POLLOUT != 0 && (self.slot_can_send(n) || self.slot_is_mute(n)) {
-            revents |= POLLOUT;
-        }
-        if self.slot_err(n).is_some() {
-            revents |= POLLERR;
-        }
-        if hup {
-            revents |= POLLHUP;
-        }
-        revents
     }
 
     /// Dequeue up to `out.len()` bytes from the connection, distinguishing "no
     /// data yet" (WouldBlock -> the caller may defer = block) from end-of-stream
-    /// (Eof -> the read returns 0). TCP dequeues from the byte stream; UDP/ICMP
-    /// dequeue one whole datagram/packet (the sender endpoint is dropped -- the
-    /// connected client knows its remote). The mapping is grounded in smoltcp
-    /// 0.12 (recv_error_check, tcp.rs): may_recv-false + rx_fin_received =>
-    /// Finished (EOF); may_recv-false + !fin => InvalidState (connecting if
-    /// is_active, else closed). Non-blocking at the smoltcp layer; the BLOCKING
-    /// semantics live in h_read/poll_data (net-6a), which park a PendingRead on
-    /// WouldBlock.
+    /// (Eof -> the read returns 0). TCP dequeues from the byte stream; UDP and
+    /// ICMP dequeue one whole datagram or packet, cut to `out`. Non-blocking here; the
+    /// BLOCKING semantics live in h_read/poll_data (net-6a), which park a PendingRead
+    /// on WouldBlock.
     fn data_recv_outcome(&mut self, n: u32, out: &mut [u8]) -> RecvOutcome {
+        self.data_take(n, out, p9::DataAsk::default())
+    }
+
+    fn data_take(&mut self, n: u32, out: &mut [u8], ask: p9::DataAsk) -> RecvOutcome {
+        if self.slot_proto(n) == Some(PROTO_UDP) {
+            let header = ask.addr || self.slots[n as usize].headers;
+            let got = if ask.rest {
+                self.udp.recv_rest(n, out, header, ask.peek)
+            } else {
+                self.udp.recv(n, out, header, ask.peek)
+            };
+            return match got {
+                dgram::Recv::Data(k) => RecvOutcome::Data(k),
+                dgram::Recv::Empty => RecvOutcome::WouldBlock,
+                dgram::Recv::End => RecvOutcome::Eof,
+                dgram::Recv::Fail(e) => RecvOutcome::Fail(e),
+            };
+        }
+        if ask.addr || (ask.peek && self.slot_proto(n) == Some(PROTO_ICMP)) {
+            return RecvOutcome::Fail(p9::E_OPNOTSUPP);
+        }
+        if self.slot_proto(n) == Some(PROTO_TCP) {
+            return self.tcp_take(n, out, ask);
+        }
         let h = match self.slot_socket(n) {
             Some(h) => h,
             None => return RecvOutcome::Eof, // no socket: nothing will ever arrive
         };
         match self.slot_proto(n) {
-            Some(PROTO_UDP) => match self.set_mut(n).get_mut::<udp::Socket>(h).recv_slice(out) {
-                Ok((k, _meta)) => RecvOutcome::Data(k), // a datagram (k may be 0)
-                Err(udp::RecvError::Exhausted) => RecvOutcome::WouldBlock, // none queued
-                // Truncated: the datagram exceeded `out` (unreachable with the
-                // DATA_CHUNK buffer); deliver an empty read (v1.x: large datagrams).
-                Err(_) => RecvOutcome::Data(0),
-            },
             Some(PROTO_ICMP) => {
-                // recv_slice gives a whole ICMP packet (smoltcp already filtered
-                // it to this socket's bound ident + verified the checksum). On an
-                // EchoReply, copy the payload. A non-reply / parse error consumed
-                // a non-matching packet -> WouldBlock (keep waiting for the reply;
-                // ICMP is connectionless -- a blocked ping read never EOFs, it
-                // waits for a reply or the fid's clunk/flush).
-                let mut pkt_buf = [0u8; ICMP_RX_BUF];
-                let k = match self
-                    .set_mut(n)
-                    .get_mut::<icmp::Socket>(h)
-                    .recv_slice(&mut pkt_buf)
-                {
-                    Ok((k, _from)) => k,
-                    Err(icmp::RecvError::Exhausted) => return RecvOutcome::WouldBlock,
-                    Err(_) => return RecvOutcome::WouldBlock,
-                };
-                let pkt = match Icmpv4Packet::new_checked(&pkt_buf[..k]) {
-                    Ok(p) => p,
-                    Err(_) => return RecvOutcome::WouldBlock,
-                };
-                match Icmpv4Repr::parse(&pkt, &ChecksumCapabilities::ignored()) {
-                    Ok(Icmpv4Repr::EchoReply { data, .. }) => {
+                // Whole packets for this conversation's ident, checked by smoltcp. On the
+                // loopback our own requests are among them, and are nobody's answer. A read
+                // finds no end here: it waits for a reply, or until its fid goes.
+                let socket = self.set_mut(n).get_mut::<icmp::Socket>(h);
+                let mut buf = [0u8; ICMP_RX_BUF];
+                loop {
+                    let k = match socket.recv_slice(&mut buf) {
+                        Ok((k, _from)) => k,
+                        Err(icmp::RecvError::Exhausted) => return RecvOutcome::WouldBlock,
+                        Err(icmp::RecvError::Truncated) => continue,
+                    };
+                    let Ok(pkt) = Icmpv4Packet::new_checked(&buf[..k]) else {
+                        continue;
+                    };
+                    let repr = Icmpv4Repr::parse(&pkt, &ChecksumCapabilities::ignored());
+                    if let Ok(Icmpv4Repr::EchoReply { data, .. }) = repr {
                         let m = data.len().min(out.len());
                         out[..m].copy_from_slice(&data[..m]);
-                        RecvOutcome::Data(m)
-                    }
-                    _ => RecvOutcome::WouldBlock,
-                }
-            }
-            _ => {
-                let sock = self.set_mut(n).get_mut::<tcp::Socket>(h);
-                match sock.recv_slice(out) {
-                    Ok(0) => RecvOutcome::WouldBlock, // established/half-open, rx empty
-                    Ok(k) => RecvOutcome::Data(k),
-                    Err(tcp::RecvError::Finished) => RecvOutcome::Eof, // peer FIN + drained
-                    // Not established: connecting (is_active: SynSent/SynReceived)
-                    // -> WouldBlock; otherwise closed/aborted -> Eof.
-                    Err(tcp::RecvError::InvalidState) => {
-                        if sock.is_active() {
-                            RecvOutcome::WouldBlock
-                        } else {
-                            RecvOutcome::Eof
-                        }
+                        return RecvOutcome::Data(m);
                     }
                 }
             }
+            _ => RecvOutcome::Eof,
         }
     }
 
@@ -2773,44 +2625,25 @@ impl Net {
     fn data_recv(&mut self, n: u32, out: &mut [u8]) -> usize {
         match self.data_recv_outcome(n, out) {
             RecvOutcome::Data(k) => k,
-            RecvOutcome::WouldBlock | RecvOutcome::Eof => 0,
+            RecvOutcome::WouldBlock | RecvOutcome::Eof | RecvOutcome::Fail(_) => 0,
         }
     }
 
-    /// The live state of a connection (the `status` file). TCP reports its TCP
-    /// state machine; UDP reports Open (bound) / Closed (a datagram socket has no
-    /// connection state).
+    /// The live state of a connection (the `status` file): TCP's own, or for the others
+    /// Open (it has a port, or an ident) and Closed.
     fn state_str(&self, n: u32) -> &'static str {
-        let h = match self.slot_socket(n) {
-            Some(h) => h,
-            None => return "Closed",
+        let open = match self.slot_proto(n) {
+            Some(PROTO_TCP) => return self.tcp_state(n),
+            Some(PROTO_UDP) => self.udp.local(n).is_some(),
+            Some(PROTO_ICMP) => self
+                .slot_socket(n)
+                .map_or(false, |h| self.set_ref(n).get::<icmp::Socket>(h).is_open()),
+            _ => false,
         };
-        if self.slot_proto(n) == Some(PROTO_UDP) {
-            return if self.set_ref(n).get::<udp::Socket>(h).is_open() {
-                "Open"
-            } else {
-                "Closed"
-            };
-        }
-        if self.slot_proto(n) == Some(PROTO_ICMP) {
-            return if self.set_ref(n).get::<icmp::Socket>(h).is_open() {
-                "Open"
-            } else {
-                "Closed"
-            };
-        }
-        match self.set_ref(n).get::<tcp::Socket>(h).state() {
-            tcp::State::Closed => "Closed",
-            tcp::State::Listen => "Listen",
-            tcp::State::SynSent => "Syn-Sent",
-            tcp::State::SynReceived => "Syn-Received",
-            tcp::State::Established => "Established",
-            tcp::State::FinWait1 => "Fin-Wait-1",
-            tcp::State::FinWait2 => "Fin-Wait-2",
-            tcp::State::CloseWait => "Close-Wait",
-            tcp::State::Closing => "Closing",
-            tcp::State::LastAck => "Last-Ack",
-            tcp::State::TimeWait => "Time-Wait",
+        if open {
+            "Open"
+        } else {
+            "Closed"
         }
     }
 
@@ -2818,11 +2651,47 @@ impl Net {
         if !self.slot_live(n) {
             return None;
         }
-        if local {
-            self.slots[n as usize].local
-        } else {
-            self.slots[n as usize].remote
+        if self.slot_proto(n) == Some(PROTO_UDP) {
+            let at = if local {
+                self.udp.local(n)
+            } else {
+                self.udp.peer(n)
+            };
+            return at.map(|a| (a.ip, a.port));
         }
+        let slot = &self.slots[n as usize];
+        match slot.tcp.stage {
+            _ if local => slot.local,
+            // `remote` is how a program asks whether its dial has succeeded.
+            stream::Stage::Dialing(_) => None,
+            _ => slot.remote,
+        }
+    }
+
+    /// Both ends as the address header (NET-DESIGN 3.5): all zero for the one that is not
+    /// there.
+    fn ends(&self, n: u32) -> [u8; dgram::Header::LEN] {
+        let at = |local| {
+            let end = self.slot_endpoint(n, local);
+            end.map_or(dgram::Addr::new(dgram::ANY, 0), |(ip, port)| {
+                dgram::Addr::new(ip, port)
+            })
+        };
+        let (remote, local) = (at(false), at(true));
+        let mut b = [0; dgram::Header::LEN];
+        dgram::Header {
+            remote,
+            local,
+            iface: local.ip,
+        }
+        .put(&mut b);
+        if self.slot_endpoint(n, false).is_none() {
+            b[..16].fill(0);
+        }
+        if self.slot_endpoint(n, true).is_none() {
+            b[16..48].fill(0);
+        }
+        b
     }
 
     fn slot_err(&self, n: u32) -> Option<&'static str> {
@@ -2851,8 +2720,8 @@ impl Net {
         } else {
             match path {
                 P_TCP | P_UDP | P_ICMP | P_CS | P_DNS | P_IPIFC | P_NDB | P_SUMMARY => P_ROOT,
-                P_TCP_CLONE | P_TCP_STATS => P_TCP,
-                P_UDP_CLONE | P_UDP_STATS => P_UDP,
+                P_TCP_CLONE | P_TCP_SOCKET | P_TCP_STATS => P_TCP,
+                P_UDP_CLONE | P_UDP_SOCKET | P_UDP_STATS => P_UDP,
                 P_ICMP_CLONE | P_ICMP_STATS => P_ICMP,
                 P_IPIFC_0 => P_IPIFC,
                 P_IPIFC_0_CTL | P_IPIFC_0_STATUS | P_IPIFC_0_LOCAL => P_IPIFC_0,
@@ -2861,9 +2730,29 @@ impl Net {
         }
     }
 
+    /// The directory of the live conversation that has `name` for its number.
+    fn conn_named(&self, proto: u64, name: &[u8]) -> Option<u64> {
+        let number = parse_dec(name)?;
+        let named = |s: &Slot| s.used && s.proto == proto && s.number == number;
+        let i = self.slots.iter().position(named)?;
+        Some(make_conn(proto, i as u32, FK_DIR))
+    }
+
+    /// `path` as a qid has it: with the conversation's number in place of its slot.
+    fn seen(&self, path: u64) -> u64 {
+        if !is_conn(path) {
+            return path;
+        }
+        let number = self
+            .slots
+            .get(conn_n(path) as usize)
+            .map_or(0, |s| s.number);
+        make_conn(conn_proto(path), number, conn_filekind(path))
+    }
+
     /// Resolve one walk component from `dir` (which must be a directory) to a
     /// child path. None == ENOENT. A numeric name under /net/tcp resolves to a
-    /// connection directory only if that slot is live.
+    /// connection directory only if there is such a connection.
     fn walk_child(&self, dir: u64, name: &[u8]) -> Option<u64> {
         if !self.is_dir(dir) {
             return None;
@@ -2875,8 +2764,8 @@ impl Net {
             return Some(self.parent_of(dir));
         }
         if is_conn(dir) {
-            // Inside /net/<proto>/N/: the fixed file set. `listen` is TCP-only
-            // (UDP has no accept), so it is unresolvable under a UDP conn dir.
+            // Inside /net/<proto>/N/: the fixed file set. `listen` and `accept` are
+            // TCP-only, so they are unresolvable under a UDP conn dir.
             let (proto, n) = (conn_proto(dir), conn_n(dir));
             let fk = match name {
                 b"ctl" => FK_CTL,
@@ -2887,6 +2776,7 @@ impl Net {
                 b"err" => FK_ERR,
                 b"ready" => FK_READY, // the dev9p.poll readiness file (net-6b)
                 b"listen" if proto == PROTO_TCP => FK_LISTEN,
+                b"accept" if proto == PROTO_TCP => FK_ACCEPT,
                 _ => return None,
             };
             return Some(make_conn(proto, n, fk));
@@ -2915,25 +2805,20 @@ impl Net {
             },
             P_TCP => match name {
                 b"clone" => Some(P_TCP_CLONE),
+                b"socket" => Some(P_TCP_SOCKET),
                 b"stats" => Some(P_TCP_STATS),
-                // A numeric name resolves only if that slot is a live TCP conn.
-                _ => parse_dec(name)
-                    .filter(|&n| self.slot_proto(n) == Some(PROTO_TCP))
-                    .map(|n| make_conn(PROTO_TCP, n, FK_DIR)),
+                _ => self.conn_named(PROTO_TCP, name),
             },
             P_UDP => match name {
                 b"clone" => Some(P_UDP_CLONE),
+                b"socket" => Some(P_UDP_SOCKET),
                 b"stats" => Some(P_UDP_STATS),
-                _ => parse_dec(name)
-                    .filter(|&n| self.slot_proto(n) == Some(PROTO_UDP))
-                    .map(|n| make_conn(PROTO_UDP, n, FK_DIR)),
+                _ => self.conn_named(PROTO_UDP, name),
             },
             P_ICMP => match name {
                 b"clone" => Some(P_ICMP_CLONE),
                 b"stats" => Some(P_ICMP_STATS),
-                _ => parse_dec(name)
-                    .filter(|&n| self.slot_proto(n) == Some(PROTO_ICMP))
-                    .map(|n| make_conn(PROTO_ICMP, n, FK_DIR)),
+                _ => self.conn_named(PROTO_ICMP, name),
             },
             _ => None,
         }
@@ -2948,9 +2833,9 @@ impl Net {
             let (proto, n) = (conn_proto(dir), conn_n(dir));
             push(b"ctl", make_conn(proto, n, FK_CTL), false);
             push(b"data", make_conn(proto, n, FK_DATA), false);
-            // `listen` (the accept file) exists only on a TCP conn dir.
             if proto == PROTO_TCP {
                 push(b"listen", make_conn(proto, n, FK_LISTEN), false);
+                push(b"accept", make_conn(proto, n, FK_ACCEPT), false);
             }
             push(b"local", make_conn(proto, n, FK_LOCAL), false);
             push(b"remote", make_conn(proto, n, FK_REMOTE), false);
@@ -2972,11 +2857,13 @@ impl Net {
             }
             P_TCP => {
                 push(b"clone", P_TCP_CLONE, false);
+                push(b"socket", P_TCP_SOCKET, false);
                 push(b"stats", P_TCP_STATS, false);
                 self.push_conn_slots(PROTO_TCP, &mut push);
             }
             P_UDP => {
                 push(b"clone", P_UDP_CLONE, false);
+                push(b"socket", P_UDP_SOCKET, false);
                 push(b"stats", P_UDP_STATS, false);
                 self.push_conn_slots(PROTO_UDP, &mut push);
             }
@@ -3000,10 +2887,10 @@ impl Net {
     /// Push the live connection-directory entries for one protocol (ascending
     /// slot index, a stable order for the readdir resume cookie).
     fn push_conn_slots<F: FnMut(&[u8], u64, bool)>(&self, proto: u64, push: &mut F) {
-        for i in 0..MAX_SLOTS {
+        for i in 0..self.slots.len() {
             if self.slots[i].used && self.slots[i].proto == proto {
                 let mut name = DecName::new();
-                name.set(i as u32);
+                name.set(self.slots[i].number);
                 push(name.as_slice(), make_conn(proto, i as u32, FK_DIR), true);
             }
         }
@@ -3016,7 +2903,7 @@ impl Net {
         if is_conn(path) {
             let n = conn_n(path);
             match conn_filekind(path) {
-                FK_CTL => c.push_dec(n),
+                FK_CTL => c.push_dec(self.slots.get(n as usize).map_or(0, |s| s.number)),
                 FK_STATUS => c.push(self.state_str(n).as_bytes()),
                 FK_LOCAL => {
                     if let Some((ip, port)) = self.slot_endpoint(n, true) {
@@ -3068,6 +2955,8 @@ impl Net {
                 c.push_dec(self.udp_active);
                 c.push(b"\n  opened ");
                 c.push_dec(self.udp_opened);
+                c.push(b"\n  dropped ");
+                c.push_dec(self.udp.dropped().min(u64::from(u32::MAX)) as u32);
                 c.push(b"\n");
             }
             P_ICMP_STATS => {
@@ -3115,7 +3004,7 @@ impl Net {
             out.extend_from_slice(self.file_content(path).as_slice());
         }
         out.extend_from_slice(b"conn\n");
-        for i in 0..MAX_SLOTS {
+        for i in 0..self.slots.len() {
             if !self.slots[i].used {
                 continue;
             }
@@ -3126,7 +3015,7 @@ impl Net {
             let mut line = Content::new();
             line.push(proto_name(proto));
             line.push(b" ");
-            line.push_dec(n);
+            line.push_dec(self.slots[i].number);
             line.push(b" ");
             if let Some((ip, port)) = self.slot_endpoint(n, true) {
                 if proto == PROTO_ICMP {
@@ -3173,7 +3062,7 @@ impl LoopbackResult {
 /// stack -- a smoltcp `Loopback` device (TX queue -> own RX) + an `Interface`
 /// (127.0.0.1/8) + its OWN `SocketSet` -- and runs three round-trips through the
 /// REAL `Net` methods (the proto-dispatch, the data path, and the net-3a
-/// deferred-accept `poll_accepts`/`accept_swap`). It is ISOLATED on purpose: a
+/// deferred-accept `poll_accepts`). It is ISOLATED on purpose: a
 /// loopback iface sharing the live NIC `SocketSet` mis-routes (the NIC's default
 /// route steals the 127.0.0.1 egress -- proven from smoltcp source), so the
 /// self-test runs over a dedicated `Net`. No NIC, no host -> fully deterministic,
@@ -3211,9 +3100,9 @@ pub fn loopback_e2e(base: Instant) -> LoopbackResult {
 /// net-8a: a DETERMINISTIC proof of the RESIDENT loopback interface -- the
 /// dual-stack the live netd runs, NOT an isolated single-stack lo Net like
 /// loopback_e2e. The primary "NIC" stack is addressed 10.0.0.1/24 (NOT 127), so a
-/// 127.x dial CANNOT route there: it MUST migrate to the resident lo stack to
+/// 127.x dial CANNOT route there: it MUST go by the resident lo stack to
 /// work. A successful announce-127 + connect-127 + accept + data round-trip
-/// therefore PROVES ensure_lo_stack migration + the dual-poll (net.poll services
+/// therefore PROVES the choice of stack + the dual-poll (net.poll services
 /// BOTH the primary device AND the owned lo device) + clean teardown (the
 /// connection table returns to baseline -- no leak). The caller ASSERTS the
 /// returned PASS/stage string (no NIC, no host -> fully deterministic).
@@ -3239,24 +3128,21 @@ pub fn resident_lo_selftest(base: Instant) -> &'static str {
     );
     net.enable_loopback();
 
-    // announce 127.0.0.1!port -> the listener migrates to the lo stack.
+    // announce 127.0.0.1!port -> the listener's ear is on the lo stack.
     let ln = match net.tcp_clone() {
         Some(n) => n,
         None => return "clone-listen",
     };
     net.slot_ref(ln);
-    let ep = IpListenEndpoint {
-        addr: Some(IpAddress::v4(127, 0, 0, 1)),
-        port: LO_LOOPBACK_PORT,
-    };
-    if net.ctl_announce(ln, ep).is_err() {
+    let at = dgram::Addr::new(dgram::LOCALHOST, LO_LOOPBACK_PORT);
+    if net.tcp_announce(ln, Some(at)).is_err() {
         return "announce";
     }
-    if !net.slot_on_lo(ln) {
-        return "listener-not-migrated";
+    if net.sockets.iter().next().is_some() {
+        return "listener-on-the-nic";
     }
 
-    // connect 127.0.0.1!port -> the client migrates to the lo stack.
+    // connect 127.0.0.1!port -> the client is on the lo stack.
     let cn = match net.tcp_clone() {
         Some(n) => n,
         None => return "clone-conn",
@@ -3269,7 +3155,7 @@ pub fn resident_lo_selftest(base: Instant) -> &'static str {
         return "connect";
     }
     if !net.slot_on_lo(cn) {
-        return "client-not-migrated";
+        return "client-on-the-nic";
     }
 
     // Drive the deferred accept over the dual-poll, KEEPING the server side M so we
@@ -3281,9 +3167,9 @@ pub fn resident_lo_selftest(base: Instant) -> &'static str {
         if done.is_empty() {
             return false;
         }
-        for d in done {
-            mslot = Some(d.new_n);
-            net.slot_ref(d.new_n); // own M (the serve loop's complete_accept would)
+        for m in done.iter().filter_map(|d| d.new_n.ok()) {
+            mslot = Some(m);
+            net.slot_ref(m); // own M (the serve loop's complete_accept would)
         }
         true
     });
@@ -3295,7 +3181,7 @@ pub fn resident_lo_selftest(base: Instant) -> &'static str {
         None => return "no-server-slot",
     };
     if !net.slot_on_lo(m) {
-        return "server-not-migrated";
+        return "server-on-the-nic";
     }
 
     // client -> server data over the loopback (the live data path: data_send +
@@ -3336,14 +3222,14 @@ fn close_retirement_legs(
     ln: u32,
 ) -> &'static str {
     let payload = alloc::vec![0xa5; TCP_TX_BUF];
-    let old_gen = net.slots[cn as usize].gen;
+    let old_number = net.slots[cn as usize].number;
     let old_handle = net.slots[cn as usize].socket.unwrap();
     let on_lo = net.slots[cn as usize].lo;
     // Fill unread client RX before dropping it, forcing retired RX drainage.
     if net.data_send(m, &payload) != payload.len() {
         return "unread-send";
     }
-    if !lo_drive(net, nic, |n| n.slot_can_recv(cn)) {
+    if !lo_drive(net, nic, |n| n.events(cn) & POLLIN != 0) {
         return "unread-arrival";
     }
     if net.data_send(cn, &payload) != payload.len() {
@@ -3388,7 +3274,7 @@ fn close_retirement_legs(
     };
     net.slot_ref(replacement);
     if replacement != cn
-        || net.slots[cn as usize].gen == old_gen
+        || net.slots[cn as usize].number == old_number
         || net.slots[cn as usize].weft.is_some()
         || net.retired[0].handle != old_handle
         || net.retired[0].lo != on_lo
@@ -3419,13 +3305,8 @@ fn close_retirement_legs(
     // Normal FIN completion reaches TIME-WAIT (or Closed on the passive side).
     if !lo_drive(net, nic, |n| {
         n.retired.iter().all(|r| {
-            let set = if r.lo {
-                &n.lo.as_ref().unwrap().sockets
-            } else {
-                &n.sockets
-            };
             matches!(
-                set.get::<tcp::Socket>(r.handle).state(),
+                n.stack(r.lo).get::<tcp::Socket>(r.handle).state(),
                 tcp::State::TimeWait | tcp::State::Closed
             )
         })
@@ -3480,18 +3361,12 @@ pub fn close_retirement_selftest(base: Instant) -> &'static str {
     net.slot_unref(cn);
     let retiring = net.retired[0];
     let queued = net.sockets.get::<tcp::Socket>(retiring.handle).send_queue();
-    while net.tcp_transports() < MAX_TCP_TRANSPORTS {
-        let rx = tcp::SocketBuffer::new(alloc::vec![0u8; TCP_RX_BUF]);
-        let tx = tcp::SocketBuffer::new(alloc::vec![0u8; TCP_TX_BUF]);
-        let handle = net.sockets.add(tcp::Socket::new(rx, tx));
-        net.retired.push(RetiredTcp {
-            handle,
-            lo: false,
-            deadline_ms: retiring.deadline_ms,
-        });
-    }
-    if net.tcp_clone().is_some()
-        || net.accept_swap(ln).is_some()
+    fill_transports(&mut net, retiring.deadline_ms);
+    let dialer = match net.tcp_clone() {
+        Some(n) => n,
+        None => return "bound-clone",
+    };
+    if net.tcp_connect(dialer, dgram::LOCALHOST, LO_LOOPBACK_PORT) != Err(p9::E_NOBUFS)
         || net.sockets.get::<tcp::Socket>(retiring.handle).send_queue() != queued
     {
         return "bound-admission";
@@ -3500,10 +3375,19 @@ pub fn close_retirement_selftest(base: Instant) -> &'static str {
     if net.retired.len() != 1 || net.tcp_retire_expired != 0 {
         return "early-reap";
     }
-    if net.tcp_clone().is_none() {
+    if net
+        .tcp_connect(dialer, dgram::LOCALHOST, LO_LOOPBACK_PORT)
+        .is_err()
+    {
         return "capacity-return";
     }
+    net.free_orphan_mint(dialer);
     net.reap_retired(retiring.deadline_ms);
+    if net.retired.len() != 1 || net.tcp_retire_expired != 1 {
+        return "deadline-abort";
+    }
+    // Its reset has a while to leave, and here it cannot.
+    net.reap_retired(retiring.deadline_ms + TCP_RESET_MS);
     if !net.retired.is_empty() || net.tcp_retire_expired != 1 {
         return "deadline-reap";
     }
@@ -3569,26 +3453,21 @@ pub fn close_retirement_selftest(base: Instant) -> &'static str {
         None => return "yield-owed-missing",
     };
     let owed_queue = net.sockets.get::<tcp::Socket>(owed).send_queue();
-    if owed_queue == 0
-        || net.sockets.get::<tcp::Socket>(quiet).state() != tcp::State::TimeWait
-    {
+    if owed_queue == 0 || net.sockets.get::<tcp::Socket>(quiet).state() != tcp::State::TimeWait {
         return "yield-fixture";
     }
-    while net.tcp_transports() < MAX_TCP_TRANSPORTS {
-        let rx = tcp::SocketBuffer::new(alloc::vec![0u8; TCP_RX_BUF]);
-        let tx = tcp::SocketBuffer::new(alloc::vec![0u8; TCP_TX_BUF]);
-        let handle = net.sockets.add(tcp::Socket::new(rx, tx));
-        net.retired.push(RetiredTcp {
-            handle,
-            lo: false,
-            deadline_ms: u64::MAX,
-        });
-    }
+    fill_transports(&mut net, u64::MAX);
     let yielded_before = net.tcp_timewait_yielded;
-    let admitted = match net.tcp_clone() {
-        Some(n) => n,
-        None => return "yield-refused",
+    let (admitted, refused) = match (net.tcp_clone(), net.tcp_clone()) {
+        (Some(a), Some(b)) => (a, b),
+        _ => return "yield-clone",
     };
+    if net
+        .tcp_connect(admitted, dgram::LOCALHOST, LO_LOOPBACK_PORT)
+        .is_err()
+    {
+        return "yield-refused";
+    }
     if net.tcp_timewait_yielded != yielded_before + 1
         || net.retired.iter().any(|r| r.handle == quiet)
         || !net.retired.iter().any(|r| r.handle == owed)
@@ -3597,18 +3476,35 @@ pub fn close_retirement_selftest(base: Instant) -> &'static str {
         return "yield-wrong-victim";
     }
     // The bound is full again and the only TIME-WAIT is gone: refusal returns.
-    if net.tcp_transports() != MAX_TCP_TRANSPORTS || net.tcp_clone().is_some() {
+    if net.tcp_transports() != MAX_TCP_TRANSPORTS
+        || net.tcp_connect(refused, dgram::LOCALHOST, LO_LOOPBACK_PORT) != Err(p9::E_NOBUFS)
+    {
         return "yield-unbounded";
     }
     net.free_orphan_mint(admitted);
+    net.free_orphan_mint(refused);
     "PASS"
+}
+
+/// Retire sockets that never were anything until every transport is in use.
+fn fill_transports(net: &mut Net, deadline_ms: u64) {
+    while net.tcp_transports() < MAX_TCP_TRANSPORTS {
+        let none = || tcp::SocketBuffer::new(Vec::new());
+        let handle = net.sockets.add(tcp::Socket::new(none(), none()));
+        net.retired.push(RetiredTcp {
+            handle,
+            lo: false,
+            deadline_ms,
+            lost: false,
+        });
+    }
 }
 
 /// net-6a-3: a DETERMINISTIC in-guest E2E of the >=2-concurrent TCP echo SERVER
 /// LOGIC -- the accept + bidirectional data path netd serves, which the native
 /// `net::TcpListener` echo server drives. Over an ISOLATED 127.0.0.1 loopback
 /// stack (the net-3d pattern): announce ONE listener, connect TWO clients,
-/// accept BOTH (the real `poll_accepts`/`accept_swap`), then each server
+/// accept BOTH (the real `poll_accepts`), then each server
 /// connection echoes its client's payload and each client verifies it gets its
 /// OWN bytes back -- so the proof is independent of the accept order / the
 /// client<->server pairing (each server connection is bound to exactly one
@@ -3642,18 +3538,15 @@ fn echo_e2e_inner(lo: &mut Net, device: &mut Loopback) -> bool {
         Some(n) => n,
         None => return false,
     };
-    let ep = IpListenEndpoint { addr: None, port };
-    if lo.ctl_announce(ln, ep).is_err() {
+    if lo
+        .tcp_announce(ln, Some(dgram::Addr::new(dgram::ANY, port)))
+        .is_err()
+    {
         lo.free_orphan_mint(ln);
         return false;
     }
-    // netd's listener backlog is 1 (net-3d): a 2nd SYN arriving before the first
-    // is accepted + the listener re-armed is RST'd. So accept the two clients
-    // SEQUENTIALLY -- connect, accept (the listener re-arms), then the next
-    // connects. Both accepted connections then stay open simultaneously, which
-    // is exactly what ">=2 concurrent connections" means (accept() inherently
-    // returns one connection at a time). A backlog > 1 is a documented netd
-    // seam (net-8).
+    // Both accepted connections stay open simultaneously, which is exactly what
+    // ">=2 concurrent connections" means.
     let (cn1, m1) = match lo_connect_accept(lo, device, ln, port) {
         Some(p) => p,
         None => {
@@ -3695,10 +3588,8 @@ fn echo_e2e_inner(lo: &mut Net, device: &mut Loopback) -> bool {
 }
 
 /// Dial the loopback listener `ln` with a fresh client and drive until the
-/// inbound call is accepted (the real `poll_accepts`/`accept_swap`). Returns the
-/// `(client_n, accepted_server_n)` pair, or `None` (freeing the client) on
-/// failure. The listener re-arms after the accept, so a subsequent call accepts
-/// the next connection.
+/// inbound call is accepted (the real `poll_accepts`). Returns the
+/// `(client_n, accepted_server_n)` pair, or `None` (freeing the client) on failure.
 fn lo_connect_accept(
     lo: &mut Net,
     device: &mut Loopback,
@@ -3714,7 +3605,7 @@ fn lo_connect_accept(
     let mut m: Option<u32> = None;
     lo_drive(lo, device, |lo| {
         for d in lo.poll_accepts() {
-            m = Some(d.new_n);
+            m = d.new_n.ok();
         }
         m.is_some()
     });
@@ -3765,13 +3656,9 @@ fn lo_recv_n(lo: &mut Net, device: &mut Loopback, n: u32, want: usize, out: &mut
 /// local content (the lease-into-view render in reverse -- a static fact in,
 /// the rendered bytes out), `remove`, and the malformed-input rejects. No NIC,
 /// no host -> fully deterministic, so the caller ASSERTS it (a PASS/FAIL line).
-/// #293: prove the connect-sweep's disposal REMOVES a stuck connecting socket --
-/// the live bug was that `abort()` left it re-ARPing an unreachable peer forever
-/// (which, via smoltcp's single global ARP rate-limit, starved DNS at the 60s
-/// neighbor-cache expiry). Deterministic: mint a TCP slot (which reserves a real
-/// socket), arm a past connect deadline, drop it, and assert the socket is GONE
-/// (so smoltcp has nothing left to dispatch), the slot reads Failed/socketless,
-/// and the sweep then runs safely over it.
+/// #293: a dial nobody answers ends with its socket REMOVED. The live bug was that
+/// `abort()` left it re-ARPing an unreachable peer forever, which starved DNS at the 60s
+/// neighbor-cache expiry: smoltcp had one ARP clock for all (usr/ports/smoltcp).
 pub fn connect_sweep_selftest(base: Instant) -> bool {
     let mut device = Loopback::new(Medium::Ethernet);
     let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress([
@@ -3787,32 +3674,25 @@ pub fn connect_sweep_selftest(base: Instant) -> bool {
         IfConfig::empty(),
         None,
     );
-
-    let n = match net.tcp_clone() {
-        Some(n) => n,
-        None => return false,
+    net.ifc_set_static([10, 0, 0, 1], 24, None);
+    let Some(n) = net.tcp_clone() else {
+        return false;
     };
-    let i = n as usize;
-    if net.slots[i].socket.is_none() {
-        return false; // a fresh slot must hold its reserved socket
+    if net.tcp_connect(n, [10, 0, 0, 9], LO_CLOSED_PORT).is_err() || net.tcp_transports() != 1 {
+        return false;
     }
-    // Arm a past connect deadline so the slot looks like a stuck dial.
-    net.slots[i].connect_deadline_ms = net.now_ms().saturating_sub(1).max(1);
+    dial_expire(&mut net, n);
+    // The slot stays for as long as a fid names it, and says why it failed.
+    net.tcp_transports() == 0
+        && net.sockets.iter().next().is_none()
+        && net.slot_err(n) == Some("connect timed out")
+        && net.data_open_verdict(n) == DataOpen::Refuse(p9::E_TIMEDOUT)
+}
 
-    // The load-bearing fix: dropping REMOVES the socket from the set (not abort()).
-    net.tcp_drop_stuck_connect(n);
-    if net.slots[i].socket.is_some()
-        || net.slots[i].err.is_none()
-        || net.slots[i].connect_deadline_ms != 0
-    {
-        return false;
-    }
-    // A socketless slot reads Failed (no panic), and the sweep runs safely over it.
-    if !matches!(net.tcp_connect_state(n), ConnectState::Failed) {
-        return false;
-    }
-    net.sweep_stale_connects();
-    true
+/// Let the time for conversation `n`'s dial run out.
+fn dial_expire(net: &mut Net, n: u32) {
+    net.slots[n as usize].tcp.stage = Stage::Dialing(0);
+    net.tcp_settle(false, false);
 }
 
 /// The port the dial-verdict selftest dials with nothing listening.
@@ -3833,7 +3713,7 @@ const LO_CLOSED_PORT: u16 = 7713;
 ///   swept, then opened     h_lopen -> ETIMEDOUT
 ///   established            Rlopen
 ///   established, reset     Rlopen: the dial succeeded, so a later reset is no
-///                          dial failure (the sweep's Ready -> Dial::None)
+///                          dial failure
 pub fn dial_verdict_selftest(base: Instant) -> Vec<&'static str> {
     let mut device = Loopback::new(Medium::Ethernet);
     let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress([
@@ -3881,18 +3761,15 @@ enum Opened {
     Broken,       // the handler failed, or replied with neither
 }
 
-/// The fid table slot and fid number the selftest opens through.
-const DV_FID_SLOT: usize = 0;
+/// The fid number the selftest opens through.
 const DV_FID: u32 = 0x0d1a;
 
 /// Open connection `n`'s data file through `h_lopen`, exactly as a Tlopen from
 /// the kernel client arrives.
 fn dv_open(conn: &mut Conn, net: &mut Net, n: u32, tag: u16) -> Opened {
-    conn.fids[DV_FID_SLOT] = Some(Fid {
-        fid: DV_FID,
-        path: make_conn(PROTO_TCP, n, FK_DATA),
-        opened: false,
-    });
+    let path = make_conn(PROTO_TCP, n, FK_DATA);
+    let opened = false;
+    conn.fids.insert(DV_FID, Fid { path, opened });
     let mut msg = [0u8; 15];
     msg[0..4].copy_from_slice(&15u32.to_le_bytes());
     msg[4] = p9::P9_TLOPEN;
@@ -3928,7 +3805,7 @@ fn dv_reply(r: &[u8]) -> Opened {
 /// Reads only after the held entry is gone, so a handler that sent nothing
 /// fails the leg instead of blocking the boot on an empty pipe.
 fn dv_answer_held(conn: &mut Conn, net: &mut Net, rd: i64) -> Opened {
-    if !conn.poll_connects(net) || conn.has_pending_connects() {
+    if !conn.poll_connects(net) || !conn.pending_connects.is_empty() {
         conn.pending_connects.clear();
         return Opened::Broken;
     }
@@ -3952,7 +3829,7 @@ fn dv_dial_closed(net: &mut Net) -> Option<u32> {
 }
 
 fn dv_done(conn: &mut Conn, net: &mut Net, n: u32) {
-    conn.fids[DV_FID_SLOT] = None;
+    conn.fids.remove(&DV_FID);
     net.free_orphan_mint(n);
 }
 
@@ -3966,17 +3843,23 @@ fn dial_leg_never_dialed(conn: &mut Conn, lo: &mut Net) -> Option<&'static str> 
     (got != Opened::Live).then_some("never-dialed-not-live")
 }
 
-fn dial_leg_refused_first(conn: &mut Conn, lo: &mut Net, device: &mut Loopback) -> Option<&'static str> {
+fn dial_leg_refused_first(
+    conn: &mut Conn,
+    lo: &mut Net,
+    device: &mut Loopback,
+) -> Option<&'static str> {
     let r = match dv_dial_closed(lo) {
         Some(n) => n,
         None => return Some("refused-first-dial"),
     };
     // The local stack answers the SYN with its RST before any data open exists.
-    let failed = lo_drive(lo, device, |lo| {
-        matches!(lo.tcp_connect_state(r), ConnectState::Failed)
-    });
-    let got = if failed { dv_open(conn, lo, r, 2) } else { Opened::Broken };
-    let unopened = conn.fids[DV_FID_SLOT].map(|f| !f.opened).unwrap_or(false);
+    let failed = lo_drive(lo, device, |lo| lo.data_open_verdict(r) != DataOpen::Hold);
+    let got = if failed {
+        dv_open(conn, lo, r, 2)
+    } else {
+        Opened::Broken
+    };
+    let unopened = conn.fids.get(&DV_FID).map_or(false, |f| !f.opened);
     dv_done(conn, lo, r);
     if !failed {
         Some("refused-first-never-failed")
@@ -4001,9 +3884,7 @@ fn dial_leg_held_refused(
     };
     let stage = if dv_open(conn, lo, r, 3) != Opened::Held {
         Some("held-refused-not-held")
-    } else if !lo_drive(lo, device, |lo| {
-        matches!(lo.tcp_connect_state(r), ConnectState::Failed)
-    }) {
+    } else if !lo_drive(lo, device, |lo| lo.data_open_verdict(r) != DataOpen::Hold) {
         conn.pending_connects.clear();
         Some("held-refused-never-failed")
     } else if dv_answer_held(conn, lo, rd) != Opened::Refused(p9::E_CONNREFUSED) {
@@ -4023,9 +3904,7 @@ fn dial_leg_held_swept(conn: &mut Conn, lo: &mut Net, rd: i64) -> Option<&'stati
     let stage = if dv_open(conn, lo, t, 4) != Opened::Held {
         Some("held-swept-not-held")
     } else {
-        // Past the SLOT's deadline, the #293 sweep drops the stuck dial first.
-        lo.slots[t as usize].connect_deadline_ms = lo.now_ms().saturating_sub(1).max(1);
-        lo.sweep_stale_connects();
+        dial_expire(lo, t);
         if dv_answer_held(conn, lo, rd) != Opened::Refused(p9::E_TIMEDOUT) {
             Some("held-swept-not-etimedout")
         } else {
@@ -4041,36 +3920,38 @@ fn dial_leg_swept_opened(conn: &mut Conn, lo: &mut Net) -> Option<&'static str> 
         Some(n) => n,
         None => return Some("swept-opened-dial"),
     };
-    lo.slots[t as usize].connect_deadline_ms = lo.now_ms().saturating_sub(1).max(1);
-    lo.sweep_stale_connects();
+    dial_expire(lo, t);
     let got = dv_open(conn, lo, t, 5);
     dv_done(conn, lo, t);
     (got != Opened::Refused(p9::E_TIMEDOUT)).then_some("swept-opened-not-etimedout")
 }
 
-fn dial_leg_established(conn: &mut Conn, lo: &mut Net, device: &mut Loopback) -> Option<&'static str> {
+fn dial_leg_established(
+    conn: &mut Conn,
+    lo: &mut Net,
+    device: &mut Loopback,
+) -> Option<&'static str> {
     let (m, cn, ln) = match lo_establish_pair(lo, device) {
         Some(t) => t,
         None => return Some("established-pair"),
     };
-    lo.sweep_stale_connects(); // sees ESTABLISHED: the dial is over (Dial::None)
     let mut stage = None;
     if dv_open(conn, lo, cn, 6) != Opened::Live {
         stage = Some("established-not-live");
     } else {
-        conn.fids[DV_FID_SLOT] = None;
+        conn.fids.remove(&DV_FID);
         // The server resets. A dial that SUCCEEDED is not a failed dial, so the
         // client's data still opens (the old answer for a reset connection).
-        lo.tcp_abort_connect(m);
-        if !lo_drive(lo, device, |lo| {
-            matches!(lo.tcp_connect_state(cn), ConnectState::Failed)
-        }) {
+        if let Some(h) = lo.slot_socket(m) {
+            lo.set_mut(m).get_mut::<tcp::Socket>(h).abort();
+        }
+        if !lo_drive(lo, device, |lo| lo.events(cn) & POLLERR != 0) {
             stage = Some("established-reset-never-failed");
         } else if dv_open(conn, lo, cn, 7) != Opened::Live {
             stage = Some("established-reset-not-live");
         }
     }
-    conn.fids[DV_FID_SLOT] = None;
+    conn.fids.remove(&DV_FID);
     lo.free_orphan_mint(m);
     lo.free_orphan_mint(cn);
     lo.free_orphan_mint(ln);
@@ -4154,7 +4035,9 @@ pub fn ipifc_e2e(base: Instant) -> bool {
 
     // Malformed inputs fail closed (a bad octet, a non-contiguous mask, an
     // unknown verb, a missing operand) -- never silently accepted.
-    if net.ipifc_ctl(b"add 999.1.1.1 255.255.255.0").is_ok()
+    if net.ipifc_ctl(b"add 224.0.0.1 24").is_ok()
+        || net.ipifc_ctl(b"add 10.0.0.1 24 0.0.0.0").is_ok()
+        || net.ipifc_ctl(b"add 999.1.1.1 255.255.255.0").is_ok()
         || net.ipifc_ctl(b"add 10.0.0.1 255.0.255.0").is_ok()
         || net.ipifc_ctl(b"add 10.0.0.1").is_ok()
         || net.ipifc_ctl(b"bogus").is_ok()
@@ -4453,83 +4336,68 @@ fn lo_icmp_roundtrip(lo: &mut Net, device: &mut Loopback) -> bool {
     ok
 }
 
-/// UDP datagram round-trip: a udp socket bound to an ephemeral port re-points its
-/// remote at its OWN bound port and sends -- a self-addressed datagram loops back
-/// and is delivered to the same socket.
+/// Datagrams between conversations of this machine: an answer comes back from the
+/// address its sender was told, and a connected conversation hears nobody else.
 fn lo_udp_roundtrip(lo: &mut Net, device: &mut Loopback) -> bool {
-    let n = match lo.udp_clone() {
-        Some(n) => n,
-        None => return false,
-    };
-    if lo.udp_connect(n, [127, 0, 0, 1], 9).is_err() {
-        lo.free_orphan_mint(n);
-        return false;
+    let mut minted = [0u32; 3];
+    for i in 0..minted.len() {
+        match lo.udp_clone() {
+            Some(n) => minted[i] = n,
+            None => {
+                minted[..i].iter().for_each(|&n| lo.free_orphan_mint(n));
+                return false;
+            }
+        }
     }
-    let pa = lo.slot_endpoint(n, true).map(|(_, p)| p).unwrap_or(0);
-    if pa == 0 {
-        lo.free_orphan_mint(n);
-        return false;
-    }
-    let _ = lo.udp_connect(n, [127, 0, 0, 1], pa); // re-point remote -> self
-    let _ = lo.data_send(n, b"thylacine-lo-udp");
-    let mut buf = [0u8; 64];
-    let ok = lo_drive(lo, device, |lo| lo.data_recv(n, &mut buf) > 0);
-    lo.free_orphan_mint(n);
+    let ok = lo_udp_talk(lo, device, minted).is_some();
+    minted.iter().for_each(|&n| lo.free_orphan_mint(n));
     ok
 }
 
-/// TCP inbound-accept round-trip: a listener (announce) + a client (connect to
-/// 127.0.0.1:port). The SYN loops back, the listener establishes, and a synthetic
-/// deferred accept resolves through the REAL net-3a path (poll_accepts ->
-/// accept_swap mints M) -- the F1-fixed code, exercised in-guest. The Conn-level
-/// fid rebind (complete_accept) is covered by the live /net mount; here we drive
-/// the Net half (no Conn fids).
+fn lo_udp_talk(
+    lo: &mut Net,
+    device: &mut Loopback,
+    [server, client, other]: [u32; 3],
+) -> Option<()> {
+    let local = dgram::Addr::new([127, 0, 0, 1], 0);
+    let ask = p9::DataAsk {
+        addr: true,
+        ..Default::default()
+    };
+    lo.udp_verb(server, |t, host| t.announce(server, local, host))
+        .ok()?;
+    let (ip, port) = lo.slot_endpoint(server, true)?;
+    lo.udp_connect(client, ip, port).ok()?;
+    (lo.data_send(client, b"thylacine-lo-udp") == 16).then_some(())?;
+    lo.poll(device);
+    let mut buf = [0u8; 128];
+    let k = match lo.data_take(server, &mut buf, ask) {
+        RecvOutcome::Data(k) => k,
+        _ => return None,
+    };
+    (k == dgram::Header::LEN + 16).then_some(())?;
+    // Send it back under the header it came with, first as a stranger.
+    for n in [other, server] {
+        let sent = lo.data_put(n, &buf[..k], ask, false);
+        matches!(sent, Put::Taken(j) if j == k).then_some(())?;
+    }
+    let mut back = [0u8; 64];
+    (lo.data_recv(client, &mut back) == 16).then_some(())?;
+    (&back[..16] == b"thylacine-lo-udp" && lo.events(client) & POLLIN == 0).then_some(())
+}
+
+/// TCP inbound-accept round-trip: a listener, a client's dial to 127.0.0.1, and a
+/// synthetic deferred accept resolved through the REAL net-3a path (poll_accepts). The
+/// Conn-level fid rebind (complete_accept) is covered by the live /net mount; here we
+/// drive the Net half (no Conn fids).
 fn lo_tcp_accept(lo: &mut Net, device: &mut Loopback) -> bool {
-    let ln = match lo.tcp_clone() {
-        Some(n) => n,
-        None => return false,
-    };
-    let ep = IpListenEndpoint {
-        addr: None,
-        port: LO_LOOPBACK_PORT,
-    };
-    if lo.ctl_announce(ln, ep).is_err() {
-        lo.free_orphan_mint(ln);
+    let Some((m, cn, ln)) = lo_establish_pair(lo, device) else {
         return false;
-    }
-    let cn = match lo.tcp_clone() {
-        Some(n) => n,
-        None => {
-            lo.free_orphan_mint(ln);
-            return false;
-        }
     };
-    if lo
-        .tcp_connect(cn, [127, 0, 0, 1], LO_LOOPBACK_PORT)
-        .is_err()
-    {
-        lo.free_orphan_mint(cn);
-        lo.free_orphan_mint(ln);
-        return false;
+    for n in [m, cn, ln] {
+        lo.free_orphan_mint(n);
     }
-    // Synthetic deferred accept (conn_id/tag/fid = 0): drives poll_accepts +
-    // accept_swap without a Conn fid table.
-    lo.register_accept(0, 0, 0, ln);
-    let ok = lo_drive(lo, device, |lo| {
-        let done = lo.poll_accepts();
-        if done.is_empty() {
-            return false;
-        }
-        // The inbound call was accepted (accept_swap minted M). Free the unowned
-        // mints (no Conn to deliver to).
-        for d in done {
-            lo.discard_accept(d);
-        }
-        true
-    });
-    lo.free_orphan_mint(cn);
-    lo.free_orphan_mint(ln);
-    ok
+    true
 }
 
 /// net-6a: a DETERMINISTIC in-guest self-test of the blocking-read OUTCOME
@@ -4563,54 +4431,8 @@ pub fn recv_blocking_e2e(base: Instant) -> &'static str {
         None,
     );
 
-    // Establish a connection (announce + connect + the deferred accept), KEEPING
-    // the server side M (lo_tcp_accept discards it; here we recv on it).
-    let ln = match lo.tcp_clone() {
-        Some(n) => n,
-        None => return "clone-ln",
-    };
-    let ep = IpListenEndpoint {
-        addr: None,
-        port: LO_LOOPBACK_PORT,
-    };
-    if lo.ctl_announce(ln, ep).is_err() {
-        lo.free_orphan_mint(ln);
-        return "announce";
-    }
-    let cn = match lo.tcp_clone() {
-        Some(n) => n,
-        None => {
-            lo.free_orphan_mint(ln);
-            return "clone-cn";
-        }
-    };
-    if lo
-        .tcp_connect(cn, [127, 0, 0, 1], LO_LOOPBACK_PORT)
-        .is_err()
-    {
-        lo.free_orphan_mint(cn);
-        lo.free_orphan_mint(ln);
-        return "connect";
-    }
-    lo.register_accept(0, 0, 0, ln);
-    let mut server: Option<u32> = None;
-    let accepted = lo_drive(&mut lo, &mut device, |lo| {
-        let done = lo.poll_accepts();
-        if done.is_empty() {
-            return false;
-        }
-        for d in done {
-            server = Some(d.new_n); // the unowned synthetic mint -- the server side
-        }
-        true
-    });
-    let m = match (accepted, server) {
-        (true, Some(m)) => m,
-        _ => {
-            lo.free_orphan_mint(cn);
-            lo.free_orphan_mint(ln);
-            return "accept";
-        }
+    let Some((m, cn, ln)) = lo_establish_pair(&mut lo, &mut device) else {
+        return "establish";
     };
     let mut buf = [0u8; 64];
     let stage = recv_blocking_legs(&mut lo, &mut device, m, cn, &mut buf);
@@ -4640,7 +4462,7 @@ fn recv_blocking_legs(
     if lo.data_send(cn, b"hi") != 2 {
         return "leg2-send";
     }
-    if !lo_drive(lo, device, |lo| lo.slot_can_recv(m)) {
+    if !lo_drive(lo, device, |lo| lo.events(m) & POLLIN != 0) {
         return "leg2-canrecv";
     }
     match lo.data_recv_outcome(m, buf) {
@@ -4699,66 +4521,31 @@ pub fn ready_e2e(base: Instant) -> &'static str {
     stage
 }
 
-/// Establish a loopback TCP connection for the net-6 selftests: announce a
-/// listener `ln`, connect a client `cn`, drive the accept to mint the server
-/// side `m`. Returns (m, cn, ln) -- the caller frees all three via
-/// free_orphan_mint -- or None (with the orphan mints freed) on any stage
-/// failure. (recv_blocking_e2e inlines the same sequence; ready_e2e shares it.)
+/// Establish a loopback TCP connection for the self-tests: announce a listener `ln`,
+/// connect a client `cn`, drive the accept to mint the server side `m`. Returns
+/// (m, cn, ln) -- the caller frees all three via free_orphan_mint -- or None (with the
+/// orphan mints freed) on any stage failure.
 fn lo_establish_pair(lo: &mut Net, device: &mut Loopback) -> Option<(u32, u32, u32)> {
     let ln = lo.tcp_clone()?;
-    let ep = IpListenEndpoint {
-        addr: None,
-        port: LO_LOOPBACK_PORT,
-    };
-    if lo.ctl_announce(ln, ep).is_err() {
-        lo.free_orphan_mint(ln);
-        return None;
-    }
-    let cn = match lo.tcp_clone() {
-        Some(n) => n,
-        None => {
-            lo.free_orphan_mint(ln);
-            return None;
-        }
-    };
-    if lo
-        .tcp_connect(cn, [127, 0, 0, 1], LO_LOOPBACK_PORT)
-        .is_err()
-    {
-        lo.free_orphan_mint(cn);
-        lo.free_orphan_mint(ln);
-        return None;
-    }
-    lo.register_accept(0, 0, 0, ln);
-    let mut server: Option<u32> = None;
-    let accepted = lo_drive(lo, device, |lo| {
-        let done = lo.poll_accepts();
-        if done.is_empty() {
-            return false;
-        }
-        for d in done {
-            server = Some(d.new_n);
-        }
-        true
-    });
-    match (accepted, server) {
-        (true, Some(m)) => Some((m, cn, ln)),
-        _ => {
-            lo.free_orphan_mint(cn);
-            lo.free_orphan_mint(ln);
-            None
+    let at = dgram::Addr::new(dgram::ANY, LO_LOOPBACK_PORT);
+    if lo.tcp_announce(ln, Some(at)).is_ok() {
+        if let Some((cn, m)) = lo_connect_accept(lo, device, ln, LO_LOOPBACK_PORT) {
+            return Some((m, cn, ln));
         }
     }
+    lo.free_orphan_mint(ln);
+    None
 }
 
 /// The readiness legs over an established loopback connection (server `m`, client
 /// `cn`). Established yields POLLOUT set and POLLIN clear; after the peer sends,
 /// POLLIN sets; after the peer closes and the FIN drains, POLLIN stays set (EOF
-/// reads as readable); after the server's own close it is writable and the write is EPIPE,
-/// with POLLHUP once both have closed. Returns "ok" or
-/// the failing stage (so a FAIL boot line
-/// pinpoints where readiness broke).
+/// reads as readable); from the server's own close on, both directions are shut: POLLHUP, and
+/// writable, and the write is EPIPE, before the client has confirmed it and after. Returns "ok" or the failing stage (so a FAIL
+/// boot line pinpoints where readiness broke).
 fn ready_legs(lo: &mut Net, device: &mut Loopback, m: u32, cn: u32) -> &'static str {
+    let put = |lo: &mut Net, n, data: &[u8]| lo.data_put(n, data, p9::DataAsk::default(), false);
+    let hung_up = |lo: &Net| lo.check_ready(m, 0) & POLLHUP != 0;
     // (1) Established, rx empty: POLLOUT satisfied (writable); POLLIN NOT (no
     //     data) -> a poll(POLLIN) would DEFER, a poll(POLLOUT) returns at once.
     if lo.check_ready(m, POLLOUT) & POLLOUT == 0 {
@@ -4768,7 +4555,7 @@ fn ready_legs(lo: &mut Net, device: &mut Loopback, m: u32, cn: u32) -> &'static 
         return "leg1-not-readable";
     }
     // (2) Client sends; once the segment lands, the server is READABLE.
-    if lo.data_put(cn, b"hi") != Ok(2) {
+    if !matches!(put(lo, cn, b"hi"), Put::Taken(2)) {
         return "leg2-send";
     }
     if !lo_drive(lo, device, |lo| lo.check_ready(m, POLLIN) & POLLIN != 0) {
@@ -4786,30 +4573,34 @@ fn ready_legs(lo: &mut Net, device: &mut Loopback, m: u32, cn: u32) -> &'static 
     }) {
         return "leg3-eof-readable";
     }
-    // (4) The server closes too. From its FIN on a poller that asks about writing is told that
-    //     it may, and the write says EPIPE: POLLHUP alone sets no bit of a select, and a count
-    //     of 0 is a full window's, which a writer waits out.
+    if hung_up(lo) {
+        return "leg3-half-closed";
+    }
+    // (4) The server closes too. From its FIN on nothing moves either way, which is POLLHUP
+    //     (Linux's rule), and a poller that asks about writing is told that it may, and the
+    //     write says EPIPE: POLLHUP alone sets no bit of a select, and a count of 0 is a full
+    //     window's, which a writer waits out.
     lo.ctl_hangup(m);
-    if lo.slot_is_hup(m) || lo.check_ready(m, POLLOUT) != POLLOUT {
+    if lo.tcp_state(m) == "Closed" || lo.check_ready(m, POLLOUT) != POLLOUT | POLLHUP {
         return "leg4-closing-writable";
     }
-    if lo.data_put(m, b"x") != Err(p9::E_PIPE) {
+    if !matches!(put(lo, m, b"x"), Put::Fail(p9::E_PIPE)) {
         return "leg4-closing-write";
     }
-    if !lo_drive(lo, device, |lo| lo.slot_is_hup(m)) {
+    if !lo_drive(lo, device, |lo| lo.tcp_state(m) == "Closed") {
         return "leg4-closed";
     }
     if lo.check_ready(m, POLLOUT) != POLLOUT | POLLHUP {
         return "leg4-closed-writable";
     }
-    if lo.data_put(m, b"x") != Err(p9::E_PIPE) {
+    if !matches!(put(lo, m, b"x"), Put::Fail(p9::E_PIPE)) {
         return "leg4-closed-write";
     }
     "ok"
 }
 
-/// Parse a non-empty all-ASCII-decimal name into a connection number, bounded
-/// to the slot range. None on any non-digit, empty, or out-of-range name.
+/// Parse a non-empty all-ASCII-decimal name into a connection number. None on any
+/// non-digit, empty, or out-of-range name.
 fn parse_dec(name: &[u8]) -> Option<u32> {
     if name.is_empty() || name.len() > 8 {
         return None;
@@ -4821,11 +4612,7 @@ fn parse_dec(name: &[u8]) -> Option<u32> {
         }
         v = v.checked_mul(10)?.checked_add((b - b'0') as u32)?;
     }
-    if (v as usize) < MAX_SLOTS {
-        Some(v)
-    } else {
-        None
-    }
+    (u64::from(v) <= N_MASK).then_some(v)
 }
 
 /// Extract (octets, port) from a smoltcp IPv4 endpoint. A non-v4 address ->
@@ -4853,13 +4640,39 @@ fn first_ipv4(addr: &IpAddress) -> Option<[u8; 4]> {
 fn parse_dial(arg: &[u8]) -> Option<([u8; 4], u16)> {
     let bang = arg.iter().position(|&b| b == b'!')?;
     let ip = parse_ipv4(&arg[..bang])?;
-    let rest = &arg[bang + 1..];
-    let pend = rest.iter().position(|&b| b == b'!').unwrap_or(rest.len());
-    let port = parse_u16(&rest[..pend])?;
+    // Plan 9's `!r` asks for a port only the machine's owner may have: there are none.
+    let port = parse_u16(&arg[bang + 1..])?;
     if port == 0 {
         return None;
     }
     Some((ip, port))
+}
+
+/// Whether one machine on some network can have this address.
+fn is_host(ip: [u8; 4]) -> bool {
+    (1..224).contains(&ip[0]) && !is_loopback_v4(ip)
+}
+
+/// Whether `ip` is the first or the last address of a network with this prefix, which mean the
+/// network and everybody on it. One of two machines or of one has neither.
+fn means_a_network(ip: [u8; 4], prefix: u8) -> bool {
+    let hosts = u32::MAX.checked_shr(prefix.into()).unwrap_or(0);
+    let host = u32::from_be_bytes(ip) & hosts;
+    prefix < 31 && (host == 0 || host == hosts)
+}
+
+/// Whether the network card can be given this address, by a lease or by hand. smoltcp panics
+/// on 0.0.0.0 and on one of many; with the others the machine would be mute, and on a /0
+/// everything would be next door.
+pub fn is_ours(at: Ipv4Cidr) -> bool {
+    let ip = at.address().octets();
+    is_host(ip) && at.prefix_len() != 0 && !means_a_network(ip, at.prefix_len())
+}
+
+/// Whether packets can go by way of `ip` from a machine at `at`. smoltcp panics on a gateway
+/// that is no host's, once a packet goes there.
+fn is_gate(ip: [u8; 4], at: Ipv4Cidr) -> bool {
+    is_host(ip) && !(at.contains_addr(&ip.into()) && means_a_network(ip, at.prefix_len()))
 }
 
 fn parse_ipv4(s: &[u8]) -> Option<[u8; 4]> {
@@ -4959,15 +4772,6 @@ fn rreaddir_budget(count: u32, msize: u32) -> usize {
     (count as usize).min((msize as usize).saturating_sub(p9::P9_HDR_LEN + 4))
 }
 
-/// The next rotating ephemeral local port after `p` (49152..=65535 wrap).
-fn ephemeral_after(p: u16) -> u16 {
-    if p == u16::MAX {
-        EPHEMERAL_LO
-    } else {
-        p + 1
-    }
-}
-
 /// "An inbound call has landed and the handshake completed": the listening
 /// socket left LISTEN for an active connection past the SYN exchange (so its
 /// local/remote endpoints are set and `data` is immediately usable). SynSent/
@@ -4976,25 +4780,23 @@ fn accept_ready(s: &tcp::Socket) -> bool {
     s.is_active() && !matches!(s.state(), tcp::State::SynSent | tcp::State::SynReceived)
 }
 
-/// Parse a Plan 9 announce string `addr!port`, where `addr` is `*` (any local
-/// address) or a dotted IPv4, into a smoltcp listen endpoint. None on any
-/// malformation or a zero port (a listener needs a concrete port).
-fn parse_announce(arg: &[u8]) -> Option<IpListenEndpoint> {
-    let bang = arg.iter().position(|&b| b == b'!')?;
-    let addr_s = &arg[..bang];
-    let rest = &arg[bang + 1..];
-    let pend = rest.iter().position(|&b| b == b'!').unwrap_or(rest.len());
-    let port = parse_u16(&rest[..pend])?;
-    if port == 0 {
-        return None;
-    }
-    let addr = if addr_s == b"*" {
-        None
-    } else {
-        let ip = parse_ipv4(addr_s)?;
-        Some(IpAddress::v4(ip[0], ip[1], ip[2], ip[3]))
+/// The operand of `announce` and `bind`, `[ip!]port`: `*` for every address and for a
+/// port netd picks.
+fn parse_local(arg: &[u8]) -> Option<dgram::Addr> {
+    let mut parts = arg.splitn(3, |&b| b == b'!');
+    let (ip, port) = match (parts.next()?, parts.next()) {
+        (ip, Some(port)) => (ip, port),
+        (port, None) => (&b"*"[..], port),
     };
-    Some(IpListenEndpoint { addr, port })
+    let ip = match ip {
+        b"*" => dgram::ANY,
+        _ => parse_ipv4(ip)?,
+    };
+    let port = match port {
+        b"*" | b"" => 0,
+        _ => parse_u16(port)?,
+    };
+    Some(dgram::Addr::new(ip, port))
 }
 
 /// Build a minimal DNS A-record query (RFC 1035) for `qname` (dotted, e.g.
@@ -5229,7 +5031,6 @@ pub fn post_srv_net() -> Result<i64, ()> {
 
 #[derive(Copy, Clone)]
 struct Fid {
-    fid: u32,
     path: u64,
     opened: bool,
 }
@@ -5276,7 +5077,7 @@ pub struct Conn {
     handle: i64,
     version_done: bool,
     msize: u32,
-    fids: [Option<Fid>; MAX_FIDS],
+    fids: BTreeMap<u32, Fid>, // at most MAX_FIDS
     in_buf: Vec<u8>,
     out_buf: Vec<u8>,
     // Set by a handler that holds its reply (a blocking listen open or a deferred
@@ -5287,6 +5088,7 @@ pub struct Conn {
     // Blocking `data` reads holding their Rread (net-6a): each parked on an empty
     // rx, completed by poll_data when bytes arrive (or 0 on EOF).
     pending_reads: Vec<PendingRead>,
+    pending_writes: Vec<PendingWrite>,
     // Held `ready` ARMS (net-6b; NET-DESIGN 12.2): each waiting on a poll mask
     // not satisfied when it arrived, completed by poll_ready when the socket
     // becomes ready per the mask. The dev9p.poll bridge's netd half.
@@ -5296,33 +5098,37 @@ pub struct Conn {
     // reaches ESTABLISHED (or fails / times out). Makes the data open block to
     // ESTABLISHED, as TcpStream::connect documents -- the outbound NIC path.
     pending_connects: Vec<PendingConnect>,
-    // Blocking weft `data` reads holding their Rweftio (Weft-6b-3, RX): each
-    // parked on an empty rx, completed by poll_weftio (recv IN PLACE into the
-    // flow's shared ring) when bytes arrive (or 0 on EOF). The weft twin of
-    // pending_reads -- the recv target is the ring, the reply is the byte count.
-    pending_weftio: Vec<PendingWeftRead>,
     // The peer is gone (a write failed, or the serve loop saw its hang-up): no
     // reply is written again and no listen open waits for a call, and its other
     // requests still run until the read finds its end.
     gone: bool,
+    // What the peer has had no room for yet. Nothing else is done for it meanwhile, so
+    // that this stays one answer and the few words of the calls that came.
+    unsent: Vec<u8>,
+    // The kind of held request whose turn is next (answer_held).
+    next_kind: usize,
 }
 
 impl Conn {
+    /// `handle` does not wait, neither for a request nor for room: netd has one thread, and
+    /// a peer that takes no answers would stop it for everybody.
     pub fn new(handle: i64) -> Conn {
         Conn {
             handle,
             version_done: false,
             msize: SRV_MSIZE,
-            fids: [None; MAX_FIDS],
+            fids: BTreeMap::new(),
             in_buf: Vec::new(),
             out_buf: Vec::new(),
             defer: false,
             queries: Vec::new(),
             pending_reads: Vec::new(),
+            pending_writes: Vec::new(),
             pending_ready: Vec::new(),
             pending_connects: Vec::new(),
-            pending_weftio: Vec::new(),
             gone: false,
+            unsent: Vec::new(),
+            next_kind: 0,
         }
     }
 
@@ -5445,6 +5251,9 @@ impl Conn {
     /// connection down).
     pub fn poll_dns(&mut self, net: &mut Net) -> bool {
         for idx in 0..self.queries.len() {
+            if self.held_up() {
+                break;
+            }
             let (tag, cap) = match self.queries[idx].deferred {
                 Some(d) => d,
                 None => continue,
@@ -5500,12 +5309,6 @@ impl Conn {
         }
     }
 
-    /// Any session holding a deferred read (the serve loop clamps its poll delay
-    /// to the floor so an in-flight DNS query completes promptly).
-    pub fn has_pending_dns(&self) -> bool {
-        self.queries.iter().any(|q| q.deferred.is_some())
-    }
-
     /// Complete any blocking `data` reads whose socket now has bytes (or EOF):
     /// the serve-loop analog of poll_dns/poll_accepts, called per-Conn after
     /// net.poll() (so RX delivered this tick is visible). For each parked read,
@@ -5521,26 +5324,37 @@ impl Conn {
         // pending reads.
         let mut scratch = alloc::vec![0u8; DATA_CHUNK];
         let mut i = 0;
-        while i < self.pending_reads.len() {
+        while i < self.pending_reads.len() && !self.held_up() {
             let pr = self.pending_reads[i];
-            let cap = pr.cap.min(DATA_CHUNK);
-            match net.data_recv_outcome(pr.slot_n, &mut scratch[..cap]) {
-                RecvOutcome::WouldBlock => i += 1, // still empty; check next tick
-                RecvOutcome::Data(k) => {
-                    self.pending_reads.remove(i);
-                    if !self.deliver_read(pr.tag, &scratch[..k]) {
-                        return false;
-                    }
+            let got = match pr.into {
+                ReadInto::Reply(ask) => {
+                    net.data_take(pr.slot_n, &mut scratch[..pr.cap.min(DATA_CHUNK)], ask)
                 }
-                RecvOutcome::Eof => {
-                    self.pending_reads.remove(i);
-                    if !self.deliver_read(pr.tag, &[]) {
-                        return false;
-                    }
+                ReadInto::Ring(off) => weft_recv_into_ring(net, pr.slot_n, off, pr.cap as u32),
+            };
+            let sent = match got {
+                RecvOutcome::WouldBlock => {
+                    i += 1; // still empty; check next tick
+                    continue;
                 }
+                RecvOutcome::Fail(e) => self.deliver_err(pr.tag, e),
+                RecvOutcome::Data(k) => self.deliver_got(&pr, &scratch, k),
+                RecvOutcome::Eof => self.deliver_got(&pr, &scratch, 0),
+            };
+            self.pending_reads.remove(i);
+            if !sent {
+                return false;
             }
         }
         true
+    }
+
+    /// The answer of a held read that got `k` bytes, in `scratch` or in the ring.
+    fn deliver_got(&mut self, pr: &PendingRead, scratch: &[u8], k: usize) -> bool {
+        match pr.into {
+            ReadInto::Reply(_) => self.deliver_read(pr.tag, &scratch[..k]),
+            ReadInto::Ring(_) => self.deliver_weftio(pr.tag, k as u32),
+        }
     }
 
     /// Build + send the held Rread for a now-ready blocking data read. False when
@@ -5557,37 +5371,37 @@ impl Conn {
         }
     }
 
-    /// Any blocking data read is parked (the serve loop clamps its poll delay to
-    /// the floor so RX-driven completion stays prompt -- RX arrives on the NIC,
-    /// not a pollable 9P fd, so only a timeout-driven net.poll catches it).
-    pub fn has_pending_reads(&self) -> bool {
-        !self.pending_reads.is_empty()
-    }
-
-    /// Complete any blocking weft `data` reads whose bytes arrived (Weft-6b-3,
-    /// RX): recv IN PLACE into the flow's shared ring + send the held Rweftio
-    /// (the byte count). False when a reply cannot be built (tear the connection down). The
-    /// weft twin of poll_data -- register-then-observe holds the same way (net.poll
-    /// runs before this pass, and netd is single-threaded, so no readiness edge is
-    /// lost between h_weftio's empty dequeue and the park).
-    pub fn poll_weftio(&mut self, net: &mut Net) -> bool {
+    /// Answer the writes that found no room and now do, those of one conversation in
+    /// the order they came. False when a reply cannot be built.
+    pub fn poll_writes(&mut self, net: &mut Net) -> bool {
         let mut i = 0;
-        while i < self.pending_weftio.len() {
-            let pw = self.pending_weftio[i];
-            match weft_recv_into_ring(net, pw.slot_n, pw.off, pw.len) {
-                RecvOutcome::WouldBlock => i += 1, // still empty; check next tick
-                RecvOutcome::Data(k) => {
-                    self.pending_weftio.remove(i);
-                    if !self.deliver_weftio(pw.tag, k as u32) {
-                        return false;
-                    }
+        while i < self.pending_writes.len() && !self.held_up() {
+            let w = &self.pending_writes[i];
+            let mut before = self.pending_writes[..i].iter();
+            let put = match w.ends {
+                Some((from, to)) => net.udp_out(w.slot_n, from, to, &w.body),
+                None if before.any(|b| b.slot_n == w.slot_n) => Put::Full(None),
+                None => net.data_put(w.slot_n, &w.body, w.ask, true),
+            };
+            let r = match put {
+                Put::Full(_) => {
+                    i += 1;
+                    continue;
                 }
-                RecvOutcome::Eof => {
-                    self.pending_weftio.remove(i);
-                    if !self.deliver_weftio(pw.tag, 0) {
-                        return false;
-                    }
-                }
+                Put::Taken(_) if w.ends.is_some() => Ok(w.count),
+                Put::Taken(k) => Ok(k as u32),
+                Put::Fail(e) => Err(e),
+            };
+            let tag = self.pending_writes.remove(i).tag;
+            self.out_buf.clear();
+            self.out_buf.resize(SRV_MSIZE_USIZE, 0);
+            let built = match r {
+                Ok(count) => p9::build_rwrite(&mut self.out_buf, tag, count),
+                Err(e) => p9::build_rlerror(&mut self.out_buf, tag, e),
+            };
+            match built {
+                Ok(rlen) => self.send_all(rlen),
+                Err(()) => return false,
             }
         }
         true
@@ -5607,60 +5421,41 @@ impl Conn {
         }
     }
 
-    /// Any parked weft read clamps the serve-loop poll delay to the floor (RX
-    /// arrives on the NIC, not a pollable 9P fd) -- the same property as
-    /// has_pending_reads for the byte-copy stream.
-    pub fn has_pending_weftio(&self) -> bool {
-        !self.pending_weftio.is_empty()
-    }
-
-    /// Complete any deferred TCP `data` opens whose handshake has resolved (#257;
-    /// the serve-loop pass, called per-Conn after net.poll so a transition this
-    /// tick is visible). ESTABLISHED -> send the held Rlopen (the data stream is
-    /// now live); Failed (RST/reset/timeout-abort) -> send Rlerror; still Pending
-    /// past the deadline -> abort the socket + Rlerror ETIMEDOUT (so a SYN to an
-    /// unreachable host cannot hold the open forever). False when a reply cannot be
-    /// built (tear the connection down). Mirrors poll_data.
+    /// Answer the opens of `data` whose dial has ended (#257; the serve-loop pass,
+    /// called per-Conn after net.poll so a transition this tick is visible). False when
+    /// a reply cannot be built (tear the connection down). Mirrors poll_data.
     pub fn poll_connects(&mut self, net: &mut Net) -> bool {
         let mut i = 0;
-        while i < self.pending_connects.len() {
+        while i < self.pending_connects.len() && !self.held_up() {
             let pc = self.pending_connects[i];
-            match net.tcp_connect_state(pc.slot_n) {
-                ConnectState::Pending => {
-                    if net.now_ms() >= pc.deadline_ms {
-                        net.tcp_abort_connect(pc.slot_n);
-                        self.pending_connects.remove(i);
-                        if !self.deliver_connect_err(pc.tag, p9::E_TIMEDOUT) {
-                            return false;
-                        }
-                    } else {
-                        i += 1; // still handshaking; check next tick
-                    }
+            let sent = match net.data_open_verdict(pc.slot_n) {
+                DataOpen::Hold => {
+                    i += 1;
+                    continue;
                 }
-                ConnectState::Ready => {
-                    self.pending_connects.remove(i);
+                DataOpen::Refuse(e) => {
+                    let _ = net.take_error(pc.slot_n);
+                    self.deliver_err(pc.tag, e)
+                }
+                DataOpen::Open if net.tcp_idle(pc.slot_n) => {
+                    self.deliver_err(pc.tag, p9::E_CONNABORTED)
+                }
+                DataOpen::Open => {
+                    net.tcp_told(pc.slot_n);
                     let q = self.qid_of(net, pc.path);
-                    if !self.deliver_connect(pc.tag, &q) {
-                        return false;
-                    }
+                    self.deliver_open(pc.tag, &q)
                 }
-                ConnectState::Failed => {
-                    self.pending_connects.remove(i);
-                    // The #293 sweep runs first each tick and drops a stuck dial
-                    // at the SLOT's deadline, which is never later than this
-                    // open's -- so a timeout reaches here as Failed, not Pending.
-                    let e = net.dial_failure(pc.slot_n).unwrap_or(p9::E_CONNREFUSED);
-                    if !self.deliver_connect_err(pc.tag, e) {
-                        return false;
-                    }
-                }
+            };
+            self.pending_connects.remove(i);
+            if !sent {
+                return false;
             }
         }
         true
     }
 
-    /// Build + send the held Rlopen for a now-ESTABLISHED deferred data open.
-    fn deliver_connect(&mut self, tag: u16, qid: &p9::Qid) -> bool {
+    /// Build + send a held Rlopen.
+    fn deliver_open(&mut self, tag: u16, qid: &p9::Qid) -> bool {
         self.out_buf.clear();
         self.out_buf.resize(SRV_MSIZE_USIZE, 0);
         match p9::build_rlopen(&mut self.out_buf, tag, qid, 0) {
@@ -5672,8 +5467,8 @@ impl Conn {
         }
     }
 
-    /// Build + send the held Rlerror for a failed/timed-out deferred data open.
-    fn deliver_connect_err(&mut self, tag: u16, code: u32) -> bool {
+    /// Build + send the Rlerror of a held request.
+    fn deliver_err(&mut self, tag: u16, code: u32) -> bool {
         self.out_buf.clear();
         self.out_buf.resize(SRV_MSIZE_USIZE, 0);
         match p9::build_rlerror(&mut self.out_buf, tag, code) {
@@ -5683,10 +5478,6 @@ impl Conn {
             }
             Err(()) => false,
         }
-    }
-
-    pub fn has_pending_connects(&self) -> bool {
-        !self.pending_connects.is_empty()
     }
 
     /// Complete any held readiness arms whose socket now satisfies the mask
@@ -5700,7 +5491,7 @@ impl Conn {
     /// and the park (the poll_data/poll_dns reasoning).
     pub fn poll_ready(&mut self, net: &mut Net) -> bool {
         let mut i = 0;
-        while i < self.pending_ready.len() {
+        while i < self.pending_ready.len() && !self.held_up() {
             let pr = self.pending_ready[i];
             let revents = net.check_ready(pr.slot_n, pr.mask);
             if revents != 0 {
@@ -5714,13 +5505,6 @@ impl Conn {
             }
         }
         true
-    }
-
-    /// Any readiness arm is held (the serve loop clamps its poll
-    /// delay to the floor so a socket transition driven by NIC RX -- not a
-    /// pollable 9P fd -- completes the held readiness read promptly).
-    pub fn has_pending_ready(&self) -> bool {
-        !self.pending_ready.is_empty()
     }
 
     /// Whether the cs/dns session for `fid` currently holds a deferred (in-flight)
@@ -5781,65 +5565,35 @@ impl Conn {
     /// (the serve() loop calls this before removing a dead Conn), so a session
     /// teardown frees any connections only this session held open.
     pub fn teardown(&mut self, net: &mut Net) {
-        // Drop any deferred accepts this session held (their held Rlopens die
-        // with the connection) before unref'ing its fids.
-        net.cancel_accepts_for_conn(self.handle);
-        for slot in self.fids.iter_mut() {
-            if let Some(f) = slot.take() {
-                if let Some(n) = path_conn_n(f.path) {
-                    net.slot_unref(n);
-                }
-            }
-        }
-        self.query_clear_all(net); // free cs/dns sessions + cancel queries (net-4b)
-        self.pending_reads.clear(); // the held Rreads die with the connection (net-6a)
-        self.pending_ready.clear(); // ... and the held readiness arms (net-6b)
-        self.pending_weftio.clear(); // ... and the held weft Rweftios (Weft-6b-3)
-        self.pending_connects.clear(); // ... and the held connect Rlopens (#257)
-    }
-
-    fn fid_find(&self, fid: u32) -> Option<usize> {
-        self.fids
-            .iter()
-            .position(|f| matches!(f, Some(e) if e.fid == fid))
+        self.drop_all_fids(net);
     }
 
     /// Bind `fid` -> `path`. Adjusts connection refs: refs the NEW connection
     /// first, then unrefs the OLD (so a within-connection rebind never transits
-    /// refs==0 and frees the slot out from under the fid). Returns false only if
-    /// the fid table is full (a fresh bind with no free slot).
+    /// refs==0 and frees the slot out from under the fid). False if the table is full.
     fn fid_set(&mut self, net: &mut Net, fid: u32, path: u64, opened: bool) -> bool {
-        if let Some(i) = self.fid_find(fid) {
-            let old = self.fids[i].unwrap().path;
-            if let Some(n) = path_conn_n(path) {
-                net.slot_ref(n);
-            }
-            self.fids[i] = Some(Fid { fid, path, opened });
-            if let Some(n) = path_conn_n(old) {
-                net.slot_unref(n);
-            }
-            return true;
+        if self.fids.len() >= MAX_FIDS && !self.fids.contains_key(&fid) {
+            return false;
         }
-        if let Some(i) = self.fids.iter().position(|f| f.is_none()) {
-            if let Some(n) = path_conn_n(path) {
-                net.slot_ref(n);
-            }
-            self.fids[i] = Some(Fid { fid, path, opened });
-            return true;
+        if let Some(n) = path_conn_n(path) {
+            net.slot_ref(n);
         }
-        false
+        let old = self.fids.insert(fid, Fid { path, opened });
+        if let Some(n) = old.and_then(|f| path_conn_n(f.path)) {
+            net.slot_unref(n);
+        }
+        true
     }
 
     fn fid_clunk(&mut self, net: &mut Net, fid: u32) -> bool {
-        if let Some(i) = self.fid_find(fid) {
-            let f = self.fids[i].take().unwrap();
+        if let Some(f) = self.fids.remove(&fid) {
             // Cancel any deferred accept this fid held: clunking the half-open
             // listen fid must not strand its PendingAccept (net-3d F1).
             net.cancel_accept_fid(self.handle, fid);
             self.query_drop(net, fid); // free cs/dns session + cancel query (net-4b)
+            self.pending_writes.retain(|w| w.fid != fid);
             self.pending_reads.retain(|pr| pr.fid != fid); // drop blocked reads (net-6a)
             self.pending_ready.retain(|pr| pr.fid != fid); // drop readiness arms (net-6b)
-            self.pending_weftio.retain(|pw| pw.fid != fid); // drop blocked weft reads (Weft-6b-3)
             self.pending_connects.retain(|pc| pc.fid != fid); // drop deferred connects (#257)
             if let Some(n) = path_conn_n(f.path) {
                 net.slot_unref(n);
@@ -5849,13 +5603,59 @@ impl Conn {
         false
     }
 
-    /// Read available bytes and dispatch every COMPLETE 9P frame. Returns false
+    /// Whether a request is held here until the network answers it.
+    pub fn holds(&self) -> bool {
+        !self.pending_reads.is_empty()
+            || !self.pending_writes.is_empty()
+            || !self.pending_ready.is_empty()
+            || !self.pending_connects.is_empty()
+            || self.queries.iter().any(|q| q.deferred.is_some())
+    }
+
+    /// Answer the held requests whose time has come, kind by kind and those of one kind in the
+    /// order they came, while the peer has room. The next pass goes on with the kind after the
+    /// last, so none waits for ever behind another. False when a reply cannot be built (tear
+    /// the connection down).
+    pub fn answer_held(&mut self, net: &mut Net) -> bool {
+        const KINDS: [fn(&mut Conn, &mut Net) -> bool; 5] = [
+            Conn::poll_dns,
+            Conn::poll_data,
+            Conn::poll_writes,
+            Conn::poll_ready,
+            Conn::poll_connects,
+        ];
+        for _ in 0..KINDS.len() {
+            if self.held_up() {
+                break;
+            }
+            let kind = self.next_kind;
+            self.next_kind = (kind + 1) % KINDS.len();
+            if !KINDS[kind](self, net) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Go on with this peer, which has requests for us or room for more of ours: send what is
+    /// left of the last answers, and no more in this call, for the held requests have their
+    /// turn before new ones; or answer every COMPLETE 9P frame. Returns false
     /// to close the connection (EOF, read error, framing violation, or a reply
     /// that cannot be built). A peer gone still has its requests run, its replies
     /// dropped (send_all), until the read finds its end. One
     /// `t_read` per call (the caller re-enters via the poll loop), so a partial
     /// frame waits for the next readable event rather than blocking mid-frame.
     pub fn service(&mut self, net: &mut Net) -> bool {
+        if self.held_up() {
+            self.send_more();
+            return true;
+        }
+        if !self.serve_frames(net) {
+            return false;
+        }
+        if self.held_up() {
+            return true;
+        }
         let cur = self.in_buf.len();
         if cur >= SRV_MSIZE_USIZE {
             // A full msize buffered with no complete frame -> oversized/malformed.
@@ -5865,35 +5665,56 @@ impl Conn {
         self.in_buf.resize(cur + want, 0);
         let n =
             unsafe { libthyla_rs::t_read(self.handle, self.in_buf.as_mut_ptr().add(cur), want) };
-        if n <= 0 {
-            self.in_buf.truncate(cur);
-            return false; // EOF (0) or error (<0): tear the connection down.
+        self.in_buf.truncate(cur + n.max(0) as usize);
+        if n == -(p9::E_AGAIN as i64) {
+            return true;
         }
-        self.in_buf.truncate(cur + n as usize);
+        // EOF (0) or error (<0): tear the connection down.
+        n > 0 && self.serve_frames(net)
+    }
 
-        loop {
-            if self.in_buf.len() < p9::P9_HDR_LEN {
-                return true; // need more header bytes
-            }
-            let hdr = match p9::peek_header(&self.in_buf) {
-                Ok(h) => h,
-                Err(_) => return false,
+    /// Answer the whole requests that are here, up to the one whose answer the peer has no
+    /// room for. False on a framing violation or an answer that cannot be built.
+    fn serve_frames(&mut self, net: &mut Net) -> bool {
+        while !self.held_up() {
+            let hdr = match self.request() {
+                Ok(Some(hdr)) => hdr,
+                Ok(None) => break,
+                Err(()) => return false,
             };
-            let size = hdr.size as usize;
-            if !(p9::P9_HDR_LEN..=SRV_MSIZE_USIZE).contains(&size) {
-                return false; // framing violation
-            }
-            if self.in_buf.len() < size {
-                return true; // incomplete frame; wait for more
-            }
-            let frame: Vec<u8> = self.in_buf[..size].to_vec();
+            let rest = self.in_buf.split_off(hdr.size as usize);
+            let frame = core::mem::replace(&mut self.in_buf, rest);
             match self.dispatch(net, &frame, hdr) {
                 Disp::Fatal => return false, // unrecoverable build failure
                 Disp::Deferred => {}         // reply held (a blocking listen open)
                 Disp::Reply(rlen) => self.send_all(rlen),
             }
-            self.in_buf.drain(..size);
         }
+        true
+    }
+
+    /// The first request that is here, if it is here whole. An error for bytes that are none.
+    fn request(&self) -> Result<Option<p9::Header>, ()> {
+        if self.in_buf.len() < p9::P9_HDR_LEN {
+            return Ok(None);
+        }
+        let hdr = p9::peek_header(&self.in_buf).map_err(|_| ())?;
+        let size = hdr.size as usize;
+        if !(p9::P9_HDR_LEN..=SRV_MSIZE_USIZE).contains(&size) {
+            return Err(());
+        }
+        Ok((self.in_buf.len() >= size).then_some(hdr))
+    }
+
+    /// Whether there is something to answer without another read: what the peer had no room
+    /// for the answers of. No poll tells of it, its bytes are here already.
+    pub fn has_request(&self) -> bool {
+        !self.held_up() && !matches!(self.request(), Ok(None))
+    }
+
+    /// The peer has not taken the last answers yet: wait for room, not for requests.
+    pub fn held_up(&self) -> bool {
+        !self.unsent.is_empty()
     }
 
     fn dispatch(&mut self, net: &mut Net, tmsg: &[u8], hdr: p9::Header) -> Disp {
@@ -5902,7 +5723,7 @@ impl Conn {
         self.out_buf.resize(SRV_MSIZE_USIZE, 0);
         let r = match hdr.mtype {
             p9::P9_TVERSION => self.h_version(net, tmsg, tag),
-            p9::P9_TATTACH => self.h_attach(tmsg, tag),
+            p9::P9_TATTACH => self.h_attach(net, tmsg, tag),
             p9::P9_TWALK => self.h_walk(net, tmsg, tag),
             p9::P9_TLOPEN => self.h_lopen(net, tmsg, tag),
             p9::P9_TREAD => self.h_read(net, tmsg, tag),
@@ -5940,58 +5761,62 @@ impl Conn {
     /// the next pass's accepts, so no inbound call goes to a peer that cannot take it.
     pub fn hung_up(&mut self, net: &mut Net) {
         self.gone = true;
+        self.unsent.clear();
         net.cancel_accepts_for_conn(self.handle);
     }
 
-    /// Write `rlen` bytes from out_buf to the 9P connection, unless its peer is
-    /// gone. A write fails once the peer hung up (EPIPE); what it sent before still
-    /// runs, as Plan 9's lib9p serves each request it read before EOF, and the read
-    /// finds the end after it. Used by the inline replies and every held one.
+    /// Send `rlen` bytes of out_buf to the peer, now or as it makes room, unless it is gone.
+    /// A write fails once the peer hung up (EPIPE); what it sent before still runs, as Plan
+    /// 9's lib9p serves each request it read before EOF, and the read finds the end after
+    /// it. Used by the inline replies and every held one.
     fn send_all(&mut self, rlen: usize) {
-        let mut sent = 0usize;
-        while sent < rlen && !self.gone {
-            let w = unsafe {
-                libthyla_rs::t_write(self.handle, self.out_buf.as_ptr().add(sent), rlen - sent)
-            };
-            if w <= 0 {
-                self.gone = true;
-            } else {
-                sent += w as usize;
-            }
+        if self.gone {
+            return;
         }
+        self.unsent.extend_from_slice(&self.out_buf[..rlen]);
+        self.send_more();
     }
 
-    /// Deliver a completed accept (called from the serve loop): rebind the
-    /// blocked listen fid onto the accepted connection's ctl -- the refcount
-    /// moves from the listener to the new connection -- and send the held
-    /// Rlopen, unblocking the client's open(). False when the reply cannot be
-    /// built (tear the connection down).
+    fn send_more(&mut self) {
+        let mut sent = 0usize;
+        while sent < self.unsent.len() {
+            let b = &self.unsent[sent..];
+            let w = unsafe { libthyla_rs::t_write(self.handle, b.as_ptr(), b.len()) };
+            if w == -(p9::E_AGAIN as i64) {
+                break;
+            }
+            if w <= 0 {
+                self.gone = true;
+                self.unsent.clear();
+                return;
+            }
+            sent += w as usize;
+        }
+        self.unsent.drain(..sent);
+    }
+
+    /// Deliver the end of a held listen open (called from the serve loop): rebind the
+    /// blocked listen fid onto the accepted connection's ctl -- the refcount moves from
+    /// the listener to the new connection -- and send the held Rlopen, or say why there
+    /// is no call. False when the reply cannot be built (tear the connection down).
     pub fn complete_accept(&mut self, net: &mut Net, d: AcceptDone) -> bool {
+        let m = match d.new_n {
+            Ok(m) => m,
+            Err(e) => return self.deliver_err(d.tag, e),
+        };
         // The listen fid must still exist: it is bound to /net/tcp/N/listen and
         // refs the listener, so a clunk cannot remove it while the accept is
         // pending, and a Tversion reset would have cancelled the pending entry.
         // If it somehow vanished, the mint is unowned -> free it.
-        if self.fid_find(d.fid).is_none() {
-            net.free_orphan_mint(d.new_n);
+        if !self.fids.contains_key(&d.fid) {
+            net.free_orphan_mint(m);
             return true;
         }
-        // Rebind onto M's ctl (refs M, unrefs the listener). The fid exists, so
-        // fid_set takes the existing-slot path and cannot fail.
-        let _ = self.fid_set(net, d.fid, d.ctl_qid_path, true);
-        let q = p9::Qid {
-            kind: p9::P9_QTFILE,
-            version: 0,
-            path: d.ctl_qid_path,
-        };
-        self.out_buf.clear();
-        self.out_buf.resize(SRV_MSIZE_USIZE, 0);
-        match p9::build_rlopen(&mut self.out_buf, d.tag, &q, 0) {
-            Ok(rlen) => {
-                self.send_all(rlen);
-                true
-            }
-            Err(()) => false,
-        }
+        // The fid exists, so fid_set cannot fail.
+        let ctl = make_conn(PROTO_TCP, m, FK_CTL);
+        let _ = self.fid_set(net, d.fid, ctl, true);
+        let qid = self.qid_of(net, ctl);
+        self.deliver_open(d.tag, &qid)
     }
 
     fn err(&mut self, tag: u16, code: u32) -> Result<usize, ()> {
@@ -5999,15 +5824,15 @@ impl Conn {
     }
 
     fn qid_of(&self, net: &Net, path: u64) -> p9::Qid {
-        // net-6b-2b: mark the per-connection `ready` file QTPOLL so the kernel
-        // dev9p.poll probes it (a regular file is POSIX always-ready; only a
-        // readiness file is probed). This is the central qid builder -- h_walk
+        // net-6b-2b: mark the per-connection `data` and `ready` files QTPOLL so the
+        // kernel's dev9p.poll asks them (a regular file is POSIX always-ready) and
+        // sends them the marks of NET-DESIGN 3.5. This is the central qid builder -- h_walk
         // (Rwalk qids), h_lopen (non-clone Rlopen qid), and h_getattr all route
         // through it, so the kernel's CACHED qid (set on walk + open) carries the
         // bit. P9_QTPOLL == 0x01 (additive; unmarked files unaffected).
         let kind = if net.is_dir(path) {
             p9::P9_QTDIR
-        } else if is_conn(path) && conn_filekind(path) == FK_READY {
+        } else if is_conn(path) && matches!(conn_filekind(path), FK_DATA | FK_READY) {
             p9::P9_QTFILE | p9::P9_QTPOLL
         } else {
             p9::P9_QTFILE
@@ -6015,7 +5840,7 @@ impl Conn {
         p9::Qid {
             kind,
             version: 0,
-            path,
+            path: net.seen(path),
         }
     }
 
@@ -6039,25 +5864,23 @@ impl Conn {
         p9::build_rversion(&mut self.out_buf, tag, negotiated, ver)
     }
 
+    /// Let go of every fid and of every request held on one: at a teardown, and at a
+    /// Tversion, which starts the session over.
     fn drop_all_fids(&mut self, net: &mut Net) {
-        // A Tversion resets all session state -- abandon any deferred accepts
-        // this connection held (their held Rlopens are dropped) too.
         net.cancel_accepts_for_conn(self.handle);
-        for slot in self.fids.iter_mut() {
-            if let Some(f) = slot.take() {
-                if let Some(n) = path_conn_n(f.path) {
-                    net.slot_unref(n);
-                }
+        for f in core::mem::take(&mut self.fids).into_values() {
+            if let Some(n) = path_conn_n(f.path) {
+                net.slot_unref(n);
             }
         }
-        self.query_clear_all(net); // a Tversion also resets cs/dns sessions (net-4b)
-        self.pending_reads.clear(); // ... and drops any blocked data reads (net-6a)
-        self.pending_ready.clear(); // ... and any held readiness arms (net-6b)
-        self.pending_weftio.clear(); // ... and any blocked weft reads (Weft-6b-3)
-        self.pending_connects.clear(); // ... and any deferred connect opens (#257)
+        self.query_clear_all(net);
+        self.pending_writes.clear();
+        self.pending_reads.clear();
+        self.pending_ready.clear();
+        self.pending_connects.clear();
     }
 
-    fn h_attach(&mut self, tmsg: &[u8], tag: u16) -> Result<usize, ()> {
+    fn h_attach(&mut self, net: &mut Net, tmsg: &[u8], tag: u16) -> Result<usize, ()> {
         if !self.version_done {
             return self.err(tag, p9::E_PROTO);
         }
@@ -6073,17 +5896,10 @@ impl Conn {
             // would let a later op address it as a real fid.
             return self.err(tag, p9::E_INVAL);
         }
-        // The root is a static node (no connection ref); bind directly.
-        if self.fid_find(a.fid).is_some() {
+        if self.fids.contains_key(&a.fid) {
             return self.err(tag, p9::E_INVAL);
         }
-        if let Some(i) = self.fids.iter().position(|f| f.is_none()) {
-            self.fids[i] = Some(Fid {
-                fid: a.fid,
-                path: P_ROOT,
-                opened: false,
-            });
-        } else {
+        if !self.fid_set(net, a.fid, P_ROOT, false) {
             return self.err(tag, p9::E_NOMEM);
         }
         let q = p9::Qid {
@@ -6099,18 +5915,16 @@ impl Conn {
             Ok(a) => a,
             Err(_) => return self.err(tag, p9::E_PROTO),
         };
-        let src = match self.fid_find(a.fid) {
-            Some(i) => i,
-            None => return self.err(tag, p9::E_BADF),
+        let Some(&src_fid) = self.fids.get(&a.fid) else {
+            return self.err(tag, p9::E_BADF);
         };
-        let src_fid = self.fids[src].unwrap();
         if src_fid.opened {
             return self.err(tag, p9::E_PROTO); // 9P forbids walking from an opened fid
         }
         if a.newfid == p9::P9_NOFID {
             return self.err(tag, p9::E_INVAL); // newfid must be a real fid to bind
         }
-        if a.newfid != a.fid && self.fid_find(a.newfid).is_some() {
+        if a.newfid != a.fid && self.fids.contains_key(&a.newfid) {
             return self.err(tag, p9::E_INVAL); // newfid already in use
         }
 
@@ -6146,11 +5960,9 @@ impl Conn {
             Ok(a) => a,
             Err(_) => return self.err(tag, p9::E_PROTO),
         };
-        let i = match self.fid_find(a.fid) {
-            Some(i) => i,
-            None => return self.err(tag, p9::E_BADF),
+        let Some(&f) = self.fids.get(&a.fid) else {
+            return self.err(tag, p9::E_BADF);
         };
-        let f = self.fids[i].unwrap();
         if f.opened {
             return self.err(tag, p9::E_PROTO);
         }
@@ -6169,7 +5981,7 @@ impl Conn {
                 // reset at the teardown, though another listener could have had it.
                 return self.err(tag, p9::E_IO);
             }
-            if net.slot_listen_ep(n).is_none() {
+            if !net.tcp_listens(n) {
                 return self.err(tag, p9::E_INVAL); // not announced -> cannot listen
             }
             if !net.register_accept(self.handle, tag, a.fid, n) {
@@ -6181,11 +5993,32 @@ impl Conn {
             // separately by fid_clunk -> cancel_accept_fid. complete_accept's
             // fid_set rebinds this fid onto the accepted ctl (fid_set ignores
             // opened), so the busy mark does not block the legitimate completion.
-            if let Some(slot) = self.fids[i].as_mut() {
-                slot.opened = true;
-            }
+            self.fids.insert(a.fid, Fid { opened: true, ..f });
             self.defer = true; // dispatch emits no reply for this frame
             return Ok(0); // the 0 is ignored (defer is set)
+        }
+
+        // `accept` and `socket`, for BSD sockets (NET-DESIGN 3.6): one open gives the
+        // new conversation's `data`, so its caller never holds half of a socket.
+        if is_conn(f.path) && conn_filekind(f.path) == FK_ACCEPT {
+            if self.gone {
+                return self.err(tag, p9::E_IO); // as for `listen`
+            }
+            return match net.tcp_accept_now(conn_n(f.path)) {
+                Ok(m) => self.open_data(net, a.fid, tag, PROTO_TCP, m),
+                Err(e) => self.err(tag, e),
+            };
+        }
+        let made = match f.path {
+            P_TCP_SOCKET => Some((PROTO_TCP, net.tcp_clone())),
+            P_UDP_SOCKET => Some((PROTO_UDP, net.udp_clone())),
+            _ => None,
+        };
+        if let Some((proto, n)) = made {
+            return match n {
+                Some(n) => self.open_data(net, a.fid, tag, proto, n),
+                None => self.err(tag, p9::E_NOBUFS),
+            };
         }
 
         // The Plan 9 clone idiom: opening `clone` (TCP or UDP) MINTS a connection
@@ -6213,11 +6046,13 @@ impl Conn {
             let q = self.qid_of(net, ctl);
             match p9::build_rlopen(&mut self.out_buf, tag, &q, 0) {
                 Ok(len) => {
-                    self.fids[i] = Some(Fid {
-                        fid: a.fid,
-                        path: ctl,
-                        opened: true,
-                    });
+                    self.fids.insert(
+                        a.fid,
+                        Fid {
+                            path: ctl,
+                            opened: true,
+                        },
+                    );
                     Ok(len)
                 }
                 Err(()) => {
@@ -6226,48 +6061,63 @@ impl Conn {
                 }
             }
         } else {
-            // Opening a TCP `data` file on a still-connecting socket DEFERS the
-            // Rlopen until the handshake reaches ESTABLISHED (#257): the data
-            // stream is unusable while the socket is SynSent, and a real outbound
-            // connection has RTT, so an immediate Rlopen lets the client write
-            // into a SynSent socket (send fails). poll_connects sends the held
-            // Rlopen on ESTABLISHED (or Rlerror on failure/timeout). Loopback
-            // establishes within a poll -> resolves on the first poll. UDP/ICMP
-            // have no handshake (ConnectState::Ready), and an accepted TCP M is
-            // already ESTABLISHED -> both reply immediately below. A dial that has
+            // An open of `data` while the conversation dials is held until the dial
+            // ends (NET-DESIGN 3.6): poll_connects answers it. A dial that has
             // ALREADY failed is refused here, with the ecode poll_connects would
-            // have sent had the open arrived first.
-            let verdict = if is_conn(f.path) && conn_filekind(f.path) == FK_DATA {
+            // have sent had the open arrived first: the order of a RST and a Tlopen
+            // is a race, and the answer must not be.
+            let data = is_conn(f.path) && conn_filekind(f.path) == FK_DATA;
+            let verdict = if data {
                 net.data_open_verdict(conn_n(f.path))
             } else {
                 DataOpen::Open
             };
             if let DataOpen::Refuse(e) = verdict {
+                let _ = net.take_error(conn_n(f.path));
                 return self.err(tag, e);
             }
             if verdict == DataOpen::Hold {
                 if self.pending_connects.len() >= MAX_FIDS {
                     return self.err(tag, p9::E_NOMEM);
                 }
-                let mut nf = f;
-                nf.opened = true; // bind the data fid now; the Rlopen is held
-                self.fids[i] = Some(nf);
+                self.fids.insert(a.fid, Fid { opened: true, ..f });
                 self.pending_connects.push(PendingConnect {
                     fid: a.fid,
                     slot_n: conn_n(f.path),
                     tag,
                     path: f.path,
-                    deadline_ms: net.now_ms() + CONNECT_TIMEOUT_MS,
                 });
                 self.defer = true; // dispatch emits no reply for this frame
                 return Ok(0); // the 0 is ignored (defer is set)
             }
-            let mut nf = f;
-            nf.opened = true;
-            self.fids[i] = Some(nf);
+            if data {
+                net.tcp_told(conn_n(f.path));
+            }
+            self.fids.insert(a.fid, Fid { opened: true, ..f });
             let q = self.qid_of(net, f.path);
             p9::build_rlopen(&mut self.out_buf, tag, &q, 0)
         }
+    }
+
+    /// Answer the open of `fid` with `data` of the new conversation `n`, which has no
+    /// other owner.
+    fn open_data(
+        &mut self,
+        net: &mut Net,
+        fid: u32,
+        tag: u16,
+        proto: u64,
+        n: u32,
+    ) -> Result<usize, ()> {
+        let data = make_conn(proto, n, FK_DATA);
+        let q = self.qid_of(net, data);
+        let built = p9::build_rlopen(&mut self.out_buf, tag, &q, 0);
+        if built.is_ok() {
+            let _ = self.fid_set(net, fid, data, true); // the fid is there
+        } else {
+            net.free_orphan_mint(n);
+        }
+        built
     }
 
     fn h_read(&mut self, net: &mut Net, tmsg: &[u8], tag: u16) -> Result<usize, ()> {
@@ -6275,11 +6125,9 @@ impl Conn {
             Ok(a) => a,
             Err(_) => return self.err(tag, p9::E_PROTO),
         };
-        let i = match self.fid_find(a.fid) {
-            Some(i) => i,
-            None => return self.err(tag, p9::E_BADF),
+        let Some(&f) = self.fids.get(&a.fid) else {
+            return self.err(tag, p9::E_BADF);
         };
-        let f = self.fids[i].unwrap();
         if !f.opened {
             return self.err(tag, p9::E_PROTO);
         }
@@ -6291,23 +6139,45 @@ impl Conn {
         // from the socket's rx buffer. BLOCKING (net-6a): bytes return at once;
         // an empty-but-open socket DEFERS (park a PendingRead, poll_data sends
         // the held Rread when data arrives); EOF returns 0. A stream has no
-        // seekable offset, so the Tread offset is ignored.
-        if is_conn(f.path) && conn_filekind(f.path) == FK_DATA {
+        // seekable offset: the Tread's says what the read is for (NET-DESIGN 3.5).
+        let kind = if is_conn(f.path) {
+            conn_filekind(f.path)
+        } else {
+            FK_DIR
+        };
+        let asks_ready = kind == FK_READY || a.offset & p9::P9_DATA_READY != 0;
+        if kind == FK_DATA && !asks_ready {
             let n = conn_n(f.path);
+            let Some(ask) = p9::data_ask(a.offset) else {
+                return self.err(tag, p9::E_INVAL);
+            };
             let cap = (self.msize as usize)
                 .saturating_sub(p9::P9_HDR_LEN + 4)
                 .min(a.count as usize)
                 .min(DATA_CHUNK);
-            // A 0-count read returns 0 at once (POSIX); never park it -- a
-            // 0-length dequeue is Ok(0) even on a readable socket, which would
-            // otherwise look like WouldBlock and block forever.
+            if ask.ends {
+                let ends = net.ends(n);
+                return p9::build_rread(&mut self.out_buf, tag, &ends[..cap.min(ends.len())]);
+            }
+            // A read of no bytes never waits. With a mark it asks for the error that
+            // stands (NET-DESIGN 3.6): SO_ERROR.
             if cap == 0 {
-                return p9::build_rread(&mut self.out_buf, tag, &[]);
+                let asks = a.offset >= p9::P9_DATA_ASK;
+                return match asks.then(|| net.take_error(n)).flatten() {
+                    Some(e) => self.err(tag, e),
+                    None => p9::build_rread(&mut self.out_buf, tag, &[]),
+                };
             }
             // Heap scratch (a 32 KiB DATA_CHUNK stack array would overflow the
             // 256 KiB stack); cap-sized, one allocation per data Tread.
             let mut scratch = alloc::vec![0u8; cap];
-            match net.data_recv_outcome(n, &mut scratch[..cap]) {
+            let got = if self.read_waits(n) {
+                RecvOutcome::WouldBlock
+            } else {
+                net.data_take(n, &mut scratch[..cap], ask)
+            };
+            match got {
+                RecvOutcome::Fail(e) => return self.err(tag, e),
                 // Data now: the fast path -- a recv that finds bytes never blocks.
                 RecvOutcome::Data(k) => {
                     return p9::build_rread(&mut self.out_buf, tag, &scratch[..k])
@@ -6321,24 +6191,21 @@ impl Conn {
                 // parks; poll_data delivers the held Rread when bytes arrive (or
                 // 0 on EOF). Bounded per connection (#65 floor).
                 RecvOutcome::WouldBlock => {
-                    if net.slot_nonblock(n) {
+                    if ask.nowait || net.slot_nonblock(n) {
                         return self.err(tag, p9::E_AGAIN);
                     }
-                    if self.pending_reads.len() >= MAX_FIDS {
-                        return self.err(tag, p9::E_PROTO);
-                    }
-                    self.pending_reads.push(PendingRead {
+                    return self.hold_read(PendingRead {
                         fid: a.fid,
                         slot_n: n,
                         tag,
                         cap,
+                        into: ReadInto::Reply(ask),
                     });
-                    self.defer = true;
-                    return Ok(0); // ignored: dispatch returns Disp::Deferred
                 }
             }
         }
-        // The `ready` file (NET-DESIGN 12.2): the satisfied poll revents for the
+        // A readiness request, on `data` or on the `ready` file (NET-DESIGN 12.2):
+        // the satisfied poll revents for the
         // events in the Tread OFFSET, read WITHOUT consuming socket data, decided
         // by p9::ready_answer. A SNAPSHOT is answered at once, 0 included: it is
         // the kernel's only sample of the socket, so holding one would leave a
@@ -6346,7 +6213,7 @@ impl Conn {
         // if the socket is already ready, else held as a PendingReady until
         // poll_ready sees it ready -- a parked poller's wake, so a poll(POLLIN)
         // on a writable-but-empty socket waits for data, never busy-loops.
-        if is_conn(f.path) && conn_filekind(f.path) == FK_READY {
+        if asks_ready && matches!(kind, FK_DATA | FK_READY) {
             let n = conn_n(f.path);
             let level = |mask| net.check_ready(n, mask);
             return match p9::ready_answer(a.offset, a.count, self.msize, level) {
@@ -6356,8 +6223,9 @@ impl Conn {
                 }
                 p9::ReadyAnswer::Refuse(ecode) => self.err(tag, ecode),
                 p9::ReadyAnswer::Defer { mask, len } => {
-                    if self.pending_ready.len() >= MAX_FIDS {
-                        return self.err(tag, p9::E_PROTO);
+                    let same = self.pending_ready.iter().filter(|p| p.slot_n == n).count();
+                    if self.pending_ready.len() >= MAX_HELD || same >= MAX_HELD_ONE {
+                        return self.err(tag, p9::E_NOBUFS);
                     }
                     self.pending_ready.push(PendingReady {
                         fid: a.fid,
@@ -6404,16 +6272,30 @@ impl Conn {
         p9::build_rread(&mut self.out_buf, tag, &avail[..want])
     }
 
+    /// Whether a read of conversation `n` is held: what comes next is its, not a later one's.
+    fn read_waits(&self, n: u32) -> bool {
+        self.pending_reads.iter().any(|p| p.slot_n == n)
+    }
+
+    /// Hold a read until something comes, or say that too many are.
+    fn hold_read(&mut self, r: PendingRead) -> Result<usize, ()> {
+        let same = self.pending_reads.iter().filter(|p| p.slot_n == r.slot_n);
+        if self.pending_reads.len() >= MAX_HELD || same.count() >= MAX_HELD_ONE {
+            return self.err(r.tag, p9::E_NOBUFS);
+        }
+        self.pending_reads.push(r);
+        self.defer = true;
+        Ok(0) // ignored: dispatch returns Disp::Deferred
+    }
+
     fn h_readdir(&mut self, net: &mut Net, tmsg: &[u8], tag: u16) -> Result<usize, ()> {
         let a = match p9::parse_treaddir(tmsg) {
             Ok(a) => a,
             Err(_) => return self.err(tag, p9::E_PROTO),
         };
-        let i = match self.fid_find(a.fid) {
-            Some(i) => i,
-            None => return self.err(tag, p9::E_BADF),
+        let Some(&f) = self.fids.get(&a.fid) else {
+            return self.err(tag, p9::E_BADF);
         };
-        let f = self.fids[i].unwrap();
         if !f.opened {
             return self.err(tag, p9::E_PROTO);
         }
@@ -6442,7 +6324,7 @@ impl Conn {
             let q = p9::Qid {
                 kind: if is_dir { p9::P9_QTDIR } else { p9::P9_QTFILE },
                 version: 0,
-                path: child,
+                path: net.seen(child),
             };
             let dtype = if is_dir { p9::DT_DIR } else { p9::DT_REG };
             if let Ok(used) = p9::pack_dirent(&mut scratch, 0, &q, ord, dtype, name) {
@@ -6459,16 +6341,15 @@ impl Conn {
             Ok(f) => f,
             Err(_) => return self.err(tag, p9::E_PROTO),
         };
-        let i = match self.fid_find(fid) {
-            Some(i) => i,
-            None => return self.err(tag, p9::E_BADF),
+        let Some(&f) = self.fids.get(&fid) else {
+            return self.err(tag, p9::E_BADF);
         };
-        let f = self.fids[i].unwrap();
         let (mode, nlink, size) = if net.is_dir(f.path) {
             (DIR_MODE, 2u64, 0u64)
         } else {
             let m = match f.path {
-                P_TCP_CLONE | P_UDP_CLONE | P_ICMP_CLONE | P_CS | P_DNS | P_IPIFC_0_CTL => FILE_RW,
+                P_TCP_CLONE | P_UDP_CLONE | P_ICMP_CLONE | P_TCP_SOCKET | P_UDP_SOCKET | P_CS
+                | P_DNS | P_IPIFC_0_CTL => FILE_RW,
                 _ if is_conn(f.path) => match conn_filekind(f.path) {
                     // FK_LISTEN is opened ORDWR by the accept (net-3a): its fid is
                     // REBOUND onto the accepted connection's ctl (rw -- `shutdown`
@@ -6478,7 +6359,7 @@ impl Conn {
                     // It stays a plain file: accept reads the connection number
                     // from this fid, and a note unwinding that read would lose
                     // the connection it names.
-                    FK_CTL | FK_LISTEN => FILE_RW,
+                    FK_CTL | FK_LISTEN | FK_ACCEPT => FILE_RW,
                     FK_DATA => SOCK_RW,
                     _ => FILE_RO,
                 },
@@ -6488,10 +6369,16 @@ impl Conn {
             // Content of file_content -- report its true length so a stat is
             // accurate (a reader that loops to EOF is unaffected either way).
             let size = if f.path == P_SUMMARY {
-                net.render_summary().len() as u64
+                net.render_summary().len()
+            } else if is_conn(f.path)
+                && conn_filekind(f.path) == FK_DATA
+                && net.slot_proto(conn_n(f.path)) == Some(PROTO_TCP)
+            {
+                net.tcp_unread(conn_n(f.path))
             } else {
-                net.file_content(f.path).as_slice().len() as u64
+                net.file_content(f.path).as_slice().len()
             };
+            let size = size as u64;
             (m, 1u64, size)
         };
         // The security trio (mode/uid/gid) MUST be filled: the kernel's A-3
@@ -6540,9 +6427,9 @@ impl Conn {
         };
         net.cancel_accept_tag(self.handle, a.oldtag);
         self.cancel_dns_flush(net, a.oldtag); // net-4b: drop a deferred dns read
+        self.pending_writes.retain(|w| w.tag != a.oldtag);
         self.pending_reads.retain(|pr| pr.tag != a.oldtag); // net-6a: drop a blocked read
         self.pending_ready.retain(|pr| pr.tag != a.oldtag); // net-6b: drop a readiness arm
-        self.pending_weftio.retain(|pw| pw.tag != a.oldtag); // Weft-6b-3: drop a blocked weft read
         self.pending_connects.retain(|pc| pc.tag != a.oldtag); // #257: drop a deferred connect
         p9::build_rflush(&mut self.out_buf, tag)
     }
@@ -6562,13 +6449,8 @@ impl Conn {
             Ok(f) => f,
             Err(_) => return self.err(tag, p9::E_PROTO),
         };
-        let i = match self.fid_find(fid) {
-            Some(i) => i,
-            None => return self.err(tag, p9::E_BADF),
-        };
-        let f = match self.fids[i] {
-            Some(f) => f,
-            None => return self.err(tag, p9::E_BADF),
+        let Some(&f) = self.fids.get(&fid) else {
+            return self.err(tag, p9::E_BADF);
         };
         if !f.opened || !is_conn(f.path) || conn_filekind(f.path) != FK_DATA {
             return self.err(tag, p9::E_INVAL);
@@ -6601,13 +6483,8 @@ impl Conn {
             Err(_) => return self.err(tag, p9::E_PROTO),
         };
         // Resolve fid -> connection N (the same fail-closed gate as h_weft).
-        let i = match self.fid_find(req.fid) {
-            Some(i) => i,
-            None => return self.err(tag, p9::E_BADF),
-        };
-        let f = match self.fids[i] {
-            Some(f) => f,
-            None => return self.err(tag, p9::E_BADF),
+        let Some(&f) = self.fids.get(&req.fid) else {
+            return self.err(tag, p9::E_BADF);
         };
         if !f.opened || !is_conn(f.path) || conn_filekind(f.path) != FK_DATA {
             return self.err(tag, p9::E_INVAL);
@@ -6651,34 +6528,41 @@ impl Conn {
             // lift MUST keep the slot mapped across this raw read.
             let base = flow.ring_va as usize + geom.payload_off as usize + off;
             let payload: &[u8] = unsafe { core::slice::from_raw_parts(base as *const u8, len) };
-            return match net.data_put(n, payload) {
-                Ok(k) => p9::build_rweftio(&mut self.out_buf, tag, k as u32),
-                Err(e) => self.err(tag, e),
+            // No room is a count of 0 here: the ring's owner asks again.
+            let behind = self.pending_writes.iter().any(|w| w.slot_n == n);
+            let put = if behind {
+                Put::Full(None)
+            } else {
+                net.data_put(n, payload, p9::DataAsk::default(), false)
+            };
+            return match put {
+                Put::Taken(k) => p9::build_rweftio(&mut self.out_buf, tag, k as u32),
+                Put::Full(None) => p9::build_rweftio(&mut self.out_buf, tag, 0),
+                Put::Full(_) => self.err(tag, p9::E_NOBUFS),
+                Put::Fail(e) => self.err(tag, e),
             };
         }
         // RX (WEFT_DIR_READ): recv from the socket directly INTO the ring at
         // [off, off+len). Bytes now -> reply the count (already in the guest's
-        // shared mapping, zero-copy). An empty-but-open socket DEFERS (park a
-        // PendingWeftRead; poll_weftio recvs + replies when bytes arrive) -- a 0
-        // would look like EOF to the guest's recv() (the net-6a-1 distinction).
-        // EOF -> Rweftio(0).
-        match weft_recv_into_ring(net, n, req.off, req.len) {
+        // shared mapping, zero-copy). An empty-but-open socket DEFERS (poll_data
+        // recvs + replies when bytes arrive) -- a 0 would look like EOF to the
+        // guest's recv() (the net-6a-1 distinction). EOF -> Rweftio(0).
+        let got = if self.read_waits(n) {
+            RecvOutcome::WouldBlock
+        } else {
+            weft_recv_into_ring(net, n, req.off, req.len)
+        };
+        match got {
             RecvOutcome::Data(k) => p9::build_rweftio(&mut self.out_buf, tag, k as u32),
             RecvOutcome::Eof => p9::build_rweftio(&mut self.out_buf, tag, 0),
-            RecvOutcome::WouldBlock => {
-                if self.pending_weftio.len() >= MAX_FIDS {
-                    return self.err(tag, p9::E_PROTO);
-                }
-                self.pending_weftio.push(PendingWeftRead {
-                    fid: req.fid,
-                    slot_n: n,
-                    tag,
-                    off: req.off,
-                    len: req.len,
-                });
-                self.defer = true;
-                Ok(0) // ignored: dispatch returns Disp::Deferred
-            }
+            RecvOutcome::Fail(e) => self.err(tag, e),
+            RecvOutcome::WouldBlock => self.hold_read(PendingRead {
+                fid: req.fid,
+                slot_n: n,
+                tag,
+                cap: len,
+                into: ReadInto::Ring(req.off),
+            }),
         }
     }
 
@@ -6687,11 +6571,9 @@ impl Conn {
             Ok(a) => a,
             Err(_) => return self.err(tag, p9::E_PROTO),
         };
-        let i = match self.fid_find(a.fid) {
-            Some(i) => i,
-            None => return self.err(tag, p9::E_BADF),
+        let Some(&f) = self.fids.get(&a.fid) else {
+            return self.err(tag, p9::E_BADF);
         };
-        let f = self.fids[i].unwrap();
         if !f.opened {
             return self.err(tag, p9::E_PROTO);
         }
@@ -6730,9 +6612,44 @@ impl Conn {
         match conn_filekind(f.path) {
             FK_CTL => self.ctl_write(net, n, a.data, a.count, tag),
             FK_DATA => {
-                match net.data_put(n, a.data) {
-                    Ok(k) => p9::build_rwrite(&mut self.out_buf, tag, k as u32),
-                    Err(e) => self.err(tag, e),
+                let Some(ask) = p9::data_ask(a.offset).filter(|q| !q.peek && !q.ends) else {
+                    return self.err(tag, p9::E_INVAL);
+                };
+                let wait = !(ask.nowait || net.slot_nonblock(n));
+                // A stream's bytes do not overtake those of a write that waits.
+                let stream = net.slot_proto(n) == Some(PROTO_TCP) && !ask.addr;
+                let behind = stream && self.pending_writes.iter().any(|w| w.slot_n == n);
+                let put = if behind {
+                    Put::Full(None)
+                } else {
+                    net.data_put(n, a.data, ask, wait)
+                };
+                match put {
+                    Put::Taken(k) => p9::build_rwrite(&mut self.out_buf, tag, k as u32),
+                    Put::Fail(e) => self.err(tag, e),
+                    Put::Full(_) if !wait => self.err(tag, p9::E_AGAIN),
+                    Put::Full(_)
+                        if self.pending_writes.len() >= MAX_FIDS
+                            || self.pending_writes.iter().filter(|w| w.slot_n == n).count()
+                                >= MAX_HELD_WRITES_ONE =>
+                    {
+                        self.err(tag, p9::E_NOBUFS)
+                    }
+                    Put::Full(ends) => {
+                        let header = ask.addr || net.slots[n as usize].headers;
+                        let skip = if header { dgram::Header::LEN } else { 0 };
+                        self.pending_writes.push(PendingWrite {
+                            fid: a.fid,
+                            slot_n: n,
+                            tag,
+                            ends,
+                            ask,
+                            body: a.data[skip..].to_vec(),
+                            count: a.count,
+                        });
+                        self.defer = true;
+                        Ok(0) // ignored: dispatch returns Disp::Deferred
+                    }
                 }
             }
             // local/remote/status/err are read-only.
@@ -6741,9 +6658,8 @@ impl Conn {
     }
 
     /// Parse + apply one `ctl` command (section 3.3). On success the whole write
-    /// is consumed (Rwrite count). connect/hangup (net-2c-2) + announce (net-3a)
-    /// are live; bind/keepalive/ttl/tos are the options surface (net-4+), rejected
-    /// honestly (EOPNOTSUPP) rather than silently accepted.
+    /// is consumed (Rwrite count). keepalive/ttl/tos are the options surface (net-4+),
+    /// rejected honestly (EOPNOTSUPP) rather than silently accepted.
     fn ctl_write(
         &mut self,
         net: &mut Net,
@@ -6771,20 +6687,42 @@ impl Conn {
                         None => return self.err(tag, p9::E_INVAL),
                     }
                 } else {
-                    match parse_dial(arg) {
-                        Some((ip, port)) => net.ctl_connect(n, ip, port),
-                        None => return self.err(tag, p9::E_INVAL),
+                    match (parse_dial(arg), it.next().map(parse_local)) {
+                        (None, _) | (_, Some(None)) => return self.err(tag, p9::E_INVAL),
+                        (Some((ip, port)), local) => net.dial_from(n, ip, port, local.flatten()),
                     }
                 };
                 match r {
                     Ok(()) => p9::build_rwrite(&mut self.out_buf, tag, count),
-                    Err(()) => self.err(tag, p9::E_INVAL),
+                    Err(e) => self.err(tag, e),
+                }
+            }
+            b"announce" | b"disconnect" | b"headers" if net.slot_proto(n) == Some(PROTO_UDP) => {
+                let r = match (verb, parse_local(it.next().unwrap_or(b"*"))) {
+                    (b"announce", Some(at)) => net.udp_verb(n, |t, host| t.announce(n, at, host)),
+                    (b"announce", None) => Err(p9::E_INVAL),
+                    (b"disconnect", _) => net.udp_verb(n, |t, _| {
+                        t.disconnect(n);
+                        Ok(())
+                    }),
+                    _ => {
+                        net.slots[n as usize].headers = true;
+                        Ok(())
+                    }
+                };
+                match r {
+                    Ok(()) => p9::build_rwrite(&mut self.out_buf, tag, count),
+                    Err(e) => self.err(tag, e),
                 }
             }
             b"hangup" => {
                 net.ctl_hangup(n);
                 p9::build_rwrite(&mut self.out_buf, tag, count)
             }
+            b"shutdown" => match net.ctl_shutdown(n, it.next()) {
+                Ok(()) => p9::build_rwrite(&mut self.out_buf, tag, count),
+                Err(e) => self.err(tag, e),
+            },
             b"nonblock" => {
                 // #52: toggle nonblocking-read mode for this connection. `nonblock 1`
                 // (or bare `nonblock`) sets it; `nonblock 0` clears. An empty-but-open
@@ -6800,21 +6738,23 @@ impl Conn {
                 }
                 p9::build_rwrite(&mut self.out_buf, tag, count)
             }
-            b"announce" => {
-                let arg = match it.next() {
-                    Some(a) => a,
-                    None => return self.err(tag, p9::E_INVAL),
+            b"announce" | b"bind" if net.slot_proto(n) == Some(PROTO_TCP) => {
+                let r = match (verb, it.next().map(parse_local)) {
+                    (_, Some(None)) | (b"bind", None) => Err(p9::E_INVAL),
+                    (b"bind", Some(Some(at))) => net.tcp_bind(n, at),
+                    (_, at) => net.tcp_announce(n, at.flatten()),
                 };
-                let ep = match parse_announce(arg) {
-                    Some(e) => e,
-                    None => return self.err(tag, p9::E_INVAL),
-                };
-                match net.ctl_announce(n, ep) {
+                match r {
                     Ok(()) => p9::build_rwrite(&mut self.out_buf, tag, count),
-                    Err(()) => self.err(tag, p9::E_INVAL),
+                    Err(e) => self.err(tag, e),
                 }
             }
             _ => self.err(tag, p9::E_OPNOTSUPP),
         }
     }
 }
+
+// tools/host-tests/netd compiles this file for the development machine.
+#[cfg(test)]
+#[path = "../../../tools/host-tests/netd/src/tests.rs"]
+mod tests;

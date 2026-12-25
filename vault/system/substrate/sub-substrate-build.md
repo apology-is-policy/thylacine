@@ -9,7 +9,9 @@ code:
   - third_party/rust/thiserror/build/probe.rs
   - third_party/libsodium/builds/msvc/build/buildall.bat
   - third_party/libsodium/builds/msvc/build/buildbase.bat
+  - tools/patch-crates.py
   - tools/build.sh
+  - tools/patch-crates.py
   - tools/mkcpio.py
   - tools/mkdisk.py
   - tools/build-config.sh
@@ -27,6 +29,14 @@ code:
   - tools/test-host-boundaries.sh
   - tools/stratum-src.sh
   - tools/test-stratum-src.sh
+  - tools/check-pic-archives.py
+  - tools/test-check-pic-archives.py
+  - tools/openssl-onebin.py
+  - usr/ports/openssl/patches/0001-armcap-read-the-cpu-features-from-getauxval.patch
+  - usr/ports/openssl/patches/0002-rand-unix-seed-from-getrandom.patch
+  - usr/ports/openssl/patches/0003-rio-notifier-wake-quic-through-a-pipe.patch
+  - usr/ports/openssl/patches/0004-test-drbgtest-has-no-fork-on-thylacine.patch
+  - usr/ports/openssl/patches/0005-bss-dgram-send-with-sendto-on-thylacine.patch
 audit: none
 guarded-by: []
 validated-by: [prose, gate-smp]
@@ -34,7 +44,7 @@ locks: []
 abis: []
 design: ["docs/TOOLING.md"]
 created: 2026-08-01
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## The fid cap check (2026-12-15)
 
@@ -44,6 +54,15 @@ form check: `--self-test` first, then `--stratum "$(stratum_src_dir)"` compares
 `STM_9P_MAX_FIDS` (`include/stratum/9p.h`); a difference, a missing or doubled define, or
 an unreadable header stops the build (ARCH 21.12 part 3: the cap is Stratum's, compared
 rather than copied).
+
+## The WebKit number check (2026-12-25)
+
+`tools/check-webkit-numbers.py`, after the expect form check, on every build with or without
+`CHUNK_WEBKIT`: the numbers of the kernel's in the added lines of `usr/ports/webkit/patches` (call
+numbers, rights, records, and limits that must stay below the kernel's) against the kernel's headers. WebKit cannot include
+those, and most builds do not compile it. `--self-test` first, which halves each of the kernel's
+numbers and wants its comparison to fail; a pattern that is found in no place or in two stops
+the build. A limit that the kernel has raised prints a note and stops nothing.
 
 ## Purpose
 
@@ -72,6 +91,26 @@ was BUILT / REUSED / PRESERVED.** That block is the contract: read it to
 know the resulting state rather than inferring it from the target name.
 
 ## Mechanism
+
+### Patched crates (`patch-crates.py`)
+
+`third_party/rust` stays as published, and a change to a crate is a patch series in
+`usr/ports/CRATE/patches`, as for every other port. `patch-crates.py` writes
+`build/crates/CRATE` from both, and `[patch.crates-io]` in `usr/Cargo.toml` (and in
+`tools/host-tests/netd/Cargo.toml`) names that directory. So **cargo needs it to exist
+before any command in `usr/`**, a `cargo check -p` of another crate too: `build.sh`,
+`test-rust.sh`, `test-loom-client.sh`, `test-tapestry-payload-borrow.py`,
+`test-test-levers.py`, `test-pouch-net.py` and `test-netd-faults.py` run it
+first, and a person who gets "failed to load source for dependency" runs it by hand. It is
+stateless: it makes the whole crate again in a temporary directory (0.1 s), moves over what
+differs and removes what does not belong, so a fault planted in the copy does not outlive
+the next run, and an unchanged crate is not built again.
+
+Cargo stops checking the vendored copy of a crate that is patched, and drops its checksum
+from `Cargo.lock`. The script does both: the release's registry checksum stands in it, and
+every published file is hashed against `.cargo-checksum.json`. Patches apply as
+`apply_patch_exact` has it, without fuzz or offset. A crate by path shows its own warnings,
+where cargo hides a registry crate's, so the copy's manifest is given `warnings = "allow"`.
 
 ### Fresh-checkout vendor integrity
 
@@ -204,6 +243,16 @@ config resolves and moves it into place after its target returns, so
 last good build's record. Until 2026-10-29 the record was written before any
 stage ran, so either could leave it naming a config no image had been built
 from.
+
+`FIRST_START=y` makes an image without an owner (`docs/FIRST-START.md`): the pool gets the mark
+`/var/lib/corvus/unfounded` where it otherwise gets `corvus-mint`'s two identity files, and no
+recovery phrase is made or logged. `bc_resolve` refuses it beside anything that `BC_NOT_FOR_PEOPLE`
+names (accounts, tests, development levers, private interfaces, the console renderer that leaves the serial
+line on, the bundle that can carry the builder's token) and changes nothing for the caller. `bc_export` refuses
+it again, since a legacy variable that the caller had set wins over its symbol there. The pool's record says
+`owner=none` then, and `owner=baked` otherwise, and `not-for-people=` with the switches of that list that were on.
+Beside the kernel and the ramfs `bc_say_whom` writes `<file>.for`, `people` or `developer` with the file's digest: the
+three can be of three builds, and `pack-guest.py` asks each.
 
 `build/pool-contents` is the content record of the pool. The mint writes it
 fresh, and populate appends `payloads=` only after it has stat-verified each
@@ -920,6 +969,81 @@ blocks that make `/etc` and `/lib`, makes `/usr`, `/usr/share` and
 `FCTESTS`, `FCDATA`, `FCCONF`, `FCAVAIL`, `FCDTD`, `FCMATCH`, `FONTSANS`,
 `FONTSERIF`, `FONTMONO` and `FONTPLEX`. All of it is baked only with the
 library tests (`CHUNK_LIBTESTS`), their one consumer until the browser.
+
+**SQLite (B-3i).** `build_sqlite` builds SQLite 3.55.0 from the source zip
+(`[cache.sqlite]`, whose sha256 was taken from a download checked against the
+SHA3-256 sqlite.org lists), not the amalgamation: only the zip holds the test
+programs and their data. SQLite has neither CMake nor meson, so upstream's
+own configure and Makefile build it, with `AR` naming LLVM's (autosetup would
+fall back to the host's `ar`, which writes no index for ELF members). One
+tree, unpatched, feeds two build directories, because the library and its tests
+want opposite locking modes. `lib` is what the browser links, installed into
+`build/pouch/sqlite/stage`: `SQLITE_DEFAULT_LOCKING_MODE=1` (EXCLUSIVE,
+`dec-2026-10-14-b3-sqlite-9p-locks`) and no extension loading. `build` holds
+upstream's test programs with upstream's default, NORMAL: `mptester` is
+several processes on one database, which EXCLUSIVE answers with
+`SQLITE_BUSY`, and `speedtest1` opens a second connection. Both set
+`SQLITE_MAX_MMAP_SIZE=0`, since Pouch has no `MAP_SHARED` and 3.55.0 maps by
+default. The two directories must generate the same `sqlite3.c` or the build
+stops. The port's own test, `usr/ports/sqlite/tests/sqlite-modes.c`, is linked
+against each library (`modes-exclusive`, `modes-normal`), so the mode the
+browser gets is asked of the archive it links. The reuse stamp names the pin,
+that test, the compiler wrapper, `libc.a`, `libz.a` and every
+option. The muster half adds the list ([[sub-substrate-libtests]]) and stages
+the source's `mptest/` directory, whose scripts `--source` each other;
+bake-verify adds `SQLTESTS`, `SQLDATA` and `SQLSUBS`. `tools/build.sh sqlite`
+builds it alone and `tools/forage.sh sqlite` gathers the zip.
+
+**OpenSSL (B-3j).** `build_openssl` builds OpenSSL 3.5.10, the long-term
+release line (`[cache.openssl]`, whose sha256 is the one published beside the
+release), by upstream's own `Configure` and Makefile, for the target
+`linux-aarch64` with `no-shared no-module no-dso no-async no-afalgeng`. Five
+patches in `usr/ports/openssl` cover what upstream does only on the systems it
+knows, and what this one lacks. `0001` reads the CPU's features from `getauxval`: elsewhere a
+constructor runs one instruction of each extension and catches the SIGILL,
+which Thylacine delivers to nobody, so on a CPU without one of them every
+program that links libcrypto would die before `main`. `0002` calls
+`getrandom` by an ordinary reference: upstream's weak reference to
+`getentropy` takes nothing out of a static `libc.a`, so OpenSSL would go to
+`/dev/urandom` unasked, and a process that holds `CAP_CSPRNG_READ` but has no
+`/dev` could not be seeded. `/dev/urandom` stays the second source. `0003`
+wakes QUIC's `poll` through a pipe where upstream takes a `socketpair`
+([[seam-pouch-sendmsg]]): without it a QUIC connection that several blocking
+threads use, or OpenSSL's own assisting thread, cannot be made. `0004` leaves
+the fork test out of `drbgtest`, as no program forks here. `0005` has datagram
+BIOs use `sendto` and `recvfrom`: upstream takes `sendmmsg` where the headers
+have `MSG_WAITFORONE`, as musl's do, and Pouch answers it `ENOSYS`, so no DTLS
+or QUIC packet would leave a UDP socket. Nothing on the build host would miss
+these, so the recipe looks in the two archives for a reference to `getauxval`,
+`getrandom` and `pipe2`, and for none to `sendmmsg` or `sendmsg`. The device's paths are compiled in
+(`/etc/ssl`, `/usr/lib`), so the install goes to `build/pouch/openssl/stage/usr`
+through `DESTDIR`. The recipe passes no `LDFLAGS=-static`: upstream's Configure
+answers that flag by dropping threads and `-fPIC`, and a libcrypto without
+threads takes no lock. It refuses an installed `configuration.h` that does not
+define `OPENSSL_THREADS`; the fork's driver links statically by default, and
+`openssl-onebin.py` asks for it on its own link line.
+
+Each of upstream's test programs links libcrypto whole, which staged one by one
+is over a gigabyte. `tools/openssl-onebin.py` makes them one program: a
+program's objects are joined into one relocatable object (`ld.lld -r -u main`),
+its `main` renamed and every other symbol made local, and a table picks the
+test by the last component of `argv[0]`; `test/<name>` is then a link to
+`test/openssl-tests`. It reads the objects out of the Makefile's own link
+rules and refuses a program that has none. The programs are those the recorded
+suite starts ([[sub-substrate-libtests]]); bake-verify adds `SSLTESTS`,
+`SSLPROGS` and `SSLDATA`. `tools/build.sh openssl` builds it alone and
+`tools/forage.sh openssl` gathers the tarball.
+
+**Position independence.** The browser's archives must go into a program or a
+shared library alike (`dec-2026-10-14-b3-port-policy`), and the fork's compiler
+generates fixed-address code for this target unless asked. So zlib, ICU and
+SQLite are compiled with `-fPIC`, `cmake_lib` sets
+`CMAKE_POSITION_INDEPENDENT_CODE`, and meson and OpenSSL ask for it
+themselves. Every one of these recipes ends in `require_pic`, which has the
+linker put each member of the archive into a shared object
+(`tools/check-pic-archives.py`); its own test compiles archives both ways and
+runs before the library tests are staged. `libc.a`, the C++ runtime's archives
+and the other ports are outside it.
 
 ## Data structures
 

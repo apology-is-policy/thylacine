@@ -12,8 +12,8 @@
 // model — every blocking op routes through one poll()).
 //
 // CAPACITY:
-//   The kernel bounds nfds at POLL_MAX_NFDS = 64. add() does not
-//   enforce that at runtime; the kernel rejects > 64 with -1, which
+//   The kernel bounds nfds at POLL_MAX_NFDS = 1024. add() does not
+//   enforce that at runtime; the kernel rejects more with -1, which
 //   becomes Error::InvalidArgument on poll(). A v1.x extension could
 //   enforce capacity at add() if needed.
 //
@@ -24,7 +24,8 @@
 //   before each kernel call so callers get clean semantics.
 
 use crate::err::{Error, Result};
-use crate::{t_poll, TPollFd, T_POLLERR, T_POLLHUP, T_POLLIN, T_POLLNVAL, T_POLLOUT};
+use crate::notes::PollNote;
+use crate::{t_note_poll, t_poll, TPollFd, T_POLLERR, T_POLLHUP, T_POLLIN, T_POLLNVAL, T_POLLOUT};
 use alloc_crate::vec::Vec;
 
 // =============================================================================
@@ -195,7 +196,7 @@ impl PollTimeout {
 /// Re-arms each fd's `events` request before every kernel call so
 /// callers don't see leaked `revents` between iterations.
 ///
-/// Bound: the kernel allows up to POLL_MAX_NFDS (= 64) fds per
+/// Bound: the kernel allows up to POLL_MAX_NFDS (= 1024) fds per
 /// poll. PollSet doesn't enforce that at add() time; the kernel
 /// rejects with -1 on poll(), surfacing as Error::InvalidArgument.
 pub struct PollSet {
@@ -301,7 +302,7 @@ impl PollSet {
     /// short-circuit to a more useful "nothing to do").
     ///
     /// Errors:
-    ///   - `Error::InvalidArgument` if the kernel rejects (nfds > 64,
+    ///   - `Error::InvalidArgument` if the kernel rejects (nfds > 1024,
     ///     fds out of user-VA, or other -1 return).
     pub fn poll(&mut self, timeout: PollTimeout) -> Result<PollResults<'_>> {
         if self.pollfds.is_empty() {
@@ -311,10 +312,7 @@ impl PollSet {
                 remaining: 0,
             });
         }
-        for (i, p) in self.pollfds.iter_mut().enumerate() {
-            p.events = self.events[i];
-            p.revents = 0;
-        }
+        self.rearm();
         let timeout_ms = timeout.to_kernel_ms();
         // SAFETY: pollfds.as_mut_ptr() is a writable user-VA pointer
         // to pollfds.len() consecutive TPollFd records (Vec invariant).
@@ -333,6 +331,49 @@ impl PollSet {
             pos: 0,
             remaining: nready as usize,
         })
+    }
+
+    /// As [`poll`](Self::poll), and `None` when `note` came and no fd is ready: while this
+    /// waits, or since the last call on this thread. An empty set waits for the note alone.
+    pub fn poll_or_note(
+        &mut self,
+        timeout: PollTimeout,
+        note: &PollNote,
+    ) -> Result<Option<PollResults<'_>>> {
+        const EINTR: i64 = 4;
+        self.rearm();
+        let timeout_ns = match timeout.to_kernel_ms() {
+            ms if ms < 0 => -1,
+            ms => ms as i64 * 1_000_000,
+        };
+        // SAFETY: as in `poll`; with no fds the kernel reads no record.
+        let nready = unsafe {
+            t_note_poll(
+                note.mask_inside().bits(),
+                self.pollfds.as_mut_ptr(),
+                self.pollfds.len(),
+                timeout_ns,
+            )
+        };
+        if nready == -EINTR {
+            return Ok(None);
+        }
+        if nready < 0 {
+            return Err(Error::InvalidArgument);
+        }
+        Ok(Some(PollResults {
+            pollfds: &self.pollfds,
+            pos: 0,
+            remaining: nready as usize,
+        }))
+    }
+
+    /// The kernel writes `revents`, and a caller sees `events` as it asked for them.
+    fn rearm(&mut self) {
+        for (p, events) in self.pollfds.iter_mut().zip(&self.events) {
+            p.events = *events;
+            p.revents = 0;
+        }
     }
 }
 

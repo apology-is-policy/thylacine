@@ -3,7 +3,7 @@
 Builds the host libhalcyon and libdriver its tests link; hold the workstation bay.
 """
 from pathlib import Path
-import argparse,shutil,subprocess,tempfile
+import argparse,shutil,subprocess,sys,tempfile
 ROOT=Path(__file__).resolve().parent.parent
 CASES=[
  ('ordered-tag','ordered.rs','self.read.is_some_and(|s| s.tag == tag)','self.read.is_some_and(|s| s.tag <= tag)','ordered::tests::simultaneous_write_does_not_borrow_pending_read'),
@@ -14,6 +14,7 @@ CASES=[
 def main():
  p=argparse.ArgumentParser();p.add_argument('--logs',type=Path,required=True);a=p.parse_args();a.logs.mkdir(parents=True,exist_ok=True)
  deps=ROOT/'build/usr-rs/aarch64-apple-darwin/debug/deps';externs=[]
+ subprocess.run([sys.executable,ROOT/'tools/patch-crates.py'],check=True)
  # As the manifest links them: libdriver, a test's dependency, without its driver half.
  for crate,flags in (('libhalcyon',[]),('libdriver',['--no-default-features'])):
   subprocess.run(['cargo','build','-q','-p',crate,*flags,'--target','aarch64-apple-darwin'],cwd=ROOT/'usr',check=True,timeout=300)

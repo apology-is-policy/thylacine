@@ -1,0 +1,180 @@
+pouch boundary-line patch 0081 - poll and select take 1024 descriptors.
+
+The kernel's poll took 64 entries at most and now takes 1024 (POLL_MAX_NFDS), as many as
+an fd_set has bits.
+
+  src/select/poll.c     The same bound; the scratch arrays are as long as the caller's.
+      POLLRDNORM and POLLWRNORM mean POLLIN and POLLOUT: they asked for nothing.
+  src/select/select.c   No bound of its own (0075's 64). It clears no more of a set than
+      the words of the first n bits: a caller's may be only as long as it needs.
+
+Witnesses: tools/test-pouch-net.py (any_number_can_be_watched, select_answers_what_was_asked)
+and its faults in tools/host-tests/netd/faults.py; the kernel's poll.max_nfds and
+poll.long_call_sleeps_and_wakes.
+
+diff -ruN a/src/internal/_pouch_signal.h b/src/internal/_pouch_signal.h
+--- a/src/internal/_pouch_signal.h
++++ b/src/internal/_pouch_signal.h
+@@ -224,6 +224,8 @@
+  * plain poll and select. __pouch_poll_wait is the call itself, over pollfds that are
+  * already the kernel's. Each answers as syscall_cp does: -1 with errno set. */
+ hidden int __pouch_poll_wait(struct pollfd *k, nfds_t n, int ms, const sigset_t *mask);
++/* The kernel's POLL_MAX_NFDS: the most entries of one call. */
++#define POUCH_POLL_NFDS_MAX 1024
+ hidden int __pouch_poll(struct pollfd *fds, nfds_t n, int ms, const sigset_t *mask);
+ hidden int __pouch_select(int n, fd_set *restrict rfds, fd_set *restrict wfds,
+                           fd_set *restrict efds, struct timeval *restrict tv,
+diff -ruN a/src/select/poll.c b/src/select/poll.c
+--- a/src/select/poll.c
++++ b/src/select/poll.c
+@@ -25,11 +25,8 @@
+  *                                       POLLNVAL, the correct POSIX answer
+  *                                       for an unconnected/invalid socket)
+  *
+- * Stack-bounded scratch: POLL_MAX_NFDS = 64 entries (~ 1 KiB).
+- * nfds > 64 returns -EINVAL pre-syscall (the kernel rejects the same
+- * shape; the shim mirrors the bound so the tagged-translation path
+- * doesn't need a heap allocation that pre-mallocng-init Procs would
+- * trip on).
++ * Scratch: on the stack, as long as the caller's array. More than
++ * POUCH_POLL_NFDS_MAX entries are EINVAL before the call, as in the kernel.
+  *
+  * Fast path: when no tagged fd is present, the original pristine
+  * shape is preserved -- SYS_poll runs against the caller's array
+@@ -55,6 +52,10 @@
+  * POLLHUP (the service was tombstoned) is not an EOF and is not touched. An
+  * AF_INET socket is an untagged fd, and netd answers for it.
+  *
++ * POLLRDNORM and POLLWRNORM are POLLIN and POLLOUT by other names (POSIX: all
++ * data here is normal data). The kernel knows the one name, so whoever asks by
++ * the other goes the way of the tagged ones too, and is answered as asked.
++ *
+  * Reference: docs/POUCH-DESIGN.md sec 14 row 16c-pre, 0015-pouch-
+  * poll-tag.patch. */
+ #include <poll.h>
+@@ -66,10 +67,7 @@
+ #include "_pouch_socket.h"
+ #include "_pouch_signal.h"
+ 
+-/* Mirrors kernel/include/thylacine/poll.h POLL_MAX_NFDS. The kernel
+- * already rejects nfds > 64 at sys_poll_for_proc; we mirror to bound
+- * the stack allocation. */
+-#define POUCH_POLL_NFDS_MAX 64u
++#define NORMAL (POLLRDNORM | POLLWRNORM)
+ 
+ /* A mask means SYS_NOTE_WAIT's poll form: the swap and the wait are one step, which is
+  * what ppoll is for (ARCHITECTURE 8.8.3). */
+@@ -108,10 +106,11 @@
+ 	 * also force the slow path: the fast path would hand it to the kernel,
+ 	 * which returns POLLNVAL for fd < 0 (counted ready), defeating the
+ 	 * timeout and busy-spinning the caller. A tagged fd needs translation
+-	 * (R5-F3). */
++	 * (R5-F3), and so do the other names of POLLIN and POLLOUT. */
+ 	int needs_slow = 0;
+ 	for (nfds_t i = 0; i < n; i++) {
+-		if (fds[i].fd < 0 || (fds[i].fd & POUCH_SOCK_TAG) != 0) {
++		if (fds[i].fd < 0 || (fds[i].fd & POUCH_SOCK_TAG) != 0 ||
++		    (fds[i].events & NORMAL)) {
+ 			needs_slow = 1;
+ 			break;
+ 		}
+@@ -125,9 +124,9 @@
+ 	 * is EXCLUDED from the kernel array entirely (not merely set to -1) so it
+ 	 * cannot make the kernel return immediately -- only the live fds drive
+ 	 * the blocking poll, and the ignored entry reads revents 0. */
+-	struct pollfd kfds[POUCH_POLL_NFDS_MAX];
+-	nfds_t map[POUCH_POLL_NFDS_MAX];
+-	unsigned char stream[POUCH_POLL_NFDS_MAX];
++	struct pollfd kfds[n];
++	unsigned short map[n];
++	unsigned char stream[n];
+ 	nfds_t nk = 0;
+ 	for (nfds_t i = 0; i < n; i++) {
+ 		if (fds[i].fd < 0) {
+@@ -149,7 +148,8 @@
+ 			kfd = fds[i].fd;
+ 		}
+ 		kfds[nk].fd      = kfd;
+-		kfds[nk].events  = fds[i].events;
++		kfds[nk].events  = fds[i].events | (fds[i].events & POLLRDNORM ? POLLIN : 0) |
++		                   (fds[i].events & POLLWRNORM ? POLLOUT : 0);
+ 		kfds[nk].revents = 0;
+ 		map[nk] = i;
+ 		nk++;
+@@ -171,7 +171,10 @@
+ 			rev |= kfds[k].events & (POLLIN | POLLOUT);
+ 			rev &= ~POLLERR;
+ 		}
+-		fds[map[k]].revents = rev;
++		short asked = fds[map[k]].events;
++		if (rev & POLLIN) rev |= asked & POLLRDNORM;
++		if (rev & POLLOUT) rev |= asked & POLLWRNORM;
++		fds[map[k]].revents = rev & (asked | ~(POLLIN | POLLOUT));
+ 	}
+ 
+ 	return r;
+diff -ruN a/src/select/select.c b/src/select/select.c
+--- a/src/select/select.c
++++ b/src/select/select.c
+@@ -7,13 +7,12 @@
+  *     rfds the fd contributes POLLIN; in wfds → POLLOUT; in efds →
+  *     POLLPRI. POLLERR / POLLHUP are output-only — the kernel reports
+  *     them on any contributing fd irrespective of the events bitmask.
+- *   - The bound is on how MANY fds are set, never on their numbers: the
+- *     pollfd[] array holds POUCH_POLL_NFDS_MAX (= 64; POLL_MAX_NFDS, the
+- *     kernel's SYS_POLL ceiling). A 65th is EINVAL, as poll()'s is, with
+- *     the sets as they were.
++ *     One call takes them all: the pollfd[] array is as long as n.
+  *   - n == 0 (or no fds set in any input set) sleeps for tv, the "portable
+  *     nanosleep via select" pattern: SYS_POLL over no fds is that sleep.
+- *   - On return the output sets are CLEARED in-place and only fds whose
++ *   - On return the output sets are CLEARED in-place, in the words that hold
++ *     the first n bits and in no other: a caller may have made its sets only
++ *     as long as it needs. Then only fds whose
+  *     revents survived the events-mask gate (POLLIN → rfds, POLLOUT →
+  *     wfds, POLLPRI → efds; POLLERR forwards to rfds and wfds, POLLHUP
+  *     to rfds alone) have their bit re-set.
+@@ -36,9 +35,7 @@
+ #include "syscall.h"
+ #include "_pouch_signal.h"
+ 
+-/* The kernel ceiling on nfds (POLL_MAX_NFDS). See
+- * kernel/include/thylacine/poll.h. */
+-#define POUCH_POLL_NFDS_MAX 64
++_Static_assert(FD_SETSIZE <= POUCH_POLL_NFDS_MAX, "one call can wait for every descriptor of a set");
+ 
+ /* The sets an answer puts its fd in, of those that asked for it: Linux's POLLIN_SET and
+  * POLLOUT_SET. A hang-up leaves what was written before it to be read, and says nothing
+@@ -79,7 +76,7 @@
+ 		timeout_ms = (int)ms;
+ 	}
+ 
+-	struct pollfd pfds[POUCH_POLL_NFDS_MAX];
++	struct pollfd pfds[n ? n : 1];
+ 	int npfd = 0;
+ 	for (int fd = 0; fd < n; fd++) {
+ 		short events = 0;
+@@ -87,7 +84,6 @@
+ 		if (wfds && FD_ISSET(fd, wfds)) events |= POLLOUT;
+ 		if (efds && FD_ISSET(fd, efds)) events |= POLLPRI;
+ 		if (!events) continue;
+-		if (npfd == POUCH_POLL_NFDS_MAX) return __syscall_ret(-EINVAL);
+ 		pfds[npfd].fd = fd;
+ 		pfds[npfd].events = events;
+ 		pfds[npfd].revents = 0;
+@@ -124,9 +120,12 @@
+ 			count += !!(in & POLLIN) + !!(in & POLLOUT) + !!(in & POLLPRI);
+ 		}
+ 		if (count || !rc) {
+-			if (rfds) FD_ZERO(rfds);
+-			if (wfds) FD_ZERO(wfds);
+-			if (efds) FD_ZERO(efds);
++			int word = 8 * sizeof rfds->fds_bits[0];
++			for (int fd = 0; fd < n; fd += word) {
++				if (rfds) rfds->fds_bits[fd / word] = 0;
++				if (wfds) wfds->fds_bits[fd / word] = 0;
++				if (efds) efds->fds_bits[fd / word] = 0;
++			}
+ 			for (int i = 0; i < npfd; i++) {
+ 				short in = sets_of(&pfds[i]);
+ 				if (in & POLLIN) FD_SET(pfds[i].fd, rfds);

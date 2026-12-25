@@ -12,9 +12,9 @@
 # put`s the goroot tree RECURSIVELY onto the pool, world-readable on the login
 # PATH. nora runs POST-pivot, so it reaches both.
 #
-# TCG (the LS-CI default): nora's launch CPR handshake is reliable on TCG and
-# breaks under HVF (bug_nora_hvf_cpr_handshake), so this reads the rendered
-# source on TCG. No debugger here -- dap-nora proves the debug loop.
+# TCG (the LS-CI default): on a slow machine gopls takes seconds to end, which is
+# what the quits below are about. nora's size is nora-size.exp's subject.
+# No debugger here -- dap-nora proves the debug loop.
 #
 # A .go buffer starts gopls, so every quit here also ends a language server,
 # often while its first workspace load still runs `go list`. nora's exit must

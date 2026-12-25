@@ -1,0 +1,71 @@
+Every socket has its turn when the device is full.
+
+One step of the egress goes over the sockets in the order of their places and ends where the
+device has no room. The next one began at the first place again: with as many sockets that
+always have something to send as the device takes packets, no later one ever sent. It begins
+now with the socket that found no room. 0.14.0 still begins at the first place.
+
+diff -ruN a/src/iface/interface/mod.rs b/src/iface/interface/mod.rs
+--- a/src/iface/interface/mod.rs	2026-12-23 05:27:13
++++ b/src/iface/interface/mod.rs	2026-12-23 05:57:05
+@@ -112,6 +112,8 @@
+     pub(crate) inner: InterfaceInner,
+     fragments: FragmentsBuffer,
+     fragmenter: Fragmenter,
++    /// The place of the socket the device had no room for, the first to send the next time.
++    egress_from: usize,
+ }
+ 
+ /// The device independent part of an Ethernet network interface.
+@@ -241,6 +243,7 @@
+                 reassembly_timeout: Duration::from_secs(60),
+             },
+             fragmenter: Fragmenter::new(),
++            egress_from: 0,
+             inner: InterfaceInner {
+                 now,
+                 caps,
+@@ -654,7 +657,7 @@
+         }
+ 
+         let mut result = PollResult::None;
+-        for item in sockets.items_mut() {
++        for (place, item) in sockets.items_mut_from(self.egress_from) {
+             if !item
+                 .meta
+                 .egress_permitted(self.inner.now, |ip_addr| self.inner.has_neighbor(&ip_addr))
+@@ -742,7 +745,11 @@
+             };
+ 
+             match result {
+-                Err(EgressError::Exhausted) => break, // Device buffer full.
++                Err(EgressError::Exhausted) => {
++                    // Device buffer full.
++                    self.egress_from = place;
++                    break;
++                }
+                 Err(EgressError::Dispatch) => {
+                     // `NeighborCache` already takes care of rate limiting the neighbor discovery
+                     // requests from the socket. However, without an additional rate limiting
+diff -ruN a/src/iface/socket_set.rs b/src/iface/socket_set.rs
+--- a/src/iface/socket_set.rs	2026-12-23 05:27:13
++++ b/src/iface/socket_set.rs	2026-12-23 05:57:05
+@@ -148,4 +148,18 @@
+     pub(crate) fn items_mut(&mut self) -> impl Iterator<Item = &mut Item<'a>> + '_ {
+         self.sockets.iter_mut().filter_map(|x| x.inner.as_mut())
+     }
++
++    /// Iterate every socket in this set with its place, those from place `first` on before
++    /// the others.
++    pub(crate) fn items_mut_from(
++        &mut self,
++        first: usize,
++    ) -> impl Iterator<Item = (usize, &mut Item<'a>)> + '_ {
++        let first = first.min(self.sockets.len());
++        let (before, after) = self.sockets.split_at_mut(first);
++        let after = after.iter_mut().enumerate().map(move |(i, x)| (first + i, x));
++        after
++            .chain(before.iter_mut().enumerate())
++            .filter_map(|(i, x)| Some((i, x.inner.as_mut()?)))
++    }
+ }

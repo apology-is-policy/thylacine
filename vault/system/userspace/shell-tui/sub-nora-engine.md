@@ -16,7 +16,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-03
-updated: 2026-11-03
+updated: 2026-12-24
 area: userspace
 ---
 ## Purpose
@@ -142,7 +142,7 @@ scroll anchors, the visual anchor, the last search); the rest is editor-global
 (mode, wrap, register, status, the three pending request slots, the debug view,
 the dashboard state, the carets, the pending prefix, the count).
 
-`DocState` — the parked half of that first group; nine fields, and the pairing
+`DocState` — the parked half of that first group; twelve fields, and the pairing
 with `save_active`/`load_active` is by hand.
 
 `Sel { anchor, head }` — one selection, ordered on demand by `range()`. Multi-
@@ -229,15 +229,40 @@ The count prefix is bounded twice over (saturating arithmetic, then a cap), so
 - **Is every door into Insert still gated?** The property is enforced at seven
   sites, not at the mutators; `insert()` itself has no gate and no stated
   precondition. An eighth door added ungated makes a read-only buffer editable.
-- **Does `pending_jump` disarm on every path out of a cross-file jump?** It is
-  taken by the consumer, so a path that skips the consumer leaves it armed.
+- **Does `pending_jump` disarm on every path out of a cross-file jump?** `land` takes it when the
+  file is in sight and `open_failed` drops it. A new end of an open must do one of the two.
+- **Can one file have two buffers?** Each save would undo the other's. `visit` looks for the name.
+  Once the host has the file, `holds` asks whether a buffer's own name leads to that same file now
+  (`Sight`, a stat by the host), which finds `f` again under `./f`, a link or the whole path that a
+  language server says (`show_file`). It asks only about a buffer whose kept stamp has the device of
+  that file: a file of another server is another file, and a server that is not asked cannot keep a
+  save elsewhere waiting. `may_replace` refuses a save to a file that another buffer
+  holds, also with an exclamation mark.
+- **Is a kept `Stamp` ever taken for the identity of a file?** Stratum gives the number of a file
+  that is gone to the next new one, so after `x` was replaced by a rename a new file can have the
+  Qid path that the buffer of `x` remembers. Two names are one file only if both lead to it at the
+  same moment. A whole stamp that is equal is safe: a number is used again with a higher version.
+- **Does every way to a save ask `may_replace`?** A plain save replaces only the file that the text
+  came from, with the content that it had then: another content means that somebody has written it
+  since, and the editor asks. The host asks it twice, before the copy is made and before the file is
+  emptied, for the copy is a commit of the whole pool. Every other name takes a new file, or an exclamation mark. The buffer
+  keeps a stamp and a digest of that content (`save::Known`). The stamp is taken before the first byte
+  is read and after the last one is saved, so what comes in between is asked about, not lost. An equal
+  stamp with a version is enough. Another one is only a reason to look: Stratum counts a chmod, a chown
+  and a new link too, so then the file is read, and the digests decide. They decide too where a server
+  counts no versions, for a second change in the same second need not move the time, and where it has
+  no stat. Behind a save that broke off there is no digest, for nobody knows what is there: then only
+  the stamp can tell.
+- **Does an advice name the file that it is about?** `:w!` without a name takes the buffer's own file.
+  So the words of a refusal repeat every other name (`:w! b replaces it`): typed as it stands, an
+  advice must never take a file that it does not speak of.
 - **Do multi-cursor edits still shift anchor and head independently?** Collapsing
   both to the head destroys a multi-char selection, and the loop is the only
   thing keeping the not-yet-processed carets valid.
 - **Do `scroll_to` and the renderer still walk the same wrap helpers?** A private
   copy of the visual-row math in either place desyncs the on-screen cursor from
   the text under it.
-- **Is `readonly` still copied on both sides of the park/restore pair?** The nine
+- **Is `readonly` still copied on both sides of the park/restore pair?** The twelve
   `DocState` fields are mirrored by hand in two functions; a field added to one
   and not the other silently loses state on a buffer switch.
 
@@ -294,18 +319,24 @@ A paste's answer goes to whoever asked for that paste: the binary's `Clip` keeps
   later tightening of the bound to `0..n` would leave the wrap silently resting
   on the redundant copy.
 
-- **A failed cross-file jump stays armed and lands on the next file opened.**
-  `jump_to` parks the target position in `pending_jump` and raises
-  `Request::Open`; `open_buffer` takes it. The take is annotated "so an ordinary
-  later `:e` can never inherit a stale jump" — and it delivers that for the
-  success path and for the two soft-failure paths (a missing file and a
-  `NotFound` both still open an empty buffer, consuming the jump). The binary's
-  *hard* read-error path is the exception: it reports the error and returns
-  without calling `open_buffer`, leaving `pending_jump` set. The next successful
-  `:e`, of any file, then moves the cursor to a line meant for a different one.
-  Narrow to reach — it needs a read error on a file that exists — and cosmetic
-  when reached. The disarm lives at the consumer, so it fires only when the
-  consumer runs. Task #124.
+- **Nothing ends the editor over unsaved text but the person.** `:q`, the menu's quit and `:wq`
+  go through `try_quit`, which asks every buffer, not the one in sight: a changed one comes to
+  the front, and the message names it. `:q!` gives up the changes in sight and no others; `:qa!`
+  gives up all. `:wq` only notes that it wants to leave; `mark_saved` carries that out.
+  `save_refused` (no file was touched) and `save_failed` (the write broke off, or the file's
+  server lost it) drop it and leave the text on the screen with the reason. If the path that failed
+  is the buffer's own file, `save_failed` also marks the buffer as changed, unless it is empty (its
+  file may hold less than it did, or be gone), and takes the stamp of what is there now, so that the
+  next try needs no force. A failed `:w other` says nothing about the buffer. Either way the buffer
+  remembers the copy that has its text, and which file it is for (`spares`). The host removes it behind
+  the next save of that file that a disk has (`drop_spares`): one of another file says nothing about it.
+  `mark_taken` is a save
+  that no disk has (a server without fsync, as /env): the buffer counts as saved, and a `:wq` stays, so
+  that the words are read.
+
+- **An answer that comes late does not move a person who types.** A definition takes gopls up to
+  seconds. `jump_to` goes there only in Normal mode with no key pending; otherwise the status line
+  says where the definition is, and the person stays.
 
 - **`insert()` has no read-only gate and no stated precondition.** Every arm of
   it — Enter, Backspace, Delete, Tab, and the catch-all `Char(c)` — mutates the

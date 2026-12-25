@@ -263,6 +263,8 @@ struct lock_owner_ent {
     u16           dead;     // retired: never found, removed when unused
 };
 
+struct lock_walk;
+
 struct HandleTable {
     // #844: serializes all slot ops (alloc / close / get / dup) -- the Plan 9
     // Fgrp lock. Peer threads of a multi-threaded Proc share one HandleTable,
@@ -283,6 +285,9 @@ struct HandleTable {
     // reservation is not an install, so a call that fails after reserving
     // leaves it unchanged: the tests' witness that nothing was published.
     u64           installs;
+    // The walks at work over the slots (under `lock`), each on its caller's frame
+    // (lock_sync_table).
+    struct lock_walk *walks;
     // Pages the Proc pays for in the files that its slots or its own waiting offers
     // name (Dev.held_pages), each file once however many do (I-32). It is here and
     // not on the address space because exec replaces that and keeps the table. A
@@ -382,6 +387,10 @@ hidx_t handle_alloc_cloexec(struct Proc *p, enum kobj_kind kind,
 hidx_t handle_reserve(struct Proc *p, hidx_t from);
 void   handle_install_reserved(struct Proc *p, hidx_t h, enum kobj_kind kind,
                                rights_t rights, void *obj, bool cloexec);
+// One file, fresh or not, into a reserved slot. 0, or -T_E_NOMEM with the slot still
+// reserved when p may not hold the file's memory (proc_held_limit): an open's own.
+int    handle_install_reserved_file(struct Proc *p, hidx_t h, rights_t rights,
+                                    struct Spoor *c, bool cloexec);
 struct handle_file {
     hidx_t        h;
     rights_t      rights;
@@ -716,6 +725,16 @@ hidx_t handle_dup_to(struct Proc *p, hidx_t old, hidx_t new_h, bool cloexec);
 // that is another call's reservation answers -T_E_BUSY.
 int handle_dup_to_checked(struct Proc *p, hidx_t old, hidx_t new_h, bool cloexec);
 
+// The object at `old` goes to `new_h`, and `old` is a free number, in one hold of
+// the table lock: at no moment do two slots name it, and at none does neither. So
+// it is allowed for every kind, those whose second handle the alias rules refuse
+// among them; that is what it is for (operator vote 219: connect(2) puts a /srv
+// connection at the number socket(2) gave). What `new_h` named is closed. Rights go
+// along unchanged, close-on-exec is set from `cloexec`, and a call of a peer thread
+// already at work on the object goes on. Refusals as handle_dup_to_checked's, less
+// -T_E_ACCES.
+int handle_move_to(struct Proc *p, hidx_t old, hidx_t new_h, bool cloexec);
+
 // #151: read / write a slot's close-on-exec flag. Returns 0 or 1 (get) and 0
 // (set) on success; -1 if h is out of range or names a free slot.
 //
@@ -833,6 +852,10 @@ void handle_grow_refuse_for_test(struct Proc *p);
 // Disarms both, and says whether either still waited. The test runner asks after every
 // test: a hook left armed would act on a later Proc at the same address.
 bool handle_grow_disarm_for_test(void);
+
+// The next install of a file at a reserved number is refused, as for want of memory.
+void handle_refuse_install_for_test(void);
+bool handle_refuse_install_disarm_for_test(void);   // the runner's, after every test
 
 // p's table's install count (struct HandleTable.installs).
 u64 handle_table_installs(struct Proc *p);

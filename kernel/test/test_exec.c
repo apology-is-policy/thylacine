@@ -393,7 +393,7 @@ void test_exec_vma_refused_says_enomem(void) {
         TEST_EXPECT_EQ(rc, -(int)T_E_NOMEM, "a refused Vma says ENOMEM");
     }
     TEST_EXPECT_EQ(refused, 4u, "two segments, the stack and its guard each asked for one");
-    TEST_ASSERT(best_effort <= 1u, "only the vDSO may refuse and exec go on");
+    TEST_EXPECT_EQ(best_effort, 1u, "the vDSO, and nothing else, may refuse and exec go on");
 }
 
 // The same on the file's arm, the one sys_execve takes, where a -1 reads as EINVAL. Text
@@ -429,7 +429,7 @@ void test_exec_load_vma_refused_says_enomem(void) {
     (void)image_cache_evict_idle_for_test();
     spoor_clunk(exe);
     TEST_EXPECT_EQ(refused, 5u, "three segments, the stack and its guard each asked for one");
-    TEST_ASSERT(best_effort <= 1u, "only the vDSO may refuse and the load go on");
+    TEST_EXPECT_EQ(best_effort, 1u, "the vDSO, and nothing else, may refuse and the load go on");
 }
 
 void test_exec_setup_smoke(void) {
@@ -1007,7 +1007,14 @@ void test_exec_stage_env_bounds(void) {
     TEST_EXPECT_EQ((u64)len, 4ull, "\"K=v\\0\" is four bytes");
     TEST_EXPECT_EQ((u64)count, 1ull, "one record");
     TEST_EXPECT_EQ((u64)d[3], 0ull, "the block ends in a NUL");
-    kfree(d);
+    TEST_EXPECT_EQ(p->call_pages, 1u, "and is one page of the call's");
+    proc_call_free(p, d, len);
+    TEST_EXPECT_EQ(p->call_pages, 0u, "until it is given back");
+    const u32 whole = p->page_budget;
+    p->page_budget = 0;
+    TEST_EXPECT_EQ(exec_stage_env(p, &d, &len, &count), -(int)T_E_NOMEM, "past the budget there is none");
+    p->page_budget = whole;
+    TEST_ASSERT(d == NULL && p->call_pages == 0u, "and nothing is held");
 
     // Now overflow it. Nine values of ENV_VALUE_MAX bytes is ~36 KiB of
     // records against a 32 KiB bound.
@@ -1343,15 +1350,9 @@ void test_execve_load_into_detached(void) {
     TEST_EXPECT_EQ((u64)p->as->vma_count, 0ull,
                    "the caller's VMA count was NOT charged");
 
-    // NOT asserted: that either address space was charged PAGES. Measured --
-    // exec charges no page_count at all. The I-32 page axis is charged at
-    // exactly three sites (SYS_BURROW_ATTACH, SYS_LOOM_SETUP's ring, and the
-    // lazy demand-page fault arm), which is the axis's documented scope: it
-    // bounds the REPEATABLE anon vectors, while the exec image is one-shot and
-    // bounded by EXEC_FILE_MAX plus the segment maps themselves. A future
-    // reader who assumes exec charges pages -- as this test's first draft did,
-    // and failed -- should read that scope note in the I-32 row rather than
-    // "fix" the accounting here.
+    // NOT asserted: what either space was charged in PAGES. An image pays for what it
+    // takes, the lazy pages at the populate and an executable segment whole
+    // (exec.a_segment_taken_whole_is_charged, exec.stack_is_sparse).
 
     // The caller owns the target's teardown on every path.
     vma_drain_in(nas);
@@ -1614,6 +1615,171 @@ static size_t nx_dynamic(const char *path) {
     ph[1].p_memsz  = len + 1u;
     ph[1].p_align  = 1;
     return size;
+}
+
+// What a load keeps while the file's server answers is counted on the Proc whose thread
+// loads (I-32), by the smallest budget that serves it: the header's 16 KiB, and beside it
+// the arguments rewritten for the interpreter, here a little over a page.
+static struct { struct Proc *p; char *arg; u32 least[2], sound, left; int rc[2]; } g_xc;
+#define XC_ARG 5000u
+
+static long xc_legs(void *arg) {
+    (void)arg;
+    const u32 whole = g_xc.p->page_budget;
+    for (u32 k = 0; k < 2; k++)
+        for (u32 b = 1; b <= 16u; b++) {
+            const size_t size = k == 0 ? nx_good() : nx_dynamic("/bin/hello");
+            g_xc.p->page_budget = b;
+            int rc = g_xc.rc[k] = k == 0 ? nx_check(size)
+                                         : nx_load(g_xc.p, size, "prog", 4, g_xc.arg, XC_ARG, 1);
+            g_xc.left += g_xc.p->call_pages;
+            if (rc == 0) { g_xc.least[k] = b; break; }
+            g_xc.sound += rc == -(int)T_E_NOMEM;
+        }
+    g_xc.p->page_budget = whole;
+    return 0;
+}
+
+void test_exec_a_loads_memory_is_counted(void) {
+    for (size_t i = 0; i < sizeof(g_xc); i++) ((u8 *)&g_xc)[i] = 0;
+    struct Proc *p = g_xc.p = test_caught_proc(/*linux_pheno=*/false);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    g_xc.arg = kmalloc(XC_ARG, 0);
+    for (u32 i = 0; g_xc.arg && i < XC_ARG; i++) g_xc.arg[i] = i + 1u < XC_ARG ? 'a' : '\0';
+    const bool rooted = g_xc.arg && test_caught_root(p);
+    struct test_caught_leg leg = test_caught_run(rooted ? p : NULL, xc_legs, NULL, NULL, NULL, false);
+    test_caught_proc_free(p, &leg);
+    if (!leg.stranded) kfree(g_xc.arg);
+
+    TEST_ASSERT(rooted && leg.joined, "a thread of the Proc's own, and a root");
+    TEST_EXPECT_EQ(g_xc.rc[0], 0, "the spawner's look at a good image passes");
+    TEST_EXPECT_EQ(g_xc.least[0], 4u, "with room for the header");
+    TEST_EXPECT_EQ(g_xc.rc[1], 0, "an interpreter's load goes through");
+    TEST_EXPECT_EQ(g_xc.least[1], 4u + 2u, "with room for its header and the new arguments");
+    TEST_EXPECT_EQ(g_xc.sound + 2u, g_xc.least[0] + g_xc.least[1], "below that each says ENOMEM");
+    TEST_EXPECT_EQ(g_xc.left, 0u, "and none stays counted");
+}
+
+// An executable segment with memory past its last file page is no shared page of the file:
+// it is taken whole, and the space pays for it (I-32), for the block the buddy gives. A
+// child holds the same block and pays the same. Refused, or read short, nothing stays paid.
+#define UT_PAGES 9u
+#define UT_CUT 4u
+static bool g_ut_cut;   // that page loses its execute right, before the child is made
+static u32  g_ut_back;  // what the space is given back when it detaches the segment in the end
+
+static u32 ut_back(struct AddrSpace *as, u32 from, u32 pages) {
+    struct Burrow *dead = NULL;
+    const u32 before = as->page_count;
+    spin_lock(&as->lock);
+    const int rc = vma_detach_range_in(as, false, current_thread()->proc,
+                                       0x10000ull + (u64)from * PAGE_SIZE,
+                                       (u64)pages * PAGE_SIZE, 0, &dead);
+    spin_unlock(&as->lock);
+    burrow_free_deferred(dead);
+    return rc == 0 ? before - as->page_count : 0xffffffffu;
+}
+
+static int ut_load(u32 pages, size_t filesz, size_t there, u32 budget, u32 *paid, u32 *kid) {
+    static u64 s_qid;
+    u32 flags[1] = { PF_R | PF_X };
+    size_t size = build_elf(flags, 1, filesz);
+    ((struct Elf64_Phdr *)(g_elf_blob + sizeof(struct Elf64_Ehdr)))->p_memsz =
+        pages ? (u64)pages * PAGE_SIZE : filesz;
+    g_blob_dev_size = there ? there : size;
+    *paid = *kid = 0xffffffffu;
+    struct Spoor *exe = spoor_alloc(&g_blob_dev);
+    if (!exe) return 1;
+    exe->qid.path = 0x3A7E00ull + s_qid++;
+    exe->qid.vers = 1;
+    struct AddrSpace *nas = addrspace_alloc(budget);
+    u64 entry = 0, sp = 0;
+    int rc = nas ? exec_load_into(nas, false, current_thread()->proc, exe, size, "prog", 4,
+                                  NULL, 0, 0, NULL, 0, 0, &entry, &sp) : 1;
+    if (nas) *paid = nas->page_count;
+    if (rc == 0 && g_ut_cut)
+        rc = burrow_protect_in(nas, false, 0x10000ull + (u64)UT_CUT * PAGE_SIZE, PAGE_SIZE,
+                               VMA_PROT_READ, false);
+    struct AddrSpace *child = rc == 0 ? addrspace_clone(nas, false) : NULL;
+    if (child) {
+        *kid = child->page_count;
+        vma_drain_in(child);
+        addrspace_unref(child);
+    }
+    if (rc == 0 && g_ut_cut) {      // the piece above the cut goes last, and it alone gives back
+        const u32 below = ut_back(nas, 0, UT_CUT + 1u);
+        g_ut_back = below == 0 ? ut_back(nas, UT_CUT + 1u, pages - UT_CUT - 1u) : 0xffffffffu;
+    } else {
+        g_ut_back = rc == 0 ? ut_back(nas, 0, pages ? pages : 1u) : 0xffffffffu;
+    }
+    if (nas) {
+        vma_drain_in(nas);
+        addrspace_unref(nas);
+    }
+    image_cache_evict_idle_for_test();
+    spoor_clunk(exe);
+    return rc;
+}
+
+// What the child of a space pays that maps one block of three pages, never to be written,
+// and one of a page: beside each other, or the second in a hole of the first.
+static u32 ut_two_blocks(bool parted) {
+    const u64 va = 0x40000000ull;
+    struct AddrSpace *as = addrspace_alloc(proc_default_page_budget());
+    struct Burrow *a = burrow_create_anon(3u * PAGE_SIZE, true), *b = burrow_create_anon(PAGE_SIZE, true);
+    bool ok = as && a && b && burrow_map_in(as, true, a, va, 3u * PAGE_SIZE, VMA_PROT_READ | VMA_PROT_EXEC) == 0;
+    if (ok && parted)       // an unmap takes a whole mapping: cut one out first
+        ok = burrow_protect_in(as, true, va + PAGE_SIZE, PAGE_SIZE, VMA_PROT_READ, false) == 0 &&
+             burrow_unmap_in(as, va + PAGE_SIZE, PAGE_SIZE) == 0;
+    ok = ok && burrow_map_in(as, true, b, va + (parted ? 1u : 4u) * PAGE_SIZE, PAGE_SIZE, VMA_PROT_READ) == 0;
+    struct AddrSpace *child = ok ? addrspace_clone(as, false) : NULL;
+    const u32 paid = child ? child->page_count : 0;
+    if (child) { vma_drain_in(child); addrspace_unref(child); }
+    if (a) burrow_unref(a);
+    if (b) burrow_unref(b);
+    if (as) { vma_drain_in(as); addrspace_unref(as); }
+    return paid;
+}
+
+void test_exec_a_segment_taken_whole_is_charged(void) {
+    const u32 all = proc_default_page_budget();
+    const u32 block = (u32)burrow_backing_pages((size_t)UT_PAGES * PAGE_SIZE);
+    u32 with, without, kid, kid0, paid, none;
+    int r0 = ut_load(0, 0x40, 0, all, &without, &kid0);
+    const u32 back0 = g_ut_back;
+    int r1 = ut_load(UT_PAGES, 0x40, 0, all, &with, &kid);
+    TEST_EXPECT_EQ(g_ut_back, block, "a program that detaches its segment gets the block back");
+    TEST_EXPECT_EQ(back0, 0u, "and for a page of the file, which it did not pay for, nothing");
+    TEST_ASSERT(r0 == 0 && r1 == 0, "both images load");
+    TEST_ASSERT(block > UT_PAGES, "the buddy gives more than was asked for");
+    TEST_EXPECT_EQ(with, without + block, "the space pays for the block, and a file's page for none");
+    TEST_ASSERT(kid0 <= without && kid >= block && kid - kid0 == block, "and so does a child's");
+    g_ut_cut = true;
+    u32 cut = 0;
+    int r2 = ut_load(UT_PAGES, 0x40, 0, all, &paid, &cut);
+    g_ut_cut = false;
+    TEST_ASSERT(r2 == 0 && cut == kid, "once, however many pieces a protect has cut it into");
+    TEST_EXPECT_EQ(g_ut_back, block, "and gets it back once");
+    u32 rx[1] = { PF_R | PF_X };
+    size_t size = build_elf(rx, 1, 0x40);       // the same, loaded from memory
+    ((struct Elf64_Phdr *)(g_elf_blob + sizeof(struct Elf64_Ehdr)))->p_memsz = UT_PAGES * PAGE_SIZE;
+    struct Proc *p = make_proc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    u64 entry = 0, sp = 0;
+    int r3 = exec_setup(p, g_elf_blob, size, &entry, &sp);
+    const u32 back3 = r3 == 0 ? ut_back(p->as, 0, UT_PAGES) : 0;
+    drop_proc(p);
+    TEST_ASSERT(r3 == 0, "the image loads from memory");
+    TEST_EXPECT_EQ(back3, block, "and its segment's block goes back like the file's");
+    const u32 beside = ut_two_blocks(false), parted = ut_two_blocks(true);
+    TEST_ASSERT(beside >= (u32)burrow_backing_pages(3u * PAGE_SIZE) + 1u, "two blocks are paid for");
+    TEST_EXPECT_EQ(parted, beside, "each once, also when one lies between the other's pieces");
+    TEST_EXPECT_EQ(ut_load(UT_PAGES, 0x40, 0, block - 1u, &paid, &none), -(int)T_E_NOMEM,
+                   "a budget a page short of the block refuses the image");
+    TEST_EXPECT_EQ(paid, 0u, "with nothing paid");
+    TEST_ASSERT(ut_load(UT_PAGES, 0x40, (size_t)PAGE_SIZE + 0x40u - 1u, all,
+                        &paid, &none) != 0, "a file shorter than its segment does not load");
+    TEST_EXPECT_EQ(paid, 0u, "and what the segment had paid went back");
 }
 
 // execve(2): ENOENT for "the file or a script or ELF interpreter does not exist". The
@@ -2146,8 +2312,8 @@ void test_exec_stack_is_sparse(void) {
         "only the argv/auxv frame's page is resident; the other 2047 demand-zero");
 
     // A PF_X segment stays EAGER (seg_may_be_sparse: nothing executable may arrive
-    // through the demand-zero arm, which does no I-cache maintenance) -- so the
-    // only page charged besides the frame is none at all.
+    // through the demand-zero arm, which does no I-cache maintenance), and is paid for
+    // whole.
     struct Vma *tv = vma_lookup(p, 0x10000ull);
     TEST_ASSERT(tv != NULL && tv->burrow != NULL, "text VMA + Burrow");
     TEST_EXPECT_EQ((int)tv->burrow->type, (int)BURROW_TYPE_ANON,
@@ -2155,8 +2321,9 @@ void test_exec_stack_is_sparse(void) {
     // B-1a': plus the nodes the stack's map holds it under -- a root and a leaf
     // for 2048 slots (B-1b; one node for the 1 MiB stack's 256).
     TEST_EXPECT_EQ((u64)pagemap_node_count(&sv->burrow->pm), 2ull, "root + leaf for the stack");
-    TEST_EXPECT_EQ((u64)p->as->page_count, 1ull + pagemap_node_count(&sv->burrow->pm),
-        "only the stack frame's page is charged (the eager text is not), plus its nodes");
+    TEST_EXPECT_EQ((u64)p->as->page_count, 1ull + pagemap_node_count(&sv->burrow->pm) +
+                                               burrow_backing_pages(tv->burrow->size),
+        "the stack frame's page is charged, its nodes, and the text");
 
     drop_proc(p);
 }
@@ -2216,7 +2383,7 @@ void test_exec_interp_argv_shape(void) {
         TEST_EXPECT_EQ(argv_blob_differs_at(b, len, want, 6), -1,
             "argv0 travels in --argv0 while the PATH stays the program slot");
         TEST_EXPECT_EQ((u64)n, 6ull, "argc + 4");
-        kfree(b);
+        proc_call_free(current_thread()->proc, b, len);
     }
 
     // (2) The frame builder's contract, stated as its own assertion: exactly
@@ -2231,7 +2398,7 @@ void test_exec_interp_argv_shape(void) {
         TEST_EXPECT_EQ((u64)nuls, (u64)n, "exactly argc NULs (the frame contract)");
         TEST_EXPECT_EQ((u64)b[len - 1], 0ull, "the block ends in a NUL");
         TEST_EXPECT_EQ((u64)n, 7ull, "argc 3 -> 7");
-        kfree(b);
+        proc_call_free(current_thread()->proc, b, len);
     }
 
     // (3) argc == 0. Representable on both entries and unrepresentable through
@@ -2245,7 +2412,7 @@ void test_exec_interp_argv_shape(void) {
         TEST_EXPECT_EQ(argv_blob_differs_at(b, len, want, 5), -1,
             "argc 0 yields an EMPTY argv0 slot, never a missing one");
         TEST_EXPECT_EQ((u64)n, 5ull, "argc 0 -> 5 slots (the app then sees 1)");
-        kfree(b);
+        proc_call_free(current_thread()->proc, b, len);
     }
 
     // (4) The bounds REFUSE rather than truncate. An argv block already at the

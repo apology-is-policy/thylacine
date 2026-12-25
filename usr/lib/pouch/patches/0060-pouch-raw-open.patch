@@ -257,16 +257,16 @@ up to a page and serves the partial last page; munmap rounds the same way.
  	if (f) return f;
 --- a/src/stdio/tmpfile.c
 +++ b/src/stdio/tmpfile.c
-@@ -142,8 +142,7 @@
- 
+@@ -14,8 +14,7 @@
+ 	int try;
  	for (try=0; try<MAXTRIES; try++) {
  		__randname(s+13);
 -		/* pouch: route through the patched open() -- see fopen.c. */
 -		fd = open(s, O_RDWR|O_CREAT|O_EXCL, 0600);
 +		fd = sys_open(s, O_RDWR|O_CREAT|O_EXCL, 0600);
- 		if (fd < 0) continue;
- 
- 		n->fd = fd;
+ 		if (fd >= 0) {
+ 			/* pouch: SYS_unlinkat is a sentinel, so the wired unlink(). */
+ 			unlink(s);
 --- a/src/time/__map_file.c
 +++ b/src/time/__map_file.c
 @@ -10,7 +10,9 @@

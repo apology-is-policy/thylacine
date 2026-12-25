@@ -37,6 +37,7 @@
 #include <thylacine/spoor.h>    // REVENANT R-4: spoor_ref / spoor_clunk
 #include <thylacine/path.h>     // prowl-1: exe->path->s -- the process name source
 #include <thylacine/stalk.h>    // stalk_err_code: a failed read's reason
+#include <thylacine/thread.h>   // current_thread: whose call holds the buffers
 #include <thylacine/image.h>    // REVENANT R-4: image_lookup_or_create (shared text)
 
 #include "../arch/arm64/uart.h" // VIVARIUM 12.1 rule 4: the brand-mismatch diagnostic
@@ -132,7 +133,8 @@ static size_t pages_spanning(u64 bytes) {
     return (size_t)((bytes + PAGE_SIZE - 1) / PAGE_SIZE);
 }
 
-// L-7 F4: burrow_lazy_populate charges the whole run to `as` on SUCCESS, so every
+// L-7 F4: burrow_lazy_populate, and exec_segment_whole for the segments that are taken
+// whole, charge the run to `as` on SUCCESS, so every
 // failure after it owes the charge back. The pages themselves go with the Burrow's
 // last unref; only the counter needs unwinding, and pairing the two here keeps them
 // together rather than asking four call sites to remember -- the #106/#130 lesson
@@ -193,6 +195,23 @@ static int lazy_write(struct Burrow *v, u64 off, const void *src, size_t len) {
 // (#130) -- is covered. A text segment is shared read-only and never breaks.
 static bool seg_may_be_sparse(const struct elf_load_segment *seg) {
     return (seg->flags & PF_X) == 0;
+}
+
+// The backing of a segment that may not: taken whole, and the space's for its life. So the
+// space pays first, and for what the buddy takes (I-32). NULL: the budget, the pool or the
+// slab refused, and nothing is owed. *paid goes back with lazy_populate_unwind.
+static struct Burrow *exec_segment_whole(struct AddrSpace *as, bool exempt, size_t size,
+                                         size_t *paid) {
+    const size_t pages = burrow_backing_pages(size);
+    if (pages == 0 || pages > 0xffffffffu)      return NULL;
+    spin_lock(&as->lock);
+    const bool charged = addrspace_charge_pages(as, (u32)pages, exempt);
+    spin_unlock(&as->lock);
+    if (!charged)                              return NULL;
+    struct Burrow *b = burrow_create_anon(size, exempt);
+    if (!b) lazy_populate_uncharge(as, pages);
+    else    *paid = pages;
+    return b;
 }
 
 // #149: report a refusal from the exec path.
@@ -338,19 +357,17 @@ static int exec_map_segment(struct AddrSpace *as, bool exempt, const void *blob,
     // the whole memsz at every exec was the cost. Executable segments stay eager
     // (seg_may_be_sparse: the I-cache reason).
     bool sparse = seg_may_be_sparse(seg);
+    // L-7 F4: the pages the space has paid for, at function scope, so that the map-in
+    // failure below gives them back too.
+    size_t paid = 0;
     struct Burrow *burrow = sparse ? burrow_create_anon_lazy(g.size)
-                                   : burrow_create_anon(g.size, exempt);
-    if (!burrow)                               return -T_E_NOMEM;   // the pool or the slab refused
-
-    // L-7 F4: hoisted to function scope so the map-in failure below -- which is
-    // outside the sparse block but still after the populate -- can unwind the
-    // same charge. 0 on the eager path, where nothing was charged.
-    size_t nfile = 0;
+                                   : exec_segment_whole(as, exempt, g.size, &paid);
+    if (!burrow)                               return -T_E_NOMEM;   // the budget, the pool or the slab
 
     if (sparse) {
-        nfile = seg_file_pages(&g, seg->filesz);
-        if (nfile > 0 &&
-            burrow_lazy_populate(as, exempt, burrow, 0, nfile) != 0) {
+        paid = seg_file_pages(&g, seg->filesz);
+        if (paid > 0 &&
+            burrow_lazy_populate(as, exempt, burrow, 0, paid) != 0) {
             // No unwind here: populate is all-or-nothing and gives its OWN charge
             // back on every internal failure (burrow.c, "the whole charge,
             // matching the grant"). Only failures AFTER it succeeded owe one.
@@ -362,7 +379,7 @@ static int exec_map_segment(struct AddrSpace *as, bool exempt, const void *blob,
         if (seg->filesz > 0 &&
             lazy_write(burrow, (u64)g.lead, (const u8 *)blob + seg->file_offset,
                        seg->filesz) != 0) {
-            return lazy_populate_unwind(as, burrow, nfile);
+            return lazy_populate_unwind(as, burrow, paid);
         }
         // No I-cache maintenance: seg_may_be_sparse admitted this segment precisely
         // because nothing here will ever be fetched as an instruction.
@@ -406,10 +423,11 @@ static int exec_map_segment(struct AddrSpace *as, bool exempt, const void *blob,
     u32 prot = vma_prot_for_elf(seg->flags);
     int rc = burrow_map_in(as, exempt, burrow, g.floor, g.size, prot);
     if (rc != 0) {
-        (void)lazy_populate_unwind(as, burrow, nfile);   // nfile == 0 on the eager path
+        (void)lazy_populate_unwind(as, burrow, paid);
         return rc == -(int)T_E_NOMEM ? rc : -1;   // a refused VMA is a resource refusal too
     }
 
+    if (!sparse) vma_paid_whole_in(as, g.floor);
     // Drop the caller-held handle. mapping_count=1 (from vma_alloc)
     // keeps the BURROW alive; freed at proc_free's vma_drain when
     // mapping_count drops to 0 (and handle_count is 0).
@@ -499,6 +517,9 @@ static u64 exec_map_vdso(struct AddrSpace *as, bool exempt) {
 // its OWN new stack, reaching no further than the Proc could reach by reading
 // /env itself. The gate exists for devproc, where the reader and the Env's
 // owner are different Procs; here they are the same one. env.h now says so.
+//
+// What the caller gets is no longer than the environment: it holds that, as pages of
+// its call, for as long as the load of the image sleeps.
 int exec_stage_env(struct Proc *p, char **data_out, u32 *len_out,
                    u32 *count_out) {
     if (!data_out || !len_out || !count_out) return -(int)T_E_INVAL;
@@ -528,7 +549,13 @@ int exec_stage_env(struct Proc *p, char **data_out, u32 *len_out,
     // checked HERE, where it is still an error rather than a dead kernel.
     if (buf[got - 1] != '\0')          { kfree(buf); return -(int)T_E_INVAL; }
 
-    *data_out  = buf;
+    char *own = proc_call_alloc(p, (size_t)got);
+    if (own)
+        for (long i = 0; i < got; i++) own[i] = buf[i];
+    kfree(buf);
+    if (!own) return -(int)T_E_NOMEM;
+
+    *data_out  = own;
     *len_out   = (u32)got;
     *count_out = count;
     return 0;
@@ -926,7 +953,7 @@ static int exec_setup_for_proc(struct Proc *p,
                                   blob, blob_size, argv_data, argv_data_len, argc,
                                   env_data, env_len, envc,
                                   entry_out, sp_out);
-    kfree(env_data);            // copied into the frame; no-op on NULL
+    proc_call_free(p, env_data, env_len);   // copied into the frame; no-op on NULL
     return rc;
 }
 
@@ -1043,22 +1070,19 @@ static int map_eager_from_file(struct AddrSpace *as, bool exempt, struct Spoor *
     // FileSiz 128 B / MemSiz 24 MiB, and sizing by MEMSZ made every corvus exec
     // allocate AND zero a 32 MiB order-13 block for 128 bytes of data (#130).
     bool sparse = seg_may_be_sparse(seg);
+    size_t paid = 0;                         // by the space; as in exec_map_segment
     struct Burrow *b = sparse ? burrow_create_anon_lazy(size)
-                              : burrow_create_anon(size, exempt);
-    if (!b)                                  return -T_E_NOMEM;   // the pool or the slab refused
-
-    // L-7 F4: function-scoped so the map-in failure below can unwind the same
-    // charge; 0 on the eager path, where nothing was charged.
-    size_t nfile = 0;
+                              : exec_segment_whole(as, exempt, size, &paid);
+    if (!b)                                  return -T_E_NOMEM;   // the budget, the pool or the slab
 
     if (sparse) {
         // Populate only the file-backed head; read into it a page at a time (the
         // slots are separate order-0 pages, so there is no contiguous span to read
         // into). Byte-identical to the eager read: same offsets, same total, and
         // the [filesz, size) tail is still zero -- it is simply not allocated yet.
-        nfile = seg_file_pages(&g, seg->filesz);
-        if (nfile > 0 &&
-            burrow_lazy_populate(as, exempt, b, 0, nfile) != 0) {
+        paid = seg_file_pages(&g, seg->filesz);
+        if (paid > 0 &&
+            burrow_lazy_populate(as, exempt, b, 0, paid) != 0) {
             burrow_unref(b);   // populate self-unwinds its charge; nothing owed
             return -T_E_NOMEM;
         }
@@ -1071,7 +1095,7 @@ static int map_eager_from_file(struct AddrSpace *as, bool exempt, struct Spoor *
             u8 *slot_kva = (u8 *)burrow_lazy_slot_kva(b, dst_off / PAGE_SIZE);
             // L-7 F4: past the populate, so these three owe the charge back.
             if (!slot_kva) {
-                (void)lazy_populate_unwind(as, b, nfile);
+                (void)lazy_populate_unwind(as, b, paid);
                 return -(int)T_E_IO;   // the kernel's own run, not the file's doing
             }
             size_t in_page = dst_off % PAGE_SIZE;
@@ -1081,14 +1105,14 @@ static int map_eager_from_file(struct AddrSpace *as, bool exempt, struct Spoor *
                                     (s64)(seg->file_offset + got));
             // #811-interruptible / I/O error -- the reachable one, on a real 9P read
             if (n < 0) {
-                (void)lazy_populate_unwind(as, b, nfile);
+                (void)lazy_populate_unwind(as, b, paid);
                 return -stalk_err_code((int)n);
             }
             if (n == 0) break;                             // short read (caught below)
             got += (size_t)n;
         }
         // truncated -> no partial map
-        if (got != seg->filesz) return lazy_populate_unwind(as, b, nfile);
+        if (got != seg->filesz) return lazy_populate_unwind(as, b, paid);
         // No I-cache maintenance: seg_may_be_sparse admitted this segment precisely
         // because nothing here will ever be fetched as an instruction.
     } else if (seg->filesz > 0) {
@@ -1099,13 +1123,13 @@ static int map_eager_from_file(struct AddrSpace *as, bool exempt, struct Spoor *
             long n = exe->dev->read(exe, kva + got, (long)(seg->filesz - got),
                                     (s64)(seg->file_offset + got));
             if (n < 0) {                                   // #811-interruptible / I/O error
-                burrow_unref(b);
+                (void)lazy_populate_unwind(as, b, paid);
                 return -stalk_err_code((int)n);
             }
             if (n == 0) break;                             // short read (caught below)
             got += (size_t)n;
         }
-        if (got != seg->filesz) { burrow_unref(b); return -1; }   // truncated -> no partial map
+        if (got != seg->filesz) return lazy_populate_unwind(as, b, paid);   // truncated -> no partial map
     }
     // [filesz, size) reads as zero either way (KP_ZERO eagerly, or from the
     // demand-zero fault arm) = .bss.
@@ -1125,29 +1149,36 @@ static int map_eager_from_file(struct AddrSpace *as, bool exempt, struct Spoor *
 
     u32 prot = vma_prot_for_elf(seg->flags);
     int rc = burrow_map_in(as, exempt, b, g.floor, size, prot);
-    // L-7 F4: on FAILURE the charge is owed back (nfile == 0 on the eager path,
-    // where none was taken). On SUCCESS the mapping keeps the pages and the
-    // charge correctly describes them, so only the construction handle drops.
+    // L-7 F4: on FAILURE the charge is owed back. On SUCCESS the mapping keeps the
+    // pages and the charge correctly describes them, so only the construction
+    // handle drops.
     if (rc != 0) {
-        (void)lazy_populate_unwind(as, b, nfile);
+        (void)lazy_populate_unwind(as, b, paid);
         return rc == -(int)T_E_NOMEM ? rc : -1;   // a refused VMA is a resource refusal too
     }
+    if (!sparse) vma_paid_whole_in(as, g.floor);
     burrow_unref(b);
     return 0;
 }
 
+// The header buffer: held while the file's server answers, so it is call pages of the
+// Proc whose thread reads (I-32), the spawner's or the execer's own.
+static void exec_drop_header(void *hdr) {
+    proc_call_free(current_thread()->proc, hdr, EXEC_ELF_HEADER_MAX);
+}
+
 // Read the ELF header + program-header table from the pinned executable into a
-// kmalloc'd buffer, bounded so elf_load (which derefs the ehdr + ph[]) never
-// reads past it. Returns the buffer (caller kfree) + *got_out, or NULL with *err_out
+// buffer, bounded so elf_load (which derefs the ehdr + ph[]) never
+// reads past it. Returns the buffer (exec_drop_header) + *got_out, or NULL with *err_out
 // saying why. elf_load re-validates everything against the real file size; this is
 // purely the OOB-deref guard for handing it a header-only buffer.
 static void *exec_read_header(struct Spoor *exe, size_t *got_out, int *err_out) {
     *got_out = 0;
     *err_out = -(int)T_E_NOMEM;
-    void *hdr = kmalloc(EXEC_ELF_HEADER_MAX, 0);
+    void *hdr = proc_call_alloc(current_thread()->proc, EXEC_ELF_HEADER_MAX);
     if (!hdr)                                  return NULL;
     *err_out = -(int)T_E_IO;
-    if (((uintptr_t)hdr & 0x7) != 0)           { kfree(hdr); return NULL; }  // 8-align the Ehdr cast
+    if (((uintptr_t)hdr & 0x7) != 0)           { exec_drop_header(hdr); return NULL; }  // 8-align the Ehdr cast
 
     u8 *dst = (u8 *)hdr;
     size_t got = 0;
@@ -1155,7 +1186,7 @@ static void *exec_read_header(struct Spoor *exe, size_t *got_out, int *err_out) 
         long n = exe->dev->read(exe, dst + got, (long)(EXEC_ELF_HEADER_MAX - got),
                                 (s64)got);
         if (n < 0) {                              // #811-interruptible / I/O error
-            kfree(hdr);
+            exec_drop_header(hdr);
             *err_out = -stalk_err_code((int)n);
             return NULL;
         }
@@ -1170,12 +1201,12 @@ static void *exec_read_header(struct Spoor *exe, size_t *got_out, int *err_out) 
     // and phnum is a u16, so span <= 65535*56 fits a u64 with no wrap, and the
     // phoff > got check runs before the subtraction.
     *err_out = -(int)T_E_NOEXEC;
-    if (got < sizeof(struct Elf64_Ehdr))       { kfree(hdr); return NULL; }
+    if (got < sizeof(struct Elf64_Ehdr))       { exec_drop_header(hdr); return NULL; }
     const struct Elf64_Ehdr *eh = (const struct Elf64_Ehdr *)hdr;
-    if (eh->e_phentsize != sizeof(struct Elf64_Phdr)) { kfree(hdr); return NULL; }
+    if (eh->e_phentsize != sizeof(struct Elf64_Phdr)) { exec_drop_header(hdr); return NULL; }
     u64 phoff = eh->e_phoff;
     u64 span  = (u64)eh->e_phnum * sizeof(struct Elf64_Phdr);
-    if (phoff > (u64)got || (u64)got - phoff < span)  { kfree(hdr); return NULL; }
+    if (phoff > (u64)got || (u64)got - phoff < span)  { exec_drop_header(hdr); return NULL; }
 
     *got_out = got;
     return hdr;
@@ -1211,9 +1242,9 @@ static void *exec_read_header(struct Spoor *exe, size_t *got_out, int *err_out) 
 // musl consumes exactly the four inserted slots and rewrites argc in argv[-1]
 // (dynlink.c:1891), so the program observes the ORIGINAL argc and vector.
 
-// Build the rewritten block. Returns a kmalloc'd buffer (caller frees) with
-// *out_len / *out_argc set, or NULL if it does not fit the argv bounds or the
-// allocation fails. Pure: touches no Proc and no address space.
+// Build the rewritten block. Returns call pages of the running thread's Proc (given
+// back by proc_call_free with *out_len) with *out_len / *out_argc set, or NULL if it
+// does not fit the argv bounds or the allocation fails. Touches no address space.
 VISIBLE_IF_KERNEL_TESTS
 #ifdef KERNEL_TESTS
 static bool g_interp_argv_refuse_for_test;
@@ -1296,10 +1327,10 @@ char *exec_interp_argv(const char *interp, u32 interp_len,
         return NULL;
     }
 
-    char *blob = kmalloc((size_t)len, 0);
+    char *blob = proc_call_alloc(current_thread()->proc, (size_t)len);
 #ifdef KERNEL_TESTS
     if (blob && g_interp_argv_refuse_for_test) {
-        kfree(blob);
+        proc_call_free(current_thread()->proc, blob, (size_t)len);
         blob = NULL;
     }
 #endif
@@ -1343,7 +1374,7 @@ static int exec_load_body(struct AddrSpace *as, bool exempt, struct Proc *nsp,
                           const char *argv_data, u32 argv_data_len, u32 argc,
                           const char *env_data, u32 env_data_len, u32 envc,
                           u64 *entry_out, u64 *sp_out,
-                          struct Spoor **interp_out, char **rw_argv_out);
+                          struct Spoor **interp_out, char **rw_argv_out, u32 *rw_len_out);
 
 // The look a full spawn takes in the parent, which can still answer. It reads the
 // header and parses it, and nothing past that: an image with PT_INTERP passes, since
@@ -1364,7 +1395,7 @@ int exec_image_check(struct Spoor *exe, size_t exe_size) {
     if (!hdr) return err;
     struct elf_image img;
     int r = elf_load(hdr, exe_size, &img);
-    kfree(hdr);
+    exec_drop_header(hdr);
     if (r == ELF_LOAD_OK || r == ELF_LOAD_HAS_INTERP) return 0;
     return exec_refused_by_policy(r) ? -(int)T_E_ACCES : -(int)T_E_NOEXEC;
 }
@@ -1377,16 +1408,17 @@ int exec_load_into(struct AddrSpace *as, bool exempt, struct Proc *nsp,
                    u64 *entry_out, u64 *sp_out) {
     struct Spoor *interp = NULL;    // owned HERE once the body sets it; the
     char *rw_argv        = NULL;    // caller's own `exe` is untouched either way
+    u32 rw_len           = 0;
     int rc = exec_load_body(as, exempt, nsp, exe, exe_size,
                             prog_name, prog_name_len,
                             argv_data, argv_data_len, argc,
                             env_data, env_data_len, envc,
-                            entry_out, sp_out, &interp, &rw_argv);
+                            entry_out, sp_out, &interp, &rw_argv, &rw_len);
     // Both frees are legal here for the reason exec_setup_from_spoor's own
     // spoor_clunk is: no lock is held across this return, and a FILE Spoor's
     // clunk may sleep on a 9P Tclunk.
     if (interp) spoor_clunk(interp);
-    kfree(rw_argv);
+    proc_call_free(current_thread()->proc, rw_argv, rw_len);
     return rc;
 }
 
@@ -1396,12 +1428,12 @@ static int exec_load_body(struct AddrSpace *as, bool exempt, struct Proc *nsp,
                           const char *argv_data, u32 argv_data_len, u32 argc,
                           const char *env_data, u32 env_data_len, u32 envc,
                           u64 *entry_out, u64 *sp_out,
-                          struct Spoor **interp_out, char **rw_argv_out) {
+                          struct Spoor **interp_out, char **rw_argv_out, u32 *rw_len_out) {
     // The disposal contract FIRST, before any return can skip it: a caller
     // without out-params would silently leak the interpreter Spoor and the
     // rebuilt argv, which is the F7 shape from D-3c (a tolerant NULL that
     // leaks is worse than the inline free it replaced).
-    if (!interp_out || !rw_argv_out)
+    if (!interp_out || !rw_argv_out || !rw_len_out)
         extinction("exec_load_body without disposal out-params");
     *interp_out  = NULL;
     *rw_argv_out = NULL;
@@ -1519,13 +1551,14 @@ static int exec_load_body(struct AddrSpace *as, bool exempt, struct Proc *nsp,
                         // which is why /proc/<pid>/exe stays faithful).
                         *interp_out  = ispoor;      // disposal: the wrapper
                         *rw_argv_out = nargv;
+                        *rw_len_out  = nlen;
                         exe            = ispoor;
                         exe_size       = isize;
                         argv_data      = nargv;
                         argv_data_len  = nlen;
                         argc           = nargc;
 
-                        kfree(hdr);
+                        exec_drop_header(hdr);
                         hdr = exec_read_header(exe, &hdr_got, &hdr_err);
                         if (!hdr)              return hdr_err == -(int)T_E_NOEXEC ? -no_image : hdr_err;
                         r = elf_load(hdr, exe_size, &img);
@@ -1563,7 +1596,7 @@ static int exec_load_body(struct AddrSpace *as, bool exempt, struct Proc *nsp,
                      "(DISTRO section 7.1)\n");
         }
     }
-    kfree(hdr);
+    exec_drop_header(hdr);
     if (r != ELF_LOAD_OK) {
         // #149: name the code. The enum's comments in elf.h are the decode
         // table (-15 HAS_INTERP, -16 RWX_REJECTED, -23 HAS_DYNAMIC, ...); a
@@ -1701,7 +1734,7 @@ int exec_setup_from_spoor(struct Proc *p, struct Spoor *exe, size_t exe_size,
                             prog_name, prog_name_len,
                             argv_data, argv_data_len, argc,
                             env_data, env_len, envc, entry_out, sp_out);
-    kfree(env_data);            // copied into the frame; no-op on NULL
+    proc_call_free(p, env_data, env_len);   // copied into the frame; no-op on NULL
     if (rc != 0) {
         // #149: the pid line. Every SYS_SPAWN_* thunk reaches exec through
         // here, and all three answer a failure with a bare exits("fail-exec")

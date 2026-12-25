@@ -14,7 +14,7 @@ design:
   - "docs/ARCHITECTURE.md section 9.4"
   - "docs/IDENTITY-DESIGN.md section 9.8"
 created: 2026-08-02
-updated: 2026-10-20
+updated: 2026-12-23
 ---
 ## Purpose
 
@@ -160,6 +160,11 @@ thread proves the gate is not a blanket one.
 The full disk is the only one that refuses writes; the randomness leaves
 consume writes rather than stirring the pool, which is a deliberate deferral
 since the generator reseeds on its own cadence.
+
+The zero, full and randomness leaves say that their bytes are `stored`
+([[sub-kernel-dev]]), so a read of more than one step's 128 KiB goes on to its end. No
+other leaf does: the console and the drain may wait and take what they read away.
+`devdev.made_up_bytes_are_stored`.
 
 ### Two identity questions, and one of them must not trust a qid bit
 

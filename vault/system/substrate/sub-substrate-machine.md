@@ -47,6 +47,10 @@ inconsistencies" (TOOLING.md §3).
   which puts the IRQ-claiming sound function on the NIC's INTx line (slot 5);
   that matters only where INTx is used (`THYLACINE_ITS=off`), and
   `THYLACINE_NO_AUDIO=1` avoids it there.
+- `THYLACINE_POOL_BLKDEBUG=<config>` puts QEMU's blkdebug filter under the
+  pool drive, so the config's I/O errors (one bad sector, say) reach
+  stratumd's virtio-blk driver; run-vm says so when it boots. Pair it with
+  `THYLACINE_POOL_IMG` on a copy: the boot writes the pool.
 
 ## Mechanism
 
@@ -292,7 +296,8 @@ is what makes the I-18 IPI path reachable under HVF at all.
 ## Error paths
 
 Missing `thylacine.bin` → refuse with a build hint. Unknown
-`THYLACINE_DISPLAY` → exit 2. A missing pool/disk/ramfs is a *soft* absence:
+`THYLACINE_DISPLAY`, or a `THYLACINE_POOL_BLKDEBUG` that names no file, exits 2.
+A missing pool/disk/ramfs is a *soft* absence:
 the flag group is simply omitted and the guest degrades (no
 `/srv/stratum-fs`), which is why run-vm announces which pool it is booting.
 

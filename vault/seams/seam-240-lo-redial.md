@@ -2,12 +2,12 @@
 id: seam-240-lo-redial
 type: seam
 title: "netd: a lo-migrated UDP/ICMP slot re-dialed off-loopback silently drops"
-status: open
+status: closed
 surface: [sub-netd-server]
 opened-by: adt-net8d-r1
 tracker: "task #240"
 created: 2026-07-31
-updated: 2026-07-31
+updated: 2026-12-25
 ---
 ## Owed
 
@@ -30,3 +30,13 @@ Degradation-only on a narrow trigger (mixed loopback/non-loopback
 destinations on ONE datagram socket — reachable via the pouch AF_INET
 per-datagram `sendto` path; the native client is TCP-only). No panic,
 no leak, no cross-connection effect; UDP is unreliable by contract.
+
+## Closed (2026-12-22, B-3k)
+
+Neither kind has a one-way move any more. A datagram for this machine never enters
+smoltcp ([[sub-dgram]]) and one for the network always takes the NIC's socket, so a
+conversation serves both at once. An ICMP conversation gets an equal socket on the
+other stack when its target changes sides (`Net::icmp_move`).
+
+On main the same was reached on 2026-12-25 by moving the socket (`Net::on_stack`); this form
+replaces it. Host test of both: `a_conversation_goes_where_it_is_told`.

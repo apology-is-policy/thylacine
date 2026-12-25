@@ -1,0 +1,21 @@
+No keep-alive is sent after it was turned off.
+
+set_keep_alive(None) left the time of the next one in the timer, so one more went out: a byte
+the peer has, sent to a peer that owes nothing. netd turns it on while something is in flight
+and off again, so every exchange had such an afterword ten seconds later.
+
+0.14.0 is the same; it is mended upstream since (e707719).
+
+diff -ruN a/src/socket/tcp.rs b/src/socket/tcp.rs
+--- a/src/socket/tcp.rs	2026-12-23 05:56:56
++++ b/src/socket/tcp.rs	2026-12-23 07:49:55
+@@ -758,6 +758,9 @@
+             // If the connection is idle and we've just set the option, it would not take effect
+             // until the next packet, unless we wind up the timer explicitly.
+             self.timer.set_keep_alive();
++        } else if let Timer::Idle { keep_alive_at } = &mut self.timer {
++            // Nor would the one that is due still be sent.
++            *keep_alive_at = None;
+         }
+     }
+ 

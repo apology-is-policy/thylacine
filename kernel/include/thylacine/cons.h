@@ -235,6 +235,11 @@ bool cons_diag_line_emit(struct cons_diag_line *l);                  // one push
 bool cons_kernel_writer_begin(void);
 void cons_kernel_writer_end(void);
 
+// What programs have written so far goes to the wire, for a caller after which nothing
+// drains the ring any more (power.c). It gives up when nobody reads the wire, and takes
+// no role, since the wait for that one has no bound.
+void cons_kernel_flush(void);
+
 #ifdef KERNEL_TESTS
 // #75 test hooks (test-only). The RING needs no dedicated test -- every byte of
 // console output on every boot goes through it, so a ring bug means no boot at

@@ -657,6 +657,7 @@ struct Dev devrandom = {
     .read     = devrandom_read,
     .bread    = devrandom_bread,
     .write    = devrandom_write,
+    .stored   = dev_all_stored,
     .bwrite   = devrandom_bwrite,
 
     .remove   = devrandom_remove,

@@ -27,6 +27,8 @@ MUTANTS={
  'odir-public-fstat':[('openat.c','\t\t\te = __fstat((int)r, &st) ? -errno','\t\t\te = fstat((int)r, &st) ? -errno')],
  'raw-refusal-sets-errno':[('openat.c','\tdefault:       return -EINVAL;\n','\tdefault:       errno = EINVAL; return -EINVAL;\n')],
  'wrapper-raw':[('openat.c','\treturn __syscall_ret(__pouch_sys_open(filename, flags, mode));\n','\treturn __pouch_sys_open(filename, flags, mode);\n')],
+ 'create-no-excl':[('openat.c','((flags & O_EXCL) ? POUCH_OEXCL : 0u)','0u')],
+ 'create-no-trunc':[('openat.c','\t\tunsigned long om = omode | ((flags & O_TRUNC) ? POUCH_OTRUNC : 0u)\n','\t\tunsigned long om = omode\n')],
  'map-shared':[('__map_file.c','PROT_READ, MAP_PRIVATE, fd, 0);','PROT_READ, MAP_SHARED, fd, 0);')],
  'map-no-close':[('__map_file.c','\t__syscall(SYS_close, fd);\n','')],
  'fopen-open':[('fopen.c','\tfd = sys_open(filename, flags, 0666);\n','\tfd = open(filename, flags, 0666);\n')],
@@ -53,7 +55,7 @@ disp=re.findall(r'(?m)^#define __SYSCALL_(?:NARGS_X|NARGS|CONCAT_X|CONCAT|DISP)\
 block=re.findall(r'(?s)\n#define SIOCGSTAMPNS_OLD 0x8907\n#endif\n(.*?)\n#ifdef SYS_wait4\n',sh);assert len(block)==1,'open block not found'
 assert block[0].count('#define sys_open(...)')==1 and block[0].count('#define sys_open_cp(...)')==1,block[0]
 (a.output/'rawopen-under-test.h').write_text('\n'.join(disp)+'\n'+block[0]+'\n')
-for source,dest in [('src/internal/_pouch_fs.h','fs-under-test.h'),('src/internal/_pouch_descriptor.h','descriptor-under-test.h'),('src/fcntl/openat.c','openat-under-test.c'),('src/time/__map_file.c','map-file-under-test.c'),('src/stdio/fopen.c','fopen-under-test.c')]:
+for source,dest in [('src/internal/_pouch_fs.h','fs-under-test.h'),('src/fcntl/_pouch_fs.c','fs-under-test.c'),('src/internal/_pouch_descriptor.h','descriptor-under-test.h'),('src/fcntl/openat.c','openat-under-test.c'),('src/time/__map_file.c','map-file-under-test.c'),('src/stdio/fopen.c','fopen-under-test.c')]:
  s=text(source)
  for h in ['syscall.h','_pouch_descriptor.h','_pouch_socket.h','_pouch_fs.h','stdio_impl.h']:s=re.sub(r'(?m)^#include "'+re.escape(h)+'"','/* host boundary */',s)
  (a.output/dest).write_text(s)
