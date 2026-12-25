@@ -179,9 +179,10 @@ static void slab_init_freelist(struct kmem_cache *c, struct page *slab) {
     slab->refcount      = 0;        // inuse
 }
 
-// Allocate a new slab page from the buddy and initialize it.
-static struct page *slab_new(struct kmem_cache *c) {
-    struct page *slab = alloc_pages(c->slab_order, 0);
+// Allocate a new slab page from the buddy and initialize it. Of the caller's flags the page
+// takes KP_NOWAIT alone: KP_ZERO is about the object.
+static struct page *slab_new(struct kmem_cache *c, unsigned flags) {
+    struct page *slab = alloc_pages(c->slab_order, flags & KP_NOWAIT);
     if (!slab) return NULL;
     slab_init_freelist(c, slab);
     c->slabs_active++;
@@ -230,13 +231,13 @@ static inline bool refuse_this(const char *cache) { (void)cache; return false; }
 static inline void refuse_count(long n) { (void)n; }
 #endif
 
-static void *cache_alloc_locked(struct kmem_cache *c) {
+static void *cache_alloc_locked(struct kmem_cache *c, unsigned flags) {
     struct page *slab;
 
     if (!list_empty(&c->partial_list)) {
         slab = c->partial_list.next;
     } else {
-        slab = slab_new(c);
+        slab = slab_new(c, flags);
         if (!slab) return NULL;
         list_push_front(&c->partial_list, slab);
         c->nr_partial++;
@@ -284,7 +285,7 @@ bool kmem_cache_test_refused(void) {
 void *kmem_cache_alloc(struct kmem_cache *c, unsigned flags) {
     irq_state_t s = spin_lock_irqsave(&c->lock);
     // Beside the real allocation, so a refusal takes the same way out as a shortfall.
-    void *obj = refuse_this(c->name) ? NULL : cache_alloc_locked(c);
+    void *obj = refuse_this(c->name) ? NULL : cache_alloc_locked(c, flags);
     spin_unlock_irqrestore(&c->lock, s);
 
     if (!obj) return NULL;
