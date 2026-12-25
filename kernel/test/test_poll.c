@@ -1880,7 +1880,7 @@ void test_poll_arrays_are_counted_on_the_proc(void) {
     for (u32 k = 0; k < PB_CALLS; k++)
         TEST_EXPECT_EQ(g_pb.last[k], k < PB_PSELECT ? (s64)POLL_MAX_NFDS : 0ll,
                        "each call is served once the budget holds its arrays");
-    TEST_ASSERT(g_pb.least[PB_SLOTS] >= 18u && g_pb.least[PB_SLOTS] <= 22u, "the slots' pages");
+    TEST_ASSERT(g_pb.least[PB_SLOTS] >= 20u && g_pb.least[PB_SLOTS] <= 24u, "the slots' pages");
     _Static_assert(POLL_MAX_NFDS * sizeof(struct pollfd) == 2u * PAGE_SIZE &&
                    POLL_MAX_NFDS * sizeof(void *) == 2u * PAGE_SIZE &&
                    POLL_MAX_NFDS * sizeof(s32) == PAGE_SIZE, "2, 2 and 1 page");

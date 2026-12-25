@@ -843,12 +843,11 @@ void test_devdev_unborn_child_runs_close(void) {
 #include <thylacine/seat.h>
 static struct Spoor *g_seat_leaf, *g_seat_opened;
 static short g_seat_polled;
-static volatile bool g_seat_opener_exited;
-static void seat_opener(void *arg) {
+static long seat_opener(void *arg) {
     (void)arg;
     g_seat_opened = devdev.open(g_seat_leaf, 0);
     g_seat_polled = g_seat_opened ? devdev.poll(g_seat_opened, POLLIN, NULL) : POLLNVAL;
-    test_kthread_park_terminal(&g_seat_opener_exited);
+    return 0;
 }
 void test_devdev_seat_gate(void) {
     struct Spoor *leaf = walk_to("seat");
@@ -862,21 +861,15 @@ void test_devdev_seat_gate(void) {
     TEST_ASSERT(devdev.stat_native(leaf, &st) == 0 && (st.mode & 0777u) == 0600u, "and its mode says so");
 
     proc_test_seat_reset();
-    struct Proc *service = proc_alloc();
+    struct Proc *service = test_caught_proc(/*linux_pheno=*/false);
     TEST_ASSERT(service != NULL, "a service Proc");
-    service->state = PROC_STATE_ALIVE;
-    g_seat_leaf = leaf; g_seat_opened = NULL; g_seat_polled = -1; g_seat_opener_exited = false;
+    g_seat_leaf = leaf; g_seat_opened = NULL; g_seat_polled = -1;
     bool bound = proc_set_seat_service(service) == 0;
-    struct Thread *t = bound ? test_kthread_create_for(service, seat_opener, NULL) : NULL;
-    if (t) {
-        ready(t);
-        TEST_KTHREAD_JOIN(t, &g_seat_opener_exited);
-    }
+    struct test_caught_leg leg = test_caught_run(bound ? service : NULL, seat_opener, NULL, NULL, NULL, false);
     short outsider = devdev.poll(leaf, POLLIN, NULL);
     proc_test_seat_reset();
-    service->state = PROC_STATE_ZOMBIE;
-    proc_free(service);
-    TEST_ASSERT(bound && t != NULL, "bound, with a thread of its own");
+    test_caught_proc_free(service, &leg);
+    TEST_ASSERT(bound && leg.joined, "bound, with a thread of its own");
     TEST_ASSERT(g_seat_opened != NULL, "the service opens it");
     TEST_ASSERT((g_seat_polled & POLLNVAL) == 0, "and polls it");
     TEST_ASSERT(outsider == POLLNVAL, "an outsider cannot poll what the service opened");
