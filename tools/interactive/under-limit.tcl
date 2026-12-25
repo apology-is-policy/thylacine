@@ -43,6 +43,7 @@ proc terminal {what} {
     lc_within 40 {
         -re {halcyond: session tile leaf=(\d+) spawned pid=} { set leaf $expect_out(1,string) }
         -re {halcyond: session tile leaf=\d+ refused[^\r\n]*[\r\n]} { lc_fail "$what: [string trim $expect_out(0,string)]" }
+        -re {capacity-probe: under ended[^\r\n]*[\r\n]} { lc_fail "$what: the session is gone, [string trim $expect_out(0,string)]" }
         -re {EXTINCTION:} { lc_extinction_fail $what }
         timeout { lc_fail "$what did not open" }
         eof { lc_fail "EOF: $what" }
@@ -63,9 +64,10 @@ proc lit {where want {opens 0}} {
     set opened ""
     while {[llength $want] || ($opens && $opened eq "")} {
         lc_within 20 {
-            -re {EXTINCTION:|halcyond: (?:tile \d+ (?:pixels|storage refused|has its pixels|refused again|waits)|session tile leaf=\d+)[^\r\n]*[\r\n]} {
+            -re {EXTINCTION:|capacity-probe: under ended[^\r\n]*[\r\n]|halcyond: (?:tile \d+ (?:pixels|storage refused|has its pixels|refused again|waits)|session tile leaf=\d+)[^\r\n]*[\r\n]} {
                 set line [string trim $expect_out(0,string)]
                 if {$line eq "EXTINCTION:"} { lc_extinction_fail $where }
+                if {[string match "capacity-probe:*" $line]} { lc_fail "$where: the session is gone, $line" }
                 regexp {(?:tile|leaf=)[ ]?(\d+) (.*)} [string map {"session tile " ""} $line] -> tile what
                 switch -glob -- $what {
                     "pixels resident" { set want [lsearch -all -inline -not -exact $want $tile] }
@@ -93,9 +95,10 @@ proc until_quiet {what {bad {}}} {
     set still 0
     while {!$still} {
         lc_within 4 {
-            -re {EXTINCTION:|halcyond: [^\r\n]*[\r\n]} {
+            -re {EXTINCTION:|capacity-probe: under ended[^\r\n]*[\r\n]|halcyond: [^\r\n]*[\r\n]} {
                 set line [string trim $expect_out(0,string)]
                 if {$line eq "EXTINCTION:"} { lc_extinction_fail $what }
+                if {[string match "capacity-probe:*" $line]} { lc_fail "$what: the session is gone, $line" }
                 foreach pattern [concat [list "halcyond: session logout*"] $bad] {
                     if {[string match $pattern $line]} { lc_fail "$what: $line" }
                 }
@@ -132,6 +135,7 @@ proc session_under_a_limit {} {
     lc_within 40 {
         -re {halcyond: session up \d+x\d+ px[\r\n]} { lc_step "the session is up, in an account of its own" }
         -re {halcyond: session up [^\r\n]*undeclared[^\r\n]*[\r\n]} { lc_fail "the session has not got the display" }
+        -re {capacity-probe: under ended[^\r\n]*[\r\n]} { lc_fail "session start: [string trim $expect_out(0,string)]" }
         -re {EXTINCTION:} { lc_extinction_fail "session start" }
         timeout { lc_fail "the session did not come up" }
         eof { lc_fail "EOF at session start" }
@@ -142,6 +146,7 @@ proc session_under_a_limit {} {
     while {!$quiet} {
         lc_within 8 {
             -re {halcyond: session tile leaf=(\d+) spawned pid=} { lappend one $expect_out(1,string) }
+            -re {capacity-probe: under ended[^\r\n]*[\r\n]} { lc_fail "session start: [string trim $expect_out(0,string)]" }
             -re {EXTINCTION:} { lc_extinction_fail "session start" }
             timeout { set quiet 1 }
             eof { lc_fail "EOF after session start" }

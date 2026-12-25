@@ -23,6 +23,32 @@ needed the operator.
 
 ---
 
+## 2026-12-25 (corona, 22:55Z-23:40Z): a test that was green by luck, and a session that login had not started
+
+Opus 5.6. Both were left open by the entry below.
+
+- **S29-531, one red of the kernel's suite in about eight boots: the test's, not the kernel's.** Two threads ask for the last page of an account
+  40000 times each, and one of them never had it. The holder kept the page on purpose until the other had been refused once, so that the two do meet.
+  Where the hypervisor has one real CPU for both, that is just where it stops the holder, and the other is through with all of its tries in 20 ms.
+  With the guest on two of the Pi's four CPUs the old test is dry in 10 of 20 starts, and the holder stands at 1, 65 or 129 turns by then: 64 turns
+  between two times of keeping, and one. Nothing stays charged in any of them. On four CPUs 249 fresh guests and 4,571 rounds in three more had no red, so
+  **the one red itself was not seen again**: that it was this one is a conclusion, for it had left no counts.
+- **Three wrong turns before that.** A pause planted in the holder gave the same red, which shows only that a pause is enough. An image unpacked
+  beside the guest gave none. And my own time measurements inside the loop made a picture of two CPUs in step, one with 39,000 turns
+  and the other with 320, which was gone with the measurements (5,600 to 11,200 of 40,000). What decided was a count taken once, at the end.
+- **The test now has rounds.** Both ask at once, one has the page until the other has been refused, and the other has it next. The order is certain in two
+  rounds of 64, and the rounds have a time, since each wait costs milliseconds where CPUs are shared: my first version ran into the join's bound there. It says when it had to stop early,
+  for a fault that wants many rounds is then not found.
+  `account.siblings_share_one_limit` had the same weakness (S29-532, 8 of 20) and has the same cure.
+- **A guest that runs only the tests in question takes a second on the Pi.** That is what made hundreds of fresh starts possible.
+- **S29-530, a session that ended with status 1 and no word** wherever `login` had not started it. Only `login` hands out the right to post a service.
+  Without it `/srv/halcyon-USER` is refused, and that came after the session had joined the compositor's seat, where only an answer or the process's death
+  may end what a member owes; `paneplace` chose the death. The session's own words were already that it goes on without the service.
+  It gives the seat back first now (`leave_seat`, at most 4 s), and a retired member owes nothing (`Participant::may_owe`, a planted fault red).
+  Shown on the Pi: the session comes up in an account of its own and says `inline-media service unavailable`.
+- **The scenarios say at once that their session has ended.** `under-limit.tcl` hears the probe's `under ended` wherever it waits for the session: four
+  planted endings are red with that reason. With them, 98 faults are planted for the three scenarios, and all are red.
+
 ## 2026-12-25 (corona, 22:00Z-22:50Z): the new userspace in a guest, without a bake
 
 Opus 5.6. The Mac had no room for a bake, and its bay was taken for hours. The Pi can run the new programs all the same: an older baked

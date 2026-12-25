@@ -386,7 +386,10 @@ service. `paneplace` then exits the whole process if the member may owe a cancel
 (`Participant::may_owe`) or the service was published, because only process death
 answers for a member the table holds (`tools/interactive/ls-graphical-sak-unread.exp`).
 A member the table refused owes nothing, so its failure leaves the session running
-without the service.
+without the service. So does a name that is refused after the Join, which every session gets that
+`login` did not start (no `MAY_POST_SERVICE`): `leave_seat` retires the member, bounded at 4 s,
+and only then says that there is no service. Until 2026-12-25 such a session ended there with
+status 1 and no word (S29-530).
 `session_seat::Link` dispatches Bind/Unbind through the already-preopened ordered
 HIA channel on the dedicated service executor. Interaction supplies the shared
 request sequence and transport slot. `hostbindings::Bindings` separately tracks

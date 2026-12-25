@@ -211,6 +211,12 @@ page reaching `free_pages` after its sponsor died; a kthread working for a Proc 
 the root; and whether `account_unref`'s free is safe under every lock a `free_pages`
 caller can hold, which MM-1c makes a production path.
 
+A test of two CPUs against each other must not count on their taking turns: a hypervisor with one real
+CPU for both stops one of them wherever it waits, also with the page in its hand (S29-531, red once).
+`account.one_page_has_one_owner` goes by rounds in which each has the page, and
+`account.siblings_share_one_limit` begins with a page for each. The first runs at most a second and says so
+when that was fewer than its 20000 rounds, since a fault that wants many is then not found.
+
 ## Seams
 
 `kernel/test/test_mm0_holders.c` still pins today's limits: [[sub-kernel-retention]].

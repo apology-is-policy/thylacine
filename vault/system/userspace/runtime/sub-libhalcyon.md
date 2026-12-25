@@ -98,7 +98,8 @@ refused twice at one snapshot raced nothing and retrying would spin. A member th
 has not joined samples and waits: `Coordinator::sample` reads a reserving peer's own
 record before its lane is pinned, and pins nothing and certifies nothing.
 `Participant::may_owe` holds from the send of a Join, because the table serves one
-before its reply can be read, and only a refusal of a first Join clears it.
+before its reply can be read, and only a refusal of a first Join or the answer to a Retire
+clears it.
 `Participant::parked` says the compositor cannot answer, so that time is not the
 member's to account for. It stops holding `PARKED_CEILING_MS` (120 s) after the first
 reply away, whatever replies follow: the kernel gives FAILED no deadline and a held
