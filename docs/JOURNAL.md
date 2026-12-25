@@ -22,6 +22,20 @@ needed the operator.
 
 
 ---
+## 2026-12-25, from 17:43Z (leda): main would not compile without its tests, and three tests of mine that counted wrong
+
+Twenty-second run, on Opus 5.6. `main` is in the follow-ups again (6a7cc5f99), and from there in the three branches that wait on them.
+
+**`main` did not compile as a normal image has it.** The logout cure (a68f0b24e) named `dev9p.dc` in `kernel/9p_attach.c`. `dev9p` is declared for other files only with the in-kernel tests on. I compiled the merge in both shapes and one was red; `main` alone was red in the same place. The cure is a constant that was there already (a09430c67). aux had it on `main` three minutes after I told the room, and their own bake for people had just stopped at the same line. `tools/check-production.sh --all` builds that shape. Nobody had run it for that landing.
+
+**Three reds at a first boot, none of them the kernel's.** `long-loops` had grown by the stake and by round 31's cures without a boot (3071 of 3074, Pi).
+
+- `long_loops.dying_unmap` wanted `-EIO` of a call that says -1 for each refusal. It asks the function below now, which names the reason.
+- `long_loops.many_mappings` and `.refused_by_a_sibling` still counted resident pages, after I had changed the pieces to count installed leaves. The second is the worse one: its sibling never came, and the fixture then wrote a count into the space that the space did not have. That printed an over-refund, which is what a real accounting fault would have printed.
+- The host program that runs `burrow.c` on the Mac had been green on that very change. It checks that a pause comes after 256 leaves; it does not know what a test in the guest expects.
+
+**The merge into `long-loops` had one thing to decide.** The stack of dead Burrows can carry a live one now: an image of a session nobody can open again, which the cache is asked to let go. `long-loops` had rebuilt everything around that stack. Both rules stand in `burrow_free_deferred`, and the cache offers the CPU after each image it lets go, up to 128 in one call.
+
 ## 2026-12-25, from 16:43Z (leda): a red boot, and a number that nothing has to walk for
 
 Twenty-first run, on Opus 5.6. The code is on `long-loops` and, for one cure, on `leda-next`; this branch carries the journal alone.
