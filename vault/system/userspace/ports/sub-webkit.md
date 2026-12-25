@@ -32,7 +32,7 @@ hazards: []
 abis: []
 design: [docs/BROWSER-DESIGN.md, docs/BROWSER-IPC-DESIGN.md]
 created: 2026-09-21
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -436,7 +436,7 @@ with fewer rights. The patch also mends a fault of upstream's: the loop keeps it
 whose `remove()` left the removed node checked pointers to its former children. A timer that had fired
 and outlived the next one then ended the process, `jsc` too.
 
-**WebKit's messages over hyphae (B-4, patch 0008, fifteen files).**
+**WebKit's messages over hyphae (B-4, patch 0008, seventeen files).**
 `ConnectionThylacine.cpp` stands where `ConnectionUnix.cpp` stands elsewhere.
 One IPC message is one or more messages of a hypha. Each has a 24-byte header; the first has a
 byte of rights for each attachment and as much of the body as fits in the block size of the
@@ -478,9 +478,14 @@ the message, and so does the client then:
   The gate goes along when a promise is passed on to another of its type. One that is turned into another type names no
   queue, and is settled on the connection's, where `mayReceive` does not sleep: without room it ends the connection.
 - A message that a thread has waited for by its name, such a reply, and a reply to a handler with a dispatcher go
-  through `handleMessage`, which ends the connection when they are refused or cannot be decoded. `MessageScope` says
-  for each thread which message `markCurrentlyDispatchedMessageAsInvalid` means, since a handler may run the loop that
-  brings the next one (`m_threadsOfReceivers`).
+  through `handleMessage`, which ends the connection when they are refused or cannot be decoded. `sendSync` does the same
+  for its reply. A stream decodes the reply to its own synchronous message by itself and tells nobody of one that it
+  cannot decode.
+- Every road asks `mayReceive` before it decodes, `sendSync` and both sides of a stream too (`StreamClientConnection::sendSync`,
+  `StreamServerConnection::processOutOfStreamMessage`): a file that is gone is the end of the connection and no invalid
+  message, of which the client would be told.
+- `MessageScope` says for each thread which message `markCurrentlyDispatchedMessageAsInvalid` means, since a handler may
+  run the loop that brings the next one (`m_threadsOfReceivers`).
 
 What is on its way to a queue of its receiver's, or of its reply's handler, stays in the connection (`KeptMessage`,
 `m_messagesForReceivers`), and the function in that queue has only its number. So it goes with `cutOff()`, and with an
@@ -502,11 +507,12 @@ waits to be sent the side that made the connection stops reading (`mayRead`), un
 dispatcher waits (`SyncMessageState::isWaiting`) or the peer has closed. At each further MiB of any connection
 `isRoomLeftInAll` takes the sum, without connections that were cut off. Past 256 MiB the connection waits, except for the oldest unfinished message
 while less than 16 MiB of all is complete. `cutOff()` ends one that is still unfinished after ten seconds of reading, or the largest
-if the thread waits, and frees its messages from its own queue, without the dispatcher; one that is closing goes at once as well. What waits to be sent
-has two limits over all (`limitUnsent`), asked where a connection's own sum passes another MiB, and every ten seconds while an output is
+if the thread waits, and frees its messages from its own queue, without the dispatcher. What an invalidated connection has still to send
+stays then (`Unsent::Stays`), also when a claim was lost; it goes when the peer sent what was refused, or for the limits that follow (`Unsent::Goes`, `m_dropsUnsent`). What waits to be sent
+has two limits over all (`limitUnsent`, which ends one connection after another until they hold), asked where a connection's own sum passes another MiB, and every ten seconds while an output is
 pending (`m_unsentLimitTimer`, which stops with the descriptor: a delayed function would keep the queue's thread). `m_lastTaken` is when the peer
 last took something: a write that succeeded, or the first message after an empty queue, set before its bytes; it means nothing before
-`m_isOtherSideThere`, the first thing that the peer sent or took. Past 64 MiB, with the files' sizes, of those that have taken nothing for ten seconds the one of
+`m_isOtherSideThere`, the first thing that the peer sent, or took out of a full queue. Past 64 MiB, with the files' sizes, of those that have taken nothing for ten seconds the one of
 them ends that holds the most. Past 512 MiB of all, without those sizes, the one ends that has had more than 16 MiB for the longest time (`m_fullSince`), or the
 one that holds the most when none has: a peer that takes a little now and then does not get out of that. One that is not open yet does not count. `maySend` refuses a message of more than 128 MiB or 254 attachments in
 the call that sends it; a reply of that size ends the connection.
@@ -722,7 +728,8 @@ check with no fault handler and the exit stubs that crashed on a full pool
   a re-forage.
 - Patch 0008 has never been compiled for the device as part of WebKit. Its evidence is
   WebKit's own tests and ours on Linux over a stand-in for the calls (`tools/webkit-ipc.py`); `docs/BROWSER-IPC-DESIGN.md`
-  section 12 lists what waits for B-5.
+  section 12 lists what waits for B-5. What it has inside `ENABLE(IPC_TESTING_API)` was compiled by nothing: no
+  build here turns that flag on.
 - A long BBQ or OMG loop polls no trap, upstream too (the signal path of
   `VMTraps` handles JS only), so once they run the only way to stop one is to
   kill the process.

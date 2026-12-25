@@ -784,11 +784,15 @@ rest. Two cases need more:
 
 What a connection holds goes at once when it is ended for a limit, or when the chrome invalidates it, whatever the
 threads that would have received its messages are doing: also what a work queue was given and has not
-received, a reply that is on its way to its handler or waits there, and what a connection that is closing had still
-to send. Only the reply to a thread that handles another request inside its wait stays until the thread comes back to
-it. When the tab has closed, or has broken a rule, all that it sent before is still received, as anywhere else, and
-counts until then. Otherwise tabs that send much and exit, one after another, would get round the limit. If the chrome
-invalidates the connection after that, only what other threads than its own were given is still received.
+received, and a reply that is on its way to its handler or waits there. Only the reply to a thread that handles another
+request inside its wait stays until the thread comes back to it. When the tab has closed, or has broken a rule, all
+that it sent before is still received, as anywhere else, and counts until then. Otherwise tabs that send much and exit,
+one after another, would get round the limit. If the chrome invalidates the connection after that, only what other
+threads than its own were given is still received, and a reply for its own when nothing else was dropped.
+
+What an invalidated connection had still to send is another matter. It goes out, as section 6 says, also when the
+chrome meanwhile finds no room for a file that came over it. Only when the tab has broken a rule, or too much waits to
+be sent (below), does it go at once as well.
 
 So 400 MiB of messages can be here at most: the 256, the 16, and one message of 128; and less than one
 more for each connection, which looks at the sum when it has grown by that. Buffers grow by
@@ -809,11 +813,12 @@ large ones. A tab that does nothing wrong always reads, however much it was give
 connections of a process together:
 
 - *Past 64 MiB for tabs that have taken nothing for ten seconds* the one of them ends that holds the most. What waits
-  for a tab that reads does not count here. Nor does one that has neither sent nor taken anything yet: it may still be
-  starting, on a slow disk with ten others.
+  for a tab that reads does not count here. Nor does one that has not sent anything yet, nor taken anything out of a
+  queue that was full: it may still be starting, on a slow disk with ten others.
 - *Past 512 MiB for all of them* there is no time to see who reads. Of the tabs for which more than their own 16 MiB
   wait, the one ends for which that has been so for the longest time, and when there is none, the one that holds the
-  most.
+  most. The next one follows until the rest is within the limit, because an answer of 128 MiB may be far more than the
+  first one gives back. So 512 MiB wait at most, and one message more for each thread that sends.
 
 The second rule does not ask who took something last. A hostile tab that holds nearly all of it and takes a little
 every millisecond would look better than an honest one that was busy for five, and would have the others ended one
@@ -821,7 +826,8 @@ after another. Nor does it ask first who holds the most: that may be a tab that 
 The chrome looks when what waits for one connection passes another MiB, and again every ten seconds while a tab's queue
 is full. A message
 counts with the pages that it takes. A file counts 1 MiB, because it is a descriptor of the chrome until
-it is offered, of which a process may hold 1024: half of them can wait here at most. Its size counts for the first
+it is offered, of which a process may hold 1024: half of them can wait here at most, and those of one message more, 254.
+Its size counts for the first
 limit and for the 16 MiB of one connection. For the second it does not, since the chrome holds a file once and may
 be sending it to every tab, and section 9 bounds what it holds. What waits for a connection to be opened does not
 count: its other side has no part in it.
@@ -839,7 +845,7 @@ messages may itself be waiting for this very reply, in a way that the connection
 of its delivery: WTF's `NativePromise` asks the connection first, and the connection may deliver later. So no handler
 runs inside a promise, one that a message before it has disconnected stays disconnected, and a handler that runs the
 loop for a promise behind it gets it. When one of the messages before a reply was lost, its handler is told that there
-is no reply, and so it is when an invalidation has dropped them.
+is no reply, and so it is when an invalidation has dropped messages, since they may have been before it.
 
 A thread that sleeps while it waits for a message, or a work queue's, may be the one that would give room
 back, so it tries for one second. While another thread is handling a message that has files, it tries for ten:
@@ -873,7 +879,9 @@ What remains, and is accepted:
   while it waits for a reply itself, or when it asks a promise that names no thread and whose reply is there already.
 - An honest tab can end for what waits to be sent when the chrome has given it more than 16 MiB at once, 512 MiB
   wait in all, and no other tab has been past its 16 MiB for longer; or when it was stopped for ten seconds, by a
-  debugger for example, and it holds the most of more than 64 MiB that wait for tabs which stand still.
+  debugger for example, and it holds the most of more than 64 MiB that wait for tabs which stand still. More than 512
+  files that wait at once are such an amount too, also when the other side reads as fast as it can. The same holds
+  for any other process whose connection the chrome made, the network process too, and then every tab loses its network.
 - Hostile tabs that take a little now and then can keep 512 MiB of the chrome's memory for as long as they like.
 - A tab that closes gives its last files ten seconds to be received. After that they are gone, and
   the chrome sees the connection end at that message.
@@ -926,6 +934,7 @@ with "not supported", so ours take their place. What waits for B-5:
 |---|---|
 | The same tests on the device, between two processes | They need the test program, which links WebCore. The stand-in has the calls' rules but not the kernel's locks, limits and exits |
 | A process that sends files and exits | Its offers end with it (6.1). WebKit's helper processes close their connection and leave at once. They have to wait, for a limited time, until it is closed |
+| A program that gives more than 512 files at once | A file is a descriptor of its sender until the connection's thread has offered it, and a process has 1024. WebKit's own test gives 2004 and gets through when the other side is fast; here it runs with 500. A page that draws thousands of new pictures could give as many to a GPU process. If there is one, the thread that sends should offer the files itself, which needs no order |
 | Starting a process with its end of a connection and no root | WebKit's launcher does not exist here yet |
 | Descriptors and threads | A connection has a thread and three descriptors, its end and the two of its run loop's wake-up pipe; a process has 1024. One of WebKit's tests opens 800 connections and has to be cut down |
 | What the chrome keeps of each tab | The messages are limited until they are received. Whether a picture, a buffer or a channel is kept after that, only the feature that keeps it knows. The chrome needs an allowance for each tab, and ends the tab that goes past it. The same holds for memory that it shares with a tab and the tab does not take |

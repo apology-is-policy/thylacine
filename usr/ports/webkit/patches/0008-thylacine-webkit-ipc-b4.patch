@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Fri, 25 Dec 2026 01:55:14 +0100
+Date: Fri, 25 Dec 2026 03:06:26 +0100
 Subject: [PATCH] thylacine: B-4 WebKit's connections, semaphores and shared
  memory over hyphae
 
@@ -18,19 +18,22 @@ other, and one that began a message and stopped ends. Only where a thread waits
 for what may be behind all this does the largest end. A peer that never reads
 its answers is read no further either. Past a limit for those that have read
 nothing for ten seconds one of them ends, and past a larger one for all of them
-the one that has been past its own limit for the longest time. What a connection holds goes at once when it
-is ended for a limit or invalidated here, also what is on its way to a work
-queue, a reply too.
+the one that has been past its own limit for the longest time, and more of them
+until the rest is within it. What a connection has read goes at once when it is
+ended for a limit or invalidated here, also what is on its way to a work queue,
+a reply too.
 
 A claim that finds no room is made again, and nothing overtakes its message,
 neither the end nor a reply whose handler or promise has the same thread. The
 dispatcher sleeps for it only while it waits for a reply itself. The thread that
 reads never does.
 
-An invalidated connection sends what it was given before. One that has offered
+An invalidated connection sends what it was given before, unless the other side
+has broken a rule or takes too little of it. One that has offered
 files closes in order, since its offers end with it, for ten seconds at most. A
 message that cannot be sent, or whose claim is refused, ends the connection: the
-receiver may see a stream stop early, but never one with a gap. One that is too
+receiver may see a stream stop early, but never one with a gap, and the client
+is not told of an invalid message for it. One that is too
 large is refused when it is sent, where the caller sees it.
 
 A semaphore is a small hypha. A wait ends when the other side is gone, and a
@@ -44,8 +47,8 @@ more goes when a connection is invalidated, and the messages before a reply are
 found by their order, since the last of them may be gone; flushSentMessages()
 waits for the message that is being sent; a connection that did not open is not
 valid; a receiver on a work queue that refuses a message ends the connection, as
-one on the dispatcher does, and so does a reply that is refused or that cannot be
-decoded, a synchronous one too.
+one on the dispatcher does, and so does a reply that is refused or that cannot
+be decoded, a synchronous one too, unless a stream asked for it.
 
 Not built by the JSCOnly port. Tested on Linux over a stand-in for the calls,
 with WebKit's own tests of connections, events and streams.
@@ -53,8 +56,8 @@ with WebKit's own tests of connections, events and streams.
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
  .../platform/unix/SharedMemoryUnix.cpp        |   22 +-
- Source/WebKit/Platform/IPC/Connection.cpp     |  406 +++++-
- Source/WebKit/Platform/IPC/Connection.h       |  275 +++-
+ Source/WebKit/Platform/IPC/Connection.cpp     |  401 +++++-
+ Source/WebKit/Platform/IPC/Connection.h       |  289 +++-
  Source/WebKit/Platform/IPC/Decoder.cpp        |   13 +
  Source/WebKit/Platform/IPC/Decoder.h          |   24 +
  Source/WebKit/Platform/IPC/Encoder.h          |   17 +
@@ -63,11 +66,13 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  Source/WebKit/Platform/IPC/IPCSemaphore.h     |    7 +
  .../Platform/IPC/MessageReceiveQueues.h       |   14 +
  .../Platform/IPC/StreamClientConnection.cpp   |    4 +
- .../IPC/thylacine/ConnectionThylacine.cpp     | 1212 +++++++++++++++++
+ .../Platform/IPC/StreamClientConnection.h     |    4 +
+ .../Platform/IPC/StreamServerConnection.cpp   |    5 +
+ .../IPC/thylacine/ConnectionThylacine.cpp     | 1225 +++++++++++++++++
  .../Platform/IPC/thylacine/CountedBytes.h     |   72 +
  .../IPC/thylacine/IPCSemaphoreThylacine.cpp   |  136 ++
  .../Platform/IPC/unix/IPCUtilitiesUnix.cpp    |    2 +-
- 15 files changed, 2193 insertions(+), 28 deletions(-)
+ 17 files changed, 2222 insertions(+), 30 deletions(-)
  create mode 100644 Source/WebKit/Platform/IPC/thylacine/ConnectionThylacine.cpp
  create mode 100644 Source/WebKit/Platform/IPC/thylacine/CountedBytes.h
  create mode 100644 Source/WebKit/Platform/IPC/thylacine/IPCSemaphoreThylacine.cpp
@@ -128,7 +133,7 @@ index c534f8fe7e..692cbacd92 100644
      // See https://bugs.webkit.org/show_bug.cgi?id=131542.
  
 diff --git a/Source/WebKit/Platform/IPC/Connection.cpp b/Source/WebKit/Platform/IPC/Connection.cpp
-index 4eb0903209..0c11a34dd1 100644
+index 4eb0903209..5c919bd416 100644
 --- a/Source/WebKit/Platform/IPC/Connection.cpp
 +++ b/Source/WebKit/Platform/IPC/Connection.cpp
 @@ -112,6 +112,25 @@ public:
@@ -252,7 +257,7 @@ index 4eb0903209..0c11a34dd1 100644
          m_didScheduleDispatchMessagesWorkSet.remove(&connection);
          m_allMessagesShouldBeDispatchedWhileWaitingForSyncReplySet.remove(&connection);
          Deque<ConnectionAndIncomingMessage> messagesToPutBack;
-@@ -294,9 +351,45 @@ void Connection::SyncMessageState::dispatchMessagesAndResetDidScheduleDispatchMe
+@@ -294,10 +351,46 @@ void Connection::SyncMessageState::dispatchMessagesAndResetDidScheduleDispatchMe
          m_messagesToDispatchWhileWaitingForSyncReply = WTF::move(messagesToPutBack);
      }
  
@@ -284,8 +289,8 @@ index 4eb0903209..0c11a34dd1 100644
 +        m_messagesToDispatchWhileWaitingForSyncReply.prepend(messagesToPutBack.takeLast());
 +    // The connection has a turn waiting for them.
 +    m_didScheduleDispatchMessagesWorkSet.add(connection);
-+}
-+
+ }
+ 
 +Decoder* Connection::SyncMessageState::firstMessage(Connection& connection)
 +{
 +    Locker locker { m_lock };
@@ -294,11 +299,12 @@ index 4eb0903209..0c11a34dd1 100644
 +            return connectionAndIncomingMessage.message.ptr();
 +    }
 +    return nullptr;
- }
++}
 +#endif
- 
++
  Connection::PendingSyncReply::PendingSyncReply() = default;
  
+ Connection::PendingSyncReply::PendingSyncReply(Connection::SyncRequestID syncRequestID)
 @@ -437,6 +530,11 @@ void Connection::removeMessageReceiver(ReceiverName receiverName, uint64_t desti
  template<typename MessageReceiverType>
  void Connection::dispatchMessageReceiverMessage(MessageReceiverType& messageReceiver, UniqueRef<Decoder>&& decoder)
@@ -474,7 +480,7 @@ index 4eb0903209..0c11a34dd1 100644
      bool timedOut = false;
      while (!timedOut) {
          // First, check if we have any messages that we need to process.
-@@ -973,9 +1128,16 @@ auto Connection::waitForSyncReply(SyncRequestID syncRequestID, MessageName messa
+@@ -973,7 +1128,9 @@ auto Connection::waitForSyncReply(SyncRequestID syncRequestID, MessageName messa
  
                      // Dispatch messages (that return true for shouldDispatchMessageWhenWaitingForSyncReply()) that
                      // were received before this sync reply, in order to maintain ordering.
@@ -484,15 +490,8 @@ index 4eb0903209..0c11a34dd1 100644
 +                        syncState->dispatchMessagesUntil(*identifierOfLastMessageToDispatchBeforeSyncReply);
                  }
  
-+#if OS(THYLACINE)
-+                // One of those messages may be lost.
-+                if (m_isCutOff)
-+                    return makeUnexpected(Error::InvalidConnection);
-+#endif
                  return makeUniqueRefFromNonNullUniquePtr(WTF::move(replyDecoder));
-             }
- 
-@@ -1144,6 +1306,10 @@ void Connection::processIncomingMessage(UniqueRef<Decoder> message)
+@@ -1144,6 +1301,10 @@ void Connection::processIncomingMessage(UniqueRef<Decoder> message)
      }
  
      if ((message->shouldDispatchMessageWhenWaitingForSyncReply() == ShouldDispatchWhenWaitingForSyncReply::YesDuringUnboundedIPC && !message->isAllowedWhenWaitingForUnboundedSyncReply()) || (message->shouldDispatchMessageWhenWaitingForSyncReply() == ShouldDispatchWhenWaitingForSyncReply::Yes && !message->isAllowedWhenWaitingForSyncReply())) {
@@ -503,7 +502,7 @@ index 4eb0903209..0c11a34dd1 100644
          dispatchDidReceiveInvalidMessage(message->messageName(), message->indicesOfObjectsFailingDecoding());
          return;
      }
-@@ -1257,6 +1423,10 @@ void Connection::connectionDidClose()
+@@ -1257,6 +1418,10 @@ void Connection::connectionDidClose()
  
  bool Connection::canSendOutgoingMessages() const
  {
@@ -514,7 +513,7 @@ index 4eb0903209..0c11a34dd1 100644
      return m_isConnected && platformCanSendOutgoingMessages();
  }
  
-@@ -1270,7 +1440,8 @@ void Connection::sendOutgoingMessages()
+@@ -1270,7 +1435,8 @@ void Connection::sendOutgoingMessages()
  
          {
              Locker locker { m_outgoingMessagesLock };
@@ -524,7 +523,7 @@ index 4eb0903209..0c11a34dd1 100644
                  m_outgoingMessagesEmptyCondition.notifyAll();
                  break;
              }
-@@ -1278,8 +1449,15 @@ void Connection::sendOutgoingMessages()
+@@ -1278,8 +1444,15 @@ void Connection::sendOutgoingMessages()
          }
          ASSERT(message);
  
@@ -541,7 +540,7 @@ index 4eb0903209..0c11a34dd1 100644
      }
  }
  
-@@ -1321,10 +1499,18 @@ void Connection::dispatchSyncMessage(Decoder& decoder)
+@@ -1321,10 +1494,18 @@ void Connection::dispatchSyncMessage(Decoder& decoder)
  void Connection::dispatchDidReceiveInvalidMessage(MessageName messageName, const Vector<uint32_t>& indicesOfObjectsFailingDecoding)
  {
      dispatchToClient([protectedThis = Ref { *this }, messageName, indicesOfObjectsFailingDecoding] {
@@ -560,7 +559,7 @@ index 4eb0903209..0c11a34dd1 100644
  }
  
  void Connection::dispatchDidCloseAndInvalidate()
-@@ -1335,11 +1521,132 @@ void Connection::dispatchDidCloseAndInvalidate()
+@@ -1335,11 +1516,132 @@ void Connection::dispatchDidCloseAndInvalidate()
          RefPtr client = protectedThis->m_client.get();
          if (!client)
              return;
@@ -693,7 +692,7 @@ index 4eb0903209..0c11a34dd1 100644
  size_t Connection::pendingMessageCountForTesting() const
  {
      // Note: current testing does not need to inspect the sync message state.
-@@ -1391,6 +1698,9 @@ void Connection::enqueueIncomingMessage(UniqueRef<Decoder> incomingMessage)
+@@ -1391,6 +1693,9 @@ void Connection::enqueueIncomingMessage(UniqueRef<Decoder> incomingMessage)
  
      if (!m_syncState)
          return;
@@ -703,7 +702,7 @@ index 4eb0903209..0c11a34dd1 100644
      if (isIncomingMessagesThrottlingEnabled()) {
          dispatcher()->dispatch([protectedThis = Ref { *this }] {
              protectedThis->dispatchIncomingMessages();
-@@ -1400,6 +1710,7 @@ void Connection::enqueueIncomingMessage(UniqueRef<Decoder> incomingMessage)
+@@ -1400,6 +1705,7 @@ void Connection::enqueueIncomingMessage(UniqueRef<Decoder> incomingMessage)
              protectedThis->dispatchOneIncomingMessage();
          });
      }
@@ -711,7 +710,7 @@ index 4eb0903209..0c11a34dd1 100644
  }
  
  void Connection::dispatchMessage(Decoder& decoder)
-@@ -1466,6 +1777,11 @@ void Connection::dispatchMessage(UniqueRef<Decoder> message)
+@@ -1466,6 +1772,11 @@ void Connection::dispatchMessage(UniqueRef<Decoder> message)
          }
      }
  
@@ -723,7 +722,7 @@ index 4eb0903209..0c11a34dd1 100644
      if (message->shouldUseFullySynchronousModeForTesting()) {
          if (!m_fullySynchronousModeIsAllowedForTesting) {
  #if ENABLE(IPC_TESTING_API)
-@@ -1473,6 +1789,9 @@ void Connection::dispatchMessage(UniqueRef<Decoder> message)
+@@ -1473,6 +1784,9 @@ void Connection::dispatchMessage(UniqueRef<Decoder> message)
                  return;
  #endif
              protect(client())->didReceiveInvalidMessage(*this, message->messageName(), message->indicesOfObjectsFailingDecoding());
@@ -733,7 +732,7 @@ index 4eb0903209..0c11a34dd1 100644
              return;
          }
          m_inDispatchMessageMarkedToUseFullySynchronousModeForTesting++;
-@@ -1488,6 +1807,9 @@ void Connection::dispatchMessage(UniqueRef<Decoder> message)
+@@ -1488,6 +1802,9 @@ void Connection::dispatchMessage(UniqueRef<Decoder> message)
      if (isDispatchingMessageWhileWaitingForSyncReply)
          m_inDispatchMessageMarkedDispatchWhenWaitingForSyncReplyCount++;
  
@@ -743,7 +742,7 @@ index 4eb0903209..0c11a34dd1 100644
      bool oldDidReceiveInvalidMessage = m_didReceiveInvalidMessage;
      m_didReceiveInvalidMessage = false;
  
-@@ -1519,8 +1841,16 @@ void Connection::dispatchMessage(UniqueRef<Decoder> message)
+@@ -1519,8 +1836,16 @@ void Connection::dispatchMessage(UniqueRef<Decoder> message)
      if (m_ignoreInvalidMessageForTesting)
          return;
  #endif
@@ -760,7 +759,7 @@ index 4eb0903209..0c11a34dd1 100644
  }
  
  size_t Connection::numberOfMessagesToProcess(size_t totalMessages)
-@@ -1559,15 +1889,35 @@ Ref<SerialFunctionDispatcher> Connection::dispatcher()
+@@ -1559,15 +1884,35 @@ Ref<SerialFunctionDispatcher> Connection::dispatcher()
      return dispatcher.releaseNonNull();
  }
  
@@ -799,7 +798,7 @@ index 4eb0903209..0c11a34dd1 100644
      }
  
      dispatchMessage(makeUniqueRefFromNonNullUniquePtr(WTF::move(message)));
-@@ -1583,19 +1933,24 @@ void Connection::dispatchSyncStateMessages()
+@@ -1583,19 +1928,24 @@ void Connection::dispatchSyncStateMessages()
  
  void Connection::dispatchIncomingMessages()
  {
@@ -827,7 +826,7 @@ index 4eb0903209..0c11a34dd1 100644
          // Incoming messages may get adding to the queue by the IPC thread while we're dispatching the messages below.
          // To make sure dispatchIncomingMessages() yields, we only ever process messages that were in the queue when
          // dispatchIncomingMessages() was called. Additionally, the message throttling may further cap the number of
-@@ -1609,9 +1964,13 @@ void Connection::dispatchIncomingMessages()
+@@ -1609,9 +1959,13 @@ void Connection::dispatchIncomingMessages()
          // Re-schedule ourselves *before* we dispatch the messages because we want to process follow-up messages if the client
          // spins a nested run loop while we're dispatching a message. Note that this means we can re-enter this method.
          if (!m_incomingMessages.isEmpty()) {
@@ -841,7 +840,7 @@ index 4eb0903209..0c11a34dd1 100644
          }
      }
  
-@@ -1620,10 +1979,9 @@ void Connection::dispatchIncomingMessages()
+@@ -1620,10 +1974,9 @@ void Connection::dispatchIncomingMessages()
      for (size_t i = 1; i < messagesToProcess; ++i) {
          {
              Locker locker { m_incomingMessagesLock };
@@ -855,7 +854,7 @@ index 4eb0903209..0c11a34dd1 100644
          dispatchMessage(makeUniqueRefFromNonNullUniquePtr(WTF::move(message)));
      }
 diff --git a/Source/WebKit/Platform/IPC/Connection.h b/Source/WebKit/Platform/IPC/Connection.h
-index 915dc5e5b2..10cf270baa 100644
+index 915dc5e5b2..e3f4523ed1 100644
 --- a/Source/WebKit/Platform/IPC/Connection.h
 +++ b/Source/WebKit/Platform/IPC/Connection.h
 @@ -94,6 +94,13 @@
@@ -943,7 +942,7 @@ index 915dc5e5b2..10cf270baa 100644
  
      Condition m_waitForMessageCondition;
      Lock m_waitForMessageLock;
-@@ -788,6 +838,181 @@ private:
+@@ -788,6 +838,185 @@ private:
      Vector<RefPtr<AHardwareBuffer>, 2> m_incomingHardwareBuffers;
      Vector<RefPtr<AHardwareBuffer>, 2> m_outgoingHardwareBuffers;
  #endif
@@ -1045,6 +1044,7 @@ index 915dc5e5b2..10cf270baa 100644
 +    };
 +    static UnsentBytes bytesToSend(const Encoder&);
 +    bool isUnsentSumDue(Encoder&, UnsentBytes) WTF_REQUIRES_LOCK(m_outgoingMessagesLock);
++    static RefPtr<Connection> connectionWithTooMuchUnsent();
 +    static void limitUnsent();
 +    void limitUnsentLater();
 +    void limitUnsentAgain();
@@ -1053,7 +1053,9 @@ index 915dc5e5b2..10cf270baa 100644
 +    std::unique_ptr<Decoder> takeForReceiver(uint64_t number);
 +    void dropMessagesForReceivers();
 +    bool markMessageOfReceiverAsInvalid();
-+    void cutOff();
++    // Of a connection that was invalidated before. Any other ends with all it has.
++    enum class Unsent : bool { Stays, Goes };
++    void cutOff(Unsent);
 +    void endAfterRefusedMessage();
 +    bool isReceiverWaiting() const;
 +    Decoder* firstSyncMessage() WTF_REQUIRES_LOCK(m_incomingMessagesLock);
@@ -1082,6 +1084,7 @@ index 915dc5e5b2..10cf270baa 100644
 +    bool m_endsWhenMessageIsTooLarge { false };
 +    bool m_isClosing { false }; // Invalidated, and not through with the other side.
 +    std::atomic<bool> m_isCutOff { false }; // Nobody receives anything any more.
++    std::atomic<bool> m_dropsUnsent { false }; // Then what waits to be sent goes too, in a moment.
 +    std::atomic<bool> m_isOpen { false };
 +    Function<void()> m_sendPendingOutputMessage;
 +    IncomingMessage m_incomingMessage;
@@ -1096,7 +1099,7 @@ index 915dc5e5b2..10cf270baa 100644
 +    const CountedBytes::Sum m_unsentInFiles { CountedBytes::Sum::create(0) };
 +    std::atomic<MonotonicTime> m_lastTaken;
 +    std::atomic<MonotonicTime> m_fullSince; // When unsentLimit was passed for the last time.
-+    std::atomic<bool> m_isOtherSideThere { false }; // It has sent or taken something.
++    std::atomic<bool> m_isOtherSideThere { false }; // It has sent something, or taken something out of a full queue.
 +
 +    // The message of which parts are still to come: its number, its share of those bytes, and when it began
 +    // or was held up here for the last time.
@@ -1125,8 +1128,24 @@ index 915dc5e5b2..10cf270baa 100644
  #else
      bool processMessage();
      int socketDescriptor() const;
-@@ -940,8 +1165,12 @@ template<typename T> Connection::SendSyncResult<T> Connection::sendSync(T&& mess
+@@ -851,6 +1080,9 @@ private:
+ #endif
+ 
+     friend class StreamClientConnection;
++#if OS(THYLACINE)
++    friend class StreamServerConnection;
++#endif
+ } SWIFT_SHARED_REFERENCE(refConnection, derefConnection);
+ 
+ template<typename T>
+@@ -938,10 +1170,18 @@ template<typename T> Connection::SendSyncResult<T> Connection::sendSync(T&& mess
+     UniqueRef decoder = WTF::move(replyDecoderOrError.value());
+     if (decoder->messageName() == MessageName::CancelSyncMessageReply)
          return { Error::SyncMessageCancelled };
++#if OS(THYLACINE)
++    if (!mayReceive(decoder.get()))
++        return { Error::InvalidConnection };
++#endif
      std::optional<typename T::ReplyArguments> replyArguments;
      decoder.get() >> replyArguments;
 -    if (!replyArguments)
@@ -1139,7 +1158,7 @@ index 915dc5e5b2..10cf270baa 100644
      return SendSyncResult<T> { WTF::move(decoder), WTF::move(*replyArguments) };
  }
  
-@@ -964,7 +1193,15 @@ template<typename T> Error Connection::waitForAndDispatchImmediately(uint64_t de
+@@ -964,7 +1204,15 @@ template<typename T> Error Connection::waitForAndDispatchImmediately(uint64_t de
          return Error::InvalidConnection;
  
      ASSERT(decoderOrError.value()->destinationID() == destinationID);
@@ -1155,7 +1174,7 @@ index 915dc5e5b2..10cf270baa 100644
      return Error::NoError;
  }
  
-@@ -974,6 +1211,10 @@ template<typename T> Error Connection::waitForAsyncReplyAndDispatchImmediately(A
+@@ -974,6 +1222,10 @@ template<typename T> Error Connection::waitForAsyncReplyAndDispatchImmediately(A
      auto decoderOrError = waitForMessage(T::asyncMessageReplyName(), replyID.toUInt64(), timeout, { });
      if (!decoderOrError.has_value())
          return decoderOrError.error();
@@ -1166,7 +1185,7 @@ index 915dc5e5b2..10cf270baa 100644
  
      ASSERT(decoderOrError.value()->isAsyncReplyMessage());
      ASSERT(decoderOrError.value()->destinationID() == replyID.toUInt64());
-@@ -983,7 +1224,13 @@ template<typename T> Error Connection::waitForAsyncReplyAndDispatchImmediately(A
+@@ -983,7 +1235,13 @@ template<typename T> Error Connection::waitForAsyncReplyAndDispatchImmediately(A
          ASSERT_NOT_REACHED();
          return Error::FailedToFindReplyHandler;
      }
@@ -1180,7 +1199,7 @@ index 915dc5e5b2..10cf270baa 100644
      return Error::NoError;
  }
  
-@@ -1030,9 +1277,15 @@ Connection::AsyncReplyHandlerWithDispatcher Connection::makeAsyncReplyHandlerWit
+@@ -1030,9 +1288,15 @@ Connection::AsyncReplyHandlerWithDispatcher Connection::makeAsyncReplyHandlerWit
      return {
          {
              [completionHandler = makeAsyncReplyCompletionHandler<T, C>(std::forward<C>(completionHandler), CompletionHandlerCallThread::AnyThread), dispatcher = protect(dispatcher)](Connection* connection, std::unique_ptr<Decoder>&& decoder) mutable {
@@ -1196,7 +1215,7 @@ index 915dc5e5b2..10cf270baa 100644
              }, CompletionHandlerCallThread::AnyThread
          },
          AsyncReplyID::generate()
-@@ -1044,8 +1297,18 @@ Connection::AsyncReplyHandlerWithDispatcher Connection::makeAsyncReplyHandlerWit
+@@ -1044,8 +1308,18 @@ Connection::AsyncReplyHandlerWithDispatcher Connection::makeAsyncReplyHandlerWit
  {
      return {
          {
@@ -1215,7 +1234,7 @@ index 915dc5e5b2..10cf270baa 100644
                      if (!decoder)
                          return PC::convertError(Error::InvalidConnection);
                      if (!decoder->isValid())
-@@ -1058,9 +1321,15 @@ Connection::AsyncReplyHandlerWithDispatcher Connection::makeAsyncReplyHandlerWit
+@@ -1058,9 +1332,15 @@ Connection::AsyncReplyHandlerWithDispatcher Connection::makeAsyncReplyHandlerWit
                          else
                              return WTF::move(*arguments);
                      }
@@ -1231,17 +1250,24 @@ index 915dc5e5b2..10cf270baa 100644
              }, CompletionHandlerCallThread::AnyThread
          },
          AsyncReplyID::generate()
-@@ -1115,6 +1384,10 @@ inline void Connection::markCurrentlyDispatchedMessageAsInvalid(ASCIILiteral err
+@@ -1115,12 +1395,15 @@ inline void Connection::markCurrentlyDispatchedMessageAsInvalid(ASCIILiteral err
  {
      // This should only be called while processing a message.
      ASSERT(m_inDispatchMessageCount > 0);
+-    m_didReceiveInvalidMessage = true;
+-
+ #if ENABLE(IPC_TESTING_API)
+     if (!error.isNull())
+         setErrorString(error);
+ #endif
 +#if OS(THYLACINE)
 +    if (markMessageOfReceiverAsInvalid())
 +        return;
 +#endif
-     m_didReceiveInvalidMessage = true;
++    m_didReceiveInvalidMessage = true;
+ }
  
- #if ENABLE(IPC_TESTING_API)
+ class UnboundedSynchronousIPCScope {
 diff --git a/Source/WebKit/Platform/IPC/Decoder.cpp b/Source/WebKit/Platform/IPC/Decoder.cpp
 index 73c513d962..40d8819fa9 100644
 --- a/Source/WebKit/Platform/IPC/Decoder.cpp
@@ -1490,12 +1516,43 @@ index 976d385820..69063e6214 100644
  }
  
  StreamClientConnection::~StreamClientConnection()
+diff --git a/Source/WebKit/Platform/IPC/StreamClientConnection.h b/Source/WebKit/Platform/IPC/StreamClientConnection.h
+index 46a08b190f..0375769eb2 100644
+--- a/Source/WebKit/Platform/IPC/StreamClientConnection.h
++++ b/Source/WebKit/Platform/IPC/StreamClientConnection.h
+@@ -413,6 +413,10 @@ std::optional<StreamClientConnection::SendSyncResult<T>> StreamClientConnection:
+     UniqueRef decoder = WTF::move(decoderResult->value());
+     if (decoder->messageName() == MessageName::CancelSyncMessageReply)
+         return { Error::SyncMessageCancelled };
++#if OS(THYLACINE)
++    if (!m_connection->mayReceive(decoder.get()))
++        return { Error::InvalidConnection };
++#endif
+     std::optional<typename T::ReplyArguments> replyArguments;
+     decoder.get() >> replyArguments;
+     if (!replyArguments)
+diff --git a/Source/WebKit/Platform/IPC/StreamServerConnection.cpp b/Source/WebKit/Platform/IPC/StreamServerConnection.cpp
+index 3e5a602ae1..442fc9951d 100644
+--- a/Source/WebKit/Platform/IPC/StreamServerConnection.cpp
++++ b/Source/WebKit/Platform/IPC/StreamServerConnection.cpp
+@@ -252,6 +252,11 @@ bool StreamServerConnection::processOutOfStreamMessage(Decoder& decoder)
+         receiver = m_receivers.get(key);
+     }
+     if (receiver) {
++#if OS(THYLACINE)
++        // The connection has ended then. Its mark stays in the buffer, so nothing behind it is received either.
++        if (!m_connection->mayReceive(*message))
++            return false;
++#endif
+         if (!dispatchStreamMessage(*message, *receiver))
+             return false;
+     }
 diff --git a/Source/WebKit/Platform/IPC/thylacine/ConnectionThylacine.cpp b/Source/WebKit/Platform/IPC/thylacine/ConnectionThylacine.cpp
 new file mode 100644
-index 0000000000..a935b19a73
+index 0000000000..2bf8ec3978
 --- /dev/null
 +++ b/Source/WebKit/Platform/IPC/thylacine/ConnectionThylacine.cpp
-@@ -0,0 +1,1212 @@
+@@ -0,0 +1,1225 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -1623,11 +1680,13 @@ index 0000000000..a935b19a73
 +
 +// When more than this waits there is no time to see who reads. Of the connections that hold more than unsentLimit the one
 +// ends that has done so for the longest time: its other side does not get out of that by taking a little now and then. When
-+// none holds as much, the one ends that holds the most. The sizes of files do not count here: the process holds each file
++// none holds as much, the one ends that holds the most. More of them end until this is enough, so what waits passes it by
++// no more than one message of each thread that sends. The sizes of files do not count here: the process holds each file
 +// once, and may be sending it to many.
 +static constexpr size_t unsentLimitOfAll = 512 * MB;
 +
-+// What a file counts beside its size. A process may hold 1024 descriptors, and at most half of them wait to be sent.
++// What a file counts beside its size. A process may hold 1024 descriptors, and at most half of them wait to be sent, with
++// those of one message more.
 +static constexpr size_t bytesOfFile = 1 * MB;
 +static_assert(unsentLimitOfAll / bytesOfFile <= 512);
 +
@@ -1697,8 +1756,7 @@ index 0000000000..a935b19a73
 +class Connection::WaitingFiles final : public AttachmentSource {
 +public:
 +    WaitingFiles(Connection& connection, int64_t offerNumber, std::span<const uint8_t> rights)
-+        : m_connection(connection)
-+        , m_end(*connection.m_end)
++        : m_end(*connection.m_end)
 +        , m_offerNumber(offerNumber)
 +        , m_rights(rights)
 +    {
@@ -1742,8 +1800,6 @@ index 0000000000..a935b19a73
 +            areOthersHandling |= isAnotherThreadHandling();
 +            if (result == Result::NoRoom && MonotonicTime::now() < start + (areOthersHandling ? longestWait : longestSleep))
 +                continue;
-+            if (RefPtr connection = m_connection.get())
-+                connection->cutOff();
 +            return Result::Lost;
 +        }
 +    }
@@ -1831,7 +1887,6 @@ index 0000000000..a935b19a73
 +        return Result::Done;
 +    }
 +
-+    const ThreadSafeWeakPtr<Connection> m_connection;
 +    const Ref<End> m_end;
 +    int64_t m_offerNumber;
 +    const Vector<uint8_t> m_rights;
@@ -2057,7 +2112,7 @@ index 0000000000..a935b19a73
 +    if (!inTheWay)
 +        return bytesOfAll < bytesOfUnfinished + unreceivedLimit && firstUnfinished == m_unfinishedMessage;
 +    RELEASE_LOG_ERROR(IPC, "Ending a connection in process %d: %zu bytes that nobody has received, %zu of all connections", getpid(), inTheWay->m_unreceived->load(), bytesOfAll);
-+    inTheWay->cutOff();
++    inTheWay->cutOff(Unsent::Stays);
 +    return inTheWay != this;
 +}
 +
@@ -2215,13 +2270,16 @@ index 0000000000..a935b19a73
 +// Later messages may rest on one that is lost, so all that nobody has received yet goes with the
 +// connection. It goes from here, because the threads that would have received it may be waiting for
 +// something else, and it would be in the way of the other connections for as long.
-+void Connection::cutOff()
++void Connection::cutOff(Unsent unsent)
 +{
-+    if (m_isCutOff.exchange(true))
++    // What was given to be sent before invalidate() has no part in what is lost here, also when its function has not
++    // come to the queue yet. One that was valid until now ends with all it has.
++    bool endsAtOnce = m_isValid.exchange(false) || unsent == Unsent::Goes;
++    bool dropsUnsent = endsAtOnce && !m_dropsUnsent.exchange(true);
++    if (m_isCutOff.exchange(true) && !dropsUnsent)
 +        return;
-+    m_isValid = false;
-+    m_connectionQueue->dispatch([protectedThis = Ref { *this }] {
-+        if (protectedThis->m_isConnected || protectedThis->m_isClosing)
++    m_connectionQueue->dispatch([protectedThis = Ref { *this }, dropsUnsent] {
++        if (dropsUnsent && (protectedThis->m_isConnected || protectedThis->m_isClosing))
 +            protectedThis->didReachEnd(EndedBy::ThisSide);
 +        protectedThis->dropMessagesForReceivers();
 +        Vector<UniqueRef<Decoder>> messages;
@@ -2237,9 +2295,10 @@ index 0000000000..a935b19a73
 +    if (m_connectionQueue->isCurrent())
 +        m_hasRefusedMessage = true;
 +    else
-+        cutOff();
++        cutOff(Unsent::Goes);
 +}
 +
++// Asked before a message is decoded, on every road. A file that is gone is no fault of the message.
 +bool Connection::mayReceive(Decoder& decoder)
 +{
 +    if (m_isCutOff)
@@ -2248,7 +2307,7 @@ index 0000000000..a935b19a73
 +    auto whenNoRoom = m_connectionQueue->isCurrent() ? AttachmentSource::WhenNoRoom::Return : AttachmentSource::WhenNoRoom::Wait;
 +    if (decoder.takeAttachments(whenNoRoom) == AttachmentSource::Result::Done)
 +        return true;
-+    cutOff();
++    cutOff(Unsent::Stays);
 +    return false;
 +}
 +
@@ -2273,7 +2332,7 @@ index 0000000000..a935b19a73
 +
 +// For a reply that has come to its handler's queue, or a promise's. When that is the queue of this connection's messages
 +// too, those before the reply had their functions there, and it has its turn after them. When invalidate() has dropped
-+// those, the reply goes too. With any other queue there is no order to keep.
++// messages, some may have been before the reply, which goes too. With any other queue there is no order to keep.
 +bool Connection::putOffReply(uint64_t number, Function<void()>& deliver)
 +{
 +    std::unique_ptr<Decoder> message;
@@ -2356,7 +2415,7 @@ index 0000000000..a935b19a73
 +{
 +    auto result = message.takeAttachments(AttachmentSource::WhenNoRoom::Return);
 +    if (result == AttachmentSource::Result::Lost)
-+        cutOff();
++        cutOff(Unsent::Stays);
 +    if (result != AttachmentSource::Result::NoRoom)
 +        return false;
 +    if (std::exchange(m_isNextTurnScheduled, true))
@@ -2489,14 +2548,18 @@ index 0000000000..a935b19a73
 +    // Before the bytes, so that nobody sees them with the time of a message that went long ago.
 +    if (m_outgoingMessages.isEmpty() && !m_isSendingMessage)
 +        m_lastTaken = MonotonicTime::now();
-+    if (size_t waiting = *m_unsent; waiting <= unsentLimit && waiting + bytes.inMemory > unsentLimit)
++    auto passesLimit = [&](size_t before) { return before <= unsentLimit && before + bytes.inMemory > unsentLimit; };
++    if (passesLimit(*m_unsent))
 +        m_fullSince = MonotonicTime::now();
 +    encoder.countedBytesInFiles().add(m_unsentInFiles, bytes.inFiles);
 +    size_t before = encoder.countedBytes().add(m_unsent, bytes.inMemory);
++    // The other side may have taken some since the first look.
++    if (passesLimit(before))
++        m_fullSince = MonotonicTime::now();
 +    return m_isServer && (before + bytes.inMemory) / MB > before / MB;
 +}
 +
-+void Connection::limitUnsent()
++RefPtr<Connection> Connection::connectionWithTooMuchUnsent()
 +{
 +    size_t bytesOfAll = 0;
 +    size_t bytesOfIdle = 0;
@@ -2510,7 +2573,7 @@ index 0000000000..a935b19a73
 +    for (auto& connection : allConnections()) {
 +        // The other side has no part in what waits for a connection to be opened.
 +        size_t bytes = *connection->m_unsent;
-+        if (!connection->m_isServer || !connection->m_isOpen || connection->m_isCutOff || !bytes)
++        if (!connection->m_isServer || !connection->m_isOpen || connection->m_dropsUnsent || !bytes)
 +            continue;
 +        bytesOfAll += bytes;
 +        if (bytes > mostBytes) {
@@ -2531,13 +2594,20 @@ index 0000000000..a935b19a73
 +            mostIdleBytes = bytes;
 +        }
 +    }
-+    RefPtr notReading = bytesOfIdle > unsentLimitOfIdle ? largestIdle : nullptr;
-+    if (!notReading && bytesOfAll > unsentLimitOfAll)
-+        notReading = longestFull ? longestFull : largest;
-+    if (!notReading)
-+        return;
-+    RELEASE_LOG_ERROR(IPC, "Ending a connection in process %d: %zu bytes wait for its other side to take them, %zu in all connections", getpid(), notReading->unsentBytesForTesting(), bytesOfAll);
-+    notReading->cutOff();
++    if (bytesOfIdle > unsentLimitOfIdle)
++        return largestIdle;
++    if (bytesOfAll > unsentLimitOfAll)
++        return longestFull ? longestFull : largest;
++    return nullptr;
++}
++
++// One that ends may give back less than the message that was too much.
++void Connection::limitUnsent()
++{
++    while (RefPtr connection = connectionWithTooMuchUnsent()) {
++        RELEASE_LOG_ERROR(IPC, "Ending a connection in process %d: %zu bytes wait for its other side to take them", getpid(), connection->unsentBytesForTesting());
++        connection->cutOff(Unsent::Goes);
++    }
 +}
 +
 +void Connection::limitUnsentLater()

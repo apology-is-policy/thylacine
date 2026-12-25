@@ -27,6 +27,9 @@ extern "C" int __real_close(int);
 extern "C" void* __real_mmap(void*, size_t, int, int, int, off_t);
 
 // How many of the next calls find no room, and what a claim or an offer then says. An empty read finds no message.
+namespace IPC {
+std::atomic<size_t> g_unsentLimitOfAll { 512 << 20 }; // As in the connection; our tests set less.
+}
 std::atomic<int> g_claimsToRefuse, g_offersToRefuse, g_pairsToRefuse, g_readsToRefuse, g_readsBeforeRefusal, g_emptyReadsToRefuse, g_refusedClaimError { EMFILE }, g_refusedOfferError { ENOMEM };
 // How many claimed files this process may hold, and how many bytes in them.
 std::atomic<size_t> g_mostClaimedFiles { SIZE_MAX }, g_mostClaimedBytes { SIZE_MAX };
