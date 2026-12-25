@@ -2020,8 +2020,9 @@ bool devproc_sched_authorized(const struct Proc *caller, const struct Proc *targ
 //   - identity axis: the OWNER (same principal_id, never two none Procs:
 //     devproc_same_owner) may debug its own target, but
 //     ONLY while its own caps COVER the target's (the capability-cover rule,
-//     DEBUG-FS-DESIGN §3.1) — debug is total control, so same-principal is
-//     necessary and NOT sufficient. This is where debug deliberately diverges
+//     DEBUG-FS-DESIGN §3.1) and the target is charged to its memory account or
+//     below it (the account rule, §3.5) — debug is total control, so same-principal
+//     is necessary and NOT sufficient. This is where debug deliberately diverges
 //     from the I-26 kill gate, whose owner axis is unconditional: killing a
 //     more-capable target destroys it, debugging one USES its authority;
 //   - capability axis: CAP_HOSTOWNER (the host owner / Plan 9 "eve" — user-voted
@@ -2087,6 +2088,11 @@ static bool devproc_debug_authorized_locked(const struct Proc *caller,
         // its bytes (the space's record; proc_image_join_locked).
         caps_t target_caps = __atomic_load_n(&target->caps, __ATOMIC_ACQUIRE);
         axis = ((target_caps | image.caps) & ~caller_caps) == 0;
+        // The account rule (DEBUG-FS-DESIGN 3.5): a program under a memory limit would
+        // otherwise have a peer outside it allocate. Asked of the target alone, since all
+        // who map an image have one account (rfork_internal). A Proc's account is set
+        // before it is published and held until it is freed.
+        axis = axis && account_within(target->account, caller->account);
     }
     if (!axis)
         axis = (caller_caps & (CAP_HOSTOWNER | CAP_DEBUG)) != 0;   // host owner OR debug-anyone

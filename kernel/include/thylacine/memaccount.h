@@ -55,6 +55,9 @@ struct MemoryAccount *account_child(struct MemoryAccount *parent);
 
 void account_ref(struct MemoryAccount *a);
 void account_unref(struct MemoryAccount *a);
+// Whether `a` is `top` or somewhere below it. The caller holds a reference to both, so neither
+// chain can change and no lock is taken.
+bool account_within(const struct MemoryAccount *a, const struct MemoryAccount *top);
 
 // Section 4's limit change: the whole vector or nothing, and -1 when a class would exceed
 // the ceiling of any ancestor. Lowering below what is in use is allowed: what is there stays,

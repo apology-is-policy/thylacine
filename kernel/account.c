@@ -110,6 +110,11 @@ struct MemoryAccount *account_child(struct MemoryAccount *parent) {
     return account_child_as(parent, account_payer_exempt());
 }
 
+bool account_within(const struct MemoryAccount *a, const struct MemoryAccount *top) {
+    while (a->depth > top->depth) a = a->parent;
+    return a == top;
+}
+
 void account_ref(struct MemoryAccount *a) {
     if (__atomic_fetch_add(&a->refs, 1u, __ATOMIC_RELAXED) == 0u)
         extinction("account_ref of a dead account");

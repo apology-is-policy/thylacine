@@ -34,13 +34,13 @@ use libthyla_rs::account::{
     ACCOUNT_VERSION, ALLOCATE_FUNDED, CLASS_ALLOC, CLASS_DEVICE, CLASS_META, CLASS_RETAIN,
     VOUCHER_CREATE,
 };
-use libthyla_rs::process::{Command, Stdio};
+use libthyla_rs::process::{Child, Command, Stdio};
 use libthyla_rs::{
     t_account, t_account_child, t_account_query, t_account_query_of, t_account_set_limits,
     t_burrow_attach, t_burrow_detach, t_burrow_protect, t_burrow_reserve, t_close, t_execve,
     t_getpid, t_handle_flags_get, t_handle_flags_set, t_open, t_pipe, t_putstr, t_read,
-    t_spawn_full_argv, t_wait_pid_for, TSpawnArgs, TSpawnExtAccount, T_BURROW_PROT_READ,
-    T_BURROW_PROT_WRITE, T_OREAD, T_SPAWN_EXT_ACCOUNT, T_WALK_OPEN_FROM_ROOT,
+    t_spawn_full_argv, t_wait_pid_for, t_write, TSpawnArgs, TSpawnExtAccount, T_BURROW_PROT_READ,
+    T_BURROW_PROT_WRITE, T_ORDWR, T_OREAD, T_SPAWN_EXT_ACCOUNT, T_WALK_OPEN_FROM_ROOT,
 };
 
 const PAGE: u64 = 4096;
@@ -558,6 +558,87 @@ fn spawn_mode(mode: &[u8]) -> i64 {
     unsafe { t_spawn_full_argv(&rec as *const TSpawnArgs) }
 }
 
+// This program again in another mode, under the account `under` names or else this one's own.
+// Its input is a pipe, so `account-wait` runs until that is dropped.
+fn spawn_piped(under: Option<(u32, u64)>, args: &[&str]) -> Option<Child> {
+    let mut cmd = Command::new("/bin/capacity-probe");
+    for &a in args {
+        cmd.arg(a);
+    }
+    cmd.stdin(Stdio::Piped)
+        .stdout(Stdio::Piped)
+        .stderr(Stdio::Piped);
+    if let Some((h, made)) = under {
+        cmd.account(h, made);
+    }
+    cmd.spawn().ok()
+}
+
+// Who may debug whom (I-39): a program its own account and what is below it, and nobody beside
+// or above it. All four have one owner and no capability, so only the accounts differ.
+fn account_debug_legs(h: u32, made: u64) -> i64 {
+    let below = Some((h, made));
+    let (Some(mut here), Some(mut there)) = (
+        spawn_piped(None, &["account-wait"]),
+        spawn_piped(below, &["account-wait"]),
+    ) else {
+        return fail("account-debug-targets");
+    };
+    let mut bad = 0;
+    for (leg, from, target, admitted) in [
+        ("account-debug-own", None, &here, "1"),
+        ("account-debug-below", None, &there, "1"),
+        ("account-debug-own-below", below, &there, "1"),
+        ("account-debug-above", below, &here, "0"),
+    ] {
+        let pid = alloc::format!("{}", target.pid());
+        let status = match spawn_piped(from, &["account-debug", &pid, admitted]) {
+            Some(mut c) => c.wait().ok().and_then(|s| s.code()).unwrap_or(-1),
+            None => -1,
+        };
+        if status != 0 {
+            bad = fail_num(leg, status as u32 as u64, 0);
+            break;
+        }
+    }
+    // Both end with their input, whatever was found.
+    for c in [&mut here, &mut there] {
+        drop(c.stdin.take());
+        if !c.wait().is_ok_and(|s| s.success()) && bad == 0 {
+            bad = fail("account-debug-target-ends");
+        }
+    }
+    if bad == 0 {
+        ok("account-debug");
+    }
+    bad
+}
+
+// `capacity-probe account-wait`: runs until its input ends.
+fn account_wait_mode() -> i64 {
+    let mut b = [0u8; 1];
+    unsafe { t_read(0, b.as_mut_ptr(), 1) }
+}
+
+// `capacity-probe account-debug <pid> <1 if it may>`: attaches to it. The slot goes with this
+// program, and the target is not stopped.
+fn account_debug_mode(pid: u64, admitted: bool) -> i64 {
+    let path = alloc::format!("/proc/{pid}/ctl");
+    let ctl = unsafe { t_open(T_WALK_OPEN_FROM_ROOT, path.as_ptr(), path.len(), T_ORDWR) };
+    if ctl < 0 {
+        return 30;
+    }
+    const ATTACH: &[u8] = b"attach";
+    let rc = unsafe { t_write(ctl, ATTACH.as_ptr(), ATTACH.len()) };
+    match (rc, admitted) {
+        (6, true) => 0,
+        (rc, false) if rc == -EACCES => 0,
+        (6, false) => 31,
+        (rc, _) if rc == -EACCES => 32,
+        _ => 33,
+    }
+}
+
 // A child account's control from EL0: what the kernel suite cannot reach is the record, the
 // handle number and the spawn tail. Zero when every leg holds. `pool` is section 4's default.
 fn account_control_legs(pool: u64) -> i64 {
@@ -871,6 +952,11 @@ fn account_control_legs(pool: u64) -> i64 {
         return fail_rc("account-own-unlimited", rc, 0);
     }
 
+    let bad = account_debug_legs(h as u32, made);
+    if bad != 0 {
+        return bad;
+    }
+
     // Behind a cwd tail and an env tail, where only the sum of the lower tails finds it. Joey
     // starts this program with no stdio, so a Command has nothing to inherit: it pipes all three.
     let mut cmd = Command::new("/bin/capacity-probe");
@@ -1120,6 +1206,16 @@ pub extern "C" fn rs_main() -> i64 {
         return match (limit, past) {
             (Some(l), Some(p)) => account_own_mode(l, p),
             _ => 21,
+        };
+    }
+    if mode == Some(&b"account-wait"[..]) {
+        return account_wait_mode();
+    }
+    if mode == Some(&b"account-debug"[..]) {
+        let pid = args.next().and_then(parse_num);
+        return match (pid, args.next()) {
+            (Some(p), Some(may)) => account_debug_mode(p, may == b"1"),
+            _ => 34,
         };
     }
     if mode == Some(&b"account-child"[..]) {

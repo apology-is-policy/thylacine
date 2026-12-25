@@ -2573,6 +2573,8 @@ struct test_case g_tests[] = {
     { "devproc.debug_authorized_predicate",   test_devproc_debug_authorized_predicate,   false, NULL },
     { "devproc.debug_cap_cover_predicate",     test_devproc_debug_cap_cover_predicate,     false, NULL },
     { "devproc.debug_cap_cover_attach",        test_devproc_debug_cap_cover_attach,        false, NULL },
+    { "devproc.debug_stays_under_the_account", test_devproc_debug_stays_under_the_account, false, NULL },
+    { "devproc.debug_account_attach",          test_devproc_debug_account_attach,          false, NULL },
     { "devproc.dump_seal_predicate",           test_devproc_dump_seal_predicate,           false, NULL },
     { "devproc.dump_seal_disclosure",          test_devproc_dump_seal_disclosure,          false, NULL },
     { "devproc.image_cover_join",              test_devproc_image_cover_join,              false, NULL },

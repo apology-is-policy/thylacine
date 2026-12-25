@@ -1775,6 +1775,10 @@ static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
     // its caller asked for.
     if (!entry == !fc)
         extinction("rfork needs exactly one of entry / fork_context");
+    // All who map an image are charged to one account, which the debug gate relies on
+    // (DEBUG-FS-DESIGN 3.5): a child under another account starts with an empty space.
+    if (birth->account && (fc || (flags & RFMEM)))
+        extinction("rfork: a child under another account would have its parent's memory");
 
     struct Thread *t = current_thread();
     if (!t)                  extinction("rfork with no current thread");

@@ -22,7 +22,7 @@ limit on shared mappings can only be replaced once this is known to be exact.
 
 ## Contract
 
-MM-1 and MM-2's steps (a) to (e) booted; step (f), `account_admit`, has not yet. `docs/SHARED-MEMORY-ACCOUNTING.md`
+MM-1 and MM-2's steps (a) to (e) booted; step (f), `account_admit`, and `account_within` have not yet. `docs/SHARED-MEMORY-ACCOUNTING.md`
 section 14 is the as-built statement; sections 3 and 4 are the design it serves.
 
 - Every buddy block the capacity pool counts, and every DMA block, carries a sponsor on
@@ -56,6 +56,9 @@ section 14 is the as-built statement; sections 3 and 4 are the design it serves.
 - Whoever holds an account's control cannot be debugged: `sys_account_child_for_proc` seals the caller
   `NOTRACE` before the handle stands, because a program born under the child has its principal and
   may have its capabilities, and would have the limit lifted.
+- `account_within(a, top)` says whether `a` is `top` or below it, by the chain that never changes, with no
+  lock. The debug gate's owner axis asks it, so a program debugs nobody beside or above its own account
+  (I-39, [[sub-kernel-devproc]]).
 - A child costs its parent one `CLASS_META` page and the pool one page, until its last
   reference goes.
 

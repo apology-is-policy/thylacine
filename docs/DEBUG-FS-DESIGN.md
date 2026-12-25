@@ -972,6 +972,14 @@ tracee is in the tracer's own domain or one nested in it, which is this rule for
 another kind of confinement. Linux cgroups have no such rule, and a process there
 may drive a peer outside its memory cgroup.
 
+**Tests.** `devproc.debug_stays_under_the_account` asks every pair of a tree of six
+accounts, on the owner axis with equal and with greater capabilities and on both
+capability axes, and then beside and below an account that has a limit.
+`devproc.debug_account_attach` has a Proc born under an account write `attach` to one
+charged there and to one outside. `/capacity-probe` does the same from EL0 with four
+real programs. The check in `rfork_internal` is by review alone, since it ends the
+kernel.
+
 ## 4. 8a-1 — the software-checkpoint tier
 
 The first landing: a working cross-Proc inspector — stop a target at a checkpoint,

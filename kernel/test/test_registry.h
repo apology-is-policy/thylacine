@@ -1148,6 +1148,8 @@ void test_devproc_ctl_suspend_resume_dispatch(void);   // prowl-4: job-control s
 void test_devproc_debug_authorized_predicate(void);
 void test_devproc_debug_cap_cover_predicate(void);
 void test_devproc_debug_cap_cover_attach(void);
+void test_devproc_debug_stays_under_the_account(void);
+void test_devproc_debug_account_attach(void);
 void test_devproc_dump_seal_predicate(void);
 void test_devproc_dump_seal_disclosure(void);
 void test_devproc_dump_seal_scope(void);

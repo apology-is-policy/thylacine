@@ -1701,6 +1701,128 @@ void test_devproc_debug_cap_cover_attach(void) {
     TEST_EXPECT_EQ(bare_own, (void *)NULL, "the refused attach claimed no slot");
 }
 
+// `p`, not yet published or held still by the test, is charged to `a` instead.
+static void put_under(struct Proc *p, struct MemoryAccount *a) {
+    struct MemoryAccount *was = p->account;
+    account_ref(a);
+    p->account = a;
+    account_unref(was);
+}
+
+// The account rule (DEBUG-FS-DESIGN 3.5): the owner axis ends at the caller's own account and
+// what is below it. The tree is root > up > { a > a2, b > b2 }.
+void test_devproc_debug_stays_under_the_account(void) {
+    enum { ROOT, UP, A, A2, B, B2, NODES };
+    static const char *const names[NODES] = { "root", "up", "a", "a2", "b", "b2" };
+    static const u8 above[NODES] = { ROOT, ROOT, UP, A, UP, B };
+    // reach[c] is every account that a caller charged to c may debug in.
+    static const u8 reach[NODES] = {
+        [ROOT] = 0x3f, [UP] = 0x3e, [A] = 1u << A | 1u << A2, [A2] = 1u << A2,
+        [B] = 1u << B | 1u << B2, [B2] = 1u << B2,
+    };
+    struct MemoryAccount *n[NODES] = { account_root() };
+    struct Proc *caller = proc_alloc(), *target = proc_alloc();
+    bool made = caller && target;
+    for (unsigned i = UP; made && i < NODES; i++) made = (n[i] = account_child(n[above[i]])) != NULL;
+
+    const char *error = made ? NULL : "two Procs and five accounts";
+    unsigned admitted = 0;
+    if (made) {
+        caller->principal_id = target->principal_id = 0xA11CEu;
+        target->state = PROC_STATE_ALIVE;
+        for (unsigned c = 0; c < NODES; c++) {
+            put_under(caller, n[c]);
+            if (!devproc_debug_authorized(caller, caller) && !error) error = names[c];
+            for (unsigned t = 0; t < NODES; t++) {
+                put_under(target, n[t]);
+                caller->caps = 0;
+                bool owner = devproc_debug_authorized(caller, target);
+                caller->caps = CAP_KILL;            // more than the target has is no way round it
+                bool stronger = devproc_debug_authorized(caller, target);
+                caller->caps = CAP_DEBUG;
+                bool any = devproc_debug_authorized(caller, target);
+                caller->caps = CAP_HOSTOWNER;
+                bool host = devproc_debug_authorized(caller, target);
+                bool want = (reach[c] >> t) & 1u;
+                admitted += owner;
+                if ((owner != want || stronger != want || !any || !host) && !error) error = names[c];
+            }
+        }
+        // Both rules bind the owner axis: an account that would do buys no capability.
+        put_under(caller, n[UP]);
+        put_under(target, n[A]);
+        caller->caps = 0;
+        target->caps = CAP_KILL;
+        if (devproc_debug_authorized(caller, target) && !error) error = "an uncovered target below the caller";
+        // Nobody asks for a limit: one that is set changes no answer.
+        target->caps = 0;
+        put_under(caller, n[B]);
+        u64 lim[ACCOUNT_CLASSES];
+        for (unsigned i = 0; i < ACCOUNT_CLASSES; i++) lim[i] = ACCOUNT_LIMIT_NONE;
+        lim[CLASS_ALLOC] = 64ull << PAGE_SHIFT;
+        bool set = account_set_limits(n[B], lim) == 0;
+        if ((!set || devproc_debug_authorized(caller, target)) && !error) error = "beside a limited caller";
+        put_under(target, n[B2]);
+        if (!devproc_debug_authorized(caller, target) && !error) error = "below a limited caller";
+    }
+    if (target) { target->state = PROC_STATE_ZOMBIE; proc_free(target); }
+    if (caller) { caller->state = PROC_STATE_ZOMBIE; proc_free(caller); }
+    for (unsigned i = NODES; i-- > UP;)
+        if (n[i]) account_unref(n[i]);
+    TEST_ASSERT(error == NULL, error);
+    TEST_EXPECT_EQ(admitted, 6u + 5u + 2u + 1u + 2u + 1u, "each account's own subtree and no more");
+}
+
+// The same through the `attach` verb, by a Proc charged to an account of its own.
+struct debug_account_attach {
+    int  outside, inside;               // the targets' pids
+    long into_outside, into_inside;     // what attaching to each answered
+};
+static struct debug_account_attach g_debug_account_attach;
+static void debug_account_attacher(void *arg) {
+    (void)arg;
+    struct debug_account_attach *d = &g_debug_account_attach;
+    static const char attach_cmd[] = "attach";
+    for (int i = 0; i < 2; i++) {
+        struct Spoor *ctl = open_ctl_for_pid(i ? d->inside : d->outside);
+        long got = ctl ? devproc.write(ctl, attach_cmd, (long)sizeof(attach_cmd) - 1, 0) : -2;
+        if (ctl) spoor_clunk(ctl);      // a slot that was claimed goes with it
+        if (i) d->into_inside = got;
+        else   d->into_outside = got;
+    }
+    exits("ok");
+}
+void test_devproc_debug_account_attach(void) {
+    struct Proc *self = current_thread()->proc;
+    struct MemoryAccount *a = account_child(self->account);
+    struct Proc *outside = proc_alloc(), *inside = proc_alloc();
+    bool made = a && outside && inside;
+    int pid = -1, reaped = -2, status = -1;
+    void *owner = (void *)-1;
+    if (made) {
+        put_under(inside, a);
+        outside->principal_id = inside->principal_id = self->principal_id;
+        outside->state = inside->state = PROC_STATE_ALIVE;
+        proc_test_link(outside);
+        proc_test_link(inside);
+        g_debug_account_attach = (struct debug_account_attach){ outside->pid, inside->pid, 0, 0 };
+        const struct proc_birth birth = { .account = a };
+        pid = rfork_spawn_under(RFPROC, debug_account_attacher, NULL, CAP_NONE, &birth);
+        if (pid > 0) reaped = wait_pid(&status);
+        owner = (void *)outside->debug_owner;
+        proc_test_unlink(outside);
+        proc_test_unlink(inside);
+    }
+    if (outside) { outside->state = PROC_STATE_ZOMBIE; proc_free(outside); }
+    if (inside)  { inside->state  = PROC_STATE_ZOMBIE; proc_free(inside); }
+    if (a) account_unref(a);
+    TEST_ASSERT(made, "an account and two targets");
+    TEST_ASSERT(pid > 0 && reaped == pid && status == 0, "a program under the account");
+    TEST_EXPECT_EQ(g_debug_account_attach.into_inside, 6l, "control: it attaches to one charged there");
+    TEST_EXPECT_EQ(g_debug_account_attach.into_outside, (long)-T_E_ACCES, "and to nobody outside");
+    TEST_EXPECT_EQ(owner, (void *)NULL, "the refused attach claimed no slot");
+}
+
 // The DUMP SEAL's predicates (DEBUG-FS-DESIGN 3.2, operator-delegated 2026-09-24).
 // PROC_FLAG_NODUMP means "cannot be EXTRACTED FROM" and PROC_FLAG_NOTRACE "cannot be
 // DRIVEN" -- Linux's split, where dumpability and not the ptrace flag governs

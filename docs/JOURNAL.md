@@ -45,6 +45,8 @@ Seven kernel tests, nineteen planted faults (they compile; none has run), an act
 
 The SDL client's host test passes, and its thirteen planted faults are red; one of them did not compile at first, after an edit of the line it plants on. The rest type-checks. **None of it has run in a guest.** GPU buffers are left as they are until an image has the new Mesa.
 
+**An owner debugs only under its own account (11:55Z to 12:01Z), the third of the twelve answers.** I-39 has its sentence and DEBUG-FS-DESIGN a section 3.5. The question put to the operator did not say whether `CAP_DEBUG` and the host owner are held to it. They are not: a session's account and the boot services' stand beside each other, so nobody could debug a service. What it does take from an owner is the programs of another login of the same user. The gate asks one account and not the join over the image that every other guard there asks, because a child under another account never has its parent's memory; that was true by reading alone, so `rfork_internal` now ends the kernel if a caller breaks it. Two kernel tests, nine planted faults (they compile), four programs in `/capacity-probe`. **Not run.**
+
 ---
 ## 2026-12-25 (aux): the kernel's half of switching off, and a limit that lets go again
 

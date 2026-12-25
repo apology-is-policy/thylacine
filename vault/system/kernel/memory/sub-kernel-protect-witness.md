@@ -44,7 +44,11 @@ The tails leg's child also checks the environment and cwd its spawn named, and t
 account-child` under a new account, whose exit status names the fault. Then a limit of 8 MiB on that
 account and `capacity-probe account-own` twice: it is refused a mapping of 8 MiB, has one of 1 MiB, and
 touches a reservation to within 16 pages of the limit. The first ends there with 0; the second goes on
-64 pages and dies of the fault, status 1, so that only the pages past the limit differ.
+64 pages and dies of the fault, status 1, so that only the pages past the limit differ. Then
+`account_debug_legs`, for I-39's account rule: `capacity-probe account-wait` runs under this program's
+account and under the new one, and `capacity-probe account-debug` attaches to one of them, four times. It
+may from the upper account to both, and from the new one to its own; from there to the upper one it is
+`-EACCES`.
 
 ## Contract
 
