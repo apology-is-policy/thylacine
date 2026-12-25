@@ -1371,9 +1371,11 @@ Size: section 3.6 P4.
   with `FIRST_START=y`: it has no account and no system identity, and each copy asks for its owner at its
   first start (`docs/FIRST-START.md`). The pool is encrypted, so `pack-guest.py` goes by what its bake wrote
   down (`pool-contents`), and only if the pool is that bake's. The builder's home and source tree are in no
-  file of such an image: the compilers are told other names for them, and the bake looks through what it stages. The kernel and the ramfs say it for themselves
-  (`thylacine.bin.for`, `ramfs.cpio.for`, with the digest of what it is said of), and the ramfs is searched for the
-  public password and the words of the test levers.
+  file of such an image, for the compilers are told other names for them; nor is the public password, and the two
+  boot provers that log in with it are left out. The bake looks for all three in whatever it stages, and ends if
+  it finds one. The kernel and the ramfs say it for themselves
+  (`thylacine.bin.for`, `ramfs.cpio.for`, with the digest of what it is said of), and `pack-guest.py` searches the
+  ramfs once more for the password and for the words of the test levers.
 - **What the disk's key protects.** The pool's key is in the ramfs, so every copy has the same one (vote
   M127; `docs/INSTALLER.md` section 7 wants the owner's passphrase to unlock the pool, which a copied disk
   cannot have). A home has a key of its own that only its user's passphrase or recovery phrase opens. What

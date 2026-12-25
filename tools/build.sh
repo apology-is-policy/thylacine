@@ -111,18 +111,21 @@ rust_source_names() {
         "$1" "$HOME" "$HOME_REAL" "$REPO_ROOT" "$REPO_REAL"
 }
 # no_builder_paths <what> <path>...: what is staged for the image, looked through for both. An image for
-# people is refused with one of them in it. A developer's is not, and says so: the clade has them, which takes
-# hours to build and is mostly fetched, and so has a library's test that is told where its sources lie. What
-# could not be looked at goes into no image. tools/test-builder-paths.py runs this and the pool's two ways in
-# before each build.
+# people is refused with one of them in it, and with the password or the imperium key of the test account michael,
+# which stand in this repository: what has them would log in as that user. The other test secrets are words that stand
+# in other texts too; joey alone has them, together with these. The pool is encrypted, so afterwards nobody can look.
+# A developer's is not refused, and says so: the clade has the paths, which takes hours to build and is mostly
+# fetched, and so has a library's test that is told where its sources lie. What could not be looked at goes into
+# no image. tools/test-builder-paths.py runs this and the pool's two ways in before each build.
 no_builder_paths() {
-    local what="$1" rc=0; shift
+    local what="$1" rc=0 text=(); shift
+    [[ "$first_start" != ON ]] || text=(--text correct-horse-battery-staple-v1 --text imperium-key-michael-v1)
     echo "==> builder's paths in $what?"
     python3 "$REPO_ROOT/tools/check-builder-paths.py" --forbid "$HOME" --forbid "$HOME_REAL" \
-        --forbid "$REPO_ROOT" --forbid "$REPO_REAL" "$@" || rc=$?
+        --forbid "$REPO_ROOT" --forbid "$REPO_REAL" ${text[@]+"${text[@]}"} "$@" || rc=$?
     case "$rc:$first_start" in
         0:*)  return 0 ;;
-        3:ON) echo "==> $what: REFUSED, an image for people does not name its builder's directories (above)" >&2
+        3:ON) echo "==> $what: REFUSED, an image for people names neither its builder's directories nor a secret of the test account (above)" >&2
               return 1 ;;
         3:*)  ledger "$what: NAMES THE BUILDER'S DIRECTORIES (above); an image for people is refused with that"
               return 0 ;;
@@ -788,7 +791,10 @@ EOF
     # Binary name = crate's [[bin]] name = directory under usr/.
     local usr_rs_bins=( "hello-rs" "mmio-probe" "irq-probe" "virtio-blk-probe" "virtio-blk-rw" "virtio-net-probe" "virtio-net-arp" "virtio-net-loop" "netdev-driver" "netd" "nocturned" "virtio-serial" "founding" "mac-line-probe" "newns" "nocturne-probe" "nocturne-vol" "nocturne-vol-probe" "nocturne-tap-probe" "nocturne-capture-probe" "ring-voice-probe" "lictor" "tapestryd" "tapestry-demo" "tapestry-battery" "aurora" "halcyon" "halcyond" "view" "view-decode" "gallery" "manual" "lantern" "warden" "menagerie-probe" "crash-probe" "virtio-mmio-source" "virtio-input" "virtio-gpu" "irq-bench" "corvus" "ptyfs" "pty-probe" "diorama" "diorama-probe" "viv" "viv-probe" "viv-pheno-probe" "ptyhost" "jc-probe" "susp-mask-child" "alloc-smoke" "protect-probe" "protect-guard-child" "bus-probe-child" "capacity-probe" "srvfull-probe" "heap-probe" "burrow-torture" "u-test" "u-redir-test" "u-builtin-test" "u-readdir-test" "u-glob-test" "u-subst-test" "u-repl-test" "u-6-test" "u-job-test" "u-7-test" "argv-smoke" "exec-probe" "fork-probe" "mycelium-probe" "coreutil-smoke" "fs-mut-smoke" "symlink-probe" "echo" "cat" "wc" "head" "tail" "true" "false" "seq" "sort" "uniq" "tr" "cut" "grep" "ls" "ps" "stat" "chmod" "clear" "mkdir" "rmdir" "rm" "touch" "cp" "mv" "tee" "basename" "dirname" "pwd" "sleep" "hexdump" "cmp" "yes" "realpath" "which" "env" "uname" "ns" "pelt" "qid" "realm" "ipconfig" "netstat" "nslookup" "ping" "nc" "dial" "con" "tcpproxy" "id" "whoami" "date" "aurora-push" "pipe-src" "pipe-sink" "legate-prover" "imperium-probe" "imperium" "jit-prover" "login" "ut" "nora" "prowl" "quarry" "loom-smoke" "loom-stress" "loom-bench" "loom-fixture" "loom-native-probe" "loom-death-probe" "debug-child" "debug-probe" "stack-child" "stack-probe" "hwbp-verify" "parley-echo" "parley-probe" "lsp-probe" "ambush-probe" "dap-probe" "cpubench" "fsbench" "net-echo" "netperf" "tlsperf" "sntp" "tls-smoke" "https" "curl" "wget" "httpd" "nettest" "weft-bench" "warp-prove" "haul" "kaua-term" "kaua-term-probe" "caps-probe" )
     local rs_release="$USR_RS_BUILD/$USR_RS_TARGET/release"
+    # These two log in as a test account, for the boot probes. Nobody else has a use for them.
+    local with_password=" jit-prover legate-prover "
     for bin in "${usr_rs_bins[@]}"; do
+        [[ "$first_start" != ON || "$with_password" != *" $bin "* ]] || continue
         local src="$rs_release/$bin"
         if [[ -f "$src" ]]; then
             cp "$src" "$ramfs_bin/$bin"
@@ -989,7 +995,8 @@ EOF
         # (the file-based equivalent of -c flags). The ls-gfx-dosbox-conf gate
         # proves -conf loads the [autoexec] from a file (OUT.TXT appears with NO
         # -c flags passed).
-        cat > "$ramfs_bin/dosbox-x.conf" <<'DOSBOXCONF'
+        # It mounts the test account's home, so an image for people goes without it.
+        [[ "$first_start" == ON ]] || cat > "$ramfs_bin/dosbox-x.conf" <<'DOSBOXCONF'
 # Thylacine DOSBox-X sample config (DX-3b). Load it with:
 #   dosbox-x -conf /path/to/dosbox-x.conf
 # The [autoexec] section runs at startup -- the declarative form of -c flags.
@@ -1004,8 +1011,10 @@ mount c /home/michael
 c:
 DX2C.COM
 DOSBOXCONF
-        chmod 0644 "$ramfs_bin/dosbox-x.conf"
-        ledger "ramfs.cpio: staged dosbox-x.conf (DX-3b sample config/autoexec)"
+        [[ "$first_start" == ON ]] || {
+            chmod 0644 "$ramfs_bin/dosbox-x.conf"
+            ledger "ramfs.cpio: staged dosbox-x.conf (DX-3b sample config/autoexec)"
+        }
     fi
 
 
@@ -5226,8 +5235,9 @@ FONTPLEX /lib/font/IBMPlexSans-Regular.ttf"
     printf 'payloads=%s\n' "${bake_present# }" >> "$BUILD_DIR/pool-contents"
     no_builder_paths "the pool's single files" "$pool_files" || { kill -TERM "$stratumd_pid"; exit 1; }
     rm -rf "$pool_files"
-    # Each tree was looked at above, and with the builder's paths in one an image for people ended there.
-    [[ "$first_start" != ON ]] || printf 'builder-paths=none\n' >> "$BUILD_DIR/pool-contents"
+    # Each tree was looked at above, and with one of the two in it an image for people ended there. Two lines, for a
+    # pool of before the second look has only the first.
+    [[ "$first_start" != ON ]] || printf 'builder-paths=none\ntest-secrets=none\n' >> "$BUILD_DIR/pool-contents"
 
     # Clean stratumd shutdown: SIGTERM then wait. stratumd unmounts the
     # pool + flushes on its way out, so the pool.img bytes after this

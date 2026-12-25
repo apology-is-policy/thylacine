@@ -169,8 +169,8 @@ returned `thyla_jit_region` with volatile stores, installs the thunk as
 `PageReservation::adoptExecutable` (`PageReservation.h`); commit and decommit
 are no-ops there, because the region's pages are demand-zero and charged on
 first touch (B-2a). `jsc.cpp` strips `--thylacine-no-cap-jit` from argv and
-otherwise calls `thyla_acquire_cap_jit` (SELF form only:
-`THYLA_CAPJIT_SELF_ONLY` compiles the bearer form out). `Options.cpp` holds
+otherwise calls `thyla_acquire_cap_jit` ([[sub-sdl-port]]; with
+`THYLA_CAPJIT_SELF_ONLY` it reports on stderr). `Options.cpp` holds
 the run-time tier gate.
 
 **The DFG (B-2d, patch 0004, three files).** `Options.cpp` lets the DFG run.

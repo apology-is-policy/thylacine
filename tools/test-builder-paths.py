@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """test-builder-paths.py [--mutants]
 
-An image for people names neither its builder nor where it was built. What tools/build.sh does for that is taken
-out of it here and driven: the names it gives to compilers, no_builder_paths, the two ways into the pool, and the
-look at the end that lets the pool's record say `builder-paths=none`. A stand-in for stratum-fs keeps the pool as
-a directory. What cannot be driven here is read in the script, where a form that is not known is refused.
+An image for people names neither its builder nor where it was built, and has no secret of the test account. What
+tools/build.sh does for that is taken out of it here and driven: the names it gives to compilers, no_builder_paths,
+the two ways into the pool, and the look at the end that lets the pool's record say `builder-paths=none` and
+`test-secrets=none`. A stand-in for stratum-fs keeps the pool as a directory. What cannot be driven here is read in
+the script, where a form that is not known is refused.
 tools/build.sh runs this before every target but clean; --mutants plants a fault for each case and wants it red.
 """
 import concurrent.futures
@@ -16,8 +17,13 @@ import sys
 import tempfile
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# Where the two secrets come from and who else looks for one, in the order of tools/build.sh's --text: joey makes the
+# account and its imperium key, pack-guest.py looks at the ramfs once more.
+SECRETS = {"usr/joey/joey.c": (r'#define DEV_MICHAEL_PASS "([^"]*)"', r'the trusted path\.\n *\{\n *static const char key\[\] = "([^"]*)"'),
+           "macrunner/pack-guest.py": (r'PUBLIC_PASSWORD = b"([^"]*)"',)}
+RECORD = "builder-paths=none\ntest-secrets=none\n"
 TOOLCHAINS = {name: f"cmake/Toolchain-aarch64-{name}.cmake" for name in ("pouch", "pouch-cxx", "userspace")}
-FILES = {"sh": "tools/build.sh", "wrapper": "tools/pouch-clang", "check": "tools/check-builder-paths.py", **TOOLCHAINS}
+FILES = {"sh": "tools/build.sh", "wrapper": "tools/pouch-clang", "check": "tools/check-builder-paths.py", **TOOLCHAINS, **{path: path for path in SECRETS}}
 FS = '''#!/bin/sh
 case "$3" in
 write) [ "$4" != /refuse ] || exit 1; mkdir -p "$POOL$(dirname "$4")" && cat > "$POOL$4" ;;
@@ -71,7 +77,7 @@ class Bench:
         self.sysroot_says = cut(sh, "\n    printf '%s\\n' \"${SOURCE_NAMES[", '.source-names"\n')
         ways = cut(sh, "\n    pool_put() {", "\n    }\n") + cut(sh, "\n    pool_write() {", "\n    }\n")
         place = cut(sh, '\n    local pool_files="', 'mkdir -p "$pool_files"\n').replace("local ", "")
-        end = cut(sh, "\n    no_builder_paths \"the pool's single files\"", "builder-paths=none\\n' >> \"$BUILD_DIR/pool-contents\"\n")
+        end = cut(sh, "\n    no_builder_paths \"the pool's single files\"", "test-secrets=none\\n' >> \"$BUILD_DIR/pool-contents\"\n")
         self.pool_first, self.pool_last = place + ways, end
 
     def put(self, name, text, mode=0o644):
@@ -142,6 +148,9 @@ def read(sh):
             'no_builder_paths "the kernel" "$KERNEL_BUILD/thylacine.bin" || exit 1', 'bc_say_whom "$KERNEL_BUILD/thylacine.bin"')),
         ("the ramfs is looked at, and next packed", next_to(
             'no_builder_paths "the ramfs" "$ramfs_src" || exit 1', 'python3 "$REPO_ROOT/tools/mkcpio.py" "$ramfs_src" "$ramfs_out"')),
+        ("who logs in with it stays out of an image for people", next_to(
+            'local with_password=" jit-prover legate-prover "', 'for bin in "${usr_rs_bins[@]}"; do',
+            '[[ "$first_start" != ON || "$with_password" != *" $bin "* ]] || continue')),
         ("nothing that can fail stands between stratumd and its trap", next_to("local stratumd_pid=$!", 'trap "kill -TERM $stratumd_pid')),
     ]
 
@@ -163,6 +172,12 @@ def cases(files):
 
     def toolchain(path):
         return lambda: maps(b, b.bash("", 'cmake -P "$REPO_ROOT/ask.cmake"', f=os.path.join(b.repo, path))[1])
+
+    word, key = cut(files["sh"], "text=(--text ", ")")[len("text=(--text "):-1].split(" --text ")
+
+    def secrets():
+        there = {path: [re.findall(s, files[path]) for s in says] for path, says in SECRETS.items()}
+        return all(got == [[word], [key]][:len(got)] for got in there.values()), f"{word!r} and {key!r} in tools/build.sh, and {there}"
 
     def look(bench, path, first_start, want_rc, want_text):
         def run():
@@ -210,16 +225,18 @@ def cases(files):
         ("the home, for people", look(b, b.home, "ON", 7, "REFUSED")), ("the home, for a developer", look(b, b.home, "OFF", 0, "LEDGER the thing: NAMES")),
         ("the home without links", look(b, b.real, "ON", 7, "REFUSED")), ("a tree outside the home", look(outside, outside.repo, "ON", 7, "REFUSED")),
         ("the same without links", look(outside, outside.repo_real, "ON", 7, "REFUSED")),
+        ("a test account's password, for people", look(b, word, "ON", 7, "REFUSED")), ("the same, for a developer", look(b, word, "OFF", 0, "none says")),
+        ("its imperium key, for people", look(b, key, "ON", 7, "REFUSED")), ("they are the ones that joey gives it", secrets),
         ("what is not there, for people", look(b, "", "ON", 7, "NOT LOOKED AT")), ("what is not there, for a developer", look(b, "", "OFF", 7, "NOT LOOKED AT")),
         ("a tree goes into the pool", tree("ON", "fine", 0, ["/lib/x/lib/a"])), ("one with a path does not, for people", tree("ON", b.home + "/a", 7, [])),
         ("nor by a link", tree("ON", b.home + "/a", 7, [], True)), ("and does for a developer", tree("OFF", b.home + "/b", 0, ["/lib/x/lib/a"])),
-        ("single files whose sources are gone", single("ON", gone, 0, ["/lib/a", "/version"], "builder-paths=none\n")),
+        ("single files whose sources are gone", single("ON", gone, 0, ["/lib/a", "/version"], RECORD)),
         ("a developer's pool says nothing of it", single("OFF", gone, 0, ["/lib/a", "/version"], "")),
         ("a path in a single file, for people", single("ON", named, 1, ["/etc/b", "/lib/a", "/version"], "", "pool-files/etc/b")),
         ("a path in a single file, for a developer", single("OFF", named, 0, ["/etc/b", "/lib/a", "/version"], "", "LEDGER")),
         ("a path in its name in the pool", single("ON", 'echo a | pool_write "$HOME/b"', 1, [b.home + "/b"], "", "REFUSED")),
         ("a write that fails is told", single("ON", 'echo a | pool_write /refuse || { echo "not written"; exit 9; }', 9, [], "", "not written")),
-        ("a write behind the look at the end", single("ON", gone, 9, ["/lib/a", "/version"], "builder-paths=none\n", "not written", late)),
+        ("a write behind the look at the end", single("ON", gone, 9, ["/lib/a", "/version"], RECORD, "not written", late)),
         *read(files["sh"]),
     ]
 
@@ -265,6 +282,14 @@ MUTANTS = [  # (name, which file, from, to, the case that is meant)
     ("one over two lines", "sh", "    pool_write() {\n", '    echo x | "$stratum_fs_bin" -s "$sock_path" \\\n        write /y\n    pool_write() {\n', "nothing else writes into the pool"),
     ("one by another name", "sh", "    pool_write() {\n", '    local fs="$stratum_fs_bin"\n    pool_write() {\n', "nothing else writes into the pool"),
     ("a refused tree is passed over", "sh", '        pool_put "$goroot_stage" /goroot \\\n', '        pool_put "$goroot_stage" /goroot || true \\\n', "a call that fails stops the bake"),
+    ("no password is looked for", "sh", ' ${text[@]+"${text[@]}"}', "", "a test account's password, for people"),
+    ("a developer's image is refused with it", "sh", '    [[ "$first_start" != ON ]] || text=(', "    text=(", "the same, for a developer"),
+    ("the account gets another password", "usr/joey/joey.c", 'DEV_MICHAEL_PASS "', 'DEV_MICHAEL_PASS "x', "they are the ones that joey gives it"),
+    ("and another key", "usr/joey/joey.c", 'key[] = "imperium', 'key[] = "x', "they are the ones that joey gives it"),
+    ("another key is looked for", "sh", " --text imperium-key-michael-v1", " --text another", "they are the ones that joey gives it"),
+    ("one of the two is not looked for", "sh", '${text[@]+"${text[@]}"}', '${text[@]+"${text[@]:0:2}"}', "its imperium key, for people"),
+    ("the record says one thing alone", "sh", "'builder-paths=none\\ntest-secrets=none\\n'", "'test-secrets=none\\n'", "single files whose sources are gone"),
+    ("a prover with it is staged for people", "sh", '" jit-prover legate-prover "', '" jit-prover "', "who logs in with it stays out of an image for people"),
     ("the kernel is not looked at", "sh", '    no_builder_paths "the kernel" "$KERNEL_BUILD/thylacine.bin" || exit 1\n', "", "the kernel is looked at, and next said whom it is for"),
     ("the ramfs is not looked at", "sh", LOOK_AT_THE_RAMFS, "", "the ramfs is looked at, and next packed"),
     ("a file comes behind the look at the ramfs", "sh", LOOK_AT_THE_RAMFS, LOOK_AT_THE_RAMFS + '    cp x "$ramfs_src/bin/"\n', "the ramfs is looked at, and next packed"),

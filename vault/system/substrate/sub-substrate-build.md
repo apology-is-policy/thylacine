@@ -280,12 +280,14 @@ pool, and writes the pool from that copy; the copies are looked at together at t
 sources are temporary and gone by then. A directory is found when it stands whole: `/home/ann` is in `/home/ann=/build`
 and in `/home/ann/x`, and `/home/anna` is another one.
 
-An image for people (`FIRST_START=y`) is refused with one path in it, and its pool's record says `builder-paths=none` at
-the end, which `pack-guest.py` asks for. A developer's image is made all the same and says which files have one: the clade
+An image for people (`FIRST_START=y`) is refused with one path in it, and so it is with the password or the imperium key
+of the test account michael, which stand in this repository (`--text`): a program that has them would log in as that user. At the end
+its pool's record says `builder-paths=none` and `test-secrets=none`, which `pack-guest.py` asks for, each by itself. A developer's image is made all the same and says which files have one: the clade
 takes hours to build, is mostly fetched and has no maps, and an image for people that is asked to have it is refused when
 it names the builder. What cannot be looked at goes into neither. The two
 Vulkan boot probes, which are fetched, are left out of an image for people. The look sees nothing in what is compressed or
-encrypted, and it asks for the two directories only, so a fork or a cargo home outside both keeps its path.
+encrypted, and of directories it asks for the two only, so a fork or a cargo home outside both keeps its path. The other test
+secrets are words that stand in other texts too; joey alone has them, and has these two beside them.
 
 The maps are an input of what the build keeps. The sysroot says in `.source-names` which names it was compiled with and
 is stale with others; making it anew empties `build/pouch`, and all that was linked with it follows. The file has the

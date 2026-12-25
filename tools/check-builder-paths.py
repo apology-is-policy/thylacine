@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""check-builder-paths.py --forbid DIRECTORY [--forbid DIRECTORY]... PATH...
+"""check-builder-paths.py --forbid DIRECTORY [--forbid DIRECTORY]... [--text TEXT]... PATH...
 check-builder-paths.py --self-test
 
 What goes into an image must not say on whose machine it was made. Looks for each DIRECTORY (the builder's
 home, the source tree) in every file at or below the PATHs, in the names of files and directories as the image
 has them, and in what links point at. /home/ann is found in "/home/ann/x", in "/home/ann=/build" and at the end
-of a text; "/home/anna" and "/home/ann.old" are somebody else's.
+of a text; "/home/anna" and "/home/ann.old" are somebody else's. A TEXT is looked for in the same places, and
+counts whatever stands around it.
 
 Exits 3 where it found one, with each file and the number of times; 0 with one line where it found none; and
 with anything else where it could not look, which is no answer. tools/build.sh asks it about all that it stages.
@@ -38,54 +39,58 @@ def entries(path):
             yield f, "/" + os.path.relpath(f, path)
 
 
-def look(directories, paths):
-    """(files looked at, [(file, times)])"""
+def look(directories, texts, paths):
+    """(files looked at, [(file, times a directory, times a text)])"""
     whole = re.compile(b"(?:" + b"|".join(map(re.escape, directories)) + rb")(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])")
 
     def times(data):
-        return len(whole.findall(data)) if any(d in data for d in directories) else 0
+        return len(whole.findall(data)) if any(d in data for d in directories) else 0, sum(map(data.count, texts))
     seen, found = 0, []
     for path in paths:
         for f, name in entries(path):
-            n, mode = times(os.fsencode(name)), os.lstat(f).st_mode
+            all_of, mode = [os.fsencode(name)], os.lstat(f).st_mode
             if stat.S_ISLNK(mode):
-                n += times(os.fsencode(os.readlink(f)))
+                all_of.append(os.fsencode(os.readlink(f)))
             elif stat.S_ISREG(mode):
                 with open(f, "rb") as data:
-                    n += times(data.read())
+                    all_of.append(data.read())
             elif not stat.S_ISDIR(mode):
                 raise OSError(f"{f} is neither a file, a directory nor a link")
             seen += not stat.S_ISDIR(mode)
-            if n:
-                found.append((f, n))
+            n, m = map(sum, zip(*map(times, all_of)))
+            if n or m:
+                found.append((f, n, m))
     return seen, found
 
 
 def main(args):
-    directories, paths = [], []
+    directories, texts, paths = [], [], []
     while args:
         a = args.pop(0)
         if a == "--forbid" and args:
             directories.append(os.fsencode(args.pop(0)).rstrip(b"/"))
+        elif a == "--text" and args and args[0]:
+            texts.append(os.fsencode(args.pop(0)))
         else:
             paths.append(a)
     if not paths or not directories or not all(d.startswith(b"/") for d in directories):
         print("check-builder-paths.py: wants a PATH, and a DIRECTORY from the root down that is not the root", file=sys.stderr)
         return 2
     try:
-        seen, found = look(list(dict.fromkeys(directories)), paths)
+        seen, found = look(list(dict.fromkeys(directories)), texts, paths)
     except OSError as error:
         print(f"check-builder-paths.py: {error}", file=sys.stderr)
         return 2
     if not seen:
         print(f"check-builder-paths.py: no file in {' '.join(paths)}", file=sys.stderr)
         return 2
-    for f, n in sorted(found, key=lambda x: -x[1])[:20]:
-        print(f"    {n:6} times in {f}")
+    for f, n, m in sorted(found, key=lambda x: (-x[2], -x[1]))[:20]:
+        says = [f"{n} times a directory"] * bool(n) + [f"{m} times a text that must not be there"] * bool(m)
+        print(f"    {f}: {' and '.join(says)}")
     if len(found) > 20:
         print(f"    and in {len(found) - 20} more")
     if not found:
-        print(f"    {seen} files, none says where it was built")
+        print(f"    {seen} files, none says where it was built" + (f" or has one of {len(texts)} texts" if texts else ""))
     return FOUND if found else 0
 
 
@@ -131,7 +136,7 @@ def self_test():
                 put("ok")(t)
                 os.chmod(os.path.join(t, name.split("/")[0]), 0)
             return make
-        ask("two in one file", put("bin/a", b"\0/home/ann/x\0/home/ann/src/tree/y"), FOUND, " 2 times in ")
+        ask("two in one file", put("bin/a", b"\0/home/ann/x\0/home/ann/src/tree/y"), FOUND, ": 2 times a directory\n")
         ask("none in it", put("bin/a", b"\0/home/bob/x\0/build/src/tree/y"), 0, " 1 files, none ")
         for text, want in (("/home/ann", FOUND), ("/home/ann=/build", FOUND), ("/home/ann.", FOUND), ("/data/ann/x", FOUND),
                            ("/srv/tree/usr/a.c", FOUND), ("/mnt/home/ann/x", FOUND), ("/home/anna", 0), ("/home/ann-2/x", 0),
@@ -166,8 +171,18 @@ def self_test():
         for directory, want in (("/", 2), ("", 2), ("home/ann", 2), ("/home/bob/", FOUND)):
             asked[:] = ["--forbid", directory]
             ask(f"--forbid '{directory}'", put("f", b"/home/bob"), want)
+        asked[:] = ["--forbid", "/home/ann", "--text", "open sesame", "--text", "swordfish"]
+        for text, want in ((b"xopen sesamex", FOUND), (b"\0swordfish\0", FOUND), (b"open  sesame", 0), (b"Swordfish", 0)):
+            ask(f"the text {text}", put("f", text), want, "/f: 1 times a text" if want else " or has one of 2 texts")
+        ask("a file with that name", put("a.swordfish"), FOUND, "1 times a text")
+        ask("a link to it", link("swordfish"), FOUND, "1 times a text")
+        ask("both kinds", put("f", b"/home/ann/swordfish swordfish"), FOUND, ": 1 times a directory and 2 times a text")
+        ask("a text behind twenty files with a path", lambda t: [put(f"p{i}", b"/home/ann " * 9)(t) for i in range(25)] and put("z", b"swordfish")(t),
+            FOUND, "1 times a text")
         asked[:] = []
         ask("no --forbid at all", put("f"), 2)
+        asked[:] = ["--forbid", "/home/ann", "--text", ""]
+        ask("an empty text", put("f"), 2)
         asked[:] = ["--forbid", "/home/ann", "--forbit"]
         ask("another word", put("f"), 2, "--forbit")
     if bad:

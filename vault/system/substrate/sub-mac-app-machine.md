@@ -159,7 +159,7 @@ command line, where the person's own system comes from, and what is done when ei
   only the first through; a guest that says nothing is refused too. Without `--developer` only an image
   without an owner is packed ([[sub-founding]]), and it is then for people. The kernel, the ramfs
   and the pool can be of three builds, so each says it for itself: `pool-contents` for the pool (`owner=none`,
-  an empty `not-for-people=` and `builder-paths=none`), if the key beside it is that bake's, and a file `.for` beside the kernel and the ramfs, with
+  an empty `not-for-people=`, `builder-paths=none` and `test-secrets=none`), if the key beside it is that bake's, and a file `.for` beside the kernel and the ramfs, with
   the digest of what it is said of (`bc_say_whom`, [[sub-substrate-build]]). The ramfs may hold neither the public password
   nor the words of the test levers.
 - **`record::Record::keep`** reads a descriptor to its end on a thread of its own and keeps what
