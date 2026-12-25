@@ -10,6 +10,7 @@ MUTANTS = {     # what the client would do wrong; 'other-end' moves the Rust end
     'part-pages': ('((row * h + 4095) & ~(uint64_t)4095)', '(row * h)'),
     'wraps': ('    if (h != 0 && row > UINT64_MAX / 4 / h)\n        return UINT64_MAX;\n', ''),
     'short-word': ('for (int shift = 60;', 'for (int shift = 56;'),
+    'no-room-is-fatal': ('rc == -ENOMEM ? -3 : -1', '-1'),
     'resize-unpaid': ('long rc = tap_write_funded(t->ctl, w, h, cmd, p);', 'long rc = t_write(t->ctl, cmd, (size_t)(p - cmd));'),
 }
 p = argparse.ArgumentParser(description=__doc__)

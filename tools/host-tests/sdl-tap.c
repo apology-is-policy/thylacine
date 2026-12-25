@@ -78,6 +78,9 @@ int main(void)
     /* The compositor says no: what was set aside still comes back. */
     answer = -EAGAIN; C(thyla_tap_reweave(&t, 640, 400, 1) == -2 && open_vouchers == 0);
     answer = -EIO;    C(thyla_tap_reweave(&t, 640, 400, 1) == -1 && open_vouchers == 0);
+    /* No room for the new size: not fatal, and the window is as it was. */
+    answer = -ENOMEM; C(thyla_tap_reweave(&t, 640, 400, 1) == -3 && open_vouchers == 0);
+    C(t.w == 1025 && t.h == 1 && t.weave_fd == WEAVE && t.map_va);
     C(start(&t, 640, 400) == -1 && open_vouchers == 0);
     answer = 0;
 
@@ -94,7 +97,7 @@ int main(void)
         C(start(&t, 640, 400) == -1 && lines == 0);
         refuse = 0; C(start(&t, 640, 400) == 0);
         refuse = no[i]; lines = 0;
-        C(thyla_tap_reweave(&t, 320, 200, 3) == -1 && lines == 0);
+        C(thyla_tap_reweave(&t, 320, 200, 3) == (no[i] == -ENOMEM ? -3 : -1) && lines == 0 && t.w == 640 && t.h == 400);
     }
     refuse = 0;
 

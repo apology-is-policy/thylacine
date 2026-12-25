@@ -750,7 +750,10 @@ Wayland-xdg-shell-class (configure/ack, serialized), realized Thylacine-shaped:
 1. tapestryd emits `CONFIGURE {serial, W, H}` on the surface's event stream
    (the client learns sizes ONLY this way — it cannot ask for placement).
 2. The client acks: `resize W H <serial>` on `ctl`. tapestryd allocates a NEW
-   weave + resource at the new size (state REWEAVE). The client obtains the new
+   weave + resource at the new size (state REWEAVE). Without the memory for them the
+   ack is refused, `ENOMEM`, by the program's own account (18.3a) or by tapestryd: the
+   current weave and the offer stand, and the client goes on at the size it has, as one
+   that never acks does. The client obtains the new
    mapping by **re-opening `surface/<id>/weave` (a FRESH fid per generation)**
    and calling the map syscall on it — NOT by re-calling map on the old fid
    (§18.11 F3 CORRECTS the earlier "same fid" prose: `SYS_WEFT_MAP` is

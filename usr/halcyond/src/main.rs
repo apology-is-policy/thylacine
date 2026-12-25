@@ -1897,7 +1897,7 @@ pub extern "C" fn rs_main() -> i64 {
                             dirty = true;
                             relayout = true;
                         }
-                        Err(TapError::Busy) => {}
+                        Err(TapError::Busy | TapError::NoRoom) => {}
                         Err(TapError::Gone) => {
                             console = console_gone(&ring, &mut chrome, &mut menus, &mut status, &mut rail);
                             continue 'pass;

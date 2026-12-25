@@ -220,10 +220,17 @@ pub enum TapError {
     /// draining (present a frame, then re-ack), or a ctl verb that landed in a
     /// service pass whose per-pass layout budget was already spent.
     Busy,
+    /// No memory for it: this program's own account refused what a line would
+    /// have had allocated, or the compositor could not allocate it. Nothing
+    /// changed. After a resize the surface keeps its size and its pixels, and
+    /// the compositor fits them into the pane; the offer stands, and another
+    /// comes with the next change of the pane.
+    NoRoom,
 }
 
 /// Errnos as the syscall layer returns them.
 const E_AGAIN: i64 = -11;
+const E_NOMEM: i64 = -12;
 #[cfg(feature = "guest")]
 const E_BADF: i64 = -9;
 #[cfg(feature = "guest")]
@@ -378,10 +385,10 @@ impl FirstConnect {
 /// that way and their callers' `Busy` arms were dead code; `reweave` had the
 /// mapping inline and worked, which is what made the difference invisible.
 fn errno_to_taperror(rc: i64) -> TapError {
-    if rc == E_AGAIN {
-        TapError::Busy
-    } else {
-        TapError::Protocol
+    match rc {
+        E_AGAIN => TapError::Busy,
+        E_NOMEM => TapError::NoRoom,
+        _ => TapError::Protocol,
     }
 }
 
@@ -879,7 +886,7 @@ impl Surface {
     /// re-derive layout, then repaint). On ANY Ok return from a CONFIGURE
     /// the caller must fully repaint + present. `Err(Busy)` means the
     /// offer went stale mid-ack -- keep draining events; a newer
-    /// CONFIGURE carries the current offer.
+    /// CONFIGURE carries the current offer. `Err(NoRoom)`: the surface stays as it was.
     pub fn handle_configure(&mut self, ev: &Event) -> Result<bool, TapError> {
         if ev.kind != TEV_CONFIGURE {
             return Ok(false);
@@ -915,9 +922,9 @@ impl Surface {
     /// A failure AFTER a successful ack (map/open trouble) leaves the
     /// server on the new generation with this client still holding the
     /// old mapping: presents would show the new generation's zeroed
-    /// slots. Callers treat any non-Busy error as fatal for the surface,
-    /// except on a storage surface, which stands: it keeps its old pixels
-    /// when the compositor refused, and has none when the new ones could not
+    /// slots. Callers treat an error as fatal for the surface unless it is
+    /// `Busy` or `NoRoom`, except on a storage surface, which stands: it keeps its old
+    /// pixels when the compositor refused, and has none when the new ones could not
     /// be mapped, until the next CONFIGURE or the next hide and reveal.
     pub fn reweave(&mut self, w: u32, h: u32, serial: u16) -> Result<(), TapError> {
         let r = self.reweave_once(w, h, serial);
@@ -2179,6 +2186,7 @@ mod error_tests {
             matches!(errno_to_taperror(E_AGAIN), TapError::Busy),
             "E_AGAIN must reach the caller as Busy or its retry arm is dead code"
         );
+        assert!(matches!(errno_to_taperror(E_NOMEM), TapError::NoRoom), "a surface lives on without room to grow");
         // Everything else is a real failure and must NOT be retried -- a
         // permission refusal retried 400 times is a hang, not a recovery.
         for rc in [-1i64, -2, -13, -22, -105] {

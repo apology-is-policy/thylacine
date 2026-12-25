@@ -140,7 +140,9 @@ int thyla_tap_open_within(ThylaTap *t, uint32_t w, uint32_t h,
 
 /* Ack a CONFIGURE resize offer (serial = ev.code) and swap onto the new
  * weave generation. Returns 0, -2 on a stale serial (E_AGAIN — drain
- * events, a newer CONFIGURE carries the current offer), -1 fatal. */
+ * events, a newer CONFIGURE carries the current offer), -3 when there is no
+ * memory for the new size (the program's account or the compositor refused:
+ * the surface is as it was, and the offer stands), -1 fatal. */
 int thyla_tap_reweave(ThylaTap *t, uint32_t w, uint32_t h, uint16_t serial);
 
 /* Request the compositor RETIRE this surface (ctl "destroy"). tapestryd

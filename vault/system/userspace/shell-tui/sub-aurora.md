@@ -18,7 +18,7 @@ hazards: []
 abis: []
 design: ["docs/AURORA.md", "docs/AURORA-CONFIG.md", "docs/HALCYON.md section 14.3"]
 created: 2026-08-04
-updated: 2026-12-22
+updated: 2026-12-25
 ---
 ## Compositor gone: the console re-attaches (December 15, M86 d)
 
@@ -33,7 +33,8 @@ s). A try repeats the boot's order: the configured mode on a throwaway conn
 stands), the fullscreen surface, its FRAME heartbeat, then the chords and
 gaps. The new surface's size is adopted as a reweave's is: the grid is
 re-derived, the terminal resized, the window size written, and the next
-present is a full frame. Past the horizon aurora exits 1. Any other error on
+present is a full frame. Past the horizon aurora exits 1. A resize refused for want of memory
+(`NoRoom`) leaves the console at the size it was; any other error on
 the stream still exits as before. No host test reaches the loop; the runtime
 witness is `ls-gpu-sever` with the keeper's restart leg (M86 e).
 

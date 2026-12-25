@@ -284,7 +284,7 @@ impl StatusBar {
                     Ok(Some(e)) => match e.kind {
                         TEV_CONFIGURE => match surf.handle_configure(&e) {
                             Ok(_) => repaint = true,
-                            Err(TapError::Busy) => {}
+                            Err(TapError::Busy | TapError::NoRoom) => {}
                             Err(_) => {
                                 dead = true;
                                 break;

@@ -1079,7 +1079,8 @@ A program that has tapestryd allocate a surface's pixels pays for them, by a wor
 lines that allocate (TAPESTRY.md 18.3a). libtapestry sets aside what the weave takes on the
 program's own account, names the voucher in the line, and closes it with the answer. The SDL port's client,
 `thyla_tap`, does the same in C, and `tools/test-sdl-tap.py` holds the two to one word and one size. A refused
-reservation ends there, and tapestryd does not pay in place of a voucher that does not. The retention claim of the server's own handle and mapping stays on
+reservation ends there, and tapestryd does not pay in place of a voucher that does not. A surface that
+was to grow keeps the size it has then, and its program goes on (TAPESTRY.md 18.3). The retention claim of the server's own handle and mapping stays on
 the server's account for every client's surface; step (e) says what bounds that.
 
 What a line without a voucher gets is tapestryd's own cost, as before. Until that has a bound of its

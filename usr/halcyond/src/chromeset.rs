@@ -577,7 +577,7 @@ impl ChromeSet {
                             relayout = true;
                             match t.surf.handle_configure(&e) {
                                 Ok(_) => t.dirty = true,
-                                Err(TapError::Busy) => {}
+                                Err(TapError::Busy | TapError::NoRoom) => {}
                                 Err(_) => t.dead = true,
                             }
                         }

@@ -207,7 +207,7 @@ impl RailBar {
                                 configured = true;
                                 self.painted = None;
                             }
-                            Err(TapError::Busy) => {}
+                            Err(TapError::Busy | TapError::NoRoom) => {}
                             Err(_) => {
                                 dead = true;
                                 break;

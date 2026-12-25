@@ -265,8 +265,12 @@ static void THYLACINE_HandleEvent(SDL_Window *window, SDL_WindowData *wd,
                 SDL_SendWindowEvent(window, SDL_WINDOWEVENT_RESIZED,
                                     (int)cw, (int)ch);
                 SDL_SendWindowEvent(window, SDL_WINDOWEVENT_EXPOSED, 0, 0);
+            } else if (rc == -3) {
+                /* No memory for the size: declined, as a fixed-size window
+                 * declines it above. */
+                SDL_SendWindowEvent(window, SDL_WINDOWEVENT_EXPOSED, 0, 0);
             } else if (rc == -1) {
-                /* Non-Busy reweave failure is fatal for the surface (the
+                /* Any other reweave failure is fatal for the surface (the
                  * libtapestry contract); tell the app to close -- unless the
                  * compositor is gone, which PumpEvents re-attaches. */
                 if (!THYLACINE_Gone(wd, THYLACINE_GONE_VERDICT_MS)) {

@@ -63,7 +63,7 @@ hazards: [haz-budget-stored-not-derived]
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md", "docs/BEACON.md", "docs/KAUA-TERM.md", "docs/HALCYON-INSTRUMENT.md"]
 created: 2026-09-05
-updated: 2026-12-22
+updated: 2026-12-25
 ---
 ## The session re-attaches after a compositor restart (December 15, votes M99 and M100, M86 d2)
 
@@ -218,6 +218,13 @@ by path beside `paneplace.rs`. Host tests
 `nothing_goes_in_while_a_verdict_is_owed_or_for_a_dead_compositor` and
 `an_end_with_no_live_lane_owes_no_verdict`; six mutants, each red. The
 owner's wiring is guest code with no host test.
+
+## A size there is no memory for (2026-12-25)
+
+A resize that the program's account or the compositor refuses for want of memory (`TapError::NoRoom`,
+[[sub-libtapestry]]) changes nothing: the console, the chrome bars, the menu, the status line and the
+rail keep the pixels they have, and the compositor fits them into the pane. A session's tile keeps them too,
+and the status line says `TILE DISPLAY UNAVAILABLE`.
 
 ## Compositor gone: the console renderer re-attaches (December 15, M86 d)
 

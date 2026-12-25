@@ -237,7 +237,7 @@ fn show(surf: &mut Surface, path: &str, title: &str, raster: &Raster) -> Result<
                         }
                     }
                 }
-                Err(TapError::Busy) => {}
+                Err(TapError::Busy | TapError::NoRoom) => {}
                 Err(TapError::Gone) => return Err(Gone),
                 Err(e) => {
                     eprintln!("gallery: configure failed: {:?}", e);

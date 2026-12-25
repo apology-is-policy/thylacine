@@ -397,7 +397,7 @@ int thyla_tap_reweave(ThylaTap *t, uint32_t w, uint32_t h, uint16_t serial)
         p = tap_fmt_u32(p, serial);
         long rc = tap_write_funded(t->ctl, w, h, cmd, p);
         if (rc < 0)
-            return rc == -EAGAIN ? -2 : -1; /* a stale serial */
+            return rc == -EAGAIN ? -2 : rc == -ENOMEM ? -3 : -1;
     }
 
     /* Fresh weave fid (the old fid's kernel-side map binding is pinned to

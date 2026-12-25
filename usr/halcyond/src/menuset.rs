@@ -260,7 +260,7 @@ impl MenuSet {
                     }
                     TEV_CONFIGURE => match o.surf.handle_configure(&e) {
                         Ok(_) => repaint = true,
-                        Err(TapError::Busy) => {}
+                        Err(TapError::Busy | TapError::NoRoom) => {}
                         Err(_) => {
                             dead = true;
                             break;

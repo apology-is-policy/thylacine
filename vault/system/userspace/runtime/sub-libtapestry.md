@@ -18,7 +18,7 @@ hazards: []
 abis: []
 design: ["docs/TAPESTRY.md"]
 created: 2026-08-04
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## The re-attach's pace (December 15, M86 d)
 
@@ -80,7 +80,7 @@ live compositor answers it as any other. Whatever completes meanwhile is
 routed as ever (`settle`, the pump's reaping half). `EventRing::alive()` is
 the same question for a client about to act on the failure of a call it made
 on the session root itself (halcyond's rebuild). `Busy`, the compositor's own
-answer, and `Full`, this library's refusal, stay as they are and reap nothing.
+answer, `Full`, this library's refusal, and `NoRoom`, the one's or the other's, stay as they are and reap nothing.
 The seat, admission and ordered channels keep their own errors.
 
 `EventRing::connect_within(within_ms, flags)` re-attaches: it opens
@@ -462,6 +462,11 @@ present-slot rotation the age array bounds).
 `TapError` has a `Full` variant (no free ring slot) alongside the transport
 and protocol errors; its `Busy` is load-bearing rather than informational —
 it means a resize offer went stale and the caller should keep draining.
+`NoRoom` (`ENOMEM`; 2026-12-25) is load-bearing too: the caller's account refused the voucher, or
+the compositor had no memory, before anything changed. After a resize the surface keeps its size, its
+pixels and the standing offer, as one that never acks does (TAPESTRY.md 18.3), so the console
+renderers, the chrome sets and `gallery` go on where they took every error but `Busy` for the
+surface's end; a tile of a session says that its new size is unavailable, as before.
 
 `Mint` (internal) is what `create` mints: `Content`, `Chrome(pane_id)`,
 `Menu`, `Status`, or `Claim(token)`.
