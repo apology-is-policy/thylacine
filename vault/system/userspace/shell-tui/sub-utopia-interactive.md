@@ -403,7 +403,10 @@ command's, and bytes a shell has already read cannot be given back. A shell that
 writes `CHILD_MODE` (`leave_terminal`), so a nested one such as Imperium's hands its
 parent's next command a cooked terminal. It also seats the group it found in front
 (`JobControlState.found_pgid`), when it had made a group of its own: that one is empty
-once the shell has gone, and every later reader would be in the background. A pts read that ends on a line limit is a
+once the shell has gone, and every later reader would be in the background. It does both only while its own group has
+the terminal: an outer shell takes it back when the program between the two stops, and must not lose it to that program.
+The terminal is taken as the last step of `init_pts_session`, and a nested shell that cannot take it goes back into the
+group it came from. A pts read that ends on a line limit is a
 known gap: a canonical read is not yet bounded to one line, and the line limit is 256
 bytes (OPEN-BUGS 2026-11-03T23:41:33Z).
 

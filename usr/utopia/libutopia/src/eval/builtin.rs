@@ -833,7 +833,8 @@ struct Waited {
 /// ground truth; consuming it clears POLLIN so the next poll genuinely
 /// parks); other notes defer to the post-command drain. A stop posts no note:
 /// the poll's own timeout is what finds one. A stopped pipeline is stopped for
-/// each of its elements, also for one that caught the note and runs on. DEGRADES to the
+/// each of its elements, also for one that caught the note and runs on: so each pass
+/// asks about whole jobs before it says how one pid stands. DEGRADES to the
 /// plain blocking by-pid wait when no note queue is open (host tests / the
 /// bare-spawn boot check -- no console, so no `^C` can arrive). An
 /// already-reaped / vanished pid counts as ended (never spins).
@@ -842,6 +843,9 @@ fn wait_pids_reaping(env: &mut Env, pids: &[i32]) -> Waited {
     let mut ends: Vec<Option<i32>> = pids.iter().map(|_| None).collect();
     let mut stopped = 0;
     loop {
+        for pid in env.jobs().live_pids_of_jobs_with(pids) {
+            let _ = job_pid_news(env, pid, T_WAIT_WNOHANG);
+        }
         for (i, &pid) in pids.iter().enumerate() {
             if ends[i].is_some() {
                 continue;
