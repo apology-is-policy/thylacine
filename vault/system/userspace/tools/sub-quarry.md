@@ -130,7 +130,8 @@ A spawn failure reaches the menu's status line or the CLI's output. A leg that
 ends without an fps line says why (the engine exited first, or the deadline
 killed it) and prints what it read of the log — present or not, its size, its
 last line — because an absent log, an empty one and an unparsed one accuse
-different things. The kill is bracketed by printed markers, so a wedge in it
+different things. The table of results and the progress go to its standard
+output, what went wrong to its standard error, so a redirection takes each. The kill is bracketed by printed markers, so a wedge in it
 leaves its step behind. `quarry bench` exits 1 when any leg lacks an fps figure.
 
 ## Performance

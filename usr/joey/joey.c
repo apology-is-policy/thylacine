@@ -4440,6 +4440,32 @@ static void session_getty_loop(long cfd, long consctl_fd) {
 // joey target is the tripwire if you forget: the lean build then refuses,
 // rather than warning into a log nobody reads.
 
+// A tool that a person starts too writes to its standard output and error. Here both are the
+// console, so the boot log has what it says. Its exit status, or -1 when it did not start.
+static int console_tool(const char *path, const char *argv, unsigned long argv_len,
+                        unsigned argc, unsigned long caps) {
+    long cfd = t_console_open();
+    if (cfd < 0) return -1;
+    unsigned int fds[3] = { (unsigned int)cfd, (unsigned int)cfd, (unsigned int)cfd };
+    unsigned int path_len = 0;
+    while (path[path_len]) path_len++;
+    struct t_sys_spawn_args req = {
+        .name_va       = (unsigned long)path,
+        .name_len      = path_len,
+        .argv_data_va  = (unsigned long)argv,
+        .argv_data_len = argv_len,
+        .argc          = argc,
+        .fd_list_va    = (unsigned long)fds,
+        .fd_count      = 3,
+        .cap_mask      = caps,
+    };
+    long pid = t_spawn_full_argv(&req);
+    (void)t_close(cfd);
+    if (pid <= 0) return -1;
+    int status = -1;
+    return t_wait_pid_for((int)pid, 0, &status) == pid ? status : -1;
+}
+
 // Go Stage 4c: per-step wall-clock (CLOCK_MONOTONIC ms) for the device-vs-host
 // build-time comparison. 0 on a clock failure -> the printed delta degrades to
 // a raw now-ms, never blocks the probe.
@@ -11533,23 +11559,15 @@ static int joey_main(void) {
                     // Spawn /bin/netperf (native, no args -> the boot probe): a
                     // SHORT fixed run of M1 (per-op RTT) / M2 (loopback bulk
                     // throughput) / M3 (TCP connect latency) over netd's resident
-                    // loopback (net-8a). It prints its measured numbers via the
-                    // console-direct t_putstr (no fd 1 -> bare t_spawn, no caps),
-                    // captured in the boot log -- the TCG vs HVF boot logs give
-                    // the free TCG-vs-HVF profiler contrast (NET-PERF section 3).
+                    // loopback (net-8a). It prints its measured numbers to the
+                    // console joey gives it, captured in the boot log -- the TCG vs
+                    // HVF boot logs give the free profiler contrast (NET-PERF
+                    // section 3).
                     // It gates the boot on success (all three metrics ran),
                     // proving the measurement path is sound, NOT a perf threshold
                     // (the numbers are data, not an assertion).
                     {
-                        const char np_name[] = "/bin/netperf";
-                        long np_pid = t_spawn(np_name, sizeof(np_name) - 1);
-                        if (np_pid <= 0) {
-                            t_putstr("joey: t_spawn(\"netperf\") FAILED\n");
-                            return 1;
-                        }
-                        int np_status = -1;
-                        long np_reaped = t_wait_pid_for((int)np_pid, 0, &np_status);
-                        if (np_reaped != np_pid || np_status != 0) {
+                        if (console_tool("/bin/netperf", NULL, 0, 0, 0) != 0) {
                             t_putstr("joey: NET-PERF NP-1 netperf FAILED\n");
                             return 1;
                         }
@@ -11566,20 +11584,12 @@ static int joey_main(void) {
                     // slipped through was a 2.4x boot slowdown the SMP gate (0
                     // corruption) could not see. It runs post-pivot (so /ctl is
                     // reachable for the wc-delta) and prints its measured numbers
-                    // via console-direct t_putstr (captured in the boot log; the
+                    // to the console joey gives it (captured in the boot log; the
                     // ci-smp-gate greps them). Gated on a CLEAN RUN (status 0 = no
                     // worker hang / spawn fail), NOT a perf threshold -- the numbers
                     // are data, never an assertion (no-flake discipline).
                     {
-                        const char cb_name[] = "/bin/cpubench";
-                        long cb_pid = t_spawn(cb_name, sizeof(cb_name) - 1);
-                        if (cb_pid <= 0) {
-                            t_putstr("joey: t_spawn(\"cpubench\") FAILED\n");
-                            return 1;
-                        }
-                        int cb_status = -1;
-                        long cb_reaped = t_wait_pid_for((int)cb_pid, 0, &cb_status);
-                        if (cb_reaped != cb_pid || cb_status != 0) {
+                        if (console_tool("/bin/cpubench", NULL, 0, 0, 0) != 0) {
                             t_putstr("joey: TI-4e cpubench PROBE FAILED\n");
                             return 1;
                         }
@@ -11602,15 +11612,7 @@ static int joey_main(void) {
                     // threshold -- data, never an assertion (the modes fail-soft
                     // internally, e.g. ENOSPC -> a FAIL line, still exit 0).
                     {
-                        const char fb_name[] = "/bin/fsbench";
-                        long fb_pid = t_spawn(fb_name, sizeof(fb_name) - 1);
-                        if (fb_pid <= 0) {
-                            t_putstr("joey: t_spawn(\"fsbench\") FAILED\n");
-                            return 1;
-                        }
-                        int fb_status = -1;
-                        long fb_reaped = t_wait_pid_for((int)fb_pid, 0, &fb_status);
-                        if (fb_reaped != fb_pid || fb_status != 0) {
+                        if (console_tool("/bin/fsbench", NULL, 0, 0, 0) != 0) {
                             t_putstr("joey: fsbench PROBE FAILED\n");
                             return 1;
                         }
@@ -11625,20 +11627,10 @@ static int joey_main(void) {
                     // net-8c-2 two-Thread pattern) + M5 (a crypto micro-bench over
                     // the RustCrypto primitives TLS pays for). It links the tls
                     // crate, so the handshake needs the kernel CSPRNG -> spawn WITH
-                    // CAP_CSPRNG_READ (like net-echo). Console-direct t_putstr;
-                    // gates the boot on a successful run (data, not a threshold).
+                    // CAP_CSPRNG_READ (like net-echo). It writes to the console joey
+                    // gives it; gates the boot on a successful run (data, not a threshold).
                     {
-                        const char tp_name[] = "/bin/tlsperf";
-                        long tp_pid = t_spawn_with_caps(tp_name,
-                                                        sizeof(tp_name) - 1,
-                                                        T_CAP_CSPRNG_READ);
-                        if (tp_pid <= 0) {
-                            t_putstr("joey: t_spawn(\"tlsperf\") FAILED\n");
-                            return 1;
-                        }
-                        int tp_status = -1;
-                        long tp_reaped = t_wait_pid_for((int)tp_pid, 0, &tp_status);
-                        if (tp_reaped != tp_pid || tp_status != 0) {
+                        if (console_tool("/bin/tlsperf", NULL, 0, 0, T_CAP_CSPRNG_READ) != 0) {
                             t_putstr("joey: NET-PERF NP-2 tlsperf FAILED\n");
                             return 1;
                         }
@@ -11656,30 +11648,9 @@ static int joey_main(void) {
                     // host server, the guestfwd inert/absent -- it SKIPs fast and
                     // exits 0. M6 is profiling data, never a boot gate.
                     {
-                        static const char np3_argv[] =
-                            "netperf\0" "nic\0" "10.0.2.100\0" "7820\0";
-                        const char np3_name[] = "/bin/netperf";
-                        struct t_sys_spawn_args np3_req = {
-                            .name_va       = (unsigned long)np3_name,
-                            .argv_data_va  = (unsigned long)np3_argv,
-                            .fd_list_va    = 0,
-                            .name_len      = sizeof(np3_name) - 1,
-                            .argv_data_len = sizeof(np3_argv) - 1,
-                            .argc          = 4,
-                            .fd_count      = 0,
-                            .perm_flags    = 0,
-                            .ext_flags     = 0,
-                            .cap_mask      = 0,
-                        };
-                        long np3_pid = t_spawn_full_argv(&np3_req);
-                        if (np3_pid <= 0) {
-                            t_putstr("joey: t_spawn(\"netperf nic\") FAILED\n");
-                            return 1;
-                        }
-                        int np3_status = -1;
-                        long np3_reaped =
-                            t_wait_pid_for((int)np3_pid, 0, &np3_status);
-                        if (np3_reaped != np3_pid || np3_status != 0) {
+                        // In pieces: a digit right behind \0 would belong to the escape.
+                        static const char nic_argv[] = "netperf\0" "nic\0" "10.0.2.100\0" "7820";
+                        if (console_tool("/bin/netperf", nic_argv, sizeof(nic_argv), 4u, 0) != 0) {
                             t_putstr("joey: NET-PERF NP-3 netperf-nic FAILED\n");
                             return 1;
                         }
@@ -11697,15 +11668,7 @@ static int joey_main(void) {
                     // slirp, NOT a boot gate (its in-guest round-trip over a
                     // loopback responder is owed to net-8).
                     {
-                        const char sn_name[] = "/bin/sntp";
-                        long sn_pid = t_spawn(sn_name, sizeof(sn_name) - 1);
-                        if (sn_pid <= 0) {
-                            t_putstr("joey: t_spawn(\"sntp\") FAILED\n");
-                            return 1;
-                        }
-                        int sn_status = -1;
-                        long sn_reaped = t_wait_pid_for((int)sn_pid, 0, &sn_status);
-                        if (sn_reaped != sn_pid || sn_status != 0) {
+                        if (console_tool("/bin/sntp", NULL, 0, 0, 0) != 0) {
                             t_putstr("joey: net-7a-2 PROBE sntp selftest FAILED\n");
                             return 1;
                         }
@@ -11716,8 +11679,8 @@ static int joey_main(void) {
                     // === net-7b: observability -- netstat walk + /net/summary ===
                     // netstat writes its table to fd 1 (io::stdout -- the real
                     // shell-tool path, like ipconfig), which a bare t_spawn'd
-                    // probe does NOT have (sntp/net-echo print via the console-
-                    // direct t_putstr, so they need no fd 1; netstat does). So
+                    // probe does NOT have (net-echo prints via the console-
+                    // direct t_putstr, so it needs no fd 1; netstat does). So
                     // spawn it via pouch_smoke_one -- a pipe wired as the child's
                     // fd 0 + fd 1, reaped, drained to the boot log, with exit 0 +
                     // a marker asserted. A clean exit proves the readdir walk over
@@ -11877,8 +11840,8 @@ static int joey_main(void) {
                     // blob cap were proven at build time). The TlsStream
                     // transport + a full handshake over /net (loopback E2E) +
                     // the https fetch tool are net-7c-2. tls-smoke prints via
-                    // the console-direct t_putstr (no fd 1 -- like net-echo/
-                    // sntp), but a TLS client legitimately needs the kernel
+                    // the console-direct t_putstr (no fd 1 -- like
+                    // net-echo), but a TLS client legitimately needs the kernel
                     // CSPRNG (the client random + the ECDHE ephemeral key
                     // share), so it is spawned WITH CAP_CSPRNG_READ -- the real
                     // design requirement for any native TLS tool (the spawning
@@ -11918,20 +11881,8 @@ static int joey_main(void) {
                         // The live `https <host>` fetch (TlsStream over /net) is
                         // shell-runnable + best-effort; its deterministic
                         // in-guest E2E (a netd loopback) is owed to net-8.
-                        const char https_name[] = "/bin/https";
-                        long https_pid = t_spawn_with_caps(
-                            https_name, sizeof(https_name) - 1,
-                            T_CAP_CSPRNG_READ);
-                        if (https_pid <= 0) {
-                            t_putstr("joey: t_spawn(\"https\") FAILED\n");
-                            return 1;
-                        }
-                        int https_status = -1;
-                        long https_reaped =
-                            t_wait_pid_for((int)https_pid, 0, &https_status);
-                        if (https_reaped != https_pid || https_status != 0) {
-                            t_putstr("joey: net-7c-2 PROBE https selftest "
-                                     "FAILED\n");
+                        if (console_tool("/bin/https", NULL, 0, 0, T_CAP_CSPRNG_READ) != 0) {
+                            t_putstr("joey: net-7c-2 PROBE https selftest FAILED\n");
                             return 1;
                         }
                         t_putstr("joey: net-7c-2 PROBE OK (https baked CA "
@@ -12278,15 +12229,7 @@ static int joey_main(void) {
             // boot UART; joey gates only on status 0 (the Loom batches must reap
             // correctly). Runs post-pivot (dev9p live), loaded from the ramfs.
             {
-                const char lb_name[] = "/bin/loom-bench";  // #58: post-pivot /bin bind
-                long lb_pid = t_spawn(lb_name, sizeof(lb_name) - 1);
-                if (lb_pid <= 0) {
-                    t_putstr("joey: t_spawn(\"loom-bench\") FAILED\n");
-                    return 1;
-                }
-                int lb_status = -1;
-                long lb_reaped = t_wait_pid_for((int)lb_pid, 0, &lb_status);
-                if (lb_reaped != lb_pid || lb_status != 0) {
+                if (console_tool("/bin/loom-bench", NULL, 0, 0, 0) != 0) {
                     t_putstr("joey: /loom-bench orchestration FAILED\n");
                     return 1;
                 }

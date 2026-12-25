@@ -106,7 +106,8 @@ capability pin, and clean teardown when a process dies mid-flight.
 
 ## Error paths
 
-Both fail loudly and early. The stress program's phases assert, so a
+Both fail loudly and early. The host says on its standard error, to whoever
+typed the command, what kept it from starting. The stress program's phases assert, so a
 regression surfaces as a boot-visible failure under the multi-processor
 matrix rather than as a quiet wrong answer.
 

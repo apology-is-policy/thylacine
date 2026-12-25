@@ -528,6 +528,10 @@ pivot. A pre-pivot probe therefore sees `/bin` as its working directory (the
 so joey first reads `/net/ipifc/0/status` and leaves them out, with a line that says so, where
 the address is another or there is none (`net_is_qemus`). `tools/test.sh` fails on that line.
 
+**A tool that a person starts too gets the console as its output.** `console_tool` starts the network, time
+and measuring programs of the probe ladder with `/dev/cons` as fd 0, 1 and 2. They print to their descriptors, and
+without any their lines would be lost; the boot log has what they say, as before, and so have the gates that read it.
+
 **A lean start provisions, and does not insist.** Without the probe ladder,
 `provision_dev_accounts` makes michael and cora on a fresh pool, and a failure there stops the
 start, for nobody could log in. On a pool in use the accounts are their owners': when michael

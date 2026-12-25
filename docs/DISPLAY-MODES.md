@@ -167,6 +167,12 @@ other posture nothing changes, and the log is on both. halcyond as the console's
 - **What a person has to know, a program writes to its console.** `login` says there that a session
   could not be started, and that a text session stands in for the graphical one; `joey` that the disk
   does not answer, and that nobody can log in. The reason goes to the log.
+- **What a person starts prints to its descriptors.** Its errors and results are for whoever started it, so
+  they go where a redirection sends them. joey gives such a tool the console when it runs one at the start.
+- **The log does not say who wrote a line.** `SYS_PUTS` refuses a confined process and nobody else, so a
+  program that a person starts can write any line there, one that reads like the system's included. Whoever
+  acts on a line of the log has to bound what it takes from it: the Mac app shows a person only the five
+  things that the power button's driver says of its button (`macrunner/app/src/stuck.rs`).
 
 A SAK on the serial line makes that loud again (section 3.3) and leaves the log where it is. The
 kernel's own lines are not the log: they go to both media, or to the UART directly, as before.

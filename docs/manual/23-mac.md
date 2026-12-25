@@ -56,7 +56,7 @@ The app does not connect the guest to servers that listen only on the Mac's own 
 
 ### Read the system's log
 
-The programs that make up the system report in a log what they do: a service that starts, a login that failed, and the reason. The screen does not show it. The app keeps the log on the Mac in `~/Library/Logs/Thylacine/console.log`, readable by the Mac's user alone. The app starts a new file with each run, and when a file has reached 4 MiB. The file before it is `console.log.old` in the same folder.
+The programs that make up the system report in a log what they do: a service that starts, a login that failed, and the reason. A program that a user starts can write to the log too, unless it runs confined, and a line does not name the program that wrote it. The screen does not show the log. The app keeps it on the Mac in `~/Library/Logs/Thylacine/console.log`, readable by the Mac's user alone. The app starts a new file with each run, and when a file has reached 4 MiB. The file before it is `console.log.old` in the same folder.
 
 ### Errors
 

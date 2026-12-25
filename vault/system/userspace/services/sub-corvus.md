@@ -647,6 +647,9 @@ AUTH attempts are bounded only by the cost of Argon2id itself.
 
 ## Caveats
 
+- **Nothing drives a recovery wrap that cannot be read.** `recovery_wrap` answers `InternalError` for it at
+  both steps, by reading alone: no test and no scenario has a disk that fails that one read.
+
 - **The session table is the crate's library half (2026-11-04).** `sessions.rs` and the
   three bounds it holds moved behind `src/lib.rs`, so `tools/test-rust.sh` runs its tests,
   which no gate had compiled. The server stays the binary, and its dependencies sit
