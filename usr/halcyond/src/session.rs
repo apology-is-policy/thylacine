@@ -33,7 +33,7 @@ use halcyond::select::{FlatRow, Sel, Stamp, GRID_BLOCK};
 use halcyond::session_init;
 use halcyond::tile::Tile;
 use halcyond::tile::{block_key, selection_bands, Band, Mark, GRID_KEY};
-use halcyond::tiles::{plan_tiles, tile_command};
+use halcyond::tiles::{plan_tiles, tile_command, when_none_is_left, Next, Seen};
 use kaua_term::wire::{encode_input, parse_record, FrameDecoder, Input};
 use kaua_term::{Record, ScreenMode};
 use libhalcyon::scale;
@@ -2738,8 +2738,11 @@ pub fn run(home: Option<String>) -> i64 {
                     dying.push(t.hang_up(libthyla_rs::time::monotonic_ns()));
                 }
             }
-            if tiles.is_empty() && opening(&relief).is_empty() {
-                break;
+            let seen = if gone { Seen::Nobody } else { Seen::Before };
+            match when_none_is_left(!tiles.is_empty(), !opening(&relief).is_empty(), seen) {
+                Next::GoOn => {}
+                Next::ReadLayout => relayout = true,
+                Next::End => break,
             }
             if gone {
                 continue;
@@ -2770,7 +2773,7 @@ pub fn run(home: Option<String>) -> i64 {
             // (2b) H-4d: summon the requested menu at display coordinates -- the
             // tile's content origin (its pane's `geometry`) plus the surface
             // point; the run's display rect rides the say line for the witnesses.
-            if let Some((leaf, req)) = menu_req.take() {
+            if let Some((leaf, req)) = menu_req.take().filter(|(leaf, _)| tiles.contains_key(leaf)) {
                 let (gx, gy) = read_file(troot, &format!("pane/{}/geometry", leaf))
                     .and_then(|s| parse_rect(&s))
                     .map(|r| (r.0 as i32, r.1 as i32))
@@ -2815,7 +2818,7 @@ pub fn run(home: Option<String>) -> i64 {
                 ) {
                     copies.note(&text);
                 }
-                if tiles.is_empty() && opening(&relief).is_empty() {
+                if when_none_is_left(!tiles.is_empty(), !opening(&relief).is_empty(), Seen::Now) == Next::End {
                     break;
                 }
                 // HALCYON-SCALE 6: the display + the scale, re-read where the
@@ -2932,8 +2935,9 @@ pub fn run(home: Option<String>) -> i64 {
                         not_ours.insert(leaf); // not waited for again on trust
                     }
                 }
-                if tiles.is_empty() {
-                    break;
+                if when_none_is_left(!tiles.is_empty(), false, Seen::Before) == Next::ReadLayout {
+                    relayout = true;
+                    continue;
                 }
             }
             while let Some(leaf) = relief.tell(now) {
@@ -3686,9 +3690,13 @@ pub fn run(home: Option<String>) -> i64 {
                 dying.push(t.hang_up(libthyla_rs::time::monotonic_ns()));
             }
         }
-        // One that waits to be opened may get the memory of the last one that went.
-        if tiles.is_empty() && opening(&relief).is_empty() {
-            break;
+        // One that waits to be opened may get the memory of the last one that went,
+        // and one that was split since the layout was read is seen in the next pass.
+        let seen = if down.is_some() { Seen::Nobody } else { Seen::Before };
+        match when_none_is_left(!tiles.is_empty(), !opening(&relief).is_empty(), seen) {
+            Next::GoOn => {}
+            Next::ReadLayout => relayout = true,
+            Next::End => break,
         }
     }
 

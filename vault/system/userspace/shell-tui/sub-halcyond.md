@@ -259,9 +259,15 @@ filled or hidden. So the looks come behind it in the loop. `open_tile` reads the
 reserve the pane and keep its workspace from vanishing. `ChromeSet::reconcile` makes no placard for such a pane (`opening`). When no look is left
 `refuse_tile` tells the user, closes the pane and puts it in `closed`, if the pane still gives a claim: it may have been
 filled, or be another program's. Such a pane goes into `not_ours`, and has to give a claim before it is waited for again; one of another
-principal (`may_be_ours`, by `pane/<id>/owner`) is never waited for. The session does not end with its last tile while `opening` names a pane, and with no tile left `open_tile`
+principal (`may_be_ours`, by `pane/<id>/owner`) is never waited for. The session does not end with its last tile while `opening` names a pane (below), and with no tile left `open_tile`
 makes the surface at `UNSIZED`: the console's surface has come forward beside the pane, and the size follows when the display is the session's again (`sized`). The same is done when the program cannot be
 started: there the pane goes with its surface, and the user was not told (S29-511).
+
+**The end of the session** is `tiles::when_none_is_left`. With no tile left and none waiting, the layout is read once more before the
+loop ends (`Seen::Before`): a pane may have been split beside the last terminal since it was read, and `reconcile` opens it.
+Only a pass that has just reconciled and still has nothing ends (`Seen::Now`), or one without a compositor to ask (`Seen::Nobody`). The same
+holds when the last pane that waited for memory was given up. A pane that its splitter still holds gives no claim, and the session ends without it.
+`ls-gfx-session.exp` splits a pane and exits the last shell in one line (not run yet).
 
 `leaf_size` is the size a terminal is made at: `geometry`, or for a pane that shows its placard `body_of_placard` of
 its `tagbar`, since the compositor carves no body there.

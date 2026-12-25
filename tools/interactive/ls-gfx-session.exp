@@ -28,6 +28,8 @@
 #         (compositor close_inner); a second `exit\n` reaches A, A closes, and
 #         with no tiles left halcyond logs out: "session tile leaf=A exited
 #         (code 0) -- closing" -> "session logout".
+#   d-3   the last terminal splits a pane and exits at once: the pane is opened and the
+#         session goes on; only the exit after that one logs out.
 #   d-1b  resume: login's wait() returns -> getty -> the session leaf is retired
 #         -> aurora un-backgrounds, its FRAME loop resumes -> Direct(console).
 #   H-4d  the WELCOME (first login, no rc): the init runs `halcyon layout
@@ -625,10 +627,46 @@ expect {
     eof { lc_fail "qemu exited after A closed" }
 }
 
-# --- last-tile logout -- exit the tour's shell -> logout ---
+# --- the last terminal ends right behind a split: the new pane is opened ---
 #
-# `halcyon welcome` EXECed the shell in its tile, so a third `exit\n` ends it
-# like any shell tile: W closes, no tiles remain, halcyond logs out.
+# The tour's shell splits a pane beside itself and exits at once. The session may not have
+# read the layout since the split when that terminal ends, and must read it before it takes
+# itself for finished. The split goes over a connection of its own (`newns`), whose end
+# leaves the pane to the session: the login's own mount would keep it. Whether the pane is
+# opened before or behind the exit is a race, and both are right; a logout is not.
+after 2000
+if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp "echo split $W h > /tmp/beside; newns /bin/tee /dev/tapestry/layout < /tmp/beside; exit\n"} err]} {
+    lc_fail "qmp-sendtext split and exit (W) failed: $err"
+}
+set last ""
+set gone 0
+while {$last eq "" || !$gone} {
+    lc_within 90 {
+        -re {halcyond: session tile leaf=([0-9]+) (spawned pid|exited \(code [0-9-]+\)|spawn failed|crashed)|halcyond: layout verb [^\r\n]*[\r\n]|halcyond: session logout|EXTINCTION:} {
+            set m $expect_out(0,string)
+            switch -glob -- $m {
+                "*EXTINCTION:*"    { lc_extinction_fail "extinction as the last terminal ended behind a split" }
+                "*session logout*" { lc_fail "the session ended although a pane had been split beside its last terminal (opened: '$last')" }
+                "*spawned pid*"    { set last $expect_out(1,string) }
+                "*exited (code 0)*" {
+                    if {$expect_out(1,string) ne $W} { lc_fail "tile $expect_out(1,string) exited, not the tour's (leaf $W)" }
+                    set gone 1
+                }
+                default            { lc_fail "as the last terminal ended behind a split: $m" }
+            }
+        }
+        timeout { lc_fail "the split and the exit were not both seen (opened: '$last', the tour gone: $gone)" }
+        eof     { lc_fail "qemu exited as the last terminal ended behind a split" }
+    }
+}
+if {$last in [list $A $B $W]} { lc_fail "leaf $last was opened again" }
+lc_pass "a pane split just before the last terminal ended is opened (leaf $last), and the session goes on"
+set W $last
+
+# --- last-tile logout -- exit the last shell -> logout ---
+#
+# With nothing split beside it a last `exit\n` closes W, no tiles remain, and halcyond
+# logs out.
 after 2000
 if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp "exit\n"} err]} {
     lc_fail "qmp-sendtext exit (W) failed: $err"
@@ -636,13 +674,13 @@ if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp "exit\n"} err]} {
 set timeout 90
 expect {
     -re "halcyond: session tile leaf=$W exited \\(code 0\\) -- closing" {
-        lc_step "H-4d: `exit` reached the tour tile's shell (leaf $W) -> W closed"
+        lc_step "`exit` reached the last tile's shell (leaf $W) -> it closed"
     }
     -re {halcyond: session tile leaf=[0-9]+ exited \(code [1-9]} {
-        lc_fail "the last tile exited non-zero (the tour's shell did not run `exit` cleanly)"
+        lc_fail "the last tile exited non-zero (its shell did not run `exit` cleanly)"
     }
     -re {EXTINCTION:} { lc_extinction_fail "extinction closing the last tile" }
-    timeout { lc_fail "no close after the third `exit` -- the tour tile's shell did not take input" }
+    timeout { lc_fail "no close after the last `exit` -- the last tile's shell did not take input" }
     eof     { lc_fail "qemu exited closing the last tile" }
 }
 # The last tile is gone. THREE terminal markers now appear, ALL cross-process
