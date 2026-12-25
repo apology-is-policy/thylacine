@@ -3172,10 +3172,11 @@ static const char *loom_connect_cases(struct Loom *l, struct Proc *creator,
     struct loom_cqe *cq=(void *)(l->ring_kva+l->cqe_off);
     u32 pages=creator->as->page_count;
 #define LC(c,m) do { if (!(c)) { error=m; goto done; } } while(0)
-    // Success in both classes; cancellation, timeout and last-owner close; then the ways a
-    // server ends the handshake: 4 and 8 refuse, 6 and 9 hang up, 7 goes inside its reply.
+    // Success in both classes; cancellation; timeout; the ways a server ends the handshake: 4
+    // and 7 refuse, 5 and 8 hang up, 6 goes inside its reply. Last the owner's close, which is
+    // for good: the ring takes no destination after it.
     for (u32 mode=0;mode<10;++mode) {
-        const bool hungup=mode==6 || mode==9;
+        const bool hungup=mode==5 || mode==8, closes=mode==9;
         LC(!loom_private_node_prepare(l,creator,&reserve,&scope) &&
            !loom_private_node_publish(l,scope),"CONNECT destination reservation");
         if (!mode) {
@@ -3212,25 +3213,25 @@ static const char *loom_connect_cases(struct Loom *l, struct Proc *creator,
             LC(loom_private_connect_step(p,1001)==1 && !p->abort_reason,
                "CONNECT deadline ends after committed success");
         }
-        if (mode==4 || mode>=6) {
+        if (mode>=4 && !closes) {
             // Real Rlerror during version negotiation; ABI maps protocol failure
             // to EIO while retaining the attempted handshake phase. One that names
             // ENODEV is a refusal all the same, and only a hang-up is ENODEV.
-            u8 denied[11]={11,0,0,0,P9_RLERROR,255,255,mode==8?T_E_NODEV:T_E_ACCES,0,0,0};
-            long said=hungup?0:mode==7?5:(long)sizeof(denied);
-            LC(mode==9 || !loom_private_connect_step(p,3),"CONNECT sends its version");
+            u8 denied[11]={11,0,0,0,P9_RLERROR,255,255,mode==7?T_E_NODEV:T_E_ACCES,0,0,0};
+            long said=hungup?0:mode==6?5:(long)sizeof(denied);
+            LC(mode==8 || !loom_private_connect_step(p,3),"CONNECT sends its version");
             LC(!said || srvconn_server_send(server,denied,said)==said,"CONNECT stages protocol error");
-            if (hungup || mode==7) srvconn_teardown(server);
+            if (hungup || mode==6) srvconn_teardown(server);
             int rc=0;
             for (u32 visit=0;visit<32 && !rc;++visit) rc=loom_private_connect_step(p,4+visit);
             LC(rc==(hungup?-T_E_NODEV:-T_E_IO) && p->locally_retired &&
-               p->failure_phase==(mode==9?P9_HS_VERSION_SEND:P9_HS_VERSION_RECV),
+               p->failure_phase==(mode==8?P9_HS_VERSION_SEND:P9_HS_VERSION_RECV),
                "CONNECT protocol failure records version phase and retires");
         } else if (mode==3) {
             LC(loom_private_connect_step(p,1000)==-T_E_TIMEDOUT && p->locally_retired,
                "CONNECT deadline retires incomplete handshake");
         } else {
-            if (mode==5) loom_exec_latch(l);
+            if (closes) loom_exec_latch(l);
             else {
                 LC(!loom_private_connect_abort(p,-T_E_CANCELED) && !p->locally_retired &&
                    l->service_nodes->nodes[scope.slot].state==LOOM_SERVICE_ABORTING,
@@ -3245,7 +3246,7 @@ static const char *loom_connect_cases(struct Loom *l, struct Proc *creator,
         }
         struct loom_service_request *r=&l->service_requests.records[p->request.index];
         s32 expected=mode<2?(s32)scope.slot:mode==3?-T_E_TIMEDOUT:hungup?-T_E_NODEV:
-                     mode==4 || mode>6?-T_E_IO:-T_E_CANCELED;
+                     mode>=4 && !closes?-T_E_IO:-T_E_CANCELED;
         LC(r->phase==LREQ_TERMINAL && r->result==expected && !r->borrows,
            "CONNECT terminal success or cancellation immutable after retirement");
         // Fill the two-slot CQ with ordinary prior scalar completions.
