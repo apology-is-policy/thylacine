@@ -367,9 +367,11 @@ static void tighten(struct tightest *t, u32 cls, u32 level, u64 room, u64 target
 // ceiling and counts no more than the level above it: the level this stops at is the tightest of
 // them. The caller holds the tree lock.
 //
-// Returns the generation, which is `a`'s own count of the looks that found something changed, and
-// never 0. Each of the counters that a look adds up only rises, so with the same ones read an equal
-// sum is an equal every one of them: what an earlier look has found cannot come back.
+// Returns the generation, which is `a`'s own count of the looks that found something changed. Each of
+// the counters that a look adds up only rises, so with the same ones read an equal sum is an equal
+// every one of them: what an earlier look has found cannot come back. It is never 0, for the first
+// look finds something: `reads` is 0 for the root alone, with a limit on each class of RAM, and each
+// of those was counted as it came.
 static u64 look(struct MemoryAccount *a, struct tightest *t) {
     *t = (struct tightest){ .cls = CLASS_ALLOC, .room = ~0ull };
     u64 reads = 0u, heard = 0u;
@@ -395,7 +397,7 @@ static u64 look(struct MemoryAccount *a, struct tightest *t) {
         heard += changes(capacity_pressure());
     }
     heard += __atomic_load_n(&a->refused, __ATOMIC_SEQ_CST);
-    if (a->generation == 0u || heard != a->heard || reads != a->reads) {
+    if (heard != a->heard || reads != a->reads) {
         a->heard = heard;
         a->reads = reads;
         a->generation++;
@@ -445,7 +447,7 @@ short account_poll(struct MemoryAccount *a, short events, struct poll_waiter *pw
     // What is unread waits until the last read is as old as the teller's rest is long. A program
     // that is refused without end would otherwise keep whoever watches it from ever sleeping.
     u64 seen_at = __atomic_load_n(&a->seen_at, __ATOMIC_RELAXED), due = seen_at + PRESSURE_WALK_GAP_NS;
-    if (seen_at == 0u || timer_now_ns() >= due) return POLLIN;
+    if (timer_now_ns() >= due) return POLLIN;
     poll_waiter_due(pw, due);
     return 0;
 }

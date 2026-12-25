@@ -10,6 +10,7 @@
 #include <thylacine/addrspace.h>
 #include <thylacine/burrow.h>
 #include <thylacine/errno.h>
+#include <thylacine/memaccount.h>
 #include <thylacine/page.h>
 #include <thylacine/proc.h>
 #include <thylacine/spinlock.h>
@@ -47,21 +48,35 @@ void test_slab_refusal_proc(void) { rfork_refused("proc"); }
 void test_slab_refusal_territory(void) { rfork_refused("territory"); }
 void test_slab_refusal_thread(void) { rfork_refused("thread"); }
 
-// A paying Proc's create takes the pool charge first, and a refused slot gives it back.
-// rfork from a kernel test cannot see this: kproc pays nothing.
+// A paying Proc's create takes the pool charge first. A slot or a stack that is refused gives it back,
+// and the payer's account hears of it. rfork from a kernel test cannot see this: kproc pays nothing.
 void test_slab_refusal_thread_charge(void) {
     struct Proc *p = proc_alloc();
-    TEST_ASSERT(p != NULL, "proc_alloc");
+    TEST_ASSERT(p != NULL && p->account != NULL, "a Proc with an account");
+    (void)thread_kstack_cache_drain();
     u32 pool0 = capacity_pool_charged();
+    u64 told0 = p->account->refused;
     kmem_cache_test_refuse("thread", 0);
     struct Thread *t = thread_alloc_user(p, REFUSAL_VA, REFUSAL_VA + PAGE_SIZE, 0, 0);
     bool fired = kmem_cache_test_refused();
     u32 pool1 = capacity_pool_charged();
+    u64 told1 = p->account->refused;
+    thread_kstack_refuse_step(1);
+    struct Thread *t2 = thread_alloc_user(p, REFUSAL_VA, REFUSAL_VA + PAGE_SIZE, 0, 0);
+    bool fired2 = thread_kstack_refuse_pending() == 0u;
+    thread_kstack_refuse_step(0);
+    u32 pool2 = capacity_pool_charged();
+    u64 told2 = p->account->refused;
     p->state = PROC_STATE_ZOMBIE;
     proc_free(p);
     TEST_ASSERT(fired, "the create never asked for a Thread");
     TEST_ASSERT(t == NULL, "the create succeeded with its Thread refused");
     TEST_EXPECT_EQ(pool1, pool0, "a refused thread gives its pool charge back");
+    TEST_EXPECT_EQ(told1, told0 + 1u, "and its payer hears of it");
+    TEST_ASSERT(fired2, "the create never asked for a stack");
+    TEST_ASSERT(t2 == NULL, "the create succeeded with its stack refused");
+    TEST_EXPECT_EQ(pool2, pool0, "a thread without a stack gives its pool charge back");
+    TEST_EXPECT_EQ(told2, told1 + 1u, "and its payer hears of that");
 }
 
 static bool spans(struct AddrSpace *as, u64 va, u64 start, u64 end) {

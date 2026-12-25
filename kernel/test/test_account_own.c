@@ -327,12 +327,16 @@ done:
 }
 
 // A limit is set while a charge that found none is on its way: it comes after that charge and counts
-// it. In the second round another caller takes the limit away again before it has come.
+// it. In the later rounds another caller, who sets the same account's limits meanwhile, takes away what
+// was announced: by lifting every limit, by asking for one too high, which is refused, and by moving
+// one that stands on another class.
+enum { LATE_ALONE, LATE_LIFTED, LATE_REFUSED, LATE_BESIDE, LATES };
 #define LATE_WAIT_NS 2000000000ull
 static struct {
     struct MemoryAccount *up;
     volatile bool go, set, exited;
-    bool withdraw, announced, early;
+    bool other, announced, early;       // `other`: what the other caller was answered
+    u32 round;
 } g_late;
 static void late_setter(void *arg) {
     (void)arg;
@@ -347,7 +351,12 @@ static void late_window(struct MemoryAccount *a) {
     u64 since = timer_now_ns();
     while (!(g_late.announced = account_announced_for_test(g_late.up, CLASS_ALLOC)))
         if (timer_now_ns() - since > LATE_WAIT_NS) return;
-    if (g_late.withdraw) (void)own_limit(g_late.up, CLASS_ALLOC, ACCOUNT_LIMIT_NONE);
+    switch (g_late.round) {
+    case LATE_LIFTED:  g_late.other = own_limit(g_late.up, CLASS_ALLOC, ACCOUNT_LIMIT_NONE); break;
+    case LATE_REFUSED: g_late.other = own_limit(g_late.up, CLASS_ALLOC, (u64)capacity_pool_pages() + 1u); break;
+    case LATE_BESIDE:  g_late.other = own_limit(g_late.up, CLASS_META, 90); break;
+    default: break;
+    }
     since = timer_now_ns();             // time enough for a setter that does not wait
     while (!g_late.early && timer_now_ns() - since < 2000000ull)
         g_late.early = __atomic_load_n(&g_late.set, __ATOMIC_ACQUIRE);
@@ -361,10 +370,11 @@ void test_account_a_late_limit_counts_what_was_on_its_way(void) {
     const char *error = NULL;
     u64 ours = 0;
     OC(own_begin(&o), "two accounts");
-    for (u32 round = 0; round < 2u; round++) {
+    for (u32 round = 0; round < LATES; round++) {
         g_late.up = o.up;
-        g_late.withdraw = round != 0u;
-        g_late.go = g_late.set = g_late.exited = g_late.announced = g_late.early = false;
+        g_late.round = round;
+        g_late.go = g_late.set = g_late.exited = g_late.other = g_late.announced = g_late.early = false;
+        OC(round != LATE_BESIDE || own_limit(o.up, CLASS_META, 100), "a limit on another class");
         u32 waits = account_limit_waits_for_test();
         struct Thread *t = test_kthread_create_with_arg(late_setter, NULL);
         OC(t, "the one that sets the limit");
@@ -379,7 +389,8 @@ void test_account_a_late_limit_counts_what_was_on_its_way(void) {
         OC(g_late.announced, "a limit is announced before it is set");
         OC(!g_late.early, "and set only when no charge is on its way");
         OC(ours == 10u && USED(o.a) == 10u && USED(o.up) == 10u, "the charge that found none stands");
-        OC(g_late.set && waits == 1u + round, "and the limit comes, announced again if that was undone");
+        OC(g_late.other == (round == LATE_LIFTED || round == LATE_BESIDE), "the other caller is refused once");
+        OC(g_late.set && waits == (round == LATE_ALONE ? 1u : 2u), "and the limit comes, announced again if that was undone");
         OC(!account_admit(o.a, CLASS_ALLOC, 1), "with all of its room taken by that charge");
         account_refund(o.a, CLASS_ALLOC, ours);
         ours = account_admit(o.a, CLASS_ALLOC, 10) ? 10 : 0;
