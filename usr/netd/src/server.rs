@@ -125,8 +125,29 @@ const UDP_TX_BUF: usize = 4096;
 
 /// Packets a socket may send in one pass over the stack.
 const EGRESS_STEPS: usize = 32;
-/// How long until a card that refused a packet is asked again: twice as long each time as long
-/// as it takes none, up to CARD_STUCK_MS.
+/// The resident loop's idle poll bounds (ms). netd honors smoltcp's poll-delay
+/// hint clamped to [MIN, MAX]: the MIN floor forecloses a 0ms spin if the stack
+/// ever asks for an immediate re-poll (no busy-spin, #108); the MAX ceiling keeps
+/// netd responsive and bounds the idle-wakeup rate. Post-lease with no active
+/// sockets the hint is the DHCP renew deadline (minutes), so idle netd wakes
+/// ~once/sec. net-2b-2 replaces this loop with the IRQ + 9P-accept event loop.
+const IDLE_POLL_MIN_MS: u64 = 50;
+/// #291: the re-poll cap while a connection has a pending probe (a deferred read /
+/// readiness / accept / connect). On loopback the TCP window-update / delayed-ACK
+/// that unblocks a parked bulk sender is driven by `net.poll` with NO 9P frame to
+/// wake on, and smoltcp does not expose a prompt-enough timer for it via
+/// `poll_delay` (honoring the hint alone only lifted bulk loopback throughput
+/// ~1.6x; this cap lifts it ~6x, to ~14 MiB/s). We still honor a SOONER `poll_delay`
+/// hint, so this is a ceiling, not a fixed spin. TRADEOFF: while a probe is pending
+/// netd re-polls at up to ~500 Hz, so a long-lived idle blocked-reader connection
+/// polls faster than the old 50 ms -- bounded by MAX_CONNS and benign at v1.0
+/// (transient /net clients; no idle-blocked-reader server in the workload). The
+/// v1.x refinement is a loopback-vs-NIC-aware cap (only the lo stack needs the
+/// fast re-poll; a NIC read is RX-latency-bounded at IDLE_POLL_MIN_MS as before).
+const ACTIVE_POLL_MAX_MS: u64 = 2;
+pub const IDLE_POLL_MAX_MS: u64 = 1000;
+/// How long until a card that refused a packet is asked again: as long as it has taken none,
+/// from CARD_FULL_MS up to CARD_STUCK_MS.
 const CARD_FULL_MS: u64 = 1;
 const CARD_STUCK_MS: u64 = 50;
 /// The most frames one pass takes from the network, however fast they come: the programs
@@ -882,8 +903,8 @@ pub struct Net {
     lo: Option<LoStack>,
     // The last pass left frames behind.
     behind: bool,
-    // It ended with a card that takes no more: how long to leave it alone.
-    full: Option<u64>,
+    // It ended with a card that takes no more: since when it has taken nothing.
+    stuck_since: Option<u64>,
 }
 
 /// The card as one pass asks it.
@@ -966,7 +987,7 @@ impl Net {
             ifc,
             lo: None,
             behind: false,
-            full: None,
+            stuck_since: None,
         }
     }
 
@@ -1162,84 +1183,39 @@ impl Net {
         });
     }
 
-    /// Migrate a fresh connection slot onto the loopback stack (net-8a) -- a
-    /// dial/announce to `127.x`. The slot's socket is fresh (clone reserved it on
-    /// the NIC set; only status/check_ready have read it, never connected it), and
-    /// the smoltcp `Socket` enum is not re-`add`able (AnySocket is impl'd only for
-    /// the concrete types), so we DROP the NIC-set socket and mint an equivalent
-    /// one on the lo set -- a never-connected socket carries no state worth
-    /// preserving. No-op (returns true) if already on lo. Returns TRUE with no
-    /// migration when there is no resident lo stack: that is the single-stack E2E
-    /// config, where the PRIMARY stack already IS a 127.0.0.1/8 loopback (so a 127.x
-    /// dial stays on `self.sockets` and works) -- the resident netd always has a lo
-    /// stack (enable_loopback), so a 127.x dial there migrates. Returns false only
-    /// on a dead slot or an ICMP rebind failure (fail-closed). The per-protocol
-    /// buffer shapes MUST mirror the clone sites.
-    fn ensure_lo_stack(&mut self, n: u32) -> bool {
+    /// Put a slot's socket on the loopback stack (`lo`) or on the card's, before it is dialed or
+    /// announced there; whether it is. A TCP socket that is open stays where it is: false. The
+    /// others leave what they had queued, but not their port or number. Without a resident
+    /// loopback stack (the single-stack E2E) the one there is serves 127.x too.
+    fn on_stack(&mut self, n: u32, lo: bool) -> bool {
         let i = n as usize;
-        if !self.slot_live(n) {
+        let Some(h) = self.slot_socket(n) else {
             return false;
-        }
-        if self.slots[i].lo {
+        };
+        if self.slots[i].lo == lo || self.lo.is_none() {
             return true;
         }
-        let lo = match self.lo.as_mut() {
-            Some(l) => l,
-            // No resident lo stack: the primary stack serves 127.x (the E2E config).
-            None => return true,
-        };
-        let proto = self.slots[i].proto;
-        // Drop the NIC-set socket (fresh -- nothing to preserve). Done before the
-        // lo borrow so the two field borrows do not overlap.
-        let nh = match proto {
-            PROTO_UDP => {
-                let rx = udp::PacketBuffer::new(
-                    alloc::vec![udp::PacketMetadata::EMPTY; UDP_META_SLOTS],
-                    alloc::vec![0u8; UDP_RX_BUF],
-                );
-                let tx = udp::PacketBuffer::new(
-                    alloc::vec![udp::PacketMetadata::EMPTY; UDP_META_SLOTS],
-                    alloc::vec![0u8; UDP_TX_BUF],
-                );
-                lo.sockets.add(udp::Socket::new(rx, tx))
-            }
-            PROTO_ICMP => {
-                let rx = icmp::PacketBuffer::new(
-                    alloc::vec![icmp::PacketMetadata::EMPTY; ICMP_META_SLOTS],
-                    alloc::vec![0u8; ICMP_RX_BUF],
-                );
-                let tx = icmp::PacketBuffer::new(
-                    alloc::vec![icmp::PacketMetadata::EMPTY; ICMP_META_SLOTS],
-                    alloc::vec![0u8; ICMP_TX_BUF],
-                );
-                let mut sock = icmp::Socket::new(rx, tx);
-                if sock
-                    .bind(icmp::Endpoint::Ident(self.slots[i].icmp_ident))
-                    .is_err()
-                {
-                    return false;
-                }
-                lo.sockets.add(sock)
-            }
-            _ => {
-                // Move the fresh TCP socket between sets. Allocating a replacement
-                // first would transiently exceed the admitted transport budget.
-                let old = match self.slots[i].socket.take() {
-                    Some(h) => h,
-                    None => return false,
-                };
-                match self.sockets.remove(old) {
-                    smoltcp::socket::Socket::Tcp(socket) => lo.sockets.add(socket),
-                    _ => unreachable!("TCP slot held another protocol"),
-                }
-            }
-        };
-        // Drop the old NIC-set socket now that the lo socket is in hand.
-        if let Some(oldh) = self.slots[i].socket.take() {
-            let _ = self.sockets.remove(oldh);
+        let tcp = self.slots[i].proto == PROTO_TCP;
+        if tcp && self.set_ref(n).get::<tcp::Socket>(h).is_open() {
+            return false;
         }
-        self.slots[i].socket = Some(nh);
-        self.slots[i].lo = true;
+        // A socket is moved, not replaced: two of them would exceed the admitted transports.
+        let moved = match self.stack_set(!lo).remove(h) {
+            smoltcp::socket::Socket::Tcp(socket) => self.stack_set(lo).add(socket),
+            smoltcp::socket::Socket::Udp(mut socket) => {
+                let at = socket.endpoint();
+                socket.close();
+                let _ = socket.bind(at); // one that had no port has none now
+                self.stack_set(lo).add(socket)
+            }
+            smoltcp::socket::Socket::Icmp(_) => {
+                let socket = icmp_socket(self.slots[i].icmp_ident);
+                self.stack_set(lo).add(socket)
+            }
+            _ => unreachable!("a conversation is TCP, UDP or ICMP"),
+        };
+        self.slots[i].socket = Some(moved);
+        self.slots[i].lo = lo;
         true
     }
 
@@ -1247,8 +1223,8 @@ impl Net {
     /// slot was migrated by a 127.x dial (net-8a), else the NIC stack. A handle is
     /// set-specific (a typed get on the wrong set panics), so EVERY socket access
     /// routes through `set_ref`/`set_mut`. `slot.lo` is set true only by
-    /// ensure_lo_stack, which runs only when `self.lo` is Some, so the lo-branch
-    /// access is unreachable when `slot.lo` is false.
+    /// on_stack, and only when `self.lo` is Some, so the lo-branch access is
+    /// unreachable when `slot.lo` is false.
     fn set_ref(&self, n: u32) -> &SocketSet<'static> {
         if (n as usize) < MAX_SLOTS && self.slots[n as usize].lo {
             &self.lo.as_ref().unwrap().sockets
@@ -1429,7 +1405,8 @@ impl Net {
         }
     }
 
-    /// Hear the next caller once the one before has said nothing for HALF_OPEN_MS.
+    /// Hear the next caller once the one before has said nothing for HALF_OPEN_MS, or reset its
+    /// call before anybody took it.
     fn sweep_silent_caller(&mut self, n: u32, now: u64) {
         let i = n as usize;
         let (Some(h), Some(ep)) = (self.slot_socket(n), self.slots[i].listen_ep) else {
@@ -1447,8 +1424,10 @@ impl Net {
         if half && now >= deadline {
             // The reset is not sent: the caller is not there to hear it.
             socket.abort();
-            let _ = socket.listen(ep);
             (caller, deadline) = (None, 0);
+        }
+        if socket.state() == tcp::State::Closed {
+            let _ = socket.listen(ep);
         }
         self.slots[i].caller = caller;
         self.slots[i].connect_deadline_ms = deadline;
@@ -1486,10 +1465,9 @@ impl Net {
         let sent_all = (0..EGRESS_STEPS)
             .any(|_| self.iface.poll_egress(ts, &mut card, &mut self.sockets) == PollResult::None);
         self.behind |= !sent_all;
-        self.full = card.full.then(|| match self.full {
-            Some(ms) if !card.took => (2 * ms).min(CARD_STUCK_MS),
-            _ => CARD_FULL_MS,
-        });
+        let (Card { took, full, .. }, now) = (card, self.now_ms());
+        let since = self.stuck_since.filter(|_| !took).unwrap_or(now);
+        self.stuck_since = full.then_some(since);
         // Service the resident loopback stack on its own device/iface/set
         // (net-8a). Disjoint fields of `lo`, so no aliasing with the NIC poll.
         if let Some(lo) = self.lo.as_mut() {
@@ -1498,15 +1476,28 @@ impl Net {
         self.reap_retired(self.now_ms());
     }
 
-    /// How soon the stack wants its next pass, whatever else there is to wait for: at once if
-    /// this one left frames behind, soon if the card refused some. What it refused is no timer
-    /// of the stack's: it counts as sent for this pass.
-    pub fn hurry_ms(&self) -> Option<u64> {
+    /// How soon the card needs a pass: at once if the last one left frames behind, soon if the
+    /// card refused some. What it refused is no timer of the stack's: it counts as sent for this
+    /// pass.
+    fn hurry_ms(&self) -> Option<u64> {
         if self.behind {
-            Some(0)
-        } else {
-            self.full
+            return Some(0);
         }
+        let stuck = self.now_ms().saturating_sub(self.stuck_since?);
+        Some(stuck.clamp(CARD_FULL_MS, CARD_STUCK_MS))
+    }
+
+    /// How long the serve loop may wait for a request: until the stack or the card needs a
+    /// pass, whichever is sooner. While somebody waits for an answer (`pending`) that is 1 to
+    /// ACTIVE_POLL_MAX_MS. Only frames left behind are a reason not to wait at all.
+    pub fn rest_ms(&mut self, pending: bool) -> u64 {
+        let (min, max) = if pending {
+            (1, ACTIVE_POLL_MAX_MS)
+        } else {
+            (IDLE_POLL_MIN_MS, IDLE_POLL_MAX_MS)
+        };
+        let rest = self.poll_delay_ms().unwrap_or(max).clamp(min, max);
+        self.hurry_ms().map_or(rest, |soon| soon.min(rest))
     }
 
     /// Number of actual TCP transports, including unreferenced mints and
@@ -1536,7 +1527,10 @@ impl Net {
         let mut oldest: Option<(usize, u64)> = None;
         for i in 0..self.retired.len() {
             let r = self.retired[i];
-            let state = self.retired_set(r.lo).get_mut::<tcp::Socket>(r.handle).state();
+            let state = self
+                .stack_set(r.lo)
+                .get_mut::<tcp::Socket>(r.handle)
+                .state();
             if state == tcp::State::TimeWait && oldest.map_or(true, |(_, d)| r.deadline_ms < d) {
                 oldest = Some((i, r.deadline_ms));
             }
@@ -1545,14 +1539,14 @@ impl Net {
             return false;
         };
         let r = self.retired.swap_remove(i);
-        self.retired_set(r.lo).remove(r.handle);
+        self.stack_set(r.lo).remove(r.handle);
         self.tcp_timewait_yielded = self.tcp_timewait_yielded.saturating_add(1);
         true
     }
 
-    fn retired_set(&mut self, lo: bool) -> &mut SocketSet<'static> {
+    fn stack_set(&mut self, lo: bool) -> &mut SocketSet<'static> {
         if lo {
-            &mut self.lo.as_mut().expect("retired lo stack").sockets
+            &mut self.lo.as_mut().expect("a loopback stack").sockets
         } else {
             &mut self.sockets
         }
@@ -1561,10 +1555,10 @@ impl Net {
     /// All callers run on the same event loop. No allocation on last close:
     /// a publicly held transport already owns one of the 64 capacity units.
     fn retire_tcp(&mut self, handle: SocketHandle, lo: bool) {
-        let socket = self.retired_set(lo).get_mut::<tcp::Socket>(handle);
+        let socket = self.stack_set(lo).get_mut::<tcp::Socket>(handle);
         socket.close();
         if socket.state() == tcp::State::Closed {
-            self.retired_set(lo).remove(handle);
+            self.stack_set(lo).remove(handle);
             return;
         }
         assert!(self.retired.len() < MAX_TCP_TRANSPORTS);
@@ -1583,7 +1577,7 @@ impl Net {
         while i < self.retired.len() {
             let retired = self.retired[i];
             let socket = self
-                .retired_set(retired.lo)
+                .stack_set(retired.lo)
                 .get_mut::<tcp::Socket>(retired.handle);
             while socket.can_recv() {
                 let _ = socket.recv(|bytes| (bytes.len(), ()));
@@ -1596,7 +1590,7 @@ impl Net {
                 ask_what_is_owed(socket);
             }
             if closed || expired {
-                self.retired_set(retired.lo).remove(retired.handle);
+                self.stack_set(retired.lo).remove(retired.handle);
                 self.retired.swap_remove(i);
                 if expired {
                     self.tcp_retire_expired = self.tcp_retire_expired.saturating_add(1);
@@ -1609,8 +1603,8 @@ impl Net {
 
     /// smoltcp's poll-delay hint (ms): how long until the stack next needs
     /// servicing -- the SOONER of the NIC and loopback stacks (net-8a). None ==
-    /// both idle (no deadline). The serve loop clamps it.
-    pub fn poll_delay_ms(&mut self) -> Option<u64> {
+    /// both idle (no deadline).
+    fn poll_delay_ms(&mut self) -> Option<u64> {
         let ts = self.now();
         let nic = self
             .iface
@@ -1886,20 +1880,8 @@ impl Net {
     /// echo-request payload, a `data` read is the echo-reply payload.
     fn icmp_clone(&mut self) -> Option<u32> {
         let n = self.slots.iter().position(|s| !s.used)?;
-        let rx = icmp::PacketBuffer::new(
-            alloc::vec![icmp::PacketMetadata::EMPTY; ICMP_META_SLOTS],
-            alloc::vec![0u8; ICMP_RX_BUF],
-        );
-        let tx = icmp::PacketBuffer::new(
-            alloc::vec![icmp::PacketMetadata::EMPTY; ICMP_META_SLOTS],
-            alloc::vec![0u8; ICMP_TX_BUF],
-        );
         let ident = self.next_icmp_ident;
-        let mut sock = icmp::Socket::new(rx, tx);
-        // Bind BEFORE adding to the set, so a bind failure leaks nothing.
-        if sock.bind(icmp::Endpoint::Ident(ident)).is_err() {
-            return None;
-        }
+        let sock = icmp_socket(ident);
         self.next_icmp_ident = self.next_icmp_ident.wrapping_add(1);
         let gen = self.next_gen();
         let h = self.sockets.add(sock);
@@ -2110,10 +2092,9 @@ impl Net {
         if self.slot_proto(n) != Some(PROTO_ICMP) {
             return Err(());
         }
-        // A 127.x ping migrates this slot's socket onto the loopback stack (net-8a)
-        // so the echo loops in-guest; the lo iface auto-answers an echo-request to
-        // its own 127.0.0.1.
-        if is_loopback_v4(ip) && !self.ensure_lo_stack(n) {
+        // A 127.x ping is on the loopback stack (net-8a), so the echo loops in-guest;
+        // the lo iface auto-answers an echo-request to its own 127.0.0.1.
+        if !self.on_stack(n, is_loopback_v4(ip)) {
             return Err(());
         }
         let la = self.iface_ipv4_for(n).unwrap_or([0, 0, 0, 0]);
@@ -2292,45 +2273,28 @@ impl Net {
     /// datagram socket is connectionless, so this only fixes the default
     /// destination; a re-dial on an already-bound socket just updates the remote.
     fn udp_connect(&mut self, n: u32, ip: [u8; 4], port: u16) -> Result<(), ()> {
-        // A 127.x destination migrates this slot's socket onto the loopback stack
-        // (net-8a) BEFORE the bind, so the datagram loops in-guest.
-        if is_loopback_v4(ip) && !self.ensure_lo_stack(n) {
+        // For a 127.x destination on the loopback stack (net-8a), BEFORE the bind, so the
+        // datagram loops in-guest.
+        if !self.on_stack(n, is_loopback_v4(ip)) {
             return Err(());
         }
         let h = match self.slot_socket(n) {
             Some(h) => h,
             None => return Err(()),
         };
-        let local_port = self.next_local_port;
-        // Bind on the slot's stack (lo or NIC) if not already open. Block-scoped so
-        // the set_mut borrow ends before we mutate self.slots / self.next_local_port.
-        // Some(true)=newly bound, Some(false)=already open, None=bind rejected.
-        let bound = {
-            let ep = IpListenEndpoint {
-                addr: None,
-                port: local_port,
-            };
-            let set = self.set_mut(n);
-            if set.get::<udp::Socket>(h).is_open() {
-                Some(false)
-            } else if set.get_mut::<udp::Socket>(h).bind(ep).is_err() {
-                None
-            } else {
-                Some(true)
-            }
-        };
-        match bound {
-            None => {
-                self.slots[n as usize].err = Some("udp bind rejected");
-                return Err(());
-            }
-            Some(true) => {
-                self.next_local_port = ephemeral_after(local_port);
-                let la = self.iface_ipv4_for(n).unwrap_or([0, 0, 0, 0]);
-                self.slots[n as usize].local = Some((la, local_port));
-            }
-            Some(false) => {}
+        // Bound once, on whichever stack: a re-dial keeps the port.
+        let fresh = self.next_local_port;
+        let socket = self.set_mut(n).get_mut::<udp::Socket>(h);
+        if !socket.is_open() && socket.bind(fresh).is_err() {
+            self.slots[n as usize].err = Some("udp bind rejected");
+            return Err(());
         }
+        let local_port = socket.endpoint().port;
+        if local_port == fresh {
+            self.next_local_port = ephemeral_after(fresh);
+        }
+        let la = self.iface_ipv4_for(n).unwrap_or([0, 0, 0, 0]);
+        self.slots[n as usize].local = Some((la, local_port));
         self.slots[n as usize].remote = Some((ip, port));
         self.slots[n as usize].err = None;
         Ok(())
@@ -2341,11 +2305,12 @@ impl Net {
     /// report a stable tuple regardless of the live socket's later transitions.
     /// Err on a smoltcp connect rejection.
     fn tcp_connect(&mut self, n: u32, ip: [u8; 4], port: u16) -> Result<(), ()> {
-        // A 127.x destination migrates this slot's socket onto the loopback stack
-        // (net-8a) BEFORE the open, so the connect routes via the lo iface (whose
-        // 127.0.0.1/8 is on-link) -- the NIC iface would route 127.x to the default
-        // gateway with the wrong source address (net-3d).
-        if is_loopback_v4(ip) && !self.ensure_lo_stack(n) {
+        // For a 127.x destination on the loopback stack (net-8a), BEFORE the open, so
+        // the connect routes via the lo iface (whose 127.0.0.1/8 is on-link) -- the NIC
+        // iface would route 127.x to the default gateway with the wrong source address
+        // (net-3d); and the lo iface has no route to anywhere else.
+        if !self.on_stack(n, is_loopback_v4(ip)) {
+            self.slots[n as usize].err = Some("connect rejected");
             return Err(());
         }
         let h = match self.slot_socket(n) {
@@ -2443,16 +2408,14 @@ impl Net {
         if self.slot_proto(n) != Some(PROTO_TCP) {
             return Err(());
         }
-        // An announce on an EXPLICIT loopback address migrates the listener onto
-        // the lo stack (net-8a), so a 127.x client reaches it. A `*` announce
-        // (addr None = any local) stays on the NIC -- a `*` listener does NOT span
-        // loopback at v1.0 (a loopback server binds 127.0.0.1 explicitly; the
-        // wildcard-spans-both refinement is a v1.x seam).
-        if let Some(IpAddress::Ipv4(a)) = ep.addr {
-            if is_loopback_v4(a.octets()) && !self.ensure_lo_stack(n) {
-                self.slots[n as usize].err = Some("announce rejected");
-                return Err(());
-            }
+        // An announce on an EXPLICIT loopback address is on the lo stack (net-8a), so a
+        // 127.x client reaches it. A `*` announce (addr None = any local) is on the NIC
+        // -- a `*` listener does NOT span loopback at v1.0 (a loopback server binds
+        // 127.0.0.1 explicitly; the wildcard-spans-both refinement is a v1.x seam).
+        let lo = matches!(ep.addr, Some(IpAddress::Ipv4(a)) if is_loopback_v4(a.octets()));
+        if !self.on_stack(n, lo) {
+            self.slots[n as usize].err = Some("announce rejected");
+            return Err(());
         }
         let h = match self.slot_socket(n) {
             Some(h) => h,
@@ -3464,7 +3427,7 @@ pub fn loopback_e2e(base: Instant) -> LoopbackResult {
 /// loopback_e2e. The primary "NIC" stack is addressed 10.0.0.1/24 (NOT 127), so a
 /// 127.x dial CANNOT route there: it MUST migrate to the resident lo stack to
 /// work. A successful announce-127 + connect-127 + accept + data round-trip
-/// therefore PROVES ensure_lo_stack migration + the dual-poll (net.poll services
+/// therefore PROVES the migration (on_stack) + the dual-poll (net.poll services
 /// BOTH the primary device AND the owned lo device) + clean teardown (the
 /// connection table returns to baseline -- no leak). The caller ASSERTS the
 /// returned PASS/stage string (no NIC, no host -> fully deterministic).
@@ -5247,6 +5210,23 @@ fn parse_u16(s: &[u8]) -> Option<u16> {
 /// yields an Rreaddir frame larger than the client negotiated.
 fn rreaddir_budget(count: u32, msize: u32) -> usize {
     (count as usize).min((msize as usize).saturating_sub(p9::P9_HDR_LEN + 4))
+}
+
+/// A socket that sends echo requests under `ident` and hears their answers.
+fn icmp_socket(ident: u16) -> icmp::Socket<'static> {
+    let rx = icmp::PacketBuffer::new(
+        alloc::vec![icmp::PacketMetadata::EMPTY; ICMP_META_SLOTS],
+        alloc::vec![0u8; ICMP_RX_BUF],
+    );
+    let tx = icmp::PacketBuffer::new(
+        alloc::vec![icmp::PacketMetadata::EMPTY; ICMP_META_SLOTS],
+        alloc::vec![0u8; ICMP_TX_BUF],
+    );
+    let mut socket = icmp::Socket::new(rx, tx);
+    socket
+        .bind(icmp::Endpoint::Ident(ident))
+        .expect("a new socket is not bound");
+    socket
 }
 
 /// The next rotating ephemeral local port after `p` (49152..=65535 wrap).

@@ -42,10 +42,9 @@ Generated — do not edit between the markers (`quaestor render`).
 | [[arc-vivarium]] | active | 2 |
 | [[arc-weft]] | active | 4 |
 
-## Open seams: 75
+## Open seams: 74
 
 - [[seam-220-netd-listener-poll]] (sub-netd-server)
-- [[seam-240-lo-redial]] (sub-netd-server)
 - [[seam-242-selftest-nonfatal]] (sub-netd-nic)
 - [[seam-350-async-eagain]] (sub-kernel-ninep-client)
 - [[seam-372-latched-double-xcheck]] (sub-kernel-stalk)

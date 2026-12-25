@@ -72,28 +72,6 @@ const VIRTIO_ID_NET: u16 = 1;
 /// The Ethernet L2 header length (smoltcp builds the full frame incl. header).
 const ETHERNET_HEADER: usize = 14;
 
-/// The resident loop's idle poll bounds (ms). netd honors smoltcp's poll-delay
-/// hint clamped to [MIN, MAX]: the MIN floor forecloses a 0ms spin if the stack
-/// ever asks for an immediate re-poll (no busy-spin, #108); the MAX ceiling keeps
-/// netd responsive and bounds the idle-wakeup rate. Post-lease with no active
-/// sockets the hint is the DHCP renew deadline (minutes), so idle netd wakes
-/// ~once/sec. net-2b-2 replaces this loop with the IRQ + 9P-accept event loop.
-const IDLE_POLL_MIN_MS: u64 = 50;
-/// #291: the re-poll cap while a connection has a pending probe (a deferred read /
-/// readiness / accept / connect). On loopback the TCP window-update / delayed-ACK
-/// that unblocks a parked bulk sender is driven by `net.poll` with NO 9P frame to
-/// wake on, and smoltcp does not expose a prompt-enough timer for it via
-/// `poll_delay` (honoring the hint alone only lifted bulk loopback throughput
-/// ~1.6x; this cap lifts it ~6x, to ~14 MiB/s). We still honor a SOONER `poll_delay`
-/// hint, so this is a ceiling, not a fixed spin. TRADEOFF: while a probe is pending
-/// netd re-polls at up to ~500 Hz, so a long-lived idle blocked-reader connection
-/// polls faster than the old 50 ms -- bounded by MAX_CONNS and benign at v1.0
-/// (transient /net clients; no idle-blocked-reader server in the workload). The
-/// v1.x refinement is a loopback-vs-NIC-aware cap (only the lo stack needs the
-/// fast re-poll; a NIC read is RX-latency-bounded at IDLE_POLL_MIN_MS as before).
-const ACTIVE_POLL_MAX_MS: u64 = 2;
-const IDLE_POLL_MAX_MS: u64 = 1000;
-
 // =============================================================================
 // smoltcp phy::Device over the virtio-net-pci NIC.
 //
@@ -392,7 +370,7 @@ impl Driver for NetD {
         // net-8a: the RESIDENT loopback interface proof -- the dual-stack the live
         // netd runs (NOT the isolated single-stack lo of net-3d). The primary
         // "NIC" is 10.0.0.1 (no 127 route), so the 127.x announce/connect MUST
-        // migrate to the resident lo stack to round-trip -- proving ensure_lo_stack
+        // migrate to the resident lo stack to round-trip -- proving on_stack
         // + the dual-poll + clean teardown. No host coupling -> ASSERTED.
         let rlo = server::resident_lo_selftest(base);
         if rlo == "PASS" {
@@ -599,9 +577,9 @@ impl Driver for NetD {
             // forced. On loopback the TCP window-update that unblocks a parked bulk
             // sender is net.poll-driven with no 9P frame to wake on, and smoltcp
             // exposes no prompt timer for it -- so only frequent re-polling catches
-            // it. This lifts bulk loopback ~6x (~2.4 -> ~14 MiB/s). See the
-            // ACTIVE_POLL_MAX_MS doc for the idle-wakeup tradeoff + the v1.x
-            // loopback-vs-NIC-aware refinement.
+            // it. This lifts bulk loopback ~6x (~2.4 -> ~14 MiB/s). See
+            // ACTIVE_POLL_MAX_MS in server.rs for the idle-wakeup tradeoff + the
+            // v1.x loopback-vs-NIC-aware refinement.
             let pending = net.has_pending_accepts()
                 || conns.iter().any(|c| {
                     c.has_pending_dns()
@@ -610,20 +588,7 @@ impl Driver for NetD {
                         || c.has_pending_ready()
                         || c.has_pending_connects()
                 });
-            let delay = if let Some(soon) = net.hurry_ms() {
-                soon
-            } else if pending {
-                // clamp(1, ..): floor at 1ms so a poll_delay of Some(0) (work due
-                // now, which net.poll already drained) cannot become a 0ms t_poll
-                // busy-spin -- the same anti-spin intent as the idle branch's floor.
-                net.poll_delay_ms()
-                    .unwrap_or(ACTIVE_POLL_MAX_MS)
-                    .clamp(1, ACTIVE_POLL_MAX_MS)
-            } else {
-                net.poll_delay_ms()
-                    .unwrap_or(IDLE_POLL_MAX_MS)
-                    .clamp(IDLE_POLL_MIN_MS, IDLE_POLL_MAX_MS)
-            };
+            let delay = net.rest_ms(pending);
 
             // The listener is asked about only while there is room to accept:
             // at a full pool a waiting connect would keep it readable with the
@@ -647,7 +612,7 @@ impl Driver for NetD {
             if rc < 0 {
                 // Unexpected poll error on otherwise-valid fds: back off so a
                 // persistent error cannot become a busy-spin (#108 discipline).
-                let _ = sleep(Duration::from_millis(IDLE_POLL_MAX_MS));
+                let _ = sleep(Duration::from_millis(server::IDLE_POLL_MAX_MS));
                 continue;
             }
             if rc == 0 {

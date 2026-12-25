@@ -10699,7 +10699,7 @@ static int joey_main(void) {
                     // nothing to say about netd, and the box goes on. tools/test.sh,
                     // whose guest is on QEMU's, takes this line for a failure.
                     if (!net_is_qemus()) {
-                        t_putstr("joey: /net probes left out: this is not QEMU's network\n");
+                        t_putstr("joey: /net probes left out: no address from QEMU's network\n");
                         goto net_probes_done;
                     }
                     // net-2c-2: exercise the /net/tcp clone fid state machine

@@ -650,10 +650,33 @@ fn a_flood_leaves_the_programs_their_turn() {
     m.net.poll(&mut m.nic);
     let left = (m.nic.waiting(), m.net.hurry_ms());
     assert_eq!(left, (1000 - INGRESS_STEPS, Some(0)));
+    assert_eq!([true, false].map(|p| m.net.rest_ms(p)), [0, 0]);
     while m.net.behind {
         m.net.poll(&mut m.nic);
     }
     assert_eq!(m.nic.waiting(), 0);
+}
+
+/// The next look is when the stack has something to do, but not over and over, and not never; and
+/// soon when somebody waits.
+#[test]
+fn a_look_is_neither_too_soon_nor_too_late() {
+    let (mut m, far) = on_a_cable();
+    let ln = m.listen();
+    let (n, ours) = called_by_hand(&mut m, &far, ln, [10, 0, 0, 3], 7);
+    let rests = |m: &mut Machine| [true, false].map(|p| m.net.rest_ms(p));
+    assert_eq!(rests(&mut m), [ACTIVE_POLL_MAX_MS, IDLE_POLL_MAX_MS]);
+    // An answer is due in a moment.
+    let mut data = Seg::new([10, 0, 0, 3], 8, ours.wrapping_add(1), ACK);
+    data.data = b"x".to_vec();
+    m.nic.bring(data.frame());
+    m.turn();
+    assert!((3..50).contains(&m.net.poll_delay_ms().unwrap()));
+    assert_eq!(rests(&mut m), [ACTIVE_POLL_MAX_MS, IDLE_POLL_MIN_MS]);
+    libthyla_rs::time::pass(20);
+    assert_eq!(m.net.poll_delay_ms(), Some(0));
+    assert_eq!(rests(&mut m), [1, IDLE_POLL_MIN_MS]);
+    assert_eq!(m.read(n), b"x");
 }
 
 /// What the card has no room for, or is more than one pass sends, is no reason to sleep.
@@ -870,19 +893,30 @@ fn a_full_card_is_looked_at_again_soon() {
     m.net.poll(&mut m.nic);
     assert_eq!((far.lose(), m.net.hurry_ms()), (1, None));
 
-    // One that takes nothing more is asked less and less often; one that goes on is not.
+    // One that takes nothing more is asked less and less often, as time goes by and not as
+    // often as somebody looks; and who waits for something else is not looked at less often
+    // for it.
     m.nic.room = 0;
     assert_eq!(m.net.data_put(n, b"x"), Ok(1));
     let mut waits = vec![];
     for _ in 0..9 {
-        m.net.poll(&mut m.nic);
-        waits.extend(m.net.hurry_ms());
+        for _ in 0..3 {
+            m.net.poll(&mut m.nic);
+        }
+        let wait = m.net.hurry_ms().unwrap();
+        assert_eq!(m.net.rest_ms(false), wait);
+        assert!((1..=ACTIVE_POLL_MAX_MS).contains(&m.net.rest_ms(true)));
+        waits.push(wait);
+        libthyla_rs::time::pass(wait);
     }
-    assert_eq!(waits, [1, 2, 4, 8, 16, 32, 50, 50, 50]);
+    assert_eq!(waits, [1, 1, 2, 4, 8, 16, 32, 50, 50]);
+    // One that goes on is asked again soon.
     assert_eq!(m.net.data_put(n, b"x"), Ok(1));
     m.nic.room = 1;
     m.net.poll(&mut m.nic);
     assert_eq!((far.lose(), m.net.hurry_ms()), (1, Some(CARD_FULL_MS)));
+    libthyla_rs::time::pass(10);
+    assert_eq!(m.net.rest_ms(true), 1);
     // Full with nothing to send is no reason to look.
     m.net.poll(&mut m.nic);
     assert_eq!(
@@ -1011,6 +1045,124 @@ fn a_caller_that_falls_silent_is_given_up() {
     assert_eq!(m.tcp(n).state(), tcp::State::Established);
 }
 
+/// A call that is reset before anybody takes it leaves the port to the next caller.
+#[test]
+fn a_call_that_is_reset_ends_no_listener() {
+    let (mut m, far) = on_a_cable();
+    let ln = m.listen();
+    // The two come together, or the call has waited a while.
+    for (k, waited) in [(10, false), (11, true)] {
+        let gone = [10, 0, 0, k];
+        m.nic.bring(arp_reply(gone));
+        m.nic.bring(Seg::new(gone, 7, 0, SYN).frame());
+        m.turn();
+        m.net.sweep_stale_connects();
+        let ours = segments(&far).last().unwrap().0.wrapping_add(1);
+        m.nic.bring(Seg::new(gone, 8, ours, ACK).frame());
+        if waited {
+            m.turn();
+            m.net.sweep_stale_connects();
+            assert_eq!(m.tcp(ln).state(), tcp::State::Established);
+        }
+        m.nic.bring(Seg::new(gone, 8, ours, RST).frame());
+        m.turn();
+        assert_eq!(m.tcp(ln).state(), tcp::State::Closed);
+        m.net.sweep_stale_connects();
+        assert_eq!(m.accept(ln), None);
+        let (n, _) = called_by_hand(&mut m, &far, ln, [10, 0, 0, k + 10], 7);
+        assert_eq!(m.tcp(n).state(), tcp::State::Established);
+    }
+    // One that was hung up stays so.
+    m.net.ctl_hangup(ln);
+    m.turn();
+    m.net.sweep_stale_connects();
+    assert_eq!(m.tcp(ln).state(), tcp::State::Closed);
+}
+
+/// What a conversation is told next decides whether it is on the card or on the loopback, and one
+/// that is in use is not taken from where it is.
+#[test]
+fn a_conversation_goes_where_it_is_told() {
+    let (mut m, far) = on_a_cable();
+    // Whatever goes out on the card, and is for nobody there, is seen here.
+    m.net.ifc_set_static([10, 0, 0, 1], 24, Some([10, 0, 0, 3]));
+    let home = [127, 0, 0, 1];
+    let at_home = IpListenEndpoint::from((IpAddress::v4(127, 0, 0, 1), 80));
+    let ln = m.listen();
+    assert_eq!(m.net.ctl_announce(ln, at_home), Err(()));
+    assert_eq!(m.net.slots[ln as usize].err, Some("announce rejected"));
+    assert_eq!(m.net.tcp_connect(ln, home, 80), Err(()));
+    assert_eq!(m.net.slots[ln as usize].err, Some("connect rejected"));
+    assert!(!m.net.slot_on_lo(ln));
+    called_by_hand(&mut m, &far, ln, [10, 0, 0, 3], 7);
+
+    let n = m.clone(PROTO_TCP);
+    m.net.ctl_announce(n, at_home).unwrap();
+    assert!(m.net.slot_on_lo(n));
+    assert_eq!(m.net.ctl_announce(n, 81.into()), Err(()));
+    assert_eq!(m.net.tcp_connect(n, [10, 0, 0, 3], 80), Err(()));
+    let here = m.dial(home, 80);
+    for _ in 0..3 {
+        m.turn();
+    }
+    assert_eq!(m.tcp(here).state(), tcp::State::Established);
+    let taken = m.accept(n).unwrap();
+    m.net.ctl_hangup(n);
+    far.lose();
+    m.net.tcp_connect(n, [10, 0, 0, 3], 80).unwrap();
+    m.turn();
+    assert_eq!(segments(&far).len(), 1);
+    assert!(!m.net.slot_on_lo(n) && m.net.slot_on_lo(taken));
+    m.net.ctl_hangup(n);
+    m.turn();
+    m.net.ctl_announce(n, 81.into()).unwrap();
+    m.net.ctl_hangup(n);
+    m.net.ctl_announce(n, at_home).unwrap();
+    m.net.ctl_hangup(n);
+    m.net.ctl_announce(n, 81.into()).unwrap();
+    assert!(!m.net.slot_on_lo(n));
+
+    // A datagram goes where the last address says, and only there; its answer comes back.
+    for proto in [PROTO_UDP, PROTO_ICMP] {
+        let n = m.clone(proto);
+        let mut ports = vec![];
+        for (ip, lo) in [(home, true), ([10, 0, 0, 3], false), (home, true)] {
+            m.net.ctl_connect(n, ip, 9).unwrap();
+            assert_eq!(m.net.slot_on_lo(n), lo);
+            let (from, port) = m.net.slots[n as usize].local.unwrap();
+            assert_eq!(from, if lo { home } else { [10, 0, 0, 1] });
+            ports.push(port);
+            far.lose();
+            assert_eq!(m.net.data_put(n, b"echo"), Ok(4));
+            m.turn();
+            assert_eq!(far.waiting(), !lo as usize, "{ip:?}");
+            if let (Some(f), PROTO_UDP) = (far.rx.take().pop_back(), proto) {
+                assert_eq!(f[34..36], port.to_be_bytes());
+            }
+            if lo && proto == PROTO_ICMP {
+                for _ in 0..3 {
+                    m.turn();
+                }
+                // Its own request comes first, and is no answer.
+                assert_eq!([(); 2].map(|_| m.read(n)), [&b""[..], b"echo"], "{ip:?}");
+            }
+        }
+        // Nor does one that waits to go follow it to the other side.
+        assert_eq!(m.net.data_put(n, b"echo"), Ok(4));
+        m.net.ctl_connect(n, [10, 0, 0, 3], 9).unwrap();
+        m.turn();
+        assert_eq!(far.lose(), 0);
+        assert!(ports.iter().all(|&p| p == ports[0]), "{ports:?}");
+    }
+    // Two that are under way have two ports.
+    let ports = [(); 2].map(|_| {
+        let n = m.clone(PROTO_UDP);
+        m.net.ctl_connect(n, [10, 0, 0, 3], 9).unwrap();
+        m.net.slots[n as usize].local.unwrap().1
+    });
+    assert_ne!(ports[0], ports[1]);
+}
+
 /// Who announced once and then dials does so as anybody: the dial ends in its time.
 #[test]
 fn a_dial_after_an_announce_has_its_end() {
@@ -1119,8 +1271,9 @@ fn asks() -> (Machine, NicDevice) {
 struct Served {
     m: Machine,
     far: NicDevice,
-    /// How often it asked for an offer.
+    /// How often it asked for an offer, and how often for anything.
     offers: usize,
+    asked: usize,
     /// What its log tells: leases taken, refused, lost.
     told: [usize; 3],
     /// Whether the server can be reached by its address; a client that cannot asks everybody,
@@ -1133,19 +1286,23 @@ struct Served {
 impl Served {
     fn new() -> Served {
         let (m, far) = asks();
-        let (offers, told) = (0, [0; 3]);
         Served {
             m,
             far,
-            offers,
-            told,
+            offers: 0,
+            asked: 0,
+            told: [0; 3],
             near: true,
             step: 10,
         }
     }
 
-    /// `secs` seconds in which `answer` says what the server does with each question.
-    fn go(&mut self, secs: u64, mut answer: impl FnMut(&[u8]) -> Option<Vec<u8>>) {
+    /// `secs` seconds in which `answer` says what the server sends for each question.
+    fn go<A: IntoIterator<Item = Vec<u8>>>(
+        &mut self,
+        secs: u64,
+        mut answer: impl FnMut(&[u8]) -> A,
+    ) {
         for _ in 0..secs / self.step {
             for _ in 0..4 {
                 self.m.net.poll(&mut self.m.nic);
@@ -1165,7 +1322,8 @@ impl Served {
                 }
                 for f in came.iter().filter(|f| to_dhcp(f)) {
                     self.offers += discovers(f) as usize;
-                    if let Some(a) = answer(f) {
+                    self.asked += 1;
+                    for a in answer(f) {
                         self.m.nic.bring(a);
                     }
                 }
@@ -1313,19 +1471,84 @@ fn no_answer_makes_the_client_ask_faster() {
     }
 }
 
-/// Nor does one that gives a lease and takes it back when it is to be renewed, a second later.
+/// Nor does one that gives a lease and takes it back when it is to be renewed, however long the
+/// pause between two questions is.
 #[test]
 fn a_lease_that_is_taken_back_is_not_asked_for_at_once() {
+    for pause in [10, 30] {
+        let mut s = Served::new();
+        s.step = 1;
+        let client = s.m.net.dhcp.unwrap();
+        let client = s.m.net.sockets.get_mut::<dhcpv4::Socket>(client);
+        let mut config = client.get_retry_config();
+        config.discover_timeout = SmolDuration::from_secs(pause);
+        client.set_retry_config(config);
+        s.go(10 * pause, |f| {
+            let a = dhcp_answer(f, SERVER, [MINE, SERVER], [Some(1), Some(2)]);
+            // A renewal says which address it is from.
+            let renews = f[42 + 12..42 + 16] != [0; 4];
+            Some(if renews { altered(a, 6, 600) } else { a })
+        });
+        assert!((9..=11).contains(&s.offers), "{pause}: {}", s.offers);
+        let [taken, _, lost] = s.told;
+        assert!(taken.abs_diff(s.offers) <= 1 && taken.abs_diff(lost) <= 1);
+    }
+}
+
+/// Nor one that offers what nobody asked for: a no, and beside it a new offer.
+#[test]
+fn an_offer_without_a_question_is_none() {
     let mut s = Served::new();
     s.step = 1;
-    s.go(100, |f| {
-        let a = dhcp_answer(f, SERVER, [MINE, SERVER], [Some(1), Some(2)]);
-        // A renewal says which address it is from.
-        let renews = f[42 + 12..42 + 16] != [0; 4];
-        Some(if renews { altered(a, 6, 600) } else { a })
+    s.go(300, |f| {
+        let a = dhcp_answer(f, SERVER, [MINE, SERVER], [None; 2]);
+        if discovers(f) {
+            vec![a]
+        } else {
+            [6, 2].map(|kind| altered(a.clone(), kind, 600)).to_vec()
+        }
     });
-    assert!((9..=11).contains(&s.offers), "{}", s.offers);
-    assert!(s.told[0].abs_diff(s.offers) <= 1 && s.told[0].abs_diff(s.told[2]) <= 1);
+    assert!((25..=31).contains(&s.offers), "{}", s.offers);
+    assert_eq!((s.asked, s.leased()), (2 * s.offers, None));
+    s.go(11, honest);
+    assert_eq!(s.leased(), Some((MINE, Some(SERVER))));
+}
+
+/// A lease that is to be renewed at once, or is over in a moment, is not asked about at once.
+#[test]
+fn a_renewal_has_its_pace_too() {
+    for (secs, times) in [
+        (600, [Some(0), None]),
+        (600, [Some(0), Some(300)]),
+        (600, [Some(1), Some(2)]),
+        (600, [None, Some(0)]),
+        (12, [None; 2]),
+    ] {
+        let mut s = Served::new();
+        s.step = 1;
+        let mut answer = |f: &[u8]| {
+            let a = dhcp_answer(f, SERVER, [MINE, SERVER], times);
+            Some(altered(a, if discovers(f) { 2 } else { 5 }, secs))
+        };
+        s.go(5, &mut answer);
+        let next = s.m.net.poll_delay_ms().unwrap();
+        assert!(next >= 5000, "{secs} {times:?}: {next}");
+        s.go(295, answer);
+        assert_eq!((s.offers, s.told), (1, [1, 0, 0]), "{secs} {times:?}");
+        assert!(
+            (25..=33).contains(&s.asked),
+            "{secs} {times:?}: {}",
+            s.asked
+        );
+    }
+    let mut s = Served::new();
+    s.step = 1;
+    s.go(300, |f| {
+        let a = dhcp_answer(f, SERVER, [MINE, SERVER], [None; 2]);
+        Some(altered(a, if discovers(f) { 2 } else { 5 }, 1))
+    });
+    assert!((25..=31).contains(&s.offers), "{}", s.offers);
+    assert_eq!(s.asked, 2 * s.offers);
 }
 
 /// An address set by hand is no lease: it does not end with one, and none takes its place. One
@@ -1441,6 +1664,8 @@ fn a_start_waits_five_seconds_for_a_lease() {
                     far,
                     said: 0,
                     lost: None,
+                    takes: 0,
+                    late: VecDeque::new(),
                 };
                 m.net.first_lease(&mut f, count)
             } else {
@@ -1468,10 +1693,31 @@ fn a_start_waits_five_seconds_for_a_lease() {
             far,
             said: 0,
             lost: Some(lost),
+            takes: 0,
+            late: VecDeque::new(),
         };
         assert!(m.net.first_lease(&mut f, |_| ()), "{lost}");
         let took = m.net.now_ms() - begun;
         assert!((900..2500).contains(&took), "{lost}: {took}");
+    }
+    // Nor is a server that takes longer than the pause between two questions.
+    for takes in [1_500, 2_300] {
+        let (mut m, far) = asks();
+        let (begun, nic) = (m.net.now_ms(), m.nic);
+        let mut f = Answers {
+            nic,
+            far,
+            said: 0,
+            lost: None,
+            takes,
+            late: VecDeque::new(),
+        };
+        assert!(m.net.first_lease(&mut f, |_| ()), "{takes}");
+        let took = m.net.now_ms() - begun;
+        assert!(
+            (2 * takes..2 * takes + 100).contains(&took),
+            "{takes}: {took}"
+        );
     }
     let mut s = Served::new();
     assert!(!s.m.net.first_lease(&mut s.m.nic, |_| ()));
@@ -1490,6 +1736,9 @@ struct Answers {
     /// How many frames of theirs went either way, and which of them is lost.
     said: usize,
     lost: Option<usize>,
+    /// How many milliseconds an answer takes; those that are on their way.
+    takes: u64,
+    late: VecDeque<(SmolInstant, Vec<u8>)>,
 }
 
 impl Answers {
@@ -1506,8 +1755,12 @@ impl Device for Answers {
     fn receive(&mut self, now: SmolInstant) -> Option<(crate::Rx, crate::Tx)> {
         for f in self.far.rx.take().iter().filter(|f| to_dhcp(f)) {
             if self.arrives() && self.arrives() {
-                self.nic.bring(honest(f)?);
+                let due = now + SmolDuration::from_millis(self.takes);
+                self.late.push_back((due, honest(f)?));
             }
+        }
+        while self.late.front().is_some_and(|(due, _)| *due <= now) {
+            self.nic.bring(self.late.pop_front()?.1);
         }
         self.nic.receive(now)
     }
@@ -1648,6 +1901,7 @@ fn nothing_a_server_says_ends_the_machine() {
         m,
         far,
         offers: 0,
+        asked: 0,
         told: [0; 3],
         near: true,
         step: 10,

@@ -290,8 +290,9 @@ Two config sources, both native libthyla-rs tools:
   A start waits five seconds for the first lease, asks once a second meanwhile,
   and then serves `/net` without one, and the client goes on asking (2026-12-25;
   netd ended before). A lease of an address this machine cannot have is refused
-  and said so on the console. Whatever a server answers, two questions for a
-  lease are ten seconds apart. `ipifc`'s `add` and `remove` end the client,
+  and said so on the console. Whatever a server answers, after the start two
+  DISCOVERs are ten seconds apart, and a lease is not renewed sooner than ten
+  seconds after it was given. `ipifc`'s `add` and `remove` end the client,
   so that no lease changes what somebody set by hand; `renew` starts it again.
 
 QEMU user-mode networking (`slirp`, the default dev loop) hands out a lease via

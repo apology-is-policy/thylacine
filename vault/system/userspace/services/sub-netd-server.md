@@ -271,7 +271,9 @@ gives such a caller `HALF_OPEN_MS` (5 s, in which our answer goes out six times)
 listens anew (`sweep_silent_caller`). The time is the caller's (`Slot.caller`), because one
 can go and the next come between two sweeps. A `hangup` ends the announcement, so that a
 dial on the same conversation has a dial's deadline. An established call that waits for its accept is not
-half open, however long it waits.
+half open, however long it waits. One that its caller resets before anybody took it leaves the
+socket Closed, and the sweep listens anew at once: until 2026-12-25 one connection and one reset,
+as a port scan sends them, closed the port until the server announced it again.
 
 **The dial verdict (2026-09-24).** `Slot.dial` records how an outbound dial
 ended: `None`, `InFlight`, `Refused` or `TimedOut`. The socket cannot say this
@@ -319,17 +321,18 @@ A never-dialed, listening or accepted slot keeps the old answer (Open).
 Option<LoStack>` is a second, isolated smoltcp stack (own `Loopback`
 device + iface + set, 127.0.0.1/8) — isolation is load-bearing: a lo
 address sharing the NIC set mis-routes (the NIC default route steals
-127.x egress; proven from smoltcp source at net-3d). A 127.x
-dial/announce migrates the FRESH slot socket onto it
-(`ensure_lo_stack` drops the NIC-set socket and mints an equivalent —
-a never-connected socket carries no state); every subsequent socket
-touch routes through `set_ref`/`set_mut` on `Slot.lo` (a handle is
+127.x egress; proven from smoltcp source at net-3d). Every dial and
+announce puts the slot's socket on the stack its address belongs to
+(`on_stack`), in either direction: a 127.x one on the loopback, any other
+on the card. A TCP socket is moved only while it is Closed, and otherwise the
+verb is refused ("connect rejected", "announce rejected") and nothing moves.
+A UDP socket keeps its port and leaves what it had queued, both ways; an ICMP
+one is made anew under the same identifier. Every subsequent socket touch
+routes through `set_ref`/`set_mut` on `Slot.lo` (a handle is
 set-specific; a wrong-set typed get panics). A `*` announce stays
-NIC-only (the wildcard-spans-both refinement is v1.x); a migrated
-UDP/ICMP slot re-dialed to a non-loopback destination silently drops
-at lo egress while reporting success ([[seam-240-lo-redial]]). In the
+NIC-only (the wildcard-spans-both refinement is v1.x). In the
 E2E single-stack config (`lo == None`, the primary stack IS loopback)
-`ensure_lo_stack` no-ops true, keeping the audited paths byte-identical.
+`on_stack` no-ops true, keeping the audited paths byte-identical.
 
 **Frame handling.** `Conn::service` reads once per readable event,
 assembles COMPLETE frames (header-checked; size outside
@@ -482,7 +485,7 @@ net-2d/3d/4d/8d/weft-7):
   re-write reject) intact.
 - **The set routing**: every slot-keyed socket touch through
   `set_ref`/`set_mut`; direct `self.sockets` only for the DNS/DHCP
-  sockets, the clone mints, and `ensure_lo_stack`'s old-socket removal.
+  sockets and the clone mints; `stack_set` for `on_stack` and the retired.
 - **Weft windows**: `[off, off+len)` re-bounded against netd's own
   geometry before any raw slice; the single-threadedness INVARIANT
   notes stay with the raw sites.
@@ -504,8 +507,6 @@ net-2d/3d/4d/8d/weft-7):
   accept-readiness on a LISTEN socket (readable = can_recv or
   terminal-recv states only), so poll(listener) never wakes on a
   pending call; the blocking `open(listen)` is the working path.
-- [[seam-240-lo-redial]] — the one-way lo migration mis-routes a
-  cross-stack UDP/ICMP re-dial (silent drop reported as success).
 - Backlog-of-1: a second SYN arriving before the accept re-arms the
   listener is RST'd (documented; a real backlog is a net-8-era note).
 - The wildcard announce not spanning loopback; the UDP

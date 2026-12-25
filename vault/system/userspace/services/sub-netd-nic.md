@@ -100,12 +100,14 @@ that a stranger's packet brings one at most.
 
 **A pass has an end.** `Net::poll` takes at most `INGRESS_STEPS` (64) frames from the card
 and sends at most `EGRESS_STEPS` (32) packets a socket. `Net::hurry_ms` says how soon the
-next one is due whatever else there is to wait for: at once when there may be more, after
-1 ms when the card refused a packet, for what it refused is no timer of the stack's. The
-refusal is noted where it happens (`Card`, around the device for the egress of a pass): a
-card asked afterwards may have room again, and what is left would wait for the next timer.
-A card that takes nothing more is asked after 2, 4 and at most 50 ms (`CARD_STUCK_MS`). The
-loop serves the programs in between. Until 2026-12-25 a pass went on while frames came, so
+card needs the next one: at once when there may be more, after 1 ms when it refused a packet,
+for what it refused is no timer of the stack's. The refusal is noted where it happens (`Card`,
+around the device for the egress of a pass): a card asked afterwards may have room again, and
+what is left would wait for the next timer. A card that takes nothing is asked again after as
+long as it has taken nothing (`Net.stuck_since`), at most 50 ms (`CARD_STUCK_MS`): by the
+clock, because passes come as often as programs ask. `Net::rest_ms` takes the smaller of that
+and the time the stack and the waiting programs need, so a card that is stuck slows nobody on
+the loopback. The loop serves the programs in between. Until 2026-12-25 a pass went on while frames came, so
 whoever sent them faster than netd took them kept every program waiting.
 
 **DHCP re-apply (the resident twin — #293-adjacent, landed with it).**
@@ -133,8 +135,13 @@ otherwise good lease: smoltcp panics at the first packet for one that is no host
 **No answer sets the pace of the questions** (smoltcp patch 0009). After a NAK, a refusal
 or the end of a lease the next DISCOVER goes no sooner than the client's `discover_timeout`
 (10 s) after the last one. Before, a server that offered and then said no, or gave leases of
-0 seconds, had an answer to every question and a question for every answer. `renew` by hand
-is due at once.
+0 seconds, had an answer to every question and a question for every answer. An OFFER is taken
+only for a DISCOVER that went (`DiscoverState.asked`): the number of the last REQUEST fitted
+one too, so a server could answer each REQUEST with a no and the next offer. A lease is
+renewed ten seconds after it was given at the soonest (`MIN_RENEW_DURATION`), and one that is
+over by then is asked for anew. `renew` by hand is due at once. A question that is sent again
+keeps its number, so that a start, which asks once a second, takes the answer of a server that
+needs longer than that.
 
 **An address set by hand ends the client** (`dhcp_stop`, by `add` and `remove`): it stays
 until somebody writes `renew`, which makes a new one. Before, the end of a lease from
@@ -184,8 +191,8 @@ no-lost-wakeup argument, see Concurrency):
    so a SYN/data egresses THIS tick.
 
 **The poll-cadence policy (#221 trim / the in-code #291 constant).**
-The `t_poll` timeout is smoltcp's `poll_delay` hint clamped into one of
-two bands: with NO pending probe, `[IDLE_POLL_MIN_MS=50,
+The `t_poll` timeout (`Net::rest_ms`, server.rs) is smoltcp's `poll_delay`
+hint clamped into one of two bands, or `hurry_ms` where that is sooner: with NO pending probe, `[IDLE_POLL_MIN_MS=50,
 IDLE_POLL_MAX_MS=1000]` (idle netd wakes ~1/s; ≤50 ms RX latency under
 load); with ANY pending probe (a deferred read/readiness/accept/
 connect/weftio on any Conn), `[1, ACTIVE_POLL_MAX_MS=2]`. The active

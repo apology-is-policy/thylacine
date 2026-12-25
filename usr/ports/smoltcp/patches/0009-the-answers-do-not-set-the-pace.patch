@@ -6,21 +6,54 @@ answer, as often as the program looks. Now one goes no sooner than `discover_tim
 one before. `restart` is that for a lease its user does not take; `reset`, for a link that came
 back or a person who asks, is due at once as before.
 
+Two answers did the same to the REQUEST. An OFFER with the number of the last question was taken
+though no DISCOVER had gone: it is none now. And a lease said when it is to be renewed, at once
+if it liked: not sooner than ten seconds after it was given now, and one that is over by then is
+asked for anew.
+
+A question that is sent again keeps its number (RFC 2131, 4.1). With a new one each time, the
+answers of a server that needs longer than the pause between two never fitted the last question.
+
 0.14.0 is the same.
 
---- a/src/socket/dhcpv4.rs	2026-12-25 08:17:20
-+++ b/src/socket/dhcpv4.rs	2026-12-25 08:17:27
-@@ -164,6 +164,9 @@
-     max_lease_duration: Option<Duration>,
+--- a/src/socket/dhcpv4.rs	2026-12-25 08:59:18
++++ b/src/socket/dhcpv4.rs	2026-12-25 08:59:11
+@@ -19,6 +19,9 @@
+ 
+ const DEFAULT_LEASE_DURATION: Duration = Duration::from_secs(120);
+ 
++/// A lease is not renewed sooner than this after it was given, whatever the server says.
++const MIN_RENEW_DURATION: Duration = Duration::from_secs(10);
++
+ const DEFAULT_PARAMETER_REQUEST_LIST: &[u8] = &[
+     dhcpv4_field::OPT_SUBNET_MASK,
+     dhcpv4_field::OPT_ROUTER,
+@@ -59,6 +62,8 @@
+ struct DiscoverState {
+     /// When to send next request
+     retry_at: Instant,
++    /// Whether one was sent: without it an OFFER answers nothing.
++    asked: bool,
+ }
+ 
+ #[derive(Debug)]
+@@ -165,6 +170,9 @@
  
      retry_config: RetryConfig,
-+
+ 
 +    /// When the last DISCOVER went.
 +    asked_at: Option<Instant>,
- 
++
      /// Ignore NAKs.
      ignore_naks: bool,
-@@ -205,6 +208,7 @@
+ 
+@@ -200,11 +208,13 @@
+         Socket {
+             state: ClientState::Discovering(DiscoverState {
+                 retry_at: Instant::from_millis(0),
++                asked: false,
+             }),
+             config_changed: true,
              transaction_id: 1,
              max_lease_duration: None,
              retry_config: RetryConfig::default(),
@@ -28,7 +61,20 @@ back or a person who asks, is due at once as before.
              ignore_naks: false,
              outgoing_options: &[],
              parameter_request_list: None,
-@@ -401,7 +405,7 @@
+@@ -369,7 +379,11 @@
+         }
+ 
+         match (&mut self.state, dhcp_repr.message_type) {
+-            (ClientState::Discovering(_state), DhcpMessageType::Offer) => {
++            (ClientState::Discovering(state), DhcpMessageType::Offer) => {
++                if !state.asked {
++                    net_debug!("DHCP ignoring OFFER because there was no DISCOVER");
++                    return;
++                }
+                 if !dhcp_repr.your_ip.x_is_unicast() {
+                     net_debug!("DHCP ignoring OFFER because your_ip is not unicast");
+                     return;
+@@ -401,7 +415,7 @@
              }
              (ClientState::Requesting(_), DhcpMessageType::Nak) => {
                  if !self.ignore_naks {
@@ -37,7 +83,7 @@ back or a person who asks, is due at once as before.
                  }
              }
              (ClientState::Renewing(state), DhcpMessageType::Ack) => {
-@@ -432,7 +436,7 @@
+@@ -432,7 +446,7 @@
              }
              (ClientState::Renewing(_), DhcpMessageType::Nak) => {
                  if !self.ignore_naks {
@@ -46,15 +92,39 @@ back or a person who asks, is due at once as before.
                  }
              }
              _ => {
-@@ -633,6 +637,7 @@
+@@ -541,6 +555,8 @@
+             // Neither is given, or they are not in the order T1 < T2 < lease.
+             _ => (lease_duration / 2, lease_duration * 7 / 8),
+         };
++        let renew_duration = renew_duration.max(MIN_RENEW_DURATION);
++        let rebind_duration = rebind_duration.max(renew_duration);
+         let renew_at = now + renew_duration;
+         let rebind_at = now + rebind_duration;
+         let expires_at = now + lease_duration;
+@@ -574,7 +590,12 @@
+ 
+         // We don't directly modify self.transaction_id because sending the packet
+         // may fail. We only want to update state after successfully sending.
+-        let next_transaction_id = Self::random_transaction_id(cx);
++        // One that is sent again keeps its number, so a server may take longer than a timeout.
++        let next_transaction_id = match &self.state {
++            ClientState::Discovering(state) if state.asked => self.transaction_id,
++            ClientState::Requesting(state) if state.retry > 0 => self.transaction_id,
++            _ => Self::random_transaction_id(cx),
++        };
+ 
+         let mut dhcp_repr = DhcpRepr {
+             message_type: DhcpMessageType::Discover,
+@@ -633,6 +654,8 @@
  
                  // Update state AFTER the packet has been successfully sent.
                  state.retry_at = cx.now() + self.retry_config.discover_timeout;
++                state.asked = true;
 +                self.asked_at = Some(cx.now());
                  self.transaction_id = next_transaction_id;
                  Ok(())
              }
-@@ -643,7 +648,7 @@
+@@ -643,7 +666,7 @@
  
                  if state.retry >= self.retry_config.request_retries {
                      net_debug!("DHCP request retries exceeded, restarting discovery");
@@ -63,7 +133,7 @@ back or a person who asks, is due at once as before.
                      return Ok(());
                  }
  
-@@ -671,7 +676,7 @@
+@@ -671,7 +694,7 @@
                  let now = cx.now();
                  if state.expires_at <= now {
                      net_debug!("DHCP lease expired");
@@ -72,7 +142,11 @@ back or a person who asks, is due at once as before.
                      // return Ok so we get polled again
                      return Ok(());
                  }
-@@ -736,6 +741,16 @@
+@@ -733,9 +756,20 @@
+         }
+         self.state = ClientState::Discovering(DiscoverState {
+             retry_at: Instant::from_millis(0),
++            asked: false,
          });
      }
  

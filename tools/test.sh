@@ -447,10 +447,10 @@ case "$result" in
                 echo "==> FAIL: netd is serving /net but never reported its dial-verdict selftest." >&2
                 exit 1
             fi
-            # joey goes on without its /net probes where the network is not QEMU's
-            # or gave no lease. This guest is on QEMU's.
-            if grep -aq 'joey: /net probes left out' "$LOG_FILE"; then
-                echo "==> FAIL: joey left its /net probes out: netd had no lease from QEMU:" >&2
+            # netd serves without a lease, and joey goes on without its /net probes
+            # where the address is not QEMU's. This guest is on QEMU's network.
+            if grep -aqE 'netd: no DHCP lease|joey: /net probes left out' "$LOG_FILE"; then
+                echo "==> FAIL: netd had no lease from QEMU in its time:" >&2
                 grep -aE 'netd: .*(DHCP|lease)' "$LOG_FILE" >&2 || true
                 exit 1
             fi
