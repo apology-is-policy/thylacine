@@ -92,16 +92,13 @@ void test_phys_leak_10k(void) {
         "phys_free_pages drift after 10000-iter alloc/free");
 }
 
-// Gives an allocated order-10 block back in blocks of `order`, each freed on its own.
-static void free_ten_as(struct page *ten, unsigned order) {
-    u32 flags = ten->flags;
-    u32 refs  = ten->refcount;
-    for (u32 at = 0; at < 1u << 10; at += 1u << order) {
-        ten[at].order    = order;
-        ten[at].flags    = flags;
-        ten[at].refcount = refs;
-        free_pages(&ten[at], order);
-    }
+// Makes the allocated block `p` one of half its order, and returns the other half, allocated too.
+static struct page *split(struct page *p) {
+    struct page *right = p + (1u << --p->order);
+    right->order    = p->order;
+    right->flags    = p->flags;
+    right->refcount = p->refcount;
+    return right;
 }
 
 // Every block of order 10 there is, held. Half of a few goes back, for whoever else allocates
@@ -114,12 +111,7 @@ static void tens_take(struct all_tens *t) {
     for (; t->nroom < TENS_ROOM; t->nroom++) {
         struct page *p = alloc_pages(10, 0);
         if (!p) break;
-        struct page *right = p + (1u << 9);
-        p->order        = 9;
-        right->order    = 9;
-        right->flags    = p->flags;
-        right->refcount = p->refcount;
-        t->room[t->nroom] = right;
+        t->room[t->nroom] = split(p);
         free_pages(p, 9);
     }
     for (struct page *p; (p = alloc_pages(10, 0)) != NULL; t->nheld++) {
@@ -141,16 +133,23 @@ static void tens_give_back(struct all_tens *t) {
     for (unsigned i = 0; i < t->nroom; i++) free_pages(t->room[i], 9);
 }
 
-// phys.parked_pages_come_back: with no block of order 10 left anywhere, one goes back a page at
-// a time, and this CPU parks the last of them. An order-10 request finds none in the buddy and
-// has to be served all the same.
+// phys.parked_pages_come_back: with no block of order 10 left anywhere, one goes back in pieces,
+// the last two of them single pages, which this CPU parks. An order-10 request finds none in the
+// buddy and has to be served all the same. A thread that takes one of the pieces meanwhile keeps
+// that block apart, so there are three tries; a kernel that refuses with pages parked fails all.
 void test_phys_parked_pages_come_back(void) {
     u64 baseline = test_free_pages_settled();
     struct all_tens t;
     tens_take(&t);
-    struct page *one = tens_one(&t), *spare = NULL, *fill = NULL, *again = NULL;
-    if (one) {
-        free_ten_as(one, 0);
+    struct page *spare = NULL, *fill = NULL, *again = NULL;
+    for (unsigned i = 0; i < 3 && !spare && !fill && !again; i++) {
+        struct page *one = tens_one(&t);
+        if (!one) break;
+        while (one->order > 0) {
+            struct page *right = split(one);
+            free_pages(right, right->order);
+        }
+        free_pages(one, 0);
         spare = alloc_pages(10, KP_NOWAIT);
         if (!spare) fill = alloc_user_pages_spare(10, 0);
         if (!spare && !fill) again = alloc_pages(10, 0);
@@ -161,7 +160,7 @@ void test_phys_parked_pages_come_back(void) {
     tens_give_back(&t);
     u64 after = test_free_pages_settled();
 
-    TEST_ASSERT(t.nroom == TENS_ROOM && one != NULL, "premise: there were blocks of order 10 to take");
+    TEST_ASSERT(t.nroom == TENS_ROOM && t.nheld > 0, "premise: there were blocks of order 10 to take");
     TEST_ASSERT(spare == NULL, "a caller that can do without is refused, and nothing drained for it");
     TEST_ASSERT(fill == NULL, "a cache's page is such a caller");
     TEST_ASSERT(again != NULL, "for any other the parked pages serve the order they came from");
@@ -177,7 +176,9 @@ void test_phys_big_blocks_are_never_parked(void) {
     tens_take(&t);
     struct page *one = tens_one(&t), *joined = NULL;
     if (one) {
-        free_ten_as(one, 9);
+        struct page *right = split(one);
+        free_pages(one, 9);
+        free_pages(right, 9);
         joined = alloc_pages(10, KP_NOWAIT);
     }
     if (joined) free_pages(joined, 10);
@@ -189,7 +190,7 @@ void test_phys_big_blocks_are_never_parked(void) {
     if (big) free_pages(big, 9);
     u64 after = test_free_pages_settled();
 
-    TEST_ASSERT(t.nroom == TENS_ROOM && one != NULL, "premise: there were blocks of order 10 to take");
+    TEST_ASSERT(t.nroom == TENS_ROOM && t.nheld > 0, "premise: there were blocks of order 10 to take");
     TEST_ASSERT(joined != NULL, "two freed halves of 2 MiB are one block again at once");
     TEST_ASSERT(big != NULL, "a block of 2 MiB is there to take");
     TEST_ASSERT(left + (2u << 9) > before, "and taking it takes no second one out of the buddy");
