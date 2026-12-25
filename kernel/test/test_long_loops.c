@@ -932,6 +932,86 @@ void test_long_loops_protect_in_one_step(void) {
     TEST_EXPECT_EQ(after, pages, "and the pages are all there");
 }
 
+static s64 ll_fork(struct Proc *p, u64 va, u64 length) {
+    (void)va; (void)length;
+    g_ll_child = addrspace_clone(p->as, true);
+    return g_ll_child ? 0 : -1;
+}
+
+// The parent's leaves go in pieces before a fork's one hold. Its tables stay, and a leaf
+// that a sibling's write put back meanwhile does not let the parent write into the child.
+void test_long_loops_fork_pieces(void) {
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    u64 live = burrow_total_created() - burrow_total_destroyed();
+    s64 va = sys_burrow_attach_lazy_for_proc(p, 600 * PAGE_SIZE);
+    bool ok = va > 0 && ll_touch(p, (u64)va, 200, PAGE_SIZE);
+    s64 few = ok ? ll_counted(ll_fork, p, (u64)va, 200 * PAGE_SIZE) : -1;
+    const u32 for_few = g_ll_pauses;
+    if (few == 0) addrspace_unref(g_ll_child);
+    ok = ok && ll_touch(p, (u64)va, 600, PAGE_SIZE);
+    const u32 tables = p->as->pgtable_pages;
+    g_ll_writes = p;
+    g_ll_first  = (u64)va;
+    g_ll_wrote  = false;
+    g_ll_pauses = 0;
+    g_ll_clean  = true;
+    burrow_piece_pause_hook_for_test(ll_write_beside);
+    s64 rc = ok ? ll_fork(p, 0, 0) : -1;
+    burrow_piece_pause_hook_for_test(NULL);
+    const u32 pauses = g_ll_pauses, tables_then = p->as->pgtable_pages;
+    bool writable = false;
+    for (u32 i = 0; i < 600; i++) writable |= mmu_user_pte_admits(p->as, (u64)va + i * PAGE_SIZE, true, false);
+    struct Vma *cv = rc == 0 ? vma_lookup_in(g_ll_child, (u64)va) : NULL;
+    const u32 copied = cv && cv->burrow ? burrow_lazy_resident_count(cv->burrow) : 0;
+    if (rc == 0) addrspace_unref(g_ll_child);
+    ll_space_free(p);
+    TEST_ASSERT(ok && few == 0 && for_few == 0, "control: a space of 200 pages is forked in one hold");
+    TEST_ASSERT(rc == 0 && g_ll_clean && g_ll_wrote, "fixture: a sibling writes while 600 pages are forked");
+    TEST_EXPECT_EQ(pauses, 2u, "their leaves went in three pieces");
+    TEST_ASSERT(!writable, "the parent has no leaf left that lets a write through");
+    TEST_EXPECT_EQ(tables_then, tables, "but the tables they were in");
+    TEST_EXPECT_EQ(copied, 600u, "and the child has every page");
+    TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
+}
+
+static bool g_ll_close_served, g_ll_close_body;
+static int ll_dev_close(struct Spoor *c) {
+    (void)c;
+    g_ll_close_served = !irqs_masked();
+    g_ll_close_body   = current_thread()->in_syscall != 0;
+    return 0;
+}
+static struct Dev g_ll_closing_dev = { .dc = '?', .name = "says how it is closed", .close = ll_dev_close };
+
+// The last close of a Proc that dies on its way back to EL0, where interrupts are masked,
+// serves them all the same, and is a syscall body for the preemption. Both are as they
+// were when it ends.
+void test_long_loops_exit_close(void) {
+    struct Thread *t = current_thread();
+    bool ok = true, served = true, body = true, back = true;
+    for (u32 masked = 0; masked < 2; masked++) {
+        struct Proc *p = proc_alloc();
+        struct Spoor *c = spoor_alloc(&g_ll_closing_dev);
+        ok = ok && p && c && handle_alloc(p, KOBJ_SPOOR, RIGHT_READ, c) >= 0;
+        g_ll_close_served = g_ll_close_body = false;
+        const u8 marker = t->in_syscall;
+        if (ok) {
+            if (masked) irq_mask_local();
+            proc_close_handles_at_exit_for_test(p);
+            back = back && irqs_masked() == (masked != 0) && t->in_syscall == marker;
+            if (masked) irq_unmask_local();
+        }
+        served = served && g_ll_close_served;
+        body   = body && g_ll_close_body;
+        if (p) ll_space_free(p);
+    }
+    TEST_ASSERT(ok, "fixture: a Proc that holds a file");
+    TEST_ASSERT(served, "interrupts are served while it closes");
+    TEST_ASSERT(body, "and no switch comes but its own");
+    TEST_ASSERT(back, "then all is as it was");
+}
+
 static hidx_t g_ll_fd;
 static s64 ll_map_file_fixed(struct Proc *p, u64 va, u64 length) {
     return sys_mmap_fixed_file_for_proc(p, va, (u64)g_ll_fd, length,

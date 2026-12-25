@@ -1081,6 +1081,11 @@ void burrow_gone_end(struct AddrSpace *as, struct vma_gone *gone);
 // Caller holds as->lock; it is let go between pieces, and held when nothing is leaving.
 void burrow_leaving_finish_in(struct AddrSpace *as);
 
+// Takes the leaves of the memory a fork copies out ahead of its hold, all but the last
+// piece; a touch puts one back, and the fork's own hold takes what it finds. Called with
+// as->lock held. True for a thread that is to die, and then the lock is free.
+bool burrow_fork_leaves_ahead(struct AddrSpace *as);
+
 // Lets go of as->lock between two pieces of a long call, for a sibling's fault and for
 // the CPU (sched_loop_pause). The next starts at `at`. False: the lock is held again, and
 // what is mapped may have changed. True: the thread is to die, and the lock is not held.

@@ -1809,10 +1809,11 @@ static bool leaves_return(const struct Vma *v) {
 }
 
 // Where a piece of the work on [at, end) ends: SCHED_LOOP_STRIDE resident pages on, a
-// mapping with none, or with leaves that stay, counting for one, and an eager block, which
-// has no pagemap, all resident. *first is the lowest mapping there, so that a piece costs
-// one walk from the head. Caller holds as->lock.
-static u64 piece_end_in(struct AddrSpace *as, u64 at, u64 end, struct Vma **first) {
+// mapping with none, or one that `goes` does not name, counting for one, and an eager
+// block, which has no pagemap, all resident. *first is the lowest mapping there, so that a
+// piece costs one walk from the head. Caller holds as->lock.
+static u64 piece_end_in(struct AddrSpace *as, u64 at, u64 end,
+                        bool (*goes)(const struct Vma *), struct Vma **first) {
     struct Vma *v = *first = vma_next_overlap_in(as, at, end);
     if (at < end && end - at <= (u64)SCHED_LOOP_STRIDE * PAGE_SIZE) return end;
     size_t left = SCHED_LOOP_STRIDE;
@@ -1821,7 +1822,7 @@ static u64 piece_end_in(struct AddrSpace *as, u64 at, u64 end, struct Vma **firs
         const u64 lo = v->vaddr_start > at  ? v->vaddr_start : at;
         const u64 hi = v->vaddr_end   < end ? v->vaddr_end   : end;
         size_t n = 0;
-        if (leaves_return(v)) {
+        if (goes(v)) {
             struct Burrow *b = v->burrow;
             const size_t slot = (size_t)((v->burrow_offset + (lo - v->vaddr_start)) / PAGE_SIZE);
             const size_t stop = slot + (size_t)((hi - lo) / PAGE_SIZE);
@@ -1867,15 +1868,22 @@ bool burrow_piece_pause(struct AddrSpace *as, u64 at) {
 
 // Takes the leaves of all but the last piece of [at, end) out, ahead of a call that needs
 // them gone in one hold. Nobody sees it: a touch puts a leaf back, and that hold takes
-// what it finds. Called with as->lock held. True for a thread that is to die, and then the
-// lock is free.
-static bool leaves_ahead(struct AddrSpace *as, u64 at, u64 end) {
+// what it finds. A fork's are those of the memory it copies, and their tables stay, for
+// the parent puts them back. Called with as->lock held. True for a thread that is to die,
+// and then the lock is free.
+static bool leaves_ahead(struct AddrSpace *as, u64 at, u64 end, bool fork) {
+    bool (*goes)(const struct Vma *) = fork ? lazy_release_admits : leaves_return;
     for (;;) {
         struct Vma *first;
-        const u64 upto = piece_end_in(as, at, end, &first);
+        const u64 upto = piece_end_in(as, at, end, goes, &first);
         if (upto >= end) return false;
-        for (struct Vma *v = first; v && v->vaddr_start < upto; v = v->next)
-            if (leaves_return(v)) (void)vma_uninstall_one_in(as, v, at, upto);
+        for (struct Vma *v = first; v && v->vaddr_start < upto; v = v->next) {
+            if (!goes(v)) continue;
+            if (!fork) { (void)vma_uninstall_one_in(as, v, at, upto); continue; }
+            const u64 lo = v->vaddr_start > at   ? v->vaddr_start : at;
+            const u64 hi = v->vaddr_end   < upto ? v->vaddr_end   : upto;
+            (void)mmu_uninstall_user_range_keep_tables(as, lo, hi);
+        }
         if (burrow_piece_pause(as, upto)) return true;
         at = upto;
     }
@@ -1884,9 +1892,13 @@ static bool leaves_ahead(struct AddrSpace *as, u64 at, u64 end) {
 int burrow_leaves_ahead(struct Proc *p, u64 vaddr, u64 length) {
     if (!p || !p->as) return -(int)T_E_INVAL;
     spin_lock(&p->as->lock);
-    if (leaves_ahead(p->as, vaddr, vaddr + length)) return -(int)T_E_IO;
+    if (leaves_ahead(p->as, vaddr, vaddr + length, false)) return -(int)T_E_IO;
     spin_unlock(&p->as->lock);
     return 0;
+}
+
+bool burrow_fork_leaves_ahead(struct AddrSpace *as) {
+    return leaves_ahead(as, 0, USER_VA_TOP, true);
 }
 
 int burrow_protect(struct Proc *p, u64 vaddr, size_t length, u32 prot, bool seal) {
@@ -1896,7 +1908,7 @@ int burrow_protect(struct Proc *p, u64 vaddr, size_t length, u32 prot, bool seal
     spin_lock(&as->lock);
     int rc = protect_decide_in(as, exempt, vaddr, length, prot, seal);
     if (rc == 0) {
-        if (leaves_ahead(as, vaddr, vaddr + length)) return -(int)T_E_IO;
+        if (leaves_ahead(as, vaddr, vaddr + length, false)) return -(int)T_E_IO;
         rc = burrow_protect_in(as, exempt, vaddr, length, prot, seal);
     }
     spin_unlock(&as->lock);
@@ -1944,7 +1956,7 @@ int burrow_detach_range(struct Proc *p, u64 vaddr, u64 length) {
     struct AddrSpace *as = p->as;
     struct vma_gone gone;
     spin_lock(&as->lock);
-    if (leaves_ahead(as, vaddr, vaddr + length))            return -(int)T_E_IO;
+    if (leaves_ahead(as, vaddr, vaddr + length, false))     return -(int)T_E_IO;
     int rc = vma_unmap_in(as, proc_resource_exempt(p), p, vaddr, length, &gone);
     spin_unlock(&as->lock);
     burrow_gone_end(as, &gone);
@@ -1962,7 +1974,7 @@ int burrow_detach_range(struct Proc *p, u64 vaddr, u64 length) {
 static int release_in_pieces(struct AddrSpace *as, u64 vaddr, u64 end, bool shared) {
     for (u64 at = vaddr; ; ) {
         struct Vma *first;
-        const u64 upto = piece_end_in(as, at, end, &first);
+        const u64 upto = piece_end_in(as, at, end, leaves_return, &first);
         for (struct Vma *v = first; v && v->vaddr_start < upto; v = v->next) {
             if (!advise_admits(v, shared)) continue;
             const u64 lo = v->vaddr_start > at   ? v->vaddr_start : at;

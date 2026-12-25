@@ -2637,6 +2637,8 @@ void test_long_loops_detach(void);
 void test_long_loops_detach_pieces(void);
 void test_long_loops_protect(void);
 void test_long_loops_protect_in_one_step(void);
+void test_long_loops_fork_pieces(void);
+void test_long_loops_exit_close(void);
 void test_long_loops_map_over(void);
 void test_long_loops_last_drop(void);
 void test_long_loops_drain_of_mappings(void);

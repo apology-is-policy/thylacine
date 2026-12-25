@@ -472,7 +472,12 @@ struct AddrSpace *addrspace_clone(struct AddrSpace *src, bool exempt) {
 
     // src->lock across all three phases: a peer thread of the forking Proc can be
     // in userland_demand_page right now, and it holds exactly this lock.
+    // It is let go only before phase 1, while the long part of that goes in pieces.
     spin_lock(&src->lock);
+    if (burrow_fork_leaves_ahead(src)) {
+        addrspace_unref(dst);
+        return NULL;
+    }
     burrow_leaving_finish_in(src);
 
     // PHASE 1 -- drop the parent's own installed PTEs for every COW range, BEFORE
