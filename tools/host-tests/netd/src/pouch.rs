@@ -1210,6 +1210,19 @@ fn vectors_of_a_stream() {
     let (mut x, mut y) = ([0u8; 2], [0u8; 99]);
     let r = c!(ty_recvmsg(b, &mut msg(&mut [iov(&mut x), iov(&mut y)]), 0));
     assert_eq!((r, x, &y[..5]), (Ok(7), *b"\0\x05", &b"hello"[..]));
+    // What came first may end where a piece of the room does.
+    assert_eq!(send(a, b"thyl", 0), Ok(4));
+    assert_eq!(poll(b, POLLIN, 5000), POLLIN);
+    p.lock().0.calls.clear();
+    let (_, t) = p.thread(move || {
+        let (mut x, mut y) = ([0u8; 4], [0u8; 5]);
+        let mut v = [iov(&mut x), iov(&mut y)];
+        (c!(ty_recvmsg(b, &mut msg(&mut v), WAITALL)), x, y)
+    });
+    p.until("it takes the first", |k| k.calls.contains(&"read"));
+    std::thread::sleep(Wait::from_millis(20));
+    assert_eq!(send(a, b"acine", 0), Ok(5));
+    assert_eq!(t.join().unwrap(), (Ok(9), *b"thyl", *b"acine"));
     assert_eq!(p.lock().0.mapped, 0);
 }
 
@@ -2065,6 +2078,13 @@ fn a_datagram_in_pieces() {
     assert_eq!(cut(TRUNC | PEEK), Ok(9));
     assert_eq!(cut(PEEK), Ok(4));
     assert_eq!(recv(a, 0, 0), Ok(vec![]));
+    // So it is however much longer, and where the room is more than any datagram needs.
+    assert_eq!(say(&[0, 9000], &mut []), Ok(9000));
+    assert_eq!(cut(TRUNC | PEEK), Ok(9000));
+    let mut m = vec![0xaau8; 40_000];
+    let r = c!(ty_recv(a, m.as_mut_ptr(), 40_000, TRUNC));
+    assert_eq!(r, Ok(9000));
+    assert!(m[..9000] == whole[..] && m[9000..].iter().all(|&b| b == 0xaa));
     assert_eq!(recv(a, 9, DONTWAIT), Err(EAGAIN));
 
     // The address it leaves from can be chosen, and not the interface.
