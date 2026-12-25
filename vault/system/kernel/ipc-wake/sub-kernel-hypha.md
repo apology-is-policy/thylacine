@@ -137,7 +137,7 @@ from its first moment, used or not.
 - fstat must not take the length word.
 - Nothing may free the queue later than `fd_close`, and nothing may touch it after.
 - `.seekable` and `.may_back_mapping` stay unset.
-- Every road to a read or write goes through the syscall layer's `rw_file_read` and
+- Every road to a read or write goes through the syscall layer's `rw_file_read_at` and
   `rw_file_write`, which choose between the two pairs. A direct `dev->read` waits.
 - The pages go back with the order they were taken with (`queue_order`).
 - `end_shut` releases what was offered to the end before anyone can see the close, so a

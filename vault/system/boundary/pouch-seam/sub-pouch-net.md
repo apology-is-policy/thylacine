@@ -20,6 +20,7 @@ code:
   - usr/lib/pouch/patches/0073-pouch-pair-memfd.patch
   - usr/lib/pouch/patches/0074-pouch-handle-numbers.patch
   - usr/lib/pouch/patches/0075-pouch-select-answers.patch
+  - usr/lib/pouch/patches/0081-pouch-poll-every-descriptor.patch
   - usr/pouch-hello/pouch-hello-sockets.c
   - usr/pouch-hello/pouch-hello-poll.c
   - usr/pouch-hello/pouch-hello-pair.c
@@ -148,8 +149,9 @@ an end are the kernel's. What a socket has beyond a file is in `_pouch_pair.c` a
   `fstat` shows every holder as the largest message, 16 or 32 KiB. A table in the process
   that made the pair would leave a child ignorant of it.
 - **A stream's long write.** A hypha answers `EMSGSIZE` for more than one message. Only on
-  that error does `write` ask what the descriptor is, and sends the rest in pieces. Nothing
-  else pays for it. (`_pouch_pair.c` is apart from the rest because every program links
+  that error does `write` ask what the descriptor is, and sends the rest in pieces, if it is
+  an end of a stream pair: a conversation answers `EMSGSIZE` to a datagram that is too long, and
+  that one is refused whole. Nothing else pays for it. (`_pouch_pair.c` is apart from the rest because every program links
   `write`.)
 - **A packet's short read.** The kernel keeps the rest of a message for the next read, and
   a packet socket drops it. `recv` and `recvmsg` read the whole message and give a part,
@@ -307,8 +309,10 @@ round against this surface before it had a node).
   `memory/bug_pouch_socket_boundary_discards_the_cause.md`.
 
 - `select()` and `pselect()` read every fd below `n`, and `n` is at most
-  `FD_SETSIZE` (1024). The bound of 64 (`POLL_MAX_NFDS`) is on how MANY fds are
-  set: a 65th is `EINVAL` with the sets as they were, as `poll()`'s is. A closed
+  `FD_SETSIZE` (1024). All of them may be set: 0081 lifted the 64 that one
+  `SYS_POLL` took, and `POLL_MAX_NFDS` is 1024 too. `poll()` of more entries than
+  that is `EINVAL`. A set is written no further than the words of its first `n`
+  bits, since a caller may have made it only that long. A closed
   fd is `EBADF` whatever its number. Until 0074 any fd of 64 or more was refused
   `EBADF` as a number no program could hold, which stopped being true when the
   handle table outgrew 64 slots. A program may hold 4096 descriptors now, so one
@@ -322,7 +326,7 @@ round against this surface before it had a node).
   timeout's answer and nothing else's. The sets are written on the way out alone, so a
   call that a signal or a closed fd ends, in whatever round, leaves them as they were.
   `tools/test-pouch-select.py` runs `select.c` on the host over a scripted poll, with
-  twelve faults. A socket pair whose other end has closed is
+  fifteen faults. A socket pair whose other end has closed is
   writable, as on Linux, and the write says `EPIPE`.
 - `POUCH_SOCK_MAX` is 8 concurrent sockets per Proc.
 - **A socket fd cannot live in an `fd_set`, and that was a WILD WRITE until

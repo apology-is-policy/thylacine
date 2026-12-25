@@ -90,12 +90,22 @@ struct loom_async_op {
     struct Burrow *pinned_buf;
     u64 user_data;
     u32 shots, shot_limit;
-    bool multishot, rearm, terminal;
+    bool multishot, rearm, terminal, closes_owed;
     struct loom_chain_op *chain;
     struct loom_async_op *next;
     u8 pad[150];
 };
 static int p9_client_submit_async(struct p9_client *c, struct p9_rpc *r, p9_session_build_fn b, void *ctx);
+struct p9_attached { int unused; };
+struct dev9p_priv { struct p9_attached *attached_owner; };
+static struct dev9p_priv *dev9p_priv_of(struct Spoor *s) {
+    (void)s;
+    return NULL;
+}
+static u64 p9_attached_closes_owed(struct p9_attached *a) {
+    (void)a;
+    return 0;
+}
 static void loom_submit_one(struct Loom *l, const struct loom_sqe *sqe, struct loom_chain_op *chain,
                             struct loom_async_op **free_op);
 static void loom_no_op_point(struct Loom *l);

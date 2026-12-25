@@ -18,6 +18,9 @@ MUTANTS = {
     'counts-descriptors': [('!!(in & POLLIN) + !!(in & POLLOUT) + !!(in & POLLPRI)', '!!in')],
     'every-set': [('return in & p->events;', 'return in;')],
     'closed-is-silent': [('if (pfds[i].revents & POLLNVAL) return', 'if (0) return')],
+    'sixty-four-at-most': [('\t\tpfds[npfd].fd = fd;\n', '\t\tif (npfd == 64) return __syscall_ret(-EINVAL);\n\t\tpfds[npfd].fd = fd;\n')],
+    'clears-past-the-bits': [('fd < n; fd += word', 'fd < FD_SETSIZE; fd += word')],
+    'clears-too-few-words': [('fd < n; fd += word', 'fd < n; fd += 2 * word')],
     'timeout-keeps-the-sets': [(OUT, '\t\tif (!rc) return 0;\n'+OUT)],
 }
 p = argparse.ArgumentParser(description=__doc__)
@@ -35,6 +38,7 @@ for old, new in MUTANTS.get(a.mutant, []):
 (a.output/'select.c').write_text(s)
 (a.output/'syscall.h').write_text('#define hidden\nstatic long __syscall_ret(long r) { errno = (int)-r; return -1; }\n')
 (a.output/'_pouch_signal.h').write_text(
+    '#define POUCH_POLL_NFDS_MAX 1024\n'
     'int __pouch_poll_wait(struct pollfd *, nfds_t, int, const sigset_t *);\n'
     'int __pouch_select(int, fd_set *restrict, fd_set *restrict, fd_set *restrict, struct timeval *restrict, const sigset_t *restrict);\n'
     'int harness_clock(clockid_t, struct timespec *);\n')

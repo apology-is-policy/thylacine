@@ -29,7 +29,7 @@ use alloc::format;
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
 use coreutils::color::{self, ColorMode};
-use coreutils::{netpump, palette, ui};
+use coreutils::{palette, ui};
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::net::{self, Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
 use libthyla_rs::time::{Duration, Instant};
@@ -194,14 +194,6 @@ fn source(host: &str, port: u16, mb: u64, on: bool) -> i64 {
             return 1;
         }
     };
-    let ready = match stream.ready_fd() {
-        Ok(r) => r,
-        Err(_) => {
-            eprintln!("{}nettest:{} cannot open the readiness fd", emb, rst);
-            return 1;
-        }
-    };
-    let rfd = ready.as_raw_fd();
     println!("{}nettest:{} sending {}{}{} MB to {}{}{}", dim, rst, gold, mb, rst, gold, addr, rst);
 
     let buf = [0x5au8; CHUNK];
@@ -210,7 +202,7 @@ fn source(host: &str, port: u16, mb: u64, on: bool) -> i64 {
     let t0 = Instant::now();
     while sent < target {
         let want = core::cmp::min(CHUNK as u64, target - sent) as usize;
-        if !netpump::send_all(&mut stream, &buf[..want], rfd) {
+        if stream.write_all(&buf[..want]).is_err() {
             eprintln!("{}nettest:{} send failed at {} bytes", emb, rst, sent);
             break;
         }

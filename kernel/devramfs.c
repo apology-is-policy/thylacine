@@ -764,6 +764,7 @@ struct Dev devramfs = {
     .stat     = devramfs_stat,
     .stat_native = devramfs_stat_native,
     .seekable = true,   // file content: read/write honor the byte offset (RW-4 R2-F2)
+    .stored   = dev_all_stored,
 
     .open     = devramfs_open,
     .create   = devramfs_create,

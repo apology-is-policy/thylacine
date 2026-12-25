@@ -48,6 +48,8 @@ R3. **The Record plane is append-only.** A Record note's body freezes when it
     lands. Corrections are new notes with `supersedes`. The only permitted
     later edits are the designated closure fields (§5.3), and only alongside a
     change note that links them.
+    A merge that takes the other side's note as it stands there edits nothing;
+    a third text does.
 
 R4. **Citations by symbol and test name, not file:line.** `file:line` rots;
     symbols and test names survive refactors and stay greppable. Line numbers

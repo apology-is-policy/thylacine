@@ -364,18 +364,20 @@ impl VirtioNetPci {
         }
     }
 
+    /// Whether the TX ring has room for one more frame, after a reclaim attempt.
+    pub fn can_send(&mut self) -> bool {
+        if !self.tx.can_post() {
+            self.drain_tx();
+        }
+        self.tx.can_post()
+    }
+
     /// Post one Ethernet frame for transmission. Returns false if `frame` is
     /// empty, exceeds `MAX_FRAME`, or the TX ring is full after a reclaim
     /// attempt (back-pressure -- the caller retries after `wait_irq`).
     pub fn send(&mut self, frame: &[u8]) -> bool {
-        if frame.is_empty() || frame.len() > MAX_FRAME {
+        if frame.is_empty() || frame.len() > MAX_FRAME || !self.can_send() {
             return false;
-        }
-        if !self.tx.can_post() {
-            self.drain_tx();
-            if !self.tx.can_post() {
-                return false;
-            }
         }
         let slot = self.tx.next_slot();
         let ring_va = self.ring.base_va() as u64;

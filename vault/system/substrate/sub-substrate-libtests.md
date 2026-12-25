@@ -8,9 +8,14 @@ code:
   - usr/muster/src/tap.rs
   - tools/libtests-manifest.py
   - tools/libtests-webp.json
+  - tools/sqlite-testlist.py
+  - tools/test-sqlite-testlist.py
   - usr/ports/libpng/patches/0001-tests-link-the-static-library.patch
   - usr/ports/libxml2/patches/0001-tests-restore-the-cmake-test-scripts.patch
   - usr/ports/fontconfig/patches/0001-tests-name-the-test-data-relative-to-the-build-root.patch
+  - usr/ports/sqlite/tests/sqlite-modes.c
+  - tools/openssl-testlist.py
+  - tools/test-openssl-testlist.py
 audit: none
 guarded-by: []
 validated-by: [prose, gate-interactive]
@@ -18,7 +23,7 @@ locks: []
 abis: []
 design: ["docs/BROWSER-DESIGN.md"]
 created: 2026-10-15
-updated: 2026-10-21
+updated: 2026-12-22
 ---
 ## Purpose
 
@@ -27,7 +32,9 @@ data, as the B-3 exit bar asks (`dec-2026-10-14-b3-test-bar`), without writing
 a second copy of upstream's test list. A CMake library registers its tests
 with CTest, and a meson one (FreeType, HarfBuzz, fontconfig) with meson; the build dumps
 that registration, `tools/libtests-manifest.py` rewrites it for the device,
-and `muster`, a native program, runs it there.
+and `muster`, a native program, runs it there. SQLite registers nothing: its
+tests are recipes in its makefile, which `tools/sqlite-testlist.py` reads into
+CTest's shape first.
 ICU is not here: its test programs carry their own drivers (B-3c, run
 directly by `tools/interactive/ls-libs.exp`).
 
@@ -47,7 +54,8 @@ directly by `tools/interactive/ls-libs.exp`).
 - `--meson <dump> --meson-build <dir> --meson-source <dir> [--skip <name>]...
   [--not-run <name>=<reason>]...`
   takes meson's list instead (`meson introspect --tests`, B-3f). `--not-run`
-  leaves out a compiled test by an operator decision its reason names, and
+  leaves out a compiled test, of a CTest list too, by an operator decision its
+  reason names, and
   writes `# not run, compiled: <name> -- <reason>` into the manifest; it
   refuses an interpreter-driven test (that takes `--skip`), an empty reason,
   a name given twice, and, like `--skip`, a name the list does not hold. It also
@@ -63,7 +71,12 @@ directly by `tools/interactive/ls-libs.exp`).
   line is `muster: <lib>: <n> of <n> passed`, or
   `muster: <lib>: <k> of <n> FAILED` with status 1. A failing test prints its
   name, the step that failed and why, and the last 1536 bytes of that step's
-  stdout and stderr. All of it
+  stdout and stderr. Each test is named when it starts and timed when it ends
+  (`muster: run <name>`, `muster: took <s>: <name>`), a step of a second or
+  more likewise, and the line before the verdict gives the time of all tests
+  and the five longest. No verdict rests on a time. When a leg outlasts
+  `ls-libs`' limit, the scenario interrupts it and prints the end of its log,
+  which names the test that was running. All of it
   goes to descriptor 1, so a shell redirect captures the run; libthyla-rs's
   `t_putstr` would not do: it is `SYS_PUTS`, which writes the console.
 - A manifest whose `count` line disagrees with the tests it holds is refused
@@ -79,7 +92,8 @@ directly by `tools/interactive/ls-libs.exp`).
 then optionally `builtin <kind>` (`copy`, `cmp`, `sha256`, `mkdir`, `rmtree`,
 `tap`), one `arg` per argv element or
 operand (for a program the first is the program), and for a program
-optionally `stdin`, `stdout`, `stderr` (paths) and `status any`. A line
+optionally `stdin`, `stdout`, `stderr` (paths) and one of `status any` (not
+checked) and `status fails` (it must fail, by a nonzero status or a note). A line
 format, so the native parser is a split on the first space and no quoting
 exists to get wrong; a builtin with the wrong number of operands, or with a
 redirect, is refused at parse time.
@@ -249,10 +263,74 @@ read the device's own `/etc/fonts` and `/lib/font`
 reinitializing, stops at the first refused create, and exits 0 whatever
 happens; its errors are only printed.
 
+**SQLite (B-3i).** `main.mk`'s `fuzztest` and `mptest` targets are command
+lines, so `tools/sqlite-testlist.py` expands them and prints each as a CTest
+test. Every line must be one of the shapes it knows: a recipe upstream adds or
+changes stops the build. `tools/test-sqlite-testlist.py` holds that rule's
+cases (the recipes as they stand and nine changed ones, each refused by the
+tool's own message), and the build runs it before it uses the tool. The list
+has 21 tests, 19 of them run: `fuzzcheck` on each of its eight databases (one
+test a database, as upstream's testrunner splits it), `sessionfuzz`,
+`mptester`'s `crash01` and `multiwrite01` under the DELETE, PERSIST and
+TRUNCATE journals, and what this port adds. The two WAL runs of `mptester` are
+listed as not run: several processes on one database in WAL mode need its
+`-shm` file mapped shared by all of them, which Pouch has not.
+
+The port adds four. `speedtest1 --size 5 --verify` is built by `main.mk` and
+never run by it; its SQL output is the same for every build of a release, so
+`speedtest1-sha256` holds it to a native build's digest, which a new pin
+recomputes. `modes-exclusive` and `modes-normal` are one program,
+`sqlite-modes.c`, linked against the library the browser gets and against the
+tests' own. Exclusive: a new connection is in that mode and maps no file;
+another process's read and write are both refused with `SQLITE_BUSY` and what
+the holder wrote stands; WAL takes with a `-wal` file and no `-shm`, a
+truncating checkpoint empties it, and the next open after a process died
+inside a transaction reads what was committed and nothing more. Normal is the
+control, with the opposite answer where the two differ: the other process's
+read and write both succeed.
+
+Upstream runs unpatched. `mptester` starts its clients with
+`system("... &")`, so the suite needs a `/bin/sh`, as fontconfig's
+`test-bz106632` does: here busybox's, under the Linux phenotype, from the
+compat shim an image with the Alpine tree carries.
+
+**OpenSSL (B-3j).** Its tests are Perl recipes (`test/recipes/*.t`), and this
+system has no Perl. But the harness starts every compiled program through
+`$EXE_SHELL`, upstream's hook for cross-built tests, so the list is recorded:
+on a Linux machine of the same architecture, with the device build's own
+options, upstream's whole suite runs once with `tools/openssl-testlist.py exec`
+as that hook, which logs each command and runs it. `condense` turns the log
+into `usr/ports/openssl/tests/recording.json` and `data/`, and refuses the log
+of a suite that did not pass. `steps`, at each build, puts it in the build's own
+paths for `tools/libtests-manifest.py --steps`, and refuses a recording of
+another release or of other options, so a new pin cannot run an old list.
+
+A recipe is translated when every program it started is one of `test/`'s; the
+others (the `openssl` command, the TLS proxy, Perl's own checks, the fuzzers,
+whose corpora the release tarball has not) are named in the recording with the
+reason. Each command is one muster
+test, `<recipe>.<k>`, after the one before it. What a recipe's Perl does beside
+starting programs is carried as steps: a file it made for a program to read is
+copied first, an output it compared is compared with the same bytes, a program
+it expected to fail is `status fails`. Perl that judges anything in another way
+is refused by the words it uses, so a release that adds such a check stops the
+build instead of losing it. `tools/test-openssl-testlist.py` holds these rules'
+cases, and the build runs it first.
+
+Upstream's harness makes a run directory for each recipe
+(`test-runs/<recipe>`) and starts its programs there. The stage has none:
+muster makes a test's `cwd` when it is missing, so the directory lands in the
+layer the scenario binds over the build tree, where the test's user can write.
+
+The programs are links to one ([[sub-substrate-build]]), so a manifest's `link`
+entries are what puts them on the device, and muster passes each its own name as
+`argv[0]`, spelled as upstream spells it, because some tests print it.
+
 ## Data structures
 
 The manifest (above) and the stage list: `<kind> <host path> <device path>`
-per line (`exe`, `file` or `tree`), read by `build.sh`'s `lib_tests_muster`.
+per line (`exe`, `file` or `tree`; `link <relative target> <device path>` for a
+program the build has as a link), read by `build.sh`'s `lib_tests_muster`.
 
 ## Concurrency
 
@@ -268,7 +346,8 @@ None: muster runs one test at a time, as CTest does by default.
 
 ## Error paths
 
-A test that cannot be spawned, a working directory that cannot be entered,
+A test that cannot be spawned, a working directory that cannot be made or
+entered,
 a builtin's unreadable file: that test fails with the reason, and the run
 continues. A malformed or miscounted manifest: exit 2 before any test runs.
 
@@ -276,8 +355,9 @@ continues. A malformed or miscounted manifest: exit 2 before any test runs.
 
 The `ls-libs` gate's eight legs (ICU's two and the six muster lists) take 336
 to 348 s with the boot, under HVF on the Mac (three runs, 2026-10-19/20); with
-B-3d's five legs it took 262 s, and B-3c's two ICU legs alone 118 s. The legs
-are not timed one by one.
+B-3d's five legs it took 262 s, and B-3c's two ICU legs alone 118 s. The
+scenario's step log has each leg's time as the host saw it, and each muster log
+its tests' as the guest did.
 
 ## Prosecution
 

@@ -1206,6 +1206,12 @@ void burrow_ref(struct Burrow *v) {
     spin_unlock(&v->lock);
 }
 
+void burrow_note_written_past(struct Burrow *v) {
+    spin_lock(&v->lock);
+    v->written_past = true;
+    spin_unlock(&v->lock);
+}
+
 // #847: decrement + the dual-counter free decision under v->lock, free OUTSIDE
 // it (leaf discipline -- see file header). Dual-check: free only when BOTH
 // counts reach 0, which maps to the spec's NoUseAfterFree iff invariant --
@@ -1306,7 +1312,7 @@ void burrow_acquire_mapping(struct Burrow *v) {
 // burrow_release_mapping_settled_deferred; this is it with no payer, plus the
 // inline free its non-deferred contract promises.
 bool burrow_release_mapping_freed(struct Burrow *v) {
-    struct Burrow *dead = burrow_release_mapping_settled_deferred(v, NULL, NULL);
+    struct Burrow *dead = burrow_release_mapping_settled_deferred(v, NULL, false, false, NULL);
     if (dead)
         burrow_free_internal(dead);
     return dead != NULL;
@@ -1430,6 +1436,7 @@ bool burrow_unref_settled(struct Burrow *v, const struct Proc *payer, u32 *out_r
 // section; a NULL payer settles nothing.
 struct Burrow *burrow_release_mapping_settled_deferred(struct Burrow *v,
                                                        const struct AddrSpace *payer,
+                                                       bool last, bool whole,
                                                        u32 *out_refund) {
     if (out_refund) *out_refund = 0;
     if (!v)                       extinction("burrow_release_mapping(NULL)");
@@ -1442,13 +1449,15 @@ struct Burrow *burrow_release_mapping_settled_deferred(struct Burrow *v,
     }
     v->mapping_count--;
     bool should_free = (v->handle_count == 0 && v->mapping_count == 0);
-    // A shared-out region settles on the sharer's detach even when the drop does
-    // not free it: the mapping that survives is in a Proc that cannot name the
-    // payer, so there is no later settler. Read under this same lock -- monotonic
-    // false -> true, so observing it here rather than before the drop can only
-    // ADD a reason to settle, never miss one that mattered.
-    bool shared_out = v->shared_out;
-    u32  refund = (should_free || shared_out) ? burrow_charge_claim_locked(v, payer) : 0;
+    // The payer's last mapping settles even when the drop does not free the region:
+    // the mapping that survives is in a space that cannot name the payer, so there is
+    // no later settler. A handle may be the payer's own, whose drop settles if it frees
+    // the region; one that shared the region out does not wait for it. shared_out is
+    // monotonic false -> true, so observing it here rather than before the drop can only
+    // ADD a reason to settle.
+    bool settles = should_free || (last && (v->handle_count == 0 || v->shared_out));
+    u32  refund  = settles ? burrow_charge_claim_locked(v, payer) : 0;
+    if (whole && last) refund += (u32)burrow_backing_pages(v->size);
     spin_unlock(&v->lock);
 
     if (out_refund) *out_refund = refund;

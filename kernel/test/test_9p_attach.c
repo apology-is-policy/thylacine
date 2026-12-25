@@ -556,7 +556,7 @@ void test_p9_attached_ctl_registry(void) {
     const u8 aname[] = {'c','t','l','p','r','o','b','e'};
     struct p9_attached *a = p9_attached_create(
         p9_loopback_ops_for(&g_loopback),
-        4096, 0, 8192,
+        4096, 0, 16384,                 // the server answers 8192
         uname, sizeof(uname), aname, sizeof(aname), 0, NULL);
     TEST_ASSERT(a != NULL, "attached created");
 
@@ -564,7 +564,7 @@ void test_p9_attached_ctl_registry(void) {
     p9_attached_ctl_iterate(att_ctl_cb, &p);
     TEST_ASSERT(p.found,                       "session registered under its aname label");
     TEST_EXPECT_EQ((s64)p.id, (s64)-1,         "default ctl id is -1");
-    TEST_EXPECT_EQ((u64)p.msize, (u64)8192,    "ctl row reports the msize");
+    TEST_EXPECT_EQ((u64)p.msize, (u64)8192,    "the row has the msize in force, not the one proposed");
     TEST_ASSERT(p.frames_rx >= 1,              "the Rattach was demuxed (frames_rx)");
     TEST_ASSERT(p.demux_owned >= 1,            "the Rattach had a live owner (demux_owned)");
     TEST_EXPECT_EQ(p.demux_orphan, (u64)0,     "no ownerless frames on a clean handshake");

@@ -169,7 +169,8 @@ static inline u8 qid_type_to_dtype(u8 qtype) {
 // a Treaddir on a clone-walked-but-unopened member, so an un-opened member is
 // silently dropped from the listing (UM-7 F1, the P0). `n` may be 0 (every
 // member denied/failed -> the union reads as empty). Immutable after the open;
-// each member clunked + the struct kfree'd with its Spoor. m[] is a snapshot
+// the members are clunked with the last descriptor (struct union_list below), the
+// rest goes with its Spoor. m[] is a snapshot
 // of the members that existed at open time (F4: taken atomically under one
 // ns_lock; F7: immune to later namespace edits) in declared search order.
 // UM-8c (R2-F1): each union member carries TWO fids. `opened` is OREAD-opened
@@ -189,20 +190,48 @@ struct union_member {
     struct Spoor *walkable;    // UNOPENED clone -- the dedup existence-probe source
 };
 
+// The members an OREAD open of a union opened, for the listings of that handle. They
+// live while a descriptor names the handle, or a listing that one began still runs,
+// and each Proc whose table names it pays for them (I-32, union_snap.pages). A mount,
+// a root or a ring that keeps the handle for itself keeps no member open.
+struct union_list {
+    int refs;                  // the handle's, up to its last descriptor, and a listing's each
+    int n;
+    struct union_member m[];   // (opened, walkable) per member, declared order
+};
+
+struct retain_unit;
 struct union_snap {
     struct Spoor *point;       // UM-8c (F5): the ref-held UNION MOUNT POINT this
                                // snapshot was taken at. Lets an fd-relative
                                // resolution / mutation off a union dirfd re-reach
                                // the members via the mount table (the LIVE union;
-                               // readdir uses the m[] snapshot instead). NULL only
-                               // transiently while building; a POINT-ONLY snap
-                               // (n == 0, point set) tags an O_PATH union base
-                               // (R2-F2) -- the point without any member opens.
-    int           n;
-    struct union_member m[];   // (opened, walkable) per member, declared order
+                               // readdir uses the list instead).
+    struct Spoor *self;        // the directory this handle was opened on, UNOPENED: what
+                               // it resolves from once its union has dissolved. NULL when
+                               // the handle itself is unopened, or its member was skipped
+    struct union_list *list;   // NULL in a POINT-ONLY snapshot (an O_PATH union base,
+                               // R2-F2) and after the last descriptor
+    u32           pages;       // what the list costs who names the handle; fixed with it
+    struct retain_unit *retain;  // the claims on those pages (retain.h)
 };
 
-// union_snap_free -- clunk every opened member + kfree the array. NULL-safe.
+// What a list of n members costs, in pages: its array, and two Spoors a member.
+u32 union_list_pages(u32 n);
+
+// The handle's list, for as long as one listing reads it; NULL when it has none. The
+// pair takes no other lock; the last unref clunks every member, and may sleep.
+struct union_list *union_list_ref(struct Spoor *c);
+void union_list_unref(struct union_list *list);
+
+// The last descriptor naming c has gone: so does c's list. NULL-safe in the snapshot.
+void spoor_union_left(struct Spoor *c);
+
+// c, just opened, is its opener's alone and no descriptor will name it: what the open of a
+// union keeps for listings and for resolution goes at once, and c is member[0]'s directory.
+void spoor_union_forget(struct Spoor *c);
+
+// union_snap_free -- drop the list, `self` and the point, and the snapshot. NULL-safe.
 // Used by spoor_free_internal (a union fd's teardown) and by the STALK_OPEN
 // union path's error / no-cross cleanup.
 void union_snap_free(struct union_snap *snap);
@@ -259,7 +288,7 @@ struct Spoor {
                                // is the final quarry of a stalk onto a UNION
                                // mount point (>= 2 grafted members): a
                                // STALK_OPEN carries the full snapshot below, a
-                               // STALK_WALK (O_PATH) a point-only one (n == 0).
+                               // STALK_WALK (O_PATH) a point-only one (no list).
                                // The full one holds the member
                                // directories OPENED (OREAD) + R-gated + ref-held
                                // AT OPEN TIME, in declared order (Plan 9's
@@ -277,11 +306,12 @@ struct Spoor {
                                // readdir needs an OPENED fid -- a clone-walked
                                // member EINVALs Stratum's is_open gate; the
                                // per-member R-gate; a stable snapshot immune to
-                               // later namespace edits), so a fork/dup-SHARED
-                               // union fd needs no lock. NEVER inherited by
+                               // later namespace edits); only its list goes
+                               // before the Spoor does (spoor_union_left), under
+                               // a lock of its own. NEVER inherited by
                                // spoor_clone (a clone is a walk position, not a
-                               // union open). Freed (clunk each member + kfree)
-                               // at spoor_free_internal.
+                               // union open). The rest is freed at
+                               // spoor_free_internal.
 
     struct Spoor *lender;      // NON-NULL iff this Spoor is lent (spoor_lend): it has no
                                // Dev state of its own, `aux` is its lender's, and it holds
@@ -451,6 +481,10 @@ bool spoor_fd_open(const struct Spoor *c);
 //   - At any state, (allocated - freed) == live Spoor count.
 u64 spoor_total_allocated(void);
 u64 spoor_total_freed(void);
+
+// > 0: the walkqid_alloc, or the Spoor, so many from now finds no memory.
+extern int g_walkqid_fail_in;
+extern int g_spoor_fail_in;
 #endif // KERNEL_TESTS
 
 // =============================================================================

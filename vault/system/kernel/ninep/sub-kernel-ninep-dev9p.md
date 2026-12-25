@@ -17,6 +17,32 @@ design: [docs/LARDER-DESIGN.md, docs/FID-LIFECYCLE-DESIGN.md, docs/POUNCE-DESIGN
 created: 2026-07-31
 updated: 2026-12-24
 ---
+## An op refused for want of room goes out once more (vote 214, 2026-12-22)
+
+Stratum refuses no request for room before the Tclunks sent earlier on its connection have
+ended (its CF2-I9). A Tclunk a closer still holds is not sent, so the client waits for it.
+`room_try_begin` asks, before the op is sent, whether an entry is owed; `room_try_again` looks
+at the answer, and on ENOSPC with one owed it waits (`p9_attached_closes_wait`) and says "send
+it again", once. The ops: Twrite (through, and a write-behind flush), Tlcreate, Tmkdir, Tlopen,
+Trenameat, Tunlinkat, Tsetattr, Tfsync. An op with nothing owed, or not refused, pays two reads
+of a counter.
+
+- A Tsetattr of several things (`setattr_things`) may have set the first of them when it is
+  refused, and its second try be refused for that. It waits before its one try. When the
+  wait gives up for want of a closer it has that try all the same.
+- A flush does not wait as the file's one flusher. `wb_flush_try_locked` leaves the run staged
+  with nothing latched and answers `WB_FLUSH_AGAIN`; `wb_flush_locked` waits without `wb_lock`
+  and tries again. One of the entries it waits for may be a job that flushes the same open file
+  (`dev9p_lock_flush_queue`), and that job waits for `wb_flushers` to reach 0: with the place
+  held the two would wait for each other. After the wait the run may be gone, landed by the job
+  or refused and latched, and the second try answers for that.
+- What a waiter may still hold: a pin on the file, a Spoor reference, mkdir's reserved fid slot.
+  No closer waits for any of them.
+
+Tests: `p9_closer.refused_op_waits_for_the_closes_before_it` (each op),
+`.refused_op_is_refused_in_the_end`, `.refused_op_wait_ends_for_a_caught_note`,
+`.refused_flush_gives_up_its_place`.
+
 ## ENFILE crosses the walk by value (FT-2, 2026-11-30)
 
 A walk the client refuses with `-P9_E_NFILE` (a session's fid table full of bound fids,
@@ -330,7 +356,10 @@ fd would and no mapper reads another's rendering (round 31 F1). A Haul or
 host-share export, which never latches, still maps and executes, unshared.
 An open that can stage answers no on any session (vote M29; **A holder's
 mappings are private**, below).
-`dev9p.content_versioned_follows_latch` holds the answer to the latch. The wire
+`dev9p.content_versioned_follows_latch` holds the answer to the latch.
+`dev9p_stored` ([[sub-kernel-dev]] `stored`) asks the same latch, of a plain file only
+(`qid.type` 0), and does not ask whether the open can stage: a holder's bytes are no less
+stored. `dev9p.stored_is_a_plain_versioned_file`. The wire
 qid's append bit reaches the Spoor as `QTAPPEND` (round 31 F5), so both mapping
 cores refuse a Plan 9 server's append-only file; `dev9p.qid_type_from_wire` pins
 the translation.
@@ -561,7 +590,11 @@ thread-local errno state is introduced.
    — RETRIES UNSHIFTED at the original offset and returns that verbatim,
    because a single Rread may legitimately short-return mid-file and
    returning 0 manufactured a false mid-file EOF (the D44-F1 P1:
-   zero-filled REVENANT text pages).
+   zero-filled REVENANT text pages). A read of more than one message carries is
+   cut to whole pages (31 of them, of 131061 bytes): a user's read goes on
+   after a short answer, and its rest of a few bytes would take a wire read by
+   itself, fill no page, and leave the hole for good, as the next call starts
+   behind it (B-3k audit R3K-4; `dev9p.read_past_a_message_fills_pages`).
 
 ### write, fsync, wstat_native
 

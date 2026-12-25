@@ -257,7 +257,7 @@ static bool refuse_this(const struct kmem_cache *c) {
     if (!name || current_thread() != g_refuse_thread) return false;
     const char *a = name, *b = c->name;
     while (*a && *a == *b) { a++; b++; }
-    if (*a != *b) return false;
+    if (*a || (*b && *b != '-')) return false;
     if (g_refuse_skip) { g_refuse_skip--; return false; }
     g_refuse_fired = true;
     __atomic_store_n(&g_refuse_name, NULL, __ATOMIC_RELEASE);
@@ -440,6 +440,23 @@ void *kmalloc(size_t n, unsigned flags) {
     struct page *p = alloc_pages(order, flags);
     if (!p) return NULL;
     return pa_to_kva(page_to_pa(p));
+}
+
+static unsigned kmalloc_user_order(size_t n) {
+    if (n == 0 || n > (~(size_t)0) - (PAGE_SIZE - 1)) return MAX_ORDER + 1u;
+    return (unsigned)ceil_log2_u64((u64)((n + PAGE_SIZE - 1) >> PAGE_SHIFT));
+}
+
+u32 kmalloc_user_pages(size_t n) {
+    unsigned order = kmalloc_user_order(n);
+    return order > MAX_ORDER ? 0 : 1u << order;
+}
+
+void *kmalloc_user(size_t n, bool exempt) {
+    unsigned order = kmalloc_user_order(n);
+    if (order > MAX_ORDER) return NULL;
+    struct page *p = alloc_user_pages(order, 0, exempt);
+    return p ? pa_to_kva(page_to_pa(p)) : NULL;
 }
 
 void *kzalloc(size_t n, unsigned flags) {

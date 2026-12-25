@@ -161,6 +161,19 @@ pub const E_NOSYS: u32 = 38;
 pub const E_TIMEDOUT: u32 = 110; // POSIX ETIMEDOUT (a connect that got no SYN-ACK)
 pub const E_CONNREFUSED: u32 = 111; // POSIX ECONNREFUSED (a connect RST/reset)
 pub const E_PIPE: u32 = 32;
+pub const E_DESTADDRREQ: u32 = 89;
+pub const E_MSGSIZE: u32 = 90;
+pub const E_AFNOSUPPORT: u32 = 97;
+pub const E_ADDRINUSE: u32 = 98;
+pub const E_ADDRNOTAVAIL: u32 = 99;
+pub const E_NETUNREACH: u32 = 101;
+pub const E_CONNABORTED: u32 = 103;
+pub const E_CONNRESET: u32 = 104;
+pub const E_NOBUFS: u32 = 105;
+pub const E_ISCONN: u32 = 106;
+pub const E_NOTCONN: u32 = 107;
+pub const E_HOSTUNREACH: u32 = 113;
+pub const E_ALREADY: u32 = 114;
 /// ESTALE: the file a fid named has died. A client reads this one by value: the kernel reads a
 /// server's `E_BADF` as EIO, which a client cannot tell from a lost link (docs/ERRORS.md).
 pub const E_STALE: u32 = 116;
@@ -1409,14 +1422,20 @@ pub enum ReadyAnswer {
 /// so an arm sent after the file became ready is answered at once: the kernel's
 /// snapshot may predate the rise, and an arm that waited for a later one would
 /// park its poller on readiness that already happened. A refused offset is not
-/// evaluated at all.
+/// evaluated at all. `P9_DATA_READY` only says that this is a readiness Tread,
+/// which the caller knows by now. `P9_DATA_NOWAIT`, which the kernel sets on every
+/// request of a descriptor that does not wait, makes a snapshot of it. Without
+/// `P9_DATA_READY` beside it the mask is not there: the kernel took the offset for the
+/// cursor of such a descriptor. That is refused, or it would always say "not ready".
 pub fn ready_answer(
     offset: u64,
     count: u32,
     msize: u32,
     level: impl FnOnce(u16) -> u16,
 ) -> ReadyAnswer {
-    if offset & !(P9_POLL_MASK | P9_POLL_SNAPSHOT) != 0 {
+    let now = P9_POLL_SNAPSHOT | P9_DATA_NOWAIT;
+    let lost = offset & (P9_DATA_NOWAIT | P9_DATA_READY) == P9_DATA_NOWAIT;
+    if lost || offset & !(P9_POLL_MASK | now | P9_DATA_READY) != 0 {
         return ReadyAnswer::Refuse(E_INVAL);
     }
     let mask = (offset & P9_POLL_MASK) as u16;
@@ -1425,16 +1444,125 @@ pub fn ready_answer(
         .min(count as usize)
         .min(4);
     let revents = level(mask);
-    if revents != 0 || offset & P9_POLL_SNAPSHOT != 0 {
+    if revents != 0 || offset & now != 0 {
         ReadyAnswer::Reply { revents, len }
     } else {
         ReadyAnswer::Defer { mask, len }
     }
 }
 
+/// What the offset of a Tread or Twrite on a conversation's `data` file asks for
+/// (NET-DESIGN 3.5). Below these bits it is the cursor of whoever reads, which a
+/// conversation has no use for. `P9_DATA_ASK` alone asks for nothing: the kernel
+/// refuses a file that is no conversation for any of them.
+pub const P9_DATA_ASK: u64 = 1 << 58;
+pub const P9_DATA_NOWAIT: u64 = 1 << 59;
+pub const P9_DATA_PEEK: u64 = 1 << 60;
+pub const P9_DATA_ADDR: u64 = 1 << 61;
+pub const P9_DATA_READY: u64 = 1 << 62;
+/// Beside `P9_DATA_ASK`: see [`DataAsk::rest`].
+pub const P9_DATA_REST: u64 = 1 << 57;
+/// Beside `P9_DATA_ASK`, on a read: see [`DataAsk::ends`].
+pub const P9_DATA_ENDS: u64 = 1 << 56;
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+pub struct DataAsk {
+    /// The address header stands before the datagram.
+    pub addr: bool,
+    /// A read that takes nothing.
+    pub peek: bool,
+    /// `EAGAIN` where the request would wait.
+    pub nowait: bool,
+    /// What goes on with a write or a read that moved bytes already: its caller is told of
+    /// those and not of what stops the rest, so the error that stands goes on standing.
+    pub rest: bool,
+    /// A read of the conversation's two ends, as the address header alone.
+    pub ends: bool,
+}
+
+/// `None` for an offset that asks for something this server does not know, which
+/// is refused: a bit of a later version must never pass for a cursor.
+pub fn data_ask(offset: u64) -> Option<DataAsk> {
+    const KNOWN: u64 =
+        P9_DATA_ASK | P9_DATA_NOWAIT | P9_DATA_PEEK | P9_DATA_ADDR | P9_DATA_REST | P9_DATA_ENDS;
+    if offset < P9_DATA_ASK {
+        return Some(DataAsk::default());
+    }
+    (offset & !KNOWN == 0).then_some(DataAsk {
+        addr: offset & P9_DATA_ADDR != 0,
+        peek: offset & P9_DATA_PEEK != 0,
+        nowait: offset & P9_DATA_NOWAIT != 0,
+        rest: offset & P9_DATA_REST != 0,
+        ends: offset & P9_DATA_ENDS != 0,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_data_offset_is_a_cursor_or_a_known_question() {
+        let plain = DataAsk::default();
+        assert_eq!(data_ask(0), Some(plain));
+        assert_eq!(data_ask(P9_DATA_ASK - 1), Some(plain));
+        assert_eq!(data_ask(P9_DATA_ASK), Some(plain));
+        assert_eq!(
+            data_ask(P9_DATA_ASK | P9_DATA_NOWAIT),
+            Some(DataAsk {
+                nowait: true,
+                ..plain
+            })
+        );
+        assert_eq!(
+            data_ask(P9_DATA_ADDR | P9_DATA_PEEK | P9_DATA_NOWAIT),
+            Some(DataAsk {
+                addr: true,
+                peek: true,
+                nowait: true,
+                ..plain
+            })
+        );
+        assert_eq!(
+            data_ask(P9_DATA_ADDR),
+            Some(DataAsk {
+                addr: true,
+                ..plain
+            })
+        );
+        assert_eq!(
+            data_ask(P9_DATA_PEEK),
+            Some(DataAsk {
+                peek: true,
+                ..plain
+            })
+        );
+        assert_eq!(
+            data_ask(P9_DATA_NOWAIT),
+            Some(DataAsk {
+                nowait: true,
+                ..plain
+            })
+        );
+        assert_eq!(
+            data_ask(P9_DATA_ASK | P9_DATA_REST),
+            Some(DataAsk {
+                rest: true,
+                ..plain
+            })
+        );
+        // Alone it lies among the cursors.
+        assert_eq!(data_ask(P9_DATA_REST), Some(plain));
+        for bad in [
+            P9_DATA_ADDR | 1,
+            P9_DATA_ASK | 1,
+            P9_DATA_READY,
+            P9_DATA_READY | P9_DATA_ADDR,
+            1 << 63,
+        ] {
+            assert_eq!(data_ask(bad), None, "{bad:#x}");
+        }
+    }
 
     // A framed message: the common header, `body`, the size back-patched.
     fn frame(mtype: u8, tag: u16, body: &[u8], out: &mut [u8]) -> usize {
@@ -1870,6 +1998,28 @@ mod tests {
         assert_eq!(n, P9_HDR_LEN + P9_RGETATTR_BODY_LEN);
     }
 
+    // The offset marks are the kernel's too, bit for bit.
+    #[test]
+    fn the_data_offset_marks_are_the_kernels() {
+        let h = include_str!("../../../../kernel/include/thylacine/9p_wire.h");
+        for (name, ours) in [
+            ("P9_DATA_ASK", P9_DATA_ASK),
+            ("P9_DATA_NOWAIT", P9_DATA_NOWAIT),
+            ("P9_DATA_PEEK", P9_DATA_PEEK),
+            ("P9_DATA_ADDR", P9_DATA_ADDR),
+            ("P9_DATA_READY", P9_DATA_READY),
+            ("P9_DATA_REST", P9_DATA_REST),
+            ("P9_DATA_ENDS", P9_DATA_ENDS),
+        ] {
+            let bit: Option<u32> = h.lines().find_map(|l| {
+                let rest = l.strip_prefix("#define ")?.strip_prefix(name)?;
+                let shift = rest.trim_start().strip_prefix("(1ull << ")?;
+                shift.split(')').next()?.parse().ok()
+            });
+            assert_eq!(bit.map(|b| 1u64 << b), Some(ours), "{name}");
+        }
+    }
+
     // Every message number this crate names is the kernel's: read against the wire enum the
     // kernel's client sends (kernel/include/thylacine/9p_wire.h), so neither can move alone.
     // Tauth/Rauth, which the kernel never sends, are 9P2000's.
@@ -2132,6 +2282,8 @@ mod tests {
             1 << 32 | POLLIN as u64,
             1 << 63,
             u64::MAX,
+            // The kernel's word for a descriptor that does not wait, and no mask.
+            P9_DATA_NOWAIT,
         ];
         for off in offsets {
             let mut evaluated = false;
@@ -2142,15 +2294,14 @@ mod tests {
             assert_eq!(a, ReadyAnswer::Refuse(E_INVAL), "offset {off:#x}");
             assert!(!evaluated, "offset {off:#x}");
         }
-        // One variable away: the snapshot bit alone is part of the protocol.
-        let a = ready_answer(P9_POLL_SNAPSHOT | POLLOUT as u64, 4, MSIZE, |m| m);
-        assert_eq!(
-            a,
-            ReadyAnswer::Reply {
-                revents: POLLOUT,
-                len: 4
+        // One variable away: these bits alone are part of the protocol, and both of them
+        // are answered at once.
+        for now in [P9_POLL_SNAPSHOT, P9_DATA_READY | P9_DATA_NOWAIT] {
+            for revents in [0, POLLOUT] {
+                let a = ready_answer(now | POLLOUT as u64, 4, MSIZE, |_| revents);
+                assert_eq!(a, ReadyAnswer::Reply { revents, len: 4 });
             }
-        );
+        }
     }
 
     #[test]

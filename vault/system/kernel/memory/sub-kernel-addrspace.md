@@ -94,7 +94,10 @@ ALLOCATION and tags the head page `PG_USER`, and `free_pages` -- the one place
 a page can leave -- returns the charge, whoever frees it. This file's counters
 keep the HOLDER reading under the space's cap: `addrspace_charge_pages` and
 `_uncharge_pages` are per-space only (the CAS loops and the clamp unchanged), a
-COW-shared page is charged to both sharers and a fork is bounded by the cap,
+COW-shared page is charged to both sharers and a fork is bounded by the cap
+(an executable segment, one eager block that parent and child map, as well: `clone_one_vma`
+charges the child for the whole block, with the first of its pieces, but for the kernel's own
+clock page, refuses a block that a share's guest or an I/O ring writes past the mapping, and marks the mapping `VMA_FLAG_WHOLE`: detaching the last of them gives the block back, [[sub-kernel-burrow]]),
 which is the Linux memcg shape; and `addrspace_charge_table` /
 `addrspace_uncharge_table` are the same pair for a page table, with
 `pgtable_pages` beside `page_count` as telemetry, and `addrspace_charge_file`
@@ -633,7 +636,9 @@ What a change must re-establish:
 
 ## Tests
 
-`kernel/test/test_addrspace.c` — `addrspace.alloc_shape` (a fresh space has
+`kernel/test/test_addrspace.c` — `addrspace.a_block_goes_back_with_the_last_mapping` (a sealed block in three pieces, its
+payer, four children and a grandchild: who gets what back and when) and
+`addrspace.a_region_shared_out_is_paid_for_to_the_last`; `addrspace.alloc_shape` (a fresh space has
 `ref == 1` and an empty VMA list), `addrspace.refcount` (ref/unref arithmetic;
 the last drop frees), `addrspace.kproc_has_none` (kproc's `as` stays NULL),
 `addrspace.charge_helpers_refuse_without_as` (the six I-32 operations fail

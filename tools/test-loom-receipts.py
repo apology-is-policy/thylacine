@@ -32,6 +32,7 @@ MUTANTS=[
  ('always-more','(c->more?LOOM_CQE_MORE:0)','LOOM_CQE_MORE','single-shot terminal and payload share one CQE'),
  ('missing-clear','        r[idx] = (struct loom_service_buffer_receipt){0};','        (void)r;','nonleased CQE clears old receipt'),
  ('false-buffer','    if (flags & LOOM_CQE_SERVICE_BUFFER) return -1;','    (void)flags;','untyped publication cannot mint buffer flag'),
+ ('ring-unmarked','    burrow_note_written_past(r);','    (void)r;',"a ring's pages are written past any mapping of them"),
  ('short-receipts','cq_entries * (u32)sizeof(struct loom_service_buffer_receipt)','cq_entries * 16u','receipt geometry bounded aligned'),
 ]
 def main():

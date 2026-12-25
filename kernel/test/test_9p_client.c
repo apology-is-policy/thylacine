@@ -2398,11 +2398,18 @@ static void loom_install_test_buf(struct Loom *l, u32 idx, u32 len,
 // canonical_responder.
 static u8  g_loom_wcap[64];
 static u32 g_loom_wcap_len;
+static u32 g_loom_wcap_n;                  // Treads and Twrites
+static u64 g_loom_wcap_off;                // the last one's offset
 static int loom_write_capture_responder(void *ctx, const u8 *req, size_t req_len,
                                         u8 *resp, size_t cap) {
     u32 size; u8 type; u16 tag;
-    if (p9_peek_header(req, req_len, &size, &type, &tag) >= 0 && type == P9_TWRITE &&
-        req_len >= P9_HDR_LEN + 16) {
+    bool any = p9_peek_header(req, req_len, &size, &type, &tag) >= 0;
+    if (any && (type == P9_TREAD || type == P9_TWRITE) && req_len >= P9_HDR_LEN + 16) {
+        g_loom_wcap_n++;
+        g_loom_wcap_off = 0;
+        for (u32 i = 0; i < 8; i++) g_loom_wcap_off |= (u64)req[P9_HDR_LEN + 4 + i] << (8 * i);
+    }
+    if (any && type == P9_TWRITE && req_len >= P9_HDR_LEN + 16) {
         u32 count = (u32)req[P9_HDR_LEN + 12] | ((u32)req[P9_HDR_LEN + 13] << 8)
                   | ((u32)req[P9_HDR_LEN + 14] << 16) | ((u32)req[P9_HDR_LEN + 15] << 24);
         u32 nn = count > (u32)sizeof(g_loom_wcap) ? (u32)sizeof(g_loom_wcap) : count;
@@ -2617,6 +2624,70 @@ void test_9p_client_loom_write_e2e(void) {
     TEST_EXPECT_EQ((u64)l->async_inflight, (u64)0, "op reaped");
     TEST_EXPECT_EQ(burrow_handle_count(b), hc0, "op buffer pin balanced");
 
+    burrow_unref(b);
+    loom_unref(l);
+    p9_client_destroy(fx_client());
+    p9_loopback_destroy(&g_loopback);
+}
+
+// An offset mark asks something of a conversation (K-F3). To a file it would be a
+// position 2^58 bytes in, so an op on one is refused before anything is sent, as
+// the synchronous calls refuse it; to a conversation it goes out as it is.
+void test_9p_client_loom_marked_offset(void) {
+    int rc = p9_loopback_init(&g_loopback, g_loopback_resp, sizeof(g_loopback_resp),
+                              loom_write_capture_responder, NULL);
+    TEST_EXPECT_EQ(rc, 0, "loopback init (capture responder)");
+    rc = p9_client_init(fx_client(), /*root_fid=*/0, /*msize=*/8192,
+                        p9_loopback_ops_for(&g_loopback), g_recv_buf, sizeof(g_recv_buf));
+    TEST_EXPECT_EQ(rc, 0, "client init");
+    const u8 uname[] = {'r','o','o','t'};
+    const u8 aname[] = {'/'};
+    TEST_EXPECT_EQ(p9_client_handshake(fx_client(), uname, sizeof(uname), aname, sizeof(aname), 0),
+                   0, "handshake");
+    struct Spoor *sp = dev9p_attach_client(fx_client(), 0);
+    TEST_ASSERT(sp != NULL, "dev9p_attach_client");
+    struct Loom *l = loom_create(8, 32, false);
+    TEST_ASSERT(l != NULL, "loom_create");
+    rights_t rt = RIGHT_READ | RIGHT_WRITE;
+    TEST_ASSERT(loom_register_handles(l, &sp, &rt, 1) == 0, "register dev9p handle");
+    struct Burrow *b; u8 *bkva;
+    loom_install_test_buf(l, 0, PAGE_SIZE, &b, &bkva);
+    struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    struct loom_cqe *cqes = (struct loom_cqe *)(l->ring_kva + l->cqe_off);
+
+    static const struct { bool conv; u64 off; s32 err; } leg[] = {
+        { false, P9_DATA_ASK,             -T_E_NOTSOCK },
+        { false, P9_DATA_ADDR,            -T_E_NOTSOCK },
+        { false, P9_DATA_ASK - 6u,        0 },
+        { false, (u64)INT64_MAX - 5u,     -T_E_INVAL },
+        { true,  P9_DATA_ASK,             0 },
+        { true,  P9_DATA_ADDR,            0 },
+        { true,  1ull << 63,              -T_E_INVAL },
+    };
+    const u8 type0 = sp->qid.type;
+    u32 done = 0;
+    for (u32 i = 0; i < sizeof(leg) / sizeof(leg[0]); i++)
+        for (u32 w = 0; w < 2; w++) {
+            sp->qid.type  = leg[i].conv ? (u8)(type0 | QTPOLL) : (u8)(type0 & ~QTPOLL);
+            g_loom_wcap_n = 0;
+            cl_stage_rw(l, done % 8u, w ? LOOM_OP_WRITE : LOOM_OP_READ, /*handle=*/0, leg[i].off,
+                        /*count=*/6, /*bidx=*/0, /*buf_off=*/0, 0xF00D0000ull + done);
+            __atomic_store_n(&h->sq_tail, done + 1u, __ATOMIC_RELEASE);
+            int n = loom_enter(l, 1, done + 1u, 0);
+            s64 got = cqes[done].result;
+            done++;
+            TEST_EXPECT_EQ(n, 1, "one SQE consumed");
+            if (leg[i].err != 0) {
+                TEST_EXPECT_EQ(got, (s64)leg[i].err, "refused as the synchronous call refuses it");
+                TEST_EXPECT_EQ(g_loom_wcap_n, 0u, "with nothing sent");
+            } else {
+                TEST_ASSERT(got >= 0, "served");
+                TEST_EXPECT_EQ(g_loom_wcap_n, 1u, "with one request");
+                TEST_EXPECT_EQ(g_loom_wcap_off, leg[i].off, "at the offset the op names");
+            }
+        }
+    sp->qid.type = type0;
+    TEST_EXPECT_EQ((u64)l->async_inflight, (u64)0, "every op reaped");
     burrow_unref(b);
     loom_unref(l);
     p9_client_destroy(fx_client());
@@ -2863,6 +2934,17 @@ void test_9p_client_loom_weft_write_e2e(void) {
     TEST_EXPECT_EQ(n, 1, "the second SQE consumed");
     TEST_EXPECT_EQ((u64)(s64)cqes[1].result, (u64)512,
                    "an Rweftio past the op is held to the op");
+    TEST_EXPECT_EQ((u64)l->async_inflight, (u64)0, "op reaped");
+
+    // A Tweftio has no room for a mark: a marked request takes the byte path.
+    g_weft_req_type = 0;
+    sp->qid.type |= QTPOLL;
+    cl_stage_rw(l, 2, LOOM_OP_WRITE, /*handle=*/0, P9_DATA_ADDR, /*count=*/512,
+                /*bidx=*/0, /*buf_off=*/poff, 0xF00DF00D00000202ULL);
+    __atomic_store_n(&h->sq_tail, 3u, __ATOMIC_RELEASE);
+    n = loom_enter(l, 1, /*min_complete=*/3, 0);
+    TEST_EXPECT_EQ(n, 1, "the third SQE consumed");
+    TEST_ASSERT(g_weft_req_type != P9_TWEFTIO, "and no Tweftio sent");
     TEST_EXPECT_EQ((u64)l->async_inflight, (u64)0, "op reaped");
 
     burrow_unref(ringb);

@@ -24,6 +24,9 @@
 #include <thylacine/vma.h>
 #include <thylacine/waterhole.h>
 
+#include <thylacine/vivarium.h>
+
+#include "../../arch/arm64/exception.h"
 #include "../../arch/arm64/mmu.h"
 #include "../../arch/arm64/uaccess.h"
 #include "../../mm/slub.h"
@@ -154,6 +157,73 @@ void test_waterhole_bytes_at_offsets(void) {
     TEST_EXPECT_EQ(far, (s64)-T_E_NOSPC, "nor does one far past it");
     TEST_EXPECT_EQ(eof, (s64)0, "a read there is the end of the file");
     TEST_ASSERT(ro >= 0 && row == -T_E_BADF && ror == 1, "a read-only handle reads and does not write");
+}
+
+// A read longer than a stage goes on to the end: the bytes are there and nothing waits.
+// By a buffer, at an offset, and by a Linux vector, whose end is in the second step.
+#define WL_SIZE ((u64)SYS_RW_MAX + 2u * PAGE_SIZE + 5u)
+#define WL_ROOM ((u64)SYS_RW_MAX + 4u * PAGE_SIZE)
+struct wlr { struct Proc *p; hidx_t h; u64 va; s64 rd, eof, at, vec; u32 ends; bool in; };
+static struct wlr g_wlr;
+
+static s64 wl_call(u64 nr, u64 a, u64 b, u64 c) {
+    struct exception_context x;
+    for (int i = 0; i < 31; i++) x.regs[i] = 0;
+    x.regs[0] = a;
+    x.regs[1] = b;
+    x.regs[2] = c;
+    x.regs[8] = nr;
+    TEST_SYSCALL_DISPATCH(&x);
+    return (s64)x.regs[0];
+}
+
+static bool wl_ends(void) {
+    u8 mid[2] = { 0, 0 }, end = 0, z[2] = { 0, 0 };
+    bool ok = uaccess_copy_in(mid, g_wlr.va + SYS_RW_MAX - 1u, 2) == 0 &&
+              uaccess_copy_in(&end, g_wlr.va + WL_SIZE - 1u, 1) == 0;
+    ok = ok && mid[0] == 0xA1 && mid[1] == 0xA2 && end == 0xA3;
+    return ok && uaccess_copy_out(g_wlr.va + SYS_RW_MAX - 1u, z, 2) == 0 &&
+           uaccess_copy_out(g_wlr.va + WL_SIZE - 1u, z, 1) == 0;
+}
+static long wl_legs(void *arg) {
+    (void)arg;
+    g_wlr.in   = test_user_pages_in(g_wlr.va, WL_ROOM);
+    g_wlr.rd   = sys_read_staged(g_wlr.p, g_wlr.h, g_wlr.va, WL_ROOM, false, 0);
+    g_wlr.ends = wl_ends();
+    g_wlr.eof  = sys_read_staged(g_wlr.p, g_wlr.h, g_wlr.va, WL_SIZE, false, 0);
+    g_wlr.at   = sys_read_staged(g_wlr.p, g_wlr.h, g_wlr.va, WL_SIZE, true, 0);
+    g_wlr.ends += wl_ends();
+    const struct { u64 base, len; } iov[2] = { { g_wlr.va, SYS_RW_MAX - 100u },
+                                               { g_wlr.va + SYS_RW_MAX - 100u, WL_SIZE } };
+    const u64 at = g_wlr.va + WL_ROOM - 128u;
+    g_wlr.in = g_wlr.in && uaccess_copy_out(at, iov, sizeof(iov)) == 0 &&
+              wl_call(SYS_LSEEK, (u64)g_wlr.h, 0, T_SEEK_SET) == 0;
+    g_wlr.p->phenotype = PHENO_LINUX;
+    g_wlr.vec          = wl_call(VIV_LINUX_READV, (u64)g_wlr.h, at, 2);
+    g_wlr.p->phenotype = PHENO_NATIVE;
+    g_wlr.ends += wl_ends();
+    return 0;
+}
+
+void test_waterhole_a_long_read_is_whole(void) {
+    struct Proc *p = test_caught_proc(/*linux_pheno=*/false);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    static const u8 mark[3] = { 0xA1, 0xA2, 0xA3 };
+    g_wlr = (struct wlr){ .p = p, .va = test_user_pages(p, WL_ROOM) };
+    s64  h    = sys_waterhole_for_proc(p, WL_SIZE, 0);
+    bool made = g_wlr.va != 0 && h >= 0 &&
+                sys_pwrite_for_proc(p, (hidx_t)h, mark, 2, (s64)SYS_RW_MAX - 1) == 2 &&
+                sys_pwrite_for_proc(p, (hidx_t)h, mark + 2, 1, (s64)WL_SIZE - 1) == 1;
+    g_wlr.h = (hidx_t)h;
+    struct test_caught_leg leg = test_caught_run(made ? p : NULL, wl_legs, NULL, NULL, NULL, false);
+    test_caught_proc_free(p, &leg);
+
+    TEST_ASSERT(made && leg.joined && g_wlr.in, "a waterhole with three marks, and pages to read it into");
+    TEST_EXPECT_EQ(g_wlr.rd, (s64)WL_SIZE, "one read is all of it");
+    TEST_EXPECT_EQ(g_wlr.eof, 0ll, "and stands at its end");
+    TEST_EXPECT_EQ(g_wlr.at, (s64)WL_SIZE, "at an offset too");
+    TEST_EXPECT_EQ(g_wlr.vec, (s64)WL_SIZE, "and by a vector");
+    TEST_EXPECT_EQ(g_wlr.ends, 3u, "each with the bytes around the step and the last");
 }
 
 void test_waterhole_size_is_set_once(void) {

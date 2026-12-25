@@ -361,6 +361,37 @@ static int mem_contains(const unsigned char *hay, size_t hlen,
     return 0;
 }
 
+#if THYLA_BOOT_PROBES
+// Is what a conversation's `ctl` told a number? netd gives them in turn, from 1.
+static int net_is_number(const unsigned char *b, long n) {
+    if (n < 1 || n > 8 || b[0] == '0') return 0;
+    for (long i = 0; i < n; i++)
+        if (b[i] < '0' || b[i] > '9') return 0;
+    return 1;
+}
+
+// Open /net/<proto>/<number><file>, or the directory itself for an empty file.
+static long net_open(const char *proto, const unsigned char *num, long nlen,
+                     const char *file, unsigned omode) {
+    char   path[32];
+    size_t n = 0;
+    for (const char *p = "/net/"; *p; p++) path[n++] = *p;
+    for (; *proto; proto++) path[n++] = *proto;
+    path[n++] = '/';
+    for (long i = 0; i < nlen; i++) path[n++] = (char)num[i];
+    for (; *file; file++) path[n++] = *file;
+    return t_open(T_WALK_OPEN_FROM_ROOT, path, n, omode);
+}
+
+// 1 if the conversation is gone: its last clunk frees it, and a lost reference keeps it.
+static int net_is_gone(const char *proto, const unsigned char *num, long nlen) {
+    long d = net_open(proto, num, nlen, "", T_OREAD);
+    if (d < 0) return 1;
+    (void)t_close(d);
+    return 0;
+}
+#endif
+
 // =============================================================================
 // corvus wire helpers — CORVUS-DESIGN.md §6.4 binary frames over a
 // single /srv/corvus connection handle.
@@ -6668,27 +6699,42 @@ static int probe100_errno(void) {
     return bad ? -1 : 0;
 }
 
-// CF-3 A+B always-run regression: bulk byte-I/O through the two-tier
-// syscall bounce + uaccess_copy_in/out + the 9P client payload clamp, on
-// the BULK-negotiated FS mount (CF-3 B: stratumd posts /srv/stratum-fs
-// with the DMSRVBULK ring class, so the kernel client proposes -- and
-// stratumd's STM_9P_MSIZE_DEFAULT accepts -- a 128 KiB msize). The
-// 160 KiB pattern crosses the EXACT clamp boundary of the negotiated
-// session (the audit-F3 discipline, moved up from the CF-3 A 40 KiB /
-// 32 KiB-msize shape): the first t_write is clamped by the syscall tier
-// to SYS_RW_MAX (131072) and then by the Twrite payload bound to
-// EXACTLY 131072 - 23 = 131049 -- so asserting the exact count IS the
-// end-to-end proof that the 128 KiB msize negotiated (a fallback to the
-// old 32 KiB class would return 32745 here and fail loudly). The first
-// t_read is likewise exactly msize - 11 = 131061. Byte-verify
-// everything + a 4 KiB t_pread cross-check (stack tier + positioned
-// path). Boot-fatal.
+// CF-3 A+B always-run regression: bulk byte-I/O through the syscall stage and the
+// 9P client's payload clamp, on the FS mount whose service has the bulk ring class
+// (CF-3 B: DMSRVBULK, a 128 KiB msize proposed and by stratumd accepted). 160 KiB is
+// more than one step of the call and more than one message, so it goes in several of
+// each, and the FIRST call of either kind has all of it: a write goes on until
+// everything is taken, and so does a read of a stored file. The counts therefore say
+// nothing of the message size, and /ctl/9p-sessions has the one in force: a session
+// that fell back to the 32 KiB class shows it there. Byte-verify everything, and a
+// 4 KiB t_pread beside it (the frame's stage, positioned). Boot-fatal.
+static int cf3_msize_is_bulk(void) {
+    static unsigned char rows[4096];
+    static const char head[] = "sess srv id=", tail[] = " msize=131072 ";
+    char want[64], nb[24];
+    size_t w = 0;
+    // The kernel names a session made over /srv "srv", by the pid that opened it.
+    const char *pid = itoa_dec(t_getpid(), nb, sizeof(nb));
+    for (size_t i = 0; head[i]; i++) want[w++] = head[i];
+    for (size_t i = 0; pid[i]; i++) want[w++] = pid[i];
+    for (size_t i = 0; tail[i]; i++) want[w++] = tail[i];
+    want[w] = '\0';
+    long fd = t_open(T_WALK_OPEN_FROM_ROOT, "/ctl/9p-sessions", 16, T_OREAD);
+    long n  = fd >= 0 ? t_read(fd, rows, sizeof(rows) - 1) : fd;
+    if (fd >= 0) (void)t_close(fd);
+    if (n > 0 && mem_contains(rows, (size_t)n, want, w)) return 1;
+    t_putstr("joey: cf3-bulk wants a row \"");
+    t_putstr(want);
+    t_putstr("\"; /ctl/9p-sessions rc=");
+    t_putstr(itoa_dec(n, nb, sizeof(nb)));
+    t_putstr("\n");
+    if (n > 0) { rows[n] = '\0'; t_putstr((const char *)rows); }
+    return 0;
+}
 static int probe_cf3_bulk_io(void) {
     char nb[24];
     static const char nm[] = "cf3-bulk-probe";
     enum { CF3_LEN = 163840 };                 /* 160 KiB */
-    enum { CF3_W0  = 131049 };                 /* min(SYS_RW_MAX, msize) - 23 */
-    enum { CF3_R0  = 131061 };                 /* min(SYS_RW_MAX, msize) - 11 */
     static unsigned char pat[CF3_LEN];
     static unsigned char rdb[CF3_LEN];
     for (unsigned int i = 0; i < sizeof(pat); i++)
@@ -6718,13 +6764,7 @@ static int probe_cf3_bulk_io(void) {
             if (w <= 0) { bad = 1; break; }
             off += (unsigned long)w;
         }
-        // The first call must be EXACTLY the bulk-session Twrite payload
-        // max: the syscall tier clamps 160 KiB -> SYS_RW_MAX, the 9P clamp
-        // then returns SHORT at msize - 23. The exact value pins the
-        // NEGOTIATED 128 KiB msize end to end -- a fallback to the 32 KiB
-        // class reads 32745 here; a wrong clamp EIOs (the audit-F3
-        // cascade). Boot-fatal either way.
-        if (wn0 != (long)CF3_W0) bad = 1;
+        if (wn0 != (long)CF3_LEN) bad = 1;
     }
     (void)t_close(fd);
     long rfd = t_open(pd, nm, sizeof(nm) - 1, T_OREAD);
@@ -6737,7 +6777,7 @@ static int probe_cf3_bulk_io(void) {
             if (g <= 0) { bad = 2; break; }
             off += (unsigned long)g;
         }
-        if (got0 != (long)CF3_R0) bad = 2;   // the exact bulk Rread payload max
+        if (got0 != (long)CF3_LEN) bad = 2;
         if (!bad) {
             for (unsigned int i = 0; i < sizeof(pat); i++)
                 if (rdb[i] != pat[i]) { bad = 3; break; }
@@ -6753,6 +6793,7 @@ static int probe_cf3_bulk_io(void) {
     } else if (rfd < 0) {
         bad = 6;
     }
+    if (!bad && !cf3_msize_is_bulk()) bad = 7;
     if (rfd >= 0) (void)t_close(rfd);
     (void)t_unlink(pd, nm, sizeof(nm) - 1, 0);
     (void)t_close(pd);
@@ -6766,11 +6807,7 @@ static int probe_cf3_bulk_io(void) {
         t_putstr("\n");
         return -1;
     }
-    t_putstr("joey: cf3-bulk OK (160 KiB round-trip on the 128 KiB-msize mount; first write ");
-    t_putstr(itoa_dec(wn0, nb, sizeof(nb)));
-    t_putstr(" first read ");
-    t_putstr(itoa_dec(got0, nb, sizeof(nb)));
-    t_putstr(" bytes; clamp short, bytes verified)\n");
+    t_putstr("joey: cf3-bulk OK (160 KiB in one write and one read on the 128 KiB-msize mount, bytes verified)\n");
     return 0;
 }
 
@@ -10718,7 +10755,7 @@ static int joey_main(void) {
 
                         // (b) open /net/tcp/clone ORDWR -> MINTS connection N; the
                         //     fid rebinds onto its ctl (Plan 9 clone idiom), so it
-                        //     reads N and writes verbs. A fresh netd hands out 0.
+                        //     reads N and writes verbs.
                         unsigned char nb[16];
                         long cl = t_open(T_WALK_OPEN_FROM_ROOT, "/net/tcp/clone",
                                          14, T_ORDWR);
@@ -10727,24 +10764,23 @@ static int joey_main(void) {
                             return 1;
                         }
                         long nn = t_read(cl, nb, sizeof(nb) - 1);
-                        if (nn != 1 || nb[0] != '0') {
-                            t_putstr("joey: net-2c-2 PROBE clone -> N expected 0 FAILED\n");
+                        if (!net_is_number(nb, nn)) {
+                            t_putstr("joey: net-2c-2 PROBE clone -> N FAILED\n");
                             return 1;
                         }
 
-                        // (c) the /net/tcp/0/ directory is live (a 2nd fid into
+                        // (c) the /net/tcp/N/ directory is live (a 2nd fid into
                         //     it): its ctl reads back the connection number.
-                        long ctl = t_open(T_WALK_OPEN_FROM_ROOT, "/net/tcp/0/ctl",
-                                          14, T_OREAD);
+                        long ctl = net_open("tcp", nb, nn, "/ctl", T_OREAD);
                         unsigned char cb[16];
                         long cn = (ctl >= 0) ? t_read(ctl, cb, sizeof(cb) - 1) : -1;
                         if (ctl >= 0) (void)t_close(ctl);
-                        if (cn != 1 || cb[0] != '0') {
-                            t_putstr("joey: net-2c-2 PROBE read(/net/tcp/0/ctl) FAILED\n");
+                        if (cn != nn || !mem_contains(cb, (size_t)cn, (const char *)nb, (size_t)nn)) {
+                            t_putstr("joey: net-2c-2 PROBE read(/net/tcp/N/ctl) FAILED\n");
                             return 1;
                         }
 
-                        // (d) Treaddir /net/tcp AFTER the clone: the live "0"
+                        // (d) Treaddir /net/tcp AFTER the clone: the live N
                         //     directory is now listed (more bytes than n0).
                         long td1 = t_open(T_WALK_OPEN_FROM_ROOT, "/net/tcp", 8, T_OREAD);
                         long n1 = (td1 >= 0) ? t_readdir(td1, dbuf, sizeof(dbuf)) : -1;
@@ -10754,10 +10790,16 @@ static int joey_main(void) {
                             return 1;
                         }
 
-                        // (e) net-2c-2: drive the live `connect` verb on ctl (cl).
-                        //     smoltcp accepts the active-open synchronously (sets
-                        //     the tuple + SynSent before any wire reply), so the
-                        //     write returns the full count regardless of slirp.
+                        // (e) net-2c-2: `bind` takes a local end, which is then the
+                        //     conversation's whatever becomes of the dial, and
+                        //     `connect` dials from it. The write of a dial is answered
+                        //     at once, before any reply from the wire.
+                        static const char bind[] = "bind 10.0.2.15!0";
+                        if (t_write(cl, bind, sizeof(bind) - 1) !=
+                            (long)(sizeof(bind) - 1)) {
+                            t_putstr("joey: net-2c-2 PROBE ctl bind write FAILED\n");
+                            return 1;
+                        }
                         static const char dial[] = "connect 10.0.2.2!9";
                         long wl = t_write(cl, dial, sizeof(dial) - 1);
                         if (wl != (long)(sizeof(dial) - 1)) {
@@ -10765,35 +10807,32 @@ static int joey_main(void) {
                             return 1;
                         }
 
-                        // (f) `remote` reports the dialed target -- netd records
-                        //     it at connect, so this is deterministic and peer-
-                        //     independent (it does not depend on slirp replying).
+                        // (f) `remote` is empty until the connection stands, which
+                        //     nobody at port 9 makes it do; were somebody there, it
+                        //     would name the target (NET-DESIGN 3.6).
                         unsigned char eb[64];
-                        long rf = t_open(T_WALK_OPEN_FROM_ROOT, "/net/tcp/0/remote",
-                                         17, T_OREAD);
+                        long rf = net_open("tcp", nb, nn, "/remote", T_OREAD);
                         long rl = (rf >= 0) ? t_read(rf, eb, sizeof(eb)) : -1;
                         if (rf >= 0) (void)t_close(rf);
-                        if (rl <= 0 || !mem_contains(eb, (size_t)rl, "10.0.2.2!9", 10)) {
-                            t_putstr("joey: net-2c-2 PROBE remote != 10.0.2.2!9 FAILED\n");
+                        if (rl < 0 || (rl > 0 && !mem_contains(eb, (size_t)rl, "10.0.2.2!9", 10))) {
+                            t_putstr("joey: net-2c-2 PROBE remote of a dial FAILED\n");
                             return 1;
                         }
 
-                        // (g) `local` reports the source address + ephemeral port
-                        //     connect() assigned via the live iface -- proving the
-                        //     smoltcp stack folded into the connection table.
-                        long lf = t_open(T_WALK_OPEN_FROM_ROOT, "/net/tcp/0/local",
-                                         16, T_OREAD);
+                        // (g) `local` reports the leased address and the port that
+                        //     bind found.
+                        long lf = net_open("tcp", nb, nn, "/local", T_OREAD);
                         long ll = (lf >= 0) ? t_read(lf, eb, sizeof(eb)) : -1;
                         if (lf >= 0) (void)t_close(lf);
-                        if (ll <= 0 || !mem_contains(eb, (size_t)ll, "10.0.2.15!", 10)) {
+                        if (ll <= 10 || !mem_contains(eb, (size_t)ll, "10.0.2.15!", 10) ||
+                            mem_contains(eb, (size_t)ll, "!0", 2)) {
                             t_putstr("joey: net-2c-2 PROBE local != 10.0.2.15! FAILED\n");
                             return 1;
                         }
 
                         // (h) `status` reads the live TCP state (exercise only --
                         //     the exact state races slirp's reply, so not asserted).
-                        long stf = t_open(T_WALK_OPEN_FROM_ROOT, "/net/tcp/0/status",
-                                          17, T_OREAD);
+                        long stf = net_open("tcp", nb, nn, "/status", T_OREAD);
                         if (stf >= 0) {
                             (void)t_read(stf, eb, sizeof(eb));
                             (void)t_close(stf);
@@ -10801,19 +10840,21 @@ static int joey_main(void) {
 
                         // (i) the LAST clunk frees N (the only free path): each
                         //     endpoint fid above ref'd + unref'd N, leaving cl the
-                        //     sole holder. Close cl -> N freed; a re-clone REUSES 0
-                        //     (a refcount leak would hand out 1).
+                        //     sole holder. Close cl -> N is gone, and the next clone
+                        //     is not N again: numbers are given in turn.
                         (void)t_close(cl);
+                        int gone = net_is_gone("tcp", nb, nn);
                         long cl2 = t_open(T_WALK_OPEN_FROM_ROOT, "/net/tcp/clone",
                                           14, T_OREAD);
-                        long rn = (cl2 >= 0) ? t_read(cl2, nb, sizeof(nb) - 1) : -1;
+                        long rn = (cl2 >= 0) ? t_read(cl2, cb, sizeof(cb) - 1) : -1;
                         if (cl2 >= 0) (void)t_close(cl2);
-                        if (rn != 1 || nb[0] != '0') {
-                            t_putstr("joey: net-2c-2 PROBE re-clone reuse FAILED\n");
+                        if (!gone || !net_is_number(cb, rn) ||
+                            (rn == nn && mem_contains(cb, (size_t)rn, (const char *)nb, (size_t)nn))) {
+                            t_putstr("joey: net-2c-2 PROBE last clunk frees N FAILED\n");
                             return 1;
                         }
-                        t_putstr("joey: net-2c-2 PROBE OK (clone->0, connect "
-                                 "10.0.2.2!9, local 10.0.2.15!, frees+reuses 0)\n");
+                        t_putstr("joey: net-2c-2 PROBE OK (clone->N, connect "
+                                 "10.0.2.2!9, local 10.0.2.15!, last clunk frees N)\n");
                     }
 
                     // === net-3a: the server side (announce + listen gate) ===
@@ -10827,13 +10868,13 @@ static int joey_main(void) {
                     // path; the deferred-reply + socket-swap mechanism is reasoned
                     // + audited there.
                     {
-                        // (j) clone A -> 0 (the net-2c-2 re-clone freed slot 0).
+                        // (j) clone A.
                         long la = t_open(T_WALK_OPEN_FROM_ROOT, "/net/tcp/clone",
                                          14, T_ORDWR);
                         unsigned char ab[16];
                         long an = (la >= 0) ? t_read(la, ab, sizeof(ab) - 1) : -1;
-                        if (la < 0 || an != 1 || ab[0] != '0') {
-                            t_putstr("joey: net-3a PROBE clone A -> 0 FAILED\n");
+                        if (la < 0 || !net_is_number(ab, an)) {
+                            t_putstr("joey: net-3a PROBE clone A FAILED\n");
                             return 1;
                         }
                         // (k) announce *!7777 -> the socket enters LISTEN.
@@ -10844,8 +10885,7 @@ static int joey_main(void) {
                         }
                         // (l) status reads "Listen" -- the live socket is listening.
                         unsigned char stb[32];
-                        long staf = t_open(T_WALK_OPEN_FROM_ROOT, "/net/tcp/0/status",
-                                           17, T_OREAD);
+                        long staf = net_open("tcp", ab, an, "/status", T_OREAD);
                         long stan = (staf >= 0) ? t_read(staf, stb, sizeof(stb)) : -1;
                         if (staf >= 0) (void)t_close(staf);
                         if (stan <= 0 || !mem_contains(stb, (size_t)stan, "Listen", 6)) {
@@ -10854,32 +10894,31 @@ static int joey_main(void) {
                         }
                         // (m) the `listen` file appears in the connection readdir.
                         unsigned char ddb[256];
-                        long dd = t_open(T_WALK_OPEN_FROM_ROOT, "/net/tcp/0", 10, T_OREAD);
+                        long dd = net_open("tcp", ab, an, "", T_OREAD);
                         long ddn = (dd >= 0) ? t_readdir(dd, ddb, sizeof(ddb)) : -1;
                         if (dd >= 0) (void)t_close(dd);
                         if (ddn <= 0 || !mem_contains(ddb, (size_t)ddn, "listen", 6)) {
                             t_putstr("joey: net-3a PROBE listen not in conn readdir FAILED\n");
                             return 1;
                         }
-                        // (n) clone B -> 1; opening its listen WITHOUT announcing is
+                        // (n) clone B; opening its listen WITHOUT announcing is
                         //     rejected (E_INVAL) and returns immediately (no hang),
                         //     proving the gate + that the listen file resolves.
                         long lb = t_open(T_WALK_OPEN_FROM_ROOT, "/net/tcp/clone",
                                          14, T_ORDWR);
                         unsigned char bb[16];
                         long bn = (lb >= 0) ? t_read(lb, bb, sizeof(bb) - 1) : -1;
-                        if (lb < 0 || bn != 1 || bb[0] != '1') {
-                            t_putstr("joey: net-3a PROBE clone B -> 1 FAILED\n");
+                        if (lb < 0 || !net_is_number(bb, bn)) {
+                            t_putstr("joey: net-3a PROBE clone B FAILED\n");
                             return 1;
                         }
-                        long lj = t_open(T_WALK_OPEN_FROM_ROOT, "/net/tcp/1/listen",
-                                         17, T_OREAD);
+                        long lj = net_open("tcp", bb, bn, "/listen", T_OREAD);
                         if (lj >= 0) {
                             (void)t_close(lj);
                             t_putstr("joey: net-3a PROBE listen-on-unannounced should fail\n");
                             return 1;
                         }
-                        // Free slots 1 + 0 (the announce socket is removed on the
+                        // Free both (the announce socket is removed on the
                         // last clunk -- the only free path).
                         (void)t_close(lb);
                         (void)t_close(la);
@@ -10894,16 +10933,16 @@ static int joey_main(void) {
                     // `remote` file reads it back, `status` reads "Open" (bound),
                     // the conn readdir lists the datagram files, and there is NO
                     // `listen` file (UDP has no accept -- opening it fails). The
-                    // last clunk frees + reuses the slot. The live datagram round-
+                    // last clunk frees it. The live datagram round-
                     // trip is netd's own best-effort DNS demo (logged) + owed net-3d.
                     {
-                        // (o) clone /net/udp -> UDP connection 0 (net-3a freed it).
+                        // (o) clone /net/udp -> a UDP connection.
                         long ua = t_open(T_WALK_OPEN_FROM_ROOT, "/net/udp/clone",
                                          14, T_ORDWR);
                         unsigned char ub[16];
                         long un = (ua >= 0) ? t_read(ua, ub, sizeof(ub) - 1) : -1;
-                        if (ua < 0 || un != 1 || ub[0] != '0') {
-                            t_putstr("joey: net-3b PROBE udp clone -> 0 FAILED\n");
+                        if (ua < 0 || !net_is_number(ub, un)) {
+                            t_putstr("joey: net-3b PROBE udp clone FAILED\n");
                             return 1;
                         }
                         // (p) connect 10.0.2.3!53 -> bind a local port + record the
@@ -10915,8 +10954,7 @@ static int joey_main(void) {
                         }
                         // (q) remote reads back the recorded endpoint.
                         unsigned char ueb[64];
-                        long urf = t_open(T_WALK_OPEN_FROM_ROOT, "/net/udp/0/remote",
-                                          17, T_OREAD);
+                        long urf = net_open("udp", ub, un, "/remote", T_OREAD);
                         long urn = (urf >= 0) ? t_read(urf, ueb, sizeof(ueb)) : -1;
                         if (urf >= 0) (void)t_close(urf);
                         if (urn <= 0 || !mem_contains(ueb, (size_t)urn, "10.0.2.3!53", 11)) {
@@ -10925,8 +10963,7 @@ static int joey_main(void) {
                         }
                         // (r) status reads "Open" (a bound datagram socket).
                         unsigned char usb[32];
-                        long usf = t_open(T_WALK_OPEN_FROM_ROOT, "/net/udp/0/status",
-                                          17, T_OREAD);
+                        long usf = net_open("udp", ub, un, "/status", T_OREAD);
                         long usn = (usf >= 0) ? t_read(usf, usb, sizeof(usb)) : -1;
                         if (usf >= 0) (void)t_close(usf);
                         if (usn <= 0 || !mem_contains(usb, (size_t)usn, "Open", 4)) {
@@ -10935,7 +10972,7 @@ static int joey_main(void) {
                         }
                         // (s) the conn readdir lists the datagram files (`data`).
                         unsigned char udb[256];
-                        long udd = t_open(T_WALK_OPEN_FROM_ROOT, "/net/udp/0", 10, T_OREAD);
+                        long udd = net_open("udp", ub, un, "", T_OREAD);
                         long uddn = (udd >= 0) ? t_readdir(udd, udb, sizeof(udb)) : -1;
                         if (udd >= 0) (void)t_close(udd);
                         if (uddn <= 0 || !mem_contains(udb, (size_t)uddn, "data", 4)) {
@@ -10944,26 +10981,20 @@ static int joey_main(void) {
                         }
                         // (s2) UDP has no `listen` file: opening it fails (the walk
                         //      rejects `listen` under a UDP conn dir).
-                        long ulj = t_open(T_WALK_OPEN_FROM_ROOT, "/net/udp/0/listen",
-                                          17, T_OREAD);
+                        long ulj = net_open("udp", ub, un, "/listen", T_OREAD);
                         if (ulj >= 0) {
                             (void)t_close(ulj);
                             t_putstr("joey: net-3b PROBE udp listen file should not exist\n");
                             return 1;
                         }
-                        // (t) the last clunk frees slot 0; a re-clone reuses it.
+                        // (t) the last clunk frees the connection.
                         (void)t_close(ua);
-                        long ua2 = t_open(T_WALK_OPEN_FROM_ROOT, "/net/udp/clone",
-                                          14, T_ORDWR);
-                        unsigned char ub2[16];
-                        long un2 = (ua2 >= 0) ? t_read(ua2, ub2, sizeof(ub2) - 1) : -1;
-                        if (ua2 < 0 || un2 != 1 || ub2[0] != '0') {
-                            t_putstr("joey: net-3b PROBE udp re-clone reuse FAILED\n");
+                        if (!net_is_gone("udp", ub, un)) {
+                            t_putstr("joey: net-3b PROBE last clunk frees udp N FAILED\n");
                             return 1;
                         }
-                        (void)t_close(ua2);
-                        t_putstr("joey: net-3b PROBE OK (udp clone->0, connect "
-                                 "10.0.2.3!53, remote readback, no listen, frees+reuses 0)\n");
+                        t_putstr("joey: net-3b PROBE OK (udp clone->N, connect "
+                                 "10.0.2.3!53, remote readback, no listen, last clunk frees N)\n");
                     }
 
                     // === net-3c: ICMP (clone/connect + the ping tree) ===
@@ -10972,16 +11003,16 @@ static int joey_main(void) {
                     // target (PORTLESS -- a bare IPv4), the `remote` file reads it
                     // back (no `!port`), `status` reads "Open", the conn readdir
                     // lists the ping files, and there is NO `listen` file. The last
-                    // clunk frees + reuses the slot. The live echo round-trip is
+                    // clunk frees it. The live echo round-trip is
                     // netd's own best-effort gateway-ping demo (logged) + owed net-3d.
                     {
-                        // (a) clone /net/icmp -> ICMP connection 0 (net-3b freed it).
+                        // (a) clone /net/icmp -> an ICMP connection.
                         long ica = t_open(T_WALK_OPEN_FROM_ROOT, "/net/icmp/clone",
                                           15, T_ORDWR);
                         unsigned char icb[16];
                         long icn = (ica >= 0) ? t_read(ica, icb, sizeof(icb) - 1) : -1;
-                        if (ica < 0 || icn != 1 || icb[0] != '0') {
-                            t_putstr("joey: net-3c PROBE icmp clone -> 0 FAILED\n");
+                        if (ica < 0 || !net_is_number(icb, icn)) {
+                            t_putstr("joey: net-3c PROBE icmp clone FAILED\n");
                             return 1;
                         }
                         // (b) connect 10.0.2.2 -> record the ping target (portless;
@@ -10993,8 +11024,7 @@ static int joey_main(void) {
                         }
                         // (c) remote reads back the bare address (no `!port`).
                         unsigned char ireb[64];
-                        long irf = t_open(T_WALK_OPEN_FROM_ROOT, "/net/icmp/0/remote",
-                                          18, T_OREAD);
+                        long irf = net_open("icmp", icb, icn, "/remote", T_OREAD);
                         long irn = (irf >= 0) ? t_read(irf, ireb, sizeof(ireb)) : -1;
                         if (irf >= 0) (void)t_close(irf);
                         if (irn <= 0 || !mem_contains(ireb, (size_t)irn, "10.0.2.2", 8)) {
@@ -11003,8 +11033,7 @@ static int joey_main(void) {
                         }
                         // (d) status reads "Open" (a bound echo socket).
                         unsigned char isb[32];
-                        long isf = t_open(T_WALK_OPEN_FROM_ROOT, "/net/icmp/0/status",
-                                          18, T_OREAD);
+                        long isf = net_open("icmp", icb, icn, "/status", T_OREAD);
                         long isn = (isf >= 0) ? t_read(isf, isb, sizeof(isb)) : -1;
                         if (isf >= 0) (void)t_close(isf);
                         if (isn <= 0 || !mem_contains(isb, (size_t)isn, "Open", 4)) {
@@ -11013,7 +11042,7 @@ static int joey_main(void) {
                         }
                         // (e) the conn readdir lists the ping files (`data`).
                         unsigned char idb[256];
-                        long idd = t_open(T_WALK_OPEN_FROM_ROOT, "/net/icmp/0", 11, T_OREAD);
+                        long idd = net_open("icmp", icb, icn, "", T_OREAD);
                         long iddn = (idd >= 0) ? t_readdir(idd, idb, sizeof(idb)) : -1;
                         if (idd >= 0) (void)t_close(idd);
                         if (iddn <= 0 || !mem_contains(idb, (size_t)iddn, "data", 4)) {
@@ -11021,26 +11050,20 @@ static int joey_main(void) {
                             return 1;
                         }
                         // (f) ICMP has no `listen` file: opening it fails.
-                        long ilj = t_open(T_WALK_OPEN_FROM_ROOT, "/net/icmp/0/listen",
-                                          18, T_OREAD);
+                        long ilj = net_open("icmp", icb, icn, "/listen", T_OREAD);
                         if (ilj >= 0) {
                             (void)t_close(ilj);
                             t_putstr("joey: net-3c PROBE icmp listen file should not exist\n");
                             return 1;
                         }
-                        // (g) the last clunk frees slot 0; a re-clone reuses it.
+                        // (g) the last clunk frees the connection.
                         (void)t_close(ica);
-                        long ica2 = t_open(T_WALK_OPEN_FROM_ROOT, "/net/icmp/clone",
-                                           15, T_ORDWR);
-                        unsigned char icb2[16];
-                        long icn2 = (ica2 >= 0) ? t_read(ica2, icb2, sizeof(icb2) - 1) : -1;
-                        if (ica2 < 0 || icn2 != 1 || icb2[0] != '0') {
-                            t_putstr("joey: net-3c PROBE icmp re-clone reuse FAILED\n");
+                        if (!net_is_gone("icmp", icb, icn)) {
+                            t_putstr("joey: net-3c PROBE last clunk frees icmp N FAILED\n");
                             return 1;
                         }
-                        (void)t_close(ica2);
-                        t_putstr("joey: net-3c PROBE OK (icmp clone->0, connect "
-                                 "10.0.2.2, remote readback, no listen, frees+reuses 0)\n");
+                        t_putstr("joey: net-3c PROBE OK (icmp clone->N, connect "
+                                 "10.0.2.2, remote readback, no listen, last clunk frees N)\n");
                     }
 
                     // === net-4a: cs (the connection server: dial -> clonefile) ===
@@ -11265,6 +11288,36 @@ static int joey_main(void) {
                         t_putstr("joey: net-5/6a-2 PROBE OK (pouch AF_INET socket-compat over "
                                  "/net: socket/reject/setsockopt/bind/listen/getsockname/"
                                  "shutdown/sendto/recvfrom/close)\n");
+                    }
+
+                    // === B-3k: datagram sockets that are their conversation's descriptor ===
+                    // /bin/pouch-hello-dgram, over netd's loopback only: names, peers,
+                    // peeks, sizes, poll and select on the socket itself, dup, a child,
+                    // a caught note, and as many sockets as netd has room for.
+                    {
+                        const char dg_name[]   = "/bin/pouch-hello-dgram";
+                        const char dg_expect[] = "pouch-hello-dgram: exit 0";
+                        if (pouch_smoke_one(dg_name, sizeof(dg_name) - 1,
+                                            dg_expect, sizeof(dg_expect) - 1) != 0) {
+                            t_putstr("joey: B-3k PROBE pouch-hello-dgram FAILED\n");
+                            return 1;
+                        }
+                        t_putstr("joey: B-3k PROBE OK (datagram sockets)\n");
+                    }
+
+                    // /bin/pouch-hello-stream, the same for TCP: names, bytes both ways
+                    // at once, dials and accepts that do not wait, poll and select on
+                    // the socket itself, shutdown, dup, a child, sixty connections, and
+                    // a call that waits while the table of descriptors is full.
+                    {
+                        const char st_name[]   = "/bin/pouch-hello-stream";
+                        const char st_expect[] = "pouch-hello-stream: exit 0";
+                        if (pouch_smoke_one(st_name, sizeof(st_name) - 1,
+                                            st_expect, sizeof(st_expect) - 1) != 0) {
+                            t_putstr("joey: B-3k PROBE pouch-hello-stream FAILED\n");
+                            return 1;
+                        }
+                        t_putstr("joey: B-3k PROBE OK (stream sockets)\n");
                     }
 
                     // === net-8: native libthyla-rs TCP stack over the live /net ===
@@ -11736,9 +11789,9 @@ static int joey_main(void) {
                         const short P_IN = 0x001, P_OUT = 0x004;
                         long pa = t_open(T_WALK_OPEN_FROM_ROOT, "/net/udp/clone",
                                          14, T_ORDWR);
-                        char nb[8];
-                        long pn = (pa >= 0) ? t_read(pa, nb, sizeof(nb) - 1) : -1;
-                        if (pa < 0 || pn < 1 || pn > 2) {
+                        unsigned char nb[16];
+                        long pn = (pa >= 0) ? t_read(pa, nb, sizeof(nb)) : -1;
+                        if (!net_is_number(nb, pn)) {
                             t_putstr("joey: net-6b PROBE udp clone FAILED\n");
                             return 1;
                         }
@@ -11747,17 +11800,7 @@ static int joey_main(void) {
                             t_putstr("joey: net-6b PROBE udp connect FAILED\n");
                             return 1;
                         }
-                        // Build "/net/udp/<N>/ready" (N = the just-minted slot).
-                        char rpath[24];
-                        int rl = 0;
-                        const char *pfx = "/net/udp/";
-                        for (int i = 0; pfx[i]; i++) rpath[rl++] = pfx[i];
-                        for (long i = 0; i < pn; i++) rpath[rl++] = nb[i];
-                        const char *sfx = "/ready";
-                        for (int i = 0; sfx[i]; i++) rpath[rl++] = sfx[i];
-                        rpath[rl] = '\0';
-                        long rf = t_open(T_WALK_OPEN_FROM_ROOT, rpath,
-                                         (unsigned long)rl, T_OREAD);
+                        long rf = net_open("udp", nb, pn, "/ready", T_OREAD);
                         if (rf < 0) {
                             t_putstr("joey: net-6b PROBE open ready FAILED\n");
                             return 1;
@@ -13615,7 +13658,7 @@ static int joey_main(void) {
                 return 1;
             }
             // (b) Treaddir /dev/pts: ptmx + the minted slave "0" (fresh ptyfs
-            //     -> the first mint is slot 0, the net-2c-2 N==0 determinism).
+            //     -> the first mint is slot 0).
             //     Exact-name dirent scan -- a substring match would false-
             //     positive on binary qid bytes.
             unsigned char db[256];
@@ -13799,9 +13842,9 @@ static int joey_main(void) {
         // Task #50: the create-mode fopen / unlink-family prover
         // (0024-pouch-fopen-create). Spawn /bin/pouch-hello-fopen -- it
         // drives fopen("w"/"a") create + O_TRUNC truncation + O_EXCL +
-        // unlink/remove + tmpfile (delete-on-close: the name is gone after
-        // fclose and after a child's exit; an open file does NOT outlive its
-        // last name on Stratum, so there is no unlink-at-creation) + the
+        // unlink/remove + tmpfile (no name from the start; the file lives while
+        // the stream, a dup or a child holds it, for an open file outlives its
+        // last name on Stratum) + the
         // O_APPEND omode + the fscanf refill passes, POST-PIVOT on the
         // Stratum FS, the surface Quake's config.cfg rides. /tmp exists
         // by this point (the go-arc env block creates it). Boot-fatal.

@@ -428,11 +428,10 @@ void test_territory_shed_clone_before_pivot_unaffected(void) {
 static struct Spoor *shed_union_handle(u64 devno, struct Spoor *point) {
     struct Spoor *s = shed_spoor(devno, 0);
     if (!s || !point) return s;
-    struct union_snap *snap = kmalloc(sizeof(*snap), 0);
+    struct union_snap *snap = kmalloc(sizeof(*snap), KP_ZERO);
     if (!snap) { spoor_unref(s); return NULL; }
     snap->point = point;
     spoor_ref(point);
-    snap->n = 0;
     s->union_snap = snap;
     return s;
 }

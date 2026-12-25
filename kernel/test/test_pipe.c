@@ -13,7 +13,13 @@
 //     Fill the buffer (PIPE_BUF_SIZE bytes); next write returns 0.
 //
 //   pipe.write_short_when_partially_full
-//     Buffer has K free bytes; write N > K returns K.
+//     Buffer has K free bytes; a non-blocking write of more than PIPE_BUF
+//     returns K.
+//
+//   pipe.a_long_write_is_whole
+//     A blocking write of three rings returns once all of it is in; the
+//     reader's close or a caught note leaves it with what went in. A
+//     write(2) the reader's close cut has one `pipe` note.
 //
 //   pipe.wraparound
 //     Write half, read half, write more (head wraps), read all → bytes
@@ -80,6 +86,7 @@
 #include <thylacine/spoor.h>
 #include <thylacine/syscall.h>   // #96: struct t_stat + T_S_IFIFO
 #include <thylacine/types.h>
+#include "../../arch/arm64/uaccess.h"   // a caller's memory, by its own rights
 
 // =============================================================================
 // Helpers.
@@ -172,18 +179,101 @@ void test_pipe_write_short_when_partially_full(void) {
                    (long)(PIPE_BUF_SIZE - 10),
         "partial fill");
 
-    // Ask to write n > PIPE_BUF; only the 10 free bytes fit and the write
-    // returns short. Since the 2026-09-02 PIPE_BUF-atomicity fix, ONLY a write
-    // of n > PIPE_BUF partials -- a blocking write of n <= PIPE_BUF that does
-    // not wholly fit now WAITS for the whole fit (POSIX atomicity), so the old
-    // 100-byte form would sleep forever on this single-threaded boot path.
+    // Only a non-blocking write is ever short, and only one of n > PIPE_BUF: a
+    // smaller one is atomic. A blocking one waits for room for the rest.
+    wr->flag |= CNONBLOCK;
     static u8 more[PIPE_BUF_SIZE + 50];
     for (size_t i = 0; i < sizeof(more); i++) more[i] = 0xDD;
+    TEST_EXPECT_EQ(dev_write(wr, more, 11L), (long)(-T_E_AGAIN),
+        "one that must be whole takes none of the room");
     TEST_EXPECT_EQ(dev_write(wr, more, (long)sizeof(more)), 10L,
-        "short write (n > PIPE_BUF) returns space-available");
+        "a longer one takes what there is");
+    TEST_EXPECT_EQ(dev_write(wr, more, (long)sizeof(more)), (long)(-T_E_AGAIN),
+        "and is told when there is none");
 
     spoor_clunk(rd);
     spoor_clunk(wr);
+}
+
+// A blocking write of more than the ring holds goes on until all of it is in, as the
+// reader makes room (write(2); Plan 9's pipe). What stops it before that, the reader's
+// close or a note the writer catches, leaves it with the count of what went in. The
+// `pipe` note comes with the refusal of the rest, which write(2) asks for (`g_wl_fd`):
+// one, though the Dev was asked twice.
+#define WL_LEN (3u * PIPE_BUF_SIZE + 100u)
+static u8            g_wl_out[WL_LEN], g_wl_in[WL_LEN];
+static u32           g_wl_got, g_wl_notes;
+static struct Spoor *g_wl_rd, *g_wl_wr;
+static struct Proc  *g_wl_proc;
+static hidx_t        g_wl_fd;
+static u64           g_wl_va;
+
+static long wl_write(void *arg) {
+    (void)arg;
+    if (g_wl_fd < 0) return dev_write(g_wl_wr, g_wl_out, (long)WL_LEN);
+    if (uaccess_copy_out(g_wl_va, g_wl_out, WL_LEN) != 0) return -99;
+    return sys_write_staged(g_wl_proc, g_wl_fd, g_wl_va, WL_LEN, false, 0);
+}
+static void wl_drain(void *arg) {
+    (void)arg;
+    const u64 end = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+    while (g_wl_got < WL_LEN && timer_now_ns() < end) {
+        long n = pipe_read_now(g_wl_rd, g_wl_in + g_wl_got, (long)(WL_LEN - g_wl_got));
+        if (n > 0) g_wl_got += (u32)n;
+        else       sched();
+    }
+}
+static void wl_hang_up(void *arg) {
+    (void)arg;
+    g_wl_notes = g_wl_proc->notes->count;
+    spoor_clunk(g_wl_rd);
+    g_wl_rd = NULL;
+}
+
+void test_pipe_a_long_write_is_whole(void) {
+    enum { WHOLE, CLOSED, CAUGHT, CALL, LEGS };
+    for (u32 i = 0; i < WL_LEN; i++) g_wl_out[i] = (u8)(i ^ (i >> 8));
+    struct test_caught_leg leg[LEGS];
+    bool up = true, same = true;
+    u32  noted[LEGS] = { 0 };
+    g_wl_got = 0;
+    for (u32 k = 0; k < LEGS; k++) {
+        leg[k] = (struct test_caught_leg){ .rc = -99 };
+        g_wl_rd = g_wl_wr = NULL;
+        if (pipe_create(&g_wl_rd, &g_wl_wr) != 0) { up = false; break; }
+        g_wl_proc = test_caught_proc(/*linux_pheno=*/k == CAUGHT);
+        if (!g_wl_proc) { up = false; break; }
+        g_wl_fd = -1;
+        if (k == CALL) {
+            spoor_ref(g_wl_wr);
+            g_wl_fd = handle_alloc(g_wl_proc, KOBJ_SPOOR, RIGHT_WRITE, g_wl_wr);
+            g_wl_va = test_user_pages(g_wl_proc, WL_LEN);
+            if (g_wl_fd < 0 || g_wl_va == 0) { up = false; break; }
+        }
+        const bool hang_up = k == CLOSED || k == CALL;
+        leg[k] = test_caught_run(g_wl_proc, wl_write, NULL,
+                                 hang_up ? wl_hang_up : wl_drain, NULL, false);
+        if (hang_up) noted[k] = g_wl_proc->notes->count - g_wl_notes;
+        test_caught_proc_free(g_wl_proc, &leg[k]);
+        if (leg[k].stranded) { up = false; break; }        // it still uses the pipe
+        if (g_wl_rd) spoor_clunk(g_wl_rd);
+        spoor_clunk(g_wl_wr);
+    }
+    for (u32 i = 0; i < WL_LEN; i++) same &= g_wl_in[i] == g_wl_out[i];
+
+    TEST_ASSERT(up, "four pipes, each with a writer that came back");
+    for (u32 k = 0; k < LEGS; k++)
+        TEST_ASSERT(leg[k].parked, "a write of three rings waits for a reader");
+    TEST_ASSERT(leg[WHOLE].rode_out, "a native writer is not woken for a note");
+    TEST_EXPECT_EQ(leg[WHOLE].rc, (long)WL_LEN, "and answers once all of it is in");
+    TEST_EXPECT_EQ(g_wl_got, WL_LEN, "which the reader got");
+    TEST_ASSERT(same, "in order");
+    TEST_EXPECT_EQ(leg[CLOSED].rc, (long)PIPE_BUF_SIZE, "the reader's close: what went in");
+    TEST_EXPECT_EQ(noted[CLOSED], 0u, "and no `pipe` note: nothing was refused yet");
+    TEST_EXPECT_EQ(leg[CALL].rc, (long)PIPE_BUF_SIZE, "a write(2) of it: the same count");
+    TEST_EXPECT_EQ(noted[CALL], 1u, "and one note, for the rest that was refused");
+    TEST_ASSERT(leg[CAUGHT].on_post, "a caught note ends a guest's write");
+    TEST_EXPECT_EQ(leg[CAUGHT].rc, (long)PIPE_BUF_SIZE, "with what went in, not EINTR");
 }
 
 void test_pipe_nonblock_returns_eagain(void) {
@@ -248,10 +338,7 @@ void test_pipe_nonblock_returns_eagain(void) {
 // then the non-fitting frame partial-wrote and stranded a fragment, desyncing
 // the shared stream, #349.) With CNBFRAME a write commits the WHOLE frame or
 // returns -T_E_AGAIN having written NOTHING, and never sleeps -- so the client
-// drops c->lock and retries. The contrast test
-// test_pipe_write_short_when_partially_full now uses n > PIPE_BUF (the only
-// size that still partials); a frame-sized non-fitting write there would block,
-// which is exactly the hazard this flag exists to avoid.
+// drops c->lock and retries.
 void test_pipe_cnbframe_atomic_nonblocking(void) {
     struct Spoor *rd = NULL, *wr = NULL;
     TEST_EXPECT_EQ(pipe_create(&rd, &wr), 0, "create");

@@ -663,7 +663,7 @@ dataplane arc the user committed.
     write whose buffer points into the ring moves zero-copy, proven by `net-echo`'s `weft_tx_e2e`,
     `net-echo: weft-6b TX E2E PASS`). **Weft-6b-3a LANDED** — the symmetric RX direction
     (`Tweftio` `dir=READ` + the kernel read fast-path + netd's recv-into-ring + the net-6a-1-shaped
-    blocking defer: a weft `recv()` parks on an empty socket and `poll_weftio` delivers the held
+    blocking defer: a weft `recv()` parks on an empty socket and `poll_data` delivers the held
     `Rweftio` when bytes arrive, so it blocks instead of spuriously returning 0; proven by
     `weft_rx_e2e`, `net-echo: weft-6b RX E2E PASS`). `weft.tla` stays unchanged for both (the data
     drive is the symmetric read/write direction of the modeled `Consume`; the 4 buggy cfgs re-ran

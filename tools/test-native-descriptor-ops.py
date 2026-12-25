@@ -3,13 +3,16 @@
 if not __debug__:raise SystemExit(__file__+': run without -O or PYTHONOPTIMIZE: its verdicts are asserts')
 from pathlib import Path
 import argparse,subprocess,json,hashlib,re,platform
-p=argparse.ArgumentParser(description=__doc__);p.add_argument('output',type=Path);p.add_argument('--cc',default='/opt/homebrew/opt/llvm/bin/clang');p.add_argument('--mutant',choices=['self-dup','mirror']);a=p.parse_args();r=Path(__file__).resolve().parent.parent;a.output.mkdir(parents=True,exist_ok=False)
+p=argparse.ArgumentParser(description=__doc__);p.add_argument('output',type=Path);p.add_argument('--cc',default='/opt/homebrew/opt/llvm/bin/clang');p.add_argument('--mutant',choices=['self-dup','mirror','move-floor','move-copies']);a=p.parse_args();r=Path(__file__).resolve().parent.parent;a.output.mkdir(parents=True,exist_ok=False)
 s=(r/'kernel/syscall.c').read_text();parts=[]
 for name in ['sys_handle_flags_set_in','sys_handle_dup_to_in','sys_handle_flags_set_handler','sys_handle_dup_to_handler']:
  start=s.index('static s64 '+name+'(');end=s.index('\n}',start)+2;parts.append(s[start:end])
 handlers='\n'.join(parts)+'\n'
 # self-dup drops the exact-target core's same-index refusal, which the test must catch.
 if a.mutant=='self-dup':old='    if (old == target) return -(s64)T_E_INVAL;\n';assert handlers.count(old)==1;handlers=handlers.replace(old,'')
+# move-floor lets a move name a floor; move-copies sends it to the core that keeps the source.
+if a.mutant=='move-floor':old='    if ((flags & SYS_HANDLE_DUP_LOWEST) && (flags & SYS_HANDLE_MOVE))\n        return -(s64)T_E_INVAL;\n';assert handlers.count(old)==1;handlers=handlers.replace(old,'')
+if a.mutant=='move-copies':old='if (flags & SYS_HANDLE_MOVE)\n';assert handlers.count(old)==1;handlers=handlers.replace(old,'if (flags > 7)\n')
 (a.output/'handlers.c').write_text(handlers)
 files=[r/'kernel/syscall.c',r/'tools/host-tests/native-descriptor-ops.c',Path(__file__)]
 # Pin independently compiled native mirrors; the guest exercises actual dispatch.

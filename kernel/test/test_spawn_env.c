@@ -40,7 +40,10 @@
 #include <thylacine/burrow.h>
 #include <thylacine/page.h>
 #include <thylacine/vma.h>
+#include <thylacine/vivarium.h>
 
+#include "../../arch/arm64/exception.h"
+#include "../../arch/arm64/uaccess.h"
 #include "../../mm/slub.h"          // kmalloc: the over-long value
 
 #define SE_BUDGET_NS (6ull * 1000ull * 1000ull * 1000ull)
@@ -432,11 +435,16 @@ void test_spawn_env_refusals(void) {
     u64 live2 = env_live_count();
     u64 live_before = env_live_count();
     int r_noexe  = se_spawn_path("/bin/se-no-such", 15, true, tiny, sizeof(tiny) - 1);
+    // And one refused at the birth itself, past the group: a job that is not there.
+    const struct proc_birth_job gone = { .pgid = 0x7fffff00u };
+    int r_nojob  = sys_spawn_full_argv_env_for_proc(self, "/bin/hello", 10, NULL, 0u, 0u, NULL, 0u,
+            CAP_NONE, 0u, false, 0u, 0u, NULL, 0u, NULL, 0u, 0u, SPAWN_DEBUG_HELD,
+            NULL, 0u, 0u, true, tiny, sizeof(tiny) - 1, NULL, false, NULL, &gone);
     u64 live_after = env_live_count();
 
     int leaked = 0;
-    int refused[5] = { r_noeq, r_slash, r_unterm, r_big, r_noexe };
-    for (int i = 0; i < 5; i++)
+    int refused[6] = { r_noeq, r_slash, r_unterm, r_big, r_noexe, r_nojob };
+    for (int i = 0; i < 6; i++)
         if (refused[i] > 0) { (void)se_release_and_reap(refused[i]); leaked++; }
 
     long ma = env_render_environ(self, 0, mine_after, SE_RENDER_MAX);
@@ -452,10 +460,211 @@ void test_spawn_env_refusals(void) {
     TEST_ASSERT(probe != NULL && live1 == live0 + 1 && live2 == live0,
                 "premise: the live count sees a built group and its discard");
     TEST_ASSERT(r_noexe < 0, "a valid block for a program that does not exist makes no child");
+    TEST_ASSERT(r_nojob < 0, "nor one for a job that is gone");
     TEST_EXPECT_EQ(live_after, live_before, "the group built for a spawn that then failed is freed");
     TEST_EXPECT_EQ(leaked, 0, "no refused spawn left a child to reap");
     TEST_ASSERT(ma == ml && se_bytes_eq(mine_after, mine, ml),
                 "no spawn, refused or not, changed the spawner's environment");
+}
+
+// =============================================================================
+// spawn_env.copies_are_counted_on_the_proc
+// =============================================================================
+
+// What a spawn and an exec keep while they look their program up, each by the smallest
+// budget that serves it: 64 KiB of arguments, 32 KiB of environment, the directory, its
+// landed name and the program's joined to it.
+enum { SC_SPAWN, SC_EXEC, SC_LINUX, SC_CALLS };
+static struct { struct Proc *p; u64 va, away; u32 least[SC_CALLS], left, sound; s64 last[SC_CALLS], odd[3]; bool in; } g_sc;
+#define SC_ARGV  0u
+#define SC_ENV   ((u64)SYS_SPAWN_ARGV_DATA_MAX)
+#define SC_REST  (SC_ENV + SYS_SPAWN_ENV_DATA_MAX)
+struct sc_rest {
+    struct sys_spawn_args    req;
+    struct sys_spawn_ext_cwd cwd;
+    struct sys_spawn_ext_env env;
+    u64  linux_argv[9], linux_envp[2];
+    char name[16], here[2];
+};
+static const char sc_name[] = "se-no-such";
+
+static s64 sc_call(u32 k) {
+    const u64 at = g_sc.va + SC_REST, name = at + __builtin_offsetof(struct sc_rest, name);
+    struct exception_context x;
+    for (int i = 0; i < 31; i++) x.regs[i] = 0;
+    x.regs[0] = name;
+    if (k == SC_SPAWN) {
+        x.regs[8] = SYS_SPAWN_FULL_ARGV; x.regs[0] = at;
+    } else if (k == SC_EXEC) {
+        x.regs[8] = SYS_EXECVE;          x.regs[1] = sizeof(sc_name) - 1;
+        x.regs[2] = g_sc.va + g_sc.away; x.regs[3] = SYS_SPAWN_ARGV_DATA_MAX; x.regs[4] = 8;
+    } else {
+        x.regs[8] = VIV_LINUX_EXECVE;
+        x.regs[1] = at + __builtin_offsetof(struct sc_rest, linux_argv);
+        x.regs[2] = at + __builtin_offsetof(struct sc_rest, linux_envp);
+    }
+    g_sc.p->phenotype = k == SC_LINUX ? PHENO_LINUX : PHENO_NATIVE;
+    TEST_SYSCALL_DISPATCH(&x);
+    g_sc.p->phenotype = PHENO_NATIVE;
+    return (s64)x.regs[0];
+}
+
+static long sc_legs(void *arg) {
+    (void)arg;
+    struct Proc *p = g_sc.p;
+    static struct sc_rest r;
+    const u64 at = g_sc.va + SC_REST;
+    r = (struct sc_rest){
+        .req = { .name_va = at + __builtin_offsetof(struct sc_rest, name), .name_len = sizeof(sc_name) - 1,
+                 .argv_data_va = g_sc.va + SC_ARGV, .argv_data_len = SYS_SPAWN_ARGV_DATA_MAX, .argc = 8,
+                 .ext_flags = SPAWN_EXT_CWD | SPAWN_EXT_ENV },
+        .cwd = { .cwd_va = at + __builtin_offsetof(struct sc_rest, here), .cwd_len = 1 },
+        .env = { .env_va = g_sc.va + SC_ENV, .env_len = SYS_SPAWN_ENV_DATA_MAX },
+        .linux_envp = { g_sc.va + SC_ENV, 0 },
+        .here = "/",
+    };
+    for (u32 i = 0; i < sizeof(sc_name); i++) r.name[i] = sc_name[i];
+    // Eight strings of 8 KiB, and one record of 32.
+    bool in = test_user_pages_in(g_sc.va, SC_REST + sizeof(r));
+    for (u64 b = 0; in && b < SC_REST; b++) {
+        const u64 end = b < SC_ENV ? 8192u : SYS_SPAWN_ENV_DATA_MAX;
+        in = uaccess_store_u8(g_sc.va + b, (b + 1u) % end == 0 ? 0 : b == SC_ENV + 1u ? '=' : 'x') == 0;
+    }
+    for (u32 i = 0; i < 8; i++) r.linux_argv[i] = g_sc.va + SC_ARGV + i * 8192u;
+    g_sc.in = in && uaccess_copy_out(at, &r, sizeof(r)) == 0;
+    const u32 whole = p->page_budget;
+    for (u32 k = 0; g_sc.in && k < SC_CALLS; k++)
+        for (u32 b = 1; b <= 40u; b++) {
+            p->page_budget = b;
+            s64 rc = g_sc.last[k] = sc_call(k);
+            g_sc.left += p->call_pages;
+            const bool refused = rc == -(s64)T_E_NOMEM || rc == -1;   // a spawn's arguments: -1
+            g_sc.sound += refused;
+            if (!refused) { g_sc.least[k] = b; break; }
+        }
+    p->page_budget = whole;
+    // Refused with some of it in hand: records that cannot be read, no such directory,
+    // and an exec's arguments that cannot be read.
+    r.env.env_va += 1ull << 30;
+    for (u32 i = 0; i < 2; i++) {
+        g_sc.odd[i] = uaccess_copy_out(at, &r, sizeof(r)) == 0 ? sc_call(SC_SPAWN) : 0;
+        g_sc.left  += p->call_pages;
+        r.env.env_va = g_sc.va + SC_ENV;
+        r.here[0]    = 'q';
+    }
+    g_sc.away   = 1ull << 30;
+    g_sc.odd[2] = sc_call(SC_EXEC);
+    g_sc.left  += p->call_pages;
+    return 0;
+}
+
+void test_spawn_env_copies_are_counted_on_the_proc(void) {
+    for (size_t i = 0; i < sizeof(g_sc); i++) ((u8 *)&g_sc)[i] = 0;
+    struct Proc *p = g_sc.p = test_caught_proc(/*linux_pheno=*/false);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    const bool rooted = test_caught_root(p);
+    g_sc.va = test_user_pages(p, SC_REST + sizeof(struct sc_rest));
+    struct test_caught_leg leg = test_caught_run(g_sc.va && rooted ? p : NULL, sc_legs, NULL, NULL, NULL, false);
+    test_caught_proc_free(p, &leg);
+
+    TEST_ASSERT(rooted && leg.joined && g_sc.in, "a thread of the Proc's own, a root, and the arguments");
+    for (u32 k = 0; k < SC_CALLS; k++)
+        TEST_EXPECT_EQ(g_sc.last[k], -(s64)T_E_NOENT, "served, each call finds no such program");
+    TEST_EXPECT_EQ(g_sc.least[SC_SPAWN], 16u + 8u + 3u, "a spawn's: arguments, environment, three names");
+    TEST_EXPECT_EQ(g_sc.least[SC_EXEC], 16u, "an exec's arguments");
+    TEST_EXPECT_EQ(g_sc.least[SC_LINUX], 16u + 8u, "Linux's, and its environment");
+    TEST_EXPECT_EQ(g_sc.sound + SC_CALLS, g_sc.least[0] + g_sc.least[1] + g_sc.least[2],
+                   "and each is refused below that");
+    TEST_EXPECT_EQ(g_sc.odd[0], -(s64)T_E_FAULT, "records that cannot be read");
+    TEST_EXPECT_EQ(g_sc.odd[1], -(s64)T_E_NOENT, "a directory that is not there");
+    TEST_EXPECT_EQ(g_sc.odd[2], -(s64)T_E_FAULT, "arguments that cannot be read");
+    TEST_EXPECT_EQ(g_sc.left, 0u, "served or refused, a call leaves nothing counted");
+}
+
+// =============================================================================
+// spawn_env.one_image_at_a_time
+// =============================================================================
+
+// Threads of one Proc that exec at once build one image after the other: each is charged
+// to a space of its own with the whole budget. The first stops in its load; the second
+// waits, a caught note does not end that, and it builds once the first has failed. Then the
+// first tries again: its turn was given back both times.
+static struct {
+    struct Proc *p;
+    u64  va;
+    u32  inside, most, builds, seen;
+    bool open, exited;
+    s64  first[2];
+    struct Rendez gate;
+} g_oi;
+static const char oi_name[] = "/bin/hello";
+
+static int oi_open(void *arg) { (void)arg; return __atomic_load_n(&g_oi.open, __ATOMIC_ACQUIRE); }
+
+static int oi_build(struct Proc *p) {
+    (void)p;
+    const u32 in = __atomic_add_fetch(&g_oi.inside, 1u, __ATOMIC_ACQ_REL);
+    if (in > g_oi.most) g_oi.most = in;
+    if (__atomic_add_fetch(&g_oi.builds, 1u, __ATOMIC_ACQ_REL) == 1u) (void)sleep(&g_oi.gate, oi_open, NULL);
+    __atomic_sub_fetch(&g_oi.inside, 1u, __ATOMIC_ACQ_REL);
+    return -(int)T_E_IO;
+}
+
+static long oi_exec(void *arg) {
+    (void)arg;
+    struct exception_context x;
+    for (int i = 0; i < 31; i++) x.regs[i] = 0;
+    x.regs[8] = SYS_EXECVE;
+    x.regs[0] = g_oi.va;
+    x.regs[1] = sizeof(oi_name) - 1;
+    TEST_SYSCALL_DISPATCH(&x);
+    return (long)x.regs[0];
+}
+
+static void oi_first(void) {
+    g_oi.first[0] = uaccess_copy_out(g_oi.va, oi_name, sizeof(oi_name)) == 0 ? oi_exec(NULL) : 0;
+    g_oi.first[1] = oi_exec(NULL);
+    test_thread_park_terminal(&g_oi.exited);
+}
+
+static void oi_let_go(void *arg) {
+    (void)arg;
+    g_oi.seen = __atomic_load_n(&g_oi.builds, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&g_oi.open, true, __ATOMIC_RELEASE);
+    (void)wakeup(&g_oi.gate);
+}
+
+void test_spawn_env_one_image_at_a_time(void) {
+    for (size_t i = 0; i < sizeof(g_oi); i++) ((u8 *)&g_oi)[i] = 0;
+    rendez_init(&g_oi.gate);
+    struct Proc *p = g_oi.p = test_caught_proc(/*linux_pheno=*/false);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    const bool rooted = test_caught_root(p);
+    g_oi.va = test_user_pages(p, sizeof(oi_name));
+    g_exec_build_for_test = oi_build;
+    struct Thread *t = rooted && g_oi.va ? thread_create(p, oi_first) : NULL;
+    const int tid = t ? t->tid : 0;
+    if (t) ready(t);
+    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+    while (t && !(__atomic_load_n(&g_oi.builds, __ATOMIC_ACQUIRE) && test_thread_sleeping(p, tid)) &&
+           timer_now_ns() < dl)
+        sched();
+    const bool building = t && __atomic_load_n(&g_oi.inside, __ATOMIC_ACQUIRE) == 1u;
+    struct test_caught_leg leg = test_caught_run(building ? p : NULL, oi_exec, NULL, oi_let_go, NULL, false);
+    if (!g_oi.open) oi_let_go(NULL);                   // a second that did not wait let nobody go
+    if (t && !leg.stranded) test_thread_join_reaped(p, tid, &g_oi.exited);
+    g_exec_build_for_test = NULL;
+    if (!t || g_oi.exited) test_caught_proc_free(p, &leg);
+
+    TEST_ASSERT(rooted && building, "a thread of the Proc's own builds an image");
+    TEST_ASSERT(leg.parked && leg.rode_out && !leg.on_post, "a second waits, and a caught note does not end it");
+    TEST_EXPECT_EQ(g_oi.seen, 1u, "it built nothing meanwhile");
+    TEST_ASSERT(leg.joined, "and it went on once the first was done");
+    TEST_EXPECT_EQ(leg.rc, -(long)T_E_IO, "to a build of its own");
+    TEST_EXPECT_EQ(g_oi.first[0], -(s64)T_E_IO, "the first's failed");
+    TEST_EXPECT_EQ(g_oi.first[1], -(s64)T_E_IO, "and it may try again");
+    TEST_EXPECT_EQ(g_oi.builds, 3u, "three builds");
+    TEST_EXPECT_EQ(g_oi.most, 1u, "never two at once");
 }
 
 // =============================================================================

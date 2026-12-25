@@ -14,7 +14,7 @@ sanitizer_cc=load('host_sanitizer_cc','tools/host-sanitizer-cc.py')
 POST=['chain_order','with_chain','with_ops','loom_cq_ready','loom_post_cqe_locked','loom_post_cqe']
 REST=['loom_op_take_locked','loom_op_put_locked','loom_op_adopt','loom_complete_inline','loom_chain_done','loom_sq_release',
  'chain_entry_done','chain_entry_failed','chain_pass','loom_chain_drain_admits','loom_cq_reserved','loom_admitted',
- 'loom_reap_terminal','loom_rearm_pending','loom_reclaim_chain','loom_admit_chain','loom_drain_sq']
+ 'loom_reap_terminal','loom_op_send','loom_rearm_pending','loom_reclaim_chain','loom_admit_chain','loom_drain_sq']
 TYPES=['enum loom_chain_state {','struct loom_chain_op {','struct chain_prior {']
 FAILED_TAIL='if (!e->chain_next && e->link && chain_entry_failed(e)) l->link_failed = true;'
 MUTANTS=[

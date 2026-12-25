@@ -359,9 +359,9 @@ spawn-environment witness read `environ` to the end. The host test
 first window of such a file.
 
 A read longer than the kernel's 4 KiB stack scratch (`SYS_RW_STACK`) goes
-through a transient bounce buffer charged to the caller, and when that charge
-or its allocation is refused the kernel shortens the read to 4 KiB instead of
-failing it (`sys_read_handler`). 4 KiB still holds any whole rendering today's
+through a transient bounce buffer charged to the caller, or past its budget to the
+user pool, and when neither has room the kernel shortens the read to 4 KiB instead
+of failing it (`sys_read_staged`; a conversation's read is refused). 4 KiB still holds any whole rendering today's
 buffers produce. A render buffer grown past 4 KiB would break that: a
 shortened read would return a cut rendering that does not fill the 8 KiB
 buffer, so the refusal would not see it.
@@ -928,7 +928,8 @@ failure latched since the last write as EIO, and a copy that ignored it would re
 never took. `fs::create_dir_open(path, mode)` creates a directory with `mode & 0o777` (the umask applies) and keeps
 the reading open `SYS_OPEN_CREATE` returns, so a caller examines the directory it made through that handle, not by a
 stat of its path, which a rename in between could point at another directory (M15 round 4, F3).
-`fs::create_dir_mode(path, mode)` is that create with the handle closed, and `create_dir` is
+`fs::create_dir_mode(path, mode)` makes the directory and takes no handle (as `remove_file`, `remove_dir` and
+`rename` do since vote 216: each hands the kernel the whole path, `T_NAME_IS_PATH`), and `create_dir` is
 `create_dir_mode(path, 0o755)`, unchanged for its callers. For votes M19-M21, the calls a walk by descriptor needs:
 `File::open_at(name, omode)` (SYS_OPENAT relative to the handle; `T_OPATH | T_ONOFOLLOW` examines an entry without
 following it), `unlink_at(name, dir)`, `rename_at(old, &to, new)`, `File::sync_all()` (SYS_FSYNC) and

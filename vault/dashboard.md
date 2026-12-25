@@ -42,10 +42,8 @@ Generated — do not edit between the markers (`quaestor render`).
 | [[arc-vivarium]] | active | 2 |
 | [[arc-weft]] | active | 4 |
 
-## Open seams: 76
+## Open seams: 72
 
-- [[seam-220-netd-listener-poll]] (sub-netd-server)
-- [[seam-240-lo-redial]] (sub-netd-server)
 - [[seam-242-selftest-nonfatal]] (sub-netd-nic)
 - [[seam-350-async-eagain]] (sub-kernel-ninep-client)
 - [[seam-372-latched-double-xcheck]] (sub-kernel-stalk)
@@ -90,9 +88,7 @@ Generated — do not edit between the markers (`quaestor render`).
 - [[seam-mm-directmap-cap-absolute]] (sub-kernel-mm-phys)
 - [[seam-mount-graph-unmodeled]] (sub-kernel-territory)
 - [[seam-native-exec-drops-sig-ign]] (sub-kernel-notes, sub-pouch-signal)
-- [[seam-netd-host-tests]] (sub-netd-server, sub-netd-nic)
 - [[seam-nuname-trust-stamp]] (sub-kernel-syscall-dispatch, sub-kernel-ninep-attach)
-- [[seam-poll-heap-waiters]] (sub-kernel-poll)
 - [[seam-pouch-dirfd]] (sub-pouch-fs)
 - [[seam-pouch-dup2-target]] (sub-pouch-process)
 - [[seam-pouch-errno-channel]] (sub-pouch-seam, sub-pouch-fs, sub-pouch-net)

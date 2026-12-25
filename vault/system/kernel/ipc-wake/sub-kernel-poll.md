@@ -76,22 +76,24 @@ client's lock are deferred past it (Concurrency below).
   vivarium polls a socket's cached readiness Spoor this way, so an object held
   outside the guest's fd table is polled without minting an fd for it
   ([[sub-kernel-vivarium]]).
-- `nfds` ∈ [1, `POLL_MAX_NFDS` = 64]. **Deliberately decoupled from how many
-  handles a Proc may hold** ([[chg-2026-06-24-355-poll-decouple]]), which grows
-  on demand to 4096 and more ([[sub-kernel-handle]]). The frame stack-allocates `waiters[]` + `held[]` +
-  `snaps[]` at the bound, 32 B + 24 B + 24 B per fd (`sizeof(struct
-  Handle) == 24` is `_Static_assert`-pinned; `struct poll_snap` is 24 B
-  since NP-4c), so the old identity at the 1024 handles of its last day would
-  cost **80 KiB on a 16 KiB kstack** (56 KiB before `snaps[]`) (`THREAD_KSTACK_SIZE`; the other 16 KiB of
-  `THREAD_KSTACK_TOTAL_SIZE` is the guard region that exists to catch this
-  exact overrun, so it is not headroom — #198's own stale-constant sweep
-  compared against the 32 KiB total and understated the margin twofold,
-  arriving at the same 56 KiB numerator by the same arithmetic).
-  **The decoupling changed character without changing text**: at 256 it
-  was prudence — 14 KiB of 16, leaving nothing for the rest of the frame
-  but not itself an overrun — and at 1024 it is the only thing between
-  `poll` and a guard-page walk. Lifting past 64 needs heap-backed arrays
-  — [[seam-poll-heap-waiters]].
+- `nfds` ∈ [1, `POLL_MAX_NFDS` = 1024]: every descriptor a Linux program can
+  have (`PROC_HANDLE_LIMIT_LINUX`, `_Static_assert`) and every bit of an
+  `fd_set`. A native Proc's table grows further ([[sub-kernel-handle]]), and it
+  asks about more in more than one call. The bound is on the array's LENGTH, so
+  an entry named twice counts twice.
+- What a call keeps for an entry is one `struct poll_slot` (its waiter, the held
+  reference, the snapshot), reached by `slot_of`. The first `POLL_FEW_NFDS` = 64
+  stand on the call's own frame, the others in single pages, 46 a page. The frame
+  bound is what the stack allows: ~88 bytes an entry, so 1024 of them would walk
+  through a 16 KiB kernel stack into its guard. The pages, and the handler's copy
+  of the caller's `pollfd`s above 64 entries, are the user pool's, and counted on the
+  Proc as what its calls hold (`proc_call_alloc`, [[inv-i32]]), at most its
+  `page_budget`: the call may sleep for ever, and 4096 threads each in the longest
+  poll would else hold half a GiB that nobody answers for (B-3k audit K-F1; the review of
+  the B-4 merge, F2). A longer call may answer `-T_E_NOMEM`, before it has hooked anything. The pages go back after the
+  sweep that every exit path runs, exactly where the frame would be popped, so
+  `NoStaleHook` reads the same for both homes. From 2026-06-24 until B-3k the
+  bound was 64 for every call ([[chg-2026-06-24-355-poll-decouple]]).
 - Event bits are Linux-valued (`POLLIN` 0x001, `POLLOUT` 0x004, and
   output-only `POLLERR`/`POLLHUP`/`POLLNVAL`); `struct pollfd` is
   8 bytes, offset-pinned ABI.
@@ -308,7 +310,7 @@ for someone else's edge did not end a poll, and
 relies on: a listener left in the set and asked nothing does not report a
 waiting connect, a second connect's wake sleeps again without returning,
 and only the service's death (POLLHUP, reported unasked) ends the wait. `struct poll_snap` (NP-4c,
-one per fd on the frame): the poller's `rendez`, the Dev's request `op`,
+one per fd, beside its hook): the poller's `rendez`, the Dev's request `op`,
 `revents`, an atomic `state` (NONE / UNSENT / SENT / ANSWERED / EXPIRED)
 and `remote`. `poll_total_snap_failsafes` (zero on a healthy system) and
 `poll_total_arm_retries` (parks the retry timer bounded);
@@ -431,7 +433,8 @@ and `NoSnapshotOutlivesCall`. The list-choosing half of re-registration is
 
 ## Error paths
 
--1 for `p`/`kfds` NULL or `nfds` > 64. `SYS_POLL` with `nfds` 0 does not read `x0` and
+-1 for `p`/`kfds` NULL or `nfds` > `POLL_MAX_NFDS`; `-T_E_NOMEM` when a call of
+more than `POLL_FEW_NFDS` entries finds no memory for its pages. `SYS_POLL` with `nfds` 0 does not read `x0` and
 sleeps for the timeout, `-T_E_INTR` for a caught note; before item 11c it refused. Per-fd
 failures are
 `POLLNVAL` in revents, never a call failure. The user-VA wrapper
@@ -443,10 +446,9 @@ and snapshots are swept as on every other exit.
 ## Performance
 
 A walk's longest hold is `POLL_WAKE_BATCH` hooks whatever the list's length; the
-total stays O(hooks), each hook a pool-charged thread's. O(nfds) lock pairs per scan; no allocation in the core — `waiters[]`
-(~2 KiB) + `held[]` (~1.5 KiB) + `snaps[]` (~1.5 KiB) are frame-resident,
-which is exactly why `POLL_MAX_NFDS` is a frame bound, not an fd-table
-bound. A pass with remote fds costs one server round trip whatever their
+total stays O(hooks), each hook a pool-charged thread's. O(nfds) lock pairs per scan; no allocation for a call of up to
+`POLL_FEW_NFDS` entries, a page for each 46 of a longer one (21 at the bound) and
+one block of one or two for its copy of the `pollfd`s. A pass with remote fds costs one server round trip whatever their
 number: every snapshot is sent before the settle waits.
 
 ## Prosecution
@@ -524,7 +526,7 @@ number: every snapshot is sent before the settle waits.
 
 ## Seams
 
-[[seam-poll-srv-registry-retain]] · [[seam-poll-heap-waiters]]. Closed:
+[[seam-poll-srv-registry-retain]]. Closed: [[seam-poll-heap-waiters]] (B-3k),
 [[seam-poll-hooks-per-list]] (2026-10-28, by the span),
 [[seam-poll-dedupe-direction-test]] (2026-10-29, thread-model C7-0).
 
@@ -577,3 +579,10 @@ nothing gives EINTR, timeout 0 gives EINTR), `poll.caught_note_ends_a_noise_driv
 bounded and a `-1` sleep).
 
 The poll chunk: [[chg-2026-10-28-poll-hook-walks]] (votes 12 + 13; audit [[adt-pollwalk-r1]]).
+
+B-3k (2026-12): calls of up to 1024 entries. `poll.max_nfds` answers every entry of
+the longest call on the frame, the shortest in the heap and the longest there is;
+`poll.long_call_sleeps_and_wakes` parks a call of 100 pipes, wakes it by the last,
+and then writes into each pipe again, so a hook left behind would be walked in
+memory that is gone. `poll.long_call_is_paid_for` counts the pool's pages during a
+call, after it, and with one too few of them.

@@ -24,6 +24,8 @@
 #include <thylacine/dev9p.h>
 #include <thylacine/errno.h>
 #include <thylacine/handle.h>
+#include <thylacine/image.h>
+#include <thylacine/page.h>
 #include <thylacine/pipe.h>
 #include <thylacine/proc.h>
 #include <thylacine/sched.h>
@@ -36,6 +38,8 @@
 #include <thylacine/vivarium.h>
 
 #include "../../arch/arm64/exception.h"
+#include "../../arch/arm64/uaccess.h"
+#include "../../mm/phys.h"
 #include "../../mm/slub.h"
 
 // ---------------------------------------------------------------------------
@@ -56,11 +60,17 @@ static struct {
     u32  listen_opens, data_opens, ctl_reads, ctl_writes, ctl_clunks;
     u32  clone_n;         // the conversation a clone walk lands on
     u32  data_fail;       // != 0: the NEXT data Tlopen answers Rlerror(this)
+    u32  verb_fail;       // != 0: the NEXT ctl Twrite answers Rlerror(this)
     u32  accept_n;        // the conversation a listen open hands back
+    u8   as_dir;          // the kind of node that the server calls a directory
+    bool ready;           // there are readiness files, NS_FILE
     const char *status;   // a status file's content; NULL: there is no status file
     u32  status_reads;
     char verb[48];
     u32  verb_len;
+    u32  data_writes, data_len;    // the writes of data, and the last one
+    u64  data_at;                  // its offset
+    u8   data_head[P9_DATA_ADDR_LEN];
     // != NULL: the NEXT data Tlopen stands in for a peer thread that closes
     // swap_fd and opens swap_in, landing on the same number while connect
     // sleeps in that open; swap_got is the number it landed on.
@@ -83,7 +93,15 @@ static struct {
     bool          realias_done;
     bool          peer_due;   // a data Tlopen went out: the reply's receive runs ns_peer
     u32  file_writes;     // Twrites to a non-/net-verb file (a `remote`)
+    // dgram_len != 0: the NEXT Tread of data takes one datagram of so many bytes
+    // (ns_payload) from g_ns_other:53, cut to what the read asks for. Asked with
+    // P9_DATA_ADDR, the sender stands in front. With none there it reads 0 bytes.
+    u32  dgram_len;
+    u32  data_reads, data_asked;
     u32  data_clunks;
+    // != NULL: how many references `watch` has at the NEXT data Tlopen
+    const struct Spoor *watch;
+    int  watch_ref;
 } g_ns;
 
 static void ns_put32(u8 *b, u32 v) {
@@ -135,6 +153,7 @@ static bool ns_step(u8 *kind, u32 *n, u64 *qpath, const u8 *nm, u16 len) {
     else if (ns_name_is(nm, len, "listen"))           k = NS_LISTEN;
     else if (ns_name_is(nm, len, "remote"))           k = NS_FILE;
     else if (ns_name_is(nm, len, "status") && g_ns.status) k = NS_STATUS;
+    else if (ns_name_is(nm, len, "ready") && g_ns.ready)   k = NS_FILE;
     else                                              return false;
     u64 h = *qpath >> 8;
     for (u16 i = 0; i < len; i++) h = h * 131u + nm[i];
@@ -158,8 +177,17 @@ static int ns_lerror(u8 *resp, size_t cap, u16 tag, u32 ecode) {
     return (int)(P9_HDR_LEN + 4);
 }
 
+static int ns_ref(const struct Spoor *s) {
+    return s ? __atomic_load_n(&s->ref, __ATOMIC_ACQUIRE) : -1;
+}
+
+static u8 ns_payload(u32 i) { return (u8)(i * 7u + 1u); }
+static const u8 g_ns_other[4] = { 10, 0, 0, 9 };
+
 static void ns_qid(u8 *b, u8 kind, u64 qpath) {
-    b[0] = (kind == NS_DIR) ? P9_QTDIR : P9_QTFILE;
+    // netd answers for the readiness of its data, and reads the marks in an offset.
+    b[0] = (kind == NS_DIR || kind == g_ns.as_dir) ? P9_QTDIR
+         : (kind == NS_DATA) ? P9_QTPOLL : P9_QTFILE;
     ns_put64(b + 5, qpath);
 }
 
@@ -247,6 +275,10 @@ static int ns_responder(void *ctx, const u8 *req, size_t req_len,
         } else if (f->kind == NS_DATA) {
             g_ns.data_opens++;
             g_ns.data_intr = intr;
+            if (g_ns.watch) {
+                g_ns.watch_ref = ns_ref(g_ns.watch);
+                g_ns.watch     = NULL;
+            }
             g_ns.peer_due = true;
             if (g_ns.data_fail) {
                 u32 ec = g_ns.data_fail;
@@ -264,6 +296,22 @@ static int ns_responder(void *ctx, const u8 *req, size_t req_len,
         struct ns_fid *f = (req_len >= P9_HDR_LEN + 16) ? ns_find(ns_get32(req + 7)) : NULL;
         if (!f) return ns_lerror(resp, resp_cap, tag, 9);
         u64  offset = (u64)ns_get32(req + 11) | ((u64)ns_get32(req + 15) << 32);
+        if (f->kind == NS_DATA) {
+            const u32 asked = ns_get32(req + 19);
+            const u32 head  = (offset & P9_DATA_ADDR) ? P9_DATA_ADDR_LEN : 0;
+            u8  from[P9_DATA_ADDR_LEN];
+            vivarium_dgram_header_put(from, g_ns_other, 53);
+            u32 n = g_ns.dgram_len ? head + g_ns.dgram_len : 0;
+            if (n > asked) n = asked;
+            g_ns.data_reads++;
+            g_ns.data_asked = asked;
+            g_ns.dgram_len  = 0;
+            int t = ns_hdr(resp, resp_cap, P9_HDR_LEN + 4 + (size_t)n, P9_RREAD, tag);
+            if (t < 0) return -1;
+            ns_put32(resp + 7, n);
+            for (u32 i = 0; i < n; i++) resp[11 + i] = i < head ? from[i] : ns_payload(i - head);
+            return t;
+        }
         char dec[16] = { 0 };
         u32  dn = 0;
         if (f->kind == NS_STATUS) {
@@ -292,6 +340,13 @@ static int ns_responder(void *ctx, const u8 *req, size_t req_len,
         if (!f) return ns_lerror(resp, resp_cap, tag, 9);
         u32 count = ns_get32(req + 19);
         if (f->kind == NS_FILE) g_ns.file_writes++;
+        if (f->kind == NS_DATA) {
+            g_ns.data_writes++;
+            g_ns.data_at  = (u64)ns_get32(req + 11) | ((u64)ns_get32(req + 15) << 32);
+            g_ns.data_len = count;
+            for (u32 i = 0; i < sizeof(g_ns.data_head); i++)
+                g_ns.data_head[i] = (i < count && (size_t)23 + i < req_len) ? req[23 + i] : 0;
+        }
         if (f->kind == NS_CTL) {
             g_ns.ctl_writes++;
             g_ns.dial_intr = intr;
@@ -300,6 +355,11 @@ static int ns_responder(void *ctx, const u8 *req, size_t req_len,
                             (size_t)23 + i < req_len; i++)
                 g_ns.verb[g_ns.verb_len++] = (char)req[23 + i];
             g_ns.verb[g_ns.verb_len] = '\0';
+            if (g_ns.verb_fail) {
+                u32 ec = g_ns.verb_fail;
+                g_ns.verb_fail = 0;
+                return ns_lerror(resp, resp_cap, tag, ec);
+            }
         }
         int t = ns_hdr(resp, resp_cap, P9_HDR_LEN + 4, P9_RWRITE, tag);
         if (t < 0) return -1;
@@ -490,7 +550,6 @@ static bool ns_verb_is(const char *lit) {
 }
 
 static const u8 g_ns_peer[4]  = { 10, 0, 0, 2 };
-static const u8 g_ns_other[4] = { 10, 0, 0, 9 };
 
 // ---------------------------------------------------------------------------
 // accept: the listen open is the wait; everything after it is a dequeued
@@ -525,6 +584,82 @@ void test_vivsock_accept_wait_is_over(void) {
     TEST_ASSERT(arow && ea.state == VIV_SOCK_CONNECTED && ea.n == 8,
                 "the new fd is a CONNECTED row on the accepted conversation");
     TEST_EXPECT_EQ(akind, (u8)NS_DATA, "and names that conversation's data file");
+}
+
+// What /net is, the caller's namespace says. A directory is no file of a connection: accept
+// and connect refuse one as its data, socket one as its ctl, and a poll has no readiness
+// file in it for the socket table to keep. The control, one variable away: a file.
+void test_vivsock_a_directory_is_no_connection(void) {
+    struct Proc *p = ns_proc();
+    TEST_ASSERT(p != NULL, "fixture: a /net stub over dev9p");
+    s64 lfd = ns_socket(p, VIV_NET_TCP, 7, VIV_SOCK_LISTENING);
+    s64 cfd = ns_socket(p, VIV_NET_TCP, 8, VIV_SOCK_FRESH);
+    bool up = lfd >= 0 && cfd >= 0;
+    g_ns.clone_n = 9;
+    g_ns.ready   = true;
+    struct { s64 accept, connect, socket, poll; s16 seen; bool kept; u8 state, names; } r[2];
+    for (u32 k = 0; up && k < 2; k++) {
+        const bool dir = k == 0;
+        g_ns.as_dir  = dir ? NS_DATA : 0;
+        r[k].accept  = viv_accept_for_test(p, (u64)lfd);
+        r[k].connect = viv_sock_connect_for_test(p, (u64)cfd, g_ns_peer, 80);
+        struct viv_sock e = { 0 };
+        r[k].state   = ns_row(p, cfd, &e) ? (u8)e.state : 0xffu;
+        r[k].names   = ns_fd_kind(p, cfd);
+        g_ns.as_dir  = dir ? NS_CTL : 0;
+        r[k].socket  = viv_socket_for_test(p, 2 /* AF_INET */, 1 /* SOCK_STREAM */, 0);
+        g_ns.as_dir  = dir ? NS_FILE : 0;
+        struct pollfd pfd = { .fd = (s32)lfd, .events = POLLIN };
+        r[k].poll    = viv_poll_translated(p, &pfd, 1, 0);
+        r[k].seen    = pfd.revents;
+        struct Spoor *sp = NULL;
+        r[k].kept    = viv_socktab_ready_get(p->socktab, (s32)lfd, &e, &sp) && sp;
+        spoor_clunk(sp);
+        g_ns.as_dir  = 0;
+    }
+    ns_free(p);
+    TEST_ASSERT(up, "two sockets' ctls opened");
+    TEST_EXPECT_EQ(r[0].accept, -(s64)T_E_IO, "accept refuses a directory");
+    TEST_EXPECT_EQ(r[0].connect, -(s64)T_E_IO, "so does connect");
+    TEST_ASSERT(r[0].state == VIV_SOCK_FRESH && r[0].names == NS_CTL, "whose socket is as before");
+    TEST_EXPECT_EQ(r[0].socket, -(s64)T_E_IO, "and socket");
+    TEST_EXPECT_EQ(r[0].poll, 1ll, "a poll answers for the entry");
+    TEST_EXPECT_EQ(r[0].seen, (s16)POLLNVAL, "as for a socket without a readiness file");
+    TEST_ASSERT(!r[0].kept, "and the table keeps none");
+    TEST_ASSERT(r[1].accept >= 0 && r[1].connect == 0 && r[1].socket >= 0, "control: files are taken");
+    TEST_ASSERT(r[1].state == VIV_SOCK_CONNECTED && r[1].names == NS_DATA, "the socket is its data");
+    TEST_ASSERT(r[1].poll >= 0 && !(r[1].seen & POLLNVAL) && r[1].kept, "and the file is kept");
+}
+
+// A table that refuses the file of a new socket at the end: the call says so, its number and
+// its row are free again, and the connection is closed. The same calls then go through.
+void test_vivsock_a_refused_install_leaves_nothing(void) {
+    struct Proc *p = ns_proc();
+    TEST_ASSERT(p != NULL, "fixture: a /net stub over dev9p");
+    s64 lfd = ns_socket(p, VIV_NET_TCP, 7, VIV_SOCK_LISTENING);
+    g_ns.clone_n = 9;
+    struct viv_sock e;
+    const u32 c0 = g_ns.ctl_clunks;
+    handle_refuse_install_for_test();
+    const s64 none  = lfd >= 0 ? viv_socket_for_test(p, 2, 1, 0) : 0;
+    const u32 shut  = g_ns.ctl_clunks - c0;
+    const bool row0 = ns_row(p, lfd + 1, &e);
+    const u32 d0 = g_ns.data_clunks;
+    handle_refuse_install_for_test();
+    const s64 lost  = lfd >= 0 ? viv_accept_for_test(p, (u64)lfd) : 0;
+    const u32 hung  = g_ns.data_clunks - d0;
+    const bool row1 = ns_row(p, lfd + 1, &e);
+    const s64 again = lfd >= 0 ? viv_socket_for_test(p, 2, 1, 0) : -1;
+    const s64 taken = lfd >= 0 ? viv_accept_for_test(p, (u64)lfd) : -1;
+    ns_free(p);
+    TEST_ASSERT(lfd >= 0, "the listening socket's ctl opened");
+    TEST_EXPECT_EQ(none, -(s64)T_E_NOMEM, "socket says why");
+    TEST_EXPECT_EQ(shut, 1u, "and closes the conversation");
+    TEST_EXPECT_EQ(lost, -(s64)T_E_NOMEM, "accept says why");
+    TEST_EXPECT_EQ(hung, 1u, "and hangs up");
+    TEST_ASSERT(!row0 && !row1, "neither leaves a row");
+    TEST_EXPECT_EQ(again, lfd + 1, "nor holds the number");
+    TEST_EXPECT_EQ(taken, lfd + 2, "a call that is not refused takes one");
 }
 
 // ---------------------------------------------------------------------------
@@ -783,6 +918,16 @@ void test_vivsock_connect_failure_verdicts(void) {
     TEST_ASSERT(p != NULL, "fixture: a /net stub over dev9p");
     s64 tfd = ns_socket(p, VIV_NET_TCP, 13, VIV_SOCK_FRESH);
     s64 rfd = ns_socket(p, VIV_NET_TCP, 14, VIV_SOCK_FRESH);
+    s64 vfd = ns_socket(p, VIV_NET_TCP, 15, VIV_SOCK_FRESH);
+    g_ns.verb_fail = 101;   // ENETUNREACH: there is no way to the peer
+    u32 opens_before = g_ns.data_opens;
+    current_thread()->note_interruptible = true;
+    s64 rc_v = (vfd >= 0) ? viv_sock_connect_for_test(p, (u64)vfd, g_ns_peer, 80) : -1;
+    current_thread()->note_interruptible = false;
+    u32 opens_after = g_ns.data_opens;
+    struct viv_sock ev;
+    bool vrow = ns_row(p, vfd, &ev);
+
     g_ns.data_fail = 110;   // ETIMEDOUT: netd's connect deadline
     current_thread()->note_interruptible = true;
     s64 rc_t = (tfd >= 0) ? viv_sock_connect_for_test(p, (u64)tfd, g_ns_peer, 80) : -1;
@@ -806,7 +951,10 @@ void test_vivsock_connect_failure_verdicts(void) {
     u32  writes_after = g_ns.ctl_writes;
     ns_free(p);
 
-    TEST_ASSERT(tfd >= 0 && rfd >= 0, "both sockets' ctl opened");
+    TEST_ASSERT(tfd >= 0 && rfd >= 0 && vfd >= 0, "the sockets' ctl opened");
+    TEST_EXPECT_EQ(rc_v, -101L, "a dial that never left is refused as netd says");
+    TEST_EXPECT_EQ(opens_after - opens_before, 0u, "and nothing waits for it");
+    TEST_ASSERT(vrow && ev.state == VIV_SOCK_FRESH, "the row is FRESH");
     TEST_EXPECT_EQ(rc_t, -(s64)T_E_TIMEDOUT, "a timed-out dial is ETIMEDOUT, as netd says");
     TEST_ASSERT(trow && et.state == VIV_SOCK_FRESH && et.remote_port == 0,
                 "the timed-out row is FRESH with its peer forgotten");
@@ -1225,19 +1373,16 @@ static const struct Spoor *ns_row_ctl(const struct viv_socktab *tab, s64 fd) {
     return NULL;
 }
 
-static int ns_ref(const struct Spoor *s) {
-    return s ? __atomic_load_n(&s->ref, __ATOMIC_ACQUIRE) : -1;
-}
-
 // A peer thread's dup3(file, sockfd) installs the file BEFORE it drops the
 // socket's row, so for a moment the number's row says "socket" while its slot
-// holds the file. An arm that read the row in that moment pins the file; each
-// ctl-verb arm -- connect's dial, listen's announce, the datagram sendto's
-// re-dial -- must refuse it (ENOTSOCK: the number is a file now) before
-// writing a byte, and connect must not swap the file out for a connection. The
-// control, one variable away: the same arms on unswapped sockets write their
-// verbs to ctl -- and a socket()-made row holds its ctl with a reference of its
-// own, which a connect gives up once the fd is data.
+// holds the file. An arm that read the row in that moment pins the file; each arm
+// that needs the ctl -- connect's dial, listen's announce, the datagram sendto,
+// which holds its conversation by it -- must refuse it (ENOTSOCK: the number is a
+// file now) before writing a byte, and connect must not swap the file out for a
+// connection. The control, one variable away: the same arms on unswapped sockets
+// write their verbs to ctl, the datagram its destination to data -- and a
+// socket()-made row holds its ctl with a reference of its own, which a connect
+// gives up once the fd is data.
 void test_vivsock_ctl_verbs_need_their_ctl(void) {
     struct Proc *p = ns_proc();
     TEST_ASSERT(p != NULL, "fixture: a /net stub over dev9p");
@@ -1264,10 +1409,14 @@ void test_vivsock_ctl_verbs_need_their_ctl(void) {
     bool clverb = ns_verb_is("announce *!8080");
 
     s64  cdfd   = ns_socket(p, VIV_NET_UDP, 33, VIV_SOCK_FRESH);
-    u32  m2 = g_ns.ctl_writes, o2 = g_ns.data_opens;
+    u32  m2 = g_ns.ctl_writes, o2 = g_ns.data_opens, d2 = g_ns.data_writes;
     s64  cdrc   = (cdfd >= 0) ? viv_sock_dgram_send_for_test(p, (u64)cdfd, g_ns_peer, 53) : -1;
     u32  cdw = g_ns.ctl_writes - m2, cdo = g_ns.data_opens - o2;
-    bool cdverb = ns_verb_is("connect 10.0.0.2!53");
+    u32  cdd = g_ns.data_writes - d2, cdlen = g_ns.data_len;
+    u64  cdat = g_ns.data_at;
+    u8   cdip[4] = { 0 };
+    u16  cdport  = 0;
+    bool cdname  = vivarium_dgram_header_get(g_ns.data_head, cdip, &cdport);
 
     s64  sc  = ns_socket(p, VIV_NET_TCP, 34, VIV_SOCK_FRESH);
     s64  sl  = ns_socket(p, VIV_NET_TCP, 35, VIV_SOCK_FRESH);
@@ -1300,9 +1449,13 @@ void test_vivsock_ctl_verbs_need_their_ctl(void) {
     TEST_EXPECT_EQ(clw, 1u, "control: its announce is written to ctl");
     TEST_ASSERT(clverb, "control: for the bound port");
     TEST_EXPECT_EQ(cdrc, 0, "control: a datagram sendto on an unraced socket succeeds");
-    TEST_EXPECT_EQ(cdw, 1u, "control: its re-dial is written to ctl");
-    TEST_ASSERT(cdverb, "control: naming the destination");
-    TEST_EXPECT_EQ(cdo, 1u, "control: and the datagram rides a data fid");
+    TEST_EXPECT_EQ(cdw, 0u, "control: and commands nothing, so the socket has no peer");
+    TEST_EXPECT_EQ(cdo, 1u, "control: the datagram rides a data fid of its own");
+    TEST_EXPECT_EQ(cdd, 1u, "control: in one write");
+    TEST_EXPECT_EQ(cdat, (u64)P9_DATA_ADDR, "control: that says an address goes ahead");
+    TEST_EXPECT_EQ(cdlen, P9_DATA_ADDR_LEN, "control: of no payload here");
+    TEST_ASSERT(cdname && cdport == 53 && cdip[0] == g_ns_peer[0] && cdip[3] == g_ns_peer[3],
+                "control: naming the destination");
 
     TEST_ASSERT(held, "fixture: three numbers held at dup3's window");
     TEST_EXPECT_EQ(src, -(s64)T_E_NOTSOCK, "connect refuses a number whose slot is not its ctl");
@@ -1603,4 +1756,226 @@ void test_vivsock_connect_commits_a_realiased_row(void) {
     TEST_ASSERT(rid == NULL, "which gave its ctl identity up");
     TEST_EXPECT_EQ(again, -(s64)T_E_ISCONN, "so the number answers as the connected socket");
     TEST_ASSERT(drow && did == id, "control: the dup keeps the ctl its slot still holds");
+}
+
+// ---------------------------------------------------------------------------
+// recvmsg: one read of the conversation, scattered over the guest's vector. The
+// vector has to be readable, so the calls run on a thread of the fixture's Proc
+// with pages of its own: the msghdr at 0, the vector at 0x80, the name at 0x100,
+// two buffers at 0x200 and 0x300, a long one in the pages behind.
+// ---------------------------------------------------------------------------
+enum { RM_CUT, RM_FITS, RM_FULL, RM_NO_ROOM, RM_LONG, RM_PEER, RM_EMPTY, RM_STREAM, RM_END,
+       RM_NO_NAME, RM_TOO_MANY, RM_CLOSED, RM_CONNECTED, RM_POOR, RM_POOR_DGRAM, RM_LEGS };
+static struct {
+    struct Proc  *p;
+    u64           va;
+    s64           udp, conn, tcp, closes, connects;
+    int           refs, held;                        // on udp's ctl: before, and at `data`'s open
+    bool          met[2];
+    volatile u32  done;
+    volatile bool exited;
+    bool          there;
+    s64           rc[RM_LEGS];
+    u32           reads[RM_LEGS], asked[RM_LEGS];
+    struct viv_linux_msghdr mh[RM_LEGS];
+    u8            name[RM_LEGS][16];
+    u8            a[RM_LEGS][12], b[RM_LEGS][32];    // the two buffers' first bytes
+    u32           long_ok;
+} g_rm;
+
+static void rm_run(u32 leg, s64 fd, u32 dgram, u64 count, u32 namelen, bool name) {
+    const u64 va = g_rm.va;
+    u8 clean[32];
+    for (u32 i = 0; i < sizeof(clean); i++) clean[i] = 0xEE;
+    struct viv_linux_msghdr mh = {
+        .msg_name = name ? va + 0x100 : 0, .msg_namelen = namelen,
+        .msg_iov = va + 0x80, .msg_iovlen = count,
+        .msg_control = 0, .msg_controllen = 99, .msg_flags = 0x7777,
+    };
+    g_rm.there &= uaccess_copy_out(va, &mh, sizeof(mh)) == 0 &&
+                  uaccess_copy_out(va + 0x100, clean, 16) == 0 &&
+                  uaccess_copy_out(va + 0x200, clean, 12) == 0 &&
+                  uaccess_copy_out(va + 0x300, clean, 32) == 0;
+    g_ns.data_reads = 0;
+    g_ns.data_asked = 0;
+    g_ns.dgram_len  = dgram;
+    g_rm.rc[leg]    = viv_recvmsg_for_test(g_rm.p, (u64)fd, va);
+    g_rm.reads[leg] = g_ns.data_reads;
+    g_rm.asked[leg] = g_ns.data_asked;
+    g_rm.there &= uaccess_copy_in(&g_rm.mh[leg], va, sizeof(mh)) == 0 &&
+                  uaccess_copy_in(g_rm.name[leg], va + 0x100, 16) == 0 &&
+                  uaccess_copy_in(g_rm.a[leg], va + 0x200, 12) == 0 &&
+                  uaccess_copy_in(g_rm.b[leg], va + 0x300, 32) == 0;
+}
+
+static void rm_vec(u32 i, u64 base, u64 len) {
+    struct viv_linux_iovec e = { .base = base, .len = len };
+    g_rm.there &= uaccess_copy_out(g_rm.va + 0x80 + i * sizeof(e), &e, sizeof(e)) == 0;
+}
+
+static void rm_entry(void) {
+    const u64 va = g_rm.va;
+    g_rm.there = true;
+    rm_vec(0, va + 0x200, 10); rm_vec(1, 0, 0); rm_vec(2, va + 0x300, 30);
+    rm_run(RM_CUT,     g_rm.udp,  100, 3, 16, true);
+    rm_run(RM_FITS,    g_rm.udp,  25,  3, 16, true);
+    rm_run(RM_FULL,    g_rm.udp,  40,  3, 16, true);
+    rm_run(RM_NO_ROOM, g_rm.udp,  100, 0, 16, true);
+    rm_run(RM_PEER,    g_rm.conn, 100, 3, 8,  true);
+    rm_run(RM_EMPTY,   g_rm.conn, 0,   3, 16, true);
+    rm_run(RM_STREAM,  g_rm.tcp,  40,  3, 16, true);
+    rm_run(RM_END,     g_rm.tcp,  0,   3, 16, true);
+    rm_run(RM_NO_NAME, g_rm.udp,  25,  3, 16, false);
+    rm_run(RM_TOO_MANY, g_rm.udp, 25,  VIV_UIO_MAXIOV + 1u, 16, true);
+    rm_vec(0, va + PAGE_SIZE, 2 * PAGE_SIZE);
+    rm_run(RM_LONG,    g_rm.udp,  6000, 1, 16, true);
+    for (u32 i = 0; i < 6000; i += 1u) {
+        u8 b = 0;
+        if (uaccess_copy_in(&b, va + PAGE_SIZE + i, 1) == 0 && b == ns_payload(i)) g_rm.long_ok++;
+    }
+
+    // A peer thread between the look at the row and the pin of its ctl.
+    rm_vec(0, va + 0x200, 10); rm_vec(1, 0, 0); rm_vec(2, va + 0x300, 30);
+    viv_sock_pin_hook_for_test(ns_peer_at_pin);
+    if (ns_peer_arm(g_rm.p, VIV_NET_UDP, 6, PEER_CLOSES))
+        rm_run(RM_CLOSED, g_rm.closes, 25, 3, 16, true);
+    g_rm.met[0] = g_peer.done;
+    ns_peer_settle();
+    if (ns_peer_arm(g_rm.p, VIV_NET_UDP, 7, PEER_CONNECTS))
+        rm_run(RM_CONNECTED, g_rm.connects, 25, 3, 16, true);
+    g_rm.met[1] = g_peer.done;
+    ns_peer_settle();
+    viv_sock_pin_hook_for_test(NULL);
+    g_peer.p = NULL;
+
+    const struct Spoor *ctl = ns_row_ctl(g_rm.p->socktab, g_rm.udp);
+    g_rm.refs = ctl ? ns_ref(ctl) : 0;
+    g_ns.watch     = ctl;
+    g_ns.watch_ref = 0;
+    rm_run(RM_FITS, g_rm.udp, 25, 3, 16, true);
+    g_rm.held  = g_ns.watch_ref;
+    g_ns.watch = NULL;
+
+    // No budget, and one page left in the pool.
+    rm_vec(0, va + PAGE_SIZE, 2 * PAGE_SIZE);
+    (void)image_cache_evict_idle_for_test();
+    g_rm.p->bounce_bytes = PROC_BOUNCE_MAX;
+    const u32 room = capacity_pool_pages() - capacity_pool_charged() - 1u;
+    capacity_pool_park_for_test(room);
+    rm_run(RM_POOR,       g_rm.tcp, 6000, 1, 16, true);
+    rm_run(RM_POOR_DGRAM, g_rm.udp, 6000, 1, 16, true);
+    capacity_pool_unpark_for_test(room);
+    g_rm.p->bounce_bytes = 0;
+    g_rm.done = 1;
+    test_thread_park_terminal(&g_rm.exited);
+}
+
+static bool rm_sockaddr_is(const u8 *sa, u32 n, const u8 ip4[4], u16 port) {
+    const u8 want[16] = { 2 /* AF_INET */, 0, (u8)(port >> 8), (u8)port, ip4[0], ip4[1], ip4[2], ip4[3] };
+    for (u32 i = 0; i < 16; i++) if (sa[i] != (i < n ? want[i] : 0xEE)) return false;
+    return true;
+}
+
+// A socket past its connect: the fd is data, its row knows the peer.
+static s64 rm_connected(struct Proc *p, enum viv_net_proto proto, u32 n) {
+    int err = 0;
+    struct viv_sock e;
+    struct Spoor *s = ns_open(p, proto, n, "data", &err);
+    if (!s) return -1;
+    hidx_t fd = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, s);
+    if (fd < 0) { spoor_clunk(s); return -1; }
+    if (!viv_socktab_claim(p->socktab, (s32)fd, proto, n, VIV_SOCK_CONNECTED, NULL) ||
+        !ns_row(p, fd, &e) ||
+        !viv_socktab_record_remote(p->socktab, (s32)fd, e.epoch, 0x0A000002u, 80)) return -1;
+    return (s64)fd;
+}
+
+void test_vivsock_recvmsg_scatters_one_datagram(void) {
+    for (size_t i = 0; i < sizeof(g_rm); i++) ((u8 *)&g_rm)[i] = 0;
+    struct Proc *p = ns_proc();
+    TEST_ASSERT(p != NULL, "fixture: a /net stub over dev9p");
+    struct viv_sock e;
+    g_rm.p    = p;
+    g_rm.udp  = ns_socket(p, VIV_NET_UDP, 3, VIV_SOCK_FRESH);
+    g_rm.conn = rm_connected(p, VIV_NET_UDP, 4);
+    g_rm.tcp  = rm_connected(p, VIV_NET_TCP, 5);
+    g_rm.closes   = ns_socket(p, VIV_NET_UDP, 6, VIV_SOCK_FRESH);
+    g_rm.connects = ns_socket(p, VIV_NET_UDP, 7, VIV_SOCK_FRESH);
+    // Each has sent once, to a server that is not the one that answers: recvmsg
+    // refuses one that never sent before it looks at anything else.
+    const s64 sent[3] = { g_rm.udp, g_rm.closes, g_rm.connects };
+    bool ok = g_rm.conn >= 0 && g_rm.tcp >= 0;
+    for (u32 i = 0; i < 3; i++)
+        ok = ok && ns_row(p, sent[i], &e) &&
+             viv_socktab_record_remote(p->socktab, (s32)sent[i], e.epoch, 0x0A000002u, 80);
+    s64 va = sys_burrow_attach_for_proc(p, 3 * PAGE_SIZE);
+    g_rm.va = (u64)va;
+    struct Thread *t = (ok && va > 0) ? thread_create(p, rm_entry) : NULL;
+    if (t) {
+        ready(t);
+        TEST_YIELD_UNTIL_SOFT(g_rm.done == 1);
+        test_thread_join_last(p, &g_rm.exited);
+    }
+    ns_free(p);
+
+    TEST_ASSERT(t != NULL, "five sockets, pages and a thread");
+    TEST_ASSERT(g_rm.there, "the message was there");
+    TEST_EXPECT_EQ(g_rm.rc[RM_CUT], 40, "a longer datagram fills the vector");
+    TEST_EXPECT_EQ(g_rm.mh[RM_CUT].msg_flags, VIV_MSG_TRUNC, "and says that it was longer");
+    TEST_EXPECT_EQ(g_rm.reads[RM_CUT], 1u, "from one read");
+    TEST_EXPECT_EQ(g_rm.asked[RM_CUT], P9_DATA_ADDR_LEN + 41u, "of a byte more than there is room for");
+    for (u32 i = 0; i < 10; i++)
+        TEST_EXPECT_EQ(g_rm.a[RM_CUT][i], ns_payload(i), "the first entry");
+    for (u32 i = 0; i < 30; i++)
+        TEST_EXPECT_EQ(g_rm.b[RM_CUT][i], ns_payload(10 + i), "the last");
+    TEST_ASSERT(g_rm.a[RM_CUT][10] == 0xEE && g_rm.b[RM_CUT][30] == 0xEE, "and nothing past them");
+    TEST_ASSERT(rm_sockaddr_is(g_rm.name[RM_CUT], 16, g_ns_other, 53), "it names who sent it");
+    TEST_EXPECT_EQ(g_rm.mh[RM_CUT].msg_namelen, 16u, "in a whole sockaddr_in");
+    TEST_EXPECT_EQ(g_rm.mh[RM_CUT].msg_controllen, 0ull, "with no control data");
+
+    TEST_EXPECT_EQ(g_rm.rc[RM_FITS], 25, "a shorter one is all there");
+    TEST_EXPECT_EQ(g_rm.mh[RM_FITS].msg_flags, 0, "and whole");
+    TEST_EXPECT_EQ(g_rm.b[RM_FITS][15], 0xEE, "the rest of the vector is as it was");
+    TEST_EXPECT_EQ(g_rm.rc[RM_FULL], 40, "one that just fits");
+    TEST_EXPECT_EQ(g_rm.mh[RM_FULL].msg_flags, 0, "is whole too");
+    TEST_EXPECT_EQ(g_rm.rc[RM_NO_ROOM], 0, "with no entries");
+    TEST_EXPECT_EQ(g_rm.reads[RM_NO_ROOM], 1u, "the datagram is taken all the same");
+    TEST_EXPECT_EQ(g_rm.mh[RM_NO_ROOM].msg_flags, VIV_MSG_TRUNC, "and lost, as it says");
+    TEST_EXPECT_EQ(g_rm.rc[RM_LONG], 6000, "a datagram of more than a page");
+    TEST_EXPECT_EQ(g_rm.long_ok, 6000u, "arrives whole");
+    TEST_EXPECT_EQ(g_rm.mh[RM_LONG].msg_flags, 0, "and says so");
+
+    TEST_EXPECT_EQ(g_rm.rc[RM_PEER], 40, "a connected socket's datagram");
+    TEST_EXPECT_EQ(g_rm.asked[RM_PEER], 41u, "is asked for in the same way");
+    TEST_EXPECT_EQ(g_rm.mh[RM_PEER].msg_flags, VIV_MSG_TRUNC, "cut in the same way");
+    TEST_ASSERT(rm_sockaddr_is(g_rm.name[RM_PEER], 8, g_ns_peer, 80), "from its peer, as far as the buffer goes");
+    TEST_EXPECT_EQ(g_rm.mh[RM_PEER].msg_namelen, 16u, "whose name is longer than that");
+    TEST_EXPECT_EQ(g_rm.rc[RM_EMPTY], 0, "an empty datagram");
+    TEST_ASSERT(rm_sockaddr_is(g_rm.name[RM_EMPTY], 16, g_ns_peer, 80), "comes from somebody");
+    TEST_EXPECT_EQ(g_rm.mh[RM_EMPTY].msg_flags, 0, "and is whole");
+
+    TEST_EXPECT_EQ(g_rm.rc[RM_STREAM], 40, "a stream's bytes");
+    TEST_EXPECT_EQ(g_rm.asked[RM_STREAM], 40u, "are asked for as they fit");
+    TEST_EXPECT_EQ(g_rm.mh[RM_STREAM].msg_flags, 0, "are never cut");
+    TEST_EXPECT_EQ(g_rm.mh[RM_STREAM].msg_namelen, 0u, "and have no sender");
+    TEST_EXPECT_EQ(g_rm.rc[RM_END], 0, "its end");
+    TEST_EXPECT_EQ(g_rm.mh[RM_END].msg_flags, 0, "leaves nothing of the caller's in the message");
+    TEST_EXPECT_EQ(g_rm.mh[RM_END].msg_controllen, 0ull, "not there either");
+    TEST_EXPECT_EQ(g_rm.rc[RM_NO_NAME], 25, "with no buffer for the name");
+    TEST_EXPECT_EQ(g_rm.mh[RM_NO_NAME].msg_namelen, 16u, "its length is not touched");
+    TEST_EXPECT_EQ(g_rm.rc[RM_TOO_MANY], -(s64)T_E_INVAL, "one entry too many");
+    TEST_EXPECT_EQ(g_rm.reads[RM_TOO_MANY], 0u, "takes no datagram");
+
+    TEST_ASSERT(g_rm.met[0] && g_rm.met[1], "a peer closed one socket and connected another");
+    TEST_EXPECT_EQ(g_rm.rc[RM_CLOSED], -(s64)T_E_BADF, "the closed one is no descriptor");
+    TEST_EXPECT_EQ(g_rm.reads[RM_CLOSED], 0u, "and nobody's datagram is taken");
+    TEST_EXPECT_EQ(g_rm.rc[RM_CONNECTED], 25, "the connected one is read");
+    TEST_EXPECT_EQ(g_rm.asked[RM_CONNECTED], 41u, "as such, with no header before it");
+    TEST_ASSERT(rm_sockaddr_is(g_rm.name[RM_CONNECTED], 16, g_ns_peer, 80), "from its peer");
+    TEST_ASSERT(g_rm.refs > 0, "an unconnected socket has its ctl");
+    TEST_EXPECT_EQ(g_rm.held, g_rm.refs + 1, "which the call holds while it opens `data` by number");
+    TEST_EXPECT_EQ(g_rm.rc[RM_POOR], (s64)PAGE_SIZE, "with a page left a stream gives a page");
+    TEST_EXPECT_EQ(g_rm.asked[RM_POOR], (u32)PAGE_SIZE, "of which it was asked");
+    TEST_EXPECT_EQ(g_rm.rc[RM_POOR_DGRAM], -(s64)T_E_NOMEM, "a datagram is refused");
+    TEST_EXPECT_EQ(g_rm.reads[RM_POOR_DGRAM], 0u, "and still there");
 }

@@ -70,6 +70,32 @@ static void dev9p_close_clunk(struct p9_client *cl, struct p9_attached *owner,
     dev9p_clunk_settle(cl, owner, fid, p9_client_clunk_nowait(cl, fid));
 }
 
+// An op the server refuses for want of room, sent while a close handed to a
+// closer before it was not yet sent: that close may give the room back, and the
+// server orders only what it has been sent. So the op waits for it and goes out
+// once more (docs/FID-LIFECYCLE-DESIGN.md section 9, vote 214).
+struct room_try {
+    struct p9_attached *owner;
+    u64                 owed;    // the newest close the op is behind; 0: none
+};
+
+// Before the op is sent.
+static struct room_try room_try_begin(const struct dev9p_priv *p) {
+    return (struct room_try){ .owner = p->attached_owner,
+                              .owed  = p9_attached_closes_owed(p->attached_owner) };
+}
+
+// The op answered *rc: whether to send it once more, after the wait. A wait that
+// a death or a caught note ended puts that in *rc: the op applied nothing. One
+// that gave up leaves the server's ENOSPC.
+static bool room_try_again(struct room_try *t, int *rc) {
+    if (*rc != -T_E_NOSPC || t->owed == 0) return false;
+    int wr = p9_attached_closes_wait(t->owner, t->owed);
+    t->owed = 0;
+    if (wr != 0) *rc = wr;
+    return wr == 0;
+}
+
 // =============================================================================
 // Internal: priv allocation + lookup.
 // =============================================================================
@@ -136,6 +162,14 @@ bool dev9p_spoor_remote(struct Spoor *c) {
 static bool dev9p_content_versioned(struct Spoor *c) {
     struct dev9p_priv *p = priv_of(c);
     return p && p->client && !p->wb_eligible &&
+           __atomic_load_n(&p->client->cacheable, __ATOMIC_RELAXED);
+}
+
+// Dev.stored: a plain file of a server that versions content (Stratum). One that streams
+// (netd, ptyfs) may hold a read for as long as it likes.
+static bool dev9p_stored(struct Spoor *c) {
+    struct dev9p_priv *p = priv_of(c);
+    return p && p->client && c->qid.type == 0 &&
            __atomic_load_n(&p->client->cacheable, __ATOMIC_RELAXED);
 }
 
@@ -586,7 +620,10 @@ static void wb_loss_record(struct p9_client *cl, struct dev9p_fkey k, int err) {
     spin_unlock(&t->lock);
 }
 
-static int wb_flush_locked(struct dev9p_priv *p, u64 qid_path) {
+// One try at the flush. With `may_retry`, a run refused for want of room stays
+// staged with nothing latched, and the answer is WB_FLUSH_AGAIN.
+#define WB_FLUSH_AGAIN 1
+static int wb_flush_try_locked(struct dev9p_priv *p, u64 qid_path, bool may_retry) {
     u64 backoff = WB_FLUSH_WAIT_NS_MIN;
     while (p->wb_flushers != 0) {
         if (thread_die_pending(current_thread())) return -P9_E_IO;
@@ -646,6 +683,7 @@ static int wb_flush_locked(struct dev9p_priv *p, u64 qid_path) {
         // next flusher; resending a landed prefix rewrites the same bytes.
         if (wb_note_cancelled(err) || thread_die_pending(current_thread()))
             return err;
+        if (may_retry && err == -T_E_NOSPC) return WB_FLUSH_AGAIN;
         int rep = wb_refusal_errno(err);
         if (p->wb_err == 0) p->wb_err = -rep;   // positive errno
         // Recorded for the file's other opens before the latch can be seen: a
@@ -662,6 +700,20 @@ static int wb_flush_locked(struct dev9p_priv *p, u64 qid_path) {
     if (p->wb_len == total && p->wb_off == off)
         p->wb_len = 0;
     return 0;
+}
+
+// The wait for the closes a refused run is behind holds no flusher's place: one
+// of them may be a job that flushes this same run, and it waits for that place.
+// The run it leaves staged may be gone when the wait ends, its refusal latched.
+static int wb_flush_locked(struct dev9p_priv *p, u64 qid_path) {
+    struct room_try room = room_try_begin(p);
+    int rc = wb_flush_try_locked(p, qid_path, room.owed != 0);
+    if (rc != WB_FLUSH_AGAIN) return rc;
+    rc = -T_E_NOSPC;
+    spin_unlock(&p->wb_lock);
+    bool again = room_try_again(&room, &rc);
+    spin_lock(&p->wb_lock);
+    return again ? wb_flush_try_locked(p, qid_path, false) : rc;
 }
 
 // Staging has stopped for good (the anchor is gone, never set again) and no
@@ -2456,7 +2508,10 @@ static struct Spoor *dev9p_open(struct Spoor *c, int omode) {
     }
     struct p9_qid qid;
     u32 iounit;
-    int rc = p9_client_lopen(p->client, p->fid, flags, &qid, &iounit);
+    struct room_try room = room_try_begin(p);
+    int rc;
+    do rc = p9_client_lopen(p->client, p->fid, flags, &qid, &iounit);
+    while (room_try_again(&room, &rc));
     if (rc != 0) {
         // A failed truncating Tlopen may have truncated: drop as one that
         // answered does, under the pin.
@@ -2547,8 +2602,10 @@ static struct Spoor *dev9p_create(struct Spoor *c, const char *name,
         struct p9_walk_hold hold;
         int rc = p9_client_walk_hold(p->client, &hold);
         if (rc != 0) { p->create_errno = rc; return NULL; }   // nothing made
-        rc = p9_client_mkdir(p->client, p->fid, (const u8 *)name, name_len,
-                             mode, gid, &qid);
+        struct room_try room = room_try_begin(p);
+        do rc = p9_client_mkdir(p->client, p->fid, (const u8 *)name, name_len,
+                                mode, gid, &qid);
+        while (room_try_again(&room, &rc));
         if (rc != 0) {                            // p->fid still parent; caller clunks
             p9_client_walk_unhold(p->client, &hold);
             p->create_errno = rc;                 // #99: record the real Rlerror errno (e.g. -EEXIST)
@@ -2596,8 +2653,11 @@ static struct Spoor *dev9p_create(struct Spoor *c, const char *name,
         // name that exists, which a server honouring the flags would otherwise
         // open. 0200 == Linux O_EXCL.
         flags |= 0200u;
-        int rc = p9_client_lcreate(p->client, p->fid, (const u8 *)name, name_len,
-                                    flags, mode, gid, &qid, &iounit);
+        struct room_try room = room_try_begin(p);
+        int rc;
+        do rc = p9_client_lcreate(p->client, p->fid, (const u8 *)name, name_len,
+                                  flags, mode, gid, &qid, &iounit);
+        while (room_try_again(&room, &rc));
         if (rc != 0) {                            // p->fid still parent; caller clunks
             p->create_errno = rc;                 // #99: record the real Rlerror errno (e.g. -EEXIST)
             if (rc == -T_E_EXIST)                 // #99: EEXIST PROVES the file exists,
@@ -3040,13 +3100,22 @@ static int dev9p_close(struct Spoor *c) {
     return crc;
 }
 
+// O_NONBLOCK is the open file's, and the wait is the server's: say it in the
+// request. Only a server that marked the file reads it there (P9_QTPOLL). A cursor
+// means nothing to such a file and must not stand beside a mark.
+static u64 dev9p_conv_offset(struct Spoor *c, u64 offset) {
+    if (!(c->qid.type & QTPOLL) || !(spoor_flag_get(c) & CNONBLOCK)) return offset;
+    return (offset < P9_DATA_ASK ? 0 : offset) | P9_DATA_NOWAIT;
+}
+
 static long dev9p_read(struct Spoor *c, void *buf, long n, s64 off) {
     struct dev9p_priv *p = priv_of(c);
     if (!p) return -1;
-    if (n <= 0) return 0;
+    // A marked read of no bytes asks a conversation for the error that stands.
+    if (n < 0 || (n == 0 && (off < 0 || (u64)off < P9_DATA_ASK))) return 0;
     // u32 cap on the read count + s64-to-u64 cast on offset.
     u32 count = (n > 0x7fffffffL) ? 0x7fffffffu : (u32)n;
-    u64 offset = (off < 0) ? 0 : (u64)off;
+    u64 offset = dev9p_conv_offset(c, (off < 0) ? 0 : (u64)off);
     // FID-LIFECYCLE cached-open serve: the immutable open-time snapshot
     // (section 3.3) -- every read of this open sees the open-time content
     // (close-to-open). No lock, no RPC: the buffer never mutates post-mint.
@@ -3138,6 +3207,12 @@ static long dev9p_read(struct Spoor *c, void *buf, long n, s64 off) {
     if (cacheable && count > LARDER_PAGE_SIZE) {
         u32 mis = (u32)(offset % LARDER_PAGE_SIZE);
         if (mis) { wire_off = offset - mis; lead = mis; }
+        // What one message cannot carry ends on a page boundary, for the caller asks for
+        // the rest at once (spoor_rw_user). A rest of a few bytes behind a partial page
+        // would take a wire read by itself, on the exact path, which fills no page; and
+        // the next call starts past it, so that hole would never heal.
+        u32 most = p9_client_read_most(p->client);
+        if (count > most && most > LARDER_PAGE_SIZE) count = most - most % LARDER_PAGE_SIZE;
     }
     u32 got = 0;
     int rc = p9_client_read(p->client, rfid, wire_off, count, (u8 *)buf, &got);
@@ -3222,7 +3297,7 @@ static long dev9p_write(struct Spoor *c, const void *buf, long n, s64 off) {
                                      // the omode-derived handle rights already deny)
     if (n <= 0) return 0;
     u32 count = (n > 0x7fffffffL) ? 0x7fffffffu : (u32)n;
-    u64 offset = (off < 0) ? 0 : (u64)off;
+    u64 offset = dev9p_conv_offset(c, (off < 0) ? 0 : (u64)off);
     // LARDER-DESIGN 12.6: a write through an open that is not the file's holder
     // lands the holder's older bytes first and stops it staging. Every write
     // pins the file until it has landed and its drops are done, the holder's own
@@ -3234,6 +3309,17 @@ static long dev9p_write(struct Spoor *c, const void *buf, long n, s64 off) {
         if (lr < 0) return (long)lr;
     }
     long r = dev9p_write_on(p, c, buf, count, offset);
+    // A stream takes what it has room for, and one message carries only so much. A
+    // write that may wait goes on until all is taken, as send(2) does; a datagram
+    // goes whole or not at all.
+    if ((c->qid.type & QTPOLL) && !(offset & P9_DATA_NOWAIT)) {
+        u64 rest = (offset < P9_DATA_ASK ? 0 : offset) | P9_DATA_ASK | P9_DATA_REST;
+        while (r > 0 && (u32)r < count) {
+            long k = dev9p_write_on(p, c, (const u8 *)buf + r, count - (u32)r, rest);
+            if (k <= 0) break;
+            r += k;
+        }
+    }
     wb_unpin(&pin);
     return r;
 }
@@ -3250,8 +3336,11 @@ static long dev9p_write_on(struct dev9p_priv *p, struct Spoor *c, const void *bu
         if (staged != 0) return staged;
     }
     u32 accepted = 0;
-    int rc = p9_client_write(p->client, p->fid, offset, count,
-                              (const u8 *)buf, &accepted);
+    struct room_try room = room_try_begin(p);
+    int rc;
+    do rc = p9_client_write(p->client, p->fid, offset, count,
+                            (const u8 *)buf, &accepted);
+    while (room_try_again(&room, &rc));
     // #3 (Area F errno-rollout): propagate the real Stratum ecode instead of
     // collapsing to -1. p9_client_write returns -(T_E_*) on an Rlerror (e.g.
     // -T_E_NOSPC, -T_E_IO) or -P9_E_IO on transport death, with P9_E_* ==
@@ -3353,6 +3442,14 @@ static long dev9p_bwrite(struct Spoor *c, struct Block *bp, s64 off) {
     return -1;
 }
 
+static int fsync_fid(const struct dev9p_priv *p, u32 fid, u32 datasync) {
+    struct room_try room = room_try_begin(p);
+    int rc;
+    do rc = p9_client_fsync(p->client, fid, datasync);
+    while (room_try_again(&room, &rc));
+    return rc;
+}
+
 // Durability barrier -> Stratum Tsync (FS-mutation foundation; section 9.2).
 static int dev9p_fsync(struct Spoor *c, u32 datasync) {
     struct dev9p_priv *p = priv_of(c);
@@ -3416,16 +3513,15 @@ static int dev9p_fsync(struct Spoor *c, u32 datasync) {
     if (p->cached_open) {
         int br = co_bind(p);
         struct dev9p_priv *sp = p->co_start ? priv_of(p->co_start) : NULL;
-        if (br == -T_E_STALE && sp)
-            return p9_client_fsync(p->client, sp->fid, datasync);
+        if (br == -T_E_STALE && sp) return fsync_fid(p, sp->fid, datasync);
         if (br != 0) return br;
-        return p9_client_fsync(p->client, lock_fid(p), datasync);
+        return fsync_fid(p, lock_fid(p), datasync);
     }
     // Area-F errno rollout (the slot the #3 pass missed): propagate the real
     // ecode -- p9_client_fsync returns 0 or -(T_E_*)/-P9_E_IO, already a valid
     // -errno in [-4095,-1]. Collapsing to -1 masked the underlying failure
     // (the post-go-build fsync cascade read as a meaningless EPERM).
-    return p9_client_fsync(p->client, p->fid, datasync);
+    return fsync_fid(p, p->fid, datasync);
 }
 
 // What a Loom FSYNC whose Tfsync succeeded is told (LARDER-DESIGN 12.6, vote
@@ -4065,8 +4161,11 @@ static int dev9p_rename(struct Spoor *olddir, const char *oldname,
     u64 g2victim = 0;
     bool g2have  = larder_dentry_lookup(&od->client->larder, newdir->qid.path,
                                         newname, nl, &g2victim);
-    int rc = p9_client_renameat(od->client, od->fid, (const u8 *)oldname, ol,
-                                nd->fid, (const u8 *)newname, nl);
+    struct room_try room = room_try_begin(od);
+    int rc;
+    do rc = p9_client_renameat(od->client, od->fid, (const u8 *)oldname, ol,
+                               nd->fid, (const u8 *)newname, nl);
+    while (room_try_again(&room, &rc));
     // #80: propagate the server's verdict instead of flattening it. A rename
     // onto a non-empty directory (ENOTEMPTY), across devices (EXDEV), or onto a
     // directory from a file (EISDIR) each reaches the caller as itself.
@@ -4116,7 +4215,10 @@ static int dev9p_unlink(struct Spoor *parent, const char *name, u32 flags) {
     u64 g2victim = 0;
     bool g2have  = larder_dentry_lookup(&p->client->larder, parent->qid.path,
                                         name, nl, &g2victim);
-    int rc = p9_client_unlinkat(p->client, p->fid, (const u8 *)name, nl, flags);
+    struct room_try room = room_try_begin(p);
+    int rc;
+    do rc = p9_client_unlinkat(p->client, p->fid, (const u8 *)name, nl, flags);
+    while (room_try_again(&room, &rc));
     // #80: propagate the server's verdict instead of flattening it to -1
     // (== T_E_PERM, which the pouch boundary-line renders as the generic EIO).
     // This is the motivating case: unlink-on-a-directory answers EISDIR (or
@@ -4220,6 +4322,13 @@ static int dev9p_wstat_native(struct Spoor *c, u32 valid, u32 mode,
     return ret;
 }
 
+// The changes a server makes one after another for one Tsetattr.
+static u32 setattr_things(u32 valid) {
+    return ((valid & T_WSTAT_SIZE) != 0) + ((valid & T_WSTAT_MODE) != 0) +
+           ((valid & (T_WSTAT_UID | T_WSTAT_GID)) != 0) +
+           ((valid & T_WSTAT_TIMES) != 0);
+}
+
 static int dev9p_wstat_on(struct dev9p_priv *p, struct Spoor *c, u32 valid, u32 mode,
                           u32 uid, u32 gid, u64 size, const struct t_timespec *times) {
     // F1 write-behind: a metadata write is a non-append op -- flush the
@@ -4260,7 +4369,17 @@ static int dev9p_wstat_on(struct dev9p_priv *p, struct Spoor *c, u32 valid, u32 
         sa.mtime_sec  = (u64)times[1].tv_sec;
         sa.mtime_nsec = (u64)times[1].tv_nsec;
     }
-    int rc = p9_client_setattr(p->client, lock_fid(p), &sa);
+    // Refused, a Tsetattr of several things may have set the first of them, and a
+    // second one be refused for that: it waits before its one try.
+    struct room_try room = room_try_begin(p);
+    if (room.owed != 0 && setattr_things(valid) > 1u) {
+        int wr = p9_attached_closes_wait(room.owner, room.owed);
+        if (wr != 0 && wr != -T_E_NOSPC) return wr;    // given up: it has its try all the same
+        room.owed = 0;
+    }
+    int rc;
+    do rc = p9_client_setattr(p->client, lock_fid(p), &sa);
+    while (room_try_again(&room, &rc));
     if (rc != 0) {
         // A failed Tsetattr may have applied (a reply this thread never read),
         // as a failed write may have landed: drop what it would have staled.
@@ -4359,6 +4478,7 @@ VISIBLE_IF_KERNEL_TESTS struct Dev dev9p = {
     .stat     = dev9p_stat,
     .stat_native = dev9p_stat_native,
     .seekable = true,   // file content: read/write honor the byte offset (RW-4 R2-F2)
+    .stored   = dev9p_stored,
 
     .open     = dev9p_open,
     .create   = dev9p_create,

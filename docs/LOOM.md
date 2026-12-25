@@ -356,6 +356,9 @@ looked up.
   convention). `-EAGAIN` raised by the kernel itself means the op never left
   it: its session's tag pool or send ring was full. The session is intact and
   the SQE may be resubmitted (NET-DESIGN 12.2, "a shortage is not an answer").
+  It also stands for a server's ENOSPC while a close handed to a closer before
+  the op was not yet sent, since that close may give the room back
+  (FID-LIFECYCLE-DESIGN 9, vote 214).
 - `opcode` set = the `p9_client_*` surface: `LOOM_OP_{WALK, LOPEN, LCREATE,
   READ, WRITE, GETATTR, SETATTR, READDIR, FSYNC, CLUNK, RENAMEAT, UNLINKAT,
   MKDIR, SYMLINK, LINK, MKNOD, READLINK, STATFS}` + `LOOM_OP_WIRE_PASSTHROUGH`

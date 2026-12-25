@@ -6,12 +6,15 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+dgram = { path = "../lib/dgram" }
 libdriver = { path = "../lib/libdriver" }
 libthyla-rs = { path = "../lib/libthyla-rs" }
 netdev = { path = "../lib/netdev" }
 # The TCP/IP stack (NET-DESIGN.md section 14). no_std + alloc (libthyla-rs
 # provides the global allocator + the monotonic clock smoltcp needs); no std,
-# no log/defmt -- the minimal feature set for the net-2 surface.
+# no log/defmt -- the minimal feature set for the net-2 surface. A neighbour for
+# every conversation (MAX_SLOTS): with fewer, busy ones push each other out and wait.
+# The crate is a patched one: [patch.crates-io] in usr/Cargo.toml.
 smoltcp = { version = "0.12", default-features = false, features = [
     "alloc",
     "medium-ethernet",
@@ -21,4 +24,5 @@ smoltcp = { version = "0.12", default-features = false, features = [
     "socket-udp",
     "socket-icmp",
     "socket-dns",
+    "iface-neighbor-cache-count-256",
 ] }

@@ -285,6 +285,7 @@ struct Dev devwaterhole = {
     .dc             = DEVWATERHOLE_DC,
     .name           = "waterhole",
     .seekable       = true,
+    .stored         = dev_all_stored,
     .reset          = devwaterhole_nothing,
     .init           = devwaterhole_nothing,
     .shutdown       = devwaterhole_nothing,

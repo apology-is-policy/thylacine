@@ -473,6 +473,8 @@ void test_dma_retention_ends_last(void) {
             h  = kd ? handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP, kd) : -1;
             ok = h >= 0;
             if (kd && !ok) kobj_dma_unref(kd);
+            if (ok) h = handle_move_to(p, h, 40, false);        // its claim goes along
+            ok = h == 40;
         } else if (ok) {
             ok = dma_mapped_alone(p, at);
         }

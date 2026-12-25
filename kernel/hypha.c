@@ -76,7 +76,7 @@ static u64                g_hypha_next_id = 1;
 // An emptied queue always takes the largest message, header included, so a
 // writer that waits for room never waits for ever while the reader reads.
 _Static_assert(HYPHA_QUEUE_MIN / 2 + HYPHA_HDR <= HYPHA_QUEUE_MIN, "the largest message fits");
-_Static_assert(HYPHA_MSG_MAX < SYS_RW_MAX, "a clamped write is still too long to be a message");
+_Static_assert(HYPHA_MSG_MAX < SYS_RW_MAX, "a longer write's first step is too long to be a message");
 _Static_assert((HYPHA_QUEUE_MIN & (HYPHA_QUEUE_MIN - 1)) == 0 &&
                (HYPHA_QUEUE_MAX & (HYPHA_QUEUE_MAX - 1)) == 0, "ring sizes are powers of two");
 

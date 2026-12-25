@@ -127,6 +127,8 @@ static u32  g_twrite_last_seq, g_clunk_last_seq, g_tfsync_last_seq;
 static u32  g_tlopen_last_seq, g_tread_last_seq, g_wga_last_seq, g_tsetattr_last_seq;
 static u64  g_twalk_path_ov, g_tlopen_path_ov;   // 0: the canonical paths
 static u32  g_twrite_fail_ecode;     // != 0: the NEXT Twrite answers Rlerror(ecode), then clears
+static u32  g_twrite_piece;          // != 0: a Twrite takes no more than this
+static u32  g_twrite_fail_at;        // != 0: g_twrite_fail_ecode waits for this Twrite of the log
 static u32  g_tlopen_fail_ecode; // one-shot Tlopen errno control
 static u32  g_mkdir_fail_ecode;      // != 0: the NEXT Tmkdir answers Rlerror(ecode), then clears
 static u32  g_tlcreate_fail_ecode;   // #99: != 0: the NEXT Tlcreate answers Rlerror(ecode), then clears
@@ -485,7 +487,7 @@ static int dev9p_responder(void *ctx, const u8 *req, size_t req_len,
         g_twrite_seen++;
         g_twrite_last_seq = g_wire_seq;
         if (g_twrite_log_n < 8) g_twrite_off_log[g_twrite_log_n++] = g_twrite_req_offset;
-        if (g_twrite_fail_ecode) {
+        if (g_twrite_fail_ecode && (!g_twrite_fail_at || g_twrite_fail_at == g_twrite_log_n)) {
             u32 ec = g_twrite_fail_ecode;
             g_twrite_fail_ecode = 0;
             size_t etotal = P9_HDR_LEN + 4;
@@ -508,6 +510,7 @@ static int dev9p_responder(void *ctx, const u8 *req, size_t req_len,
                 if (req[23 + i] != wb_pat(g_twrite_req_offset + i))
                     g_twrite_pat_ok = false;
         }
+        if (g_twrite_piece && count > g_twrite_piece) count = g_twrite_piece;
         g_twrite_total += count;
         size_t total = P9_HDR_LEN + 4;
         if (resp_cap < total) return -1;
@@ -2645,7 +2648,7 @@ static int np_responder(void *ctx, const u8 *req, size_t req_len,
         if (req_len < P9_HDR_LEN + 4 + 8 + 4) return -1;
         g_np_ready_fid = le32_at(req + 7);
         u64 off = le64_at(req + 11);
-        if (off & ~(P9_POLL_MASK | P9_POLL_SNAPSHOT)) g_np_bad_offsets++;
+        if ((off & ~(P9_POLL_MASK | P9_POLL_SNAPSHOT)) != P9_DATA_READY) g_np_bad_offsets++;
         u16 rv = (u16)(np_level_now() & ((off & P9_POLL_MASK) | POLLERR | POLLHUP));
         if (off & P9_POLL_SNAPSHOT) {
             g_np_snaps++;
@@ -3362,6 +3365,158 @@ void test_dev9p_prw_wire_offset_and_cursor(void) {
     teardown(root);
 }
 
+// What a request to a conversation carries in its offset (9p_wire.h P9_DATA_*)
+// reaches only a file whose server reads it there, and an open file with
+// O_NONBLOCK asks that server not to wait. One fid, told marked and unmarked, so
+// that the qid bit is all that differs.
+void test_dev9p_prw_conversation_marks(void) {
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "client+root");
+    struct Spoor *nc = spoor_clone(root);
+    const char *name = "file";
+    struct Walkqid *w = dev9p.walk(root, nc, &name, 1);
+    TEST_ASSERT(w != NULL, "walk");
+    walkqid_free(w);
+    TEST_ASSERT(dev9p.open(nc, 2) != NULL, "open ORDWR");
+    TEST_ASSERT(!(nc->qid.type & QTPOLL), "a file like any other");
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    hidx_t fd = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, nc);
+    TEST_ASSERT(fd >= 0, "handle_alloc");   // adopts nc's ref
+
+    const u8 payload[5] = {'w','r','i','t','e'};
+    u8 buf[8];
+    const u64 none = 0xdeadbeefull;
+
+    // Not a conversation: refused before the server hears of it.
+    g_twrite_req_offset = g_tread_req_offset = none;
+    TEST_EXPECT_EQ(sys_pwrite_for_proc(p, fd, payload, 5, (s64)P9_DATA_ASK),
+                   (s64)(-T_E_NOTSOCK), "a marked write to a plain file");
+    TEST_EXPECT_EQ(sys_pread_for_proc(p, fd, buf, 5, (s64)(P9_DATA_ADDR | P9_DATA_PEEK)),
+                   (s64)(-T_E_NOTSOCK), "a marked read of a plain file");
+    TEST_EXPECT_EQ(g_twrite_req_offset, none, "no Twrite went out");
+    TEST_EXPECT_EQ(g_tread_req_offset, none, "no Tread went out");
+    TEST_EXPECT_EQ(sys_pread_for_proc(p, fd, buf, 5, (s64)(P9_DATA_ASK - 1)), 5L,
+                   "one below is a position");
+    TEST_EXPECT_EQ(g_tread_req_offset, P9_DATA_ASK - 1, "and goes out as one");
+    TEST_EXPECT_EQ(handle_set_nonblock(p, fd, true), 0, "O_NONBLOCK on");
+    TEST_EXPECT_EQ(sys_write_for_proc(p, fd, payload, 5), 5L, "cursor write");
+    TEST_EXPECT_EQ(g_twrite_req_offset, 0ull, "a plain file is told nothing of it");
+
+    // The same file, once its server says it reads marks. The cursor stands at 5.
+    nc->qid.type |= QTPOLL;
+    TEST_EXPECT_EQ(sys_write_for_proc(p, fd, payload, 5), 5L, "write, not waiting");
+    TEST_EXPECT_EQ(g_twrite_req_offset, P9_DATA_NOWAIT, "the mark, and no cursor beside it");
+    TEST_EXPECT_EQ(sys_read_for_proc(p, fd, buf, 5), 5L, "read, not waiting");
+    TEST_EXPECT_EQ(g_tread_req_offset, P9_DATA_NOWAIT, "the same for a read");
+    TEST_EXPECT_EQ(sys_pread_for_proc(p, fd, buf, 5, (s64)P9_DATA_ADDR), 5L, "marked read");
+    TEST_EXPECT_EQ(g_tread_req_offset, P9_DATA_ADDR | P9_DATA_NOWAIT, "both marks");
+    TEST_EXPECT_EQ(handle_set_nonblock(p, fd, false), 0, "O_NONBLOCK off");
+    TEST_EXPECT_EQ(sys_pwrite_for_proc(p, fd, payload, 5, (s64)P9_DATA_ADDR), 5L, "marked write");
+    TEST_EXPECT_EQ(g_twrite_req_offset, P9_DATA_ADDR, "the caller's mark alone");
+
+    p->state = PROC_STATE_ZOMBIE;
+    proc_free(p);        // releases the handle -> clunks nc's fid
+    teardown(root);
+}
+
+// A stream takes part of a write. One that may wait goes on until all is taken, each
+// further request marked as the rest of one; one that may not wait, and a write to
+// any other file, gives the count of the first.
+void test_dev9p_write_goes_on(void) {
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "client+root");
+    struct Spoor *nc = spoor_clone(root);
+    const char *name = "file";
+    struct Walkqid *w = dev9p.walk(root, nc, &name, 1);
+    TEST_ASSERT(w != NULL, "walk");
+    walkqid_free(w);
+    TEST_ASSERT(dev9p.open(nc, 2) != NULL, "open ORDWR");
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    hidx_t fd = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, nc);
+    TEST_ASSERT(fd >= 0, "handle_alloc");   // adopts nc's ref
+
+    static const u8 payload[7] = {'a','b','c','d','e','f','g'};
+    static u8 last[8];
+    const u64 rest = P9_DATA_ASK | P9_DATA_REST;
+    u8 *capture = g_twrite_cap_buf;
+    g_twrite_cap_buf = last;
+    g_twrite_piece = 3;
+
+    g_twrite_log_n = 0;
+    s64 plain = sys_write_for_proc(p, fd, payload, 7);
+    u32 plain_n = g_twrite_log_n;
+
+    nc->qid.type |= QTPOLL;
+    g_twrite_log_n = 0;
+    s64 whole = sys_write_for_proc(p, fd, payload, 7);
+    u32 whole_n = g_twrite_log_n;
+    u64 off0 = g_twrite_off_log[0], off1 = g_twrite_off_log[1], off2 = g_twrite_off_log[2];
+    u32 last_len = g_twrite_cap_len;
+    u8  last_byte = last[0];
+
+    g_twrite_log_n = 0;
+    s64 marked = sys_pwrite_for_proc(p, fd, payload, 7, (s64)P9_DATA_ASK);
+    u64 moff1 = g_twrite_off_log[1];
+
+    // What stops the rest is not this writer's to hear.
+    g_twrite_log_n = 0;
+    g_twrite_fail_ecode = T_E_IO;
+    g_twrite_fail_at = 3;
+    s64 stopped = sys_write_for_proc(p, fd, payload, 7);
+    u32 stopped_n = g_twrite_log_n;
+
+    TEST_EXPECT_EQ(handle_set_nonblock(p, fd, true), 0, "O_NONBLOCK on");
+    g_twrite_log_n = 0;
+    s64 now = sys_write_for_proc(p, fd, payload, 7);
+    u32 now_n = g_twrite_log_n;
+    TEST_EXPECT_EQ(handle_set_nonblock(p, fd, false), 0, "O_NONBLOCK off");
+    g_twrite_log_n = 0;
+    s64 asked = sys_pwrite_for_proc(p, fd, payload, 7, (s64)P9_DATA_NOWAIT);
+    u32 asked_n = g_twrite_log_n;
+
+    // A read of no bytes: with a mark a question, without one nothing.
+    u8 none[1];
+    g_tread_req_offset = 0xdeadbeefull;
+    s64 quiet = sys_pread_for_proc(p, fd, none, 0, 0);
+    u64 quiet_off = g_tread_req_offset;
+    s64 cursor = sys_read_for_proc(p, fd, none, 0);
+    g_tread_file_size = 1;      // a server that honours the count
+    s64 told = sys_pread_for_proc(p, fd, none, 0, (s64)P9_DATA_ASK);
+    u64 told_off = g_tread_req_offset;
+    g_tread_file_size = 0;
+
+    g_twrite_cap_buf = capture;
+    g_twrite_piece = g_twrite_fail_at = g_twrite_fail_ecode = 0;
+    p->state = PROC_STATE_ZOMBIE;
+    proc_free(p);        // releases the handle -> clunks nc's fid
+    teardown(root);
+
+    TEST_EXPECT_EQ(plain, 3L, "a plain file: what the server took");
+    TEST_EXPECT_EQ(plain_n, 1u, "in one Twrite");
+    TEST_EXPECT_EQ(whole, 7L, "a stream: all of it");
+    TEST_EXPECT_EQ(whole_n, 3u, "in three");
+    TEST_ASSERT(off0 < P9_DATA_ASK, "the first is as the caller asked");
+    TEST_EXPECT_EQ(off1, rest, "the second says it is the rest");
+    TEST_EXPECT_EQ(off2, rest, "and the third");
+    TEST_EXPECT_EQ(last_len, 1u, "the last carries the last byte");
+    TEST_EXPECT_EQ(last_byte, 'g', "that one");
+    TEST_EXPECT_EQ(marked, 7L, "a marked write too");
+    TEST_EXPECT_EQ(moff1, rest, "keeps its mark");
+    TEST_EXPECT_EQ(stopped, 6L, "an error after some bytes gives their count");
+    TEST_EXPECT_EQ(stopped_n, 3u, "and ends the write");
+    TEST_EXPECT_EQ(now, 3L, "O_NONBLOCK: what fits now");
+    TEST_EXPECT_EQ(now_n, 1u, "and no more is asked");
+    TEST_EXPECT_EQ(asked, 3L, "the same for the mark");
+    TEST_EXPECT_EQ(asked_n, 1u, "alone");
+    TEST_EXPECT_EQ(quiet, 0L, "a read of nothing is nothing");
+    TEST_EXPECT_EQ(cursor, 0L, "at the cursor too");
+    TEST_EXPECT_EQ(quiet_off, 0xdeadbeefull, "and no server hears of it");
+    TEST_EXPECT_EQ(told, 0L, "with a mark it is asked");
+    TEST_EXPECT_EQ(told_off, P9_DATA_ASK, "of the server");
+}
+
 // #47: SYS_WSTAT is kind-gated only. POSIX fchmod(2) works on an fd opened
 // O_RDONLY -- the write authority is perm_wstat_check (the IDENTITY axis),
 // not the handle rights. The loopback Rgetattr reports uid 0x1234: an
@@ -4023,9 +4178,9 @@ void test_dev9p_page_cache_serve_and_gate(void) {
     teardown(root);
 }
 
-// Task-#44 aligned wire read: the msize payload (8169 here; 131049 in
-// production) is not a page multiple, so a big sequential stream's chunks each
-// end in a PARTIAL page. Pre-fix, the partial-front page could never be
+// Task-#44 aligned wire read: a reader whose buffer is no page multiple (5000
+// bytes here, all of which one message carries) ends each chunk in a PARTIAL
+// page. Pre-fix, the partial-front page could never be
 // re-populated (populate starts at aligned starts >= the read offset), so the
 // hole persisted and EVERY re-read of the stream pv-missed at it and re-paid
 // the wire for the whole tail. The fix wires a big unaligned read at the
@@ -4033,7 +4188,7 @@ void test_dev9p_page_cache_serve_and_gate(void) {
 // rewrites its predecessor's partial tail, so pass 2 serves from pages.
 void test_dev9p_read_align_heals_partial(void) {
     enum { FSZ = 20000 };
-    struct { u8 buf[16384]; u8 pass1[FSZ]; u8 pass2[FSZ]; } *rb = test_scratch(sizeof *rb);
+    struct { u8 buf[5000]; u8 pass1[FSZ]; u8 pass2[FSZ]; } *rb = test_scratch(sizeof *rb);
     if (!rb) return;
     struct Spoor *root = make_open_client_and_root();
     struct Spoor *nc = spoor_clone(root);
@@ -4045,9 +4200,9 @@ void test_dev9p_read_align_heals_partial(void) {
     __atomic_store_n(&fx_client()->cacheable, true, __ATOMIC_RELAXED);
 
 
-    // Pass 1 (first touch): stream to EOF. Chunk 1 wires at 0 and ends at 8169
-    // (page 1 partial, valid_len 4073); chunk 2 MUST wire at the ALIGNED 4096
-    // (healing page 1), not the caller's 8169.
+    // Pass 1 (first touch): stream to EOF. Chunk 1 wires at 0 and ends at 5000
+    // (page 1 partial, valid_len 904); chunk 2 MUST wire at the ALIGNED 4096
+    // (healing page 1), not the caller's 5000.
     u64 off = 0; long n;
     u64 chunk2_wire = 0; int chunk_i = 0;
     while ((n = dev9p.read(nc, rb->buf, (long)sizeof rb->buf, (s64)off)) > 0) {
@@ -4060,7 +4215,7 @@ void test_dev9p_read_align_heals_partial(void) {
     }
     TEST_EXPECT_EQ(off, (u64)FSZ, "pass 1 read the whole file");
     TEST_EXPECT_EQ(chunk2_wire, 4096ull,
-                   "chunk 2 wired at the ALIGNED offset (4096, not 8169)");
+                   "chunk 2 wired at the ALIGNED offset (4096, not 5000)");
     bool ok = true;
     for (u64 o = 0; o < (u64)FSZ; o++)
         if (rb->pass1[o] != (u8)((o * 131u) ^ (o >> 8))) { ok = false; break; }
@@ -4094,6 +4249,51 @@ void test_dev9p_read_align_heals_partial(void) {
     g_tread_file_size = 0;
     spoor_clunk(nc);
     teardown(root);
+}
+
+// A read(2) goes on after a short answer of the Dev, so a chunk of more than one message
+// carries comes in two reads here (8192 bytes, the payload is 8181). The first has to end
+// on a page boundary. If it took all the message holds, the second would be for 11 bytes:
+// a wire read that fills no page, and in every pass, since the next chunk starts behind.
+void test_dev9p_read_past_a_message_fills_pages(void) {
+    enum { FSZ = 4 * 8192, CHUNK = 8192 };
+    struct { u8 buf[CHUNK]; } *rb = test_scratch(sizeof *rb);
+    if (!rb) return;
+    struct Spoor *root = make_open_client_and_root();
+    struct Spoor *nc = spoor_clone(root);
+    const char *name = "file";
+    walkqid_free(dev9p.walk(root, nc, &name, 1));
+    dev9p.open(nc, 0);
+    g_tread_file_size = FSZ;
+    __atomic_store_n(&fx_client()->cacheable, true, __ATOMIC_RELAXED);
+    const u32 most = p9_client_read_most(fx_client());
+    bool full = true, same = true, aligned = true;
+    u64  wires[2];
+    for (u32 pass = 0; pass < 2; pass++) {
+        const u64 before = g_tread_seen;
+        for (u64 at = 0; at < FSZ; at += CHUNK) {
+            long got = 0;
+            for (long n = 1; got < CHUNK && n > 0; got += n > 0 ? n : 0) {
+                n = dev9p.read(nc, rb->buf + got, CHUNK - got, (s64)(at + (u64)got));
+                if (pass == 0) aligned &= g_tread_req_offset % 4096u == 0;
+            }
+            full &= got == CHUNK;
+            for (u64 i = 0; i < CHUNK; i++)
+                same &= rb->buf[i] == (u8)(((at + i) * 131u) ^ ((at + i) >> 8));
+        }
+        wires[pass] = g_tread_seen - before;
+    }
+    larder_destroy(&fx_client()->larder);
+    __atomic_store_n(&fx_client()->cacheable, false, __ATOMIC_RELAXED);
+    g_tread_file_size = 0;
+    spoor_clunk(nc);
+    teardown(root);
+
+    TEST_ASSERT(most > 4096u && most < CHUNK, "premise: a message holds a page, not a chunk");
+    TEST_ASSERT(full && same, "both passes read the file");
+    TEST_ASSERT(aligned, "every wire read starts a page");
+    TEST_EXPECT_EQ(wires[0], (u64)(FSZ / 4096), "and none is for a few bytes");
+    TEST_EXPECT_EQ(wires[1], 0ull, "so the second pass is served from pages");
 }
 
 // D44-audit F1 [P1] regression: a single Rread may legitimately short-return
@@ -7883,6 +8083,36 @@ static void m29_proc_end(struct Proc *p) {
     vma_drain(p);
     p->state = PROC_STATE_ZOMBIE;
     proc_free(p);
+}
+
+// Dev.stored, which lets a read of the user's go on after a short count: yes for a
+// plain file of a server that versions content, and for nothing else such a server or
+// another has. A terminal behind ptyfs is a seekable dev9p file that may hold a read.
+void test_dev9p_stored_is_a_plain_versioned_file(void) {
+    struct Spoor *root = NULL;
+    struct Spoor *f    = wb_make_created(&root);
+    TEST_ASSERT(f != NULL, "create");
+    bool was = __atomic_load_n(&fx_client()->cacheable, __ATOMIC_RELAXED);
+    const u8 type = f->qid.type;
+    bool r[2][3];
+    for (u32 on = 0; on < 2; on++) {
+        __atomic_store_n(&fx_client()->cacheable, on != 0, __ATOMIC_RELAXED);
+        r[on][0] = dev9p.stored(f);
+        f->qid.type = QTPOLL;
+        r[on][1] = dev9p.stored(f);
+        f->qid.type = type;
+        r[on][2] = dev9p.stored(root);
+    }
+    __atomic_store_n(&fx_client()->cacheable, was, __ATOMIC_RELAXED);
+    int fc = d9_close(f);
+    m23_end(root);
+
+    TEST_EXPECT_EQ(type, QTFILE, "a plain file");
+    TEST_ASSERT(r[1][0], "of a server that versions content is stored");
+    TEST_ASSERT(!r[0][0], "of any other it is not known to be");
+    TEST_ASSERT(!r[0][1] && !r[1][1], "a conversation never is");
+    TEST_ASSERT(!r[0][2] && !r[1][2], "nor is a directory");
+    TEST_EXPECT_EQ(fc, 0, "close");
 }
 
 void test_dev9p_m29_holder_maps_privately(void) {
@@ -11878,4 +12108,56 @@ void test_dev9p_f3_plain_walk_death_fails_the_walk(void) {
             TEST_EXPECT_EQ((u64)wb, (u64)DEV9P_WB_FAILED, "CONTROL: and the open has no name");
         }
     }
+}
+
+// An op never sent for want of memory for its reply. One that only looks says ENOMEM,
+// so that a union takes it for a shortage and no hole; the control has the memory. The
+// reply buffer is kmalloc(recv_cap): past any order the buddy allocator serves, none is
+// had. Any other op keeps EIO, by which the closer knows a write it may send again.
+void test_dev9p_no_memory_is_told(void) {
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    struct p9_client *c = fx_client();
+    const size_t cap = c->recv_cap, none = (size_t)1 << 40;
+    int walk[2] = { -1, -1 }, stat[2] = { -1, -1 }, open[2] = { -1, -1 }, set = -1;
+    int many = -1, list = -1;
+    for (u32 k = 0; k < 2; k++) {
+        struct t_stat st;
+        struct Spoor *nc = spoor_clone(root), *f = spoor_clone(root);
+        if (!nc || !f) break;
+        struct Walkqid *w = dev9p.walk(root, f, NULL, 0);
+        if (w) walkqid_free(w);
+        c->recv_cap = k == 0 ? none : cap;
+        struct Walkqid *w2 = dev_walk(root, nc, NULL, 0, &walk[k]);
+        stat[k] = spoor_stat_native(root, &st);
+        open[k] = dev9p.open(f, 0) ? 0 : (int)spoor_open_errno(f);
+        if (k == 0) {
+            const u32 fid = ((struct dev9p_priv *)root->aux)->fid;
+            const u8 *name = (const u8 *)"x";
+            const size_t len = 1;
+            u32 new_fid = P9_NOFID, count = 0;
+            u16 n = 0;
+            struct p9_qid qid;
+            struct p9_attr attr;
+            u8 out[64];
+            set  = p9_client_fsync(c, fid, 0);
+            many = p9_client_walkgetattr(c, fid, &new_fid, P9_GETATTR_BASIC, 1, &name, &len,
+                                         &n, &qid, &attr);
+            list = p9_client_readdir(c, fid, 0, sizeof out, out, &count);
+        }
+        c->recv_cap = cap;
+        if (w2) { walkqid_free(w2); spoor_clunk(nc); }
+        else    { nc->aux = NULL; spoor_unref(nc); }
+        spoor_clunk(f);
+    }
+    bool live = !c->dead;
+    teardown(root);
+    TEST_EXPECT_EQ(walk[0], T_E_NOMEM, "a walk");
+    TEST_EXPECT_EQ(stat[0], -T_E_NOMEM, "a stat");
+    TEST_EXPECT_EQ(open[0], -T_E_NOMEM, "an open");
+    TEST_EXPECT_EQ(many, -P9_E_NOMEM, "a walk that asks for the attributes");
+    TEST_EXPECT_EQ(list, -P9_E_NOMEM, "a listing");
+    TEST_EXPECT_EQ(set, -P9_E_IO, "an op that is no look keeps EIO");
+    TEST_ASSERT(walk[1] == 0 && stat[1] == 0 && open[1] == 0, "control: with memory each answers");
+    TEST_ASSERT(live, "the session lives");
 }

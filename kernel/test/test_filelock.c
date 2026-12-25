@@ -51,6 +51,7 @@ static u32            g_lk_un_seq;         // seq of the last unlock
 static u32            g_lk_sync_n;         // .lock_sync(RELEASE) calls
 static u32            g_lk_sync_last_seq;
 static struct Spoor  *g_lk_synced[8];
+static void         (*g_lk_sync_do)(void); // runs once, inside the next .lock_sync(RELEASE)
 static u32            g_lk_acq_n;          // .lock_sync(ACQUIRE) calls
 static u32            g_lk_acq_last_seq;
 static struct Spoor  *g_lk_acquired[8];
@@ -254,6 +255,9 @@ static int lk_sync(struct Spoor *c, u32 how) {
     g_lk_sync_n++;
     g_lk_sync_last_seq = g_lk_seq;
     g_lk_sync_intr = current_thread()->note_interruptible;
+    void (*once)(void) = g_lk_sync_do;
+    g_lk_sync_do = NULL;
+    if (once) once();
     if (c != g_lk_rel_fail) return 0;
     g_lk_rel_fail_hits++;
     // dev9p's cancelled flush: a caught note unwound the Twrite's wait.
@@ -1461,4 +1465,111 @@ void test_filelock_last_descriptor_closes(void) {
         test_fail("filelock: fixture allocation failed");
     }
     lk_teardown(&f, 5);
+}
+
+// An unlock flushes every open of the file. Another thread gives one of them
+// another number while the walk is at work: from a slot ahead of the walk to one
+// behind it, by a move, or by a dup and a close of the old number (K-F5).
+#define WM_FAR ((hidx_t)1000)
+#define WM_AT  ((hidx_t)40)
+enum wm_way { WM_MOVE, WM_DUP_TO, WM_DUP, WM_WAYS };
+static struct Proc *g_wm_proc;
+static enum wm_way  g_wm_way;
+static hidx_t       g_wm_got;
+
+static void wm_hop(void) {
+    switch (g_wm_way) {
+    case WM_MOVE:   g_wm_got = handle_move_to(g_wm_proc, WM_FAR, 7, false); return;
+    case WM_DUP_TO: g_wm_got = handle_dup_to_checked(g_wm_proc, WM_FAR, 7, false); break;
+    default:        g_wm_got = handle_dup_posix(g_wm_proc, WM_FAR, 5, false); break;
+    }
+    (void)handle_close(g_wm_proc, WM_FAR);
+}
+
+static void walk_meets_body(struct lk_fix *f, int a, int c) {
+    TEST_ASSERT(a >= 0 && c >= 0, "two opens");
+    bool same = f->sp[a]->qid.path == f->sp[c]->qid.path;
+    static const hidx_t used[] = { 5, 6, 7, WM_AT, WM_FAR };
+    for (u32 i = 0; i < sizeof(used) / sizeof(used[0]); i++)
+        TEST_ASSERT(!handle_peek_for_test(f->p, used[i]), "the numbers this uses are free");
+    TEST_EXPECT_EQ(handle_move_to(f->p, f->fd[a], WM_AT, false), (int)WM_AT, "one in the middle");
+    TEST_EXPECT_EQ(handle_move_to(f->p, f->fd[c], WM_FAR, false), (int)WM_FAR, "one near the end");
+    f->fd[a] = WM_AT;
+    lk_sync_reset();
+    g_wm_proc    = f->p;
+    g_lk_sync_do = wm_hop;
+    int rc = handle_lock_sync_file(f->p, f->sp[a], DEV_LOCK_SYNC_RELEASE, false);
+    f->fd[c] = g_wm_got;
+    TEST_EXPECT_EQ(rc, 0, "the walk");
+    TEST_ASSERT(g_wm_got >= 5 && g_wm_got <= 7, "the far one hopped behind it");
+    TEST_ASSERT(lk_synced(f->sp[a]), "the open the walk met first is flushed");
+    TEST_EXPECT_EQ((int)lk_synced(f->sp[c]), (int)same, "and the one that hopped, if it is of the file");
+    TEST_EXPECT_EQ((int)(g_lk_sync_n > 1u), (int)same, "another file's hop costs nothing");
+    TEST_ASSERT(f->p->handles->walks == NULL, "no walk stays listed");
+}
+
+// An open whose number the walk has passed was flushed there. One more number for it
+// sends no walk back, or a thread that goes on duplicating would keep it at work for
+// good (R2K-5). Under the walk's own flush of WM_AT that number is passed.
+static void wm_dup_passed(void) {
+    g_wm_got = handle_dup_to_checked(g_wm_proc, WM_AT, 7, false);
+}
+
+// The far open moves twice: behind the walk, which is to go back there, and from that
+// number further down. The second hop starts where the walk has been, but has to be
+// again, so it counts as well.
+static void wm_hop_twice(void) {
+    if (handle_move_to(g_wm_proc, WM_FAR, 10, false) == 10)
+        g_wm_got = handle_move_to(g_wm_proc, 10, 7, false);
+}
+
+void test_filelock_walk_goes_back_for_what_it_missed(void) {
+    for (u32 leg = 0; leg < 2; leg++) {
+        struct lk_fix f;
+        lk_fix_init(&f);
+        g_wm_got = -1;
+        int  a  = lk_open(&f, &g_lk_dev, 1, RW);
+        int  c  = lk_open(&f, &g_lk_dev, leg == 0 ? 2 : 1, RW);
+        int  rc = -1;
+        bool at = a >= 0 && c >= 0 && !handle_peek_for_test(f.p, 7) &&
+                  !handle_peek_for_test(f.p, 10) &&
+                  handle_move_to(f.p, f.fd[a], WM_AT, false) == (int)WM_AT &&
+                  handle_move_to(f.p, f.fd[c], WM_FAR, false) == (int)WM_FAR;
+        if (at) {
+            f.fd[a] = WM_AT;
+            f.fd[c] = WM_FAR;
+            lk_sync_reset();
+            g_wm_proc    = f.p;
+            g_lk_sync_do = leg == 0 ? wm_dup_passed : wm_hop_twice;
+            rc = handle_lock_sync_file(f.p, f.sp[a], DEV_LOCK_SYNC_RELEASE, false);
+            if (leg == 1 && g_wm_got == 7) f.fd[c] = 7;
+        }
+        u32  syncs = g_lk_sync_n;
+        bool sa = at && lk_synced(f.sp[a]), sc = at && lk_synced(f.sp[c]);
+        g_lk_sync_do = NULL;
+        if (leg == 0 && g_wm_got >= 0) (void)handle_close(f.p, g_wm_got);
+        lk_teardown(&f, 2);
+
+        TEST_ASSERT(at, "two opens, one in the middle and one near the end");
+        TEST_EXPECT_EQ(rc, 0, "the walk");
+        TEST_EXPECT_EQ(g_wm_got, 7, "during which a number below it was given");
+        TEST_ASSERT(sa, "the open the walk met first is flushed");
+        if (leg == 0) TEST_EXPECT_EQ(syncs, 1u, "once: a dup of it brings no second time");
+        else          TEST_ASSERT(sc, "the one that hopped twice is found where it went");
+    }
+}
+
+void test_filelock_walk_meets_an_open_that_moves(void) {
+    for (u32 way = 0; way < WM_WAYS; way++)
+        for (u64 path = 1; path <= 2; path++) {
+            struct lk_fix f;
+            lk_fix_init(&f);
+            g_wm_way = (enum wm_way)way;
+            g_wm_got = -1;
+            int a = lk_open(&f, &g_lk_dev, 1, RW);
+            int c = lk_open(&f, &g_lk_dev, path, RW);
+            walk_meets_body(&f, a, c);
+            g_lk_sync_do = NULL;
+            lk_teardown(&f, 2);
+        }
 }

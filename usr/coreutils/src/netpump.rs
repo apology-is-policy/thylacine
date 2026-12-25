@@ -3,13 +3,10 @@
 //! byte pumps. Backend-gated -- needs the libthyla-rs syscall surface, like
 //! `meta`/`usage`.
 //!
-//! The load-bearing subtlety the pumps encode: netd's data write is NON-BLOCKING
-//! -- a full send window returns a 0-count write, not a deferred reply
-//! (`net.rs`). So a sender waits on POLLOUT (via the connection's `/net/<p>/N/
-//! ready` sibling, net-6b) before retrying, and pumps half-duplex-buffered (one
-//! in-flight chunk per direction). A naive `write_all` would spuriously fail the
-//! instant the first window fills -- exactly the bulk-transfer case these tools
-//! exist to drive.
+//! A pump serves both directions from one thread, so it must never wait for one of
+//! them alone: a peer that writes before it reads would then wait for this end, and this
+//! end for the peer. It writes with `try_write` once POLLOUT says there is room, and
+//! keeps one chunk in flight per direction.
 
 use libthyla_rs::eprintln;
 use libthyla_rs::err::{Error, Result};
@@ -128,10 +125,10 @@ pub fn stdio_pump(stream: &mut TcpStream, prog: &str) -> i64 {
             }
         }
 
-        // Outbound: obuf -> socket. A 0-count means the send window is full.
+        // Outbound: obuf -> socket.
         if pending && sock_w {
-            match stream.write(&obuf[o_off..o_len]) {
-                Ok(0) => {}
+            match stream.try_write(&obuf[o_off..o_len]) {
+                Err(Error::WouldBlock) => {}
                 Ok(n) => {
                     o_off += n;
                     if o_off >= o_len {
@@ -167,30 +164,6 @@ pub fn stdio_pump(stream: &mut TcpStream, prog: &str) -> i64 {
             }
         }
     }
-}
-
-/// Write the whole of `buf` to a TCP connection, waiting on POLLOUT under window
-/// backpressure (netd's data write is non-blocking -- a full window returns a
-/// 0-count write, not a deferred reply). `ready_fd` is the connection's readiness
-/// sibling (`stream.ready_fd()`), opened once by the caller and reused across
-/// chunks. Returns `true` on success, `false` on a write/poll error. The workhorse
-/// for a streaming server (`httpd`) sending a response larger than one window.
-pub fn send_all(stream: &mut TcpStream, mut buf: &[u8], ready_fd: i32) -> bool {
-    while !buf.is_empty() {
-        match stream.write(buf) {
-            Ok(0) => {
-                // Window full: block until the peer's ACKs reopen it.
-                let mut ps = PollSet::new();
-                ps.add_raw(ready_fd, PollEvents::WRITE);
-                if ps.poll(PollTimeout::Block).is_err() {
-                    return false;
-                }
-            }
-            Ok(n) => buf = &buf[n..],
-            Err(_) => return false,
-        }
-    }
-    true
 }
 
 /// One direction of a socket-to-socket splice: a fixed staging buffer with a
@@ -368,8 +341,8 @@ fn pump_leg(
 ) -> bool {
     let mut wrote = false;
     if leg.pending() && dst_w {
-        match dst.write(&leg.buf[leg.off..leg.len]) {
-            Ok(0) => {}
+        match dst.try_write(&leg.buf[leg.off..leg.len]) {
+            Err(Error::WouldBlock) => {}
             Ok(n) => {
                 wrote = true;
                 leg.off += n;

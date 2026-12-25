@@ -21,7 +21,7 @@ MUTANTS={
  'slash-nofollow':[('openat.c','\tif (odir && !(flags & O_NOFOLLOW) && filename[len - 1] != \'/\' &&\n','\tif (odir && filename[len - 1] != \'/\' &&\n')],
  'lstat-follows':[('fstatat.c','(flag & AT_SYMLINK_NOFOLLOW) ? SYS_thyla_lstat : SYS_thyla_stat','SYS_thyla_stat')],
  'fstatat-any-flag':[('fstatat.c','\tif (flag & ~(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH |\n\t             AT_STATX_SYNC_TYPE))\n\t\treturn __syscall_ret(-EINVAL);\n','')],
- 'stat-no-toolong':[('fstatat.c','\tif (len > POUCH_PATH_MAX) return __syscall_ret(-ENAMETOOLONG);\n','')],
+ 'stat-no-toolong':[('_pouch_fs.c','\tif (len > POUCH_PATH_MAX) return -ENAMETOOLONG;\n','')],
  'lchmod-follows':[('fchmodat.c','\tif (flag & AT_SYMLINK_NOFOLLOW) omode |= POUCH_ONOFOLLOW;\n','')],
  'lchmod-no-check':[('fchmodat.c','\t\telse if (S_ISLNK(st.st_mode)) r = -EOPNOTSUPP;\n','')],
  'fchmodat-any-flag':[('fchmodat.c','\tif (flag & ~AT_SYMLINK_NOFOLLOW) return __syscall_ret(-EINVAL);\n','')],
@@ -39,7 +39,7 @@ defs=['-DKERNEL_SYS_STAT=%d'%one(kern,r'\bSYS_STAT\s*=\s*(\d+)'),'-DKERNEL_SYS_L
 bits=a.musl/'arch/aarch64/bits/syscall.h.in';inputs.append(bits)
 for name in ['close','read','lseek']:defs.append('-DSYS_%s=%d'%(name,one(bits,r'(?m)^#define __NR_'+name+r'\s+(\d+)$')))
 defs.append('-DSYS_thyla_handle_flags_set=%d'%one(bits,r'(?m)^#define SYS_thyla_handle_flags_set\s+(\d+)$'))
-for source,dest in [('src/internal/_pouch_fs.h','fs-under-test.h'),('src/internal/_pouch_descriptor.h','descriptor-under-test.h'),('src/fcntl/openat.c','openat-under-test.c'),('src/stat/fstatat.c','fstatat-under-test.c'),('src/stat/fchmodat.c','fchmodat-under-test.c'),('src/unistd/readlinkat.c','readlinkat-under-test.c')]:
+for source,dest in [('src/internal/_pouch_fs.h','fs-under-test.h'),('src/fcntl/_pouch_fs.c','fs-under-test.c'),('src/internal/_pouch_descriptor.h','descriptor-under-test.h'),('src/fcntl/openat.c','openat-under-test.c'),('src/stat/fstatat.c','fstatat-under-test.c'),('src/stat/fchmodat.c','fchmodat-under-test.c'),('src/unistd/readlinkat.c','readlinkat-under-test.c')]:
  f=a.musl/source;inputs.append(f);s=f.read_text()
  for h in ['syscall.h','_pouch_descriptor.h','_pouch_socket.h','_pouch_fs.h']:s=re.sub(r'(?m)^#include "'+re.escape(h)+'"','/* host boundary */',s)
  for file,old,new in MUTANTS.get(a.mutant,[]):

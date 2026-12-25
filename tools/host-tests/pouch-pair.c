@@ -15,6 +15,7 @@
 #include <sys/uio.h>
 #include <unistd.h>
 #include "syscall.h"
+#include "_pouch_net.h"
 #include "_pouch_pair.h"
 #include "_pouch_socket.h"
 
@@ -156,6 +157,30 @@ int mock_poll(struct pollfd *p, nfds_t n, int ms) {
 static struct pouch_sock_slot slot;
 struct pouch_sock_slot *pouch_sock_resolve(int fd) { return fd == (POUCH_SOCK_TAG | 1) ? &slot : 0; }
 
+/* No conversation of netd's is here: _pouch_net.h's answers for the other sockets. The
+ * calls themselves, tools/test-pouch-net.py tests. */
+int __pouch_sock_kind(int fd, struct pouch_conv *v) {
+ struct stat st; (void)v;
+ if (mock_fstat(fd, &st) < 0) return -1;
+ if (S_ISSOCK(st.st_mode)) return 1;
+ errno = ENOTSOCK; return -1;
+}
+static ssize_t no_conv(int fd) { struct pouch_conv v; if (__pouch_sock_kind(fd, &v) > 0) errno = ENOTSOCK; return -1; }
+ssize_t __pouch_conv_send(int fd, const struct iovec *iov, int cnt, int flags, const struct sockaddr_in *to, const struct in_addr *from) {
+ (void)iov; (void)cnt; (void)flags; (void)to; (void)from; return no_conv(fd);
+}
+ssize_t __pouch_conv_recv(int fd, const struct iovec *iov, int cnt, int flags, struct pouch_dgram_info *info) {
+ (void)iov; (void)cnt; (void)flags; (void)info; return no_conv(fd);
+}
+int __pouch_conv_refuse(int fd, int e) { struct pouch_conv v; if (__pouch_sock_kind(fd, &v) >= 0) errno = e; return -1; }
+int __pouch_conv_error(int fd) { (void)fd; stuck++; return 0; }
+int __pouch_conv_listens(int fd, const struct pouch_conv *v) { (void)fd; (void)v; stuck++; return 0; }
+int __pouch_name_in(const struct sockaddr *a, socklen_t n, struct sockaddr_in *sin) {
+ if (n < sizeof *sin || a->sa_family != AF_INET) { errno = EAFNOSUPPORT; return -1; }
+ memcpy(sin, a, sizeof *sin); return 0;
+}
+void __pouch_name_out(struct sockaddr *a, socklen_t *n, const struct sockaddr_in *sin) { (void)a; (void)n; (void)sin; stuck++; }
+
 static int failures, checks;
 #define CASE(name, expr) do { ++checks; int ok = (expr); printf("%s %s\n", ok ? "PASS" : "FAIL", name); failures += !ok; } while (0)
 static int count_fds(void) { int n = 0; for (int i = 0; i < FDS; i++) n += fds[i].kind != NONE; return n; }
@@ -284,7 +309,7 @@ int main(void) {
  CASE("pair-peer", option(p[0], SO_RCVBUF) == 32768 && is(t_getsockopt(p[0], SOL_SOCKET, SO_PEERCRED, &who, &wl), ENOPROTOOPT));
  fds[q].kind = PIPE;
  CASE("options-no-socket", option(q, SO_TYPE) == -1 && errno == ENOTSOCK && is(t_getsockopt(q, SOL_SOCKET, SO_PEERCRED, &who, &wl), ENOTSOCK));
- slot = (struct pouch_sock_slot){ .family = POUCH_SOCK_FAM_UNIX, .state = 0, .kernel_fd = 5 };
+ slot = (struct pouch_sock_slot){ .state = 0, .kernel_fd = 5 };
  CASE("slot-options", option(POUCH_SOCK_TAG | 1, SO_TYPE) == -1 && errno == ENOPROTOOPT && is(t_getsockopt(POUCH_SOCK_TAG | 1, SOL_SOCKET, SO_PEERCRED, &who, &wl), ENOTCONN));
  reset();
  printf("tests=%d failures=%d\n", checks, failures); return !!failures;

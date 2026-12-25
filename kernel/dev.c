@@ -68,7 +68,7 @@ int dev_register(struct Dev *d) {
     if (d->may_back_exec && !d->may_back_mapping)
         extinction("dev_register: .may_back_exec without .may_back_mapping");
 
-    // The positioned calls may shorten any seekable Dev's op without asking.
+    // A message has no offset.
     if (d->whole_messages && d->seekable)
         extinction("dev_register: .whole_messages beside .seekable");
     if (d->held && !d->fd_close)
@@ -221,6 +221,11 @@ struct Spoor *dev_simple_open(struct Spoor *c, int omode) {
     c->mode = omode;
     c->offset = 0;
     return c;
+}
+
+bool dev_all_stored(struct Spoor *c) {
+    (void)c;
+    return true;
 }
 
 // dev_simple_close: clear COPEN. Per-Dev close hooks that need to

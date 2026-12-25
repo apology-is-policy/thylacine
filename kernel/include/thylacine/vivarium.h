@@ -1707,8 +1707,8 @@ _Static_assert(sizeof(struct viv_sock) == 32, "viv_sock pinned at 32 bytes "
 // one reference the row owns. It is NULL for an accepted row (born CONNECTED:
 // its fd is data), from connect()'s CONNECTED commit on (the fd is data then,
 // and a held ctl would cost netd a second fid for the connection), and in a
-// FREE slot. The arms that write netd a ctl verb -- connect's dial, listen's
-// announce, the datagram sendto's re-dial -- find the row by number and then
+// FREE slot. The arms that need the socket's own ctl -- connect's dial, listen's
+// announce, the datagram sendto's hold on N -- find the row by number and then
 // the fd's Spoor by number, and a peer thread's dup3 can fall between the two
 // (it installs the new object before it drops the old row), leaving a row that
 // still names the socket over a slot that holds a file. So each such arm
@@ -2021,11 +2021,10 @@ enum { VIV_MSG_NOSIGNAL = 0x4000 };
 // identically to the native call.
 //
 // SERVED (N-2a): the with-address UDP datagram shape -- sendto(fd, q, ql,
-// MSG_NOSIGNAL, dest, sl) on a FRESH udp socket. The shell dials `dest` on the
-// ctl fd (netd re-points conn N per call) and moves the bytes on a transient
-// data fid; recvmsg (212) reads the reply and synthesizes msg_name from the
-// recorded destination. This is the DNS path -- res_msend.c sends a query per
-// nameserver this way. (recvfrom with a non-NULL addr stays declined -- musl's
+// MSG_NOSIGNAL, dest, sl) on a FRESH udp socket. The shell writes the datagram
+// with its address header in front (NET-DESIGN 3.5) on a transient data fid;
+// recvmsg (212) reads the reply the same way and takes msg_name from its header.
+// This is the DNS path -- res_msend.c sends a query per nameserver this way. (recvfrom with a non-NULL addr stays declined -- musl's
 // resolver receives via recvmsg, not recvfrom; the recvfrom addr writeback is
 // still unbuilt and honestly ENOSYS.)
 //
@@ -2075,6 +2074,12 @@ u32 vivarium_sockaddr_in_build(u8 *buf, u32 buflen, const u8 ip4[4], u16 port);
 // Build a netd ctl command line: "<verb> a.b.c.d!port". PURE. Returns the
 // length written, or 0 if it would not fit (which the caller must treat as a
 // refusal, never as a zero-length write).
+// The address header of a datagram (9p_wire.h P9_DATA_ADDR_LEN): _put names a
+// destination, _get reads a sender. _get is false for an address that is not
+// IPv4, which netd never sends.
+void vivarium_dgram_header_put(u8 out[52], const u8 ip4[4], u16 port);
+bool vivarium_dgram_header_get(const u8 hdr[52], u8 out_ip4[4], u16 *out_port);
+
 u32 vivarium_net_cmd_ipport(char *buf, u32 buflen, const char *verb,
                             const u8 ip4[4], u16 port);
 
@@ -2171,11 +2176,10 @@ bool vivarium_ppoll_decide(u64 nfds, u64 sigmask_va, u64 sigsetsize, s32 *out_er
 //
 //   * IT CAPS THE WRONG AXIS. It rejects any fd >= 64 with EBADF, on the stated
 //     grounds that "the handle would be unreachable through any Thylacine
-//     syscall". That was true while a table held 64; fd VALUES now go to the
-//     Proc's handle limit, and only POLL_MAX_NFDS (64, the pollfd-ARRAY
-//     ceiling) is left of it. The cap belongs on the COUNT of
-//     contributing fds -- a select over fds 200 and 201 is two pollfds and is
-//     fine; a select over 65 low fds is not.
+//     syscall". That was true while a table held 64; commit ffcc64b7 split the
+//     fd-VALUE ceiling from the pollfd-ARRAY ceiling and made it false. A cap
+//     belongs on the COUNT of contributing fds, if anywhere: the array now has
+//     room for every descriptor a Linux Proc can have.
 //   * IT TRANSLATES exceptfds TO POLLPRI, which native poll has no bit for, so
 //     the request is silently dropped and the exceptfds bit can never be set. A
 //     select waiting ONLY on exceptfds therefore blocks forever instead of
@@ -2953,12 +2957,6 @@ _Static_assert(sizeof(struct viv_linux_msghdr) == 56,
 // Linux MSG_TRUNC (the recvmsg out-flag: the datagram was longer than the
 // supplied buffer and the tail was discarded). arch-independent value.
 enum { VIV_MSG_TRUNC = 0x20 };
-
-// The largest datagram recvmsg reads in one call -- netd's per-connection UDP rx
-// buffer (UDP_RX_BUF, server.rs). A DNS reply (<= 512, or <= 4096 with EDNS0)
-// fits; a datagram past this is truncated + MSG_TRUNC. Bounds the recv bounce so
-// a guest cannot ask the kernel to stage an unbounded buffer.
-enum { VIV_RECV_DGRAM_MAX = 4096 };
 
 // Linux `struct timeval` on aarch64: {s64 tv_sec; s64 tv_usec} (suseconds_t is
 // `long`, hence 64-bit). It has NO native `struct t_*` twin -- Thylacine has no

@@ -14,7 +14,7 @@ llvm=${LLVM_PREFIX:-/opt/homebrew/opt/llvm}/bin
 work=$(mktemp -d) || exit 1
 pid=
 trap '[ -z "$pid" ] || kill -9 "$pid" 2>/dev/null; rm -rf "${work:?}"' EXIT
-"$llvm/clang" -target aarch64-none-elf -march=armv8.2-a -c "$here/abort.S" -o "$work/abort.o" &&
+"$llvm/clang" -target aarch64-none-elf -march=armv8-a -c "$here/abort.S" -o "$work/abort.o" &&
     "$llvm/llvm-objcopy" -O binary -j .text "$work/abort.o" "$work/abort.bin" || { echo "FAIL: abort.S does not build"; exit 1; }
 
 # esr: 0x25 is an abort of the same EL and 0x24 one of a lower EL (in bits 26 and up), 0x40 says a

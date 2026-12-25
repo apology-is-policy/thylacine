@@ -139,7 +139,7 @@ data that one process gives another, with no flow to outlive.
 |---|---|
 | Largest message | 32 KiB, or half the queue when the queue is smaller than 64 KiB. `fstat` reports it as the block size. A longer write fails with `EMSGSIZE` and sends nothing |
 | Queue | Fixed at creation, for each direction: 4 KiB to 256 KiB, 64 KiB if 0 is asked. All its memory exists from the start, so the queue itself never runs out. It comes out of the memory pool for programs, not out of what the kernel keeps for itself |
-| Write | The whole message or nothing. A full queue blocks, or answers `EAGAIN` through a handle that does not wait. A message over 4 KiB passes through a kernel buffer that is counted per process (512 KiB in use at once, as for every read and write); if there is none, the call fails with `ENOMEM` and nothing is sent |
+| Write | The whole message or nothing. A full queue blocks, or answers `EAGAIN` through a handle that does not wait. A message over 4 KiB passes through a kernel buffer, as for every read and write: 512 KiB in use at once are counted to each process, and what is over that comes out of the memory pool. If neither has room, the call fails with `ENOMEM` and nothing is sent |
 | Read | At most one message. If the buffer is smaller, the next read continues with the rest: nothing is cut off and two messages are never joined. Without a kernel buffer the read fails with `ENOMEM` and takes nothing: other files answer with a short read there, which a reader would take for the end of a message. `fstat`'s length is what is left of the first message, so a reader can size its buffer |
 | Empty message | Not sent; the write returns 0. A read of 0 bytes therefore always means the other end is gone |
 | Other end closed | The reader first gets every message already sent, then 0. A writer gets `EPIPE` and the `pipe` note, as on a pipe |
@@ -477,7 +477,7 @@ holds an object while it has a handle to it or an unclaimed offer of it.**
 
 | Point | Detail |
 |---|---|
-| What counts | A waterhole: its size. An end of a hypha: the queue that end reads from |
+| What counts | A waterhole: its size. An end of a hypha: the queue that end reads from. An open union directory: what it keeps open of each member for its listings (240 bytes a member, in whole pages) |
 | How often | Once for each object and process, however many handles and offers it has |
 | When | Before the memory is allocated, for a waterhole and for both ends of a hypha. Otherwise many threads could each allocate the limit and only then be refused |
 | Limit | 128 MiB held by one process, or its own `page_budget` if that is smaller. The default budget is the whole memory pool, so ordinary programs see 128 MiB; without this rule a helper given 16 MiB could hold 128, and so could each of its children. Trusted system processes are exempt, as from the other limits |
@@ -488,23 +488,46 @@ holds an object while it has a handle to it or an unclaimed offer of it.**
 | Mapping | Counts the whole object against the existing shared-in limit, for each mapping: 128 MiB, or the process's page budget if that is smaller. Without the budget, a helper given 16 MiB could map, close and make again until it had 128. The count is separate from the one for handles, because that limit also covers display surfaces: held handles must not be able to stop a program from showing its windows |
 | Closing an end | Withdraws what the process offered on it (6.1), so nobody pays for an offer they can no longer take back |
 | Exit | Everything the process holds or has offered is released |
-| What keeps an object without a handle | Nothing. Its memory goes with its last handle or offer, not with its last reference, so a call in flight, a mount or a ring that still refers to the file holds no memory that nobody is counted for |
+| What keeps an object without a handle | Almost nothing. Its memory goes with its last handle or offer, not with its last reference, so a mount or a ring that still refers to the file holds no memory that nobody is counted for. A listing of a union directory in flight keeps the members until it ends, and its call is counted for them. An open that the kernel makes for itself, and that no table will name (a socket's files under `/net`, a program), keeps no members at all |
 
 So every byte is counted against at least one living process at every moment: a holder,
 an offerer, or one that has it mapped. There is no payer who can die and leave memory
 behind, and no payer record. The creator is not special: once it has let go, it stops
 paying and the holders go on.
 
-A page budget of N pages therefore bounds three counts, each at N: what the process holds, what
-it has mapped, and the memory of its own address space. A child that means harm can use all
-three, so its parent has to reckon with three times the budget it gave.
+A page budget of N pages therefore bounds four counts, each at N: what the process holds, what
+it has mapped, the memory of its own address space, and what its system calls hold while they
+sleep. The last is the kernel's side of a transfer longer than 4 KiB, once the 512 KiB that every
+process has for that are in use, the arrays of a poll of more than 64 files, the arguments and the
+program header of a spawn or an exec, the records of an offer or a claim of more than 8 files, and
+what a path walk keeps for a symlink or for a union of more than 16 members, and what the members of a
+union cost while it is opened or listed. It is counted by
+itself because a process that has used up its memory must still be able to read, write and close.
+Past it a call is refused as it is with the memory pool full: a message is not sent or received
+(`ENOMEM`, and the queue is as it was), a file is read or written in smaller pieces.
 
-Some kernel memory is in none of the three, under limits of its own. The 1024 handles of a
+`exec` adds a fifth while it lasts: the new image is built in an address space of its own, with the
+same budget. A process builds one at a time, as on Linux; its other threads wait their turn. Until
+2026-12-24 each thread could build one at once, asleep on a file server that never answers.
+
+A child that means harm can use all five, so its parent has to reckon with five times the budget
+it gave (four if it is confined, since it cannot `exec`), and 16 KiB of kernel stack for each thread
+it allowed.
+
+Some kernel memory is in none of these, under limits of its own. The 4096 handles of a
 process bound its pipes, 8 KiB each from the user pool, and the kernel's record of a Loom ring, one or
-two pages: together at most 8 MiB. Each thread has a kernel stack of 16 KiB. A ring's operations, held
+two pages: together at most 32 MiB. Each thread has a kernel stack of 16 KiB. A thread that waits for
+a file server's answer holds the 9P client's buffer for it, as large as the session's messages, and
+the session has its tables: ARCH 21.10 and 21.12 have those. A ring's operations, held
 back or under way, are made with the ring and counted with it. That count is on the address
 space, so a ring kept across `exec` is no longer counted (an open bug; a confined child cannot
 `exec`).
+
+Four smaller things are held for a call and counted nowhere, because the threads, the children or
+the ring already bound them: 2.5 KiB for each thread that walks several names on a file server at
+once; up to 128 KiB for a thread in a poll of 1024 files that are all a file server's readiness
+files; 510 bytes for each directory operation of a ring; and the arguments of a child that has not
+taken them over yet, up to 64 KiB for each child.
 
 The price is that shared memory is counted several times. Two processes that share one
 4K picture of 32 MiB each pay 32. That is deliberate, and it is what R means in the accounting

@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## The closer's queue and the reclaim (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
@@ -22,6 +22,34 @@ push as for a staged reservation. `closer_serve` unqueues a fid whose Tclunk it 
 (`p9_client_fid_unqueue`, which signals progress), so nothing waits for it. `p9_attached_root_spoor`
 installs `attached_reclaim` with the orphan sink; it calls `dev9p_reclaim` with this session as the
 owner, so a reclaimed Tclunk that cannot be sent goes to this closer.
+
+## The entries are counted, so an op can wait for them (vote 214, 2026-12-22)
+
+`closes_queued` is the number of entries ever queued on a session and `closes_done` how many
+the closers are done with. A session's entries are served in order by one closer at a time, so
+`closes_done >= n` says that the first n are done. Both are written under `g_closer_lock` and
+read without it.
+
+`p9_attached_closes_owed(a)` answers the number of the newest entry not yet done with, or 0.
+An op that may need room asks before it is sent. When the server answers ENOSPC,
+`p9_attached_closes_wait(a, n)` sleeps until entry n is done with, and the op is sent once more
+(FID-LIFECYCLE-DESIGN section 9; the callers are dev9p's). The waiters sleep on
+`closes_waiters`, each on a Rendez of its own. A waiter files its hook and then reads the count;
+`closer_serve` moves the count and then walks the list, holding the entry's reference (I-9).
+A death ends the wait with `-T_E_IO`, a caught note with `-T_E_INTR`.
+
+The entry may stand behind closers that all wait on servers which never answer, their last
+spare refused for want of memory. Without a new close or a closer that finishes nobody would
+try again, so the waiter looks itself, in naps from 1 ms doubling to 100 ms, and spawns a
+closer where one is wanted (`closer_wanted_locked`, the hand-off's own test). After
+`CLOSER_RETRIES` refusals in a row it gives up with `-T_E_NOSPC`, and what the server refused
+stays refused (B-3k audit K-F4). The test is the pool's and not the session's, so a refusal
+counts only while this session itself waits for a closer (`closer_queued`): one that is being
+served gets its room when its server answers, whatever other session finds no closer (R2K-4).
+
+The closer serving a session is told that nothing is owed (`closer_thread`): what came before
+its entry has been sent, and what is behind it only it can send, so a wait would be for itself.
+`room_waits` in the stats counts the ops that waited. Tests: `p9_closer.refused_*` (eight).
 
 ## A closer entry may be a job alone (B-3h2, 2026-10-29)
 
@@ -128,7 +156,8 @@ Tclunk is sent.
   Tclunk, then `release(job)` -- so the rest of a last close that may not
   wait for its server (dev9p's staged write-behind run) is finished by a
   closer. On `-1` the caller still owns the job. `p9_attached_defer_clunk` is
-  the job-less form. A job whose run fails with `-P9_E_IO` while the fid is
+  the job-less form. A job whose run fails with `-P9_E_IO`, or `-P9_E_NOMEM` (a walk
+  of its own that found no memory), while the fid is
   still bound is run again with `closer_send`'s backoff (`closer_run_job`: 10
   tries from 1 ms, about 1 s): a write never sent for want of memory comes
   back as the same `-EIO` as a server's refusal (its EIO, or its EBADF, which

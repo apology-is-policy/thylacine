@@ -32,8 +32,9 @@ its page tables are [[sub-kernel-burrow]]'s (`BURROW_TYPE_WATERHOLE`); this is t
 - **A mapping stays as made.** Protect refuses it, detach takes it whole, a fork is refused
   while it is there. It outlives the handle.
 - **Touching cannot fail.** Creating and mapping can: `-T_E_NOMEM`, nothing changed.
-- **read and write** at an offset, and seek. A read ends at the size. A write that reaches it
-  is short, then `-T_E_NOSPC`.
+- **read and write** at an offset, and seek. The bytes are there (`stored`), so one call
+  moves all it was asked for, in steps of 128 KiB (`waterhole.a_long_read_is_whole`). A
+  read ends at the size. A write that reaches it is short, then `-T_E_NOSPC`.
 - It has no name: no walk, no open, so nothing brings back a right that a handle lost.
 
 ## Mechanism
@@ -82,7 +83,7 @@ tables are the space's own pages. The pagemap's nodes, one page in 512, are the 
 
 ## Tests
 
-`waterhole.*` (18) drive the system calls' cores and read the mappings in the space's own page
+`waterhole.*` (19) drive the system calls' cores and read the mappings in the space's own page
 tables; `torpor.key_is_the_shared_memory` and `torpor.sleeper_keeps_no_memory` are the futex's.
 
 ## Error paths

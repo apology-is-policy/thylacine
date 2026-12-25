@@ -22,8 +22,8 @@ Linux syscall numbers and no Linux kernel-ABI assumptions.
 - [[sub-pouch-seam]] — the seam itself: the number table, the
   unimplemented-syscall sentinel, the error decode, the stdio backend.
 - [[sub-pouch-fs]] — open / stat / readdir / the mutation family /
-  readlink: POSIX paths over the stalk resolver + the parent-fd+leaf
-  primitives.
+  readlink: POSIX paths over the stalk resolver and the kernel's
+  whole-path mutation calls.
 - [[sub-pouch-mem]] — the memory seam: `mmap` at the asked prot,
   `mprotect` / `madvise` / `MAP_FIXED` / partial `munmap` over RESERVE /
   PROTECT / DECOMMIT / DETACH, mallocng's page return, the real pthread guard.

@@ -155,3 +155,33 @@ TIME-WAIT retiree among them, admission succeeds, exactly that retiree is gone,
 and the retiree holding queued data is untouched. The boot probe's churn phase
 is the live witness: its longest dial drops from ~9.8 s to milliseconds.
 
+## Refinement (2026-12-22, B-3k): who holds a transport, and how many
+
+NET-DESIGN 3.6 changed three facts this document states above.
+
+- A conversation has a transport from `connect` or accept on, not from `clone` on. So
+  the admission stands before `connect` and before a listener's new ear, and answers
+  `ENOBUFS`; `clone` is refused only for want of a slot.
+- The bound is 320 transports, for 256 public slots; a listener's ears count. The two
+  64 KiB buffers of each contribute at most 40 MiB.
+- A conversation whose both FINs are exchanged hands its transport over at once, before
+  its last clunk, and keeps the bytes nobody has read. smoltcp clears a socket's receive
+  buffer when TIME-WAIT ends, so a reader ten seconds behind lost them.
+
+**Who writes to nobody is told.** A retiree threw away whatever its peer still sent, for
+up to the 30 seconds of its deadline, and the peer's writes all succeeded. RFC 1122
+(4.2.2.13) asks for a reset there, and Linux and the BSDs send one. Now a retiree to which
+bytes came after its last owner left is reset, but not before it is in FIN-WAIT-2: then
+the peer has acknowledged every byte of ours and our FIN, so the reset costs it nothing
+that was accepted from our side (Linux resets at once, and an answer sent just before the
+close can be lost with it). Bytes that had arrived before the close are still discarded
+without a word, as the contract above says; a peer that sends nothing more sees a clean
+end of file. A peer that has sent its own FIN writes no more, and is not reset.
+
+**Who is given up is told.** At the deadline a transport was aborted and removed in one
+step, so its reset never left and a peer that only listens waited for ever. While a byte or
+our FIN is owed to the peer it stays one second more now, as one that has only a reset to
+send does. In FIN-WAIT-2 and TIME-WAIT nothing is owed: the peer has everything, and a reset
+would take from it what it has not read yet, so such a transport goes without a word. And a
+retiree that is owed an answer is asked about every ten seconds, as a conversation is: a
+close in the same breath as the last write came before the first such question was set.

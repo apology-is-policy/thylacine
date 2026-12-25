@@ -3,8 +3,7 @@
 // post-pivot, and gates the boot on a 0 exit.
 //
 // What it proves (the first runtime exercise of these libthyla-rs APIs):
-//   - fs::create_dir at depth (a 2-level mkdir exercises with_parent_dir's
-//     T_OPATH intermediate walk + create-under-an-owned-parent),
+//   - fs::create_dir at depth (the kernel finds the parent of a whole path),
 //   - File::create at depth >= 2 (the OREAD->T_OPATH parent-walk fix: a
 //     RIGHT_WRITE parent is required by SYS_WALK_CREATE) + write + read-back,
 //   - fs::rename (POSIX atomic-replace; same-Dev),
@@ -94,6 +93,53 @@ fn read_all(path: &str) -> Option<Vec<u8>> {
     Some(v)
 }
 
+const EMFILE: i64 = -24;
+// More numbers than any process may have, a system service (as joey's child is) too.
+const MOST: usize = 32768;
+
+// What a one-step walk-and-open with OTRUNC of B answers with the table full, and
+// the dup that filled it.
+fn no_number_left() -> Option<(i64, i64)> {
+    // From a handle nobody opened: a walk from an opened directory is refused
+    // (EINVAL) before the number is asked for.
+    let dir = unsafe {
+        libthyla_rs::t_open(
+            libthyla_rs::T_WALK_OPEN_FROM_ROOT,
+            SUB.as_ptr(),
+            SUB.len(),
+            libthyla_rs::T_OPATH,
+        )
+    };
+    if dir < 0 {
+        return None;
+    }
+    let mut taken = Vec::new();
+    let last = loop {
+        let fd = unsafe { libthyla_rs::t_dup(dir, libthyla_rs::T_RIGHT_READ) };
+        if fd < 0 || taken.len() >= MOST {
+            break fd;
+        }
+        taken.push(fd);
+    };
+    let name = b"b.txt";
+    let got = unsafe {
+        libthyla_rs::t_walk_open(
+            dir,
+            name.as_ptr(),
+            name.len(),
+            libthyla_rs::T_OWRITE | libthyla_rs::T_OTRUNC,
+        )
+    };
+    if got >= 0 {
+        taken.push(got);
+    }
+    taken.push(dir);
+    for fd in taken {
+        unsafe { libthyla_rs::t_close(fd) };
+    }
+    Some((last, got))
+}
+
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
     let mut c = Checker { fails: 0, checks: 0 };
@@ -103,8 +149,7 @@ pub extern "C" fn rs_main() -> i64 {
 
     // mkdir /fs-mut-smoke (1-level, under the pivot root via FROM_ROOT).
     c.ok("create_dir root", fs::create_dir(ROOT).is_ok());
-    // mkdir /fs-mut-smoke/sub (2-level: with_parent_dir walks ROOT as T_OPATH,
-    // then creates under the RIGHT_WRITE-bearing parent).
+    // mkdir /fs-mut-smoke/sub (2-level).
     c.ok("create_dir sub (depth 2)", fs::create_dir(SUB).is_ok());
 
     // --- LS-4: per-Proc cwd (relative paths resolve against dot) ---
@@ -115,7 +160,7 @@ pub extern "C" fn rs_main() -> i64 {
         "current_dir == ROOT",
         libthyla_rs::env::current_dir().ok().as_deref() == Some(ROOT),
     );
-    // relative create -> /fs-mut-smoke/rel.txt (the with_parent_dir absolutize).
+    // relative create -> /fs-mut-smoke/rel.txt (the kernel joins the cwd).
     let rel_wrote = match File::create("rel.txt") {
         Ok(mut f) => f.write_all(PAYLOAD).is_ok(),
         Err(_) => false,
@@ -309,6 +354,15 @@ pub extern "C" fn rs_main() -> i64 {
     c.ok("rename", fs::rename(A, B).is_ok());
     c.ok("renamed content intact", read_all(B).as_deref() == Some(PAYLOAD));
     c.ok("rename source gone", File::open(A).is_err());
+
+    // An open that finds every number taken is refused before it reaches the
+    // server, so the truncate it asked for has not happened.
+    let full = no_number_left();
+    c.ok("no number left", full == Some((EMFILE, EMFILE)));
+    if full != Some((EMFILE, EMFILE)) {
+        t_putstr(&format!("fs-mut-smoke: the dup and the open answered {:?}\n", full));
+    }
+    c.ok("a refused open truncates nothing", read_all(B).as_deref() == Some(PAYLOAD));
 
     // remove the file, then the (now-empty) dirs.
     c.ok("remove_file", fs::remove_file(B).is_ok());

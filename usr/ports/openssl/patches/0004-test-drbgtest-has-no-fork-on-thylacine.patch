@@ -1,0 +1,28 @@
+From: Michal Frdlik <noreply@example.invalid>
+Subject: [PATCH] test/drbgtest: leave out the fork test on Thylacine
+
+test_rand_fork_safety forks, and a program here cannot: a process starts from
+a file (posix_spawn). What it looks for, two processes going on from one
+generator's state, cannot happen without a fork. The other tests of the
+program stay.
+
+--- a/test/drbgtest.c
++++ b/test/drbgtest.c
+@@ -269,7 +269,7 @@
+     return 1;
+ }
+ 
+-#if defined(OPENSSL_SYS_UNIX) && !defined(OPENSSL_RAND_SEED_EGD)
++#if defined(OPENSSL_SYS_UNIX) && !defined(OPENSSL_RAND_SEED_EGD) && !defined(__thylacine__)
+ /* number of children to fork */
+ #define DRBG_FORK_COUNT 9
+ /* two results per child, two for the parent */
+@@ -885,7 +885,7 @@
+ int setup_tests(void)
+ {
+     ADD_TEST(test_rand_reseed);
+-#if defined(OPENSSL_SYS_UNIX) && !defined(OPENSSL_RAND_SEED_EGD)
++#if defined(OPENSSL_SYS_UNIX) && !defined(OPENSSL_RAND_SEED_EGD) && !defined(__thylacine__)
+     ADD_ALL_TESTS(test_rand_fork_safety, RANDOM_SIZE);
+ #endif
+     ADD_TEST(test_rand_prediction_resistance);

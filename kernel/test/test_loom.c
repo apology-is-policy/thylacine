@@ -2424,6 +2424,45 @@ void test_loom_regbuf_charge_balance(void) {
 }
 
 // ---------------------------------------------------------------------------
+// loom.a_block_it_writes_is_not_forked
+//
+// A fork shares an eager block that can never be written again. The ring writes its own
+// block and its registered buffers by the kernel's address, so sealing the mapping does not
+// make them such blocks (I-44). The ring's writable mapping would refuse the fork by itself:
+// it is detached first, or sealed as well.
+
+// Whether a fork of a space with a sealed block goes through. -1: the set-up failed.
+static int loom_fork_goes(bool registers, bool the_ring) {
+    struct Proc *p = test_proc_make();
+    if (!p) return -1;
+    struct loom_params kp;
+    hidx_t fd = -1;
+    bool ok = sys_loom_setup_for_proc(p, 8, 0, &kp, &fd) == 0;
+    if (ok && the_ring) {
+        ok = burrow_protect_in(p->as, false, kp.ring_va, kp.ring_size, VMA_PROT_READ, true) == 0;
+    } else if (ok) {
+        const s64 va = sys_burrow_attach_for_proc(p, PAGE_SIZE);
+        struct loom_buf_reg br = { .va = (u64)va, .len = PAGE_SIZE };
+        ok = va > 0 &&
+             (!registers || sys_loom_register_buffers_for_proc(p, fd, &br, 1) == 0) &&
+             burrow_protect_in(p->as, false, (u64)va, PAGE_SIZE, VMA_PROT_READ, true) == 0 &&
+             sys_burrow_detach_for_proc(p, kp.ring_va, kp.ring_size) == 0;
+    }
+    struct AddrSpace *kid = ok ? addrspace_clone(p->as, false) : NULL;
+    const int goes = ok ? kid != NULL : -1;
+    if (kid) { vma_drain_in(kid); addrspace_unref(kid); }
+    if (fd >= 0) (void)handle_close(p, fd);
+    test_proc_drop(p);
+    return goes;
+}
+
+void test_loom_a_block_it_writes_is_not_forked(void) {
+    TEST_EXPECT_EQ(loom_fork_goes(false, false), 1, "a fork shares a sealed block");
+    TEST_EXPECT_EQ(loom_fork_goes(true, false), 0, "but not one that is a ring's registered buffer");
+    TEST_EXPECT_EQ(loom_fork_goes(false, true), 0, "nor the ring's own");
+}
+
+// ---------------------------------------------------------------------------
 // loom.regbuf_foreign_charge_not_refunded (#132)
 //
 // A registered buffer is resolved out of ANY writable ANON VMA of the Loom's

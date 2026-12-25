@@ -746,13 +746,14 @@ program can observe, but for `CLASS_RETAIN` in a query.
 
 ### Holders since section 12
 
-Counted again on December 24 at 0d9ba435c, with section 12's census. B-4 added three:
+Counted again on December 24 at 0d9ba435c, with section 12's census. B-4 added three, and B-3k a fourth, counted when the two were merged:
 
 | Holder | Site | Retains | Charged today | Proposed claim |
 | --- | --- | --- | --- | --- |
 | Waterhole | `struct waterhole.memory`, from its size to its last descriptor | whole Burrow | the per-Proc held count, once per object and Proc | R claim for each Proc's account that has a descriptor, as a DMA handle's |
 | Unclaimed offer | `struct offer_box`, until claimed, withdrawn or shut | the offered file, so its object | the maker's held count | the maker's claim, kept until the receiver's exists |
 | Hypha queue | the end that reads it | its pages, from the user pool | the held count of a Proc with that end | R claim, as a waterhole's |
+| Members of a union | `struct union_snap`, from the open of a union's directory to its last descriptor | the list and two Spoors a member, as pages (`union_list_pages`) | the held count, once for each file and table | R claim, as a waterhole's |
 
 `waterhole_memory` and `hole_io` take a reference across one call, section 12's last row.
 
@@ -854,13 +855,13 @@ two of this section's own: a claim kept in the object, and a chain charged only 
 
 | Holder | Claim | State on December 24 |
 | --- | --- | --- |
-| Shared-in VMA, waterhole mapping | hold in the mapping (`struct KeyedVma`), its Proc's account | written |
+| Shared-in VMA, waterhole mapping | hold in the mapping (`struct KeyedVma`, or `struct BlockVma` for a share of an eager block), its Proc's account | written |
 | Own DMA map | the same, by the DMA object's identity | written |
 | DMA handle, imported or created | `handle_alloc`, or `handle_claim` before a narrowed driver's commit, to `handle_release_owner`; one for each slot | written |
 | Weft share slot | the sharer's, from `weft_share_register` until the claimant has its own | written |
 | Weft binding | hold in the binding, the mapper's account | written |
 | Loom registered buffer, private fixed buffer, pool member, per-operation pin | one hold for each table entry, which the operations share | written |
-| Waterhole and hypha descriptors, unclaimed offers | one for each file and table, on the events of the held count: the file's first slot in the table, and the last slot or offer to let it go | written |
+| Waterhole and hypha descriptors, a union's directory, unclaimed offers | one for each file and table, on the events of the held count: the file's first slot in the table, and the last slot or offer to let it go | written |
 | A fork's copy of a table, an endowed child | one for each file, on the child's account, before the child can run | written |
 | Shared anonymous memory in more than one space, an eager read-only block that a fork shares | none: both spaces are on the account that pays for the pages (step (d)) | none |
 | Burrow handle | no call makes one; its first maker owes it | none |
@@ -869,7 +870,9 @@ two of this section's own: a claim kept in the object, and a chain charged only 
 
 A file's Dev says through one hook, `Dev.held`, how many pages it keeps and where the claims on
 them are, so the held count of I-32 and the claims cannot disagree about either. A waterhole's
-claims are on its Burrow: a process that has a descriptor and a mapping pays once.
+claims are on its Burrow: a process that has a descriptor and a mapping pays once. What the open of a
+union keeps has nothing to do with the Dev of the directory it was opened on, so `slot_retainee` adds
+it, for a file whose Dev keeps nothing of its own.
 
 A process that claims an offer pays before the offer's maker stops, and it may hold nothing yet
 when it is asked to. It therefore looks at the offer twice. The first look, under the locks,

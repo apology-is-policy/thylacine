@@ -20,9 +20,10 @@ The `/net` 9P2000.L server: the Plan 9 dial surface (`clone` → ctl
 verbs → `data`) over a refcounted connection table that owns the
 smoltcp sockets, plus the resolver front door (`/net/cs`, `/net/dns`,
 the compiled-in ndb), interface config (`/net/ipifc`, `/net/ndb`),
-observability (`stats`, `/net/summary`), the readiness file (`ready` —
-the dev9p.poll bridge's server half), and the weft zero-copy drive
-(`Tweft`/`Tweftio`). Its signature mechanism is the **deferred 9P
+observability (`stats`, `/net/summary`), readiness (on `data`, and the older
+`ready` file — the dev9p.poll bridge's server half), and the weft zero-copy drive
+(`Tweft`/`Tweftio`). TCP conversations are [[sub-netd-stream]], datagrams [[sub-dgram]]; this
+file holds what they share. Its signature mechanism is the **deferred 9P
 reply**: a single-threaded server must never block in a handler (it
 must keep polling the NIC to receive the very event that would unblock
 it — self-deadlock), so every blocking semantic is a HELD reply parked
@@ -51,21 +52,50 @@ opened fid onto `N/ctl` (the kernel dev9p client accepts the differing
 Rlopen qid); reading ctl yields N. A connection is refcounted by the
 fids naming its subtree; the LAST clunk frees N and detaches its Weft mapping.
 An established/closing TCP socket transfers to private retirement metadata,
-carrying only its handle, NIC/loopback stack identity and a 30-second absolute
-deadline. The serve loop discards abandoned RX, drives queued TX/FIN and
-TIME-WAIT, then removes Closed sockets. Expiry aborts/removes and increments
-`close-timeouts`; it never counts as delivery proof. At most 64 TCP transports
-(public plus retiring) and 16 public slots exist. Clone and accept replacement
-check admission before allocating. Metadata is preallocated; public slot reuse
-cannot reach an old transport. TCP loopback migration moves the existing socket.
+carrying only its handle, NIC/loopback stack identity and an absolute
+deadline: 30 seconds, or one second for a socket that has only a reset to send. The serve
+loop discards abandoned RX, asks about what is owed (`ask_what_is_owed`,
+[[sub-netd-stream]]), drives queued TX/FIN and TIME-WAIT, then removes Closed sockets.
+Expiry increments `close-timeouts`. It aborts a socket whose peer is still owed a byte or
+our FIN (`fin_is_owed`) and leaves the reset its second; one in FIN-WAIT-2 or TIME-WAIT
+goes without a word, for its peer has everything and may still be reading. Expiry never
+counts as delivery proof. At most `MAX_TCP_TRANSPORTS` = 320 TCP sockets
+(the conversations', the listeners' ears and the retirees) and `MAX_SLOTS` = 256
+public slots of all protocols exist. A clone allocates no socket: `connect` and a
+new ear do, after admission, so a conversation that never dials costs a slot
+only. Metadata is preallocated; public slot reuse cannot reach an old transport.
 `stats` distinguishes `active`, `transports`, `retiring`, `close-timeouts` and
 `timewait-yielded`.
+
+**BSD sockets in one open** (`FK_ACCEPT`, `P_TCP_SOCKET`, `P_UDP_SOCKET`,
+`open_data`): `socket` is `clone`, and `N/accept` is `listen`, whose fid becomes the new
+conversation's `data`. `accept` never holds its reply (`tcp_accept_now`): `EAGAIN`
+without a call, `ENOBUFS` without a slot. `P9_DATA_ENDS` on a read gives both ends
+(`Net::ends`), so whoever holds only the descriptor needs no name for them.
+
+**No address reaches smoltcp that would panic it** (`is_host`): it asserts that an
+interface address and a next hop are unicast, and netd is one process for the box.
+`ipifc` refuses others, a lease of one is no lease (`is_ours`), and a lease's router that is
+none is dropped. What packets could end the stack otherwise is patched in the crate
+(NET-DESIGN 14).
+
+**What a client leaves in netd is bounded per conversation and in all**:
+`MAX_HELD_WRITES_ONE`, `MAX_HELD_ONE` and `MAX_HELD` for held requests,
+`MAX_UDP_LEAVING` for datagram sockets that still owe a packet.
+
+**A retiree's peer that writes on is reset** (`reap_retired`, `RetiredTcp.lost`):
+bytes that come after the last owner left are thrown away, and once the retiree is in
+FIN-WAIT-2 (all of ours and our FIN acknowledged) the socket is aborted, so the writer
+learns that nobody reads. Not earlier: a reset would cost the peer what is still on its
+way to it. `retire_tcp` discards what had arrived before the close; that alone resets
+nobody. Test: `who_writes_to_nobody_is_told`.
 
 **A TIME-WAIT retiree yields to admission; nothing else does**
 ([[dec-2026-09-21-timewait-yields-to-admission]]). Both admission paths go
 through `tcp_admit`: below the bound it is a plain yes; AT the bound it releases
 the oldest retiree whose state is TIME-WAIT (removed without an abort, so no RST)
-and says yes; with none, it says no and the caller refuses with ENOMEM as before.
+and says yes; with none, it says no: a dial answers ENOBUFS, a listener has one
+ear fewer until something retires.
 A retiree that still holds queued bytes or an unfinished close is never a
 candidate -- that is the whole of the close design's integrity rule, and it is
 what the bound self-test's two legs pin from both sides: a full bound with no
@@ -80,32 +110,34 @@ extincted.
 
 The approved lifecycle decision is [[dec-2026-09-17-tcp-transport-retirement]].
 The extended resident loopback selftest covers queued TX before last close,
-unread RX, FIN, same-number/new-generation reuse, immediate Weft detach and
+unread RX, FIN, reuse of the slot under a new number, immediate Weft detach and
 normal TIME-WAIT reaping. A separate bound control verifies both admission
 paths, retained queued bytes, capacity recovery, exact expiry and handshake
 close. These are real smoltcp sockets, with isolated test clock advancement.
 
-**ctl verbs** (`ctl_write`): `connect a.b.c.d!port` (ICMP: a bare IPv4;
-TCP active-open + the #293 deadline arm; UDP ephemeral-bind + record
-remote; ICMP record target) · `hangup` (TCP FIN / UDP unbind / ICMP
-no-op) · `announce *!port | ip!port` (TCP only → LISTEN; records
-`listen_ep` for re-arm + `local` for the Plan 9 read-local-after-listen
-sequence — the go-net fix) · `nonblock [0|1]` (**#52**: an
-empty-but-open `data` read answers `E_AGAIN` instead of parking — the
-try-and-EAGAIN nonblocking primitive that never touches the readiness
-bridge, chosen because the poll-before-read alternative churned the
-shared session's tag pool to exhaustion) · anything else `E_OPNOTSUPP`,
-honestly.
+**ctl verbs** (`ctl_write`; the contract and every refusal: NET-DESIGN 3.5, 3.6).
+TCP: `bind`, `announce`, `connect`, `hangup`, `shutdown read|write|both`
+([[sub-netd-stream]]). UDP: `announce`, `connect`, `disconnect`, `hangup`,
+`shutdown both`, `headers` ([[sub-dgram]]). ICMP: `connect` with a bare IPv4
+address; its `hangup` does nothing. All: `nonblock [0|1]` (**#52**: a request
+that would wait answers `E_AGAIN`, for whoever has only `ctl`; a descriptor with
+`O_NONBLOCK` says it per request instead). Anything else is `E_OPNOTSUPP`.
 
-**A write to `data`** (`data_put`; a `Tweftio` TX too) answers the count that the socket
-took. 0 is a full window, and the writer waits for POLLOUT on `ready`. A TCP connection
-that sends no more (`slot_is_mute`: Closed, FinWait1/2, Closing, LastAck, TimeWait) is
-`E_PIPE`, so a writer that was told it may write is not told 0 for ever. Until 2026-12-24
-both were 0. A connection still connecting, one with no socket and a listener answer 0.
-Witness: `ready_legs` legs 2 and 4.
+**What the offset of a request on `data` says** (operator vote 218; the bits are
+[[sub-kernel-ninep-wire]]'s): `ninep` parses it into a `DataAsk` (`peek`, `rest`,
+`nowait`, `addr`) or into a readiness request, and refuses a combination it does
+not know. Without a mark the offset is the reader's cursor and is ignored. A
+marked read of no bytes takes nothing and is told the standing error:
+`SO_ERROR`.
 
-**The `ready` file** (net-6b; the SAMPLE/ARM split,
-[[dec-2026-09-28-poll-sample-arm-split]]): a read carries the requested
+**A write to `data`** (`data_put`; a `Tweftio` TX too) answers the count that was
+taken, and one that finds no room waits, or is `E_AGAIN` for a socket that does not
+wait. A TCP connection that sends no more is `E_PIPE`, and POLLOUT stands on it, so
+a writer that was told it may write is not told to wait for ever.
+
+**Readiness** (net-6b; the SAMPLE/ARM split,
+[[dec-2026-09-28-poll-sample-arm-split]]): a read of `data` with `P9_DATA_READY`,
+or of the older `ready` file, carries the requested
 poll mask in the low 16 bits of the Tread OFFSET (POLLIN|POLLOUT
 requestable; POLLERR|POLLHUP always reported; a TCP connection that sends no
 more, by its own FIN or for good, is POLLOUT, because a write answers at once) and returns the satisfied
@@ -120,37 +152,16 @@ a `PendingReady` until `poll_ready` sees it ready. The level is asked on
 ARRIVAL for both, since an arm sent after the rise must not wait for a
 later one (`specs/net_poll.tla`'s `edge_arm`). Any other bit above the mask
 is refused `EINVAL`, so a future bit is never read as part of a mask.
-`qid_of` marks it
+`qid_of` marks both files
 `P9_QTPOLL` — the central qid builder (walk/lopen/getattr all route
 through it) so the kernel's cached qid always carries the bit; only a
 QTPOLL file is ever probed by the kernel bridge.
 
-**The fd that gets polled is not the fd that gets read**, and the Linux
-phenotype's poll translator is where that becomes visible. A socket's
-descriptor names the `data` file — an *ordinary* remote file, which the
-9P device reports as **always ready**: correct for a file, useless for a
-socket. So the translation is entirely a descriptor substitution: open
-the sibling `ready`, poll **that**, and put the caller's own descriptor
-number back in the result.
-
-**The readiness split is not an implementation detail of this server; it
-is a fact every consumer has to model.** A layer that polls the obvious
-descriptor gets a permanently-ready answer and a busy loop, and nothing
-reports an error.
-
-**And the caching decision differs between the two consumers for a reason
-that does not transfer.** The ported-libc boundary caches the readiness
-descriptor; the kernel translator opens it **per call**. Caching there
-would place a descriptor the guest never asked for into **the guest's own
-number space** — where the guest can close it, leaving a cached number
-naming whatever was allocated next, and where it violates the
-lowest-available-descriptor guarantee. In the ported libc that hazard is
-absent, because there the readiness descriptor **is** a guest descriptor
-its own library opened.
-
-Same optimization, sound in one layer and unsound in the other, and the
-discriminator is *who owns the number space* — not anything visible at
-the call site.
+**The fd that is read is the fd that is polled** (B-3k). `data` carries
+`P9_QTPOLL` itself, so a program polls the descriptor it reads and no layer has to
+put another in its place. `ready` stays for its older users: the C library before
+patch 0080 and the Linux phenotype, which keeps one cached Spoor of it per
+connection, outside the guest's number space ([[sub-kernel-vivarium]], NP-5).
 
 **Weft** (`Tweft`/`Tweftio` on an opened `data` fid of a live slot,
 else fail-closed E_INVAL): `Tweft` lazily allocates the per-flow ring
@@ -169,30 +180,38 @@ byte read when empty.
 **qid encoding.** Static nodes occupy `[0, 19)`; a connection node is
 `CONN_FLAG(bit 40) | proto<<32 | N<<8 | filekind` — one stable qid per
 node, and a walk resolves a connection qid ONLY while its slot is live
-and of the matching proto (`walk_child` filters numeric names per
-protocol dir), so a stale or forged connection qid is unreachable.
+and of the matching proto (`conn_named` looks for the number among the
+protocol's connections), so a stale or forged connection qid is unreachable.
 
-**The slot pool.** One shared `slots: [Slot; MAX_SLOTS=16]` array
+**N is a number, not a slot.** Inside this file a path has the SLOT where the
+qid has N. `seen()` turns one into the other for every qid that leaves
+(`qid_of`, also in the answer to an open of `listen`, and the listing), `conn_named`
+for every name that comes in; `ctl`,
+the listing and `/net/summary` print `Slot.number`. Numbers are given in turn
+from 1, past the ones in use, and come round after 2^24 (`next_number`). A slot
+is used again at once. Until B-3k N was the slot, so the lowest free number was
+given first, and a client that had read N and opened `N/accept` a moment after
+its listener was closed by another thread took a stranger's call, which cannot be
+given back. A new site that prints or parses N must go through these.
+
+**The slot pool.** One shared `slots: [Slot; MAX_SLOTS]` array
 serves all three protocols; `Slot.proto` is the discriminator every
 typed smoltcp access (`get::<tcp::Socket>` vs udp vs icmp) dispatches
 on — a mismatched typed get PANICS in smoltcp, and a netd panic is a
 whole-network DoS ([[haz-driver-panic-dos]]), so proto-dispatch
 completeness is the standing memory-safety obligation (all typed-get
-sites enumerated + matched at net-3d/net-4d). Mint sites: `tcp_clone` /
-`udp_clone` (reserve the socket at clone — the ALLOCATED state) /
-`icmp_clone` (bind the rotating Echo ident BEFORE `sockets.add`, so a
-bind failure leaks nothing) / `accept_swap`. `clone_rollback` undoes a
+sites enumerated + matched at net-3d/net-4d). Mint sites: `tcp_clone` and
+`udp_clone` (a slot, no socket), `icmp_clone` (bind the rotating Echo ident BEFORE
+`sockets.add`, so a bind failure leaks nothing) and `tcp_accept`. `clone_rollback` undoes a
 mint whose Rlopen build failed (unref + uncount `opened`).
 
-**The mint-generation guard (net-3d F1).** Every mint stamps
-`Slot.gen` from a monotonic `next_gen()` (never 0 — 0 marks a free
-slot); a deferred accept records its listener's gen, and `poll_accepts`
-drops any pending whose slot is no longer the SAME live TCP slot
-(proto arm: no typed-get panic on a cross-proto re-mint; gen arm: no
-same-proto re-mint confusion). The listener KEEPS its gen across the
-`accept_swap` re-arm — required so a sibling pending on the same N is
-not falsely dropped. Four complementary layers close the F1 strand
-class: the gen+proto guard, `cancel_accept_fid` on clunk, the
+**The number guard (net-3d F1).** Every mint gives `Slot.number` (never 0 — 0
+marks a free slot); a deferred accept records its listener's number, and
+`poll_accepts` drops any pending whose slot is no longer the SAME live TCP slot
+(proto arm: no typed-get panic on a cross-proto re-mint; number arm: no
+same-proto re-mint confusion). An accept leaves the listener's slot and its number
+alone: the call was an ear's, never the slot's own socket. Four complementary layers close the F1 strand
+class: the number+proto guard, `cancel_accept_fid` on clunk, the
 FK_LISTEN busy-mark (`opened=true` blocks walk-from/double-defer while
 `complete_accept`'s rebind deliberately ignores `opened`), and the
 teardown/Tversion `cancel_accepts_for_conn`.
@@ -201,15 +220,15 @@ teardown/Tversion `cancel_accepts_for_conn`.
 
 | pending | parked when | delivered by | reply |
 |---|---|---|---|
-| `PendingAccept` | `open(listen)` on an ANNOUNCED slot | `poll_accepts` → `accept_swap` mints M (taking N's established socket; N re-armed listening) → `complete_accept` rebinds the fid onto M/ctl | held Rlopen |
-| `PendingRead` | `data` Tread, rx empty but open (blocking mode) | `poll_data` re-attempts the dequeue | held Rread (bytes; 0 on EOF) |
-| `PendingReady` | `ready` Tread, mask unsatisfied | `poll_ready` re-runs `check_ready` | held Rread (revents u32) |
-| `PendingConnect` | `data` Tlopen while the TCP handshake is in flight (**#257** — an immediate Rlopen let clients write into a SynSent socket; loopback's ~0 RTT masked it) | `poll_connects`: ESTABLISHED → Rlopen; failed → the slot's `dial_failure` ecode (`E_CONNREFUSED` for a RST, `E_TIMEDOUT` for a deadline drop); its own deadline → abort + `E_TIMEDOUT` | held Rlopen / Rlerror |
-| `PendingWeftRead` | `Tweftio(READ)`, rx empty but open | `poll_weftio` recvs in place into the ring | held Rweftio (count) |
+| `PendingAccept` | `open(listen)` on a listening slot | `poll_accepts` → `tcp_accept` mints M around the ear whose call came first → `complete_accept` rebinds the fid onto M/ctl; a listener hung up meanwhile → `E_INVAL` | held Rlopen |
+| `PendingRead` | `data` Tread or `Tweftio(READ)` that would wait, or that finds an older read of the same conversation held (`read_waits`) | `poll_data`, those of one conversation in the order they came: the dequeue again, with the same `DataAsk` or in place into the ring (`ReadInto`) | held Rread (bytes; 0 on EOF) or Rweftio (count) / Rlerror |
+| `PendingWrite` | `data` Twrite with no room: a stream without 16 KiB free (or the whole write), a datagram whose way out is full | `poll_writes`, the writes of one conversation in the order they came | held Rwrite (what was taken) / Rlerror |
+| `PendingReady` | a readiness arm, mask unsatisfied | `poll_ready` re-runs `check_ready` | held Rread (revents u32) |
+| `PendingConnect` | `data` Tlopen while the conversation dials (**#257** — an immediate Rlopen let clients write into a SynSent socket; loopback's ~0 RTT masked it) | `poll_connects`: connected → Rlopen; failed → the errno the dial left (`E_CONNREFUSED`, `E_TIMEDOUT`); hung up → `E_CONNABORTED` | held Rlopen / Rlerror |
 | `Query.deferred` | cs/dns Tread while the DNS query is in flight | `poll_dns` | held Rread (the formatted answer) |
 
-Each engine is bounded (`MAX_PENDING_ACCEPTS=16`; the others by
-`MAX_FIDS` per Conn — the #65 floor; 64 since NP-5, derived below) and carries the SAME
+Each engine is bounded (`MAX_PENDING_ACCEPTS` = `MAX_SLOTS`; the others by
+`MAX_FIDS` per Conn — the #65 floor, derived below) and carries the SAME
 four-site cancel matrix: `fid_clunk` (per-fid retain), `teardown` +
 `drop_all_fids`/Tversion (clear-all; accepts also
 `cancel_accepts_for_conn`), and `h_flush(oldtag)` (per-tag retain +
@@ -242,80 +261,63 @@ literal `"0"` and misses. The native `net::resolve` front door and the tools
 built on it (`nslookup`, `ping`) pass a valid numeric service (80) even when the
 port is immaterial, precisely to stay on the numeric path.
 
-**The #293 connect bound.** `tcp_connect` arms
-`connect_deadline_ms = now + 15 s`; `sweep_stale_connects` (every
-tick) DROPS a slot still handshaking past it — `tcp_drop_stuck_connect`
-REMOVES the socket from the set rather than `abort()` (an abort makes
-smoltcp send a RST, which to an UNREACHABLE peer needs the same
-unresolved neighbor, so the socket re-ARPs forever; smoltcp's single
-GLOBAL ARP rate-limit then starves every other lookup once its cache
-entry expires — the live bug: the M6 boot probe's abandoned dial killed
-DNS at the 60 s neighbor expiry). The slot stays allocated while fids
-ref it; `err` is set so `check_ready` reports POLLERR (completing a
-stranded readiness probe); `slot_unref` later finds `socket == None` —
-no double-remove. This bounds EVERY outbound connect, not only the
-deferred-open path.
-
-**The dial verdict (2026-09-24).** `Slot.dial` records how an outbound dial
-ended: `None`, `InFlight`, `Refused` or `TimedOut`. The socket cannot say this
-itself: a RST leaves it Closed, a #293 drop leaves no socket, and a slot that
-never dialed also reads Failed.
-
-The transitions:
-- `tcp_connect` sets `InFlight`.
-- The sweep sets `None` on ESTABLISHED, and `Refused` on Failed while still
-  `InFlight`.
-- `tcp_drop_stuck_connect` and `tcp_abort_connect` set `TimedOut`.
-
-`data_open_verdict` is the answer `h_lopen` gives a `data` open:
-- Pending → Hold.
-- Failed, with a failed dial → `Refuse(dial_failure)`: `E_CONNREFUSED` for
-  `InFlight`/`Refused`, `E_TIMEDOUT` for `TimedOut`.
-- Failed with `Dial::None`, and everything else → Open.
-
-`poll_connects`' Failed arm answers the same `dial_failure` ecode. So a failed
-dial gets one answer whether its RST landed before the client's Tlopen or while
-the open was held.
-
-A `hangup` on an `InFlight` dial resets it to `None`: the client ended its own
-dial, which is no refusal.
-
-One window remains. `dial` leaves `InFlight` only when the sweep observes the
-slot, and the sweep runs once per serve-loop pass. So a peer that completes the
-handshake and resets before the next sweep reads as `Refused`.
-
-Two bugs came from this missing record:
-- Before it, only Pending was held, so a RST that beat the Tlopen got a LIVE
-  Rlopen on a dead connection. A refused connect then "succeeded" on whichever
-  side of that race it fell (haul, and pouch's `connect()`, which reads the data
-  open as the verdict).
-- Separately, the sweep runs before `poll_connects` each tick and fires on the
-  SLOT's deadline, which is never later than the held open's. So a dial nobody
-  answered reached `poll_connects` as Failed and was reported `E_CONNREFUSED`.
-  The held open's own `E_TIMEDOUT` arm is now rarely reached. Two things still
-  reach it: the two deadline reads straddling a millisecond, and a slot deadline
-  re-armed by a hangup plus a re-connect.
-
-A never-dialed, listening or accepted slot keeps the old answer (Open).
+**How a dial ends** is [[sub-netd-stream]]'s `Stage` (2026-12-22; before it a
+`Slot.dial` record of 2026-09-24, and a deadline sweep of #293 beside it). What it
+keeps of both: one dial has one answer, whether the client's Tlopen of `data`
+comes before or after its end (`data_open_verdict`); and a dial nobody answers is
+REMOVED, never aborted, because smoltcp would ask for ever for the neighbour it
+needs for the reset (#293; what that did to every other lookup, and why it no
+longer does: [[sub-netd-nic]], "Neighbours").
 
 **The resident loopback routing (net-8a).** `Net.lo:
 Option<LoStack>` is a second, isolated smoltcp stack (own `Loopback`
 device + iface + set, 127.0.0.1/8) — isolation is load-bearing: a lo
 address sharing the NIC set mis-routes (the NIC default route steals
-127.x egress; proven from smoltcp source at net-3d). A 127.x
-dial/announce migrates the FRESH slot socket onto it
-(`ensure_lo_stack` drops the NIC-set socket and mints an equivalent —
-a never-connected socket carries no state); every subsequent socket
-touch routes through `set_ref`/`set_mut` on `Slot.lo` (a handle is
-set-specific; a wrong-set typed get panics). A `*` announce stays
-NIC-only (the wildcard-spans-both refinement is v1.x); a migrated
-UDP/ICMP slot re-dialed to a non-loopback destination silently drops
-at lo egress while reporting success ([[seam-240-lo-redial]]). In the
-E2E single-stack config (`lo == None`, the primary stack IS loopback)
-`ensure_lo_stack` no-ops true, keeping the audited paths byte-identical.
+127.x egress; proven from smoltcp source at net-3d). A dial to this machine (127.0.0.0/8 or the leased
+address, `by_lo`) goes by it, a listener hears on every stack its address can be
+called on, and an ICMP conversation gets an equal socket on the other stack when
+its target changes sides (`icmp_move`). The lo stack answers for all of
+127.0.0.0/8 (`any_ip`) and for the leased address, which `lo_follow` keeps
+current: the NIC's stack would send what this machine says to itself out on the
+wire. Datagrams between two local conversations enter neither ([[sub-dgram]]).
+Every socket touch routes through `set_ref`/`set_mut` on `Slot.lo` (a handle is
+set-specific; a wrong-set typed get panics). In the E2E single-stack config
+(`lo == None`) the primary stack IS loopback.
 
-**Frame handling.** `Conn::service` reads once per readable event,
-assembles COMPLETE frames (header-checked; size outside
+**One packet at a time** (`Net::poll`, B-3k). The pass takes packets singly
+(`poll_ingress_single`) and looks at the conversations after each that changed a
+socket: datagrams leave smoltcp's buffer at once (`udp_take`), so the only queue
+that can fill is the conversation's own, and a listener whose idle ear was just
+taken gets a new one before the next SYN is looked at (`tcp_tend`). Then
+`tcp_settle` records what became of each connection, egress runs up to
+`EGRESS_STEPS` rounds, and the loopback stack goes through the same until it is
+quiet, its packets having arrived when they are sent.
+
+It takes `INGRESS_STEPS` (64) at most: frames that come as fast as they are taken
+would leave no turn to a program or a timer. `behind()` says that some were left, or that
+the `EGRESS_STEPS` rounds were not enough for what is to be sent, and the serve loop comes
+back without waiting.
+
+**A peer that takes no answers** (`Conn::unsent`, `held_up`). The 9P handles do not
+wait. What a peer has no room for is kept, and until it is gone its `service` only sends
+it, and the `poll_*` passes leave its held requests alone (they take
+nothing from a socket for it either). So the peer costs one answer of memory, plus a
+few bytes for each call that is handed to it meanwhile. Until 2026-12-23 `send_all`
+waited in the kernel, in netd's only thread, for a peer that need not read: a Loom read
+without a wait was enough to stop `/net`, DHCP and every timer.
+
+**Whose turn it is** (`answer_held`, `service`). The held requests go before new ones:
+a `service` that has sent the rest of the last answers returns, and the loop answers the
+held ones first. The five passes take turns (`next_kind`): when one fills the peer's room
+the next round begins with the one after it, and within a pass the oldest goes first, so a
+held request is behind a bounded number of others. `has_request` tells the loop of a whole
+request in `in_buf`, which no poll does. Host tests: `who_asks_without_end_holds_up_nobody`,
+`every_kind_of_request_has_its_turn`, `a_request_that_is_here_is_not_forgotten`,
+`reads_in_flight_keep_their_order`; the storm asks after every program now and then whether
+each of its requests is answered or held.
+
+**Frame handling.** `Conn::service` serves what is buffered,
+reads once, assembles COMPLETE frames (header-checked; size outside
 `[P9_HDR_LEN, msize]` or a full buffered msize with no frame = framing
 violation → close), and dispatches; `Disp::Deferred` (the `defer` flag
 set by a holding handler, cleared by dispatch) emits nothing;
@@ -336,28 +338,28 @@ the 11-byte Rreaddir overhead — the net-2d F1 parity with `h_read`).
 
 ## Data structures
 
-- `Slot { used, refs, proto, socket: Option<SocketHandle>, local,
-  remote, err, listen_ep, icmp_ident, gen, lo, weft:
-  Option<WeftFlow>, connect_deadline_ms, nonblock }` × `MAX_SLOTS=16`.
+- `Slot { used, refs, proto, socket: Option<SocketHandle>, local, remote, err,
+  tcp: Stream, icmp_ident, gen, lo, weft: Option<WeftFlow>, nonblock, headers,
+  unsent }` × `MAX_SLOTS`. `Stream` is [[sub-netd-stream]]'s; a datagram
+  conversation's state is in `Net.udp`, a [[sub-dgram]] `Table` under the same
+  numbers, and `unsent` says what the network still owes it.
 - `WeftFlow { ring_va, ring_size, share_id }` — netd's own mapping of
   the 256 KiB / 64-entry per-flow ring; detached at the last unref
   (the ShareBoundedByFlow netd half).
-- `Net { iface, sockets, base, next_local_port, slots, per-proto
-  active/opened counters, next_icmp_ident, icmp_seq, mint_seq,
-  pending: Vec<PendingAccept>, dns: Option<SocketHandle>, dhcp:
-  Option<SocketHandle>, ifc: IfConfig, lo: Option<LoStack> }`.
-- `Conn { handle, version_done, msize, fids: [Option<Fid>; MAX_FIDS],
+- `Net`: both stacks, the slots, `udp`, `listeners`, `retired`, `udp_leaving` (the
+  sockets of closed conversations with datagrams still to send), the pending
+  accepts, the DNS and DHCP sockets, `ifc: IfConfig`, the per-protocol counters.
+- `Conn { handle, version_done, msize, fids: a map of at most MAX_FIDS,
   in_buf, out_buf, defer, queries: Vec<Query>, pending_reads,
-  pending_ready, pending_connects, pending_weftio }`; `Fid { fid, path,
+  pending_writes, pending_ready, pending_connects, unsent, next_kind }`; `Fid { fid, path,
   opened }`.
 - Buffers: `SRV_MSIZE=32 KiB` (Weft-0), TCP rx/tx 64 KiB (the window),
-  UDP 8×4 KiB + metadata, ICMP 4×2 KiB, `DATA_CHUNK=32 KiB` recv
+  UDP 4 KiB in and 24 KiB out of 16 datagrams, ICMP 4×2 KiB, `DATA_CHUNK=32 KiB` recv
   scratch (heap — a 32 KiB stack array would overflow netd's 256 KiB
   stack), `Content[256]` (net-4d F2; `push` min-clamps — truncate,
   never OOB), `DecName[10]`.
-- Ephemeral ports rotate 49152..=65535 (peek-then-commit — a rejected
-  connect burns no port; liveness-unchecked, the documented v1.x
-  refinement, like the ICMP ident rotation).
+- Local ports nobody named come from 49152..=65535, from a random start, and only
+  one that is free (`dgram::ports`).
 
 ## Concurrency
 
@@ -386,7 +388,7 @@ construction. Three obligations a concurrency lift must re-establish
   (either the inline build or the one delivery site).
 - **Connection identity (the I-10/I-11 analog).** The last clunk is
   the only free path; a freed N is unnameable (the walk filter) and a
-  re-minted N cannot satisfy a stale pending (the gen guard); a held
+  re-minted slot cannot satisfy a stale pending (the number guard); a held
   fid pins its slot live.
 - **Proto-dispatch completeness** — no typed smoltcp access without a
   matching discriminator (the panic = network-DoS class).
@@ -401,14 +403,14 @@ construction. Three obligations a concurrency lift must re-establish
 - Handlers: unknown fid `E_BADF`; opened-fid walk / unopened read /
   re-open `E_PROTO`; dir Tread `E_ISDIR`; non-dir Treaddir `E_NOTDIR`;
   full tables `E_NOMEM` (clone-mint ENFILE-class, fid table, pending
-  tables); unannounced listen `E_INVAL`; malformed ctl/ipifc verbs
-  `E_INVAL`; unsupported verbs/ops `E_OPNOTSUPP`/`E_NOSYS`; nonblock
-  empty read `E_AGAIN` (#52); a failed dial's `data` open, held or not,
-  `E_CONNREFUSED` (RST) / `E_TIMEDOUT` (deadline) via `data_open_verdict`
-  (#257 + 2026-09-24).
+  tables); a listen on what does not listen `E_INVAL`; malformed ctl/ipifc verbs
+  `E_INVAL`; unsupported verbs/ops `E_OPNOTSUPP`/`E_NOSYS`; a request that would
+  wait, with `P9_DATA_NOWAIT` or `nonblock`, `E_AGAIN`; a failed dial's `data`
+  open, held or not, the dial's errno. What a verb, a read and a write of `data`
+  refuse in each state: NET-DESIGN 3.5 and 3.6, whose tables are the contract.
 - cs/dns: unresolvable → the EMPTY answer (0-byte read), by design not
   an error.
-- A reply write failure (inline or held) marks the Conn's peer gone: srvconn
+- A reply write that fails, except for want of room, marks the Conn's peer gone: srvconn
   answers EPIPE once the peer hung up. Its later replies are dropped and its
   requests still run, as Plan 9's lib9p serves each request it read before EOF
   (vote M58, 2026-12-01); the serve loop tears the Conn down when its read finds
@@ -444,8 +446,8 @@ net-2d/3d/4d/8d/weft-7):
   construction (enumerate; a miss is a remote panic → network DoS).
 - **The pending lifecycle**: every engine cancelled at all FOUR sites
   (clunk/teardown/Tversion/Tflush); exactly one reply per held tag; no
-  stray frame on the Deferred path; the gen+proto guard intact; the
-  listener's gen preserved across re-arm.
+  stray frame on the Deferred path; the number+proto guard intact; the
+  listener's slot and number untouched by an accept.
 - **Refcount balance**: `fid_set` ref-new-before-unref-old;
   `slot_unref` the only free; `free_orphan_mint`/`discard_accept` only
   on refs==0; `clone_rollback` uncounts; the accept moves the count
@@ -455,38 +457,29 @@ net-2d/3d/4d/8d/weft-7):
   re-write reject) intact.
 - **The set routing**: every slot-keyed socket touch through
   `set_ref`/`set_mut`; direct `self.sockets` only for the DNS/DHCP
-  sockets, the clone mints, and `ensure_lo_stack`'s old-socket removal.
+  sockets, the ICMP mint and the datagram sockets, which are the NIC's only.
 - **Weft windows**: `[off, off+len)` re-bounded against netd's own
   geometry before any raw slice; the single-threadedness INVARIANT
   notes stay with the raw sites.
 - **Fail-ordering of the parsers** + the getattr trio + the QTPOLL bit
   riding every qid path (`qid_of` stays the single builder).
-- **#293**: the sweep must DROP (remove), never abort; the deadline
-  disarms on every resolution arm.
-- **The dial verdict**: every `Slot` literal starts `Dial::None` (a reused
-  index must not inherit a verdict). Attack a slot that sits Failed with
-  `InFlight` between two sweeps, a second `connect` on a failed slot, and an
-  established-then-reset dial.
+- **The offset's marks**: every read and write arm of `data` takes its `DataAsk`
+  along into its pending record, and every combination `ninep` lets through means
+  something for every protocol or is refused.
+- **A held write**: the order of one conversation's writes, the count of a partly
+  taken one, and that no path answers a held write twice (its body is the
+  server's own copy).
 
 ## Seams
 
 - [[seam-56-netd-cancelled-tag]] — cancelled parked reads drop their
   held tag without a terminal reply (clunk/Tversion paths; the Tflush
   path is correct). The fix is netd-side Rlerror-on-cancel.
-- [[seam-220-netd-listener-poll]] — `check_ready`'s POLLIN cannot report
-  accept-readiness on a LISTEN socket (readable = can_recv or
-  terminal-recv states only), so poll(listener) never wakes on a
-  pending call; the blocking `open(listen)` is the working path.
-- [[seam-240-lo-redial]] — the one-way lo migration mis-routes a
-  cross-stack UDP/ICMP re-dial (silent drop reported as success).
-- [[seam-netd-host-tests]] — no host `cargo test`; the in-guest
-  selftests are the parser/protocol rigor floor.
-- Backlog-of-1: a second SYN arriving before the accept re-arms the
-  listener is RST'd (documented; a real backlog is a net-8-era note).
-- The wildcard announce not spanning loopback; the UDP
-  receive-from-any (bind without remote); large-datagram truncation
-  (`Err(Truncated)` → an empty read); per-proto ndb services — all
-  recorded v1.x refinements.
+- [[seam-netd-host-tests]] — closed by B-3k: `tools/host-tests/netd` builds
+  the server for the host.
+- netd neither fragments nor reassembles IP: a datagram over the network is at
+  most the MTU less 28 bytes (1,472), and an ICMP port-unreachable from the
+  network is not told to the conversation. Per-protocol ndb services.
 - Weft #289 (a transient `SYS_WEFT_MAP` failure pins a flow byte-copy
   — the consumed-id idempotence; the kernel-side `SYS_WEFT_UNSHARE` GC
   is the fix) — carried here until the weft sweep mints its own note.
@@ -496,18 +489,18 @@ net-2d/3d/4d/8d/weft-7):
 - **Cross-session liveness** (net-2d SF4): any session that can name
   `/net/<proto>/N` holds it live — the Plan 9 shared-namespace model
   bounded by MAX_SLOTS and the I-1 firewall.
-- **The announce-fd idiom** (net-3d SA-3): clunking the announce/ctl
-  fid keeping only `listen` means a completed accept (which moves the
-  listen fid onto M) unrefs N to 0 — the re-armed listener frees. The
-  announce fd must stay open to keep listening; semantically the
-  Plan 9 contract.
+- **The announce-fd idiom** (net-3d SA-3): a completed accept moves the listen
+  fid onto M, so once the ctl fid is clunked as well N has no owner and stops
+  listening. Whoever listens keeps a fid on N — semantically the Plan 9 contract.
 - **Treaddir cross-call coherency** (net-2d F4): a slot freed between
   paginated reads renumbers the ordinals; no stale resolution (the
   walk filter re-validates), a dir-read atomicity snapshot is v1.x.
 - **The dns `queries` Vec** is a bounded reused high-water
-  (≤ MAX_CONNS×MAX_FIDS), not a leak (net-4d F3).
-- **ICMP data is bounded by the socket tx buffer** (oversize →
-  send_slice Err → 0, fail-closed); a non-EchoReply consumed while
+  (≤ MAX_CONNS×MAX_FIDS entries), not a leak (net-4d F3).
+- **An echo request goes whole or is refused** (`E_MSGSIZE`: over the link's packet, or
+  2 KiB on loopback), before a packet is made of it: through a mapped ring one write
+  brings up to 255 KiB, more than smoltcp's checksum can add up in 32 bits, and that
+  overflow was the end of netd; a non-EchoReply consumed while
   waiting reads as WouldBlock (keep waiting). The client-side consequence
   is `ping`'s seam #256: an ICMP *error* (Destination Unreachable) that
   quotes our ident also makes the socket readable, so a `recv` that
@@ -550,10 +543,17 @@ the existing ICMP caveat.
 
 ## Tests
 
-In-guest only ([[seam-netd-host-tests]]): the [[sub-netd-nic]] battery
+**On the host** (`tools/host-tests/netd`, run by `tools/test-host-boundaries.sh`):
+the whole server compiled against a stand-in for the kernel's calls, driven
+through real 9P frames, with a second smoltcp stack as the network; and the C
+library's socket layer linked against the same server, so a BSD call is followed
+from its first line to netd's table. `tools/test-netd-faults.py` plants faults in
+the server, in the C library and in the datagram crate, and wants each seen.
+
+In the guest: the [[sub-netd-nic]] battery
 drives THIS module's real methods (`loopback_e2e`/`echo_e2e`/
 `lo_establish_pair` drive clone/announce/connect/`poll_accepts`/
-`accept_swap`; `recv_blocking_e2e`/`ready_e2e` drive
+`tcp_accept`; `recv_blocking_e2e`/`ready_e2e` drive
 `data_recv_outcome`/`check_ready`; `dns_defer_guard_selftest` is the
 net-4d F1 regression — fails on pre-fix code by construction;
 `dns_loopback_e2e` drives the real resolver methods against a mock :53
@@ -584,7 +584,7 @@ all of which run:
 - held then swept → ETIMEDOUT;
 - swept then opened → ETIMEDOUT;
 - established → Rlopen;
-- established, swept and then reset → Rlopen (the sweep's Ready → `None`).
+- established and then reset → Rlopen.
 
 `tools/test.sh` fails the boot once netd is up if netd prints any FAIL line, never
 serves, or omits the dial-verdict PASS line. Before 2026-09-24 no gate read these
@@ -595,13 +595,14 @@ round-trip (the regression for the announce-`local` fix).
 ## MAX_FIDS is derived from MAX_SLOTS (2026-09-29, NP-5)
 
 `MAX_FIDS` was 32 per Conn, and the whole box reaches `/net` over one kernel
-session, so that one table serves every Proc. It is now `MAX_SLOTS * 4` (64).
-A pouch socket holds three fids (its ctl, data and ready fds, shared by every
+session, so that one table serves every Proc. It is `MAX_SLOTS * 4`: 64 then,
+1024 since B-3k made the slots 256. A pouch socket holds one fid, its `data`,
+since patch 0080; before that it held three (its ctl, data and ready fds, shared by every
 Proc that inherits them); a vivarium socket holds one ctl-or-data fid, shared
 the same way, plus one `ready` fid per Proc that polls it (the kernel caches one
 per connection per Proc, shared by the socket's dups, [[sub-kernel-vivarium]]);
 and the fourth per slot covers the walks and short-lived opens in flight -- so
-the slot table binds first while at most two Procs poll each socket. The table
+the slot table binds first while at most two Procs polled each socket. The table
 is a pool, not a per-client quota: one Proc holding many `/net` files can still
 fill it, and nothing in netd bounds a client's share (queued in OPEN-BUGS). At
 32, sixteen polled vivarium sockets would have
