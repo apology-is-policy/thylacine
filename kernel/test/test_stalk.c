@@ -6987,6 +6987,22 @@ void test_stalk_an_open_union_is_counted(void) {
     const s64 second = sys_open_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT, "umpt", 4, 0);
     const u32 second_calls = p->call_pages, second_held = handle_held_pages(p);
     const u64 live2 = spoor_total_allocated() - spoor_total_freed();
+    // With room for a second, each Spoor that it takes is refused in turn.
+    int shy = 0, shy_odd = 0;
+    u32 shy_left = 0;
+    p->page_budget = 2 * each + 1;
+    for (int i = 1, left = 0; a >= 0 && left == 0 && i < 8 * MEMBERS; i++) {
+        g_spoor_fail_in = i;
+        const s64 r = sys_open_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT, "umpt", 4, 0);
+        left = g_spoor_fail_in;                        // not reached: it takes fewer
+        g_spoor_fail_in = 0;
+        if (r >= 0) (void)handle_close(p, (hidx_t)r);
+        shy      += r < 0;
+        shy_odd  += r >= 0 ? left == 0 : r != -(s64)T_E_NOMEM;
+        shy_left += p->call_pages + (handle_held_pages(p) - each);
+    }
+    const u64 live_shy = spoor_total_allocated() - spoor_total_freed();
+    p->page_budget = each + 1;
     const hidx_t b = a >= 0 ? handle_dup(p, (hidx_t)a, RIGHT_READ) : -1;
     const u32 b_held = handle_held_pages(p), b_again = handle_held_recount(p);
 
@@ -7026,6 +7042,8 @@ void test_stalk_an_open_union_is_counted(void) {
     TEST_EXPECT_EQ(a_calls, 0u, "and the call no longer");
     TEST_EXPECT_EQ(second, -(s64)T_E_NOMEM, "a second is past what the Proc may hold");
     TEST_ASSERT(second_held == each && second_calls == 0 && live2 == live1, "and leaves nothing");
+    TEST_ASSERT(shy >= 2 * MEMBERS && shy_odd == 0, "with room, one that finds no Spoor says so, whichever it was");
+    TEST_ASSERT(shy_left == 0 && live_shy == live2, "and nothing stays counted or open");
     TEST_ASSERT(b >= 0 && b_held == each && b_again == each, "a second descriptor costs nothing");
     TEST_ASSERT(close_a == 0 && one_held == each, "a close of one of two gives nothing back");
     TEST_ASSERT(close_b == 0 && none_held == 0, "the last gives all back");

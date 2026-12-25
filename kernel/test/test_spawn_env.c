@@ -475,7 +475,7 @@ void test_spawn_env_refusals(void) {
 // budget that serves it: 64 KiB of arguments, 32 KiB of environment, the directory, its
 // landed name and the program's joined to it.
 enum { SC_SPAWN, SC_EXEC, SC_LINUX, SC_CALLS };
-static struct { struct Proc *p; u64 va; u32 least[SC_CALLS], left, sound; s64 last[SC_CALLS], odd[2]; bool in; } g_sc;
+static struct { struct Proc *p; u64 va, away; u32 least[SC_CALLS], left, sound; s64 last[SC_CALLS], odd[3]; bool in; } g_sc;
 #define SC_ARGV  0u
 #define SC_ENV   ((u64)SYS_SPAWN_ARGV_DATA_MAX)
 #define SC_REST  (SC_ENV + SYS_SPAWN_ENV_DATA_MAX)
@@ -497,7 +497,7 @@ static s64 sc_call(u32 k) {
         x.regs[8] = SYS_SPAWN_FULL_ARGV; x.regs[0] = at;
     } else if (k == SC_EXEC) {
         x.regs[8] = SYS_EXECVE;          x.regs[1] = sizeof(sc_name) - 1;
-        x.regs[2] = g_sc.va + SC_ARGV;   x.regs[3] = SYS_SPAWN_ARGV_DATA_MAX; x.regs[4] = 8;
+        x.regs[2] = g_sc.va + g_sc.away; x.regs[3] = SYS_SPAWN_ARGV_DATA_MAX; x.regs[4] = 8;
     } else {
         x.regs[8] = VIV_LINUX_EXECVE;
         x.regs[1] = at + __builtin_offsetof(struct sc_rest, linux_argv);
@@ -543,7 +543,8 @@ static long sc_legs(void *arg) {
             if (!refused) { g_sc.least[k] = b; break; }
         }
     p->page_budget = whole;
-    // Refused with some of it in hand: records that cannot be read, no such directory.
+    // Refused with some of it in hand: records that cannot be read, no such directory,
+    // and an exec's arguments that cannot be read.
     r.env.env_va += 1ull << 30;
     for (u32 i = 0; i < 2; i++) {
         g_sc.odd[i] = uaccess_copy_out(at, &r, sizeof(r)) == 0 ? sc_call(SC_SPAWN) : 0;
@@ -551,6 +552,9 @@ static long sc_legs(void *arg) {
         r.env.env_va = g_sc.va + SC_ENV;
         r.here[0]    = 'q';
     }
+    g_sc.away   = 1ull << 30;
+    g_sc.odd[2] = sc_call(SC_EXEC);
+    g_sc.left  += p->call_pages;
     return 0;
 }
 
@@ -573,6 +577,7 @@ void test_spawn_env_copies_are_counted_on_the_proc(void) {
                    "and each is refused below that");
     TEST_EXPECT_EQ(g_sc.odd[0], -(s64)T_E_FAULT, "records that cannot be read");
     TEST_EXPECT_EQ(g_sc.odd[1], -(s64)T_E_NOENT, "a directory that is not there");
+    TEST_EXPECT_EQ(g_sc.odd[2], -(s64)T_E_FAULT, "arguments that cannot be read");
     TEST_EXPECT_EQ(g_sc.left, 0u, "served or refused, a call leaves nothing counted");
 }
 

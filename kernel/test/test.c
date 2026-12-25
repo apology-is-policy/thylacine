@@ -4337,6 +4337,7 @@ struct test_case g_tests[] = {
     { "mycelium.who_pays",                                    test_mycelium_who_pays,                            false, NULL },
     { "mycelium.offer_then_install",                          test_mycelium_offer_then_install,                  false, NULL },
     { "mycelium.ends_with_the_makers_handle",                 test_mycelium_ends_with_the_makers_handle,         false, NULL },
+    { "mycelium.a_moved_end_keeps_its_offers",                 test_mycelium_a_moved_end_keeps_its_offers,         false, NULL },
     { "mycelium.ends_with_the_receiving_end",                 test_mycelium_ends_with_the_receiving_end,         false, NULL },
     { "mycelium.loops_end",                                   test_mycelium_loops_end,                           false, NULL },
     { "mycelium.release_gives_way",                          test_mycelium_release_gives_way,                    false, NULL },
