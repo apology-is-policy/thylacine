@@ -2774,6 +2774,7 @@ VIVEOF
 #   which BSD and GNU patch print in the same form.
 #   -N: a patch already in the tree fails. -t alone answers it by
 #   applying it in reverse, exit 0, which takes its bytes out again.
+#   -E: a file the patch deletes goes; BSD patch leaves it empty without.
 #   check-hunk-context.py: GNU patch matches a hunk with less trailing
 #   than leading context only at the end of its file, where BSD patch
 #   matches it anywhere, so a patch applied here could fail there.
@@ -2782,7 +2783,7 @@ apply_patch_exact() {
     name="$(basename "$p")"
     python3 "$REPO_ROOT/tools/check-hunk-context.py" "$tree" "$p" >&2 \
         || { echo "==> $label: $name has a hunk GNU patch cannot place" >&2; exit 1; }
-    out="$(patch --verbose -p1 -t -N -F 0 -d "$tree" -i "$p" 2>&1)" \
+    out="$(patch --verbose -E -p1 -t -N -F 0 -d "$tree" -i "$p" 2>&1)" \
         || { echo "$out" >&2; echo "==> $label: $name does not apply" >&2; exit 1; }
     if grep -Eq '^Hunk #.*(offset|fuzz)' <<< "$out"; then
         grep -E '^Hunk #' <<< "$out" >&2

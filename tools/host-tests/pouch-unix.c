@@ -17,6 +17,7 @@
 #include "_pouch_net.h"
 #include "_pouch_pair.h"
 #include "_pouch_unix.h"
+#include "_pouch_fs.h"
 
 enum { NONE, END, POST, CLIENT, ACCEPTED, DIR, ROOT, FILE9, PIPE };
 #define FDS 32
@@ -72,6 +73,17 @@ static long k_accept(long fd) {
  long s = make(ACCEPTED); if (s >= 0) { posts[fds[fd].post].calls--; fds[s].post = fds[fd].post; }
  return s;
 }
+/* Bytes: a descriptor's rights first, as the kernel looks; a post is no file at all. */
+static long k_bytes(long fd, int right, int at) {
+ if (!live(fd) || fds[fd].kind == POST || !(fds[fd].rights & right)) return -EBADF;
+ if (at && fds[fd].kind != FILE9) return -1;
+ return 7;
+}
+static long k_seek(long fd) { return !live(fd) || fds[fd].kind == POST ? -EBADF : fds[fd].kind == FILE9 ? 5 : -1; }
+static long k_sync(long fd) {
+ if (!live(fd) || fds[fd].kind == POST || !(fds[fd].rights & RW)) return -EBADF;
+ return fds[fd].kind == FILE9 ? 0 : -EOPNOTSUPP;
+}
 static int hung(long fd) { return fds[fd].kind == END && !hy[fds[fd].hypha].ends[!fds[fd].side]; }
 
 long mock_syscall(long nr, ...) {
@@ -101,6 +113,12 @@ long mock_syscall(long nr, ...) {
   fds[a[1]] = fds[a[0]]; fds[a[1]].cloexec = a[2] & 1; fds[a[0]].kind = NONE; return a[1];
  case SYS_poll: { struct pollfd *p = (void *)a[0]; p->revents = live(p->fd) && hung(p->fd) ? POLLHUP : 0; return p->revents != 0; }
  case SYS_thyla_fd_devclass: return !live(a[0]) || fds[a[0]].kind == POST ? -EBADF : fds[a[0]].kind == END ? 'y' : fds[a[0]].kind <= ACCEPTED ? 's' : 'M';
+ case SYS_read: return k_bytes(a[0], 1, 0);
+ case SYS_write: return k_bytes(a[0], 2, 0);
+ case SYS_pread: return k_bytes(a[0], 1, 1);
+ case SYS_pwrite: return k_bytes(a[0], 2, 1);
+ case SYS_lseek: return k_seek(a[0]);
+ case SYS_thyla_fsync: return k_sync(a[0]);
  case SYS_srv_peer:
   if (!live(a[0]) || fds[a[0]].kind != ACCEPTED) return -1;
   ((unsigned long *)a[1])[0] = 77; ((unsigned *)a[1])[6] = 1000; ((unsigned *)a[1])[7] = 1001; return 0;
@@ -255,5 +273,24 @@ int main(void) {
  reset(); __pouch_hypha(0, 32768, p); k_close(p[1]);
  CASE("a-closed-pair-is-a-pair", kind(p[0]) == POUCH_UNIX_PAIR && is(binds(p[0], "x"), EINVAL) && is(connects(p[0], "x"), EISCONN));
  CASE("nothing-odd", !stuck);
+ /* What a file's calls say of a socket. */
+ reset(); s = sock(0); t = sock(0); binds(t, "file"); int c1 = sock(0); connects(c1, "file");
+ int a1 = t_accept(t, 0, 0), end[2]; char b = 0; __pouch_hypha(0, 32 << 10, end);
+ fds[20].kind = PIPE; fds[20].rights = RW; fds[21].kind = FILE9; fds[21].rights = 2;
+ CASE("bytes", t_read(c1, &b, 1) == 7 && t_write(c1, &b, 1) == 7 && t_read(a1, &b, 1) == 7 && t_write(end[0], &b, 1) == 7);
+ CASE("bytes-of-nobody", is((int)t_read(s, &b, 1), ENOTCONN) && is((int)t_write(s, &b, 1), ENOTCONN));
+ CASE("bytes-of-a-listener", is((int)t_read(t, &b, 1), ENOTCONN) && is((int)t_write(t, &b, 1), ENOTCONN));
+ fds[end[1]].rights = 8;
+ CASE("bytes-of-an-end-without-rights", is((int)t_read(end[1], &b, 1), EBADF) && is((int)t_write(end[1], &b, 1), EBADF));
+ CASE("bytes-of-a-closed-number", is((int)t_read(30, &b, 1), EBADF) && is((int)t_write(30, &b, 1), EBADF) && is((int)t_read(21, &b, 1), EBADF));
+ int each[] = { s, t, c1, a1, end[0], 20 };
+ for (size_t i = 0; i < sizeof each / sizeof *each; i++) {
+  CASE("no-offset", is((int)t_lseek(each[i], 0, SEEK_SET), ESPIPE) && is((int)t_pread(each[i], &b, 1, 0), ESPIPE) && is((int)t_pwrite(each[i], &b, 1, 0), ESPIPE));
+  CASE("not-synced", is(t_fsync(each[i]), EINVAL) && is(t_fdatasync(each[i]), EINVAL));
+ }
+ CASE("a-file-has-one", t_lseek(21, 0, SEEK_CUR) == 5 && t_pwrite(21, &b, 1, 0) == 7 && t_fsync(21) == 0 && t_fdatasync(21) == 0);
+ CASE("a-file-without-the-right", is((int)t_pread(21, &b, 1, 0), EBADF));
+ CASE("a-closed-number", is((int)t_lseek(30, 0, SEEK_SET), EBADF) && is((int)t_pread(30, &b, 1, 0), EBADF) && is(t_fsync(30), EBADF) && is(t_fdatasync(30), EBADF));
+ CASE("a-negative-offset", is((int)t_pread(s, &b, 1, -1), EINVAL) && is((int)t_pwrite(s, &b, 1, -1), EINVAL) && is(t_fsync(-1), EBADF));
  printf("tests=%d failures=%d\n", checks, failures); return !!failures;
 }

@@ -15,6 +15,10 @@ sockets at most, and no dup, fcntl, close-on-exec, select or fstat of one.
       thread never meets a number that is nobody's. O_NONBLOCK and FD_CLOEXEC go along.
   src/network/*.c, src/unistd/*.c, src/stdio/*.c, src/misc/ioctl.c, src/stat/fstat.c, src/select/*.c
       No question for a tag. SO_ACCEPTCONN; SOCK_NONBLOCK of socket(2).
+  src/unistd/{read,write,lseek,pread,pwrite,fsync,fdatasync}.c
+      What the kernel refuses by rights, a socket answers in its own words: ENOTCONN,
+      ESPIPE, EINVAL. A pipe or a terminal has no offset either: lseek, pread and pwrite
+      say ESPIPE there, where the kernel's flat -1 read as EPERM.
   src/internal/_pouch_socket.h, src/network/_pouch_socket.c   DELETED
 
 Answers that change: SO_PEERCRED is ENOPROTOOPT at the client's end (was ENOTSOCK) and
@@ -26,7 +30,7 @@ the number is that file's, and send(2) says ENOTSOCK: write(2) is its call.
 
 A seam: close(2) of a listener does not take its name back, as before.
 
-Witnesses: tools/test-pouch-unix.py (69 cases, 38 faults), tools/test-pouch-pair.py, and
+Witnesses: tools/test-pouch-unix.py (90 cases, 50 faults), tools/test-pouch-pair.py, and
 pouch-hello-sockets in the guest.
 
 diff -ruN a/src/internal/_pouch_descriptor.h b/src/internal/_pouch_descriptor.h
@@ -166,7 +170,7 @@ diff -ruN a/src/internal/_pouch_pair.h b/src/internal/_pouch_pair.h
   *
   * A hypha keeps message boundaries, and a short read leaves the rest for the next one.
   * That is a byte stream already, but for a write longer than one message. For
-@@ -32,16 +36,33 @@
+@@ -32,16 +36,42 @@
   * message, half a queue of up to 64 KiB, so a child that inherited an end can tell. */
  #define POUCH_PAIR_STREAM_QUEUE  (32u << 10)
  #define POUCH_PAIR_PACKET_QUEUE  (64u << 10)
@@ -195,6 +199,15 @@ diff -ruN a/src/internal/_pouch_pair.h b/src/internal/_pouch_pair.h
  hidden int __pouch_pair_of(int fd, struct pouch_pair *p);
 +/* 0 for one that has another end, else -1 with ENOTCONN. */
 +hidden int __pouch_pair_joined(const struct pouch_pair *p);
++
++/* The kernel refuses these by the descriptor's rights or its kind (EBADF), where a socket
++ * has an answer of its own. Asked once it has refused, and they leave errno as they will.
++ * One that nobody is joined to is neither read nor written (ENOTCONN); no socket is synced
++ * (EINVAL) or has an offset (ESPIPE). */
++hidden int __pouch_sock_unjoined(int fd);
++hidden int __pouch_is_sock(int fd);
++/* What a positioned read or write of fd answers for the kernel's `r`. */
++hidden long __pouch_at(int fd, long r);
 +
 +/* SYS_HYPHA: 0 and two descriptors, or -errno. */
 +hidden long __pouch_hypha(long flags, long queue, int fd[2]);
@@ -371,7 +384,7 @@ diff -ruN a/src/internal/_pouch_unix.h b/src/internal/_pouch_unix.h
 diff -ruN a/src/misc/ioctl.c b/src/misc/ioctl.c
 --- a/src/misc/ioctl.c
 +++ b/src/misc/ioctl.c
-@@ -26,19 +26,15 @@
+@@ -26,21 +26,18 @@
   * the Linux model) AND a PTS_FLAG qid with filekind master/slave. The
   * S_ISCHR gate is load-bearing: netd's /net qids also use bit 40
   * (CONN_FLAG) but netd reports S_IFREG, so a socket fd can never pass.
@@ -390,11 +403,16 @@ diff -ruN a/src/misc/ioctl.c b/src/misc/ioctl.c
 - *     asks the file), so they are fcntl's F_SETFD and F_SETFL here. A
 - *     socket slot has no kernel descriptor to flag; its case says how
 - *     each request answers. O_NONBLOCK is kept for every file and acted on by
-+ *     asks the file), so they are fcntl's F_SETFD and F_SETFL here. O_NONBLOCK is kept for every file and acted on by
-  *     pipes, socketpairs and /srv connections: a read of a terminal or of any
-  *     other 9P file still waits, set by ioctl or by fcntl.
+- *     pipes, socketpairs and /srv connections: a read of a terminal or of any
+- *     other 9P file still waits, set by ioctl or by fcntl.
++ *     asks the file), so they are fcntl's F_SETFD and F_SETFL here.
++ *     O_NONBLOCK is kept for every file and acted on by pipes and sockets: a
++ *     read of a terminal or of any other 9P file still waits, set by ioctl or
++ *     by fcntl.
   *   - unknown request on a live fd: ENOTTY (the Linux convention — Linux
-@@ -86,7 +82,6 @@
+  *     answers ENOTTY for unsupported ioctls even on real ttys; the
+  *     pre-PTY-3 pouch answered ENOSYS for ALL ioctls).
+@@ -86,7 +83,6 @@
  #include <string.h>
  #include <errno.h>
  #include "syscall.h"
@@ -402,7 +420,7 @@ diff -ruN a/src/misc/ioctl.c b/src/misc/ioctl.c
  #include "_pouch_net.h"
  #include "_pouch_pair.h"
  
-@@ -132,7 +127,6 @@
+@@ -132,7 +128,6 @@
  static int pts_resolve(int fd, unsigned *n_out, int *fk_out)
  {
  	struct pouch_tstat ts;
@@ -410,7 +428,7 @@ diff -ruN a/src/misc/ioctl.c b/src/misc/ioctl.c
  	if (__syscall(SYS_fstat, fd, &ts) != 0) return -1;
  	if ((ts.mode & 0170000u) != 0020000u) return -1;  /* !S_ISCHR */
  	if ((ts.qid_path & POUCH_PTS_FLAG) == 0) return -1;
-@@ -162,7 +156,6 @@
+@@ -162,7 +157,6 @@
  static int cons_resolve(int fd)
  {
  	struct pouch_tstat ts;
@@ -418,7 +436,7 @@ diff -ruN a/src/misc/ioctl.c b/src/misc/ioctl.c
  	if (__syscall(SYS_fstat, fd, &ts) != 0) return -1;
  	if ((ts.mode & 0170000u) != 0020000u) return -1;  /* !S_ISCHR */
  	if ((ts.qid_path & POUCH_CONS_FLAG) == 0) return -1;
-@@ -294,15 +287,11 @@
+@@ -294,15 +288,11 @@
  }
  
  /* The refusal for an fd a request does not fit: EBADF when the fd is
@@ -436,7 +454,7 @@ diff -ruN a/src/misc/ioctl.c b/src/misc/ioctl.c
  	errno = dead ? EBADF : ENOTTY;
  	return -1;
  }
-@@ -321,14 +310,9 @@
+@@ -321,14 +311,9 @@
  	switch (req) {
  	case FIOCLEX:
  	case FIONCLEX:
@@ -452,7 +470,7 @@ diff -ruN a/src/misc/ioctl.c b/src/misc/ioctl.c
  		int fl = fcntl(fd, F_GETFL);
  		if (fl < 0) return -1;
  		if (!arg) { errno = EFAULT; return -1; }
-@@ -337,11 +321,11 @@
+@@ -337,11 +322,11 @@
  	case FIONREAD: {
  		/* The bytes a read finds: of the next datagram, or of a stream. */
  		struct pouch_conv v;
@@ -490,7 +508,7 @@ diff -ruN a/src/network/_pouch_pair.c b/src/network/_pouch_pair.c
  hidden int __pouch_pair_of(int fd, struct pouch_pair *p)
  {
  	struct stat st;
-@@ -14,21 +23,38 @@
+@@ -14,21 +23,50 @@
  		errno = ENOTSOCK;
  		return -1;
  	}
@@ -524,6 +542,18 @@ diff -ruN a/src/network/_pouch_pair.c b/src/network/_pouch_pair.c
 +	if (p->kind == POUCH_UNIX_PAIR || p->kind == POUCH_UNIX_CONN) return 0;
 +	errno = ENOTCONN;
 +	return -1;
++}
++
++hidden int __pouch_sock_unjoined(int fd)
++{
++	struct pouch_pair p;
++	return __pouch_pair_of(fd, &p) == 0 && __pouch_pair_joined(&p) < 0;
++}
++
++hidden int __pouch_is_sock(int fd)
++{
++	struct stat st;
++	return fstat(fd, &st) == 0 && S_ISSOCK(st.st_mode);
 +}
 +
  hidden ssize_t __pouch_pair_write_long(int fd, const void *buf, size_t len)
@@ -2492,32 +2522,36 @@ diff -ruN a/src/unistd/dup2.c b/src/unistd/dup2.c
 diff -ruN a/src/unistd/fdatasync.c b/src/unistd/fdatasync.c
 --- a/src/unistd/fdatasync.c
 +++ b/src/unistd/fdatasync.c
-@@ -1,13 +1,12 @@
+@@ -1,14 +1,14 @@
  /* pouch -- fdatasync(2): fsync.c's rules, with SYS_FSYNC's datasync = 1. */
 +#include <errno.h>
  #include <unistd.h>
  #include "syscall.h"
  #include "_pouch_fs.h"
 -#include "_pouch_fd.h"
++#include "_pouch_pair.h"
  
  int fdatasync(int fd)
  {
  	if (fd < 0) { errno = EBADF; return -1; }
 -	if (__pouch_fd_is_sock(fd)) return __pouch_sock_refuse(fd, EINVAL);
  	long r = __syscall_cp(SYS_thyla_fsync, fd, 1);
- 	if (r == -EOPNOTSUPP) r = -EINVAL;
+-	if (r == -EOPNOTSUPP) r = -EINVAL;
++	if (r == -EOPNOTSUPP || (r == -EBADF && __pouch_is_sock(fd))) r = -EINVAL;
  	return __syscall_ret(r);
+ }
 diff -ruN a/src/unistd/fsync.c b/src/unistd/fsync.c
 --- a/src/unistd/fsync.c
 +++ b/src/unistd/fsync.c
-@@ -2,19 +2,18 @@
+@@ -2,20 +2,21 @@
   * durability barrier (dev9p -> Tsync; devramfs answers at once).
   *
   * A file that does not support synchronization answers EINVAL, as POSIX and
 - * Linux say: a pouch socket fd here, and a kernel handle whose Dev has no
 - * fsync (a pipe, the console), which the kernel answers EOPNOTSUPP. A handle
 + * Linux say: a handle whose Dev has no fsync (a pipe, a socket, the console),
-+ * which the kernel answers EOPNOTSUPP. A handle
++ * which the kernel answers EOPNOTSUPP. A socket nobody is joined to is EINVAL
++ * too, though its descriptor has no right for it. Another handle
   * without RIGHT_WRITE is EBADF from the kernel (POSIX allows fsync on a
   * read-only descriptor; Thylacine does not), and a server error its errno. */
 +#include <errno.h>
@@ -2525,34 +2559,58 @@ diff -ruN a/src/unistd/fsync.c b/src/unistd/fsync.c
  #include "syscall.h"
  #include "_pouch_fs.h"
 -#include "_pouch_fd.h"
++#include "_pouch_pair.h"
  
  int fsync(int fd)
  {
  	if (fd < 0) { errno = EBADF; return -1; }
 -	if (__pouch_fd_is_sock(fd)) return __pouch_sock_refuse(fd, EINVAL);
  	long r = __syscall_cp(SYS_thyla_fsync, fd, 0);
- 	if (r == -EOPNOTSUPP) r = -EINVAL;
+-	if (r == -EOPNOTSUPP) r = -EINVAL;
++	if (r == -EOPNOTSUPP || (r == -EBADF && __pouch_is_sock(fd))) r = -EINVAL;
  	return __syscall_ret(r);
+ }
 diff -ruN a/src/unistd/lseek.c b/src/unistd/lseek.c
 --- a/src/unistd/lseek.c
 +++ b/src/unistd/lseek.c
-@@ -1,12 +1,8 @@
+@@ -1,18 +1,23 @@
  #include <unistd.h>
++#include <errno.h>
  #include "syscall.h"
 -#include "_pouch_fd.h"
++#include "_pouch_pair.h"
  
++/* pouch: the kernel says "this file has no offset" with a flat -1, and does not know a
++ * listener as a file (EBADF). */
  off_t __lseek(int fd, off_t offset, int whence)
  {
 -	/* pouch: a socket has no offset (ESPIPE), and the kernel never issued
 -	 * a pouch socket number. */
 -	if (__pouch_fd_is_sock(fd)) return __pouch_sock_refuse(fd, ESPIPE);
- #ifdef SYS__llseek
- 	off_t result;
- 	return syscall(SYS__llseek, fd, offset>>32, offset, &result, whence) ? -1 : result;
+-#ifdef SYS__llseek
+-	off_t result;
+-	return syscall(SYS__llseek, fd, offset>>32, offset, &result, whence) ? -1 : result;
+-#else
+-	return syscall(SYS_lseek, fd, offset, whence);
+-#endif
++	long r = __syscall(SYS_lseek, fd, offset, whence);
++	if (r == -1 || (r == -EBADF && __pouch_is_sock(fd))) r = -ESPIPE;
++	return __syscall_ret(r);
++}
++
++/* It says so of a positioned read or write too, but looks at the rights first, where Linux
++ * looks at the file. */
++hidden long __pouch_at(int fd, long r)
++{
++	if (r != -1 && r != -EBADF) return r;
++	return __lseek(fd, 0, SEEK_CUR) < 0 && errno == ESPIPE ? -ESPIPE : r;
+ }
+ 
+ weak_alias(__lseek, lseek);
 diff -ruN a/src/unistd/pread.c b/src/unistd/pread.c
 --- a/src/unistd/pread.c
 +++ b/src/unistd/pread.c
-@@ -1,15 +1,11 @@
+@@ -1,15 +1,12 @@
  /* pouch -- pread(2) on SYS_PREAD. A negative offset is EINVAL before the
 - * descriptor is looked at, the order Linux checks them in (the kernel answers
 - * EINVAL too, for its own handles). A pouch socket fd then answers ESPIPE (a
@@ -2563,33 +2621,37 @@ diff -ruN a/src/unistd/pread.c b/src/unistd/pread.c
  #include <unistd.h>
  #include "syscall.h"
 -#include "_pouch_fd.h"
++#include "_pouch_pair.h"
  
  ssize_t pread(int fd, void *buf, size_t size, off_t ofs)
  {
  	if (ofs < 0) { errno = EINVAL; return -1; }
 -	if (__pouch_fd_is_sock(fd)) return __pouch_sock_refuse(fd, ESPIPE);
- 	return syscall_cp(SYS_pread, fd, buf, size, __SYSCALL_LL_PRW(ofs));
+-	return syscall_cp(SYS_pread, fd, buf, size, __SYSCALL_LL_PRW(ofs));
++	return __syscall_ret(__pouch_at(fd, __syscall_cp(SYS_pread, fd, buf, size, __SYSCALL_LL_PRW(ofs))));
  }
 diff -ruN a/src/unistd/pwrite.c b/src/unistd/pwrite.c
 --- a/src/unistd/pwrite.c
 +++ b/src/unistd/pwrite.c
-@@ -1,11 +1,10 @@
+@@ -1,11 +1,11 @@
  /* pouch -- pwrite(2): pread.c's rules, on SYS_PWRITE. */
 +#include <errno.h>
  #include <unistd.h>
  #include "syscall.h"
 -#include "_pouch_fd.h"
++#include "_pouch_pair.h"
  
  ssize_t pwrite(int fd, const void *buf, size_t size, off_t ofs)
  {
  	if (ofs < 0) { errno = EINVAL; return -1; }
 -	if (__pouch_fd_is_sock(fd)) return __pouch_sock_refuse(fd, ESPIPE);
- 	return syscall_cp(SYS_pwrite, fd, buf, size, __SYSCALL_LL_PRW(ofs));
+-	return syscall_cp(SYS_pwrite, fd, buf, size, __SYSCALL_LL_PRW(ofs));
++	return __syscall_ret(__pouch_at(fd, __syscall_cp(SYS_pwrite, fd, buf, size, __SYSCALL_LL_PRW(ofs))));
  }
 diff -ruN a/src/unistd/read.c b/src/unistd/read.c
 --- a/src/unistd/read.c
 +++ b/src/unistd/read.c
-@@ -1,24 +1,7 @@
+@@ -1,24 +1,11 @@
 -/* pouch — read(2) (P6-pouch-sockets, sub-chunk 12 dispatch shim).
 - *
 - * For untagged fds: straight pass-through to SYS_read, the original
@@ -2601,9 +2663,10 @@ diff -ruN a/src/unistd/read.c b/src/unistd/read.c
 - * The dispatch path is a single bit test on common code; uncontended.
 - */
  #include <unistd.h>
--#include <errno.h>
+ #include <errno.h>
  #include "syscall.h"
 -#include "_pouch_socket.h"
++#include "_pouch_pair.h"
  
  ssize_t read(int fd, void *buf, size_t count)
  {
@@ -2612,12 +2675,15 @@ diff -ruN a/src/unistd/read.c b/src/unistd/read.c
 -		if (kfd < 0) return -1;  /* errno set by pouch_sock_kernel_fd */
 -		return syscall_cp(SYS_read, kfd, buf, count);
 -	}
- 	return syscall_cp(SYS_read, fd, buf, count);
+-	return syscall_cp(SYS_read, fd, buf, count);
++	ssize_t r = syscall_cp(SYS_read, fd, buf, count);
++	if (r < 0 && errno == EBADF) errno = __pouch_sock_unjoined(fd) ? ENOTCONN : EBADF;
++	return r;
  }
 diff -ruN a/src/unistd/write.c b/src/unistd/write.c
 --- a/src/unistd/write.c
 +++ b/src/unistd/write.c
-@@ -1,18 +1,10 @@
+@@ -1,20 +1,13 @@
 -/* pouch — write(2) (P6-pouch-sockets, sub-chunk 12 dispatch shim).
 - * Same tag-dispatch shape as read.c — see that file for the design. */
  #include <unistd.h>
@@ -2636,3 +2702,6 @@ diff -ruN a/src/unistd/write.c b/src/unistd/write.c
  	ssize_t r = syscall_cp(SYS_write, fd, buf, count);
  	/* Longer than one message of a socketpair(2) stream, which has no such limit. */
  	if (r < 0 && errno == EMSGSIZE) return __pouch_pair_write_long(fd, buf, count);
++	if (r < 0 && errno == EBADF) errno = __pouch_sock_unjoined(fd) ? ENOTCONN : EBADF;
+ 	return r;
+ }

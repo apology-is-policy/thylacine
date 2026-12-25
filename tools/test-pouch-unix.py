@@ -42,11 +42,23 @@ MUTANTS={
  'peer-of-nobody':(P,'p->kind == POUCH_UNIX_PAIR || p->kind == POUCH_UNIX_CONN','1'),
  'listener-has-no-name':('src/network/getsockname.c','p.kind == POUCH_UNIX_LISTENER','0'),
  'late-buffer':('src/network/setsockopt.c','p.kind == POUCH_UNIX_FRESH && !p.bulk','!p.bulk'),
+ 'read-unjoined-is-ebadf':('src/unistd/read.c','__pouch_sock_unjoined(fd) ? ENOTCONN : EBADF','EBADF'),
+ 'write-unjoined-is-ebadf':('src/unistd/write.c','__pouch_sock_unjoined(fd) ? ENOTCONN : EBADF','EBADF'),
+ 'every-refused-read-is-unjoined':('src/unistd/read.c','__pouch_sock_unjoined(fd) ? ENOTCONN : EBADF','ENOTCONN'),
+ 'an-end-without-rights-is-unjoined':(P,'__pouch_pair_of(fd, &p) == 0 && __pouch_pair_joined(&p) < 0','__pouch_pair_of(fd, &p) == 0'),
+ 'no-offset-is-eperm':('src/unistd/lseek.c','r == -1 || (r == -EBADF','(r == -EBADF'),
+ 'a-listener-is-not-open':('src/unistd/lseek.c',' || (r == -EBADF && __pouch_is_sock(fd))',''),
+ 'a-closed-number-has-no-offset':('src/unistd/lseek.c','r == -EBADF && __pouch_is_sock(fd)','r == -EBADF'),
+ 'pread-asks-the-rights-first':('src/unistd/lseek.c','if (r != -1 && r != -EBADF) return r;','if (r != -1) return r;'),
+ 'pread-any-refusal-is-espipe':('src/unistd/lseek.c','__lseek(fd, 0, SEEK_CUR) < 0 && errno == ESPIPE ? -ESPIPE : r','-ESPIPE'),
+ 'pwrite-flat':('src/unistd/pwrite.c','__pouch_at(fd, __syscall_cp(SYS_pwrite, fd, buf, size, __SYSCALL_LL_PRW(ofs)))','__syscall_cp(SYS_pwrite, fd, buf, size, __SYSCALL_LL_PRW(ofs))'),
+ 'fsync-unjoined-is-ebadf':('src/unistd/fsync.c',' || (r == -EBADF && __pouch_is_sock(fd))',''),
+ 'fdatasync-any-ebadf':('src/unistd/fdatasync.c','(r == -EBADF && __pouch_is_sock(fd))','r == -EBADF'),
  'any-buffer-is-large':('src/network/setsockopt.c','on >= POUCH_BULK_MIN','on'),
 }
 p=argparse.ArgumentParser(description=__doc__);p.add_argument('musl',type=Path);p.add_argument('output',type=Path);p.add_argument('--cc',default='/opt/homebrew/opt/llvm/bin/clang');p.add_argument('--mutant',choices=sorted(MUTANTS));a=p.parse_args();r=Path(__file__).resolve().parent.parent
 a.output.mkdir(parents=True,exist_ok=False);o=a.output.resolve();test=r/'tools/host-tests/pouch-unix.c';inputs=[Path(__file__),test]
-names=['socket','bind','listen','accept','accept4','connect','getsockname','getpeername','getsockopt','setsockopt']
+io=['read','write','lseek','pread','pwrite','fsync','fdatasync'];names=['socket','bind','listen','accept','accept4','connect','getsockname','getpeername','getsockopt','setsockopt']
 # The kernel boundary, by the model's name. The numbers are arbitrary; __syscall widens its arguments as the libc's own macro does.
 (o/'syscall.h').write_text('''#ifndef HOST_SYSCALL_H
 #define HOST_SYSCALL_H
@@ -69,7 +81,7 @@ names=['socket','bind','listen','accept','accept4','connect','getsockname','getp
 #define IP_PMTUDISC_DO 2
 #define IP_PMTUDISC_PROBE 3
 #endif
-enum { SYS_close = 1001, SYS_write, SYS_open, SYS_walk_create, SYS_srv_accept, SYS_poll, SYS_thyla_handle_flags_get, SYS_thyla_handle_flags_set, SYS_thyla_handle_dup_to, SYS_thyla_set_nonblock, SYS_srv_peer };
+enum { SYS_close = 1001, SYS_write, SYS_open, SYS_walk_create, SYS_srv_accept, SYS_poll, SYS_thyla_handle_flags_get, SYS_thyla_handle_flags_set, SYS_thyla_handle_dup_to, SYS_thyla_set_nonblock, SYS_srv_peer, SYS_read, SYS_lseek, SYS_pread, SYS_pwrite };
 #define SYS_thyla_dup 12
 long mock_syscall(long, ...);
 long mock_ret(long);
@@ -87,7 +99,17 @@ int mock_fstat(int, struct stat *);
 #define syscall_cp(...) mock_ret(__syscall(__VA_ARGS__))
 #define __syscall_ret mock_ret
 #define fstat mock_fstat
-'''+''.join('#define %s t_%s\n'%(n,n) for n in names)+'''int t_socket(int, int, int);
+#define __SYSCALL_LL_PRW(x) x
+#define weak_alias(old, new)
+#define __lseek t_lseek
+'''+''.join('#define %s t_%s\n'%(n,n) for n in names+io if n!='lseek')+'''ssize_t t_read(int, void *, size_t);
+ssize_t t_write(int, const void *, size_t);
+off_t t_lseek(int, off_t, int);
+ssize_t t_pread(int, void *, size_t, off_t);
+ssize_t t_pwrite(int, const void *, size_t, off_t);
+int t_fsync(int);
+int t_fdatasync(int);
+int t_socket(int, int, int);
 int t_bind(int, const struct sockaddr *, socklen_t);
 int t_listen(int, int);
 int t_accept(int, struct sockaddr *restrict, socklen_t *restrict);
@@ -100,9 +122,9 @@ int t_setsockopt(int, int, int, const void *, socklen_t);
 #endif
 ''')
 (o/'_pouch_process.h').write_text('#pragma once\n')
-files=[U,P]+['src/network/%s.c'%n for n in names]
+files=[U,P]+['src/network/%s.c'%n for n in names]+['src/unistd/%s.c'%n for n in io]
 mutant=MUTANTS.get(a.mutant);cs=[]
-for f in files+['src/internal/_pouch_net.h','src/internal/_pouch_pair.h','src/internal/_pouch_unix.h','src/internal/_pouch_descriptor.h']:
+for f in files+['src/internal/_pouch_net.h','src/internal/_pouch_pair.h','src/internal/_pouch_unix.h','src/internal/_pouch_fs.h','src/internal/_pouch_descriptor.h']:
  path=a.musl/f;inputs.append(path);s=path.read_text().replace('#define _GNU_SOURCE\n','')
  if mutant and mutant[0]==f:
   assert s.count(mutant[1])==1,mutant;s=s.replace(mutant[1],mutant[2])

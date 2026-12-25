@@ -6,11 +6,10 @@ from pathlib import Path
 P='src/network/_pouch_pair.c';M='src/network/_pouch_pair_msg.c';G='src/network/getsockopt.c'
 MUTANTS={
  'type-swapped':(P,'p->largest == POUCH_PAIR_STREAM_QUEUE / 2','p->largest != POUCH_PAIR_STREAM_QUEUE / 2'),
- 'kind-unasked':(P,'p->accepted = kind != POUCH_DEVCLASS_HYPHA;','p->accepted = 0 * kind;'),
- 'accepted-doubled':(M,'\tif (p->accepted) return -EOPNOTSUPP;\n',''),
- 'accepted-has-a-size':(G,'if (p.accepted) break;',''),
- 'slot-is-a-pair':(G,'\t\tif (fd & POUCH_SOCK_TAG) {','\t\tif (0) {'),
- 'pair-peer-no-socket':(G,'__pouch_pair_of(fd, &p) == 0) errno = ENOPROTOOPT','__pouch_pair_of(fd, &p) == 0) errno = ENOTSOCK'),
+ 'kind-unasked':(P,'device == POUCH_DEVCLASS_HYPHA ? POUCH_UNIX_PAIR : POUCH_UNIX_CONN','POUCH_UNIX_PAIR'),
+ 'accepted-doubled':(M,'\tif (p->kind != POUCH_UNIX_PAIR) return -EOPNOTSUPP;\n',''),
+ 'accepted-has-a-size':(G,'if (p.kind != POUCH_UNIX_PAIR) break;',''),
+ 'pair-peer-no-socket':(G,'__pouch_pair_joined(&p) == 0)\n\t\t\terrno = ENOPROTOOPT','__pouch_pair_joined(&p) == 0)\n\t\t\terrno = ENOTSOCK'),
  'any-file-is-a-pair':(P,'!S_ISSOCK(st.st_mode)','0'),
  'packet-split':(P,' || p.type != SOCK_STREAM',''),
  'long-write-once':(P,'while (done < len) {','if (done < len) {'),
@@ -71,7 +70,7 @@ names=['write','read','readv','writev','sendmsg','recvmsg','socketpair','getsock
 #define IP_MTU_DISCOVER 0x7004
 #define IP_PMTUDISC_DO 2
 #endif
-enum { SYS_read = 1, SYS_write, SYS_close, SYS_thyla_handle_flags_get, SYS_thyla_handle_flags_set, SYS_thyla_set_nonblock, SYS_srv_peer };
+enum { SYS_read = 1, SYS_write, SYS_close, SYS_thyla_handle_flags_get, SYS_thyla_handle_flags_set, SYS_thyla_set_nonblock, SYS_srv_peer, SYS_poll };
 long mock_syscall(long, ...);
 long mock_ret(long);
 void mock_hypha(long *, long *);
@@ -100,7 +99,6 @@ int t_socketpair(int, int, int, int[2]);
 int t_getsockopt(int, int, int, void *restrict, socklen_t *restrict);
 #endif
 ''')
-(o/'_pouch_socket.h').write_text('#pragma once\n#define POUCH_SOCK_TAG 0x40000000\nenum { POUCH_SOCK_CONNECTED = 1 };\nstruct pouch_sock_slot { int state, kernel_fd; };\nstruct pouch_sock_slot *pouch_sock_resolve(int fd);\nstatic inline int pouch_sock_kernel_fd(int fd) { (void)fd; return -1; }\n')
 (o/'_pouch_signal.h').write_text('#pragma once\n#include <signal.h>\nextern struct sigaction __pouch_sigtab[];\n')
 files=[P,M,G,'src/network/sendmsg.c','src/network/recvmsg.c','src/network/socketpair.c','src/unistd/write.c','src/unistd/read.c','src/unistd/readv.c','src/unistd/writev.c','src/unistd/_pouch_iov.c']
 mutant=MUTANTS.get(a.mutant);cs=[]
