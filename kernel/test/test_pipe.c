@@ -173,7 +173,8 @@ void test_pipe_write_short_when_partially_full(void) {
     TEST_EXPECT_EQ(pipe_create(&rd, &wr), 0, "create");
 
     // Fill all but 10 bytes.
-    static u8 fill[PIPE_BUF_SIZE];
+    u8 *fill = test_scratch(PIPE_BUF_SIZE);
+    if (!fill) return;
     for (size_t i = 0; i < PIPE_BUF_SIZE; i++) fill[i] = 0xCC;
     TEST_EXPECT_EQ(dev_write(wr, fill, (long)(PIPE_BUF_SIZE - 10)),
                    (long)(PIPE_BUF_SIZE - 10),
@@ -182,13 +183,15 @@ void test_pipe_write_short_when_partially_full(void) {
     // Only a non-blocking write is ever short, and only one of n > PIPE_BUF: a
     // smaller one is atomic. A blocking one waits for room for the rest.
     wr->flag |= CNONBLOCK;
-    static u8 more[PIPE_BUF_SIZE + 50];
-    for (size_t i = 0; i < sizeof(more); i++) more[i] = 0xDD;
+    const size_t more_len = PIPE_BUF_SIZE + 50;
+    u8 *more = test_scratch(more_len);
+    if (!more) return;
+    for (size_t i = 0; i < more_len; i++) more[i] = 0xDD;
     TEST_EXPECT_EQ(dev_write(wr, more, 11L), (long)(-T_E_AGAIN),
         "one that must be whole takes none of the room");
-    TEST_EXPECT_EQ(dev_write(wr, more, (long)sizeof(more)), 10L,
+    TEST_EXPECT_EQ(dev_write(wr, more, (long)more_len), 10L,
         "a longer one takes what there is");
-    TEST_EXPECT_EQ(dev_write(wr, more, (long)sizeof(more)), (long)(-T_E_AGAIN),
+    TEST_EXPECT_EQ(dev_write(wr, more, (long)more_len), (long)(-T_E_AGAIN),
         "and is told when there is none");
 
     spoor_clunk(rd);
@@ -296,7 +299,8 @@ void test_pipe_nonblock_returns_eagain(void) {
     wr->flag |= CNONBLOCK;
 
     // (1) empty + both ends open: a blocking read would sleep -> EAGAIN.
-    static u8 got[PIPE_BUF_SIZE];
+    u8 *got = test_scratch(PIPE_BUF_SIZE);
+    if (!got) return;
     TEST_EXPECT_EQ(dev_read(rd, got, 64L), (long)(-T_E_AGAIN),
         "non-blocking read on empty (not EOF) returns -T_E_AGAIN");
 
@@ -310,7 +314,8 @@ void test_pipe_nonblock_returns_eagain(void) {
         TEST_ASSERT(got[i] == payload[i], "FIFO order preserved");
 
     // (3) completely full: a blocking write would sleep -> EAGAIN.
-    static u8 fill[PIPE_BUF_SIZE];
+    u8 *fill = test_scratch(PIPE_BUF_SIZE);
+    if (!fill) return;
     for (size_t i = 0; i < PIPE_BUF_SIZE; i++) fill[i] = 0xEE;
     TEST_EXPECT_EQ(dev_write(wr, fill, (long)PIPE_BUF_SIZE),
                    (long)PIPE_BUF_SIZE, "fill the ring completely");
@@ -319,7 +324,8 @@ void test_pipe_nonblock_returns_eagain(void) {
         "non-blocking write on full returns -T_E_AGAIN");
 
     // (4) not stranded: draining frees space; the next write serves.
-    static u8 drain[PIPE_BUF_SIZE];
+    u8 *drain = test_scratch(PIPE_BUF_SIZE);
+    if (!drain) return;
     TEST_EXPECT_EQ(dev_read(rd, drain, 100L), 100L, "drain 100 bytes");
     TEST_EXPECT_EQ(dev_write(wr, &one, 1L), 1L,
         "non-blocking write serves once space frees");
@@ -369,7 +375,8 @@ void test_pipe_cnbframe_atomic_nonblocking(void) {
         "CNBFRAME: a non-fitting frame -> -T_E_AGAIN, nothing written");
 
     // (4) Prove atomicity: exactly 4000 readable, not 4096 (no partial byte).
-    static u8 drain[PIPE_BUF_SIZE];
+    u8 *drain = test_scratch(PIPE_BUF_SIZE);
+    if (!drain) return;
     TEST_EXPECT_EQ(dev_read(rd, drain, (long)PIPE_BUF_SIZE), 4000L,
         "CNBFRAME: the rejected frame left the ring at 4000, no partial byte");
 
@@ -533,13 +540,15 @@ void test_pipe_wraparound(void) {
     TEST_EXPECT_EQ(pipe_create(&rd, &wr), 0, "create");
 
     // Write 3000 bytes (well under PIPE_BUF_SIZE=4096).
-    static u8 first[3000];
+    u8 *first = test_scratch(3000);
+    if (!first) return;
     for (size_t i = 0; i < 3000; i++) first[i] = (u8)((i + 1) & 0xff);
     TEST_EXPECT_EQ(dev_write(wr, first, 3000L), 3000L,
         "first write 3000 bytes");
 
     // Drain 2500 bytes.
-    static u8 drain[2500];
+    u8 *drain = test_scratch(2500);
+    if (!drain) return;
     TEST_EXPECT_EQ(dev_read(rd, drain, 2500L), 2500L,
         "drain 2500 bytes");
     for (size_t i = 0; i < 2500; i++) {
@@ -550,14 +559,16 @@ void test_pipe_wraparound(void) {
     // Write another 3000 bytes — head wraps past end-of-buf because
     // tail is at 2500 and head is at 3000; the next 3000 wraps into
     // the freed prefix.
-    static u8 second[3000];
+    u8 *second = test_scratch(3000);
+    if (!second) return;
     for (size_t i = 0; i < 3000; i++) second[i] = (u8)((i + 0x80) & 0xff);
     TEST_EXPECT_EQ(dev_write(wr, second, 3000L), 3000L,
         "second write 3000 bytes (wraps)");
 
     // Drain everything remaining: 500 bytes of first[2500..3000)
     // followed by 3000 bytes of second.
-    static u8 rest[3500];
+    u8 *rest = test_scratch(3500);
+    if (!rest) return;
     TEST_EXPECT_EQ(dev_read(rd, rest, 3500L), 3500L,
         "final drain 3500 bytes");
     for (size_t i = 0; i < 500; i++) {
@@ -765,7 +776,11 @@ static struct p9_client *fx_pd_client(void) {
     return test_fixture(&fx_pd_client_slot, sizeof(struct p9_client));
 }
 
-static u8               g_pd_recv[8192];
+#define PD_RECV_SIZE 8192u
+static u8 *pd_recv(void) {
+    static void *slot;
+    return test_fixture(&slot, PD_RECV_SIZE);
+}
 
 // The 9P transport reads a pipe without sleeping when asked to (recv_now): a
 // pump reading for replies not its own must not wait on a server, and EL0 can
@@ -848,7 +863,7 @@ void test_pipe_pump_treats_a_closed_transport_as_dead(void) {
         "adapter init: tx=wr1, rx=rd2, owns=false");
     TEST_EXPECT_EQ(p9_client_init(fx_pd_client(), /*root_fid=*/1, /*msize=*/8192,
                                   p9_spoor_transport_ops(&st),
-                                  g_pd_recv, sizeof(g_pd_recv)), 0,
+                                  pd_recv(), PD_RECV_SIZE), 0,
         "client init over the pipes");
     struct Rendez rr;
     rendez_init(&rr);
@@ -936,7 +951,7 @@ void test_pipe_client_death_hangs_up_the_tx_pipe(void) {
         "adapter init: tx=wr1, rx=rd2, owns=false");
     TEST_EXPECT_EQ(p9_client_init(fx_pd_client(), /*root_fid=*/1, /*msize=*/8192,
                                   p9_spoor_transport_ops(&st),
-                                  g_pd_recv, sizeof(g_pd_recv)), 0,
+                                  pd_recv(), PD_RECV_SIZE), 0,
         "client init over the pipes");
 
     static const u8 frame[3] = { 7, 8, 9 };
