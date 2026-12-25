@@ -855,7 +855,7 @@ and exercised by the `usr/virtio-net-*` probes:
     every later one from sending. For that the driver has to say that the card is full, and
     since the same day it does (`can_send`).
   - A keep-alive that was turned off is not sent once more. netd turns it on while a peer
-    has bytes or a FIN of ours to take and off when it has them: smoltcp has no zero-window
+    has bytes of ours to take and off when it has them: smoltcp has no zero-window
     probe, and without a question one lost packet stopped an upload for ever.
   The crate's own tests pass on the patched tree (596, run by hand: they want packages that
   are not in `third_party`).

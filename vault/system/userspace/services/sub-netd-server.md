@@ -64,8 +64,9 @@ cannot reach an old transport. TCP loopback migration moves the existing socket.
 **A peer that owes an answer is asked for it** (`ask_what_is_owed`, before every pass, for
 slots and retirees). A window that was closed is opened by one packet, and smoltcp sends no
 zero-window probe: with that packet lost, neither side ever spoke again and an upload stood
-still for good. While bytes or a FIN of ours wait for the peer, the socket has a keep-alive
-of 10 s (`PROBE`), and none else, so an idle conversation costs no packet. There is no limit
+still for good. While bytes of ours wait for the peer, the socket has a keep-alive of 10 s
+(`PROBE`), and none else, so an idle conversation costs no packet. A FIN needs no room and
+is sent until it is answered. There is no limit
 to the asking yet: how long a silent peer is kept is the socket branch's.
 
 **A TIME-WAIT retiree yields to admission; nothing else does**

@@ -753,17 +753,12 @@ pub enum DnsProbeResult {
     NoServer,
 }
 
-/// Let smoltcp ask a peer that owes us an answer. One without room for more tells of its room
-/// once, and that packet may be lost: with no question neither side ever speaks again.
+/// Let smoltcp ask a peer that has bytes of ours to take. One without room for more tells of its
+/// room once, and that packet may be lost: with no question neither side ever speaks again. An
+/// end needs no room, and is sent until it is answered.
 fn ask_what_is_owed(s: &mut tcp::Socket) {
-    let owes = s.send_queue() > 0
-        || matches!(
-            s.state(),
-            tcp::State::FinWait1 | tcp::State::Closing | tcp::State::LastAck
-        );
-    if owes != s.keep_alive().is_some() {
-        s.set_keep_alive(owes.then_some(PROBE));
-    }
+    let owes = s.send_queue() > 0;
+    s.set_keep_alive(owes.then_some(PROBE));
 }
 
 /// The outcome of draining the DHCP socket (#293).
@@ -1087,7 +1082,6 @@ impl Net {
 
     /// The address is somebody's own doing from now on, and no lease or its end changes it.
     fn dhcp_stop(&mut self) {
-        self.lease_again_ms = None;
         if let Some(h) = self.dhcp.take() {
             self.sockets.remove(h);
         }

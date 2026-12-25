@@ -11,19 +11,27 @@ struct Machine {
 }
 
 /// Of a test that says what the time is.
-fn machine(ip: [u8; 4], mut nic: NicDevice, base: Instant) -> Machine {
-    let mac = EthernetAddress([2, 0, 0, 0, 0, ip[3]]);
+fn machine(ip: [u8; 4], nic: NicDevice, base: Instant) -> Machine {
+    let mut m = begun(ip[3], nic, base, false);
+    m.net.ifc_set_static(ip, 24, None);
+    m
+}
+
+/// As main.rs begins: without an address, with a DHCP client or with none.
+fn begun(k: u8, mut nic: NicDevice, base: Instant, leases: bool) -> Machine {
+    let mac = EthernetAddress([2, 0, 0, 0, 0, k]);
     let mut config = Config::new(HardwareAddress::Ethernet(mac));
-    config.random_seed = 0x1000 + ip[3] as u64;
+    config.random_seed = 0x1000 + k as u64;
     let ts = SmolInstant::from_millis(base.elapsed().as_millis() as i64);
     let iface = Interface::new(config, &mut nic, ts);
     let ifc = IfConfig {
         mtu: 1500,
         ..IfConfig::empty()
     };
-    let mut net = Net::new(iface, SocketSet::new(Vec::new()), base, ifc, None);
+    let mut sockets = SocketSet::new(Vec::new());
+    let client = leases.then(|| sockets.add(dhcpv4::Socket::new()));
+    let mut net = Net::new(iface, sockets, base, ifc, client);
     net.enable_loopback();
-    net.ifc_set_static(ip, 24, None);
     Machine { net, nic }
 }
 
@@ -640,8 +648,8 @@ fn a_flood_leaves_the_programs_their_turn() {
         m.nic.bring(ping([10, 0, 0, 2]));
     }
     m.net.poll(&mut m.nic);
-    let left = (m.nic.waiting(), m.net.behind);
-    assert_eq!(left, (1000 - INGRESS_STEPS, true));
+    let left = (m.nic.waiting(), m.net.hurry_ms());
+    assert_eq!(left, (1000 - INGRESS_STEPS, Some(0)));
     while m.net.behind {
         m.net.poll(&mut m.nic);
     }
@@ -765,6 +773,43 @@ fn a_lost_word_of_room_is_asked_for() {
         m.turn();
         assert_eq!(far.lose(), 0, "nothing is owed");
     }
+}
+
+/// The same after the last descriptor went, while the rest and the end wait to leave.
+#[test]
+fn what_is_left_behind_is_asked_about() {
+    let (mut m, far) = on_a_cable();
+    let ln = m.listen();
+    let peer = [10, 0, 0, 2];
+    let (n, ours) = called_by_hand(&mut m, &far, ln, peer, 7);
+    let word = |window: u16, ack: u32| {
+        let mut s = Seg::new(peer, 8, ours + ack, ACK);
+        s.window = window;
+        s.frame()
+    };
+    m.nic.bring(word(0, 1));
+    m.turn();
+    assert_eq!(m.net.data_put(n, b"more"), Ok(4));
+    m.net.slot_unref(n);
+    m.turn();
+    far.lose();
+    for _ in 0..2 {
+        later(&mut m, 11);
+        m.turn();
+        assert!(far.lose() >= 1, "nobody asks");
+        m.nic.bring(word(0, 1));
+        m.turn();
+        far.lose();
+    }
+    m.nic.bring(word(1000, 1));
+    m.turn();
+    assert_eq!(carried(&far), [(ours + 1, b"more".to_vec(), true)]);
+    // With its end unanswered it is asked for that, and then there is nothing to ask.
+    far.lose();
+    m.nic.bring(word(1000, 6));
+    m.turn();
+    far.lose();
+    assert_eq!(m.net.retired.len(), 1);
 }
 
 /// A window that closes over half of what was sent is asked about again and again. What asks
@@ -935,11 +980,11 @@ fn discovers(f: &[u8]) -> bool {
     o[2] == 1
 }
 
-/// 10.0.0.1 no more: the machine has no address and asks for one.
-fn asks(m: &mut Machine) {
-    m.net.ifc_clear();
-    m.net.leases = true;
-    assert!(m.net.dhcp_renew());
+/// A machine that has no address and asks for one, and the other end of its cable.
+fn asks() -> (Machine, NicDevice) {
+    libthyla_rs::time::pass(0);
+    let (near, far) = crate::cable();
+    (begun(1, near, Instant::now(), true), far)
 }
 
 /// A machine that is served by a DHCP server.
@@ -957,8 +1002,7 @@ struct Served {
 
 impl Served {
     fn new() -> Served {
-        let (mut m, far) = on_a_cable();
-        asks(&mut m);
+        let (m, far) = asks();
         let (offers, told) = (0, [0; 3]);
         Served {
             m,
@@ -1056,6 +1100,25 @@ fn no_lease_ends_the_machine() {
     }
 }
 
+/// A lease that ends goes from everywhere, and the next one is as good as the first.
+#[test]
+fn a_lost_lease_leaves_nothing() {
+    let mut s = Served::new();
+    for lost in 0..2 {
+        s.go(60, honest);
+        assert_eq!(s.leased(), Some((MINE, Some(SERVER))));
+        assert_eq!(
+            (s.told, s.m.net.iface.ip_addrs().len()),
+            ([lost + 1, 0, lost], 1)
+        );
+        s.go(4000, |_| None);
+        assert_eq!((s.leased(), s.told), (None, [lost + 1, 0, lost + 1]));
+        let iface = &mut s.m.net.iface;
+        assert!(iface.ip_addrs().is_empty());
+        assert!(iface.routes_mut().remove_default_ipv4_route().is_none());
+    }
+}
+
 /// An address no machine can have is refused, that is told, and the next lease is asked for
 /// after a pause: from a server that was wrong once, or from another.
 #[test]
@@ -1105,8 +1168,11 @@ fn a_hand_set_address_outlives_the_lease() {
     assert_eq!(s.leased(), Some((hand, None)));
     s.go(60, honest);
     assert_eq!(s.leased(), Some((MINE, Some(SERVER))));
+    // Not even when the lease that went with it changes.
     s.m.net.ipifc_ctl(b"remove").unwrap();
-    s.go(2000, honest);
+    s.go(2000, |f| {
+        Some(dhcp_answer(f, SERVER, [MINE, [10, 0, 0, 8]], [None; 2]))
+    });
     assert_eq!(s.leased(), None);
     s.m.net.ipifc_ctl(b"renew").unwrap();
     s.go(60, honest);
@@ -1161,11 +1227,11 @@ impl Device for Flood {
 fn a_start_waits_five_seconds_for_a_lease() {
     for flood in [false, true] {
         for serves in [false, true] {
-            let (mut m, far) = on_a_cable();
-            asks(&mut m);
+            let (mut m, far) = asks();
             let begun = m.net.now_ms();
             let told = RefCell::new(0);
             let count = |d: &DhcpDelta| {
+                assert!(!matches!(d, DhcpDelta::Lost), "of a lease nobody had");
                 *told.borrow_mut() += matches!(d, DhcpDelta::Renewed { .. }) as usize;
             };
             let got = if flood {
@@ -1177,7 +1243,8 @@ fn a_start_waits_five_seconds_for_a_lease() {
                     frames: 0,
                 };
                 let got = m.net.first_lease(&mut f, count);
-                assert!(f.frames > 0 && (serves || f.frames >= 4000));
+                // A frame a millisecond: nobody rests while they come.
+                assert!(f.frames > 0 && (serves || f.frames as u64 >= FIRST_LEASE_MS));
                 got
             } else if serves {
                 // The questions are answered as they come.
@@ -1237,8 +1304,7 @@ impl Device for Answers {
 fn nothing_a_server_says_ends_the_machine() {
     let rounds: u32 = std::env::var("NETD_SAID").map_or(20_000, |v| v.parse().unwrap());
     let mut r = dice();
-    let (mut m, far) = on_a_cable();
-    asks(&mut m);
+    let (mut m, far) = asks();
     m.net.reseed_resolver(Some(SERVER));
     let mut queries = Vec::new();
     // Leases taken, refused, lost; questions to the server and to the resolver.
