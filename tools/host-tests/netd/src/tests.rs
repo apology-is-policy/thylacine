@@ -761,10 +761,44 @@ fn a_lost_word_of_room_is_asked_for() {
     m.turn();
     far.lose();
     for _ in 0..5 {
-        later(&mut m, 60);
+        later(&mut m, 11);
         m.turn();
+        assert_eq!(far.lose(), 0, "nothing is owed");
     }
-    assert_eq!(segments(&far), [], "nothing is owed");
+}
+
+/// A window that closes over half of what was sent is asked about again and again. What asks
+/// may not stand for a byte the peer lacks.
+#[test]
+fn a_question_is_no_byte_of_the_stream() {
+    let (mut m, far) = on_a_cable();
+    let ln = m.listen();
+    let peer = [10, 0, 0, 2];
+    let (n, ours) = called_by_hand(&mut m, &far, ln, peer, 6);
+    assert_eq!(m.net.data_put(n, &pattern(32000)), Ok(32000));
+    m.net.poll(&mut m.nic);
+    let went = far.lose() as u32;
+    assert!((1..32000 / 536).contains(&went));
+    let shut = |window: u16| {
+        let mut s = Seg::new(peer, 7, ours + 1, ACK);
+        s.window = window;
+        s.frame()
+    };
+    m.nic.bring(shut(0));
+    m.turn();
+    far.lose();
+    // First the time runs out that what went has for its answer.
+    later(&mut m, 11);
+    m.turn();
+    assert_eq!(carried(&far), []);
+    later(&mut m, 11);
+    m.turn();
+    assert_eq!(carried(&far), [(ours, vec![0], false)]);
+    far.lose();
+    m.nic.bring(shut(1000));
+    m.turn();
+    let all = carried(&far);
+    assert_eq!((all[0].0, &all[0].1[..]), (ours + 1, &pattern(536)[..]));
 }
 
 /// What a full card held up is looked at again soon, not when the next timer is due.

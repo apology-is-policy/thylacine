@@ -18,7 +18,7 @@ abis: []
 design:
   - docs/NET-DESIGN.md sections 13, 17
 created: 2026-08-04
-updated: 2026-09-17
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -46,6 +46,8 @@ durable in both directions.
   or a ring still full after a reclaim attempt. A false is back-pressure, not
   an error: the caller retries after the device makes progress. The frame is
   copied out before return, so the caller's buffer is free immediately.
+- **`can_send() -> bool`** answers beforehand whether `send` will find room, after a
+  reclaim attempt. A caller that asks first loses no frame.
 - **`poll_rx(out) -> Option<usize>`.** `None` when nothing is ready.
   Otherwise the frame byte count, clamped to `out.len()` — pass a
   maximum-frame buffer to never truncate. The descriptor is recycled before
@@ -202,8 +204,9 @@ lies persistently starves its own receive path — safe, deliberate, and
 recorded in the code as the closure of an earlier audit finding.
 
 **Back-pressure is not an error path.** A full transmit ring self-drains once
-and then returns false; the frame is dropped and the caller retries. The
-stack above treats that as normal because it retransmits.
+and then returns false; the frame is dropped. The stack above asks `can_send`
+before it makes a packet ([[sub-netd-nic]]), so what is dropped is only an
+answer to a received frame.
 
 ## Performance
 

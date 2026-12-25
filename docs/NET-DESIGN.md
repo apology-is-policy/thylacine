@@ -287,6 +287,11 @@ Two config sources, both native libthyla-rs tools:
 - **DHCP client** — smoltcp ships a DHCPv4 client; netd drives it on an
   interface marked dynamic, writing the leased address into `ipifc` and the
   resolver into `ndb`/`dns`. A `dhcpctl`-style native tool starts/stops it.
+  A start waits five seconds for the first lease and then serves `/net` without
+  one, and the client goes on asking (2026-12-25; netd ended before). A lease of
+  an address this machine cannot have is refused, said so on the console, and
+  asked for anew after ten seconds. `ipifc`'s `add` and `remove` end the client,
+  so that no lease changes what somebody set by hand; `renew` starts it again.
 
 QEMU user-mode networking (`slirp`, the default dev loop) hands out a lease via
 DHCP, so the DHCP path is the primary dev-loop config; static is the
@@ -847,8 +852,11 @@ and exercised by the `usr/virtio-net-*` probes:
     goes over a long cable.
   - Every socket has its turn when the card is full: a pass goes on with the socket that
     found no room, not with the first of the set, which with fifteen others could have kept
-    every later one from sending.
-  - A keep-alive that was turned off is not sent once more. (netd sets none yet.)
+    every later one from sending. For that the driver has to say that the card is full, and
+    since the same day it does (`can_send`).
+  - A keep-alive that was turned off is not sent once more. netd turns it on while a peer
+    has bytes or a FIN of ours to take and off when it has them: smoltcp has no zero-window
+    probe, and without a question one lost packet stopped an upload for ever.
   The crate's own tests pass on the patched tree (596, run by hand: they want packages that
   are not in `third_party`).
 - **Fallback** (ROADMAP §9.5 risk): if smoltcp can't cover a needed surface, a

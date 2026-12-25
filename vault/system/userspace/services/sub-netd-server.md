@@ -61,6 +61,13 @@ cannot reach an old transport. TCP loopback migration moves the existing socket.
 `stats` distinguishes `active`, `transports`, `retiring`, `close-timeouts` and
 `timewait-yielded`.
 
+**A peer that owes an answer is asked for it** (`ask_what_is_owed`, before every pass, for
+slots and retirees). A window that was closed is opened by one packet, and smoltcp sends no
+zero-window probe: with that packet lost, neither side ever spoke again and an upload stood
+still for good. While bytes or a FIN of ours wait for the peer, the socket has a keep-alive
+of 10 s (`PROBE`), and none else, so an idle conversation costs no packet. There is no limit
+to the asking yet: how long a silent peer is kept is the socket branch's.
+
 **A TIME-WAIT retiree yields to admission; nothing else does**
 ([[dec-2026-09-21-timewait-yields-to-admission]]). Both admission paths go
 through `tcp_admit`: below the bound it is a plain yes; AT the bound it releases
@@ -102,6 +109,7 @@ took. 0 is a full window, and the writer waits for POLLOUT on `ready`. A TCP con
 that sends no more (`slot_is_mute`: Closed, FinWait1/2, Closing, LastAck, TimeWait) is
 `E_PIPE`, so a writer that was told it may write is not told 0 for ever. Until 2026-12-24
 both were 0. A connection still connecting, one with no socket and a listener answer 0.
+A datagram longer than one packet holds is `E_INVAL` (Caveats).
 Witness: `ready_legs` legs 2 and 4.
 
 **The `ready` file** (net-6b; the SAMPLE/ARM split,
@@ -256,6 +264,12 @@ stranded readiness probe); `slot_unref` later finds `socket == None` —
 no double-remove. This bounds EVERY outbound connect, not only the
 deferred-open path.
 
+**A caller that falls silent halfway** holds the listener's one socket, and nobody else is
+heard meanwhile: one SYN from an address nobody has closed a port for good. The same sweep
+gives such a caller `HALF_OPEN_MS` (5 s, in which our answer goes out three times) and then
+listens anew (`sweep_silent_caller`). An established call that waits for its accept is not
+half open, however long it waits.
+
 **The dial verdict (2026-09-24).** `Slot.dial` records how an outbound dial
 ended: `None`, `InFlight`, `Refused` or `TimedOut`. The socket cannot say this
 itself: a RST leaves it Closed, a #293 drop leaves no socket, and a slot that
@@ -397,7 +411,9 @@ construction. Three obligations a concurrency lift must re-establish
 - **No address reaches smoltcp that would panic it** (`is_host`): it asserts that an
   interface address and a next hop are unicast, and netd is one process for the box.
   `ipifc` refuses others, a lease of one is no lease (`is_ours`), and a lease's router that
-  is none is dropped. What packets could end the stack otherwise is patched in the crate
+  is none is dropped (`is_gate`). Both also refuse the first and the last address of the
+  network, which mean the network and everybody on it: no panic, but a machine nobody can
+  answer. What packets could end the stack otherwise is patched in the crate
   (NET-DESIGN 14). Until 2026-12-25 `add 224.0.0.1 24` written to `/net/ipifc/0/ctl`, which
   anyone may write, ended netd.
 - **A count that is full stays full** (`opened` of each protocol): the device's programs are
@@ -487,8 +503,6 @@ net-2d/3d/4d/8d/weft-7):
   pending call; the blocking `open(listen)` is the working path.
 - [[seam-240-lo-redial]] — the one-way lo migration mis-routes a
   cross-stack UDP/ICMP re-dial (silent drop reported as success).
-- [[seam-netd-host-tests]] — no host `cargo test`; the in-guest
-  selftests are the parser/protocol rigor floor.
 - Backlog-of-1: a second SYN arriving before the accept re-arms the
   listener is RST'd (documented; a real backlog is a net-8-era note).
 - The wildcard announce not spanning loopback; the UDP
@@ -514,10 +528,13 @@ net-2d/3d/4d/8d/weft-7):
   walk filter re-validates), a dir-read atomicity snapshot is v1.x.
 - **The dns `queries` Vec** is a bounded reused high-water
   (≤ MAX_CONNS×MAX_FIDS), not a leak (net-4d F3).
-- **An echo request goes whole or not at all** (over the socket's 2 KiB → 0 and the
-  connection's error), before a packet is made of it: through a mapped ring one write
-  brings up to 255 KiB, more than smoltcp's checksum can add up in 32 bits, and that
-  overflow was the end of netd; a non-EchoReply consumed while
+- **A datagram goes whole or not at all** (`datagram_most`: what the socket's buffer and,
+  over the card, the link's MTU hold): a longer one is refused with `E_INVAL` before a
+  packet is made of it. netd sends nothing in pieces, so a UDP datagram over the MTU was told
+  as sent and never left; and a mapped ring brings up to 255 KiB in one write, more than
+  smoltcp's checksum can add up in 32 bits, which ended netd.
+- On loopback an echo conversation hears its own request beside the answer, so its receive
+  buffer holds twice what it sends. A non-EchoReply consumed while
   waiting reads as WouldBlock (keep waiting). The client-side consequence
   is `ping`'s seam #256: an ICMP *error* (Destination Unreachable) that
   quotes our ident also makes the socket readable, so a `recv` that

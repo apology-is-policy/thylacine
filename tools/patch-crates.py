@@ -34,6 +34,9 @@ def fail(why):
 def published(crate, tree):
     """The release's files into `tree`, each as its checksum says."""
     src = ROOT/'third_party/rust'/crate
+    if not (src/'.cargo-checksum.json').is_file():
+        fail(f'{crate}: third_party/rust/{crate} is not there: the published release is what the '
+             'patches go on, and `cargo vendor` without --no-delete removes it (usr/.cargo/config.toml)')
     sums = json.loads((src/'.cargo-checksum.json').read_text())
     if sums['package'] != CRATES[crate]:
         fail(f'{crate}: another release is vendored ({sums["package"][:12]}): go through its '
