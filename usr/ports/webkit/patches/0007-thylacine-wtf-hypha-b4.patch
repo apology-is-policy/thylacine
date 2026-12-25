@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Fri, 25 Dec 2026 03:06:25 +0100
+Date: Fri, 25 Dec 2026 05:58:11 +0100
 Subject: [PATCH] thylacine: B-4 the run loop waits on descriptors; the native
  calls for hyphae
 
@@ -280,7 +280,7 @@ index 0000000000..6127da7c0d
 +
 +using WTF::DescriptorMonitor;
 diff --git a/Source/WTF/wtf/generic/RunLoopGeneric.cpp b/Source/WTF/wtf/generic/RunLoopGeneric.cpp
-index 7ac74579c7..bc01daa3a3 100644
+index 7ac74579c7..035848856c 100644
 --- a/Source/WTF/wtf/generic/RunLoopGeneric.cpp
 +++ b/Source/WTF/wtf/generic/RunLoopGeneric.cpp
 @@ -30,8 +30,20 @@
@@ -387,8 +387,8 @@ index 7ac74579c7..bc01daa3a3 100644
 +
 +WTF_MAKE_TZONE_ALLOCATED_IMPL(RunLoop::DescriptorSource);
 +
-+// With the wake pipe, as many as poll() takes on Thylacine. It would refuse more, and the loop would
-+// then neither wait nor call anyone.
++// With the wake pipe, as many as poll() on Thylacine always has room for. It may refuse more, and the
++// loop would then neither wait nor call anyone.
 +static constexpr size_t maxDescriptorSources = 63;
 +
 +bool RunLoop::openWakePipe()
