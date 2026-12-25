@@ -1947,6 +1947,8 @@ void test_devsrv_vouchers_cross_a_connection(void) {
     VE(sys_allocate_funded_for_proc(s, &bad) == -T_E_INVAL, "a handle has rights");
     bad.rights = all; bad.pad = 1;
     VE(sys_allocate_funded_for_proc(s, &bad) == -T_E_INVAL, "and a pad is zero");
+    bad.rights = all | (RIGHT_ALL + 1u); bad.pad = 0;
+    VE(sys_allocate_funded_for_proc(s, &bad) == -T_E_INVAL, "and none but the rights there are");
 
     // Refused past the draw: the voucher has everything back.
     handle_table_limit_for_test(s, 1);
