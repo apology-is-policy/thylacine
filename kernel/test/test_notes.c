@@ -2276,8 +2276,9 @@ void test_notes_direct_names_own_their_family(void) {
     for (u32 i = 0; (name = notes_known_name_for_test(i)) != NULL; i++) {
         walked++;
         int bit = notes_direct_bit(name);
-        bool want = notes_name_user_postable(name) && !notes_name_is_kill(name);
-        TEST_EXPECT_EQ(bit >= 0, want, "a name may land on the word iff a program may post it, and it is not kill");
+        bool want = (notes_name_user_postable(name) && !notes_name_is_kill(name)) ||
+                    dn_same_name(name, NOTE_NAME_THREADINT);
+        TEST_EXPECT_EQ(bit >= 0, want, "a name may land on the word iff a program may post it, and it is not kill; threadint lands nowhere else");
         if (bit < 0) continue;
         TEST_ASSERT((u32)bit < 8u * sizeof(g_dn_a.note_direct), "the family fits note_direct");
         TEST_ASSERT(!(seen & (1u << (u32)bit)), "two postable names share a family: the word could not say which");
@@ -2395,6 +2396,34 @@ void test_notes_direct_post_gates(void) {
     TEST_EXPECT_EQ(sys_postnote_tid_for_test(p, DN_TID_B, NOTE_NAME_TERM), (s64)0, "a plain post");
     TEST_EXPECT_EQ(dn_word(&g_dn_b), term, "lands on the thread it named");
     TEST_EXPECT_EQ(dn_word(&g_dn_a), 0u, "and no other");
+    dn_free(p);
+}
+
+// `threadint` (operator vote 227): a process's own word to one of its threads.
+void test_notes_threadint_goes_to_a_thread_alone(void) {
+    struct Proc *p = dn_proc();
+    TEST_ASSERT(p != NULL, "proc_alloc succeeded");
+    p->handler_va = DN_HANDLER_VA;
+    u32 const bit = 1u << NOTE_BIT_THREADINT;
+
+    TEST_ASSERT(!notes_name_user_postable(NOTE_NAME_THREADINT), "no program posts it to a process");
+    TEST_EXPECT_EQ(notes_post(p, NOTE_NAME_THREADINT, 0u, p, false), -(int)T_E_INVAL, "its own included");
+    TEST_EXPECT_EQ(p->notes->count, 0u, "and nothing is queued");
+    TEST_EXPECT_EQ(sys_postnote_tid_for_test(p, DN_NO_TID, NOTE_NAME_THREADINT), -(s64)T_E_SRCH, "a thread that is gone");
+    TEST_EXPECT_EQ(sys_postnote_tid_for_test(p, DN_TID_B, NOTE_NAME_THREADINT), (s64)0, "to a thread it goes");
+    TEST_ASSERT(dn_word(&g_dn_b) == bit && dn_word(&g_dn_a) == 0u, "to that one alone");
+    TEST_ASSERT(notes_default_action(NOTE_NAME_THREADINT) == NOTE_DFL_IGNORE &&
+                notes_death_signal(NOTE_NAME_THREADINT) == 0 &&
+                !notes_direct_is_fatal(p, NOTE_NAME_THREADINT), "it ends nobody");
+
+    // An fd reads for the process, and no handler will run: it says nothing there.
+    TEST_EXPECT_EQ(proc_note_thread(p, DN_TID_B, NOTE_NAME_TERM, NULL), 0, "a term beside it");
+    __atomic_store_n(&p->handler_va, 0ull, __ATOMIC_RELEASE);
+    notes_mark_self_managing(p);
+    TEST_EXPECT_EQ(dn_word(&g_dn_b), 0u, "the mark empties the word");
+    TEST_ASSERT(p->notes->count == 1u && ndflt_note_count(p, NOTE_NAME_TERM) == 1u, "the term alone is queued");
+    TEST_EXPECT_EQ(proc_note_thread(p, DN_TID_A, NOTE_NAME_THREADINT, NULL), 0, "a later one is ignored");
+    TEST_ASSERT(dn_word(&g_dn_a) == 0u && p->notes->count == 1u, "on the word and in the queue");
     dn_free(p);
 }
 

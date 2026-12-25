@@ -1002,6 +1002,7 @@ void test_notes_direct_unconsume_after_the_mark_goes_to_the_queue(void);
 void test_notes_usr_notes_die_apart(void);
 void test_notes_family_past_the_first_byte(void);
 void test_notes_every_direct_family_fits_past_a_full_ring(void);
+void test_notes_threadint_goes_to_a_thread_alone(void);
 void test_notes_direct_self_managing_uses_the_queue(void);
 void test_notes_postnote_errnos(void);
 void test_notes_self_death_snare(void);

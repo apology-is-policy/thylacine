@@ -2337,6 +2337,7 @@ struct test_case g_tests[] = {
     { "notes.usr_notes_die_apart", test_notes_usr_notes_die_apart, false, NULL },
     { "notes.family_past_the_first_byte", test_notes_family_past_the_first_byte, false, NULL },
     { "notes.every_direct_family_fits_past_a_full_ring", test_notes_every_direct_family_fits_past_a_full_ring, false, NULL },
+    { "notes.threadint_goes_to_a_thread_alone", test_notes_threadint_goes_to_a_thread_alone, false, NULL },
     { "notes.direct_self_managing_uses_the_queue", test_notes_direct_self_managing_uses_the_queue, false, NULL },
     { "notes.postnote_errnos",                 test_notes_postnote_errnos,                 false, NULL },
     { "notes.self_death_snare",                test_notes_self_death_snare,                false, NULL },

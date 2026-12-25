@@ -284,6 +284,26 @@ position**: `NOTE_BIT_USR1 = 8`, `NOTE_BIT_USR2 = 9` (`NOTE_MASK_SUPPORTED` 0xff
 0x3ff). Neither is reserved to the kernel: any poster that passes `SYS_POSTNOTE`'s
 gate may send either.
 
+## The note to a thread's wait -- `threadint`
+
+**Registered 2026-12-25 (operator vote 227).** A note NAME is ABI, hence the entry.
+
+| Name | Length | POSIX-equiv signal | Cause |
+|---|---|---|---|
+| `threadint` | 9+1 | none | A process ends a wait of one of its own threads: `SYS_POSTNOTE_TID` naming that thread. The C library's thread cancellation is what it is for (`SIGCANCEL`, which Linux gives a number and no name). |
+
+**Who may post it**: the process itself, to a thread of its own, and nobody else.
+`SYS_POSTNOTE` refuses the name with `-EINVAL`, the process's post to itself as a whole
+included: at a process it would mean nothing, for no thread is named.
+
+**Default action**: IGNORE (`NOTE_DFL_IGNORE`). It ends nobody and has no death signal.
+It does something only where a handler takes it. In a process that reads its notes from
+the fd it is dropped, because the fd reads for the process and one thread was meant.
+
+**Bit position**: `NOTE_BIT_THREADINT = 10` (`NOTE_MASK_SUPPORTED` 0x3ff -> 0x7ff), a bit
+of its own, so a thread that masks it holds back no other note. The Linux phenotype has
+no signal for it.
+
 ## Exit-status semantics
 
 *Rewritten 2026-10-12 (gcpark-b, operator votes "snare:abort" and "every note

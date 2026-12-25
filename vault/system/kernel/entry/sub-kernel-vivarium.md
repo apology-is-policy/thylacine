@@ -1327,6 +1327,11 @@ appended, so every earlier row keeps its number and `VIV_SIGNOTE_USR2` is the ta
 entry. SIGALRM is the example of a signal with no note: the deliberate refusal of SIGUSR1
 and SIGUSR2 this page used to name is gone.
 
+Since 2026-12-25 one row stands behind it, `VIV_SIGNOTE_THREADINT`, which is no signal's
+(`viv_signal_note` never answers it, `viv_signote_to_signal` answers 0). The table is where
+`SYS_NOTE_DISPOSE` keeps a native Proc's dispositions, and `threadint` is one of them
+(operator vote 227, [[sub-kernel-notes]]).
+
 ## SIGTERM and SIGABRT get notes; the kill family (2026-10-13, S-2)
 
 `SIGTERM` maps to `term` (`VIV_SIGNOTE_TERM`, bit 7 in the guest's sigset

@@ -2063,6 +2063,7 @@ bool viv_signote_is_deliverable(enum viv_signote note) {
     case VIV_SIGNOTE_TERM:
     case VIV_SIGNOTE_USR1:
     case VIV_SIGNOTE_USR2:
+    case VIV_SIGNOTE_THREADINT:
     case VIV_SIGNOTE_KILL:
     case VIV_SIGNOTE_PIPE:
     case VIV_SIGNOTE_CHILD_EXIT:
@@ -3353,6 +3354,7 @@ enum viv_signote viv_signote_from_note_name(const char *name) {
     if (viv_name_eq(name, NOTE_NAME_TERM))       return VIV_SIGNOTE_TERM;
     if (viv_name_eq(name, NOTE_NAME_USR1))       return VIV_SIGNOTE_USR1;
     if (viv_name_eq(name, NOTE_NAME_USR2))       return VIV_SIGNOTE_USR2;
+    if (viv_name_eq(name, NOTE_NAME_THREADINT))  return VIV_SIGNOTE_THREADINT;
     if (viv_name_eq(name, NOTE_NAME_KILL))       return VIV_SIGNOTE_KILL;
     if (viv_name_eq(name, NOTE_NAME_PIPE))       return VIV_SIGNOTE_PIPE;
     if (viv_name_eq(name, NOTE_NAME_CHILD_EXIT)) return VIV_SIGNOTE_CHILD_EXIT;
@@ -3373,6 +3375,7 @@ const char *viv_signote_note_name(enum viv_signote note) {
     case VIV_SIGNOTE_TERM:       return NOTE_NAME_TERM;
     case VIV_SIGNOTE_USR1:       return NOTE_NAME_USR1;
     case VIV_SIGNOTE_USR2:       return NOTE_NAME_USR2;
+    case VIV_SIGNOTE_THREADINT:  return NOTE_NAME_THREADINT;
     case VIV_SIGNOTE_KILL:       return NOTE_NAME_KILL;
     case VIV_SIGNOTE_PIPE:       return NOTE_NAME_PIPE;
     case VIV_SIGNOTE_CHILD_EXIT: return NOTE_NAME_CHILD_EXIT;
@@ -3415,6 +3418,7 @@ bool viv_signote_default_is_ignore(enum viv_signote note) {
     case VIV_SIGNOTE_CHILD_EXIT:
     case VIV_SIGNOTE_TTY_WINCH:
     case VIV_SIGNOTE_TTY_CONT:
+    case VIV_SIGNOTE_THREADINT:
         return true;
 
     // Everything else terminates, stops, or has no note. TTY_SUSP is the one
@@ -3815,6 +3819,9 @@ u64 viv_sigset_to_notemask(u64 sigset, const struct viv_notebit_map *m) {
         // than lossy, because nothing can deliver it either. Declining the
         // whole call instead would refuse the wide masks musl routinely sends.
         case VIV_SIGNOTE_NONE: break;
+
+        // No signal's: viv_signal_note never answers it.
+        case VIV_SIGNOTE_THREADINT: break;
         }
     }
     return out;

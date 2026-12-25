@@ -2825,12 +2825,14 @@ void test_vivarium_signote_reverse(void) {
     TEST_ASSERT(viv_signote_to_signal(VIV_SIGNOTE_USR1) == VIV_SIGUSR1, "usr1 is SIGUSR1's");
     TEST_ASSERT(viv_signote_to_signal(VIV_SIGNOTE_USR2) == VIV_SIGUSR2, "usr2 is SIGUSR2's");
 
-    // The Linux default-action table. Only these three do nothing by default;
+    // The Linux default-action table. Of the signals, only these three do nothing by default;
     // getting the set wrong either drops a signal that should kill (too many)
     // or lets a queue fill with notes nothing consumes (too few).
     TEST_ASSERT(viv_signote_default_is_ignore(VIV_SIGNOTE_CHILD_EXIT), "SIGCHLD");
     TEST_ASSERT(viv_signote_default_is_ignore(VIV_SIGNOTE_TTY_WINCH), "SIGWINCH");
     TEST_ASSERT(viv_signote_default_is_ignore(VIV_SIGNOTE_TTY_CONT), "SIGCONT");
+    TEST_ASSERT(viv_signote_default_is_ignore(VIV_SIGNOTE_THREADINT) &&
+                viv_signote_to_signal(VIV_SIGNOTE_THREADINT) == 0, "threadint, which is no signal's");
 
     TEST_ASSERT(!viv_signote_default_is_ignore(VIV_SIGNOTE_INTERRUPT), "SIGINT kills");
     TEST_ASSERT(!viv_signote_default_is_ignore(VIV_SIGNOTE_TTY_HUP), "SIGHUP kills");
@@ -4828,24 +4830,24 @@ void test_vivarium_sigtab_fork_exec_rule(void) {
     // the table; a reset that stopped one entry short, or zeroed the gate
     // field alone, passed everything above. Both arms: reset_caught must clear
     // a caught COUNT-1 row completely; reset must leave NO byte standing.
-    _Static_assert(VIV_SIGNOTE_USR2 + 1u == VIV_SIGNOTE_COUNT,
+    _Static_assert(VIV_SIGNOTE_THREADINT + 1u == VIV_SIGNOTE_COUNT,
                    "the last-entry seed must sit at COUNT-1");
     struct viv_ksigaction lst = { .handler = 0x400200ull, .flags = 0x10000000ull,
                                   .restorer = 0x400300ull, .mask = 0x4ull };
-    (void)viv_sigtab_set(tab, VIV_SIGNOTE_USR2, &lst);
-    TEST_ASSERT(viv_sigtab_note_handler(tab, VIV_SIGNOTE_USR2, &got)
+    (void)viv_sigtab_set(tab, VIV_SIGNOTE_THREADINT, &lst);
+    TEST_ASSERT(viv_sigtab_note_handler(tab, VIV_SIGNOTE_THREADINT, &got)
                 && got.flags == 0x10000000ull && got.restorer == 0x400300ull
                 && got.mask == 0x4ull,
                 "F5 pre: the COUNT-1 row is a live handler with every field set");
     viv_sigtab_reset_caught(tab);
-    TEST_ASSERT(tab->act[(u32)VIV_SIGNOTE_USR2].handler == VIV_SIG_DFL
-                && tab->act[(u32)VIV_SIGNOTE_USR2].flags == 0
-                && tab->act[(u32)VIV_SIGNOTE_USR2].restorer == 0
-                && tab->act[(u32)VIV_SIGNOTE_USR2].mask == 0,
+    TEST_ASSERT(tab->act[(u32)VIV_SIGNOTE_THREADINT].handler == VIV_SIG_DFL
+                && tab->act[(u32)VIV_SIGNOTE_THREADINT].flags == 0
+                && tab->act[(u32)VIV_SIGNOTE_THREADINT].restorer == 0
+                && tab->act[(u32)VIV_SIGNOTE_THREADINT].mask == 0,
                 "F5: reset_caught reaches the LAST entry and clears all four fields");
     TEST_ASSERT(viv_sigtab_note_ignored(tab, VIV_SIGNOTE_PIPE),
                 "F5: ...and still keeps SIG_IGN");
-    (void)viv_sigtab_set(tab, VIV_SIGNOTE_USR2, &lst);      // re-arm for the full reset
+    (void)viv_sigtab_set(tab, VIV_SIGNOTE_THREADINT, &lst);      // re-arm for the full reset
     viv_sigtab_reset(tab);
     {
         const u8 *raw = (const u8 *)tab;

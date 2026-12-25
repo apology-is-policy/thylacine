@@ -888,7 +888,8 @@ This is a deliberate inversion of priority versus Plan 9 (where `/proc/<pid>/not
 #define NOTE_BIT_TERM        7u
 #define NOTE_BIT_USR1        8u
 #define NOTE_BIT_USR2        9u
-#define NOTE_MASK_SUPPORTED  0x3ffu  /* grows as supported notes grow */
+#define NOTE_BIT_THREADINT   10u
+#define NOTE_MASK_SUPPORTED  0x7ffu  /* grows as supported notes grow */
 
 struct Note {
     char name[NOTE_NAME_MAX];   /* NUL-terminated note name */
@@ -987,7 +988,7 @@ Two delivery paths consume the same queue; **every posted non-`kill` note is con
 - **A masked note waits on that thread alone**: no peer can take it, and a fatal one reaches no group exit until that thread unmasks, as `wants_signal` keeps Linux's `complete_signal` from it. The post rouses the thread under its `wait_lock`, masked or not. The owner writes its mask with no lock and no fence, so a read of the mask could see the old value while the owner, having unmasked, reads a word without this bit, and each would miss the other. The target's re-read under that `wait_lock` is the precision, and a masked sleeper parks again (I-9).
 - **The class is read when it is used**, never latched at the post: `exec`'s handler reset and `SYS_NOTIFY(0)` can make a caught note fatal while it waits behind a mask. A note whose default would end the Proc satisfies `thread_die_pending` for that thread alone and wakes any wait of it but a debug stop; the tail then ends the group through `exits_note`, so this adds no second termination primitive. A disposition that becomes terminate rouses every other thread with a pending word, after its store, since only a word's owner reads it. A caught note unwinds its target's listed wait in a phenotype Proc, and a native wait rides it out to the call's end (§8.8.3, item 11c).
 - **No claim.** A direct unwind takes no family claim: the claim keeps a note many threads could take to one sleeper, and this one has one taker. The bit stays until the tail, so a 9P call that carries on after a lost flush reads it again and unwinds again, as a claim holder does.
-- **A Proc that turns self-managing** moves every word to the queue, under no `q->lock` across the walk, because the fd has no per-thread reader; a post after that joins the queue with its sender. A moved note's post already answered 0, so the move cannot be refused: past `NOTE_QUEUE_DEPTH` it coalesces with a queued note of its name or takes one of `NOTE_RING_SPARE` slots no post may fill, one per family. Moved notes count against admission until read, so after a move a post can be refused until the reader has drained them too. A consumed note whose push faults after the mark goes to the queue too. A word dies with its thread and is not inherited by `spawn` or `fork`; `exec` leaves it, as it leaves the queue.
+- **A Proc that turns self-managing** moves every word to the queue, under no `q->lock` across the walk, because the fd has no per-thread reader (all but `threadint`, which means one thread's wait and is dropped, then and at every later post); a post after that joins the queue with its sender. A moved note's post already answered 0, so the move cannot be refused: past `NOTE_QUEUE_DEPTH` it coalesces with a queued note of its name or takes one of `NOTE_RING_SPARE` slots no post may fill, one per family. Moved notes count against admission until read, so after a move a post can be refused until the reader has drained them too. A consumed note whose push faults after the mark goes to the queue too. A word dies with its thread and is not inherited by `spawn` or `fork`; `exec` leaves it, as it leaves the queue.
 
 **`kill` is non-catchable**: bypasses mask, handler, and fd-read. Posting `kill` to a Proc terminates it immediately at the next return-to-EL0 (mirrors SIGKILL).
 
@@ -1007,8 +1008,9 @@ Two delivery paths consume the same queue; **every posted non-`kill` note is con
 | `term` | 7 | `SYS_POSTNOTE` (`SIGTERM` from Pouch and the Linux phenotype) | yes | `exits("term")`, the death recorded as `SIGTERM` (operator vote 2026-10-13) |
 | `usr1` | 8 | `SYS_POSTNOTE` (`SIGUSR1` from Pouch and the Linux phenotype) | yes | `exits("usr1")`, the death recorded as `SIGUSR1` (operator vote 2026-11-02) |
 | `usr2` | 9 | `SYS_POSTNOTE` (`SIGUSR2` from Pouch and the Linux phenotype) | yes | `exits("usr2")`, the death recorded as `SIGUSR2` (operator vote 2026-11-02) |
+| `threadint` | 10 | `SYS_POSTNOTE_TID` alone: a process, to a thread of its own | yes | ignored (operator vote 227, 2026-12-25) |
 
-`interrupt`, `pipe`, `child_exit`, `term`, `usr1` and `usr2` also go to one named thread through `SYS_POSTNOTE_TID` (7.6.4).
+`interrupt`, `pipe`, `child_exit`, `term`, `usr1` and `usr2` also go to one named thread through `SYS_POSTNOTE_TID` (7.6.4). `threadint` goes no other way: it is never in the queue.
 
 `alarm` has no note at v1.0: it needs its own kernel hook (`SYS_ALARM`), and `sigaction` on `SIGALRM` returns `EINVAL`. Hangup, stop and continue arrived with the PTY-1 job-control arc as `tty:hup`, `tty:susp` and `tty:cont` (row 5 above). The supported set can grow per chunk without ABI break.
 

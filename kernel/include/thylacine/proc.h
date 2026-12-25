@@ -1271,7 +1271,7 @@ static inline u32 phenotype_decide(bool crossed_pheno, bool territory_linux) {
 // does not include notes.h; notes.c static_asserts it equals
 // NOTE_MASK_SUPPORTED << CAUGHT_LATCH_SHIFT.
 #define CAUGHT_LATCH_SHIFT      0u
-#define CAUGHT_LATCH_MASK       (0x3ffu << CAUGHT_LATCH_SHIFT)  // note_caught bits 0..9
+#define CAUGHT_LATCH_MASK       (0x7ffu << CAUGHT_LATCH_SHIFT)  // note_caught bits 0..10
 
 // #237: the PIPE terminate-disposition latch -- the THIRD terminate family
 // (interrupt, tty:quit/hup, now pipe). Armed when notes_post commits an
@@ -1364,7 +1364,7 @@ _Static_assert((PROC_FLAG_DEBUG_TAINTED & (PROC_FLAG_TERM_TERMINATE_PENDING |
 // Proc execs alone). NOT propagated by rfork; never set on kproc (the caught bit
 // never is).
 #define CAUGHT_CLAIM_SHIFT     16u
-#define CAUGHT_CLAIM_MASK      (0x3ffu << CAUGHT_CLAIM_SHIFT)  // note_caught bits 16..25
+#define CAUGHT_CLAIM_MASK      (0x7ffu << CAUGHT_CLAIM_SHIFT)  // note_caught bits 16..26
 _Static_assert((CAUGHT_CLAIM_MASK & CAUGHT_LATCH_MASK) == 0 &&
                (((u64)CAUGHT_CLAIM_MASK | CAUGHT_LATCH_MASK) >>
                 (8u * sizeof(((struct Proc *)0)->note_caught))) == 0,
