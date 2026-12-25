@@ -70,8 +70,8 @@ off by hand.
    that has the passphrase already, and no child yet, starts nothing any more.
 2. Every leader of a login session is ended with the hangup note. The kernel then ends the rest of
    that session, as it does at every logout.
-3. Every other process of a user's is ended too, wherever it went: a program that made a session of
-   its own is outside step 2. One kind is left alone, the server of a user's home, which has to take
+3. Every other process of a user's is ended too, whatever started it: step 2 reaches what a login
+   started, also a program that made a session of its own. One kind is left alone, the server of a user's home, which has to take
    what the ended programs still write as their files close. Its login ends it after them. The kernel
    knows it by a mark that it gets at its birth: a login's child that takes a user's identity, may post
    a service and leads no session. Whose child it is at the time of the walk says nothing, since its
@@ -84,8 +84,9 @@ holder of the right can cause it.
 Each is ended with the hangup note and has its last close: what it still holds back is written. Such a
 close can wait for a server that will not answer, the program itself among them. So a second `hangup`
 kills what the walk still finds, which forces a close that is under way (ARCHITECTURE.md 7.9.1 part B).
-What such a program held back goes to the kernel's closer, whose hold on the connection keeps the home's
-server, and so N, until it is written. It is lost if the server refuses it or is gone.
+What such a program held back goes to the kernel's closer, which writes it, unless the server refuses it
+or is gone. That is a file of the system's: a home is attached strictly, so the kernel holds no write to
+its files back.
 
 N of section 3 counts the logins (the holders of the session factory's role) that have a child, and
 the servers of homes whose login is gone. A login has a child from the moment it starts the home's

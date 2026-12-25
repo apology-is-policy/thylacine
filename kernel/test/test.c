@@ -49,6 +49,7 @@
 #include <thylacine/vivarium.h>     // test_caught: a Linux Proc's handler row
 #include "../../mm/slub.h"          // test_caught: the sigtab proc_free frees
 #include "../../arch/arm64/uaccess.h"   // a caller's memory, by its own rights
+#include "../../arch/arm64/mmu.h"       // the kernel's user-half root
 
 // ---------------------------------------------------------------------------
 // Terminal park + reap for in-kernel test kthreads (#108/#109).
@@ -243,6 +244,27 @@ struct Thread *test_kthread_create_for(struct Proc *owner, void (*entry)(void *)
 // The count is the thread's own to change, and it is not running yet (or is the caller).
 void test_thread_direct(struct Thread *t) {
     t->preempt_count = 1;
+}
+
+struct test_lent test_lend(struct Proc *p) {
+    irq_state_t s = spin_lock_irqsave(NULL);
+    struct test_lent l = { current_thread()->proc, s };
+    current_thread()->proc = p;
+    return l;
+}
+
+void test_back(struct test_lent l) {
+    current_thread()->proc = l.own;
+    spin_unlock_irqrestore(NULL, l.irq);
+}
+
+// Is the runner still on the kernel's page tables? If not, it is put back.
+static bool runner_kept_its_root(void) {
+    u64 want = (u64)mmu_kernel_ttbr0_pa(), live;
+    __asm__ __volatile__("mrs %0, ttbr0_el1" : "=r"(live));
+    if (live == want) return true;
+    __asm__ __volatile__("msr ttbr0_el1, %0\n\tisb" : : "r"(want) : "memory");
+    return false;
 }
 
 void test_kthread_forget(struct Thread *t) {
@@ -1713,6 +1735,7 @@ struct test_case g_tests[] = {
     { "shared_anon.node_charge_hand_over_adopts", test_shared_anon_node_charge_hand_over_adopts, false, NULL },
     { "shared_anon.node_charge_takes_all_or_none", test_shared_anon_node_charge_takes_all_or_none, false, NULL },
     { "shared_anon.node_leftovers_refunded", test_shared_anon_node_leftovers_refunded, false, NULL },
+    { "shared_anon.hand_over_is_one_walk", test_shared_anon_hand_over_is_one_walk, false, NULL },
     { "demand_page.idle_image_reclaimed_under_pressure",
                                        test_demand_page_idle_image_reclaimed_under_pressure,
                                                                            false, NULL },
@@ -2803,6 +2826,7 @@ struct test_case g_tests[] = {
     { "power.login_died",                test_power_login_died,               false, NULL },
     { "power.no_session_after",          test_power_no_session_after,         false, NULL },
     { "power.no_spawn_after",            test_power_no_spawn_after,           false, NULL },
+    { "power.no_session_starts",         test_power_no_session_starts,        false, NULL },
     { "power.home_is_marked",            test_power_home_is_marked,           false, NULL },
     { "power.first_end_stands",          test_power_first_end_stands,         false, NULL },
     { "power.keeper",                    test_power_keeper,                   false, NULL },
@@ -4260,6 +4284,18 @@ struct test_case g_tests[] = {
                                        test_p9_closer_refused_job_waits_for_no_close, false, NULL },
     { "p9_closer.refused_ring_op_may_be_sent_again",
                                        test_p9_closer_refused_ring_op_may_be_sent_again, false, NULL },
+    { "p9_closer.unheld_session_ends_at_a_close",
+                                       test_p9_closer_unheld_session_ends_at_a_close, false, NULL },
+    { "p9_closer.unheld_session_ends_at_a_hand_over",
+                                       test_p9_closer_unheld_session_ends_at_a_hand_over, false, NULL },
+    { "p9_closer.unheld_session_ends_at_an_unmap",
+                                       test_p9_closer_unheld_session_ends_at_an_unmap, false, NULL },
+    { "p9_closer.unheld_session_ends_at_a_handle",
+                                       test_p9_closer_unheld_session_ends_at_a_handle, false, NULL },
+    { "p9_closer.unheld_session_ends_behind_a_closer",
+                                       test_p9_closer_unheld_session_ends_behind_a_closer, false, NULL },
+    { "p9_closer.unheld_counts_an_open_once",
+                                       test_p9_closer_unheld_counts_an_open_once, false, NULL },
     { "sys_walk_open.max_length_name_nul_terminated",
                                        test_sys_walk_open_max_length_name_nul_terminated,
                                                                            false, NULL },
@@ -4655,6 +4691,7 @@ struct test_case g_tests[] = {
     { "spawn_job.the_tail",                    test_spawn_job_the_tail,                    false, NULL },
     { "spawn_job.a_session",                    test_spawn_job_a_session,                    false, NULL },
     { "spawn_job.a_refused_session",            test_spawn_job_a_refused_session,            false, NULL },
+    { "spawn_job.a_login_ends_all",             test_spawn_job_a_login_ends_all,             false, NULL },
     { "userspace.stratumd_stub_round_trip",            test_stratumd_stub_round_trip,                      false, NULL },
     { "userspace.stratumd_stub_fs_round_trip",         test_stratumd_stub_fs_round_trip,                   false, NULL },
     { "userspace.stratumd_stub_walk_round_trip",       test_stratumd_stub_walk_round_trip,                 false, NULL },
@@ -5408,6 +5445,14 @@ void test_run_all(void) {
         }
         if (handle_refuse_install_disarm_for_test() && !current_test->failed)
             test_fail("test left a refused install armed, which the next open would have met");
+
+        // Its next store to a user address would walk tables that may be freed by
+        // then, and die in whichever test makes it.
+        if (!runner_kept_its_root()) {
+            uart_puts("RUNNER-OFF-ITS-ROOT ");
+            if (!current_test->failed)
+                test_fail("the runner was switched out while lent to another Proc (see test_lend)");
+        }
 
         // A charge and its return no longer pair. Nothing else would say so, because at
         // MM-1 no decision reads this ledger.

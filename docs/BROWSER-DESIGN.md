@@ -887,7 +887,7 @@ kernel phase is audit-bearing and preceded by its own scripture commit.
 | B-3i | SQLite in EXCLUSIVE locking mode on the unix VFS over B-3h's locks. | upstream's `fuzztest` and `mptest` recipes on the device but the two WAL runs of `mptester` (they need a mapping shared between processes), `speedtest1` with its output held to a native build's digest, and a program that shows EXCLUSIVE mode refusing a second process and WAL working without a `-shm` file |
 | B-3j | OpenSSL 3.5 LTS; CPU features through `getauxval`. | its compiled C tests with their data (evp_test) |
 | B-3k | Pouch: a socket's number becomes a kernel descriptor (B-3b's dup onto it), the table past eight sockets; `select()`/`FD_SET` on sockets. Audit-bearing. | `pouch-hello-sockets` legs: 64 sockets, `select` on one; audit closed |
-| B-3l | libpsl, then libcurl over OpenSSL; `getaddrinfo` through `/net/dns`. | libpsl's tests; an HTTPS fetch from the device |
+| B-3l | libpsl, then libcurl over OpenSSL; `getaddrinfo` through `/net/dns`. | libpsl's 5 tests and curl's 113 compiled unit tests on the device; `ls-curl`: HTTPS from the device, its refusals, and the library used as WebKit uses it |
 | **B-4** | P2: design document, then the primitive, then WebKit's `Platform/IPC` + `SharedMemory` backend. | two-process message + shared-bitmap witness; audit |
 | **B-5** | WebCore + WebKit2 bring-up, headless: `PORT=Thylacine`, modelled on PlayStation. P5 resolved here. | `WKPagePaint` renders a local page to a PNG on the device |
 | **B-6** | The chrome on Tapestry; P6; the constructed namespaces of 8.3 with their deny-path probes. | a page loads over TLS from the network in a tile; content Proc proven unable to open `/net` |

@@ -20,8 +20,10 @@ updated: 2026-12-25
 (the image cache's keep; [[sub-kernel-spoor]]), so whatever `c` holds stops counting against
 whoever opened it (ARCH 21.12 part 7, vote M110). It runs at most once for a Spoor, on the thread
 that dropped the reference, and before `c`'s close. dev9p's hands over every fid of the open
-([[sub-kernel-ninep-dev9p]]); every other Dev leaves it NULL. It may take a leaf lock and never
-sleeps.
+([[sub-kernel-ninep-dev9p]]); every other Dev leaves it NULL. It may sleep, as a close may: with the
+session left to the cache alone, the cache closes what it keeps of it. `unheld(c)`, its counterpart
+since 2026-12-25, answers whether that is so, for the drop of a mapping to ask
+([[sub-kernel-burrow]]). It is read under a Burrow's lock, so it takes none and never sleeps.
 
 ## The lock slots (B-3h2, 2026-10-29)
 
@@ -156,7 +158,7 @@ The optional set is `stat_native`, `wstat_native`, `walk_attrs`,
 `readlink`, `remote`, `poll`, the remote-readiness triple `poll_snapshot` /
 `poll_snapshot_release` / `poll_arm`, and the slots their own sections give:
 the five lock slots, `wstat_bind`, `fd_close`, `lock_held`, `held_pages`,
-`offer_kind`, `offers`, `read_now`, `write_now`, `content_versioned`, `stored` and `handover` (`dev.vtable_slot_coverage` asserts the sixteen). A NULL slot has a defined meaning per slot, and the
+`offer_kind`, `offers`, `read_now`, `write_now`, `content_versioned`, `stored`, `handover` and `unheld` (`dev.vtable_slot_coverage` asserts the sixteen). A NULL slot has a defined meaning per slot, and the
 meanings are not uniform: a NULL `poll` (with no triple) means ALWAYS
 READY (the POSIX-correct answer for a regular file), while a NULL
 `fsync` or `readdir` makes its syscall answer -T_E_OPNOTSUPP, a NULL
