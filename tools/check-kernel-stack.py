@@ -307,6 +307,17 @@ class Source:
         v = self.fns.get(name, [])
         return next((x for x in v if x.file == file), v[0] if v else None)
 
+    def elements(self, n, file):
+        """What is put into the static array `n` of `file`; None unless each mention of it is an element by value."""
+        t, out, seen = self.text.get(file, ""), [], 1
+        if not re.search(r"(?m)^static\s[\w\s*]*\b%s\s*\[[^\]]*\]\s*;" % n, t):
+            return None
+        for fn in [x for v in self.fns.values() for x in v if x.file == file]:
+            for m in re.finditer(r"\b%s\s*\[[^\[\]]*\](?:\s*=(?!=)\s*([^;]+);)?" % n, fn.body):
+                seen += re.search(r"(?<!&)&\s*$", fn.body[:m.start()]) is None
+                out += [Value("", "", m[1].strip(), file, fn.name)] if m[1] else []
+        return out if seen == len(re.findall(r"\b%s\b" % n, t)) else None
+
     def is_file_scope(self, name, file):
         n = re.escape(name)
         return re.search(r"(?m)^[A-Za-z_][^;(){}]*\b%s\s*(?:\[|=|;)|"
@@ -393,11 +404,17 @@ class Resolver:
             c = self.s.sets.get(n, ())
         return self._all(c) if c else None
 
+    def _element(self, n, file):
+        c = self.s.elements(n, file)
+        return self._all(c) if c else None
+
     def call(self, file, func, text):
         """The targets of the call that `text` begins with, seen in `func`; and its name."""
-        m = re.match(r"(%s*)(\w+)\s*\(" % PATH, text)
+        m = re.match(r"(%s*)(\w+)(\[[^\]]*\])?\s*\(" % PATH, text)
         if not m:
             return None, text[:40].strip()
+        if m[3]:
+            return None if m[1] else self._once((m[2], file, "[]"), self._element, m[2], file), m[1] + m[2] + m[3]
         return self.slot(m[1], m[2]) if m[1] else self.name(m[2], file, func), m[1] + m[2]
 
 
@@ -786,6 +803,9 @@ BASE = 288 + 16 + 96 + (288 + 32 + 400) + (288 + 48 + 160)
 HOOK = "struct Hook { void (*hook)(int n); };\nvoid sys_close(struct Hook *p, int n) { p->hook(n); }\n"
 VIA = {"sys_close": "*p->hook(", "deep": "1000", "arm": "16"}     # sys_close reaches deep: BASE + 184
 ROW = "a reason"
+MANY = {**VIA, "sys_close": "*g_many[n](n)"}
+ARRAY = "static irq_fn g_many[2];\nvoid sys_close(int n) { if (n && g_many[n]) g_many[n](n); }\n"
+
 CASES = [
     # name, functions, C behind the rest, tables, the sum or a part of the one failure
     ("as it is", {}, "", {}, BASE),
@@ -882,6 +902,22 @@ CASES = [
      "void arm(struct Hook *q) { q->hook = gone; }", {}, BASE),
     ("a hook that only a test sets", {**VIA, "sys_close": "*g_hook("}, "void (*volatile g_hook)(int n);\n"
      "void sys_close(int n) { g_hook(n); }\n//TEST\nvoid arm(void) { g_hook = deep; }", {}, BASE),
+    ("an array's elements", MANY, ARRAY + "void arm(irq_fn f) { for (int i = 0; i < 2; i++) if (!g_many[i]) { "
+     "g_many[i] = f; return; } }\nvoid more(void) { arm(tick); arm(deep); }", {}, BASE + 184),
+    ("one of them not shown", MANY, ARRAY + "void arm(void) { g_many[0] = tick; g_many[1] = pick(1); }", {},
+     "the call `g_many[n]` (kernel/tiny.c:"),
+    ("an array nothing is put into", MANY, ARRAY, {}, "the call `g_many[n]` (kernel/tiny.c:"),
+    ("an array that begins with some", MANY, ARRAY.replace("[2];", "[2] = { deep };") +
+     "void arm(void) { g_many[1] = tick; }", {}, "the call `g_many[n]` (kernel/tiny.c:"),
+    ("an array that other files see", MANY, ARRAY.replace("static ", "") + "void arm(void) { g_many[1] = tick; }", {},
+     "the call `g_many[n]` (kernel/tiny.c:"),
+    ("an element's address", MANY, ARRAY + "void arm(void) { g_many[1] = tick; pick(& g_many[0]); }", {},
+     "the call `g_many[n]` (kernel/tiny.c:"),
+    ("an array handed over", MANY, ARRAY + "void arm(void) { g_many[1] = tick; pick(g_many); }", {},
+     "the call `g_many[n]` (kernel/tiny.c:"),
+    ("a member's element", {**VIA, "sys_close": "*q->many[n](n)"}, "struct Many { irq_fn many[2]; };\n"
+     "void sys_close(struct Many *q, int n) { q->many[n](n); }\nvoid arm(struct Many *q) { q->many[1] = deep; }", {},
+     "the call `q->many[n]` (kernel/tiny.c:"),
     # The rows.
     ("ONLY", {"pipe_read": "1000"}, "", {"only": [("sys_read", "ram_", ROW)]}, BASE),
     ("without it", {"pipe_read": "1000"}, "", {}, BASE + 280),

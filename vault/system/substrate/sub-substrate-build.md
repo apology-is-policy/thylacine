@@ -67,7 +67,8 @@ alone, since its frames are the sanitizer's. It stops the build when the deepest
 interrupt on top included, leaves less than 3 KiB of the 16 KiB stack (ARCH 8.12 has the method and
 the figures). `llvm-objdump` gives the frames and the direct calls; an indirect call is found by its
 source line (`llvm-symbolizer`), and what it reaches by every value the C puts into that member,
-variable or parameter. What cannot be followed fails, and is not left out: an origin of another form,
+variable or parameter, or into any element of a `static` array whose every mention is one element by
+value. What cannot be followed fails, and is not left out: an origin of another form,
 a function neither the C nor the assembly shows, a frame set from a register, a function the vectors
 call that the lists do not name. Values that only `kernel/test/` sets add nothing.
 A function counts once in a chain, but for the ones in `AGAIN`, each with how often: a relative
