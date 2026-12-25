@@ -2097,8 +2097,8 @@ a slot is owed).
 | Spec action | Implementation site |
 |---|---|
 | `Take(s)` | `p9_session_send_walk` / `_walkgetattr`'s `slot_reserve` (the slot starts `slot_unsent`), behind the slot wait in `p9_client_walk` / `p9_client_walkgetattr` |
-| `WPush(s)` / `CPush(s)` | `client_send_flow`'s whole-frame push (before a pending stop parks it) or `p9_client_submit_async`'s, then `client_frame_pushed_locked` -> `p9_session_mark_sent` (which turns the slot owed) + a progress signal |
-| `WTakeBack(s)` / `CTakeBack(s)` | `CLIENT_SEND_NEVER` -> `client_take_back_unsent_locked` (`abort_unsent` frees a walk's slot; `retract_unsent` re-binds a Tclunk's fid) + a progress signal; `KClose(s)` the closer kthread's Tclunk for the handed fid |
+| `WPush(s)` / `CPush(s)` | `client_push_locked`, in the hold of `c->lock` that built the frame (ARCH 21.13: `Take` and the push are one step of a blocking sender, so the model allows more than the code does), or `p9_client_submit_async`'s, then `client_frame_pushed_locked` -> `p9_session_mark_sent` (which turns the slot owed) + a progress signal |
+| `WTakeBack(s)` / `CTakeBack(s)` | none of a blocking sender's since ARCH 21.13; `p9_client_submit_async` takes a refused frame back (`p9_session_retract_unsent`) + a progress signal; `KClose(s)` the closer kthread's Tclunk for the handed fid |
 | `Refuse(s)` | `client_await_slot_locked`'s `P9_SLOT_FULL` -> `-P9_E_NFILE`; `BUGGY_REFUSE_AT_ONCE` = the as-built `return -1` -> `-P9_E_IO` |
 | `Recv(s)` | `P9_SLOT_OWED` -> `client_pump_or_park_locked` (reader when none is active); with `P9_SLOT_STAGED` the waiter parks (`client_park_for_progress_locked`); `BUGGY_PUMP_STAGED` pumps on STAGED too |
 | `ReplyWalk(s)` | `slot_bind` / `clear_outstanding` -> `slot_release` |
@@ -2145,6 +2145,37 @@ TLC 2026-11-25, `-workers 1 -lncheck final`; the FT-3 remodel 2026-12-15 on thyl
 clean cfg listed as buggy each fail it). Regressions: the kernel tests
 `9p_client.full_fid_*` (`full_fid_staged_slot_parks` is `BUGGY_PUMP_STAGED`'s)
 and the device witness `ls-fid-table`, red on the as-built kernel.
+
+## send_room.tla — a 9P request waits for a tag and for room before it is built (2026-12-25; model-first)
+
+Written before the code of ARCH 21.13. One session: threads that send small and
+large frames and wait for the answers, async requests that go at once or not at all
+and may never be answered, a server that reads its ring in order and answers what it
+has read when it likes, one reader at a time. Tags are counted (`9p_client.tla` owns
+their identity, `tag_pool.tla` the shares and the memory), fid slots are
+`fid_table.tla`'s.
+
+| Spec action | Implementation site (`kernel/9p_client.c`) |
+|---|---|
+| `Send(t)` | `client_await_frame_locked` returns 0, then the build and `client_push_locked` in the same hold of `c->lock` |
+| `Wait(t)` | the same loop with a tag or room missing: `client_pump_or_park_locked` with `room` = the frame's size when room is missing |
+| `Read(t)` / `RoomFirst(t)` | `client_room_or_reply_locked`: `ROOM_READ` / `ROOM_RETRY` |
+| `Wake(t)`, `WakeAll`, `WakeRoom` | `send_progress` and `send_waiters_list`; the hook that `send_ready` files on the transport's room list |
+| `SendAsync(a)` | `p9_client_submit_async`, which takes a refused frame back in the hold that built it |
+| `Leave(t)` | a death, or a stop that never ends: `client_self_dying`, `client_debug_stop_park` |
+
+Bounds: three threads (two of them send large frames), one async request, two sends
+each, a ring of 4 units, 3 tags. With one send each every verdict is the same.
+
+| Cfg | Verdict | States |
+|---|---|---|
+| `send_room.cfg` | clean: TypeOK, Cleared, RingHolds, PushFits, TagsHold; SyncProgress | 106,558 distinct |
+| `send_room_relay.cfg` | clean, with a server that answers a large request only when it has read a small one | 106,558 distinct |
+| `send_room_tight_ends.cfg` | clean: a ring that one large frame fills, and competitors that stop | 110,357 distinct |
+| `send_room_tight.cfg` | SyncProgress violated, as accepted (ARCH 21.13 part 7): small senders that never stop keep the large frame out | 28,299 distinct |
+| `send_room_buggy_ask_apart.cfg` | PushFits violated (tag and room asked in two holds) | 1,947 distinct |
+| `send_room_buggy_reply_only.cfg` | SyncProgress violated (a parked waiter that only a reply wakes) | 112,564 distinct |
+| `send_room_buggy_pump_blocks.cfg` | SyncProgress violated (a reader that lacks room blocks in the transport) | 106,558 distinct |
 
 ## net_poll.tla — net-6b (the dev9p.poll readiness bridge); rewritten for #98 (the SAMPLE/ARM split, 2026-09-28; spec-first re-enabled, model-first)
 
