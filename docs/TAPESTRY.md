@@ -705,7 +705,7 @@ create-surface ──> WOVEN (weave allocated, mapped by client via Tweft)
     `BURROW_TYPE_GPU_BACKING` provisional name resolved to a kobj-level subtype
     — zero switch-site churn, identical structural force); the F3 disarm is
     `SYS_WEFT_UNSHARE` (100; also closes the netd #289 seam); the R2-F3 budget
-    is `Proc.shared_map_pages` (128 MiB — the I-32 fifth axis). T-1 is
+    is `AddrSpace.shared_map_pages` (the I-32 fifth axis, within the page budget). T-1 is
     ENUMERATED as **I-40** (ARCH §28) with the kernel share half ENFORCED; the
     present half completes the row at G-3. As-built:
     `docs/reference/125-weft.md` "The weave share (G-2)"; the action ↔ site

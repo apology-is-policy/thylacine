@@ -476,7 +476,7 @@ sparse pagemap with every page installed at creation, nodes charged to the pool 
 payer. `burrow_create_waterhole` yields every 256 pages, so its caller holds no lock, and
 answers NULL to a thread that is to die. `burrow_map_waterhole` is its only way into a space. It installs every leaf in the
 hold that inserts the VMA, 128 at a time (`mmu_install_user_run`, [[sub-kernel-mmu]]), marks it
-`VMA_FLAG_SHARED_IN` and charges the whole object (`addrspace_charge_waterhole_map`), so
+`VMA_FLAG_SHARED_IN` and charges the whole object (`addrspace_charge_shared_map`), so
 nothing is charged or allocated at a touch. `futex_id` names it and an ANON_SHARED Burrow to a
 futex ([[sub-kernel-torpor]]): a counter's next value, set while the creator's reference is
 the only one, never used again. It is not `shared_out`'s, which is set on a Burrow in use.

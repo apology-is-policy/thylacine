@@ -3684,8 +3684,7 @@ larger one (`limits::CTX_HOSTMEM_MAX`, 192 MiB, which is the compositor's
 per-context budget too), and the window's allocator bounds what is mapped at
 once. It joins a freed extent to its neighbours (`extents.rs`), so a window that
 holds nothing is one piece again, whatever sizes it held. What one program may map
-is bounded lower, by the shared-in pages a Proc may hold
-(`PROC_SHARED_MAP_MAX_PAGES`, 128 MiB). The broker's first bound for a ring, 1 MiB, also met device memory, which
+is bounded by its page budget, each mapping counted whole. The broker's first bound for a ring, 1 MiB, also met device memory, which
 is minted the same way, and refused every allocation above it.
 
 **The host requirement chain, MEASURED on thyla-pi 2026-08-18 (Warp-6 V-0), not

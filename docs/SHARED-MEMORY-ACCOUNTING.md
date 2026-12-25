@@ -19,7 +19,7 @@ a client could retain buffers after the allocating compositor crashed. Its
 comment budgets two large weave generations and calls the bound a DoS floor,
 not an accountant. addrspace_charge_shared_map enforces it atomically;
 burrow_share_into charges every incoming VMA and teardown refunds that VMA.
-The underlying physical pages are not newly allocated for each mapping.
+The underlying physical pages are not newly allocated for each mapping. Section 20 says what took its place.
 
 The newer B-1a capacity policy already gives ordinary unconfined address spaces
 a budget derived from RAM. mm/phys.c capacity_init sets the user pool to RAM
@@ -1417,6 +1417,17 @@ The production gate, which needs guests, has less:
 | a service that crashes and restarts | `ls-halcyon-session-rebuild` for the compositor, without a limit |
 | idle and peak footprint over a long run | nothing |
 
-What takes the constant's place is section 11's capacity-derived ceiling: the budget of shared-in mappings
-would be the address space's page budget, as a waterhole's mapping has it already
-(`addrspace_charge_waterhole_map`), beside the RETAIN limit of the account. Not written.
+**What took the constant's place** is section 11's capacity-derived ceiling: a space maps of others'
+memory what fits a second page budget, each mapping whole (`addrspace_charge_shared_map`), which was the
+rule for a waterhole's mapping already. The default budget is the pool. So the accounts' limits ask
+first where somebody set one, a program whose budget was narrowed is held to it for its windows too, which
+it was not before, and nobody is stopped at 128 MiB: on a 3840x2160 display one full window is 95 MiB of pixels, and a change of its
+size needs the old ones and the new ones at once. Memory of a device that a program maps is on this axis
+and on no account, as before.
+
+Kernel: `weft.shared_map_budget_cap` (at the budget a share is refused whole; past 128 MiB it is not),
+`waterhole.map_limit`, `waterhole.map_within_the_budget`. On the Pi the old constant put back, no bound at all, and each mapping asked
+for alone are each red in all three, and the system's own memory held to the budget in the last. Two things are owed besides the table above: the
+scenarios that showed a session living within 128 MiB (`ls-halcyon-session-rebuild`,
+`ls-halcyon-hidden-storage`) pass now without having been near a limit, and need one set for them; and
+the files one process holds keep their own 128 MiB (`PROC_HELD_MAX_PAGES`).

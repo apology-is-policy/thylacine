@@ -89,10 +89,9 @@ shared-in, waterhole or own DMA mapping, a hold in its descriptor ([[sub-kernel-
 ([[sub-kernel-mycelium]]), and a child before it can run. What an object is, and how large, is the
 object's to say: `burrow_retainee`, `kobj_dma_retainee`, `Dev.held`.
 
-The limit in force is still the old one. The 128 MiB limit, `PROC_SHARED_MAP_MAX_PAGES`, is
-enforced by `addrspace_charge_shared_map` alone and stays in force until the accounts
-replace it as a set: [[sub-kernel-addrspace]] owns that axis, [[sub-kernel-pagemap]]
-the capacity pool.
+What one space maps is bounded beside this by its page budget, each mapping whole
+([[sub-kernel-addrspace]]); the pool by what exists ([[sub-kernel-pagemap]]). The 128 MiB constant that
+stood here before the accounts went with MM-4.
 
 ## Data structures
 

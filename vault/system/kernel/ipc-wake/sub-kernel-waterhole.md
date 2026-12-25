@@ -75,9 +75,9 @@ that must check what it reads copies first (document 8).
 ## Invariants enforced
 
 [[inv-i7]]: the dual count of the Burrow. [[inv-i32]]: a holder pays for the whole, once
-(the held count); a mapper for the whole, for each mapping (`vma_shared_in_pages`), up to 128 MiB
-or the space's own page budget (`addrspace_charge_waterhole_map`): a process can make the memory,
-map it and close it, so the count of what it holds does not bound what it has mapped. Page
+(the held count); a mapper for the whole, for each mapping (`vma_shared_in_pages`), within the
+space's page budget (`addrspace_charge_shared_map`): a process can make the memory, map it and
+close it, so the count of what it holds does not bound what it has mapped. Page
 tables are the space's own pages. The pagemap's nodes, one page in 512, are the pool's alone.
 [[inv-i12]]: no path maps it X; `.may_back_mapping` and `.may_back_exec` stay unset.
 

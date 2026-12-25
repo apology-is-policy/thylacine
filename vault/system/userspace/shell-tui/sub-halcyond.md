@@ -120,10 +120,10 @@ until a tile has one: a session that hosts nothing may not switch workspaces. On
 key no pane has (`relayout::waiting_key`), and `place_waiting` offers it again
 every second. Nothing in a rebuild ends a program.
 
-Every surface a rebuild makes is minted at `UNSIZED`, one pixel. The kernel
-bounds the pixels one process maps (`PROC_SHARED_MAP_MAX_PAGES`, 128 MiB), and a
-1920x1080 tile maps three slots of 8 MiB, so six at their full size do not fit,
-while a session at rest holds only the pixels it shows. `SessionTile.sized` is
+Every surface a rebuild makes is minted at `UNSIZED`, one pixel. The session's
+account pays for the pixels of every tile and may have a limit, and a 1920x1080
+tile takes three slots of 8 MiB, so six at their full size can be more than it
+has, while a session at rest holds only the pixels it shows. `SessionTile.sized` is
 false until the first CONFIGURE or Resume gives the tile its size, and until
 then nothing is fitted, painted or typed into it. The tiles off screen at the
 end give their pixels back first (`give_back_pixels`, at most 500 ms), so that a
