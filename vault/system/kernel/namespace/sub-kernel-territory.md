@@ -770,8 +770,10 @@ On any change to this file, prosecute:
   either of those ever changes, this becomes a hole.
 - **A question asked of a source's device asks for its successors too.** A new one that compares
   `(dc, devno)` with an entry's source and forgets `Dev.family` holds for the first session
-  alone, and a restarted server's files escape it. Witness for the entry and `MNOEXEC`:
-  `srv_again.the_entry_takes_the_new_source`.
+  alone, and a restarted server's files escape it. Witnesses: for the entry and `MNOEXEC`
+  `srv_again.the_entry_takes_the_new_source`, for the covered member that stays its point's own
+  directory `srv_again.a_mount_upon_a_mount_is_followed`, and for the shed, which has to reach
+  what was mounted in the newer tree, `srv_again.a_root_swap_keeps_the_newer_tree`.
 - **Nothing is allocated or freed under `ns_lock`.** A node allocated under
   it would add a slab edge and a failure path inside an edit; a node freed
   or a source clunked under it can sleep in a Dev close hook. `mount()`

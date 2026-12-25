@@ -3,7 +3,7 @@ id: sub-kernel-ninep-attach
 type: sub
 title: "9P attach layer (p9_attached + srvconn_attach_dev9p_root)"
 parent: moc-kernel-ninep
-code: [kernel/9p_attach.c, kernel/include/thylacine/9p_attach.h, kernel/test/test_9p_closer.c]
+code: [kernel/9p_attach.c, kernel/include/thylacine/9p_attach.h, kernel/test/test_9p_closer.c, kernel/test/test_srv_again.c]
 audit: hard
 guarded-by: []
 validated-by: [prose, gate-smp]
@@ -573,6 +573,11 @@ are rare (mount-time); nothing here is hot.
 
 ## Prosecution
 
+- **The reopening record outlives no session and keeps none.** Look for a session of the
+  record that a server's second death leaves behind, for a live session or a directory below
+  the root that asks, and for a waiter who is told of a time limit he did not sit through:
+  `srv_again.a_second_death_makes_a_third_session`, `srv_again.only_a_dead_root_asks`,
+  `srv_again.a_lost_opening_passes_the_turn`.
 - **The failure-path ledger**: every exit must leave (adapter ref ×
   srvconn ref × attached ref × spoor refs) balanced — the 16c rounds found
   three distinct imbalances (R1-F5 missing destroys, R2-F2R2 adapter leak,

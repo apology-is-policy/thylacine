@@ -9,10 +9,12 @@
 #include <thylacine/9p_attach.h>
 #include <thylacine/9p_client.h>
 #include <thylacine/9p_wire.h>
+#include <thylacine/caps.h>
 #include <thylacine/dev.h>
 #include <thylacine/dev9p.h>
 #include <thylacine/devsrv.h>
 #include <thylacine/errno.h>
+#include <thylacine/path.h>
 #include <thylacine/poll.h>
 #include <thylacine/proc.h>
 #include <thylacine/sched.h>
@@ -36,6 +38,7 @@ struct sa_srv {
     struct Thread          *t;
     struct SrvConn *volatile cn[SA_CONNS];
     volatile u32            taken;      // connections accepted
+    volatile u32            n_uname;    // whom the last Tattach was for
     volatile bool           mute;       // take them and answer nothing
     volatile bool           exited;
 };
@@ -76,6 +79,8 @@ static void sa_serve(struct sa_srv *s, struct SrvConn *cn) {
             for (u32 i = 0; i < 8; i++) a[13 + i] = (u8)"9P2000.L"[i];
             n = 21;
         } else if (q[4] == P9_TATTACH) {
+            const u8 *u = q + size - 4u;
+            s->n_uname = (u32)u[0] | (u32)u[1] << 8 | (u32)u[2] << 16 | (u32)u[3] << 24;
             a[7] = P9_QTDIR; sa_put(a + 8, 0, 4); sa_put(a + 12, SA_QROOT, 8);
             n = 20;
         } else if (q[4] == P9_TWALK) {
@@ -193,6 +198,7 @@ void test_srv_again_a_path_finds_the_new_server(void) {
     struct Spoor *mp = spoor_alloc(&devnone), *none = NULL, *now = NULL, *more = NULL;
     if (mp) mp->qid.path = 0x5a01u;
     bool mounted = root && mp && mount(who->territory, root, mp, MNOEXEC) == 0;
+    u32  uname   = a->n_uname;
 
     bool dead = up && sa_kill(a);
     int  rc_none = mounted ? stalk_cross_mounts(who, mp, &none, NULL, NULL) : 7;
@@ -205,7 +211,7 @@ void test_srv_again_a_path_finds_the_new_server(void) {
     bool fresh    = now && root && now->devno != root->devno && now->qid.path == SA_QROOT;
     bool same     = now && more && now->devno == more->devno;
     bool as_maker = cn && cn->peer_principal == 4242u && cn->peer_pid == who->pid &&
-                    !cn->peer_console;
+                    !cn->peer_console && uname == 4242u && b->n_uname == uname;
     bool covered  = now && mount_noexec_covers(who->territory, now->dc, now->devno);
     bool old_too  = now && mount_noexec_covers_file(who->territory, root);
     bool old_dead = root && root->dev->lends && !root->dev->lends(root);
@@ -234,6 +240,270 @@ void test_srv_again_a_path_finds_the_new_server(void) {
     TEST_ASSERT(old_too, "and still a file of the old one");
     TEST_ASSERT(old_dead, "whose session stays dead");
     TEST_EXPECT_EQ((u64)rows1, (u64)rows0, "no session is left behind");
+}
+
+// ---- a server that dies again and again leaves no session behind ----------------------------------
+static struct sa_srv g_sa_c;
+void test_srv_again_a_second_death_makes_a_third_session(void) {
+    srv_registry_reset();
+    u32 rows0 = sa_sessions();
+    struct sa_srv *a = &g_sa_s[0], *b = &g_sa_s[1], *c = &g_sa_c;
+    *b = *c = (struct sa_srv){0};
+    struct Proc *who = sa_maker();
+    bool up = who && who->territory && sa_post(a);
+    struct Spoor *root = up ? sa_open(who) : NULL;
+    struct Spoor *mp = spoor_alloc(&devnone), *second = NULL, *third = NULL;
+    if (mp) mp->qid.path = 0x5a02u;
+    struct Path *slash = path_make_root();
+    if (root && slash && !root->path) root->path = path_addelem(slash, SA_NAME, 6);
+    path_unref(slash);
+    bool mounted = root && root->path && mp && mount(who->territory, root, mp, 0) == 0;
+
+    bool dead  = up && sa_kill(a) && sa_post(b);
+    int  rc2   = mounted && dead ? stalk_cross_mounts(who, mp, &second, NULL, NULL) : 7;
+    u64  dev2  = second ? second->devno : 0;
+    u32  fl    = 0;
+    struct Spoor *entry = second ? mount_lookup(who->territory, mp, &fl) : NULL;
+    bool named = entry && entry != root && entry->path == root->path;
+    if (entry)  spoor_clunk(entry);
+    if (second) spoor_clunk(second);
+    bool dead2 = dead && sa_kill(b) && sa_post(c);
+    int  rc3   = mounted && dead2 ? stalk_cross_mounts(who, mp, &third, NULL, NULL) : 7;
+    bool fresh = third && dev2 && third->devno != dev2 && third->devno != root->devno;
+    u32  rows  = sa_sessions();         // the first, which `root` holds, and the third
+    u32  taken = c->taken;
+
+    if (third) spoor_clunk(third);
+    if (mounted) unmount(who->territory, mp);
+    if (root) spoor_clunk(root);
+    if (mp)   spoor_clunk(mp);
+    bool buried = sa_kill(c);
+    sa_maker_ends(who);
+    u32 rows1 = sa_sessions();
+    srv_registry_reset();
+    TEST_ASSERT(up && mounted && dead && dead2 && buried, "premise: three servers, one after another");
+    TEST_ASSERT(rc2 == 0 && dev2, "a path goes into the second one's tree");
+    TEST_ASSERT(named, "whose root goes by the name of the first");
+    TEST_ASSERT(rc3 == 0 && fresh, "and after that one's death into the third's");
+    TEST_EXPECT_EQ((u64)taken, 1ull, "over one connection");
+    TEST_EXPECT_EQ((u64)rows, (u64)rows0 + 2ull, "the second session went with its server");
+    TEST_EXPECT_EQ((u64)rows1, (u64)rows0, "and the others with their last holders");
+}
+
+// ---- who does not ask: a live session, and a directory below the root ------------------------------
+void test_srv_again_only_a_dead_root_asks(void) {
+    srv_registry_reset();
+    struct sa_srv *a = &g_sa_s[0], *b = &g_sa_s[1];
+    *b = (struct sa_srv){0};
+    struct Proc *who = sa_maker();
+    bool up = who && sa_post(a);
+    struct Spoor *root = up ? sa_open(who) : NULL, *live = NULL, *below = NULL, *now = NULL;
+    int  why = -1, why2 = -1, why3 = -1;
+    u64  t0 = timer_now_ns();
+    if (root) live = root->dev->again(root, &why);
+    u64  took = timer_now_ns() - t0;
+    bool dead = root && sa_kill(a) && sa_post(b);
+    if (dead) {
+        root->qid.path = SA_QROOT + 1u;
+        below = root->dev->again(root, &why2);
+        root->qid.path = SA_QROOT;
+    }
+    u32 taken = b->taken;
+    if (dead) now = root->dev->again(root, &why3);
+    u64 newest = now ? root->dev->newest(root) : 0, deeper = 1;
+    if (now) {
+        root->qid.path = SA_QROOT + 1u;
+        deeper = root->dev->newest(root);
+        root->qid.path = SA_QROOT;
+    }
+    u64 of_now = now ? now->dev->newest(now) : 1;
+    bool told  = now && newest == now->devno;
+    bool got_live = live != NULL, got_below = below != NULL;
+    if (live)  spoor_clunk(live);
+    if (below) spoor_clunk(below);
+    if (now)   spoor_clunk(now);
+    if (root)  spoor_clunk(root);
+    bool buried = sa_kill(b);
+    sa_maker_ends(who);
+    srv_registry_reset();
+    TEST_ASSERT(up && dead && buried, "premise: a session, its server's death, the name posted again");
+    TEST_ASSERT(!got_live && why == 0, "a session whose server lives asks for no other");
+    TEST_ASSERT(took < SRVCONN_HANDSHAKE_DEADLINE_NS, "nor waits for one");
+    TEST_ASSERT(!got_below && why2 == 0, "a directory below the root of a dead one does not ask");
+    TEST_EXPECT_EQ((u64)taken, 0ull, "and the new server hears nothing of it");
+    TEST_ASSERT(told && why3 == 0, "CONTROL: its root asks, and then says which session is the newest");
+    TEST_EXPECT_EQ(of_now, 0ull, "the newest one says that there is none after it");
+    TEST_EXPECT_EQ(deeper, 0ull, "and no directory below a root names one");
+}
+
+// ---- a service of another kind under the same name ------------------------------------------------
+void test_srv_again_another_kind_of_post_is_refused(void) {
+    srv_registry_reset();
+    struct sa_srv *b = &g_sa_s[1];
+    bool post = sa_post(b);
+    struct SrvAgain of = { .view = srv_boot_registry(), .peer_principal = 4242u,
+                           .server_principal = PRINCIPAL_SYSTEM, .server_cap_posted = true,
+                           .name_len = 6, .name = SA_NAME };
+    int why = 0, why2 = 0;
+    struct Spoor *users = post ? devsrv_open_again(&of, 0, &why) : NULL;
+    u32 taken = b->taken;
+    bool buried = sa_kill(b);
+    srv_registry_reset();
+
+    struct Proc *p = proc_alloc();
+    if (p) { p->principal_id = PRINCIPAL_SYSTEM; p->caps = CAP_POST_SERVICE; }
+    struct Spoor *dir = devsrv_attach_registry(srv_boot_registry());
+    bool bytes = p && dir && devsrv_post_listener(p, dir, SA_NAME, 6, SRV_MODE_BYTE, false, false, false) >= 0;
+    struct Spoor *raw = bytes ? devsrv_open_again(&of, 0, &why2) : NULL;
+    if (users) spoor_clunk(users);
+    if (raw)   spoor_clunk(raw);
+    if (dir)   spoor_clunk(dir);
+    if (p)     { srv_proc_exit_notify(p); p->state = PROC_STATE_ZOMBIE; proc_free(p); }
+    srv_registry_reset();
+    TEST_ASSERT(post && buried && bytes, "premise: a trusted 9P service, then a user's byte one, by one name");
+    TEST_ASSERT(!users && why == T_E_ACCES, "a mount of a user's own post does not go on with a trusted one");
+    TEST_EXPECT_EQ((u64)taken, 0ull, "which hears nothing of it");
+    TEST_ASSERT(!raw && why2 == T_E_ACCES, "nor with a byte stream, which anybody may open");
+}
+
+// ---- the second crossing of one path, and the directory a union covers -----------------------------
+static struct Walkqid *sa_dev_walk(struct Spoor *c, struct Spoor *nc, const char **name, int n) {
+    (void)name;
+    struct Walkqid *w = n == 0 ? walkqid_alloc(1) : NULL;
+    if (w) { nc->qid = c->qid; w->nqid = 0; w->spoor = nc; }
+    return w;
+}
+static struct Dev g_sa_plain = { .dc = 'h', .name = "plain", .walk = sa_dev_walk };
+
+void test_srv_again_a_mount_upon_a_mount_is_followed(void) {
+    srv_registry_reset();
+    struct sa_srv *a = &g_sa_s[0], *b = &g_sa_s[1];
+    *b = (struct sa_srv){0};
+    struct Proc *who = sa_maker();
+    bool up = who && who->territory && sa_post(a);
+    struct Spoor *root = up ? sa_open(who) : NULL, *got = NULL, *cov = NULL, *now = NULL;
+    struct Spoor *mp = spoor_alloc(&devnone), *mid = spoor_alloc(&g_sa_plain), *x = spoor_alloc(&devnone);
+    if (mp)  mp->qid.path  = 0x5a03u;
+    if (mid) mid->qid.path = 0x5a04u;
+    if (x)   x->qid.path   = 0x5a05u;
+    struct Territory *t = who ? who->territory : NULL, *u = territory_alloc();
+    bool made = root && mp && mid && x && u && mount(t, mid, mp, 0) == 0 && mount(t, root, mid, 0) == 0 &&
+                mount(u, x, root, MAFTER) == 0;
+    bool dead = made && sa_kill(a) && sa_post(b);
+
+    // The covered directory first: nobody has asked for a newer session yet.
+    if (dead) who->territory = u;
+    int rc_cov = dead ? stalk_cross_mounts(who, root, &cov, NULL, NULL) : 7;
+    u32 taken0 = b->taken;
+    if (dead) who->territory = t;
+    int rc = dead ? stalk_cross_mounts(who, mp, &got, NULL, NULL) : 7;
+    bool in = got && got->devno != root->devno && got->qid.path == SA_QROOT;
+    u32 fl = 0, cf = 0;
+    now = got ? mount_lookup(t, mid, &fl) : NULL;
+    bool entry = now && now != root && now->devno == got->devno;
+    int rc_u = now ? mount_source_replace(u, root, now) : 7;
+    struct Spoor *still = now ? mount_member_at(u, root, 0, &cf) : NULL;
+    bool stays = still == root && cf == MCOVERED;
+
+    if (still) spoor_clunk(still);
+    if (now)   spoor_clunk(now);
+    if (got)   spoor_clunk(got);
+    if (cov)   spoor_clunk(cov);
+    if (u)     territory_unref(u);
+    if (made)  { unmount(t, mid); unmount(t, mp); }
+    if (root)  spoor_clunk(root);
+    if (x)     spoor_clunk(x);
+    if (mid)   spoor_clunk(mid);
+    if (mp)    spoor_clunk(mp);
+    bool buried = sa_kill(b);
+    sa_maker_ends(who);
+    srv_registry_reset();
+    TEST_ASSERT(up && made && dead && buried, "premise: a mount upon a mount, a union over the dead root");
+    TEST_ASSERT(rc_cov == -1, "the directory a union covers is the old tree's, and dead with it");
+    TEST_EXPECT_EQ((u64)taken0, 0ull, "it asks for no newer one");
+    TEST_ASSERT(rc == 0 && in, "a path over two mounts goes into the new server's tree");
+    TEST_ASSERT(entry, "and the second of them has the new source");
+    TEST_ASSERT(rc_u == 0 && stays, "the covered entry stays its point's own directory");
+}
+
+// ---- a path that would run in a ring says so ---------------------------------------------------------
+void test_srv_again_a_ring_through_the_newer_tree_is_refused(void) {
+    srv_registry_reset();
+    struct sa_srv *a = &g_sa_s[0], *b = &g_sa_s[1];
+    *b = (struct sa_srv){0};
+    struct Proc *who = sa_maker();
+    struct Territory *t = who ? who->territory : NULL;
+    bool up = t && sa_post(a);
+    struct Spoor *root = up ? sa_open(who) : NULL, *now = NULL, *got = NULL, *l = NULL;
+    struct Spoor *mp = spoor_alloc(&g_sa_plain);
+    if (mp) mp->qid.path = 0x5a07u;
+    bool made = root && mp && mount(t, root, mp, 0) == 0 && sa_kill(a) && sa_post(b);
+    int  why = -1, why2 = 0;
+    if (made) now = root->dev->again(root, &why);
+    // The point itself, mounted in the newer tree through a descriptor.
+    bool ring = now && mount(t, mp, now, 0) == 0;
+    int  rc = ring ? stalk_cross_mounts(who, mp, &got, NULL, &why2) : 7;
+    u32  fl = 0;
+    if (ring) l = mount_lookup(t, mp, &fl);
+    bool kept = l == root;
+    if (l)    spoor_clunk(l);
+    if (got)  spoor_clunk(got);
+    if (ring) unmount(t, now);
+    if (made) unmount(t, mp);
+    if (now)  spoor_clunk(now);
+    if (root) spoor_clunk(root);
+    if (mp)   spoor_clunk(mp);
+    bool buried = sa_kill(b);
+    sa_maker_ends(who);
+    srv_registry_reset();
+    TEST_ASSERT(up && made && ring && buried, "premise: a point mounted in the tree it would lead into");
+    TEST_ASSERT(rc == -1 && why2 == T_E_LOOP, "its path fails as a ring of mounts (I-3)");
+    TEST_ASSERT(kept, "and its entry keeps the source it had");
+}
+
+// ---- a root swap keeps what was mounted in the newer tree ------------------------------------------
+void test_srv_again_a_root_swap_keeps_the_newer_tree(void) {
+    srv_registry_reset();
+    struct sa_srv *a = &g_sa_s[0], *b = &g_sa_s[1];
+    *b = (struct sa_srv){0};
+    struct Proc *who = sa_maker();
+    struct Territory *t = who ? who->territory : NULL;
+    bool up = t && sa_post(a);
+    struct Spoor *root = up ? sa_open(who) : NULL, *now = NULL;
+    struct Spoor *base = spoor_alloc(&devnone), *mp = spoor_alloc(&devnone), *x = spoor_alloc(&devnone);
+    struct Spoor *off = spoor_alloc(&devnone);
+    bool made = root && base && mp && x && off;
+    if (made) {
+        base->devno = mp->devno = 41; mp->qid.path = 0x5a06u;
+        x->devno = 42;                off->devno   = 43;
+    }
+    bool dead = made && mount(t, root, mp, 0) == 0 && sa_kill(a) && sa_post(b);
+    int  why = -1;
+    // Another namespace's path met the new session; this one's entry still has the old source.
+    if (dead) now = root->dev->again(root, &why);
+    bool in  = now && mount(t, x, now, 0) == 0 && mount(t, x, off, 0) == 0;
+    bool swapped = in && territory_chroot(t, base) == 0;
+    u32  fl = 0;
+    struct Spoor *l1 = swapped ? mount_lookup(t, mp, &fl)  : NULL;
+    struct Spoor *l2 = swapped ? mount_lookup(t, now, &fl) : NULL;
+    struct Spoor *l3 = swapped ? mount_lookup(t, off, &fl) : NULL;
+    bool old_there = l1 == root, new_there = l2 == x, off_gone = l3 == NULL;
+    if (l1) spoor_clunk(l1);
+    if (l2) spoor_clunk(l2);
+    if (l3) spoor_clunk(l3);
+    if (now) spoor_clunk(now);
+    if (root) spoor_clunk(root);
+    bool buried = sa_kill(b);
+    sa_maker_ends(who);                 // its namespace, and every entry with it
+    if (base) spoor_clunk(base);
+    if (mp)   spoor_clunk(mp);
+    if (x)    spoor_clunk(x);
+    if (off)  spoor_clunk(off);
+    srv_registry_reset();
+    TEST_ASSERT(up && dead && in && swapped && buried, "premise: a mount in the newer tree, then a root swap");
+    TEST_ASSERT(old_there, "the entry of the old session is reached from the new root");
+    TEST_ASSERT(new_there, "and so is what was mounted in the tree its paths go into");
+    TEST_ASSERT(off_gone, "CONTROL: an entry that no path reaches is dropped");
 }
 
 // ---- two at once make one session ----------------------------------------------------------------
@@ -276,8 +546,7 @@ void test_srv_again_two_paths_make_one_session(void) {
 void test_srv_again_a_lost_opening_passes_the_turn(void) {
     srv_registry_reset();
     struct sa_srv *a = &g_sa_s[0], *b = &g_sa_s[1];
-    static struct sa_srv g_sa_third;
-    struct sa_srv *c = &g_sa_third;
+    struct sa_srv *c = &g_sa_c;
     *c = (struct sa_srv){0};
     struct sa_walk *v = &g_sa_w[0], *w = &g_sa_w[1];
     *v = *w = (struct sa_walk){0};

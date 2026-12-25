@@ -527,6 +527,10 @@ rendez sleep per idle wait. The costs that matter are the memory bounds
 
 What an auditor attacks here:
 
+- **Who may take a dead server's place**: the same principal, the same kind of post and a 9P
+  service, never the walker itself. The mode check stands alone for a user's byte post, which
+  the connect gate lets anybody open (`srv_again.another_kind_of_post_is_refused`,
+  `srv_again.only_the_same_server_takes_the_place`).
 - **The connect gate (U)**: it is DEFAULT-DENY -- only the last line of
   `devsrv_srv_connect_authorized` consults a capability, so a byte-mode TCB
   service nobody considered is refused rather than admitted. `cap_posted` is

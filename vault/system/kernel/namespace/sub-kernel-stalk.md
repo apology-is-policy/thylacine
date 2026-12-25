@@ -981,6 +981,11 @@ resolve locally.
 Standing obligations for any change (the ARCH §25.4 POUNCE row is the
 authoritative audit-trigger copy):
 
+- **Each source that a path crosses is asked for its newer session, the covered member is
+  not.** `stalk_cross_src` has two such places, the first hop and each mount upon a mount
+  (`srv_again.a_mount_upon_a_mount_is_followed`). A replacement that would close a ring of
+  mounts ends the path with `ELOOP` and leaves the entry as it was
+  (`srv_again.a_ring_through_the_newer_tree_is_refused`).
 - **Every trail push, pop and restart moves the landed name with it.** A new
   push site without `stalk_name_push`, or a new re-anchor without setting
   `nm->base`, stores a cwd that names a different directory from the one the
