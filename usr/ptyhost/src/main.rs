@@ -1,8 +1,9 @@
 // /bin/ptyhost -- the PTY-4 native session host (thematic candidate: `den`,
 // held per PTY-DESIGN section 10).
 //
-// The first real consumer of the pty master side: mint a pts, host a program
-// (default `/bin/ut`) on the slave as its fd 0/1/2, and pump bytes between
+// The first real consumer of the pty master side: mint a pts, host the shell
+// on the slave as its fd 0/1/2 (a session, or `ut --run` for the program that
+// the arguments name), and pump bytes between
 // the OUTER terminal (this process's own fd 0/1 -- the console when run from
 // a console `ut`, or an outer pts when nested) and the master. This is the
 // mux's core mechanism -- mint / host / pump / relay is exactly what each
@@ -46,7 +47,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use libthyla_rs::{
-    env, t_burrow_attach, t_close, t_exit_group, t_putstr, t_read, t_thread_exit, t_wait_pid_for,
+    env, eprintln, t_burrow_attach, t_close, t_exit_group, t_read, t_thread_exit, t_wait_pid_for,
     t_write, thread,
 };
 use ptyhold::{HoldError, Master};
@@ -112,14 +113,12 @@ fn run() -> i64 {
         match core::str::from_utf8(a) {
             Ok(s) => argv.push(String::from(s)),
             Err(_) => {
-                t_putstr("ptyhost: non-utf8 argument\n");
+                eprintln!("ptyhost: non-utf8 argument");
                 return 2;
             }
         }
     }
-    if argv.is_empty() {
-        argv.push(String::from("/bin/ut"));
-    }
+    let argv = libhalcyon::tag::hosted(&argv, None);
 
     // 0. The Beacon tier this relay declares to the program it hosts
     //    (KAUA-TERM.md R1; H-4d): the inherited word iff this host's own
@@ -129,7 +128,9 @@ fn run() -> i64 {
     //    it. Written before the spawn: the app's env is a deep copy of ours.
     let tier = ptyhold::relayed_tier();
     if !ptyhold::declare_beacon(tier) {
-        t_putstr("ptyhost: /env/BEACON write failed (the hosted program inherits the caller's tier)\n");
+        eprintln!(
+            "ptyhost: /env/BEACON write failed (the hosted program inherits the caller's tier)"
+        );
     }
 
     // 1. Mint: the returned master fd IS this host's endpoint (ptyhold owns
@@ -137,15 +138,15 @@ fn run() -> i64 {
     let master = match Master::mint() {
         Ok(m) => m,
         Err(HoldError::Mint) => {
-            t_putstr("ptyhost: open(/dev/pts/ptmx) failed\n");
+            eprintln!("ptyhost: open(/dev/pts/ptmx) failed");
             return 2;
         }
         Err(HoldError::Fstat) => {
-            t_putstr("ptyhost: fstat(master) failed\n");
+            eprintln!("ptyhost: fstat(master) failed");
             return 2;
         }
         Err(HoldError::NotMaster) => {
-            t_putstr("ptyhost: ptmx qid is not a pts master\n");
+            eprintln!("ptyhost: ptmx qid is not a pts master");
             return 2;
         }
         Err(_) => return 2,
@@ -174,12 +175,12 @@ fn run() -> i64 {
     let child = match master.spawn_on_slave(&argv) {
         Ok(c) => c,
         Err(HoldError::OpenSlave) => {
-            t_putstr("ptyhost: open(slave) failed\n");
+            eprintln!("ptyhost: open(slave) failed");
             let _ = unsafe { t_close(mfd) };
             return 2;
         }
         Err(HoldError::Spawn) => {
-            t_putstr("ptyhost: spawn failed\n");
+            eprintln!("ptyhost: spawn failed");
             let _ = unsafe { t_close(mfd) };
             return 2;
         }
@@ -205,7 +206,7 @@ fn run() -> i64 {
         }
         .is_err()
     {
-        t_putstr("ptyhost: input pump spawn failed (output-only)\n");
+        eprintln!("ptyhost: input pump spawn failed (output-only)");
     }
 
     // 6. The output pump (master -> outer fd 1) on THIS thread: it ends

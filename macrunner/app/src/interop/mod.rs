@@ -7,6 +7,7 @@ mod line;
 mod locks;
 mod log;
 mod meter;
+mod numbers;
 mod shares;
 mod snarf;
 mod tree;

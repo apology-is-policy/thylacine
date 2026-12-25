@@ -35,8 +35,16 @@
 #define KIB 1024u
 
 static struct Spoor *g_end[2];
-static u8            g_out[HYPHA_MSG_MAX + 1];
-static u8            g_in[HYPHA_MSG_MAX + 1];
+
+// What a test sends and what it read. Kept for the life of the kernel, off its image.
+struct hy_buf {
+    u8 out[HYPHA_MSG_MAX + 1];
+    u8 in[HYPHA_MSG_MAX + 1];
+};
+static struct hy_buf *hy_buf(void) {
+    static void *slot;
+    return test_fixture(&slot, sizeof(struct hy_buf));
+}
 
 // Calls on an end wait only where a test says so: a mistake is an answer then, not a hang.
 static bool g_waits[2];
@@ -94,15 +102,15 @@ void test_hypha_keeps_message_boundaries(void) {
     for (u32 way = 0; way < 2; way++) {
         int tx = (int)way, rx = 1 - (int)way;
         for (u32 m = 0; m < 3; m++) {
-            hy_fill(g_out, m + 1, len[m]);
-            TEST_EXPECT_EQ(hy_send(tx, g_out, len[m]), (long)len[m], "a write sends the whole message");
+            hy_fill(hy_buf()->out, m + 1, len[m]);
+            TEST_EXPECT_EQ(hy_send(tx, hy_buf()->out, len[m]), (long)len[m], "a write sends the whole message");
         }
         for (u32 m = 0; m < 3; m++) {
-            long n = hy_recv(rx, g_in, sizeof(g_in));
+            long n = hy_recv(rx, hy_buf()->in, sizeof(hy_buf()->in));
             TEST_EXPECT_EQ(n, (long)len[m], "a read with room to spare returns one message, not two");
-            TEST_ASSERT(hy_same(g_in, m + 1, 0, len[m]), "with the bytes that were sent, in order");
+            TEST_ASSERT(hy_same(hy_buf()->in, m + 1, 0, len[m]), "with the bytes that were sent, in order");
         }
-        TEST_EXPECT_EQ(hy_recv(rx, g_in, 1), (long)-T_E_AGAIN, "and then the queue is empty");
+        TEST_EXPECT_EQ(hy_recv(rx, hy_buf()->in, 1), (long)-T_E_AGAIN, "and then the queue is empty");
     }
     hy_close(0);
     hy_close(1);
@@ -110,19 +118,19 @@ void test_hypha_keeps_message_boundaries(void) {
 
 void test_hypha_short_read_leaves_the_rest(void) {
     TEST_ASSERT(hy_make(0), "create");
-    hy_fill(g_out, 1, 100);
-    TEST_EXPECT_EQ(hy_send(0, g_out, 100), 100L, "send 100");
-    hy_fill(g_out, 2, 7);
-    TEST_EXPECT_EQ(hy_send(0, g_out, 7), 7L, "send 7");
+    hy_fill(hy_buf()->out, 1, 100);
+    TEST_EXPECT_EQ(hy_send(0, hy_buf()->out, 100), 100L, "send 100");
+    hy_fill(hy_buf()->out, 2, 7);
+    TEST_EXPECT_EQ(hy_send(0, hy_buf()->out, 7), 7L, "send 7");
 
     TEST_EXPECT_EQ(hy_first(1), (u64)100, "fstat reports the first message's length");
-    TEST_EXPECT_EQ(hy_recv(1, g_in, 30), 30L, "a small buffer takes its fill");
-    TEST_ASSERT(hy_same(g_in, 1, 0, 30), "the first 30 bytes");
+    TEST_EXPECT_EQ(hy_recv(1, hy_buf()->in, 30), 30L, "a small buffer takes its fill");
+    TEST_ASSERT(hy_same(hy_buf()->in, 1, 0, 30), "the first 30 bytes");
     TEST_EXPECT_EQ(hy_first(1), (u64)70, "fstat reports what is left of it");
-    TEST_EXPECT_EQ(hy_recv(1, g_in, 90), 70L, "the next read ends where the message ends");
-    TEST_ASSERT(hy_same(g_in, 1, 30, 70), "the rest, nothing cut off");
-    TEST_EXPECT_EQ(hy_recv(1, g_in, 90), 7L, "and only then the next message");
-    TEST_ASSERT(hy_same(g_in, 2, 0, 7), "whole");
+    TEST_EXPECT_EQ(hy_recv(1, hy_buf()->in, 90), 70L, "the next read ends where the message ends");
+    TEST_ASSERT(hy_same(hy_buf()->in, 1, 30, 70), "the rest, nothing cut off");
+    TEST_EXPECT_EQ(hy_recv(1, hy_buf()->in, 90), 7L, "and only then the next message");
+    TEST_ASSERT(hy_same(hy_buf()->in, 2, 0, 7), "whole");
     TEST_EXPECT_EQ(hy_first(1), (u64)0, "an empty queue has no first message");
     TEST_EXPECT_EQ(hy_first(0), (u64)0, "and the other direction never had one");
     hy_close(0);
@@ -131,13 +139,13 @@ void test_hypha_short_read_leaves_the_rest(void) {
 
 void test_hypha_empty_message_is_not_sent(void) {
     TEST_ASSERT(hy_make(0), "create");
-    TEST_EXPECT_EQ(hy_send(0, g_out, 0), 0L, "an empty write answers 0");
-    TEST_EXPECT_EQ(hy_recv(1, g_in, 8), (long)-T_E_AGAIN,
+    TEST_EXPECT_EQ(hy_send(0, hy_buf()->out, 0), 0L, "an empty write answers 0");
+    TEST_EXPECT_EQ(hy_recv(1, hy_buf()->in, 8), (long)-T_E_AGAIN,
                    "and sends nothing: a read of 0 bytes means the end, and only that");
     TEST_EXPECT_EQ((int)(hy_poll(1) & POLLIN), 0, "nor is there anything to read");
-    TEST_EXPECT_EQ(hy_send(0, g_out, 1), 1L, "control: one byte");
-    TEST_EXPECT_EQ(hy_recv(1, g_in, 0), 0L, "a read that asks for nothing takes nothing");
-    TEST_EXPECT_EQ(hy_recv(1, g_in, 8), 1L, "control: is a message");
+    TEST_EXPECT_EQ(hy_send(0, hy_buf()->out, 1), 1L, "control: one byte");
+    TEST_EXPECT_EQ(hy_recv(1, hy_buf()->in, 0), 0L, "a read that asks for nothing takes nothing");
+    TEST_EXPECT_EQ(hy_recv(1, hy_buf()->in, 8), 1L, "control: is a message");
     hy_close(0);
     hy_close(1);
 }
@@ -150,11 +158,11 @@ void test_hypha_ring_wraps_anywhere(void) {
     const u32 rounds = HYPHA_QUEUE_MIN + 3, n = 505;
     u32 bad = 0, sent = 0, taken = 0;
     for (u32 r = 0; r < rounds; r++) {
-        hy_fill(g_out, r, n);
-        if (hy_send(0, g_out, n) == (long)n) sent++;
+        hy_fill(hy_buf()->out, r, n);
+        if (hy_send(0, hy_buf()->out, n) == (long)n) sent++;
         if (r < 3) continue;                    // three messages always wait
         if (hy_first(1) != n) bad++;
-        if (hy_recv(1, g_in, sizeof(g_in)) != (long)n || !hy_same(g_in, r - 3, 0, n)) bad++;
+        if (hy_recv(1, hy_buf()->in, sizeof(hy_buf()->in)) != (long)n || !hy_same(hy_buf()->in, r - 3, 0, n)) bad++;
         else taken++;
     }
     hy_close(0);
@@ -190,12 +198,12 @@ void test_hypha_queue_sizes(void) {
         struct t_stat st;
         TEST_EXPECT_EQ(devhypha.stat_native(g_end[0], &st), 0, "fstat");
         TEST_EXPECT_EQ(st.blksize, ok[i].msg, "the block size is the largest message");
-        hy_fill(g_out, i, sizeof(g_out));
-        TEST_EXPECT_EQ(hy_send(0, g_out, ok[i].msg + 1), (long)-T_E_MSGSIZE, "one byte more is refused");
+        hy_fill(hy_buf()->out, i, sizeof(hy_buf()->out));
+        TEST_EXPECT_EQ(hy_send(0, hy_buf()->out, ok[i].msg + 1), (long)-T_E_MSGSIZE, "one byte more is refused");
         TEST_EXPECT_EQ(hy_first(1), (u64)0, "and nothing of it was sent");
-        TEST_EXPECT_EQ(hy_send(0, g_out, ok[i].msg), (long)ok[i].msg, "the largest is sent");
-        TEST_EXPECT_EQ(hy_recv(1, g_in, sizeof(g_in)), (long)ok[i].msg, "and read whole");
-        TEST_ASSERT(hy_same(g_in, i, 0, ok[i].msg), "every byte of it");
+        TEST_EXPECT_EQ(hy_send(0, hy_buf()->out, ok[i].msg), (long)ok[i].msg, "the largest is sent");
+        TEST_EXPECT_EQ(hy_recv(1, hy_buf()->in, sizeof(hy_buf()->in)), (long)ok[i].msg, "and read whole");
+        TEST_ASSERT(hy_same(hy_buf()->in, i, 0, ok[i].msg), "every byte of it");
         hy_close(0);
         hy_close(1);
     }
@@ -203,19 +211,19 @@ void test_hypha_queue_sizes(void) {
 
 void test_hypha_full_queue_refuses_whole_messages(void) {
     TEST_ASSERT(hy_make(HYPHA_QUEUE_MIN), "create the smallest: 4096 bytes, messages up to 2048");
-    TEST_EXPECT_EQ(hy_send(0, g_out, 2048), 2048L, "2052 bytes of the queue");
-    TEST_EXPECT_EQ(hy_send(0, g_out, 1900), 1900L, "3956");
-    TEST_EXPECT_EQ(hy_send(0, g_out, 137), (long)-T_E_AGAIN, "137 needs 141 of the 140 that are left");
-    TEST_EXPECT_EQ(hy_send(0, g_out, 100), 100L, "a smaller one fits");
-    TEST_EXPECT_EQ(hy_send(0, g_out, 32), 32L, "and one that fills it exactly");
-    TEST_EXPECT_EQ(hy_send(0, g_out, 1), (long)-T_E_AGAIN, "then nothing does");
-    TEST_EXPECT_EQ(hy_send(1, g_out, 2048), 2048L, "the other direction has its own queue");
-    TEST_EXPECT_EQ(hy_recv(1, g_in, sizeof(g_in)), 2048L, "read the first");
-    TEST_EXPECT_EQ(hy_recv(1, g_in, sizeof(g_in)), 1900L, "the second");
-    TEST_EXPECT_EQ(hy_recv(1, g_in, sizeof(g_in)), 100L, "the third");
-    TEST_EXPECT_EQ(hy_recv(1, g_in, sizeof(g_in)), 32L, "the last; the refused ones left no trace");
-    TEST_EXPECT_EQ(hy_recv(1, g_in, sizeof(g_in)), (long)-T_E_AGAIN, "nothing more");
-    TEST_EXPECT_EQ(hy_send(0, g_out, 2048), 2048L, "an emptied queue takes the largest message");
+    TEST_EXPECT_EQ(hy_send(0, hy_buf()->out, 2048), 2048L, "2052 bytes of the queue");
+    TEST_EXPECT_EQ(hy_send(0, hy_buf()->out, 1900), 1900L, "3956");
+    TEST_EXPECT_EQ(hy_send(0, hy_buf()->out, 137), (long)-T_E_AGAIN, "137 needs 141 of the 140 that are left");
+    TEST_EXPECT_EQ(hy_send(0, hy_buf()->out, 100), 100L, "a smaller one fits");
+    TEST_EXPECT_EQ(hy_send(0, hy_buf()->out, 32), 32L, "and one that fills it exactly");
+    TEST_EXPECT_EQ(hy_send(0, hy_buf()->out, 1), (long)-T_E_AGAIN, "then nothing does");
+    TEST_EXPECT_EQ(hy_send(1, hy_buf()->out, 2048), 2048L, "the other direction has its own queue");
+    TEST_EXPECT_EQ(hy_recv(1, hy_buf()->in, sizeof(hy_buf()->in)), 2048L, "read the first");
+    TEST_EXPECT_EQ(hy_recv(1, hy_buf()->in, sizeof(hy_buf()->in)), 1900L, "the second");
+    TEST_EXPECT_EQ(hy_recv(1, hy_buf()->in, sizeof(hy_buf()->in)), 100L, "the third");
+    TEST_EXPECT_EQ(hy_recv(1, hy_buf()->in, sizeof(hy_buf()->in)), 32L, "the last; the refused ones left no trace");
+    TEST_EXPECT_EQ(hy_recv(1, hy_buf()->in, sizeof(hy_buf()->in)), (long)-T_E_AGAIN, "nothing more");
+    TEST_EXPECT_EQ(hy_send(0, hy_buf()->out, 2048), 2048L, "an emptied queue takes the largest message");
     hy_close(0);
     hy_close(1);
 }
@@ -223,17 +231,17 @@ void test_hypha_full_queue_refuses_whole_messages(void) {
 void test_hypha_poll_states(void) {
     TEST_ASSERT(hy_make(HYPHA_QUEUE_MIN), "create");
     TEST_EXPECT_EQ((int)hy_poll(0), POLLOUT, "new: writable, nothing to read");
-    TEST_EXPECT_EQ(hy_send(0, g_out, 2045), 2045L, "2049 bytes: 2047 are left");
+    TEST_EXPECT_EQ(hy_send(0, hy_buf()->out, 2045), 2045L, "2049 bytes: 2047 are left");
     TEST_EXPECT_EQ((int)hy_poll(0), 0, "not writable: the largest message would not fit");
     TEST_EXPECT_EQ((int)hy_poll(1), POLLIN | POLLOUT, "the reader: a message, and its own way is free");
-    TEST_EXPECT_EQ(hy_send(0, g_out, 10), 10L, "though a small one still does");
-    TEST_EXPECT_EQ(hy_recv(1, g_in, 2000), 2000L, "a short read");
+    TEST_EXPECT_EQ(hy_send(0, hy_buf()->out, 10), 10L, "though a small one still does");
+    TEST_EXPECT_EQ(hy_recv(1, hy_buf()->in, 2000), 2000L, "a short read");
     TEST_EXPECT_EQ((int)hy_poll(0), POLLOUT, "frees room");
     TEST_EXPECT_EQ((int)devhypha.poll(g_end[1], POLLOUT, NULL), POLLOUT, "only what was asked for");
     hy_close(0);
     TEST_EXPECT_EQ((int)hy_poll(1), POLLIN | POLLOUT | POLLHUP, "closed with a message left: hung up, and both calls answer");
-    TEST_EXPECT_EQ(hy_recv(1, g_in, sizeof(g_in)), 45L, "the rest of the first");
-    TEST_EXPECT_EQ(hy_recv(1, g_in, sizeof(g_in)), 10L, "the second");
+    TEST_EXPECT_EQ(hy_recv(1, hy_buf()->in, sizeof(hy_buf()->in)), 45L, "the rest of the first");
+    TEST_EXPECT_EQ(hy_recv(1, hy_buf()->in, sizeof(hy_buf()->in)), 10L, "the second");
     TEST_EXPECT_EQ((int)devhypha.poll(g_end[1], POLLIN, NULL), POLLIN | POLLHUP, "and with none: a read answers the end");
     TEST_EXPECT_EQ((int)devhypha.poll(g_end[1], POLLOUT, NULL), POLLOUT | POLLHUP, "a send answers too, that nobody reads it");
     TEST_EXPECT_EQ((int)devhypha.poll(g_end[1], 0, NULL), POLLHUP, "the hang-up is told to who did not ask");
@@ -247,17 +255,17 @@ void test_hypha_poll_states(void) {
 void test_hypha_close_delivers_what_was_sent(void) {
     u64 made = hypha_total_allocated(), freed = hypha_total_freed();
     TEST_ASSERT(hy_make(0), "create");
-    TEST_EXPECT_EQ(hy_send(0, g_out, 9), 9L, "send 9");
-    TEST_EXPECT_EQ(hy_send(0, g_out, 4), 4L, "send 4");
-    TEST_EXPECT_EQ(hy_send(1, g_out, 6), 6L, "and 6 the other way, which nobody reads");
+    TEST_EXPECT_EQ(hy_send(0, hy_buf()->out, 9), 9L, "send 9");
+    TEST_EXPECT_EQ(hy_send(0, hy_buf()->out, 4), 4L, "send 4");
+    TEST_EXPECT_EQ(hy_send(1, hy_buf()->out, 6), 6L, "and 6 the other way, which nobody reads");
     hy_close(0);
-    TEST_EXPECT_EQ(hy_recv(1, g_in, 5), 5L, "what was sent before the close is still read");
-    TEST_EXPECT_EQ(hy_recv(1, g_in, 99), 4L, "to the end of the message");
-    TEST_EXPECT_EQ(hy_recv(1, g_in, 99), 4L, "and the next message");
-    TEST_EXPECT_EQ(hy_recv(1, g_in, 99), 0L, "then 0");
-    TEST_EXPECT_EQ(hy_recv(1, g_in, 99), 0L, "for good");
-    TEST_EXPECT_EQ(hy_send(1, g_out, 3), (long)-T_E_PIPE, "a write finds nobody: EPIPE");
-    TEST_EXPECT_EQ(hy_send(1, g_out, 0), 0L, "an empty one was never going to be sent");
+    TEST_EXPECT_EQ(hy_recv(1, hy_buf()->in, 5), 5L, "what was sent before the close is still read");
+    TEST_EXPECT_EQ(hy_recv(1, hy_buf()->in, 99), 4L, "to the end of the message");
+    TEST_EXPECT_EQ(hy_recv(1, hy_buf()->in, 99), 4L, "and the next message");
+    TEST_EXPECT_EQ(hy_recv(1, hy_buf()->in, 99), 0L, "then 0");
+    TEST_EXPECT_EQ(hy_recv(1, hy_buf()->in, 99), 0L, "for good");
+    TEST_EXPECT_EQ(hy_send(1, hy_buf()->out, 3), (long)-T_E_PIPE, "a write finds nobody: EPIPE");
+    TEST_EXPECT_EQ(hy_send(1, hy_buf()->out, 0), 0L, "an empty one was never going to be sent");
     TEST_EXPECT_EQ(hypha_total_freed(), freed, "one end keeps the hypha");
     hy_close(1);
     TEST_EXPECT_EQ(hypha_total_allocated(), made + 1, "one was made");
@@ -330,22 +338,22 @@ void test_hypha_queues_come_out_of_the_pool(void) {
 // Spoor, and gives its queue back there and then.
 void test_hypha_last_descriptor_ends_it(void) {
     TEST_ASSERT(hy_make(HYPHA_QUEUE_MAX), "create");
-    TEST_EXPECT_EQ(hy_send(0, g_out, 9), 9L, "sent before the close");
-    TEST_EXPECT_EQ(hy_send(1, g_out, 6), 6L, "and one that nobody will read");
+    TEST_EXPECT_EQ(hy_send(0, hy_buf()->out, 9), 9L, "sent before the close");
+    TEST_EXPECT_EQ(hy_send(1, hy_buf()->out, 6), 6L, "and one that nobody will read");
     u64 pages = test_free_pages_settled();
     TEST_EXPECT_EQ(devhypha.fd_close(g_end[0], false), 0, "the last descriptor closes");
     u64 back = test_free_pages_settled() - pages;
-    TEST_EXPECT_EQ(hy_recv(0, g_in, 64), (long)-T_E_BADF, "a read through it: EBADF, not the end of the messages");
-    TEST_EXPECT_EQ(hy_send(0, g_out, 3), (long)-T_E_BADF, "a write: EBADF");
+    TEST_EXPECT_EQ(hy_recv(0, hy_buf()->in, 64), (long)-T_E_BADF, "a read through it: EBADF, not the end of the messages");
+    TEST_EXPECT_EQ(hy_send(0, hy_buf()->out, 3), (long)-T_E_BADF, "a write: EBADF");
     TEST_EXPECT_EQ((int)hy_poll(0), POLLNVAL, "a poll: no such descriptor");
     TEST_EXPECT_EQ(hy_first(0), (u64)0, "and it has no first message");
-    TEST_EXPECT_EQ(hy_send(1, g_out, 3), (long)-T_E_PIPE, "the other end finds nobody");
+    TEST_EXPECT_EQ(hy_send(1, hy_buf()->out, 3), (long)-T_E_PIPE, "the other end finds nobody");
     TEST_EXPECT_EQ((int)hy_poll(1), POLLIN | POLLOUT | POLLHUP, "and is told, with the message still there");
-    TEST_EXPECT_EQ(hy_recv(1, g_in, 64), 9L, "which it reads");
-    TEST_EXPECT_EQ(hy_recv(1, g_in, 64), 0L, "then 0");
+    TEST_EXPECT_EQ(hy_recv(1, hy_buf()->in, 64), 9L, "which it reads");
+    TEST_EXPECT_EQ(hy_recv(1, hy_buf()->in, 64), 0L, "then 0");
     TEST_EXPECT_EQ(devhypha.fd_close(g_end[0], false), 0, "a second close does nothing");
     hy_close(0);
-    TEST_EXPECT_EQ(hy_recv(1, g_in, 64), 0L, "nor does the Spoor's end");
+    TEST_EXPECT_EQ(hy_recv(1, hy_buf()->in, 64), 0L, "nor does the Spoor's end");
     hy_close(1);
     TEST_EXPECT_EQ(back, (u64)(HYPHA_QUEUE_MAX / PAGE_SIZE), "its own queue went back, the other's did not");
 }
@@ -444,10 +452,10 @@ static bool hy_reap(u32 i) {
 
 // Fill the queue end 1 reads: two messages, 2048 and 2040, and 0 bytes left.
 static bool hy_fill_queue(void) {
-    hy_fill(g_out, 1, 2048);
-    if (hy_send(0, g_out, 2048) != 2048) return false;
-    hy_fill(g_out, 2, 2040);
-    return hy_send(0, g_out, 2040) == 2040;
+    hy_fill(hy_buf()->out, 1, 2048);
+    if (hy_send(0, hy_buf()->out, 2048) != 2048) return false;
+    hy_fill(hy_buf()->out, 2, 2040);
+    return hy_send(0, hy_buf()->out, 2040) == 2040;
 }
 
 void test_hypha_blocking_message_wakes_reader(void) {
@@ -455,8 +463,8 @@ void test_hypha_blocking_message_wakes_reader(void) {
     TEST_ASSERT(hy_block(0, 1, false, 2048), "a reader sleeps on the empty queue");
     TEST_EXPECT_EQ(hypha_hooks_for_test(g_end[1]), 1u, "with one hook on its own end");
     TEST_EXPECT_EQ(hypha_hooks_for_test(g_end[0]), 0u, "and none on the other");
-    hy_fill(g_out, 3, 40);
-    TEST_EXPECT_EQ(hy_send(0, g_out, 40), 40L, "a message arrives");
+    hy_fill(hy_buf()->out, 3, 40);
+    TEST_EXPECT_EQ(hy_send(0, hy_buf()->out, 40), 40L, "a message arrives");
     TEST_ASSERT(hy_returned(0), "the reader wakes");
     TEST_EXPECT_EQ(hy_rc(0), 40L, "with it");
     TEST_ASSERT(hy_same(g_hy_call[0].buf, 3, 0, 40), "whole");
@@ -472,14 +480,14 @@ void test_hypha_blocking_short_read_wakes_writer(void) {
     TEST_ASSERT(hy_make_blocking(), "create");
     TEST_ASSERT(hy_fill_queue(), "the queue is full");
     TEST_ASSERT(hy_block(0, 0, true, 100), "a writer of 100 bytes sleeps");
-    TEST_EXPECT_EQ(hy_recv(1, g_in, 200), 200L, "a short read frees 204 bytes, and finishes nothing");
+    TEST_EXPECT_EQ(hy_recv(1, hy_buf()->in, 200), 200L, "a short read frees 204 bytes, and finishes nothing");
     TEST_ASSERT(hy_returned(0), "the writer wakes");
     TEST_EXPECT_EQ(hy_rc(0), 100L, "and sends the whole of it");
-    TEST_EXPECT_EQ(hy_recv(1, g_in, 2048), 1848L, "the rest of the first message is untouched");
-    TEST_ASSERT(hy_same(g_in, 1, 200, 1848), "in order");
-    TEST_EXPECT_EQ(hy_recv(1, g_in, 2048), 2040L, "the second");
-    TEST_EXPECT_EQ(hy_recv(1, g_in, 2048), 100L, "and the writer's, behind them");
-    TEST_ASSERT(hy_same(g_in, 100, 0, 100), "whole");
+    TEST_EXPECT_EQ(hy_recv(1, hy_buf()->in, 2048), 1848L, "the rest of the first message is untouched");
+    TEST_ASSERT(hy_same(hy_buf()->in, 1, 200, 1848), "in order");
+    TEST_EXPECT_EQ(hy_recv(1, hy_buf()->in, 2048), 2040L, "the second");
+    TEST_EXPECT_EQ(hy_recv(1, hy_buf()->in, 2048), 100L, "and the writer's, behind them");
+    TEST_ASSERT(hy_same(hy_buf()->in, 100, 0, 100), "whole");
     if (!hy_reap(0)) return;
     hy_close(0);
     hy_close(1);
@@ -493,11 +501,11 @@ void test_hypha_blocking_wakes_the_writer_that_fits(void) {
     TEST_ASSERT(hy_fill_queue(), "the queue is full");
     TEST_ASSERT(hy_block(0, 0, true, 100), "a small writer sleeps");
     TEST_ASSERT(hy_block(1, 0, true, 2048), "and after it a large one");
-    TEST_EXPECT_EQ(hy_recv(1, g_in, 200), 200L, "room for the small one alone");
+    TEST_EXPECT_EQ(hy_recv(1, hy_buf()->in, 200), 200L, "room for the small one alone");
     bool small = hy_returned(0);
     TEST_YIELD_UNTIL_SOFT(test_dying_parked(&g_hy_slot[1]));
     bool large_waits = test_dying_parked(&g_hy_slot[1]) && hy_rc(1) == HY_PENDING;
-    long a = hy_recv(1, g_in, 2048), b = hy_recv(1, g_in, 2048);
+    long a = hy_recv(1, hy_buf()->in, 2048), b = hy_recv(1, hy_buf()->in, 2048);
     bool large = hy_returned(1);
     TEST_ASSERT(small, "the small writer wakes");
     TEST_EXPECT_EQ(hy_rc(0), 100L, "and sends");
@@ -549,10 +557,10 @@ void test_hypha_blocking_kill_ends_the_wait(void) {
     TEST_EXPECT_EQ(hy_rc(0), -1L, "the write, to unwind");
     TEST_EXPECT_EQ(hy_rc(1), -1L, "the read too");
     TEST_EXPECT_EQ(hypha_hooks_for_test(g_end[0]), 0u, "no hook is left on the end");
-    TEST_EXPECT_EQ(hy_recv(1, g_in, 2048), 2048L, "the queue is as it was: the first message");
-    TEST_EXPECT_EQ(hy_recv(1, g_in, 2048), 2040L, "the second");
+    TEST_EXPECT_EQ(hy_recv(1, hy_buf()->in, 2048), 2048L, "the queue is as it was: the first message");
+    TEST_EXPECT_EQ(hy_recv(1, hy_buf()->in, 2048), 2040L, "the second");
     hy_waits(1, false);
-    TEST_EXPECT_EQ(hy_recv(1, g_in, 2048), (long)-T_E_AGAIN, "and nothing of the killed writer's");
+    TEST_EXPECT_EQ(hy_recv(1, hy_buf()->in, 2048), (long)-T_E_AGAIN, "and nothing of the killed writer's");
     if (!hy_reap(0) || !hy_reap(1)) return;
     hy_close(0);
     hy_close(1);
@@ -628,9 +636,9 @@ void test_hypha_blocking_close_ends_calls_inside(void) {
     TEST_EXPECT_EQ(hy_rc(0), (long)-T_E_BADF, "the read: the descriptor is gone");
     TEST_EXPECT_EQ(hy_rc(1), (long)-T_E_BADF, "the write too, and it sent nothing");
     TEST_EXPECT_EQ(hypha_hooks_for_test(g_end[0]), 0u, "with their hooks off the list");
-    TEST_EXPECT_EQ(hy_recv(1, g_in, 2048), 2048L, "the other end still reads what was sent");
-    TEST_EXPECT_EQ(hy_recv(1, g_in, 2048), 2040L, "all of it");
-    TEST_EXPECT_EQ(hy_recv(1, g_in, 2048), 0L, "then the end, though a Spoor is left");
+    TEST_EXPECT_EQ(hy_recv(1, hy_buf()->in, 2048), 2048L, "the other end still reads what was sent");
+    TEST_EXPECT_EQ(hy_recv(1, hy_buf()->in, 2048), 2040L, "all of it");
+    TEST_EXPECT_EQ(hy_recv(1, hy_buf()->in, 2048), 0L, "then the end, though a Spoor is left");
     if (!hy_reap(0) || !hy_reap(1)) return;
     hy_close(0);
     hy_close(1);
@@ -640,19 +648,19 @@ void test_hypha_blocking_close_ends_calls_inside(void) {
 // caller's wait with EINTR and nothing moved; a native caller's rides it out.
 static long caught_hypha_read(void *arg) {
     (void)arg;
-    return hy_recv(1, g_in, 64);
+    return hy_recv(1, hy_buf()->in, 64);
 }
 static void caught_hypha_feed(void *arg) {
     (void)arg;
-    (void)hy_send(0, g_out, 3);
+    (void)hy_send(0, hy_buf()->out, 3);
 }
 static long caught_hypha_write(void *arg) {
     (void)arg;
-    return hy_send(0, g_out, 100);
+    return hy_send(0, hy_buf()->out, 100);
 }
 static void caught_hypha_drain(void *arg) {
     (void)arg;
-    (void)hy_recv(1, g_in, 2048);
+    (void)hy_recv(1, hy_buf()->in, 2048);
 }
 
 void test_hypha_blocking_caught_note_ends_the_wait(void) {
@@ -673,9 +681,9 @@ void test_hypha_blocking_caught_note_ends_the_wait(void) {
         test_fail("a leg never returned");
         return;
     }
-    long a = hy_recv(1, g_in, 2048), b = hy_recv(1, g_in, 2048);
+    long a = hy_recv(1, hy_buf()->in, 2048), b = hy_recv(1, hy_buf()->in, 2048);
     hy_close(0);
-    long c = hy_recv(1, g_in, 2048);
+    long c = hy_recv(1, hy_buf()->in, 2048);
     hy_close(1);
 
     TEST_ASSERT(rd.parked && rd.posted && rd.on_post, "a caught note ends a Linux read");
@@ -703,10 +711,10 @@ void test_hypha_end_waits(const struct test_dying *d) {
     for (int i = 0; i < 2; i++) {
         if (!g_end[i]) continue;
         hy_waits(i, false);
-        while (hy_recv(i, g_in, sizeof(g_in)) > 0) { }
+        while (hy_recv(i, hy_buf()->in, sizeof(hy_buf()->in)) > 0) { }
         if (g_end[1 - i]) {
             hy_waits(1 - i, false);
-            (void)hy_send(1 - i, g_out, 1);
+            (void)hy_send(1 - i, hy_buf()->out, 1);
         }
     }
 }
@@ -1412,8 +1420,8 @@ static void hv_child(void *arg) {
     if (handle_set_nonblock(self, e[1], true) != 0 || handle_set_nonblock(self, rd, true) != 0 ||
         handle_set_nonblock(self, wr, true) != 0) exits("fixture");
     const u64 u = (u64)va, d = u + HV_DATA;
-    hy_fill(g_out, 9, 3000);
-    if (uaccess_copy_out(d, g_out, 3000) != 0) exits("fixture");
+    hy_fill(hy_buf()->out, 9, 3000);
+    if (uaccess_copy_out(d, hy_buf()->out, 3000) != 0) exits("fixture");
     self->phenotype = PHENO_LINUX;
 
     // Three entries, one of them empty, make one message.
@@ -1421,49 +1429,49 @@ static void hv_child(void *arg) {
     hv_entry(1, 0, 0);
     hv_entry(2, d + 1000, 2000);
     hs_note(hv_call(VIV_LINUX_WRITEV, e[0], u, 3));             // 0
-    hs_note(sys_read_for_proc(self, e[1], g_in, sizeof(g_in))); // 1
-    hs_note(hy_same(g_in, 9, 0, 3000));                         // 2
+    hs_note(sys_read_for_proc(self, e[1], hy_buf()->in, sizeof(hy_buf()->in))); // 1
+    hs_note(hy_same(hy_buf()->in, 9, 0, 3000));                         // 2
 
     // One message fills the first entry exactly; a second one waits.
-    hs_note(sys_write_for_proc(self, e[0], g_out, 100));        // 3
-    hs_note(sys_write_for_proc(self, e[0], g_out + 100, 50));   // 4
+    hs_note(sys_write_for_proc(self, e[0], hy_buf()->out, 100));        // 3
+    hs_note(sys_write_for_proc(self, e[0], hy_buf()->out + 100, 50));   // 4
     hv_entry(0, d + 8000, 100);
     hv_entry(1, d + 9000, 100);
     hs_note(hv_call(VIV_LINUX_READV, e[1], u, 2));              // 5
-    hs_note(sys_read_for_proc(self, e[1], g_in, sizeof(g_in))); // 6
+    hs_note(sys_read_for_proc(self, e[1], hy_buf()->in, sizeof(hy_buf()->in))); // 6
 
     // One message over two entries.
-    hs_note(sys_write_for_proc(self, e[0], g_out, 150));        // 7
+    hs_note(sys_write_for_proc(self, e[0], hy_buf()->out, 150));        // 7
     hs_note(hv_call(VIV_LINUX_READV, e[1], u, 2));              // 8
-    bool landed = uaccess_copy_in(g_in, d + 8000, 100) == 0 && hy_same(g_in, 9, 0, 100) &&
-                  uaccess_copy_in(g_in, d + 9000, 50) == 0 && hy_same(g_in, 9, 100, 50);
+    bool landed = uaccess_copy_in(hy_buf()->in, d + 8000, 100) == 0 && hy_same(hy_buf()->in, 9, 0, 100) &&
+                  uaccess_copy_in(hy_buf()->in, d + 9000, 50) == 0 && hy_same(hy_buf()->in, 9, 100, 50);
     hs_note(landed);                                            // 9
 
     // An address that does not answer: nothing is sent.
     hv_entry(0, d, 100);
     hv_entry(1, u + 256 * KIB + (1ull << 30), 100);
     hs_note(hv_call(VIV_LINUX_WRITEV, e[0], u, 2));             // 10
-    hs_note(sys_read_for_proc(self, e[1], g_in, sizeof(g_in))); // 11
+    hs_note(sys_read_for_proc(self, e[1], hy_buf()->in, sizeof(hy_buf()->in))); // 11
     // Longer than any message, and than the staging buffer.
     hv_entry(0, d, 100 * KIB);
     hv_entry(1, d, 100 * KIB);
     hs_note(hv_call(VIV_LINUX_WRITEV, e[0], u, 2));             // 12
 
     // A pipe holds what the first entry asks for and no more: that is the answer.
-    hs_note(sys_write_for_proc(self, wr, g_out, 100));          // 13
+    hs_note(sys_write_for_proc(self, wr, hy_buf()->out, 100));          // 13
     hv_entry(0, d + 8000, 100);
     hv_entry(1, d + 9000, 100);
     if (handle_set_nonblock(self, rd, false) != 0) exits("fixture");
     hs_note(hv_call(VIV_LINUX_READV, rd, u, 2));                // 14
     if (handle_set_nonblock(self, rd, true) != 0) exits("fixture");
     // 1000 bytes are free: 600 and 600 go together or not at all.
-    hs_note(sys_write_for_proc(self, wr, g_out, 3096));         // 15
+    hs_note(sys_write_for_proc(self, wr, hy_buf()->out, 3096));         // 15
     hv_entry(0, d, 600);
     hv_entry(1, d, 600);
     hs_note(hv_call(VIV_LINUX_WRITEV, wr, u, 2));               // 16
-    hs_note(sys_read_for_proc(self, rd, g_in, sizeof(g_in)));   // 17
+    hs_note(sys_read_for_proc(self, rd, hy_buf()->in, sizeof(hy_buf()->in)));   // 17
     hs_note(hv_call(VIV_LINUX_WRITEV, wr, u, 2));               // 18
-    hs_note(sys_read_for_proc(self, rd, g_in, sizeof(g_in)));   // 19
+    hs_note(sys_read_for_proc(self, rd, hy_buf()->in, sizeof(hy_buf()->in)));   // 19
 
     // The domain is judged first, and an empty call still looks the file up.
     hs_note(hv_call(VIV_LINUX_WRITEV, 900, u, 2));              // 20
@@ -1473,7 +1481,7 @@ static void hv_child(void *arg) {
     hs_note(hs_call(VIV_LINUX_READV, (u64)rd, u, VIV_UIO_MAXIOV + 1)); // 23
 
     // No kernel buffer for more than 4 KiB: a message is refused, never cut.
-    hs_note(sys_write_for_proc(self, e[0], g_out, 150));        // 24
+    hs_note(sys_write_for_proc(self, e[0], hy_buf()->out, 150));        // 24
     self->principal_id = 0x1234u;
     if (!hs_room_end(self)) exits("fixture");
     hv_entry(0, d, 5000);
@@ -1495,10 +1503,10 @@ static void hv_child(void *arg) {
         (void)handle_close(self, h);
     }
     hs_room_back(self);
-    hs_note(sys_read_for_proc(self, e[1], g_in, sizeof(g_in))); // 29
-    hs_note(sys_read_for_proc(self, e[1], g_in, sizeof(g_in))); // 30
+    hs_note(sys_read_for_proc(self, e[1], hy_buf()->in, sizeof(hy_buf()->in))); // 29
+    hs_note(sys_read_for_proc(self, e[1], hy_buf()->in, sizeof(hy_buf()->in))); // 30
     hs_note(hv_call(VIV_LINUX_WRITEV, e[0], u, 2));             // 31
-    hs_note(sys_read_for_proc(self, e[1], g_in, sizeof(g_in))); // 32
+    hs_note(sys_read_for_proc(self, e[1], hy_buf()->in, sizeof(hy_buf()->in))); // 32
     for (u32 i = 0; i < 2; i++) {
         hs_note(full[i]);                                       // 33, 35
         hs_note(reads[i]);                                      // 34, 36

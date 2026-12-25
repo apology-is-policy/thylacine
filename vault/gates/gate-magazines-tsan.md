@@ -27,6 +27,12 @@ empties the sets for everybody, and one of the three mutants then went unseen. T
 pauses for a random time before its lock, for the windows are a few instructions wide. `alloc_pages` and `free_pages` are
 re-stated in the fixture for them, not extracted.
 
+Those refusals came by chance of the threads' order, and one gate run beside seven other drivers
+met none for a planted fault (2026-12-25; with 24 copies at once 12 runs of 48). So three scenes
+come first, played by one thread for all CPUs: pages parked on a peer, a page freed between a last
+try's drain and its look at the zone, a peer's refill in the same place. Each fault is refused in
+its own scene, every time, and the driver asks for that count.
+
 ## What it has and has not caught
 
 Its predecessor, the operator-directed double of 2026-10-07

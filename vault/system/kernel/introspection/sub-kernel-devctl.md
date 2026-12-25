@@ -109,7 +109,7 @@ exception to three rules of this Dev:
   the refusal comes from `devctl_open_errno`, which `spoor_open_errno` ([[sub-kernel-dev]])
   asks; it goes by the leaf and knows no cause for any other, so a leaf that begins to
   refuse opens has to name its own;
-- an open for writing by a holder of `CAP_POWER` is counted. The Spoor's `aux` is then a
+- an open for writing by a holder of `CAP_POWER` that no closing of the sessions ends is counted. The Spoor's `aux` is then a
   tag's address, and the last close, which knows it from a `/ctl/procs` snapshot by that
   address, uncounts it;
 - its `.poll` waits. Every other leaf is always ready, as a plain file is.

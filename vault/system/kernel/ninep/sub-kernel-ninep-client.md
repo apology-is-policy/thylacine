@@ -909,6 +909,10 @@ A retired closer kthread commits `THREAD_EXITING` through
 `thread_kthread_retire` (under kproc's thread lock, [[lock-proc-threads]]) with
 IRQs masked to its final switch, before the idle closer reaps it.
 
+`p9_closer_jobs_left` is the number of close jobs queued and not finished, counted under the closer's own
+lock. The end of the machine waits for them ([[sub-kernel-power]]): each is the last write of a program
+that is gone.
+
 The discipline lives in [[lock-9p-client-c-lock]]; load-bearing here:
 
 - `c->lock` is NEVER held across the blocking recv or any sleep.

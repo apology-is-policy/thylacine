@@ -700,14 +700,18 @@ As built (2026-12-23):
   last line QEMU said and Restart. Quit works while a sheet is up.
 - **The guest's console and QEMU's words are kept** in `~/Library/Logs/Thylacine`
   (`console.log`, `machine.log`), each under 4 MiB with one older file, readable by their
-  owner alone. An app that is started beside another one has its own (`console-2.log`). A run
+  owner alone. With `thylacine.display=gpu` the first holds the guest's log, which the screen does
+  not show (`DISPLAY-MODES.md` 3.5), and of what programs write to the console only what comes before
+  the first picture, the first login's prompt among it. An app that is started beside another one has its own (`console-2.log`). A run
   has files of its own once its display is there: the words of a start that failed are added
   to the last run's, so that trying again does not push out what a crash said. No log is
   worth a machine: one that cannot be made or written is said once on the standard error, and
   tried again. Nothing on the serial port is trusted: the machine has no serial SAK.
-- **Quit is still a power cut**: the monitor's `quit`, after which QEMU closes its disks.
-  The guest is asked first when votes M12 and M16 are built (4.4). SIGTERM, SIGINT and
-  SIGHUP are a Quit.
+- **Quit shuts the guest down** (4.4), whoever asks: the menu, the Dock, the end of the Mac's
+  session, SIGTERM, SIGINT and SIGHUP, and a closed window, which stays until the machine has
+  ended. The machine's power is cut instead, by the monitor's `quit`, after which QEMU closes its
+  disks: where the guest does not run (it is paused, or has ended), where a person says so, at a
+  second signal, and at the end of a test's timed run.
 
 ### 4.2 Display path
 
@@ -1128,15 +1132,36 @@ press reaches the device tree's `gpio-keys` node, `KEY_POWER` on the PL061
 
 - A new guest power-key driver, warden-bound to the PL061, turns the press into an orderly
   shutdown. Power control therefore rides no interop file and needs no interop line.
-- The shutdown is Plan 9's (vote M16). The driver starts `fshalt`, a userspace program that
-  stops the services, syncs and halts stratumd, then writes `off` to a kernel control file,
+- The shutdown is Plan 9's (vote M16). The driver carries it through itself (vote M131): it
+  ends every login session (vote M125), syncs and halts stratumd, then writes `off` to a kernel control file,
   `/ctl/power`. `off` powers the machine off (PSCI `SYSTEM_OFF`) and `reboot` restarts it
   (PSCI `SYSTEM_RESET`). The file opens for writing to the host owner, as Plan 9's
-  `/dev/reboot` does, and to a holder of `CAP_POWER`, a right of its own for the driver and
-  `fshalt` (vote M124). `docs/POWER-DESIGN.md` has all of it, and in its section 9 what is
-  still open.
+  `/dev/reboot` does, and to a holder of `CAP_POWER`, a right of its own for the driver (vote
+  M124). A person at a shell gets it with `imperium power` and runs `fshalt` (vote M132).
+  `docs/POWER-DESIGN.md` has all of it.
+  A program's unsaved work is lost, as at a logout. The app's Quit says nothing of it.
 - If the guest has not powered off within a bound the app chooses, the app asks the person
   before it stops QEMU.
+
+The app's side:
+
+- `applicationShouldTerminate` presses the button and answers `terminateLater`; the end of the
+  machine, by QEMU's word `guest-shutdown` or any other, gives the answer. The window's title
+  says "shutting down".
+- The bound is 20 seconds. Then a sheet asks: Keep Waiting, which waits as long again, or Power Off. A
+  second Quit brings the question at once. A run that has nobody to ask cuts the power.
+- A guest that cannot save says why on its console, and what the next press of its button does: it tries
+  again, and if that fails too it switches off without the save (POWER-DESIGN 5). That is a person's to
+  decide, so waiting presses nothing. The app looks at the guest's console once a second from the press on.
+  When the guest has said what the button does, the sheet comes at once, has the guest's reason and that
+  line, and offers Press Power Button or Power Off.
+- While `terminateLater` stands, AppKit takes a second `terminate:` for the answer yes, and asks
+  nobody (seen on macOS 27.2). So the application object holds that one back. A second quit event,
+  the Dock's or a logout's, is dropped by AppKit itself.
+- The wait is a run loop inside the call to `terminate:`. The main queue is served in it only if
+  the call did not come from the main queue, so a signal's Quit goes through the run loop.
+- A press before the guest is up is kept by the machine and carried out when the start is over
+  (`docs/POWER-DESIGN.md` 7), so a Quit during a start may bring the question.
 
 **Not in version 1:** `display/` (virtio-gpu already carries the size and the scale), `power`,
 `time` and `open`. Each would be an addition. Suspend's clock resync (M-10) and the Dock's
@@ -1408,7 +1433,7 @@ Size: section 3.6 P4.
   app's CoreAudio output unit so volume/device selection is the app's (F8).
 - Time: `-rtc base=utc,clock=host`; after a host resume the app writes `/mnt/mac/time` and
   raises an event the guest uses to step its clock (D7, M-10).
-- Power: app menu Shut Down -> QMP `system_powerdown` (the guest's PSCI path); guest-
+- Power: Quit -> QMP `system_powerdown` (4.4); guest-
   initiated shutdown -> QEMU exits -> XPC invalidation -> the window closes cleanly. Sleep
   ahead: `NSWorkspace.willSleepNotification` -> `/mnt/mac/power` event -> guest flushes;
   resume -> time resync.
@@ -1494,7 +1519,7 @@ to print the ID registers from a scratch vCPU); it costs seconds per machine.
   tablet input, fullscreen, menus; the helper an XPC service from the start (vote M1). A3: resize + HiDPI via SetUIInfo (A3a, the app tells the size; A3b, the guest takes a mode for any size told and follows a change: B5 as built). A4: the
   virtio-serial guest driver posting `/srv/mac`, newns's mount at `/mnt/mac` (vote M13), the
   app's 9P server with `snarf` and one shared folder under `folders/` (votes M5, M10, M11),
-  and the power-key driver that Quit presses, with fshalt and the power control file
+  and the power-key driver that Quit presses, with the power control file
   (votes M12, M16). A5: packaging -- ad-hoc signed
   bundle, DMG, the Open Anyway walkthrough; the first run makes the system. Exit: a stranger installs
   it from the DMG and uses Halcyon for an hour, retina-crisp, copy/paste both ways.
@@ -1784,7 +1809,9 @@ overturn any of them.
 | F21 the session's mount | login starts every session program through newns, spawned as the user; newns opens `/srv/mac`, so the attach carries the user, mounts it at `/mnt/mac`, then execs the session program in place (4.4). It replaces F18's "login mounts it" | vote M13 (2026-11-14) | ut and halcyond each mounting it first; a kernel attach flag letting a CAP_SET_IDENTITY holder stamp a chosen principal |
 | F22 a read-only folder's refusal | the app answers EROFS and reports the folder's modes without write; the guest's kernel, which checks modes, refuses an ordinary user's change with EACCES before the app sees it; EROFS answers what the kernel passes on (4.4) | vote M14 (2026-11-14) | the app keeping the write bits, so every change reaches it and answers EROFS; a read-only mount flag in the guest |
 | F23 a move across devices | the kernel answers EXDEV for a rename between two devices, and `mv` copies and removes; libthyla-rs names EROFS, EXDEV, EFBIG and ENAMETOOLONG (`docs/ERRORS.md` rows, with the change) | vote M15 (2026-11-14) | the names only; leaving EINVAL and the bare numbers |
-| F24 power-off | a kernel control file only the host owner can open (`off` -> PSCI `SYSTEM_OFF`, `reboot` -> `SYSTEM_RESET`), written by a userspace `fshalt` after it stops the services and halts stratumd; the power-key driver starts fshalt (4.4) | vote M16 (2026-11-14) | a power syscall; the key driver sending a note to the service supervisor |
+| F24 power-off | a kernel control file only the host owner can open (`off` -> PSCI `SYSTEM_OFF`, `reboot` -> `SYSTEM_RESET`), written in userspace after the sessions are ended and stratumd is halted; the power-key driver does all of it itself (4.4) | votes M16 (2026-11-14), M131 (2026-12-25) | a power syscall; the key driver sending a note to the service supervisor |
+| F25 who may power off | a fork-grantable right of its own, `CAP_POWER` (bit 15), for the power-key driver, beside `CAP_HOSTOWNER`; an imperium may confer it (`docs/POWER-DESIGN.md` 2) | votes M124 (2026-12-24), M132 (2026-12-25) | the host owner alone, which no program that the system starts can be; every process of the system's identity |
+| F26 the sessions at Quit | every login session ends first, and with it every program of a user's; unsaved work is lost, as at a logout (`docs/POWER-DESIGN.md` 4) | vote M125 (2026-12-24) | no session is ended: what a program has not closed or synced is lost; login ending its own session, a third axis on the kill gate |
 | F17 capturing the pointer | the person's chord, Control-Command-G, now; a surface's own request once the guest can reach the app (4.2, 4.4) | aux, 2026-11-12, under the 2026-09-01 authorization | capture on a click or on full screen; a chord of modifiers alone; motion straight from the device |
 
 ## 12. What was not read, and what is UNVERIFIED

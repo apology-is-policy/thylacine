@@ -40,7 +40,7 @@ use libthyla_rs::env;
 use libthyla_rs::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
 use libthyla_rs::thread;
 use libthyla_rs::time::Instant;
-use libthyla_rs::{t_burrow_attach, t_exits, t_putstr};
+use libthyla_rs::{eprintln, io, println, t_burrow_attach, t_exits};
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes128Gcm, Key, Nonce};
@@ -91,12 +91,12 @@ impl libthyla_rs::io::Read for M4Stream {
     fn read(&mut self, buf: &mut [u8]) -> libthyla_rs::err::Result<usize> {
         let r = self.sock.read(buf);
         if !matches!(r, Ok(n) if n != 0) {
-            t_putstr(&format!(
-                "tlsperf M4 {} iteration {} read: {:?}\n",
+            eprintln!(
+                "tlsperf M4 {} iteration {} read: {:?}",
                 self.role,
                 self.iteration + 1,
                 r
-            ));
+            );
         }
         r
     }
@@ -105,12 +105,12 @@ impl libthyla_rs::io::Write for M4Stream {
     fn write(&mut self, buf: &[u8]) -> libthyla_rs::err::Result<usize> {
         let r = self.sock.write(buf);
         if !matches!(r, Ok(n) if n != 0) {
-            t_putstr(&format!(
-                "tlsperf M4 {} iteration {} write: {:?}\n",
+            eprintln!(
+                "tlsperf M4 {} iteration {} write: {:?}",
                 self.role,
                 self.iteration + 1,
                 r
-            ));
+            );
         }
         r
     }
@@ -158,11 +158,7 @@ fn m4_server_run(n: u32) -> u32 {
         let mut tls = match tls::TlsServerStream::accept(sock, cfg.clone()) {
             Ok(t) => t,
             Err(e) => {
-                t_putstr(&format!(
-                    "tlsperf M4 server iteration {}: {:?}\n",
-                    iteration + 1,
-                    e
-                ));
+                eprintln!("tlsperf M4 server iteration {}: {:?}", iteration + 1, e);
                 return SR_TLS;
             }
         };
@@ -216,12 +212,12 @@ fn run_m4(n: u32) -> Result<(), &'static str> {
         };
         let t = Instant::now();
         let mut tls = tls::TlsStream::connect(sock, M4_HOST, cfg.clone()).map_err(|e| {
-            t_putstr(&format!(
-                "tlsperf M4 client iteration {}: {:?}; server status {}\n",
+            eprintln!(
+                "tlsperf M4 client iteration {}: {:?}; server status {}",
                 iteration + 1,
                 e,
                 M4_RESULT.load(Ordering::Acquire)
-            ));
+            );
             "tls handshake"
         })?;
         let dt = t.elapsed().as_nanos() as u64;
@@ -249,13 +245,13 @@ fn run_m4(n: u32) -> Result<(), &'static str> {
     }
 
     let mean = total_ns / n as u64;
-    t_putstr(&format!(
-        "tlsperf M4 handshake: {} TLS 1.3 handshakes over lo; mean {} / min {} / max {} (cert verify incl.)\n",
+    println!(
+        "tlsperf M4 handshake: {} TLS 1.3 handshakes over lo; mean {} / min {} / max {} (cert verify incl.)",
         n,
         us(mean),
         us(min_ns),
         us(max_ns)
-    ));
+    );
     Ok(())
 }
 
@@ -373,20 +369,20 @@ fn bench_p256_verify() -> Option<u64> {
 }
 
 fn run_m5() {
-    t_putstr("tlsperf: M5 crypto micro-bench (RustCrypto software primitives)\n");
+    println!("tlsperf: M5 crypto micro-bench (RustCrypto software primitives)");
     let (seal_ns, open_ns) = bench_aes();
-    t_putstr(&opsline("aes128gcm-seal-1KiB", AES_ITERS, seal_ns));
-    t_putstr(&opsline("aes128gcm-open-1KiB", AES_ITERS, open_ns));
-    t_putstr(&opsline("sha256-1KiB", SHA_ITERS, bench_sha256()));
-    t_putstr(&opsline("x25519-agree", X25519_ITERS, bench_x25519()));
+    io::out(opsline("aes128gcm-seal-1KiB", AES_ITERS, seal_ns).as_bytes());
+    io::out(opsline("aes128gcm-open-1KiB", AES_ITERS, open_ns).as_bytes());
+    io::out(opsline("sha256-1KiB", SHA_ITERS, bench_sha256()).as_bytes());
+    io::out(opsline("x25519-agree", X25519_ITERS, bench_x25519()).as_bytes());
     match bench_p256_verify() {
-        Some(ns) => t_putstr(&opsline("ecdsa-p256-verify", P256_ITERS, ns)),
-        None => t_putstr("tlsperf M5 ecdsa-p256-verify: SKIP (key derivation)\n"),
+        Some(ns) => io::out(opsline("ecdsa-p256-verify", P256_ITERS, ns).as_bytes()),
+        None => println!("tlsperf M5 ecdsa-p256-verify: SKIP (key derivation)"),
     };
 }
 
 fn fail(metric: &str, why: &str) -> ! {
-    t_putstr(&format!("tlsperf: FAIL -- {} ({})\n", metric, why));
+    eprintln!("tlsperf: FAIL -- {} ({})", metric, why);
     unsafe { t_exits(1) }
 }
 
@@ -399,13 +395,13 @@ pub extern "C" fn rs_main() -> i64 {
         .and_then(|s| s.parse().ok())
         .unwrap_or(M4_HANDSHAKES);
 
-    t_putstr("tlsperf: NET-PERF NP-2 -- TLS handshake (M4) + crypto micro-bench (M5)\n");
+    println!("tlsperf: NET-PERF NP-2 -- TLS handshake (M4) + crypto micro-bench (M5)");
 
     if let Err(e) = run_m4(handshakes) {
         fail("M4", e);
     }
     run_m5();
 
-    t_putstr("tlsperf: NP-2 OK (M4+M5 over the resident lo stack + RustCrypto)\n");
+    println!("tlsperf: NP-2 OK (M4+M5 over the resident lo stack + RustCrypto)");
     0
 }

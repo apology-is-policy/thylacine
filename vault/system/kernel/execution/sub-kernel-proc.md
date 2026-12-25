@@ -169,7 +169,7 @@ explicit at both ends, and the paired ACQUIRE load lives in `devproc_debug_autho
 | `proc_exec_claim(p)` / `proc_exec_dooms(p, t)` | exec's claim on a process with live peers (thread-model C5, ARCH 7.3.3): -1 while a group claim or another exec holds it, or the Proc's death is committed (ARCH 8.8.2; a commit landing after the read crosses the exec, and the new image dies of it at its first EL0 return); otherwise it dooms every other thread, wakes them, and sleeps death-only until the caller is the only live thread, returning -1 only if group death ends the wait. `proc_exec_dooms` is the pointer compare every death predicate reads |
 | `proc_apply_identity` | the single audited identity-mutation site; static but for the tests, called by `proc_spawn_identity` alone |
 | `proc_spawn_identity` | `proc_apply_identity` for a spawned child, under `g_proc_table_lock`: false, and nothing stamped, once the machine is closing, and the thunk ends the child with `fail-closing`. It also marks the server of a user's home, `PROC_FLAG_HOME_SERVER` (bit 27): a login's child that may post a service and leads no session ([[sub-kernel-power]]) |
-| `proc_sessions_close` / `proc_sessions_left` / `proc_sessions_end` | the end of every login session at once, how many homes are still up, and whether the machine is closing ([[sub-kernel-power]]) |
+| `proc_sessions_close` / `proc_sessions_left` / `proc_sessions_end` | the end of every login session at once; how many are left of the logins that have a child, the servers of homes whose login has died, and the programs that were ended and are still alive; and whether the machine is closing ([[sub-kernel-power]]). `proc_outlives_sessions(p)`: a program of the system that no login started goes on |
 | `proc_seal` | the only writer of `PROC_FLAG_NODUMP`/`NOTRACE`: OR-only, under `g_proc_table_lock`, both SEAL bits in one critical section |
 | `proc_mark_*` / `proc_is_*` | the one-way `proc_flags` stamps and their fail-closed readers |
 
@@ -185,7 +185,10 @@ and table-insertion race check now implement [[sub-kernel-caps#Contract]].
 release store, refuses nested propagating scopes, and shortens an existing
 one-shot deadline rather than extending it. `proc_legate_teardown_if_root`
 marks every scoped member under the same process-table lock used by child
-publication. Membership, not reparenting, determines revocation.
+publication. Membership, not reparenting, determines revocation. A fork reads its parent's
+rights and scope one after the other, so it can have seen the rights of a peer thread's
+redeem and not its scope. The child loses them again where it is linked, under the lock that
+a redeem holds from its first store to its last.
 
 
 **Three shapes, one discriminator.** Since the fork arc there are exactly three
@@ -907,6 +910,9 @@ not being hot. `proc_alloc_in`'s fallible-first ordering costs nothing;
   [[sub-kernel-power]]) is the latest: stamped in the spawn thunk right after
   `proc_setsid` makes the child a session leader, never copied by `rfork`, and
   read on the death side by [[sub-kernel-death]]'s session hangup.
+- `PROC_FLAG_POWER_KEEPER` (bit 28) is set by `power_keeper_open` alone, on the caller itself, and
+  not inherited. It gives no authority: it puts the process's log lines on the screen
+  ([[sub-kernel-cons]]).
 - `login_sid` has two writers, both under the table lock: `proc_arm_session_hangup`,
   only where it is still 0, and `rfork_internal`, which copies the parent's in the
   hold that links the child. Another one would be a way out of a login session, and a

@@ -1215,7 +1215,7 @@ s64 devctl_open_errno(const struct Spoor *c) {
 static struct Spoor *devctl_open(struct Spoor *c, int omode) {
     if (c && c->qid.path == CTL_KIND_POWER) {
         struct Thread *t = current_thread();
-        const struct Proc *p = t ? t->proc : NULL;
+        struct Proc *p = t ? t->proc : NULL;
         const bool writes = (omode & 3) != 0;
         if (writes && !power_may_write(p)) return NULL;
         if (writes && power_keeper_open(p)) c->aux = (void *)&g_power_keeper_tag;

@@ -6,6 +6,7 @@ parent: moc-userspace
 code:
   - usr/corvus/src/main.rs
   - usr/corvus/src/provincia.rs
+  - usr/corvus/src/recover.rs
   - usr/corvus/src/sessions.rs
   - usr/corvus/src/store.rs
   - usr/corvus/src/founding.rs
@@ -86,8 +87,11 @@ exist, but the interesting half is that everything above rides the same
 20 (CLEARANCE_LIST_SELF) add the lex curiata flow. The request records intent;
 only a SAK-backed trusted episode renders the exact restricted cap set and
 accepts the imperium key. `provincia.rs` composes that trusted panel. The
-imperium level includes DAC_OVERRIDE, CHOWN, KILL and POST_SERVICE; the tool
-can restrict it, never expand it. The pending peer is revalidated before
+imperium level includes DAC_OVERRIDE, CHOWN, KILL, POST_SERVICE and POWER; the tool
+can restrict it, never expand it. The panel begins a new row for a name that would reach its frame:
+the serial grid is 64 columns wide, and until 2026-12-25 it cut what came after, so a fifth cap would have
+been conferred unseen (`provincia::tests`, over every set of names). No level may hold a cap that the
+graphical frame refuses; the build checks that against `lictor::model::CAPS`. The pending peer is revalidated before
 conferral, and the propagating grant is redeemed through the kernel. Key
 state, eligibility and rate limits remain corvus-owned. See [[sub-imperium]]
 and `docs/IMPERIUM-DESIGN.md §11` for the integrated contract. The request's
@@ -386,8 +390,20 @@ property.** A recovery re-wraps the keypair under the new passphrase and
 rolls a fresh phrase, committing the passphrase wrap *first* and the recovery
 wrap second. Because both hold the same keypair, a crash between them strands
 nothing: the new passphrase is already live and the old phrase still valid,
-so the user can log in and re-run recovery. The fresh phrase is returned only
-once it is durably on disk.
+so the user can log in and re-run recovery.
+
+**A recovery has two steps, so that a phrase is saved only when somebody has it**
+([[dec-2026-12-25-recovery-in-two-steps]]). The first opens the keypair, wraps it anew
+and answers with the fresh phrase; nothing is written. The second, `2` on the same
+connection, saves both wraps. What was begun (`Recovery`, in the connection) is two new
+wraps and the bytes of the one that the phrase opened, and nothing that opens anything.
+It goes with the connection, a Tversion, the next begin and the commit, whether that
+succeeds or not. The commit asks again for what may have changed since: the console, for the
+system identity; a wrap that is still owed; and that the recovery wrap is the one that was
+opened. Without the last, two who begin with the same phrase would both succeed, and the
+phrase that the first of them wrote down would open nothing. `BadAuth` says only that. A wrap
+that cannot be read is `InternalError` at both steps: the subject is known by then, nothing has
+changed and the old phrase is still the one that opens, so nobody is to be told that it is wrong.
 
 **The provisioning window is bounded, not an escrow.** Because user creation
 is admin-driven, the provisioner sees a user's *initial* recovery phrase
@@ -643,6 +659,9 @@ separate transport constraint; multiple AUTH records do not implement Tflush.
 AUTH attempts are bounded only by the cost of Argon2id itself.
 
 ## Caveats
+
+- **Nothing drives a recovery wrap that cannot be read.** `recovery_wrap` answers `InternalError` for it at
+  both steps, by reading alone: no test and no scenario has a disk that fails that one read.
 
 - **The session table is the crate's library half (2026-11-04).** `sessions.rs` and the
   three bounds it holds moved behind `src/lib.rs`, so `tools/test-rust.sh` runs its tests,

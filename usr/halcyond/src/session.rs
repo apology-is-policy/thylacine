@@ -20,7 +20,7 @@ use alloc::vec::Vec;
 
 use alloc::string::String;
 use beacon::verbs::{parse as parse_verbs, Rule};
-use halcyond::chrome::{abbrev_home, parse_leaves_all, parse_rect, program_name};
+use halcyond::chrome::{abbrev_home, parse_leaves_all, parse_rect, tile_name};
 use halcyond::downq::DownQueue;
 use halcyond::input::{map_key, normal_key, Mode, NormalAct};
 use halcyond::layout::{sheet_for, Sheet};
@@ -33,11 +33,12 @@ use halcyond::select::{FlatRow, Sel, Stamp, GRID_BLOCK};
 use halcyond::session_init;
 use halcyond::tile::Tile;
 use halcyond::tile::{block_key, selection_bands, Band, Mark, GRID_KEY};
-use halcyond::tiles::{plan_tiles, tile_command};
+use halcyond::tiles::plan_tiles;
 use kaua_term::wire::{encode_input, parse_record, FrameDecoder, Input};
 use kaua_term::{Record, ScreenMode};
 use libhalcyon::scale;
 use libhalcyon::instrument;
+use libhalcyon::tag::tile_command;
 use libhalcyon::theme::{self, env_palette};
 use libthyla_rs::fs::{self, File};
 use libthyla_rs::io::Write;
@@ -341,8 +342,8 @@ struct SessionTile {
     /// The command line the tile hosts (`tile_command`), kept for a
     /// Restart (14.6: a distinct NEW process in the same leaf).
     argv: Vec<String>,
-    /// The tile's program (its command line's first word: `ut` for the
-    /// shell) -- the strip's name (HALCYON-VISUAL 4.1).
+    /// The tile's program (`tile_name`: `ut` for the shell) -- the strip's
+    /// name (HALCYON-VISUAL 4.1).
     program: String,
     /// The working directory the strip's trail last showed: a `cd` moves
     /// the trail with no relayout to repaint it, so the loop compares.
@@ -500,7 +501,7 @@ impl SessionTile {
             flat: Vec::new(),
             flat_seq: u64::MAX,
             sel: None,
-            program: program_name(argv.first().map(|s| s.as_str()).unwrap_or("")),
+            program: tile_name(tag, argv),
             trail_painted: String::new(),
             scroll_up: 0,
             ptr: (0, 0),
@@ -1239,8 +1240,9 @@ fn reap_dying(dying: &mut Vec<Dying>) {
 /// zombie is its parent's to collect, never joey's -- an orphaned zombie
 /// keeps its namespace, the user's home mount, until init reaps it, and init
 /// cannot while login waits on the session: the logout stall measured at
-/// I-4, the r1 B-F4 finding). Past the grace the kill is the fallback, for a
-/// terminal that does not come down (a program whose children hold the pts).
+/// I-4, the r1 B-F4 finding). A program of the shell's that holds the pts does
+/// not hold the terminal up. Past the grace the kill is the fallback, for a
+/// shell that does not come down (it hangs in its last close).
 const TEARDOWN_GRACE_MS: u64 = 2_000;
 const TEARDOWN_POLL_MS: u64 = 25;
 
@@ -1410,7 +1412,7 @@ fn reconcile(
         // tag written before the tool's conn went is what the mint's
         // reservation guaranteed we did not race.
         let tag = read_file(troot, &format!("pane/{}/tag", leaf)).unwrap_or_default();
-        let argv = tile_command(tag.trim_end_matches('\n'), home, |p| fs::exists(p));
+        let argv = tile_command(tag.trim_end_matches('\n'), home);
         // Mint at the leaf's own content rect (a CONFIGURE still corrects any
         // staleness); fall back to the display size if geometry is unreadable.
         let (w, h) = leaf_geometry(troot, leaf).unwrap_or((geom.disp_w, geom.disp_h));
@@ -1995,7 +1997,7 @@ pub fn run(home: Option<String>) -> i64 {
     let mut tiles: BTreeMap<u32, SessionTile> = BTreeMap::new();
     let mut closed: BTreeSet<u32> = BTreeSet::new();
     let mut opened: BTreeSet<u32> = BTreeSet::new();
-    let shell = tile_command("", home.as_deref(), |p| fs::exists(p));
+    let shell = tile_command("", home.as_deref());
     let root_addr = pane_channel(&mut places, root_leaf);
     match SessionTile::spawn(
         root_leaf,

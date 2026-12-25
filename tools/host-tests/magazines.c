@@ -56,8 +56,12 @@ static void jitter(void) {
     if(d==0)sched_yield();
     else for(volatile unsigned i=dice(200u<<(d&3));i>0;i--){}
 }
+// What a peer does between a last try's drain and its look at the zone; once.
+static void (*g_gap)(void);
 static struct page *buddy_alloc(struct zone *z,unsigned order) {
-    (void)order;struct page *p=NULL;jitter();pthread_mutex_lock(&z->lock);
+    (void)order;struct page *p=NULL;jitter();
+    if(g_gap){void (*f)(void)=g_gap;g_gap=NULL;f();}
+    pthread_mutex_lock(&z->lock);
     if(z->nfree>0)p=z->free[--z->nfree];
     pthread_mutex_unlock(&z->lock);return p;
 }
@@ -117,6 +121,34 @@ static void *drainer(void *arg) {
     for(int i=0;i<g_iters;i++)magazines_drain_all();
     return NULL;
 }
+// The last try's three rules, each in the one order of steps that needs it, played by one
+// thread for all CPUs: the threads below meet these orders by chance, and on a busy machine
+// not at all. CPU 1 owns the zone; CPU 0 finds nothing and makes its last try.
+static int g_scenes;
+#ifndef NO_LAST_TRY
+static struct page *g_owned[POOL];
+static int g_nowned;
+static void own(void) {t_cpu=1;struct page *p=mag_alloc(0);if(!p)p=buddy_alloc(&g_zone0,0);if(p)g_owned[g_nowned++]=p;t_cpu=0;}
+static void give(void) {t_cpu=1;page_put(g_owned[--g_nowned]);t_cpu=0;}
+static bool scene(int parked,void (*gap)(void)) {
+    while(g_nowned<g_pool){int n=g_nowned;own();if(g_nowned==n)return false;}
+    for(t_cpu=2;parked>0;parked--)page_put(g_owned[--g_nowned]);
+    t_cpu=0;
+    if(mag_alloc(0)||buddy_alloc(&g_zone0,0))return false;   // it has to come to a last try
+    g_gap=gap;struct page *p=mag_alloc_last(0);bool ran=!g_gap;g_gap=NULL;
+    if(p)g_owned[g_nowned++]=p;else g_scenes++;
+    while(g_nowned)give();
+    magazines_drain_all();
+    return ran;
+}
+static bool scenes(void) {
+    return scene(8,NULL)      // a peer has parked pages: the drain brings them
+        && scene(0,give)      // the only page comes back in the gap: into the zone, not a set
+        && scene(8,own);      // a peer allocates in the gap: it takes one page, not half a set
+}
+#else
+static bool scenes(void) {return true;}
+#endif
 int main(int argc,char **argv) {
     if(argc>1)g_iters=atoi(argv[1]);
     if(argc>2)g_pool=atoi(argv[2]);
@@ -125,6 +157,7 @@ int main(int argc,char **argv) {
     memset(g_percpu,0,sizeof g_percpu);magazines_init();
     pthread_mutex_init(&g_zone0.lock,NULL);
     for(int i=0;i<g_pool;i++){g_pages[i].id=i;g_zone0.free[g_zone0.nfree++]=&g_pages[i];}
+    if(g_short_zone&&!scenes()){puts("a scene did not play");return 5;}
     pthread_t t[NCPUS];
     for(long c=0;c<NCPUS-1;c++)pthread_create(&t[c],NULL,owner,(void *)c);
     pthread_create(&t[NCPUS-1],NULL,g_short_zone?owner:drainer,(void *)(long)(NCPUS-1));
@@ -133,7 +166,7 @@ int main(int argc,char **argv) {
     magazines_drain_all();
     int seen[POOL]={0},dup=0;
     for(int i=0;i<g_zone0.nfree;i++)if(seen[g_zone0.free[i]->id]++)dup++;
-    printf("summary iters=%d alias=%d double_free=%d guard=%d zone=%d/%d dup=%d refused=%d\n",
-           g_iters,g_alias,g_double_free,g_guard,g_zone0.nfree,g_pool,dup,g_refused);
-    return g_alias||g_double_free||g_guard||dup||g_zone0.nfree!=g_pool ? 3 : g_refused ? 4 : 0;
+    printf("summary iters=%d alias=%d double_free=%d guard=%d zone=%d/%d dup=%d refused=%d scenes=%d\n",
+           g_iters,g_alias,g_double_free,g_guard,g_zone0.nfree,g_pool,dup,g_refused,g_scenes);
+    return g_alias||g_double_free||g_guard||dup||g_zone0.nfree!=g_pool ? 3 : g_refused||g_scenes ? 4 : 0;
 }

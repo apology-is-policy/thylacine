@@ -1192,9 +1192,18 @@ authority) is not audit-bearing on its own.
   the split, so no window exists for a mark made after it. (2) **The tag
   of an empty leaf is the tile's command line** (acme; rio's `window
   cmd`): the session compositor reads `pane/<id>/tag` after its mint and
-  hosts `kaua-term cols rows <tag argv>` — empty = the shell with the
-  session's `--home`, a tagged `ut` gets the same home, a bare name
-  resolves through the shell's search (`libhalcyon::tag`). (3) **The tool
+  hosts `kaua-term cols rows <command>` (`libhalcyon::tag::tile_command`).
+  Empty = the shell with the session's `--home`; a tagged `ut` gets the same
+  home; any other tag is run by the shell too, as `ut --home <home> --run
+  <words>` (operator vote 2026-12-25, `dec-2026-12-25-the-shell-runs-a-tag`;
+  rio's `window cmd` starts `rc -c cmd`). A program has from the shell what it
+  has at a prompt: a session and the terminal that is that session's, so that a
+  resize, `^C`, `^Z` and the hangup reach it, its keys one by one if it is an
+  editor, `/tmp` in the user's home, and the user's home to start in. The words
+  stay words: the shell looks for the first one's file and reads nothing into
+  the others. The tile ends with the program, whose status is the shell's. A
+  program that `^Z` stops leaves a prompt in its tile, with the program as the
+  shell's job; from then on the tile is a shell's. (3) **The tool
   defers to a present compositor**: the compositor marks its session
   (`/env/HALCYON_SESSION=on`, inherited by every tile and the init child);
   a restore that sees the mark arranges + TAGS its leaves and exits, and

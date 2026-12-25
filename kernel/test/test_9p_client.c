@@ -1196,7 +1196,9 @@ static int test_build_getattr(struct p9_session *s, u8 *out, size_t cap, void *c
 #include "private_client_fixture.h"
 
 void test_9p_client_async_op_posts_cqe(void) {
-    const char *private_error = private_client_fixture_run();
+    struct pc_fixture *storage = test_scratch(sizeof *storage);
+    if (!storage) return;
+    const char *private_error = private_client_fixture_run(storage);
     TEST_ASSERT(private_error == NULL, private_error);
     struct Loom *l = loom_create(8, 16, false);
     TEST_ASSERT(l != NULL, "loom_create(8,16)");

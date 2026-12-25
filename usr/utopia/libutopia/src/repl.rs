@@ -355,10 +355,12 @@ impl Repl {
         self.env.job_control.is_some()
     }
 
-    /// A shell that leaves gives the terminal back as a command's, to whatever runs next.
-    pub fn leave_terminal(&self) {
-        if let (Some(_), Some(fd)) = (&self.env.job_control, self.env.consctl_fd) {
-            crate::eval::console::set_mode(fd, crate::eval::console::CHILD_MODE);
+    /// The terminal as a command has it: for whatever runs after a shell that leaves, and for
+    /// the program that a shell was started to run. Whether the mode was taken.
+    pub fn lend_terminal(&self) -> bool {
+        match (&self.env.job_control, self.env.consctl_fd) {
+            (Some(_), Some(fd)) => crate::eval::console::set_mode(fd, crate::eval::console::CHILD_MODE),
+            _ => false,
         }
     }
 
@@ -1064,6 +1066,30 @@ impl Repl {
             }
         }
         self.exit_code()
+    }
+
+    /// Run one program that this shell was started for (`ut --run`), before the first
+    /// prompt, with all that a typed command gets. `Some` is its status, and the shell's.
+    /// `None`: it was stopped. It is in the list of jobs then, and the caller goes on as a
+    /// session, since a terminal with a stopped program and no prompt could only be closed.
+    pub fn run_program(&mut self, argv: &[String], out: &mut dyn IoWrite) -> Option<i32> {
+        self.set_line_running(true);
+        self.zone_open(out, beacon::sink::Zone::Output);
+        self.mark_cmd(out, &argv.join(" "));
+        let _ = out.flush();
+        crate::eval::run_program(&mut self.env, argv);
+        let stopped = !self.env.jobs().is_empty();
+        self.deliver_notes();
+        let status = self.exit_code();
+        let _ = out.flush();
+        self.mark_exit(out, status as i64);
+        self.zone_close(out);
+        let _ = out.flush();
+        if stopped && self.env.exit_requested().is_none() {
+            self.set_line_running(false);
+            return None;
+        }
+        Some(status)
     }
 
     /// Bind a script's positional parameters at the current (global) scope,
