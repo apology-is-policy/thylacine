@@ -134,6 +134,10 @@ the plain paths need no capability at all.
 
 ## Error paths
 
+`sntp` and `https` print results and errors to their descriptors. joey runs their self-tests at the
+start with the console as output and error (`console_tool`, [[sub-stratum-boot]]), so the boot log has the lines
+that the gates look for.
+
 Errors are strings, formatted for a person, and every failure is fatal to
 the operation but not to the boot unless it is the self-test. A malformed
 URL, an unresolvable host, a failed handshake and a connect failure are

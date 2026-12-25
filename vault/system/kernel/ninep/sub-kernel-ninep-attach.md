@@ -30,6 +30,10 @@ the closers are done with. A session's entries are served in order by one closer
 `closes_done >= n` says that the first n are done. Both are written under `g_closer_lock` and
 read without it.
 
+`jobs_left` counts the close jobs that are not finished: the last writes that a closer took
+over from a program that is gone. `p9_closer_jobs_left()` reads it for the end of the machine
+([[sub-kernel-power]]).
+
 `p9_attached_closes_owed(a)` answers the number of the newest entry not yet done with, or 0.
 An op that may need room asks before it is sent. When the server answers ENOSPC,
 `p9_attached_closes_wait(a, n)` sleeps until entry n is done with, and the op is sent once more
@@ -683,6 +687,10 @@ wrapper that left the mq's own yes in place would end the session at the refused
 declares no `hangup` (ARCH
 21.10): forwarding the inner op would hand it the wrapper's ctx, and the mq
 backend has none to forward, so its server learns of a death at the close.
+
+The tests keep a copy of the fake server's record and take it with `rec_take`, byte by byte.
+The record is over 256 bytes, and the UBSan kernel made calls to `memcpy` of assignments; there
+is no such symbol, so that kernel did not link (2026-12-25).
 
 `kernel/test/test_9p_attach.c` (`p9_attached.*`): lifecycle,
 handshake-failure cleanup (the OOM/rollback ladder), the handshake's Rlerror

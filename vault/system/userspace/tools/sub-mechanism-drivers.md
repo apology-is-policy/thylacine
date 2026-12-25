@@ -106,7 +106,8 @@ capability pin, and clean teardown when a process dies mid-flight.
 
 ## Error paths
 
-Both fail loudly and early. The stress program's phases assert, so a
+Both fail loudly and early. The host says on its standard error, to whoever
+typed the command, what kept it from starting. The stress program's phases assert, so a
 regression surfaces as a boot-visible failure under the multi-processor
 matrix rather than as a quiet wrong answer.
 
@@ -138,6 +139,11 @@ operations in flight at the moment a process dies — and is documented as
 best-effort with a measured margin rather than as a guarantee.
 
 ## Caveats
+
+**ptyhost starts a shell in every case.** `ptyhost` alone hosts a session of `ut`, and
+`ptyhost PROGRAM ARG...` a `ut` that runs the program (`libhalcyon::tag::hosted`,
+[[sub-libhalcyon]]): the pts needs a session that claims it, which no program but the
+shell does.
 
 **ptyhost loses what is typed behind the hosted program's quit key.** The pump
 thread forwards outer input to the pts master as it arrives, without waiting

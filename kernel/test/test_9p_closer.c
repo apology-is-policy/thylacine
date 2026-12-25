@@ -26,6 +26,7 @@
 #include <thylacine/larder.h>
 #include <thylacine/loom.h>
 #include <thylacine/notes.h>
+#include <thylacine/power.h>
 #include <thylacine/proc.h>
 #include <thylacine/rendez.h>
 #include <thylacine/sched.h>
@@ -236,6 +237,15 @@ static struct p9_mq_loopback g_mq_a;
 static struct p9_mq_loopback g_mq_b;
 static struct srv_rec        g_rec_a;
 static struct srv_rec        g_rec_b;
+
+// The record as it stands. Not by assignment: past 256 bytes the compiler makes a call
+// to memcpy of a struct's copy where it cannot drop it (the UBSan build), and the kernel
+// has none.
+static void rec_take(struct srv_rec *out) {
+    const u8 *from = (const u8 *)&g_rec_a;
+    u8 *to = (u8 *)out;
+    for (size_t i = 0; i < sizeof *out; i++) to[i] = from[i];
+}
 
 // =============================================================================
 // A thread whose Proc is dying drops the last reference to a walked Spoor.
@@ -537,7 +547,7 @@ void test_p9_closer_waits_for_memory_as_a_user(void) {
         TEST_YIELD_UNTIL_SOFT(srv_clunked(&g_rec_a, w.fid));
         TEST_YIELD_UNTIL_SOFT(closer_quiet());
     }
-    struct srv_rec rec = g_rec_a;
+    struct srv_rec rec; rec_take(&rec);
     if (opened && closer_quiet()) wbc_end(&w);
     TEST_ASSERT(opened && started, "a closing thread, its bytes staged");
     TEST_EXPECT_EQ(held, (u32)HALF, "premise: ops hold their half of the tags");
@@ -567,7 +577,7 @@ void test_p9_closer_dying_close_hands_off_staged_run(void) {
         TEST_YIELD_UNTIL_SOFT(closer_quiet());
     }
     struct p9_closer_stats st = closer_now();
-    struct srv_rec rec = g_rec_a;
+    struct srv_rec rec; rec_take(&rec);
     u64 budget = dev9p_wb_budget_used();
     wbc_end(&w);
 
@@ -622,7 +632,7 @@ void test_p9_closer_dying_lock_release_flushes_shared_run(void) {
         }
     }
     struct p9_closer_stats st = closer_now();
-    struct srv_rec rec = g_rec_a;   // before the shared file's own close
+    struct srv_rec rec; rec_take(&rec);   // before the shared file's own close
     int crc = w.f ? spoor_clunk_rc(w.f) : 0;
     wbc_end(&w);
 
@@ -682,7 +692,7 @@ void test_p9_closer_forced_exit_close_hands_off_flush(void) {
         TEST_YIELD_UNTIL_SOFT(closer_quiet());
     }
     struct p9_closer_stats st = closer_now();
-    struct srv_rec rec = g_rec_a;
+    struct srv_rec rec; rec_take(&rec);
     u64 budget = dev9p_wb_budget_used();
     if (!g_wbc_thread.proc) wbc_end(&w);        // a closer still running keeps it
 
@@ -750,7 +760,7 @@ void test_p9_closer_kthread_close_hands_off_staged_run(void) {
         TEST_YIELD_UNTIL_SOFT(closer_quiet());
     }
     struct p9_closer_stats st = closer_now();
-    struct srv_rec rec = g_rec_a;
+    struct srv_rec rec; rec_take(&rec);
     u64 budget = dev9p_wb_budget_used();
     wbc_end(&w);
 
@@ -810,7 +820,7 @@ void test_p9_closer_dying_last_close_with_holder(void) {
         TEST_YIELD_UNTIL_SOFT(closer_quiet());
     }
     struct p9_closer_stats st = closer_now();
-    struct srv_rec rec = g_rec_a;   // with the holder alive
+    struct srv_rec rec; rec_take(&rec);   // with the holder alive
     u64 budget = dev9p_wb_budget_used();
     if (opened) {
         own1 = w.a->client->larder.page_own_installs;
@@ -881,7 +891,7 @@ void test_p9_closer_dying_last_close_with_cache_keep(void) {
         TEST_YIELD_UNTIL_SOFT(closer_quiet());
     }
     struct p9_closer_stats st = closer_now();
-    struct srv_rec rec = g_rec_a;   // with the keep alive
+    struct srv_rec rec; rec_take(&rec);   // with the keep alive
     bool kept = false;
     if (g) {
         spoor_clunk(g);            // the slot's: the keep is the last hold
@@ -939,7 +949,7 @@ void test_p9_closer_job_loses_a_run_loudly(void) {
         p9_close_flush_quiet_for_test(false);
     }
     struct p9_closer_stats st = closer_now();
-    struct srv_rec rec = g_rec_a;
+    struct srv_rec rec; rec_take(&rec);
     u64 budget = dev9p_wb_budget_used();
     if (opened) {
         spoor_clunk(w.f);          // the holder's
@@ -985,7 +995,7 @@ void test_p9_closer_dying_last_close_of_a_root(void) {
         TEST_YIELD_UNTIL_SOFT(closer_quiet());
     }
     struct p9_closer_stats st = closer_now();
-    struct srv_rec rec = g_rec_a;
+    struct srv_rec rec; rec_take(&rec);
     if (opened) {
         spoor_clunk(w.f);          // the file wbc_open staged: its own hand-off
         TEST_YIELD_UNTIL_SOFT(srv_clunked(&g_rec_a, w.fid));
@@ -1165,7 +1175,7 @@ void test_p9_closer_job_reports_a_first_jobs_loss(void) {
         p9_close_flush_quiet_for_test(false);
     }
     struct p9_closer_stats st = closer_now();
-    struct srv_rec rec = g_rec_a;
+    struct srv_rec rec; rec_take(&rec);
     u64 budget = dev9p_wb_budget_used();
     if (opened) {
         spoor_clunk(w.f);          // the slot's
@@ -1215,7 +1225,7 @@ void test_p9_closer_dying_close_reports_a_retired_flush(void) {
         p9_close_flush_quiet_for_test(false);
     }
     struct p9_closer_stats st = closer_now();
-    struct srv_rec rec = g_rec_a;
+    struct srv_rec rec; rec_take(&rec);
     u64 budget = dev9p_wb_budget_used();
     if (opened) {
         spoor_clunk(w.f);          // the slot's
@@ -1299,7 +1309,7 @@ void test_p9_closer_job_keeps_what_landed_inside_the_open(void) {
                                  sizeof(pg), 0, pg, NULL);
     }
     struct p9_closer_stats st = closer_now();
-    struct srv_rec rec = g_rec_a;
+    struct srv_rec rec; rec_take(&rec);
     if (opened) {
         spoor_clunk(w.f);          // the holder's
         spoor_clunk(w.f);          // the slot's
@@ -1342,7 +1352,7 @@ void test_p9_closer_close_job_retries_a_refused_write(void) {
         TEST_YIELD_UNTIL_SOFT(closer_quiet());
     }
     struct p9_closer_stats st = closer_now();
-    struct srv_rec rec = g_rec_a;
+    struct srv_rec rec; rec_take(&rec);
     u64 budget = dev9p_wb_budget_used();
     wbc_end(&w);
 
@@ -1392,6 +1402,16 @@ static struct Spoor *pw_open_peer(struct wbc *w) {
     return o;
 }
 
+// What /ctl/power says in a machine that is closing.
+static bool closing_says(const char *want) {
+    char b[32];
+    proc_sessions_close(SESSIONS_END_OFF);
+    size_t n = power_format(NULL, b, sizeof b), i = 0;
+    proc_sessions_reopen_for_test();
+    while (i < n && want[i] && b[i] == want[i]) i++;
+    return i == n && !want[i];
+}
+
 void test_p9_closer_peer_waits_out_a_handed_off_run(void) {
     TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
     struct p9_closer_stats base = closer_now();
@@ -1402,6 +1422,8 @@ void test_p9_closer_peer_waits_out_a_handed_off_run(void) {
     bool peered = false, started = false, handed = false;
     bool peer_started = false, waited = false, peer_done = false;
     u32  holders_held = 0, fsync_held = 0, write_held = 0;
+    const bool none_before = closing_says("closing off 0\n");
+    bool counted = false;
     g_pw_peer = NULL;
     if (opened) {
         g_pw_peer = pw_open_peer(&w);
@@ -1419,6 +1441,7 @@ void test_p9_closer_peer_waits_out_a_handed_off_run(void) {
             if (handed) test_dying_reap(&g_wbc_thread);
         }
         holders_held = dev9p_wb_holders();
+        if (handed) counted = closing_says("closing off 1\n");
         g_pw_rc = 1;
         peer_started = test_dying_start(&g_pw_thread, pw_fsync, NULL, /*dead_now=*/false);
         if (peer_started) {
@@ -1438,8 +1461,9 @@ void test_p9_closer_peer_waits_out_a_handed_off_run(void) {
         TEST_YIELD_UNTIL_SOFT(closer_quiet());
     }
     struct p9_closer_stats st = closer_now();
-    struct srv_rec rec = g_rec_a;
+    struct srv_rec rec; rec_take(&rec);
     u32 holders_end = dev9p_wb_holders();
+    const bool none_after = closing_says("closing off 0\n");
     int pcc = peered && peer_done ? wbc_fd_close(g_pw_peer) : 0;
     u64 budget = dev9p_wb_budget_used();
     if (!g_wbc_thread.proc && !g_pw_thread.proc) wbc_end(&w);   // a thread still running keeps it
@@ -1450,6 +1474,9 @@ void test_p9_closer_peer_waits_out_a_handed_off_run(void) {
     TEST_ASSERT(handed, "its last close returned without the server");
     TEST_EXPECT_EQ((u64)holders_held, (u64)holders0 + 1ull,
                    "the run's job took the open's place in the registry");
+    TEST_ASSERT(none_before, "the end of the machine has nothing to wait for before (control)");
+    TEST_ASSERT(counted, "it waits for a run that the closer still has to write");
+    TEST_ASSERT(none_after, "and no longer when that has landed");
     TEST_ASSERT(peer_started, "a peer thread");
     TEST_ASSERT(waited, "the peer's fsync waited for the run");
     TEST_EXPECT_EQ((u64)fsync_held, 0ull, "and sent nothing meanwhile");
@@ -1498,7 +1525,7 @@ void test_p9_closer_lock_flush_job_leaves_the_registry(void) {
         TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_rec_a.nwrite, __ATOMIC_ACQUIRE) >= 1 &&
                               closer_quiet());
         holders_job = dev9p_wb_holders();
-        rec_job     = g_rec_a;
+        rec_take(&rec_job);
         early_clunk = srv_clunked(&g_rec_a, w.fid);
         spoor_clunk(w.f);                // the last reference
         TEST_YIELD_UNTIL_SOFT(srv_clunked(&g_rec_a, w.fid));
@@ -1563,7 +1590,7 @@ void test_p9_closer_close_job_loss_reaches_a_peer_fsync(void) {
         nfs2 = __atomic_load_n(&g_rec_a.nfsync, __ATOMIC_ACQUIRE);
     }
     struct p9_closer_stats st = closer_now();
-    struct srv_rec rec = g_rec_a;
+    struct srv_rec rec; rec_take(&rec);
     int pcc = peered ? wbc_fd_close(peer) : 0;
     u64 budget = dev9p_wb_budget_used();
     wbc_end(&w);
@@ -1619,7 +1646,7 @@ static void closer_hand_off_loss(bool node) {
         f2   = dev9p.fsync(peer, 0);
         nfs2 = __atomic_load_n(&g_rec_a.nfsync, __ATOMIC_ACQUIRE);
     }
-    struct srv_rec rec = g_rec_a;
+    struct srv_rec rec; rec_take(&rec);
     int pcc = peered ? wbc_fd_close(peer) : 0;
     u64 budget = dev9p_wb_budget_used();
     wbc_end(&w);
@@ -1752,7 +1779,7 @@ void test_p9_closer_first_kill_forces_exits_close(void) {
         TEST_YIELD_UNTIL_SOFT(closer_quiet());
     }
     struct p9_closer_stats st = closer_now();
-    struct srv_rec rec = g_rec_a;
+    struct srv_rec rec; rec_take(&rec);
     u64 budget = dev9p_wb_budget_used();
     if (!g_wbc_thread.proc) wbc_end(&w);        // a closer still running keeps it
 
@@ -2040,7 +2067,7 @@ void test_p9_closer_loom_register_flushes_staged_run(void) {
             reg = loom_register_handles(l, &w.f, &rt, 1);
             if (reg != 0) spoor_clunk(w.f);
             after_reg  = __atomic_load_n(&g_rec_a.nwrite, __ATOMIC_ACQUIRE);
-            rec_reg    = g_rec_a;
+            rec_take(&rec_reg);
             owned      = w.a->client->larder.page_own_installs - owned0;
             budget_reg = dev9p_wb_budget_used();
             u64 seq0  = 0;
@@ -2064,7 +2091,7 @@ void test_p9_closer_loom_register_flushes_staged_run(void) {
             after_append = __atomic_load_n(&g_rec_a.nwrite, __ATOMIC_ACQUIRE);
             loom_unref(l);
         }
-        rec = g_rec_a;
+        rec_take(&rec);
         crc = spoor_clunk_rc(w.f);
     }
     wbc_end(&w);
@@ -3324,7 +3351,7 @@ void test_p9_closer_refused_op_wait_ends_for_a_caught_note(void) {
     u64 waits = closer_now().room_waits;
     rr_gate_open();
     TEST_YIELD_UNTIL_SOFT(closer_quiet());
-    struct srv_rec rec = g_rec_a;
+    struct srv_rec rec; rec_take(&rec);
     g_rec_a.room_type = 0;
     if (p) test_caught_proc_free(p, &leg);
     if (!leg.stranded && closer_quiet()) rr_end();
@@ -3395,7 +3422,7 @@ void test_p9_closer_refused_flush_gives_up_its_place(void) {
     }
     TEST_YIELD_UNTIL_SOFT(closer_quiet());
     struct p9_closer_stats st = closer_now();
-    struct srv_rec rec = g_rec_a;
+    struct srv_rec rec; rec_take(&rec);
     g_rec_a.room_type = 0;
     int crc = 0;
     if (!g_rr_thread.proc && closer_quiet()) {
@@ -3445,7 +3472,7 @@ void test_p9_closer_refused_job_waits_for_no_close(void) {
     TEST_YIELD_UNTIL_SOFT(closer_quiet());
     bool quiet = closer_quiet();
     u64  waits = closer_now().room_waits;
-    struct srv_rec rec = g_rec_a;
+    struct srv_rec rec; rec_take(&rec);
     if (quiet) {
         if (w.f) {
             struct dev9p_priv *p = (struct dev9p_priv *)w.f->aux;

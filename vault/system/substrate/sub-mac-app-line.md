@@ -12,6 +12,7 @@ code:
   - macrunner/app/src/interop/folder.rs
   - macrunner/app/src/interop/locks.rs
   - macrunner/app/src/interop/meter.rs
+  - macrunner/app/src/interop/numbers.rs
   - macrunner/app/src/interop/errno.rs
   - macrunner/app/src/interop/snarf.rs
   - macrunner/app/src/interop/log.rs
@@ -233,7 +234,10 @@ not moved back.
 Qids:
 - A host file's qid path is its device's index + 1 among the devices seen (`devs`, at most 126) in
   bits 56-62, over the inode, when the inode fits below bit 56 and the device has a slot.
-  Otherwise it is a number from the remap table, keyed by (device, inode), whose top byte is
+  Otherwise it is a number that `numbers.rs` gives to (device, inode): each new one is one more than
+  the last, and a file keeps its own while it is among the last 32768 that were asked for (the table
+  holds twice that at most). One asked for later gets a new number, and the guest takes it for
+  another file. Its top byte is
   0x7F. Never the share: two shares can reach one file (one folder inside another), and the
   guest knows a file by its qid, so mv and cp refuse a file moved or copied onto itself through
   two shares (M15 round 2, F1). Until 2026-11-14 the share's index was the prefix, and one file

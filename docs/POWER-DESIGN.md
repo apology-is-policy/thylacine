@@ -1,7 +1,7 @@
 # Powering off
 
-Status: BINDING. Votes M12, M16 (2026-11), M124 and M125 (operator, 2026-12-24). What is built, and
-what is not yet, is in section 9.
+Status: BINDING. Votes M12, M16 (2026-11), M124 and M125 (operator, 2026-12-24), M131, M132 and M133
+(operator, 2026-12-25). What is left out is in section 9.
 
 How a running Thylacine is shut down in order: who may ask, who does it, what is ended first, and
 when the power goes. `docs/MAC-RUNNER.md` 4.4 has the Mac app's side (Quit).
@@ -9,22 +9,32 @@ when the power goes. `docs/MAC-RUNNER.md` 4.4 has the Mac app's side (Quit).
 ## 1. What is decided
 
 - **Power is a file** (vote M16). The kernel alone can switch the machine off, through PSCI. It does
-  so when `off` is written to `/ctl/power`. Everything orderly is done before that by a program,
-  `fshalt`, that anyone can read. Plan 9 does the same: `fshalt(8)`, and `reboot` in cons(3).
+  so when `off` is written to `/ctl/power`. Everything orderly is done before that by programs that
+  anyone can read. Plan 9 does the same: `fshalt(8)`, and `reboot` in cons(3).
+- **The power button's driver does it itself** (vote M131), whoever asked: the code is a library of
+  `fshalt`'s that the driver calls. A driver starts no process, so I-34 stands as it is.
 - **A right of its own** (vote M124). The file opens for writing to a holder of `CAP_POWER`, or of
   `CAP_HOSTOWNER`. `CAP_HOSTOWNER` alone would shut the power button out: it is elevation-only, so no
   program that the system starts can hold it. Admitting the system identity instead would let every
   service end the machine, which I-22 is there to prevent.
+- **A person may ask from a shell** (vote M132). An imperium can give `CAP_POWER`; the shell's own
+  program, `fshalt`, then only asks.
 - **Every login session ends first** (vote M125). A program's unsaved work is lost, as at a logout.
+- **A machine that can save nothing more is switched off when a person insists** (vote M133): the first
+  try says so and leaves it on, the next goes on without the save.
 
 ## 2. The right
 
-`CAP_POWER` is bit 15 and fork-grantable. It goes kernel -> `joey` -> `warden` -> `power-key` ->
-`fshalt`, and nowhere else: `LOGIN_CAPS`, a session's mask and every other driver's manifest leave it
+`CAP_POWER` is bit 15 and fork-grantable. The system hands it down as kernel -> `joey` -> `warden` ->
+`power-key`, and nowhere else: `LOGIN_CAPS`, a session's mask and every other driver's manifest leave it
 out. A manifest names it as `caps = ["power"]`. It confers nothing but the words of section 3.
 
-`fshalt` also has to reach the file server's control tree, so `power-key` and `fshalt` hold
-`CAP_TCB_DIAL` (`caps = ["power", "tcb-dial"]`). `fshalt` holds no hardware right.
+The driver also has to reach the file server's control tree, so it holds `CAP_TCB_DIAL` too
+(`caps = ["power", "tcb-dial"]`).
+
+The other way to it is an imperium (`imperium power`, IMPERIUM-DESIGN 6.6). Because a fork carries the
+right, only a scope whose end takes every member along may give it, so the kernel refuses it in any grant
+that does not propagate.
 
 ## 3. `/ctl/power`
 
@@ -40,20 +50,18 @@ The right is asked at the open and again at each write, of the process that writ
 passed on gives nothing. A refusal is `EACCES`. `off` and `reboot` do not ask whether a shutdown has
 begun, as Plan 9's do not. A machine without PSCI answers `EOPNOTSUPP`.
 
-`hangup` from a process that has `CAP_HOSTOWNER` and not `CAP_POWER` is a request to somebody else:
-it will be ended with its own session. So it answers `EOPNOTSUPP` unless a process with `CAP_POWER` has
-the file open for writing, which is how `power-key` says that it will carry the shutdown through.
-
-No program can make that request today. `CAP_HOSTOWNER` does not pass to a child (I-2), so a `fshalt`
-that the host owner's shell starts does not have it, and the write asks the process that writes. How a
-person at a shell shuts the machine down is open (section 9).
+`hangup` from a process that the hangup itself will end is a request to somebody else. It answers
+`EOPNOTSUPP` unless a **keeper** has the file open for writing: a process that has `CAP_POWER` and goes on
+when the sessions end. That is how `power-key` says that it will carry the shutdown through. A process goes
+on if no login started it (IDENTITY-DESIGN 9.9.1) and it runs as the system. The right alone does not make
+a keeper, since an imperium gives it to programs of a session.
 
 Until `joey` has said that the start is over (`SYS_BOOT_COMPLETE`), `hangup` answers `EAGAIN` and ends
 nothing: the file server would be stopped under a `joey` that still needs it, and an init that fails
 its boot is an extinction, not a machine switched off.
 
 Reading is open to everyone and gives one line: `starting`, `open`, `closing off N` or
-`closing reboot N`, where N counts the homes that are not taken down yet (section 4). `poll` reports the file
+`closing reboot N`, where N counts what is not finished yet (section 4). `poll` reports the file
 writable once the machine is up, so that a `hangup` is taken, and readable once it is closing.
 
 The state is not kept over a start and has no way back: once closing, a machine ends or is switched
@@ -88,47 +96,74 @@ What such a program held back goes to the kernel's closer, which writes it, unle
 or is gone. That is a file of the system's: a home is attached strictly, so the kernel holds no write to
 its files back.
 
-N of section 3 counts the logins (the holders of the session factory's role) that have a child, and
-the servers of homes whose login is gone. A login has a child from the moment it starts the home's
-server until it has unmounted the home and reaped it. At 0 every home is taken down, and none is put up
-any more. N can still rise for a few seconds after that: a child whose identity was refused is its
-login's child until the login gives up on it. It has run nothing and holds no home. And a home's server
-that never got its client, because its login gave up or died before, counts for as long as it waits.
+N of section 3 counts the logins (the holders of the session factory's role) that have a child, the
+servers of homes whose login is gone, the programs that have been ended and are still there, and the
+closes that the closer still has to do. A login has a child from the moment it starts the home's server
+until it has unmounted the home and reaped it. A program that has let go of the home may still hold a file
+of the system's: it is there until its last file is closed or left to the closer, so the programs are
+counted before the closer is asked. At 0 every home is taken down and every ended program's writes are
+sent, and no home is put up any more. N can still rise for a few seconds after that: a child whose
+identity was refused is its login's child until the login gives up on it. It has run nothing and holds no
+home. And a home's server that never got its client, because its login gave up or died before, counts for
+as long as it waits.
 
 `joey` reads the state before it offers a new login prompt, and offers none when it is closing.
 
-## 5. `fshalt`
+## 5. Carrying it through
 
-Without an argument from a shell of the host owner's, it writes `hangup off` (`-r`: `hangup reboot`)
-and is ended with its session. `power-key` sees the state change and does the rest.
+`fshalt` at a shell that has the right writes `hangup off` (`-r`: `hangup reboot`) and is ended with its
+session. `power-key` sees the state change and does the rest, as it does after a press. The code is
+`fshalt::carry`, and it goes in this order:
 
-As `power-key` starts it (`fshalt -k`), in this order:
-
-1. It opens `/ctl/power`. After step 4 no file can be opened through the root.
+1. `/ctl/power` is open already. After step 4 no file can be opened through the root.
 2. It writes `hangup off`, unless the state is closing already. A machine that is still starting is
    waited for first, without a bound: its start ends or fails by itself.
-3. It waits until N is 0, for 10 seconds at most. Halfway it writes the `hangup` once more, for a
-   program that hangs in its last close (section 4).
+3. It waits until N is 0, for 15 seconds at most: a login ends the server of a home that something still
+   uses after 10. After 5 seconds it writes the `hangup` once more, for a program that hangs in its last
+   close (section 4).
 4. It reads the daemon's pid from the file server's `halt` file and writes `halt` to it (section 6). The
    answer comes when everything written so far is on the disk. It then waits for that process to end,
-   for 20 seconds at most. A machine whose file server is gone has nothing left that could be saved:
-   it says so and goes on. Gone means that neither `/srv/stratum-ctl` nor `/srv/stratum-fs` is there.
-   The kernel takes both names away when the process ends, its last commit done, and nothing takes them
-   before. A server that ends while it is asked gives no answer, so this is looked at after a failure.
+   for 20 seconds at most. A machine that never had a file server has nothing left
+   that could be saved: it says so and goes on. That is one where neither `/srv/stratum-ctl` nor
+   `/srv/stratum-fs` is there. The kernel takes both names away when the process ends, and nothing takes
+   them before. The driver looks for them when it starts and at each press, before it ends the sessions. If
+   they were there once and are gone, the server has ended, whether it was asked or not: what it had not
+   saved is lost, and that is a save that failed. Once it has answered that everything is saved, it is not
+   asked again, also if the machine then does not switch itself off.
 5. It writes `off`, or `reboot`.
 
-Each step says on the console what it does. A wait that runs out says so and the shutdown goes on:
-what step 4's answer covers is safe, and a machine that never switches off is worse than a daemon that
-did not end in order. If the `halt` itself is refused or not answered, `fshalt` stops there, says so
-and ends with an error: not everything is known to be on the disk, and it is a person's decision to cut
-the power. The next press tries again.
+Each step says on the console what it does, in a line that begins with `shutdown: `. The driver has no
+console descriptor and says it through `SYS_PUTS`, which is the log. On a graphical console the log is
+off the screen (`DISPLAY-MODES.md` 3.5), but not the lines of a program that has opened `/ctl/power` to
+carry a shutdown through: they are on the screen and in the log. A wait that runs out
+says so and the shutdown goes on: what step 4's answer covers is safe, and a machine that never switches
+off is worse than a daemon that did not end in order.
 
-Two refusals say more (section 6). One that comes of a write lost earlier has saved all the rest, and
-that write cannot be brought back: `fshalt` asks once more at once, and when that is answered well it
-says what happened and goes on. After a commit that failed on the disk the server can save nothing
-more, now or later: `fshalt` says that, and no further press can change it.
+A save that fails is another matter: not everything is known to be on the disk. There is one rule for
+every such failure, whatever its reason (vote M133, for the pool that can save nothing more). The first
+time, the console says why, the machine stays on, and the last line says what the next press does. The
+next press tries again. If that saves, the shutdown goes on as if nothing had been. If it fails too, the
+machine ends without the save. So nothing is lost that another try could have saved, nothing is lost
+before a person could read of it, and the button always leads to an end.
 
-`fshalt` is in the initial `/bin`, so none of its pages comes from the file server it stops.
+- The file server refuses the `halt` with EIO: a write to the disk failed, or a write was lost before, and
+  that request has saved the rest. It is asked once more at once. If that goes through, the console says
+  that it took a second try and what may be lost, and the shutdown goes on.
+- It answers EROFS: a commit failed on the disk, and it can save nothing more until the machine has been
+  started again.
+- It answers anything else, no room on the disk among them, or cannot be asked.
+- It does not answer. After 30 seconds the console says that, and that a press ends the machine without the
+  save. The answer is still waited for: a save that takes longer than that ends the machine by itself. So a
+  thread of its own asks the server, and the driver listens to the answer and to the button. It is the same
+  at a second try, whatever the line before it said: a save that is late has not failed.
+- It ends without an answer. Then no other try can save anything, and the next press ends the machine.
+
+Only a press after that last line counts as its answer. One from before may still be on its way through
+the thread that hears the button, so the driver waits a twentieth of a second and then forgets what came. A driver that was
+started anew has told nobody yet, and says it again first. If the sessions could not be ended, nothing has
+been tried, and the next press begins again without that consequence.
+
+The driver runs from the initial `/bin`, so none of its pages comes from the file server it stops.
 
 ## 6. The file server
 
@@ -139,9 +174,11 @@ commit, the unmount, the exit. A commit that fails is the write's error, and the
 
 The answer covers every write that was answered before. So it is an error (EIO) as well when an earlier
 write was lost to a damaged record of its file and no fsync has said so; that fails one request, and
-what is left is saved by it. A commit that failed on the disk wedges the pool, which then takes no
-write any more: each later `halt` is answered EROFS. A daemon that serves the pool read-only has
-nothing to save, and stops.
+what is left is saved by it. The commit has two halves. If the first one, which writes the files' data out,
+fails, for a disk that refuses the write or has no room, nothing is wedged: the data stays in the daemon,
+the answer is that error, and the next `halt` tries the same again. If the second one fails, the pool is
+wedged and takes no write any more: each later `halt` is answered EROFS. A daemon that serves the pool
+read-only has nothing to save, and stops.
 
 A stop there does not wait for its clients, of which the root's mount never leaves (Stratum's plan, row
 T0.60). A connection has one descriptor and no half-close, so the worker that waits for its client's next
@@ -158,9 +195,11 @@ line, the polarity and the key from that node (I-15): the child whose `linux,cod
 - QEMU holds the line high for a tenth of a second. The controller latches an edge whether or not the
   interrupt is enabled, so the driver sets the edge, then reads the latch before it clears it: a press
   while the machine was still starting counts, and is carried out when it is up.
-- It keeps `/ctl/power` open and polls it, for a shutdown that somebody else began.
-- Either way it starts `fshalt -k` and waits for it. A press during that time changes nothing. If
-  `fshalt` ends with an error, the driver says so and waits for the next press.
+- It keeps `/ctl/power` open for writing and polls it, for a shutdown that somebody else began.
+- Either way it carries the shutdown through itself (section 5). A press during that time changes
+  nothing. If the machine stays on, the console says what the next press will do, and the driver waits for
+  it. Once a shutdown has begun, only the button brings another try. While none has, a shell may still
+  begin one.
 
 It serves no name (`serves = "none"`), so the warden gives it no right to post one. Nobody holds a
 connection to it either, so the warden starts it again when it dies, within the budget it has for the
@@ -172,32 +211,23 @@ display too.
 | What | Then |
 |---|---|
 | a program that does not end | the kernel ends a process at its next return to user mode and wakes every sleep on that way but one: its last close waits for the server of the file. The second `hangup` ends that wait too |
-| a home's server that does not end | N stays above 0; 10 seconds, then on |
-| the file server refuses the commit | `fshalt` stops and says so; the machine stays up without logins |
-| an earlier write was lost | asked again at once; then on, and the console says it |
-| the pool is wedged | as a refusal, at every press: a person cuts the power |
-| the file server ends while it is asked | its names are gone: nothing is left to save, and on |
+| a home's server that does not end | its login ends it after 10 seconds; at 15 seconds the shutdown goes on |
+| a last write that the kernel still sends | N stays above 0; 15 seconds, then on |
+| the file server does not save, for any reason | the console says why; the machine stays up without logins. The next press tries again, and if that fails too, off without the save |
+| an earlier write was lost, or one write to the disk failed | asked again at once; if that saves, on, and the console says it |
+| the file server does not answer | 30 seconds, then the console says so; its answer ends the machine in order, and a press ends it without the save |
+| there is no file server | nothing is left to save, and on |
+| the file server ends without an answer, before it is asked or after | the console says that what it had not saved is lost; the next press ends the machine |
+| a panel of the trusted path is open | the sessions are ended at once; the lines wait until the panel is over, for a minute at most, and the next steps with them |
 | the file server does not end | 20 seconds, then on: what the commit covered is safe |
-| `fshalt` or the driver dies | the warden starts the driver again, which finds the state closing and goes on |
-| no PSCI | `fshalt` says that the machine can be switched off by hand |
+| the driver dies | the warden starts it again, and it finds the state closing and goes on; it does not know what the file server has answered, so one that had saved and ends then is said to have given no answer |
+| no PSCI | the console says that the machine can be switched off by hand |
 
 The Mac app has its own bound over all of it (MAC-RUNNER 4.4).
 
-## 9. State
+## 9. Left out
 
-Built: the right, the file and the walk (sections 2 to 4, the kernel's part). Not yet: Stratum's
-`halt`, `fshalt`, `power-key`, `joey`'s part of section 4, the app. Until then nothing holds
-`CAP_POWER` but `joey`, which gives it to nobody.
-
-Open, for the operator:
-
-- Section 7 has the driver start `fshalt`, and invariant I-34 lets no process with a hardware
-  allowance start another. Sections 2, 5 and 7 are settled anew with the answer.
-- Which right a person at a shell gets to shut the machine down with. The first form of `fshalt`
-  (section 5) needs one that passes to it, and `CAP_HOSTOWNER` does not. The proposal is that
-  `imperium` confers `CAP_POWER`.
-
-What the kernel does is the same with either answer to the first. The second may add to it.
-
-Not in this version: a warning to the user's programs before they are ended; the power button of a
-board whose key hangs on another controller; suspending.
+- A warning to the user's programs before they are ended.
+- The system's services are not ended. What one of them has written to a file that it still holds open,
+  and has not synced, may be lost, as when the power is cut. Corvus syncs what it keeps.
+- The power button of a board whose key hangs on another controller; suspending.

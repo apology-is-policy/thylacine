@@ -27,6 +27,7 @@ fn main() {
         ("post", 1280, 800, 1 << 13, State::Pending),
         ("dac-chown", 1280, 800, (1 << 7) | (1 << 8), State::Pending),
         ("all-minimum", 800, 720, 0x3f80, State::Pending),
+        ("imperium", 1280, 800, 0xa380, State::Pending),
         ("denied", 1280, 800, 1 << 9, State::Denied),
         ("empty", 1280, 800, 0, State::Empty),
     ] {

@@ -713,6 +713,7 @@ static void closer_enqueue_locked(struct p9_attached *a,
     a->closer_tail = e;
     __atomic_store_n(&a->closes_queued, a->closes_queued + 1u, __ATOMIC_RELEASE);
     g_closer_st.pending++;
+    if (e->job) g_closer_st.jobs_left++;
     // A busy session's closer takes the entry before it lets go of the
     // session; a queued one is already waiting for a closer.
     if (a->closer_busy || a->closer_queued) return;
@@ -976,7 +977,10 @@ static void closer_serve(struct p9_closer *self, struct p9_attached *a) {
             else if (live) g_closer_st.refused++;
             else           g_closer_st.dropped++; // the session died: its fids too
         }
-        if (e->job)    g_closer_st.jobs++;
+        if (e->job) {
+            g_closer_st.jobs++;
+            g_closer_st.jobs_left--;
+        }
         if (jlost)     g_closer_st.job_errors++;
         g_closer_st.pending--;
         __atomic_store_n(&a->closes_done, a->closes_done + 1u, __ATOMIC_RELEASE);
@@ -1185,6 +1189,13 @@ int p9_closer_start(void) {
     g_closer_spawning = true;
     spin_unlock(&g_closer_lock);
     return closer_spawn() ? 0 : -1;
+}
+
+u32 p9_closer_jobs_left(void) {
+    spin_lock(&g_closer_lock);
+    u32 n = g_closer_st.jobs_left;
+    spin_unlock(&g_closer_lock);
+    return n;
 }
 
 #ifdef KERNEL_TESTS

@@ -34,6 +34,14 @@ MUSL="$REPO_ROOT/build/pouch/musl-src"
 if [[ "${1:-}" == --musl ]]; then MUSL="$2"; shift 2; fi
 OUT="$REPO_ROOT/build/host-boundaries/gate"
 
+# A sanitizer names the functions of its report with this. The default on macOS is atos,
+# which asks the system for access to the running process: if that question stands open on
+# the screen, a leg that has something to report waits until its limit.
+if [[ -x "$LLVM_PREFIX/bin/llvm-symbolizer" ]]; then
+    export ASAN_SYMBOLIZER_PATH="$LLVM_PREFIX/bin/llvm-symbolizer"
+    export TSAN_SYMBOLIZER_PATH="$ASAN_SYMBOLIZER_PATH" UBSAN_SYMBOLIZER_PATH="$ASAN_SYMBOLIZER_PATH"
+fi
+
 rm -rf "$OUT"; mkdir -p "$OUT"
 fail=0
 drivers=()

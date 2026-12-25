@@ -170,9 +170,12 @@ pub fn to_allowance(res: &BoundResources) -> TAllowanceDesc {
 
 /// Map MMIO window `idx` from the grant into the driver's VA region, R+W (device
 /// memory; no EXEC per I-12). The PA/size came from the warden's conferred
-/// allowance, so the kernel gate admits the claim.
+/// allowance, so the kernel gate admits the claim. The kernel maps whole pages, so
+/// the mapping covers those the window lies in, as the allowance does
+/// (`to_allowance`): the window starts `base % 4096` bytes into it.
 pub fn map_mmio(res: &BoundResources, idx: usize, va: &mut DriverVa) -> Result<Mmio, Error> {
-    let (pa, size) = *res.mmio.get(idx).ok_or(Error::NoSuchResource)?;
+    let (base, len) = *res.mmio.get(idx).ok_or(Error::NoSuchResource)?;
+    let (pa, size) = crate::resource::page_round(base, len);
     let vaddr = va.take(size);
     // SAFETY: `pa..pa+size` is a real device window the warden conferred (the
     // kernel allowance gate + claim table validate it); `vaddr` is the driver's

@@ -1365,6 +1365,12 @@ fn invoke_function(
 // External command spawn (U-6c)
 // ---------------------------------------------------------------------
 
+/// Run `argv` as a typed command runs, but for the reading: its words are taken as they are,
+/// and its first names a program, never a function or a built-in. `$status` says how it ended.
+pub fn run_program(env: &mut Env, argv: &[String]) {
+    let _ = exec_external(env, argv, Span::point(0));
+}
+
 /// Spawn an external binary, wait for it, and reflect the result in
 /// `$status` + `$errstr`. The caller has already evaluated the Word
 /// list into argv; argv[0] is the binary name (a single component,

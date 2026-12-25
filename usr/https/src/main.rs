@@ -38,7 +38,7 @@ use libthyla_rs::env;
 use libthyla_rs::fs::{File, OpenOptions};
 use libthyla_rs::io::{self, Read, Write};
 use libthyla_rs::net::{Ipv4Addr, SocketAddrV4, TcpStream};
-use libthyla_rs::t_putstr;
+use libthyla_rs::println;
 
 /// The canonical system root-cert bundle path (NET-DESIGN section 9; baked at
 /// build time, the host-bake idiom).
@@ -49,7 +49,7 @@ const HTTPS_PORT: u16 = 443;
 const RESP_CAP: usize = 64 * 1024;
 
 fn fail(msg: &str) -> i64 {
-    t_putstr(msg);
+    io::err(msg.as_bytes());
     1
 }
 
@@ -89,10 +89,10 @@ fn selftest() -> i64 {
     // Building the config proves the RustCrypto provider + the parsed roots
     // compose (the same path the live fetch takes).
     let _cfg = tls::client_config(roots);
-    t_putstr(&format!(
-        "https: SELFTEST OK (baked CA bundle: {} trust anchors, client config built)\n",
+    println!(
+        "https: SELFTEST OK (baked CA bundle: {} trust anchors, client config built)",
         n
-    ));
+    );
     0
 }
 
@@ -209,12 +209,12 @@ fn live_get(host: &str, path: &str) -> i64 {
     }
     tls.close();
 
-    t_putstr(&format!(
-        "https: {}{} -> {} ({} bytes)\n",
+    println!(
+        "https: {}{} -> {} ({} bytes)",
         host,
         path,
         first_line(&resp),
         resp.len()
-    ));
+    );
     0
 }

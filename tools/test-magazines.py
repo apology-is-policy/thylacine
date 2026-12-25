@@ -104,7 +104,8 @@ def main():
                 assert races and r.returncode in (TSAN_EXIT,3),(name,'expected a race report',r.returncode,summary)
                 print(f'PASS {name}: {races} race report(s); {summary[0] if summary else "the race crashed it first"}',flush=True)
             elif must_race is None:
-                assert r.returncode==4 and not races,(name,'expected refusals and no race',r.returncode,summary)
+                # The threads may meet the fault or not; the scene that is played for it has to.
+                assert r.returncode==4 and not races and re.search(r'scenes=[1-3]\b',summary[0]),(name,'expected a refused scene and no race',r.returncode,summary)
                 print(f'PASS {name}: refused with pages parked; {summary[0]}',flush=True)
             else:
                 assert r.returncode==0 and not races and 'ThreadSanitizer' not in out,(name,r.returncode,races,summary)

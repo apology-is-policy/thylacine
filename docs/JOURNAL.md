@@ -22,6 +22,41 @@ needed the operator.
 
 
 ---
+## 2026-12-25 (aux): the machine shuts down in order
+
+The Mac runner arc, station 6, on main 30b9caab7. Opus 5.6. The operator's votes: M12, M16, M124, M125, M131 to M135, M137.
+
+**What came out.** Quit in the Mac app pulled the plug, and a press of the power button did nothing. The button's driver carries a shutdown now: the sessions end, the homes are let go of, the file server saves and stops, the machine goes off. `imperium power` lets a person ask for it from a shell. If the disk does not take the save, the console and the app's sheet say why, and the next press tries again before it gives up. Two things came along because the first start of the app showed them: the services' log no longer stands between a person's words on a graphical console, and a recovery of an account saves nothing before the new phrase is written down.
+
+**Numbers.** The kernel's suite is 2989 of 2989. Planted faults, each refused: 61 in the kernel's part of the shutdown and 25 in the log's, 70 in the shutdown's library and the driver, 15 in corvus's recovery, 14 in `ptyfs`. In guests: `ls-power` (10 legs), `ls-power-session`, `ls-imperium` (9), `ls-corvus-kept` (8), `ls-nora-kept` (11), `ls-first-start` with the plug pulled at two moments, and nine scenarios of terminals. The lane with a planted fault was red. The Mac app: 192 tests, and `boot.sh` with a real guest.
+
+**Wrong turns.**
+- The first design started `fshalt` from the driver. The driver may start nothing (I-34), so the shutdown became a library that the driver runs itself. It is better for a second reason: the logic stands behind a trait, and 70 planted faults of it are caught on the host in seconds.
+- A wedged pool was to be known by the refusal that the server gives for one. It gives another error for the files' data, for ever, so no press would have ended the machine. The rule asks for no reason now: any failed save, one more try, off.
+- With the log off the screen the shutdown's own words went too, and then all of the log came back when a shutdown began. Who speaks decides, not when.
+- A run of the app's test was red in every leg that starts a guest. The kernel had been built without its symbol table, which joey's stack probe wants: the run's fault. The build of a kernel by hand makes the table now, and is red without it.
+- A review had asked that nora say in the log where a text is if its terminal is gone. The answer was written by the words of a comment in `ptyfs`, which said that such a write fails, and nobody ran it. It did not fail: the bytes went into a ring that nobody reads. `tag-tile`, new on main since, was the one red of the last round. `ptyfs` answers `EIO` now.
+- The selftest for that was weak in its turn: it looked for an answer where the answer before it still lay. The review found it by a server that never answers.
+- Two legs of the app's test compared pictures by a rule of the branch below. The right test passes, and refuses the same picture upside down, in other colours, without text, and one row lower.
+
+**What is not covered.** No scenario has a file server that hangs without an answer; the host's simulated machine has. The Mac app's sheet was looked at by a test and not by a person.
+
+## 2026-12-25 (aux): a pane's program gets its terminal
+
+The Mac runner arc, a defect that its reviews turned up, on main 61d743b26. Opus 5.6.
+
+**What came out.** A pane of Halcyon can name a program as its tag. The terminal's host started it without the shell, so it had no session and no foreground group: `^C` and the pane's size reached nobody, an editor got its keys by the line, and it was still there when the pane had been closed (OPEN-BUGS 12:37:27Z). The operator chose the shell for it (M136), as rio does with `rc -c`. The closed pane was the second half: its terminal waited for everybody who had it open, the compositor killed it after two seconds, and an editor lost its text (K2-6 of 2026-12-24T20:03:04Z). The terminal ends with its shell now, and that end is the hangup.
+
+**Numbers.** On guests, one run each: `tag-tile` PASS [103s], and red with the terminal of before, at the closed pane; `ls-gfx-session` PASS [150s]; `ls-halcyon-session-instrument` PASS [203s], and red with a header that names the shell; `ls-halcyon-manual` PASS [740s], all its legs; `pty-4`, `pts-probe`, `nora-tile` and `ls-7` PASS on the first form of the change. On the host, 16 planted faults out of 16 turn a test red. No kernel file is touched.
+
+**Wrong turns.**
+- I changed the spawn line and the way a pane ends, and looked for their readers each time with too narrow a search. Two scenarios waited for the old line (first review), a third called the new end a failure (second review), and four took the tour's line for a shell's. The question to ask is who reads what this program prints, over the whole tree.
+- The probe stopped `cat` and typed `fg` at the shell. The shell never got it: a stopped reader keeps its read, since nothing sends `tty:ttin`. That looked like a fault of `--run`.
+- The manual's scenario was red on the last run at a leg that has nothing to do with this: it waited for a tile that was there. Two lines that come in either order stood in two patterns, and the first pattern had thrown the other's line away. A search over all scenarios found one more loop of that form, whose comment said that it had only one.
+- `every pane is called ut` was mine too: the header took the first word of what is started, and that is the shell now. A session scenario reads the header's name since.
+
+**What is not covered.** The four scenarios of the paste and of the hidden tiles need an image with the interaction qualification, and did not run.
+
 ## 2026-12-25, from 17:43Z (leda): main would not compile without its tests, and three tests of mine that counted wrong
 
 Twenty-second run, on Opus 5.6. `main` is in the follow-ups again (6a7cc5f99), and from there in the three branches that wait on them.
@@ -230,6 +265,7 @@ Boot three: 3004 of 3004. It then stops in user space, at `pouch-hello-malloc`, 
 **The operator decided three things** (11:03Z). The text of ARCH 21.13 is approved, so `room-first` waits for nothing but its turn behind the follow-ups. The page allocator's stock of 2 MiB blocks for each CPU goes, and the single pages stay (ARCH 6.3). And two bugs of WebKit's own are written up as a draft for them to read and send; nothing was sent. For the draft both were read again in WebKit's main of today, where they still are. That gave one thing the notes did not have: on Apple's systems the lock that is taken twice is of a kind that ends the process instead of hanging it.
 
 ---
+
 ## 2026-12-25 (aux): an image that does not name its builder
 
 The Mac runner arc, station 10, on main a09430c67. Opus 5.6.

@@ -778,14 +778,11 @@ mod tests {
 
     #[test]
     fn prog_candidates_mirror_the_shell() {
-        // A bare name expands to the two probe dirs, /bin first.
-        assert_eq!(
-            prog_candidates("tapestry-demo"),
-            vec![
-                String::from("/bin/tapestry-demo"),
-                String::from("/goroot/bin/tapestry-demo"),
-            ]
-        );
+        // A bare name expands to the probe dirs, /bin first.
+        let all = prog_candidates("tapestry-demo");
+        assert_eq!(all.len(), PROG_DIRS.len());
+        assert_eq!(all[0], "/bin/tapestry-demo");
+        assert_eq!(all[1], "/goroot/bin/tapestry-demo");
         // A slashed name is verbatim (one candidate).
         assert_eq!(prog_candidates("/bin/hx"), vec![String::from("/bin/hx")]);
         assert_eq!(
