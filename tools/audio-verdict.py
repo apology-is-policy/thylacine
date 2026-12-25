@@ -382,6 +382,70 @@ def selftest_music():
     return 0 if ok else 1
 
 
+def analyze_same(got, want):
+    """`got` is what was played and `want` is a file that was copied to the audio file at
+    full volume, both as s16 stereo at the device's rate: nothing is played twice, left out
+    or interrupted by silence. What was played before the file does not count. The file has
+    to be loud, and each piece unlike the others (a program is)."""
+    j = next((k for k in range(0, len(want) - 3, 4) if any(want[k:k + 4])), len(want))
+    want = want[:len(want) & ~3]
+    if j == len(want):
+        return False, "the file to compare with is silent"
+    i = got.find(want[j:j + 64])
+    while i >= 0 and i % 4:
+        i = got.find(want[j:j + 64], i + 1)
+    if i < 0:
+        return False, "the file's beginning is not there"
+    block = 4096
+    while j < len(want):
+        while j < len(want) and got[i:i + block] == want[j:j + block]:
+            i, j = i + block, j + block
+        while j < len(want) and got[i:i + 4] == want[j:j + 4]:
+            i, j = i + 4, j + 4
+        if j >= len(want):
+            break
+        at = "%.3f s (byte %d of the file)" % (i / 192000.0, j)
+        if i + 64 > len(got):
+            return False, "it ends at %s, and the file has %d bytes" % (at, len(want))
+        piece = got[i:i + 64]
+        if not any(piece):
+            return False, "silence at %s" % at
+        before, behind = want.rfind(piece, 0, j + 60), want.find(piece, j)
+        if before >= 0 and (behind < 0 or j - before <= behind - j):
+            return False, "%d bytes are played twice at %s" % (j - before, at)
+        if behind >= 0:
+            return False, "%d bytes are left out at %s" % (behind - j, at)
+        return False, "something else than the file at %s" % at
+    if any(got[i:]):
+        return False, "something is played behind the file"
+    return True, "%d bytes, %.1f s, whole and once" % (len(want), len(want) / 192000.0)
+
+
+def selftest_same():
+    rnd = random.Random(7)
+    f = bytes(rnd.randrange(1, 256) for _ in range(400000))
+    P = 2048
+    cases = [
+        ("the file, silence round it", bytes(P) + f + bytes(8 * P), True),
+        ("another sound before it", f[-9 * P:-4 * P] + bytes(P) + f + bytes(P), True),
+        ("its first period twice", f[:P] + f, False),
+        ("the whole file twice", f + f, False),
+        ("a period twice", f[:20 * P] + f[19 * P:], False),
+        ("a period left out", f[:20 * P] + f[21 * P:], False),
+        ("a period of silence in it", f[:20 * P] + bytes(P) + f[20 * P:], False),
+        ("its end missing", f[:-P], False),
+        ("other samples", bytes(rnd.randrange(1, 256) for _ in range(400000)), False),
+        ("nothing", bytes(100 * P), False),
+    ]
+    ok = True
+    for name, got, want in cases:
+        r, why = analyze_same(got, f)
+        ok = ok and r == want
+        print("selftest-same %-28s expect %-5s got %-5s %s -- %s" % (name, want, r, "ok" if r == want else "WRONG", why))
+    print("selftest-same", "PASS" if ok else "FAIL")
+    return 0 if ok else 1
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("wav", nargs="?", help="the QEMU wav capture")
@@ -390,6 +454,8 @@ def main():
                     help="require the tones SIMULTANEOUSLY (the mixing witness); default is sequential order")
     ap.add_argument("--music", action="store_true",
                     help="the game-audio witness: enough sound that is neither noise nor a stationary buzz (no --expect)")
+    ap.add_argument("--same", metavar="FILE",
+                    help="what was played is FILE's own bytes, whole and once (FILE went to /dev/nocturne/audio)")
     ap.add_argument("--selftest", action="store_true", help="prove the verdict discriminates on synthetic signals")
     a = ap.parse_args()
     if a.selftest:
@@ -397,10 +463,21 @@ def main():
         rc_seq = selftest()
         rc_chord = selftest_chord()
         rc_music = selftest_music()
-        return 0 if rc_seq == 0 and rc_chord == 0 and rc_music == 0 else 1
+        rc_same = selftest_same()
+        return 0 if rc_seq == 0 and rc_chord == 0 and rc_music == 0 and rc_same == 0 else 1
     if not a.wav:
         ap.print_usage()
         return 2
+    if a.same:
+        try:
+            with open(a.wav, "rb") as f, open(a.same, "rb") as g:
+                d, want = f.read(), g.read()
+            ok, why = analyze_same(d[d.index(b"data") + 8:], want)
+        except (OSError, ValueError) as e:
+            print("FAIL: cannot read %s or %s: %s" % (a.wav, a.same, e))
+            return 2
+        print(("PASS " if ok else "FAIL ") + why)
+        return 0 if ok else 1
     expect = tuple(float(x) for x in a.expect.split(","))
     try:
         rate, mono = read_wav(a.wav)
