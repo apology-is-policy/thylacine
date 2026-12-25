@@ -284,7 +284,7 @@ static struct Burrow *vma_free_settled_deferred(struct Vma *v, const struct Addr
         vma_block_leave(v);
         to_free = burrow_release_mapping_settled_deferred(
             v->burrow, payer, last, (v->flags & VMA_FLAG_WHOLE) != 0, out_refund);
-        if (out_freed) *out_freed = (to_free != NULL);
+        if (out_freed) *out_freed = to_free && burrow_handle_count(to_free) == 0;
         v->burrow = NULL;
     }
 

@@ -242,6 +242,7 @@ struct dev9p_priv {
     // installed once. The budget's charge is co_size + co_names_len.
     struct Spoor             *co_start;
     bool                      co_start_kept;   // held by a keep, since the handover
+    bool                      unheld;          // handed over: attached_owner's reference holds no more
     u8                       *co_names;
     u32                       co_names_len;
     u8                        co_nname;

@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md"]
 created: 2026-08-03
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -68,7 +68,8 @@ the phenotype `madvise` row: a hint is 0 on a mapped range and ENOMEM on a
 hole, and a release outside the burrow window is ENOMEM for a hole, ENOSYS for
 memory the core declines to release. And `vma_free_deferred` is a `vma_free` that hands the caller the Burrow still
 owing a physical free instead of freeing it inline — the discipline a
-FILE-backed Burrow forces (Concurrency, below). `vma_free_settled_deferred` is
+FILE-backed Burrow forces (Concurrency, below). It can also be a live one, an image the cache should let
+go, with a handle reference of its own ([[sub-kernel-burrow]]). `vma_free_settled_deferred` is
 the same with the eager charge record settled inside the mapping drop (AS-R9);
 `vma_free_deferred` is its no-payer wrapper.
 

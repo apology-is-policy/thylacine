@@ -1311,7 +1311,8 @@ static inline u32 phenotype_decide(bool crossed_pheno, bool territory_linux) {
 // that makes the child a session leader). When a Proc carrying this flag AND
 // leading its own session (p->sid == p->pid) becomes a zombie,
 // proc_become_zombie_locked terminates the remaining ALIVE members of its
-// session, and whatever else the session started (Proc.login_sid) -- the
+// session, and whatever else the session started (Proc.login_sid; of a leader within
+// a login's session, only the members, for what left them is the outer login's) -- the
 // legate-teardown pattern applied to the login session, so logout reclaims
 // the user's session (A-5 decision (3)). Set-once, never
 // cleared, NOT propagated by rfork (proc_flags is not copied), so only the

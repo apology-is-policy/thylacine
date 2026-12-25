@@ -44,15 +44,14 @@ use libthyla_rs::env;
 use libthyla_rs::fs::File;
 use libthyla_rs::io::Read;
 use libthyla_rs::process::{Child, Command, Stdio};
-use libthyla_rs::time::{sleep, Duration};
+use libthyla_rs::time::{sleep, Duration, Instant};
 use libthyla_rs::{
-    t_account_child, t_attach_9p_srv, t_close, t_explicit_bzero, t_mount, t_open, t_poll, t_putstr, t_read,
-    t_readdir, t_set_dumpable, t_set_traceable, t_torpor_wait, t_unmount, t_walk_create,
-    t_walk_open, t_write, TPollFd, T_CAP_CSPRNG_READ, T_CAP_LOCK_PAGES, T_CAP_TCB_DIAL, T_MREPL, T_OPATH, T_ORDWR,
-    T_OREAD, T_OWRITE, T_POLLIN, T_SPAWN_PERM_CONSOLE_OWNER, T_SPAWN_PERM_MAY_POST_SERVICE,
-    T_SPAWN_PERM_SEAL,
-    T_SPAWN_PERM_SESSION_HANGUP,
-    T_WALK_CREATE_DMDIR, T_WALK_OPEN_FROM_ROOT,
+    t_account_child, t_attach_9p_srv, t_close, t_explicit_bzero, t_mount, t_open, t_poll,
+    t_postnote, t_putstr, t_read, t_readdir, t_set_dumpable, t_set_traceable, t_torpor_wait,
+    t_unmount, t_walk_create, t_walk_open, t_write, TPollFd, T_CAP_CSPRNG_READ, T_CAP_LOCK_PAGES,
+    T_CAP_TCB_DIAL, T_MREPL, T_OPATH, T_ORDWR, T_OREAD, T_OWRITE, T_POLLIN,
+    T_SPAWN_PERM_CONSOLE_OWNER, T_SPAWN_PERM_MAY_POST_SERVICE, T_SPAWN_PERM_SEAL,
+    T_SPAWN_PERM_SESSION_HANGUP, T_WALK_CREATE_DMDIR, T_WALK_OPEN_FROM_ROOT,
 };
 
 const VERB_AUTH: u8 = 1;
@@ -927,10 +926,12 @@ unsafe fn evict_dek(ctl_root: i64, dsid: u64) -> bool {
 // the mount table).
 //
 // The proxy is --single-session: it serves login's one attach and exits when
-// login closes it at logout; login then reaps it. login (PRINCIPAL_SYSTEM)
-// cannot KILL the user-owned proxy (the kill axes are owner / CAP_HOSTOWNER /
-// CAP_KILL, none of which login holds against a user-owned Proc), so the
-// cooperative serve-one teardown is the mechanism. login confers
+// login closes it at logout; login then reaps it. That needs everybody else to
+// have let the home go, so the wait has a bound, and past it login ends the proxy
+// with a note, which a parent may post to its child whoever owns it. No write is
+// lost with it: the attach is strict (no T_ATTACH_9P_LOOSE), so the kernel holds none
+// back, and a write() that returned was answered by the coordinator, through a proxy
+// that keeps nothing. What still holds the home gets errors. login confers
 // MAY_POST_SERVICE on the proxy via the one-hop delegation (login holds the bit
 // from joey); it does NOT confer CONSOLE_TRUSTED (I-27).
 
@@ -942,6 +943,13 @@ struct HomeSession {
     proxy: Child,
     attach_root: i64,
     mount_path: Vec<u8>,
+}
+
+// End the home's server and reap it.
+unsafe fn end_proxy(proxy: &mut Child) {
+    if t_postnote(proxy.pid() as i64, b"kill".as_ptr(), 4) == 0 {
+        let _ = proxy.wait();
+    }
 }
 
 // mkdir-if-absent then O_PATH-open: a non-opened walkable handle usable as a
@@ -1097,14 +1105,17 @@ unsafe fn bind_home(
             }
         }
         drain_proxy_stderr(err_fd);
+        if !matches!(proxy.try_wait(), Ok(None)) {
+            drain_proxy_stderr(err_fd); // what it said between the two
+            t_putstr("login: the home's server ended before the home was there\n");
+            return None;
+        }
         let _ = t_torpor_wait(&pacer as *const u32, 0, 1000);
     }
     drain_proxy_stderr(err_fd);
     if attach_root < 0 {
         t_putstr("login: home attach failed (proxy never posted /srv/home)\n");
-        // The single-session proxy never got its client; it is still in accept.
-        // login cannot kill it; drop the Child (the kernel reaps it when login
-        // exits). This is a failed login.
+        end_proxy(&mut proxy); // it may wait for its client still
         return None;
     }
 
@@ -1237,14 +1248,29 @@ unsafe fn seed_session_env(user: &[u8]) {
     }
 }
 
+/// How long a logout waits for the home to be let go of. The programs of the session have
+/// ended; the kernel may still be sending the closes of their files.
+const HOME_LET_GO: Duration = Duration::from_secs(10);
+
 // unbind_home: logout teardown. Unmount /home/<user> + close login's attach ->
 // the proxy's single upstream EOFs -> the proxy returns from serve and exits ->
-// reap it (ut was already reaped, so this wait collects the proxy).
+// reap it. What holds the home past HOME_LET_GO does not hold up the logout: the next
+// login and the eviction of the home's key, behind this, wait for nobody.
 unsafe fn unbind_home(mut sess: HomeSession) {
     let _ = t_unmount(sess.mount_path.as_ptr(), sess.mount_path.len());
     let _ = t_close(sess.attach_root);
     t_putstr("login: logout: home unmounted; reaping the home proxy\n");
-    let _ = sess.proxy.wait();
+    let since = Instant::now();
+    while matches!(sess.proxy.try_wait(), Ok(None)) {
+        if since.elapsed() >= HOME_LET_GO {
+            // The scenarios take this line for a defect wherever it comes (lib.exp), and the
+            // one below for a home that nothing held.
+            t_putstr("login: logout: the home is still in use after 10 s; its server is ended\n");
+            end_proxy(&mut sess.proxy);
+            return;
+        }
+        let _ = sleep(Duration::from_millis(5));
+    }
     t_putstr("login: logout: home proxy reaped\n");
 }
 
@@ -1558,6 +1584,9 @@ pub extern "C" fn rs_main() -> i64 {
             .identity(pid, gid, &supp)
             .account(session_account.0, session_account.1)
             .caps(0)
+            // It has the console and the home, and no login session's number, so no logout
+            // would end what another program of the user's made of it with a debugger.
+            .perm(T_SPAWN_PERM_SEAL)
             .stdin(Stdio::Inherit)
             .stdout(Stdio::Inherit)
             .stderr(Stdio::Inherit);
@@ -1703,8 +1732,7 @@ pub extern "C" fn rs_main() -> i64 {
     let session_status = child.wait();
     // The logout's steps SAY themselves: a stall between here and the
     // getty's next prompt has no other witness (the console shows nothing
-    // until login exits), and the home proxy's reap below can block for as
-    // long as any process of the session outlives it.
+    // until login exits), and the home proxy's reap below can take HOME_LET_GO.
     match &session_status {
         Ok(st) => {
             let mut m = String::from("login: session ended (code ");

@@ -4133,48 +4133,88 @@ static int do_recover_e2e(void) {
 // against stealing a tracked child ONLY because every joey wait for a
 // specific child is by-pid (t_wait_pid_for(pid)) -- a tracked child's zombie
 // can be consumed here iff its by-pid wait has not started yet, which the
-// call placement avoids: the sweep runs only between session waits in the
-// getty loop, never between a spawn and its by-pid wait.
+// call placement avoids: the sweep runs only between sessions in the getty
+// loop, never between a spawn and its wait, and wait_session, which reaps any
+// child while a session runs, looks for the one it waits for itself.
 //
 // The packed word, unlike the raw one, tells a death by note from an exit: the
 // raw word reads 1 for every kill, so a debuggee ended by EXITKILL, a daemon
 // that faulted and a program that exited 1 all printed the same line. A
 // stop/continue report needs WAIT_UNTRACED/WAIT_CONTINUED, so this wait sees
 // exits only.
+static void say_reaped(long pid, int st) {
+    // #80: decide the case instead of hedging. The audit-F3 neutral wording
+    // existed only because joey could not tell an adopted orphan from one
+    // of its own boot servers dying; the daemon registry now can, and the
+    // two get opposite labels because they carry opposite weight. On an
+    // overflowed registry, report UNKNOWN -- never downgrade a possible
+    // server death to routine hygiene. The kernel names the orphan itself
+    // at adoption ("proc: orphan pid=... name=..."), so the routine line
+    // stays greppable back to WHICH Proc without joey holding a name table.
+    char nb[24];
+    const char *dn = g_joey_daemon_overflow ? (const char *)0
+                                            : joey_daemon_name(pid);
+    if (dn) {
+        t_putstr("joey: DAEMON EXITED: ");
+        t_putstr(dn);
+        t_putstr(" pid=");
+    } else if (g_joey_daemon_overflow) {
+        t_putstr("joey: reaped child (daemon-or-orphan UNKNOWN: registry "
+                 "overflowed) pid=");
+    } else {
+        t_putstr("joey: reaped adopted orphan pid=");
+    }
+    t_putstr(itoa_dec(pid, nb, sizeof(nb)));
+    if (WAIT_IF_SIGNALED(st)) {
+        t_putstr(" signal=");
+        t_putstr(itoa_dec(WAIT_TERMSIG(st), nb, sizeof(nb)));
+    } else {
+        t_putstr(" status=");
+        t_putstr(itoa_dec(WAIT_EXITSTATUS(st), nb, sizeof(nb)));
+    }
+    t_putstr("\n");
+}
+
 static void reap_adopted_orphans(void) {
     for (;;) {
         int st = 0;
         long r = t_wait_pid_for(-1, WAIT_WNOHANG | WAIT_PACKED, &st);
         if (r <= 0) break;
-        // #80: decide the case instead of hedging. The audit-F3 neutral wording
-        // existed only because joey could not tell an adopted orphan from one
-        // of its own boot servers dying; the daemon registry now can, and the
-        // two get opposite labels because they carry opposite weight. On an
-        // overflowed registry, report UNKNOWN -- never downgrade a possible
-        // server death to routine hygiene. The kernel names the orphan itself
-        // at adoption ("proc: orphan pid=... name=..."), so the routine line
-        // stays greppable back to WHICH Proc without joey holding a name table.
+        say_reaped(r, st);
+    }
+}
+
+// wait_session -- the end of the login `lpid`, with init's duty done meanwhile. A
+// zombie keeps its mappings, and with them the files they come from, until it is
+// reaped; login does not end before the home is let go of; so an orphan of the
+// session that waited for the sweep between two logins could keep login from ending.
+// A server's end is said at once. An orphan's line would fall into the middle of what
+// somebody works on, so it is kept for the end of the session, the first
+// SESSION_ORPHANS of them; the rest are counted.
+#define SESSION_ORPHANS 32
+static void wait_session(long lpid) {
+    static struct { long pid; int st; } kept[SESSION_ORPHANS];
+    unsigned int n = 0;
+    for (;;) {
+        int st = 0;
+        long r = t_wait_pid_for(-1, WAIT_PACKED, &st);
+        if (r == lpid) break;
+        if (r <= 0) {
+            (void)t_wait_pid_for((int)lpid, 0, &st);   // no answer about any child: ask about this one
+            break;
+        }
+        if (g_joey_daemon_overflow || joey_daemon_name(r)) {
+            say_reaped(r, st);
+            continue;
+        }
+        if (n < SESSION_ORPHANS) { kept[n].pid = r; kept[n].st = st; }
+        n++;
+    }
+    for (unsigned int i = 0; i < n && i < SESSION_ORPHANS; i++) say_reaped(kept[i].pid, kept[i].st);
+    if (n > SESSION_ORPHANS) {
         char nb[24];
-        const char *dn = g_joey_daemon_overflow ? (const char *)0
-                                                : joey_daemon_name(r);
-        if (dn) {
-            t_putstr("joey: DAEMON EXITED: ");
-            t_putstr(dn);
-            t_putstr(" pid=");
-        } else if (g_joey_daemon_overflow) {
-            t_putstr("joey: reaped child (daemon-or-orphan UNKNOWN: registry "
-                     "overflowed) pid=");
-        } else {
-            t_putstr("joey: reaped adopted orphan pid=");
-        }
-        t_putstr(itoa_dec(r, nb, sizeof(nb)));
-        if (WAIT_IF_SIGNALED(st)) {
-            t_putstr(" signal=");
-            t_putstr(itoa_dec(WAIT_TERMSIG(st), nb, sizeof(nb)));
-        } else {
-            t_putstr(" status=");
-            t_putstr(itoa_dec(WAIT_EXITSTATUS(st), nb, sizeof(nb)));
-        }
+        t_putstr("joey: and more adopted orphans: ");
+        t_putstr(itoa_dec((long)(n - SESSION_ORPHANS), nb, sizeof(nb)));
         t_putstr("\n");
     }
 }
@@ -4185,11 +4225,10 @@ static void reap_adopted_orphans(void) {
 // opened BEFORE relinquishing its console-attach (audit F2: SYS_CONSOLE_OPEN is
 // gated on console-attach, which joey drops right after the open; a user shell
 // can never open the console). Each iteration sweeps adopted-orphan zombies
-// (2B-F3: orphans that died during the previous session), then spawns
-// /sbin/login on cfd (fd 0/1/2) and waits the session BY PID -- the by-pid
-// wait ignores adopted orphans' exits (the kernel cond filter skips them), so
-// an orphan death mid-session can neither end the session wait early nor
-// respin a second login on the same cfd (the pre-2B-F3 wait-any hazard). On
+// (2B-F3: orphans that died since), then spawns
+// /sbin/login on cfd (fd 0/1/2) and waits for that pid (wait_session), reaping
+// what else ends meanwhile, so an orphan death mid-session can neither end the
+// session wait early nor respin a second login on the same cfd. On
 // logout it loops (getty), reusing the SAME cfd (joey holds it for the loop's
 // lifetime; each login inherits a ref, released at its reap). In the harness,
 // login blocks reading /dev/cons (no input) -- harmless, QEMU is already
@@ -4298,10 +4337,8 @@ static void session_getty_loop(long cfd, long consctl_fd) {
             if (founding) t_putstr("joey: the system has no owner and /bin/founding does not start\n");
             break;
         }
-        int st = 0;
-        // Wait the session BY PID; on logout, loop -> sweep orphans -> fresh
-        // login on the SAME cfd.
-        (void)t_wait_pid_for((int)lpid, 0, &st);
+        // On logout, loop -> sweep orphans -> fresh login on the SAME cfd.
+        wait_session(lpid);
         // Pace respawns (RW-6 R4-F2): block on a never-woken stack-local pacer for
         // the backoff so a fast-exiting login cannot 100%-CPU spin spawn/reap. In the
         // harness login blocks on /dev/cons and never exits, so this never fires; it

@@ -184,15 +184,26 @@ static void dev9p_handover(struct Spoor *c) {
     // its close follows. A kept one's does not: content_versioned refuses it.
     if (p->wb_eligible) extinction("dev9p: the image cache keeps an open that can stage");
     if (p->fid_owned) (void)p9_client_fid_keep(p->client, p->fid);
-    if (!p->cached_open) return;
-    u32 rfid = __atomic_load_n(&p->co_rfid, __ATOMIC_ACQUIRE);
-    u32 kfid = __atomic_load_n(&p->co_kfid, __ATOMIC_ACQUIRE);
-    if (rfid != P9_NOFID) (void)p9_client_fid_keep(p->client, rfid);
-    if (kfid != P9_NOFID) (void)p9_client_fid_keep(p->client, kfid);
-    if (p->co_start) {
-        p->co_start_kept = true;
-        spoor_keep(p->co_start);
+    if (p->cached_open) {
+        u32 rfid = __atomic_load_n(&p->co_rfid, __ATOMIC_ACQUIRE);
+        u32 kfid = __atomic_load_n(&p->co_kfid, __ATOMIC_ACQUIRE);
+        if (rfid != P9_NOFID) (void)p9_client_fid_keep(p->client, rfid);
+        if (kfid != P9_NOFID) (void)p9_client_fid_keep(p->client, kfid);
+        if (p->co_start) {
+            p->co_start_kept = true;
+            spoor_keep(p->co_start);
+        }
     }
+    // Last: this may close the session's other kept files, and take the cache's hold on
+    // this one. The hold of the references is still the caller's, so c stays.
+    p->unheld = true;
+    p9_attached_unhold(p->attached_owner);
+}
+
+// Dev.unheld: nothing but the image cache holds c's session.
+static bool dev9p_unheld(struct Spoor *c) {
+    struct dev9p_priv *p = priv_of(c);
+    return p && p9_attached_unheld(p->attached_owner);
 }
 
 void dev9p_stamp_origin(struct Spoor *root, const struct Spoor *transport) {
@@ -3085,7 +3096,8 @@ static int dev9p_close(struct Spoor *c) {
     }
 
     if (p->attached_owner) {
-        p9_attached_unref(p->attached_owner);
+        if (p->unheld) p9_attached_unref_unheld(p->attached_owner);
+        else           p9_attached_unref(p->attached_owner);
         p->attached_owner = NULL;
     }
     path_unref(p->origin);   // NULL-safe
@@ -4509,6 +4521,7 @@ VISIBLE_IF_KERNEL_TESTS struct Dev dev9p = {
     .remote   = dev9p_spoor_remote,   // DISTRO 4.6: served-link containment
     .content_versioned = dev9p_content_versioned,
     .handover = dev9p_handover,
+    .unheld = dev9p_unheld,
 
     .remove   = dev9p_remove,
     .wstat    = dev9p_wstat,
