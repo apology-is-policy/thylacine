@@ -2093,10 +2093,10 @@ replace is a detach of the window, whose release runs before the swap
 
 **`sys_burrow_detach_for_proc(p, vaddr, length)`** is a shape check
 (`detach_shape_check`: -1 for a zero length, an unaligned base, a span
-leaving user VA), the window-or-identity admission (`detach_in_window` OR
-`detach_is_hw_map_locked`, under `as->lock`), `burrow_release_ahead` for a long
-range in the window ([[sub-kernel-burrow]]; a dying thread's call ends there), and
-ONE call: `vma_detach_range_in(p->as, proc_resource_exempt(p), p, vaddr, length, 0,
+leaving user VA) and then `burrow_detach_range` for a range in the window
+(`detach_in_window`; [[sub-kernel-burrow]]), or, for exactly a hardware window
+(`detach_is_hw_map_locked`), ONE call under `as->lock`:
+`vma_detach_range_in(p->as, proc_resource_exempt(p), p, vaddr, length, 0,
 &dead)`; the chain of dead Burrows goes to `burrow_free_deferred` after the
 unlock (the possibly-sleeping FILE frees run with no lock held). The ABI stays
 `0 / -1` (`rc == 0 ? 0 : -1`): `SYS_BURROW_DETACH` 38 answers the Linux

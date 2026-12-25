@@ -81,7 +81,7 @@
 (* Maps to the code (specs/SPEC-TO-CODE.md, "capacity.tla"):               *)
 (*   Touch    -> arch/arm64/fault.c, the ANON_LAZY miss (charge, alloc,    *)
 (*               pagemap_install)                                           *)
-(*   Decommit -> kernel/burrow.c::release_piece_in (SYS_BURROW_DECOMMIT)   *)
+(*   Decommit -> kernel/burrow.c::release_in_pieces (SYS_BURROW_DECOMMIT)  *)
 (*   Detach   -> kernel/vma.c::vma_detach_range_in, phase 3: the ANON_LAZY  *)
 (*               release (burrow_release_lazy_range_in) BEFORE the          *)
 (*               geometry change; the free is vma_free_deferred's last drop *)

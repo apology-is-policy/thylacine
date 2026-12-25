@@ -997,7 +997,7 @@ a guard -- answers with nothing changed: since B-1b `-T_E_NOMEM` for a hole
 and `-T_E_INVAL` for another kind of mapping, Linux's madvise errnos, which
 `sys_burrow_decommit_core` extends with the window's `-T_E_NOSYS` and the
 native 84 flattens to -1), then the release, piece by piece
-(`release_pieces`, `release_piece_in`): in each mapping the leaf PTEs first (the burrow_unmap
+(`release_in_pieces`, `piece_end_in`): in each mapping the leaf PTEs first (the burrow_unmap
 discipline: TLBI before any page reaches the buddy), then its pages. It spans the
 pieces a protect cut, as Linux's `madvise` spans VMAs.
 
@@ -1012,18 +1012,22 @@ time, and `Decommit` in `specs/capacity.tla` takes one slot at a time. A thread 
 is to die ends the call between two pieces with `-T_E_IO`
 (`long_loops.decommit`, `.decommit_pieces`, `.decommit_of_what_changed`).
 
-`burrow_release_ahead(p, vaddr, length, extra_vmas)` is the first half of a long
-unmap, for `SYS_BURROW_DETACH`, the phenotype's `munmap` and its two `MAP_FIXED`
-rows. A range of at most one piece is left to the detach. A longer one is refused
-as the detach would refuse it, with nothing changed; else its leaves and lazy pages
-go by the same loop, which here admits files, shared anonymous memory and eager
-blocks too and only unmaps those (a block's leaves are counted by length: it has no
-pagemap and is all there). The mappings stay until the detach, which has two
-consequences: a sibling that uses memory the call is unmapping reads zeroes before it
-faults, and if a sibling changes the range so that the detach is refused after all,
-what was released stays released (`long_loops.detach`, `.detach_pieces`, `.map_over`).
-Still one hold for any length: a fork's clone of the space (19 ms for 256 MiB) and
-`SYS_JIT_DESTROY`.
+`burrow_detach_range(p, vaddr, length)` is the unmap of `SYS_BURROW_DETACH` and the
+phenotype's `munmap`, in the same pieces (`piece_end_in`; an eager block has no
+pagemap and is all there, so its leaves are counted by length; a mapping shared in is
+never cut). Each piece is a whole `vma_detach_range_in` of its own part, from the low
+end up: at any moment an address is mapped with what it holds, or not mapped. The
+refusal is asked for the whole range before the first piece. The first piece can cut a
+mapping in its middle where the range as a whole only trims it; with no slot or no
+struct for that tail the range goes in one hold, as it always did.
+
+A `MAP_FIXED` may not leave a hole for a sibling's `mmap` to land in, so it cannot go
+that way. `burrow_release_ahead` takes the leaves and the lazy pages out in pieces and
+leaves the mappings, and the replace exchanges those in one hold. A sibling that uses
+the memory meanwhile reads zeroes, which for an anonymous mapping is what it is about
+to hold. Tests: `long_loops.detach`, `.detach_pieces`, `.map_over`, `.no_struct`,
+`.refused_at_the_end`. Still one hold for any length: a fork's clone of the space
+(19 ms for 256 MiB) and `SYS_JIT_DESTROY`.
 
 `burrow_map_fixed_in` gained `payer` and lost its unconditional PTE teardown:
 the surgery is `vma_replace_range_in`, whose detach uninstalls after its

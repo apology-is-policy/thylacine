@@ -1800,40 +1800,12 @@ static int advise_admits_in(struct AddrSpace *as, u64 vaddr, u64 end, enum relea
     return cur < end ? -(int)T_E_NOMEM : 0;                          // a hole at the tail
 }
 
-#ifdef KERNEL_TESTS
-// Between two pieces, where a release holds no lock: a sibling's turn.
-static void (*release_pause_hook)(struct AddrSpace *, u64);
-void burrow_release_pause_hook_for_test(void (*hook)(struct AddrSpace *, u64)) {
-    __atomic_store_n(&release_pause_hook, hook, __ATOMIC_RELEASE);
-}
-#endif
-
-// Lets go of as->lock between two pieces of a release that goes on at `at`, for a
-// sibling's fault and for the CPU. True: the thread is to die, and the lock is not held.
-static bool release_pause(struct AddrSpace *as, u64 at) {
-    spin_unlock(&as->lock);
-#ifdef KERNEL_TESTS
-    void (*hook)(struct AddrSpace *, u64) = __atomic_load_n(&release_pause_hook, __ATOMIC_ACQUIRE);
-    if (hook) hook(as, at);
-#else
-    (void)at;
-#endif
-    if (sched_loop_pause(SCHED_LOOP_STRIDE - 1u)) return true;
-    spin_lock(&as->lock);
-    return false;
-}
-
-// One piece of a release: SCHED_LOOP_STRIDE resident pages from `at` on, a mapping
-// with none counting for one, an eager block all resident. Returns where the next piece
-// starts, `end` when there is none. The lock was free since the range was admitted, so
-// a mapping that is not admitted any more is passed over, and a hole is nothing to
-// release.
-//
-// In each mapping the leaf PTEs go first (+ broadcast TLBI), then the pages: no stale
-// entry aliases a recycled page. Only plain lazy memory has pages to give: another
-// space may map a shared one's (I-7), a file's are the Image cache's, an eager block
-// goes whole. For those the uninstall is all, and refunds the leaves that were counted.
-static u64 release_piece_in(struct AddrSpace *as, u64 at, u64 end, enum release_kind kind) {
+// Where a piece of the work on [at, end) ends: SCHED_LOOP_STRIDE resident pages on, a
+// mapping with none counting for one and an eager block, which has no pagemap, all
+// resident. A mapping shared in is never cut (its sharer's teardown matches the span).
+// Caller holds as->lock.
+static u64 piece_end_in(struct AddrSpace *as, u64 at, u64 end) {
+    if (end - at <= (u64)SCHED_LOOP_STRIDE * PAGE_SIZE) return end;
     size_t left = SCHED_LOOP_STRIDE;
     for (struct Vma *v = vma_next_overlap_in(as, at, end);
          v && v->vaddr_start < end; v = v->next) {
@@ -1841,8 +1813,7 @@ static u64 release_piece_in(struct AddrSpace *as, u64 at, u64 end, enum release_
         const u64 lo = v->vaddr_start > at  ? v->vaddr_start : at;
         const u64 hi = v->vaddr_end   < end ? v->vaddr_end   : end;
         size_t n = 0;
-        u64 upto = hi;
-        if (release_admits(v, kind)) {
+        if (release_admits(v, RELEASE_AHEAD)) {
             struct Burrow *b = v->burrow;
             const size_t slot = (size_t)((v->burrow_offset + (lo - v->vaddr_start)) / PAGE_SIZE);
             const size_t stop = slot + (size_t)((hi - lo) / PAGE_SIZE);
@@ -1855,24 +1826,64 @@ static u64 release_piece_in(struct AddrSpace *as, u64 at, u64 end, enum release_
                     if (past >= stop) break;
                     past++;
                 }
-                if (past < stop) upto = lo + (u64)(past - slot) * PAGE_SIZE;
+                if (past < stop) return lo + (u64)(past - slot) * PAGE_SIZE;
             }
-            (void)vma_uninstall_range_in(as, lo, upto);
-            (void)burrow_release_lazy_range_in(as, v, lo, upto);
         }
-        at = upto;
-        if (upto < hi) return at;
+        at = hi;
         left -= n ? n : 1u;
     }
     return end;
 }
 
-// The whole of it. What a range holds is the program's choice, so between two pieces
-// the lock is let go, for a sibling's fault and for the CPU. Called with as->lock held.
-// 0, or -T_E_IO for a thread that is to die; the lock is free after either.
-static int release_pieces(struct AddrSpace *as, u64 vaddr, u64 end, enum release_kind kind) {
-    for (u64 at = vaddr; (at = release_piece_in(as, at, end, kind)) < end; )
-        if (release_pause(as, at)) return -(int)T_E_IO;
+#ifdef KERNEL_TESTS
+// Between two pieces, where the lock is free: a sibling's turn.
+static void (*piece_pause_hook)(struct AddrSpace *, u64);
+void burrow_piece_pause_hook_for_test(void (*hook)(struct AddrSpace *, u64)) {
+    __atomic_store_n(&piece_pause_hook, hook, __ATOMIC_RELEASE);
+}
+#endif
+
+// Lets go of as->lock between two pieces, for a sibling's fault and for the CPU, and
+// frees what the last one left dead. The next starts at `at`. True: the thread is to
+// die, and the lock is not held.
+static bool piece_pause(struct AddrSpace *as, u64 at, struct Burrow *dead) {
+    spin_unlock(&as->lock);
+    burrow_free_deferred(dead);
+#ifdef KERNEL_TESTS
+    void (*hook)(struct AddrSpace *, u64) = __atomic_load_n(&piece_pause_hook, __ATOMIC_ACQUIRE);
+    if (hook) hook(as, at);
+#else
+    (void)at;
+#endif
+    if (sched_loop_pause(SCHED_LOOP_STRIDE - 1u)) return true;
+    spin_lock(&as->lock);
+    return false;
+}
+
+// Releases [vaddr, end), the mappings staying. The lock was free since the range was
+// admitted, so each mapping is asked again: one that is not admitted any more is passed
+// over, and a hole is nothing to release. Called with as->lock held. 0, or -T_E_IO for a
+// thread that is to die; the lock is free after either.
+//
+// In each mapping the leaf PTEs go first (+ broadcast TLBI), then the pages: no stale
+// entry aliases a recycled page. Only plain lazy memory has pages to give: another
+// space may map a shared one's (I-7), a file's are the Image cache's, an eager block
+// goes whole. For those the uninstall is all, and refunds the leaves that were counted.
+static int release_in_pieces(struct AddrSpace *as, u64 vaddr, u64 end, enum release_kind kind) {
+    for (u64 at = vaddr; ; ) {
+        const u64 upto = piece_end_in(as, at, end);
+        for (struct Vma *v = vma_next_overlap_in(as, at, upto);
+             v && v->vaddr_start < upto; v = v->next) {
+            if (!release_admits(v, kind)) continue;
+            const u64 lo = v->vaddr_start > at   ? v->vaddr_start : at;
+            const u64 hi = v->vaddr_end   < upto ? v->vaddr_end   : upto;
+            (void)vma_uninstall_range_in(as, lo, hi);
+            (void)burrow_release_lazy_range_in(as, v, lo, hi);
+        }
+        if (upto >= end) break;
+        if (piece_pause(as, upto, NULL)) return -(int)T_E_IO;
+        at = upto;
+    }
     spin_unlock(&as->lock);
     return 0;
 }
@@ -1891,7 +1902,7 @@ static int advise_release(struct Proc *p, u64 vaddr, size_t length, enum release
 
     spin_lock(&p->as->lock);
     int rc = advise_admits_in(p->as, vaddr, end, kind);
-    if (rc == 0) return release_pieces(p->as, vaddr, end, kind);
+    if (rc == 0) return release_in_pieces(p->as, vaddr, end, kind);
     spin_unlock(&p->as->lock);
     return rc;
 }
@@ -1909,8 +1920,35 @@ int burrow_release_ahead(struct Proc *p, u64 vaddr, u64 length, u32 extra_vmas) 
     if (length <= (u64)SCHED_LOOP_STRIDE * PAGE_SIZE)       return 0;
     spin_lock(&p->as->lock);
     int rc = vma_detach_refusal_in(p->as, proc_resource_exempt(p), vaddr, length, extra_vmas);
-    if (rc == 0) return release_pieces(p->as, vaddr, vaddr + length, RELEASE_AHEAD);
+    if (rc == 0) return release_in_pieces(p->as, vaddr, vaddr + length, RELEASE_AHEAD);
     spin_unlock(&p->as->lock);
+    return rc;
+}
+
+int burrow_detach_range(struct Proc *p, u64 vaddr, u64 length) {
+    if (!p || !p->as)                                       return -(int)T_E_INVAL;
+    struct AddrSpace *as = p->as;
+    const bool exempt = proc_resource_exempt(p);
+    struct Burrow *dead = NULL;
+    spin_lock(&as->lock);
+    const u64 end = vaddr + length;
+    u64 upto = piece_end_in(as, vaddr, end);
+    int rc = upto < end ? vma_detach_refusal_in(as, exempt, vaddr, length, 0) : 0;
+    for (u64 at = vaddr; rc == 0; upto = piece_end_in(as, at, end)) {
+        rc = vma_detach_range_in(as, exempt, p, at, upto - at, 0, &dead);
+        // The first piece may cut a mapping in its middle where the range as a whole only
+        // trims it. With no slot or no struct for that tail, the range goes in one hold.
+        if (rc == -(int)T_E_NOMEM && at == vaddr && upto < end) {
+            upto = end;
+            rc = vma_detach_range_in(as, exempt, p, vaddr, length, 0, &dead);
+        }
+        if (rc != 0 || upto >= end) break;
+        if (piece_pause(as, upto, dead)) return -(int)T_E_IO;
+        dead = NULL;
+        at = upto;
+    }
+    spin_unlock(&as->lock);
+    burrow_free_deferred(dead);
     return rc;
 }
 

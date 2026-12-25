@@ -7709,14 +7709,12 @@ s64 sys_burrow_detach_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw) {
     u64 length;
     if (detach_shape_check(p, vaddr_raw, length_raw, &length) != 0)
         return -1;
-    if (detach_in_window(vaddr_raw, length) &&
-        burrow_release_ahead(p, vaddr_raw, length, 0) != 0)
-        return -1;
+    if (detach_in_window(vaddr_raw, length))
+        return burrow_detach_range(p, vaddr_raw, length) == 0 ? 0 : -1;
     struct Burrow *dead = NULL;
     int rc = -1;
     spin_lock(&p->as->lock);
-    if (detach_in_window(vaddr_raw, length) ||
-        detach_is_hw_map_locked(p, vaddr_raw, length))
+    if (detach_is_hw_map_locked(p, vaddr_raw, length))
         rc = vma_detach_range_in(p->as, proc_resource_exempt(p), p,
                                  vaddr_raw, length, 0, &dead);
     spin_unlock(&p->as->lock);
@@ -7739,15 +7737,7 @@ s64 sys_munmap_range_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw) {
         return -(s64)T_E_INVAL;
     if (!detach_in_window(vaddr_raw, length))
         return -(s64)T_E_NOSYS;
-    int rc = burrow_release_ahead(p, vaddr_raw, length, 0);
-    if (rc != 0) return (s64)rc;
-    struct Burrow *dead = NULL;
-    spin_lock(&p->as->lock);
-    rc = vma_detach_range_in(p->as, proc_resource_exempt(p), p,
-                                 vaddr_raw, length, 0, &dead);
-    spin_unlock(&p->as->lock);
-    burrow_free_deferred(dead);
-    return (s64)rc;
+    return burrow_detach_range(p, vaddr_raw, length);
 }
 
 static s64 sys_burrow_detach_handler(u64 vaddr_raw, u64 length_raw) {

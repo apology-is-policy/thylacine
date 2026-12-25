@@ -206,6 +206,9 @@ struct Vma *vma_alloc_guard(u64 vaddr_start, u64 vaddr_end) {
     if (vaddr_start & (PAGE_SIZE - 1))  return NULL;
     if (vaddr_end   & (PAGE_SIZE - 1))  return NULL;
 
+#ifdef KERNEL_TESTS
+    if (g_vma_refuse_for_test) return NULL;
+#endif
     struct Vma *v = kmem_cache_alloc(g_vma_cache, KP_ZERO);
     if (!v) return NULL;
 
@@ -604,6 +607,12 @@ int vma_detach_refusal_in(struct AddrSpace *as, bool exempt, u64 vaddr, u64 leng
                           u32 extra_vmas) {
     struct detach_plan plan;
     int rc = detach_decide_in(as, exempt, vaddr, length, extra_vmas, &plan);
+    // The caller's own mapping needs a struct too. The callers so far insert one.
+    if (rc == 0 && extra_vmas) {
+        struct Vma *own = vma_alloc_guard(vaddr, vaddr + length);
+        if (own) vma_free(own);
+        else     rc = -(int)T_E_NOMEM;
+    }
     if (plan.piece) vma_free(plan.piece);       // never the Burrow's last mapping: `first` has one
     return rc;
 }

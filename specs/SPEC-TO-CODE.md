@@ -4002,7 +4002,7 @@ second invariant and why both buggy cfgs are judged on it.
   .., p->as, ..)` charges the node pages it allocates to the SAME address space
   (a refused charge installs nothing and takes the graceful per-Proc
   terminate). Metadata rides the slot it indexes -- not modelled separately.
-- **`Decommit(b, s)`** -> `kernel/burrow.c::release_piece_in`
+- **`Decommit(b, s)`** -> `kernel/burrow.c::release_in_pieces`
   (`SYS_BURROW_DECOMMIT` 84): take, free, uncharge per slot; the mapping kept.
 - **`Detach(b, s)`** -> `kernel/vma.c::vma_detach_range_in`, phase 3:
   `burrow_release_lazy_range_in(as, v, lo, hi)` over the overlap BEFORE the

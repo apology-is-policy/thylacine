@@ -179,12 +179,10 @@ accounting law of [[spec-capacity]].
 
 What a range holds is the program's choice: 256 MiB of touched memory took 32 ms
 under that hold on the Pi (2026-12-25), and a syscall body is not preempted. So the
-unmapping syscalls call `burrow_release_ahead` first for a range of more than 256
-pages ([[sub-kernel-burrow]]): it asks `vma_detach_refusal_in`, which is phase 1
-alone (`detach_decide_in`, shared by both; the tail piece it allocated is freed
-again, so a shortfall too is found before anything goes), and then takes the leaves
-and the lazy pages out in pieces. The detach asks everything again, since the lock
-was free in between.
+unmapping syscalls call it a piece at a time (`burrow_detach_range`,
+[[sub-kernel-burrow]]), and each call is a whole detach of its own part. The whole
+range is asked first: `vma_detach_refusal_in` is phase 1 alone (`detach_decide_in`,
+shared by both), with the structs it allocated freed again.
 
 *Phase 1 decides every refusal and mutates nothing.* The shape first
 (`-T_E_INVAL`: a zero length, an unaligned base or length, a wrap, an end above

@@ -1054,16 +1054,23 @@ int burrow_decommit(struct Proc *p, u64 vaddr, size_t length);
 // errnos, same locks.
 int burrow_dontneed(struct Proc *p, u64 vaddr, size_t length);
 
-// The first half of a long unmap (SYS_BURROW_DETACH, munmap, a MAP_FIXED over what is
-// there): the leaves of [vaddr, vaddr+length) and the pages of its plain lazy memory go
-// in pieces as above, so that the detach itself, one hold of as->lock, has next to
-// nothing left to do. It asks what the detach would answer first (`extra_vmas` as
-// there), so a call that is refused changes nothing. A range of one piece is left to
-// the detach.
+// The unmap of any page range (SYS_BURROW_DETACH and munmap in the burrow window):
+// vma_detach_range_in over [vaddr, vaddr+length), in pieces as above, each a whole
+// detach of its own part. A refusal is asked for the whole range first, so a refused
+// call changes nothing. A sibling thread sees the range go from its low end up: any
+// address is either mapped with what it holds or not mapped. The dead Burrows are freed
+// here, with no lock held.
 //
-// The mappings are there until the detach, so a sibling thread that uses memory the
-// call is unmapping reads zeroes there before it faults. And if a sibling changes the
-// range so that the detach is refused after all, what was released stays released.
+// The caller holds no lock and has checked that the range may go. Returns 0; the
+// detach's refusal; -T_E_IO for a thread that is to die, whose range went in part.
+int burrow_detach_range(struct Proc *p, u64 vaddr, u64 length);
+
+// What a long MAP_FIXED does before it maps over what is there: the leaves of the range
+// and the pages of its plain lazy memory go in pieces, and the mappings stay, so that
+// no other mapping can take the place. The replace, one hold of as->lock, then has the
+// mappings alone to exchange. It asks what the replace would answer first (`extra_vmas`
+// as in vma_detach_range_in), so a refused call changes nothing. A range of one piece is
+// left to the replace. A sibling that uses the memory meanwhile reads zeroes.
 //
 // The caller holds no lock. Returns 0; the detach's refusal; -T_E_IO for a thread that
 // is to die.
@@ -1078,9 +1085,9 @@ u32 burrow_release_lazy_range_in(struct AddrSpace *as, const struct Vma *v,
                                  u64 lo, u64 hi);
 
 #ifdef KERNEL_TESTS
-// Called between two pieces of a long release, with no lock held and the address the
+// Called between two pieces of a long release or unmap, with no lock held and the address the
 // next piece starts at. NULL takes it out.
-void burrow_release_pause_hook_for_test(void (*hook)(struct AddrSpace *as, u64 at));
+void burrow_piece_pause_hook_for_test(void (*hook)(struct AddrSpace *as, u64 at));
 
 // burrow_lazy_resident_count: the number of resident (faulted-in, not-decommitted)
 // pages in a lazy Burrow (ANON_LAZY, CODE or ANON_SHARED) — O(1) since B-1a' (the pagemap keeps

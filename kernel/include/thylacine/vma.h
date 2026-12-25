@@ -361,13 +361,15 @@ void vma_drain(struct Proc *p);
 // Burrows whose last mapping went, for the caller to hand to
 // burrow_free_deferred AFTER the unlock (a FILE Burrow's free may sleep).
 //
-// CALLER MUST HOLD as->lock. So a caller whose range may be long calls
-// burrow_release_ahead first, which leaves this one next to nothing to release.
+// CALLER MUST HOLD as->lock. What a range holds is the program's choice, so a syscall
+// calls it a piece at a time (burrow_detach_range), or has burrow_release_ahead leave it
+// little to release.
 int vma_detach_range_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
                         u64 vaddr, u64 length, u32 extra_vmas,
                         struct Burrow **out_dead);
 
-// Phase 1 alone: what that call would answer now, 0 or its refusal. Changes nothing.
+// Phase 1 alone: what that call would answer now, 0 or its refusal, with a struct for
+// the caller's own mapping asked for too if it has one to insert. Changes nothing.
 // Caller holds as->lock.
 int vma_detach_refusal_in(struct AddrSpace *as, bool exempt, u64 vaddr, u64 length,
                           u32 extra_vmas);
