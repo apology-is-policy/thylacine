@@ -330,6 +330,10 @@ void p9_close_flush_quiet_for_test(bool quiet);
 // Boot: start the pool with its first closer. -1 if it could not be created.
 int p9_closer_start(void);
 
+// How many close jobs are not finished: files whose last writes a closer has taken
+// over from a program that is gone. The end of the machine waits for them.
+u32 p9_closer_jobs_left(void);
+
 // Observability (tests; the counters are cumulative since boot).
 struct p9_closer_stats {
     u32 threads;         // closers alive, idle or busy
@@ -339,6 +343,7 @@ struct p9_closer_stats {
     u32 retired;         // retired and not yet reaped
     u32 runq;            // sessions waiting for a closer
     u64 pending;         // entries queued and not yet finished
+    u32 jobs_left;       // those of them that are close jobs
     u64 sent;            // Tclunks the closers put on the wire
     u64 dropped;         // entries that needed no Tclunk: the session died
                          // (its fids with it) or the fid was not bound

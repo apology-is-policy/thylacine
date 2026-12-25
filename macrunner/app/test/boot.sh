@@ -3,8 +3,9 @@
 # helper, and what becomes of the helper, the app and their files is looked at from outside.
 #   boot      the guest boots, its display comes up at the size the window told, and its picture is
 #             in the window at that size; its line to the Mac is up; macOS has run it as it runs an
-#             app, and not as work in the background; SIGTERM ends the app as Quit does, and with it
-#             the helper and the line's directory. The guest's console is in the log.
+#             app, and not as work in the background; SIGTERM ends the app as Quit does: the guest saves,
+#             shuts down and powers off, and the helper and the line's directory go with the app. The
+#             guest's console is in the log. Every leg with a guest that has booted ends so;
 #   hidden    the app is hidden as Command-H does it, and the guest boots no slower: macOS puts an app that
 #             nobody sees, and its helper, in the background after some 40 s, unless the app asks it not to;
 #   gl        the same guest drawing by OpenGL (--gl): its frames come on surfaces and nothing copies
@@ -16,7 +17,8 @@
 #   stopped   the same with nobody to answer: the app ends with 3, soon, and says why. With a question
 #             that nobody has answered yet, SIGHUP ends it as Quit does;
 #   orphan    the app is killed: the helper ends by itself, and the next app removes what the killed one
-#             left in the temporary directory. SIGINT ends that one as Quit does;
+#             left in the temporary directory. SIGINT ends that one as Quit does, and a second one at once: its
+#             guest is not up yet;
 #   twice     a second app on the same disk is refused in QEMU's words, and the first one goes on, its logs
 #             where they were. The first is a person's run, with no end of its own, and SIGTERM is its
 #             Quit too;
@@ -27,6 +29,11 @@
 #             and once there is, and boots;
 #   lost      the helper is killed while the app asks about a full disk: it says that the machine stopped,
 #             and asks about that. The question that went has not been answered with Quit;
+#   deaf      a guest that does not shut down when it is asked: the app waits for 20 s and cuts its power;
+#             with somebody to answer it asks, waits as long again when it is told to, and asks again; and a
+#             second signal does not wait;
+#   stuck     a guest whose shutdown stands still, as its console says: the app says why at once and cuts its
+#             power; with somebody to answer it presses the guest's button when it is told to, and says it again;
 #   off       a guest that powers off closes the app;
 #   line      no machine and no window, the line to the Mac alone: SIGTERM ends it as any program.
 # And with a guest in the bundle (bundle.sh --guest), on a person's own system in a directory of the test's:
@@ -49,7 +56,7 @@ bundle=${THYLACINE_MAC_BUNDLE:-$repo/build/macrunner/Thylacine.app}
 app=$bundle/Contents/MacOS/Thylacine
 helper=$bundle/Contents/XPCServices/thylacine-vmm.xpc/Contents/MacOS/thylacine-vmm
 build=${1:?usage: boot.sh <build directory> [<leg>...]}; shift
-legs=${*:-boot hidden gl gl-memory restart stopped orphan twice refused full lost off line}
+legs=${*:-boot hidden gl gl-memory restart stopped orphan twice refused full lost deaf stuck off line}
 packed=$bundle/Contents/Resources/guest/data
 unrun=
 if [ $# = 0 ]; then
@@ -124,6 +131,12 @@ boots() { comes_to booted "$1" "$2" || ! extinct "$1"; } # <name> <words>
 has_said_more_than() { [ "$(wc -c < "$d/$2/console.log")" -gt "$1" ]; } # <bytes> <name>
 stopped() { grep -aq 'the machine stopped' "$d/$1.err"; }
 quit() { kill -"${1:-TERM}" "$pid" || bad "no app to end"; } # [<signal>]
+asked() { grep -aq 'the guest is asked to shut down' "$d/$1.err"; }
+quit_at_once() { # <name> [<signal>]: a guest that is not up yet shuts down when it is, and this does not wait for it
+    quit "${2:-TERM}"
+    until_true $SOON asked "$1" || bad "the guest was not asked to shut down"
+    kill -"${2:-TERM}" "$pid" 2>/dev/null # one that was up after all may be gone by now
+}
 in_the_background() { # <pid>: how much of its CPU time a process got as background work, in percent
     python3 - "$1" <<'PY'
 import ctypes, sys
@@ -204,13 +217,13 @@ like_plain() { # <name>: the picture against the one a guest that draws without 
         plain=$d/plain.ppm
         start plain --exit-after $LONG --dump "$plain"
         boots plain "no boot without OpenGL" || return
-        sleep 3; quit; ends_with 15 0
+        sleep 3; in_order plain
     fi
-    # By the console's lines of text: most of a picture is ground, which is the same upside down or
-    # with other colours, and one more line above moves all that follow. Lines with a number that is
-    # another at each boot are not found.
-    local cell; cell=$(LC_ALL=C sed -n 's/^aurora: console up .* cell [0-9]*x\([0-9]*\)).*/\1/p' "$d/$1/console.log" | head -1)
-    [ -n "$cell" ] || { bad "the guest's console does not say how tall its lines are"; return; }
+    # By the console's characters, each at its place: most of a picture is ground, which is the same
+    # upside down or with other colours. The log is not on this screen, so every boot has the same text
+    # there. The cursor blinks, and is one character of them.
+    local cell; cell=$(LC_ALL=C sed -n 's/^aurora: console up .* cell \([0-9]*x[0-9]*\)).*/\1/p' "$d/$1/console.log" | head -1)
+    [ -n "$cell" ] || { bad "the guest's console does not say how large its characters are"; return; }
     python3 - "$plain" "$d/$1.ppm" "$cell" <<'PY' || bad "the picture is not the one that is drawn without OpenGL"
 import sys
 
@@ -221,23 +234,35 @@ def picture(path):
     return w, h, rows
 
 (w, h, a), (w2, h2, b) = picture(sys.argv[1]), picture(sys.argv[2])
-cell = int(sys.argv[3])
+cw, ch = map(int, sys.argv[3].split("x"))
 if (w, h) != (w2, h2):
     sys.exit(f"      {w}x{h} without OpenGL and {w2}x{h2} with it")
 
-def lines(rows):
-    step = w * 3 * cell
-    cut = (rows[at : at + step] for at in range(0, len(rows) - step + 1, step))
-    return {line for line in cut if line != line[:3] * (w * cell)}
+def cells(rows):
+    at = {}
+    for y in range(0, h - ch + 1, ch):
+        line = rows[y * w * 3 : (y + ch) * w * 3]
+        if line == line[:3] * (w * ch):
+            continue
+        for x in range(0, w - cw + 1, cw):
+            c = b"".join(line[(r * w + x) * 3 : (r * w + x + cw) * 3] for r in range(ch))
+            if c != c[:3] * (cw * ch):
+                at[x, y] = c
+    return at
 
-said = lines(a)
+said = cells(a)
 turned = b"".join(b[y * w * 3 : (y + 1) * w * 3] for y in reversed(range(h)))
 swapped = bytearray(b)
 swapped[0::3], swapped[2::3] = b[2::3], b[0::3]
-upright, turned, swapped = (len(said & lines(p)) for p in (b, turned, bytes(swapped)))
-print(f"      of {len(said)} lines, {upright} are there with OpenGL; upside down {turned}, red for blue {swapped}")
-sys.exit(0 if len(said) >= 20 and upright * 3 >= len(said) * 2 else 1)
+upright, turned, swapped = (len(said.items() & cells(p).items()) for p in (b, turned, bytes(swapped)))
+print(f"      of {len(said)} characters, {upright} are there with OpenGL; upside down {turned}, red for blue {swapped}")
+sys.exit(0 if len(said) >= 10 and upright >= len(said) - 1 else 1)
 PY
+}
+in_order() { # <name>: a Quit, by which a guest that has booted saves and powers off
+    quit; ends_with 15 0; says "$1" 'the guest powered off'
+    booted "$1" || return
+    grep -aq '^shutdown: everything is saved' "$d/$1/console.log" || bad "the guest did not say that it saved: $(tail -n 4 "$d/$1/console.log" | tr '\n' ' ')"
 }
 clean_console() { ! grep -aE 'EXTINCTION' "$d/$1"/console.log* || bad "the guest went extinct"; }
 
@@ -246,8 +271,8 @@ leg_boot() {
     boots a "no boot in $BOOT s" || return
     ! booted a || echo "      $leg: booted after $((SECONDS - t0)) s"
     one_helper || bad "helpers: $(helpers | tr '\n' ' ')"
-    not_in_the_background; sleep 3; quit
-    ends_with 15 0; shown a; clean_console a; nothing_left
+    not_in_the_background; sleep 3; in_order a
+    shown a; clean_console a; nothing_left
     grep -q 'connected' "$d/a.line" || bad "the line to the Mac was never up"
     [ "$(stat -f %Lp "$d/a/console.log")" = 600 ] || bad "the console's log is open to others: $(stat -f %Sp "$d/a/console.log")"
 }
@@ -257,13 +282,12 @@ leg_hidden() {
     hide || { bad "the app does not hide"; return; }
     boots a "no boot in $BOOT s" || return
     ! booted a || echo "      $leg: booted after $((SECONDS - t0)) s"
-    not_in_the_background; quit
-    ends_with 15 0; clean_console a; nothing_left
+    not_in_the_background; in_order a; clean_console a; nothing_left
 }
 by_gl() { # <words>: a guest that draws by OpenGL, whose frames come that way
     start a --gl --exit-after $LONG --dump "$d/a.ppm"
     boots a "no boot in $BOOT s" || return
-    sleep 3; quit; ends_with 15 0; shown a; way a "$1"; clean_console a; nothing_left; like_plain a
+    sleep 3; in_order a; shown a; way a "$1"; clean_console a; nothing_left; like_plain a
 }
 leg_gl() { by_gl "on a surface"; }
 leg_gl-memory() { THYLACINE_NO_SURFACE=1 by_gl "mapped"; }
@@ -274,8 +298,8 @@ leg_restart() {
     until_true 15 another_than "$first" || bad "no other helper came up: $(helpers | tr '\n' ' ')"
     boots a "no second boot" || return
     [ -s "$d/a/console.log.old" ] || bad "the first console's log was not set aside"
-    not_in_the_background; sleep 3; quit
-    ends_with 15 0; says a 'the machine stopped'; shown a; clean_console a; nothing_left
+    not_in_the_background; sleep 3; in_order a
+    says a 'the machine stopped'; shown a; clean_console a; nothing_left
     [ "$(grep -c 'connected' "$d/a.line")" -ge 2 ] || bad "the line was not connected again"
 }
 leg_stopped() {
@@ -305,7 +329,7 @@ leg_orphan() {
     start b --exit-after $LONG
     until_true 20 runs b || { bad "no guest after it"; return; }
     [ ! -e "$d/tmp/$left" ] || bad "what the killed app left is still there: $left"
-    quit INT; ends_with 15 0; nothing_left
+    quit_at_once b INT; ends_with 15 0; nothing_left
 }
 leg_twice() {
     start a
@@ -318,7 +342,7 @@ leg_twice() {
     [ "$(stat -f %i "$d/a/console.log")" = "$console" ] && [ ! -e "$d/a/console.log.old" ] ||
         bad "the second app took the first one's log away"
     [ -s "$d/a/machine-2.log" ] || bad "the second app has no log of its own: $(ls "$d/a" | tr '\n' ' ')"
-    pid=$first; quit; ends_with 15 0; clean_console a; nothing_left
+    pid=$first; quit_at_once a; ends_with 15 0; clean_console a; nothing_left
 }
 leg_refused() {
     chmod 000 "$d/guest/fixtures/pool.img"
@@ -351,10 +375,10 @@ leg_first() {
     start b --exit-after 30
     ends_with 15 1; says b 'running already'
     kill -0 "$first" 2>/dev/null || bad "the first app is gone"
-    pid=$first; sleep 3; quit; ends_with 15 0; shown a; clean_console a; nothing_left
+    pid=$first; sleep 3; in_order a; shown a; clean_console a; nothing_left
     start c --exit-after $LONG --dump "$d/c.ppm"
     boots c "no second boot" || return
-    sleep 3; quit; ends_with 15 0; shown c; clean_console c; nothing_left
+    sleep 3; in_order c; shown c; clean_console c; nothing_left
     [ "$(stat -f %i "$system/fixtures/pool.img")" = "$pool" ] || bad "the second run made another system"
 }
 leg_cut() {
@@ -367,7 +391,7 @@ leg_cut() {
     [ -e "$system.new" ] && [ ! -e "$system" ] || bad "it was not caught at work: $(ls "$d/home" | tr '\n' ' ')"
     start b --exit-after $LONG --dump "$d/b.ppm"
     boots b "no boot after it" || return
-    sleep 3; quit; ends_with 15 0; shown b; clean_console b
+    sleep 3; in_order b; shown b; clean_console b
     [ ! -e "$system.new" ] || bad "system.new is left"
 }
 leg_noroom() {
@@ -411,7 +435,7 @@ leg_full() {
     until_true 15 has_said_more_than "$said" a || { bad "the guest does not go on"; return; }
     boots a "no boot once there was room" || return
     echo "      $leg: paused $(grep -c 'paused: ' "$d/a.err") times, booted after $((SECONDS - t0)) s"
-    sleep 3; quit; ends_with 15 0; shown a; clean_console a; nothing_left
+    sleep 3; in_order a; shown a; clean_console a; nothing_left
 }
 leg_lost() {
     full_disk || return
@@ -422,6 +446,46 @@ leg_lost() {
     until_true $SOON stopped a || bad "the app does not say that its machine stopped"
     sleep 1; gone && bad "the app did not wait for an answer"
     quit; ends_with $SOON 0; nothing_left
+}
+leg_deaf() { # b .
+    printf '\x00\x00\x00\x14\x00\x00\x00\x14\x00\x00\x00\x14\x00\x00\x00\x14' > "$d/guest/kernel/thylacine.bin"
+    is_up() { grep -aqs 'connected' "$d/$1.line"; }
+    late() { grep -aq 'has not shut down yet' "$d/$1.err"; }
+    start a --exit-after $LONG
+    until_true 20 is_up a || { bad "no machine"; return; }
+    sleep 1; quit; until_true $SOON asked a || bad "the guest was not asked to shut down"
+    sleep 10; gone && bad "the app did not wait for its guest"
+    ends_with 15 0; says a 'has not shut down in 20 s'; says a "the machine's power is cut"; nothing_left
+    start b --answer 'Keep Waiting' --answer 'Power Off'
+    until_true 20 is_up b || { bad "no machine of a person's"; return; }
+    sleep 1; quit; until_true 25 late b || bad "nobody is asked about it"
+    sleep 10; gone && bad "told to wait, the app did not"
+    ends_with 20 0; says b "the machine's power is cut"; nothing_left
+    [ "$(grep -ac 'has not shut down yet' "$d/b.err")" = 2 ] || bad "asked $(grep -ac 'has not shut down yet' "$d/b.err") times, not 2"
+    start c
+    until_true 20 is_up c || { bad "no third machine"; return; }
+    sleep 1; quit_at_once c HUP; ends_with $SOON 0; says c 'told to end again'; nothing_left
+}
+leg_stuck() { # it writes the text behind its code to the serial line, over and over, a second apart
+    {
+        printf '\x01\x20\xa1\xd2\x20\x60\x80\x52\x20\x30\x00\xb9'                 # x1 = the PL011; its transmitter is on
+        printf '\xc2\x01\x00\x10\x40\x14\x40\x38\xa0\x00\x00\x34'                 # adr x2, text; ldrb w0, [x2], #1; cbz w0, <the pause>
+        printf '\x23\x18\x40\xb9\xe3\xff\x2f\x37\x20\x00\x00\xb9\xfb\xff\xff\x17' # while its queue is full: wait; str w0, [x1]; the next byte
+        printf '\x04\xe0\x3b\xd5\x45\xe0\x3b\xd5\xa4\x00\x04\x8b\x45\xe0\x3b\xd5' # x4 = cntvct + cntfrq
+        printf '\xbf\x00\x04\xeb\xc3\xff\xff\x54\xf3\xff\xff\x17'                 # until cntvct is there; and the text again
+        printf 'shutdown: the file server did not save: %s; the machine stays on\r\n' 'I/O error'
+        printf 'shutdown: press the power button to switch off without saving\r\n\0'
+    } > "$d/guest/kernel/thylacine.bin"
+    says_so() { grep -aqs 'press the power button to switch' "$d/$1/console.log"; }
+    why='could not shut down: the file server did not save: I/O error; the machine stays on'
+    told() { [ "$(grep -ac "$why" "$d/$2.err")" = "$1" ]; }
+    start a --exit-after $LONG
+    until_true 20 says_so a || { bad "the guest says nothing"; return; }
+    quit; ends_with $SOON 0; says a "$why"; says a "the machine's power is cut"; nothing_left
+    start b --answer 'Press Power Button' --answer 'Power Off'
+    until_true 20 says_so b || { bad "a person's guest says nothing"; return; }
+    quit; ends_with 10 0; says b "the machine's power is cut"; nothing_left
+    told 2 b || bad "a person was told $(grep -ac "$why" "$d/b.err") times, not 2"
 }
 leg_off() { # mov w0, #8; movk w0, #0x8400, lsl #16; hvc #0; b .   (PSCI's SYSTEM_OFF)
     printf '\x00\x01\x80\x52\x00\x80\xb0\x72\x02\x00\x00\xd4\x00\x00\x00\x14' > "$d/guest/kernel/thylacine.bin"

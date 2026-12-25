@@ -1,0 +1,88 @@
+# Shutting Down
+
+A shutdown ends every login session, writes everything to the disk, and switches the machine off. It begins with the machine's power button or with the command `fshalt`. Both take the same steps, and the console reports each one.
+
+Programs that are running when the shutdown begins are ended as they are at a logout. Work that a program has not saved is lost, and the programs receive no warning first.
+
+The machine stays on if the disk could not be written, and the console says what to do next.
+
+## In Practice
+
+### Shut down with the power button
+
+Press the power button once. In the Mac app, quitting the app presses it.
+
+A press while the machine is still starting is remembered. The machine finishes its start and then shuts down.
+
+### Shut down from a shell
+
+Shutting down requires the right to end the machine, which an elevated shell can have:
+
+```sh
+imperium power
+fshalt
+```
+
+`imperium power` asks for that right alone and is confirmed as described in Imperium and secure attention. `fshalt` then ends the shell with every other session, for all users. A shell opened by `imperium` without operands has the right as well.
+
+Use `fshalt -r` to start the machine again instead of switching it off.
+
+### What the console reports
+
+A shutdown that goes well prints these lines and takes a few seconds:
+
+```
+shutdown: the power button was pressed
+shutdown: switching off: ending the sessions
+shutdown: every session has ended
+shutdown: the file server is saving
+shutdown: everything is saved
+shutdown: the file server has stopped
+power: switching off
+```
+
+The first line is `shutdown: a program asked for it` after `fshalt`, and also when the system had to start the button's driver anew while the machine was being shut down.
+
+The shutdown waits at most 15 seconds for the sessions to end and at most 20 seconds for the file server to stop after it has saved. It then continues and says so.
+
+### When the disk cannot be written
+
+If the file server cannot save, the machine stays on without logins. The last two lines on the console give the reason and the effect of the next press:
+
+```
+shutdown: the file server did not save: I/O error; the machine stays on
+shutdown: press the power button to try again; if that fails too, the machine switches off without saving
+```
+
+Press the button. The machine makes another attempt to save and switches off. If that attempt fails too, the machine switches off without saving, and everything written since the last successful save is lost.
+
+| Reason | Meaning |
+| --- | --- |
+| `the file server did not save:` and an error | The disk refused a write or has no room. Another attempt succeeds once the cause is gone. |
+| `saving failed, and the file server can save nothing more` | The disk refused a write at a point after which the file server accepts no more. Another attempt fails as well. |
+| `the file server does not answer:` and an error | The file server could not be asked to save. |
+| `the file server has not answered in 30 s` | The save is still in progress or the disk hangs. The machine switches off by itself when the save completes. Press the button only to switch off without it. |
+| `the file server has ended without an answer; what it had not saved is lost` | The file server stopped before it had saved, or the button's driver was started anew and did not hear that it had. In the first case, what was written since the last successful save is lost, and no other attempt can save it. Press the button to switch off. |
+| `the sessions could not be ended:` and an error | The shutdown has not begun to save. Press the button to try again. |
+
+In the Mac app, a sheet shows the reason and offers **Press Power Button** and **Power Off**. **Power Off** cuts the power at once.
+
+`everything is saved, at the second try` means that the first request to save failed. If a file's record on the disk was damaged before, the last write to that file is lost. All other files are saved, and the machine switches off.
+
+### Errors from `fshalt`
+
+| Message | Cause and response |
+| --- | --- |
+| `permission denied: run it under` `imperium power` | The shell does not have the right to end the machine. Run the command in a shell opened by `imperium power`. |
+| `the power button's driver is not running, so nothing would switch this machine off` | The command has ended nothing. Save your work and log out, then switch the machine off from outside. |
+| `the machine is still starting; try again when it is up` | The start is not over. The command has ended nothing. |
+
+## Technical Details
+
+`/ctl/power` holds the state of the machine: `starting`, `open`, `closing off` or `closing reboot`, the last two with the number of homes, programs and files that are still being closed. Every user can read it. Writing it requires `CAP_POWER`, or the host owner's authority.
+
+`fshalt` writes one word to that file and ends with its session. The power button's driver, which the system starts, carries the shutdown through. It ends the sessions through the kernel, waits until every home directory is unmounted, asks the file server to write everything and stop, and then asks the firmware to switch off or restart the machine.
+
+Services of the system run until the machine is off. A service that keeps a file open without syncing it can lose its latest writes to that file.
+
+The machine can be switched off by software only where the firmware offers it. Elsewhere the console reports that everything is saved and that the machine can be switched off by hand.

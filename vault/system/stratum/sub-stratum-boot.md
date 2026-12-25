@@ -456,7 +456,8 @@ warden is a machine with no display, and the renderer is skipped. Witnesses:
 `ls-gpu-sever-boot`, whose lever has joey sever the compositor just before the
 check, and `ls-gpu-sever-away`, whose lever (`thylacine.test-boot-away`, a probes build
 only) has joey sever it and make no check, so that the renderer always starts with no
-compositor there.
+compositor there. Resident is a warden that said `READY`; one that said `STAYING` keeps
+drivers and no display ([[sub-warden]]).
 
 The GPU seam's entire authority model keys on the connection: the owning
 connection gates every context and buffer resolve, and one context per
@@ -529,12 +530,23 @@ the address is another or there is none (`net_is_qemus`). `tools/test.sh` fails 
 One of them writes, as the system, lines to the interface's `ctl` that netd has to refuse:
 an unknown verb, and addresses and gateways that no machine can have.
 
+**A tool that a person starts too gets the console as its output.** `console_tool` starts the network, time
+and measuring programs of the probe ladder with `/dev/cons` as fd 0, 1 and 2. They print to their descriptors, and
+without any their lines would be lost; the boot log has what they say, as before, and so have the gates that read it.
+
 **A lean start provisions, and does not insist.** Without the probe ladder,
 `provision_dev_accounts` makes michael and cora on a fresh pool, and a failure there stops the
 start, for nobody could log in. On a pool in use the accounts are their owners': when michael
 does not log in with the default passphrase, or the system passphrase is not the default one, it
 says so, leaves the accounts as they are and goes on. Before, one damaged wrap or one changed
 passphrase stopped the machine for everybody. The ladder still insists (OPEN).
+
+**login's `!recover` is driven at the start of a fresh pool (`do_recover_e2e`).** Joey starts login
+with one pipe for a keyboard and one for a screen, reads the new phrase as it is shown and types back the
+words that login asks for. Three logins begin with michael's one phrase. The input of the first ends when a word is
+asked for: it has to say that nothing was changed, and that the phrase opens the next two shows it. Of those two the
+one that finishes first counts, and the other has to be refused by its commit. The passphrase that is set is the one
+michael had, so the login E2E behind it shows that the new wrap opens.
 
 **The resident services share a memory account (MM-1c, vote 58).** Joey makes it in `main`
 before its probes, and a failure is fatal. Corvus, ptyfs, diorama and the console renderer are
@@ -595,7 +607,21 @@ other failure joey offers nothing and looks again every 2 s (`say_unreadable`). 
 to commit and answers nobody any more: the person is told at once to switch the machine off. Another error
 can be joey's own, for want of memory or a descriptor, and pass, so it is said with its number and only the
 fifth in a row is taken for the disk: whoever is told to cut the power may have unsaved work. Both functions run
-over a mocked open in `tools/test-joey-owner.py`.
+over a mocked open in `tools/test-joey-owner.py`. The sentence for the person goes to the console's descriptor
+(`tell`), the error and its number to the log, which a graphical console does not show
+([[dec-2026-12-25-the-log-off-the-screen]]). That a login or `/bin/founding` does not start is said in both
+places too. A closing
+machine says none of this: its file server is stopping.
+
+**A renderer before the first login.** Where joey has started a console renderer, the getty waits until
+`/dev/beacon` names a tier (`wait_for_the_renderer`), 5 s at most: the renderer says it right after it has
+opened its stream, and what is written to the console before that is not on the screen. No picture is
+waited for, because the stream keeps what comes, and without a renderer nothing is.
+
+**No login on a machine that is closing.** Before it starts a login, the getty loop reads
+`/ctl/power` (`machine_is_closing`). Once that says closing it says so, offers none, and goes on
+reaping. The kernel would end such a login at its birth anyway ([[sub-kernel-power]]); without
+the question the loop would start one after the other until the power goes.
 
 **The adopted-orphan reaper.** A Proc whose parent exits is reparented to joey,
 and its zombie waits in joey's children until joey reaps it.
@@ -774,11 +800,10 @@ event-driven; no timing constant appears in this path.
   pool was populated with them) and `--require-clade` turn those skips into
   failures.
 
-- joey's **warden** spawn mask is `CAP_HW_CREATE | CAP_CSPRNG_READ` (+
-  `SPAWN_PERM_MAY_POST_SERVICE`) since H-4b-1 (2026-09-02): the warden never
-  draws entropy itself, it confers the second bit on the one driver whose
-  manifest declares `caps = ["csprng"]` (tapestryd, which mints unguessable
-  placement claims) -- under I-2 a child holds at most its parent's caps, so
+- joey's **warden** spawn mask is `CAP_HW_CREATE | CAP_CSPRNG_READ | CAP_POWER |
+  CAP_TCB_DIAL` (+ `SPAWN_PERM_MAY_POST_SERVICE`): the warden uses none but the first
+  itself, it confers the others on the drivers whose manifests name them (tapestryd's
+  entropy; the power button's driver, [[sub-shutdown]]) -- under I-2 a child holds at most its parent's caps, so
   joey must hand the warden every bit it may pass down ([[sub-warden]]).
 - The keyfile is read from a literal `/bin/system.key`, in the initrd's `bin/`;
   the FHS-shaped `/etc/stratum/` placement is a deferred lift.

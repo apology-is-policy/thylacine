@@ -151,6 +151,10 @@ of the mask, but both consumers (the EL0 tail and the #811 sleep predicate)
 honour the per-thread mask, so a masked `interrupt` is neither delivered nor
 unwinds a blocked `wait_pid`.
 
+**viv's own words go to its standard error, or to the log.** `say` writes to fd 2 if viv was
+born with one (`HAS_STDERR`, asked once at the start, since what viv opens later may get the
+number), and through `SYS_PUTS` if whoever started it gave it no descriptors, as joey does.
+
 **`spawn_raw` is deliberately not `process::Command`.** Command always
 endows the parent's fds 0/1/2, and viv is routinely **fd-less** — joey
 spawns its boot daemons with no fds and output rides `SYS_PUTS` — so the

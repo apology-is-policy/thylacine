@@ -78,7 +78,16 @@ const CAP_TEXT: &[(u64, &str, &str)] = &[
     (1 << 11, "CAP_JIT", "Create executable code at runtime."),
     (1 << 12, "CAP_AUDIO_GRAPH", "Control the complete audio graph."),
     (1 << 13, "CAP_POST_SERVICE", "Post services within the bounds of this scope."),
+    (1 << 15, "CAP_POWER", "Shut the machine down."),
 ];
+const _: () = {
+    let (mut said, mut i) = (0, 0);
+    while i < CAP_TEXT.len() {
+        said |= CAP_TEXT[i].0;
+        i += 1;
+    }
+    assert!(said == crate::model::CAPS);
+};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RenderError { Geometry, Content }
 // `w` and `h` are the raster's, in device pixels. `fill` takes device pixels;
@@ -383,17 +392,37 @@ mod tests {
         let mut pixels = alloc::vec![0; 800 * 720];
         assert_eq!(render(&mut pixels, 800, 720, 1, None, &model, 256), Ok(()));
     }
+    /// Every set a grant can hold (kernel/include/thylacine/devcap.h): of the clearances, or of what
+    /// an imperium passes on, where CAP_POWER is.
+    fn grants() -> impl Iterator<Item = u64> {
+        const IMPERIUM: u64 = 1 << 7 | 1 << 8 | 1 << 9 | 1 << 13 | 1 << 15;
+        let plain = (1..128).map(|s| s << 7);
+        plain.chain(
+            (1..=IMPERIUM >> 7)
+                .map(|s| s << 7)
+                .filter(|c| c & !IMPERIUM == 0 && c & 1 << 15 != 0),
+        )
+    }
     #[test]
     fn every_capability_subset_and_verdict_fits_the_minimum() {
-        for subset in 1..128 {
+        for caps in grants() {
             for state in [State::Pending, State::Verifying, State::Denied, State::Locked,
                 State::Expired, State::Gone, State::Cancelled, State::Success, State::Failed] {
                 let mut m = model();
-                m.caps = subset << 7;
+                m.caps = caps;
                 m.state = state;
                 m.notice = alloc::vec![b'W'; 128];
                 let layout = Layout::new(&m, true);
-                assert!(layout.ph <= 640, "subset={subset} state={state:?} height={}", layout.ph);
+                assert!(
+                    layout.ph <= 640,
+                    "caps={caps:#x} state={state:?} height={}",
+                    layout.ph
+                );
+                assert_eq!(
+                    layout.rows.len(),
+                    caps.count_ones() as usize,
+                    "caps={caps:#x}: each has its row"
+                );
                 for (_, lines, _) in &layout.rows {
                     assert!(lines.iter().all(|s| typography::width(Font::Label, s, 0) <= 560));
                 }

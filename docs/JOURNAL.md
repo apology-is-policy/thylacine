@@ -22,6 +22,25 @@ needed the operator.
 
 
 ---
+## 2026-12-25 (aux): the machine shuts down in order
+
+The Mac runner arc, station 6, on main 30b9caab7. Opus 5.6. The operator's votes: M12, M16, M124, M125, M131 to M135, M137.
+
+**What came out.** Quit in the Mac app pulled the plug, and a press of the power button did nothing. The button's driver carries a shutdown now: the sessions end, the homes are let go of, the file server saves and stops, the machine goes off. `imperium power` lets a person ask for it from a shell. If the disk does not take the save, the console and the app's sheet say why, and the next press tries again before it gives up. Two things came along because the first start of the app showed them: the services' log no longer stands between a person's words on a graphical console, and a recovery of an account saves nothing before the new phrase is written down.
+
+**Numbers.** The kernel's suite is 2989 of 2989. Planted faults, each refused: 61 in the kernel's part of the shutdown and 25 in the log's, 70 in the shutdown's library and the driver, 15 in corvus's recovery, 14 in `ptyfs`. In guests: `ls-power` (10 legs), `ls-power-session`, `ls-imperium` (9), `ls-corvus-kept` (8), `ls-nora-kept` (11), `ls-first-start` with the plug pulled at two moments, and nine scenarios of terminals. The lane with a planted fault was red. The Mac app: 192 tests, and `boot.sh` with a real guest.
+
+**Wrong turns.**
+- The first design started `fshalt` from the driver. The driver may start nothing (I-34), so the shutdown became a library that the driver runs itself. It is better for a second reason: the logic stands behind a trait, and 70 planted faults of it are caught on the host in seconds.
+- A wedged pool was to be known by the refusal that the server gives for one. It gives another error for the files' data, for ever, so no press would have ended the machine. The rule asks for no reason now: any failed save, one more try, off.
+- With the log off the screen the shutdown's own words went too, and then all of the log came back when a shutdown began. Who speaks decides, not when.
+- A run of the app's test was red in every leg that starts a guest. The kernel had been built without its symbol table, which joey's stack probe wants: the run's fault. The build of a kernel by hand makes the table now, and is red without it.
+- A review had asked that nora say in the log where a text is if its terminal is gone. The answer was written by the words of a comment in `ptyfs`, which said that such a write fails, and nobody ran it. It did not fail: the bytes went into a ring that nobody reads. `tag-tile`, new on main since, was the one red of the last round. `ptyfs` answers `EIO` now.
+- The selftest for that was weak in its turn: it looked for an answer where the answer before it still lay. The review found it by a server that never answers.
+- Two legs of the app's test compared pictures by a rule of the branch below. The right test passes, and refuses the same picture upside down, in other colours, without text, and one row lower.
+
+**What is not covered.** No scenario has a file server that hangs without an answer; the host's simulated machine has. The Mac app's sheet was looked at by a test and not by a person.
+
 ## 2026-12-25 (aux): a pane's program gets its terminal
 
 The Mac runner arc, a defect that its reviews turned up, on main 61d743b26. Opus 5.6.

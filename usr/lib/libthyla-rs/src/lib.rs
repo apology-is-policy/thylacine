@@ -336,7 +336,8 @@ pub const T_SYS_CONSOLE_OPEN: u64     = 64;
 // IM-2 (IMPERIUM-DESIGN.md 11.4): the clearance grant with a flags word (the
 // 40-byte /cap/grant form). flags 0 = a plain clearance grant;
 // T_CAP_GRANT_FLAG_PROPAGATING = the redeemed caps FLOW to the legate root's
-// rfork descendants (bounded to DAC_OVERRIDE|CHOWN|KILL by the kernel).
+// rfork descendants (bounded to DAC_OVERRIDE|CHOWN|KILL|POST_SERVICE|POWER
+// by the kernel).
 pub const T_SYS_CAP_GRANT_IMPERIUM: u64 = 111;
 pub const T_CAP_GRANT_FLAG_PROPAGATING: u64 = 1 << 0;
 pub const T_SYS_OPEN: u64             = 65;     // A-5b-0/stalk-1 multi-component open
@@ -1121,8 +1122,9 @@ pub unsafe fn t_puts(buf: *const u8, len: usize) -> i64 {
     x0
 }
 
-// t_putstr — convenience: write a `&str` via t_puts. Safe wrapper
-// because `&str` carries length and points to valid memory.
+// t_putstr — convenience: write a `&str` to the log via t_puts. Safe wrapper
+// because `&str` carries length and points to valid memory. A screen need not
+// show the log: what a person has to know goes to a console descriptor.
 #[inline]
 pub fn t_putstr(s: &str) -> i64 {
     unsafe { t_puts(s.as_ptr(), s.len()) }
@@ -2884,7 +2886,7 @@ pub unsafe fn t_cap_grant_clearance(
 // with a `flags` word. `flags` is 0 (a plain clearance grant) or
 // T_CAP_GRANT_FLAG_PROPAGATING (the target's scope becomes PROPAGATING: its
 // redeemed caps flow to its rfork descendants, which die with it; `cap_mask`
-// must then be within DAC_OVERRIDE|CHOWN|KILL). Caller must hold
+// must then be within DAC_OVERRIDE|CHOWN|KILL|POST_SERVICE|POWER). Caller must hold
 // CAP_GRANT_CLEARANCE (corvus). The target redeems via t_cap_use; a
 // PROPAGATING grant is redeemable only by a Proc in NO legate scope. Returns
 // 0 on success, -1 on gate fail / bad args / unknown flag / table full.

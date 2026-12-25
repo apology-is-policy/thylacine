@@ -18,7 +18,7 @@ hazards: []
 abis: []
 design: ["docs/AURORA.md", "docs/AURORA-CONFIG.md", "docs/HALCYON.md section 14.3"]
 created: 2026-08-04
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Compositor gone: the console re-attaches (December 15, M86 d)
 
@@ -325,6 +325,14 @@ after closing; a tap does not.
   a notification — but the boot console owner sits in a process group the
   delivery path refuses. Correct, and worth knowing before reading the
   boot log for evidence.
+
+- **On the primary display aurora speaks twice about output** (`thylacine.display=gpu`; DISPLAY-MODES 3.3
+  and 3.5). `logserial 1` goes out before the drain is opened: the log has the serial line as its medium
+  whether or not a picture ever comes, and no line of it is in the ring that the first picture is painted
+  from. `serialsilent 1` waits for the first present, because the console's own output would have no medium
+  until then. Its line about that is itself a log line, so it is on the silenced serial line, where
+  `verify-gpu-headless-1b.exp` waits for it. `logserial 1` goes out once more after the open, for a renderer
+  that is started after another whose close came late; no scenario makes the two overlap.
 
 - **A resize acked smaller than offered would slip past the floor guard.**
   The sub-floor gate keys on the offered size while the resize adopts the

@@ -198,10 +198,9 @@ answer "the same once more: " "$NEW." "the new passphrase again"
 lc_expect "The two are not the same." "two that differ are refused"
 answer "new passphrase: " $NEW "a new passphrase, for the second time"
 answer "the same once more: " $NEW "the new passphrase again"
-# Another Enter while corvus is at work, and then a wrong word. The old phrase opens nothing any more,
-# so neither may take the new one away.
+# Another Enter while corvus is at work, and then a wrong word: neither may take the new phrase away.
 lc_send ""
-lc_expect "Passphrase reset." "the phrase that was shown opens the account"
+lc_expect "Until then nothing is changed." "the phrase that was shown opens the account"
 set new [lc_read_phrase "boot 4"]
 if {$new eq $phrase} { lc_fail "the recovery gives the old phrase again" }
 lc_asked_word "boot 4"
@@ -209,7 +208,8 @@ lc_send "thylacine"
 if {[lc_read_phrase "boot 4, after a wrong word"] ne $new} { lc_fail "a wrong word changes the new phrase" }
 lc_send ""
 lc_give_words $new "boot 4"
-lc_expect "Log in with your new passphrase." "the new phrase is off the screen"
+lc_expect "Passphrase reset." "the new phrase is saved, and off the screen"
+lc_expect "Log in with your new passphrase." "the recovery is done"
 lc_expect "Thylacine login: " "the login after the recovery"
 lc_send $NAME
 answer "password: " $PASS "the passphrase"

@@ -4989,6 +4989,14 @@ void test_devproc_imperium_read_gated(void) {
     TEST_ASSERT(!denied && contains(buf, n, "propagating 0 rods 0 axe 0 caps 0x800 until 12345"),
                 "plain member line: nothing flows, JIT held shows in caps only");
 
+    // The one fork-grantable right a scope can give shows as well, and no other that is held.
+    target->legate_flags = LEGATE_FLAG_PROPAGATING;
+    target->legate_caps  = CAP_POWER;
+    target->caps         = CAP_POWER | CAP_LOCK_PAGES;
+    n = devproc_imperium_read_gated(caller, target, buf, sizeof(buf), &denied);
+    TEST_ASSERT(!denied && contains(buf, n, "propagating 1 rods 1 axe 0 caps 0x8000 until 12345"),
+                "a scope with CAP_POWER names it");
+
     caller->state = PROC_STATE_ZOMBIE;
     target->state = PROC_STATE_ZOMBIE;
     proc_free(caller);
