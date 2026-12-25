@@ -1379,6 +1379,56 @@ void test_long_loops_fork_pieces(void) {
     TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
 }
 
+// Another's unmap, asleep between its one hold and its end: at a fork's first pause, and at
+// the first after the fork has finished that for it.
+static struct vma_gone g_ll_asleep[2];
+static u64             g_ll_asleep_at[2];
+static u32             g_ll_nasleep;
+static void ll_sleep_beside(struct AddrSpace *as, u64 at) {
+    if (at == 0) return;                                // a piece of another's
+    g_ll_pauses++;
+    if (g_ll_nasleep == 2 || (g_ll_nasleep == 1 && g_ll_asleep[0].leaving)) return;
+    spin_lock(&as->lock);
+    if (vma_unmap_in(as, true, NULL, g_ll_asleep_at[g_ll_nasleep], 600 * PAGE_SIZE,
+                     &g_ll_asleep[g_ll_nasleep]) != 0 || !g_ll_asleep[g_ll_nasleep].leaving)
+        g_ll_clean = false;
+    spin_unlock(&as->lock);
+    g_ll_nasleep++;
+}
+
+// A fork that looks again, for something was taken while its leaves went, pays for the
+// leaves that are there and not for the pages: here none, so no other can come between.
+void test_long_loops_fork_looks_again(void) {
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    s64 va = sys_burrow_attach_lazy_for_proc(p, 1600 * PAGE_SIZE);
+    bool ok = va > 0 && ll_touch(p, (u64)va, 1600, PAGE_SIZE);
+    for (u32 i = 0; i < 2 && ok; i++) {                 // apart, so that none merges
+        s64 apart = sys_burrow_reserve_for_proc(p, PAGE_SIZE, BURROW_PROT_READ, 0);
+        s64 other = sys_burrow_attach_lazy_for_proc(p, 600 * PAGE_SIZE);
+        ok = apart > 0 && other > 0 && ll_touch(p, (u64)other, 600, PAGE_SIZE);
+        g_ll_asleep_at[i] = (u64)other;
+        g_ll_asleep[i]    = (struct vma_gone){ 0 };
+    }
+    g_ll_nasleep = g_ll_pauses = 0;
+    g_ll_clean   = true;
+    burrow_piece_pause_hook_for_test(ll_sleep_beside);
+    s64 rc = ok ? ll_fork(p, 0, 0) : -1;
+    burrow_piece_pause_hook_for_test(NULL);
+    const u32 pauses = g_ll_pauses, asleep = g_ll_nasleep;
+    const bool finished = !g_ll_asleep[0].leaving;
+    for (u32 i = 0; i < asleep; i++) burrow_gone_end(p->as, &g_ll_asleep[i]);
+    struct Vma *cv = rc == 0 ? vma_lookup_in(g_ll_child, (u64)va) : NULL;
+    const u32 copied = cv && cv->burrow ? burrow_lazy_resident_count(cv->burrow) : 0;
+    if (rc == 0) addrspace_unref(g_ll_child);
+    ll_space_free(p);
+    TEST_ASSERT(ok && rc == 0 && g_ll_clean && asleep > 0, "fixture: an unmap of 600 pages sleeps while 2800 are forked");
+    TEST_ASSERT(finished, "the fork gives back what that had taken");
+    TEST_ASSERT(pauses <= 2800u / SCHED_LOOP_STRIDE, "and goes through its leaves once");
+    TEST_EXPECT_EQ(asleep, 1u, "so nothing else is taken meanwhile");
+    TEST_EXPECT_EQ(copied, 1600u, "and the child has every page");
+}
+
 static bool g_ll_close_served, g_ll_close_body;
 static int ll_dev_close(struct Spoor *c) {
     (void)c;

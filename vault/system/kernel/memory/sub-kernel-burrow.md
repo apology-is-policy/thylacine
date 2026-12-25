@@ -1031,11 +1031,15 @@ phenotype's `munmap`, for a range of any length. It has three steps.
 1. *It gets ready* (`burrow_unmap_ahead`, `ready_in`). First it finishes what other calls'
    unmaps have taken and not yet given back (`leaving_finish_in`). Then the leaves go ahead
    (`leaves_ahead`): those of all but the last piece, a piece at a
-   time with the lock free in between. Nobody sees that: a touch puts a leaf back, and the
+   time with the lock free in between. Such a piece is 256 leaves that are installed
+   (`mmu_leaves_end`, [[sub-kernel-mmu]]), not 256 resident pages. Nobody sees that: a touch puts a leaf back, and the
    next step takes what it finds. Only leaves that a fault brings back go this way
    (`leaves_return`), so a shared-in mapping's stay (a waterhole's are all put in when it
    is mapped), and a device's. If another call took something meanwhile, both again; else the
-   lock stays held. The leaves go last because the wait is as long as the others' unmaps
+   lock stays held. The second time costs what was touched since: with less than a piece of
+   leaves there it does not let the lock go, and nothing more can be taken. Cut by resident
+   pages it was a whole pass each time, and a sibling that kept unmapping made a fork's 40
+   pieces 390 (audit round 31, F2; `long_loops.fork_looks_again`). The leaves go last because the wait is as long as the others' unmaps
    are, and what is touched during it would be left for the one hold (audit round 30, F2;
    `long_loops.leaves_go_last`).
 2. *One hold decides and takes the range* (`vma_unmap_in`, [[sub-kernel-vma]]): every
@@ -1088,7 +1092,8 @@ piece, `protect.range_walk_is_linear`. `tools/test-burrow-ranges.py` runs this f
 `vma.c`, `pagemap.c` and `addrspace.c` on the host at every build: random calls against a
 shadow of every address, more of them at each pause, among them an unmap that falls asleep
 between its hold and its end, and alone never more than 256 leaves
-or 256 pages in one hold. It models no page tables, files, devices or code, and one thread.
+or 256 pages in one hold. It keeps its own account of who pays for an eager block, and
+forks sealed ones. It models no page tables, files, devices or code, and one thread.
 
 At B-1a' the fixed map lost its unconditional PTE teardown:
 the surgery is `vma_replace_gone_in`, whose detach uninstalls after its

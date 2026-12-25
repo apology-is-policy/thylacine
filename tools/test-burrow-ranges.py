@@ -44,6 +44,13 @@ MUTANTS=[
  ('dying-unmap-goes-on','burrow','    return ready_in(as, vaddr, end, false) ? -(int)T_E_IO : 0;\n','    (void)ready_in(as, vaddr, end, false);\n    return 0;\n',SIBLINGS,'lock'),
  ('leaving-settles-nothing','vma','dead_add(dead, vma_go_in(as, gone->settles, v));','dead_add(dead, vma_go_in(as, false, v));',SIBLINGS,'pays for'),
  ('protect-keeps-a-leaf','burrow','    (void)vma_uninstall_range_in(as, vaddr, vaddr + length);\n\n    return vma_reprotect_range_in(','    return vma_reprotect_range_in(',SIBLINGS,'admits more than its mapping'),
+ ('look-again-by-the-page','burrow','leaves_end_in(as, at, end, goes, &first);\n','piece_end_in(as, at, end, goes, &first);\n        (void)leaves_end_in;\n',SIBLINGS,'a pause after'),
+ ('every-piece-is-the-last','vma','{ return stake_of(v)->pieces == 1; }','{ return stake_of(v)->pieces > 0; }',SIBLINGS,'pays for'),
+ ('no-piece-is-the-last','vma','{ return stake_of(v)->pieces == 1; }','{ return stake_of(v)->pieces == 0; }',SIBLINGS,'pays for'),
+ ('clone-pays-for-each-piece','vma','{ return !stake_of(v)->twin; }','{ return !stake_of(v)->twin || true; }',SIBLINGS,'pays for'),
+ ('clone-pays-for-none','vma','{ return !stake_of(v)->twin; }','{ return !stake_of(v)->twin && false; }',SIBLINGS,'pays for'),
+ ('twin-not-kept','vma','    if (nv && s) s->twin = stake_of(nv);\n','',SIBLINGS,'pays for'),
+ ('piece-without-flags','vma','    if (piece) piece->flags = v->flags;\n','',SIBLINGS,'are not alike'),
  ('fork-keeps-a-leaf','addrspace','        mmu_uninstall_user_range_keep_tables(src, v->vaddr_start, v->vaddr_end);\n','',SIBLINGS,"outlived the fork"),
 ]
 SEEDS=range(1,7);ROUNDS='40'

@@ -2080,6 +2080,26 @@ long mmu_uninstall_user_range_keep_tables(struct AddrSpace *as,
     return uninstall_range(as, vaddr_start, vaddr_end, false);
 }
 
+u64 mmu_leaves_end(struct AddrSpace *as, u64 vaddr_start, u64 vaddr_end, u32 *left) {
+    if (!user_range_ok(as, vaddr_start, vaddr_end)) return vaddr_end;
+    u64 v = vaddr_start;
+    for (paddr_t l3_pa; (l3_pa = next_leaf_table(as, &v, vaddr_end)) != 0; ) {
+        const u64 *l3 = (const u64 *)pa_to_kva(l3_pa);
+        const u64 blk_end = uninstall_next_block(v, BLOCK_SHIFT_L2, vaddr_end);
+        if (table_page(l3_pa)->refcount == 0) {
+            if (*left == 0) return v;
+            (*left)--;
+            v = blk_end;
+        }
+        for (; v < blk_end; v += PAGE_SIZE) {
+            if (!(l3[(v >> PAGE_SHIFT) & 0x1ff] & PTE_VALID)) continue;
+            if (*left == 0) return v;
+            (*left)--;
+        }
+    }
+    return vaddr_end;
+}
+
 #ifdef KERNEL_TESTS
 u64 mmu_uninstall_pte_calls(void) {
     return __atomic_load_n(&g_mmu_uninstall_pte_calls, __ATOMIC_RELAXED);

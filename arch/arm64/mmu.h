@@ -497,6 +497,12 @@ long mmu_uninstall_user_range(struct AddrSpace *as,
 long mmu_uninstall_user_range_keep_tables(struct AddrSpace *as,
                                           u64 vaddr_start, u64 vaddr_end);
 
+// Where the first *left leaves of the range end: the address of the next one, or
+// vaddr_end when the range has no more. Each leaf passed takes one off *left, and so does
+// a table with no leaf in it, which a fork may have kept: so the walk is as long as *left
+// says, and not as the range is. Changes nothing; the caller holds as->lock.
+u64 mmu_leaves_end(struct AddrSpace *as, u64 vaddr_start, u64 vaddr_end, u32 *left);
+
 #ifdef KERNEL_TESTS
 // Diagnostic (B-1a audit F2): leaf visits so far -- one per page visited
 // inside a PRESENT table by the range clear -- the witness that it skips

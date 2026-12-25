@@ -4441,6 +4441,7 @@ struct test_case g_tests[] = {
     { "long_loops.protect",                                   test_long_loops_protect,                          false, NULL },
     { "long_loops.protect_in_one_step",                       test_long_loops_protect_in_one_step,              false, NULL },
     { "long_loops.fork_pieces",                               test_long_loops_fork_pieces,                      false, NULL },
+    { "long_loops.fork_looks_again",                          test_long_loops_fork_looks_again,                 false, NULL },
     { "long_loops.exit_close",                                test_long_loops_exit_close,                       false, NULL },
     { "long_loops.map_over",                                  test_long_loops_map_over,                         false, NULL },
     { "long_loops.last_drop",                                 test_long_loops_last_drop,                        false, NULL },

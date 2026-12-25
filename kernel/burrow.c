@@ -1875,6 +1875,24 @@ bool burrow_piece_pause(struct AddrSpace *as, u64 at) {
     return false;
 }
 
+// Where a piece of the leaves in [at, end) ends: SCHED_LOOP_STRIDE of those that `goes`
+// names. By what is installed and not by what is resident, so that a call which looks again
+// pays for what was touched since. The mappings passed count for nothing: the hold that
+// the leaves go ahead of walks them all.
+static u64 leaves_end_in(struct AddrSpace *as, u64 at, u64 end,
+                         bool (*goes)(const struct Vma *), struct Vma **first) {
+    u32 left = SCHED_LOOP_STRIDE;
+    *first = vma_next_overlap_in(as, at, end);
+    for (struct Vma *v = *first; v && v->vaddr_start < end; v = v->next) {
+        if (!goes(v)) continue;
+        const u64 lo = v->vaddr_start > at  ? v->vaddr_start : at;
+        const u64 hi = v->vaddr_end   < end ? v->vaddr_end   : end;
+        const u64 to = mmu_leaves_end(as, lo, hi, &left);
+        if (to < hi) return to;
+    }
+    return end;
+}
+
 // Takes the leaves of all but the last piece of [at, end) out, ahead of a call that needs
 // them gone in one hold. Nobody sees it: a touch puts a leaf back, and that hold takes
 // what it finds. A fork's are those of the memory it copies, and their tables stay, for
@@ -1884,7 +1902,7 @@ static bool leaves_ahead(struct AddrSpace *as, u64 at, u64 end, bool fork) {
     bool (*goes)(const struct Vma *) = fork ? lazy_release_admits : leaves_return;
     for (;;) {
         struct Vma *first;
-        const u64 upto = piece_end_in(as, at, end, goes, &first);
+        const u64 upto = leaves_end_in(as, at, end, goes, &first);
         if (upto >= end) return false;
         for (struct Vma *v = first; v && v->vaddr_start < upto; v = v->next) {
             if (!goes(v)) continue;
@@ -1937,7 +1955,10 @@ static bool leaving_left_in(const struct AddrSpace *as) {
 // Both, for a call whose one hold is next: nothing of another's is leaving, and at most a
 // piece of leaves is left in [at, end), but for what was touched since they went. So the
 // wait, which is as long as others' unmaps are, comes before the leaves go, and again if
-// something else was taken meanwhile. The lock and the answer are as leaves_ahead's.
+// something else was taken meanwhile. The second time few leaves are left, so it need not
+// let the lock go, and then nothing can be taken: a sibling that keeps unmapping holds
+// the call up for as long as it touches more than a piece each time, and by that much.
+// The lock and the answer are as leaves_ahead's.
 static bool ready_in(struct AddrSpace *as, u64 at, u64 end, bool fork) {
     do {
         if (leaving_finish_in(as) || leaves_ahead(as, at, end, fork)) return true;

@@ -595,6 +595,11 @@ break tests pin the L3 table's PA and `mmu_uninstall_pte_calls()` unchanged
 across it, because a free-then-realloc of the table leaves every count equal
 (round 3's F16: the count-only witness was satisfied by the defect it named).
 
+**`mmu_leaves_end(as, lo, hi, &left)`** says where the first `left` leaves of a range end,
+and clears nothing. Each leaf takes one off `left`, and so does a table with none in it, as
+a fork leaves them. It is how a call that sends its leaves ahead cuts its pieces
+([[sub-kernel-burrow]], `leaves_ahead`).
+
 **`mmu_uninstall_user_range_keep_tables`** is the same range clear without the
 reclaim (a static `uninstall_range(as, lo, hi, reclaim)` sits behind both public
 forms, which now return the number of valid leaves cleared -- what a FILE
