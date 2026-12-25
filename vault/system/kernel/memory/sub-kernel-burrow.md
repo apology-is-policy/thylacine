@@ -689,7 +689,8 @@ reads (`file_devno`, the whole 64-bit devno, and `file_qid_path`; the Image
 cache's key is read from the Spoor, [[sub-kernel-image]]; round 6 F10 retired
 `file_qid_vers` and `file_dc`, written at create and read by nothing) and `spoor_kept` (the Image
 cache registered it, `burrow_keep_spoor`: its hold on the Spoor is a keep, which the free drops with
-`spoor_unkeep` instead of `spoor_clunk`; [[sub-kernel-spoor]]), the pagemap `pm` (32
+`spoor_unkeep` instead of `spoor_clunk`; [[sub-kernel-spoor]]) and `cached` (an entry of that cache
+names it: a free then is an extinction, [[sub-kernel-image]]), the pagemap `pm` (32
 bytes, embedded) shared between file-backed and lazy-anon
 ([[sub-kernel-pagemap]]).
 

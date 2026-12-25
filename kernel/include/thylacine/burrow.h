@@ -262,6 +262,9 @@ struct Burrow {
     // FILE: the hold on `spoor` is a keep, not a reference: the image cache
     // registered this Burrow (burrow_keep_spoor). Only the free reads it.
     bool              spoor_kept;
+    // FILE: an entry of the image cache names this Burrow (image.c, with the entry). Its
+    // handle reference is the cache's, so a free meanwhile is another's drop too many.
+    bool              cached;
     u64               file_offset;  // FILE: segment base byte offset in the backing file
     // #194 (I-32): bytes in the backing file, sampled ONCE when the Burrow is
     // created (image_lookup_or_create stamps it from the caller's stat; the

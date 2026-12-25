@@ -1041,6 +1041,8 @@ static void burrow_free_counted(struct Burrow *v, size_t *put) {
     if (v->mapping_count != 0)
         extinction("burrow_free_internal with mapping_count > 0 (premature free; "
                    "specs/burrow.tla NoUseAfterFree violation)");
+    if (v->cached)
+        extinction("burrow_free_internal of an image the cache still names (a drop too many)");
 
     switch (v->type) {
     case BURROW_TYPE_ANON:

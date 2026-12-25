@@ -284,6 +284,11 @@ install. A hit hands nothing over, and a Burrow the cache did not register (priv
 race) holds a plain reference, so at most 128 opens, each with its base directory, are ever held
 uncharged.
 
+An entry marks its Burrow (`burrow.cached`), and `entry_leave` takes the mark off under the same lock before the
+cache's reference is dropped. A free that finds the mark is a drop too many by someone else, and it stops the
+machine there. Without it the entry named freed memory, and the first thing to go wrong was whatever that memory
+became: a test that dropped one image twice was seen 490 tests later (2026-12-25).
+
 `image_cache_reclaim_dev(dc, devno)` evicts every idle entry of one device, a few at a time (victims
 detached under the lock and freed outside it, as the install's eviction does); a 9P walk at its limit
 uses it to give back the fids of its session's idle images. It answers how many files that closed: an

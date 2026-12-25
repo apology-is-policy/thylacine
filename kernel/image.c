@@ -153,6 +153,15 @@ static int find_install_slot(void) {
     return victim;
 }
 
+// The entry goes, under g_image_lock. Its reference is the caller's to drop, past the lock.
+static struct Burrow *entry_leave(struct image_entry *e) {
+    struct Burrow *b = e->burrow;
+    b->cached = false;
+    e->used   = false;
+    e->burrow = NULL;
+    return b;
+}
+
 struct Burrow *image_lookup_or_create(struct Spoor *spoor, u64 file_offset,
                                       size_t length, bool exec, u64 file_limit,
                                       struct AddrSpace *payer, bool payer_exempt) {
@@ -264,7 +273,7 @@ struct Burrow *image_lookup_or_create_at(struct Spoor *spoor, u64 file_offset,
     // Install. The cache KEEPS the construction ref (=1); bump for the caller (=2).
     struct Burrow *victim = NULL;
     if (g_image[slot].used) {
-        victim = g_image[slot].burrow;       // detached here; unref'd outside the lock
+        victim = entry_leave(&g_image[slot]);
         g_image_evictions++;
     }
     burrow_ref(fresh);                        // the caller's handle ref (cache keeps the original)
@@ -277,6 +286,7 @@ struct Burrow *image_lookup_or_create_at(struct Spoor *spoor, u64 file_offset,
     g_image[slot].file_offset = file_offset;
     g_image[slot].size        = size;
     g_image[slot].burrow      = fresh;
+    fresh->cached             = true;
     g_image[slot].lru         = ++g_image_clock;
     g_image_creates++;
     spin_unlock(&g_image_lock);
@@ -347,9 +357,7 @@ int image_cache_reclaim_dev(int dc, u64 devno) {
                 continue;
             struct Burrow *b = g_image[i].burrow;
             if (burrow_handle_count(b) == 1 && burrow_mapping_count(b) == 0) {
-                victims[nv++]     = b;
-                g_image[i].used   = false;
-                g_image[i].burrow = NULL;
+                victims[nv++] = entry_leave(&g_image[i]);
                 g_image_evictions++;
             }
         }
@@ -386,9 +394,7 @@ int image_cache_evict_idle_for_test(void) {
             continue;
         struct Burrow *b = g_image[i].burrow;
         if (burrow_handle_count(b) == 1 && burrow_mapping_count(b) == 0) {
-            victims[nv++] = b;
-            g_image[i].used   = false;
-            g_image[i].burrow = NULL;
+            victims[nv++] = entry_leave(&g_image[i]);
         }
     }
     spin_unlock(&g_image_lock);

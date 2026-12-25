@@ -15,7 +15,9 @@ MUTANTS=[
  ('live-one-freed-as-dead','burrow','        if (burrow_handle_count(v) > 0) {\n','        if (false) {\n','sessions','extinction'),
  ('handle-for-the-cache-kept','burrow','            burrow_unref(v);\n            if (n) put','            if (n) put','sessions','stays open'),
  ('dead-freed-under-the-lock','burrow','    spin_unlock(&as->lock);\n    burrow_free_deferred(dead);\n    piece_gap(as, 0);\n','    burrow_free_deferred(dead);\n    spin_unlock(&as->lock);\n    piece_gap(as, 0);\n','sessions','under a lock'),
- ('cache-forgets-one','image','                victims[nv++]     = b;\n','                if (nv || i % 7) victims[nv++] = b;\n','sessions','stays open|are left'),
+ ('cache-forgets-one','image','                victims[nv++] = entry_leave(&g_image[i]);\n                g_image_evictions++;','                struct Burrow *gone1 = entry_leave(&g_image[i]);\n                if (nv || i % 7) victims[nv++] = gone1;\n                g_image_evictions++;','sessions','stays open|are left'),
+ ('hit-takes-no-reference','image','            burrow_ref(cached);              // the caller\'s handle ref\n','','sessions','the cache still names|zero-ref BURROW'),
+ ('entry-leaves-with-its-mark','image','    b->cached = false;\n','','sessions','the cache still names'),
 ]
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--logs',type=Path,required=True);p.add_argument('--sanitize',action='store_true');p.add_argument('--mutants',action='store_true')
