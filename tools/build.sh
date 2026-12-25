@@ -7393,6 +7393,10 @@ OPENSSL_SHA256="809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
 # async switches stacks with ucontext, which musl has not; afalg is a Linux
 # socket family.
 OPENSSL_OPTIONS=( linux-aarch64 no-shared no-module no-dso no-async no-afalgeng )
+# Upstream's switch for a system without IPv6, which would else be taken from
+# AF_INET6 being defined; netd speaks IPv4 (NET-DESIGN section 18). Not among the
+# options, because no recipe asks for it: the recording stands with and without.
+OPENSSL_DEFINES=( -DOPENSSL_USE_IPV6=0 )
 
 webkit_jobs() {
     # JSC's unified sources peak well over 1 GiB per job; this host has 8 GiB.
@@ -8013,7 +8017,7 @@ build_openssl() {
     # Every input by content: the pin, the patches, the recording (it names the
     # programs to link), the linking tool, the compiler wrapper, and libc.
     local in_sums; in_sums="$(shasum -a 256 "${patches[@]}" "$rec/recording.json" "$onebin" "$cc" "$sysroot/lib/libc.a" | awk '{print $1}' | tr '\n' ' ')"
-    local want_stamp="$OPENSSL_SHA256 | $in_sums| ${OPENSSL_OPTIONS[*]}"
+    local want_stamp="$OPENSSL_SHA256 | $in_sums| ${OPENSSL_OPTIONS[*]} ${OPENSSL_DEFINES[*]}"
     local stamp="$stage/.thylacine-config"
     if [[ -f "$stamp" && "$(cat "$stamp")" == "$want_stamp" && ! "$fork/build/bin/clang" -nt "$stamp" ]]; then
         ledger "$name: REUSED (cached + up-to-date)"
@@ -8032,7 +8036,7 @@ build_openssl() {
     # No LDFLAGS=-static here: Configure answers it by leaving out threads and
     # -fPIC, that is by a library without locks.
     ( cd "$base/build" && env -u LDFLAGS CC="$cc" AR="$LLVM_PREFIX/bin/llvm-ar" RANLIB="$LLVM_PREFIX/bin/llvm-ranlib" \
-        perl "../src/$top/Configure" "${OPENSSL_OPTIONS[@]}" --prefix=/usr --openssldir=/etc/ssl --libdir=lib ) \
+        perl "../src/$top/Configure" "${OPENSSL_OPTIONS[@]}" "${OPENSSL_DEFINES[@]}" --prefix=/usr --openssldir=/etc/ssl --libdir=lib ) \
         > "$base/configure.log" 2>&1 \
         || { echo "==> $name: Configure failed -- see $base/configure.log" >&2; tail -20 "$base/configure.log" >&2; exit 1; }
     make -C "$base/build" -j"$jobs" build_libs > "$base/build.log" 2>&1 \

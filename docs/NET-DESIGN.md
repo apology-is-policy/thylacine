@@ -1313,7 +1313,9 @@ client); net-4..net-8 complete the surface.
   shared-netd design does not preclude adding a per-territory mode behind a
   `nic_router`-style mux. Not v1.0.
 - **IPv6 hardening, IL, raw `/net/ether0`** — smoltcp provides IPv6; the net arc
-  proves IPv4 first. IL is a deliberate non-port (§3.1). A raw frame file is a
+  proves IPv4 first. OpenSSL is built without IPv6 until then (`OPENSSL_DEFINES` in
+  tools/build.sh, vote 228): the switch goes with the first AF_INET6 socket, and
+  upstream's test of a datagram BIO then covers both. IL is a deliberate non-port (§3.1). A raw frame file is a
   netd `/net/ether0` (§13), exposed only if a use case appears.
 - **`epoll`-shaped readiness** — out at v1.0 (ARCH §11.5); `poll`/`select`
   (§12.2) + Loom (§12.1) are the v1.0 readiness surfaces.
