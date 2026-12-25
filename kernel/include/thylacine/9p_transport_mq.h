@@ -54,25 +54,25 @@ struct p9_mq_loopback {
     // under (poll.h); destroy awaits it.
     struct poll_deferred    ready_owed;
     // Back-pressure knob (#349 regression). A test sets it to K, through
-    // p9_mq_loopback_set_eagain_budget, to make
-    // the next K send calls return P9_TRANSPORT_EAGAIN (a transiently-full-but-ALIVE
-    // c2s ring) and REJECT the frame -- no reply synthesized, no acceptance --
-    // exactly like a real full ring. The reply is generated only when the frame is
-    // accepted (budget exhausted), so a prior op's already-queued reply stays
-    // drainable: the production shape where client_send_flow's self-pump drains an
-    // OTHER op's reply, frees the slot, then the rejected frame's retry is accepted.
-    // mq_send decrements it under `lock`, so a test thread's plain store can be
-    // overwritten by a send in flight and lost: only a responder, which runs
-    // under `lock`, stores it directly.
+    // p9_mq_loopback_set_eagain_budget, for a transiently-full-but-ALIVE c2s ring:
+    // while it is above 0, send_ready says no and a send returns
+    // P9_TRANSPORT_EAGAIN and REJECTS the frame -- no reply synthesized -- exactly
+    // like a real full ring. It goes down by one with each reply read after a
+    // send_ready that said no, and with each send refused, so a sender that asks
+    // waits for K replies, and one that does not ask is refused K times.
+    // Under `lock`, so a test thread's plain store can be lost: only a responder,
+    // which runs under `lock`, stores it directly.
     u32                    eagain_budget;
+    bool                   asked;       // send_ready said no since the last reply read
+    u64                    refusals;    // how often it said no
     // Clobber knob (#375 regression), set through p9_mq_loopback_arm_scribble
     // (mq_recv decrements scribble_arm under `lock`). While armed, the next
     // `scribble_arm` recv calls overwrite scribble_buf[0..scribble_len) with 0x5A
     // BEFORE returning the frame -- modeling a PEER legally rebuilding the SHARED c->out_buf in the
-    // exact window where client_send_flow's pump/park has dropped c->lock (the
-    // self-pump arm's recv sits inside that window). A back-pressured sender that
-    // re-reads out_buf after the window (the pre-spill #375 clobber) sends the
-    // scribble; the spill fix sends its private copy and never re-reads out_buf.
+    // exact window where a sender that waits for room has dropped c->lock (its own
+    // pump's recv sits inside that window). A frame built before that window and
+    // pushed after it (#375) would send the scribble; one built after it (ARCH
+    // 21.13) cannot.
     u8                    *scribble_buf;
     u32                    scribble_len;
     u32                    scribble_arm;

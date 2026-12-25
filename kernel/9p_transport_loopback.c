@@ -165,6 +165,12 @@ static void loopback_hangup(void *ctx) {
     if (lb && lb->magic == P9_LOOPBACK_MAGIC) lb->hangups++;
 }
 
+// One request at a time, answered in the send: there is always room.
+static bool loopback_send_ready(void *ctx, size_t need, struct poll_waiter *pw) {
+    (void)ctx; (void)need; (void)pw;
+    return true;
+}
+
 static bool loopback_gone(void *ctx) {
     struct p9_loopback *lb = (struct p9_loopback *)ctx;
     return !lb || lb->magic != P9_LOOPBACK_MAGIC || lb->closed;
@@ -177,7 +183,7 @@ struct p9_transport_ops p9_loopback_ops_for(struct p9_loopback *lb) {
     ops.close             = loopback_close;
     ops.recv_ready        = loopback_recv_ready;
     ops.recv_now          = loopback_recv_now;
-    ops.send_ready        = NULL;
+    ops.send_ready        = loopback_send_ready;
     ops.hangup            = loopback_hangup;
     ops.gone              = loopback_gone;
     ops.deadline          = NULL;

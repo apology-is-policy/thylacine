@@ -303,6 +303,27 @@ void test_p9_closer_dying_close_delivers_tclunk(void) {
 // and the closer sends it.
 // =============================================================================
 
+// Nothing sent on `c` finds room and no waiter can read: the state in which a
+// sender waits, with nothing of its own on the wire.
+static void closer_stall(struct p9_client *c) {
+    hold_reader(c, true);
+    p9_mq_loopback_set_eagain_budget(&g_mq_a, 0xffffffffu);
+}
+
+// The server answers again: the ring takes frames, the reader is free, and a
+// walk's reader departure wakes whoever parked for progress meanwhile.
+static void closer_unstall(struct p9_client *c) {
+    p9_mq_loopback_set_eagain_budget(&g_mq_a, 0);
+    hold_reader(c, false);
+    u32 nudge;
+    (void)p9_client_walk_one(c, 0, &nudge, (const u8 *)"u", 1, NULL);
+}
+
+// A sender parked for a tag or for room.
+static bool closer_send_waits(struct p9_client *c) {
+    return __atomic_load_n(&c->send_waiters, __ATOMIC_ACQUIRE) == 1u;
+}
+
 static struct test_dying g_ec_thread;
 
 static void ec_drop(void *arg) {
@@ -336,22 +357,19 @@ void test_p9_closer_exit_close_hands_off_tclunk(void) {
     TEST_ASSERT(p9_session_fid_bound(&a->client->session, fid), "the walk bound its fid");
 
     // No death reaches the closing thread, so a clunk that waited (the RED
-    // case) is released by progress: the reader freed, then a walk whose
-    // reader departure signals it. All before any assert below.
+    // case) is released by progress, and so is the closer that has the fid: the
+    // ring has room, the reader is freed, then a walk's reader departure signals
+    // it. All before any assert below.
     g_t1_spoor = walked;
     hold_reader(a->client, true);
-    p9_mq_loopback_set_eagain_budget(&g_mq_a, 1);  // the Tclunk meets a full ring
+    p9_mq_loopback_set_eagain_budget(&g_mq_a, 0xffffffffu);  // the Tclunk meets a full ring
     bool started = test_dying_start(&g_ec_thread, ec_drop, NULL, /*dead_now=*/false);
     TEST_YIELD_UNTIL_SOFT(!started || test_dying_done(&g_ec_thread));
     bool returned = started && test_dying_done(&g_ec_thread);
-    hold_reader(a->client, false);
-    if (started && !returned) {
-        u32 nudge;
-        (void)p9_client_walk_one(a->client, 0, &nudge, (const u8 *)"u", 1, NULL);
-        TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_ec_thread));
-    }
+    u64  refusals = g_mq_a.refusals;
+    closer_unstall(a->client);
+    if (started) TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_ec_thread));
     if (started && test_dying_done(&g_ec_thread)) test_dying_reap(&g_ec_thread);
-    u32 budget = p9_mq_loopback_eagain_budget(&g_mq_a);
     TEST_YIELD_UNTIL_SOFT(srv_clunked(&g_rec_a, fid));
     TEST_YIELD_UNTIL_SOFT(closer_quiet());
     struct p9_closer_stats st = closer_now();
@@ -366,7 +384,7 @@ void test_p9_closer_exit_close_hands_off_tclunk(void) {
 
     TEST_ASSERT(started, "a closing thread");
     TEST_ASSERT(returned, "the exit close returned without waiting");
-    TEST_EXPECT_EQ((u64)budget, 0ull, "its Tclunk met the full ring");
+    TEST_ASSERT(refusals > 0, "its Tclunk met the full ring");
     TEST_ASSERT(clunked, "the server saw the Tclunk");
     TEST_EXPECT_EQ(st.sent, base.sent + 1, "a closer sent it");
     TEST_EXPECT_EQ(st.live_refusals, base.live_refusals, "no refusal line");
@@ -435,14 +453,7 @@ static void wbc_end(struct wbc *w) {
     p9_mq_loopback_destroy(&g_mq_a);
 }
 
-// The server answers again: the ring takes frames, the reader is free, and a
-// walk's reader departure wakes whoever parked for progress meanwhile.
-static void wbc_unstall(struct wbc *w) {
-    p9_mq_loopback_set_eagain_budget(&g_mq_a, 0);
-    hold_reader(w->a->client, false);
-    u32 nudge;
-    (void)p9_client_walk_one(w->a->client, 0, &nudge, (const u8 *)"u", 1, NULL);
-}
+static void wbc_unstall(struct wbc *w) { closer_unstall(w->a->client); }
 
 static struct test_dying g_wbc_thread;
 static int               g_wbc_crc;
@@ -516,7 +527,7 @@ void test_p9_closer_waits_for_memory_as_a_user(void) {
         nwrite = __atomic_load_n(&g_rec_a.nwrite, __ATOMIC_ACQUIRE);
         chunks = c->session.n_chunks;
         spin_lock(&c->lock);
-        for (u32 i = 0; i < held; i++) p9_session_abort_unsent(&c->session, tags[i]);
+        for (u32 i = 0; i < held; i++) (void)p9_session_retract_unsent(&c->session, tags[i]);
         spin_unlock(&c->lock);
         wbc_unstall(&w);
         TEST_YIELD_UNTIL_SOFT(!started || test_dying_done(&g_wbc_thread));
@@ -2457,18 +2468,14 @@ void test_p9_closer_orphan_oom_on_dead_session_quiet(void) {
 }
 
 // =============================================================================
-// An unlock that never left for want of memory is sent again. A Tlock UNLCK
-// whose frame finds no room and no memory to wait in never reaches the wire, and on a live
-// session nothing would release the range before the fid's clunk: the aux
-// join's audit round 3 F2, where the unlock a lock call owes when its
-// descriptor was closed during the call kept the Proc's lock for its life
-// while the call answered EBADF. p9_client_test_set_unsent makes every send
-// fail so until it is taken back. A lock call's unlock (dev9p.lock, the re-check's path)
-// and a last close's (dev9p.fd_close) wait until the server answers. An exit's
-// close sends once and leaves the rest to the clunk. A closer's, for a close on
-// a thread a death has reached, waits about a second, then says what it could
-// not do. And a close's whole-file unlock first learns the file's identity
-// (dev9p.lock_ident), which waits as the unlock does.
+// An unlock waits for room. Nothing would release its range before the fid's clunk
+// if a full ring made it fail (the aux join's audit round 3 F2: the unlock a lock
+// call owes when its descriptor was closed during the call kept the Proc's lock for
+// its life while the call answered EBADF). So a lock call's unlock (dev9p.lock, the
+// re-check's path), a last close's (dev9p.fd_close) and a closer's, for a close on a
+// thread a death has reached, wait until the ring takes the frame, with nothing on
+// the wire; and so does the question a close's whole-file unlock begins with
+// (dev9p.lock_ident). A death ends the wait: the unlock stays owed to the clunk.
 // =============================================================================
 
 struct uo {
@@ -2524,13 +2531,6 @@ static void uo_finish(struct uo *u, bool sender_gone) {
     else             g_uo_abandoned = true;
 }
 
-static u32 uo_resends(struct p9_client *c) {
-    spin_lock(&c->lock);
-    u32 n = c->unsent_resends;
-    spin_unlock(&c->lock);
-    return n;
-}
-
 static u32 uo_nlock(void)    { return __atomic_load_n(&g_rec_a.nlock, __ATOMIC_ACQUIRE); }
 static u32 uo_ngetattr(void) { return __atomic_load_n(&g_rec_a.ngetattr, __ATOMIC_ACQUIRE); }
 
@@ -2559,12 +2559,11 @@ static void uo_entry(void) {
     test_kthread_park_terminal(&g_uo_exited);
 }
 
-// The sender runs on a kernel thread while every send is refused. It must still
-// be waiting after two sends were refused, with nothing on the wire; once the
-// sends go out again, it sends, and the server sees it once.
+// The sender runs on a kernel thread while the ring is full. It must wait, with
+// nothing on the wire; once there is room it sends, and the server sees it once.
 struct uo_out {
     bool thread, waited, joined;
-    u32  nlock_starved, nlock_end, ngetattr_starved, ngetattr_end, resends;
+    u32  nlock_starved, nlock_end, ngetattr_starved, ngetattr_end;
     u8   type_end;
     int  rc;
 };
@@ -2577,20 +2576,18 @@ static void uo_starve_and_feed(struct uo *u, enum uo_mode mode, struct uo_out *o
     g_uo_done   = false;
     g_uo_exited = false;
     g_uo_mode   = mode;
-    u32 r0 = uo_resends(c);
-    p9_client_test_set_unsent(c);
+    closer_stall(c);
     struct Thread *t = test_kthread_create(uo_entry);
     o->thread = t != NULL;
     if (t) {
         ready(t);
-        TEST_YIELD_UNTIL_SOFT(uo_resends(c) >= r0 + 2 ||
+        TEST_YIELD_UNTIL_SOFT(closer_send_waits(c) ||
                               __atomic_load_n(&g_uo_done, __ATOMIC_ACQUIRE));
     }
     o->nlock_starved    = uo_nlock() - nlock0;
     o->ngetattr_starved = uo_ngetattr() - ga0;
-    o->waited = t && uo_resends(c) >= r0 + 2 &&
-                !__atomic_load_n(&g_uo_done, __ATOMIC_ACQUIRE);
-    p9_client_test_set_unsent(NULL);
+    o->waited = t && closer_send_waits(c) && !__atomic_load_n(&g_uo_done, __ATOMIC_ACQUIRE);
+    closer_unstall(c);
     if (t) {
         TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_uo_done, __ATOMIC_ACQUIRE));
         if (__atomic_load_n(&g_uo_done, __ATOMIC_ACQUIRE))
@@ -2599,47 +2596,27 @@ static void uo_starve_and_feed(struct uo *u, enum uo_mode mode, struct uo_out *o
     o->nlock_end    = uo_nlock() - nlock0;
     o->ngetattr_end = uo_ngetattr() - ga0;
     o->type_end     = g_rec_a.lock_type;
-    o->resends      = uo_resends(c) - r0;
     o->rc           = g_uo_rc;
 }
 
-void test_p9_closer_unlock_waits_out_a_reply_oom(void) {
+void test_p9_closer_unlock_waits_for_room(void) {
     struct uo u = {0};
     bool opened = uo_open(&u);
-    int  prc = 1;
-    u32  ctl_nlock = 0;
-    bool ctl_bound = false;
     struct uo_out o = {0};
-    if (opened) {
-        // CONTROL: the starvation reaches the wire's send. A plain Tlock UNLCK
-        // fails without the server seeing it, and the fid stays bound.
-        struct p9_client *c = u.a->client;
-        p9_client_test_set_unsent(c);
-        u8 st = P9_LOCK_ERROR;
-        prc = p9_client_lock(c, u.fid, P9_LOCK_TYPE_UNLCK, 0, 0, 0, NULL, 0, &st);
-        p9_client_test_set_unsent(NULL);
-        ctl_nlock = uo_nlock();
-        ctl_bound = p9_session_fid_bound(&c->session, u.fid);
-
-        uo_starve_and_feed(&u, UO_UNLOCK, &o);
-    }
+    if (opened) uo_starve_and_feed(&u, UO_UNLOCK, &o);
     uo_finish(&u, !o.thread || o.joined);
 
     TEST_ASSERT(opened, "a walked file on its own session");
-    TEST_EXPECT_EQ((u64)(s64)prc, (u64)(s64)-P9_E_IO,
-                   "CONTROL: an unlock that cannot be sent fails");
-    TEST_EXPECT_EQ(ctl_nlock, 0u, "CONTROL: and never reaches the server");
-    TEST_ASSERT(ctl_bound, "CONTROL: the fid stays bound, so the server holds its locks");
     TEST_ASSERT(o.thread, "a kernel thread");
-    TEST_ASSERT(o.waited, "dev9p's unlock waits, sending again, while its sends fail");
-    TEST_ASSERT(o.joined, "and returns once it can be had");
+    TEST_ASSERT(o.waited, "dev9p's unlock waits while the ring is full");
+    TEST_ASSERT(o.joined, "and returns once there is room");
     TEST_EXPECT_EQ(o.nlock_starved, 0u, "nothing reached the server meanwhile");
     TEST_EXPECT_EQ((u64)(s64)o.rc, 0, "then the unlock is answered");
     TEST_EXPECT_EQ(o.nlock_end, 1u, "one Tlock reached the server");
     TEST_EXPECT_EQ((u32)o.type_end, (u32)P9_LOCK_TYPE_UNLCK, "and it unlocks");
 }
 
-void test_p9_closer_close_unlock_waits_out_a_reply_oom(void) {
+void test_p9_closer_close_unlock_waits_for_room(void) {
     struct uo u = {0};
     bool opened = uo_open(&u);
     int  trc = 1;
@@ -2657,8 +2634,8 @@ void test_p9_closer_close_unlock_waits_out_a_reply_oom(void) {
     TEST_EXPECT_EQ((u64)(s64)trc, 0, "the take is granted");
     TEST_ASSERT(held, "CONTROL: the open holds a lock its close must give up");
     TEST_ASSERT(o.thread, "a kernel thread");
-    TEST_ASSERT(o.waited, "the last close waits, sending again, while its sends fail");
-    TEST_ASSERT(o.joined, "and returns once it can be had");
+    TEST_ASSERT(o.waited, "the last close waits while the ring is full");
+    TEST_ASSERT(o.joined, "and returns once there is room");
     TEST_EXPECT_EQ(o.nlock_starved, 0u, "nothing reached the server meanwhile");
     TEST_EXPECT_EQ((u64)(s64)o.rc, 0, "then the close returns");
     TEST_EXPECT_EQ(o.nlock_end, 1u, "one Tlock reached the server");
@@ -2666,10 +2643,10 @@ void test_p9_closer_close_unlock_waits_out_a_reply_oom(void) {
     TEST_ASSERT(!held_after, "the open holds nothing after its close");
 }
 
-// An exit's close (exit_close_active, as proc_close_handles_at_exit sets it)
-// may not wait for memory: its Proc's is freed at reap, after the close. It
-// sends once and returns. The unlock it could not send stays owed, and with
-// nothing else holding the open, the clunk that follows releases it.
+// An exit's close (exit_close_active, as proc_close_handles_at_exit sets it) waits
+// for room as any close does, until a kill reaches it. The unlock it could not
+// send stays owed, and with nothing else holding the open, the clunk that follows
+// releases it.
 static struct test_dying g_uo_dying;
 static volatile int      g_uo_dying_rc;
 
@@ -2680,30 +2657,35 @@ static void uo_exit_close(void *arg) {
     self->exit_close_active = false;
 }
 
-void test_p9_closer_exit_close_unlock_sends_once(void) {
+void test_p9_closer_exit_close_unlock_killed_stays_owed(void) {
     TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
     struct p9_closer_stats base = closer_now();
     struct uo u = {0};
     bool opened = uo_open(&u);
     int  trc = 1;
-    bool started = false, returned = false, reaped = false;
+    bool started = false, waited = false, returned = false, reaped = false;
     bool owed = false, clunked = false, quiet = false;
-    u32  nlock0 = 0, nlock_starved = 1, nlock_end = 1, resends = 1;
+    u32  nlock0 = 0, nlock_starved = 1, nlock_end = 1;
     struct p9_closer_stats st = base;
     if (opened) {
         struct p9_client *c = u.a->client;
         trc = uo_take(&u);
         nlock0 = uo_nlock();
-        u32 r0 = uo_resends(c);
         g_uo_dying_rc = 1;
-        p9_client_test_set_unsent(c);
+        closer_stall(c);
         started = test_dying_start(&g_uo_dying, uo_exit_close, u.f, /*dead_now=*/false);
-        if (started) TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_uo_dying));
+        if (started) {
+            TEST_YIELD_UNTIL_SOFT(closer_send_waits(c) || test_dying_done(&g_uo_dying));
+            waited = closer_send_waits(c) && !test_dying_done(&g_uo_dying);
+            // The bare call is sound here: the Proc's one thread sleeps in the
+            // close, and nothing else kills or reaps it.
+            proc_group_kill(g_uo_dying.proc);
+            TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_uo_dying));
+        }
         returned      = started && test_dying_done(&g_uo_dying);
-        resends       = uo_resends(c) - r0;
         nlock_starved = uo_nlock() - nlock0;
         owed          = dev9p.lock_held(u.f);
-        p9_client_test_set_unsent(NULL);
+        closer_unstall(c);
         if (started && !returned) TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_uo_dying));
         if (started && test_dying_done(&g_uo_dying)) {
             test_dying_reap(&g_uo_dying);
@@ -2724,11 +2706,11 @@ void test_p9_closer_exit_close_unlock_sends_once(void) {
     TEST_ASSERT(opened, "a walked file on its own session");
     TEST_EXPECT_EQ((u64)(s64)trc, 0, "the take is granted");
     TEST_ASSERT(started, "a thread in its exit's close");
-    TEST_ASSERT(returned, "the exit's close returns while its sends fail");
-    TEST_EXPECT_EQ((u64)(s64)g_uo_dying_rc, 0, "and reports nothing");
-    TEST_EXPECT_EQ(resends, 0u, "its unlock was sent once, never again");
-    TEST_EXPECT_EQ(nlock_starved, 0u, "and never reached the server");
-    TEST_ASSERT(owed, "the unlock stays owed");
+    TEST_ASSERT(waited, "the exit's close waits while the ring is full");
+    TEST_ASSERT(returned, "a kill ends its wait");
+    TEST_EXPECT_EQ((u64)(s64)g_uo_dying_rc, 0, "and it reports nothing");
+    TEST_EXPECT_EQ(nlock_starved, 0u, "its unlock never reached the server");
+    TEST_ASSERT(owed, "and stays owed");
     TEST_ASSERT(clunked, "the last reference's clunk reaches the server");
     TEST_EXPECT_EQ(nlock_end, 0u, "and it is all the server saw: the clunk releases the locks");
     TEST_EXPECT_EQ(st.jobs, base.jobs, "no close job: nothing else held the open");
@@ -2736,9 +2718,8 @@ void test_p9_closer_exit_close_unlock_sends_once(void) {
     TEST_ASSERT(quiet, "the pool is quiet again");
 }
 
-// A refusal is the server's answer, never an unlock that never left: an exit's
-// close owes nothing after one, whatever the ecode -- EAGAIN, which a frame that
-// never left once shared, and EINTR, which a caught note's flush shares, though
+// A refusal is the server's answer: an exit's
+// close owes nothing after one, whatever the ecode -- EAGAIN, and EINTR, which a caught note's flush shares, though
 // a close has no note to take.
 void test_p9_closer_exit_close_refused_unlock_is_answered(void) {
     TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
@@ -2801,38 +2782,36 @@ void test_p9_closer_exit_close_refused_unlock_is_answered(void) {
 }
 
 // A death reaches the closing thread, and another reference keeps the open
-// alive: its close hands the unlock to a closer, whose send is refused the same
-// way. The closer waits too, about a second, as for its own sends.
+// alive: its close hands the unlock to a closer, which waits for room too.
 static void uo_dying_close(void *arg) {
     g_uo_dying_rc = dev9p.fd_close((struct Spoor *)arg, /*heard=*/false);
 }
 
-void test_p9_closer_closer_unlock_waits_out_a_reply_oom(void) {
+void test_p9_closer_closer_unlock_waits_for_room(void) {
     TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
     struct p9_closer_stats base = closer_now();
     struct uo u = {0};
     bool opened = uo_open(&u);
     int  trc = 1;
     bool started = false, waited = false, quiet = false, held_after = true;
-    u32  r0 = 0, nlock0 = 0, nlock_starved = 0, nlock_end = 0;
+    u32  nlock0 = 0, nlock_starved = 0, nlock_end = 0;
     u8   type_end = 0;
     struct p9_closer_stats st = base;
     if (opened) {
         struct p9_client *c = u.a->client;
         trc = uo_take(&u);
         nlock0 = uo_nlock();
-        r0 = uo_resends(c);
         spoor_ref(u.f);                          // the reference that keeps it alive
         g_uo_dying_rc = 1;
-        p9_client_test_set_unsent(c);
+        closer_stall(c);
         started = test_dying_start(&g_uo_dying, uo_dying_close, u.f, /*dead_now=*/true);
         if (started) {
             TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_uo_dying));
-            TEST_YIELD_UNTIL_SOFT(uo_resends(c) >= r0 + 2);
+            TEST_YIELD_UNTIL_SOFT(closer_send_waits(c));
         }
         nlock_starved = uo_nlock() - nlock0;
-        waited = started && test_dying_done(&g_uo_dying) && uo_resends(c) >= r0 + 2;
-        p9_client_test_set_unsent(NULL);
+        waited = started && test_dying_done(&g_uo_dying) && closer_send_waits(c);
+        closer_unstall(c);
         if (started) {
             TEST_YIELD_UNTIL_SOFT(uo_nlock() > nlock0);
             TEST_YIELD_UNTIL_SOFT(closer_quiet());
@@ -2851,66 +2830,13 @@ void test_p9_closer_closer_unlock_waits_out_a_reply_oom(void) {
     TEST_EXPECT_EQ((u64)(s64)trc, 0, "the take is granted");
     TEST_ASSERT(started, "a dying thread");
     TEST_EXPECT_EQ((u64)(s64)g_uo_dying_rc, 0, "its close returns at once");
-    TEST_ASSERT(waited, "the closer waits, sending again, while its sends fail");
+    TEST_ASSERT(waited, "the closer waits while the ring is full");
     TEST_EXPECT_EQ(nlock_starved, 0u, "nothing reached the server meanwhile");
     TEST_EXPECT_EQ(nlock_end, 1u, "then the closer's Tlock reached the server");
     TEST_EXPECT_EQ((u32)type_end, (u32)P9_LOCK_TYPE_UNLCK, "and it unlocks");
     TEST_ASSERT(!held_after, "the open holds nothing");
     TEST_EXPECT_EQ(st.jobs, base.jobs + 1, "one close job ran");
     TEST_EXPECT_EQ(st.unlocks_lost, base.unlocks_lost, "nothing was reported lost");
-    TEST_ASSERT(quiet, "the pool is quiet again");
-}
-
-// The same, but the shortage outlasts the closer's patience: it gives up after
-// P9_RESEND_CLOSER sends and says so (`9p: close: unlock of fid`, counted). The
-// open keeps the lock until its last reference clunks the fid.
-void test_p9_closer_closer_unlock_gives_up_loudly(void) {
-    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
-    struct p9_closer_stats base = closer_now();
-    struct uo u = {0};
-    bool opened = uo_open(&u);
-    int  trc = 1;
-    bool started = false, quiet = false, owed = false;
-    u32  nlock0 = 0, nlock_end = 1, resends = 0;
-    struct p9_closer_stats st = base;
-    if (opened) {
-        struct p9_client *c = u.a->client;
-        trc = uo_take(&u);
-        nlock0 = uo_nlock();
-        u32 r0 = uo_resends(c);
-        spoor_ref(u.f);                          // the reference that keeps it alive
-        g_uo_dying_rc = 1;
-        p9_close_flush_quiet_for_test(true);     // the line this leg makes on purpose
-        p9_client_test_set_unsent(c);
-        started = test_dying_start(&g_uo_dying, uo_dying_close, u.f, /*dead_now=*/true);
-        if (started) {
-            TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_uo_dying));
-            // About a second of waits: two yield budgets cover it.
-            TEST_YIELD_UNTIL_SOFT(closer_now().unlocks_lost > base.unlocks_lost);
-            TEST_YIELD_UNTIL_SOFT(closer_now().unlocks_lost > base.unlocks_lost);
-            TEST_YIELD_UNTIL_SOFT(closer_quiet());
-            if (test_dying_done(&g_uo_dying)) test_dying_reap(&g_uo_dying);
-        }
-        quiet     = closer_quiet();
-        resends   = uo_resends(c) - r0;
-        nlock_end = uo_nlock() - nlock0;
-        owed      = dev9p.lock_held(u.f);
-        st        = closer_now();
-        p9_client_test_set_unsent(NULL);
-        p9_close_flush_quiet_for_test(false);
-        spoor_clunk(u.f);                        // the extra reference
-    }
-    uo_finish(&u, quiet && !g_uo_dying.proc);   // a closer still running keeps the leg
-
-    TEST_ASSERT(opened, "a walked file on its own session");
-    TEST_EXPECT_EQ((u64)(s64)trc, 0, "the take is granted");
-    TEST_ASSERT(started, "a dying thread");
-    TEST_EXPECT_EQ((u64)(s64)g_uo_dying_rc, 0, "its close returns at once");
-    TEST_EXPECT_EQ(st.unlocks_lost, base.unlocks_lost + 1, "the closer gives up and says so");
-    TEST_EXPECT_EQ(resends, P9_RESEND_CLOSER, "after its bound of sends again");
-    TEST_EXPECT_EQ(nlock_end, 0u, "none of which reached the server");
-    TEST_ASSERT(owed, "the open still holds the lock, for its last reference's clunk");
-    TEST_EXPECT_EQ(st.jobs, base.jobs + 1, "one close job ran");
     TEST_ASSERT(quiet, "the pool is quiet again");
 }
 
@@ -2960,28 +2886,16 @@ void test_p9_closer_closer_refused_unlock_is_answered(void) {
 }
 
 // A close's whole-file unlock through a Proc's lock owner first learns the
-// identity of the file closed (handle.c, lock_owners_on_close). A Tgetattr lost
-// to the same shortage would lose that unlock one round trip earlier, so it is
-// sent again too.
-void test_p9_closer_lock_ident_waits_out_a_reply_oom(void) {
+// identity of the file closed (handle.c, lock_owners_on_close). A Tgetattr that
+// failed for want of room would lose that unlock one round trip earlier.
+void test_p9_closer_lock_ident_waits_for_room(void) {
     struct uo u = {0};
     bool opened = uo_open(&u);
-    int  prc = 1;
-    u32  ctl_ga = 1;
     u8   ident0 = 0xff, ident_end = DEV9P_IDENT_UNKNOWN;
     struct uo_out o = {0};
     if (opened) {
-        struct p9_client *c = u.a->client;
         struct dev9p_priv *fp = (struct dev9p_priv *)u.f->aux;
         ident0 = __atomic_load_n(&fp->lock_ident, __ATOMIC_ACQUIRE);
-        // CONTROL: the starvation reaches a Tgetattr's send.
-        struct p9_attr at;
-        u32 g0 = uo_ngetattr();
-        p9_client_test_set_unsent(c);
-        prc = p9_client_getattr(c, u.fid, P9_GETATTR_GEN, &at);
-        p9_client_test_set_unsent(NULL);
-        ctl_ga = uo_ngetattr() - g0;
-
         uo_starve_and_feed(&u, UO_IDENT, &o);
         ident_end = __atomic_load_n(&fp->lock_ident, __ATOMIC_ACQUIRE);
     }
@@ -2990,19 +2904,16 @@ void test_p9_closer_lock_ident_waits_out_a_reply_oom(void) {
     TEST_ASSERT(opened, "a walked file on its own session");
     TEST_EXPECT_EQ((u32)ident0, (u32)DEV9P_IDENT_UNKNOWN,
                    "CONTROL: the walked file's identity is not known yet");
-    TEST_EXPECT_EQ((u64)(s64)prc, (u64)(s64)-P9_E_NOMEM,
-                   "CONTROL: a Tgetattr with no memory for its frame fails, and says why");
-    TEST_EXPECT_EQ(ctl_ga, 0u, "CONTROL: and never reaches the server");
     TEST_ASSERT(o.thread, "a kernel thread");
-    TEST_ASSERT(o.waited, "the identity learn waits, sending again, while its sends fail");
-    TEST_ASSERT(o.joined, "and returns once it can be had");
+    TEST_ASSERT(o.waited, "the identity learn waits while the ring is full");
+    TEST_ASSERT(o.joined, "and returns once there is room");
     TEST_EXPECT_EQ(o.ngetattr_starved, 0u, "nothing reached the server meanwhile");
     TEST_EXPECT_EQ((u64)(s64)o.rc, 0, "then it is answered");
     TEST_EXPECT_EQ(o.ngetattr_end, 1u, "one Tgetattr reached the server");
     TEST_ASSERT(ident_end != DEV9P_IDENT_UNKNOWN, "and the file's identity is known");
 }
 
-// The wait ends when the session dies, with no buffer ever had: the server drops
+// The wait ends when the session dies, with no room ever had: the server drops
 // the fid's locks with the session, and nothing could send the unlock now.
 void test_p9_closer_unlock_ends_when_its_session_dies(void) {
     struct uo u = {0};
@@ -3017,16 +2928,14 @@ void test_p9_closer_unlock_ends_when_its_session_dies(void) {
         g_uo_done   = false;
         g_uo_exited = false;
         g_uo_mode   = UO_UNLOCK;
-        u32 r0 = uo_resends(c);
-        p9_client_test_set_unsent(c);
+        closer_stall(c);
         struct Thread *t = test_kthread_create(uo_entry);
         thread = t != NULL;
         if (t) {
             ready(t);
-            TEST_YIELD_UNTIL_SOFT(uo_resends(c) >= r0 + 2 ||
+            TEST_YIELD_UNTIL_SOFT(closer_send_waits(c) ||
                                   __atomic_load_n(&g_uo_done, __ATOMIC_ACQUIRE));
-            waited = uo_resends(c) >= r0 + 2 &&
-                     !__atomic_load_n(&g_uo_done, __ATOMIC_ACQUIRE);
+            waited = closer_send_waits(c) && !__atomic_load_n(&g_uo_done, __ATOMIC_ACQUIRE);
             p9_client_mark_devgone(c);
             TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_uo_done, __ATOMIC_ACQUIRE));
             returned = __atomic_load_n(&g_uo_done, __ATOMIC_ACQUIRE);
@@ -3034,13 +2943,14 @@ void test_p9_closer_unlock_ends_when_its_session_dies(void) {
         }
         rc        = g_uo_rc;
         nlock_end = uo_nlock();
-        p9_client_test_set_unsent(NULL);
+        p9_mq_loopback_set_eagain_budget(&g_mq_a, 0);
+        hold_reader(c, false);
     }
     uo_finish(&u, !thread || joined);
 
     TEST_ASSERT(opened, "a walked file on its own session");
     TEST_ASSERT(thread, "a kernel thread");
-    TEST_ASSERT(waited, "CONTROL: the unlock is waiting, sending again, when the session dies");
+    TEST_ASSERT(waited, "CONTROL: the unlock is waiting when the session dies");
     TEST_ASSERT(returned, "the session's death ends the wait");
     TEST_EXPECT_EQ((u64)(s64)rc, (u64)(s64)-T_E_IO, "the unlock answers EIO");
     TEST_EXPECT_EQ(nlock_end, 0u, "nothing reached the server");

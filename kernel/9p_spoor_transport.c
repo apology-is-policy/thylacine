@@ -43,10 +43,9 @@ static int spoor_transport_send(void *ctx, const u8 *buf, size_t len) {
                                           (long)(len - total),
                                           0);
         // CNBFRAME (the tx pipe, set at init): a full pipe returns
-        // P9_TRANSPORT_EAGAIN ATOMICALLY (nothing written), so do_send's #349
-        // sent==0 flow control propagates it and client_send_flow drops c->lock
-        // in client_pump_or_park_locked and retries -- never blocking under the
-        // held lock (the round-B F1 lock-across-sleep extinction). Must precede
+        // P9_TRANSPORT_EAGAIN ATOMICALLY (nothing written) instead of blocking
+        // under the client's lock (the round-B F1 lock-across-sleep extinction),
+        // and do_send propagates it. Must precede
         // the `n < 0` arm: P9_TRANSPORT_EAGAIN == -11 would otherwise map to -1.
         if (n == P9_TRANSPORT_EAGAIN) return P9_TRANSPORT_EAGAIN;
         if (n == -(long)T_E_PIPE) return P9_TRANSPORT_HUNGUP;
@@ -118,14 +117,14 @@ static bool spoor_transport_recv_ready(void *ctx, struct poll_waiter *pw) {
 
 // Room in the tx pipe for the whole frame, sampled with the hook filed under the
 // ring lock. A tx that is not a pipe (a kernel-internal caller's non-blocking
-// mock) cannot say: no hook, and the sender waits for a reply.
+// mock) takes every frame.
 static bool spoor_transport_send_ready(void *ctx, size_t need,
                                        struct poll_waiter *pw) {
     struct p9_spoor_transport *st = (struct p9_spoor_transport *)ctx;
     if (!st || st->magic != P9_SPOOR_TRANSPORT_MAGIC) return true;
     struct Spoor *tx = st->tx_spoor;
     if (!tx || !tx->dev) return true;
-    if (tx->dev != &devpipe) return false;
+    if (tx->dev != &devpipe) return true;
     return pipe_frame_fits(tx, (long)need, pw);
 }
 

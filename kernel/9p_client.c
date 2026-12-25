@@ -289,11 +289,11 @@ static void client_mark_dead_locked(struct p9_client *c, bool devgone) {
             wakeup(&r->rendez);
         }
     }
-    // #349 SA-1: also wake every sender parked on c2s back-pressure
-    // (client_send_flow). They sleep on their OWN rendez, NOT their rpc->rendez,
+    // #349 SA-1: also wake every sender that waits for a tag or for room
+    // (client_await_frame_locked). They sleep on their OWN rendez, NOT their rpc->rendez,
     // so the per-rpc wake above does not reach them; their cond reads c->dead (now
     // true) -> each returns -EIO. A death from a path with no subsequent
-    // reader-clear signal (e.g. the c2s send-break in client_run) would otherwise
+    // reader-clear signal (e.g. a broken push, client_push_locked) would otherwise
     // leave them parked indefinitely. (mark_dead is the SOLE c->dead setter.)
     if (c->send_waiters) poll_wake_deferred(&c->send_owed);
     // And every role waiter: a dead session has no role to take (its
@@ -317,8 +317,9 @@ static void client_handoff_reader_locked(struct p9_client *c,
         struct p9_rpc *r = e->owner;
         if (r && r != departing && !r->done && !r->dead && !r->be_reader &&
             !r->on_complete &&
-            // A thread still getting its frame onto the wire (the #349 send
-            // park, a flush's staging) sleeps on the send list, where neither
+            // A thread whose op waits to be flushed, for a tag or for room, or
+            // whose frame the private cursor sends, sleeps on the send list or
+            // not at all, where neither
             // this wake nor its be_reader check reaches it -- and a stop or a
             // death there would take the role with it. It needs no designation:
             // every departure signals the send list first, and it self-elects.
@@ -540,9 +541,9 @@ static void client_fill_into_locked(struct p9_rpc *rpc) {
 // flush(5): "If a response to the flushed request is received before the
 // Rflush, the client must honor the response as if it had not been flushed."
 // With the op's Tflush on the wire the reply is honoured and the tag stays
-// reserved until that Rflush (the I-10 guard). A Tflush still being staged
-// never reaches the wire once the reply is here, so it is taken back first and
-// the op completes as an ordinary one. A reply that fits no op fails closed:
+// reserved until that Rflush (the I-10 guard). A noted op whose Tflush still
+// waits for room has built none, and completes as an ordinary one. A reply that
+// fits no op fails closed:
 // the dispatch returns before it frees the tag, which a live session would
 // leak. `len` bytes in the transport's recv_buf. c->lock HELD.
 static void client_apply_reply_locked(struct p9_client *c, struct p9_rpc *rpc, size_t len) {
@@ -552,10 +553,9 @@ static void client_apply_reply_locked(struct p9_client *c, struct p9_rpc *rpc, s
                                                          len, rpc->out);
         c->flush_honoured++;
     } else {
-        if (rpc->noted) p9_session_flush_retract(&c->session, rpc->tag);
         rpc->apply_rc = p9_session_dispatch_rmsg(&c->session, c->transport.recv_buf,
                                                  len, rpc->out);
-        client_send_progress_signal(c);   // the tag is free (and a staged flush's)
+        client_send_progress_signal(c);   // the tag is free
     }
     if (rpc->apply_rc == 0) client_fill_into_locked(rpc);
     if (rpc->apply_rc < 0) client_mark_dead_locked(c, false);
@@ -576,13 +576,11 @@ static void demux_frame_locked(struct p9_client *c, size_t len) {
         return;
     }
     if (te->active && !te->sent) {
-        // A tag is taken before its frame is sent, and a back-pressured frame
-        // waits in its spill with c->lock dropped -- a sync op's, an async
-        // clunk's, a flush(5) Tflush's -- as a private client's frame waits
-        // for the cursor's last byte. A reply on that tag answers a request
-        // the server never received. Fail closed: applied, it would free the
-        // tag with the frame still to go out (I-10), and a handshake's early
-        // Rattach would make the session OPEN.
+        // A private client's frame holds its tag while it waits for the
+        // cursor's last byte (a blocking sender builds and pushes in one lock
+        // hold, ARCH 21.13). A reply on that tag answers a request the server
+        // never received. Fail closed: applied, it would free the tag with the
+        // frame still to go out (I-10).
         client_mark_dead_locked(c, false);
         return;
     }
@@ -954,9 +952,9 @@ static int client_wait(struct p9_client *c, struct p9_rpc *rpc) {
     }
 }
 
-// #349 send-flow-control park condition. The parked sender retries its send on
-// ANY reader progress (send_progress bumped past the snapshot), session death,
-// or -- a frame's sender only -- a walk of the transport's room list, which
+// The park condition of a sender that waits for what its frame needs. It asks
+// again on ANY reader progress (send_progress bumped past the snapshot), session
+// death, or -- one that lacks room -- a walk of the transport's room list, which
 // every drain of the client->server direction makes: a server that reads
 // requests and holds their replies frees room that no reply announces (Plan 9's
 // mountio sleeps in the channel's write; Linux's trans_fd writes on POLLOUT).
@@ -981,17 +979,10 @@ static int send_wait_cond(void *arg) {
 // then parks me in client_debug_stop_park, where stop_parked keeps a drainer
 // from waiting on a reply I cannot dispatch until the resume.
 //
-// `room` > 0 is a back-pressured frame's size: the transport's room list takes
-// a second hook on the same Rendez, filed with its sample, so room freed after
-// the failed send wakes the sender, and room there already skips the park. On
-// srvconn the skipped park's retry, in the same c->lock hold, fits: only this
-// client writes c2s (devsrv refuses EL0 I/O on a kernel-attached conn, the
-// attach ended any EL0 write already in flight, and a second attach is
-// refused). A
-// pipe-backed mount's EL0 attacher keeps its own descriptor for the tx write
-// end and may write between the sample and the retry; that costs only its own
-// mount a retry, whose stream such a write already breaks. A woken sender's
-// retry may find the room taken by another sender first, and parks again. Only
+// `room` > 0 is the size of the frame there was no room for: the transport's room
+// list takes a second hook on the same Rendez, filed with its sample, so room
+// freed since the sender asked wakes it, and room there already skips the park.
+// A woken sender may find the room taken by another first, and parks again. Only
 // a drain or a close walks a room list (vote M66), so each wake is room that
 // appeared, never a spin.
 //
@@ -1022,27 +1013,27 @@ static void client_park_for_progress_locked(struct p9_client *c, size_t room, u6
     poll_waiter_list_unregister(&rw);
 }
 
-// A back-pressured frame's self-pump waits for whichever comes first: a reply's
-// bytes (read one, as before) or room for the frame (retry without reading). A
+// The reader that lacks room waits for whichever comes first: a reply's
+// bytes (read one) or room for its frame (leave without reading). A
 // server that reads requests and holds their replies -- a relay to a stopped
 // peer, a server that answers one request only once another arrives -- frees
 // room no reply announces, and a pump blocked in recv never sees it. Both hooks
 // share one Rendez: the reply hook rides the transport's readiness list, the
 // room hook its room list (vote M66). A wake samples both again instead of
 // trusting a flag: a reply hook's walk may be bytes short of a frame, and room
-// may go to another sender first. A backend that cannot sample room files no
-// hook: read, as before. c->lock HELD on entry + exit (dropped across the
+// may go to another sender first. A test's backend may refuse room and file no
+// hook: read. c->lock HELD on entry + exit (dropped across the
 // sleep); the reader role HELD.
 // Until the session is OPEN the wait also ends at the transport's deadline
 // (vote M70). A server that answers Tversion before it reads c2s -- holding
 // bytes an EL0 client wrote before the attach took the conn -- and then goes
 // quiet would otherwise hold the Tattach here, and the attaching syscall, for
 // ever, while the recv beside it is bounded. The client is private until the
-// handshake ends, so the lapse latches it dead as the recv's does, and the send
+// handshake ends, so the lapse latches it dead as the recv's does, and the wait
 // fails as a slow Rversion fails the attach. An OPEN session takes no deadline:
 // a lapse would abandon a shared session's in-flight ops (#841). The session
 // cannot turn OPEN under this wait: an Rattach that comes before the Tattach is
-// on the wire is a reply to an unsent op, which the demux fails closed.
+// built answers a tag that no op holds.
 // With `again` the caller wants no room (0) but memory, which gives no sign of
 // its own: a lapse is its time to ask, and the reply it reads meanwhile may do.
 enum { ROOM_READ, ROOM_RETRY, ROOM_UNWIND };
@@ -1091,53 +1082,30 @@ static int client_room_or_reply_locked(struct p9_client *c, size_t room, u64 aga
     }
 }
 
-// Send the framed Tmsg in c->out_buf with #349 flow control. c->lock HELD on
-// entry + exit. A transiently-FULL c2s ring (P9_TRANSPORT_EAGAIN -- back-pressure
-// under #841 pipelining + concurrent large frames) is NOT a session death: the
-// sender waits for a reply or for room for its frame, whichever comes first, then
-// retries.
-// Returns 0 = the whole frame is on the wire; -P9_E_IO = a genuine transport
-// break or self-death (the caller cleans up + decides whether to latch dead).
+// Wait for ONE unit of progress, then return so the caller asks again for what
+// it lacks. With no reader active, take the role: with `room` 0, pump one s2c
+// frame (a reply frees its tag and fid slot); with `room` > 0, the size of a
+// frame there is no room for, wait for a reply's bytes or for that room,
+// whichever comes first, and pump the reply or leave unread
+// (client_room_or_reply_locked). With a reader active, park until it signals
+// progress, or (`room` > 0) until the frame fits. A waiter that lacks only a tag
+// or a fid slot passes 0: a reply frees them, or, for a tag, memory: `again` is
+// when to ask for that once more (0: never). c->lock HELD on entry + exit
+// (dropped only across the blocking recv/sleep).
 //
-// Deadlock-freedom: a back-pressured sender MUST drop c->lock (else it blocks the
-// active reader's demux -> the server can't drain s2c -> can't drain c2s -> wedge).
-// If no reader is active it takes the role and waits for a reply's bytes (then
-// pumps one s2c frame, the reader-election body) or room for its frame (then
-// retries unread); else it parks until a reader makes progress or the frame
-// fits (register-then-observe on send_progress and on the transport's room
-// list). A reply is NOT what frees c2s: the server's read of the request is, and
-// a server may read requests and hold their replies (a relay to a stopped peer;
-// a server answering one request only once another arrives), so a sender that
-// waited for a reply alone could wait for ever over an empty ring (vote M65;
-// Plan 9's mountio sleeps in the channel write, Linux's trans_fd writes on
-// POLLOUT). A dead server surfaces as a reader EOF/error -> c->dead -> the
-// park/loop exits -EIO. The op's
-// own frame is NOT on the wire (this send is failing), so no correct server has
-// answered it: a reply on its tag that a self-pump reads kills the session at
-// the demux, and the pump never applies its own op's reply (no reentrancy on
-// rpc). The exception is
-// client_flush_wait, whose op IS on the wire: a pump there may demux its own
-// reply, which the demux applies as an ordinary reply (flushing is not yet set;
-// a staged Tflush is taken back), and rpc->done is re-checked after each unit --
-// by the staging loop, and by client_send_flow's loop top while the Tflush
-// waits for ring space.
-// Wait for ONE unit of progress while back-pressured, then return so the caller
-// re-tests its retry condition. With no reader active, take the role: with
-// `room` 0, pump one s2c frame (a reply frees its tag and fid slot); with `room`
-// > 0, a back-pressured frame's size (client_send_flow), wait for a reply's
-// bytes or room for the frame, whichever comes first, and pump the reply or
-// leave unread (client_room_or_reply_locked). With a reader active, park until
-// it signals progress, or (`room` > 0) until the frame fits. The tag, fid-slot
-// and flush-tag waits pass 0: only a reply frees what they need, or, for a tag,
-// memory: `again` is when to ask for that once more (0: never). c->lock HELD
-// on entry + exit (dropped only across the blocking recv/sleep). Extracted from
-// client_send_flow so the FID-LIFECYCLE async-clunk's tag-pool drain reuses the
-// IDENTICAL, audited wait/wake body (F1/F2 share this root).
+// Deadlock-freedom: a waiter MUST drop c->lock (else it blocks the active
+// reader's demux -> the server can't drain s2c -> can't drain c2s -> wedge). A
+// reply is NOT what frees c2s: the server's read of the request is, and a server
+// may read requests and hold their replies (a relay to a stopped peer; a server
+// answering one request only once another arrives), so a sender that waited for
+// a reply alone could wait for ever over an empty ring (vote M65; Plan 9's
+// mountio sleeps in the channel write, Linux's trans_fd writes on POLLOUT). A
+// dead server surfaces as a reader EOF/error -> c->dead -> every wait ends.
 static void client_pump_or_park_locked(struct p9_client *c, struct p9_rpc *rpc,
                                        size_t room, u64 again) {
     if (!c->reader_active) {
-        // No reader: take the role and pump one s2c frame myself -- for a
-        // back-pressured frame, only once a reply is there -- then retry.
+        // No reader: take the role and pump one s2c frame myself -- with a frame
+        // that lacks room, only once a reply is there -- then ask again.
         // Mirrors client_wait's elected-reader body.
         // R2-F3: a recv error/EOF here latches the SHARED session dead via
         // client_mark_dead_locked, identically to the elected reader -- a real
@@ -1155,10 +1123,10 @@ static void client_pump_or_park_locked(struct p9_client *c, struct p9_rpc *rpc,
             return;
         }
         client_unlock(c);
-        // 11b-9p: caught_ok=false -- the send-path self-pump must NOT caught-unwind
-        // (it drains OTHER ops' replies to free a c2s slot for MY send; a caught
-        // unwind here drains nothing -> the send retry spins). A caught note on a
-        // back-pressured sender delivers at its EL0-return tail, as pre-item-11.
+        // 11b-9p: caught_ok=false -- a sender's own pump must NOT caught-unwind
+        // (it drains OTHER ops' replies for what MY frame needs; a caught unwind
+        // here drains nothing -> the wait spins). A caught note on a sender that
+        // waits delivers at its EL0-return tail, as pre-item-11 (ARCH 21.13).
         int rr = reader_recv_frame(c, /*caught_ok=*/false);
         client_lock(c);
         struct Thread *self = current_thread();
@@ -1171,8 +1139,8 @@ static void client_pump_or_park_locked(struct p9_client *c, struct p9_rpc *rpc,
                 // rr <= 0, not self-dying, not a stop-unwind -> a real
                 // transport break; latch the shared session dead (#841 fail-close).
                 // A stop-unwind (8c-3 F2) skips this -- the role is released below,
-                // and client_send_flow / client_drain_until_free_tag parks me at
-                // its loop top (else I would spin re-electing without draining).
+                // and client_await_frame_locked parks me at its loop's stop arm
+                // (else I would spin re-electing without draining).
                 // Reading the STABLE stop_unwound latch (not client_stop_pending)
                 // closes the F1 async-resume race that would spuriously mark the
                 // SHARED session dead on a debugger detach/death mid-stop.
@@ -1199,176 +1167,93 @@ static void client_frame_pushed_locked(struct p9_client *c, const u8 *frame, siz
     if (p9_session_mark_sent(&c->session, tag)) client_send_progress_signal(c);
 }
 
-// client_send_flow return contract (#52): 0 = the whole frame is on the wire;
-// CLIENT_SEND_NEVER = the frame NEVER reached the wire and the byte stream is
-// INTACT (a self-dying sender refusing to park, the session observed already
-// dead, a spill-OOM under back-pressure, or a Tflush whose op's own reply landed
-// first -- in every case the transport's all-or-nothing contract means zero
-// bytes were pushed), so the caller must reclaim the never-sent tag
-// (p9_session_abort_unsent, or flush_retract for a Tflush) and must NOT latch
-// the shared session dead; any other negative = a genuine transport break (the
-// stream may hold a partial frame), the caller latches dead as before.
-#define CLIENT_SEND_NEVER  (-1000)
-
+// Push the frame just built in c->out_buf. Its sender asked for its size in this
+// hold of c->lock (client_await_frame_locked) and no frame is built before that
+// and left for later, so nobody copies one and out_buf is free again when this
+// returns. All-or-nothing, never sleeps. A push that finds no room after all has a
+// stranger writing into the client's ring: on a pipe mount its attacher, whose own
+// stream that breaks (srvconn lets nobody, votes M67-M69). It ends the session as a
+// broken stream does, since the tag is taken and nothing will send its frame.
+// 0, or -P9_E_IO with the session dead. c->lock HELD.
+static int client_push_locked(struct p9_client *c, size_t len) {
 #ifdef KERNEL_TESTS
-// A test's hook, run between a back-pressured frame's failed push and its
-// wait's room sample with c->lock DROPPED: c->lock defers a walk to its
-// release, which would run a drain's walk after the wait's hook is filed. Held
-// apart, a server drain in this window walks before the hook exists, as one on
-// another CPU does, and only the room sample can see what it freed.
-static void (*g_backpressure_hook)(struct p9_client *c);
-static struct p9_client *g_backpressure_hook_client;
-
-void p9_client_test_set_backpressure_hook(struct p9_client *c,
-                                          void (*fn)(struct p9_client *c)) {
-    __atomic_store_n(&g_backpressure_hook_client, fn ? c : NULL, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_backpressure_hook, fn, __ATOMIC_RELEASE);
-}
-
-// A client whose every send ends as a spill that found no memory does.
-static struct p9_client *g_unsent_client;
-
-void p9_client_test_set_unsent(struct p9_client *c) {
-    __atomic_store_n(&g_unsent_client, c, __ATOMIC_RELEASE);
-}
-
-bool p9_client_test_backpressure_hook_release(void) {
-    bool left = __atomic_load_n(&g_backpressure_hook, __ATOMIC_ACQUIRE) != NULL ||
-                __atomic_load_n(&g_unsent_client, __ATOMIC_ACQUIRE) != NULL;
-    p9_client_test_set_backpressure_hook(NULL, NULL);
-    p9_client_test_set_unsent(NULL);
-    return left;
-}
-
-static void client_backpressure_test_window(struct p9_client *c) {
-    void (*fn)(struct p9_client *) = __atomic_load_n(&g_backpressure_hook,
-                                                     __ATOMIC_ACQUIRE);
-    if (!fn || __atomic_load_n(&g_backpressure_hook_client, __ATOMIC_RELAXED) != c)
-        return;
-    client_unlock(c);
-    fn(c);
-    client_lock(c);
-}
-#endif // KERNEL_TESTS
-
-static int client_send_flow(struct p9_client *c, size_t built_len,
-                            struct p9_rpc *rpc) {
-    // #375: the frame is built in the SHARED c->out_buf, but the pump/park
-    // above DROPS c->lock -- and a peer may then legally build ITS frame into
-    // out_buf. Pre-spill, the retry pushed built_len bytes of whatever out_buf
-    // then held: an equal-length peer frame (two msize-clamped F1 flush
-    // Twrites -- the dominant concurrent cold-build shape) went out as a clean
-    // DUPLICATE with this frame LOST; the duplicate's second reply landed on
-    // the freed-then-reused tag as a WRONG reply (an Rlerror parses cleanly
-    // for ANY op -- 9P has no per-tag wire generation), so a stray
-    // Rlerror(ENOENT) poisoned a live Twalkgetattr into a persistent negative
-    // dentry (the task-#50 S3 ENOENT cluster) and injected stray errors (the
-    // write EIO). An unequal-length peer frame fails p9_transport_send's
-    // size==len validation -> session death. So: at the FIRST back-pressure,
-    // BEFORE the window can open, spill the frame to a private buffer and
-    // retry from the spill -- out_buf is never re-read after the lock has
-    // dropped, closing the whole class (including the DIED-path Tflush +
-    // async-clunk writers, which reuse out_buf assuming the prior frame is
-    // fully on the wire). kmalloc under c->lock is non-blocking. The
-    // transport's all-or-nothing EAGAIN
-    // contract (zero bytes pushed) is what makes the retry-from-spill exact:
-    // there is never a partial prefix on the ring -- and it is also what
-    // makes the CLIENT_SEND_NEVER exits (self-dying / dead-observed /
-    // spill-OOM / a caller that may not wait) safely reclaimable: the server
-    // never saw the frame.
-    u8 *spill = NULL;
-    const u8 *frame = c->out_buf;
-    int rc;
-    struct Thread *self = current_thread();
-    for (;;) {
-        if (client_self_dying()) { rc = CLIENT_SEND_NEVER; break; }
-        if (c->dead)             { rc = CLIENT_SEND_NEVER; break; }
-#ifdef KERNEL_TESTS
-        if (__atomic_load_n(&g_unsent_client, __ATOMIC_ACQUIRE) == c) { rpc->no_mem = true; rc = CLIENT_SEND_NEVER; break; }
+    ASSERT_OR_DIE(len <= c->room_asked, "9p: a frame larger than its op asked room for");
+    c->room_asked = 0;
 #endif
-        // A noted op's Tflush is owed only while its reply is outstanding. A
-        // reply read while the Tflush waited for ring space answers the op: the
-        // demux took the Tflush back, and the reply completes the call.
-        if (rpc->noted && rpc->done) { rc = CLIENT_SEND_NEVER; break; }
-
-        // The push comes before a pending stop parks me: it is all-or-nothing
-        // and never sleeps, and a frame left off the wire across a stop holds
-        // its tag and any fid slot with no reply owed for as long as the stop
-        // lasts (ARCH 21.12: a walk on a full table waits for that slot).
-        int src = p9_transport_send(&c->transport, frame, built_len);
-        if (src == 0) {                                             // whole frame sent
-            client_frame_pushed_locked(c, frame, built_len);
-            rc = 0;
-            break;
-        }
-        if (src != P9_TRANSPORT_EAGAIN) {                           // genuine break
-            rc = src == P9_TRANSPORT_HUNGUP ? -P9_E_NODEV : -P9_E_IO;
-            break;
-        }
-        if (rpc->no_wait)               { rc = CLIENT_SEND_NEVER; break; }  // never sent
-
-        // Both waits below drop c->lock, opening the #375 out_buf-clobber
-        // window: spill FIRST, so the retry pushes the spill, never a peer's
-        // overwritten frame.
-        if (!spill) {
-            spill = kmalloc(built_len, 0);
-            if (!spill) { rpc->no_mem = true; rc = CLIENT_SEND_NEVER; break; }   // zero pushed
-            client_copy(spill, c->out_buf, built_len);
-            frame = spill;
-        }
-        // 8c-3 (#89, F2): a debugger stop is pending -- park role-free instead
-        // of retrying/self-pumping. A stop-unwound self-pump drains nothing (it
-        // unwinds before a whole frame), so retrying would SPIN: c2s never
-        // frees -> every send EAGAINs -> the Proc never fully-stops -> the
-        // debugger's stop HANGS.
-        if (client_stop_pending(self)) {
-            (void)client_debug_stop_park(c, rpc);
-            continue;
-        }
-#ifdef KERNEL_TESTS
-        client_backpressure_test_window(c);
-#endif
-        client_pump_or_park_locked(c, rpc, built_len, 0);   // a reply or room, then retry
+    int rc = p9_transport_send(&c->transport, c->out_buf, len);
+    if (rc == 0) {
+        client_frame_pushed_locked(c, c->out_buf, len);
+        return 0;
     }
-    if (spill) kfree(spill);
-    return rc;
+    if (!c->dead) client_mark_dead_locked(c, rc == P9_TRANSPORT_HUNGUP);
+    return -P9_E_IO;
 }
 
-// Drain replies until the op share has a tag: every sync op's wait for a tag
-// (ARCH 21.11 part 3, client_await_tag_locked) and the clunks'. FID-LIFECYCLE
-// async-clunk F1 is where it began: a clunk that found no tag would leak its
-// fid BOUND (send_clunk returns before its fid_unbind), and enough of those
-// fill the fid table every Proc on the shared mount uses.
-// Draining ANY reply frees its tag, and a reader parked here wakes on every
-// freed one. The wait ends because the share's holders are ops the server owes
-// a reply and the async share of ops that may park (ARCH 21.11, "Why the wait
-// ends"). Where the table may not grow for want of memory, ops hold no more than
-// half of it, and the wait asks for memory again every P9_MEMORY_ASK_NS too:
-// nothing announces that there is some, as in Plan 9's resrcwait. `how` is whose
-// memory: the caller's op may be the TCB's, a clunk is never (closers send them for
-// everybody). Uses the SAME pump/park body as the send flow. c->lock HELD; returns
-// 0 (a tag is free), -P9_E_IO (the session died) or -P9_E_AGAIN (the caller is
-// dying on a live session, or may not wait and no tag is free; nothing was
-// built, so the fid is still bound and goes to the closer).
+// The fixed part of every request, at most: Tsetattr has 67 bytes, a walk of
+// P9_MAX_WALK names 25 and the two of each name's length. The caller adds the bytes
+// of its names or data. Asking for up to a hundred too many costs nothing: a ring
+// with less free than that is a full one.
+#define P9_FRAME_FIXED 128u
+_Static_assert(P9_FRAME_FIXED >= P9_HDR_LEN + 18u + 2u * P9_MAX_WALK,
+               "the longest walk's fixed part fits what every op asks for");
+
+// What to ask room for: never more than the buffer the frame is built in, which an
+// empty ring always takes.
+static size_t client_frame_most(const struct p9_client *c, size_t vary) {
+    const size_t cap = c->out_buf_cap;
+    return vary >= cap || P9_FRAME_FIXED >= cap - vary ? cap : P9_FRAME_FIXED + vary;
+}
+
+// ARCH 21.13: wait until the op share has a tag AND the ring has room for a frame
+// of `bytes`, both seen in the hold of c->lock this returns in, in which the caller
+// builds and pushes. It waits holding neither: every sync op's wait, and the
+// clunks'. FID-LIFECYCLE async-clunk F1 is where it began: a clunk that found no
+// tag would leak its fid BOUND (send_clunk returns before its fid_unbind), and
+// enough of those fill the fid table every Proc on the shared mount uses.
+// Draining ANY reply frees its tag, and a reader parked here wakes on every freed
+// one; room comes when the server reads its ring, which wakes who lacks room. The
+// wait ends because the share's holders are ops the server owes a reply and the
+// async share of ops that may park (ARCH 21.11, "Why the wait ends"), and neither
+// waits for a sender. Where the table may not grow for want of memory, ops hold no
+// more than half of it, and the wait asks for memory again every P9_MEMORY_ASK_NS
+// too: nothing announces that there is some, as in Plan 9's resrcwait. `how` is
+// whose memory: the caller's op may be the TCB's, a clunk is never (closers send
+// them for everybody). A stop parks it, a death ends it, a caught note does neither.
+// c->lock HELD; returns 0, -P9_E_IO (the session died) or -P9_E_AGAIN (the caller is
+// dying on a live session, or `may_wait` is false and something is missing; nothing
+// was built, so a clunk's fid is still bound and goes to the closer).
 #define P9_MEMORY_ASK_NS  100000000ull
-static int client_drain_until_free_tag(struct p9_client *c, struct p9_rpc *rpc, enum p9_grow how) {
-    struct Thread *self = current_thread();
+static int client_await_frame_locked(struct p9_client *c, enum p9_grow how,
+                                     size_t bytes, bool may_wait) {
+    struct p9_rpc token;         // never on a tag: the pump's and the park's "me"
+    bool zeroed = false;
     for (;;) {
-        // Death before the free tag (FID-LIFECYCLE section 9). Round-2 F1 put
-        // the free tag first "so the fid unbinds cleanly", but an unbind that
-        // is never sent is the leak: a dying caller's build unbinds the fid and
-        // its send is then refused at client_send_flow's loop top. Refusing
-        // here, before any build, leaves the fid bound for the closer.
+        // Death first (FID-LIFECYCLE section 9): a dying caller's Tclunk goes to
+        // the closer, with the fid still bound because nothing was built.
         if (c->dead)             return -P9_E_IO;
         if (client_self_dying()) return -P9_E_AGAIN;
-        if (p9_session_tag_room(&c->session, how)) return 0;
-        if (rpc->no_wait)        return -P9_E_AGAIN;
-        // 8c-3 (#89, F2): a debugger stop -- park role-free (no frame built, so
-        // no spill). Else a stop-unwound self-pump would spin (drains nothing).
-        // Resume re-checks has_free_tag.
-        if (client_stop_pending(self)) { (void)client_debug_stop_park(c, rpc); continue; }
-        client_pump_or_park_locked(c, rpc, 0, p9_session_wants_memory(&c->session)
-                                                  ? timer_now_ns() + P9_MEMORY_ASK_NS : 0);
+        const bool tag  = p9_session_tag_room(&c->session, how);
+        const bool room = p9_transport_send_ready(&c->transport, bytes, NULL);
+        if (tag && room) {
+#ifdef KERNEL_TESTS
+            c->room_asked = bytes;
+#endif
+            return 0;
+        }
+        if (!may_wait)           return -P9_E_AGAIN;
+        if (!zeroed) {
+            for (size_t i = 0; i < sizeof(token); i++) ((u8 *)&token)[i] = 0;
+            zeroed = true;
+        }
+        // 8c-3 (#89, F2): a debugger stop -- park role-free. Else a stop-unwound
+        // self-pump would spin (it drains nothing). Resume asks again.
+        if (client_stop_pending(current_thread())) {
+            (void)client_debug_stop_park(c, &token);
+            continue;
+        }
+        client_pump_or_park_locked(c, &token, room ? 0 : bytes,
+                                   !tag && p9_session_wants_memory(&c->session)
+                                       ? timer_now_ns() + P9_MEMORY_ASK_NS : 0);
     }
 }
 
@@ -1379,19 +1264,14 @@ static enum p9_grow client_grow_class(void) {
     return t && t->proc != kproc() && p9_client_caller_exempt() ? P9_GROW_EXEMPT : P9_GROW_RECLAIM;
 }
 
-// ARCH 21.11 part 3: a sync op that finds no free tag waits for one before its
-// build, as a clunk does, instead of failing -P9_E_IO on a full pool -- nothing
-// above the client retries, so a write-behind flush that met a full pool lost
-// its data. The wait is client_drain_until_free_tag's: killable, and a stop
-// parks it holding nothing. A tag found free stays free through the build,
-// which runs under this same lock hold. Returns 0, or -P9_E_IO when the session
-// died or the caller is dying (nothing built, nothing sent). c->lock HELD.
-static int client_await_tag_locked(struct p9_client *c) {
-    enum p9_grow how = client_grow_class();
-    if (p9_session_tag_room(&c->session, how)) return 0;
-    struct p9_rpc token;
-    for (size_t i = 0; i < sizeof(token); i++) ((u8 *)&token)[i] = 0;
-    return client_drain_until_free_tag(c, &token, how) == 0 ? 0 : -P9_E_IO;
+// A sync op's wait before its build, ARCH 21.11 part 3 and 21.13, for a frame with
+// `vary` bytes of names or data. Nothing above the client sends again, so an op
+// waits instead of failing: a write-behind flush that met a full pool lost its
+// data. Returns 0, or -P9_E_IO when the session died or the caller is dying
+// (nothing built, nothing sent). c->lock HELD.
+static int client_await_send_locked(struct p9_client *c, size_t vary) {
+    return client_await_frame_locked(c, client_grow_class(), client_frame_most(c, vary),
+                                     /*may_wait=*/true) == 0 ? 0 : -P9_E_IO;
 }
 
 // ARCH 21.12: a sync walk naming a new fid that finds no slot below its limit
@@ -1400,13 +1280,11 @@ static int client_await_tag_locked(struct p9_client *c) {
 // the slot or binds its fid -- reading a reply itself when no reader is
 // elected or parking until the reader makes progress, as the tag wait does.
 // Closes leave their slots reserved and nobody waits on them, so a walk
-// refused without reading could find the table full forever. While every such
-// request's frame is still off the wire (its sender stopped or back-pressured
-// after the build) no reply is owed, so the walk parks instead of reading: the
-// push, or a take-back that frees the slot with no frame, signals progress, and
-// a reader blocked in the transport would see neither. At the reserve boundary
-// a walk for a Proc that is not exempt waits only for requests of such Procs
-// (part 6). A fid queued to the closer is waited for as a staged reservation is.
+// refused without reading could find the table full forever. While all that
+// could free a slot is a fid queued to the closer, no reply is owed, so the walk
+// parks instead of reading: the closer's push signals progress, and a reader
+// blocked in the transport would not see it. At the reserve boundary a walk for
+// a Proc that is not exempt waits only for requests of such Procs (part 6).
 // Before any wait or refusal the kernel's fids on the session are given back
 // (part 7): the reclaim's Tclunks are then owed, and the wait reads the Rclunks
 // that free their slots. A session runs one such pass at a time. What it has let
@@ -1478,18 +1356,30 @@ static int client_await_slot_locked(struct p9_client *c, bool exempt) {
     }
 }
 
-// A walk naming a new fid needs a tag and a slot under one lock hold. Either
-// wait may drop the lock, so each is asked again after the other's wait.
-static int client_await_walk_locked(struct p9_client *c, bool exempt) {
+// A walk naming a new fid needs a tag, room for its frame and a slot under one
+// lock hold. Either wait may drop the lock, so each is asked again after the
+// other's wait.
+static int client_await_walk_locked(struct p9_client *c, bool exempt, size_t vary) {
     for (;;) {
-        int e = client_await_tag_locked(c);
+        int e = client_await_send_locked(c, vary);
         if (e != 0) return e;
         e = client_await_slot_locked(c, exempt);
         if (e != 0) return e;
         if (p9_session_has_free_tag(&c->session) &&
+            p9_transport_send_ready(&c->transport, client_frame_most(c, vary), NULL) &&
             p9_session_slot_room(&c->session, exempt) == P9_SLOT_FREE)
             return 0;
     }
+}
+
+// The bytes of a walk's names; past the frame buffer it matters no more how many.
+static size_t client_names_len(u16 nwname, const size_t *name_lens) {
+    size_t n = 0;
+    for (u16 i = 0; i < nwname && name_lens; i++) {
+        if (name_lens[i] > SIZE_MAX - n) return SIZE_MAX;
+        n += name_lens[i];
+    }
+    return n;
 }
 
 bool p9_client_caller_exempt(void) {
@@ -1530,78 +1420,40 @@ static void client_charge_settle_locked(struct p9_client *c, u32 fid,
 static int client_flush_wait(struct p9_client *c, struct p9_rpc *rpc) {
     rpc->noted     = true;
     rpc->sending   = true;       // until client_wait: see the handoff
-    int flen;
     for (;;) {
         // Each lock drop below lets my reply land first; then no flush is owed.
         if (rpc->done)           return CLIENT_WAIT_DONE;
         if (rpc->dead)           return CLIENT_WAIT_DEAD;
         if (client_self_dying()) return CLIENT_WAIT_DIED;
-        flen = p9_session_send_flush(&c->session, c->out_buf, c->out_buf_cap,
-                                     rpc->tag);
-        if (flen > 0) break;
-        // With a flush tag free, no flush can be built for this op: wait for
-        // its reply instead, and the note rides the call out.
-        if (p9_session_has_flush_tag(&c->session)) return client_wait(c, rpc);
-        // No flush tag (a reserved table, full): make one unit of progress,
-        // as client_drain_until_free_tag does, but re-check my own reply after
-        // each -- a drain loop that waited only for a free tag would keep
-        // reading after my answer had come.
+        const bool room = p9_transport_send_ready(&c->transport, P9_TFLUSH_LEN, NULL);
+        if (room) {
+            int flen = p9_session_send_flush(&c->session, c->out_buf, c->out_buf_cap,
+                                             rpc->tag);
+            if (flen > 0) {
+                // While my owner waits, the op may still act on its fid.
+                p9_session_flush_owner_waits(&c->session, rpc->tag, true);
+#ifdef KERNEL_TESTS
+                c->room_asked = P9_TFLUSH_LEN;
+#endif
+                // From here the demux applies my reply on arrival. A push that
+                // broke the session has marked rpc dead, which client_wait answers.
+                if (client_push_locked(c, (size_t)flen) == 0) rpc->flushing = true;
+                return client_wait(c, rpc);
+            }
+            // With a flush tag free, no flush can be built for this op: wait for
+            // its reply instead, and the note rides the call out.
+            if (p9_session_has_flush_tag(&c->session)) return client_wait(c, rpc);
+        }
+        // No room, or no flush tag (a reserved table, full): make one unit of
+        // progress, as client_await_frame_locked does, but look at my own reply
+        // after each -- a loop that waited only for what the flush lacks would
+        // keep reading after my answer had come.
         if (client_stop_pending(current_thread())) {
             (void)client_debug_stop_park(c, rpc);
             continue;
         }
-        client_pump_or_park_locked(c, rpc, 0, 0);
+        client_pump_or_park_locked(c, rpc, room ? 0 : P9_TFLUSH_LEN, 0);
     }
-    // Staged: while my owner waits, the op may still act on its fid.
-    p9_session_flush_owner_waits(&c->session, rpc->tag, true);
-    int sfr = client_send_flow(c, (size_t)flen, rpc);
-    if (sfr == CLIENT_SEND_NEVER) {
-        // The Tflush never reached the wire -- my reply came first, or I could
-        // not wait -- so the op is an ordinary one again: its reply completes
-        // it, or death abandons it (#845). A reply that came first was applied
-        // and its tag may already be another op's: the demux took the Tflush
-        // back then, and a second take-back here could unstage that op's.
-        if (!rpc->done) {
-            p9_session_flush_retract(&c->session, rpc->tag);
-            client_send_progress_signal(c);   // the flush's tag is free again
-        }
-        return client_wait(c, rpc);
-    }
-    if (sfr < 0) client_mark_dead_locked(c, sfr == -P9_E_NODEV);  // part of it may be on the wire
-    else         rpc->flushing = true;
-    // No reply of mine is stored: the send loop re-checked under this lock hold.
-    // From here the demux applies my reply on arrival.
-    return client_wait(c, rpc);
-}
-
-// #52: take back a tag whose frame never reached the wire -- a Tclunk whole,
-// with its fid re-bound for the closer, on a live session -- and wake every
-// sender parked for progress: a tag drain parks for exactly this, and a freed
-// tag signals nothing else (client_pump_or_park_locked). c->lock HELD.
-static int client_take_back_unsent_locked(struct p9_client *c, u16 tag, u8 type) {
-    // It mutates the session's tag and fid tables and signals the send list,
-    // all of which peers touch under c->lock. The lock word names no owner, so
-    // this catches a caller running with the lock free, not one racing a holder.
-    ASSERT_OR_DIE(__atomic_load_n(&c->lock.value, __ATOMIC_RELAXED) != 0u,
-                  "9p: a tag take-back without the client lock");
-    int rc = -P9_E_IO;
-    if (type == P9_TCLUNK && !c->dead &&
-        p9_session_retract_unsent(&c->session, tag) == 0)
-        rc = -P9_E_AGAIN;
-    else
-        p9_session_abort_unsent(&c->session, tag);
-    client_send_progress_signal(c);
-    return rc;
-}
-
-// What an op never sent for want of memory answers. One that only looks says ENOMEM:
-// its reason decides whether a union passes its member by (stalk_shortage), and a
-// resolver whether a name is broken. Any other keeps -P9_E_IO, by which the closer
-// knows a write it may send again and a lock's caller one that may have been granted.
-static int client_no_memory_rc(u8 type, int rc) {
-    bool looks = type == P9_TWALK || type == P9_TWALKGETATTR || type == P9_TGETATTR ||
-                 type == P9_TLOPEN || type == P9_TREADDIR;
-    return looks && rc == -P9_E_IO ? -P9_E_NOMEM : rc;
 }
 
 // A dying thread is leaving an op that mutates. The server may have run it, or
@@ -1617,12 +1469,10 @@ static void client_abandon_forgets_locked(struct p9_client *c, u16 tag) {
 // elected-reader wait, dispatch the reply, surface the result in *out. c->lock
 // HELD on entry + exit. Returns 0 / -P9_E_IO / -<server errno>. On a death-
 // interrupt the Thread is unwinding to its EL0-return die-check; the return is
-// immaterial (it never re-enters EL0). *unsent, when asked, is set when the
-// frame never reached the wire and its tag was taken back: the server never saw
-// the op, and the session may still be live.
+// immaterial (it never re-enters EL0).
 static int client_run_ex(struct p9_client *c, size_t built_len,
                          struct p9_dispatch_result *out,
-                         const struct p9_reply_into *into, bool *unsent) {
+                         const struct p9_reply_into *into) {
     u32 size; u8 type; u16 tag;
     if (p9_peek_header(c->out_buf, built_len, &size, &type, &tag) < 0) {
         // Unreachable by construction (session_send_* built the frame), but a
@@ -1673,41 +1523,12 @@ static int client_run_ex(struct p9_client *c, size_t built_len,
     rpc.into        = into ? *into : (struct p9_reply_into){ 0 };
     rpc.stop_parked = false;
     rpc.no_wait     = false;
-    rpc.no_mem      = false;
     rendez_init(&rpc.rendez);
 
     client_register(c, tag, &rpc);
-    rpc.sending      = true;         // until client_wait: see the handoff
-
-    // Send the framed Tmsg with #349 flow control. c->lock HELD: holding it
-    // serializes senders so two frames never interleave; a transiently-full c2s
-    // ring (back-pressure under #841 pipelining) is drained + retried inside
-    // client_send_flow, NOT a death (the pre-#349 path marked the whole session
-    // dead here, killing every other op including in-flight text page-ins).
-    int sfr = client_send_flow(c, built_len, &rpc);
-    if (sfr == CLIENT_SEND_NEVER) {
-        // #52: the frame never reached the wire and the stream is intact (a
-        // self-dying sender, a dead-observed session, or a spill-OOM -- all
-        // zero-bytes-pushed by the all-or-nothing contract). Reclaim the tag
-        // (never-sent => I-10-safe) and leave the session LIVE for peers --
-        // pre-#52 the self-dying path leaked the slot and the spill-OOM
-        // latched the whole shared session dead. A Tclunk on a live session
-        // is taken back whole instead (FID-LIFECYCLE section 9): the server
-        // still holds its fid, so the fid is re-bound and the caller hands it
-        // to the closer. Every other op keeps -P9_E_IO: P9_E_AGAIN is EAGAIN,
-        // which a read must never surface for a spill-OOM.
+    if (client_push_locked(c, built_len) != 0) {
+        // The session is dead, and its tags with it (teardown reclaims).
         client_unregister(c, tag, &rpc);
-        if (unsent) *unsent = true;
-        int trc = client_take_back_unsent_locked(c, (u16)tag, type);
-        return rpc.no_mem ? client_no_memory_rc(type, trc) : trc;
-    }
-    if (sfr < 0) {
-        client_unregister(c, tag, &rpc);
-        // A genuine transport break: the stream may hold a partial frame, so
-        // latch the session dead (every op then fails closed). The tag slot is
-        // moot on a dead session (teardown reclaims).
-        if (!c->dead)
-            client_mark_dead_locked(c, sfr == -P9_E_NODEV);
         return -P9_E_IO;
     }
 
@@ -1831,13 +1652,13 @@ static int client_run_ex(struct p9_client *c, size_t built_len,
 
 static int client_run(struct p9_client *c, size_t built_len,
                       struct p9_dispatch_result *out) {
-    return client_run_ex(c, built_len, out, NULL, NULL);
+    return client_run_ex(c, built_len, out, NULL);
 }
 
 // For an op whose reply has a variable part.
 static int client_run_into(struct p9_client *c, size_t built_len,
                            struct p9_dispatch_result *out, struct p9_reply_into into) {
-    return client_run_ex(c, built_len, out, &into, NULL);
+    return client_run_ex(c, built_len, out, &into);
 }
 
 // =============================================================================
@@ -1895,7 +1716,7 @@ int p9_client_submit_async(struct p9_client *c, struct p9_rpc *rpc,
             return -P9_E_AGAIN;
         }
         // A full share is a shortage, not a failure of this op: a sync op waits
-        // for a tag (client_await_tag_locked), but an async submitter must not
+        // for a tag (client_await_frame_locked), but an async submitter must not
         // block, so the op completes with the retryable -P9_E_AGAIN before
         // anything is built -- a build failure would read as -EIO. Async ops hold
         // at most the async share (ARCH 21.11 part 2), so a server that defers
@@ -1975,8 +1796,8 @@ int p9_client_submit_async(struct p9_client *c, struct p9_rpc *rpc,
 
     int src = p9_transport_send(&c->transport, c->out_buf, (size_t)built);
     if (src == P9_TRANSPORT_EAGAIN) {
-        // A full send ring is back-pressure, not a break, as on the sync path
-        // (client_send_flow) and the abandon Tflush. The transport pushed zero
+        // A full send ring is back-pressure, not a break, as for a sync op, which
+        // waits for room, and the abandon Tflush. The transport pushed zero
         // bytes, so the server never saw this op: take it back whole -- the
         // tag (never-sent, so I-10-safe) and a Tclunk's fid -- and leave the
         // SHARED session live. The submitter cannot wait the ring out, so the
@@ -2498,6 +2319,8 @@ int p9_client_handshake(struct p9_client *c,
     // Phase 2: Tattach → Rattach (drives VERSIONED → OPEN). A real tag -> the
     // elected-reader path; the fresh client is unshared, so the single thread
     // simply becomes the reader for its own Rattach (no contention).
+    e = client_await_send_locked(c, uname_len + aname_len);
+    if (e != 0) CLIENT_UNLOCK_RET(c, e);
     len = p9_session_send_attach(&c->session, c->out_buf,
                                   c->out_buf_cap,
                                   uname, uname_len, aname, aname_len,
@@ -2526,7 +2349,7 @@ int p9_client_walk_hold(struct p9_client *c, struct p9_walk_hold *h) {
     if (c->dead) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     if (!p9_session_is_open(&c->session)) CLIENT_UNLOCK_RET(c, -P9_E_BUSY);
     if (payer && fid_payer_at_share(payer, !exempt)) CLIENT_UNLOCK_RET(c, -P9_E_MFILE);
-    int e = client_await_walk_locked(c, exempt);
+    int e = client_await_slot_locked(c, exempt);     // no frame: a slot is all it takes
     if (e != 0) CLIENT_UNLOCK_RET(c, e);
     if (payer && fid_payer_charge(payer, !exempt) != 0) CLIENT_UNLOCK_RET(c, -P9_E_MFILE);
     h->fid = p9_session_hold_slot(&c->session, exempt);
@@ -2565,7 +2388,8 @@ static int client_walk(struct p9_client *c, struct p9_walk_hold *h,
     if (!p9_session_is_open(&c->session)) CLIENT_UNLOCK_RET(c, -P9_E_BUSY);
     // The share first, before the table is read: it never waits (part 5).
     if (payer && fid_payer_at_share(payer, !exempt)) CLIENT_UNLOCK_RET(c, -P9_E_MFILE);
-    int te = h ? client_await_tag_locked(c) : client_await_walk_locked(c, exempt);
+    const size_t vary = client_names_len(nwname, name_lens);
+    int te = h ? client_await_send_locked(c, vary) : client_await_walk_locked(c, exempt, vary);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     if (payer && fid_payer_charge(payer, !exempt) != 0) CLIENT_UNLOCK_RET(c, -P9_E_MFILE);
     u32 nf = P9_NOFID;
@@ -2652,7 +2476,9 @@ int p9_client_walkgetattr(struct p9_client *c,
     if (c->dead) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     if (!p9_session_is_open(&c->session)) CLIENT_UNLOCK_RET(c, -P9_E_BUSY);
     if (payer && fid_payer_at_share(payer, !exempt)) CLIENT_UNLOCK_RET(c, -P9_E_MFILE);
-    int te = new_fid ? client_await_walk_locked(c, exempt) : client_await_tag_locked(c);
+    const size_t vary = client_names_len(nwname, name_lens);
+    int te = new_fid ? client_await_walk_locked(c, exempt, vary)
+                     : client_await_send_locked(c, vary);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     if (payer && fid_payer_charge(payer, !exempt) != 0) CLIENT_UNLOCK_RET(c, -P9_E_MFILE);
     u32 nf = P9_NOFID;
@@ -2688,14 +2514,9 @@ int p9_client_clunk(struct p9_client *c, u32 fid) {
     if (c->progress) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);
     if (c->dead) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     if (!p9_session_is_open(&c->session)) CLIENT_UNLOCK_RET(c, -P9_E_BUSY);
-    // A dying caller cannot send (client_send_flow refuses it), so refuse it
-    // before the build: the fid stays bound and goes to the closer.
-    if (client_self_dying()) CLIENT_UNLOCK_RET(c, -P9_E_AGAIN);
-    // A free tag before the build, as p9_client_clunk_async: on a full pool
-    // the build fails with the fid still bound, and -P9_E_IO would strand it.
-    struct p9_rpc token;
-    for (size_t i = 0; i < sizeof(token); i++) ((u8 *)&token)[i] = 0;
-    int de = client_drain_until_free_tag(c, &token, P9_GROW_RECLAIM);
+    // A tag and room before the build, as p9_client_clunk_async: a build that found
+    // no tag would fail with the fid still bound, and -P9_E_IO would strand it.
+    int de = client_await_frame_locked(c, P9_GROW_RECLAIM, P9_TCLUNK_LEN, /*may_wait=*/true);
     if (de != 0) CLIENT_UNLOCK_RET(c, de);
     int len = p9_session_send_clunk(&c->session, c->out_buf,
                                      c->out_buf_cap, fid,
@@ -2703,7 +2524,6 @@ int p9_client_clunk(struct p9_client *c, u32 fid) {
     if (len < 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     struct p9_dispatch_result r;
     int e = client_run(c, (size_t)len, &r);
-    if (e == -P9_E_AGAIN) CLIENT_UNLOCK_RET(c, e);   // taken back, never sent
     c->total_ops++;
     if (e != 0) { c->total_errors++; CLIENT_UNLOCK_RET(c, e); }
     client_unlock(c);
@@ -2725,26 +2545,17 @@ int p9_client_clunk(struct p9_client *c, u32 fid) {
 //     reader drains it via demux_frame_locked's else-branch -> dispatch_rmsg
 //     (the P9_TCLUNK arm, "send-time already unbound; no further action") ->
 //     clear_outstanding frees the tag.
-// Two contention cases the fire-and-forget must compose with (the arc-audit
-// F1/F2), both via the SAME audited pump/park machinery the sync send uses:
-//   - F1 op share full: with the op share held (undrained ownerless Rclunks
-//     among the holders), alloc_tag fails and, without a drain, the fid leaks
-//     BOUND (send_clunk returns before fid_unbind), and enough of those fill
-//     the shared mount's fid table. FIX: client_drain_until_free_tag pumps a
-//     reply (freeing a tag) before send_clunk.
-//   - F2 c2s back-pressure: a transiently-full c2s ring returns EAGAIN; the send
-//     goes through client_send_flow (self-pump s2c + retry), NEVER a session
-//     death (the pre-fix raw send treated EAGAIN as fatal -- the #349 collapse).
-// A GENUINE transport break marks the session dead (mirror client_run). A
-// send_clunk failure now means only fid unbound / root / a live op on the fid --
-// all cases where the fid should not be clunked here.
+// It waits for a tag and for room in the ring as every sync op does, before the
+// build (client_await_frame_locked). Without the wait for a tag, alloc_tag would
+// fail in the build and the fid leak BOUND (send_clunk returns before its
+// fid_unbind); a full ring is no session death (#349).
+// A send_clunk failure means only fid unbound / root / a live op on the fid -- all
+// cases where the fid should not be clunked here.
 //
-// A Tclunk that cannot be sent on a live session returns -P9_E_AGAIN with its
-// fid still bound (FID-LIFECYCLE section 9): a caller dying before the build is
-// refused there; one that dies, or meets a spill-OOM, after the build has its
-// Tclunk taken back whole. The caller hands the fid to the closer.
-// With `no_wait` (p9_client_clunk_nowait) the same answer comes where the F1
-// drain or the F2 send would wait.
+// A Tclunk that cannot be sent on a live session returns -P9_E_AGAIN with nothing
+// built and its fid still bound (FID-LIFECYCLE section 9): the caller is dying, or,
+// with `no_wait` (p9_client_clunk_nowait), it would have to wait. The caller hands
+// the fid to the closer.
 static int client_clunk_async(struct p9_client *c, u32 fid, bool no_wait,
                               bool exempt) {
     if (!c) return -P9_E_INVAL;
@@ -2753,20 +2564,7 @@ static int client_clunk_async(struct p9_client *c, u32 fid, bool no_wait,
     if (c->progress) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);
     if (c->dead) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     if (!p9_session_is_open(&c->session)) CLIENT_UNLOCK_RET(c, -P9_E_BUSY);
-    if (client_self_dying()) CLIENT_UNLOCK_RET(c, -P9_E_AGAIN);
-
-    // The async clunk composes with the #841 tag pool + the #349 c2s back-
-    // pressure via a SYNTHETIC (never-inflight) rpc token: the pump/park body
-    // uses it only for `be_reader` + the handoff "not-me" pointer compare (it is
-    // never registered on a tag, so a stack rpc is safe). on_complete = NULL,
-    // be_reader = false.
-    struct p9_rpc rpc;
-    for (size_t i = 0; i < sizeof(rpc); i++) ((u8 *)&rpc)[i] = 0;
-    rpc.no_wait = no_wait;
-
-    // F1: ensure a free tag BEFORE send_clunk (else alloc_tag fails and the fid
-    // leaks bound). Drains ownerless Rclunks on a full pool (the close-burst).
-    int de = client_drain_until_free_tag(c, &rpc, P9_GROW_RECLAIM);
+    int de = client_await_frame_locked(c, P9_GROW_RECLAIM, P9_TCLUNK_LEN, !no_wait);
     if (de != 0) CLIENT_UNLOCK_RET(c, de);
 
     int len = p9_session_send_clunk(&c->session, c->out_buf,
@@ -2775,40 +2573,10 @@ static int client_clunk_async(struct p9_client *c, u32 fid, bool no_wait,
     // op targets the fid) -- all cases where the fid should NOT be clunked here;
     // the caller ignores the error exactly as it ignored a sync-clunk error.
     if (len < 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
-    // #52: capture the clunk's tag NOW -- out_buf is reusable by a peer once
-    // send_flow's pump/park drops c->lock (the #375 lesson: a post-send peek
-    // could read a PEER's frame and abort the peer's LIVE tag).
-    u32 csz; u8 cty; u16 ctag = P9_NOTAG;
-    (void)p9_peek_header(c->out_buf, (size_t)len, &csz, &cty, &ctag);
-
-    // F2: send via the #349 flow-control discipline -- a transiently-full c2s
-    // ring is back-pressure (self-pump s2c + retry), NEVER a session death (the
-    // pre-fix raw send treated EAGAIN as fatal, re-opening the #349 shared-mount
-    // collapse). No owner is registered, so the Rclunk is OWNERLESS
-    // (drained by a later op's reader or this function's own F1 drain in a
-    // burst). On a GENUINE break, mirror client_run: mark dead only if the
-    // ring actually broke (a self-death leaves the session live for peers).
-    int sfr = client_send_flow(c, (size_t)len, &rpc);
-    if (sfr == CLIENT_SEND_NEVER) {
-        // #52: never-sent (see client_run). The clunk's tag was captured
-        // BEFORE the send -- out_buf is not re-readable here -- and the frame
-        // never left, so I-10 holds on immediate reuse. On a live session the
-        // server still holds the fid: take the Tclunk back whole (the fid is
-        // re-bound into the slot it kept) for the closer. On a dead session
-        // the fid died with it, so only the tag is reclaimed.
-        if (ctag != P9_NOTAG) {
-            // Taken back before the unlock: CLIENT_UNLOCK_RET evaluates its
-            // value after dropping c->lock.
-            int trc = client_take_back_unsent_locked(c, ctag, P9_TCLUNK);
-            CLIENT_UNLOCK_RET(c, trc);
-        }
-        CLIENT_UNLOCK_RET(c, -P9_E_IO);
-    }
-    if (sfr < 0) {
-        if (!c->dead)
-            client_mark_dead_locked(c, sfr == -P9_E_NODEV);
-        CLIENT_UNLOCK_RET(c, -P9_E_IO);
-    }
+    // No owner is registered, so the Rclunk is OWNERLESS: a later op's reader
+    // drains it, or this function's own wait in a burst.
+    int pr = client_push_locked(c, (size_t)len);
+    if (pr != 0) CLIENT_UNLOCK_RET(c, pr);
     c->total_ops++;
     client_unlock(c);
     return 0;
@@ -2838,7 +2606,7 @@ int p9_client_lopen(struct p9_client *c, u32 fid, u32 flags,
     if (c->progress) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);
     if (c->dead) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     if (!p9_session_is_open(&c->session)) CLIENT_UNLOCK_RET(c, -P9_E_BUSY);
-    int te = client_await_tag_locked(c);
+    int te = client_await_send_locked(c, 0);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     int len = p9_session_send_lopen(&c->session, c->out_buf,
                                      c->out_buf_cap, fid, flags);
@@ -2863,7 +2631,7 @@ int p9_client_lcreate(struct p9_client *c, u32 fid,
     if (c->progress) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);
     if (c->dead) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     if (!p9_session_is_open(&c->session)) CLIENT_UNLOCK_RET(c, -P9_E_BUSY);
-    int te = client_await_tag_locked(c);
+    int te = client_await_send_locked(c, name_len);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     int len = p9_session_send_lcreate(&c->session, c->out_buf,
                                        c->out_buf_cap, fid,
@@ -2918,7 +2686,7 @@ int p9_client_read(struct p9_client *c, u32 fid, u64 offset,
     // on. Unreachable from any v1.0 mount (all >= 4096); fail closed.
     if (rmax == 0 && count > 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     if (count > rmax) count = rmax;      // short read; the caller loops
-    int te = client_await_tag_locked(c);
+    int te = client_await_send_locked(c, 0);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     int len = p9_session_send_read(&c->session, c->out_buf,
                                     c->out_buf_cap,
@@ -2948,7 +2716,7 @@ int p9_client_write(struct p9_client *c, u32 fid, u64 offset,
     // a 0-clamp would return accepted=0 forever to a looping writer.
     if (wmax == 0 && count > 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     if (count > wmax) count = wmax;      // short write; the caller loops
-    int te = client_await_tag_locked(c);
+    int te = client_await_send_locked(c, count);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     int len = p9_session_send_write(&c->session, c->out_buf,
                                      c->out_buf_cap,
@@ -2967,93 +2735,30 @@ int p9_client_write(struct p9_client *c, u32 fid, u64 offset,
 }
 
 // =============================================================================
-// Sending again a frame that never left.
-// =============================================================================
-
-// The wait between sends: 1 ms, doubling to 64 ms (P9_RESEND_CLOSER counts it).
-#define CLIENT_RESEND_BACKOFF_MIN_NS   1000000ull
-#define CLIENT_RESEND_BACKOFF_MAX_NS  64000000ull
-
-static int client_resend_never(void *arg) { (void)arg; return 0; }
-
-// Under c->lock, which this drops. client_run_ex failed with `e`. A frame that
-// never left told the server nothing, so it may be built and sent again: on a
-// thread no death has reached, while *sends is under `bound`, after a wait.
-// 0: send it again. Otherwise the op's answer: e if the frame left (an Rlerror
-// among them), -P9_E_UNSENT if it never did, -P9_E_INTR if a caught note ended
-// the wait (`noteintr`, and only where the thread opted in).
-static int client_resend_wait(struct p9_client *c, int e, bool unsent,
-                              u32 *sends, u32 bound, bool noteintr,
-                              u64 *backoff) {
-    if (!unsent) CLIENT_UNLOCK_RET(c, e);
-    if (client_self_dying() || (bound != P9_RESEND_UNBOUNDED && *sends >= bound))
-        CLIENT_UNLOCK_RET(c, -P9_E_UNSENT);
-    (*sends)++;
-    c->unsent_resends++;
-    client_unlock(c);
-
-    struct Rendez rz;
-    rendez_init(&rz);
-    u64 now = timer_now_ns();
-    u64 dl  = now + *backoff;
-    if (dl < now) dl = (u64)-1ll;
-    if (dl == 0)  dl = 1;              // 0 is tsleep's "no deadline"
-    int ts = noteintr ? tsleep_noteintr(&rz, client_resend_never, NULL, dl)
-                      : tsleep(&rz, client_resend_never, NULL, dl);
-    if (ts == TSLEEP_INTR)     return -P9_E_UNSENT;
-    if (ts == TSLEEP_NOTEINTR) return -P9_E_INTR;
-    if (*backoff < CLIENT_RESEND_BACKOFF_MAX_NS) *backoff *= 2;
-    return 0;
-}
-
-// =============================================================================
 // Metadata operations.
 // =============================================================================
 
-// A dead or closed session and an unbound fid end a resend's next pass, at the
-// checks at its top or at the build.
-static int client_getattr(struct p9_client *c, u32 fid, u64 request_mask,
-                          struct p9_attr *out_attr, bool patient) {
-    if (!c) return -P9_E_INVAL;
-    if (c->magic != P9_CLIENT_MAGIC) return -P9_E_INVAL;
-    u32 sends   = 0;
-    u64 backoff = CLIENT_RESEND_BACKOFF_MIN_NS;
-    for (;;) {
-        client_lock(c);
-        if (c->progress) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);
-        if (c->dead) CLIENT_UNLOCK_RET(c, -P9_E_IO);
-        if (!p9_session_is_open(&c->session)) CLIENT_UNLOCK_RET(c, -P9_E_BUSY);
-        int te = client_await_tag_locked(c);
-        if (te != 0) CLIENT_UNLOCK_RET(c, te);
-        int len = p9_session_send_getattr(&c->session, c->out_buf,
-                                           c->out_buf_cap,
-                                           fid, request_mask);
-        if (len < 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
-        struct p9_dispatch_result r;
-        bool unsent = false;
-        int e = client_run_ex(c, (size_t)len, &r, NULL, &unsent);
-        c->total_ops++;
-        if (e == 0) {
-            if (out_attr) copy_attr(out_attr, &r.attr);
-            client_unlock(c);
-            return 0;
-        }
-        c->total_errors++;
-        if (!patient) CLIENT_UNLOCK_RET(c, e);
-        int w = client_resend_wait(c, e, unsent, &sends, P9_RESEND_UNBOUNDED,
-                                   /*noteintr=*/true, &backoff);
-        if (w != 0) return w;
-    }
-}
-
 int p9_client_getattr(struct p9_client *c, u32 fid,
                        u64 request_mask, struct p9_attr *out_attr) {
-    return client_getattr(c, fid, request_mask, out_attr, /*patient=*/false);
-}
-
-int p9_client_getattr_patient(struct p9_client *c, u32 fid,
-                              u64 request_mask, struct p9_attr *out_attr) {
-    return client_getattr(c, fid, request_mask, out_attr, /*patient=*/true);
+    if (!c) return -P9_E_INVAL;
+    if (c->magic != P9_CLIENT_MAGIC) return -P9_E_INVAL;
+    client_lock(c);
+    if (c->progress) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);
+    if (c->dead) CLIENT_UNLOCK_RET(c, -P9_E_IO);
+    if (!p9_session_is_open(&c->session)) CLIENT_UNLOCK_RET(c, -P9_E_BUSY);
+    int te = client_await_send_locked(c, 0);
+    if (te != 0) CLIENT_UNLOCK_RET(c, te);
+    int len = p9_session_send_getattr(&c->session, c->out_buf,
+                                       c->out_buf_cap,
+                                       fid, request_mask);
+    if (len < 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
+    struct p9_dispatch_result r;
+    int e = client_run(c, (size_t)len, &r);
+    c->total_ops++;
+    if (e != 0) { c->total_errors++; CLIENT_UNLOCK_RET(c, e); }
+    if (out_attr) copy_attr(out_attr, &r.attr);
+    client_unlock(c);
+    return 0;
 }
 
 int p9_client_setattr(struct p9_client *c, u32 fid,
@@ -3064,7 +2769,7 @@ int p9_client_setattr(struct p9_client *c, u32 fid,
     if (c->progress) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);
     if (c->dead) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     if (!p9_session_is_open(&c->session)) CLIENT_UNLOCK_RET(c, -P9_E_BUSY);
-    int te = client_await_tag_locked(c);
+    int te = client_await_send_locked(c, 0);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     int len = p9_session_send_setattr(&c->session, c->out_buf,
                                        c->out_buf_cap, fid, attr);
@@ -3086,7 +2791,7 @@ int p9_client_readdir(struct p9_client *c, u32 fid, u64 offset,
     if (c->progress) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);
     if (c->dead) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     if (!p9_session_is_open(&c->session)) CLIENT_UNLOCK_RET(c, -P9_E_BUSY);
-    int te = client_await_tag_locked(c);
+    int te = client_await_send_locked(c, 0);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     int len = p9_session_send_readdir(&c->session, c->out_buf,
                                        c->out_buf_cap,
@@ -3111,7 +2816,7 @@ int p9_client_statfs(struct p9_client *c, u32 fid,
     if (c->progress) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);
     if (c->dead) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     if (!p9_session_is_open(&c->session)) CLIENT_UNLOCK_RET(c, -P9_E_BUSY);
-    int te = client_await_tag_locked(c);
+    int te = client_await_send_locked(c, 0);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     int len = p9_session_send_statfs(&c->session, c->out_buf,
                                       c->out_buf_cap, fid);
@@ -3133,7 +2838,7 @@ int p9_client_fsync(struct p9_client *c, u32 fid, u32 datasync) {
     if (c->progress) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);
     if (c->dead) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     if (!p9_session_is_open(&c->session)) CLIENT_UNLOCK_RET(c, -P9_E_BUSY);
-    int te = client_await_tag_locked(c);
+    int te = client_await_send_locked(c, 0);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     int len = p9_session_send_fsync(&c->session, c->out_buf,
                                      c->out_buf_cap, fid, datasync);
@@ -3158,7 +2863,7 @@ int p9_client_lock(struct p9_client *c, u32 fid, u8 type, u32 flags,
     if (c->progress) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);
     if (c->dead) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     if (!p9_session_is_open(&c->session)) CLIENT_UNLOCK_RET(c, -P9_E_BUSY);
-    int te = client_await_tag_locked(c);
+    int te = client_await_send_locked(c, client_len);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     int len = p9_session_send_lock(&c->session, c->out_buf, c->out_buf_cap,
                                    fid, type, flags, start, length,
@@ -3173,43 +2878,6 @@ int p9_client_lock(struct p9_client *c, u32 fid, u8 type, u32 flags,
     return 0;
 }
 
-// A death stops the sends: the dying Proc's exit clunks the fid, which drops
-// its locks. Any answer, an Rlerror among them, returns as p9_client_lock's
-// does.
-int p9_client_unlock(struct p9_client *c, u32 fid, u64 start, u64 length,
-                     const u8 *client, u16 client_len, u32 max_resends,
-                     u8 *status) {
-    if (!c || !status) return -P9_E_INVAL;
-    if (c->magic != P9_CLIENT_MAGIC) return -P9_E_INVAL;
-    u32 sends   = 0;
-    u64 backoff = CLIENT_RESEND_BACKOFF_MIN_NS;
-    for (;;) {
-        client_lock(c);
-        if (c->progress) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);
-        if (c->dead) CLIENT_UNLOCK_RET(c, -P9_E_IO);
-        if (!p9_session_is_open(&c->session)) CLIENT_UNLOCK_RET(c, -P9_E_BUSY);
-        int te = client_await_tag_locked(c);
-        if (te != 0) CLIENT_UNLOCK_RET(c, te);
-        int len = p9_session_send_lock(&c->session, c->out_buf, c->out_buf_cap,
-                                       fid, P9_LOCK_TYPE_UNLCK, 0, start, length,
-                                       client, client_len);
-        if (len < 0) CLIENT_UNLOCK_RET(c, -P9_E_IO);
-        struct p9_dispatch_result r;
-        bool unsent = false;
-        int e = client_run_ex(c, (size_t)len, &r, NULL, &unsent);
-        c->total_ops++;
-        if (e == 0) {
-            *status = r.lock_status;
-            client_unlock(c);
-            return 0;
-        }
-        c->total_errors++;
-        int w = client_resend_wait(c, e, unsent, &sends, max_resends,
-                                   /*noteintr=*/false, &backoff);
-        if (w != 0) return w;
-    }
-}
-
 // Tgetlock: would a lock on `fid` be granted? *out is the server's answer.
 int p9_client_getlock(struct p9_client *c, u32 fid, u8 type,
                       u64 start, u64 length, const u8 *client, u16 client_len,
@@ -3220,7 +2888,7 @@ int p9_client_getlock(struct p9_client *c, u32 fid, u8 type,
     if (c->progress) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);
     if (c->dead) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     if (!p9_session_is_open(&c->session)) CLIENT_UNLOCK_RET(c, -P9_E_BUSY);
-    int te = client_await_tag_locked(c);
+    int te = client_await_send_locked(c, client_len);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     int len = p9_session_send_getlock(&c->session, c->out_buf,
                                       c->out_buf_cap, fid, type, start, length,
@@ -3251,7 +2919,7 @@ int p9_client_weft(struct p9_client *c, u32 fid,
     if (c->progress) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);
     if (c->dead) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     if (!p9_session_is_open(&c->session)) CLIENT_UNLOCK_RET(c, -P9_E_BUSY);
-    int te = client_await_tag_locked(c);
+    int te = client_await_send_locked(c, 0);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     int len = p9_session_send_weft(&c->session, c->out_buf,
                                     c->out_buf_cap, fid);
@@ -3277,7 +2945,7 @@ int p9_client_weftio(struct p9_client *c, u32 fid,
     if (c->progress) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);
     if (c->dead) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     if (!p9_session_is_open(&c->session)) CLIENT_UNLOCK_RET(c, -P9_E_BUSY);
-    int te = client_await_tag_locked(c);
+    int te = client_await_send_locked(c, 0);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     int slen = p9_session_send_weftio(&c->session, c->out_buf,
                                        c->out_buf_cap, fid, off, len, dir);
@@ -3305,7 +2973,7 @@ int p9_client_readlink(struct p9_client *c, u32 fid,
     if (c->progress) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);
     if (c->dead) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     if (!p9_session_is_open(&c->session)) CLIENT_UNLOCK_RET(c, -P9_E_BUSY);
-    int te = client_await_tag_locked(c);
+    int te = client_await_send_locked(c, 0);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     int len = p9_session_send_readlink(&c->session, c->out_buf,
                                         c->out_buf_cap, fid);
@@ -3333,7 +3001,7 @@ int p9_client_mkdir(struct p9_client *c, u32 dfid,
     if (c->progress) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);
     if (c->dead) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     if (!p9_session_is_open(&c->session)) CLIENT_UNLOCK_RET(c, -P9_E_BUSY);
-    int te = client_await_tag_locked(c);
+    int te = client_await_send_locked(c, name_len);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     int len = p9_session_send_mkdir(&c->session, c->out_buf,
                                      c->out_buf_cap,
@@ -3358,7 +3026,7 @@ int p9_client_renameat(struct p9_client *c, u32 olddirfid,
     if (c->progress) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);
     if (c->dead) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     if (!p9_session_is_open(&c->session)) CLIENT_UNLOCK_RET(c, -P9_E_BUSY);
-    int te = client_await_tag_locked(c);
+    int te = client_await_send_locked(c, oldname_len + newname_len);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     int len = p9_session_send_renameat(&c->session, c->out_buf,
                                         c->out_buf_cap,
@@ -3381,7 +3049,7 @@ int p9_client_unlinkat(struct p9_client *c, u32 dfid,
     if (c->progress) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);
     if (c->dead) CLIENT_UNLOCK_RET(c, -P9_E_IO);
     if (!p9_session_is_open(&c->session)) CLIENT_UNLOCK_RET(c, -P9_E_BUSY);
-    int te = client_await_tag_locked(c);
+    int te = client_await_send_locked(c, name_len);
     if (te != 0) CLIENT_UNLOCK_RET(c, te);
     int len = p9_session_send_unlinkat(&c->session, c->out_buf,
                                         c->out_buf_cap,
