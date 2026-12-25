@@ -22,6 +22,22 @@ needed the operator.
 
 
 ---
+## 2026-12-25 (corona, 15:02Z-15:20Z): five merges, and two rules that were right alone
+
+Main 6a6163f16 and the scheduler's cure (corona/slice-charge ad32a2441) are in the whole chain now: accounts-on-b3k 2d42368bf, own-limit 433337458, pollable-waits 677d3a49d, tty-ttin aa65938aa, tty-rest 314f1401d. Opus 5.6. Conflicts in the journal and in rendered views only.
+
+**The kernel suite, alone, no whole boot.** The scheduler's branch: 2984 of 2984 under GICv2 and GICv3 on the Mac, and its model with the 51,840 states that my own explorer had said. With 26 planted faults on the Pi, 26 reds, each in its own test, and the other 2984 pass. tty-ttin before the merge: 3042 of 3042 twice, its model as claimed. The planted fault of the low-memory read: red in its one test. The merged top: 3050 of 3050 on the Pi and under both controllers on the Mac.
+
+**Two rules that were right alone (S29-484).** The merge had no conflict in any of the files concerned. Main's `PollNote` holds a program's terminal notes between two polls, so that a resize is not lost. My rule says that a read from the background by a thread that masks those notes fails and stops nobody. Together: prowl behind the shell ends with an error at the first key that the shell gets. Read, not seen. kaua's read lets the notes in once now.
+
+**What came out beside it.** A program that polls is woken by the shell's key, is stopped by its read, and after `fg` that key is gone: the read waited for the next one, and with it the program's clock and its size. The read on a pts does not wait any more. And `fg` gave a full-screen program the line mode of an ordinary child (S29-485, on main too): the job remembers what it is. `tile-follow.exp` has a leg for all three, not run yet.
+
+**Wrong turns.**
+- The Mac's run was to switch a worktree to tty-ttin for its second half, and I had just checked that branch out in another one. The first half was whole; I ran the second by itself.
+- A checker was red in that run over 24 tests that nobody runs. They were files of another branch in the copy that the script builds in. It looks at the source tree now.
+- I said that the cure compiled before I had read the output. It did not: the exit status was the last command's of a pipe.
+- I had reported ut's 452 host tests as its tests. That is one of two passes; the evaluator's is the other (`--features host-test`), and my shortcut left it out. Both together, 543, pass.
+
 ## 2026-12-25 (corona, 14:05Z-14:55Z): a stopped `cat`, and who gets the next line
 
 Branch corona/tty-rest, on corona/tty-ttin. Opus 5.6. Votes 10 to 12 of this day: a program reads its terminal only while its group is in the foreground. The kernel's half was green before; this is ptyfs (46f131b9c), the shell and the mirrors.

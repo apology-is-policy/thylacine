@@ -167,7 +167,9 @@ works ends its next poll that finds no fd ready, and no other call is interrupte
 answered first: beside an fd that always polls ready the note is never seen. The mask holds the whole
 class: with `tty:winch` a hangup, a stop and a quit wait for the next poll too, which is why it is
 dropped before a wait for a child. A stop that is posted just as a poll puts its mask in can wait
-until that poll ends. The drop gives the note its default action back and the thread its mask.
+until that poll ends. `let_in` runs one call with the thread's own mask, for a call that the class
+has to reach: a read of the terminal from the background, which a thread that masks the class is
+refused and never stopped for. The drop gives the note its default action back and the thread its mask.
 `tile-follow.exp` is the witness, with a program of its own for the contract.
 
 **`notes::send` reports the kernel's reason (2026-10-14).** `SYS_POSTNOTE`

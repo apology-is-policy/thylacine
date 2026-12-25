@@ -352,7 +352,11 @@ take bytes waits at the server. The terminal's slave file says when it has bytes
 | reads its own notes | the note; the reader's call ends with EIO, for nothing would stop it from reading again |
 
 The read fails with EIO and posts nothing when the caller ignores the note, when the reading thread masks the `tty` family,
-or when the group is orphaned: nobody could continue it.
+or when the group is orphaned: nobody could continue it. A native program that masks the family only to wait for one of its
+notes (`PollNote`: prowl, quarry) is meant to stop like any other, so kaua reads once more with the family let in.
+
+A program that polls the terminal is woken by the shell's keys too, and is stopped by the read that follows. After `fg` those
+keys are gone. It reads without waiting, then, or the next key is what it waits for and not its poll.
 
 **What ptyfs answers.** The slave file carries `P9_QTPOLL`. A Tread with `P9_DATA_READY` is the readiness request that
 `<n>ready` takes; `P9_DATA_NOWAIT` turns a wait into EAGAIN; any other mark but those of a long write is refused. A poll of

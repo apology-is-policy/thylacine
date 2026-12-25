@@ -18,12 +18,14 @@ use alloc::vec::Vec;
 
 use libthyla_rs::err::{Error, Result};
 use libthyla_rs::io::{stdin, Read, Stdin};
+use libthyla_rs::ninep::P9_DATA_NOWAIT;
 use libthyla_rs::notes::{NoteClass, PollNote};
 use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
+use libthyla_rs::t_pread;
 use libthyla_rs::time::monotonic_ns;
 
 use crate::event::Event;
-use crate::intake::{Burst, Fd0, Holdoff, Intake, Readiness, Wait};
+use crate::intake::{Burst, Byte, Fd0, Holdoff, Intake, Readiness, Wait};
 
 // F2 -- the pts readiness fd. The per-pts `/dev/pts/<n>ready` file (PTY item 10,
 // a QTPOLL file) reports the slave's readiness, so the source waits on THAT and
@@ -35,6 +37,9 @@ use crate::intake::{Burst, Fd0, Holdoff, Intake, Readiness, Wait};
 // console.rs::pts_slave_n_of_fd0 + repl.rs's item-10 ready open.
 const PTS_QID_FLAG: u64 = 1 << 40;
 const PTS_FK_SLAVE: u64 = 2;
+
+/// A caught note ended the call, and nothing was read.
+const EINTR: i32 = 4;
 
 /// fd 0's `/dev/pts/<n>ready` sibling, closed when dropped. The launch probe
 /// (kaua::query) opens it and the source keeps it (`PollSource::with_probe`), so
@@ -260,6 +265,11 @@ impl EventSource for PollSource {
 
 /// fd 0 as kaua::intake sees it: a readiness wait on the readiness fd, and a
 /// one-byte read.
+///
+/// On a pts the read does not wait. A key that made the terminal ready may be the
+/// shell's: this program is behind it then, and the read stops it (PTY-DESIGN 4.2).
+/// After `fg` that key is gone, and a read that waited for the next one would keep
+/// the program from its timeout and from its terminal's size.
 pub struct Fd0Poll<'a> {
     poll: &'a mut PollSet,
     inp: &'a mut Stdin,
@@ -319,12 +329,36 @@ impl Fd0 for Fd0Poll<'_> {
         Ok(r)
     }
 
-    fn read_byte(&mut self) -> Result<Option<u8>> {
+    fn read_byte(&mut self) -> Result<Byte> {
         self.holdoff.over();
+        let mut found = self.take();
+        if let (Err(Error::Io), Some(note)) = (&found, self.winch) {
+            // From behind another job the kernel refuses a read whose thread holds the
+            // terminal's notes. Let in, the note stops this program, as it would one
+            // that follows nothing.
+            found = note.let_in(|| self.take());
+            // Others have written on the terminal, and a resize in there ended no poll.
+            *self.owed = crate::query::read_winsize();
+        }
+        match found {
+            Ok(None) => Ok(Byte::End),
+            Ok(Some(b)) => Ok(Byte::Is(b)),
+            Err(Error::WouldBlock | Error::Other(EINTR)) => Ok(Byte::Gone),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl Fd0Poll<'_> {
+    fn take(&mut self) -> Result<Option<u8>> {
         let mut b = [0u8; 1];
-        Ok(match self.inp.read(&mut b)? {
-            0 => None,
-            _ => Some(b[0]),
-        })
+        let n = if self.rfd != 0 {
+            // SAFETY: SVC wrapper over this frame's own buffer.
+            let rc = unsafe { t_pread(0, b.as_mut_ptr(), b.len(), P9_DATA_NOWAIT as i64) };
+            Error::from_syscall_return(rc)? as usize
+        } else {
+            self.inp.read(&mut b)?
+        };
+        Ok((n != 0).then_some(b[0]))
     }
 }

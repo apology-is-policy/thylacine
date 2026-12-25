@@ -1164,7 +1164,11 @@ fn eval_background_pipeline(env: &mut Env, p: &Pipeline) -> EvalResult<Statement
     // reclaims their zombies -- the dropped pipe ends EOF them into exit.
     let last_pid = pids[pids.len() - 1];
     let cmd = render_pipeline_cmd(&argvs);
+    let raw = is_raw_job(&argvs);
     let spec = env.jobs_mut().add(pids, cmd);
+    if raw {
+        env.jobs_mut().set_raw(spec);
+    }
     // PTY-4b: record the group so `fg %N` can foreground a running
     // background job (terminal handoff + the stop-aware wait need it).
     if pgid != 0 {
@@ -1186,6 +1190,12 @@ fn eval_background_pipeline(env: &mut Env, p: &Pipeline) -> EvalResult<Statement
         env.status_set(0);
     }
     Ok(StatementFlow::Normal)
+}
+
+/// One command, and a full-screen one: the shape `exec_external` runs raw when it is
+/// started in front, and `fg` has to as well.
+fn is_raw_job(argvs: &[Vec<String>]) -> bool {
+    matches!(argvs, [argv] if argv.first().is_some_and(|name| console::is_raw_command(name)))
 }
 
 /// Render a pipeline's evaluated argvs to a display command line: each
@@ -2724,7 +2734,9 @@ fn mode_after_child(env: &Env) -> &'static [u8] {
 /// CHILD's terminal, raw (`PROMPT_MODE`) is the line editor's. A job run from an
 /// accepted line or a note handler finds it cooked already and leaves it so. The
 /// write here is for anything else, and it can overwrite what a child that is already
-/// running has set, which is why nothing relies on it.
+/// running has set, which is why nothing relies on it. A full-screen program that `fg`
+/// brings to the front has the terminal raw, as `exec_external_raw` gives it: written
+/// before the handoff, since the program is not running or not reading until then.
 pub(crate) fn run_foreground_jc(
     env: &mut Env,
     pids: &[i32],
@@ -2737,9 +2749,10 @@ pub(crate) fn run_foreground_jc(
         Some(jc) => jc.own_pgid,
         None => return wait_pids_interruptible(env, pids), // defensive: not jc
     };
-    if !env.line_running {
+    let raw = existing.is_some_and(|spec| env.jobs().is_raw(spec));
+    if raw || !env.line_running {
         if let Some(fd) = env.consctl_fd {
-            console::set_mode(fd, console::CHILD_MODE);
+            console::set_mode(fd, if raw { console::RAW_MODE } else { console::CHILD_MODE });
         }
     }
     // Terminal to the job BEFORE the resume: a continued job must already be
@@ -2757,6 +2770,9 @@ pub(crate) fn run_foreground_jc(
     let _ = unsafe { t_tty_set_fg(0, own_pgid) };
     if let Some(fd) = env.consctl_fd {
         console::set_mode(fd, mode_after_child(env));
+    }
+    if raw {
+        console::restore_screen();
     }
     match out {
         FgOutcome::Done(statuses) => {
@@ -3036,6 +3052,14 @@ fn parse_source(env: &mut Env, src: &str) -> EvalResult<Script> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_job_is_raw_when_it_is_one_full_screen_program() {
+        let argv = |line: &str| line.split(' ').map(String::from).collect::<Vec<_>>();
+        assert!(is_raw_job(&[argv("prowl")]) && is_raw_job(&[argv("/bin/nora a.txt")]));
+        assert!(!is_raw_job(&[argv("cat prowl")]) && !is_raw_job(&[]));
+        assert!(!is_raw_job(&[argv("cat f"), argv("nora")]));
+    }
 
     #[test]
     fn trim_ascii_ws_strips_both_ends() {

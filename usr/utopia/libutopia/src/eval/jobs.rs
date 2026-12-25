@@ -68,6 +68,9 @@ pub struct Job {
     pgid: u64,
     /// The job stopped in the background and nobody has been told yet.
     say_stop: bool,
+    /// One full-screen program (`console::is_raw_command`): in front it has the
+    /// terminal raw, and the screen is put back after it.
+    raw: bool,
 }
 
 /// The state word of a job that `sig` stopped, as `jobs` and the notices print it.
@@ -179,8 +182,22 @@ impl JobTable {
             notified: false,
             pgid: 0,
             say_stop: false,
+            raw: false,
         });
         spec
+    }
+
+    /// Job `spec` is one full-screen program.
+    pub fn set_raw(&mut self, spec: u32) {
+        if let Some(j) = self.jobs.iter_mut().find(|j| j.spec == spec) {
+            j.raw = true;
+        }
+    }
+
+    /// Whether job `spec` is one full-screen program. `false` for an unknown spec.
+    #[must_use]
+    pub fn is_raw(&self, spec: u32) -> bool {
+        self.jobs.iter().any(|j| j.spec == spec && j.raw)
     }
 
     /// PTY-4b: record job `spec`'s process group (set once at launch by the
@@ -446,6 +463,16 @@ mod tests {
         let mut t = JobTable::new();
         assert_eq!(t.add(vec![], "nothing".to_string()), 0);
         assert!(t.is_empty());
+    }
+
+    #[test]
+    fn a_raw_job_is_the_one_that_was_said_to_be() {
+        let mut t = JobTable::new();
+        let (cat, prowl) = (t.add(vec![10], "cat".to_string()), t.add(vec![11], "prowl".to_string()));
+        t.set_raw(prowl);
+        assert!(t.is_raw(prowl) && !t.is_raw(cat) && !t.is_raw(7));
+        t.remove(prowl);
+        assert!(!t.is_raw(prowl));
     }
 
     #[test]

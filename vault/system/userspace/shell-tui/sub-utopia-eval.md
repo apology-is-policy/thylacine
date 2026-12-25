@@ -359,6 +359,14 @@ For fd-0 input readiness the shell polls a side fd, `/dev/pts/<n>ready`
 ready-open degrades to polling fd 0, which ptyfs answers as well. That is what
 lets a native `ut` service Ctrl-C at an otherwise-idle pts prompt.
 
+### `fg` gives a full-screen program the terminal raw
+
+A job of one command that is in the raw-mode set is marked so when it is started with
+`&` (`JobTable::set_raw`). `fg` then writes `RAW_MODE` before the handoff and puts the
+screen back after the job, as `exec_external_raw` does for the same program in front.
+Until 2026-12-25 it got the line mode of an ordinary child, and its keys waited for
+Enter (S29-485). A pipeline is never marked: in front it is not run raw either.
+
 ### The raw-mode set is a closed allowlist, and joining it is a deliberate act
 
 Programs that need the console as an unprocessed byte pipe — the editor, the

@@ -67,7 +67,11 @@ the next prompt that follows a command:
 [1]+  Stopped (tty input)  cat
 ```
 
-Run `fg` and type the input. `wait` returns when each job it waits for has
+Run `fg` and type the input. A full-screen program such as `prowl` that was
+started with `&` is stopped at the first key typed at the prompt, and `fg` gives
+it the screen and the keys.
+
+`wait` returns when each job it waits for has
 finished or is stopped, and `$status` is then 149 for a job stopped at a read of
 the terminal, and 148 for one stopped with Ctrl-Z.
 
