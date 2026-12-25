@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/EXEC-LOAD-DESIGN.md"]
 created: 2026-08-03
-updated: 2026-12-21
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -162,8 +162,9 @@ file, so the cache must not depend on being able to re-read it.
 
 One global lock, plain rather than IRQ-saving, justified by every entry being
 process context: exec, the phenotype `mmap` arm, and since the round-2 close
-the pool's reclaim, which runs in the allocating context -- a fault or an
-attach, under that space's `as->lock`.
+the pool's reclaim, which runs in the allocating context -- a fault, under that
+space's `as->lock`, or an attach, whose block is allocated under no lock since
+2026-12-25 ([[sub-kernel-burrow]]).
 
 **Lock order is [`as->lock` →] cache lock → Burrow lock → the buddy**, never
 the reverse -- the reclaim adds the two ends: it may be entered with an
