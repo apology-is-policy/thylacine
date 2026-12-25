@@ -100,6 +100,7 @@ extern crate alloc;
 use corvus::founding::{self, VERB_FOUND};
 use corvus::secret::Secret;
 use corvus::store::{self, opened, Kept, Opened, Owed, Unread};
+use corvus::limit::Limit;
 use corvus::{sessions, MAX_CONNS, MAX_PASS_LEN, MAX_USER_LEN, TOKEN_LEN};
 use corvus_crypto::*;
 
@@ -236,17 +237,6 @@ impl CorvusUserState {
         true
     }
 }
-
-// In-memory rate limit on the EXPENSIVE RECOVER path. A typo'd phrase fails the
-// BIP-39 checksum first (cheap, before the KDF) and does NOT count here; only a
-// checksum-VALID phrase that then fails the AEAD unwrap (a crafted/guessed
-// attempt) is counted. After RECOVER_FAIL_MAX such failures for a subject,
-// further RECOVER for that subject is refused until corvus restarts -- bounding
-// the unauthenticated argon2 DoS surface without a wall clock. A legitimate
-// holder's real phrase passes both checksum and unwrap on the first try, so this
-// never locks them out. The full time-windowed, Stratum-persisted C-16 rate
-// limit (covering AUTH too) is tracked separately.
-const RECOVER_FAIL_MAX: u32 = 5;
 
 struct ThylaRng;
 
@@ -642,70 +632,20 @@ unsafe fn user_dataset_register(user: &[u8]) {
 }
 
 // =============================================================================
-// RECOVER rate limit — in-memory, per-subject (A-5c). See RECOVER_FAIL_MAX.
+// Wrong recovery phrases (limit.rs)
 // =============================================================================
 //
-// Counts checksum-VALID-but-unwrap-FAILED RECOVER attempts per subject (a typo
-// fails the cheap checksum first and is NOT counted; only a crafted/guessed
-// phrase that reaches -- and fails -- the AEAD unwrap is). A legitimate holder's
-// real phrase succeeds on the first try, so this never locks them out. Cleared
-// on success. The full time-windowed, Stratum-persisted C-16 (covering AUTH) is
-// tracked separately.
+// Counted is a phrase whose checksum is good and that opens nothing: a typo fails the
+// checksum, before anything costs. There is a place for every user and one for the system.
 
-struct RecoverFail {
-    subject: Vec<u8>,
-    count: u32,
+static mut RECOVER_WRONG: Limit<{ MAX_USERS + 1 }> = Limit::new();
+
+unsafe fn recover_wrong() -> &'static mut Limit<{ MAX_USERS + 1 }> {
+    &mut *core::ptr::addr_of_mut!(RECOVER_WRONG)
 }
 
-static mut RECOVER_FAILS: Option<Vec<RecoverFail>> = None;
-
-unsafe fn recover_fails_init() {
-    core::ptr::write(core::ptr::addr_of_mut!(RECOVER_FAILS), Some(Vec::new()));
-}
-
-unsafe fn recover_fail_count(subject: &[u8]) -> u32 {
-    match (*core::ptr::addr_of!(RECOVER_FAILS)).as_ref() {
-        Some(v) => v
-            .iter()
-            .find(|r| r.subject == subject)
-            .map(|r| r.count)
-            .unwrap_or(0),
-        None => 0,
-    }
-}
-
-unsafe fn recover_fail_inc(subject: &[u8]) {
-    let v = match (*core::ptr::addr_of_mut!(RECOVER_FAILS)).as_mut() {
-        Some(v) => v,
-        None => return,
-    };
-    for r in v.iter_mut() {
-        if r.subject == subject {
-            r.count = r.count.saturating_add(1);
-            return;
-        }
-    }
-    // Bound the table. The subject universe is up to MAX_USERS users PLUS the fixed
-    // SYSTEM_WRAP_SUBJECT (handle_recover_system charges it), so the cap is MAX_USERS+1
-    // (RW-6 R2-F5/R3-F2) -- a flat MAX_USERS could drop the system subject under table
-    // exhaustion and silently un-rate-limit RECOVER(system).
-    if v.len() >= MAX_USERS + 1 {
-        return;
-    }
-    let mut s = Vec::new();
-    s.extend_from_slice(subject);
-    v.push(RecoverFail { subject: s, count: 1 });
-}
-
-unsafe fn recover_fail_reset(subject: &[u8]) {
-    if let Some(v) = (*core::ptr::addr_of_mut!(RECOVER_FAILS)).as_mut() {
-        for r in v.iter_mut() {
-            if r.subject == subject {
-                r.count = 0;
-                return;
-            }
-        }
-    }
+fn now_ms() -> u64 {
+    monotonic_ns() / 1_000_000
 }
 
 // =============================================================================
@@ -1205,7 +1145,7 @@ impl store::Host for Here {
     }
     fn now_ms(&mut self) -> u64 {
         // SAFETY: as above.
-        monotonic_ns() / 1_000_000
+        now_ms()
     }
     fn say(&mut self, line: &str) {
         t_putstr(&format!("corvus: {}\n", line));
@@ -2793,7 +2733,7 @@ unsafe fn handle_recover(
     };
 
     // Rate-limit the EXPENSIVE path BEFORE any KDF.
-    if recover_fail_count(user) >= RECOVER_FAIL_MAX {
+    if !recover_wrong().allows(user, now_ms()) {
         return stage_response(response, STATUS_RATE_LIMITED, &[]);
     }
 
@@ -2834,7 +2774,7 @@ unsafe fn handle_recover(
         Some(kp) => kp,
         None => {
             // Checksum-valid but wrong phrase: a crafted/guessed attempt.
-            recover_fail_inc(user);
+            recover_wrong().wrong(user, now_ms());
             let _ = t_close(users_fd);
             return stage_response(response, STATUS_BAD_AUTH, &[]);
         }
@@ -2924,7 +2864,7 @@ unsafe fn handle_recover(
         return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
     }
 
-    recover_fail_reset(user);
+    recover_wrong().right(user);
 
     // OK reply: phrase_len u16 LE + fresh_phrase.
     let mut phrase_out = bip39_encode(&new_entropy);
@@ -3004,7 +2944,7 @@ unsafe fn handle_recover_system(handle: i64, payload: &[u8], response: &mut Vec<
     // Rate-limit the EXPENSIVE path BEFORE any KDF (same accounting as RECOVER(user):
     // a typo fails the cheap checksum and is not charged; only a checksum-valid but
     // unwrap-failed attempt is). The subject is the fixed system subject.
-    if recover_fail_count(subject) >= RECOVER_FAIL_MAX {
+    if !recover_wrong().allows(subject, now_ms()) {
         return stage_response(response, STATUS_RATE_LIMITED, &[]);
     }
 
@@ -3030,7 +2970,7 @@ unsafe fn handle_recover_system(handle: i64, payload: &[u8], response: &mut Vec<
     let mut keypair = match unwrap {
         Some(kp) => kp,
         None => {
-            recover_fail_inc(subject);
+            recover_wrong().wrong(subject, now_ms());
             return stage_response(response, STATUS_BAD_AUTH, &[]);
         }
     };
@@ -3099,7 +3039,7 @@ unsafe fn handle_recover_system(handle: i64, payload: &[u8], response: &mut Vec<
     // Reflect the rolled recovery wrap in the live static too.
     core::ptr::write(core::ptr::addr_of_mut!(SYSTEM_RECOVERY_WRAP), Some(new_rw));
 
-    recover_fail_reset(subject);
+    recover_wrong().right(subject);
 
     // OK reply: phrase_len u16 LE + fresh_phrase.
     let mut phrase_out = bip39_encode(&new_entropy);
@@ -5789,7 +5729,6 @@ pub extern "C" fn rs_main() -> i64 {
         dataset_owners_init();
         groups_init();
         clearance_init();
-        recover_fails_init();
         imperium_init();
     }
 

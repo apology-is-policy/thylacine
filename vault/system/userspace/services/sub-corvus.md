@@ -9,6 +9,7 @@ code:
   - usr/corvus/src/sessions.rs
   - usr/corvus/src/store.rs
   - usr/corvus/src/founding.rs
+  - usr/corvus/src/limit.rs
   - usr/corvus/src/secret.rs
   - usr/corvus/src/lib.rs
   - tools/test-corvus-sessions.py
@@ -371,8 +372,8 @@ the passphrase and so cannot AUTH, and a user-held recovery that needed the
 admin would not be user-held. What bounds the unauthenticated Argon2id it
 runs is a per-subject rate limit charged only on a checksum-valid-but-wrong
 phrase — a typo fails the cheap BIP-39 checksum first and is never charged —
-so a legitimate holder is never locked out and a guesser gets a bounded
-number of expensive attempts per boot. **System** recovery and its sibling
+so a legitimate holder never closes it by themselves, and a guesser gets five
+expensive attempts a minute. **System** recovery and its sibling
 `ADMIN_ELEVATE` add one gate: live console attachment, because the system
 identity is the most privileged secret and must never be reachable from a
 non-console peer. Both verify the system passphrase by a *real* Argon2id +
@@ -425,13 +426,14 @@ what the identity database serializes.
 where the subject is a user or a group. A user is eligible for a level if
 a triple names them directly or names a group they belong to.
 
-**The recovery-failure table** — per-subject counters of
-checksum-valid-but-unwrap-failed recovery attempts. A typo fails the cheap
-BIP-39 checksum first and is *not* counted, so only a crafted or guessed
-phrase charges the limit and a legitimate holder is never locked out. The
-table is bounded at one entry per possible user *plus one* — the extra
-slot exists so that table exhaustion cannot evict the fixed system
-subject and silently un-rate-limit system recovery.
+**The table of wrong recovery phrases** (`limit.rs`) — for each subject, when
+its last five checksum-valid-but-unwrap-failed attempts were. Five in any
+sixty seconds and no sixth; each place comes back sixty seconds after the
+attempt that took it, and a right phrase clears its own subject. A refused
+attempt is not counted, so a closed subject opens by itself. A typo fails the
+cheap BIP-39 checksum first and is *not* counted. The table is static, with one
+place per possible user *plus one* for the fixed system subject, so no subject
+is ever let through uncounted for want of a place.
 
 ## Concurrency
 
@@ -620,12 +622,13 @@ idle in `poll` between logins.
 
 ## Seams
 
-The **recovery rate limit is process-lifetime and in-memory**: it counts
-failed attempts per subject since corvus started, and a restart clears it.
-The daemon does not restart in normal operation — its failures are
-boot-fatal and it is spawned once — but the time-windowed, persisted limit
-covering authentication as well is a separate design item that has not
-landed.
+The **recovery rate limit is in memory**: a restart clears it. The daemon does
+not restart in normal operation — its failures are boot-fatal and it is
+spawned once — but the persisted limit of C-16, which covers authentication
+as well, is a separate design item that has not landed. As long as a program
+keeps trying wrong phrases for a name, that name's owner has to win one of the
+five places of a minute; authentication would have the same weakness, at every
+login.
 
 **Multi-session** is implemented by D7 as described above. The historical
 single-slot caveats below explain its origin; they no longer describe AUTH.
