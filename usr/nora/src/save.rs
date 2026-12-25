@@ -6,6 +6,8 @@
 //! new one is on the disk, so the new one is put there first, in a file of its own beside it. That
 //! one goes when the save is done, and stays, and is named, when it broke off: at once, or by the
 //! next editor that opens the file by a name that leads there from the same directory.
+//!
+//! So a save is three commits of the file's server: the copy, the file, and that the copy is gone.
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -139,6 +141,8 @@ pub trait Files {
     fn sync(&mut self, f: &mut Self::File) -> Result<(), Error>;
     fn stamp(&mut self, f: &Self::File) -> Option<Stamp>;
     fn remove(&mut self, path: &str) -> Result<(), Error>;
+    /// Have on the disk what the directory of `path` holds, whichever server has it.
+    fn settle(&mut self, path: &str) -> Result<(), Error>;
 }
 
 /// Where the editor runs.
@@ -237,26 +241,37 @@ fn arrived<F: Sight>(files: &F, path: &str, now: Option<Stamp>, data: &[u8]) -> 
     }
 }
 
-/// Remove the copies that a good save of `path` has made needless, and have that on the disk: a
-/// power cut brings a copy back whose removal nobody has saved, and one day later its text is
-/// another one than the file's.
-fn tidy<F: Files + Sight>(
-    files: &mut F,
-    f: &mut F::File,
-    path: &str,
-    own: Option<Spare>,
-    spares: &[Spare],
-) {
-    let mut gone = own.is_some_and(|s| files.remove(&s.name).is_ok());
+/// The directory of `path`, with its `/`.
+fn dir_of(path: &str) -> &str {
+    &path[..path.rfind('/').map_or(0, |i| i + 1)]
+}
+
+/// Remove copies that nobody needs, and have that on the disk: a power cut brings a copy back whose
+/// removal nobody has saved, and one day later its text is another one than the file's. A copy can
+/// lie with another server than its file.
+fn discard<F: Files>(files: &mut F, copies: impl IntoIterator<Item = String>) {
+    let mut left: Vec<String> = Vec::new();
+    for copy in copies {
+        let gone = files.remove(&copy).is_ok();
+        if gone && !left.iter().any(|c| dir_of(c) == dir_of(&copy)) {
+            left.push(copy);
+        }
+    }
+    for copy in left {
+        let _ = files.settle(&copy);
+    }
+}
+
+/// The copies that a good save of `path` has made needless go.
+fn tidy<F: Files + Sight>(files: &mut F, path: &str, own: Option<Spare>, spares: &[Spare]) {
+    let mut gone: Vec<String> = own.into_iter().map(|s| s.name).collect();
     for spare in spares.iter().filter(|s| s.of == path) {
         // One with another content by now is somebody else's.
         if files.text(&spare.name) == Some(spare.text) {
-            gone |= files.remove(&spare.name).is_ok();
+            gone.push(spare.name.clone());
         }
     }
-    if gone {
-        let _ = files.sync(f);
-    }
+    discard(files, gone);
 }
 
 /// Put `data` into the file `path`. Of a file that is there `may` says whether it may go, and if
@@ -308,7 +323,7 @@ pub fn save<F: Files + Sight>(
             Err(e) => Err(e.text),
         };
         if let Err(why) = now.and_then(&may) {
-            let _ = files.remove(&copy.name);
+            discard(files, Some(copy.name.clone()));
             return Err(untouched(why));
         }
     }
@@ -318,11 +333,11 @@ pub fn save<F: Files + Sight>(
             let now = files.stamp(&f);
             match how {
                 Ok(Saved::Taken) => {
-                    tidy(files, &mut f, path, spare, &[]);
+                    tidy(files, path, spare, &[]);
                     return Ok((Saved::Taken, now));
                 }
                 Ok(how) if !there.plain || arrived(files, path, now, data) => {
-                    tidy(files, &mut f, path, spare, spares);
+                    tidy(files, path, spare, spares);
                     return Ok((how, now));
                 }
                 Ok(_) => (MIXED.to_string(), now),
@@ -352,12 +367,6 @@ fn nowhere(path: &str, why: &str) -> Failed {
     }
 }
 
-fn discard<F: Files>(files: &mut F, copy: Option<String>) {
-    if let Some(copy) = copy {
-        let _ = files.remove(&copy);
-    }
-}
-
 fn first_text<F: Files + Sight>(
     files: &mut F,
     path: &str,
@@ -372,7 +381,7 @@ fn first_text<F: Files + Sight>(
                 return Ok((how, now));
             }
             if arrived(files, path, now, data) {
-                tidy(files, &mut f, path, None, spares);
+                tidy(files, path, None, spares);
                 return Ok((how, now));
             }
             MIXED.to_string()
@@ -602,6 +611,8 @@ mod tests {
         unseen: bool,
         /// A file was made, or was not removed, and the answer was an error.
         litter: bool,
+        /// What lies here is another server's, which saves for itself.
+        apart: &'static [&'static str],
     }
 
     impl Server {
@@ -634,6 +645,15 @@ mod tests {
                 Fails | DoneButFails => Kind::Other,
             };
             Err(error(kind))
+        }
+
+        /// The server of `path` saves all that it has.
+        fn commit(&mut self, path: &str) {
+            let apart = |n: &str| self.apart.iter().any(|a| n.starts_with(a));
+            let here = apart(path);
+            self.disk.retain(|n, _| apart(n) != here);
+            let has = self.live.iter().filter(|f| apart(f.0) == here);
+            self.disk.extend(has.map(|(n, t)| (n.clone(), t.clone())));
         }
 
         fn put(&mut self, name: &str, data: &[u8]) {
@@ -736,7 +756,14 @@ mod tests {
             }
             self.call(|s, act| {
                 if done(act) {
-                    s.disk = s.live.clone();
+                    s.commit(f);
+                }
+            })
+        }
+        fn settle(&mut self, path: &str) -> Result<(), Error> {
+            self.call(|s, act| {
+                if done(act) {
+                    s.commit(path);
                 }
             })
         }
@@ -934,6 +961,48 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_with_another_server_is_gone_for_good_too() {
+        for meanwhile in [false, true] {
+            let mut s = Server::new(&[("d/f", OLD)], &[]);
+            (s.closed, s.apart, s.meanwhile) = (&["d/"], &["/home/"], meanwhile);
+            let here = Here {
+                home: Some("/home".to_string()),
+                cwd: Some("/w".to_string()),
+            };
+            let first = s.stamp_of("d/f");
+            let same = |now: Option<Stamp>| match now == first {
+                true => Ok(()),
+                false => Err("why".to_string()),
+            };
+            assert_eq!(
+                save(&mut s, "d/f", &here, NEW, &[], same).is_ok(),
+                !meanwhile
+            );
+            let kept = |d: &Dir| d.keys().any(|n| n.starts_with("/home/"));
+            assert!(s.past.iter().any(kept), "the copy was on that disk");
+            assert!(!kept(&s.live) && !kept(&s.disk), "{:?}", s.disk.keys());
+        }
+    }
+
+    #[test]
+    fn copies_with_two_servers_are_gone_from_both() {
+        let mut s = Server::new(&[("d/f", OLD), ("w/a", OLD), ("w/b", OLD)], &[]);
+        (s.closed, s.apart) = (&["d/"], &["/home/"]);
+        let here = Here {
+            home: Some("/home".to_string()),
+            cwd: Some("/w".to_string()),
+        };
+        let spares = ["w/a", "w/b"].map(|name| Spare {
+            name: name.to_string(),
+            text: Digest::of(OLD),
+            of: "d/f".to_string(),
+        });
+        assert!(save(&mut s, "d/f", &here, NEW, &spares, |_| Ok(())).is_ok());
+        assert_eq!(s.live.keys().collect::<Vec<_>>(), ["d/f"]);
+        assert_eq!(s.disk, s.live);
+    }
+
+    #[test]
     fn a_link_to_nothing_is_a_file_that_is_there() {
         struct Dangling(Server);
         impl Files for Dangling {
@@ -961,6 +1030,9 @@ mod tests {
             }
             fn remove(&mut self, path: &str) -> Result<(), Error> {
                 self.0.remove(path)
+            }
+            fn settle(&mut self, path: &str) -> Result<(), Error> {
+                self.0.settle(path)
             }
         }
         impl Sight for Dangling {

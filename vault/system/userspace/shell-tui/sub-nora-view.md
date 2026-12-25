@@ -105,7 +105,8 @@ does not take the cursor because it is non-modal and the next key dismisses it. 
 box for long status words comes later.
 
 Status words that are longer than the status row are shown twice: their beginning in the row,
-and all of them in a box titled `message` over the text, drawn as the hover is (`render_box`).
+and all of them in a box titled `message` over the text, drawn as the hover is (`render_box`), with as
+many rows as the text area has. What has no room, there or in a hover, ends in "...".
 A refused save says where the text is, and that must not be cut off.
 
 ### The scroll offset is computed, not stored
