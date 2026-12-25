@@ -22,6 +22,32 @@ needed the operator.
 
 
 ---
+## 2026-12-25 (aux): two faults that were blamed on Apple's hypervisor, and one of the editor's own
+
+The Mac runner arc, station 9, on main 009551e66. Opus 5.6. The shutdown's programs wait for the operator, and this needed neither an answer nor a new image. The plan still listed two faults of the guest under HVF as open: a key held down wedges the console, and nora comes up at the wrong size with stray keys. The Mac app runs under HVF only.
+
+**What came out.** Both are gone, and now something says so. No key is lost at the shell or in nora, held down, in floods, or typed ahead of a program that prints. nora asked for the size of the terminal 48 times and took it 48 times, however the answer came. The same nora with the input code of before June took it 10 times. `nora-size.exp` is the short form, on the app's own QEMU as well. Keys typed behind a program that keeps the GPU busy arrive too, 20 command lines of 20, while the display's own commands missed their deadline 39 times. The input thread of November had not been measured on the Mac.
+
+**One that was real, and one behind it.** In a Halcyon tile that is resized nora asked /dev/winsize, which is the console's, and drew for a screen that was not its own. I had found and measured that in October, cured it on a branch for a demonstration, and left it there. My first cure let nora ask the terminal instead, as on a serial line. The review followed that question into the terminal: it saves the cursor, vt had one slot for both screens, and the shell's prompt came back at the editor's last row. The size stands in the tile's own ctl file, where ut reads it. nora reads it there now, and each screen has its own saved cursor, as in xterm.
+
+**The second review found the same fault once more, in the shell.** ut took a new size at its prompt and dropped one that came while a command ran. So nora drew for the tile, the prompt came back in the right place, and the shell wrapped its next long line at the old width. It reads the width after every command now. The other findings were small: at launch the size had two sources that nothing ordered, and an old answer could beat the file; Shift+F3 has the shape of an answer and made nora two columns wide; three rules had no test. Reading the file at launch had a consequence in ptyhost, which gave its pts 80x24 whatever it ran in. It hands on its own terminal's size.
+
+`nora-tile.exp` is the witness on a guest: a tile larger and one smaller than the console, the line where the shell goes on, and a line that wraps there. It is red with the console's file, red with the first cure on the old vt, and red with the old ut.
+
+**Wrong turns.**
+- I wrote that no scenario answers nora's question and that all of them see 80x24. On a machine with a display the console's renderer answers, 128x36, and in my first runs two terminals did, the last one winning. The dossier said so and I had not read it. `nora-size.exp` boots without a display now, so that one answers.
+- My first run reported 40 floods of arrows as survived and had looked at none. An `expect` whose arms all stand on one line takes them for one text and waits its time out. `tools/check-expect-forms.py` knows this form. I had not run it over a scenario that I meant to throw away.
+- I had asked the operator for disk space, because the run that was owed for the DOSBox scenario needed a new image. It did not. The session and its profile are three files on the disk, `tools/pool-edit.sh` writes them into a copy, and the one program that changed goes into a copy of the archive.
+- I wrote that only the terminal's answer to ESC[6n is a tile's size. The ctl file has it, three documents say so, and ut's own comment does.
+- I gave ptyfs more room for fids and did not look for who else knew the number. Its self-test did, and said `fid-table-unbounded` at the next boot of a guest. The run was lost, the fault was not.
+- The app's own QEMU ended at once under the harness, which said "qemu exited before login prompt". The reason stood in a file in /tmp that no report names. The report quotes it now.
+
+**Also in here.** halcyond's test line for the Instrument bar is said again when only the title of the focused pane changed. Corona had found in the code that the DOSBox scenario could wait for ever on a healthy machine. On a guest, three lines in a row differ in the title alone.
+
+**And a check that nobody ran.** `tools/test-test-levers.py` was red on main since this morning: `build.sh` patches the crates before cargo now, and the check's own tree had no script for that. It is part of no build. The source checks before a landing are where it showed. corona's patch 0027 for Mesa is in here too. My 0025 did not compile, and my check of it could not see that, because it lifts the functions out of their file.
+
+**What is not covered.** prowl and quarry keep the size they were started with (OPEN-BUGS 2026-12-25T11:16:25Z). That a nora which is quitting asks the terminal nothing was read, not seen. The pieces in which the answer comes are made by the scenario. A person's own terminal over a slow line was not tried. A program that a `ut` script starts in a tile still gets a terminal that is not raw (OPEN-BUGS 2026-10-19).
+
 ## 2026-12-25 (aux): the kernel's half of switching off, and a limit that lets go again
 
 The Mac runner arc, station 6, on main cee73ed28. Opus 5.6. Quit in the Mac app presses the machine's power button. This is what the kernel does behind it; the programs wait for two answers of the operator's.

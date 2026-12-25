@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/PTY-DESIGN.md"]
 created: 2026-08-02
-updated: 2026-10-22
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -179,14 +179,16 @@ open, so `n_master == 0` implies it once was 1.
 `Vec<PendingRead>` and, since s7 F3, a `Vec<PendingWrite>`. A
 `PendingWrite{fid, slot_n, tag, data}` owns its un-acked input bytes (a
 `Vec`, so unlike the `Copy` `PendingRead` it is moved, not copied —
-`poll_writes` indexes and `remove`s). Bounds: 8 connections, 128 fids,
+`poll_writes` indexes and `remove`s). Bounds: 8 connections, 160 fids,
 **16 pts pairs** — a bound rather than headroom, since an unbounded pts
-table is a DoS vector. The fid bound is `PTS_MAX * FIDS_PER_PTS + 16`:
+table is a DoS vector. The fid bound is `PTS_MAX * FIDS_PER_PTS + FID_SLACK`:
 seven per pts, as the code opens them -- the master; the slave three
 times, once per stdio slot (`ptyhold::spawn_on_slave`), all held by the
 hosted program for its life; the shell's ctl and item-10 ready files; the
 ready file of the kaua program it runs -- plus the attach root, walk fids
-and a winsize write's transient ctl. The selftest binds that set for
+and the fids that live for one call. Those are two for each pts and sixteen besides (`FID_SLACK`):
+a layout change resizes every tile at once, and then each host has its ctl open to write the size
+and each program to read it. The selftest binds that set for
 every pts on one `Conn` and proves the bind past the bound is refused.
 Every Proc reaches ptyfs over joey's one `/dev/pts` session, so the table
 is the box's. When it is full a walk answers `E_NOMEM`, which reaches the

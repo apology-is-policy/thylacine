@@ -107,8 +107,8 @@ impl Terminal {
         self.repaint = true;
     }
 
-    /// Resize to `area` (front + back) and force a full repaint. For a future
-    /// winsize signal; v1.0 has no source for it (a documented seam).
+    /// Resize to `area` (front + back) and force a full repaint, also when it is the
+    /// area this terminal has.
     pub fn resize(&mut self, area: Rect) {
         self.front.resize(area);
         self.back.resize(area);

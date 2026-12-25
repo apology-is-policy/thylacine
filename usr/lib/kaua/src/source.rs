@@ -55,14 +55,11 @@ impl Drop for ReadyFd {
     }
 }
 
-/// If fd 0 is a pts SLAVE, open its `/dev/pts/<n>ready` fd. `None` on the
-/// console / a pipe / a file / a pts master -- the caller then polls fd 0 (the
-/// console path, unchanged). The two-gate discrimination: S_IFCHR first (keeps a
+/// fd 0's pts number if it is a pts SLAVE; `None` on the console / a pipe / a
+/// file / a pts master. The two-gate discrimination: S_IFCHR first (keeps a
 /// netd `/net` fd 0, which also carries bit 40 but reports S_IFREG, out), then
-/// the qid flag + filekind. A pts slave whose ready file will not open is also
-/// `None`, and said on the diagnostic UART: fd 0 then polls as always readable,
-/// so the app's timeout never lapses and a lone Escape waits for the next key.
-pub(crate) fn pts_ready_fd() -> Option<ReadyFd> {
+/// the qid flag + filekind.
+pub(crate) fn pts_slave_n() -> Option<u32> {
     let mut st = [0u8; 88]; // t_stat ABI is 88 bytes (#100)
                             // SAFETY: t_fstat is the SYS_FSTAT wrapper; st is a valid 88-byte t_stat.
     if unsafe { libthyla_rs::t_fstat(0, st.as_mut_ptr()) } != 0 {
@@ -79,7 +76,16 @@ pub(crate) fn pts_ready_fd() -> Option<ReadyFd> {
     if qid & PTS_QID_FLAG == 0 || (qid & 0xff) != PTS_FK_SLAVE {
         return None;
     }
-    let n = ((qid >> 8) & 0xff_ffff) as u32;
+    Some(((qid >> 8) & 0xff_ffff) as u32)
+}
+
+/// If fd 0 is a pts SLAVE, open its `/dev/pts/<n>ready` fd. `None` on the
+/// console / a pipe / a file / a pts master -- the caller then polls fd 0 (the
+/// console path, unchanged). A pts slave whose ready file will not open is also
+/// `None`, and said on the diagnostic UART: fd 0 then polls as always readable,
+/// so the app's timeout never lapses and a lone Escape waits for the next key.
+pub(crate) fn pts_ready_fd() -> Option<ReadyFd> {
+    let n = pts_slave_n()?;
     let rpath = alloc::format!("/dev/pts/{}ready", n);
     // SAFETY: t_open SVC wrapper; rpath is a valid NUL-free byte slice.
     let fd = unsafe {
