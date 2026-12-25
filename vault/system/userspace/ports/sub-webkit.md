@@ -124,8 +124,9 @@ puts that directory on `CMAKE_MODULE_PATH`, selects the fork clang
 `build/sysroot`, takes extra roots (`THYLACINE_EXTRA_ROOTS`, how the ICU
 stage is found), links `-static`, and sets
 `CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY` so configure probes never
-need a runnable link. Both files are port-neutral: any C++ CMake port can
-use them.
+need a runnable link. It maps the source paths as every compiler for the
+guest does ([[sub-substrate-build]], `SOURCE_NAMES`). Both files are
+port-neutral: any C++ CMake port can use them.
 
 **ICU is cross-built in two passes** (host tools first, then
 `--with-cross-build`), static data packaging, `--disable-dyload`. The

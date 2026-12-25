@@ -158,8 +158,8 @@ command line, where the person's own system comes from, and what is done when ei
   says whom the guest is for, `people` or `a developer`. `pack-guest.py --check`, which `dmg.sh` runs, lets
   only the first through; a guest that says nothing is refused too. Without `--developer` only an image
   without an owner is packed ([[sub-founding]]), and it is then for people. The kernel, the ramfs
-  and the pool can be of three builds, so each says it for itself: `pool-contents` for the pool (`owner=none` and
-  an empty `not-for-people=`), if the key beside it is that bake's, and a file `.for` beside the kernel and the ramfs, with
+  and the pool can be of three builds, so each says it for itself: `pool-contents` for the pool (`owner=none`,
+  an empty `not-for-people=` and `builder-paths=none`), if the key beside it is that bake's, and a file `.for` beside the kernel and the ramfs, with
   the digest of what it is said of (`bc_say_whom`, [[sub-substrate-build]]). The ramfs may hold neither the public password
   nor the words of the test levers.
 - **`record::Record::keep`** reads a descriptor to its end on a thread of its own and keeps what
@@ -452,9 +452,9 @@ at any point and leaves a `system` that is not whole, or two apps on one.
   has been tried.
 - **A server on the Mac that listens on every interface is within the guest's reach**, at the Mac's own
   address on its network. The connection is made by the helper, a program of the Mac's own user.
-- **No image can be given to people yet.** Without `DEV_ACCOUNTS` nobody can log in until the first boot
-  asks for an account (`docs/INSTALLER.md` 8), and the guest's programs have the builder's paths in
-  them.
+- **No image has gone to people yet.** One that is made for them asks for its owner at the first start
+  ([[sub-founding]]) and does not name its builder ([[sub-substrate-build]]). How large a person's disk is and
+  what is on it are open, and the bundle's names, which the first one fixes.
 - **The pool's key is in the bundle**, the same in every copy: what is outside the homes is as
   protected as the Mac's own disk. A home has a key of its own under its user's passphrase.
 - **What is in the packed pool cannot be checked from outside**: it is encrypted.

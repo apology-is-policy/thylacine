@@ -52,7 +52,12 @@ LLVMFORK="${LLVMFORK:-$HOME/projects/llvm-thylacine}"
 POUCH_CC="${POUCH_CC:-$LLVMFORK/build/bin/clang}"
 [[ -x "$POUCH_CC" ]] || POUCH_CC="$LLVM_PREFIX/bin/clang"
 
+# Nor does a program say on whose machine it was built: tools/build.sh SOURCE_NAMES, which has the reason.
+HOME_REAL="$(cd "$HOME" 2>/dev/null && pwd -P || printf '%s' "$HOME")"
+REPO_REAL="$(cd "$REPO_ROOT" && pwd -P)"
 exec "$POUCH_CC" \
+    "-ffile-prefix-map=$HOME=/build" "-ffile-prefix-map=$HOME_REAL=/build" \
+    "-ffile-prefix-map=$REPO_ROOT=/thylacine" "-ffile-prefix-map=$REPO_REAL=/thylacine" \
     --target=aarch64-thylacine \
     --sysroot="$POUCH_SYSROOT" \
     -march=armv8-a \

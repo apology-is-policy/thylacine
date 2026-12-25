@@ -77,11 +77,13 @@ with tempfile.TemporaryDirectory(prefix="tb.pack.") as tmp:
     say(not os.path.exists(out), "and nothing of it is left")
     word, last = os.path.join(build, "pool-contents"), os.path.join(build, "fixtures/system.key")
     put(last, [(0, key)])
-    for text in ("clade=OFF\ngoroot=OFF\n", "clade=OFF\nowner=baked\nnot-for-people=\n", "owner=none\nowner=baked\nnot-for-people=\n",
-                 "owner=nonesuch\nnot-for-people=\n", "owner=none\n", "owner=none\nnot-for-people= HALCYON_CONSOLE\n", ""):
+    looked = "builder-paths=none\n"
+    for text in ("clade=OFF\ngoroot=OFF\n", "clade=OFF\nowner=baked\nnot-for-people=\n" + looked,
+                 "owner=none\nowner=baked\nnot-for-people=\n" + looked, "owner=nonesuch\nnot-for-people=\n" + looked,
+                 "owner=none\n", "owner=none\nnot-for-people= HALCYON_CONSOLE\n" + looked, "owner=none\nnot-for-people=\n", ""):
         put(word, [(0, text.encode())])
         refused(f"one of which the bake said {text!r}", "in this repository", build, out)
-    put(word, [(0, b"clade=OFF\ngoroot=OFF\nowner=none\nnot-for-people=\n")])
+    put(word, [(0, b"clade=OFF\ngoroot=OFF\nowner=none\nnot-for-people=\npayloads=\nbuilder-paths=none\n")])
     put(last, [(0, os.urandom(3656))])
     refused("the pool of the bake before the one that had no owner", "in this repository", build, out)
     os.remove(last)
