@@ -22,6 +22,28 @@ needed the operator.
 
 
 ---
+## 2026-12-25 (corona, 12:10Z-12:25Z): a driver waits for its interrupts and the seat in one poll
+
+Branch corona/pollable-waits, on corona/own-limit. Opus 5.6. Operator's vote of the same day. The kernel half
+is written (34699bfa5, c1c8d54b6) and has not run in a guest; Lictor, whose 100 to 250 wakeups a second this is
+for, does not use it yet.
+
+- **The seat became a file.** The question to the operator spoke of two kinds of handle. The seat has no handle:
+  it is a call with an operation number. `/dev/seat` follows the console renderer's two files, which open for one
+  role and check it again at every poll, so the seat needed neither a new call nor a new kind of object.
+- **A handler cannot walk a list without a bound**, and a poll's hook list has none. An interrupt handle takes
+  one poll call's hook, as it takes one WAIT.
+- **Some readiness has no producer.** A ticket held back for 100 us and a seat's deadline are both applied when
+  somebody asks. The object names the time and the park ends there. It is the retry timer's rule again: the end
+  of the park is a wake, and only the clock says that the call timed out.
+- **The seat's news is a comparison, not a flag**, so a change that forgets to announce itself costs a late wake
+  and never a lost one at the next poll.
+- **Two host drivers did not compile.** test-loom-threads takes functions out of poll.c by name, and a refactor
+  of this chunk gave one of them two callees. test-srvconn-admission had been broken since ed69a1a3d (S29-481):
+  no gate runs it. Both were found by running every host driver that includes poll.h.
+- **Owed:** specs/poll_due.tla, a guest run, Lictor's half, the audit round.
+
+---
 ## 2026-12-25 (corona, 11:16Z-11:34Z): Mesa built with the paying client, and a limit that binds the program itself
 
 Opus 5.6. The operator answered twelve questions at 11:05Z to 11:12Z. This is the first two of them put to work, while the merged accounts branch waited for the Mac.

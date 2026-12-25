@@ -59,6 +59,7 @@ struct srv_admission_snapshot { u32 local_count, session_count, global_count, do
 struct poll_defer_ops { int unused; };
 struct poll_deferred { int bound; };
 static const struct poll_defer_ops g_srvconn_defer_ops;
+struct voucher_list { unsigned closed; };
 struct channel { void *buf; int lock, rendez, wrendez, role_waiters; bool eof; struct poll_deferred role_owed; };
 struct SrvConn {
     u64 magic, peer_stripes, server_stripes, client_deadline_ns;
@@ -68,6 +69,7 @@ struct SrvConn {
     struct SrvDomain *domain;
     struct channel c2s, s2c;
     struct poll_deferred poll_owed, room_owed;
+    struct voucher_list vouchers;
 };
 static u64 g_srvconn_created, g_srvconn_freed;
 static u32 g_srvconn_reserved, g_srvconn_session_reserved, g_srv_domains;
@@ -101,6 +103,7 @@ static void poll_deferred_init(struct poll_deferred *d, int *l, const struct pol
 static void poll_wake_deferred(struct poll_deferred *d) { CHECK(d->bound, "a wake on an unbound walk"); }
 static void poll_deferred_await(struct poll_deferred *d) { CHECK(d->bound, "an await on an unbound walk"); }
 static void wakeup(int *p) { (void)p; }
+static void voucher_list_close(struct voucher_list *l) { CHECK(!l->closed, "a connection's vouchers closed twice"); l->closed++; }
 static void srvconn_ctl_link(struct SrvConn *p) { (void)p; linked++; }
 static void srvconn_ctl_unlink(struct SrvConn *p) { (void)p; CHECK(linked, "unlink imbalance"); linked--; }
 static int t_atomic_fetch_add_relaxed_int(int *p, int n) { return __atomic_fetch_add(p, n, __ATOMIC_RELAXED); }
