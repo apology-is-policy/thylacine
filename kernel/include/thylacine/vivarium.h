@@ -1306,7 +1306,8 @@ enum {
     VIV_SIGABRT = 6,  VIV_SIGBUS  = 7,  VIV_SIGFPE  = 8,  VIV_SIGKILL = 9,
     VIV_SIGUSR1 = 10, VIV_SIGSEGV = 11, VIV_SIGUSR2 = 12, VIV_SIGPIPE = 13,
     VIV_SIGTERM = 15, VIV_SIGCHLD = 17,
-    VIV_SIGCONT = 18, VIV_SIGSTOP = 19, VIV_SIGTSTP = 20, VIV_SIGWINCH = 28,
+    VIV_SIGCONT = 18, VIV_SIGSTOP = 19, VIV_SIGTSTP = 20,
+    VIV_SIGTTIN = 21, VIV_SIGWINCH = 28,
 };
 
 // Linux's `_NSIG` is 65 and signals are 1..64 inclusive.
@@ -1409,12 +1410,13 @@ enum viv_signote {
     VIV_SIGNOTE_TTY_CONT,        // SIGCONT
     VIV_SIGNOTE_USR1,            // SIGUSR1
     VIV_SIGNOTE_USR2,            // SIGUSR2
+    VIV_SIGNOTE_TTY_TTIN,        // SIGTTIN
 };
 
 enum viv_signote viv_signal_note(u64 signum);
 
 // One past the last real note kind -- the array bound for a per-note table.
-#define VIV_SIGNOTE_COUNT ((u32)VIV_SIGNOTE_USR2 + 1u)
+#define VIV_SIGNOTE_COUNT ((u32)VIV_SIGNOTE_TTY_TTIN + 1u)
 
 #ifdef KERNEL_TESTS
 // Does `signum` EXCLUSIVELY own its note -- is it the ONLY Linux signal this

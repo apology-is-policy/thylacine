@@ -729,7 +729,9 @@ struct Proc {
     // (a new child has no pending report). A latch set while no wait
     // requests its flag stays LATCHED (a plain wait neither sees nor
     // consumes it).
-    bool               stop_report_pending;
+    // The stop's latch is the signal to report it by (NOTE_SIG_TSTP, NOTE_SIG_TTIN),
+    // 0 for none.
+    u8                 stop_report;
     bool               cont_report_pending;
 
     // EXITKILL (I-39 die-with-launcher; DEBUG-FS-DESIGN.md §5d; designed
@@ -1614,9 +1616,9 @@ _Static_assert(__builtin_offsetof(struct Proc, sid) == 304,
  "debug/report fields around it.");
 _Static_assert(__builtin_offsetof(struct Proc, pgid) == 308,
  "PTY-1a pgid (the POSIX process-group id) follows sid.");
-_Static_assert(__builtin_offsetof(struct Proc, stop_report_pending) == 312,
- "PTY-1e stop_report_pending appends after pgid ("
- "KP_ZERO-fresh false, never rfork-inherited).");
+_Static_assert(__builtin_offsetof(struct Proc, stop_report) == 312,
+ "PTY-1e stop_report appends after pgid ("
+ "KP_ZERO-fresh 0, never rfork-inherited).");
 _Static_assert(__builtin_offsetof(struct Proc, cont_report_pending) == 313,
  "PTY-1e cont_report_pending follows.");
 _Static_assert(__builtin_offsetof(struct Proc, debug_hw) == 288,
@@ -2544,7 +2546,7 @@ static inline bool proc_stop_requested(const struct Proc *p) {
 //     (the POSIX orphan rule's stop-suppression half; no note, no stop).
 //   - UNCAUGHT otherwise: the default STOP -- job_stop_req set + the
 //     sleeper-wake cascade (the proc_debug_stop_deliver shape) + the
-//     stop_report_pending latch + the parent's child_waiters wake (the
+//     stop_report latch + the parent's child_waiters wake (the
 //     PTY-1e WAIT_UNTRACED edge). The signal is CONSUMED by the default
 //     action (no note queued -- nothing stays pending across the stop,
 //     POSIX-exact; a stale susp delivered after a later cont would
@@ -2559,6 +2561,17 @@ static inline bool proc_stop_requested(const struct Proc *p) {
 // stopped, already stopped, or dying. Lock-free callers only (takes
 // g_proc_table_lock itself; the pts seam calls it with g_pts_lock RELEASED).
 int proc_job_stop_pgrp(u32 pgid);
+
+// A read of the caller's controlling terminal while another group is in the
+// foreground (PTY-DESIGN 4.2). `t` is the reader, current. The fan above, for its
+// own group and with tty:ttin; it returns after a stop that it caused has ended.
+//   0            ask again: it was stopped and has been continued.
+//   -T_E_INTR    a handler has the note, or the thread is dying.
+//   -T_E_IO      nothing would stop it from reading on. The note is ignored or
+//                masked, or the group is orphaned: no note goes out. Or the Proc
+//                reads its own notes: it has this one to read.
+// Holds no lock on entry; may sleep.
+int proc_job_read_behind(struct Thread *t);
 
 // #15: proc_job_stop_self -- the SELF job-stop, the STOP disposition of
 // SYS_NOTED(NDFLT). A Proc whose handler received tty:susp and then asked the
@@ -2580,8 +2593,10 @@ int proc_job_stop_pgrp(u32 pgid);
 // dies rather than parking (DeathWinsOverStop). pty_stop.tla's StopJob is
 // guarded ~gflag, and the set enforces it (proc_job_stop_one_locked).
 //
+// `name` is the note whose default this is: tty:susp or tty:ttin.
+//
 // Lock-free callers only -- takes g_proc_table_lock itself.
-bool proc_job_stop_self(struct Proc *m);
+bool proc_job_stop_self(struct Proc *m, const char *name);
 
 // proc_job_cont_pgrp: the tty:cont fan-out -- SYS_TTY_CONT (the shell's
 // `fg`/`bg`), the F8 pts-teardown resume, and the orphan rule's cont half.
@@ -2741,19 +2756,22 @@ struct Thread *proc_main_thread_locked(struct Proc *p);
 //                                          gcpark-b: a death by note, the
 //                                          signal Proc.term_sig recorded; no
 //                                          core-dump bit, there are no cores)
-//   stopped:   0x7f | (20 << 8)           (20 = the SIGTSTP-shaped job-stop
-//                                          cause, the Linux value, so the
-//                                          boundary-line is the identity)
+//   stopped:   0x7f | (sig << 8)          (WAIT_STOPSIG: 20 for a job stop, 21 for
+//                                          a read from the background; the Linux
+//                                          values, so the boundary-line is the
+//                                          identity)
 //   continued: 0xffff
 #define WAIT_STATUS_EXITED(code)  ((((code) & 0xff)) << 8)
 #define WAIT_STATUS_SIGNALED(sig) ((sig) & 0x7f)
-#define WAIT_STATUS_STOPPED       (0x7f | (20 << 8))
+#define WAIT_STATUS_STOPPED_BY(sig) (0x7f | ((sig) << 8))
+#define WAIT_STATUS_STOPPED       WAIT_STATUS_STOPPED_BY(20)
 #define WAIT_STATUS_CONTINUED     0xffff
 #define WAIT_IF_EXITED(st)        (((st) & 0x7f) == 0)
 #define WAIT_EXITSTATUS(st)       (((st) >> 8) & 0xff)
 #define WAIT_IF_SIGNALED(st)      (((st) & 0x7f) != 0 && ((st) & 0x7f) != 0x7f)
 #define WAIT_TERMSIG(st)          ((st) & 0x7f)
 #define WAIT_IF_STOPPED(st)       (((st) & 0xff) == 0x7f)
+#define WAIT_STOPSIG(st)          (((st) >> 8) & 0xff)
 #define WAIT_IF_CONTINUED(st)     ((st) == 0xffff)
 
 // wait_pid_for — reap a ZOMBIE child (or, under the PTY-1e flags, REPORT a
@@ -2768,7 +2786,7 @@ struct Thread *proc_main_thread_locked(struct Proc *p);
 //   want_pid  < -1     : any child in process group -want_pid.
 //   flags & WAIT_WNOHANG   : do not block (see WAIT_WNOHANG).
 //   flags & WAIT_UNTRACED  : also report a child with a pending stop
-//                            latch (packed WAIT_STATUS_STOPPED).
+//                            latch (packed WAIT_STATUS_STOPPED_BY).
 //   flags & WAIT_CONTINUED : also report a pending continue latch
 //                            (packed WAIT_STATUS_CONTINUED).
 //

@@ -698,20 +698,20 @@ void test_pts_tty_tstp_stop_cont_seam(void) {
     TEST_EXPECT_EQ(pts_tty_signal(srv, (u64)id, TTY_SIG_TSTP), 1,
         "TSTP stops the one unmasked fg member");
     TEST_EXPECT_EQ((int)m->job_stop_req, 1, "job_stop_req set");
-    TEST_ASSERT(m->stop_report_pending, "the stop latched the wait report");
+    TEST_ASSERT(m->stop_report, "the stop latched the wait report");
     TEST_EXPECT_EQ(pts_note_count(m, NOTE_NAME_TTY_SUSP), 0u,
         "the default stop queued NO susp note");
 
     // A second TSTP on an already-stopped member is a POSIX discard: no
     // re-latch (a consumed report stays consumed), no note.
-    m->stop_report_pending = false;
+    m->stop_report = 0;
     TEST_EXPECT_EQ(pts_tty_signal(srv, (u64)id, TTY_SIG_TSTP), 1,
         "a second TSTP visits the member (idempotent stop)");
-    TEST_ASSERT(!m->stop_report_pending,
+    TEST_ASSERT(!m->stop_report,
         "the idempotent stop did NOT re-latch the report");
     TEST_EXPECT_EQ(pts_note_count(m, NOTE_NAME_TTY_SUSP), 0u,
         "the idempotent stop queued no note either");
-    m->stop_report_pending = true;          // restore the latch for the cont
+    m->stop_report = NOTE_SIG_TSTP;          // restore the latch for the cont
 
     // pts_tty_cont's gates (the SET_FG shape).
     TEST_EXPECT_EQ(pts_tty_cont(leader, cn, 601, 0), -T_E_INVAL,
@@ -728,7 +728,7 @@ void test_pts_tty_tstp_stop_cont_seam(void) {
         "SYS_TTY_CONT resumes the member's group");
     TEST_EXPECT_EQ((int)m->job_stop_req, 0, "job_stop_req cleared");
     TEST_ASSERT(m->cont_report_pending, "the cont latched the wait report");
-    TEST_ASSERT(!m->stop_report_pending,
+    TEST_ASSERT(!m->stop_report,
         "the cont superseded the unreported stop");
     TEST_EXPECT_EQ(pts_note_count(m, NOTE_NAME_TTY_CONT), 1u,
         "the member got the tty:cont note");

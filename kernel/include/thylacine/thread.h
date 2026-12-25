@@ -625,7 +625,11 @@ struct Thread {
     // 0; not rfork-propagated; exec clears it. Carved from this pad when a
     // family word outgrew the byte beside note_interruptible.
     u16                note_claim;
-    u16                _pad_prowl3[2];
+    // Has a job stop of this Proc ended since this thread last asked whether it may
+    // read its terminal (PTY-DESIGN 4.2)? Set by the resume under p->threads_lock,
+    // before its walk; cleared by the thread, before it asks.
+    bool               job_continued;
+    u8                 _pad_prowl3[3];
 
     // Task #96: the FP/SIMD half of the note-delivery context save.
     //

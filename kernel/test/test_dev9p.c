@@ -2581,7 +2581,7 @@ static int np_rread(u8 *resp, size_t cap, u16 tag, u16 revents) {
     return (int)total;
 }
 
-static int np_rhdr(u8 *resp, size_t cap, u8 type, u16 tag) {
+int test_p9_header_reply(u8 *resp, size_t cap, u8 type, u16 tag) {
     if (cap < P9_HDR_LEN) return -1;
     resp[0] = 7; resp[1] = 0; resp[2] = 0; resp[3] = 0;
     resp[4] = type;
@@ -2591,8 +2591,8 @@ static int np_rhdr(u8 *resp, size_t cap, u8 type, u16 tag) {
 
 // Tversion / Tattach / Twalk for the fixture: every walked name is the
 // readiness file (QTFILE | QTPOLL).
-static int np_handshake(const u8 *req, size_t req_len, u8 type, u16 tag,
-                        u8 *resp, size_t resp_cap) {
+int test_p9_handshake_reply(const u8 *req, size_t req_len, u8 type, u16 tag,
+                            u8 *resp, size_t resp_cap) {
     if (type == P9_TVERSION) {
         size_t total = P9_HDR_LEN + 4 + 2 + 8;
         if (resp_cap < total) return -1;
@@ -2643,7 +2643,7 @@ static int np_responder(void *ctx, const u8 *req, size_t req_len,
     if (p9_peek_header(req, req_len, &size, &type, &tag) < 0) return -1;
     g_np_seq++;
     if (type == P9_TVERSION || type == P9_TATTACH || type == P9_TWALK)
-        return np_handshake(req, req_len, type, tag, resp, resp_cap);
+        return test_p9_handshake_reply(req, req_len, type, tag, resp, resp_cap);
     if (type == P9_TREAD) {
         if (req_len < P9_HDR_LEN + 4 + 8 + 4) return -1;
         g_np_ready_fid = le32_at(req + 7);
@@ -2668,13 +2668,13 @@ static int np_responder(void *ctx, const u8 *req, size_t req_len,
         g_np_flush_seq = g_np_seq;
         if (req_len >= P9_HDR_LEN + 2)
             g_np_flush_oldtag = (u16)(req[7] | ((u16)req[8] << 8));
-        return np_rhdr(resp, resp_cap, P9_RFLUSH, tag);
+        return test_p9_header_reply(resp, resp_cap, P9_RFLUSH, tag);
     }
     if (type == P9_TCLUNK) {
         g_np_clunks++;
         if (req_len >= P9_HDR_LEN + 4 && le32_at(req + 7) == g_np_ready_fid)
             g_np_ready_clunked = true;
-        return np_rhdr(resp, resp_cap, P9_RCLUNK, tag);
+        return test_p9_header_reply(resp, resp_cap, P9_RCLUNK, tag);
     }
     return -1;
 }
@@ -2839,7 +2839,7 @@ static struct npf_slot *g_npf[NPF_CLIENTS];
 static bool             g_npf_live;
 static u32              g_npf_ops0;
 
-// The slot's server: the handshake as np_handshake, every arm held for the test
+// The slot's server: the shared handshake, every arm held for the test
 // to answer, a snapshot answered not-ready, flushes and clunks answered.
 static int npf_responder(void *ctx, const u8 *req, size_t req_len,
                          u8 *resp, size_t resp_cap) {
@@ -2847,7 +2847,7 @@ static int npf_responder(void *ctx, const u8 *req, size_t req_len,
     u32 size; u8 type; u16 tag;
     if (p9_peek_header(req, req_len, &size, &type, &tag) < 0) return -1;
     if (type == P9_TVERSION || type == P9_TATTACH || type == P9_TWALK)
-        return np_handshake(req, req_len, type, tag, resp, resp_cap);
+        return test_p9_handshake_reply(req, req_len, type, tag, resp, resp_cap);
     if (type == P9_TREAD) {
         if (req_len < P9_HDR_LEN + 4 + 8 + 4) return -1;
         if (le64_at(req + 11) & P9_POLL_SNAPSHOT) return np_rread(resp, resp_cap, tag, 0);
@@ -2855,8 +2855,8 @@ static int npf_responder(void *ctx, const u8 *req, size_t req_len,
         s->arm_tag = tag;
         return 0;
     }
-    if (type == P9_TFLUSH) return np_rhdr(resp, resp_cap, P9_RFLUSH, tag);
-    if (type == P9_TCLUNK) return np_rhdr(resp, resp_cap, P9_RCLUNK, tag);
+    if (type == P9_TFLUSH) return test_p9_header_reply(resp, resp_cap, P9_RFLUSH, tag);
+    if (type == P9_TCLUNK) return test_p9_header_reply(resp, resp_cap, P9_RCLUNK, tag);
     return -1;
 }
 

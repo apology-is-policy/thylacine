@@ -80,6 +80,10 @@ client's lock are deferred past it (Concurrency below).
   Timeout 0 never sleeps; like a lapsed deadline it asks for the note
   last, so a pending one is `-EINTR`. The callers return a negative result
   before writing anything back.
+- `poll_readable(sp)` (2026-12-25) is the same loop for one file, inside a read of a terminal
+  ([[sub-kernel-ninep-dev9p]]): until `sp` may be read, hangs up or fails. It ends with 0 as well when a job stop of the
+  caller's Proc has ended (`Thread.job_continued`). The loop is `poll_run`, and its caller gives it the slots of the
+  frame: 64 for a poll, one here, for a read stands on more stack than a poll does.
 - `sys_poll_for_proc_spoors(p, kfds, nfds, timeout_ms, pre)` (NP-5,
   2026-09-29) is the same poll over entries the caller has already resolved:
   where `pre[i]` is non-NULL, `poll_scan_one` builds the Spoor Handle

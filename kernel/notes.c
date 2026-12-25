@@ -106,12 +106,13 @@ static const struct note_name_entry g_known_notes[] = {
     // future-proofing (snare:* is not in this table at v1.0).
     //
     // The family spans all three dispositions, which is exactly why the
-    // per-note column exists: winch/cont ignore, susp stops, quit/hup
+    // per-note column exists: winch/cont ignore, susp/ttin stop, quit/hup
     // terminate. tty:cont is IGNORE because the resume is the KERNEL's side
     // effect (proc_job_resume_one_locked, already done by the time anyone
     // sees the note) -- there is nothing left for the default to do.
     { NOTE_NAME_TTY_WINCH, NOTE_BIT_TTY, NOTE_DFL_IGNORE,    0             },
     { NOTE_NAME_TTY_SUSP,  NOTE_BIT_TTY, NOTE_DFL_STOP,      0             },
+    { NOTE_NAME_TTY_TTIN,  NOTE_BIT_TTY, NOTE_DFL_STOP,      0             },
     { NOTE_NAME_TTY_CONT,  NOTE_BIT_TTY, NOTE_DFL_IGNORE,    0             },
     { NOTE_NAME_TTY_QUIT,  NOTE_BIT_TTY, NOTE_DFL_TERMINATE, NOTE_SIG_QUIT },
     { NOTE_NAME_TTY_HUP,   NOTE_BIT_TTY, NOTE_DFL_TERMINATE, NOTE_SIG_HUP  },
@@ -186,6 +187,10 @@ enum note_default notes_default_action(const char *name) {
         }
     }
     return NOTE_DFL_TERMINATE;
+}
+
+u8 notes_stop_signal(const char *name) {
+    return notes_name_eq(name, NOTE_NAME_TTY_TTIN) ? NOTE_SIG_TTIN : NOTE_SIG_TSTP;
 }
 
 // The signal a death by `name` records. Contract in <thylacine/notes.h>.
@@ -597,7 +602,7 @@ static bool notes_proc_has_live_handler(struct Proc *p, const char *name) {
 // predicate serves notes_post's terminate latch, which runs BELOW the V-6b
 // SIG_IGN drop -- an ignored note is already gone by then, so the latch never
 // has to ask. A decider that runs INSTEAD of notes_post has no such upstream,
-// and proc_tty_susp_would_stop_locked is exactly that: its uncaught arm stops
+// and proc_tty_would_stop_locked is exactly that: its uncaught arm stops
 // the Proc without ever generating a note, so the drop cannot run and the
 // question has to be asked here.
 bool notes_proc_default_applies(struct Proc *p, const char *name) {
@@ -1447,7 +1452,7 @@ static const char *notes_stop_pending_name_locked(struct Proc *p,
 // lifts -- so this is where a deferred ^Z finally lands.
 //
 // The disposition gate goes through the shared predicate, not a bare
-// handler_va load, for the reason spelled out at proc_tty_susp_would_stop_-
+// handler_va load, for the reason spelled out at proc_tty_would_stop_-
 // locked: a phenotyped Proc keeps its disposition in the sigtab. It is
 // applied per note INSIDE the scan (see notes_stop_pending_idx_locked).
 //
@@ -2595,7 +2600,7 @@ again:
         struct Note stop_note;
         if (notes_stop_dequeue_locked(p, t, &stop_note)) {
             spin_unlock(&q->lock);
-            (void)proc_job_stop_self(p);
+            (void)proc_job_stop_self(p, stop_note.name);
             return true;
         }
 
@@ -2790,6 +2795,7 @@ static u64 notes_take_bit(const char *name) {
     if (bit != (int)NOTE_BIT_TTY) return 1ull << (u32)bit;
     if (notes_name_eq(name, NOTE_NAME_TTY_WINCH)) return NOTE_TAKE_TTY_WINCH;
     if (notes_name_eq(name, NOTE_NAME_TTY_SUSP))  return NOTE_TAKE_TTY_SUSP;
+    if (notes_name_eq(name, NOTE_NAME_TTY_TTIN))  return NOTE_TAKE_TTY_TTIN;
     if (notes_name_eq(name, NOTE_NAME_TTY_CONT))  return NOTE_TAKE_TTY_CONT;
     if (notes_name_eq(name, NOTE_NAME_TTY_QUIT))  return NOTE_TAKE_TTY_QUIT;
     if (notes_name_eq(name, NOTE_NAME_TTY_HUP))   return NOTE_TAKE_TTY_HUP;
@@ -2807,7 +2813,7 @@ bool notes_take_word_valid(u64 take) {
     u64 ok = (u64)NOTE_MASK_SUPPORTED &
              ~((1ull << NOTE_BIT_KILL) | (1ull << NOTE_BIT_SNARE));
     ok |= NOTE_TAKE_TTY_WINCH | NOTE_TAKE_TTY_SUSP | NOTE_TAKE_TTY_CONT |
-          NOTE_TAKE_TTY_QUIT | NOTE_TAKE_TTY_HUP;
+          NOTE_TAKE_TTY_QUIT | NOTE_TAKE_TTY_HUP | NOTE_TAKE_TTY_TTIN;
     return (take & ~ok) == 0;
 }
 
@@ -3160,7 +3166,7 @@ int notes_noted_default(struct exception_context *ctx, struct Thread *t) {
         // proc_job_stop_self. The stop takes effect at the EL0-return tail,
         // where el0_return_die_check runs FIRST, so a group-terminate racing
         // this dies instead of parking (DeathWinsOverStop, I-24).
-        (void)proc_job_stop_self(t->proc);
+        (void)proc_job_stop_self(t->proc, msg);
         return 0;
 
     case NOTE_DFL_TERMINATE:

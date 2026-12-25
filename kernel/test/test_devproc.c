@@ -1439,15 +1439,15 @@ void test_devproc_ctl_suspend_resume_dispatch(void) {
 
     TEST_EXPECT_EQ(devproc.write(octl, suspend_cmd, sn, 0), sn, "owner suspend returns n");
     TEST_EXPECT_EQ((int)owned->job_stop_req, 1, "suspend set job_stop_req");
-    TEST_ASSERT(owned->stop_report_pending, "suspend latched the WAIT_UNTRACED report");
+    TEST_ASSERT(owned->stop_report, "suspend latched the WAIT_UNTRACED report");
     TEST_EXPECT_EQ(owned->group_exit_msg, (const char *)NULL,
                    "suspend does NOT terminate -- strictly weaker than kill");
 
     // Idempotent: a second suspend does not re-latch the report (the primitive's
     // already-stopped guard). Consume the latch first to observe the no-re-arm.
-    owned->stop_report_pending = false;
+    owned->stop_report = 0;
     TEST_EXPECT_EQ(devproc.write(octl, suspend_cmd, sn, 0), sn, "second suspend returns n");
-    TEST_ASSERT(!owned->stop_report_pending, "idempotent suspend did NOT re-latch");
+    TEST_ASSERT(!owned->stop_report, "idempotent suspend did NOT re-latch");
 
     TEST_EXPECT_EQ(devproc.write(octl, resume_cmd, rn, 0), rn, "owner resume returns n");
     TEST_EXPECT_EQ((int)owned->job_stop_req, 0, "resume cleared job_stop_req");

@@ -126,6 +126,13 @@ s64 pts_resolve_conn_qid(struct SrvConn *cn, u64 qid, bool *is_master_out);
 // lookup above. -T_E_INVAL for a non-dev9p Spoor; -T_E_NOENT for no match.
 s64 pts_resolve_spoor(struct Spoor *sp, bool *is_master_out);
 
+// What job control says about a read of (cn, qid) by `p` (PTY-DESIGN 4.2). A
+// file that is no terminal, a master, and the terminal of another session or of
+// none are FREE: there is nobody to ask. Without a `p` (a Loom ring whose creator is
+// gone) any session's terminal is BEHIND.
+enum pts_reader { PTS_READ_FREE, PTS_READ_FRONT, PTS_READ_BEHIND };
+enum pts_reader pts_reader_of(const struct Proc *p, struct Spoor *sp);
+
 // The extraction half of the resolve, for the PTY-1d syscall fronts (which
 // gate on the registry entry themselves): dev9p Spoor -> (underlying
 // SrvConn, qid.path). Same identity-only contract on the returned pointer.

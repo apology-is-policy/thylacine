@@ -13,12 +13,14 @@
 #include <thylacine/dev9p.h>
 #include <thylacine/cons.h>
 #include <thylacine/notes.h>   // thread_death_reaches: may the clunk wait
+#include <thylacine/poll.h>    // poll_readable: a terminal's read waits here
 #include <thylacine/proc.h>    // G-2: the mapping Proc's as->lock + pid
 #include <thylacine/rendez.h>
 #include <thylacine/sched.h>   // sched() -- the wb single-flight yield-wait
 #include <thylacine/thread.h>  // G-2: current_thread for the clunk-unmap pid match
 #include <thylacine/page.h>
 #include <thylacine/path.h>
+#include <thylacine/pts.h>     // pts_reader_of
 #include <thylacine/spoor.h>
 #include <thylacine/extinction.h>
 #include <thylacine/image.h>   // image_cache_reclaim_dev: the reclaim's images
@@ -3108,6 +3110,34 @@ static u64 dev9p_conv_offset(struct Spoor *c, u64 offset) {
     return (offset < P9_DATA_ASK ? 0 : offset) | P9_DATA_NOWAIT;
 }
 
+// A read of the terminal that controls the caller's session (PTY-DESIGN 4.2,
+// specs/pty_read.tla). It is made only while the caller's group is in the
+// foreground, and it never waits at the server, where a stopped job's read would
+// take the shell's next line: the wait is for readiness, which takes nothing, and
+// everything is asked again after it.
+static long dev9p_read_tty(struct Spoor *c, struct dev9p_priv *p, void *buf, u32 count,
+                           u64 offset, enum pts_reader who) {
+    struct Thread *t = current_thread();
+    const u64 now = (offset < P9_DATA_ASK ? 0 : offset) | P9_DATA_NOWAIT;
+    for (;;) {
+        if (who == PTS_READ_BEHIND) {
+            int rc = proc_job_read_behind(t);
+            if (rc != 0) return rc;
+        } else {
+            u32 got = 0;
+            int rc = p9_client_read(p->client, p->fid, now, count, (u8 *)buf, &got);
+            if (rc != -T_E_AGAIN || (offset & P9_DATA_NOWAIT)) return rc != 0 ? (long)rc : (long)got;
+            s64 w = poll_readable(c);
+            if (w < 0) return (long)w;
+            if (thread_die_pending(t)) return -T_E_INTR;
+        }
+        // The mark goes before the question: a continue between the two ends the
+        // next wait, and one before both has been seen by the question.
+        __atomic_store_n(&t->job_continued, false, __ATOMIC_RELEASE);
+        who = pts_reader_of(t->proc, c);
+    }
+}
+
 static long dev9p_read(struct Spoor *c, void *buf, long n, s64 off) {
     struct dev9p_priv *p = priv_of(c);
     if (!p) return -1;
@@ -3116,6 +3146,12 @@ static long dev9p_read(struct Spoor *c, void *buf, long n, s64 off) {
     // u32 cap on the read count + s64-to-u64 cast on offset.
     u32 count = (n > 0x7fffffffL) ? 0x7fffffffu : (u32)n;
     u64 offset = dev9p_conv_offset(c, (off < 0) ? 0 : (u64)off);
+    // A readiness request takes nothing, whoever makes it.
+    if ((c->qid.type & QTPOLL) && !(offset >= P9_DATA_ASK && (offset & P9_DATA_READY))) {
+        __atomic_store_n(&current_thread()->job_continued, false, __ATOMIC_RELEASE);
+        enum pts_reader who = pts_reader_of(current_thread()->proc, c);
+        if (who != PTS_READ_FREE) return dev9p_read_tty(c, p, buf, count, offset, who);
+    }
     // FID-LIFECYCLE cached-open serve: the immutable open-time snapshot
     // (section 3.3) -- every read of this open sees the open-time content
     // (close-to-open). No lock, no RPC: the buffer never mutates post-mint.

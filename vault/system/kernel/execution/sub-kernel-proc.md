@@ -304,6 +304,7 @@ exit > continue > stop. Then:
   `WAIT_STATUS_SIGNALED(term_sig)` for a death by note and
   `WAIT_STATUS_EXITED(exit_status)` for an exit ([[sub-kernel-death]] records
   `term_sig`; docs/ERRORS.md "The wait status" is the binding table).
+  A stop is `WAIT_STATUS_STOPPED_BY(sig)`: 20 for a suspend, 21 for a read of the terminal from the background.
   `WAIT_PACKED` asks for that word and nothing else: it neither reports nor
   consumes a stop or continue latch. Pouch's waitpid and the phenotype wait4
   always pass it, and so does every ut wait (2026-10-13,

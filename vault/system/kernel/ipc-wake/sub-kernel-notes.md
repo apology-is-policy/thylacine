@@ -12,7 +12,7 @@ hazards: []
 abis: [abi-note-names]
 design: ["docs/ARCHITECTURE.md", "docs/ERRORS.md"]
 created: 2026-08-03
-updated: 2026-11-14
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -924,6 +924,9 @@ admit a nested delivery here; it only stops a handler's own `rt_sigprocmask` fro
 outliving the handler.
 
 ### A masked STOP-class note becomes pending, and is consumed by its own scan
+
+`tty:ttin` (2026-12-25, a read of the terminal from the background) is the second STOP row, and what is said of
+`tty:susp` here holds for it; `notes_stop_signal` gives the signal a stop by either is reported as.
 
 Most `tty:susp` suspends never reach the note queue: the job-control fan
 ([[sub-kernel-jobctl]]) takes the stop at POST time. The queue path exists for one

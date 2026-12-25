@@ -557,19 +557,25 @@ struct poll_slot {
                             POLL_SLOTS_A_PAGE)
 struct poll_slots {
     u64               nfds;
+    u64               nfew;
+    struct poll_slot *few;             // the caller's frame
+    struct Thread    *until_cont;      // the wait ends at this thread's job_continued too
     struct poll_slot *page[POLL_SLOT_PAGES];
-    struct poll_slot  few[POLL_FEW_NFDS];
 };
 
 static struct poll_slot *slot_of(struct poll_slots *s, u64 i) {
-    if (i < POLL_FEW_NFDS) return &s->few[i];
-    i -= POLL_FEW_NFDS;
+    if (i < s->nfew) return &s->few[i];
+    i -= s->nfew;
     return &s->page[i / POLL_SLOTS_A_PAGE][i % POLL_SLOTS_A_PAGE];
 }
 
-static u64 slot_pages(u64 nfds) {
-    if (nfds <= POLL_FEW_NFDS) return 0;
-    return (nfds - POLL_FEW_NFDS + POLL_SLOTS_A_PAGE - 1) / POLL_SLOTS_A_PAGE;
+static u64 slot_pages(const struct poll_slots *s) {
+    if (s->nfds <= s->nfew) return 0;
+    return (s->nfds - s->nfew + POLL_SLOTS_A_PAGE - 1) / POLL_SLOTS_A_PAGE;
+}
+
+static bool slots_continued(const struct poll_slots *s) {
+    return s->until_cont && __atomic_load_n(&s->until_cont->job_continued, __ATOMIC_ACQUIRE);
 }
 
 // After the sweep every exit path runs, where the frame would be popped
@@ -579,13 +585,12 @@ static void slots_free(struct Proc *p, struct poll_slots *s, u64 pages) {
 }
 
 // False, with nothing held, without memory.
-static bool slots_init(struct Proc *p, struct poll_slots *s, u64 nfds, struct Rendez *r) {
-    s->nfds = nfds;
-    for (u64 k = 0; k < slot_pages(nfds); k++) {
+static bool slots_init(struct Proc *p, struct poll_slots *s, struct Rendez *r) {
+    for (u64 k = 0; k < slot_pages(s); k++) {
         s->page[k] = proc_call_alloc(p, PAGE_SIZE);
         if (!s->page[k]) { slots_free(p, s, k); return false; }
     }
-    for (u64 i = 0; i < nfds; i++) {
+    for (u64 i = 0; i < s->nfds; i++) {
         struct poll_slot *e = slot_of(s, i);
         poll_waiter_init(&e->waiter, r);
         e->held = (struct Handle){0};
@@ -604,7 +609,7 @@ static int poll_cond_any_flagged(void *arg) {
     for (u64 i = 0; i < s->nfds; i++) {
         if (slot_of(s, i)->waiter.ready) return 1;
     }
-    return 0;
+    return slots_continued(s) ? 1 : 0;
 }
 
 // A cond that is never true, so a wait on it can only end on its deadline, a
@@ -899,16 +904,12 @@ s64 sys_poll_for_proc(struct Proc *p, struct pollfd *kfds, u64 nfds,
     return sys_poll_for_proc_spoors(p, kfds, nfds, timeout_ms, NULL);
 }
 
-s64 sys_poll_for_proc_spoors(struct Proc *p, struct pollfd *kfds, u64 nfds,
-                             s32 timeout_ms, struct Spoor *const *pre) {
-    if (!p)                                   return -1;
-    if (nfds == 0 || nfds > POLL_MAX_NFDS)    return -1;
-    if (!kfds)                                return -1;
-
+static s64 poll_run(struct Proc *p, struct pollfd *kfds, struct poll_slots *slots,
+                    s32 timeout_ms, struct Spoor *const *pre) {
+    const u64 nfds = slots->nfds;
     struct Rendez r;
     rendez_init(&r);
-    struct poll_slots slots;
-    if (!slots_init(p, &slots, nfds, &r)) return -(s64)T_E_NOMEM;
+    if (!slots_init(p, slots, &r)) return -(s64)T_E_NOMEM;
 
     // The deadline, on the absolute timer_now_ns timebase (0 -- the "no
     // deadline" sentinel -- when timeout_ms < 0).
@@ -934,10 +935,10 @@ s64 sys_poll_for_proc_spoors(struct Proc *p, struct pollfd *kfds, u64 nfds,
         bool expired    = poll_expired(timeout_ms, deadline_ns);
         bool any_remote = false;
         for (u64 i = 0; i < nfds; i++) {
-            struct poll_slot *e = slot_of(&slots, i);
+            struct poll_slot *e = slot_of(slots, i);
             poll_scan_one(p, &kfds[i], pre ? pre[i] : NULL,
                           expired ? NULL : &e->waiter, &e->held, &e->snap);
-            poll_hook_once(&slots, i);
+            poll_hook_once(slots, i);
             if (e->snap.remote) any_remote = true;
 #ifdef KERNEL_TESTS
             void (*scan_hook)(u64) = g_poll_scan_hook;
@@ -949,11 +950,11 @@ s64 sys_poll_for_proc_spoors(struct Proc *p, struct pollfd *kfds, u64 nfds,
         // snapshot of the pass (poll buggy_verdict_before_settle): an fd ready
         // at once must not be reported not-ready because its server had not
         // answered yet, nor the one beside it left out of the count.
-        if (any_remote && poll_settle(&r, kfds, &slots, timer_now_ns()) < 0) {
+        if (any_remote && poll_settle(&r, kfds, slots, timer_now_ns()) < 0) {
             ready_count = 0;               // SettleDeath: the sweep flushes
             goto unregister_and_return;
         }
-        ready_count = poll_collect(kfds, &slots);
+        ready_count = poll_collect(kfds, slots);
 
         // VERDICT (EvaluateFirst / EvaluateWake). Ready returns. Nothing ready
         // returns 0 only at the deadline (ARCH 23.3; NoSpuriousZero) -- asked of
@@ -991,9 +992,9 @@ s64 sys_poll_for_proc_spoors(struct Proc *p, struct pollfd *kfds, u64 nfds,
         u64 park_dl = deadline_ns;
         // What falls due by the clock has no producer to walk its list: the park
         // ends then, and the pass after it samples.
-        u64 due = poll_first_due(&slots);
+        u64 due = poll_first_due(slots);
         if (due != 0 && (park_dl == 0 || due < park_dl)) park_dl = due;
-        if (any_remote && !poll_arm_remote(kfds, &slots)) {
+        if (any_remote && !poll_arm_remote(kfds, slots)) {
             u64 retry = timer_now_ns() + POLL_ARM_RETRY_NS;
             if (park_dl == 0 || retry < park_dl) park_dl = retry;
             __atomic_fetch_add(&g_poll_arm_retries, 1u, __ATOMIC_RELAXED);
@@ -1002,7 +1003,7 @@ s64 sys_poll_for_proc_spoors(struct Proc *p, struct pollfd *kfds, u64 nfds,
             __atomic_fetch_add(&g_poll_slept, 1u, __ATOMIC_RELAXED);
             parked = true;
         }
-        int ts = tsleep_noteintr(&r, poll_cond_any_flagged, &slots, park_dl);
+        int ts = tsleep_noteintr(&r, poll_cond_any_flagged, slots, park_dl);
 
         // #811 (ARCH §8.8.1): death-interrupted -> the Proc is group-
         // terminating. Skip the re-sample (the Thread dies at its EL0-return
@@ -1034,7 +1035,7 @@ s64 sys_poll_for_proc_spoors(struct Proc *p, struct pollfd *kfds, u64 nfds,
         // list, and a hook left there after the episode ended never saw another
         // keystroke (cons_poll.tla BUGGY_NO_REREGISTER). It also re-resolves
         // the fd with its hook, so a closed fd reports POLLNVAL.
-        poll_unhook_all(&slots);
+        poll_unhook_all(slots);
 
         // tsleep's own die-check and stop detour sit BEHIND its cond test: a
         // producer that keeps a flag set in every re-sample window keeps every
@@ -1051,6 +1052,8 @@ s64 sys_poll_for_proc_spoors(struct Proc *p, struct pollfd *kfds, u64 nfds,
             ready_count = 0;
             goto unregister_and_return;
         }
+        // Behind the stop, which it would otherwise be asked before.
+        if (slots_continued(slots)) break;
     }
 
 unregister_and_return:
@@ -1061,13 +1064,33 @@ unregister_and_return:
     // already did these makes them no-ops. The magic is scribbled only AFTER
     // the unregister: a magic-0 hook still on a list would extinct a concurrent
     // producer's walk.
-    poll_release_snaps(&slots);
-    poll_unhook_all(&slots);
+    poll_release_snaps(slots);
+    poll_unhook_all(slots);
     for (u64 i = 0; i < nfds; i++) {
-        slot_of(&slots, i)->waiter.magic = 0;   // defense-in-depth: before the memory goes
+        slot_of(slots, i)->waiter.magic = 0;   // defense-in-depth: before the memory goes
     }
-    slots_free(p, &slots, slot_pages(nfds));
+    slots_free(p, slots, slot_pages(slots));
     return ready_count;
+}
+
+s64 sys_poll_for_proc_spoors(struct Proc *p, struct pollfd *kfds, u64 nfds,
+                             s32 timeout_ms, struct Spoor *const *pre) {
+    if (!p)                                   return -1;
+    if (nfds == 0 || nfds > POLL_MAX_NFDS)    return -1;
+    if (!kfds)                                return -1;
+    struct poll_slot  few[POLL_FEW_NFDS];
+    struct poll_slots slots;
+    slots.nfds = nfds; slots.nfew = POLL_FEW_NFDS; slots.few = few; slots.until_cont = NULL;
+    return poll_run(p, kfds, &slots, timeout_ms, pre);
+}
+
+s64 poll_readable(struct Spoor *sp) {
+    struct Thread    *t   = current_thread();
+    struct pollfd     one = { .fd = 0, .events = POLLIN };
+    struct poll_slot  slot;
+    struct poll_slots slots;
+    slots.nfds = 1; slots.nfew = 1; slots.few = &slot; slots.until_cont = t;
+    return poll_run(t->proc, &one, &slots, -1, &sp);
 }
 
 s64 sys_poll_sleep_for(s32 timeout_ms) {

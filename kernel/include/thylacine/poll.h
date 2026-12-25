@@ -588,6 +588,14 @@ struct Spoor;
 s64 sys_poll_for_proc_spoors(struct Proc *p, struct pollfd *kfds, u64 nfds,
                              s32 timeout_ms, struct Spoor *const *pre);
 
+// The same wait for one file, in a frame small enough to stand inside a read:
+// until `sp` may be read, hangs up or fails. It ends as well, with 0, when a job
+// stop of the caller's Proc has ended (Thread.job_continued), for who may read a
+// terminal can change while its reader stands stopped (PTY-DESIGN 4.2). The
+// caller clears the mark before it asks that question, and only then waits.
+// Otherwise a poll without a deadline: > 0, -T_E_INTR, or 0 for a dying caller.
+s64 poll_readable(struct Spoor *sp);
+
 // Park the caller for `timeout_ms` (negative ⇒ indefinitely), then return 0,
 // or -T_E_INTR when a caught note ends the wait or is pending as it ends -- a
 // zero timeout included (ARCH 8.8.3, Linux's order).

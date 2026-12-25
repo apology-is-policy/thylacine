@@ -373,6 +373,11 @@ K-F3). On a conversation it goes out as it is. A marked op whose buffer is the f
 ring takes the byte path, since a Tweftio's offset is the ring's and cannot say what
 the mark asks. `9p_client.loom_marked_offset`.
 
+**A READ of the terminal that controls the ring's creator** (2026-12-25, PTY-DESIGN 4.2) is one request and cannot ask
+twice. Without `P9_DATA_NOWAIT` it is EINVAL, since it could wait at the server past a stop; from the background it is EIO,
+and nobody is stopped. It is the creator (`l->ident`) that is asked about, never `l->owner`, which names who paid. A ring
+whose creator is gone is refused as from the background. A readiness request goes out. `tty_read.loom`.
+
 **`SETATTR` is where the submit-time snapshot meets its limit, and the async
 path fail-closes rather than guess.** A `SETATTR` operation's authority is not
 uniform. The SIZE axis — a truncate — is authorized by `RIGHT_WRITE` on the fd,

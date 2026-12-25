@@ -978,7 +978,7 @@ teardown; ordinary `kill` covers only one's own group). Resolved to
 R2-F1 (the correlation) realized as the pointer-identity `(SrvConn, qid)` registry
 (reference §5); R2-F2 (the fan-out) realized as `proc_stop_requested`'s disjunction
 threaded through every `debug_stop_req` park site + the 8c-3 reader-role release
-(reference §7.6); R2-F3 (catchability) as `proc_tty_susp_would_stop_locked`
+(reference §7.6); R2-F3 (catchability) as `proc_tty_would_stop_locked`
 (reference §7.2); R2-F6 (the wait composition) as report-is-not-reap with the
 per-child latches (reference §8).
 

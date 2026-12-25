@@ -339,6 +339,20 @@ s64 pts_resolve_spoor(struct Spoor *sp, bool *is_master_out) {
     return pts_resolve_conn_qid(cn, qid, is_master_out);
 }
 
+enum pts_reader pts_reader_of(const struct Proc *p, struct Spoor *sp) {
+    struct SrvConn *cn = NULL;
+    u64 qid = 0;
+    if (pts_spoor_conn_qid(sp, &cn, &qid) != 0 || qid == 0) return PTS_READ_FREE;
+    enum pts_reader r = PTS_READ_FREE;
+    spin_lock(&g_pts_lock);
+    struct pts_binding *b = NULL;
+    const struct pts_entry *e = pts_find_binding_locked(cn, qid, &b);
+    if (e && !b->master && e->ct_sid != 0 && (!p || e->ct_sid == p->sid))
+        r = !p || (e->fg_pgid != 0 && e->fg_pgid != p->pgid) ? PTS_READ_BEHIND : PTS_READ_FRONT;
+    spin_unlock(&g_pts_lock);
+    return r;
+}
+
 // =============================================================================
 // PTY-1d: the tty seam + controlling-terminal cores (pts.h contracts).
 // =============================================================================

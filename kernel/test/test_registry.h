@@ -2706,6 +2706,14 @@ void test_poll_mixed_spoor_and_srv(void);
 void test_poll_max_nfds(void);
 void test_poll_long_call_is_paid_for(void);
 void test_poll_arrays_are_counted_on_the_proc(void);
+void test_tty_read_waits_for_readiness(void);
+void test_tty_read_from_behind_stops_the_job(void);
+void test_tty_read_stopped_wait_takes_nothing(void);
+void test_tty_read_resume_reaches_a_sleeper(void);
+void test_tty_read_refused_when_nothing_stops(void);
+void test_tty_read_caught(void);
+void test_tty_read_asks_its_own_session(void);
+void test_tty_read_loom(void);
 void test_poll_long_call_sleeps_and_wakes(void);
 void test_poll_pre_resolved_spoor(void);                            // NP-5
 void test_poll_wake_reaches_every_hook_in_batches(void);

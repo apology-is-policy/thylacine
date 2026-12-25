@@ -881,7 +881,7 @@ enum {
     //   TERMINATE  interrupt / kill / pipe / tty:quit / tty:hup
     //              -> exits(name); the Proc goes ZOMBIE (multi-thread: the
     //              whole Proc, via the group-terminate cascade). NEVER RETURNS.
-    //   STOP       tty:susp
+    //   STOP       tty:susp / tty:ttin
     //              -> the saved user context is restored exactly as NCONT
     //              restores it, then the kernel job-stops the Proc; execution
     //              resumes at the interrupted instruction when a tty:cont
@@ -1936,6 +1936,9 @@ enum {
     // acquisition are kernel syscalls keyed on the pts resolved from the
     // caller's own fd (round-1 F1/F2 -- never server-served ctl writes).
     // EPERM contours answer -T_E_ACCES (the errno.h -1-alias rule).
+    // A read of the controlling terminal from outside its foreground group posts
+    // tty:ttin to the reader's group (default: it stops, and the read goes on when it is
+    // continued in front) or answers -T_E_IO where nothing would stop it (section 4.2).
     // =========================================================================
 
     // SYS_TTY_SIGNAL(pts_id, class) -> posted count (>= 0) / -T_E_ACCES (not
@@ -4006,6 +4009,7 @@ _Static_assert(__builtin_offsetof(struct t_kernel_regs, tpidr_el0) == 104, "t_ke
 #define NOTE_TAKE_TTY_CONT   (1ull << 18)
 #define NOTE_TAKE_TTY_QUIT   (1ull << 19)
 #define NOTE_TAKE_TTY_HUP    (1ull << 20)
+#define NOTE_TAKE_TTY_TTIN   (1ull << 21)
 
 // SYS_WSTAT valid-mask bits (A-2a; IDENTITY-DESIGN.md §9.5). Which of the
 // (mode, uid, gid, size, times) arguments the kernel applies. Chosen to

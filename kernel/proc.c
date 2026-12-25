@@ -7066,13 +7066,13 @@ static void proc_launcher_rule_locked(struct Proc *p) {
 // walk takes m->threads_lock, one member at a time (ARCH 7.3.1).
 // Returns true iff it stopped `m` (a fresh stop -- the caller issues ONE
 // group-global reschedule IPI after the fan if any member stopped, F2).
-static bool proc_job_stop_one_locked(struct Proc *m) {
+static bool proc_job_stop_one_locked(struct Proc *m, const char *name) {
     if (!m || m->magic != PROC_MAGIC) return false;
     if (m == g_kproc) return false;   // the boot Proc is never a job-stop target
     if (__atomic_load_n(&m->group_exit_msg, __ATOMIC_ACQUIRE) != NULL) return false;
     if (__atomic_load_n(&m->job_stop_req, __ATOMIC_ACQUIRE) != 0) return false;
     __atomic_store_n(&m->job_stop_req, 1u, __ATOMIC_RELEASE);
-    m->stop_report_pending = true;
+    m->stop_report = notes_stop_signal(name);
     m->cont_report_pending = false;
     irq_state_t ts = proc_threads_lock(m);
     proc_stop_wake_sleepers_locked(m);   // the IPI is hoisted to the fan (F2)
@@ -7109,12 +7109,15 @@ static void proc_job_resume_one_locked(struct Proc *m) {
     // CLEAR -- proc_debug_resume's discipline verbatim, on the job owner).
     __atomic_store_n(&m->job_stop_req, 0u, __ATOMIC_RELEASE);
     m->cont_report_pending = true;
-    m->stop_report_pending = false;   // an unreported stop is superseded
+    m->stop_report = 0;               // an unreported stop is superseded
+    // Every sleeper and not only the parked: a wait that ends at a continue
+    // (Thread.job_continued) can be one that the stop never reached, woken for it
+    // and back in its sleep before it looked. For any other the wake is a hint.
     irq_state_t ts = proc_threads_lock(m);
     for (struct Thread *peer = m->threads; peer; peer = peer->next_in_proc) {
+        __atomic_store_n(&peer->job_continued, true, __ATOMIC_RELEASE);
         irq_state_t ws = spin_lock_irqsave(&peer->wait_lock);
-        if (peer->rendez_blocked_on == &peer->debug_rendez)
-            wakeup(&peer->debug_rendez);
+        if (peer->rendez_blocked_on) wakeup(peer->rendez_blocked_on);
         spin_unlock_irqrestore(&peer->wait_lock, ws);
     }
     proc_threads_unlock(m, ts);
@@ -7124,7 +7127,7 @@ static void proc_job_resume_one_locked(struct Proc *m) {
     proc_wake_or_owe(&m->child_owed);
 }
 
-// The tty:susp catchability gate (round-2 R2-F3; the LS-5
+// The catchability gate of tty:susp and tty:ttin (round-2 R2-F3; the LS-5
 // notes_interrupt_should_terminate_locked analog, evaluated at POST time
 // because the stop -- unlike the terminate -- is applied post-side, not at
 // the tail): the default STOP fires only when the target's disposition IS the
@@ -7153,8 +7156,8 @@ static void proc_job_resume_one_locked(struct Proc *m) {
 // latch is armed here). The thread walk holds m->threads_lock; note_mask is
 // owner-written once the thread is linked (thread.h), so the cross-thread load
 // is the same benign-race read, made explicit atomic.
-static bool proc_tty_susp_would_stop_locked(struct Proc *m) {
-    if (!notes_proc_default_applies(m, NOTE_NAME_TTY_SUSP)) return false;
+static bool proc_tty_would_stop_locked(struct Proc *m, const char *name) {
+    if (!notes_proc_default_applies(m, name)) return false;
     if (proc_is_self_managing_notes(m)) return false;
     bool any = false;
     irq_state_t ts = proc_threads_lock(m);
@@ -7299,7 +7302,7 @@ static void proc_orphan_rule_locked(struct Proc *dying) {
 
 // The TSTP fan-out (SYS_TTY_SIGNAL's suspend class routes here from
 // pts_tty_signal, with g_pts_lock RELEASED). Full contract in proc.h.
-struct job_stop_ctx { u32 pgid; bool orphaned; int affected; bool any_stopped; };
+struct job_stop_ctx { u32 pgid; const char *name; bool orphaned; int affected; bool any_stopped; };
 
 // A held child short of its birth park, in its spawner's group, whose spawner
 // the fan has left running. The spawner's thread is inside the spawn and waits
@@ -7318,29 +7321,27 @@ static int job_stop_cb(struct Proc *q, void *arg) {
     struct job_stop_ctx *c = arg;
     if (q->state != PROC_STATE_ALIVE || q->pgid != c->pgid) return 0;
     if (job_stop_waits_for_spawner_locked(q)) return 0;
-    if (!proc_tty_susp_would_stop_locked(q)) {
+    if (!proc_tty_would_stop_locked(q, c->name)) {
         // CAUGHT (handler / self-managing / all-masked): the note delivers
         // on the target's own terms; NO stop (round-2 R2-F3 -- tmux/bash
         // catch SIGTSTP to save terminal state; an uncatchable susp would
         // fail PTY-4's own gate).
-        if (notes_post(q, NOTE_NAME_TTY_SUSP, 0u, NULL, true) == 0)
+        if (notes_post(q, c->name, 0u, NULL, true) == 0)
             c->affected++;
         proc_caught_note_wake(q);   // ARCH 8.8.3: the handler runs now, not a wait late
     } else if (!c->orphaned) {
         // UNCAUGHT + resumable: the default STOP consumes the signal.
-        if (proc_job_stop_one_locked(q)) c->any_stopped = true;
+        if (proc_job_stop_one_locked(q, c->name)) c->any_stopped = true;
         c->affected++;
     }
     // UNCAUGHT + orphaned: discarded entirely (the POSIX orphan rule's
     // stop-suppression half -- nobody could resume it).
     return 0;
 }
-int proc_job_stop_pgrp(u32 pgid) {
-    if (pgid == 0) return 0;
-    struct job_stop_ctx ctx = { .pgid = pgid, .orphaned = false,
+static int job_stop_fan_locked(u32 pgid, const char *name) {
+    struct job_stop_ctx ctx = { .pgid = pgid, .name = name,
+                                .orphaned = pgrp_orphaned_locked(pgid, NULL),
                                 .affected = 0, .any_stopped = false };
-    irq_state_t s = proc_table_lock_acquire();
-    ctx.orphaned = pgrp_orphaned_locked(pgid, NULL);
     proc_for_each_walk(g_kproc, job_stop_cb, &ctx);
     // ONE group-global reschedule IPI after every member's job_stop_req is set
     // (F2): a peer RUNNING at EL0 on another CPU traps to its tail and observes
@@ -7348,8 +7349,38 @@ int proc_job_stop_pgrp(u32 pgid) {
     // needs no kick). Every stopped member's OWN sleepers were already woken
     // per-member inside proc_job_stop_one_locked.
     if (ctx.any_stopped) smp_resched_others();
-    proc_table_lock_release(s);
     return ctx.affected;
+}
+int proc_job_stop_pgrp(u32 pgid) {
+    if (pgid == 0) return 0;
+    irq_state_t s = proc_table_lock_acquire();
+    int affected = job_stop_fan_locked(pgid, NOTE_NAME_TTY_SUSP);
+    proc_table_lock_release(s);
+    return affected;
+}
+
+// Contract in proc.h. The reader's own mask is asked, as POSIX has it ("the reading
+// thread"), where the fan asks whether any thread would take the note.
+int proc_job_read_behind(struct Thread *t) {
+    struct Proc *p = t->proc;
+    const char *name = NOTE_NAME_TTY_TTIN;
+    irq_state_t s = proc_table_lock_acquire();
+    if (notes_direct_ignored(p, name) || (t->note_mask & (1ull << NOTE_BIT_TTY)) != 0 ||
+        pgrp_orphaned_locked(p->pgid, NULL)) {
+        proc_table_lock_release(s);
+        return -T_E_IO;
+    }
+    bool stops   = proc_tty_would_stop_locked(p, name);
+    bool handled = !stops && !notes_proc_default_applies(p, name);
+    (void)job_stop_fan_locked(p->pgid, name);
+    proc_table_lock_release(s);
+    // A stop that has already ended is found ended.
+    if (stops) (void)proc_stop_sleeper_park(t);
+    if (thread_die_pending(t)) return -T_E_INTR;
+    if (stops) return 0;
+    // The mark says that the call may start again, if this thread runs the handler.
+    if (handled) { (void)thread_caught_note_unwinds(t); return -T_E_INTR; }
+    return -T_E_IO;
 }
 
 // #15: the SELF stop -- SYS_NOTED(NDFLT) on a note whose default action is
@@ -7367,12 +7398,12 @@ int proc_job_stop_pgrp(u32 pgid) {
 // shell-shaped process remains to continue it, and a group already orphaned
 // when it stops never gets the hup+cont rescue that proc_become_zombie_locked
 // fires for a group orphaned LATER. The catchability gate
-// (proc_tty_susp_would_stop_locked) is dropped because it has already run and
+// (proc_tty_would_stop_locked) is dropped because it has already run and
 // already answered: it is what routed this note to the handler in the first
 // place. Re-asking it here would read `handler_va != 0`, conclude "caught",
 // and refuse the very stop the handler just asked for -- which is the ignore
 // behaviour #15 exists to remove.
-bool proc_job_stop_self(struct Proc *m) {
+bool proc_job_stop_self(struct Proc *m, const char *name) {
     if (!m || m->magic != PROC_MAGIC) return false;
     bool stopped = false;
     irq_state_t s = proc_table_lock_acquire();
@@ -7385,7 +7416,7 @@ bool proc_job_stop_self(struct Proc *m) {
     // runs under, so a cont cannot land between this load and the stop.
     if (__atomic_load_n(&m->susp_stop_armed, __ATOMIC_ACQUIRE) != 0 &&
         !pgrp_orphaned_locked(m->pgid, NULL))
-        stopped = proc_job_stop_one_locked(m);
+        stopped = proc_job_stop_one_locked(m, name);
     // The peers, not the caller: this thread parks at its own EL0-return tail
     // a few instructions from here, but a peer RUNNING at EL0 on another CPU
     // only reaches its tail when something traps it. Sleeping peers were woken
@@ -7438,7 +7469,7 @@ int proc_job_cont_pgrp(u32 pgid) {
 // from.
 //
 // UNCONDITIONAL -- unlike the pts SIGTSTP fan (proc_job_stop_pgrp) there is NO
-// tty:susp/tty:cont note and NO catchability gate (proc_tty_susp_would_stop_-
+// tty:susp/tty:cont note and NO catchability gate (proc_tty_would_stop_-
 // locked): a /proc stop is the Plan-9 `stop`, uncatchable exactly as the /proc
 // `kill` is, and stopping is strictly weaker than the killing the same I-26 gate
 // already authorizes. The stop_report/cont_report latches still fire, so the
@@ -7450,7 +7481,7 @@ int proc_job_cont_pgrp(u32 pgid) {
 // (StopCompatI39): a target ALSO debugger-stopped stays parked on debug_stop_req
 // after a job resume, and vice-versa.
 bool proc_job_stop_proc(struct Proc *m) {
-    if (proc_job_stop_one_locked(m)) { smp_resched_others(); return true; }
+    if (proc_job_stop_one_locked(m, NOTE_NAME_TTY_SUSP)) { smp_resched_others(); return true; }
     return false;
 }
 void proc_job_cont_proc(struct Proc *m) {
@@ -7726,7 +7757,7 @@ int wait_pid_for(int want_pid, int flags, int *status_out) {
                 // wait neither sees nor consumes a latch.
                 if (want_conts && c->cont_report_pending) {
                     reportee = c; report_cont = true;
-                } else if (want_stops && c->stop_report_pending) {
+                } else if (want_stops && c->stop_report != 0) {
                     reportee = c; report_cont = false;
                 }
             }
@@ -7797,12 +7828,13 @@ int wait_pid_for(int want_pid, int flags, int *status_out) {
             // the 1f setters take), run NONE of the reap teardown -- the
             // child stays linked + ALIVE, reapable by a later wait.
             int pid = reportee->pid;
+            int stopsig = reportee->stop_report;
             if (report_cont) reportee->cont_report_pending = false;
-            else             reportee->stop_report_pending = false;
+            else             reportee->stop_report = 0;
             proc_table_lock_release(s);
             if (status_out)
                 *status_out = report_cont ? WAIT_STATUS_CONTINUED
-                                          : WAIT_STATUS_STOPPED;
+                                          : WAIT_STATUS_STOPPED_BY(stopsig);
             ret = pid;
             goto out;
         }

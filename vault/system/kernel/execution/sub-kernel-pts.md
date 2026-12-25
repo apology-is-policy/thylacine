@@ -3,16 +3,16 @@ id: sub-kernel-pts
 type: sub
 title: "The pts registry — kernel-side terminal identity, and the seam that gives a server signal power without giving it a target"
 parent: moc-kernel-execution
-code: [kernel/pts.c, kernel/include/thylacine/pts.h, kernel/test/test_pts.c]
+code: [kernel/pts.c, kernel/include/thylacine/pts.h, kernel/test/test_pts.c, kernel/test/test_tty_read.c]
 audit: hard
 guarded-by: [inv-i20, inv-i1, inv-i22, inv-i9]
-validated-by: [spec-pty, spec-pty-stop, prose, gate-smp]
+validated-by: [spec-pty, spec-pty-stop, spec-pty-read, prose, gate-smp]
 locks: [lock-pts]
 hazards: []
 abis: [abi-pty-interaction]
 design: ["docs/PTY-DESIGN.md section 3"]
 created: 2026-08-03
-updated: 2026-12-22
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -43,6 +43,7 @@ is machinery in service of it.
 | `pts_resolve_conn_qid(cn, qid, is_master_out)` | *(connection, qid)* → live id, or `-T_E_NOENT` |
 | `pts_spoor_conn_qid(sp, cn_out, qid_out)` | an fd's Spoor → its *(connection, qid)* pair |
 | `pts_resolve_spoor(sp, is_master_out)` | the two composed |
+| `pts_reader_of(p, sp)` | who `p` is to a read of `sp`: FREE (no terminal, a master, another session's or nobody's), FRONT, or BEHIND. Without a `p` any session's terminal is BEHIND |
 | `pts_tty_signal(server, id, class)` | the server's **sole** signal authority; returns the affected count |
 | `pts_tty_acquire(p, cn, qid)` | the POSIX controlling-terminal acquisition |
 | `pts_tty_set_fg` / `get_fg` | `tcsetpgrp` / `tcgetpgrp` |
@@ -351,6 +352,8 @@ one-terminal-per-session refusal), `pts.tty_set_get_fg_matrix`,
 terminal is `spawn_job.a_terminal`'s ([[sub-kernel-proc]]): the seat, a terminal of
 another session, one that ends between the question and the birth, and a refused
 child that takes nothing.
+
+`tty_read.asks_its_own_session` holds the table of `pts_reader_of` (kernel/test/test_tty_read.c, this dossier's).
 
 **Not covered:** the dead-session acquisition refusal above, and the
 leader-death hangup that does not exist. Both are absences, and a test suite

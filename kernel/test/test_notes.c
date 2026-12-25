@@ -1732,9 +1732,13 @@ void test_notes_default_action_table(void) {
     TEST_EXPECT_EQ((int)notes_default_action(NOTE_NAME_TERM),
                    (int)NOTE_DFL_TERMINATE, "term terminates (POSIX SIGTERM)");
 
-    // STOP -- one row, and the whole reason #15 exists.
+    // STOP -- the two job-control stops, and the whole reason #15 exists.
     TEST_EXPECT_EQ((int)notes_default_action(NOTE_NAME_TTY_SUSP),
                    (int)NOTE_DFL_STOP, "tty:susp STOPS (SIGTSTP), never dies");
+    TEST_EXPECT_EQ((int)notes_default_action(NOTE_NAME_TTY_TTIN),
+                   (int)NOTE_DFL_STOP, "tty:ttin STOPS (SIGTTIN)");
+    TEST_EXPECT_EQ((int)notes_stop_signal(NOTE_NAME_TTY_SUSP), (int)NOTE_SIG_TSTP, "reported as 20");
+    TEST_EXPECT_EQ((int)notes_stop_signal(NOTE_NAME_TTY_TTIN), (int)NOTE_SIG_TTIN, "reported as 21");
 
     // IGNORE -- #236. Each of these terminated the Proc before #15.
     TEST_EXPECT_EQ((int)notes_default_action(NOTE_NAME_CHILD_EXIT),
@@ -1848,7 +1852,7 @@ void test_notes_ndflt_dispatch(void) {
     static struct exception_context ctx;
 
     // `m` MUST own an UNMASKED thread, and this is load-bearing rather than
-    // decoration. proc_tty_susp_would_stop_locked's last line returns false
+    // decoration. proc_tty_would_stop_locked's last line returns false
     // for "every thread masks the tty family (OR NO THREADS)" -- so a Proc
     // with m->threads == NULL reads as CAUGHT no matter what handler_va says.
     // Leg (2b) below asserts CAUGHT; with a threadless fixture it would assert
@@ -1885,16 +1889,16 @@ void test_notes_ndflt_dispatch(void) {
                    "resumes at the INTERRUPTED pc, not inside the handler");
     TEST_EXPECT_EQ((int)(ctx.regs[0] - 0xA000u), 0, "x0 restored");
     TEST_EXPECT_EQ((int)m->job_stop_req, 1, "job_stop_req ARMED -- ^Z stops");
-    TEST_ASSERT(m->stop_report_pending,
+    TEST_ASSERT(m->stop_report,
                 "the stop latched the parent's WAIT_UNTRACED report");
 
     // Idempotent: a second NDFLT(susp) on an already-stopped Proc re-latches
     // nothing (POSIX discards a stop signal for a stopped process).
-    m->stop_report_pending = false;
+    m->stop_report = 0;
     ndflt_arm_handler(&th, m, NOTE_NAME_TTY_SUSP);
     TEST_EXPECT_EQ(notes_noted_default(&ctx, &th), 0, "second NDFLT succeeds");
     TEST_EXPECT_EQ((int)m->job_stop_req, 1, "still stopped");
-    TEST_ASSERT(!m->stop_report_pending, "no re-latch on the idempotent stop");
+    TEST_ASSERT(!m->stop_report, "no re-latch on the idempotent stop");
 
     // ---- (2) child_exit under SIG_DFL: NOTHING happens. -----------------
     //
@@ -1902,13 +1906,13 @@ void test_notes_ndflt_dispatch(void) {
     // the direct #236 regression: before the per-note table this call KILLED
     // the Proc via exits("child_exit").
     m->job_stop_req = 0;
-    m->stop_report_pending = false;
+    m->stop_report = 0;
     ndflt_arm_handler(&th, m, NOTE_NAME_CHILD_EXIT);
     TEST_EXPECT_EQ(notes_noted_default(&ctx, &th), 0, "NDFLT(child_exit) succeeds");
     TEST_ASSERT(!th.in_handler, "ignore left the handler (restore ran)");
     TEST_EXPECT_EQ((int)(ctx.elr - 0xC000u), 0, "ignore resumes where it was");
     TEST_EXPECT_EQ((int)m->job_stop_req, 0, "child_exit did NOT stop the Proc");
-    TEST_ASSERT(!m->stop_report_pending, "and latched no stop report");
+    TEST_ASSERT(!m->stop_report, "and latched no stop report");
 
     // tty:winch is the same class; asserted separately because it reaches the
     // table by a different row and shares NOTE_BIT_TTY with tty:susp, so a
@@ -1925,11 +1929,11 @@ void test_notes_ndflt_dispatch(void) {
     // makes #15 mean anything: the pts fan must decline to stop a
     // handler-having member (posting the note instead), and the member's own
     // NDFLT must then stop it. Without this, an edit to
-    // proc_tty_susp_would_stop_locked that made a handler-having Proc stop at
+    // proc_tty_would_stop_locked that made a handler-having Proc stop at
     // POST time again would leave legs (1) and (2) green while the target got
     // DOUBLE-stopped.
     m->job_stop_req = 0;
-    m->stop_report_pending = false;
+    m->stop_report = 0;
     TEST_EXPECT_EQ(ndflt_note_count(m, NOTE_NAME_TTY_SUSP), 0u,
                    "precondition: no susp queued");
     // #240: clear the arm BEFORE the fan so the assertion below is a real
@@ -3065,7 +3069,7 @@ void test_notes_ndflt_stop_discarded_after_cont(void) {
 
     static struct Thread th;
     static struct exception_context ctx;
-    // Unmasked, and load-bearing: proc_tty_susp_would_stop_locked reads a
+    // Unmasked, and load-bearing: proc_tty_would_stop_locked reads a
     // threadless Proc as CAUGHT regardless of handler_va, so the fan would
     // post-not-stop for the wrong reason.
     th.magic             = THREAD_MAGIC;
@@ -3092,7 +3096,7 @@ void test_notes_ndflt_stop_discarded_after_cont(void) {
 
     // ---- LEG A: cont AFTER delivery (the documented step-3 chain). ------
     m->job_stop_req        = 0;
-    m->stop_report_pending = false;
+    m->stop_report = 0;
     m->cont_report_pending = false;
     m->susp_stop_armed     = 0u;
     TEST_EXPECT_EQ(proc_job_stop_pgrp(m->pgid), 1, "A: the ^Z fan visits m");
@@ -3110,7 +3114,7 @@ void test_notes_ndflt_stop_discarded_after_cont(void) {
     TEST_EXPECT_EQ(notes_noted_default(&ctx, &th), 0, "A: the handler NDFLTs");
     TEST_EXPECT_EQ((int)m->job_stop_req, 0,
                    "A: the STALE stop was DISCARDED -- the job is not stranded");
-    TEST_ASSERT(!m->stop_report_pending,
+    TEST_ASSERT(!m->stop_report,
                 "A: and no WAIT_UNTRACED report was latched for a non-stop");
 
     // ---- LEG B: cont BEFORE delivery. -----------------------------------
@@ -3121,7 +3125,7 @@ void test_notes_ndflt_stop_discarded_after_cont(void) {
     // freshness at POST is what covers this; the assertion below is the
     // difference between the two designs.
     m->job_stop_req        = 0;
-    m->stop_report_pending = false;
+    m->stop_report = 0;
     m->cont_report_pending = false;
     m->susp_stop_armed     = 0u;
     TEST_EXPECT_EQ(proc_job_stop_pgrp(m->pgid), 1, "B: the ^Z fan visits m");
@@ -3139,7 +3143,7 @@ void test_notes_ndflt_stop_discarded_after_cont(void) {
     // ordinary suspend and has to work, or the fix trades a stranded job for a
     // job that can never be suspended twice.
     m->job_stop_req        = 0;
-    m->stop_report_pending = false;
+    m->stop_report = 0;
     TEST_EXPECT_EQ((int)m->susp_stop_armed, 0, "C: starts disarmed (from B)");
     TEST_EXPECT_EQ(proc_job_stop_pgrp(m->pgid), 1, "C: a second ^Z");
     TEST_EXPECT_EQ((int)m->susp_stop_armed, 1, "C: re-armed");
@@ -3222,7 +3226,7 @@ void test_notes_susp_gate_reads_phenotype_sigtab(void) {
 
     // ---- LEG A: a phenotype HANDLER defers the stop. ---------------------
     m->job_stop_req        = 0;
-    m->stop_report_pending = false;
+    m->stop_report = 0;
     m->susp_stop_armed     = 0u;
     struct viv_ksigaction hand = { .handler = 0x4000u, .flags = 0,
                                    .restorer = 0, .mask = 0 };
@@ -3247,7 +3251,7 @@ void test_notes_susp_gate_reads_phenotype_sigtab(void) {
 
     // ---- LEG B: a phenotype SIG_IGN suppresses stop AND note. ------------
     m->job_stop_req        = 0;
-    m->stop_report_pending = false;
+    m->stop_report = 0;
     m->susp_stop_armed     = 0u;
     struct viv_ksigaction ign = { .handler = VIV_SIG_IGN, .flags = 0,
                                   .restorer = 0, .mask = 0 };
@@ -3270,7 +3274,7 @@ void test_notes_susp_gate_reads_phenotype_sigtab(void) {
     // this, a fix that consulted the table unconditionally would pass A and B
     // while silently changing native behaviour.
     m->job_stop_req        = 0;
-    m->stop_report_pending = false;
+    m->stop_report = 0;
     m->susp_stop_armed     = 0u;
     m->phenotype = PHENO_NATIVE;
     TEST_ASSERT(viv_sigtab_note_ignored(tab, VIV_SIGNOTE_TTY_SUSP),
@@ -3360,7 +3364,7 @@ void test_notes_masked_susp_stops_at_delivery(void) {
 
     // ---- LEG A: masked -- the fan POSTS, and the stop is pending. --------
     m->job_stop_req        = 0;
-    m->stop_report_pending = false;
+    m->stop_report = 0;
     m->susp_stop_armed     = 0u;
     th.note_mask = (1u << NOTE_BIT_TTY);
     int  a_visits = proc_job_stop_pgrp(m->pgid);
@@ -3395,7 +3399,7 @@ void test_notes_masked_susp_stops_at_delivery(void) {
     bool b_consumed_is_susp = (b_got == 1) &&
                               susp_name_is(consumed.name, NOTE_NAME_TTY_SUSP);
     u32  b_count   = m->notes->count;
-    bool b_applied = proc_job_stop_self(m);
+    bool b_applied = proc_job_stop_self(m, NOTE_NAME_TTY_SUSP);
     int  b_stop    = (int)m->job_stop_req;
 
     // ---- LEG C: a cont while masked cancels it (#240 composition). -------
@@ -3404,7 +3408,7 @@ void test_notes_masked_susp_stops_at_delivery(void) {
     // window #240 closed -- with a longer fuse, since the note can sit masked
     // indefinitely.
     m->job_stop_req        = 0;
-    m->stop_report_pending = false;
+    m->stop_report = 0;
     m->cont_report_pending = false;
     m->susp_stop_armed     = 0u;
     th.note_mask = (1u << NOTE_BIT_TTY);
@@ -3413,7 +3417,7 @@ void test_notes_masked_susp_stops_at_delivery(void) {
     int  c_cont       = proc_job_cont_pgrp(m->pgid);
     int  c_disarmed   = (int)m->susp_stop_armed;
     th.note_mask = 0;
-    bool c_applied    = proc_job_stop_self(m);
+    bool c_applied    = proc_job_stop_self(m, NOTE_NAME_TTY_SUSP);
     int  c_stop       = (int)m->job_stop_req;
 
     // ---- LEG D: a self-managing Proc keeps its note. ---------------------
@@ -4598,6 +4602,7 @@ void test_notes_death_signal_table(void) {
     TEST_EXPECT_EQ(notes_death_signal(NOTE_NAME_CHILD_EXIT), 0, "child_exit has no death signal");
     TEST_EXPECT_EQ(notes_death_signal(NOTE_NAME_TTY_WINCH),  0, "tty:winch has no death signal");
     TEST_EXPECT_EQ(notes_death_signal(NOTE_NAME_TTY_SUSP),   0, "tty:susp stops; no death signal");
+    TEST_EXPECT_EQ(notes_death_signal(NOTE_NAME_TTY_TTIN),   0, "tty:ttin stops; no death signal");
     TEST_EXPECT_EQ(notes_death_signal(NOTE_NAME_TTY_CONT),   0, "tty:cont has no death signal");
     TEST_EXPECT_EQ(notes_death_signal(NOTE_NAME_SAK),        0, "sak has no death signal");
     TEST_EXPECT_EQ(notes_death_signal("killed"),             0, "\"killed\" is a message, not a note");

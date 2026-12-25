@@ -506,7 +506,7 @@ in the same cache line so the tail's fast path reads both in two ACQUIRE
 loads. `Thread.debug_rendez` is per-Thread, so a multi-thread target parks
 each thread on its own single-waiter rendez.
 
-`Proc.stop_report_pending` / `cont_report_pending` — the PTY-1e latches a
+`Proc.stop_report` (the signal, 0 for none) / `cont_report_pending` — the PTY-1e latches a
 `WAIT_UNTRACED`/`WAIT_CONTINUED` wait reports and consumes, without reaping.
 
 ## Concurrency

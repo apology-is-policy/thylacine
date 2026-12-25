@@ -38,6 +38,7 @@
 #include <thylacine/page.h>
 #include <thylacine/perm.h>       // perm_check / perm_wstat_check (LOOM.md 8.5.1)
 #include <thylacine/poll.h>
+#include <thylacine/pts.h>
 #include <thylacine/proc.h>       // kproc (the SQPOLL kthread parent)
 #include <thylacine/rendez.h>
 #include <thylacine/retain.h>
@@ -2789,6 +2790,14 @@ static void loom_submit_payload(struct Loom *l, const struct loom_sqe *sqe,
         if (sqe->offset >= P9_DATA_ASK && !(sp->qid.type & QTPOLL)) {
             err = -(s32)T_E_NOTSOCK; goto fail;
         }
+    }
+    // The terminal that controls the caller's session (PTY-DESIGN 4.2). A read here is
+    // one request and cannot ask twice, so it must not be one that waits, and who is
+    // in the foreground is asked now. A readiness request takes nothing.
+    if (sqe->opcode == LOOM_OP_READ && !(sqe->offset >= P9_DATA_ASK && (sqe->offset & P9_DATA_READY))) {
+        enum pts_reader who = pts_reader_of(loom_ident_live(l), sp);
+        if (who != PTS_READ_FREE && !(sqe->offset & P9_DATA_NOWAIT)) { err = -(s32)T_E_INVAL; goto fail; }
+        if (who == PTS_READ_BEHIND)                                  { err = -(s32)T_E_IO;    goto fail; }
     }
     // T_WSTAT_SIZE audit F1/F2: LOOM_OP_SETATTR is NOT a create-from-O_PATH-base op
     // (those create a CHILD; handled above) -- it MUTATES the TARGET the fid points

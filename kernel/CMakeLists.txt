@@ -281,6 +281,7 @@ set(KERNEL_TEST_SRCS
     test/test_poll.c
     test/test_srvconn.c
     test/test_pts.c
+    test/test_tty_read.c
     test/test_devsrv_conn.c
     test/test_srv_client.c
     test/test_sys_pipe.c

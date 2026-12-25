@@ -15,7 +15,7 @@ hazards: [haz-shared-stream-desync]
 abis: []
 design: [docs/LARDER-DESIGN.md, docs/FID-LIFECYCLE-DESIGN.md, docs/POUNCE-DESIGN.md]
 created: 2026-07-31
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## An op refused for want of room goes out once more (vote 214, 2026-12-22)
 
@@ -566,6 +566,14 @@ future typed vtable result would remove that interface debt. No global or
 thread-local errno state is introduced.
 
 ### read (the serve/overlay/populate stack, in precedence order)
+
+0. **A terminal** (2026-12-25, PTY-DESIGN 4.2): a file with `QTPOLL` that is the slave of the terminal which controls the
+   caller's session goes to `dev9p_read_tty` and never comes here, unless the request is one for readiness. It asks
+   `pts_reader_of`; in front it sends the read with `P9_DATA_NOWAIT`, and at EAGAIN waits in `poll_readable`
+   ([[sub-kernel-poll]]) and asks again; behind it calls `proc_job_read_behind` ([[sub-kernel-jobctl]]). So no
+   request of a job that can take bytes stands at the server while the job is stopped ([[spec-pty-read]]).
+   `Thread.job_continued` is cleared before each question: a continue after the question ends the next wait, one
+   before it has been seen by the question.
 
 1. **cached-open serve**: the immutable open-time snapshot (no lock, no
    RPC).
@@ -1407,6 +1415,9 @@ the Haul identity cape.)
 2026-10-29 (thread-model C7-0): `dev9p.h` declares two KERNEL_TESTS-only hooks, `dev9p_poll_test_under_lock` and `dev9p_poll_test_lock_held`, which `poll.dev9p_poll_lock_defers_its_walks` uses ([[sub-kernel-ninep-dev9p-poll]]).
 
 ## Tests
+
+`tty_read.*` (kernel/test/test_tty_read.c) runs the terminal's read against a server thread on a real connection, which
+counts the reads that would have stood there: none, but for a caller whom the terminal does not control.
 
 `kernel/test/test_dev9p.c` — 200 registered `dev9p.*` cases over a
 canonical loopback responder: the vtable basics, errno propagation

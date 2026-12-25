@@ -20,7 +20,7 @@ mirrors:
   - "usr/lib/pouch/patches/0068-pouch-thread-directed-kill.patch: pthread_kill of any signal, and raise -> SYS_postnote_tid; pthread_kill with SIGABRT -> snare:abort"
   - "usr/lib/pouch/patches/0069-pouch-usr-notes.patch: SIGUSR1 -> usr1, SIGUSR2 -> usr2, POUCH_NOTE_BIT_USR1 and POUCH_NOTE_BIT_USR2, the sigset map and the dispatcher"
 created: 2026-08-02
-updated: 2026-11-02
+updated: 2026-12-25
 ---
 ## The surface
 
@@ -62,6 +62,7 @@ routinely).
 |---|---|---|
 | `tty:winch` | SIGWINCH | none (informational) |
 | `tty:susp` | SIGTSTP | **stop** — consumed at post time, never queued |
+| `tty:ttin` | SIGTTIN | **stop** — a read of the terminal from the background; consumed at post time, and never posted to an orphaned group |
 | `tty:cont` | SIGCONT | none; the resume is a kernel stop-clear, not a disposition |
 | `tty:quit` | SIGQUIT | terminate |
 | `tty:hup` | SIGHUP | terminate |
@@ -200,7 +201,7 @@ are Linux's aarch64 ones so both boundary-lines pass them through:
 | `snare:fpe` | SIGFPE 8 |
 | `snare:abort` | SIGABRT 6 |
 
-`child_exit`, `tty:winch`, `tty:susp`, `tty:cont` and `sak` cannot kill and
+`child_exit`, `tty:winch`, `tty:susp`, `tty:ttin`, `tty:cont` and `sak` cannot kill and
 carry no signal. docs/ERRORS.md "Exit-status semantics" is the binding table;
 `notes.death_signal_table` pins every row and the rule "a known note kills iff
 it records a signal".
@@ -245,6 +246,7 @@ open class in `0007-pouch-signals.patch`, the tty class in
 | SIGKILL | `kill` | non-catchable; `sigaction()` returns `EINVAL` |
 | SIGQUIT | `tty:quit` | |
 | SIGTSTP | `tty:susp` | |
+| SIGTTIN | `tty:ttin` | the kernel's and the phenotype's; Pouch's table does not have it yet |
 | SIGCONT | `tty:cont` | |
 | SIGWINCH | `tty:winch` | |
 | SIGHUP | `tty:hup` | |

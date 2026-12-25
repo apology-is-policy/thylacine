@@ -107,6 +107,13 @@ int test_probe_lookup(const char *path, const void **blob, size_t *size);
 #define TEST_SCRATCH_MAX 8u
 void *test_scratch(size_t n);
 
+// What a scripted 9P server answers to Tversion, Tattach and Twalk (every walked name
+// is a file with P9_QTPOLL, the first at path 0x10), and a reply that is a header
+// alone. The frame's length, or -1. Bodies in test_dev9p.c.
+int test_p9_handshake_reply(const u8 *req, size_t req_len, u8 type, u16 tag,
+                            u8 *resp, size_t resp_cap);
+int test_p9_header_reply(u8 *resp, size_t cap, u8 type, u16 tag);
+
 // A zeroed heap block for a fixture a kernel thread may still reach after its
 // test returns (the case test_scratch bars): kept for the life of the kernel,
 // as a static would be, at no cost to the image. `slot` is the file's pointer:
