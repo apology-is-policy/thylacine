@@ -13,7 +13,8 @@
 // BAR-mapped virtqueues, ARP, UDP, and the DHCP client state machine) end-to-end
 // through smoltcp (net-2a). net-2b-1 made it a PERSISTENT service (the warden
 // leaves it running on READY, via `lifecycle = persistent`). net-2b-2 stood the
-// /net 9P server up: after the lease, netd posts /srv/net (9P-mode), then runs a
+// /net 9P server up: with the lease, or after a bounded wait for one that does not
+// come, netd posts /srv/net (9P-mode), then runs a
 // combined event loop that multiplexes the 9P server with the smoltcp stack;
 // joey mounts /srv/net at /net so the namespace inherits it. net-2c-1 grew the
 // static skeleton into the live TCP fid state machine (section 3.4):

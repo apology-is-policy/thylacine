@@ -30,7 +30,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-04
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -200,6 +200,11 @@ than deferring. A naive write-everything loop fails the instant the first
 window fills -- which is exactly the bulk transfer these tools exist to
 perform. The pumps wait on a writability signal and retry, one in-flight
 chunk per direction.
+
+**`udp_pump` reads what one datagram carries** (`DATAGRAM`, 1,472 bytes): netd refuses a
+longer one, and the pump of `nc -u` sent 8 KiB at a time and dropped the refusal, so nothing
+left and it ended with 0. A refused datagram ends it with 1; one that a full buffer drops does
+not.
 
 **A refused write ends its own direction alone.** A connection that sends no
 more may still hold what the other side sent before it hung up, so

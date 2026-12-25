@@ -363,7 +363,8 @@ PASS` by name (an absent line passes a no-FAIL check). It keys on netd STARTING,
 never on serving. Two selftests (resident lo, TCP retirement) end netd before it
 posts `/net`, joey treats a missing `/net` as non-fatal, and the banner still
 prints, so a check keyed on serving would skip exactly the deterministic
-failure. [[seam-242-selftest-nonfatal]] (the other selftests proceed after a
+failure. A boot whose joey left its `/net` probes out (`joey: /net probes left out`: no lease
+from QEMU, [[sub-stratum-boot]]) fails too. [[seam-242-selftest-nonfatal]] (the other selftests proceed after a
 FAIL) is narrowed by this capture, not closed.
 
 **The full-pool rung's lines are required by name (2026-11-10).** joey's

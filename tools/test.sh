@@ -447,6 +447,13 @@ case "$result" in
                 echo "==> FAIL: netd is serving /net but never reported its dial-verdict selftest." >&2
                 exit 1
             fi
+            # joey goes on without its /net probes where the network is not QEMU's
+            # or gave no lease. This guest is on QEMU's.
+            if grep -aq 'joey: /net probes left out' "$LOG_FILE"; then
+                echo "==> FAIL: joey left its /net probes out: netd had no lease from QEMU:" >&2
+                grep -aE 'netd: .*(DHCP|lease)' "$LOG_FILE" >&2 || true
+                exit 1
+            fi
         fi
         # The full-pool rung probes netd only where /srv/net is posted, and says
         # NOT PROBED where it is not. A boot where netd served /net and the rung

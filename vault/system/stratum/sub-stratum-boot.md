@@ -12,7 +12,7 @@ locks: []
 abis: []
 design: ["docs/reference/86-pouch-stratumd-boot.md (the 16c design section)"]
 created: 2026-08-02
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Session factory handoff
 
@@ -520,6 +520,10 @@ to `/`, so the services and sessions it starts from then on inherit the disk
 root; its post-pivot spawns name `/bin/<prog>`, which also resolves before the
 pivot. A pre-pivot probe therefore sees `/bin` as its working directory (the
 `coreutil-smoke` `pwd` leg).
+
+**The `/net` probes are for QEMU's network.** They ask for its addresses and are boot-fatal,
+so joey first reads `/net/ipifc/0/status` and leaves them out, with a line that says so, where
+the address is another or there is none (`net_is_qemus`). `tools/test.sh` fails on that line.
 
 **A lean start provisions, and does not insist.** Without the probe ladder,
 `provision_dev_accounts` makes michael and cora on a fresh pool, and a failure there stops the

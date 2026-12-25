@@ -43,7 +43,7 @@ use libthyla_rs::{
 use smoltcp::iface::{
     Config, Interface, PollIngressSingleResult, PollResult, SocketHandle, SocketSet,
 };
-use smoltcp::phy::{ChecksumCapabilities, Device, Loopback, Medium};
+use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Loopback, Medium};
 use smoltcp::socket::{dhcpv4, dns, icmp, tcp, udp};
 use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
 use smoltcp::wire::{
@@ -125,8 +125,10 @@ const UDP_TX_BUF: usize = 4096;
 
 /// Packets a socket may send in one pass over the stack.
 const EGRESS_STEPS: usize = 32;
-/// How long until a card that was full is looked at again.
+/// How long until a card that refused a packet is asked again: twice as long each time as long
+/// as it takes none, up to CARD_STUCK_MS.
 const CARD_FULL_MS: u64 = 1;
+const CARD_STUCK_MS: u64 = 50;
 /// The most frames one pass takes from the network, however fast they come: the programs
 /// and the timers have their turn.
 const INGRESS_STEPS: usize = 64;
@@ -149,8 +151,9 @@ const PROBE: SmolDuration = SmolDuration::from_secs(10);
 /// `/net` wait meanwhile, and the warden gives a start ten seconds.
 pub const FIRST_LEASE_MS: u64 = 5_000;
 const LEASE_POLL_MS: u64 = 10;
-/// A client that refused a lease asks again after this: RFC 2131 3.1.5.
-const LEASE_REFUSED_MS: u64 = 10_000;
+/// How long a question waits for its answer meanwhile. The client's own times are longer than
+/// the start waits, and one lost frame would be a start without a lease.
+const FIRST_LEASE_ASK: SmolDuration = SmolDuration::from_secs(1);
 
 /// The largest `data` chunk a single Tread drains from a socket's rx buffer.
 /// 32 KiB (Weft-0) matches SRV_MSIZE so one Tread moves a full msize payload.
@@ -387,6 +390,8 @@ struct Slot {
     // listen): the listener N re-arms a fresh socket on this endpoint after each
     // accept, so N stays ANNOUNCED for the next call (NET-DESIGN 3.4). TCP only.
     listen_ep: Option<IpListenEndpoint>,
+    // Who is halfway through the handshake with it; connect_deadline_ms is theirs then.
+    caller: Option<IpEndpoint>,
     // The ICMP Echo identifier this slot's socket is bound to (net-3c): an echo
     // request carries it so the matching reply routes back to this slot.
     // Meaningless unless proto == PROTO_ICMP.
@@ -472,6 +477,7 @@ impl Slot {
             remote: None,
             err: None,
             listen_ep: None,
+            caller: None,
             icmp_ident: 0,
             gen: 0,
             lo: false,
@@ -576,7 +582,7 @@ struct PendingConnect {
 const CONNECT_TIMEOUT_MS: u64 = 15_000;
 
 /// How long a caller may be silent halfway through the handshake: it holds the listener's one
-/// socket, and nobody else is heard meanwhile. Our answer goes out three times in this.
+/// socket, and nobody else is heard meanwhile. Our answer goes out six times in this.
 const HALF_OPEN_MS: u64 = 5_000;
 
 /// A held readiness ARM (NET-DESIGN 12.2): a `read(/net/<proto>/N/ready)` without
@@ -774,7 +780,7 @@ pub enum DhcpDelta {
         dns: Option<[u8; 4]>,
     },
     /// The lease has an address this machine cannot have. It is not taken, the one from before
-    /// is given up, and the client asks anew after LEASE_REFUSED_MS.
+    /// is given up, and the client asks anew at its own pace.
     Refused { addr: [u8; 4], prefix: u8 },
     /// The lease was lost (expired / NAK); the address + default route were
     /// cleared and the link marked down until a fresh lease re-applies.
@@ -866,8 +872,6 @@ pub struct Net {
     dhcp: Option<SocketHandle>,
     // Whether this machine may ask for a lease at all.
     leases: bool,
-    // When the client asks again after a lease that was refused.
-    lease_again_ms: Option<u64>,
     // The live interface-config snapshot (net-4c): the lease (or static) facts,
     // surfaced read-only through /net/ipifc/0 + /net/ndb. Kept coherent with the
     // iface by ifc_set_static / ifc_clear.
@@ -878,8 +882,42 @@ pub struct Net {
     lo: Option<LoStack>,
     // The last pass left frames behind.
     behind: bool,
-    // It ended with a card that takes no more.
+    // It ended with a card that takes no more: how long to leave it alone.
+    full: Option<u64>,
+}
+
+/// The card as one pass asks it.
+struct Card<'a, D: ?Sized> {
+    device: &'a mut D,
+    // It took a packet; it refused the last one.
+    took: bool,
     full: bool,
+}
+
+impl<D: Device + ?Sized> Device for Card<'_, D> {
+    type RxToken<'b>
+        = D::RxToken<'b>
+    where
+        Self: 'b;
+    type TxToken<'b>
+        = D::TxToken<'b>
+    where
+        Self: 'b;
+
+    fn receive(&mut self, now: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        self.device.receive(now)
+    }
+
+    fn transmit(&mut self, now: SmolInstant) -> Option<Self::TxToken<'_>> {
+        let token = self.device.transmit(now);
+        self.full = token.is_none();
+        self.took |= token.is_some();
+        token
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        self.device.capabilities()
+    }
 }
 
 impl Net {
@@ -903,10 +941,6 @@ impl Net {
             let server = IpAddress::Ipv4(Ipv4Address::new(d[0], d[1], d[2], d[3]));
             sockets.add(dns::Socket::new(&[server], Vec::new()))
         });
-        if let Some(h) = dhcp {
-            // A new client tells of a lost lease it never had.
-            let _ = sockets.get_mut::<dhcpv4::Socket>(h).poll();
-        }
         Net {
             iface,
             sockets,
@@ -929,11 +963,10 @@ impl Net {
             dns,
             dhcp,
             leases: dhcp.is_some(),
-            lease_again_ms: None,
             ifc,
             lo: None,
             behind: false,
-            full: false,
+            full: None,
         }
     }
 
@@ -945,18 +978,29 @@ impl Net {
         told: impl Fn(&DhcpDelta),
     ) -> bool {
         let until = self.now_ms() + FIRST_LEASE_MS;
-        while self.now_ms() < until {
+        let Some(h) = self.dhcp else {
+            return false;
+        };
+        let client = self.sockets.get_mut::<dhcpv4::Socket>(h);
+        let usual = client.get_retry_config();
+        let mut soon = usual;
+        soon.discover_timeout = FIRST_LEASE_ASK;
+        soon.initial_request_timeout = FIRST_LEASE_ASK;
+        client.set_retry_config(soon);
+        let mut leased = false;
+        while !leased && self.now_ms() < until {
             self.poll(device);
             let delta = self.poll_dhcp();
             told(&delta);
-            if matches!(delta, DhcpDelta::Renewed { .. }) {
-                return true;
-            }
-            if !self.behind {
+            leased = matches!(delta, DhcpDelta::Renewed { .. });
+            if !leased && !self.behind {
                 let _ = sleep(Duration::from_millis(LEASE_POLL_MS));
             }
         }
-        false
+        self.sockets
+            .get_mut::<dhcpv4::Socket>(h)
+            .set_retry_config(usual);
+        leased
     }
 
     /// Drain + apply the DHCP socket's pending event, at the start and each
@@ -972,14 +1016,6 @@ impl Net {
             Some(h) => h,
             None => return DhcpDelta::None,
         };
-        if let Some(at) = self.lease_again_ms {
-            if self.now_ms() < at {
-                return DhcpDelta::None;
-            }
-            self.dhcp_renew();
-            // The end of the lease that was refused, which nobody had.
-            let _ = self.sockets.get_mut::<dhcpv4::Socket>(h).poll();
-        }
         let ev = self.sockets.get_mut::<dhcpv4::Socket>(h).poll();
         match ev {
             Some(dhcpv4::Event::Configured(cfg)) if is_ours(cfg.address) => {
@@ -1017,22 +1053,35 @@ impl Net {
                 // The client knows only the new lease: nobody would tell of the end of the one
                 // from before.
                 self.lease_gone();
-                self.lease_again_ms = Some(self.now_ms() + LEASE_REFUSED_MS);
+                self.sockets.get_mut::<dhcpv4::Socket>(h).restart();
                 DhcpDelta::Refused { addr, prefix }
             }
             Some(dhcpv4::Event::Deconfigured) => {
                 // Lease lost (expired / NAK). smoltcp re-DISCOVERs and a fresh
-                // Configured re-applies above.
-                self.lease_gone();
-                DhcpDelta::Lost
+                // Configured re-applies above. One that was refused, or was over
+                // before anybody had it, is no loss.
+                if self.lease_gone() {
+                    DhcpDelta::Lost
+                } else {
+                    DhcpDelta::None
+                }
             }
             None => DhcpDelta::None,
         }
     }
 
+    /// Give up the address of a lease; whether there was one. One set by hand stays.
+    fn lease_gone(&mut self) -> bool {
+        let had = self.ifc.up && self.ifc.dynamic;
+        if had {
+            self.address_gone();
+        }
+        had
+    }
+
     /// Drop the address + default route and mark the link down. ifc.dns is left intact (a
     /// numeric path is unaffected); the resolver socket keeps its server.
-    fn lease_gone(&mut self) {
+    fn address_gone(&mut self) {
         self.iface.update_ip_addrs(|a| a.clear());
         let _ = self.iface.routes_mut().remove_default_ipv4_route();
         self.ifc.up = false;
@@ -1067,13 +1116,10 @@ impl Net {
     /// An address set by hand stays until there is a lease. Returns false on a
     /// machine that asks for none (the selftests).
     pub fn dhcp_renew(&mut self) -> bool {
-        self.lease_again_ms = None;
         match self.dhcp {
             Some(h) => self.sockets.get_mut::<dhcpv4::Socket>(h).reset(),
             None if self.leases => {
-                let mut client = dhcpv4::Socket::new();
-                let _ = client.poll(); // see `new`
-                self.dhcp = Some(self.sockets.add(client));
+                self.dhcp = Some(self.sockets.add(dhcpv4::Socket::new()));
             }
             None => return false,
         }
@@ -1389,19 +1435,23 @@ impl Net {
         let (Some(h), Some(ep)) = (self.slot_socket(n), self.slots[i].listen_ep) else {
             return;
         };
-        let deadline = self.slots[i].connect_deadline_ms;
+        let before = (self.slots[i].caller, self.slots[i].connect_deadline_ms);
         let socket = self.set_mut(n).get_mut::<tcp::Socket>(h);
         let half = socket.state() == tcp::State::SynReceived;
-        if half && deadline != 0 && now >= deadline {
+        // One may be gone and the next be here since the last look.
+        let (mut caller, mut deadline) = match socket.remote_endpoint().filter(|_| half) {
+            None => (None, 0),
+            who if who == before.0 => before,
+            who => (who, now + HALF_OPEN_MS),
+        };
+        if half && now >= deadline {
             // The reset is not sent: the caller is not there to hear it.
             socket.abort();
             let _ = socket.listen(ep);
+            (caller, deadline) = (None, 0);
         }
-        self.slots[i].connect_deadline_ms = match deadline {
-            0 if half => now + HALF_OPEN_MS,
-            d if half && now < d => d,
-            _ => 0,
-        };
+        self.slots[i].caller = caller;
+        self.slots[i].connect_deadline_ms = deadline;
     }
 
     /// Service the stack once: TX flush + RX drain across every socket. Called
@@ -1428,10 +1478,18 @@ impl Net {
             }
         }
         // One step sends one packet a socket.
+        let mut card = Card {
+            device,
+            took: false,
+            full: false,
+        };
         let sent_all = (0..EGRESS_STEPS)
-            .any(|_| self.iface.poll_egress(ts, device, &mut self.sockets) == PollResult::None);
+            .any(|_| self.iface.poll_egress(ts, &mut card, &mut self.sockets) == PollResult::None);
         self.behind |= !sent_all;
-        self.full = device.transmit(ts).is_none();
+        self.full = card.full.then(|| match self.full {
+            Some(ms) if !card.took => (2 * ms).min(CARD_STUCK_MS),
+            _ => CARD_FULL_MS,
+        });
         // Service the resident loopback stack on its own device/iface/set
         // (net-8a). Disjoint fields of `lo`, so no aliasing with the NIC poll.
         if let Some(lo) = self.lo.as_mut() {
@@ -1441,13 +1499,13 @@ impl Net {
     }
 
     /// How soon the stack wants its next pass, whatever else there is to wait for: at once if
-    /// this one left frames behind, soon if the card was full. What a full card held up is no
-    /// timer of the stack's: it counts as sent for this pass.
+    /// this one left frames behind, soon if the card refused some. What it refused is no timer
+    /// of the stack's: it counts as sent for this pass.
     pub fn hurry_ms(&self) -> Option<u64> {
-        match (self.behind, self.full) {
-            (true, _) => Some(0),
-            (false, true) => Some(CARD_FULL_MS),
-            _ => None,
+        if self.behind {
+            Some(0)
+        } else {
+            self.full
         }
     }
 
@@ -1769,6 +1827,7 @@ impl Net {
             remote: None,
             err: None,
             listen_ep: None,
+            caller: None,
             icmp_ident: 0,
             gen,
             lo: false,
@@ -1806,6 +1865,7 @@ impl Net {
             remote: None,
             err: None,
             listen_ep: None,
+            caller: None,
             icmp_ident: 0,
             gen,
             lo: false,
@@ -1852,6 +1912,7 @@ impl Net {
             remote: None,
             err: None,
             listen_ep: None,
+            caller: None,
             icmp_ident: ident,
             gen,
             lo: false,
@@ -2161,7 +2222,7 @@ impl Net {
     /// Clear the interface address + default route (the `remove`/`unbind` verb).
     fn ifc_clear(&mut self) {
         self.dhcp_stop();
-        self.lease_gone();
+        self.address_gone();
         self.ifc.gw = None;
         self.ifc.dynamic = false;
     }
@@ -2355,6 +2416,8 @@ impl Net {
             if s.dial == Dial::InFlight {
                 s.dial = Dial::None;
             }
+            // Nor is it announced any more: what it dials next is a dial.
+            s.listen_ep = None;
         }
         let h = match self.slot_socket(n) {
             Some(h) => h,
@@ -2539,6 +2602,7 @@ impl Net {
             remote: re.map(endpoint_octets),
             err: None,
             listen_ep: None,
+            caller: None,
             icmp_ident: 0,
             gen: mgen,
             lo: nlo,

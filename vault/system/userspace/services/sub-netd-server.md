@@ -267,8 +267,10 @@ deferred-open path.
 
 **A caller that falls silent halfway** holds the listener's one socket, and nobody else is
 heard meanwhile: one SYN from an address nobody has closed a port for good. The same sweep
-gives such a caller `HALF_OPEN_MS` (5 s, in which our answer goes out three times) and then
-listens anew (`sweep_silent_caller`). An established call that waits for its accept is not
+gives such a caller `HALF_OPEN_MS` (5 s, in which our answer goes out six times) and then
+listens anew (`sweep_silent_caller`). The time is the caller's (`Slot.caller`), because one
+can go and the next come between two sweeps. A `hangup` ends the announcement, so that a
+dial on the same conversation has a dial's deadline. An established call that waits for its accept is not
 half open, however long it waits.
 
 **The dial verdict (2026-09-24).** `Slot.dial` records how an outbound dial

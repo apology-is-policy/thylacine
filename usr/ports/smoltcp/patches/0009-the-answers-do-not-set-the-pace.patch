@@ -1,0 +1,91 @@
+What a DHCP server answers does not set the pace of the questions.
+
+A NAK, a lease that ends as soon as it is given (0 seconds), and a server that offers and then
+falls silent sent the client back to its first question, due at once: a DISCOVER for every
+answer, as often as the program looks. Now one goes no sooner than `discover_timeout` after the
+one before. `restart` is that for a lease its user does not take; `reset`, for a link that came
+back or a person who asks, is due at once as before.
+
+0.14.0 is the same.
+
+--- a/src/socket/dhcpv4.rs	2026-12-25 08:17:20
++++ b/src/socket/dhcpv4.rs	2026-12-25 08:17:27
+@@ -164,6 +164,9 @@
+     max_lease_duration: Option<Duration>,
+ 
+     retry_config: RetryConfig,
++
++    /// When the last DISCOVER went.
++    asked_at: Option<Instant>,
+ 
+     /// Ignore NAKs.
+     ignore_naks: bool,
+@@ -205,6 +208,7 @@
+             transaction_id: 1,
+             max_lease_duration: None,
+             retry_config: RetryConfig::default(),
++            asked_at: None,
+             ignore_naks: false,
+             outgoing_options: &[],
+             parameter_request_list: None,
+@@ -401,7 +405,7 @@
+             }
+             (ClientState::Requesting(_), DhcpMessageType::Nak) => {
+                 if !self.ignore_naks {
+-                    self.reset();
++                    self.restart();
+                 }
+             }
+             (ClientState::Renewing(state), DhcpMessageType::Ack) => {
+@@ -432,7 +436,7 @@
+             }
+             (ClientState::Renewing(_), DhcpMessageType::Nak) => {
+                 if !self.ignore_naks {
+-                    self.reset();
++                    self.restart();
+                 }
+             }
+             _ => {
+@@ -633,6 +637,7 @@
+ 
+                 // Update state AFTER the packet has been successfully sent.
+                 state.retry_at = cx.now() + self.retry_config.discover_timeout;
++                self.asked_at = Some(cx.now());
+                 self.transaction_id = next_transaction_id;
+                 Ok(())
+             }
+@@ -643,7 +648,7 @@
+ 
+                 if state.retry >= self.retry_config.request_retries {
+                     net_debug!("DHCP request retries exceeded, restarting discovery");
+-                    self.reset();
++                    self.restart();
+                     return Ok(());
+                 }
+ 
+@@ -671,7 +676,7 @@
+                 let now = cx.now();
+                 if state.expires_at <= now {
+                     net_debug!("DHCP lease expired");
+-                    self.reset();
++                    self.restart();
+                     // return Ok so we get polled again
+                     return Ok(());
+                 }
+@@ -736,6 +741,16 @@
+         });
+     }
+ 
++    /// The same for a lease that ended, was denied or cannot be used: the next DISCOVER goes no
++    /// sooner than `discover_timeout` after the last, whatever a server answers.
++    pub fn restart(&mut self) {
++        self.reset();
++        if let (ClientState::Discovering(state), Some(asked_at)) = (&mut self.state, self.asked_at)
++        {
++            state.retry_at = asked_at + self.retry_config.discover_timeout;
++        }
++    }
++
+     /// Query the socket for configuration changes.
+     ///
+     /// The socket has an internal "configuration changed" flag. If

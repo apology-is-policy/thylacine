@@ -63,6 +63,7 @@ The two transports present the same method set deliberately, so a consumer is
 written once. The PCI file states that it mirrors the MMIO file line for line
 and that the only divergences are register access, queue notification and
 interrupt acknowledgement.
+`can_send` is the PCI file's alone: netd, its one caller, runs on that transport.
 
 ## Mechanism
 

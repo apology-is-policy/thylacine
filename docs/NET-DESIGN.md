@@ -287,10 +287,11 @@ Two config sources, both native libthyla-rs tools:
 - **DHCP client** — smoltcp ships a DHCPv4 client; netd drives it on an
   interface marked dynamic, writing the leased address into `ipifc` and the
   resolver into `ndb`/`dns`. A `dhcpctl`-style native tool starts/stops it.
-  A start waits five seconds for the first lease and then serves `/net` without
-  one, and the client goes on asking (2026-12-25; netd ended before). A lease of
-  an address this machine cannot have is refused, said so on the console, and
-  asked for anew after ten seconds. `ipifc`'s `add` and `remove` end the client,
+  A start waits five seconds for the first lease, asks once a second meanwhile,
+  and then serves `/net` without one, and the client goes on asking (2026-12-25;
+  netd ended before). A lease of an address this machine cannot have is refused
+  and said so on the console. Whatever a server answers, two questions for a
+  lease are ten seconds apart. `ipifc`'s `add` and `remove` end the client,
   so that no lease changes what somebody set by hand; `renew` starts it again.
 
 QEMU user-mode networking (`slirp`, the default dev loop) hands out a lease via

@@ -101,7 +101,10 @@ that a stranger's packet brings one at most.
 **A pass has an end.** `Net::poll` takes at most `INGRESS_STEPS` (64) frames from the card
 and sends at most `EGRESS_STEPS` (32) packets a socket. `Net::hurry_ms` says how soon the
 next one is due whatever else there is to wait for: at once when there may be more, after
-1 ms when the card was full, for what a full card held up is no timer of the stack's. The
+1 ms when the card refused a packet, for what it refused is no timer of the stack's. The
+refusal is noted where it happens (`Card`, around the device for the egress of a pass): a
+card asked afterwards may have room again, and what is left would wait for the next timer.
+A card that takes nothing more is asked after 2, 4 and at most 50 ms (`CARD_STUCK_MS`). The
 loop serves the programs in between. Until 2026-12-25 a pass went on while frames came, so
 whoever sent them faster than netd took them kept every program waiting.
 
@@ -123,9 +126,15 @@ client; the next `poll_dhcp` re-applies the result.
 **A lease this machine cannot take** (`server::is_ours`: its address is no one
 machine's, or is the network's own) is refused and said so on the console. The address
 from before is given up with it, because the client knows only the new lease and nobody
-would tell of the old one's end, and after `LEASE_REFUSED_MS` (10 s, RFC 2131 3.1.5) the
-client asks anew. A router packets cannot go by (`server::is_gate`) is dropped from an
+would tell of the old one's end, and the client asks anew. An address set by hand is no
+lease's and stays (`lease_gone`), here and when a lease ends. A router packets cannot go by (`server::is_gate`) is dropped from an
 otherwise good lease: smoltcp panics at the first packet for one that is no host.
+
+**No answer sets the pace of the questions** (smoltcp patch 0009). After a NAK, a refusal
+or the end of a lease the next DISCOVER goes no sooner than the client's `discover_timeout`
+(10 s) after the last one. Before, a server that offered and then said no, or gave leases of
+0 seconds, had an answer to every question and a question for every answer. `renew` by hand
+is due at once.
 
 **An address set by hand ends the client** (`dhcp_stop`, by `add` and `remove`): it stays
 until somebody writes `renew`, which makes a new one. Before, the end of a lease from
@@ -255,7 +264,10 @@ The serve loop is the whole concurrency story:
   `MAY_POST_SERVICE`) means no READY — the warden logs gave-up and the
   box boots without `/net`, never with a half-up netd.
 - **Bounded bring-up**: the wait for a lease ends by the clock, each pass in it is
-  bounded like any other, and a boot without a lease serves.
+  bounded like any other, and a boot without a lease serves. The client asks once a second
+  in it (`FIRST_LEASE_ASK`): its own ten seconds are more than the start waits, and one lost
+  frame would be a start without a lease. joey leaves its `/net` probes out where the
+  address is not the one QEMU gives, and `tools/test.sh` fails such a boot.
 
 ## Error paths
 
