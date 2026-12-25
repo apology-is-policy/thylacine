@@ -9,18 +9,20 @@ struct pollfd { int fd; short events, revents; };
 struct registry_login_probe { long pid, input, output; };
 
 enum world { WHOLE, NOISY, BYTEWISE, STATIC, SHARED, MISPAID, TWICE, UNCOUNTED, MOVED, ENDLESS, KEPT, HALF_KEPT,
-             STUCK, CROSSED, MUTE, HUNG_UP, NO_ROOM, NO_ROOM_0, GARBLED, MUTE_AFTER, WORLDS };
+             STUCK, CROSSED, UNREAPED, MUTE, HUNG_UP, NO_ROOM, NO_ROOM_0, GARBLED, MUTE_AFTER, WORLDS };
 static enum world g_world;
 static struct { long account, taken; char out[1024]; size_t len, at; int gone; } g_s[4];
 static long g_left;
-static int g_logged_out;
+static int g_logged_out, g_sweeps;
+static long g_unreaped;
 static char g_said[1024];
 
 static long t_putstr(const char *s) { strncat(g_said, s, sizeof(g_said) - strlen(g_said) - 1); return 0; }
 static const char *itoa_dec(long v, char *buf, size_t n) { snprintf(buf, n, "%ld", v); return buf; }
 static void says(int i, const char *s) {
     size_t n = strlen(s);
-    if (g_s[i].at == g_s[i].len) g_s[i].at = g_s[i].len = 0;
+    memmove(g_s[i].out, g_s[i].out + g_s[i].at, g_s[i].len - g_s[i].at);
+    g_s[i].len -= g_s[i].at; g_s[i].at = 0;
     if (g_s[i].len + n > sizeof(g_s[i].out)) abort();
     memcpy(g_s[i].out + g_s[i].len, s, n); g_s[i].len += n;
 }
@@ -66,11 +68,18 @@ static long t_read(long fd, unsigned char *buf, size_t n) {
     memcpy(buf, g_s[fd].out + g_s[fd].at, n); g_s[fd].at += n;
     return (long)n;
 }
+static void reap_adopted_orphans(void) {
+    if (g_world == UNREAPED || !g_logged_out || --g_sweeps) return;
+    g_left += g_unreaped;
+}
 static int registry_probe_finish(struct registry_login_probe *p) {
     int i = (int)p->input;
     if (g_s[i].gone) abort();
     g_s[i].gone = g_logged_out = 1;
-    if (g_world != KEPT) g_left += g_world == HALF_KEPT ? g_s[i].taken / 2 : g_s[i].taken;
+    /* What was set aside comes back at once, what the program held when it has been waited for. */
+    if (g_world != KEPT) g_left += g_s[i].taken / 2;
+    g_unreaped = g_world == KEPT || g_world == HALF_KEPT ? 0 : g_s[i].taken - g_s[i].taken / 2;
+    g_sweeps = g_world == BYTEWISE ? 4 : 1;
     if (g_world == NOISY) g_left -= 24 * 1024;
     if (g_world == CROSSED) g_s[0].taken += 64 * 1024;
     return g_world == STUCK ? -1 : 0;
@@ -107,6 +116,7 @@ int main(void) {
     world(ENDLESS, "the machine has not less, KiB, 0\n");
     world(KEPT, "a logout gave back KiB, 0\n");
     world(HALF_KEPT, "a logout gave back KiB, 70086\n");
+    world(UNREAPED, "a logout gave back KiB, 70086\n");
     world(STUCK, "the logout of session, 1\n");
     world(CROSSED, "another's logout changed an account by KiB, 65536\n");
     world(MUTE, "no word from session, 2\n");

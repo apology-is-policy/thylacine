@@ -3953,6 +3953,7 @@ static int registry_probe_finish(struct registry_login_probe *p) {
 // Users' memory, side by side (SHARED-MEMORY-ACCOUNTING 20). What `capacity-probe` says of the
 // account that a session is on, in KiB.
 struct session_memory { long account, taken, left; };
+static void reap_adopted_orphans(void);
 #define SESSION_SLACK_KIB 8192L     // what a session at rest may take or give back meanwhile
 #define MACHINE_SLACK_KIB 32768L    // and the whole machine, whose file cache is in the same pool
 // Runs `command` in the session, and reads the line that starts with `says` and three numbers.
@@ -4025,9 +4026,15 @@ static int sessions_beside_each_other(struct registry_login_probe *ps) {
     long gone = was[2].left - now[2].left;
     if (gone < takes[0] + takes[1] - MACHINE_SLACK_KIB) return sessions_failed("the machine has not less, KiB", gone);
     if (registry_probe_finish(&ps[1])) return sessions_failed("the logout of session", 1);
-    if (session_memory(&ps[2], ask, session, &m)) return sessions_failed("no word after a logout from session", 2);
-    long back = m.left - now[2].left;
-    if (back < takes[1] - MACHINE_SLACK_KIB) return sessions_failed("a logout gave back KiB", back);
+    // The program that held it ends with the session, and its memory goes when init waits for it, as
+    // wait_session does while a session runs. It can still be on its way.
+    for (int looks = 0;; looks++) {
+        reap_adopted_orphans();
+        if (session_memory(&ps[2], ask, session, &m)) return sessions_failed("no word after a logout from session", 2);
+        long back = m.left - now[2].left;
+        if (back >= takes[1] - MACHINE_SLACK_KIB) break;
+        if (looks == 100) return sessions_failed("a logout gave back KiB", back);
+    }
     if (session_memory(&ps[0], ask, session, &m)) return sessions_failed("no word after a logout from session", 0);
     long off = m.taken - now[0].taken;
     if (off < -SESSION_SLACK_KIB || off > SESSION_SLACK_KIB)

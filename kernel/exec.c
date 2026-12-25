@@ -1740,8 +1740,11 @@ int exec_setup_from_spoor(struct Proc *p, struct Spoor *exe, size_t exe_size,
         // here, and all three answer a failure with a bare exits("fail-exec")
         // -- so without this the parent sees a healthy positive pid and a child
         // that exited 1 having executed nothing, with no log line naming it.
-        // exec_load_into has already said WHY; this says WHO.
-        exec_report_fail("load failed, terminating pid", (u64)p->pid);
+        // exec_load_into has already said WHY, but for a refusal of memory, which
+        // leaves it from a dozen places as the one errno; this says WHO.
+        exec_report_fail(rc == -(int)T_E_NOMEM
+                             ? "no memory (its account, its budget or the pool), terminating pid"
+                             : "load failed, terminating pid", (u64)p->pid);
         return -1;
     }
 

@@ -32,7 +32,9 @@ sets 64 aside, michael's first 32 and 32, by `capacity-probe hold`. Each amount
 has to be on the account of the session that took it and on no other, and to be
 missing from the machine. cora logs out with the program still holding, which
 the end of the session ends: the machine has to have that back, and michael's
-account to be as it was. Boot-fatal (`joey: sessions beside each other FAILED:`
+account to be as it was. A dead program's memory goes when its parent waits for
+it, so joey sweeps its orphans before each look, as `wait_session` does at
+once in service (S29-526). Boot-fatal (`joey: sessions beside each other FAILED:`
 and what). A session at rest may move by 8 MiB meanwhile and the machine by 32,
 since the file cache is in the same pool; neither figure is measured yet. The
 look runs over mocked logins in `tools/test-joey-sessions.py`, a broken world

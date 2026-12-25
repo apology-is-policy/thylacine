@@ -1029,6 +1029,11 @@ fn account_control_legs(pool: u64) -> i64 {
     if rc != -EINVAL {
         return fail_rc("account-child-flags", rc, EINVAL);
     }
+    // Programs are born on this account below, and a limit binds what one takes to be loaded.
+    let rc = t_account_set_limits(hi, made, &[ACCOUNT_LIMIT_NONE; ACCOUNT_CLASSES]);
+    if rc != 0 {
+        return fail_rc("account-set-back", rc, 0);
+    }
     ok("account-limits");
 
     // Subdivision: a child under a child pays its parent, and hands the page back.

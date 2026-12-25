@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/EXEC-LOAD-DESIGN.md", "docs/ARCHITECTURE.md", "docs/LINEAGE.md"]
 created: 2026-08-03
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -651,6 +651,10 @@ synthetic file with no filesystem behind it.
 
 `exec_report_fail` / `exec_say` emit ONE `cons_diag_line` unit each, under a
 single global cap (`EXEC_FAIL_MAX_REPORTS`), spent only on a line that landed.
+A refusal of memory has no line of its own where it happens. `exec_setup_from_spoor`'s
+last line, the one with the pid, says it then: `no memory (its account, its budget or
+the pool), terminating pid`, in place of `load failed` (S29-525: a program born under an
+account with a limit of one page ended without a reason given).
 
 Two things about that are load-bearing:
 
