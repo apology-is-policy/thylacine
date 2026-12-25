@@ -281,9 +281,9 @@ The readlink path is two functions, so the suite drives the core without EL0:
   user-half addresses (the getdents64 P0 class). The phenotype's readlinkat
   answers as it did before the split.
 
-The readlink entry holds three SYS_OPEN_PATH_MAX + 1 buffers on its 16 KiB
-kernel stack (the path scratch, the target, the core's cwd join), the depth
-the phenotype's readlinkat already had. Tests: `sys_stat.lstat_readlink_for_proc`
+The readlink entry holds two SYS_OPEN_PATH_MAX + 1 buffers on its 16 KiB
+kernel stack (the path scratch, the core's cwd join); the target is the
+call's own memory (`proc_call_alloc`). Tests: `sys_stat.lstat_readlink_for_proc`
 (test_stalk, the cores over the D-1 symlink fixture) and
 `syscall.dispatch_symlink_reads` (both numbers reach their handlers).
 
@@ -292,6 +292,17 @@ sends a relative path with the `FROM_ROOT` sentinel to `sys_resolve_in_cwd` (noi
 joins it to the cwd and comes back with an absolute one. The joined path is a KiB of the kernel
 stack with the whole resolution below it; an absolute path, and the open leg of a create, which
 has joined already, do without. It is entered once, since what it hands back begins with '/'.
+
+**What lies on the stack above a resolution (2026-12-25).** A path is a KiB, and a resolution
+with a 9P client under it takes up to seven. So:
+
+- `viv_linux_dispatch` is out of line, and the Linux calls that take a path (`openat`,
+  `newfstatat`, `faccessat`, `fchmodat`, `readlinkat`, `utimensat`) keep its copy in functions of
+  their own (`viv_open_path` and its neighbours). A buffer in `viv_tier2` lay under every call of
+  either ABI, since the compiler gives a function one frame for all its cases.
+- An `execve`'s path, a relative program name's join, a link's target and the join of an entry
+  to remove are the call's own memory, counted on the Proc; without it the call answers
+  `-T_E_NOMEM` before it has done anything.
 
 ## The sync create chokepoint: session ends, the created mode, SYS_UMASK (2026-10-19, B-3e M7 + M8)
 

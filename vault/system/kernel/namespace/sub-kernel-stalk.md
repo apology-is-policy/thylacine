@@ -830,10 +830,13 @@ the open's wait then takes it. Test: `stalk.open_is_the_only_interruptible_step`
 
 None persistent. Per call: `struct Spoor *trail[STALK_MAX_DEPTH]` (40
 pointers), `char namebuf[SYS_WALK_OPEN_NAME_MAX + 1]` per component, and
-the POUNCE run arrays (`names`/`lens`/`ends[16]` + `struct t_stat sts[16]`
-≈ 1.6 KiB), and `struct stalk_anchors` (three `u64` masks + 40 `u16`
+`struct stalk_anchors` (three `u64` masks + 40 `u16`
 logical offsets = 104 B, the served-link anchor record) — all on the 16 KiB
-kernel stack. `stalk_landed` adds a `struct stalk_name` on its own frame (40
+kernel stack. The POUNCE run (`struct stalk_run`: `names`/`lens`/`ends[16]` +
+`struct t_stat sts[16]`, 1.8 KiB) is not: every crossing, link and 9P call of a
+resolution would lie below it. The first batched run takes it (`proc_call_alloc`,
+counted on the Proc), each way out gives it back, and without memory for it the
+path is walked one name at a time, which refuses nothing. `stalk_landed` adds a `struct stalk_name` on its own frame (40
 `u16` ends + the caller's buffer pointer, ~104 B); the name buffer is the
 caller's. Symlink expansion allocates a
 `struct stalk_expand` on demand (two call pages of the walking thread's Proc, [[inv-i32]]; the double path buffer it flips
