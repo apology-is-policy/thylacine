@@ -390,6 +390,15 @@ static int net_is_gone(const char *proto, const unsigned char *num, long nlen) {
     (void)t_close(d);
     return 0;
 }
+
+// Is /net on QEMU's own network? Its numbers are what the /net probe ladder asks for.
+static int net_is_qemus(void) {
+    unsigned char st[256];
+    long fd = t_open(T_WALK_OPEN_FROM_ROOT, "/net/ipifc/0/status", 19, T_OREAD);
+    long n = (fd >= 0) ? t_read(fd, st, sizeof(st)) : -1;
+    if (fd >= 0) (void)t_close(fd);
+    return n > 0 && mem_contains(st, (size_t)n, "addr 10.0.2.15/", 15);
+}
 #endif
 
 // =============================================================================
@@ -10786,6 +10795,13 @@ static int joey_main(void) {
                     (void)t_close(net_root);
                     t_putstr("joey: net-2c-1 /net mounted (netd 9P server)\n");
 #if THYLA_BOOT_PROBES
+                    // On another network, or before there is a lease, the ladder has
+                    // nothing to say about netd, and the box goes on. tools/test.sh,
+                    // whose guest is on QEMU's, takes this line for a failure.
+                    if (!net_is_qemus()) {
+                        t_putstr("joey: /net probes left out: no address from QEMU's network\n");
+                        goto net_probes_done;
+                    }
                     // net-2c-2: exercise the /net/tcp clone fid state machine
                     // (section 3.4) end-to-end -- the clone/N machine + Treaddir
                     // (net-2c-1) PLUS the live connect/endpoint path (net-2c-2),
@@ -11937,6 +11953,7 @@ static int joey_main(void) {
    both compiled them and would have run them. Five of them call helpers that
    only exist inside this gate, which is why THYLA_BOOT_PROBES=OFF stopped
    building at all. APPEND NEW /net PROBES ABOVE THIS LINE. */
+                    net_probes_done:;
 #endif /* THYLA_BOOT_PROBES (the /net probe ladder) */
                 } else {
                     t_putstr("joey: net-2c-1 /srv/net absent -- /net not mounted (netd down?)\n");

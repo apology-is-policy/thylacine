@@ -1,0 +1,221 @@
+What a DHCP server answers does not set the pace of the questions.
+
+A NAK, a lease that ends as soon as it is given (0 seconds), and a server that offers and then
+falls silent sent the client back to its first question, due at once: a DISCOVER for every
+answer, as often as the program looks. Now one goes no sooner than `discover_timeout` after the
+one before. `restart` is that for a lease its user does not take; `reset`, for a link that came
+back or a person who asks, is due at once as before.
+
+Two answers did the same to the REQUEST. An OFFER with the number of the last question was taken
+though no DISCOVER had gone: it is none now. And a lease said when it is to be renewed, at once
+if it liked: not sooner than ten seconds after it was given now, or half of a shorter lease.
+
+Nor is an ACK or a NAK an answer while no REQUEST stands. The number of the first one was
+broadcast, and until the renewal, half a lease later, whoever had heard it could end the lease or
+put another in its place.
+
+A DISCOVER that is sent again keeps its number, and so does the REQUEST after an OFFER (RFC 2131,
+4.1). With a new one each time, the answers of a server that needs longer than the pause between
+two never fitted the last question.
+
+0.14.0 is the same.
+
+--- a/src/socket/dhcpv4.rs	2026-12-25 08:59:18
++++ b/src/socket/dhcpv4.rs	2026-12-25 09:24:02
+@@ -19,6 +19,10 @@
+ 
+ const DEFAULT_LEASE_DURATION: Duration = Duration::from_secs(120);
+ 
++/// A lease is not renewed sooner than this after it was given, or half of a shorter lease,
++/// whatever the server says.
++const MIN_RENEW_DURATION: Duration = Duration::from_secs(10);
++
+ const DEFAULT_PARAMETER_REQUEST_LIST: &[u8] = &[
+     dhcpv4_field::OPT_SUBNET_MASK,
+     dhcpv4_field::OPT_ROUTER,
+@@ -59,6 +63,8 @@
+ struct DiscoverState {
+     /// When to send next request
+     retry_at: Instant,
++    /// Whether one was sent: without it an OFFER answers nothing.
++    asked: bool,
+ }
+ 
+ #[derive(Debug)]
+@@ -80,6 +86,9 @@
+     /// Active network config
+     config: Config<'static>,
+ 
++    /// Whether a REQUEST stands: without it an ACK or a NAK answers nothing.
++    asked: bool,
++
+     /// Renew timer. When reached, we will start attempting
+     /// to renew this lease with the DHCP server.
+     ///
+@@ -165,6 +174,9 @@
+ 
+     retry_config: RetryConfig,
+ 
++    /// When the last DISCOVER went.
++    asked_at: Option<Instant>,
++
+     /// Ignore NAKs.
+     ignore_naks: bool,
+ 
+@@ -200,11 +212,13 @@
+         Socket {
+             state: ClientState::Discovering(DiscoverState {
+                 retry_at: Instant::from_millis(0),
++                asked: false,
+             }),
+             config_changed: true,
+             transaction_id: 1,
+             max_lease_duration: None,
+             retry_config: RetryConfig::default(),
++            asked_at: None,
+             ignore_naks: false,
+             outgoing_options: &[],
+             parameter_request_list: None,
+@@ -369,7 +383,11 @@
+         }
+ 
+         match (&mut self.state, dhcp_repr.message_type) {
+-            (ClientState::Discovering(_state), DhcpMessageType::Offer) => {
++            (ClientState::Discovering(state), DhcpMessageType::Offer) => {
++                if !state.asked {
++                    net_debug!("DHCP ignoring OFFER because there was no DISCOVER");
++                    return;
++                }
+                 if !dhcp_repr.your_ip.x_is_unicast() {
+                     net_debug!("DHCP ignoring OFFER because your_ip is not unicast");
+                     return;
+@@ -391,6 +409,7 @@
+                 {
+                     self.state = ClientState::Renewing(RenewState {
+                         config,
++                        asked: false,
+                         renew_at,
+                         rebind_at,
+                         expires_at,
+@@ -401,9 +420,15 @@
+             }
+             (ClientState::Requesting(_), DhcpMessageType::Nak) => {
+                 if !self.ignore_naks {
+-                    self.reset();
++                    self.restart();
+                 }
+             }
++            (
++                ClientState::Renewing(RenewState { asked: false, .. }),
++                DhcpMessageType::Ack | DhcpMessageType::Nak,
++            ) => {
++                net_debug!("DHCP ignoring an answer because there was no REQUEST");
++            }
+             (ClientState::Renewing(state), DhcpMessageType::Ack) => {
+                 if let Some((config, renew_at, rebind_at, expires_at)) = Self::parse_ack(
+                     cx.now(),
+@@ -411,6 +436,7 @@
+                     self.max_lease_duration,
+                     state.config.server,
+                 ) {
++                    state.asked = false;
+                     state.renew_at = renew_at;
+                     state.rebind_at = rebind_at;
+                     state.rebinding = false;
+@@ -432,7 +458,7 @@
+             }
+             (ClientState::Renewing(_), DhcpMessageType::Nak) => {
+                 if !self.ignore_naks {
+-                    self.reset();
++                    self.restart();
+                 }
+             }
+             _ => {
+@@ -541,6 +567,8 @@
+             // Neither is given, or they are not in the order T1 < T2 < lease.
+             _ => (lease_duration / 2, lease_duration * 7 / 8),
+         };
++        let renew_duration = renew_duration.max(MIN_RENEW_DURATION.min(lease_duration / 2));
++        let rebind_duration = rebind_duration.max(renew_duration);
+         let renew_at = now + renew_duration;
+         let rebind_at = now + rebind_duration;
+         let expires_at = now + lease_duration;
+@@ -574,7 +602,13 @@
+ 
+         // We don't directly modify self.transaction_id because sending the packet
+         // may fail. We only want to update state after successfully sending.
+-        let next_transaction_id = Self::random_transaction_id(cx);
++        // One that is sent again while there is no lease keeps its number, so a server may take
++        // longer than a timeout.
++        let next_transaction_id = match &self.state {
++            ClientState::Discovering(state) if state.asked => self.transaction_id,
++            ClientState::Requesting(state) if state.retry > 0 => self.transaction_id,
++            _ => Self::random_transaction_id(cx),
++        };
+ 
+         let mut dhcp_repr = DhcpRepr {
+             message_type: DhcpMessageType::Discover,
+@@ -633,6 +667,8 @@
+ 
+                 // Update state AFTER the packet has been successfully sent.
+                 state.retry_at = cx.now() + self.retry_config.discover_timeout;
++                state.asked = true;
++                self.asked_at = Some(cx.now());
+                 self.transaction_id = next_transaction_id;
+                 Ok(())
+             }
+@@ -643,7 +679,7 @@
+ 
+                 if state.retry >= self.retry_config.request_retries {
+                     net_debug!("DHCP request retries exceeded, restarting discovery");
+-                    self.reset();
++                    self.restart();
+                     return Ok(());
+                 }
+ 
+@@ -671,7 +707,7 @@
+                 let now = cx.now();
+                 if state.expires_at <= now {
+                     net_debug!("DHCP lease expired");
+-                    self.reset();
++                    self.restart();
+                     // return Ok so we get polled again
+                     return Ok(());
+                 }
+@@ -716,6 +752,7 @@
+                             .min(self.retry_config.max_renew_timeout);
+                 }
+ 
++                state.asked = true;
+                 self.transaction_id = next_transaction_id;
+                 Ok(())
+             }
+@@ -733,9 +770,20 @@
+         }
+         self.state = ClientState::Discovering(DiscoverState {
+             retry_at: Instant::from_millis(0),
++            asked: false,
+         });
+     }
+ 
++    /// The same for a lease that ended, was denied or cannot be used: the next DISCOVER goes no
++    /// sooner than `discover_timeout` after the last, whatever a server answers.
++    pub fn restart(&mut self) {
++        self.reset();
++        if let (ClientState::Discovering(state), Some(asked_at)) = (&mut self.state, self.asked_at)
++        {
++            state.retry_at = asked_at + self.retry_config.discover_timeout;
++        }
++    }
++
+     /// Query the socket for configuration changes.
+     ///
+     /// The socket has an internal "configuration changed" flag. If
+@@ -1111,6 +1159,7 @@
+                 router: Some(SERVER_IP),
+                 packet: None,
+             },
++            asked: false,
+             renew_at: Instant::from_secs(500),
+             rebind_at: Instant::from_secs(875),
+             rebinding: false,

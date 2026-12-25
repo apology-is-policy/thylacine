@@ -78,8 +78,15 @@ rustflags = [
 # checksum-enforced per file (each crate dir carries .cargo-checksum.json;
 # cargo REFUSES a tampered tree). NEVER hand-edit a vendored crate: any
 # change is a checksum failure by design. To add/upgrade a registry dep:
-# edit the consumer's Cargo.toml, run `cargo vendor ../third_party/rust`
-# from usr/ (network), commit the regenerated tree with the lockfile.
+# edit the consumer's Cargo.toml, run
+# `cargo vendor --no-delete ../third_party/rust` from usr/ (network), take
+# out the releases it replaced, commit the regenerated tree with the
+# lockfile.
+#
+# --no-delete because of the crates Thylacine changes: [patch.crates-io]
+# names build/crates/CRATE for them, so cargo selects no vendored release
+# and would remove the published files tools/patch-crates.py works from.
+# To upgrade one of those, follow that script's CRATES table.
 [source.crates-io]
 replace-with = "vendored-sources"
 
