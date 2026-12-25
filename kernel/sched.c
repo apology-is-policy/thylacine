@@ -3210,6 +3210,12 @@ bool sched_loop_pause(size_t i) {
     return thread_die_pending(t);
 }
 
+void sched_loop_offer(size_t i) {
+    if (i % SCHED_LOOP_STRIDE != SCHED_LOOP_STRIDE - 1u) return;
+    struct Thread *t = current_thread();
+    if (t && t->in_syscall && t->preempt_count == 0u) sched_yield_if_asked();
+}
+
 // The thread-context twin, for a preempt hold that drops with IRQs on (the
 // console gate's per-byte hold): a preempt deferred while the hold was up fires
 // here, not at whichever IRQ happens to land between two holds. An IRQ taken on

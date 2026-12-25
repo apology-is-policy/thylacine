@@ -527,14 +527,16 @@ static bool vma_eager(const struct Vma *v) {
            !(v->flags & VMA_FLAG_SHARED_IN);
 }
 
-int vma_detach_range_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
-                        u64 vaddr, u64 length, u32 extra_vmas,
-                        struct Burrow **out_dead) {
-    // Mandatory: a whole mapping's drop may be a FILE Burrow's last ref, whose
-    // free reaches a possibly-sleeping spoor_clunk, and this runs under
-    // as->lock (the D-3c F1 rule). Fail loud rather than free inline.
-    if (!out_dead) extinction("vma_detach_range_in without out_dead (would free under as->lock)");
-    *out_dead = NULL;
+// What a detach of [vaddr, vaddr+length) will do, once nothing can refuse it.
+struct detach_plan {
+    struct Vma *first;      // the lowest mapping in the range, NULL for none
+    struct Vma *piece;      // the tail of a mapping cut in its middle, allocated
+};
+
+// Decides every refusal and changes nothing.
+static int detach_decide_in(struct AddrSpace *as, bool exempt, u64 vaddr, u64 length,
+                            u32 extra_vmas, struct detach_plan *plan) {
+    plan->first = plan->piece = NULL;
     if (!as)                                            return -(int)T_E_INVAL;
     if (length == 0)                                    return -(int)T_E_INVAL;
     if (vaddr  & (PAGE_SIZE - 1))                       return -(int)T_E_INVAL;
@@ -543,8 +545,7 @@ int vma_detach_range_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
     if (end < vaddr)                                    return -(int)T_E_INVAL;
     if (end > USER_VA_TOP)                              return -(int)T_E_INVAL;
 
-    // PHASE 1 -- decide every refusal, mutate nothing. One scan from the head,
-    // then successors: the list is sorted (B-1a audit F2).
+    // One scan from the head, then successors: the list is sorted (B-1a audit F2).
     struct Vma *first = vma_next_overlap_in(as, vaddr, end);
     struct Vma *last = first;
     u32 whole_n = 0;
@@ -594,6 +595,34 @@ int vma_detach_range_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
         if (!piece)                                     return -(int)T_E_NOMEM;
         piece->flags = first->flags;
     }
+    plan->first = first;
+    plan->piece = piece;
+    return 0;
+}
+
+int vma_detach_refusal_in(struct AddrSpace *as, bool exempt, u64 vaddr, u64 length,
+                          u32 extra_vmas) {
+    struct detach_plan plan;
+    int rc = detach_decide_in(as, exempt, vaddr, length, extra_vmas, &plan);
+    if (plan.piece) vma_free(plan.piece);       // never the Burrow's last mapping: `first` has one
+    return rc;
+}
+
+int vma_detach_range_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
+                        u64 vaddr, u64 length, u32 extra_vmas,
+                        struct Burrow **out_dead) {
+    // Mandatory: a whole mapping's drop may be a FILE Burrow's last ref, whose
+    // free reaches a possibly-sleeping spoor_clunk, and this runs under
+    // as->lock (the D-3c F1 rule). Fail loud rather than free inline.
+    if (!out_dead) extinction("vma_detach_range_in without out_dead (would free under as->lock)");
+    *out_dead = NULL;
+
+    // PHASE 1 -- decide every refusal, mutate nothing.
+    struct detach_plan plan;
+    int rc = detach_decide_in(as, exempt, vaddr, length, extra_vmas, &plan);
+    struct Vma *first = plan.first, *piece = plan.piece;
+    if (rc != 0 || !first)                              return rc;
+    const u64 end = vaddr + length;
 
     // PHASE 2 -- the range's leaf PTEs go BEFORE any page is freed or any
     // mapping changes (the burrow_unmap discipline: a stale PTE or TLB entry

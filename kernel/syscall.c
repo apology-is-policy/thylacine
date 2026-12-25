@@ -7709,6 +7709,9 @@ s64 sys_burrow_detach_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw) {
     u64 length;
     if (detach_shape_check(p, vaddr_raw, length_raw, &length) != 0)
         return -1;
+    if (detach_in_window(vaddr_raw, length) &&
+        burrow_release_ahead(p, vaddr_raw, length, 0) != 0)
+        return -1;
     struct Burrow *dead = NULL;
     int rc = -1;
     spin_lock(&p->as->lock);
@@ -7736,9 +7739,11 @@ s64 sys_munmap_range_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw) {
         return -(s64)T_E_INVAL;
     if (!detach_in_window(vaddr_raw, length))
         return -(s64)T_E_NOSYS;
+    int rc = burrow_release_ahead(p, vaddr_raw, length, 0);
+    if (rc != 0) return (s64)rc;
     struct Burrow *dead = NULL;
     spin_lock(&p->as->lock);
-    int rc = vma_detach_range_in(p->as, proc_resource_exempt(p), p,
+    rc = vma_detach_range_in(p->as, proc_resource_exempt(p), p,
                                  vaddr_raw, length, 0, &dead);
     spin_unlock(&p->as->lock);
     burrow_free_deferred(dead);
@@ -8329,8 +8334,10 @@ static s64 mmap_fixed_file_body(struct Proc *p, struct Spoor *sp, u64 addr,
     // that dead Burrow back via `fx_free` instead of freeing it under as->lock;
     // we free it here, past the unlock (the F1 deferred-free pattern).
     struct Burrow *fx_free = NULL;
+    int rc = burrow_release_ahead(p, addr, length, 1);
     spin_lock(&p->as->lock);
-    int rc = burrow_map_fixed(p, b, addr, (size_t)length, prot, /*offset=*/0, &fx_free);
+    if (rc == 0)
+        rc = burrow_map_fixed(p, b, addr, (size_t)length, prot, /*offset=*/0, &fx_free);
     spin_unlock(&p->as->lock);
     if (fx_free) burrow_free_deferred(fx_free);
     // OUTSIDE the lock, unlike the D-3a arm (task #193): the mapping holds the
@@ -8374,8 +8381,10 @@ s64 sys_mmap_fixed_anon_core(struct Proc *p, u64 addr, u64 length_raw, u32 pr,
     // (the old VMA at `addr` need not be anon), so the replaced Burrows are
     // deferred and freed past the unlock exactly as the file arm does.
     struct Burrow *fx_free = NULL;
+    int rc = burrow_release_ahead(p, addr, length, 1);
     spin_lock(&p->as->lock);
-    int rc = burrow_map_fixed(p, b, addr, (size_t)length, prot, /*offset=*/0, &fx_free);
+    if (rc == 0)
+        rc = burrow_map_fixed(p, b, addr, (size_t)length, prot, /*offset=*/0, &fx_free);
     if (rc == 0) {
         // B-1a: an anonymous mint's ceiling is RW whatever prot it starts at --
         // a FIXED PROT_NONE window (a guard, or a reservation ldso will raise)

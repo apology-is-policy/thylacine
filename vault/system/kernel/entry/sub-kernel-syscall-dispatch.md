@@ -2094,8 +2094,9 @@ replace is a detach of the window, whose release runs before the swap
 **`sys_burrow_detach_for_proc(p, vaddr, length)`** is a shape check
 (`detach_shape_check`: -1 for a zero length, an unaligned base, a span
 leaving user VA), the window-or-identity admission (`detach_in_window` OR
-`detach_is_hw_map_locked`, under `as->lock`), and ONE call:
-`vma_detach_range_in(p->as, proc_resource_exempt(p), p, vaddr, length, 0,
+`detach_is_hw_map_locked`, under `as->lock`), `burrow_release_ahead` for a long
+range in the window ([[sub-kernel-burrow]]; a dying thread's call ends there), and
+ONE call: `vma_detach_range_in(p->as, proc_resource_exempt(p), p, vaddr, length, 0,
 &dead)`; the chain of dead Burrows goes to `burrow_free_deferred` after the
 unlock (the possibly-sleeping FILE frees run with no lock held). The ABI stays
 `0 / -1` (`rc == 0 ? 0 : -1`): `SYS_BURROW_DETACH` 38 answers the Linux
@@ -2148,7 +2149,7 @@ slot is touched, so `page_count` (pages and nodes, at fault) and `PROC_VMA_MAX`
 bound the real resource use, never the reservation's byte size -- which is why
 a JS engine's 4 GiB region and a Wasm linear memory's reservation are both
 admitted. `sys_burrow_decommit_for_proc` is bounded by the window too and, via
-`burrow_advise_release`, spans the pieces a protect cut -- refusing, changing
+`advise_release`, spans the pieces a protect cut -- refusing, changing
 nothing, a hole or any mapping in the range that is not a plain ANON_LAZY one
 ([[sub-kernel-burrow]]). The spawn validator
 (`sys_spawn_full_argv_validate_req`) refuses a `page_budget` over

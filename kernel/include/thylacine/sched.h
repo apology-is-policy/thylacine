@@ -232,6 +232,10 @@ void sched_yield_if_asked(void);
 #define SCHED_LOOP_STRIDE 256u
 bool sched_loop_pause(size_t i);
 
+// The same for a free, which cannot stop half way and does not know who called it: it
+// takes the switch where a syscall body may take one, and goes on where a lock is held.
+void sched_loop_offer(size_t i);
+
 // Mark `t` runnable and insert into its band's run tree.
 //
 // Preconditions:

@@ -18,11 +18,13 @@
 #include <thylacine/image.h>
 #include <thylacine/page.h>
 #include <thylacine/proc.h>
+#include <thylacine/sched.h>
 #include <thylacine/spinlock.h>
 #include <thylacine/spoor.h>
 #include <thylacine/syscall.h>
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
+#include <thylacine/vivarium.h>
 #include <thylacine/vma.h>
 
 struct ll_case {
@@ -216,6 +218,26 @@ static bool ll_decommit(struct Proc *self, size_t pages) {
     return sys_burrow_detach_for_proc(self, (u64)va, pages * PAGE_SIZE) == 0 && rc == 0;
 }
 
+static bool ll_detach(struct Proc *self, size_t pages) {
+    s64 va = sys_burrow_attach_lazy_for_proc(self, pages * PAGE_SIZE);
+    if (va <= 0 || !ll_touch(self, (u64)va, pages, PAGE_SIZE)) return false;
+    ll_fire();
+    bool gone = sys_burrow_detach_for_proc(self, (u64)va, pages * PAGE_SIZE) == 0;
+    ll_live_on(self);
+    if (!gone) (void)sys_burrow_detach_for_proc(self, (u64)va, pages * PAGE_SIZE);
+    return gone;
+}
+
+static bool ll_map_over(struct Proc *self, size_t pages) {
+    s64 va = sys_burrow_attach_lazy_for_proc(self, pages * PAGE_SIZE);
+    if (va <= 0 || !ll_touch(self, (u64)va, pages, PAGE_SIZE)) return false;
+    ll_fire();
+    s64 at = sys_mmap_fixed_anon_for_proc(self, (u64)va, pages * PAGE_SIZE,
+                                          VIV_PROT_READ | VIV_PROT_WRITE);
+    ll_live_on(self);
+    return sys_burrow_detach_for_proc(self, (u64)va, pages * PAGE_SIZE) == 0 && at == va;
+}
+
 void test_long_loops_attach(void) {
     static const struct ll_case c = { ll_attach, false };
     const char *err = ll_judge(&c);
@@ -273,6 +295,63 @@ void test_long_loops_decommit(void) {
     TEST_ASSERT(err == NULL, err);
 }
 
+void test_long_loops_detach(void) {
+    static const struct ll_case c = { ll_detach, true };
+    const char *err = ll_judge(&c);
+    TEST_ASSERT(err == NULL, err);
+}
+
+void test_long_loops_map_over(void) {
+    static const struct ll_case c = { ll_map_over, true };
+    const char *err = ll_judge(&c);
+    TEST_ASSERT(err == NULL, err);
+}
+
+static struct Burrow *ll_filled(struct Proc *self, size_t pages) {
+    struct Burrow *b = burrow_create_anon_lazy(pages * PAGE_SIZE);
+    if (b && burrow_lazy_populate(self->as, true, b, 0, pages) == 0) return b;
+    if (b) burrow_unref(b);
+    return NULL;
+}
+
+// A free cannot stop, and does not know who called it: it gives the CPU away where a
+// syscall body may, and not under a lock.
+static void ll_free_child(void *arg) {
+    (void)arg;
+    static spin_lock_t lock = SPIN_LOCK_INIT;
+    struct Proc *self = current_thread()->proc;
+    struct Burrow *few = ll_filled(self, 64), *held = ll_filled(self, 600), *many = ll_filled(self, 600);
+    g_ll[0] = few && held && many && test_beside_start();
+    if (g_ll[0]) {
+        ll_give_back(self->as, few);
+        g_ll[1] = !test_beside_ran();
+        u32 paid = burrow_lazy_footprint(held);
+        spin_lock(&lock);
+        burrow_unref(held);
+        g_ll[2] = !test_beside_ran();
+        spin_unlock(&lock);
+        spin_lock(&self->as->lock);
+        addrspace_uncharge_pages(self->as, paid);
+        spin_unlock(&self->as->lock);
+        ll_give_back(self->as, many);
+        g_ll[3] = test_beside_ran();
+    }
+    exits("ok");
+}
+
+void test_long_loops_last_drop(void) {
+    for (u32 i = 0; i < 6; i++) g_ll[i] = false;
+    u64 live = burrow_total_created() - burrow_total_destroyed();
+    int pid = rfork(RFPROC, ll_free_child, NULL), st = -1;
+    int got = pid > 0 ? wait_pid_for(pid, 0, &st) : -1;
+    bool beside = test_beside_end();
+    TEST_ASSERT(got == pid && st == 0 && beside && g_ll[0], "fixture: three regions, and a thread beside");
+    TEST_ASSERT(g_ll[1], "control: 64 pages are freed in one go");
+    TEST_ASSERT(g_ll[2], "600 under a lock too");
+    TEST_ASSERT(g_ll[3], "600 let the thread beside it run");
+    TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
+}
+
 static u32          g_ll_pauses;
 static struct Proc *g_ll_other;      // whose sibling maps something else at the first pause
 static u64          g_ll_tail;       // from here on, 100 pages
@@ -286,12 +365,18 @@ static void ll_count_pause(struct AddrSpace *as, u64 at) {
     if (g_ll_block > 0 && !ll_touch(g_ll_other, (u64)g_ll_block, 1, PAGE_SIZE)) g_ll_block = 0;
 }
 
-static s64 ll_counted_decommit(struct Proc *p, u64 va, u64 length) {
+static s64 ll_counted(s64 (*call)(struct Proc *, u64, u64), struct Proc *p, u64 va, u64 length) {
     g_ll_pauses = 0;
     burrow_release_pause_hook_for_test(ll_count_pause);
-    s64 rc = sys_burrow_decommit_for_proc(p, va, length);
+    s64 rc = call(p, va, length);
     burrow_release_pause_hook_for_test(NULL);
     return rc;
+}
+static s64 ll_counted_decommit(struct Proc *p, u64 va, u64 length) {
+    return ll_counted(sys_burrow_decommit_for_proc, p, va, length);
+}
+static s64 ll_counted_detach(struct Proc *p, u64 va, u64 length) {
+    return ll_counted(sys_burrow_detach_for_proc, p, va, length);
 }
 
 // A range is released in pieces of what it holds: neither the pages it only reserves
@@ -348,4 +433,40 @@ void test_long_loops_decommit_of_what_changed(void) {
     TEST_EXPECT_EQ(next, (s64)-1, "control: a call that finds it there is refused");
     TEST_ASSERT(gone == 0 && after == 0, "and nothing is left to pay for");
     TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nor any memory");
+}
+
+// An eager block has no page to give before its last piece goes, but as many leaves.
+void test_long_loops_detach_pieces(void) {
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    s64 eager = sys_burrow_attach_for_proc(p, 600 * PAGE_SIZE);
+    bool ok = eager > 0 && ll_touch(p, (u64)eager, 600, PAGE_SIZE);
+    s64 gone = ok ? ll_counted_detach(p, (u64)eager, 600 * PAGE_SIZE) : -1;
+    u32 for_eager = g_ll_pauses, left = p->as->page_count;
+    s64 lazy = sys_burrow_attach_lazy_for_proc(p, 1200 * PAGE_SIZE);
+    ok = ok && lazy > 0 && ll_touch(p, (u64)lazy, 1200, PAGE_SIZE);
+    s64 one = ok ? ll_counted_detach(p, (u64)lazy, SCHED_LOOP_STRIDE * PAGE_SIZE) : -1;
+    u32 for_one = g_ll_pauses;
+
+    // The middle of a mapping needs a struct for its tail: with none, nothing goes.
+    u64 mid = (u64)lazy + 400 * PAGE_SIZE;
+    u32 before = p->as->page_count;
+    vma_refuse_alloc_for_test(true);
+    s64 refused = ok ? ll_counted_detach(p, mid, 600 * PAGE_SIZE) : 0;
+    vma_refuse_alloc_for_test(false);
+    u32 for_refused = g_ll_pauses, after = p->as->page_count;
+    s64 cut = ok ? ll_counted_detach(p, mid, 600 * PAGE_SIZE) : -1;
+    u32 for_cut = g_ll_pauses, tables = p->as->pgtable_pages;
+    u32 data = burrow_lazy_resident_count(vma_lookup(p, mid - PAGE_SIZE)->burrow);
+    bool hole = !vma_lookup(p, mid) && vma_lookup(p, mid + 600 * PAGE_SIZE);
+    p->state = PROC_STATE_ZOMBIE;
+    proc_free(p);
+    TEST_ASSERT(ok, "fixture: 600 pages of a block and 1200 lazy ones, all touched");
+    TEST_ASSERT(gone == 0 && left == 0, "the block goes, and its pages with it");
+    TEST_EXPECT_EQ(for_eager, 2u, "its 600 leaves are three pieces");
+    TEST_ASSERT(one == 0 && for_one == 0, "a range of one piece is left to the detach");
+    TEST_ASSERT(refused == -1 && for_refused == 0 && after == before, "a refused call changes nothing");
+    TEST_ASSERT(cut == 0 && hole && tables > 0, "control: with a struct the middle goes");
+    TEST_EXPECT_EQ(for_cut, 2u, "in three pieces");
+    TEST_EXPECT_EQ(data, 1200u - SCHED_LOOP_STRIDE - 600u, "and what is beside it stays");
 }

@@ -76,7 +76,7 @@ B-1b speaking errno (`-T_E_NOMEM` for a hole, `-T_E_INVAL` for a mapping the
 release cannot apply to) for the phenotype `madvise` row and the Pouch wrapper
 -- the native `SYS_BURROW_DECOMMIT` still flattens to -1;
 `burrow_dontneed(p, vaddr, length)` (2026-11-14, the phenotype's
-`MADV_DONTNEED`) is the same core, `burrow_advise_release`, with shared
+`MADV_DONTNEED`) is the same core, `advise_release`, with shared
 ranges admitted: over an ANON_SHARED mapping it only uninstalls this space's
 leaves (a sharer's refunded, [[sub-kernel-vma]]) and releases no page, so the
 next touch maps the page that is there; the decommit (`MADV_FREE`, the native
@@ -146,6 +146,10 @@ once — and `burrow_free_internal` runs **outside** the lock, because it reache
 the buddy allocator, the hardware-object refcounts, and a 9P clunk. See
 [[lock-burrow]].
 
+A dead Burrow has as many pages as a program gave it (256 MiB are 27 ms on the Pi),
+so its pages' `put` offers the CPU as it goes (`sched_loop_offer`,
+[[sub-kernel-sched]]): the drop of a last reference may switch threads in a syscall
+body that holds no spin lock, as a FILE Burrow's always could.
 `burrow_free_internal` re-asserts both counts are zero on entry and extincts
 otherwise. That is redundant with the caller's test by construction, and
 deliberately so: it is the tripwire for a future caller that frees without it.
@@ -985,7 +989,7 @@ a reservation costs nothing and may be the whole window: a release must cost
 what was touched, the bound `mmu_uninstall_user_range` keeps for the PTEs (the
 B-1a audit's F2 shape) and `pagemap_walk_steps` witnesses.
 
-`burrow_advise_release` is the same release over a RANGE of mappings: an
+`advise_release` is the same release over a RANGE of mappings: an
 admission pass (`advise_admits_in`: contiguous cover by plain ANON_LAZY mappings from
 `vma_next_overlap_in` and successors; a hole at the head, between or at the
 tail, or any other kind of mapping -- eager ANON, FILE, hardware, a shared-in,
@@ -993,7 +997,7 @@ a guard -- answers with nothing changed: since B-1b `-T_E_NOMEM` for a hole
 and `-T_E_INVAL` for another kind of mapping, Linux's madvise errnos, which
 `sys_burrow_decommit_core` extends with the window's `-T_E_NOSYS` and the
 native 84 flattens to -1), then the release, piece by piece
-(`advise_piece_in`): in each mapping the leaf PTEs first (the burrow_unmap
+(`release_pieces`, `release_piece_in`): in each mapping the leaf PTEs first (the burrow_unmap
 discipline: TLBI before any page reaches the buddy), then its pages. It spans the
 pieces a protect cut, as Linux's `madvise` spans VMAs.
 
@@ -1007,6 +1011,19 @@ asked again. That is no promise lost. The advice and the sibling's calls overlap
 time, and `Decommit` in `specs/capacity.tla` takes one slot at a time. A thread that
 is to die ends the call between two pieces with `-T_E_IO`
 (`long_loops.decommit`, `.decommit_pieces`, `.decommit_of_what_changed`).
+
+`burrow_release_ahead(p, vaddr, length, extra_vmas)` is the first half of a long
+unmap, for `SYS_BURROW_DETACH`, the phenotype's `munmap` and its two `MAP_FIXED`
+rows. A range of at most one piece is left to the detach. A longer one is refused
+as the detach would refuse it, with nothing changed; else its leaves and lazy pages
+go by the same loop, which here admits files, shared anonymous memory and eager
+blocks too and only unmaps those (a block's leaves are counted by length: it has no
+pagemap and is all there). The mappings stay until the detach, which has two
+consequences: a sibling that uses memory the call is unmapping reads zeroes before it
+faults, and if a sibling changes the range so that the detach is refused after all,
+what was released stays released (`long_loops.detach`, `.detach_pieces`, `.map_over`).
+Still one hold for any length: a fork's clone of the space (19 ms for 256 MiB) and
+`SYS_JIT_DESTROY`.
 
 `burrow_map_fixed_in` gained `payer` and lost its unconditional PTE teardown:
 the surgery is `vma_replace_range_in`, whose detach uninstalls after its

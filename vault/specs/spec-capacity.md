@@ -125,7 +125,7 @@ handle count is already zero throughout.
 |---|---|
 | `Init` | a fresh lazy reservation: `burrow_create_anon_lazy` + `burrow_map`; no slot resident, `page_count` untouched |
 | `Touch(b, s)` | `arch/arm64/fault.c`, the ANON_LAZY miss in `demand_page_locked`: the data page charged first (`proc_page_charge(p, 1)`), then `pagemap_install(&v->pm, .., p->as, ..)` charges the node pages it allocates to the SAME address space; a refused charge installs nothing and takes the graceful per-Proc terminate ([[sub-kernel-fault]]) |
-| `Decommit(b, s)` | `burrow_advise_release` (`SYS_BURROW_DECOMMIT` 84): admission over every mapping in the range, the PTEs cleared, then `burrow_release_lazy_range_in` per mapping -- take, free, uncharge per slot; the mapping kept ([[sub-kernel-burrow]]) |
+| `Decommit(b, s)` | `advise_release` (`SYS_BURROW_DECOMMIT` 84): admission over every mapping in the range, the PTEs cleared, then `burrow_release_lazy_range_in` per mapping -- take, free, uncharge per slot; the mapping kept ([[sub-kernel-burrow]]) |
 | `Detach(b, s)` | `vma_detach_range_in`, phase 3: `burrow_release_lazy_range_in(as, v, lo, hi)` over the overlap BEFORE the head/tail trim, the middle split or the whole removal. The release walks the pagemap by PRESENT nodes (`pagemap_take_next`), puts each page (`cow_page_put`) and uncharges the data pages plus the nodes each take emptied. The mapping's own free is `vma_free_deferred` -> `burrow_free_deferred` -> `burrow_free_internal`, after `as->lock` drops ([[sub-kernel-vma]]) |
 | `Replace(s)` | `vma_replace_range_in` = allocate the new piece, `vma_detach_range_in(.., extra_vmas = 1, ..)` the window (which releases the window's slots of the OLD Burrow), insert. F5 closed by construction: there is no second copy of the release to forget |
 | `FreeIfLast` | `burrow_free_internal`'s ANON_LAZY arm: `pagemap_destroy` with the COW put. Proc-agnostic, refunds nothing -- the fact every other row is built around |
@@ -176,4 +176,4 @@ address space, no metadata, no pool, no death, no walk bound, no lock; the
 kernel tests on [[sub-kernel-pagemap]] are their witness. The header comment
 of `capacity.tla` names `burrow_decommit_in` as the Detach's release site;
 the site as built is `burrow_release_lazy_range_in`, the per-mapping half
-that `burrow_advise_release` also loops over.
+that `advise_release` also loops over.

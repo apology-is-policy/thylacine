@@ -1054,6 +1054,21 @@ int burrow_decommit(struct Proc *p, u64 vaddr, size_t length);
 // errnos, same locks.
 int burrow_dontneed(struct Proc *p, u64 vaddr, size_t length);
 
+// The first half of a long unmap (SYS_BURROW_DETACH, munmap, a MAP_FIXED over what is
+// there): the leaves of [vaddr, vaddr+length) and the pages of its plain lazy memory go
+// in pieces as above, so that the detach itself, one hold of as->lock, has next to
+// nothing left to do. It asks what the detach would answer first (`extra_vmas` as
+// there), so a call that is refused changes nothing. A range of one piece is left to
+// the detach.
+//
+// The mappings are there until the detach, so a sibling thread that uses memory the
+// call is unmapping reads zeroes there before it faults. And if a sibling changes the
+// range so that the detach is refused after all, what was released stays released.
+//
+// The caller holds no lock. Returns 0; the detach's refusal; -T_E_IO for a thread that
+// is to die.
+int burrow_release_ahead(struct Proc *p, u64 vaddr, u64 length, u32 extra_vmas);
+
 // The per-mapping half of the above, for vma.c's range detach: release the
 // resident slots of ONE plain ANON_LAZY mapping `v` over [lo, hi) (within it;
 // PTEs already uninstalled by the caller), freeing + uncharging pages and the
