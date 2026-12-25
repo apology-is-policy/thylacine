@@ -24,7 +24,7 @@ else
 fi
 
 # cfg:expected distinct states ("-" = do not pin)
-CLEAN="voucher:3262602"
+CLEAN="voucher:9874588"
 
 # cfg:the invariant that must be the one reported
 RED="voucher_buggy_room_forgets_reserved:WithinLimit

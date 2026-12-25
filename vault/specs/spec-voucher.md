@@ -13,12 +13,13 @@ cfgs:
   - "voucher_reach_home_again.cfg, voucher_reach_outlived.cfg, voucher_reach_anothers_now.cfg, voucher_reach_full_twice.cfg -- must go red: the states the design is hard in are reached"
 gate: "any change to the order in which pages move between a voucher, a draw, an account's reserved and its used, or to what ends a voucher"
 created: 2026-12-24
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Status
 
-Written on December 24 and green that day, every cfg with the verdict above. `specs/check-voucher.sh`
-runs them and pins the clean count, 3,262,602 states, which one worker walks in about a minute and a half.
+Written on December 24. Since a limit binds what a program allocates for itself, an account's own pages move in
+it too; run again on December 25, every cfg has the verdict above. `specs/check-voucher.sh` runs them and pins the
+clean count, 9,874,588 states, which one worker walks in about six minutes.
 
 ## Abstraction
 
