@@ -57,6 +57,12 @@ Boot three: 3004 of 3004. It then stops in user space, at `pouch-hello-malloc`, 
 
 **Six of the seventeen planted faults ran on the old code before I stopped the run:** all six red, four by the test I had named and two by other tests of the same property, because the boot hangs before it reaches the named one. The run was stopped because the review had changed the code under test, and another agent waited for the Pi with a job of fifteen minutes.
 
+**The cure of a waiter that heard too little made it hear too much** (audit round 26, on the cure of round 25; 0 P0, 0 P1, 0 P2, 3 P3; from 06:19Z). The waiting reader had been put on the senders' list so that a slot given back would reach it. It then woke at every signal on that list, also when all it lacked was room, which no signal brings. For each file that another program opened or closed it gave up its role, woke every waiting sender once more and took the role back. It hung nothing, so no test and no model could show it; the reviewer counted the wakes. It now listens for what can bring what it lacks, all of that and nothing more (9531f0231), with a test that counts the signals.
+
+**The model learned what the first review said it could not show:** a reply that comes in two parts, a call that a note interrupts, and something another thread gives back without a reply. Each has a configuration that must hold and one that must hang; in the three that hang, the trace ends as its description says, with an empty ring and a reader that sleeps on.
+
+**A limit of my own threw away fifty minutes of the Pi** (06:34Z to 07:25Z). The checker now runs its configurations side by side, and prints its verdicts after the last. Two of the fourteen were three times the size of the others, my own limit of 3000 s ended the script during the final check of the last one, and it printed nothing. Thirteen were done and as they must be; their logs were in a temporary directory that the end of the script had not reached. Another agent had asked for the machine after 06:35Z and waited fifty minutes for it. I had looked at the pace once, worked out that the rest would take half an hour, and not looked again. The two now run with one send for each thread. The checker's verdicts were tested on the Mac by giving it a `java` that repeats the kept logs, which takes a second.
+
 ---
 ## 2026-12-24, from 17:26Z (leda): the follow-ups' last boot, and WebKit's patches meet the kernel that landed
 
