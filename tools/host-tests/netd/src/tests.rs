@@ -1,6 +1,7 @@
 //! usr/netd/src/server.rs takes this file as its `tests` module: the self-tests netd runs
 //! at every start, and what a network or a program could end it with, or keep it busy with.
 use super::*;
+use std::cell::RefCell;
 use std::collections::VecDeque;
 
 /// netd's tables and its end of a cable.
@@ -146,6 +147,13 @@ fn arp_reply(ip: [u8; 4]) -> Vec<u8> {
     frame(ip, [8, 6], &b)
 }
 
+/// Who is asked for in `f` answers the one who asks.
+fn arp_answer(f: &[u8]) -> Vec<u8> {
+    let mut a = arp_reply(f[38..42].try_into().unwrap());
+    a[38..42].copy_from_slice(&f[28..32]);
+    a
+}
+
 fn sum(b: &[u8]) -> [u8; 2] {
     let words = b.chunks(2).map(|w| [w[0], *w.get(1).unwrap_or(&0)]);
     let mut s: u32 = words.map(|w| u16::from_be_bytes(w) as u32).sum();
@@ -262,11 +270,26 @@ fn only_a_machines_address_goes_onto_the_interface() {
         "add 0.0.0.0 24",
         "add 127.0.0.1 8",
         "add 10.0.0.7 0",
+        "add 10.0.0.0 24",
+        "add 10.0.0.255 24",
         "add 10.0.0.7 24 0.0.0.0",
         "add 10.0.0.7 24 239.1.1.1",
+        "add 10.0.0.7 24 10.0.0.0",
+        "add 10.0.0.7 24 10.0.0.255",
     ] {
         assert_eq!(m.net.ipifc_ctl(bad.as_bytes()), Err(()), "{bad}");
         assert_eq!(m.net.ifc.addr, [10, 0, 0, 1], "{bad}");
+    }
+    // The first and the last of 256 are two machines like any other on a network of 512, on
+    // one of two, and beyond this one.
+    for good in [
+        "add 10.0.1.0 23",
+        "add 10.0.0.255 23",
+        "add 10.0.0.0 31 10.0.0.1",
+        "add 10.0.0.255 32",
+        "add 10.0.0.7 24 10.0.1.255",
+    ] {
+        assert_eq!(m.net.ipifc_ctl(good.as_bytes()), Ok(()), "{good}");
     }
     assert_eq!(m.net.ipifc_ctl(b"add 10.0.0.7 24 10.0.0.2"), Ok(()));
     assert_eq!(
@@ -612,14 +635,14 @@ fn a_clock_that_was_left_running_ends_nobody() {
 fn a_flood_leaves_the_programs_their_turn() {
     let (mut m, _far) = on_a_cable();
     m.net.poll(&mut m.nic);
-    assert!(!m.net.behind());
+    assert!(!m.net.behind);
     for _ in 0..1000 {
         m.nic.bring(ping([10, 0, 0, 2]));
     }
     m.net.poll(&mut m.nic);
-    let left = (m.nic.waiting(), m.net.behind());
+    let left = (m.nic.waiting(), m.net.behind);
     assert_eq!(left, (1000 - INGRESS_STEPS, true));
-    while m.net.behind() {
+    while m.net.behind {
         m.net.poll(&mut m.nic);
     }
     assert_eq!(m.nic.waiting(), 0);
@@ -634,9 +657,9 @@ fn what_is_left_to_send_is_told() {
     let many = EGRESS_STEPS + 8;
     assert_eq!(m.net.data_put(n, &pattern(many * 536)), Ok(many * 536));
     m.net.poll(&mut m.nic);
-    assert_eq!((carried(&far).len(), m.net.behind()), (EGRESS_STEPS, true));
+    assert_eq!((carried(&far).len(), m.net.behind), (EGRESS_STEPS, true));
     m.net.poll(&mut m.nic);
-    assert_eq!((carried(&far).len(), m.net.behind()), (many, false));
+    assert_eq!((carried(&far).len(), m.net.behind), (many, false));
 }
 
 #[test]
@@ -656,29 +679,159 @@ fn a_count_that_is_full_stays_full() {
 }
 
 /// Through the ring of a mapped conversation there comes more in one piece than a checksum
-/// adds up. An echo request goes whole or not at all.
+/// adds up. A datagram goes whole or not at all, and who sent one that cannot go is told.
 #[test]
-fn an_echo_has_its_size() {
+fn a_datagram_goes_whole_or_is_refused() {
     let (mut m, far) = on_a_cable();
     m.nic.bring(arp_reply([10, 0, 0, 2]));
     m.turn();
-    let n = m.clone(PROTO_ICMP);
-    m.net.icmp_connect(n, [10, 0, 0, 2]).unwrap();
-    let most = ICMP_TX_BUF - ICMP_HDR;
-    for size in [200_000, most + 1] {
-        assert_eq!(m.net.data_send(n, &vec![0xff; size]), 0);
-        assert_eq!(m.net.slot_err(n), Some("icmp send failed"));
+    let echo = m.clone(PROTO_ICMP);
+    m.net.icmp_connect(echo, [10, 0, 0, 2]).unwrap();
+    let dgram = m.clone(PROTO_UDP);
+    m.net.udp_connect(dgram, [10, 0, 0, 2], 9).unwrap();
+    let link = 1500 - IP_HDR - 8;
+    for n in [echo, dgram] {
+        for size in [200_000, 4097, link + 1] {
+            let sent = m.net.data_put(n, &vec![0xff; size]);
+            assert_eq!(sent, Err(p9::E_INVAL), "{size}");
+            m.turn();
+            assert_eq!(far.lose(), 0, "{size}");
+        }
+        // The refusal is that one's alone.
+        assert_eq!(m.net.slot_err(n), None);
+        for size in [link, 5] {
+            assert_eq!(m.net.data_put(n, &vec![0xff; size]), Ok(size));
+            m.turn();
+            let sent: Vec<usize> = far.rx.take().iter().map(|f| f.len()).collect();
+            assert_eq!(sent, [14 + IP_HDR + 8 + size]);
+        }
     }
-    assert_eq!(m.net.data_send(n, &vec![0xff; most]), most);
+    // Loopback has no link, only buffers.
+    let echo = m.clone(PROTO_ICMP);
+    m.net.icmp_connect(echo, [127, 0, 0, 1]).unwrap();
+    let dgram = m.clone(PROTO_UDP);
+    m.net.udp_connect(dgram, [127, 0, 0, 1], 9).unwrap();
+    for (n, most) in [(echo, ICMP_TX_BUF - ICMP_HDR), (dgram, UDP_TX_BUF)] {
+        assert_eq!(m.net.data_put(n, &vec![1; most + 1]), Err(p9::E_INVAL));
+        assert_eq!(m.net.data_put(n, &vec![1; most]), Ok(most));
+        m.turn();
+    }
+    let mut b = [0; 4096];
+    // Its own request comes first, and is no answer.
+    let got = [(); 2].map(|_| m.net.data_recv(echo, &mut b));
+    assert_eq!(got, [0, ICMP_TX_BUF - ICMP_HDR]);
+}
+
+/// A peer without room tells of its room once, and that packet is lost: it is asked again, for
+/// as long as something waits for it and no longer.
+#[test]
+fn a_lost_word_of_room_is_asked_for() {
+    let (mut m, far) = on_a_cable();
+    let ln = m.listen();
+    let peer = [10, 0, 0, 2];
+    let (n, ours) = called_by_hand(&mut m, &far, ln, peer, 7);
+    assert_eq!(m.net.data_put(n, b"hi"), Ok(2));
+    m.turn();
+    let word = |window: u16, ack: u32| {
+        let mut s = Seg::new(peer, 8, ours + ack, ACK);
+        s.window = window;
+        s.frame()
+    };
+    m.nic.bring(word(0, 3));
+    m.turn();
+    assert_eq!(m.net.data_put(n, b"more"), Ok(4));
     m.turn();
     far.lose();
-    assert_eq!(m.net.data_send(n, b"hello"), 5);
+    for _ in 0..5 {
+        later(&mut m, 11);
+        m.turn();
+        assert!(carried(&far).iter().all(|c| c.1 != b"more"));
+        assert!(far.lose() >= 1, "nobody asks");
+        m.nic.bring(word(0, 3));
+        m.turn();
+        far.lose();
+    }
+    later(&mut m, 11);
     m.turn();
-    let sent = far.rx.take();
-    assert_eq!(
-        (sent.len(), sent[0][23], &sent[0][42..47]),
-        (1, 1, &b"hello"[..])
-    );
+    far.lose();
+    m.nic.bring(word(1000, 3));
+    m.turn();
+    assert!(carried(&far).iter().any(|c| c.1 == b"more"));
+    m.nic.bring(word(1000, 7));
+    m.turn();
+    far.lose();
+    for _ in 0..5 {
+        later(&mut m, 60);
+        m.turn();
+    }
+    assert_eq!(segments(&far), [], "nothing is owed");
+}
+
+/// What a full card held up is looked at again soon, not when the next timer is due.
+#[test]
+fn a_full_card_is_looked_at_again_soon() {
+    let (mut m, far) = on_a_cable();
+    m.nic.bring(arp_reply([10, 0, 0, 2]));
+    m.turn();
+    far.lose();
+    assert_eq!(m.net.hurry_ms(), None);
+    let n = m.clone(PROTO_UDP);
+    m.net.udp_connect(n, [10, 0, 0, 2], 9).unwrap();
+    m.nic.room = 2;
+    for _ in 0..5 {
+        assert_eq!(m.net.data_put(n, b"x"), Ok(1));
+    }
+    for left in [3, 1] {
+        m.net.poll(&mut m.nic);
+        assert_eq!(far.lose(), 2, "{left} left");
+        assert_eq!(m.net.hurry_ms(), Some(CARD_FULL_MS));
+    }
+    m.net.poll(&mut m.nic);
+    assert_eq!((far.lose(), m.net.hurry_ms()), (1, None));
+}
+
+/// One packet is no reason to hear nobody else: neither a caller's that is not there, nor one
+/// after the other's.
+#[test]
+fn a_caller_that_falls_silent_is_given_up() {
+    let (mut m, far) = on_a_cable();
+    let ln = m.listen();
+    for k in 0..3 {
+        let gone = [10, 0, 0, 10 + k];
+        m.nic.bring(arp_reply(gone));
+        m.nic.bring(Seg::new(gone, 7, 0, SYN).frame());
+        m.turn();
+        m.net.sweep_stale_connects();
+        assert_eq!(m.tcp(ln).state(), tcp::State::SynReceived);
+        // One that is only slow is waited for.
+        later(&mut m, 4);
+        m.net.sweep_stale_connects();
+        m.turn();
+        assert_eq!(m.tcp(ln).state(), tcp::State::SynReceived);
+        later(&mut m, 2);
+        m.net.sweep_stale_connects();
+        assert_eq!(m.tcp(ln).state(), tcp::State::Listen);
+    }
+    // A call that waits to be taken is not half done, however long it waits, and the time of
+    // the one before is not held against the next.
+    let peer = [10, 0, 0, 3];
+    m.nic.bring(arp_reply(peer));
+    m.nic.bring(Seg::new(peer, 7, 0, SYN).frame());
+    m.turn();
+    m.net.sweep_stale_connects();
+    let ours = segments(&far).last().unwrap().0;
+    later(&mut m, 4);
+    m.net.sweep_stale_connects();
+    m.nic
+        .bring(Seg::new(peer, 8, ours.wrapping_add(1), ACK).frame());
+    m.turn();
+    for _ in 0..3 {
+        later(&mut m, 60);
+        m.net.sweep_stale_connects();
+        m.turn();
+    }
+    let n = m.accept(ln).unwrap();
+    assert_eq!(m.tcp(n).state(), tcp::State::Established);
 }
 
 #[test]
@@ -703,68 +856,133 @@ fn a_hole_where_the_numbers_begin_anew_is_reported() {
     assert_eq!(m.read(n), b"abcdefghijklmno");
 }
 
-/// Answer what the machine asks of a DHCP server for `secs` seconds. The server speaks from
-/// `source` and gives `address` and `router`, for ten minutes; `times` are its T1 and T2.
-fn served(
+/// What a DHCP server at `source` answers to `f`, and whether that asks for an offer. It gives
+/// `address` and `router`, for ten minutes; `times` are its T1 and T2.
+fn dhcp_answer(
+    f: &[u8],
     source: [u8; 4],
     [address, router]: [[u8; 4]; 2],
     times: [Option<u32>; 2],
-    secs: u64,
-) -> Machine {
-    let (mut m, far) = on_a_cable();
-    m.net.ifc_clear();
-    m.net.dhcp = Some(m.net.sockets.add(dhcpv4::Socket::new()));
-    for _ in 0..secs / 10 {
-        for _ in 0..4 {
-            let up = m.net.ifc.up;
-            m.turn();
-            // It is renewed before it ends.
-            assert!(m.net.ifc.up || !up, "{times:?}");
-            for f in far.rx.borrow_mut().drain(..) {
-                if f[12..14] != [8, 0] || f[23] != 17 {
-                    continue;
-                }
-                // Op, hardware, xid, and the client's hardware address stay as they were.
-                let mut q = f[42..42 + 236].to_vec();
-                let option = |code: u8| {
-                    let mut o = &f[42 + 240..];
-                    while o[0] != code {
-                        o = &o[2 + o[1] as usize..];
-                    }
-                    o[2]
-                };
-                let kind = if option(53) == 1 { 2 } else { 5 };
-                q[0] = 2;
-                q[16..20].copy_from_slice(&address);
-                q.extend([99, 130, 83, 99, 53, 1, kind, 54, 4, 10, 0, 0, 2]);
-                q.extend([1, 4, 255, 255, 255, 0, 51, 4, 0, 0, 2, 88, 3, 4]);
-                q.extend(router);
-                for (code, t) in [58, 59].into_iter().zip(times) {
-                    if let Some(t) = t {
-                        q.extend([code, 4]);
-                        q.extend(t.to_be_bytes());
-                    }
-                }
-                q.push(255);
-                let mut u = [67u16, 68, 8 + q.len() as u16, 0]
-                    .map(u16::to_be_bytes)
-                    .concat();
-                u.extend(q);
-                let mut answer = packet(source, [255; 4], 17, u, 6);
-                answer[..6].copy_from_slice(&[255; 6]);
-                m.nic.bring(answer);
-            }
+) -> Vec<u8> {
+    // Op, hardware, xid, and the client's hardware address stay as they were.
+    let mut q = f[42..42 + 236].to_vec();
+    let kind = if discovers(f) { 2 } else { 5 };
+    q[0] = 2;
+    q[16..20].copy_from_slice(&address);
+    q.extend([99, 130, 83, 99, 53, 1, kind, 54, 4, 10, 0, 0, 2]);
+    q.extend([1, 4, 255, 255, 255, 0, 51, 4, 0, 0, 2, 88, 3, 4]);
+    q.extend(router);
+    for (code, t) in [58, 59].into_iter().zip(times) {
+        if let Some(t) = t {
+            q.extend([code, 4]);
+            q.extend(t.to_be_bytes());
         }
-        later(&mut m, 10);
     }
-    m
+    q.push(255);
+    let mut u = [67u16, 68, 8 + q.len() as u16, 0]
+        .map(u16::to_be_bytes)
+        .concat();
+    u.extend(q);
+    let mut answer = packet(source, [255; 4], 17, u, 6);
+    answer[..6].copy_from_slice(&[255; 6]);
+    answer
 }
+
+/// A datagram to a DHCP server.
+fn to_dhcp(f: &[u8]) -> bool {
+    f[12..14] == [8, 0] && f[23] == 17 && f[36..38] == [0, 67]
+}
+
+fn discovers(f: &[u8]) -> bool {
+    let mut o = &f[42 + 240..];
+    while o[0] != 53 {
+        o = &o[2 + o[1] as usize..];
+    }
+    o[2] == 1
+}
+
+/// 10.0.0.1 no more: the machine has no address and asks for one.
+fn asks(m: &mut Machine) {
+    m.net.ifc_clear();
+    m.net.leases = true;
+    assert!(m.net.dhcp_renew());
+}
+
+/// A machine that is served by a DHCP server.
+struct Served {
+    m: Machine,
+    far: NicDevice,
+    /// How often it asked for an offer.
+    offers: usize,
+    /// What its log tells: leases taken, refused, lost.
+    told: [usize; 3],
+    /// Whether the server can be reached by its address; a client that cannot asks everybody,
+    /// later.
+    near: bool,
+}
+
+impl Served {
+    fn new() -> Served {
+        let (mut m, far) = on_a_cable();
+        asks(&mut m);
+        let (offers, told) = (0, [0; 3]);
+        Served {
+            m,
+            far,
+            offers,
+            told,
+            near: true,
+        }
+    }
+
+    /// `secs` seconds in which `answer` says what the server does with each question.
+    fn go(&mut self, secs: u64, mut answer: impl FnMut(&[u8]) -> Option<Vec<u8>>) {
+        for _ in 0..secs / 10 {
+            for _ in 0..4 {
+                self.m.net.poll(&mut self.m.nic);
+                match self.m.net.poll_dhcp() {
+                    DhcpDelta::Renewed { .. } => self.told[0] += 1,
+                    DhcpDelta::Refused { .. } => self.told[1] += 1,
+                    DhcpDelta::Lost => self.told[2] += 1,
+                    DhcpDelta::None => {}
+                }
+                self.m.net.poll(&mut self.m.nic);
+                let came = self.far.rx.take();
+                let asked = came
+                    .iter()
+                    .find(|f| f[12..14] == [8, 6] && f[38..42] == SERVER);
+                if let Some(f) = asked.filter(|_| self.near) {
+                    self.m.nic.bring(arp_answer(f));
+                }
+                for f in came.iter().filter(|f| to_dhcp(f)) {
+                    self.offers += discovers(f) as usize;
+                    if let Some(a) = answer(f) {
+                        self.m.nic.bring(a);
+                    }
+                }
+            }
+            later(&mut self.m, 10);
+        }
+    }
+
+    fn leased(&self) -> Option<([u8; 4], Option<[u8; 4]>)> {
+        let ifc = &self.m.net.ifc;
+        let on_card = self.m.net.iface.ipv4_addr().map(|a| a.octets());
+        assert_eq!(on_card, ifc.up.then_some(ifc.addr));
+        ifc.up.then_some((ifc.addr, ifc.gw))
+    }
+}
+
+/// What an honest server answers.
+fn honest(f: &[u8]) -> Option<Vec<u8>> {
+    Some(dhcp_answer(f, SERVER, [MINE, SERVER], [None; 2]))
+}
+
+const SERVER: [u8; 4] = [10, 0, 0, 2];
+const MINE: [u8; 4] = [10, 0, 0, 7];
 
 #[test]
 fn no_lease_ends_the_machine() {
-    let server = [10, 0, 0, 2];
-    let mine = [10, 0, 0, 7];
-    let leased = |m: &Machine| m.net.ifc.up.then_some((m.net.ifc.addr, m.net.ifc.gw));
     let good = [[None, None], [Some(100), None], [Some(100), Some(500)]];
     // Times that are not in their order are not used.
     let odd = [
@@ -774,29 +992,344 @@ fn no_lease_ends_the_machine() {
         [Some(u32::MAX), Some(u32::MAX)],
         [Some(0), Some(0)],
     ];
-    for times in good.into_iter().chain(odd) {
-        let m = served(server, [mine, server], times, 1200);
-        assert_eq!(leased(&m), Some((mine, Some(server))), "{times:?}");
+    let all = good.into_iter().chain(odd);
+    for (times, near) in all.flat_map(|t| [(t, true), (t, false)]) {
+        let mut s = Served::new();
+        s.near = near;
+        s.go(1200, |f| {
+            Some(dhcp_answer(f, SERVER, [MINE, SERVER], times))
+        });
+        assert_eq!(s.leased(), Some((MINE, Some(SERVER))), "{times:?}");
+        // It is renewed before it ends.
+        assert_eq!((s.offers, s.told), (1, [1, 0, 0]), "{times:?}");
     }
-    assert_eq!(
-        leased(&served([0; 4], [mine, server], [None; 2], 700)),
-        None
-    );
-    for address in [[127, 0, 0, 1], [240, 0, 0, 1], [0, 0, 0, 9]] {
-        assert_eq!(
-            leased(&served(server, [address, server], [None; 2], 700)),
-            None
-        );
-    }
+    let mut s = Served::new();
+    s.go(700, |f| {
+        Some(dhcp_answer(f, [0; 4], [MINE, SERVER], [None; 2]))
+    });
+    assert_eq!((s.leased(), s.told), (None, [0; 3]));
     // A router that is no host's is none, and nothing beyond this network is asked for.
-    for router in [[0; 4], [224, 0, 0, 1], [255; 4]] {
-        let mut m = served(server, [mine, router], [None; 2], 60);
-        assert_eq!(leased(&m), Some((mine, None)), "{router:?}");
-        let n = m.clone(PROTO_UDP);
-        let _ = m.net.udp_connect(n, [192, 0, 2, 1], 9);
-        m.net.data_send(n, b"x");
-        m.turn();
+    for router in [[0; 4], [224, 0, 0, 1], [255; 4], [10, 0, 0, 255]] {
+        let mut s = Served::new();
+        s.go(60, |f| {
+            Some(dhcp_answer(f, SERVER, [MINE, router], [None; 2]))
+        });
+        assert_eq!(s.leased(), Some((MINE, None)), "{router:?}");
+        let n = s.m.clone(PROTO_UDP);
+        let _ = s.m.net.udp_connect(n, [192, 0, 2, 1], 9);
+        let _ = s.m.net.data_put(n, b"x");
+        s.m.turn();
     }
+}
+
+/// An address no machine can have is refused, that is told, and the next lease is asked for
+/// after a pause: from a server that was wrong once, or from another.
+#[test]
+fn a_refused_lease_is_not_the_last_word() {
+    for bad in [
+        [127, 0, 0, 1],
+        [240, 0, 0, 1],
+        [0, 0, 0, 9],
+        [10, 0, 0, 255],
+    ] {
+        let wrong = |f: &[u8]| Some(dhcp_answer(f, SERVER, [bad, SERVER], [None; 2]));
+        let mut s = Served::new();
+        s.go(300, wrong);
+        assert_eq!((s.leased(), s.told[0], s.told[2]), (None, 0, 0));
+        // Each refusal is one question, and there is a pause between two.
+        assert!((10..=30).contains(&s.told[1]), "{:?}", s.told);
+        assert!(s.offers <= 31, "{}", s.offers);
+        s.go(30, honest);
+        assert_eq!(s.leased(), Some((MINE, Some(SERVER))));
+
+        // The same in a lease that is renewed: the address from before is given up, for
+        // nobody watches its end.
+        s.go(400, wrong);
+        assert_eq!(s.leased(), None);
+        s.go(30, honest);
+        assert_eq!(s.leased(), Some((MINE, Some(SERVER))));
+        assert_eq!(s.told[2], 0);
+    }
+}
+
+/// An address set by hand is no lease: it does not end with one, and none takes its place. One
+/// that was removed stays away. Both until a lease is asked for.
+#[test]
+fn a_hand_set_address_outlives_the_lease() {
+    let hand = [10, 0, 0, 9];
+    let mut s = Served::new();
+    s.go(60, honest);
+    assert_eq!(s.leased(), Some((MINE, Some(SERVER))));
+    s.m.net.ipifc_ctl(b"add 10.0.0.9 24").unwrap();
+    s.go(2000, |_| None);
+    assert_eq!(s.leased(), Some((hand, None)));
+    s.go(2000, honest);
+    assert_eq!((s.leased(), s.offers), (Some((hand, None)), 1));
+    s.m.net.ipifc_ctl(b"renew").unwrap();
+    // It stays until there is another.
+    s.go(60, |_| None);
+    assert_eq!(s.leased(), Some((hand, None)));
+    s.go(60, honest);
+    assert_eq!(s.leased(), Some((MINE, Some(SERVER))));
+    s.m.net.ipifc_ctl(b"remove").unwrap();
+    s.go(2000, honest);
+    assert_eq!(s.leased(), None);
+    s.m.net.ipifc_ctl(b"renew").unwrap();
+    s.go(60, honest);
+    assert_eq!(s.leased(), Some((MINE, Some(SERVER))));
+    // Somebody who sets an address while a refused lease is paused for has it for good.
+    s.m.net.ipifc_ctl(b"renew").unwrap();
+    s.go(10, |f| {
+        Some(dhcp_answer(f, SERVER, [[240, 0, 0, 1], SERVER], [None; 2]))
+    });
+    s.m.net.ipifc_ctl(b"add 10.0.0.9 24").unwrap();
+    s.go(60, honest);
+    assert_eq!(s.leased(), Some((hand, None)));
+    // A machine that never asks for a lease has nothing to renew.
+    let (mut m, _far) = on_a_cable();
+    assert_eq!(m.net.ipifc_ctl(b"renew"), Err(()));
+}
+
+/// Frames without an end, a millisecond apart; now and then what a DHCP server says.
+struct Flood {
+    nic: NicDevice,
+    far: NicDevice,
+    serves: bool,
+    frames: usize,
+}
+
+impl Device for Flood {
+    type RxToken<'a> = crate::Rx;
+    type TxToken<'a> = crate::Tx;
+
+    fn receive(&mut self, now: SmolInstant) -> Option<(crate::Rx, crate::Tx)> {
+        libthyla_rs::time::pass(1);
+        self.frames += 1;
+        let asked = self.far.rx.take();
+        let q = asked.iter().find(|f| self.serves && to_dhcp(f));
+        self.nic
+            .bring(q.and_then(|f| honest(f)).unwrap_or(ping([10, 0, 0, 2])));
+        self.nic.receive(now)
+    }
+
+    fn transmit(&mut self, now: SmolInstant) -> Option<crate::Tx> {
+        self.nic.transmit(now)
+    }
+
+    fn capabilities(&self) -> smoltcp::phy::DeviceCapabilities {
+        self.nic.capabilities()
+    }
+}
+
+/// A start waits for its lease and not for ever, whether the network is silent or never falls
+/// silent; and what it did not get in time it gets later.
+#[test]
+fn a_start_waits_five_seconds_for_a_lease() {
+    for flood in [false, true] {
+        for serves in [false, true] {
+            let (mut m, far) = on_a_cable();
+            asks(&mut m);
+            let begun = m.net.now_ms();
+            let told = RefCell::new(0);
+            let count = |d: &DhcpDelta| {
+                *told.borrow_mut() += matches!(d, DhcpDelta::Renewed { .. }) as usize;
+            };
+            let got = if flood {
+                let nic = m.nic;
+                let mut f = Flood {
+                    nic,
+                    far,
+                    serves,
+                    frames: 0,
+                };
+                let got = m.net.first_lease(&mut f, count);
+                assert!(f.frames > 0 && (serves || f.frames >= 4000));
+                got
+            } else if serves {
+                // The questions are answered as they come.
+                let mut f = Answers { nic: m.nic, far };
+                m.net.first_lease(&mut f, count)
+            } else {
+                m.net.first_lease(&mut m.nic, count)
+            };
+            assert_eq!((got, *told.borrow()), (serves, serves as usize));
+            assert_eq!(m.net.ifc.up, serves);
+            let took = m.net.now_ms() - begun;
+            if serves {
+                assert!(took < 1000, "{took}");
+            } else {
+                assert!(
+                    (FIRST_LEASE_MS..FIRST_LEASE_MS + 200).contains(&took),
+                    "{took}"
+                );
+            }
+        }
+    }
+    let mut s = Served::new();
+    assert!(!s.m.net.first_lease(&mut s.m.nic, |_| ()));
+    s.go(60, honest);
+    assert_eq!(s.leased(), Some((MINE, Some(SERVER))));
+}
+
+/// A cable with a DHCP server at its other end.
+struct Answers {
+    nic: NicDevice,
+    far: NicDevice,
+}
+
+impl Device for Answers {
+    type RxToken<'a> = crate::Rx;
+    type TxToken<'a> = crate::Tx;
+
+    fn receive(&mut self, now: SmolInstant) -> Option<(crate::Rx, crate::Tx)> {
+        for f in self.far.rx.take().iter().filter(|f| to_dhcp(f)) {
+            self.nic.bring(honest(f)?);
+        }
+        self.nic.receive(now)
+    }
+
+    fn transmit(&mut self, now: SmolInstant) -> Option<crate::Tx> {
+        self.nic.transmit(now)
+    }
+
+    fn capabilities(&self) -> smoltcp::phy::DeviceCapabilities {
+        self.nic.capabilities()
+    }
+}
+
+/// Whatever a DHCP server, a resolver and the machines on the way say, netd goes on, and an
+/// honest server is heard after it.
+#[test]
+fn nothing_a_server_says_ends_the_machine() {
+    let rounds: u32 = std::env::var("NETD_SAID").map_or(20_000, |v| v.parse().unwrap());
+    let mut r = dice();
+    let (mut m, far) = on_a_cable();
+    asks(&mut m);
+    m.net.reseed_resolver(Some(SERVER));
+    let mut queries = Vec::new();
+    // Leases taken, refused, lost; questions to the server and to the resolver.
+    let mut seen = [0usize; 5];
+    for _ in 0..rounds {
+        m.net.poll(&mut m.nic);
+        match m.net.poll_dhcp() {
+            DhcpDelta::Renewed { .. } => seen[0] += 1,
+            DhcpDelta::Refused { .. } => seen[1] += 1,
+            DhcpDelta::Lost => seen[2] += 1,
+            DhcpDelta::None => {}
+        }
+        m.net.poll(&mut m.nic);
+        for f in far.rx.take() {
+            if f[12..14] == [8, 6] {
+                // Whoever is asked for is there, or not.
+                if r(4) != 0 {
+                    m.nic.bring(arp_answer(&f));
+                }
+                continue;
+            }
+            let mut a = if to_dhcp(&f) {
+                seen[3] += 1;
+                let mut ip = || match r(12) {
+                    0 => [0; 4],
+                    1 => [255; 4],
+                    2 => [127, 0, 0, 1],
+                    3 => [224, 0, 0, 1],
+                    4 => [10, 0, 0, 255],
+                    5 => [240, 0, 0, 1],
+                    k => [10, 0, 0, k as u8],
+                };
+                let (source, gives) = (ip(), [ip(), ip()]);
+                let mut t = || match r(6) {
+                    0 => Some(0),
+                    1 => Some(u32::MAX),
+                    2 => Some(r(1200)),
+                    _ => None,
+                };
+                let times = [t(), t()];
+                let mut a = dhcp_answer(&f, source, gives, times);
+                // An option's number, length or value; the mask and how long it lasts too.
+                if r(2) == 0 {
+                    let options = a.len() - (42 + 240);
+                    for _ in 0..r(3) + 1 {
+                        a[42 + 240 + r(options as u32) as usize] =
+                            [0, 255, 4, r(256) as u8][r(4) as usize];
+                    }
+                }
+                // No sum over the datagram.
+                a[40..42].copy_from_slice(&[0; 2]);
+                a
+            } else if f[23] == 17 && f[36..38] == [0, 53] {
+                seen[4] += 1;
+                let mut body = f[42..].to_vec();
+                body[2] = 0x81;
+                body[3] = 0x80 | r(6) as u8 * (r(4) == 0) as u8;
+                body[7] = r(4) as u8;
+                // Names that point at themselves, before the packet and beyond it.
+                for _ in 0..body[7] {
+                    let at = [12, r(64) as u8, r(256) as u8][r(3) as usize];
+                    body.extend([0xc0, at, 0, [1, 5, 28, r(256) as u8][r(4) as usize]]);
+                    body.extend([0, 1, 0, 0, 0, 9, 0, [4, 2, 0, 255][r(4) as usize]]);
+                    body.extend([[10, 0, 0, 9], [0xc0, 12, 0xc0, 40]][r(2) as usize]);
+                }
+                if r(4) == 0 {
+                    let at = r(body.len() as u32) as usize;
+                    body[at] = r(256) as u8;
+                }
+                if r(20) == 0 {
+                    body.truncate(r(body.len() as u32) as usize);
+                }
+                let ports = [53, u16::from_be_bytes([f[34], f[35]])];
+                let mut u = [ports[0], ports[1], 8 + body.len() as u16, 0]
+                    .map(u16::to_be_bytes)
+                    .concat();
+                u.extend(body);
+                packet(SERVER, f[26..30].try_into().unwrap(), 17, u, 6)
+            } else {
+                continue;
+            };
+            // Or somebody on the way says it cannot go there, and shows some of it.
+            if r(6) == 0 {
+                let mut b = vec![[3, 11, 5, 12][r(4) as usize], r(16) as u8, 0, 0];
+                b.extend([0, 0, r(256) as u8, r(256) as u8]);
+                b.extend(&f[14..14 + r(f.len() as u32 - 14) as usize]);
+                m.nic
+                    .bring(packet(SERVER, f[26..30].try_into().unwrap(), 1, b, 2));
+            }
+            if r(30) == 0 {
+                a.truncate(r(a.len() as u32) as usize);
+            }
+            m.nic.bring(a);
+        }
+        match r(12) {
+            0 => {
+                let name = [&b"a.example"[..], b"x", b"b.c.d.e.f"][r(3) as usize];
+                queries.extend(m.net.dns_query_start(name));
+            }
+            1 if queries.len() > 3 => m.net.dns_cancel(queries.swap_remove(0)),
+            2 if r(20) == 0 => drop(m.net.ipifc_ctl(b"renew")),
+            3 => later(&mut m, r(40) as u64),
+            _ => {}
+        }
+        let mut k = 0;
+        while k < queries.len() {
+            if matches!(m.net.dns_poll(queries[k]), DnsPoll::Pending) {
+                k += 1;
+            } else {
+                queries.swap_remove(k);
+            }
+        }
+    }
+    eprintln!("leases taken, refused, lost; asked, looked up: {seen:?}");
+    assert!(seen.iter().all(|&n| n as u32 >= rounds / 2000), "{seen:?}");
+    m.net.ipifc_ctl(b"renew").unwrap();
+    let mut s = Served {
+        m,
+        far,
+        offers: 0,
+        told: [0; 3],
+        near: true,
+    };
+    s.go(60, honest);
+    assert_eq!(s.leased(), Some((MINE, Some(SERVER))));
 }
 
 #[test]

@@ -45,7 +45,7 @@ use smoltcp::iface::{
 };
 use smoltcp::phy::{ChecksumCapabilities, Device, Loopback, Medium};
 use smoltcp::socket::{dhcpv4, dns, icmp, tcp, udp};
-use smoltcp::time::Instant as SmolInstant;
+use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
 use smoltcp::wire::{
     DnsQueryType, EthernetAddress, HardwareAddress, Icmpv4Packet, Icmpv4Repr, IpAddress, IpCidr,
     IpEndpoint, IpListenEndpoint, Ipv4Address, Ipv4Cidr,
@@ -125,17 +125,32 @@ const UDP_TX_BUF: usize = 4096;
 
 /// Packets a socket may send in one pass over the stack.
 const EGRESS_STEPS: usize = 32;
+/// How long until a card that was full is looked at again.
+const CARD_FULL_MS: u64 = 1;
 /// The most frames one pass takes from the network, however fast they come: the programs
 /// and the timers have their turn.
 const INGRESS_STEPS: usize = 64;
 
 /// Per-connection smoltcp ICMP socket buffer sizes (net-3c). Like UDP, an ICMP
 /// PacketBuffer stores whole packets (an echo request/reply) with per-packet
-/// metadata (the peer IP). A ping is tiny, so 4 slots x 2 KiB is ample.
+/// metadata (the peer IP). A ping is tiny, so 4 slots x 2 KiB is ample. On loopback a
+/// conversation hears its own request beside the answer.
 const ICMP_META_SLOTS: usize = 4;
-const ICMP_RX_BUF: usize = 2048;
+const ICMP_RX_BUF: usize = 2 * ICMP_TX_BUF;
 const ICMP_TX_BUF: usize = 2048;
 const ICMP_HDR: usize = 8;
+const UDP_HDR: usize = 8;
+const IP_HDR: usize = 20;
+
+/// How often a peer is asked that has bytes of ours to take and says nothing.
+const PROBE: SmolDuration = SmolDuration::from_secs(10);
+
+/// How long a start waits for its first lease, and how often it looks. The programs that want
+/// `/net` wait meanwhile, and the warden gives a start ten seconds.
+pub const FIRST_LEASE_MS: u64 = 5_000;
+const LEASE_POLL_MS: u64 = 10;
+/// A client that refused a lease asks again after this: RFC 2131 3.1.5.
+const LEASE_REFUSED_MS: u64 = 10_000;
 
 /// The largest `data` chunk a single Tread drains from a socket's rx buffer.
 /// 32 KiB (Weft-0) matches SRV_MSIZE so one Tread moves a full msize payload.
@@ -560,6 +575,10 @@ struct PendingConnect {
 /// immediately via ConnectState::Failed; this bounds only the silent case.
 const CONNECT_TIMEOUT_MS: u64 = 15_000;
 
+/// How long a caller may be silent halfway through the handshake: it holds the listener's one
+/// socket, and nobody else is heard meanwhile. Our answer goes out three times in this.
+const HALF_OPEN_MS: u64 = 5_000;
+
 /// A held readiness ARM (NET-DESIGN 12.2): a `read(/net/<proto>/N/ready)` without
 /// the snapshot bit, whose poll mask (the Tread OFFSET) was not satisfied when it
 /// arrived. netd HOLDS the Rread until the socket becomes ready for the mask (or
@@ -734,7 +753,20 @@ pub enum DnsProbeResult {
     NoServer,
 }
 
-/// The outcome of draining the DHCP socket in the resident loop (#293).
+/// Let smoltcp ask a peer that owes us an answer. One without room for more tells of its room
+/// once, and that packet may be lost: with no question neither side ever speaks again.
+fn ask_what_is_owed(s: &mut tcp::Socket) {
+    let owes = s.send_queue() > 0
+        || matches!(
+            s.state(),
+            tcp::State::FinWait1 | tcp::State::Closing | tcp::State::LastAck
+        );
+    if owes != s.keep_alive().is_some() {
+        s.set_keep_alive(owes.then_some(PROBE));
+    }
+}
+
+/// The outcome of draining the DHCP socket (#293).
 pub enum DhcpDelta {
     /// No pending lease event this tick (the common case).
     None,
@@ -743,8 +775,12 @@ pub enum DhcpDelta {
     Renewed {
         addr: [u8; 4],
         prefix: u8,
-        dns_changed: bool,
+        gw: Option<[u8; 4]>,
+        dns: Option<[u8; 4]>,
     },
+    /// The lease has an address this machine cannot have. It is not taken, the one from before
+    /// is given up, and the client asks anew after LEASE_REFUSED_MS.
+    Refused { addr: [u8; 4], prefix: u8 },
     /// The lease was lost (expired / NAK); the address + default route were
     /// cleared and the link marked down until a fresh lease re-applies.
     Lost,
@@ -831,7 +867,12 @@ pub struct Net {
     // (poll_dhcp) and re-applies them to the live iface/route/resolver -- without
     // that the link silently dies at the first lease event (T1 ~= 60s on slirp's
     // 120s default lease). None for a statically-configured iface (the selftests).
+    // An address set by hand ends the client, and `renew` makes a new one.
     dhcp: Option<SocketHandle>,
+    // Whether this machine may ask for a lease at all.
+    leases: bool,
+    // When the client asks again after a lease that was refused.
+    lease_again_ms: Option<u64>,
     // The live interface-config snapshot (net-4c): the lease (or static) facts,
     // surfaced read-only through /net/ipifc/0 + /net/ndb. Kept coherent with the
     // iface by ifc_set_static / ifc_clear.
@@ -842,11 +883,13 @@ pub struct Net {
     lo: Option<LoStack>,
     // The last pass left frames behind.
     behind: bool,
+    // It ended with a card that takes no more.
+    full: bool,
 }
 
 impl Net {
-    /// Build the connection table around the already-configured smoltcp
-    /// interface + socket set (moved in after DHCP bring-up). `base` is the
+    /// Build the connection table around the smoltcp interface + socket set
+    /// (moved in; the DHCP client, if any, is in the set). `base` is the
     /// monotonic anchor for smoltcp's millisecond clock. `ifc` is the live
     /// interface-config snapshot (net-4c): its `dns` field (the DHCP-learned
     /// primary resolver) installs the shared DNS socket -- None leaves `dns`
@@ -865,6 +908,10 @@ impl Net {
             let server = IpAddress::Ipv4(Ipv4Address::new(d[0], d[1], d[2], d[3]));
             sockets.add(dns::Socket::new(&[server], Vec::new()))
         });
+        if let Some(h) = dhcp {
+            // A new client tells of a lost lease it never had.
+            let _ = sockets.get_mut::<dhcpv4::Socket>(h).poll();
+        }
         Net {
             iface,
             sockets,
@@ -886,36 +933,64 @@ impl Net {
             pending: Vec::new(),
             dns,
             dhcp,
+            leases: dhcp.is_some(),
+            lease_again_ms: None,
             ifc,
             lo: None,
             behind: false,
+            full: false,
         }
     }
 
-    /// Drain + re-apply the DHCP socket's pending event each resident-loop tick.
-    /// smoltcp drives the RENEW/REBIND request/ack exchange inside `iface.poll`,
-    /// but the resulting `Configured`/`Deconfigured` EVENTS are delivered only via
-    /// this `poll()` -- and the bring-up apply (main.rs) ran ONCE. On QEMU slirp the
-    /// lease auto-renews silently (no event ever fires, so this is a no-op there),
-    /// but a REAL DHCP server's lease genuinely expires/re-leases; without re-
-    /// applying here, that renewed/re-acquired lease would never reach the live
-    /// iface address / default route / resolver. This is the resident twin of the
-    /// bring-up apply. Returns a (rare) delta for the caller to log. (NOTE: this is
-    /// NOT the #293 fix -- that DNS death was the unbounded connect ARP-storm, see
-    /// sweep_stale_connects; this is the companion DHCP-renewal-correctness path
-    /// that also backs the `ipconfig renew` ctl verb.)
+    /// Serve the stack until the first lease, FIRST_LEASE_MS at most; whether there is one.
+    /// `told` hears of what comes. A start without a lease goes on: the client goes on asking.
+    pub fn first_lease<D: Device + ?Sized>(
+        &mut self,
+        device: &mut D,
+        told: impl Fn(&DhcpDelta),
+    ) -> bool {
+        let until = self.now_ms() + FIRST_LEASE_MS;
+        while self.now_ms() < until {
+            self.poll(device);
+            let delta = self.poll_dhcp();
+            told(&delta);
+            if matches!(delta, DhcpDelta::Renewed { .. }) {
+                return true;
+            }
+            if !self.behind {
+                let _ = sleep(Duration::from_millis(LEASE_POLL_MS));
+            }
+        }
+        false
+    }
+
+    /// Drain + apply the DHCP socket's pending event, at the start and each
+    /// resident-loop tick. smoltcp drives the RENEW/REBIND request/ack exchange inside
+    /// `iface.poll`, but the resulting `Configured`/`Deconfigured` EVENTS are delivered
+    /// only via this `poll()`. On QEMU slirp the lease auto-renews silently (no event
+    /// ever fires after the first), but a REAL DHCP server's lease genuinely
+    /// expires/re-leases; without applying that here, a renewed/re-acquired lease would
+    /// never reach the live iface address / default route / resolver. Returns a (rare)
+    /// delta for the caller to log.
     pub fn poll_dhcp(&mut self) -> DhcpDelta {
         let h = match self.dhcp {
             Some(h) => h,
             None => return DhcpDelta::None,
         };
+        if let Some(at) = self.lease_again_ms {
+            if self.now_ms() < at {
+                return DhcpDelta::None;
+            }
+            self.dhcp_renew();
+            // The end of the lease that was refused, which nobody had.
+            let _ = self.sockets.get_mut::<dhcpv4::Socket>(h).poll();
+        }
         let ev = self.sockets.get_mut::<dhcpv4::Socket>(h).poll();
         match ev {
             Some(dhcpv4::Event::Configured(cfg)) if is_ours(cfg.address) => {
                 let cidr = cfg.address;
-                let router = cfg.router.filter(|r| is_host(r.octets()));
+                let router = cfg.router.filter(|r| is_gate(r.octets(), cidr));
                 let new_dns = cfg.dns_servers.first().map(|d| d.octets());
-                let dns_changed = new_dns != self.ifc.dns;
                 self.iface.update_ip_addrs(|a| {
                     a.clear();
                     let _ = a.push(IpCidr::Ipv4(cidr));
@@ -926,7 +1001,7 @@ impl Net {
                 if let Some(r) = router {
                     let _ = self.iface.routes_mut().add_default_ipv4_route(r);
                 }
-                if dns_changed {
+                if new_dns != self.ifc.dns {
                     self.reseed_resolver(new_dns);
                 }
                 self.ifc.addr = cidr.address().octets();
@@ -936,23 +1011,36 @@ impl Net {
                 self.ifc.up = true;
                 self.ifc.dynamic = true;
                 DhcpDelta::Renewed {
-                    addr: cidr.address().octets(),
-                    prefix: cidr.prefix_len(),
-                    dns_changed,
+                    addr: self.ifc.addr,
+                    prefix: self.ifc.prefix,
+                    gw: self.ifc.gw,
+                    dns: self.ifc.dns,
                 }
             }
+            Some(dhcpv4::Event::Configured(cfg)) => {
+                let (addr, prefix) = (cfg.address.address().octets(), cfg.address.prefix_len());
+                // The client knows only the new lease: nobody would tell of the end of the one
+                // from before.
+                self.lease_gone();
+                self.lease_again_ms = Some(self.now_ms() + LEASE_REFUSED_MS);
+                DhcpDelta::Refused { addr, prefix }
+            }
             Some(dhcpv4::Event::Deconfigured) => {
-                // Lease lost (expired / NAK). Drop the address + default route and
-                // mark the link down; smoltcp re-DISCOVERs and a fresh Configured
-                // re-applies above. ifc.dns is left intact (a numeric path is
-                // unaffected); the resolver socket keeps its server.
-                self.iface.update_ip_addrs(|a| a.clear());
-                let _ = self.iface.routes_mut().remove_default_ipv4_route();
-                self.ifc.up = false;
+                // Lease lost (expired / NAK). smoltcp re-DISCOVERs and a fresh
+                // Configured re-applies above.
+                self.lease_gone();
                 DhcpDelta::Lost
             }
-            _ => DhcpDelta::None,
+            None => DhcpDelta::None,
         }
+    }
+
+    /// Drop the address + default route and mark the link down. ifc.dns is left intact (a
+    /// numeric path is unaffected); the resolver socket keeps its server.
+    fn lease_gone(&mut self) {
+        self.iface.update_ip_addrs(|a| a.clear());
+        let _ = self.iface.routes_mut().remove_default_ipv4_route();
+        self.ifc.up = false;
     }
 
     /// (Re)seed the shared DNS resolver socket with the lease's primary resolver.
@@ -981,14 +1069,27 @@ impl Net {
     /// Manual DHCP renew (ipconfig renew / the ipifc `renew` ctl verb, #293):
     /// reset the DHCP client to Discovering, forcing a fresh DISCOVER -> lease.
     /// The next `poll_dhcp` drains the resulting `Configured` and re-applies it.
-    /// Returns false on a statically-configured iface (no DHCP socket).
+    /// An address set by hand stays until there is a lease. Returns false on a
+    /// machine that asks for none (the selftests).
     pub fn dhcp_renew(&mut self) -> bool {
+        self.lease_again_ms = None;
         match self.dhcp {
-            Some(h) => {
-                self.sockets.get_mut::<dhcpv4::Socket>(h).reset();
-                true
+            Some(h) => self.sockets.get_mut::<dhcpv4::Socket>(h).reset(),
+            None if self.leases => {
+                let mut client = dhcpv4::Socket::new();
+                let _ = client.poll(); // see `new`
+                self.dhcp = Some(self.sockets.add(client));
             }
-            None => false,
+            None => return false,
+        }
+        true
+    }
+
+    /// The address is somebody's own doing from now on, and no lease or its end changes it.
+    fn dhcp_stop(&mut self) {
+        self.lease_again_ms = None;
+        if let Some(h) = self.dhcp.take() {
+            self.sockets.remove(h);
         }
     }
 
@@ -1253,6 +1354,10 @@ impl Net {
         let now = self.now_ms();
         for n in 0..MAX_SLOTS as u32 {
             let i = n as usize;
+            if self.slots[i].listen_ep.is_some() {
+                self.sweep_silent_caller(n, now);
+                continue;
+            }
             if !self.slots[i].used
                 || self.slots[i].proto != PROTO_TCP
                 || self.slots[i].connect_deadline_ms == 0
@@ -1284,6 +1389,27 @@ impl Net {
         }
     }
 
+    /// Hear the next caller once the one before has said nothing for HALF_OPEN_MS.
+    fn sweep_silent_caller(&mut self, n: u32, now: u64) {
+        let i = n as usize;
+        let (Some(h), Some(ep)) = (self.slot_socket(n), self.slots[i].listen_ep) else {
+            return;
+        };
+        let deadline = self.slots[i].connect_deadline_ms;
+        let socket = self.set_mut(n).get_mut::<tcp::Socket>(h);
+        let half = socket.state() == tcp::State::SynReceived;
+        if half && deadline != 0 && now >= deadline {
+            // The reset is not sent: the caller is not there to hear it.
+            socket.abort();
+            let _ = socket.listen(ep);
+        }
+        self.slots[i].connect_deadline_ms = match deadline {
+            0 if half => now + HALF_OPEN_MS,
+            d if half && now < d => d,
+            _ => 0,
+        };
+    }
+
     /// Service the stack once: TX flush + RX drain across every socket. Called
     /// at the top of each serve-loop iteration and again after dispatching a
     /// batch of 9P requests, so a just-enqueued connect/send egresses this tick
@@ -1292,6 +1418,11 @@ impl Net {
     pub fn poll<D: Device + ?Sized>(&mut self, device: &mut D) {
         self.reap_retired(self.now_ms());
         let ts = self.now();
+        for n in 0..MAX_SLOTS as u32 {
+            if let (Some(PROTO_TCP), Some(h)) = (self.slot_proto(n), self.slot_socket(n)) {
+                ask_what_is_owed(self.set_mut(n).get_mut::<tcp::Socket>(h));
+            }
+        }
         self.behind = true;
         for _ in 0..INGRESS_STEPS {
             let step = self
@@ -1306,6 +1437,7 @@ impl Net {
         let sent_all = (0..EGRESS_STEPS)
             .any(|_| self.iface.poll_egress(ts, device, &mut self.sockets) == PollResult::None);
         self.behind |= !sent_all;
+        self.full = device.transmit(ts).is_none();
         // Service the resident loopback stack on its own device/iface/set
         // (net-8a). Disjoint fields of `lo`, so no aliasing with the NIC poll.
         if let Some(lo) = self.lo.as_mut() {
@@ -1314,9 +1446,15 @@ impl Net {
         self.reap_retired(self.now_ms());
     }
 
-    /// Whether the last pass took or sent its share of frames and there may be more.
-    pub fn behind(&self) -> bool {
-        self.behind
+    /// How soon the stack wants its next pass, whatever else there is to wait for: at once if
+    /// this one left frames behind, soon if the card was full. What a full card held up is no
+    /// timer of the stack's: it counts as sent for this pass.
+    pub fn hurry_ms(&self) -> Option<u64> {
+        match (self.behind, self.full) {
+            (true, _) => Some(0),
+            (false, true) => Some(CARD_FULL_MS),
+            _ => None,
+        }
     }
 
     /// Number of actual TCP transports, including unreferenced mints and
@@ -1402,6 +1540,8 @@ impl Net {
             let expired = !closed && now_ms >= retired.deadline_ms;
             if expired {
                 socket.abort();
+            } else {
+                ask_what_is_owed(socket);
             }
             if closed || expired {
                 self.retired_set(retired.lo).remove(retired.handle);
@@ -1958,6 +2098,9 @@ impl Net {
     ///   add <ip> <mask> [gw]  -- static address (mask = dotted-quad or a /N or
     ///                            bare prefix length); replaces any current addr.
     ///   remove | unbind       -- clear the address + default route.
+    ///   renew                 -- ask for a lease (again).
+    /// The first two end the DHCP client: an address set by hand stays, and one
+    /// that was removed stays away, until `renew`.
     /// `bind ether <dev>` is a v1.x seam (the single NIC is bound at probe), so
     /// it (and any other verb) is rejected honestly rather than silently dropped.
     fn ipifc_ctl(&mut self, data: &[u8]) -> Result<(), ()> {
@@ -1974,7 +2117,7 @@ impl Net {
                     None => None,
                 };
                 let at = Ipv4Cidr::new(ip.into(), prefix);
-                if !is_ours(at) || !gw.is_none_or(is_host) {
+                if !is_ours(at) || !gw.is_none_or(|g| is_gate(g, at)) {
                     return Err(());
                 }
                 self.ifc_set_static(ip, prefix, gw);
@@ -1984,9 +2127,8 @@ impl Net {
                 self.ifc_clear();
                 Ok(())
             }
-            // `renew` (ipconfig renew, #293): reset the DHCP client so it
-            // re-DISCOVERs a lease; the resident loop's poll_dhcp re-applies the
-            // result. Err on a no-DHCP (statically configured) iface.
+            // `renew` (ipconfig renew, #293): the DHCP client (re-)DISCOVERs a
+            // lease; the resident loop's poll_dhcp applies the result.
             b"renew" => {
                 if self.dhcp_renew() {
                     Ok(())
@@ -2002,6 +2144,7 @@ impl Net {
     /// (ifc.dns) is retained -- a static address change does not by itself
     /// change the DNS server (a v1.x `/net/ndb` write would).
     fn ifc_set_static(&mut self, ip: [u8; 4], prefix: u8, gw: Option<[u8; 4]>) {
+        self.dhcp_stop();
         let cidr = Ipv4Cidr::new(Ipv4Address::new(ip[0], ip[1], ip[2], ip[3]), prefix);
         self.iface.update_ip_addrs(|a| {
             a.clear();
@@ -2023,9 +2166,8 @@ impl Net {
 
     /// Clear the interface address + default route (the `remove`/`unbind` verb).
     fn ifc_clear(&mut self) {
-        self.iface.update_ip_addrs(|a| a.clear());
-        let _ = self.iface.routes_mut().remove_default_ipv4_route();
-        self.ifc.up = false;
+        self.dhcp_stop();
+        self.lease_gone();
         self.ifc.gw = None;
         self.ifc.dynamic = false;
     }
@@ -2526,12 +2668,6 @@ impl Net {
                     Some(r) => r,
                     None => return 0, // no target: `connect` first
                 };
-                // Before anything is made of it: the ring of a mapped conversation holds
-                // more than a checksum can add up.
-                if data.len() + ICMP_HDR > ICMP_TX_BUF {
-                    self.slots[n as usize].err = Some("icmp send failed");
-                    return 0;
-                }
                 let ident = self.slots[n as usize].icmp_ident;
                 let seq = self.icmp_seq;
                 self.icmp_seq = self.icmp_seq.wrapping_add(1);
@@ -2568,9 +2704,26 @@ impl Net {
         }
     }
 
+    /// The most bytes a datagram of this conversation may have, None for a stream: what its
+    /// buffer holds and its own stack sends whole, for nothing is sent in pieces. The ring of a
+    /// mapped conversation holds more than that, and more than a checksum can add up.
+    fn datagram_most(&self, n: u32) -> Option<usize> {
+        let (buffer, header) = match self.slot_proto(n)? {
+            PROTO_UDP => (UDP_TX_BUF, UDP_HDR),
+            PROTO_ICMP => (ICMP_TX_BUF - ICMP_HDR, ICMP_HDR),
+            _ => return None,
+        };
+        let on_card = !self.slots[n as usize].lo && self.ifc.mtu != 0;
+        let link = if on_card { self.ifc.mtu } else { usize::MAX };
+        Some(buffer.min(link - IP_HDR - header))
+    }
+
     /// `data_send` for a client's write. 0 says that the window is full, and the writer waits
     /// for POLLOUT; a TCP connection that sends no more is EPIPE.
     fn data_put(&mut self, n: u32, data: &[u8]) -> Result<usize, u32> {
+        if self.datagram_most(n).is_some_and(|most| data.len() > most) {
+            return Err(p9::E_INVAL);
+        }
         match self.data_send(n, data) {
             0 if !data.is_empty() && self.slot_is_mute(n) => Err(p9::E_PIPE),
             k => Ok(k),
@@ -3609,9 +3762,7 @@ pub fn close_retirement_selftest(base: Instant) -> &'static str {
         None => return "yield-owed-missing",
     };
     let owed_queue = net.sockets.get::<tcp::Socket>(owed).send_queue();
-    if owed_queue == 0
-        || net.sockets.get::<tcp::Socket>(quiet).state() != tcp::State::TimeWait
-    {
+    if owed_queue == 0 || net.sockets.get::<tcp::Socket>(quiet).state() != tcp::State::TimeWait {
         return "yield-fixture";
     }
     while net.tcp_transports() < MAX_TCP_TRANSPORTS {
@@ -4006,7 +4157,11 @@ fn dial_leg_never_dialed(conn: &mut Conn, lo: &mut Net) -> Option<&'static str> 
     (got != Opened::Live).then_some("never-dialed-not-live")
 }
 
-fn dial_leg_refused_first(conn: &mut Conn, lo: &mut Net, device: &mut Loopback) -> Option<&'static str> {
+fn dial_leg_refused_first(
+    conn: &mut Conn,
+    lo: &mut Net,
+    device: &mut Loopback,
+) -> Option<&'static str> {
     let r = match dv_dial_closed(lo) {
         Some(n) => n,
         None => return Some("refused-first-dial"),
@@ -4015,7 +4170,11 @@ fn dial_leg_refused_first(conn: &mut Conn, lo: &mut Net, device: &mut Loopback) 
     let failed = lo_drive(lo, device, |lo| {
         matches!(lo.tcp_connect_state(r), ConnectState::Failed)
     });
-    let got = if failed { dv_open(conn, lo, r, 2) } else { Opened::Broken };
+    let got = if failed {
+        dv_open(conn, lo, r, 2)
+    } else {
+        Opened::Broken
+    };
     let unopened = conn.fids[DV_FID_SLOT].map(|f| !f.opened).unwrap_or(false);
     dv_done(conn, lo, r);
     if !failed {
@@ -4088,7 +4247,11 @@ fn dial_leg_swept_opened(conn: &mut Conn, lo: &mut Net) -> Option<&'static str> 
     (got != Opened::Refused(p9::E_TIMEDOUT)).then_some("swept-opened-not-etimedout")
 }
 
-fn dial_leg_established(conn: &mut Conn, lo: &mut Net, device: &mut Loopback) -> Option<&'static str> {
+fn dial_leg_established(
+    conn: &mut Conn,
+    lo: &mut Net,
+    device: &mut Loopback,
+) -> Option<&'static str> {
     let (m, cn, ln) = match lo_establish_pair(lo, device) {
         Some(t) => t,
         None => return Some("established-pair"),
@@ -4194,7 +4357,9 @@ pub fn ipifc_e2e(base: Instant) -> bool {
 
     // Malformed inputs fail closed (a bad octet, a non-contiguous mask, an
     // unknown verb, a missing operand) -- never silently accepted.
-    if net.ipifc_ctl(b"add 999.1.1.1 255.255.255.0").is_ok()
+    if net.ipifc_ctl(b"add 224.0.0.1 24").is_ok()
+        || net.ipifc_ctl(b"add 10.0.0.1 24 0.0.0.0").is_ok()
+        || net.ipifc_ctl(b"add 999.1.1.1 255.255.255.0").is_ok()
         || net.ipifc_ctl(b"add 10.0.0.1 255.0.255.0").is_ok()
         || net.ipifc_ctl(b"add 10.0.0.1").is_ok()
         || net.ipifc_ctl(b"bogus").is_ok()
@@ -4902,16 +5067,31 @@ fn parse_dial(arg: &[u8]) -> Option<([u8; 4], u16)> {
     Some((ip, port))
 }
 
-/// Whether one machine on a network can have this address. smoltcp panics on a gateway that
-/// is no host's, once a packet goes there.
-pub fn is_host(ip: [u8; 4]) -> bool {
+/// Whether one machine on some network can have this address.
+fn is_host(ip: [u8; 4]) -> bool {
     (1..224).contains(&ip[0]) && !is_loopback_v4(ip)
 }
 
+/// Whether `ip` is the first or the last address of a network with this prefix, which mean the
+/// network and everybody on it. One of two machines or of one has neither.
+fn means_a_network(ip: [u8; 4], prefix: u8) -> bool {
+    let hosts = u32::MAX.checked_shr(prefix.into()).unwrap_or(0);
+    let host = u32::from_be_bytes(ip) & hosts;
+    prefix < 31 && (host == 0 || host == hosts)
+}
+
 /// Whether the network card can be given this address, by a lease or by hand. smoltcp panics
-/// on one that is no host's, and everything is on a /0.
+/// on 0.0.0.0 and on one of many; with the others the machine would be mute, and on a /0
+/// everything would be next door.
 pub fn is_ours(at: Ipv4Cidr) -> bool {
-    is_host(at.address().octets()) && at.prefix_len() != 0
+    let ip = at.address().octets();
+    is_host(ip) && at.prefix_len() != 0 && !means_a_network(ip, at.prefix_len())
+}
+
+/// Whether packets can go by way of `ip` from a machine at `at`. smoltcp panics on a gateway
+/// that is no host's, once a packet goes there.
+fn is_gate(ip: [u8; 4], at: Ipv4Cidr) -> bool {
+    is_host(ip) && !(at.contains_addr(&ip.into()) && means_a_network(ip, at.prefix_len()))
 }
 
 fn parse_ipv4(s: &[u8]) -> Option<[u8; 4]> {
@@ -6781,12 +6961,10 @@ impl Conn {
         let n = conn_n(f.path);
         match conn_filekind(f.path) {
             FK_CTL => self.ctl_write(net, n, a.data, a.count, tag),
-            FK_DATA => {
-                match net.data_put(n, a.data) {
-                    Ok(k) => p9::build_rwrite(&mut self.out_buf, tag, k as u32),
-                    Err(e) => self.err(tag, e),
-                }
-            }
+            FK_DATA => match net.data_put(n, a.data) {
+                Ok(k) => p9::build_rwrite(&mut self.out_buf, tag, k as u32),
+                Err(e) => self.err(tag, e),
+            },
             // local/remote/status/err are read-only.
             _ => self.err(tag, p9::E_INVAL),
         }
