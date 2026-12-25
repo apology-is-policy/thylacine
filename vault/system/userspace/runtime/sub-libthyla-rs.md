@@ -52,7 +52,7 @@ design:
   - "docs/UTOPIA-SHELL-DESIGN.md section 15"
   - "docs/ARCHITECTURE.md section 3.5"
 created: 2026-08-03
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## A hardware create's refusal says why (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -529,6 +529,11 @@ None crossing a boundary; every ABI record belongs to
   - It also returns true on the kernel poll bridge's always-ready fallback when
     it cannot allocate the probe (`dev9p_poll.c`). There `finish` still blocks,
     until netd settles the dial.
+- **`TcpStream::try_write` / `UdpSocket::try_send`** (`net.rs`) — a write that takes
+  what the network has room for now (`P9_DATA_NOWAIT`) and says `WouldBlock` otherwise;
+  poll `ready_fd()` for POLLOUT in between. `write` and `send` wait for room, so a
+  program that has to go on reading meanwhile (`udp_pump`, [[sub-coreutils-lib]]) uses
+  these.
 - **`Stdio` / `PreparedStdio`** — the spawn plumbing. The prepared form splits
   what the parent must hold *through* the syscall from what it keeps *after*,
   which is the distinction that gets end-of-file semantics right.

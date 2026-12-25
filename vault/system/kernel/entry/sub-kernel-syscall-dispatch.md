@@ -130,7 +130,7 @@ the Dev's recorded walk refusal (`ENFILE` for a full fid table, ARCH 21.12), els
 `kernel/test/test_exec_namespace.c`, which tests `exec_resolve_from_namespace`, passes NULL
 for the reason.
 
-## Unlink, rename and mkdir by a whole path (2026-12-22, vote 216; not yet run on a device)
+## Unlink, rename and mkdir by a whole path (2026-12-22, vote 216)
 
 `SYS_NAME_IS_PATH` (`(u64)-2`) in the directory argument of SYS_UNLINK, SYS_RENAME (either side) and SYS_WALK_CREATE
 says that the name beside it is a whole path (IDENTITY-DESIGN 9.3.1), so the call needs no free handle. Both forms

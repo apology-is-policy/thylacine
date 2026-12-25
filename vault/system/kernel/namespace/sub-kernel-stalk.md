@@ -311,7 +311,7 @@ per member in declared order, and returns the **first hit**:
   `stalk_union_has_child` (`-T_E_INTR`). Pinned by
   `stalk.union_note_ends_the_search`: a noted arm and a control one variable
   away (the same refusal as a server's own) at each site, and a death arm.
-- **A shortage of the caller's is no hole** (2026-12-24). `stalk_shortage(why)` is
+- **A shortage of the caller's is no hole** (operator vote 230, 2026-12-25). `stalk_shortage(why)` is
   true of `EMFILE` (its fid share), `ENFILE` (the session's table) and `ENOMEM`. The
   member is whole and may hold the name; the next one's entry would be a file the
   path does not name, and until then a Proc at its share could open or remove it.

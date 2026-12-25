@@ -403,7 +403,7 @@ datagrams; that stack answers for `127.0.0.0/8` and for the leased address.
 Where the table says *waits*, a request with `P9_DATA_NOWAIT`, or on a conversation
 the `nonblock` verb was said to, gets `EAGAIN`.
 
-**Writing `data` (operator vote 221, asked 2026-12-22).** A write that finds no room
+**Writing `data` (operator vote 221, 2026-12-25).** A write that finds no room
 waits. It is answered when 16 KiB of it fit, or all of it if it is shorter, with the
 count that was taken; the kernel sends the rest of a blocking `write()` until all is
 taken. With `P9_DATA_NOWAIT` it takes what fits now. Writes of one conversation are
@@ -1131,7 +1131,7 @@ and exercised by the `usr/virtio-net-*` probes:
   correctness is smoltcp's responsibility" stands).
 - Where it is wrong for a machine with many conversations, netd builds it
   patched: `usr/ports/smoltcp/patches` over the published crate, which stays as
-  it is in `third_party/rust` (`tools/patch-crates.py`, 2026-12-25). Seven patches:
+  it is in `third_party/rust` (`tools/patch-crates.py`, 2026-12-25):
   - A hardware address is asked for once a second **for each address** (RFC 1122
     2.3.2.1), not once a second for the interface. With one clock for all, a
     half-open call from an address nobody has, or a peer that left the network,
@@ -1168,6 +1168,14 @@ and exercised by the `usr/virtio-net-*` probes:
   - A keep-alive that was turned off is not sent once more: netd asks a peer whether it is
     there while an answer is owed, and every exchange had one more question ten seconds after
     its end.
+  - The DHCP client takes an answer only to a question it has asked, keeps the number of a
+    question it sends again, and does not let a server's answers set the pace of its own
+    questions: a lease is asked about ten seconds after the last time at the soonest, one
+    shorter than twenty at half its time.
+  - A wait for a neighbour ends. A socket that had given up, or had sent to somebody else
+    meanwhile, still counted as waiting, with a time that was past: netd looked a thousand
+    times a second after one name looked up while the router was away. And a changed
+    address, which forgets the neighbours, forgets when they were last asked for too.
   The crate's own tests pass on the patched tree (596, run by hand: they want packages that
   are not in `third_party`).
 - **Fallback** (ROADMAP §9.5 risk): if smoltcp can't cover a needed surface, a

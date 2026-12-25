@@ -94,7 +94,8 @@ warden gives a start 10 s (`READY_WAIT_MS`): the 5 s and the battery have to fit
 **A pass has an end.** `Net::poll` takes at most `INGRESS_STEPS` (64) frames from the card
 and sends at most `EGRESS_STEPS` (32) packets a socket. `Net::hurry_ms` says how soon the
 card needs the next one: at once when there may be more, after 1 ms when it refused a packet,
-for what it refused is no timer of the stack's. The refusal is noted where it happens (`Card`,
+and not by the stack's hint: what the card refused stays due, so for as long as it refuses
+the hint is 0. The refusal is noted where it happens (`Card`,
 around the device for the egress of a pass): a card asked afterwards may have room again, and
 what is left would wait for the next timer. A card that takes nothing is asked again after as
 long as it has taken nothing (`Net.stuck_since`), at most 50 ms (`CARD_STUCK_MS`): by the
@@ -201,7 +202,8 @@ they came round.
 The `t_poll` timeout (`Net::rest_ms`, server.rs) is smoltcp's `poll_delay`
 hint clamped into one of two bands, or `hurry_ms` where that is sooner: with NO pending probe, `[IDLE_POLL_MIN_MS=50,
 IDLE_POLL_MAX_MS=1000]` (idle netd wakes ~1/s; ≤50 ms RX latency under
-load); with ANY pending probe (a deferred read/readiness/accept/
+load); with something due at once (the answers of the pass left it, and the card is not
+stuck), or with ANY pending probe (a deferred read/readiness/accept/
 connect/weftio on any Conn), `[1, ACTIVE_POLL_MAX_MS=2]`. The active
 band exists because the event that completes a held reply (an inbound
 SYN, RX data, a DNS answer, a TCP window-update) arrives on the NIC —
@@ -240,7 +242,8 @@ round-trip is not a sound boot gate.
 - The loop locals: `conns: Vec<server::Conn>` (the accepted 9P
   connections) + `pollfds: [TPollFd; 1 + MAX_CONNS]` (listener first).
 - Constants: `VIRTIO_ID_NET=1`, `ETHERNET_HEADER=14`. Those of the delay
-  (`IDLE_POLL_MIN_MS=50`, `IDLE_POLL_MAX_MS=1000`, `ACTIVE_POLL_MAX_MS=2`) are
+  (`IDLE_POLL_MIN_MS=50`, `IDLE_POLL_MAX_MS=1000`, `ACTIVE_POLL_MAX_MS=2`,
+  `CARD_FULL_MS=1`, `CARD_STUCK_MS=50`) are
   server.rs's, beside `Net::rest_ms`.
 
 ## Concurrency
@@ -305,7 +308,9 @@ The serve loop is the whole concurrency story:
   cadence trim — the serve-loop poll floor was ~95% of the stall, not
   the kernel pump or the weft mechanism (the #290 correction).
 - Idle wakeup ~1/s (the 1000 ms idle clamp; post-lease the hint is the
-  DHCP renew deadline). While any probe is pending: up to ~500 Hz (the
+  DHCP renew deadline). A hint of 0 is worth a pass in 1 ms, so a socket that has nothing
+  to send must not give one: smoltcp's did, after a neighbour that never answered (patch
+  0010). While any probe is pending: up to ~500 Hz (the
   2 ms cap) — the documented tradeoff.
 - The NIC path's RX latency is bounded by the 50 ms idle floor under
   load; a pollable NIC-IRQ fd (a kernel ABI surface — `SYS_IRQ_WAIT`

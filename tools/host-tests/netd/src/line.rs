@@ -300,3 +300,83 @@ fn a_dial_after_an_announce_has_its_end() {
         assert!(waits || ends == Some(Err(p9::E_TIMEDOUT)));
     }
 }
+
+/// A name nobody was asked for in the end leaves nothing to do: the resolver's socket stays, and
+/// what it waited for is over.
+#[test]
+fn a_question_that_was_given_up_is_no_reason_to_look() {
+    // A resolver that does not answer, and one there is no way to.
+    for server in [[10, 0, 0, 9], [192, 0, 2, 9]] {
+        let (mut m, _far) = on_a_cable();
+        m.net.reseed_resolver(Some(server));
+        let q = m.net.dns_query_start(b"a.name").unwrap();
+        m.turn();
+        m.net.dns_cancel(q);
+        for _ in 0..3 {
+            later(&mut m, 2);
+            m.turn();
+        }
+        assert_eq!(m.net.rest_ms(false), IDLE_POLL_MAX_MS, "{server:?}");
+    }
+}
+
+/// An address that comes or goes is no matter of who talks at home: nobody there waits for it.
+#[test]
+fn a_new_address_stops_nobody_at_home() {
+    let (mut m, _far) = on_a_cable();
+    let (ln, _) = listen(&mut m, "127.0.0.1!80");
+    let (_, a) = dial(&mut m, "127.0.0.1!80", &mut []).unwrap();
+    let (_, b) = accept(&mut m, ln, &mut []).unwrap();
+    for k in 1..9 {
+        m.net.ifc_set_static([10, 0, 0, k], 24, None);
+        let t0 = m.net.now_ms();
+        assert_eq!(m.write(a, 0, b"on"), Ok(2));
+        assert_eq!(m.read(b, ASK, 9).unwrap(), b"on");
+        assert!(m.net.now_ms() - t0 < 100, "{k}");
+    }
+}
+
+/// An echo request that has no way is refused, not said to be sent; and goes once there is one.
+#[test]
+fn an_echo_without_a_way_is_refused() {
+    let (mut m, far) = lease::asks();
+    let (n, d) = m.socket("icmp").unwrap();
+    m.verb("icmp", n, "connect 192.0.2.9").unwrap();
+    assert_eq!(m.write(d, 0, b"echo"), Err(p9::E_NETUNREACH));
+    m.net.ifc_set_static([10, 0, 0, 1], 24, None);
+    assert_eq!(m.write(d, 0, b"echo"), Err(p9::E_NETUNREACH));
+    m.net.ifc_set_static([10, 0, 0, 1], 24, Some([10, 0, 0, 3]));
+    m.nic.bring(arp_reply([10, 0, 0, 3]));
+    m.turn();
+    far.lose();
+    assert_eq!(m.write(d, 0, b"echo"), Ok(4));
+    m.turn();
+    assert_eq!(far.lose(), 1);
+}
+
+/// A datagram that waited for room while its address went does not leave under it.
+#[test]
+fn a_held_datagram_does_not_use_a_lost_address() {
+    for (now, says) in [
+        ([10, 0, 0, 5], Err(p9::E_ADDRNOTAVAIL)),
+        ([10, 0, 0, 1], Ok(1)),
+    ] {
+        let (mut m, far) = on_a_cable();
+        let (n, d) = m.socket("udp").unwrap();
+        m.verb("udp", n, "connect 10.0.0.9!9").unwrap();
+        for _ in 0..UDP_META_SLOTS {
+            assert_eq!(m.write(d, 0, b"x"), Ok(1));
+        }
+        let held = m.start_write(d, 0, b"y");
+        m.turn();
+        assert!(m.answer(held).is_none());
+        m.net.ifc_set_static(now, 24, None);
+        m.nic.bring(arp_reply_to([10, 0, 0, 9], now));
+        for _ in 0..3 {
+            m.turn();
+        }
+        let said = m.answer(held).unwrap().map(|b| count(&b));
+        assert_eq!(said, says, "{now:?}");
+        far.lose();
+    }
+}
