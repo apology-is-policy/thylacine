@@ -22,6 +22,30 @@ needed the operator.
 
 
 ---
+## 2026-12-25 (corona, 13:01Z-13:21Z): two kernels' first boots, and four tests that were wrong
+
+Branches corona/own-limit and corona/pollable-waits. Opus 5.6. Both kernels were red at their first boot, under both
+interrupt controllers: 3,026 of 3,028 and 3,030 of 3,034 tests. All four reds were the tests' own mistakes; no defect of
+either kernel was found. Corrected (78e007b9d, 53764763a) and booted again: **3,028 of 3,028 and 3,034 of
+3,034, under GICv2 and GICv3**, and own-limit's 31 planted faults are each caught by the test written for it, with no
+other test red. Kernel suites only: neither branch has booted a whole system.
+
+- **Four cases had never run.** `loom.private_connect` takes a ring through ten cases, and case 6 closed the ring
+  for good. The cases after it were added behind it and were refused at the door. The case that closes is the last
+  one now.
+- **A race that depended on luck.** `account.one_page_has_one_owner` has two processors ask for the last page
+  and wants each to have been refused once. Nothing made them meet. The holder now keeps the page until the
+  other one has been refused, the first time and once in 64 rounds, bounded at two seconds.
+- **A thread of the wrong Proc.** `devdev.seat_gate` asked as the display service from a helper thread whose
+  Proc is the kernel's, and was rightly refused. It asks from a thread of the service.
+- **A number carried over.** `poll.arrays` allowed 18 to 22 pages for 1,024 files; a slot is 96 bytes since a
+  poll keeps what it hooked, and that is 23.
+- **The models.** `specs/check-poll.sh` in full: every cfg as claimed (68 s). `voucher.tla`: clean at 9,874,588 states,
+  its 15 other cfgs red as named; the script was red only for the old count, pinned now.
+- **Owed:** a whole boot of each branch, Lictor's half in a guest, the idle floor before and after, an audit
+  round over both.
+
+---
 ## 2026-12-25 (corona, 12:49Z-12:56Z): the model of a time that nobody announces
 
 Branch corona/pollable-waits. Opus 5.6. `specs/poll_due.tla`, owed by the two entries below: one poll call, two
