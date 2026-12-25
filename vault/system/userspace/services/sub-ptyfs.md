@@ -134,7 +134,7 @@ readdir (the master precedent). A read on it carries the wanted poll mask
 in the Tread *offset* and gets back the revents as a u32 LE, cut to the
 read's count — POLLIN iff a line is queued or the master is gone
 (EOF-as-readable), POLLOUT iff `s2m` has room or the master is gone (the
-write then returns at once), POLLHUP and POLLERR iff the master is gone (both
+write then fails at once), POLLHUP and POLLERR iff the master is gone (both
 always, the poll(2) contract; Linux's hung-up terminal answers the four bits
 too, and `select` wakes a writer by POLLERR, never by POLLHUP). `ninep::ready_answer` decides, as for
 netd's `ready` ([[sub-netd-server]]): a SNAPSHOT (offset bit 16) replies at
@@ -239,10 +239,15 @@ master read that drained `s2m` in this pass frees room the write sees in
 the *same* pass — the [[inv-i9]] argument's output half. It re-runs
 `slave_write` (which re-cooks ONLCR and re-applies back-pressure, so
 parking the raw input is correct) and replies the count that fit: `>=1`
-is a legal short write the guest's `write_all` loops on; `0` with the
-master still present keeps it parked; `0` with the master **gone** unparks
-with `Rwrite 0` so the writer sees `WriteZero` and exits — a closed tile
-has no terminal and its `s2m` never drains. Queued writes for one pts stay
+is a legal short write the guest's `write_all` loops on; a full ring keeps
+it parked. **With the master gone a write is refused, `EIO`**, a parked one
+and a new one alike (`slave_send`, whose `SendOutcome` both arms go by): a
+closed tile has no terminal and its `s2m` never drains. The ring may have
+room still, and until 2026-12-25 the write went into it and was answered as
+written, so a program that tells its terminal, or else the log, where it put
+an unsaved text told nobody; and a full one was answered `Rwrite 0`, which
+ends a native program and a Pouch one, and which a Linux program's stdio
+tries again for ever. Queued writes for one pts stay
 **FIFO**: `h_write` refuses to `slave_write` ahead of an already-parked
 write for the same slot, so a later write never takes freed room ahead of
 an earlier parked one.
@@ -277,7 +282,7 @@ and is load-bearing for a safety property — its absence in
 ordering above (both re-attempt at the serve-loop top before the loop can
 block in `t_poll`). The write-park also holds [[inv-i20]]'s **byte
 conservation** across a park: it never acks bytes the ring did not take
-(no `Rwrite 0` on a non-empty write while the master lives) and re-runs
+(no `Rwrite 0` on a non-empty write, ever) and re-runs
 the cook on retry, so no input byte is dropped or double-counted. Each
 parked read or write pins its 9P tag until the deferred reply, which is
 [[inv-i10]] (the tag is released exactly once, at that reply) — see
@@ -434,9 +439,12 @@ order, transparency, no echo), the cooked battery (ICRNL+flush+ONLCR
 echo in one stroke, assembly-holds-until-NL, erase, erase-on-empty, the
 ISIG trio, the same-class-run overflow, ECHO-off no-leak, raw+ISIG,
 output ONLCR, line overflow), the ctl battery (render, atomic reject,
-winsize-changed-only, mixed apply, TCSAFLUSH, the walk grammar), and the
+winsize-changed-only, mixed apply, TCSAFLUSH, the walk grammar), the
 teardown tail (drain-then-EOF, the hup edge fires once, a slave close is
-not an edge, free-on-last-unref).
+not an edge, free-on-last-unref), and the gone master
+(`selftest_gone_master`, through the 9P dispatch: a write that is taken, two
+parked ones answered in their order with what the ring took, and then
+`EIO` for a new write and for a parked one, each with its own tag).
 
 The capacity leg exercises the actual Conn binding table with all sixteen
 ordinary terminal shapes and sixteen root/transient entries. It checks the pair

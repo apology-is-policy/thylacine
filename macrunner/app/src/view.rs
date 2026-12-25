@@ -324,6 +324,7 @@ const MAX_POINTER_POINTS: f64 = 256.0;
 
 pub const TITLE: &str = "Thylacine";
 // While the pointer is captured the window says how to get it back.
+pub const LEAVING_TITLE: &str = "Thylacine \u{2014} shutting down";
 const CAPTURED_TITLE: &str = "Thylacine \u{2014} \u{2303}\u{2318}G gives the pointer back";
 
 // The whole guest pixels in a move of `points`, where a guest pixel takes `scale` points of the
@@ -956,6 +957,7 @@ pub struct Ivars {
     told: Cell<Option<UiInfo>>, // the size the guest's display was last told
     tellings: Cell<u32>,
     settling: RefCell<Option<Retained<NSTimer>>>, // runs out SETTLE after the size last changed
+    overdue: Cell<bool>,                          // the time of a timed run is over
 }
 
 // What a test asks of the window; a user's run leaves all of it off.
@@ -1015,7 +1017,11 @@ define_class!(
 
         // A display link is silent while the display sleeps, so a test's deadline has a timer of its own.
         #[unsafe(method(deadline:))]
-        fn deadline(&self, _timer: &NSTimer) { self.finish(); }
+        fn deadline(&self, _timer: &NSTimer) {
+            self.finish();
+            self.ivars().overdue.set(true);
+            NSApplication::sharedApplication(self.mtm()).terminate(None);
+        }
 
         #[unsafe(method(scripted:))]
         fn scripted(&self, _timer: &NSTimer) { self.scripted_input(); }
@@ -1191,6 +1197,16 @@ impl GuestView {
         self.send(Input::Run);
     }
 
+    // Press the machine's power button.
+    pub fn press_power(&self) {
+        self.send(Input::PowerButton);
+    }
+
+    // Whether this is a timed run whose time is over.
+    pub fn overdue(&self) -> bool {
+        self.ivars().overdue.get()
+    }
+
     // The machine's end, asked for: its power is cut, and QEMU has a moment to finish its writes.
     pub fn halt_machine(&self) {
         self.send(Input::Halt);
@@ -1234,6 +1250,7 @@ impl GuestView {
             told: Cell::new(None),
             tellings: Cell::new(0),
             settling: RefCell::new(None),
+            overdue: Cell::new(false),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         this.setWantsLayer(true);
@@ -2434,8 +2451,8 @@ impl GuestView {
         );
     }
 
-    // The end of a timed run: bring the texture up to date whether or not a frame was ever due, write
-    // what the pipeline makes of it, and leave.
+    // The end of a timed run: bring the texture up to date whether or not a frame was ever due, and
+    // write what the pipeline makes of it.
     pub fn finish(&self) {
         let iv = self.ivars();
         if let Some(r) = iv.renderer.borrow_mut().as_mut() {
@@ -2529,8 +2546,6 @@ impl GuestView {
                 }
             }
         }
-        // Out through the application, as Quit goes, so that what is held is let go of on the way.
-        NSApplication::sharedApplication(self.mtm()).terminate(None);
     }
 
     // What the pass draws of the guest's pointer from here on. A captured pointer is drawn: the

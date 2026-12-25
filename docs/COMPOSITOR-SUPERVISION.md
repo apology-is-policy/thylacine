@@ -96,7 +96,13 @@ the compositor itself, and stays alive to do so.
   joey reads that line from a pipe, the handshake warden itself uses with its
   drivers (`await_readiness`; joey has none today), and records warden among
   the daemons it never waits for. A boot whose manifests start no compositor
-  lets warden exit 0 after binding, as today.
+  lets warden exit 0 after binding, unless it keeps a driver (next item); then
+  the line is `STAYING`, so that joey does not wait for a display.
+- **Drivers it keeps too.** A standing driver that serves no name
+  (`serves = "none"`: power-key) is started again under the same budget. Nobody
+  holds a connection to it, so a new process mends everything its death broke.
+  A service with a name is not: what its clients hold died with it. Warden
+  starts one thing at a time, and exits when it keeps nothing any longer.
 - **The keeper loop.** After the bind phase warden waits for the compositor's
   exit and restarts it with `start_compositor` under the driver policy
   (`RESTART_LIMIT`, `BACKOFF_BASE_MS`, `BACKOFF_MAX_MS` in libdriver), except

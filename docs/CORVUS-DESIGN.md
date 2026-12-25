@@ -541,22 +541,37 @@ Both wraps use the CRVS v1 wrap layout (section 4.3, 3752 B), the Argon2id **rec
 
 ```
 [subject forgot the passphrase; presents the paper recovery phrase + a new passphrase]
-       |  (system path runs at the console: "corvus admin recover --recovery-phrase ... --new-system-passphrase ...")
+       |
        v
-[corvus]
-       |  BIP-39 decode + checksum-verify the phrase     (typo -> BadFormat, no KDF)
+[corvus, BEGIN]                                       (nothing is written in this step)
+       |  the subject exists, is not rate-limited, and no wrap of its phrase is still to be put back
+       |  BIP-39 decode + checksum-verify the phrase     (typo -> BadAuth, no KDF, not counted)
        |  argon2id(decoded_entropy, recovery_salt, recovery_preset) -> recovery_KEK
        |  AEAD-unwrap the recovery wrap (system-recovery-wrap | users/<name>/recovery.corvus)
        |       -> the keypair (SAME keypair as the passphrase wrap; bad phrase -> tag fail -> BadAuth)
-       |  explicit_bzero(recovery_KEK)
-       |  argon2id(new_passphrase, fresh_salt, default_params) -> new_KEK
-       |  AEAD-re-wrap the keypair under new_KEK -> new passphrase wrap
-       |  write atomically (tmp + fsync + rename + fsync parent)  (system-wrap | hybrid.corvus)
-       |  ALSO roll a FRESH recovery phrase, re-wrap the recovery wrap, return it in the OK response
-       |       (the used phrase is retired; the new one is displayed once -- write it down)
-       |  explicit_bzero(keypair, new_KEK, both phrases' buffers)
-       |  audit-log: recovery-used; passphrase-rotated; subject
+       |  wrap the keypair under the new passphrase, and under a FRESH recovery phrase
+       |  explicit_bzero(keypair, recovery_KEK, new_KEK, the old phrase)
+       |  keep the two new wraps and the one that was opened, with the connection
+       |  OK carries the fresh phrase                  (it leaves corvus this once)
+       v
+[whoever asked shows the phrase until two of its words are typed back]
+       v
+[corvus, COMMIT, on the same connection]
+       |  the recovery wrap is still the one that BEGIN opened   (else BadAuth: another recovery came first;
+       |                                                          one that cannot be read: InternalError)
+       |  replace the passphrase wrap  (system-wrap | hybrid.corvus), section 16.6's way
+       |  the new passphrase opens the account from here on
+       |  replace the recovery wrap: the used phrase is retired
 ```
+
+**Two steps (vote M135).** corvus used to save both wraps and answer with the phrase, so a machine that went off while
+the phrase was on the screen had a new passphrase and a recovery phrase that nobody had. Between the steps now
+nothing has changed: the old phrase works, and what was begun is gone with its connection, with a Tversion, with another
+BEGIN on it, and with corvus. It holds nothing that opens anything. A COMMIT takes it whether it succeeds or not, and
+without one it is `NotFound`. Each connection has one of its own, so nobody can put another's out. Two recoveries of
+one subject may both be begun, by two people who have the phrase; the first COMMIT retires the phrase that the second
+began with, and the second is refused, or the phrase that the first person has confirmed would open nothing. The
+console gate of the system identity is asked for at both steps.
 
 **Gates.** RECOVER(user) requires **only phrase-knowledge + the rate-limit** (C-16) -- NO session token (the user cannot AUTH; they lost the passphrase) and NO `CAP_HOSTOWNER` (a user-held recovery that needed the admin would not be user-held). RECOVER(system) additionally requires **console attachment** (the peer console bit, like ADMIN_ELEVATE) -- it resets admin authority, so it is a physical-console trusted-path operation.
 
@@ -644,7 +659,7 @@ which is precisely what the capability model exists to prevent.
 
 **The high-stakes path, as built (IM-3, `IMPERIUM-DESIGN.md` §11.5; 2026-09-07).** The
 diagram's "high-stakes -> the TRUSTED PATH" branch is `IMPERIUM_REQUEST` (verb 19) for a
-`DISTINCT_SECRET` level (the built-in `imperium`: `DAC_OVERRIDE | CHOWN | KILL`, 4 h,
+`DISTINCT_SECRET` level (the built-in `imperium`: `DAC_OVERRIDE | CHOWN | KILL | POST_SERVICE | POWER`, 4 h,
 PROPAGATING). Eligibility for such a level is granted WITH the subject's initial
 per-(user, level) key (the `CLEARANCE_GRANT` key tail; ratified fork F4); corvus keeps a
 VERIFIER -- `argon2id(key) -> AEGIS-256 over a random 32-byte token`, the tag is the check,
@@ -772,7 +787,7 @@ Verb table:
 | 5 | USER_CREATE | `user_len u8` + `user` (a new name: at most 24 bytes, FIRST-START.md 3) + `pass_len u16` + `passphrase` + `backend u8` + *(A-1b append-only)* `supp_gid_count u8` + `supp_gids[count] u32 LE` (absent tail => 0). *(A-5c)* also mints the per-user recovery wrap; the OK response returns the minted 24-word phrase (mandatory enrollment) |
 | 6 | USER_DELETE | `user_len u8` + `user` |
 | 7 | ADMIN_ELEVATE | `token` + `sys_pass_len u16` + `sys_passphrase` |
-| 8 | RECOVER | *(A-5c)* `subject_kind u8` (0=system, 1=user) + *(if user)* `user_len u8` + `user` + `phrase_len u16` + `phrase` + `new_pass_len u16` + `new_passphrase`. OK response returns the freshly-rolled 24-word recovery phrase (the used one is retired). Gate: phrase + rate-limit, no token, no cap; `subject_kind=0` additionally requires console attachment (section 5.6) |
+| 8 | RECOVER | *(A-5c; vote M135)* two steps on one connection. `1` + `subject_kind u8` (0=system, 1=user) + *(if user)* `user_len u8` + `user` + `phrase_len u16` + `phrase` + `new_pass_len u16` + `new_passphrase` begins it: OK carries `phrase_len u16` + the fresh 24-word phrase, and nothing is written. `2` commits it: OK is empty, and the used phrase is retired. Gate: phrase + rate-limit, no token, no cap; `subject_kind=0` additionally requires console attachment, at each step (section 5.6). A commit without a begin of the same connection: `NotFound`; after another recovery of the subject: `BadAuth`; when the wrap cannot be read or a file cannot be saved: `InternalError` |
 | 9 | ROTATE_KEY | `token` + `dataset_len u8` + `dataset` |
 | 10 | WRAP | `token` (33) + `dataset_len u8` + `dataset` + `key_id u64 LE` + `dek_len u16` + `dek` |
 | 11 | RESOLVE_ID | `principal_id u32 LE` |
@@ -794,7 +809,7 @@ Response frame:
 ```
 [0]      status            u8  (0=OK, 1=BadAuth, 2=PermissionDenied, 3=NotFound, 4=RateLimited, 5=BadFormat, 6=InternalError, 7=Timeout, 8=Busy -- 7/8 are IM-3's deferred-reply outcomes, wire-additive; 9=Unfounded -- every verb but FOUND, on a system without an owner)
 [1..3)   payload_len       u16 LE
-[3..)    payload           status-specific (e.g., session token on AUTH OK, DEK on UNWRAP OK; A-1b: {principal_id,primary_gid} on USER_CREATE OK, the resolved record on RESOLVE_* OK, the gid on GROUP_CREATE OK — see §16.7; A-5c: USER_CREATE OK and RECOVER OK additionally carry the freshly-minted 24-word recovery phrase as a trailing `phrase_len u16` + `phrase` — the OK payload grows append-only; callers updated in lockstep)
+[3..)    payload           status-specific (e.g., session token on AUTH OK, DEK on UNWRAP OK; A-1b: {principal_id,primary_gid} on USER_CREATE OK, the resolved record on RESOLVE_* OK, the gid on GROUP_CREATE OK — see §16.7; A-5c: USER_CREATE OK and the OK of RECOVER's first step additionally carry the freshly-minted 24-word recovery phrase as a trailing `phrase_len u16` + `phrase` — the OK payload grows append-only; callers updated in lockstep)
 ```
 
 The recv buffer for any frame carrying a passphrase / DEK is mlock'd. Corvus calls `sys_explicit_bzero` on the buffer immediately after parsing the relevant fields into typed storage and again after the typed storage is consumed.
@@ -962,7 +977,7 @@ These are runtime + audit guarantees at v1.0. `specs/corvus.tla` formalizes the 
 | C-24 | The identity DB is corvus's authoritative `id <-> name <-> group` map and is **non-secret** — it never contains a key, passphrase, or wrap (secrets live only in the per-user CRVS-v1 `hybrid.corvus`); `RESOLVE_ID`/`RESOLVE_NAME` are therefore ungated | `identity.db` content discipline (§16.1); ungated RESOLVE verbs (§16.7) |
 | C-25 | principal_ids and gids are assigned from ONE monotonic counter (`>= FIRST_AUTO_ID = 1000`); a UPG has `uid == gid`; reserved sentinels (`0` / `PRINCIPAL_SYSTEM` / `PRINCIPAL_NONE` + gid equivalents) are never assigned — an assigned id confers no ambient authority (ARCH I-22) | corvus ID allocator (§16.3) |
 | C-26 | The identity DB is persisted by **atomic rename-swap** (write `identity.db.tmp` -> fsync -> `SYS_RENAME` -> fsync the parent dir); a crash never yields a torn DB — load recovers the last atomically-committed `identity.db` and discards any stale `.tmp` and `.old` | A-1.6 / FS-gamma `SYS_RENAME`+`SYS_UNLINK`; corvus persist + load (§16.5/§16.6) |
-| C-27 | The per-user recovery keyslot (`users/<name>/recovery.corvus`, A-5c) wraps the SAME hybrid keypair as `hybrid.corvus`, under a recovery-phrase-derived KEK with domain-separated AD (`"thylacine-corvus-recovery-v1"`); it is minted mandatorily at USER_CREATE; `RECOVER(subject=user)` is gated by phrase-knowledge + the rate-limit ONLY (no session, no `CAP_HOSTOWNER`), re-wraps the keypair under a new passphrase, and rolls a fresh phrase; `RECOVER(subject=system)` additionally requires console attachment | A-5c RECOVER verb (section 5.6 / 6.4); the recovery keyslot |
+| C-27 | The per-user recovery keyslot (`users/<name>/recovery.corvus`, A-5c) wraps the SAME hybrid keypair as `hybrid.corvus`, under a recovery-phrase-derived KEK with domain-separated AD (`"thylacine-corvus-recovery-v1"`); it is minted mandatorily at USER_CREATE; `RECOVER(subject=user)` is gated by phrase-knowledge + the rate-limit ONLY (no session, no `CAP_HOSTOWNER`), re-wraps the keypair under a new passphrase, and rolls a fresh phrase, both only once whoever asked says that the phrase is written down; `RECOVER(subject=system)` additionally requires console attachment | A-5c RECOVER verb (section 5.6 / 6.4); the recovery keyslot |
 | C-28 | **No escrow**: corvus stores no copy of any user's keypair or DEK recoverable by any authority other than that user's own passphrase OR own recovery phrase; the hostowner has no verb that recovers or decrypts a user's data — D3's mutually-encrypted-homes survives a malicious hostowner (user-held vote, 2026-06-05) | corvus key-store discipline; the absence of any hostowner-escrow wrap/verb |
 
 ---

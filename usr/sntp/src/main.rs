@@ -38,7 +38,7 @@ use libthyla_rs::env;
 use libthyla_rs::err::Error;
 use libthyla_rs::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
-use libthyla_rs::t_putstr;
+use libthyla_rs::{io, println};
 use libthyla_rs::time::{self, Duration, Instant, SystemTime};
 
 /// Seconds from the NTP epoch (1900-01-01) to the Unix epoch (1970-01-01):
@@ -168,7 +168,7 @@ fn fmt_offset(target: SystemTime, now: SystemTime) -> alloc::string::String {
 }
 
 fn fail(msg: &str) -> i64 {
-    t_putstr(msg);
+    io::err(msg.as_bytes());
     1
 }
 
@@ -297,9 +297,7 @@ fn selftest() -> i64 {
         Err(_) => return fail("sntp: FAIL -- set_realtime returned a non-EACCES error\n"),
     }
 
-    t_putstr(
-        "sntp: SELFTEST OK (NTPv4 build/parse/validate + 1900->Unix + offset + EACCES gate)\n",
-    );
+    println!("sntp: SELFTEST OK (NTPv4 build/parse/validate + 1900->Unix + offset + EACCES gate)");
     0
 }
 
@@ -372,21 +370,21 @@ fn live_query(server: &str) -> i64 {
     let corrected = corrected_time(transmit, rtt);
     let offset = fmt_offset(corrected, SystemTime::now());
     let (cs, _) = transmit.to_unix();
-    t_putstr(&format!(
-        "sntp: {} -> server time {} Unix, rtt {}ms, offset {}\n",
+    println!(
+        "sntp: {} -> server time {} Unix, rtt {}ms, offset {}",
         peer,
         cs,
         rtt.as_millis(),
         offset
-    ));
+    );
 
     match time::set_realtime(corrected) {
         Ok(()) => {
-            t_putstr("sntp: CLOCK_REALTIME stepped\n");
+            println!("sntp: CLOCK_REALTIME stepped");
             0
         }
         Err(Error::PermissionDenied) => {
-            t_putstr("sntp: not stepped -- CAP_HOSTOWNER required (run elevated to step)\n");
+            println!("sntp: not stepped -- CAP_HOSTOWNER required (run elevated to step)");
             0
         }
         Err(_) => fail("sntp: clock step failed\n"),

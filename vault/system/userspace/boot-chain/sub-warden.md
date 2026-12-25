@@ -16,7 +16,7 @@ design:
   - docs/MENAGERIE.md sections 3-6
   - docs/COMPOSITOR-SUPERVISION.md section 3
 created: 2026-08-04
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## Trusted graphical seat bootstrap
 
@@ -47,12 +47,22 @@ Each restart cuts the descriptor and DMA-only allowance from the gathered grant
 again, and the kernel designates the new incarnation only while the seat is
 NORMAL with no client. When the budget is spent the warden says so and exits 0:
 the display stays Lictor's. Any other resident child that exits (Lictor, netd)
-is reaped and named, never restarted. A warden that started no compositor exits
-0 after binding and writes nothing, and a structural failure still exits 1
+is reaped and named, never restarted, but for the drivers below. A warden with nothing to
+keep exits 0 after binding and writes nothing, and a structural failure still exits 1
 before any line. The warden's own death leaves the compositor unsupervised;
 nothing restarts the warden. The readiness wait is libdriver's
 `READY_WAIT_MS` (10 s) in `READY_POLL_MS` polls, the figure the keeper's
 horizon, which clients wait out, is built on.
+
+**A driver starts no process** ([[inv-i34]]). The power button's driver, too, does all of its work itself
+([[sub-shutdown]], vote M131).
+
+**Standing drivers without a name are kept too** (`Manifest::is_kept`, [[sub-libdriver-grant]]),
+each by a `Keeper` of its own with the same budget and back-off, on the grant that was computed
+at its bind. The power button's driver is the one there is ([[sub-shutdown]]): a machine whose
+button is dead looks like one that works. A warden that keeps such drivers and no compositor
+stays as well, and writes `STAYING` in the place of `READY`, by which init knows that there is
+no display to wait for.
 
 ## Purpose
 
@@ -63,7 +73,7 @@ database of driver manifests, works out which slice of the machine each
 matched driver may touch, spawns it holding exactly that slice, waits to see
 whether it comes up, and restarts it a bounded number of times if it does
 not. Then it exits, and the drivers it left running outlive it -- unless it
-started the compositor, which it stays to keep (the keeper, above).
+started something that it stays to keep (the keeper, above).
 
 **It runs in every build shape, not as a probe (#230).** It entered the tree as a
 bind-loop proof and was gated inside init's `THYLA_BOOT_PROBES` ladder — but netd
@@ -80,7 +90,7 @@ intersects them.
 
 ## Contract
 
-Its exit code, or its `READY` line when it stays to keep the compositor, is
+Its exit code, or its line (`READY`, `STAYING`) when it stays, is
 the boot's verdict on hardware, and it distinguishes two
 kinds of failure that most systems conflate. **A device that came up wrong is
 not the same as a broker that could not do its job.** A driver that crashes
@@ -128,12 +138,12 @@ one.
 
 The bind database is **two sets since #230, and the split is a safety boundary.**
 `BUILTIN_MANIFESTS` is the PRODUCTION set — real hardware (the NIC driver,
-lictor, netd, nocturned, and virtio-serial for the line to the Mac,
-[[sub-mac-line]]), bound in every build shape. `FIXTURE_MANIFESTS` — the 5c
+lictor, netd, nocturned, virtio-serial for the line to the Mac,
+[[sub-mac-line]], and the power button), bound in every build shape. `FIXTURE_MANIFESTS` — the 5c
 grant/narrowing proof (`menagerie-probe`) and the 5e-2 restart-ladder demo
 (`crash-probe`) — is bound ONLY when the caller passes `--with-fixtures` (joey
 does, from inside its probe ladder). The split is not cosmetic: `menagerie-probe`
-binds `arm,pl061`, a node QEMU-virt really provides, so leaving it in the
+binds `qemu,fw-cfg-mmio`, a node QEMU-virt really provides, so leaving it in the
 production set would spawn a test fixture on a shipped boot. The two sets live in
 ONE binary rather than behind a cargo feature, deliberately — the production
 warden then runs the SAME code the gates exercise, differing only in the length
@@ -150,9 +160,9 @@ beside the unconditional `CAP_HW_CREATE` (`cap_bit` maps libdriver's closed
 `Cap` vocabulary to the `T_CAP_*` bit; an unknown name never parses, so the
 map is total; the grant is `say!`-ed beside the allowance it rides). The
 chain stays monotone under I-2: joey confers on the warden exactly the set it
-may pass down (`T_CAP_HW_CREATE | T_CAP_CSPRNG_READ`; the warden draws no
-entropy itself), and the one driver that asks is tapestryd, whose one-shot
-placement claims must be unguessable (HALCYON.md 13.7). Before this the
+may pass down (`T_CAP_HW_CREATE | T_CAP_CSPRNG_READ | T_CAP_POWER | T_CAP_TCB_DIAL`; it
+uses none but the first itself). Two drivers ask: tapestryd for entropy, because its one-shot
+placement claims must be unguessable (HALCYON.md 13.7), and power-key for the last two. Before this the
 warden's cap grant was a single hard-coded bit, and tapestryd's first claim
 mint failed with a silent `E_IO` -- `SYS_GETRANDOM` is gated on
 `CAP_CSPRNG_READ`, which no driver held.
@@ -222,9 +232,9 @@ that publishes a service into the namespace needs the service-posting bit,
 which the broker holds because init granted it — the kernel's per-bit rule
 admits a conferrer that is console-attached *or* already holds the bit, which
 is what makes the one-hop delegation possible without the broker being
-console-attached itself. It is conferred only to manifests declared
-persistent; a driver the broker intends to tear down serves no namespace and
-gets nothing.
+console-attached itself. It is conferred only to manifests that are
+persistent and serve a name (`serves_a_name`); a driver the broker intends to tear down, and one
+that says it serves none, get nothing.
 
 ## Error paths
 

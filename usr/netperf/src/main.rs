@@ -57,7 +57,7 @@ use libthyla_rs::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream, WeftFlow}
 use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
 use libthyla_rs::thread;
 use libthyla_rs::time::Instant;
-use libthyla_rs::{t_burrow_attach, t_exits, t_putstr};
+use libthyla_rs::{eprintln, println, t_burrow_attach, t_exits};
 
 // Distinct ports per metric (netperf runs after net-echo has exited, so there
 // is no live conflict, but distinct ports sidestep any TIME_WAIT lingering).
@@ -120,13 +120,13 @@ fn m1_rtt(iters: u32) -> Result<(), &'static str> {
         }
     }
     let mean = total_ns / iters as u64;
-    t_putstr(&format!(
-        "netperf M1 rtt: {} round-trips over lo; mean {} / min {} / max {} (1B ping-pong, 4 ops/rt)\n",
+    println!(
+        "netperf M1 rtt: {} round-trips over lo; mean {} / min {} / max {} (1B ping-pong, 4 ops/rt)",
         iters,
         us(mean),
         us(min_ns),
         us(max_ns)
-    ));
+    );
     Ok(())
 }
 
@@ -318,13 +318,13 @@ fn m2_throughput(total: u64) -> Result<(), &'static str> {
     } else {
         0
     };
-    t_putstr(&format!(
-        "netperf M2 throughput: {} KiB over lo in {}.{:03} ms; {} KiB/s (4 KiB window, POLLOUT-paced)\n",
+    println!(
+        "netperf M2 throughput: {} KiB over lo in {}.{:03} ms; {} KiB/s (4 KiB window, POLLOUT-paced)",
         total / 1024,
         dt.as_millis(),
         dt.as_micros() % 1000,
         kibps
-    ));
+    );
     weft_breakdown("M2 byte-copy", ops, stall_count, send_us, poll_us);
     Ok(())
 }
@@ -532,14 +532,14 @@ fn weft_throughput(total: u64) -> Result<(), &'static str> {
     } else {
         0
     };
-    t_putstr(&format!(
-        "netperf MW weft-throughput: {} KiB over lo in {}.{:03} ms; {} KiB/s (zero-copy push, {} KiB ring; #221-fixed ~6x; residual stall is the loopback window-update round-trip; byte-copy is also SYS_RW_MAX=4KiB/op-capped while weft bypasses it -- the zero-copy data-move is ~2x faster, see breakdown)\n",
+    println!(
+        "netperf MW weft-throughput: {} KiB over lo in {}.{:03} ms; {} KiB/s (zero-copy push, {} KiB ring; #221-fixed ~6x; residual stall is the loopback window-update round-trip; byte-copy is also SYS_RW_MAX=4KiB/op-capped while weft bypasses it -- the zero-copy data-move is ~2x faster, see breakdown)",
         total / 1024,
         dt.as_millis(),
         dt.as_micros() % 1000,
         kibps,
         cap / 1024
-    ));
+    );
     weft_breakdown("MW weft", ops, stall_count, send_us, poll_us);
     Ok(())
 }
@@ -550,10 +550,10 @@ fn weft_throughput(total: u64) -> Result<(), &'static str> {
 /// BOTH paths). Logged head-to-head so the honest comparison is the data-move us.
 fn weft_breakdown(tag: &str, ops: u64, stalls: u64, send_us: u64, poll_us: u64) {
     let send_per = if ops > 0 { send_us / ops } else { 0 };
-    t_putstr(&format!(
-        "netperf {} breakdown (#290): {} ops, {} stalls; data-move {} us ({} us/op); readiness-stall {} us (transport-independent)\n",
+    println!(
+        "netperf {} breakdown (#290): {} ops, {} stalls; data-move {} us ({} us/op); readiness-stall {} us (transport-independent)",
         tag, ops, stalls, send_us, send_per, poll_us
-    ));
+    );
 }
 
 // =============================================================================
@@ -572,15 +572,17 @@ fn connect_with_admission(addr: SocketAddrV4) -> Result<TcpStream, &'static str>
         match TcpStream::connect(addr) {
             Ok(stream) => {
                 if refused > 0 {
-                    t_putstr(&format!("netperf: admission recovered after {} resource refusals, {} ms (included in dial latency)\n",
-                        refused, start.elapsed().as_millis()));
+                    println!("netperf: admission recovered after {} resource refusals, {} ms (included in dial latency)",
+                        refused, start.elapsed().as_millis());
                 }
                 return Ok(stream);
             }
             // No slot is ENOMEM, no transport ENOBUFS.
             Err(libthyla_rs::err::Error::NoMemory | libthyla_rs::err::Error::Other(105)) => {
                 if refused == 0 {
-                    t_putstr("netperf: admission resource exhaustion; waiting for transport retirement\n");
+                    eprintln!(
+                        "netperf: admission resource exhaustion; waiting for transport retirement"
+                    );
                 }
                 refused += 1;
                 if start.elapsed() >= Duration::from_secs(35) {
@@ -590,7 +592,7 @@ fn connect_with_admission(addr: SocketAddrV4) -> Result<TcpStream, &'static str>
                     .map_err(|_| "admission sleep")?;
             }
             Err(e) => {
-                t_putstr(&format!("netperf: connect error {:?}\n", e));
+                eprintln!("netperf: connect error {:?}", e);
                 return Err("connect");
             }
         }
@@ -625,13 +627,13 @@ fn m3_connect(conns: u32) -> Result<(), &'static str> {
         }
     }
     let mean = total_ns / conns as u64;
-    t_putstr(&format!(
-        "netperf M3 connect: {} dials over lo; mean {} / min {} / max {}\n",
+    println!(
+        "netperf M3 connect: {} dials over lo; mean {} / min {} / max {}",
         conns,
         us(mean),
         us(min_ns),
         us(max_ns)
-    ));
+    );
     Ok(())
 }
 
@@ -688,10 +690,10 @@ fn run_m6(ip: Ipv4Addr, port: u16, iters: u32, kib: u64, conns: u32) {
     ) {
         Ok(c) => c,
         Err(_) => {
-            t_putstr(&format!(
-                    "netperf M6 SKIP: no host server reachable at {} over the NIC (guestfwd inert; standard boot)\n",
+            println!(
+                    "netperf M6 SKIP: no host server reachable at {} over the NIC (guestfwd inert; standard boot)",
                     rtt_addr
-                ));
+                );
             return;
         }
     };
@@ -701,7 +703,7 @@ fn run_m6(ip: Ipv4Addr, port: u16, iters: u32, kib: u64, conns: u32) {
     // -> the device + slirp per-op cost (the min); a reply that lands just after
     // netd parks pays the ~50 ms floor (the max) -- the bimodal device-vs-floor.
     if let Err(e) = m6_rtt(&mut gate, iters) {
-        t_putstr(&format!("netperf M6 rtt: ERR ({})\n", e));
+        eprintln!("netperf M6 rtt: ERR ({})", e);
     }
     drop(gate);
 
@@ -710,7 +712,7 @@ fn run_m6(ip: Ipv4Addr, port: u16, iters: u32, kib: u64, conns: u32) {
     // deferred the read + parked, so the RTT is the ~50 ms RX-wake floor, NOT the
     // 5 ms host delay -- the clean isolation of the floor (the device-or-us core).
     if let Err(e) = m6_floor(floor_addr, iters) {
-        t_putstr(&format!("netperf M6 floor: ERR ({})\n", e));
+        eprintln!("netperf M6 floor: ERR ({})", e);
     }
 
     // M6-connect: blocking dials to the echo port; the connect-to-ESTABLISHED
@@ -718,12 +720,12 @@ fn run_m6(ip: Ipv4Addr, port: u16, iters: u32, kib: u64, conns: u32) {
     // measure netd's connect processing with a near-instant slirp SYN-ACK (no
     // SYN-ACK floor -- slirp answers at once), i.e. the NIC connect ~= M3 (lo).
     if let Err(e) = m6_connect(rtt_addr, conns) {
-        t_putstr(&format!("netperf M6 connect: ERR ({})\n", e));
+        eprintln!("netperf M6 connect: ERR ({})", e);
     }
 
     // M6-bw: a fresh connection to the SINK port, POLLOUT-paced bulk send.
     if let Err(e) = m6_throughput(bw_addr, kib * 1024) {
-        t_putstr(&format!("netperf M6 throughput: ERR ({})\n", e));
+        eprintln!("netperf M6 throughput: ERR ({})", e);
     }
 }
 
@@ -750,13 +752,13 @@ fn m6_rtt(client: &mut TcpStream, iters: u32) -> Result<(), &'static str> {
         }
     }
     let mean = total_ns / iters as u64;
-    t_putstr(&format!(
-        "netperf M6 rtt: {} round-trips over NIC; mean {} / min {} / max {} (1B echo)\n",
+    println!(
+        "netperf M6 rtt: {} round-trips over NIC; mean {} / min {} / max {} (1B echo)",
         iters,
         us(mean),
         us(min_ns),
         us(max_ns)
-    ));
+    );
     Ok(())
 }
 
@@ -792,15 +794,15 @@ fn m6_floor(addr: SocketAddrV4, iters: u32) -> Result<(), &'static str> {
         }
     }
     let mean = total_ns / iters as u64;
-    t_putstr(&format!(
-        "netperf M6 floor: {} round-trips over NIC, host echo delayed {} ms; mean {} / min {} / max {} (excess over {} ms = netd RX-wake floor)\n",
+    println!(
+        "netperf M6 floor: {} round-trips over NIC, host echo delayed {} ms; mean {} / min {} / max {} (excess over {} ms = netd RX-wake floor)",
         iters,
         M6_FLOOR_DELAY_MS,
         us(mean),
         us(min_ns),
         us(max_ns),
         M6_FLOOR_DELAY_MS
-    ));
+    );
     Ok(())
 }
 
@@ -822,13 +824,13 @@ fn m6_connect(addr: SocketAddrV4, conns: u32) -> Result<(), &'static str> {
         }
     }
     let mean = total_ns / conns as u64;
-    t_putstr(&format!(
-        "netperf M6 connect: {} dials over NIC; mean {} / min {} / max {}\n",
+    println!(
+        "netperf M6 connect: {} dials over NIC; mean {} / min {} / max {}",
         conns,
         us(mean),
         us(min_ns),
         us(max_ns)
-    ));
+    );
     Ok(())
 }
 
@@ -888,18 +890,18 @@ fn m6_throughput(addr: SocketAddrV4, total: u64) -> Result<(), &'static str> {
     } else {
         0
     };
-    t_putstr(&format!(
-        "netperf M6 throughput: {} KiB over NIC in {}.{:03} ms; {} KiB/s (send-completion to sink)\n",
+    println!(
+        "netperf M6 throughput: {} KiB over NIC in {}.{:03} ms; {} KiB/s (send-completion to sink)",
         total / 1024,
         dt.as_millis(),
         dt.as_micros() % 1000,
         kibps
-    ));
+    );
     Ok(())
 }
 
 fn fail(metric: &str, why: &str) -> ! {
-    t_putstr(&format!("netperf: FAIL -- {} ({})\n", metric, why));
+    eprintln!("netperf: FAIL -- {} ({})", metric, why);
     unsafe { t_exits(1) }
 }
 
@@ -940,9 +942,9 @@ pub extern "C" fn rs_main() -> i64 {
             .get_str(6)
             .and_then(|s| s.parse().ok())
             .unwrap_or(M6_CONNS);
-        t_putstr("netperf: NET-PERF NP-3 -- NIC path (M6 rtt / connect / throughput)\n");
+        println!("netperf: NET-PERF NP-3 -- NIC path (M6 rtt / connect / throughput)");
         run_m6(ip, port, iters, kib, conns);
-        t_putstr("netperf: NP-3 OK (M6 over the NIC, or a best-effort SKIP)\n");
+        println!("netperf: NP-3 OK (M6 over the NIC, or a best-effort SKIP)");
         return 0;
     }
 
@@ -963,8 +965,8 @@ pub extern "C" fn rs_main() -> i64 {
         .and_then(|s| s.parse().ok())
         .unwrap_or(M3_CONNS);
 
-    t_putstr(
-        "netperf: NET-PERF NP-1 -- loopback micro-bench (M1 rtt / M2 throughput / M3 connect)\n",
+    println!(
+        "netperf: NET-PERF NP-1 -- loopback micro-bench (M1 rtt / M2 throughput / M3 connect)"
     );
 
     if let Err(e) = m1_rtt(iters) {
@@ -981,6 +983,6 @@ pub extern "C" fn rs_main() -> i64 {
         fail("MW", e);
     }
 
-    t_putstr("netperf: NP-1 OK (M1+M2+M3+MW[weft] over the resident lo stack)\n");
+    println!("netperf: NP-1 OK (M1+M2+M3+MW[weft] over the resident lo stack)");
     0
 }

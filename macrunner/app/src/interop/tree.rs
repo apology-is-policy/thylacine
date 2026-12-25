@@ -18,6 +18,7 @@ use super::folder::{self, name_ok, FileId, Rel, Target};
 use super::locks::{Ask, Locks, Owner, Through};
 use super::log::{latin1, repr, Log};
 use super::meter::{Meter, Queue, Taken};
+use super::numbers::Numbers;
 use super::shares::{OpenRoot, Opened, Shares};
 use super::snarf::Pasteboard;
 use super::Share;
@@ -68,8 +69,7 @@ const Q_FOLDERS: u64 = SYNTH | 3;
 // A share whose folder cannot be opened is still listed, under this qid path plus its place.
 const Q_ABSENT_SHARE: u64 = SYNTH | 0x100;
 // A host file's qid path: its device's index + 1 among the devices seen, in bits 56..62, over the
-// inode, when the inode fits and a slot is free; otherwise a number from the remap table, whose top
-// byte is REMAP. Never the share: two shares can reach one file (one inside the other), and the
+// inode, when the inode fits and a slot is free; otherwise one of `numbers`, under the top byte REMAP. Never the share: two shares can reach one file (one inside the other), and the
 // guest knows a file by its qid.
 const REMAP: u64 = 0x7F << 56;
 const DEV_SLOTS: usize = 126;
@@ -81,7 +81,7 @@ pub struct Shared {
     pub log: Arc<Log>,
     locks: Locks,
     sessions: AtomicU64,
-    remap: Mutex<HashMap<(u64, u64), u64>>,
+    remap: Mutex<Numbers>,
     devs: Mutex<Vec<u64>>,
     started: (u64, u64),
     files: Arc<Meter>,
@@ -113,7 +113,7 @@ impl Shared {
             log,
             locks: Locks::default(),
             sessions: AtomicU64::new(0),
-            remap: Mutex::new(HashMap::new()),
+            remap: Mutex::new(Numbers::new()),
             devs: Mutex::new(Vec::new()),
             started: (now.as_secs(), now.subsec_nanos() as u64),
             files: Meter::new(files_max(), None),
@@ -165,8 +165,7 @@ impl Shared {
             }
         }
         let mut t = self.remap.lock().unwrap_or_else(|e| e.into_inner());
-        let next = REMAP | t.len() as u64;
-        *t.entry((dev, ino)).or_insert(next)
+        REMAP | t.of((dev, ino))
     }
 }
 

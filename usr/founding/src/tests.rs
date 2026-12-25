@@ -280,10 +280,10 @@ fn without_random_numbers_the_first_and_the_last_word_are_asked_for() {
     assert!(m.said.contains("word  1: ") && m.said.contains("word 24: "));
 }
 
-const BEFORE: &str = "The old one is void.";
+const BEFORE: &str = "The old one still works.";
 
 #[test]
-fn a_phrase_in_force_stays_until_two_words_come_back() {
+fn a_recovery_waits_until_two_words_come_back() {
     for (hasty, shown) in [
         (&[][..], 1),
         (&[Text(""), Text("")], 2),
@@ -292,11 +292,17 @@ fn a_phrase_in_force_stays_until_two_words_come_back() {
     ] {
         let mut keys = hasty.to_vec();
         keys.extend_from_slice(&[Text(""), Right, Right, Text("the next reader's")]);
-        // The input may end anywhere: that ends it, and nothing stays on the screen.
+        // The input may end anywhere: then nobody has the phrase, and nothing stays on the screen.
         for n in 0..=keys.len() {
             let mut m = fake(&keys[..n]);
             let reply = m.reply.clone();
-            assert!(in_force(&mut m, BEFORE, &reply));
+            let done = n >= keys.len() - 1;
+            assert_eq!(
+                confirmed(&mut m, BEFORE, &reply),
+                Some(done),
+                "{n} of {}",
+                keys.len()
+            );
             assert_eq!(m.keys.len(), n.saturating_sub(keys.len() - 1));
             assert_eq!((m.said.matches(BEFORE).count(), m.screen.as_str()), (1, ""));
             assert!(m.requests.is_empty() && m.hidden.is_empty());
@@ -308,11 +314,11 @@ fn a_phrase_in_force_stays_until_two_words_come_back() {
 }
 
 #[test]
-fn what_is_no_phrase_is_not_shown_as_one_in_force() {
+fn what_is_no_phrase_is_not_shown_as_one() {
     let mut m = fake(&GOOD);
     let mut reply = m.reply.clone();
     reply.pop();
-    assert!(!in_force(&mut m, BEFORE, &reply));
+    assert_eq!(confirmed(&mut m, BEFORE, &reply), None);
     assert_eq!((m.said.as_str(), m.keys.len()), ("", GOOD.len()));
 }
 

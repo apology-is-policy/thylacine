@@ -42,7 +42,7 @@
 #
 # What must not be said is armed once, before every wait of the run, the
 # library's own (the login, a command's echo, the shutdown) included:
-# `expect_before` puts its patterns ahead of each wait's, and expect takes the
+# `lc_never` puts its patterns ahead of each wait's, and expect takes the
 # first pattern LISTED that matches, so a failure cannot hide behind a success
 # that is in the buffer with it. A follow that is put off because the device is
 # stalled before it is asked is noted and waited out. An asking that was made
@@ -89,7 +89,7 @@ lc_boot
 # the library's included. Each body runs in the scope of the wait that
 # matched, so what was being waited for is a global.
 set what "the boot"
-expect_before {
+lc_never {
     -re {tapestryd: [^\r\n]*t_dma_create_weave\((\d+)\) failed -?\d+} { lc_fail "a surface or a screen could not be allocated during '$::what': $expect_out(0,string)" }
     -re {tapestryd: mode rebind failed; old geometry retained} { lc_fail "the scanout was not rebound during '$::what'" }
     -re {tapestryd: mode (\d+x\d+) is set; the display is not bound to its screen} { lc_fail "mode $expect_out(1,string) was set and the device is not known to scan its screen, during '$::what'" }

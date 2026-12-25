@@ -28,7 +28,7 @@ abis: []
 design:
   - "docs/UTOPIA-SHELL-DESIGN.md sections 5-10"
 created: 2026-08-03
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## October 1 spawn and foreground recheck
 
@@ -313,6 +313,11 @@ reached the shell and not the job.
 is inert while `job_control` is `None`, so the console path is unchanged by the
 existence of the other one.
 
+`run_program(env, argv)` is the way in for words that nobody typed (`ut --run`,
+[[sub-utopia-interactive]]): straight to `exec_external`, so that a program gets the
+raw mode, the group of its own and the messages of a typed command, and a function
+or a built-in of the same name is not looked at.
+
 The stop-aware wait returns the kernel's packed `wait(2)` word, and
 `jobs::status_of_packed` turns a reaped one into `$status`: the exit code for
 an exit, **128 + the signal** for a death by note or fault (gcpark-b,
@@ -552,9 +557,12 @@ does not open (`not_run_line`, which shows a control character as `?`). An
 form, recursion exhaustion — is an `Err` carrying a span.
 
 `Env::emit_err` is the shell's stderr, as `emit_line` is its stdout: fd 2 where the
-shell holds one, the UART otherwise. A script's own error and the trace go there too.
-Both went to the UART until 2026-12-22, so on a pts they came out on the machine's
-console and not on the user's terminal.
+shell holds one, the log otherwise. A script's own error and the trace go there too.
+Both went to the log until 2026-12-22, so on a pts they came out on the machine's
+console and not on the user's terminal. **What a terminal that is gone does not take
+is dropped, and not logged** (`say_or_log`): a job that outlives its closed tile goes
+on writing, the log is the machine's, and until 2026-12-25 the lines of such a job
+went there once the ring of its dead terminal was full.
 
 Depth exhaustion goes through the ordinary error channel, so a runaway
 recursion is a message and a prompt rather than a dead shell.
