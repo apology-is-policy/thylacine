@@ -653,6 +653,12 @@ the native handle-query checker pins that line; the Pouch call site's red is a
 kill.c body only `test-pouch-kill-probe.py` reads (2026-10-19: step 2b refused,
 three probe legs red, nothing configured after it).
 
+That gate names LLVM's `llvm-symbolizer` to the sanitizers. Their default on macOS is
+`atos -p`, which needs the system's leave to read a running process. On 2026-12-25 that
+question stood unanswered on the Mac's screen: every ThreadSanitizer run with a race to
+report waited in `atos`, so the mutants of `magazines` and `loom-threads` ran into their
+600 s limit while all clean legs passed. The LLVM tool reads the program's file and asks nobody.
+
 **Both ambush builds spawn the launch target held (2026-09-30; untagged
 2026-10-06).** The Go fork's `SysProcAttr.DebugHeld` sets the spawn record's
 `debug_flags`, and ambush's `Launch` sets it, so a launched target stays parked

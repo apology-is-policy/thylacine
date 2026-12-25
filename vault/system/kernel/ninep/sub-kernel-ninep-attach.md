@@ -694,6 +694,10 @@ The stall transport wraps the mq loopback and declares no `hangup` (ARCH
 21.10): forwarding the inner op would hand it the wrapper's ctx, and the mq
 backend has none to forward, so its server learns of a death at the close.
 
+The tests keep a copy of the fake server's record and take it with `rec_take`, byte by byte.
+The record is over 256 bytes, and the UBSan kernel made calls to `memcpy` of assignments; there
+is no such symbol, so that kernel did not link (2026-12-25).
+
 `kernel/test/test_9p_attach.c` (`p9_attached.*`): lifecycle,
 handshake-failure cleanup (the OOM/rollback ladder), the handshake's Rlerror
 ecode (EACCES crosses as itself; a server's EBADF reads `-EIO`,
