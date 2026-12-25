@@ -1001,9 +1001,9 @@ unsafe fn load_keypair_wrap(users_fd: i64, name: &[u8], rec: &mut CorvusUserStat
     let _ = t_close(wf);
     let loaded = ok && rec.fill_wrap_from_bytes(&blob);
     if loaded {
-        store::forget(&mut At(udir), HYBRID);
+        owed().leftover(&mut Here, name, HYBRID);
         if load_recovery_wrap(users_fd, name).is_some() {
-            store::forget(&mut At(udir), RECOVERY_FILE);
+            owed().leftover(&mut Here, name, RECOVERY_FILE);
         }
     }
     let _ = t_close(udir);
@@ -1011,8 +1011,8 @@ unsafe fn load_keypair_wrap(users_fd: i64, name: &[u8], rec: &mut CorvusUserStat
 }
 
 // Write the per-user keypair wrap (write-once, fsync'd) to
-// users/<name>/hybrid.corvus, creating the per-user dir if absent. A stale
-// orphan from a prior crashed create is unlinked first. Returns false on any
+// users/<name>/hybrid.corvus, creating the per-user dir if absent. Nothing may
+// lie there: the caller has set it aside. Returns false on any
 // failure (caller aborts the create BEFORE committing identity.db; §16.6 step 1).
 // The file is not one of `Owed`: a debt is a user's, and no verb takes a user away.
 unsafe fn persist_keypair_wrap(users_fd: i64, name: &[u8], rec: &CorvusUserState) -> bool {
@@ -1020,7 +1020,6 @@ unsafe fn persist_keypair_wrap(users_fd: i64, name: &[u8], rec: &CorvusUserState
     if udir < 0 {
         return false;
     }
-    let _ = t_unlink(udir, HYBRID.real.as_ptr(), HYBRID.real.len(), 0);
     let wf = t_walk_create(
         udir,
         HYBRID.real.as_ptr(),
@@ -1052,8 +1051,8 @@ unsafe fn persist_keypair_wrap(users_fd: i64, name: &[u8], rec: &CorvusUserState
 }
 
 // Write the per-user recovery keyslot (A-5c; write-once at USER_CREATE, fsync'd)
-// to users/<name>/recovery.corvus, creating the per-user dir if absent. A stale
-// orphan from a prior crashed create is unlinked first. Returns false on any
+// to users/<name>/recovery.corvus, creating the per-user dir if absent. Nothing
+// may lie there: the caller has set it aside. Returns false on any
 // failure (caller aborts the create BEFORE committing identity.db). Mirrors
 // persist_keypair_wrap.
 unsafe fn persist_recovery_wrap(users_fd: i64, name: &[u8], rw: &RecoveryWrap) -> bool {
@@ -1061,12 +1060,6 @@ unsafe fn persist_recovery_wrap(users_fd: i64, name: &[u8], rw: &RecoveryWrap) -
     if udir < 0 {
         return false;
     }
-    let _ = t_unlink(
-        udir,
-        RECOVERY_FILE.real.as_ptr(),
-        RECOVERY_FILE.real.len(),
-        0,
-    );
     let wf = t_walk_create(
         udir,
         RECOVERY_FILE.real.as_ptr(),
@@ -1276,7 +1269,7 @@ unsafe fn identity_load() -> bool {
     }
 
     // 3. What a crash in the middle of a save left beside it.
-    let _ = in_dir(b"", |d| store::forget(d, IDB));
+    owed().leftover(&mut Here, b"", IDB);
 
     // 4. Fill each user's wrap from users/<name>/hybrid.corvus; a user whose
     //    wrap is missing/corrupt (no usable secret) leaves the live table for
@@ -1370,10 +1363,8 @@ unsafe fn system_identity_load() -> bool {
     };
     core::ptr::write(core::ptr::addr_of_mut!(SYSTEM_KEYPAIR_WRAP), Some(kw));
     core::ptr::write(core::ptr::addr_of_mut!(SYSTEM_RECOVERY_WRAP), Some(rw));
-    let _ = in_dir(b"", |d| {
-        store::forget(d, SYSTEM_WRAP_FILE);
-        store::forget(d, SYSTEM_RECOVERY_FILE);
-    });
+    owed().leftover(&mut Here, b"", SYSTEM_WRAP_FILE);
+    owed().leftover(&mut Here, b"", SYSTEM_RECOVERY_FILE);
     true
 }
 
@@ -1913,7 +1904,7 @@ unsafe fn clearance_load() -> bool {
     if !read_ok || !clearance_db_parse(&blob) {
         return false;
     }
-    let _ = in_dir(b"", |d| store::forget(d, CLEARANCE_DB));
+    owed().leftover(&mut Here, b"", CLEARANCE_DB);
     t_putstr("corvus: clearance.db loaded (");
     let mut nbuf = [0u8; 12];
     t_putstr(usize_dec(eligibility_count(), &mut nbuf));
@@ -2352,6 +2343,36 @@ unsafe fn user_commit(
         tag: kw.tag,
     };
 
+    // Keys that lie there are of nobody in the table: of a creation that broke off, or of a user
+    // whom an identity.db from before has not. Those open a home, so none is thrown away.
+    match in_dir(&user_vec, |d| {
+        store::set_aside(d, &[HYBRID.real, RECOVERY_FILE.real])
+    }) {
+        Some(Ok(0)) => {}
+        Some(Ok(n)) => {
+            t_putstr(&format!(
+                "corvus: users/{} had keys of nobody's; they are kept there, with .{} behind their names\n\
+                 corvus: a home of that name that is there already does not open with the new keys; \
+                 it may with a pair that has a number\n",
+                shown(&user_vec),
+                n
+            ));
+        }
+        not => {
+            t_putstr(&format!(
+                "corvus: users/{} could not be made ready for new keys; the user is not made\n",
+                shown(&user_vec)
+            ));
+            if let Some(Err(n @ 1..)) = not {
+                t_putstr(&format!(
+                    "corvus: one of the keys that were there may have .{} behind its name now\n",
+                    n
+                ));
+            }
+            return None;
+        }
+    }
+
     // Persist (§16.6): BOTH wraps (write-once, fsync'd) BEFORE the identity.db
     // commit, so a crash leaves orphan wrap(s) (harmless), never an identity
     // record pointing at a missing wrap. Open users/ once.
@@ -2646,7 +2667,12 @@ unsafe fn found_commit(conn_id: u64, response: &mut Vec<u8>) {
     // loaded and is void, and a file that cannot be read would stop this founding, or the next start.
     identity_reset();
     let void = [IDB, CLEARANCE_DB, SYSTEM_RECOVERY_FILE, SYSTEM_WRAP_FILE];
-    if in_dir(b"", |d| void.iter().all(|f| store::Dir::unlink(d, f.real))) != Some(true) {
+    let gone = |user: &[u8], files: &[Kept]| {
+        in_dir(user, |d| {
+            files.iter().all(|f| store::Dir::unlink(d, f.real))
+        }) == Some(true)
+    };
+    if !gone(b"", &void) || !gone(&f.user, &[HYBRID, RECOVERY_FILE]) {
         return founding_failed(response);
     }
     // So is what the disk still owes of it: to wait for that would refuse this founding untried.

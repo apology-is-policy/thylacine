@@ -274,12 +274,19 @@ again after ten times as long as the last try took, from a second to a minute, f
 the whole pool in the loop that serves everybody. No verb tries out of turn: anybody can send `RECOVER`
 with a junk phrase. A power cut before that leaves the one content or the other, whole; what it leaves
 beside the file goes when the next start has read the file (`store::forget`), and that removal is synced
-too, for an old wrap opens with an old passphrase. A file that
+too, for an old wrap opens with an old passphrase. When a change is saved and its `<file>.old` cannot be
+removed, or the disk does not take the removal, corvus says so and tries again on the same clock
+(`Owed::left`, `store::clear`); the change stands, and no other waits for that. What a power cut left beside
+a file is removed at the start that reads it, with the same words and the same second try (`Owed::leftover`). A file that
 cannot be read is left alone, and so is the change, unless the caller has its content in memory (the
 two system wraps) or says that it may go (the wrap that RECOVER replaces because it cannot be read).
 The steps, the list and its clock are `corvus::store`, over two traits, and its host tests let every
 step fail, up to three in one run, let others commit between them, and refuse more than one try to settle. The first wrap and keyslot of a
-user are created, not swapped, and past the list: a debt is a user's, and no verb takes a user away. A present-but-corrupt
+user are created, not swapped, and past the list: a debt is a user's, and no verb takes a user away. What
+lies at their names already is set aside first, both files under one number (`store::set_aside`,
+`hybrid.corvus.1`), and never removed: a creation that broke off leaves keys that open nothing, but
+beside an `identity.db` from before they are the only ones to a home. Only a founding removes them, on a
+system where no key opens anything yet. A present-but-corrupt
 database aborts the boot rather than silently re-bootstrapping — which
 matters because the first user creation is the one that needs no
 authority, so a database that reads as empty would hand the next caller a
