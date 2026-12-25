@@ -1073,6 +1073,30 @@ fn only_a_machines_address_goes_onto_the_interface() {
 }
 
 #[test]
+fn anyone_dials_and_the_system_alone_changes_the_address() {
+    let mut m = alone();
+    let (n, _) = m.socket("tcp").unwrap();
+    let conn = |file: &str| format!("tcp/{n}/{file}");
+    for path in ["tcp/clone", "udp/clone", "icmp/clone", "cs", "dns"]
+        .map(String::from)
+        .into_iter()
+        .chain([conn("ctl"), conn("listen")])
+    {
+        assert_eq!(m.mode(&path), (0o100666, T_PRINCIPAL_SYSTEM), "{path}");
+    }
+    assert_eq!(m.mode(&conn("data")), (0o140666, T_PRINCIPAL_SYSTEM));
+    assert_eq!(m.mode("ipifc/0/ctl"), (0o100644, T_PRINCIPAL_SYSTEM));
+    for path in ["ipifc/0/status", "ipifc/0/local", "ndb", "summary", "tcp/stats"]
+        .map(String::from)
+        .into_iter()
+        .chain([conn("status"), conn("local"), conn("remote")])
+    {
+        assert_eq!(m.mode(&path), (0o100444, T_PRINCIPAL_SYSTEM), "{path}");
+    }
+    assert_eq!(m.mode("ipifc/0"), (0o040555, T_PRINCIPAL_SYSTEM));
+}
+
+#[test]
 fn a_look_at_the_end_is_the_end() {
     let (mut a, mut b) = two();
     let (ln, _) = listen(&mut b, "*!80");

@@ -6,6 +6,9 @@ must see. Run by tools/test-netd-faults.py; tools/test-pouch-net.py runs a few o
 # usr/netd/src: TCP.
 NETD = [
     ('../../../build/crates/smoltcp/src/socket/tcp.rs', 'an ear keeps the clock of its last caller', 'nothing is left.\n                self.rtte = RttEstimator::default();', 'nothing is left.'),
+    ('server.rs', 'anyone changes the address', 'P_IPIFC_0_CTL => FILE_SYSTEM_RW,', 'P_IPIFC_0_CTL => FILE_RW,'),
+    ('server.rs', 'the group changes the address', 'FILE_SYSTEM_RW: u32 = S_IFREG | 0o644;', 'FILE_SYSTEM_RW: u32 = S_IFREG | 0o664;'),
+    ('server.rs', 'the system alone asks for a name', '| P_DNS => FILE_RW,\n                P_IPIFC_0_CTL =>', '=> FILE_RW,\n                P_DNS | P_IPIFC_0_CTL =>'),
     ('server.rs', 'a peer that is full is waited for', 'if w == -(p9::E_AGAIN as i64) {\n                break;\n            }', 'if w == -(p9::E_AGAIN as i64) {\n                continue;\n            }'),
     ('server.rs', 'what a peer has no room for is lost', 'self.unsent.drain(..sent);', 'self.unsent.clear();'),
     ('server.rs', 'a peer that is full is served on', 'while !self.held_up() {\n            let hdr', 'loop {\n            let hdr'),

@@ -11318,20 +11318,32 @@ static int joey_main(void) {
                             t_putstr("joey: net-4c PROBE ipifc local FAILED\n");
                             return 1;
                         }
-                        // The 9P ctl-write path: a malformed verb is REJECTED
-                        // (a guaranteed no-op -- ipifc_ctl rejects the verb before
-                        // any mutation, so the live config is untouched). This
-                        // exercises the wire write -> netd h_write -> ipifc_ctl ->
-                        // Rlerror path without disturbing networking; a real
-                        // `add`/`remove` is proven by netd's in-guest E2E.
-                        long cf = t_open(T_WALK_OPEN_FROM_ROOT,
-                                         "/net/ipifc/0/ctl", 16, T_ORDWR);
-                        static const char bogus[] = "bogus-verb";
-                        long cw = (cf >= 0) ? t_write(cf, bogus, sizeof(bogus) - 1) : 0;
-                        if (cf >= 0) (void)t_close(cf);
-                        if (cf < 0 || cw >= 0) {
-                            t_putstr("joey: net-4c PROBE ipifc ctl reject FAILED\n");
-                            return 1;
+                        // The 9P ctl-write path, which is the system's alone (mode
+                        // 0644): a malformed verb is REJECTED, and so is an address
+                        // or a gateway that no machine can have, which once ended
+                        // netd. ipifc_ctl rejects each before any mutation, so the
+                        // live config is untouched; a real `add`/`remove` is proven
+                        // by netd's in-guest E2E.
+                        static const char *const refused[] = {
+                            "bogus-verb",
+                            "add 224.0.0.1 24",
+                            "add 255.255.255.255 24",
+                            "add 0.0.0.0 24",
+                            "add 10.0.2.15 0",
+                            "add 10.0.2.15 24 239.1.1.1",
+                            "add 10.0.2.15 24 0.0.0.0",
+                        };
+                        for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+                            long cf = t_open(T_WALK_OPEN_FROM_ROOT,
+                                             "/net/ipifc/0/ctl", 16, T_ORDWR);
+                            size_t cn = 0;
+                            while (refused[i][cn]) cn++;
+                            long cw = (cf >= 0) ? t_write(cf, refused[i], cn) : 0;
+                            if (cf >= 0) (void)t_close(cf);
+                            if (cf < 0 || cw >= 0) {
+                                t_putstr("joey: net-4c PROBE ipifc ctl reject FAILED\n");
+                                return 1;
+                            }
                         }
                         t_putstr("joey: net-4c PROBE OK (ipifc status addr=10.0.2.15 "
                                  "dhcp gw=10.0.2.2; ndb ip=10.0.2.15 dns; local addr; "

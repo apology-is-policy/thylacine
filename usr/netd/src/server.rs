@@ -264,13 +264,16 @@ const P9_VERSION_9P2000_L: &[u8] = b"9P2000.L";
 // kernel's A-3 dev9p enforcement runs a per-component X-search against the
 // accessing principal, and the /net firewall is namespace reachability (section
 // 8), NOT file mode -- so a Proc that can name /net can dial. World-rw on
-// clone/ctl/data is the intended "anyone with /net dials" semantics.
+// clone/ctl/data is the intended "anyone with /net dials" semantics. The one
+// exception is what changes the network for everybody: the interface's ctl.
 const S_IFDIR: u32 = 0o040000;
 const S_IFREG: u32 = 0o100000;
 const S_IFSOCK: u32 = 0o140000;
 const DIR_MODE: u32 = S_IFDIR | 0o555;
 const FILE_RW: u32 = S_IFREG | 0o666;
 const FILE_RO: u32 = S_IFREG | 0o444;
+/// Read by anyone, written by the system.
+const FILE_SYSTEM_RW: u32 = S_IFREG | 0o644;
 // The kernel reads a socket's file type to learn a read or write here may wait
 // on a peer, so a caught note may unwind it (ARCHITECTURE 8.8.3).
 const SOCK_RW: u32 = S_IFSOCK | 0o666;
@@ -6349,7 +6352,8 @@ impl Conn {
         } else {
             let m = match f.path {
                 P_TCP_CLONE | P_UDP_CLONE | P_ICMP_CLONE | P_TCP_SOCKET | P_UDP_SOCKET | P_CS
-                | P_DNS | P_IPIFC_0_CTL => FILE_RW,
+                | P_DNS => FILE_RW,
+                P_IPIFC_0_CTL => FILE_SYSTEM_RW,
                 _ if is_conn(f.path) => match conn_filekind(f.path) {
                     // FK_LISTEN is opened ORDWR by the accept (net-3a): its fid is
                     // REBOUND onto the accepted connection's ctl (rw -- `shutdown`
@@ -6600,6 +6604,7 @@ impl Conn {
         if f.path == P_IPIFC_0_CTL {
             // net-4c: the interface-config ctl (add/remove static config). A
             // malformed verb/operand is a hard EINVAL (not silently accepted).
+            // The kernel holds a writer to the file's mode when it is opened.
             return match net.ipifc_ctl(a.data) {
                 Ok(()) => p9::build_rwrite(&mut self.out_buf, tag, a.count),
                 Err(()) => self.err(tag, p9::E_INVAL),

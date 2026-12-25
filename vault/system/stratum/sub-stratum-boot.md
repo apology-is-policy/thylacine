@@ -526,6 +526,8 @@ pivot. A pre-pivot probe therefore sees `/bin` as its working directory (the
 **The `/net` probes are for QEMU's network.** They ask for its addresses and are boot-fatal,
 so joey first reads `/net/ipifc/0/status` and leaves them out, with a line that says so, where
 the address is another or there is none (`net_is_qemus`). `tools/test.sh` fails on that line.
+One of them writes, as the system, lines to the interface's `ctl` that netd has to refuse:
+an unknown verb, and addresses and gateways that no machine can have.
 
 **A lean start provisions, and does not insist.** Without the probe ladder,
 `provision_dev_accounts` makes michael and cora on a fresh pool, and a failure there stops the

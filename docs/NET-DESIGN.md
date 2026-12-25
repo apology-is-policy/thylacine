@@ -559,6 +559,12 @@ Interface configuration is `ctl` writes on `/net/ipifc/N/`, the Plan 9 idiom:
 - `bind ether <devpath>` — bind the interface to the NIC.
 - `unbind`, `remove ip` — teardown.
 
+The interface is the whole machine's, so its `ctl` is the one file of `/net` that the
+namespace does not govern alone: mode 0644, owned by the system. Anyone who can name it
+reads it, the system writes it (and who holds the capability to write any file, as
+`imperium` lends it). Until 2026-12-25 it was 0666, and any program could take the
+address from everybody. (Vote 224.)
+
 Two config sources, both native libthyla-rs tools:
 
 - **`ipconfig`** — applies static config (from a config file or argv) by

@@ -41,7 +41,9 @@ answer); `/net/ipifc/0/{ctl,status,local}` + `/net/ndb` are the
 interface-config views; `/net/summary` is the rollup. Modes: dirs 0555,
 control/data files 0666, introspection 0444, all SYSTEM-owned — the
 namespace is the firewall (I-1/I-28), not file modes; "anyone who can
-name /net can dial" is intended. `FK_LISTEN` reports FILE_RW (**#239**:
+name /net can dial" is intended. `/net/ipifc/0/ctl` alone is 0644 (vote 224): it
+changes the network of everybody, so the system writes it and the rest read it. The
+kernel holds an open to the mode; netd does not ask who wrote. `FK_LISTEN` reports FILE_RW (**#239**:
 the accept opens `listen` ORDWR because its fid is REBOUND onto the
 accepted connection's rw ctl; an RO mode fails the kernel's A-3
 perm_check before the Tlopen ever arrives — latent until the first
@@ -397,7 +399,7 @@ construction. Three obligations a concurrency lift must re-establish
   network, which mean the network and everybody on it: no panic, but a machine nobody can
   answer. What packets could end the stack otherwise is patched in the crate
   (NET-DESIGN 14). Until 2026-12-25 `add 224.0.0.1 24` written to `/net/ipifc/0/ctl`, which
-  anyone may write, ended netd.
+  anyone could write then, ended netd.
 - **A count that is full stays full** (`opened` of each protocol): the device's programs are
   built with overflow checks, so the conversation after the 2^32nd ended netd.
 - **The security trio** on every Rgetattr (A-3 X-search compatibility).
