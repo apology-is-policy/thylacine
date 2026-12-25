@@ -196,8 +196,8 @@ done
 
 # A bare invocation (no config-selecting flag) keeps the historical dev/CI shape.
 if [[ "$config_selected" == 0 ]]; then bc_apply_preset default; fi
-bc_resolve
-bc_export                 # -> build_type/kernel_tests/boot_probes/dev_accounts/
+bc_resolve || exit 1
+bc_export || exit 1       # -> build_type/kernel_tests/boot_probes/dev_accounts/
                           #    sanitize/no_tickless + bake env vars
 # build/.config is the record of the image in build/: a build writes it aside and
 # moves it into place only once its target succeeds (after the dispatch below),
@@ -369,6 +369,7 @@ build_kernel() {
     # HX-2: bake the live symbol table from the linked ELF + re-link (two-pass;
     # shared with tools/test-fault.sh so every dump path is symbolized).
     "$REPO_ROOT/tools/regen-halls-symtab.sh" "$KERNEL_BUILD" "$verbose"
+    bc_say_whom "$KERNEL_BUILD/thylacine.bin"
 
     # Cross-file declarations (.claude/rules/kernel-code.md; votes 19 + 20). C
     # compares a declaration with its definition only inside one TU, so a name
@@ -744,7 +745,7 @@ EOF
     # P4-Ia2: copy any built Rust-side userspace binaries from
     # build/usr-rs/<target>/release/. Same curation discipline.
     # Binary name = crate's [[bin]] name = directory under usr/.
-    local usr_rs_bins=( "hello-rs" "mmio-probe" "irq-probe" "virtio-blk-probe" "virtio-blk-rw" "virtio-net-probe" "virtio-net-arp" "virtio-net-loop" "netdev-driver" "netd" "nocturned" "virtio-serial" "mac-line-probe" "newns" "nocturne-probe" "nocturne-vol" "nocturne-vol-probe" "nocturne-tap-probe" "nocturne-capture-probe" "ring-voice-probe" "lictor" "tapestryd" "tapestry-demo" "tapestry-battery" "aurora" "halcyon" "halcyond" "view" "view-decode" "gallery" "manual" "lantern" "warden" "menagerie-probe" "crash-probe" "virtio-mmio-source" "virtio-input" "virtio-gpu" "irq-bench" "corvus" "ptyfs" "pty-probe" "diorama" "diorama-probe" "viv" "viv-probe" "viv-pheno-probe" "ptyhost" "jc-probe" "susp-mask-child" "alloc-smoke" "protect-probe" "protect-guard-child" "bus-probe-child" "capacity-probe" "srvfull-probe" "heap-probe" "burrow-torture" "u-test" "u-redir-test" "u-builtin-test" "u-readdir-test" "u-glob-test" "u-subst-test" "u-repl-test" "u-6-test" "u-job-test" "u-7-test" "argv-smoke" "exec-probe" "fork-probe" "mycelium-probe" "coreutil-smoke" "fs-mut-smoke" "symlink-probe" "echo" "cat" "wc" "head" "tail" "true" "false" "seq" "sort" "uniq" "tr" "cut" "grep" "ls" "ps" "stat" "chmod" "clear" "mkdir" "rmdir" "rm" "touch" "cp" "mv" "tee" "basename" "dirname" "pwd" "sleep" "hexdump" "cmp" "yes" "realpath" "which" "env" "uname" "ns" "pelt" "qid" "realm" "ipconfig" "netstat" "nslookup" "ping" "nc" "dial" "con" "tcpproxy" "id" "whoami" "date" "aurora-push" "pipe-src" "pipe-sink" "legate-prover" "imperium-probe" "imperium" "jit-prover" "login" "ut" "nora" "prowl" "quarry" "loom-smoke" "loom-stress" "loom-bench" "loom-fixture" "loom-native-probe" "loom-death-probe" "debug-child" "debug-probe" "stack-child" "stack-probe" "hwbp-verify" "parley-echo" "parley-probe" "lsp-probe" "ambush-probe" "dap-probe" "cpubench" "fsbench" "net-echo" "netperf" "tlsperf" "sntp" "tls-smoke" "https" "curl" "wget" "httpd" "nettest" "weft-bench" "warp-prove" "haul" "kaua-term" "kaua-term-probe" "caps-probe" )
+    local usr_rs_bins=( "hello-rs" "mmio-probe" "irq-probe" "virtio-blk-probe" "virtio-blk-rw" "virtio-net-probe" "virtio-net-arp" "virtio-net-loop" "netdev-driver" "netd" "nocturned" "virtio-serial" "founding" "mac-line-probe" "newns" "nocturne-probe" "nocturne-vol" "nocturne-vol-probe" "nocturne-tap-probe" "nocturne-capture-probe" "ring-voice-probe" "lictor" "tapestryd" "tapestry-demo" "tapestry-battery" "aurora" "halcyon" "halcyond" "view" "view-decode" "gallery" "manual" "lantern" "warden" "menagerie-probe" "crash-probe" "virtio-mmio-source" "virtio-input" "virtio-gpu" "irq-bench" "corvus" "ptyfs" "pty-probe" "diorama" "diorama-probe" "viv" "viv-probe" "viv-pheno-probe" "ptyhost" "jc-probe" "susp-mask-child" "alloc-smoke" "protect-probe" "protect-guard-child" "bus-probe-child" "capacity-probe" "srvfull-probe" "heap-probe" "burrow-torture" "u-test" "u-redir-test" "u-builtin-test" "u-readdir-test" "u-glob-test" "u-subst-test" "u-repl-test" "u-6-test" "u-job-test" "u-7-test" "argv-smoke" "exec-probe" "fork-probe" "mycelium-probe" "coreutil-smoke" "fs-mut-smoke" "symlink-probe" "echo" "cat" "wc" "head" "tail" "true" "false" "seq" "sort" "uniq" "tr" "cut" "grep" "ls" "ps" "stat" "chmod" "clear" "mkdir" "rmdir" "rm" "touch" "cp" "mv" "tee" "basename" "dirname" "pwd" "sleep" "hexdump" "cmp" "yes" "realpath" "which" "env" "uname" "ns" "pelt" "qid" "realm" "ipconfig" "netstat" "nslookup" "ping" "nc" "dial" "con" "tcpproxy" "id" "whoami" "date" "aurora-push" "pipe-src" "pipe-sink" "legate-prover" "imperium-probe" "imperium" "jit-prover" "login" "ut" "nora" "prowl" "quarry" "loom-smoke" "loom-stress" "loom-bench" "loom-fixture" "loom-native-probe" "loom-death-probe" "debug-child" "debug-probe" "stack-child" "stack-probe" "hwbp-verify" "parley-echo" "parley-probe" "lsp-probe" "ambush-probe" "dap-probe" "cpubench" "fsbench" "net-echo" "netperf" "tlsperf" "sntp" "tls-smoke" "https" "curl" "wget" "httpd" "nettest" "weft-bench" "warp-prove" "haul" "kaua-term" "kaua-term-probe" "caps-probe" )
     local rs_release="$USR_RS_BUILD/$USR_RS_TARGET/release"
     for bin in "${usr_rs_bins[@]}"; do
         local src="$rs_release/$bin"
@@ -1003,6 +1004,7 @@ DOSBOXCONF
 
     python3 "$REPO_ROOT/tools/mkcpio.py" "$ramfs_src" "$ramfs_out" \
         ${cpio_require[@]+"${cpio_require[@]}"}
+    bc_say_whom "$ramfs_out"
     echo "==> ramfs cpio: $ramfs_out"
     ledger "ramfs.cpio: REBUILT (bakes the current userspace binaries + system.key)"
 
@@ -1550,7 +1552,7 @@ build_userspace_rust() {
 
 build_userspace() {
     # A-5c-c: the generated recovery-phrase header must exist before joey compiles.
-    emit_corvus_recovery_header
+    [[ "$first_start" == ON ]] || emit_corvus_recovery_header
     # C side — CMake.
     echo "==> Building userspace C (dir=$USR_BUILD, boot_probes=$boot_probes)"
     cmake -S "$REPO_ROOT/usr" -B "$USR_BUILD" \
@@ -4070,7 +4072,8 @@ build_stratum_pool_fixture() {
     # cannot tell "not built" from "broken" reports the wrong one, loudly.
     #
     # A guard must ask what the MINT decided, not re-derive it from an input.
-    printf 'clade=%s\ngoroot=%s\n' "$bake_clade" "$bake_goroot" > "$BUILD_DIR/pool-contents"
+    printf 'clade=%s\ngoroot=%s\nowner=%s\nnot-for-people=%s\n' "$bake_clade" "$bake_goroot" \
+        "$([[ "$first_start" == ON ]] && echo none || echo baked)" "$(bc_not_for_people | sed 's/=n//g')" > "$BUILD_DIR/pool-contents"
 
     # P6-pouch-stratumd-boot 16c: populate the freshly-formatted pool with
     # the boot binary corpus + a sentinel for joey's post-pivot probe. The
@@ -4119,15 +4122,17 @@ populate_stratum_pool() {
     # for it). cargo's incremental build handles staleness. corvus-mint reuses
     # corvus's crypto via corvus-crypto, so the wraps it mints are byte-identical
     # to what the on-device corvus reads at boot.
+    # An image without an owner gets no identity from here.
     local cm_manifest="$REPO_ROOT/tools/corvus-mint/Cargo.toml"
     local cm_bin="$REPO_ROOT/tools/corvus-mint/target/release/corvus-mint"
-    echo "==> populate pool: building corvus-mint (host system-identity minter)"
+    [[ "$first_start" == ON ]] || echo "==> populate pool: building corvus-mint (host system-identity minter)"
     # From the REPO ROOT, whatever the caller's cwd: cargo discovers its config
     # from the cwd, and usr/.cargo/config.toml replaces crates-io with the
     # vendored tree (aegis 0.9.8) while this host tool's lock wants the
     # registry's 0.9.12 -- a bake launched from usr/ failed exactly here
     # (H-4d, 2026-09-05) while the same bake from the root passed.
-    (cd "$REPO_ROOT" && cargo build --manifest-path "$cm_manifest" --release) \
+    [[ "$first_start" == ON ]] \
+        || (cd "$REPO_ROOT" && cargo build --manifest-path "$cm_manifest" --release) \
         || { echo "==> populate pool: corvus-mint BUILD FAILED" >&2; exit 1; }
 
     # MANUAL-DESIGN 6: check docs/manual with the reader's own checker, built for
@@ -4383,18 +4388,25 @@ populate_stratum_pool() {
     # a fresh BIP-39 recovery phrase) and self-verifies both unwrap. The files are
     # INERT until the A-5c-b corvus runtime (system_identity_load + the real
     # ADMIN_ELEVATE) lands -- baking them now changes no boot behavior.
+    # With FIRST_START=y none of it is made: the pool gets the mark that says so, and the
+    # system's first start makes the identity (docs/FIRST-START.md).
     local cm_out="$fixtures/corvus-identity.$$"
     rm -rf "$cm_out"; mkdir -p "$cm_out"
     # corvus-mint prints the system recovery phrase to stdout -- log it (forensic,
     # like the mkfs seed). CORVUS_SYSTEM_PASSPHRASE overrides the "thylacine"
     # default (kept the known constant at v1.0 so joey's ADMIN_ELEVATE E2E stays
     # green + the build reproducible; the WRAP is real Argon2id+AEGIS regardless).
-    local sys_recovery_phrase
-    if ! sys_recovery_phrase="$("$cm_bin" "$cm_out")"; then
-        echo "==> populate pool: corvus-mint RUN FAILED" >&2
-        kill -TERM "$stratumd_pid"; exit 1
+    local sys_recovery_phrase identity_files="system-wrap system-recovery-wrap" f
+    if [[ "$first_start" == ON ]]; then
+        identity_files=unfounded
+        echo "This system has no owner yet." > "$cm_out/unfounded"
+    else
+        if ! sys_recovery_phrase="$("$cm_bin" "$cm_out")"; then
+            echo "==> populate pool: corvus-mint RUN FAILED" >&2
+            kill -TERM "$stratumd_pid"; exit 1
+        fi
+        echo "==> populate pool: system recovery phrase (hostowner-c): $sys_recovery_phrase"
     fi
-    echo "==> populate pool: system recovery phrase (hostowner-c): $sys_recovery_phrase"
     # Skeleton dirs (stratum-fs mkdir is single-level, no -p; joey's runtime
     # mkdir_or_open of the same chain then no-ops, idempotent):
     #   /tmp            -- ut MREPL-binds each user's private <home>/tmp over it
@@ -4409,21 +4421,20 @@ populate_stratum_pool() {
         "$stratum_fs_bin" -s "$sock_path" mkdir "$d" \
             || { echo "==> populate pool: mkdir $d FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
     done
-    "$stratum_fs_bin" -s "$sock_path" write /var/lib/corvus/system-wrap < "$cm_out/system-wrap" \
-        || { echo "==> populate pool: write system-wrap FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-    "$stratum_fs_bin" -s "$sock_path" write /var/lib/corvus/system-recovery-wrap < "$cm_out/system-recovery-wrap" \
-        || { echo "==> populate pool: write system-recovery-wrap FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
+    for f in $identity_files; do
+        "$stratum_fs_bin" -s "$sock_path" write "/var/lib/corvus/$f" < "$cm_out/$f" \
+            || { echo "==> populate pool: write $f FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
+    done
     "$stratum_fs_bin" -s "$sock_path" sync \
         || { echo "==> populate pool: sync (system identity) FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
     # Byte-verify the round-trip through the pool (catches any binary mangling on
-    # the stratum-fs write path NOW, not at the A-5c-b boot-unwrap in the runtime
-    # sub-commit). read the blob back + cmp against the minted file.
-    "$stratum_fs_bin" -s "$sock_path" read /var/lib/corvus/system-wrap | cmp -s - "$cm_out/system-wrap" \
-        || { echo "==> populate pool: system-wrap readback MISMATCH" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-    "$stratum_fs_bin" -s "$sock_path" read /var/lib/corvus/system-recovery-wrap | cmp -s - "$cm_out/system-recovery-wrap" \
-        || { echo "==> populate pool: system-recovery-wrap readback MISMATCH" >&2; kill -TERM "$stratumd_pid"; exit 1; }
+    # the stratum-fs write path NOW, not at the boot that reads them).
+    for f in $identity_files; do
+        "$stratum_fs_bin" -s "$sock_path" read "/var/lib/corvus/$f" | cmp -s - "$cm_out/$f" \
+            || { echo "==> populate pool: $f readback MISMATCH" >&2; kill -TERM "$stratumd_pid"; exit 1; }
+    done
     rm -rf "$cm_out"
-    echo "==> populate pool: system identity baked + readback-verified at /var/lib/corvus (system-wrap + system-recovery-wrap, SYSTEM-owned)"
+    echo "==> populate pool: written + readback-verified at /var/lib/corvus, SYSTEM-owned: $identity_files"
 
     # --- Boosty B-3: the browser libraries' compiled upstream tests (staged by
     # build_lib_tests). ICU's test programs carry their data root compiled in

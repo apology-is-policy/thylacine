@@ -59,6 +59,7 @@ const VERB_RESOLVE_NAME: u8 = 12;
 const CORVUS_PROTOCOL_VERSION: u8 = 1;
 const STATUS_OK: u8 = 0;
 const STATUS_INTERNAL_ERROR: u8 = 6;
+const STATUS_UNFOUNDED: u8 = 9;
 const TOKEN_LEN: usize = 33;
 
 // A-5c-c: the `!recover` login sentinel enters the passphrase-recovery UX. `!`
@@ -304,8 +305,9 @@ fn rd_u32_le(b: &[u8], off: usize) -> u32 {
         | ((b[off + 3] as u32) << 24)
 }
 
-// AUTH (verb 1): user_len(1) + user + pass_len(2 LE) + pass -> 33-byte token.
-unsafe fn auth(fd: i64, user: &[u8], pass: &[u8]) -> Option<[u8; TOKEN_LEN]> {
+// AUTH (verb 1): user_len(1) + user + pass_len(2 LE) + pass -> 33-byte token, or corvus's
+// status when it answered one.
+unsafe fn auth(fd: i64, user: &[u8], pass: &[u8]) -> Result<[u8; TOKEN_LEN], Option<u8>> {
     let mut pl: Vec<u8> = Vec::new();
     pl.push(user.len() as u8);
     pl.extend_from_slice(user);
@@ -316,15 +318,15 @@ unsafe fn auth(fd: i64, user: &[u8], pass: &[u8]) -> Option<[u8; TOKEN_LEN]> {
     // pl held a copy of the cleartext passphrase -- scrub before it drops
     // (mallocng recycles freed heap; match corvus's explicit_bzero discipline).
     let _ = t_explicit_bzero(pl.as_mut_ptr(), pl.len());
-    let (st, mut resp) = r?;
+    let (st, mut resp) = r.ok_or(None)?;
     if st != STATUS_OK || resp.len() != TOKEN_LEN {
         let _ = t_explicit_bzero(resp.as_mut_ptr(), resp.len());
-        return None;
+        return Err(Some(st));
     }
     let mut token = [0u8; TOKEN_LEN];
     token.copy_from_slice(&resp);
     let _ = t_explicit_bzero(resp.as_mut_ptr(), resp.len());
-    Some(token)
+    Ok(token)
 }
 
 // RECOVER(user) (verb 8): subject_kind(1)=1 + user_len(1) + user +
@@ -365,43 +367,128 @@ unsafe fn recover_user(
 // The login `!recover` recovery UX (A-5c-c). A user who lost their passphrase
 // types `!recover` at the prompt; login then reads the user, the printed
 // recovery phrase, and a new passphrase, and drives corvus RECOVER(user). On
-// success corvus rolls a FRESH phrase, which login surfaces (the user records it
-// and logs in normally with the new passphrase). login is NOT console-attached
+// success corvus rolls a FRESH phrase, which login shows until Enter (the user
+// records it and logs in normally with the new passphrase). login is NOT console-attached
 // and creates NO session here -- it returns to the getty prompt (exit code is
 // the CI gate). Secrets (phrase, new passphrase, the returned fresh phrase) are
 // scrubbed on every path.
-unsafe fn do_recover_flow() -> i64 {
+unsafe fn do_recover_flow(consctl_fd: i64) -> i64 {
+    let status = recover_dialogue(consctl_fd);
+    set_console_mode(consctl_fd, MODE_DEFAULT);
+    status
+}
+
+const WIPE_SCREEN: &[u8] = b"\x1b[H\x1b[2J\x1b[3J";
+const PHRASE_WORDS: u32 = 24;
+
+// The words of the phrase, over as many lines as the person likes: what is typed in one line can be
+// taken back only as far as the edge of the screen. False: an empty line, or the input ended.
+fn read_phrase(phrase: &mut Vec<u8>) -> bool {
+    let mut line: Vec<u8> = Vec::with_capacity(MAX_LINE);
+    let mut words = 0;
+    let whole = loop {
+        if words == 0 {
+            write_out(b"recovery phrase: ");
+        } else {
+            let mut prompt: Vec<u8> = Vec::from(&b"word "[..]);
+            put_u32(&mut prompt, words + 1);
+            prompt.extend_from_slice(b" and on: ");
+            write_out(&prompt);
+        }
+        if !read_line(FD_IN, &mut line) || line.is_empty() {
+            break false;
+        }
+        for word in line.split(u8::is_ascii_whitespace).filter(|w| !w.is_empty()) {
+            words += 1;
+            // Never past the room it was made with: a vector that moves leaves a copy. No phrase is so long.
+            if phrase.len() + 1 + word.len() <= phrase.capacity() {
+                if !phrase.is_empty() {
+                    phrase.push(b' ');
+                }
+                phrase.extend_from_slice(word);
+            }
+        }
+        if words >= PHRASE_WORDS {
+            break true;
+        }
+    };
+    let _ = unsafe { t_explicit_bzero(line.as_mut_ptr(), line.capacity()) };
+    whole
+}
+
+// A line that is not displayed, and neither is its end.
+fn read_unseen(prompt: &[u8], into: &mut Vec<u8>) -> bool {
+    write_out(prompt);
+    let read = read_line(FD_IN, into);
+    write_out(b"\n");
+    read
+}
+
+// The passphrase, twice. False: the input ended; what was read is wiped.
+fn read_new_passphrase(consctl_fd: i64, newpass: &mut Vec<u8>) -> bool {
+    let mut again: Vec<u8> = Vec::with_capacity(MAX_LINE);
+    set_console_mode(consctl_fd, MODE_COOKED_NOECHO);
+    let given = loop {
+        if !read_unseen(b"new passphrase: ", newpass) || newpass.is_empty() {
+            break false;
+        }
+        if !read_unseen(b"the same once more: ", &mut again) {
+            break false;
+        }
+        if again == *newpass {
+            break true;
+        }
+        write_out(b"The two are not the same.\n");
+    };
+    unsafe {
+        let _ = t_explicit_bzero(again.as_mut_ptr(), again.capacity());
+        if !given {
+            let _ = t_explicit_bzero(newpass.as_mut_ptr(), newpass.capacity());
+        }
+    }
+    given
+}
+
+// The name and the phrase are typed in sight: 24 words cannot be typed blind. The phrase opens
+// the account until this has succeeded, so it leaves the screen, and what scrolled off it, once
+// it is read.
+unsafe fn recover_dialogue(consctl_fd: i64) -> i64 {
+    set_console_mode(consctl_fd, MODE_COOKED_ECHO);
     write_out(b"recover user: ");
     let mut ruser: Vec<u8> = Vec::new();
     if !read_line(FD_IN, &mut ruser) || ruser.is_empty() {
         write_out(b"recovery aborted (no user)\n");
         return 1;
     }
-    write_out(b"recovery phrase: ");
-    let mut phrase: Vec<u8> = Vec::new();
-    if !read_line(FD_IN, &mut phrase) || phrase.is_empty() {
+    write_out(b"Type the 24 words of the recovery phrase, in as many lines as you like.\n");
+    let mut phrase: Vec<u8> = Vec::with_capacity(MAX_LINE);
+    let got = read_phrase(&mut phrase);
+    if consctl_fd >= 0 {
+        write_out(WIPE_SCREEN);
+    }
+    if !got {
+        let _ = t_explicit_bzero(phrase.as_mut_ptr(), phrase.capacity());
         write_out(b"recovery aborted (no phrase)\n");
         return 1;
     }
-    write_out(b"new passphrase: ");
-    let mut newpass: Vec<u8> = Vec::new();
-    if !read_line(FD_IN, &mut newpass) || newpass.is_empty() {
-        let _ = t_explicit_bzero(phrase.as_mut_ptr(), phrase.len());
+    let mut newpass: Vec<u8> = Vec::with_capacity(MAX_LINE);
+    if !read_new_passphrase(consctl_fd, &mut newpass) {
+        let _ = t_explicit_bzero(phrase.as_mut_ptr(), phrase.capacity());
         write_out(b"recovery aborted (no passphrase)\n");
         return 1;
     }
 
     let conn = connect_corvus();
     if conn < 0 {
-        let _ = t_explicit_bzero(phrase.as_mut_ptr(), phrase.len());
-        let _ = t_explicit_bzero(newpass.as_mut_ptr(), newpass.len());
+        let _ = t_explicit_bzero(phrase.as_mut_ptr(), phrase.capacity());
+        let _ = t_explicit_bzero(newpass.as_mut_ptr(), newpass.capacity());
         write_out(b"login: corvus unavailable\n");
         return 1;
     }
     let res = recover_user(conn, &ruser, &phrase, &newpass);
     // The phrase + new passphrase are consumed; scrub login's copies.
-    let _ = t_explicit_bzero(phrase.as_mut_ptr(), phrase.len());
-    let _ = t_explicit_bzero(newpass.as_mut_ptr(), newpass.len());
+    let _ = t_explicit_bzero(phrase.as_mut_ptr(), phrase.capacity());
+    let _ = t_explicit_bzero(newpass.as_mut_ptr(), newpass.capacity());
     let _ = t_close(conn);
 
     match res {
@@ -413,9 +500,19 @@ unsafe fn do_recover_flow() -> i64 {
                 0
             };
             if plen > 0 && resp.len() == 2 + plen {
-                write_out(b"\nPassphrase reset. NEW recovery phrase (write it down; the old one no longer works):\n");
-                write_out(&resp[2..2 + plen]);
-                write_out(b"\nLog in with your new passphrase.\n");
+                write_out(b"Passphrase reset. NEW recovery phrase (write it down; the old one no longer works):\n");
+                for (n, word) in resp[2..].split(|&b| b == b' ').enumerate() {
+                    let before: &[u8] = if n % 6 == 0 { b"\n  " } else { b" " };
+                    write_out(before);
+                    write_out(word);
+                }
+                write_out(b"\n\nPress Enter when you have written them down. ");
+                let mut enter: Vec<u8> = Vec::new();
+                let _ = read_line(FD_IN, &mut enter);
+                if consctl_fd >= 0 {
+                    write_out(WIPE_SCREEN);
+                }
+                write_out(b"Log in with your new passphrase.\n");
                 // Boot-log marker for the CI E2E (in the seeded run fd 1 is the
                 // creds pipe's read end, so write_out no-ops; t_putstr -> UART).
                 t_putstr("login: recovery ok (RECOVER(user) reset the passphrase; fresh phrase issued)\n");
@@ -431,7 +528,8 @@ unsafe fn do_recover_flow() -> i64 {
         // wrap of the passphrase first and that of the phrase last, and no new phrase was given.
         Some((STATUS_INTERNAL_ERROR, _resp)) => {
             write_out(b"recovery not finished: the new keys could not be saved.\n\
-                Keep the recovery phrase that you have. Your passphrase is the old one or the new one.\n");
+                Keep the recovery phrase that you have, and to yourself: it still opens the account.\n\
+                Your passphrase is the old one or the new one.\n");
             t_putstr("login: recovery FAILED (corvus could not save the new keys)\n");
             1
         }
@@ -1235,11 +1333,7 @@ pub extern "C" fn rs_main() -> i64 {
     // phrase and returns to the getty prompt (no session is created). `!` cannot
     // begin a real corvus username, so this cannot shadow a user.
     if user.as_slice() == RECOVERY_SENTINEL {
-        // Recovery reads (phrase, new passphrase) run at the default raw prompt
-        // (unchanged from pre-LS-6); restore before entering. A cooked + masked
-        // recovery flow is a small follow-up, not a regression.
-        set_console_mode(consctl_fd, MODE_DEFAULT);
-        return unsafe { do_recover_flow() };
+        return unsafe { do_recover_flow(consctl_fd) };
     }
     // Mask BEFORE the prompt, never after. A sender that reacts to "password: "
     // -- expect, a paste, a fast typist -- puts bytes on the wire inside any
@@ -1279,9 +1373,12 @@ pub extern "C" fn rs_main() -> i64 {
         let _ = t_explicit_bzero(pass.as_mut_ptr(), pass.len());
     }
     let mut token = match auth_res {
-        Some(t) => t,
-        None => {
-            write_out(b"login incorrect\n");
+        Ok(t) => t,
+        Err(why) => {
+            write_out(match why {
+                Some(STATUS_UNFOUNDED) => b"login: this system has no owner yet, so nobody can log in\n",
+                _ => b"login incorrect\n",
+            });
             let _ = unsafe { t_close(conn) };
             return 1;
         }

@@ -77,7 +77,7 @@ hazards: []
 abis: []
 design: ["docs/MAC-RUNNER.md"]
 created: 2026-12-23
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -136,7 +136,12 @@ command line, where the person's own system comes from, and what is done when ei
   `run <offset> <length>`, in order and apart, then `end <bytes>`; `data` is the runs' bytes one
   after another. What is in no run is zero. The app takes a manifest whole or not at all. `for` beside them
   says whom the guest is for, `people` or `a developer`. `pack-guest.py --check`, which `dmg.sh` runs, lets
-  only the first through, and nothing writes that yet: a guest that says nothing is refused too.
+  only the first through; a guest that says nothing is refused too. Without `--developer` only an image
+  without an owner is packed ([[sub-founding]]), and it is then for people. The kernel, the ramfs
+  and the pool can be of three builds, so each says it for itself: `pool-contents` for the pool (`owner=none` and
+  an empty `not-for-people=`), if the key beside it is that bake's, and a file `.for` beside the kernel and the ramfs, with
+  the digest of what it is said of (`bc_say_whom`, [[sub-substrate-build]]). The ramfs may hold neither the public password
+  nor the words of the test levers.
 - **`record::Record::keep`** reads a descriptor to its end on a thread of its own and keeps what
   came: in a file of mode 0600 under 4 MiB with one older one beside it (`<name>.old`), and its last
   8 KiB in memory. Until `came_up` is called, once the machine's display is there, there is memory

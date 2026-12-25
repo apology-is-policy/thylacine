@@ -63,7 +63,7 @@ hazards: [haz-budget-stored-not-derived]
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md", "docs/BEACON.md", "docs/KAUA-TERM.md", "docs/HALCYON-INSTRUMENT.md"]
 created: 2026-09-05
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## The session re-attaches after a compositor restart (December 15, votes M99 and M100, M86 d2)
 
@@ -1590,7 +1590,8 @@ each raster to the tile it came from. `paneplace.rs` (the syscall shell) +
 (`inlineaccum` + `inlinewire`) is shared with the console spike unchanged.
 
 - **One per-user service** `/srv/halcyon-<user>` (`PanePlaceServer::post`;
-  `session_user()` reads + validates `/env/USER`, login seeds it and grants
+  `session_user()` reads `/env/USER` and takes the names that corvus gives a new user
+  (`user_ok`, held to corvus's own rule by a test; a dot was refused until 2026-12-25), login seeds it and grants
   `MAY_POST_SERVICE` one hop). A failed post degrades cleanly -- the session runs
   with inline media unavailable.
 - **The per-pane token is a PATH COMPONENT.** For each tile the compositor mints

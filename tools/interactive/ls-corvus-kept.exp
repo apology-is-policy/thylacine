@@ -193,7 +193,11 @@ lc_expect "recovery phrase: " "the phrase is asked for"
 lc_send $phrase
 lc_expect "new passphrase: " "a new passphrase is asked for"
 lc_send $NEW
+lc_expect "the same once more: " "the new passphrase is asked for again"
+lc_send $NEW
 lc_expect "Passphrase reset." "the phrase gives dora a new passphrase"
+lc_expect "Press Enter when you have written them down. " "the new phrase is shown until then"
+lc_send ""
 lc_login dora $NEW
 lc_run_expect "cat /home/dora/kept" $KEPT
 lc_cut_power "boot 4"

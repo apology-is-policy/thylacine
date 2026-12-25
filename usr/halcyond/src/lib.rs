@@ -53,6 +53,38 @@ pub mod tiles;
 pub mod transcript;
 pub mod viewtest;
 
+/// Whether a user of this name can have a service `halcyon-<name>`: what corvus lets a new user be
+/// called, which is one component of a path and has room behind `halcyon-` (docs/FIRST-START.md 3).
+pub fn user_ok(name: &str) -> bool {
+    (1..=24).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        && !matches!(name, "." | "..")
+}
+
+#[cfg(test)]
+mod user_tests {
+    use super::user_ok;
+    use corvus::founding::user_name_ok;
+
+    #[test]
+    fn whoever_corvus_makes_has_a_session_service() {
+        for a in 0..128u8 {
+            for b in 0..128u8 {
+                let two = [a, b];
+                let name = core::str::from_utf8(&two).unwrap();
+                assert_eq!(user_ok(name), user_name_ok(&two), "{name:?}");
+                assert_eq!(user_ok(&name[..1]), user_name_ok(&two[..1]), "{a}");
+            }
+        }
+        for n in [0, 23, 24, 25, 32] {
+            let name = "a".repeat(n);
+            assert_eq!(user_ok(&name), user_name_ok(name.as_bytes()), "{n}");
+        }
+    }
+}
+
 /// The vendored proportional faces (third_party/ibm-plex; HALCYON-VISUAL.md
 /// section 7 + HALCYON.md section 4 -- IBM Plex Sans, operator-ratified
 /// 2026-09-07, superseding Public Sans which had superseded DejaVu Sans

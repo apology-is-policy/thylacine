@@ -67,17 +67,26 @@ impl Sight for Disk {
     }
 
     fn copy(&self, path: &str) -> Found {
-        // The name itself, and before it is opened: a link can lead to what waits for ever.
-        let there = match File::open_link(path).and_then(|f| f.metadata()) {
-            Ok(there) => there,
+        // The name itself, and before it is opened: a link can lead to what waits for ever. Then the
+        // file that is read, since another can have the name by now.
+        let own = |f: &File| {
+            f.metadata()
+                .map(|m| (m.is_file() && m.uid() == identity::uid(), m.mtime_sec()))
+        };
+        match File::open_link(path).and_then(|f| own(&f)) {
+            Ok((true, _)) => {}
             Err(err::Error::NotFound) => return Found::Nothing,
+            _ => return Found::Foreign,
+        }
+        let f = match File::open_nofollow(path) {
+            Ok(f) => f,
             Err(_) => return Found::Foreign,
         };
-        if !there.is_file() || there.uid() != identity::uid() {
-            return Found::Foreign;
-        }
-        let mtime = there.mtime_sec();
-        match digest(File::open_nofollow(path)) {
+        let mtime = match own(&f) {
+            Ok((true, mtime)) => mtime,
+            _ => return Found::Foreign,
+        };
+        match digest(Ok(f)) {
             Some(text) => Found::Own { text, mtime },
             None => Found::Foreign,
         }
@@ -131,5 +140,15 @@ impl Files for Disk {
 
     fn remove(&mut self, path: &str) -> Result<(), Error> {
         fs::remove_file(path).map_err(said)
+    }
+
+    fn settle(&mut self, path: &str) -> Result<(), Error> {
+        let dir = match path.rfind('/') {
+            Some(0) => "/",
+            Some(end) => &path[..end],
+            None => ".",
+        };
+        let dir = File::open_with_opath(dir).map_err(said)?;
+        dir.sync_all().map_err(said)
     }
 }

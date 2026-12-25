@@ -15,7 +15,7 @@ locks: []
 abis: []
 design: ["docs/IDENTITY-DESIGN.md section 9.9", "docs/CORVUS-DESIGN.md"]
 created: 2026-08-02
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Route to the console renderer's place channel
 
@@ -308,12 +308,19 @@ design above.
 
 ## Error paths
 
+On a system without an owner corvus answers every AUTH with status 9, and login says that nobody
+can log in yet instead of `login incorrect` ([[sub-founding]]).
+
 Any failure to bind the home fails the login — a home that cannot be bound
 is a failed session, not a degraded one. If the proxy never posts its
 service, login closes the attach, which EOFs the still-in-`accept` proxy so
 it exits, then reaps it.
 
-`!recover` tells two failures apart. When corvus refuses, login names the
+`!recover` asks for the name and the phrase in sight, because 24 words cannot be typed blind, and
+wipes the screen and its scrollback once the phrase is read. The words may come over several lines: a backspace does
+not go back over the edge of a screen, so in one long line the eye would see another phrase than login. The new
+passphrase is typed unseen, twice. The new phrase stands there until Enter, and is wiped like the old one.
+It tells two failures apart. When corvus refuses, login names the
 phrase, the user and the rate limit in one line, so that a guess learns
 nothing. When corvus could not get at its files (status 6), login says that:
 the person keeps the recovery phrase, since no other was given, and the
