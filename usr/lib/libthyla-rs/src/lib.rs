@@ -2037,6 +2037,52 @@ pub unsafe fn t_note_wait(how: u64, set: u64, record: *mut TNoteRecord, timeout_
     x0
 }
 
+// t_note_poll -- t_note_wait's third form (T_NOTE_WAIT_POLL): poll `nfds` records
+// under the note mask `mask`, with no window between the mask and the wait.
+// `timeout_ns` < 0 waits without end, 0 does not wait. The caller's mask is back
+// when it returns.
+//
+// Returns the count of ready fds, 0 at the deadline; -T_E_INTR when a caught note the
+// mask admits ended it, whose handler has run; -T_E_INVAL, -T_E_FAULT as t_poll.
+//
+// Safety: `fds` must point to `nfds` writable TPollFd records in user-VA memory.
+#[inline(always)]
+pub unsafe fn t_note_poll(mask: u64, fds: *mut TPollFd, nfds: usize, timeout_ns: i64) -> i64 {
+    let mut x0: i64 = T_NOTE_WAIT_POLL as i64;
+    asm!(
+        svc!(),
+        inlateout("x0") x0,
+        in("x1") mask,
+        in("x2") fds as u64,
+        in("x3") timeout_ns,
+        in("x4") nfds as u64,
+        in("x8") T_SYS_NOTE_WAIT,
+        options(nostack)
+    );
+    x0
+}
+
+// t_notify -- register the Proc's note handler, or take it back with 0. The kernel
+// enters it on the user stack with x0 = the note's name, x1 = its argument and x2 = its
+// row's flags, and it ends with SYS_NOTED. With no table (t_note_dispose) it catches
+// every note.
+//
+// Returns 0, or -1 for an address that is none of the caller's or not 4-aligned.
+//
+// Safety: `handler_va` must be a function that ends with SYS_NOTED and touches nothing
+// that the code it interrupts may hold.
+#[inline(always)]
+pub unsafe fn t_notify(handler_va: u64) -> i64 {
+    let mut x0: i64 = handler_va as i64;
+    asm!(
+        svc!(),
+        inlateout("x0") x0,
+        in("x8") T_SYS_NOTIFY,
+        options(nostack)
+    );
+    x0
+}
+
 // t_note_mask — swap the calling Thread's note_mask. `new_mask` is the
 // new mask (bit set = defer that note); if `old_mask_out_va` is
 // non-null, the previous mask is written there. Bits outside

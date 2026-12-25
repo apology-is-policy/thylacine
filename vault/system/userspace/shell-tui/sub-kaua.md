@@ -151,6 +151,17 @@ kernel ring. If the reply is slower than the whole budget, the steady-state
 parser recognizes a late CPR as a resize — so the size still arrives and never
 mis-keys.
 
+**`PollSource::follow_size` makes a `tty:winch` an event.** The wait for a key is also the wait
+for that note (`PollNote`, [[sub-libthyla-rs]]), and what comes out is `Event::Resize` with the size
+in the file. The program opens no note queue, so `interrupt`, `term` and a hangup end it as before.
+A size other than the one that the program drew at is the first event. The terminal's other notes are
+held between two waits while it follows, so a program that will wait for a child calls `leave_size`
+first. On a pts without its ready file nothing is followed: the data fd always polls readable there,
+and the program would wait in the read, which the note does not end. One line on the serial console
+says so. A resize that comes while the parser holds an ESC is handed out before the ESC. The ESC's
+50 ms begin once (`intake::Holdoff`), and a wait has one deadline however often a note ends the poll
+before it, so that a stream of sizes prolongs neither.
+
 **F3 with a modifier has a report's shape.** xterm sends it as `ESC[1;<2..16>R`. No terminal
 is one row of 2 to 16 columns, so `is_modified_f3` takes these for the key, in the parser and in
 the launch probe alike. F1 to F4 with a modifier are CSI sequences; alone they are SS3.
@@ -279,8 +290,9 @@ for 4 KiB, against a handful of reads before).
 - **Does every app stop asking at an event that may end it?** The intake leaves
   bytes unread only while the app stops pulling: an app that collects a burst
   before acting on it reintroduces the loss. prowl, quarry and lantern return
-  from inside the burst on their quit key, quarry also stops at Play, and nora
-  stops at the key that sets its quit flag.
+  from inside the burst on their quit key, quarry also stops at every key that
+  runs a child (Enter, `d`, `b`), and nora stops at the key that sets its quit
+  flag.
 - **Is a half-collected sequence still kept, not flushed, when input pauses?**
   Flushing it is how a split key becomes mis-keyed input.
 
@@ -293,9 +305,9 @@ for 4 KiB, against a handful of reads before).
   time by a multishot Loom read; v1.0 has one implementation.
 - **The layout solver is greedy and single-axis.** A cassowary-class solver is
   the documented richer version.
-- **Resize is half-built.** `Terminal::resize` exists and `Event::Resize` is
-  produced, but delivering a winch and handling it is the consumer's business —
-  the crate provides the mechanism.
+- **nora takes its `tty:winch` from its note queue**, prowl and quarry through
+  `follow_size`. The queue came first, for the resize, and it also keeps a stray
+  `interrupt` from ending an editor with unsaved text ([[sub-nora-host]]).
 
 ## Caveats
 

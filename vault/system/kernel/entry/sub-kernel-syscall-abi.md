@@ -593,7 +593,8 @@ without a fifth register, since the refusal of unknown bits already made the wor
 extensible. A native handler's `x2` is the row's flags. `SYS__NATIVE_TOP` was 142 and
 `VIV_NATIVE_CEILING` 141 then. 140 is `SYS_ACCOUNT` since the aux join brought corona/async-memory
 (2026-11-05). libt and
-libthyla-rs have `t_note_wait`. Pouch's `0072` carries `__NR_note_wait`.
+libthyla-rs have `t_note_wait`. Pouch's `0072` carries `__NR_note_wait`. The poll form takes a fifth
+register, `nfds` in `x4`: libthyla-rs has `t_note_poll` for it, and `t_notify` for `SYS_NOTIFY`.
 
 **Merge of main (2026-10-21).** corona/async-memory merged main `cba52ec9f`, so
 the three appends above meet: `SYS_JIT_CREATE_SEALED` = 127,
