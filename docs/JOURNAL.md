@@ -22,6 +22,34 @@ needed the operator.
 
 
 ---
+## 2026-12-25 (corona, 19:19Z-19:34Z): the same, read as an adversary
+
+Branch corona/relief. Opus 5.6. Nothing here has run in a guest. The commit is 4197dc99b.
+
+**The part for a new terminal was wrong in its kind.** It stopped the session for up to 0.57 s, gave back what was off
+screen and tried once more. Following a split through it under a limit with room for the halves showed why that cannot
+work: the old pixels of the tile that shrank go back once it has drawn the new ones, and it cannot draw while the
+session stands still. So the terminal would have been refused for want of memory that the session itself held. It waits
+in the same looks as every tile now, with nothing started, and the function that stopped the session is gone.
+
+**What else the read found.** An empty pane's placard can be a workspace of pixels, and was held until the terminal that
+replaces it was there. Every terminal that opened in an empty pane was made at the size of the display and then again at
+its own, on main too: the compositor carves no body for a pane that shows its placard, and the session took the zero for
+"unknown". A menu that closed began no look. The dialog that confirms a close could itself be refused, so that a user
+short of memory could not close a running tile.
+
+**One claim of mine that did not hold.** I had written down that a terminal whose program does not start is tried again
+without end. The compositor closes the pane when its surface goes, so it is not (S29-511, corrected the same quarter of
+an hour). What was left is that nobody told the user.
+
+**The scripted guest earned its keep again.** The good run of the new leg timed out with both lines on the screen: expect
+keeps the value of a group that took no part in a match, so the first line's word answered for the second. No other
+scenario decides on such a group (45 patterns, listed by a script and those that use groups read).
+
+**What stays.** A change of size needs the old and the new pixels at once, also when the tile shrinks. Under a limit with
+less room than that it keeps its size until something else goes. Section 19 says so.
+
+---
 ## 2026-12-25 (corona, 18:57Z-19:16Z): what the session does when it is refused
 
 Branch corona/relief, on corona/pressure. Opus 5.6. Nothing here has run in a guest.
