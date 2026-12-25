@@ -101,6 +101,11 @@ edition = "2021"
 publish = false
 license = "0BSD"
 
+# Vendored crates that Thylacine changes (usr/ports/CRATE/patches). tools/patch-crates.py
+# writes them; run it if cargo does not find one.
+[patch.crates-io]
+smoltcp = { path = "../build/crates/smoltcp" }
+
 [profile.release]
 opt-level = "z"        # size-optimize; no FP / no SIMD in hello path
 debug = false

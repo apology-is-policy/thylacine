@@ -264,14 +264,16 @@ impl Driver for NetD {
             let ts = now(&base);
             iface.poll(ts, &mut device, &mut sockets);
 
-            if let Some(dhcpv4::Event::Configured(cfg)) =
-                sockets.get_mut::<dhcpv4::Socket>(dhcp_handle).poll()
+            let event = sockets.get_mut::<dhcpv4::Socket>(dhcp_handle).poll();
+            if let Some(dhcpv4::Event::Configured(cfg)) = event
+                .filter(|e| matches!(e, dhcpv4::Event::Configured(c) if server::is_ours(c.address)))
             {
                 iface.update_ip_addrs(|addrs| {
                     addrs.clear();
                     let _ = addrs.push(IpCidr::Ipv4(cfg.address));
                 });
-                if let Some(router) = cfg.router {
+                let router = cfg.router.filter(|r| server::is_host(r.octets()));
+                if let Some(router) = router {
                     let _ = iface.routes_mut().add_default_ipv4_route(router);
                 }
                 // Fold the lease into the ipifc/ndb snapshot (the dynamic path):
@@ -279,7 +281,7 @@ impl Driver for NetD {
                 // stale (NET-DESIGN section 6, the DHCP-into-config path).
                 ifc.addr = cfg.address.address().octets();
                 ifc.prefix = cfg.address.prefix_len();
-                ifc.gw = cfg.router.map(|r| r.octets());
+                ifc.gw = router.map(|r| r.octets());
                 ifc.dns = cfg.dns_servers.first().map(|d| d.octets());
                 ifc.up = true;
                 ifc.dynamic = true;
@@ -640,7 +642,9 @@ impl Driver for NetD {
                         || c.has_pending_ready()
                         || c.has_pending_connects()
                 });
-            let delay = if pending {
+            let delay = if net.behind() {
+                0
+            } else if pending {
                 // clamp(1, ..): floor at 1ms so a poll_delay of Some(0) (work due
                 // now, which net.poll already drained) cannot become a 0ms t_poll
                 // busy-spin -- the same anti-spin intent as the idle branch's floor.

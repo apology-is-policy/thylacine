@@ -40,7 +40,9 @@ use libthyla_rs::{
     t_close, t_open, t_walk_create, T_GID_SYSTEM, T_OPATH, T_OREAD, T_PRINCIPAL_SYSTEM,
     T_WALK_OPEN_FROM_ROOT,
 };
-use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
+use smoltcp::iface::{
+    Config, Interface, PollIngressSingleResult, PollResult, SocketHandle, SocketSet,
+};
 use smoltcp::phy::{ChecksumCapabilities, Device, Loopback, Medium};
 use smoltcp::socket::{dhcpv4, dns, icmp, tcp, udp};
 use smoltcp::time::Instant as SmolInstant;
@@ -121,12 +123,19 @@ const UDP_META_SLOTS: usize = 8;
 const UDP_RX_BUF: usize = 4096;
 const UDP_TX_BUF: usize = 4096;
 
+/// Packets a socket may send in one pass over the stack.
+const EGRESS_STEPS: usize = 32;
+/// The most frames one pass takes from the network, however fast they come: the programs
+/// and the timers have their turn.
+const INGRESS_STEPS: usize = 64;
+
 /// Per-connection smoltcp ICMP socket buffer sizes (net-3c). Like UDP, an ICMP
 /// PacketBuffer stores whole packets (an echo request/reply) with per-packet
 /// metadata (the peer IP). A ping is tiny, so 4 slots x 2 KiB is ample.
 const ICMP_META_SLOTS: usize = 4;
 const ICMP_RX_BUF: usize = 2048;
 const ICMP_TX_BUF: usize = 2048;
+const ICMP_HDR: usize = 8;
 
 /// The largest `data` chunk a single Tread drains from a socket's rx buffer.
 /// 32 KiB (Weft-0) matches SRV_MSIZE so one Tread moves a full msize payload.
@@ -831,6 +840,8 @@ pub struct Net {
     // resident netd opts in; the E2E selftests leave it None). A slot's socket
     // lives here iff its `lo` flag is set (a 127.x dial migrated it).
     lo: Option<LoStack>,
+    // The last pass left frames behind.
+    behind: bool,
 }
 
 impl Net {
@@ -877,6 +888,7 @@ impl Net {
             dhcp,
             ifc,
             lo: None,
+            behind: false,
         }
     }
 
@@ -899,9 +911,9 @@ impl Net {
         };
         let ev = self.sockets.get_mut::<dhcpv4::Socket>(h).poll();
         match ev {
-            Some(dhcpv4::Event::Configured(cfg)) => {
+            Some(dhcpv4::Event::Configured(cfg)) if is_ours(cfg.address) => {
                 let cidr = cfg.address;
-                let router = cfg.router;
+                let router = cfg.router.filter(|r| is_host(r.octets()));
                 let new_dns = cfg.dns_servers.first().map(|d| d.octets());
                 let dns_changed = new_dns != self.ifc.dns;
                 self.iface.update_ip_addrs(|a| {
@@ -939,7 +951,7 @@ impl Net {
                 self.ifc.up = false;
                 DhcpDelta::Lost
             }
-            None => DhcpDelta::None,
+            _ => DhcpDelta::None,
         }
     }
 
@@ -1280,13 +1292,31 @@ impl Net {
     pub fn poll<D: Device + ?Sized>(&mut self, device: &mut D) {
         self.reap_retired(self.now_ms());
         let ts = self.now();
-        self.iface.poll(ts, device, &mut self.sockets);
+        self.behind = true;
+        for _ in 0..INGRESS_STEPS {
+            let step = self
+                .iface
+                .poll_ingress_single(ts, device, &mut self.sockets);
+            if step == PollIngressSingleResult::None {
+                self.behind = false;
+                break;
+            }
+        }
+        // One step sends one packet a socket.
+        let sent_all = (0..EGRESS_STEPS)
+            .any(|_| self.iface.poll_egress(ts, device, &mut self.sockets) == PollResult::None);
+        self.behind |= !sent_all;
         // Service the resident loopback stack on its own device/iface/set
         // (net-8a). Disjoint fields of `lo`, so no aliasing with the NIC poll.
         if let Some(lo) = self.lo.as_mut() {
             lo.iface.poll(ts, &mut lo.device, &mut lo.sockets);
         }
         self.reap_retired(self.now_ms());
+    }
+
+    /// Whether the last pass took or sent its share of frames and there may be more.
+    pub fn behind(&self) -> bool {
+        self.behind
     }
 
     /// Number of actual TCP transports, including unreferenced mints and
@@ -1614,7 +1644,7 @@ impl Net {
             nonblock: false,
         };
         self.tcp_active += 1;
-        self.tcp_opened += 1;
+        self.tcp_opened = self.tcp_opened.saturating_add(1);
         Some(n as u32)
     }
 
@@ -1651,7 +1681,7 @@ impl Net {
             nonblock: false,
         };
         self.udp_active += 1;
-        self.udp_opened += 1;
+        self.udp_opened = self.udp_opened.saturating_add(1);
         Some(n as u32)
     }
 
@@ -1697,7 +1727,7 @@ impl Net {
             nonblock: false,
         };
         self.icmp_active += 1;
-        self.icmp_opened += 1;
+        self.icmp_opened = self.icmp_opened.saturating_add(1);
         Some(n as u32)
     }
 
@@ -1943,6 +1973,10 @@ impl Net {
                     Some(g) => Some(parse_ipv4(g).ok_or(())?),
                     None => None,
                 };
+                let at = Ipv4Cidr::new(ip.into(), prefix);
+                if !is_ours(at) || !gw.is_none_or(is_host) {
+                    return Err(());
+                }
                 self.ifc_set_static(ip, prefix, gw);
                 Ok(())
             }
@@ -2378,7 +2412,7 @@ impl Net {
             nonblock: false,
         };
         self.tcp_active += 1;
-        self.tcp_opened += 1;
+        self.tcp_opened = self.tcp_opened.saturating_add(1);
         Some(m as u32)
     }
 
@@ -2492,6 +2526,12 @@ impl Net {
                     Some(r) => r,
                     None => return 0, // no target: `connect` first
                 };
+                // Before anything is made of it: the ring of a mapped conversation holds
+                // more than a checksum can add up.
+                if data.len() + ICMP_HDR > ICMP_TX_BUF {
+                    self.slots[n as usize].err = Some("icmp send failed");
+                    return 0;
+                }
                 let ident = self.slots[n as usize].icmp_ident;
                 let seq = self.icmp_seq;
                 self.icmp_seq = self.icmp_seq.wrapping_add(1);
@@ -4862,6 +4902,18 @@ fn parse_dial(arg: &[u8]) -> Option<([u8; 4], u16)> {
     Some((ip, port))
 }
 
+/// Whether one machine on a network can have this address. smoltcp panics on a gateway that
+/// is no host's, once a packet goes there.
+pub fn is_host(ip: [u8; 4]) -> bool {
+    (1..224).contains(&ip[0]) && !is_loopback_v4(ip)
+}
+
+/// Whether the network card can be given this address, by a lease or by hand. smoltcp panics
+/// on one that is no host's, and everything is on a /0.
+pub fn is_ours(at: Ipv4Cidr) -> bool {
+    is_host(at.address().octets()) && at.prefix_len() != 0
+}
+
 fn parse_ipv4(s: &[u8]) -> Option<[u8; 4]> {
     let mut octs = [0u8; 4];
     let mut idx = 0usize;
@@ -6818,3 +6870,8 @@ impl Conn {
         }
     }
 }
+
+// tools/host-tests/netd compiles this file for the development machine.
+#[cfg(test)]
+#[path = "../../../tools/host-tests/netd/src/tests.rs"]
+mod tests;
