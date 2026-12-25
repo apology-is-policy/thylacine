@@ -2302,15 +2302,16 @@ of 13312 B).
 
 | what lies on the stack | plain kernel | with its tests |
 |---|---|---|
-| a thread from user mode: a system call, everything below included | **12736 B, 77.7%** | 12640 B |
+| a thread from user mode: a system call, everything below included | 12848 B | **12864 B, 78.5%** |
 | of it, an interrupt on top: a second exception frame (288) and its deepest handler | 1328 B | 1328 B |
-| the deepest kernel thread, `loom_sqpoll_main`, an interrupt included | 10512 B | 10464 B |
+| the deepest kernel thread, `loom_sqpoll_main`, an interrupt included | 10496 B | 10464 B |
 
-The deepest system call is a Linux phenotype's `sendto`: 640 B of `viv_linux_dispatch`,
-then a write's 4 KiB staging frame in `spoor_rw_user`, whose copy from user memory
-faults on a page of a mapped file that is not resident. The fault is a third
-exception frame, and below it the demand pager reads through 9P, which
-first writes the file's cached data back. `exception_irq_curr_el` and
+The deepest system call is a Linux phenotype's open of a relative path: a KiB for the
+path in `viv_open_path`, a second one for the path joined to the working directory
+(`sys_resolve_in_cwd`), and below them the walk, which crosses a union through a symbolic
+link while its 9P client gives back what the end of another session left. A write with the
+4 KiB staging frame of `spoor_rw_user`, whose copy from user memory faults on a page of a
+mapped file, comes close behind it. `exception_irq_curr_el` and
 `preempt_check_irq` are sequential `bl`s, so they do not nest, and IRQ entry masks,
 so there is no second interrupt frame.
 
@@ -2327,9 +2328,11 @@ so there is no second interrupt frame.
   member, variable or parameter. An origin the check cannot follow FAILS the build.
 - **The kernel threads**, whose chains begin at the entry a `thread_create` is given.
 
-What a call graph cannot know stands in three tables of the check, each row with its
+What a call graph cannot know stands in four tables of the check, each row with its
 reason (a walk of names closes no connection; a session's transport is a pipe). A row that
-keeps nothing out fails too. The figure is an upper bound where the graph follows a call
+keeps nothing out fails too. One table says which functions a chain may hold more than once:
+until it did, a relative path's second resolution was refused as a repetition, and the
+chains below it were not counted at all. The figure is an upper bound where the graph follows a call
 that cannot happen in that order, and it holds for what the check reads: not for the boot
 CPUs' own stacks, and not for the bodies of the kernel's tests.
 

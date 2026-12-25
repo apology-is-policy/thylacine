@@ -542,7 +542,10 @@ async-signal-safe as POSIX lists them at any length, a bad array or buffer is
 is. `preadv2` and `pwritev2` without flags run on `preadv` and `pwritev`.
 The network calls add entries of their own to the caller's vector
 ([[sub-pouch-net]]), which is what the kernel's sixteen entries over `IOV_MAX`
-are for.
+are for. A refusal of a program's own position goes through `__pouch_at`, as
+`pread`'s does (`ESPIPE`); the network calls' offsets are questions and no
+positions, and `__pouch_iov_call` answers a refusal of those with what the
+descriptor is.
 
 The witness for "one transfer" is the pipe's atomicity, not the bytes: on a
 nonblocking pipe with two bytes free, a four-byte `writev` of two two-byte

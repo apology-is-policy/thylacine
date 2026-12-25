@@ -497,7 +497,7 @@ POUCH = [
     ('network/_pouch_dgram.c', 'the real length of what fits', "flags & MSG_TRUNC ? LONGEST - len : 1;", "1;"),
     ('network/_pouch_dgram.c', 'the header is not taken', "if (r < HDR) return r < 0 ? r : 0;\n\tr -= HDR;", "if (r < HDR) return r < 0 ? r : 0;"),
     ('unistd/_pouch_iov.c', 'the end is one entry', "for (; n; k++) {", "for (; n && !k; k++) {"),
-    ('unistd/_pouch_iov.c', 'a vector is a read', "iov, cnt, off, flags);\n\treturn", "iov, cnt, off, flags & POUCH_IOV_AT);\n\treturn"),
+    ('unistd/_pouch_iov.c', 'a vector is a read', "iov, cnt, off, flags);\n\tif ((flags", "iov, cnt, off, flags & POUCH_IOV_AT);\n\tif ((flags"),
     ('network/_pouch_dgram.c', 'an end behind more room than any needs', "len >= LONGEST ? 0 : flags", "flags"),
 
     ('network/socket.c','any type', "(!stream && base != SOCK_DGRAM) ||", "0 ||"),

@@ -1448,11 +1448,13 @@ int p9_session_send_weftio(struct p9_session *s,
 // =============================================================================
 
 // The padding too: a ring's getattr and statfs copy their record to user memory as it
-// lies here, and here is a kernel stack.
+// lies here, and here is a kernel stack. By words, on every reply, and of a type that may
+// alias the fields: else a field's store could be moved in front of its word's.
 static void zero_result(struct p9_dispatch_result *out) {
-    _Static_assert(sizeof(*out) % sizeof(u64) == 0, "cleared by words");
-    for (size_t i = 0; i < sizeof(*out) / sizeof(u64); i++)
-        ((u64 *)out)[i] = 0;
+    typedef u64 __attribute__((__may_alias__)) word;
+    _Static_assert(sizeof(*out) % sizeof(word) == 0, "cleared by words");
+    for (size_t i = 0; i < sizeof(*out) / sizeof(word); i++)
+        ((word *)out)[i] = 0;
     out->bound_new_fid = P9_NOFID;
 }
 

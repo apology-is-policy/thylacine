@@ -28,7 +28,9 @@ indirect call of its function.
 
 What a graph cannot know stands in the tables below, each row with its reason, and a row
 that names nothing any more, or changes nothing, fails too. A function counts once in a
-chain. Calls that end the machine are not followed: the dump may use the rest.
+chain, but for those AGAIN names: a ring of calls that a thread goes round more often than
+that, and that AGAIN does not have, is counted too low. Calls that end the machine are not
+followed: the dump may use the rest.
 
 Not covered: the boot CPUs' own stacks (start.S, smp.c) and kernel/test/.
 
@@ -98,6 +100,15 @@ NEVER = [
     ("dev9p_lock_flush_job_release", _FILES, "the job holds a 9P file"),
     ("spoor_transport_close", ["close -devpipe_", "fd_close", "handover"], "an attach takes pipe ends alone"),
     (FAULT, ["read -dev9p_ devramfs_"], "only a file backs a mapping"),
+    ("viv_poll_translated", ["=sys_resolve_in_cwd"], "it opens its sockets' `ready`, and /net/... is absolute"),
+    ("sys_open_create_kpath_how", ["=sys_resolve_in_cwd"], "it has joined the path before it opens it"),
+]
+# (functions, times, reason): how often each of them may be in one chain.
+AGAIN = [
+    (["sys_resolve_kpath_for_proc"], 2, "a relative path is joined to the working directory and resolved again"),
+    (["spoor_clunk", "dev9p_close", "p9_attached_unref", "p9_attached_unref_unheld"], 3,
+     "a session's last file ends the session that took its place, and that one's last holder lets the "
+     "image cache's files of it go"),
 ]
 # (caller, callee, reason): the reference the caller drops there is never the last one, so
 # nothing is freed below it.
@@ -433,7 +444,7 @@ def parse(lines):
 class Kernel:
     """The call graph, and what is wrong with it (`bad`)."""
 
-    def __init__(self, fns, where, source, only=ONLY, never=NEVER, held=HELD):
+    def __init__(self, fns, where, source, only=ONLY, never=NEVER, held=HELD, again=AGAIN):
         # where: site -> [(function, file, line, column)], innermost first
         self.f, self.bad, self.memo, self.used = fns, [], {}, set()
         self.by = collections.defaultdict(list)
@@ -462,6 +473,12 @@ class Kernel:
             for a, c in pairs:
                 self.to[a].remove(c)
                 self._node(f"{callee} (held)", self.f[c].frame, [a], ())
+        self.times = {}
+        for names, n, _ in again:
+            for name in names:
+                if name not in self.by:
+                    self.bad.append(f"AGAIN names {name}, which is gone")
+                self.times.update((a, n) for a in self.by.get(name, ()))
         for f in fns.values():
             if f.sp and f.name not in SP and not self._of_test(f):
                 self.bad.append(f"{f.name} sets sp from a register ({f.sp[0]}): its frame cannot be read")
@@ -538,6 +555,9 @@ class Kernel:
         for top, row, goal in self.rows:
             if self.by.get(top) and not any(self._reaches(a, goal) for a in self.by[top]):
                 self.bad.append(f"NEVER {top}: reaches nothing of `{row}` anyway; drop it")
+        for a in self.times:
+            if not self._reaches(a, {a}):
+                self.bad.append(f"AGAIN {self.f[a].name}: nothing below it calls it; drop it")
 
     def _node(self, name, frame, above, below):
         """A step the branches do not show."""
@@ -555,14 +575,14 @@ class Kernel:
 
         def go(a, ban, path):
             ban = ban | frozenset(self.never.get(a, ()))
-            key = (a, ban, path & self.part[a], until)
+            key = (a, ban, path & self.marks[a], until)
             if key in self.memo:
                 return self.memo[key]
             best = (0, ()) if goal is None or a in goal else None
             if goal is None or a not in goal:
-                below = path | {a}
+                below = path | {self._mark(a, path)}
                 for c in self.to[a]:
-                    if c in ends or c in ban or c in below:
+                    if c in ends or c in ban or self._mark(c, below) is None:
                         continue
                     r = go(c, ban, below)
                     if r is not None and (best is None or r[0] > best[0]):
@@ -574,11 +594,15 @@ class Kernel:
             return r
         return go(a, frozenset(), frozenset())
 
+    def _mark(self, a, path):
+        """What `path` holds for one more entry of `a`, or None if it has had them all."""
+        return next((m for m in [a] + [(a, i) for i in range(1, self.times.get(a, 1))] if m not in path), None)
+
     def _parts(self):
-        """part[a]: the functions that `a` calls and that call it back."""
-        if getattr(self, "part", None):
+        """marks[a]: the marks of the functions that `a` calls and that call it back."""
+        if getattr(self, "marks", None):
             return
-        self.part, low, num, stack, on = {}, {}, {}, [], set()
+        self.marks, low, num, stack, on = {}, {}, {}, [], set()
         for root in self.to:
             if root in num:
                 continue
@@ -606,8 +630,9 @@ class Kernel:
                         while v not in c:
                             c.add(stack.pop())
                         on -= c
+                        m = frozenset(c) | {(w, i) for w in c for i in range(1, self.times.get(w, 1))}
                         for w in c:
-                            self.part[w] = frozenset(c)
+                            self.marks[w] = m
 
     def worst(self, names):
         r = [self.deepest(a) for n in names for a in self.by.get(n, ())]
@@ -765,6 +790,17 @@ CASES = [
      HOOK + "struct Hook a = { .hook = deep };", {}, BASE + 184),
     ("a call that ends the machine", {"ram_read": "400 extinction", "extinction": "9000"}, "", {}, BASE),
     ("a function that comes back to itself", {"ram_read": "400 again", "again": "64 ram_read"}, "", {}, BASE + 64),
+    ("one that does so twice", {"ram_read": "400 again", "again": "64 ram_read"}, "", {"again": [(["ram_read"], 2, ROW)]},
+     BASE + 64 + 400),
+    ("and three times", {"ram_read": "400 again", "again": "64 ram_read"}, "",
+     {"again": [(["ram_read", "again"], 3, ROW)]}, BASE + 64 + 2 * 464),
+    ("a second way round that is another", {"ram_read": "400 one two", "one": "8 ram_read low", "two": "16 ram_read",
+                                            "low": "300"}, "", {"again": [(["ram_read"], 2, ROW)]}, BASE + 16 + 400 + 8 + 300),
+    ("two ways that differ in how often alone", {"sys_close": "ring far", "far": "100 left", "ring": "400 left right",
+                                                 "left": "16 ring", "right": "8 ring"}, "",
+     {"again": [(["ring"], 2, ROW)]}, 288 + 16 + 100 + 16 + 400 + 8 + 400 + 496),
+    ("AGAIN for what does not come back", {}, "", {"again": [(["tick"], 2, ROW)]}, "AGAIN tick: nothing below"),
+    ("AGAIN for what is gone", {}, "", {"again": [(["tock"], 2, ROW)]}, "AGAIN names tock"),
     ("the longer way round a ring", {"sys_close": "one two", "one": "16 two low", "two": "16 one lower",
                                      "low": "1600", "lower": "1500"}, "", {}, 288 + 16 + 32 + 1600 + 496),
     ("the same ring from the other side", {"sys_close": "one two", "two": "16 one lower", "one": "16 two low",
@@ -883,7 +919,7 @@ def tiny(fns, more, tables):
             lines.append(f"{a:x}:      \t{op}")
             a += 4
         lines.append(f"{a:x}:      \tret")
-    rows = {"only": [], "never": [], "held": [], **tables}
+    rows = {"only": [], "never": [], "held": [], "again": [], **tables}
     k = Kernel(parse(lines), where, Source(texts), **rows)
     k.context = 288
     return k

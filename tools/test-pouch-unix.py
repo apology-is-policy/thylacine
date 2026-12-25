@@ -3,7 +3,7 @@
 if not __debug__:raise SystemExit(__file__+': run without -O or PYTHONOPTIMIZE: its verdicts are asserts')
 import argparse,hashlib,json,platform,subprocess
 from pathlib import Path
-U='src/network/_pouch_unix.c';P='src/network/_pouch_pair.c';G='src/network/getsockopt.c'
+U='src/network/_pouch_unix.c';P='src/network/_pouch_pair.c';G='src/network/getsockopt.c';I='src/unistd/_pouch_iov.c'
 MUTANTS={
  'cloexec-forgotten':(U,'POUCH_HANDLE_MOVE | (flags & POUCH_HANDLE_CLOSE_ON_EXEC)','POUCH_HANDLE_MOVE'),
  'nowait-forgotten':(U,'\tif (flags & POUCH_HANDLE_NONBLOCK)\n','\tif (0)\n'),
@@ -18,7 +18,23 @@ MUTANTS={
  'bulk-forgotten':(U,'(p.bulk ? SRV_BULK : 0)','0'),
  'speaks-9p':(U,'SRV_BYTE | (p.bulk','0 | (p.bulk'),
  'srv-leaks':(U,'\t__syscall(SYS_close, srv);\n',''),
- 'root-leaks':(U,'\t\t__syscall(SYS_close, root);\n',''),
+ 'root-leaks':(U,'pthread_cleanup_pop(1)','pthread_cleanup_pop(0)'),
+ 'root-leaks-on-cancel':(U,'\t\tpthread_cleanup_push(hang_up, &root);\n\t\ts = __syscall_cp(SYS_open, root, file, left, (long)(POUCH_OPEN_OINTR | POUCH_SRV_ORDWR));\n\t\tpthread_cleanup_pop(1);\n','\t\ts = __syscall_cp(SYS_open, root, file, left, (long)(POUCH_OPEN_OINTR | POUCH_SRV_ORDWR));\n\t\thang_up(&root);\n'),
+ 'connect-is-no-point':(U,'long s = __syscall_cp(SYS_open','long s = __syscall(SYS_open'),
+ 'a-file-is-no-point':(U,'\t\ts = __syscall_cp(SYS_open','\t\ts = __syscall(SYS_open'),
+ 'no-signal-ends-it':(U,'(POUCH_OPEN_OINTR | (more','(0 | (more'),
+ 'no-signal-ends-a-file':(U,'(POUCH_OPEN_OINTR | POUCH_SRV_ORDWR)','(0 | POUCH_SRV_ORDWR)'),
+ 'a-signal-is-nobody':(U,' || r == -EINTR',''),
+ 'moves-unasked':(U,'!is_still(fd, was, bound, joined)','0'),
+ 'moves-onto-any-of-that-device':(U,' && st.st_ino == was->ino',''),
+ 'moves-onto-any-of-that-number':(U,'st.st_dev == was->dev && ',''),
+ 'asked-too-early':(U,'\tif (flags & POUCH_HANDLE_NONBLOCK)\n\t\tr = pouch_descriptor_result(__syscall(SYS_thyla_set_nonblock, from, 1));\n\tif (r >= 0 && !is_still(fd, was, bound, joined)) r = -errno;\n','\tif (!is_still(fd, was, bound, joined)) r = -errno;\n\tif (r >= 0 && (flags & POUCH_HANDLE_NONBLOCK))\n\t\tr = pouch_descriptor_result(__syscall(SYS_thyla_set_nonblock, from, 1));\n'),
+ 'another-is-not-told':(U,'\tif (still_fresh(fd, &now, bound, joined) == 0 || errno == ENOTSOCK) errno = EBADF;\n','\tstill_fresh(fd, &now, bound, joined);\n'),
+ 'joined-meanwhile-is-einval':(U,'&p, flags, EINVAL, EISCONN)','&p, flags, EINVAL, EINVAL)'),
+ 'no-number-for-srv-is-may-not':(U,'return unposted(srv);','return unposted(-1);'),
+ 'send-has-no-offset':(I,' && off < POUCH_ASK',''),
+ 'send-by-the-rights':(I,'(flags & POUCH_IOV_AT) && r == -EBADF','0'),
+ 'send-to-no-socket-is-ebadf':(I,'__pouch_pair_of(fd, &p) < 0 || __pouch_pair_joined(&p) < 0','__pouch_pair_of(fd, &p) == 0 && __pouch_pair_joined(&p) < 0'),
  'accept-leaks':(U,'\t\t__syscall(SYS_close, s);\n',''),
  'accept-waits':(U,'\tif (type & SOCK_NONBLOCK) r = __syscall(SYS_thyla_set_nonblock, s, 1);\n',''),
  'accept-inherited-by-a-child':(U,'type & SOCK_CLOEXEC) r = pouch_set_cloexec(s)','0) r = pouch_set_cloexec(s)'),
@@ -58,13 +74,16 @@ MUTANTS={
 }
 p=argparse.ArgumentParser(description=__doc__);p.add_argument('musl',type=Path);p.add_argument('output',type=Path);p.add_argument('--cc',default='/opt/homebrew/opt/llvm/bin/clang');p.add_argument('--mutant',choices=sorted(MUTANTS));a=p.parse_args();r=Path(__file__).resolve().parent.parent
 a.output.mkdir(parents=True,exist_ok=False);o=a.output.resolve();test=r/'tools/host-tests/pouch-unix.c';inputs=[Path(__file__),test]
-io=['read','write','readv','writev','lseek','pread','pwrite','preadv','pwritev','fsync','fdatasync'];names=['socket','bind','listen','accept','accept4','connect','getsockname','getpeername','getsockopt','setsockopt']
+io=['read','write','readv','writev','lseek','pread','pwrite','preadv','pwritev','fsync','fdatasync'];names=['socket','bind','listen','accept','accept4','connect','getsockname','getpeername','getsockopt','setsockopt','send','recv','sendto','recvfrom','sendmsg','recvmsg']
 # The kernel boundary, by the model's name. The numbers are arbitrary; __syscall widens its arguments as the libc's own macro does.
 (o/'syscall.h').write_text('''#ifndef HOST_SYSCALL_H
 #define HOST_SYSCALL_H
 #include <stddef.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -73,6 +92,15 @@ io=['read','write','readv','writev','lseek','pread','pwrite','preadv','pwritev',
 #define SOCK_CLOEXEC 02000000
 #define SOCK_NONBLOCK 04000
 #endif
+#ifndef MSG_CMSG_CLOEXEC
+#define MSG_CMSG_CLOEXEC 0x40000000
+#endif
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0x4000000
+#endif
+#define PTHREAD_CANCEL_MASKED 2
+#define __pthread_setcancelstate(new, old) ((void)(old), 0)
+#define __pthread_testcancel() ((void)0)
 #ifndef SO_PEERCRED
 #define SO_PEERCRED 0x7001
 #define SO_DOMAIN 0x7002
@@ -86,6 +114,10 @@ enum { SYS_close = 1001, SYS_write, SYS_open, SYS_walk_create, SYS_srv_accept, S
 long mock_syscall(long, ...);
 long mock_ret(long);
 int mock_fstat(int, struct stat *);
+int mock_stat(const char *, struct stat *);
+int mock_fcntl(int, int, ...);
+int mock_poll(struct pollfd *, nfds_t, int);
+extern int mock_cp;
 #define SC(x) ((long)(x))
 #define SEL(_1,_2,_3,_4,_5,_6,N,...) N
 #define __syscall(...) SEL(__VA_ARGS__,S5,S4,S3,S2,S1,)(__VA_ARGS__)
@@ -95,10 +127,13 @@ int mock_fstat(int, struct stat *);
 #define S4(n,a,b,c,d) mock_syscall(n,SC(a),SC(b),SC(c),SC(d),0L)
 #define S5(n,a,b,c,d,e) mock_syscall(n,SC(a),SC(b),SC(c),SC(d),SC(e))
 #define __syscall2 __syscall
-#define __syscall_cp __syscall
-#define syscall_cp(...) mock_ret(__syscall(__VA_ARGS__))
+#define __syscall_cp(...) (mock_cp = 1, __syscall(__VA_ARGS__))
+#define syscall_cp(...) mock_ret(__syscall_cp(__VA_ARGS__))
 #define __syscall_ret mock_ret
 #define fstat mock_fstat
+#define stat(path, st) mock_stat(path, st)
+#define fcntl mock_fcntl
+#define poll(fds, n, ms) mock_poll(fds, n, ms)
 #define __SYSCALL_LL_PRW(x) x
 #define weak_alias(old, new)
 #define __lseek t_lseek
@@ -123,13 +158,23 @@ int t_getsockname(int, struct sockaddr *restrict, socklen_t *restrict);
 int t_getpeername(int, struct sockaddr *restrict, socklen_t *restrict);
 int t_getsockopt(int, int, int, void *restrict, socklen_t *restrict);
 int t_setsockopt(int, int, int, const void *, socklen_t);
+ssize_t t_send(int, const void *, size_t, int);
+ssize_t t_recv(int, void *, size_t, int);
+ssize_t t_sendto(int, const void *, size_t, int, const struct sockaddr *, socklen_t);
+ssize_t t_recvfrom(int, void *restrict, size_t, int, struct sockaddr *restrict, socklen_t *restrict);
+ssize_t t_sendmsg(int, const struct msghdr *, int);
+ssize_t t_recvmsg(int, struct msghdr *, int);
 #endif
 ''')
 (o/'_pouch_process.h').write_text('#pragma once\n')
-files=[U,P,'src/unistd/_pouch_iov.c']+['src/network/%s.c'%n for n in names]+['src/unistd/%s.c'%n for n in io]
+(o/'_pouch_signal.h').write_text('#pragma once\n#include <signal.h>\nextern struct sigaction __pouch_sigtab[];\n')
+files=[U,P,I]+['src/network/_pouch_%s.c'%n for n in ('net','dgram','stream','pair_msg')]+['src/network/%s.c'%n for n in names]+['src/unistd/%s.c'%n for n in io]
 mutant=MUTANTS.get(a.mutant);cs=[]
 for f in files+['src/internal/_pouch_fd.h','src/internal/_pouch_net.h','src/internal/_pouch_pair.h','src/internal/_pouch_unix.h','src/internal/_pouch_fs.h','src/internal/_pouch_descriptor.h']:
  path=a.musl/f;inputs.append(path);s=path.read_text().replace('#define _GNU_SOURCE\n','')
+ # An address of the host's has its length in front of its family.
+ if f.endswith('_pouch_net.c'):
+  assert s.count('hidden void __pouch_name_none(')==1;s=s.replace('hidden void __pouch_name_none(','void not_used_here(')
  if mutant and mutant[0]==f:
   assert s.count(mutant[1])==1,mutant;s=s.replace(mutant[1],mutant[2])
  dest=o/('under-test-'+Path(f).name if f.endswith('.c') else Path(f).name);dest.write_text(s)

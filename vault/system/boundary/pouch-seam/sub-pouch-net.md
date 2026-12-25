@@ -139,10 +139,14 @@ works).
 socket's** (`become`, `SYS_HANDLE_DUP_TO` with `MOVE`), in one step of the
 kernel's. A call on another thread meets the socket as it was or as it is,
 never a number that is nobody's. Close-on-exec and "do not wait" go along.
-Two threads that bind one fresh socket: both may post, the later MOVE
-replaces the earlier listener, and the kernel closes that one. No handle is
-orphaned, which the slot table could not promise; the earlier name stays
-taken, as after any close of a listener.
+Right before the MOVE the step looks at the socket once more (`is_still`): the
+device and inode number that `fstat` gives are the object's own for good, and
+an object that is nothing yet stays that. Another object there is another
+thread's doing. If it closed the socket, the call is `EBADF` and whatever has
+the number now is not touched; if it bound or connected it first, the call
+answers what it would have on such a socket. Two threads that bind one fresh
+socket: both may post, and the later one is `EINVAL`; its name stays taken, as
+after any close of a listener.
 
 **A fresh socket is a real object.** `SYS_HYPHA` with a queue of 4 KiB, its
 other end closed. Its descriptor has the transfer right alone, so `read` and
@@ -160,7 +164,13 @@ for the larger rings is kept without a table ([[sub-kernel-srvconn]] BULK).
 - `connect` is two-valued: `EACCES` when the kernel names an authority refusal,
   `ECONNREFUSED` for everything else, a missing service included. The
   distinction is behavioural: `ECONNREFUSED` is the transient error a client
-  retries on, and a permanent denial told that way makes it spin.
+  retries on, and a permanent denial told that way makes it spin. What the
+  program ran short of (`EMFILE`, `ENOMEM`) is told as it is.
+- `connect` is a cancellation point, and a caught signal ends it (`EINTR`, or
+  the kernel begins the open again with `SA_RESTART`): a service that speaks
+  9P answers the open itself, and may leave it waiting. The service's root,
+  open while its file is asked for, is closed when a cancellation ends the
+  thread there.
 - `SO_PEERCRED` at the accepted end carries the connecting Proc's
   **kernel-stamped principal** (`SYS_SRV_PEER`), which that Proc cannot forge.
   A trusted-local server (a per-user stratumd) stamps create-ownership from
@@ -177,7 +187,7 @@ for the larger rings is kept without a table ([[sub-kernel-srvconn]] BULK).
 | `connect` | dials | `EINVAL` | `EISCONN` |
 | `listen` | `EINVAL` | 0 | `EINVAL` |
 | `accept` | `EINVAL` | the next client | `EINVAL` |
-| `read`, `write` | `ENOTCONN` | `ENOTCONN` | bytes |
+| `read`, `write`, `send`, `recv` | `ENOTCONN` | `ENOTCONN` | bytes |
 | `lseek`, `pread`, `pwrite` | `ESPIPE` | `ESPIPE` | `ESPIPE` |
 | `fsync` | `EINVAL` | `EINVAL` | `EINVAL` |
 | `getsockname` | the family | `EOPNOTSUPP` | the family |
@@ -306,9 +316,10 @@ one question to the kernel said just now, on the caller's stack.
 
 There is no shared state here, so there is no lock. What is left is the race
 every descriptor has, a close and reuse of its number by another thread, and
-it is met at three places: a verb (asked again once `ctl` is open), `accept`
-and `connect` after a wait (asked again), and a number this library made and
-gives back, which is not closed again after `EBADF` (`shut`).
+it is met at four places: a verb (asked again once `ctl` is open), `accept`
+and `connect` after a wait (asked again), an AF_UNIX step before its MOVE
+(`is_still`), and a number this library made and gives back, which is not
+closed again after `EBADF` (`shut`).
 
 ## Invariants enforced
 
@@ -330,7 +341,10 @@ its own object closed.
 
 ## Performance
 
-`read`, `write`, `send` and `recv` are one system call on every kind. An AF_INET verb is an
+`read` and `write` are one system call on every kind, and so are `send` and `recv` on an
+AF_INET socket. On an AF_UNIX one those two are four: the kernel refuses the offset that asks
+a conversation (`ENOTSOCK`), an `fstat` and the device's letter say what the descriptor is,
+and then the bytes move. A program that minds uses `read` and `write`. An AF_INET verb is an
 open, an `fstat` of each of the two files, a write and a close. `connect` and `accept` add
 one readiness read each time they wait. `poll` hands the kernel the caller's array and asks
 nothing of an entry that did not hang up. A service whose poster asked for `SO_SNDBUF` of
@@ -348,6 +362,11 @@ same (CF-3 B).
   `__pouch_sock_kind` before must mean that. `poll` did not: it took `POLLERR`
   from an internet socket whose dial had failed (0084 before its first boot;
   found by `tools/test-pouch-net.py`).
+- **An offset that asks is not the program's.** `send` and `recv` give the
+  kernel one (`POUCH_ASK`), and it looks at the descriptor's rights before the
+  offset. So a refusal by rights is answered with what the descriptor is
+  (`ENOTCONN`, `ENOTSOCK`), and never by `__pouch_at`, which says `ESPIPE`
+  (0085 before its first boot).
 - **Asking changes errno.** `__pouch_pair_of` and `__pouch_sock_unjoined` are
   asked only after the kernel has refused, and the caller's error must survive.
 - **A fresh socket must never look like an end of file.** Its descriptor's
@@ -364,7 +383,8 @@ same (CF-3 B).
 ## Tests
 
 On the host: `tools/test-pouch-unix.py` (AF_UNIX by name over a model of
-`/srv` and of the handle table), `test-pouch-pair.py` (a model of a hypha),
+`/srv` and of the handle table, with a second thread that takes the socket's
+number at every step of a call but the last), `test-pouch-pair.py` (a model of a hypha),
 `test-pouch-select.py` (a scripted poll), `test-pouch-net.py` (the internet
 sockets over netd's own server; all its planted faults by
 `tools/test-netd-faults.py pouch` and `dgram`). Each carries planted faults.
@@ -379,10 +399,15 @@ stays taken until its poster exits.
 
 [[seam-pouch-sendmsg]] (no descriptor goes with a message).
 
+The look before an AF_UNIX step's MOVE and the MOVE are two system calls. A
+`close` and an `open` of other threads that both fall between them are not
+seen, and the MOVE replaces that thread's new file. Only a MOVE that names the
+object it expects closes this, which is a change of the kernel's call.
+
 ## Caveats
 
 - **`bind()` on a name says `EACCES` for almost every failure** (`EMFILE` and
-  `ENOMEM` apart): the kernel's post answers a flat -1, so a name already
+  `ENOMEM` apart, of `/srv`'s own open too): the kernel's post answers a flat -1, so a name already
   taken (`EADDRINUSE`) and a full registry read as "permission denied".
   Tracked at `memory/bug_pouch_socket_boundary_discards_the_cause.md`.
 - **Closing a listener does not take its name back**; only its poster's exit

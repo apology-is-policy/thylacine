@@ -503,7 +503,9 @@ and an 8 KiB directory once -- and frees at destroy.
   local, and two of them lie on the deepest chains of the kernel stack (the
   waiting op's, and the elected reader's that takes another op's frame below it),
   which is why `body` is a union.
-- `zero_result` clears by words, not by fields. A ring's getattr and statfs copy
+- `zero_result` clears by words, not by fields, and the word is a type that may
+  alias them (`__may_alias__`): the kernel is built with strict aliasing, so a
+  plain `u64` store could be moved behind a field's. A ring's getattr and statfs copy
   their record to user memory as it lies here, and `struct p9_attr` has 7 bytes of
   padding and `struct p9_statfs` 4: cleared by fields (until 2026-12-25), those
   carried what the kernel stack had held. `9p_session.getattr_round_trip` and

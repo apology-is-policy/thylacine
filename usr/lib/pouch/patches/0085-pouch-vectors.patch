@@ -9,7 +9,8 @@ a mapping of its own.
       readv, writev, preadv, pwritev are the call. Gone: the copy, malloc and its ENOMEM in
       calls that are async-signal-safe, the record that a siglongjmp left behind, and the
       cut at 128 KiB: a blocking writev is whole, as on Linux. A bad buffer is EFAULT, where
-      the copy faulted.
+      the copy faulted. The kernel looks at the rights before the offset, so send and recv ask
+      what the descriptor is when they are refused: ENOTCONN or ENOTSOCK, not EBADF.
   src/network/_pouch_stream.c
       send and recv on a connection are one call each; only MSG_WAITALL goes on.
   src/network/_pouch_dgram.c
@@ -65,7 +66,7 @@ diff -ruN a/src/internal/_pouch_fd.h b/src/internal/_pouch_fd.h
 diff -ruN a/src/internal/_pouch_pair.h b/src/internal/_pouch_pair.h
 --- a/src/internal/_pouch_pair.h
 +++ b/src/internal/_pouch_pair.h
-@@ -80,9 +80,9 @@
+@@ -82,9 +82,9 @@
  hidden ssize_t __pouch_pair_recv(int fd, const struct iovec *iov, int cnt, int flags,
                                   int *cut);
  
@@ -307,7 +308,7 @@ diff -ruN a/src/network/_pouch_dgram.c b/src/network/_pouch_dgram.c
 diff -ruN a/src/network/_pouch_pair.c b/src/network/_pouch_pair.c
 --- a/src/network/_pouch_pair.c
 +++ b/src/network/_pouch_pair.c
-@@ -62,7 +62,7 @@
+@@ -64,7 +64,7 @@
  	return fstat(fd, &st) == 0 && S_ISSOCK(st.st_mode);
  }
  
@@ -316,7 +317,7 @@ diff -ruN a/src/network/_pouch_pair.c b/src/network/_pouch_pair.c
  {
  	struct pouch_pair p;
  	size_t done = 0;
-@@ -70,11 +70,14 @@
+@@ -72,11 +72,14 @@
  		errno = EMSGSIZE;
  		return -1;
  	}
@@ -568,7 +569,7 @@ diff -ruN a/src/network/_pouch_stream.c b/src/network/_pouch_stream.c
 diff -ruN a/src/unistd/_pouch_iov.c b/src/unistd/_pouch_iov.c
 --- a/src/unistd/_pouch_iov.c
 +++ b/src/unistd/_pouch_iov.c
-@@ -1,42 +1,13 @@
+@@ -1,42 +1,14 @@
 -/* pouch -- readv / writev / preadv / pwritev as ONE read or write.
 - *
 - * The kernel has no vectored I/O. One call per iovec would split what the
@@ -607,6 +608,7 @@ diff -ruN a/src/unistd/_pouch_iov.c b/src/unistd/_pouch_iov.c
 -#include <pthread.h>
  #include "syscall.h"
  #include "_pouch_fd.h"
++#include "_pouch_net.h"
 +#include "_pouch_pair.h"
  
 -#define POUCH_IOV_STACK 4096u        /* PIPE_BUF */
@@ -615,7 +617,7 @@ diff -ruN a/src/unistd/_pouch_iov.c b/src/unistd/_pouch_iov.c
  /* POSIX's rules: cnt in [0, IOV_MAX], and the lengths summed within
   * SSIZE_MAX, else EINVAL (Linux instead caps the sum). Answers the total, or
   * -1 with EINVAL. */
-@@ -54,106 +25,32 @@
+@@ -54,106 +26,40 @@
  	return (ssize_t)total;
  }
  
@@ -658,9 +660,16 @@ diff -ruN a/src/unistd/_pouch_iov.c b/src/unistd/_pouch_iov.c
 -		memcpy(iov[i].iov_base, src, take);
 -		src += take;
 -		n -= take;
--	}
 +	long r = __syscall_cp(SYS_thyla_vector_io, fd, iov, cnt, off, flags);
-+	return __syscall_ret(flags & POUCH_IOV_AT ? __pouch_at(fd, r) : r);
++	if ((flags & POUCH_IOV_AT) && off < POUCH_ASK) {
++		r = __pouch_at(fd, r);
++	} else if ((flags & POUCH_IOV_AT) && r == -EBADF) {
++		/* An offset that asks (_pouch_net.h) is send(2)'s or recv(2)'s: the kernel looked
++		 * at the rights, and they are told what the descriptor is. */
++		struct pouch_pair p;
++		if (__pouch_pair_of(fd, &p) < 0 || __pouch_pair_joined(&p) < 0) r = -errno;
+ 	}
++	return __syscall_ret(r);
  }
  
 -static void free_heap(void *p)

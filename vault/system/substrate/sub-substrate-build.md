@@ -70,6 +70,10 @@ source line (`llvm-symbolizer`), and what it reaches by every value the C puts i
 variable or parameter. What cannot be followed fails, and is not left out: an origin of another form,
 a function neither the C nor the assembly shows, a frame set from a register, a function the vectors
 call that the lists do not name. Values that only `kernel/test/` sets add nothing.
+A function counts once in a chain, but for the ones in `AGAIN`, each with how often: a relative
+path is resolved again once it is joined, and the end of a session ends the one that took its
+place. A ring of calls that is gone round and is not in that table is counted too low, and nothing
+says so: whoever writes one adds its row.
 
 Three tables hold what a graph cannot know, a reason in each row: `ONLY` (an indirect call's
 receiver is one device), `NEVER` (what is not reached below a function: a walk closes no

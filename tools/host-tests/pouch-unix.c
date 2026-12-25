@@ -1,10 +1,13 @@
 /* Pouch's AF_UNIX sockets by name over a small model of the kernel: hyphae, the posts and
  * connections of /srv, a descriptor's flags and rights, and the move of one number onto
  * another. The libc files are the series' own (tools/test-pouch-unix.py). At every kernel
- * call that a bind(2) or connect(2) makes, the socket's own number has to be somebody's. */
+ * call that a bind(2) or connect(2) makes, the socket's own number has to be somebody's; and
+ * at every one but the last another thread may take it. */
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,30 +26,50 @@
 enum { NONE, END, POST, CLIENT, ACCEPTED, DIR, ROOT, FILE9, PIPE };
 #define FDS 32
 #define RW 3
-static struct { int kind, hypha, side, post, bulk, rights, nowait, cloexec; } fds[FDS];
+static struct fd { int kind, hypha, side, post, bulk, rights, nowait, cloexec; long ino; } fds[FDS], loot;
 static struct { int ends[2], waiting; long cap; } hy[FDS * 4];
 static struct { char name[80]; int bulk, bytes, calls; } posts[8];
 static int nhy, nposts, watch, unowned, stuck, numbers = FDS;
-static long fail_nonblock, fail_open, fail_create, fail_accept, fail_dup;
+static long fail_nonblock, fail_open, fail_file, fail_create, fail_accept, fail_dup, objects;
+/* The next call is a cancellation point; the thread ends at the cancel_at-th; opens that
+ * wait for a server and were none, or that no signal ends. */
+int mock_cp; static int cancel_at, unmarked;
+struct sigaction __pouch_sigtab[NSIG];
 
 static int live(long fd) { return fd >= 0 && fd < FDS && fds[fd].kind != NONE; }
 static long lowest(void) { for (int i = 3; i < numbers; i++) if (fds[i].kind == NONE) return i; return -EMFILE; }
 static long make(int kind) {
  long i = lowest(); if (i < 0) return i;
- memset(&fds[i], 0, sizeof fds[i]); fds[i].kind = kind; fds[i].rights = RW | 8; return i;
+ memset(&fds[i], 0, sizeof fds[i]); fds[i].kind = kind; fds[i].rights = RW | 8; fds[i].ino = ++objects; return i;
 }
 static long k_close(long fd) {
  if (!live(fd)) return -EBADF;
  if (fds[fd].kind == END) hy[fds[fd].hypha].ends[fds[fd].side]--;
  fds[fd].kind = NONE; return 0;
 }
+/* Before the steal_at-th step of the call that is watched, another thread closes the
+ * socket; and opens a file, or makes a socket, on that number; or it binds or connects it.
+ * An object of /srv may have the number that a hypha has on its own device. */
+enum { GONE, A_FILE, ANOTHER, BOUND, JOINED, THIEVES };
+static int steal_at, thief, stolen;
+static void steal(void) {
+ if (!steal_at || !live(watch) || --steal_at) return;
+ struct fd n = { .rights = RW | 8, .ino = ++objects };
+ if (thief == A_FILE) n.kind = PIPE;
+ if (thief == ANOTHER) { n.kind = END; n.rights = 8; n.hypha = nhy; hy[nhy].ends[0] = 1; hy[nhy++].cap = 4096; }
+ if (thief >= BOUND) { n.kind = thief == BOUND ? POST : CLIENT; n.ino = fds[watch].ino; }
+ k_close(watch); fds[watch] = loot = n; stolen = 1;
+}
 static int named(const char *s, size_t n) {
  for (int i = 0; i < nposts; i++) if (strlen(posts[i].name) == n && !memcmp(posts[i].name, s, n)) return i;
  return -1;
 }
-static long k_open(long dir, const char *path, size_t n, long mode) {
+static long k_open(long dir, const char *path, size_t n, long mode, int cp) {
+ if (dir >= 0 || n > 5) unmarked += !cp || !(mode & 0x2000);
+ mode &= ~0x2000L;
  if (fail_open) return fail_open;
  if (dir >= 0) {
+  if (fail_file) return fail_file;
   if (!live(dir) || fds[dir].kind != ROOT) return -EBADF;
   return n == 3 && !memcmp(path, "ctl", 3) && mode == 2 ? make(FILE9) : -ENOENT;
  }
@@ -82,6 +105,7 @@ static long k_bytes(long fd, int right, int at) {
 }
 static long k_vector(const long *a) {
  if ((a[4] & 2) && a[3] < 0) return -EINVAL;
+ if ((a[4] & 2) && a[3] >= 1L << 58) { long r = k_bytes(a[0], a[4] & 1 ? 2 : 1, 0); return r < 0 ? r : -ENOTSOCK; }
  return k_bytes(a[0], a[4] & 1 ? 2 : 1, (a[4] & 2) != 0);
 }
 static long k_seek(long fd) { return !live(fd) || fds[fd].kind == POST ? -EBADF : fds[fd].kind == FILE9 ? 5 : -1; }
@@ -93,10 +117,13 @@ static int hung(long fd) { return fds[fd].kind == END && !hy[fds[fd].hypha].ends
 
 long mock_syscall(long nr, ...) {
  long a[5]; va_list ap; va_start(ap, nr); for (int i = 0; i < 5; i++) a[i] = va_arg(ap, long); va_end(ap);
+ int cp = mock_cp; mock_cp = 0;
+ if (cp && cancel_at && !--cancel_at) pthread_exit(0);
+ if (nr != SYS_thyla_handle_dup_to || a[1] != watch) steal();
  if (watch && !live(watch)) unowned++;
  switch (nr) {
  case SYS_close: return k_close(a[0]);
- case SYS_open: return k_open(a[0], (const char *)a[1], (size_t)a[2], a[3]);
+ case SYS_open: return k_open(a[0], (const char *)a[1], (size_t)a[2], a[3], cp);
  case SYS_walk_create: return a[3] == 0 ? k_create(a[0], (const char *)a[1], (size_t)a[2], a[4]) : -EINVAL;
  case SYS_srv_accept: return k_accept(a[0]);
  case SYS_thyla_handle_flags_get: return live(a[0]) ? fds[a[0]].cloexec | (fds[a[0]].nowait ? 0x400 : 0) : -EBADF;
@@ -133,6 +160,7 @@ long mock_syscall(long nr, ...) {
 }
 long mock_ret(long r) { if (r < 0) { errno = (int)-r; return -1; } return r; }
 long __pouch_hypha(long flags, long queue, int fd[2]) {
+ steal();
  if (watch && !live(watch)) unowned++;
  long a = make(END), b;
  if (a < 0) return a;
@@ -142,30 +170,21 @@ long __pouch_hypha(long flags, long queue, int fd[2]) {
  fd[0] = (int)a; fd[1] = (int)b; return 0;
 }
 int mock_fstat(int fd, struct stat *st) {
+ steal();
  if (!live(fd)) { errno = EBADF; return -1; }
  memset(st, 0, sizeof *st); int k = fds[fd].kind;
  st->st_mode = (mode_t)(k == PIPE ? S_IFIFO | 0600 : k >= DIR ? S_IFREG | 0666 : S_IFSOCK | 0666);
  st->st_blksize = (blksize_t)(k == END ? hy[fds[fd].hypha].cap / 2 : 4096);
+ st->st_dev = k == END ? 7 : k <= ACCEPTED ? 8 : 9; st->st_ino = (ino_t)fds[fd].ino;
  st->st_size = k == END ? hy[fds[fd].hypha].waiting : 0; return 0;
 }
-/* No conversation of netd's is here (tools/test-pouch-net.py). */
-int __pouch_sock_kind(int fd, struct pouch_conv *v) {
- struct stat st; memset(v, 0, sizeof *v);
- if (mock_fstat(fd, &st) < 0) return -1;
- if (S_ISSOCK(st.st_mode)) return 1;
- errno = ENOTSOCK; return -1;
+int mock_stat(const char *path, struct stat *st) { (void)path; (void)st; stuck++; errno = ENOENT; return -1; }
+int mock_fcntl(int fd, int cmd, ...) {
+ long n = cmd != F_DUPFD_CLOEXEC || !live(fd) ? -EINVAL : fds[fd].kind != END ? -EACCES : make(END);
+ if (n >= 0) { long ino = fds[n].ino; fds[n] = fds[fd]; fds[n].ino = ino; fds[n].cloexec = 1; hy[fds[n].hypha].ends[fds[n].side]++; }
+ return (int)mock_ret(n);
 }
-static int none(int fd) { struct pouch_conv v; if (__pouch_sock_kind(fd, &v) > 0) { stuck++; errno = ENOSYS; } return -1; }
-int __pouch_conv_refuse(int fd, int e) { struct pouch_conv v; if (__pouch_sock_kind(fd, &v) >= 0) errno = e; return -1; }
-int __pouch_conv_socket(int proto, int type) { (void)proto; (void)type; stuck++; return -1; }
-int __pouch_conv_verb(int fd, const struct pouch_conv *v, const char *s) { (void)v; (void)s; return none(fd); }
-int __pouch_conv_bind(int fd, const struct sockaddr *a, socklen_t n) { (void)a; (void)n; return none(fd); }
-int __pouch_conv_connect(int fd, const struct sockaddr *a, socklen_t n) { (void)a; (void)n; return none(fd); }
-int __pouch_conv_accept(int fd, struct sockaddr *a, socklen_t *n, int t) { (void)a; (void)n; (void)t; return none(fd); }
-int __pouch_conv_end(int fd, int peer, struct sockaddr_in *s) { (void)peer; (void)s; return none(fd); }
-int __pouch_conv_error(int fd) { return none(fd); }
-int __pouch_conv_listens(int fd, const struct pouch_conv *v) { (void)v; return none(fd); }
-void __pouch_name_out(struct sockaddr *a, socklen_t *n, const struct sockaddr_in *s) { (void)a; (void)n; (void)s; stuck++; }
+int mock_poll(struct pollfd *p, nfds_t n, int ms) { (void)n; (void)ms; p->revents = live(p->fd) && hung(p->fd) ? POLLHUP : 0; return p->revents != 0; }
 void __pouch_name_none(struct sockaddr *a, socklen_t *n) { if (n) { a->sa_family = AF_UNIX; *n = 2; } }
 
 static int failures, checks;
@@ -173,8 +192,9 @@ static int failures, checks;
 static int open_now(void) { int n = 0; for (int i = 0; i < FDS; i++) n += fds[i].kind != NONE; return n; }
 static void reset(void) {
  memset(fds, 0, sizeof fds); memset(hy, 0, sizeof hy); memset(posts, 0, sizeof posts);
- nhy = nposts = watch = unowned = stuck = 0; numbers = FDS; errno = EDOM;
- fail_nonblock = fail_open = fail_create = fail_accept = fail_dup = 0;
+ nhy = nposts = watch = unowned = stuck = 0; numbers = FDS; errno = EDOM; objects = 0;
+ fail_nonblock = fail_open = fail_file = fail_create = fail_accept = fail_dup = 0;
+ mock_cp = cancel_at = unmarked = steal_at = stolen = 0;
 }
 static int is(int r, int e) { return r == -1 && errno == e; }
 static int kind(int fd) { struct pouch_pair p; return __pouch_pair_of(fd, &p) < 0 ? -1 : (int)p.kind; }
@@ -188,6 +208,32 @@ static int connects(int fd, const char *s) { return named_call(t_connect, fd, s)
 static int sock(int flags) { return t_socket(AF_UNIX, SOCK_STREAM | flags, 0); }
 static int buffer(int fd, int name_, int size) { return t_setsockopt(fd, SOL_SOCKET, name_, &size, sizeof size); }
 static int option(int fd, int name_) { int v = -9; socklen_t n = sizeof v; return t_getsockopt(fd, SOL_SOCKET, name_, &v, &n) == 0 && n == sizeof v ? v : -1; }
+/* The call that `thief` meets at each of its steps but the MOVE: it fails, what the thief
+ * has there stays, and nothing of the call's own does. */
+enum { BIND, CONNECT, TO_A_FILE, LARGE };
+static int step(int call, int fd) {
+ watch = fd;
+ int r = call == BIND ? binds(fd, "new") : call == CONNECT ? connects(fd, "svc") : call == TO_A_FILE ? connects(fd, "svc/ctl") : buffer(fd, SO_SNDBUF, 1 << 20);
+ watch = 0; return r;
+}
+static int robbed(int call, int how) {
+ int bound = EINVAL, joined = call == CONNECT || call == TO_A_FILE ? EISCONN : EINVAL;
+ for (int n = 3; ; n++) {   /* the second step is the first that sees which socket it is */
+  reset(); binds(sock(0), "svc"); int fd = sock(SOCK_NONBLOCK), before = open_now();
+  steal_at = n; thief = how; int r = step(call, fd), e = errno; steal_at = 0;
+  if (!stolen) return r == 0 && n > 7 && open_now() == before;
+  if (how == GONE ? live(fd) || open_now() != before - 1 : memcmp(&fds[fd], &loot, sizeof loot) || open_now() != before) return 0;
+  if (n < 5) { if (r != -1 && call != LARGE) return 0; }
+  /* A number that is free the call's own object may have had, and is taken for. */
+  else if (r != -1 || (e != (how == JOINED ? joined : how == BOUND ? bound : EBADF) && !(how == GONE && e == (call == BIND ? bound : joined)))) return 0;
+ }
+}
+struct to { int fd; const char *name; };
+static void *connecting(void *p) { struct to *t = p; connects(t->fd, t->name); return &t->fd; }
+static int cancelled(int fd, const char *s) {
+ struct to to = { fd, s }; pthread_t t; void *r = &to;
+ return pthread_create(&t, 0, connecting, &to) == 0 && pthread_join(t, &r) == 0 && !r;
+}
 
 int main(void) {
  reset(); int s = sock(SOCK_CLOEXEC | SOCK_NONBLOCK);
@@ -215,7 +261,8 @@ int main(void) {
  CASE("bind-taken", is(binds(t, "one"), EACCES) && kind(t) == POUCH_UNIX_FRESH && open_now() == 3);
  fail_create = -EMFILE; CASE("bind-no-number", is(binds(t, "four"), EMFILE) && open_now() == 3);
  fail_create = -ENOMEM; CASE("bind-no-memory", is(binds(t, "four"), ENOMEM) && kind(t) == POUCH_UNIX_FRESH);
- fail_create = 0; fail_open = -ENOENT; CASE("bind-no-srv", is(binds(t, "four"), EACCES)); fail_open = 0;
+ fail_create = 0; fail_open = -ENOMEM; CASE("bind-no-memory-for-srv", is(binds(t, "four"), ENOMEM));
+ fail_open = -ENOENT; CASE("bind-no-srv", is(binds(t, "four"), EACCES)); fail_open = 0;
  char long_[80]; memset(long_, 'n', sizeof long_); long_[64] = 0;
  CASE("bind-longest-name", binds(t, long_) == 0 && named(long_, 64) == 2);
  t = sock(0); long_[64] = 'n'; long_[65] = 0;
@@ -225,7 +272,11 @@ int main(void) {
  CASE("bind-name-ends-with-the-length", t_bind(t, (void *)&un, n) == 0 && named("five", 4) == 3);
  t = sock(0); name("x"); un.sun_family = AF_INET;
  CASE("bind-other-family", is(t_bind(t, (void *)&un, sizeof un), EAFNOSUPPORT) && is(t_bind(t, 0, sizeof un), EFAULT) && is(t_bind(t, (void *)&un, 1), EINVAL));
- fds[20].kind = PIPE; CASE("bind-no-socket", is(binds(20, "x"), ENOTSOCK) && is(binds(30, "x"), EBADF));
+ for (int room = 0; room < 3; room++) {
+  reset(); s = sock(0); numbers = 4 + room; int r = binds(s, "one");
+  CASE("bind-no-number-left", room < 2 ? is(r, EMFILE) && open_now() == 1 && !nposts : r == 0 && open_now() == 1);
+ }
+ reset(); fds[20].kind = PIPE; CASE("bind-no-socket", is(binds(20, "x"), ENOTSOCK) && is(binds(30, "x"), EBADF));
 
  reset(); s = sock(SOCK_CLOEXEC | SOCK_NONBLOCK); watch = s;
  CASE("large-buffer", buffer(s, SO_SNDBUF, 128 << 10) == 0 && kind(s) == POUCH_UNIX_FRESH && fds[s].cloexec && fds[s].nowait && open_now() == 1 && !unowned);
@@ -257,7 +308,14 @@ int main(void) {
  int f = sock(SOCK_CLOEXEC | SOCK_NONBLOCK); now = open_now();
  CASE("connect-nobody", is(connects(f, "/srv/nobody"), ECONNREFUSED) && kind(f) == POUCH_UNIX_FRESH && open_now() == now);
  fail_open = -EACCES; CASE("connect-may-not", is(connects(f, "svc"), EACCES));
- fail_open = -EMFILE; CASE("connect-no-number", is(connects(f, "svc"), EMFILE)); fail_open = 0;
+ fail_open = -EMFILE; CASE("connect-no-number", is(connects(f, "svc"), EMFILE));
+ fail_open = -EINTR; CASE("connect-interrupted", is(connects(f, "svc"), EINTR) && is(connects(f, "svc/ctl"), EINTR)); fail_open = 0;
+ fail_file = -EINTR; CASE("connect-to-a-file-interrupted", is(connects(f, "svc/ctl"), EINTR) && open_now() == now && kind(f) == POUCH_UNIX_FRESH); fail_file = 0;
+ for (int at = 1; at < 4; at++) {
+  cancel_at = at; int r = cancelled(f, at == 3 ? "svc" : "svc/ctl"); if (at == 3) r = !r, cancel_at = 0;
+  watch = 0; CASE("connect-cancelled", r && open_now() == now && (at == 3 ? kind(f) == POUCH_UNIX_CONN : kind(f) == POUCH_UNIX_FRESH));
+ }
+ CASE("every-open-of-a-service-is-a-point", !unmarked); k_close(f); f = sock(SOCK_CLOEXEC | SOCK_NONBLOCK);
  CASE("connect-no-such-file", is(connects(f, "/srv/svc/other"), ECONNREFUSED) && open_now() == now && kind(f) == POUCH_UNIX_FRESH);
  CASE("connect-bad-file", is(connects(f, "svc/a/b"), EINVAL) && is(connects(f, "svc/"), EINVAL) && is(connects(f, "/x"), EINVAL));
  fail_nonblock = -ENOMEM; CASE("connect-flag-fails", is(connects(f, "svc"), ENOMEM) && open_now() == now && kind(f) == POUCH_UNIX_FRESH); fail_nonblock = 0;
@@ -279,6 +337,10 @@ int main(void) {
  reset(); __pouch_hypha(0, 32768, p); k_close(p[1]);
  CASE("a-closed-pair-is-a-pair", kind(p[0]) == POUCH_UNIX_PAIR && is(binds(p[0], "x"), EINVAL) && is(connects(p[0], "x"), EISCONN));
  CASE("nothing-odd", !stuck);
+ for (int call = BIND; call <= LARGE; call++) for (int how = GONE; how < THIEVES; how++) {
+  static const char *const calls[] = { "bind", "connect", "connect-to-a-file", "large-buffer" }, *const what[] = { "gone", "a-file", "another", "bound", "connected" };
+  char m[64]; snprintf(m, sizeof m, "%s-finds-it-%s", calls[call], what[how]); CASE(m, robbed(call, how));
+ }
  /* What a file's calls say of a socket. */
  reset(); s = sock(0); t = sock(0); binds(t, "file"); int c1 = sock(0); connects(c1, "file");
  int a1 = t_accept(t, 0, 0), end[2]; char b = 0; __pouch_hypha(0, 32 << 10, end);
@@ -304,5 +366,21 @@ int main(void) {
  CASE("a-file-without-the-right", is((int)t_pread(21, &b, 1, 0), EBADF));
  CASE("a-closed-number", is((int)t_lseek(30, 0, SEEK_SET), EBADF) && is((int)t_pread(30, &b, 1, 0), EBADF) && is(t_fsync(30), EBADF) && is(t_fdatasync(30), EBADF));
  CASE("a-negative-offset", is((int)t_pread(s, &b, 1, -1), EINVAL) && is((int)t_pwrite(s, &b, 1, -1), EINVAL) && is(t_fsync(-1), EBADF));
+ /* And a socket's. */
+ struct msghdr m = { .msg_iov = &v1, .msg_iovlen = 1 }; char by[16]; struct iovec v2 = { by, sizeof by }; struct msghdr m2 = { .msg_iov = &v2, .msg_iovlen = 1 };
+ int joined[] = { c1, a1, end[0] };
+ for (size_t i = 0; i < sizeof joined / sizeof *joined; i++) {
+  n = sizeof who;
+  CASE("sends", t_send(joined[i], &b, 1, 0) == 7 && t_sendmsg(joined[i], &m, MSG_NOSIGNAL) == 7 && t_sendto(joined[i], &b, 1, 0, 0, 0) == 7);
+  CASE("receives", t_recv(joined[i], by, sizeof by, 0) == 7 && t_recvmsg(joined[i], &m2, 0) == 7 && t_recvfrom(joined[i], by, sizeof by, 0, (void *)&who, &n) == 7 && n == 0);
+ }
+ struct { int fd, says; } others[] = { { s, ENOTCONN }, { t, ENOTCONN }, { end[1], EBADF }, { 30, EBADF }, { 20, ENOTSOCK }, { 21, ENOTSOCK }, { 22, ENOTSOCK } };
+ fds[22].kind = PIPE; fds[22].rights = 8;
+ for (size_t i = 0; i < sizeof others / sizeof *others; i++) {
+  int o = others[i].fd, e = others[i].says; socklen_t l = name("svc"); n = sizeof who;
+  CASE("sends-not", is((int)t_send(o, &b, 1, 0), e) && is((int)t_send(o, &b, 0, 0), e) && is((int)t_sendmsg(o, &m, 0), e) && is((int)t_send(o, &b, 1, MSG_DONTWAIT), e));
+  CASE("sends-not-to-an-address", o == end[1] ? is((int)t_sendto(o, &b, 1, 0, (void *)&un, l), EISCONN) : is((int)t_sendto(o, &b, 1, 0, (void *)&un, l), e));
+  CASE("receives-not", is((int)t_recv(o, by, sizeof by, 0), e) && is((int)t_recvmsg(o, &m2, 0), e) && is((int)t_recvfrom(o, by, sizeof by, 0, (void *)&who, &n), e) && is((int)t_recv(o, by, sizeof by, MSG_WAITALL), e));
+ }
  printf("tests=%d failures=%d\n", checks, failures); return !!failures;
 }
