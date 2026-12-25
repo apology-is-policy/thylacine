@@ -1551,11 +1551,9 @@ int burrow_map_fixed(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length,
                                prot, burrow_offset, out_free);
 }
 
-// B-1a: the permission ceiling's mutation. See burrow.h for the contract and
-// vma.h for the all-or-nothing argument.
-VISIBLE_IF_KERNEL_TESTS
-int burrow_protect_in(struct AddrSpace *as, bool exempt,
-                      u64 vaddr, size_t length, u32 prot, bool seal) {
+// Decides a protect and changes nothing: a refusal, 0 to go on, 1 for nothing to do.
+static int protect_decide_in(struct AddrSpace *as, bool exempt,
+                             u64 vaddr, size_t length, u32 prot, bool seal) {
     if (!as)                            return -(int)T_E_INVAL;
     if (length == 0)                    return -(int)T_E_INVAL;
     if (vaddr  & (PAGE_SIZE - 1))       return -(int)T_E_INVAL;
@@ -1569,11 +1567,19 @@ int burrow_protect_in(struct AddrSpace *as, bool exempt,
     if (rc != 0) return rc;
     // A no-op (every mapping already at `prot`, every ceiling too if sealing)
     // costs the range nothing: no uninstall, no cut, no headroom (audit F6).
-    if (vma_reprotect_is_noop_in(as, vaddr, (u64)length, prot, seal)) return 0;
+    if (vma_reprotect_is_noop_in(as, vaddr, (u64)length, prot, seal)) return 1;
     // The I-32 headroom for the cut's pieces, BEFORE the uninstall: a cap hit
     // refuses changing nothing, not even a re-fault.
-    rc = vma_reprotect_headroom_in(as, exempt, vaddr, (u64)length);
-    if (rc != 0) return rc;
+    return vma_reprotect_headroom_in(as, exempt, vaddr, (u64)length);
+}
+
+// B-1a: the permission ceiling's mutation. See burrow.h for the contract and
+// vma.h for the all-or-nothing argument.
+VISIBLE_IF_KERNEL_TESTS
+int burrow_protect_in(struct AddrSpace *as, bool exempt,
+                      u64 vaddr, size_t length, u32 prot, bool seal) {
+    int rc = protect_decide_in(as, exempt, vaddr, length, prot, seal);
+    if (rc != 0) return rc < 0 ? rc : 0;
 
     // Uninstall FIRST (the D-3b rule; addrspace_clone's phase-1 argument): a
     // peer thread holding an installed writable PTE stores in hardware with no
@@ -1585,11 +1591,6 @@ int burrow_protect_in(struct AddrSpace *as, bool exempt,
     (void)vma_uninstall_range_in(as, vaddr, vaddr + length);
 
     return vma_reprotect_range_in(as, exempt, vaddr, (u64)length, prot, seal);
-}
-
-int burrow_protect(struct Proc *p, u64 vaddr, size_t length, u32 prot, bool seal) {
-    if (!p) return -(int)T_E_INVAL;
-    return burrow_protect_in(p->as, proc_resource_exempt(p), vaddr, length, prot, seal);
 }
 
 static int burrow_unmap_reporting_in(struct AddrSpace *as, u64 vaddr, size_t length,
@@ -1855,6 +1856,25 @@ bool burrow_piece_pause(struct AddrSpace *as, u64 at, struct Burrow *dead) {
     if (sched_loop_pause(SCHED_LOOP_STRIDE - 1u)) return true;
     spin_lock(&as->lock);
     return false;
+}
+
+int burrow_protect(struct Proc *p, u64 vaddr, size_t length, u32 prot, bool seal) {
+    if (!p || !p->as) return -(int)T_E_INVAL;
+    struct AddrSpace *as = p->as;
+    const bool exempt = proc_resource_exempt(p);
+    spin_lock(&as->lock);
+    int rc = protect_decide_in(as, exempt, vaddr, length, prot, seal);
+    if (rc == 0) {
+        // The leaves of all but the last piece, ahead of the hold that needs them gone.
+        const u64 end = vaddr + length;
+        for (u64 at = vaddr, upto; (upto = piece_end_in(as, at, end)) < end; at = upto) {
+            (void)vma_uninstall_range_in(as, at, upto);
+            if (burrow_piece_pause(as, upto, NULL)) return -(int)T_E_IO;
+        }
+        rc = burrow_protect_in(as, exempt, vaddr, length, prot, seal);
+    }
+    spin_unlock(&as->lock);
+    return rc < 0 ? rc : 0;
 }
 
 // Releases [vaddr, end), the mappings staying. The lock was free since the range was

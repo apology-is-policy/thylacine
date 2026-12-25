@@ -2015,7 +2015,7 @@ lock (#193).
 **`sys_burrow_protect_for_proc(p, vaddr, length, prot, flags)`**: the prot
 word check, then flags (only `BURROW_PROTECT_SEAL`), length 0, an unaligned
 `vaddr`, the round-up wrap and the span wrap (all `-T_E_INVAL`), `USER_VA_TOP`
-(`-T_E_NOMEM`: never mapped), and then `burrow_protect` under `as->lock`. **No
+(`-T_E_NOMEM`: never mapped), and then `burrow_protect`, which takes `as->lock` itself. **No
 window confinement, deliberately**: RELRO is in the image region, a thread
 stack in the burrow window, a library's data wherever ldso placed it, and what
 may be protected is decided by the mapping (type, flags, ceiling) in the

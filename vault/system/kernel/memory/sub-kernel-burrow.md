@@ -93,7 +93,13 @@ live, empty and cached.
 **The permission change** is `burrow_protect(p, vaddr, length, prot, seal)` /
 `burrow_protect_in(as, exempt, ...)` (B-1a, 2026-09-23): move
 `[vaddr, vaddr+length)` to `prot` in {none, R, RW} under each mapping's
-mint-time ceiling, `seal` lowering the ceiling to `prot` for good. Caller
+mint-time ceiling, `seal` lowering the ceiling to `prot` for good. The caller
+of `burrow_protect` holds no lock (since 2026-12-25): it decides every refusal,
+takes the leaves of all but the last 256 pages out in pieces with the lock free
+in between, and then runs `burrow_protect_in`, the whole change in one hold. A
+sibling therefore sees one permission or the other for all of the range, and a
+leaf that its write put back meanwhile goes in that hold
+(`long_loops.protect`, `.protect_in_one_step`). `burrow_protect_in`'s caller
 holds `as->lock`, exactly as for `burrow_map`. Returns 0 or `-T_E_*` -- the
 first Burrow entry to speak errno, because its callers are `SYS_BURROW_PROTECT`
 and the phenotype `mprotect` row, both of which hand the value to userspace as
@@ -1030,8 +1036,8 @@ that way. `burrow_release_ahead` takes the leaves and the lazy pages out in piec
 leaves the mappings, and the replace exchanges those in one hold. A sibling that uses
 the memory meanwhile reads zeroes, which for an anonymous mapping is what it is about
 to hold. Tests: `long_loops.detach`, `.detach_pieces`, `.map_over`, `.no_struct`,
-`.refused_at_the_end`, `.joined_from_below`, `.map_file_over`. `SYS_JIT_DESTROY` pauses the
-same way (`burrow_piece_pause`, [[sub-kernel-syscall-dispatch]]). Still one hold for any
+`.refused_at_the_end`, `.joined_from_below`, `.map_file_over`. `burrow_protect` and `SYS_JIT_DESTROY`
+pause the same way (`burrow_piece_pause`, [[sub-kernel-syscall-dispatch]]). Still one hold for any
 length: a fork's clone of the space (19 ms for 256 MiB).
 
 `burrow_map_fixed_in` gained `payer` and lost its unconditional PTE teardown:

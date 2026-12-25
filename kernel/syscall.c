@@ -8563,12 +8563,9 @@ s64 sys_burrow_protect_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw,
     // thread stack in the burrow window, a library's data wherever ldso placed
     // it. What may be protected is decided by the mapping (its type, flags and
     // ceiling), not by its address -- burrow_protect's precheck.
-    spin_lock(&p->as->lock);
     // width: burrow_prot_word_check refused every high bit
-    int rc = burrow_protect(p, vaddr_raw, (size_t)length, (u32)prot_raw,
-                            (flags_raw & BURROW_PROTECT_SEAL) != 0);
-    spin_unlock(&p->as->lock);
-    return (s64)rc;
+    return (s64)burrow_protect(p, vaddr_raw, (size_t)length, (u32)prot_raw,
+                               (flags_raw & BURROW_PROTECT_SEAL) != 0);
 }
 
 // SYS_BURROW_MAP_FILE: the native form of D-3's three arms (ARCH 6.5 "Dynamic

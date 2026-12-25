@@ -964,9 +964,15 @@ int burrow_map_fixed(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length,
 // failure after the uninstall -- no memory for a split piece -- leaves every
 // prot unchanged and merely costs the range's resident pages a re-fault.
 //
-// Caller holds as->lock (burrow_protect: p->as->lock), exactly as for
-// burrow_map. Any user mapping the precheck admits, in any region: RELRO lives
-// in the image, thread stacks in the burrow window.
+// Any user mapping the precheck admits, in any region: RELRO lives in the image,
+// thread stacks in the burrow window.
+//
+// The caller of burrow_protect holds no lock. The change itself is one hold of as->lock,
+// so a sibling sees all of the range at the old permission or all of it at the new one.
+// The leaves of a long range go ahead of it in pieces (burrow_piece_pause); a touch puts
+// one back at the old permission, and the hold takes what it finds. -T_E_IO: the thread
+// is to die, and no permission changed. burrow_protect_in is that one hold, and its
+// caller holds as->lock.
 int burrow_protect(struct Proc *p, u64 vaddr, size_t length, u32 prot, bool seal);
 #ifdef KERNEL_TESTS
 int burrow_protect_in(struct AddrSpace *as, bool exempt,

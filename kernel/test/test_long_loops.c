@@ -247,6 +247,17 @@ static bool ll_detach(struct Proc *self, size_t pages) {
     return gone;
 }
 
+static bool ll_protect(struct Proc *self, size_t pages) {
+    s64 va = sys_burrow_attach_lazy_for_proc(self, pages * PAGE_SIZE);
+    if (va <= 0 || !ll_touch(self, (u64)va, pages, PAGE_SIZE)) return false;
+    ll_fire();
+    bool made = sys_burrow_protect_for_proc(self, (u64)va, pages * PAGE_SIZE, BURROW_PROT_READ, 0) == 0;
+    ll_live_on(self);
+    struct Vma *v = vma_lookup(self, (u64)va);
+    bool changed = v && v->prot == VMA_PROT_READ;
+    return sys_burrow_detach_for_proc(self, (u64)va, pages * PAGE_SIZE) == 0 && made && changed;
+}
+
 static bool ll_map_over(struct Proc *self, size_t pages) {
     s64 va = sys_burrow_attach_lazy_for_proc(self, pages * PAGE_SIZE);
     if (va <= 0 || !ll_touch(self, (u64)va, pages, PAGE_SIZE)) return false;
@@ -379,6 +390,12 @@ void test_long_loops_decommit(void) {
 
 void test_long_loops_detach(void) {
     static const struct ll_case c = { ll_detach, true };
+    const char *err = ll_judge(&c);
+    TEST_ASSERT(err == NULL, err);
+}
+
+void test_long_loops_protect(void) {
+    static const struct ll_case c = { ll_protect, true };
     const char *err = ll_judge(&c);
     TEST_ASSERT(err == NULL, err);
 }
@@ -703,6 +720,49 @@ void test_long_loops_joined_from_below(void) {
     TEST_EXPECT_EQ(pauses, 1u, "the rest in one hold");
     TEST_EXPECT_EQ(stays, (u64)SCHED_LOOP_STRIDE * PAGE_SIZE, "and leaves the sibling's mapping");
     TEST_EXPECT_EQ(paid, 0u, "which holds nothing yet");
+}
+
+static struct Proc *g_ll_writes;
+static u64          g_ll_first;
+static bool         g_ll_wrote;
+static void ll_write_beside(struct AddrSpace *as, u64 at) {
+    struct Vma *v = vma_lookup_in(as, g_ll_first);
+    if (!v || v->prot != VMA_PROT_RW || vma_lookup_in(as, at) != v) g_ll_clean = false;
+    if (g_ll_pauses++ == 0)
+        g_ll_wrote = !mmu_user_pte_admits(as, g_ll_first, true, false) &&
+                     ll_touch(g_ll_writes, g_ll_first, 1, PAGE_SIZE) &&
+                     mmu_user_pte_admits(as, g_ll_first, true, false);
+}
+
+// The permission of a range changes in one step however long it is, and a leaf that a
+// sibling's write put back before that step does not outlive it.
+void test_long_loops_protect_in_one_step(void) {
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    s64 va = sys_burrow_attach_lazy_for_proc(p, 600 * PAGE_SIZE);
+    bool ok = va > 0 && ll_touch(p, (u64)va, 600, PAGE_SIZE);
+    const u32 pages = p->as->page_count - p->as->pgtable_pages;
+    g_ll_writes = p;
+    g_ll_first  = (u64)va;
+    g_ll_wrote  = false;
+    g_ll_pauses = 0;
+    g_ll_clean  = true;
+    burrow_piece_pause_hook_for_test(ll_write_beside);
+    s64 rc = ok ? sys_burrow_protect_for_proc(p, (u64)va, 600 * PAGE_SIZE, BURROW_PROT_READ, 0) : -1;
+    burrow_piece_pause_hook_for_test(NULL);
+    const u32 after = p->as->page_count - p->as->pgtable_pages;
+    bool writable = false;
+    for (u32 i = 0; i < 600; i++) writable |= mmu_user_pte_admits(p->as, (u64)va + i * PAGE_SIZE, true, false);
+    struct Vma *v = vma_lookup(p, (u64)va);
+    const bool one = v && v->prot == VMA_PROT_READ && v->vaddr_end == (u64)va + 600 * PAGE_SIZE;
+    p->state = PROC_STATE_ZOMBIE;
+    proc_free(p);
+    TEST_ASSERT(ok && g_ll_wrote, "fixture: a sibling writes to a page whose leaf went");
+    TEST_ASSERT(rc == 0 && one, "all of the range is read-only");
+    TEST_EXPECT_EQ(g_ll_pauses, 2u, "its leaves went in three pieces");
+    TEST_ASSERT(g_ll_clean, "and it was writable whole at each pause");
+    TEST_ASSERT(!writable, "no leaf lets a write through any more");
+    TEST_EXPECT_EQ(after, pages, "and the pages are all there");
 }
 
 static hidx_t g_ll_fd;
