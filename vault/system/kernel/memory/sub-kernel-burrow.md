@@ -1109,8 +1109,12 @@ piece, `protect.range_walk_is_linear`. `tools/test-burrow-ranges.py` runs this f
 `vma.c`, `pagemap.c` and `addrspace.c` on the host at every build: random calls against a
 shadow of every address, more of them at each pause, among them an unmap that falls asleep
 between its hold and its end, and alone never more than 256 leaves
-or 256 pages in one hold. It keeps its own account of who pays for an eager block, and
-forks sealed ones. It models no page tables, files, devices or code, and one thread.
+or 256 pages in one hold. A piece that ends with fewer leaves must have used up the steps
+that finding them may take. It keeps its own account of who pays for an eager block, and
+forks sealed ones. It models no page tables, files, devices or code, and one thread. Mapped
+files are `tools/test-burrow-files.py`'s, at every build too: with `image.c`, and with
+sessions that end while an unmap, a fork that finishes it, an exit or a pin holds the last of
+an image; every file must then be closed once, under no lock.
 
 At B-1a' the fixed map lost its unconditional PTE teardown:
 the surgery is `vma_replace_gone_in`, whose detach uninstalls after its

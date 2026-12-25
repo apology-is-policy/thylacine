@@ -302,7 +302,8 @@ session goes that is not such an entry ([[sub-kernel-ninep-attach]] counts them)
 mapped then stays, for its pages are in use, and the drop of its last mapping asks again
 ([[sub-kernel-burrow]], `Dev.unheld`). Nobody loses a hit by it: without a holder no lookup can
 come with the session's number. Witnesses: `p9_closer.unheld_session_ends_at_a_close`,
-`_at_a_hand_over`, `_at_an_unmap`, `_at_a_long_unmap`, `_at_a_handle`, `_behind_a_closer`; on a guest `ls-logout`.
+`_at_a_hand_over`, `_at_an_unmap`, `_at_a_long_unmap`, `_at_a_handle`, `_behind_a_closer`; on a guest `ls-logout`;
+on the host, with random calls inside each other, `tools/test-burrow-files.py`.
 
 ## The cache is the pool's reserve under pressure (2026-09-23; B-1a' audit F8)
 

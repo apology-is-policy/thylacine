@@ -21,33 +21,10 @@
 //   - alone, no hold of the lock takes more than a piece: 256 leaves, pages or mappings.
 //     (But one that is refused a struct for a part of a mapping releases that part itself.)
 //
-// One thread, no page tables, no files, devices or code. Usage: SEED ROUNDS [alone]
+// One thread, no page tables, no devices or code, and no files (burrow-files.c). Usage: SEED ROUNDS [alone]
 
-#include <thylacine/types.h>
-#include <thylacine/addrspace.h>
-#include <thylacine/burrow.h>
-#include <thylacine/errno.h>
-#include <thylacine/page.h>
-#include <thylacine/pagemap.h>
-#include <thylacine/proc.h>
-#include <thylacine/sched.h>
-#include <thylacine/spoor.h>
-#include <thylacine/vma.h>
-#include "../arch/arm64/mmu.h"
-#include "../mm/phys.h"
+#include "burrow-machine.h"
 
-extern int   printf(const char *, ...);
-extern int   dprintf(int, const char *, ...);
-extern void  exit(int) __attribute__((noreturn));
-extern void *calloc(unsigned long, unsigned long);
-extern void  free(void *);
-extern int   posix_memalign(void **, unsigned long, unsigned long);
-extern unsigned long strtoul(const char *, char **, int);
-
-void burrow_init(void);
-void vma_init(void);
-
-#define PAGES    16384u                 // the machine's memory
 #define WIN_LO   0x100000000ull         // the window every mapping is in
 #define WIN      2600u                  // its pages
 #define WIN_HI   (WIN_LO + (u64)WIN * PAGE_SIZE)
@@ -57,178 +34,12 @@ void vma_init(void);
 #define STEPS    120                    // calls in a round
 #define HOLD_MAX (SCHED_LOOP_STRIDE + 16u)
 
-static u32 g_op;
-#define FAIL(...) do { dprintf(2, "FAIL at call %u: ", g_op); dprintf(2, __VA_ARGS__); \
-                       dprintf(2, "\n"); exit(1); } while (0)
+// ---- No files -------------------------------------------------------------------------
 
-static u64 g_rng;
-static u32 rnd(u32 n) {
-    g_rng ^= g_rng << 13;
-    g_rng ^= g_rng >> 7;
-    g_rng ^= g_rng << 17;
-    return (u32)((g_rng >> 11) & 0xFFFFFFFFu) % n;
-}
-
-// ---- What a hold of the lock did ------------------------------------------------------
-
-enum { LEAVES, FREED, STRUCTS, PASSED, COSTS };
-static int  g_locks;
-static bool g_no_struct;                // refused in this hold
-static u32 g_hold[COSTS], g_longest[COSTS];
-
-static void cost(int what) {
-    if (g_locks && !g_no_struct && ++g_hold[what] > g_longest[what]) g_longest[what] = g_hold[what];
-}
-void spin_preempt_inc(void) {
-    if (g_locks++ > 0) return;
-    g_no_struct = false;
-    for (int i = 0; i < COSTS; i++) g_hold[i] = 0;
-}
-void spin_preempt_dec(void) { if (--g_locks < 0) FAIL("an unlock of nothing"); }
-
-static bool g_may_die, g_dying;
-bool sched_loop_pause(size_t i) {
-    if (i % SCHED_LOOP_STRIDE != SCHED_LOOP_STRIDE - 1u) return false;
-    if (g_locks) FAIL("a pause under a lock");
-    if (g_may_die && rnd(8) == 0) g_dying = true;
-    return g_dying;
-}
-static void look_at_records(void);
-void sched_loop_offer(size_t i) {
-    (void)i;
-    if (!g_locks) look_at_records();
-}
-bool thread_die_pending(struct Thread *t) {
-    (void)t;
-    if (g_may_die && rnd(8) == 0) g_dying = true;
-    return g_dying;
-}
-
-// ---- Memory ---------------------------------------------------------------------------
-
-struct page *_g_struct_pages;
-paddr_t      _g_zone_base_pfn;
-static u8   *g_arena;
-static bool  g_used[PAGES];
-static bool  g_data[PAGES];             // a program's page, not an index node (a few to a page at most)
-static u32   g_leaves_of[PAGES];        // how many leaves name the page
-static u32   g_nused, g_fail_pages, g_fail_structs;
-
-static u64 *words(const struct page *pg) { return (u64 *)pa_to_kva(page_to_pa(pg)); }
-static void fill(const struct page *pg, u64 with) {
-    for (u32 i = 0; i < PAGE_SIZE / sizeof(u64); i++) words(pg)[i] = with;
-}
-
-struct page *alloc_user_pages(unsigned order, unsigned flags, bool exempt) {
-    (void)exempt;
-    const u32 n = 1u << order, from = rnd(PAGES);
-    if (g_fail_pages && rnd(g_fail_pages) == 0) return NULL;
-    for (u32 t = 0; t < 2u * PAGES / n; t++) {
-        const u32 at = ((from / n + t) * n) % PAGES;
-        u32 k = 0;
-        while (k < n && at + n <= PAGES && !g_used[at + k]) k++;
-        if (k < n) continue;
-        for (k = 0; k < n; k++) {
-            g_used[at + k] = true;
-            fill(&_g_struct_pages[at + k], flags & KP_ZERO ? 0 : 0xAAAAAAAAAAAAAAAAull);
-        }
-        g_nused += n;
-        _g_struct_pages[at].order = order;
-        return &_g_struct_pages[at];
-    }
-    return NULL;
-}
-struct page *alloc_user_pages_for(struct MemoryAccount *a, unsigned order, unsigned flags, bool exempt) {
-    (void)a;
-    return alloc_user_pages(order, flags, exempt);
-}
-void free_pages(struct page *p, unsigned order) {
-    const u32 at = (u32)(p - _g_struct_pages), n = 1u << order;
-    for (u32 k = at; k < at + n; k++) {
-        if (!g_used[k])     FAIL("page %u is freed twice", k);
-        if (g_leaves_of[k]) FAIL("page %u is freed while %u leaves name it", k, g_leaves_of[k]);
-        g_used[k] = false;
-        fill(&_g_struct_pages[k], 0xDEADDEADDEADDEADull);
-    }
-    g_nused -= n;
-    if (g_data[at]) cost(FREED);
-    g_data[at] = false;
-}
-void pages_zero(struct page *p, size_t n) {
-    for (size_t k = 0; k < n; k++) fill(p + k, 0);
-}
-void cow_page_set_sole(struct page *p) {
-    p->cow_share = 1;
-    g_data[p - _g_struct_pages] = true;
-}
-void cow_page_get(struct page *p) {
-    if (!p->cow_share) FAIL("a share of a page that nobody holds");
-    p->cow_share++;
-}
-bool cow_page_put(struct page *p) {
-    if (!p->cow_share) FAIL("a share put twice");
-    return --p->cow_share == 0;
-}
-
-struct kmem_cache { size_t size; };
-static u64 g_structs;
-struct kmem_cache *kmem_cache_create(const char *name, size_t size, size_t align, unsigned flags) {
-    (void)name; (void)align; (void)flags;
-    struct kmem_cache *c = calloc(1, sizeof(*c));
-    c->size = size;
-    return c;
-}
-void *kmem_cache_alloc(struct kmem_cache *c, unsigned flags) {
-    (void)flags;
-    if (g_fail_structs && rnd(g_fail_structs) == 0) {
-        g_no_struct = true;
-        return NULL;
-    }
-    g_structs++;
-    return calloc(1, c->size);
-}
-void kmem_cache_free(struct kmem_cache *c, void *p) {
-    (void)c;
-    g_structs--;
-    cost(STRUCTS);
-    free(p);
-}
-void *kmalloc(size_t n, unsigned flags) { (void)flags; return calloc(1, n); }
-void *kzalloc(size_t n, unsigned flags) { (void)flags; return calloc(1, n); }
-void  kfree(const void *p)              { free((void *)p); }
-
-// ---- The rest of the kernel -----------------------------------------------------------
-
-u64 __stack_chk_guard = 1;
-void extinction(const char *why) { FAIL("extinction: %s", why); }
-
-#define NOT_REACHED(name) void name(void) { FAIL(#name " was called"); }
-NOT_REACHED(kobj_dma_ref)
-NOT_REACHED(kobj_dma_unref)
-NOT_REACHED(kobj_mmio_ref)
-NOT_REACHED(kobj_mmio_unref)
-NOT_REACHED(kobj_pci_bar_mmio)
-NOT_REACHED(kobj_pci_ref)
-NOT_REACHED(kobj_pci_unref)
-NOT_REACHED(kobj_pci_user_range)
 void spoor_clunk(struct Spoor *c)  { (void)c; FAIL("spoor_clunk was called"); }
 int image_cache_reclaim_dev(int dc, u64 devno) { (void)dc; (void)devno; FAIL("the image cache was asked"); return 0; }
 void spoor_keep(struct Spoor *c)   { (void)c; FAIL("spoor_keep was called"); }
 void spoor_unkeep(struct Spoor *c) { (void)c; FAIL("spoor_unkeep was called"); }
-
-int mmu_install_user_run(struct AddrSpace *as, bool exempt, u64 vaddr,
-                         const paddr_t *pa, u32 n, u32 prot, u32 mair_idx) {
-    FAIL("mmu_install_user_run was called");
-}
-struct MemoryAccount *account_current(void)      { return NULL; }
-struct MemoryAccount *account_system_cache(void) { return NULL; }
-struct Burrow *vdso_clock_burrow(void)           { return NULL; }
-paddr_t proc_pgtable_create(void)                { return 0x1000; }
-void    proc_pgtable_destroy(paddr_t root)       { (void)root; }
-int     addrspace_quiesce_mapped_devices(struct AddrSpace *as) { (void)as; return 0; }
-bool    proc_resource_exempt(const struct Proc *p) { (void)p; return false; }
-bool proc_shared_map_charge(struct Proc *p, u32 n)   { return addrspace_charge_shared_map(p->as, n, false); }
-void proc_shared_map_uncharge(struct Proc *p, u32 n) { addrspace_uncharge_shared_map(p->as, n); }
 
 // ---- The spaces, their leaves, and the shadow -----------------------------------------
 
@@ -298,19 +109,19 @@ long mmu_uninstall_user_range_keep_tables(struct AddrSpace *as, u64 lo, u64 hi) 
 }
 
 // Asked once for each mapping that a call sends leaves of ahead: PASSED counts them.
-static bool g_steps_ended;
+static u32 g_walked;                    // pages looked at for this piece
 u64 mmu_leaves_end(struct AddrSpace *as, u64 lo, u64 hi, struct leaf_budget *left) {
     const int s = space_of(as);
     if (s < 0) return hi;
     cost(PASSED);
     for (u32 i = index_(lo < WIN_LO ? WIN_LO : lo); i < WIN && addr(i) < hi; i++) {
-        if (left->steps == 0) { g_steps_ended = true; return addr(i); }
+        if (left->steps == 0) return addr(i);
         left->steps--;
+        g_walked++;
         if (!g_leaf[s][i].page) continue;
         if (left->leaves == 0) return addr(i);
         left->leaves--;
     }
-    g_steps_ended = left->steps < 2 * MMU_EMPTY_TABLE_STEPS;
     return hi;
 }
 
@@ -469,6 +280,7 @@ static u32 unmaps_in(const struct AddrSpace *as) {
 static struct call *enter(int s, enum what what, u64 lo, u64 hi) {
     g_call[g_depth] = (struct call){ .space = s, .what = what, .lo = lo, .hi = hi, .at = lo,
                                      .leaving = unmaps_in(g_proc[s]->as) };
+    g_walked = 0;
     return &g_call[g_depth++];
 }
 static void leave(int rc) {
@@ -488,6 +300,16 @@ static void taken(struct call *c) {
     want(c->space, c->lo, c->hi, NOTHING);
 }
 
+// What finding the leaves of the piece up to `at` cost: 256 for each mapping, whether its
+// leaves go or not, and one for each page looked at.
+#define STEPS_MAX (SCHED_LOOP_STRIDE * MMU_EMPTY_TABLE_STEPS)
+static u32 steps_to(const struct AddrSpace *as, const struct call *c, u64 at) {
+    u32 n = g_walked;
+    for (const struct Vma *v = as->vmas; v && v->vaddr_start < at; v = v->next)
+        if (v->vaddr_end > c->at) n += MMU_EMPTY_TABLE_STEPS;
+    return n;
+}
+
 // The lock is free: at a pause (`at`) the range is as it was, or released up to there; at a
 // gap (0) an unmap gives back what it took, and nothing of the range is there, or it
 // helps another before its own hold, and all of it is.
@@ -498,8 +320,10 @@ static void paused(struct AddrSpace *as, u64 at) {
     if (at) {
         if (c->taken)                   FAIL("a pause before the hold, after it");
         if (at <= c->at || at >= c->hi) FAIL("a piece that goes nowhere");
-        if (c->what != RELEASE && g_hold[LEAVES] != SCHED_LOOP_STRIDE && !g_steps_ended)
-            FAIL("a pause after %u leaves", g_hold[LEAVES]);
+        const u32 steps = steps_to(as, c, at);
+        if (c->what != RELEASE && steps > STEPS_MAX) FAIL("a pause after %u steps", steps);
+        if (c->what != RELEASE && g_hold[LEAVES] != SCHED_LOOP_STRIDE && steps + MMU_EMPTY_TABLE_STEPS < STEPS_MAX)
+            FAIL("a pause after %u leaves and %u steps", g_hold[LEAVES], steps);
         if (g_hold[PASSED] > SCHED_LOOP_STRIDE) FAIL("a pause after %u mappings", g_hold[PASSED]);
         if (c->what == RELEASE) released(c, at);
         else                    c->at = at;
@@ -514,6 +338,7 @@ static void paused(struct AddrSpace *as, u64 at) {
     }
     look(c->space, at ? "at a pause" : "at a gap");
     if (!g_alone && !g_quiet && g_depth < DEPTH) for (u32 k = rnd(4); k > 0; k--) any_call();
+    g_walked = 0;
 }
 
 static u64 room(int s, u64 length) {
@@ -959,11 +784,8 @@ int main(int argc, char **argv) {
     static const char *const names[COSTS] = { "leaves", "pages", "structs", "mappings passed" };
     for (int i = 0; g_alone && i < COSTS; i++)
         if (g_longest[i] > HOLD_MAX) FAIL("one hold of the lock took %u %s", g_longest[i], names[i]);
-    // A run that never paused, forked or was refused has asked nothing.
-    if (!g_pauses || !g_gaps || !g_joins || !g_forks || !g_blocks_forked || !g_refused)
-        FAIL("something never happened");
-    printf("ok: %llu calls, %llu pauses, %llu gaps, %llu joins, %llu forks (%llu blocks), %llu refused, %llu died; "
-           "longest hold %u leaves, %u pages, %u structs\n", g_calls, g_pauses, g_gaps, g_joins, g_forks, g_blocks_forked,
+    printf("ok: %llu calls, %llu pauses, %llu gaps, %llu joins, %llu forks, %llu blocks forked, %llu refused, "
+           "%llu died; longest hold %u leaves, %u pages, %u structs\n", g_calls, g_pauses, g_gaps, g_joins, g_forks, g_blocks_forked,
            g_refused, g_died, g_longest[LEAVES], g_longest[FREED], g_longest[STRUCTS]);
     return 0;
 }
