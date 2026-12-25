@@ -8321,15 +8321,16 @@ static s64 mmap_fixed_file_body(struct Proc *p, struct Spoor *sp, u64 addr,
     // whose Burrow may be a FILE image held only by that mapping, {h:0,m:1} (a
     // private image, vote 114 -- every unlatched 9P file -- or a cache bypass)
     // whose free reaches a possibly-sleeping spoor_clunk. burrow_map_fixed hands
-    // that dead Burrow back via `fx_free` instead of freeing it under as->lock;
+    // that dead Burrow back via `gone` instead of freeing it under as->lock;
     // we free it here, past the unlock (the F1 deferred-free pattern).
-    struct Burrow *fx_free = NULL;
-    int rc = burrow_release_ahead(p, addr, length, 1);
-    spin_lock(&p->as->lock);
-    if (rc == 0)
-        rc = burrow_map_fixed(p, b, addr, (size_t)length, prot, /*offset=*/0, &fx_free);
-    spin_unlock(&p->as->lock);
-    if (fx_free) burrow_free_deferred(fx_free);
+    struct vma_gone gone = { 0 };
+    int rc = burrow_leaves_ahead(p, addr, length);
+    if (rc == 0) {
+        spin_lock(&p->as->lock);
+        rc = burrow_map_fixed(p, b, addr, (size_t)length, prot, /*offset=*/0, &gone);
+        spin_unlock(&p->as->lock);
+        burrow_gone_end(p->as, &gone);
+    }
     // OUTSIDE the lock, unlike the D-3a arm (task #193): the mapping holds the
     // Burrow alive on success, and on failure this is the last ref and dropping
     // it can reach the allocator.
@@ -8370,25 +8371,26 @@ s64 sys_mmap_fixed_anon_core(struct Proc *p, u64 addr, u64 length_raw, u32 pr,
     // D-3c re-audit F5: even the anon arm can replace an existing FILE mapping
     // (the old VMA at `addr` need not be anon), so the replaced Burrows are
     // deferred and freed past the unlock exactly as the file arm does.
-    struct Burrow *fx_free = NULL;
-    int rc = burrow_release_ahead(p, addr, length, 1);
-    spin_lock(&p->as->lock);
-    if (rc == 0)
-        rc = burrow_map_fixed(p, b, addr, (size_t)length, prot, /*offset=*/0, &fx_free);
+    struct vma_gone gone = { 0 };
+    int rc = burrow_leaves_ahead(p, addr, length);
     if (rc == 0) {
-        // B-1a: an anonymous mint's ceiling is RW whatever prot it starts at --
-        // a FIXED PROT_NONE window (a guard, or a reservation ldso will raise)
-        // is admitted now that the raise exists, and it must be raisable --
-        // unless the caller lowered it (the read-only /dev/zero rule).
-        struct Vma *nv = vma_lookup(p, addr);
-        if (nv) vma_set_prot_max(nv, ceiling);
-        // In the same hold, as lazy_reserve_core drops its own: the mapping
-        // holds the Burrow, so this drop cannot free it.
-        burrow_unref(b);
-        b = NULL;
+        spin_lock(&p->as->lock);
+        rc = burrow_map_fixed(p, b, addr, (size_t)length, prot, /*offset=*/0, &gone);
+        if (rc == 0) {
+            // B-1a: an anonymous mint's ceiling is RW whatever prot it starts at --
+            // a FIXED PROT_NONE window (a guard, or a reservation ldso will raise)
+            // is admitted now that the raise exists, and it must be raisable --
+            // unless the caller lowered it (the read-only /dev/zero rule).
+            struct Vma *nv = vma_lookup(p, addr);
+            if (nv) vma_set_prot_max(nv, ceiling);
+            // In the same hold, as lazy_reserve_core drops its own: the mapping
+            // holds the Burrow, so this drop cannot free it.
+            burrow_unref(b);
+            b = NULL;
+        }
+        spin_unlock(&p->as->lock);
+        burrow_gone_end(p->as, &gone);
     }
-    spin_unlock(&p->as->lock);
-    if (fx_free) burrow_free_deferred(fx_free);
     if (b) burrow_unref(b);                          // refused: the last ref
     if (rc != 0)                                     return (s64)rc;   // the surgery's -T_E_* (B-1a')
     return (s64)addr;
@@ -9094,7 +9096,7 @@ s64 sys_jit_destroy_for_proc(struct Proc *p, u64 writer_va) {
         if (at + step >= length) break;
         (void)vma_uninstall_range_in(p->as, x->vaddr_start + at, x->vaddr_start + at + step);
         (void)vma_uninstall_range_in(p->as, writer_va + at, writer_va + at + step);
-        if (burrow_piece_pause(p->as, writer_va + at + step, NULL)) return -T_E_IO;
+        if (burrow_piece_pause(p->as, writer_va + at + step)) return -T_E_IO;
     }
 
     // B-2a: what this space paid for the region is its FOOTPRINT -- each page
@@ -9114,12 +9116,13 @@ s64 sys_jit_destroy_for_proc(struct Proc *p, u64 writer_va) {
     // complete region" true even mid-teardown.
     int rc_x = x ? burrow_unmap(p, x->vaddr_start, length) : 0;
     int rc_w = burrow_unmap(p, writer_va, length);
+    spin_unlock(&p->as->lock);
+    // Refunded when the pages are back and not before: the free gives the CPU away.
+    burrow_unref(b);
     // Both unmaps or nothing: a surviving alias still maps the region, and the
     // charge stays with it for the retry or for exit to settle.
     if (rc_x == 0 && rc_w == 0 && paid)
         proc_page_uncharge(p, paid);
-    spin_unlock(&p->as->lock);
-    burrow_unref(b);
 
     return (rc_x == 0 && rc_w == 0) ? 0 : -T_E_INVAL;
 }

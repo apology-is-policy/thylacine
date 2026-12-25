@@ -361,18 +361,42 @@ void vma_drain(struct Proc *p);
 // Burrows whose last mapping went, for the caller to hand to
 // burrow_free_deferred AFTER the unlock (a FILE Burrow's free may sleep).
 //
-// CALLER MUST HOLD as->lock. What a range holds is the program's choice, so a syscall
-// calls it a piece at a time (burrow_detach_range), or has burrow_release_ahead leave it
-// little to release.
+// CALLER MUST HOLD as->lock. The whole release is in that hold, so this form is for a
+// range the caller knows to be short; a program's own range goes through vma_unmap_in.
 int vma_detach_range_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
                         u64 vaddr, u64 length, u32 extra_vmas,
                         struct Burrow **out_dead);
 
-// Phase 1 alone: what that call would answer now, 0 or its refusal, with a struct for
-// the caller's own mapping asked for too if it has one to insert. Changes nothing.
-// Caller holds as->lock.
-int vma_detach_refusal_in(struct AddrSpace *as, bool exempt, u64 vaddr, u64 length,
-                          u32 extra_vmas);
+// What an unmap took from its addresses and has still to give back. It lives with the
+// call, which does not return before burrow_gone_end has emptied it.
+struct vma_gone {
+    struct Burrow   *dead;      // whose last mapping went: burrow_free_deferred
+    struct Vma      *leaving;   // mappings in no list of the space, linked by `next`
+    struct vma_gone *next;      // AddrSpace.leaving
+    bool             settles;   // the detach had a payer
+    bool             linked;    // in AddrSpace.leaving: set by the unmap, cleared by the call
+};
+
+// The same detach for a range of any length: one hold decides, takes the range from its
+// addresses and re-shapes, all as above, but releases SCHED_LOOP_STRIDE pages at most. A
+// mapping past that leaves the list as it is, with its pages, its charge and its hold on
+// the Burrow; a mapping the range cuts leaves in part, as a mapping of its own. So
+// NoOrphan holds with `leaving` counted among the mappings (capacity.tla, Unmap and
+// ReleaseLeft), and two calls have to know of it:
+//   - the anonymous merge, which would map the slots of a page that is leaving, extends no
+//     Burrow that has more mappings than the list shows (burrow_lazy_extend);
+//   - a fork copies whole Burrows, so it finishes what is leaving first
+//     (burrow_leaving_finish_in).
+// With no struct for a part, that part is released in the hold. A shared-in mapping is
+// never left: its sharer's teardown looks for it in the list or not at all.
+//
+// *out is written on every path. Caller holds as->lock, then calls burrow_gone_end.
+int vma_unmap_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
+                 u64 vaddr, u64 length, struct vma_gone *out);
+
+// Releases SCHED_LOOP_STRIDE pages of what is leaving, a mapping with none counting for
+// one. False when nothing is left. Caller holds as->lock, and frees *dead after it.
+bool vma_leaving_piece_in(struct AddrSpace *as, struct vma_gone *gone, struct Burrow **dead);
 
 // DISTRO D-3b / B-1a': place a mapping at a CHOSEN address over whatever is
 // there. The MAP_FIXED primitive: musl's map_library reserves a whole-span
@@ -395,6 +419,13 @@ int vma_replace_range_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
                          u64 vaddr, u64 length,
                          struct Burrow *nb, u32 prot, u64 nb_offset,
                          struct Burrow **out_free);
+
+// The same over a range of any length (vma_unmap_in): what was there may be leaving still
+// when the new mapping stands.
+int vma_replace_gone_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
+                        u64 vaddr, u64 length,
+                        struct Burrow *nb, u32 prot, u64 nb_offset,
+                        struct vma_gone *out);
 
 // LINEAGE L-2: the same four operations, addressed by AddrSpace instead of by
 // Proc. The Proc-taking forms above are thin wrappers over these -- they resolve
@@ -462,6 +493,10 @@ bool vma_range_is_mapped_in(struct AddrSpace *as, u64 lo, u64 hi);
 // mapping of a private image (VMA_FLAG_PAYER) refunds no leaf: none was
 // charged (vote 118).
 long vma_uninstall_range_in(struct AddrSpace *as, u64 lo, u64 hi);
+
+// The part of that which is `v`'s, for a caller that walks the range itself: a walk from
+// the head for each mapping would be quadratic under the lock.
+long vma_uninstall_one_in(struct AddrSpace *as, const struct Vma *v, u64 lo, u64 hi);
 
 // The space has paid for the whole eager block that the mapping at `vaddr` names.
 // CALLER holds as->lock, or a space nobody else has.

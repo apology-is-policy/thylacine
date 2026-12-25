@@ -178,7 +178,7 @@ static void addrspace_lifetime_put(struct AddrSpace *as) {
     // Final descriptor lifetime reference. Ordinary mappings were drained by
     // the final owner in addrspace_destroy; kernel pins do not extend mapping
     // ownership. Only local page-table storage remains to destroy here.
-    if (as->vmas || as->keyed)
+    if (as->vmas || as->keyed || as->leaving)
         extinction("AddrSpace final lifetime drop before mapping drain");
     if (as->private_rings) extinction("AddrSpace final lifetime drop with private rings");
 
@@ -473,6 +473,7 @@ struct AddrSpace *addrspace_clone(struct AddrSpace *src, bool exempt) {
     // src->lock across all three phases: a peer thread of the forking Proc can be
     // in userland_demand_page right now, and it holds exactly this lock.
     spin_lock(&src->lock);
+    burrow_leaving_finish_in(src);
 
     // PHASE 1 -- drop the parent's own installed PTEs for every COW range, BEFORE
     // anything is shared. They are WRITABLE (the VMA is), so leaving one in place

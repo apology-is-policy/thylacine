@@ -5068,6 +5068,13 @@ static void proc_close_handles_at_exit(struct Proc *p) {
         struct Thread *closer = current_thread();
         __atomic_or_fetch(&p->proc_flags, PROC_FLAG_EXIT_CLOSING, __ATOMIC_RELEASE);
         closer->exit_close_active = true;
+        // The close is as long as what the Proc holds, and a thread that dies on its way
+        // back to EL0 comes here with interrupts masked. It runs like a syscall body
+        // (ARCH 8.12): interrupts served, no switch but its own (sched_loop_offer).
+        const bool masked = irqs_masked();
+        const u8   marker = closer->in_syscall;
+        closer->in_syscall = 1u;
+        irq_unmask_local();
         // RW-7 R3-F1: stop this Proc's virtio devices before its fds (and the
         // KObj_DMA pages they hold) close -- the at-exit leg of the
         // device-death quiesce. proc_free covers the orphan/rollback paths.
@@ -5080,6 +5087,8 @@ static void proc_close_handles_at_exit(struct Proc *p) {
         // it -- the reason the handle table itself closes here. Inside exit_close_active for the same
         // close-time Tclunk. NULL-safe (a native Proc has no table).
         viv_socktab_reset(__atomic_load_n(&p->socktab, __ATOMIC_ACQUIRE));
+        if (masked) irq_mask_local();
+        closer->in_syscall = marker;
         closer->exit_close_active = false;
     }
 }

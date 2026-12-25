@@ -1021,8 +1021,7 @@ struct AddrSpace *burrow_payer_for_test(struct Burrow *v) {
 //   - ANON: pages==NULL indicates already-freed → extinct.
 //   - MMIO: kobj_mmio==NULL indicates already-freed → extinct.
 //   - DMA:  kobj_dma==NULL indicates already-freed → extinct.
-static void burrow_free_internal(struct Burrow *v) {
-    size_t put = 0;
+static void burrow_free_counted(struct Burrow *v, size_t *put) {
     if (v->magic != VMO_MAGIC)
         extinction("burrow_free_internal of corrupted BURROW");
     if (v->handle_count != 0)
@@ -1099,7 +1098,7 @@ static void burrow_free_internal(struct Burrow *v) {
         if (v->payer_record)
             burrow_payer_release(v);
         if (pagemap_live(&v->pm))
-            pagemap_destroy(&v->pm, file_put_page, &put);
+            pagemap_destroy(&v->pm, file_put_page, put);
         if (v->spoor_kept) spoor_unkeep(v->spoor);
         else               spoor_clunk(v->spoor);
         v->spoor = NULL;
@@ -1136,7 +1135,7 @@ static void burrow_free_internal(struct Burrow *v) {
         // is why every unmapping path releases its slots before the Burrow can
         // reach here (specs/capacity.tla, NoOrphan): a Burrow freed through a
         // detach arrives empty.
-        pagemap_destroy(&v->pm, lazy_put_page, &put);
+        pagemap_destroy(&v->pm, lazy_put_page, put);
         break;
     case BURROW_TYPE_ANON_SHARED:
         // Votes 117 + 119: the last mapping in any space is gone, so the
@@ -1151,14 +1150,14 @@ static void burrow_free_internal(struct Burrow *v) {
             extinction("burrow_free_internal(ANON_SHARED) with the pagemap already destroyed (double-free)");
         if (v->payer_record)
             burrow_payer_release(v);
-        pagemap_destroy(&v->pm, file_put_page, &put);
+        pagemap_destroy(&v->pm, file_put_page, put);
         break;
     case BURROW_TYPE_WATERHOLE:
         // The last handle and the last mapping are gone, in every process (I-7).
         // Whoever was counted for it was counted by its handles and its mappings.
         if (!pagemap_live(&v->pm))
             extinction("burrow_free_internal(WATERHOLE) with the pagemap already destroyed (double-free)");
-        pagemap_destroy(&v->pm, file_put_page, &put);
+        pagemap_destroy(&v->pm, file_put_page, put);
         break;
     case BURROW_TYPE_INVALID:
     default:
@@ -1176,6 +1175,10 @@ static void burrow_free_internal(struct Burrow *v) {
 
     kmem_cache_free(g_vmo_cache, v);
     g_vmo_destroyed++;
+}
+static void burrow_free_internal(struct Burrow *v) {
+    size_t put = 0;
+    burrow_free_counted(v, &put);
 }
 
 // =============================================================================
@@ -1321,13 +1324,16 @@ void burrow_release_mapping(struct Burrow *v) { (void)burrow_release_mapping_fre
 // a point where NO lock is held, so a sleeping teardown is legal. The {0,0}
 // state was established under v->lock by burrow_release_mapping_settled_deferred
 // and nothing else can reach the Burrow, so no re-check is needed.
+// One count for the chain, a Burrow counting for a page: many small ones are as long.
 void burrow_free_deferred(struct Burrow *v) {
+    size_t put = 0;
     while (v) {
         if (v->magic != VMO_MAGIC)
             extinction("burrow_free_deferred of corrupted BURROW (double free?)");
         struct Burrow *n = v->deferred_free_next;
         v->deferred_free_next = NULL;
-        burrow_free_internal(v);
+        burrow_free_counted(v, &put);
+        sched_loop_offer(put++);
         v = n;
     }
 }
@@ -1522,33 +1528,16 @@ int burrow_map_in(struct AddrSpace *as, bool exempt, struct Burrow *v,
 // before its first release, which is the same hardware argument (a PTE resolves
 // without as->lock, so it must be gone before the page or mapping it justified)
 // with no wasted teardown.
-static int burrow_map_fixed_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
-                               struct Burrow *v, u64 vaddr, size_t length, u32 prot,
-                               u64 burrow_offset, struct Burrow **out_free) {
-    // F7 (re-audit round 3): out_free MANDATORY -- a NULL would leak the replaced
-    // Burrows (vma_free_deferred does not free). Fail loud at entry, F6 parity.
-    if (!out_free) extinction("burrow_map_fixed_in without out_free (would leak the replaced Burrow)");
-    *out_free = NULL;
-    if (!as || !v)                      return -(int)T_E_INVAL;
-    if (length == 0)                    return -(int)T_E_INVAL;
-    if (vaddr  & (PAGE_SIZE - 1))       return -(int)T_E_INVAL;
-    if (length & (PAGE_SIZE - 1))       return -(int)T_E_INVAL;
+int burrow_map_fixed(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length,
+                     u32 prot, u64 burrow_offset, struct vma_gone *gone) {
+    // F7 (re-audit round 3): mandatory -- a NULL would leak the replaced Burrows. Fail loud.
+    if (!gone) extinction("burrow_map_fixed without gone (would leak the replaced Burrow)");
+    *gone = (struct vma_gone){ 0 };
+    if (!p || !p->as || !v)             return -(int)T_E_INVAL;
     if (vaddr + length < vaddr)         return -(int)T_E_INVAL;
     if (vaddr + length > USER_VA_TOP)   return -(int)T_E_INVAL;
-
-    return vma_replace_range_in(as, exempt, payer, vaddr, (u64)length,
-                                v, prot, burrow_offset, out_free);
-}
-
-int burrow_map_fixed(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length,
-                     u32 prot, u64 burrow_offset, struct Burrow **out_free) {
-    // F7 (re-audit round 3): out_free MANDATORY (F6 parity; a NULL leaks the
-    // replaced Burrow). Fail loud at the first entry rather than deep in the surgery.
-    if (!out_free) extinction("burrow_map_fixed without out_free (would leak the replaced Burrow)");
-    *out_free = NULL;
-    if (!p)                             return -(int)T_E_INVAL;
-    return burrow_map_fixed_in(p->as, proc_resource_exempt(p), p, v, vaddr, length,
-                               prot, burrow_offset, out_free);
+    return vma_replace_gone_in(p->as, proc_resource_exempt(p), p, vaddr, (u64)length,
+                               v, prot, burrow_offset, gone);
 }
 
 // Decides a protect and changes nothing: a refusal, 0 to go on, 1 for nothing to do.
@@ -1738,15 +1727,21 @@ static bool lazy_release_admits(const struct Vma *v) {
 // reservation costs nothing and may be the whole window, so a release must
 // cost what was touched, not what was reserved -- the same bound
 // mmu_uninstall_user_range keeps for the PTEs (the B-1a audit's F2 shape).
-u32 burrow_release_lazy_range_in(struct AddrSpace *as, const struct Vma *v,
-                                 u64 lo, u64 hi) {
+u32 burrow_release_lazy_some_in(struct AddrSpace *as, const struct Vma *v,
+                                u64 lo, u64 hi, size_t most, u64 *stop) {
+    *stop = hi;
     if (!as || !lazy_release_admits(v))              return 0;
     if (lo < v->vaddr_start || hi > v->vaddr_end)     return 0;
     struct Burrow *b = v->burrow;
     u32 freed = 0;
-    size_t slot    = (size_t)((v->burrow_offset + (lo - v->vaddr_start)) / PAGE_SIZE);
+    const size_t lo_slot = (size_t)((v->burrow_offset + (lo - v->vaddr_start)) / PAGE_SIZE);
+    size_t slot    = lo_slot;
     size_t hi_slot = slot + (size_t)((hi - lo) / PAGE_SIZE);
     while (slot < hi_slot) {
+        if (freed == most) {
+            *stop = lo + (u64)(slot - lo_slot) * PAGE_SIZE;
+            break;
+        }
         struct page *pg = NULL;
         struct page *nodes[PAGEMAP_MAX_DEPTH];
         u32 nnodes = 0;
@@ -1767,54 +1762,66 @@ u32 burrow_release_lazy_range_in(struct AddrSpace *as, const struct Vma *v,
     return freed;
 }
 
-// What a release in pieces does to a mapping, and to which.
-enum release_kind {
-    RELEASE_DECOMMIT,   // plain lazy memory gives its pages back
-    RELEASE_DONTNEED,   // madvise(MADV_DONTNEED): shared anonymous memory (votes 117 +
-                        // 119) as well, whose pages are only unmapped -- they stay in the
-                        // Burrow, so the next touch reads what is there, as Linux's zap
-                        // over shmem does
-    RELEASE_AHEAD,      // of a detach: files and eager blocks as well, only unmapped
-};
-static bool release_admits(const struct Vma *v, enum release_kind kind) {
-    if (lazy_release_admits(v))                             return true;
-    if (kind == RELEASE_DECOMMIT)                           return false;
-    if (!v || !v->burrow || v->burrow->magic != VMO_MAGIC)  return false;
-    if (v->flags & VMA_FLAG_SHARED_IN)                      return false;
-    if (v->burrow->type == BURROW_TYPE_ANON_SHARED)         return true;
-    return kind == RELEASE_AHEAD && (v->burrow->type == BURROW_TYPE_FILE ||
-                                     v->burrow->type == BURROW_TYPE_ANON);
+u32 burrow_release_lazy_range_in(struct AddrSpace *as, const struct Vma *v, u64 lo, u64 hi) {
+    u64 stop;
+    return burrow_release_lazy_some_in(as, v, lo, hi, SIZE_MAX, &stop);
+}
+
+// Whether madvise releases what `v` holds: its pages if it is plain lazy memory, and with
+// `shared` (MADV_DONTNEED; votes 117 + 119) the leaves of shared anonymous memory, whose
+// pages stay in the Burrow, so the next touch reads what is there, as Linux's zap over
+// shmem does.
+static bool advise_admits(const struct Vma *v, bool shared) {
+    if (lazy_release_admits(v)) return true;
+    return shared && v && v->burrow && v->burrow->magic == VMO_MAGIC &&
+           !(v->flags & VMA_FLAG_SHARED_IN) && v->burrow->type == BURROW_TYPE_ANON_SHARED;
 }
 
 // Whether an advice applies to all of [vaddr, end): contiguous cover by mappings it
 // admits, nothing else. The two refusals carry Linux's madvise errnos (B-1b): a hole
 // is ENOMEM, a mapping the release cannot apply to is EINVAL. One scan from the head,
 // then successors (the B-1a audit's F2 shape).
-static int advise_admits_in(struct AddrSpace *as, u64 vaddr, u64 end, enum release_kind kind) {
+static int advise_admits_in(struct AddrSpace *as, u64 vaddr, u64 end, bool shared) {
     u64 cur = vaddr;
     for (struct Vma *v = vma_next_overlap_in(as, vaddr, end);
          v && v->vaddr_start < end; v = v->next) {
         if (v->vaddr_start > cur)          return -(int)T_E_NOMEM;   // a hole
-        if (!release_admits(v, kind))      return -(int)T_E_INVAL;   // not ours to release
+        if (!advise_admits(v, shared))     return -(int)T_E_INVAL;   // not ours to release
         cur = v->vaddr_end;
     }
     return cur < end ? -(int)T_E_NOMEM : 0;                          // a hole at the tail
 }
 
+// Whether a leaf of `v` that is taken out comes back by itself: the next touch faults and
+// finds the page where it was. A shared-in mapping's need not (a waterhole's are all put
+// in when it is mapped), nor a device's.
+static bool leaves_return(const struct Vma *v) {
+    if (!v->burrow || v->burrow->magic != VMO_MAGIC || (v->flags & VMA_FLAG_SHARED_IN)) return false;
+    switch (v->burrow->type) {
+    case BURROW_TYPE_ANON:
+    case BURROW_TYPE_ANON_LAZY:
+    case BURROW_TYPE_ANON_SHARED:
+    case BURROW_TYPE_FILE:
+        return true;
+    default:
+        return false;
+    }
+}
+
 // Where a piece of the work on [at, end) ends: SCHED_LOOP_STRIDE resident pages on, a
-// mapping with none counting for one and an eager block, which has no pagemap, all
-// resident. A mapping shared in is never cut (its sharer's teardown matches the span).
-// Caller holds as->lock.
-static u64 piece_end_in(struct AddrSpace *as, u64 at, u64 end) {
-    if (end - at <= (u64)SCHED_LOOP_STRIDE * PAGE_SIZE) return end;
+// mapping with none, or with leaves that stay, counting for one, and an eager block, which
+// has no pagemap, all resident. *first is the lowest mapping there, so that a piece costs
+// one walk from the head. Caller holds as->lock.
+static u64 piece_end_in(struct AddrSpace *as, u64 at, u64 end, struct Vma **first) {
+    struct Vma *v = *first = vma_next_overlap_in(as, at, end);
+    if (at < end && end - at <= (u64)SCHED_LOOP_STRIDE * PAGE_SIZE) return end;
     size_t left = SCHED_LOOP_STRIDE;
-    for (struct Vma *v = vma_next_overlap_in(as, at, end);
-         v && v->vaddr_start < end; v = v->next) {
+    for (; v && v->vaddr_start < end; v = v->next) {
         if (left == 0) return at;
         const u64 lo = v->vaddr_start > at  ? v->vaddr_start : at;
         const u64 hi = v->vaddr_end   < end ? v->vaddr_end   : end;
         size_t n = 0;
-        if (release_admits(v, RELEASE_AHEAD)) {
+        if (leaves_return(v)) {
             struct Burrow *b = v->burrow;
             const size_t slot = (size_t)((v->burrow_offset + (lo - v->vaddr_start)) / PAGE_SIZE);
             const size_t stop = slot + (size_t)((hi - lo) / PAGE_SIZE);
@@ -1842,20 +1849,44 @@ static void (*piece_pause_hook)(struct AddrSpace *, u64);
 void burrow_piece_pause_hook_for_test(void (*hook)(struct AddrSpace *, u64)) {
     __atomic_store_n(&piece_pause_hook, hook, __ATOMIC_RELEASE);
 }
-#endif
-
-bool burrow_piece_pause(struct AddrSpace *as, u64 at, struct Burrow *dead) {
-    spin_unlock(&as->lock);
-    burrow_free_deferred(dead);
-#ifdef KERNEL_TESTS
+static void piece_gap(struct AddrSpace *as, u64 at) {
     void (*hook)(struct AddrSpace *, u64) = __atomic_load_n(&piece_pause_hook, __ATOMIC_ACQUIRE);
     if (hook) hook(as, at);
+}
 #else
-    (void)at;
+static inline void piece_gap(struct AddrSpace *as, u64 at) { (void)as; (void)at; }
 #endif
+
+bool burrow_piece_pause(struct AddrSpace *as, u64 at) {
+    spin_unlock(&as->lock);
+    piece_gap(as, at);
     if (sched_loop_pause(SCHED_LOOP_STRIDE - 1u)) return true;
     spin_lock(&as->lock);
     return false;
+}
+
+// Takes the leaves of all but the last piece of [at, end) out, ahead of a call that needs
+// them gone in one hold. Nobody sees it: a touch puts a leaf back, and that hold takes
+// what it finds. Called with as->lock held. True for a thread that is to die, and then the
+// lock is free.
+static bool leaves_ahead(struct AddrSpace *as, u64 at, u64 end) {
+    for (;;) {
+        struct Vma *first;
+        const u64 upto = piece_end_in(as, at, end, &first);
+        if (upto >= end) return false;
+        for (struct Vma *v = first; v && v->vaddr_start < upto; v = v->next)
+            if (leaves_return(v)) (void)vma_uninstall_one_in(as, v, at, upto);
+        if (burrow_piece_pause(as, upto)) return true;
+        at = upto;
+    }
+}
+
+int burrow_leaves_ahead(struct Proc *p, u64 vaddr, u64 length) {
+    if (!p || !p->as) return -(int)T_E_INVAL;
+    spin_lock(&p->as->lock);
+    if (leaves_ahead(p->as, vaddr, vaddr + length)) return -(int)T_E_IO;
+    spin_unlock(&p->as->lock);
+    return 0;
 }
 
 int burrow_protect(struct Proc *p, u64 vaddr, size_t length, u32 prot, bool seal) {
@@ -1865,40 +1896,82 @@ int burrow_protect(struct Proc *p, u64 vaddr, size_t length, u32 prot, bool seal
     spin_lock(&as->lock);
     int rc = protect_decide_in(as, exempt, vaddr, length, prot, seal);
     if (rc == 0) {
-        // The leaves of all but the last piece, ahead of the hold that needs them gone.
-        const u64 end = vaddr + length;
-        for (u64 at = vaddr, upto; (upto = piece_end_in(as, at, end)) < end; at = upto) {
-            (void)vma_uninstall_range_in(as, at, upto);
-            if (burrow_piece_pause(as, upto, NULL)) return -(int)T_E_IO;
-        }
+        if (leaves_ahead(as, vaddr, vaddr + length)) return -(int)T_E_IO;
         rc = burrow_protect_in(as, exempt, vaddr, length, prot, seal);
     }
     spin_unlock(&as->lock);
     return rc < 0 ? rc : 0;
 }
 
-// Releases [vaddr, end), the mappings staying. The lock was free since the range was
+// The next piece of what `gone` has to give back. The dead Burrows are freed and the CPU
+// offered with the lock let go; false, with the lock held again, when nothing is left.
+static bool leaving_piece(struct AddrSpace *as, struct vma_gone *gone) {
+    struct Burrow *dead = NULL;
+    const bool more = vma_leaving_piece_in(as, gone, &dead);
+    spin_unlock(&as->lock);
+    burrow_free_deferred(dead);
+    piece_gap(as, 0);
+    sched_loop_offer(SCHED_LOOP_STRIDE - 1u);
+    spin_lock(&as->lock);
+    return more;
+}
+
+void burrow_gone_end(struct AddrSpace *as, struct vma_gone *gone) {
+    burrow_free_deferred(gone->dead);
+    gone->dead = NULL;
+    if (!gone->linked) return;
+    spin_lock(&as->lock);
+    while (gone->leaving && leaving_piece(as, gone)) { }
+    struct vma_gone **at = &as->leaving;
+    while (*at && *at != gone) at = &(*at)->next;
+    if (!*at) extinction("burrow_gone_end: an unmap its space does not know");
+    *at = gone->next;
+    gone->linked = false;
+    spin_unlock(&as->lock);
+}
+
+void burrow_leaving_finish_in(struct AddrSpace *as) {
+    struct vma_gone *g = as->leaving;
+    while (g) {
+        if (!g->leaving) { g = g->next; continue; }
+        (void)leaving_piece(as, g);
+        g = as->leaving;                 // the lock was free: its call may have returned
+    }
+}
+
+int burrow_detach_range(struct Proc *p, u64 vaddr, u64 length) {
+    if (!p || !p->as)                                       return -(int)T_E_INVAL;
+    struct AddrSpace *as = p->as;
+    struct vma_gone gone;
+    spin_lock(&as->lock);
+    if (leaves_ahead(as, vaddr, vaddr + length))            return -(int)T_E_IO;
+    int rc = vma_unmap_in(as, proc_resource_exempt(p), p, vaddr, length, &gone);
+    spin_unlock(&as->lock);
+    burrow_gone_end(as, &gone);
+    return rc;
+}
+
+// The release of [vaddr, end), the mappings staying. The lock was free since the range was
 // admitted, so each mapping is asked again: one that is not admitted any more is passed
 // over, and a hole is nothing to release. Called with as->lock held. 0, or -T_E_IO for a
 // thread that is to die; the lock is free after either.
 //
 // In each mapping the leaf PTEs go first (+ broadcast TLBI), then the pages: no stale
-// entry aliases a recycled page. Only plain lazy memory has pages to give: another
-// space may map a shared one's (I-7), a file's are the Image cache's, an eager block
-// goes whole. For those the uninstall is all, and refunds the leaves that were counted.
-static int release_in_pieces(struct AddrSpace *as, u64 vaddr, u64 end, enum release_kind kind) {
+// entry aliases a recycled page. A shared anonymous mapping has no page to give (another
+// space may map it, I-7): the uninstall is all, and refunds the leaves that were counted.
+static int release_in_pieces(struct AddrSpace *as, u64 vaddr, u64 end, bool shared) {
     for (u64 at = vaddr; ; ) {
-        const u64 upto = piece_end_in(as, at, end);
-        for (struct Vma *v = vma_next_overlap_in(as, at, upto);
-             v && v->vaddr_start < upto; v = v->next) {
-            if (!release_admits(v, kind)) continue;
+        struct Vma *first;
+        const u64 upto = piece_end_in(as, at, end, &first);
+        for (struct Vma *v = first; v && v->vaddr_start < upto; v = v->next) {
+            if (!advise_admits(v, shared)) continue;
             const u64 lo = v->vaddr_start > at   ? v->vaddr_start : at;
             const u64 hi = v->vaddr_end   < upto ? v->vaddr_end   : upto;
-            (void)vma_uninstall_range_in(as, lo, hi);
+            (void)vma_uninstall_one_in(as, v, lo, hi);
             (void)burrow_release_lazy_range_in(as, v, lo, hi);
         }
         if (upto >= end) break;
-        if (burrow_piece_pause(as, upto, NULL)) return -(int)T_E_IO;
+        if (burrow_piece_pause(as, upto)) return -(int)T_E_IO;
         at = upto;
     }
     spin_unlock(&as->lock);
@@ -1908,7 +1981,7 @@ static int release_in_pieces(struct AddrSpace *as, u64 vaddr, u64 end, enum rele
 // The madvise(MADV_DONTNEED) analog (SYS_BURROW_DECOMMIT). See burrow_decommit and
 // burrow_dontneed in burrow.h for the contracts. Every refusal is decided before the
 // first PTE goes, so a refused call changes nothing.
-static int advise_release(struct Proc *p, u64 vaddr, size_t length, enum release_kind kind) {
+static int advise_release(struct Proc *p, u64 vaddr, size_t length, bool shared) {
     if (!p || !p->as)                return -(int)T_E_INVAL;
     if (length == 0)                 return -(int)T_E_INVAL;
     if (vaddr & (PAGE_SIZE - 1))     return -(int)T_E_INVAL;
@@ -1918,59 +1991,20 @@ static int advise_release(struct Proc *p, u64 vaddr, size_t length, enum release
     if (end > USER_VA_TOP)           return -(int)T_E_INVAL;
 
     spin_lock(&p->as->lock);
-    int rc = advise_admits_in(p->as, vaddr, end, kind);
-    if (rc == 0) return release_in_pieces(p->as, vaddr, end, kind);
+    int rc = advise_admits_in(p->as, vaddr, end, shared);
+    if (rc == 0) return release_in_pieces(p->as, vaddr, end, shared);
     spin_unlock(&p->as->lock);
     return rc;
 }
 
 int burrow_decommit(struct Proc *p, u64 vaddr, size_t length) {
-    return advise_release(p, vaddr, length, RELEASE_DECOMMIT);
+    return advise_release(p, vaddr, length, false);
 }
 
 int burrow_dontneed(struct Proc *p, u64 vaddr, size_t length) {
-    return advise_release(p, vaddr, length, RELEASE_DONTNEED);
+    return advise_release(p, vaddr, length, true);
 }
 
-int burrow_release_ahead(struct Proc *p, u64 vaddr, u64 length, u32 extra_vmas) {
-    if (!p || !p->as)                                       return -(int)T_E_INVAL;
-    if (length <= (u64)SCHED_LOOP_STRIDE * PAGE_SIZE)       return 0;
-    spin_lock(&p->as->lock);
-    int rc = vma_detach_refusal_in(p->as, proc_resource_exempt(p), vaddr, length, extra_vmas);
-    if (rc == 0) return release_in_pieces(p->as, vaddr, vaddr + length, RELEASE_AHEAD);
-    spin_unlock(&p->as->lock);
-    return rc;
-}
-
-int burrow_detach_range(struct Proc *p, u64 vaddr, u64 length) {
-    if (!p || !p->as)                                       return -(int)T_E_INVAL;
-    struct AddrSpace *as = p->as;
-    const bool exempt = proc_resource_exempt(p);
-    struct Burrow *dead = NULL;
-    spin_lock(&as->lock);
-    const u64 end = vaddr + length;
-    u64 upto = piece_end_in(as, vaddr, end);
-    int rc = upto < end ? vma_detach_refusal_in(as, exempt, vaddr, length, 0) : 0;
-    for (u64 at = vaddr; rc == 0; upto = piece_end_in(as, at, end)) {
-        rc = vma_detach_range_in(as, exempt, p, at, upto - at, 0, &dead);
-        // A piece may cut a mapping in its middle where all that is left only trims it: the
-        // first one, or any once a sibling's new mapping has joined what is left from below.
-        // With no slot or no struct for that tail, what is left goes in one hold.
-        if (rc == -(int)T_E_NOMEM && upto < end) {
-            upto = end;
-            rc = vma_detach_range_in(as, exempt, p, at, end - at, 0, &dead);
-        }
-        if (rc != 0 || upto >= end) break;
-        if (burrow_piece_pause(as, upto, dead)) return -(int)T_E_IO;
-        dead = NULL;
-        at = upto;
-    }
-    spin_unlock(&as->lock);
-    burrow_free_deferred(dead);
-    return rc;
-}
-
-#ifdef KERNEL_TESTS
 // burrow_lazy_resident_count: O(1) since B-1a' -- the pagemap keeps the count.
 // Read under v->lock (caller holds as->lock; order as->lock -> v->lock). NOT
 // const-qualified: it TAKES v->lock (a logically-const observation that
@@ -1985,7 +2019,6 @@ u32 burrow_lazy_resident_count(struct Burrow *v) {
     spin_unlock(&v->lock);
     return n;
 }
-#endif // KERNEL_TESTS
 
 u32 burrow_lazy_footprint(struct Burrow *v) {
     if (!v || v->magic != VMO_MAGIC)        return 0;

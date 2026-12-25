@@ -69,6 +69,7 @@
 
 struct Vma;
 struct KeyedVma;
+struct vma_gone;
 struct Burrow;
 
 struct AddrSpace {
@@ -213,15 +214,19 @@ struct AddrSpace {
     // on such a word had its address from the call that mapped it, so it sees the list
     // that call left.
     struct KeyedVma *keyed;
+
+    // The unmaps that have pages to give back still (struct vma_gone, on the stacks of the
+    // calls), under lock. Their mappings are in no list above. A fork finishes them first.
+    struct vma_gone *leaving;
 };
 
-_Static_assert(sizeof(struct AddrSpace) == 120,
-               "AddrSpace is 120 bytes: ref+lock (8) + pgtable_root (8) + "
+_Static_assert(sizeof(struct AddrSpace) == 128,
+               "AddrSpace is 128 bytes: ref+lock (8) + pgtable_root (8) + "
                "context_id (8) + vmas (8) + the three I-32 u32 axes + "
                "page_budget + page_peak + pgtable_pages + file_pages + "
                "guards_ever (32) + id (8) + caps_ever (8) + owners + "
                "private_rings (8) + paid_burrows (8) + family (8) + "
-               "shared_maps + quiesced (8) + keyed (8). "
+               "shared_maps + quiesced (8) + keyed (8) + leaving (8). "
                "Growth is fine -- this assert is a drift alarm, not an ABI.");
 
 // Vote 122 (I-39; DEBUG-FS-DESIGN 3.4): the record of a share family, the

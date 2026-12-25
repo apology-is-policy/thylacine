@@ -799,12 +799,33 @@ void test_protect_range_walk_is_linear(void) {
     struct Vma *v = vma_lookup(p, (u64)base + (K / 2) * P);
     TEST_ASSERT(v != NULL && v->prot == VMA_PROT_READ, "and every piece changed");
 
+    // Releases that leave the mappings, in pieces: a walk from the head for each piece.
+    before = vma_scan_steps();
+    TEST_EXPECT_EQ(sys_burrow_decommit_for_proc(p, (u64)base, (u64)K * P), 0, "a decommit of all K");
+    TEST_EXPECT_EQ(burrow_dontneed(p, (u64)base, (u64)K * P), 0, "the phenotype's advice over them");
+    steps = vma_scan_steps() - before;
+    TEST_ASSERT(steps < 64ull * K, "the releases' scans are linear in K too");
+    TEST_EXPECT_EQ(count_vmas(p->as), (u32)K, "and every mapping stays");
+
     before = vma_scan_steps();
     TEST_EXPECT_EQ(sys_munmap_range_for_proc(p, (u64)base, (u64)K * P), 0,
                    "the phenotype munmap over all K");
     steps = vma_scan_steps() - before;
     TEST_ASSERT(steps < 64ull * K, "the munmap's two loops are linear in K too");
     TEST_EXPECT_EQ(count_vmas(p->as), 0u, "everything detached");
+
+    s64 again = 0;
+    for (int i = 0; i < K; i++) {
+        s64 va = reserve(p, P, (i & 1) ? PR_NONE : PR_RW, 0);
+        if (i == 0) again = va;
+    }
+    TEST_EXPECT_EQ(count_vmas(p->as), (u32)K, "K mappings again");
+    before = vma_scan_steps();
+    TEST_EXPECT_EQ(sys_mmap_fixed_anon_for_proc(p, (u64)again, (u64)K * P, 3 /* R|W */), again,
+                   "one mapping over all K");
+    steps = vma_scan_steps() - before;
+    TEST_ASSERT(steps < 64ull * K, "that is linear in K as well");
+    TEST_EXPECT_EQ(count_vmas(p->as), 1u, "and stands alone");
 
     drop(p);
 }
