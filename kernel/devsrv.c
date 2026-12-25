@@ -174,12 +174,12 @@ static void srv_clear_locked(struct SrvService *e) {
 // holds the registry lock. The caller transfers ownership of one
 // srvconn_ref to the backlog slot. Returns 0 on success, -1 if the entry
 // is no longer LIVE (re-checked here atomically with the push) or the
-// backlog is full.
-static int srv_backlog_push_locked(struct SrvService *e, struct SrvConn *cn) {
+// backlog is full: all of it with `last_place`, else but for one place.
+static int srv_backlog_push_locked(struct SrvService *e, struct SrvConn *cn, bool last_place) {
     if (e->state != SRV_STATE_LIVE)                 return -1;
-    if (e->backlog_count >= SRV_ACCEPT_BACKLOG)     return -1;
+    if (e->backlog_count >= (last_place ? SRV_BACKLOG_ROOM : SRV_ACCEPT_BACKLOG)) return -1;
     e->backlog[e->backlog_head] = cn;
-    e->backlog_head = (e->backlog_head + 1) % SRV_ACCEPT_BACKLOG;
+    e->backlog_head = (e->backlog_head + 1) % SRV_BACKLOG_ROOM;
     e->backlog_count++;
     return 0;
 }
@@ -191,7 +191,7 @@ static struct SrvConn *srv_backlog_pop_locked(struct SrvService *e) {
     if (e->backlog_count == 0) return NULL;
     struct SrvConn *cn = e->backlog[e->backlog_tail];
     e->backlog[e->backlog_tail] = NULL;
-    e->backlog_tail = (e->backlog_tail + 1) % SRV_ACCEPT_BACKLOG;
+    e->backlog_tail = (e->backlog_tail + 1) % SRV_BACKLOG_ROOM;
     e->backlog_count--;
     return cn;
 }
@@ -200,11 +200,11 @@ static struct SrvConn *srv_backlog_pop_locked(struct SrvService *e) {
 // Registry lifecycle (stalk-3a).
 // =============================================================================
 
-// Everything that waits in the backlog, into `out` (SRV_ACCEPT_BACKLOG entries). Caller holds
+// Everything that waits in the backlog, into `out` (SRV_BACKLOG_ROOM entries). Caller holds
 // the registry lock.
 static u32 srv_backlog_take_locked(struct SrvService *e, struct SrvConn **out) {
     u32 n = 0;
-    for (struct SrvConn *cn; n < SRV_ACCEPT_BACKLOG && (cn = srv_backlog_pop_locked(e)); )
+    for (struct SrvConn *cn; n < SRV_BACKLOG_ROOM && (cn = srv_backlog_pop_locked(e)); )
         out[n++] = cn;
     return n;
 }
@@ -232,7 +232,7 @@ static void srv_registry_drain(struct SrvRegistry *reg) {
     // 9P session deep in a path's resolution comes here (devsrv_again_clear).
     for (u32 i = 0; i < SRV_MAX_SERVICES; i++) {
         struct SrvService *e = &reg->entries[i];
-        struct SrvConn *drained[SRV_ACCEPT_BACKLOG];
+        struct SrvConn *drained[SRV_BACKLOG_ROOM];
         irq_state_t s = spin_lock_irqsave(&reg->lock);
         u32 n = srv_backlog_take_locked(e, drained);
         srv_clear_locked(e);
@@ -628,7 +628,7 @@ static void srv_proc_exit_notify_in(struct SrvRegistry *reg, struct Proc *p) {
     // time, as in srv_registry_drain; the Proc posts nothing more (srv_posts_closed).
     for (u32 i = 0; i < SRV_MAX_SERVICES; i++) {
         struct SrvService *e = &reg->entries[i];
-        struct SrvConn *drained[SRV_ACCEPT_BACKLOG];
+        struct SrvConn *drained[SRV_BACKLOG_ROOM];
         u32 n = 0;
         irq_state_t s = spin_lock_irqsave(&reg->lock);
         bool mine = e->state == SRV_STATE_LIVE && e->poster_stripes == stripes;
@@ -1266,7 +1266,7 @@ int devsrv_connect_publish(struct SrvConnectAdmission *a) {
     irq_state_t s = spin_lock_irqsave(&reg->lock);
     int rc = -T_E_NOENT;
     if (svc->generation == a->generation && svc->state == SRV_STATE_LIVE) {
-        rc = srv_backlog_push_locked(svc, a->conn) == 0 ? 0 : -T_E_NOSPC;
+        rc = srv_backlog_push_locked(svc, a->conn, a->last_place) == 0 ? 0 : -T_E_NOSPC;
         if (!rc) a->published = true;
     }
     spin_unlock_irqrestore(&reg->lock, s);
@@ -1335,6 +1335,8 @@ struct Spoor *devsrv_open_again(const struct SrvAgain *of, u64 walker, int *why)
     rc = srv_connect_prepare(of->view, of->name, of->name_len, post.generation, post.service,
                              false, &id, &a);
     if (rc) { *why = -rc; return NULL; }
+    // Everybody's paths wait for the system's mount, so nobody's connections keep it out.
+    a.last_place = of->peer_principal == PRINCIPAL_SYSTEM;
     rc = devsrv_connect_publish(&a);
     if (rc) { devsrv_connect_release(&a); *why = -rc; return NULL; }
     devsrv_connect_wake(&a);

@@ -38,7 +38,11 @@ The registry lock never surrounds allocation or teardown. Handle, poll,
 namespace and service-leaf references retain their earlier lifetime rules.
 See [[sub-kernel-srvconn]] for the ratified 96/192/256 credit admission
 (default1/bulk4) and retained-domain lifetime. Private names, resident routes
-and the 16-entry accept backlog are unchanged.
+and the 16-entry accept backlog are unchanged. Behind the 16 is one place more
+(`SRV_BACKLOG_ROOM`), which only `devsrv_open_again` takes, for a mount made for
+the system (`SrvConnectAdmission.last_place`): every process waits for that one,
+and connections of programs that are not accepted yet do not keep it out. Test:
+`srv_again.a_full_queue_keeps_a_place`.
 
 The older capacity diagnosis below is historical. The implementation and its
 multi-session dependencies are under final verification in
@@ -455,7 +459,7 @@ u64.
 Constants: `SRV_NAME_MAX` 32 · `SRV_MAX_SERVICES` 16 (raised 8→16 at
 #30 when permanent tombstones filled the registry at the login prompt;
 the raise discipline lives in the header comment) · `SRV_ACCEPT_BACKLOG` 16 (a connect past a full backlog fails
-fast) · `SRV_MAX_CONNS` 64 (the allocator's atomic reservation bound limiting
+fast; `SRV_BACKLOG_ROOM` is one more, for the system's mounts) · `SRV_MAX_CONNS` 64 (the allocator's atomic reservation bound limiting
 ring memory at ≈32 MiB all-bulk).
 
 ## Concurrency

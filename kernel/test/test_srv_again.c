@@ -40,6 +40,9 @@ struct sa_srv {
     volatile u32            taken;      // connections accepted
     volatile u32            n_uname;    // whom the last Tattach was for
     volatile bool           mute;       // take them and answer nothing
+    volatile bool           shut;       // take none yet
+    bool                    drops;      // and then none whose client has gone
+    volatile u32            dropped;
     volatile u8             hold;       // the message the first connection gets no answer to
     volatile u8             holding;    // the one it waits with now
     volatile u64            in;         // the number of the directory any name names
@@ -104,7 +107,9 @@ static void sa_serve(struct sa_srv *s, struct SrvConn *cn) {
 static void sa_server(void *arg) {
     struct sa_srv *s = arg;
     struct SrvConn *cn;
+    while (s->shut && s->svc->state == SRV_STATE_LIVE) sched();
     while (s->taken < SA_CONNS && (cn = srv_accept_blocking(s->svc, s->stripes))) {
+        if (s->drops && !srvconn_is_live(cn)) { s->dropped++; srvconn_unref(cn); continue; }
         s->cn[s->taken] = cn;
         __atomic_store_n(&s->taken, s->taken + 1u, __ATOMIC_RELEASE);
         sa_serve(s, cn);
@@ -112,9 +117,10 @@ static void sa_server(void *arg) {
     test_kthread_park_terminal(&s->exited);
 }
 
+enum sa_how { SA_SERVES, SA_MUTE, SA_SHUT };
 // Post the name for `p`, which the server owns from here on.
-static bool sa_post_in(struct sa_srv *s, struct Proc *p, u32 principal, bool mute) {
-    *s = (struct sa_srv){ .mute = mute, .proc = p };
+static bool sa_post_in(struct sa_srv *s, struct Proc *p, u32 principal, enum sa_how how) {
+    *s = (struct sa_srv){ .mute = how == SA_MUTE, .shut = how == SA_SHUT, .drops = how == SA_SHUT, .proc = p };
     if (!s->proc) return false;
     s->stripes = proc_stripes(p);
     s->proc->principal_id = principal;
@@ -127,10 +133,10 @@ static bool sa_post_in(struct sa_srv *s, struct Proc *p, u32 principal, bool mut
     if (s->t) ready(s->t);
     return s->t != NULL;
 }
-static bool sa_post_as(struct sa_srv *s, u32 principal, bool mute) {
-    return sa_post_in(s, proc_alloc(), principal, mute);
+static bool sa_post_as(struct sa_srv *s, u32 principal, enum sa_how how) {
+    return sa_post_in(s, proc_alloc(), principal, how);
 }
-static bool sa_post(struct sa_srv *s) { return sa_post_as(s, PRINCIPAL_SYSTEM, false); }
+static bool sa_post(struct sa_srv *s) { return sa_post_as(s, PRINCIPAL_SYSTEM, SA_SERVES); }
 
 static void sa_tombstone(struct sa_srv *s) { if (s->proc) srv_proc_exit_notify(s->proc); }
 
@@ -546,7 +552,7 @@ void test_srv_again_two_paths_make_one_session(void) {
     bool up = who && sa_post(a);
     struct Spoor *root = up ? sa_open(who) : NULL;
     bool dead = up && sa_kill(a);
-    bool post = root && dead && sa_post_as(b, PRINCIPAL_SYSTEM, /*mute=*/true);
+    bool post = root && dead && sa_post_as(b, PRINCIPAL_SYSTEM, SA_MUTE);
     bool go = post && sa_go(v, root);
     if (go) TEST_YIELD_UNTIL_SOFT(b->taken == 1u && v->t->state == THREAD_SLEEPING);
     bool go2 = go && sa_go(w, root);
@@ -583,7 +589,7 @@ void test_srv_again_a_lost_opening_passes_the_turn(void) {
     bool up = who && sa_post(a);
     struct Spoor *root = up ? sa_open(who) : NULL;
     bool dead = up && sa_kill(a);
-    bool post = root && dead && sa_post_as(b, PRINCIPAL_SYSTEM, /*mute=*/true);
+    bool post = root && dead && sa_post_as(b, PRINCIPAL_SYSTEM, SA_MUTE);
     bool go = post && sa_go(v, root);
     if (go) TEST_YIELD_UNTIL_SOFT(b->taken == 1u && v->t->state == THREAD_SLEEPING);
     bool go2 = go && sa_go(w, root);
@@ -621,7 +627,7 @@ void test_srv_again_a_time_limit_is_sat_through_once(void) {
     bool up = who && sa_post(a);
     struct Spoor *root = up ? sa_open(who) : NULL;
     bool dead = up && sa_kill(a);
-    bool post = root && dead && sa_post_as(b, PRINCIPAL_SYSTEM, /*mute=*/true);
+    bool post = root && dead && sa_post_as(b, PRINCIPAL_SYSTEM, SA_MUTE);
     bool go = post && sa_go(v, root);
     if (go) TEST_YIELD_UNTIL_SOFT(b->taken == 1u && v->t->state == THREAD_SLEEPING);
     bool go2 = go && sa_go(w, root);
@@ -644,6 +650,70 @@ void test_srv_again_a_time_limit_is_sat_through_once(void) {
     TEST_EXPECT_EQ((u64)taken, 1ull, "which only one of them ran into");
 }
 
+// ---- a program that keeps the service's queue full ------------------------------------------------
+static struct SrvConnectAdmission g_sa_fill[SRV_ACCEPT_BACKLOG + 1u];
+struct sa_full { bool ok, found, buried; u32 filled, dropped, taken; int over, depth, why; };
+// A new server has accepted nobody yet, a program's connections fill its queue, and a path crosses
+// the mount made for `principal`. Then the program lets go and the server accepts.
+static struct sa_full sa_full_queue(u32 principal) {
+    srv_registry_reset();
+    struct sa_full r = {0};
+    struct sa_srv *a = &g_sa_s[0], *b = &g_sa_s[1];
+    struct Proc *who = sa_maker(), *user = sa_maker();
+    if (who) who->principal_id = principal;
+    struct Spoor *root = who && user && sa_post(a) ? sa_open(who) : NULL;
+    struct ProcServiceIdentity id;
+    r.ok = sa_kill(a) && root && proc_service_identity_snapshot(user, &id) &&
+           sa_post_as(b, PRINCIPAL_SYSTEM, SA_SHUT);
+    u32 made = 0;
+    if (r.ok) {
+        static struct SrvServiceTarget at;
+        at.view       = srv_boot_registry();
+        at.service    = b->svc;
+        at.generation = b->svc->generation;
+        at.name_len   = 6;
+        for (u32 i = 0; i < 6; i++) at.name[i] = SA_NAME[i];
+        for (; made < SRV_ACCEPT_BACKLOG + 1u; made++) {
+            if (devsrv_service_prepare(&at, &id, &g_sa_fill[made]) != 0) break;
+            r.over = devsrv_connect_publish(&g_sa_fill[made]);
+            if (r.over == 0) r.filled++;
+        }
+    }
+    struct sa_walk *w = &g_sa_w[0];
+    bool went = r.ok && sa_go(w, root);
+    if (went) TEST_YIELD_UNTIL_SOFT(w->done || srv_backlog_depth(b->svc) > (int)SRV_ACCEPT_BACKLOG);
+    if (went) r.depth = srv_backlog_depth(b->svc);
+    for (u32 i = 0; i < made; i++) {
+        srvconn_teardown(g_sa_fill[i].conn);
+        devsrv_connect_release(&g_sa_fill[i]);
+    }
+    b->shut = false;
+    r.ok    = went && sa_back(w);
+    r.why   = w->why;
+    r.found = r.ok && w->got;
+    if (r.found) spoor_clunk(w->got);
+    r.dropped = b->dropped;
+    r.taken = b->taken;
+    if (root) spoor_clunk(root);
+    r.buried = sa_kill(b);
+    sa_maker_ends(who);
+    sa_maker_ends(user);
+    srv_registry_reset();
+    return r;
+}
+void test_srv_again_a_full_queue_keeps_a_place(void) {
+    struct sa_full sys = sa_full_queue(PRINCIPAL_SYSTEM), own = sa_full_queue(4242u);
+    TEST_ASSERT(sys.ok && own.ok && sys.buried && own.buried, "every thread ended");
+    TEST_EXPECT_EQ((u64)sys.filled, (u64)SRV_ACCEPT_BACKLOG, "premise: the program fills its places");
+    TEST_ASSERT(sys.over == -T_E_NOSPC, "and is refused the next");
+    TEST_EXPECT_EQ((u64)sys.depth, (u64)SRV_BACKLOG_ROOM, "the system's mount has a place all the same");
+    TEST_ASSERT(sys.found && sys.why == 0, "and its path is answered in its turn");
+    TEST_EXPECT_EQ((u64)sys.dropped, (u64)SRV_ACCEPT_BACKLOG, "behind the program's connections");
+    TEST_EXPECT_EQ((u64)sys.taken, 1ull, "over one of its own");
+    TEST_ASSERT(own.over == -T_E_NOSPC && !own.found, "a mount made for a user takes no such place");
+    TEST_EXPECT_EQ((u64)own.depth, (u64)SRV_ACCEPT_BACKLOG, "nor waits for one");
+}
+
 // ---- who may take the server's place, and who may not ask -----------------------------------------
 void test_srv_again_only_the_same_server_takes_the_place(void) {
     srv_registry_reset();
@@ -653,7 +723,7 @@ void test_srv_again_only_the_same_server_takes_the_place(void) {
     struct Spoor *root = up ? sa_open(who) : NULL;
     bool dead = up && sa_kill(a);
     int why = -1;
-    bool post = root && dead && sa_post_as(b, 777u, false);
+    bool post = root && dead && sa_post_as(b, 777u, SA_SERVES);
     struct Spoor *other = post ? root->dev->again(root, &why) : NULL;
     u32 taken = b->taken;
     bool buried = sa_kill(b);
@@ -773,7 +843,7 @@ void test_srv_again_a_server_does_not_wait_for_itself(void) {
     bool dead = root && sa_kill(a);
     *w = (struct sa_walk){ .src = root };
     bool own  = dead && test_dying_start(&g_sa_dy, sa_asks, w, /*dead_now=*/false);
-    bool post = own && sa_post_in(b, g_sa_dy.proc, PRINCIPAL_SYSTEM, /*mute=*/true);
+    bool post = own && sa_post_in(b, g_sa_dy.proc, PRINCIPAL_SYSTEM, SA_MUTE);
     bool go   = post && sa_go(v, root);
     if (go) TEST_YIELD_UNTIL_SOFT(b->taken == 1u && v->t->state == THREAD_SLEEPING);
     bool opens = go && b->taken == 1u && !v->done;

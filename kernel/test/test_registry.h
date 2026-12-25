@@ -1827,6 +1827,7 @@ void test_srv_again_only_the_same_server_takes_the_place(void);
 void test_srv_again_a_stopped_opener_passes_the_turn(void);
 void test_srv_again_a_server_does_not_wait_for_itself(void);
 void test_srv_again_a_covered_directory_stays_covered(void);
+void test_srv_again_a_full_queue_keeps_a_place(void);
 void test_srv_again_the_entry_takes_the_new_source(void);
 void test_srv_client_no_per_proc_cap(void);
 void test_srv_client_byte_mode_propagates_to_conn(void);

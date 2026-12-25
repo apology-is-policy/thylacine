@@ -97,7 +97,9 @@ the compositor itself, and stays alive to do so.
   drivers (`await_readiness`; joey has none today), and records warden among
   the daemons it never waits for. A boot whose manifests start no compositor
   lets warden exit 0 after binding, unless it keeps a driver (next item); then
-  the line is `STAYING`, so that joey does not wait for a display.
+  the line is `STAYING`, so that joey does not wait for a display. Behind the word stand the
+  names of the services that come back under their own (`READY netd`;
+  NET-SUPERVISION-DESIGN.md section 3).
 - **Drivers it keeps too.** A standing driver that serves no name
   (`serves = "none"`: power-key) is started again under the same budget. Nobody
   holds a connection to it, so a new process mends everything its death broke.

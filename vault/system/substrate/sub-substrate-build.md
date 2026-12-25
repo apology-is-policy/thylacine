@@ -72,14 +72,15 @@ a function neither the C nor the assembly shows, a frame set from a register, a 
 call that the lists do not name. Values that only `kernel/test/` sets add nothing.
 A function counts once in a chain, but for the ones in `AGAIN`, each with how often: a relative
 path is resolved again once it is joined, and the end of a session ends the one that took its
-place. A ring of calls that is gone round and is not in that table is counted too low, and nothing
-says so: whoever writes one adds its row.
+place. A row whose number no chain reaches fails: a function on the ring is then missing from it, and
+the way round ends there. A ring of calls that is gone round and is not in that table at all is
+counted too low, and nothing says so: whoever writes one adds its row.
 
 Three tables hold what a graph cannot know, a reason in each row: `ONLY` (an indirect call's
 receiver is one device), `NEVER` (what is not reached below a function: a walk closes no
 connection), `HELD` (the reference dropped there is not the last). A row that keeps nothing out
 fails, so a table cannot outlive what it was written for. The self-test runs the whole of it over a
-small kernel of its own, 62 cases with sums worked out by hand.
+small kernel of its own, 69 cases with sums worked out by hand.
 
 It needs `llvm-objdump` and `llvm-symbolizer` (`LLVM_PREFIX`) and the `-g` that every kernel build has.
 

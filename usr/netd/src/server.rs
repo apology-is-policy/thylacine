@@ -57,8 +57,10 @@ mod clients;
 pub use clients::Clients;
 
 /// Max concurrent 9P connections the accept loop tracks. In practice the dev9p
-/// mount drives ONE kernel-client session; the headroom covers a future direct
+/// mount drives ONE kernel-client session; the headroom covers a direct
 /// open=connect consumer (a native /net client that does not cross the mount).
+/// One of them is for the system: the mount's session is opened again when netd is a new one,
+/// and programs, who may open /srv/net by themselves, could otherwise have them all.
 const MAX_CONNS: usize = 8;
 
 /// Fids one 9P connection may hold. DERIVED from the slot bound, so that the slot
@@ -5111,6 +5113,8 @@ enum Disp {
 /// connection's subtree refs the slot, clunking/rebinding-away unrefs it.
 pub struct Conn {
     handle: i64,
+    /// Its peer is the system ([`Clients::take`]).
+    the_systems: bool,
     version_done: bool,
     msize: u32,
     fids: BTreeMap<u32, Fid>, // at most MAX_FIDS
@@ -5151,6 +5155,7 @@ impl Conn {
     pub fn new(handle: i64) -> Conn {
         Conn {
             handle,
+            the_systems: false,
             version_done: false,
             msize: SRV_MSIZE,
             fids: BTreeMap::new(),

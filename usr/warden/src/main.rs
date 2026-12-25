@@ -454,19 +454,23 @@ pub extern "C" fn rs_main() -> i64 {
         return 0;
     }
     // joey waits for this line, not for the warden's exit, and reads from it
-    // whether a display is to be expected. Nothing is written to stdout after it,
-    // and closing it makes sure: joey has closed its end, and a write there would
-    // raise a pipe note.
-    let line: &[u8] = if residents
-        .kept
-        .iter()
-        .any(|k| matches!(k.what, Keep::Compositor))
-    {
-        b"READY\n"
-    } else {
-        b"STAYING\n"
-    };
-    if libthyla_rs::io::stdout().write_all(line).is_err() {
+    // whether a display is to be expected, and by their names which services come
+    // back under the same one. Nothing is written to stdout after it, and closing
+    // it makes sure: joey has closed its end, and a write there would raise a pipe
+    // note.
+    let kept = || residents.kept.iter();
+    let display = kept().any(|k| matches!(k.what, Keep::Compositor));
+    let mut line = String::from(if display { "READY" } else { "STAYING" });
+    for k in kept() {
+        if let Keep::Driver(m) = &k.what {
+            if m.reopen {
+                line.push(' ');
+                line.push_str(&m.name);
+            }
+        }
+    }
+    line.push('\n');
+    if libthyla_rs::io::stdout().write_all(line.as_bytes()).is_err() {
         say!("warden: readiness line not written");
     }
     // SAFETY: closes the warden's own descriptor 1; nothing holds it.
@@ -960,11 +964,15 @@ fn listen(kept: &mut [Kept], ms: u32) {
         ps.add(pipe, PollEvents::READ);
     }
     let mut fds: Vec<i32> = Vec::new();
+    let mut waited = false;
     if ps.len() != 0 {
         if let Ok(results) = ps.poll(PollTimeout::Millis(ms)) {
-            fds.extend(results.filter(|ev| ev.is_readable() || ev.is_hup()).map(|ev| ev.fd));
+            // An error too: the read finds it, and that pipe is not asked again.
+            fds.extend(results.map(|ev| ev.fd));
+            waited = true;
         }
-    } else {
+    }
+    if !waited {
         let _ = sleep(Duration::from_millis(ms as u64));
     }
     for k in kept.iter_mut() {

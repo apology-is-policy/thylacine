@@ -173,6 +173,15 @@ byte read when empty.
 
 ## Mechanism
 
+**Who is connected.** netd serves 8 connections (`MAX_CONNS`). In practice one is in use, the
+kernel's for the mount at `/net`, and any program may open `/srv/net` beside it. Peers other than
+the system (`t_srv_peer`; one whom the kernel does not name, or who is gone, is none) may have 7
+(`Clients::take`): the mount's session is opened again when netd is a new one, and would find them
+all taken. While that place is free the listener is asked, so that nobody waits in front of the
+system in a queue that does not move; a program that finds only that place is let go at once.
+With all 8 taken the listener is not asked, and whoever comes waits. Host test:
+`the_systems_place_is_not_a_programs`; in a guest `net-again`.
+
 **qid encoding.** Static nodes occupy `[0, 19)`; a connection node is
 `CONN_FLAG(bit 40) | proto<<32 | N<<8 | filekind` — one stable qid per
 node, and a walk resolves a connection qid ONLY while its slot is live

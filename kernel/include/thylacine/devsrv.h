@@ -87,6 +87,10 @@ struct Spoor *devsrv_session_root(struct Proc *p, struct Spoor *source,
 // the backlog fails fast rather than queueing unboundedly (CORVUS-DESIGN
 // §6.2). corvus accepts promptly, so a short backlog suffices.
 #define SRV_ACCEPT_BACKLOG  16u
+// And one place that only the opening of a mount made for the system takes, when its server is
+// a new one (docs/NET-SUPERVISION-DESIGN.md section 7): a program that keeps the other places
+// full would keep every process from the service, not only itself.
+#define SRV_BACKLOG_ROOM    (SRV_ACCEPT_BACKLOG + 1u)
 
 // October 3 ratified weighted ring budget: 128 KiB per credit, held from
 // pre-allocation admission until final storage destruction. Counts are bounded
@@ -148,6 +152,7 @@ struct SrvConnectAdmission {
     u64 generation;
     bool published;
     bool cap_posted;             // the post is a user's (CAP_POST_SERVICE), not a trusted one's
+    bool last_place;             // publishing may take the queue's last place
 };
 // What a mount of a 9P service keeps, to open its name again once the server is gone
 // (docs/NET-SUPERVISION-DESIGN.md): the registry and the name, for whom the session was
@@ -310,10 +315,10 @@ struct SrvService {
     // awaiting SYS_SRV_ACCEPT. A client open enqueues one (holding a
     // srvconn_ref); the poster's accept dequeues it (the ref transfers to
     // the accepted connection Spoor). Mutated under the registry lock.
-    struct SrvConn *backlog[SRV_ACCEPT_BACKLOG];
-    u32            backlog_head;     // next-push index;  mod SRV_ACCEPT_BACKLOG
-    u32            backlog_tail;     // next-pop  index;  mod SRV_ACCEPT_BACKLOG
-    u32            backlog_count;    // entries buffered; 0..SRV_ACCEPT_BACKLOG
+    struct SrvConn *backlog[SRV_BACKLOG_ROOM];
+    u32            backlog_head;     // next-push index;  mod SRV_BACKLOG_ROOM
+    u32            backlog_tail;     // next-pop  index;  mod SRV_BACKLOG_ROOM
+    u32            backlog_count;    // entries buffered; 0..SRV_BACKLOG_ROOM
     struct Rendez  accept_rendez;    // the poster blocks here in SYS_SRV_ACCEPT
 
     // Pollers registered on the listener KObj_Srv handle (P5-poll-b). The

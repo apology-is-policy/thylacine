@@ -31,7 +31,13 @@ descriptors do no harm: the kernel takes the device's bus mastering away when it
 and resets the device at the next claim before it gives it back.
 
 warden waits for every service it keeps at the same time. A back-off or a slow start of one does not delay the reaping of
-another.
+another. An open trusted-path panel delays them all: the console holds every line another program writes until it closes,
+warden's among them, and warden names an end before it acts on it.
+
+**During the boot** there is no mount yet that could find a new netd: joey has to open `/srv/net` once. warden's readiness
+line names the services that it starts again under their names (`READY netd`, `STAYING netd`), and where netd is one of them
+joey asks for 15 s, which is a back-off and a start (10 s) with room. Without that a netd that died in the boot's first
+seconds would have cost the machine its network until the next boot, with a new netd running.
 
 ## 4. Who finds the new one: the mount
 
@@ -92,6 +98,19 @@ n times leaves one record and the sessions still in use, never a chain, whatever
 
 At most one opening is under way for a record. A connection counts against its registry's limits like any other.
 
+**A place for the system's mount.** Any program may open `/srv/net` by itself. Before this rule the one session behind `/net`
+was made at boot, ahead of every program; now it is made whenever netd is a new one, and would have to compete with them. Who
+took every place would keep the whole machine from the network, not only himself. So a mount that was made for the system has a
+place at each step:
+
+- **with netd**: of its 8 connections other peers than the system may have 7. It goes on accepting while the last is free, and
+  lets a program go that finds only that one;
+- **in the kernel's queue** of connections that a service has not accepted yet: 16 for everybody, and one more that only the
+  opening of such a mount takes. It is served in its turn, behind those who were there first;
+- **in the registry's credits**: sessions together have 192 of 256 (SRV-SESSION-REGISTRY-DESIGN).
+
+A mount that a user made has no such place: he can only keep himself out.
+
 ## 8. How it is shown
 
 - Model: `specs/srv_again.tla`: at most one opening; nobody is handed a dead session; nobody waits for no one; nobody is
@@ -99,4 +118,5 @@ At most one opening is under way for a record. A connection counts against its r
   an end. Nine mutants.
 - Kernel tests: `srv_again.*`.
 - On a running system: netd is killed and a fetch fails; warden starts netd again; the next fetch in the same process works.
-  Killed within its back-off, and until its budget is spent: the message, and no loop.
+  Killed within its back-off, and until its budget is spent: the message, and no loop. With a user's ten openings of
+  `/srv/net` ahead of the first path (`net-again`), and before joey has made the mount (`net-again-boot`).

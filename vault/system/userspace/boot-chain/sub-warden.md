@@ -66,7 +66,8 @@ driver ([[sub-shutdown]]), since a machine whose button is dead looks like one t
 netd ([[sub-netd-server]]), since the mount at `/net` finds the new one by its name
 ([[sub-kernel-ninep-attach]]). A warden that keeps drivers and no compositor stays as well, and
 writes `STAYING` in the place of `READY`, by which init knows that there is no display to wait
-for. nocturned and virtio-serial are not kept: their clients hold connections of their own.
+for. Behind either word stand the names of those that come back under their own (`READY netd`):
+init's first open of `/srv/net` waits for such a one ([[sub-stratum-boot]]). nocturned and virtio-serial are not kept: their clients hold connections of their own.
 
 **One loop keeps them all** (`keep`). Where each stands is a `libdriver::Watch`
 ([[sub-libdriver-discovery]]): running, in its back-off, started and not ready, or told to end.

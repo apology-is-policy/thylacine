@@ -102,13 +102,15 @@ NEVER = [
     (FAULT, ["read -dev9p_ devramfs_"], "only a file backs a mapping"),
     ("viv_poll_translated", ["=sys_resolve_in_cwd"], "it opens its sockets' `ready`, and /net/... is absolute"),
     ("sys_open_create_kpath_how", ["=sys_resolve_in_cwd"], "it has joined the path before it opens it"),
+    ("dev9p_reclaim", ["=attached_destroy_inner"], "whose walk wants a number holds the session"),
 ]
 # (functions, times, reason): how often each of them may be in one chain.
 AGAIN = [
     (["sys_resolve_kpath_for_proc"], 2, "a relative path is joined to the working directory and resolved again"),
-    (["spoor_clunk", "dev9p_close", "p9_attached_unref", "p9_attached_unref_unheld"], 3,
+    (["spoor_clunk", "spoor_last_ref_gone", "dev9p_close", "p9_attached_unref", "p9_attached_unref_unheld"], 3,
      "a session's last file ends the session that took its place, and that one's last holder lets the "
      "image cache's files of it go"),
+    (["attached_destroy_inner"], 2, "the one that took its place ends below it"),
 ]
 # (caller, callee, reason): the reference the caller drops there is never the last one, so
 # nothing is freed below it.
@@ -446,7 +448,7 @@ class Kernel:
 
     def __init__(self, fns, where, source, only=ONLY, never=NEVER, held=HELD, again=AGAIN):
         # where: site -> [(function, file, line, column)], innermost first
-        self.f, self.bad, self.memo, self.used = fns, [], {}, set()
+        self.f, self.bad, self.memo, self.used, self.entered = fns, [], {}, set(), set()
         self.by = collections.defaultdict(list)
         for a, f in fns.items():
             self.by[f.name].append(a)
@@ -559,6 +561,14 @@ class Kernel:
             if not self._reaches(a, {a}):
                 self.bad.append(f"AGAIN {self.f[a].name}: nothing below it calls it; drop it")
 
+    def unused(self):
+        """AGAIN's entries that no chain made: after the sums."""
+        for a, n in self.times.items():
+            had = sum((a, i) in self.entered for i in range(1, n)) + 1
+            if had < n and self._reaches(a, {a}):
+                self.bad.append(f"AGAIN {self.f[a].name}: {n} times, and no chain has it more than {had}; a function "
+                                "between two of them is missing from the row, or the number is too high")
+
     def _node(self, name, frame, above, below):
         """A step the branches do not show."""
         f, key = Func(name), -1 - len(self.f)
@@ -582,8 +592,10 @@ class Kernel:
             if goal is None or a not in goal:
                 below = path | {self._mark(a, path)}
                 for c in self.to[a]:
-                    if c in ends or c in ban or self._mark(c, below) is None:
+                    m = None if c in ends or c in ban else self._mark(c, below)
+                    if m is None:
                         continue
+                    self.entered.add(m)
                     r = go(c, ban, below)
                     if r is not None and (best is None or r[0] > best[0]):
                         best = r
@@ -682,6 +694,7 @@ def measure(k, stack, margin=MARGIN):
         r = k.worst([n])
         if r[1]:
             rows.append((f"from user mode, {n}", top[0] + ctx + r[0] + rows[0][1], top[1] + r[1]))
+    k.unused()
     for what, size, chain in rows:
         if size > stack - margin:
             k.bad.append(f"{what}: {size} of {stack} bytes, {size - (stack - margin)} past the limit of "
@@ -799,6 +812,8 @@ CASES = [
     ("two ways that differ in how often alone", {"sys_close": "ring far", "far": "100 left", "ring": "400 left right",
                                                  "left": "16 ring", "right": "8 ring"}, "",
      {"again": [(["ring"], 2, ROW)]}, 288 + 16 + 100 + 16 + 400 + 8 + 400 + 496),
+    ("AGAIN more often than any chain has it", {"ram_read": "400 again", "again": "64 ram_read"}, "",
+     {"again": [(["ram_read"], 3, ROW)]}, "AGAIN ram_read: 3 times, and no chain has it more than 2"),
     ("AGAIN for what does not come back", {}, "", {"again": [(["tick"], 2, ROW)]}, "AGAIN tick: nothing below"),
     ("AGAIN for what is gone", {}, "", {"again": [(["tock"], 2, ROW)]}, "AGAIN names tock"),
     ("the longer way round a ring", {"sys_close": "one two", "one": "16 two low", "two": "16 one lower",

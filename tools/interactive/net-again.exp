@@ -11,8 +11,10 @@
 #   1. a killed netd is started again under a new pid, by its budget;
 #   2. a file under /net answers in that shell again, with the lease, and a ping goes out
 #      by the network card, which the new netd had to claim;
-#   3. a path asked for while there is no netd is answered, whatever the answer;
-#   4. when the budget is spent warden says so, a path under /net fails at once, and the
+#   3. a program that has taken every connection to the new netd that it can get, before
+#      any path crossed /net, does not keep the network from it: one place is the system's;
+#   4. a path asked for while there is no netd is answered, whatever the answer;
+#   5. when the budget is spent warden says so, a path under /net fails at once, and the
 #      shell goes on.
 #
 # `cat < FILE` is the point of 2: the shell opens the file, no child of its does.
@@ -105,10 +107,31 @@ lease 20 "after a new netd"
 lc_run_expect "ping --color=never -c 1 10.0.2.2" "1 transmitted, 1 received"
 lc_pass "net-again: netd was killed, and the same shell has the network back"
 
+# ---- killed again, and a user's connections come first ----------------------------
+# Opening /srv/net makes a connection, and each sleeper holds the one it was started on. Not
+# until they have settled does a path cross /net, whose mount then wants one as well.
+if {[kill_netd $new] ne "again"} { lc_fail "warden did not start netd a second time" }
+set new [netd_up]
+for {set i 1} {$i <= 10} {incr i} {
+    lc_send "sleep 60 < /srv/net &"
+    lc_run_expect "echo tried-$i | tr a-z A-Z" "TRIED-$i"
+}
+for {set i 1} {$i <= 10} {incr i} {
+    lc_send "ps --color=never | grep sleep | wc -l"
+    one_of 10 "the sleepers are counted" {{[\r\n] *([0-9]+) *[\r\n]} counted}
+    set held $expect_out(1,string)
+    if {$held == 7} { break }
+    after 500
+}
+if {$held != 7} { lc_fail "a user holds $held connections to netd, and may hold 7" }
+lc_step "a user holds $held of netd's 8 connections"
+lease 1 "beside a user who has all he can get"
+lc_pass "net-again: a program's connections do not keep the machine from its network"
+
 # ---- until the budget is spent -------------------------------------------------
 # A path is asked for right after the kill, so it may meet no netd, a dying one or a new
 # one: it is answered in any case.
-for {set n 2} {[kill_netd $new] eq "again"} {incr n} {
+for {set n 3} {[kill_netd $new] eq "again"} {incr n} {
     if {$n > 6} { lc_fail "warden starts netd without an end" }
     lc_send "cat < /net/ipifc/0/status > /dev/null; echo between-$n | tr a-z A-Z"
     # Two processes write these, in either order: one pattern finds the earlier.

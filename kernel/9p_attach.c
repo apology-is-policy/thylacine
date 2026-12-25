@@ -275,6 +275,8 @@ int p9_attached_install_transport(struct p9_attached *a,
 // fires when both the root's hold AND every walked priv's hold are gone.
 static void again_leave(struct p9_again *g);
 
+// Not inlined: tools/check-kernel-stack.py names it, for a chain that cannot end a session.
+__attribute__((noinline))
 static void attached_destroy_inner(struct p9_attached *a) {
     struct p9_again *g = a->again;
     if (__atomic_load_n(&a->held, __ATOMIC_ACQUIRE) != 0)
