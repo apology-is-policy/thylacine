@@ -36,8 +36,9 @@ NUMBERS = [
      lambda ours, kernel: ours * 256 <= kernel, 'fit in the pages that a process may share'),
     ('the files that wait to be sent', r'static_assert\(unsentLimitOfAll / bytesOfFile <= (\d+)\);', 'handle.h', r'#define PROC_HANDLE_LIMIT\s+(\d+)',
      lambda ours, kernel: ours * 2 <= kernel, 'be no more than half of the handles of a process'),
-    ('what one run loop waits for', r'maxDescriptorSources = (\d+);', 'poll.h', r'#define POLL_MAX_NFDS\s+(\d+)',
-     lambda ours, kernel: ours + 1 <= kernel, 'leave room in one poll() for the pipe that wakes the loop'),
+    ('what one run loop waits for', r'maxDescriptorSources = (\d+);', 'poll.h', r'#define POLL_FEW_NFDS\s+(\d+)',
+     lambda ours, kernel: ours + 1 <= kernel,
+     'leave room for the pipe that wakes the loop in a poll() that needs no memory: a longer one may be refused'),
     ("a semaphore's queue in bytes", r'queueSize = (\d+);', 'hypha.h', r'#define HYPHA_QUEUE_MIN\s+\((\d+)u \* 1024u\)',
      lambda ours, kernel: ours == kernel * 1024, 'be the smallest that there is, given in KiB'),
 ]
