@@ -57,7 +57,8 @@ The stable Main/Aux reconciliation still defines `SRV_MAX_SERVICES` as 16.
 Trusted-service tombstones retain names and slots; the restricted recycling of
 capability-posted tombstones does not reclaim boot/home services. The September
 15/16 one-user observation remains historical, not a fresh occupancy measurement.
-Both registry drain and poster exit still have capacity-scaled stack arrays.
+Since 2026-12-25 neither the registry's drain nor a poster's exit holds a stack array
+scaled by the capacity: both end one service at a time.
 The open repair must address headroom and stale-handle lifetime together, with
 three-user/service-post coverage; increasing the constant alone is insufficient.
 See `docs/ASTRA-2026-09-24-STATUS.md` for the reconciled operator queue.
@@ -397,6 +398,37 @@ overtook gets `POLLNVAL` from the same call, which re-reads the flag after the
 sample and unregisters its hook (register, then observe; KERNEL_TESTS hook
 `g_devsrv_poll_test_hook`, released by the test runner). Roots and svc-refs report no events.
 
+**A mount opens its name again (vote 226, `docs/NET-SUPERVISION-DESIGN.md` 4 and 5).** A
+successful 9P-mode open leaves a `struct SrvAgain` with the session it made
+(`p9_attached_remember`, [[sub-kernel-ninep-attach]]): the registry, referenced, the name, for
+whom the session was made (principal, gid, pid, stripes), and who served it (the poster's
+principal and whether the post was a user's, `cap_posted`, which the admission now carries).
+Without the memory for it the mount is an ordinary one, which ends with its server.
+`devsrv_open_again(of, walker, &why)` opens that name for a mount whose server is gone:
+
+- The post must be 9P-mode, by the same principal, and trusted if the first one was, else
+  `T_E_ACCES`. A trusted name cannot be taken by a user's post (`srv_reserve_in`); a user's
+  own name can be taken by another user, and a mount does not follow it there (I-23).
+- The poster itself on a path through its own mount is refused with `T_E_IO` before anything
+  is made: it would wait for its own answer. `walker` is used for this alone.
+- The connection carries the FIRST opener's identity by value, never the walker's (I-22), and
+  `console_attached = false`: that is something a Proc has now. The first opener may be dead;
+  its pid is a number in `/ctl/9p-sessions`, not a claim that it lives.
+- From there it is the ordinary connect: `srv_connect_prepare` on the captured generation (a
+  post that changed in between is refused), publish, wake, and the handshake with no lock held
+  in `srv_session_of`, which `devsrv_open_connect` runs too.
+
+It neither waits for a post nor tries twice: no service is `T_E_NOENT` at once.
+
+**One service at a time.** `srv_registry_drain`, at the last reference, and
+`srv_proc_exit_notify_in`, at a poster's death, take one entry after the other: change its state
+and take its backlog under the lock (`srv_backlog_take_locked`), then end the connections and
+wake its accepter and its pollers with no lock held (`srv_entry_end`). Nobody can post between two
+entries: the registry has no reference left, or the Proc's posting is closed. So what lies on the
+kernel stack is one backlog, whatever `SRV_MAX_SERVICES` is. It matters because the end of a 9P
+session deep inside a path's resolution can be the registry's last reference
+(`devsrv_again_clear`).
+
 ## Data structures
 
 `struct SrvRegistry` — magic @0 (`SRV_REGISTRY_MAGIC`), atomic ref,
@@ -421,8 +453,7 @@ u64.
 
 Constants: `SRV_NAME_MAX` 32 · `SRV_MAX_SERVICES` 16 (raised 8→16 at
 #30 when permanent tombstones filled the registry at the login prompt;
-the raise discipline + the ~2 KiB drain-stack cost live in the header
-comment) · `SRV_ACCEPT_BACKLOG` 16 (a connect past a full backlog fails
+the raise discipline lives in the header comment) · `SRV_ACCEPT_BACKLOG` 16 (a connect past a full backlog fails
 fast) · `SRV_MAX_CONNS` 64 (the allocator's atomic reservation bound limiting
 ring memory at ≈32 MiB all-bulk).
 
@@ -489,9 +520,8 @@ non-conn Spoor, CSRVCLIENT, poster mismatch, bad user VA, store fault
 
 Cold-path throughout: posts and connects are boot/session-rate events;
 lookups scan ≤16 entries under a spinlock. The accept path adds one
-rendez sleep per idle wait. The costs that matter are memory bounds
-(the constants above) and the drain-stack note on
-[[lock-srv-registry-lock]].
+rendez sleep per idle wait. The costs that matter are the memory bounds
+(the constants above).
 
 ## Prosecution
 

@@ -10,7 +10,7 @@ validated-by: [prose]
 locks: []
 design: ["docs/VIVARIUM.md"]
 created: 2026-08-06
-updated: 2026-10-19
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -111,8 +111,8 @@ runs, as the rootfs's own did, one per rootfs and invoker. A rootfs without a
 `/tmp` anchor gets no bind. The leaf is 0700, not the old 1777: the create call
 admits only the low nine mode bits, and the container's only principal is the
 invoker. **`/tmp` is the one recipe mount without `MNOEXEC`.** The noexec verdict
-follows the session, not the mount (`mount_noexec_covers` matches the source's
-device instance anywhere in the Territory), and a system invoker's `/tmp` is on
+follows the session, not the mount (`mount_noexec_covers_file` matches the source's
+device instance, or one that took its place, anywhere in the Territory), and a system invoker's `/tmp` is on
 the pool, the rootfs's own session, so a noexec `/tmp` would refuse every exec in
 the rootfs; it keeps the verdict the rootfs's `/tmp` had. The git-net bundle's
 push target moved from its `rootfs/tmp` to `/etc/gitnet`, since a file baked

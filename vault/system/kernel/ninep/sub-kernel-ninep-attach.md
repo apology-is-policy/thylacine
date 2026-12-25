@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## The closer's queue and the reclaim (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
@@ -363,6 +363,39 @@ the 32 KiB default-tier `out_buf`; a bulk session kmallocs an msize-sized
 `out_buf` besides — CF-3 B), so kmalloc routes it through the alloc_pages
 large-object bypass. recv_buf is msize-sized.
 
+### A mount finds its service again (vote 226, 2026-12-25)
+
+`docs/NET-SUPERVISION-DESIGN.md` is the design, [[spec-srv-again]] the model. All sessions made
+from one opened `/srv` name share one `struct p9_again`: the name and its two identities
+(`struct SrvAgain`, [[sub-kernel-devsrv]]), the count of sessions, `busy`, `limits`, `next` (the
+newest session's root, referenced) and the list of those who wait.
+
+- `p9_attached_remember(root, of)`: the first session gets the record, before its root is
+  published. `a->again` and `a->root_qid` never change after that.
+- `p9_attached_again(a, src, &why)`, behind `Dev.again`: answers at once with NULL unless the
+  session has a record, `src` is its root (by `qid.path`: a clone of the root is one too, a
+  directory below it is not) and its server is gone. Then: `next` if its server lives; else
+  the first caller sets `busy` and opens the name, and the others register on the list BEFORE
+  they read `busy`, and sleep until the opener has cleared it and walked the list (I-9). A
+  caught note or a death ends the sleep.
+- The opener has one way out (`again_open`): it sets `next` or not, clears `busy`, wakes
+  everybody. Those who wake look again, so an opener that was killed or whose server died
+  passes the turn on.
+- An opening that a LIVING server let run into `SRVCONN_HANDSHAKE_DEADLINE_NS` counts in `limits`,
+  and whoever waited through it returns with nothing instead of sitting through the next one.
+- `p9_attached_newest(a, src)`, behind `Dev.newest`: the `devno` of `next`, 0 for none or for
+  itself. It takes the record's lock alone, so a holder of `ns_lock` may call it.
+
+**Life.** Each session holds the record, and the record holds `next`. `again_leave`, the last
+thing in `attached_destroy_inner`, lets `next` go when it is the only session left; its end
+then frees the record. So n deaths of a service leave one record and the sessions still used,
+and the destroy chain is two deep whatever n is. A caller of `p9_attached_again` keeps its own
+session, and with it the record, for the length of the call.
+
+**The attacher by value.** `srvconn_attach_dev9p_root_for` is the attach helper with principal and
+gid instead of a Proc, because the one a session is made for need not live any more.
+`srvconn_attach_dev9p_root` reads both off its Proc and calls it.
+
 ### The closer pool (FID-LIFECYCLE section 9, 2026-09-29)
 
 Plan 9's `closeproc`, serialized per session. A session with deferred
@@ -489,6 +522,11 @@ closer's Rendez happens under it, because a retired closer's struct is freed
 by its reaper once the closer has left the lists. A kick sets `kicked`
 before the wakeup, so a closer between its unlock and its tsleep sees it at
 the sleep's first cond check (I-9).
+
+`p9_again.lock` guards the record's `sessions`, `busy`, `limits` and `next`. It is a leaf:
+`spoor_ref` is the only thing done under it, and it may be taken under a Territory's `ns_lock`.
+The list of waiters has its own lock and is walked after the record's is let go. No lock is
+held while the name is opened.
 
 ## Invariants enforced
 

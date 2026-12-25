@@ -55,8 +55,9 @@ struct poll_waiter;
 // Private posting capacity of each registry. Login's D7 factory gives every
 // session its own mortal table; immutable resident routes occupy separate
 // slots. Trusted tombstones reserve their names until that registry retires.
-// Keep this bound tied to the drain stack (16 x 16 pointers ~= 2 KiB), not to
-// the number of usernames that have logged in since boot.
+// Every post, connect and end of a poster scans all of them, one registry lock
+// at a time. The number of usernames that have logged in since boot is no
+// reason to raise it.
 #define SRV_MAX_SERVICES  16u
 
 // SYS_SRV_REGISTRY_NEW's route manifest; all unused name bytes must be zero.

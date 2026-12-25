@@ -200,6 +200,26 @@ static struct SrvConn *srv_backlog_pop_locked(struct SrvService *e) {
 // Registry lifecycle (stalk-3a).
 // =============================================================================
 
+// Everything that waits in the backlog, into `out` (SRV_ACCEPT_BACKLOG entries). Caller holds
+// the registry lock.
+static u32 srv_backlog_take_locked(struct SrvService *e, struct SrvConn **out) {
+    u32 n = 0;
+    for (struct SrvConn *cn; n < SRV_ACCEPT_BACKLOG && (cn = srv_backlog_pop_locked(e)); )
+        out[n++] = cn;
+    return n;
+}
+
+// The rest of an entry that is no longer LIVE, with no lock held: its waiting connections end,
+// and a thread that accepts on it or polls the listener observes the state and returns.
+static void srv_entry_end(struct SrvService *e, struct SrvConn **waiting, u32 n) {
+    for (u32 i = 0; i < n; i++) {
+        srvconn_teardown(waiting[i]);
+        srvconn_unref(waiting[i]);
+    }
+    wakeup(&e->accept_rendez);
+    poll_waiter_list_wake(&e->poll_list);
+}
+
 // srv_registry_drain — tear down every pending connection in `reg`,
 // wiping each entry to FREE, then wake any accept/poll waiter. Shared by
 // srv_registry_reset (test harness, on the boot registry) and
@@ -213,20 +233,11 @@ static void srv_registry_drain(struct SrvRegistry *reg) {
     for (u32 i = 0; i < SRV_MAX_SERVICES; i++) {
         struct SrvService *e = &reg->entries[i];
         struct SrvConn *drained[SRV_ACCEPT_BACKLOG];
-        u32 n = 0;
         irq_state_t s = spin_lock_irqsave(&reg->lock);
-        for (struct SrvConn *cn; n < SRV_ACCEPT_BACKLOG && (cn = srv_backlog_pop_locked(e)); )
-            drained[n++] = cn;
+        u32 n = srv_backlog_take_locked(e, drained);
         srv_clear_locked(e);
         spin_unlock_irqrestore(&reg->lock, s);
-        for (u32 k = 0; k < n; k++) {
-            srvconn_teardown(drained[k]);
-            srvconn_unref(drained[k]);
-        }
-        // A thread blocked in srv_accept_blocking, or polling the listener, observes
-        // state != LIVE and returns.
-        wakeup(&e->accept_rendez);
-        poll_waiter_list_wake(&e->poll_list);
+        srv_entry_end(e, drained, n);
     }
 }
 
@@ -613,22 +624,15 @@ static void srv_proc_exit_notify_in(struct SrvRegistry *reg, struct Proc *p) {
     u64 stripes = proc_stripes(p);
     if (stripes == 0) return;
 
-    // Collect this poster's pending connections + tombstoned services so
-    // the heavy work (srvconn_teardown / srvconn_unref take the SrvConn's
-    // own locks; wakeup takes a Rendez lock) runs OUTSIDE the registry
-    // lock — the srvconn.c teardown discipline keeps those off any path
-    // that re-enters the registry lock. A Proc may post more than one
-    // service (test_devsrv post_basic posts two), so every matching entry
-    // is tombstoned, not just the first.
-    struct SrvConn    *drained[SRV_MAX_SERVICES * SRV_ACCEPT_BACKLOG];
-    u32                n_drained = 0;
-    struct SrvService *tombed[SRV_MAX_SERVICES];
-    u32                n_tombed = 0;
-
-    irq_state_t s = spin_lock_irqsave(&reg->lock);
+    // A Proc may post more than one service, so every matching entry is tombstoned. One at a
+    // time, as in srv_registry_drain; the Proc posts nothing more (srv_posts_closed).
     for (u32 i = 0; i < SRV_MAX_SERVICES; i++) {
         struct SrvService *e = &reg->entries[i];
-        if (e->state == SRV_STATE_LIVE && e->poster_stripes == stripes) {
+        struct SrvConn *drained[SRV_ACCEPT_BACKLOG];
+        u32 n = 0;
+        irq_state_t s = spin_lock_irqsave(&reg->lock);
+        bool mine = e->state == SRV_STATE_LIVE && e->poster_stripes == stripes;
+        if (mine) {
             // Tombstone: the name stays reserved (re-postable only by a
             // joey-marked Proc — CORVUS-DESIGN.md §6.1), the dead poster
             // identity is cleared so a tombstone carries no live poster.
@@ -636,32 +640,13 @@ static void srv_proc_exit_notify_in(struct SrvRegistry *reg, struct Proc *p) {
             e->poster_stripes = 0;
             e->poster_pid     = 0;
             e->poster_principal = PRINCIPAL_INVALID;
-            // Drain the accept backlog: no live server remains to accept
-            // these connections, so each is torn down (its client wakes
-            // with EOF rather than hanging on a dead server).
-            for (;;) {
-                struct SrvConn *cn = srv_backlog_pop_locked(e);
-                if (!cn) break;
-                drained[n_drained++] = cn;
-            }
-            tombed[n_tombed++] = e;
+            n = srv_backlog_take_locked(e, drained);
         }
-    }
-    spin_unlock_irqrestore(&reg->lock, s);
-
-    for (u32 i = 0; i < n_drained; i++) {
-        srvconn_teardown(drained[i]);   // EOF both rings — wakes the client
-        srvconn_unref(drained[i]);      // drop the backlog reference
-    }
-    // Wake any thread blocked accepting on a tombstoned service — it sees
-    // state != LIVE and srv_accept_blocking returns NULL. Defensive: the
-    // exiting poster is normally its service's only accepter.
-    //
-    // Also wake every listener poller (P5-poll-b): a tombstone surfaces
-    // POLLHUP on the listener. specs/poll.tla MakeReady.
-    for (u32 i = 0; i < n_tombed; i++) {
-        wakeup(&tombed[i]->accept_rendez);
-        poll_waiter_list_wake(&tombed[i]->poll_list);
+        spin_unlock_irqrestore(&reg->lock, s);
+        // No live server remains to accept these connections: each client wakes with EOF
+        // rather than hanging on a dead server, a poller of the listener with POLLHUP
+        // (specs/poll.tla MakeReady).
+        if (mine) srv_entry_end(e, drained, n);
     }
 }
 

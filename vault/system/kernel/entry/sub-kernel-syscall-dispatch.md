@@ -287,6 +287,12 @@ the phenotype's readlinkat already had. Tests: `sys_stat.lstat_readlink_for_proc
 (test_stalk, the cores over the D-1 symlink fixture) and
 `syscall.dispatch_symlink_reads` (both numbers reach their handlers).
 
+**An open joins a relative path in a frame of its own (2026-12-25).** `sys_resolve_kpath_for_proc`
+sends a relative path with the `FROM_ROOT` sentinel to `sys_resolve_in_cwd` (noinline), which
+joins it to the cwd and comes back with an absolute one. The joined path is a KiB of the kernel
+stack with the whole resolution below it; an absolute path, and the open leg of a create, which
+has joined already, do without. It is entered once, since what it hands back begins with '/'.
+
 ## The sync create chokepoint: session ends, the created mode, SYS_UMASK (2026-10-19, B-3e M7 + M8)
 
 `spoor_create_install` admits a create through a 9P session only to a principal
@@ -2278,7 +2284,8 @@ cores, with a readable descriptor reaching the `may_back_mapping` floor as the
 control), the window check
 (`mmap_fixed_window`: `[EXEC_USER_BURROW_BASE, EXEC_USER_BURROW_TOP]`), the
 vouching (`exec_map_vouched`: a `may_back_exec` Dev AND a mount not marked
-`MNOEXEC` AND a Proc that is not confined, `proc_confined`) and the replace (`burrow_map_fixed` -> `vma_replace_range_in`, the
+`MNOEXEC`, asked of the file with `mount_noexec_covers_file`, so that a session which took a dead
+one's place is covered too, AND a Proc that is not confined, `proc_confined`) and the replace (`burrow_map_fixed` -> `vma_replace_range_in`, the
 B-1a' range detach, whose refusal set is the munmap gate's). The prot word
 passes straight through: a `_Static_assert` pins `BURROW_PROT_*` equal to
 `VIV_PROT_*`. One answer does not: the cores refuse an unvouched exec map with

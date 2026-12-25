@@ -264,6 +264,23 @@ an opened file, and one that its Dev does not lend (`Dev.lends`: that of a 9P se
 has gone, and every other Dev's). `stalk_cross_mounts`, the
 public entry, always clones.
 
+**A source whose server is gone is replaced (vote 226, `docs/NET-SUPERVISION-DESIGN.md`).**
+`stalk_stand_on_source` is `stalk_stand_on` with one question before it, `Dev.again`
+([[sub-kernel-dev]]): is there a session that took this one's place? Both hops of
+`stalk_cross_src` ask it, the first source and each one mounted over it. With an answer the new
+root goes into the caller's own mount entries in the old one's place
+(`mount_source_replace`, [[sub-kernel-territory]]) and the path goes on in it. Would the new
+root close a ring of mounts, the crossing fails with `ELOOP`. A caller out of memory or
+interrupted gets that errno. In every other case the old source is crossed as before, whose
+walk says why it fails. A covered member (`MCOVERED`) is never asked: it is the mount point's own
+directory, not a tree somebody serves here. Nothing else in the resolver asks: an open file, a
+working directory, a root and a dirfd stay in the session they were opened in (I-11).
+
+A session is replaced only when the kernel knows that its server is gone
+(`p9_client_is_gone`). A server that vanished without its connection saying so fails one
+crossing with `EIO`; that failure marks the session dead, and the next crossing opens the
+name again.
+
 ### Union resolution (the UM arc)
 
 A mount point with >= 2 members is a **union** (grafted sources, plus, since

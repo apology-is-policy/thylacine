@@ -65,6 +65,13 @@ without the clone, whose walk fails with `EIO` and latches the session dead, a `
 the mount would be answered from the cache, for as long as nothing else used the session
 (`dev9p.lookup_through_a_mount_of_a_dead_session`, whose server goes unannounced).
 
+Three more hooks let a mount follow a restarted service (vote 226; [[sub-kernel-dev]] says what
+each promises). `dev9p_again` hands the question to the session (`p9_attached_again`,
+[[sub-kernel-ninep-attach]]), which alone knows its root and its record; `dev9p_family` is the
+record's address, the same for every session made of one opened name; `dev9p_newest` is
+`p9_attached_newest`. All three answer nothing for a Spoor whose session was not opened by a
+name in `/srv` (a pipe or a byte-mode attach). The fids of the old session stay its own.
+
 The directory fids this Dev parks are the kernel's (FT-3a3, ARCH 21.12 part 7): `dev9p_close`
 enters and parks the fid in one step (`p9_client_dirfid_put`, which uncharges its walker); a
 bind-form resolve that re-issues one takes it (`p9_client_dirfid_take`: charged to the resolving
