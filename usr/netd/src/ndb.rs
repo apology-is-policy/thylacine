@@ -32,7 +32,7 @@ pub fn lookup_host(name: &[u8]) -> Option<[u8; 4]> {
             if let Some((attr, val)) = split_eq(tok) {
                 match attr {
                     b"ip" => ip = parse_ipv4(val),
-                    b"sys" | b"dom" if val == name => matched = true,
+                    b"sys" | b"dom" if val.eq_ignore_ascii_case(name) => matched = true,
                     _ => {}
                 }
             }

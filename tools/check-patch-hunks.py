@@ -33,6 +33,11 @@ that read this tool's clean output as "no fuzz/offset/reject line" was wrong).
 An offset is harmless on its own; fuzz is not, and the pouch musl series is
 applied with -F 0 in build_sysroot so a context mismatch fails the build.
 
+A PATCH NOBODY APPLIES. Where a directory has a `series` file, the build applies
+what that names and nothing else. A patch file beside it that the series does
+not name is left out without a word, and whatever tests a tree patched by other
+means stays green. So the two are held against each other here.
+
 Usage: tools/check-patch-hunks.py [dir ...]     (default: the tree's patch dirs)
 """
 import re
@@ -86,6 +91,17 @@ def classify(lines, start, want_old, want_new):
     return old, new, dropped_added
 
 
+def series_faults(series):
+    """What a `series` file and the patches beside it disagree about."""
+    named = [ln.strip() for ln in series.read_text().splitlines()
+             if ln.strip() and not ln.lstrip().startswith('#')]
+    there = {p.name for p in series.parent.glob('*.patch')}
+    return ([f'{n} stands beside it, and no line names it: the build leaves it out'
+             for n in sorted(there - set(named))] +
+            [f'names {n}, which is not there' for n in sorted(set(named) - there)] +
+            [f'names {n} twice' for n in sorted({n for n in named if named.count(n) > 1})])
+
+
 def main(argv):
     roots = argv[1:] or ['usr', 'third_party']
     repo = pathlib.Path(__file__).resolve().parent.parent
@@ -94,6 +110,13 @@ def main(argv):
         base = (repo / root) if not pathlib.Path(root).is_absolute() else pathlib.Path(root)
         if not base.exists():
             continue
+        for series in sorted(base.rglob('series')):
+            if not series.is_file():
+                continue
+            rel = series.relative_to(repo) if repo in series.parents else series
+            for fault in series_faults(series):
+                errors += 1
+                print(f'ERROR {rel}: {fault}')
         for path in sorted(base.rglob('*.patch')):
             try:
                 text = path.read_text(errors='replace')

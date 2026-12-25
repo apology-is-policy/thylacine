@@ -235,9 +235,22 @@ session ([[seam-56-netd-cancelled-tag]]).
 static ndb (`ndb.rs`: the compiled-in ndb(6) subset — netd, a confined
 I-34 leaf, cannot read `/lib/ndb/local`; the build bakes a
 byte-identical copy there) → DNS (the shared `dns::Socket`
-seeded from the lease's resolver; no resolver → the empty answer, fail
-closed fast). An unresolvable/malformed dial fills the EMPTY answer —
-the Plan 9 "no reachable path" signal, never an error frame. The
+seeded from the lease's resolver). The answer is an `Addresses`: up to 16
+addresses, a line each; none, when there is no such name or it has no IPv4
+address, and for a malformed dial — the Plan 9 "no reachable path"
+signal; or the errno of a question nobody could answer (`ETIMEDOUT`, `EIO`,
+`ENETUNREACH` with no resolver, at once), which every read of it
+gets. A read gives one line, or a piece of one: Go takes each read for a
+line. An IPv6 address, which a listener on `[::1]:0` asks `cs` for, is no name:
+no line, and nobody is asked. The two are kept apart because a program remembers the first for a
+while (NET-DESIGN 5). smoltcp tells netd which it was by the port's patch
+`0008`: a failing server is passed over, also one that says so with a header
+alone, an alias's target is found wherever
+in the answer it stands, names are compared without case, an answer cut
+off before an address or led over more than 16 aliases is no answer, and only
+the server that the question went to is heard. A question's port is drawn without a
+look at the ports in use, so a datagram is offered to the questions first and
+goes on to a conversation when it answers none. The
 smoltcp query lifetime is the central hazard: `get_query_result` FREES
 the slot on a result and PANICS on a freed slot, so the handle lives
 in exactly one place (`Query.query`), is nulled the instant a result
@@ -245,15 +258,26 @@ is observed, and `dns_cancel` runs only on a still-pending handle —
 the single-completion discipline (net-4d, verified against smoltcp
 source). The net-4d F1 guards keep the single `deferred` slot sound
 against concurrent multiplexed reads: a second read on a deferred fid
-gets an empty Rread (the first keeps its answer) and a re-write while
-deferred is rejected `E_PROTO`.
+is refused `EBUSY` (the first keeps its answer; an empty Rread would tell the
+second that there is no such name) and a re-write while deferred is rejected
+`E_PROTO`. A Tflush lets go of the held read and not of the question: the
+reader whom a signal took away comes back and waits on. It ends with the fid
+or a new question.
 
-A client-facing footgun falls out of the numeric-first resolution order: a
-resolve issued for the IP only must still pass a **non-zero service**, because a
-`0` service is not special-cased — it falls through to an ndb lookup of the
-literal `"0"` and misses. The native `net::resolve` front door and the tools
-built on it (`nslookup`, `ping`) pass a valid numeric service (80) even when the
-port is immaterial, precisely to stay on the numeric path.
+**The random numbers.** `iface::Config.random_seed` is 32 bytes from
+`t_getrandom`, the key of a ChaCha20 stream (the port's patch `0007`): the
+number and port of a DNS question and a connection's first sequence number are
+what a forged answer or segment must carry. smoltcp's own generator is a
+counter with public constants whose output is half of its state, so two or three
+numbers that a dialled server sees foretell all the later ones. The two loopback stacks take
+fixed seeds, nobody but this machine being on them.
+
+**What `cs` tells a listener.** `*` as the host is every address and is answered
+as `*`, without a question to anybody; port 0 is any port. `announce` takes both.
+Until 2026-12-25 `*` went to the name server and `0` to `ndb` as a service
+name, and both read empty, on which Go's `net.Listen(":0")` crashed. A tool that
+resolves a host alone (`nslookup`, `ping`) still passes port 80, which says
+nothing.
 
 **How a dial ends** is [[sub-netd-stream]]'s `Stage` (2026-12-22; before it a
 `Slot.dial` record of 2026-09-24, and a deadline sweep of #293 beside it). What it
@@ -326,7 +350,12 @@ newfid; a partial walk binds nothing; first-component miss → ENOENT.
 fails closed on an unfilled trio → the whole /net walk would be
 DENIED) + size (`render_summary().len()` for the summary — its body is
 a per-read Vec render, since a multi-connection table exceeds the
-256-byte `Content` cap). `h_readdir` uses the ordinal resume cookie
+256-byte `Content` cap). The file type in the mode is what the kernel goes by
+when a note comes during a read or a write (ARCHITECTURE 8.8.3): `data` is a
+socket and `cs` and `dns` are character devices, where a wait may end;
+everything else is a regular file, where it may not. `Net::mode` is the one
+place that says so, and a listing's entry type is the same type.
+`h_readdir` uses the ordinal resume cookie
 (first entry 1, never 0) under `rreaddir_budget` (count ∧ msize minus
 the 11-byte Rreaddir overhead — the net-2d F1 parity with `h_read`).
 
@@ -412,8 +441,8 @@ construction. Three obligations a concurrency lift must re-establish
   wait, with `P9_DATA_NOWAIT` or `nonblock`, `E_AGAIN`; a failed dial's `data`
   open, held or not, the dial's errno. What a verb, a read and a write of `data`
   refuse in each state: NET-DESIGN 3.5 and 3.6, whose tables are the contract.
-- cs/dns: unresolvable → the EMPTY answer (0-byte read), by design not
-  an error.
+- cs/dns: no such name, or no name → the EMPTY answer (0-byte read), by design
+  not an error; nobody who could say → the read's errno.
 - A reply write that fails, except for want of room, marks the Conn's peer gone: srvconn
   answers EPIPE once the peer hung up. Its later replies are dropped and its
   requests still run, as Plan 9's lib9p serves each request it read before EOF
@@ -484,6 +513,8 @@ net-2d/3d/4d/8d/weft-7):
 - netd neither fragments nor reassembles IP: a datagram over the network is at
   most the MTU less 28 bytes (1,472), and an ICMP port-unreachable from the
   network is not told to the conversation. Per-protocol ndb services.
+- Names: only the lease's first resolver is asked, nothing is cached, and there
+  is no `ptr` and no `aaaa`.
 - Weft #289 (a transient `SYS_WEFT_MAP` failure pins a flow byte-copy
   — the consumed-id idempotence; the kernel-side `SYS_WEFT_UNSHARE` GC
   is the fix) — carried here until the weft sweep mints its own note.
