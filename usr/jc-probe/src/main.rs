@@ -659,15 +659,25 @@ fn nested_leaves_alone(d: &mut Driver, shell_fg: i64) -> bool {
         t_putstr("jc-probe: FAIL (the /proc suspend write was refused) at leg nested\n");
         return false;
     }
+    // The inner shell ends, and the outer one has only read keys meanwhile: it has run nothing,
+    // after which it would have taken the terminal back whoever had it.
     if !d.read_until(m, b"Stopped  ut", 1, "nested-stop")
         || !await_terminal(d.mfd, shell_fg, false, "nested-stop")
-        || !d.send(b"echo outer | tr a-z A-Z\r", "nested-outer")
-        || !d.read_until(m, b"OUTER", 1, "nested-outer")
+        || !d.send(b"echo outer | tr a-z A-Z", "nested-outer")
+        || !d.read_until(m, b"outer", 1, "nested-outer")
         || !await_end(inner, "nested-inner-end")
     {
         return false;
     }
-    // The inner shell has done all it will ever do. Whoever has the terminal now keeps it.
+    // SAFETY: SVC wrapper on the live master.
+    let has = unsafe { t_tty_get_fg(d.mfd) };
+    if has != shell_fg {
+        t_putstr(&format!("jc-probe: FAIL (nested-inner-end: group {} has the terminal)\n", has));
+        return false;
+    }
+    if !d.send(b"\r", "nested-outer") || !d.read_until(m, b"OUTER", 1, "nested-outer") {
+        return false;
+    }
     let after = d.past(m, b"OUTER").unwrap_or(m);
     d.read_until(after, PROMPT, 1, "nested-outer-prompt")
         && await_terminal(d.mfd, shell_fg, false, "nested-outer")
