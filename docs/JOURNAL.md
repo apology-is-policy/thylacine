@@ -221,6 +221,26 @@ Branch corona/accounts-on-b3k, d96437779. Opus 5.6. Three merges (129046247 main
 
 ---
 
+## 2026-12-25 (aux): a logout that ends what the session started
+
+The Mac runner arc, station 6, on main a30d50e40. Opus 5.6. The operator voted on the rule (M129): nothing that a person starts outlives the logout.
+
+**What came out.** Three defects of the logout, all older than this arc and all seen on a guest. A program that had called `setsid` kept the home's mount, and no login came any more (OPEN-BUGS 2026-12-25T08:05:00Z). One that had let the home go kept its handle to the console, and printed the name and the passphrase that the next person typed at the login (07:24:00Z). And `cp /bin/echo ~/e; ~/e hi; exit` was enough to lock everybody out: no program was left, but the image cache kept the file, the file kept the home's 9P session, and login waited for the server of that session without a limit (15:10:19Z).
+
+A process has a second session number now, `login_sid`, that it cannot change and hands to its children. The logout ends whoever has the leader's number in either field. A 9P session counts its holders apart from the image cache's opens, and the last holder has the cache drop the session's files. joey reaps while a session runs, for a program that has ended keeps its mappings until then. login waits ten seconds for the home's server, ends it, and goes on to evict the key.
+
+**Numbers.** Kernel suite 2985 of 2985; 24 planted faults, each red. On guests `ls-logout`, `ls-3b` and two scenarios of one case each pass; those two are red on the system as it was, and red with the new login on the old kernel, with `still in use after 10 s`.
+
+**Wrong turns.**
+- The first scenario for the console handle passed and was wrong: it typed nothing after the first attempt. The third run typed two, and the left-over program printed the second one's name and passphrase whole.
+- My first proposal was a console handle that ends with its session. It cures the second defect alone. The number cures the first two, and the operator chose it.
+- The third defect was found by reading, by the review of the cure for the first two. I had taken "no program is left" for "nobody holds the home".
+- In the cure for that one I missed a way into the count: a walk that is answered after its thread was killed. Each such walk made the holders one fewer, for good. The count is loud now: below 0, or other than 0 at the session's end, is an extinction.
+- The ten seconds made three older scenarios blind. They took the login's return for the proof that nothing held the home, and it returns in every case now. The line about a held home fails every scenario, whatever it waits for.
+- The first boot of the new kernel ended at a boot check of a UDP socket. The image was from before main's change of the wire between the two. A new base was baked, and all the runs were made on that.
+
+**What is not covered.** The models `specs/burrow.tla` and `specs/fid_table.tla` were not run again; there is no host for TLC at present, their text is unchanged, and they do not model the holders' count. A graphical logout now also ends an editor that is still saving unsaved text; the manual says so.
+
 ## 2026-12-25 (aux): a sound device that a guest could crash, and 10 ms that were played twice
 
 The Mac runner arc, station 6 again, on main 1a0fb5b7f. Opus 5.6. The shutdown's programs and what a logout ends still wait for the operator.

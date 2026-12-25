@@ -742,7 +742,8 @@ load-bearing:
   for that reason (`proc_spawn_identity`), with `fail-closing`. The [[sub-kernel-death]] hangup hook re-checks `sid == pid`
   regardless. Test: `spawn_job.a_refused_session`.
   The bit confers no cross-authority reach: a hangup-armed leader can only
-  terminate members of *its own* fresh session (its descendants), so the gate —
+  terminate members of *its own* fresh session and what that session started (all of them
+  its descendants), so the gate —
   console-attached OR a `MAY_POST_SERVICE` holder — is about *who may set up a
   self-reclaiming session*, not kill authority; the termination is kernel
   session-*lifecycle* ([[sub-kernel-death]]), so [[inv-i26]] is untouched. login's

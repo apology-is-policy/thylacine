@@ -601,8 +601,17 @@ and its zombie waits in joey's children until joey reaps it.
 `reap_adopted_orphans` drains every zombie that is ready with a non-blocking
 wait-any and never blocks: it stops at 0 (live children remain) or -1 (none).
 It cannot take a child joey is tracking, because every wait joey makes for a
-child it spawned is by pid, and the sweep runs only between session waits in the
-getty loop, never between a spawn and its wait. Each reap prints one line. A pid
+child it spawned is by pid, and the sweep runs only between sessions in the
+getty loop, never between a spawn and its wait.
+
+While a session runs, `wait_session` waits for any child and reaps it, until login's
+pid comes (2026-12-25). Until then a zombie of the session stayed for its whole length,
+and at the logout that was a circle: the zombie's mappings held the home's 9P session,
+login waited for the home's server, and joey for login. A server's end is said when it
+happens. An orphan's line would fall into the middle of what somebody works on, so the first 32
+are kept and said at the session's end, and the rest are counted.
+
+Each reap prints one line. A pid
 in the daemon registry is labelled `DAEMON EXITED`, a registry that overflowed
 is labelled UNKNOWN, and anything else is an adopted orphan; the kernel's
 adoption line (`proc: orphan pid=... name=...`) names which Proc it was. The

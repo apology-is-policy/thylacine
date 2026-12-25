@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## The closer's queue and the reclaim (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
@@ -127,6 +127,16 @@ Tclunk is sent.
   unref runs `attached_destroy_inner`. `p9_attached_destroy` is a legacy
   alias for unref, compiled only with the tests. An unref past zero is swallowed (magic-guarded silent
   fail — the v1.0 disposition, noted in code).
+- `held` beside `ref` (2026-12-25): the references that are not opens handed over to the image cache.
+  `p9_attached_unhold` takes a handed-over open out of it, and that open's close drops its reference
+  with `p9_attached_unref_unheld`. Whoever brings `held` to 0, a close or a hand-over, has the cache drop
+  the session's idle images, so that a session no name leads to ends instead of waiting for the cache
+  ([[sub-kernel-image]]). It may sleep, as the last unref may, and the caller's own reference keeps the
+  session meanwhile. `held` does not come back for an opener: a walk needs a holder's Spoor. An entry of the
+  closer holds the session until its Tclunk is sent, one for the fid of a flushed walk's late reply too
+  (`attached_tryref`), and its end asks again. The two counts are raised together everywhere. A `held` that
+  would go below 0, or that is not 0 when the session is destroyed, is an extinction: a count that is one
+  too low has no other sign than an image cache that keeps nothing of the session.
 - `p9_attached_install_transport(a, adapter, tx, rx)` — first-call-wins
   transfer of adapter + transport-Spoor ownership INTO the attached, so the
   last unref releases them in the right order.
@@ -575,6 +585,9 @@ are rare (mount-time); nothing here is hot.
 
 ## Caveats
 
+- `held` and the counts of a Burrow are read crosswise by two CPUs, the last holder's and the last unmap's
+  (`attached_let_go`, `burrow_only_cached_locked`): each writes its own, then a full fence, then reads the
+  other's. Without one of the fences both can miss, and the session stays until the cache needs the slot.
 - `p9_attached_create` captures `transport_ops` by value but the `ctx`
   pointer must outlive the attached.
 - A `p9_attached_unref` past zero is silently swallowed (magic still valid

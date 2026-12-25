@@ -3425,14 +3425,15 @@ _Static_assert(SYS_NAME_IS_PATH != SYS_WALK_OPEN_FROM_ROOT &&
 // post-rfork since the child still carries the parent's pgid; SPAWN_EXT_JOB beside
 // this bit is -T_E_INVAL) AND arm
 // PROC_FLAG_SESSION_HANGUP on it, so when that leader exits the kernel
-// terminates the remaining members of its session (the legate-teardown pattern
+// terminates the remaining members of its session, and what else the session started
+// (Proc.login_sid; the legate-teardown pattern
 // applied to the login session -- proc_become_zombie_locked). This is what
 // finally implements A-5 decision (3)'s "no orphaned session Proc": logout
 // terminates the user's session so its per-user encrypted-home mount is fully
 // released. Gated like MAY_POST_SERVICE (a console-attached granter OR a holder
 // of the one-hop bit) -- the login-session-management authority login already
-// holds for CONSOLE_OWNER; the terminate is same-session-only (a Proc could
-// already kill its own descendants), so it confers no cross-authority reach.
+// holds for CONSOLE_OWNER; the terminate reaches the leader's descendants only (a Proc
+// could already kill its own), so it confers no cross-authority reach.
 // NOT a cap (rfork does not propagate proc_flags), so only the marked leader
 // carries the flag.
 #define SPAWN_PERM_SESSION_HANGUP    (1u << 5)

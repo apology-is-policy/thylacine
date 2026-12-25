@@ -301,10 +301,12 @@ static bool vma_free_settled_deferred(struct Vma *v, const struct AddrSpace *pay
     if (v->next || v->prev)     extinction("vma_free of Vma still in a list");
 
     struct Burrow *to_free = NULL;
+    bool freed = false;       // an image that the cache should let go is alive
     if (v->burrow) {
         vma_block_leave(v);
         to_free = burrow_release_mapping_settled_deferred(
             v->burrow, payer, last, (v->flags & VMA_FLAG_WHOLE) != 0, out_refund);
+        freed = to_free && burrow_handle_count(to_free) == 0;
         v->burrow = NULL;
     }
     if (to_free) {
@@ -315,7 +317,7 @@ static bool vma_free_settled_deferred(struct Vma *v, const struct AddrSpace *pay
 
     kmem_cache_free(kmem_cache_of(v), v);
     __atomic_fetch_add(&g_vma_freed, 1u, __ATOMIC_RELAXED);
-    return to_free != NULL;
+    return freed;
 }
 
 bool vma_free_deferred(struct Vma *v, struct vma_gone *gone) {
@@ -1026,7 +1028,7 @@ static void reprotect_merge_in(struct AddrSpace *as, u64 lo, u64 hi) {
         // left to do: a free under as->lock is what the deferred form exists to
         // prevent.
         struct vma_gone none = { 0 };
-        if (vma_free_deferred(b, &none) || none.owed)
+        if (vma_free_deferred(b, &none) || none.burrows || none.owed)
             extinction("vma merge dropped the last ref of a Burrow its neighbour maps");
     }
 }

@@ -116,7 +116,8 @@ exit and a kill alike:
 - **the arm-6 session hangup** (`proc_session_hangup_if_leader`, IDENTITY-DESIGN
   9.9.1): if this Proc is a `PROC_FLAG_SESSION_HANGUP`-armed session leader
   (`sid == pid`), `proc_group_terminate` every OTHER ALIVE Proc sharing its
-  `sid`. The structural sibling of the legate teardown, placed here for the same
+  `sid`, or started in its login session (`login_sid`, which a `setsid` leaves as
+  it is, [[dec-2026-12-25-logout-ends-all]]). The structural sibling of the legate teardown, placed here for the same
   reason — so logout reclaims the user's session on *every* leader death path (a
   clean `exit`, a kill alike), and no orphaned session Proc keeps the per-user
   encrypted-home mount pinned (with Part D below, each terminated member releases
@@ -386,10 +387,7 @@ strong/weak refs).
 Idempotent with `proc_free`'s later `territory_unref(NULL)`. Since fork
 DEEP-COPIES the territory ([[sub-kernel-proc]]'s `territory_clone`; RFNAMEG
 sharing is unsupported at v1.0), no sibling shares it and I-1 is trivially
-preserved. **F2 (open):** a member that `SYS_SETSID`'s out of the session
-escapes the hangup above and keeps its mount ref pinned — the same stall, for
-that uncommon daemonizing case; the robust cure binds the mount to the DEK
-lease, not to session membership (tracked, arm-6 audit F2).
+preserved.
 
 **The vfork park, and why death pays nothing for it.** A fork that shares the
 parent's address space suspends the parent until the child leaves it, and the
@@ -654,12 +652,8 @@ What a change **must** re-establish:
   because the IRQ-from-EL0 tail evaluates only `group_exit_msg`, so an IPI
   cannot accelerate an interrupt-death. The no-IPI shape is also what lets
   the unit test drive the real waker on the single-CPU harness.
-- **Logout reclaims the session's process *tree*, not every process that ever
-  had the sid.** The arm-6 hangup sweeps by `sid`, so a member that `SYS_SETSID`s
-  into its own session escapes it and keeps the per-user home mount pinned — the
-  logout stall persists for that (uncommon, daemonizing) case. The reported bug
-  (a plain background job) is fixed. The residual is arm-6 audit F2: the robust
-  cure binds the mount lifetime to the DEK lease, not to session membership.
+- **Nothing that a login session started outlives it**, also not on purpose. A
+  program that is to go on after the logout has no door today.
 
 - **A single-thread guarantee bounds threads, and says nothing about other
   processes.** exec resets the signal dispositions, and for one release it did so
@@ -741,7 +735,7 @@ Proc" — kernel-driven because login lacks CAP_KILL (I-26 untouched). Scripture
 `564de51c` (IDENTITY-DESIGN 9.9.1). Formal audit (holotype-reviewer, Opus
 fallback — Fable out of credits): SOUND 0/0/0/2 P3 — F1 fixed (the `sid==pid`
 isolation's dependency on non-recycling pids documented at `session_hangup_cb`),
-F2 tracked (the `setsid`-daemon residual, Mechanism + Caveats above). SMP gate
+F2 tracked (the `setsid`-daemon residual, closed on 2026-12-25 by `login_sid`). SMP gate
 40 boots, 0 corruption; ls-imperium arms 0-6 PASS.
 
 2026-10-29 (thread-model C7): `el0_return_die_check` now runs on every first entry as well -- a spawned, forked or exec'd thread's first entry takes the EL0-return tail -- so "at every return-to-EL0" above has no exception left ([[sub-kernel-exception]]).
