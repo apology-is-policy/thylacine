@@ -241,8 +241,8 @@ closes it. `free N` leaves the machine's pool N MiB: the probe gives back what i
 and less, each committed whole, until the headroom of its own account, which has no limit, is less than 1 MiB above
 that. It says what is left and the pressure level; `free all` gives everything back. `footprint` says what the account
 has taken, what that was at most since the last such line, looked at each tenth of a second, and what `/ctl/memory`
-has free in the whole machine. It ends with the program and its
-status. It is the one way to narrow a whole session, whose own account only login can limit; `ls-halcyon-relief.exp`,
+has free in the whole machine. It ends with the program, and says
+the status it passes on. It is the one way to narrow a whole session, whose own account only login can limit; `ls-halcyon-relief.exp`,
 `ls-halcyon-under-pressure.exp` and `ls-halcyon-footprint.exp` run `halcyond --session` with it.
 
 `capacity-probe session` says what account it is on, what that has taken and what it may still have, in KiB, on its

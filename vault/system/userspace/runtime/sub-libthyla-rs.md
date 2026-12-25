@@ -10,6 +10,7 @@ code:
   - usr/lib/libthyla-rs/src/cap.rs
   - usr/lib/libthyla-rs/src/env.rs
   - usr/lib/libthyla-rs/src/err.rs
+  - usr/lib/libthyla-rs/src/last_words.rs
   - usr/lib/libthyla-rs/src/fs/dir.rs
   - usr/lib/libthyla-rs/src/fs/file.rs
   - usr/lib/libthyla-rs/src/fs/metadata.rs
@@ -211,7 +212,12 @@ brings its own static-BSS allocator; declaring one here would break that link.
 
 `_start` calls a small Rust shim that stashes `(argc, argv)` for `env::args()`,
 walks the auxv once, then calls `rs_main` and tail-calls the exit syscall with
-its return value. A panic exits with status 1.
+its return value. A panic says one line and exits with status 1 (`last_words.rs`):
+`NAME: panicked at FILE:LINE`, and the text where that is fixed in the source. A message
+made of values is left out, for it can hold what the program was given, and some are
+given passphrases. The line goes to fd 2 where that is a terminal. A program started
+without standard files has something else there, a connection or a file of its own, and
+says it on the kernel's console.
 
 ## Mechanism
 
@@ -837,17 +843,12 @@ instant, and falling back to the syscall when the page is absent.
   too (`InvalidArgument` when nothing is mounted) instead of answering
   `NotFound` for every failure. A bare -1 still reads as `InvalidArgument`.
 
-- **`Stdio::Null` is unimplemented for a reason that expired.** Three places
-  say the discard mode cannot be built for want of a kernel bit-bucket device.
-  That device has existed since `/dev` became a mounted namespace directory —
-  it reads end-of-file, consumes writes, is world-readable-and-writable, and
-  the boot fails if the mount does. The ported toolchain already redirects from
-  it. Meanwhile the one native consumer that needs discard — the driver
-  supervisor — opens the device itself and passes it as a file, in a
-  byte-identical three-line closure written out **twice** in one file, each
-  with its own failure arm. This is the arc's stale-reason shape with a
-  difference: it is not latent. The need was demonstrated, the workaround
-  shipped, and the library still declares the feature impossible. Task #99.
+- **`Stdio::Null` is `/dev/null`, opened by the spawn** (2026-12-25), for reading at the
+  input and for writing at the outputs, in the caller's namespace; where that has no such
+  file the spawn fails as the open does. Until then it answered `NotImplemented` for want
+  of a device that had long existed, and the first program written against it failed in
+  its first guest run (OPEN-BUGS S29-529). `coreutil-smoke` checks both directions on the
+  device. The driver supervisor still opens the device itself, in the same three lines twice.
 
 - **A `File`'s rights word is a constant, and its accessor documents the table
   it does not implement.** The handle type's accessor is documented as "the
@@ -861,13 +862,10 @@ instant, and falling back to the syscall when the page is absent.
   handle accessor has exactly one caller, the file accessor has none — so the
   wrong value is currently inert. Task #100.
 
-- **Exhausting memory is indistinguishable from a panic, and neither says
-  anything.** There is no custom allocation-error handler, so an allocation the
-  system refuses panics, and the panic handler exits with status 1 discarding
-  the message. Out of memory and a logic panic are one exit status and no
-  output. The panic handler's own comment scopes a richer path as future work;
-  until then, a native program that dies has told its parent almost nothing.
-  The fallible forms (`Vec::try_reserve` and the like) see a refusal, but the
+- **Exhausting memory and a panic are one exit status.** A refused allocation
+  panics, and its line names the allocator's source (2026-12-25; until then no
+  panic said anything). A program that the kernel ends at a page it finds no
+  memory for says nothing. The fallible forms (`Vec::try_reserve` and the like) see a refusal, but the
   heap reserves lazily, so a refusal means the address space ran out; memory
   runs out at the page a program first touches, and the kernel ends whichever
   program touched it -- not necessarily the one that grew, since nothing picks

@@ -335,11 +335,17 @@ test; `pty-4.exp` requires 130 after `fg` + Ctrl-C, and 139 for
 `pouch-hello-fault` in a `let x = $(...)` and as a script's exit code (a
 failed command ends a script, which exits with that `$status`).
 
-**Who reads the terminal** (2026-12-25, PTY-DESIGN 4.2). Under job control the
-first element of a pipeline has the terminal as its input in the background too.
-One that reads it there is stopped by `tty:ttin`, so it takes nothing typed at the
-prompt. Until then it got an empty pipe, because nothing would have stopped it; the
-console path still does that.
+**Who reads the shell's input** (2026-12-25, UTOPIA-SHELL-DESIGN 10.5, PTY-DESIGN 4.2).
+`passes_input` is the one rule, for a command that names no input of its own and stands
+in front, behind (`&`) or in a substitution. Under job control one in front has the
+terminal, and so has one behind: it is stopped by `tty:ttin` when it reads, so it takes
+nothing typed at the prompt. In a script (`Env.script_input`, set by `ut` when it runs a file
+and its fd 0 is open) one in front and a substitution's first get the script's input, and one
+behind gets none, as in rc and sh. Everywhere else the input is a pipe that has ended, because
+the line editor reads fd 0. Until 2026-12-25 a script's commands got that too, and no
+script could be a filter. The table is `who_gets_the_shells_input` on the host; on the device
+`u-redir-test` runs four scripts behind a pipe and one without an input, which must fail, and
+`jc-probe`'s leg nested has a `head` and a `ut` in a script read the terminal.
 
 A stop is kept per element (`JobPid.stop`, the signal) and announced per job, once:
 `mark_stopped` notes the step from running to stopped, `take_notifications` says it,

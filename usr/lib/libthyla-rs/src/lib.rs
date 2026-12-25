@@ -10,7 +10,7 @@
 //                                 usr/scripts/aarch64-userspace.ld keeps it
 //                                 alive across the rlib boundary so the
 //                                 binary doesn't need to redeclare it.
-//   - #[panic_handler]          — default impl tail-calls t_exits(1). A
+//   - #[panic_handler]          — says where in one line, then t_exits(1). A
 //                                 binary that wants a richer handler depends
 //                                 on libthyla-rs with `default-features =
 //                                 false` and provides its own (Phase 5+
@@ -114,6 +114,8 @@ pub mod hardware;
 pub mod identity;
 pub mod io;
 pub mod jit;
+#[cfg_attr(feature = "host-test", allow(dead_code))]
+mod last_words;
 pub mod loom;
 pub mod mycelium;
 pub mod net;
@@ -4506,13 +4508,25 @@ pub(crate) fn vdso_now_pair_ns() -> Option<(u64, u64)> {
 // Panic handler.
 // =============================================================================
 //
-// Required by no_std. v1.0 P4-Ic4 response: SYS_EXITS(1). Phase 5+ can
-// add a richer panic path (panic message → t_puts) via a Cargo feature
-// flag once the runtime crate matures.
+// Required by no_std: one line (`last_words`), then status 1. The line goes to fd 2 only where that
+// is a terminal. A program that was started without standard files has something else there, a
+// connection or a file of its own, and says it on the kernel's console, as services do.
 #[cfg(not(feature = "host-test"))]
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    unsafe { t_exits(1) }
+fn panic(info: &PanicInfo) -> ! {
+    let (file, line) = info.location().map_or(("?", 0), |l| (l.file(), l.line()));
+    let name = env::args().next().unwrap_or(b"?");
+    let said = last_words::Line::new(name, file, line, info.message().as_str());
+    let said = said.bytes();
+    // SAFETY: SVC wrappers over the live line.
+    unsafe {
+        if !matches!(fd_devclass(2), Some(b'c') | Some(b't'))
+            || t_write(2, said.as_ptr(), said.len()) != said.len() as i64
+        {
+            let _ = t_puts(said.as_ptr(), said.len());
+        }
+        t_exits(1)
+    }
 }
 
 // =============================================================================

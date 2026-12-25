@@ -623,6 +623,20 @@ long_running_command &
 
 Under job control a background job has the terminal as its input, as in bash, and its first read of it stops it (`tty:ttin`) until `fg`: no key typed at the prompt goes to it. A stop posts no note, so its line comes with the next prompt after a command, and once. On the console its input is empty.
 
+**Where a command's input comes from**, if it names none (`<`, a heredoc, a pipe):
+
+| The shell | A command in front | One started with `&` | The first of a `$(...)` |
+|---|---|---|---|
+| a session on a pts | the terminal | the terminal, and a read of it stops it | empty |
+| a session on the console | empty | empty | empty |
+| a script | the script's own input | empty | the script's own input |
+
+A script is a filter, then, as in rc and sh: `pipe | ut script` gives its commands the pipe. The shell has read the script's file whole before the first of them runs, so it takes nothing from them. One started with `&` would race the others for the input, and gets none; both of those shells do the same without job control. On the console the line editor reads the terminal, and a command there would take what is typed next. The full-screen programs, `ptyhost` and `imperium` are the exceptions, by name.
+
+A substitution in a script reads the same input as the commands around it: `$(cat)` leaves them nothing. An interactive `$(cat)` reads nothing, where bash would read the terminal.
+
+The script's row is **proposed** (2026-12-25): built and tested, and to be confirmed by the operator before it lands on `main`. Until now a script's commands had an empty input everywhere.
+
 ### 10.6 Job control builtins
 
 - `jobs` — list tracked children with status (running, stopped, done).

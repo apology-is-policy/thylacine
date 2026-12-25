@@ -711,8 +711,9 @@ fn under_mode<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> i64 {
         };
     }
     cmd.stdin(Stdio::Null).account(h, made);
-    let Ok(mut child) = cmd.spawn() else {
-        return fail("under-spawn");
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => return fail_rc("under-spawn", e.as_errno() as i64, 0),
     };
     let mut line = alloc::vec::Vec::new();
     let mut window = None;
@@ -722,7 +723,10 @@ fn under_mode<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> i64 {
     loop {
         most = most.max(taken_of(h, made).unwrap_or(0));
         match child.try_wait() {
-            Ok(Some(s)) => return s.code().unwrap_or(1) as i64,
+            Ok(Some(s)) => {
+                t_putstr(&alloc::format!("capacity-probe: under ended: status {}\n", s.raw()));
+                return s.raw() as i64;
+            }
             Ok(None) => {}
             Err(_) => return fail("under-wait"),
         }

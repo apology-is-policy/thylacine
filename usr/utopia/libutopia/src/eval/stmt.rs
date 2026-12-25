@@ -79,8 +79,9 @@
 //     followed by an immediate drop of the parent-side pipe end. The
 //     child gets a (functionally inert) pipe; native binaries write via
 //     their fd 1 and don't read fd 0.
-// stdin stays Piped-drop for an ordinary foreground external -- it does not
-// read the console; the shell's wait loop owns fd 0. The ONE exception
+// The input has a rule of its own, `passes_input`: under job control and in a script
+// a command gets the shell's; on the console it gets one that has ended -- it does not
+// read the console; the shell's wait loop owns fd 0. The ONE exception there
 // (LS-7 / Kaua T-4) is a full-screen TUI child (`console::is_raw_command`,
 // e.g. nora): `exec_external_raw` hands it fd 0/1/2 via Inherit + flips the
 // console to RAW for its lifetime + restores on exit -- see `exec_external_raw`.
@@ -548,14 +549,41 @@ fn heredoc_file(body: &str) -> libthyla_rs::err::Result<File> {
 /// fd-less boot-check / test harness has no 0/1/2 to inherit, so Inherit
 /// would fail the spawn). The `drop(child.std*.take())` epilogues stay
 /// correct under Inherit -- `resolve_stdio(Inherit)` keeps no parent end,
-/// so the take() yields None and the drop is a no-op. stdin keeps
-/// Piped-drop either way at LS-2 (interactive child stdin is LS-5/LS-8).
+/// so the take() yields None and the drop is a no-op. For the input see `in_stdio`.
 fn out_stdio(inherit: bool) -> Stdio {
     if inherit {
         Stdio::Inherit
     } else {
         Stdio::Piped
     }
+}
+
+/// Where a command stands that names no input of its own; of a pipeline, its first element.
+#[derive(Clone, Copy)]
+enum Place {
+    Front,
+    /// Started with `&`.
+    Behind,
+    /// In a substitution.
+    Captured,
+}
+
+/// Whether such a command gets the shell's input. Under job control that is the terminal: a
+/// command in front has it, and one behind is stopped when it reads. The shell of a script has
+/// read its file whole, so its input is its commands', as in rc and sh; one behind would race
+/// them for it and gets none, also as there. Elsewhere the line editor reads fd 0, and a command
+/// would take what is typed next.
+fn passes_input(job_control: bool, script: bool, place: Place) -> bool {
+    match place {
+        Place::Front => job_control || script,
+        Place::Behind => job_control,
+        Place::Captured => script,
+    }
+}
+
+/// `Piped` is an input that has ended: every caller drops the parent's end at once.
+fn in_stdio(env: &Env, place: Place) -> Stdio {
+    out_stdio(passes_input(env.job_control.is_some(), env.script_input, place))
 }
 
 /// Resolve an external command name to a path for spawning (#58). The kernel
@@ -712,7 +740,7 @@ fn trim_ascii_ws(mut b: &[u8]) -> &[u8] {
 /// Spawn an external command with redirects applied. Non-redirected
 /// stdout/stderr inherit the console when the shell holds one
 /// (`env.stdio_inherit`, LS-2); otherwise the U-6c `Stdio::Piped` +
-/// immediate parent-side drop. Non-redirected stdin is always Piped-drop.
+/// immediate parent-side drop. A stdin that is not redirected is `in_stdio`'s.
 fn exec_external_redirected(
     env: &mut Env,
     argv: &[String],
@@ -741,9 +769,7 @@ fn exec_external_redirected(
             spawn_cmd.stdin(s);
         }
         None => {
-            // PTY-4b: an un-redirected foreground stdin under job control is
-            // the terminal (see exec_external); a redirect always wins.
-            spawn_cmd.stdin(if jc { Stdio::Inherit } else { Stdio::Piped });
+            spawn_cmd.stdin(in_stdio(env, Place::Front));
         }
     }
     match stdout {
@@ -1022,16 +1048,11 @@ fn spawn_pipeline_elements(
                     spawn_cmd.stdin(Stdio::File(f));
                 }
                 None => {
-                    // Element 0's outer stdin. PTY-4b: under job control it
-                    // is the terminal (the pts), for a background job too: one
-                    // that reads it there is stopped (`tty:ttin`) until `fg`,
-                    // and takes no key typed at the prompt. The console path
-                    // keeps the U-6c Piped-drop: nothing stops a reader there.
-                    if env.job_control.is_some() {
-                        spawn_cmd.stdin(Stdio::Inherit);
-                    } else {
-                        spawn_cmd.stdin(Stdio::Piped);
-                    }
+                    // Element 0's outer stdin. A background job that reads the
+                    // terminal is stopped (`tty:ttin`) until `fg`, and takes no
+                    // key typed at the prompt.
+                    let place = if foreground { Place::Front } else { Place::Behind };
+                    spawn_cmd.stdin(in_stdio(env, place));
                 }
             },
         }
@@ -1447,13 +1468,9 @@ fn exec_external(
     // stdout/stderr inherit the console when the shell holds one
     // (env.stdio_inherit, LS-2) so output is visible; else the U-6c
     // Piped + immediate-drop convention (a fd-less harness has nothing
-    // to inherit). stdin: under job control (PTY-4b, a pts session) the
-    // foreground child reads the TERMINAL (Inherit) -- that is what makes
-    // it interactive and `^Z`-stoppable; on the console it stays
-    // Piped-drop at LS-2 (interactive child stdin needs a pts). See
-    // out_stdio + the module-level note.
+    // to inherit). See out_stdio, in_stdio + the module-level note.
     let jc = env.job_control.is_some();
-    spawn_cmd.stdin(if jc { Stdio::Inherit } else { Stdio::Piped });
+    spawn_cmd.stdin(in_stdio(env, Place::Front));
     spawn_cmd.stdout(out_stdio(env.stdio_inherit));
     spawn_cmd.stderr(out_stdio(env.stdio_inherit));
     if jc {
@@ -2107,8 +2124,7 @@ fn capture_external_pipeline(
     stdout_files[n - 1] = Some(cap_wr);
 
     // Spawn each element. Stdio::File ends are consumed into the child by
-    // spawn(); the outer stdin (element 0) takes the v1.0 Piped+immediate-
-    // drop convention; stderr inherits the console under LS-2 (env.stdio_-
+    // spawn(); the outer stdin (element 0) is `in_stdio`'s; stderr inherits the console under LS-2 (env.stdio_-
     // inherit) so a failing substitution's error is visible, else Piped-drop.
     // A mid-pipeline spawn failure stops spawning; we still drain + reap what
     // launched (their ends + the un-spawned ends drop at return).
@@ -2122,7 +2138,7 @@ fn capture_external_pipeline(
                 spawn_cmd.stdin(Stdio::File(f));
             }
             None => {
-                spawn_cmd.stdin(Stdio::Piped);
+                spawn_cmd.stdin(in_stdio(env, Place::Captured));
             }
         }
         match stdout_files[i].take() {
@@ -3052,6 +3068,20 @@ fn parse_source(env: &mut Env, src: &str) -> EvalResult<Script> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn who_gets_the_shells_input() {
+        // (job control, a script): the command in front, the one behind, the captured one.
+        for (jc, script, want) in [
+            (false, false, [false, false, false]), // the console, and a harness without fds
+            (true, false, [true, true, false]),
+            (false, true, [true, false, true]),
+        ] {
+            let got = [Place::Front, Place::Behind, Place::Captured]
+                .map(|place| passes_input(jc, script, place));
+            assert_eq!(got, want, "job control {jc}, script {script}");
+        }
+    }
 
     #[test]
     fn a_job_is_raw_when_it_is_one_full_screen_program() {

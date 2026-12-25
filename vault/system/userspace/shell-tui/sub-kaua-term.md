@@ -291,9 +291,9 @@ plus one capped record regardless of how much the app dumps at once.
 
 ## Seams
 
-- **fd 2 is inherited by the untrusted parser** (B-F11, OPEN): `Stdio::Null`
-  is unimplemented in libthyla-rs, so the parser process shares the parent's
-  stderr rather than a null sink.
+- **fd 2 is inherited by the untrusted parser** (B-F11, OPEN): the parser process
+  shares the parent's stderr rather than a null sink. `Stdio::Null` was missing in
+  libthyla-rs until 2026-12-25 and works now; its use here is still owed.
 - **The encode-straight-into-`out` refactor** (one fewer copy per record) is
   open; the bounds above hold without it.
 

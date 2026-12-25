@@ -152,9 +152,11 @@ pub struct Env {
     /// boot-check/test harness has no 0/1/2 to inherit, so externals keep
     /// the U-6c `Stdio::Piped`-then-drop convention (Inherit would fail
     /// their spawns). Read by `exec_external` / `exec_external_redirected`
-    /// / `spawn_pipeline_elements`. stdin stays Piped-drop regardless at
-    /// LS-2 -- interactive child stdin is LS-5/LS-8.
+    /// / `spawn_pipeline_elements`. The input has its own rule: `script_input`.
     pub stdio_inherit: bool,
+    /// This shell runs a script file and was started with an input: nothing but its commands
+    /// reads it, so they get it. False in a session, whose line editor reads fd 0.
+    pub script_input: bool,
     /// The LINE-DISCIPLINE ctl fd (#94-B-b, generalized at PTY-4b). On the
     /// console this is login's forwarded `/dev/consctl` (`--consctl-fd N`);
     /// hosted on a pts it is the pts's own `/dev/pts/<n>ctl` (opened by the
@@ -293,6 +295,7 @@ impl Env {
             cwd: "/".to_string(),
             interactive: false,
             stdio_inherit: false,
+            script_input: false,
             consctl_fd: None, // #94-B-b: set by Repl::set_consctl_fd if forwarded
             job_control: None, // PTY-4b: set by Repl::init_pts_session on a pts
             line_running: false,

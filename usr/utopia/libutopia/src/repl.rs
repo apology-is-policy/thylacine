@@ -332,6 +332,12 @@ impl Repl {
         self.env.stdio_inherit = v;
     }
 
+    /// Set whether the commands of a script get the input this shell was started with
+    /// (`Env::script_input`).
+    pub fn set_script_input(&mut self, v: bool) {
+        self.env.script_input = v;
+    }
+
     /// #94-B-b: record the inherited `/dev/consctl` fd that login forwarded
     /// (`--consctl-fd N`). A session `ut` -- not login -- owns the console line
     /// discipline for the session; LS-7's editor dance reads it from the Env

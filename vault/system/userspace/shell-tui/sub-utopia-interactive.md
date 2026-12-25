@@ -410,7 +410,8 @@ was started in still has it, or its own where it leads that one (a job's first p
 have stopped the job while the ctl was opened. One that cannot take it goes back into the group it came from. No test
 reaches that question, whose moment is the open of the ctl. Between the question and the step a few instructions stay, which only a hand-over that
 names the group it expects could close (OPEN-BUGS S29-502). On the device: `jc-probe`'s leg nested, a shell in a script that leaves once in front and once
-with the outer shell in front. A pts read that ends on a line limit is a
+with the outer shell in front (green on the Pi, 2026-12-25). A shell that runs a script file tells its evaluator whether it was started
+with an input (`set_script_input`), which its commands then get ([[sub-utopia-eval]]). A pts read that ends on a line limit is a
 known gap: a canonical read is not yet bounded to one line, and the line limit is 256
 bytes (OPEN-BUGS 2026-11-03T23:41:33Z).
 

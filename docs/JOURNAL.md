@@ -23,6 +23,39 @@ needed the operator.
 
 ---
 
+## 2026-12-25 (corona, 22:00Z-22:50Z): the new userspace in a guest, without a bake
+
+Opus 5.6. The Mac had no room for a bake, and its bay was taken for hours. The Pi can run the new programs all the same: an older baked
+pool, a ramfs with every native program and joey of this tree, and this tree's kernel. What stays old there are the Pouch programs, so nothing of patch 0086 is
+shown. **The whole boot has passed since 22:34Z.**
+
+Each run went one step further than the one before and stopped at something that no host test could have shown:
+
+- **S29-524, the capacity probe** left its own account with a limit of one page, and the next program of the boot did not start.
+- **S29-525, the kernel** said `load failed` when there was no memory for a program. It names the memory now.
+- **A logout seemed to give nothing back**, because the check looked before anybody had reaped the session's orphans. Behind it is something real
+  (S29-526, open, on main too): a dead program keeps all its pages until its parent waits for it. Plan 9 gives them back at the exit.
+- **S29-527, the first `cat &` that read a terminal** did what votes 10 to 12 say, and `wait` answered 149. The probe waited for `TTIN-149`,
+  and ut had printed `TTIN- 149`: only `^` joins words. The log had only the leg's name; the watchdog now says at which step the probe waits, what the terminal
+  said last and which processes there are, and with that the cause took one run.
+- **S29-528, a shell inside a script** never had the terminal, for a script's commands had an input that had ended. aux had written that down on 12-24.
+  The first check of that leg had passed for a wrong reason: it wants to see the line twice, and what the outer shell shows of it was enough.
+  A script's commands get the script's input now, as in rc and sh. **That changes what the shell does and is not voted**; the design calls it proposed.
+- **S29-529, the first session of a scenario** did not start: the probe asked for `Stdio::Null`, which our library had always refused, for want of a
+  `/dev/null` that had long been there. It works now. The scripted guests had stood in for the probe, so 67 planted faults had not met it.
+- **S29-530, the session ends with status 1 and says nothing**, in an account of its own or not, wherever `login` has not started it. Open. Two
+  things that would have named the cause were silent: a native program that panicked, and the probe about how its program had ended. Both say it now.
+  A panic's text is said only where it is fixed in the source, since a message made of values can hold a passphrase.
+
+- **S29-531, open: the kernel's suite was red once**, after seven green boots of the same kernel: `account.one_page_has_one_owner`, "each has it at times".
+  One of two threads was refused in each of its 40000 tries. A holder that the Pi's host puts aside for some milliseconds would do that, and so
+  would a page that stays counted after it was given back. The test does not say which, so neither is the answer yet.
+
+The lesson is the one of S29-523 again: **a scripted guest shows that the scenario reads what I think the system says**. Whether the system says it takes a guest, and
+the first one should come as soon as there is any way to have one, not after the whole set is written.
+
+---
+
 ## 2026-12-25 (corona, 21:40Z-21:58Z): two sessions side by side and a long run have a check, and two scenarios were deaf
 
 Opus 5.6. **Nothing here has run in a guest.** Section 20 of the memory design had two rows with nothing in them.

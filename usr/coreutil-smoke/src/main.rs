@@ -489,6 +489,30 @@ fn run_to(name: &str, args: &[&str], to: File) -> Option<Ran> {
     Some(converse(&mut child, b"", LEAVE_BOUND))
 }
 
+/// `Stdio::Null` both ways: `cat` finds its input at the end and is given no pipe, and `echo` can
+/// write to an output that nobody reads.
+fn null_stdio(c: &mut Checker) {
+    let mut cat = Command::new("cat");
+    cat.stdin(Stdio::Null).stdout(Stdio::Piped).stderr(Stdio::Piped);
+    let mut echo = Command::new("echo");
+    echo.arg("unread").stdin(Stdio::Null).stdout(Stdio::Null).stderr(Stdio::Piped);
+    for (label, name, cmd) in [
+        ("a null input has ended", "cat", &mut cat),
+        ("a null output takes what is written", "echo", &mut echo),
+    ] {
+        let Some(mut child) = spawn(name, cmd) else {
+            c.fail(label, "spawn failed");
+            continue;
+        };
+        let piped = child.stdin.is_some() || (name == "echo" && child.stdout.is_some());
+        let r = converse(&mut child, b"", LEAVE_BOUND);
+        match r.code {
+            Some(0) if !piped && r.out.is_empty() && r.err.is_empty() => c.pass(label),
+            code => c.fail(label, &format!("got {} piped={} stderr {:?}", ended(code), piped, said(&r.err))),
+        }
+    }
+}
+
 /// `name args` writing to /dev/full, where every write fails and not for want
 /// of a reader: it must say so (`name: write error...`) and exit 1.
 fn write_fails(c: &mut Checker, label: &str, name: &str, args: &[&str]) {
@@ -723,6 +747,7 @@ pub extern "C" fn rs_main() -> i64 {
     write_fails(&mut c, "head reports a banner it could not write", "head", &["-n", "1", "/dev/null", "/dev/null"]);
     write_fails(&mut c, "tail reports a banner it could not write", "tail", &["-n", "1", "/dev/null", "/dev/null"]);
     write_fails(&mut c, "ns reports raw text it could not write", "ns", &["--color=never"]);
+    null_stdio(&mut c);
 
     // --- LS-3c misc coreutils ---
     // (#91 landed: a child's real non-zero exit now survives verbatim -- cmp's

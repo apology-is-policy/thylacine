@@ -260,6 +260,7 @@ fn run_script_file(path: &str, args: &[String]) -> i64 {
     };
     let mut repl = Repl::new();
     repl.set_stdio_inherit(io::stdout_is_live());
+    repl.set_script_input(libthyla_rs::fd_devclass(0).is_some());
     // A direct `ut --home <path> script.ut` honors --home; a shebang spawn
     // passes none, leaving $home unset (fine for a script).
     if let Some(home) = parse_home_arg() {
