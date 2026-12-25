@@ -540,13 +540,20 @@ fi
 # Under HVF the guest sees the HOST CPU via -cpu host: Apple cores have
 # LSE+PAC+BTI but NOT FEAT_RNG/RNDR, so the kernel CSPRNG seeds from the
 # virtio-rng device (Lazarus W3) -- one software path on every target.
+
+# Read once, then matched. `"$QEMU" -accel help | grep -q` is a race under pipefail:
+# grep leaves at the first match, the writer dies of SIGPIPE, and an accelerator
+# that is there reads as missing.
+accels="$("$QEMU" -accel help 2>/dev/null || true)"
+qemu_has() { grep -qw "$1" <<<"$accels"; }
+
 detect_accel() {
     if [[ "$(uname -s)" == "Darwin" \
        && "$(sysctl -n kern.hv_support 2>/dev/null)" == "1" ]] \
-       && "$QEMU" -accel help 2>/dev/null | grep -qw hvf; then
+       && qemu_has hvf; then
         echo hvf
     elif [[ "$(uname -sm)" == "Linux aarch64" && -r /dev/kvm && -w /dev/kvm ]] \
-       && "$QEMU" -accel help 2>/dev/null | grep -qw kvm; then
+       && qemu_has kvm; then
         # ARM64 Linux hosts (thyla-pi): in-kernel GIC + -cpu host, same
         # probe shape as HVF -- host capability AND the qemu build's. The
         # arch match matters: -accel help lists COMPILED accels, so an x86
@@ -568,7 +575,7 @@ accel="${THYLACINE_ACCEL:-$(detect_accel)}"
 # accel IS available (the mac keeps hvf: -accel help lists it). This lets the Pi
 # serve as a QEMU offload host for the interactive E2Es when the mac is
 # memory-starved. The -cpu/GIC case below re-derives from the final accel.
-if ! "$QEMU" -accel help 2>/dev/null | grep -qw "$accel"; then
+if ! qemu_has "$accel"; then
     native="$(detect_accel)"
     if [[ "$native" != "$accel" ]]; then
         echo "==> run-vm: accel '$accel' unavailable on this host; using '$native'" >&2

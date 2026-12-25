@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/HALLS-OF-EXTINCTION.md", "docs/TOOLING.md section 10"]
 created: 2026-08-03
-updated: 2026-11-10
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -149,7 +149,11 @@ slides, which would both bloat the relocation section by one entry per symbol
 link-relative design. A 32-bit offset is a plain constant.
 
 The table is generated; a committed stub with a zero count seeds a bare build so
-the kernel always links and runs, degrading to raw addresses.
+the kernel always links and runs, degrading to raw addresses. It is read from the
+linked kernel and linked in again (`tools/regen-halls-symtab.sh`). A table that cannot
+be made is no failure. A second link that fails is one: lld has taken the ELF of the
+first link away by then, and the script went on to exit 0 until 2026-12-25, with the
+flat binary of the first link left beside no ELF (`tools/test-regen-halls-symtab.py`).
 
 ## Concurrency
 
