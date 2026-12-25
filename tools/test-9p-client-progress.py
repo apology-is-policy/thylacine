@@ -15,7 +15,7 @@ MUTANTS=[
  ('owned-provided','c->out_buf = send_buf;','c->out_buf = send_buf; c->out_buf_owned = true;','free without allocator ownership'),
  ('leak-bulk','c->out_buf_owned = true;','c->out_buf_owned = false;','legacy bulk keeps ownership'),
  ('overwrite-tx','if (c->progress && c->progress->io.tx)', 'if (false)', 'pending TX refuses buffer overwrite'),
- ('starve-rx','if (p->io.tx && !p->rx_next)', 'if (p->io.tx)', 'blocked sender cannot starve reply'),
+ ('starve-rx','if (p->io.tx && !p->rx_next && !p->io.peer_gone)', 'if (p->io.tx && !p->io.peer_gone)', 'blocked sender cannot starve reply'),
  # The sent check refuses a premature reply before the progress arm's sending test (defence behind it), so each of
  # these mutants also empties the sent check: one defence alone cannot turn the fixture red.
  ('early-reply',('    if (te->active && !te->sent) {','(!owner || owner->sending)'), ('    if (false) {','(!owner)'), "malformed or premature reply aborts once: a reply before its request's last byte"),
@@ -26,6 +26,10 @@ MUTANTS=[
  ('lost-terminal','            r->on_complete(r, async_status, NULL);', '            (void)async_status;', 'abort completes pending TX once'),
  ('double-terminal','            r->on_complete(r, async_status, NULL);', '            r->on_complete(r, async_status, NULL); r->on_complete(r, async_status, NULL);', 'abort completes pending TX once'),
  ('retain-tx-borrow','        c->progress->sending = NULL;', '        (void)c->progress;', 'abort detaches TX before retirement'),
+ ('send-ends-it','if (rc == P9_TRANSPORT_HUNGUP) rc = 1;','if (rc == P9_TRANSPORT_HUNGUP) rc = -1;','a hang-up is ENODEV, a torn stream EIO'),
+ ('reason-lost','if (rc < 0) client_mark_dead_locked(c, p->io.hungup);\n    if (c->dead)','if (rc < 0) client_mark_dead_locked(c, false);\n    if (c->dead)','a hang-up is ENODEV, a torn stream EIO'),
+ ('always-gone','if (rc < 0) client_mark_dead_locked(c, p->io.hungup);\n    if (c->dead)','if (rc < 0) client_mark_dead_locked(c, true);\n    if (c->dead)','a hang-up is ENODEV, a torn stream EIO'),
+ ('later-visit-forgets','if (c->dead) { int rc = client_death_status_locked(c); client_unlock(c); return rc; }','if (c->dead) { client_unlock(c); return -P9_E_IO; }','a hang-up is ENODEV, a torn stream EIO'),
  ('blocking-handshake','if (c->progress) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);\n\n', 'if (false) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);\n\n', 'blocking engine reached'),
  ('blocking-read','if (c->progress) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);\n    if (c->dead)', 'if (false) CLIENT_UNLOCK_RET(c, -P9_E_INVAL);\n    if (c->dead)', 'blocking engine reached'),
 ]

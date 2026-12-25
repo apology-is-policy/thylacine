@@ -912,7 +912,9 @@ int p9_client_progress_bind(struct p9_client *c, struct p9_client_progress *p,
                             u64 deadline_ns);
 // One transport callback and at most one complete reply per visit. Alternates
 // partial TX/RX so a full sender cannot starve replies. Returns 0 pending,
-// 1 ready/progress, or negative terminal error. Caller supplies monotonic time.
+// 1 ready/progress, or negative terminal error: -P9_E_NODEV when the server hung
+// up between two frames, whether a send or the reader met it first, and -P9_E_IO
+// for every other death. Caller supplies monotonic time.
 int p9_client_progress_step(struct p9_client *c, u64 now_ns);
 // Abort only this exclusive client, complete every accepted RPC exactly once,
 // and detach all parser/TX borrows locally. Does not free enclosing storage.

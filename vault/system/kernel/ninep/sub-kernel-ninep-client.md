@@ -27,7 +27,7 @@ hazards: [haz-shared-stream-desync, haz-single-waiter-rendez, haz-death-path-wak
 abis: []
 design: ["docs/ARCHITECTURE.md sections 21 + 21.10 + 8.8.1.1"]
 created: 2026-07-31
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## The reclaim (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
@@ -718,7 +718,11 @@ or any other send failure keeps the transport `-T_E_IO`. `c->devgone` keeps the
 FIRST death's reason for the session's life
 (`client_death_status_locked`), and an op submitted after the death completes
 with it too (vote M107): a ring that had nothing in flight learns the reason
-from its next op. Until 2026-12-21 the send sites passed no reason and a late
+from its next op. A private client's reason is its cursor's alone (`hungup`, operator, 2026-12-25; not
+booted yet): there a refused send ends nothing, and the reader finds the end after the replies that came
+before it. `p9_client_progress_step` answers with the reason, on every later visit too. `pc_hangup` in
+`private_client_fixture.h` cuts a reply at each byte with another request unsent, and has the send and the
+reader meet the end first in turn. Until 2026-12-21 the send sites passed no reason and a late
 submit always answered `-EIO`, so a compositor's death could read as a broken
 stream, by who took `c->lock` first. Witnesses
 `9p_srvconn_transport.sender_meets_the_gone_server_async`, `..._sync` (nothing

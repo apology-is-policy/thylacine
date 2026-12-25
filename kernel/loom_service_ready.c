@@ -29,7 +29,7 @@ static struct loom_ready_interest ready_scan(struct loom_service_protocol *p,u64
     struct loom_service_node *scope=&l->service_nodes->nodes[p->scope.slot];
     s32 reason=p->abort_reason<0?p->abort_reason:scope->reason<0?scope->reason:0;
     if(!reason && l->service_closing)reason=-T_E_CANCELED;
-    if(!reason && p->client.dead)reason=-T_E_IO;
+    if(!reason && p->client.dead)reason=p->client.devgone?-T_E_NODEV:-T_E_IO;
     if(!reason && scope->state!=LOOM_SERVICE_READY && !p->locally_retired)return a;
     struct loom_ring_hdr *h=(void *)(l->ring_kva+l->hdr_off);
     u32 head=__atomic_load_n(&h->cq_head,__ATOMIC_ACQUIRE);

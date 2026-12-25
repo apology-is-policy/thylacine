@@ -12,7 +12,7 @@ hazards: [haz-shared-stream-desync]
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -438,6 +438,14 @@ TX storage is borrowed unchanged through completion/abort. RX reads exactly one
 header/body, preserving partial offsets across EAGAIN and leaving coalesced
 successor frames in the pipe. Oversize/EOF/error aborts the entire private stream.
 
+How it ended is kept (`hungup`; operator, 2026-12-25; the kernel half not booted yet): an EOF between two
+frames answers `P9_TRANSPORT_HUNGUP`, one inside a frame -1. A send that the peer's going refused is
+`P9_TRANSPORT_HUNGUP` and ends nothing: it sets `peer_gone`, the backend's send is not called again, and the
+reader takes what the peer had sent before and then says how the stream ended. A backend with nothing to say
+after such a refusal is at its end too, so a driver cannot wait for ever. The handshake has nothing owed to
+read while it sends, so there a refused send is the clean end at once: `-T_E_NODEV`, a torn reply `-T_E_IO`,
+and a refusal keeps the server's errno, ENODEV included, with `hungup` clear.
+
 `p9_handshake_progress` composes those cursors with the existing session engine.
 It uses native empty uname/aname and a captured principal, shares version/tag/fid
 validation, and reaches READY only on complete Rattach. When a frame's last byte
@@ -451,7 +459,7 @@ serialization and pinned lifetimes; public private-scope admission is not enable
 
 `tools/test-9p-progress.py` links actual sources and exercises every partial byte
 boundary, malformed/coalesced frames, cancellation, deadlines, captured identity
-and errno limits. It detects 13 intended source mutations, each matching one
+and errno limits, a peer that goes at every byte of a reply and of the handshake. It detects 20 intended source mutations, each matching one
 site (EAGAIN's send and receive arms are separate mutants). --sanitize accepts
 CC/CFLAGS for a working host sanitizer toolchain. The session's tag table
 allocates through host `kmalloc`/`kfree` doubles, and `mm/slub.h` reaches

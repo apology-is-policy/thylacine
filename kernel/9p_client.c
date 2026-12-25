@@ -1969,18 +1969,21 @@ int p9_client_progress_step(struct p9_client *c, u64 now_ns) {
     client_lock(c);
     struct p9_client_progress *p = c->progress;
     if (!p) { client_unlock(c); return -P9_E_INVAL; }
-    if (c->dead) { client_unlock(c); return -P9_E_IO; }
+    if (c->dead) { int rc = client_death_status_locked(c); client_unlock(c); return rc; }
     if (p->handshake.phase != P9_HS_READY) {
         int rc = p9_handshake_progress_step(&p->handshake, now_ns);
-        if (rc < 0) client_mark_dead_locked(c, false);
+        if (rc < 0) client_mark_dead_locked(c, p->io.hungup);
         client_unlock(c);
         return rc;
     }
     int rc;
-    if (p->io.tx && !p->rx_next) {
+    if (p->io.tx && !p->rx_next && !p->io.peer_gone) {
         p->rx_next = true;
         rc = p9_transport_progress_send(&p->io);
-        if (rc > 0) {
+        // The reader gives the reason, after the replies that came before the end:
+        // which of the two meets it first is a race, and both must answer the same.
+        if (rc == P9_TRANSPORT_HUNGUP) rc = 1;
+        else if (rc > 0) {
             if (p9_session_mark_sent(&c->session, p->sending->tag)) client_send_progress_signal(c);
             p->sending->sending = false;
             p->sending = NULL;
@@ -1990,8 +1993,8 @@ int p9_client_progress_step(struct p9_client *c, u64 now_ns) {
         rc = p9_transport_progress_recv(&p->io);
         if (rc > 0) { demux_frame_locked(c, (size_t)rc); rc = 1; }
     }
-    if (rc < 0) client_mark_dead_locked(c, false);
-    if (c->dead) rc = -P9_E_IO;
+    if (rc < 0) client_mark_dead_locked(c, p->io.hungup);
+    if (c->dead) rc = client_death_status_locked(c);
     client_unlock(c);
     return rc;
 }

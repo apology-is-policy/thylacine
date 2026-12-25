@@ -2625,7 +2625,13 @@ request, drops the other scope pin, destroys local storage, refunds the exact
 image and drops Loom last. Explicit metadata reap still requires no child pins.
 A server-retained endpoint keeps its own native lifetime and weighted credits.
 Protocol failures use EIO and record the attempted handshake phase as required
-by the existing ABI; timeout/cancellation preserve their distinct reasons.
+by the existing ABI; timeout/cancellation preserve their distinct reasons. A server
+that hangs up between two frames is ENODEV instead, with the phase (operator,
+2026-12-25; the kernel half not booted yet): CONNECT asks the cursor's `hungup` and
+not the errno, since a server can refuse with ENODEV too, and after READY the
+reason is `p9_client_progress_step`'s, which `action_io` aborts the scope with.
+`loom_connect_cases` has the refusals, a hang-up before and after the first send
+and a torn reply.
 
 Final actual-C host ASan/UBSan evidence connect-control-20261009T170708Z passes
 11 controls and 12 named mutations, including abort during progress, a second

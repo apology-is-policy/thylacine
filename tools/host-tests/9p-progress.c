@@ -17,10 +17,12 @@ struct pipe {
     size_t available, read, wrote, chunk;
     unsigned sends, recvs, aborts, closes;
     bool again, eof, oversize;
+    bool gone;      // sends are refused, and the input ends after what is there
 };
 static int try_send(void *ctx, const u8 *buf, size_t len) {
     struct pipe *p=ctx;p->sends++;
     if (p->again) return P9_TRANSPORT_EAGAIN;
+    if (p->gone) return P9_TRANSPORT_HUNGUP;
     if (p->eof) return 0;
     if (p->oversize) return (int)len+1;
     if (len>p->chunk) len=p->chunk;
@@ -31,7 +33,7 @@ static int try_recv(void *ctx,u8 *buf,size_t len) {
     struct pipe *p=ctx;p->recvs++;
     if(p->again)return P9_TRANSPORT_EAGAIN;
     if(p->oversize)return (int)len+1;
-    if(p->read==p->available)return p->eof?0:P9_TRANSPORT_EAGAIN;
+    if(p->read==p->available)return p->eof||p->gone?0:P9_TRANSPORT_EAGAIN;
     if(len>p->chunk)len=p->chunk;
     if(len>p->available-p->read)len=p->available-p->read;
     memcpy(buf,p->input+p->read,len);p->read+=len;return (int)len;
@@ -131,10 +133,32 @@ static void receive_boundaries(void) {
         struct fixture f;init(&f);frame(f.pipe.input,67);f.pipe.available=at;f.pipe.chunk=1;
         for(size_t i=0;i<at;i++)CHECK(p9_transport_progress_recv(&f.p)==0,"partial receive");
         f.pipe.eof=true;
-        CHECK(p9_transport_progress_recv(&f.p)<0,"EOF at every byte is terminal");check_dead(&f);
+        CHECK(p9_transport_progress_recv(&f.p)==(at?-1:P9_TRANSPORT_HUNGUP) && f.p.hungup==!at,
+              "EOF between two frames is a hang-up, and inside one a torn stream");check_dead(&f);
         init(&f);frame(f.pipe.input,67);f.pipe.available=at;f.pipe.chunk=1;
         for(size_t i=0;i<at;i++)CHECK(p9_transport_progress_recv(&f.p)==0,"partial cancel receive");
         p9_transport_progress_abort(&f.p);check_dead(&f);
+    }
+}
+// The peer goes while a frame waits to be sent. The refusal is no verdict: the reader takes what
+// was sent before, and says how it ended.
+static void peer_gone(void) {
+    u8 msg[67];frame(msg,sizeof(msg));
+    for(size_t left=0;left<=67;left++)for(unsigned blind=0;blind<2;blind++) {
+        struct fixture f;init(&f);frame(f.pipe.input,67);f.pipe.available=left;f.pipe.gone=true;
+        CHECK(p9_transport_progress_queue(&f.p,msg,sizeof(msg))==0,"queue before the refusal");
+        CHECK(p9_transport_progress_send(&f.p)==P9_TRANSPORT_HUNGUP && !f.p.aborted && !f.p.hungup,"a refused send is not terminal");
+        CHECK(p9_transport_progress_send(&f.p)==P9_TRANSPORT_HUNGUP && f.pipe.sends==1,"and is not tried again");
+        // A backend may have nothing to say after the refusal, where another says EOF.
+        if(blind)f.pipe.gone=false;
+        int rc=0;
+        for(unsigned step=0;step<3 && !rc;step++)rc=p9_transport_progress_recv(&f.p);
+        if(left==67) {
+            CHECK(rc==67 && !memcmp(f.buf,f.pipe.input,67),"a reply sent before the end is read");
+            rc=p9_transport_progress_recv(&f.p);
+        }
+        CHECK(rc==(left%67?-1:P9_TRANSPORT_HUNGUP) && f.p.hungup==!(left%67),"the reader says how the stream ended");
+        check_dead(&f);
     }
 }
 static void malformed(void) {
@@ -243,7 +267,7 @@ static void handshake_boundaries(void) {
     check_dead(&x.f);
 }
 static void handshake_errors(void) {
-    const u32 errors[]={0,13,4095,0x80000000u,0xffffffffu};
+    const u32 errors[]={0,13,T_E_NODEV,4095,0x80000000u,0xffffffffu};
     for(unsigned i=0;i<sizeof(errors)/sizeof(errors[0]);i++) {
         struct hs_fixture x;hs_init(&x);x.f.pipe.chunk=512;
         for(unsigned step=0;step<10 && x.h.phase!=P9_HS_ATTACH_RECV;step++) {
@@ -255,7 +279,8 @@ static void handshake_errors(void) {
         int r=0;for(unsigned step=0;step<2 && !r;step++)r=hs_step(&x,1);
         int want=errors[i] && errors[i]<=4095?-(int)errors[i]:-T_E_IO;
         CHECK(r==want,"hostile errno bounded before negation");
-        CHECK(x.h.failed_phase==P9_HS_ATTACH_RECV,"failed phase retained");check_dead(&x.f);
+        CHECK(x.h.failed_phase==P9_HS_ATTACH_RECV,"failed phase retained");
+        CHECK(!x.f.p.hungup,"a refusal is no hang-up, whatever errno it names");check_dead(&x.f);
     }
     for(unsigned which=0;which<3;which++) {
         struct hs_fixture x;hs_init(&x);x.f.pipe.chunk=512;
@@ -269,6 +294,20 @@ static void handshake_errors(void) {
     }
 }
 
+// The server goes at every byte of the handshake.
+static void handshake_hangup(void) {
+    for(unsigned cut=0;cut<85;cut++) {
+        struct hs_fixture x;hs_init(&x);
+        for(unsigned step=0;step<cut;step++) { hs_peer(&x);CHECK(hs_step(&x,1)==0,"drive to the hang-up"); }
+        enum p9_handshake_phase phase=x.h.phase;
+        x.f.pipe.available=x.f.pipe.read;x.f.pipe.gone=true;
+        // 21 bytes of version out, 21 in, 23 of attach out, 20 in.
+        bool torn=(cut>21 && cut<42) || cut>65;
+        int want=torn?-T_E_IO:-T_E_NODEV;
+        CHECK(hs_step(&x,1)==want && hs_step(&x,2)==want,"a hang-up between two frames is ENODEV, a torn one EIO");
+        CHECK(x.h.failed_phase==phase && x.f.p.hungup==!torn,"with its phase");check_dead(&x.f);
+    }
+}
 static void handshake_no_deadline(void) {
     struct hs_fixture x;hs_init_deadline(&x,0);
     int rc=0;
@@ -276,4 +315,4 @@ static void handshake_no_deadline(void) {
     CHECK(rc==1 && x.h.phase==P9_HS_READY,"zero deadline never expires");
     p9_handshake_progress_abort(&x.h);
 }
-int main(void) { version_refusal();send_boundaries();receive_boundaries();malformed();handshake_boundaries();handshake_errors();handshake_no_deadline();puts("PASS AS-1 framing: every partial boundary, bounded steps, cancellation, EOF, malformed and coalesced frames"); }
+int main(void) { version_refusal();send_boundaries();receive_boundaries();peer_gone();malformed();handshake_boundaries();handshake_errors();handshake_hangup();handshake_no_deadline();puts("PASS AS-1 framing: every partial boundary, bounded steps, cancellation, EOF, malformed and coalesced frames"); }
