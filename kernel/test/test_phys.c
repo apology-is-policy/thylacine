@@ -168,14 +168,16 @@ void test_phys_parked_pages_come_back(void) {
 }
 
 // phys.big_blocks_are_never_parked: a block of any order but 0 leaves the buddy alone and is back
-// there as soon as it is freed, with no magazine drained. Another thread can move the count
-// meanwhile, so each order has three tries; a stock for that order fails them all.
+// there as soon as it is freed. Another thread can move the count meanwhile, so each order has
+// three tries. Each starts with every magazine drained: a stock that the try before had filled
+// would take one block for one, as the buddy does.
 void test_phys_big_blocks_are_never_parked(void) {
     unsigned order = 1;
     for (; order <= MAX_ORDER; order++) {
         u64 before = 0, held = 0, after = 0;
         bool none = false, exact = false;
         for (unsigned i = 0; i < 3 && !none && !exact; i++) {
+            magazines_drain_all();
             before = phys_free_pages();
             struct page *p = alloc_pages(order, KP_NOWAIT);
             held = phys_free_pages();
