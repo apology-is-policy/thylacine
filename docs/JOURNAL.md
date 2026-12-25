@@ -22,6 +22,38 @@ needed the operator.
 
 
 ---
+## 2026-12-25 (corona, 01:34Z-02:42Z): audit round 4, and a cure for a refusal that could not have worked
+
+Branch corona/accounts-on-b3k. Opus 5.6, reviewed by Opus 5.6: the same family, so the brief asked it to
+derive the accounting again and not to take the comments' word.
+
+- **Nothing in the kernel's accounting** (0 P0, 0 P1, 1 P2, 3 P3 over 3ab89bd08). The reviewer took the
+  vouchers and accounts out to seven threads on the host, and the mappings to a fuzzer of 300 seeds: no red.
+- **The P2 was beside it, and is on main (S29-469).** When a terminal tile gets another size and the new pixels do
+  not fit beside the old, libtapestry gives the old ones back and asks once more. That second question could
+  never be answered: a share is good for one mapping, the refused one had used it up, and the compositor
+  went on repeating its number. So the tile stayed blank until it was hidden and shown. The code for the case had
+  been written, reviewed and explained in a comment; it had never run.
+- **Not the reviewer's cure.** It was to leave the share standing when the kernel refuses the map. The
+  system has 64 places for shares, and a program at its bound could then have filled them all by asking.
+  6a187ef26: tapestryd gives every request a share of its own and withdraws the one before
+  (`share_anew`). The rings of netd and nocturned keep one share, because one driver is what makes them sound.
+  Every surface now asks twice, SDL's as well, where only those with hidden storage did.
+- **The P3s**: a refused resize repaints; an account that waits on a full pool is said to; four guards got the
+  tests they lacked, and exec drops its vouchers inside `proc_exec_replace`, where a test can see it.
+- **What the audit could not run, a probe now asks** (8940b437c): that a refused reservation sends nothing,
+  that a line goes without a voucher when none can be had, that a resume with too small a voucher ends its
+  offer. Written with their planted faults. Doing that showed a fault of the older three with the wrong
+  prediction: it would have been red at the first pixel, not at the resize. That script had not run yet either.
+- **The kernel half, booted** (8940b437c, on an image that has none of the new programs): 3,003 of 3,003 under both
+  interrupt controllers. Planted: 86 + 2 faults of the vouchers, 96 + 6 of the claims, 3 of the merge, every one seen
+  and no other test red.
+- **The display model** has the refused map and the second question as actions: all 17 configurations as claimed, the
+  old counts where they were, the new one at 17,359 states, in which both actions fire.
+
+Open: the image with these programs in it, and so every guest run of the use.
+
+---
 ## 2026-12-25 (corona, 00:38Z-01:33Z): the merged accounts boot, and a window that need not have closed
 
 Branch corona/accounts-on-b3k: the memory accounts, the programs that pay, and b3k-on-main f99ac0d7d.

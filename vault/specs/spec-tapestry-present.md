@@ -6,7 +6,7 @@ models: [sub-tapestryd, sub-kernel-weft]
 pins: [inv-i40]
 cfgs:
   - "tapestry_present.cfg -- clean: destroy + reweave both enabled, 5413 states"
-  - "tapestry_present_ask_again.cfg -- clean: a map that is refused, and a client that asks for the pixels again whatever became of the last map"
+  - "tapestry_present_ask_again.cfg -- clean, 17359 states: a map that is refused, and a client that asks for the pixels again whatever became of the last map"
   - "tapestry_present_liveness.cfg -- EventuallyRetired: a destroy always drains to gone"
   - "tapestry_present_buggy_premature_reuse.cfg -- RecycleGate violated: the slot recycles at submit-ack, not at the terminal CQE"
   - "tapestry_present_buggy_retire_during_transfer.cfg -- NoTornScanout violated: the destroy path frees pages the host is still reading"

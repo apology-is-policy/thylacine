@@ -30,7 +30,7 @@ tapestry_present_composed:94680
 tapestry_present_composed_liveness:94680
 tapestry_present_presentable:1557073
 tapestry_present_presentable_liveness:1557073
-tapestry_present_ask_again:-"
+tapestry_present_ask_again:17359"
 
 # buggy: cfg, invariant that must be the one reported
 BUGGY="tapestry_present_buggy_premature_reuse:RecycleGate

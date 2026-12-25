@@ -3391,7 +3391,8 @@ each fire their named invariant (`premature_reuse` → RecycleGate,
 NoTornReadback, `punbind_skipped`/`pdrain_skipped` → NoTornPresentable).
 `ALLOW_ASK_AGAIN` (2026-12-25) adds `MapRefused` (kernel `weft_map_claimed`'s
 refusals, all after the share is taken) and `AskAgain` (tapestryd `share_anew`);
-with it off the counts above must not move.
+with it off the counts above must not move; with it on over the plain clean cfg
+it measures 17359, and both new actions fire (TLC coverage).
 Gate: `specs/check-tapestry.sh` (7 clean + 10 buggy; the composed pair now
 pinned at 94680, the presentable pair at its first-measurement counts).
 
