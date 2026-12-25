@@ -290,7 +290,7 @@ seam-90 close, [[chg-2026-10-06-seam90-close]]), and since 2026-09-29
 wait, set only by the vivarium dispatcher for signal(7)'s list and cleared at
 the syscall exit and around a page-in ([[sub-kernel-notes]]); and since
 2026-12-25 `job_continued`, a job stop of this Proc has ended since the thread last asked whether it may read its
-terminal ([[sub-kernel-jobctl]]): the resume sets it under `threads_lock` before its walk, the thread clears it before it
+terminal ([[sub-kernel-jobctl]]): the resume sets it under `threads_lock` before it lifts the stop, the thread clears it before it
 asks; and since
 2026-09-30 `note_claim` (a u16 since 2026-11-02, beside `last_cpu`, when `usr2` took a
 bit no byte holds, as `note_target` and `note_direct` did in place), the caught-note

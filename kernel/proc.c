@@ -7085,6 +7085,26 @@ static bool proc_job_stop_one_locked(struct Proc *m, const char *name) {
     return true;
 }
 
+#ifdef KERNEL_TESTS
+static void (*g_job_resume_hook)(struct Proc *m);
+static void (*g_job_behind_hook)(struct Thread *t);
+void proc_job_hooks_for_test(void (*resume)(struct Proc *m), void (*behind)(struct Thread *t)) {
+    __atomic_store_n(&g_job_resume_hook, resume, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_job_behind_hook, behind, __ATOMIC_RELEASE);
+}
+static void job_resume_test_window(struct Proc *m) {
+    void (*fn)(struct Proc *) = __atomic_load_n(&g_job_resume_hook, __ATOMIC_ACQUIRE);
+    if (fn) fn(m);
+}
+static void job_behind_test_window(struct Thread *t) {
+    void (*fn)(struct Thread *) = __atomic_load_n(&g_job_behind_hook, __ATOMIC_ACQUIRE);
+    if (fn) fn(t);
+}
+#else
+static inline void job_resume_test_window(const struct Proc *m) { (void)m; }
+static inline void job_behind_test_window(const struct Thread *t) { (void)t; }
+#endif
+
 // Resume ONE member: the job owner's OWN clear (pty_stop.tla ResumeJob) +
 // the PTY-1e cont report + the debug_rendez wake walk. A member ALSO
 // debugger-stopped is woken but re-parks on the still-set debug flag (the
@@ -7117,6 +7137,7 @@ static void proc_job_resume_one_locked(struct Proc *m) {
     irq_state_t ts = proc_threads_lock(m);
     for (struct Thread *peer = m->threads; peer; peer = peer->next_in_proc)
         __atomic_store_n(&peer->job_continued, true, __ATOMIC_RELEASE);
+    job_resume_test_window(m);
     __atomic_store_n(&m->job_stop_req, 0u, __ATOMIC_RELEASE);
     for (struct Thread *peer = m->threads; peer; peer = peer->next_in_proc) {
         irq_state_t ws = spin_lock_irqsave(&peer->wait_lock);
@@ -7367,6 +7388,7 @@ int proc_job_stop_pgrp(u32 pgid) {
 int proc_job_read_behind(struct Thread *t, struct Spoor *sp) {
     struct Proc *p = t->proc;
     const char *name = NOTE_NAME_TTY_TTIN;
+    job_behind_test_window(t);
     irq_state_t s = proc_table_lock_acquire();
     if (pts_reader_of(p, sp) != PTS_READ_BEHIND) {
         proc_table_lock_release(s);

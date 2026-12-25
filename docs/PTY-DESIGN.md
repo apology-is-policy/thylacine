@@ -355,6 +355,10 @@ before the reader has run. The stop can last for hours, and by its end the termi
 | has a handler | the note; the reader's call ends with EINTR, or starts again if the handler says so |
 | reads its own notes | the note; the reader's call ends with EIO, for nothing would stop it from reading again |
 
+A caught note goes before a stop: a reader that finds itself behind with one queued ends with EINTR, so that its handler
+runs, and stops at its next question. Otherwise `kill` on a stopped job, which is the note and then a continue, would only
+stop it again, with the note still queued.
+
 The read fails with EIO and posts nothing when the caller ignores the note, when the reading thread masks the `tty` family,
 or when the group is orphaned: nobody could continue it. Whether the caller is behind is asked again in the hold of the
 process-table lock that stops the group. An `fg` may have put it in front since, and as the job was not stopped, that
@@ -387,7 +391,7 @@ stops.
 stopped no request of it that can take bytes is at the server, a line typed at the shell goes to the shell, and no job
 stands stopped in front with nobody to continue it. Its red configurations: a read that waits at the server; no second
 question after the wait; no end of the wait at a continue; a read sent after a stop that it met unsent; a stop on an old
-answer.
+answer; a continue that lifts the stop before it leaves its mark.
 
 ## 5. The userspace `ptyfs` server (PTY-2)
 

@@ -133,7 +133,9 @@ no note goes out. After the fan:
 
 **A continue wakes every sleeper**, where it used to wake only the parked. The stop's wake reaches a reader that sleeps on
 the terminal; one that is back in its sleep before it looked is not in its park when the continue comes, and would sleep on
-as if in front. The resume sets `Thread.job_continued` on each thread before the walk, and that wait ends at the mark. To any
+as if in front. The resume sets `Thread.job_continued` on each thread, then lifts the stop, then walks, and that wait ends at
+the mark. In that order, since a reader that is about to send looks at the stop and then at the mark and has to see one of
+them (`tty_read.resume_marks_first`). To any
 other sleeper the wake is a hint: it looks and sleeps again.
 
 ### The wake that must not complete

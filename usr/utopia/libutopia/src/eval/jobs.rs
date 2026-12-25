@@ -273,6 +273,18 @@ impl JobTable {
             .map_or(0, Job::stop_signal)
     }
 
+    /// Every live pid of the jobs that one of `pids` is in.
+    #[must_use]
+    pub fn live_pids_of_jobs_with(&self, pids: &[i32]) -> Vec<i32> {
+        self.jobs
+            .iter()
+            .filter(|j| j.pids.iter().any(|p| pids.contains(&p.pid)))
+            .flat_map(|j| j.pids.iter())
+            .filter(|p| !p.reaped)
+            .map(|p| p.pid)
+            .collect()
+    }
+
     /// The status `pid` was reaped with, if the table saw that.
     #[must_use]
     pub fn reaped_status(&self, pid: i32) -> Option<i32> {
@@ -684,7 +696,12 @@ mod tests {
         t.mark_stopped(10, 21);
         assert_eq!((t.stop_signal_of_pid(11), t.job_stop_of_pid(11)), (0, 21));
         assert_eq!(t.job_stop_of_pid(12), 0);
+        // Whoever waits for one of them asks about both, and about no other job.
+        assert_eq!(t.live_pids_of_jobs_with(&[11]), vec![10, 11]);
+        assert_eq!(t.live_pids_of_jobs_with(&[11, 12]), vec![10, 11, 12]);
+        assert!(t.live_pids_of_jobs_with(&[13]).is_empty());
         t.mark_reaped(11, 0);
+        assert_eq!(t.live_pids_of_jobs_with(&[11]), vec![10]);
         assert_eq!(t.job_stop_of_pid(11), 0);
         t.mark_continued(10);
         assert_eq!(t.job_stop_of_pid(10), 0);

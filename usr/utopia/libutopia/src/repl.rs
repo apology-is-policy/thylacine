@@ -156,6 +156,14 @@ pub struct Repl {
     imperium: Option<fasces::Imperium>,
 }
 
+/// Undoes the group that a nested shell made for itself, when it cannot take the terminal.
+fn rejoin_group(found: Option<u64>) {
+    if let Some(group) = found {
+        // SAFETY: the SYS_SETPGID wrapper, on this process itself.
+        let _ = unsafe { libthyla_rs::t_setpgid(0, group as i64) };
+    }
+}
+
 impl Default for Repl {
     fn default() -> Self {
         Self::new()
@@ -357,9 +365,15 @@ impl Repl {
 
     /// A shell that leaves gives the terminal back as a command's, to whatever runs next:
     /// in the line mode of one, and to the group that had it, for this shell's own is then
-    /// empty and every reader behind it.
+    /// empty and every reader behind it. Only if it still has it: a shell above this one
+    /// takes the terminal back when the program between them stops, and would be put behind
+    /// that program.
     pub fn leave_terminal(&self) {
         if let (Some(jc), Some(fd)) = (&self.env.job_control, self.env.consctl_fd) {
+            // SAFETY: the SYS_TTY_GET_FG wrapper on fd 0, the shell's terminal.
+            if unsafe { libthyla_rs::t_tty_get_fg(0) } != jc.own_pgid as i64 {
+                return;
+            }
             crate::eval::console::set_mode(fd, crate::eval::console::CHILD_MODE);
             if let Some(group) = jc.found_pgid {
                 // SAFETY: the SYS_TTY_SET_FG wrapper on fd 0, the shell's terminal.
@@ -436,10 +450,7 @@ impl Repl {
             }
             sid as u64
         };
-        if unsafe { libthyla_rs::t_tty_set_fg(0, own_pgid) } < 0 {
-            t_putstr("ut: pts session: tty_set_fg failed\n");
-            return false;
-        }
+        // The terminal is taken last: a step that fails before leaves it with the group that has it.
         let mut path = String::new();
         {
             use core::fmt::Write as _;
@@ -457,6 +468,14 @@ impl Repl {
         };
         if ctl < 0 {
             t_putstr("ut: pts session: ctl open failed\n");
+            rejoin_group(found_pgid);
+            return false;
+        }
+        if unsafe { libthyla_rs::t_tty_set_fg(0, own_pgid) } < 0 {
+            t_putstr("ut: pts session: tty_set_fg failed\n");
+            // SAFETY: closes the fd opened above, which nobody else has.
+            let _ = unsafe { libthyla_rs::t_close(ctl) };
+            rejoin_group(found_pgid);
             return false;
         }
         // Open the poll-readiness sibling (item 10): ut POLLS this for fd-0 input

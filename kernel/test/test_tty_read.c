@@ -16,6 +16,8 @@
 //                                       is neither stopped nor refused
 //   tty_read.stop_beats_the_request     a read not yet at the terminal when its job stops
 //                                       is asked for anew
+//   tty_read.resume_marks_first         a continue leaves its mark before it lifts the stop
+//   tty_read.a_handler_goes_first       a caught note ends the read before it stops again
 //   tty_read.refused_when_nothing_stops ignored, masked, orphaned: EIO and no note
 //   tty_read.caught                     a handler: EINTR; its own notes: the note and EIO
 //   tty_read.asks_its_own_session       masters, other sessions, readiness requests: free
@@ -550,7 +552,26 @@ static const char *tt_front_handler(struct tt *f) {
     f->r.p->handler_va = 0x4000u;
     return tt_acts_in_front(f);
 }
+// The same by the read itself: `fg` comes after its question and before the lock.
+static struct tt *g_tt_moved;
+static void tt_fg_comes(struct Thread *t) {
+    struct tt *f = g_tt_moved;
+    if (f && t->proc == f->r.p) (void)tt_foreground(f, f->r.p);
+}
+static const char *tt_front_by_then(struct tt *f) {
+    TT(tt_job(f, true) && tt_foreground(f, f->shell), "the shell in front, the reader behind");
+    g_tt_moved = f;
+    proc_job_hooks_for_test(NULL, tt_fg_comes);
+    bool started = tt_start(f);
+    TEST_YIELD_UNTIL_SOFT(tt_waits(f, 1) || tt_stopped(f));
+    proc_job_hooks_for_test(NULL, NULL);
+    g_tt_moved = NULL;
+    TT(started && !tt_stopped(f), "a reader that `fg` has put in front does not stop");
+    TT(tt_waits(f, 1) && f->r.p->stop_report == 0, "it asks the terminal, and waits there");
+    return NULL;
+}
 void test_tty_read_fg_beats_the_stop(void) {
+    TT_CASE(tt_front_by_then);
     TT_CASE(tt_front_default);
     TT_CASE(tt_front_masked);
     TT_CASE(tt_front_handler);
@@ -622,6 +643,27 @@ static const char *tt_stop_unseen(struct tt *f) {
     tt_unlock(f);
     return why ? why : tt_line_is_whole(f);
 }
+// Room comes while the stop is on. By hand again: the server drains the ring, and that wakes the
+// thread, which finds room and a stop.
+static const char *tt_room_in_the_stop(struct tt *f) {
+    tt_type(f, "ls\n");
+    TT(tt_job(f, true) && tt_foreground(f, f->r.p), "a job in front");
+    const char *why = NULL;
+    tt_lock(f);
+    if (!tt_fill(f) || !tt_start(f)) why = "premise: a full ring, and the reader";
+    TEST_YIELD_UNTIL_SOFT(why || test_thread_sleeping(f->r.p, f->r.tid));
+    if (!why && !test_thread_sleeping(f->r.p, f->r.tid)) why = "premise: the read waits to be sent";
+    if (!why) __atomic_store_n(&f->r.p->job_stop_req, 1u, __ATOMIC_RELEASE);
+    tt_unlock(f);
+    if (why) return why;
+    TT_SOON(tt_returned(&f->r) || tt_stopped(f), "room wakes it");
+    TT(tt_stopped(f), "and it stops with the read unsent");
+    TT_SOON(__atomic_load_n(&f->cn->c2s.count, __ATOMIC_ACQUIRE) == 0, "the server has heard everything");
+    TT(tt_seen(&f->asks) == 0 && tt_seen(&f->held) == 3, "and was asked nothing");
+    f->r.p->stop_report = 0;
+    TT(tt_foreground(f, f->shell) && tt_continue(f), "`bg`");
+    return tt_line_is_whole(f);
+}
 static const char *tt_stopped_first(struct tt *f) {
     tt_type(f, "ls\n");
     TT(tt_job(f, true) && tt_foreground(f, f->r.p), "a job in front");
@@ -637,19 +679,45 @@ void test_tty_read_stop_beats_the_request(void) {
     TT_CASE(tt_no_room);
     TT_CASE(tt_no_tag);
     TT_CASE(tt_stop_unseen);
+    TT_CASE(tt_room_in_the_stop);
     TT_CASE(tt_stopped_first);
 }
+
+// A thread that asks between a resume's two stores has to see one of them.
+static struct { struct Proc *p; u32 windows, blind; } g_tt_between;
+static void tt_between(struct Proc *m) {
+    if (m != g_tt_between.p) return;
+    g_tt_between.windows++;
+    for (struct Thread *t = m->threads; t; t = t->next_in_proc)
+        if (!proc_stop_requested(m) && !__atomic_load_n(&t->job_continued, __ATOMIC_ACQUIRE)) g_tt_between.blind++;
+}
+static const char *tt_marks_first(struct tt *f) {
+    TT(tt_job(f, true) && tt_foreground(f, f->r.p) && tt_start(f), "the reader's set-up");
+    TT_SOON(tt_waits(f, 1), "premise: the reader waits, and has cleared its mark");
+    TT(pts_tty_signal(f->server, (u64)f->id, TTY_SIG_TSTP) == 1, "^Z");
+    TT_SOON(tt_stopped(f), "stops it");
+    g_tt_between.p = f->r.p;
+    g_tt_between.windows = g_tt_between.blind = 0;
+    proc_job_hooks_for_test(tt_between, NULL);
+    bool went = tt_continue(f);
+    proc_job_hooks_for_test(NULL, NULL);
+    TT(went && g_tt_between.windows == 1u, "one resume");
+    TT(g_tt_between.blind == 0u, "in which the stop or the mark is there to be seen");
+    return NULL;
+}
+void test_tty_read_resume_marks_first(void) { TT_CASE(tt_marks_first); }
 
 // ---------------------------------------------------------------------------
 // From behind, and nothing would stop it
 // ---------------------------------------------------------------------------
-static bool tt_linux(struct Proc *p, u64 handler) {
+static bool tt_linux_for(struct Proc *p, enum viv_signote which, u64 handler) {
     const struct viv_ksigaction act = { .handler = handler };
     p->sigtab = (struct viv_sigtab *)kzalloc(sizeof(struct viv_sigtab), 0);   // proc_free frees it
-    if (!p->sigtab || !viv_sigtab_set(p->sigtab, VIV_SIGNOTE_TTY_TTIN, &act)) return false;
+    if (!p->sigtab || !viv_sigtab_set(p->sigtab, which, &act)) return false;
     p->phenotype = PHENO_LINUX;
     return true;
 }
+static bool tt_linux(struct Proc *p, u64 handler) { return tt_linux_for(p, VIV_SIGNOTE_TTY_TTIN, handler); }
 // The read fails with `rc`, the Proc is not stopped, `notes` of the note are queued,
 // and the terminal was asked for nothing.
 static const char *tt_fails(struct tt *f, long rc, u32 notes) {
@@ -699,6 +767,40 @@ void test_tty_read_caught(void) {
     TT_CASE(tt_handler);
     TT_CASE(tt_linux_handler);
     TT_CASE(tt_own_notes);
+}
+
+// `kill %1` on a stopped job whose program handles SIGTERM: the note, then the continue. The read
+// has to end for the handler, and not stop the job again with the note still queued.
+static const char *tt_ends_for_a_handler(struct tt *f, u32 asks) {
+    TT(notes_post(f->r.p, "term", 0u, NULL, true) == 0, "the note");
+    for (u32 i = 0; i < 64; i++) sched();
+    TT(tt_stopped(f) && !tt_returned(&f->r), "does not end the stop");
+    f->r.p->stop_report = 0;
+    TT(tt_continue(f), "the continue does");
+    TT_SOON(tt_returned(&f->r) || f->r.p->stop_report != 0, "the reader goes on");
+    TT(tt_returned(&f->r) && f->r.rc == -T_E_INTR, "and makes way for the handler");
+    TT(f->r.p->job_stop_req == 0 && f->r.p->stop_report == 0, "without another stop");
+    TT(tt_notes(f->r.p, NOTE_NAME_TTY_TTIN) == 0 && tt_seen(&f->asks) == asks, "or another question");
+    return NULL;
+}
+static const char *tt_handler_behind(struct tt *f) {
+    TT(tt_job(f, true) && tt_linux_for(f->r.p, VIV_SIGNOTE_TERM, 0x4000u), "a job that handles SIGTERM");
+    TT(tt_foreground(f, f->shell) && tt_start(f), "the shell in front, the reader behind");
+    TT_SOON(tt_stopped(f), "premise: it stops");
+    return tt_ends_for_a_handler(f, 0);
+}
+static const char *tt_handler_waiting(struct tt *f) {
+    TT(tt_job(f, true) && tt_linux_for(f->r.p, VIV_SIGNOTE_TERM, 0x4000u), "a job that handles SIGTERM");
+    TT(tt_foreground(f, f->r.p) && tt_start(f), "in front");
+    TT_SOON(tt_waits(f, 1), "premise: the reader waits");
+    TT(pts_tty_signal(f->server, (u64)f->id, TTY_SIG_TSTP) == 1, "^Z");
+    TT_SOON(tt_stopped(f), "stops it");
+    TT(tt_foreground(f, f->shell), "the shell takes the terminal back");
+    return tt_ends_for_a_handler(f, 1);
+}
+void test_tty_read_a_handler_goes_first(void) {
+    TT_CASE(tt_handler_behind);
+    TT_CASE(tt_handler_waiting);
 }
 
 // ---------------------------------------------------------------------------
