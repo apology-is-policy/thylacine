@@ -212,7 +212,8 @@ fn run_inner() -> Result {
     drop(b);
     raw_generations(&r)?;
     no_room_beside(&r)?;
-    fund::refusals(&r)
+    fund::refusals(&r)?;
+    fund::sent_or_not(&r)
 }
 
 // The pane gets another size between the offer to resume and the answer, which is paid for at the
@@ -460,5 +461,20 @@ fn raw_generations(r: &EventRing) -> Result {
     let p = open(r, &format!("surface/{}/present", raw.id), T_OWRITE as u32)?;
     check(raw_present(&p) == 32, "pressure recovery paint")?;
     libthyla_rs::println!("STORAGE actual mapping refusal, abort and recovery PASS");
+    // The size stays what the last resume had, so what is refused is the voucher.
+    pane(r, bl, "focus")?;
+    pane(r, bl, "zoom")?;
+    let hide = raw_offer(&events, 1)?;
+    write(&raw.ctl, &format!("storage suspend {hide}"))?;
+    pane(r, al, "focus")?;
+    let show = raw_offer(&events, 2)?;
+    fund::short_resume(&raw.ctl, show)?;
+    pane(r, bl, "focus")?;
+    pane(r, bl, "zoom")?;
+    pane(r, al, "focus")?;
+    let next = raw_offer(&events, 2)?;
+    check(next != show, "the offer that was refused comes again")?;
+    write(&raw.ctl, &format!("storage resume {next}"))?;
+    libthyla_rs::println!("FUND short resume PASS");
     Ok(())
 }

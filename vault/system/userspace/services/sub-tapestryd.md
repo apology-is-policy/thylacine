@@ -178,7 +178,8 @@ again. One offer for each acknowledged size; hiding the pane ends the wait too. 
 
 Witnesses: the host tests `a_resume_at_another_size_is_offered_again_after_the_new_one` and
 `hiding_ends_the_wait_for_a_size`, four planted faults, each red; in the guest `tapestry-storage`, whose storage probe and
-`sdl-probe` read their own account beside each step.
+`sdl-probe` read their own account beside each step. A resume whose voucher is too small is `E_NOMEM`, ends its
+offer as any resume that got no pixels, and the next reveal has another (`fund::short_resume`).
 
 **A GPU buffer's guest memory** (`wbo_create`) and a guest ring's (`wring_mint`) take the word too, at the end of
 their lines (GPU-DESIGN 4.1), and `Funding::gpu_buffer` allocates for both. One voucher may pay for many

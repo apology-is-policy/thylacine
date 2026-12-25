@@ -3,14 +3,21 @@
 //! the compositor; and a ctl line whose voucher does not pay gets nothing.
 use crate::storage::{check, open, write, Result};
 use alloc::format;
+use alloc::string::String;
 use libhalcyon::fund::weave_bytes;
 use libthyla_rs::account::{AccountQuery, ACCOUNT_SELF, CLASS_ALLOC};
+use libthyla_rs::fs::File;
 use libthyla_rs::io::Read;
 use libthyla_rs::{t_account_query, t_voucher_close, t_voucher_create, t_write, T_ORDWR};
-use tapestry::EventRing;
+use tapestry::{send_funded, EventRing};
 
-const EINVAL: i64 = -22;
+const EAGAIN: i64 = -11;
 const ENOMEM: i64 = -12;
+const EEXIST: i64 = -17;
+const EINVAL: i64 = -22;
+const ENOSPC: i64 = -28;
+/// The vouchers that one program may have on a connection.
+const EACH: usize = 8;
 /// Room for what the session's other programs and this one's heap do meanwhile.
 const SLACK: u64 = 1 << 20;
 
@@ -64,26 +71,82 @@ impl Meter {
     }
 }
 
+/// The ctl of a surface that has no pixels yet.
+fn minted(r: &EventRing) -> Result<File> {
+    let mut ctl = open(r, "surface/new", T_ORDWR as u32)?;
+    ctl.read_to_string(&mut String::new()).map_err(|_| "id")?;
+    Ok(ctl)
+}
+
+fn say(ctl: &File, line: &str) -> i64 {
+    unsafe { t_write(ctl.as_raw_fd() as i64, line.as_ptr(), line.len()) }
+}
+
+fn set_aside(ctl: &File, bytes: u64) -> core::result::Result<u64, i64> {
+    let mut id = 0;
+    match t_voucher_create(ACCOUNT_SELF, 0, ctl.as_raw_fd(), bytes, &mut id) {
+        0 => Ok(id),
+        rc => Err(rc),
+    }
+}
+
+fn close(ctl: &File, id: u64) -> Result {
+    check(t_voucher_close(ACCOUNT_SELF, 0, ctl.as_raw_fd(), id) == 0, "close of a voucher")
+}
+
+/// A reveal whose voucher has one page: no pixels, and the offer has ended as after any resume
+/// that got none.
+pub fn short_resume(ctl: &File, token: u64) -> Result {
+    let id = set_aside(ctl, 4096).map_err(|_| "a voucher of one page")?;
+    let rc = say(ctl, &format!("storage resume {token} fund={id:016x}"));
+    check(rc == ENOMEM, "a resume for more than was set aside")?;
+    close(ctl, id)?;
+    check(say(ctl, &format!("storage resume {token}")) == EAGAIN, "an offer that has ended")
+}
+
+/// `send_funded`, by which libtapestry sends each line that has pixels allocated: nothing goes out
+/// for a reservation that was refused, and where no voucher can be had the line goes without one.
+pub fn sent_or_not(r: &EventRing) -> Result {
+    let ctl = minted(r)?;
+    let send = |w, h| send_funded(ctl.as_raw_fd() as i64, w, h, &mut String::from("create 640 400"));
+    // The compositor would take this line, and takes one `create` for each surface. So the
+    // next that is sent tells whether this one was.
+    check(send(65535, 65535) == ENOMEM, "a reservation past the page budget")?;
+
+    let meter = Meter::start()?;
+    let mut ids = [0; EACH];
+    for id in &mut ids {
+        *id = set_aside(&ctl, 4096).map_err(|_| "a program's eight vouchers")?;
+    }
+    check(set_aside(&ctl, 4096) == Err(ENOSPC), "control: a ninth")?;
+    check(send(640, 400) > 0, "a line without a voucher, the first to be sent")?;
+    check(say(&ctl, "create 640 400") == EEXIST, "control: one create for each surface")?;
+    for id in ids {
+        close(&ctl, id)?;
+    }
+    check(weave_bytes(640, 400) > 2 * SLACK, "control: pixels that the account would show")?;
+    meter.is_clear()?;
+    write(&ctl, "destroy")?;
+    libthyla_rs::println!("FUND sent or not PASS");
+    Ok(())
+}
+
 /// Lines by hand, on a surface that never comes to be.
 pub fn refusals(r: &EventRing) -> Result {
-    let mut ctl = open(r, "surface/new", T_ORDWR as u32)?;
-    let mut id = alloc::string::String::new();
-    ctl.read_to_string(&mut id).map_err(|_| "id")?;
-    let fd = ctl.as_raw_fd() as i64;
-    let send = |line: &str| unsafe { t_write(fd, line.as_ptr(), line.len()) };
+    let ctl = minted(r)?;
+    let send = |line: &str| say(&ctl, line);
     let meter = Meter::start()?;
 
     check(send("create 640 400 fund=12") == EINVAL, "a word of another form")?;
     check(send("create 640 400 fund=0123456789abcdef") == EINVAL, "a number nobody drew")?;
 
-    let mut small = 0u64;
-    check(t_voucher_create(ACCOUNT_SELF, 0, fd as i32, weave_bytes(320, 200), &mut small) == 0, "a small voucher")?;
+    let small = set_aside(&ctl, weave_bytes(320, 200)).map_err(|_| "a small voucher")?;
     let short = send(&format!("create 640 400 fund={small:016x}"));
     check(short == ENOMEM, "pixels for more than was set aside")?;
     let twice = send(&format!("create 320 200 fund={small:016x} fund={small:016x}"));
     check(twice == EINVAL, "one line, one voucher")?;
     check(send(&format!("create 320 200 fund={small:016x}")) > 0, "control: for as much they are there")?;
-    check(t_voucher_close(ACCOUNT_SELF, 0, fd as i32, small) == 0, "close")?;
+    close(&ctl, small)?;
     meter.holds(320, 200)?;
     check(send("storage 1") > 0, "storage")?;
     check(send(&format!("storage suspend 1 fund={small:016x}")) == EINVAL, "a line that allocates nothing")?;

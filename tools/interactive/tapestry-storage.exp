@@ -19,8 +19,10 @@ lc_within 60 {
 lc_send "kaua-term-probe --storage"
 expect {
     -ex "FUND resume at another size PASS" {lappend told resume; lc_pass "a resume that was paid for at another size is offered again"; exp_continue}
+    -ex "FUND short resume PASS" {lappend told short; lc_pass "a resume whose voucher is too small ends its offer, and the next reveal has another"; exp_continue}
     -ex "STORAGE resize without room for both sizes PASS" {lappend told room; lc_pass "pixels that do not fit beside the old ones are mapped in their place"; exp_continue}
     -ex "FUND refusals PASS" {lappend told refusals; lc_pass "the asker pays, and a voucher that does not pay gets nothing"; exp_continue}
+    -ex "FUND sent or not PASS" {lappend told sent; lc_pass "a refused reservation sends nothing, and a line without a voucher is the compositor's cost"; exp_continue}
     -ex "storage-probe: PASS" {lappend told all; lc_pass "live Tapestry storage generations and retry"}
     -re {storage-probe: FAIL[^\r\n]*[\r\n]} {lappend bad [string trim $expect_out(0,string)]}
     -re {EXTINCTION:} {lc_extinction_fail "kernel extinction at the storage probe"}
@@ -28,7 +30,7 @@ expect {
     eof {lc_fail "unexpected EOF at the storage probe"}
 }
 if {[llength $bad]} {lc_fail [join $bad "; "]}
-if {$told ne {resume room refusals all}} {lc_fail "the storage probe passed without all of its parts: $told"}
+if {$told ne {resume short room refusals sent all}} {lc_fail "the storage probe passed without all of its parts: $told"}
 lc_run_expect "echo storage-shell-live | tr a-z A-Z" "STORAGE-SHELL-LIVE"
 lc_quit
 exit 0

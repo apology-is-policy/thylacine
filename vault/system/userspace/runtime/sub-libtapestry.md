@@ -221,6 +221,11 @@ with it. No program of the system sends an unpaid line where a voucher can be ha
 A resume is paid for at the size last acknowledged. If the pane has another by then the answer is
 `Busy`, which `handle_storage` always could say, and another offer comes behind the new size.
 
+In the guest `kaua-term-probe --storage` asks `send_funded` for both of its other ways out
+(`fund::sent_or_not`): after a reservation past the page budget the surface can still be created, so
+nothing was sent, and with the program's eight vouchers taken the line goes and its pixels are not on
+this program's account.
+
 ## Local ordered-stream progress
 
 The ordered exchange exposes runnable local work: a deliverable retained record
