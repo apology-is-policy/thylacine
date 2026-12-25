@@ -40,6 +40,7 @@ pub mod outline;
 pub mod rail;
 pub mod rebinds;
 pub mod relayout;
+pub mod relief;
 pub mod relink;
 pub mod paneroute;
 pub mod raster;

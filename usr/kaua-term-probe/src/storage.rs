@@ -203,6 +203,7 @@ fn run_inner() -> Result {
     check(a.is_ready() && leaf(&r, &a)? == al, "retry lost identity")?;
     libthyla_rs::println!("STORAGE abort, idle suppression and later reveal retry PASS");
     resized_while_hidden(&r, &mut a, al, bl)?;
+    refused_and_asked_again(&r, &mut a, al, bl)?;
     // Legacy surface remains usable after every opt-in generation retirement.
     pane(&r, bl, "focus")?;
     paint(&mut b)?;
@@ -242,6 +243,67 @@ fn resized_while_hidden(r: &EventRing, a: &mut Surface, al: u32, bl: u32) -> Res
     pane(r, al, "zoom")?;
     libthyla_rs::println!("FUND resume at another size PASS");
     Ok(())
+}
+// The program's own account refuses what an offer takes. Nothing was sent, so the offer stands, and
+// the same event is taken once there is room (SHARED-MEMORY-ACCOUNTING 19).
+fn refused_and_asked_again(r: &EventRing, a: &mut Surface, al: u32, bl: u32) -> Result {
+    pane(r, bl, "focus")?;
+    pane(r, bl, "zoom")?;
+    let hide = offer(r, a, 1)?;
+    a.handle_storage(&hide).map_err(|_| "fourth suspend")?;
+    pane(r, al, "focus")?;
+    let show = offer(r, a, 2)?;
+    fund::with_none_to_be_had(r, || {
+        check(
+            matches!(a.handle_storage(&show), Err(TapError::NoRoom)) && !a.is_drawable(),
+            "a resume there is no room for",
+        )?;
+        check(matches!(Surface::open_on(r, 64, 64), Err(TapError::NoRoom)), "a surface there is no room for")
+    })?;
+    // Nor does another size of the pane end the offer, once it is acknowledged.
+    pane(r, al, "zoom")?;
+    let size = another_size(r, a)?;
+    let before = (a.w, a.h);
+    check(
+        matches!(a.handle_configure(&size), Ok(true)) && (a.w, a.h) != before && !a.is_drawable(),
+        "another size while there are no pixels",
+    )?;
+    check(matches!(a.handle_storage(&show), Ok(true)), "the same resume once there is room")?;
+    paint(a)?;
+    check(a.is_ready(), "repaint after a refusal")?;
+    pane(r, al, "zoom")?;
+    let size = another_size(r, a)?;
+    let before = (a.w, a.h);
+    fund::with_none_to_be_had(r, || {
+        check(
+            matches!(a.handle_configure(&size), Err(TapError::NoRoom)) && (a.w, a.h) == before && a.is_drawable(),
+            "a size there is no room for",
+        )
+    })?;
+    check(
+        matches!(a.handle_configure(&size), Ok(true)) && (a.w, a.h) != before,
+        "the same size once there is room",
+    )?;
+    paint(a)?;
+    libthyla_rs::println!("FUND refused and asked again PASS");
+    Ok(())
+}
+// The CONFIGURE that offers `s` another size, not answered.
+fn another_size(r: &EventRing, s: &mut Surface) -> core::result::Result<Event, &'static str> {
+    let end = libthyla_rs::time::monotonic_ns() + 5_000_000_000;
+    loop {
+        r.poll().map_err(|_| "ring poll")?;
+        while let Some(e) = s.poll_event().map_err(|_| "event")? {
+            if e.kind == TEV_CONFIGURE {
+                if (e.value >> 16, e.value & 0xffff) != (s.w, s.h) {
+                    return Ok(e);
+                }
+                configure(s, &e)?;
+            }
+        }
+        check(libthyla_rs::time::monotonic_ns() < end, "no other size is offered")?;
+        let _ = libthyla_rs::time::sleep(core::time::Duration::from_millis(1));
+    }
 }
 // Drain `s` until it has another size, which `done` recognises, or fail after five seconds.
 fn until(r: &EventRing, s: &mut Surface, why: &'static str, done: impl Fn(&Surface) -> bool) -> Result {

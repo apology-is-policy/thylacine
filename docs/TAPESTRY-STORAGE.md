@@ -59,6 +59,8 @@ successful full present. It cannot discard another/newer generation. This
 leaves the semantic surface dormant. One failed resume attempt is reported per
 visible episode; retry follows a subsequent hide/reveal or explicit user retry,
 not every FRAME tick. The protocol must not allocate repeatedly on an idle loop.
+A client whose own account refuses the voucher has sent nothing: the offer stands,
+and the client may answer it later, once it can pay (SHARED-MEMORY-ACCOUNTING 19).
 
 Each weave and present fid captures the current pixel generation at open.
 For opted-in surfaces every geometry read, Tweft request and present validates

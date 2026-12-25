@@ -111,6 +111,22 @@ pub fn short_resume(ctl: &File, w: u32, h: u32, token: u64) -> Result {
     check(pay(ctl, w, h, &line) == EAGAIN, "an offer that has ended")
 }
 
+/// Does `f` while this program holds every voucher it may, so that its account refuses each more.
+pub fn with_none_to_be_had(r: &EventRing, f: impl FnOnce() -> Result) -> Result {
+    let ctl = minted(r)?;
+    let mut ids = [0; EACH];
+    for id in &mut ids {
+        *id = set_aside(&ctl, 4096).map_err(|_| "a program's eight vouchers")?;
+    }
+    check(set_aside(&ctl, 4096) == Err(ENOSPC), "control: a ninth")?;
+    let done = f();
+    for id in ids {
+        close(&ctl, id)?;
+    }
+    write(&ctl, "destroy")?;
+    done
+}
+
 /// `send_funded`, by which libtapestry sends each line that has pixels allocated: nothing goes out
 /// for a reservation that was refused, whatever there was none of.
 pub fn sent_or_not(r: &EventRing) -> Result {
@@ -121,15 +137,7 @@ pub fn sent_or_not(r: &EventRing) -> Result {
     check(send(65535, 65535) == ENOMEM, "a reservation past the page budget")?;
 
     let meter = Meter::start()?;
-    let mut ids = [0; EACH];
-    for id in &mut ids {
-        *id = set_aside(&ctl, 4096).map_err(|_| "a program's eight vouchers")?;
-    }
-    check(set_aside(&ctl, 4096) == Err(ENOSPC), "control: a ninth")?;
-    check(send(640, 400) == ENOMEM, "no voucher to be had, and so no room")?;
-    for id in ids {
-        close(&ctl, id)?;
-    }
+    with_none_to_be_had(r, || check(send(640, 400) == ENOMEM, "no voucher to be had, and so no room"))?;
     check(send(640, 400) > 0, "the first line to be sent")?;
     check(send(640, 400) == EEXIST, "control: one create for each surface")?;
     check(weave_bytes(640, 400) > 2 * SLACK, "control: pixels that the account shows")?;

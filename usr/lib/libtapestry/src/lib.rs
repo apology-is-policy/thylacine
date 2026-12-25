@@ -200,6 +200,9 @@ pub enum TapError {
     Connect,
     Protocol,
     Create,
+    /// The pixels could not be mapped, or, after a resume, the compositor could
+    /// not allocate them: a storage surface has none, and the resume's offer is
+    /// over. The next one comes the next time it is shown.
     Map,
     Loom,
     Present,
@@ -221,10 +224,12 @@ pub enum TapError {
     /// service pass whose per-pass layout budget was already spent.
     Busy,
     /// No memory for it: this program's own account refused what a line would
-    /// have had allocated, or the compositor could not allocate it. Nothing
-    /// changed. After a resize the surface keeps its size and its pixels, and
-    /// the compositor fits them into the pane; the offer stands, and another
-    /// comes with the next change of the pane.
+    /// have had allocated, or, for a surface to be made or resized, the
+    /// compositor could not allocate it. Nothing changed. After a resize the
+    /// surface keeps its size and its pixels, and the compositor fits them into
+    /// the pane. The offer stands, after a resize and after a resume: the same
+    /// event can be handled again once there is memory, and another comes with
+    /// the next change of the pane.
     NoRoom,
 }
 
@@ -390,6 +395,17 @@ fn errno_to_taperror(rc: i64) -> TapError {
     }
 }
 
+/// What the compositor answered to a create it was paid for.
+fn create_refused(rc: i64) -> TapError {
+    if rc == E_NOMEM { TapError::NoRoom } else { TapError::Create }
+}
+
+/// What the compositor answered to a resume it was paid for. It ends the offer when it
+/// cannot allocate, so that is not `NoRoom`, after which the offer stands.
+fn resume_refused(rc: i64) -> TapError {
+    if rc == E_NOMEM { TapError::Map } else { errno_to_taperror(rc) }
+}
+
 /// Sends `line`, which has the compositor allocate a `w` by `h` weave, and pays for it: its pages
 /// are set aside on this program's account, the line names the voucher, and what the compositor did
 /// not take comes back with the answer. Returns the write's result, or the errno of a reservation
@@ -400,16 +416,23 @@ fn errno_to_taperror(rc: i64) -> TapError {
 /// that speaks the ctl itself; `Surface` pays for its own.
 #[cfg(feature = "guest")]
 pub fn send_funded(ctl: i64, w: u32, h: u32, line: &mut alloc::string::String) -> i64 {
+    send_paid(ctl, w, h, line).unwrap_or_else(|rc| rc)
+}
+
+/// `send_funded` that says whose answer it is: the compositor's, or in `Err` the errno of the
+/// reservation, after which nothing was sent.
+#[cfg(feature = "guest")]
+fn send_paid(ctl: i64, w: u32, h: u32, line: &mut alloc::string::String) -> Result<i64, i64> {
     let mut id = 0u64;
     let rc = t_voucher_create(ACCOUNT_SELF, 0, ctl as i32, libhalcyon::fund::weave_bytes(w, h), &mut id);
     match rc {
         0 => libhalcyon::fund::push(line, id),
-        E_NOSPC | E_AGAIN => return E_NOMEM,
-        _ => return rc,
+        E_NOSPC | E_AGAIN => return Err(E_NOMEM),
+        _ => return Err(rc),
     }
     let sent = unsafe { t_write(ctl, line.as_ptr(), line.len()) };
     let _ = t_voucher_close(ACCOUNT_SELF, 0, ctl as i32, id);
-    sent
+    Ok(sent)
 }
 
 // The ring's ONE registered buffer: an EV_REGION-byte event landing zone per
@@ -776,7 +799,7 @@ impl Surface {
             // The mint already took a server-side slot (the per-conn cap
             // counts a Minted surface): say `destroy`, or a refused create
             // pins the slot for the session's life (the H-3c-2 round F2).
-            return fail_created(ctl, &[ctl], TapError::Create);
+            return fail_created(ctl, &[ctl], create_refused(rc));
         }
 
         if storage_enabled {
@@ -1067,8 +1090,11 @@ impl Surface {
                 // Paid for at the size last acknowledged. If the pane has another by now the
                 // answer is Busy, and the next offer comes behind the new size.
                 let mut cmd = alloc::format!("storage resume {}", token);
-                let rc = send_funded(self.ctl, self.w, self.h, &mut cmd);
-                if rc < 0 { return Err(errno_to_taperror(rc)); }
+                match send_paid(self.ctl, self.w, self.h, &mut cmd) {
+                    Err(rc) => return Err(errno_to_taperror(rc)),
+                    Ok(rc) if rc < 0 => return Err(resume_refused(rc)),
+                    Ok(_) => {}
+                }
                 if let Err(e) = self.install_weave(None) {
                     // Failed setup holds no new fid. Retire only the exact
                     // unpresented generation; never destroy this terminal.
@@ -2189,6 +2215,14 @@ mod error_tests {
             "E_AGAIN must reach the caller as Busy or its retry arm is dead code"
         );
         assert!(matches!(errno_to_taperror(E_NOMEM), TapError::NoRoom), "a surface lives on without room to grow");
+        // A resume the compositor could not allocate has no offer left to retry.
+        assert!(matches!(resume_refused(E_NOMEM), TapError::Map));
+        assert!(matches!(resume_refused(E_AGAIN), TapError::Busy));
+        assert!(matches!(resume_refused(-22), TapError::Protocol));
+        assert!(matches!(create_refused(E_NOMEM), TapError::NoRoom));
+        for rc in [E_AGAIN, -1, -2, -22] {
+            assert!(matches!(create_refused(rc), TapError::Create), "create {rc}");
+        }
         // Everything else is a real failure and must NOT be retried -- a
         // permission refusal retried 400 times is a hang, not a recovery.
         for rc in [-1i64, -2, -13, -22, -105] {

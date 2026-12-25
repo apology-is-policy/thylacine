@@ -16,6 +16,8 @@ code:
   - usr/halcyond/src/session_seat.rs
   - usr/halcyond/src/relink.rs
   - usr/halcyond/src/relayout.rs
+  - usr/halcyond/src/relief.rs
+  - tools/interactive/ls-halcyon-relief.exp
   - usr/halcyond/src/rebinds.rs
   - usr/halcyond/src/lib.rs
   - usr/halcyond/src/clipboard.rs
@@ -224,7 +226,26 @@ owner's wiring is guest code with no host test.
 A resize that the program's account or the compositor refuses for want of memory (`TapError::NoRoom`,
 [[sub-libtapestry]]) changes nothing: the console, the chrome bars, the menu, the status line and the
 rail keep the size they have and paint it again, and the compositor fits it into the pane. A session's tile does too,
-and the status line says `TILE DISPLAY UNAVAILABLE`.
+and is asked for again.
+
+**The session answers a refusal** (`relief.rs`, SHARED-MEMORY-ACCOUNTING section 19). `Relief` keeps the offer that was
+refused, a resume or a size, for each pane, and says what to do: drop the caches once for each refusal
+(`drop_caches`: `GlyphSource::give_back`, then the heap's `trim`), read the account at 0, 10, 30, 70 ... 1270 ms, and
+ask again when there is room. After a first try it asks only when the account has taken less than at the last one, and
+once in a look. The looks begin again when the session's tiles hold fewer pixels than before (`holds`, summed each
+pass, so no path that frees them has to say so). After the last look nothing runs. The user is told once, after 70 ms:
+"No memory for this tile's display; switch away and back to retry".
+
+`offer_stands` decides whether an offer outlives its refusal: `NoRoom` does, and `Map` for a size, which was accepted
+and only not mapped (`need` is 0 then). `Map` after a resume does not, since the compositor ended that offer. A size
+that a tile without pixels takes note of does not settle it: its resume is still on offer, the compositor makes no
+other, and `needs` has it asked for at the new size.
+
+A new terminal has no pixels to keep, so `make_room` stops the loop for it: the tiles off screen give theirs back
+(`give_back_pixels`, half a second at most), the caches go, and it is opened once more when there is room within 70 ms.
+
+Host tests: `relief::tests`, one of them over random histories of an account that several programs share. In a guest
+`ls-halcyon-relief.exp` runs a session in an account that `capacity-probe under` narrows. Not run in a guest yet.
 
 ## Compositor gone: the console renderer re-attaches (December 15, M86 d)
 

@@ -35,6 +35,7 @@ use libthyla_rs::account::{
     VOUCHER_CREATE,
 };
 use libthyla_rs::process::{Child, Command, Stdio};
+use libthyla_rs::time::{sleep, Duration};
 use libthyla_rs::{
     t_account, t_account_child, t_account_query, t_account_query_of, t_account_set_limits,
     t_burrow_attach, t_burrow_detach, t_burrow_protect, t_burrow_reserve, t_close, t_execve,
@@ -615,6 +616,93 @@ fn account_debug_legs(h: u32, made: u64) -> i64 {
         ok("account-debug");
     }
     bad
+}
+
+// What the account may allocate from now on, by a line `room N`: N MiB above what it has taken,
+// or below it for a negative N, and `room all` for no limit.
+fn set_room(h: u32, made: u64, line: &[u8]) -> bool {
+    let Some(room) = line.strip_prefix(b"room ") else { return false };
+    let mut q = AccountQuery::default();
+    if t_account_query_of(h as i32, made, &mut q) != 0 {
+        return false;
+    }
+    let taken = q.c[CLASS_ALLOC as usize].used + q.c[CLASS_ALLOC as usize].reserved;
+    let mib = |n: &[u8]| parse_num(n).and_then(|n| n.checked_mul(MIB));
+    let limit = match room {
+        b"all" => Some(ACCOUNT_LIMIT_NONE),
+        [b'-', less @ ..] => mib(less).map(|n| taken.saturating_sub(n)),
+        more => mib(more).and_then(|n| taken.checked_add(n)),
+    };
+    let Some(limit) = limit else { return false };
+    let mut limits = [ACCOUNT_LIMIT_NONE; ACCOUNT_CLASSES];
+    limits[CLASS_ALLOC as usize] = limit;
+    if t_account_set_limits(h as i32, made, &limits) != 0 {
+        return false;
+    }
+    t_putstr(&alloc::format!(
+        "capacity-probe: under {}: {} KiB taken\n",
+        core::str::from_utf8(line).unwrap_or("?"),
+        taken >> 10
+    ));
+    true
+}
+
+// `capacity-probe under <program> [argument...]`: runs it in an account of its own, whose limit
+// comes by lines on this program's input. A scenario narrows a whole session with it.
+fn under_mode<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> i64 {
+    let mut made = 0u64;
+    let h = t_account_child(ACCOUNT_SELF, 0, &mut made);
+    if h < 0 {
+        return fail_rc("under-account", h, 0);
+    }
+    let h = h as u32;
+    let Some(program) = args.next().and_then(|p| core::str::from_utf8(p).ok()) else {
+        return fail("under-what");
+    };
+    let mut cmd = Command::new(program);
+    for a in args {
+        match core::str::from_utf8(a) {
+            Ok(a) => cmd.arg(a),
+            Err(_) => return fail("under-argument"),
+        };
+    }
+    cmd.stdin(Stdio::Null).account(h, made);
+    let Ok(mut child) = cmd.spawn() else {
+        return fail("under-spawn");
+    };
+    let mut line = alloc::vec::Vec::new();
+    let mut input = true;
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) => return s.code().unwrap_or(1) as i64,
+            Ok(None) => {}
+            Err(_) => return fail("under-wait"),
+        }
+        if !input {
+            let _ = sleep(Duration::from_millis(100));
+            continue;
+        }
+        let mut p = TPollFd { fd: 0, events: T_POLLIN, revents: 0 };
+        if unsafe { t_poll(&mut p, 1, 100) } <= 0 {
+            continue;
+        }
+        let mut b = [0u8; 64];
+        let n = unsafe { t_read(0, b.as_mut_ptr(), b.len()) };
+        if n <= 0 {
+            input = false;
+            continue;
+        }
+        for &c in &b[..n as usize] {
+            if c != b'\n' && c != b'\r' {
+                line.push(c);
+            } else if !line.is_empty() {
+                if !set_room(h, made, &line) {
+                    fail("under-line");
+                }
+                line.clear();
+            }
+        }
+    }
 }
 
 // `capacity-probe account-wait`: runs until its input ends.
@@ -1239,6 +1327,9 @@ pub extern "C" fn rs_main() -> i64 {
     }
     if mode == Some(&b"account-wait"[..]) {
         return account_wait_mode();
+    }
+    if mode == Some(&b"under"[..]) {
+        return under_mode(args);
     }
     if mode == Some(&b"account-debug"[..]) {
         let pid = args.next().and_then(parse_num);

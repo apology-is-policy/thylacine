@@ -224,7 +224,9 @@ A resume is paid for at the size last acknowledged. If the pane has another by t
 
 In the guest `kaua-term-probe --storage` asks `send_funded` for both of its refusals
 (`fund::sent_or_not`): after a reservation past the page budget, and after one with the program's eight
-vouchers taken, the surface can still be created, so nothing was sent.
+vouchers taken, the surface can still be created, so nothing was sent. `refused_and_asked_again` has a
+resume, a size and a new surface refused with all eight taken, and the first two taken with the same events
+afterwards, the resume behind another size of the pane.
 
 ## Local ordered-stream progress
 
@@ -473,7 +475,10 @@ present-slot rotation the age array bounds).
 and protocol errors; its `Busy` is load-bearing rather than informational —
 it means a resize offer went stale and the caller should keep draining.
 `NoRoom` (`ENOMEM`; 2026-12-25) is load-bearing too: the caller's account refused the voucher, or
-the compositor had no memory, before anything changed. After a resize the surface keeps its size, its
+the compositor had no memory, before anything changed. It says that the offer stands, so the same event can
+be handled again. That holds for a size whoever refused it, and for a resume when the account did: when the
+compositor cannot allocate a resume it was paid for it ends the offer, and `resume_refused` answers `Map`.
+A surface to be made answers `NoRoom` for want of memory at either end, and `Create` for the rest. After a resize the surface keeps its size, its
 pixels and the standing offer, as one that never acks does (TAPESTRY.md 18.3), so the console
 renderers, the chrome sets and `gallery` go on where they took every error but `Busy` for the
 surface's end; a tile of a session says that its new size is unavailable, as before. It was a

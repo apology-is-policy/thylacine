@@ -1,0 +1,164 @@
+#!/usr/bin/expect -f
+# A graphical session whose memory account has a limit (SHARED-MEMORY-ACCOUNTING 19): a
+# tile there was no memory for gets its pixels once memory comes back, and what cannot have
+# any says so and leaves the session standing.
+#
+# `capacity-probe under` runs the session's compositor in an account of its own, from the
+# console's shell, and narrows it by lines on the console: `room N` leaves it N MiB above
+# what it has taken. A full tile at 1280x800 has three pictures, about 11 MiB.
+#
+#   start:   workspace 1 holds what the session starts with, workspace 2 one full terminal.
+#   change:  with 4 MiB of room the workspaces are changed to and fro. The tile that comes is
+#            asked for before the one that goes has been given back, is refused, and has its
+#            pixels all the same. At least one refusal has to be seen, or this shows nothing.
+#   refused: with less room than any tile needs, the user is told, and nothing comes. With the
+#            limit gone, to leave the workspace and to come back brings the pixels.
+#   open:    a terminal there is no memory for is not opened, the user is told, and the next
+#            one opens once there is room.
+#
+# Needs the gate image (`tools/build.sh kernel --config ci`), whose login starts the shell.
+set ::env(THYLACINE_ACCEL) hvf
+source [file join [file dirname [info script]] lib.exp]
+set repo $lc_repo
+set qmp [lc_qmp_sock]
+
+proc key {chord} {
+    global repo qmp
+    if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp -k $chord} e]} { lc_fail $e }
+}
+# The limit, from now on: `n` MiB above what is taken, or `all` for none.
+proc room {n} {
+    lc_raw_send "room $n\r" "the limit: room $n"
+    lc_within 20 {
+        -re "capacity-probe: under room $n: (\\d+) KiB taken" { lc_step "room $n, $expect_out(1,string) KiB taken" }
+        -re {capacity-probe: FAIL[^\r\n]*[\r\n]} { lc_fail "room $n: [string trim $expect_out(0,string)]" }
+        -re {EXTINCTION:} { lc_extinction_fail "room $n" }
+        timeout { lc_fail "room $n was not set" }
+        eof { lc_fail "EOF at room $n" }
+    }
+}
+# A terminal that opens: its pane.
+proc terminal {what} {
+    set leaf ""
+    lc_within 40 {
+        -re {halcyond: session tile leaf=(\d+) spawned pid=} { set leaf $expect_out(1,string) }
+        -re {halcyond: session tile leaf=\d+ refused[^\r\n]*[\r\n]} { lc_fail "$what: [string trim $expect_out(0,string)]" }
+        -re {EXTINCTION:} { lc_extinction_fail $what }
+        timeout { lc_fail "$what did not open" }
+        eof { lc_fail "EOF: $what" }
+    }
+    return $leaf
+}
+# Shows workspace `n`, whose tiles are `want`: each has pixels in the end. Adds the refusals
+# and the tiles that had their pixels after one to the lists of those names. One pattern for
+# all of a tile's lines: of several, the first that matches anywhere eats the lines before it.
+proc show {n want} {
+    upvar refused refused after after
+    key "meta_l+$n"
+    set left $want
+    while {[llength $left]} {
+        lc_within 20 {
+            -re {EXTINCTION:|halcyond: tile (\d+) (pixels|storage refused|has its pixels|refused again|waits)([^\r\n]*)[\r\n]} {
+                set line [string trim $expect_out(0,string)]
+                if {$line eq "EXTINCTION:"} { lc_extinction_fail "workspace $n" }
+                set tile $expect_out(1,string)
+                switch -glob -- "$expect_out(2,string)$expect_out(3,string)" {
+                    "pixels resident" { set left [lsearch -all -inline -not -exact $left $tile] }
+                    "pixels dormant" {}
+                    "storage refused NoRoom" { lappend refused $tile }
+                    "has its pixels after a refusal" { lappend after $tile }
+                    default { lc_fail "workspace $n: $line" }
+                }
+            }
+            timeout { lc_fail "workspace $n: no pixels for {$left} of {$want}" }
+            eof { lc_fail "EOF at workspace $n" }
+        }
+    }
+}
+
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+lc_send "capacity-probe under /bin/halcyond --session"
+set first [terminal "the session's first terminal"]
+lc_within 40 {
+    -re {halcyond: session up \d+x\d+ px[\r\n]} { lc_step "the session is up, in an account of its own" }
+    -re {halcyond: session up [^\r\n]*undeclared[^\r\n]*[\r\n]} { lc_fail "the session has not got the display" }
+    -re {EXTINCTION:} { lc_extinction_fail "session start" }
+    timeout { lc_fail "the session did not come up" }
+    eof { lc_fail "EOF at session start" }
+}
+# What the session starts by itself, if anything, comes within moments.
+set one [list $first]
+set quiet 0
+while {!$quiet} {
+    lc_within 8 {
+        -re {halcyond: session tile leaf=(\d+) spawned pid=} { lappend one $expect_out(1,string) }
+        -re {EXTINCTION:} { lc_extinction_fail "session start" }
+        timeout { set quiet 1 }
+        eof { lc_fail "EOF after session start" }
+    }
+}
+key "meta_l+2"
+after 1000
+key "meta_l+n"
+set two [list [terminal "the terminal of workspace 2"]]
+lc_step "workspace 1 has tiles {$one}, workspace 2 has {$two}"
+
+set refused {}
+set after {}
+room 4
+for {set i 0} {$i < 4} {incr i} {
+    show 1 $one
+    show 2 $two
+}
+if {![llength $refused]} { lc_fail "no tile was refused in eight changes, so nothing here was put to the test" }
+lc_pass "eight changes of workspace under a limit with room for one: [llength $refused] refusals, and every tile had its pixels ([llength $after] after a refusal)"
+
+# Less than any tile needs, also once the shown one is given back.
+room -11
+key "meta_l+1"
+lc_within 20 {
+    -re {EXTINCTION:|halcyond: tile \d+ (waits for memory for its pixels|pixels resident)} {
+        if {$expect_out(0,string) eq "EXTINCTION:"} { lc_extinction_fail "a refusal that stands" }
+        if {$expect_out(1,string) eq "pixels resident"} { lc_fail "a tile has pixels that there was no room for" }
+    }
+    timeout { lc_fail "the user is not told of a tile without memory" }
+    eof { lc_fail "EOF at a refusal that stands" }
+}
+lc_within 20 {
+    -re {halcyond: status notice "No memory for this tile's display[^"]*"} { lc_step "the user is told" }
+    timeout { lc_fail "no notice of a tile without memory" }
+    eof { lc_fail "EOF at the notice" }
+}
+lc_within 4 {
+    -re {halcyond: tile \d+ pixels resident} { lc_fail "a tile has pixels that there was no room for" }
+    -re {EXTINCTION:} { lc_extinction_fail "after a refusal that stands" }
+    timeout {}
+    eof { lc_fail "EOF after a refusal that stands" }
+}
+room all
+show 2 $two
+show 1 $one
+lc_pass "a tile that no memory comes back for waits, the user is told, and leaving and coming back brings it"
+
+# A split halves the shown tile and opens another beside it. There is room for neither half.
+key "meta_l+2"
+after 1500
+room 1
+key "meta_l+h"
+lc_within 30 {
+    -re {EXTINCTION:|halcyond: (status notice "Cannot open terminal: no memory for its display"|session tile leaf=\d+ spawned pid=)} {
+        if {$expect_out(0,string) eq "EXTINCTION:"} { lc_extinction_fail "a terminal with no memory" }
+        if {[string match "session tile*" $expect_out(1,string)]} { lc_fail "a terminal opened that there was no room for" }
+        lc_step "the terminal is refused and the user told"
+    }
+    timeout { lc_fail "no word of a terminal without memory" }
+    eof { lc_fail "EOF at a terminal without memory" }
+}
+room all
+after 1000
+key "meta_l+h"
+set beside [terminal "a terminal once there is room"]
+lc_pass "a terminal there is no memory for is not opened, and terminal $beside opens once there is"
+lc_quit
+exit 0

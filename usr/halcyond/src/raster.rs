@@ -1062,6 +1062,13 @@ impl GlyphSource {
         self.cache.clear();
     }
 
+    /// Give the memory of the caches back, between frames: the pages and
+    /// glyphs, and the kerning pairs. What is painted next fills them again.
+    pub fn give_back(&mut self) {
+        self.regen();
+        self.kern_memo.clear();
+    }
+
     /// The growth bound, applied BETWEEN frames: when the store holds the
     /// eviction bound (`evict_pages`: the display's `atlas_pages_for`, the
     /// `MAX_ATLAS_PAGES` floor before a display is known) or more, evict

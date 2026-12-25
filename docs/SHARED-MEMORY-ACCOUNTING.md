@@ -1207,4 +1207,62 @@ dup and no fork copies it, so what has been read is the account's own field.
 
 Only the maker of an account holds its handle, which for a session is login. A program cannot yet
 wait on the account that it is charged to. How it gets a handle for that is the operator's
-question. Halcyon's half, which gives memory back, waits for it.
+question. The part of Halcyon's half that acts on a warning waits for it. The part that acts on a
+refusal is section 19.
+
+## 19. MM-3b: Halcyon answers a refusal
+
+Section 8's response order, as far as it needs no account handle: what the session does when it
+asked for the pixels of a tile and there was no memory for them.
+
+**What there is to give back.** Read from the code, in section 8's order:
+
+- Hidden buffers are given back when a tile is hidden (TAPESTRY-STORAGE), not under pressure. The
+  menus, the dialogs and the help card have a surface only while they are open.
+- The caches that can be made again are the glyph atlas, which holds up to about 4 MiB between two
+  frames at 1280x800 and 16 MiB at 3840x2160, the kerning pairs beside it, and what the heap has free and
+  still holds.
+- There is no speculative graphics work to stop. A rebuild makes its surfaces at one pixel, and
+  every other surface is made at the size it is shown at.
+- The transcripts stay, and so do the pictures in them, which nobody can send again.
+
+**The caches go once for each refusal,** and fill again with what is painted. They are not dropped
+again while the same tile waits: a cache dropped at each look would be drawn anew for each frame.
+
+**A tile is asked for again once memory has come back,** as the account counts it. The session
+keeps the offer that was refused, which still stands, and asks again when it reads room enough.
+After that it asks only when less is taken than at the last try, too. So each try has a release
+behind it, by whichever program of the session, and a session that cannot have the memory for a
+reason the room does not show does not go on asking: every refusal is heard by all who read the
+limit (section 18). A pane that changes its size while its tile waits keeps the offer to show it,
+and the tile is asked for at the new size as if for the first time.
+
+**It looks for that eight times in 1.3 seconds,** at once, after 10 ms, and then after twice as long
+each time, since a buffer that was given back is counted as free only when its last holder lets go. The looks begin again whenever the session's own tiles hold fewer pixels than before: one
+was hidden, closed or made smaller. After the last look nothing runs. A look reads the account and
+asks for nothing.
+
+**This also settles the order of a change of workspace.** The tile that comes may be asked for
+before the one that goes has been given back, and under a limit with room for one of them that was
+a refusal that stood until the user switched away and back.
+
+**The user is told once,** when a tile has waited 70 ms, so a picture that comes a moment late says
+nothing. The words name the way out that is left, to hide the tile and show it again, which makes
+the compositor offer anew.
+
+**A new terminal** has no pixels to keep, so the session stops for it: the tiles off screen give
+theirs back, for which it waits half a second at most, then the caches go, and the terminal is tried
+once more when there is room within 70 ms. If there is none its pane is closed, as before.
+
+**Whose refusal it was decides whether the offer stands.** When the program's own account refuses,
+nothing has been sent and the offer stands. When the compositor could not allocate what was paid
+for, a resume's offer is over, and the next one follows the next time the tile is shown. libtapestry
+says `NoRoom` for the first and `Map` for the second. A refused resize says `NoRoom` for both, since
+its offer stands either way. A refused create says `NoRoom` when either end had no memory.
+
+### Owed
+
+- The warning. With a handle to poll, a level that rises drops the caches once, before anybody is
+  refused, and one that falls begins the looks again, so that memory given back by another program
+  of the session is seen without a tile being hidden.
+- A guest leg. Nothing can set a session's limit from outside login yet.
