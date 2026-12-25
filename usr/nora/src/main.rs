@@ -36,8 +36,8 @@ use libthyla_rs::fs::{self, File};
 use libthyla_rs::io::{slurp_capped, Write};
 use libthyla_rs::poll::PollTimeout;
 use libthyla_rs::process::{Command, Stdio};
+use libthyla_rs::t_putstr;
 use libthyla_rs::time::Instant;
-use libthyla_rs::{t_fsync, t_putstr};
 
 use kaua::event::Event;
 use kaua::rect::Rect;
@@ -47,14 +47,17 @@ use kaua::term::Terminal;
 use parley::transport::{Mux, Ready, Tag};
 
 use nora::editor::{DapRequest, Editor, Mode, Request};
+use nora::save::{self, Failed, Here, Kept, Saved, Stamp};
 use nora::theme;
 use nora::view;
 
 mod clip_host;
 mod dap_host;
+mod disk;
 mod lsp_host;
 use clip_host::{Clip, TAG_CLIP};
 use dap_host::{Dap, TAG_DAP_ERR, TAG_DAP_IN, TAG_DAP_OUT};
+use disk::Disk;
 use lsp_host::{Lsp, TAG_LSP_ERR, TAG_LSP_IN, TAG_LSP_OUT, TAG_NOTES, TAG_STDIN};
 
 #[global_allocator]
@@ -92,34 +95,21 @@ pub extern "C" fn rs_main() -> i64 {
 
     let (readonly, filename) = parse_args();
 
-    // Load the initial buffer. A named-but-absent file starts empty -- `:w`
-    // creates it (the new-file case); any other read error aborts before we
-    // touch the screen, so the message reaches the cooked console.
-    //
-    // #114: the kernel returns a flat -1 for a missing open today (-> Error::Io,
-    // NOT NotFound; the clean -T_E_NOENT errno is #102, gated on the #20 errno
-    // re-vote), so the NotFound arm below cannot fire for "absent" yet. A stat
-    // precheck (fs::exists) is what actually distinguishes absent from a genuine
-    // read error: an unresolvable path is the new-file case; a path that resolves
-    // but fails to read is a real error worth surfacing (not silently masked as
-    // an empty new buffer that would overwrite on save). The interim conflation
-    // of "absent" with "exists-but-unstattable" is the documented #102 gap.
-    let content = match &filename {
-        Some(p) if !fs::exists(p) => String::new(),
-        Some(p) => match read_file(p) {
-            Ok(c) => c,
-            // #102 forward-compat + the stat/open TOCTOU (deleted between the
-            // precheck and the open): treat a clean NotFound as the new file too.
-            Err(Error::NotFound) => String::new(),
-            Err(e) => {
-                t_putstr(&format!("nora: {}: {}\n", p, e));
-                return 1;
-            }
-        },
-        None => String::new(),
+    // Any failure but absence ends here, before we touch the screen, so the
+    // message reaches the cooked console.
+    let there = match filename.as_deref().map(load) {
+        Some(Ok(c)) => c,
+        Some(Err(e)) => {
+            t_putstr(&format!("nora: {}: {}\n", filename.as_deref().unwrap_or(""), e));
+            return 1;
+        }
+        None => None,
     };
 
-    let mut ed = Editor::new(filename, &content, readonly);
+    let mut ed = Editor::new(filename.clone(), text_of(&there), readonly);
+    if let Some(p) = &filename {
+        mark(&mut ed, p, &there);
+    }
 
     // Measure the real console (CPR round-trip) and fill it; fall back to 80x24
     // when the terminal does not answer. The console is already raw (ut set it
@@ -173,7 +163,7 @@ pub extern "C" fn rs_main() -> i64 {
     // clipboard keys say so. Local registers are unaffected and no other path is tried.
     let mut clip = Clip::start();
 
-    let code = run(
+    let mut code = run(
         &mut term,
         &mut src,
         &mut ed,
@@ -182,6 +172,23 @@ pub extern "C" fn rs_main() -> i64 {
         &mut clip,
         notes.as_ref(),
     );
+    // Every end but the person's own: the terminal is gone, or cannot be
+    // written. First of all, for nobody knows how long this process has.
+    let mut kept: Vec<String> = Vec::new();
+    if !ed.quit {
+        let here = here();
+        for (name, text) in ed.unsaved() {
+            code = 1;
+            let of = name.as_deref().unwrap_or("[No Name]");
+            let text = text.as_bytes();
+            let end = match save::keep(&mut Disk, name.as_deref(), &here, text) {
+                Kept::OnDisk(to) => format!("in {}", to),
+                Kept::Taken(to) => format!("in {}, but on no disk", to),
+                Kept::Lost => String::from("lost"),
+            };
+            kept.push(format!("nora: the unsaved text of {} is {}\n", of, end));
+        }
+    }
     // Neither child may outlive the editor: an orphaned gopls holds the
     // workspace, and an orphaned Ambush holds its debuggee (and the ptrace
     // stop). Compose #68 close-at-exit.
@@ -202,6 +209,9 @@ pub extern "C" fn rs_main() -> i64 {
     }
     // Explicit restore (Drop also runs it; both are idempotent).
     let _ = term.leave();
+    for line in &kept {
+        t_putstr(line);
+    }
     code as i64
 }
 
@@ -256,8 +266,9 @@ fn run(
     let mut mux = Mux::new();
     loop {
         if src.is_eof() {
-            t_putstr("nora: EXIT path=eof code=0\n");
-            return 0;
+            let code = i32::from(!ed.unsaved().is_empty());
+            t_putstr(&format!("nora: EXIT path=eof code={}\n", code));
+            return code;
         }
         // ONE poll(2) over fd 0 and any live server pipes -- gopls (8e-2),
         // Ambush (8e-3e), the note queue (#55c: tty:winch) and the clipboard's
@@ -439,7 +450,7 @@ fn dispatch_burst(
                 ed.handle_key(k);
                 *dirty = true;
                 if let Some(req) = ed.take_request() {
-                    *saved |= matches!(req, Request::Save(_));
+                    *saved |= matches!(req, Request::Save { .. });
                     handle_request(ed, req);
                 }
                 if ed.quit {
@@ -571,61 +582,75 @@ fn redraw(term: &mut Terminal, ed: &mut Editor) -> Result<()> {
 /// outcome back through the editor's status line.
 fn handle_request(ed: &mut Editor, req: Request) {
     match req {
-        Request::Save(name) => {
-            let path = name.or_else(|| ed.filename.clone());
-            match path {
-                Some(p) => {
-                    // Stage 6: format-on-save for Go sources -- pipe the buffer
-                    // THROUGH gofmt (stdin -> stdout) BEFORE the durable write,
-                    // so one write lands the formatted bytes and unformatted
-                    // content never touches disk. The save is NEVER blocked:
-                    // a gofmt reject (syntax error mid-edit) or an absent
-                    // toolchain saves the buffer as-is.
-                    let mut bytes = ed.text.content();
-                    let mut fmt_note: Option<String> = None;
-                    if p.ends_with(".go") {
-                        match gofmt_source(&bytes) {
-                            FmtOutcome::Formatted(new) => {
-                                if new != bytes {
-                                    ed.text.replace_content(&new);
-                                    bytes = new;
-                                }
-                            }
-                            FmtOutcome::Rejected(msg) => fmt_note = Some(msg),
-                            FmtOutcome::Unavailable => {}
+        Request::Save { to, over } => {
+            let Some(p) = to.or_else(|| ed.filename.clone()) else {
+                return ed.save_refused(String::from("no file name (use :w <name>)"));
+            };
+            // By its name alone, before a formatter runs for nothing.
+            if let Err(why) = ed.may_replace(&p, None, true, &Disk) {
+                return ed.save_refused(save::not_saved(&p, &why));
+            }
+            // Stage 6: format-on-save for Go sources -- pipe the buffer
+            // THROUGH gofmt (stdin -> stdout) BEFORE the durable write,
+            // so one write lands the formatted bytes and unformatted
+            // content never touches disk. The save is NEVER blocked:
+            // a gofmt reject (syntax error mid-edit) or an absent
+            // toolchain saves the buffer as-is.
+            let mut bytes = ed.text.content();
+            let mut fmt_note: Option<String> = None;
+            if p.ends_with(".go") {
+                match gofmt_source(&bytes) {
+                    FmtOutcome::Formatted(new) => {
+                        if new != bytes {
+                            ed.text.replace_content(&new);
+                            ed.modified = true;
+                            bytes = new;
                         }
                     }
-                    match write_file(&p, bytes.as_bytes()) {
-                        Ok(n) => {
-                            ed.mark_saved(p, n);
-                            if let Some(msg) = fmt_note {
-                                ed.set_status(format!("saved unformatted; gofmt: {}", msg));
-                            }
+                    FmtOutcome::Rejected(msg) => fmt_note = Some(msg),
+                    FmtOutcome::Unavailable => {}
+                }
+            }
+            let may = |there| ed.may_replace(&p, there, over, &Disk);
+            let data = bytes.as_bytes();
+            match save::save(&mut Disk, &p, &here(), data, ed.spares(), may) {
+                Ok((how, now)) => {
+                    match how {
+                        Saved::OnDisk => {
+                            ed.drop_spares(&p);
+                            ed.mark_saved(p, &bytes, now);
                         }
-                        Err(e) => ed.set_status(format!("{}: {}", p, e)),
+                        Saved::Taken => ed.mark_taken(p, &bytes, now),
+                    }
+                    if let Some(msg) = fmt_note {
+                        ed.add_status(&format!("; not formatted: {}", msg));
                     }
                 }
-                None => ed.set_status(String::from("no file name (use :w <name>)")),
+                Err(Failed::Untouched(why)) => ed.save_refused(why),
+                Err(Failed::Unsaved { why, now, spare }) => ed.save_failed(&p, why, now, spare),
             }
         }
         Request::Open(p) => {
-            // Open in a new buffer (T3). Mirror the launch new-file handling
-            // (#114): an unresolvable path opens an empty buffer (created on
-            // `:w`); a real read error is surfaced, not masked.
-            let content = if !fs::exists(&p) {
-                String::new()
-            } else {
-                match read_file(&p) {
-                    Ok(c) => c,
-                    Err(Error::NotFound) => String::new(),
-                    Err(e) => {
-                        ed.set_status(format!("{}: {}", p, e));
-                        return;
+            // Open in a new buffer (T3).
+            match load(&p) {
+                Ok(there) => {
+                    let stamp = there.as_ref().and_then(|(_, stamp)| *stamp);
+                    if !stamp.is_some_and(|s| ed.show_file(&p, s, &Disk)) {
+                        ed.open_buffer(Some(p.clone()), text_of(&there));
+                        mark(ed, &p, &there);
                     }
                 }
-            };
-            ed.open_buffer(Some(p), &content);
+                Err(e) => ed.open_failed(format!("{}: {}", p, e)),
+            }
         }
+        Request::Reload(p) => match load(&p) {
+            Ok(Some((text, stamp))) => {
+                ed.reload(&text, stamp);
+                mark(ed, &p, &Some((text, stamp)));
+            }
+            Ok(None) => ed.set_status(format!("{}: {}", p, Error::NotFound)),
+            Err(e) => ed.set_status(format!("{}: {}", p, e)),
+        },
         Request::ListDir(dir) => match list_dir_files(&dir) {
             Ok(names) => ed.open_file_picker(names),
             Err(e) => ed.set_status(format!("{}: {}", dir, e)),
@@ -648,14 +673,49 @@ fn list_dir_files(dir: &str) -> Result<Vec<String>> {
     Ok(names)
 }
 
+fn here() -> Here {
+    Here {
+        home: env::var("HOME"),
+        cwd: env::current_dir().ok(),
+    }
+}
+
+/// The text of a file, and which file it is.
+type Loaded = (String, Option<Stamp>);
+
+fn text_of(there: &Option<Loaded>) -> &str {
+    there.as_ref().map_or("", |(text, _)| text)
+}
+
+/// Tell the editor where the text in sight is from, and what an earlier editor left of it.
+fn mark(ed: &mut Editor, path: &str, there: &Option<Loaded>) {
+    if let Some((text, stamp)) = there {
+        ed.mark_from_disk(text, *stamp);
+    }
+    let text = there.as_ref().map(|(text, _)| text.as_bytes());
+    ed.mark_left(save::left_over(&Disk, path, &here(), text));
+}
+
+/// What a buffer for `path` starts with; None for one that is not there, which `:w` makes. Any
+/// other failure is told: an empty buffer would hide what is there.
+fn load(path: &str) -> Result<Option<Loaded>> {
+    match read_file(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(Error::NotFound) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Read `path` as UTF-8 text, bounded by `MAX_FILE`. A non-UTF-8 or oversized
 /// file is reported (the editor is text-only); the bytes are never partially
-/// loaded.
-fn read_file(path: &str) -> Result<String> {
+/// loaded. The stamp is taken first: of a file that somebody writes in the meantime it is one
+/// of the past, and a save will ask.
+fn read_file(path: &str) -> Result<Loaded> {
     let mut f = File::open(path)?;
+    let stamp = disk::stamp(&f);
     let bytes = slurp_capped(&mut f, MAX_FILE)?;
     let s = core::str::from_utf8(&bytes).map_err(|_| Error::InvalidArgument)?;
-    Ok(String::from(s))
+    Ok((String::from(s), stamp))
 }
 
 /// Where the Go toolchain ships in the default image (Stage 6); matches ut's
@@ -748,20 +808,6 @@ fn gofmt_source(input: &str) -> FmtOutcome {
     }
 }
 
-/// Write `data` to `path` (create-or-truncate) and fsync it -- an editor save
-/// must be durable, not just buffered. Returns the byte count written.
-fn write_file(path: &str, data: &[u8]) -> Result<usize> {
-    let mut f = File::create(path)?;
-    f.write_all(data)?;
-    // SAFETY: f.as_raw_fd() is a live KOBJ_SPOOR with RIGHT_WRITE (File::create
-    // opened OWRITE). datasync 0 = full metadata+data barrier.
-    let rc = unsafe { t_fsync(f.as_raw_fd() as i64, 0) };
-    // A server without Tsync-on-this-fd may reject fsync; the bytes are still
-    // written, so a fsync error is non-fatal to the save (best-effort barrier).
-    let _ = Error::from_syscall_return(rc);
-    Ok(data.len())
-}
-
 /// Parse `[-R] [file]` from argv operands. `-R` opens read-only (a viewer);
 /// the first non-flag operand is the file to edit.
 fn parse_args() -> (bool, Option<String>) {
@@ -804,5 +850,5 @@ fn read_palette_dotfile() -> Option<String> {
     let mut path = String::with_capacity(home.len() + 21);
     path.push_str(&home);
     path.push_str("/.config/nora/palette");
-    read_file(&path).ok()
+    read_file(&path).ok().map(|(text, _)| text)
 }

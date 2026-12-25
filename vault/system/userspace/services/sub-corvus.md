@@ -7,6 +7,7 @@ code:
   - usr/corvus/src/main.rs
   - usr/corvus/src/provincia.rs
   - usr/corvus/src/sessions.rs
+  - usr/corvus/src/store.rs
   - usr/corvus/src/lib.rs
   - tools/test-corvus-sessions.py
   - usr/corvus/Cargo.toml
@@ -18,7 +19,7 @@ hazards: []
 abis: []
 design: ["docs/CORVUS-DESIGN.md", "docs/IDENTITY-DESIGN.md", "docs/USER-AUTHORITY-DESIGN.md"]
 created: 2026-08-04
-updated: 2026-12-21
+updated: 2026-12-24
 ---
 
 ## Administrative authority specification
@@ -225,14 +226,38 @@ live gate treats as fail-closed. Refusing the accept keeps "no identity"
 and "no capabilities" distinct, which is the property a future
 administrative verb reading the snapshot's caps or stripes would depend on.
 
-**Persistence is atomic-by-rename.** The identity database and the
-clearance database are each serialized whole, written to a temporary name,
-fsynced, and renamed over the real one. The per-user keypair wrap and the
-per-user recovery keyslot use the same swap. A present-but-corrupt
+**Persistence is atomic-by-rename, and it is over when the disk says so.** The identity
+database, the clearance database, the wraps and keyslots that RECOVER rolls and the storage
+probe all go through one routine, `replace_file`: the content is written to a temporary name and
+fsynced, the content that the file has now is written beside it as `<file>.old` and fsynced, the
+new one is renamed over the real name, and the directory is fsynced. That last answer counts. When
+it fails, the new content has the name and perhaps not the disk; the old one is renamed back, the
+caller rolls its tables back, and the verb answers an error. Otherwise a person would throw an old
+recovery phrase away for one that a power cut takes back. **The old content is on the disk before
+the change is made, because afterwards it may be too late to put it there**: Stratum's commit fails
+without ending the pool when somebody's buffered data find no room, and the next commit that passes
+saves the refused change too, whoever makes it. A rename needs no commit and less room than a write,
+a server that refuses one has changed nothing, and once it is done every commit saves the old content.
+**`<file>.old` is only ever renamed**: until the name is back it is the one whole copy, so when its
+rename is refused the old content is written from memory to the temporary name and renamed from there
+(`store::settle`). What is left is a fsync that has to go well (`store::Owed`): no further change of
+that file is taken before, `RECOVER` refuses while the recovery wrap is owed, and the server loop tries
+again after ten times as long as the last try took, from a second to a minute, for a try is a commit of
+the whole pool in the loop that serves everybody. No verb tries out of turn: anybody can send `RECOVER`
+with a junk phrase. A power cut before that leaves the one content or the other, whole; what it leaves
+beside the file goes when the next start has read the file (`store::forget`), and that removal is synced
+too, for an old wrap opens with an old passphrase. A file that
+cannot be read is left alone, and so is the change, unless the caller has its content in memory (the
+two system wraps) or says that it may go (the wrap that RECOVER replaces because it cannot be read).
+The steps, the list and its clock are `corvus::store`, over two traits, and its host tests let every
+step fail, up to three in one run, let others commit between them, and refuse more than one try to settle. The first wrap and keyslot of a
+user are created, not swapped, and past the list: a debt is a user's, and no verb takes a user away. A present-but-corrupt
 database aborts the boot rather than silently re-bootstrapping — which
 matters because the first user creation is the one that needs no
 authority, so a database that reads as empty would hand the next caller a
-free hostowner candidate.
+free hostowner candidate. A database that cannot be opened is no empty one either:
+`store::opened` takes only the kernel's ENOENT for absence, and any other failure
+refuses the start, for both databases.
 
 **The on-disk split is a secret boundary.** Two kinds of artifact persist: a
 central identity database, and per user a keypair wrap. The identity
@@ -246,7 +271,15 @@ filesystem. The two commit in a fixed order: the wrap is made durable
 harmless orphan wrap rather than a record pointing at a missing secret. The
 mirror holds at load — a user whose wrap is missing or corrupt is dropped
 fail-closed, logged and not authoritative for login, rather than admitted
-without a usable secret.
+without a usable secret. Such a user leaves the live table for `UNREAD_USERS`, not
+the database: `identity_db_serialize` writes both, and `USER_CREATE` counts both for
+the first user, the name and the bound. Before that the next save removed the record,
+and a creation of the same name put a new key over the one that opens the home. The start names
+each unread user and counts them beside the others (`identity.db loaded (2 users, 1 unread)`).
+`RECOVER` alone looks among them: the phrase opens the other wrap of the same keypair, so once
+the lost one is written anew, `unread_user_is_back` moves the record to the live table and
+registers the user's dataset. Without that, one damaged file shut a person out for good who held
+the key to it, and a start on which no wrap could be read left nobody who could log in.
 
 **Clearance activation has two forms, and the newer one quotes nothing.**
 `CLEARANCE_ACTIVATE` (verb 15) is the **bearer** form: present a session
@@ -534,7 +567,9 @@ idle in `poll` between logins.
 - **The first-user bootstrap is unauthenticated by design.** Any change to
   how "no users exist" is determined is a change to who may become the
   first host owner — which is why a corrupt identity database aborts the
-  boot rather than reading as empty.
+  boot rather than reading as empty, and why a user who cannot be read still
+  counts. `ls-corvus-kept` damages the disk between starts and asks for both, and for
+  what a start removes beside each file.
 
 ## Seams
 
