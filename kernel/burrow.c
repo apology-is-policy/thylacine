@@ -1843,10 +1843,7 @@ void burrow_piece_pause_hook_for_test(void (*hook)(struct AddrSpace *, u64)) {
 }
 #endif
 
-// Lets go of as->lock between two pieces, for a sibling's fault and for the CPU, and
-// frees what the last one left dead. The next starts at `at`. True: the thread is to
-// die, and the lock is not held.
-static bool piece_pause(struct AddrSpace *as, u64 at, struct Burrow *dead) {
+bool burrow_piece_pause(struct AddrSpace *as, u64 at, struct Burrow *dead) {
     spin_unlock(&as->lock);
     burrow_free_deferred(dead);
 #ifdef KERNEL_TESTS
@@ -1881,7 +1878,7 @@ static int release_in_pieces(struct AddrSpace *as, u64 vaddr, u64 end, enum rele
             (void)burrow_release_lazy_range_in(as, v, lo, hi);
         }
         if (upto >= end) break;
-        if (piece_pause(as, upto, NULL)) return -(int)T_E_IO;
+        if (burrow_piece_pause(as, upto, NULL)) return -(int)T_E_IO;
         at = upto;
     }
     spin_unlock(&as->lock);
@@ -1944,7 +1941,7 @@ int burrow_detach_range(struct Proc *p, u64 vaddr, u64 length) {
             rc = vma_detach_range_in(as, exempt, p, at, end - at, 0, &dead);
         }
         if (rc != 0 || upto >= end) break;
-        if (piece_pause(as, upto, dead)) return -(int)T_E_IO;
+        if (burrow_piece_pause(as, upto, dead)) return -(int)T_E_IO;
         dead = NULL;
         at = upto;
     }

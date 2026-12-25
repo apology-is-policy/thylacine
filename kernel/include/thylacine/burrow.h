@@ -1067,6 +1067,12 @@ int burrow_dontneed(struct Proc *p, u64 vaddr, size_t length);
 // detach's refusal; -T_E_IO for a thread that is to die, whose range went in part.
 int burrow_detach_range(struct Proc *p, u64 vaddr, u64 length);
 
+// Lets go of as->lock between two pieces of a long call, for a sibling's fault and for
+// the CPU (sched_loop_pause), and frees what the last one left dead. The next starts at
+// `at`. False: the lock is held again, and what is mapped may have changed. True: the
+// thread is to die, and the lock is not held.
+bool burrow_piece_pause(struct AddrSpace *as, u64 at, struct Burrow *dead);
+
 // What a long MAP_FIXED does before it maps over what is there: the leaves of the range
 // and the pages of its plain lazy memory go in pieces, and the mappings stay, so that
 // no other mapping can take the place. The replace, one hold of as->lock, then has the

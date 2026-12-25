@@ -9040,6 +9040,28 @@ static s64 sys_jit_create_sealed_handler(u64 src_va, u64 length_raw, u64 out_va)
     return sys_jit_create_sealed_for_proc(t->proc, src_va, length_raw, out_va);
 }
 
+// The region that SYS_JIT_DESTROY's one name means: the base of a writer alias, with its
+// peer in *x, or of a sealed region's only alias, with *x NULL.
+//
+// PRECONDITION: caller holds p->as->lock.
+static bool jit_region_at_locked(struct Proc *p, u64 va, struct Vma **w, struct Vma **x) {
+    *x = NULL;
+    *w = vma_lookup(p, va);
+    // The BASE of the alias, not merely a VA inside it -- a partial teardown has no
+    // meaning for a code region.
+    if (!*w || (*w)->vaddr_start != va)              return false;
+    // B-2b: a sealed region has ONE alias, execute-only, and is named by it.
+    if (jit_vma_is_sealed(*w))                       return true;
+    if (!jit_vma_is_writer(*w))                      return false;
+    // A writer with no peer, or with one of another length, is a kernel invariant
+    // violation, not a user error: SYS_JIT_CREATE installs both alike or neither, and the
+    // range detach refuses CODE. Refused before either mapping is touched (CL-7k-3 audit
+    // F3): if one unmap could fail where the other succeeded, an exec alias with no writer
+    // would be left, which no call could name.
+    *x = jit_find_peer_locked(p, *w);
+    return *x && (*x)->vaddr_end - (*x)->vaddr_start == (*w)->vaddr_end - (*w)->vaddr_start;
+}
+
 // SYS_JIT_DESTROY: tear down BOTH aliases of the region whose writer alias
 // starts at writer_va, and free the backing pages.
 //
@@ -9049,95 +9071,58 @@ static s64 sys_jit_create_sealed_handler(u64 src_va, u64 length_raw, u64 out_va)
 // belonging to different regions. Not CAP_JIT-gated -- see the syscall.h note;
 // releasing memory you already own is not an exercise of the emit authority,
 // and gating it would turn a capability expiry into a leak.
+//
+// A region can be JIT_REGION_MAX, so its leaves go a stride of pages at a time with the
+// lock free in between, and its pages with no lock held. A leaf that is gone is not a
+// page that is gone: until the last hold, a sibling that touches the region has the leaf
+// put back, and what that hold then finds goes with the mappings.
 VISIBLE_IF_KERNEL_TESTS
 s64 sys_jit_destroy_for_proc(struct Proc *p, u64 writer_va) {
     if (!p)                                          return -T_E_INVAL;
     if (writer_va & (PAGE_SIZE - 1))                 return -T_E_INVAL;
 
+    const u64 step = (u64)SCHED_LOOP_STRIDE * PAGE_SIZE;
+    _Static_assert(JIT_SEALED_MAX <= (u64)SCHED_LOOP_STRIDE * PAGE_SIZE,
+                   "a sealed region is one step: more than one has a peer");
+    struct Vma *w, *x;
+    u64 length;
     spin_lock(&p->as->lock);
-
-    struct Vma *w = vma_lookup(p, writer_va);
-    // Must be the BASE of the alias, not merely a VA inside it -- a partial
-    // teardown has no meaning for a code region.
-    if (!w || w->vaddr_start != writer_va) {
-        spin_unlock(&p->as->lock);
-        return -T_E_INVAL;
+    for (u64 at = 0; ; at += step) {
+        // Asked anew in each hold: a sibling can destroy the region in between.
+        if (!jit_region_at_locked(p, writer_va, &w, &x)) {
+            spin_unlock(&p->as->lock);
+            return -T_E_INVAL;
+        }
+        length = w->vaddr_end - w->vaddr_start;
+        if (at + step >= length) break;
+        (void)vma_uninstall_range_in(p->as, x->vaddr_start + at, x->vaddr_start + at + step);
+        (void)vma_uninstall_range_in(p->as, writer_va + at, writer_va + at + step);
+        if (burrow_piece_pause(p->as, writer_va + at + step, NULL)) return -T_E_IO;
     }
 
-    // B-2b: a sealed region has ONE alias, execute-only, and is named by it.
-    if (jit_vma_is_sealed(w)) {
-        u64 slen = w->vaddr_end - w->vaddr_start;
-        // Read before the unmap frees the Burrow, as for a pair below.
-        u32 paid = burrow_lazy_footprint(w->burrow);
-        int rc = burrow_unmap(p, writer_va, slen);
-        if (rc == 0 && paid)
-            proc_page_uncharge(p, paid);
-        spin_unlock(&p->as->lock);
-        return rc == 0 ? 0 : -T_E_INVAL;
-    }
-
-    if (!jit_vma_is_writer(w)) {
-        spin_unlock(&p->as->lock);
-        return -T_E_INVAL;
-    }
-
-    struct Vma *x = jit_find_peer_locked(p, w);
-    if (!x) {
-        // A writer alias with no peer is a kernel invariant violation, not a
-        // user error: SYS_JIT_CREATE installs both or neither, and nothing
-        // else can remove one alias of a code region (SYS_BURROW_DETACH's
-        // window check does not distinguish them, but it exact-matches
-        // geometry and would take the whole VMA -- which is why destroy
-        // refuses to guess rather than tearing down a lone half).
-        spin_unlock(&p->as->lock);
-        return -T_E_INVAL;
-    }
-
-    u64 length  = w->vaddr_end - w->vaddr_start;
-    u64 exec_va = x->vaddr_start;
-
-    // CL-7k-3 audit F3: validate the exec alias' geometry BEFORE touching
-    // either mapping. Both burrow_unmaps below are issued unconditionally, so
-    // if the exec unmap could fail while the writer unmap succeeded, the result
-    // would be an orphaned RX alias with no writer -- the exact residue
-    // jit.destroy_tears_down_both calls "must never survive", and one this
-    // syscall then permanently refuses to clean up (no peer -> -EINVAL),
-    // stranding its I-32 charge until Proc exit.
-    //
-    // Unreachable today: create installs both aliases at the same length. But
-    // that is an UNASSERTED invariant of this function, and the neighbouring
-    // unreachability claim just below (that nothing else can remove one alias)
-    // was FALSE until this round's detach gate landed. Assert it rather than
-    // inherit it.
-    if (x->vaddr_end - x->vaddr_start != length) {
-        spin_unlock(&p->as->lock);
-        return -T_E_INVAL;
-    }
-
-    // Order is immaterial to correctness -- the #847 dual count frees the pages
-    // only after the second unmap -- but tearing the EXEC alias down first
-    // means that at no instant does an executable view of the region outlive
-    // its writable partner, which keeps the "code is reachable only as a
-    // complete region" reading true even mid-teardown.
-    //
     // B-2a: what this space paid for the region is its FOOTPRINT -- each page
     // it touched (charged once, by the fault that committed it) plus the
-    // pagemap nodes those commits allocated -- read BEFORE the unmaps, because
-    // the second one frees the Burrow and the count with it. It is exact:
-    // every fault that could add to it runs under as->lock, which we hold, and
-    // nothing removes a CODE page while the region lives (decommit and the
-    // range detach refuse CODE). burrow_free_internal is Proc-agnostic and
-    // cannot refund, so this is the one place the region's charge returns;
-    // exit needs none, since the count dies with the address space.
-    u32 paid = burrow_lazy_footprint(w->burrow);
+    // pagemap nodes those commits allocated. It is exact: every fault that could
+    // add to it runs under as->lock, which we hold, and nothing removes a CODE
+    // page while the region lives (decommit and the range detach refuse CODE).
+    // burrow_free_internal is Proc-agnostic and cannot refund, so this is the
+    // one place the region's charge returns; exit needs none, since the count
+    // dies with the address space.
+    struct Burrow *b = w->burrow;
+    u32 paid = burrow_lazy_footprint(b);
+    burrow_ref(b);                                   // so its last drop is after the unlock
 
-    int rc_x = burrow_unmap(p, exec_va, length);
+    // The EXEC alias first: at no instant does an executable view of the region
+    // outlive its writable partner, which keeps "code is reachable only as a
+    // complete region" true even mid-teardown.
+    int rc_x = x ? burrow_unmap(p, x->vaddr_start, length) : 0;
     int rc_w = burrow_unmap(p, writer_va, length);
     // Both unmaps or nothing: a surviving alias still maps the region, and the
     // charge stays with it for the retry or for exit to settle.
     if (rc_x == 0 && rc_w == 0 && paid)
         proc_page_uncharge(p, paid);
     spin_unlock(&p->as->lock);
+    burrow_unref(b);
 
     return (rc_x == 0 && rc_w == 0) ? 0 : -T_E_INVAL;
 }

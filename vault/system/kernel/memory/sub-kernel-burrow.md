@@ -1030,8 +1030,9 @@ that way. `burrow_release_ahead` takes the leaves and the lazy pages out in piec
 leaves the mappings, and the replace exchanges those in one hold. A sibling that uses
 the memory meanwhile reads zeroes, which for an anonymous mapping is what it is about
 to hold. Tests: `long_loops.detach`, `.detach_pieces`, `.map_over`, `.no_struct`,
-`.refused_at_the_end`, `.joined_from_below`, `.map_file_over`. Still one hold for any length: a fork's clone of the space
-(19 ms for 256 MiB) and `SYS_JIT_DESTROY`.
+`.refused_at_the_end`, `.joined_from_below`, `.map_file_over`. `SYS_JIT_DESTROY` pauses the
+same way (`burrow_piece_pause`, [[sub-kernel-syscall-dispatch]]). Still one hold for any
+length: a fork's clone of the space (19 ms for 256 MiB).
 
 `burrow_map_fixed_in` gained `payer` and lost its unconditional PTE teardown:
 the surgery is `vma_replace_range_in`, whose detach uninstalls after its

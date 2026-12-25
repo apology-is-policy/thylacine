@@ -211,7 +211,21 @@ static bool ll_cache_sync(struct Proc *self, size_t pages) {
     self->caps |= CAP_JIT;
     if (sys_jit_create_region(self, pages * PAGE_SIZE, &w, &x) != 0) return false;
     s64 rc = sys_icache_sync_for_proc(self, w, pages * PAGE_SIZE);
+    ll_live_on(self);
     return sys_jit_destroy_for_proc(self, w) == 0 && rc == 0;
+}
+
+// A thread that is to die leaves the region whole, to be named again.
+static bool ll_jit_destroy(struct Proc *self, size_t pages) {
+    u64 w = 0, x = 0;
+    self->caps |= CAP_JIT;
+    if (sys_jit_create_region(self, pages * PAGE_SIZE, &w, &x) != 0) return false;
+    if (!ll_touch(self, w, pages, PAGE_SIZE)) return false;
+    ll_fire();
+    bool gone = sys_jit_destroy_for_proc(self, w) == 0;
+    ll_live_on(self);
+    if (!gone) (void)sys_jit_destroy_for_proc(self, w);
+    return gone;
 }
 
 static bool ll_decommit(struct Proc *self, size_t pages) {
@@ -292,6 +306,69 @@ void test_long_loops_cache_sync(void) {
     static const struct ll_case c = { ll_cache_sync, false };
     const char *err = ll_judge(&c);
     TEST_ASSERT(err == NULL, err);
+}
+
+void test_long_loops_jit_destroy(void) {
+    static const struct ll_case c = { ll_jit_destroy, true };
+    const char *err = ll_judge(&c);
+    TEST_ASSERT(err == NULL, err);
+}
+
+// 256 pages are one hold, so the switch can only come from their free: after the unlock.
+static void ll_jit_free_child(void *arg) {
+    (void)arg;
+    struct Proc *self = current_thread()->proc;
+    u64 w = 0, x = 0;
+    self->caps |= CAP_JIT;
+    g_ll[0] = sys_jit_create_region(self, SCHED_LOOP_STRIDE * PAGE_SIZE, &w, &x) == 0 &&
+              ll_touch(self, w, SCHED_LOOP_STRIDE, PAGE_SIZE) && test_beside_start();
+    g_ll[1] = sys_jit_destroy_for_proc(self, w) == 0;
+    g_ll[2] = test_beside_ran();
+    exits("ok");
+}
+void test_long_loops_jit_free(void) {
+    for (u32 i = 0; i < 6; i++) g_ll[i] = false;
+    int pid = rfork(RFPROC, ll_jit_free_child, NULL), st = -1;
+    int got = pid > 0 ? wait_pid_for(pid, 0, &st) : -1;
+    bool beside = test_beside_end();
+    TEST_ASSERT(got == pid && st == 0 && beside && g_ll[0], "fixture: a code region of 256 pages, and a thread beside");
+    TEST_ASSERT(g_ll[1], "the region goes");
+    TEST_ASSERT(g_ll[2], "its pages are freed with no lock held");
+}
+
+static struct Proc *g_ll_jit;
+static u64          g_ll_writer;
+static s64          g_ll_beside_rc;
+static void ll_destroy_beside(struct AddrSpace *as, u64 at) {
+    (void)as; (void)at;
+    struct Proc *p = g_ll_jit;
+    g_ll_jit = NULL;                 // its own pauses come here too
+    if (p) g_ll_beside_rc = sys_jit_destroy_for_proc(p, g_ll_writer);
+}
+void test_long_loops_jit_destroyed_beside(void) {
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    u64 live = burrow_total_created() - burrow_total_destroyed();
+    u64 x = 0;
+    p->caps |= CAP_JIT;
+    bool ok = sys_jit_create_region(p, 600 * PAGE_SIZE, &g_ll_writer, &x) == 0 &&
+              ll_touch(p, g_ll_writer, 600, PAGE_SIZE);
+    const u32 paid = p->as->page_count;
+    g_ll_jit       = p;
+    g_ll_beside_rc = -1;
+    burrow_piece_pause_hook_for_test(ll_destroy_beside);
+    s64 rc = ok ? sys_jit_destroy_for_proc(p, g_ll_writer) : 0;
+    burrow_piece_pause_hook_for_test(NULL);
+    g_ll_jit = NULL;
+    const u32 left = p->as->page_count;
+    const bool none = !vma_lookup(p, g_ll_writer) && !vma_lookup(p, x);
+    p->state = PROC_STATE_ZOMBIE;
+    proc_free(p);
+    TEST_ASSERT(ok && paid >= 600u, "fixture: a code region of 600 touched pages");
+    TEST_EXPECT_EQ(g_ll_beside_rc, 0, "a sibling destroys it between two pieces");
+    TEST_EXPECT_EQ(rc, -(s64)T_E_INVAL, "the call finds no region any more");
+    TEST_ASSERT(none && left == 0, "both aliases are gone, and paid back once");
+    TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
 }
 
 void test_long_loops_decommit(void) {

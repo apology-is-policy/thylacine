@@ -783,7 +783,12 @@ and charged once by its first touch through either alias
 resident pages plus pagemap nodes, exact because every commit runs under
 `as->lock`, which destroy holds -- and refunds it only when both unmaps
 succeed; a surviving alias keeps the charge for a retry or for exit, where the
-count dies with the address space. `SYS_ICACHE_SYNC` walks the range slot by
+count dies with the address space. A region can be 128 MiB, so since 2026-12-25
+destroy takes its leaves out 256 pages at a time with the lock free in between
+(`burrow_piece_pause`), asks for the region anew in each hold, and frees the pages
+after the last one (`long_loops.jit_destroy`, `.jit_free`, `.jit_destroyed_beside`).
+Nobody sees that: the page of a leaf that is gone is still there, and a touch puts the
+leaf back until the last hold takes both mappings. `SYS_ICACHE_SYNC` walks the range slot by
 slot under `b->lock` and syncs only committed pages: an uncommitted slot holds
 nothing the caller wrote, and its own commit will invalidate it. A page it
 reads stays valid after the lock drops, because no code slot is ever emptied or
