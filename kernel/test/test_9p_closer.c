@@ -232,8 +232,15 @@ static void hold_reader(struct p9_client *c, bool held) {
     spin_unlock(&c->lock);
 }
 
-static struct p9_mq_loopback g_mq_a;
-static struct p9_mq_loopback g_mq_b;
+// The tests' two servers. A closer thread may still be in one after its test.
+static struct p9_mq_loopback *fx_mq_a(void) {
+    static void *slot;
+    return test_fixture(&slot, sizeof(struct p9_mq_loopback));
+}
+static struct p9_mq_loopback *fx_mq_b(void) {
+    static void *slot;
+    return test_fixture(&slot, sizeof(struct p9_mq_loopback));
+}
 static struct srv_rec        g_rec_a;
 static struct srv_rec        g_rec_b;
 
@@ -266,8 +273,8 @@ void test_p9_closer_dying_close_delivers_tclunk(void) {
     TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
     struct p9_closer_stats base = closer_now();
     g_rec_a = (struct srv_rec){0};
-    TEST_EXPECT_EQ(p9_mq_loopback_init(&g_mq_a, rec_responder, &g_rec_a), 0, "mq");
-    struct p9_attached *a = closer_session(p9_mq_loopback_ops_for(&g_mq_a));
+    TEST_EXPECT_EQ(p9_mq_loopback_init(fx_mq_a(), rec_responder, &g_rec_a), 0, "mq");
+    struct p9_attached *a = closer_session(p9_mq_loopback_ops_for(fx_mq_a()));
     TEST_ASSERT(a != NULL, "session");
     struct Spoor *root = p9_attached_root_spoor(a);
     TEST_ASSERT(root != NULL, "root Spoor");
@@ -303,7 +310,7 @@ void test_p9_closer_dying_close_delivers_tclunk(void) {
 
     spoor_clunk(root);
     p9_attached_unref(a);                        // the construction reference, last
-    p9_mq_loopback_destroy(&g_mq_a);
+    p9_mq_loopback_destroy(fx_mq_a());
 }
 
 // =============================================================================
@@ -318,13 +325,13 @@ void test_p9_closer_dying_close_delivers_tclunk(void) {
 // sender waits, with nothing of its own on the wire.
 static void closer_stall(struct p9_client *c) {
     hold_reader(c, true);
-    p9_mq_loopback_set_eagain_budget(&g_mq_a, 0xffffffffu);
+    p9_mq_loopback_set_eagain_budget(fx_mq_a(), 0xffffffffu);
 }
 
 // The server answers again: the ring takes frames, the reader is free, and a
 // walk's reader departure wakes whoever parked for progress meanwhile.
 static void closer_unstall(struct p9_client *c) {
-    p9_mq_loopback_set_eagain_budget(&g_mq_a, 0);
+    p9_mq_loopback_set_eagain_budget(fx_mq_a(), 0);
     hold_reader(c, false);
     u32 nudge;
     (void)p9_client_walk_one(c, 0, &nudge, (const u8 *)"u", 1, NULL);
@@ -349,8 +356,8 @@ void test_p9_closer_exit_close_hands_off_tclunk(void) {
     TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
     struct p9_closer_stats base = closer_now();
     g_rec_a = (struct srv_rec){0};
-    TEST_EXPECT_EQ(p9_mq_loopback_init(&g_mq_a, rec_responder, &g_rec_a), 0, "mq");
-    struct p9_attached *a = closer_session(p9_mq_loopback_ops_for(&g_mq_a));
+    TEST_EXPECT_EQ(p9_mq_loopback_init(fx_mq_a(), rec_responder, &g_rec_a), 0, "mq");
+    struct p9_attached *a = closer_session(p9_mq_loopback_ops_for(fx_mq_a()));
     TEST_ASSERT(a != NULL, "session");
     struct Spoor *root = p9_attached_root_spoor(a);
     TEST_ASSERT(root != NULL, "root Spoor");
@@ -373,11 +380,11 @@ void test_p9_closer_exit_close_hands_off_tclunk(void) {
     // it. All before any assert below.
     g_t1_spoor = walked;
     hold_reader(a->client, true);
-    p9_mq_loopback_set_eagain_budget(&g_mq_a, 0xffffffffu);  // the Tclunk meets a full ring
+    p9_mq_loopback_set_eagain_budget(fx_mq_a(), 0xffffffffu);  // the Tclunk meets a full ring
     bool started = test_dying_start(&g_ec_thread, ec_drop, NULL, /*dead_now=*/false);
     TEST_YIELD_UNTIL_SOFT(!started || test_dying_done(&g_ec_thread));
     bool returned = started && test_dying_done(&g_ec_thread);
-    u64  refusals = g_mq_a.refusals;
+    u64  refusals = fx_mq_a()->refusals;
     closer_unstall(a->client);
     if (started) TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_ec_thread));
     if (started && test_dying_done(&g_ec_thread)) test_dying_reap(&g_ec_thread);
@@ -390,7 +397,7 @@ void test_p9_closer_exit_close_hands_off_tclunk(void) {
     if (!g_ec_thread.proc) {                     // a dropper still running keeps it all
         spoor_clunk(root);
         p9_attached_unref(a);                    // the construction reference, last
-        p9_mq_loopback_destroy(&g_mq_a);
+        p9_mq_loopback_destroy(fx_mq_a());
     }
 
     TEST_ASSERT(started, "a closing thread");
@@ -434,9 +441,9 @@ static bool wbc_open(struct wbc *w) {
     g_rec_a = (struct srv_rec){0};
     g_wire_rec = &g_rec_a;
     g_wire_n   = 0;
-    if (p9_mq_loopback_init(&g_mq_a, rec_responder, &g_rec_a) != 0) return false;
-    w->a = closer_session(p9_mq_loopback_ops_for(&g_mq_a));
-    if (!w->a) { p9_mq_loopback_destroy(&g_mq_a); return false; }
+    if (p9_mq_loopback_init(fx_mq_a(), rec_responder, &g_rec_a) != 0) return false;
+    w->a = closer_session(p9_mq_loopback_ops_for(fx_mq_a()));
+    if (!w->a) { p9_mq_loopback_destroy(fx_mq_a()); return false; }
     w->root = p9_attached_root_spoor(w->a);
     ((struct dev9p_priv *)w->root->aux)->attached_owner = w->a;
     p9_attached_ref(w->a);
@@ -461,7 +468,7 @@ static bool wbc_open(struct wbc *w) {
 static void wbc_end(struct wbc *w) {
     if (w->root) spoor_clunk(w->root);
     if (w->a) p9_attached_unref(w->a);           // the construction reference, last
-    p9_mq_loopback_destroy(&g_mq_a);
+    p9_mq_loopback_destroy(fx_mq_a());
 }
 
 static void wbc_unstall(struct wbc *w) { closer_unstall(w->a->client); }
@@ -668,7 +675,7 @@ void test_p9_closer_forced_exit_close_hands_off_flush(void) {
         g_t1_spoor = w.f;
         g_wbc_crc  = 1;
         hold_reader(w.a->client, true);
-        p9_mq_loopback_set_eagain_budget(&g_mq_a, 0xffffffffu);
+        p9_mq_loopback_set_eagain_budget(fx_mq_a(), 0xffffffffu);
         started = test_dying_start(&g_wbc_thread, wbc_exit_drop, NULL,
                                    /*dead_now=*/true);
         if (started) {
@@ -742,7 +749,7 @@ void test_p9_closer_kthread_close_hands_off_staged_run(void) {
         g_kc_done   = false;
         g_kc_exited = false;
         hold_reader(w.a->client, true);
-        p9_mq_loopback_set_eagain_budget(&g_mq_a, 0xffffffffu);
+        p9_mq_loopback_set_eagain_budget(fx_mq_a(), 0xffffffffu);
         t = test_kthread_create(kc_entry);
         if (t) {
             ready(t);
@@ -1430,7 +1437,7 @@ void test_p9_closer_peer_waits_out_a_handed_off_run(void) {
     }
     if (peered) {
         hold_reader(w.a->client, true);
-        p9_mq_loopback_set_eagain_budget(&g_mq_a, 0xffffffffu);
+        p9_mq_loopback_set_eagain_budget(fx_mq_a(), 0xffffffffu);
         g_t1_spoor = w.f;
         g_wbc_crc  = 1;
         started = test_dying_start(&g_wbc_thread, wbc_drop, NULL, /*dead_now=*/true);
@@ -1753,7 +1760,7 @@ void test_p9_closer_first_kill_forces_exits_close(void) {
         g_t1_spoor = w.f;                         // the handle table adopts it
         g_xc_fd    = -1;
         hold_reader(w.a->client, true);
-        p9_mq_loopback_set_eagain_budget(&g_mq_a, 0xffffffffu);
+        p9_mq_loopback_set_eagain_budget(fx_mq_a(), 0xffffffffu);
         started = test_dying_start(&g_wbc_thread, xc_exit_close, NULL,
                                    /*dead_now=*/false);
         if (started) {
@@ -1883,7 +1890,7 @@ static void xw_run(bool last_out, bool window, struct xw_obs *o) {
         g_xw_window   = window;
         g_xw_hook_ran = false;
         hold_reader(w.a->client, true);
-        p9_mq_loopback_set_eagain_budget(&g_mq_a, 0xffffffffu);
+        p9_mq_loopback_set_eagain_budget(fx_mq_a(), 0xffffffffu);
         int pid = rfork(RFPROC, xw_child, NULL);
         o->started   = pid > 0;
         o->child_pid = pid;
@@ -2136,7 +2143,10 @@ struct stall_tp {
     struct Rendez           r;
 };
 
-static struct stall_tp g_stall;
+static struct stall_tp *fx_stall(void) {
+    static void *slot;
+    return test_fixture(&slot, sizeof(struct stall_tp));
+}
 
 static int stall_send(void *ctx, const u8 *buf, size_t len) {
     struct stall_tp *st = (struct stall_tp *)ctx;
@@ -2229,10 +2239,10 @@ static void stalled_body(enum stall_mode mode) {
     struct p9_closer_stats base = closer_now();
     g_rec_a = (struct srv_rec){0};
     g_rec_b = (struct srv_rec){0};
-    struct p9_attached *a = g_st_a = closer_session(stall_init(&g_stall, &g_rec_a));
+    struct p9_attached *a = g_st_a = closer_session(stall_init(fx_stall(), &g_rec_a));
     TEST_ASSERT(a != NULL, "session A");
-    TEST_EXPECT_EQ(p9_mq_loopback_init(&g_mq_b, rec_responder, &g_rec_b), 0, "mq B");
-    struct p9_attached *b = g_st_b = closer_session(p9_mq_loopback_ops_for(&g_mq_b));
+    TEST_EXPECT_EQ(p9_mq_loopback_init(fx_mq_b(), rec_responder, &g_rec_b), 0, "mq B");
+    struct p9_attached *b = g_st_b = closer_session(p9_mq_loopback_ops_for(fx_mq_b()));
     TEST_ASSERT(b != NULL, "session B");
     u32 fa, fb;
     TEST_EXPECT_EQ(p9_client_walk_one(a->client, 0, &fa, (const u8 *)"a", 1, NULL), 0,
@@ -2240,7 +2250,7 @@ static void stalled_body(enum stall_mode mode) {
     TEST_EXPECT_EQ(p9_client_walk_one(b->client, 0, &fb, (const u8 *)"b", 1, NULL), 0,
                    "B binds a fid");
 
-    __atomic_store_n(&g_stall.stalled, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&fx_stall()->stalled, true, __ATOMIC_RELEASE);
     if (fail) p9_closer_fail_spawns_for_test(1);
     if (hold) p9_closer_hold_spawn_for_test(true);
     TEST_EXPECT_EQ(p9_attached_defer_clunk(a, fa), 0, "A's fid to the pool");
@@ -2254,9 +2264,9 @@ static void stalled_body(enum stall_mode mode) {
         TEST_EXPECT_EQ(h.spawned, base.spawned + (fail ? 0u : 1u),
                        "B's hand-off spawned nothing");
         p9_closer_hold_spawn_for_test(false);
-        TEST_YIELD_UNTIL(__atomic_load_n(&g_stall.blocked, __ATOMIC_ACQUIRE));
+        TEST_YIELD_UNTIL(__atomic_load_n(&fx_stall()->blocked, __ATOMIC_ACQUIRE));
     } else {
-        TEST_YIELD_UNTIL(__atomic_load_n(&g_stall.blocked, __ATOMIC_ACQUIRE));
+        TEST_YIELD_UNTIL(__atomic_load_n(&fx_stall()->blocked, __ATOMIC_ACQUIRE));
         if (fail) {
             // A's closer tried its spare before it began to send.
             struct p9_closer_stats f = closer_now();
@@ -2274,7 +2284,7 @@ static void stalled_body(enum stall_mode mode) {
     TEST_ASSERT(!srv_clunked(&g_rec_a, 10), "A's server saw no Tclunk");
     TEST_ASSERT(!a->client->dead, "A's session is live, only silent");
 
-    stall_release(&g_stall);                     // A's server dies
+    stall_release(fx_stall());                     // A's server dies
     TEST_YIELD_UNTIL(closer_now().dropped == base.dropped + 1);
     TEST_YIELD_UNTIL(closer_quiet());
     st = closer_now();
@@ -2300,13 +2310,13 @@ static void stalled_run(enum stall_mode mode) {
     // failure would overwrite the first one's message.
     p9_closer_hold_spawn_for_test(false);
     (void)p9_closer_fail_spawns_for_test(0);
-    if (g_stall.inited) stall_release(&g_stall);
+    if (fx_stall()->inited) stall_release(fx_stall());
     u64 deadline = timer_now_ns() + TEST_YIELD_BUDGET_NS;
     while (!closer_quiet() && timer_now_ns() < deadline) sched();
     if (g_st_b) p9_attached_unref(g_st_b);
     if (g_st_a) p9_attached_unref(g_st_a);
-    p9_mq_loopback_destroy(&g_mq_b);
-    p9_mq_loopback_destroy(&g_stall.mq);
+    p9_mq_loopback_destroy(fx_mq_b());
+    p9_mq_loopback_destroy(&fx_stall()->mq);
 }
 
 void test_p9_closer_stalled_session_holds_one_closer(void) {
@@ -2354,18 +2364,18 @@ static void sp_clunk(void *arg) {
 
 static void self_pump_body(void) {
     g_rec_a = (struct srv_rec){0};
-    struct p9_attached *a = g_sp_a = closer_session(stall_init(&g_stall, &g_rec_a));
+    struct p9_attached *a = g_sp_a = closer_session(stall_init(fx_stall(), &g_rec_a));
     TEST_ASSERT(a != NULL, "session");
     struct p9_client *c = a->client;
     TEST_EXPECT_EQ(p9_client_walk_one(c, 0, &g_sp_fid, (const u8 *)"a", 1, NULL), 0,
                    "binds a fid");
 
-    __atomic_store_n(&g_stall.stalled, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&fx_stall()->stalled, true, __ATOMIC_RELEASE);
     g_sp_rc = 0x7fffffff;
     TEST_ASSERT(test_dying_start(&g_sp_dying, sp_clunk, NULL, /*dead_now=*/false),
                 "sender");
     TEST_YIELD_UNTIL(test_dying_parked(&g_sp_dying) &&
-                     __atomic_load_n(&g_stall.blocked, __ATOMIC_ACQUIRE));
+                     __atomic_load_n(&fx_stall()->blocked, __ATOMIC_ACQUIRE));
     TEST_ASSERT(p9_session_fid_bound(&c->session, g_sp_fid), "nothing is built while it waits");
     TEST_EXPECT_EQ((u64)p9_session_inflight(&c->session), (u64)0, "and it holds no tag");
     test_dying_kill(&g_sp_dying);
@@ -2378,7 +2388,7 @@ static void self_pump_body(void) {
     TEST_EXPECT_EQ((u64)p9_session_inflight(&c->session), (u64)0, "no tag is held");
     TEST_EXPECT_EQ((u64)p9_session_n_reserved_slots(&c->session), (u64)0, "no slot held");
 
-    __atomic_store_n(&g_stall.stalled, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&fx_stall()->stalled, false, __ATOMIC_RELEASE);
     TEST_EXPECT_EQ(p9_client_clunk_async(c, g_sp_fid), 0, "the closer's clunk");
     TEST_ASSERT(srv_clunked(&g_rec_a, g_sp_fid), "reaches the server");
 }
@@ -2388,7 +2398,7 @@ void test_p9_closer_clunk_killed_while_self_pumping(void) {
     self_pump_body();
     // After a failed assertion the sender may still wait in A's recv: let it
     // go and reap it before its session goes. No assertion here (see above).
-    if (g_stall.inited) stall_release(&g_stall);
+    if (fx_stall()->inited) stall_release(fx_stall());
     if (g_sp_dying.proc) {
         test_dying_kill(&g_sp_dying);
         u64 deadline = timer_now_ns() + TEST_YIELD_BUDGET_NS;
@@ -2399,7 +2409,7 @@ void test_p9_closer_clunk_killed_while_self_pumping(void) {
         test_dying_reap(&g_sp_dying);
     }
     if (g_sp_a) p9_attached_unref(g_sp_a);
-    p9_mq_loopback_destroy(&g_stall.mq);
+    p9_mq_loopback_destroy(&fx_stall()->mq);
 }
 
 // =============================================================================
@@ -2424,8 +2434,8 @@ void test_p9_closer_flushed_walk_fid_clunked(void) {
     TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
     struct p9_closer_stats base = closer_now();
     g_rec_a = (struct srv_rec){0};
-    TEST_EXPECT_EQ(p9_mq_loopback_init(&g_mq_a, rec_responder, &g_rec_a), 0, "mq");
-    struct p9_attached *a = closer_session(p9_mq_loopback_ops_for(&g_mq_a));
+    TEST_EXPECT_EQ(p9_mq_loopback_init(fx_mq_a(), rec_responder, &g_rec_a), 0, "mq");
+    struct p9_attached *a = closer_session(p9_mq_loopback_ops_for(fx_mq_a()));
     TEST_ASSERT(a != NULL, "session");
     struct Spoor *root = p9_attached_root_spoor(a);   // installs the orphan sink
     TEST_ASSERT(root != NULL, "root Spoor");
@@ -2469,7 +2479,7 @@ void test_p9_closer_flushed_walk_fid_clunked(void) {
 
     spoor_clunk(root);
     p9_attached_unref(a);
-    p9_mq_loopback_destroy(&g_mq_a);
+    p9_mq_loopback_destroy(fx_mq_a());
 }
 
 // =============================================================================
@@ -2483,8 +2493,8 @@ void test_p9_closer_orphan_oom_on_dead_session_quiet(void) {
     TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
     struct p9_closer_stats base = closer_now();
     g_rec_a = (struct srv_rec){0};
-    TEST_EXPECT_EQ(p9_mq_loopback_init(&g_mq_a, rec_responder, &g_rec_a), 0, "mq");
-    struct p9_attached *a = closer_session(p9_mq_loopback_ops_for(&g_mq_a));
+    TEST_EXPECT_EQ(p9_mq_loopback_init(fx_mq_a(), rec_responder, &g_rec_a), 0, "mq");
+    struct p9_attached *a = closer_session(p9_mq_loopback_ops_for(fx_mq_a()));
     TEST_ASSERT(a != NULL, "session");
     struct Spoor *root = p9_attached_root_spoor(a);   // installs the orphan sink
     TEST_ASSERT(root != NULL, "root Spoor");
@@ -2509,7 +2519,7 @@ void test_p9_closer_orphan_oom_on_dead_session_quiet(void) {
 
     spoor_clunk(root);
     p9_attached_unref(a);
-    p9_mq_loopback_destroy(&g_mq_a);
+    p9_mq_loopback_destroy(fx_mq_a());
 }
 
 // =============================================================================
@@ -2537,9 +2547,9 @@ static bool g_uo_abandoned;
 static bool uo_open(struct uo *u) {
     if (g_uo_abandoned) return false;
     g_rec_a = (struct srv_rec){0};
-    if (p9_mq_loopback_init(&g_mq_a, rec_responder, &g_rec_a) != 0) return false;
-    u->a = closer_session(p9_mq_loopback_ops_for(&g_mq_a));
-    if (!u->a) { p9_mq_loopback_destroy(&g_mq_a); return false; }
+    if (p9_mq_loopback_init(fx_mq_a(), rec_responder, &g_rec_a) != 0) return false;
+    u->a = closer_session(p9_mq_loopback_ops_for(fx_mq_a()));
+    if (!u->a) { p9_mq_loopback_destroy(fx_mq_a()); return false; }
     u->root = p9_attached_root_spoor(u->a);
     if (u->root) {
         // The attach syscall's stamp, which the closer's hand-off needs.
@@ -2567,7 +2577,7 @@ static void uo_end(struct uo *u) {
     if (u->f) spoor_clunk(u->f);
     if (u->root) spoor_clunk(u->root);
     p9_attached_unref(u->a);                     // the construction reference, last
-    p9_mq_loopback_destroy(&g_mq_a);
+    p9_mq_loopback_destroy(fx_mq_a());
 }
 
 // The leg's teardown, once nothing it started still runs.
@@ -2989,7 +2999,7 @@ void test_p9_closer_unlock_ends_when_its_session_dies(void) {
         }
         rc        = g_uo_rc;
         nlock_end = uo_nlock();
-        p9_mq_loopback_set_eagain_budget(&g_mq_a, 0);
+        p9_mq_loopback_set_eagain_budget(fx_mq_a(), 0);
         hold_reader(c, false);
     }
     uo_finish(&u, !thread || joined);
@@ -3071,14 +3081,14 @@ static void rr_end(void) {
     if (g_rr.f)    spoor_clunk(g_rr.f);
     if (g_rr.root) spoor_clunk(g_rr.root);
     if (g_rr.a)    p9_attached_unref(g_rr.a);
-    p9_mq_loopback_destroy(&g_mq_a);
+    p9_mq_loopback_destroy(fx_mq_a());
 }
 
 static bool rr_open(enum rr_op op) {
     g_rec_a = (struct srv_rec){0};
     g_rr    = (struct rr){ .op = op, .rc = 1 };
-    if (p9_mq_loopback_init(&g_mq_a, rec_responder, &g_rec_a) != 0) return false;
-    g_rr.a = closer_session(p9_mq_loopback_ops_for(&g_mq_a));
+    if (p9_mq_loopback_init(fx_mq_a(), rec_responder, &g_rec_a) != 0) return false;
+    g_rr.a = closer_session(p9_mq_loopback_ops_for(fx_mq_a()));
     if (!g_rr.a) return false;
     g_rr.root = p9_attached_root_spoor(g_rr.a);
     if (!g_rr.root) return false;
@@ -3225,15 +3235,15 @@ static void rs_run(u32 fails, struct rs_out *o) {
     *o = (struct rs_out){ .rc = 1 };
     struct p9_closer_stats base = closer_now();
     g_rec_b = (struct srv_rec){0};
-    struct p9_attached *s = closer_session(stall_init(&g_stall, &g_rec_b));
+    struct p9_attached *s = closer_session(stall_init(fx_stall(), &g_rec_b));
     u32 fs = P9_NOFID;
     o->opened = rr_open(RR_UNLINK) && s &&
                 p9_client_walk_one(s->client, 0, &fs, (const u8 *)"s", 1, NULL) == 0;
     if (o->opened) {
-        __atomic_store_n(&g_stall.stalled, true, __ATOMIC_RELEASE);
+        __atomic_store_n(&fx_stall()->stalled, true, __ATOMIC_RELEASE);
         (void)p9_closer_fail_spawns_for_test(fails);
         if (p9_attached_defer_clunk(s, fs) == 0)
-            TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_stall.blocked, __ATOMIC_ACQUIRE));
+            TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&fx_stall()->blocked, __ATOMIC_ACQUIRE));
         o->stuck = closer_now().idle == 0 && closer_now().threads == 1;
     }
     if (o->stuck) o->owed = rr_owe(g_rr.a, rr_type[RR_UNLINK], /*for_good=*/false);
@@ -3249,13 +3259,13 @@ static void rs_run(u32 fails, struct rs_out *o) {
     o->clunked = g_rec_a.nclunk > 0;
     (void)p9_closer_fail_spawns_for_test(0);
     o->failed = closer_now().spawn_failed - base.spawn_failed;
-    if (g_stall.inited) stall_release(&g_stall);
+    if (fx_stall()->inited) stall_release(fx_stall());
     TEST_YIELD_UNTIL_SOFT(closer_quiet());
     g_rec_a.room_type = 0;
     if (!g_rr_thread.proc && closer_quiet()) {
         rr_end();
         if (s) p9_attached_unref(s);
-        p9_mq_loopback_destroy(&g_stall.mq);
+        p9_mq_loopback_destroy(&fx_stall()->mq);
     }
 }
 
@@ -3285,7 +3295,7 @@ void test_p9_closer_refused_op_outlasts_another_sessions_refusals(void) {
     TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
     struct p9_closer_stats base = closer_now();
     g_rec_b = (struct srv_rec){0};
-    struct p9_attached *s = closer_session(stall_init(&g_stall, &g_rec_b));
+    struct p9_attached *s = closer_session(stall_init(fx_stall(), &g_rec_b));
     u32  fs     = P9_NOFID, looks = 0;
     bool served = false, other = false, started = false, held = false, done = false;
     long rc     = 1;
@@ -3316,14 +3326,14 @@ void test_p9_closer_refused_op_outlasts_another_sessions_refusals(void) {
         TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_rr_thread));
         if (test_dying_done(&g_rr_thread)) test_dying_reap(&g_rr_thread);
     }
-    if (g_stall.inited) stall_release(&g_stall);
+    if (fx_stall()->inited) stall_release(fx_stall());
     TEST_YIELD_UNTIL_SOFT(closer_quiet());
     bool quiet = closer_quiet();
     g_rec_a.room_type = 0;
     if (!g_rr_thread.proc && quiet) {
         rr_end();
         if (s) p9_attached_unref(s);
-        p9_mq_loopback_destroy(&g_stall.mq);
+        p9_mq_loopback_destroy(&fx_stall()->mq);
     }
 
     TEST_ASSERT(opened, "two sessions");
@@ -3558,7 +3568,7 @@ struct uh {
     bool           cached;
 };
 
-static bool uh_ended(void) { return __atomic_load_n(&g_mq_a.closed, __ATOMIC_ACQUIRE); }
+static bool uh_ended(void) { return __atomic_load_n(&fx_mq_a()->closed, __ATOMIC_ACQUIRE); }
 static bool uh_kept(const struct uh *u) { return image_cache_live_count_for_test() == u->live0 + 1; }
 
 // A session held by its root and one file, and the image of that file, registered and
@@ -3594,7 +3604,7 @@ static void uh_end(struct uh *u) {
     uh_drop(&u->o.root);
     image_cache_evict_idle_for_test();
     TEST_YIELD_UNTIL_SOFT(closer_quiet());
-    if (uh_ended()) p9_mq_loopback_destroy(&g_mq_a);
+    if (uh_ended()) p9_mq_loopback_destroy(fx_mq_a());
     else            g_uo_abandoned = true;
 }
 

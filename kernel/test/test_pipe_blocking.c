@@ -63,7 +63,11 @@
 static struct Spoor *g_rd;
 static struct Spoor *g_wr;
 static volatile long g_consumer_result;
-static u8            g_consumer_buf[PIPE_BUF_SIZE];
+// Where consumer k reads to: it may still run when its test has returned.
+static u8 *consumer_buf(unsigned k) {
+    static void *slot[3];
+    return test_fixture(&slot[k], PIPE_BUF_SIZE);
+}
 
 // The consumers run in test_dying slots: each in a fresh Proc, so a kill ends one
 // asleep in the pipe (the wait returns on death, #811), and the runner's sweep
@@ -104,7 +108,7 @@ static long dev_read(struct Spoor *c, void *buf, long n) {
 
 static void consumer_read_entry(void *arg) {
     (void)arg;
-    long r = dev_read(g_rd, g_consumer_buf, (long)sizeof(g_consumer_buf));
+    long r = dev_read(g_rd, consumer_buf(0), (long)PIPE_BUF_SIZE);
     __atomic_store_n(&g_consumer_result, r, __ATOMIC_RELEASE);
 }
 
@@ -118,11 +122,10 @@ static void consumer_write_one_byte_entry(void *arg) {
 // The SECOND consumer of the two-waiter tests: its own result slot + buffer,
 // so the test can tell which of the two waiters an edge released.
 static volatile long g_consumer2_result;
-static u8            g_consumer2_buf[PIPE_BUF_SIZE];
 
 static void consumer2_read_entry(void *arg) {
     (void)arg;
-    long r = dev_read(g_rd, g_consumer2_buf, (long)sizeof(g_consumer2_buf));
+    long r = dev_read(g_rd, consumer_buf(1), (long)PIPE_BUF_SIZE);
     __atomic_store_n(&g_consumer2_result, r, __ATOMIC_RELEASE);
 }
 
@@ -137,11 +140,10 @@ static void consumer2_write_one_byte_entry(void *arg) {
 // blocked waiter (the wake-ALL property specs/pipe.tla now pins) AND a woken
 // waiter can be shown to re-sample and re-sleep when a peer took the bytes.
 static volatile long g_consumer3_result;
-static u8            g_consumer3_buf[PIPE_BUF_SIZE];
 
 static void consumer3_read_entry(void *arg) {
     (void)arg;
-    long r = dev_read(g_rd, g_consumer3_buf, (long)sizeof(g_consumer3_buf));
+    long r = dev_read(g_rd, consumer_buf(2), (long)PIPE_BUF_SIZE);
     __atomic_store_n(&g_consumer3_result, r, __ATOMIC_RELEASE);
 }
 
@@ -187,7 +189,7 @@ void test_pipe_blocking_write_wakes_sleeping_reader(void) {
     TEST_EXPECT_EQ(g_consumer_result, (long)sizeof(payload),
         "consumer drained payload-length bytes");
     for (size_t i = 0; i < sizeof(payload); i++) {
-        TEST_ASSERT(g_consumer_buf[i] == payload[i],
+        TEST_ASSERT(consumer_buf(0)[i] == payload[i],
             "consumer's bytes match what boot wrote");
     }
 
@@ -204,7 +206,8 @@ void test_pipe_blocking_read_wakes_sleeping_writer(void) {
     TEST_EXPECT_EQ(pipe_create(&g_rd, &g_wr), 0, "create");
 
     // Boot fills the buffer completely so consumer's write blocks.
-    static u8 fill[PIPE_BUF_SIZE];
+    u8 *fill = test_scratch(PIPE_BUF_SIZE);
+    if (!fill) return;
     for (size_t i = 0; i < PIPE_BUF_SIZE; i++) fill[i] = (u8)(i & 0xff);
     TEST_EXPECT_EQ(dev_write(g_wr, fill, (long)PIPE_BUF_SIZE),
                    (long)PIPE_BUF_SIZE,
@@ -264,7 +267,8 @@ void test_pipe_blocking_close_read_end_wakes_writer_with_epipe(void) {
     TEST_EXPECT_EQ(pipe_create(&g_rd, &g_wr), 0, "create");
 
     // Boot fills the buffer so consumer's write blocks.
-    static u8 fill[PIPE_BUF_SIZE];
+    u8 *fill = test_scratch(PIPE_BUF_SIZE);
+    if (!fill) return;
     for (size_t i = 0; i < PIPE_BUF_SIZE; i++) fill[i] = (u8)(i & 0xff);
     TEST_EXPECT_EQ(dev_write(g_wr, fill, (long)PIPE_BUF_SIZE),
                    (long)PIPE_BUF_SIZE,
@@ -331,7 +335,8 @@ void test_pipe_blocking_hangup_wakes_writer_with_epipe(void) {
     g_consumer_result = -999;
     TEST_EXPECT_EQ(pipe_create(&g_rd, &g_wr), 0, "create");
 
-    static u8 fill[PIPE_BUF_SIZE];
+    u8 *fill = test_scratch(PIPE_BUF_SIZE);
+    if (!fill) return;
     TEST_EXPECT_EQ(dev_write(g_wr, fill, (long)PIPE_BUF_SIZE), (long)PIPE_BUF_SIZE,
         "fill the ring");
     TEST_ASSERT(test_dying_start(&g_pb_slot[0], consumer_write_one_byte_entry, NULL, /*dead_now=*/false),
@@ -437,7 +442,8 @@ void test_pipe_blocking_multi_writers_share_one_full_pipe(void) {
     g_consumer3_result = -999;
     TEST_EXPECT_EQ(pipe_create(&g_rd, &g_wr), 0, "create");
 
-    static u8 fill[PIPE_BUF_SIZE];
+    u8 *fill = test_scratch(PIPE_BUF_SIZE);
+    if (!fill) return;
     for (size_t i = 0; i < PIPE_BUF_SIZE; i++) fill[i] = (u8)(i & 0xff);
     TEST_EXPECT_EQ(dev_write(g_wr, fill, (long)PIPE_BUF_SIZE),
                    (long)PIPE_BUF_SIZE, "boot fills the buffer");
@@ -523,7 +529,7 @@ bool test_pipe_blocking_release(void) {
 
 static long caught_pipe_read(void *arg) {
     (void)arg;
-    return dev_read(g_rd, g_consumer_buf, (long)sizeof(g_consumer_buf));
+    return dev_read(g_rd, consumer_buf(0), (long)PIPE_BUF_SIZE);
 }
 
 static void caught_pipe_feed(void *arg) {
@@ -579,16 +585,16 @@ void test_pipe_blocking_caught_note_ends_write(void) {
     g_rd = NULL;
     g_wr = NULL;
     TEST_EXPECT_EQ(pipe_create(&g_rd, &g_wr), 0, "create");
-    for (u32 i = 0; i < PIPE_BUF_SIZE; i++) g_consumer_buf[i] = 0x11;
-    long filled = dev_write(g_wr, g_consumer_buf, (long)PIPE_BUF_SIZE);
+    for (u32 i = 0; i < PIPE_BUF_SIZE; i++) consumer_buf(0)[i] = 0x11;
+    long filled = dev_write(g_wr, consumer_buf(0), (long)PIPE_BUF_SIZE);
     struct Proc *lin = test_caught_proc(true);
     struct test_caught_leg leg =
         test_caught_run(filled == (long)PIPE_BUF_SIZE ? lin : NULL, caught_pipe_write,
                         NULL, caught_pipe_take_one, NULL, false);
     // The ring after the call: a write the note ended moved nothing.
     long held = leg.stranded ? -1L
-                             : dev_read(g_rd, g_consumer_buf, (long)sizeof(g_consumer_buf));
-    u8 last = held > 0 ? g_consumer_buf[held - 1] : 0;
+                             : dev_read(g_rd, consumer_buf(0), (long)PIPE_BUF_SIZE);
+    u8 last = held > 0 ? consumer_buf(0)[held - 1] : 0;
     test_caught_proc_free(lin, &leg);
     if (!leg.stranded) {
         pb_close(&g_rd);
@@ -624,7 +630,7 @@ static long caught_pipe_recv(void *arg) {
     t->stop_unwinds   = true;
     t->note_unwound   = false;
     t->recv_caught_ok = cr->caught_ok;
-    long r = dev_read(g_rd, g_consumer_buf, 1L);
+    long r = dev_read(g_rd, consumer_buf(0), 1L);
     cr->note_unwound  = t->note_unwound;
     t->stop_no_park   = false;
     t->stop_unwinds   = false;
