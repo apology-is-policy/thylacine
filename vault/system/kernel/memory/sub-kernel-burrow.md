@@ -1043,14 +1043,20 @@ phenotype's `munmap`, for a range of any length. It has three steps.
    unmaps have taken and not yet given back (`leaving_finish_in`). Then the leaves go ahead
    (`leaves_ahead`): those of all but the last piece, a piece at a
    time with the lock free in between. Such a piece is 256 leaves that are installed
-   (`mmu_leaves_end`, [[sub-kernel-mmu]]), not 256 resident pages. Nobody sees that: a touch puts a leaf back, and the
+   (`mmu_leaves_end`, [[sub-kernel-mmu]]), not 256 resident pages, or as many steps as finding
+   leaves may take (`PIECE_STEPS`): 65,536 entries of page tables read or passed over, a mapping
+   counting for 256 and so does a leaf table with no leaf. Nobody sees that: a touch puts a leaf back, and the
    next step takes what it finds. Only leaves that a fault brings back go this way
    (`leaves_return`), so a shared-in mapping's stay (a waterhole's are all put in when it
-   is mapped), and a device's. If another call took something meanwhile, both again; else the
-   lock stays held. The second time costs what was touched since: with less than a piece of
-   leaves there it does not let the lock go, and nothing more can be taken. Cut by resident
-   pages it was a whole pass each time, and a sibling that kept unmapping made a fork's 40
-   pieces 390 (audit round 31, F2; `long_loops.fork_looks_again`). The leaves go last because the wait is as long as the others' unmaps
+   is mapped), and a device's. If another call took something meanwhile, both again, four times
+   at most (`READY_LOOKS`); then only the wait. The lock stays held after the last of it. A second
+   look passes over the pages whose leaves have gone, so in dense memory it does not let the lock
+   go and nothing more can be taken (`long_loops.fork_looks_again`). In sparse memory it does, and
+   a sibling that unmaps each time gets a turn at each look: without a bound the fork went on as
+   long as the sibling did (audit rounds 31, F2, and 32, F2; `long_loops.fork_looks_four_times`).
+   The steps have a bound because for a day only leaves had one: a fork of 60,000 mappings with
+   none looked through all of them and copied them in one hold, 93 ms on a Mac where it had been
+   59 (round 32, F1; `long_loops.fork_passes_mappings`). The leaves go last because the wait is as long as the others' unmaps
    are, and what is touched during it would be left for the one hold (audit round 30, F2;
    `long_loops.leaves_go_last`).
 2. *One hold decides and takes the range* (`vma_unmap_in`, [[sub-kernel-vma]]): every

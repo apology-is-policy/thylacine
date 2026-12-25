@@ -71,7 +71,7 @@ static u32 rnd(u32 n) {
 
 // ---- What a hold of the lock did ------------------------------------------------------
 
-enum { LEAVES, FREED, STRUCTS, COSTS };
+enum { LEAVES, FREED, STRUCTS, PASSED, COSTS };
 static int  g_locks;
 static bool g_no_struct;                // refused in this hold
 static u32 g_hold[COSTS], g_longest[COSTS];
@@ -297,14 +297,20 @@ long mmu_uninstall_user_range_keep_tables(struct AddrSpace *as, u64 lo, u64 hi) 
     return mmu_uninstall_user_range(as, lo, hi);
 }
 
-u64 mmu_leaves_end(struct AddrSpace *as, u64 lo, u64 hi, u32 *left) {
+// Asked once for each mapping that a call sends leaves of ahead: PASSED counts them.
+static bool g_steps_ended;
+u64 mmu_leaves_end(struct AddrSpace *as, u64 lo, u64 hi, struct leaf_budget *left) {
     const int s = space_of(as);
     if (s < 0) return hi;
+    cost(PASSED);
     for (u32 i = index_(lo < WIN_LO ? WIN_LO : lo); i < WIN && addr(i) < hi; i++) {
+        if (left->steps == 0) { g_steps_ended = true; return addr(i); }
+        left->steps--;
         if (!g_leaf[s][i].page) continue;
-        if (*left == 0) return addr(i);
-        (*left)--;
+        if (left->leaves == 0) return addr(i);
+        left->leaves--;
     }
+    g_steps_ended = left->steps < 2 * MMU_EMPTY_TABLE_STEPS;
     return hi;
 }
 
@@ -492,8 +498,9 @@ static void paused(struct AddrSpace *as, u64 at) {
     if (at) {
         if (c->taken)                   FAIL("a pause before the hold, after it");
         if (at <= c->at || at >= c->hi) FAIL("a piece that goes nowhere");
-        if (c->what != RELEASE && g_hold[LEAVES] != SCHED_LOOP_STRIDE)
+        if (c->what != RELEASE && g_hold[LEAVES] != SCHED_LOOP_STRIDE && !g_steps_ended)
             FAIL("a pause after %u leaves", g_hold[LEAVES]);
+        if (g_hold[PASSED] > SCHED_LOOP_STRIDE) FAIL("a pause after %u mappings", g_hold[PASSED]);
         if (c->what == RELEASE) released(c, at);
         else                    c->at = at;
         g_pauses++;
@@ -753,6 +760,10 @@ static void seal_blocks(int s) {
         const u64 lo = v->vaddr_start, hi = v->vaddr_end;
         (void)enter(s, PROTECT, lo, hi);
         leave(burrow_protect(g_proc[s], lo, hi - lo, VMA_PROT_READ, true));
+        // And often in pieces, for a clone of one pays once for all of them.
+        if (hi - lo <= 2 * PAGE_SIZE || rnd(2)) continue;
+        (void)enter(s, PROTECT, lo + PAGE_SIZE, lo + 2 * PAGE_SIZE);
+        leave(burrow_protect(g_proc[s], lo + PAGE_SIZE, PAGE_SIZE, 0, false));
     }
 }
 static void fork_(int s, int child) {
@@ -945,7 +956,7 @@ int main(int argc, char **argv) {
         if (g_nused != pages)     FAIL("%u pages are left", g_nused - pages);
         if (g_structs != structs) FAIL("%u structs are left", (u32)(g_structs - structs));
     }
-    static const char *const names[COSTS] = { "leaves", "pages", "structs" };
+    static const char *const names[COSTS] = { "leaves", "pages", "structs", "mappings passed" };
     for (int i = 0; g_alone && i < COSTS; i++)
         if (g_longest[i] > HOLD_MAX) FAIL("one hold of the lock took %u %s", g_longest[i], names[i]);
     // A run that never paused, forked or was refused has asked nothing.

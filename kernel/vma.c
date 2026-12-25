@@ -613,7 +613,8 @@ static int detach_decide_in(struct AddrSpace *as, bool exempt, u64 vaddr, u64 le
     return 0;
 }
 
-// A mapping that is in no list goes for good. The Burrow that owes its free is returned.
+// A mapping that is in no list goes for good. The Burrow that is then for
+// burrow_free_deferred is returned: a dead one, or an image the cache should let go.
 static struct Burrow *vma_go_in(struct AddrSpace *as, bool settles, struct Vma *v) {
     // The eager-ANON refund (#130/#131): the charge RECORD says who
     // paid, or the mapping's flag does, never the region's shape. Refunded

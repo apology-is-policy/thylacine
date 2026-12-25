@@ -18444,8 +18444,9 @@ static void syscall_native_switch(struct exception_context *ctx);
 // year-long AEGIS corruption: 3-13% of boots, never at -smp 1. A single-exit
 // wrapper makes "unmask leaks past the return tail" structurally impossible
 // rather than merely intended, and confines the unmask to the SVC body, so
-// kernel fault handling (the shared 0x400 slot) still runs masked and the #214
-// EL1-sync depth guard keeps its discriminator.
+// kernel fault handling (the shared 0x400 slot) still runs masked, but for a file
+// fault's last drop (sched_body_begin), and the #214 EL1-sync depth guard keeps its
+// discriminator.
 //
 // ORDER IS LOAD-BEARING IN BOTH DIRECTIONS, and each order has a buggy cfg:
 //   enter: marker THEN unmask. Unmasking first opens a window where an IRQ

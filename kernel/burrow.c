@@ -1464,7 +1464,8 @@ bool burrow_unref_settled(struct Burrow *v, const struct Proc *payer, u32 *out_r
 // the caller (holding as->lock) pushes it onto a local stack and calls
 // burrow_free_deferred after the unlock, so the FILE arm's possibly-sleeping
 // spoor_clunk never runs under a spinlock. Returns NULL when the Burrow
-// survives. AS-R9: the charge decision is folded into the same critical
+// survives, but for an image that the cache should let go: that one comes back alive,
+// with a handle reference for burrow_free_deferred to drop. AS-R9: the charge decision is folded into the same critical
 // section; a NULL payer settles nothing.
 struct Burrow *burrow_release_mapping_settled_deferred(struct Burrow *v,
                                                        const struct AddrSpace *payer,
@@ -1905,17 +1906,21 @@ bool burrow_piece_pause(struct AddrSpace *as, u64 at) {
 }
 
 // Where a piece of the leaves in [at, end) ends: SCHED_LOOP_STRIDE of those that `goes`
-// names. By what is installed and not by what is resident, so that a call which looks again
-// pays for what was touched since. The mappings passed count for nothing: the hold that
-// the leaves go ahead of walks them all.
+// names, or the steps that finding them may take. A mapping passed costs as many of those
+// as an empty table, so SCHED_LOOP_STRIDE of either end a piece too. By what is installed
+// and not by what is resident: a call that looks again passes over the pages whose leaves
+// have gone.
+#define PIECE_STEPS (SCHED_LOOP_STRIDE * MMU_EMPTY_TABLE_STEPS)
 static u64 leaves_end_in(struct AddrSpace *as, u64 at, u64 end,
                          bool (*goes)(const struct Vma *), struct Vma **first) {
-    u32 left = SCHED_LOOP_STRIDE;
+    struct leaf_budget left = { SCHED_LOOP_STRIDE, PIECE_STEPS };
     *first = vma_next_overlap_in(as, at, end);
     for (struct Vma *v = *first; v && v->vaddr_start < end; v = v->next) {
-        if (!goes(v)) continue;
         const u64 lo = v->vaddr_start > at  ? v->vaddr_start : at;
         const u64 hi = v->vaddr_end   < end ? v->vaddr_end   : end;
+        if (left.steps < MMU_EMPTY_TABLE_STEPS) return lo;
+        left.steps -= MMU_EMPTY_TABLE_STEPS;
+        if (!goes(v)) continue;
         const u64 to = mmu_leaves_end(as, lo, hi, &left);
         if (to < hi) return to;
     }
@@ -1984,15 +1989,16 @@ static bool leaving_left_in(const struct AddrSpace *as) {
 // Both, for a call whose one hold is next: nothing of another's is leaving, and at most a
 // piece of leaves is left in [at, end), but for what was touched since they went. So the
 // wait, which is as long as others' unmaps are, comes before the leaves go, and again if
-// something else was taken meanwhile. The second time few leaves are left, so it need not
-// let the lock go, and then nothing can be taken: a sibling that keeps unmapping holds
-// the call up for as long as it touches more than a piece each time, and by that much.
-// The lock and the answer are as leaves_ahead's.
+// something else was taken meanwhile. A sibling that takes something each time makes the
+// call look READY_LOOKS times and no more: then only the wait is left, and what was
+// touched during that goes in the hold. The lock and the answer are as leaves_ahead's.
+#define READY_LOOKS 4u
 static bool ready_in(struct AddrSpace *as, u64 at, u64 end, bool fork) {
-    do {
+    for (u32 look = 0; look < READY_LOOKS; look++) {
         if (leaving_finish_in(as) || leaves_ahead(as, at, end, fork)) return true;
-    } while (leaving_left_in(as));
-    return false;
+        if (!leaving_left_in(as)) return false;
+    }
+    return leaving_finish_in(as);
 }
 
 int burrow_unmap_ahead(struct Proc *p, u64 vaddr, u64 length) {

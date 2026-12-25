@@ -31,15 +31,17 @@
 // stands, so a handle_count==1 entry has NO in-flight mapper and mapping_count
 // cannot rise.
 //
-// One reference is taken without g_image_lock: the last unmap of an image whose
+// Two references are taken without g_image_lock. The last unmap of an image whose
 // session nobody else holds turns its mapping into a handle, in one hold of
 // v->lock, and drops that handle once it holds no lock
-// (burrow_release_mapping_settled_deferred). The counts are read here one after
-// the other and without v->lock, so {2,0} can be read as {1,0}. The eviction is
-// good all the same: that reference maps nothing and reads no page, the slot is
-// cleared under the lock, so no lookup finds the Burrow again, and which of the
-// two unrefs is the last is decided under v->lock. Only the number that
-// image_cache_reclaim_dev returns can then be one too many.
+// (burrow_release_mapping_settled_deferred). And a fault pins the image over its
+// read, while a sibling may unmap it. The counts are read here one after the other
+// and without v->lock, so {2,0} can be read as {1,0}. The eviction is good all the
+// same: the first maps nothing and reads no page, the second reads into a page of
+// its own and finds no mapping to put it in; the slot is cleared under the lock, so
+// no lookup finds the Burrow again; and which of the unrefs is the last is decided
+// under v->lock. Only the number that image_cache_reclaim_dev returns can then be
+// one too many.
 //
 // So the victim's burrow_unref OUTSIDE the lock frees at most once. Lock order:
 // g_image_lock -> v->lock (burrow_ref/unref take v->lock); never the reverse (the
@@ -335,6 +337,7 @@ static u32 image_cache_reclaim(u32 want) {
 #define IMAGE_RECLAIM_BATCH 8
 int image_cache_reclaim_dev(int dc, u64 devno) {
     int total = 0;
+    u32 gone  = 0;
     for (;;) {
         struct Burrow *victims[IMAGE_RECLAIM_BATCH];
         int nv = 0;
@@ -352,11 +355,12 @@ int image_cache_reclaim_dev(int dc, u64 devno) {
         }
         spin_unlock(&g_image_lock);
         for (int i = 0; i < nv; i++) {
+            // Between two images: one may be too short to offer the CPU itself.
+            if (gone++ > 0) sched_loop_offer(SCHED_LOOP_STRIDE - 1u);
             // An open file, or another window of the same one, holds on to the
             // Spoor, and then this entry gives nothing back.
             if (spoor_keep_is_last(victims[i]->spoor)) total++;
             burrow_unref(victims[i]);
-            sched_loop_offer(SCHED_LOOP_STRIDE - 1u);   // each may be too short to do it itself
         }
         if (nv < IMAGE_RECLAIM_BATCH) return total;
     }

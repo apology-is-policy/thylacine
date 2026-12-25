@@ -1981,9 +1981,10 @@ static u64 g_mmu_root_walks;
 
 // The leaf table that holds *v, or the next one in the range: *v moves over whatever is
 // absent (or malformed) below the root, 512 GiB / 1 GiB / 2 MiB at once, and along one
-// table without a walk for each of its entries. 0: no more of them, and *v is `end`. Each
+// table without a walk for each of its entries. 0: no more of them, and *v is `end`; or,
+// with `steps`, one for each entry passed over, there are none left, and *v is where. Each
 // call starts from the root, so a caller may reclaim a table between two of them.
-static paddr_t next_leaf_table(struct AddrSpace *as, u64 *v, u64 end) {
+static paddr_t next_leaf_table(struct AddrSpace *as, u64 *v, u64 end, u32 *steps) {
     static const u32 shift[3] = { BLOCK_SHIFT_L0, BLOCK_SHIFT_L1, BLOCK_SHIFT_L2 };
     while (*v < end) {
         paddr_t pa = as->pgtable_root;
@@ -1994,6 +1995,10 @@ static paddr_t next_leaf_table(struct AddrSpace *as, u64 *v, u64 end) {
             u32 i = (u32)(*v >> shift[lvl]) & 0x1ff;
             u64 e = table[i];
             while (!((e & PTE_VALID) && (e & PTE_TYPE_TABLE))) {
+                if (steps) {
+                    if (*steps == 0) return 0;
+                    (*steps)--;
+                }
                 *v = uninstall_next_block(*v, shift[lvl], end);
                 if (*v == end) return 0;
                 if (++i == 512) break;
@@ -2047,14 +2052,16 @@ static long uninstall_range(struct AddrSpace *as, u64 vaddr_start, u64 vaddr_end
     // is refunded (vma_uninstall_range_in).
     u64 v = vaddr_start;
     long cleared = 0;
-    for (paddr_t l3_pa; (l3_pa = next_leaf_table(as, &v, vaddr_end)) != 0; ) {
+    for (paddr_t l3_pa; (l3_pa = next_leaf_table(as, &v, vaddr_end, NULL)) != 0; ) {
         // A present L3 table: its valid leaves in the range are cleared, then
-        // invalidated together, before anything is reclaimed or counted as gone.
+        // invalidated together, before anything is reclaimed or counted as gone. One
+        // that is empty already (its leaves went ahead, or a fork kept it) is not read.
         u64 *l3 = (u64 *)pa_to_kva(l3_pa);
         struct page *l3_pg = table_page(l3_pa);
         u64 blk_va = v;
         u64 blk_end = uninstall_next_block(v, BLOCK_SHIFT_L2, vaddr_end);
         struct l3_set gone = {{0}};
+        if (l3_pg->refcount == 0) v = blk_end;
         for (; v < blk_end; v += PAGE_SIZE) {
             __atomic_add_fetch(&g_mmu_uninstall_pte_calls, 1, __ATOMIC_RELAXED);
             u32 idx3 = (u32)((v >> PAGE_SHIFT) & 0x1ff);
@@ -2080,24 +2087,27 @@ long mmu_uninstall_user_range_keep_tables(struct AddrSpace *as,
     return uninstall_range(as, vaddr_start, vaddr_end, false);
 }
 
-u64 mmu_leaves_end(struct AddrSpace *as, u64 vaddr_start, u64 vaddr_end, u32 *left) {
+u64 mmu_leaves_end(struct AddrSpace *as, u64 vaddr_start, u64 vaddr_end,
+                   struct leaf_budget *left) {
     if (!user_range_ok(as, vaddr_start, vaddr_end)) return vaddr_end;
     u64 v = vaddr_start;
-    for (paddr_t l3_pa; (l3_pa = next_leaf_table(as, &v, vaddr_end)) != 0; ) {
+    for (paddr_t l3_pa; (l3_pa = next_leaf_table(as, &v, vaddr_end, &left->steps)) != 0; ) {
         const u64 *l3 = (const u64 *)pa_to_kva(l3_pa);
         const u64 blk_end = uninstall_next_block(v, BLOCK_SHIFT_L2, vaddr_end);
         if (table_page(l3_pa)->refcount == 0) {
-            if (*left == 0) return v;
-            (*left)--;
+            if (left->steps < MMU_EMPTY_TABLE_STEPS) return v;
+            left->steps -= MMU_EMPTY_TABLE_STEPS;
             v = blk_end;
         }
         for (; v < blk_end; v += PAGE_SIZE) {
+            if (left->steps == 0) return v;
+            left->steps--;
             if (!(l3[(v >> PAGE_SHIFT) & 0x1ff] & PTE_VALID)) continue;
-            if (*left == 0) return v;
-            (*left)--;
+            if (left->leaves == 0) return v;
+            left->leaves--;
         }
     }
-    return vaddr_end;
+    return v;                               // vaddr_end, or where the steps ended
 }
 
 #ifdef KERNEL_TESTS

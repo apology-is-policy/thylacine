@@ -288,8 +288,8 @@ uncharged.
 detached under the lock and freed outside it, as the install's eviction does); a 9P walk at its limit
 uses it to give back the fids of its session's idle images. It answers how many files that closed: an
 entry whose file a descriptor or another window still holds goes too, and counts for nothing.
-In a system call it offers the CPU after each image (`sched_loop_offer`): 128 of them can go in one
-call, and one of fewer than 256 pages does not offer it itself.
+In a system call it offers the CPU between two images (`sched_loop_offer`): 128 of them can go in one
+call, and one of fewer than 256 pages does not offer it itself (`long_loops.images_let_go`).
 Witnesses: `image.handover_when_only_the_cache_is_left`, `image.reclaim_counts_what_it_closes`,
 `image.reclaim_dev_takes_only_its_idle`, `image.bypass_takes_a_payer`,
 `dev9p.image_keeps_charge_while_open`.
@@ -340,12 +340,14 @@ Diagnostics: `g_image_reclaims` (calls that freed a page) and
 `g_image_lock`: to take a reference or add a mapping a Proc must first come
 through `image_lookup_or_create`, which takes this lock, so an entry showing
 exactly one handle reference and no mappings has no in-flight claimant and
-cannot gain one while the lock is held. One reference comes without the lock: the
+cannot gain one while the lock is held. Two references come without the lock. The
 last unmap of an image whose session nobody else holds keeps a handle until it
-holds no lock ([[sub-kernel-burrow]]), and since the counts are read one after the other its
-{2,0} can be read as {1,0}. It maps nothing and reads no page, and the unref that
+holds no lock ([[sub-kernel-burrow]]), and a fault pins the image over its read, while a
+sibling may unmap it ([[sub-kernel-fault]]). Since the counts are read one after the other,
+{2,0} can be read as {1,0}. Neither puts a page of the image into a page table: the first
+maps nothing, and the second finds no mapping when it looks again. The unref that
 frees is decided under the Burrow's own lock, so strip and eviction are good
-with it as well. Two more facts make the pages
+with both. What can be wrong by one is the number `image_cache_reclaim_dev` answers. Two more facts make the pages
 themselves unreachable: no PTE names them, because every mapping teardown
 clears its leaves (and invalidates) before it releases the mapping reference,
 and a dead space's stale translations cannot go live under its retired ASID;
