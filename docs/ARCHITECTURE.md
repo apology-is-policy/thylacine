@@ -437,13 +437,13 @@ Page table walks via standard ARMv8 PTE format. `nG` bit set in user mappings (n
 - Lock per zone (rarely contested with magazines in front).
 
 **Per-CPU magazine layer** (`mm/magazines.c`):
-- Each CPU has a "magazine" — a small stack (default 16 entries) of pre-allocated single-page descriptors at common orders (0, 9 — i.e. 4 KiB and 2 MiB).
+- Each CPU has one "magazine" — a small stack (default 16 entries) of pre-allocated single pages (order 0, 4 KiB). A larger block has none: it comes from the buddy, and a freed one is back there at once, where it merges and every CPU finds it. (Operator vote, 2026-12-25. Until then each CPU also kept up to 16 blocks of 2 MiB, 32 MiB a CPU that nobody else could have. Such blocks are few, and zeroing one takes far longer than the lock its stock saved.)
 - Allocate: pop from local magazine; on empty, refill from buddy (one buddy lock acquisition per refill).
 - Free: push to local magazine; on full, drain to buddy.
-- Each CPU's set has its own spinlock. The owner takes it, with IRQs masked, on every alloc and free; any CPU draining the set takes it too. It is uncontended in steady state and sits beside the set it guards, and it is what lets a peer touch a set at all: `magazines_drain_all` (every CPU's set, each under its own lock, safe at any time). Lock order: magazine lock, then zone lock; no path holds two magazine locks. This is the heritage design, not a departure from it: illumos kmem's per-CPU cache takes `cc_lock` on every alloc and free, and Linux's per-CPU page lists gained a per-CPU spinlock in 2022 so a peer can drain them without an IPI. (Operator vote, 2026-10-21: chosen over an IPI-per-CPU drain and over a test-only stop-the-world. Until then the fast path was an IRQ mask alone and `magazines_drain_all` was quiescent-only, which the in-kernel suite did not honour.)
-- Cross-CPU stealing on load imbalance (NOT BUILT; a seam): an idle CPU could steal a magazine from a peer if its own is empty and buddy is contended. A steal moves entries between two sets, so it must either stage them through the zone or define an order between magazine locks; the one-magazine-lock rule above is re-derived when it lands.
+- Each CPU's magazine has its own spinlock. The owner takes it, with IRQs masked, on every alloc and free of a single page; any CPU draining the magazine takes it too. It is uncontended in steady state and sits beside the stack it guards, and it is what lets a peer touch a magazine at all: `magazines_drain_all` (every CPU's magazine, each under its own lock, safe at any time). Lock order: magazine lock, then zone lock; no path holds two magazine locks. This is the heritage design, not a departure from it: illumos kmem's per-CPU cache takes `cc_lock` on every alloc and free, and Linux's per-CPU page lists gained a per-CPU spinlock in 2022 so a peer can drain them without an IPI. (Operator vote, 2026-10-21: chosen over an IPI-per-CPU drain and over a test-only stop-the-world. Until then the fast path was an IRQ mask alone and `magazines_drain_all` was quiescent-only, which the in-kernel suite did not honour.)
+- Cross-CPU stealing on load imbalance (NOT BUILT; a seam): an idle CPU could steal a magazine from a peer if its own is empty and buddy is contended. A steal moves entries between two magazines, so it must either stage them through the zone or define an order between magazine locks; the one-magazine-lock rule above is re-derived when it lands.
 
-This layering achieves: typical allocation is a stack pop under the local CPU's own uncontended lock (no shared lock); typical deallocation is a stack push; buddy lock contention is rare and only for refill/drain.
+This layering achieves: the typical allocation, a single page, is a stack pop under the local CPU's own uncontended lock (no shared lock); typical deallocation is a stack push; buddy lock contention is rare and only for refill/drain.
 
 **Allocator API**:
 ```c
@@ -464,7 +464,7 @@ Flags: `KP_ZERO` (zero on alloc), `KP_DMA` (low-32-bit physical), `KP_NOWAIT` (r
 
 **Mechanism** (`mm/slub.c`):
 - Per-object-class slab pages, each containing N objects of identical size.
-- Per-CPU "active slab" pointer; allocations come from this slab without lock. **DEFERRED (v1.x)** — as-built every `kmem_cache_alloc`/`free` takes the per-cache global `c->lock` (the per-CPU lockless fast path, SLUB's defining mechanism, is not yet built; HT11.R1-F7 + HT01.A-H/T. The page-allocator layer DOES have per-CPU magazines for orders 0/9).
+- Per-CPU "active slab" pointer; allocations come from this slab without lock. **DEFERRED (v1.x)** — as-built every `kmem_cache_alloc`/`free` takes the per-cache global `c->lock` (the per-CPU lockless fast path, SLUB's defining mechanism, is not yet built; HT11.R1-F7 + HT01.A-H/T. The page-allocator layer DOES have per-CPU magazines, for single pages).
 - Free objects within a slab are tracked via a free-list embedded in the unused object memory (zero overhead per free object).
 - When the active slab is full, fetch a new partially-full or empty slab from the per-class partial list.
 - When a slab is fully free for some time, return its page(s) to the buddy allocator.
