@@ -43,6 +43,14 @@
 #include "../../arch/arm64/timer.h"
 #include "../../mm/slub.h"          // V-6b: a real sigtab, so proc_free frees it
 
+// As a read of the notes fd takes one. The lock is let go before anybody judges it.
+static int fd_pop(struct Proc *p, struct Note *out) {
+    spin_lock(&p->notes->lock);
+    int r = notes_dequeue_for_fd_locked(p, NULL, out);
+    spin_unlock(&p->notes->lock);
+    return r;
+}
+
 // ---------------------------------------------------------------------------
 // queue_alloc_free_smoke
 // ---------------------------------------------------------------------------
@@ -710,18 +718,12 @@ void test_notes_intr_latch_lifecycle(void) {
     // (e) Drain-clear: three interrupts queued; the latch survives popping
     // the first two and clears on the LAST.
     struct Note got;
-    spin_lock(&p->notes->lock);
-    TEST_EXPECT_EQ(notes_dequeue_for_fd_locked(p, NULL, &got), 1, "pop 1");
-    spin_unlock(&p->notes->lock);
+    TEST_EXPECT_EQ(fd_pop(p, &got), 1, "pop 1");
     TEST_ASSERT(proc_intr_terminate_pending(p),
                 "latch survives a pop with interrupts remaining");
-    spin_lock(&p->notes->lock);
-    TEST_EXPECT_EQ(notes_dequeue_for_fd_locked(p, NULL, &got), 1, "pop 2");
-    spin_unlock(&p->notes->lock);
+    TEST_EXPECT_EQ(fd_pop(p, &got), 1, "pop 2");
     TEST_ASSERT(proc_intr_terminate_pending(p), "latch survives pop 2");
-    spin_lock(&p->notes->lock);
-    TEST_EXPECT_EQ(notes_dequeue_for_fd_locked(p, NULL, &got), 1, "pop 3");
-    spin_unlock(&p->notes->lock);
+    TEST_EXPECT_EQ(fd_pop(p, &got), 1, "pop 3");
     TEST_ASSERT(!proc_intr_terminate_pending(p),
                 "draining the last interrupt cleared the latch");
 
@@ -1115,9 +1117,7 @@ void test_notes_caught_note_latch_lifecycle(void) {
 
     // (b) Draining the last interrupt clears the caught latch.
     struct Note got;
-    spin_lock(&p->notes->lock);
-    TEST_EXPECT_EQ(notes_dequeue_for_fd_locked(p, NULL, &got), 1, "pop 1");
-    spin_unlock(&p->notes->lock);
+    TEST_EXPECT_EQ(fd_pop(p, &got), 1, "pop 1");
     TEST_ASSERT(!proc_caught_note_pending(p),
                 "draining the last caught note cleared the caught latch");
 

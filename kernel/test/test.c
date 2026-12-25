@@ -5462,6 +5462,18 @@ void test_run_all(void) {
 
         current_test->fn();
 
+        // A spinlock first, since what follows may sleep, which ends the boot under one.
+        // An assertion between a lock and its unlock leaves it held, and every demand
+        // fault is refused from there on. Whose lock it was the count does not say.
+        if (current_thread()->preempt_count != 0u) {
+            uart_puts("LOCK-HELD(");
+            uart_putdec(current_thread()->preempt_count);
+            uart_puts(") ");
+            current_thread()->preempt_count = 0u;
+            if (!current_test->failed)
+                test_fail("test left a spinlock held (see LOCK-HELD)");
+        }
+
         // #130-R2 F2: release console/UART state the test left armed, and FAIL
         // the test that left it. Every one of these is armed for a window and
         // released at the end, with TEST_ASSERT (= `test_fail(); return;`) in

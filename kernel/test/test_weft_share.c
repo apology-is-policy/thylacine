@@ -56,6 +56,29 @@ static struct Proc *make_proc(void) {
     return proc_alloc();
 }
 
+// The three calls that want the space's lock held. An assertion returns, so none may stand
+// between a lock and its unlock.
+static int share_locked(struct Proc *p, struct Burrow *v, u64 va, u32 prot) {
+    spin_lock(&p->as->lock);
+    int rc = burrow_share_into(p, v, va, prot);
+    spin_unlock(&p->as->lock);
+    return rc;
+}
+
+static int map_locked(struct Proc *p, struct Burrow *v, u64 va, size_t len, u32 prot) {
+    spin_lock(&p->as->lock);
+    int rc = burrow_map(p, v, va, len, prot);
+    spin_unlock(&p->as->lock);
+    return rc;
+}
+
+static int unmap_locked(struct Proc *p, u64 va, size_t len) {
+    spin_lock(&p->as->lock);
+    int rc = burrow_unmap(p, va, len);
+    spin_unlock(&p->as->lock);
+    return rc;
+}
+
 static void drop_proc(struct Proc *p) {
     if (!p) return;
     p->state = 2;            // PROC_STATE_ZOMBIE
@@ -285,10 +308,8 @@ void test_weft_map_binding_lifetime(void) {
 
     // The kernel shares the ring into the guest + binds it (the binding OWNS the
     // pin). {h:1, m:2}.
-    spin_lock(&guest->as->lock);
-    TEST_EXPECT_EQ(burrow_share_into(guest, v, WEFT_TEST_VA, VMA_PROT_RW), 0,
+    TEST_EXPECT_EQ(share_locked(guest, v, WEFT_TEST_VA, VMA_PROT_RW), 0,
         "share the ring into the guest");
-    spin_unlock(&guest->as->lock);
     TEST_EXPECT_EQ(burrow_mapping_count(v), 2, "netd + guest mappings");
 
     // ring_entries = 8: [hdr 64][ready 128][desc 8*16=128][payload 3776] fits one page.
@@ -391,10 +412,8 @@ void test_weft_share_rejects_plain_dma(void) {
 
     // Map it into the server (the SYS_DMA_MAP shape), construction ref kept as
     // the test's own handle.
-    spin_lock(&server->as->lock);
-    TEST_EXPECT_EQ(burrow_map(server, v, WEFT_TEST_VA, PAGE_SIZE, VMA_PROT_RW), 0,
+    TEST_EXPECT_EQ(map_locked(server, v, WEFT_TEST_VA, PAGE_SIZE, VMA_PROT_RW), 0,
         "server maps its plain DMA region");
-    spin_unlock(&server->as->lock);
 
     // Register-side: refused before any registry slot is touched.
     int h_before = burrow_handle_count(v);
@@ -404,10 +423,8 @@ void test_weft_share_rejects_plain_dma(void) {
         "the refused share takes no registration pin");
 
     // Claim-side (defense-in-depth): burrow_share_into refuses it directly.
-    spin_lock(&client->as->lock);
-    TEST_EXPECT_EQ(burrow_share_into(client, v, WEFT_TEST_VA, VMA_PROT_RW), -1,
+    TEST_EXPECT_EQ(share_locked(client, v, WEFT_TEST_VA, VMA_PROT_RW), -1,
         "burrow_share_into refuses a plain DMA Burrow");
-    spin_unlock(&client->as->lock);
     TEST_EXPECT_EQ(client->as->shared_map_pages, 0u,
         "a refused share charges nothing");
 
@@ -444,10 +461,8 @@ void test_weft_weave_share_and_claim(void) {
     kobj_dma_unref(k);   // drop the construction ref (handle-table stand-in);
                          // the burrow's kobj ref is now the sole holder
 
-    spin_lock(&server->as->lock);
-    TEST_EXPECT_EQ(burrow_map(server, v, WEFT_TEST_VA, 2u * PAGE_SIZE, VMA_PROT_RW), 0,
+    TEST_EXPECT_EQ(map_locked(server, v, WEFT_TEST_VA, 2u * PAGE_SIZE, VMA_PROT_RW), 0,
         "server maps its weave");
-    spin_unlock(&server->as->lock);
     burrow_unref(v);                       // the SYS_DMA_MAP shape: {h:0, m:1}
 
     // Register: the share gate ADMITS the kernel-minted weave subtype.
@@ -466,10 +481,8 @@ void test_weft_weave_share_and_claim(void) {
 
     // Share into the client: the budget charges npages (2) exactly.
     TEST_EXPECT_EQ(client->as->shared_map_pages, 0u, "client starts uncharged");
-    spin_lock(&client->as->lock);
-    TEST_EXPECT_EQ(burrow_share_into(client, v, WEFT_TEST_VA, VMA_PROT_RW), 0,
+    TEST_EXPECT_EQ(share_locked(client, v, WEFT_TEST_VA, VMA_PROT_RW), 0,
         "share the weave into the client");
-    spin_unlock(&client->as->lock);
     TEST_EXPECT_EQ(client->as->shared_map_pages, 2u, "the shared-in budget charged");
     TEST_EXPECT_EQ(burrow_mapping_count(v), 2, "server + client mappings");
     struct Vma *cvma = vma_lookup(client, WEFT_TEST_VA);
@@ -494,10 +507,8 @@ void test_weft_weave_share_and_claim(void) {
     u64 destroyed_before = burrow_total_destroyed();
     u64 live_before = kobj_dma_live_count();
     weft_binding_release(b);                              // {h:0, m:2}
-    spin_lock(&client->as->lock);
-    TEST_EXPECT_EQ(burrow_unmap(client, WEFT_TEST_VA, 2u * PAGE_SIZE), 0,
+    TEST_EXPECT_EQ(unmap_locked(client, WEFT_TEST_VA, 2u * PAGE_SIZE), 0,
         "client unmaps the weave");
-    spin_unlock(&client->as->lock);
     TEST_EXPECT_EQ(client->as->shared_map_pages, 0u,
         "the unmap uncharges the shared-in budget");
     TEST_EXPECT_EQ(burrow_total_destroyed(), destroyed_before,
@@ -536,10 +547,8 @@ void test_weft_gpu_bo_share_and_claim(void) {
     TEST_ASSERT(v != NULL, "burrow_create_dma over the gpu_bo kobj");
     kobj_dma_unref(k);
 
-    spin_lock(&server->as->lock);
-    TEST_EXPECT_EQ(burrow_map(server, v, WEFT_TEST_VA, 2u * PAGE_SIZE, VMA_PROT_RW), 0,
+    TEST_EXPECT_EQ(map_locked(server, v, WEFT_TEST_VA, 2u * PAGE_SIZE, VMA_PROT_RW), 0,
         "server maps its GPU BO");
-    spin_unlock(&server->as->lock);
     burrow_unref(v);                       // the SYS_DMA_MAP shape: {h:0, m:1}
 
     // Register: the share gate ADMITS the kernel-minted GPU-BO subtype.
@@ -556,10 +565,8 @@ void test_weft_gpu_bo_share_and_claim(void) {
         "gpu_bo + a declared ring geometry -> mismatch, fail closed");
 
     // Share into the client: budget charges exactly npages.
-    spin_lock(&client->as->lock);
-    TEST_EXPECT_EQ(burrow_share_into(client, v, WEFT_TEST_VA, VMA_PROT_RW), 0,
+    TEST_EXPECT_EQ(share_locked(client, v, WEFT_TEST_VA, VMA_PROT_RW), 0,
         "share the GPU BO into the client");
-    spin_unlock(&client->as->lock);
     TEST_EXPECT_EQ(client->as->shared_map_pages, 2u, "the shared-in budget charged");
 
     // The map-only binding records the ACTUAL kind; the Tweftio kind gate and
@@ -580,10 +587,8 @@ void test_weft_gpu_bo_share_and_claim(void) {
     u64 destroyed_before = burrow_total_destroyed();
     u64 live_before = kobj_dma_live_count();
     weft_binding_release(b);
-    spin_lock(&client->as->lock);
-    TEST_EXPECT_EQ(burrow_unmap(client, WEFT_TEST_VA, 2u * PAGE_SIZE), 0,
+    TEST_EXPECT_EQ(unmap_locked(client, WEFT_TEST_VA, 2u * PAGE_SIZE), 0,
         "client unmaps the GPU BO");
-    spin_unlock(&client->as->lock);
     TEST_EXPECT_EQ(client->as->shared_map_pages, 0u,
         "the unmap uncharges the shared-in budget");
     vma_drain(server);                                    // {h:0, m:0} -> free
@@ -659,10 +664,8 @@ void test_weft_shared_map_budget_cap(void) {
     // Pre-load the counter to the cap: the next share must fail CLEAN.
     u32 sm0 = client->as->shared_map_pages;
     client->as->shared_map_pages = PROC_SHARED_MAP_MAX_PAGES;
-    spin_lock(&client->as->lock);
-    TEST_EXPECT_EQ(burrow_share_into(client, v, WEFT_TEST_VA, VMA_PROT_RW), -1,
+    TEST_EXPECT_EQ(share_locked(client, v, WEFT_TEST_VA, VMA_PROT_RW), -1,
         "an over-budget share is refused");
-    spin_unlock(&client->as->lock);
     TEST_EXPECT_EQ(burrow_mapping_count(v), m0, "no mapping ref taken");
     TEST_ASSERT(vma_lookup(client, WEFT_TEST_VA) == NULL, "no VMA installed");
     TEST_EXPECT_EQ(client->as->shared_map_pages, PROC_SHARED_MAP_MAX_PAGES,
@@ -670,10 +673,8 @@ void test_weft_shared_map_budget_cap(void) {
 
     // Back under the cap: the share succeeds + charges; the drain uncharges.
     client->as->shared_map_pages = sm0;
-    spin_lock(&client->as->lock);
-    TEST_EXPECT_EQ(burrow_share_into(client, v, WEFT_TEST_VA, VMA_PROT_RW), 0,
+    TEST_EXPECT_EQ(share_locked(client, v, WEFT_TEST_VA, VMA_PROT_RW), 0,
         "an under-budget share succeeds");
-    spin_unlock(&client->as->lock);
     TEST_EXPECT_EQ(client->as->shared_map_pages, 1u, "charged one page");
     vma_drain(client);
     TEST_EXPECT_EQ(client->as->shared_map_pages, 0u, "the drain uncharges");
@@ -699,19 +700,15 @@ void test_weft_weave_clunk_unmap_guard(void) {
     struct Burrow *weave = burrow_create_dma(k);
     TEST_ASSERT(weave != NULL, "burrow_create_dma");
     kobj_dma_unref(k);
-    spin_lock(&server->as->lock);
-    TEST_EXPECT_EQ(burrow_map(server, weave, WEFT_TEST_VA, PAGE_SIZE, VMA_PROT_RW), 0,
+    TEST_EXPECT_EQ(map_locked(server, weave, WEFT_TEST_VA, PAGE_SIZE, VMA_PROT_RW), 0,
         "server maps its weave");
-    spin_unlock(&server->as->lock);
     burrow_unref(weave);                    // the SYS_DMA_MAP shape {h:0, m:1}
 
     // Share into the client at VA X + build the WEAVE binding (holding its
     // own pin via an explicit ref, the claim-transfer stand-in).
     burrow_ref(weave);                      // the binding's pin
-    spin_lock(&client->as->lock);
-    TEST_EXPECT_EQ(burrow_share_into(client, weave, WEFT_TEST_VA, VMA_PROT_RW), 0,
+    TEST_EXPECT_EQ(share_locked(client, weave, WEFT_TEST_VA, VMA_PROT_RW), 0,
         "share the weave into the client");
-    spin_unlock(&client->as->lock);
     struct weft_binding *b =
         weft_binding_alloc_maponly(weave, WEFT_TEST_VA, (u32)PAGE_SIZE, client->pid);
     TEST_ASSERT(b != NULL, "weave binding");
@@ -733,10 +730,8 @@ void test_weft_weave_clunk_unmap_guard(void) {
     // untouched -- the binding's burrow no longer backs the VMA at guest_va.
     struct Burrow *other = burrow_create_anon(PAGE_SIZE, false);
     TEST_ASSERT(other != NULL, "burrow_create_anon");
-    spin_lock(&client->as->lock);
-    TEST_EXPECT_EQ(burrow_map(client, other, WEFT_TEST_VA, PAGE_SIZE, VMA_PROT_RW), 0,
+    TEST_EXPECT_EQ(map_locked(client, other, WEFT_TEST_VA, PAGE_SIZE, VMA_PROT_RW), 0,
         "an unrelated mapping lands at the stale VA");
-    spin_unlock(&client->as->lock);
     TEST_EXPECT_EQ(weft_binding_clunk_unmap(b, client), -1,
         "the stale-VA close is refused (the F1 identity guard)");
     struct Vma *survivor = vma_lookup(client, WEFT_TEST_VA);
@@ -808,10 +803,8 @@ static void reap_fixture_kind(struct Proc *server,
     TEST_ASSERT(v != NULL, "burrow_create_dma");
     kobj_dma_unref(k);
 
-    spin_lock(&server->as->lock);
-    TEST_EXPECT_EQ(burrow_map(server, v, WEFT_TEST_VA, 2u * PAGE_SIZE, VMA_PROT_RW), 0,
+    TEST_EXPECT_EQ(map_locked(server, v, WEFT_TEST_VA, 2u * PAGE_SIZE, VMA_PROT_RW), 0,
         "server maps its weave");
-    spin_unlock(&server->as->lock);
     burrow_unref(v);
 
     s64 id = sys_weft_share_for_proc(server, WEFT_TEST_VA, 2u * PAGE_SIZE);
@@ -819,10 +812,8 @@ static void reap_fixture_kind(struct Proc *server,
     struct Burrow *claimed = weft_share_claim_from((u64)id, proc_stripes(server), NULL);
     TEST_EXPECT_EQ(claimed, v, "claimed");
 
-    spin_lock(&client->as->lock);
-    TEST_EXPECT_EQ(burrow_share_into(client, v, WEFT_TEST_VA, VMA_PROT_RW), 0,
+    TEST_EXPECT_EQ(share_locked(client, v, WEFT_TEST_VA, VMA_PROT_RW), 0,
         "shared into the client");
-    spin_unlock(&client->as->lock);
 
     struct weft_binding *b =
         weft_binding_alloc_maponly(v, WEFT_TEST_VA, 2u * PAGE_SIZE, client->pid);
@@ -1771,10 +1762,8 @@ void test_weft_reap_refills_a_hostmem_range(void) {
 
     struct Proc *client = make_proc();
     TEST_ASSERT(client != NULL, "proc_alloc client");
-    spin_lock(&client->as->lock);
-    TEST_EXPECT_EQ(burrow_share_into(client, v, WEFT_TEST_VA, VMA_PROT_RW), 0,
+    TEST_EXPECT_EQ(share_locked(client, v, WEFT_TEST_VA, VMA_PROT_RW), 0,
         "the host-visible range is shared into the client");
-    spin_unlock(&client->as->lock);
     burrow_ref(v);                       // the claim's pin, which the binding adopts
     struct weft_binding *b =
         weft_binding_alloc_maponly(v, WEFT_TEST_VA, 2u * PAGE_SIZE, client->pid);
@@ -2000,10 +1989,8 @@ void test_weft_sharer_charge_released_at_detach(void) {
     // The guest maps it (the SYS_WEFT_MAP half). page_count is deliberately NOT
     // charged to the client -- its cross-Proc pin rides the shared_map_pages
     // axis instead -- which is exactly why the client can never settle this.
-    spin_lock(&client->as->lock);
-    TEST_EXPECT_EQ(burrow_share_into(client, v, WEFT_TEST_VA, VMA_PROT_RW), 0,
+    TEST_EXPECT_EQ(share_locked(client, v, WEFT_TEST_VA, VMA_PROT_RW), 0,
         "share the ring into the client");
-    spin_unlock(&client->as->lock);
     TEST_EXPECT_EQ((u64)__atomic_load_n(&client->as->page_count, __ATOMIC_ACQUIRE),
                    (u64)cbase, "a share does not charge the client's page_count");
     TEST_EXPECT_EQ(burrow_mapping_count(v), 2, "sharer + client mappings");
@@ -2067,10 +2054,8 @@ void test_weft_hostmem_share(void) {
     // Share admission: burrow_share_into ADMITS hostmem into a second Proc.
     struct Proc *client = make_proc();
     TEST_ASSERT(client != NULL, "proc_alloc client");
-    spin_lock(&client->as->lock);
-    TEST_EXPECT_EQ(burrow_share_into(client, v, WEFT_TEST_VA, VMA_PROT_RW), 0,
+    TEST_EXPECT_EQ(share_locked(client, v, WEFT_TEST_VA, VMA_PROT_RW), 0,
         "burrow_share_into admits BURROW_TYPE_HOSTMEM");
-    spin_unlock(&client->as->lock);
 
     // V-3b-1c-2b F1 regression: the map-only binding alloc records the ACTUAL
     // kind. This is the leg the V-2 test was missing -- weft_binding_alloc_maponly
@@ -2155,9 +2140,7 @@ void test_weft_hostmem_refcount(void) {
     // like a real host3d ring -- total ref count 1.
     struct Proc *a = make_proc();
     TEST_ASSERT(a != NULL, "make_proc A");
-    spin_lock(&a->as->lock);
-    TEST_EXPECT_EQ(burrow_share_into(a, v, WEFT_TEST_VA, VMA_PROT_RW), 0, "share hostmem into A");
-    spin_unlock(&a->as->lock);
+    TEST_EXPECT_EQ(share_locked(a, v, WEFT_TEST_VA, VMA_PROT_RW), 0, "share hostmem into A");
     burrow_unref(v);                                  // drop construction -> {h:0, m:1}
     TEST_EXPECT_EQ((int)burrow_handle_count(v), 0, "no construction handle (the ring shape)");
     TEST_EXPECT_EQ(hostmem_refcount_query(a, WEFT_TEST_VA, PAGE_SIZE), 1,
@@ -2177,9 +2160,7 @@ void test_weft_hostmem_refcount(void) {
     // The client then maps (burrow_share_into into B): total 3.
     struct Proc *b = make_proc();
     TEST_ASSERT(b != NULL, "make_proc B");
-    spin_lock(&b->as->lock);
-    TEST_EXPECT_EQ(burrow_share_into(b, v, WEFT_TEST_VA, VMA_PROT_RW), 0, "client B maps the ring");
-    spin_unlock(&b->as->lock);
+    TEST_EXPECT_EQ(share_locked(b, v, WEFT_TEST_VA, VMA_PROT_RW), 0, "client B maps the ring");
     TEST_EXPECT_EQ(hostmem_refcount_query(a, WEFT_TEST_VA, PAGE_SIZE), 3,
         "claimed + mapped -> total 3 -> PARK");
 
@@ -2200,9 +2181,7 @@ void test_weft_hostmem_refcount(void) {
     struct Burrow *anon = burrow_create_anon(PAGE_SIZE, false);
     TEST_ASSERT(anon != NULL, "burrow_create_anon");
     u64 anon_va = WEFT_TEST_VA + 0x1000000ull;
-    spin_lock(&a->as->lock);
-    TEST_EXPECT_EQ(burrow_share_into(a, anon, anon_va, VMA_PROT_RW), 0, "map anon into A");
-    spin_unlock(&a->as->lock);
+    TEST_EXPECT_EQ(share_locked(a, anon, anon_va, VMA_PROT_RW), 0, "map anon into A");
     TEST_EXPECT_EQ(hostmem_refcount_query(a, anon_va, PAGE_SIZE), (s64)(-T_E_INVAL),
         "a non-hostmem burrow is refused (the count is hostmem-only)");
 

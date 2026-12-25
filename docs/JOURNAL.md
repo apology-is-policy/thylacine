@@ -23,6 +23,26 @@ needed the operator.
 
 ---
 
+## 2026-12-25 (corona, 20:57Z-21:06Z): MM-4's kernel gates on the Pi, a lock that a red test kept, and a session that ended too early
+
+Opus 5.6. The kernel half ran on the Pi (KVM, 4 CPUs). **The session half has not run in a guest.**
+
+- **The gates' tests are green and can be red.** 35e220e48's kernel: 3079 of 3079, and 14 planted faults, each booted alone, each
+  red by the test named for it. The kernel without the 128 MiB constant (corona/mm4-ceiling): 3079 of 3079 too.
+- **Three of that kernel's four faults showed less than I had written down for them (S29-522).** Each reddened its first test and then some eighteen
+  others that have nothing to do with it, and the boot ended before two of the named tests ran. The first test asserts between
+  `spin_lock` and `spin_unlock`, and an assertion returns: the lock stayed held, every demand fault was refused, and the first test that
+  slept ended the boot. 37 assertions in five files stood so. None does now, and the runner names a held lock (`LOCK-HELD(n)`), as
+  it does everything else a test can leave behind. Reading only "the named test is red" would have passed this over.
+- **A session ended although a pane had just been split (S29-521, on main too).** The loop ended when it had no tile left, but the split may have come since it
+  last read the layout. It reads it once more now. Three of its four exits had the hole; the fourth stands behind the read.
+  A menu asked for by a tile that went in the same pass is not opened any more.
+
+The kernel suite with the moved assertions and the runner's new check: 3079 of 3079 on the Pi. Host: halcyond 633, libhalcyon
+266, libtapestry 48; the scenario's new step green in three orders and red for eight faults against a scripted session.
+
+---
+
 ## 2026-12-25 (corona, 20:37Z-20:54Z): what a second review of the answer to a refusal found (S29-519)
 
 Opus 5.6. The review read the cures of S29-517, the overlay's bands and the kernel's reason for a refused allocation: nothing

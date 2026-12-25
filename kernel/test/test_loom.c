@@ -1763,9 +1763,10 @@ void test_loom_admission_counts_admitting(void) {
     TEST_EXPECT_EQ(n1, 1, "one consume fits beside three admitting siblings");
     TEST_EXPECT_EQ((u64)h->overflow, (u64)0, "no completion dropped");
     spin_lock(&l->lock);
-    TEST_EXPECT_EQ((u64)l->admitting, (u64)3, "this driver returned its own reservation");
+    u32 still = l->admitting;
     l->admitting = 0;                                 // the siblings' dispositions land
     spin_unlock(&l->lock);
+    TEST_EXPECT_EQ((u64)still, (u64)3, "this driver returned its own reservation");
 
     __atomic_store_n(&h->cq_head, 1u, __ATOMIC_RELEASE);
     int n2 = loom_enter(l, 4, 0, LOOM_ENTER_NONBLOCK);
@@ -2522,8 +2523,9 @@ void test_loom_regbuf_foreign_charge_not_refunded(void) {
     // below 4 GiB is unreachable to the detach half of this test.
     const u64 uva = 0x140000000ull;
     spin_lock(&user->as->lock);
-    TEST_EXPECT_EQ(burrow_share_into(user, v, uva, VMA_PROT_RW), 0, "share into the user");
+    int shared = burrow_share_into(user, v, uva, VMA_PROT_RW);
     spin_unlock(&user->as->lock);
+    TEST_EXPECT_EQ(shared, 0, "share into the user");
     TEST_EXPECT_EQ((u64)__atomic_load_n(&user->as->page_count, __ATOMIC_ACQUIRE),
                    (u64)ubase, "a share does not charge the user's page_count");
 
