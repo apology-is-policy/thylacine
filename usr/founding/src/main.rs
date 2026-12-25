@@ -14,7 +14,7 @@ extern crate alloc;
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
 use corvus::founding::VERB_FOUND;
-use founding::{run, Line, Machine, Secret};
+use founding::{read_line, run, Line, Machine, Secret, Terminal};
 use libthyla_rs::fs::{File, OpenOptions};
 use libthyla_rs::io::{Read, Write};
 use libthyla_rs::time::{sleep, Duration};
@@ -73,7 +73,7 @@ fn connect() -> Option<File> {
     None
 }
 
-impl Machine for Console {
+impl Terminal for Console {
     fn say(&mut self, text: &[u8]) {
         let _ = io::stdout().write_all(text);
     }
@@ -81,19 +81,11 @@ impl Machine for Console {
     fn ask(&mut self, prompt: &[u8], shown: bool, into: &mut Secret) -> Line {
         self.mode(if shown { SHOWN } else { HIDDEN });
         self.say(prompt);
-        into.clear();
-        let mut whole = true;
-        let mut byte = [0u8; 1];
-        loop {
-            match io::stdin().read(&mut byte) {
-                Ok(1) => {}
-                _ => return Line::End,
-            }
-            match byte[0] {
-                b'\n' | b'\r' => return if whole { Line::Whole } else { Line::TooLong },
-                _ => whole &= into.push(&byte),
-            }
-        }
+        let next = || {
+            let mut byte = [0u8; 1];
+            matches!(io::stdin().read(&mut byte), Ok(1)).then_some(byte[0])
+        };
+        read_line(next, into)
     }
 
     fn random(&mut self, into: &mut [u8]) -> bool {
@@ -101,7 +93,9 @@ impl Machine for Console {
             .and_then(|mut f| f.read_exact(into))
             .is_ok()
     }
+}
 
+impl Machine for Console {
     fn found(&mut self, request: &[u8], reply: &mut Secret) -> Option<u8> {
         let status = self.exchange(request, reply);
         if status.is_none() {

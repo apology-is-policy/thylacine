@@ -1,5 +1,5 @@
-//! What /bin/founding asks and says (docs/FIRST-START.md section 4). The console and corvus are
-//! behind `Machine`, so the whole conversation runs on a host too.
+//! What /bin/founding asks and says (docs/FIRST-START.md section 4), and how login shows the phrase
+//! that a recovery gives. The console and corvus are behind traits, so it all runs on a host too.
 #![no_std]
 
 extern crate alloc;
@@ -36,9 +36,9 @@ const PASSPHRASE: &str = "
 ";
 
 const PHRASE: &str = "
-  Your recovery phrase. If you forget the passphrase, these 24 words are the only
-  way back to your files. Write them down on paper, with their numbers, and keep
-  them safe. They are shown only now and are kept nowhere.
+  Your recovery phrase. If you forget the passphrase, these 24 words are the
+  only way back to your files. Write them down on paper, with their numbers, and
+  keep them safe. They are shown only now and are kept nowhere.
 
 ";
 
@@ -54,14 +54,52 @@ pub enum Line {
     End,
 }
 
-pub trait Machine {
+pub trait Terminal {
     fn say(&mut self, text: &[u8]);
     /// Say `prompt` and read one line in place of what is in `into`. When it is not to be
     /// `shown`, that holds from before the prompt.
     fn ask(&mut self, prompt: &[u8], shown: bool, into: &mut Secret) -> Line;
+    /// False: there is nothing random to be had.
     fn random(&mut self, into: &mut [u8]) -> bool;
+}
+
+pub trait Machine: Terminal {
     /// One request of FOUND: the status and, in `reply`, what came with it. None: no answer.
     fn found(&mut self, request: &[u8], reply: &mut Secret) -> Option<u8>;
+}
+
+/// One line in place of what is in `into`, a byte at a time: what follows it is the next reader's.
+pub fn read_line(mut next: impl FnMut() -> Option<u8>, into: &mut Secret) -> Line {
+    into.clear();
+    let mut whole = true;
+    loop {
+        match next() {
+            None => return Line::End,
+            Some(b'\n' | b'\r') => return if whole { Line::Whole } else { Line::TooLong },
+            Some(byte) => whole &= into.push(&[byte]),
+        }
+    }
+}
+
+/// One byte from a `read` that says how many it gave. None of them is the end of the input. Fewer is
+/// no end: on the console it says that another program is reading, so there is a `pause` and another
+/// try. The pause is told how many there have been in a row.
+pub fn one_byte(
+    mut read: impl FnMut(&mut [u8; 1]) -> i64,
+    mut pause: impl FnMut(u32),
+) -> Option<u8> {
+    let mut byte = [0];
+    let mut refused = 0u32;
+    loop {
+        match read(&mut byte) {
+            0 => return None,
+            1.. => return Some(byte[0]),
+            _ => {
+                refused = refused.saturating_add(1);
+                pause(refused);
+            }
+        }
+    }
 }
 
 enum Stop {
@@ -135,7 +173,7 @@ fn converse(m: &mut impl Machine) -> Result<Secret, Stop> {
     let words = words(&reply).ok_or(Stop::Failed(
         "\n  There is no recovery phrase. Nothing was saved.\n",
     ))?;
-    written_down(m, &words)?;
+    written_down(m, "", &words)?;
 
     m.say(b"\nSaving.\n");
     let mut owner = Secret::with_room(8);
@@ -172,12 +210,26 @@ fn until_right(
     }
 }
 
+/// Show, after `before`, a phrase that is in force already, until two of its words come back right:
+/// it is all that opens the account beside the passphrase, so a key typed too early must not wipe it.
+/// The end of the input ends it too, for nobody is there: a `Terminal` must not say so of a read that
+/// failed. False, with nothing shown, when `reply` is not a length and 24 words.
+pub fn in_force(t: &mut impl Terminal, before: &str, reply: &[u8]) -> bool {
+    let Some(words) = words(reply) else {
+        return false;
+    };
+    let _ = written_down(t, before, &words);
+    t.say(WIPE);
+    true
+}
+
 /// Show the phrase until two of its words, drawn anew each time, come back right.
-fn written_down(m: &mut impl Machine, words: &[&[u8]; WORDS]) -> Result<(), Stop> {
+fn written_down(m: &mut impl Terminal, before: &str, words: &[&[u8]; WORDS]) -> Result<(), Stop> {
     let mut typed = Secret::with_room(MAX_PASS_LEN);
     let mut text = Secret::with_room(ROWS * (COLUMNS * (6 + BIP39_MAX_WORD_LEN) + 1));
     table(words, &mut text);
     m.say(WIPE);
+    m.say(before.as_bytes());
     loop {
         m.say(PHRASE.as_bytes());
         m.say(&text);
@@ -189,33 +241,37 @@ fn written_down(m: &mut impl Machine, words: &[&[u8]; WORDS]) -> Result<(), Stop
             return Err(Stop::End);
         }
         m.say(WIPE);
-        m.say(b"\n  Two of the words, to see that they are written down.\n\n");
-        let (a, b) = two_numbers(m)?;
+        m.say(b"\n  Two of the words, to see that they are written down.\n");
+        m.say(b"  An empty line shows them all again.\n\n");
+        let (a, b) = two_numbers(m);
         if word_known(m, a, words[a], &mut typed)? && word_known(m, b, words[b], &mut typed)? {
             return Ok(());
         }
         m.say(WIPE);
-        m.say(b"\n  That is another word than the one you were shown. Here they are again.\n");
+        if typed.is_empty() {
+            m.say(b"\n  Here they are again.\n");
+        } else {
+            m.say(b"\n  That is another word than the one you were shown. Here they are again.\n");
+        }
     }
 }
 
-fn two_numbers(m: &mut impl Machine) -> Result<(usize, usize), Stop> {
+fn two_numbers(m: &mut impl Terminal) -> (usize, usize) {
     let mut drawn = [0u8; 32];
     for _ in 0..8 {
         if !m.random(&mut drawn) {
             break;
         }
         if let Some(two) = two_of(&drawn) {
-            return Ok(two);
+            return two;
         }
     }
-    Err(Stop::Failed(
-        "\n  This machine gives no random numbers. Nothing was saved.\n",
-    ))
+    // Which words are asked for is no secret.
+    (0, WORDS - 1)
 }
 
 fn word_known(
-    m: &mut impl Machine,
+    m: &mut impl Terminal,
     i: usize,
     word: &[u8],
     typed: &mut Secret,
@@ -262,7 +318,7 @@ fn passphrase_fault(pass: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// The words of a *begin*'s answer; None unless it is whole.
+/// The words of an answer that is a phrase with its length; None unless it is whole.
 fn words(reply: &[u8]) -> Option<[&[u8]; WORDS]> {
     let (len, phrase) = reply.split_first_chunk::<2>()?;
     if u16::from_le_bytes(*len) as usize != phrase.len() {

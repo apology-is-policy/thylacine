@@ -129,6 +129,21 @@ proc beside {what} {
     return [regexp -all -inline {[^\s]+\.(?:tmp|old)\M} $said]
 }
 
+# A new passphrase for `name`, at the login. The new phrase, once two of its words went back.
+proc recover {name phrase pass phase} {
+    lc_send "!recover"
+    foreach {prompt text} [list "recover user: " $name "recovery phrase: " $phrase "new passphrase: " $pass "the same once more: " $pass] {
+        lc_expect $prompt "the recovery asks ($phase)"
+        lc_send $text
+    }
+    lc_expect "Passphrase reset." "the phrase gives $name a new passphrase ($phase)"
+    set new [lc_read_phrase $phase]
+    lc_send ""
+    lc_give_words $new $phase
+    lc_expect "Log in with your new passphrase." "the recovery is done ($phase)"
+    return $new
+}
+
 # ---------- boot 1 ----------
 lc_boot
 lc_start_says {Thylacine login: } {FATAL[^\r\n]*[\r\n]} "boot 1"
@@ -186,18 +201,7 @@ lc_expect "login incorrect" "a user whose wrap is gone is refused"
 lc_login michael correct-horse-battery-staple-v1
 lc_send "exit"
 lc_expect "Thylacine login: " "the login after michael"
-lc_send "!recover"
-lc_expect "recover user: " "whom to recover"
-lc_send "dora"
-lc_expect "recovery phrase: " "the phrase is asked for"
-lc_send $phrase
-lc_expect "new passphrase: " "a new passphrase is asked for"
-lc_send $NEW
-lc_expect "the same once more: " "the new passphrase is asked for again"
-lc_send $NEW
-lc_expect "Passphrase reset." "the phrase gives dora a new passphrase"
-lc_expect "Press Enter when you have written them down. " "the new phrase is shown until then"
-lc_send ""
+set second [recover dora $phrase $NEW "boot 4"]
 lc_login dora $NEW
 lc_run_expect "cat /home/dora/kept" $KEPT
 lc_cut_power "boot 4"
@@ -244,6 +248,11 @@ if {[llength [beside "before boot 8"]] != 12} { lc_fail "not all 12 names are be
 lc_boot
 lc_start_says [loaded $all 0] [not_loaded $all] "boot 8"
 lc_login dora $NEW
+lc_run_expect "cat /home/dora/kept" $KEPT
+lc_send "exit"
+lc_expect "Thylacine login: " "the login after dora"
+recover dora $second "$NEW." "boot 8"
+lc_login dora "$NEW."
 lc_run_expect "cat /home/dora/kept" $KEPT
 lc_cut_power "boot 8"
 set left [beside "after boot 8"]
