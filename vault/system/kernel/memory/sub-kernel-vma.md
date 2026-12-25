@@ -354,7 +354,12 @@ places set it:
 - `vma_payer_adopt_in`, under `as->lock`, runs when a space has become
   the payer by a hand-over. It uninstalls every leaf of each of the space's
   unflagged mappings of the Burrow, each refunded because the mapping is still
-  unflagged, and then flags them.
+  unflagged, and then flags them. It is one walk of the list, by `vma_uninstall_one_in`.
+  Until 2026-12-25 it looked for each mapping from the list's head. A fault does this with
+  interrupts masked, and for a sharer that has cut its view into 65,533 pieces the walks
+  alone take 5.3 s in a host program (B-4's audit round 29, F1;
+  `shared_anon.hand_over_is_one_walk`). A sparse view is still long: one page in each GiB of
+  64 TiB is 34 million steps, 0.3 s in a host program (round 30, F1).
 
 It is never derived onto an existing mapping: that mapping's leaves were
 charged, and their uninstall must refund them. A split piece copies it with
