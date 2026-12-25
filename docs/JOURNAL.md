@@ -38,7 +38,18 @@ Fifteenth run, on Opus 5.6. The work is on `room-first` (59b3ced21, over `leda-n
 
 **What the tests show changed with the rule.** A server that guesses the tag of a request it has not seen used to end the session, because the tag was held by a frame still to go out. Nobody holds it now, so the reply answers nobody and the session goes on; three tests say so under new names. A test for "a sender pushes before a stop parks it" lost its subject, since a stopped sender holds nothing, and is gone. The hook in the send path that let a test drain the ring between two looks is gone too: the test gives the client a transport whose first look misses the room. New are six tests of what a waiting sender holds and seventeen planted faults (4e9eb1e5f), all of which compile and none of which has run.
 
-**Open:** the first boot runs on the Pi as this is written; then the planted faults, the dossiers and the audit round. The operator has not seen the text of ARCH 21.13, and nothing of it goes to `main` before that.
+**The first boots found faults of the tests, not of the send path** (05:28Z to 05:41Z). Boot one stopped at the new assertion that no frame is longer than what its request asked room for. The assertion was wrong: while a walk waits for a fid slot, the closes it sends meanwhile overwrote the size it is checked against (bb55cc207). Boot two ran the whole kernel suite, 2995 of 3004, and the nine had four causes (b8c3d7265):
+
+- A test server that refuses every frame still answered that there was room, so the client took it for a stranger in the ring and ended the session, as it should. Six tests.
+- The test that a waiting sender keeps no copy of a 128 KiB frame had frames of 8 KiB, since the canonical test server answers a message size of 8192 to everybody. Its check of the free memory could not have failed. A line beside it, on how much was written, is what went red.
+- A test killed a process once and expected its exit's close to end. The first death never reaches an exit's close; a kill that finds the process ending does (ARCH 7.9.1 part B).
+- The Pi's image had a `pipe-probe` older than the table of 16,384 descriptors.
+
+Boot three: 3004 of 3004. It then stops in user space, at `pouch-hello-malloc`, for the last reason again: a kernel of today on programs of yesterday. So the kernel suite is green and the rest of the boot is owed, on an image baked from this branch.
+
+**The documents follow in one pass** (79efed2d7): nine dossiers, two invariants, four spec notes and a new one for the model with its checker, and the two rows of the audit triggers, which now say which of their older addenda are history.
+
+**Open:** the planted faults run on the Pi, judged by the kernel suite; audit round 25 reads a frozen checkout of 79efed2d7. Then an image of the branch, a whole boot, and the operator's word on ARCH 21.13. Nothing of it goes to `main` before that.
 
 ---
 ## 2026-12-24, from 17:26Z (leda): the follow-ups' last boot, and WebKit's patches meet the kernel that landed
