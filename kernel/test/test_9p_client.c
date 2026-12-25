@@ -8433,7 +8433,8 @@ void test_9p_client_slot_given_back_wakes_a_reading_walk(void) {
     g_rec_n    = 0;
     g_rec_hold = P9_TCLUNK;
     g_mq.responder = recording_responder;
-    int owed = p9_client_clunk_async(fx_client(), g_ff_fid[1]);
+    // A Proc's close: at its boundary the walk waits for such alone.
+    int owed = p9_client_clunk_async_for(fx_client(), g_ff_fid[1], /*exempt=*/false);
     enum p9_slot_room room = p9_session_slot_room(&fx_client()->session, false);
     g_fw_rc  = 0x7fffffff;
     g_fw_fid = P9_NOFID;
