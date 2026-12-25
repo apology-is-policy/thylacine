@@ -24,6 +24,7 @@ int p9_mq_loopback_init(struct p9_mq_loopback *mq,
     mq->recvs          = 0;
     poll_waiter_list_init(&mq->ready_list);
     poll_deferred_init(&mq->ready_owed, &mq->ready_list, NULL, NULL);
+    poll_waiter_list_init(&mq->room_list);
     mq->eagain_budget  = 0;
     mq->asked          = false;
     mq->refusals       = 0;
@@ -45,7 +46,13 @@ void p9_mq_loopback_destroy(struct p9_mq_loopback *mq) {
     mq->closed = true;
     spin_unlock(&mq->lock);
     poll_waiter_list_wake(&mq->ready_list);
+    poll_waiter_list_wake(&mq->room_list);
     poll_deferred_await(&mq->ready_owed);
+}
+
+void p9_mq_loopback_make_room(struct p9_mq_loopback *mq) {
+    p9_mq_loopback_set_eagain_budget(mq, 0);
+    poll_waiter_list_wake(&mq->room_list);
 }
 
 // send: synthesize the reply (into scratch, under the lock -- the responder is
@@ -146,13 +153,13 @@ static bool mq_recv_ready(void *ctx, struct poll_waiter *pw) {
     return ready;
 }
 
-// Full while the budget lasts. Files no hook: what makes room here is a reply read
-// after the asking, so whoever has to wait reads one or parks behind who does.
+// Full while the budget lasts, whatever is needed.
 static bool mq_send_ready(void *ctx, size_t need, struct poll_waiter *pw) {
-    (void)need; (void)pw;
+    (void)need;
     struct p9_mq_loopback *mq = (struct p9_mq_loopback *)ctx;
     if (!mq || mq->magic != P9_MQ_LOOPBACK_MAGIC) return true;
     spin_lock(&mq->lock);
+    if (pw) poll_waiter_list_register(&mq->room_list, pw);
     bool full = !mq->closed && mq->eagain_budget > 0;
     if (full) { mq->asked = true; mq->refusals++; }
     spin_unlock(&mq->lock);

@@ -18,7 +18,7 @@
 #include <thylacine/spinlock.h>
 #include <thylacine/thread.h>
 
-#include "../arch/arm64/timer.h"  // timer_now_ns: a resend's backoff
+#include "../arch/arm64/timer.h"  // timer_now_ns: when to ask for memory again
 #include "../arch/arm64/uart.h"   // #210: the bounded ownerless-frame log
 #include <thylacine/types.h>
 
@@ -431,14 +431,13 @@ incomplete:
 // unwinds it at any byte too (ARCH 8.8.1.1). stop_no_park marks the recv as the
 // reader's (the caught arm latches note_unwound for it; the pipe read reads its
 // opt-in). Both are cleared on exit so a following client_debug_stop_park
-// PARKS. The two blocking reads holding reader_active go through here: the
-// client_wait election and the client_pump_or_park_locked self-pump, once a
-// reply is there. The self-pump's wait for a reply or room
-// (client_room_or_reply_locked) sleeps holding the role too, and sets
-// stop_unwinds for that sleep itself; the waiters' pump
-// (p9_client_reader_pump_ready) never sleeps and never sets them.
-// `self` may be a kproc thread (a Loom SQPOLL reap's clunk): kproc is neither
-// stoppable nor killable, so the latches are inert there.
+// PARKS. The one blocking read holding reader_active goes through here: the
+// client_wait election. A sender that has the role sleeps in
+// client_reply_or_need_locked, which sets stop_unwinds for that sleep itself, and
+// reads only what is waiting, as the waiters' pump does
+// (p9_client_reader_pump_ready).
+// `self` may be a kproc thread (a closer's flush): kproc is neither stoppable nor
+// killable, so the latches are inert there.
 static int reader_recv_frame(struct p9_client *c, bool caught_ok) {
     struct Thread *self = current_thread();
     // Reset stop_unwound + note_unwound at ENTRY (per-recv). The detour /
@@ -447,11 +446,10 @@ static int reader_recv_frame(struct p9_client *c, bool caught_ok) {
     // signal vs a racy re-read). Deliberately NOT cleared at exit (they must
     // survive to the classifier).
     //
-    // 11b-9p: caught_ok scopes the caught-note recv interrupt to the WAIT-path
-    // election (client_wait passes true). The send-path self-pump / drain and
-    // the Loom and poll-pump waiters pass false: a caught-unwind there drains nothing, so
-    // the send retry would spin (the survey's livelock). recv_caught_ok routes
-    // it into srvconn_client_recv's tsleep_noteintr vs tsleep choice.
+    // 11b-9p: caught_ok says whether a caught note may end the recv: it may, but
+    // for an op that one has interrupted already, whose note stays pending, so that
+    // the flush wait would spin on it. recv_caught_ok routes it into
+    // srvconn_client_recv's tsleep_noteintr vs tsleep choice.
     if (self) { self->stop_no_park = true; self->stop_unwinds = true;
                 self->stop_unwound = false; self->note_unwound = false;
                 self->recv_caught_ok = caught_ok; }
@@ -1013,16 +1011,16 @@ static void client_park_for_progress_locked(struct p9_client *c, size_t room, u6
     poll_waiter_list_unregister(&rw);
 }
 
-// The reader that lacks room waits for whichever comes first: a reply's
-// bytes (read one) or room for its frame (leave without reading). A
-// server that reads requests and holds their replies -- a relay to a stopped
-// peer, a server that answers one request only once another arrives -- frees
-// room no reply announces, and a pump blocked in recv never sees it. Both hooks
-// share one Rendez: the reply hook rides the transport's readiness list, the
-// room hook its room list (vote M66). A wake samples both again instead of
-// trusting a flag: a reply hook's walk may be bytes short of a frame, and room
-// may go to another sender first. A test's backend may refuse room and file no
-// hook: read. c->lock HELD on entry + exit (dropped across the
+// The waiter that has the reader's role sleeps until a reply's bytes are there or
+// what ends a parked waiter's sleep is: progress that another thread made (a slot
+// given back, a fid let go) or, for one that lacks room, the room itself. A server
+// that reads requests and holds their replies -- a relay to a stopped peer, a server
+// that answers one request only once another arrives -- frees room no reply
+// announces, and a pump blocked in recv never sees it. All hooks share one Rendez:
+// the transport's readiness list, its room list (vote M66) and the senders' list. A
+// wake samples again instead of trusting a flag: a reply hook's walk may be bytes
+// short of a frame, and room may go to another sender first. `gen` is send_progress
+// as it was when the caller asked. c->lock HELD on entry + exit (dropped across the
 // sleep); the reader role HELD.
 // Until the session is OPEN the wait also ends at the transport's deadline
 // (vote M70). A server that answers Tversion before it reads c2s -- holding
@@ -1034,64 +1032,67 @@ static void client_park_for_progress_locked(struct p9_client *c, size_t room, u6
 // a lapse would abandon a shared session's in-flight ops (#841). The session
 // cannot turn OPEN under this wait: an Rattach that comes before the Tattach is
 // built answers a tag that no op holds.
-// With `again` the caller wants no room (0) but memory, which gives no sign of
-// its own: a lapse is its time to ask, and the reply it reads meanwhile may do.
-enum { ROOM_READ, ROOM_RETRY, ROOM_UNWIND };
-struct room_wait_ctx { struct poll_waiter *reply, *room; };
-static int room_wait_cond(void *arg) {
-    struct room_wait_ctx *w = (struct room_wait_ctx *)arg;
-    return w->reply->ready || w->room->ready;
+// `again` is when to ask again whatever happens (0: never), as for a parked waiter.
+enum { NEED_READ, NEED_ASK, NEED_UNWIND };
+struct need_wait_ctx { struct send_wait_ctx send; struct poll_waiter *reply; };
+static int need_wait_cond(void *arg) {
+    struct need_wait_ctx *w = (struct need_wait_ctx *)arg;
+    return w->reply->ready || send_wait_cond(&w->send);
 }
-static int client_room_or_reply_locked(struct p9_client *c, size_t room, u64 again) {
+
+static int client_reply_or_need_locked(struct p9_client *c, size_t room, u64 again, u64 gen) {
     struct Thread *t = current_thread();
     u64 deadline = again ? again : p9_session_is_open(&c->session)
                        ? 0 : p9_transport_deadline(&c->transport);
     for (;;) {
         struct Rendez      r;
-        struct poll_waiter rh, sh;
+        struct poll_waiter rh, sh, ph;
         rendez_init(&r);
         poll_waiter_init(&rh, &r);
         poll_waiter_init(&sh, &r);
+        poll_waiter_init(&ph, &r);
         bool reply = p9_transport_recv_ready(&c->transport, &rh);
         bool fits  = !reply && room && p9_transport_send_ready(&c->transport, room, &sh);
         int  out   = -1;
-        if (reply)                                     out = ROOM_READ;
-        else if (fits)                                 out = ROOM_RETRY;
-        else if (room && !sh.list)                     out = ROOM_READ;
+        if (reply)                                     out = NEED_READ;
+        else if (fits || c->send_progress != gen)      out = NEED_ASK;
         else if (c->dead || client_self_dying() ||
-                 client_stop_pending(t))               out = ROOM_UNWIND;
+                 client_stop_pending(t))               out = NEED_UNWIND;
         if (out >= 0) {
             poll_waiter_list_unregister(&rh);
             poll_waiter_list_unregister(&sh);
             return out;
         }
-        struct room_wait_ctx w = { &rh, &sh };
+        struct need_wait_ctx w = { { c, gen, room ? &sh : NULL }, &rh };
+        poll_waiter_list_register(&c->send_waiters_list, &ph);
+        c->send_waiters++;
         client_unlock(c);
         if (t) t->stop_unwinds = true;
-        int ts = tsleep(&r, room_wait_cond, &w, deadline);
+        int ts = tsleep(&r, need_wait_cond, &w, deadline);
         if (t) { t->stop_unwinds = false; t->stop_unwound = false; }
         client_lock(c);
+        c->send_waiters--;
         poll_waiter_list_unregister(&rh);
         poll_waiter_list_unregister(&sh);
+        poll_waiter_list_unregister(&ph);
         if (ts == TSLEEP_TIMEDOUT) {
-            if (again) return ROOM_RETRY;
+            if (again) return NEED_ASK;
             client_mark_dead_locked(c, false);
-            return ROOM_UNWIND;
+            return NEED_UNWIND;
         }
-        if (ts != TSLEEP_AWOKEN) return ROOM_UNWIND;
+        if (ts != TSLEEP_AWOKEN) return NEED_UNWIND;
     }
 }
 
 // Wait for ONE unit of progress, then return so the caller asks again for what
-// it lacks. With no reader active, take the role: with `room` 0, pump one s2c
-// frame (a reply frees its tag and fid slot); with `room` > 0, the size of a
-// frame there is no room for, wait for a reply's bytes or for that room,
-// whichever comes first, and pump the reply or leave unread
-// (client_room_or_reply_locked). With a reader active, park until it signals
-// progress, or (`room` > 0) until the frame fits. A waiter that lacks only a tag
-// or a fid slot passes 0: a reply frees them, or, for a tag, memory: `again` is
-// when to ask for that once more (0: never). c->lock HELD on entry + exit
-// (dropped only across the blocking recv/sleep).
+// it lacks. With no reader active, take the role and pump one s2c frame (a reply
+// frees its tag and fid slot), or leave unread when what the caller lacks may be
+// there first (client_reply_or_need_locked). With a reader active, park until it
+// signals progress. `room` > 0 is the size of a frame there is no room for: both
+// ways of waiting end when it fits. A waiter that lacks only a tag or a fid slot
+// passes 0: a reply frees them, or another thread gives them back, or, for a tag,
+// memory: `again` is when to ask for that once more (0: never). c->lock HELD on
+// entry + exit (dropped only across the recv/sleep).
 //
 // Deadlock-freedom: a waiter MUST drop c->lock (else it blocks the active
 // reader's demux -> the server can't drain s2c -> can't drain c2s -> wedge). A
@@ -1103,58 +1104,31 @@ static int client_room_or_reply_locked(struct p9_client *c, size_t room, u64 aga
 // dead server surfaces as a reader EOF/error -> c->dead -> every wait ends.
 static void client_pump_or_park_locked(struct p9_client *c, struct p9_rpc *rpc,
                                        size_t room, u64 again) {
-    if (!c->reader_active) {
-        // No reader: take the role and pump one s2c frame myself -- with a frame
-        // that lacks room, only once a reply is there -- then ask again.
-        // Mirrors client_wait's elected-reader body.
-        // R2-F3: a recv error/EOF here latches the SHARED session dead via
-        // client_mark_dead_locked, identically to the elected reader -- a real
-        // peer-gone/transport break is a death for everyone; the fail-close
-        // semantics are unchanged from #841 (just now reachable from the send
-        // path too, not only the read path).
-        c->reader_active = true;
-        rpc->be_reader   = false;
-        if ((room || again) && client_room_or_reply_locked(c, room, again) != ROOM_READ) {
-            // Room came first, or the time to ask again, or a death or a stop: leave
-            // the role unread, and the caller's loop retries or unwinds.
-            c->reader_active = false;
-            client_send_progress_signal(c);
-            client_handoff_reader_locked(c, rpc);
-            return;
-        }
-        client_unlock(c);
-        // 11b-9p: caught_ok=false -- a sender's own pump must NOT caught-unwind
-        // (it drains OTHER ops' replies for what MY frame needs; a caught unwind
-        // here drains nothing -> the wait spins). A caught note on a sender that
-        // waits delivers at its EL0-return tail, as pre-item-11 (ARCH 21.13).
-        int rr = reader_recv_frame(c, /*caught_ok=*/false);
-        client_lock(c);
-        struct Thread *self = current_thread();
-        if (rr > 0) {
-            demux_frame_locked(c, (size_t)rr);
-        } else {
-            bool unwound = self && self->stop_unwound;   // F1 re-audit: stable latch
-            if (unwound) self->stop_unwound = false;     // read+clear (owner-only)
-            if (!client_self_dying() && !unwound) {
-                // rr <= 0, not self-dying, not a stop-unwind -> a real
-                // transport break; latch the shared session dead (#841 fail-close).
-                // A stop-unwind (8c-3 F2) skips this -- the role is released below,
-                // and client_await_frame_locked parks me at its loop's stop arm
-                // (else I would spin re-electing without draining).
-                // Reading the STABLE stop_unwound latch (not client_stop_pending)
-                // closes the F1 async-resume race that would spuriously mark the
-                // SHARED session dead on a debugger detach/death mid-stop.
-                client_mark_dead_locked(c, rr == 0);
-            }
-        }
-        c->reader_active = false;
-        client_send_progress_signal(c);          // a c2s slot / tag may have freed
-        client_handoff_reader_locked(c, rpc);
-    } else {
-        // Another thread is the reader (draining s2c): park until it makes
-        // progress, the frame fits, or the session dies, then retry.
+    if (c->reader_active) {
         client_park_for_progress_locked(c, room, again);
+        return;
     }
+    const u64 gen    = c->send_progress;
+    c->reader_active = true;
+    rpc->be_reader   = false;
+    while (client_reply_or_need_locked(c, room, again, gen) == NEED_READ) {
+        client_unlock(c);
+        // Only what is there: a server may stop inside a frame, and what this
+        // thread lacks may come before the rest. The bytes read stay with the
+        // client for whoever reads next (rx_got). Never asleep here, so no death,
+        // stop or caught note unwinds it, and nothing but a break answers <= 0.
+        int rr = do_reader_recv_frame(c, /*now=*/true);
+        client_lock(c);
+        if (rr == P9_FRAME_PARTIAL) continue;
+        // R2-F3: a peer gone or a broken transport is a death for everyone, as
+        // when the elected reader meets it (#841 fail-close).
+        if (rr > 0) demux_frame_locked(c, (size_t)rr);
+        else        client_mark_dead_locked(c, rr == 0);
+        break;
+    }
+    c->reader_active = false;
+    client_send_progress_signal(c);          // a tag or a slot may be free, and the role is
+    client_handoff_reader_locked(c, rpc);
 }
 
 // A frame is on the wire: from now on a reply may answer its tag, and a fid
@@ -1298,8 +1272,8 @@ static int client_await_send_locked(struct p9_client *c, size_t vary) {
 // Closes leave their slots reserved and nobody waits on them, so a walk
 // refused without reading could find the table full forever. While all that
 // could free a slot is a fid queued to the closer, no reply is owed, so the walk
-// parks instead of reading: the closer's push signals progress, and a reader
-// blocked in the transport would not see it. At the reserve boundary a walk for
+// parks and leaves the reader's role to who has one coming: the closer's push
+// signals progress. At the reserve boundary a walk for
 // a Proc that is not exempt waits only for requests of such Procs (part 6).
 // Before any wait or refusal the kernel's fids on the session are given back
 // (part 7): the reclaim's Tclunks are then owed, and the wait reads the Rclunks
@@ -1637,7 +1611,6 @@ static int client_run_ex(struct p9_client *c, size_t built_len,
                 // ACTIVE until the late original reply is drained by a
                 // survivor's reader, or session teardown reclaims it.
                 p9_session_flush_rollback(&c->session, (u16)tag);
-                client_send_progress_signal(c);   // the flush's tag is free again
             } else if (fsr < 0) {
                 flush_note = ", flush send failed)\n";
                 client_mark_dead_locked(c, fsr == P9_TRANSPORT_HUNGUP);
@@ -1821,7 +1794,6 @@ int p9_client_submit_async(struct p9_client *c, struct p9_rpc *rpc,
         // op completes with the retryable -P9_E_AGAIN.
         client_unregister(c, tag, rpc);
         p9_session_retract_unsent(&c->session, tag);
-        client_send_progress_signal(c);   // a tag drain parks for a freed tag
         client_unlock(c);
         rpc->on_complete(rpc, -P9_E_AGAIN, NULL);
         return -P9_E_AGAIN;
@@ -2078,7 +2050,6 @@ void p9_client_abandon_async(struct p9_client *c, struct p9_rpc *rpc) {
                     // stays reserved until its late reply drains ownerlessly
                     // or teardown reclaims -- never latch the shared session.
                     p9_session_flush_rollback(&c->session, tag);
-                    client_send_progress_signal(c);   // the flush's tag is free again
                 } else if (fsr < 0) {
                     client_mark_dead_locked(c, fsr == P9_TRANSPORT_HUNGUP);
                 } else {

@@ -65,6 +65,10 @@ struct p9_mq_loopback {
     u32                    eagain_budget;
     bool                   asked;       // send_ready said no since the last reply read
     u64                    refusals;    // how often it said no
+    // The room list: p9_mq_loopback_make_room walks it, a server that reads its
+    // requests and answers none. Room that a reply read brings is announced by the
+    // reader's own progress.
+    struct poll_waiter_list room_list;
     // Clobber knob (#375 regression), set through p9_mq_loopback_arm_scribble
     // (mq_recv decrements scribble_arm under `lock`). While armed, the next
     // `scribble_arm` recv calls overwrite scribble_buf[0..scribble_len) with 0x5A
@@ -92,6 +96,7 @@ struct p9_transport_ops p9_mq_loopback_ops_for(struct p9_mq_loopback *mq);
 // every value is one a test may arm, so none can stand for "not live".
 void p9_mq_loopback_set_eagain_budget(struct p9_mq_loopback *mq, u32 n);
 u32  p9_mq_loopback_eagain_budget(struct p9_mq_loopback *mq);
+void p9_mq_loopback_make_room(struct p9_mq_loopback *mq);
 void p9_mq_loopback_arm_scribble(struct p9_mq_loopback *mq, u8 *buf, u32 len,
                                  u32 n);
 u32  p9_mq_loopback_scribble_armed(struct p9_mq_loopback *mq);

@@ -2089,21 +2089,21 @@ void test_p9_closer_loom_register_flushes_staged_run(void) {
 
 // =============================================================================
 // A server that stops answering holds only its own session's closer. The
-// closer that took its work waits in its recv; the spare that closer spawned
+// closer that took its work waits for room or a reply; the spare that closer spawned
 // sends another session's Tclunk meanwhile. When the stalled server dies, its
 // session's entry is dropped quietly -- its fids died with it -- and the pool
 // shrinks back to one idle closer, every spare reaped.
 // =============================================================================
 
 // A server that stops answering: while `stalled`, the c2s ring is full, for who
-// asks and for who sends, and a recv waits until the test lets it go, then reports
+// asks and for who sends, and there is no reply until the test lets it go, and then
 // EOF -- the server died. Otherwise it is the mq loopback.
 struct stall_tp {
     struct p9_mq_loopback   mq;
     struct p9_transport_ops inner;
     bool                    stalled;
     bool                    released;
-    bool                    blocked;             // a recv is waiting
+    bool                    blocked;             // a reader waits for a reply
     bool                    inited;
     struct Rendez           r;
 };
@@ -2116,7 +2116,7 @@ static int stall_send(void *ctx, const u8 *buf, size_t len) {
     return st->inner.send(st->inner.ctx, buf, len);
 }
 
-// Files no hook, as the mq's own: whoever has to wait reads.
+// Files no hook: nothing makes room here.
 static bool stall_send_ready(void *ctx, size_t need, struct poll_waiter *pw) {
     struct stall_tp *st = (struct stall_tp *)ctx;
     if (__atomic_load_n(&st->stalled, __ATOMIC_ACQUIRE)) return false;
@@ -2145,13 +2145,17 @@ static int stall_close(void *ctx) {
 
 static int stall_recv_now(void *ctx, u8 *buf, size_t cap) {
     struct stall_tp *st = (struct stall_tp *)ctx;
-    if (__atomic_load_n(&st->stalled, __ATOMIC_ACQUIRE)) return P9_TRANSPORT_EAGAIN;
+    if (__atomic_load_n(&st->stalled, __ATOMIC_ACQUIRE))
+        return stall_released(st) ? 0 : P9_TRANSPORT_EAGAIN;
     return st->inner.recv_now(st->inner.ctx, buf, cap);
 }
 
 static bool stall_recv_ready(void *ctx, struct poll_waiter *pw) {
     struct stall_tp *st = (struct stall_tp *)ctx;
-    return st->inner.recv_ready(st->inner.ctx, pw);
+    bool ready = st->inner.recv_ready(st->inner.ctx, pw);
+    if (!__atomic_load_n(&st->stalled, __ATOMIC_ACQUIRE)) return ready;
+    if (pw) __atomic_store_n(&st->blocked, true, __ATOMIC_RELEASE);
+    return stall_released(st);
 }
 
 static struct p9_transport_ops stall_init(struct stall_tp *st, struct srv_rec *rec) {
@@ -2178,6 +2182,7 @@ static struct p9_transport_ops stall_init(struct stall_tp *st, struct srv_rec *r
 static void stall_release(struct stall_tp *st) {
     __atomic_store_n(&st->released, true, __ATOMIC_RELEASE);
     (void)wakeup(&st->r);
+    poll_waiter_list_wake(&st->mq.ready_list);
 }
 
 static struct p9_attached *g_st_a;
@@ -2262,7 +2267,7 @@ static void stalled_run(enum stall_mode mode) {
     g_st_b = NULL;
     stalled_body(mode);
     // The body may have stopped at a failed assertion with a spawn held, or a
-    // closer still waiting in A's recv. Let both go whatever happened, or that
+    // closer still waiting on A's server. Let both go whatever happened, or that
     // closer waits for the rest of the boot. No assertion here: a second
     // failure would overwrite the first one's message.
     p9_closer_hold_spawn_for_test(false);
@@ -2303,9 +2308,9 @@ void test_p9_closer_hand_off_inside_spawn_no_duplicate(void) {
 
 // =============================================================================
 // A sender that waits for room with no reader to wait behind reads the replies
-// itself. Killed in that read, it comes back with nothing read -- which is not a
-// dead server -- so the session stays live, and its Tclunk was never built: the fid
-// is still bound for the closer.
+// itself. Killed while it waits for one, it comes back with nothing read -- which is
+// not a dead server -- so the session stays live, and its Tclunk was never built: the
+// fid is still bound for the closer.
 // =============================================================================
 
 static struct test_dying   g_sp_dying;

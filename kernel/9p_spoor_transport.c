@@ -131,8 +131,8 @@ static bool spoor_transport_send_ready(void *ctx, size_t need,
 // A pipe -- the only rx EL0 can attach, an end it may also hold -- reads
 // without sleeping. Any other Dev's read may sleep and nothing can ask it not
 // to (its poll may be absent, or coarser than its read), so recv_now refuses
-// it rather than break the op's promise; such a transport is kernel-internal
-// and reads with recv.
+// it rather than break the op's promise; such a transport is kernel-internal,
+// reads with recv, and ends when one of its ops has to wait for a tag or for room.
 static int spoor_transport_recv_now(void *ctx, u8 *buf, size_t cap) {
     struct p9_spoor_transport *st = (struct p9_spoor_transport *)ctx;
     if (!st)                                   return -1;

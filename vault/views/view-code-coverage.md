@@ -65,7 +65,7 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**782 owned · 39 unowned · 821 files (95% owned) · ~14719 unswept lines.**
+**782 owned · 39 unowned · 821 files (95% owned) · ~14724 unswept lines.**
 
 Excluded as harness and counted here rather than dropped: **102 files, ~52862 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
@@ -74,7 +74,7 @@ Excluded as harness and counted here rather than dropped: **102 files, ~52862 li
 | usr/warp-prove | 0 | 1 | 7728 |
 | usr/pouch-hello | 27 | 16 | 3149 |
 | usr/ports | 19 | 5 | 1864 |
-| kernel | 204 | 10 | 1237 |
+| kernel | 204 | 10 | 1242 |
 | usr/gl-sdl-prove | 0 | 1 | 262 |
 | usr/libthyla-rs | 38 | 1 | 196 |
 | arch | 41 | 2 | 146 |
@@ -151,8 +151,8 @@ Excluded as harness and counted here rather than dropped: **102 files, ~52862 li
 | usr/pouch-hello/pouch-hello-reentry.c | 133 |
 | usr/pouch-hello/hello-sock.h | 126 |
 | usr/pouch-hello/pouch-hello-mallocng-torture.c | 126 |
+| kernel/include/thylacine/9p_transport_mq.h | 104 |
 | kernel/include/thylacine/9p_transport_loopback.h | 102 |
-| kernel/include/thylacine/9p_transport_mq.h | 99 |
 | usr/pouch-hello/pouch-hello-exitgroup.c | 91 |
 | kernel/include/thylacine/9p_spoor_transport.h | 87 |
 | usr/pouch-hello/pouch-hello-getrandom.c | 79 |

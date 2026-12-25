@@ -1905,9 +1905,9 @@ static void bp_pump_leg(bool pipe, int drain) {
     // The one writer asleep holding the role it took: the self-pump.
     if (spawned)
         TEST_YIELD_UNTIL_SOFT(bp_all_asleep(&r) && fx_sc_client()->reader_active &&
-                              fx_sc_client()->send_waiters == 0u);
+                              fx_sc_client()->send_waiters == 1u);
     bool pumping = spawned && bp_all_asleep(&r) && bp_c2s_full(&r) &&
-                   fx_sc_client()->reader_active && fx_sc_client()->send_waiters == 0u &&
+                   fx_sc_client()->reader_active && fx_sc_client()->send_waiters == 1u &&
                    g_bp_returned == 0u;
     u32 room_hooks = pumping ? bp_room_hooks(&r) : 0u;   // vote M66
     // The reply arm: a reply with c2s still full must be read.
@@ -2029,9 +2029,9 @@ void test_9p_srvconn_transport_backpressured_open_session_takes_no_deadline(void
     bool spawned = no_reader && bp_spawn(&r);
     if (spawned)
         TEST_YIELD_UNTIL_SOFT(bp_all_asleep(&r) && fx_sc_client()->reader_active &&
-                              fx_sc_client()->send_waiters == 0u);
+                              fx_sc_client()->send_waiters == 1u);
     bool pumping = spawned && bp_all_asleep(&r) && bp_c2s_full(&r) &&
-                   fx_sc_client()->reader_active && fx_sc_client()->send_waiters == 0u &&
+                   fx_sc_client()->reader_active && fx_sc_client()->send_waiters == 1u &&
                    g_bp_returned == 0u;
     u32 room_hooks = pumping ? bp_room_hooks(&r) : 0u;
     bool waited = false;
@@ -2072,10 +2072,10 @@ void test_9p_srvconn_transport_backpressured_guessed_reply_answers_nobody(void) 
     bool spawned = no_reader && bp_spawn(&r);
     if (spawned)
         TEST_YIELD_UNTIL_SOFT(bp_all_asleep(&r) && fx_sc_client()->reader_active &&
-                              fx_sc_client()->send_waiters == 0u);
+                              fx_sc_client()->send_waiters == 1u);
     // c2s holds the async Twrites alone: the writer's frame is nowhere.
     bool pumping = spawned && bp_all_asleep(&r) && fx_sc_client()->reader_active &&
-                   fx_sc_client()->send_waiters == 0u && g_bp_returned == 0u &&
+                   fx_sc_client()->send_waiters == 1u && g_bp_returned == 0u &&
                    bp_c2s_used(&r) == r.fit * r.frame;
     u32 owned = 0;
     bool holds = pumping && p9_session_next_sync_owned(&fx_sc_client()->session, &owned) != NULL;
@@ -2114,6 +2114,72 @@ void test_9p_srvconn_transport_backpressured_guessed_reply_answers_nobody(void) 
     TEST_ASSERT(arrived, "its frame reached c2s once the server drained it");
     TEST_EXPECT_EQ((u64)took, (u64)tag, "premise: on the tag that was guessed");
     TEST_EXPECT_EQ(wrc, 0, "and its own answer completes it");
+}
+
+// The torn leg: the pump leg with a server that writes the first bytes of a reply and
+// then reads c2s with the rest still to come. The reader takes what is there and waits
+// for more of it OR for room. One that went on to the end of the frame would sleep in
+// the transport with its room there, and here for ever, since the rest of the reply
+// comes only after its frame (ARCH 21.13 part 3).
+#define BP_TORN 5u   // inside the header
+
+static bool bp_s2c_empty(const struct bp_rig *r) {
+    if (r->pipe) return (r->rrd->dev->poll(r->rrd, POLLIN, NULL) & POLLIN) == 0;
+    spin_lock(&r->cn->s2c.lock);
+    bool empty = r->cn->s2c.count == 0;
+    spin_unlock(&r->cn->s2c.lock);
+    return empty;
+}
+
+static void bp_torn_leg(bool pipe) {
+    struct bp_rig r;
+    bp_setup(&r, pipe);
+    r.drain = BP_DRAIN_RECV;
+    bool premise = bp_premise(&r);
+    bool submitted = premise;
+    for (u32 i = 0; submitted && i < r.fit; i++) submitted = bp_submit_write(&r);
+    submitted = submitted && bp_take_held(&r) && bp_submit_write(&r);
+    bool no_reader = submitted && bp_c2s_full(&r) && !fx_sc_client()->reader_active;
+    bool spawned = no_reader && bp_spawn(&r);
+    if (spawned)
+        TEST_YIELD_UNTIL_SOFT(bp_all_asleep(&r) && fx_sc_client()->reader_active &&
+                              fx_sc_client()->send_waiters == 1u);
+    bool pumping = spawned && bp_all_asleep(&r) && bp_c2s_full(&r) &&
+                   fx_sc_client()->reader_active && g_bp_returned == 0u;
+    u8  resp[64];
+    int rl = pumping ? canonical_responder(NULL, g_bp_held[0], BP_PREFIX, resp, sizeof(resp)) : 0;
+    bool torn = pumping && rl > (int)BP_TORN;
+    if (torn) {
+        bp_reply(&r, resp, (int)BP_TORN);
+        TEST_YIELD_UNTIL_SOFT(bp_s2c_empty(&r) && bp_all_asleep(&r));
+        torn = bp_s2c_empty(&r) && bp_all_asleep(&r) && bp_c2s_full(&r) &&
+               !g_bp_async[0].done && g_bp_returned == 0u;
+    }
+    bool arrived = torn && bp_drain_then_frame(&r);
+    bool early = g_bp_async[0].done;
+    if (torn) {
+        bp_reply(&r, resp + BP_TORN, rl - (int)BP_TORN);
+        g_bp_nanswered = 1;
+        TEST_YIELD_UNTIL_SOFT(g_bp_async[0].done);
+    }
+    bool whole = torn && !early && g_bp_async[0].done && !fx_sc_client()->dead;
+    s32  status = g_bp_async[0].status;
+    bp_teardown(&r);
+    TEST_ASSERT(premise, "premise: an OPEN client whose c2s holds >= 2 Twrites and a Tfsync more");
+    TEST_ASSERT(no_reader, "premise: c2s full of async Twrites, one held off it, and no reader elected");
+    TEST_ASSERT(pumping, "premise: the sync writer asleep holding the reader role it took");
+    TEST_ASSERT(torn, "premise: it took the first bytes of a reply, and sleeps");
+    TEST_ASSERT(arrived, "its frame reached c2s once the server drained it, the reply still torn");
+    TEST_ASSERT(whole, "the rest of the reply completes the op it answers, the session live");
+    TEST_ASSERT(status >= 0, "with its own answer");
+}
+
+void test_9p_srvconn_transport_room_wakes_a_reader_inside_a_frame(void) {
+    bp_torn_leg(false);
+}
+
+void test_spoor_transport_room_wakes_a_reader_inside_a_frame(void) {
+    bp_torn_leg(true);
 }
 
 void test_9p_srvconn_transport_backpressured_send_wakes_on_room_observe_park(void) {
@@ -2155,9 +2221,9 @@ void test_spoor_transport_backpressured_self_pump_ends_at_a_death(void) {
     bool spawned = no_reader && bp_spawn(&r);
     if (spawned)
         TEST_YIELD_UNTIL_SOFT(bp_all_asleep(&r) && fx_sc_client()->reader_active &&
-                              fx_sc_client()->send_waiters == 0u);
+                              fx_sc_client()->send_waiters == 1u);
     bool pumping = spawned && bp_all_asleep(&r) && bp_c2s_full(&r) &&
-                   fx_sc_client()->reader_active && fx_sc_client()->send_waiters == 0u &&
+                   fx_sc_client()->reader_active && fx_sc_client()->send_waiters == 1u &&
                    g_bp_returned == 0u;
     u32 room_hooks = pumping ? bp_room_hooks(&r) : 0u;
     u32 used = pumping ? bp_c2s_used(&r) : 0u;

@@ -186,11 +186,9 @@ struct p9_rpc {
     int            apply_rc;
     struct p9_dispatch_result *out;
     struct p9_reply_into       into;
-    // The caller may not wait for the server (a clunk from a thread no kill
-    // reaches): where it would wait for a free tag or for room in the
-    // request ring, it is refused with nothing on the wire instead. On an async
-    // submit: the submitter holds a lock others need, so the table grows out of
-    // what memory is free now (p9_client_async_prepare before that lock).
+    // An async submit whose submitter holds a lock others need: it reads no reply
+    // to find a tag, and the table grows out of what memory is free now
+    // (p9_client_async_prepare before that lock).
     bool           no_wait;
     // An async op that the server answers at once and a thread waits for (a poll's
     // snapshot): it has a tag of the op share, as a sync op has, and requests parked
@@ -280,9 +278,9 @@ struct p9_client {
     // default-msize session (<= P9_CLIENT_OUT_BUF_MAX; every static test
     // client and small-frame service), or at a kmalloc'd `msize`-byte
     // buffer for a bulk session (freed at destroy). `out_buf_cap` is the
-    // usable size -- EVERY frame build passes it as the cap (never
-    // sizeof), and the CF-3 A write clamp min(msize, out_buf_cap) keeps
-    // the two tiers correct by construction.
+    // usable size. No frame is longer than the smaller of it and the message
+    // size (client_frame_cap): every build has that as its cap, and so has a
+    // write's payload.
     u8                   out_buf_inline[P9_CLIENT_OUT_BUF_MAX];
     u8                  *out_buf;
     u32                  out_buf_cap;
@@ -379,12 +377,14 @@ struct p9_client {
     // an unprivileged SMP-reachable panic on exactly this workload (parallel writers
     // filling the shared c2s). So senders park on a `poll_waiter_list`: each holds
     // its OWN stack `Rendez` via a `poll_waiter`, and the reader wakes them all with
-    // `poll_waiter_list_wake`. send_waiters is the registered-waiter count, gating
-    // the wake off the hot demux path.
+    // `poll_waiter_list_wake`. A waiter that has taken the reader's role sleeps on
+    // the list too, beside the reply's bytes: another thread may give back what it
+    // lacks with no reply (client_reply_or_need_locked). send_waiters counts both
+    // kinds, gates the wake off the hot demux path, and is /ctl/9p-sessions' `sw=`.
     struct poll_waiter_list send_waiters_list;
     u64                  send_progress;
     u32                  send_waiters;
-    u64                  send_parks;    // parks ever made; send_waiters counts those listed now
+    u64                  send_parks;    // parks behind a reader ever made
     // Threads waiting for the reader role itself, not for a reply: a fan-in
     // waiter (a Loom ENTER or SQPOLL kthread, the dev9p poll kthread) whose
     // async reply sits unread while another thread holds the role (LOOM.md

@@ -6493,10 +6493,9 @@ void test_9p_client_clunk_killed_while_parked(void) {
 
 // ARCH 21.12: a fid queued to the closer is owed no reply until its Tclunk is on
 // the wire, and its closer may wait for room as long as the server does not read.
-// A walk on the full table parks meanwhile instead of reading, and the end of the
-// queuing without a Tclunk (its closer gave up: here it is killed) wakes it: every
-// slot is bound, -ENFILE. A walk that read there would wait in the transport for a
-// reply nobody owes; on the mq loopback the empty queue's EOF kills the session.
+// A walk on the full table parks meanwhile and leaves the reader's role alone, and the
+// end of the queuing without a Tclunk (its closer gave up: here it is killed) wakes it:
+// every slot is bound, -ENFILE.
 void test_9p_client_full_fid_staged_slot_parks(void) {
     int up = full_fid_up();
     u32 walked = up == 0 ? full_fid_fill(FULL_FID_USER) : 0;
@@ -8351,6 +8350,119 @@ static int all_ops_open(u32 msize, size_t aname_len) {
     if (p9_client_init(fx_client(), /*root_fid=*/0, msize, p9_mq_loopback_ops_for(&g_mq),
                        g_recv_buf, sizeof(g_recv_buf)) != 0) return -1;
     return p9_client_handshake(fx_client(), aname, sizeof(aname), aname, aname_len, 0);
+}
+
+// flush(5) is for a server that keeps the reply, so an interrupted read whose Tflush
+// meets a full ring must see the room itself: the server reads its requests here and
+// answers none. Once behind a reader, and once with the reader's role, which it gets
+// when that reader leaves; it is counted among the waiting there too.
+struct fr_seen { bool ok, parked, waits, listed, killed, dead; u32 early, flushes; int rc; u64 end; };
+
+static struct fr_seen flush_on_room(bool reads) {
+    struct fr_seen r = { .rc = 0x7fffffff };
+    u32 fid = P9_NOFID;
+    if (dy_client_open() != 0) return r;
+    bool bound = dy_bind(&fid) == 1u;
+    g_rec_hold = P9_TREAD;
+    dy_hold_reader(true);
+    bool started = bound && dy_start_noted(DY_READ, fid);
+    TEST_YIELD_UNTIL_SOFT(!started || (test_dying_parked(&g_dy) && rec_count(P9_TREAD) == 1));
+    r.parked = started && test_dying_parked(&g_dy) && !test_dying_done(&g_dy);
+    p9_mq_loopback_set_eagain_budget(&g_mq, 0xffffffffu);        // full, and stays so
+    if (r.parked) dy_post_child_exit(g_dy.proc);
+    TEST_YIELD_UNTIL_SOFT(!r.parked || test_dying_done(&g_dy) ||
+                          (fx_client()->send_waiters == 1 && test_dying_parked(&g_dy)));
+    r.waits = r.parked && fx_client()->send_waiters == 1 && !test_dying_done(&g_dy);
+    if (r.waits && reads) {
+        dy_hold_reader(false);
+        rw_progress();
+        TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_dy) ||
+                              (fx_client()->reader_active && test_dying_parked(&g_dy)));
+        r.waits = fx_client()->reader_active && !test_dying_done(&g_dy);
+    }
+    struct p9_client_ctl snap;
+    p9_client_ctl_snapshot(fx_client(), &snap);
+    r.listed = snap.send_waiters == 1u;
+    r.early  = rec_count(P9_TFLUSH);
+    if (r.waits) p9_mq_loopback_make_room(&g_mq);
+    TEST_YIELD_UNTIL_SOFT(!r.waits || rec_count(P9_TFLUSH) != r.early);
+    r.flushes = rec_count(P9_TFLUSH);
+    if (!reads) {
+        dy_hold_reader(false);
+        if (r.flushes == 1u) (void)p9_client_reader_pump_ready(fx_client());   // the Rflush
+    }
+    if (started) dy_finish(&r.killed);
+    r.rc   = g_dyop.rc;
+    r.end  = p9_session_inflight(&fx_client()->session);
+    r.dead = fx_client()->dead;
+    r.ok   = g_dyop.setup_ok;
+    dy_client_close();
+    return r;
+}
+
+void test_9p_client_flush_goes_once_there_is_room(void) {
+    struct fr_seen behind = flush_on_room(false), reads = flush_on_room(true);
+    TEST_ASSERT(behind.ok && reads.ok, "a Linux phenotype whose SIGCHLD is caught");
+    TEST_ASSERT(behind.parked && reads.parked, "premise: the read waits for an answer that is held");
+    TEST_ASSERT(behind.waits, "premise: interrupted, it parks for room for its Tflush");
+    TEST_ASSERT(reads.waits, "premise: or takes the reader's role and waits for it there");
+    TEST_EXPECT_EQ((u64)(behind.early + reads.early), 0ull, "premise: no Tflush in a full ring");
+    TEST_ASSERT(behind.listed, "a parked waiter is listed");
+    TEST_ASSERT(reads.listed, "and so is one that reads");
+    TEST_EXPECT_EQ((u64)behind.flushes, 1ull, "room alone sends the parked one's Tflush");
+    TEST_EXPECT_EQ((u64)reads.flushes, 1ull, "and the reading one's");
+    TEST_ASSERT(!behind.killed && !reads.killed, "both reads returned on their own");
+    TEST_EXPECT_EQ((u64)(s64)behind.rc, (u64)(s64)-P9_E_INTR, "cancelled: -P9_E_INTR");
+    TEST_EXPECT_EQ((u64)(s64)reads.rc, (u64)(s64)-P9_E_INTR, "and so the other");
+    TEST_EXPECT_EQ(behind.end + reads.end, 0ull, "every tag free");
+    TEST_ASSERT(!behind.dead && !reads.dead, "both sessions live");
+}
+
+// A slot can come back with no reply: a held one that its walk did not need. Here the
+// table is full but for one that a clunk will free once the server answers it, and the
+// walk W, with no reader to wait behind, waits for that answer itself. The slot that
+// is given back meanwhile is W's, though the server says nothing.
+void test_9p_client_slot_given_back_wakes_a_reading_walk(void) {
+    int up = full_fid_up();
+    u32 walked = up == 0 ? full_fid_fill(FULL_FID_USER) : 0;
+    TEST_EXPECT_EQ((u64)(s64)up, 0ull, "mq client up + handshake");
+    TEST_ASSERT(walked == FULL_FID_USER - 1, "the table filled with bound fids");
+    struct p9_walk_hold h = { .fid = P9_NOFID };
+    int made = p9_client_clunk(fx_client(), g_ff_fid[0]);
+    int held = p9_client_walk_hold(fx_client(), &h);
+    g_rec_n    = 0;
+    g_rec_hold = P9_TCLUNK;
+    g_mq.responder = recording_responder;
+    int owed = p9_client_clunk_async(fx_client(), g_ff_fid[1]);
+    enum p9_slot_room room = p9_session_slot_room(&fx_client()->session, false);
+    g_fw_rc  = 0x7fffffff;
+    g_fw_fid = P9_NOFID;
+    bool started = test_dying_start(&g_fw, full_fid_walker, NULL, /*dead_now=*/false);
+    TEST_YIELD_UNTIL_SOFT(!started || test_dying_done(&g_fw) ||
+                          (test_dying_parked(&g_fw) && fx_client()->reader_active));
+    bool reads = started && !test_dying_done(&g_fw) && fx_client()->reader_active;
+    u32  slot  = h.fid;
+    p9_client_walk_unhold(fx_client(), &h);
+    TEST_YIELD_UNTIL_SOFT(!started || test_dying_done(&g_fw));
+    bool woke = started && test_dying_done(&g_fw);
+    if (started) {
+        if (!woke) test_dying_kill(&g_fw);
+        TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_fw));
+        if (test_dying_done(&g_fw)) test_dying_reap(&g_fw);
+    }
+    bool live = !fx_client()->dead;
+    g_rec_hold = 0;
+    full_fid_down(up);
+
+    TEST_EXPECT_EQ((u64)(s64)made, 0ull, "premise: a slot is freed");
+    TEST_ASSERT(held == 0 && slot != P9_NOFID, "premise: and held");
+    TEST_EXPECT_EQ((u64)(s64)owed, 0ull, "premise: a clunk that the server does not answer");
+    TEST_EXPECT_EQ((u64)room, (u64)P9_SLOT_OWED, "premise: the table is full with one reply owed");
+    TEST_ASSERT(reads, "premise: the walk waits for that reply as the reader");
+    TEST_ASSERT(woke, "the slot given back ends its wait, with no reply");
+    TEST_EXPECT_EQ((u64)(s64)g_fw_rc, 0ull, "it binds its fid");
+    TEST_EXPECT_EQ((u64)g_fw_fid, (u64)slot, "in that slot");
+    TEST_ASSERT(live, "the session lives");
 }
 
 void test_9p_client_every_op_asks_for_its_room(void) {

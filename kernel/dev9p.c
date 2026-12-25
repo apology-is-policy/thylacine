@@ -3824,13 +3824,12 @@ static int dev9p_lock_sync(struct Spoor *c, u32 how) {
 // write through what keeps c alive goes straight through.
 //
 // A thread that may not wait (a death reached it, or reaches it here) cannot
-// send, and an exit's close cannot wait for memory. With nothing else holding
-// c, its last reference follows at once and hands the run to a closer with the
-// clunk, which releases the locks. With a holder that might never let go (a
-// map's reference, the image cache's keep), a closer does the flush and the
-// unlock now. Either way the run stays in the holder registry until it lands
-// (LARDER-DESIGN 12.6): c stays registered while staged, and the clunk's job
-// takes c's place.
+// send. With nothing else holding c, its last reference follows at once and
+// hands the run to a closer with the clunk, which releases the locks. With a
+// holder that might never let go (a map's reference, the image cache's keep), a
+// closer does the flush and the unlock now. Either way the run stays in the
+// holder registry until it lands (LARDER-DESIGN 12.6): c stays registered while
+// staged, and the clunk's job takes c's place.
 //
 // Reads the grant after spoor_fd_drop, as a lock call reads spoor_fd_open after
 // storing it: a grant this close misses, that call sees it missed.
