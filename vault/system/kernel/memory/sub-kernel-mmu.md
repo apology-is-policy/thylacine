@@ -140,7 +140,9 @@ the image's 8 MiB, which carries the image's own permissions, is page-mapped
 (`directmap.stays_in_blocks`). The race went with the transition it needed.
 
 **Unmapping and the invalidate.** Clearing a user PTE is not enough; the stale
-translation must be flushed. The range clear (`mmu_uninstall_user_range`)
+translation must be flushed. (`mmu_count_user_range` is the same walk, `next_leaf_table`, and
+counts: a table that the range covers whole answers with its occupancy.) The range clear
+(`mmu_uninstall_user_range`)
 clears each leaf, then broadcasts an invalidate by address and waits for it. Skipping this was a real
 bug: detached memory kept working through cached translations, and when the
 allocator returned a *different* physical page for the same address on

@@ -1976,6 +1976,31 @@ static u64 uninstall_next_block(u64 v, u32 shift, u64 end) {
     return (nb < end) ? nb : end;
 }
 
+// The leaf table that holds *v, or the next one in the range: *v moves over whatever is
+// absent (or malformed) below the root, 512 GiB / 1 GiB / 2 MiB at once. 0: no more of
+// them, and *v is `end`. Derived from the root each time, so a caller may reclaim a table
+// between two of these.
+static paddr_t next_leaf_table(struct AddrSpace *as, u64 *v, u64 end) {
+    static const u32 shift[3] = { BLOCK_SHIFT_L0, BLOCK_SHIFT_L1, BLOCK_SHIFT_L2 };
+    while (*v < end) {
+        paddr_t pa = as->pgtable_root;
+        u32 lvl = 0;
+        for (; lvl < 3; lvl++) {
+            u64 e = ((u64 *)pa_to_kva(pa))[(*v >> shift[lvl]) & 0x1ff];
+            if (!(e & PTE_VALID) || !(e & PTE_TYPE_TABLE)) break;
+            pa = e & ~0xFFFull;
+        }
+        if (lvl == 3) return pa;
+        *v = uninstall_next_block(*v, shift[lvl], end);
+    }
+    return 0;
+}
+
+static bool user_range_ok(const struct AddrSpace *as, u64 vaddr_start, u64 vaddr_end) {
+    return as && as->pgtable_root != 0 && !((vaddr_start | vaddr_end) & (PAGE_SIZE - 1)) &&
+           vaddr_start < vaddr_end && vaddr_end <= (1ULL << 47);
+}
+
 // The range clear behind the two public forms: `reclaim` says whether a table
 // the clears empty goes back to the pool once its block is done. The leaf flush
 // here covers a live unmap; a dead Proc's remaining translations need none. In
@@ -1984,11 +2009,7 @@ static u64 uninstall_next_block(u64 v, u32 shift, u64 end) {
 // until the rollover's per-CPU flush_pending has run.
 static long uninstall_range(struct AddrSpace *as, u64 vaddr_start, u64 vaddr_end,
                             bool reclaim) {
-    if (!as || as->pgtable_root == 0) return -1;
-    if (vaddr_start & (PAGE_SIZE - 1)) return -1;
-    if (vaddr_end & (PAGE_SIZE - 1)) return -1;
-    if (vaddr_start >= vaddr_end) return -1;
-    if (vaddr_end > (1ULL << 47)) return -1;
+    if (!user_range_ok(as, vaddr_start, vaddr_end)) return -1;
 
     // Walk by SUBTREE, not by page (B-1a audit F2). An absent L0 / L1 / L2
     // entry means nothing is mapped under it, so the walk skips 512 GiB /
@@ -2009,34 +2030,15 @@ static long uninstall_range(struct AddrSpace *as, u64 vaddr_start, u64 vaddr_end
     // clears empty is reclaimed once its block is done (B-1a' audit F1), its
     // ancestors with it if they empty too -- unless the caller keeps its
     // tables (audit F9: the leaves are about to be put back, so the path
-    // stays); l0 is the root, never freed, and l1 / l2 are re-derived per
-    // block, so a reclaim never leaves a dangling pointer in this walk. The
+    // stays); next_leaf_table starts from the root, which is never freed, for
+    // each block, so a reclaim never leaves a dangling pointer in this walk. The
     // count of leaves cleared is returned: it is what a FILE mapping's holder
     // is refunded (vma_uninstall_range_in).
-    u64 *l0 = (u64 *)pa_to_kva(as->pgtable_root);
     u64 v = vaddr_start;
     long cleared = 0;
-    while (v < vaddr_end) {
-        u64 e0 = l0[(v >> BLOCK_SHIFT_L0) & 0x1ff];
-        if (!(e0 & PTE_VALID) || !(e0 & PTE_TYPE_TABLE)) {
-            v = uninstall_next_block(v, BLOCK_SHIFT_L0, vaddr_end);
-            continue;
-        }
-        u64 *l1 = (u64 *)pa_to_kva(e0 & ~0xFFFull);
-        u64 e1 = l1[(v >> BLOCK_SHIFT_L1) & 0x1ff];
-        if (!(e1 & PTE_VALID) || !(e1 & PTE_TYPE_TABLE)) {
-            v = uninstall_next_block(v, BLOCK_SHIFT_L1, vaddr_end);
-            continue;
-        }
-        u64 *l2 = (u64 *)pa_to_kva(e1 & ~0xFFFull);
-        u64 e2 = l2[(v >> BLOCK_SHIFT_L2) & 0x1ff];
-        if (!(e2 & PTE_VALID) || !(e2 & PTE_TYPE_TABLE)) {
-            v = uninstall_next_block(v, BLOCK_SHIFT_L2, vaddr_end);
-            continue;
-        }
+    for (paddr_t l3_pa; (l3_pa = next_leaf_table(as, &v, vaddr_end)) != 0; ) {
         // A present L3 table: its valid leaves in the range are cleared, then
         // invalidated together, before anything is reclaimed or counted as gone.
-        paddr_t l3_pa = e2 & ~0xFFFull;
         u64 *l3 = (u64 *)pa_to_kva(l3_pa);
         struct page *l3_pg = table_page(l3_pa);
         u64 blk_va = v;
@@ -2065,6 +2067,22 @@ long mmu_uninstall_user_range(struct AddrSpace *as,
 long mmu_uninstall_user_range_keep_tables(struct AddrSpace *as,
                                           u64 vaddr_start, u64 vaddr_end) {
     return uninstall_range(as, vaddr_start, vaddr_end, false);
+}
+
+long mmu_count_user_range(struct AddrSpace *as, u64 vaddr_start, u64 vaddr_end) {
+    if (!user_range_ok(as, vaddr_start, vaddr_end)) return -1;
+    u64 v = vaddr_start;
+    long n = 0;
+    for (paddr_t l3_pa; (l3_pa = next_leaf_table(as, &v, vaddr_end)) != 0; ) {
+        const u64 *l3 = (const u64 *)pa_to_kva(l3_pa);
+        const u64 blk_end = uninstall_next_block(v, BLOCK_SHIFT_L2, vaddr_end);
+        if (blk_end - v == 1ull << BLOCK_SHIFT_L2) {
+            n += table_page(l3_pa)->refcount;       // the whole table: its own count
+            v = blk_end;
+        }
+        for (; v < blk_end; v += PAGE_SIZE) n += (l3[(v >> PAGE_SHIFT) & 0x1ff] & PTE_VALID) != 0;
+    }
+    return n;
 }
 
 #ifdef KERNEL_TESTS

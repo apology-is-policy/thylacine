@@ -4139,7 +4139,7 @@ against that tree. The vault note is spec-payer.
   `mint_payer_locked` picks the payer, a lapsed record makes the faulter the
   payer at `owed = payer_charge_pages`, `paid_link_locked` links it -- then
   `payer_adopt_if_due` (`vma_payer_adopt_in`: each unflagged mapping's leaves
-  uninstalled and refunded, the flag set) before anything can bail. The
+  counted and refunded where they are, the flag set) before anything can bail. The
   model's `Charge` adopts atomically with every charge; the image cluster
   charges its read-ahead slot by slot after the faulting slot, so it adopts
   again after the read-ahead (audit round 35 F2: a read-ahead charge can make
@@ -4210,8 +4210,8 @@ model because its `as->lock` serializes them; only the mint is split, at the
 two locks it takes in turn.
 
 Gate: `specs/check-payer.sh`. `payer.cfg` clean (three spaces, two slots),
-15603 distinct and 89443 generated states, pinned at the first TLC run
-(2026-11-14); the seven buggy cfgs each violate their named
+15827 distinct and 90131 generated states (@TLCPAYER@; 15603 and 89443 while the
+adoption took the leaves out, until 2026-12-25); the seven buggy cfgs each violate their named
 invariant -- three of them with a law that must HOLD listed ahead
 (`loser_keeps_charge`: ChargeExact; `unmap_releases`: RecordIsResidency and
 ChargeExact; `unmap_lapses`: ChargeExact).

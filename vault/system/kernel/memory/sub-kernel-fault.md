@@ -564,8 +564,8 @@ the read-ahead, and the first read-ahead charge then makes this space the payer
 (audit round 35 F2; `demand_page.file_private_readahead_hand_over_adopts` lands
 the lapse there through `g_cluster_readahead_probe_for_test`). A space that has just become the payer by minting into a
 lapsed record (its payer died) turns its unflagged mappings of the image into
-payer mappings in that same hold of its lock: the leaves it had paid for are
-uninstalled and so refunded, and they re-fault free.
+payer mappings in that same hold of its lock: the leaves it had paid for stay, and are
+refunded.
 
 The nodes moved with the pages (2026-11-14; operator vote 124). The pagemap
 nodes a private image's slot's path lacks are charged through the same record,

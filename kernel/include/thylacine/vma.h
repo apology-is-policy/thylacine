@@ -75,8 +75,8 @@ struct Thread;
 // Burrow with a payer record -- a PRIVATE FILE one or an ANON_SHARED one --
 // into the space that pays for its pages, so its leaves are not charged (the
 // mint was) and their uninstall refunds nothing. Set on a FRESH mapping into the payer's own space
-// (vma_payer_mark_fresh) or by vma_payer_adopt_in, which first
-// uninstalls -- and so refunds -- every leaf the space holds into the Burrow.
+// (vma_payer_mark_fresh) or by vma_payer_adopt_in, which refunds every leaf the
+// space holds into the Burrow at the same time.
 // A split piece copies it (the piece's leaves were installed under it); a
 // fork's child does not get it (clone_one_vma keeps only the ceiling), and
 // it is never derived onto an existing mapping, whose leaves were charged.
@@ -387,8 +387,9 @@ struct vma_gone {
 //     Burrow that has more mappings than the list shows (burrow_lazy_extend);
 //   - a fork copies whole Burrows, so it finishes what is leaving first
 //     (burrow_leaving_finish_in).
-// With no struct for a part, that part is released in the hold. A shared-in mapping is
-// never left: its sharer's teardown looks for it in the list or not at all.
+// With no struct for a part, that part is released in the hold. A shared-in mapping never
+// leaves, for its sharer's teardown looks for it in the list or not at all; nor does a
+// device window, whose claim is free when the unmap returns.
 //
 // *out is written on every path. Caller holds as->lock, then calls burrow_gone_end.
 int vma_unmap_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
@@ -512,8 +513,8 @@ void vma_block_clone_done(struct Vma *v);
 // Vote 118. vma_payer_mark_fresh: `v` was just allocated and holds no
 // leaf; flag it if it maps a private image into that image's payer `as`.
 // vma_payer_adopt_in: `as` has become the payer of private image `b` (a
-// hand-over); uninstall every leaf of each of its unflagged mappings of `b`
-// (each refunded, it was charged) and flag them. CALLER HOLDS as->lock.
+// hand-over); refund every leaf of each of its unflagged mappings of `b` (each was
+// charged) and flag them. The leaves stay. CALLER HOLDS as->lock.
 void vma_payer_mark_fresh(struct AddrSpace *as, struct Vma *v);
 void vma_payer_adopt_in(struct AddrSpace *as, struct Burrow *b);
 void        vma_drain_in(struct AddrSpace *as);

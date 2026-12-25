@@ -2394,7 +2394,7 @@ void test_demand_page_file_private_holder_pays_leaves(void) {
 
 // A dying payer lapses the record; the next faulter that mints becomes the
 // payer, charged the whole residency, and its own mappings of the image
-// become payer mappings (their charged leaves refunded and re-faulted).
+// become payer mappings (their charged leaves refunded where they are).
 void test_demand_page_file_private_payer_death_hands_over(void) {
     struct Proc *p = make_proc();
     struct Proc *q = make_proc();
@@ -2409,10 +2409,10 @@ void test_demand_page_file_private_payer_death_hands_over(void) {
 
     struct AddrSpace *child = addrspace_clone(p->as, false);
     struct AddrSpace *qown  = q->as;
-    u32 dq0 = 0, fq0 = 0, fq1 = 0, rec_lapsed = 0, dq2 = 0, fq2 = 0, rec2 = 0, dq3 = 0;
+    u32 dq0 = 0, fq0 = 0, fq1 = 0, rec_lapsed = 0, dq2 = 0, fq2 = 0, rec2 = 0, dq3 = 0, fq3 = 0;
     enum fault_result r1 = FAULT_UNHANDLED_USER, r2 = FAULT_UNHANDLED_USER,
                       r3 = FAULT_UNHANDLED_USER;
-    bool lapsed = false, handed = false, flagged = false, old_leaf_gone = false;
+    bool lapsed = false, handed = false, flagged = false, old_leaf_stays = false;
     if (child) {
         q->as = child;
         dq0 = v118_data(child); fq0 = child->file_pages;
@@ -2430,10 +2430,11 @@ void test_demand_page_file_private_payer_death_hands_over(void) {
         handed  = cb && burrow_payer_for_test(cb) == child;
         rec2    = cb ? burrow_payer_charge_pages_for_test(cb) : 0;
         flagged = cv && (cv->flags & VMA_FLAG_PAYER);
-        old_leaf_gone = walk_to_l3_entry(child->pgtable_root, USER_VA + ONE_PAGE) == 0;
+        old_leaf_stays = walk_to_l3_entry(child->pgtable_root, USER_VA + ONE_PAGE) != 0;
         dq2 = v118_data(child); fq2 = child->file_pages;
-        r3  = v118_fault(q, 1);                       // re-faults as a payer leaf
-        dq3 = v118_data(child);
+        r3  = burrow_protect(q, USER_VA + ONE_PAGE, ONE_PAGE, 0, false) == 0 ? FAULT_HANDLED
+                                                                            : FAULT_UNHANDLED_USER;
+        dq3 = v118_data(child); fq3 = child->file_pages;
         q->as = qown;
         addrspace_unref(child);                       // the last mapping: the free
     }
@@ -2452,11 +2453,11 @@ void test_demand_page_file_private_payer_death_hands_over(void) {
     TEST_ASSERT(handed, "the minting faulter became the payer");
     TEST_EXPECT_EQ(rec2, 129u, "the record: 65 inherited (64 pages, the node) + 64 minted");
     TEST_ASSERT(flagged, "the new payer's mapping became a payer mapping");
-    TEST_ASSERT(old_leaf_gone, "the adoption uninstalled the leaf it had paid for");
-    TEST_EXPECT_EQ(fq2, fq0, "and refunded it");
+    TEST_ASSERT(old_leaf_stays, "the leaf it had paid for stays");
+    TEST_EXPECT_EQ(fq2, fq0, "and is refunded");
     TEST_EXPECT_EQ(dq2, dq0 + 129u, "the new payer pays the whole residency, and no leaf");
-    TEST_EXPECT_EQ(r3, FAULT_HANDLED, "the refunded page re-faults");
-    TEST_EXPECT_EQ(dq3, dq2, "as a payer leaf, free");
+    TEST_EXPECT_EQ(r3, FAULT_HANDLED, "a protect takes that leaf out");
+    TEST_ASSERT(dq3 == dq2 && fq3 == fq2, "and refunds nothing: it was a payer's");
 }
 
 // Round 35 F2: a read-ahead mint can make the hand-over. The payer's space

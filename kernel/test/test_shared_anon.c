@@ -12,6 +12,7 @@
 #include "test.h"
 
 #include "../../arch/arm64/fault.h"
+#include "../../arch/arm64/mmu.h"
 #include "../../mm/phys.h"
 
 #include <thylacine/addrspace.h>
@@ -337,8 +338,7 @@ void test_shared_anon_detach_keeps_the_page(void) {
 
 // The payer's death lapses the record; the next sharer to mint becomes the
 // payer, charged the whole residency plus its mint, and its mapping becomes a
-// payer mapping (its charged leaf uninstalled and refunded, then re-faulted
-// free).
+// payer mapping (its charged leaf refunded where it is, and free from then on).
 void test_shared_anon_creator_death_hands_over(void) {
     struct Proc *p = proc_alloc(), *q = proc_alloc();
     if (!p || !q) { sa_drop(q); sa_drop(p); TEST_ASSERT(false, "proc_alloc"); }
@@ -346,7 +346,7 @@ void test_shared_anon_creator_death_hands_over(void) {
     enum fault_result r0 = sva ? sa_fault(p, sva, true) : FAULT_UNHANDLED_USER;
     struct AddrSpace *qown = NULL;
     struct AddrSpace *c = sva ? sa_fork(p, q, &qown) : NULL;
-    bool cfl = false, lapsed = false, handed = false, flagged = false, old_leaf_gone = false;
+    bool cfl = false, lapsed = false, handed = false, flagged = false, old_leaf_stays = false;
     u32 c0 = 0, dc1 = 0, rec_l = 0, rec2 = 0, dc2 = 0, dc3 = 0;
     enum fault_result r1 = FAULT_UNHANDLED_USER, r2 = FAULT_UNHANDLED_USER,
                       r3 = FAULT_UNHANDLED_USER;
@@ -365,9 +365,10 @@ void test_shared_anon_creator_death_hands_over(void) {
         handed  = cb && burrow_payer_for_test(cb) == c;
         rec2    = cb ? burrow_payer_charge_pages_for_test(cb) : 0;
         flagged = cv && (cv->flags & VMA_FLAG_PAYER);
-        old_leaf_gone = sa_leaf(c->pgtable_root, sva) == 0;
+        old_leaf_stays = sa_leaf(c->pgtable_root, sva) != 0;
         dc2 = sa_data(c);
-        r3 = sa_fault(q, sva, false);                   // re-faults as a payer leaf
+        r3 = burrow_dontneed(q, sva, PAGE_SIZE) == 0 && !sa_leaf(c->pgtable_root, sva)
+           ? sa_fault(q, sva, false) : FAULT_UNHANDLED_USER;   // out, and in again
         dc3 = sa_data(c);
         sa_unfloor(c, cfl);
     }
@@ -386,10 +387,10 @@ void test_shared_anon_creator_death_hands_over(void) {
     TEST_ASSERT(handed, "the minting sharer became the payer");
     TEST_EXPECT_EQ(rec2, 2u, "the record: 1 inherited + 1 minted");
     TEST_ASSERT(flagged, "the new payer's mapping became a payer mapping");
-    TEST_ASSERT(old_leaf_gone, "the adoption uninstalled the leaf it had paid for");
-    TEST_EXPECT_EQ(dc2, c0 + 2u, "the new payer pays the whole residency, and its old leaf came back");
-    TEST_EXPECT_EQ(r3, FAULT_HANDLED, "the refunded page re-faults");
-    TEST_EXPECT_EQ(dc3, dc2, "as a payer leaf, free");
+    TEST_ASSERT(old_leaf_stays, "the leaf it had paid for stays");
+    TEST_EXPECT_EQ(dc2, c0 + 2u, "the new payer pays the whole residency, and that leaf is refunded");
+    TEST_EXPECT_EQ(r3, FAULT_HANDLED, "the leaf goes and comes back");
+    TEST_EXPECT_EQ(dc3, dc2, "as a payer's, free both ways");
 }
 
 // Two sharers in two address spaces fault one slot, each under its own lock:
@@ -904,4 +905,101 @@ void test_shared_anon_node_leftovers_refunded(void) {
     TEST_EXPECT_EQ(rec, 4u, "the record: two pages and two nodes, the spare nodes refunded");
     TEST_EXPECT_EQ(d1, d0 + 4u, "the payer pays the record");
     TEST_EXPECT_EQ(dc, c0 + 1u, "the child paid its one leaf");
+}
+
+// The hand-over is one walk of the mappings, however many the new payer has cut its view
+// into, and leaves every page mapped. The refund is exact over whole tables, part of one,
+// and pieces of a page.
+#define SA_HELD   1100u        // covers a table of 512 whole, wherever it begins
+#define SA_CUTS   1024u
+#define SA_WIDE   (SA_HELD + SA_CUTS + 8u)
+void test_shared_anon_hand_over_is_one_walk(void) {
+    struct Proc *p = proc_alloc(), *q = proc_alloc();
+    if (!p || !q) { sa_drop(q); sa_drop(p); TEST_ASSERT(false, "proc_alloc"); }
+    s64 at = sys_mmap_anon_core(p, (u64)SA_WIDE * PAGE_SIZE, VMA_PROT_RW, VMA_PROT_RW, true);
+    const u64 va = at > 0 ? (u64)at : 0, cuts = va + SA_HELD * PAGE_SIZE;
+    bool ok = va != 0;
+    for (u32 i = 0; ok && i < SA_HELD; i++) ok = sa_fault(p, va + i * PAGE_SIZE, true) == FAULT_HANDLED;
+    struct AddrSpace *qown = NULL, *c = ok ? sa_fork(p, q, &qown) : NULL;
+    ok = ok && c;
+    bool floored = false, all_payer = true, mapped = true, handed = false;
+    u32 c0 = 0, hits = 0, then = 0, record = 0, pieces = 0, seen = 0, part = 0;
+    u64 steps = 0;
+    if (ok) {
+        floored = sa_floor(c);
+        c0 = sa_data(c);
+        for (u32 i = 0; ok && i < SA_HELD; i++) ok = sa_fault(q, va + i * PAGE_SIZE, false) == FAULT_HANDLED;
+        for (u32 i = SA_CUTS; ok && i > 0; i -= 2)
+            ok = burrow_protect(q, cuts + (i - 1) * PAGE_SIZE, PAGE_SIZE, VMA_PROT_READ, false) == 0;
+        hits = sa_data(c) - c0;
+        struct Burrow *b = sa_burrow(q, va);
+        sa_drop(p);                                     // the payer dies
+        p = NULL;
+        steps = vma_scan_steps();
+        ok = ok && sa_fault(q, va + (SA_WIDE - 1u) * PAGE_SIZE, true) == FAULT_HANDLED;
+        steps = vma_scan_steps() - steps;
+        then   = sa_data(c) - c0;
+        record = b ? burrow_payer_charge_pages_for_test(b) : 0;
+        handed = b && burrow_payer_for_test(b) == c;
+        for (struct Vma *v = c->vmas; v; v = v->next) {
+            pieces++;
+            all_payer = all_payer && (v->flags & VMA_FLAG_PAYER);
+        }
+        for (u32 i = 0; i < SA_HELD; i++) mapped = mapped && sa_leaf(c->pgtable_root, va + i * PAGE_SIZE);
+        seen = (u32)mmu_count_user_range(c, va, va + (u64)SA_WIDE * PAGE_SIZE);
+        part = (u32)mmu_count_user_range(c, va + 7 * PAGE_SIZE, va + 1000 * PAGE_SIZE);
+        sa_unfloor(c, floored);
+    }
+    sa_unfork(q, qown, c);
+    sa_drop(q);
+    sa_drop(p);
+    TEST_ASSERT(ok && floored && handed, "fixture: a sharer of 1100 pages takes the record over");
+    TEST_EXPECT_EQ(hits, SA_HELD, "it paid for each leaf it had");
+    TEST_ASSERT(pieces > SA_CUTS, "fixture: its view is in more than 1024 pieces");
+    TEST_ASSERT(steps < 64ull * SA_CUTS, "the hand-over's list scans are linear in them");
+    TEST_ASSERT(all_payer, "and every one is a payer's");
+    TEST_ASSERT(mapped, "every page stays mapped");
+    TEST_EXPECT_EQ(then, record, "it pays the record, and for no leaf");
+    TEST_ASSERT(seen == SA_HELD + 1u && part == 993u, "the count of leaves is exact, over a whole table and part of one");
+}
+
+// The dead mapping's record is back in the budget before the hold ends, whoever frees the
+// memory afterwards.
+void test_shared_anon_the_budget_is_back_in_the_hold(void) {
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    u64 sva = sa_map(p, true);
+    enum fault_result r = sva ? sa_fault(p, sva, true) : FAULT_UNHANDLED_USER;
+    const u32 paid = sa_data(p->as);
+    struct Burrow *dead = NULL;
+    spin_lock(&p->as->lock);
+    int rc = vma_detach_range_in(p->as, true, p, sva, SA_LEN, 0, &dead);
+    const u32 then = sa_data(p->as);
+    spin_unlock(&p->as->lock);
+    const bool had = dead != NULL;
+    burrow_free_deferred(dead);
+    const u32 after = sa_data(p->as);
+    sa_drop(p);
+    TEST_ASSERT(r == FAULT_HANDLED && rc == 0 && had && paid > 0, "fixture: a touched shared mapping goes");
+    TEST_EXPECT_EQ(then, 0u, "nothing is paid for any more, though the memory is still to be freed");
+    TEST_EXPECT_EQ(after, 0u, "and the free takes no second refund");
+}
+
+// A space that dies as the payer of many Burrows leaves none of them naming it.
+void test_shared_anon_many_records_lapse(void) {
+    static struct Burrow *b[600];
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    u32 made = 0, named = 0;
+    for (; made < 600; made++) {
+        b[made] = burrow_create_anon_shared(PAGE_SIZE, p->as, true);
+        if (!b[made]) break;
+        named += burrow_payer_for_test(b[made]) == p->as;
+    }
+    sa_drop(p);
+    u32 left = 0;
+    for (u32 i = 0; i < made; i++) left += burrow_payer_for_test(b[i]) != NULL;
+    for (u32 i = 0; i < made && !left; i++) burrow_unref(b[i]);
+    TEST_ASSERT(made == 600 && named == 600, "fixture: 600 Burrows with one payer");
+    TEST_EXPECT_EQ(left, 0u, "it dies, and no record names it");
 }

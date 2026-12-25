@@ -258,6 +258,16 @@ static bool ll_protect(struct Proc *self, size_t pages) {
     return sys_burrow_detach_for_proc(self, (u64)va, pages * PAGE_SIZE) == 0 && made && changed;
 }
 
+static bool ll_fork_it(struct Proc *self, size_t pages) {
+    s64 va = sys_burrow_attach_lazy_for_proc(self, pages * PAGE_SIZE);
+    if (va <= 0 || !ll_touch(self, (u64)va, pages, PAGE_SIZE)) return false;
+    ll_fire();
+    struct AddrSpace *c = addrspace_clone(self->as, true);
+    ll_live_on(self);
+    if (c) addrspace_unref(c);
+    return sys_burrow_detach_for_proc(self, (u64)va, pages * PAGE_SIZE) == 0 && c;
+}
+
 static bool ll_map_over(struct Proc *self, size_t pages) {
     s64 va = sys_burrow_attach_lazy_for_proc(self, pages * PAGE_SIZE);
     if (va <= 0 || !ll_touch(self, (u64)va, pages, PAGE_SIZE)) return false;
@@ -400,6 +410,11 @@ void test_long_loops_protect(void) {
     TEST_ASSERT(err == NULL, err);
 }
 
+void test_long_loops_fork(void) {
+    static const struct ll_case c = { ll_fork_it, true };
+    const char *err = ll_judge(&c);
+    TEST_ASSERT(err == NULL, err);
+}
 void test_long_loops_map_over(void) {
     static const struct ll_case c = { ll_map_over, true };
     const char *err = ll_judge(&c);
@@ -544,6 +559,7 @@ static u64          g_ll_lo, g_ll_hi;
 static bool         g_ll_clean;      // the range was there whole at each pause, and gone at each gap
 static void       (*g_ll_beside)(u64 at);    // a sibling's turn: at each of them
 static bool         g_ll_did;
+static s64          g_ll_made;       // and what it was answered
 
 static bool ll_there(struct AddrSpace *as, u64 va) {
     struct Vma *v = vma_lookup_in(as, va);
@@ -717,19 +733,26 @@ void test_long_loops_map_over_in_one_step(void) {
 }
 
 // Many mappings are as long as many pages, and each has a Burrow that dies.
+// `n` mappings of a page side by side, which nothing merges, each with its Burrow: the
+// address of the first, or 0.
+static u64 ll_many(struct Proc *p, u32 n) {
+    s64 va = 0;
+    for (u32 i = 0; i < n; i++) {
+        s64 at = sys_burrow_reserve_for_proc(p, PAGE_SIZE, i % 2 ? BURROW_PROT_READ
+                                             : BURROW_PROT_READ | BURROW_PROT_WRITE, 0);
+        if (i == 0) va = at;
+        if (at <= 0 || at != va + (s64)(i * PAGE_SIZE)) return 0;
+    }
+    return (u64)va;
+}
+static u32 ll_data(const struct Proc *p) { return p->as->page_count - p->as->pgtable_pages; }
+
 void test_long_loops_many_mappings(void) {
     struct Proc *p = proc_alloc();
     TEST_ASSERT(p != NULL, "proc_alloc");
     u64 live = burrow_total_created() - burrow_total_destroyed();
-    s64 va = 0;
-    bool ok = true;
-    for (u32 i = 0; ok && i < 600; i++) {
-        s64 at = sys_burrow_reserve_for_proc(p, PAGE_SIZE, i % 2 ? BURROW_PROT_READ
-                                             : BURROW_PROT_READ | BURROW_PROT_WRITE, 0);
-        if (i == 0) va = at;
-        ok = at > 0 && at == va + (s64)(i * PAGE_SIZE);
-    }
-    ok = ok && ll_touch(p, (u64)va, 300, 2 * PAGE_SIZE);
+    u64 va = ll_many(p, 600);
+    bool ok = va && ll_touch(p, (u64)va, 300, 2 * PAGE_SIZE);
     u64 made = burrow_total_created() - burrow_total_destroyed() - live;
     s64 rc = ok ? ll_counted_detach(p, (u64)va, 600 * PAGE_SIZE) : -1;
     const u32 pauses = g_ll_pauses, gaps = g_ll_gaps, paid = p->as->page_count, maps = p->as->vma_count;
@@ -741,6 +764,89 @@ void test_long_loops_many_mappings(void) {
     TEST_ASSERT(pauses == 2 && gaps == 2, "256 of them in the hold, and the rest in two pieces");
     TEST_ASSERT(paid == 0 && maps == 0, "with nothing left to pay for");
     TEST_EXPECT_EQ(kept, 0ull, "and no Burrow");
+}
+
+// What leaves is counted nowhere, so a long unmap starts when nothing of another's does:
+// here a sibling fills 600 mappings and unmaps them while 88 of the first 600 are left.
+static u32 g_ll_most;
+static void ll_unmap_at_a_gap(u64 at) {
+    if (at) return;
+    u32 holding = 0;
+    for (struct vma_gone *g = g_ll_p->as->leaving; g; g = g->next) holding += g->leaving != NULL;
+    if (holding > g_ll_most) g_ll_most = holding;
+    if (g_ll_did) return;
+    g_ll_did = true;
+    u64 va = ll_many(g_ll_p, 600);
+    g_ll_made = va ? sys_burrow_detach_for_proc(g_ll_p, va, 600 * PAGE_SIZE) : -1;
+}
+void test_long_loops_one_leaves_at_a_time(void) {
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    u64 live = burrow_total_created() - burrow_total_destroyed();
+    u64 va = ll_many(p, 600);
+    g_ll_most   = 0;
+    g_ll_made   = -1;
+    g_ll_beside = ll_unmap_at_a_gap;
+    s64 rc = va ? ll_counted_detach(p, va, 600 * PAGE_SIZE) : -1;
+    const bool none = !p->as->leaving && !p->as->vmas;
+    ll_space_free(p);
+    TEST_ASSERT(va && rc == 0 && g_ll_made == 0, "fixture: 600 mappings go, and 600 more meanwhile");
+    TEST_EXPECT_EQ(g_ll_most, 1u, "the second unmap waited for the first's mappings");
+    TEST_ASSERT(none, "nothing is mapped or leaving");
+    TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
+}
+
+// Two calls give back at once and the one that began first ends first: only its own entry
+// goes, for the other's is on a stack that is still in use.
+void test_long_loops_the_older_ends_first(void) {
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    u64 va = ll_many(p, 1200);
+    struct vma_gone a, b;
+    int one = -1, two = -1;
+    bool first = false, second = false;
+    if (va) {
+        spin_lock(&p->as->lock);
+        one = vma_unmap_in(p->as, true, p, va, 600 * PAGE_SIZE, &a);
+        two = vma_unmap_in(p->as, true, p, va + 600 * PAGE_SIZE, 600 * PAGE_SIZE, &b);
+        spin_unlock(&p->as->lock);
+        first  = p->as->leaving == &b && b.next == &a;
+        burrow_gone_end(p->as, &a);
+        second = p->as->leaving == &b && !b.next && b.leaving;
+        burrow_gone_end(p->as, &b);
+    }
+    const bool none = !p->as->leaving;
+    ll_space_free(p);
+    TEST_ASSERT(va && one == 0 && two == 0 && first, "fixture: two unmaps of 600 mappings leave");
+    TEST_ASSERT(second, "after the first has ended the second is still known");
+    TEST_ASSERT(none, "and then nothing is");
+}
+
+// Every kind of memory may leave: a block paid for whole, shared memory, a guard, a file's
+// copy. What each cost comes back with it.
+void test_long_loops_kinds_that_leave(void) {
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    u64 live = burrow_total_created() - burrow_total_destroyed();
+    const u32 paid = ll_data(p);
+    u64 va = ll_many(p, 300), at = va + 300 * PAGE_SIZE;
+    bool ok = va && sys_burrow_attach_for_proc(p, 8 * PAGE_SIZE) == (s64)at;
+    ok = ok && sys_mmap_fixed_anon_core(p, at + 8 * PAGE_SIZE, 4 * PAGE_SIZE, VIV_PROT_READ | VIV_PROT_WRITE,
+                                        VMA_PROT_RW, true) == (s64)(at + 8 * PAGE_SIZE) &&
+         ll_touch(p, at + 8 * PAGE_SIZE, 4, PAGE_SIZE);
+    struct Vma *guard = vma_alloc_guard(at + 12 * PAGE_SIZE, at + 13 * PAGE_SIZE);
+    spin_lock(&p->as->lock);
+    ok = ok && guard && vma_insert_in(p->as, true, guard) == 0;
+    spin_unlock(&p->as->lock);
+    const u32 then = ll_data(p);
+    s64 rc = ok ? ll_counted_detach(p, va, 313 * PAGE_SIZE) : -1;
+    const u32 gaps = g_ll_gaps, after = ll_data(p);
+    const bool none = !p->as->vmas && p->as->vma_count == 0;
+    ll_space_free(p);
+    TEST_ASSERT(ok && then >= paid + 12, "fixture: 300 mappings, a block, shared memory and a guard");
+    TEST_ASSERT(rc == 0 && gaps == 1 && none, "256 go in the hold, the rest in a piece");
+    TEST_EXPECT_EQ(after, paid, "and every page they cost is back");
+    TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
 }
 
 // With no struct for a mapping a call that needs one is refused, and one that does not
@@ -796,7 +902,6 @@ void test_long_loops_refused_at_the_end(void) {
     TEST_EXPECT_EQ(short_of, 0, "control: short of it, the range goes");
 }
 
-static s64 g_ll_made;
 static void ll_shared_across_the_end(u64 at) {
     (void)at;
     if (g_ll_did) return;
@@ -969,6 +1074,34 @@ void test_long_loops_protect_in_one_step(void) {
     TEST_EXPECT_EQ(after, pages, "and the pages are all there");
 }
 
+// A sibling cuts a hole into the range while its leaves go: the call's one hold refuses
+// it, and no part of the range has changed.
+static void ll_hole_beside(struct AddrSpace *as, u64 at) {
+    (void)as; (void)at;
+    if (g_ll_did) return;
+    g_ll_did  = true;
+    g_ll_made = sys_burrow_detach_for_proc(g_ll_writes, g_ll_first + 300 * PAGE_SIZE, PAGE_SIZE);
+}
+void test_long_loops_protect_refused_late(void) {
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    s64 va = sys_burrow_attach_lazy_for_proc(p, 600 * PAGE_SIZE);
+    bool ok = va > 0 && ll_touch(p, (u64)va, 600, PAGE_SIZE);
+    g_ll_writes = p;
+    g_ll_first  = (u64)va;
+    g_ll_did    = false;
+    g_ll_made   = -1;
+    burrow_piece_pause_hook_for_test(ll_hole_beside);
+    s64 rc = ok ? sys_burrow_protect_for_proc(p, (u64)va, 600 * PAGE_SIZE, BURROW_PROT_READ, 0) : 0;
+    burrow_piece_pause_hook_for_test(NULL);
+    struct Vma *lo = vma_lookup(p, (u64)va), *hi = vma_lookup(p, (u64)va + 599 * PAGE_SIZE);
+    const bool as_it_was = lo && hi && lo->prot == VMA_PROT_RW && hi->prot == VMA_PROT_RW;
+    ll_space_free(p);
+    TEST_ASSERT(ok && g_ll_made == 0, "fixture: a hole while the leaves of 600 pages go");
+    TEST_ASSERT(rc < 0, "the call is refused");
+    TEST_ASSERT(as_it_was, "and both ends are as they were");
+}
+
 static s64 ll_fork(struct Proc *p, u64 va, u64 length) {
     (void)va; (void)length;
     g_ll_child = addrspace_clone(p->as, true);
@@ -988,6 +1121,10 @@ void test_long_loops_fork_pieces(void) {
     if (few == 0) addrspace_unref(g_ll_child);
     ok = ok && ll_touch(p, (u64)va, 600, PAGE_SIZE);
     const u32 tables = p->as->pgtable_pages;
+    ok = ok && ll_fork(p, 0, 0) == 0;       // nobody puts a leaf back: every table empties
+    const u32 tables_alone = p->as->pgtable_pages;
+    if (ok) addrspace_unref(g_ll_child);
+    ok = ok && ll_touch(p, (u64)va, 600, PAGE_SIZE);
     g_ll_writes = p;
     g_ll_first  = (u64)va;
     g_ll_wrote  = false;
@@ -1007,7 +1144,7 @@ void test_long_loops_fork_pieces(void) {
     TEST_ASSERT(rc == 0 && g_ll_clean && g_ll_wrote, "fixture: a sibling writes while 600 pages are forked");
     TEST_EXPECT_EQ(pauses, 2u, "their leaves went in three pieces");
     TEST_ASSERT(!writable, "the parent has no leaf left that lets a write through");
-    TEST_EXPECT_EQ(tables_then, tables, "but the tables they were in");
+    TEST_ASSERT(tables_alone == tables && tables_then == tables, "but the tables they were in");
     TEST_EXPECT_EQ(copied, 600u, "and the child has every page");
     TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
 }
@@ -1021,29 +1158,38 @@ static int ll_dev_close(struct Spoor *c) {
 }
 static struct Dev g_ll_closing_dev = { .dc = '?', .name = "says how it is closed", .close = ll_dev_close };
 
-// The last close of a Proc that dies on its way back to EL0, where interrupts are masked,
-// serves them all the same, and is a syscall body for the preemption. Both are as they
-// were when it ends.
+// The last closes of a Proc that dies on its way back to EL0, where interrupts are masked,
+// serve them all the same, and are a syscall body for the preemption: those of its handles
+// and those of its namespace. Both are as they were when they end.
 void test_long_loops_exit_close(void) {
     struct Thread *t = current_thread();
     bool ok = true, served = true, body = true, back = true;
-    for (u32 masked = 0; masked < 2; masked++) {
+    for (u32 i = 0; i < 4; i++) {
+        const bool masked = i & 1, mounts = i & 2;
         struct Proc *p = proc_alloc();
         struct Spoor *c = spoor_alloc(&g_ll_closing_dev);
-        ok = ok && p && c && handle_alloc(p, KOBJ_SPOOR, RIGHT_READ, c) >= 0;
+        ok = ok && p && c;
+        if (ok && mounts) {
+            p->territory = territory_alloc();
+            ok = p->territory != NULL;
+            if (ok) p->territory->root_spoor = c;
+        } else if (ok) {
+            ok = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ, c) >= 0;
+        }
         g_ll_close_served = g_ll_close_body = false;
         const u8 marker = t->in_syscall;
         if (ok) {
             if (masked) irq_mask_local();
-            proc_close_handles_at_exit_for_test(p);
-            back = back && irqs_masked() == (masked != 0) && t->in_syscall == marker;
+            if (mounts) proc_release_territory_at_exit_for_test(p);
+            else        proc_close_handles_at_exit_for_test(p);
+            back = back && irqs_masked() == masked && t->in_syscall == marker;
             if (masked) irq_unmask_local();
         }
         served = served && g_ll_close_served;
         body   = body && g_ll_close_body;
         if (p) ll_space_free(p);
     }
-    TEST_ASSERT(ok, "fixture: a Proc that holds a file");
+    TEST_ASSERT(ok, "fixture: a Proc that holds a file, by a handle and by its namespace");
     TEST_ASSERT(served, "interrupts are served while it closes");
     TEST_ASSERT(body, "and no switch comes but its own");
     TEST_ASSERT(back, "then all is as it was");
@@ -1081,5 +1227,46 @@ void test_long_loops_map_file_over(void) {
     TEST_ASSERT(pauses == 2 && gaps == 3, "what was there went in pieces");
     TEST_EXPECT_EQ((u32)last, 0x5Au, "the file's bytes are there");
     TEST_EXPECT_EQ(after, before, "and are all that is paid for");
+    TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
+}
+
+// The thread is found to be dying when the file has been copied and the leaves of what was
+// there go: the copy is given back, and what was there stays.
+static void ll_die_beside(struct AddrSpace *as, u64 at) {
+    (void)as; (void)at;
+    g_ll_armed = LL_DIE;
+    ll_fire();
+}
+static void ll_dying_file_child(void *arg) {
+    (void)arg;
+    struct Proc *self = current_thread()->proc;
+    struct Spoor *f = spoor_alloc(&g_ll_dev);
+    g_ll_size  = LL_DATA + 600 * (s64)PAGE_SIZE;
+    g_ll_armed = LL_NOTHING;
+    g_ll_fd    = f ? handle_alloc(self, KOBJ_SPOOR, RIGHT_READ, f) : -1;
+    s64 va = sys_burrow_attach_lazy_for_proc(self, 600 * PAGE_SIZE);
+    g_ll[0] = g_ll_fd >= 0 && va > 0 && ll_touch(self, (u64)va, 600, PAGE_SIZE);
+    if (g_ll[0]) {
+        struct Burrow *was = vma_lookup(self, (u64)va)->burrow;
+        const u32 paid = ll_data(self);
+        burrow_piece_pause_hook_for_test(ll_die_beside);
+        g_ll[1] = ll_map_file_fixed(self, (u64)va, 600 * PAGE_SIZE) == -(s64)T_E_IO;
+        burrow_piece_pause_hook_for_test(NULL);
+        ll_live_on(self);
+        struct Vma *v = vma_lookup(self, (u64)va);
+        g_ll[2] = v && v->burrow == was && ll_data(self) == paid;
+        g_ll[3] = ll_map_file_fixed(self, (u64)va, 600 * PAGE_SIZE) == va;
+    }
+    exits("ok");
+}
+void test_long_loops_dying_file_map(void) {
+    for (u32 i = 0; i < 6; i++) g_ll[i] = false;
+    u64 live = burrow_total_created() - burrow_total_destroyed();
+    int pid = rfork(RFPROC, ll_dying_file_child, NULL), st = -1;
+    int got = pid > 0 ? wait_pid_for(pid, 0, &st) : -1;
+    TEST_ASSERT(got == pid && st == 0 && g_ll[0], "fixture: a file, and 600 touched pages to map it over");
+    TEST_ASSERT(g_ll[1], "a thread that is to die does not map it");
+    TEST_ASSERT(g_ll[2], "what was there is there, and all that is paid for");
+    TEST_ASSERT(g_ll[3], "control: one that is not to die does");
     TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
 }

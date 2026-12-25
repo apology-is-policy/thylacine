@@ -975,10 +975,15 @@ bool burrow_payer_is(struct Burrow *v, const struct AddrSpace *as) {
 
 void burrow_payers_lapse(struct AddrSpace *as) {
     if (!as) return;
-    spin_lock(&g_payer_lock);
-    while (as->paid_burrows)
-        paid_unlink_locked(as->paid_burrows);   // the record keeps its count
-    spin_unlock(&g_payer_lock);
+    // In pieces, for every mint of the machine takes this lock. Nobody adds a record to a
+    // space whose last owner is gone; others may take theirs off meanwhile.
+    for (bool more = true; more; sched_loop_offer(SCHED_LOOP_STRIDE - 1u)) {
+        spin_lock(&g_payer_lock);
+        for (u32 i = 0; i < SCHED_LOOP_STRIDE && as->paid_burrows; i++)
+            paid_unlink_locked(as->paid_burrows);   // the record keeps its count
+        more = as->paid_burrows != NULL;
+        spin_unlock(&g_payer_lock);
+    }
 }
 
 // The free arms' half (FILE and ANON_SHARED): {h:0,m:0}, so no mint is in
@@ -1458,6 +1463,10 @@ struct Burrow *burrow_release_mapping_settled_deferred(struct Burrow *v,
     u32  refund  = settles ? burrow_charge_claim_locked(v, payer) : 0;
     if (whole && last) refund += (u32)burrow_backing_pages(v->size);
     spin_unlock(&v->lock);
+    // A payer's record goes back here too, like every other charge, and not with the free:
+    // that comes after the hold, and may be another call's to do (a fork's, a longer
+    // unmap's), while this one's caller finds the budget as its unmap left it.
+    if (should_free && v->payer_record) burrow_payer_release(v);
 
     if (out_refund) *out_refund = refund;
     return should_free ? v : NULL;
@@ -1519,14 +1528,12 @@ int burrow_map_in(struct AddrSpace *as, bool exempt, struct Burrow *v,
 }
 
 // DISTRO D-3b: burrow_map_fixed -- install `v` over [vaddr, vaddr+length),
-// replacing whatever is there. B-1a': the surgery is vma_replace_range_in (the
-// range detach, then the insert); this wrapper owns only the address
-// arithmetic (the same bounds burrow_map_in enforces). The PTE teardown that
-// used to run here FIRST -- unconditionally, so a refused surgery cost the
-// window a re-fault -- is the detach's own now, ordered after its refusals and
-// before its first release, which is the same hardware argument (a PTE resolves
-// without as->lock, so it must be gone before the page or mapping it justified)
-// with no wasted teardown.
+// replacing whatever is there. The surgery is vma_replace_gone_in (the range
+// detach, then the insert); this wrapper owns only the address arithmetic (the
+// same bounds burrow_map_in enforces). The last leaves go in the detach, after its
+// refusals and before its first release: a PTE resolves without as->lock, so it
+// must be gone before the page or mapping it justified. Those of a long window have
+// gone ahead (burrow_unmap_ahead), so a call refused here may cost it re-faults.
 int burrow_map_fixed(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length,
                      u32 prot, u64 burrow_offset, struct vma_gone *gone) {
     // F7 (re-audit round 3): mandatory -- a NULL would leak the replaced Burrows. Fail loud.
@@ -1888,11 +1895,16 @@ static bool leaves_ahead(struct AddrSpace *as, u64 at, u64 end, bool fork) {
     }
 }
 
-int burrow_leaves_ahead(struct Proc *p, u64 vaddr, u64 length) {
+int burrow_unmap_ahead(struct Proc *p, u64 vaddr, u64 length) {
     if (!p || !p->as) return -(int)T_E_INVAL;
-    spin_lock(&p->as->lock);
-    if (leaves_ahead(p->as, vaddr, vaddr + length, false)) return -(int)T_E_IO;
-    spin_unlock(&p->as->lock);
+    struct AddrSpace *as = p->as;
+    const u64 end = vaddr + length;
+    struct Vma *first;
+    spin_lock(&as->lock);
+    if (piece_end_in(as, vaddr, end, leaves_return, &first) >= end) return 0;
+    // What leaves is in no count of the space's. So a long unmap waits, by helping, until
+    // nothing of another's is left, and then takes its own in the same hold.
+    if (leaves_ahead(as, vaddr, end, false) || burrow_leaving_finish_in(as)) return -(int)T_E_IO;
     return 0;
 }
 
@@ -1956,12 +1968,11 @@ bool burrow_leaving_finish_in(struct AddrSpace *as) {
 }
 
 int burrow_detach_range(struct Proc *p, u64 vaddr, u64 length) {
-    if (!p || !p->as)                                       return -(int)T_E_INVAL;
+    int rc = burrow_unmap_ahead(p, vaddr, length);
+    if (rc != 0) return rc;
     struct AddrSpace *as = p->as;
     struct vma_gone gone;
-    spin_lock(&as->lock);
-    if (leaves_ahead(as, vaddr, vaddr + length, false))     return -(int)T_E_IO;
-    int rc = vma_unmap_in(as, proc_resource_exempt(p), p, vaddr, length, &gone);
+    rc = vma_unmap_in(as, proc_resource_exempt(p), p, vaddr, length, &gone);
     spin_unlock(&as->lock);
     burrow_gone_end(as, &gone);
     return rc;

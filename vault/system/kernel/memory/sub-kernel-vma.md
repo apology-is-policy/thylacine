@@ -191,7 +191,8 @@ mapping that the range only cuts leaves in part, as a mapping of its own. No add
 it any more. `vma_leaving_piece_in` gives it back, 256 pages at each call, and a page that
 is leaving counts as mapped for `NoOrphan` ([[spec-capacity]], `Unmap` and `ReleaseLeft`).
 With no struct for a part, that part is released in the hold (`long_loops.no_struct`). A
-shared-in mapping never leaves: its sharer's teardown finds it in the list or not at all.
+shared-in mapping never leaves: its sharer's teardown finds it in the list or not at all. Nor
+does a device window, whose claim another call may ask for next (`may_leave`).
 
 *Phase 1 decides every refusal and mutates nothing.* The shape first
 (`-T_E_INVAL`: a zero length, an unaligned base or length, a wrap, an end above
@@ -369,9 +370,12 @@ places set it:
   being mapped into (no type test: the record is the fact). `burrow_map_in`
   and `vma_replace_range_in` call it after `vma_alloc`.
 - `vma_payer_adopt_in`, under `as->lock`, runs when a space has become
-  the payer by a hand-over. It uninstalls every leaf of each of the space's
-  unflagged mappings of the Burrow, each refunded because the mapping is still
-  unflagged, and then flags them.
+  the payer by a hand-over. It counts the leaves of each of the space's unflagged
+  mappings of the Burrow (`mmu_count_user_range`), refunds them, and flags the mapping. The
+  leaves stay. Until 2026-12-25 it took them out, and looked for each mapping from the
+  list's head: a fault does this with interrupts masked, and a sharer that had cut its view
+  into 65,533 pieces kept its CPU for 5.3 s on a fast host (audit round 29, F1;
+  `shared_anon.hand_over_is_one_walk`).
 
 It is never derived onto an existing mapping: that mapping's leaves were
 charged, and their uninstall must refund them. A split piece copies it with
@@ -508,8 +512,8 @@ Burrow (D-4/D-5).
 A space can hold 65,536 mappings, so the drain lets go of the lock every 256 of them,
 frees what they left dead and offers the CPU (`sched_loop_offer`,
 [[sub-kernel-sched]]). Nobody adds a mapping to a space without an owner, and the list
-is whole at each of these points for the weft reaper, the one other caller that can
-come in (`long_loops.drain_of_mappings`).
+is whole at each of these points for the weft reaper and for a reader of
+`/proc/<pid>/maps`, which pins the space: the two callers that can come in (`long_loops.drain_of_mappings`).
 
 **The header does not say this, and the gap has widened.** `vma_insert_in`'s
 docblock still reads "Phase 5+ multi-thread Procs need a per-Proc lock around the

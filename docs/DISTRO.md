@@ -929,7 +929,7 @@ over shared kernel core; no native mmap API is added. **AMENDED (ARCH §6.5 "Dyn
   lock-across-sleep extinction, guest-constructible (the bypass FILE Burrow at
   `{h:0,m:1}`: >128-image-cache-fill + a 9P file mmap). This is the
   "fix-on-site-N stops you asking about site-N+1" trap. FIX = thread a deferred
-  Burrow out-param through `vma_replace_range_in` / `burrow_map_fixed_in` /
+  Burrow out-param through `vma_replace_range_in` / `burrow_map_fixed` /
   `burrow_map_fixed`; the exact-cover `vma_free(old)` becomes `vma_free_deferred`
   handed back to the two `MAP_FIXED` arms, which free it past the unlock (the F1
   pattern). Also F6 [P3]: `detach_one_locked`'s `out_free ? &tf : NULL` ternary
@@ -944,7 +944,7 @@ over shared kernel core; no native mmap API is added. **AMENDED (ARCH §6.5 "Dyn
   one-liners, both FIXED in the follow-up: **F7** -- the F5 plumbing tolerated a
   NULL `out_free` (a silent Burrow LEAK, strictly worse than F6's inline free it
   landed beside), made mandatory-extinct-on-NULL across `vma_replace_range_in` /
-  `burrow_map_fixed` / `burrow_map_fixed_in` (F6 parity); **F8** --
+  `burrow_map_fixed` (F6 parity); **F8** --
   `vma_replace_range_in` lacked the `BURROW_TYPE_CODE` refusal both detach paths
   enforce (a latent I-42 pair-lifetime bypass; pre-existing D-3b, unreachable today
   since MAP_FIXED is phenotype-only + CODE is native-only), added the one-line

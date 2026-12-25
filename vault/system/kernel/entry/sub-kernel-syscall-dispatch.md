@@ -2143,7 +2143,7 @@ a span past `EXEC_USER_BURROW_TOP` (`-T_E_NOMEM`); the W-to-RW promotion
 the shape, ACCES for a CODE alias or a cut shared-in mapping, NOMEM for
 headroom or slab) where they answered a flat ENOMEM. What was there goes as an unmap's
 range does ([[sub-kernel-burrow]]): its leaves ahead, itself in the hold that puts the new
-mapping in, and what it held given back after it (`burrow_leaves_ahead`,
+mapping in, and what it held given back after it (`burrow_unmap_ahead`,
 `burrow_map_fixed`, `burrow_gone_end`). A writable file arm that
 fails after its copy gives back the copy's footprint, pages and pagemap nodes
 (`mmap_eager_unwind`; `demand_page.eager_copy_charge_pairing` asks it of a

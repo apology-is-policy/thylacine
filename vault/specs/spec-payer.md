@@ -5,7 +5,7 @@ title: "payer.tla"
 models: [sub-kernel-burrow, sub-kernel-fault, sub-kernel-vma, sub-kernel-addrspace]
 pins: [inv-i7, inv-i32, inv-i44]
 cfgs:
-  - "payer.cfg -- clean, three spaces x two slots: RecordIsResidency + ChargeExact + NoFreedLeaf + PayerIsLive + DeadUntouched + LapseOnlyAtDeath; 15603 distinct states and 89443 generated, both pinned at the first TLC run (2026-11-14)"
+  - "payer.cfg -- clean, three spaces x two slots: RecordIsResidency + ChargeExact + NoFreedLeaf + PayerIsLive + DeadUntouched + LapseOnlyAtDeath; 15827 distinct states and 90131 generated, both pinned at the first TLC run (2026-11-14)"
   - "payer_buggy_handover_no_owed.cfg -- the faulter that takes over a lapsed record pays only the page it mints, not the residency its dead predecessor paid: ChargeExact"
   - "payer_buggy_no_adopt.cfg -- the new payer keeps its leaves charged, though its mint now pays every page (each such page paid twice): ChargeExact"
   - "payer_buggy_fork_copies_payer.cfg -- the child's mapping inherits the parent's payer flag, so its leaves are free and nobody pays them: ChargeExact"
@@ -66,5 +66,5 @@ brief:
 | `Charge(sp, s)` | the shared fault arm's miss: `burrow_mint_charge` under `g_payer_lock` (a lapsed record makes the faulter the payer, owed the residency), then `payer_adopt_if_due` ([[sub-kernel-fault]]) |
 | `Install(sp)` | `pagemap_install(.., NULL, ..)`: rc 1 means a peer won, so the loser frees its page and `burrow_mint_refund`s whoever pays now; the leaf is charged iff the mapping is not the payer's |
 | `Uninstall` / `Unmap` | `vma_uninstall_range_in`'s per-leaf refund for an unflagged mapping; the detach releases nothing for the type ([[sub-kernel-vma]]) |
-| `FreeOrKeep` | `burrow_free_internal`'s ANON_SHARED arm: `burrow_payer_release`, then `pagemap_destroy` ([[sub-kernel-burrow]]) |
+| `FreeOrKeep` | the last drop: `burrow_payer_release`, in the hold of the unmap that made it (or in `burrow_free_internal`'s arm), then `pagemap_destroy` ([[sub-kernel-burrow]]) |
 | `Die(sp)` | `addrspace_destroy`: `vma_drain_in`, then `burrow_payers_lapse` |

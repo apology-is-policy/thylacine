@@ -1064,20 +1064,28 @@ int burrow_dontneed(struct Proc *p, u64 vaddr, size_t length);
 // leaves of a long range go ahead in pieces, which nobody sees; then one hold decides,
 // and takes the whole range from its addresses (vma_unmap_in); then what it held is given
 // back in pieces. So a refused call changes nothing, and a sibling thread finds the range
-// mapped whole or not at all. The budget has every page back when the call returns.
+// mapped whole or not at all. The budget has every page back when the call returns; the
+// free of the last of them may still be under way, if another call took that over.
 //
 // The caller holds no lock and has checked that the range may go. Returns 0; the
 // detach's refusal; -T_E_IO for a thread that is to die, with nothing unmapped.
 int burrow_detach_range(struct Proc *p, u64 vaddr, u64 length);
 
 // The three steps of that, for a caller with more to do in the hold (a MAP_FIXED, which
-// is burrow_map_fixed in the middle). The first and the last are called with no lock
-// held, and the last is owed whatever the middle one answered.
-int  burrow_leaves_ahead(struct Proc *p, u64 vaddr, u64 length);
+// is burrow_map_fixed in the middle). The first and the last are called with no lock held.
+// The first answers 0 with as->lock held, for the hold that follows, or a refusal with it
+// free. The last is owed whatever the middle one answered.
+//
+// The first also bounds what is leaving, for that is in no count of the space's
+// (vma_count): an unmap of more than SCHED_LOOP_STRIDE pages or mappings starts when no
+// other's is left. So the mappings of a space number PROC_VMA_MAX, as many again while one
+// long unmap gives back, and a piece for each shorter one.
+int  burrow_unmap_ahead(struct Proc *p, u64 vaddr, u64 length);
 void burrow_gone_end(struct AddrSpace *as, struct vma_gone *gone);
 
 // Gives back what other calls' unmaps have taken and still hold, for a fork: the copy of
-// a Burrow takes every page in it, and one that is leaving would be the child's for life.
+// a Burrow takes every page in it, and one that is leaving would be the child's for life;
+// and for a long unmap (above).
 // Caller holds as->lock; it is let go between pieces, and held when nothing is leaving.
 // Others may go on unmapping for as long as they like, so a thread that is to die does not
 // wait for that: true, and then the lock is free.

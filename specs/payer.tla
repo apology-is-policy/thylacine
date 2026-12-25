@@ -180,12 +180,12 @@ Fork(p, c) ==
     /\ UNCHANGED <<leaf, inflight, resident, live, payer, record, paidonce, pc, frozen>>
 
 (* The adopt (vma_payer_adopt_in): a space that has just become the payer   *)
-(* turns its mappings into payer mappings -- each charged leaf uninstalled  *)
-(* and refunded -- before any leaf of its own is decided. Returns the new   *)
-(* <<leaf, flagged, pc>> for sp.                                            *)
+(* turns its mappings into payer mappings -- each charged leaf refunded, and *)
+(* left where it is -- before any leaf of its own is decided. Returns the    *)
+(* new <<leaf, flagged, pc>> for sp.                                         *)
 Adopt(sp, newpayer, l, f, c) ==
     IF newpayer = sp /\ ~f[sp] /\ ~BUGGY_NO_ADOPT
-    THEN <<[l EXCEPT ![sp] = {}],
+    THEN <<l,
            [f EXCEPT ![sp] = TRUE],
            [c EXCEPT ![sp] = @ - Cardinality(l[sp])]>>
     ELSE <<l, f, c>>

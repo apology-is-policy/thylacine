@@ -66,7 +66,8 @@ a caller-chosen address over whatever is there (the MAP_FIXED primitive; since B
 [[sub-kernel-vma]]'s range detach followed by an insert, so the wrapper owns
 only the address arithmetic and answers `-T_E_*`; the PTE teardown that used to
 run here unconditionally is the detach's own, after its refusals). It is the middle one
-of three steps: `burrow_leaves_ahead` before it and `burrow_gone_end` after it (below).
+of three steps: `burrow_unmap_ahead` before it, which returns with the lock held for it, and
+`burrow_gone_end` after it (below).
 `burrow_share_into(dst, v, vaddr, prot)` is the cross-Proc form.
 `burrow_decommit(p, vaddr, length)` releases the resident pages of lazy mappings
 without unmapping them -- since B-1a' across the pieces a protect cut, every
@@ -461,12 +462,17 @@ several spaces mid-mint at once), and a non-NULL `payer` has paid exactly
 - `burrow_mint_refund` takes back mints that did not end resident, from
   the record and from whoever pays now. A hand-over charged the new payer the
   whole record, so the refund always belongs to the current payer.
-- The FILE and ANON_SHARED free arms (`burrow_payer_release`) refund the
-  record whole to the current payer and unlink it.
+- `burrow_payer_release` refunds the record whole to the current payer and unlinks
+  it. The drop of the last mapping does that in its own hold
+  (`burrow_release_mapping_settled_deferred`, 2026-12-25), so the budget is right
+  before the memory is freed, whoever frees it
+  (`shared_anon.the_budget_is_back_in_the_hold`; audit round 29, F3). For any other
+  last drop the FILE and ANON_SHARED free arms do.
 - `burrow_payers_lapse` runs in `addrspace_destroy` after the drain
   ([[sub-kernel-addrspace]]). Every record still naming the dying space drops
   its payer and keeps its count, so the pointer never outlives the descriptor,
-  and the next mint hands the record over.
+  and the next mint hands the record over. It lets go of `g_payer_lock` after each
+  256 records, for every mint of the machine takes it (`shared_anon.many_records_lapse`).
 - `burrow_map_in` marks a fresh mapping into the payer's space as a payer
   mapping (`vma_payer_mark_fresh`, [[sub-kernel-vma]]).
 
@@ -1022,11 +1028,12 @@ is to die ends the call between two pieces with `-T_E_IO`
 `burrow_detach_range(p, vaddr, length)` is the unmap of `SYS_BURROW_DETACH` and the
 phenotype's `munmap`, for a range of any length. It has three steps.
 
-1. *The leaves go ahead* (`leaves_ahead`): those of all but the last piece, a piece at a
+1. *The leaves go ahead* (`burrow_unmap_ahead`, `leaves_ahead`): those of all but the last piece, a piece at a
    time with the lock free in between. Nobody sees that: a touch puts a leaf back, and the
    next step takes what it finds. Only leaves that a fault brings back go this way
    (`leaves_return`), so a shared-in mapping's stay (a waterhole's are all put in when it
-   is mapped), and a device's.
+   is mapped), and a device's. Then the call finishes what other calls' unmaps have
+   taken and not yet given back (`burrow_leaving_finish_in`), and the lock stays held.
 2. *One hold decides and takes the range* (`vma_unmap_in`, [[sub-kernel-vma]]): every
    refusal first, then the whole range from its addresses. It releases 256 pages at most.
    A mapping past that leaves the list with what it holds.
@@ -1035,19 +1042,31 @@ phenotype's `munmap`, for a range of any length. It has three steps.
    not return before.
 
 So a refused call changes nothing, a sibling finds the range mapped whole or not at all,
-and the budget has every page back when the call returns. A thread that is to die ends the
+and the budget has every page back when the call returns. (The free of the last of them may
+still be under way, if another call took that over.) A thread that is to die ends the
 call in the first step only, with nothing unmapped. The first form (2026-12-25, never on
 `main`) unmapped piece by piece, and what a sibling mapped meanwhile could have it refused
 after its first piece (audit round 28, F2).
 
-Two calls have to know of what is leaving. A fork copies whole Burrows, so it finishes it
+What leaves is in no count of the space's: `vma_count` falls when a mapping goes out of the
+list. That is why a long unmap finishes the others' first. It then takes its own in the
+same hold, so at most one call at a time has more than a piece still to give back, and a
+space has at most `PROC_VMA_MAX` mappings, as many again that leave, and 256 for each
+short unmap (`long_loops.one_leaves_at_a_time`). Before that rule each thread in an unmap
+could hold 65,280 of them, counted nowhere (audit round 29, F2). Two calls that give back at
+once are two entries in `AddrSpace.leaving`, and either may end first
+(`long_loops.the_older_ends_first`).
+
+Two more calls have to know of what is leaving. A fork copies whole Burrows, so it finishes it
 first (`burrow_leaving_finish_in`): a page on its way out would be the child's for life. A
 thread that is to die gives that wait up. The
 anonymous merge maps free slots of a live Burrow, so `burrow_lazy_extend` takes none that
 has more mappings than the list shows, and one with something leaving always has.
 
-A shared-in mapping's leaves are the one part that no piece cuts. They go in the hold, at
-most the shared budget's 32768: about 6 ms on the Pi, by the rate measured for a protect.
+Two parts no piece cuts, and they go in the hold. A shared-in mapping's leaves: at most the
+shared budget's 32768, about 6 ms on the Pi by the rate measured for a protect. And a device
+window (MMIO, DMA, host memory), its leaves and itself: only the holder of a hardware claim
+has one, and the claim is free when the call returns.
 
 `MAP_FIXED` is the same three steps with the new mapping put in during the second
 (`burrow_map_fixed`, `vma_replace_gone_in`), so there is no hole for a sibling's `mmap` to
@@ -1057,7 +1076,8 @@ copies ahead (`burrow_fork_leaves_ahead`; the tables stay, [[sub-kernel-addrspac
 copy is still one hold for any length: 6.7 ms for 256 MiB on the Pi, measured with no leaf
 in place.
 
-Tests: `long_loops.detach`, `.detach_pieces`, `.map_over`, `.map_over_in_one_step`,
+Tests: `long_loops.detach`, `.detach_pieces`, `.kinds_that_leave`, `.dying_file_map`,
+`.protect_refused_late`, `.map_over`, `.map_over_in_one_step`,
 `.many_mappings`, `.no_struct`, `.refused_at_the_end`, `.refused_by_a_sibling`,
 `.beside_what_leaves`, `.map_file_over`, `.fork_pieces`. The walk of the list is one per
 piece, `protect.range_walk_is_linear`. `tools/test-burrow-ranges.py` runs this file with

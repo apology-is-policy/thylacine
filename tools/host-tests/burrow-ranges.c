@@ -10,6 +10,9 @@
 //   - a refused call changed nothing, and so did a thread that died before its hold;
 //   - every page and its charge are given back once, and only what a mapping or an unmap
 //     in progress names is resident (NoOrphan);
+//   - shared memory is paid for by one space, and by a sharer for its leaves, through the
+//     payer's death; what is dead is paid for by nobody, even before it is freed;
+//   - one unmap at a time has more than a piece still to give back;
 //   - no leaf names a page that is gone, writes into a page that a fork shares, or admits
 //     more than its mapping;
 //   - alone, no hold of the lock takes more than a piece: 256 leaves, pages or mappings.
@@ -87,7 +90,11 @@ bool sched_loop_pause(size_t i) {
     if (g_may_die && rnd(8) == 0) g_dying = true;
     return g_dying;
 }
-void sched_loop_offer(size_t i) { (void)i; }
+static void look_at_records(void);
+void sched_loop_offer(size_t i) {
+    (void)i;
+    if (!g_locks) look_at_records();
+}
 bool thread_die_pending(struct Thread *t) {
     (void)t;
     if (g_may_die && rnd(8) == 0) g_dying = true;
@@ -221,7 +228,7 @@ void proc_shared_map_uncharge(struct Proc *p, u32 n) { addrspace_uncharge_shared
 
 // ---- The spaces, their leaves, and the shadow -----------------------------------------
 
-enum kind { NOTHING, LAZY, EAGER, SHARED };
+enum kind { NOTHING, LAZY, EAGER, SHARED, COMMON, GUARD };   // SHARED: lent; COMMON: a fork's too
 struct want { enum kind kind; u32 word; };      // what an address holds: the last word written
 struct leaf { struct page *page; bool writes; };
 
@@ -269,7 +276,34 @@ long mmu_uninstall_user_range_keep_tables(struct AddrSpace *as, u64 lo, u64 hi) 
     return mmu_uninstall_user_range(as, lo, hi);
 }
 
+long mmu_count_user_range(struct AddrSpace *as, u64 lo, u64 hi) {
+    const int s = space_of(as);
+    long n = 0;
+    for (u32 i = index_(lo); s >= 0 && i < WIN && addr(i) < hi; i++) n += g_leaf[s][i].page != NULL;
+    return n;
+}
+
+static enum kind kind_of(const struct Vma *v) {
+    if (!v->burrow)                     return GUARD;
+    if (v->flags & VMA_FLAG_SHARED_IN)  return SHARED;
+    switch (v->burrow->type) {
+    case BURROW_TYPE_ANON:        return EAGER;
+    case BURROW_TYPE_ANON_SHARED: return COMMON;
+    default:                      return LAZY;
+    }
+}
+
+// A space's list of what it pays for names nothing that is dead: at every offer of the CPU.
+static void look_at_records(void) {
+    for (int s = 0; s < SPACES; s++) {
+        if (!g_proc[s]) continue;
+        for (struct Burrow *b = g_proc[s]->as->paid_burrows; b; b = b->paid_next)
+            if (!b->handle_count && !b->mapping_count) FAIL("space %d pays for what is dead", s);
+    }
+}
+
 static struct page *page_at(const struct Vma *v, u64 va) {
+    if (!v->burrow) return NULL;
     const size_t slot = (size_t)((v->burrow_offset + (va - v->vaddr_start)) / PAGE_SIZE);
     return v->burrow->type == BURROW_TYPE_ANON ? v->burrow->pages + slot
                                                : pagemap_get(&v->burrow->pm, slot);
@@ -282,7 +316,7 @@ static bool seen(struct Burrow *b) {
     for (u32 i = 0; i < g_nseen; i++) if (g_seen[i] == b) return true;
     return false;
 }
-static void see(struct Burrow *b) { if (!seen(b)) g_seen[g_nseen++] = b; }
+static void see(struct Burrow *b) { if (b && !seen(b)) g_seen[g_nseen++] = b; }
 
 static void count_mapping(const struct Vma *v, const struct Burrow *b, u32 *resident, bool *whole) {
     if (v->burrow != b) return;
@@ -291,7 +325,7 @@ static void count_mapping(const struct Vma *v, const struct Burrow *b, u32 *resi
     for (u64 va = v->vaddr_start; va < v->vaddr_end; va += PAGE_SIZE) if (page_at(v, va)) (*resident)++;
 }
 
-static u32 look_at_mappings(int s, const char *when, u32 *shared_in) {
+static u32 look_at_mappings(int s, const char *when, u32 *shared_in, u32 *pays) {
     static bool covered[WIN];
     u32 n = 0;
     u64 end = 0;
@@ -301,9 +335,11 @@ static u32 look_at_mappings(int s, const char *when, u32 *shared_in) {
         if (v->next && v->next->prev != v)                          FAIL("%s: the list's links differ", when);
         end = v->vaddr_end;
         see(v->burrow);
-        const bool in = (v->flags & VMA_FLAG_SHARED_IN) != 0;
-        const enum kind kind = in ? SHARED : v->burrow->type == BURROW_TYPE_ANON ? EAGER : LAZY;
-        if (in) *shared_in += vma_shared_in_pages(v);
+        const enum kind kind = kind_of(v);
+        const bool pays_whole = (v->flags & VMA_FLAG_PAYER) != 0;
+        if (kind == SHARED) *shared_in += vma_shared_in_pages(v);
+        if (pays_whole && (kind != COMMON || !burrow_payer_is(v->burrow, g_proc[s]->as)))
+            FAIL("%s: space %d has a payer's mapping of what another pays", when, s);
         for (u64 va = v->vaddr_start; va < v->vaddr_end; va += PAGE_SIZE) {
             const u32 i = index_(va);
             const struct want *w = &g_want[s][i];
@@ -312,9 +348,10 @@ static u32 look_at_mappings(int s, const char *when, u32 *shared_in) {
             const u32 word = pg ? (u32)words(pg)[0] : 0;
             covered[i] = true;
             if (kind != w->kind) FAIL("%s: space %d page %u is of kind %d, not %d", when, s, i, kind, w->kind);
-            if (kind != SHARED && word != w->word)
+            if (kind != SHARED && kind != COMMON && word != w->word)
                 FAIL("%s: space %d page %u holds %x, not %x", when, s, i, word, w->word);
             if (!l->page) continue;
+            if (kind == COMMON && !pays_whole) (*pays)++;
             if (l->page != pg) FAIL("%s: space %d leaf %u names another page", when, s, i);
             if (!(v->prot & VMA_PROT_READ) || (l->writes && !(v->prot & VMA_PROT_WRITE)))
                 FAIL("%s: space %d leaf %u admits more than its mapping", when, s, i);
@@ -334,12 +371,22 @@ static void look(int s, const char *when) {
     struct AddrSpace *as = g_proc[s]->as;
     u32 shared_in = 0, pays = 0;
     g_nseen = 0;
-    const u32 n = look_at_mappings(s, when, &shared_in);
-    for (struct vma_gone *g = as->leaving; g; g = g->next)
+    const u32 n = look_at_mappings(s, when, &shared_in, &pays);
+    u32 longer = 0;
+    for (struct vma_gone *g = as->leaving; g; g = g->next) {
+        u32 left = 0;
         for (struct Vma *v = g->leaving; v; v = v->next) {
             if (v->flags & VMA_FLAG_SHARED_IN) FAIL("%s: a shared-in mapping leaves", when);
             see(v->burrow);
+            u32 pages = 0;
+            for (u64 va = v->vaddr_start; kind_of(v) == LAZY && va < v->vaddr_end; va += PAGE_SIZE)
+                pages += page_at(v, va) != NULL;
+            left += pages ? pages : 1u;
         }
+        longer += left > SCHED_LOOP_STRIDE;
+    }
+    if (longer > 1) FAIL("%s: %u long unmaps give back at once", when, longer);
+    for (struct Burrow *b = as->paid_burrows; b; b = b->paid_next) pays += b->payer_charge_pages;
     for (u32 k = 0; k < g_nseen; k++) {
         struct Burrow *b = g_seen[k];
         u32 resident = 0;
@@ -354,6 +401,7 @@ static void look(int s, const char *when) {
                      (u32)pagemap_resident(&b->pm), resident);
             continue;
         }
+        if (b->type != BURROW_TYPE_ANON) continue;
         if (whole) pays += (u32)burrow_backing_pages(b->size);
         if (b->charge_pages && b->charge_as_id == as->id) pays += b->charge_pages;
     }
@@ -372,7 +420,7 @@ static void look(int s, const char *when) {
 // ---- Calls in progress ----------------------------------------------------------------
 
 enum what { UNMAP, RELEASE, MAP_OVER, PROTECT, FORK };
-struct call { int space; enum what what; u64 lo, hi, at; bool taken; };
+struct call { int space; enum what what; u64 lo, hi, at; u32 leaving; bool taken; };
 static struct call g_call[2 * DEPTH];
 static int  g_depth;
 static bool g_alone;
@@ -380,8 +428,14 @@ static u64  g_calls, g_pauses, g_gaps, g_joins, g_forks, g_refused, g_died;
 
 static void any_call(void);
 
+static u32 unmaps_in(const struct AddrSpace *as) {
+    u32 n = 0;
+    for (struct vma_gone *g = as->leaving; g; g = g->next) n++;
+    return n;
+}
 static struct call *enter(int s, enum what what, u64 lo, u64 hi) {
-    g_call[g_depth] = (struct call){ .space = s, .what = what, .lo = lo, .hi = hi, .at = lo };
+    g_call[g_depth] = (struct call){ .space = s, .what = what, .lo = lo, .hi = hi, .at = lo,
+                                     .leaving = unmaps_in(g_proc[s]->as) };
     return &g_call[g_depth++];
 }
 static void leave(int rc) {
@@ -402,7 +456,8 @@ static void taken(struct call *c) {
 }
 
 // The lock is free: at a pause (`at`) the range is as it was, or released up to there; at a
-// gap (0) an unmap gives back what it took, and nothing of the range is there.
+// gap (0) an unmap gives back what it took, and nothing of the range is there, or it
+// helps another before its own hold, and all of it is.
 static void paused(struct AddrSpace *as, u64 at) {
     struct call *c = &g_call[g_depth - 1];
     if (g_locks)                  FAIL("a pause under a lock");
@@ -414,7 +469,9 @@ static void paused(struct AddrSpace *as, u64 at) {
         else                    c->at = at;
         g_pauses++;
     } else {
-        if (c->what == UNMAP)                             taken(c);
+        const bool its_own = unmaps_in(as) > c->leaving;
+        if (c->what == UNMAP && its_own)                  taken(c);
+        else if (c->taken && !its_own)                    FAIL("an unmap gives back what it no longer has");
         else if (c->what == RELEASE || c->what == PROTECT) FAIL("a call that takes nothing gives back");
         g_gaps++;
     }
@@ -487,14 +544,44 @@ static struct page *own_page(struct Burrow *b, size_t slot, struct page *shared,
     if (cow_page_put(shared)) free_pages(shared, 0);
     return pg;
 }
+// That of shared anonymous memory: the page through the record, its leaf by the sharer.
+static void adopt_if_due(struct AddrSpace *as, const struct Vma *v) {
+    if ((v->flags & VMA_FLAG_PAYER) || !burrow_payer_is(v->burrow, as)) return;
+    const long leaves = mmu_count_user_range(as, WIN_LO, WIN_HI);
+    vma_payer_adopt_in(as, v->burrow);
+    if (mmu_count_user_range(as, WIN_LO, WIN_HI) != leaves) FAIL("a hand-over took leaves out");
+}
+static void touch_common(int s, u32 i, const struct Vma *v, size_t slot) {
+    struct AddrSpace *as = g_proc[s]->as;
+    struct Burrow *b = v->burrow;
+    struct page *pg = pagemap_get(&b->pm, slot), *won = NULL;
+    if (!pg) {
+        if (!burrow_mint_charge(b, as, false, 1)) return;
+        adopt_if_due(as, v);
+        pg = alloc_user_pages(0, KP_ZERO, false);
+        const int rc = pg ? burrow_record_install(b, as, slot, pg, false, &won) : -1;
+        adopt_if_due(as, v);
+        if (rc != 0) {
+            if (pg) free_pages(pg, 0);
+            burrow_mint_refund(b, 1);
+            return;
+        }
+    }
+    adopt_if_due(as, v);
+    if (g_leaf[s][i].page) return;
+    if (!(v->flags & VMA_FLAG_PAYER) && !addrspace_charge_pages(as, 1, false)) return;
+    leaf_in(s, i, pg, (v->prot & VMA_PROT_WRITE) != 0);
+}
 static void touch(int s, u32 i, bool write) {
     struct Proc *p = g_proc[s];
     const u64 va = addr(i);
     spin_lock(&p->as->lock);
     struct Vma *v = vma_lookup(p, va);
     const bool may_write = v && (v->prot & VMA_PROT_WRITE);
-    if (v && (v->prot & VMA_PROT_READ) && (!write || may_write)) {
-        const size_t slot = (size_t)((v->burrow_offset + (va - v->vaddr_start)) / PAGE_SIZE);
+    const size_t slot = v ? (size_t)((v->burrow_offset + (va - v->vaddr_start)) / PAGE_SIZE) : 0;
+    if (v && (v->prot & VMA_PROT_READ) && kind_of(v) == COMMON) {
+        touch_common(s, i, v, slot);
+    } else if (v && (v->prot & VMA_PROT_READ) && (!write || may_write)) {
         const bool lazy = v->burrow->type == BURROW_TYPE_ANON_LAZY;
         struct page *pg = lazy ? fault_page(p->as, v->burrow, slot) : page_at(v, va);
         if (pg && lazy && write && pg->cow_share > 1) pg = own_page(v->burrow, slot, pg, s, i);
@@ -549,9 +636,8 @@ static void map_over(int s) {
     if (!b) return;
     struct call *c = enter(s, MAP_OVER, lo, hi);
     struct vma_gone gone = { 0 };
-    int rc = burrow_leaves_ahead(p, lo, hi - lo);
+    int rc = burrow_unmap_ahead(p, lo, hi - lo);
     if (rc == 0) {
-        spin_lock(&p->as->lock);
         rc = burrow_map_fixed(p, b, lo, hi - lo, VMA_PROT_RW, 0, &gone);
         if (rc == 0) vma_set_prot_max(vma_lookup(p, lo), VMA_PROT_RW);
         spin_unlock(&p->as->lock);
@@ -586,8 +672,7 @@ static bool busy(int s) {
     for (int i = 0; i < g_depth; i++) if (g_call[i].space == s) return true;
     return false;
 }
-static void fork_(int s) {
-    const int child = 1 + (int)rnd(SPACES - 1);
+static void fork_(int s, int child) {
     if (child == s || busy(child)) return;
     if (g_proc[child]) space_end(child);
     (void)enter(s, FORK, 0, USER_VA_TOP);
@@ -619,7 +704,7 @@ static void pin(int s) {
     const u32 q = rnd(PINS);
     if (g_pin[q].burrow) { unpin(q); return; }
     for (struct Vma *v = g_proc[s]->as->vmas; v; v = v->next) {
-        if (v->burrow->type != BURROW_TYPE_ANON || (v->flags & VMA_FLAG_SHARED_IN) || rnd(2)) continue;
+        if (kind_of(v) != EAGER || rnd(2)) continue;
         burrow_ref(v->burrow);
         g_pin[q].burrow = v->burrow;
         g_pin[q].space  = s;
@@ -637,6 +722,45 @@ static void share_in(int s) {
     if (mapped) want(s, va, va + length, SHARED);
 }
 
+static u64 common(int s, u32 pages) {
+    struct Proc *p = g_proc[s];
+    const u64 length = (u64)pages * PAGE_SIZE;
+    struct Burrow *b = burrow_create_anon_shared(length, p->as, false);
+    spin_lock(&p->as->lock);
+    const u64 va = b ? room(s, length) : 0;
+    const bool mapped = va && burrow_map(p, b, va, length, VMA_PROT_RW) == 0;
+    spin_unlock(&p->as->lock);
+    if (b) burrow_unref(b);
+    if (mapped) want(s, va, va + length, COMMON);
+    return mapped ? va : 0;
+}
+
+// A sharer outlives the payer: it has touched some of the memory and cut its view of it,
+// and the next page it makes hands the record over to it.
+static void heir(void) {
+    if (!g_proc[1] || busy(1) || busy(2)) return;
+    const u32 n = 2 + rnd(500);
+    const u64 va = common(1, n);
+    for (u32 i = 0; va && i < n; i += 1 + rnd(3)) touch(1, index_(va) + i, true);
+    fork_(1, 2);
+    if (!va || !g_proc[2]) return;
+    for (u32 i = 0; i < n; i += 1 + rnd(3)) touch(2, index_(va) + i, false);
+    for (u32 k = rnd(20); k > 0; k--) (void)burrow_protect(g_proc[2], va + rnd(n) * PAGE_SIZE, PAGE_SIZE, VMA_PROT_READ, false);
+    space_end(1);
+    for (u32 i = 0; i < n; i++) touch(2, index_(va) + i, true);
+}
+static void guard(int s, u32 pages) {
+    struct Proc *p = g_proc[s];
+    const u64 length = (u64)pages * PAGE_SIZE;
+    spin_lock(&p->as->lock);
+    const u64 va = room(s, length);
+    struct Vma *v = va ? vma_alloc_guard(va, va + length) : NULL;
+    const bool mapped = v && vma_insert_in(p->as, false, v) == 0;
+    if (v && !mapped) vma_free(v);
+    spin_unlock(&p->as->lock);
+    if (mapped) want(s, va, va + length, GUARD);
+}
+
 // Many mappings of a page, with nothing in half of them: a piece counts mappings too.
 static void many(int s) {
     for (u32 k = 100 + rnd(300); k > 0; k--) {
@@ -649,7 +773,7 @@ static void any_call(void) {
     int s = g_depth && rnd(4) ? g_call[g_depth - 1].space : (int)rnd(SPACES);
     if (!g_proc[s]) s = 0;
     g_calls++;
-    switch (rnd(17)) {
+    switch (rnd(20)) {
     case 0: case 1: case 2:
         (void)reserve(s, rnd(3) ? 1 + rnd(rnd(2) ? 900 : 30) : 256, rnd(5) ? VMA_PROT_RW : VMA_PROT_READ);
         break;
@@ -667,8 +791,11 @@ static void any_call(void) {
     case 12: protect(s); break;
     case 13: pin(s); break;
     case 14: if (rnd(2)) share_in(s); break;
-    case 15: if (rnd(3) == 0) fork_(s); break;
+    case 15: if (g_depth || rnd(3) == 0) fork_(s, 1 + (int)rnd(SPACES - 1)); break;
     case 16: if (rnd(4) == 0) many(s); break;
+    case 17: (void)common(s, 1 + rnd(rnd(2) ? 600 : 12)); break;
+    case 19: if (rnd(3) == 0) heir(); break;
+    case 18: if (rnd(3) == 0) guard(s, 1 + rnd(6)); break;
     }
     for (int k = 0; k < SPACES; k++) if (g_proc[k]) look(k, "after a call");
 }

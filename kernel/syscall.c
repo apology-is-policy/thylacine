@@ -8324,9 +8324,8 @@ static s64 mmap_fixed_file_body(struct Proc *p, struct Spoor *sp, u64 addr,
     // that dead Burrow back via `gone` instead of freeing it under as->lock;
     // we free it here, past the unlock (the F1 deferred-free pattern).
     struct vma_gone gone = { 0 };
-    int rc = burrow_leaves_ahead(p, addr, length);
-    if (rc == 0) {
-        spin_lock(&p->as->lock);
+    int rc = burrow_unmap_ahead(p, addr, length);
+    if (rc == 0) {                                   // and as->lock is held
         rc = burrow_map_fixed(p, b, addr, (size_t)length, prot, /*offset=*/0, &gone);
         spin_unlock(&p->as->lock);
         burrow_gone_end(p->as, &gone);
@@ -8372,9 +8371,8 @@ s64 sys_mmap_fixed_anon_core(struct Proc *p, u64 addr, u64 length_raw, u32 pr,
     // (the old VMA at `addr` need not be anon), so the replaced Burrows are
     // deferred and freed past the unlock exactly as the file arm does.
     struct vma_gone gone = { 0 };
-    int rc = burrow_leaves_ahead(p, addr, length);
-    if (rc == 0) {
-        spin_lock(&p->as->lock);
+    int rc = burrow_unmap_ahead(p, addr, length);
+    if (rc == 0) {                                   // and as->lock is held
         rc = burrow_map_fixed(p, b, addr, (size_t)length, prot, /*offset=*/0, &gone);
         if (rc == 0) {
             // B-1a: an anonymous mint's ceiling is RW whatever prot it starts at --

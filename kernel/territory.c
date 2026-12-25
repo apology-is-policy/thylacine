@@ -47,6 +47,7 @@
 #include <thylacine/extinction.h>
 #include <thylacine/path.h>
 #include <thylacine/spoor.h>
+#include <thylacine/sched.h>
 #include <thylacine/territory.h>
 #include <thylacine/types.h>
 #include <thylacine/visibility.h>
@@ -598,7 +599,7 @@ static void territory_release_contents(struct Territory *p) {
     p->dot_path = NULL;
     spin_unlock(&p->dot_lock);
 
-    while (m) {
+    for (size_t i = 0; m; i++) {
         struct PgrpMount *prev = m->tprev;
         // #66 (I-33): drop the entry's mount-point name ref (the matched
         // counterpart to the path_ref at mount()/clone). path_unref is
@@ -607,6 +608,7 @@ static void territory_release_contents(struct Territory *p) {
         spoor_clunk(m->source);
         kmem_cache_free(g_mount_cache, m);
         m = prev;
+        sched_loop_offer(i);
     }
     while (heads) {
         struct PgrpMhead *next = heads->hnext;

@@ -680,7 +680,7 @@ carry it), `capacity.pool_refuses_users_keeps_tcb` (with the pool parked at K
 pages a user Proc far below its own budget is refused at exactly K, the TCB is
 not, every charge returns), `capacity.death_returns_charges_to_pool` (a Proc
 dying with pages, nodes and an eager region returns all of it) and
-`capacity.replace_window_releases_orphans` (through `burrow_map_fixed_in`).
+`capacity.replace_window_releases_orphans` (through `burrow_map_fixed`).
 `test_resource.c`'s cap tests run on a NARROWED budget (`proc_alloc_in(NULL,
 4096)`) because the default is now a figure every live space draws on, and its
 spawn-resolve test exercises the raise from a narrowed parent -- the only

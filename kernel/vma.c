@@ -501,7 +501,8 @@ void vma_remove_in(struct AddrSpace *as, struct Vma *v) {
     v->next = NULL;
     v->prev = NULL;
 
-    // I-32: a removed VMA frees its slab slot -> uncharge the live-VMA count (pairs
+    // I-32: out of the list, so out of the live-VMA count, though a long unmap may
+    // free its slab slot later (burrow_unmap_ahead bounds those) (pairs
     // with the charge in vma_insert_in). Under as->lock (every vma_remove_in caller
     // holds it: detach / share teardown; vma_drain at proc_free is single-threaded).
     // Clamp-safe.
@@ -639,6 +640,23 @@ static void dead_add(struct Burrow **dead, struct Burrow *b) {
     *dead = b;
 }
 
+// Whether v's end may come after the hold that takes it from the list. Memory and a guard
+// may; a device window may not, whose claim another call could ask for next, nor what
+// another space's teardown looks for in the list.
+static bool may_leave(const struct Vma *v) {
+    if (v->flags & VMA_FLAG_SHARED_IN) return false;
+    if (!v->burrow)                    return true;
+    switch (v->burrow->type) {
+    case BURROW_TYPE_ANON:
+    case BURROW_TYPE_ANON_LAZY:
+    case BURROW_TYPE_ANON_SHARED:
+    case BURROW_TYPE_FILE:
+        return true;
+    default:
+        return false;
+    }
+}
+
 static void leave(struct vma_gone *gone, struct Vma *v) {
     v->next       = gone->leaving;
     gone->leaving = v;
@@ -684,7 +702,7 @@ static int detach_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
             cost = held < span ? held : span;
             if (cost == 0) cost = 1;
         }
-        bool leaves = !at_once && !shared_in && cost > left && (whole || lazy);
+        bool leaves = !at_once && cost > left && (whole || lazy) && may_leave(v);
         if (leaves && !whole) {
             struct Vma *part = vma_alloc(lo, hi, v->prot, b, v->burrow_offset + (lo - v->vaddr_start));
             if (part) {
@@ -909,21 +927,24 @@ bool vma_range_is_mapped_in(struct AddrSpace *as, u64 lo, u64 hi) {
     return false;                                     // a gap at the tail
 }
 
+// The refund of `n` leaves of v's that the fault charged one by one: a FILE mapping's
+// (audit F8) and a shared anonymous one's (votes 117 + 119), each unless it is the
+// payer's mapping, whose mints paid instead.
+static void leaves_refund(struct AddrSpace *as, const struct Vma *v, long n) {
+    if (n <= 0 || !v->burrow || (v->flags & VMA_FLAG_PAYER)) return;
+    if (v->burrow->type == BURROW_TYPE_FILE)
+        addrspace_uncharge_file(as, (u32)n);
+    else if (v->burrow->type == BURROW_TYPE_ANON_SHARED)
+        addrspace_uncharge_pages(as, (u32)n);
+}
+
 long vma_uninstall_one_in(struct AddrSpace *as, const struct Vma *v, u64 lo, u64 hi) {
     u64 a = v->vaddr_start > lo ? v->vaddr_start : lo;
     u64 b = v->vaddr_end   < hi ? v->vaddr_end   : hi;
     if (a >= b) return 0;
     long n = mmu_uninstall_user_range(as, a, b);
     if (n <= 0) return 0;
-    // The leaves the fault charged per leaf, refunded per leaf: a FILE
-    // mapping's (audit F8) and a shared anonymous one's (votes 117 + 119),
-    // each unless it is the payer's mapping, whose mints paid instead.
-    if (v->burrow && !(v->flags & VMA_FLAG_PAYER)) {
-        if (v->burrow->type == BURROW_TYPE_FILE)
-            addrspace_uncharge_file(as, (u32)n);
-        else if (v->burrow->type == BURROW_TYPE_ANON_SHARED)
-            addrspace_uncharge_pages(as, (u32)n);
-    }
+    leaves_refund(as, v, n);
     return n;
 }
 
@@ -944,9 +965,10 @@ void vma_payer_mark_fresh(struct AddrSpace *as, struct Vma *v) {
 void vma_payer_adopt_in(struct AddrSpace *as, struct Burrow *b) {
     for (struct Vma *v = as->vmas; v; v = v->next) {
         if (v->burrow != b || (v->flags & VMA_FLAG_PAYER)) continue;
-        // Unflagged, so the uninstall refunds each leaf it clears; the space
-        // re-faults them as payer leaves, which the mint has paid for.
-        (void)vma_uninstall_range_in(as, v->vaddr_start, v->vaddr_end);
+        // Its leaves stay, and are the payer's from here on, which the mint has paid
+        // for. A fault runs this with interrupts masked, over as many pieces as the
+        // program cut: so no leaf is taken out, and no walk starts from the head again.
+        leaves_refund(as, v, mmu_count_user_range(as, v->vaddr_start, v->vaddr_end));
         v->flags |= VMA_FLAG_PAYER;
     }
 }
