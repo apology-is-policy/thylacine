@@ -121,7 +121,8 @@ holds one ready fid, the one ptyfs's budget of seven per pts counts
 pts slave whose ready file will not open falls back to polling fd 0, where no
 timeout ever lapses, and kaua says so on the diagnostic UART.
 
-**The read on a pts does not wait** (`P9_DATA_NOWAIT`; 2026-12-25, S29-484). A key makes the
+**The read on a pts does not wait** (`source::take_byte`, `P9_DATA_NOWAIT`; 2026-12-25, S29-484), the
+launch probe's neither. A key makes the
 terminal ready for everybody who polls it, so a program behind the shell wakes for the shell's
 key. Its read stops it there ([[sub-kernel-syscall-abi]], PTY-DESIGN 4.2), and after `fg` the key is
 gone: `Byte::Gone`, and the program waits as before, with its timeout and its terminal's size. A

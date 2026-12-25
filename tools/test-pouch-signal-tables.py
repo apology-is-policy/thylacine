@@ -18,28 +18,6 @@ MUTANTS = {   # one row out of each table, and one that names another signal
     'no-handler-for-the-signal': (ACT, ' && sig != SIGTTIN)', ')'),
     'another-row-of-the-take-word': (HDR, 'TTY_TTIN  (1ull << 21)', 'TTY_TTIN  (1ull << 22)'),
 }
-HARNESS = r'''
-int main(void)
-{
-    int bad = 0;
-    for (int sig = 1; sig < 32; sig++) {
-        const char *name = 0;
-        if (__pouch_sig_to_note(sig, &name) != 0) continue;
-        printf("note %s\n", name);
-        if (__pouch_note_to_sig(name) != sig) { printf("BAD %s: the note names signal %d, not %d\n", name, __pouch_note_to_sig(name), sig); bad = 1; }
-        if (sig == SIGKILL) continue;    /* neither masked nor waited for */
-        sigset_t one, out;
-        sigemptyset(&one);
-        sigaddset(&one, sig);
-        __pouch_note_to_sigset(__pouch_sigset_to_note(&one), &out);
-        if (sigismember(&out, sig) != 1) { printf("BAD %s: lost through the mask\n", name); bad = 1; }
-        __pouch_take_to_sigset(__pouch_sigset_to_take(&one), &out);
-        for (int o = 1; o < 32; o++)
-            if ((sigismember(&out, o) == 1) != (o == sig)) { printf("BAD %s: the take word turns signal %d\n", name, o); bad = 1; }
-    }
-    return bad;
-}
-'''
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('musl', type=Path, help='musl with the Pouch series applied')
 p.add_argument('output', type=Path, help='a new directory')
@@ -65,7 +43,8 @@ bodies = [function(n) for n in names]
 defines = re.findall(r'^#define POUCH_NOTE_(?:BIT_|TAKE_|NAME_MAX)\w* .*$', text[HDR], re.M)
 c = a.output/'tables.c'
 c.write_text('#include <signal.h>\n#include <stdint.h>\n#include <stdio.h>\n#define hidden static\n' + '\n'.join(defines) + '\n'
-             + ''.join(b[:b.index('\n{')]+';\n' for b in bodies) + '\n'.join(bodies) + HARNESS)
+             + ''.join(b[:b.index('\n{')]+';\n' for b in bodies) + '\n'.join(bodies)
+             + (root/'tools/host-tests/pouch-signal-tables.c').read_text())
 exe = a.output/'pouch-signal-tables'
 subprocess.run([a.cc, '-std=gnu11', '-Wall', '-Wextra', str(c), '-o', str(exe)], check=True)
 run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)

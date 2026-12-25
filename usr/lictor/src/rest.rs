@@ -15,6 +15,12 @@ pub const PACE_MS: i32 = 10;
 /// the synchronous wait looks for at the same pace.
 pub const CHAIN_MS: i32 = 100;
 
+/// Milliseconds to a look that is due in `due_ms` and that the next pass may be unable to
+/// take (`can` false): whatever keeps it from that ends on a clock of its own.
+pub fn look(due_ms: u64, can: bool) -> u64 {
+    if can { due_ms } else { due_ms.max(PACE_MS as u64) }
+}
+
 /// What a pass leaves that no poll entry reports.
 #[derive(Clone, Copy, Debug)]
 pub struct Left {
@@ -97,6 +103,18 @@ mod tests {
             }
             assert_eq!(left.sleep_ms(), soonest, "{left:?}");
         }
+    }
+
+    /// An episode can last ninety seconds, and the look that fell due in its first one
+    /// waits for its end.
+    #[test]
+    fn a_look_that_cannot_be_taken_yet_keeps_no_faster_a_clock_than_its_reason() {
+        for due in [0, 1, 9] {
+            let episode = Left { episode: true, look_ms: Some(look(due, false)), ..REST };
+            assert_eq!(episode.sleep_ms(), PACE_MS);
+            assert_eq!(look(due, true), due);
+        }
+        assert_eq!(look(700, false), 700);
     }
 
     #[test]

@@ -355,7 +355,7 @@ impl Driver for Lictor {
                 debts: self.device.owes(),
                 stalled: gpu.lane_stalled(),
                 chains: gpu.fenced_in_flight() > 0,
-                look_ms: self.device.leftover_look(),
+                look_ms: self.device.leftover_look(normal && gap.as_ref().is_none_or(|g| g.retired)),
                 levers: self.device.levers(),
             };
             let sleep_ms = left.sleep_ms();

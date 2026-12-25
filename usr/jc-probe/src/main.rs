@@ -529,10 +529,11 @@ fn cat_answers(d: &mut Driver, line: &[u8], leg: &str) -> bool {
     d.send(line, leg) && d.send(b"\r", leg) && d.read_until(m, line, 2, leg)
 }
 
-/// End-of-input ends the `cat` in front, and ut has the terminal again.
+/// `^C` ends the `cat` in front, and ut has the terminal again. (A pts has no key for
+/// the end of input.)
 fn cat_ends(d: &mut Driver, shell_fg: i64, leg: &str) -> bool {
     let m = d.mark();
-    d.send(&[0x04], leg)
+    d.send(&[0x03], leg)
         && d.read_until(m, PROMPT, 1, leg)
         && await_terminal(d.mfd, shell_fg, false, leg)
 }
@@ -792,7 +793,7 @@ fn run() -> i64 {
         || !d.send(b"fg\r", "ahead-fg")
         || !await_handoff(d.mfd, shell_fg, "ahead-fg")
         || !cat_answers(&mut d, b"thirdline", "ahead-third")
-        || !cat_ends(&mut d, shell_fg, "ahead-eof")
+        || !cat_ends(&mut d, shell_fg, "ahead-end")
     {
         return 17;
     }
@@ -817,7 +818,7 @@ fn run() -> i64 {
         || !d.send(b"fg\r", "ttin-fg")
         || !await_handoff(d.mfd, shell_fg, "ttin-fg")
         || !cat_answers(&mut d, b"fourthline", "ttin-fourth")
-        || !cat_ends(&mut d, shell_fg, "ttin-eof")
+        || !cat_ends(&mut d, shell_fg, "ttin-end")
     {
         return 18;
     }

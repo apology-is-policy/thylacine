@@ -832,7 +832,8 @@ struct Waited {
 /// keyboard-immune. `child_exit` is swallowed (the WNOHANG sweep is the reap
 /// ground truth; consuming it clears POLLIN so the next poll genuinely
 /// parks); other notes defer to the post-command drain. A stop posts no note:
-/// the poll's own timeout is what finds one. DEGRADES to the
+/// the poll's own timeout is what finds one. A stopped pipeline is stopped for
+/// each of its elements, also for one that caught the note and runs on. DEGRADES to the
 /// plain blocking by-pid wait when no note queue is open (host tests / the
 /// bare-spawn boot check -- no console, so no `^C` can arrive). An
 /// already-reaped / vanished pid counts as ended (never spins).
@@ -846,8 +847,11 @@ fn wait_pids_reaping(env: &mut Env, pids: &[i32]) -> Waited {
                 continue;
             }
             let mut news = job_pid_news(env, pid, T_WAIT_WNOHANG);
-            while !has_notes && matches!(news, PidNews::Running) {
+            while !has_notes && matches!(news, PidNews::Running) && env.jobs().job_stop_of_pid(pid) == 0 {
                 news = job_pid_news(env, pid, 0); // comes back for a continue too
+            }
+            if let (PidNews::Running, sig @ 1..) = (&news, env.jobs().job_stop_of_pid(pid)) {
+                news = PidNews::Stopped(sig);
             }
             match news {
                 PidNews::Ended(st) => ends[i] = Some(st),
@@ -1047,6 +1051,8 @@ fn bi_bg(env: &mut Env, args: &[String]) -> EvalResult<StatementFlow> {
     if args.len() > 1 {
         return fail(env, "bg: too many arguments".to_string(), 1);
     }
+    // It may have stopped since the last prompt, at its first read of the terminal.
+    reap_background(env);
     let spec = match resolve_target_job(env, args.first().map(|s| s.as_str()), "bg") {
         Ok(s) => s,
         Err(m) => return fail(env, m, 1),
@@ -1131,7 +1137,8 @@ fn bi_wait(env: &mut Env, args: &[String]) -> EvalResult<StatementFlow> {
 /// `kill {%N | pid} [note]` -- post a note to a job's element pids or to a
 /// single pid. The default note is `term`, the catchable terminate request
 /// (POSIX `kill`'s SIGTERM); `interrupt` is Ctrl-C's note and `kill` the
-/// non-catchable force. `snare:*` is kernel-synthetic-only.
+/// non-catchable force. `snare:*` is kernel-synthetic-only. A stopped job takes no
+/// note but `kill` until it runs, so `term` to one also continues it (bash).
 fn bi_kill(env: &mut Env, args: &[String]) -> EvalResult<StatementFlow> {
     if args.is_empty() || args.len() > 2 {
         return fail(
@@ -1145,6 +1152,7 @@ fn bi_kill(env: &mut Env, args: &[String]) -> EvalResult<StatementFlow> {
     if name.starts_with("snare:") {
         return fail(env, "kill: snare:* notes are kernel-reserved".to_string(), 1);
     }
+    let mut job = None;
     let pids = if target.starts_with('%') {
         let spec = match resolve_jobspec(env, target) {
             Ok(s) => s,
@@ -1154,6 +1162,7 @@ fn bi_kill(env: &mut Env, args: &[String]) -> EvalResult<StatementFlow> {
                 return fail(env, s, 1);
             }
         };
+        job = Some(spec);
         env.jobs().spec_pids(spec).unwrap_or_default()
     } else {
         match target.parse::<i32>() {
@@ -1174,6 +1183,16 @@ fn bi_kill(env: &mut Env, args: &[String]) -> EvalResult<StatementFlow> {
         if let Err(e) = notes::send(NoteTarget::Pid(pid), name) {
             if first_err.is_none() {
                 first_err = Some(kill_refusal(pid, name, e));
+            }
+        }
+    }
+    if let (Some(spec), "term", Some(_)) = (job, name, env.job_control) {
+        reap_background(env);
+        if env.jobs().is_stopped(spec) {
+            if let Some(pgid) = env.jobs().pgid_of(spec).filter(|&g| g != 0) {
+                env.jobs_mut().set_stopped(spec, 0);
+                // SAFETY: the SYS_TTY_CONT wrapper on fd 0, the shell's terminal.
+                let _ = unsafe { libthyla_rs::t_tty_cont(0, pgid) };
             }
         }
     }

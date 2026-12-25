@@ -78,6 +78,10 @@ pub struct JobControlState {
     /// The shell's own process group (== its pid after `setsid`). The
     /// terminal is restored to this group after every foreground job.
     pub own_pgid: u64,
+    /// The group that had the terminal when a nested shell made its own; the shell
+    /// gives it back as it leaves. None for a session's first shell, and for one that
+    /// was born into a group of its own, whose parent takes the terminal back itself.
+    pub found_pgid: Option<u64>,
     /// The pts index `N` (from the fd-0 qid decode) -- diagnostic only;
     /// every tty syscall goes through fd 0 itself.
     pub pts_n: u32,

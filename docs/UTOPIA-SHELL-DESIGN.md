@@ -646,10 +646,14 @@ sketch above, toward the bash standard the shell emulates):
   S-2 registered `term` (`docs/ERRORS.md`), the terminate request §9.1 meant, so
   a job ended by `kill %N` reads `$status` 143. `interrupt` stays the catchable
   Ctrl-C analogue (the note the shell's own Ctrl-C path delivers at U-7c);
-  `kill` is the non-catchable force. Syntax: `kill {%N | pid} [note]`.
+  `kill` is the non-catchable force. Syntax: `kill {%N | pid} [note]`. A stopped
+  job takes no `term` until it runs, so `kill %N` also continues it, as bash does.
 - **A stopped job** is continued by `fg` (with the terminal) and by `bg`
-  (without it); `bg` of one that runs says so. One stopped element of a pipeline
-  makes the job stopped, since the others wait for it.
+  (without it); `bg` of one that runs says so, after a look at what has stopped
+  since the last prompt. One stopped element of a pipeline makes the job stopped,
+  since the others wait for it, and ends a `wait` for all of them.
+- **A nested shell** gives the terminal back, as it leaves, to the group that had
+  it: its own is then empty, and every reader would be in the background.
 - **`wait` ends at a stop** (2026-12-25): the job cannot finish until this shell
   continues it. `$status` is 128 + the signal, for `wait` with no argument too, so
   that 0 means that every job has finished. bash answers 0 there.

@@ -263,6 +263,16 @@ impl JobTable {
             .map_or(0, |p| p.stop)
     }
 
+    /// The signal that stopped the job `pid` is in, though `pid` itself may run: one
+    /// element that reads its own notes keeps going, and has nobody to go on with.
+    #[must_use]
+    pub fn job_stop_of_pid(&self, pid: i32) -> i32 {
+        self.jobs
+            .iter()
+            .find(|j| j.pids.iter().any(|p| p.pid == pid && !p.reaped))
+            .map_or(0, Job::stop_signal)
+    }
+
     /// The status `pid` was reaped with, if the table saw that.
     #[must_use]
     pub fn reaped_status(&self, pid: i32) -> Option<i32> {
@@ -663,6 +673,21 @@ mod tests {
         t.mark_continued(11);
         assert!(!t.is_stopped(1));
         assert!(t.take_notifications().is_empty());
+    }
+
+    #[test]
+    fn a_job_is_stopped_for_each_of_its_elements() {
+        let mut t = JobTable::new();
+        t.add(vec![10, 11], "cat | ut".to_string());
+        t.add(vec![12], "sleep 9".to_string());
+        assert_eq!(t.job_stop_of_pid(11), 0);
+        t.mark_stopped(10, 21);
+        assert_eq!((t.stop_signal_of_pid(11), t.job_stop_of_pid(11)), (0, 21));
+        assert_eq!(t.job_stop_of_pid(12), 0);
+        t.mark_reaped(11, 0);
+        assert_eq!(t.job_stop_of_pid(11), 0);
+        t.mark_continued(10);
+        assert_eq!(t.job_stop_of_pid(10), 0);
     }
 
     #[test]

@@ -351,7 +351,10 @@ stay latched in the kernel, and the next sweep reads them as the same stop.
 latest of a child's stops and continues, so one call per sweep has the news. `wait`
 ends at a stop, with 128 plus the signal, since only this shell would continue the
 job. A stop posts no `child_exit`, so what finds one is the note poll's own 100 ms
-timeout, and an idle prompt prints it only after the next command. On the device:
+timeout, and an idle prompt prints it only after the next command. A stopped job is stopped for each of its
+elements (`JobTable::job_stop_of_pid`), so that `wait` on a pipeline does not go on for the one that reads its own notes
+and runs. `bg` and `kill %N` sweep first, for the stop may be news; `kill %N` continues a stopped job after `term`, which
+it could not take otherwise. On the device:
 `jc-probe`'s legs catstop, ahead and ttin.
 
 For fd-0 input readiness the shell polls a side fd, `/dev/pts/<n>ready`

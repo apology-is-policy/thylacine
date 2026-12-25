@@ -167,7 +167,9 @@ owner, so a leftover still ends when what held it does: the free detaches the li
 the ledger has for the resource whoever owns them (`Objects::links`, `unlinked`; a
 link left behind would keep `retired` from ever releasing the pins). The rest is asked
 for again by `Device::retire_leftover`, on the serve pass at phase 0 while no retire is
-under way: one step a pass, and a look a second once there is nothing to ask. It takes
+under way: one step a pass, and a look a second once there is nothing to ask. A look that
+falls due while it cannot be taken (an episode, a retire, an engine that takes no command)
+keeps the loop at the pace of what is in its way and no faster (`rest::look`). It takes
 a context first, whose destroy ends all its links at once, and asks only for what no
 chain can reach (`gpu_api::leftover_pick`), so nothing is taken as a debt there. When
 an owner's last entry goes it says "all that was set aside of an earlier compositor's

@@ -252,7 +252,8 @@ pub fn request_resize_probe() {
 /// Drains on `readable` even if HUP is co-reported (F3).
 #[cfg(feature = "backend")]
 fn read_cpr(timeout_ms: u32, ready: Option<i32>) -> (Option<(u16, u16)>, alloc::vec::Vec<u8>) {
-    use libthyla_rs::io::{stdin, Read};
+    use libthyla_rs::err::Error;
+    use libthyla_rs::io::stdin;
     use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
     use libthyla_rs::time::{Duration, Instant};
 
@@ -308,13 +309,15 @@ fn read_cpr(timeout_ms: u32, ready: Option<i32>) -> (Option<(u16, u16)>, alloc::
         if !readable {
             break;
         }
-        let mut b = [0u8; 1];
-        match inp.read(&mut b) {
-            Ok(0) => break, // EOF
-            Ok(_) => {
-                buf[len] = b[0];
+        match crate::source::take_byte(&mut inp, ready.is_some()) {
+            Ok(None) => break, // EOF
+            // Another job had the byte: started behind the shell, this program was
+            // stopped by the read, and it is gone after `fg`.
+            Err(Error::WouldBlock) => {}
+            Ok(Some(b)) => {
+                buf[len] = b;
                 len += 1;
-                if b[0] == b'R' {
+                if b == b'R' {
                     if let Some((cols, rows, esc)) = parse_cpr_at(&buf[..len]) {
                         // The bytes before the report are type-ahead.
                         return (Some((cols, rows)), buf[..esc].to_vec());

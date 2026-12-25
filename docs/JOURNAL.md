@@ -22,6 +22,33 @@ needed the operator.
 
 
 ---
+## 2026-12-25 (corona, 15:30Z-15:45Z): two reviewers, and a probe that could not pass
+
+Branch corona/tty-rest. Opus 5.6; the reviewers too (same family, each without the author's reasons). They read the
+limits, the pollable waits and the terminal reads over bc9f1b92d: 1 P0, 3 P2, 9 P3. The kernel's accounting, the debug
+gate and poll held.
+
+**The P0 was the witness.** jc-probe ended its `cat` with `^D`, and ptyfs has no key for the end of input: every boot
+would have stood at that leg until the watchdog. It uses `^C` now. That a terminal here has no such key at all is a gap
+of its own (S29-490), and the operator's to decide, since the line discipline is scripture.
+
+**Two races in who reads the terminal.** The reader found itself in the background, and stopped its group on that answer
+although `fg` had put it in front since. The continue of `fg` had met a job that was not stopped, so nobody would end
+the stop. It asks again under the lock now; Linux leaves this one open. And a read that waited for room on its way to the
+server went out after `^Z` and `bg` without a new question, and took the shell's line. It is taken back now.
+
+**The model found the hole in the second cure** while it was being changed and before it was run: a stop that comes and
+goes before the reader has woken leaves nothing to see. The mark of the continue is what tells of it, and the resume has
+to set the mark before it lifts the stop.
+
+**A late limit** (P3) is exact now: a charge that found no limit looks once more, so two never both have the last room of
+a limit set in between. The shell: `wait` on a pipeline of which one part stopped, `bg` and `kill %1` on a job that
+stopped a moment ago, and a nested shell that left the terminal with its own empty group.
+
+**Evidence.** The kernel compiles without warnings; host tests of libutopia 545, kaua 114, Lictor's rest 4. **Not run: the
+kernel suite with the three new tests, the changed model, and any guest.**
+
+---
 ## 2026-12-25 (corona, 15:02Z-15:20Z): five merges, and two rules that were right alone
 
 Main 6a6163f16 and the scheduler's cure (corona/slice-charge ad32a2441) are in the whole chain now: accounts-on-b3k 2d42368bf, own-limit 433337458, pollable-waits 677d3a49d, tty-ttin aa65938aa, tty-rest 314f1401d. Opus 5.6. Conflicts in the journal and in rendered views only.

@@ -75,6 +75,8 @@ it the screen and the keys.
 finished or is stopped, and `$status` is then 149 for a job stopped at a read of
 the terminal, and 148 for one stopped with Ctrl-Z.
 
+`kill %1` ends a stopped job too. It asks the job to end and continues it.
+
 A shell on the serial console has no job control. Ctrl-Z stops nothing there, and
 the input of a program started with `&` is empty.
 

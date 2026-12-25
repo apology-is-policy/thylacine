@@ -401,7 +401,9 @@ of its own once it is running. A console session never moves the mode.
 Under job control the loop reads one byte per read: what follows an Enter is the
 command's, and bytes a shell has already read cannot be given back. A shell that leaves
 writes `CHILD_MODE` (`leave_terminal`), so a nested one such as Imperium's hands its
-parent's next command a cooked terminal. A pts read that ends on a line limit is a
+parent's next command a cooked terminal. It also seats the group it found in front
+(`JobControlState.found_pgid`), when it had made a group of its own: that one is empty
+once the shell has gone, and every later reader would be in the background. A pts read that ends on a line limit is a
 known gap: a canonical read is not yet bounded to one line, and the line limit is 256
 bytes (OPEN-BUGS 2026-11-03T23:41:33Z).
 

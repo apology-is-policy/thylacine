@@ -351,14 +351,21 @@ impl Fd0 for Fd0Poll<'_> {
 
 impl Fd0Poll<'_> {
     fn take(&mut self) -> Result<Option<u8>> {
-        let mut b = [0u8; 1];
-        let n = if self.rfd != 0 {
-            // SAFETY: SVC wrapper over this frame's own buffer.
-            let rc = unsafe { t_pread(0, b.as_mut_ptr(), b.len(), P9_DATA_NOWAIT as i64) };
-            Error::from_syscall_return(rc)? as usize
-        } else {
-            self.inp.read(&mut b)?
-        };
-        Ok((n != 0).then_some(b[0]))
+        take_byte(self.inp, self.rfd != 0)
     }
+}
+
+/// One byte of fd 0, or None at the end of input. Readiness is no promise: on a pts
+/// (`pts`) another job may have had the byte since, and the read then says `WouldBlock`
+/// where it would wait for the next key.
+pub(crate) fn take_byte(inp: &mut Stdin, pts: bool) -> Result<Option<u8>> {
+    let mut b = [0u8; 1];
+    let n = if pts {
+        // SAFETY: SVC wrapper over this frame's own buffer.
+        let rc = unsafe { t_pread(0, b.as_mut_ptr(), b.len(), P9_DATA_NOWAIT as i64) };
+        Error::from_syscall_return(rc)? as usize
+    } else {
+        inp.read(&mut b)?
+    };
+    Ok((n != 0).then_some(b[0]))
 }

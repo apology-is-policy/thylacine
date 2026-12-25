@@ -447,11 +447,13 @@ impl Device {
         self.leftover_rests = Some(libthyla_rs::time::Instant::now());
     }
     /// Milliseconds to `retire_leftover`'s next look, while there is something to look for.
-    pub fn leftover_look(&self) -> Option<u64> {
+    /// `asked`: the next pass will ask for it, as no episode and no retire is on.
+    pub fn leftover_look(&self, asked: bool) -> Option<u64> {
         if self.gpu.engine_dead() || (self.leftover == 0 && !self.gpu.rings_parked()) { return None; }
         // No rest yet: a step was taken, or the engine takes none.
-        Some(self.leftover_rests.map_or(crate::rest::PACE_MS as u64,
-            |t| LEFTOVER_LOOK_MS.saturating_sub(t.elapsed().as_millis() as u64)))
+        let due = self.leftover_rests.map_or(crate::rest::PACE_MS as u64,
+            |t| LEFTOVER_LOOK_MS.saturating_sub(t.elapsed().as_millis() as u64));
+        Some(crate::rest::look(due, asked && self.gpu.takes_commands()))
     }
     /// Retirements or frees the device can still finish.
     pub fn owes(&self) -> bool {

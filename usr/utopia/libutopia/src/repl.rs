@@ -355,10 +355,16 @@ impl Repl {
         self.env.job_control.is_some()
     }
 
-    /// A shell that leaves gives the terminal back as a command's, to whatever runs next.
+    /// A shell that leaves gives the terminal back as a command's, to whatever runs next:
+    /// in the line mode of one, and to the group that had it, for this shell's own is then
+    /// empty and every reader behind it.
     pub fn leave_terminal(&self) {
-        if let (Some(_), Some(fd)) = (&self.env.job_control, self.env.consctl_fd) {
+        if let (Some(jc), Some(fd)) = (&self.env.job_control, self.env.consctl_fd) {
             crate::eval::console::set_mode(fd, crate::eval::console::CHILD_MODE);
+            if let Some(group) = jc.found_pgid {
+                // SAFETY: the SYS_TTY_SET_FG wrapper on fd 0, the shell's terminal.
+                let _ = unsafe { libthyla_rs::t_tty_set_fg(0, group) };
+            }
         }
     }
 
@@ -390,6 +396,7 @@ impl Repl {
         // Only an already-foreground caller may seat a nested shell; it gets
         // its own group so ^C does not also terminate the waiting parent tool.
         let mut foreground = unsafe { libthyla_rs::t_tty_get_fg(0) };
+        let mut found_pgid = None;
         let own_pgid = if foreground >= 0 {
             // ut's own jobs have the terminal from birth, but a parent that hands it
             // over after the start (as a fork-and-exec shell may) can be late: a
@@ -408,9 +415,12 @@ impl Repl {
                 return false;
             }
             let pid = unsafe { libthyla_rs::t_getpid() };
-            if group != pid && unsafe { libthyla_rs::t_setpgid(0, 0) } < 0 {
-                t_putstr("ut: pts session: nested group creation failed\n");
-                return false;
+            if group != pid {
+                if unsafe { libthyla_rs::t_setpgid(0, 0) } < 0 {
+                    t_putstr("ut: pts session: nested group creation failed\n");
+                    return false;
+                }
+                found_pgid = Some(group as u64);
             }
             pid as u64
         } else {
@@ -477,6 +487,7 @@ impl Repl {
         self.env.consctl_fd = Some(ctl as i32);
         self.env.job_control = Some(crate::eval::env::JobControlState {
             own_pgid,
+            found_pgid,
             pts_n: n,
             poll_in_fd,
         });
