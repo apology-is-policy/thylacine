@@ -89,7 +89,7 @@ design:
   - "docs/LOOM.md"
   - "docs/reference/107-loom.md"
 created: 2026-08-02
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## The walk's number and class (FT-3a1, 2026-12-15; ARCH 21.12 parts 4 and 6)
 
@@ -584,7 +584,8 @@ build; planted faults for each in `tools/test-host-boundaries.sh`. The second al
 the kernel's own `with_chain` and `with_ops`, and refuses a user's ring a page that is exempt from the pool's
 bound: in a boot the op pages are refused right after, so only a passing overdraft would tell. It runs the code
 without `chain_pass`'s `undone` too, and that must stay clean: `async_inflight`, `admitting`, the barrier and the
-walk's order cover that gate today, which stays because it is `DrainAdmits` said directly. Neither has the real 9P client or ARM's
+walk's order cover that gate today, which stays because it is `DrainAdmits` said directly. Both refuse a buffer's
+pin that goes without its own hold, the claim on what the buffer costs its owner. Neither has the real 9P client or ARM's
 weaker ordering. A cut function that is renamed, or a new one that a cut one calls, needs its name in the
 driver's list.
 
