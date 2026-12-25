@@ -2822,6 +2822,7 @@ struct test_case g_tests[] = {
     { "power.login_died",                test_power_login_died,               false, NULL },
     { "power.no_session_after",          test_power_no_session_after,         false, NULL },
     { "power.no_spawn_after",            test_power_no_spawn_after,           false, NULL },
+    { "power.no_session_starts",         test_power_no_session_starts,        false, NULL },
     { "power.home_is_marked",            test_power_home_is_marked,           false, NULL },
     { "power.first_end_stands",          test_power_first_end_stands,         false, NULL },
     { "power.keeper",                    test_power_keeper,                   false, NULL },

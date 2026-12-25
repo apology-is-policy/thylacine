@@ -364,6 +364,52 @@ void test_power_no_spawn_after(void) {
     TEST_EXPECT_EQ(status[2], 0, "a program of the system's runs there still");
 }
 
+static bool same(const char *a, const char *b) {
+    while (a && *a && *a == *b) { a++; b++; }
+    return a && *a == *b;
+}
+
+// A program that is to lead a session, started both ways there are, on an open machine
+// and on a closing one. There it ends before its first instruction, says of what, and
+// has let its program's file go.
+void test_power_no_session_starts(void) {
+    struct Proc *me = current_thread()->proc;
+    int drained, pid[4] = { 0 }, reaped[4] = { 0 }, status[4] = { -1, -1, -1, -1 };
+    bool said[4] = { false };
+    s64 kept[4] = { 0 };
+    while (wait_pid(&drained) > 0) { }
+    const u32 lent = PROC_FLAG_MAY_POST_SERVICE & ~__atomic_load_n(&me->proc_flags, __ATOMIC_ACQUIRE);
+    __atomic_or_fetch(&me->proc_flags, lent, __ATOMIC_RELEASE);
+    for (int i = 0; i < 4; i++) {
+        if (i == 2) proc_sessions_close(SESSIONS_END_OFF);
+        const u64 before = spoor_total_allocated() - spoor_total_freed();
+        pid[i] = (i & 1)
+            ? sys_spawn_full_argv_identity_for_proc(me, "hello", 5, NULL, 0u, 0u, NULL, 0u,
+                CAP_NONE, SPAWN_PERM_SESSION_HANGUP, false, 0u, 0u, NULL, 0u, NULL)
+            : sys_spawn_with_perms_for_proc(me, "hello", 5, NULL, 0u, CAP_NONE, SPAWN_PERM_SESSION_HANGUP);
+        struct Proc *child = pid[i] > 0 ? proc_find_by_pid(pid[i]) : NULL;
+        bool dead = false;
+        for (u64 end = timer_now_ns() + 5000000000ull; child && !dead && timer_now_ns() < end; ) {
+            irq_state_t s = proc_table_lock_acquire();
+            dead = child->state == PROC_STATE_ZOMBIE;
+            said[i] = dead && same(child->exit_msg, "fail-session");
+            proc_table_lock_release(s);
+            if (!dead) sched();
+        }
+        if (pid[i] > 0) reaped[i] = wait_pid(&status[i]);
+        kept[i] = (s64)(spoor_total_allocated() - spoor_total_freed() - before);
+    }
+    proc_sessions_reopen_for_test();
+    __atomic_and_fetch(&me->proc_flags, ~lent, __ATOMIC_RELEASE);
+
+    for (int i = 0; i < 4; i++) {
+        TEST_ASSERT(pid[i] > 0 && reaped[i] == pid[i], "each spawn has a child, and it is reaped");
+        TEST_EXPECT_EQ(status[i], i < 2 ? 0 : 1, "it runs on an open machine, and not on a closing one");
+        TEST_ASSERT(said[i] == (i >= 2), "where it says that it got no session");
+        TEST_ASSERT(i < 2 || kept[i] <= 0, "and keeps its program's file no longer");
+    }
+}
+
 // The mark is set from what the thunk has stamped by then: the perms come first.
 void test_power_home_is_marked(void) {
     struct Proc *me = current_thread()->proc;

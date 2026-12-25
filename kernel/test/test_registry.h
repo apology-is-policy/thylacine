@@ -1435,6 +1435,7 @@ void test_power_hangup_ends_sessions(void);
 void test_power_login_died(void);
 void test_power_no_session_after(void);
 void test_power_no_spawn_after(void);
+void test_power_no_session_starts(void);
 void test_power_home_is_marked(void);
 void test_power_first_end_stands(void);
 void test_power_keeper(void);
