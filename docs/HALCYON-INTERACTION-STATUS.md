@@ -23,7 +23,7 @@ The existing storage repair and its verified matrix remain separate evidence.
 ## Text selection in a transcript, HI-3 (December 24, built, not yet proven in a guest)
 
 Design: [HALCYON-INTERACTION-TRANSCRIPT](HALCYON-INTERACTION-TRANSCRIPT.md), on
-`corona/transcript-text`, off main 46bbaa84f. A tile's text can be read with a character caret,
+`corona/transcript-text`, with main 44056536c merged. A tile's text can be read with a character caret,
 selected with keys or the mouse, searched, copied to the clipboard and pasted at a prompt, and a
 full-screen program's screen can be read with Ctrl+Shift+Escape. Both audit rounds are closed.
 Section 10 holds three questions for the operator.

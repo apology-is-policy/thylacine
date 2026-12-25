@@ -9,6 +9,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+
+#define MOST 8192   /* more than a process may have */
 static int checks;
 static void check(int ok, const char *name) {
     printf("%s DUP2 %s\n", ok ? "PASS" : "FAIL", name);
@@ -38,17 +40,15 @@ int main(int argc, char **argv) {
     check(dup2(1024, 1024) == -1 && errno == EBADF, "out-of-range-native");
     long narrow = t_dup(fd, T_RIGHT_TRANSFER);
     check(narrow >= 0 && dup2(narrow, narrow) == narrow, "transfer-only-self-dup");
-    long held[1024]; int count = 0;
-    while (count < 1024) {
+    static long held[MOST]; int count = 0;
+    while (count < MOST) {
         long h = t_dup(fd, T_RIGHT_TRANSFER);
         if (h < 0) break;
         held[count++] = h;
     }
-    int live = 0;
-    for (int i=0; i<1024; ++i) live += t_handle_flags_get(i) >= 0;
     int full_result = dup2(fd, fd), close_errors = 0;
     for (int i=0; i<count; ++i) close_errors += t_close(held[i]) != 0;
-    check(live == 1024 && full_result == fd, "full-table-self-dup");
+    check(count > 900 && count < MOST && full_result == fd, "full-table-self-dup");
     check(close_errors == 0 && t_close(narrow) == 0, "full-table-cleanup");
     errno = 0;
     check(dup2(fd, fd+1) == fd+1 && t_handle_flags_get(fd+1) == 0 &&

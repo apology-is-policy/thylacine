@@ -155,6 +155,9 @@ fn do_download(raw: &str, path: &str, silent: bool) -> i64 {
             return 1;
         }
     };
+    if f.close().is_err() {
+        return die(&format!("write to {} failed", path));
+    }
     if !silent {
         eprintln!(
             "curl: {} -> {} ({} bytes, {})",
@@ -182,7 +185,7 @@ fn do_fetch(raw: &str, head_only: bool, out_file: Option<&str>, silent: bool) ->
     if let Some(path) = out_file {
         match File::create(path) {
             Ok(mut f) => {
-                if f.write_all(payload).is_err() {
+                if f.write_all(payload).and_then(|()| f.close()).is_err() {
                     return die(&format!("write to {} failed", path));
                 }
             }

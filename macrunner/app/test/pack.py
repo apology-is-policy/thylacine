@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """pack.py: macrunner/pack-guest.py over a made-up build directory. What it packs unpacks to what was there;
-every image is refused without --developer, and one that was packed with it by --check, with its mark or
-without; so are a key of another bake, and a text that lies over the edge of two of the packer's reads. No build, no guest; a few
+an image is refused without --developer unless its own bake says that it has no owner, and one that was
+packed with it by --check; so are a key of another bake, and a text that lies over the edge of two of the packer's reads. No build, no guest; a few
 seconds.
   blind to: whether a real build has other secrets in it than the ones the packer knows of."""
-import os, shutil, subprocess, sys, tempfile
+import hashlib, os, shutil, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PACK = os.path.join(HERE, "..", "..", "pack-guest.py")
@@ -73,9 +73,45 @@ with tempfile.TemporaryDirectory(prefix="tb.pack.") as tmp:
     put(os.path.join(tmp, "x/disk"), [(0, fresh[:4096] + b"a guest was here" + fresh[4112:])])
     shutil.copyfile(os.path.join(tmp, "x/disk"), disk)
 
-    refused("an image without a word about whose it is", "in this repository", build, out)
+    refused("an image without a word about its owner", "in this repository", build, out)
     say(not os.path.exists(out), "and nothing of it is left")
-    rc, said = pack("--developer", build, out)
+    word, last = os.path.join(build, "pool-contents"), os.path.join(build, "fixtures/system.key")
+    put(last, [(0, key)])
+    for text in ("clade=OFF\ngoroot=OFF\n", "clade=OFF\nowner=baked\nnot-for-people=\n", "owner=none\nowner=baked\nnot-for-people=\n",
+                 "owner=nonesuch\nnot-for-people=\n", "owner=none\n", "owner=none\nnot-for-people= HALCYON_CONSOLE\n", ""):
+        put(word, [(0, text.encode())])
+        refused(f"one of which the bake said {text!r}", "in this repository", build, out)
+    put(word, [(0, b"clade=OFF\ngoroot=OFF\nowner=none\nnot-for-people=\n")])
+    put(last, [(0, os.urandom(3656))])
+    refused("the pool of the bake before the one that had no owner", "in this repository", build, out)
+    os.remove(last)
+    refused("one whose last bake left no key", "in this repository", build, out)
+    put(last, [(0, key)])
+    kernel, ramfs = os.path.join(build, "kernel/thylacine.bin"), os.path.join(build, "ramfs.cpio")
+    def whom(path, word, of=None):
+        with open(of or path, "rb") as f:
+            put(path + ".for", [(0, f"{word} {hashlib.sha256(f.read()).hexdigest()}\n".encode())])
+    refused("a build that does not say what it was", "thylacine.bin does not say", build, out)
+    whom(ramfs, "people")
+    whom(kernel, "developer")
+    refused("a developer's kernel under a pool and a ramfs for people", "thylacine.bin does not say", build, out)
+    whom(kernel, "people", ramfs)
+    refused("a kernel made anew since that was said", "thylacine.bin does not say", build, out)
+    whom(kernel, "people")
+    whom(ramfs, "developer")
+    refused("a developer's ramfs", "ramfs.cpio does not say", build, out)
+    levers = b"tapestryd: test levers compiled in (the test-mode feature)"
+    for what, words in (levers, "test levers"), (SWORD, "public password"):
+        put(ramfs, [(0, b"070701" + key + b"rest" * 5000 + what)])
+        whom(ramfs, "people")
+        refused(f"a ramfs for people with {what[:24]!r} in it", words, build, out)
+    os.remove(ramfs)
+    put(ramfs, [(0, b"070701" + key + b"rest" * 5000)])
+    whom(ramfs, "people")
+    people = os.path.join(tmp, "people")
+    rc, said = pack(build, people)
+    say(rc == 0 and pack("--check", people, "/no/such/home")[0] == 0, f"one without an owner is for people{'' if rc == 0 else ': ' + said}")
+    rc, said = pack("--developer", build, out)  # which holds for one without an owner too
     say(rc == 0, f"a developer's is packed{'' if rc == 0 else ': ' + said}")
     if rc == 0:
         got = unpack(out)
@@ -98,6 +134,10 @@ with tempfile.TemporaryDirectory(prefix="tb.pack.") as tmp:
             f.seek(MIB - 9)
             f.write(b"/Users/somebody")
         refused("a text over the edge of two reads", "/Users/somebody", "--check", out, "/Users/somebody")
+        with open(os.path.join(out, "data"), "r+b") as f:
+            f.seek(3 * MIB - 5)
+            f.write(levers)
+        refused("a test lever in what is packed", "test levers", "--check", out)
         with open(os.path.join(out, "data"), "r+b") as f:
             f.seek(2 * MIB - 5)
             f.write(SWORD)

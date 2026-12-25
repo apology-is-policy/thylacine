@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md"]
 created: 2026-09-23
-updated: 2026-11-14
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -445,8 +445,10 @@ the chunk's WIP tip, per its commit message):
   EACCES), a cut shared-in mapping (-1 / EACCES) and a middle cut at
   `PROC_VMA_MAX` (-1 / ENOMEM) each leave pages, PTEs, counts and geometry as
   they were; a whole shared-in mapping goes and refunds `shared_map_pages`;
-  a head trim at the cap is served (no slot needed); malformed / below-window
-  munmaps answer EINVAL / ENOSYS.
+  a head trim at the cap is served (no slot needed), and so are a removal of
+  nothing and a fixed mapping over a whole one, while a fixed mapping that
+  needs a slot of its own is ENOMEM; malformed / below-window munmaps answer
+  EINVAL / ENOSYS.
 - `detach.eager_pages_go_with_the_last_piece` -- an eager region cut into
   pieces stays charged until its LAST piece goes.
 - `detach.lazy_over_256mib_detaches` -- a 512 MiB lazy attach and a 512 MiB

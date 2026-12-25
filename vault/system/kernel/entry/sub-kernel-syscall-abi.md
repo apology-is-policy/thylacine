@@ -1358,7 +1358,8 @@ One flag, `BURROW_MAP_FIXED` = 1; `addr` is read only under it.
   mapping, [[inv-i36]]).
 - **With FIXED:** `[addr, addr + length)` inside the burrow window is mapped
   over whatever the caller held there (a CODE alias or a cut shared-in mapping
-  refuses, as munmap does). An R or R|X file window rides the Image cache; an
+  refuses, as munmap does; a refusal changes no mapping and leaves nothing
+  charged). An R or R|X file window rides the Image cache; an
   RW file window is an eager private copy; fd -1 is an anonymous demand-zero
   window at none, R or RW (X is `-EACCES`: anonymous code comes only from the
   JIT syscalls, I-42; a nonzero offset is `-EINVAL`).

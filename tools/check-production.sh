@@ -289,6 +289,14 @@ if (( do_all )); then
             exit 1
         fi
         echo "  ok -- lean spine provisioned michael+cora at boot; both authenticate (dev-accounts)"
+        # Later starts find accounts that people have changed since, and those must not stop them.
+        if ! "$REPO_ROOT/tools/test-interactive.sh" ls-lean-accounts > "$OUT.kept.log" 2>&1 \
+            || ! grep -aq "LS-CI PASS: ls-lean-accounts: a default account" "$REPO_ROOT/build/ls-ci-ls-lean-accounts.log"; then
+            echo "check-production: FAIL -- the lean image does not start beside a changed account (ls-lean-accounts); see $OUT.kept.log" >&2
+            tail -30 "$OUT.kept.log" >&2
+            exit 1
+        fi
+        echo "  ok -- a changed default account keeps nobody from the login (ls-lean-accounts)"
     else
         echo "  SKIP boot proof -- 'expect' not found (install it to gate the lean spine at runtime)"
     fi

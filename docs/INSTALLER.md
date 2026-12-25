@@ -282,3 +282,5 @@ host-bake all already exist — the installer is their runtime front-end.
   widget expansion; QEMU (a virtio-blk target + devramfs live env) is the
   zero-hardware-risk proving ground. **This completes the four-doc architecture
   suite** (Menagerie + trusted-path + Aurora + installer); the build arc is next.
+- **2026-12-24**: the first start of a copied image, sections 7, 8 and 11 for a disk that was made
+  beforehand, has its own design: `docs/FIRST-START.md` (votes M126, M127).

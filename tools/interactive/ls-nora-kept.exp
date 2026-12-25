@@ -1,0 +1,263 @@
+#!/usr/bin/expect -f
+# ls-nora-kept -- what nora cannot read it does not replace, and what it could not save it keeps.
+#
+#   (a) a file that may not be read is no new file: at the start, and with :e. :w does not replace
+#       it unasked, and it holds what it held
+#   (b) :wq that cannot save stays, says why, and the text can still be saved elsewhere
+#   (c) a save writes into the file that is there: it is the same one, with its mode, and nothing is
+#       left beside it
+#   (d) a name that is bound to another file is that file: a save goes there, and the file under the
+#       bind keeps its text
+#   (e) a file that somebody else has written since is not replaced unasked. A chmod is no reason to
+#       ask, nor is one's own save, also behind one elsewhere that failed. One file has one buffer,
+#       whatever it is called
+#   (f) :q! gives up the text in sight, and no other
+#   (g) a save to a server without fsync (/env) says that no disk has it, and :wq stays
+#   (h) a text whose editor loses its input is kept in a file of its own, on a disk: beside its own
+#       file, or at home under its whole name; a file that is there already stays
+#   (i) the next nora names a copy whose text the file does not have, and leaves it alone; a copy
+#       that the file has made needless goes with the next save
+#   (j) the copy of a save that was done is gone from the disk too: a power cut does not bring it back
+#
+# The error of a server that lost the bytes has no leg here: nothing in the image fails an fsync.
+
+set ::env(THYLACINE_ACCEL) hvf
+
+source [file join [file dirname [info script]] lib.exp]
+
+lc_require_image {shell}
+
+set ENTER "\x1b\[?1049h"
+set LEAVE "\x1b\[?1049l"
+
+# A key that ends insertion, and the mode it leads to, before the next key: an escape with a
+# character right behind it is one key. The blanks belong to the sign of the mode: the name of a file
+# is in the same row.
+proc type_line {text} {
+    lc_raw_send "i" "insert"
+    lc_expect " INS " "insert mode"
+    lc_raw_send $text "text"
+    lc_raw_send "\x1b" "the end of the insertion"
+    lc_expect " NOR " "normal mode"
+}
+
+# A command line. Of a row that has changed nora sends the cells that are not on the screen yet, so
+# the words of the status can arrive in pieces. The command row has other colours in every cell:
+# when it was there, all of them are sent. It is there when the terminal's own cursor is.
+proc colon {cmd what} {
+    lc_raw_send ":" "the command row"
+    lc_within 20 {
+        -ex "\x1b\[?25h" { }
+        -re {EXTINCTION:} { lc_extinction_fail "extinction at the command row" }
+        timeout           { lc_fail "nora shows no command row" }
+    }
+    lc_raw_send "$cmd\r" $what
+}
+
+# What the file server calls the file `name`: a file that is written over keeps it, a new one has
+# another. Its version counts the changes. The line after it, with the mode, is left for the caller.
+proc qid_of {name} {
+    lc_send "stat --color=never --beacon=never $name"
+    lc_within 20 {
+        -re {Qid: [^:\r\n]+:v[0-9]+:(0x[0-9a-f]+) +Links: 1[\r\n]} { set q $expect_out(1,string) }
+        timeout { lc_fail "stat says nothing about $name" }
+    }
+    lc_step "$name is $q"
+    return $q
+}
+
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+lc_send "echo one line > unread"
+lc_run_expect "chmod 200 unread; echo mode \$status" "mode 0"
+
+lc_run_expect_hardfail "nora unread" "nora: unread: permission denied" $ENTER
+lc_run_expect "nora other" $ENTER
+lc_expect " NOR " "the editor is up"
+colon "e unread" ":e of a file that may not be read"
+lc_expect "unread: permission denied" "nora says why it does not open it"
+colon "w unread" ":w to the name of a file that nora has not read"
+lc_within 20 {
+    -ex "not saved: unread: the file exists (:w! unread replaces it)" { lc_step "nora does not replace it unasked" }
+    -ex "B written"   { lc_fail "nora replaced a file that it had not read" }
+    -re {EXTINCTION:} { lc_extinction_fail "extinction at a save that is refused" }
+    timeout           { lc_fail "nora does not say what replaces a file that is in the way" }
+}
+colon "q" "quit"
+lc_expect $LEAVE "nora has left"
+lc_run_expect "chmod 600 unread; cat unread" "one line"
+lc_pass "ls-nora-kept: a file that may not be read is neither opened as a new one nor replaced"
+
+lc_run_expect "nora /thylacine-version" $ENTER
+lc_expect " NOR " "the editor is up"
+type_line "mine "
+colon "wq" "write and quit, where writing is not allowed"
+lc_within 20 {
+    -ex "not saved: /thylacine-version: permission denied" { lc_step "nora says why it did not save" }
+    -ex $LEAVE                                              { lc_fail "nora left with the text unsaved" }
+    -re {EXTINCTION:}                                       { lc_extinction_fail "extinction at a save that is refused" }
+    timeout                                                 { lc_fail "nora says nothing about a save that is refused" }
+}
+colon "w kept" "save it elsewhere"
+lc_expect "B written" "the text is saved elsewhere"
+colon "q" "quit"
+lc_expect $LEAVE "nora has left"
+lc_run_expect "cat kept" "mine Thylacine 1.0"
+lc_pass "ls-nora-kept: a text that could not be saved is still there"
+
+lc_send "echo first > work; chmod 640 work"
+set was [qid_of work]
+lc_expect "(0640/" "the mode of the old file"
+lc_run_expect "nora work" $ENTER
+lc_expect " NOR " "the editor is up"
+type_line "second "
+colon "wq" "write and quit"
+lc_expect $LEAVE "nora has left"
+lc_run_expect "cat work" "second first"
+if {[qid_of work] ne $was} { lc_fail "nora put another file in the place of the one that was there" }
+lc_expect "(0640/" "the mode of the file"
+lc_send "ls -a | grep -c work"
+lc_expect_re {[\r\n]1[\r\n]} "the file is there, once"
+lc_send "ls -a | grep -c nora-"
+lc_expect_re {[\r\n]0[\r\n]} "nothing of nora's is beside it"
+lc_pass "ls-nora-kept: a save writes into the file that is there, and nothing is left beside it"
+
+lc_send "echo FOR THE TEST | tr A-Z a-z > test.conf; echo FOR THE APP | tr A-Z a-z > app.conf; bind test.conf app.conf"
+lc_run_expect "cat app.conf" "for the test"
+lc_run_expect "nora app.conf" $ENTER
+lc_expect " NOR " "the editor is up"
+type_line "changed "
+colon "wq" "write and quit"
+lc_expect $LEAVE "nora has left"
+lc_run_expect "cat test.conf" "changed for the test"
+lc_run_expect "unmount app.conf; cat app.conf" "for the app"
+lc_pass "ls-nora-kept: a save through a bind goes to the file that was read, and no other"
+
+lc_run_expect "echo 'sleep 6; chmod 600 work; echo nk-mode | tr a-z A-Z; sleep 12; echo of another > work; echo nk-changed | tr a-z A-Z' > late; cat late" "nk-changed"
+lc_send "ut late &"
+lc_run_expect "nora work" $ENTER
+# The cursor's colour comes between the first letter and the rest.
+lc_within 20 {
+    -ex "econd first" { lc_step "nora has the text from before" }
+    timeout           { lc_fail "nora shows no text" }
+}
+lc_expect "NK-MODE" "somebody else has changed the mode of the file"
+type_line "mine "
+colon "w" "write a file with another mode and the same text"
+lc_within 10 {
+    -ex "B written"            { lc_step "a mode is no text" }
+    -ex "changed on the disk"  { lc_fail "nora takes another mode for another text" }
+    -ex "NK-CHANGED"           { lc_fail "nora was too slow for this leg" }
+    -re {EXTINCTION:}          { lc_extinction_fail "extinction at a save" }
+    timeout                    { lc_fail "nora says nothing about a save" }
+}
+lc_expect "NK-CHANGED" "somebody else has written the file"
+colon "w" "write"
+lc_within 20 {
+    -ex "not saved: work: changed on the disk (:w! replaces, :e! rereads)" { lc_step "nora asks" }
+    -ex "B written"   { lc_fail "nora replaced a text that it had not read" }
+    -re {EXTINCTION:} { lc_extinction_fail "extinction at a save that is refused" }
+    timeout           { lc_fail "nora says nothing about a file that has changed" }
+}
+colon "w!" "write all the same"
+lc_expect "B written" "the text is saved"
+colon "w nowhere/work" "a save where no directory is"
+lc_expect "not saved: nowhere/work: no such file or namespace entry" "nora says why it did not save"
+colon "w" "write again"
+lc_within 20 {
+    -ex "B written"         { lc_step "nora knows its own save" }
+    -ex "(:w! replaces"     { lc_fail "nora asks about its own save" }
+    -re {EXTINCTION:}       { lc_extinction_fail "extinction at a second save" }
+    timeout                 { lc_fail "nora says nothing about a second save" }
+}
+colon "e /home/michael/work" "the same file by its whole name"
+lc_within 20 {
+    -ex "work is open already" { lc_step "one file has one buffer" }
+    -ex "\[2/2\]"              { lc_fail "nora has two buffers of one file" }
+    timeout                    { lc_fail "nora says nothing about a file that is open" }
+}
+colon "q" "quit"
+lc_expect $LEAVE "nora has left"
+lc_run_expect "cat work" "mine second first"
+lc_pass "ls-nora-kept: a file that has changed on the disk is not replaced unasked"
+
+lc_run_expect "nora first" $ENTER
+lc_expect " NOR " "the editor is up"
+type_line "of the first"
+colon "e! next" "a second file, beside the unsaved one"
+lc_expect {[2/2]} "the second file is in sight"
+type_line "of the next"
+colon "q!" "give up the text in sight"
+lc_within 20 {
+    -ex "unsaved changes in first" { lc_step "the other text comes to the front" }
+    -ex $LEAVE                     { lc_fail "nora gave up a text that was not in sight" }
+    -re {EXTINCTION:}              { lc_extinction_fail "extinction at :q!" }
+    timeout                        { lc_fail "nora says nothing about the other text" }
+}
+colon "wq" "write and quit"
+lc_expect $LEAVE "nora has left"
+lc_run_expect "cat first" "of the first"
+lc_run_expect "cat next" "next: no such file or namespace entry"
+lc_pass "ls-nora-kept: :q! gives up one text and not the other"
+
+lc_run_expect "nora /env/NORAKEPT" $ENTER
+lc_expect " NOR " "the editor is up"
+type_line "of the environment"
+colon "wq" "write and quit, on a server without fsync"
+lc_within 20 {
+    -ex "B written, but to no disk" { lc_step "nora says that no disk has it" }
+    -ex "not saved"                 { lc_fail "a server without fsync has the bytes all the same" }
+    -ex $LEAVE                      { lc_fail "nora left with a text that no disk has" }
+    -re {EXTINCTION:}               { lc_extinction_fail "extinction at a save without fsync" }
+    timeout                         { lc_fail "nora says nothing about a save without fsync" }
+}
+colon "q" "quit"
+lc_expect $LEAVE "nora has left"
+lc_pass "ls-nora-kept: a save that no disk has is not taken for one"
+
+set HOME /home/michael
+lc_run_expect "echo ithe pipe is empty now | nora piped" "nora: the unsaved text of piped is in $HOME/piped.nora-kept"
+lc_run_expect "cat piped.nora-kept" "the pipe is empty now"
+lc_run_expect "echo ianother day | nora piped" "nora: the unsaved text of piped is in $HOME/piped.nora-kept-2"
+lc_run_expect "cat piped.nora-kept-2" "another day"
+lc_run_expect "cat piped.nora-kept" "the pipe is empty now"
+lc_run_expect "echo iof the root | nora /piped" "nora: the unsaved text of /piped is in $HOME/%piped.nora-kept"
+lc_run_expect "cat %piped.nora-kept" "of the root"
+lc_run_expect "echo iof no disk | nora /env/PIPED" "nora: the unsaved text of /env/PIPED is in $HOME/%env%PIPED.nora-kept"
+lc_run_expect "cat %env%PIPED.nora-kept" "of no disk"
+lc_pass "ls-nora-kept: a text whose editor lost its input is kept"
+
+# What a power cut leaves: the copy of a save that broke off, and that of one that was done.
+lc_send "echo THE LOST ONE | tr A-Z a-z > work.nora-save; cat work > work.nora-save-2"
+lc_run_expect "nora work" $ENTER
+lc_within 20 {
+    -re {another text of work is in work\.nora-save[^-]} { lc_step "nora names the copy" }
+    -ex "work.nora-save-2" { lc_fail "nora names a copy whose text the file has" }
+    timeout                { lc_fail "nora says nothing about the copy of a save that broke off" }
+}
+colon "w" "write"
+lc_expect "B written" "the text is saved"
+colon "q" "quit"
+lc_expect $LEAVE "nora has left"
+lc_run_expect "cat work.nora-save" "the lost one"
+lc_send "ls -a | grep -c work.nora"
+lc_expect_re {[\r\n]1[\r\n]} "the copy that nobody needs is gone"
+lc_pass "ls-nora-kept: what an earlier nora left is named, and stays while it is needed"
+
+# The removal of a copy is a change of the disk like any other, and nobody saves it but nora.
+lc_send "echo first > last"
+lc_run_expect "nora last" $ENTER
+lc_expect " NOR " "the editor is up"
+type_line "and last"
+colon "wq" "write and quit"
+lc_expect $LEAVE "nora has left"
+lc_cut_power "behind a save"
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+lc_run_expect "cat last" "and last"
+lc_send "ls -a | grep -c last.nora"
+lc_expect_re {[\r\n]0[\r\n]} "a power cut brings no copy back"
+lc_quit
+lc_pass "ls-nora-kept: a copy that is gone stays gone"
+lc_pass "ls-nora-kept: nora loses no text"
+exit 0

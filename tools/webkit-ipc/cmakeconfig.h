@@ -1,0 +1,24 @@
+#pragma once
+#define ENABLE_JIT 0
+#define ENABLE_DFG_JIT 0
+#define ENABLE_FTL_JIT 0
+#define ENABLE_C_LOOP 1
+#define ENABLE_WEBASSEMBLY 0
+#define USE_SYSTEM_MALLOC 1
+#define USE_UNIX_DOMAIN_SOCKETS 1
+#define HAVE_ERRNO_H 1
+#define HAVE_LOCALTIME_R 1
+#define HAVE_TM_GMTOFF 1
+#define HAVE_TM_ZONE 1
+#define HAVE_TIMEGM 1
+#define HAVE_VASPRINTF 1
+#define HAVE_MMAP 1
+#define HAVE_MACHINE_CONTEXT 1
+#define HAVE_REGEX_H 1
+#define HAVE_SIGNAL_H 1
+#define HAVE_SYS_PARAM_H 1
+#define HAVE_SYS_STAT_H 1
+#define HAVE_SYS_TIME_H 1
+#define HAVE_UNISTD_H 1
+#define HAVE_LANGINFO_H 1
+#define HAVE_STATX 1

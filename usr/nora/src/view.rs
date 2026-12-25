@@ -501,7 +501,14 @@ fn render_editor(ed: &Editor, area: Rect, buf: &mut Buffer) -> (u16, u16) {
     // deliberately does NOT take the cursor: hover is non-modal, and moving
     // the cursor into a popup the next key dismisses would be disorienting.
     if let Some(text) = ed.hover() {
-        render_hover(text, text_area, buf);
+        render_box(" hover ", text, HOVER_ROWS, text_area, buf);
+    }
+    // Words that the row has no room for: it shows their beginning, and this all of them.
+    let row = status_area.width as usize;
+    if let Some(words) = ed.status.as_ref().filter(|w| w.chars().count() > row) {
+        // What a save says ends in the name of the file that has the text: all of it, if there is room.
+        let most = text_area.height.saturating_sub(2) as usize;
+        render_box(" message ", words, most, text_area, buf);
     }
     cur
 }
@@ -955,40 +962,47 @@ fn render_completion(
 }
 
 /// The hover popup: a language server's description of the symbol under the
-/// cursor, wrapped to the text area and clipped to a few rows.
-fn render_hover(text: &str, text_area: Rect, buf: &mut Buffer) {
+/// cursor, wrapped to the text area. Also the box for words that are longer than
+/// the status row. Of more rows than `most` the last one ends in "...".
+fn render_box(title: &str, text: &str, most: usize, text_area: Rect, buf: &mut Buffer) {
     // gopls answers in markdown with fenced code blocks; the fences are noise
     // in a plain-text box, and a blank line between sections is worth keeping.
-    let content_w = text_area.width.saturating_sub(4).max(1);
+    let content_w = text_area.width.saturating_sub(4).max(1) as usize;
+    let most = most.max(1);
     let mut rows: alloc::vec::Vec<String> = alloc::vec::Vec::new();
     for line in text.lines() {
         if line.trim_start().starts_with("```") {
             continue;
         }
-        if rows.len() >= HOVER_ROWS {
-            break;
-        }
         // Hard-wrap rather than truncate: a signature is the most useful part
         // of a hover and it is exactly what overflows one line.
         let mut rest = line;
-        loop {
+        while rows.len() <= most {
             let take = rest
                 .char_indices()
-                .nth(content_w as usize)
+                .nth(content_w)
                 .map(|(i, _)| i)
                 .unwrap_or(rest.len());
             rows.push(String::from(&rest[..take]));
             rest = &rest[take..];
-            if rest.is_empty() || rows.len() >= HOVER_ROWS {
+            if rest.is_empty() {
                 break;
             }
         }
+    }
+    if rows.len() > most {
+        rows.truncate(most);
+        let last = &mut rows[most - 1];
+        let keep = content_w.saturating_sub(3);
+        if let Some((cut, _)) = last.char_indices().nth(keep) {
+            last.truncate(cut);
+        }
+        last.push_str("...");
     }
     if rows.is_empty() {
         return;
     }
     let refs: alloc::vec::Vec<&str> = rows.iter().map(|s| s.as_str()).collect();
-    let title = " hover ";
     let inner = popup(text_area, title, widest(&refs, title), rows.len() as u16, buf);
     List::new(&refs).style(theme::palette_surface()).render(inner, buf);
 }
@@ -1311,6 +1325,30 @@ ccc", false);
         }
     }
 
+    // Every cell of the command row differs from every status, so the scenarios wait for that row
+    // before they send a command whose answer they want to read.
+    #[test]
+    fn an_answer_arrives_whole_behind_the_command_row() {
+        let area = Rect::new(0, 0, 80, 24);
+        for words in [
+            "changed on the disk (:w! replaces)",
+            "a b c",
+            "work is open",
+        ] {
+            let mut ed = Editor::new(Some("work".into()), "work", false);
+            ed.handle_key(KeyEvent::char(':'));
+            let mut row = Buffer::empty(area);
+            render(&ed, area, &mut row);
+            ed.handle_key(KeyEvent::new(KeyCode::Esc));
+            ed.set_status(words.into());
+            let mut after = Buffer::empty(area);
+            render(&ed, area, &mut after);
+            let bytes = painted(&after, &row);
+            let whole = bytes.windows(words.len()).any(|w| w == words.as_bytes());
+            assert!(whole, "{words}");
+        }
+    }
+
     #[test]
     fn status_bar_shows_mode_chip() {
         let ed = Editor::new(Some("f".into()), "x", false);
@@ -1584,6 +1622,44 @@ ccc", false);
     /// Does any row of the rendered frame contain `needle`?
     fn frame_has(b: &Buffer, a: Rect, needle: &str) -> bool {
         (0..a.height).any(|y| row_text(b, y, a.width).contains(needle))
+    }
+
+    #[test]
+    fn words_that_the_row_has_no_room_for_are_shown_whole() {
+        let a = Rect::new(0, 0, 40, 10);
+        let words =
+            "not saved; the text is in work.nora-save; work may be incomplete: no space left";
+        let mut ed = Editor::new(Some("work".into()), "text", false);
+        ed.set_status(words.into());
+        let mut b = Buffer::empty(a);
+        render(&ed, a, &mut b);
+        assert!(frame_has(&b, a, "message"));
+        let lines = (0..a.height - 1).map(|y| row_text(&b, y, a.width));
+        let inner = |l: String| l.chars().filter(|c| c.is_ascii()).collect::<String>();
+        let shown: String = lines.map(inner).collect();
+        let bare = |s: &str| s.replace(' ', "");
+        assert!(bare(&shown).contains(&bare(words)), "{shown}");
+        assert!(row_text(&b, a.height - 1, a.width).contains("not saved; the text is in work"));
+        ed.set_status("short".into());
+        render(&ed, a, &mut b);
+        assert!(!frame_has(&b, a, "message"));
+    }
+
+    #[test]
+    fn words_stand_there_to_the_last_one_or_say_that_they_are_cut() {
+        let words = format!("not saved; the text is in {}.nora-save", "long".repeat(60));
+        for (height, whole) in [(24, true), (7, false)] {
+            let a = Rect::new(0, 0, 30, height);
+            let mut ed = Editor::new(Some("f".into()), "x", false);
+            let mut b = Buffer::empty(a);
+            ed.set_status(words.clone());
+            render(&ed, a, &mut b);
+            let rows = (0..height - 1).map(|y| row_text(&b, y, a.width));
+            let inner = |l: String| l.chars().filter(|c| c.is_ascii()).collect::<String>();
+            let shown = rows.map(inner).collect::<String>().replace(' ', "");
+            assert_eq!(shown.contains(&words.replace(' ', "")), whole, "{shown}");
+            assert_eq!(shown.contains("..."), !whole, "{shown}");
+        }
     }
 
     #[test]

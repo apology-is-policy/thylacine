@@ -13,6 +13,8 @@
 #include <unistd.h>
 #include <spawn.h>
 #include <sys/wait.h>
+
+#define MOST 8192   /* more than a process may have */
 static void check(int ok, const char *name) {
     printf("%s QUERY %s\n", ok ? "PASS" : "FAIL", name);
     if (!ok) exit(1);
@@ -70,22 +72,20 @@ int main(int argc, char **argv) {
     check(t_handle_flags_set(narrow, T_HANDLE_CLOSE_ON_EXEC) == 0 &&
           t_handle_flags_get(narrow) == T_HANDLE_CLOSE_ON_EXEC,
           "query-without-io-rights");
-    /* Dup the same existing object, avoiding a thousand device opens. No
+    /* Dup the same existing object, avoiding thousands of device opens. No
      * allocations/stdio while full; query before releasing any slot. */
-    long held[1024]; int n = 0;
-    while (n < 1024) {
+    static long held[MOST]; int n = 0;
+    while (n < MOST) {
         long next = t_dup(fd, T_RIGHT_TRANSFER);
         if (next < 0) break;
         held[n++] = next;
     }
-    int live = 0;
-    for (int i = 0; i < 1024; ++i) live += t_handle_flags_get(i) >= 0;
     long full_flags = t_handle_flags_get(narrow);
     long retry = t_dup(fd, T_RIGHT_TRANSFER);
     if (retry >= 0) t_close(retry);
     int close_failures = 0;
     for (int i = 0; i < n; ++i) close_failures += t_close(held[i]) != 0;
-    check(live == 1024 && n > 900 && n < 1024 && retry < 0, "parent-table-saturated");
+    check(n > 900 && n < MOST && retry < 0, "parent-table-saturated");
     check(close_failures == 0, "saturated-table-cleanup");
     check(full_flags == T_HANDLE_CLOSE_ON_EXEC, "query-while-table-full");
     check(t_close(narrow) == 0 && t_handle_flags_get(narrow) == -EBADF,

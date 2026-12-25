@@ -135,5 +135,12 @@ fn run(args: Args) -> i64 {
             break;
         }
     }
+    // The server may take the last of it only now, and refuse it.
+    for f in sinks {
+        if let Err(e) = f.close() {
+            eprintln!("tee: write error: {}", e);
+            status = 1;
+        }
+    }
     status
 }

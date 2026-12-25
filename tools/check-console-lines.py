@@ -275,7 +275,8 @@ def needle_tokens(arg, kind):
         arg = TCL_SUBST.sub(WILD, arg)  # the value is variable text here
     if kind == REGEX:
         return regex_alternatives(arg[1:-1])
-    lit = tcl_literal(arg)
+    # As in a regex: the end of the line before is not this line's text.
+    lit = tcl_literal(arg).replace("\r", "").replace("\n", "")
     return [glob_tokens(lit) if kind == GLOB else lit]
 
 
@@ -483,6 +484,7 @@ lc_expect "a b" x
 expect {
  -re {c [0-9]+ d} { }
  -ex "e" { }
+ -ex "\\nline $i\\r" { }
  -re {q[a-z]{1,9}r} { }
  "glob*tail" { }
 }
@@ -497,7 +499,7 @@ outer w {through two procs}
 foreach v {not read} { expect -ex $v }
 """
     found, missed = needles(forms, find_wrappers(forms, SEED_WRAPPERS))
-    want = ["a b", "c " + WILD + " d", "e", "q" + WILD + "r", "glob" + WILD + "tail", "f " + WILD + " h", "plain",
+    want = ["a b", "c " + WILD + " d", "e", "line " + WILD, "q" + WILD + "r", "glob" + WILD + "tail", "f " + WILD + " h", "plain",
             "from a variable", "through a proc", "through two procs"]
     if [n for _, n in found] != want:
         print(f"self-test FAIL: needle forms {[n for _, n in found]!r}")

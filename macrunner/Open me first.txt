@@ -14,12 +14,22 @@ an Apple developer account. To allow it:
 
 macOS asks this once.
 
+The first time it runs, Thylacine asks for a name and a passphrase. Then it shows you your
+recovery phrase, 24 words. Write them down on paper. If you forget the passphrase, they
+are the only way back to your files.
+
 Your system, and everything you keep in it, is in one folder on this Mac:
 
   Library/Application Support/Thylacine   in your home folder
 
 Deleting the app leaves that folder where it is. To start again with a new system, quit
 Thylacine and delete the folder. (In the Finder: Go, then Go to Folder.)
+
+Who can read it: your home in Thylacine is encrypted with a key of its own, which only
+your passphrase or your recovery phrase opens. The rest of the system, such as the programs
+and the settings outside your home, is encrypted with a key that is the same in every copy
+of this first version. Anyone who can copy the folder above can read that part. To protect
+it as well, turn on FileVault on this Mac (System Settings, Privacy & Security).
 
 What Thylacine writes to its log is in Library/Logs/Thylacine.
 

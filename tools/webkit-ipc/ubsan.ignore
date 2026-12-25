@@ -1,0 +1,5 @@
+# WTF copies, moves and compares nothing from an empty vector or span, whose pointer is null. The C library's header
+# says that its functions take no null pointer, whatever the length. With any other length the program would crash.
+[nonnull-attribute]
+src:*/wtf/Vector.h
+src:*/wtf/StdLibExtras.h

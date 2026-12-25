@@ -65,7 +65,7 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**781 owned · 36 unowned · 817 files (95% owned) · ~13582 unswept lines.**
+**788 owned · 36 unowned · 824 files (95% owned) · ~13582 unswept lines.**
 
 Excluded as harness and counted here rather than dropped: **102 files, ~52621 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
@@ -84,9 +84,10 @@ Excluded as harness and counted here rather than dropped: **102 files, ~52621 li
 | mm | 8 | 0 | 0 |
 | usr/aurora | 5 | 0 | 0 |
 | usr/coreutils | 69 | 0 | 0 |
-| usr/corvus | 4 | 0 | 0 |
+| usr/corvus | 7 | 0 | 0 |
 | usr/curl | 3 | 0 | 0 |
 | usr/diorama | 2 | 0 | 0 |
+| usr/founding | 2 | 0 | 0 |
 | usr/gallery | 2 | 0 | 0 |
 | usr/halcyon | 2 | 0 | 0 |
 | usr/halcyond | 51 | 0 | 0 |
@@ -109,7 +110,7 @@ Excluded as harness and counted here rather than dropped: **102 files, ~52621 li
 | usr/newns | 1 | 0 | 0 |
 | usr/nocturne-vol | 1 | 0 | 0 |
 | usr/nocturned | 3 | 0 | 0 |
-| usr/nora | 14 | 0 | 0 |
+| usr/nora | 16 | 0 | 0 |
 | usr/protect-guard-child | 1 | 0 | 0 |
 | usr/prowl | 3 | 0 | 0 |
 | usr/ptyfs | 2 | 0 | 0 |

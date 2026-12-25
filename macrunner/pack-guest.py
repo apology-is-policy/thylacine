@@ -13,12 +13,16 @@ file seems to have, the empty ones too, and so is each check of it; packed, it i
 there. The pool is the one the build baked and not the one its guests have written to since, and the
 disk of the block tests, which they write to as well, is made anew.
 
-Every image that tools/build.sh makes today is a developer's: the system's own identity is baked under a
-passphrase and a recovery phrase that are in this repository, whatever accounts it has, and they are in
-the pool, which is encrypted, so nothing here can look for them. Without --developer, which says that such
-an image is meant, every one is refused. Beside what is packed a file says whom it is for. --check refuses a
-guest that is not for people in so many words, and nothing writes them yet; and one that has the accounts'
-public password in it, or one of the texts (the builder's home)."""
+An image for people is one that tools/build.sh made with FIRST_START=y: nobody owns it, and each copy asks
+for its owner (docs/FIRST-START.md). Every other one has the system's own identity in its pool, under a
+passphrase and a recovery phrase that are in this repository, whatever accounts it has; the pool is
+encrypted, so nothing here can look for them, and what the bake wrote down is asked. Without --developer,
+which says that such an image is meant, it is refused. The pool, the kernel and the ramfs can be of three builds, so each
+has to say for itself that it is for people (tools/build-config.sh, bc_say_whom), and neither the accounts' public password
+nor the test levers' own words may be in the ramfs. Beside what is packed a file says whom it is for.
+--check refuses a guest that is not for people in so many words, and one that has the accounts' public
+password or a test lever in it, or one of the texts (the builder's home)."""
+import hashlib
 import os
 import subprocess
 import sys
@@ -34,7 +38,11 @@ FILES = [
 ]
 # joey.c's, for the first of the two accounts it makes in an image that has them.
 PUBLIC_PASSWORD = b"correct-horse-battery-staple-v1"
+# What a program says that was built with the display stack's test levers (tools/build.sh TEST_LEVER_LINE).
+LEVERS = b"test levers compiled in"
 KEY = "fixtures/system.key.baked-snapshot"
+LAST_KEY = "fixtures/system.key"
+CONTENTS = "pool-contents"
 MARK = "for"
 PEOPLE, DEVELOPER = "people\n", "a developer\n"
 MKDISK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools", "mkdisk.py")
@@ -88,6 +96,29 @@ def contains(path, words):
     return False
 
 
+def ownerless(build, key):
+    """Whether the pool with this key was baked without an owner. The word of the last bake counts only
+    when the pool is that bake's: one that was cut short leaves its word beside the pool of the one before."""
+    try:
+        with open(os.path.join(build, CONTENTS)) as f:
+            said = [line for line in f.read().splitlines() if line.startswith(("owner=", "not-for-people="))]
+        with open(os.path.join(build, LAST_KEY), "rb") as f:
+            return said == ["owner=none", "not-for-people="] and f.read() == key
+    except FileNotFoundError:
+        return False
+
+
+def for_people(path):
+    """Whether the build that made this file said that it is for people, and of these bytes."""
+    try:
+        with open(path + ".for", "rb") as f:
+            said = f.read()
+        with open(path, "rb") as f:
+            return said == b"people " + hashlib.sha256(f.read()).hexdigest().encode() + b"\n"
+    except FileNotFoundError:
+        return False
+
+
 def check(data, texts):
     if not os.path.isfile(data):
         die(f"no {data}")
@@ -100,6 +131,8 @@ def check(data, texts):
         die("this guest is a developer's: its secrets are in the repository")
     if contains(data, PUBLIC_PASSWORD):
         die("this guest has accounts with public passwords: it is a developer's")
+    if contains(data, LEVERS):
+        die("this guest has test levers in it: it is a developer's")
     for text in texts:
         if contains(data, text.encode()):
             die(f"this guest has {text} in it")
@@ -123,13 +156,20 @@ def main():
         key = f.read()
     if len(key) < 32 or not contains(ramfs, key):
         die("the ramfs has not the key of the baked pool: they are of two bakes, and the pool would not open")
-    if not developer:
-        die("this image's system passphrase and recovery phrase are in this repository, as every build's are:"
-            " it is not one to give to people. --developer packs it all the same")
+    if not developer and not ownerless(build, key):
+        die("this image's system passphrase and recovery phrase are in this repository: it is not one to give to"
+            " people, which tools/build.sh makes with FIRST_START=y. --developer packs it all the same")
+    for name in ("kernel/thylacine.bin", "ramfs.cpio"):
+        if not developer and not for_people(os.path.join(build, name)):
+            die(f"{name} does not say that it is for people: a build with FIRST_START=y did not make it")
+    if not developer and contains(ramfs, PUBLIC_PASSWORD):
+        die("the ramfs has the accounts' public password in it: it is a developer's")
+    if not developer and contains(ramfs, LEVERS):
+        die("the ramfs has programs with test levers in it: it is a developer's")
 
     os.makedirs(out, exist_ok=False)
     with open(os.path.join(out, MARK), "w") as f:
-        f.write(DEVELOPER)
+        f.write(DEVELOPER if developer else PEOPLE)
     disk = os.path.join(out, "disk.img")
     size = os.path.getsize(os.path.join(build, "disk.img"))
     subprocess.run([sys.executable, "-B", MKDISK, disk, str(size)], check=True, stdout=subprocess.DEVNULL)

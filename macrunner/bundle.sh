@@ -5,7 +5,7 @@
 # usage: bundle.sh [--guest <build directory> [--developer]]
 #   --guest       what tools/build.sh built there goes into the bundle, for the app to make a person's
 #                 system from at its first run. Without it the app has none, and --boot names one
-#   --developer   that guest may have accounts with public passwords (pack-guest.py)
+#   --developer   that guest may have an owner whose passwords are public (pack-guest.py)
 #   THYLACINE_MACRUNNER_BUILD, THYLACINE_MACRUNNER_JOBS   as for helper/build.sh
 # Needs what helper/build.sh needs, and cargo. Leaves in the build directory:
 #   Thylacine.app        signed ad hoc, checked by check-macho.py
