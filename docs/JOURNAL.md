@@ -22,6 +22,91 @@ needed the operator.
 
 
 ---
+## 2026-12-25 (corona, 15:53Z-18:53Z): five faults that could not fail, and memory that says when it runs short
+
+Branches corona/tty-rest and corona/pressure. Opus 5.6.
+
+**Round one's fixes are proven in the kernel suite.** e82e96bd4 on the Pi (KVM, 4 CPUs): 3053/3053, and five planted
+faults, each red by its own test and no other.
+
+**The first run of the five faults proved nothing.** All five passed, which no fault can. The symbol table's script links
+the kernel again and had compiled the source after the fault was taken out, so one good kernel had booted under five
+names. Equal hashes showed it. The faults are now compiled, linked and copied while they are in the source, and equal
+images are refused.
+
+**MM-3a: a level of memory pressure that a program can poll** (SHARED-MEMORY-ACCOUNTING 18). The question was who judges
+the level. A refund comes from any caller of `free_pages`, under any lock, so it may not take the tree lock, and the
+exception voted on 2026-12-25 does not reach that far. So nobody judges but whoever looks: a judgement leaves two
+thresholds beside the count, a charge compares, and the one that crosses calls a kernel thread that wakes the pollers.
+The hard part is the charge that lands beside a judgement, which is why the judgement reads the count twice.
+
+**Read again before its first run, it had two gaps.** An account with a limit of its own, refused by a limit further up,
+heard nothing, although section 8 has a refusal raise its generation at once: `look` even said in a comment that the
+refusal tells the truth. And a first limit on the root dropped the pool's generation from the root's sum. No program can
+reach the second. Both have a test and a planted fault (b1813b0ab).
+
+**Round two found that nothing could have been built.** A fixture cuts functions out of the 9P client by a list of names,
+and one of round one's fixes had moved a body into a function that is not on it. The fixture did not compile, and it is
+the first gate of every target of `tools/build.sh`. The kernel suite on the Pi does not pass that gate, so 3053 green tests
+had said nothing of it. The host set runs before a kernel branch is called green now; it takes about a minute.
+
+**The rest of round two** (3 P2, 3 P3, S29-493 to 496). `kill %1` on a stopped program that handles the note and reads the
+terminal stopped it again before its handler ran; a caught note ends the read first now. The model of the terminal was red
+without a fault, because it gave the shell a line typed between the two steps of `fg`: the reviewer found it by searching the
+states without TLC, and so did I find the correction clean (8289 states, six faults each red as claimed). A nested shell gave
+the terminal to a stopped job although the outer shell had it by then. Three halves of round one's cures had no test.
+
+**One cure was replaced and not patched.** Round one took a charge back that had met a new limit too late. In that moment it
+could refuse another program a page that fitted, and a refused page fault ends a program. A class's first limit is
+announced now, waits for the charges that looked before, and is set when they have landed. Nothing is taken back any more.
+
+**Two faults of the new set came out as the image before them.** Each left something unused, which the compiler refuses, and
+the refusal of equal images is what showed it.
+
+**The first boot of all of it: 3063/3064, and the red one was the test's.** The cure of `kill %1` asks whether the call may
+be interrupted by a note, and the dispatcher is what says so. The test called the Dev from a bare kernel thread and had not
+said it. A terminal slave is a character device, so a program's read is on that list (S29-497). Second boot: 3064/3064.
+
+**Four planted faults of 23 passed**, by two tests. With the second look at the count taken out, the suite stayed green: the test let two
+CPUs meet 20000 times, and none of the charges ever landed in a window of a few instructions. It makes the case now,
+through a hook between the look and the thresholds, on one CPU too. The second look had two callers to remember it; it is
+the last line of the judgement itself (S29-498). The other three (a refund, a reservation and the pool that tell nobody)
+were one test's: what it did to set itself up was told up to 10 ms late, and woke the poller in place of the cause. It
+waits until the teller sleeps with nothing to tell (S29-506). On the
+merged kernel all 33 planted faults are red, each by the test that names it, those four among them.
+
+**Round three** (0 P0, 0 P1, 2 P2, 5 P3; S29-499 to 505) found the first-limit protocol and the two looks sound, and a claim
+of mine false: the 10 ms bound was the teller's and not a watcher's. A poll looks before it waits, so a program refused in
+a loop kept whoever watched it running. A poll tells news now once the last read is 10 ms old, and ends by itself then.
+And one red configuration of the model could not be red, because with one pair of thresholds there is no wrong one to take
+down: the reviewer saw it by comparing state counts. The generation was a sum over levels. It carried a refusal to every
+account below the asker, and in a deep chain it could multiply past 2^64. Each account has its own count now, raised by a
+look that finds something changed, and three findings went with the sum.
+
+**Main's logout cure met a rewritten function.** The list of what is to be freed can now carry an image that is alive, and
+the merged code would have called that the last drop. The conflict markers showed one line; the answer was three lines on.
+
+**The first boot of the cured and merged kernel: 3075/3075** (35342ceab, KVM, 4 CPUs).
+
+**Round four is clean** (0 P0, 0 P1, 0 P2, 6 P3; S29-507, 508). The reviewer checked the account's count of changes against
+an oracle over 1.6 million looks and found the same three state counts of the model that my own search gives. Five of the
+six are about tests: nobody slept when the pool refused, so what tells of that could have gone unseen; two refusals of a
+thread's create had no witness; the time that a held-back poll names was seen only in a number that a halted host breaks
+as well. The sixth is a cure of mine that stopped short: a nested shell that already leads its group, as in `ut | tee log`,
+was not asked whether it still has the terminal. Every shell asks now. 3075/3075 again, and 13 more planted faults for what changed are red.
+
+**A script that had checked too much.** The merge of main 61d743b26 has one conflict, in `tools/build.sh`. My resolver
+refused its own right answer, since the build script greps for conflict markers in a test of git, and the step after it
+staged the file with the markers in. `git diff --cached --check` said so before the commit.
+
+**A witness for the nested shell.** `jc-probe` has a leg `nested`: a script with a shell inside, left once in front and
+once with the outer shell in front. It has not run on a device; two faults of `ut` are built for it.
+
+**Open.** A program cannot yet wait on the account that it is itself charged to: how it gets a handle for that is the
+operator's question. No whole boot of any of this has run, and TLC has not run on the two new models.
+
+---
+
 ## 2026-12-25 (corona, 15:30Z-15:45Z): two reviewers, and a probe that could not pass
 
 Branch corona/tty-rest. Opus 5.6; the reviewers too (same family, each without the author's reasons). They read the
