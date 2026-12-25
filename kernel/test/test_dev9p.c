@@ -12213,6 +12213,7 @@ void test_dev9p_f3_plain_walk_death_fails_the_walk(void) {
 // memory, and with some to be had the walks answer too. A user's thread asks: the
 // kernel's own have a reserve.
 static struct { struct Spoor *root; int walk, many, stat; u16 n; volatile bool here, go; } g_nm;
+static struct test_dying g_nm_thread;
 
 static void nm_look(void *arg) {
     (void)arg;
@@ -12237,7 +12238,6 @@ static void nm_look(void *arg) {
 }
 
 void test_dev9p_no_memory_is_told(void) {
-    static struct test_dying who;
     struct Spoor *root = make_open_client_and_root();
     TEST_ASSERT(root != NULL, "root");
     struct p9_client *c = fx_client();
@@ -12249,18 +12249,18 @@ void test_dev9p_no_memory_is_told(void) {
         g_nm.root = root;
         g_nm.walk = g_nm.many = g_nm.stat = -1;
         g_nm.here = g_nm.go = false;
-        if (!test_dying_start(&who, nm_look, NULL, /*dead_now=*/false)) break;
+        if (!test_dying_start(&g_nm_thread, nm_look, NULL, /*dead_now=*/false)) break;
         // The pool is filled once the thread has what it needs to run.
-        TEST_YIELD_UNTIL_SOFT(g_nm.here || test_dying_done(&who));
+        TEST_YIELD_UNTIL_SOFT(g_nm.here || test_dying_done(&g_nm_thread));
         (void)image_cache_evict_idle_for_test();
         const u32 park = k == 0 ? capacity_pool_pages() - capacity_pool_charged() : 0;
         if (park) capacity_pool_park_for_test(park);
         __atomic_store_n(&g_nm.go, true, __ATOMIC_RELEASE);
-        TEST_YIELD_UNTIL_SOFT(test_dying_done(&who));
-        ran[k] = test_dying_done(&who);
+        TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_nm_thread));
+        ran[k] = test_dying_done(&g_nm_thread);
         if (park) capacity_pool_unpark_for_test(park);
         if (!ran[k]) break;                     // it keeps the root and the client
-        test_dying_reap(&who);
+        test_dying_reap(&g_nm_thread);
         walk[k] = g_nm.walk; many[k] = g_nm.many; stat[k] = g_nm.stat;
     }
     TEST_ASSERT(ran[0] && ran[1], "both threads ran");
