@@ -14,7 +14,7 @@ trap 'rm -rf "$TMP"' EXIT
 STAMP="$TMP/stamp"; : > "$STAMP"
 
 # clean: cfg, expected distinct states ("-" = do not pin)
-CLEAN="sched_slice:-"
+CLEAN="sched_slice:51840"
 
 # red: cfg, invariant that must be the one reported ("~Name" = a temporal
 # property, which TLC reports in its own words)

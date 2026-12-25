@@ -567,9 +567,11 @@ struct Thread {
 
     // prowl-3a (docs/PROWL-DESIGN.md section 3.3; I-8/I-17 untouched): the
     // per-thread scheduler-introspection counters -- the /proc/<pid>/sched
-    // substrate. All READ-ONLY telemetry: NO scheduling decision reads any of
-    // them, so EEVDF placement / the vd_t math / liveness / latency are
-    // byte-unchanged; this is telemetry, not policy.
+    // substrate. nsleeps and nmigrations are telemetry alone. nsched and last_cpu
+    // are policy too: ready_on grants a thread with nsched == 0, which has never
+    // run, its first slice, behind those that wait (I-8), and a pinned one that has
+    // run is placed on last_cpu alone. So only a switch-in may move nsched, and
+    // nothing may reset it.
     //
     // Same single-writer discipline as run_ns (all stamped at the ONE switch
     // chokepoint in sched()): nsched / last_cpu / nmigrations are written when

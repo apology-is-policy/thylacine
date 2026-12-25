@@ -11,8 +11,9 @@
 (* which is all a key is for. `left` is what remains of a slice, in units   *)
 (* of running. Every run costs at least one: the kernel charges by the      *)
 (* clock, and between them the threads are charged for all the time there   *)
-(* is. The waiter never sleeps. The others sleep, wake, exit and are born   *)
-(* whenever they like, as programs do; nothing is assumed of them.          *)
+(* is. All of them sleep and wake whenever they like, as programs do, and   *)
+(* the others exit and are born too; nothing is assumed of them. A waiter   *)
+(* that wakes while a later grant runs waits for the end of that one first. *)
 (*                                                                         *)
 (* Abstracted: the other bands (a higher one may starve a lower one, 8.3),  *)
 (* other CPUs (a key is a time, the same on every CPU, so a thread that     *)
@@ -27,7 +28,7 @@ EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS
     Threads,
-    Waiter,                    \* always runnable; the one that must get the CPU
+    Waiter,                    \* the one that must get the CPU whenever it is ready
     SLICE,                     \* units of running in a slice; two or more
     BUGGY_SWITCH_REFILLS,      \* a switch-in refills the slice (the kernel until 2026-12-25)
     BUGGY_SLEEP_REFILLS,       \* a used slice is refilled at a sleep, its key kept
@@ -72,7 +73,7 @@ Dispatch ==
 \* A thread runs a while and sleeps. With its slice used up it is granted the next
 \* one now, behind every thread that waits.
 Sleep(t) ==
-    /\ t \in Others /\ st[t] = "running"
+    /\ st[t] = "running"
     /\ st' = [st EXCEPT ![t] = "asleep"]
     /\ IF left[t] > 1 THEN /\ left' = [left EXCEPT ![t] = @ - 1]
                            /\ UNCHANGED order
@@ -117,7 +118,7 @@ TypeOk ==
     /\ Len(order) = N /\ {order[i] : i \in 1 .. N} = Threads
     /\ left \in [Threads -> 1 .. SLICE]
     /\ st \in [Threads -> {"ready", "running", "asleep", "unborn"}]
-    /\ st[Waiter] \in {"ready", "running"}
+    /\ st[Waiter] /= "unborn"
     /\ Cardinality(Running) <= 1
 
 \* I-8, within a band.

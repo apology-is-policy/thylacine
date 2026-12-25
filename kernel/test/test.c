@@ -1173,6 +1173,8 @@ struct test_case g_tests[] = {
                                        test_sched_slice_new_thread_waits,  false, NULL },
     { "sched_slice.a_brief_sleeper_keeps_its_place",
                                        test_sched_slice_brief_sleeper,     false, NULL },
+    { "sched_slice.all_the_time_is_charged",
+                                       test_sched_slice_all_time_charged,  false, NULL },
     { "sched_slice.a_tick_ends_a_used_slice",
                                        test_sched_slice_tick_ends_it,      false, NULL },
     { "sched_slice.under_half_a_tick_is_over",

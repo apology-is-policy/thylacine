@@ -1179,8 +1179,9 @@ otherwise wait behind every CPU-bound one at every wake. The full weighted form 
 with it the I-17 *quantitative* latency bound -- is a deferred design target (the
 EEVDF lift). What v1.0 DOES guarantee:
 - **No starvation within a band on a CPU (S29-482, 2026-12-25).** A waiting thread has
-  ahead of it only threads whose slice was granted before its own, each for no more
-  than what is left of that slice and the tick, or the syscall body, that ends it.
+  ahead of it only threads whose slice was granted before its own, and the thread that
+  was running when it woke, each for no more than what is left of that slice and the
+  tick, or the syscall body, that ends it.
   Nothing they do in the meantime -- sleep, wake each other, start new threads, move
   between CPUs -- puts a later grant ahead of it. Before that date a key moved only at a
   yield or a preemption, each switch-in refilled the slice, and a new thread's key was
@@ -1188,6 +1189,16 @@ EEVDF lift). What v1.0 DOES guarantee:
   waking each other, or a chain of short-lived ones, held off a waiting thread for as
   long as they went on. `scheduler.tla` could not show it: its liveness assumes a fair
   choice among the runnable threads, which is what the key has to provide.
+- **What that costs, when every CPU is busy.** A thread that wakes, works for a while and
+  sleeps uses its slice up over a few wakes, and then waits for one slice of each thread
+  in front of it. A new thread waits for one such round before it first runs. Both used
+  to go ahead of everyone each time, which is the defect. Simulated, not measured, on
+  one CPU and one band beside four CPU-bound threads: a server with 2 ms of work every
+  10 ms completes in 12 ms on average (4 ms before), 200 short commands in a row take
+  9.6 s (4.8 s before), and a thread that works 50 us every 2 ms waits 4.1 ms on average
+  (4.0 before), but 22 ms at worst (4 before). An idle CPU takes the waiting thread, so none of this shows until all are
+  busy. The remedy for a service that must not wait is a weight or a latency class (the
+  EEVDF lift), not a slice that nobody charges.
 - **Fixed-priority bands enforced on the wake path (RW-11 SA-1b).** `pick_next`
   already serves the highest-priority band first (8.3), but a *newly-runnable*
   higher-band thread used to wait up to a full slice for the next tick-driven
@@ -1202,8 +1213,9 @@ EEVDF lift). What v1.0 DOES guarantee:
   which reliably leaked a per-CPU run-queue lock under SMP -- `sched()` spun
   forever on QEMU TCG `-smp 4` through stratumd's mount IRQ-wait. The vector-level
   IRQ-return preempt -- a *clean* saved frame -- does the same yield without the
-  hazard, so the wake-set `need_resched` is consumed there + at the tick, <=1 ms.
-  A safe syscall-return preempt + the exact handoff-race root cause are owed.) The
+  hazard, so the wake-set `need_resched` was consumed there + at the tick, <=1 ms.
+  #107 put the syscall-return point back in the vectors, after the handler and on the
+  clean frame, with the per-CPU read under the mask that the handoff race needed.) The
   cross-CPU analog (`need_resched` on the target + a kick) is the #866 F1 half.
 - **Cross-band starvation is NOT bounded** (see 8.3): bands are strict fixed
   priority with no cross-band aging at v1.0, so a CPU-bound INTERACTIVE thread
@@ -5844,7 +5856,7 @@ The complete list of load-bearing invariants. Source for `VISION.md §8`. Each m
 | I-5 | `KObj_MMIO`, `KObj_IRQ`, `KObj_DMA`, `KObj_Loom`, `KObj_PCI`, `KObj_Account` cannot be transferred. ONE kernel-mediated exception (graphical Lex curiata, 2026-09-21): `SYS_SEAT_IMPORT` mints a NEW `KObj_DMA` handle in the boot-designated trusted seat service for a weave/GPU-BO buffer its accepted connection PEER registered as a share -- never a caller-supplied PA, never for MMIO/IRQ/PCI/plain-DMA, refused unless the share belongs to that peer's live incarnation. The handle is a refcount pin, not a transfer: the creator keeps its own handle and nothing moves through 9P or fork | Transfer syscall has no code path; static_assert | `handles.tla` |
 | I-6 | Handle rights monotonically reduce on transfer | Syscall-level check | `handles.tla` |
 | I-7 | BURROW pages live until last handle closed AND last mapping unmapped | Refcount; runtime check | `burrow.tla` |
-| I-8 | Every runnable thread eventually runs | Within a band: dispatch in the order the slices were granted, a slice charged for all its thread runs across sleeps, and granted anew only behind those waiting (8.2, S29-482) + timer-driven preempt + WFI/IPI idle wake (as-built; the full weighted-EEVDF math is deferred — RW-2 2A-F6, RW-13 reconcile). Across bands: no (8.3) | `scheduler.tla` (liveness cfgs, a fair choice assumed) + the `sched_slice.*` tests |
+| I-8 | Every runnable thread eventually runs | Within a band: dispatch in the order the slices were granted, a slice charged for all its thread runs across sleeps, and granted anew only behind those waiting (8.2, S29-482) + timer-driven preempt + WFI/IPI idle wake (as-built; the full weighted-EEVDF math is deferred — RW-2 2A-F6, RW-13 reconcile). Across bands: no (8.3) | `scheduler.tla` (liveness cfgs, a fair choice assumed) + `sched_slice.tla` (what makes it fair) + the `sched_slice.*` tests |
 | I-9 | No wakeup is lost between wait-condition check and sleep — *including* the death-wake that group-termination delivers to every rendez sleeper (§8.8.1, task #811), **the elected 9P reader recv included** -- it unwinds at any byte and the client keeps the partial frame for the next reader, so no unwind desyncs the shared stream (§8.8.1.1, #90; frame-atomic until the seam-90 close, 2026-10-06), and the terminate-disposition `interrupt` wake that generalizes that same machinery (§8.8.2, LS-5); and the LS-8a pollable-cons *deferred* poll-wake — the RX IRQ relays through `poll_wake_pending` + the `console_mgr` kthread to the poll-hook walk (§23.5); and the Weft-4 readiness-ring single-cache-line poke — netd's shared edge counter vs the guest's park, the store-buffer register-then-observe (the PUSH counterpart of `net_poll`'s elicited PULL) | Wait/wake protocol; register-then-observe under the per-condition lock (the bucket's lock for `torpor`, the per-Thread `wait_lock` for `sleep` / `tsleep`, `g_cons.lock` for the cons poll relay) or — for the lock-free readiness poke — seq-cst on each side's store-then-load (the StoreLoad barrier; the Weft-6 wiring additionally serializes under the consumer's Rendez lock) | `scheduler.tla`, `poll.tla`, `cons_poll.tla` (the LS-8a deferred poll-wake, clean + liveness + buggy cfg), `net_poll.tla` (the elicited PULL relay), `weft_readiness.tla` (the Weft-4 readiness-ring poke, clean + liveness + `BUGGY_OBSERVE_BEFORE_ARM`), `tsleep.tla`, `death_wake.tla` (the death-wake generalization, clean + buggy cfg), `reader_frame.tla` (rewritten 2026-10-06 for the seam-90 close: NoDesync + ResumePoint + FrameDelivered; EventuallyUnwinds with no fairness on the server; buggy cfgs: an unwind that discards the partial frame, and the superseded block-through under a server that stops); the `torpor` wait-on-address leg is prose-validated per the 2026-05-23 spec-to-code suspension (no `futex.tla` was written) |
 | I-10 | Per-9P-session tag uniqueness | Per-session tag pool: tag value == outstanding-table index, reserved while active; a tag is not reusable until its reply lands — or, once flushed, until its `Rflush` (#845 `awaiting_flush`), even when a reply honoured under flush(5) completed the call first | `9p_client.tla` |
 | I-11 | Per-9P-session fid identity is stable for fid's open lifetime | Per-session fid table | `9p_client.tla` |

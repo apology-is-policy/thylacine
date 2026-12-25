@@ -449,7 +449,7 @@ void boot_main(void) {
 
     // Phase 5: bring up the GIC, ARM generic timer, and route the
     // timer IRQ (PPI 11 → INTID 27, the virtual timer) through. After this the kernel
-    // receives 1000 Hz ticks; tick observation below confirms the
+    // receives SCHED_TICK_HZ ticks; tick observation below confirms the
     // interrupt path is live.
     //
     // gic_init autodetects v2-vs-v3 from DTB; v3 is QEMU virt's
@@ -458,7 +458,7 @@ void boot_main(void) {
     if (!gic_init()) {
         extinction("gic_init returned false (no extinction caught — bug?)");
     }
-    if (!timer_init(1000)) {
+    if (!timer_init(SCHED_TICK_HZ)) {
         extinction("timer_init failed (CNTFRQ_EL0 = 0 or hz out of range)");
     }
     // LS-K: read the PL031 RTC once + anchor CLOCK_REALTIME to the monotonic

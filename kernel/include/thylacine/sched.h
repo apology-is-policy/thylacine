@@ -44,7 +44,8 @@ struct Thread;
 // A slice: how long a thread may run, sleeps not counted, before it goes behind
 // the threads that wait (ARCH 8.2). Nanoseconds, since most runs end between
 // two ticks; the tick, every SCHED_TICK_NS, is what ends one that does not.
-#define SCHED_TICK_NS    1000000
+#define SCHED_TICK_HZ    1000                          // what boot_main asks timer_init for
+#define SCHED_TICK_NS    (1000000000 / SCHED_TICK_HZ)
 #define THREAD_SLICE_NS  (6 * SCHED_TICK_NS)
 
 // Initialize THIS CPU's scheduler state. Must be called AFTER the CPU's

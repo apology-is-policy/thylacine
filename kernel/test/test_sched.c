@@ -87,12 +87,9 @@ void test_sched_dispatch_smoke(void) {
     TEST_EXPECT_EQ(sched_runnable_count(), 2u,
         "two ready() calls must produce two runnable");
 
-    // Yield. sched picks ta (head of NORMAL band, vd_t=0). ta runs,
-    // increments counter[0], sched()s. ta's vd_t advanced past the
-    // tree; sched picks tb. tb runs, counter[1]++, sched()s. tb's
-    // vd_t advanced; sched picks boot (now the lowest vd_t in the
-    // tree because ta and tb both had their vd_t advanced past
-    // boot's). Boot resumes here.
+    // Yield. Boot is granted a slice now, behind ta and tb, whose first was granted
+    // at their ready(). ta runs, increments counter[0] and yields, so it is granted
+    // one behind boot; tb does the same. Boot's grant is the oldest: it resumes here.
     sched();
 
     // #92-audit F4: ta and tb are pinned, so ready() placed both here and the
@@ -123,8 +120,8 @@ void test_sched_dispatch_smoke(void) {
 // ---------------------------------------------------------------------------
 //
 // Two CPU-bound threads + boot kthread share the CPU under timer-IRQ-
-// driven preemption. Each tick decrements current's slice; on slice
-// expiry, sched() switches to the next runnable thread. The threads
+// driven preemption. Each tick charges current for what it ran; once its slice is
+// over, sched() switches to the next runnable thread. The threads
 // busy-loop incrementing per-thread counters; boot waits a fixed
 // window then signals exit.
 //
@@ -660,6 +657,9 @@ static bool np_secondaries_in_wfi(void) {
 // masked through the window (no tick: neither its overload kick nor a
 // preemption can run the victim). Without the pull the secondary parks over it
 // and it does not run at all in the window.
+// The victim has run before, as far as the scheduler can tell, and is in the middle
+// of a slice: the move must cost it neither the key nor what is left, nor give it
+// any back. What is left is more than a slice, so no stall of the CPU uses it up.
 void test_sched_idle_park_steals_before_parking(void) {
     if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
         return;
@@ -674,6 +674,10 @@ void test_sched_idle_park_steals_before_parking(void) {
     struct Thread *t = test_kthread_create(np_victim_thread);
     if (t == NULL) thread_free(b);   // never readied: nothing can be running it
     TEST_ASSERT(t != NULL, "thread_create(victim) failed");
+    const s64 t_key = (s64)timer_now_ns(), t_left = 10ll * 1000 * 1000 * 1000;
+    t->nsched = 1;
+    t->vd_t = t_key;
+    t->slice_remaining = t_left;
 
     // The blocker goes to an idle secondary by push placement and holds it.
     sched_set_notify_enabled(true);
@@ -708,7 +712,15 @@ void test_sched_idle_park_steals_before_parking(void) {
     bool b_done = np_wait_terminal(b, &g_np_b_ran);
     bool t_done = np_wait_terminal(t, &g_np_t_ran);
     if (b_done) thread_free(b);
-    if (t_done) thread_free(t);
+    s64 key = 0, left = 0, ran = 0;
+    if (t_done) {
+        // EXITING is set before the switch that charges it.
+        while (__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE)) { }
+        key = t->vd_t;
+        left = t->slice_remaining;
+        ran = (s64)t->run_ns;
+        thread_free(t);
+    }
 
     TEST_ASSERT(window, "the blocker did not land on a secondary (push placement precondition)");
     TEST_ASSERT(ran_in_window,
@@ -716,6 +728,9 @@ void test_sched_idle_park_steals_before_parking(void) {
         "while the secondary went idle (no steal before the park)");
     TEST_EXPECT_EQ(tcpu, bcpu, "the victim ran on the secondary whose blocker exited (stolen at its park)");
     TEST_ASSERT(b_done && t_done, "a test thread did not reach EXITING within budget (cleanup precondition)");
+    TEST_EXPECT_EQ(key, t_key, "the stolen thread kept its place");
+    TEST_ASSERT(ran > 0, "premise: it was charged for its run");
+    TEST_EXPECT_EQ(left, t_left - ran, "and its slice: only what it ran came off");
 }
 
 // =============================================================================
@@ -1544,7 +1559,7 @@ void test_sched_a_waking_peer_steals_only_an_unpinned_thread(void) {
 //   park's re-check and sched_yield_hint ask whether anything is queued at all,
 //   and must count a pinned thread. Assert: nothing queued -> neither; a pinned
 //   NORMAL thread alone -> queued, not surplus; an unpinned thread readied behind
-//   it (fresh threads tie on vd_t and insert_sorted keeps a tie in order) ->
+//   it (its slice is granted later, so it sorts behind) ->
 //   surplus, so the look goes past the head; a band-IDLE thread -> neither (the
 //   per-CPU idle + best-effort IDLE work are never a cross-CPU kick reason).
 //   Each look runs with IRQs masked, so no tick on this CPU runs a queued
@@ -1652,8 +1667,7 @@ void test_sched_yield_fast_path_no_work(void) {
 
     // A band-IDLE occupant is not competition either. Masked across the
     // place->peek->remove triplet so a slice-expiry preempt cannot dispatch
-    // the queued thread mid-window (the RW-2 R2-F1 pattern from
-    // ready_on_clamps_stale_vd below; the peek itself never sched()s here).
+    // the queued thread mid-window (the peek itself never sched()s here).
     struct Thread *idle_band = sched_test_kthread(sched_test_thread_a);
     TEST_ASSERT(idle_band != NULL, "thread_create failed");
     idle_band->band = SCHED_BAND_IDLE;

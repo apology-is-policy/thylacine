@@ -111,6 +111,7 @@ void test_sched_slice_pair_is_charged(void);
 void test_sched_slice_spent_goes_behind(void);
 void test_sched_slice_new_thread_waits(void);
 void test_sched_slice_brief_sleeper(void);
+void test_sched_slice_all_time_charged(void);
 void test_sched_slice_tick_ends_it(void);
 void test_sched_slice_spent_boundary(void);
 void test_rendez_sleep_immediate_cond_true(void);

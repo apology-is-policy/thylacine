@@ -749,9 +749,10 @@ static void charge(struct Thread *t, u64 now) {
 // Give `t` a slice, and with it its place: the key is the time of the grant. All
 // CPUs read one clock, so a key sorts the same wherever t goes next. A waiting
 // thread has ahead of it, in its band, only threads whose slice was granted before
-// its own, and each of those only for what is left of that slice: charge() takes
-// all it runs off it, and a grant, which is by then a later one, is all that gives
-// any back. So its wait ends (I-8), whatever the others do in between.
+// its own, and the one that was running when it woke, each for no more than what is
+// left of that slice: charge() takes all it runs off it, and a grant, which is by
+// then a later one, is all that gives any back. So its wait ends (I-8), whatever the
+// others do in between.
 static void grant_slice(struct Thread *t, u64 now) {
     t->vd_t = (s64)now;
     t->slice_remaining = THREAD_SLICE_NS;
@@ -1400,11 +1401,9 @@ static struct Thread *try_steal(struct CpuSched *cs, bool *contended_out) {
             // CPU's in-tree idle in BAND_IDLE) is still stealable. The prior
             // head-only check skipped the WHOLE band when its head was pinned,
             // diverging from sched_alpha.tla's StealCand (ANY non-pinned runq
-            // member). Steady-state-unreachable today (kthread's vd_t bump sorts
-            // it to the band tail; nothing non-pinned is placed in BAND_IDLE),
-            // but the head-only scan would silently strand such a thread the day
-            // a path creates one. The vd_t sort is preserved: the FIRST non-
-            // pinned thread in the band is the lowest-vd_t one.
+            // member), and would strand what waits behind a pinned thread with an
+            // older key. The vd_t sort is preserved: the FIRST non-pinned
+            // thread in the band is the lowest-vd_t one.
             for (struct Thread *cand = peer->run_tree[b]; cand;
                  cand = cand->runnable_next) {
                 if (cand->cpu_pinned || !thread_may_run_on(cand, self)) continue;
@@ -1717,10 +1716,11 @@ void sched(void) {
         next->switched_in_at = now;
 
         // prowl-3a (PROWL-DESIGN.md section 3.3): the per-thread scheduler
-        // counters, stamped at this same single chokepoint. READ-ONLY telemetry
-        // (no SCHEDULING decision reads them, and since the poll backstop was
-        // replaced by the preemption point (itself deleted at ARCH 8.12) nothing outside /proc reads nsleeps
-        // at all); single-writer per the run_ns discipline
+        // counters, stamped at this same single chokepoint. Telemetry, but for
+        // nsched and last_cpu: ready_on takes nsched == 0 as "has never run", to
+        // grant the first slice, and a pinned thread that has run is placed on
+        // last_cpu alone. Nothing outside /proc reads the others; single-writer per the
+        // run_ns discipline
         // (prev switches OUT on this one CPU; next was picked by this one CPU).
         // `this_cpu` is derived from cs (asserted == smp_cpu_idx_self() above)
         // to avoid a redundant MPIDR read.
@@ -1756,9 +1756,8 @@ void sched(void) {
     // were set by whichever peer transitioned us out of SLEEPING (via
     // wakeup → ready) or yielded back (via sched picking us). prev is
     // no longer in the run tree (the peer's pick_next removed it
-    // before switching). prev's slice was replenished by whichever
-    // peer's sched() picked prev (the same code path above, in their
-    // frame).
+    // before switching). It has the slice it was queued with: a switch-in
+    // grants nothing.
     //
     // P2-Ce: lock release after migration. After cpu_switch_context
     // we may be on a DIFFERENT CPU than at sched-entry (work-stealing

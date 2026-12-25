@@ -46,6 +46,9 @@ static u64 pair_ran(void) {
 
 static void pair_main(void *arg) {
     u32 me = (u32)(uintptr_t)arg;
+    // The runner's mask is not theirs. A tick here would end a slice that a test has
+    // all but used up, and the thread would go behind the runner without its turn.
+    (void)spin_lock_irqsave(NULL);
     for (;;) {
         (void)sleep(&g_pair.rest[me], pair_may_go, arg);
         if (g_pair.stop) break;
@@ -287,6 +290,50 @@ void test_sched_slice_brief_sleeper(void) {
     TEST_ASSERT(first, "a thread woken with some of its slice left goes ahead of a later one");
     TEST_ASSERT(kept, "its key stayed, and all it ran came off its slice, over both runs");
     TEST_ASSERT(joined, "control: both were joined");
+}
+
+// sched_slice.all_the_time_is_charged
+//   Two threads yield to each other on one CPU, and no third one runs. What the two
+//   were charged is the time that passed, to the nanosecond: a switch charged to
+//   nobody would be missing from the sum.
+#define TRADE_ROUNDS 16u
+
+static struct { volatile bool stop, exited; } g_trade;
+
+static void trade_main(void) {
+    (void)spin_lock_irqsave(NULL);      // only the yields switch
+    while (!g_trade.stop) sched();
+    test_kthread_park_terminal(&g_trade.exited);
+}
+
+void test_sched_slice_all_time_charged(void) {
+    struct Thread *me = current_thread();
+    g_trade.stop = g_trade.exited = false;
+    struct Thread *t = test_kthread_create(trade_main);
+    TEST_ASSERT(t != NULL, "premise: the thread was made");
+    t->cpu_pinned = true;
+    ready(t);
+    bool alone = false;
+    u64 passed = 0, charged = 0;
+    for (int i = 0; i < 8 && !alone; i++) {
+        irq_state_t s = spin_lock_irqsave(NULL);
+        sched();                        // both have run, and have a stamp
+        unsigned cpu = smp_cpu_idx_self();
+        u64 switches = sched_cpu_ctxt(cpu), turns = t->nsched;
+        u64 from = me->switched_in_at, before = me->run_ns + t->run_ns;
+        for (u32 r = 0; r < TRADE_ROUNDS; r++) sched();
+        alone = sched_cpu_ctxt(cpu) - switches == 2u * TRADE_ROUNDS &&
+                t->nsched - turns == TRADE_ROUNDS;
+        passed = me->switched_in_at - from;
+        charged = me->run_ns + t->run_ns - before;
+        spin_unlock_irqrestore(NULL, s);
+    }
+    g_trade.stop = true;
+    bool joined = test_kthread_join_free(t, &g_trade.exited);
+    TEST_ASSERT(alone, "premise: in one try of eight the two were alone on the CPU");
+    TEST_ASSERT(passed > 0, "premise: time passed");
+    TEST_EXPECT_EQ(charged, passed, "the two were charged for all the time there was");
+    TEST_ASSERT(joined, "control: the thread was joined");
 }
 
 // sched_slice.a_tick_ends_a_used_slice

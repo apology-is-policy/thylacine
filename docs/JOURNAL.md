@@ -38,7 +38,9 @@ On main 1a0fb5b7f, branch corona/slice-charge. Opus 5.6. A planted fault for the
 
 **Evidence.** On the Pi (KVM, four CPUs, the kernel suite alone): 2,983 of 2,983 in four boots, 22 of 22 planted faults caught with no other red, the runner's check red in the one test whose window was forced. The build without tests compiles; `check-decls` and `check-test-registry` pass.
 
-**Open.** An audit round (a trigger surface). `check-sched-slice.sh` has not run: TLC waits for the Mac, and so does a whole boot. No user program has been measured: that two of them starve a third was derived from the code.
+**The review** (Opus 5.6 of Opus 5.6; 0 P0, 0 P1, 1 P2, 4 P3) found no defect in the kernel. One of the new tests went red on a right kernel when a tick landed in its window: the runner had masked interrupts, the two threads it watched had not. No test held that a thread taken by another CPU keeps its slice, so the old defect could have come back there unseen; one does now, and another holds that the threads are charged for all the time there is. The bound in ARCH 8.2 left out the thread that runs when the waiter wakes, and the model's waiter never slept; it does now. And the price was not written down: with every CPU busy, a server that works 2 ms at a time answers in 12 ms where it took 4, by the reviewer's simulation (ARCH 8.2).
+
+**Open.** `check-sched-slice.sh` has not run: TLC waits for the Mac, and so does a whole boot. No user program has been measured: that two of them starve a third was derived from the code.
 
 ---
 ## 2026-12-25 (aux): two programs that did not hear a resize, and a machine that was saved to a file

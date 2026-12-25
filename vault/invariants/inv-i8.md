@@ -27,8 +27,9 @@ one of them has, at some point, produced a real starvation:
 - **Dispatch order.** `pick_next` serves the highest-priority non-empty
   band; within a band the thread whose slice was granted first. A slice is
   charged for all its thread runs, across sleeps, and a new grant is always
-  the latest, so a waiting thread is behind a fixed set of threads, each for
-  the rest of one slice. That gives rotation within a band — but explicitly
+  the latest, so a waiting thread is behind a fixed set of threads, and the one
+  that was running when it woke, each for the rest of one slice. That gives
+  rotation within a band — but explicitly
   **not across** bands ([[sub-kernel-sched]]). Until 2026-12-25 only a yield
   or a preemption moved a key, and threads that slept before their slice ended
   starved a waiting one (S29-482); `scheduler.tla` assumes the fair choice

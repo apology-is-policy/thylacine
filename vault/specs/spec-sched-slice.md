@@ -5,7 +5,7 @@ title: "sched_slice.tla"
 models: [sub-kernel-sched]
 pins: [inv-i8]
 cfgs:
-  - "sched_slice.cfg -- clean: a waiter and three threads that sleep, wake, exit and are born at will; TypeOk + WaiterRuns (count not pinned yet)"
+  - "sched_slice.cfg -- clean (51,840 distinct): a waiter that sleeps and wakes, and three threads that do so, exit and are born at will; TypeOk + WaiterRuns"
   - "sched_slice_buggy_switch_refills.cfg -- each switch-in refills the slice, as until 2026-12-25 (WaiterRuns counterexample)"
   - "sched_slice_buggy_sleep_refills.cfg -- a used slice is refilled at a sleep and keeps its key (WaiterRuns counterexample)"
   - "sched_slice_buggy_new_goes_first.cfg -- a new thread's key is 0, as until 2026-12-25 (WaiterRuns counterexample)"
@@ -21,7 +21,8 @@ choice among the runnable threads least of all.
 
 ## What it pins
 
-- **WaiterRuns** -- a thread that waits gets the CPU, whatever the others do. This is the fairness that [[spec-scheduler]]
+- **WaiterRuns** -- a thread that waits gets the CPU, whatever the others do, and also when it woke behind one that is
+  running on a later grant. This is the fairness that [[spec-scheduler]]
   assumes of its Resume, and why that model stayed green over S29-482.
 
 ## What it cannot see

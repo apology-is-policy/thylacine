@@ -119,8 +119,9 @@ Nothing else moves a key: not a wake, not a steal, since every CPU reads the
 same clock and a key sorts the same on all of them.
 
 This is what [[inv-i8]] rests on within a band. A waiting thread has ahead of
-it only threads granted a slice before its own, each for no more than the rest
-of that slice, and every later grant sorts behind it. A thread that wakes with
+it only threads granted a slice before its own, and the one that was running
+when it woke, each for no more than the rest of that slice, and every later
+grant sorts behind it. A thread that wakes with
 some of its slice left keeps its place, so one that wakes often and runs briefly
 does not wait behind every CPU-bound one; that credit is the remainder of one
 slice at most.
@@ -516,9 +517,10 @@ secondary mis-init. It is kept as a loud failure rather than deleted.
   over the CPU's *own* just-requeued thread — there is no IPI for a local
   self-requeue. The loop must stay deref-free and must not consume
   `need_resched`.
-- **The `vd_t` clamp and rebase are not interchangeable.** `ready_on`
-  clamps (preserving a lower key); `try_steal` rebases (always to the
-  back). Swapping either direction is a starvation bug.
+- **A move between CPUs costs a thread neither its key nor its slice, and gives
+  neither back.** `try_steal` and a wake on another CPU touch neither field: a
+  refill there starves whoever waits on the new CPU, as it did at a switch-in.
+  Test: `scheduler.idle_park_steals_before_parking`.
 - **Band promotion stays narrow.** `sched_mark_interactive` has no
   demotion path, so every new caller permanently widens the set that can
   starve NORMAL. Each caller owes its own trust gate. The seat client's is
@@ -551,9 +553,11 @@ secondary mis-init. It is kept as a loud failure rather than deleted.
   (`proc.cpu_ns_running_thread` holds that what was charged is exactly how
   far the stamp moved). The rest are
   stamped at the single switch chokepoint, single-writer by the
-  `on_cpu`/`I-21` discipline, and **no scheduling decision reads any of
-  them** — a property that has been grep-verified twice (prowl-1,
-  prowl-5) and must stay true.
+  `on_cpu`/`I-21` discipline. **Two of them are policy as well**: `ready_on`
+  takes `nsched == 0` as "has never run" and grants the first slice there, and a
+  pinned thread that has run is placed on `last_cpu` alone. So a path that
+  resets `nsched`, or moves it without a switch-in, is a finding: it hands out
+  slices or keeps an old key. No scheduling decision reads the others.
 
 ## Seams
 
