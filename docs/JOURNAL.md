@@ -22,6 +22,30 @@ needed the operator.
 
 
 ---
+## 2026-12-25, from 13:10Z (leda): a long call gives the CPU away, and the lock too
+
+Seventeenth run, on Opus 5.6. The code is on `long-loops` (over `one-stock`), this branch carries the journal alone.
+
+**What was wrong.** A system call is not preempted (ARCH 8.12), so a loop whose length a program chooses kept its CPU for all of it. Several held the address space's lock as well, and then every page fault of the process waited too. Two entries in the bug list named the loops from reading; nobody had measured them. For 256 MiB on the Pi: attach 643 ms, decommit 45 ms, unmap 32 ms, the last free 27 ms, exit 27 ms, a fork's copy of the space 19 ms.
+
+**What they do now.** Every 256 pages a loop takes the switch that a tick asked for, and a call can end there when its thread is to die (`sched_loop_pause`). The attach makes its memory without the lock. A decommit and an unmap go in pieces with the lock free in between. A free cannot stop half way and does not know its caller, so it offers the CPU where a syscall body may give it, and goes on where a lock is held (`sched_loop_offer`). The Loom chain walk goes on from the entry it sent and no longer starts from the head for each one.
+
+**The wrong turns.**
+- I built a yield beside one that was there (`sched_yield_if_asked`), because I had searched for a name and not in the dossier.
+- The first form of the long unmap released the pages in pieces and then unmapped the range. It compiled, and its commit said plainly that a sibling could read zeroes from memory that was going away. Asking what the operator would have to approve about that showed that nothing had to be approved: a piece can be a whole unmap of its own part. Only `MAP_FIXED` keeps the first form, since it may not leave a hole.
+- Two planted faults had not been compiled and did not build on the Pi. The run reports them as not run; its end line still said 0.
+- A test may start its other thread too early: the loop that prepares the memory gives the CPU away as well, and the test then shows a yield that is not the one it is about.
+
+**Found on the way.**
+- The follow-ups' first bake stopped at Stratum's host tools: my `build/` is a copy of another worktree's, and CMake refuses a cache made in another place the first time the tools are rebuilt, which was three days after the copy. The script drops such a directory now (branch `copied-build-dir`, 64 cases, three of them red without the change). The room is told.
+- Two more loops of a length the program chooses, at the end of an address space: up to 65,536 mappings dropped in one hold, and one page table for each 2 MiB touched. Neither was in the bug list.
+
+**What was run.** The follow-ups at eb8ba5a93: ci bake, the whole boot (3016 of 3016), the host set (34 checkers, 314 legs), one planted fault red by its own test with a green control. `long-loops` on the Pi: whole boots of its first two versions (3033 of 3033 each) and twelve planted faults, each red by its own test. The first boot of the pieces was 3041 of 3042: a test of mine expected a block of 100 pages to be billed as 100, and it is billed as the 128 the allocator takes.
+
+**Open.** The follow-ups' 50 SMP boots and three pictures, then their landing. For `long-loops`: the boot after that correction, its planted faults, the second measurement, audit round 28. A fork's copy of the space and the end of a code region stay in one hold.
+
+---
+
 ## 2026-12-25, from 11:08Z (leda): each CPU's stock holds single pages alone
 
 Sixteenth run, on Opus 5.6. The work is on `one-stock` (over `room-first`), this branch carries the journal alone. The operator's vote: the per-CPU stock of 2 MiB blocks goes, the single pages stay.
