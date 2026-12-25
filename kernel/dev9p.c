@@ -1535,6 +1535,23 @@ static bool dev9p_lends(struct Spoor *c) {
     return p && !p9_client_is_gone(p->client);
 }
 
+static struct Spoor *dev9p_again(struct Spoor *c, int *why) {
+    struct dev9p_priv *p = priv_of(c);
+    if (!p || !p->attached_owner) return NULL;
+    return p9_attached_again(p->attached_owner, c, why);
+}
+
+static const void *dev9p_family(const struct Spoor *c) {
+    const struct dev9p_priv *p = c ? (const struct dev9p_priv *)c->aux : NULL;
+    return p && p->magic == DEV9P_PRIV_MAGIC && p->attached_owner ? p->attached_owner->again : NULL;
+}
+
+static u64 dev9p_newest(const struct Spoor *c) {
+    const struct dev9p_priv *p = c ? (const struct dev9p_priv *)c->aux : NULL;
+    return p && p->magic == DEV9P_PRIV_MAGIC && p->attached_owner
+               ? p9_attached_newest(p->attached_owner, c) : 0;
+}
+
 static struct Walkqid *dev9p_walk(struct Spoor *c, struct Spoor *nc,
                                     const char **name, int nname) {
     struct dev9p_priv *src_priv = priv_of(c);
@@ -4473,6 +4490,9 @@ VISIBLE_IF_KERNEL_TESTS struct Dev dev9p = {
     .attach   = dev9p_attach_spec,
     .walk     = dev9p_walk,
     .lends    = dev9p_lends,
+    .again    = dev9p_again,
+    .family   = dev9p_family,
+    .newest   = dev9p_newest,
     .walk_attrs = dev9p_walk_attrs,   // POUNCE: Twalkgetattr (the stalk fast path)
     .open_cached = dev9p_open_cached, // FID-LIFECYCLE: the fidless cached open
     .stat     = dev9p_stat,

@@ -146,7 +146,27 @@ struct SrvConnectAdmission {
     struct SrvConn *conn;        // own create ref; borrowed until release
     u64 generation;
     bool published;
+    bool cap_posted;             // the post is a user's (CAP_POST_SERVICE), not a trusted one's
 };
+// What a mount of a 9P service keeps, to open its name again once the server is gone
+// (docs/NET-SUPERVISION-DESIGN.md): the registry and the name, for whom the session was
+// made, and who served it. All by value but the registry, whose reference it owns.
+struct SrvAgain {
+    struct SrvRegistry *view;
+    u64  peer_stripes;
+    int  peer_pid;
+    u32  peer_principal;
+    u32  peer_gid;
+    u32  server_principal;
+    bool server_cap_posted;
+    u8   name_len;
+    char name[SRV_NAME_MAX];
+};
+// Open it: a new session's root, or NULL and *why a positive errno. `walker` is the Proc on
+// whose path this happens (proc_stripes); it lends nothing to the new session, and is only
+// kept from waiting for itself.
+struct Spoor *devsrv_open_again(const struct SrvAgain *of, u64 walker, int *why);
+void devsrv_again_clear(struct SrvAgain *of);
 // Caller pins the root Spoor through capture. Only an actual native CWALKONLY
 // registry root is accepted. No global fallback, peer I/O or capability mint.
 int devsrv_service_target_init(struct Spoor *root, const char *name, u32 len,

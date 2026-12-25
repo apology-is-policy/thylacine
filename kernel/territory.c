@@ -1161,7 +1161,7 @@ static inline struct mkey spoor_mkey(const struct Spoor *s) {
     return k;
 }
 
-// would_create_mount_cycle(t, source, mountpoint): would adding the mount edge
+// would_create_mount_cycle(t, key(source), key(mountpoint)): would adding the mount edge
 // `key(mountpoint) -> key(source)` (walking onto the mount point crosses to the
 // source's tree) create a cycle in `t`'s mount-identity graph? I-3 (mount points
 // form a DAG, never a cycle) -- the mount-table analog of would_create_cycle for
@@ -1179,11 +1179,7 @@ static inline struct mkey spoor_mkey(const struct Spoor *s) {
 // covered entry (MCOVERED) is a self-edge -- its source IS its point -- so it
 // leads back to a point already reached and needs no exemption. Caller holds
 // ns_lock.
-static bool would_create_mount_cycle(struct Territory *t,
-                                     const struct Spoor *source,
-                                     const struct Spoor *mountpoint) {
-    struct mkey src = spoor_mkey(source);
-    struct mkey dst = spoor_mkey(mountpoint);
+static bool would_create_mount_cycle(struct Territory *t, struct mkey src, struct mkey dst) {
     if (mkey_eq(src, dst)) return true;            // self-mount
 
     u32 pass = mvisit_next(t);
@@ -1251,7 +1247,7 @@ int mount(struct Territory *territory, struct Spoor *source,
     // (a self-mount, or a cross-tree oscillation). stalk-2 audit F1 -- enforce
     // the DAG here rather than relying on cross_mounts' loop bound, so a
     // cyclic mount cannot be installed + then resolve to a wrong endpoint.
-    if (would_create_mount_cycle(territory, source, mountpoint)) { rc = -3; goto out; }
+    if (would_create_mount_cycle(territory, spoor_mkey(source), spoor_mkey(mountpoint))) { rc = -3; goto out; }
 
     h = mhead_of(territory, mountpoint);
 
@@ -1550,6 +1546,8 @@ int mount_members_snapshot(struct Territory *territory, struct Spoor *probe,
     return n;
 }
 
+static bool noexec_covers(struct Territory *territory, int dc, u64 devno, const void *family);
+
 bool mount_is_point_id(struct Territory *territory, int dc, u64 devno,
                        u64 qid_path) {
     if (!territory)                    return false;
@@ -1561,7 +1559,40 @@ bool mount_is_point_id(struct Territory *territory, int dc, u64 devno,
     return hit;
 }
 
+int mount_source_replace(struct Territory *territory, struct Spoor *old, struct Spoor *now) {
+    if (!territory)                    return 0;
+    if (territory->magic != PGRP_MAGIC) extinction("mount_source_replace on corrupted Territory");
+
+    int rc = 0;
+    u32 swapped = 0;
+    spin_lock(&territory->ns_lock);
+    for (struct PgrpMount *m = territory->mfirst; m; m = m->tnext) {
+        if (m->source != old || (m->flags & MCOVERED)) continue;
+        // I-3: a point may lie in the new tree already, made through a descriptor.
+        if (would_create_mount_cycle(territory, spoor_mkey(now),
+                               (struct mkey){ m->head->dc, m->head->devno, m->head->qid_path })) {
+            rc = -1;
+            break;
+        }
+        spoor_ref(now);
+        m->source = now;
+        swapped++;
+    }
+    spin_unlock(&territory->ns_lock);
+    while (swapped--) spoor_clunk(old);         // never the last: the caller holds one
+    return rc;
+}
+
 bool mount_noexec_covers(struct Territory *territory, int dc, u64 devno) {
+    return noexec_covers(territory, dc, devno, NULL);
+}
+
+bool mount_noexec_covers_file(struct Territory *territory, const struct Spoor *sp) {
+    return noexec_covers(territory, sp->dc, sp->devno,
+                         sp->dev && sp->dev->family ? sp->dev->family(sp) : NULL);
+}
+
+static bool noexec_covers(struct Territory *territory, int dc, u64 devno, const void *family) {
     if (!territory)                    return false;
     if (territory->magic != PGRP_MAGIC) extinction("mount_noexec_covers on corrupted Territory");
 
@@ -1574,7 +1605,9 @@ bool mount_noexec_covers(struct Territory *territory, int dc, u64 devno) {
         // dc/devno are set at spoor_alloc and never mutate, so reading them
         // through the entry needs only the ns_lock that keeps `source` alive.
         if (!m->source) continue;
-        if (m->source->dc == dc && m->source->devno == devno) {
+        const struct Spoor *s = m->source;
+        if (s->dc == dc && (s->devno == devno ||
+                            (family && s->dev && s->dev->family && s->dev->family(s) == family))) {
             noexec = true;
             break;
         }
@@ -1622,18 +1655,26 @@ bool mount_noexec_covers(struct Territory *territory, int dc, u64 devno) {
 
 // Mark reached, and queue, every point not yet reached in the device instance
 // of `s` -- in its dc alone when its Dev's walk does not preserve devno.
-static void shed_reach(struct Territory *t, u32 pass, const struct Spoor *s,
-                       struct PgrpMhead **work) {
-    bool any_devno = s->dev && s->dev->devno_per_walker;
+static void shed_reach_in(struct Territory *t, u32 pass, int dc, u64 devno, bool any_devno,
+                          struct PgrpMhead **work) {
     for (int b = 0; b < PGRP_MOUNT_HASH; b++) {
         for (struct PgrpMhead *h = t->mhash[b]; h; h = h->hnext) {
-            if (h->visit == pass || h->dc != s->dc) continue;
-            if (!any_devno && h->devno != s->devno) continue;
+            if (h->visit == pass || h->dc != dc) continue;
+            if (!any_devno && h->devno != devno) continue;
             h->visit = pass;
             h->work  = *work;
             *work    = h;
         }
     }
+}
+
+// A source whose session another one took the place of is crossed into that one's tree, though
+// no path of this namespace has met it yet: a point in there was made through a descriptor.
+static void shed_reach(struct Territory *t, u32 pass, const struct Spoor *s,
+                       struct PgrpMhead **work) {
+    shed_reach_in(t, pass, s->dc, s->devno, s->dev && s->dev->devno_per_walker, work);
+    u64 newest = s->dev && s->dev->newest ? s->dev->newest(s) : 0;
+    if (newest) shed_reach_in(t, pass, s->dc, newest, false, work);
 }
 
 // Unlink every entry whose point `pass` did not mark, and each point that leaves with no

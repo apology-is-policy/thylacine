@@ -208,35 +208,25 @@ static struct SrvConn *srv_backlog_pop_locked(struct SrvService *e) {
 // OUTSIDE reg->lock — the srvconn.c teardown discipline keeps those off
 // any path that re-enters the registry lock.
 static void srv_registry_drain(struct SrvRegistry *reg) {
-    struct SrvConn *drained[SRV_MAX_SERVICES * SRV_ACCEPT_BACKLOG];
-    u32             n_drained = 0;
-    // Snapshot the per-entry accept Rendez + poll-list pointers BEFORE
-    // clearing — a thread blocked in srv_accept_blocking or polling the
-    // listener must be woken so it observes state != LIVE and returns.
-    struct Rendez           *waked[SRV_MAX_SERVICES];
-    struct poll_waiter_list *poll_waked[SRV_MAX_SERVICES];
-
-    irq_state_t s = spin_lock_irqsave(&reg->lock);
+    // One entry at a time: what this holds of them lies on the kernel stack, and the end of a
+    // 9P session deep in a path's resolution comes here (devsrv_again_clear).
     for (u32 i = 0; i < SRV_MAX_SERVICES; i++) {
         struct SrvService *e = &reg->entries[i];
-        for (;;) {
-            struct SrvConn *cn = srv_backlog_pop_locked(e);
-            if (!cn) break;
-            drained[n_drained++] = cn;
-        }
+        struct SrvConn *drained[SRV_ACCEPT_BACKLOG];
+        u32 n = 0;
+        irq_state_t s = spin_lock_irqsave(&reg->lock);
+        for (struct SrvConn *cn; n < SRV_ACCEPT_BACKLOG && (cn = srv_backlog_pop_locked(e)); )
+            drained[n++] = cn;
         srv_clear_locked(e);
-        waked[i]      = &e->accept_rendez;
-        poll_waked[i] = &e->poll_list;
-    }
-    spin_unlock_irqrestore(&reg->lock, s);
-
-    for (u32 i = 0; i < n_drained; i++) {
-        srvconn_teardown(drained[i]);
-        srvconn_unref(drained[i]);
-    }
-    for (u32 i = 0; i < SRV_MAX_SERVICES; i++) {
-        wakeup(waked[i]);
-        poll_waiter_list_wake(poll_waked[i]);
+        spin_unlock_irqrestore(&reg->lock, s);
+        for (u32 k = 0; k < n; k++) {
+            srvconn_teardown(drained[k]);
+            srvconn_unref(drained[k]);
+        }
+        // A thread blocked in srv_accept_blocking, or polling the listener, observes
+        // state != LIVE and returns.
+        wakeup(&e->accept_rendez);
+        poll_waiter_list_wake(&e->poll_list);
     }
 }
 
@@ -1266,7 +1256,7 @@ static int srv_connect_prepare(struct SrvRegistry *view, const char *name, u8 le
     srv_registry_ref(view);
     *out = (struct SrvConnectAdmission) {
         .view = view, .service = post.service, .conn = cn,
-        .generation = post.generation,
+        .generation = post.generation, .cap_posted = post.cap_posted,
     };
     return 0;
 }
@@ -1311,6 +1301,62 @@ void devsrv_connect_release(struct SrvConnectAdmission *a) {
     }
     if (a->view) srv_registry_unref(a->view);
     *a = (struct SrvConnectAdmission){0};
+}
+
+// Make the published connection of a 9P-mode service a session: its root, or NULL with *err the
+// reason (0: a conn that carries a session already) and the conn torn down. Runs the handshake,
+// with no lock held. Drops the admission either way.
+static struct Spoor *srv_session_of(struct SrvConnectAdmission *a, u32 principal, u32 gid, int *err) {
+    // Strict and uncaped: the cape's no-escalation argument rests on the
+    // attacher holding the raw transport, which a 9P-mode opener never does
+    // (a DMSRVCAPE post is byte-mode only, so none reaches here).
+    *err = 0;
+    struct Spoor *root = srvconn_attach_dev9p_root_for(a->conn, NULL, 0, principal, gid,
+                                                       /*flags=*/0, err);
+    // A refused take answers no errno (vote M68): that conn carries another
+    // mount's session. Unreachable for the conn this open just minted, which
+    // it takes first, but the helper's contract binds every caller.
+    if (!root && *err != 0) srvconn_teardown(a->conn);   // idempotent (the helper may already have torn it)
+    devsrv_connect_release(a);      // the root owns the session, the poster the backlog ref
+    return root;
+}
+
+struct Spoor *devsrv_open_again(const struct SrvAgain *of, u64 walker, int *why) {
+    *why = T_E_NOENT;
+    struct srv_post_snapshot post;
+    int rc = srv_capture_post(of->view, of->name, of->name_len, 0, NULL, false, &post);
+    if (rc) { *why = -rc; return NULL; }
+    // The name of a user's own post may be taken by another user once its poster is dead; a
+    // trusted one's may not (srv_reserve_in). A mount goes on with the server it was made for.
+    if (post.mode != SRV_MODE_9P || post.cap_posted != of->server_cap_posted ||
+        post.poster_principal != of->server_principal) { *why = T_E_ACCES; return NULL; }
+    // The server itself on a path through its own mount: it would wait for its own answer.
+    if (post.poster_stripes == walker) { *why = T_E_IO; return NULL; }
+
+    // For the one the first session was made for, never for the walker, whose path only
+    // happens to be the first over a dead session that others share. Without the console:
+    // that is something a Proc has now, not something its mount keeps.
+    struct ProcServiceIdentity id = {
+        .access  = { .principal_id = of->peer_principal, .primary_gid = of->peer_gid },
+        .stripes = of->peer_stripes, .pid = of->peer_pid, .console_attached = false,
+    };
+    struct SrvConnectAdmission a;
+    rc = srv_connect_prepare(of->view, of->name, of->name_len, post.generation, post.service,
+                             false, &id, &a);
+    if (rc) { *why = -rc; return NULL; }
+    rc = devsrv_connect_publish(&a);
+    if (rc) { devsrv_connect_release(&a); *why = -rc; return NULL; }
+    devsrv_connect_wake(&a);
+    int err = 0;
+    struct Spoor *root = srv_session_of(&a, of->peer_principal, of->peer_gid, &err);
+    *why = root ? 0 : err ? -err : T_E_IO;
+    return root;
+}
+
+void devsrv_again_clear(struct SrvAgain *of) {
+    struct SrvRegistry *view = of->view;
+    *of = (struct SrvAgain){0};
+    if (view) srv_registry_unref(view);
 }
 
 VISIBLE_IF_KERNEL_TESTS
@@ -1359,25 +1405,27 @@ struct Spoor *devsrv_open_connect(struct Proc *p, struct Spoor *c, int omode) {
     // The blocking handshake runs lock-free here; the poster (corvus), woken
     // above, accepts + responds concurrently. On any failure the conn is torn
     // down so the poster's accept sees a dead conn.
-    // Strict and uncaped: the cape's no-escalation argument rests on the
-    // attacher holding the raw transport, which a 9P-mode opener never does
-    // (a DMSRVCAPE post is byte-mode only, so none reaches here).
+    struct SrvAgain of = {
+        .view = ref->reg, .peer_stripes = id.stripes, .peer_pid = id.pid,
+        .peer_principal = id.access.principal_id, .peer_gid = id.access.primary_gid,
+        .server_principal = cn->server_principal, .server_cap_posted = admission.cap_posted,
+        .name_len = ref->name_len,
+    };
+    for (u32 i = 0; i < ref->name_len; i++) of.name[i] = ref->name[i];
     int err = 0;
-    struct Spoor *root = srvconn_attach_dev9p_root(cn, NULL, 0, p, /*flags=*/0,
-                                                   &err);
+    struct Spoor *root = srv_session_of(&admission, id.access.principal_id,
+                                        id.access.primary_gid, &err);
     if (!root) {
         // A handshake a caught note cancelled reports that, or the call reads EIO and
         // no restart follows (ARCH 8.8.3). Any other failure keeps the generic open
         // error above.
         if (err == -T_E_INTR) ref->open_errno = err;
-        // A refused take answers no errno (vote M68): that conn carries another
-        // mount's session. Unreachable for the conn this open just minted, which
-        // it takes first, but the helper's contract binds every caller.
-        if (err != 0) srvconn_teardown(cn);   // idempotent (the helper may already have torn it)
-        devsrv_connect_release(&admission);         // drop admission refs; the poster drains the backlog ref
         return NULL;
     }
-    devsrv_connect_release(&admission);             // drop admission refs; root owns the session, the poster the backlog ref
+    // A mount made of this root finds the service again by its name. Without the memory for
+    // that it is an ordinary one, which its server's death ends.
+    srv_registry_ref(of.view);
+    if (!p9_attached_remember(root, &of)) devsrv_again_clear(&of);
     return root;
 }
 

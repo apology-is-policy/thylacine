@@ -4628,6 +4628,28 @@ static int sys_join_cwd_if_relative(struct Proc *p, u64 start_fd_raw,
     return 0;
 }
 
+static s64 sys_resolve_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
+                                      const char *kpath, u64 klen, u64 omode_raw,
+                                      struct Spoor **out, rights_t *rights_out);
+
+// A RELATIVE path with the FROM_ROOT sentinel, against the Territory cwd (dot): POSIX
+// openat(AT_FDCWD, ...). In a frame of its own, because the joined path takes a KiB of the
+// kernel stack and a resolution is what comes below it: an absolute path, and the open leg of a
+// create, which has joined already, go without. The joined path is absolute, so this is
+// entered once.
+static __attribute__((noinline))
+s64 sys_resolve_in_cwd(struct Proc *p, const char *kpath, u64 klen, u64 omode_raw,
+                       struct Spoor **out, rights_t *rights_out) {
+    char joined[SYS_OPEN_PATH_MAX + 1];
+    const char *rpath;
+    u64 rlen;
+    if (sys_join_cwd_if_relative(p, SYS_WALK_OPEN_FROM_ROOT, kpath, klen,
+                                 joined, sizeof(joined), &rpath, &rlen) != 0)
+        return -1;
+    return sys_resolve_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT, rpath, rlen, omode_raw,
+                                      out, rights_out);
+}
+
 // The resolution half of the open core: everything an open does short of
 // installing the result as an fd. Returns 0 with *out the opened Spoor (the
 // caller owns its reference) and *rights_out the rights an fd for it would
@@ -4648,6 +4670,10 @@ static s64 sys_resolve_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
     struct Spoor *start;
     if (start_fd_raw == SYS_WALK_OPEN_FROM_ROOT) {
         if (!p->territory)                           return -1;
+        // LS-4: stalk still re-clamps ".." at root_spoor, so the join cannot
+        // escape containment (I-28 preserved).
+        if (kpath[0] != '/')
+            return sys_resolve_in_cwd(p, kpath, klen, omode_raw, out, rights_out);
         // RW-4 SA-F1: atomic read+ref under ns_lock (the prior read-then-ref
         // raced a concurrent pivot_root that frees the old root mid-window).
         start = territory_root_ref(p->territory);
@@ -4658,22 +4684,6 @@ static s64 sys_resolve_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
         // Only a directory is a base. "/" from a file would name the file, and open it with
         // rights that its handle does not have.
         if (!(start->qid.type & QTDIR)) { spoor_clunk(start); return -(s64)T_E_NOTDIR; }
-    }
-
-    const char *path_scratch = kpath;
-
-    // LS-4: a RELATIVE path with the FROM_ROOT sentinel resolves against the
-    // Territory cwd (dot) -- POSIX openat(AT_FDCWD, ...). The join lives in
-    // sys_join_cwd_if_relative (shared with the #50 create core so the
-    // sentinel parity is structural); stalk still re-clamps ".." at
-    // root_spoor, so the join cannot escape containment (I-28 preserved).
-    char joined[SYS_OPEN_PATH_MAX + 1];
-    const char *rpath;
-    u64 rlen;
-    if (sys_join_cwd_if_relative(p, start_fd_raw, path_scratch, klen,
-                                 joined, sizeof(joined), &rpath, &rlen) != 0) {
-        spoor_clunk(start);
-        return -1;
     }
 
     int amode = (omode_raw & SYS_WALK_OPEN_OPATH) ? STALK_WALK : STALK_OPEN;
@@ -4691,7 +4701,7 @@ static s64 sys_resolve_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
     // true -> the O_CREATE create-or-open fallback fires; the cache existence
     // checks work) instead of the bare -1 (Go renders that EPERM).
     int serr = T_E_NOENT;
-    struct Spoor *quarry = stalk_err(p, start, rpath, rlen,
+    struct Spoor *quarry = stalk_err(p, start, kpath, klen,
                                      amode, omode_eff, &serr);
     // #844: start (BORROWED by stalk -- it never refs/clunks it) is done now;
     // release the borrow. quarry owns its own ref from stalk.
@@ -7904,7 +7914,7 @@ static bool exec_map_vouched(struct Proc *p, const struct Spoor *sp) {
     if (proc_confined(p)) return false;
     // THE REFINEMENT. Among Devs that may, a specific mount can still be marked
     // MNOEXEC by whoever composed the namespace.
-    return !mount_noexec_covers(p->territory, sp->dc, sp->devno);
+    return !mount_noexec_covers_file(p->territory, sp);
 }
 
 // A file mapping's descriptor, Linux's fget half: one naming nothing, or opened

@@ -543,6 +543,14 @@ bool mount_is_point_id(struct Territory *territory, int dc, u64 devno,
 // Territory. Recorded because the false version actively warned a reader off a
 // change that would have broken nothing.
 bool mount_noexec_covers(struct Territory *territory, int dc, u64 devno);
+// The same of a file, which may lie in a session that took the place of the source's, or in one
+// whose place was taken (Dev.family): the restriction is the mount's, whichever session serves it.
+bool mount_noexec_covers_file(struct Territory *territory, const struct Spoor *sp);
+
+// Put `now` in the place of `old` as the source of every entry of this namespace that has it. The
+// caller holds a reference on both. 0, also where no entry has it any more; -1 where that would
+// close a cycle of mounts (I-3): then an entry keeps `old`.
+int mount_source_replace(struct Territory *territory, struct Spoor *old, struct Spoor *now);
 
 // territory_root_ref: atomically read root_spoor + take a ref under ns_lock, so
 // the read+ref cannot race a concurrent territory_pivot_root / territory_chroot

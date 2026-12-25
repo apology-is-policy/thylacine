@@ -280,6 +280,7 @@ set(KERNEL_TEST_SRCS
     test/test_srvconn.c
     test/test_pts.c
     test/test_devsrv_conn.c
+    test/test_srv_again.c
     test/test_srv_client.c
     test/test_sys_pipe.c
     test/test_sys_mount.c

@@ -202,6 +202,30 @@ static struct Spoor *stalk_stand_on(struct Spoor *src, bool lend, int *why) {
     return q;
 }
 
+// Stand on the source of a mount in `t`. Only here is a session whose server is gone replaced
+// by the one that serves its name now: an open file, a working directory and every other Spoor
+// of the old session stay what they are (I-11). The new root goes into `t`'s entries in the old
+// one's place, so what is asked of an entry's source (I-3's cycle check, MNOEXEC, the shed) is
+// asked of the tree the paths go into; other namespaces learn of it on a path of their own (I-1).
+static struct Spoor *stalk_stand_on_source(struct Territory *t, struct Spoor *src, bool lend,
+                                           int *why) {
+    int out = 0;
+    struct Spoor *now = (src && src->dev && src->dev->again) ? src->dev->again(src, &out) : NULL;
+    if (now && mount_source_replace(t, src, now) != 0) {
+        spoor_clunk(now);
+        now = NULL;
+        out = T_E_LOOP;
+    }
+    if (!now) {
+        if (out == 0) return stalk_stand_on(src, lend, why);
+        if (why) *why = out;
+        return NULL;
+    }
+    struct Spoor *q = stalk_stand_on(now, lend, why);
+    spoor_clunk(now);
+    return q;
+}
+
 // stalk_cross_mounts -- Plan 9 domount (public; also used by the single-hop
 // SYS_WALK_OPEN handler so it crosses identically to stalk). Test `probe`'s
 // (dc, devno, qid.path) identity
@@ -234,7 +258,9 @@ static struct Spoor *stalk_cross_src(struct Proc *p, struct Spoor *src, u32 src_
                                      bool lend, bool *crossed_pheno, int *why) {
     if (why) *why = T_E_IO;
     if (!p || !p->territory || !src) return NULL;
-    struct Spoor *cur = stalk_stand_on(src, lend, why);
+    // A covered member is its point's own directory, not a tree that somebody serves here.
+    struct Spoor *cur = (src_flags & MCOVERED) ? stalk_stand_on(src, lend, why)
+                                               : stalk_stand_on_source(p->territory, src, lend, why);
     if (!cur) return NULL;
     if (src_flags & MCOVERED) return cur;
     struct Spoor *id = cur;                        // identity to re-test each round
@@ -244,7 +270,7 @@ static struct Spoor *stalk_cross_src(struct Proc *p, struct Spoor *src, u32 src_
         if (!next) break;                          // the crossed link is not itself a point
         if (mflags & MCOVERED) { spoor_clunk(next); break; }   // `cur` is that directory
         if ((mflags & MPHENO_LINUX) && crossed_pheno) *crossed_pheno = true;
-        struct Spoor *crossed = stalk_stand_on(next, lend, why);
+        struct Spoor *crossed = stalk_stand_on_source(p->territory, next, lend, why);
         spoor_clunk(next);
         if (!crossed) { spoor_clunk(cur); return NULL; }
         spoor_clunk(cur);                          // keep only the latest link
