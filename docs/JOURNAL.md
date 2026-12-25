@@ -38,8 +38,8 @@ Branch corona/accounts-on-b3k, d96437779. Opus 5.6. Three merges (129046247 main
   blocks were never counted going out, so the test would have reported a leak that is none. thylacine-main found it; the
   allocation is counted now, and it is the only one outside `kmalloc` whose blocks `kfree` takes back.
 - **The first try of this boot made no image** (11:15Z). A check that the WebKit patches and the kernel agree on numbers
-  still took a run loop's 63 descriptors as "what poll() takes", which is 512 with the socket branch. leda had cured
-  it already; c5d062398 is that commit, picked. The check runs in a bake and not among the host checks I had run
+  still measured a run loop's 63 descriptors against all that `poll()` takes, which is 1024 with the socket branch, and
+  its self-test failed. leda had cured it already; c5d062398 is that commit, picked. The check runs in a bake and not among the host checks I had run
   after the merge.
 - **A correction:** 129046247 says 20 native host checks passed; 21 ran and passed.
 - **Owed:** the programs' use of vouchers on this tip in more than capacity-probe and tapestry-storage; the landing,
