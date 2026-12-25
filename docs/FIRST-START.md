@@ -96,6 +96,7 @@ user's passphrase by the phrase rolls the user's phrase and leaves the system's 
 
 `joey` starts it on the console, with the descriptors a login gets, `CAP_SET_IDENTITY` and no other
 right, once the machine is up and before the first login is offered, for as long as the mark is there.
+Once the machine is closing (POWER-DESIGN.md) it is not started.
 It leaves with 0 when the system is founded; `joey` then offers the login. On any other end `joey`
 starts it again, paced as logins are.
 

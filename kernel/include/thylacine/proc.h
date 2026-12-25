@@ -3320,10 +3320,14 @@ enum sessions_end {
 void proc_sessions_close(enum sessions_end end);
 enum sessions_end proc_sessions_end(void);
 
-// The logins that have a child, and the servers of homes whose login has died. A
-// login has a child from the moment it starts the home's server until it has
-// unmounted the home and reaped it. Walks the process table.
+// The logins that have a child, the servers of homes whose login has died, and the
+// programs that have been ended and are still alive. A login has a child from the moment
+// it starts the home's server until it has unmounted the home and reaped it. A program
+// is alive until its last file is closed or left to the kernel's closer. Walks the
+// process table.
 u32 proc_sessions_left(void);
+// Does p go on when the sessions are ended?
+bool proc_outlives_sessions(const struct Proc *p);
 
 #ifdef KERNEL_TESTS
 void proc_sessions_reopen_for_test(void);

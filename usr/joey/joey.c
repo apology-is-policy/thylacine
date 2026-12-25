@@ -164,9 +164,10 @@ static const char *joey_daemon_name(long pid) {
     return (const char *)0;
 }
 
-// The first line on a readiness pipe, read to its newline: 1 for "READY", 0 for
-// an end of file before any byte (the writer exited without a line), -1 for any
-// other line, a line longer than the buffer, or a read error.
+// The first line on a readiness pipe, read to its newline: 1 for "READY", 2 for
+// "STAYING" (a warden that stays, and keeps no compositor), 0 for an end of file
+// before any byte (the writer exited without a line), -1 for any other line, a line
+// longer than the buffer, or a read error.
 static int joey_read_ready_line(long fd) {
     char line[64];
     unsigned int got = 0;
@@ -177,11 +178,13 @@ static int joey_read_ready_line(long fd) {
         if (line[got] == '\n') break;
         if (++got == sizeof(line)) return -1;
     }
-    static const char ready[] = "READY";
-    if (got != sizeof(ready) - 1) return -1;
-    for (unsigned int i = 0; i < got; i++)
-        if (line[i] != ready[i]) return -1;
-    return 1;
+    static const char *const words[] = { "READY", "STAYING" };
+    for (int w = 0; w < 2; w++) {
+        unsigned int i = 0;
+        while (i < got && words[w][i] == line[i] && line[i]) i++;
+        if (i == got && words[w][i] == '\0') return w + 1;
+    }
+    return -1;
 }
 
 // What the boot check of the compositor's tree found.
@@ -529,6 +532,7 @@ static size_t build_admin_elevate(unsigned char *pl,
 //   subject_kind(1)=0 + phrase_len(2 LE) + phrase + new_pass_len(2 LE) + new_pass
 // No user field (the subject is the fixed system identity), no token, no cap --
 // the console gate + the phrase + the rate limit are corvus's entire gate.
+#if defined(CORVUS_SYSTEM_RECOVERY_PHRASE)
 static size_t build_recover_system(unsigned char *pl,
                                    const unsigned char *phrase, size_t phrase_len,
                                    const char *new_pass, size_t new_pass_len) {
@@ -542,6 +546,7 @@ static size_t build_recover_system(unsigned char *pl,
     for (size_t i = 0; i < new_pass_len; i++) pl[o++] = (unsigned char)new_pass[i];
     return o;
 }
+#endif
 
 // build_wrap — WRAP payload (verb 10).
 //   token(33) + dataset_len(1) + dataset + key_id(8) + dek_len(2) + dek
@@ -4239,6 +4244,9 @@ static void wait_session(long lpid) {
 // R4-F2) so a degraded state cannot busy-spin init into CPU/Proc-table churn.
 // The "needs a sleep primitive" premise of the old deferral was wrong --
 // t_torpor_wait is already a pacer in this file (the stratumd retry).
+// Once the machine is closing (docs/POWER-DESIGN.md) no login is offered: the loop
+// ends and joey only reaps, the file server too.
+//
 // A system without an owner is given one first: /bin/founding runs in login's place for
 // as long as corvus's mark is there (docs/FIRST-START.md section 4).
 #define GETTY_RESPAWN_BACKOFF_US 250000L /* 250 ms -> respawns bounded to ~4/sec */
@@ -4278,6 +4286,13 @@ static int say_unreadable(long err, int looks, int told) {
     return 1;
 }
 
+// Whether /ctl/power, open at `fd`, says that a shutdown has begun: it is readable to
+// poll from then on, and not before. A read would tell it only once for each open.
+static int machine_is_closing(long fd) {
+    struct pollfd pfd = { .fd = (int)fd, .events = POLLIN, .revents = 0 };
+    return fd >= 0 && t_poll(&pfd, 1, 0) == 1 && (pfd.revents & POLLIN) != 0;
+}
+
 // session_getty_loop -- the getty. `cfd` is the /dev/cons handle (fd 0/1/2);
 // `consctl_fd` is the /dev/consctl mode-control handle joey opened while still
 // console-attached (>= 0), or -1 if it could not be opened. When present, it is
@@ -4298,12 +4313,21 @@ static void session_getty_loop(long cfd, long consctl_fd) {
     unsigned int fds[4] = { (unsigned int)cfd, (unsigned int)cfd, (unsigned int)cfd,
                             (unsigned int)consctl_fd };
     unsigned int getty_pacer = 0; /* never-woken pacer word for the backoff */
+    // Held open: a path is not walked again while the file server is stopping.
+    long power_fd = t_open(T_WALK_OPEN_FROM_ROOT, "/ctl/power", 10, T_OREAD);
+    if (power_fd < 0) t_putstr("joey: /ctl/power does not open; logins are offered during a shutdown\n");
     int looks = 0, told = 0;
     for (;;) {
         reap_adopted_orphans();
+        if (machine_is_closing(power_fd)) {
+            t_putstr("joey: the machine is shutting down; no login is offered\n");
+            break;
+        }
         long err = 0;
         enum owner owner = owner_of_the_system(&err);
         if (owner == OWNER_UNREADABLE) {
+            // A shutdown that began meanwhile stops the file server too.
+            if (machine_is_closing(power_fd)) continue;
             told = say_unreadable(err, ++looks, told);
             (void)t_torpor_wait(&getty_pacer, 0, GETTY_UNREADABLE_US);
             continue;
@@ -4347,7 +4371,7 @@ static void session_getty_loop(long cfd, long consctl_fd) {
     }
     for (;;) {
         int st = 0;
-        // Fallback (login unspawnable): blocking wait-any IS the orphan
+        // No login is offered (unspawnable, or closing): blocking wait-any IS the orphan
         // reaper here; never exit. With live children (stratumd/corvus) it
         // blocks; adopted zombies wake it (the kernel posts an adopted-
         // zombie wakeup to init's child_done).
@@ -8922,10 +8946,10 @@ static int joey_main(void) {
     // exclude it. A hardware broker is not a test.
     //
     // What IS a test is the fixture half of the bind database -- menagerie-probe
-    // (the 5c grant proof, which binds a pl061 QEMU-virt really provides) and
+    // (the 5c grant proof, which binds a node QEMU-virt really provides) and
     // crash-probe (the 5e-2 restart loop). Those stay opt-in: only a probes
     // build passes --with-fixtures, so a shipped box binds real hardware only.
-    int compositor_kept = 0;   // warden is resident, keeping one
+    int compositor_kept = 0;   // warden is resident and keeps one
     {
         static const char wd_name[] = "warden";
 #if THYLA_BOOT_PROBES
@@ -8945,12 +8969,14 @@ static int joey_main(void) {
         // whose manifest declares `caps = ["csprng"]` (tapestryd, which mints
         // the one-shot placement claims). I-2: a child holds at most its
         // parent's caps, so the warden must hold the bit to pass it down.
+        // CAP_POWER and CAP_TCB_DIAL likewise, for power-key alone
+        // (docs/POWER-DESIGN.md section 2).
         // COMPOSITOR-SUPERVISION.md section 3: a warden that started the
-        // compositor stays to keep it, so joey waits for its readiness line --
-        // the handshake the warden uses with its own drivers -- and records it
-        // among the daemons it never waits for. Its fd 1 is that pipe; 0 and 2
-        // are /dev/null. A warden with no compositor exits after binding with
-        // no line, and joey reaps it as before.
+        // compositor or a driver it restarts stays to keep it, so joey waits for
+        // its readiness line -- the handshake the warden uses with its own
+        // drivers -- and records it among the daemons it never waits for. Its
+        // fd 1 is that pipe; 0 and 2 are /dev/null. A warden with nothing to
+        // keep exits after binding with no line, and joey reaps it.
         long wd_rd = -1, wd_wr = -1;
         long wd_null = t_open(T_WALK_OPEN_FROM_ROOT, "/dev/null", 9, T_ORDWR);
         if (wd_null < 0 || t_pipe(&wd_rd, &wd_wr) < 0) {
@@ -8967,7 +8993,7 @@ static int joey_main(void) {
             .argc          = wd_argc,
             .fd_list_va    = (unsigned long)wd_fds,
             .fd_count      = 3,
-            .cap_mask      = T_CAP_HW_CREATE | T_CAP_CSPRNG_READ,
+            .cap_mask      = T_CAP_HW_CREATE | T_CAP_CSPRNG_READ | T_CAP_POWER | T_CAP_TCB_DIAL,
             .perm_flags    = T_SPAWN_PERM_MAY_POST_SERVICE | T_SPAWN_PERM_SEAT_MANAGER,
             .ext_flags     = T_SPAWN_EXT_ACCOUNT,
         }, .acct = { .account_h = (unsigned int)g_services_account,
@@ -8994,10 +9020,11 @@ static int joey_main(void) {
         int wd_status = -1;
         long wd_reaped = wd_ready > 0 ? wd_pid : t_wait_pid_for((int)wd_pid, 0, &wd_status);
         if (wd_ready > 0) {
-            compositor_kept = 1;
+            compositor_kept = wd_ready == 1;
             joey_daemon_record(wd_pid, "warden");   // #80
             wd_status = 0;
-            t_putstr("joey: warden resident (keeps the compositor)\n");
+            t_putstr(compositor_kept ? "joey: warden resident (keeps the compositor)\n"
+                                     : "joey: warden resident (keeps no compositor)\n");
         }
         if (wd_reaped != wd_pid || wd_status != 0) {
             // Structural only: the warden returns 1 when it could not SPAWN a

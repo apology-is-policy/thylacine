@@ -456,7 +456,8 @@ warden is a machine with no display, and the renderer is skipped. Witnesses:
 `ls-gpu-sever-boot`, whose lever has joey sever the compositor just before the
 check, and `ls-gpu-sever-away`, whose lever (`thylacine.test-boot-away`, a probes build
 only) has joey sever it and make no check, so that the renderer always starts with no
-compositor there.
+compositor there. Resident is a warden that said `READY`; one that said `STAYING` keeps
+drivers and no display ([[sub-warden]]).
 
 The GPU seam's entire authority model keys on the connection: the owning
 connection gates every context and buffer resolve, and one context per
@@ -593,7 +594,13 @@ other failure joey offers nothing and looks again every 2 s (`say_unreadable`). 
 to commit and answers nobody any more: the person is told at once to switch the machine off. Another error
 can be joey's own, for want of memory or a descriptor, and pass, so it is said with its number and only the
 fifth in a row is taken for the disk: whoever is told to cut the power may have unsaved work. Both functions run
-over a mocked open in `tools/test-joey-owner.py`.
+over a mocked open in `tools/test-joey-owner.py`. A closing
+machine says none of this: its file server is stopping.
+
+**No login on a machine that is closing.** Before it starts a login, the getty loop reads
+`/ctl/power` (`machine_is_closing`). Once that says closing it says so, offers none, and goes on
+reaping. The kernel would end such a login at its birth anyway ([[sub-kernel-power]]); without
+the question the loop would start one after the other until the power goes.
 
 **The adopted-orphan reaper.** A Proc whose parent exits is reparented to joey,
 and its zombie waits in joey's children until joey reaps it.
@@ -772,11 +779,10 @@ event-driven; no timing constant appears in this path.
   pool was populated with them) and `--require-clade` turn those skips into
   failures.
 
-- joey's **warden** spawn mask is `CAP_HW_CREATE | CAP_CSPRNG_READ` (+
-  `SPAWN_PERM_MAY_POST_SERVICE`) since H-4b-1 (2026-09-02): the warden never
-  draws entropy itself, it confers the second bit on the one driver whose
-  manifest declares `caps = ["csprng"]` (tapestryd, which mints unguessable
-  placement claims) -- under I-2 a child holds at most its parent's caps, so
+- joey's **warden** spawn mask is `CAP_HW_CREATE | CAP_CSPRNG_READ | CAP_POWER |
+  CAP_TCB_DIAL` (+ `SPAWN_PERM_MAY_POST_SERVICE`): the warden uses none but the first
+  itself, it confers the others on the drivers whose manifests name them (tapestryd's
+  entropy; the power button's driver, [[sub-shutdown]]) -- under I-2 a child holds at most its parent's caps, so
   joey must hand the warden every bit it may pass down ([[sub-warden]]).
 - The keyfile is read from a literal `/bin/system.key`, in the initrd's `bin/`;
   the FHS-shaped `/etc/stratum/` placement is a deferred lift.

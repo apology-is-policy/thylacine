@@ -454,7 +454,7 @@ two; only the outline is drawn finer. `typography::glyph(font, k, ch)` gives
 the advance and the box in layout pixels and a mask `k` times as wide and as
 high, and `width` measures with the advances, which are the same in both sets.
 So a word wraps at the same place and a line is on the same row at either
-scale, and the layout's host tests (the 127 capability subsets by nine states
+scale, and the layout's host tests (every capability set a grant can hold by nine states
 at 800x720) hold for both without being run twice. Nothing is resampled at run
 time: `text` reads the mask of the raster's own scale, a mask pixel for a
 device pixel. The emblem's two diagonals are the only other thing finer than a
@@ -1406,6 +1406,8 @@ Redeemed grants then use the existing legate lifecycle.
 principal/PID columns, amber-edged capability area, lifetime explanation,
 outlined key field and footer actions. An axe and explicit termination wording
 accompany CAP_KILL. Every requested capability retains its exact kernel name.
+`model::CAPS` is what a frame may name; any other bit refuses the frame. The renderer does not compile
+unless it has words for exactly that set.
 The PID is authenticated model data; no executable label is fabricated from the
 HTML's sample request. Numeric UID and eligibility level remain visible.
 
@@ -1421,9 +1423,9 @@ Layout measures the actual baked glyph advances before painting. It chooses a
 compact spacing/type variant if the ordinary layout will not fit; long names
 and notices wrap rather than being ellipsized. Invalid semantics, mask counts,
 geometry or backdrop length are rejected before any destination pixel changes.
-The minimum remains 800x720, in layout pixels. Host tests cover all 127
-nonempty capability
-subsets across nine verdict states with maximum-length principal, level,
+The minimum remains 800x720, in layout pixels. Host tests cover every capability set that a grant can
+hold (the 127 of the clearances, and those of an imperium with CAP_POWER)
+across nine verdict states with maximum-length principal, level,
 notice and lifetime values. This is bounded-layout evidence, separate from
 real display/input qualification.
 

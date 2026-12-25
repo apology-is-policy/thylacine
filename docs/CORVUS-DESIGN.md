@@ -644,7 +644,7 @@ which is precisely what the capability model exists to prevent.
 
 **The high-stakes path, as built (IM-3, `IMPERIUM-DESIGN.md` §11.5; 2026-09-07).** The
 diagram's "high-stakes -> the TRUSTED PATH" branch is `IMPERIUM_REQUEST` (verb 19) for a
-`DISTINCT_SECRET` level (the built-in `imperium`: `DAC_OVERRIDE | CHOWN | KILL`, 4 h,
+`DISTINCT_SECRET` level (the built-in `imperium`: `DAC_OVERRIDE | CHOWN | KILL | POST_SERVICE | POWER`, 4 h,
 PROPAGATING). Eligibility for such a level is granted WITH the subject's initial
 per-(user, level) key (the `CLEARANCE_GRANT` key tail; ratified fork F4); corvus keeps a
 VERIFIER -- `argon2id(key) -> AEGIS-256 over a random 32-byte token`, the tag is the check,

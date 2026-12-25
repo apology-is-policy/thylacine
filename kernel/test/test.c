@@ -4613,6 +4613,7 @@ struct test_case g_tests[] = {
     { "spawn_job.a_group",                     test_spawn_job_a_group,                     false, NULL },
     { "spawn_job.a_terminal",                  test_spawn_job_a_terminal,                  false, NULL },
     { "spawn_job.where_its_parent_is",         test_spawn_job_where_its_parent_is,         false, NULL },
+    { "spawn_job.a_redeem_meets_the_fork",     test_spawn_job_a_redeem_meets_the_fork,     false, NULL },
     { "spawn_job.the_tail",                    test_spawn_job_the_tail,                    false, NULL },
     { "spawn_job.a_session",                    test_spawn_job_a_session,                    false, NULL },
     { "spawn_job.a_refused_session",            test_spawn_job_a_refused_session,            false, NULL },

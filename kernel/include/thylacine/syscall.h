@@ -2425,7 +2425,7 @@ enum {
     // chrooted, exactly as SYS_CAP_GRANT_CLEARANCE). flags == 0 is a plain
     // clearance grant. CAP_GRANT_FLAG_PROPAGATING (1) makes the scope the
     // redeemer creates a PROPAGATING one: the redeemed caps (bounded to
-    // CAP_GRANTABLE_IMPERIUM = DAC_OVERRIDE|CHOWN|KILL|POST_SERVICE) FLOW to its rfork
+    // CAP_GRANTABLE_IMPERIUM = DAC_OVERRIDE|CHOWN|KILL|POST_SERVICE|POWER) FLOW to its rfork
     // descendants, which die with it. Gated on CAP_GRANT_CLEARANCE (corvus).
     // The REDEEM still rides SYS_CAP_USE; a PROPAGATING grant is redeemable
     // only by a Proc in NO scope (propagating never nests -- abdicate first).

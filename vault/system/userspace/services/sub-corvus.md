@@ -86,8 +86,11 @@ exist, but the interesting half is that everything above rides the same
 20 (CLEARANCE_LIST_SELF) add the lex curiata flow. The request records intent;
 only a SAK-backed trusted episode renders the exact restricted cap set and
 accepts the imperium key. `provincia.rs` composes that trusted panel. The
-imperium level includes DAC_OVERRIDE, CHOWN, KILL and POST_SERVICE; the tool
-can restrict it, never expand it. The pending peer is revalidated before
+imperium level includes DAC_OVERRIDE, CHOWN, KILL, POST_SERVICE and POWER; the tool
+can restrict it, never expand it. The panel begins a new row for a name that would reach its frame:
+the serial grid is 64 columns wide, and until 2026-12-25 it cut what came after, so a fifth cap would have
+been conferred unseen (`provincia::tests`, over every set of names). No level may hold a cap that the
+graphical frame refuses; the build checks that against `lictor::model::CAPS`. The pending peer is revalidated before
 conferral, and the propagating grant is redeemed through the kernel. Key
 state, eligibility and rate limits remain corvus-owned. See [[sub-imperium]]
 and `docs/IMPERIUM-DESIGN.md §11` for the integrated contract. The request's

@@ -68,6 +68,7 @@ mirrors:
   - "tools/interactive/tile-follow.exp (EXTINCTION: only -- prowl and quarry in a tile that is resized)"
   - "tools/interactive/tag-tile.exp (EXTINCTION: only -- the program that a pane's tag names)"
   - "tools/interactive/ls-first-start.exp (EXTINCTION: only -- a system without an owner gets one, across power cuts)"
+  - "tools/interactive/ls-power.exp (EXTINCTION: only -- the machine switching itself off, and a press during the start)"
   - "tools/warp/warp-pair-restart.exp (EXTINCTION: only -- a display broker started after one that was ended)"
   - "tools/interactive/ls-mac-line.exp (EXTINCTION: only -- the line to the Mac, /srv/mac, against a fake app)"
   - "tools/interactive/ls-mac-folders.exp (EXTINCTION: only -- the shared folders through the guest's kernel, against the Mac app)"

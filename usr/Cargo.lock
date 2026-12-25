@@ -649,6 +649,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "fshalt"
+version = "0.1.0"
+dependencies = [
+ "libthyla-rs",
+]
+
+[[package]]
 name = "gallery"
 version = "0.1.0"
 dependencies = [
@@ -1495,6 +1502,15 @@ dependencies = [
  "cpufeatures",
  "opaque-debug",
  "universal-hash",
+]
+
+[[package]]
+name = "power-key"
+version = "0.1.0"
+dependencies = [
+ "fshalt",
+ "libdriver",
+ "libthyla-rs",
 ]
 
 [[package]]

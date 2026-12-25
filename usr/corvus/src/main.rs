@@ -101,6 +101,7 @@ use corvus::founding::{self, VERB_FOUND};
 use corvus::secret::Secret;
 use corvus::store::{self, opened, Kept, Opened, Owed, Unread};
 use corvus::limit::Limit;
+use corvus::provincia;
 use corvus::{sessions, MAX_CONNS, MAX_PASS_LEN, MAX_USER_LEN, TOKEN_LEN};
 use corvus_crypto::*;
 
@@ -115,7 +116,7 @@ use libthyla_rs::{
     t_open, t_poll, t_putstr, t_read, t_rename, t_set_dumpable, t_set_traceable, t_srv_accept,
     t_srv_peer, t_unlink, t_walk_create, t_walk_open, t_write, TPollFd, TSrvPeerInfo,
     T_CAP_AUDIO_GRAPH, T_CAP_CHOWN, T_CAP_DAC_OVERRIDE, T_CAP_DEBUG, T_CAP_GRANT_FLAG_PROPAGATING,
-    T_CAP_POST_SERVICE, T_CAP_HOSTOWNER, T_CAP_JIT, T_CAP_KILL, T_CAP_SET_IDENTITY, T_CONSOLE_EPISODE_ARM, T_CONSOLE_EPISODE_END, T_OPATH,
+    T_CAP_POST_SERVICE, T_CAP_POWER, T_CAP_HOSTOWNER, T_CAP_JIT, T_CAP_KILL, T_CAP_SET_IDENTITY, T_CONSOLE_EPISODE_ARM, T_CONSOLE_EPISODE_END, T_OPATH,
     T_OREAD, T_OWRITE, T_POLLERR, T_POLLHUP, T_POLLIN, T_POLLNVAL, T_WALK_CREATE_DMDIR,
     T_WALK_OPEN_FROM_ROOT,
 };
@@ -126,10 +127,6 @@ use libthyla_rs::time::monotonic_ns;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-
-// IM-3: the trusted-path composer (the provincia cell grid + its serial
-// rasterizer; TRUSTED-PATH.md 7, ratified fork F1).
-mod provincia;
 
 // =============================================================================
 // Heap allocator — required for Argon2id's working-memory matrix.
@@ -1333,7 +1330,8 @@ const MAX_LEVEL_LEN: usize = 32;
 // A clearance level -- a built-in policy object at v1.0 (the coarse set scripture
 // names; no LEVEL_CREATE verb exists, so runtime authoring + per-level-file
 // persistence are a v1.x seam). A level's caps MUST be a subset of the kernel's
-// CAP_GRANTABLE_CLEARANCE ({DAC_OVERRIDE, CHOWN, KILL, DEBUG, JIT, AUDIO_GRAPH}) -- the kernel grant
+// CAP_GRANTABLE_CLEARANCE ({DAC_OVERRIDE, CHOWN, KILL, DEBUG, JIT, AUDIO_GRAPH, POST_SERVICE}), of
+// CAP_GRANTABLE_IMPERIUM for a propagating one -- the kernel grant
 // rejects anything else -- and only RE_AUTH levels are activatable at v1.0.
 struct ClearanceLevel {
     name: &'static [u8],
@@ -1414,8 +1412,9 @@ static CLEARANCE_LEVELS: &[ClearanceLevel] = &[
         time_bound_ns: 0,
         propagating: false,
     },
-    // imperium (IM-3; IMPERIUM-DESIGN.md 11.5): the power-user tier. The same
-    // three elevation-only caps fs-admin + supervisor carry, but unlocked ONLY
+    // imperium (IM-3; IMPERIUM-DESIGN.md 11.5): the power-user tier. The
+    // three elevation-only caps that fs-admin + supervisor carry, service posting and
+    // the right to end the machine (section 6.6), but unlocked ONLY
     // on the trusted path -- a serial BREAK opens the kernel episode and the
     // per-user imperium key is typed on the frozen console, never a session
     // token -- bounded to four hours, and PROPAGATING: the sub-shell's children
@@ -1425,12 +1424,21 @@ static CLEARANCE_LEVELS: &[ClearanceLevel] = &[
     // cap-set is the self-restriction subset (`imperium chown dac`).
     ClearanceLevel {
         name: b"imperium",
-        caps: T_CAP_DAC_OVERRIDE | T_CAP_CHOWN | T_CAP_KILL | T_CAP_POST_SERVICE,
+        caps: T_CAP_DAC_OVERRIDE | T_CAP_CHOWN | T_CAP_KILL | T_CAP_POST_SERVICE | T_CAP_POWER,
         auth_required: AUTH_REQ_DISTINCT_SECRET,
         time_bound_ns: 4 * 3600 * 1_000_000_000,
         propagating: true,
     },
 ];
+
+// The trusted screen refuses a frame with a right that it has no words for, so no level may have one.
+const _: () = {
+    let mut i = 0;
+    while i < CLEARANCE_LEVELS.len() {
+        assert!(CLEARANCE_LEVELS[i].caps & !lictor::model::CAPS == 0);
+        i += 1;
+    }
+};
 
 fn level_by_name(name: &[u8]) -> Option<&'static ClearanceLevel> {
     CLEARANCE_LEVELS.iter().find(|l| l.name == name)
@@ -4173,6 +4181,7 @@ fn caps_names(caps: u64, out: &mut Vec<&'static [u8]>) {
         (T_CAP_DEBUG, b"CAP_DEBUG"),
         (T_CAP_JIT, b"CAP_JIT"),
         (T_CAP_POST_SERVICE, b"CAP_POST_SERVICE"),
+        (T_CAP_POWER, b"CAP_POWER"),
         (T_CAP_AUDIO_GRAPH, b"CAP_AUDIO_GRAPH"),
     ];
     let mut rest = caps;

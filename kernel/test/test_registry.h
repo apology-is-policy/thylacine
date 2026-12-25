@@ -1173,6 +1173,7 @@ void test_spawn_root_a_service_file_stays(void);
 void test_spawn_job_a_group(void);
 void test_spawn_job_a_terminal(void);
 void test_spawn_job_where_its_parent_is(void);
+void test_spawn_job_a_redeem_meets_the_fork(void);
 void test_spawn_job_the_tail(void);
 void test_spawn_job_a_session(void);
 void test_spawn_job_a_refused_session(void);

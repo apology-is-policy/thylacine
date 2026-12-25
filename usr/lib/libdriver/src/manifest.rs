@@ -85,6 +85,12 @@ pub enum Cap {
     /// unguessable tokens: tapestryd's one-shot placement claims (HALCYON.md
     /// 13.7).
     Csprng,
+    /// `CAP_POWER` -- to end the machine through `/ctl/power`: power-key
+    /// (docs/POWER-DESIGN.md).
+    Power,
+    /// `CAP_TCB_DIAL` -- to connect to a system service that serves only the
+    /// trusted base: power-key stops the file server.
+    TcbDial,
 }
 
 impl Cap {
@@ -93,6 +99,8 @@ impl Cap {
     pub fn parse(name: &str) -> Option<Cap> {
         match name {
             "csprng" => Some(Cap::Csprng),
+            "power" => Some(Cap::Power),
+            "tcb-dial" => Some(Cap::TcbDial),
             _ => None,
         }
     }
@@ -101,6 +109,8 @@ impl Cap {
     pub fn name(self) -> &'static str {
         match self {
             Cap::Csprng => "csprng",
+            Cap::Power => "power",
+            Cap::TcbDial => "tcb-dial",
         }
     }
 }
@@ -208,7 +218,26 @@ pub enum Lifecycle {
     Persistent,
 }
 
+/// The `serves` of a driver that puts no name into the namespace.
+pub const SERVES_NONE: &str = "none";
+
 impl Manifest {
+    /// Whether the driver publishes a name. Only such a driver is given the
+    /// right to post one.
+    pub fn serves_a_name(&self) -> bool {
+        self.serves != SERVES_NONE
+    }
+
+    /// Whether the warden starts the driver again when it dies after it was
+    /// ready: a standing one without a name, so nobody holds a connection that
+    /// would die with it, whose policy restarts at all. A service with a name is
+    /// mounted by others, and what they hold is not mended by a new process.
+    pub fn is_kept(&self) -> bool {
+        self.lifecycle == Lifecycle::Persistent
+            && !self.serves_a_name()
+            && self.restart != Restart::Never
+    }
+
     /// Parse a manifest from its section-6 brace-block text. Returns
     /// `Error::Parse` on any malformed input -- the warden treats a bad manifest
     /// as "this driver is not bindable", never a panic.
@@ -863,6 +892,37 @@ driver "rp1-eth" {
         assert_eq!(m.caps, [Cap::Csprng]);
         let m2 = Manifest::parse(&m.to_text()).expect("re-parse");
         assert_eq!(m, m2);
+    }
+
+    #[test]
+    fn every_cap_name_is_its_own_inverse() {
+        for (name, cap) in [
+            ("csprng", Cap::Csprng),
+            ("power", Cap::Power),
+            ("tcb-dial", Cap::TcbDial),
+        ] {
+            assert_eq!(Cap::parse(name), Some(cap));
+            assert_eq!(cap.name(), name);
+        }
+        assert_eq!(Cap::parse("Power"), None);
+        assert_eq!(Cap::parse("tcb_dial"), None);
+    }
+
+    #[test]
+    fn a_standing_driver_without_a_name_is_kept() {
+        let m = |serves: &str, lifecycle: &str, restart: &str| {
+            Manifest::parse(&alloc::format!(
+                r#"driver "x" {{ abi = 1 binds = ["a"] serves = "{serves}" lifecycle = {lifecycle} restart = {restart} }}"#
+            ))
+            .expect("parse")
+        };
+        let key = m("none", "persistent", "on-crash");
+        assert!(key.is_kept() && !key.serves_a_name());
+        assert!(m("none", "persistent", "always").is_kept());
+        assert!(!m("none", "persistent", "never").is_kept());
+        assert!(!m("none", "transient", "on-crash").is_kept());
+        let net = m("/net", "persistent", "on-crash");
+        assert!(!net.is_kept() && net.serves_a_name());
     }
 
     #[test]

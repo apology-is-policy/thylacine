@@ -732,12 +732,18 @@ proc lc_boot {} {
         spawn env THYLACINE_ACCEL=$accel $lc_repo/tools/run-vm.sh
     }
     lc_trace_init
-    # What no scenario may see, asked before the arms of every wait: a logout goes on in any
-    # case, so what comes after it is no proof that nothing held the home. An `expect_before`
-    # of the scenario's own takes the place of this one.
-    expect_before {
+    lc_never
+}
+
+# What must not be seen, asked before the arms of every wait from here on: the scenario's own
+# arms, and what no scenario may see. A logout goes on in any case, so what comes after it is no
+# proof that nothing held the home. expect keeps one such list for a program, so an
+# `expect_before` of a scenario's own would take the rule for all away: use this one.
+proc lc_never {{arms ""}} {
+    set all {
         -re {login: logout: the home is still in use after} { lc_fail "something held the home past the logout, and login ended its server" }
     }
+    uplevel 1 [list expect_before "$all$arms"]
 }
 
 # Kill the socket-transport VM if one was started (no-op otherwise). The pty

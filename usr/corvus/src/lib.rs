@@ -1,5 +1,5 @@
-//! The part of Corvus a host can test: the AUTH record table and the bounds it holds, and
-//! how a founding is asked for.
+//! The part of Corvus a host can test: the AUTH record table and the bounds it holds, how a
+//! founding is asked for, and what the serial console shows before a key is typed.
 #![no_std]
 
 extern crate alloc;
@@ -15,6 +15,7 @@ pub const MAX_CONNS: usize = 8;
 
 pub mod founding;
 pub mod limit;
+pub mod provincia;
 pub mod secret;
 pub mod sessions;
 pub mod store;
