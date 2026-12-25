@@ -90,7 +90,7 @@ Generated from note fields — do not edit between the markers
 | [[sub-kernel-pts]] | kernel/pts.c, kernel/include/thylacine/pts.h, kernel/test/test_pts.c | inv-i20, inv-i1, inv-i22, inv-i9 | - The signal call must never grow a target parameter. The invariant is the |
 | [[sub-kernel-rendez]] | kernel/sched.c, kernel/include/thylacine/rendez.h, kernel/test/test_rendez.c | inv-i9, inv-i8 | - **The unconditional `r->lock` acquire in `wakeup` is LOAD-BEARING** |
 | [[sub-kernel-retention]] | kernel/retain.c, kernel/include/thylacine/retain.h, kernel/test/test_retain.c, kernel/test/test_mm0_holders.c | inv-i7, inv-i32 | Round 1 (2026-12-24, steps (a) and (b), read only) found one P0, one P2 and six P3: a narrowed |
-| [[sub-kernel-sched]] | kernel/sched.c, kernel/include/thylacine/sched.h | inv-i8, inv-i17, inv-i21, inv-i44, inv-i48 | - **The mask-before-read rule holds at every per-CPU read.** Any new site |
+| [[sub-kernel-sched]] | kernel/sched.c, kernel/include/thylacine/sched.h | inv-i8, inv-i17, inv-i21, inv-i44, inv-i48 | - **A slice is refilled by a grant and by nothing else, and a grant always |
 | [[sub-kernel-sched-smp]] | kernel/sched.c, kernel/smp.c, arch/arm64/context.S, kernel/include/thylacine/context.h | inv-i21, inv-i18, inv-i8, inv-i9, inv-i48 | - **The claim happens under the victim's lock.** Moving `on_cpu = true` |
 | [[sub-kernel-spoor]] | kernel/spoor.c, kernel/include/thylacine/spoor.h | inv-i33 | - **The refcount balances on every path.** `spoor_total_allocated` / |
 | [[sub-kernel-srvconn]] | kernel/srvconn.c, kernel/include/thylacine/srvconn.h, kernel/test/test_srvconn.c, tools/test-srvconn-admission.py | inv-i9 | What an auditor attacks here (the CLAUDE.md CF-3 B row absorbed): |

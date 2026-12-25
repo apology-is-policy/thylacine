@@ -3,20 +3,23 @@
 //
 // State model:
 //   - Each CPU owns a struct CpuSched: one run tree per band (INTERACTIVE /
-//     NORMAL / IDLE), each a list sorted ascending by vd_t; its own monotonic
-//     vd_counter; a pinned idle thread, so the CPU always has a current
-//     thread; and the lock that guards them.
+//     NORMAL / IDLE), each a list sorted ascending by vd_t; a pinned idle
+//     thread, so the CPU always has a current thread; and the lock that guards
+//     them.
 //   - The highest band with a runnable thread wins; within a band, the
-//     minimum vd_t.
-//   - On yield (sched() with prev->state == RUNNING): prev takes
-//     cs->vd_counter++, which puts it behind every runnable thread of its
-//     band, and goes back into the tree.
+//     minimum vd_t, which is the time the thread's slice was granted.
+//   - On yield (sched() with prev->state == RUNNING): prev is granted a new
+//     slice, which puts it behind every runnable thread of its band, and goes
+//     back into the tree.
 //   - On block (sched() with prev->state set to SLEEPING by the caller first):
-//     prev stays out of every tree until wakeup() or ready() puts it back.
+//     prev stays out of every tree until wakeup() or ready() puts it back. It
+//     keeps its key and what is left of its slice, or, with nothing left, is
+//     granted a new one here.
 //
-// vd_t is a per-CPU rotation counter, not yet EEVDF's weighted virtual
-// deadline (vd_t = ve_t + slice x W_total / w_self). The weighted math and the
-// latency bound I-17 names are a design target, not built.
+// The key is not yet EEVDF's weighted virtual deadline (vd_t = ve_t + slice x
+// W_total / w_self); with one weight and one slice length the two sort alike.
+// The weighted math and the latency bound I-17 names are a design target, not
+// built.
 //
 // SMP (ARCH 8.4.1-8.4.5): ready() places a thread through select_target_cpu
 // and kicks the target with an IPI; a CPU whose trees are empty pulls from a
@@ -52,7 +55,7 @@
 #include "../arch/arm64/uart.h"     // DEBUG (#857): sched_dump_runnable diagnostic.
 
 // P2-Cd: per-CPU sched state. Each CPU owns its own band-indexed run
-// tree, monotonic vd_counter, init flag, and idle-thread pointer. This
+// tree, init flag, and idle-thread pointer. This
 // replaces the global singletons used at P2-Ba..Cc — each CPU now
 // dispatches independently against its own queue, and ready() inserts
 // into THIS CPU's tree (cross-CPU placement and work-stealing land at
@@ -73,7 +76,6 @@ struct CpuSched {
     // insert_sorted and unlink. The diagnostic counts read these without the
     // lock rather than walk a tree whose threads a peer may be freeing.
     u32            nr_queued[SCHED_BAND_COUNT];
-    s64            vd_counter;
     bool           initialized;
     bool           tick_armed;       // this secondary's tick runs (timer_base_here)
     struct Thread *idle;             // Per-CPU idle thread. CPU 0 = kthread.
@@ -317,7 +319,6 @@ void sched_init(unsigned cpu_idx) {
         cs->run_tree[b]  = NULL;
         cs->nr_queued[b] = 0;
     }
-    cs->vd_counter   = 1;
     cs->idle         = current_thread();   // CPU's idle thread = first
                                            // thing parked in TPIDR_EL1
                                            // before sched_init runs.
@@ -729,6 +730,42 @@ static bool in_run_tree(struct CpuSched *cs, struct Thread *t) {
 }
 #endif
 
+// Bring `t`'s time up to `now`: what it ran since it was last stamped goes to
+// run_ns and comes off its slice. On its own CPU with IRQs masked, at its
+// switch-out and at each tick that finds it running, so there is one writer at a
+// time and the stamp moves with every charge: nothing is counted twice, and
+// between them the threads are charged for all the time there is. The atomic
+// store is for the lockless /proc reader. A thread that became current without a
+// switch-in (the boot thread, the idles) has no stamp yet, and gets one.
+static void charge(struct Thread *t, u64 now) {
+    if (t->switched_in_at) {
+        u64 ran = now - t->switched_in_at;
+        __atomic_store_n(&t->run_ns, t->run_ns + ran, __ATOMIC_RELAXED);
+        t->slice_remaining -= (s64)ran;
+    }
+    t->switched_in_at = now;
+}
+
+// Give `t` a slice, and with it its place: the key is the time of the grant. All
+// CPUs read one clock, so a key sorts the same wherever t goes next. A waiting
+// thread has ahead of it, in its band, only threads whose slice was granted before
+// its own, and the one that was running when it woke, each for no more than what is
+// left of that slice: charge() takes all it runs off it, and a grant, which is by
+// then a later one, is all that gives any back. So its wait ends (I-8), whatever the
+// others do in between.
+static void grant_slice(struct Thread *t, u64 now) {
+    t->vd_t = (s64)now;
+    t->slice_remaining = THREAD_SLICE_NS;
+}
+
+// A slice with under half a tick left is over. Only a tick ends the slice of a
+// thread that keeps running, and one granted just after a tick is a little short of
+// used up at the sixth: held to the last nanosecond it would run into a seventh.
+VISIBLE_IF_KERNEL_TESTS
+bool sched_slice_spent(s64 remaining) {
+    return remaining < SCHED_TICK_NS / 2;
+}
+
 // Insert `t` into `cs`'s band tree, sorted ascending by vd_t. Ties (equal
 // vd_t) place `t` AFTER existing equal-keyed nodes — FIFO within ties.
 static void insert_sorted(struct CpuSched *cs, struct Thread *t) {
@@ -1005,20 +1042,10 @@ void ready_on(unsigned target_cpu, struct Thread *t) {
     if (__atomic_load_n(&t->run_tree_owner, __ATOMIC_RELAXED))
         extinction("ready of already-runnable Thread");
 
-    // RW-2 2A-F1 (ARCH §8.2: "reinserted with its ve_t set to the current
-    // virtual time"): a thread carries the vd_t from its last yield on whatever
-    // CPU it last ran on. Each CPU's vd_counter is an independent clock; a
-    // cross-CPU wake (a wakeup() / timer-tick on a CPU other than where t last
-    // ran -- select_target_cpu returns the waker's CPU unless t is pinned) would otherwise
-    // enqueue t with a STALE key minted by a foreign clock. A high stale key
-    // from a fast clock onto a slow-clock CPU tails t behind every fresh
-    // yielder -> starvation bounded only by the inter-CPU counter gap (an I-17
-    // latency-bound violation). Clamp to this CPU's clock: t is placed at "now"
-    // -- never penalized (a fresh-yielder back-of-queue key) and never unfairly
-    // credited (it keeps a lower key only when it already sorts at/before now,
-    // preserving the benign same-CPU "brief sleeper wakes near the front"). The
-    // steal path already rebases (unconditionally) for the same reason.
-    if (t->vd_t > cs->vd_counter) t->vd_t = cs->vd_counter;
+    // A thread that has never run joins now, behind the threads that wait: ahead
+    // of them, a chain of short-lived ones would keep them waiting for as long as
+    // it went on. Any other keeps the key of the slice it is still using.
+    if (t->nsched == 0) grant_slice(t, timer_now_ns());
 
     insert_sorted(cs, t);
 
@@ -1313,16 +1340,12 @@ void sched_finish_task_switch(void) {
 // caller is responsible for inserting it (or making it `next`) in
 // THIS CPU's context.
 //
-// Must be called with this CPU's run-tree lock HELD (we update
-// cs->vd_counter while holding it). Per-peer access uses spin_trylock
-// — if any peer is mid-mutation, skip; the next sched() (or this
-// CPU's own ready() arrival) will retry.
+// Must be called with this CPU's run-tree lock HELD. Per-peer access
+// uses spin_trylock — if any peer is mid-mutation, skip; the next
+// sched() (or this CPU's own ready() arrival) will retry.
 //
-// Stolen thread's vd_t is rebased to fresh on this CPU so it sorts
-// at the back of this CPU's rotation. Without rebasing, the stolen
-// thread's old vd_t (from peer's clock) could be ahead of or behind
-// this CPU's clock, producing arbitrary ordering against locally-
-// queued threads.
+// The stolen thread keeps its key and its slice: a key is a time, the
+// same on every CPU.
 // P2-Dd: rotate the start index per try_steal invocation. With multiple
 // CPUs concurrently trying to steal, fixed-order scanning concentrates
 // spin_trylock contention on CPU 0; rotating spreads it. The counter
@@ -1378,11 +1401,9 @@ static struct Thread *try_steal(struct CpuSched *cs, bool *contended_out) {
             // CPU's in-tree idle in BAND_IDLE) is still stealable. The prior
             // head-only check skipped the WHOLE band when its head was pinned,
             // diverging from sched_alpha.tla's StealCand (ANY non-pinned runq
-            // member). Steady-state-unreachable today (kthread's vd_t bump sorts
-            // it to the band tail; nothing non-pinned is placed in BAND_IDLE),
-            // but the head-only scan would silently strand such a thread the day
-            // a path creates one. The vd_t sort is preserved: the FIRST non-
-            // pinned thread in the band is the lowest-vd_t one.
+            // member), and would strand what waits behind a pinned thread with an
+            // older key. The vd_t sort is preserved: the FIRST non-pinned
+            // thread in the band is the lowest-vd_t one.
             for (struct Thread *cand = peer->run_tree[b]; cand;
                  cand = cand->runnable_next) {
                 if (cand->cpu_pinned || !thread_may_run_on(cand, self)) continue;
@@ -1417,11 +1438,7 @@ static struct Thread *try_steal(struct CpuSched *cs, bool *contended_out) {
 
         spin_unlock(&peer->lock);
 
-        if (stolen) {
-            // Rebase vd_t into this CPU's clock space.
-            stolen->vd_t = cs->vd_counter++;
-            return stolen;
-        }
+        if (stolen) return stolen;
     }
     return NULL;
 }
@@ -1481,8 +1498,8 @@ void sched(void) {
     need_resched_clear(smp_cpu_idx_self());
 
     // P2-Bc/Ce: per-CPU run-tree lock (IRQs already masked above). sched()
-    // mutates shared state (run tree, current_thread via TPIDR_EL1, the vd_t
-    // counter); the lock protects against a re-entrant preempt_check_irq ->
+    // mutates shared state (run tree, current_thread via TPIDR_EL1); the lock
+    // protects against a re-entrant preempt_check_irq ->
     // sched() AND a peer's try_steal (which try_locks and moves on if held).
     //
     // #360: RAW (uncounted) acquire -- this is the one cross-thread lock
@@ -1536,6 +1553,12 @@ void sched(void) {
         extinction("sched: invalid prev state");
     }
 
+    // One reading of the clock for the whole switch: prev is charged up to it,
+    // next is stamped with it and any grant is keyed by it, so no time is counted
+    // twice or lost.
+    u64 now = timer_now_ns();
+    charge(prev, now);
+
     struct Thread *next = pick_next(cs);
     bool steal_contended = false;
     if (!next) {
@@ -1579,11 +1602,10 @@ void sched(void) {
         }
     }
     if (!next) {
-        // Yield path with no runnable peer: keep prev running. Refill
-        // slice — sched() was called for preempt or explicit yield;
-        // either way, prev is the only runnable thread, so give it a
-        // fresh quantum.
-        prev->slice_remaining = THREAD_DEFAULT_SLICE_TICKS;
+        // Yield path with no runnable peer: keep prev running, on a new
+        // slice — sched() was called for preempt or explicit yield, and
+        // either way prev is the only runnable thread.
+        grant_slice(prev, now);
         // #360: RAW release pairing the RAW acquire above (a counted release
         // of an uncounted acquire underflows the per-thread count -- the
         // first-cut bug this comment memorializes). Then restore DAIF.
@@ -1607,15 +1629,15 @@ void sched(void) {
     }
 
     if (prev->state == THREAD_RUNNING) {
-        // Yield: advance vd_t past all currently-runnable threads; insert prev at
-        // the back of its band's rotation. EVERY thread re-enters the tree here,
+        // Yield: a new slice, keyed later than every thread that waits, puts prev
+        // at the back of its band's rotation. EVERY thread re-enters the tree here,
         // the per-CPU idles included -- an idle is an ordinary in-tree thread
         // (ARCH 8.4.2; the old g_bootcpu_idle off-tree exception is retired).
         // try_steal skips it via cpu_pinned, so an in-tree idle is never
         // migrated. This restores the "a non-idle thread is current => its CPU's
         // idle is in run_tree[IDLE]" invariant that makes the deadlock path above
         // unreachable.
-        prev->vd_t = cs->vd_counter++;
+        grant_slice(prev, now);
         prev->state = THREAD_RUNNABLE;
         insert_sorted(cs, prev);
     } else {
@@ -1627,12 +1649,14 @@ void sched(void) {
         // hook, ARCH §8.4.4). Inert on uniform topology + for pinned threads
         // (select_target_cpu ignores util there).
         sched_util_decay(prev);
+        // A slice used up ends here as it would at a tick, behind the threads that
+        // wait now, or threads that only ever sleep and wake each other would never
+        // let one of them run. One with some left keeps its place: it woke briefly
+        // and will again. Before the switch, so a waker, which waits for prev's
+        // on_cpu to clear, reads the new key.
+        if (sched_slice_spent(prev->slice_remaining)) grant_slice(prev, now);
     }
 
-    // Replenish next's slice on RUNNABLE → RUNNING transition. The
-    // slice is consumed during the running quantum; sched_tick()
-    // decrements it on each timer IRQ.
-    next->slice_remaining = THREAD_DEFAULT_SLICE_TICKS;
     next->state = THREAD_RUNNING;
     set_current_thread(next);
 
@@ -1687,29 +1711,16 @@ void sched(void) {
     hwdebug_switch_in(next);
 
     // prowl-1 (PROWL-DESIGN.md section 3.1): stamp the on-CPU time telemetry at
-    // the switch boundary -- one CNTVCT read + a couple of stores, and NO
-    // scheduling decision reads it (I-8/I-17 untouched). prev stops running now,
-    // so fold its slice into run_ns; next starts running now, so stamp its
-    // switch-in. The switched_in_at != 0 guard drops the boot/idle threads'
-    // never-stamped first switch-out (they became current without a sched()
-    // switch-in, so (now - 0) would be a bogus ~uptime delta -- see thread.h).
-    // The __atomic_store makes prev->run_ns coherent for the lockless cross-Proc
-    // /proc reader (single writer -- prev runs on this one CPU, I-21). `now` is
-    // read ONCE so the delta folded out of prev and the stamp given to next are
-    // the same instant (no gap double-counted or lost).
+    // the switch boundary. prev was charged up to `now` above; next runs from it.
     {
-        u64 sched_now = timer_now_ns();
-        if (prev->switched_in_at)
-            __atomic_store_n(&prev->run_ns,
-                             prev->run_ns + (sched_now - prev->switched_in_at),
-                             __ATOMIC_RELAXED);
-        next->switched_in_at = sched_now;
+        next->switched_in_at = now;
 
         // prowl-3a (PROWL-DESIGN.md section 3.3): the per-thread scheduler
-        // counters, stamped at this same single chokepoint. READ-ONLY telemetry
-        // (no SCHEDULING decision reads them, and since the poll backstop was
-        // replaced by the preemption point (itself deleted at ARCH 8.12) nothing outside /proc reads nsleeps
-        // at all); single-writer per the run_ns discipline
+        // counters, stamped at this same single chokepoint. Telemetry, but for
+        // nsched and last_cpu: ready_on takes nsched == 0 as "has never run", to
+        // grant the first slice, and a pinned thread that has run is placed on
+        // last_cpu alone. Nothing outside /proc reads the others; single-writer per the
+        // run_ns discipline
         // (prev switches OUT on this one CPU; next was picked by this one CPU).
         // `this_cpu` is derived from cs (asserted == smp_cpu_idx_self() above)
         // to avoid a redundant MPIDR read.
@@ -1745,9 +1756,8 @@ void sched(void) {
     // were set by whichever peer transitioned us out of SLEEPING (via
     // wakeup → ready) or yielded back (via sched picking us). prev is
     // no longer in the run tree (the peer's pick_next removed it
-    // before switching). prev's slice was replenished by whichever
-    // peer's sched() picked prev (the same code path above, in their
-    // frame).
+    // before switching). It has the slice it was queued with: a switch-in
+    // grants nothing.
     //
     // P2-Ce: lock release after migration. After cpu_switch_context
     // we may be on a DIFFERENT CPU than at sched-entry (work-stealing
@@ -2649,10 +2659,9 @@ int tsleep_noteintr(struct Rendez *r, int (*cond)(void *arg), void *arg,
 // The timer IRQ fires at fixed Hz (1000 at v1.0). Each fire:
 //   1. timer_irq_handler increments g_ticks + reloads the timer.
 //   2. timer_irq_handler calls sched_tick() (defined here).
-//   3. sched_tick() decrements current's slice_remaining; if ≤ 0,
-//      sets g_need_resched and replenishes the slice (so the
-//      decrement doesn't continually fire need_resched on every
-//      subsequent tick before preempt_check_irq runs).
+//   3. sched_tick() charges current for what it ran; with its slice
+//      used up, sets need_resched. The slice stays used up, and each
+//      tick asks again, until a sched() grants the next.
 //   4. The vectors.S IRQ slot, after exception_irq_curr_el returns,
 //      calls preempt_check_irq() (also defined here).
 //   5. preempt_check_irq() sees g_need_resched, clears it, calls
@@ -2665,7 +2674,7 @@ int tsleep_noteintr(struct Rendez *r, int (*cond)(void *arg), void *arg,
 //      .Lexception_return → KERNEL_EXIT → eret. The thread continues
 //      from exactly where it was IRQed.
 //
-// The atomicity of "decrement slice + maybe-set-need-resched" + "clear
+// The atomicity of "charge the slice + maybe-set-need-resched" + "clear
 // need-resched + call sched" is provided by the IRQ being serialized
 // (one IRQ in flight at a time per CPU); concurrent SMP CPUs each have
 // their own per-CPU sched_tick (P2-C). Reentrancy of sched() from
@@ -3084,25 +3093,11 @@ void sched_tick(void) {
     // The switch boundary alone leaves a thread that is never switched out
     // uncharged for as long as it runs: one looping inside a syscall body or
     // under a plain lock, which preempt_check_irq will not preempt. A reader
-    // diffing cpu_ns would see that loop as idle. (A preemptible thread was
-    // charged, up to a slice late.) Fold the slice so far here too. The
-    // writer is still one at a time:
-    // this is the CPU the thread runs on, with IRQs masked, exactly as at its
-    // switch-out, and the stamp moves with the fold so nothing is counted
-    // twice. The != 0 guard is the switch-out's (a never-stamped boot thread).
-    if (t->switched_in_at) {
-        u64 tick_now = timer_now_ns();
-        __atomic_store_n(&t->run_ns, t->run_ns + (tick_now - t->switched_in_at),
-                         __ATOMIC_RELAXED);
-        t->switched_in_at = tick_now;
-    }
+    // diffing cpu_ns would see that loop as idle, and nothing would end its slice.
+    charge(t, timer_now_ns());
 
-    // Decrement; if expired, request preemption + replenish. The flag
-    // is per-CPU — each CPU's IRQ writes its own slot.
-    if (--t->slice_remaining <= 0) {
-        need_resched_set(cpu);
-        t->slice_remaining = THREAD_DEFAULT_SLICE_TICKS;
-    }
+    // The flag is per-CPU — each CPU's IRQ writes its own slot.
+    if (sched_slice_spent(t->slice_remaining)) need_resched_set(cpu);
 
     // TI-4c push-on-overload rebalance (sched_rebalance.tla::Overload). The busy
     // CPU's still-running tick is the work-conservation re-poll the never-stopped
