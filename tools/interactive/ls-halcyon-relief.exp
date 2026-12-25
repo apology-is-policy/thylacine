@@ -236,7 +236,8 @@ if {!$waited} { lc_fail "there was room for both, so nothing here was put to the
 lc_pass "a terminal opens in an empty pane under a limit with room for one"
 
 # The first terminal becomes the only one, on the workspace the session started on. A pane beside it
-# waits, for 1.3 seconds at the most, and in that time it is closed. The console's own surface comes forward for a
+# waits, for 1.3 seconds at the most, and in that time it is closed: by one call for all three chords, since the
+# tool that sends them can take that long to start. The console's own surface comes forward for a
 # moment, so the pane is a half when its terminal opens, and the whole display after.
 room all
 after 1500
@@ -247,7 +248,7 @@ after 1500
 typed "echo close $there > /dev/tapestry/layout\n"
 after 3000
 room 2
-key "meta_l+h"
+key "meta_l+h meta_l+left meta_l+q"
 lc_within 20 {
     -re {EXTINCTION:|halcyond: (pane \d+ waits for memory to open its terminal|session tile leaf=\d+ (?:spawned|refused)[^\r\n]*)[\r\n]} {
         if {$expect_out(0,string) eq "EXTINCTION:"} { lc_extinction_fail "a pane beside the last terminal" }
@@ -256,7 +257,6 @@ lc_within 20 {
     timeout { lc_fail "no word of a pane beside the last terminal" }
     eof { lc_fail "EOF at a pane beside the last terminal" }
 }
-key "meta_l+left meta_l+q"
 set last ""
 set whole 0
 while {!$whole} {

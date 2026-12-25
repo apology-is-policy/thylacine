@@ -48,7 +48,8 @@ Opus 5.6. Both were left open by the entry below.
   Shown on the Pi: the session comes up in an account of its own and says `inline-media service unavailable`.
 - **`ls-halcyon-relief` ran whole for the first time (23:31Z, the Pi): seven of its eight legs pass.** The eighth was red for a defect outside of it
   (S29-534): `echo` wrote each word by itself and exited 0 whatever came of it, so `echo close 10 > /dev/tapestry/layout` was three bad commands. Plan 9's
-  makes one write and fails with it, and so does ours now. That the leg is green with it is not shown yet.
+  makes one write and fails with it, and so does ours now. With it the panes close, and the leg is red later on, for its own reason (S29-533): the
+  tool that sends the keys takes about as long to start on the Pi as the pane waits. One call sends all three chords now; not run yet.
 - **The scenarios say at once that their session has ended.** `under-limit.tcl` hears the probe's `under ended` wherever it waits for the session: four
   planted endings are red with that reason. With them, 98 faults are planted for the three scenarios, and all are red.
 
