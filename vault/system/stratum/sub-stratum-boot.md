@@ -594,8 +594,16 @@ other failure joey offers nothing and looks again every 2 s (`say_unreadable`). 
 to commit and answers nobody any more: the person is told at once to switch the machine off. Another error
 can be joey's own, for want of memory or a descriptor, and pass, so it is said with its number and only the
 fifth in a row is taken for the disk: whoever is told to cut the power may have unsaved work. Both functions run
-over a mocked open in `tools/test-joey-owner.py`. A closing
+over a mocked open in `tools/test-joey-owner.py`. The sentence for the person goes to the console's descriptor
+(`tell`), the error and its number to the log, which a graphical console does not show
+([[dec-2026-12-25-the-log-off-the-screen]]). That a login or `/bin/founding` does not start is said in both
+places too. A closing
 machine says none of this: its file server is stopping.
+
+**A renderer before the first login.** Where joey has started a console renderer, the getty waits until
+`/dev/beacon` names a tier (`wait_for_the_renderer`), 5 s at most: the renderer says it right after it has
+opened its stream, and what is written to the console before that is not on the screen. No picture is
+waited for, because the stream keeps what comes, and without a renderer nothing is.
 
 **No login on a machine that is closing.** Before it starts a login, the getty loop reads
 `/ctl/power` (`machine_is_closing`). Once that says closing it says so, offers none, and goes on

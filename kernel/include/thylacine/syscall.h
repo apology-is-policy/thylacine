@@ -7,13 +7,15 @@
 //   SYS_EXITS(status)    — terminate calling process. Maps to kernel
 //                           exits("ok"/"fail") based on status==0 / !=0.
 //                           Never returns.
-//   SYS_PUTS(buf, len)   — write `len` bytes from `buf` to the console
-//                           for operator visibility / test diagnostic.
-//                           #76: goes through cons_output_write, so it is
-//                           atomic against every other console writer,
-//                           reaches the G-4 renderer drain, and honours
-//                           ONLCR -- identical treatment to a /dev/cons
-//                           write. Returns the count ACCEPTED, which may
+//   SYS_PUTS(buf, len)   — write `len` bytes from `buf` to the log: what
+//                           a program says about itself. #76: goes through
+//                           the console's one writer, so it is atomic
+//                           against every other console write. It is on the
+//                           serial line and on the screen of a console
+//                           renderer, or on the serial line alone if the
+//                           renderer asks for that (DISPLAY-MODES.md 3.5). What a person has to
+//                           know belongs on a console descriptor.
+//                           Returns the count ACCEPTED, which may
 //                           be short of `len` if the #67 stalled-consumer
 //                           deadline or a #811 death cuts the write off;
 //                           -1 on argument validation failure (NULL /

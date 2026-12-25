@@ -55,8 +55,9 @@ static bool carries(const struct Proc *p) {
     return (caps_of(p) & CAP_POWER) && proc_outlives_sessions(p);
 }
 
-bool power_keeper_open(const struct Proc *p) {
+bool power_keeper_open(struct Proc *p) {
     if (!carries(p)) return false;
+    __atomic_fetch_or(&p->proc_flags, PROC_FLAG_POWER_KEEPER, __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_power_keepers, 1u, __ATOMIC_ACQ_REL);
     return true;
 }

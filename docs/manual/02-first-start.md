@@ -80,6 +80,16 @@ right.
 | `recovery not confirmed: corvus gave no whole answer.` | Whether the reset took place is not known. Try the new passphrase first, then the old one. The recovery phrase in hand may no longer be valid. |
 | `Another program is reading the keyboard.` | A program of an earlier session still reads the console. The new passphrase and the phrase that was shown are saved already. Write the words down and switch the machine off. |
 
+### When a login does not lead to a session
+
+| Message | Cause and response |
+| --- | --- |
+| `login: your session could not be started; the system's log says why` | The home directory could not be opened, or memory ran out. The passphrase is not the cause. Try again. If the message returns, read the log: it is sent over the serial line, and the Mac app keeps it in `~/Library/Logs/Thylacine/console.log`. |
+| `login: the graphical session has ended; this is a text session` | The graphical environment stopped with an error, at its start or later. The session works as a text console. Log out and log in to try again. |
+| `login: the text session could not be started; log in again` | The graphical environment stopped and the shell that takes its place did not start. Log in again. |
+| `Nobody can log in: a program of the system does not start. The system's log says more.` | The program that asks for the name and the passphrase could not be started. Switch the machine off and start it again. |
+| `The disk does not answer, so nobody can log in.` | The file server could not save and answers no more requests. Switch the machine off and start it again. What was written since the last successful save is lost. |
+
 ### Start again with a new system
 
 A system that has an owner never asks for one again, whoever runs `founding`. To

@@ -4265,11 +4265,18 @@ static enum owner owner_of_the_system(long *err) {
     return OWNER_MISSING;
 }
 
+// Tell the person at the console. t_putstr is the log, and a screen need not show that.
+static void tell(long console, const char *what) {
+    unsigned long n = 0;
+    while (what[n]) n++;
+    (void)t_write(console, what, n);
+}
+
 // What joey says at the `looks`th look in a row that had no answer. A file server that failed to
 // save answers EIO to everybody from then on. Another error can be joey's own, for want of memory
 // or a descriptor, and pass: nobody is told to cut the power for that. Returns whether the person
 // has been told to switch the machine off.
-static int say_unreadable(long err, int looks, int told) {
+static int say_unreadable(long console, long err, int looks, int told) {
     if (looks == 1) {
         char line[96] = "\njoey: cannot tell whether this system has an owner; it is tried again. Error ";
         unsigned long n = (unsigned long)-err;
@@ -4282,7 +4289,7 @@ static int say_unreadable(long err, int looks, int told) {
         t_putstr(line);
     }
     if (told || (err != -5 /* -T_E_IO */ && looks < GETTY_LOOKS)) return told;
-    t_putstr("joey: the disk does not answer, so nobody can log in. Switch the machine off and start it again.\n");
+    tell(console, "\nThe disk does not answer, so nobody can log in. Switch the machine off and start it again.\n");
     return 1;
 }
 
@@ -4291,6 +4298,31 @@ static int say_unreadable(long err, int looks, int told) {
 static int machine_is_closing(long fd) {
     struct pollfd pfd = { .fd = (int)fd, .events = POLLIN, .revents = 0 };
     return fd >= 0 && t_poll(&pfd, 1, 0) == 1 && (pfd.revents & POLLIN) != 0;
+}
+
+// A console renderer says what it can draw (/dev/beacon) right after it has opened its stream.
+// What was written to the console before that is on the serial line alone, so a prompt that came
+// first would be missing on the screen. It need not have a picture yet: the stream keeps 8 KiB.
+#define RENDERER_LOOKS    250     /* 5 s in all */
+#define RENDERER_PACE_US  20000L
+static int g_has_renderer;
+static int renderer_is_there(void) {
+    char line[32];  // "beacon none", or cells, or rich
+    long fd = t_open(T_WALK_OPEN_FROM_ROOT, "/dev/beacon", 11, T_OREAD);
+    if (fd < 0) return 0;
+    long n = t_read(fd, line, sizeof(line));
+    (void)t_close(fd);
+    return n > 7 && line[7] != 'n';
+}
+static void wait_for_the_renderer(void) {
+    unsigned int pacer = 0;  // nobody wakes it
+    for (int looks = 0; g_has_renderer && !renderer_is_there(); looks++) {
+        if (looks == RENDERER_LOOKS) {
+            t_putstr("joey: the console renderer has not opened its stream; the login does not wait for it\n");
+            return;
+        }
+        (void)t_torpor_wait(&pacer, 0, RENDERER_PACE_US);
+    }
 }
 
 // session_getty_loop -- the getty. `cfd` is the /dev/cons handle (fd 0/1/2);
@@ -4328,7 +4360,7 @@ static void session_getty_loop(long cfd, long consctl_fd) {
         if (owner == OWNER_UNREADABLE) {
             // A shutdown that began meanwhile stops the file server too.
             if (machine_is_closing(power_fd)) continue;
-            told = say_unreadable(err, ++looks, told);
+            told = say_unreadable(cfd, err, ++looks, told);
             (void)t_torpor_wait(&getty_pacer, 0, GETTY_UNREADABLE_US);
             continue;
         }
@@ -4358,7 +4390,10 @@ static void session_getty_loop(long cfd, long consctl_fd) {
         }
         long lpid = t_spawn_full_argv(&req);
         if (lpid <= 0) {
-            if (founding) t_putstr("joey: the system has no owner and /bin/founding does not start\n");
+            if (machine_is_closing(power_fd)) continue;
+            t_putstr(founding ? "joey: the system has no owner and /bin/founding does not start\n"
+                              : "joey: /bin/login does not start\n");
+            tell(cfd, "\nNobody can log in: a program of the system does not start. The system's log says more.\n");
             break;
         }
         // On logout, loop -> sweep orphans -> fresh login on the SAME cfd.
@@ -14278,6 +14313,7 @@ static int joey_main(void) {
                     return 1;
                 }
                 joey_daemon_record(aur_pid, rlabel);   // #80
+                g_has_renderer = 1;
 #if THYLA_BOOT_PROBES
                 if (joey_services_are_on_their_account() != 0) return 1;
 #endif
@@ -14704,6 +14740,7 @@ static int joey_main(void) {
             t_putstr("joey: t_console_open FAILED -- persisting without a login console\n");
         for (;;) { int st = 0; (void)t_wait_pid(&st); }
     }
+    wait_for_the_renderer();
     session_getty_loop(console_fd, consctl_fd);
     return 1;   // unreachable -- session_getty_loop never returns
 }

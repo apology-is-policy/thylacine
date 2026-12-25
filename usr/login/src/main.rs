@@ -192,6 +192,14 @@ fn set_console_mode(consctl_fd: i64, cmd: &[u8]) -> bool {
     w == cmd.len() as i64
 }
 
+/// Whether the machine is being shut down (docs/POWER-DESIGN.md section 3). A state that cannot be
+/// read is none.
+fn machine_is_closing() -> bool {
+    let mut text = [0u8; 8];
+    File::open("/ctl/power").is_ok_and(|mut f| f.read_exact(&mut text).is_ok())
+        && &text == b"closing "
+}
+
 fn write_out(buf: &[u8]) {
     let mut off = 0usize;
     while off < buf.len() {
@@ -201,6 +209,12 @@ fn write_out(buf: &[u8]) {
         }
         off += w as usize;
     }
+}
+
+/// Why a login came to nothing: to the log, and to the person that it did.
+fn no_session(why: &str) {
+    t_putstr(why);
+    write_out(b"login: your session could not be started; the system's log says why\n");
 }
 
 // Decimal-format a u32 into `out` (no_std, no alloc churn beyond the Vec push).
@@ -1361,7 +1375,7 @@ pub extern "C" fn rs_main() -> i64 {
     // this login will run.
     let registry_rc = unsafe { private_service_registry(!session_halcyon) };
     if registry_rc < 0 {
-        t_putstr("login: private service registry failed\n");
+        no_session("login: private service registry failed\n");
         return 1;
     }
     let mut user: Vec<u8> = Vec::new();
@@ -1479,18 +1493,18 @@ pub extern "C" fn rs_main() -> i64 {
     // login-E2E gate is login's exit code, making this fatal lets the boot E2E
     // cover the whole DEK path. The /ctl attach is held until logout (the
     // install-dek lease is conn-bound).
-    // DEK errors go to the UART (t_putstr -> boot log), not fd 1: in the
-    // seeded CI path fd 1 is the creds pipe (no console), and these are
-    // fatal boot-path diagnostics that must be greppable.
+    // Why goes to the log (t_putstr), not to fd 1: in the seeded CI path fd 1 is
+    // the creds pipe (no console), and these are fatal boot-path diagnostics that
+    // must be greppable. The person is told on fd 1 that there is no session.
     let ctl = attach_ctl();
     if ctl < 0 {
-        t_putstr("login: coordinator /ctl unavailable\n");
+        no_session("login: coordinator /ctl unavailable\n");
         unsafe { session_close(conn, &token) };
         let _ = unsafe { t_close(conn) };
         return 1;
     }
     if !unsafe { provision_dek(ctl, pid, gid, &user, &token) } {
-        t_putstr("login: home provisioning failed\n");
+        no_session("login: home provisioning failed\n");
         unsafe { dump_ctl_events(ctl) };
         let _ = unsafe { t_close(ctl) };
         unsafe { session_close(conn, &token) };
@@ -1500,7 +1514,7 @@ pub extern "C" fn rs_main() -> i64 {
     let dsid = match unsafe { resolve_dataset_id(ctl, &user) } {
         Some(id) => id,
         None => {
-            t_putstr("login: home dataset unresolved\n");
+            no_session("login: home dataset unresolved\n");
             let _ = unsafe { t_close(ctl) };
             unsafe { session_close(conn, &token) };
             let _ = unsafe { t_close(conn) };
@@ -1508,7 +1522,7 @@ pub extern "C" fn rs_main() -> i64 {
         }
     };
     if !unsafe { install_dek(ctl, dsid, &token) } {
-        t_putstr("login: home key install failed\n");
+        no_session("login: home key install failed\n");
         unsafe { dump_ctl_events(ctl) };
         let _ = unsafe { t_close(ctl) };
         unsafe { session_close(conn, &token) };
@@ -1534,7 +1548,7 @@ pub extern "C" fn rs_main() -> i64 {
     let mut session_incarnation = 0u64;
     let session_account = t_account_child(ACCOUNT_SELF, 0, &mut session_incarnation);
     if session_account < 0 {
-        t_putstr("login: session account failed\n");
+        no_session("login: session account failed\n");
         let _ = unsafe { evict_dek(ctl, dsid) };
         let _ = unsafe { t_close(ctl) };
         unsafe { session_close(conn, &token) };
@@ -1549,7 +1563,7 @@ pub extern "C" fn rs_main() -> i64 {
     let home = match unsafe { bind_home(&user, pid, gid, &supp, session_account) } {
         Some(h) => h,
         None => {
-            t_putstr("login: home bind failed\n");
+            no_session("login: home bind failed\n");
             unsafe { dump_ctl_events(ctl) };
             let _ = unsafe { evict_dek(ctl, dsid) };
             let _ = unsafe { t_close(ctl) };
@@ -1761,14 +1775,17 @@ pub extern "C" fn rs_main() -> i64 {
         Ok(st) => !st.success(),
         Err(_) => true,
     };
-    if session_halcyon && session_failed {
+    // A shutdown ends the session too. Nobody is to be told of a text session then: none can start.
+    if session_halcyon && session_failed && !machine_is_closing() {
         t_putstr("login: session compositor unavailable -- console shell fallback\n");
+        write_out(b"login: the graphical session has ended; this is a text session\n");
         match shell_cmd.spawn() {
             Ok(mut sh) => {
                 let _ = sh.wait();
             }
             Err(_) => {
                 t_putstr("login: fallback console shell spawn failed\n");
+                write_out(b"login: the text session could not be started; log in again\n");
             }
         }
     }

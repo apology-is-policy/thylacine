@@ -219,11 +219,11 @@ like_plain() { # <name>: the picture against the one a guest that draws without 
         boots plain "no boot without OpenGL" || return
         sleep 3; in_order plain
     fi
-    # By the console's lines of text: most of a picture is ground, which is the same upside down or
-    # with other colours, and one more line above moves all that follow. Lines with a number that is
-    # another at each boot are not found.
-    local cell; cell=$(LC_ALL=C sed -n 's/^aurora: console up .* cell [0-9]*x\([0-9]*\)).*/\1/p' "$d/$1/console.log" | head -1)
-    [ -n "$cell" ] || { bad "the guest's console does not say how tall its lines are"; return; }
+    # By the console's characters, each at its place: most of a picture is ground, which is the same
+    # upside down or with other colours. The log is not on this screen, so every boot has the same text
+    # there. The cursor blinks, and is one character of them.
+    local cell; cell=$(LC_ALL=C sed -n 's/^aurora: console up .* cell \([0-9]*x[0-9]*\)).*/\1/p' "$d/$1/console.log" | head -1)
+    [ -n "$cell" ] || { bad "the guest's console does not say how large its characters are"; return; }
     python3 - "$plain" "$d/$1.ppm" "$cell" <<'PY' || bad "the picture is not the one that is drawn without OpenGL"
 import sys
 
@@ -234,22 +234,29 @@ def picture(path):
     return w, h, rows
 
 (w, h, a), (w2, h2, b) = picture(sys.argv[1]), picture(sys.argv[2])
-cell = int(sys.argv[3])
+cw, ch = map(int, sys.argv[3].split("x"))
 if (w, h) != (w2, h2):
     sys.exit(f"      {w}x{h} without OpenGL and {w2}x{h2} with it")
 
-def lines(rows):
-    step = w * 3 * cell
-    cut = (rows[at : at + step] for at in range(0, len(rows) - step + 1, step))
-    return {line for line in cut if line != line[:3] * (w * cell)}
+def cells(rows):
+    at = {}
+    for y in range(0, h - ch + 1, ch):
+        line = rows[y * w * 3 : (y + ch) * w * 3]
+        if line == line[:3] * (w * ch):
+            continue
+        for x in range(0, w - cw + 1, cw):
+            c = b"".join(line[(r * w + x) * 3 : (r * w + x + cw) * 3] for r in range(ch))
+            if c != c[:3] * (cw * ch):
+                at[x, y] = c
+    return at
 
-said = lines(a)
+said = cells(a)
 turned = b"".join(b[y * w * 3 : (y + 1) * w * 3] for y in reversed(range(h)))
 swapped = bytearray(b)
 swapped[0::3], swapped[2::3] = b[2::3], b[0::3]
-upright, turned, swapped = (len(said & lines(p)) for p in (b, turned, bytes(swapped)))
-print(f"      of {len(said)} lines, {upright} are there with OpenGL; upside down {turned}, red for blue {swapped}")
-sys.exit(0 if len(said) >= 20 and upright * 3 >= len(said) * 2 else 1)
+upright, turned, swapped = (len(said.items() & cells(p).items()) for p in (b, turned, bytes(swapped)))
+print(f"      of {len(said)} characters, {upright} are there with OpenGL; upside down {turned}, red for blue {swapped}")
+sys.exit(0 if len(said) >= 10 and upright >= len(said) - 1 else 1)
 PY
 }
 in_order() { # <name>: a Quit, by which a guest that has booted saves and powers off

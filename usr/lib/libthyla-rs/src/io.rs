@@ -508,7 +508,7 @@ impl<T: AsRef<[u8]>> Seek for Cursor<T> {
 // the fd (a pipeline element, a redirect, or an inherited fd). A write to an
 // unwired fd 1 returns an error (callers that must not fail standalone use
 // the best-effort `print!`/`println!` macros, which swallow the error). For
-// an always-on diagnostic channel use `crate::t_putstr` (the kernel UART).
+// an always-on diagnostic channel use `crate::t_putstr` (the log, on the serial line).
 
 const FD_STDIN: i64 = 0;
 const FD_STDOUT: i64 = 1;

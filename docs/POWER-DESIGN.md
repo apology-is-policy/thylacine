@@ -132,7 +132,10 @@ session. `power-key` sees the state change and does the rest, as it does after a
    asked again, also if the machine then does not switch itself off.
 5. It writes `off`, or `reboot`.
 
-Each step says on the console what it does, in a line that begins with `shutdown: `. A wait that runs out
+Each step says on the console what it does, in a line that begins with `shutdown: `. The driver has no
+console descriptor and says it through `SYS_PUTS`, which is the log. On a graphical console the log is
+off the screen (`DISPLAY-MODES.md` 3.5), but not the lines of a program that has opened `/ctl/power` to
+carry a shutdown through: they are on the screen and in the log. A wait that runs out
 says so and the shutdown goes on: what step 4's answer covers is safe, and a machine that never switches
 off is worse than a daemon that did not end in order.
 

@@ -55,6 +55,8 @@ end (`proc_outlives_sessions`: no login started it, and it is the system's). It 
 open and uncounted when the last reference to that open goes, so a driver that dies
 is no keeper from its exit on. The right alone makes none: an imperium gives it to programs of a
 session (vote M132), and a user's program outside every session is ended by the walk's second rule.
+The open also sets `PROC_FLAG_POWER_KEEPER` on the process, for good: the console shows what such a
+process says through `SYS_PUTS` on the screen too ([[sub-kernel-cons]]), and nothing else reads it.
 
 ## Mechanism
 

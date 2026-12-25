@@ -1118,8 +1118,9 @@ pub unsafe fn t_puts(buf: *const u8, len: usize) -> i64 {
     x0
 }
 
-// t_putstr — convenience: write a `&str` via t_puts. Safe wrapper
-// because `&str` carries length and points to valid memory.
+// t_putstr — convenience: write a `&str` to the log via t_puts. Safe wrapper
+// because `&str` carries length and points to valid memory. A screen need not
+// show the log: what a person has to know goes to a console descriptor.
 #[inline]
 pub fn t_putstr(s: &str) -> i64 {
     unsafe { t_puts(s.as_ptr(), s.len()) }

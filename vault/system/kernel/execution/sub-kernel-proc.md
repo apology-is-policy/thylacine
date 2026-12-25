@@ -910,6 +910,9 @@ not being hot. `proc_alloc_in`'s fallible-first ordering costs nothing;
   [[sub-kernel-power]]) is the latest: stamped in the spawn thunk right after
   `proc_setsid` makes the child a session leader, never copied by `rfork`, and
   read on the death side by [[sub-kernel-death]]'s session hangup.
+- `PROC_FLAG_POWER_KEEPER` (bit 28) is set by `power_keeper_open` alone, on the caller itself, and
+  not inherited. It gives no authority: it puts the process's log lines on the screen
+  ([[sub-kernel-cons]]).
 - `login_sid` has two writers, both under the table lock: `proc_arm_session_hangup`,
   only where it is still 0, and `rfork_internal`, which copies the parent's in the
   hold that links the child. Another one would be a way out of a login session, and a

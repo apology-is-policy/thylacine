@@ -426,13 +426,20 @@ which failed identically: an endless login loop with **no usable shell** on any
 box where the compositor cannot come up (console-mode, headless, a GPU that
 never binds).
 
+**A login that comes to nothing after the passphrase says so on fd 1** (`no_session`): one sentence for every
+cause, with the cause in the log. The log is not on a graphical console
+([[dec-2026-12-25-the-log-off-the-screen]]), and before that sentence the person would have been back at the
+prompt without a word. In the seeded CI login fd 1 is the read end of a pipe and the sentence goes nowhere.
+
 The fix distinguishes a bootstrap failure from a logout by the child's exit
 status. For the `ut` path an exit is logout regardless of status (unchanged).
 For the session path `session_failed = !status.success()` (a `wait()` error also
 counts as failed) -- a **clean** last-tile logout returns 0 and returns to the
 getty prompt unchanged, but `session_halcyon && session_failed` prints `login:
-session compositor unavailable -- console shell fallback` and degrades to the
-console shell for that seat. The fallback **reuses the already-constructed
+session compositor unavailable -- console shell fallback` to the log, tells the
+person on fd 1 that this is a text session, and degrades to the console shell for that seat. A machine that
+is being shut down ends the session with a status of its own and would refuse the shell, so `/ctl/power` is
+looked at first (`machine_is_closing`) and login goes on to the logout without a word. The fallback **reuses the already-constructed
 `shell_cmd`** -- the default no-lever image's exact path, built above with
 `CONSOLE_OWNER`, the consctl fd, `--home`, the stamped user identity, and the
 masked `SHELL_CAPS` (so **no new authority**, and in particular no

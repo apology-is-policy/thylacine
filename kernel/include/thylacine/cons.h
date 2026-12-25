@@ -113,6 +113,11 @@ void cons_rx_receive(u8 byte, bool is_break);
 // returns the short count.
 long cons_input_read(void *buf, long n);
 long cons_output_write(const void *buf, long n);
+// The log: what a program says about itself through SYS_PUTS, needing no name and no
+// descriptor. As cons_output_write, but kept off the screen while a renderer that is the
+// primary display asks for that (`logserial`, below), unless the caller is the one that
+// carries a shutdown through (PROC_FLAG_POWER_KEEPER).
+long cons_log_write(const void *buf, long n);
 
 // #75 / P1-F (ARCH §23.5.2). The console TX ring.
 //
@@ -328,10 +333,12 @@ short cons_poll(short events, struct poll_waiter *pw);
 // grammar; false for a RENDERER-minted consctl (CCONSWINSZONLY) -> the winsize
 // verb ONLY (a `+`/`-` flag token rejects the write). Keeps a compromised
 // renderer off the global termios (the serial-input ECHO-off mask defeat).
-// The grammar also carries two RENDERER-writable verbs (allowed regardless of
-// allow_flags, like the flags they are not): `winsize <cols> <rows>` (#55) and
-// `serialsilent <0|1>` (DISPLAY-MODES.md 1b -- when the renderer is the primary
-// display it drops EL0 OUTPUT on the serial UART; kernel diagnostics untouched).
+// The grammar also carries the RENDERER-writable verbs (allowed regardless of
+// allow_flags, like the flags they are not): `winsize <cols> <rows>` (#55),
+// `beacon <tier>`, `serialsilent <0|1>` (DISPLAY-MODES.md 1b -- when the renderer is
+// the primary display it drops EL0 OUTPUT on the serial UART; kernel diagnostics
+// untouched) and `logserial <0|1>` (the log to the serial line alone; both end with
+// the renderer's drain).
 long cons_set_mode_cmd(const void *buf, long n, bool allow_flags);
 long cons_render_mode(void *buf, long n);
 
@@ -578,6 +585,7 @@ u32  cons_test_echo_captured(u8 *out, u32 max);
 // DISPLAY-MODES.md 1b: read the serial-silence flag (for the regression test to
 // assert the `serialsilent` verb applied).
 bool cons_test_serial_silent(void);
+bool cons_test_log_serial(void);
 
 // G-4: drain observability for tests. Buffered byte count / cumulative
 // drop-oldest count / the deferred drain POLLIN edge flag.

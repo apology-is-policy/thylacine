@@ -33,7 +33,7 @@ void power_machine_up(void);
 
 // An open for writing by a holder of CAP_POWER whom no closing of the sessions ends is a
 // keeper: a program that will carry a shutdown through which somebody else asks for.
-bool power_keeper_open(const struct Proc *p);   // false: no keeper, nothing counted
+bool power_keeper_open(struct Proc *p);   // false: no keeper, nothing counted
 void power_keeper_close(void);
 
 #ifdef KERNEL_TESTS

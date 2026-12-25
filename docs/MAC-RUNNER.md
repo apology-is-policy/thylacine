@@ -700,7 +700,9 @@ As built (2026-12-23):
   last line QEMU said and Restart. Quit works while a sheet is up.
 - **The guest's console and QEMU's words are kept** in `~/Library/Logs/Thylacine`
   (`console.log`, `machine.log`), each under 4 MiB with one older file, readable by their
-  owner alone. An app that is started beside another one has its own (`console-2.log`). A run
+  owner alone. With `thylacine.display=gpu` the first holds the guest's log, which the screen does
+  not show (`DISPLAY-MODES.md` 3.5), and of what programs write to the console only what comes before
+  the first picture, the first login's prompt among it. An app that is started beside another one has its own (`console-2.log`). A run
   has files of its own once its display is there: the words of a start that failed are added
   to the last run's, so that trying again does not push out what a crash said. No log is
   worth a machine: one that cannot be made or written is said once on the standard error, and

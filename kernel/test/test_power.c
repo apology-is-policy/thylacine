@@ -485,6 +485,7 @@ void test_power_keeper(void) {
     struct Proc *owner = proc_alloc(), *key = proc_alloc(), *shell = proc_alloc();
     long alone = 0, kept = 0, shell_alone = 0, users_alone = 0, shell_kept = 0;
     bool untouched = false, owner_is_none = false, count = false, shell_is_none = false, users_is_none = false;
+    bool speaks = false;
     const u32 n0 = power_keepers_for_test();
     power_up_for_test(1);
     if (owner && key && shell) {
@@ -504,6 +505,8 @@ void test_power_keeper(void) {
         users_alone   = say(shell, "hangup off");
         untouched = proc_sessions_end() == SESSIONS_OPEN;
         count     = power_keeper_open(key) && power_keepers_for_test() == n0 + 1;
+        speaks    = (key->proc_flags & PROC_FLAG_POWER_KEEPER) &&
+                    !((owner->proc_flags | shell->proc_flags) & PROC_FLAG_POWER_KEEPER);
         shell->login_sid = (u32)shell->pid;
         shell_kept = say(shell, "hangup off");
         kept      = say(owner, "hangup off");
@@ -529,6 +532,7 @@ void test_power_keeper(void) {
     TEST_ASSERT(untouched, "and no session is ended for any of them");
     TEST_EXPECT_EQ(shell_kept, 10l, "with a keeper the shell's hangup is taken");
     TEST_ASSERT(count, "a holder of CAP_POWER keeps the file until it closes it");
+    TEST_ASSERT(speaks, "it alone is marked as one that speaks to the person at the screen");
     TEST_ASSERT(kept == 10 && closed, "with a keeper the host owner's hangup is taken");
 }
 
