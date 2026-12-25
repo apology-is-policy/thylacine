@@ -1,0 +1,768 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Fri, 25 Dec 2026 13:49:02 +0100
+Subject: [PATCH] hw/audio/virtio-sound: put answered messages into the ring
+ from a bottom half
+
+virtqueue_push() and virtio_notify() write to addresses that the guest
+chose: the message's own buffers, where they are mapped through a bounce
+buffer, and the MSI-X message's address. These may be the registers of this
+device. The guard against that is engaged while a register access is under
+way, and not in a queue handler that an ioeventfd started, nor in an audio
+callback. So a guest could have the device reset, or another command
+carried out, in the middle of process_cmd(), return_tx_buffer() or
+return_rx_buffer(), while the message was still on its list: a use after
+free and a double free. The mutexes had made a hang of it.
+
+A message leaves every list before it is answered now, and a guarded bottom
+half puts the answered ones into their rings. When the machine stops they
+are put there at once, for its memory may be saved next.
+
+With that the lists of commands and of invalid messages have no use any
+more, and the two transfer handlers are one. A control message that is too
+short is answered too. It was dropped before, and its descriptor lost.
+---
+ hw/audio/virtio-snd.c         | 501 ++++++++++++++--------------------
+ include/hw/audio/virtio-snd.h |  42 +--
+ 2 files changed, 220 insertions(+), 323 deletions(-)
+
+diff --git a/hw/audio/virtio-snd.c b/hw/audio/virtio-snd.c
+index 1493b3a..cb12761 100644
+--- a/hw/audio/virtio-snd.c
++++ b/hw/audio/virtio-snd.c
+@@ -44,7 +44,6 @@ static inline bool virtio_snd_pcm_state_prepared(virtio_snd_pcm_state s) {
+ }
+ 
+ static void virtio_snd_pcm_out_cb(void *data, int available);
+-static void virtio_snd_process_cmdq(VirtIOSound *s);
+ static void virtio_snd_pcm_flush(VirtIOSoundPCMStream *stream);
+ static void virtio_snd_pcm_close(VirtIOSoundPCMStream *stream);
+ static void virtio_snd_pcm_in_cb(void *data, int available);
+@@ -147,11 +146,75 @@ virtio_snd_pcm_buffer_free(VirtIOSoundPCMBuffer *buffer)
+     g_free(buffer);
+ }
+ 
+-static void
+-virtio_snd_ctrl_cmd_free(virtio_snd_ctrl_command *cmd)
++/*
++ * Have an answered message put into the used ring. The caller has written the
++ * answer and has taken the message off its lists.
++ *
++ * @s: VirtIOSound device
++ * @vq: the queue that the message came from
++ * @elem: the message; it belongs to the device's list from now on
++ * @len: how much of it the device has written
++ */
++static void virtio_snd_complete(VirtIOSound *s, VirtQueue *vq,
++                                VirtQueueElement *elem, size_t len)
++{
++    VirtIOSoundDone *done = g_new0(VirtIOSoundDone, 1);
++
++    done->elem = elem;
++    done->vq = vq;
++    done->len = len;
++    QSIMPLEQ_INSERT_TAIL(&s->done, done, entry);
++    qemu_bh_schedule(s->done_bh);
++}
++
++/*
++ * Put the answered messages into their used rings. The guest can have the
++ * device reset in the middle of this, so nothing is held over a push or a
++ * notification but the message itself.
++ */
++static void virtio_snd_push_done(void *opaque)
++{
++    VirtIOSound *s = opaque;
++    VirtIOSoundDone *done;
++
++    while ((done = QSIMPLEQ_FIRST(&s->done))) {
++        int i = virtio_get_queue_index(done->vq);
++
++        QSIMPLEQ_REMOVE_HEAD(&s->done, entry);
++        g_assert(s->queue_inuse[i] > 0);
++        s->queue_inuse[i] -= 1;
++        s->notify[i] = true;
++        virtqueue_push(done->vq, done->elem, done->len);
++        g_free(done->elem);
++        g_free(done);
++    }
++    for (int i = 0; i < VIRTIO_SND_VQ_MAX; i++) {
++        if (s->notify[i]) {
++            s->notify[i] = false;
++            virtio_notify(VIRTIO_DEVICE(s), s->queues[i]);
++        }
++    }
++}
++
++/*
++ * When the machine stops, its memory may be saved next. The queue handlers are
++ * quiet by then, and what they have answered must be in the rings.
++ */
++static int virtio_snd_set_status(VirtIODevice *vdev, uint8_t status)
+ {
+-    g_free(cmd->elem);
+-    g_free(cmd);
++    VirtIOSound *s = VIRTIO_SND(vdev);
++    DeviceState *transport = qdev_get_parent_bus(DEVICE(vdev))->parent;
++    MemReentrancyGuard *guard = &transport->mem_reentrancy_guard;
++
++    if (!vdev->vm_running) {
++        /* As the bottom half has it. */
++        bool engaged = guard->engaged_in_io;
++
++        guard->engaged_in_io = true;
++        virtio_snd_push_done(s);
++        guard->engaged_in_io = engaged;
++    }
++    return 0;
+ }
+ 
+ /*
+@@ -764,7 +827,7 @@ static void virtio_snd_handle_pcm_release(VirtIOSound *s,
+ }
+ 
+ /*
+- * The actual processing done in virtio_snd_process_cmdq().
++ * Carries out a control request and answers it.
+  *
+  * @s: VirtIOSound device
+  * @cmd: control command request
+@@ -773,6 +836,7 @@ static inline void
+ process_cmd(VirtIOSound *s, virtio_snd_ctrl_command *cmd)
+ {
+     uint32_t code;
++    size_t len;
+     size_t msg_sz = iov_to_buf(cmd->elem->out_sg,
+                                cmd->elem->out_num,
+                                0,
+@@ -783,7 +847,8 @@ process_cmd(VirtIOSound *s, virtio_snd_ctrl_command *cmd)
+         qemu_log_mask(LOG_GUEST_ERROR,
+                 "%s: virtio-snd command size incorrect %zu vs \
+                 %zu\n", __func__, msg_sz, sizeof(virtio_snd_hdr));
+-        return;
++        cmd->resp.code = cpu_to_le32(VIRTIO_SND_S_BAD_MSG);
++        goto done;
+     }
+ 
+     code = le32_to_cpu(cmd->ctrl.code);
+@@ -827,43 +892,14 @@ process_cmd(VirtIOSound *s, virtio_snd_ctrl_command *cmd)
+         cmd->resp.code = cpu_to_le32(VIRTIO_SND_S_BAD_MSG);
+     }
+ 
+-    iov_from_buf(cmd->elem->in_sg,
+-                 cmd->elem->in_num,
+-                 0,
+-                 &cmd->resp,
+-                 sizeof(virtio_snd_hdr));
+-    virtqueue_push(cmd->vq, cmd->elem,
+-                   sizeof(virtio_snd_hdr) + cmd->payload_size);
+-    g_assert(s->queue_inuse[VIRTIO_SND_VQ_CONTROL] > 0);
+-    s->queue_inuse[VIRTIO_SND_VQ_CONTROL] -= 1;
+-    virtio_notify(VIRTIO_DEVICE(s), cmd->vq);
++done:
++    len = iov_from_buf(cmd->elem->in_sg, cmd->elem->in_num, 0,
++                       &cmd->resp, sizeof(virtio_snd_hdr));
++    virtio_snd_complete(s, cmd->vq, cmd->elem, len + cmd->payload_size);
+ }
+ 
+ /*
+- * Consume all elements in command queue.
+- *
+- * @s: VirtIOSound device
+- */
+-static void virtio_snd_process_cmdq(VirtIOSound *s)
+-{
+-    virtio_snd_ctrl_command *cmd;
+-
+-    while (!QTAILQ_EMPTY(&s->cmdq)) {
+-        cmd = QTAILQ_FIRST(&s->cmdq);
+-
+-        /* process command */
+-        process_cmd(s, cmd);
+-
+-        QTAILQ_REMOVE(&s->cmdq, cmd, next);
+-
+-        virtio_snd_ctrl_cmd_free(cmd);
+-    }
+-}
+-
+-/*
+- * The control message handler. Pops an element from the control virtqueue,
+- * and stores them to VirtIOSound's cmdq queue and finally calls
+- * virtio_snd_process_cmdq() for processing.
++ * The control message handler. Handles every request in the control virtqueue.
+  *
+  * @vdev: VirtIOSound device
+  * @vq: Control virtqueue
+@@ -872,7 +908,6 @@ static void virtio_snd_handle_ctrl(VirtIODevice *vdev, VirtQueue *vq)
+ {
+     VirtIOSound *s = VIRTIO_SND(vdev);
+     VirtQueueElement *elem;
+-    virtio_snd_ctrl_command *cmd;
+ 
+     trace_virtio_snd_handle_ctrl(vdev, vq);
+ 
+@@ -880,19 +915,16 @@ static void virtio_snd_handle_ctrl(VirtIODevice *vdev, VirtQueue *vq)
+         return;
+     }
+ 
+-    elem = virtqueue_pop(vq, sizeof(VirtQueueElement));
+-    while (elem) {
++    while ((elem = virtqueue_pop(vq, sizeof(VirtQueueElement)))) {
++        virtio_snd_ctrl_command cmd = {
++            .elem = elem,
++            .vq = vq,
++            .resp.code = cpu_to_le32(VIRTIO_SND_S_OK),
++        };
++
+         s->queue_inuse[VIRTIO_SND_VQ_CONTROL] += 1;
+-        cmd = g_new0(virtio_snd_ctrl_command, 1);
+-        cmd->elem = elem;
+-        cmd->vq = vq;
+-        cmd->resp.code = cpu_to_le32(VIRTIO_SND_S_OK);
+-        /* implicit cmd->payload_size = 0; */
+-        QTAILQ_INSERT_TAIL(&s->cmdq, cmd, next);
+-        elem = virtqueue_pop(vq, sizeof(VirtQueueElement));
++        process_cmd(s, &cmd);
+     }
+-
+-    virtio_snd_process_cmdq(s);
+ }
+ 
+ /*
+@@ -909,199 +941,87 @@ static void virtio_snd_handle_event(VirtIODevice *vdev, VirtQueue *vq)
+ }
+ 
+ /*
+- * Must only be called if vsnd->invalid is not empty.
+- */
+-static inline void empty_invalid_queue(VirtIODevice *vdev, VirtQueue *vq)
+-{
+-    VirtIOSoundPCMBuffer *buffer = NULL;
+-    virtio_snd_pcm_status resp = { 0 };
+-    VirtIOSound *vsnd = VIRTIO_SND(vdev);
+-
+-    g_assert(!QSIMPLEQ_EMPTY(&vsnd->invalid));
+-
+-    while (!QSIMPLEQ_EMPTY(&vsnd->invalid)) {
+-        buffer = QSIMPLEQ_FIRST(&vsnd->invalid);
+-        /* If buffer->vq != vq, our logic is fundamentally wrong, so bail out */
+-        g_assert(buffer->vq == vq);
+-
+-        resp.status = cpu_to_le32(VIRTIO_SND_S_BAD_MSG);
+-        iov_from_buf(buffer->elem->in_sg,
+-                     buffer->elem->in_num,
+-                     0,
+-                     &resp,
+-                     sizeof(virtio_snd_pcm_status));
+-        virtqueue_push(vq,
+-                       buffer->elem,
+-                       sizeof(virtio_snd_pcm_status));
+-        QSIMPLEQ_REMOVE_HEAD(&vsnd->invalid, entry);
+-        virtio_snd_pcm_buffer_free(buffer);
+-    }
+-    /* Notify vq about virtio_snd_pcm_status responses. */
+-    virtio_notify(vdev, vq);
+-}
+-
+-/*
+- * The tx virtqueue handler. Makes the buffers available to their respective
+- * streams for consumption.
++ * Queue an I/O message at the stream that it is for.
++ * Returns NULL, and has done nothing, if the message is invalid.
+  *
+- * @vdev: VirtIOSound device
+- * @vq: tx virtqueue
++ * @s: VirtIOSound device
++ * @vq: the tx or the rx virtqueue
++ * @elem: the message
+  */
+-static void virtio_snd_handle_tx_xfer(VirtIODevice *vdev, VirtQueue *vq)
++static VirtIOSoundPCMBuffer *virtio_snd_pcm_enqueue(VirtIOSound *s,
++                                                    VirtQueue *vq,
++                                                    VirtQueueElement *elem)
+ {
+-    VirtIOSound *vsnd = VIRTIO_SND(vdev);
++    bool tx = vq == s->queues[VIRTIO_SND_VQ_TX];
++    /* What stands beside the PCM data in the part that holds them. */
++    size_t extra = tx ? sizeof(virtio_snd_pcm_xfer)
++                      : sizeof(virtio_snd_pcm_status);
++    size_t size = tx ? iov_size(elem->out_sg, elem->out_num)
++                     : iov_size(elem->in_sg, elem->in_num);
++    VirtIOSoundPCMStream *stream;
+     VirtIOSoundPCMBuffer *buffer;
+-    VirtQueueElement *elem;
+-    size_t msg_sz, size, tmp;
+     virtio_snd_pcm_xfer hdr;
+-    uint32_t stream_id;
+-    /*
+-     * If any of the I/O messages are invalid, put them in vsnd->invalid and
+-     * return them after the for loop.
+-     */
+-    bool must_empty_invalid_queue = false;
++    size_t tmp;
+ 
+-    if (!virtio_queue_ready(vq)) {
+-        return;
++    if (iov_to_buf(elem->out_sg, elem->out_num, 0, &hdr, sizeof(hdr))
++        != sizeof(hdr) || size < extra) {
++        return NULL;
+     }
+-    trace_virtio_snd_handle_tx_xfer();
+-
+-    for (;;) {
+-        VirtIOSoundPCMStream *stream;
+-
+-        elem = virtqueue_pop(vq, sizeof(VirtQueueElement));
+-        if (!elem) {
+-            break;
+-        }
+-        /* get the message hdr object */
+-        msg_sz = iov_to_buf(elem->out_sg,
+-                            elem->out_num,
+-                            0,
+-                            &hdr,
+-                            sizeof(virtio_snd_pcm_xfer));
+-        if (msg_sz != sizeof(virtio_snd_pcm_xfer)) {
+-            goto tx_err;
+-        }
+-        assert(iov_size(elem->out_sg, elem->out_num) >= msg_sz);
+-        size = iov_size(elem->out_sg, elem->out_num) - msg_sz;
+-        stream_id = le32_to_cpu(hdr.stream_id);
++    size -= extra;
+ 
+-        if (stream_id >= vsnd->snd_conf.streams) {
+-            goto tx_err;
+-        }
+-
+-        stream = &vsnd->streams[stream_id];
+-        if (stream->info.direction != VIRTIO_SND_D_OUTPUT) {
+-            goto tx_err;
+-        }
++    stream = virtio_snd_pcm_get_stream(s, le32_to_cpu(hdr.stream_id));
++    if (!stream || stream->info.direction != (tx ? VIRTIO_SND_D_OUTPUT
++                                                 : VIRTIO_SND_D_INPUT)) {
++        return NULL;
++    }
+ 
+-        /* Check for g_malloc0 overflow. */
+-        if (!g_size_checked_add(&tmp, sizeof(VirtIOSoundPCMBuffer), size)) {
+-            goto tx_err;
+-        }
+-        vsnd->queue_inuse[VIRTIO_SND_VQ_TX] += 1;
+-        buffer = g_malloc0(sizeof(VirtIOSoundPCMBuffer) + size);
+-        buffer->elem = elem;
+-        buffer->populated = false;
+-        buffer->vq = vq;
++    /* Check for g_malloc0 overflow. */
++    if (!g_size_checked_add(&tmp, sizeof(VirtIOSoundPCMBuffer), size)) {
++        return NULL;
++    }
++    buffer = g_malloc0(sizeof(VirtIOSoundPCMBuffer) + size);
++    buffer->elem = elem;
++    buffer->vq = vq;
++    if (tx) {
+         buffer->size = size;
+-        buffer->offset = 0;
+         stream->latency_bytes += size;
+-
+-        QSIMPLEQ_INSERT_TAIL(&stream->queue, buffer, entry);
+-        continue;
+-
+-tx_err:
+-        must_empty_invalid_queue = true;
+-        buffer = g_malloc0(sizeof(VirtIOSoundPCMBuffer));
+-        buffer->elem = elem;
+-        buffer->vq = vq;
+-        QSIMPLEQ_INSERT_TAIL(&vsnd->invalid, buffer, entry);
+-    }
+-
+-    if (must_empty_invalid_queue) {
+-        empty_invalid_queue(vdev, vq);
+     }
++    QSIMPLEQ_INSERT_TAIL(&stream->queue, buffer, entry);
++    return buffer;
+ }
+ 
+ /*
+- * The rx virtqueue handler. Makes the buffers available to their respective
+- * streams for consumption.
++ * The tx and rx virtqueue handler. Makes the buffers available to their
++ * respective streams for consumption, and answers the invalid ones.
+  *
+  * @vdev: VirtIOSound device
+- * @vq: rx virtqueue
++ * @vq: tx or rx virtqueue
+  */
+-static void virtio_snd_handle_rx_xfer(VirtIODevice *vdev, VirtQueue *vq)
++static void virtio_snd_handle_xfer(VirtIODevice *vdev, VirtQueue *vq)
+ {
+-    VirtIOSound *vsnd = VIRTIO_SND(vdev);
+-    VirtIOSoundPCMBuffer *buffer;
++    VirtIOSound *s = VIRTIO_SND(vdev);
+     VirtQueueElement *elem;
+-    size_t msg_sz, size, tmp;
+-    virtio_snd_pcm_xfer hdr;
+-    uint32_t stream_id;
+-    /*
+-     * if any of the I/O messages are invalid, put them in vsnd->invalid and
+-     * return them after the for loop.
+-     */
+-    bool must_empty_invalid_queue = false;
+ 
+     if (!virtio_queue_ready(vq)) {
+         return;
+     }
+-    trace_virtio_snd_handle_rx_xfer();
+-
+-    for (;;) {
+-        VirtIOSoundPCMStream *stream;
+-
+-        elem = virtqueue_pop(vq, sizeof(VirtQueueElement));
+-        if (!elem) {
+-            break;
+-        }
+-        /* get the message hdr object */
+-        msg_sz = iov_to_buf(elem->out_sg,
+-                            elem->out_num,
+-                            0,
+-                            &hdr,
+-                            sizeof(virtio_snd_pcm_xfer));
+-        if (msg_sz != sizeof(virtio_snd_pcm_xfer)) {
+-            goto rx_err;
+-        }
+-        stream_id = le32_to_cpu(hdr.stream_id);
++    if (vq == s->queues[VIRTIO_SND_VQ_TX]) {
++        trace_virtio_snd_handle_tx_xfer();
++    } else {
++        trace_virtio_snd_handle_rx_xfer();
++    }
+ 
+-        if (stream_id >= vsnd->snd_conf.streams) {
+-            goto rx_err;
+-        }
++    while ((elem = virtqueue_pop(vq, sizeof(VirtQueueElement)))) {
++        s->queue_inuse[virtio_get_queue_index(vq)] += 1;
++        if (!virtio_snd_pcm_enqueue(s, vq, elem)) {
++            virtio_snd_pcm_status resp = {
++                .status = cpu_to_le32(VIRTIO_SND_S_BAD_MSG),
++            };
+ 
+-        stream = &vsnd->streams[stream_id];
+-        size = iov_size(elem->in_sg, elem->in_num);
+-        if (stream->info.direction != VIRTIO_SND_D_INPUT
+-            || size < sizeof(virtio_snd_pcm_status)) {
+-            goto rx_err;
++            virtio_snd_complete(s, vq, elem,
++                                iov_from_buf(elem->in_sg, elem->in_num, 0,
++                                             &resp, sizeof(resp)));
+         }
+-        size -= sizeof(virtio_snd_pcm_status);
+-        /* Check for g_malloc0 overflow. */
+-        if (!g_size_checked_add(&tmp, sizeof(VirtIOSoundPCMBuffer), size)) {
+-            goto rx_err;
+-        }
+-        vsnd->queue_inuse[VIRTIO_SND_VQ_RX] += 1;
+-        buffer = g_malloc0(sizeof(VirtIOSoundPCMBuffer) + size);
+-        buffer->elem = elem;
+-        buffer->vq = vq;
+-        buffer->size = 0;
+-        buffer->offset = 0;
+-        QSIMPLEQ_INSERT_TAIL(&stream->queue, buffer, entry);
+-        continue;
+-
+-rx_err:
+-        must_empty_invalid_queue = true;
+-        buffer = g_malloc0(sizeof(VirtIOSoundPCMBuffer));
+-        buffer->elem = elem;
+-        buffer->vq = vq;
+-        QSIMPLEQ_INSERT_TAIL(&vsnd->invalid, buffer, entry);
+-    }
+-
+-    if (must_empty_invalid_queue) {
+-        empty_invalid_queue(vdev, vq);
+     }
+ }
+ 
+@@ -1195,11 +1115,11 @@ static void virtio_snd_realize(DeviceState *dev, Error **errp)
+     vsnd->queues[VIRTIO_SND_VQ_EVENT] =
+         virtio_add_queue(vdev, 64, virtio_snd_handle_event);
+     vsnd->queues[VIRTIO_SND_VQ_TX] =
+-        virtio_add_queue(vdev, 64, virtio_snd_handle_tx_xfer);
++        virtio_add_queue(vdev, 64, virtio_snd_handle_xfer);
+     vsnd->queues[VIRTIO_SND_VQ_RX] =
+-        virtio_add_queue(vdev, 64, virtio_snd_handle_rx_xfer);
+-    QTAILQ_INIT(&vsnd->cmdq);
+-    QSIMPLEQ_INIT(&vsnd->invalid);
++        virtio_add_queue(vdev, 64, virtio_snd_handle_xfer);
++    QSIMPLEQ_INIT(&vsnd->done);
++    vsnd->done_bh = virtio_bh_new_guarded(dev, virtio_snd_push_done, vsnd);
+ }
+ 
+ static inline void update_latency(VirtIOSoundPCMStream *s, size_t used)
+@@ -1211,26 +1131,17 @@ static inline void update_latency(VirtIOSoundPCMStream *s, size_t used)
+ static inline void return_tx_buffer(VirtIOSoundPCMStream *stream,
+                                     VirtIOSoundPCMBuffer *buffer)
+ {
++    VirtQueueElement *elem = buffer->elem;
+     virtio_snd_pcm_status resp = { 0 };
+-    resp.status = cpu_to_le32(VIRTIO_SND_S_OK);
++
++    QSIMPLEQ_REMOVE(&stream->queue, buffer, VirtIOSoundPCMBuffer, entry);
+     update_latency(stream, buffer->size);
++    resp.status = cpu_to_le32(VIRTIO_SND_S_OK);
+     resp.latency_bytes = cpu_to_le32(stream->latency_bytes);
+-    iov_from_buf(buffer->elem->in_sg,
+-                 buffer->elem->in_num,
+-                 0,
+-                 &resp,
+-                 sizeof(virtio_snd_pcm_status));
+-    virtqueue_push(buffer->vq,
+-                   buffer->elem,
+-                   sizeof(virtio_snd_pcm_status));
+-    g_assert(stream->s->queue_inuse[VIRTIO_SND_VQ_TX] > 0);
+-    stream->s->queue_inuse[VIRTIO_SND_VQ_TX] -= 1;
+-    virtio_notify(VIRTIO_DEVICE(stream->s), buffer->vq);
+-    QSIMPLEQ_REMOVE(&stream->queue,
+-                    buffer,
+-                    VirtIOSoundPCMBuffer,
+-                    entry);
+-    virtio_snd_pcm_buffer_free(buffer);
++    virtio_snd_complete(stream->s, buffer->vq, elem,
++                        iov_from_buf(elem->in_sg, elem->in_num, 0,
++                                     &resp, sizeof(resp)));
++    g_free(buffer);
+ }
+ 
+ /*
+@@ -1301,34 +1212,22 @@ static void virtio_snd_pcm_out_cb(void *data, int available)
+ static inline void return_rx_buffer(VirtIOSoundPCMStream *stream,
+                                     VirtIOSoundPCMBuffer *buffer)
+ {
++    VirtQueueElement *elem = buffer->elem;
+     virtio_snd_pcm_status resp = { 0 };
++    size_t len;
++
++    QSIMPLEQ_REMOVE(&stream->queue, buffer, VirtIOSoundPCMBuffer, entry);
+     resp.status = cpu_to_le32(VIRTIO_SND_S_OK);
+     resp.latency_bytes = 0;
+     /* Copy data -if any- to guest */
+-    iov_from_buf(buffer->elem->in_sg,
+-                 buffer->elem->in_num,
+-                 0,
+-                 buffer->data,
+-                 buffer->size);
+-    iov_from_buf(buffer->elem->in_sg,
+-                 buffer->elem->in_num,
+-                 buffer->size,
+-                 &resp,
+-                 sizeof(virtio_snd_pcm_status));
+-    virtqueue_push(buffer->vq,
+-                   buffer->elem,
+-                   sizeof(virtio_snd_pcm_status) + buffer->size);
+-    g_assert(stream->s->queue_inuse[VIRTIO_SND_VQ_RX] > 0);
+-    stream->s->queue_inuse[VIRTIO_SND_VQ_RX] -= 1;
+-    virtio_notify(VIRTIO_DEVICE(stream->s), buffer->vq);
+-    QSIMPLEQ_REMOVE(&stream->queue,
+-                    buffer,
+-                    VirtIOSoundPCMBuffer,
+-                    entry);
+-    virtio_snd_pcm_buffer_free(buffer);
++    len = iov_from_buf(elem->in_sg, elem->in_num, 0,
++                       buffer->data, buffer->size);
++    len += iov_from_buf(elem->in_sg, elem->in_num, buffer->size,
++                        &resp, sizeof(resp));
++    virtio_snd_complete(stream->s, buffer->vq, elem, len);
++    g_free(buffer);
+ }
+ 
+-
+ /*
+  * audio_be_* input callback.
+  *
+@@ -1410,24 +1309,50 @@ static inline void virtio_snd_pcm_flush(VirtIOSoundPCMStream *stream)
+     }
+ }
+ 
++/*
++ * Forget every message and close every voice.
++ */
++static void virtio_snd_drop(VirtIOSound *s)
++{
++    VirtIOSoundDone *done;
++
++    for (uint32_t i = 0; i < s->snd_conf.streams; i++) {
++        VirtIOSoundPCMStream *stream = &s->streams[i];
++        VirtIOSoundPCMBuffer *buffer;
++
++        virtio_snd_pcm_close(stream);
++        stream->state = VIRTIO_SND_PCM_STATE_UNINIT;
++
++        while ((buffer = QSIMPLEQ_FIRST(&stream->queue))) {
++            QSIMPLEQ_REMOVE_HEAD(&stream->queue, entry);
++            virtio_snd_pcm_buffer_free(buffer);
++        }
++        stream->latency_bytes = 0;
++    }
++
++    while ((done = QSIMPLEQ_FIRST(&s->done))) {
++        QSIMPLEQ_REMOVE_HEAD(&s->done, entry);
++        g_free(done->elem);
++        g_free(done);
++    }
++
++    for (uint32_t i = 0; i < VIRTIO_SND_VQ_MAX; i++) {
++        s->queue_inuse[i] = 0;
++        s->notify[i] = false;
++    }
++}
++
+ static void virtio_snd_unrealize(DeviceState *dev)
+ {
+     VirtIODevice *vdev = VIRTIO_DEVICE(dev);
+     VirtIOSound *vsnd = VIRTIO_SND(dev);
+-    VirtIOSoundPCMStream *stream;
+ 
+     qemu_del_vm_change_state_handler(vsnd->vmstate);
+     trace_virtio_snd_unrealize(vsnd);
+ 
+     if (vsnd->streams) {
+-        virtio_snd_process_cmdq(vsnd);
+-        for (uint32_t i = 0; i < vsnd->snd_conf.streams; i++) {
+-            stream = &vsnd->streams[i];
+-            if (virtio_snd_pcm_state_prepared(stream->state)) {
+-                virtio_snd_pcm_flush(stream);
+-            }
+-            virtio_snd_pcm_close(stream);
+-        }
++        virtio_snd_drop(vsnd);
++        qemu_bh_delete(vsnd->done_bh);
+     }
+     g_free(vsnd->streams);
+     vsnd->streams = NULL;
+@@ -1472,38 +1397,7 @@ static int virtio_snd_post_load(VirtIODevice *vdev)
+ 
+ static void virtio_snd_reset(VirtIODevice *vdev)
+ {
+-    VirtIOSound *vsnd = VIRTIO_SND(vdev);
+-    virtio_snd_ctrl_command *cmd;
+-
+-    /*
+-     * Sanity check that the invalid buffer message queue is emptied at the end
+-     * of every virtio_snd_handle_tx_xfer/virtio_snd_handle_rx_xfer call, and
+-     * must be empty otherwise.
+-     */
+-    g_assert(QSIMPLEQ_EMPTY(&vsnd->invalid));
+-
+-    while (!QTAILQ_EMPTY(&vsnd->cmdq)) {
+-        cmd = QTAILQ_FIRST(&vsnd->cmdq);
+-        QTAILQ_REMOVE(&vsnd->cmdq, cmd, next);
+-        virtio_snd_ctrl_cmd_free(cmd);
+-    }
+-
+-    for (uint32_t i = 0; i < vsnd->snd_conf.streams; i++) {
+-        VirtIOSoundPCMStream *stream = &vsnd->streams[i];
+-        VirtIOSoundPCMBuffer *buffer;
+-
+-        virtio_snd_pcm_close(stream);
+-        stream->state = VIRTIO_SND_PCM_STATE_UNINIT;
+-
+-        while ((buffer = QSIMPLEQ_FIRST(&stream->queue))) {
+-            QSIMPLEQ_REMOVE_HEAD(&stream->queue, entry);
+-            virtio_snd_pcm_buffer_free(buffer);
+-        }
+-    }
+-
+-    for (uint32_t i = 0; i < VIRTIO_SND_VQ_MAX; i++) {
+-        vsnd->queue_inuse[i] = 0;
+-    }
++    virtio_snd_drop(VIRTIO_SND(vdev));
+ }
+ 
+ static void virtio_snd_class_init(ObjectClass *klass, const void *data)
+@@ -1523,6 +1417,7 @@ static void virtio_snd_class_init(ObjectClass *klass, const void *data)
+     vdc->get_config = virtio_snd_get_config;
+     vdc->get_features = get_features;
+     vdc->reset = virtio_snd_reset;
++    vdc->set_status = virtio_snd_set_status;
+     vdc->legacy_features = 0;
+ }
+ 
+diff --git a/include/hw/audio/virtio-snd.h b/include/hw/audio/virtio-snd.h
+index 384d286..2d35b65 100644
+--- a/include/hw/audio/virtio-snd.h
++++ b/include/hw/audio/virtio-snd.h
+@@ -77,6 +77,8 @@ typedef struct virtio_snd_ctrl_command virtio_snd_ctrl_command;
+ 
+ typedef struct VirtIOSoundPCMBuffer VirtIOSoundPCMBuffer;
+ 
++typedef struct VirtIOSoundDone VirtIOSoundDone;
++
+ /*
+  * The VirtIO sound spec reuses layouts and values from the High Definition
+  * Audio spec (virtio/v1.2: 5.14 Sound Device). This struct handles each I/O
+@@ -184,11 +186,8 @@ struct VirtIOSoundPCMStream {
+  *
+  * The control messages that affect the state of a stream arrive in the
+  * `virtio_snd_handle_ctrl()` queue callback and are of type `struct
+- * virtio_snd_ctrl_command`. They are stored in a queue field in the device
+- * type, `VirtIOSound`. This allows deferring the CTRL request completion if
+- * it's not immediately possible due to locking/state reasons.
+- *
+- * The CTRL message is finally handled in `process_cmd()`.
++ * virtio_snd_ctrl_command`. Each is handled at once, in `process_cmd()`, and
++ * answered through `virtio_snd_complete()`.
+  */
+ struct VirtIOSound {
+     VirtIODevice parent_obj;
+@@ -200,22 +199,26 @@ struct VirtIOSound {
+     AudioBackend *audio_be;
+     VMChangeStateEntry *vmstate;
+     virtio_snd_config snd_conf;
+-    QTAILQ_HEAD(, virtio_snd_ctrl_command) cmdq;
+     /*
+-     * Convenience queue to keep track of invalid tx/rx queue messages inside
+-     * the tx/rx callbacks.
+-     *
+-     * In the callbacks as a first step we are emptying the virtqueue to handle
+-     * each message and we cannot add an invalid message back to the queue: we
+-     * would re-process it in subsequent loop iterations.
+-     *
+-     * Instead, we add them to this queue and after finishing examining every
+-     * virtqueue element, we inform the guest for each invalid message.
+-     *
+-     * This queue must be empty at all times except for inside the tx/rx
+-     * callbacks.
++     * Messages that are answered and not yet in their used rings. Putting one
++     * there writes to addresses that the guest chose, and these may be the
++     * registers of this very device: out of virtqueue_push() or
++     * virtio_notify() can come a reset. So a message leaves every other list
++     * first, and @done_bh puts it into the ring when no queue handler and no
++     * audio callback is at work.
+      */
+-    QSIMPLEQ_HEAD(, VirtIOSoundPCMBuffer) invalid;
++    QSIMPLEQ_HEAD(, VirtIOSoundDone) done;
++    QEMUBH *done_bh;
++    /* The queues that @done_bh has put something into and not yet told of it. */
++    bool notify[VIRTIO_SND_VQ_MAX];
++};
++
++struct VirtIOSoundDone {
++    QSIMPLEQ_ENTRY(VirtIOSoundDone) entry;
++    VirtQueueElement *elem;
++    VirtQueue *vq;
++    /* How much of the message the device has written. */
++    size_t len;
+ };
+ 
+ struct virtio_snd_ctrl_command {
+@@ -224,6 +227,5 @@ struct virtio_snd_ctrl_command {
+     virtio_snd_hdr ctrl;
+     virtio_snd_hdr resp;
+     size_t payload_size;
+-    QTAILQ_ENTRY(virtio_snd_ctrl_command) next;
+ };
+ #endif
+-- 
+2.43.0
+
