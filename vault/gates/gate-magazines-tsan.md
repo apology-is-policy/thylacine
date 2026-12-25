@@ -6,7 +6,7 @@ proves: "That the actual mm/magazines.c bodies (extracted, not copied by hand) l
 blind-to: "ARM weak memory (TSan models the host's C11 semantics, not ldaxr/stlr); guest timing and the real spinlock, IRQ mask and preempt accounting (the guest twin is phys.drain_meets_live_owners); the clustered-SoC fold of two CPUs onto one slot; and any caller outside the extracted functions, since the zone and the CPU id are host doubles."
 invocation: "python3 -I tools/test-magazines.py --mutants --logs <dir> (Homebrew LLVM clang; under a mac lease)"
 created: 2026-10-21
-updated: 2026-10-21
+updated: 2026-12-25
 ---
 ## Method
 
@@ -20,7 +20,7 @@ an uninstrumented run reports nothing.
 
 The clean leg passes only with no TSan output, exit 0 and a clean
 conservation audit. Every other leg (three one-sided lock drops and the
-pre-lock source read from git at b057de8eb) passes only when TSan reports a
+pre-lock source, with its own header, read from git at b057de8eb) passes only when TSan reports a
 race. The legs with 84 pages pass by their count of refusals: none in the clean one, some
 in each of the three that park behind a last try. Nobody drains in them: a standing drainer
 empties the sets for everybody, and one of the three mutants then went unseen. The zone

@@ -391,12 +391,12 @@ static u32 capacity_reclaim(u32 want) {
 struct page *alloc_pages(unsigned order, unsigned flags) {
     struct page *p = mag_alloc(order);
     if (!p) {
-        // Magazine miss (or order isn't magazine-managed). Buddy direct.
+        // More than a single page, or a magazine miss. Buddy direct.
         p = buddy_alloc(&g_zone0, order);
     }
-    // What the CPUs keep parked is free memory, up to 32 MiB each in 2 MiB blocks, and no use
-    // to another order until the buddy has it: only a caller that can do without is refused
-    // before that.
+    // The single pages that the CPUs keep parked are free memory, and each keeps the block around
+    // it from merging until the buddy has it: only a caller that can do without is refused before
+    // that.
     if (!p && order <= MAX_ORDER && !(flags & KP_NOWAIT)) p = mag_alloc_last(order);
     if (!p) return NULL;
 

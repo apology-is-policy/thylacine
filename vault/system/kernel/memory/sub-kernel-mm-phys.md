@@ -9,7 +9,7 @@ guarded-by: [inv-i32]
 validated-by: [gate-smp, spec-capacity, gate-magazines-tsan]
 locks: [lock-buddy-zone, lock-magazine-set]
 created: 2026-08-01
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 
 ## Shared-memory accounting review
@@ -36,7 +36,7 @@ table lists it as a trigger surface in its own right.
 ## Contract
 
 - `alloc_pages(order, flags)` → `struct page *` or NULL (OOM /
-  order > `MAX_ORDER` = 18). Magazine first (orders 0 and 9 only),
+  order > `MAX_ORDER` = 18). Magazine first (a single page, order 0, only),
   buddy fallback, and before a refusal one last try with every CPU's
   magazines back in the buddy, unless the caller said `KP_NOWAIT`: it can
   do without. `KP_ZERO` zeroes via the direct map and then
@@ -44,7 +44,7 @@ table lists it as a trigger surface in its own right.
   different VA sees zeroes. `KP_DMA`/`KP_COMPLETE` are
   accepted no-ops.
 - `free_pages(p, order)` — magazine first (`mag_free` returns false
-  for non-magazine orders), buddy fallback. NULL is a no-op. A `PG_USER`
+  for any order but 0), buddy fallback. NULL is a no-op. A `PG_USER`
   page returns its user-pool charge here first (B-1a'; below).
 - `alloc_user_pages(order, flags, exempt)` — the user pool's allocation
   (B-1a' round-1 close, 2026-09-23; "The user pool" below): charge the
@@ -117,14 +117,15 @@ a corrupted `page->order` would walk past the free-list array).
 `buddy_free_region` chops a range greedily at
 `min(alignment, remaining, MAX_ORDER)`.
 
-**Magazines** (#807, [[chg-2026-05-31-807-magazines]]): 16-entry
-per-CPU stacks at orders 0 and 4 KiB/2 MiB, half-fill hysteresis
-(refill/drain to 8). The fast path is IRQ-masked, then takes the
-set's own lock ([[lock-magazine-set]], since 2026-10-21): the mask
-pins the CPU identity across `my_cpu()` → pop/push and makes the set
+**Magazines** (#807, [[chg-2026-05-31-807-magazines]]): one 16-entry
+stack of single pages for each CPU, half-fill hysteresis
+(refill/drain to 8). A larger block has none: it is the buddy's as soon
+as it is freed ([[dec-2026-12-25-one-page-stock]]). The fast path is IRQ-masked, then takes the
+magazine's own lock ([[lock-magazine-set]], since 2026-10-21): the mask
+pins the CPU identity across `my_cpu()` → pop/push and makes the magazine
 non-reentrant (IRQ-context allocs can't re-enter; preemption is
 IRQ-driven so no mid-op migration); the lock excludes a peer CPU
-draining the set, which the mask cannot. Pre-#807 `NCPUS` was 1 — every
+draining it, which the mask cannot. Pre-#807 `NCPUS` was 1 — every
 CPU shared one set and raced the non-atomic `count` RMW, the SMP
 double-alloc. The count-corruption `ASSERT_OR_DIE` is the loud
 regression guard. `my_cpu()` is `MPIDR_EL1.Aff0` clamped to range —
@@ -143,12 +144,12 @@ batch. The bulk-op under one hold is the named lift
 so it is safe while peers allocate. It does not give a stable global
 count: a peer may refill its set the moment the drain lets go.
 
-**What is parked is free memory** (2026-12-24). A CPU keeps up to 16 blocks of each of
-the two orders, so 32 MiB in 2 MiB blocks: on eight CPUs 256 MiB, which is the whole
-least reserve. The user pool counts such a block as returned, and the buddy can neither
-split it nor merge it. So before it refuses, `alloc_pages` makes a last try
+**What is parked is free memory** (2026-12-24). A CPU keeps up to 16 single pages. The
+user pool counts them as returned, but the buddy cannot merge them, so one parked page keeps
+the block around it apart, however large. (Until 2026-12-25 a CPU also kept up to 16 blocks of
+2 MiB: on eight CPUs 256 MiB, the whole least reserve.) So before it refuses, `alloc_pages` makes a last try
 (`mag_alloc_last`): it raises `g_mag_short`, drains every set and asks the buddy. While
-the count is up nothing is parked: a refill takes the one block its caller wants, and a
+the count is up nothing is parked: a refill takes the one page its caller wants, and a
 free goes past the magazine. A set's owner reads the count under the set's lock, and the
 drain takes that lock after the count rose, so no set it has emptied fills again. A refusal
 therefore says that no free memory made a block of that order, however many allocators run
@@ -156,7 +157,7 @@ short together. Asking the buddy again only when the caller's own drain had move
 was not enough: of two that drain at once, the second finds the sets empty and the blocks in
 the buddy, and was refused (audit round 10, F5).
 
-The last try costs up to 32 frees for each CPU, and the peers their fast path while it
+The last try costs up to 16 frees for each CPU, and the peers their fast path while it
 lasts. A caller that has another way does not ask for it (`KP_NOWAIT`): a Larder's fills
 ([[sub-kernel-larder]]), the staging buffer of a file fault, which falls back to a page
 at a time, and in [[sub-kernel-ninep-dev9p]] the write-behind buffer (asked for under its
@@ -164,8 +165,9 @@ spinlock) and a cached open's snapshot, and the bounce buffer of a read or write
 shortened ([[sub-kernel-syscall-dispatch]]). One on a hypha may not, so its buffer is worth the
 last try: there a refusal is the program's `ENOMEM`.
 A kernel thread preempted inside its last try leaves every magazine off until it runs again,
-which costs speed alone. Witnesses: `phys.parked_blocks_come_back`, and for the race the host model
-([[gate-magazines-tsan]]), whose zone has no page more than its owners can hold.
+which costs speed alone. Witnesses: `phys.parked_pages_come_back`, and for the race the host model
+([[gate-magazines-tsan]]), whose zone has no page more than its owners can hold. That a larger
+block is never parked: `phys.big_blocks_are_never_parked`.
 
 **Kernel data that a user pays for.** `alloc_user_bytes(bytes, flags, spare, exempt)` and
 `free_user_bytes` give a block of the pool by its size in bytes and its address in the direct
