@@ -626,6 +626,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "founding"
+version = "0.1.0"
+dependencies = [
+ "corvus",
+ "corvus-crypto",
+ "libthyla-rs",
+]
+
+[[package]]
 name = "fs-mut-smoke"
 version = "0.1.0"
 dependencies = [
@@ -707,6 +716,7 @@ dependencies = [
  "beacon",
  "cartoon",
  "cornucopia",
+ "corvus",
  "inlinewire",
  "kaua",
  "kaua-term",

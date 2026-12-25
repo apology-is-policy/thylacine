@@ -1270,20 +1270,12 @@ fn end_terminal(child: &mut Child, leaf: u32) {
 
 /// The session's user name for `/srv/halcyon-<user>` (I-47, 14.7.2), from the
 /// `/env/USER` login seeds. None -> no per-user place service (inline media
-/// unavailable, a clean degrade). Validated to a safe path component
-/// (`[A-Za-z0-9_-]`, bounded) as defense-in-depth even though login is trusted.
+/// unavailable, a clean degrade). Validated to a safe path component as
+/// defense-in-depth even though login is trusted.
 fn session_user() -> Option<String> {
     let raw = read_file(libthyla_rs::T_WALK_OPEN_FROM_ROOT, "/env/USER")?;
     let u = raw.trim();
-    if u.is_empty()
-        || u.len() > 64
-        || !u
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
-    {
-        return None;
-    }
-    Some(String::from(u))
+    halcyond::user_ok(u).then(|| String::from(u))
 }
 
 /// A fresh unguessable per-pane token from the kernel CSPRNG (I-47, 14.7.2).

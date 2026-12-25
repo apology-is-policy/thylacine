@@ -108,6 +108,7 @@ BUILD_TYPE=debug          # debug | release
 TESTS=n                   # in-kernel test suite      -> -DKERNEL_TESTS
 BOOT_PROBES=n             # joey boot-test ladder     -> -DTHYLA_BOOT_PROBES
 DEV_ACCOUNTS=y            # bake dev login accounts   -> -DTHYLA_DEV_ACCOUNTS  (see 4.5)
+FIRST_START=n             # no owner yet: the first start makes one (docs/FIRST-START.md)
 SANITIZE=none             # none | ubsan | asan
 TICKLESS=y
 CHUNK_GOROOT=y            # -> THYLACINE_BAKE_GOROOT
@@ -139,7 +140,7 @@ help string.** The help text is the substrate the wizard (4.6) reads aloud, the
 config-file comments are generated from, and any future full TUI would reuse — write
 it once, in the schema.
 
-- **compile-shape** — `BUILD_TYPE`, `TESTS`, `BOOT_PROBES`, `DEV_ACCOUNTS`,
+- **compile-shape** — `BUILD_TYPE`, `TESTS`, `BOOT_PROBES`, `DEV_ACCOUNTS`, `FIRST_START`,
   `SANITIZE`, `TICKLESS`, `PRIVATE_ASYNC_QUAL`, `READINESS_QUAL`, `TEST_LEVERS`. KASLR (I-16) and the hardening
   flags are not symbols: every image has both. `HARDENING_FULL` and `KASLR` were
   symbols nothing applied, retired 2026-10-27 by operator vote; a profile that
@@ -286,6 +287,12 @@ they are tests, not provisioning.
 `DEV_ACCOUNTS=y` — the boot-test ladder authenticates the accounts, so it cannot run
 without them. The resolver enforces this (MVP: if `BOOT_PROBES=y` and
 `DEV_ACCOUNTS=n`, auto-raise `DEV_ACCOUNTS` + warn).
+
+**An exclusion:** `FIRST_START=y` is refused with any symbol on that `BC_NOT_FOR_PEOPLE` names
+(accounts, tests, development levers, private interfaces, the console renderer that leaves the serial line on,
+the bundle that can carry the builder's access token), and nothing is raised or lowered for the caller. `bc_export` asks
+again: a `THYLACINE_*` variable that was set before wins over its symbol. An image that has accounts with published passwords, or
+a way to drive it from inside, must not pass for one that is for people.
 
 **AS-BUILT (option F, ratified 2026-08-24; supersedes the wholesale "move" above).**
 The wholesale move proved infeasible: the provisioning in `do_corvus_bringup` is

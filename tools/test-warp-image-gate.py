@@ -80,6 +80,16 @@ def require_image(scratch):
         ("an empty payloads line satisfies shell alone", "shell", "payloads=\n", False, "IMAGE-OK"),
         ("SESSION refuses only a shell need", "CLADE", full.replace("QUAKE\n", "QUAKE SESSION\n"), False,
          "IMAGE-OK"),
+        ("a pool without an owner refuses a scenario that logs in", "shell", "owner=none\n" + full, True,
+         "FIRST_START=n"),
+        ("a pool without an owner refuses every need but its own", "CLADE", "owner=none\n" + full, True,
+         "FIRST_START=n"),
+        ("a pool with an owner refuses the first start", "shell noowner", "owner=baked\n" + full, True,
+         "FIRST_START=y"),
+        ("a pool that does not say refuses the first start", "shell noowner", full, True, "FIRST_START=y"),
+        ("a pool without an owner is accepted for the first start", "shell noowner", "owner=none\n" + full,
+         False, "IMAGE-OK"),
+        ("a pool with an owner is accepted for a shell", "shell", "owner=baked\n" + full, False, "IMAGE-OK"),
     ]
     for name, needs, body, refused, token in cases:
         if body is None:

@@ -166,6 +166,19 @@ pub fn forget(d: &mut impl Dir, f: Kept) {
     }
 }
 
+/// Give the mark `from` the name `to` for good. False: it has its own name, whoever saves next. A
+/// change that the disk refused is still the server's, so the mark gets its name back then; an
+/// empty one will do, for a file that says all by being there.
+pub fn turn(d: &mut impl Dir, from: &[u8], to: &[u8]) -> bool {
+    if d.rename(from, to) && d.sync() {
+        return true;
+    }
+    let there = d.rename(to, from) || !matches!(d.read(from), Read::Absent);
+    let _ = there || d.write(from, b"");
+    let _ = d.sync();
+    false
+}
+
 /// What the list of debts needs of the program.
 pub trait Host {
     type Dir: Dir;
@@ -198,6 +211,11 @@ impl Owed {
             tried_ms: 0,
             wait_ms: WAIT_MS.0,
         }
+    }
+
+    /// Forget all of it: the files that it is about are void.
+    pub fn void(&mut self) {
+        *self = Owed::new();
     }
 
     /// Whether nothing is owed for a file. It is not tried out of turn for that: whoever asks may
@@ -528,6 +546,26 @@ mod tests {
         assert_eq!(s.n, n);
     }
 
+    #[test]
+    fn a_mark_has_one_name_or_the_other_for_whoever_saves_next() {
+        let at = |files: &BTreeMap<Vec<u8>, Vec<u8>>, name: &[u8]| files.contains_key(name);
+        every_server(|acts| {
+            let mut s = Server::new(Some(b"mark"), acts);
+            if turn(&mut s, F.real, b"founded") {
+                for files in [&s.live, &s.disk] {
+                    assert!(!at(files, F.real) && at(files, b"founded"), "{acts:?}");
+                }
+            } else if acts.iter().filter(|a| a.1 != DoneAndSaved).count() < 3 {
+                // The change, and both ways back.
+                assert!(at(&s.live, F.real), "{acts:?}");
+            }
+        });
+        // With nothing to turn it does not say that it is done.
+        let mut s = Server::new(None, &[]);
+        assert!(!turn(&mut s, F.real, b"founded"));
+        assert!(!at(&s.disk, b"founded"));
+    }
+
     /// Two directories on one server that refuses every commit while it is `shut`.
     #[derive(Default)]
     struct Machine {
@@ -626,6 +664,17 @@ mod tests {
         assert!(owed.settled(&mut m, b"", F));
         assert_eq!(real(&m.dirs[&b""[..]].s.disk), Some(&b"old"[..]));
         assert_eq!(owed.wait_ms(m.clock), None);
+    }
+
+    #[test]
+    fn what_is_void_is_not_owed() {
+        let (mut m, mut owed) = in_debt();
+        m.dirs.values_mut().for_each(|d| d.shut = false);
+        assert!(!owed.replace(&mut m, b"", F, b"newer", Unread::Stays));
+        owed.void();
+        assert_eq!(owed.wait_ms(m.clock), None);
+        assert!(owed.replace(&mut m, b"", F, b"newer", Unread::Stays));
+        assert_eq!(real(&m.dirs[&b""[..]].s.disk), Some(&b"newer"[..]));
     }
 
     #[test]

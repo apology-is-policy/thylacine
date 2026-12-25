@@ -22,6 +22,29 @@ needed the operator.
 
 
 ---
+## 2026-12-25 (aux): a copied system gets its owner
+
+The Mac runner arc, station 6, on main 3da278a37. Opus 5.6. The first test version for the Mac is a file that people copy. The operator had settled how it gets an owner (votes M126, M127): a text screen in the guest, one new command of corvus, and the disk's shared key said to be shared. Quit was to land first. The first start needs nothing of Quit, and Quit waits for an answer, so I turned the order round.
+
+**What it is.** `docs/FIRST-START.md`. A mark in corvus's directory says that nobody owns the system. joey starts `/bin/founding` in login's place while it is there, corvus serves nothing but the founding, and the last write of a founding gives the mark another name. `FIRST_START=y` builds the image, and the packer calls it one for people only if nothing of a developer's is in it.
+
+**Wrong turns.**
+- The mark was first deleted. When the disk refuses to save that, the server still has it deleted: joey found no mark and offered a login that corvus refused to everybody, until somebody pulled the plug. It is a rename now, and it goes back.
+- A name could have 32 characters, because a table can. A user's home is served under `/srv/home-<name>`, and the kernel takes 32 bytes for a name there. A name of 28 founded a system that nobody could ever log in to, with no way back but to throw the copy away. My tests compared the rule in one program with the same rule in the other, and the scenario's user was called ada. The review found it. The scenario's user has the longest name there is now.
+- The welcome stood on the screen in steps, each line beginning where the one before it ended. The program wrote before it had set the console's mode. The serial line showed nothing of it, because a terminal there returns by itself, and neither did the scenario. I saw it in the first picture I took. The scenario looks at the picture now.
+- The scenario typed answers to `founding` at a user's prompt. `ut` gives a program on the console a closed input unless it knows it by name, so the program ended at its first question and nothing was refused. My stand-in guest had answered as another shell would.
+- An image without an owner could still have the test levers in it, by the very recipe that the test library printed. Until now every image had been a developer's, so nothing had to ask.
+- I had joey tell the person to switch the machine off at any error that it did not know. A want of memory that passes would have cost somebody their unsaved work. It says the number now, and advises that only for a file server that is shut, or at the fifth failure in a row.
+- `!recover` asked for 24 words unseen, without a backspace, and for the new passphrase once. It was the only way back into a home, and I had written a manual page about it before I tried to imagine typing it.
+- My run script handed its own list of parts down to the scripts it calls. They knew none of those parts, did nothing and ended well, so the image without an owner "passed" without having been built. A script refuses a part that it does not know now, and is red when one of its runs was.
+- In the host faults one test was red for every fault: the copy they are planted in had no kernel header for it to read, and the script had gone on after a clean run that was red. Then four tests of nora failed in a clean copy. A run that I had stopped had left its faulty nora in the shared target directory, newer than the files of the copy, so cargo took it for theirs. The copy's files are touched first now.
+
+**Audit rounds.** Two, Opus 5.6. N, over the first start and the answers to K4: 1 P1, 1 P2, 11 P3. N2, over the answers and the new `!recover`: 2 P2, 9 P3, a clean close. A variable in the environment turned back on what the build refuses for people, because it is heard after the question; and the tiled session took no name with a dot, so its owner would have had no pictures in it, for good. All but one P3 of the two rounds are answered in code or in the text. The answers to N2 are read in the next round.
+
+**Evidence.** On ae51cb34f, whose code is what landed. Host tests of the four crates that have some 944 of 944, joey's question clean and 7 of 7 faults red (r74/al1); 46 of 46 faults of corvus, founding, nora and halcyond red (r74/fm3); the scenario against a scripted guest clean, and red with 24 faults. ci image: suite 2905/2905, nine scenarios pass, and ls-graphical-sak-recover skips because it needs the session image (live/ai2, live/as2). Image without an owner: ls-first-start passes with the power cut 0, 20, 40, 80, 160 and 320 ms behind "Saving.", asked again up to 40 ms and founded from 80 ms on (live/ap3); 14 of 14 programs as they should be, on the usual kernel and on three that refuse corvus a sync, two syncs, or the disk for good (live/af3). By hand with pictures: live/look3, no word of either phrase on the serial line.
+
+**Open.** The lines that services write about themselves come up between the questions on the same screen (OPEN-BUGS 2026-12-25T04:56Z, a question to the operator). The first user has the rights of every user and no other, so nobody on a founded system can act beyond their own files yet; the optional key for `imperium` is INSTALLER.md's step for that. Two of the kernel's own servers have the same device number (05:14Z).
+
 ## 2026-12-24 (aux): a text that was not saved is said not to be saved
 
 A side quest off the Mac runner arc, on main c30a37fbf. Opus 5.6. While going over the first start again I read that corvus takes every failure to open its user table for a first start. Looking for the same mistake elsewhere found it in nora, and then in most programs that write a file.
