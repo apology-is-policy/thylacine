@@ -1,8 +1,9 @@
-// kaua::query -- the launch-time terminal-size handshake (CPR), partly
+// kaua::query -- the terminal's size, at launch and after a resize, partly
 // audit-bearing.
 //
-// The console has no winsize-query syscall (KAUA.md 3.4 / 12 listed it a seam);
-// this realizes the query-at-launch half via the standard ANSI Cursor-Position
+// The rule is ARCH 23.5.3's: read the file that holds the size of the terminal
+// on fd 0 (`read_winsize`), and ask the terminal only when it has none, as on a
+// serial console. The question is the standard ANSI Cursor-Position
 // Report round-trip: write `ESC[s ESC[9999;9999H ESC[6n` to fd 1 (save cursor,
 // park it at a far corner -- the terminal clamps to the bottom-right -- then
 // ask for its position), read the reply `ESC[<rows>;<cols>R` from fd 0, restore
@@ -16,7 +17,10 @@
 // CAPABILITY DISCIPLINE (KAUA.md 3.5 / 5; I-27): like kaua::term + kaua::source
 // this touches ONLY fd 0 (read; on a pts, its ready sibling for the readiness
 // wait) and fd 1 (write) -- never the line discipline
-// (consctl), never console-attach. The probe is a bounded request/reply, not a
+// (consctl), never console-attach. `read_winsize` also opens the file that holds
+// the terminal's size, for one read. A pts's is its ctl, which every program on
+// that terminal may open and whose modes a read leaves alone; the console's is
+// /dev/winsize, not consctl. The probe is a bounded request/reply, not a
 // steady-state input path: it is the launch handshake the binary runs ONCE,
 // before the PollSource loop, with the console already raw (the caller's job).
 //
@@ -85,7 +89,8 @@ fn parse_cpr_body(s: &[u8]) -> Option<(u16, u16)> {
     if s.get(idx) != Some(&b'R') {
         return None;
     }
-    if rows == 0 || cols == 0 {
+    // A key typed at launch is not the answer (F3 with a modifier has its shape).
+    if rows == 0 || cols == 0 || crate::input::is_modified_f3(&s[..idx]) {
         return None;
     }
     Some((cols, rows))
@@ -126,10 +131,11 @@ pub struct ProbeResult {
     pub(crate) ready: Option<crate::source::ReadyFd>,
 }
 
-/// Query the terminal size via a CPR round-trip, waiting up to `timeout_ms` in
-/// all for the reply (see the module header). Returns the
-/// parsed `(cols, rows)` (or `None` on timeout / EOF / a malformed reply -- the
-/// caller then uses a fixed default) plus any pre-reply type-ahead bytes.
+/// The terminal's size at launch: from its file, else via a CPR round-trip,
+/// waiting up to `timeout_ms` in all for the reply (see the module header).
+/// Returns `(cols, rows)` (or `None` on timeout / EOF / a malformed reply -- the
+/// caller then uses a fixed default) plus any pre-reply type-ahead bytes. With a
+/// file nothing is written and nothing read, so no answer is left to come late.
 ///
 /// Must be called with the console already in raw mode (the caller's job) and
 /// before entering the alternate screen; the cursor is saved/restored so the
@@ -143,6 +149,13 @@ pub fn terminal_size(timeout_ms: u32) -> ProbeResult {
     // so a read would wait for a reply or a key past the deadline: the probe
     // polls the ready sibling, as kaua::source does, and hands it on.
     let ready = crate::source::pts_ready_fd();
+    if let Some(size) = read_winsize() {
+        return ProbeResult {
+            size: Some(size),
+            pending: alloc::vec::Vec::new(),
+            ready,
+        };
+    }
     let mut out = stdout();
     // Save the cursor, park it far (clamps to the bottom-right), request its
     // position. The restore runs after, on every path.
@@ -164,60 +177,60 @@ pub fn terminal_size(timeout_ms: u32) -> ProbeResult {
     }
 }
 
-/// #55: read the console winsize from the UNGATED `/dev/winsize` leaf
-/// (`winsize <cols> <rows>\n` — the kernel-authoritative geometry the
-/// renderer reports via the consctl verb; ARCH 23.5.3). The steady-state
-/// `tty:winch` consumer calls this. Returns `None` when the leaf is
-/// unreachable (a narrow namespace), malformed, or UNSET (`winsize 0 0` —
-/// the serial posture, where the host terminal owns geometry and the CPR
-/// round-trip is the honest source): on `None` fall back to
-/// `request_resize_probe()` and let the PollSource's unsolicited-CPR
-/// backstop deliver the size as `Event::Resize`.
+/// The size of the terminal on fd 0, read from the file that holds it: what a
+/// `tty:winch` consumer asks (#55). A pts's is in its own `/dev/pts/<n>ctl`,
+/// where whoever hosts the terminal writes it before the note goes out
+/// (PTY-DESIGN 5, HALCYON 14.6: a Halcyon tile's kaua-term). `/dev/winsize` is
+/// the CONSOLE's grid and says nothing about a pts (ARCH 23.5.3).
+///
+/// `None` when the file is unreachable (a narrow namespace, or a ptyfs whose fid
+/// table is full), malformed or UNSET (`winsize 0 0`: a serial console, whose
+/// host terminal owns the geometry). Then ask the terminal: `terminal_size` at
+/// launch, `request_resize_probe()` after a `tty:winch`, whose answer the
+/// PollSource delivers as `Event::Resize`. A serial console raises no
+/// `tty:winch`, so there the launch question is the only one.
 #[cfg(feature = "backend")]
 pub fn read_winsize() -> Option<(u16, u16)> {
     use libthyla_rs::fs::File;
     use libthyla_rs::io::Read;
 
-    let mut f = File::open("/dev/winsize").ok()?;
-    let mut buf = [0u8; 32];
+    // Opened for the one read and closed again: ptyfs counts on that.
+    let mut f = match crate::source::pts_slave_n() {
+        Some(n) => File::open(alloc::format!("/dev/pts/{}ctl", n).as_str()),
+        None => File::open("/dev/winsize"),
+    }
+    .ok()?;
+    let mut buf = [0u8; 128];
     let n = f.read(&mut buf).ok()?;
-    let s = &buf[..n];
+    parse_winsize(&buf[..n])
+}
+
+/// `(cols, rows)` out of `winsize <cols> <rows>\n`, which is the whole of
+/// `/dev/winsize` and the end of a pts ctl's line. `None` for anything that is
+/// not two decimals in 1..=65535: a size nobody has set is `0 0`.
+pub fn parse_winsize(s: &[u8]) -> Option<(u16, u16)> {
     let tag = b"winsize ";
-    if s.len() < tag.len() || &s[..tag.len()] != tag {
-        return None;
-    }
-    let mut i = tag.len();
-    let mut cols: u32 = 0;
-    let mut d = 0;
-    while i < s.len() && s[i].is_ascii_digit() {
-        cols = cols * 10 + u32::from(s[i] - b'0');
-        i += 1;
-        d += 1;
-    }
-    if d == 0 || i >= s.len() || s[i] != b' ' {
-        return None;
-    }
-    i += 1;
-    let mut rows: u32 = 0;
-    d = 0;
-    while i < s.len() && s[i].is_ascii_digit() {
-        rows = rows * 10 + u32::from(s[i] - b'0');
-        i += 1;
-        d += 1;
-    }
-    if d == 0 || cols == 0 || rows == 0 || cols > 0xffff || rows > 0xffff {
-        return None; // 0x0 = the serial posture -> the CPR fallback
-    }
-    Some((cols as u16, rows as u16))
+    let at = s.windows(tag.len()).position(|w| w == tag)?;
+    let mut fields = s[at + tag.len()..].split(|&b| b == b' ' || b == b'\n');
+    let mut next = || -> Option<u16> {
+        let f = core::str::from_utf8(fields.next()?).ok()?;
+        if !f.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        f.parse().ok().filter(|&n: &u16| n != 0)
+    };
+    Some((next()?, next()?))
 }
 
 /// #55: emit the CPR re-probe REQUEST only (save + park-far + `[6n` +
-/// restore) without reading the reply — the steady-state resize path: the
+/// restore) without reading the reply — the steady-state path of a pts whose
+/// size file will not open: the
 /// reply arrives on fd 0 where the PollSource's unsolicited-CPR backstop
 /// parses it into `Event::Resize` (input.rs: a CPR never surfaces as a
-/// key). Used on `tty:winch` when `/dev/winsize` answers `None` (serial /
-/// narrow namespace). Single-threaded callers only — the park/restore
-/// pair must not interleave with a concurrent frame emit.
+/// key). Used on `tty:winch` when `read_winsize` answers `None`. Single-threaded
+/// callers only — the park/restore pair must not interleave with a concurrent
+/// frame emit — and only while this program reads fd 0: the answer goes to
+/// whoever reads there next.
 #[cfg(feature = "backend")]
 pub fn request_resize_probe() {
     use crate::encode::{PARK_CURSOR_FAR, REQUEST_CURSOR_POS, RESTORE_CURSOR, SAVE_CURSOR};
@@ -330,6 +343,32 @@ mod tests {
         assert_eq!(parse_cpr(b"\x1b[24;80R"), Some((80, 24)));
         assert_eq!(parse_cpr(b"\x1b[50;200R"), Some((200, 50)));
         assert_eq!(parse_cpr(b"\x1b[1;1R"), Some((1, 1)));
+        // Shift+F3 in front of the answer.
+        assert_eq!(parse_cpr_at(b"\x1b[1;2R\x1b[24;80R"), Some((80, 24, 6)));
+    }
+
+    #[test]
+    fn a_size_is_read_from_the_consoles_file_and_from_a_ptss() {
+        assert_eq!(parse_winsize(b"winsize 128 36\n"), Some((128, 36)));
+        // A pts ctl has the line's modes in front (ptyfs, ctl_render).
+        assert_eq!(
+            parse_winsize(b"-icanon -echo -isig -icrnl -onlcr winsize 65535 1\n"),
+            Some((65535, 1))
+        );
+        // Unset, one half unset, cut off, too large, signed, nothing at all.
+        for s in [
+            &b"winsize 0 0\n"[..],
+            b"winsize 80 0\n",
+            b"winsize 80",
+            b"winsize 80 ",
+            b"winsize 65536 24\n",
+            b"winsize +80 24\n",
+            b"winsize  80 24\n",
+            b"+icanon +echo\n",
+            b"",
+        ] {
+            assert_eq!(parse_winsize(s), None);
+        }
     }
 
     #[test]

@@ -54,6 +54,9 @@ use ptyhold::{HoldError, Master};
 #[global_allocator]
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
+/// How long the outer terminal may take to say its size, as in the kaua programs.
+const SIZE_QUERY_TIMEOUT_MS: u32 = 150;
+
 /// The input-pump thread's stack (a fixed read/write loop; generous).
 const PUMP_STACK: u64 = 64 * 1024;
 
@@ -149,10 +152,21 @@ fn run() -> i64 {
     };
     let mfd = master.mfd;
 
-    // 2. Seed the winsize (the host has no queryable outer size at v1.0 --
-    //    the kernel console reports none -- so the classic 80x24; a resize
-    //    surface is the graphical-terminal consumer's, Halcyon).
-    master.seed_winsize(80, 24);
+    // 2. The pts has the size of the terminal this host runs in, since a program
+    //    on a pts takes its size from there and asks nobody. 80x24 when that is not
+    //    known. The outer terminal's later resizes are not followed.
+    let outer = if libthyla_rs::stdout_is_terminal() {
+        Some(kaua::query::terminal_size(SIZE_QUERY_TIMEOUT_MS))
+    } else {
+        None
+    };
+    let (cols, rows) = outer.as_ref().and_then(|o| o.size).unwrap_or((80, 24));
+    master.seed_winsize(cols, rows);
+    // What was typed before the terminal's answer is the hosted program's.
+    if let Some(o) = outer.filter(|o| !o.pending.is_empty()) {
+        // SAFETY: SVC wrapper over a live buffer; a fresh ring has room for it.
+        let _ = unsafe { t_write(mfd, o.pending.as_ptr(), o.pending.len()) };
+    }
 
     // 3+4. Host the program on the slave. The child runs its own session dance
     //      (ut detects fd-0-is-a-pts and does setsid/acquire/set_fg). On any

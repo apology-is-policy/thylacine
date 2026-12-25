@@ -73,12 +73,6 @@ conversation's `data`. `accept` never holds its reply (`tcp_accept_now`): `EAGAI
 without a call, `ENOBUFS` without a slot. `P9_DATA_ENDS` on a read gives both ends
 (`Net::ends`), so whoever holds only the descriptor needs no name for them.
 
-**No address reaches smoltcp that would panic it** (`is_host`): it asserts that an
-interface address and a next hop are unicast, and netd is one process for the box.
-`ipifc` refuses others, a lease of one is refused and asked for anew (`is_ours`,
-[[sub-netd-nic]]), and a lease's router that is none is dropped (`is_gate`). What packets could end the stack otherwise is patched in the crate
-(NET-DESIGN 14).
-
 **What a client leaves in netd is bounded per conversation and in all**:
 `MAX_HELD_WRITES_ONE`, `MAX_HELD_ONE` and `MAX_HELD` for held requests,
 `MAX_UDP_LEAVING` for datagram sockets that still owe a packet.
@@ -398,8 +392,8 @@ construction. Three obligations a concurrency lift must re-establish
   >32 so smoltcp's `Ipv4Cidr` assert is unreachable).
 - **No address reaches smoltcp that would panic it** (`is_host`): it asserts that an
   interface address and a next hop are unicast, and netd is one process for the box.
-  `ipifc` refuses others, a lease of one is no lease (`is_ours`), and a lease's router that
-  is none is dropped (`is_gate`). Both also refuse the first and the last address of the
+  `ipifc` refuses others, a lease of one is refused and asked for anew (`is_ours`,
+  [[sub-netd-nic]]), and a lease's router that is none is dropped (`is_gate`). Both also refuse the first and the last address of the
   network, which mean the network and everybody on it: no panic, but a machine nobody can
   answer. What packets could end the stack otherwise is patched in the crate
   (NET-DESIGN 14). Until 2026-12-25 `add 224.0.0.1 24` written to `/net/ipifc/0/ctl`, which

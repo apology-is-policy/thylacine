@@ -14,7 +14,7 @@ hazards: []
 abis: []
 design: ["docs/AURORA.md", "docs/HALCYON.md section 13.4", "docs/HALCYON.md section 14.3", "docs/KAUA-TERM.md", "docs/UTOPIA-VISUAL.md section 1", "docs/AURORA-CONFIG.md"]
 created: 2026-09-05
-updated: 2026-11-03
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -184,6 +184,15 @@ enter / DECRC on leave, and DEC STD-070 saves autowrap with the cursor -- so
 a TUI's `?7l` inside the alt screen cannot leak a wrap-off main screen back
 out (the G-5 F5 close). `CSI s`/`u` stays position-only, deliberately.
 
+**Each screen has its own saved cursor**, as in xterm. `saved`/`saved_wrap` belong to the
+screen that shows. 1049 puts the main screen's cursor and autowrap into `main_saved` and
+hands the alt screen an empty slot; the leave takes them back, and `resize` reflows the hidden
+main screen around that cursor. With one slot for both, a program that saved the cursor on the
+alt screen (Kaua's size question does) moved the place where the shell went on after it, and
+the next smaller size pushed the shell's lines into the history to keep the wrong row in view.
+The empty slot is a choice of ours: xterm keeps what an earlier program saved on its alt screen, and
+here a restore on a fresh one goes home.
+
 **Boundary capture is off by default.** With `set_capture_events(false)` --
 the console renderer's state -- the leaf handlers push nothing and every path
 is byte- and allocation-identical to before the KT-1 machinery existed. The
@@ -244,7 +253,7 @@ continued.
 ## Data structures
 
 `Vt` is the whole interpreter: the two cell buffers (main + alt), cursor and
-saved-cursor state including autowrap, the parser state machine and its param
+saved-cursor state including autowrap (one slot per screen), the parser state machine and its param
 array (`MAX_PARAMS` = 16) with the CSI marks (`csi_marker`, `csi_inter` where
 0xFF means more than one, `csi_bad`), the DECSTBM band, the DECOM flag, the
 mode-2026 state (`sync`, `sync_frames`), the two output queues, UTF-8
@@ -344,6 +353,8 @@ beyond the two grid buffers and the (empty, on that path) queues.
 - **The alt-screen enter/leave must save and restore autowrap, not just
   position.** Otherwise a full-screen app's `?7l` leaks a wrap-off main
   screen (G-5 F5).
+- **A save on the alt screen must not reach the main screen's slot.** `resize` and the
+  leave both take `main_saved` for the main screen's cursor.
 - **`set_theme` depends on slot-uniqueness within a palette.** Cells carry
   resolved colours, so the remap matches old-to-new exactly; a colour
   appearing in two slots of one palette but one of another mis-maps on the

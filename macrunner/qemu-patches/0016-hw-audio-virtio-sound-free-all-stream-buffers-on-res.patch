@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Volker=20R=C3=BCmelin?= <vr_qemu@t-online.de>
+Date: Mon, 13 Jul 2026 10:43:02 +0200
+Subject: [PATCH] hw/audio/virtio-sound: free all stream buffers on reset
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+All remaining stream buffers in the stream queues must
+be freed after a reset. This is the initial state of the
+virtio-sound device.
+
+Signed-off-by: Volker Rümelin <vr_qemu@t-online.de>
+[AM: trivial variable rename s -> vsnd]
+Signed-off-by: Alexander Mikhalitsyn <aleksandr.mikhalitsyn@futurfusion.io>
+Reviewed-by: Marc-André Lureau <marcandre.lureau@redhat.com>
+Reviewed-by: Manos Pitsidianakis <manos.pitsidianakis@linaro.org>
+---
+ hw/audio/virtio-snd.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/hw/audio/virtio-snd.c b/hw/audio/virtio-snd.c
+index 677af4e..274fdd6 100644
+--- a/hw/audio/virtio-snd.c
++++ b/hw/audio/virtio-snd.c
+@@ -1361,6 +1361,16 @@ static void virtio_snd_reset(VirtIODevice *vdev)
+         QTAILQ_REMOVE(&vsnd->cmdq, cmd, next);
+         virtio_snd_ctrl_cmd_free(cmd);
+     }
++
++    for (uint32_t i = 0; i < vsnd->snd_conf.streams; i++) {
++        VirtIOSoundPCMStream *stream = &vsnd->streams[i];
++        VirtIOSoundPCMBuffer *buffer;
++
++        while ((buffer = QSIMPLEQ_FIRST(&stream->queue))) {
++            QSIMPLEQ_REMOVE_HEAD(&stream->queue, entry);
++            virtio_snd_pcm_buffer_free(buffer);
++        }
++    }
+ }
+ 
+ static void virtio_snd_class_init(ObjectClass *klass, const void *data)
+-- 
+2.43.0
+

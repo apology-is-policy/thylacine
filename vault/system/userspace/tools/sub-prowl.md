@@ -16,7 +16,7 @@ hazards: []
 abis: []
 design: ["docs/PROWL-DESIGN.md", "docs/IMPERIUM-DESIGN.md section 11.3 item 10"]
 created: 2026-08-04
-updated: 2026-11-13
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -42,6 +42,10 @@ idle ([[sub-kernel-sched]]).
 Keys navigate, sort, toggle a tree view and a per-thread detail pane, and
 apply three control verbs. Kill is confirm-gated; suspend and resume are
 not, on the stated ground that both are reversible.
+
+It draws for the terminal it is in, and follows its size (`PollSource::follow_size`, [[sub-kaua]]).
+Every reported size is a whole repaint, an equal one too, since the terminal may have been smaller
+in between.
 
 **It adds no authority.** Every control verb is a write to the target's
 control file, and the kernel's two-axis check — owner, or the relevant

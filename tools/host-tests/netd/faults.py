@@ -308,6 +308,14 @@ NETD = [
     ('../../../build/crates/smoltcp/src/socket/dhcpv4.rs', 'a new lease is asked about', '                        asked: false,\n                        renew_at', '                        asked: true,\n                        renew_at'),
     ('server.rs', 'the loopback does not know a new lease', '                self.ifc.dynamic = true;\n                self.lo_follow();\n', '                self.ifc.dynamic = true;\n'),
     ('server.rs', 'the loopback keeps a lost lease', '        self.ifc.up = false;\n        self.lo_follow();\n', '        self.ifc.up = false;\n'),
+    ('../../../build/crates/smoltcp/src/iface/socket_meta.rs', 'a wait that is over is still due', 'socket_poll_at.max(PollAt::Time(silent_until))', 'PollAt::Time(silent_until)'),
+    ('../../../build/crates/smoltcp/src/iface/neighbor.rs', 'who was forgotten may not be asked for', '        self.silent_until.clear();\n', ''),
+    ('server.rs', 'an echo without a way is said to be sent', '        if ip[0] != 127 && !self.slot_on_lo(n) && !self.routes(ip) {', '        if false && ip[0] != 127 {'),
+    ('server.rs', 'a held datagram keeps a lost address', '        if self.here().nic != Some(from.ip) {', '        if false && self.here().nic != Some(from.ip) {'),
+    ('server.rs', 'the loopback does not know the first lease', '            device,\n        });\n        self.lo_follow();\n', '            device,\n        });\n'),
+    ('stream.rs', 'an end takes with it what nobody has read', '                rest.extend_from_slice(b);\n', ''),
+    ('../../../build/crates/smoltcp/src/socket/tcp.rs', 'an end alone is not sent again', '        if first_again || self.seq_to_transmit(cx) {', '        if first_again && !self.tx_buffer.is_empty() || self.seq_to_transmit(cx) {'),
+    ('../../../build/crates/smoltcp/src/socket/tcp.rs', 'who has no room hears of none', '                        if window_start == segment_start {\n                            true', '                        if window_start == segment_start {\n                            false'),
     ('server.rs', 'it is always behind', '                PollIngressSingleResult::None => {\n                    self.behind = false;\n', '                PollIngressSingleResult::None => {\n'),
 ]
 

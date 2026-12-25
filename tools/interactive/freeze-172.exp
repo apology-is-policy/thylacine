@@ -10,7 +10,7 @@
 #
 # Hand-run diagnostic (SKIPs without `expect`); THYLACINE_ACCEL=tcg by default.
 # TCG serializes the vCPU + QEMU main loop, so a single large burst is the
-# reliable trigger; HVF (the human-repro path) wedges on a mere held key.
+# reliable trigger. nora-size.exp holds keys down under HVF.
 
 source [file join [file dirname [info script]] lib.exp]
 

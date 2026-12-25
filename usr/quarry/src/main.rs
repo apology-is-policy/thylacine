@@ -27,8 +27,8 @@
 // termios before the spawn (quarry is in ut's is_raw_command set) and re-cooks
 // on exit or crash. A PLAYED game takes the graphics surface (tapestry) and
 // scribbles the text console with its own prints, so the TUI leaves the screen
-// for the game's duration and redraws on reap; BENCH runs are piped, so the
-// screen stays intact.
+// for the game's duration and redraws on reap. A BENCH run prints on the menu's
+// screen, and the menu is drawn whole after it.
 
 #![no_std]
 #![no_main]
@@ -847,6 +847,7 @@ fn tui() -> i32 {
         }
     };
     let mut src = PollSource::with_probe(probe_q);
+    src.follow_size((cols, rows));
     let mut app = App::new();
 
     let code = 'run: loop {
@@ -856,100 +857,96 @@ fn tui() -> i32 {
         if src.is_eof() {
             break 0;
         }
-        // One burst, handled key by key. Quit and Play stop it at once: what
-        // was typed behind q goes to the shell, and behind Play to the game,
+        // One burst, handled key by key. Quit stops it at once, and so does what runs a
+        // child: what was typed behind q goes to the shell, and behind Play to the game,
         // because it was never read here.
+        let mut act = Action::None;
         let mut burst = src.burst(PollTimeout::Block);
-        let mut quit = false;
-        loop {
-            let ev = match burst.next() {
-                Ok(Some(e)) => e,
+        while !matches!(act, Action::Quit | Action::Play | Action::Demo | Action::BenchAll) {
+            match burst.next() {
+                Ok(Some(Event::Key(k))) => act = handle_key(&mut app, k),
+                // An equal size is a whole repaint too: the terminal may have been
+                // smaller in between, and cut rows off.
+                Ok(Some(Event::Resize(c, r))) => term.resize(Rect::new(
+                    0,
+                    0,
+                    c.clamp(MIN_DIM, MAX_DIM),
+                    r.clamp(MIN_DIM, MAX_DIM),
+                )),
+                Ok(Some(_)) => {}
                 Ok(None) => break,
                 Err(_) => break 'run 1,
-            };
-            let mut stop = false;
-            match ev {
-                Event::Key(k) => match handle_key(&mut app, k) {
-                    Action::Quit => quit = true,
-                    Action::Play => {
-                        stop = true;
-                        if let Some(r) = sel_ready(&app) {
-                            // The game owns the console for its run: leave the
-                            // screen (re-cooked output scrolls naturally),
-                            // re-enter + full redraw on reap.
-                            let _ = term.leave();
-                            t_putstr(&format!("quarry: launching {}...\n", r.key));
-                            let res = play(r, &[]);
-                            term = match Terminal::enter(area) {
-                                Ok(t) => t,
-                                Err(_) => return 1,
-                            };
-                            app.status = Some(match res {
-                                Ok(c) => format!("{} exited {}", r.key, c),
-                                Err(e) => format!("{}: {}", r.key, e),
-                            });
-                        } else {
-                            app.status = Some("selection not available".to_string());
-                        }
+            }
+        }
+        match act {
+            Action::Quit => break 0,
+            Action::None | Action::Redraw => continue,
+            Action::Play | Action::Demo | Action::BenchAll => {}
+        }
+        let ready = sel_ready(&app);
+        if ready.is_none() && !matches!(act, Action::BenchAll) {
+            app.status = Some("selection not available".to_string());
+            continue;
+        }
+        // While this waits for a child, a hangup reaches it as it does the child.
+        let area = term.area();
+        src.leave_size();
+        match (act, ready) {
+            (Action::Play, Some(r)) => {
+                // The game owns the console for its run: leave the screen (re-cooked
+                // output scrolls naturally), re-enter + full redraw on reap.
+                let _ = term.leave();
+                t_putstr(&format!("quarry: launching {}...\n", r.key));
+                let res = play(r, &[]);
+                term = match Terminal::enter(area) {
+                    Ok(t) => t,
+                    Err(_) => return 1,
+                };
+                app.status = Some(match res {
+                    Ok(c) => format!("{} exited {}", r.key, c),
+                    Err(e) => format!("{}: {}", r.key, e),
+                });
+            }
+            (Action::Demo, Some(r)) => {
+                app.status = Some(format!("timedemo on {}...", r.key));
+                let _ = render(&mut term, &app);
+                // The TUI always benches at the engine default; a per-leg resolution is a
+                // CLI-sweep affordance.
+                let b = bench_one(&Leg { r, res: None, paced: false }, "demo1");
+                let sel = app.sel;
+                match b {
+                    Ok(b) => {
+                        app.status = Some(format!(
+                            "{}: {} fps{}",
+                            r.key,
+                            none_dash(&b.fps),
+                            b.note.map(|n| format!(" [{}]", n)).unwrap_or_default()
+                        ));
+                        app.rows[sel].2 = Some(b);
                     }
-                    Action::Demo => {
-                        if let Some(r) = sel_ready(&app) {
-                            app.status = Some(format!("timedemo on {} (piped)...", r.key));
-                            let _ = render(&mut term, &app);
-                            // The TUI always benches at the engine default;
-                            // a per-leg resolution is a CLI-sweep affordance.
-                            let b = bench_one(&Leg { r, res: None, paced: false }, "demo1");
-                            let sel = app.sel;
-                            match b {
-                                Ok(b) => {
-                                    app.status = Some(format!(
-                                        "{}: {} fps{}",
-                                        r.key,
-                                        none_dash(&b.fps),
-                                        b.note.map(|n| format!(" [{}]", n)).unwrap_or_default()
-                                    ));
-                                    app.rows[sel].2 = Some(b);
-                                }
-                                Err(e) => app.status = Some(format!("{}: {}", r.key, e)),
-                            }
-                        } else {
-                            app.status = Some("selection not available".to_string());
-                        }
+                    Err(e) => app.status = Some(format!("{}: {}", r.key, e)),
+                }
+            }
+            _ => {
+                for i in 0..app.rows.len() {
+                    let (ri, st, _) = &app.rows[i];
+                    let r = &RENDERERS[*ri];
+                    if !matches!(st, Status::Ready) {
+                        continue;
                     }
-                    Action::BenchAll => {
-                        for i in 0..app.rows.len() {
-                            let (ri, st, _) = &app.rows[i];
-                            let r = &RENDERERS[*ri];
-                            if !matches!(st, Status::Ready) {
-                                continue;
-                            }
-                            app.status = Some(format!("benching {}...", r.key));
-                            let _ = render(&mut term, &app);
-                            if let Ok(b) = bench_one(&Leg { r, res: None, paced: false }, "demo1") {
-                                app.rows[i].2 = Some(b);
-                            }
-                        }
-                        app.status = Some("bench complete".to_string());
-                    }
-                    Action::Redraw => {}
-                    Action::None => {}
-                },
-                Event::Resize(c, r) => {
-                    let c = c.clamp(MIN_DIM, MAX_DIM);
-                    let r = r.clamp(MIN_DIM, MAX_DIM);
-                    if (c, r) != (term.area().width, term.area().height) {
-                        term.resize(Rect::new(0, 0, c, r));
+                    app.status = Some(format!("benching {}...", r.key));
+                    let _ = render(&mut term, &app);
+                    if let Ok(b) = bench_one(&Leg { r, res: None, paced: false }, "demo1") {
+                        app.rows[i].2 = Some(b);
                     }
                 }
-                _ => {}
-            }
-            if quit || stop {
-                break;
+                app.status = Some("bench complete".to_string());
             }
         }
-        if quit {
-            break 0;
-        }
+        // The child had this terminal too: what it wrote, and a size that was another one
+        // for a while, are not in the picture that the next frame is compared with.
+        term.clear();
+        src.follow_size((area.width, area.height));
     };
     let _ = term.leave();
     code
