@@ -1,0 +1,46 @@
+#!/usr/bin/expect -f
+# net-refused -- an address no machine can have is refused, and /net goes on.
+#
+# netd is one process for the whole machine and nothing starts it again. smoltcp asserts
+# that an interface address and a next hop are some machine's, so until 2026-12-25 one line
+# written to /net/ipifc/0/ctl, which any program may do, was the end of every connection.
+# tools/host-tests/netd has the rest of what could end it; this is the way through the shell.
+#
+# Asserted for each bad line:
+#   1. the interface still has the address it had, so netd answers and changed nothing;
+#   2. at the end a ping still goes out by the network card, and its answer comes in.
+
+set ::env(THYLACINE_ACCEL) hvf
+
+source [file join [file dirname [info script]] lib.exp]
+
+lc_boot
+lc_login cora kora
+
+lc_run_expect "cat /net/ipifc/0/status" "addr 10.0.2.15/24"
+lc_pass "net-refused: the interface has its lease"
+
+set k 0
+foreach line {
+    "add 224.0.0.1 24"
+    "add 255.255.255.255 24"
+    "add 0.0.0.0 24"
+    "add 10.0.2.15 0"
+    "add 10.0.2.15 24 239.1.1.1"
+    "add 10.0.2.15 24 0.0.0.0"
+} {
+    incr k
+    lc_send "echo $line > /net/ipifc/0/ctl"
+    # The mode tells a refused line from one that was taken with the same address.
+    lc_run_expect "grep mode /net/ipifc/0/status | tr a-z A-Z; echo asked-$k | tr a-z A-Z" "MODE DHCP"
+    lc_expect "ASKED-$k" "the answer to line $k ends"
+    lc_step "refused: $line"
+}
+lc_pass "net-refused: six lines changed nothing, and netd answers"
+
+lc_run_expect "ping --color=never -c 1 10.0.2.2" "1 transmitted, 1 received"
+lc_pass "net-refused: a ping still leaves and is answered"
+
+lc_quit
+lc_pass "LS-CI net-refused: no line written to ipifc ends the network"
+exit 0

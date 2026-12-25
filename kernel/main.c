@@ -51,6 +51,7 @@
 #include <thylacine/dma_handle.h>       // kobj_dma_init (P4-Ic5b1b)
 #include <thylacine/page.h>
 #include <thylacine/territory.h>
+#include <thylacine/power.h>
 #include <thylacine/proc.h>
 #include <thylacine/sched.h>
 #include <thylacine/smp.h>
@@ -239,6 +240,7 @@ bool boot_mark_complete(void) {
     }
     uart_puts("Thylacine boot OK\n");
     if (held) cons_kernel_writer_end();
+    power_machine_up();
     return true;
 }
 

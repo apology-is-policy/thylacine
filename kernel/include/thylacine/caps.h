@@ -290,13 +290,23 @@ typedef u64 caps_t;
 // SPAWNED, not elevated.
 #define CAP_TCB_DIAL        (1ull << 14)
 
+// CAP_POWER -- the authority to write /ctl/power: end every login session, power
+// the machine off, restart it (docs/POWER-DESIGN.md, vote M124). Fork-grantable,
+// because the holders are programs the system starts: kproc -> joey -> warden ->
+// the power-key driver -> fshalt, and no other. CAP_HOSTOWNER opens the file too,
+// but it is elevation-only, so neither of those two could ever hold it.
+//
+// The obligation of CAP_TCB_DIAL's last paragraph holds here as well: a spawn mask
+// that must not confer the power has to leave this bit out, and nothing in the
+// build checks that it does.
+#define CAP_POWER           (1ull << 15)
+
 // Reserved for Phase 5+ (one bit per capability domain; next free bit is
-// 1<<15):
+// 1<<16):
 //   CAP_NS_MOUNT     — bind/mount in /proc and /ctl (kernel admin Devs).
 //   CAP_NS_BIND      — bind in any namespace (forward-looking).
 //   CAP_NET_RAW      — open raw network sockets / Ethernet frames.
 //   CAP_TIME_SET     — modify system clock.
-//   CAP_REBOOT       — initiate kernel reboot / extinction.
 // (CAP_SIGNAL_ANY is realized as CAP_KILL = 1<<9 above — the cross-
 // identity kill override.) Each lands when its subsystem matures.
 
@@ -321,7 +331,7 @@ typedef u64 caps_t;
 // proc_init. Elevation-only capabilities (every bit of CAP_ELEVATION_ONLY,
 // above) are deliberately excluded. A new fork-grantable CAP_* bit MUST be added
 // here; an elevation-only one MUST NOT.
-#define CAP_ALL         (CAP_HW_CREATE | CAP_LOCK_PAGES | CAP_CSPRNG_READ | CAP_GRANT_HOSTOWNER | CAP_SET_IDENTITY | CAP_GRANT_CLEARANCE | CAP_TCB_DIAL)
+#define CAP_ALL         (CAP_HW_CREATE | CAP_LOCK_PAGES | CAP_CSPRNG_READ | CAP_GRANT_HOSTOWNER | CAP_SET_IDENTITY | CAP_GRANT_CLEARANCE | CAP_TCB_DIAL | CAP_POWER)
 
 // CAP_DEFINED — every capability bit this header defines. The COVERAGE assert
 // below cross-checks it against the two class sets, so a bit must be listed
@@ -345,7 +355,7 @@ typedef u64 caps_t;
                          CAP_HOSTOWNER | CAP_GRANT_HOSTOWNER | CAP_SET_IDENTITY | \
                          CAP_GRANT_CLEARANCE | CAP_DAC_OVERRIDE | CAP_CHOWN | \
                          CAP_KILL | CAP_DEBUG | CAP_JIT | CAP_AUDIO_GRAPH | \
-                         CAP_POST_SERVICE | CAP_TCB_DIAL)
+                         CAP_POST_SERVICE | CAP_TCB_DIAL | CAP_POWER)
 
 _Static_assert((CAP_ALL | CAP_ELEVATION_ONLY) == CAP_DEFINED,
                "caps.h drift: a defined CAP_* bit is in NEITHER CAP_ALL nor "

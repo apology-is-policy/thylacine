@@ -225,6 +225,9 @@ unpinned thread stays on the waking CPU, on a heterogeneous topology as well
 (2026-12-14).
 
 
+The last thing `boot_mark_complete` does is `power_machine_up`: a shutdown that was asked for
+during the start is waiting for it ([[sub-kernel-power]]).
+
 ### The boot-complete report carries a kernel-stack witness
 
 `boot_mark_complete` prints `boot-kstack: peak=<bytes> usable=16384 pid=<n>

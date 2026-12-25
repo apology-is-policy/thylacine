@@ -10,7 +10,7 @@ validated-by: [spec-death-wake, gate-smp]
 locks: [lock-proc-table]
 design: ["docs/ARCHITECTURE.md", "docs/LINEAGE.md"]
 created: 2026-08-01
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Session registry retirement
 
@@ -127,7 +127,10 @@ exit and a kill alike:
   refuses past `PROC_ID_LAST`; an exec moves a pid between threads of one Proc,
   never to another, [[sub-kernel-proc]]); the
   legate it mirrors keys on a dedicated non-reusable `legate_scope_id` instead —
-  an implicit-vs-local dependency recorded at `session_hangup_cb` (arm-6 audit F1);
+  an implicit-vs-local dependency recorded at `session_hangup_cb` (arm-6 audit F1).
+  `proc_sessions_close` ends every armed leader at once, and with them what is outside any
+  login session; when it is asked again it uses `proc_group_kill`, which forces a final close
+  that is under way ([[sub-kernel-power]]);
 - clearing `g_console_owner`, `g_console_trusted_proc`, `g_console_renderer`
   and `g_init_proc` if this Proc held them, so none ever dangles;
 - the graphical seat's three arms, before the trusted-proc clear: the seat
@@ -314,8 +317,8 @@ whole finding: `group_exit_msg` is set on *every* `SYS_EXIT_GROUP` — a clean
 dev9p write-behind flush and skipping the close-time Tclunk.
 
 A second kill ends that hold (ARCH 7.9.1 part B, `dec-2026-10-07-exit-close`).
-`proc_group_kill` -- the `kill` note's cascade (syscall.c) and the `/proc` ctl
-`kill` (devproc.c), never a hangup, `EXITKILL` or a legate scope's end, which
+`proc_group_kill` -- the `kill` note's cascade (syscall.c), the `/proc` ctl
+`kill` (devproc.c) and a second `proc_sessions_close`, never a session's hangup, `EXITKILL` or a legate scope's end, which
 keep the string wrapper -- runs the same core as every termination, and when
 its CAS on `group_exit_msg` loses (the group is already terminating), or the
 Proc carries `PROC_FLAG_EXIT_CLOSING` (set by `proc_close_handles_at_exit`, so

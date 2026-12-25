@@ -20,7 +20,7 @@ design:
   - "docs/TAPESTRY.md section 18.7 (the renderer drain/feed)"
   - "docs/LIFE-SUPPORT.md LS-8"
 created: 2026-08-02
-updated: 2026-11-09
+updated: 2026-12-25
 ---
 ## Graphical attention and serial posture
 
@@ -311,6 +311,11 @@ is how Linux's tty write answers. `cons_tx_role_acquire` takes a `caught_ok`
 flag because its other caller, `cons_kernel_writer_begin`, has no EL0 to return
 `-EINTR` to: it passes false, and a caught note never ends that park. Every
 exit releases what the call took, the reader slot or the writer role.
+
+`cons_kernel_flush` sends what the ring holds to the UART and takes no role. It is
+for the one caller after which nothing drains the ring, the end of the machine
+([[sub-kernel-power]]). It ends when the ring is empty, or when the UART's own wait
+runs out: then nobody reads the wire, and another round would wait as long again.
 
 A short write means the same to both sinks. The process write taps the renderer
 drain once, after its pushes, with what went out, so the count it returns is

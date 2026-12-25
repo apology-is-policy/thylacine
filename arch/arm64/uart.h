@@ -109,13 +109,15 @@ void uart_tx_irq_clear(void);
 // console keeps working for kernel prints across the stalled window.
 void uart_test_tx_stall(bool on);
 bool uart_test_tx_stalled(void);
+uint32_t uart_test_tx_waits_out(void);   // uart_tx_drain_sync's false answers under a stall
 #endif // KERNEL_TESTS
 
-// #75. Bounded wait for the TX FIFO to drain to the wire. The extinction /
+// #75. Bounded wait for the TX FIFO and the shift register to drain to the wire. The extinction /
 // Halls path calls this before its own direct-DR dump so pre-crash ring output
 // is not lost; bounded for the same reason uart_putc is (HX-I -- a dying machine
-// runs IRQ-masked and must never spin unboundedly).
-void uart_tx_drain_sync(void);
+// runs IRQ-masked and must never spin unboundedly). False when the bound ended the
+// wait: nobody reads the other end, and a caller in a loop has to stop there.
+bool uart_tx_drain_sync(void);
 
 
 // Print an unsigned 64-bit integer in hexadecimal, prefixed with "0x" and

@@ -3902,8 +3902,8 @@ static s64 sys_walk_open_handler(u64 spoor_fd_raw, u64 name_va,
         if (!opened) {
             handle_unreserve(p, fd);
             // Read before clunk frees the private error. dev9p carries the
-            // server's ecode, devsrv a refused connect (T_E_ACCES); every other
-            // Dev has no channel and retains EIO.
+            // server's ecode, devsrv a refused connect (T_E_ACCES), devctl a
+            // refused /ctl/power; every other Dev has no channel and retains EIO.
             s64 open_err = spoor_open_errno(nc);
             spoor_clunk(nc);
             return open_err == -1 ? -T_E_IO : open_err;
@@ -11165,7 +11165,8 @@ bool apply_spawn_perms(struct Proc *p, u32 perm_flags) {
         // of the spawner can still make it one with setpgid before it gets here;
         // then it has no session, its jobs would outlive it, and it does not run.
         if (proc_setsid(p) <= 0) return false;
-        proc_arm_session_hangup(p);
+        // Refused once the machine is closing: no session begins then.
+        if (!proc_arm_session_hangup(p)) return false;
     }
     if (perm_flags & SPAWN_PERM_SEAL) {
         // (U) F1/F5: through proc_seal, the one writer SYS_SET_DUMPABLE(0) and
@@ -11617,9 +11618,13 @@ static void sys_spawn_full_argv_thunk(void *arg) {
     // identity.set is false the child keeps the identity rfork inherited.
     // This is what makes "set at creation" hold: the child never runs EL0
     // under the wrong identity. docs/IDENTITY-DESIGN.md §9.1.
-    if (identity.set) {
-        proc_apply_identity(p, identity.principal_id, identity.primary_gid,
-                            identity.supp_gids, identity.supp_gid_count);
+    // A machine that is closing starts nobody's program any more.
+    if (identity.set &&
+        !proc_spawn_identity(p, identity.principal_id, identity.primary_gid,
+                             identity.supp_gids, identity.supp_gid_count)) {
+        spoor_clunk(exe);
+        kfree(argv_data);
+        exits("fail-closing");
     }
 
     // Menagerie step 5: confer the parent-vetted narrowed hardware allowance

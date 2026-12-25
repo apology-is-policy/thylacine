@@ -7,7 +7,7 @@ surface: [sub-netd-server]
 opened-by: adt-net8d-r1
 tracker: "task #240"
 created: 2026-07-31
-updated: 2026-12-23
+updated: 2026-12-25
 ---
 ## Owed
 
@@ -37,3 +37,6 @@ Neither kind has a one-way move any more. A datagram for this machine never ente
 smoltcp ([[sub-dgram]]) and one for the network always takes the NIC's socket, so a
 conversation serves both at once. An ICMP conversation gets an equal socket on the
 other stack when its target changes sides (`Net::icmp_move`).
+
+On main the same was reached on 2026-12-25 by moving the socket (`Net::on_stack`); this form
+replaces it. Host test of both: `a_conversation_goes_where_it_is_told`.

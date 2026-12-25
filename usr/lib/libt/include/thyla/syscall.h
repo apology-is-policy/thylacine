@@ -697,6 +697,7 @@ _Static_assert(__builtin_offsetof(struct t_allowance_desc, pci) == 180,
 #define T_CAP_CHOWN           (1UL << 8)   // elevation-only; chown/chgrp-to-any
 #define T_CAP_POST_SERVICE    (1UL << 13) // elevation-only /srv posting
 #define T_CAP_TCB_DIAL        (1UL << 14) // fork-grantable; connect to a TCB byte service (U)
+#define T_CAP_POWER           (1UL << 15) // fork-grantable; write /ctl/power (docs/POWER-DESIGN.md)
 #define T_CAP_KILL            (1UL << 9)   // elevation-only; cross-identity kill override
 
 // Maximum binary name length for t_spawn (mirror SYS_SPAWN_NAME_MAX).

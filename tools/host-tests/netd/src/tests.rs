@@ -5,6 +5,10 @@ use super::*;
 #[path = "wire.rs"]
 mod wire;
 use wire::*;
+#[path = "lease.rs"]
+mod lease;
+#[path = "line.rs"]
+mod line;
 #[path = "storm.rs"]
 mod storm;
 
@@ -1034,14 +1038,32 @@ fn only_a_machines_address_goes_onto_the_interface() {
         "add 0.0.0.0 24",
         "add 127.0.0.1 8",
         "add 10.0.0.7 0",
+        "add 10.0.0.0 24",
+        "add 10.0.0.255 24",
         "add 10.0.0.7 24 0.0.0.0",
         "add 10.0.0.7 24 239.1.1.1",
+        "add 10.0.0.7 24 10.0.0.0",
+        "add 10.0.0.7 24 10.0.0.255",
     ] {
         let ctl = m.open("ipifc/0/ctl").unwrap();
         assert_eq!(m.write(ctl, 0, bad.as_bytes()), Err(p9::E_INVAL), "{bad}");
         m.close(ctl);
     }
     assert!(m.cat("ipifc/0/local").contains("10.0.0.1"));
+    // The first and the last of 256 are two machines like any other on a network of 512, on
+    // one of two, and beyond this one.
+    for good in [
+        "add 10.0.1.0 23",
+        "add 10.0.0.255 23",
+        "add 10.0.0.0 31 10.0.0.1",
+        "add 10.0.0.255 32",
+        "add 10.0.0.7 24 10.0.1.255",
+        "add 10.0.0.1 24",
+    ] {
+        let ctl = m.open("ipifc/0/ctl").unwrap();
+        assert_eq!(m.write(ctl, 0, good.as_bytes()), Ok(good.len()), "{good}");
+        m.close(ctl);
+    }
     // Nobody's address is this machine to a ping as well.
     let (n, d) = m.socket("icmp").unwrap();
     m.verb("icmp", n, "connect 0.0.0.0").unwrap();
@@ -2020,15 +2042,16 @@ fn a_clock_that_was_left_running_ends_nobody() {
 #[test]
 fn a_flood_leaves_the_programs_their_turn() {
     let (mut m, _far) = on_a_cable();
+    m.net.poll(&mut m.nic);
+    assert!(!m.net.behind);
     for _ in 0..1000 {
         m.nic.bring(ping([10, 0, 0, 2]));
     }
     m.net.poll(&mut m.nic);
-    assert_eq!(
-        (m.nic.waiting(), m.net.behind()),
-        (1000 - INGRESS_STEPS, true)
-    );
-    while m.net.behind() {
+    let left = (m.nic.waiting(), m.net.hurry_ms());
+    assert_eq!(left, (1000 - INGRESS_STEPS, Some(0)));
+    assert_eq!([true, false].map(|p| m.net.rest_ms(p)), [0, 0]);
+    while m.net.behind {
         m.net.poll(&mut m.nic);
     }
     assert_eq!(m.nic.waiting(), 0);
@@ -2076,6 +2099,10 @@ fn an_echo_has_its_size() {
         let d = m.open(&format!("icmp/{n}/data")).unwrap();
         assert_eq!(m.write(d, 0, &vec![7; most]), Ok(most));
         assert_eq!(m.write(d, 0, &vec![7; most + 1]), Err(p9::E_MSGSIZE));
+        if to == "127.0.0.1" {
+            // Its own request lies before the answer in what the conversation received.
+            assert_eq!(m.read(d, ASK, 4096).unwrap(), vec![7; most]);
+        }
         let t = m.start(p9::P9_TWEFT, &d.to_le_bytes());
         m.wait(t).unwrap();
         let ring = m.net.slots[m.slot(n) as usize].weft.unwrap();
@@ -2111,81 +2138,6 @@ fn a_hole_where_the_numbers_begin_anew_is_reported() {
     assert_eq!(sack.map(|s| s.1), Some(first), "{got:?}");
     send(&mut m, 0, b"abcdefghij");
     assert_eq!(m.read(d, ASK, 99).unwrap(), b"abcdefghijklmno");
-}
-
-/// Answer what the machine asks of a DHCP server for `secs` seconds. The server speaks from
-/// `source` and gives `address`, for ten minutes; `times` are its T1 and T2.
-fn served(source: [u8; 4], address: [u8; 4], times: [Option<u32>; 2], secs: u64) -> Box9 {
-    let (mut m, far) = on_a_cable();
-    m.net.ifc_clear();
-    m.net.dhcp = Some(m.net.sockets.add(dhcpv4::Socket::new()));
-    for _ in 0..secs / 10 {
-        for _ in 0..4 {
-            let up = m.net.ifc.up;
-            m.turn();
-            // It is renewed before it ends.
-            assert!(m.net.ifc.up || !up, "{times:?}");
-            for f in far.rx.borrow_mut().drain(..) {
-                if f[12..14] != [8, 0] || f[23] != 17 {
-                    continue;
-                }
-                // Op, hardware, xid, and the client's hardware address stay as they were.
-                let mut q = f[42..42 + 236].to_vec();
-                let option = |code: u8| {
-                    let mut o = &f[42 + 240..];
-                    while o[0] != code {
-                        o = &o[2 + o[1] as usize..];
-                    }
-                    o[2]
-                };
-                let kind = if option(53) == 1 { 2 } else { 5 };
-                q[0] = 2;
-                q[16..20].copy_from_slice(&address);
-                q.extend([99, 130, 83, 99, 53, 1, kind, 54, 4, 10, 0, 0, 2]);
-                q.extend([1, 4, 255, 255, 255, 0, 51, 4, 0, 0, 2, 88]);
-                for (code, t) in [58, 59].into_iter().zip(times) {
-                    if let Some(t) = t {
-                        q.extend([code, 4]);
-                        q.extend(t.to_be_bytes());
-                    }
-                }
-                q.push(255);
-                let mut u = [67u16, 68, 8 + q.len() as u16, 0]
-                    .map(u16::to_be_bytes)
-                    .concat();
-                u.extend(q);
-                let mut answer = packet(source, [255; 4], 17, u, 6);
-                answer[..6].copy_from_slice(&[255; 6]);
-                m.nic.bring(answer);
-            }
-        }
-        later(&mut m, 10);
-    }
-    m
-}
-
-#[test]
-fn no_lease_ends_the_machine() {
-    let server = [10, 0, 0, 2];
-    let mine = [10, 0, 0, 7];
-    let leased = |m: &Box9| m.net.ifc.up.then_some(m.net.ifc.addr);
-    let good = [[None, None], [Some(100), None], [Some(100), Some(500)]];
-    // Times that are not in their order are not used.
-    let odd = [
-        [Some(700), None],
-        [None, Some(700)],
-        [Some(500), Some(100)],
-        [Some(u32::MAX), Some(u32::MAX)],
-        [Some(0), Some(0)],
-    ];
-    for times in good.into_iter().chain(odd) {
-        let m = served(server, mine, times, 1200);
-        assert_eq!(leased(&m), Some(mine), "{times:?}");
-    }
-    assert_eq!(leased(&served([0; 4], mine, [None; 2], 700)), None);
-    for address in [[127, 0, 0, 1], [240, 0, 0, 1], [0, 0, 0, 9]] {
-        assert_eq!(leased(&served(server, address, [None; 2], 700)), None);
-    }
 }
 
 fn start_dial(m: &mut Box9, to: &str) {
@@ -2257,19 +2209,24 @@ fn every_neighbour_has_its_place() {
     assert_eq!((b.nic.asked().len(), b.nic.waiting()), (0, 200));
 }
 
+/// Numbers below what is asked for, from NETD_SEED on.
+fn dice() -> impl FnMut(u32) -> u32 {
+    let seed: u64 = std::env::var("NETD_SEED").map_or(1, |v| v.parse().unwrap());
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    move |n: u32| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 32) as u32 % n
+    }
+}
+
 /// Whatever comes from the network, netd goes on: every sum in the stack that overflows and
 /// every assumption that does not hold is a panic, and a panic is the end of /net.
 #[test]
 fn nothing_that_comes_ends_the_machine() {
     let frames: u32 = std::env::var("NETD_FRAMES").map_or(30_000, |v| v.parse().unwrap());
-    let seed: u64 = std::env::var("NETD_SEED").map_or(1, |v| v.parse().unwrap());
-    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    let mut r = move |n: u32| {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        (state >> 32) as u32 % n
-    };
+    let mut r = dice();
     // Numbers at which a sum goes wrong, or that are only odd.
     let edge = |r: &mut dyn FnMut(u32) -> u32| match r(6) {
         0 => 0,
