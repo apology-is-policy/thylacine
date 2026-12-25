@@ -1099,9 +1099,11 @@ reservation ends there, and tapestryd does not pay in place of a voucher that do
 was to grow keeps the size it has then, and its program goes on (TAPESTRY.md 18.3). The retention claim of the server's own handle and mapping stays on
 the server's account for every client's surface; step (e) says what bounds that.
 
-What a line without a voucher gets is tapestryd's own cost, as before. Until that has a bound of its
-own, section 5's rule, that the operating budget is no excuse for unlimited client-selected surfaces,
-holds for the programs that use the library and not against one that writes the lines itself.
+A line that names no voucher gets no pixels (operator, 2026-12-25): it is refused as malformed. So
+section 5's rule, that the operating budget is no excuse for unlimited client-selected surfaces, holds
+against a program that writes the lines itself too. `alloc_weave` takes the voucher and not an option of
+one, so there is no other way to a surface's pixels. The price is that a connection's 64 vouchers
+bound more than memory: a session whose programs hold them all opens no window until some are closed.
 
 This half runs in a guest (2026-12-25, aa8229ab9). `tapestry-storage` reads the account of the program
 that asks: its window is on it while it has one, a voucher that does not pay gets nothing, and a refused
@@ -1129,11 +1131,9 @@ voucher. Mesa pays only once its archives are built again: until then its lines 
 
 ### Owed
 
-What a line without a voucher may get. No program of the system sends one where a voucher can be had,
-once Mesa's archives are built again; the test programs send some. Two forms, neither decided: tapestryd refuses
-such a line, which is plain, and lets a session whose programs fill their connection with 64
-vouchers stop its own windows; or a connection has a small allowance of pixels nobody paid for,
-which serves those lines and needs a number.
+The same for a GPU buffer and a ring, whose lines without a voucher are still tapestryd's own cost. It
+waits for the images: Mesa's archives are built (2026-12-25), and until a program's are the new ones its
+lines come without the word, so a refusal would take its rendering away. The test programs send some too.
 
 A limit in `CLASS_ALLOC` that also binds what a program allocates for itself. Section 10 puts
 class-aware allocation in MM-2, and none of the steps (a) to (e) has it.

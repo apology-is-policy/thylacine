@@ -78,7 +78,10 @@ sent. A reweave that is refused for want of memory, there or by the compositor, 
 fatal -1: nothing has changed, so the window keeps its size and declines the offer as a window of a
 fixed size does, where the program was told to close before (2026-12-25). When the kernel refuses to
 map the new pixels beside the old, the old go and the map is asked for once more; refused again, the
-window has no pixels (`map_va` 0, SDL's window surface no longer valid) and the program is told to close. Only `EBADF`, `ENOSPC` and `EAGAIN` from the voucher send the line without the word.
+window has no pixels (`map_va` 0, SDL's window surface no longer valid) and the program is told to close. No line goes without the word (2026-12-25): `ENOSPC` and `EAGAIN` from the voucher
+are -3 as a want of memory is, since -2 would wait for an offer that the compositor, which heard nothing, does not make.
+A program linked with an older client can open no window, and `build.sh` does not stage one
+(`prebuilt_window_pays`: `vkquake`, `thylacine-vk-sdl-prove`).
 `THYLA_WEAVE_SLOTS` and the word's form are [[sub-libhalcyon]]'s `fund`, and
 `tools/test-sdl-tap.py` fails the build when one end moves alone. In the guest `sdl-probe`
 reads its account before, during and after its window (scenario `tapestry-storage`).

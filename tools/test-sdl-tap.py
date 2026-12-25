@@ -5,8 +5,9 @@ from pathlib import Path
 import argparse, platform, re, subprocess
 TAP = 'usr/ports/sdl2/thylacine/thyla_tap.c'
 MUTANTS = {     # what the client would do wrong; 'other-end' moves the Rust end instead, which the pin must refuse
-    'sends-anyway': ('        return rc; /* those three', '        ; /* those three'),
-    'keeps-it': ('        (void)tap_voucher(T_VOUCHER_CLOSE, &done);\n', '        (void)done;\n'),
+    'sends-anyway': ('    if (rc != 0)\n        return rc == -ENOSPC || rc == -EAGAIN ? -ENOMEM : rc;\n', '    (void)rc;\n'),
+    'none-is-busy': ('return rc == -ENOSPC || rc == -EAGAIN ? -ENOMEM : rc;', 'return rc;'),
+    'keeps-it': ('    (void)tap_voucher(T_VOUCHER_CLOSE, &done);\n', '    (void)done;\n'),
     'part-pages': ('((row * h + 4095) & ~(uint64_t)4095)', '(row * h)'),
     'wraps': ('    if (h != 0 && row > UINT64_MAX / 4 / h)\n        return UINT64_MAX;\n', ''),
     'short-word': ('for (int shift = 60;', 'for (int shift = 56;'),

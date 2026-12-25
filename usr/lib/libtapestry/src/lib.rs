@@ -232,8 +232,6 @@ pub enum TapError {
 const E_AGAIN: i64 = -11;
 const E_NOMEM: i64 = -12;
 #[cfg(feature = "guest")]
-const E_BADF: i64 = -9;
-#[cfg(feature = "guest")]
 const E_NOSPC: i64 = -28;
 
 /// How long a client re-attaching after `Gone` waits for a compositor to
@@ -395,25 +393,22 @@ fn errno_to_taperror(rc: i64) -> TapError {
 /// Sends `line`, which has the compositor allocate a `w` by `h` weave, and pays for it: its pages
 /// are set aside on this program's account, the line names the voucher, and what the compositor did
 /// not take comes back with the answer. Returns the write's result, or the errno of a reservation
-/// that was refused, past a limit or for want of memory: then nothing is sent, because the
-/// compositor would pay for what this program may not have. Public for a program that speaks the ctl
-/// itself; `Surface` pays for its own.
+/// that was refused, and then nothing is sent: the compositor refuses a line that names nobody.
+/// That errno is `E_NOMEM` when there is no voucher to be had for now, past a limit, for want of
+/// memory, on a connection that carries as many as it can or before there are random numbers.
+/// `E_AGAIN` is the compositor's alone, whose next offer a caller waits for. Public for a program
+/// that speaks the ctl itself; `Surface` pays for its own.
 #[cfg(feature = "guest")]
 pub fn send_funded(ctl: i64, w: u32, h: u32, line: &mut alloc::string::String) -> i64 {
     let mut id = 0u64;
     let rc = t_voucher_create(ACCOUNT_SELF, 0, ctl as i32, libhalcyon::fund::weave_bytes(w, h), &mut id);
     match rc {
         0 => libhalcyon::fund::push(line, id),
-        // No voucher can be had here, whoever asks: the session is not over a /srv connection, the
-        // connection carries as many as it can, or there are no random numbers yet. The
-        // compositor decides what it gives to a line without one.
-        E_BADF | E_NOSPC | E_AGAIN => {}
+        E_NOSPC | E_AGAIN => return E_NOMEM,
         _ => return rc,
     }
     let sent = unsafe { t_write(ctl, line.as_ptr(), line.len()) };
-    if id != 0 {
-        let _ = t_voucher_close(ACCOUNT_SELF, 0, ctl as i32, id);
-    }
+    let _ = t_voucher_close(ACCOUNT_SELF, 0, ctl as i32, id);
     sent
 }
 

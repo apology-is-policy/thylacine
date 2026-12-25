@@ -211,20 +211,20 @@ docs/HALCYON-INTERACTION-STATUS.md, work/oct4-hidden-storage/self-review.md.
 (a hidden surface has no pixels, and the same size allocates none), and `storage resume`. It sets the
 weave's pages aside on the caller's account with a voucher of this connection, the ctl fd being its
 name, adds the word `fund=` ([[sub-libhalcyon]]), and closes the voucher after the answer, whatever it was.
-A refused reservation is returned and nothing is sent. Only `EBADF` (no /srv connection behind the
-session), `ENOSPC` (the connection carries its 64, or the program its eight) and `EAGAIN` (no random numbers yet) send the line without
-the word, and the compositor pays as it did for everybody before. TAPESTRY.md 18.3a has the contract, [[sub-kernel-voucher]] the kernel's side.
+A refused reservation is returned and nothing is sent, since the compositor refuses a line that names
+nobody (2026-12-25). `ENOSPC` (the connection carries its 64, or the program its eight) and `EAGAIN` (no random
+numbers yet) come back as `ENOMEM`, so `NoRoom`: `Busy` promises another offer, and the compositor, which
+heard nothing, makes none. TAPESTRY.md 18.3a has the contract, [[sub-kernel-voucher]] the kernel's side.
 
 It is public for a program that speaks the ctl itself: `halcyon layout restore` makes its placeholder
-with it. No program of the system sends an unpaid line where a voucher can be had; the test programs do.
+with it, and `tapestry-battery --surface W H` a surface for a scenario that works from the shell.
 
 A resume is paid for at the size last acknowledged. If the pane has another by then the answer is
 `Busy`, which `handle_storage` always could say, and another offer comes behind the new size.
 
-In the guest `kaua-term-probe --storage` asks `send_funded` for both of its other ways out
-(`fund::sent_or_not`): after a reservation past the page budget the surface can still be created, so
-nothing was sent, and with the program's eight vouchers taken the line goes and its pixels are not on
-this program's account.
+In the guest `kaua-term-probe --storage` asks `send_funded` for both of its refusals
+(`fund::sent_or_not`): after a reservation past the page budget, and after one with the program's eight
+vouchers taken, the surface can still be created, so nothing was sent.
 
 ## Local ordered-stream progress
 

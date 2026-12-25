@@ -11,7 +11,7 @@ use libthyla_rs::io::Read;
 use libthyla_rs::{t_account_query, t_voucher_close, t_voucher_create, t_write, T_ORDWR};
 use tapestry::{send_funded, EventRing};
 
-const EAGAIN: i64 = -11;
+pub const EAGAIN: i64 = -11;
 const ENOMEM: i64 = -12;
 const EEXIST: i64 = -17;
 const EINVAL: i64 = -22;
@@ -82,6 +82,11 @@ fn say(ctl: &File, line: &str) -> i64 {
     unsafe { t_write(ctl.as_raw_fd() as i64, line.as_ptr(), line.len()) }
 }
 
+/// A line that has the pixels of a `w` by `h` weave allocated, paid for.
+pub fn pay(ctl: &File, w: u32, h: u32, line: &str) -> i64 {
+    send_funded(ctl.as_raw_fd() as i64, w, h, &mut String::from(line))
+}
+
 fn set_aside(ctl: &File, bytes: u64) -> core::result::Result<u64, i64> {
     let mut id = 0;
     match t_voucher_create(ACCOUNT_SELF, 0, ctl.as_raw_fd(), bytes, &mut id) {
@@ -94,21 +99,23 @@ fn close(ctl: &File, id: u64) -> Result {
     check(t_voucher_close(ACCOUNT_SELF, 0, ctl.as_raw_fd(), id) == 0, "close of a voucher")
 }
 
-/// A reveal whose voucher has one page: no pixels, and the offer has ended as after any resume
-/// that got none.
-pub fn short_resume(ctl: &File, token: u64) -> Result {
+/// Two reveals of a `w` by `h` surface that get no pixels. The line that names nobody is wrong, and
+/// the offer stands. With a voucher of one page the offer has ended, as after any resume that got none.
+pub fn short_resume(ctl: &File, w: u32, h: u32, token: u64) -> Result {
+    let line = format!("storage resume {token}");
+    check(say(ctl, &line) == EINVAL, "a resume that names nobody")?;
     let id = set_aside(ctl, 4096).map_err(|_| "a voucher of one page")?;
-    let rc = say(ctl, &format!("storage resume {token} fund={id:016x}"));
+    let rc = say(ctl, &format!("{line} fund={id:016x}"));
     check(rc == ENOMEM, "a resume for more than was set aside")?;
     close(ctl, id)?;
-    check(say(ctl, &format!("storage resume {token}")) == EAGAIN, "an offer that has ended")
+    check(pay(ctl, w, h, &line) == EAGAIN, "an offer that has ended")
 }
 
 /// `send_funded`, by which libtapestry sends each line that has pixels allocated: nothing goes out
-/// for a reservation that was refused, and where no voucher can be had the line goes without one.
+/// for a reservation that was refused, whatever there was none of.
 pub fn sent_or_not(r: &EventRing) -> Result {
     let ctl = minted(r)?;
-    let send = |w, h| send_funded(ctl.as_raw_fd() as i64, w, h, &mut String::from("create 640 400"));
+    let send = |w, h| pay(&ctl, w, h, "create 640 400");
     // The compositor would take this line, and takes one `create` for each surface. So the
     // next that is sent tells whether this one was.
     check(send(65535, 65535) == ENOMEM, "a reservation past the page budget")?;
@@ -119,14 +126,16 @@ pub fn sent_or_not(r: &EventRing) -> Result {
         *id = set_aside(&ctl, 4096).map_err(|_| "a program's eight vouchers")?;
     }
     check(set_aside(&ctl, 4096) == Err(ENOSPC), "control: a ninth")?;
-    check(send(640, 400) > 0, "a line without a voucher, the first to be sent")?;
-    check(say(&ctl, "create 640 400") == EEXIST, "control: one create for each surface")?;
+    check(send(640, 400) == ENOMEM, "no voucher to be had, and so no room")?;
     for id in ids {
         close(&ctl, id)?;
     }
-    check(weave_bytes(640, 400) > 2 * SLACK, "control: pixels that the account would show")?;
-    meter.is_clear()?;
+    check(send(640, 400) > 0, "the first line to be sent")?;
+    check(send(640, 400) == EEXIST, "control: one create for each surface")?;
+    check(weave_bytes(640, 400) > 2 * SLACK, "control: pixels that the account shows")?;
+    meter.holds(640, 400)?;
     write(&ctl, "destroy")?;
+    meter.is_clear()?;
     libthyla_rs::println!("FUND sent or not PASS");
     Ok(())
 }
@@ -145,6 +154,7 @@ pub fn refusals(r: &EventRing) -> Result {
     check(short == ENOMEM, "pixels for more than was set aside")?;
     let twice = send(&format!("create 320 200 fund={small:016x} fund={small:016x}"));
     check(twice == EINVAL, "one line, one voucher")?;
+    check(send("create 320 200") == EINVAL, "a line that names nobody")?;
     check(send(&format!("create 320 200 fund={small:016x}")) > 0, "control: for as much they are there")?;
     close(&ctl, small)?;
     meter.holds(320, 200)?;

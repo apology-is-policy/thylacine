@@ -161,11 +161,13 @@ read `EIO`.
 
 ## Who pays for a surface's pixels (December 24)
 
-`alloc_weave` takes an `Option<Funding>`: the client's connection and the voucher it named with the word
-`fund=` on `create`, `resize` or `storage resume` (TAPESTRY.md 18.3a). With one it allocates by
+`alloc_weave` takes a `Funding`: the client's connection and the voucher it named with the word
+`fund=` on `create`, `resize` or `storage resume` (TAPESTRY.md 18.3a). It allocates by
 `t_allocate_funded`, so the client's account is charged until the pixels are freed; the handle and the
-mapping stay a claim on tapestryd's own account. Without one it is `t_dma_create_weave`, tapestryd's
-own cost. A voucher that does not pay is refused, `E_INVAL` for a number that is none of this
+mapping stay a claim on tapestryd's own account. A line that names nobody is `E_INVAL`
+(`Funding::named`, operator 2026-12-25), said in the log and judged last, so that it changes nothing and
+hides no other refusal; a `resize` that has nothing allocated needs no word. `t_dma_create_weave` is left for
+tapestryd's own screens. A voucher that does not pay is refused, `E_INVAL` for a number that is none of this
 connection's and `E_NOMEM` otherwise, and tapestryd never pays in its place. The word is syntax and
 gives no authority: every gate of `create` is asked as before, and the kernel looks the
 number up on that one connection.

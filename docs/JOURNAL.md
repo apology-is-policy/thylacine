@@ -36,6 +36,15 @@ Seven kernel tests, nineteen planted faults (they compile; none has run), an act
 
 **S29-479, read at 11:38Z to 11:42Z: a hole that nothing goes through yet.** Every caller of `alloc_user_pages*` against every kernel thread there is (the console manager, the 9P poll pump, the Weft reaper, the Loom retirer, the 9P closers, a ring's poll thread, a private ring's executor): none reaches one. They take memory with `kmalloc`, which is on nobody's account (section 12). Nothing would have said so on the day one does, so a test kernel now counts it in `account_current` and the runner fails the test it happened in (`ACCOUNT-UNNAMED`). One test is its control, with three planted faults: eight tests and twenty-two faults in all, none of them run.
 
+**A window that nobody pays for is refused (11:43Z to 11:51Z), the second of the operator's twelve answers.** `alloc_weave` takes the voucher and not an option of one. The three lines that have pixels allocated are `E_INVAL` without the word, judged last: the test levers that sit on a `create` still fire (eight scenarios and joey), and an offer stands. The two client libraries send nothing where they had sent an unpaid line, and answer a want of vouchers as a want of room, not as "busy", which waits for an offer that nobody will make. What had to change with it:
+
+- The storage probe's raw client never acknowledged a size, and a resume that pays is refused at another size than the last acknowledged. It does now.
+- Two scenarios made a surface with `echo`, and a shell has no voucher: `tapestry-battery --surface W H` makes it on the shell's own connection.
+- The battery's refused `create` lines pay, or each would be refused for want of the word, with the errno that was expected.
+- `vkquake` and `thylacine-vk-sdl-prove` are prebuilt and have the window client from before vouchers. The witness that was linked on the builder this morning has it too: only Mesa's own `fund=` is in it, which a search for the word alone would have taken for payment. `build.sh` looks for the word by itself and does not stage either (S29-480).
+
+The SDL client's host test passes, and its thirteen planted faults are red; one of them did not compile at first, after an edit of the line it plants on. The rest type-checks. **None of it has run in a guest.** GPU buffers are left as they are until an image has the new Mesa.
+
 ---
 ## 2026-12-25 (aux): the kernel's half of switching off, and a limit that lets go again
 

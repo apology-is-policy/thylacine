@@ -79,26 +79,23 @@ static long tap_voucher(unsigned long op, struct t_account_voucher_rec *r)
 /* Sends the line cmd..p, which has the compositor allocate a w x h weave, and
  * pays for it: libtapestry's send_funded. The caller has left
  * THYLA_FUND_WORD bytes after p. Returns the write's result, or the errno of a
- * reservation that was refused: then nothing is sent, because the compositor
- * would pay for what this program may not have. */
+ * reservation that was refused, and then nothing is sent: the compositor
+ * refuses a line that names nobody. -EAGAIN is the compositor's alone: no
+ * voucher to be had for now is -ENOMEM, whatever there are none of. */
 static long tap_write_funded(long ctl, uint32_t w, uint32_t h, char *cmd, char *p)
 {
     struct t_account_voucher_rec v = { .conn = (int)ctl, .cls = T_CLASS_ALLOC,
                                        .bytes = tap_weave_bytes(w, h) };
     long rc = tap_voucher(T_VOUCHER_CREATE, &v);
-    if (rc == 0) {
-        memcpy(p, " fund=", 6);
-        p += 6;
-        for (int shift = 60; shift >= 0; shift -= 4)
-            *p++ = "0123456789abcdef"[(v.id >> shift) & 15];
-    } else if (rc != -EBADF && rc != -ENOSPC && rc != -EAGAIN) {
-        return rc; /* those three: no voucher can be had here, whoever asks */
-    }
+    if (rc != 0)
+        return rc == -ENOSPC || rc == -EAGAIN ? -ENOMEM : rc;
+    memcpy(p, " fund=", 6);
+    p += 6;
+    for (int shift = 60; shift >= 0; shift -= 4)
+        *p++ = "0123456789abcdef"[(v.id >> shift) & 15];
     long sent = t_write(ctl, cmd, (size_t)(p - cmd));
-    if (rc == 0) {
-        struct t_account_voucher_rec done = { .conn = (int)ctl, .id = v.id };
-        (void)tap_voucher(T_VOUCHER_CLOSE, &done);
-    }
+    struct t_account_voucher_rec done = { .conn = (int)ctl, .id = v.id };
+    (void)tap_voucher(T_VOUCHER_CLOSE, &done);
     return sent;
 }
 

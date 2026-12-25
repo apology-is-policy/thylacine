@@ -171,17 +171,16 @@ fn run_inner() -> Result {
     pane(&r, al, "focus")?;
     let show = offer(&r, &mut a, 2)?;
     let t = token(&show);
-    a.surface_ctl(&format!("storage resume {t}"))
-        .map_err(|_| "raw resume")?;
+    let ctl = open(&r, &format!("surface/{}/ctl", a.id), T_OWRITE as u32)?;
+    let resume = || fund::pay(&ctl, a.w, a.h, &format!("storage resume {t}"));
+    check(resume() > 0, "raw resume")?;
     let abandoned = open(&r, &format!("surface/{}/weave", a.id), T_OREAD as u32)?;
     check(geometry(&abandoned) > 0, "allocated resume geometry")?;
     a.surface_ctl(&format!("storage abort {t}"))
         .map_err(|_| "raw abort")?;
     check(geometry(&abandoned) < 0, "aborted generation accepted")?;
-    check(
-        a.surface_ctl(&format!("storage resume {t}")).is_err(),
-        "aborted token replay",
-    )?;
+    check(resume() == fund::EAGAIN, "aborted token replay")?;
+    drop(ctl);
     drop(abandoned);
     let end = libthyla_rs::time::monotonic_ns() + 100_000_000;
     while libthyla_rs::time::monotonic_ns() < end {
@@ -328,6 +327,41 @@ pub fn run() -> i64 {
 struct RawSurface {
     id: u32,
     ctl: File,
+    /// The size last acknowledged, which a resume is paid for at.
+    size: (u32, u32),
+    /// The offer of another that waits for that: its serial and size.
+    told: Option<(u16, u32, u32)>,
+}
+impl RawSurface {
+    /// Without pixels a size costs nothing, so the line names nobody. A stale offer is refused, and
+    /// the newer one is on its way.
+    fn acknowledge(&mut self) {
+        let Some((serial, w, h)) = self.told.take() else {
+            return;
+        };
+        if write(&self.ctl, &format!("resize {w} {h} {serial}")).is_ok() {
+            self.size = (w, h);
+        }
+    }
+    fn hide(&mut self, events: &File) -> Result {
+        let hide = raw_offer(self, events, 1)?;
+        write(&self.ctl, &format!("storage suspend {hide}"))?;
+        self.acknowledge();
+        Ok(())
+    }
+    /// The next offer to resume that is for the size acknowledged. One that is not has nothing
+    /// allocated, and another follows the new size.
+    fn reveal(&mut self, events: &File) -> Result<u64> {
+        for _ in 0..8 {
+            let show = raw_offer(self, events, 2)?;
+            match fund::pay(&self.ctl, self.size.0, self.size.1, &format!("storage resume {show}")) {
+                1.. => return Ok(show),
+                fund::EAGAIN => {}
+                _ => return Err("raw resume"),
+            }
+        }
+        Err("raw resume at no size")
+    }
 }
 impl Drop for RawSurface {
     fn drop(&mut self) {
@@ -340,14 +374,20 @@ pub fn write(f: &File, s: &str) -> Result {
         "raw ctl",
     )
 }
-fn raw_offer(f: &File, kind: u16) -> Result<u64> {
+fn raw_offer(raw: &mut RawSurface, f: &File, kind: u16) -> Result<u64> {
     for _ in 0..128 {
         let mut b = [0u8; 24];
         let n = unsafe { libthyla_rs::t_read(f.as_raw_fd() as i64, b.as_mut_ptr(), b.len()) };
         check(n == 24, "raw event size")?;
-        if u16::from_le_bytes([b[0], b[1]]) == TEV_STORAGE
-            && u16::from_le_bytes([b[2], b[3]]) == kind
-        {
+        let (what, code) = (u16::from_le_bytes([b[0], b[1]]), u16::from_le_bytes([b[2], b[3]]));
+        if what == TEV_CONFIGURE {
+            let size = u32::from_le_bytes(b[4..8].try_into().unwrap());
+            raw.told = Some((code, size >> 16, size & 0xffff));
+            if kind == 2 {
+                raw.acknowledge();
+            }
+        }
+        if what == TEV_STORAGE && code == kind {
             let lo = u32::from_le_bytes(b[4..8].try_into().unwrap());
             let hi = u32::from_le_bytes(b[8..12].try_into().unwrap());
             return Ok((hi as u64) << 32 | lo as u64);
@@ -359,11 +399,13 @@ fn raw_generations(r: &EventRing) -> Result {
     let mut ctl = open(r, "surface/new", libthyla_rs::T_ORDWR as u32)?;
     let mut id = alloc::string::String::new();
     ctl.read_to_string(&mut id).map_err(|_| "raw id")?;
-    let raw = RawSurface {
+    let mut raw = RawSurface {
         id: id.trim().parse().map_err(|_| "raw id parse")?,
         ctl,
+        size: (640, 400),
+        told: None,
     };
-    write(&raw.ctl, "create 640 400")?;
+    check(fund::pay(&raw.ctl, 640, 400, "create 640 400") > 0, "raw create")?;
     write(&raw.ctl, "storage 1")?;
     let mut text = alloc::string::String::new();
     open(r, "layout", T_OREAD as u32)?
@@ -391,16 +433,14 @@ fn raw_generations(r: &EventRing) -> Result {
     let bl = leaf(r, &b)?;
     paint(&mut b)?;
     pane(r, bl, "zoom")?;
-    let hide = raw_offer(&events, 1)?;
-    write(&raw.ctl, &format!("storage suspend {hide}"))?;
+    raw.hide(&events)?;
     check(geometry(&old) < 0, "raw dormant geometry")?;
     check(
         unsafe { (oldva as *const u32).read_volatile() } == 0xff123456,
         "old pinned map freed",
     )?;
     pane(r, al, "focus")?;
-    let show = raw_offer(&events, 2)?;
-    write(&raw.ctl, &format!("storage resume {show}"))?;
+    raw.reveal(&events)?;
     let current = open(r, &format!("surface/{}/weave", raw.id), T_OREAD as u32)?;
     let va = unsafe { t_weft_map(current.as_raw_fd() as u64, 0) };
     check(va > 0, "raw fresh map")?;
@@ -425,11 +465,9 @@ fn raw_generations(r: &EventRing) -> Result {
     for _ in 0..64 {
         pane(r, bl, "focus")?;
         pane(r, bl, "zoom")?;
-        let hide = raw_offer(&events, 1)?;
-        write(&raw.ctl, &format!("storage suspend {hide}"))?;
+        raw.hide(&events)?;
         pane(r, al, "focus")?;
-        let show = raw_offer(&events, 2)?;
-        write(&raw.ctl, &format!("storage resume {show}"))?;
+        let show = raw.reveal(&events)?;
         let next = open(r, &format!("surface/{}/weave", raw.id), T_OREAD as u32)?;
         let nextva = unsafe { t_weft_map(next.as_raw_fd() as u64, 0) };
         if nextva <= 0 {
@@ -451,8 +489,7 @@ fn raw_generations(r: &EventRing) -> Result {
     pane(r, bl, "focus")?;
     pane(r, bl, "zoom")?;
     pane(r, al, "focus")?;
-    let show = raw_offer(&events, 2)?;
-    write(&raw.ctl, &format!("storage resume {show}"))?;
+    raw.reveal(&events)?;
     let fresh = open(r, &format!("surface/{}/weave", raw.id), T_OREAD as u32)?;
     check(
         unsafe { t_weft_map(fresh.as_raw_fd() as u64, 0) } > 0,
@@ -464,17 +501,15 @@ fn raw_generations(r: &EventRing) -> Result {
     // The size stays what the last resume had, so what is refused is the voucher.
     pane(r, bl, "focus")?;
     pane(r, bl, "zoom")?;
-    let hide = raw_offer(&events, 1)?;
-    write(&raw.ctl, &format!("storage suspend {hide}"))?;
+    raw.hide(&events)?;
     pane(r, al, "focus")?;
-    let show = raw_offer(&events, 2)?;
-    fund::short_resume(&raw.ctl, show)?;
+    let show = raw_offer(&mut raw, &events, 2)?;
+    fund::short_resume(&raw.ctl, raw.size.0, raw.size.1, show)?;
     pane(r, bl, "focus")?;
     pane(r, bl, "zoom")?;
     pane(r, al, "focus")?;
-    let next = raw_offer(&events, 2)?;
+    let next = raw.reveal(&events)?;
     check(next != show, "the offer that was refused comes again")?;
-    write(&raw.ctl, &format!("storage resume {next}"))?;
     libthyla_rs::println!("FUND short resume PASS");
     Ok(())
 }

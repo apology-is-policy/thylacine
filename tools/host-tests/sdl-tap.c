@@ -120,20 +120,15 @@ int main(void)
     thyla_tap_close(&t);
     room = 2;
 
-    /* No voucher to be had here: the line goes without the word. */
-    const long none[] = { -EBADF, -ENOSPC, -EAGAIN };
-    for (int i = 0; i < 3; i++) {
-        refuse = none[i];
-        C(start(&t, 640, 400) == 0 && !strcmp(line, "create 640 400") && made == 0);
-    }
-    /* A reservation refused: nothing is sent, or the compositor would pay. */
-    const long no[] = { -ENOMEM, -EINVAL, -EACCES };
-    for (int i = 0; i < 3; i++) {
+    /* No voucher, no line: the compositor takes none that names nobody. Of these the
+     * first three are want of room, which a window outlives. */
+    const long no[] = { -ENOMEM, -ENOSPC, -EAGAIN, -EBADF, -EINVAL, -EACCES };
+    for (int i = 0; i < 6; i++) {
         refuse = no[i];
         C(start(&t, 640, 400) == -1 && lines == 0);
         refuse = 0; C(start(&t, 640, 400) == 0);
         refuse = no[i]; lines = 0;
-        C(thyla_tap_reweave(&t, 320, 200, 3) == (no[i] == -ENOMEM ? -3 : -1) && lines == 0 && t.w == 640 && t.h == 400);
+        C(thyla_tap_reweave(&t, 320, 200, 3) == (i < 3 ? -3 : -1) && lines == 0 && t.w == 640 && t.h == 400);
     }
     refuse = 0;
 

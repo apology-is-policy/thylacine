@@ -3303,13 +3303,13 @@ impl Comp {
     /// comp_attached); every failure path rolls back fully. An import
     /// failure is NOT a failure of the generation (4.5.10): the surface
     /// works on the CPU/2D arms and only `comp_attached` reads false.
-    /// `fund` pays for the pixels; without it they are the compositor's own cost.
+    /// `fund` pays for the pixels: the compositor has none to give away (TAPESTRY.md 18.3a).
     fn alloc_weave(
         &mut self,
         n: usize,
         w: u32,
         h: u32,
-        fund: Option<Funding>,
+        fund: Funding,
     ) -> Result<(Weave, u64, [u32; WEAVE_SLOTS as usize], bool), u32> {
         let slot_stride = libhalcyon::fund::slot_stride(w, h);
         let size = libhalcyon::fund::weave_bytes(w, h);
@@ -3318,22 +3318,12 @@ impl Comp {
         // (device-passive pixels; a plain SYS_DMA_CREATE region would be
         // structurally unshareable, R2-F1).
         let rights = T_RIGHT_READ | T_RIGHT_WRITE | T_RIGHT_MAP;
-        let handle = match fund {
-            None => unsafe { t_dma_create_weave(size, rights) },
-            Some(f) => {
-                let (rc, out) = f.allocate(FUND_WEAVE, size, rights);
-                if rc < 0 {
-                    say!("tapestryd: surface {} {}x{}: its voucher does not pay for {} bytes: {} reason {}",
-                        n, w, h, size, rc, out.reason);
-                }
-                // A number that names no voucher of this connection's is a line that is wrong.
-                if rc == E_STALE { return Err(p9::E_INVAL); }
-                rc
-            }
-        };
+        let (handle, out) = fund.allocate(FUND_WEAVE, size, rights);
         if handle < 0 {
-            if fund.is_none() { say!("tapestryd: t_dma_create_weave({}) failed {}", size, handle); }
-            return Err(p9::E_NOMEM);
+            say!("tapestryd: surface {} {}x{}: its voucher does not pay for {} bytes: {} reason {}",
+                n, w, h, size, handle, out.reason);
+            // A number that names no voucher of this connection's is a line that is wrong.
+            return Err(if handle == E_STALE { p9::E_INVAL } else { p9::E_NOMEM });
         }
         let mut segs = [Seg::default(); WEAVE_MAX_SEGS];
         let (va, nsegs) = match self.map_in_window(handle, size, "weave", &mut segs) {
@@ -3550,10 +3540,11 @@ impl Comp {
                 say!("tapestryd: storage suspended surface {} token {}", n, token);
             }
             "resume" => {
+                let fund = Funding::named(fund, "storage resume")?;
                 if !self.storage_visible(n) { return Err(E_AGAIN); }
                 let target = self.surface_target(n).ok_or(E_AGAIN)?;
                 let s = self.surf_mut(n).ok_or(p9::E_NOENT)?;
-                if fund.is_some() && (s.w, s.h) != (target.w, target.h) {
+                if (s.w, s.h) != (target.w, target.h) {
                     // The client paid for the size it last acknowledged. It hears of the new one
                     // first, and the next offer follows its acknowledgement (resize_ack).
                     s.storage.resume_at_another_size(token).map_err(|_| E_AGAIN)?;
@@ -5871,7 +5862,7 @@ impl Comp {
 
     /// `create W H`: the spec's WeaveFirst -- allocate + zero the weave,
     /// create the 2D resource, attach the whole weave as its backing.
-    fn create(&mut self, n: usize, w: u32, h: u32, host: Host, fund: Option<Funding>) -> Result<(), u32> {
+    fn create(&mut self, n: usize, w: u32, h: u32, host: Host, fund: Funding) -> Result<(), u32> {
         let (chrome_bind, is_menu, is_status, is_rail, claim) = match host {
             Host::Content { claim } => (None, false, false, false, claim),
             Host::Chrome { bind } => (Some(bind), false, false, false, None),
@@ -6170,6 +6161,8 @@ impl Comp {
             return Err(E_AGAIN);
         }
 
+        // Only here: an ack that has nothing allocated, above, names nobody and need not.
+        let fund = Funding::named(fund, "resize")?;
         let next_storage = s.storage.resized().map_err(|_| E_AGAIN)?;
         // Reweave: mint the new generation FIRST (a failure leaves the
         // current one untouched and the offer standing for a retry).
@@ -17125,7 +17118,7 @@ fn map_fenced_err(e: FencedErr) -> u32 {
     }
 }
 
-/// Who pays for a surface's pixels in place of the compositor: a voucher that the client at the
+/// Who pays for what the compositor allocates for a client: a voucher that the client at the
 /// other end of `conn` set aside (SHARED-MEMORY-ACCOUNTING.md section 17).
 #[derive(Clone, Copy)]
 struct Funding {
@@ -17141,6 +17134,14 @@ impl Funding {
     fn tail<'a>(conn: i64, words: impl Iterator<Item = &'a str>) -> Result<Option<Funding>, u32> {
         let id = libhalcyon::fund::tail(words).map_err(|_| p9::E_INVAL)?;
         Ok(id.map(|id| Funding { conn, id }))
+    }
+
+    /// For a line that has pixels allocated, which `verb` begins: without the word it is wrong.
+    fn named(fund: Option<Funding>, verb: &str) -> Result<Funding, u32> {
+        fund.ok_or_else(|| {
+            say!("tapestryd: {}: the line names nobody who pays for the pixels", verb);
+            p9::E_INVAL
+        })
     }
 
     /// The object of `kind` that this pays for: its handle, or the refusal and what it was about.
@@ -21202,7 +21203,7 @@ impl Conn {
                     say!("tapestryd: test-gpu-sever: the transport is lost but the gpu client did NOT latch");
                 }
             }
-            return comp.create(n, w, h, host, fund);
+            return comp.create(n, w, h, host, Funding::named(fund, "create")?);
         }
         if s == "destroy" {
             comp.retire(n);

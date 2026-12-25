@@ -265,6 +265,11 @@ arrived the same day: `stage_clade` stages `tyr-glquake` and `virgl-prove` only
 when `build/clade/gl` holds them, so `CLADE` (verified by `clang++`) does not
 imply either.
 
+`vkquake` and `thylacine-vk-sdl-prove` come prebuilt from `build/clade/gl` too. `prebuilt_window_pays` stages one only
+if its window client names who pays for its pixels (2026-12-25), since tapestryd refuses a window that nobody pays
+for; the build says which it left out. It looks for the word ` fund=` as a string of its own: Mesa's, for
+buffers, is part of a format string, and is in a program whose window client is old.
+
 The lever selects a kernel, never a ramfs. `build/ramfs.cpio` is shared by every
 kernel dir, so its contents cannot differ by image. The bridge's EL0 probe,
 `loom-bridge-probe`, therefore sits in the curated `usr_bins` list of every

@@ -788,7 +788,7 @@ Wayland-xdg-shell-class (configure/ack, serialized), realized Thylacine-shaped:
 
 The compositor allocates a weave, and the program that asked for it pays (SHARED-MEMORY-ACCOUNTING.md
 sections 5 and 17). Three ctl lines have one allocated: `create W H ...`, `resize W H <serial>` and
-`storage resume TOKEN`. Each may end with one more word, `fund=<16 hex digits>`, the number of a voucher
+`storage resume TOKEN`. Each names, in one more word, `fund=<16 hex digits>`, the number of a voucher
 that the client has set aside on this connection. On `create` it stands among the optional words, in
 any order; on the other two it is the last. It is a text extension of the ctl, as `role=` is, and no
 record changes.
@@ -803,10 +803,14 @@ record changes.
 - A reservation that is refused, past a limit of the client's account or its page budget or with the
   pool full, is the client's failure, and libtapestry sends nothing. Without a voucher the compositor
   would pay for what the client may not have.
-- A line without the word has its pixels paid for by the compositor, as all were before. libtapestry
-  sends such a line only where no voucher can be had: a session that is not over a /srv
-  connection, a connection that carries its 64 or a program that has its eight already, or no random
-  numbers yet.
+- A line that has pixels allocated and names nobody is `E_INVAL` (operator, 2026-12-25; the compositor
+  paid for them before, without a bound). It changes nothing: an offer to resume or to resize
+  stands. A `resize` to the size a surface has, or of a hidden one, has nothing allocated and
+  needs no word.
+- Where no voucher can be had for now, on a connection that carries its 64, for a program that has
+  its eight, or before there are random numbers, the client libraries send nothing and answer as for a
+  lack of room. So a session whose programs use up a connection's 64 opens no window until some
+  are closed. A session that is not over a /srv connection has no windows.
 - The pixels are charged until they are freed, which is when both ends have let go: a resize pays
   for two generations until the old one has retired.
 

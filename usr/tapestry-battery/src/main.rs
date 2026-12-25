@@ -105,7 +105,8 @@ fn nap(ms: u64) {
 /// H-3b-2: mint a surface and write ONE raw `create ...` line to its ctl,
 /// returning t_write's rc (negative = -errno); the minted surface is
 /// destroyed again. The chrome-create gate probes need the errno, not
-/// write_file's bool.
+/// write_file's bool. The line is paid for (TAPESTRY.md 18.3a), or its refusal
+/// would be for that: a line that names nobody has the errno of a malformed one.
 /// One write on the battery's own conn, returning the raw rc (the errno,
 /// negated) rather than a bool: the gate probes need to tell E_PERM from
 /// any other refusal.
@@ -183,10 +184,35 @@ fn raw_create(root: i64, cmd: &str) -> i64 {
     }
     let mut idbuf = [0u8; 16];
     let _ = unsafe { t_read(ctl, idbuf.as_mut_ptr(), idbuf.len()) };
-    let rc = unsafe { t_write(ctl, cmd.as_ptr(), cmd.len()) };
+    let rc = tapestry::send_funded(ctl, 64, 64, &mut String::from(cmd));
     let _ = unsafe { t_write(ctl, b"destroy".as_ptr(), 7) };
     unsafe { t_close(ctl) };
     rc
+}
+
+/// `--surface W H`: a surface for a scenario that drives one from the shell, which has no way to
+/// pay for it. It is made on the connection of the session, the shell's own, and stays there.
+fn leave_surface(w: Option<&str>, h: Option<&str>) -> i64 {
+    let size = |s: Option<&str>| s.and_then(|s| s.parse::<u32>().ok());
+    let (Some(w), Some(h)) = (size(w), size(h)) else {
+        say!("surface-probe: FAIL usage: --surface W H");
+        return 1;
+    };
+    let path = "/dev/tapestry/surface/new";
+    let ctl = unsafe { t_open(T_WALK_OPEN_FROM_ROOT, path.as_ptr(), path.len(), T_ORDWR) };
+    if ctl < 0 {
+        say!("surface-probe: FAIL {} ({})", path, ctl);
+        return 1;
+    }
+    let mut idbuf = [0u8; 16];
+    let _ = unsafe { t_read(ctl, idbuf.as_mut_ptr(), idbuf.len()) };
+    let rc = tapestry::send_funded(ctl, w, h, &mut alloc::format!("create {} {}", w, h));
+    unsafe { t_close(ctl) };
+    if rc < 0 {
+        say!("surface-probe: FAIL create {}x{} ({})", w, h, rc);
+        return 1;
+    }
+    0
 }
 
 fn read_file(root: i64, path: &str) -> Option<String> {
@@ -715,6 +741,11 @@ pub extern "C" fn rs_main() -> i64 {
     if root < 0 {
         say!("tapestry-battery: FAIL no /srv/tapestry ({})", root);
         return 1;
+    }
+    if libthyla_rs::env::args().get_str(1) == Some("--surface") {
+        unsafe { t_close(root); }
+        let args = libthyla_rs::env::args();
+        return leave_surface(args.get_str(2), args.get_str(3));
     }
     if libthyla_rs::env::args().any(|arg| arg == b"--pointer-state") {
         let ctl = read_file(root, "ctl").unwrap_or_default();

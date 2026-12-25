@@ -795,7 +795,10 @@ EOF
     # venus-prove above in every respect: mesa-fork-fetched, ramfs bin/,
     # stripped, optional + announced, identity-witnessed against the stale-fetch
     # trap.
-    if [[ -f "$BUILD_DIR/clade/gl/thylacine-vk-sdl-prove" ]]; then
+    if [[ -f "$BUILD_DIR/clade/gl/thylacine-vk-sdl-prove" ]] \
+        && ! prebuilt_window_pays "$BUILD_DIR/clade/gl/thylacine-vk-sdl-prove"; then
+        echo "    ramfs: NOT staging thylacine-vk-sdl-prove: it was linked with a window client that names nobody who pays, and tapestryd refuses its windows (TAPESTRY.md 18.3a); link it again"
+    elif [[ -f "$BUILD_DIR/clade/gl/thylacine-vk-sdl-prove" ]]; then
         local vkp_src="$BUILD_DIR/clade/gl/thylacine-vk-sdl-prove"
         "$LLVM_PREFIX/bin/llvm-strip" -o "$ramfs_bin/thylacine-vk-sdl-prove" "$vkp_src" 2>/dev/null \
             || cp "$vkp_src" "$ramfs_bin/thylacine-vk-sdl-prove"
@@ -814,7 +817,9 @@ EOF
     # vkquake.pak), so a ramfs-only boot runs the engine to the "couldn't
     # load pak" error and no further. Optional + announced on the same
     # terms as the witnesses above.
-    if [[ -f "$BUILD_DIR/clade/gl/vkquake" ]]; then
+    if [[ -f "$BUILD_DIR/clade/gl/vkquake" ]] && ! prebuilt_window_pays "$BUILD_DIR/clade/gl/vkquake"; then
+        echo "    ramfs: NOT staging vkquake: it was linked with a window client that names nobody who pays, and tapestryd refuses its windows (TAPESTRY.md 18.3a); fetch the venus link set and build it again"
+    elif [[ -f "$BUILD_DIR/clade/gl/vkquake" ]]; then
         local vkq_src="$BUILD_DIR/clade/gl/vkquake"
         "$LLVM_PREFIX/bin/llvm-strip" -o "$ramfs_bin/vkquake" "$vkq_src" 2>/dev/null \
             || cp "$vkq_src" "$ramfs_bin/vkquake"
@@ -6772,6 +6777,14 @@ CC1
     mv "$out.tmp" "$out"
     echo "    dosbox-x: $(wc -c < "$out" | tr -d ' ') bytes (ET_EXEC, static)"
     ledger "dosbox-x: BUILT"
+}
+
+# Whether a program linked before this build has the SDL port's window client that names who pays
+# for its pixels. The word stands alone in that client; Mesa's own, for buffers, is a format string.
+prebuilt_window_pays() {
+    local words
+    words=$("$LLVM_PREFIX/bin/llvm-strings" -a "$1" | grep -cxF " fund=") || true
+    [[ "${words:-0}" -gt 0 ]]
 }
 
 build_vkquake() {
