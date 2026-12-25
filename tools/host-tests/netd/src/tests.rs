@@ -843,19 +843,166 @@ fn more_strangers_than_can_be_remembered_hold_up_nobody() {
     assert_eq!(b.nic.asked(), [[10, 0, 0, 2]]);
 }
 
+/// A program dials the port its own dial goes out from.
+#[test]
+fn a_dial_that_meets_itself_ends() {
+    for ip in [[127, 0, 0, 1], [10, 0, 0, 1]] {
+        let (mut m, _far) = on_a_cable();
+        let port = m.net.next_local_port;
+        let n = m.dial(ip, port);
+        for _ in 0..40 {
+            later(&mut m, 1);
+            m.turn();
+        }
+        m.net.data_put(n, b"self").ok();
+        m.turn();
+        m.read(n);
+        m.net.slot_unref(n);
+        later(&mut m, 40);
+        m.turn();
+    }
+}
+
+/// Whatever programs ask of it, netd goes on, and has all it had once they are gone.
+#[test]
+fn nothing_that_is_asked_ends_the_machine() {
+    let asked: u32 = std::env::var("NETD_ASKED").map_or(30_000, |v| v.parse().unwrap());
+    let mut r = dice();
+    let (mut m, far) = on_a_cable();
+    let mut held: Vec<u32> = Vec::new();
+    // Calls that were taken, and bytes that came: else it would prove little.
+    let (mut calls, mut came) = (0, 0);
+    // A few ends, so that they meet, and some that are odd.
+    let ends = [80, 81, 7711, 49152, 49160, 65535, 0, 1];
+    let port_of = |r: &mut dyn FnMut(u32) -> u32, next: u16| match r(4) {
+        0 => next,
+        1 => next.wrapping_sub(r(20) as u16),
+        _ => ends[r(8) as usize],
+    };
+    let hosts = [
+        [127, 0, 0, 1],
+        [127, 0, 0, 1],
+        [127, 0, 0, 1],
+        [127, 255, 255, 255],
+        [10, 0, 0, 1],
+        [10, 0, 0, 2],
+        [10, 0, 0, 255],
+        [0; 4],
+        [255; 4],
+        [224, 0, 0, 1],
+        [192, 0, 2, 1],
+    ];
+    for _ in 0..asked {
+        let some = held.get(r(16) as usize).copied();
+        let ip = hosts[r(hosts.len() as u32) as usize];
+        // Often one that somebody answers.
+        let heard = held.iter().filter_map(|n| m.net.slot_listen_ep(*n));
+        let heard = heard.max_by_key(|e| (e.addr == Some(IpAddress::v4(127, 0, 0, 1)), e.port));
+        let (ip, port) = match heard {
+            Some(e) if r(2) == 0 => ([127, 0, 0, 1], e.port),
+            _ => (ip, port_of(&mut r, m.net.next_local_port)),
+        };
+        let size = match r(8) {
+            0 => 0,
+            1 => 300_000,
+            2 => r(3000),
+            _ => r(40_000),
+        } as usize;
+        match (r(16), some) {
+            (0 | 1, _) => {
+                let new = match r(5) {
+                    0 => m.net.udp_clone(),
+                    1 => m.net.icmp_clone(),
+                    _ => m.net.tcp_clone(),
+                };
+                new.inspect(|n| m.net.slot_ref(*n)).map(|n| held.push(n));
+            }
+            (2 | 3, Some(n)) => drop(m.net.ctl_connect(n, ip, port)),
+            (4 | 5, Some(n)) => {
+                let any = IpListenEndpoint::from(port);
+                let one = IpListenEndpoint::from((Ipv4Address::from(ip), port));
+                let _ = m.net.ctl_announce(n, if r(2) == 0 { any } else { one });
+            }
+            (6 | 7, _) => {
+                // A dial given up has no socket any more.
+                let called = held.iter().copied().find(|n| {
+                    m.net.slot_proto(*n) == Some(PROTO_TCP)
+                        && m.net.slot_listen_ep(*n).is_some()
+                        && m.net.slot_socket(*n).is_some()
+                        && accept_ready(m.tcp(*n))
+                });
+                if let Some(new) = called.and_then(|n| m.net.accept_swap(n)) {
+                    m.net.slot_ref(new);
+                    held.push(new);
+                    calls += 1;
+                }
+            }
+            (8 | 9, Some(n)) => drop(m.net.data_put(n, &vec![7; size])),
+            (10 | 11, Some(n)) => {
+                let got = m.net.data_recv_outcome(n, &mut vec![0; size]);
+                came += matches!(got, RecvOutcome::Data(k) if k > 0) as u32;
+            }
+            (12, Some(n)) if r(3) == 0 => m.net.ctl_hangup(n),
+            (13, Some(n)) | (12, Some(n)) => {
+                held.retain(|k| *k != n);
+                m.net.slot_unref(n);
+            }
+            (14, _) => {
+                let line = match r(6) {
+                    0 => "remove".into(),
+                    1 => "renew".into(),
+                    2 => format!("add 10.0.0.1 {}", r(40)),
+                    _ => "add 10.0.0.1 24".to_string(),
+                };
+                let _ = m.net.ipifc_ctl(line.as_bytes());
+            }
+            (15, _) => later(&mut m, r(30) as u64),
+            _ => {}
+        }
+        for path in [FK_STATUS, FK_LOCAL, FK_REMOTE] {
+            if let Some(n) = some.filter(|_| r(20) == 0) {
+                m.net.file_content(make_conn(PROTO_TCP, n, path));
+            }
+        }
+        if r(3) != 0 {
+            m.net.sweep_stale_connects();
+            m.turn();
+        }
+        if r(4) == 0 {
+            m.nic.bring(arp_reply([10, 0, 0, 2]));
+        }
+        far.lose();
+    }
+    println!("{calls} calls, {came} reads with something");
+    assert!(calls > asked / 1000 && came > asked / 1000);
+    held.into_iter().for_each(|n| m.net.slot_unref(n));
+    for _ in 0..4 {
+        later(&mut m, 40);
+        m.turn();
+    }
+    let left = (m.net.tcp_active, m.net.udp_active, m.net.icmp_active);
+    assert_eq!((left, m.net.retired.len()), ((0, 0, 0), 0));
+    assert!(m.net.slots.iter().all(|s| !s.used));
+}
+
+/// Numbers below what is asked for, from NETD_SEED on.
+fn dice() -> impl FnMut(u32) -> u32 {
+    let seed: u64 = std::env::var("NETD_SEED").map_or(1, |v| v.parse().unwrap());
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    move |n: u32| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 32) as u32 % n
+    }
+}
+
 /// Whatever comes from the network, netd goes on: every sum in the stack that overflows and
 /// every assumption that does not hold is a panic, and a panic is the end of /net.
 #[test]
 fn nothing_that_comes_ends_the_machine() {
     let frames: u32 = std::env::var("NETD_FRAMES").map_or(30_000, |v| v.parse().unwrap());
-    let seed: u64 = std::env::var("NETD_SEED").map_or(1, |v| v.parse().unwrap());
-    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    let mut r = move |n: u32| {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        (state >> 32) as u32 % n
-    };
+    let mut r = dice();
     // Numbers at which a sum goes wrong, or that are only odd.
     let edge = |r: &mut dyn FnMut(u32) -> u32| match r(6) {
         0 => 0,
@@ -880,13 +1027,13 @@ fn nothing_that_comes_ends_the_machine() {
     let mut done = 0;
     while done < frames {
         if call.is_none() {
-            // The last one's remains are gone before the next.
+            // Somebody else may have called, or begun to; and the last one's remains are
+            // gone before the next, which comes from the same end.
+            m.net.slot_unref(ln);
             for _ in 0..3 {
                 later(&mut m, 30);
                 m.turn();
             }
-            // Somebody else may have called, or begun to.
-            m.net.slot_unref(ln);
             ln = m.listen();
             let first = if r(2) == 0 {
                 u32::MAX - r(200)
