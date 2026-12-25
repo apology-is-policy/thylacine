@@ -61,6 +61,12 @@ I did not mend the seven one by one. There is one place now that waits for room,
 One run of these did not count. The staging had refused, because a planted fault fitted in two places, and the build then ran the old version, green. The number of tests gave it away. The script stops now when the staging refuses, and it did so on the very next change.
 
 
+**Round 21's cures, written and run on 2026-12-24 from 23:38Z to 2026-12-25 00:01Z, are green in the plain build (leda-webkit 1548000b5): 339 tests, 46 of 46 processes on the Pi, on the first run.** Four of the eleven findings had one cause, a promise that ran other messages' handlers inside its own function. I did not look twice at whether it had been disconnected, which would have cured the crash alone. The delivery of a promise now has its turn like any message, by a small gate in WTF's `NativePromise`, and a promise without a gate behaves as before. The limit on what waits to be sent asks what a peer did, when it last took something, and no longer what was given to it. A file weighs four times as much, so that the limit acts before the descriptors run out.
+
+**Two syntax checks of the new code were green and had read the old.** The script that copies the draft into the test bed refuses when a planted fault no longer fits, and I read its output through a filter that hid the refusal. The third check, after the faults had been brought up to date, found that the bed did not even turn on the new lines in WTF. The same had happened on 2026-12-24 with a run. The script now says NOT STAGED as its last line.
+
+**Three faults planted for round 20 survived, of 66, and are gone:** other code does the same as the lines that they take out. Not run yet on this version: ASan with UBSan, TSan, and the whole set of 192 faults.
+
 ## 2026-12-24 (aux): a handle table that grows, a program born in its job, std's Command, and a file server that stops when it is told
 
 Run on the Mac runner arc, on main 0d9ba435c, on top of Leda's B-4. Opus 5.6. It codes the votes M116, M121 (101), M122 and what Rust's `Command` needed, and it found and fixed a defect in Stratum that Quit will depend on.
