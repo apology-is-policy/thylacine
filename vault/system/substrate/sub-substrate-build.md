@@ -9,6 +9,7 @@ code:
   - third_party/rust/thiserror/build/probe.rs
   - third_party/libsodium/builds/msvc/build/buildall.bat
   - third_party/libsodium/builds/msvc/build/buildbase.bat
+  - tools/patch-crates.py
   - tools/build.sh
   - tools/patch-crates.py
   - tools/mkcpio.py
@@ -98,7 +99,8 @@ know the resulting state rather than inferring it from the target name.
 `build/crates/CRATE` from both, and `[patch.crates-io]` in `usr/Cargo.toml` (and in
 `tools/host-tests/netd/Cargo.toml`) names that directory. So **cargo needs it to exist
 before any command in `usr/`**, a `cargo check -p` of another crate too: `build.sh`,
-`test-rust.sh`, `test-loom-client.sh`, `test-pouch-net.py` and `test-netd-faults.py` run it
+`test-rust.sh`, `test-loom-client.sh`, `test-tapestry-payload-borrow.py`,
+`test-test-levers.py`, `test-pouch-net.py` and `test-netd-faults.py` run it
 first, and a person who gets "failed to load source for dependency" runs it by hand. It is
 stateless: it makes the whole crate again in a temporary directory (0.1 s), moves over what
 differs and removes what does not belong, so a fault planted in the copy does not outlive

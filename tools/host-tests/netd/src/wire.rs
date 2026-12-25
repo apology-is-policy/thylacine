@@ -26,20 +26,28 @@ pub struct Box9 {
     tag: u16,
 }
 
-pub fn machine(ip: [u8; 4], mut nic: NicDevice, base: Instant) -> Box9 {
+pub fn machine(ip: [u8; 4], nic: NicDevice, base: Instant) -> Box9 {
+    let mut m = begun(ip[3], nic, base, false);
+    m.net.ifc_set_static(ip, 24, None);
+    m
+}
+
+/// As main.rs begins: without an address, with a DHCP client or with none.
+pub fn begun(k: u8, mut nic: NicDevice, base: Instant, leases: bool) -> Box9 {
     let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress([
-        0x02, 0, 0, 0, 0, ip[3],
+        0x02, 0, 0, 0, 0, k,
     ])));
-    config.random_seed = 0x1000 + ip[3] as u64;
+    config.random_seed = 0x1000 + k as u64;
     let ts = SmolInstant::from_millis(base.elapsed().as_millis() as i64);
     let iface = Interface::new(config, &mut nic, ts);
     let ifc = IfConfig {
         mtu: 1500,
         ..IfConfig::empty()
     };
-    let mut net = Net::new(iface, SocketSet::new(Vec::new()), base, ifc, None);
+    let mut sockets = SocketSet::new(Vec::new());
+    let client = leases.then(|| sockets.add(dhcpv4::Socket::new()));
+    let mut net = Net::new(iface, sockets, base, ifc, client);
     net.enable_loopback();
-    net.ifc_set_static(ip, 24, None);
     let mut clients = Clients::new(-1);
     let (own, end) = connect(&mut clients);
     let mut m = Box9 {
@@ -99,6 +107,11 @@ fn as_the_kernels(fd: i32) {
 pub fn on_our_own() {
     libthyla_rs::time::pass(0);
     libthyla_rs::random_from(1);
+}
+
+/// Its card, for one that a test puts around it. The machine has another, on no cable.
+pub fn card_of(m: &mut Box9) -> NicDevice {
+    std::mem::replace(&mut m.nic, cable().0)
 }
 
 /// A machine whose cable ends nowhere.

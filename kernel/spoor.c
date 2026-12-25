@@ -520,9 +520,7 @@ void spoor_path_transplant(struct Spoor *dst, struct Spoor *src) {
 // kmalloc-backed; the Walkqid is per-call temporary that the walk caller
 // owns until done. walkqid_alloc(0) returns a Walkqid with a 1-slot
 // tail to avoid zero-sized-allocation edge cases (the caller decides
-// nqid; an unused slot is fine). Without memory it records the reason for the walk
-// it is made for (dev_walk_failed): a Dev that answers NULL for it would otherwise
-// say that the name is not there.
+// nqid; an unused slot is fine).
 #ifdef KERNEL_TESTS
 int g_walkqid_fail_in;
 

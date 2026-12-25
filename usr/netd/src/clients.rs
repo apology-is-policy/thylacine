@@ -8,13 +8,6 @@ use libthyla_rs::{
     T_POLLNVAL, T_POLLOUT,
 };
 
-/// How long netd sleeps, by smoltcp's own hint within these bounds. While a request is held it
-/// looks again after ACTIVE_POLL_MAX_MS at the latest: what answers it comes from the network,
-/// or on loopback from a pass over the stack, and neither wakes a poll.
-const IDLE_POLL_MIN_MS: u64 = 50;
-const IDLE_POLL_MAX_MS: u64 = 1000;
-const ACTIVE_POLL_MAX_MS: u64 = 2;
-
 /// Everybody netd answers: in practice one connection, the kernel's, for the whole machine.
 pub struct Clients {
     listener: i64,
@@ -110,19 +103,10 @@ impl Clients {
     }
 
     fn delay_ms(&self, net: &mut Net) -> u64 {
-        if net.behind() || self.conns.iter().any(Conn::has_request) {
+        if self.conns.iter().any(Conn::has_request) {
             return 0; // only see who else wants something
         }
-        // Due now, after a pass: a frame the card had no room for. It soon has, but not at once.
-        let hint = net.poll_delay_ms();
-        let full = hint == Some(0);
-        if full || net.has_pending_accepts() || self.conns.iter().any(Conn::holds) {
-            hint.unwrap_or(ACTIVE_POLL_MAX_MS)
-                .clamp(1, ACTIVE_POLL_MAX_MS)
-        } else {
-            hint.unwrap_or(IDLE_POLL_MAX_MS)
-                .clamp(IDLE_POLL_MIN_MS, IDLE_POLL_MAX_MS)
-        }
+        net.rest_ms(net.has_pending_accepts() || self.conns.iter().any(Conn::holds))
     }
 
     /// Let go of one, and of the conversations only it held.

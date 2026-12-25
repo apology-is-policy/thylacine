@@ -523,6 +523,10 @@ root; its post-pivot spawns name `/bin/<prog>`, which also resolves before the
 pivot. A pre-pivot probe therefore sees `/bin` as its working directory (the
 `coreutil-smoke` `pwd` leg).
 
+**The `/net` probes are for QEMU's network.** They ask for its addresses and are boot-fatal,
+so joey first reads `/net/ipifc/0/status` and leaves them out, with a line that says so, where
+the address is another or there is none (`net_is_qemus`). `tools/test.sh` fails on that line.
+
 **A lean start provisions, and does not insist.** Without the probe ladder,
 `provision_dev_accounts` makes michael and cora on a fresh pool, and a failure there stops the
 start, for nobody could log in. On a pool in use the accounts are their owners': when michael
