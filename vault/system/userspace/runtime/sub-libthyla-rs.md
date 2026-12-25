@@ -52,7 +52,7 @@ design:
   - "docs/UTOPIA-SHELL-DESIGN.md section 15"
   - "docs/ARCHITECTURE.md section 3.5"
 created: 2026-08-03
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## A hardware create's refusal says why (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -933,6 +933,13 @@ stat of its path, which a rename in between could point at another directory (M1
 `File::open_at(name, omode)` (SYS_OPENAT relative to the handle; `T_OPATH | T_ONOFOLLOW` examines an entry without
 following it), `unlink_at(name, dir)`, `rename_at(old, &to, new)`, `File::sync_all()` (SYS_FSYNC) and
 `ReadDir::from_file(f)` (the listing of a directory already opened for reading).
+`fs::install(f, tmp, path, data)` gives a file new content, whole or not at all: it writes `data` to `f`, just created
+as `tmp` beside `path`, syncs, renames, and syncs again on the same handle, which follows the file. Both answers count.
+A server tells a lost write once, at the first sync after it, so a caller that drops that answer renames a broken file
+over a good one and hears success from the second. An error of the first three steps leaves `path` as it was. One of the
+last sync does not: the new content has the name, and nobody knows what the disk has. aurora, halcyon and halcyond save
+through it. It is for a file that the caller owns by its whole path: a rename looks at no mount, so under a bound name it
+replaces the file underneath. nora, which saves whatever a person names, writes in place ([[sub-nora-host]]).
 
 2026-10-22: `Error::Unsupported` (95), "operation not supported". G12 made
 `SYS_WSTAT` answer `T_E_OPNOTSUPP` for a Dev with no metadata slot (every Dev
