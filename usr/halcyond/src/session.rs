@@ -1577,8 +1577,7 @@ pub(crate) fn gallery_bundle(id: &str, profile: instrument::Profile) -> Option<(
 }
 
 /// Durable-write the picker's word to `$HOME/lib/halcyon/theme` (9.4): mkdir
-/// -p the two components, then tmp + fsync + rename + fsync on the SAME
-/// OWRITE fd (the aurora-config idiom). False on any failure -- the theme is
+/// -p the two components, then the swap. False on any failure -- the theme is
 /// in force either way; only its persistence failed.
 fn write_user_pick(home: Option<&str>, id: &str) -> bool {
     let Some(home) = home else { return false };
@@ -1593,20 +1592,10 @@ fn write_user_pick(home: Option<&str>, id: &str) -> bool {
     }
     let path = alloc::format!("{}/theme", dir);
     let tmp = alloc::format!("{}.tmp", path);
-    let mut f = match File::create(&tmp) {
-        Ok(f) => f,
-        Err(_) => return false,
-    };
-    if f.write_all(id.as_bytes()).is_err() {
-        return false;
+    match File::create(&tmp) {
+        Ok(f) => fs::install(f, &tmp, &path, id.as_bytes()).is_ok(),
+        Err(_) => false,
     }
-    let _ = unsafe { libthyla_rs::t_fsync(f.as_raw_fd() as i64, 0) };
-    if fs::rename(&tmp, &path).is_err() {
-        return false;
-    }
-    let ok = unsafe { libthyla_rs::t_fsync(f.as_raw_fd() as i64, 0) == 0 };
-    drop(f);
-    ok
 }
 
 /// HALCYON-SCALE 6: the scale this session states at its start, written

@@ -970,6 +970,46 @@ proc lc_login {user pass} {
     sleep 1
 }
 
+# The disk image of this scenario's machine: its slot's own copy of the baked one.
+proc lc_pool {} {
+    if {[info exists ::env(THYLACINE_POOL_IMG)]} { return $::env(THYLACINE_POOL_IMG) }
+    return [file join $::lc_repo build fixtures pool.img]
+}
+
+# Change the disk of the machine that is off: one command of tools/pool-edit.sh to an argument.
+proc lc_disk {what args} {
+    if {[catch {exec -ignorestderr [file join $::lc_repo tools pool-edit.sh] [lc_pool] {*}$args 2>@1} said]} {
+        lc_fail "the disk could not be changed ($what): $said"
+    }
+    lc_step "the disk: $what"
+    return $said
+}
+
+# End the machine as a power cut does: at once, and nothing that is not saved is on the disk. The
+# next lc_boot starts one on the same disk.
+proc lc_cut_power {phase} {
+    lc_raw_send "\001x" "the power is cut ($phase)"
+    lc_within 30 {
+        timeout { lc_fail "the machine runs on after its power was cut" }
+        eof     { lc_step "the power is cut" }
+    }
+    catch {wait}
+    lc_vm_kill
+}
+
+# Wait for `good` in what the start says; `bad` before it is the defect.
+proc lc_start_says {good bad phase} {
+    global lc_boot_timeout timeout
+    set timeout $lc_boot_timeout
+    expect {
+        -re $bad          { lc_fail "[string trim $expect_out(0,string)] ($phase)" }
+        -re $good         { lc_step "saw: [string trim $expect_out(0,string)] ($phase)" }
+        -re {EXTINCTION:} { lc_extinction_fail "extinction before the start said what it must ($phase)" }
+        timeout           { lc_fail "no line like $good within ${lc_boot_timeout}s ($phase)" }
+        eof               { lc_fail "qemu exited before the start said what it must ($phase)" }
+    }
+}
+
 # Clean shutdown: leave the shell, then quit qemu via the monitor escape
 # (Ctrl-A x). The wrapper reaps any lingering qemu regardless.
 proc lc_quit {} {

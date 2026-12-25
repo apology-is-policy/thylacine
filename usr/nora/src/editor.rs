@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 use kaua::event::{KeyCode, KeyEvent, Mods};
 
 use crate::debug::DebugView;
+use crate::save::{self, Known, Left, Sight, Spare, Stamp};
 use crate::syntax::Lang;
 use crate::text::{Pos, TextBuffer};
 use crate::wrap;
@@ -83,11 +84,14 @@ pub enum Mode {
 /// `mark_saved` / `load` / `set_status`.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Request {
-    /// Write the buffer. `Some(path)` is a save-as; `None` saves to the
-    /// current filename.
-    Save(Option<String>),
+    /// Write the buffer. `to` is the name of a save-as; `None` saves to the
+    /// current filename. `over` (`:w!`) also replaces a file that the text did
+    /// not come from.
+    Save { to: Option<String>, over: bool },
     /// Open `path` in a new buffer (`:e` and the file picker).
     Open(String),
+    /// Read the active buffer's file again and drop the buffer's text (`:e!`).
+    Reload(String),
     /// List `path`'s files to populate the fuzzy file picker (Space-f). The
     /// binary reads the directory and calls `open_file_picker` back.
     ListDir(String),
@@ -357,6 +361,8 @@ struct DocState {
     filename: Option<String>,
     readonly: bool,
     modified: bool,
+    on_disk: Option<Known>,
+    spares: Vec<Spare>,
     top: usize,
     top_sub: usize,
     left: usize,
@@ -372,6 +378,8 @@ impl DocState {
             filename,
             readonly,
             modified: false,
+            on_disk: None,
+            spares: Vec::new(),
             top: 0,
             top_sub: 0,
             left: 0,
@@ -390,6 +398,12 @@ pub struct Editor {
     pub filename: Option<String>,
     pub readonly: bool,
     pub modified: bool,
+    /// The file `filename` names, as it was when the text came from it or was
+    /// saved there: only such a file does a plain `:w` replace.
+    on_disk: Option<Known>,
+    /// Copies of the text beside its file, for as long as no file is sure to
+    /// have it. The next good save makes them needless.
+    spares: Vec<Spare>,
     /// First visible logical row (vertical scroll); maintained by `scroll_to`.
     pub top: usize,
     /// First visible VISUAL sub-row within `top`'s logical line (soft-wrap only;
@@ -406,6 +420,8 @@ pub struct Editor {
     pub status: Option<String>,
     /// Set when the editor wants to terminate (the binary breaks its loop).
     pub quit: bool,
+    /// `:wq` waits for its save: only one that was done ends the editor.
+    leaving: bool,
     /// Language-server diagnostics for the ACTIVE buffer, published by the
     /// binary's LSP client (8e-2). Protocol-free (see `nora::diag`); the
     /// engine only renders them. Cleared on every buffer switch/open, since
@@ -493,12 +509,15 @@ impl Editor {
             filename: None,
             readonly: false,
             modified: false,
+            on_disk: None,
+            spares: Vec::new(),
             top: 0,
             top_sub: 0,
             left: 0,
             wrap: false,
             status: None,
             quit: false,
+            leaving: false,
             diags: crate::diag::Diagnostics::new(),
             hover: None,
             completion: Vec::new(),
@@ -1080,7 +1099,19 @@ impl Editor {
     /// A cross-file jump cannot complete here: the file has to be read first,
     /// which is the binary's job. So it raises `Request::Open` and parks the
     /// position, which `open_buffer` applies once the buffer exists.
+    ///
+    /// The answer comes when the server has it, seconds after the key perhaps.
+    /// A person who is typing by then would type the rest into another place.
     pub fn jump_to(&mut self, path: Option<String>, line: usize, col: usize) {
+        if !matches!(self.mode, Mode::Normal) || self.pending.is_some() || self.split_buf.is_some()
+        {
+            let name = path
+                .as_deref()
+                .or(self.filename.as_deref())
+                .unwrap_or("here");
+            self.status = Some(alloc::format!("definition: {}:{}", name, line + 1));
+            return;
+        }
         let elsewhere = match (&path, &self.filename) {
             (Some(p), Some(cur)) => p != cur,
             (Some(_), None) => true,
@@ -1088,10 +1119,77 @@ impl Editor {
         };
         if elsewhere {
             self.pending_jump = Some((line, col));
-            self.request = Some(Request::Open(path.unwrap_or_default()));
+            self.visit(path.unwrap_or_default());
             return;
         }
         self.text.set_cursor(line, col);
+    }
+
+    /// Show `path`: the buffer that holds it, or a new one once the binary has
+    /// read the file. Of two buffers of one file each save would undo the other.
+    fn visit(&mut self, path: String) {
+        let named = |&i: &usize| self.name_of(i) == Some(path.as_str());
+        match (0..self.bufs.len()).find(named) {
+            Some(i) => {
+                self.switch_to(i);
+                self.land();
+            }
+            None => self.request = Some(Request::Open(path)),
+        }
+    }
+
+    fn name_of(&self, i: usize) -> Option<&str> {
+        match i == self.active {
+            true => self.filename.as_deref(),
+            false => self.bufs[i].filename.as_deref(),
+        }
+    }
+
+    /// Whether the buffer `i` is of the file at `path`, which is `there`: it has this name, or its
+    /// own name leads to the same file now. The stamp that its text came with does not tell: the
+    /// number of a file that is gone goes to a new one. But a file of another server is another
+    /// file, and that server is not asked: it may never answer, and nobody spoke of its file.
+    fn holds(&self, i: usize, path: &str, there: Option<Stamp>, sight: &dyn Sight) -> bool {
+        let (name, known) = match i == self.active {
+            true => (self.filename.as_deref(), self.on_disk),
+            false => (self.bufs[i].filename.as_deref(), self.bufs[i].on_disk),
+        };
+        let had = known.and_then(|k| k.stamp);
+        let same = |s: Stamp| {
+            had.is_some_and(|h| h.dev == s.dev)
+                && name
+                    .and_then(|n| sight.at(n))
+                    .is_some_and(|n| n.same_file(&s))
+        };
+        name == Some(path) || there.is_some_and(same)
+    }
+
+    /// Bring the buffer that holds the file at `path` to the front, whatever name it was opened
+    /// by. False: no buffer does.
+    pub fn show_file(&mut self, path: &str, there: Stamp, sight: &dyn Sight) -> bool {
+        let holds = |&i: &usize| self.holds(i, path, Some(there), sight);
+        let Some(i) = (0..self.bufs.len()).find(holds) else {
+            return false;
+        };
+        self.switch_to(i);
+        self.land();
+        let name = self.filename.as_deref().unwrap_or(path);
+        self.status = Some(alloc::format!("{} is open already", name));
+        true
+    }
+
+    /// Place the cursor where a cross-file jump wants it, now that its file is
+    /// the active buffer. Taken, so that no later file inherits it.
+    fn land(&mut self) {
+        if let Some((line, col)) = self.pending_jump.take() {
+            self.text.set_cursor(line, col);
+        }
+    }
+
+    /// Record that a file could not be opened.
+    pub fn open_failed(&mut self, why: String) {
+        self.pending_jump = None;
+        self.status = Some(why);
     }
 
     /// The word characters immediately before the cursor -- the prefix a
@@ -1166,11 +1264,159 @@ impl Editor {
         self.request.take()
     }
 
-    /// Record a successful save (the binary calls this after writing).
-    pub fn mark_saved(&mut self, path: String, bytes: usize) {
-        self.status = Some(string_fmt_saved(&path, bytes));
+    /// Whether a save to `path` may replace the file that is `there`: the one the text came from,
+    /// as it was then, or any that the person names with `!`. If not, why, and what to type: a
+    /// command that takes another file than this one is no advice. Never one that another buffer
+    /// holds, whose own save would undo this one.
+    pub fn may_replace(
+        &self,
+        path: &str,
+        there: Option<Stamp>,
+        over: bool,
+        sight: &dyn Sight,
+    ) -> Result<(), String> {
+        let held = |&i: &usize| i != self.active && self.holds(i, path, there, sight);
+        if let Some(i) = (0..self.bufs.len()).find(held) {
+            let name = self.name_of(i).unwrap_or(path);
+            return Err(alloc::format!(
+                "open in another buffer (:e! {} shows it)",
+                name
+            ));
+        }
+        if over {
+            return Ok(());
+        }
+        let own = self.filename.as_deref() == Some(path);
+        let same = |k: &Known| k.stamp.zip(there).is_some_and(|(k, t)| k.same_file(&t));
+        let known = self.on_disk.filter(|k| own || same(k));
+        if known.is_some_and(|k| k.still(path, there, sight)) {
+            return Ok(());
+        }
+        let what = match known {
+            Some(_) => "changed on the disk",
+            None => "the file exists",
+        };
+        Err(match own {
+            true => alloc::format!("{} (:w! replaces, :e! rereads)", what),
+            false => alloc::format!("{} (:w! {} replaces it)", what, path),
+        })
+    }
+
+    /// The copies that earlier saves of this buffer left, and those of an earlier editor.
+    pub fn spares(&self) -> &[Spare] {
+        &self.spares
+    }
+
+    /// A save to `path` was done, and has removed the copies for that file.
+    pub fn drop_spares(&mut self, path: &str) {
+        self.spares.retain(|s| s.of != path);
+    }
+
+    /// Record a successful save (the binary calls this after writing), and what the file is now.
+    pub fn mark_saved(&mut self, path: String, text: &str, now: Option<Stamp>) {
+        self.status = Some(string_fmt_saved(&path, text.len()));
         self.filename = Some(path);
         self.modified = false;
+        self.on_disk = Some(Known::of(text, now));
+        if core::mem::take(&mut self.leaving) {
+            self.try_quit();
+        }
+    }
+
+    /// Record a save to a server that knows no fsync. It has the text, and
+    /// nobody says for how long: a variable in /env ends with this process. So
+    /// a `:wq` stays, and the words are read.
+    pub fn mark_taken(&mut self, path: String, text: &str, now: Option<Stamp>) {
+        self.leaving = false;
+        self.mark_saved(path, text, now);
+        self.add_status(", but to no disk");
+    }
+
+    /// Record a save that did not begin: no file was touched. The editor stays, also behind a
+    /// `:wq`.
+    pub fn save_refused(&mut self, why: String) {
+        self.leaving = false;
+        self.status = Some(why);
+    }
+
+    /// Record a save to `path` that broke off, or that the file's server lost, what the file is
+    /// now, and the copy that has the text. If it is the buffer's own, no file may have the text
+    /// any more. Another one says nothing about the buffer.
+    pub fn save_failed(
+        &mut self,
+        path: &str,
+        why: String,
+        now: Option<Stamp>,
+        spare: Option<Spare>,
+    ) {
+        self.save_refused(why);
+        self.spares.extend(spare);
+        let known = self.on_disk.and_then(|k| k.stamp);
+        let same = |s: Stamp| known.is_some_and(|k| k.same_file(&s));
+        if self.filename.as_deref() == Some(path) || now.is_some_and(same) {
+            self.modified |= !self.text.content().is_empty();
+            self.on_disk = now.map(|s| Known {
+                stamp: Some(s),
+                text: None,
+            });
+        }
+    }
+
+    /// Record what an earlier editor left of the text in sight, and name what the file lacks.
+    pub fn mark_left(&mut self, left: Left) {
+        self.spares = left.spares;
+        if let Some(name) = left.other {
+            let own = self.filename.as_deref().unwrap_or("this file");
+            self.status = Some(save::found(own, &name));
+        }
+    }
+
+    /// The buffer whose changes are saved nowhere, the one in sight first.
+    fn changed(&self) -> Option<usize> {
+        if self.modified {
+            return Some(self.active);
+        }
+        (0..self.bufs.len()).find(|&i| i != self.active && self.bufs[i].modified)
+    }
+
+    /// Quit, unless a buffer has changes that are saved nowhere: that one comes to the front.
+    fn try_quit(&mut self) {
+        let Some(i) = self.changed() else {
+            self.quit = true;
+            return;
+        };
+        self.switch_to(i);
+        let name = self.filename.as_deref().unwrap_or("[No Name]");
+        self.status = Some(alloc::format!(
+            "unsaved changes in {} (:q! to discard)",
+            name
+        ));
+    }
+
+    /// `:q!`: give up the changes in sight, and no others.
+    fn quit_discarding(&mut self) {
+        self.modified = false;
+        if self.changed().is_some() {
+            self.close_buffer(true);
+        }
+        self.try_quit();
+    }
+
+    /// The name and the text of every buffer with changes that are saved
+    /// nowhere, for a binary that has to end without the person.
+    pub fn unsaved(&self) -> Vec<(Option<String>, String)> {
+        let of = |i: usize| match i == self.active {
+            true => (self.modified, &self.filename, &self.text),
+            false => (
+                self.bufs[i].modified,
+                &self.bufs[i].filename,
+                &self.bufs[i].text,
+            ),
+        };
+        let all = (0..self.bufs.len()).map(of);
+        all.filter(|b| b.0)
+            .map(|(_, name, text)| (name.clone(), text.content()))
+            .collect()
     }
 
     // -- multiple buffers (T3) --------------------------------------------
@@ -1183,6 +1429,8 @@ impl Editor {
             filename: self.filename.clone(),
             readonly: self.readonly,
             modified: self.modified,
+            on_disk: self.on_disk,
+            spares: self.spares.clone(),
             top: self.top,
             top_sub: self.top_sub,
             left: self.left,
@@ -1198,6 +1446,8 @@ impl Editor {
         self.filename = d.filename;
         self.readonly = d.readonly;
         self.modified = d.modified;
+        self.on_disk = d.on_disk;
+        self.spares = d.spares;
         self.top = d.top;
         self.top_sub = d.top_sub;
         self.left = d.left;
@@ -1329,13 +1579,23 @@ impl Editor {
         self.load_active(d);
         self.mode = Mode::Normal;
         self.status = self.buffer_indicator().or(Some("opened".to_string()));
-        // A cross-file go-to-definition parked its target here: this is the one
-        // point where the requested file has become the active buffer, so the
-        // cursor can finally be placed. Taken (not peeked) so an ordinary later
-        // `:e` can never inherit a stale jump.
-        if let Some((line, col)) = self.pending_jump.take() {
-            self.text.set_cursor(line, col);
-        }
+        self.land();
+    }
+
+    /// The active buffer has the `text` that was read from its file, which was `s` before the
+    /// first byte.
+    pub fn mark_from_disk(&mut self, text: &str, s: Option<Stamp>) {
+        self.on_disk = Some(Known::of(text, s));
+    }
+
+    /// Put what the file holds in the place of the buffer's text (`:e!`). `u` brings the text back.
+    pub fn reload(&mut self, content: &str, s: Option<Stamp>) {
+        self.text.replace_content(content);
+        self.carets.clear();
+        self.anchor = None;
+        self.modified = false;
+        self.mark_from_disk(content, s);
+        self.status = Some("read again".to_string());
     }
 
     /// Open the built-in manual in a read-only scratch buffer (`:help`). Always
@@ -1419,6 +1679,11 @@ impl Editor {
     /// Set the transient status message (the binary reports errors here).
     pub fn set_status(&mut self, msg: String) {
         self.status = Some(msg);
+    }
+
+    /// Put more words behind the ones that are there.
+    pub fn add_status(&mut self, more: &str) {
+        self.status.get_or_insert_with(String::new).push_str(more);
     }
 
     /// Adjust the scroll anchor so the cursor stays within a `height`-row
@@ -2478,16 +2743,13 @@ impl Editor {
                 if self.readonly {
                     self.status = Some("read-only".to_string());
                 } else {
-                    self.request = Some(Request::Save(None));
+                    self.request = Some(Request::Save {
+                        to: None,
+                        over: false,
+                    });
                 }
             }
-            MenuAction::Quit => {
-                if self.modified {
-                    self.status = Some("unsaved changes (:q! to discard)".to_string());
-                } else {
-                    self.quit = true;
-                }
-            }
+            MenuAction::Quit => self.try_quit(),
             MenuAction::DebugSubmenu => {
                 // The panel toggles only make sense with a live dashboard.
                 if self.debugging() {
@@ -2569,7 +2831,7 @@ impl Editor {
             }
             KeyCode::Enter => {
                 if let Some(name) = self.file_picker_filtered().into_iter().nth(sel) {
-                    self.request = Some(Request::Open(name)); // opens in a new buffer
+                    self.visit(name);
                 }
                 self.mode = Mode::Normal;
                 return;
@@ -2616,31 +2878,42 @@ impl Editor {
             None => (cmd, ""),
         };
         match verb {
-            "w" if self.readonly => self.status = Some("read-only".to_string()),
-            "w" => self.request = Some(Request::Save(opt(arg))),
-            "wq" if self.readonly => self.status = Some("read-only".to_string()),
-            "wq" => {
-                self.request = Some(Request::Save(opt(arg)));
-                self.quit = true;
+            "w" | "w!" if self.readonly => self.status = Some("read-only".to_string()),
+            "w!" => {
+                self.request = Some(Request::Save {
+                    to: opt(arg),
+                    over: true,
+                })
             }
-            "q" => {
-                if self.modified {
-                    self.status = Some("unsaved changes (:q! to discard)".to_string());
-                } else {
-                    self.quit = true;
-                }
+            "w" => {
+                self.request = Some(Request::Save {
+                    to: opt(arg),
+                    over: false,
+                })
             }
-            "q!" => self.quit = true,
+            "wq" | "wq!" if self.readonly => self.status = Some("read-only".to_string()),
+            "wq" | "wq!" => {
+                self.request = Some(Request::Save {
+                    to: opt(arg),
+                    over: verb == "wq!",
+                });
+                self.leaving = true;
+            }
+            "q" | "qa" => self.try_quit(),
+            "q!" => self.quit_discarding(),
+            "qa!" => self.quit = true,
             "e" if arg.is_empty() => self.status = Some(":e needs a filename".to_string()),
-            "e" => {
-                if self.modified {
-                    self.status = Some("unsaved changes (:w first, or :e!)".to_string());
-                } else {
-                    self.request = Some(Request::Open(arg.to_string()));
-                }
+            "e" if self.modified => {
+                self.status = Some("unsaved changes (:w first, or :e!)".to_string());
             }
-            "e!" if arg.is_empty() => self.status = Some(":e! needs a filename".to_string()),
-            "e!" => self.request = Some(Request::Open(arg.to_string())),
+            "e!" if arg.is_empty() => match self.filename.clone() {
+                Some(own) => self.request = Some(Request::Reload(own)),
+                None => self.status = Some(":e! needs a filename".to_string()),
+            },
+            "e" | "e!" if self.filename.as_deref() == Some(arg) => {
+                self.request = Some(Request::Reload(arg.to_string()));
+            }
+            "e" | "e!" => self.visit(arg.to_string()),
             "bn" => self.next_buffer(),
             "bp" => self.prev_buffer(),
             "bd" => self.close_buffer(false),
@@ -2894,9 +3167,13 @@ const COMMANDS: &[(&str, &str)] = &[
     ("w", "write the buffer (:w <name> to save-as)"),
     ("wq", "write the buffer and quit"),
     ("q", "quit (blocked if there are unsaved changes)"),
-    ("q!", "quit, discarding unsaved changes"),
+    ("q!", "quit, discarding the unsaved changes of this buffer"),
+    ("qa!", "quit, discarding every unsaved change"),
     ("e", "open a file in a new buffer (:e <name>)"),
-    ("e!", "open a file, discarding unsaved changes"),
+    (
+        "e!",
+        "read this file again, or open another beside unsaved changes",
+    ),
     ("bn", "next buffer"),
     ("bp", "previous buffer"),
     ("bd", "close the current buffer"),
@@ -2988,12 +3265,21 @@ Space then c) to return to your work.
 
   COMMAND  (press :, type the command, Enter to run)
     :w [name]   write the buffer (:w name = save-as)
+    :w! [name]  the same, over a file nora has not read
     :wq         write and quit         :q   quit (warns if unsaved)
-    :q!         quit, discarding unsaved changes
-    :e <name>   open a file in a new buffer    :e! discard + open
+    :q!         quit, discarding this buffer's unsaved changes
+    :qa!        quit, discarding those of every buffer
+    :e <name>   open a file in a new buffer, or go to the one it is in
+    :e! [name]  the same beside unsaved changes; no name: read this file again
     :bn  :bp    next / previous buffer
     :bd  :bd!   close the buffer ( ! discards unsaved changes )
     :help       open this manual
+
+  A SAVE THAT BROKE OFF
+    Beside NAME there can be a copy, and nora says so when you open NAME:
+      NAME.nora-save   the text of a save that did not end
+      NAME.nora-kept   an unsaved text whose terminal went away
+    To take it back:  nora NAME.nora-save  and then  :w! NAME
 
   THE Space MENU  (press Space, then one key)
     y  copy to the session clipboard      p  paste the session clipboard
@@ -3115,6 +3401,7 @@ fn itoa(mut n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::save::{Digest, Found};
     use kaua::event::KeyEvent;
 
     fn ch(c: char) -> KeyEvent {
@@ -3223,7 +3510,13 @@ mod tests {
         let mut ed = Editor::new(Some("/f".to_string()), "x", false);
         type_str(&mut ed, ":w");
         ed.handle_key(code(KeyCode::Enter));
-        assert_eq!(ed.take_request(), Some(Request::Save(None)));
+        assert_eq!(
+            ed.take_request(),
+            Some(Request::Save {
+                to: None,
+                over: false
+            })
+        );
         assert_eq!(ed.mode, Mode::Normal);
     }
 
@@ -3234,7 +3527,10 @@ mod tests {
         ed.handle_key(code(KeyCode::Enter));
         assert_eq!(
             ed.take_request(),
-            Some(Request::Save(Some("out.txt".to_string())))
+            Some(Request::Save {
+                to: Some("out.txt".to_string()),
+                over: false
+            })
         );
     }
 
@@ -3257,7 +3553,457 @@ mod tests {
         let mut ed = Editor::new(Some("/f".to_string()), "x", false);
         type_str(&mut ed, ":wq");
         ed.handle_key(code(KeyCode::Enter));
-        assert_eq!(ed.take_request(), Some(Request::Save(None)));
+        assert_eq!(
+            ed.take_request(),
+            Some(Request::Save {
+                to: None,
+                over: false
+            })
+        );
+        assert!(!ed.quit); // not before the save is done
+        ed.mark_saved("/f".to_string(), "x", None);
+        assert!(ed.quit);
+    }
+
+    #[test]
+    fn a_wq_whose_save_fails_stays() {
+        let mut ed = Editor::new(Some("/f".to_string()), "x", false);
+        type_str(&mut ed, ":wq");
+        ed.handle_key(code(KeyCode::Enter));
+        ed.take_request();
+        ed.save_failed("/f", "/f: permission denied".to_string(), None, None);
+        assert!(!ed.quit);
+        assert_eq!(ed.status.as_deref(), Some("/f: permission denied"));
+        type_str(&mut ed, ":q");
+        ed.handle_key(code(KeyCode::Enter));
+        assert!(!ed.quit); // the text is nowhere yet
+        // A later save is a save, not the rest of that `:wq`.
+        type_str(&mut ed, ":w g");
+        ed.handle_key(code(KeyCode::Enter));
+        ed.mark_saved("g".to_string(), "x", None);
+        assert!(!ed.quit);
+    }
+
+    fn command(ed: &mut Editor, line: &str) {
+        type_str(ed, line);
+        ed.handle_key(code(KeyCode::Enter));
+    }
+
+    #[test]
+    fn a_quit_that_discards_gives_up_one_buffer() {
+        let mut ed = changed_behind();
+        ed.modified = true;
+        command(&mut ed, ":q");
+        assert_eq!(
+            ed.status.as_deref(),
+            Some("unsaved changes in b (:q! to discard)")
+        );
+        command(&mut ed, ":q!");
+        assert!(!ed.quit);
+        assert_eq!((ed.filename.as_deref(), ed.buffer_count()), (Some("a"), 1));
+        assert_eq!(
+            ed.status.as_deref(),
+            Some("unsaved changes in a (:q! to discard)")
+        );
+        command(&mut ed, ":q!");
+        assert!(ed.quit);
+        let mut ed = changed_behind();
+        command(&mut ed, ":qa!");
+        assert!(ed.quit);
+    }
+
+    /// Names that lead to a file, and the content that every one of them has.
+    struct See<'a>(&'a dyn Fn(&str) -> Option<Stamp>, Option<&'a str>);
+    impl Sight for See<'_> {
+        fn at(&self, path: &str) -> Option<Stamp> {
+            (self.0)(path)
+        }
+        fn text(&self, _: &str) -> Option<Digest> {
+            self.1.map(|t| Digest::of(t.as_bytes()))
+        }
+        fn copy(&self, _: &str) -> Found {
+            Found::Nothing
+        }
+    }
+    const NOWHERE: &dyn Sight = &See(&|_| None, None);
+
+    /// The file `path` with its content number `vers`.
+    fn stamp(path: u64, vers: u32) -> Option<Stamp> {
+        Some(Stamp {
+            dev: 1,
+            path,
+            vers,
+            len: 0,
+            mtime: 0,
+        })
+    }
+
+    /// Whether a plain `:w` to `path` goes through, and the words if not.
+    fn plain(ed: &Editor, path: &str, there: Option<Stamp>, sight: &dyn Sight) -> String {
+        let got = ed.may_replace(path, there, false, sight);
+        assert!(!got.is_ok() || ed.may_replace(path, there, true, sight).is_ok());
+        got.err().unwrap_or("goes".to_string())
+    }
+
+    const CHANGED: &str = "changed on the disk (:w! replaces, :e! rereads)";
+    const EXISTS: &str = "the file exists (:w! replaces, :e! rereads)";
+
+    #[test]
+    fn a_plain_save_replaces_only_what_the_text_came_from() {
+        let mut ed = Editor::new(Some("a".to_string()), "", false);
+        // Not there when it was opened.
+        assert_eq!(plain(&ed, "a", stamp(7, 1), NOWHERE), EXISTS);
+        assert_eq!(plain(&ed, "a", None, NOWHERE), EXISTS);
+        assert_eq!(ed.may_replace("a", stamp(7, 1), true, NOWHERE), Ok(()));
+        ed.mark_saved("a".to_string(), "a's", stamp(7, 1));
+        assert_eq!(plain(&ed, "a", stamp(7, 1), NOWHERE), "goes");
+        assert_eq!(plain(&ed, "a", stamp(7, 2), NOWHERE), CHANGED);
+        assert_eq!(ed.may_replace("a", stamp(7, 2), true, NOWHERE), Ok(()));
+        assert_eq!(plain(&ed, "a", stamp(8, 1), NOWHERE), CHANGED);
+        ed.open_buffer(Some("b".to_string()), "b's");
+        assert_eq!(plain(&ed, "b", stamp(8, 1), NOWHERE), EXISTS);
+        ed.mark_from_disk("b's", stamp(8, 1));
+        assert_eq!(plain(&ed, "b", stamp(8, 1), NOWHERE), "goes");
+        // The other buffer's file, by its name, by another one, and by force.
+        let sight = &See(&|n| stamp(if n == "a" { 7 } else { 8 }, 9), None);
+        for over in [false, true] {
+            let held = Err("open in another buffer (:e! a shows it)".to_string());
+            assert_eq!(ed.may_replace("a", None, over, NOWHERE), held);
+            assert_eq!(ed.may_replace("./a", stamp(7, 3), over, sight), held);
+        }
+        command(&mut ed, ":e! a");
+        assert_eq!(
+            (ed.take_request(), ed.filename.as_deref()),
+            (None, Some("a"))
+        );
+        assert_eq!(plain(&ed, "a", stamp(7, 1), NOWHERE), "goes");
+        // What a save that broke off left there is its own to write over.
+        ed.save_failed("a", "why".to_string(), stamp(7, 4), None);
+        assert_eq!(plain(&ed, "a", stamp(7, 4), NOWHERE), "goes");
+        assert_eq!(plain(&ed, "a", stamp(7, 5), NOWHERE), CHANGED);
+        assert_eq!(
+            plain(&ed, "a", stamp(7, 5), &See(&|_| None, Some("a's"))),
+            CHANGED
+        );
+        for (line, over) in [(":w c", false), (":w! c", true)] {
+            command(&mut ed, line);
+            assert_eq!(
+                ed.take_request(),
+                Some(Request::Save {
+                    to: Some("c".to_string()),
+                    over
+                })
+            );
+        }
+        command(&mut ed, ":wq!");
+        assert_eq!(
+            ed.take_request(),
+            Some(Request::Save {
+                to: None,
+                over: true
+            })
+        );
+        assert!(!ed.quit);
+    }
+
+    #[test]
+    fn an_advice_is_a_command_for_the_file_that_it_is_about() {
+        let mut ed = Editor::new(Some("a".to_string()), "a's", false);
+        ed.mark_from_disk("a's", stamp(7, 1));
+        let words = plain(&ed, "b", stamp(8, 1), NOWHERE);
+        assert_eq!(words, "the file exists (:w! b replaces it)");
+        // The same file, changed, by another name.
+        let words = plain(&ed, "./a", stamp(7, 2), NOWHERE);
+        assert_eq!(words, "changed on the disk (:w! ./a replaces it)");
+        let long = "/home/michael/work";
+        let words = plain(&ed, long, stamp(8, 1), NOWHERE);
+        assert_eq!(
+            words,
+            "the file exists (:w! /home/michael/work replaces it)"
+        );
+        ed.open_buffer(Some(long.to_string()), "");
+        ed.prev_buffer();
+        assert_eq!(
+            plain(&ed, long, None, NOWHERE),
+            "open in another buffer (:e! /home/michael/work shows it)"
+        );
+        // The file of the buffer itself is what a command without a name takes.
+        for (line, want) in [
+            (
+                ":w!",
+                Request::Save {
+                    to: None,
+                    over: true,
+                },
+            ),
+            (":e!", Request::Reload("a".to_string())),
+        ] {
+            command(&mut ed, line);
+            assert_eq!(ed.take_request(), Some(want));
+        }
+        let mut ed = Editor::new(None, "", false);
+        command(&mut ed, ":e!");
+        assert_eq!(ed.take_request(), None);
+        assert_eq!(ed.status.as_deref(), Some(":e! needs a filename"));
+    }
+
+    #[test]
+    fn a_file_with_the_same_text_has_not_changed() {
+        let mut ed = Editor::new(Some("a".to_string()), "a's", false);
+        ed.mark_from_disk("a's", stamp(7, 1));
+        let same = &See(&|_| None, Some("a's"));
+        let other = &See(&|_| None, Some("a'z"));
+        // A chmod or a new link; a checkout that brought the text back; a server without stat.
+        for there in [stamp(7, 2), stamp(9, 1), None] {
+            assert_eq!(plain(&ed, "a", there, same), "goes");
+            assert_eq!(plain(&ed, "a", there, other), CHANGED);
+        }
+        assert_eq!(plain(&ed, "./a", stamp(7, 2), same), "goes");
+        // The text of another file is not this one's to replace, whatever it is.
+        assert!(plain(&ed, "b", stamp(8, 1), same).contains(":w! b "));
+        ed.mark_saved("a".to_string(), "a'z", None);
+        assert_eq!(plain(&ed, "a", None, other), "goes");
+        assert_eq!(plain(&ed, "a", None, same), CHANGED);
+        // Without a version two changes in one second have one stamp.
+        ed.mark_from_disk("a's", stamp(7, 0));
+        assert_eq!(plain(&ed, "a", stamp(7, 0), other), CHANGED);
+        assert_eq!(plain(&ed, "a", stamp(7, 0), same), "goes");
+        assert_eq!(plain(&ed, "a", stamp(7, 0), NOWHERE), "goes");
+        assert_eq!(plain(&ed, "a", stamp(7, 1), NOWHERE), CHANGED);
+    }
+
+    #[test]
+    fn one_file_has_one_buffer() {
+        let mut ed = changed_behind();
+        command(&mut ed, ":e a");
+        assert_eq!((ed.take_request(), ed.buffer_count()), (None, 2));
+        assert_eq!(
+            (ed.filename.as_deref(), ed.text.content().as_str()),
+            (Some("a"), "z")
+        );
+        // Its own file is read again only over a text that is saved, or by force.
+        command(&mut ed, ":e a");
+        assert_eq!(ed.take_request(), None);
+        command(&mut ed, ":e! a");
+        assert_eq!(ed.take_request(), Some(Request::Reload("a".to_string())));
+        ed.reload("new", stamp(7, 2));
+        assert_eq!((ed.text.content().as_str(), ed.modified), ("new", false));
+        assert_eq!(plain(&ed, "a", stamp(7, 2), NOWHERE), "goes");
+        ed.jump_to(Some("b".to_string()), 0, 2);
+        assert_eq!(
+            (ed.take_request(), ed.filename.as_deref()),
+            (None, Some("b"))
+        );
+        assert_eq!(ed.text.cursor(), (0, 2));
+    }
+
+    #[test]
+    fn one_file_has_one_buffer_under_any_name() {
+        let mut ed = changed_behind();
+        ed.mark_from_disk("b's", stamp(8, 1));
+        ed.prev_buffer();
+        ed.mark_from_disk("", stamp(7, 1));
+        ed.next_buffer();
+        // Another file has a's name, or none has; a new one has the number of the old.
+        for sight in [NOWHERE, &See(&|_| stamp(9, 1), None)] {
+            assert!(!ed.show_file("new", stamp(7, 6).unwrap(), sight));
+            assert_eq!(ed.may_replace("new", stamp(7, 6), true, sight), Ok(()));
+        }
+        let sight = &See(&|n| (n == "a").then(|| stamp(7, 5)).flatten(), None);
+        // A language server says the whole path, where the person typed a name.
+        ed.jump_to(Some("/d/a".to_string()), 0, 1);
+        assert_eq!(ed.take_request(), Some(Request::Open("/d/a".to_string())));
+        assert!(ed.show_file("/d/a", stamp(7, 5).unwrap(), sight));
+        assert_eq!((ed.filename.as_deref(), ed.buffer_count()), (Some("a"), 2));
+        assert_eq!(
+            (ed.text.content().as_str(), ed.text.cursor()),
+            ("z", (0, 1))
+        );
+        assert_eq!(ed.status.as_deref(), Some("a is open already"));
+        // It is the text of the content it was read from, and no newer one.
+        assert_eq!(plain(&ed, "a", stamp(7, 5), NOWHERE), CHANGED);
+        // The server of another buffer's file is not asked about a file that it cannot have.
+        let away = |s: Option<Stamp>| s.map(|s| Stamp { dev: 2, ..s });
+        ed.mark_from_disk("z", away(stamp(7, 5)));
+        ed.next_buffer();
+        let own = |n: &str| {
+            assert_ne!(n, "a");
+            stamp(8, 1)
+        };
+        let silent = &See(&own, None);
+        assert!(!ed.show_file("c", stamp(7, 5).unwrap(), silent));
+        assert_eq!(ed.may_replace("c", stamp(7, 5), true, silent), Ok(()));
+    }
+
+    #[test]
+    fn a_failed_save_leaves_a_text_that_is_unsaved() {
+        let mut ed = Editor::new(Some("a".to_string()), "the only copy", false);
+        ed.mark_from_disk("the only copy", stamp(7, 1));
+        command(&mut ed, ":w");
+        // The one that failed is not the text's own.
+        for now in [None, stamp(8, 1)] {
+            ed.save_failed("b", "not saved: b: no such file".to_string(), now, None);
+            assert!(!ed.modified);
+            assert_eq!(plain(&ed, "a", stamp(7, 1), NOWHERE), "goes");
+        }
+        let why = "not saved: ./a: no space left".to_string();
+        ed.save_failed("./a", why, stamp(7, 2), None);
+        assert_eq!(plain(&ed, "a", stamp(7, 2), NOWHERE), "goes");
+        assert!(ed.modified);
+        ed.modified = false;
+        ed.save_failed("a", "not saved: a: no space left".to_string(), None, None);
+        command(&mut ed, ":q");
+        assert!(!ed.quit);
+        let mut ed = Editor::new(Some("new".to_string()), "", false);
+        let why = "not saved: new: permission denied".to_string();
+        ed.save_failed("new", why, None, None);
+        command(&mut ed, ":q");
+        assert!(ed.quit); // there is no text
+    }
+
+    #[test]
+    fn a_buffer_remembers_its_copies() {
+        let spare = |name: &str, of: &str| Spare {
+            name: name.to_string(),
+            text: Digest::of(b"a's"),
+            of: of.to_string(),
+        };
+        let mut ed = Editor::new(Some("a".to_string()), "a's", false);
+        ed.mark_left(Left {
+            spares: vec![spare("a.nora-save", "a")],
+            other: Some("a.nora-kept".to_string()),
+        });
+        let words = "another text of a is in a.nora-kept";
+        assert_eq!(ed.status.as_deref(), Some(words));
+        let second = Some(spare("a.nora-save-2", "a"));
+        ed.save_failed("a", "why".to_string(), stamp(7, 2), second);
+        let of_c = spare("c.nora-save", "c");
+        ed.save_failed("c", "why".to_string(), stamp(9, 2), Some(of_c.clone()));
+        ed.open_buffer(Some("b".to_string()), "");
+        ed.mark_left(Left::default());
+        assert_eq!(ed.status.as_deref(), Some("[2/2]"));
+        assert!(ed.spares().is_empty());
+        ed.prev_buffer();
+        let of_a = [spare("a.nora-save", "a"), spare("a.nora-save-2", "a")];
+        assert_eq!((&ed.spares()[..2], ed.spares().len()), (&of_a[..], 3));
+        // The one of another file is still the only whole text of that one.
+        ed.drop_spares("a");
+        assert_eq!(ed.spares(), [of_c]);
+    }
+
+    #[test]
+    fn words_behind_a_save_hide_none_of_it() {
+        let mut ed = Editor::new(Some("/env/x.go".to_string()), "x", false);
+        ed.mark_taken("/env/x.go".to_string(), "x", None);
+        ed.add_status("; not formatted: why");
+        assert_eq!(
+            ed.status.as_deref(),
+            Some("\"/env/x.go\" 1B written, but to no disk; not formatted: why")
+        );
+    }
+
+    #[test]
+    fn a_late_definition_does_not_move_a_person_who_types() {
+        let mut ed = Editor::new(Some("a".to_string()), "one\ntwo", false);
+        for keys in [":w out", "i", "g"] {
+            type_str(&mut ed, keys);
+            ed.jump_to(Some("b".to_string()), 4, 0);
+            ed.jump_to(None, 1, 0);
+            assert_eq!(
+                (ed.take_request(), ed.text.cursor()),
+                (None, (0, 0)),
+                "{keys}"
+            );
+            assert_eq!(ed.status.as_deref(), Some("definition: a:2"), "{keys}");
+            ed.handle_key(code(KeyCode::Esc));
+        }
+        ed.jump_to(Some("b".to_string()), 4, 1);
+        assert_eq!(ed.take_request(), Some(Request::Open("b".to_string())));
+        ed.open_failed("b: permission denied".to_string());
+        ed.open_buffer(Some("c".to_string()), "1\n2\n3\n4\n5");
+        assert_eq!(ed.text.cursor(), (0, 0)); // not the place meant for b
+    }
+
+    #[test]
+    fn a_save_that_no_disk_has_keeps_the_editor() {
+        let mut ed = Editor::new(Some("/env/X".to_string()), "", false);
+        command(&mut ed, ":wq");
+        ed.mark_taken("/env/X".to_string(), "xxx", None);
+        assert!(!ed.quit);
+        assert_eq!(
+            ed.status.as_deref(),
+            Some("\"/env/X\" 3B written, but to no disk")
+        );
+        command(&mut ed, ":q");
+        assert!(ed.quit);
+    }
+
+    #[test]
+    fn what_is_unsaved_is_known_by_name_and_text() {
+        let mut ed = changed_behind();
+        assert_eq!(ed.unsaved(), [(Some("a".to_string()), "z".to_string())]);
+        ed.modified = true;
+        assert_eq!(ed.unsaved().len(), 2);
+        ed.mark_saved("b".to_string(), "xxx", None);
+        ed.prev_buffer();
+        ed.mark_saved("a".to_string(), "x", None);
+        assert!(ed.unsaved().is_empty());
+    }
+
+    #[test]
+    fn a_save_that_did_not_begin_changes_nothing() {
+        let mut ed = Editor::new(None, "", false);
+        type_str(&mut ed, ":wq");
+        ed.handle_key(code(KeyCode::Enter));
+        ed.save_refused("no file name".to_string());
+        assert_eq!(
+            (ed.quit, ed.modified, ed.status.as_deref()),
+            (false, false, Some("no file name"))
+        );
+        type_str(&mut ed, ":q");
+        ed.handle_key(code(KeyCode::Enter));
+        assert!(ed.quit);
+    }
+
+    /// Two buffers, of which the first is changed and out of sight.
+    fn changed_behind() -> Editor {
+        let mut ed = Editor::new(Some("a".to_string()), "", false);
+        ed.handle_key(ch('i'));
+        type_str(&mut ed, "z");
+        ed.handle_key(code(KeyCode::Esc));
+        ed.open_buffer(Some("b".to_string()), "b's");
+        assert!(!ed.modified);
+        ed
+    }
+
+    #[test]
+    fn a_quit_asks_about_every_buffer() {
+        for keys in [":q", " q"] {
+            let mut ed = changed_behind();
+            type_str(&mut ed, keys);
+            if keys == ":q" {
+                ed.handle_key(code(KeyCode::Enter));
+            }
+            assert!(!ed.quit, "{keys}");
+            assert_eq!((ed.filename.as_deref(), ed.text.content().as_str()), (Some("a"), "z"), "{keys}");
+            ed.mark_saved("a".to_string(), "x", None);
+            type_str(&mut ed, ":q");
+            ed.handle_key(code(KeyCode::Enter));
+            assert!(ed.quit, "{keys}");
+        }
+    }
+
+    #[test]
+    fn a_wq_saves_one_buffer_and_shows_the_other() {
+        let mut ed = changed_behind();
+        type_str(&mut ed, ":wq");
+        ed.handle_key(code(KeyCode::Enter));
+        ed.mark_saved("b".to_string(), "xxx", None);
+        assert!(!ed.quit);
+        assert_eq!(ed.filename.as_deref(), Some("a"));
+        type_str(&mut ed, ":wq");
+        ed.handle_key(code(KeyCode::Enter));
+        ed.mark_saved("a".to_string(), "x", None);
         assert!(ed.quit);
     }
 

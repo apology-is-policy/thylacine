@@ -63,7 +63,7 @@ hazards: [haz-budget-stored-not-derived]
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md", "docs/BEACON.md", "docs/KAUA-TERM.md", "docs/HALCYON-INSTRUMENT.md"]
 created: 2026-09-05
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## The session re-attaches after a compositor restart (December 15, votes M99 and M100, M86 d2)
 
@@ -1288,8 +1288,8 @@ specifies.
   so. An empty gallery opens nothing (`NO THEMES`).
 
   **The two seats are deliberately asymmetric.** The SESSION seat also persists
-  the pick -- `write_user_pick` does tmp -> `t_fsync` -> rename -> fsync into
-  `$HOME/lib/halcyon/theme` -- re-themes each tile's retained history in place
+  the pick -- `write_user_pick` puts it into `$HOME/lib/halcyon/theme` with
+  `fs::install` (a lost write leaves the old pick) -- re-themes each tile's retained history in place
   (`set_palette`) and queues an `Input::Palette` to its pts host, then re-publishes
   [[abi-halcyon-palette]] to `/env` for FUTURE spawns only (a running program is
   not reached). The CONSOLE seat has no user home, so it applies live and persists

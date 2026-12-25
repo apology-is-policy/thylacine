@@ -97,6 +97,7 @@ extern crate alloc;
 // + the DEK envelope + the BIP-39 codec + the recovery/passphrase wraps) lives
 // in the shared corvus-crypto lib (A-5c-b) so the host corvus-mint and corvus
 // produce byte-identical wraps. corvus supplies the RNG (ThylaRng) + the heap.
+use corvus::store::{self, opened, Kept, Opened, Owed, Unread};
 use corvus::{sessions, MAX_CONNS, MAX_USER_LEN, TOKEN_LEN};
 use corvus_crypto::*;
 
@@ -119,6 +120,8 @@ use libthyla_rs::notes::Notes;
 use libthyla_rs::poll::AsFd;
 use libthyla_rs::time::monotonic_ns;
 
+use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 // IM-3: the trusted-path composer (the provincia cell grid + its serial
@@ -480,6 +483,32 @@ unsafe fn user_states_init() {
     core::ptr::write(core::ptr::addr_of_mut!(USER_STATES), Some(Vec::new()));
 }
 
+// The users of identity.db whose wrap could not be read at the start. None of them can log in and
+// RECOVER alone finds them, yet they are users: their names stay taken, nobody is the first user
+// beside them, and identity.db keeps their records.
+static mut UNREAD_USERS: Vec<CorvusUserState> = Vec::new();
+
+unsafe fn unread_users() -> &'static [CorvusUserState] {
+    &*core::ptr::addr_of!(UNREAD_USERS)
+}
+
+// An unread user whose wrap has been written anew is a user like the others from now on. Nothing
+// happens to one who is.
+unsafe fn unread_user_is_back(user: &[u8]) {
+    let unread = &mut *core::ptr::addr_of_mut!(UNREAD_USERS);
+    let Some(i) = unread.iter().position(|u| u.user == user) else {
+        return;
+    };
+    if user_states_insert(unread[i].clone()) {
+        unread.remove(i);
+        user_dataset_register(user);
+        t_putstr(&format!(
+            "corvus: the user {} is back, by the recovery phrase\n",
+            shown(user)
+        ));
+    }
+}
+
 unsafe fn user_states_find(user: &[u8]) -> Option<CorvusUserState> {
     let states = (*core::ptr::addr_of!(USER_STATES)).as_ref()?;
     for s in states {
@@ -602,6 +631,14 @@ unsafe fn dataset_owner_register(dataset: &[u8], owner: &[u8]) -> bool {
     true
 }
 
+// A user owns the dataset users/<name>: WRAP and UNWRAP ask for it.
+unsafe fn user_dataset_register(user: &[u8]) {
+    let mut dataset = Vec::new();
+    dataset.extend_from_slice(b"users/");
+    dataset.extend_from_slice(user);
+    dataset_owner_register(&dataset, user);
+}
+
 // =============================================================================
 // RECOVER rate limit — in-memory, per-subject (A-5c). See RECOVER_FAIL_MAX.
 // =============================================================================
@@ -679,21 +716,44 @@ unsafe fn recover_fail_reset(subject: &[u8]) {
 // (encrypted keypair). The DB is rewritten atomically via the A-1.6 rename-swap
 // substrate; the wrap is write-once at USER_CREATE.
 
-const IDB: &[u8] = b"identity.db";
-const IDB_TMP: &[u8] = b"identity.db.tmp";
+// Every file of corvus's is shorter than this.
+const KEPT_MAX: usize = 256 * 1024;
+
+const IDB: Kept = Kept {
+    real: b"identity.db",
+    tmp: b"identity.db.tmp",
+    old: b"identity.db.old",
+};
 const USERS_DIR: &[u8] = b"users";
-const HYBRID: &[u8] = b"hybrid.corvus";
-const HYBRID_TMP: &[u8] = b"hybrid.corvus.tmp";
+const CAP_SMOKE: Kept = Kept {
+    real: b"cap-smoke",
+    tmp: b"cap-smoke.tmp",
+    old: b"cap-smoke.old",
+};
+const HYBRID: Kept = Kept {
+    real: b"hybrid.corvus",
+    tmp: b"hybrid.corvus.tmp",
+    old: b"hybrid.corvus.old",
+};
 // A-5c recovery keyslot, alongside hybrid.corvus under users/<name>/.
-const RECOVERY_FILE: &[u8] = b"recovery.corvus";
-const RECOVERY_TMP: &[u8] = b"recovery.corvus.tmp";
+const RECOVERY_FILE: Kept = Kept {
+    real: b"recovery.corvus",
+    tmp: b"recovery.corvus.tmp",
+    old: b"recovery.corvus.old",
+};
 // A-5c-b system identity, host-baked into corvus's root (NOT under users/): the
 // admin keypair wrapped under the system passphrase (system-wrap) and under a
 // recovery phrase (system-recovery-wrap). Read at boot; rolled by RECOVER(system).
-const SYSTEM_WRAP_FILE: &[u8] = b"system-wrap";
-const SYSTEM_WRAP_TMP: &[u8] = b"system-wrap.tmp";
-const SYSTEM_RECOVERY_FILE: &[u8] = b"system-recovery-wrap";
-const SYSTEM_RECOVERY_TMP: &[u8] = b"system-recovery-wrap.tmp";
+const SYSTEM_WRAP_FILE: Kept = Kept {
+    real: b"system-wrap",
+    tmp: b"system-wrap.tmp",
+    old: b"system-wrap.old",
+};
+const SYSTEM_RECOVERY_FILE: Kept = Kept {
+    real: b"system-recovery-wrap",
+    tmp: b"system-recovery-wrap.tmp",
+    old: b"system-recovery-wrap.old",
+};
 
 const FS_IO_CHUNK: usize = 2048; // bounded per-call read/write (<= SYS_RW_MAX)
 const IDENTITY_DB_MAX: usize = 256 * 1024; // read cap; ~36 KiB worst case at 256 users
@@ -765,9 +825,10 @@ unsafe fn identity_db_serialize() -> Vec<u8> {
     out.extend_from_slice(&CORVUS_MAGIC.to_le_bytes());
     out.extend_from_slice(&IDENTITY_DB_VERSION.to_le_bytes());
     out.extend_from_slice(&NEXT_AUTO_ID.to_le_bytes());
-    out.extend_from_slice(&(states.len() as u32).to_le_bytes());
+    let unread = unread_users();
+    out.extend_from_slice(&((states.len() + unread.len()) as u32).to_le_bytes());
     out.extend_from_slice(&(groups.len() as u32).to_le_bytes());
-    for s in states {
+    for s in states.iter().chain(unread) {
         out.extend_from_slice(&s.principal_id.to_le_bytes());
         out.extend_from_slice(&s.primary_gid.to_le_bytes());
         out.push(s.backend);
@@ -924,31 +985,43 @@ unsafe fn load_keypair_wrap(users_fd: i64, name: &[u8], rec: &mut CorvusUserStat
     if udir < 0 {
         return false;
     }
-    let wf = t_walk_open(udir, HYBRID.as_ptr(), HYBRID.len(), T_OREAD);
-    let _ = t_close(udir);
+    let wf = t_walk_open(udir, HYBRID.real.as_ptr(), HYBRID.real.len(), T_OREAD);
     if wf < 0 {
+        let _ = t_close(udir);
         return false;
     }
     let mut blob: Vec<u8> = Vec::new();
     let ok = read_to_end_fd(wf, &mut blob, TOTAL_LEN + 64);
     let _ = t_close(wf);
-    if !ok {
-        return false;
+    let loaded = ok && rec.fill_wrap_from_bytes(&blob);
+    if loaded {
+        store::forget(&mut At(udir), HYBRID);
+        if load_recovery_wrap(users_fd, name).is_some() {
+            store::forget(&mut At(udir), RECOVERY_FILE);
+        }
     }
-    rec.fill_wrap_from_bytes(&blob)
+    let _ = t_close(udir);
+    loaded
 }
 
 // Write the per-user keypair wrap (write-once, fsync'd) to
 // users/<name>/hybrid.corvus, creating the per-user dir if absent. A stale
 // orphan from a prior crashed create is unlinked first. Returns false on any
 // failure (caller aborts the create BEFORE committing identity.db; §16.6 step 1).
+// The file is not one of `Owed`: a debt is a user's, and no verb takes a user away.
 unsafe fn persist_keypair_wrap(users_fd: i64, name: &[u8], rec: &CorvusUserState) -> bool {
     let udir = mkdir_opath(users_fd, name);
     if udir < 0 {
         return false;
     }
-    let _ = t_unlink(udir, HYBRID.as_ptr(), HYBRID.len(), 0);
-    let wf = t_walk_create(udir, HYBRID.as_ptr(), HYBRID.len(), T_OWRITE, 0o600);
+    let _ = t_unlink(udir, HYBRID.real.as_ptr(), HYBRID.real.len(), 0);
+    let wf = t_walk_create(
+        udir,
+        HYBRID.real.as_ptr(),
+        HYBRID.real.len(),
+        T_OWRITE,
+        0o600,
+    );
     if wf < 0 {
         let _ = t_close(udir);
         return false;
@@ -982,8 +1055,19 @@ unsafe fn persist_recovery_wrap(users_fd: i64, name: &[u8], rw: &RecoveryWrap) -
     if udir < 0 {
         return false;
     }
-    let _ = t_unlink(udir, RECOVERY_FILE.as_ptr(), RECOVERY_FILE.len(), 0);
-    let wf = t_walk_create(udir, RECOVERY_FILE.as_ptr(), RECOVERY_FILE.len(), T_OWRITE, 0o600);
+    let _ = t_unlink(
+        udir,
+        RECOVERY_FILE.real.as_ptr(),
+        RECOVERY_FILE.real.len(),
+        0,
+    );
+    let wf = t_walk_create(
+        udir,
+        RECOVERY_FILE.real.as_ptr(),
+        RECOVERY_FILE.real.len(),
+        T_OWRITE,
+        0o600,
+    );
     if wf < 0 {
         let _ = t_close(udir);
         return false;
@@ -1006,7 +1090,12 @@ unsafe fn load_recovery_wrap(users_fd: i64, name: &[u8]) -> Option<RecoveryWrap>
     if udir < 0 {
         return None;
     }
-    let rf = t_walk_open(udir, RECOVERY_FILE.as_ptr(), RECOVERY_FILE.len(), T_OREAD);
+    let rf = t_walk_open(
+        udir,
+        RECOVERY_FILE.real.as_ptr(),
+        RECOVERY_FILE.real.len(),
+        T_OREAD,
+    );
     let _ = t_close(udir);
     if rf < 0 {
         return None;
@@ -1020,67 +1109,131 @@ unsafe fn load_recovery_wrap(users_fd: i64, name: &[u8]) -> Option<RecoveryWrap>
     RecoveryWrap::from_bytes(&blob)
 }
 
-// Atomic rename-swap of a per-user wrap file (RECOVER re-wrap of an EXISTING
-// hybrid.corvus / recovery.corvus): write tmp -> fsync(tmp) -> rename(tmp ->
-// real) -> fsync(dir). Atomicity matters here (unlike the write-once create
-// paths) because the old file must never be lost to a partial write -- both
-// keyslots wrap the same keypair, but a torn file would be unreadable. `udir`
-// is the caller-owned per-user O_PATH dir handle (not closed here).
-unsafe fn persist_wrap_swap(udir: i64, real: &[u8], tmp: &[u8], blob: &[u8]) -> bool {
-    let _ = t_unlink(udir, tmp.as_ptr(), tmp.len(), 0);
-    let tf = t_walk_create(udir, tmp.as_ptr(), tmp.len(), T_OWRITE, 0o600);
-    if tf < 0 {
-        return false;
+// A directory of corvus's by its handle, which is not opened and stays the caller's.
+struct At(i64);
+
+impl store::Dir for At {
+    fn read(&mut self, name: &[u8]) -> store::Read {
+        // SAFETY: the name is a live slice, and the handle a directory of corvus's.
+        match opened(unsafe { t_walk_open(self.0, name.as_ptr(), name.len(), T_OREAD) }) {
+            Opened::File(fd) => {
+                let mut content = Vec::new();
+                // SAFETY: the handle that was just opened, closed here and nowhere else.
+                let whole = unsafe {
+                    let whole = read_to_end_fd(fd, &mut content, KEPT_MAX);
+                    let _ = t_close(fd);
+                    whole
+                };
+                if whole {
+                    store::Read::Content(content)
+                } else {
+                    store::Read::Unreadable
+                }
+            }
+            Opened::Absent => store::Read::Absent,
+            Opened::Unknown => store::Read::Unreadable,
+        }
     }
-    let wrote = write_all_fd(tf, blob);
-    let synced = t_fsync(tf, 0) == 0;
-    let _ = t_close(tf);
-    if !wrote || !synced {
-        let _ = t_unlink(udir, tmp.as_ptr(), tmp.len(), 0);
-        return false;
+
+    fn write(&mut self, name: &[u8], content: &[u8]) -> bool {
+        // SAFETY: as in `read`.
+        unsafe {
+            let _ = t_unlink(self.0, name.as_ptr(), name.len(), 0);
+            let fd = t_walk_create(self.0, name.as_ptr(), name.len(), T_OWRITE, 0o600);
+            if fd < 0 {
+                return false;
+            }
+            let done = write_all_fd(fd, content) && t_fsync(fd, 0) == 0;
+            let _ = t_close(fd);
+            done
+        }
     }
-    if t_rename(udir, tmp.as_ptr(), tmp.len(), udir, real.as_ptr(), real.len()) != 0 {
-        let _ = t_unlink(udir, tmp.as_ptr(), tmp.len(), 0);
-        return false;
+
+    fn rename(&mut self, from: &[u8], to: &[u8]) -> bool {
+        // SAFETY: as in `read`.
+        unsafe {
+            t_rename(
+                self.0,
+                from.as_ptr(),
+                from.len(),
+                self.0,
+                to.as_ptr(),
+                to.len(),
+            ) == 0
+        }
     }
-    let _ = t_fsync(udir, 0);
-    true
+
+    fn unlink(&mut self, name: &[u8]) -> bool {
+        // SAFETY: as in `read`.
+        let rc = unsafe { t_unlink(self.0, name.as_ptr(), name.len(), 0) };
+        opened(rc) != Opened::Unknown || matches!(self.read(name), store::Read::Absent)
+    }
+
+    fn sync(&mut self) -> bool {
+        // SAFETY: a handle of corvus's.
+        unsafe { t_fsync(self.0, 0) == 0 }
+    }
 }
 
-// Atomic rewrite-swap of identity.db (§16.6 step 2): write tmp -> fsync(tmp) ->
-// rename(tmp -> real) -> fsync(dir). The rename is the atomic commit point; the
-// directory fsync (on the storage-cap fd, the dir handle) is the dirent-
-// durability barrier. Returns false on any failure (caller rolls back its
-// in-memory mutation). C-26 crash-safety: a crash before the rename leaves the
-// intact old DB + a partial tmp (unlinked at next boot); a crash at/after the
-// rename leaves a complete DB (rename is atomic).
+static mut OWED: Owed = Owed::new();
+
+// Run `f` on the directory of `user`'s files, or on corvus's own for nobody.
+unsafe fn in_dir<R>(user: &[u8], f: impl FnOnce(&mut At) -> R) -> Option<R> {
+    if user.is_empty() {
+        return Some(f(&mut At(STORAGE_ROOT_FD)));
+    }
+    let users = mkdir_opath(T_WALK_OPEN_FROM_ROOT, USERS_DIR);
+    if users < 0 {
+        return None;
+    }
+    let dir = mkdir_opath(users, user);
+    let _ = t_close(users);
+    if dir < 0 {
+        return None;
+    }
+    let r = f(&mut At(dir));
+    let _ = t_close(dir);
+    Some(r)
+}
+
+struct Here;
+
+impl store::Host for Here {
+    type Dir = At;
+    fn within<R>(&mut self, user: &[u8], f: impl FnOnce(&mut At) -> R) -> Option<R> {
+        // SAFETY: corvus has one thread, and `f` is over its own files.
+        unsafe { in_dir(user, f) }
+    }
+    fn now_ms(&mut self) -> u64 {
+        // SAFETY: as above.
+        monotonic_ns() / 1_000_000
+    }
+    fn say(&mut self, line: &str) {
+        t_putstr(&format!("corvus: {}\n", line));
+    }
+}
+
+unsafe fn owed() -> &'static mut Owed {
+    &mut *core::ptr::addr_of_mut!(OWED)
+}
+
+// Give a file of corvus's, or of `user`, a new content. True: it is saved. False: the change is
+// not made, and the caller takes its own part of it back.
+unsafe fn replace_file(user: &[u8], f: Kept, content: &[u8], unread: Unread) -> bool {
+    owed().replace(&mut Here, user, f, content, unread)
+}
+
+// A name as the console may have it: what a damaged file calls a name can hold anything.
+fn shown(name: &[u8]) -> String {
+    name.iter().map(|&b| if b.is_ascii_graphic() { b as char } else { '?' }).collect()
+}
+
+// Rewrite identity.db (§16.6 step 2), the commit point of every change of the tables. False: the
+// caller rolls back its in-memory mutation.
 unsafe fn identity_persist() -> bool {
     let blob = identity_db_serialize();
-    if blob.len() < IDENTITY_DB_HEADER_LEN {
-        return false; // uninitialized tables -- never on the live path
-    }
-    let _ = t_unlink(T_WALK_OPEN_FROM_ROOT, IDB_TMP.as_ptr(), IDB_TMP.len(), 0);
-    let tf = t_walk_create(T_WALK_OPEN_FROM_ROOT, IDB_TMP.as_ptr(), IDB_TMP.len(), T_OWRITE, 0o600);
-    if tf < 0 {
-        return false;
-    }
-    let wrote = write_all_fd(tf, &blob);
-    let synced = t_fsync(tf, 0) == 0;
-    let _ = t_close(tf);
-    if !wrote || !synced {
-        let _ = t_unlink(T_WALK_OPEN_FROM_ROOT, IDB_TMP.as_ptr(), IDB_TMP.len(), 0);
-        return false;
-    }
-    if t_rename(T_WALK_OPEN_FROM_ROOT, IDB_TMP.as_ptr(), IDB_TMP.len(),
-                T_WALK_OPEN_FROM_ROOT, IDB.as_ptr(), IDB.len()) != 0 {
-        let _ = t_unlink(T_WALK_OPEN_FROM_ROOT, IDB_TMP.as_ptr(), IDB_TMP.len(), 0);
-        return false;
-    }
-    // Dirent-durability barrier (best-effort): the rename already committed
-    // atomically; this hardens against power loss. fd 0 is the still-open R|W
-    // non-opened handle to corvus's root dir (SYS_CHROOT borrowed, not consumed).
-    let _ = t_fsync(STORAGE_ROOT_FD, 0);
-    true
+    // Shorter only with uninitialized tables -- never on the live path.
+    blob.len() >= IDENTITY_DB_HEADER_LEN && replace_file(b"", IDB, &blob, Unread::Stays)
 }
 
 // Boot-time load (§16.5). Returns false on a FATAL condition (present-but-
@@ -1094,15 +1247,19 @@ unsafe fn identity_load() -> bool {
         return false;
     }
 
-    // 2. Clean a stale tmp left by a crash between create-tmp and rename.
-    let _ = t_unlink(T_WALK_OPEN_FROM_ROOT, IDB_TMP.as_ptr(), IDB_TMP.len(), 0);
-
-    // 3. Open identity.db. Absent -> fresh install (empty DB; defaults stand).
-    let dbf = t_walk_open(T_WALK_OPEN_FROM_ROOT, IDB.as_ptr(), IDB.len(), T_OREAD);
-    if dbf < 0 {
-        let _ = t_close(users_fd);
-        return true;
-    }
+    // 2. Open identity.db. Absent -> fresh install (empty DB; defaults stand).
+    let dbf = match opened(t_walk_open(
+        T_WALK_OPEN_FROM_ROOT,
+        IDB.real.as_ptr(),
+        IDB.real.len(),
+        T_OREAD,
+    )) {
+        Opened::File(fd) => fd,
+        other => {
+            let _ = t_close(users_fd);
+            return other == Opened::Absent;
+        }
+    };
     let mut blob: Vec<u8> = Vec::new();
     let read_ok = read_to_end_fd(dbf, &mut blob, IDENTITY_DB_MAX);
     let _ = t_close(dbf);
@@ -1111,9 +1268,13 @@ unsafe fn identity_load() -> bool {
         return false; // present-but-unreadable/corrupt -> fail closed
     }
 
-    // 4. Fill each user's wrap from users/<name>/hybrid.corvus; drop a user
-    //    whose wrap is missing/corrupt (no usable secret). Re-register the
-    //    dataset-owner mapping so WRAP/UNWRAP work post-reboot.
+    // 3. What a crash in the middle of a save left beside it.
+    let _ = in_dir(b"", |d| store::forget(d, IDB));
+
+    // 4. Fill each user's wrap from users/<name>/hybrid.corvus; a user whose
+    //    wrap is missing/corrupt (no usable secret) leaves the live table for
+    //    UNREAD_USERS. Re-register the dataset-owner mapping so WRAP/UNWRAP
+    //    work post-reboot.
     let taken = (*core::ptr::addr_of_mut!(USER_STATES)).take();
     let states = match taken {
         Some(s) => s,
@@ -1123,26 +1284,26 @@ unsafe fn identity_load() -> bool {
         }
     };
     let mut keep: Vec<CorvusUserState> = Vec::new();
+    let mut unread: Vec<CorvusUserState> = Vec::new();
     for mut rec in states.into_iter() {
         let uname = rec.user.clone();
         if load_keypair_wrap(users_fd, &uname, &mut rec) {
-            let mut ds = Vec::new();
-            ds.extend_from_slice(b"users/");
-            ds.extend_from_slice(&uname);
-            dataset_owner_register(&ds, &uname);
+            user_dataset_register(&uname);
             keep.push(rec);
         } else {
-            t_putstr("corvus: identity load dropped a user (missing/corrupt wrap)\n");
+            t_putstr(&format!(
+                "corvus: the user {} is unread (missing/corrupt wrap); the record is kept\n",
+                shown(&uname)
+            ));
+            unread.push(rec);
         }
     }
-    let kept = keep.len();
+    let (kept, lost) = (keep.len(), unread.len());
     core::ptr::write(core::ptr::addr_of_mut!(USER_STATES), Some(keep));
+    *core::ptr::addr_of_mut!(UNREAD_USERS) = unread;
     let _ = t_close(users_fd);
 
-    t_putstr("corvus: identity.db loaded (");
-    let mut nbuf = [0u8; 12];
-    t_putstr(usize_dec(kept, &mut nbuf));
-    t_putstr(" users)\n");
+    t_putstr(&format!("corvus: identity.db loaded ({} users, {} unread)\n", kept, lost));
     true
 }
 
@@ -1184,7 +1345,7 @@ unsafe fn read_root_wrap_blob(name: &[u8]) -> Option<Vec<u8>> {
 // check (does the passphrase open system-wrap?) is deferred to ADMIN_ELEVATE,
 // because corvus does NOT know the system passphrase -- only the wrap.
 unsafe fn system_identity_load() -> bool {
-    let kw_blob = match read_root_wrap_blob(SYSTEM_WRAP_FILE) {
+    let kw_blob = match read_root_wrap_blob(SYSTEM_WRAP_FILE.real) {
         Some(b) => b,
         None => return false,
     };
@@ -1192,7 +1353,7 @@ unsafe fn system_identity_load() -> bool {
         Some(k) => k,
         None => return false,
     };
-    let rw_blob = match read_root_wrap_blob(SYSTEM_RECOVERY_FILE) {
+    let rw_blob = match read_root_wrap_blob(SYSTEM_RECOVERY_FILE.real) {
         Some(b) => b,
         None => return false,
     };
@@ -1202,6 +1363,10 @@ unsafe fn system_identity_load() -> bool {
     };
     core::ptr::write(core::ptr::addr_of_mut!(SYSTEM_KEYPAIR_WRAP), Some(kw));
     core::ptr::write(core::ptr::addr_of_mut!(SYSTEM_RECOVERY_WRAP), Some(rw));
+    let _ = in_dir(b"", |d| {
+        store::forget(d, SYSTEM_WRAP_FILE);
+        store::forget(d, SYSTEM_RECOVERY_FILE);
+    });
     true
 }
 
@@ -1361,8 +1526,11 @@ fn caps_tlv_encode(caps: u64, out: &mut Vec<u8>) {
 const SUBJECT_KIND_USER: u8 = 0;
 const SUBJECT_KIND_GROUP: u8 = 1;
 
-const CLEARANCE_DB: &[u8] = b"clearance.db";
-const CLEARANCE_DB_TMP: &[u8] = b"clearance.db.tmp";
+const CLEARANCE_DB: Kept = Kept {
+    real: b"clearance.db",
+    tmp: b"clearance.db.tmp",
+    old: b"clearance.db.old",
+};
 // IM-3: version 2 adds the KEY record kind (the per-(user, level) capability-
 // key verifier, IMPERIUM-DESIGN.md 11.5 / ratified F4). The writer emits v2;
 // the reader accepts v1 (eligibility records only) and v2. A v1 reader fails
@@ -1701,34 +1869,11 @@ unsafe fn clearance_db_parse(blob: &[u8]) -> bool {
     true
 }
 
-// Atomic rewrite-swap of clearance.db (mirrors identity_persist §16.6: write tmp
-// -> fsync -> rename -> fsync dir). Returns false on any failure; caller rolls
-// back its in-memory mutation.
+// Rewrite clearance.db, as identity_persist does identity.db. False: the caller rolls back its
+// in-memory mutation.
 unsafe fn clearance_persist() -> bool {
     let blob = clearance_db_serialize();
-    if blob.len() < CLEARANCE_DB_HEADER_LEN {
-        return false;
-    }
-    let _ = t_unlink(T_WALK_OPEN_FROM_ROOT, CLEARANCE_DB_TMP.as_ptr(), CLEARANCE_DB_TMP.len(), 0);
-    let tf = t_walk_create(T_WALK_OPEN_FROM_ROOT, CLEARANCE_DB_TMP.as_ptr(),
-                           CLEARANCE_DB_TMP.len(), T_OWRITE, 0o600);
-    if tf < 0 {
-        return false;
-    }
-    let wrote = write_all_fd(tf, &blob);
-    let synced = t_fsync(tf, 0) == 0;
-    let _ = t_close(tf);
-    if !wrote || !synced {
-        let _ = t_unlink(T_WALK_OPEN_FROM_ROOT, CLEARANCE_DB_TMP.as_ptr(), CLEARANCE_DB_TMP.len(), 0);
-        return false;
-    }
-    if t_rename(T_WALK_OPEN_FROM_ROOT, CLEARANCE_DB_TMP.as_ptr(), CLEARANCE_DB_TMP.len(),
-                T_WALK_OPEN_FROM_ROOT, CLEARANCE_DB.as_ptr(), CLEARANCE_DB.len()) != 0 {
-        let _ = t_unlink(T_WALK_OPEN_FROM_ROOT, CLEARANCE_DB_TMP.as_ptr(), CLEARANCE_DB_TMP.len(), 0);
-        return false;
-    }
-    let _ = t_fsync(STORAGE_ROOT_FD, 0);
-    true
+    blob.len() >= CLEARANCE_DB_HEADER_LEN && replace_file(b"", CLEARANCE_DB, &blob, Unread::Stays)
 }
 
 // Boot-time load (after identity_load, so user/group resolution works). Absent
@@ -1736,9 +1881,14 @@ unsafe fn clearance_persist() -> bool {
 // closed (an attacker who corrupts clearance.db must not erase eligibility
 // records by making the file unreadable -- corvus refuses to start).
 unsafe fn clearance_load() -> bool {
-    let _ = t_unlink(T_WALK_OPEN_FROM_ROOT, CLEARANCE_DB_TMP.as_ptr(), CLEARANCE_DB_TMP.len(), 0);
-    let dbf = t_walk_open(T_WALK_OPEN_FROM_ROOT, CLEARANCE_DB.as_ptr(), CLEARANCE_DB.len(), T_OREAD);
-    if dbf < 0 {
+    let rc = t_walk_open(
+        T_WALK_OPEN_FROM_ROOT,
+        CLEARANCE_DB.real.as_ptr(),
+        CLEARANCE_DB.real.len(),
+        T_OREAD,
+    );
+    let dbf = match opened(rc) {
+        Opened::File(fd) => fd,
         // Absent -> fresh install: the table is already the empty Vec from
         // clearance_init. The backfill MUST still run here (audit F3): an
         // absent clearance.db is EXACTLY the state a failed first seed leaves
@@ -1746,14 +1896,17 @@ unsafe fn clearance_load() -> bool {
         // early would make handle_user_create's "heals next boot" contract
         // false on the one path that cites it -- and would also strand a pool
         // restored from an identity.db with no clearance.db.
-        return clearance_backfill_jit();
-    }
+        Opened::Absent => return clearance_backfill_jit(),
+        // The backfill's save would write over what could not be read.
+        Opened::Unknown => return false,
+    };
     let mut blob: Vec<u8> = Vec::new();
     let read_ok = read_to_end_fd(dbf, &mut blob, CLEARANCE_DB_MAX);
     let _ = t_close(dbf);
     if !read_ok || !clearance_db_parse(&blob) {
         return false;
     }
+    let _ = in_dir(b"", |d| store::forget(d, CLEARANCE_DB));
     t_putstr("corvus: clearance.db loaded (");
     let mut nbuf = [0u8; 12];
     t_putstr(usize_dec(eligibility_count(), &mut nbuf));
@@ -2160,7 +2313,7 @@ unsafe fn handle_user_create(handle: i64, payload: &[u8], response: &mut Vec<u8>
     // holding CAP_HOSTOWNER). After the first user exists, every
     // USER_CREATE requires the peer to hold CAP_HOSTOWNER via fresh
     // SYS_SRV_PEER. Single-threaded corvus → no TOCTOU on the count.
-    if user_states_count() > 0 {
+    if user_states_count() + unread_users().len() > 0 {
         let caps = peer_live_caps(handle);
         if (caps & T_CAP_HOSTOWNER) == 0 {
             return stage_response(response, STATUS_PERMISSION_DENIED, &[]);
@@ -2242,10 +2395,10 @@ unsafe fn handle_user_create(handle: i64, payload: &[u8], response: &mut Vec<u8>
         }
     }
 
-    if user_states_find(user_slice).is_some() {
+    if user_states_find(user_slice).is_some() || unread_users().iter().any(|u| u.user == user_slice) {
         return stage_response(response, STATUS_PERMISSION_DENIED, &[]);
     }
-    if user_states_count() >= MAX_USERS {
+    if user_states_count() + unread_users().len() >= MAX_USERS {
         return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
     }
     // Cap the live group count before the UPG push below (RW-6 R3-F1, the a1b-F1
@@ -2385,10 +2538,7 @@ unsafe fn handle_user_create(handle: i64, payload: &[u8], response: &mut Vec<u8>
     // Register the dataset-owner mapping (users/<name> -> <name>) so
     // WRAP/UNWRAP gate correctly; done after the commit so a rolled-back create
     // leaves no stale owner.
-    let mut dataset = Vec::new();
-    dataset.extend_from_slice(b"users/");
-    dataset.extend_from_slice(&user_vec);
-    dataset_owner_register(&dataset, &user_vec);
+    user_dataset_register(&user_vec);
 
     // OK reply: principal_id u32 + primary_gid u32 + phrase_len u16 + phrase
     // (A-5c mandatory enrollment; the caller displays the phrase once).
@@ -2473,9 +2623,12 @@ unsafe fn handle_recover(
     }
     let new_passphrase = &payload[np_off..np_off + new_pass_len];
 
-    // The subject must exist. A nonexistent user fails cheap (no KDF, no rate-
-    // limit charge), so a name-probe cannot DoS or distinguish on cost.
-    let state = match user_states_find(user) {
+    // The subject must exist. One whose passphrase wrap could not be read does: the phrase opens
+    // the other wrap of the same keypair, and the wrap that was lost is written anew below. A
+    // nonexistent user fails cheap (no KDF, no rate-limit charge), so a name-probe cannot DoS or
+    // distinguish on cost.
+    let unread = || unread_users().iter().find(|u| u.user == user).cloned();
+    let state = match user_states_find(user).or_else(unread) {
         Some(s) => s,
         None => return stage_response(response, STATUS_BAD_AUTH, &[]),
     };
@@ -2483,6 +2636,11 @@ unsafe fn handle_recover(
     // Rate-limit the EXPENSIVE path BEFORE any KDF.
     if recover_fail_count(user) >= RECOVER_FAIL_MAX {
         return stage_response(response, STATUS_RATE_LIMITED, &[]);
+    }
+
+    // Of a wrap that is still to be put back the file holds the successor, whose phrase nobody has.
+    if !owed().settled(&mut Here, user, RECOVERY_FILE) {
+        return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
     }
 
     let users_fd = mkdir_opath(T_WALK_OPEN_FROM_ROOT, USERS_DIR);
@@ -2533,6 +2691,7 @@ unsafe fn handle_recover(
             return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
         }
     };
+    let old_hybrid_blob = state.to_bytes();
     let mut new_rec = state;
     new_rec.t_cost = ARGON2_T_COST;
     new_rec.m_cost_kib = ARGON2_M_COST_KIB;
@@ -2564,12 +2723,7 @@ unsafe fn handle_recover(
     wipe(&mut keypair);
     let new_recovery_blob = new_rw.to_bytes();
 
-    let udir = mkdir_opath(users_fd, user);
-    if udir < 0 {
-        wipe(&mut new_entropy);
-        let _ = t_close(users_fd);
-        return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
-    }
+    let _ = t_close(users_fd);
     // Commit order: hybrid.corvus (the passphrase reset, the user's primary
     // goal) FIRST, then recovery.corvus (the rolled phrase). Because BOTH
     // keyslots wrap the SAME keypair, no crash can strand the user: whichever
@@ -2578,14 +2732,17 @@ unsafe fn handle_recover(
     // OLD recovery phrase still valid (recovery.corvus untouched) -- the user can
     // log in and re-run recovery. We return a fresh phrase only once it is on
     // disk.
-    if !persist_wrap_swap(udir, HYBRID, HYBRID_TMP, &new_hybrid_blob) {
+    let known = match user_states_find(user) {
+        Some(_) => Unread::Is(&old_hybrid_blob),
+        None => Unread::Goes,
+    };
+    if !replace_file(user, HYBRID, &new_hybrid_blob, known) {
         wipe(&mut new_entropy);
-        let _ = t_close(udir);
-        let _ = t_close(users_fd);
         return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
     }
     // The passphrase wrap is committed; reflect it in the live table NOW so a
     // subsequent AUTH (new passphrase) works without a reboot.
+    unread_user_is_back(user);
     user_states_update_wrap(
         user,
         ARGON2_T_COST,
@@ -2596,19 +2753,17 @@ unsafe fn handle_recover(
         &kw.ciphertext,
         &kw.tag,
     );
-    if !persist_wrap_swap(udir, RECOVERY_FILE, RECOVERY_TMP, &new_recovery_blob) {
-        // Passphrase reset succeeded; the phrase roll did not. The OLD phrase is
-        // still valid (recovery.corvus untouched) -> no data loss, but we did not
-        // produce a durable fresh phrase, so report error rather than hand back a
-        // phrase that is not on disk.
+    if !replace_file(
+        user,
+        RECOVERY_FILE,
+        &new_recovery_blob,
+        Unread::Is(&rw.to_bytes()),
+    ) {
+        // The passphrase is reset, the phrase is not: the old one holds, as soon as its wrap is
+        // back at the latest (`OWED`). The new one is on no disk, so nobody is told it.
         wipe(&mut new_entropy);
-        let _ = t_close(udir);
-        let _ = t_close(users_fd);
         return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
     }
-    let _ = t_fsync(users_fd, 0);
-    let _ = t_close(udir);
-    let _ = t_close(users_fd);
 
     recover_fail_reset(user);
 
@@ -2756,8 +2911,12 @@ unsafe fn handle_recover_system(handle: i64, payload: &[u8], response: &mut Vec<
     // hold the SAME keypair, so a crash between leaves the new passphrase live AND
     // the OLD phrase still valid. The system wraps live at the chroot root; fd 0
     // (STORAGE_ROOT_FD) is the root dir handle, on which create/rename/fsync are
-    // all valid (the same handle identity_persist fsyncs).
-    if !persist_wrap_swap(STORAGE_ROOT_FD, SYSTEM_WRAP_FILE, SYSTEM_WRAP_TMP, &new_hybrid_blob) {
+    // all valid (as identity_persist uses it).
+    let old = (*core::ptr::addr_of!(SYSTEM_KEYPAIR_WRAP))
+        .as_ref()
+        .map(|w| w.to_bytes());
+    let known = old.as_ref().map_or(Unread::Goes, |w| Unread::Is(w));
+    if !replace_file(b"", SYSTEM_WRAP_FILE, &new_hybrid_blob, known) {
         wipe(&mut new_entropy);
         return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
     }
@@ -2766,8 +2925,11 @@ unsafe fn handle_recover_system(handle: i64, payload: &[u8], response: &mut Vec<
     // non-Drop POD (fixed arrays only), so overwriting via ptr::write leaks nothing.
     core::ptr::write(core::ptr::addr_of_mut!(SYSTEM_KEYPAIR_WRAP), Some(new_kw));
 
-    if !persist_wrap_swap(STORAGE_ROOT_FD, SYSTEM_RECOVERY_FILE, SYSTEM_RECOVERY_TMP,
-                          &new_recovery_blob) {
+    let old = (*core::ptr::addr_of!(SYSTEM_RECOVERY_WRAP))
+        .as_ref()
+        .map(|w| w.to_bytes());
+    let known = old.as_ref().map_or(Unread::Goes, |w| Unread::Is(w));
+    if !replace_file(b"", SYSTEM_RECOVERY_FILE, &new_recovery_blob, known) {
         // The passphrase reset committed; the phrase roll did not. The OLD phrase
         // is still valid (system-recovery-wrap untouched) -> no lockout, but we did
         // not produce a durable fresh phrase, so report error rather than hand back
@@ -2777,8 +2939,6 @@ unsafe fn handle_recover_system(handle: i64, payload: &[u8], response: &mut Vec<
     }
     // Reflect the rolled recovery wrap in the live static too.
     core::ptr::write(core::ptr::addr_of_mut!(SYSTEM_RECOVERY_WRAP), Some(new_rw));
-
-    let _ = t_fsync(STORAGE_ROOT_FD, 0);
 
     recover_fail_reset(subject);
 
@@ -5238,12 +5398,19 @@ unsafe fn srv_server_loop(listener: i64, notes: &Notes) -> i64 {
         }
 
         // IM-3: a pending imperium request bounds the wait at its expiry.
-        let timeout_ms = imperium_pending_remaining_ms().unwrap_or(-1);
+        // A file whose old content is not back bounds it at the next try.
+        let owed_ms = owed().wait_ms(monotonic_ns() / 1_000_000);
+        let timeout_ms = [imperium_pending_remaining_ms(), owed_ms.map(|ms| ms as i32)]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(-1);
         let rc = t_poll(pollfds.as_mut_ptr(), nfds, timeout_ms);
         if rc < 0 {
             t_putstr("corvus: t_poll failed\n");
             return -1;
         }
+        owed().retry(&mut Here);
 
         // IM-3: the `sak` note is handled AFTER the connections below, so a
         // request whose Twrite and the operator's BREAK land in the same poll
@@ -5402,32 +5569,24 @@ fn step_fail(step: u8, rc: i64) -> ! {
 // WITHIN the capability and that a path which exists ABOVE it (the
 // Stratum-root sentinel `/thylacine-version`) is unreachable -- i.e. the
 // chroot actually confines. Idempotent across reboots: on a persistent
-// pool the probe file survives, so a failed create (EEXIST) falls through
-// to read-verify the persisted content (which also proves persistence).
+// pool the probe file survives and is only read (which also proves
+// persistence); one that is absent, or that a power cut left without its
+// bytes, is written.
 unsafe fn corvus_cap_smoke() -> bool {
-    let name = b"cap-smoke";
+    let name = CAP_SMOKE.real;
     let payload = b"corvus-cap-v1";
 
-    let cf = t_walk_create(T_WALK_OPEN_FROM_ROOT, name.as_ptr(), name.len(), T_OWRITE, 0o600);
-    if cf >= 0 {
-        let w = t_write(cf, payload.as_ptr(), payload.len());
-        let _ = t_fsync(cf, 0);
-        let _ = t_close(cf);
-        if w != payload.len() as i64 {
+    let holds = || {
+        let rf = t_walk_open(T_WALK_OPEN_FROM_ROOT, name.as_ptr(), name.len(), T_OREAD);
+        if rf < 0 {
             return false;
         }
-    }
-    // else: the probe file already exists from a prior boot -- the
-    // capability persisted; fall through to read-verify it.
-
-    let rf = t_walk_open(T_WALK_OPEN_FROM_ROOT, name.as_ptr(), name.len(), T_OREAD);
-    if rf < 0 {
-        return false;
-    }
-    let mut buf = [0u8; 16];
-    let r = t_read(rf, buf.as_mut_ptr(), buf.len());
-    let _ = t_close(rf);
-    if r != payload.len() as i64 || buf[..payload.len()] != payload[..] {
+        let mut buf = [0u8; 16];
+        let r = t_read(rf, buf.as_mut_ptr(), buf.len());
+        let _ = t_close(rf);
+        r == payload.len() as i64 && buf[..payload.len()] == payload[..]
+    };
+    if !holds() && !(replace_file(b"", CAP_SMOKE, payload, Unread::Goes) && holds()) {
         return false;
     }
 

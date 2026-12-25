@@ -12,7 +12,7 @@ locks: []
 abis: []
 design: ["docs/reference/86-pouch-stratumd-boot.md (the 16c design section)"]
 created: 2026-08-02
-updated: 2026-12-21
+updated: 2026-12-24
 ---
 ## Session factory handoff
 
@@ -520,6 +520,13 @@ to `/`, so the services and sessions it starts from then on inherit the disk
 root; its post-pivot spawns name `/bin/<prog>`, which also resolves before the
 pivot. A pre-pivot probe therefore sees `/bin` as its working directory (the
 `coreutil-smoke` `pwd` leg).
+
+**A lean start provisions, and does not insist.** Without the probe ladder,
+`provision_dev_accounts` makes michael and cora on a fresh pool, and a failure there stops the
+start, for nobody could log in. On a pool in use the accounts are their owners': when michael
+does not log in with the default passphrase, or the system passphrase is not the default one, it
+says so, leaves the accounts as they are and goes on. Before, one damaged wrap or one changed
+passphrase stopped the machine for everybody. The ladder still insists (OPEN).
 
 **The resident services share a memory account (MM-1c, vote 58).** Joey makes it in `main`
 before its probes, and a failure is fatal. Corvus, ptyfs, diorama and the console renderer are
