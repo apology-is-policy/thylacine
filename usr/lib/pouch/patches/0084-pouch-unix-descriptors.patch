@@ -1493,16 +1493,33 @@ diff -ruN a/src/network/getsockname.c b/src/network/getsockname.c
 diff -ruN a/src/network/getsockopt.c b/src/network/getsockopt.c
 --- a/src/network/getsockopt.c
 +++ b/src/network/getsockopt.c
-@@ -13,24 +13,22 @@
-  * see docs/reference/78-pouch.md. POSIX programs get the strictly-
-  * better "kernel-stamped pid identity" through this ucred marshal.
+@@ -1,36 +1,25 @@
+-/* pouch — getsockopt(2) for AF_UNIX SOCK_STREAM (P6-pouch-sockets,
+- * sub-chunk 12). SO_PEERCRED maps onto SYS_srv_peer — Thylacine's
+- * kernel-stamped, unforgeable peer-identity primitive.
++/* pouch -- getsockopt(2). SO_PEERCRED is SYS_srv_peer, which the kernel stamps and no
++ * client can forge:
++ *   ucred.pid    the peer's stripes (truncated to pid_t)
++ *   ucred.uid    its principal
++ *   ucred.gid    its primary group
   *
-- * SO_PEERCRED on a NON-pouch fd (raw kernel handle, e.g. one returned
-- * by accept()) is also valid: the fd IS a SrvConn KObj_Spoor, and
-- * SYS_srv_peer works on it directly.
+- * The pouch ucred mapping:
+- *   ucred.pid    Thylacine peer stripes (truncated to pid_t)
+- *   ucred.uid    0 at v1.0 (Thylacine has no uid model; programs that
+- *                compare against getuid() see 0 == 0 ok)
+- *   ucred.gid    0 at v1.0 (same)
 + * It is the accepted end that says who the client is; the client's end does not say who
 + * serves (ENOPROTOOPT), and neither does an end of a socketpair(2).
   *
+- * The richer kernel-stamped fields (live caps, console bit, alive bit)
+- * are accessible to Thylacine-native code via the pouch native arm —
+- * see docs/reference/78-pouch.md. POSIX programs get the strictly-
+- * better "kernel-stamped pid identity" through this ucred marshal.
+- *
+- * SO_PEERCRED on a NON-pouch fd (raw kernel handle, e.g. one returned
+- * by accept()) is also valid: the fd IS a SrvConn KObj_Spoor, and
+- * SYS_srv_peer works on it directly.
+- *
 - * An AF_INET socket is a plain descriptor too (_pouch_net.h), and so is an end of a
 - * socketpair(2) (_pouch_pair.h). Other levels and options return ENOPROTOOPT.
 + * Every socket is a plain descriptor: _pouch_net.h and _pouch_pair.h. Other levels and
@@ -1523,7 +1540,7 @@ diff -ruN a/src/network/getsockopt.c b/src/network/getsockopt.c
  static int pair_option(int fd, int level, int optname, int *val)
  {
  	struct pouch_pair p;
-@@ -42,14 +40,16 @@
+@@ -42,14 +31,16 @@
  	case SO_DOMAIN:
  		*val = AF_UNIX;
  		return 0;
@@ -1542,7 +1559,7 @@ diff -ruN a/src/network/getsockopt.c b/src/network/getsockopt.c
  		*val = p.type == SOCK_STREAM ? POUCH_PAIR_STREAM_QUEUE
  		                             : POUCH_PAIR_PACKET_QUEUE;
  		return 0;
-@@ -132,10 +132,6 @@
+@@ -132,10 +123,6 @@
  	if (level != SOL_SOCKET || optname != SO_PEERCRED) {
  		int val;
  		struct pouch_conv v;
@@ -1553,7 +1570,7 @@ diff -ruN a/src/network/getsockopt.c b/src/network/getsockopt.c
  		int kind = __pouch_sock_kind(fd, &v);
  		if (kind < 0) return -1;
  		if (!optval || !optlen) {   /* SO_ERROR would tell the error to nobody */
-@@ -149,31 +145,12 @@
+@@ -149,31 +136,12 @@
  		*optlen = give;
  		return 0;
  	}
@@ -2549,11 +2566,13 @@ diff -ruN a/src/unistd/fsync.c b/src/unistd/fsync.c
   * A file that does not support synchronization answers EINVAL, as POSIX and
 - * Linux say: a pouch socket fd here, and a kernel handle whose Dev has no
 - * fsync (a pipe, the console), which the kernel answers EOPNOTSUPP. A handle
+- * without RIGHT_WRITE is EBADF from the kernel (POSIX allows fsync on a
+- * read-only descriptor; Thylacine does not), and a server error its errno. */
 + * Linux say: a handle whose Dev has no fsync (a pipe, a socket, the console),
 + * which the kernel answers EOPNOTSUPP. A socket nobody is joined to is EINVAL
-+ * too, though its descriptor has no right for it. Another handle
-  * without RIGHT_WRITE is EBADF from the kernel (POSIX allows fsync on a
-  * read-only descriptor; Thylacine does not), and a server error its errno. */
++ * too, though its descriptor has no right for it. A handle
++ * with neither the read nor the write right is EBADF from the kernel, and a
++ * server error its errno. */
 +#include <errno.h>
  #include <unistd.h>
  #include "syscall.h"

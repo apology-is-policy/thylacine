@@ -454,8 +454,8 @@ cache it, and nothing hot asks.
   `fread` followed by a scan, and checks VALUES, so a scan that "succeeds"
   on the wrong bytes still fails; it was measured RED on the 0002 backend
   (`n=1 w1=[]`) before 0035 was applied.
-- The stdio backends are fd CONSUMERS that issue raw syscalls, so the
-  socket tag reaches them ([[sub-pouch-net]], 0038).
+- The stdio backends are fd CONSUMERS that issue raw syscalls: a rule that a
+  public wrapper keeps for a descriptor does not reach them by itself.
 - The `sysconf` memory figures are pinned from the device side by
   `pouch-hello-malloc`, which re-reads `/ctl/memory` with a DIFFERENT
   parser (stdio) and requires `_SC_PHYS_PAGES` to equal the kernel's total

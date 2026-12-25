@@ -144,14 +144,13 @@ Sub-chunk 12 resolves this by adding a **byte transport mode** to the SrvConn (k
 
 The pouch-side translation table now reads:
 
-- `socket(AF_UNIX, SOCK_STREAM, 0)` → allocates a pouch-side userspace slot (a tagged fd with `POUCH_SOCK_TAG` = 0x40000000); no kernel call yet.
-- `bind(fd, path) + listen(fd, backlog)` → `SYS_POST_SERVICE_BYTE` for the service name derived from `path`; listen is a no-op pouch-side validation.
-- `accept(fd)` → `SYS_srv_accept` → a `SrvConn` server-endpoint Spoor handle (NOT pouch-tagged — server-side I/O bypasses the dispatch shim).
-- `connect(fd, path)` → `SYS_srv_connect(name, name_len, NULL, 0)` — byte mode skips the kernel 9P handshake.
-- `send / recv` → `write / read` on the connection handle (tagged-fd dispatch shim translates client-side, raw fast path server-side).
-- `getsockopt(SO_PEERCRED)` → `SYS_srv_peer`. **Strictly better than SO_PEERCRED**: the peer identity (`stripes`, `caps`, `console`, `alive`) is kernel-stamped and unforgeable. Marshaled into `struct ucred` for POSIX compat at v1.0; the native richer surface is reserved for Thylacine-native code. CLIENT-SIDE `SO_PEERCRED` returns `ENOTSOCK` at v1.0 (the kernel `SYS_SRV_PEER` gate is server-only — a kernel extension for client-side peer query is a v1.x item).
-
-- `socketpair(AF_UNIX, …)` → `SYS_HYPHA`, two plain descriptors with no slot (0073, 2026-12-22; `docs/BROWSER-IPC-DESIGN.md` section 11). `memfd_create` → `SYS_WATERHOLE`, and `MAP_SHARED` of one is the one shared file mapping there is.
+- `socket(AF_UNIX, SOCK_STREAM, 0)` → a descriptor that is nothing yet: one end of a hypha whose other end is closed, with the transfer right alone, so that it can be neither read nor written. The library keeps no table; what a socket is, the kernel's `fstat` says (0084, operator vote 219; until then a table of eight slots behind tagged numbers).
+- `bind(fd, path)` → `SYS_WALK_CREATE` of the name in `/srv` with the byte-stream mark, on a number of its own, then moved onto `fd` in one step (`SYS_HANDLE_DUP_TO` with `MOVE`). `listen` checks that it is bound.
+- `connect(fd, path)` → `SYS_open` of `/srv/<name>`, moved onto `fd` the same way. One component more names a file of a 9P service, and what comes back is that file.
+- `accept(fd)` → `SYS_srv_accept` → the `SrvConn` server endpoint. A listener can be asked not to wait (operator vote 222).
+- `send / recv`, `sendmsg / recvmsg` → `write / read` on the descriptor. `poll`, `select`, `dup`, `fcntl` and inheriting are the kernel's.
+- `getsockopt(SO_PEERCRED)` → `SYS_srv_peer`. **Strictly better than SO_PEERCRED**: the peer identity (`stripes`, `caps`, `console`, `alive`, principal and group) is kernel-stamped and unforgeable, and marshaled into `struct ucred`. The client's end answers `ENOPROTOOPT`: the kernel does not say who serves.
+- `socketpair(AF_UNIX, …)` → `SYS_HYPHA`, two descriptors (0073, 2026-12-22; `docs/BROWSER-IPC-DESIGN.md` section 11). `memfd_create` → `SYS_WATERHOLE`, and `MAP_SHARED` of one is the one shared file mapping there is.
 
 **The path↔service mapping**: a Unix-socket path *is* a filesystem path, and a `/srv` service *is* reachable in the filesystem at `/srv/<name>`. The clean mapping: an `AF_UNIX` socket bound at path `/srv/<name>` *is* the `/srv` service `<name>`. Unix sockets are not bolted on as a separate namespace — **they are the `/srv` filesystem**, which is the Plan-9-native answer. stratumd's listen paths are configuration; we point them at `/srv/...`. stratumd remains a 9P-mode service (`SYS_POST_SERVICE` = 26) — its users speak 9P over the SrvConn. Pouch sockets are a separate concern, riding the byte-mode path.
 

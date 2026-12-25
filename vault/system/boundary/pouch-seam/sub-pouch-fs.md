@@ -519,8 +519,8 @@ barrier, 1 for data only. Until 0051 both sat at the 0001 sentinel and
 answered `ENOSYS`, though the kernel had served the call since the
 FS-mutation work; SQLite's commit path fails on exactly that. A file that
 does not support synchronization answers `EINVAL`, as POSIX and Linux say: a
-pouch socket number (answered before the trap; a vacant slot `EBADF`), and a
-kernel handle whose Dev has no fsync slot (a pipe, the console), which the
+socket nobody is joined to, whose descriptor has no right for it, and a
+handle whose Dev has no fsync slot (a pipe, a socket, the console), which the
 kernel answers `EOPNOTSUPP` (`kernel/syscall.c`, `sys_fsync_for_proc`) and
 pouch maps. A handle syncs with either the read or the write right (vote M22),
 so a directory opened read-only does: SQLite syncs one so after it deletes a
@@ -552,15 +552,14 @@ pieces must answer `EAGAIN` and write nothing (`pouch-hello-fd`,
 `writev-atomic`). A write per piece lands the first piece and answers 2;
 the bytes read back would be the same either way.
 
-`lseek`, `pread` and `pwrite` on a pouch socket answer `ESPIPE` (a socket
-has no offset) instead of handing the kernel a number it never issued. A
+`lseek`, `pread` and `pwrite` on a socket, a pipe or a terminal answer
+`ESPIPE`: the kernel says "no offset" with a flat -1, and of a listener, which it
+does not know as a file, `EBADF` (`__pouch_at`, 0084). A
 negative `pread`/`pwrite` offset is `EINVAL` before the descriptor is looked
 at, the order Linux checks them in (the kernel answers `EINVAL` too, for its
-own handles). `fstat` of a socket answers a zeroed stat with
-`S_IFSOCK | 0777`, one link, the slot (plus one) as `st_ino`, and all bits
-set as `st_dev` -- a device number the kernel's counter (from 1, upward)
-never issues, so no file or pipe shares the `(st_dev, st_ino)` pair (static
-Devs have theirs from the same counter).
+own handles). `fstat` of a socket is the kernel's
+own: `S_IFSOCK`, with the device and the inode number of what it is
+([[sub-pouch-net]]).
 
 ### musl's raw opens (0060)
 
@@ -730,10 +729,6 @@ in-place translation pass.
 - **`fdopen(fd, "a")` cannot add `O_APPEND`** to a descriptor opened without
   it: the append is fixed in the server's open, so the stream writes at the
   descriptor's offset where Linux would append.
-- **A socket `accept()` returns is a kernel conn fd, not a pouch slot**, so
-  the socket answers above do not reach it: the kernel reports it
-  `S_IFREG`, and its seeks and positional I/O read as `EIO`. B-3k makes
-  sockets kernel descriptors.
 - **`O_DIRECTORY|O_NOFOLLOW` without `O_PATH` answers `ELOOP` for a final
   link**, where current Linux answers `ENOTDIR` (its directory check precedes
   the link refusal; the kernel refuses the link first). Robust callers take

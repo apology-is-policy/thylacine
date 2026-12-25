@@ -42,7 +42,7 @@ Generated — do not edit between the markers (`quaestor render`).
 | [[arc-vivarium]] | active | 2 |
 | [[arc-weft]] | active | 4 |
 
-## Open seams: 72
+## Open seams: 70
 
 - [[seam-242-selftest-nonfatal]] (sub-netd-nic)
 - [[seam-350-async-eagain]] (sub-kernel-ninep-client)
@@ -94,10 +94,8 @@ Generated — do not edit between the markers (`quaestor render`).
 - [[seam-pouch-errno-channel]] (sub-pouch-seam, sub-pouch-fs, sub-pouch-net)
 - [[seam-pouch-forkpty]] (sub-pouch-tty)
 - [[seam-pouch-process-shared]] (sub-pouch-thread)
-- [[seam-pouch-readyfd-aba]] (sub-pouch-net)
 - [[seam-pouch-sendmsg]] (sub-pouch-net)
 - [[seam-pouch-sigmask-per-thread]] (sub-pouch-signal)
-- [[seam-pouch-sock-single-user]] (sub-pouch-net)
 - [[seam-proc-find-no-refcount]] (sub-kernel-proc)
 - [[seam-proc-name-torn-read]] (sub-kernel-devproc, sub-kernel-devctl, sub-kernel-proc)
 - [[seam-proxy-coord-eof]] (sub-stratum-session)
@@ -121,10 +119,10 @@ Generated — do not edit between the markers (`quaestor render`).
 
 - 2026-12-25 [[chg-2026-12-25-a-limit-that-lets-go]] — Five wrong recovery phrases close a name for a minute
 - 2026-12-25 [[chg-2026-12-25-a-size-of-its-own]] — A program on a pts takes its size from that pts, and each screen keeps its own cursor
+- 2026-12-25 [[chg-2026-12-25-a-socket-is-a-descriptor]] — An AF_UNIX socket is a descriptor of the kernel's own
 - 2026-12-25 [[chg-2026-12-25-first-start]] — A copied system gets its owner at its first start
 - 2026-12-25 [[chg-2026-12-25-no-memory-is-said]] — Four answers that said something else than what had happened
 - 2026-12-25 [[chg-2026-12-25-one-note-ends-a-poll]] — One note can end a program's poll while the others keep their defaults, and prowl and quarry follow a resize with it
 - 2026-12-25 [[chg-2026-12-25-only-keys]] — The only keys to a home are not thrown away
 - 2026-12-25 [[chg-2026-12-25-saved-means-saved]] — What was not saved is said not to be saved: corvus, nora, and the programs that replace a file
-- 2026-12-25 [[chg-2026-12-25-the-end-of-the-machine]] — The kernel's half of switching off: CAP_POWER, /ctl/power and the end of every session
 <!-- generated:end -->
