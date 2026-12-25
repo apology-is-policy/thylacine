@@ -51,6 +51,12 @@ fn say(s: &str) {
     let _ = libthyla_rs::t_putstr(&t);
 }
 
+/// The name on a header, when it is a new one: only a capture shows it else.
+#[cfg(feature = "test-mode")]
+fn say_name(pane: u32, name: &str) {
+    say(&format!("halcyond: header of pane {} says {}", pane, name));
+}
+
 /// Read a pane-tree file to EOF. Reads until a zero-length return (never
 /// one `t_read`: a `layout` past one read's worth would silently drop the
 /// leaves after the cut -- the H-3b round F3), bounded by `READ_MAX`
@@ -459,6 +465,10 @@ impl ChromeSet {
                     t.key = w.key;
                     t.state = state;
                     t.count = w.count;
+                    #[cfg(feature = "test-mode")]
+                    if t.name != w.name {
+                        say_name(w.id, &w.name);
+                    }
                     t.name = w.name;
                     t.trail = w.trail;
                     t.meta = w.meta;
@@ -494,6 +504,8 @@ impl ChromeSet {
                 // its own left its events unread until a pane-tree RPC.
                 None => match Surface::chrome_on(&self.ring, w.id, w.w, w.h) {
                     Ok(surf) => {
+                        #[cfg(feature = "test-mode")]
+                        say_name(w.id, &w.name);
                         let mut t = Tile {
                             surf,
                             kind: w.kind,

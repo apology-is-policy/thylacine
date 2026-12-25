@@ -313,6 +313,11 @@ reached the shell and not the job.
 is inert while `job_control` is `None`, so the console path is unchanged by the
 existence of the other one.
 
+`run_program(env, argv)` is the way in for words that nobody typed (`ut --run`,
+[[sub-utopia-interactive]]): straight to `exec_external`, so that a program gets the
+raw mode, the group of its own and the messages of a typed command, and a function
+or a built-in of the same name is not looked at.
+
 The stop-aware wait returns the kernel's packed `wait(2)` word, and
 `jobs::status_of_packed` turns a reaped one into `$status`: the exit code for
 an exit, **128 + the signal** for a death by note or fault (gcpark-b,

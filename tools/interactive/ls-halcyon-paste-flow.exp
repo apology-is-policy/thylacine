@@ -90,7 +90,7 @@ proc new_shell {chord why} {
     global lc_cmd_timeout
     key $chord
     lc_within $lc_cmd_timeout {
-        -re {halcyond: session tile leaf=[0-9]+ spawned pid=[0-9]+[^\r\n]*/bin/ut} { lc_step "a new shell: $why" }
+        -re {halcyond: session tile leaf=[0-9]+ spawned pid=[0-9]+[^\r\n]*/bin/ut( --home [^ \r\n]+)?\r} { lc_step "a new shell: $why" }
         -re {tapestryd: chord new-tile refused[^\r\n]*} { lc_fail "the new tile was refused: $why" }
         -re {EXTINCTION:} { lc_extinction_fail $why }
         timeout { lc_fail "no new shell: $why" }
