@@ -17,6 +17,7 @@ code:
   - usr/halcyond/src/relink.rs
   - usr/halcyond/src/relayout.rs
   - usr/halcyond/src/relief.rs
+  - usr/halcyond/src/offers.rs
   - tools/interactive/ls-halcyon-relief.exp
   - usr/halcyond/src/rebinds.rs
   - usr/halcyond/src/lib.rs
@@ -229,29 +230,37 @@ rail keep the size they have and paint it again, and the compositor fits it into
 and is asked for again. A menu that cannot be made is tried once more after `drop_caches`.
 
 **The session answers a refusal** (`relief.rs`, SHARED-MEMORY-ACCOUNTING section 19). `Relief` keeps what was refused
-for each pane (`Ask`: an offer, a resume or a size, or a terminal to open), and says what to do: drop the caches once for each refusal
-(`drop_caches`: `GlyphSource::give_back`, then the heap's `trim`), read the account at 0, 10, 30, 70 ... 1270 ms, and
-ask again when there is room. After a first try it asks only when the account has taken less than at the last one, and
-once in a look. The looks begin again when the session's tiles, chrome and menus hold fewer pixels than before (`holds`,
+for each pane (`Ask`: an offer, a resume or a size, or a terminal to open), and says what to do: drop the caches once for each
+pane that begins to wait (`drop_caches`: `GlyphSource::give_back`, then the heap's `trim` if there is room to touch it anew), read the
+account at 0, 10, 30, 70 ... 1270 ms (`EventRing::figures`), and ask again when there is room. After a first try it asks only when the account
+has taken less than at the last one or has more room, and once in a look. The looks begin again when the session's tiles, chrome and menus hold fewer pixels than before (`holds`,
 summed before the looks and before each wait, so no path that frees them has to say so). After the last look nothing runs. The user is told
 once, after 70 ms: "No memory for this tile's display; switch away and back to retry". The layout is read first, since
 nothing tells a tile without pixels that it was hidden.
 
-`offer_stands` decides whether an offer outlives its refusal: `NoRoom` does, and `Map` for a size, which was accepted
-and only not mapped (`need` is 0 then). `Map` after a resume does not, since the compositor ended that offer. A size
+`own_room` is what the session keeps of its account's room whenever it asks for pixels: a byte for each pixel of the
+display, at least 2 MiB. `new_ring` gives it to each ring (`keep_free`), and the layout pass anew when the display changes. The heap is
+charged to the same account at first touch, and a touch past the limit ends the session.
+
+`offers::answer` says what a tile's answer to an offer comes to (`Answer`), and `Relief::came` and `asked` what follows,
+for an event and for a look. An offer outlives its refusal after `NoRoom`, and after `Map` for a size, which was accepted
+and only not mapped (a page of room is asked for then). `Map` after a resume ends it, as the compositor did. A size
 that a tile without pixels takes note of does not settle it: its resume is still on offer, the compositor makes no
-other, and `needs` has it asked for at the new size.
+other, and `needs` has it asked for at the new size. `Busy` on an event settles nothing for the same reason: it may be a size that
+another overtook, and what the tile waits for its pixels. `Busy` in a look does, since there it was the offer itself.
 
 A new terminal waits as `Ask::Open`, with nothing started and its pane empty. `open_tile` is called by `reconcile` the
 first time and by the looks after that; `reconcile` only corrects the size, and drops the ask when the pane is gone,
-filled or hidden. `ChromeSet::reconcile` makes no placard for such a pane (`opening`). When no look is left
-`refuse_tile` tells the user, closes the pane and puts it in `closed`. The same is done when the program cannot be
+filled or hidden. So the looks come behind it in the loop. `open_tile` reads the room before it mints the claim, which would
+reserve the pane and keep its workspace from vanishing. `ChromeSet::reconcile` makes no placard for such a pane (`opening`). When no look is left
+`refuse_tile` tells the user, closes the pane and puts it in `closed`, if the pane still gives a claim: it may have been
+filled, or be another program's. The session does not end with its last tile while `opening` names a pane. The same is done when the program cannot be
 started: there the pane goes with its surface, and the user was not told (S29-511).
 
 `leaf_size` is the size a terminal is made at: `geometry`, or for a pane that shows its placard `body_of_placard` of
 its `tagbar`, since the compositor carves no body there.
 
-Host tests: `relief::tests`, one of them over random histories of an account that several programs share. In a guest
+Host tests: `offers::tests` and `relief::tests`, one of them over random histories of an account that several programs share. In a guest
 `ls-halcyon-relief.exp` runs a session in an account that `capacity-probe under` narrows. Not run in a guest yet.
 
 ## Compositor gone: the console renderer re-attaches (December 15, M86 d)

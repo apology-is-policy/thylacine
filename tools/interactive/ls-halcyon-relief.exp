@@ -5,18 +5,25 @@
 #
 # `capacity-probe under` runs the session's compositor in an account of its own, from the
 # console's shell, and narrows it by lines on the console: `room N` leaves it N MiB above
-# what it has taken. A full tile at 1280x800 has three pictures, about 11 MiB.
+# what it has taken, and never less than that has here: a program over its limit is ended
+# at the next page it touches. A full tile at 1280x800 has three pictures, about 10 MiB, and the
+# session keeps 2 MiB for itself whenever it asks for one.
 #
 #   start:   workspace 1 holds what the session starts with, workspace 2 one full terminal.
 #   change:  with 4 MiB of room the workspaces are changed to and fro. The tile that comes is
 #            asked for before the one that goes has been given back, is refused, and has its
 #            pixels all the same. At least one refusal has to be seen, or this shows nothing.
-#   refused: with less room than any tile needs, the user is told, and nothing comes. With the
-#            limit gone, to leave the workspace and to come back brings the pixels.
+#   refused: from a workspace that has only the probe's own window, which the session does not
+#            pay for, to one whose tiles there is no room for. The user is told, and nothing comes.
+#   again:   two terminals are asked for beside the tile that waits, and given up. Its pane has
+#            changed its size four times since, and it has its pixels all the same once there is
+#            room, without being left.
 #   open:    a terminal there is no memory for is not opened, the user is told, and the next
 #            one opens once there is room, at the size of its pane from the start.
 #   empty:   what an empty pane shows is as large as the terminal that opens there. With room
 #            for one of the two the terminal waits, and opens when that has gone.
+#   last:    the last terminal ends while another waits to open. What it held is what the other
+#            waited for, so the session goes on with that one, and ends with it.
 #
 # Needs the gate image (`tools/build.sh kernel --config ci`), whose login starts the shell.
 set ::env(THYLACINE_ACCEL) hvf
@@ -27,6 +34,24 @@ set qmp [lc_qmp_sock]
 proc key {chord} {
     global repo qmp
     if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp -k $chord} e]} { lc_fail $e }
+}
+# Text for the focused tile, behind a chord if one is given and with nothing between the two.
+proc typed {text {chord ""}} {
+    global repo qmp
+    set first [expr {$chord eq "" ? {} : [list -c $chord]}]
+    if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp {*}$first $text} e]} { lc_fail $e }
+}
+# A window of the probe's own, `open` or `closed`.
+proc window {state} {
+    set line [expr {$state eq "open" ? "window" : "no window"}]
+    lc_raw_send "$line\r" "the probe's window: $state"
+    lc_within 20 {
+        -re "capacity-probe: under window: $state" {}
+        -re {capacity-probe: FAIL[^\r\n]*[\r\n]} { lc_fail "window $state: [string trim $expect_out(0,string)]" }
+        -re {EXTINCTION:} { lc_extinction_fail "window $state" }
+        timeout { lc_fail "the probe's window was not $state" }
+        eof { lc_fail "EOF at the probe's window" }
+    }
 }
 # The limit, from now on: `n` MiB above what is taken, or `all` for none.
 proc room {n} {
@@ -51,31 +76,38 @@ proc terminal {what} {
     }
     return $leaf
 }
-# Shows workspace `n`, whose tiles are `want`: each has pixels in the end. Adds the refusals
-# and the tiles that had their pixels after one to the lists of those names. One pattern for
-# all of a tile's lines: of several, the first that matches anywhere eats the lines before it.
+# Until each tile of `want` has pixels and, with `opens`, a terminal has opened: its pane. Adds the
+# refusals and the tiles that had their pixels after one to the lists of those names. One pattern for
+# all of these lines: of several, the first that matches anywhere eats the lines before it.
+proc lit {where want {opens 0}} {
+    upvar refused refused after after
+    set opened ""
+    while {[llength $want] || ($opens && $opened eq "")} {
+        lc_within 20 {
+            -re {EXTINCTION:|halcyond: (?:tile \d+ (?:pixels|storage refused|has its pixels|refused again|waits)|session tile leaf=\d+)[^\r\n]*[\r\n]} {
+                set line [string trim $expect_out(0,string)]
+                if {$line eq "EXTINCTION:"} { lc_extinction_fail $where }
+                regexp {(?:tile|leaf=)[ ]?(\d+) (.*)} [string map {"session tile " ""} $line] -> tile what
+                switch -glob -- $what {
+                    "pixels resident" { set want [lsearch -all -inline -not -exact $want $tile] }
+                    "pixels dormant" - "exited *" - "fit *" {}
+                    "storage refused NoRoom" { lappend refused $tile }
+                    "has its pixels after a refusal" { lappend after $tile }
+                    "spawned *" { set opened $tile }
+                    default { lc_fail "$where: $line" }
+                }
+            }
+            timeout { lc_fail "$where: no pixels for {$want}[expr {$opens && $opened eq {} ? {, and no terminal} : {}}]" }
+            eof { lc_fail "EOF at $where" }
+        }
+    }
+    return $opened
+}
+# Shows workspace `n`, whose tiles are `want`.
 proc show {n want} {
     upvar refused refused after after
     key "meta_l+$n"
-    set left $want
-    while {[llength $left]} {
-        lc_within 20 {
-            -re {EXTINCTION:|halcyond: tile (\d+) (pixels|storage refused|has its pixels|refused again|waits)([^\r\n]*)[\r\n]} {
-                set line [string trim $expect_out(0,string)]
-                if {$line eq "EXTINCTION:"} { lc_extinction_fail "workspace $n" }
-                set tile $expect_out(1,string)
-                switch -glob -- "$expect_out(2,string)$expect_out(3,string)" {
-                    "pixels resident" { set left [lsearch -all -inline -not -exact $left $tile] }
-                    "pixels dormant" {}
-                    "storage refused NoRoom" { lappend refused $tile }
-                    "has its pixels after a refusal" { lappend after $tile }
-                    default { lc_fail "workspace $n: $line" }
-                }
-            }
-            timeout { lc_fail "workspace $n: no pixels for {$left} of {$want}" }
-            eof { lc_fail "EOF at workspace $n" }
-        }
-    }
+    lit "workspace $n" $want
 }
 
 lc_boot
@@ -116,8 +148,12 @@ for {set i 0} {$i < 4} {incr i} {
 if {![llength $refused]} { lc_fail "no tile was refused in eight changes, so nothing here was put to the test" }
 lc_pass "eight changes of workspace under a limit with room for one: [llength $refused] refusals, and every tile had its pixels ([llength $after] after a refusal)"
 
-# Less than any tile needs, also once the shown one is given back.
-room -11
+# Less than any tile needs, and nothing of the session's own to give back.
+key "meta_l+3"
+after 1000
+window open
+after 1000
+room 3
 key "meta_l+1"
 lc_within 20 {
     -re {EXTINCTION:|halcyond: tile \d+ (waits for memory for its pixels|pixels resident)} {
@@ -138,10 +174,36 @@ lc_within 4 {
     timeout {}
     eof { lc_fail "EOF after a refusal that stands" }
 }
+lc_pass "a tile that no memory comes back for waits, and the user is told"
+
+# A terminal that is asked for and given up: so many of them.
+proc given_up {n} {
+    set gone 0
+    while {$gone < $n} {
+        lc_within 20 {
+            -re {EXTINCTION:|halcyond: (session tile leaf=\d+ (?:spawned|refused)[^\r\n]*|tile \d+ pixels resident)[\r\n]} {
+                if {$expect_out(0,string) eq "EXTINCTION:"} { lc_extinction_fail "a terminal beside a tile that waits" }
+                switch -glob -- $expect_out(1,string) {
+                    "*refused NoRoom*" { incr gone }
+                    default { lc_fail "beside a tile that waits: $expect_out(1,string)" }
+                }
+            }
+            timeout { lc_fail "$gone of $n terminals given up" }
+            eof { lc_fail "EOF at a terminal beside a tile that waits" }
+        }
+    }
+}
+key "meta_l+h"
+key "meta_l+h"
+given_up 2
+after 1500
 room all
+key "meta_l+h"
+lappend one [lit "a tile that waited, and a terminal beside it" $one 1]
+window closed
 show 2 $two
 show 1 $one
-lc_pass "a tile that no memory comes back for waits, the user is told, and leaving and coming back brings it"
+lc_pass "a tile that waits has its pixels once there is room, whatever became of its pane meanwhile"
 
 # A split halves the shown tile and opens another beside it. There is room for neither half.
 key "meta_l+2"
@@ -203,5 +265,40 @@ while {!$there} {
 }
 if {!$waited} { lc_fail "there was room for both, so nothing here was put to the test" }
 lc_pass "a terminal opens in an empty pane under a limit with room for one"
+
+# The one here becomes the last. Then a half beside it waits, for 1.3 seconds at the most, and it ends.
+room all
+after 1500
+foreach leaf [concat $one $two $beside] { typed "echo close $leaf > /dev/tapestry/layout\n" }
+after 1500
+room 2
+key "meta_l+h"
+typed "exit\n" "meta_l+left"
+set waited 0
+set last ""
+while {$last eq ""} {
+    lc_within 20 {
+        -re {EXTINCTION:|halcyond: (pane \d+ waits for memory to open its terminal|session tile leaf=\d+ (?:spawned|refused)[^\r\n]*|session logout[^\r\n]*)[\r\n]} {
+            if {$expect_out(0,string) eq "EXTINCTION:"} { lc_extinction_fail "the last terminal" }
+            switch -glob -- $expect_out(1,string) {
+                "pane*waits*" { set waited 1 }
+                "*spawned*" { set last $expect_out(1,string) }
+                default { lc_fail "the last terminal ended and another waited: $expect_out(1,string)" }
+            }
+        }
+        timeout { lc_fail "no terminal in place of the last" }
+        eof { lc_fail "EOF at the last terminal" }
+    }
+}
+if {!$waited} { lc_fail "there was room for a half beside it, so nothing here was put to the test" }
+after 1500
+typed "exit\n"
+lc_within 20 {
+    -re {halcyond: session logout \(code 0\)} { lc_step "and that was the last" }
+    -re {EXTINCTION:} { lc_extinction_fail "the end of the session" }
+    timeout { lc_fail "the session outlives its last terminal, so another was there all the while" }
+    eof { lc_fail "EOF at the end of the session" }
+}
+lc_pass "the last terminal makes room for one that waits, and the session goes on"
 lc_quit
 exit 0

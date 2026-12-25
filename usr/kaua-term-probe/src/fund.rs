@@ -4,12 +4,12 @@
 use crate::storage::{check, open, write, Result};
 use alloc::format;
 use alloc::string::String;
-use libhalcyon::fund::weave_bytes;
+use libhalcyon::fund::{funded_bytes, weave_bytes};
 use libthyla_rs::account::{AccountQuery, ACCOUNT_SELF, CLASS_ALLOC};
 use libthyla_rs::fs::File;
 use libthyla_rs::io::Read;
 use libthyla_rs::{t_account_query, t_voucher_close, t_voucher_create, t_write, T_ORDWR};
-use tapestry::{send_funded, EventRing};
+use tapestry::{send_funded, EventRing, Surface, TapError};
 
 pub const EAGAIN: i64 = -11;
 const ENOMEM: i64 = -12;
@@ -145,6 +145,33 @@ pub fn sent_or_not(r: &EventRing) -> Result {
     write(&ctl, "destroy")?;
     meter.is_clear()?;
     libthyla_rs::println!("FUND sent or not PASS");
+    Ok(())
+}
+
+/// What a client reckons its pixels to take is what the kernel sets aside for them; and pixels that
+/// would leave less than a client keeps for itself are refused, with nothing sent.
+pub fn reckoned(r: &EventRing) -> Result {
+    let ctl = minted(r)?;
+    for (w, h) in [(1, 1), (320, 200), (634, 701), (1272, 701), (1272, 733)] {
+        let before = paid()?.1;
+        let id = set_aside(&ctl, weave_bytes(w, h)).map_err(|_| "a voucher for a tile")?;
+        let aside = paid()?.1.saturating_sub(before);
+        close(&ctl, id)?;
+        if aside != funded_bytes(w, h) {
+            libthyla_rs::println!("fund: {aside} bytes set aside for {w}x{h}, not {}", funded_bytes(w, h));
+            return Err("what a weave takes");
+        }
+    }
+    write(&ctl, "destroy")?;
+
+    let open = || Surface::open_on(r, 320, 200).map(drop);
+    r.keep_free(1);
+    check(r.has_room(320, 200) && open().is_ok(), "control: there is room")?;
+    r.keep_free(u64::MAX);
+    check(!r.has_room(320, 200) && matches!(open(), Err(TapError::NoRoom)), "all the room is kept")?;
+    r.keep_free(0);
+    check(open().is_ok(), "none is kept")?;
+    libthyla_rs::println!("FUND reckoned PASS");
     Ok(())
 }
 

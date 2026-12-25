@@ -47,9 +47,13 @@ updated: 2026-12-25
 What libtapestry and tapestryd must agree on when a program pays for the weave it asks for
 (TAPESTRY.md 18.3a): `WEAVE_SLOTS`, `slot_stride` and `weave_bytes`, which size the voucher and the object
 alike, and the ctl word `fund=<16 hex digits>` (`push`, `parse`, and `tail` for a line that ends with
-it). A size that nobody can have saturates. Zero, another length, a sign or a second word names
+it). `funded_bytes` is what the weave takes of an account, as the kernel plans an object (`kobj_dma_plan_pages`): blocks of
+2 MiB and a last one of a power of two in pages. `Figures` is what an account query says of pixels: taken, and the room, `less` what
+is kept. A size that nobody can have saturates. Zero, another length, a sign or a second word names
 no voucher. Host tests: `a_weave_is_whole_pages_a_slot`, `a_word_is_read_as_it_was_written`,
-`another_form_names_no_voucher`; five planted faults, each red.
+`another_form_names_no_voucher`, `an_account_pays_for_whole_blocks_and_a_rounded_last_one`,
+`the_room_is_the_nearer_of_the_limit_and_the_headroom`; fifteen planted faults, each red. In the guest
+`kaua-term-probe --storage` compares `funded_bytes` with what the kernel sets aside.
 
 ## The layout dump and the skeleton's executor (December 15, M86 d2)
 

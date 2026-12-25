@@ -40,6 +40,8 @@ pub mod outline;
 pub mod rail;
 pub mod rebinds;
 pub mod relayout;
+#[cfg(any(test, feature = "guest"))]
+pub mod offers;
 pub mod relief;
 pub mod relink;
 pub mod paneroute;

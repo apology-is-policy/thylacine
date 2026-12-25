@@ -234,5 +234,6 @@ control -- a fresh reserve lands at the first base again -- is unchanged.
 
 `capacity-probe under <program> [argument...]` makes a child account, runs the program in it and takes its limit from
 lines on its own input: `room N` sets the allocation class's limit N MiB above what is taken now, `room -N` below it,
-`room all` lifts it. It ends with the program and its status. It is the one way to narrow a whole session, whose own
+`room all` lifts it. `window` opens a window of the probe's own, whose pixels are on no account below, and `no window`
+closes it. It ends with the program and its status. It is the one way to narrow a whole session, whose own
 account only login can limit; `ls-halcyon-relief.exp` runs `halcyond --session` with it.

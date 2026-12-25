@@ -80,6 +80,8 @@ libthyla-rs = { path = "../lib/libthyla-rs", optional = true }
 libtapestry = { path = "../lib/libtapestry", optional = true }
 
 [dev-dependencies]
+# The compositor's events and refusals, for `offers`: the types alone, no syscalls.
+libtapestry = { path = "../lib/libtapestry", default-features = false }
 # The BAKES, for the tests only: `the_derived_cell_table_is_the_baked_one`
 # proves the live cell geometry equals every atlas's, and
 # `the_subset_carries_every_baked_codepoint` proves the two tiers carry the

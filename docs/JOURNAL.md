@@ -22,6 +22,34 @@ needed the operator.
 
 
 ---
+
+## 2026-12-25 -- corona: what the review of the answer to a refusal found (S29-517)
+
+An independent review (Opus 5.6, the implementer's family) of Halcyon's answer to a refusal found nothing at P0 or P1, three
+faults at P2 and six at P3. Each reference was read again in the code before its cure, and all nine held.
+
+- **The caches' memory went to the pixels whole (P2, the worst).** The look asked as soon as the room with the caches in it
+  covered the tile. Heap and pixels are one class of one account, so what was left was less than the caches had
+  held, and the first glyph painted could end the session with every terminal: worse than the dark tile it was to cure. The
+  cure is wider than the finding. Any request for pixels near the limit had the same end, the first one too, so the
+  room is kept where the pixels are paid for, in libtapestry, for every surface of the ring. A second voucher as a probe was
+  considered and dropped: it would hold, for a moment, the room that another thread's next page needs.
+- **A size that lost its race ended the wait for the pixels (P2),** and **a pane that came back to its size was waited for
+  for ever (P2, on main too).** One tile was modelled (the reviewer's script, with the cures as switches): with them no dark
+  end in 707,445 states at six outside changes and three refusals; without each one, a dark end. The third switch is the deep
+  case, a resize granted and not mapped with another size behind it, which needs that depth to show.
+- **P3:** waiting terminals are looked for behind the reading of the layout; what is needed is reckoned as the kernel does,
+  and room that another account makes is seen; a drag no longer drops the caches at each step; a claim is
+  minted only when there is room; the scenario never puts the session over its limit any more; the last
+  terminal may end while another waits.
+
+The first version of the give-up set the layout to be read anew for a pane that was not the session's own. That would have asked again every
+1.3 seconds for as long as another program kept the pane reserved. Found on reading it again, not by a test.
+
+Shown: 632, 265 and 48 host tests, 171 of the compositor's; 68 planted faults in the four pure modules, all red (two were green
+at first and the tests were sharpened); the scenario against a scripted guest, good twice and red for each fault.
+**Nothing of this has run in a guest.** What the session keeps for itself, 2 MiB at 1280x800, is reckoned and not measured.
+
 ## 2026-12-25 (corona, 19:37Z-19:52Z): what the compositor holds, and what MM-4 still needs
 
 Branch corona/relief, on 6f1ca3525, while audit round 5 reads that commit. Opus 5.6. Nothing here has run in a guest.

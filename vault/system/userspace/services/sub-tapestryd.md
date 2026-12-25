@@ -175,11 +175,12 @@ number up on that one connection.
 A funded resume of a pane whose size is not the one its client last acknowledged allocates nothing:
 `Storage::resume_at_another_size` ends the offer, `reconcile` makes none while `awaits_size` stands,
 and the client's acknowledgement of the new size (`resize_ack`'s hidden arm) clears it and offers
-again. One offer for each acknowledged size; hiding the pane ends the wait too. In
+again. So does the pane's return to the size the surface has (`reconcile`'s `sized`): a client takes a size it
+has already for a redraw request and acknowledges nothing. One offer for each size the two agree on; hiding the pane ends the wait too. In
 [[spec-tapestry-storage]] this is an offer that lapses and a new one, which the model has.
 
 Witnesses: the host tests `a_resume_at_another_size_is_offered_again_after_the_new_one` and
-`hiding_ends_the_wait_for_a_size`, four planted faults, each red; in the guest `tapestry-storage`, whose storage probe and
+`hiding_ends_the_wait_for_a_size`, `a_pane_that_comes_back_to_the_size_the_client_has_is_offered_again`, nine planted faults, each red; in the guest `tapestry-storage`, whose storage probe and
 `sdl-probe` read their own account beside each step. A resume whose voucher is too small is `E_NOMEM`, ends its
 offer as any resume that got no pixels, and the next reveal has another (`fund::short_resume`).
 

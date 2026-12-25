@@ -1253,16 +1253,36 @@ for the same way.
   every other surface is made at the size it is shown at.
 - The transcripts stay, and so do the pictures in them, which nobody can send again.
 
-**The caches go once for each refusal,** and fill again with what is painted. They are not dropped
-again while the same tile waits: a cache dropped at each look would be drawn anew for each frame.
+**The caches go once for each tile that begins to wait,** and fill again with what is painted. They
+are not dropped again while the same tile waits, also when a newer size of it is refused: a cache
+dropped at each look, or at each step of a drag, would be drawn anew for each frame.
+
+**The session keeps room for itself whenever it asks for pixels.** Its heap is charged to the same
+account, page by page as each is first touched, and the kernel ends a program that touches one past
+the limit: here with every terminal. So pixels are asked for only when at least 2 MiB would be left,
+or a byte for each pixel of the display when that is more. What the session touches next is above all the glyphs of what
+it shows, and those cover no more than the display. libtapestry keeps the figure (`EventRing::keep_free`)
+and refuses what would go below it as the account would, with nothing sent: so it holds for tiles,
+chrome, menus and the bars alike, the first time and later. Without it a tile could take the very bytes that the caches
+had just given back, and the first glyph painted in it would end the session. For the same reason the
+heap gives back what it has free only while that much room is left; else it is what the session lives on.
 
 **A tile is asked for again once memory has come back,** as the account counts it. The session
-keeps the offer that was refused, which still stands, and asks again when it reads room enough.
-After that it asks only when less is taken than at the last try, too. So each try has a release
-behind it, by whichever program of the session, and a session that cannot have the memory for a
-reason the room does not show does not go on asking: every refusal is heard by all who read the
-limit (section 18). A pane that changes its size while its tile waits keeps the offer to show it,
-and the tile is asked for at the new size as if for the first time.
+keeps the offer that was refused, which still stands, and asks again when it reads room enough:
+for what the kernel sets aside, whole blocks of 2 MiB and a last one rounded up, which for half a
+display is 6 MiB where the pictures are 5.1. After that it asks only when less is taken than at the last try or there is more
+room, which another account may have made. So each try has a release behind it, and a session that cannot
+have the memory for a reason the room does not show does not go on asking: every refusal is heard by
+all who read the limit (section 18).
+
+**What a tile waits for outlives the offers that come meanwhile.** A pane that changes its size keeps
+the offer to show its tile, and the tile is asked for at the new size as if for the first time. A size
+that another has overtaken changes nothing: the pixels are still on offer, and nobody offers them
+again. Only a look, which asks with the offer itself, finds out that it is over. A resize that was
+granted and could not be mapped is mapped before any other size is taken, since the compositor
+grants no other until that one has been shown. And when a resume was paid for at a size that the pane
+has no more, the compositor offers it again once the client has acknowledged the new size, or once the
+pane is back at the one the client has, which a client does not acknowledge.
 
 **It looks for that eight times in 1.3 seconds,** at once, after 10 ms, and then after twice as long
 each time, since a buffer that was given back is counted as free only when its last holder lets go.
@@ -1283,6 +1303,12 @@ stands empty, and when no look is left the user is told and the pane is closed, 
 session does not stop for it, since what it waits for may be the session's own to give: a tile that a
 split made smaller gives its old pixels back once it has drawn the new ones. While it waits the pane
 shows no placard. A placard fills an empty pane, so it can take as much as the terminal does.
+
+It is looked for behind the reading of the layout, which drops a pane that went, was filled or is
+hidden, so nothing opens where nobody sees it. The room is read before the pane is claimed: a claim
+reserves its pane, and a workspace with one in it does not vanish when it is left. A pane is closed for want of memory only
+while it still gives a claim, that is while it is empty and the session's own. A session whose last terminal ends while
+another waits goes on with that one, whose memory the last may have held.
 
 **It is asked for at the size of its pane.** The compositor carves no body for a pane that shows its
 placard, so `geometry` is zero there, and the size is the placard's less the header. The session used
@@ -1308,6 +1334,11 @@ its offer stands either way. A refused create says `NoRoom` when either end had 
 - The warning. With a handle to poll, a level that rises drops the caches once, before anybody is
   refused, and one that falls begins the looks again, so that memory given back by another program
   of the session is seen without a tile being hidden.
+- What the session keeps for itself is reckoned, not measured. In a guest its test build says what the
+  heap held before the caches went and after.
+- It is kept when pixels are asked for, and only then. What the session's heap grows by later, and what
+  other programs of the account take, can still use the room up, and then whoever touches the next page
+  is ended. A heap that is refused instead needs a way to ask for its pages before it touches them.
 - The run in a guest: `ls-halcyon-relief.exp`, where `capacity-probe under` starts a session in an
   account of its own and narrows it. Nothing else can limit a session from outside login yet.
 

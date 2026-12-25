@@ -44,6 +44,7 @@ use libthyla_rs::{
     T_BURROW_PROT_READ, T_BURROW_PROT_WRITE, T_ORDWR, T_OREAD, T_POLLIN, T_SPAWN_EXT_ACCOUNT,
     T_WALK_OPEN_FROM_ROOT,
 };
+use tapestry::Surface;
 
 const PAGE: u64 = 4096;
 const MIB: u64 = 1 << 20;
@@ -648,7 +649,9 @@ fn set_room(h: u32, made: u64, line: &[u8]) -> bool {
 }
 
 // `capacity-probe under <program> [argument...]`: runs it in an account of its own, whose limit
-// comes by lines on this program's input. A scenario narrows a whole session with it.
+// comes by lines on this program's input. A scenario narrows a whole session with it. The line
+// `window` opens one of this program's own, whose pixels are on no account below, and `no window`
+// closes it.
 fn under_mode<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> i64 {
     let mut made = 0u64;
     let h = t_account_child(ACCOUNT_SELF, 0, &mut made);
@@ -671,6 +674,7 @@ fn under_mode<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> i64 {
         return fail("under-spawn");
     };
     let mut line = alloc::vec::Vec::new();
+    let mut window = None;
     let mut input = true;
     loop {
         match child.try_wait() {
@@ -696,8 +700,22 @@ fn under_mode<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> i64 {
             if c != b'\n' && c != b'\r' {
                 line.push(c);
             } else if !line.is_empty() {
-                if !set_room(h, made, &line) {
+                let done = match &line[..] {
+                    b"window" => {
+                        window = Surface::open(320, 200).ok();
+                        window.is_some()
+                    }
+                    b"no window" => window.take().is_some(),
+                    room => set_room(h, made, room),
+                };
+                if !done {
                     fail("under-line");
+                } else if !line.starts_with(b"room") {
+                    t_putstr(if window.is_some() {
+                        "capacity-probe: under window: open\n"
+                    } else {
+                        "capacity-probe: under window: closed\n"
+                    });
                 }
                 line.clear();
             }

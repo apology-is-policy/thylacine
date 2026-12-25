@@ -3484,7 +3484,10 @@ impl Comp {
             if !self.surf(n).is_some_and(|s| s.storage.enabled()) { continue; }
             let visible = self.storage_visible(n);
             let unbound = self.storage_unbound(n);
-            let offer = self.surf_mut(n).unwrap().storage.reconcile(visible, unbound);
+            let place = self.surface_target(n);
+            let s = self.surf_mut(n).unwrap();
+            let sized = place.is_some_and(|r| (r.w, r.h) == (s.w, s.h));
+            let offer = s.storage.reconcile(visible, unbound, sized);
             if let Some(o) = offer {
                 let ev = Tevent { kind: TEV_STORAGE, code: o.kind as u16,
                     value: o.token as u32, rune: (o.token >> 32) as u32,

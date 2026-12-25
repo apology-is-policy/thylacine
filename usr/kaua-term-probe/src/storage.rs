@@ -213,7 +213,8 @@ fn run_inner() -> Result {
     raw_generations(&r)?;
     no_room_beside(&r)?;
     fund::refusals(&r)?;
-    fund::sent_or_not(&r)
+    fund::sent_or_not(&r)?;
+    fund::reckoned(&r)
 }
 
 // The pane gets another size between the offer to resume and the answer, which is paid for at the
@@ -393,6 +394,8 @@ struct RawSurface {
     size: (u32, u32),
     /// The offer of another that waits for that: its serial and size.
     told: Option<(u16, u32, u32)>,
+    /// Sizes are noted and not acknowledged.
+    mute: bool,
 }
 impl RawSurface {
     /// Without pixels a size costs nothing, so the line names nobody. A stale offer is refused, and
@@ -445,7 +448,7 @@ fn raw_offer(raw: &mut RawSurface, f: &File, kind: u16) -> Result<u64> {
         if what == TEV_CONFIGURE {
             let size = u32::from_le_bytes(b[4..8].try_into().unwrap());
             raw.told = Some((code, size >> 16, size & 0xffff));
-            if kind == 2 {
+            if kind == 2 && !raw.mute {
                 raw.acknowledge();
             }
         }
@@ -466,6 +469,7 @@ fn raw_generations(r: &EventRing) -> Result {
         ctl,
         size: (640, 400),
         told: None,
+        mute: false,
     };
     check(fund::pay(&raw.ctl, 640, 400, "create 640 400") > 0, "raw create")?;
     write(&raw.ctl, "storage 1")?;
@@ -573,5 +577,22 @@ fn raw_generations(r: &EventRing) -> Result {
     let next = raw.reveal(&events)?;
     check(next != show, "the offer that was refused comes again")?;
     libthyla_rs::println!("FUND short resume PASS");
+    // The pane changes under an offer and comes back. Whoever holds the size that it has again has
+    // nothing to acknowledge, and is offered its pixels all the same.
+    pane(r, bl, "focus")?;
+    pane(r, bl, "zoom")?;
+    raw.hide(&events)?;
+    pane(r, al, "focus")?;
+    let show = raw_offer(&mut raw, &events, 2)?;
+    let (w, h) = raw.size;
+    pane(r, al, "zoom")?;
+    let early = fund::pay(&raw.ctl, w, h, &format!("storage resume {show}"));
+    check(early == fund::EAGAIN, "a resume at a size that the pane has no more")?;
+    pane(r, al, "zoom")?;
+    raw.mute = true;
+    let next = raw_offer(&mut raw, &events, 2)?;
+    let resumed = fund::pay(&raw.ctl, w, h, &format!("storage resume {next}"));
+    check(next != show && resumed > 0, "a resume once the pane is back at its size")?;
+    libthyla_rs::println!("STORAGE a pane that comes back to its size PASS");
     Ok(())
 }

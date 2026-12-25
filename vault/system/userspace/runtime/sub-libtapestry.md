@@ -484,6 +484,13 @@ renderers, the chrome sets and `gallery` go on where they took every error but `
 surface's end; a tile of a session says that its new size is unavailable, as before. It was a
 CONFIGURE all the same, so `handle_configure` invalidates every slot and the caller repaints.
 `Surface::pixel_bytes` is what the pixels a surface holds take on the account of who made it, 0 without a mapping.
+`EventRing::keep_free(bytes)` keeps that much of the account's room: `pay`, through which every surface of the ring has its
+pixels allocated, answers `ENOMEM` with nothing sent when less would be left (`has_room`; `figures` is the reading). A query and
+not a second voucher, which would for a moment hold the room that another thread's next page needs. 0 by default, and then
+the account alone answers.
+A storage surface that is not dormant and has no pixels, since a granted resize could not be mapped, answers any
+`CONFIGURE` by mapping the generation that stands: the compositor grants no other until that one has been presented, and then
+offers the newer size again.
 
 `Mint` (internal) is what `create` mints: `Content`, `Chrome(pane_id)`,
 `Menu`, `Status`, or `Claim(token)`.

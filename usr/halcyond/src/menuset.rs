@@ -184,7 +184,7 @@ impl MenuSet {
         let mut surf = Surface::menu_on(&self.ring, w, h);
         if matches!(surf, Err(TapError::NoRoom)) {
             // It may be the dialog that ends what holds the memory.
-            crate::session::drop_caches(gs);
+            crate::session::drop_caches(&self.ring, gs);
             surf = Surface::menu_on(&self.ring, w, h);
         }
         let surf = match surf {

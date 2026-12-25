@@ -5,6 +5,7 @@
 //! that cannot have the memory does not go on asking.
 
 use alloc::vec::Vec;
+use libhalcyon::fund::Figures;
 
 /// The pause between the first two looks at the account; each after it is
 /// twice as long as the last.
@@ -14,23 +15,32 @@ pub const LOOKS: u32 = 8;
 /// How long a tile waits before the user is told.
 pub const TELL_NS: u64 = 70_000_000;
 
-/// What the account says, in bytes: what it has taken, and the room it has
-/// for more.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Figures {
-    pub taken: u64,
-    pub room: u64,
+/// The least that `own_room` keeps.
+const OWN_ROOM: u64 = 2 << 20;
+
+/// What the session keeps for itself of the room in its account whenever it asks
+/// for pixels, on a display of this size. What it touches next is above all the
+/// glyphs of what it shows, which cover no more than the display at one byte a
+/// pixel; the least is for all else, on a small one. Without it a tile could
+/// take the bytes that the caches had just given back, and the first glyph
+/// painted in it would end the session with every terminal.
+pub fn own_room(display_w: u32, display_h: u32) -> u64 {
+    (display_w as u64 * display_h as u64).max(OWN_ROOM)
 }
 
-impl Figures {
-    /// From an account query. `used`, `reserved` and `limit` are those of the
-    /// class pixels are charged to, `limit` all ones for none. `tightest` is
-    /// the headroom the query names, when it is that class's.
-    pub fn new(used: u64, reserved: u64, limit: u64, tightest: Option<u64>) -> Figures {
-        let taken = used.saturating_add(reserved);
-        let own = if limit == u64::MAX { u64::MAX } else { limit.saturating_sub(taken) };
-        Figures { taken, room: own.min(tightest.unwrap_or(u64::MAX)) }
-    }
+/// How a tile answered an offer, one that just came or one asked for again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// It has its pixels, or has given them back.
+    Done,
+    /// It has no pixels and took note of the size it will have: so many bytes.
+    Noted(u64),
+    /// The compositor had made another offer meanwhile.
+    Stale,
+    /// There was no memory for so many bytes, and the offer stands.
+    Refused(u64),
+    /// It failed and the offer is over.
+    Over,
 }
 
 /// A pane that waits for pixels.
@@ -40,9 +50,8 @@ struct Want<T> {
     /// What was refused and can be asked for again.
     offer: T,
     need: u64,
-    /// It is asked for again when less than this is taken: than at the last
-    /// try, once there was one.
-    below: u64,
+    /// What the account said at the last try.
+    last: Option<Figures>,
     since: u64,
     told: bool,
     /// Asked for in the look that is under way.
@@ -78,12 +87,12 @@ impl<T: Copy> Relief<T> {
             pane,
             offer,
             need,
-            below: u64::MAX,
+            last: None,
             since: old.map_or(now, |w| w.since),
             told: old.is_some_and(|w| w.told),
             tried: false,
         });
-        self.caches = true;
+        self.caches |= old.is_none();
         self.look_again(now);
     }
 
@@ -98,8 +107,30 @@ impl<T: Copy> Relief<T> {
     pub fn needs(&mut self, pane: u32, need: u64, now: u64) {
         if let Some(w) = self.wants.iter_mut().find(|w| w.pane == pane && w.need != need) {
             w.need = need;
-            w.below = u64::MAX;
+            w.last = None;
             self.look_again(now);
+        }
+    }
+
+    /// `offer` came for the tile in `pane`, and this was its answer. An offer that
+    /// another has overtaken changes nothing: it may have been a size, and what the
+    /// tile waits for its pixels, which are still on offer. If that is over too,
+    /// the next look finds it out.
+    pub fn came(&mut self, pane: u32, offer: T, answer: Answer, now: u64) {
+        match answer {
+            Answer::Stale => {}
+            Answer::Refused(need) => self.refused(pane, offer, need, now),
+            Answer::Noted(need) => self.needs(pane, need, now),
+            Answer::Done | Answer::Over => self.settled(pane),
+        }
+    }
+
+    /// The tile in `pane` was asked for again with what `look` gave, and this was
+    /// its answer.
+    pub fn asked(&mut self, pane: u32, answer: Answer, now: u64) {
+        match answer {
+            Answer::Refused(need) => self.needs(pane, need, now),
+            Answer::Done | Answer::Noted(_) | Answer::Stale | Answer::Over => self.settled(pane),
         }
     }
 
@@ -126,7 +157,7 @@ impl<T: Copy> Relief<T> {
         self.held = bytes;
     }
 
-    /// Whether the caches are to be dropped, once for each refusal.
+    /// Whether the caches are to be dropped: once for each pane that begins to wait.
     pub fn take_caches(&mut self) -> bool {
         core::mem::take(&mut self.caches)
     }
@@ -144,10 +175,13 @@ impl<T: Copy> Relief<T> {
     /// one that has waited longest of those there is room for. Called while
     /// `due`, with figures read anew each time; None ends this look.
     pub fn look(&mut self, f: Figures, now: u64) -> Option<(u32, T)> {
-        let fits = |w: &&mut Want<T>| !w.tried && f.room >= w.need && f.taken < w.below;
+        // Less is taken when this account gives back; there is more room also when
+        // one above it does, or when a limit was raised.
+        let news = |l: Figures| f.taken < l.taken || f.room > l.room;
+        let fits = |w: &&mut Want<T>| !w.tried && f.room >= w.need && w.last.is_none_or(news);
         if let Some(w) = self.wants.iter_mut().find(fits) {
             w.tried = true;
-            w.below = f.taken;
+            w.last = Some(f);
             return Some((w.pane, w.offer));
         }
         self.wants.iter_mut().for_each(|w| w.tried = false);
@@ -193,16 +227,6 @@ mod tests {
             }
         }
         asked
-    }
-
-    #[test]
-    fn the_room_is_the_nearer_of_the_limit_and_the_headroom() {
-        assert_eq!(Figures::new(30, 20, 100, None), Figures { taken: 50, room: 50 });
-        assert_eq!(Figures::new(30, 20, 100, Some(7)), Figures { taken: 50, room: 7 });
-        assert_eq!(Figures::new(30, 20, 100, Some(70)), Figures { taken: 50, room: 50 });
-        assert_eq!(Figures::new(30, 20, u64::MAX, Some(70)), Figures { taken: 50, room: 70 });
-        assert_eq!(Figures::new(30, 20, u64::MAX, None), Figures { taken: 50, room: u64::MAX });
-        assert_eq!(Figures::new(90, 20, 100, None).room, 0, "past its limit");
     }
 
     #[test]
@@ -375,8 +399,84 @@ mod tests {
             look(&mut r, 60, t);
             assert!(!r.take_caches(), "not at a look");
         }
-        r.refused(7, 'b', 30, 0);
-        assert!(r.take_caches(), "a new offer was refused");
+        r.refused(7, 'b', 40, 0);
+        assert!(!r.take_caches(), "a drag has a new size refused every frame");
+        r.refused(8, 'a', 30, 0);
+        assert!(r.take_caches(), "another tile");
+        r.settled(7);
+        r.refused(7, 'c', 30, 0);
+        assert!(r.take_caches(), "it had its pixels in between");
+    }
+
+    #[test]
+    fn the_caches_go_also_when_a_newer_offer_is_refused_before_they_went() {
+        let mut r = Relief::new();
+        r.refused(7, 'a', 30, 0);
+        r.refused(7, 'b', 40, 0);
+        assert!(r.take_caches());
+    }
+
+    /// The room can be another's: the pool's, or that of an account above.
+    #[test]
+    fn room_that_another_account_makes_is_seen() {
+        let mut r = Relief::new();
+        r.refused(7, 'a', 30, 0);
+        let at = |room| Figures { taken: 50, room };
+        assert_eq!(r.look(at(30), 0), Some((7, 'a')));
+        assert_eq!(r.look(at(40), 0), None, "once in a look");
+        assert_eq!(r.look(at(30), 10 * MS), None, "no more than at the try");
+        assert_eq!(r.look(at(31), 30 * MS), Some((7, 'a')));
+        assert_eq!(r.look(at(31), 30 * MS), None);
+        assert_eq!(r.look(Figures { taken: 49, room: 30 }, 70 * MS), Some((7, 'a')), "or less is taken");
+    }
+
+    #[test]
+    fn a_size_that_was_overtaken_leaves_a_tile_waiting_for_its_pixels() {
+        let mut r = Relief::new();
+        r.came(7, 'p', Answer::Refused(30), 0);
+        r.came(7, 's', Answer::Stale, MS);
+        assert!(r.waiting().eq([(7, 'p')]));
+        r.came(7, 't', Answer::Noted(20), 2 * MS);
+        assert_eq!(r.look(f(75), 2 * MS), Some((7, 'p')), "at the size it noted");
+        r.asked(7, Answer::Refused(20), 2 * MS);
+        assert!(r.waiting().eq([(7, 'p')]));
+        r.asked(7, Answer::Stale, 3 * MS);
+        assert_eq!(r.waiting().count(), 0, "what it was asked with is over");
+    }
+
+    #[test]
+    fn a_tile_waits_from_a_refusal_until_an_answer_ends_it() {
+        for (answer, waits) in [
+            (Answer::Done, false),
+            (Answer::Over, false),
+            (Answer::Stale, true),
+            (Answer::Noted(5), true),
+            (Answer::Refused(5), true),
+        ] {
+            let mut r = Relief::new();
+            r.came(7, 'a', answer, 0);
+            assert_eq!(r.waiting().count() == 1, matches!(answer, Answer::Refused(_)), "{answer:?} of one that had pixels");
+            r.came(7, 'b', Answer::Refused(30), 0);
+            r.came(8, 'c', Answer::Refused(30), 0);
+            r.came(7, 'd', answer, 0);
+            assert_eq!(r.waiting().any(|w| w.0 == 7), waits, "{answer:?} of one that waits");
+            assert!(r.waiting().any(|w| w.0 == 8), "the other still does");
+            for (pane, still) in [(7, matches!(answer, Answer::Refused(_))), (8, true)] {
+                let mut r = Relief::new();
+                r.came(7, 'b', Answer::Refused(30), 0);
+                r.came(8, 'c', Answer::Refused(30), 0);
+                r.asked(7, answer, 0);
+                assert_eq!(r.waiting().any(|w| w.0 == pane), still, "asked again: {answer:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_session_keeps_room_for_what_it_paints() {
+        assert_eq!(own_room(1280, 800), 2 << 20);
+        assert_eq!(own_room(0, 0), 2 << 20);
+        assert_eq!(own_room(3840, 2160), 3840 * 2160);
+        assert_eq!(own_room(u32::MAX, u32::MAX), (u32::MAX as u64).pow(2));
     }
 
     #[test]
@@ -403,10 +503,11 @@ mod tests {
         assert_eq!(r.tell(TELL_NS), Some(7));
     }
 
-    /// Random histories of one account that several programs share: whatever
-    /// comes, a tile is asked for only when there is room, and again only when
-    /// less is taken than at the last try; and once nothing happens the looks
-    /// end, after which no tile waits that there was room for.
+    /// Random histories of one account that several programs share, below another
+    /// that has room of its own: whatever comes, a tile is asked for only when there
+    /// is room, and again only when less is taken or there is more room than at the
+    /// last try; and once nothing happens the looks end, after which no tile waits
+    /// that there was room for.
     #[test]
     fn each_try_has_a_release_behind_it() {
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
@@ -420,12 +521,14 @@ mod tests {
         for _ in 0..400 {
             let mut r = Relief::new();
             let (mut now, mut taken, mut held) = (0u64, 60 + rnd(41), 60u64);
+            let mut above = LIMIT;
+            let says = |taken: u64, above: u64| Figures::new(taken, 0, LIMIT, Some(above));
             r.holds(held, now);
-            // The need of each pane that waits, and what was taken at its last try.
-            let mut last: [Option<(u64, Option<u64>)>; 4] = [None; 4];
+            // The need of each pane that waits, and what the account said at its last try.
+            let mut last: [Option<(u64, Option<Figures>)>; 4] = [None; 4];
             for _ in 0..60 {
                 now += rnd(40) * MS;
-                match rnd(6) {
+                match rnd(7) {
                     0 | 1 => {
                         let (pane, need) = (rnd(4) as u32, 1 + rnd(60));
                         r.refused(pane, 'x', need, now);
@@ -440,15 +543,17 @@ mod tests {
                         r.settled(pane);
                         last[pane as usize] = None;
                     }
+                    4 => above = rnd(LIMIT + 1),
                     _ => taken = rnd(LIMIT + 1),
                 }
                 let mut asked = [false; 4];
                 while r.due(now) {
-                    let Some((pane, _)) = r.look(f(taken), now) else { break };
+                    let f = says(taken, above);
+                    let Some((pane, _)) = r.look(f, now) else { break };
                     let i = pane as usize;
                     let (need, before) = last[i].expect("a pane that does not wait");
-                    assert!(LIMIT - taken >= need, "no room");
-                    assert!(before.is_none_or(|b| taken < b), "nothing came back since the last try");
+                    assert!(LIMIT - taken >= need && above >= need, "no room");
+                    assert!(before.is_none_or(|b| f.taken < b.taken || f.room > b.room), "nothing came back since the last try");
                     assert!(!core::mem::replace(&mut asked[i], true), "twice in one look");
                     tries += 1;
                     if rnd(3) == 0 {
@@ -457,7 +562,7 @@ mod tests {
                         taken = (taken + need).min(LIMIT);
                         had += 1;
                     } else {
-                        last[i] = Some((need, Some(taken)));
+                        last[i] = Some((need, Some(f)));
                         // Another program gives back or takes meanwhile.
                         taken = (taken + rnd(11)).saturating_sub(rnd(11)).min(LIMIT);
                     }
@@ -472,9 +577,9 @@ mod tests {
                 looks += 1;
                 assert!(looks <= LOOKS);
                 if now >= free_at {
-                    taken = 0;
+                    (taken, above) = (0, LIMIT);
                 }
-                while let Some((pane, _)) = r.look(f(taken), now) {
+                while let Some((pane, _)) = r.look(says(taken, above), now) {
                     last[pane as usize] = None;
                     r.settled(pane);
                     if !r.due(now) {
@@ -482,9 +587,9 @@ mod tests {
                     }
                 }
             }
-            let never_less = |b: Option<u64>| b == Some(0);
             for (need, before) in last.into_iter().flatten() {
-                assert!(never_less(before) || need > LIMIT, "a tile waits that there is room for");
+                let all_free = before == Some(says(0, LIMIT));
+                assert!(all_free || need > LIMIT, "a tile waits that there is room for");
             }
             quiet += 1;
         }

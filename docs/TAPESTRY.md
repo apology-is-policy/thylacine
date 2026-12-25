@@ -817,8 +817,8 @@ record changes.
 **Resuming at another size.** `storage resume` allocates at the size that the pane has when it comes, and
 a client that pays has to know it. When the pane has another size than the client last acknowledged,
 a funded resume allocates nothing and answers `E_AGAIN`, and that offer has ended. The new size is in the client's
-event stream, and when it is acknowledged the compositor offers to resume again. So there is one
-offer for each acknowledged size, and none for a client that acknowledges nothing until it is hidden and shown.
+event stream, and when it is acknowledged the compositor offers to resume again, as it does when the
+pane comes back to the size that the client has. So there is one offer for each size the two agree on, and none for a client that acknowledges nothing until it is hidden and shown.
 
 ### 18.4 The event stream — one wire, fixed records
 

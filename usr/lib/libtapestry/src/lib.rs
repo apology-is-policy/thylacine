@@ -61,10 +61,13 @@ use core::cell::RefCell;
 #[cfg(feature = "guest")]
 use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "guest")]
+use libhalcyon::fund::{funded_bytes, Figures};
+#[cfg(feature = "guest")]
 use libthyla_rs::loom::{RegisteredBuffer, Ring, Sqe, ENTER_GETEVENTS, SETUP_SQPOLL};
 #[cfg(feature = "guest")]
 use libthyla_rs::{
-    account::ACCOUNT_SELF, t_close, t_open, t_read, t_voucher_close, t_voucher_create, t_weft_map, t_write, T_ORDWR,
+    account::{AccountQuery, ACCOUNT_SELF, CLASS_ALLOC},
+    t_account_query, t_close, t_open, t_read, t_voucher_close, t_voucher_create, t_weft_map, t_write, T_ORDWR,
     T_OREAD, T_OWRITE, T_WALK_OPEN_FROM_ROOT,
 };
 
@@ -794,7 +797,7 @@ impl Surface {
                 let _ = core::fmt::write(&mut cmd, format_args!(" claim={:032x}", tok));
             }
         }
-        let rc = send_funded(ctl, w, h, &mut cmd);
+        let rc = ring.pay(ctl, w, h, &mut cmd).unwrap_or_else(|rc| rc);
         if rc < 0 {
             // The mint already took a server-side slot (the per-conn cap
             // counts a Minted surface): say `destroy`, or a refused create
@@ -912,16 +915,18 @@ impl Surface {
         }
         let cw = ev.value >> 16;
         let ch = ev.value & 0xffff;
+        if self.storage_enabled && !self.dormant && !self.is_drawable() {
+            // The last resize was granted and could not be mapped. The compositor grants no
+            // other until that generation has been presented, and offers the newer size
+            // again then: so once more for the one that stands, whatever size this names.
+            let r = self.install_weave(Some((self.w, self.h)));
+            return r.map(|()| true).map_err(|e| self.ring.verdict(e));
+        }
         if cw == self.w && ch == self.h {
             // The redraw request. Geometry is unchanged, but the compositor
             // may have skipped transfers while we were hidden, so EVERY slot's
             // host-side content is now suspect (GPU-DESIGN 4.5.8b).
             self.invalidate_slots();
-            if self.storage_enabled && !self.dormant && !self.is_drawable() {
-                // The resize to this size could not be mapped: once more.
-                let r = self.install_weave(Some((cw, ch)));
-                return r.map(|()| true).map_err(|e| self.ring.verdict(e));
-            }
             return Ok(false);
         }
         let r = self.reweave(cw, ch, ev.code);
@@ -961,7 +966,7 @@ impl Surface {
         let rc = if self.dormant || (w, h) == (self.w, self.h) {
             unsafe { t_write(self.ctl, cmd.as_ptr(), cmd.len()) }
         } else {
-            send_funded(self.ctl, w, h, &mut cmd)
+            self.ring.pay(self.ctl, w, h, &mut cmd).unwrap_or_else(|rc| rc)
         };
         if rc < 0 {
             return Err(errno_to_taperror(rc));
@@ -1060,7 +1065,7 @@ impl Surface {
     pub fn is_drawable(&self) -> bool { self.map_va != 0 }
     /// The bytes of memory its pixels take, on the account of who made it.
     pub fn pixel_bytes(&self) -> u64 {
-        if self.is_drawable() { libhalcyon::fund::weave_bytes(self.w, self.h) } else { 0 }
+        if self.is_drawable() { funded_bytes(self.w, self.h) } else { 0 }
     }
     /// False until the first completed full repaint after reveal.
     pub fn is_ready(&self) -> bool { self.is_drawable() && self.storage_ready }
@@ -1094,7 +1099,7 @@ impl Surface {
                 // Paid for at the size last acknowledged. If the pane has another by now the
                 // answer is Busy, and the next offer comes behind the new size.
                 let mut cmd = alloc::format!("storage resume {}", token);
-                match send_paid(self.ctl, self.w, self.h, &mut cmd) {
+                match self.ring.pay(self.ctl, self.w, self.h, &mut cmd) {
                     Err(rc) => return Err(errno_to_taperror(rc)),
                     Ok(rc) if rc < 0 => return Err(resume_refused(rc)),
                     Ok(_) => {}
@@ -1576,6 +1581,8 @@ struct RingCore {
     layout_hint: bool,
     /// Pumps in a row that reaped only refused reads (`ring::refusal_streak`).
     refusals: u32,
+    /// `EventRing::keep_free`.
+    keep: u64,
     /// A read ended with the kernel's device-gone completion: the compositor
     /// is gone, and every surface on this ring with it. Never cleared; a
     /// client re-attaches on a new ring.
@@ -1708,6 +1715,7 @@ impl EventRing {
             root: OwnedFd(root),
             layout_hint: false,
             refusals: 0,
+            keep: 0,
             gone: false,
             asks: 0,
         };
@@ -1716,6 +1724,36 @@ impl EventRing {
             return Err(if core.ask_gone() { TapError::Gone } else { TapError::Protocol });
         }
         Ok(EventRing { core: Rc::new(RefCell::new(core)) })
+    }
+
+    /// Keep `bytes` of the room that this program's account has: pixels that would leave less are
+    /// refused here as the account itself refuses them, with nothing sent. Heap and pixels are paid
+    /// by one account, and the kernel ends a program that touches a heap page there is no room for.
+    pub fn keep_free(&self, bytes: u64) {
+        self.core.borrow_mut().keep = bytes;
+    }
+
+    /// What this program's account says of the memory for pixels, the room less what is kept. No
+    /// room when it cannot be asked.
+    pub fn figures(&self) -> Figures {
+        let mut q = AccountQuery::default();
+        if t_account_query(&mut q) != 0 {
+            return Figures { taken: u64::MAX, room: 0 };
+        }
+        let c = &q.c[CLASS_ALLOC as usize];
+        Figures::new(c.used, c.reserved, c.limit, (q.limiting == CLASS_ALLOC).then_some(q.headroom))
+            .less(self.core.borrow().keep)
+    }
+
+    /// Whether there is room for the pixels of a `w` by `h` surface beside what is kept. True when
+    /// nothing is: the account then answers when it is asked for them.
+    pub fn has_room(&self, w: u32, h: u32) -> bool {
+        self.core.borrow().keep == 0 || self.figures().room >= funded_bytes(w, h)
+    }
+
+    /// `send_paid`, short of what is kept.
+    fn pay(&self, ctl: i64, w: u32, h: u32, line: &mut alloc::string::String) -> Result<i64, i64> {
+        if self.has_room(w, h) { send_paid(ctl, w, h, line) } else { Err(E_NOMEM) }
     }
 
     /// The session root fd (for the pane-tree files, `ctl`, ...). Owned by

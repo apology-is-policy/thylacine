@@ -50,7 +50,8 @@ pending RPC or additional thread is introduced by this extension.
 `storage resume TOKEN fund=ID` names the voucher that pays for the new generation (TAPESTRY.md
 18.3a). The client set it aside for the size it last acknowledged. If the pane has another size by
 then, nothing is allocated, the answer is E_AGAIN, the offer ends, and the next one follows
-the client's acknowledgement of the new size. A resume without the word is E_INVAL, and its offer
+the client's acknowledgement of the new size, or the pane's return to the size the client has,
+which leaves nothing to acknowledge. A resume without the word is E_INVAL, and its offer
 stands. No other storage line takes the word.
 
 `storage abort TOKEN` discards an unpresented resume generation after mapping
