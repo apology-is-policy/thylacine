@@ -1118,6 +1118,13 @@ DOSBOXCONF
         || { echo "==> expect form check FAILED -- see tools/check-expect-forms.py" >&2
              exit 1; }
 
+    # An unbound chord does nothing and says nothing, and the scenario blames the system.
+    echo "==> scenario chord check (a scenario presses what is bound)"
+    python3 "$REPO_ROOT/tools/check-scenario-chords.py" --self-test \
+        && python3 "$REPO_ROOT/tools/check-scenario-chords.py" --root "$REPO_ROOT" \
+        || { echo "==> scenario chord check FAILED -- see tools/check-scenario-chords.py" >&2
+             exit 1; }
+
     # WebKit's patches carry call numbers and limits of the kernel's, and most builds
     # do not compile WebKit.
     echo "==> WebKit number check (the patches and the kernel's headers agree)"

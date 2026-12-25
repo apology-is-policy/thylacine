@@ -248,7 +248,7 @@ after 1500
 typed "echo close $there > /dev/tapestry/layout\n"
 after 3000
 room 2
-key "meta_l+h meta_l+left meta_l+q"
+key "meta_l+h meta_l+left meta_l+shift+q"
 lc_within 20 {
     -re {EXTINCTION:|halcyond: (pane \d+ waits for memory to open its terminal|session tile leaf=\d+ (?:spawned|refused)[^\r\n]*)[\r\n]} {
         if {$expect_out(0,string) eq "EXTINCTION:"} { lc_extinction_fail "a pane beside the last terminal" }
@@ -290,7 +290,7 @@ lc_within 4 {
     eof { lc_fail "EOF after the last terminal" }
 }
 room all
-key "meta_l+q"
+key "meta_l+shift+q"
 lc_within 20 {
     -re {halcyond: session logout \(code 0\)} { lc_step "and that was the last" }
     -re {EXTINCTION:} { lc_extinction_fail "the end of the session" }

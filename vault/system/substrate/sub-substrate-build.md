@@ -58,6 +58,11 @@ form check: `--self-test` first, then `--stratum "$(stratum_src_dir)"` compares
 an unreadable header stops the build (ARCH 21.12 part 3: the cap is Stratum's, compared
 rather than copied).
 
+## The scenario chord check (2026-12-26)
+
+`tools/check-scenario-chords.py` runs right after the expect form check, fatal, its self-test
+first: a scenario may press only a chord that is bound ([[sub-substrate-interactive]]).
+
 ## The WebKit number check (2026-12-25)
 
 `tools/check-webkit-numbers.py`, after the expect form check, on every build with or without
