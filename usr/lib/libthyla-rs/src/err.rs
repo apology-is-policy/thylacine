@@ -204,8 +204,9 @@ pub enum Error {
     /// for a lexical directory leaf. Maps `T_E_ISDIR` = 21.
     IsADirectory,
 
-    /// Directory not empty: `remove_dir` on a populated directory.
-    /// POSIX `ENOTEMPTY` = 39. Server-originated, like `IsADirectory` (#80).
+    /// Directory not empty: `remove_dir` on a populated directory (the server's
+    /// answer, by value) or on a path that ends in `..` (the kernel's).
+    /// Maps `T_E_NOTEMPTY` = 39 (POSIX `ENOTEMPTY`).
     DirectoryNotEmpty,
 
     /// Symlink resolution did not terminate, or terminated on a link the caller

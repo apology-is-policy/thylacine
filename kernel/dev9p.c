@@ -267,7 +267,7 @@ s64 dev9p_open_errno(struct Spoor *c) {
 // a 9P-client-layer bug rather than a server verdict -> EIO.
 //
 // Note what does NOT need a registry entry: a server errno crosses BY VALUE,
-// named or not (ENOTEMPTY 39 has no T_E_* name). pouch's __syscall_ret and
+// named or not (EMLINK 31 has no T_E_* name). pouch's __syscall_ret and
 // libthyla-rs's Error::from_syscall_return both map numerically, so the
 // motivating cases (unlink-a-directory, rmdir-a-non-empty-directory) reached
 // userspace correctly with no ABI append at all. Only errnos the KERNEL

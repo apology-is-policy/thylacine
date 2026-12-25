@@ -10,7 +10,7 @@ validated-by: [prose, gate-smp]
 locks: []
 design: ["docs/VIVARIUM.md", "docs/LINEAGE.md"]
 created: 2026-08-06
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Native ceiling 145
 
@@ -1625,8 +1625,8 @@ every success, the end of a stream included, where they used to keep what the
 caller had put there; `msg_namelen` only beside a `msg_name`, and as the address's
 own length. A stream names nobody, as on Linux; it used to name the peer.
 
-Known differences: more than 1024 entries in a `recvmsg` is EINVAL where Linux says
-EMSGSIZE (not in the errno registry), and no flag of `recvmsg` is served.
+More than 1024 entries in a `recvmsg` is EMSGSIZE and in a `readv` EINVAL, as on
+Linux (vote 223). Known difference: no flag of `recvmsg` is served.
 
 Witnesses: `vivarium.a_vector_is_one_transfer` runs the real arms on a thread with
 user pages against a file that counts its calls and, from inside one, plays the

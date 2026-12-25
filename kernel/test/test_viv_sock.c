@@ -1963,7 +1963,7 @@ void test_vivsock_recvmsg_scatters_one_datagram(void) {
     TEST_EXPECT_EQ(g_rm.mh[RM_END].msg_controllen, 0ull, "not there either");
     TEST_EXPECT_EQ(g_rm.rc[RM_NO_NAME], 25, "with no buffer for the name");
     TEST_EXPECT_EQ(g_rm.mh[RM_NO_NAME].msg_namelen, 16u, "its length is not touched");
-    TEST_EXPECT_EQ(g_rm.rc[RM_TOO_MANY], -(s64)T_E_INVAL, "one entry too many");
+    TEST_EXPECT_EQ(g_rm.rc[RM_TOO_MANY], -(s64)T_E_MSGSIZE, "one entry too many");
     TEST_EXPECT_EQ(g_rm.reads[RM_TOO_MANY], 0u, "takes no datagram");
 
     TEST_ASSERT(g_rm.met[0] && g_rm.met[1], "a peer closed one socket and connected another");

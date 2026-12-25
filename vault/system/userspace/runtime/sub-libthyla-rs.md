@@ -510,8 +510,8 @@ None crossing a boundary; every ABI record belongs to
   which is one more unpinned copy of a bound the kernel also states as a
   literal.
 - **`Error`** — a flat enum of errno-mapped variants (measured from `as_errno`,
-  2026-11-02: 24 of the registry's 38 values, `NoLocks` 37 and `StaleFile` 116
-  the newest, plus `DirectoryNotEmpty`'s 39, which has no `T_E_*`), a catch-all
+  2026-12-25: 33 of the registry's 48 values, `DirectoryNotEmpty`'s 39 among
+  them since the kernel names it, vote 223), a catch-all
   carrying an integer, and two library-only variants for a read that ended
   early and a write that stopped making progress. No allocation: variants are
   unit or carry one integer, and `Display` uses static strings.

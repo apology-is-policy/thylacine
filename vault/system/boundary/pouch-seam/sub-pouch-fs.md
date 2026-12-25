@@ -34,7 +34,7 @@ locks: []
 abis: []
 design: ["docs/POUCH-DESIGN.md", "docs/LLVM-DESIGN.md", "docs/VIVARIUM.md"]
 created: 2026-08-01
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## fcntl locks and flock (2026-11-02, B-3h4, 0065)
 
@@ -372,7 +372,7 @@ Linux answer wins, because musl's target ABI is Linux.
 |---|---|
 | `mkdir("d/")` | creates `d` — strip alone; `file/` stays `EEXIST` |
 | `rmdir("d/")` | removes `d`; `f/` is `ENOTDIR` |
-| `rmdir("d/..")` | `ENOTEMPTY`: the kernel says `EEXIST`, POSIX's other name for it, and `unlinkat` translates |
+| `rmdir("d/..")` | `ENOTEMPTY`, the kernel's own answer (`T_E_NOTEMPTY`, vote 223) |
 | a leaf that is `.`, `..` or `/` | IDENTITY-DESIGN 9.3.1's table (`EISDIR`, `EINVAL`, `EBUSY`, `EEXIST`) |
 | `unlink("x/")` | `ENOENT` / `EISDIR` / `ENOTDIR`, and nothing is removed |
 | `open("x/", O_CREAT)` | `EISDIR`, existing or not (macOS says `ENOENT` when absent) |

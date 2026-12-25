@@ -15,7 +15,7 @@ hazards: [haz-shared-stream-desync]
 abis: []
 design: [docs/LARDER-DESIGN.md, docs/FID-LIFECYCLE-DESIGN.md, docs/POUNCE-DESIGN.md]
 created: 2026-07-31
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## An op refused for want of room goes out once more (vote 214, 2026-12-22)
 
@@ -679,7 +679,7 @@ which **is** the flat generic-failure sentinel, so it becomes `-T_E_ACCES`
 — the registry's sanctioned permission-denied stand-in. A deliberate small
 lie, chosen over reporting a permission problem as an I/O error. Everything
 else in `[-4095,-2]` crosses unchanged, including codes with no `T_E_*`
-name (EISDIR 21, ENOTEMPTY 39, EXDEV 18): **a SERVER errno crosses by
+name (as EISDIR 21, EXDEV 18 and ENOTEMPTY 39 were): **a SERVER errno crosses by
 value**, and both boundary lines map numerically, so the motivating cases
 needed zero registry appends. Only errnos the KERNEL originates must be
 named.

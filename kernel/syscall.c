@@ -6207,9 +6207,7 @@ static s64 unlink_entry(struct Proc *p, const struct dir_entry *e, u32 flags) {
     case KPATH_LEAF_NAME:   break;
     case KPATH_LEAF_ROOT:   return rmdir ? -(s64)T_E_BUSY  : -(s64)T_E_ISDIR;
     case KPATH_LEAF_DOT:    return rmdir ? -(s64)T_E_INVAL : -(s64)T_E_ISDIR;
-    // POSIX allows EEXIST for a directory that is not empty; ENOTEMPTY, which Linux
-    // answers, has no name in the registry (ERRORS.md).
-    case KPATH_LEAF_DOTDOT: return rmdir ? -(s64)T_E_EXIST : -(s64)T_E_ISDIR;
+    case KPATH_LEAF_DOTDOT: return rmdir ? -(s64)T_E_NOTEMPTY : -(s64)T_E_ISDIR;
     }
 
     s64 err = 0;
@@ -14798,6 +14796,8 @@ static s64 viv_sock_recvmsg(struct Proc *p, u64 fd_raw, u64 msg_va, u64 flags) {
 
     struct sys_user u = { .va = mh.msg_iov };
     u64 total;
+    // Too long a vector is EMSGSIZE here and EINVAL to readv, on Linux too.
+    if (mh.msg_iovlen > (u64)VIV_UIO_MAXIOV) { rc = -(s64)T_E_MSGSIZE; goto out; }
     rc = viv_iov_check(mh.msg_iov, mh.msg_iovlen, &u.iovcnt, &total);
     if (rc < 0) goto out;
 
