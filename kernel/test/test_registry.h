@@ -2585,6 +2585,7 @@ void test_mycelium_drop(void);
 void test_mycelium_who_pays(void);
 void test_mycelium_offer_then_install(void);
 void test_mycelium_ends_with_the_makers_handle(void);
+void test_mycelium_a_moved_end_keeps_its_offers(void);
 void test_mycelium_ends_with_the_receiving_end(void);
 void test_mycelium_loops_end(void);
 void test_mycelium_release_gives_way(void);
