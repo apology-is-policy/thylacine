@@ -119,9 +119,11 @@ pub struct StatusBar {
     /// condition state (`Slots::stable`: never the centred text's landing,
     /// never the label's width), never per paint, so the row-relative legs
     /// after a command see no extra row.
-    /// (the fixed slots, the condition, the notice, running, the pane count
-    /// -- the count is in the key because `2 PANES` and `4 PANES` are one
-    /// width and would share a `clock` slot).
+    /// (the fixed slots, the condition, the notice, running, the pane count, the
+    /// focused pane's name on the Instrument bar, the workspaces, the display
+    /// mode -- the count is in the key because `2 PANES` and `4 PANES` are one
+    /// width and would share a `clock` slot, and the name because a pane gets
+    /// its title after it is listed).
     /// S4: the workspace half of the key is the LIST plus the active
     /// position, not a count -- a switch between two workspaces of an equal
     /// count would otherwise not change the key, and the re-say W-3 added
@@ -132,6 +134,7 @@ pub struct StatusBar {
         Option<(String, bool)>,
         bool,
         u32,
+        String,
         (Vec<u8>, u8),
         halcyond::modeview::DisplayMode,
     )>,
@@ -367,6 +370,9 @@ impl StatusBar {
                     model.notice.clone(),
                     inst && model.running,
                     if inst { model.pane_count } else { 0 },
+                    // A native pane is listed before its program gives it a title, so a
+                    // bar painted between the two would never say the title.
+                    if inst { model.name.clone() } else { String::new() },
                     // W-3: the workspace pair is part of what the bar SHOWS,
                     // so it must be part of what decides a re-say. Without it
                     // a switch that changes nothing else -- which is the

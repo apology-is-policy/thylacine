@@ -428,8 +428,9 @@ pub extern "C" fn rs_main() -> i64 {
         let mut nope = LineEditor::new();
         let _ = nope.feed_bytes(b"\x1b[80R"); // one param -> not a CPR
         let _ = nope.feed_bytes(b"\x1b[0;0R"); // zero size -> rejected
+        let _ = nope.feed_bytes(b"\x1b[1;2R"); // Shift+F3, which has a report's shape
         if nope.cols().is_some() {
-            return fail("winsize: a non-CPR / zero-size report set a width");
+            return fail("winsize: a non-CPR / zero-size report or a key set a width");
         }
 
         // Width UNKNOWN: render is byte-preserved (the pre-fix newline-only

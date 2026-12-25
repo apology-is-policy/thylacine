@@ -304,7 +304,9 @@ extern "C" fn pump_in(arg: u64) {
                         // new size when the output thread wakes on it.
                         sh.pending_resize
                             .store(((cols as u32) << 16) | rows as u32, Ordering::Relaxed);
-                        set_winsize(sh.n, cols, rows);
+                        if !set_winsize(sh.n, cols, rows) {
+                            t_putstr("kaua-term: the tile's size could not be set (ptyfs's fid table is full?): its programs keep the old one\n");
+                        }
                     }
                     Ok(Input::Rebind) => rebind(sh),
                     // halcyond is trusted; a bad frame is a bug, not an attack --

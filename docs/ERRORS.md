@@ -582,6 +582,10 @@ trigger surfaces; self + Fable audit before the arc closes):
   `-1`. A
   union keeps Plan 9's skip: a member that cannot answer does not hide a name a
   later member holds, and its cause is reported only when no member holds the name.
+  **A shortage is no such cause (operator vote 230, 2026-12):** `EMFILE`, `ENFILE` and
+  `ENOMEM` say that a member was not asked, so skipping it would answer with a later
+  member's file, and a removal would remove that one. The search, the open and the
+  listing end with that error, whoever ran short, the caller or the member's server.
 - **ER-3** — the rest of the surface: the local-validation `-1` sites
   (`EBADF`/`EINVAL`/`ACCES`/`FAULT`/...) across the syscall families.
   **The four FS name-op handlers LANDED at #80** (`SYS_WALK_OPEN`,

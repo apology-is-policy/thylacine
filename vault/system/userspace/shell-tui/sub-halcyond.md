@@ -2139,7 +2139,11 @@ move. They print RAW: `workspaces N active0 K`, where `active0` is the model's
 ZERO-BASED field. Printing the one-based number the header carries would have
 made a missing conversion invisible -- the witness would echo the compositor
 and agree with itself. (`ws [..]` earlier in the same line is the workspace
-SLOT's geometry, an unrelated field that happens to share three letters.)
+SLOT's geometry, an unrelated field that happens to share three letters.) On the
+Instrument bar the key has the focused pane's name as well, since 2026-12-25: a native
+pane is listed before its program gives it a title (`create`, then `title`), and a bar
+painted between the two said the new pane count with the old name and nothing after it.
+The working directory and the command are not in the key.
 
 ## The existence probe needed a control, and the chips were never wired (2026-09-15, HALCYON-WORKSPACES round 1)
 

@@ -485,10 +485,13 @@ Three things about that set are not guessable and cost a round each:
   the object nor its device nor the instance is destroyed by a command: they end with
   the context (`test/memory-spent.py <mesa>
   <new directory>` runs these functions over a recorded host, with fifteen faults; no build
-  has a Mesa tree, so run it when 0025 is exported). The waits for a refused buffer, ring, memory or
+  has a Mesa tree, so run it when 0025 is exported. It lifts them out of their file, so what
+  the file itself lacks only a build of Mesa shows). The waits for a refused buffer, ring, memory or
   image let go of the renderer's or the winsys's mutex, so the program's other
   threads go on. Applied to 0024's tree, the emitted file gives the tree
   `763485ee8ff1e9593e105ab707ee65d4b9c9ff5d`, the commit's own.
+- `0027` — the memory code includes the instance it writes to. 0025 does not
+  compile without it. It applies with 0026 in front of it and without.
 
   **Both are in the archives only once they are built again.** `libOSMesa.a` in
   `build/clade/gl/` and the Venus set in `build/clade/venus/` hold their own copy

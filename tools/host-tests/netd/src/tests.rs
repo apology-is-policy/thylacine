@@ -1186,6 +1186,10 @@ fn an_empty_datagram_has_its_own_time() {
     later(&mut m, 2);
     m.turn();
     assert_eq!(m.read(d, ASK | NOWAIT, 9), Err(p9::E_HOSTUNREACH));
+    // Given up, it is no reason to look.
+    later(&mut m, 2);
+    m.turn();
+    assert_eq!(m.net.rest_ms(false), IDLE_POLL_MAX_MS);
     // One that is closed at once still has its time to leave.
     assert_eq!(m.write(d, ASK, b""), Ok(0));
     m.close(d);
@@ -1509,9 +1513,14 @@ fn frame(ip: [u8; 4], kind: [u8; 2], body: &[u8]) -> Vec<u8> {
 
 /// Its answer to an ARP request.
 fn arp_reply(ip: [u8; 4]) -> Vec<u8> {
+    arp_reply_to(ip, [10, 0, 0, 1])
+}
+
+fn arp_reply_to(ip: [u8; 4], to: [u8; 4]) -> Vec<u8> {
     let mut b = vec![0, 1, 8, 0, 6, 4, 0, 2, 2, 0, 1, ip[1], ip[2], ip[3]];
     b.extend(ip);
-    b.extend([2, 0, 0, 0, 0, 1, 10, 0, 0, 1]);
+    b.extend([2, 0, 0, 0, 0, 1]);
+    b.extend(to);
     frame(ip, [8, 6], &b)
 }
 
