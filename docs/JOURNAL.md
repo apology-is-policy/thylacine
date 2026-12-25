@@ -22,6 +22,22 @@ needed the operator.
 
 
 ---
+## 2026-12-25 (aux): a pane's program gets its terminal
+
+The Mac runner arc, a defect that its reviews turned up, on main 61d743b26. Opus 5.6.
+
+**What came out.** A pane of Halcyon can name a program as its tag. The terminal's host started it without the shell, so it had no session and no foreground group: `^C` and the pane's size reached nobody, an editor got its keys by the line, and it was still there when the pane had been closed (OPEN-BUGS 12:37:27Z). The operator chose the shell for it (M136), as rio does with `rc -c`. The closed pane was the second half: its terminal waited for everybody who had it open, the compositor killed it after two seconds, and an editor lost its text (K2-6 of 2026-12-24T20:03:04Z). The terminal ends with its shell now, and that end is the hangup.
+
+**Numbers.** On guests, one run each: `tag-tile` PASS [103s], and red with the terminal of before, at the closed pane; `ls-gfx-session` PASS [150s]; `ls-halcyon-session-instrument` PASS [203s], and red with a header that names the shell; `ls-halcyon-manual` PASS [740s], all its legs; `pty-4`, `pts-probe`, `nora-tile` and `ls-7` PASS on the first form of the change. On the host, 16 planted faults out of 16 turn a test red. No kernel file is touched.
+
+**Wrong turns.**
+- I changed the spawn line and the way a pane ends, and looked for their readers each time with too narrow a search. Two scenarios waited for the old line (first review), a third called the new end a failure (second review), and four took the tour's line for a shell's. The question to ask is who reads what this program prints, over the whole tree.
+- The probe stopped `cat` and typed `fg` at the shell. The shell never got it: a stopped reader keeps its read, since nothing sends `tty:ttin`. That looked like a fault of `--run`.
+- The manual's scenario was red on the last run at a leg that has nothing to do with this: it waited for a tile that was there. Two lines that come in either order stood in two patterns, and the first pattern had thrown the other's line away. A search over all scenarios found one more loop of that form, whose comment said that it had only one.
+- `every pane is called ut` was mine too: the header took the first word of what is started, and that is the shell now. A session scenario reads the header's name since.
+
+**What is not covered.** The four scenarios of the paste and of the hidden tiles need an image with the interaction qualification, and did not run.
+
 ## 2026-12-25 (aux): an image that does not name its builder
 
 The Mac runner arc, station 10, on main a09430c67. Opus 5.6.

@@ -11,3 +11,4 @@ path = "src/main.rs"
 kaua = { path = "../lib/kaua" }
 libthyla-rs = { path = "../lib/libthyla-rs" }
 ptyhold = { path = "../lib/ptyhold" }
+libhalcyon = { path = "../lib/libhalcyon" }

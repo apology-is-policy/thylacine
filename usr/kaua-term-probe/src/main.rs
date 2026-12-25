@@ -26,6 +26,7 @@ mod clipboard_async;
 mod clipboard_client;
 mod stopped_nora;
 mod nora_tile;
+mod tag_tile;
 mod tile_follow;
 mod ut_paste;
 mod paste_flow;
@@ -196,6 +197,7 @@ pub extern "C" fn rs_main() -> i64 {
         if arg == b"--clipboard" { return clipboard_client::run(); }
         if arg == b"--stopped-nora" { return stopped_nora::run(); }
         if arg == b"--nora-tile" { return nora_tile::run(); }
+        if arg == b"--tag-tile" { return tag_tile::run(); }
         if arg == b"--tile-follow" { return tile_follow::run(); }
         if arg == b"--tile-follow-child" { return tile_follow::child(); }
         if arg == b"--tile-follow-parent" { return tile_follow::parent(); }

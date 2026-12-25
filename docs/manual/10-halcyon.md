@@ -327,6 +327,11 @@ that name exists, and deleting a layout supplied with the image is refused,
 because `halcyon layout delete` removes only layouts saved in
 `~/lib/halcyon/layouts`; both exit with status 1.
 
+A saved command is one program and its arguments, separated by blanks. The shell
+runs it in your home directory as it runs a command typed at the prompt, except
+that nothing in it is interpreted: quotes, `$` and `;` reach the program as they
+are.
+
 To arrange tiles at every login, put the commands in `~/lib/halcyon.rc`.
 
 ### Default chords
@@ -392,7 +397,9 @@ Each tile is backed by a terminal process, `kaua-term`, which the compositor
 starts as the same user. The terminal owns a pseudo-terminal, runs the tile's
 program on it, and forwards the program's screen to the compositor as a stream
 of records. A tile's program therefore runs as the user, with the user's
-authority.
+authority. The program a terminal starts is always the shell. For a tile with
+a saved command it is `ut --run` followed by the command's words: the shell
+sets the terminal up, runs that one program, and exits with its status.
 
 The compositor lays out and draws every tile from those records. Because each
 tile's output is parsed in the compositor, a malformed stream from one tile is
@@ -475,11 +482,15 @@ history. Under the legacy profile a tile whose program exits with status 0
 closes, and one whose program fails or whose stream breaks is frozen until it
 is closed.
 
+`Ctrl+Z` in a tile that was started with a command stops the program, if it
+reads the terminal by lines, and leaves a prompt in the tile. `fg` continues
+the program there. The tile belongs to the shell from then on and stays open
+when the program ends.
+
 Closing a tile closes the compositor's channel to its terminal. The terminal
-then ends the tile's program, usually the shell, with a kill that cannot be
-caught, and exits once that program has exited; a terminal still running two
-seconds later, because a command the shell started holds it open, is killed
-by the compositor. The end of the terminal is a hangup: the command in the
+then ends the shell with a kill that cannot be caught, and exits once the shell
+has exited. A terminal still running two seconds later is killed by the
+compositor. The end of the terminal is a hangup: the command in the
 foreground receives the `tty:hup` note and ends unless it handles the note. A
 job running in the background receives no note and keeps running, although
 its terminal is gone: a read from the terminal returns the end of the input,
