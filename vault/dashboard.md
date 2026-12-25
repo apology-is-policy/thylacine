@@ -122,9 +122,9 @@ Generated — do not edit between the markers (`quaestor render`).
 - 2026-12-25 [[chg-2026-12-25-a-limit-that-lets-go]] — Five wrong recovery phrases close a name for a minute
 - 2026-12-25 [[chg-2026-12-25-first-start]] — A copied system gets its owner at its first start
 - 2026-12-25 [[chg-2026-12-25-no-memory-is-said]] — Four answers that said something else than what had happened
+- 2026-12-25 [[chg-2026-12-25-one-page-stock]] — Each CPU parks single pages alone; a 2 MiB block goes back to the buddy at once
 - 2026-12-25 [[chg-2026-12-25-only-keys]] — The only keys to a home are not thrown away
 - 2026-12-25 [[chg-2026-12-25-room-before-the-frame]] — A 9P request waits for a tag and for room before its frame is built
 - 2026-12-25 [[chg-2026-12-25-saved-means-saved]] — What was not saved is said not to be saved: corvus, nora, and the programs that replace a file
 - 2026-12-25 [[chg-2026-12-25-the-end-of-the-machine]] — The kernel's half of switching off: CAP_POWER, /ctl/power and the end of every session
-- 2026-12-24 [[chg-2026-12-24-r42]] — Review round 42: what a borrowed root may not do, and what a stall uses up
 <!-- generated:end -->
