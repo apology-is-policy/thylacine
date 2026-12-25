@@ -2,11 +2,13 @@
  * way to src/proc.rs. Compiled by tools/host-tests/netd/build.rs. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -14,6 +16,7 @@
 #include <time.h>
 #include "syscall.h"
 #include "lookup.h"
+#include "stdio_impl.h"
 #include "_pouch_fs.h"
 #include "_pouch_pair.h"
 #include "_pouch_signal.h"
@@ -77,6 +80,8 @@ static long cancel(void)
 		self.state = PTHREAD_CANCEL_DISABLE;
 		return -ECANCELED;
 	}
+	/* As pthread_exit has it: what the handlers call is cancelled no more. */
+	self.state = PTHREAD_CANCEL_DISABLE;
 	while (self.cleanup) {
 		struct __ptcb *cb = self.cleanup;
 		self.cleanup = cb->__next;
@@ -87,7 +92,8 @@ static long cancel(void)
 
 long (__syscall_cp)(long n, long a, long b, long c, long d, long e, long f)
 {
-	if (self.state == PTHREAD_CANCEL_DISABLE) return host_call(n, a, b, c, d, e);
+	if (self.state == PTHREAD_CANCEL_DISABLE || (self.state && n == SYS_close))
+		return host_call(n, a, b, c, d, e);
 	if (k_cancelled()) return cancel();
 	long r = host_call(n, a, b, c, d, e);
 	return r == -EINTR && k_cancelled() ? cancel() : r;
@@ -113,7 +119,10 @@ int pthread_setcancelstate(int new, int *old) { return __pthread_setcancelstate(
 int ty_try(long (*f)(long, long, long, long, long, long), const long *a, long *r)
 {
 	self.cleanup = 0;
-	if (_setjmp(self.out)) return 1;
+	if (_setjmp(self.out)) {
+		self.state = PTHREAD_CANCEL_ENABLE;
+		return 1;
+	}
 	*r = f(a[0], a[1], a[2], a[3], a[4], a[5]);
 	return 0;
 }
@@ -127,13 +136,25 @@ int ty_errno(void) { return err; }
 int close(int fd)
 {
 	if (fd >= 0 && fd & POUCH_SOCK_TAG) return pouch_sock_close(fd);
-	return (int)__syscall_ret(__syscall(SYS_close, fd));
+	long r = __syscall_cp(SYS_close, fd);
+	return (int)__syscall_ret(r == -EINTR ? 0 : r);
 }
 
+/* The one way /net/dns is opened. */
 int open(const char *path, int flags, ...)
 {
-	return (int)__syscall_ret(k_unknown(SYS_open));
+	if (flags != (O_RDWR|O_CLOEXEC)) return (int)k_unknown(SYS_open);
+	return (int)__syscall_ret(k_open(path, strlen(path), 2));
 }
+
+/* No /etc/hosts and no /etc/services, as on the device. */
+FILE *__fopen_rb_ca(const char *path, FILE *f, unsigned char *b, size_t n)
+{
+	errno = ENOENT;
+	return 0;
+}
+
+int __fclose_ca(FILE *f) { return (int)k_unknown(-3); }
 
 void *__mmap(void *at, size_t n, int prot, int flags, int fd, off_t off)
 {

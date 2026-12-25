@@ -1,0 +1,17 @@
+{
+  "comment": "libpsl runs its five test programs from automake (tests/Makefile.am PSL_TESTS), which registers nothing a cross build could list. These are the same five in CTest's JSON shape, run as automake runs them: from the build tree's tests/, with no argument. @BUILD@ is the build tree.",
+  "kind": "ctestInfo",
+  "version": { "major": 1, "minor": 0 },
+  "tests": [
+    {"name": "is-public", "command": ["@BUILD@/tests/test-is-public"],
+      "properties": [{"name": "WORKING_DIRECTORY", "value": "@BUILD@/tests"}] },
+    {"name": "is-public-all", "command": ["@BUILD@/tests/test-is-public-all"],
+      "properties": [{"name": "WORKING_DIRECTORY", "value": "@BUILD@/tests"}] },
+    {"name": "is-cookie-domain-acceptable", "command": ["@BUILD@/tests/test-is-cookie-domain-acceptable"],
+      "properties": [{"name": "WORKING_DIRECTORY", "value": "@BUILD@/tests"}] },
+    {"name": "is-public-builtin", "command": ["@BUILD@/tests/test-is-public-builtin"],
+      "properties": [{"name": "WORKING_DIRECTORY", "value": "@BUILD@/tests"}] },
+    {"name": "registrable-domain", "command": ["@BUILD@/tests/test-registrable-domain"],
+      "properties": [{"name": "WORKING_DIRECTORY", "value": "@BUILD@/tests"}] }
+  ]
+}

@@ -1922,7 +1922,9 @@ for it:
 trip per open. The bit covers the open's wait and not the walk to it: a failed walk
 has no errno to carry `EINTR` and reads as `ENOENT`, so the resolver rides a caught
 note through the walk, as a Linux path lookup does, for either phenotype. A native slow file is its stat type: `S_IFIFO`, `S_IFCHR` or
-`S_IFSOCK`, and netd's `data` and `listen` report `S_IFSOCK`.
+`S_IFSOCK`. netd's `data` reports `S_IFSOCK`, and its question files `cs` and
+`dns`, whose answer may be ten seconds away, report `S_IFCHR`. Its `listen` is a
+plain file: a note that unwound the read of it would lose the connection it names.
 
 A call that is not on the list rides the note out. Death still unwinds it,
 because `thread_die_pending` is checked first and is unchanged. The note is

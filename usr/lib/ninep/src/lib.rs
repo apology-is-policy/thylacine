@@ -119,7 +119,7 @@ pub const P9_QTPOLL: u8 = 0x01;
 
 // Linux dirent type byte (the `d_type` of a Treaddir entry). The kernel
 // dev9p client passes this through verbatim to the userspace readdir
-// consumer; only DIR vs REG matter for the /net tree.
+// consumer. It is the file type of an st_mode, 12 bits down.
 pub const DT_DIR: u8 = 4;
 pub const DT_REG: u8 = 8;
 pub const DT_LNK: u8 = 10;

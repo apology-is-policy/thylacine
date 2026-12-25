@@ -239,5 +239,7 @@
 0081-pouch-poll-every-descriptor.patch
 # 0082 (operator vote 216, OPEN-BUGS (fv)): unlink, mkdir, rename and open(O_CREAT) hand the kernel a whole path and take no descriptor of their own.
 0082-pouch-whole-path-calls.patch
+# 0083 (OPEN-BUGS (ij), (ik), B-3l): getaddrinfo asks netd through /net/dns, and says why a name has no address.
+0083-pouch-names-through-net-dns.patch
 # 0086 (operator vote of 2026-12-25): SIGTTIN is tty:ttin, a read of the terminal from the background.
 0086-pouch-sigttin.patch
