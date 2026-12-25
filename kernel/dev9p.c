@@ -1411,6 +1411,7 @@ struct Spoor *dev9p_attach_client(struct p9_client *client, u32 root_fid) {
         spoor_clunk(c);
         return NULL;
     }
+    p->at_root = true;
     c->aux = p;
     // Per-instance device number (Plan 9 Chan.dev). EVERY dev9p Spoor shares
     // dc='9' and every attach root has qid.path 0, so without a per-session
@@ -1686,6 +1687,7 @@ static struct Walkqid *dev9p_walk(struct Spoor *c, struct Spoor *nc,
         __atomic_store_n(&new_priv->lock_ident, ident, __ATOMIC_RELEASE);
         new_priv->wb_gen  = src_priv->wb_gen;
         new_priv->wb_name = src_priv->wb_name;
+        new_priv->at_root = src_priv->at_root;
     }
     // A navigation handle's sample (votes M22a, M27); an open takes its own.
     if (nc->qid.type == 0)

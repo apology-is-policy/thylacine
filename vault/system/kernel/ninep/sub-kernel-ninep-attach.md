@@ -385,16 +385,27 @@ from one opened `/srv` name share one `struct p9_again`: the name and its two id
 newest session's root, referenced) and the list of those who wait.
 
 - `p9_attached_remember(root, of)`: the first session gets the record, before its root is
-  published. `a->again` and `a->root_qid` never change after that.
+  published. `a->again` never changes after that.
 - `p9_attached_again(a, src, &why)`, behind `Dev.again`: answers at once with NULL unless the
-  session has a record, `src` is its root (by `qid.path`: a clone of the root is one too, a
-  directory below it is not) and its server is gone. Then: `next` if its server lives; else
+  session has a record, `src` is its root (`dev9p_priv.at_root`, [[sub-kernel-ninep-dev9p]]: a
+  clone of the root is one too, a directory below it is not, whatever number its server gave
+  it) and its server is gone. Then: `next` if its server lives; a refusal (`T_E_IO`) if the
+  walker is the one that has posted the name now (`devsrv_again_is_mine`), asked at every round,
+  since as a waiter it would keep the opener waiting too, whom it has yet to accept; else
   the first caller sets `busy` and opens the name, and the others register on the list BEFORE
   they read `busy`, and sleep until the opener has cleared it and walked the list (I-9). A
   caught note or a death ends the sleep.
 - The opener has one way out (`again_open`): it sets `next` or not, clears `busy`, wakes
   everybody. Those who wake look again, so an opener that was killed or whose server died
   passes the turn on.
+- A stop, a debugger's or a job's, passes the turn on too: whoever may suspend one program could
+  else hold up every path through the mount, in every namespace, for as long as he liked.
+  `again_open` sets `Thread.stop_gives_up` around the opening; the 9P client then ends the
+  handshake where a stop would park it ([[sub-kernel-ninep-client]]). The opener parks after
+  that (`proc_stop_sleeper_park`), with nothing held and on no list, and looks again when it is
+  continued. Each such round costs the server one connection that says nothing. Two who race for
+  the turn have no order between them, so a program that is stopped and continued without end
+  can win it many times; it ends with the first opening that is let run, whoever's it is.
 - An opening that a LIVING server let run into `SRVCONN_HANDSHAKE_DEADLINE_NS` counts in `limits`,
   and whoever waited through it returns with nothing instead of sitting through the next one.
 - `p9_attached_newest(a, src)`, behind `Dev.newest`: the `devno` of `next`, 0 for none or for
@@ -582,6 +593,10 @@ are rare (mount-time); nothing here is hot.
   the root that asks, and for a waiter who is told of a time limit he did not sit through:
   `srv_again.a_second_death_makes_a_third_session`, `srv_again.only_a_dead_root_asks`,
   `srv_again.a_lost_opening_passes_the_turn`.
+- **Nobody waits for one who need not go on.** A new sleep in the opener's path must end at a
+  stop (`stop_gives_up`), and the server must never be among those who wait:
+  `srv_again.a_stopped_opener_passes_the_turn` (in Tversion's answer and in Tattach's, resumed,
+  killed, and with nobody else there), `srv_again.a_server_does_not_wait_for_itself`.
 - **The failure-path ledger**: every exit must leave (adapter ref ×
   srvconn ref × attached ref × spoor refs) balanced — the 16c rounds found
   three distinct imbalances (R1-F5 missing destroys, R2-F2R2 adapter leak,

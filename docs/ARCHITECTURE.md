@@ -2813,7 +2813,8 @@ load-bearing properties:
   `docs/NET-SUPERVISION-DESIGN.md`). A path that crosses a mount whose source is the root of a
   9P session opened from `/srv`, and whose server is gone, opens the name again and goes on in
   the new session; the new root takes the old one's place in this Territory's entries. What was
-  open before stays dead (I-11).
+  open before stays dead (I-11), and so does the mount in a Territory that has a mount upon a
+  directory inside the old tree, which the new one would show uncovered.
 - **`..` containment** — `..` pops an in-call **trail** (the stack of resolved
   Spoors) and can never resolve above `root_spoor` (the chroot/pivot boundary, I-1).
   The bottom of the trail is the base -- or, when the base is itself a mount

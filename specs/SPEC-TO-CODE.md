@@ -4443,6 +4443,8 @@ two of them.
 | `Sleeps` | `p9_attached_again`: on the list first, then `busy` under the lock, then `tsleep_noteintr` |
 | `Elect` | the same look with `busy` clear: it sets it. With no post of the name `devsrv_open_again` answers at once, which the model folds into the look |
 | `ShakeOk`, `ShakeFails`, `ShakeLimit` | `again_open`: one way out, which sets `next` or counts a time limit, clears `busy` and wakes the list |
+| `Stop`, `Resume` | a debugger's or a job's stop on the walker's Proc and its end; neither is owed |
+| `GivesUp` | `client_stop_gives_up`: a stop ends the opener's handshake at its first sleep, in Tversion's exchange or in `client_debug_stop_park`; `again_open` goes its one way out, and `proc_stop_sleeper_park` is `parked` |
 | `Killed` | a death or a caught note, in the wait (`TSLEEP_INTR`, `TSLEEP_NOTEINTR`) or in the handshake, which returns through the same way out |
 | `Post`, `Dies`, `Breaks` | the service posted; its poster dead; one connection broken while the server lives (`p9_client_is_gone`) |
 
@@ -4451,5 +4453,5 @@ of each entry in one hold of `ns_lock`, with `mount`'s own cycle check, so what
 it reaches `territory.tla`'s two actions reach.
 
 Gate: `specs/check-srv-again.sh`. Clean counts (distinct / generated):
-- `srv_again`: 19,088 / 50,368, with `Ends`
-- `srv_again_four`: 273,231 / 855,909, safety alone
+- `srv_again`: 243,583 / 982,024, two stops, with `Ends`
+- `srv_again_four`: 1,695,211 / 6,853,139, one stop, safety alone

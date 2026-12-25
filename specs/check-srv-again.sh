@@ -24,8 +24,8 @@ trap 'rm -rf "$TMP"' EXIT
 STAMP="$TMP/stamp"; : > "$STAMP"
 
 # clean: cfg, expected distinct states, expected generated states ("-" = do not pin)
-CLEAN="srv_again:19088:50368
-srv_again_four:273231:855909"
+CLEAN="srv_again:243583:982024
+srv_again_four:1695211:6853139"
 
 # red: cfg, kind as TLC reports it, the property that must be the one reported
 RED="srv_again_buggy_two:Invariant:AtMostOne
@@ -34,13 +34,23 @@ srv_again_buggy_busy_leak:Invariant:BusyIsSomebody
 srv_again_buggy_kill_no_wake:Invariant:WaitHasSomebody
 srv_again_buggy_no_wake:Invariant:WaitHasSomebody
 srv_again_buggy_hand_all:Invariant:Honest
-srv_again_buggy_hand_none:Invariant:OneLine"
+srv_again_buggy_hand_none:Invariant:OneLine
+srv_again_buggy_stop_refuses:Invariant:Honest
+srv_again_buggy_stop_holds:Temporal:Ends"
 
 run() {  # $1 = cfg basename -> sets RC, LOG and SECS
     LOG="$TMP/$1.log"; t0=$(date +%s)
     java ${JAVA_OPTS:-} -cp "$JAR" tlc2.TLC -workers "${WORKERS:-auto}" -deadlock \
         -metadir "$TMP/$1.meta" -config "$1.cfg" srv_again.tla > "$LOG" 2>&1
     RC=$?; SECS=$(($(date +%s) - t0)); echo x >> "$TMP/ran"
+}
+# TLC 2.19 names a violated invariant, but of a property says only that one was; a cfg
+# whose verdict is a property therefore lists that one alone.
+fired() {
+    [ "$1" = Temporal ] || { grep -q "$1 $2 is violated" "$LOG"; return; }
+    grep -q "Temporal property $2 was violated" "$LOG" && return 0
+    grep -q "Temporal properties were violated" "$LOG" && [ "$(grep -c '^PROPERTY' "$cfg.cfg")" -eq 1 ] &&
+        grep -q "^PROPERTY $2\$" "$cfg.cfg"
 }
 wanted() { case "$ONLY" in =*) [ "=$1" = "$ONLY" ]; return;; esac; case "$1" in *"$ONLY"*) return 0;; esac; return 1; }
 
@@ -71,7 +81,7 @@ echo "$RED" | while IFS=: read -r cfg kind want; do
     if [ "$RC" -eq 0 ]; then
         echo "FAIL $cfg: rc=0 -- no counterexample; $want is unguarded"
         echo fail > "$TMP/failed"
-    elif ! grep -q "$kind $want is violated" "$LOG"; then
+    elif ! fired "$kind" "$want"; then
         echo "FAIL $cfg: rc=$RC but not via $want -- got: $(grep 'Error:' "$LOG" | head -2 | tr '\n' ' ')"
         echo fail > "$TMP/failed"
     else

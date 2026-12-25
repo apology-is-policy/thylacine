@@ -211,10 +211,11 @@ static struct Spoor *stalk_stand_on_source(struct Territory *t, struct Spoor *sr
                                            int *why) {
     int out = 0;
     struct Spoor *now = (src && src->dev && src->dev->again) ? src->dev->again(src, &out) : NULL;
-    if (now && mount_source_replace(t, src, now) != 0) {
+    int rc = now ? mount_source_replace(t, src, now) : 0;
+    if (rc != 0) {
         spoor_clunk(now);
         now = NULL;
-        out = T_E_LOOP;
+        out = rc == MOUNT_REPLACE_RING ? T_E_LOOP : 0;      // else the mount stays the dead one it is
     }
     if (!now) {
         if (out == 0) return stalk_stand_on(src, lend, why);

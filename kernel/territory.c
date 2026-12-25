@@ -1565,13 +1565,21 @@ int mount_source_replace(struct Territory *territory, struct Spoor *old, struct 
 
     int rc = 0;
     u32 swapped = 0;
+    bool sourced = false, inside = false;
     spin_lock(&territory->ns_lock);
-    for (struct PgrpMount *m = territory->mfirst; m; m = m->tnext) {
+    // What this namespace has mounted inside the old tree would not be found in the new one, and
+    // the directory it covers would lie open there.
+    for (const struct PgrpMount *m = territory->mfirst; m; m = m->tnext) {
+        if (m->source == old && !(m->flags & MCOVERED))              sourced = true;
+        if (m->head->dc == old->dc && m->head->devno == old->devno)  inside  = true;
+    }
+    if (sourced && inside) rc = MOUNT_REPLACE_INSIDE;
+    for (struct PgrpMount *m = territory->mfirst; m && rc == 0; m = m->tnext) {
         if (m->source != old || (m->flags & MCOVERED)) continue;
         // I-3: a point may lie in the new tree already, made through a descriptor.
         if (would_create_mount_cycle(territory, spoor_mkey(now),
                                (struct mkey){ m->head->dc, m->head->devno, m->head->qid_path })) {
-            rc = -1;
+            rc = MOUNT_REPLACE_RING;
             break;
         }
         spoor_ref(now);

@@ -597,6 +597,11 @@ static struct p9_attached *root_session(struct Spoor *root) {
     return p && p->magic == DEV9P_PRIV_MAGIC ? p->attached_owner : NULL;
 }
 
+static bool is_root(const struct Spoor *c) {
+    const struct dev9p_priv *p = (const struct dev9p_priv *)c->aux;
+    return p && p->magic == DEV9P_PRIV_MAGIC && p->at_root;
+}
+
 bool p9_attached_remember(struct Spoor *root, const struct SrvAgain *of) {
     struct p9_attached *a = root_session(root);
     if (!a || a->again) return false;
@@ -605,7 +610,6 @@ bool p9_attached_remember(struct Spoor *root, const struct SrvAgain *of) {
     g->of       = *of;
     g->sessions = 1;
     poll_waiter_list_init(&g->waiters);
-    a->root_qid = root->qid.path;
     a->again    = g;
     return true;
 }
@@ -644,14 +648,19 @@ static int again_woken(void *arg) {
 }
 
 // Open the name for all who wait. `busy` is this caller's, and is cleared on the one way out.
-static struct Spoor *again_open(struct p9_again *g, struct Spoor *src, int *why) {
+// A stop does not keep it: whoever stops a program would stop everybody's path through this
+// mount. The 9P client ends the handshake where it would park, and *stopped says so.
+static struct Spoor *again_open(struct p9_again *g, struct Spoor *src, u64 walker, int *why,
+                                bool *stopped) {
     struct Thread *t = current_thread();
     u64 t0 = timer_now_ns();
-    struct Spoor *root = devsrv_open_again(&g->of, t && t->proc ? proc_stripes(t->proc) : 0, why);
+    t->stop_gives_up = STOP_GIVES_UP;
+    struct Spoor *root = devsrv_open_again(&g->of, walker, why);
+    *stopped = !root && t->stop_gives_up == STOP_GAVE_UP;
+    t->stop_gives_up = STOP_PARKS;
     bool limit = !root && timer_now_ns() - t0 >= SRVCONN_HANDSHAKE_DEADLINE_NS;
     if (root) {
         struct p9_attached *b = root_session(root);
-        b->root_qid = root->qid.path;
         b->again    = g;
         spoor_path_transplant(root, src);   // the name an entry shows, while nobody else has the root
         spoor_ref(root);                // the record's; the other is the caller's
@@ -667,7 +676,7 @@ static struct Spoor *again_open(struct p9_again *g, struct Spoor *src, int *why)
 
 u64 p9_attached_newest(struct p9_attached *a, const struct Spoor *src) {
     struct p9_again *g = a->again;
-    if (!g || a->root_qid != src->qid.path) return 0;
+    if (!g || !is_root(src)) return 0;
     spin_lock(&g->lock);
     u64 devno = g->next ? g->next->devno : 0;
     spin_unlock(&g->lock);
@@ -678,8 +687,10 @@ struct Spoor *p9_attached_again(struct p9_attached *a, struct Spoor *src, int *w
     *why = 0;
     // The caller's Spoor holds `a`, and `a` the record.
     struct p9_again *g = a->again;
-    if (!g || a->root_qid != src->qid.path || !p9_client_is_gone(a->client)) return NULL;
+    if (!g || !is_root(src) || !p9_client_is_gone(a->client)) return NULL;
 
+    struct Thread     *t = current_thread();
+    const u64          walker = t->proc ? proc_stripes(t->proc) : 0;
     struct Rendez      r;
     struct poll_waiter pw;
     rendez_init(&r);
@@ -689,6 +700,9 @@ struct Spoor *p9_attached_again(struct p9_attached *a, struct Spoor *src, int *w
     for (;;) {
         struct Spoor *n = again_next(g);
         if (n) return n;
+        // The server itself would wait for its own answer, and as one who waits it would hold up
+        // the one who opens as well, whom it has yet to accept.
+        if (devsrv_again_is_mine(&g->of, walker)) { *why = T_E_IO; return NULL; }
         // The hook first, then `busy`: the one who opens clears it and then walks the list.
         pw.ready = false;
         poll_waiter_list_register(&g->waiters, &pw);
@@ -704,7 +718,16 @@ struct Spoor *p9_attached_again(struct p9_attached *a, struct Spoor *src, int *w
         int sr = waits ? tsleep_noteintr(&r, again_woken, &pw, 0) : TSLEEP_AWOKEN;
         poll_waiter_list_unregister(&pw);
         if (opens) {
-            n = again_open(g, src, why);
+            bool stopped;
+            n = again_open(g, src, walker, why, &stopped);
+            if (stopped) {
+                *why = 0;
+                // The turn is another's by now. Stopped here, this one holds nothing that
+                // anybody waits for; afterwards it looks again like the rest.
+                if (proc_stop_sleeper_park(t) == SLEEP_OK) continue;
+                *why = T_E_IO;
+                return NULL;
+            }
             if (*why != T_E_INTR && *why != T_E_NOMEM) *why = 0;
             return n;
         }

@@ -151,7 +151,6 @@ struct p9_attached {
     // by every session made of one opened name; set before the root is published,
     // and never changed after.
     struct p9_again             *again;
-    u64                          root_qid;     // the root's qid.path, for a source that is a clone of it
 };
 
 // A mount finds its service again by name (docs/NET-SUPERVISION-DESIGN.md). `root` is a new
@@ -161,9 +160,10 @@ bool p9_attached_remember(struct Spoor *root, const struct SrvAgain *of);
 
 // `src` is a mount's source and `a` its session. Where the server is gone and the source is the
 // session's root: the root of the session that serves the name now, referenced.
-// The first path that asks opens the name, with no lock held; the others sleep till it has. NULL:
-// there is nothing to replace, or nothing to replace it with; *why is then the errno of a caller
-// that ran out of memory or was interrupted, else 0.
+// The first path that asks opens the name, with no lock held; the others sleep till it has. One
+// that is stopped meanwhile gives the turn up, and looks again once it goes on. NULL: there is
+// nothing to replace, or nothing to replace it with; *why is then the errno of a caller that ran
+// out of memory, was interrupted or is the server itself (T_E_IO), else 0.
 struct Spoor *p9_attached_again(struct p9_attached *a, struct Spoor *src, int *why);
 // The devno of the session that took the place of `src`'s, 0 for none. Does not sleep.
 u64 p9_attached_newest(struct p9_attached *a, const struct Spoor *src);

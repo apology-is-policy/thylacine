@@ -46,12 +46,18 @@ crosses a mount of the session's root opens the name again and goes on in the ne
 
 - **Only a crossing.** What was open before stays dead: files, directories, a working directory, a root (I-11). So does a
   mount whose source is a directory below the session's root, and a mount made upon a directory inside the old tree: both
-  name a tree that is gone.
+  name a tree that is gone. What is the root is a mark of the kernel's own on it and its clones, not its number: a server may
+  give a directory the number the root has.
+- **What a namespace covers stays covered.** A namespace that has mounted something upon a directory inside the old tree
+  keeps the dead mount: in the new tree nothing would cover that directory, and a path would open what somebody chose to
+  hide. Its paths fail as they did before there was this rule, until the inner mount is taken away; every other namespace
+  goes on. Nothing in the system mounts below `/net`, `/dev/tapestry`, `/dev/nocturne` or `/mnt/mac`.
 - **No service there.** The crossing fails as it always did, at once. The kernel neither waits nor tries again; the next path
   asks again.
 - **Once for all.** All namespaces that hold the mount share the session, so the first path opens the name and the others
   wait for it, interruptibly. If its server dies meanwhile, or the opener is killed, one of those who waited opens in its
-  turn. If a server that lives does not answer within the handshake's time limit (5 s), all who waited are told so: each of
+  turn. The same if the opener is stopped, by a debugger or as a suspended job: nobody owes it a resume, so a stop ends its
+  handshake, the turn passes on, and it looks again when it is continued. If a server that lives does not answer within the handshake's time limit (5 s), all who waited are told so: each of
   them would sit through it in turn.
 
 ## 5. In whose name
@@ -63,7 +69,8 @@ crosses a mount of the session's root opens the name again and goes on in the ne
 - **The server must be the one it was**: the same principal, and a trusted post stays a trusted post. The registry already
   keeps a dead trusted name from being taken by a user's post; a user's own name can be taken by another user, and a mount
   does not follow it there (I-23).
-- **Not by itself.** A server whose own path crosses its own mount is refused at once. It would wait for its own answer.
+- **Not by itself.** A server whose own path crosses its own mount is refused at once, whether it would open the name or
+  wait for somebody who does. It would wait for its own answer, and hold up everybody else until the time limit.
 
 ## 6. What the mount table says of a source
 
@@ -88,8 +95,8 @@ At most one opening is under way for a record. A connection counts against its r
 ## 8. How it is shown
 
 - Model: `specs/srv_again.tla`: at most one opening; nobody is handed a dead session; nobody waits for no one; nobody is
-  refused without a reason that arose while it waited; one time limit is sat through once; every path comes to an end. Seven
-  mutants.
+  refused without a reason that arose while it waited; one time limit is sat through once; every path that is not stopped comes to
+  an end. Nine mutants.
 - Kernel tests: `srv_again.*`.
 - On a running system: netd is killed and a fetch fails; warden starts netd again; the next fetch in the same process works.
   Killed within its back-off, and until its budget is spent: the message, and no loop.

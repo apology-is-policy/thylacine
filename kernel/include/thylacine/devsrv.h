@@ -167,6 +167,8 @@ struct SrvAgain {
 // whose path this happens (proc_stripes); it lends nothing to the new session, and is only
 // kept from waiting for itself.
 struct Spoor *devsrv_open_again(const struct SrvAgain *of, u64 walker, int *why);
+// Whether the name is posted now, and by `walker`.
+bool devsrv_again_is_mine(const struct SrvAgain *of, u64 walker);
 void devsrv_again_clear(struct SrvAgain *of);
 // Caller pins the root Spoor through capture. Only an actual native CWALKONLY
 // registry root is accepted. No global fallback, peer I/O or capability mint.

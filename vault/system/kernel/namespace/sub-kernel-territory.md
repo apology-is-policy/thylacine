@@ -390,7 +390,11 @@ session ([[sub-kernel-stalk]]) puts the new root into every entry of ITS namespa
 is the old one, by pointer, in one hold of `ns_lock`. Each entry is checked by
 `would_create_mount_cycle` with the new root's key, since a mount point may lie in the new tree
 already, made through a descriptor. The first that would close a ring stops the replacement with
--1 and keeps its old source; those before it are replaced, each valid by itself. A covered entry
+`MOUNT_REPLACE_RING` and keeps its old source; those before it are replaced, each valid by itself.
+Before any of that, `MOUNT_REPLACE_INSIDE` refuses the whole of it to a namespace that has an entry
+to replace and a mount point inside the old tree (by the point's `dc` and `devno`): points are keyed
+by instance, so the inner mount would not be found in the new tree and the directory it covers would
+lie open. The mount stays dead there until the inner one is unmounted. A covered entry
 is left alone. Every replaced entry drops one reference on the old root after the lock; the
 caller holds one, so none of them is the last. Point, flags, order and `mp_path` stay. Other
 namespaces replace theirs when a path of their own meets the dead source (I-1).

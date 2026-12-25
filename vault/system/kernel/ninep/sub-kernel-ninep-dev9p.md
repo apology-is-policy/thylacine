@@ -67,7 +67,10 @@ the mount would be answered from the cache, for as long as nothing else used the
 
 Three more hooks let a mount follow a restarted service (vote 226; [[sub-kernel-dev]] says what
 each promises). `dev9p_again` hands the question to the session (`p9_attached_again`,
-[[sub-kernel-ninep-attach]]), which alone knows its root and its record; `dev9p_family` is the
+[[sub-kernel-ninep-attach]]), which alone knows its record. Which Spoor is the root is this
+Dev's: `dev9p_attach_client` marks it (`at_root`) and a walk of no names copies the mark. The
+qid cannot say it, because the root's path is the placeholder 0 whatever Rattach answered, and a
+server may number a directory below it 0. `dev9p_family` is the
 record's address, the same for every session made of one opened name; `dev9p_newest` is
 `p9_attached_newest`. All three answer nothing for a Spoor whose session was not opened by a
 name in `/srv` (a pipe or a byte-mode attach). The fids of the old session stay its own.

@@ -410,7 +410,8 @@ Without the memory for it the mount is an ordinary one, which ends with its serv
   `T_E_ACCES`. A trusted name cannot be taken by a user's post (`srv_reserve_in`); a user's
   own name can be taken by another user, and a mount does not follow it there (I-23).
 - The poster itself on a path through its own mount is refused with `T_E_IO` before anything
-  is made: it would wait for its own answer. `walker` is used for this alone.
+  is made: it would wait for its own answer. `walker` is used for this alone. Those who only wait
+  for an opener are asked the same by `devsrv_again_is_mine`, without opening anything.
 - The connection carries the FIRST opener's identity by value, never the walker's (I-22), and
   `console_attached = false`: that is something a Proc has now. The first opener may be dead;
   its pid is a number in `/ctl/9p-sessions`, not a claim that it lives.

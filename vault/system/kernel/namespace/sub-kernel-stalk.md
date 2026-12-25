@@ -270,8 +270,9 @@ public entry, always clones.
 `stalk_cross_src` ask it, the first source and each one mounted over it. With an answer the new
 root goes into the caller's own mount entries in the old one's place
 (`mount_source_replace`, [[sub-kernel-territory]]) and the path goes on in it. Would the new
-root close a ring of mounts, the crossing fails with `ELOOP`. A caller out of memory or
-interrupted gets that errno. In every other case the old source is crossed as before, whose
+root close a ring of mounts, the crossing fails with `ELOOP`; has this namespace a mount upon a
+directory of the old tree, the old source stays and the crossing fails as a dead mount's does. A
+caller out of memory or interrupted gets that errno, and the server itself `EIO`. In every other case the old source is crossed as before, whose
 walk says why it fails. A covered member (`MCOVERED`) is never asked: it is the mount point's own
 directory, not a tree somebody serves here. Nothing else in the resolver asks: an open file, a
 working directory, a root and a dirfd stay in the session they were opened in (I-11).
@@ -985,7 +986,8 @@ authoritative audit-trigger copy):
   not.** `stalk_cross_src` has two such places, the first hop and each mount upon a mount
   (`srv_again.a_mount_upon_a_mount_is_followed`). A replacement that would close a ring of
   mounts ends the path with `ELOOP` and leaves the entry as it was
-  (`srv_again.a_ring_through_the_newer_tree_is_refused`).
+  (`srv_again.a_ring_through_the_newer_tree_is_refused`). A restart uncovers nothing that a
+  namespace had covered (`srv_again.a_covered_directory_stays_covered`).
 - **Every trail push, pop and restart moves the landed name with it.** A new
   push site without `stalk_name_push`, or a new re-anchor without setting
   `nm->base`, stores a cwd that names a different directory from the one the

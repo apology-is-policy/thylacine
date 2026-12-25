@@ -1306,6 +1306,12 @@ static struct Spoor *srv_session_of(struct SrvConnectAdmission *a, u32 principal
     return root;
 }
 
+bool devsrv_again_is_mine(const struct SrvAgain *of, u64 walker) {
+    struct srv_post_snapshot post;
+    return srv_capture_post(of->view, of->name, of->name_len, 0, NULL, false, &post) == 0 &&
+           post.poster_stripes == walker;
+}
+
 struct Spoor *devsrv_open_again(const struct SrvAgain *of, u64 walker, int *why) {
     *why = T_E_NOENT;
     struct srv_post_snapshot post;
