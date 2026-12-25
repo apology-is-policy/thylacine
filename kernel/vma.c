@@ -33,7 +33,8 @@
 
 static struct kmem_cache *g_vma_cache;
 static struct kmem_cache *g_keyed_vma_cache;
-static struct kmem_cache *g_block_vma_cache;
+static struct kmem_cache *g_stake_vma_cache;
+static struct kmem_cache *g_stake_cache;
 static u64 g_vma_allocated;
 static u64 g_vma_freed;
 
@@ -51,67 +52,51 @@ void vma_init(void) {
     if (!g_vma_cache) extinction("kmem_cache_create(vma) returned NULL");
     g_keyed_vma_cache = kmem_cache_create("vma-keyed", sizeof(struct KeyedVma), 8, 0);
     if (!g_keyed_vma_cache) extinction("kmem_cache_create(vma-keyed) returned NULL");
-    g_block_vma_cache = kmem_cache_create("vma-block", sizeof(struct BlockVma), 8, 0);
-    if (!g_block_vma_cache) extinction("kmem_cache_create(vma-block) returned NULL");
+    g_stake_vma_cache = kmem_cache_create("vma-stake", sizeof(struct StakeVma), 8, 0);
+    if (!g_stake_vma_cache) extinction("kmem_cache_create(vma-stake) returned NULL");
+    g_stake_cache = kmem_cache_create("stake", sizeof(struct Stake), 8, 0);
+    if (!g_stake_cache) extinction("kmem_cache_create(stake) returned NULL");
 }
 
-// The descriptor's kind follows its Burrow, whose type and futex_id are set before
-// anything can map it and never change; so does the kind a free gives back. An eager block
-// names no futexes.
+// The descriptor's kind follows its Burrow, whose type, record and futex_id are set before
+// anything can map it and stay as long as a mapping does; so does the kind a free gives
+// back.
 static bool vma_is_keyed(const struct Vma *v) { return v->burrow && v->burrow->futex_id != 0; }
-static bool vma_is_block(const struct Vma *v) {
-    return v->burrow && v->burrow->type == BURROW_TYPE_ANON;
+static bool has_stake(const struct Burrow *b) {
+    return b && (b->type == BURROW_TYPE_ANON || b->payer_record);
 }
 static struct kmem_cache *vma_cache_for(const struct Burrow *b) {
-    if (b && b->type == BURROW_TYPE_ANON) return g_block_vma_cache;
-    return b && b->futex_id != 0 ? g_keyed_vma_cache : g_vma_cache;
+    if (b && b->futex_id != 0) return g_keyed_vma_cache;
+    return has_stake(b) ? g_stake_vma_cache : g_vma_cache;
 }
 static struct kmem_cache *vma_cache_of(const struct Vma *v) { return vma_cache_for(v->burrow); }
 
-// ---- The ring of a space's pieces of one eager block (struct BlockVma).
+// ---- A space's stake in a Burrow (struct Stake). NULL for a mapping that has none.
 
-static struct BlockVma *block_of(const struct Vma *v) {
-    if (!vma_is_block(v)) extinction("block_of: not a mapping of an eager block");
-    return (struct BlockVma *)v;
+static struct Stake *stake_of(const struct Vma *v) {
+    return has_stake(v->burrow) ? ((const struct StakeVma *)v)->stake : NULL;
 }
 
-static void block_join(struct BlockVma *after, struct BlockVma *piece) {
-    piece->bprev = after;
-    piece->bnext = after->bnext;
-    piece->bnext->bprev = piece;
-    after->bnext = piece;
+static void stake_leave(struct Vma *v) {
+    struct Stake *s = stake_of(v);
+    if (!s) return;
+    if (s->pieces == 0) extinction("stake_leave: a stake that no mapping has");
+    if (--s->pieces == 0) kmem_cache_free(g_stake_cache, s);
 }
 
-// `piece` was cut from `v`, whose other neighbours in the ring it now stands between.
-static void vma_cut_join(struct Vma *v, struct Vma *piece, bool below) {
-    if (!vma_is_block(v)) return;
-    block_join(below ? block_of(v)->bprev : block_of(v), block_of(piece));
+static bool vma_last_piece(const struct Vma *v) { return stake_of(v)->pieces == 1; }
+
+bool vma_clone_first(const struct Vma *v) { return !stake_of(v)->twin; }
+
+void vma_clone_done(struct Vma *v) {
+    struct Stake *s = stake_of(v);
+    if (s) s->twin = NULL;
 }
 
-static void vma_block_leave(struct Vma *v) {
-    if (!vma_is_block(v)) return;
-    struct BlockVma *b = block_of(v);
-    b->bprev->bnext = b->bnext;
-    b->bnext->bprev = b->bprev;
-    b->bnext = b->bprev = b;
+bool vma_pays(const struct Vma *v) {
+    const struct Stake *s = stake_of(v);
+    return s && s->pays;
 }
-
-static bool vma_block_last(const struct Vma *v) { return block_of(v)->bnext == block_of(v); }
-
-bool vma_block_first(const struct Vma *v) {
-    return block_of(v)->bprev->v.vaddr_start >= v->vaddr_start;
-}
-
-void vma_block_cloned(struct Vma *v, struct Vma *nv) {
-    struct BlockVma *b = block_of(v);
-    if (!vma_block_first(v)) {
-        if (!b->bprev->twin) extinction("vma_block_cloned: a piece before the one below it");
-        block_join(b->bprev->twin, block_of(nv));
-    }
-    b->twin = block_of(nv);
-}
-
-void vma_block_clone_done(struct Vma *v) { if (vma_is_block(v)) block_of(v)->twin = NULL; }
 
 // =============================================================================
 // alloc / free
@@ -158,8 +143,9 @@ static bool g_vma_refuse_for_test;
 void vma_refuse_alloc_for_test(bool on) { g_vma_refuse_for_test = on; }
 #endif
 
-struct Vma *vma_alloc(u64 vaddr_start, u64 vaddr_end, u32 prot,
-                     struct Burrow *burrow, u64 burrow_offset) {
+// `stake`: the one the new mapping shares, or NULL for one of its own.
+static struct Vma *vma_make(u64 vaddr_start, u64 vaddr_end, u32 prot, struct Burrow *burrow,
+                            u64 burrow_offset, struct Stake *stake) {
     if (!g_vma_cache) extinction("vma_alloc before vma_init");
     if (!vma_args_ok(vaddr_start, vaddr_end, prot, burrow, burrow_offset)) return NULL;
 
@@ -177,6 +163,12 @@ struct Vma *vma_alloc(u64 vaddr_start, u64 vaddr_end, u32 prot,
 #endif
     struct Vma *v = kmem_cache_alloc(vma_cache_for(burrow), KP_ZERO);
     if (!v) return NULL;
+    if (has_stake(burrow)) {
+        if (!stake) stake = kmem_cache_alloc(g_stake_cache, KP_ZERO);
+        if (!stake) { kmem_cache_free(vma_cache_for(burrow), v); return NULL; }
+        stake->pieces++;
+        ((struct StakeVma *)v)->stake = stake;
+    }
 
     v->magic       = VMA_MAGIC;
     v->vaddr_start = vaddr_start;
@@ -184,7 +176,6 @@ struct Vma *vma_alloc(u64 vaddr_start, u64 vaddr_end, u32 prot,
     v->prot        = prot;
     v->burrow         = burrow;
     v->burrow_offset  = burrow_offset;
-    if (vma_is_block(v)) block_of(v)->bnext = block_of(v)->bprev = block_of(v);
     vma_set_prot_max(v, prot);   // the ceiling is the mint (vma.h: why not RW)
     // next/prev left NULL via KP_ZERO; vma_insert wires them.
 
@@ -198,6 +189,32 @@ struct Vma *vma_alloc(u64 vaddr_start, u64 vaddr_end, u32 prot,
 
     __atomic_fetch_add(&g_vma_allocated, 1u, __ATOMIC_RELAXED);
     return v;
+}
+
+struct Vma *vma_alloc(u64 vaddr_start, u64 vaddr_end, u32 prot,
+                     struct Burrow *burrow, u64 burrow_offset) {
+    return vma_make(vaddr_start, vaddr_end, prot, burrow, burrow_offset, NULL);
+}
+
+struct Vma *vma_alloc_clone(const struct Vma *v, struct Burrow *b) {
+    struct Stake *s = b == v->burrow ? stake_of(v) : NULL;
+    struct Vma *nv = vma_make(v->vaddr_start, v->vaddr_end, v->prot, b, v->burrow_offset,
+                              s ? s->twin : NULL);
+    if (nv && s) s->twin = stake_of(nv);
+    return nv;
+}
+
+// A mapping of [lo, hi), which lies in `v`, in no list yet: a piece about to be cut from
+// it. It re-derives its offset from the same (Burrow, offset) relation, so every address
+// keeps its byte, and carries the flags whole -- the ceiling and the COW routing (the
+// per-page share counts are per page, so a cut is sound for a forked mapping). A guard's
+// piece is a guard. Under as->lock, as the stake is.
+static struct Vma *vma_alloc_piece(const struct Vma *v, u64 lo, u64 hi) {
+    struct Vma *piece = v->burrow
+        ? vma_make(lo, hi, v->prot, v->burrow, v->burrow_offset + (lo - v->vaddr_start), stake_of(v))
+        : vma_alloc_guard(lo, hi);
+    if (piece) piece->flags = v->flags;
+    return piece;
 }
 
 struct Vma *vma_alloc_guard(u64 vaddr_start, u64 vaddr_end) {
@@ -249,7 +266,7 @@ bool vma_free_freed(struct Vma *v) {
     struct kmem_cache *cache = vma_cache_of(v);      // while the Burrow is still there to ask
     bool freed = false;
     if (v->burrow) {
-        vma_block_leave(v);
+        stake_leave(v);
         freed = burrow_release_mapping_freed(v->burrow);
         v->burrow = NULL;
     }
@@ -285,7 +302,7 @@ static struct Burrow *vma_free_settled_deferred(struct Vma *v, const struct Addr
     struct kmem_cache *cache = vma_cache_of(v);
     struct Burrow *to_free = NULL;
     if (v->burrow) {
-        vma_block_leave(v);
+        stake_leave(v);
         to_free = burrow_release_mapping_settled_deferred(
             v->burrow, payer, last, (v->flags & VMA_FLAG_WHOLE) != 0, out_refund);
         if (out_freed) *out_freed = (to_free != NULL);
@@ -586,19 +603,10 @@ static int detach_decide_in(struct AddrSpace *as, bool exempt, u64 vaddr, u64 le
     // Asked after the headroom: a caller with a mapping of its own to insert needs a slot for
     // it in free space most of all, where nothing goes to make room.
     if (!first)                                         return 0;
-    // The tail piece re-derives its offset from the SAME (burrow, offset)
-    // relation its parent has, so every surviving VA keeps its byte identity;
-    // it carries the parent's flags whole -- the ceiling and the COW routing
-    // bit (the per-page share counts are per page, so a cut is sound for a
-    // forked mapping). A guard's tail is a guard.
     struct Vma *piece = NULL;
     if (middle) {
-        piece = first->burrow
-              ? vma_alloc(end, first->vaddr_end, first->prot, first->burrow,
-                          first->burrow_offset + (end - first->vaddr_start))
-              : vma_alloc_guard(end, first->vaddr_end);
+        piece = vma_alloc_piece(first, end, first->vaddr_end);
         if (!piece)                                     return -(int)T_E_NOMEM;
-        piece->flags = first->flags;
     }
     plan->first = first;
     plan->piece = piece;
@@ -626,7 +634,7 @@ static struct Burrow *vma_go_in(struct AddrSpace *as, bool settles, struct Vma *
     // matched against `as`, the space this mapping leaves and the one
     // refunded below; `settles` only opts in.
     const struct AddrSpace *settle_as = settles && vma_eager(v) ? as : NULL;
-    const bool last_of = settle_as && vma_block_last(v);
+    const bool last_of = settle_as && vma_last_piece(v);
     u32 paid = 0;
     struct Burrow *tf = vma_free_settled_deferred(v, settle_as, last_of, NULL, &paid);
     // Outside the Burrow leaf lock, as the ledger requires.
@@ -704,13 +712,9 @@ static int detach_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
         }
         bool leaves = !at_once && cost > left && (whole || lazy) && may_leave(v);
         if (leaves && !whole) {
-            struct Vma *part = vma_alloc(lo, hi, v->prot, b, v->burrow_offset + (lo - v->vaddr_start));
-            if (part) {
-                part->flags = v->flags;
-                leave(gone, part);
-            } else {
-                leaves = false;
-            }
+            struct Vma *part = vma_alloc_piece(v, lo, hi);
+            if (part) leave(gone, part);
+            else      leaves = false;
         }
         left -= cost < left ? cost : left;
 
@@ -749,7 +753,6 @@ static int detach_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
             v->vaddr_end = lo;
             if (vma_insert_in(as, exempt, piece) != 0)
                 extinction("vma_detach_range: the tail piece was refused after the headroom check");
-            vma_cut_join(v, piece, false);
             piece = NULL;
         }
     }
@@ -875,8 +878,9 @@ struct Vma *vma_lookup_in(struct AddrSpace *as, u64 vaddr) {
 struct Vma *vma_keyed_at_in(struct AddrSpace *as, u64 vaddr) {
     for (struct KeyedVma *k = as->keyed; k; k = k->knext) {
         vma_lookup_step();
-        if (k->v.magic != VMA_MAGIC) extinction("vma_keyed_at_in: corrupted list entry");
-        if (vaddr >= k->v.vaddr_start && vaddr < k->v.vaddr_end) return &k->v;
+        struct Vma *v = &k->s.v;
+        if (v->magic != VMA_MAGIC) extinction("vma_keyed_at_in: corrupted list entry");
+        if (vaddr >= v->vaddr_start && vaddr < v->vaddr_end) return v;
     }
     return NULL;
 }
@@ -886,7 +890,7 @@ u32 vma_keyed_count_for_test(struct AddrSpace *as) {
     u32 here = 0, mapped = 0;
     spin_lock(&as->lock);
     for (struct KeyedVma *k = as->keyed; k; k = k->knext)
-        if (vma_is_keyed(&k->v) && vma_linked_in(as, &k->v)) here++;
+        if (vma_is_keyed(&k->s.v) && vma_linked_in(as, &k->s.v)) here++;
     for (struct Vma *v = as->vmas; v; v = v->next)
         if (vma_is_keyed(v)) mapped++;
     spin_unlock(&as->lock);
@@ -927,15 +931,30 @@ bool vma_range_is_mapped_in(struct AddrSpace *as, u64 lo, u64 hi) {
     return false;                                     // a gap at the tail
 }
 
-// The refund of `n` leaves of v's that the fault charged one by one: a FILE mapping's
-// (audit F8) and a shared anonymous one's (votes 117 + 119), each unless it is the
-// payer's mapping, whose mints paid instead.
-static void leaves_refund(struct AddrSpace *as, const struct Vma *v, long n) {
-    if (n <= 0 || !v->burrow || (v->flags & VMA_FLAG_PAYER)) return;
-    if (v->burrow->type == BURROW_TYPE_FILE)
-        addrspace_uncharge_file(as, (u32)n);
-    else if (v->burrow->type == BURROW_TYPE_ANON_SHARED)
-        addrspace_uncharge_pages(as, (u32)n);
+// Whether the space is charged for each leaf of v's.
+static bool leaves_cost(const struct Vma *v) {
+    return v->burrow && !vma_pays(v) &&
+           (v->burrow->type == BURROW_TYPE_FILE || v->burrow->type == BURROW_TYPE_ANON_SHARED);
+}
+
+bool vma_leaf_charge_in(struct AddrSpace *as, struct Vma *v, bool exempt) {
+    if (!leaves_cost(v)) return true;
+    if (!(v->burrow->type == BURROW_TYPE_FILE ? addrspace_charge_file(as, exempt)
+                                              : addrspace_charge_pages(as, 1, exempt))) return false;
+    struct Stake *s = stake_of(v);
+    if (s) s->leaves++;
+    return true;
+}
+
+void vma_leaves_refund_in(struct AddrSpace *as, const struct Vma *v, u32 n) {
+    if (n == 0 || !leaves_cost(v)) return;
+    struct Stake *s = stake_of(v);
+    if (s) {
+        if (n > s->leaves) extinction("vma_leaves_refund_in: leaves that nobody was charged for");
+        s->leaves -= n;
+    }
+    if (v->burrow->type == BURROW_TYPE_FILE) addrspace_uncharge_file(as, n);
+    else                                     addrspace_uncharge_pages(as, n);
 }
 
 long vma_uninstall_one_in(struct AddrSpace *as, const struct Vma *v, u64 lo, u64 hi) {
@@ -944,7 +963,7 @@ long vma_uninstall_one_in(struct AddrSpace *as, const struct Vma *v, u64 lo, u64
     if (a >= b) return 0;
     long n = mmu_uninstall_user_range(as, a, b);
     if (n <= 0) return 0;
-    leaves_refund(as, v, n);
+    vma_leaves_refund_in(as, v, (u32)n);
     return n;
 }
 
@@ -957,20 +976,13 @@ long vma_uninstall_range_in(struct AddrSpace *as, u64 lo, u64 hi) {
 }
 
 void vma_payer_mark_fresh(struct AddrSpace *as, struct Vma *v) {
-    struct Burrow *b = v ? v->burrow : NULL;
-    if (b && b->payer_record && burrow_payer_is(b, as))
-        v->flags |= VMA_FLAG_PAYER;
+    if (v && burrow_payer_is(v->burrow, as)) stake_of(v)->pays = true;
 }
 
-void vma_payer_adopt_in(struct AddrSpace *as, struct Burrow *b) {
-    for (struct Vma *v = as->vmas; v; v = v->next) {
-        if (v->burrow != b || (v->flags & VMA_FLAG_PAYER)) continue;
-        // Its leaves stay, and are the payer's from here on, which the mint has paid
-        // for. A fault runs this with interrupts masked, over as many pieces as the
-        // program cut: so no leaf is taken out, and no walk starts from the head again.
-        leaves_refund(as, v, mmu_count_user_range(as, v->vaddr_start, v->vaddr_end));
-        v->flags |= VMA_FLAG_PAYER;
-    }
+void vma_payer_adopt_in(struct AddrSpace *as, struct Vma *v) {
+    struct Stake *s = stake_of(v);
+    vma_leaves_refund_in(as, v, s->leaves);
+    s->pays = true;
 }
 
 // P6-pouch-mem: first-fit free-range finder for SYS_BURROW_ATTACH. The
@@ -1120,13 +1132,15 @@ int vma_reprotect_headroom_in(struct AddrSpace *as, bool exempt, u64 vaddr,
 
 // Two adjacent VMAs that describe one contiguous window of one Burrow at one
 // prot are one mapping split by history. Shared-in mappings are never merged:
-// their exact (vaddr, length) is what the sharer's detach matches.
+// their exact (vaddr, length) is what the sharer's detach matches. Nor two with a stake
+// each: the leaves that one counts would be in the other's pieces.
 static bool reprotect_mergeable(const struct Vma *a, const struct Vma *b) {
     if (!a->burrow || !b->burrow)                  return false;
     if (a->burrow != b->burrow)                    return false;
     if (a->vaddr_end != b->vaddr_start)            return false;
     if (a->prot != b->prot || a->flags != b->flags) return false;
     if (a->flags & VMA_FLAG_SHARED_IN)             return false;
+    if (stake_of(a) != stake_of(b))                return false;
     return a->burrow_offset + (a->vaddr_end - a->vaddr_start) == b->burrow_offset;
 }
 
@@ -1182,26 +1196,18 @@ int vma_reprotect_range_in(struct AddrSpace *as, bool exempt,
 
     // Only the first and the last mapping can be cut, so at most two pieces --
     // allocated BEFORE the list is touched (the D-3b shape), so a shortfall
-    // costs nothing but the frees below. Each piece re-derives its offset from
-    // the SAME (burrow, offset) relation its parent had, which is what keeps
-    // every surviving VA's byte identity unchanged across the cut, and copies
-    // the parent's flags whole: the ceiling AND the COW routing bit (the
-    // per-page share counts are per page, so a cut is sound for a forked
-    // mapping -- which is why addrspace_clone dedupes its clones per Burrow).
+    // costs nothing but the frees below. (A forked mapping can be cut, which is
+    // why addrspace_clone dedupes its clones per Burrow.)
     bool cut_left  = first->vaddr_start < vaddr;
     bool cut_right = last->vaddr_end    > end;
     struct Vma *lpiece = NULL, *rpiece = NULL;
     if (cut_left) {
-        lpiece = vma_alloc(first->vaddr_start, vaddr, first->prot,
-                           first->burrow, first->burrow_offset);
+        lpiece = vma_alloc_piece(first, first->vaddr_start, vaddr);
         if (!lpiece) return -(int)T_E_NOMEM;
-        lpiece->flags = first->flags;
     }
     if (cut_right) {
-        rpiece = vma_alloc(end, last->vaddr_end, last->prot, last->burrow,
-                           last->burrow_offset + (end - last->vaddr_start));
+        rpiece = vma_alloc_piece(last, end, last->vaddr_end);
         if (!rpiece) { if (lpiece) vma_free(lpiece); return -(int)T_E_NOMEM; }
-        rpiece->flags = last->flags;
     }
 
     // I-32 headroom, checked BEFORE the mutation so a cap-hit changes nothing.
@@ -1238,8 +1244,6 @@ int vma_reprotect_range_in(struct AddrSpace *as, bool exempt,
         if (lpiece) vma_remove_in(as, lpiece);
         goto rollback;
     }
-    if (lpiece) vma_cut_join(first, lpiece, true);
-    if (rpiece) vma_cut_join(last, rpiece, false);
 
     // APPLY, in place. The range's leaf PTEs are already gone (the caller's
     // half of the contract), so the next fault sees the new prot: refused at

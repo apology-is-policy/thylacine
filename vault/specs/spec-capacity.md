@@ -32,7 +32,7 @@ breaks `NoAlias` by itself. So neither replace runs while some of "new" is leavi
 the model's limit and not a rule of the kernel's.
 
 The counts come from a small explorer of the same actions, written apart from the module.
-With the new actions left out it gives the old model's 625 and 5785. (TLC: @TLC@)
+With the new actions left out it gives the old model's 625 and 5785. TLC has not run on the new form yet.
 
 ## B-3e: the merge that reuses offsets (2026-10-19, model-first)
 
@@ -146,7 +146,7 @@ handle count is already zero throughout.
 | Action | Site |
 |---|---|
 | `Unmap(a)`, `ReplaceLeft(a)` | `detach_in` without `at_once`, from `vma_unmap_in` and `vma_replace_gone_in`: past the first 256 pages a mapping goes onto `vma_gone.leaving` as it is ([[sub-kernel-vma]]) |
-| `ReleaseLeft(m)` | `vma_leaving_piece_in`, called by `burrow_gone_end` and, for a fork, by `burrow_leaving_finish_in` ([[sub-kernel-burrow]]) |
+| `ReleaseLeft(m)` | `vma_leaving_piece_in`, called by `burrow_gone_end` and, ahead of a fork and of another long unmap, by `ready_in` ([[sub-kernel-burrow]]) |
 | `Init` | a fresh lazy reservation: `burrow_create_anon_lazy` + `burrow_map`; no slot resident, `page_count` untouched |
 | `Touch(b, s)` | `arch/arm64/fault.c`, the ANON_LAZY miss in `demand_page_locked`: the data page charged first (`proc_page_charge(p, 1)`), then `pagemap_install(&v->pm, .., p->as, ..)` charges the node pages it allocates to the SAME address space; a refused charge installs nothing and takes the graceful per-Proc terminate ([[sub-kernel-fault]]) |
 | `Decommit(b, s)` | `advise_release` (`SYS_BURROW_DECOMMIT` 84): admission over every mapping in the range, the PTEs cleared, then `burrow_release_lazy_range_in` per mapping -- take, free, uncharge per slot; the mapping kept ([[sub-kernel-burrow]]) |

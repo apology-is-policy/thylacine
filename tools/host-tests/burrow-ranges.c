@@ -276,10 +276,9 @@ long mmu_uninstall_user_range_keep_tables(struct AddrSpace *as, u64 lo, u64 hi) 
     return mmu_uninstall_user_range(as, lo, hi);
 }
 
-long mmu_count_user_range(struct AddrSpace *as, u64 lo, u64 hi) {
-    const int s = space_of(as);
-    long n = 0;
-    for (u32 i = index_(lo); s >= 0 && i < WIN && addr(i) < hi; i++) n += g_leaf[s][i].page != NULL;
+static u32 leaves_in(int s) {
+    u32 n = 0;
+    for (u32 i = 0; i < WIN; i++) n += g_leaf[s][i].page != NULL;
     return n;
 }
 
@@ -336,9 +335,9 @@ static u32 look_at_mappings(int s, const char *when, u32 *shared_in, u32 *pays) 
         end = v->vaddr_end;
         see(v->burrow);
         const enum kind kind = kind_of(v);
-        const bool pays_whole = (v->flags & VMA_FLAG_PAYER) != 0;
+        const bool pays_whole = kind == COMMON && vma_pays(v);
         if (kind == SHARED) *shared_in += vma_shared_in_pages(v);
-        if (pays_whole && (kind != COMMON || !burrow_payer_is(v->burrow, g_proc[s]->as)))
+        if (pays_whole && !burrow_payer_is(v->burrow, g_proc[s]->as))
             FAIL("%s: space %d has a payer's mapping of what another pays", when, s);
         for (u64 va = v->vaddr_start; va < v->vaddr_end; va += PAGE_SIZE) {
             const u32 i = index_(va);
@@ -423,7 +422,7 @@ enum what { UNMAP, RELEASE, MAP_OVER, PROTECT, FORK };
 struct call { int space; enum what what; u64 lo, hi, at; u32 leaving; bool taken; };
 static struct call g_call[2 * DEPTH];
 static int  g_depth;
-static bool g_alone;
+static bool g_alone, g_quiet;           // no sibling has a turn: never, or not now
 static u64  g_calls, g_pauses, g_gaps, g_joins, g_forks, g_refused, g_died;
 
 static void any_call(void);
@@ -473,10 +472,11 @@ static void paused(struct AddrSpace *as, u64 at) {
         if (c->what == UNMAP && its_own)                  taken(c);
         else if (c->taken && !its_own)                    FAIL("an unmap gives back what it no longer has");
         else if (c->what == RELEASE || c->what == PROTECT) FAIL("a call that takes nothing gives back");
+        else                                              c->at = c->lo;   // its leaves go after this wait
         g_gaps++;
     }
     look(c->space, at ? "at a pause" : "at a gap");
-    if (!g_alone && g_depth < DEPTH) for (u32 k = rnd(4); k > 0; k--) any_call();
+    if (!g_alone && !g_quiet && g_depth < DEPTH) for (u32 k = rnd(4); k > 0; k--) any_call();
 }
 
 static u64 room(int s, u64 length) {
@@ -545,13 +545,13 @@ static struct page *own_page(struct Burrow *b, size_t slot, struct page *shared,
     return pg;
 }
 // That of shared anonymous memory: the page through the record, its leaf by the sharer.
-static void adopt_if_due(struct AddrSpace *as, const struct Vma *v) {
-    if ((v->flags & VMA_FLAG_PAYER) || !burrow_payer_is(v->burrow, as)) return;
-    const long leaves = mmu_count_user_range(as, WIN_LO, WIN_HI);
-    vma_payer_adopt_in(as, v->burrow);
-    if (mmu_count_user_range(as, WIN_LO, WIN_HI) != leaves) FAIL("a hand-over took leaves out");
+static void adopt_if_due(struct AddrSpace *as, struct Vma *v) {
+    if (vma_pays(v) || !burrow_payer_is(v->burrow, as)) return;
+    const u32 leaves = leaves_in(space_of(as));
+    vma_payer_adopt_in(as, v);
+    if (leaves_in(space_of(as)) != leaves) FAIL("a hand-over took leaves out");
 }
-static void touch_common(int s, u32 i, const struct Vma *v, size_t slot) {
+static void touch_common(int s, u32 i, struct Vma *v, size_t slot) {
     struct AddrSpace *as = g_proc[s]->as;
     struct Burrow *b = v->burrow;
     struct page *pg = pagemap_get(&b->pm, slot), *won = NULL;
@@ -569,7 +569,7 @@ static void touch_common(int s, u32 i, const struct Vma *v, size_t slot) {
     }
     adopt_if_due(as, v);
     if (g_leaf[s][i].page) return;
-    if (!(v->flags & VMA_FLAG_PAYER) && !addrspace_charge_pages(as, 1, false)) return;
+    if (!vma_leaf_charge_in(as, v, false)) return;
     leaf_in(s, i, pg, (v->prot & VMA_PROT_WRITE) != 0);
 }
 static void touch(int s, u32 i, bool write) {
@@ -667,9 +667,51 @@ static void protect(int s) {
     leave(rc);
 }
 
+// A sibling's unmap that sleeps between its hold and its end, which no call that runs to
+// its own end inside another's pause can do. Every call in progress sees one more unmap.
+enum { NOBODY, BEGINS, ASLEEP };
+static struct { struct vma_gone gone; u64 lo, hi; int space, state; } g_sleeper[2];
+static void unmaps_seen(int s, int by) {
+    for (int i = 0; i < g_depth; i++) if (g_call[i].space == s) g_call[i].leaving += (u32)by;
+}
+static void wake(u32 q) {
+    const int s = g_sleeper[q].space, linked = g_sleeper[q].gone.linked;
+    struct call *c = enter(s, UNMAP, g_sleeper[q].lo, g_sleeper[q].hi);
+    c->leaving -= (u32)linked;
+    c->taken    = true;
+    g_sleeper[q].state = BEGINS;
+    burrow_gone_end(g_proc[s]->as, &g_sleeper[q].gone);
+    g_sleeper[q].state = NOBODY;
+    leave(0);
+    unmaps_seen(s, -linked);
+}
+static void sleeper(int s) {
+    const u32 q = rnd(2), n = 300 + rnd(900);
+    if (g_sleeper[q].state == ASLEEP) { wake(q); return; }
+    if (g_sleeper[q].state == BEGINS) return;
+    const u64 va = reserve(s, n, VMA_PROT_RW), length = (u64)n * PAGE_SIZE;
+    if (!va) return;
+    for (u32 i = 0; i < n; i++) touch(s, index_(va) + i, true);
+    g_sleeper[q].state = BEGINS;
+    struct call *c = enter(s, UNMAP, va, va + length);
+    int rc = burrow_unmap_ahead(g_proc[s], va, length);
+    if (rc == 0) {
+        rc = vma_unmap_in(g_proc[s]->as, false, g_proc[s], va, length, &g_sleeper[q].gone);
+        if (rc == 0) taken(c);
+        spin_unlock(&g_proc[s]->as->lock);
+    }
+    leave(rc);
+    g_sleeper[q].state = rc ? NOBODY : ASLEEP;
+    g_sleeper[q].space = s;
+    g_sleeper[q].lo    = va;
+    g_sleeper[q].hi    = va + length;
+    if (rc == 0) unmaps_seen(s, g_sleeper[q].gone.linked);
+}
+
 static void space_end(int s);
 static bool busy(int s) {
     for (int i = 0; i < g_depth; i++) if (g_call[i].space == s) return true;
+    for (u32 q = 0; q < 2; q++) if (g_sleeper[q].state != NOBODY && g_sleeper[q].space == s) return true;
     return false;
 }
 static void fork_(int s, int child) {
@@ -773,7 +815,7 @@ static void any_call(void) {
     int s = g_depth && rnd(4) ? g_call[g_depth - 1].space : (int)rnd(SPACES);
     if (!g_proc[s]) s = 0;
     g_calls++;
-    switch (rnd(20)) {
+    switch (rnd(21)) {
     case 0: case 1: case 2:
         (void)reserve(s, rnd(3) ? 1 + rnd(rnd(2) ? 900 : 30) : 256, rnd(5) ? VMA_PROT_RW : VMA_PROT_READ);
         break;
@@ -796,6 +838,7 @@ static void any_call(void) {
     case 17: (void)common(s, 1 + rnd(rnd(2) ? 600 : 12)); break;
     case 19: if (rnd(3) == 0) heir(); break;
     case 18: if (rnd(3) == 0) guard(s, 1 + rnd(6)); break;
+    case 20: sleeper(s); break;
     }
     for (int k = 0; k < SPACES; k++) if (g_proc[k]) look(k, "after a call");
 }
@@ -807,6 +850,9 @@ static void space_begin(void) {
     if (rnd(3) == 0) g_proc[0]->as->vma_count = g_count_bias[0] = (u32)PROC_VMA_MAX - 4u - rnd(8);
 }
 static void space_end(int s) {
+    g_quiet = true;
+    for (u32 q = 0; q < 2; q++) if (g_sleeper[q].state == ASLEEP && g_sleeper[q].space == s) wake(q);
+    g_quiet = false;
     for (u32 q = 0; q < PINS; q++) if (g_pin[q].burrow && g_pin[q].space == s) unpin(q);
     g_proc[s]->as->vma_count -= g_count_bias[s];
     g_count_bias[s] = 0;

@@ -551,10 +551,10 @@ whole window before the read, resident slots included, and held it across the
 9P sleep, so the payer's own concurrent allocations were refused, and its Proc
 killed, while true usage fit (audit round 34 F1).
 
-The leaf rule moved with it. A payer mapping (`VMA_FLAG_PAYER`,
-[[sub-kernel-vma]]) installs its leaves uncharged, because the mint paid: in
-the resident-hit path (`file_charge`) and in both install tails
-(`leaf_charge`). Every other holder's leaves are charged exactly as above.
+The leaf rule moved with it. In the space that pays for the Burrow (`pays` in its
+stake, [[sub-kernel-vma]]) a leaf is installed uncharged, because the mint paid: in
+the resident-hit path and in both install tails, which all ask `vma_leaf_charge_in`.
+Every other holder's leaves are charged exactly as above.
 Each path runs `payer_adopt_if_due` before it decides a leaf, and the
 fills run it right after the charge that may have made a hand-over, before
 anything can bail. The cluster runs it twice: after the faulting slot, and
@@ -563,9 +563,8 @@ too -- the payer's space may die on another CPU between the faulting slot and
 the read-ahead, and the first read-ahead charge then makes this space the payer
 (audit round 35 F2; `demand_page.file_private_readahead_hand_over_adopts` lands
 the lapse there through `g_cluster_readahead_probe_for_test`). A space that has just become the payer by minting into a
-lapsed record (its payer died) turns its unflagged mappings of the image into
-payer mappings in that same hold of its lock: the leaves it had paid for stay, and are
-refunded.
+lapsed record (its payer died) gets back what it had paid for single leaves of the image in
+that same hold of its lock, and the leaves stay.
 
 The nodes moved with the pages (2026-11-14; operator vote 124). The pagemap
 nodes a private image's slot's path lacks are charged through the same record,
@@ -628,11 +627,10 @@ uses the page outside it -- a shared page lives until the Burrow does
 ([[inv-i7]]), and the faulter's mapping holds the Burrow -- and runs
 `payer_adopt_if_due` first.
 
-The leaf follows vote 118's rule with anon accounting: `shared_charge` is set
-unless the mapping is the payer's, and step 5 charges one page
-(`addrspace_charge_pages`) before the install and takes it back on any
-nonzero rc (a sibling thread's leaf already there was paid by its install).
-The refund at an uninstall is `vma_uninstall_range_in`'s
+The leaf follows vote 118's rule with anon accounting: unless the space pays for
+the Burrow, step 5 charges one page (`vma_leaf_charge_in`) before the install and
+takes it back on any nonzero rc (`vma_leaves_refund_in`; a sibling thread's leaf
+already there was paid by its install). The refund at an uninstall is `vma_uninstall_one_in`'s
 ([[sub-kernel-vma]]). A tests-only probe, `g_shared_mint_probe_for_test`,
 fires between the charge and the install: `shared_anon.install_loser_refunds`
 runs the rival space's whole fault there, so the loser path is driven, not

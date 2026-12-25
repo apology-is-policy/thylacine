@@ -354,39 +354,40 @@ writable at RW). A resident page costs one re-fault and nothing else: its slot
 and its charge stay, as Linux keeps a PROT_NONE mapping's contents;
 `SYS_BURROW_DECOMMIT` is how pages are returned.
 
-### A payer mapping pays no leaf (2026-11-13; operator vote 118; votes 117 + 119 on 2026-11-14)
+### A space that pays for the pages pays no leaf (2026-11-13; operator vote 118; votes 117 + 119 on 2026-11-14)
 
-`VMA_FLAG_PAYER` marks a mapping of a record-paid Burrow -- a private image
-([[sub-kernel-image]]) or shared anonymous memory -- in the space that pays
-for its pages ([[sub-kernel-burrow]]). Its leaves are installed uncharged
-([[sub-kernel-fault]]), and `vma_uninstall_range_in` refunds none of them; an
-unflagged mapping's leaves are refunded per type, a FILE leaf through
-`addrspace_uncharge_file` and an ANON_SHARED leaf through
-`addrspace_uncharge_pages` (the fault charged it as anon data). Only two
-places set it:
+A record-paid Burrow is a private image ([[sub-kernel-image]]) or shared anonymous memory
+([[sub-kernel-burrow]]). One space pays for its pages, and `pays` in that space's stake
+(`struct Stake`, below) says so. Its leaves are installed uncharged. In every other space a
+fault pays one page for each leaf it installs (`vma_leaf_charge_in`, [[sub-kernel-fault]]),
+the stake counts it, and the clear of the leaf gives it back (`vma_leaves_refund_in`, from
+`vma_uninstall_one_in`): a FILE leaf through `addrspace_uncharge_file` and an ANON_SHARED leaf
+through `addrspace_uncharge_pages`. More given back than was counted is an extinction. A
+cached image has no record and no stake, and its leaves are charged and given back the same
+way, uncounted. `pays` is set in two places, and never taken back while the space lives:
 
-- `vma_payer_mark_fresh` flags a just-allocated mapping, which holds no
-  leaf, when its Burrow carries a payer record and the payer is the space
-  being mapped into (no type test: the record is the fact). `burrow_map_in`
-  and `vma_replace_range_in` call it after `vma_alloc`.
-- `vma_payer_adopt_in`, under `as->lock`, runs when a space has become
-  the payer by a hand-over. It counts the leaves of each of the space's unflagged
-  mappings of the Burrow (`mmu_count_user_range`), refunds them, and flags the mapping. The
-  leaves stay. Until 2026-12-25 it took them out, and looked for each mapping from the
-  list's head: a fault does this with interrupts masked, and a sharer that had cut its view
-  into 65,533 pieces kept its CPU for 5.3 s on a fast host (audit round 29, F1;
-  `shared_anon.hand_over_is_one_walk`).
+- `vma_payer_mark_fresh`, for a just-allocated mapping, which holds no leaf, when the payer
+  is the space being mapped into. `burrow_map_in` and `vma_replace_range_in` call it after
+  `vma_alloc`.
+- `vma_payer_adopt_in`, under `as->lock`, when a space has become the payer by a hand-over.
+  It gives back what the stake counts. The leaves stay where they are.
 
-It is never derived onto an existing mapping: that mapping's leaves were
-charged, and their uninstall must refund them. A split piece copies it with
-the rest of `flags`, since the piece's leaves were installed under it.
-`clone_one_vma` keeps only the ceiling, so a fork's child is a holder, not the
-payer. It is one of the `VMA_FLAG_STATE_MASK` bits.
+A fault makes that hand-over with interrupts masked, so it must not depend on what the
+program has built, and it does not: it reads one number (`shared_anon.hand_over_in_one_step`).
+It took two rounds of audit to get there. Until 2026-12-25 each mapping carried the fact as a
+flag. The hand-over took the leaves out and looked for each mapping from the list's head: a
+sharer that had cut its view into 65,533 pieces kept its CPU for 5.3 s on a fast host (round
+29, F1). Then it counted the leaves where they were, in one walk of the list; but a view with
+one page in each GiB still cost 512 steps for each, 100 ms for 64 TiB (round 30, F1).
+
+The pieces of a cut mapping have one stake, so a cut and a merge change nothing in it.
+`clone_one_vma` gives the child one of its own, so a fork's child is a holder and not the
+payer.
 
 ## Data structures
 
 A mapping whose Burrow has a `futex_id` has a larger descriptor, `struct KeyedVma`: a `struct
-Vma` first, then the two links of the space's `keyed` list, from a cache of its own. `vma_alloc`
+StakeVma` (below) first, then the two links of the space's `keyed` list, from a cache of its own. `vma_alloc`
 chooses by the Burrow, whose `futex_id` is set before anything can map it and never changes, so
 a free finds the cache the same way (and asks before it drops the Burrow). The links are in the
 descriptor because such a mapping can be cut in two where nothing may fail.
@@ -410,20 +411,25 @@ STATE (`VMA_FLAG_STATE_MASK`), and the two are kept apart so that a "has no flag
 test reads the state bits only and does not meet the ceiling, which is zero only for a
 guard and for a page sealed at no access.
 
-**`struct BlockVma`: the ring of a space's pieces of one eager block** (2026-12-24). A mapping of a
-`BURROW_TYPE_ANON` block has a descriptor of its own kind, as one whose Burrow names futexes has
-(`struct KeyedVma`): the same `struct Vma` first, then two links and `twin`. The links join the
-mappings of that block in this space, in the order of their addresses. They all come of one mapping by
-cuts, a detach's (`vma_cut_join`, above the head that stays) or a protect's (below and above the piece
-that changes), because nothing maps a block into a space twice; the exception, a space that claims its
-own share, is `SHARED_IN`, is never cut, and stands alone. Every free takes its piece out
-(`vma_block_leave`), a merge's too. So `vma_block_last` answers in one look, when a mapping goes whole,
-whether the space pays on, and `vma_block_first` tells a clone for which piece the child pays;
-`vma_block_cloned` builds the child's ring piece after piece, through the `twin` of the piece below,
-and the clone's last walk forgets every twin on every outcome. All of it is under `as->lock`, and
-nothing is written on the block, which other spaces map: until the same day a detach and a clone left a
-number on the Burrow and took it off again, and a child that forked in a loop could take a parent's
-refund away for good.
+**`struct Stake`: what a space has in one Burrow that it may have to pay for** (2026-12-25). A
+mapping of an eager block (`BURROW_TYPE_ANON`) or of a Burrow with a payer record has a
+descriptor of its own kind, `struct StakeVma`: a `struct Vma` first, then a pointer to the
+stake. The kernel maps such a Burrow into a space once, and a detach or a protect may cut that mapping
+(`vma_alloc_piece`): all its pieces have the one stake. (The exception, a space that claims its own share, is
+`SHARED_IN` and is never cut; it has a stake apart, and two mappings with a stake each never merge.) So
+three questions are answered in one look, however many pieces there are:
+
+- `pieces` says, when a mapping goes whole, whether it is the space's last of a block
+  (`vma_last_piece`), which gives back what the space paid for it;
+- `twin`, the child's stake while `addrspace_clone` makes it (`vma_alloc_clone`), says whether
+  a clone is at the first piece of a block (`vma_clone_first`), for which the child pays. The
+  clone's last walk forgets it on every outcome (`vma_clone_done`);
+- `leaves` and `pays` are the record's side, above.
+
+All of it is under `as->lock`, and nothing is written on the Burrow, which other spaces map: until
+2026-12-24 a detach and a clone left a number on it and took it off again, and a child that forked in a
+loop could take a parent's refund away for good. For a day the pieces of a block stood in a ring, by
+two more links in each descriptor; the stake answers the same questions with a count.
 
 The second flag marks a mapping as participating in **copy-on-write**, and three
 things about it are worth stating because each would be natural to get wrong.

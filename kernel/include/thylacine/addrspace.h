@@ -388,8 +388,8 @@ void addrspace_destroy(struct AddrSpace *as);
 //                          address space, so without the read-only arm no real
 //                          fork clones at all (#136).
 //   BURROW_TYPE_ANON_SHARED  SHARED, writable or not (votes 117 + 119): the
-//                          child maps the SAME Burrow, with no COW flag and no
-//                          payer flag, so a write by either side is the other's
+//                          child maps the SAME Burrow, with no COW flag and as
+//                          no payer, so a write by either side is the other's
 //                          -- the one writable share across fork (I-44). Its
 //                          pages are paid by the Burrow's payer record, so the
 //                          fork charges nothing; the child pays its own leaves

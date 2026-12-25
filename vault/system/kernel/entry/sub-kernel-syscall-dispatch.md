@@ -2842,8 +2842,8 @@ ceiling and a shared bit. A shared reservation never extends a neighbour (an
 extension serves the range from another Burrow, which would make private
 memory shared or shared memory private), and neither does one under a ceiling
 below RW; otherwise it mints `burrow_create_anon_shared(length, p->as,
-exempt)` -- the payer set BEFORE `burrow_map`, so `vma_payer_mark_fresh` flags
-the creator's mapping ([[sub-kernel-vma]]) -- or the private lazy Burrow, then
+exempt)` -- the payer set BEFORE `burrow_map`, so `vma_payer_mark_fresh` finds
+that the creator pays ([[sub-kernel-vma]]) -- or the private lazy Burrow, then
 sets the ceiling. The two existing callers pass `(VMA_PROT_RW, false)` and are
 unchanged. `sys_mmap_anon_core(p, length, prot, ceiling, shared)` is the
 phenotype's anonymous body over it (`prot` above the ceiling `-T_E_ACCES`, a

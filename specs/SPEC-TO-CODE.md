@@ -4023,8 +4023,9 @@ second invariant and why both buggy cfgs are judged on it.
   `vma_gone.leaving` with its pages, its charge and its hold on the Burrow.
   The one hold that decides the refusals also takes the range.
 - **`ReleaseLeft(m)`** -> `kernel/vma.c::vma_leaving_piece_in`, called by
-  `kernel/burrow.c::burrow_gone_end` before the call returns and by
-  `burrow_leaving_finish_in` before a fork copies. The model's guard on
+  `kernel/burrow.c::burrow_gone_end` before the call returns, and by
+  `ready_in` before a fork copies and before another long unmap takes its
+  range. The model's guard on
   `Extend`, nothing of the Burrow leaving, is `burrow_lazy_extend`'s
   `maps != maps_here`: a mapping that is leaving counts in `mapping_count`
   and not in the list. Witnesses: `long_loops.beside_what_leaves`,
@@ -4130,16 +4131,17 @@ against that tree. The vault note is spec-payer.
 - **`Fork(p, c)`** -> `kernel/addrspace.c::clone_one_vma`, the
   `BURROW_TYPE_ANON_SHARED` arm (and the FILE arm, for a private image): the
   child's VMA names the parent's Burrow (`vma_alloc` takes the mapping ref)
-  with `flags = src->flags & VMA_FLAG_MAX_MASK` -- no `VMA_FLAG_COW`, no
-  `VMA_FLAG_PAYER`. Nothing is charged. `vma_is_cow` is false for it, so the
+  with `flags = src->flags & VMA_FLAG_MAX_MASK` -- no `VMA_FLAG_COW` -- and a
+  stake of the child's own (`vma_alloc_clone`): no `pays`, no leaf. The model's
+  `flagged[sp]` is that stake's `pays`. Nothing is charged. `vma_is_cow` is false for it, so the
   parent's leaves stay writable.
 - **`Charge(sp, s)`** -> `arch/arm64/fault.c`, the shared arm's miss (and
   `file_install_locked` / `file_cluster_install_slot` for an image):
   `burrow_mint_charge(v, p->as, exempt, 1)` under `g_payer_lock` --
   `mint_payer_locked` picks the payer, a lapsed record makes the faulter the
   payer at `owed = payer_charge_pages`, `paid_link_locked` links it -- then
-  `payer_adopt_if_due` (`vma_payer_adopt_in`: each unflagged mapping's leaves
-  counted and refunded where they are, the flag set) before anything can bail. The
+  `payer_adopt_if_due` (`vma_payer_adopt_in`: the leaves the space's stake
+  counts refunded, and left where they are, `pays` set) before anything can bail. The
   model's `Charge` adopts atomically with every charge; the image cluster
   charges its read-ahead slot by slot after the faulting slot, so it adopts
   again after the read-ahead (audit round 35 F2: a read-ahead charge can make
@@ -4158,8 +4160,8 @@ against that tree. The vault note is spec-payer.
   frees its page and `burrow_mint_refund(v, 1)` refunds whoever pays NOW (the
   image fills' loser arms: `demand_page.file_private_single_fill_loser_refunds`,
   `..._cluster_loser_refunds`, audit round 38 F2). Then
-  the leaf, at step 5: charged (`addrspace_charge_pages`) iff
-  `!(vma->flags & VMA_FLAG_PAYER)`. A node the slot's path lacks is one more
+  the leaf, at step 5: charged iff the space does not pay (`vma_leaf_charge_in`).
+  A node the slot's path lacks is one more
   `Charge` -- `record_node_charge`, all the path's nodes or none, through
   `mint_payer_locked` like a page, so it can make the hand-over -- and a node
   a racer made unnecessary is a loser's refund (`record_node_uncharge`); a
@@ -4168,10 +4170,10 @@ against that tree. The vault note is spec-payer.
   no second unit kind.
 - **`Hit(sp, s)`** -> the shared arm's resident hit: `payer_adopt_if_due`, then
   the leaf on the same rule.
-- **`Uninstall(sp, s)`** -> `kernel/vma.c::vma_uninstall_range_in`, the
-  per-leaf refund for an unflagged mapping of a record-paid Burrow (reached
-  from the phenotype's `MADV_DONTNEED` over a shared range, the protect paths,
-  the adopt itself).
+- **`Uninstall(sp, s)`** -> `kernel/vma.c::vma_uninstall_one_in`, the
+  per-leaf refund in a space that does not pay for the Burrow
+  (`vma_leaves_refund_in`; reached from the phenotype's `MADV_DONTNEED` over a
+  shared range, and the protect and unmap paths).
 - **`Unmap(sp, s)`** -> `vma_detach_range_in`: the uninstall (above), then NO
   release -- `lazy_release_admits` admits `ANON_LAZY` alone -- then the
   geometry. The whole mapping's drop is `vma_free_settled_deferred`; the last
@@ -4204,13 +4206,14 @@ cap, exemption or pool -- they bound how much is charged, never to whom (the
 shared arm's nodes ARE charged to whom the record says, vote 121, and so are
 a private image's, vote 124, as the `Install` row maps them); the
 descriptor's lifetime (the host fixture's); and no geometry below "which slots
-a space maps", so a split's carriage of the payer flag, the protect paths and
+a space maps", so the one stake of a cut mapping's pieces, the protect paths and
 the fixed overlay are the kernel tests'. A space's own steps are atomic in the
 model because its `as->lock` serializes them; only the mint is split, at the
 two locks it takes in turn.
 
 Gate: `specs/check-payer.sh`. `payer.cfg` clean (three spaces, two slots),
-15827 distinct and 90131 generated states (@TLCPAYER@; 15603 and 89443 while the
+15827 distinct and 90131 generated states (by an explorer written apart; TLC has not run on
+this form yet; 15603 and 89443 while the
 adoption took the leaves out, until 2026-12-25); the seven buggy cfgs each violate their named
 invariant -- three of them with a law that must HOLD listed ahead
 (`loser_keeps_charge`: ChargeExact; `unmap_releases`: RecordIsResidency and

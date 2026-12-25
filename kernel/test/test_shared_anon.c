@@ -133,9 +133,9 @@ void test_shared_anon_fork_shares_the_page(void) {
         cdata = sa_data(c);
         cfoot = (cpv && cpv->burrow) ? burrow_lazy_footprint(cpv->burrow) : 0;
         same         = cv && cv->burrow == sb;
-        child_plain  = cv && !(cv->flags & (VMA_FLAG_COW | VMA_FLAG_PAYER)) &&
+        child_plain  = cv && !(cv->flags & VMA_FLAG_COW) && !vma_pays(cv) &&
                        vma_prot_max(cv) == VMA_PROT_RW;
-        parent_payer = sv && !(sv->flags & VMA_FLAG_COW) && (sv->flags & VMA_FLAG_PAYER);
+        parent_payer = sv && !(sv->flags & VMA_FLAG_COW) && vma_pays(sv);
         u64 leaf     = sa_leaf(p->as->pgtable_root, sva);
         parent_rw    = leaf && (leaf & SA_AP_FIELD) == SA_AP_RW_ANY;
         rs1 = sa_fault(q, sva, true);
@@ -156,7 +156,7 @@ void test_shared_anon_fork_shares_the_page(void) {
     TEST_ASSERT(ps0 != 0 && pp0 != 0, "both leaves installed before the fork");
     TEST_ASSERT(c != NULL, "the fork");
     TEST_ASSERT(same, "the child maps the parent's Burrow, not a clone");
-    TEST_ASSERT(child_plain, "the child's mapping: no COW routing, no payer flag, the RW ceiling");
+    TEST_ASSERT(child_plain, "the child's mapping: no COW routing, not the payer's, the RW ceiling");
     TEST_ASSERT(parent_payer, "the parent's mapping stays the payer's, never COW");
     TEST_ASSERT(parent_rw, "the fork left the parent's writable leaf in place");
     TEST_ASSERT(cfoot > 0, "control: the private clone has a footprint the fork charges");
@@ -364,7 +364,7 @@ void test_shared_anon_creator_death_hands_over(void) {
         r2 = sa_fault(q, sva + PAGE_SIZE, true);        // a mint into the lapsed record
         handed  = cb && burrow_payer_for_test(cb) == c;
         rec2    = cb ? burrow_payer_charge_pages_for_test(cb) : 0;
-        flagged = cv && (cv->flags & VMA_FLAG_PAYER);
+        flagged = cv && vma_pays(cv);
         old_leaf_stays = sa_leaf(c->pgtable_root, sva) != 0;
         dc2 = sa_data(c);
         r3 = burrow_dontneed(q, sva, PAGE_SIZE) == 0 && !sa_leaf(c->pgtable_root, sva)
@@ -456,7 +456,7 @@ void test_shared_anon_install_loser_refunds(void) {
 }
 
 // A protect splits a shared mapping like any other, each piece keeping the
-// payer flag; a fork then maps every piece of the one Burrow, none of them the
+// payer's stake; a fork then maps every piece of the one Burrow, none of them the
 // payer's.
 void test_shared_anon_protect_split_keeps_payer(void) {
     struct Proc *p = proc_alloc(), *q = proc_alloc();
@@ -470,8 +470,8 @@ void test_shared_anon_protect_split_keeps_payer(void) {
     struct Vma *e = sva ? vma_lookup(p, sva + 2 * PAGE_SIZE) : NULL;
     bool split = a && b && e && a != b && b != e &&
                  b->prot == VMA_PROT_READ && a->prot == VMA_PROT_RW;
-    bool all_payer = split && (a->flags & VMA_FLAG_PAYER) && (b->flags & VMA_FLAG_PAYER) &&
-                     (e->flags & VMA_FLAG_PAYER);
+    bool all_payer = split && vma_pays(a) && vma_pays(b) &&
+                     vma_pays(e);
     const bool pfl = sa_floor(p->as);
     const u32 d0 = sa_data(p->as);
     enum fault_result r = sva ? sa_fault(p, sva + PAGE_SIZE, false) : FAULT_UNHANDLED_USER;
@@ -484,7 +484,8 @@ void test_shared_anon_protect_split_keeps_payer(void) {
                    *ce = vma_lookup(q, sva + 2 * PAGE_SIZE);
         child_pieces = ca && cb && ce && ca != cb && cb != ce &&
                        ca->burrow == sb && cb->burrow == sb && ce->burrow == sb &&
-                       !((ca->flags | cb->flags | ce->flags) & (VMA_FLAG_PAYER | VMA_FLAG_COW));
+                       !((ca->flags | cb->flags | ce->flags) & VMA_FLAG_COW) &&
+                       !vma_pays(ca) && !vma_pays(cb) && !vma_pays(ce);
     }
     sa_unfork(q, qown, c);
     sa_unfloor(p->as, pfl);
@@ -494,7 +495,7 @@ void test_shared_anon_protect_split_keeps_payer(void) {
     TEST_ASSERT(sva != 0, "the shared mint");
     TEST_EXPECT_EQ(prc, (s64)0, "a protect admits a shared mapping");
     TEST_ASSERT(split, "the protect cut it into three pieces, the middle one R");
-    TEST_ASSERT(all_payer, "every piece keeps the payer flag");
+    TEST_ASSERT(all_payer, "every piece is the payer's still");
     TEST_ASSERT(pfl, "the floor under the payer's count");
     TEST_EXPECT_EQ(r, FAULT_HANDLED, "the R piece faults in");
     TEST_EXPECT_EQ(d1, d0 + 1u, "the mint is paid, the payer leaf is not");
@@ -773,7 +774,7 @@ void test_shared_anon_node_charge_hand_over_adopts(void) {
         handed  = burrow_payer_for_test(sb) == c;
         nodes   = pagemap_node_count(&sb->pm);
         rec     = burrow_payer_charge_pages_for_test(sb);
-        flagged = cv && (cv->flags & VMA_FLAG_PAYER);
+        flagged = cv && vma_pays(cv);
         dc = sa_data(c);
         sa_unfloor(c, cfl);
     }
@@ -907,13 +908,13 @@ void test_shared_anon_node_leftovers_refunded(void) {
     TEST_EXPECT_EQ(dc, c0 + 1u, "the child paid its one leaf");
 }
 
-// The hand-over is one walk of the mappings, however many the new payer has cut its view
-// into, and leaves every page mapped. The refund is exact over whole tables, part of one,
-// and pieces of a page.
-#define SA_HELD   1100u        // covers a table of 512 whole, wherever it begins
+// A hand-over costs a fault the same however many pages the new payer has mapped and into
+// however many pieces it has cut its view: it walks neither the mappings nor the page
+// tables. It refunds every leaf, those of the pieces with them, and leaves each mapped.
+#define SA_HELD   1100u
 #define SA_CUTS   1024u
 #define SA_WIDE   (SA_HELD + SA_CUTS + 8u)
-void test_shared_anon_hand_over_is_one_walk(void) {
+void test_shared_anon_hand_over_in_one_step(void) {
     struct Proc *p = proc_alloc(), *q = proc_alloc();
     if (!p || !q) { sa_drop(q); sa_drop(p); TEST_ASSERT(false, "proc_alloc"); }
     s64 at = sys_mmap_anon_core(p, (u64)SA_WIDE * PAGE_SIZE, VMA_PROT_RW, VMA_PROT_RW, true);
@@ -923,44 +924,52 @@ void test_shared_anon_hand_over_is_one_walk(void) {
     struct AddrSpace *qown = NULL, *c = ok ? sa_fork(p, q, &qown) : NULL;
     ok = ok && c;
     bool floored = false, all_payer = true, mapped = true, handed = false;
-    u32 c0 = 0, hits = 0, then = 0, record = 0, pieces = 0, seen = 0, part = 0;
-    u64 steps = 0;
+    u32 c0 = 0, hits = 0, then = 0, record = 0, pieces = 0, out = 0;
+    u64 steps = 0, walks = 0;
     if (ok) {
         floored = sa_floor(c);
         c0 = sa_data(c);
         for (u32 i = 0; ok && i < SA_HELD; i++) ok = sa_fault(q, va + i * PAGE_SIZE, false) == FAULT_HANDLED;
         for (u32 i = SA_CUTS; ok && i > 0; i -= 2)
             ok = burrow_protect(q, cuts + (i - 1) * PAGE_SIZE, PAGE_SIZE, VMA_PROT_READ, false) == 0;
+        // Of what it holds: a page in a piece of its own, and ten that are unmapped.
+        ok = ok && burrow_protect(q, va + 20 * PAGE_SIZE, PAGE_SIZE, VMA_PROT_READ, false) == 0 &&
+             sa_fault(q, va + 20 * PAGE_SIZE, false) == FAULT_HANDLED &&
+             burrow_detach_range(q, va + 30 * PAGE_SIZE, 10 * PAGE_SIZE) == 0;
         hits = sa_data(c) - c0;
         struct Burrow *b = sa_burrow(q, va);
         sa_drop(p);                                     // the payer dies
         p = NULL;
         steps = vma_scan_steps();
+        walks = mmu_root_walks();
         ok = ok && sa_fault(q, va + (SA_WIDE - 1u) * PAGE_SIZE, true) == FAULT_HANDLED;
         steps = vma_scan_steps() - steps;
+        walks = mmu_root_walks() - walks;
         then   = sa_data(c) - c0;
         record = b ? burrow_payer_charge_pages_for_test(b) : 0;
         handed = b && burrow_payer_for_test(b) == c;
         for (struct Vma *v = c->vmas; v; v = v->next) {
             pieces++;
-            all_payer = all_payer && (v->flags & VMA_FLAG_PAYER);
+            all_payer = all_payer && vma_pays(v);
         }
-        for (u32 i = 0; i < SA_HELD; i++) mapped = mapped && sa_leaf(c->pgtable_root, va + i * PAGE_SIZE);
-        seen = (u32)mmu_count_user_range(c, va, va + (u64)SA_WIDE * PAGE_SIZE);
-        part = (u32)mmu_count_user_range(c, va + 7 * PAGE_SIZE, va + 1000 * PAGE_SIZE);
+        for (u32 i = 0; i < SA_HELD; i++)
+            mapped = mapped && !sa_leaf(c->pgtable_root, va + i * PAGE_SIZE) == (i >= 30 && i < 40);
+        ok  = ok && burrow_detach_range(q, va, SA_HELD * PAGE_SIZE) == 0;
+        out = sa_data(c) - c0;
         sa_unfloor(c, floored);
     }
     sa_unfork(q, qown, c);
     sa_drop(q);
     sa_drop(p);
     TEST_ASSERT(ok && floored && handed, "fixture: a sharer of 1100 pages takes the record over");
-    TEST_EXPECT_EQ(hits, SA_HELD, "it paid for each leaf it had");
+    TEST_EXPECT_EQ(hits, SA_HELD - 10u, "it paid for each leaf it had");
     TEST_ASSERT(pieces > SA_CUTS, "fixture: its view is in more than 1024 pieces");
-    TEST_ASSERT(steps < 64ull * SA_CUTS, "the hand-over's list scans are linear in them");
-    TEST_ASSERT(all_payer, "and every one is a payer's");
+    TEST_EXPECT_EQ(steps, 0ull, "the hand-over goes through no mapping");
+    TEST_EXPECT_EQ(walks, 0ull, "and through no page table");
+    TEST_ASSERT(all_payer, "every piece is a payer's");
     TEST_ASSERT(mapped, "every page stays mapped");
     TEST_EXPECT_EQ(then, record, "it pays the record, and for no leaf");
-    TEST_ASSERT(seen == SA_HELD + 1u && part == 993u, "the count of leaves is exact, over a whole table and part of one");
+    TEST_EXPECT_EQ(out, record, "nor is one refunded again when it goes");
 }
 
 // The dead mapping's record is back in the budget before the hold ends, whoever frees the
@@ -983,23 +992,4 @@ void test_shared_anon_the_budget_is_back_in_the_hold(void) {
     TEST_ASSERT(r == FAULT_HANDLED && rc == 0 && had && paid > 0, "fixture: a touched shared mapping goes");
     TEST_EXPECT_EQ(then, 0u, "nothing is paid for any more, though the memory is still to be freed");
     TEST_EXPECT_EQ(after, 0u, "and the free takes no second refund");
-}
-
-// A space that dies as the payer of many Burrows leaves none of them naming it.
-void test_shared_anon_many_records_lapse(void) {
-    static struct Burrow *b[600];
-    struct Proc *p = proc_alloc();
-    TEST_ASSERT(p != NULL, "proc_alloc");
-    u32 made = 0, named = 0;
-    for (; made < 600; made++) {
-        b[made] = burrow_create_anon_shared(PAGE_SIZE, p->as, true);
-        if (!b[made]) break;
-        named += burrow_payer_for_test(b[made]) == p->as;
-    }
-    sa_drop(p);
-    u32 left = 0;
-    for (u32 i = 0; i < made; i++) left += burrow_payer_for_test(b[i]) != NULL;
-    for (u32 i = 0; i < made && !left; i++) burrow_unref(b[i]);
-    TEST_ASSERT(made == 600 && named == 600, "fixture: 600 Burrows with one payer");
-    TEST_EXPECT_EQ(left, 0u, "it dies, and no record names it");
 }

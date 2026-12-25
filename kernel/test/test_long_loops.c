@@ -14,6 +14,7 @@
 #include <thylacine/burrow.h>
 #include <thylacine/caps.h>
 #include <thylacine/dev.h>
+#include <thylacine/dma_handle.h>
 #include <thylacine/elf.h>
 #include <thylacine/errno.h>
 #include <thylacine/exec.h>
@@ -490,30 +491,40 @@ static void ll_space_free(struct Proc *p) {
     p->state = PROC_STATE_ZOMBIE;
     proc_free(p);
 }
-static void ll_space_child(void *arg) {
-    const bool tables = arg != NULL;
-    struct Proc *few = tables ? ll_space(0, 64) : ll_space(64, 0);
-    struct Proc *many = tables ? ll_space(0, 600) : ll_space(600, 0);
+
+// The end of a thing that a system call may drop, small and then large, with a thread
+// beside it: the large one lets it run.
+struct ll_end {
+    void *(*make)(u32 n);
+    void  (*end)(void *thing);
+    u32    few, many;
+};
+static void ll_end_child(void *arg) {
+    const struct ll_end *e = (const struct ll_end *)arg;
+    void *few = e->make(e->few), *many = e->make(e->many);
     g_ll[0] = few && many && test_beside_start();
-    if (few) ll_space_free(few);
+    if (few) e->end(few);
     g_ll[1] = !test_beside_ran();
-    if (many) ll_space_free(many);
+    if (many) e->end(many);
     g_ll[2] = test_beside_ran();
     exits("ok");
 }
-static const char *ll_judge_space(bool tables) {
+static const char *ll_judge_end(const struct ll_end *e) {
     for (u32 i = 0; i < 6; i++) g_ll[i] = false;
-    int pid = rfork(RFPROC, ll_space_child, tables ? (void *)g_ll : NULL), st = -1;
+    int pid = rfork(RFPROC, ll_end_child, (void *)e), st = -1;
     int got = pid > 0 ? wait_pid_for(pid, 0, &st) : -1;
     bool beside = test_beside_end();
-    if (!(got == pid && st == 0 && beside && g_ll[0])) return "fixture: two spaces, and a thread beside";
-    if (!g_ll[1]) return "control: 64 go in one go";
-    if (!g_ll[2]) return "600 let the thread beside it run";
+    if (!(got == pid && st == 0 && beside && g_ll[0])) return "fixture: a small one, a large one, and a thread beside";
+    if (!g_ll[1]) return "control: the small one goes in one go";
+    if (!g_ll[2]) return "the large one lets the thread beside it run";
     return NULL;
 }
+static void  ll_space_end(void *p)    { ll_space_free((struct Proc *)p); }
+static void *ll_of_mappings(u32 n)    { return ll_space(n, 0); }
+static void *ll_of_tables(u32 n)      { return ll_space(0, n); }
 
 // The end of a space of small Burrows is as long as its pages.
-static struct Proc *ll_small(u32 burrows) {
+static void *ll_small(u32 burrows) {
     struct Proc *p = proc_alloc();
     bool ok = p != NULL;
     for (u32 i = 0; ok && i < burrows; i++) {
@@ -524,32 +535,66 @@ static struct Proc *ll_small(u32 burrows) {
     if (p && !ok) ll_space_free(p);
     return ok ? p : NULL;
 }
-static void ll_small_child(void *arg) {
-    (void)arg;
-    struct Proc *one = ll_small(1), *ten = ll_small(10);
-    g_ll[0] = one && ten && test_beside_start();
-    if (one) ll_space_free(one);
-    g_ll[1] = !test_beside_ran();
-    if (ten) ll_space_free(ten);
-    g_ll[2] = test_beside_ran();
-    exits("ok");
+
+// A payer's end takes its name off each record, under a lock that every mint takes. The
+// Burrows outlive it, for somebody holds each.
+static struct Burrow *g_ll_owed[664];
+static u32            g_ll_nowed;
+static void *ll_payer(u32 records) {
+    struct Proc *p = proc_alloc();
+    for (; p && records > 0; records--) {
+        struct Burrow *b = burrow_create_anon_shared(PAGE_SIZE, p->as, true);
+        if (!b) { ll_space_free(p); return NULL; }
+        g_ll_owed[g_ll_nowed++] = b;
+    }
+    return p;
 }
+
+// A namespace's mounts, each on a point of its own.
+static struct Dev g_ll_quiet_dev = { .dc = '?', .name = "nothing to close" };
+static struct Spoor *ll_dir(u32 at) {
+    struct Spoor *c = spoor_alloc(&g_ll_quiet_dev);
+    if (c) { c->qid.path = 0xD7000000u + at; c->qid.type = QTDIR; }
+    return c;
+}
+static void *ll_namespace(u32 mounts) {
+    struct Territory *t = territory_alloc();
+    bool ok = t != NULL;
+    for (u32 i = 0; ok && i < mounts; i++) {
+        struct Spoor *src = ll_dir(2 * i), *point = ll_dir(2 * i + 1);
+        ok = src && point && mount(t, src, point, 0) == 0;
+        if (src)   spoor_unref(src);
+        if (point) spoor_unref(point);
+    }
+    if (t && !ok) territory_unref(t);
+    return ok ? t : NULL;
+}
+static void ll_namespace_end(void *t) { territory_unref((struct Territory *)t); }
+
 void test_long_loops_small_burrows(void) {
-    for (u32 i = 0; i < 6; i++) g_ll[i] = false;
-    int pid = rfork(RFPROC, ll_small_child, NULL), st = -1;
-    int got = pid > 0 ? wait_pid_for(pid, 0, &st) : -1;
-    bool beside = test_beside_end();
-    TEST_ASSERT(got == pid && st == 0 && beside && g_ll[0], "fixture: a space of 200 pages, one of ten times 200");
-    TEST_ASSERT(g_ll[1], "control: the first goes in one go");
-    TEST_ASSERT(g_ll[2], "the second lets the thread beside it run");
+    const char *err = ll_judge_end(&(struct ll_end){ ll_small, ll_space_end, 1, 10 });
+    TEST_ASSERT(err == NULL, err);
 }
 void test_long_loops_drain_of_mappings(void) {
-    const char *err = ll_judge_space(false);
+    const char *err = ll_judge_end(&(struct ll_end){ ll_of_mappings, ll_space_end, 64, 600 });
     TEST_ASSERT(err == NULL, err);
 }
 void test_long_loops_tables(void) {
-    const char *err = ll_judge_space(true);
+    const char *err = ll_judge_end(&(struct ll_end){ ll_of_tables, ll_space_end, 64, 600 });
     TEST_ASSERT(err == NULL, err);
+}
+void test_long_loops_namespace_end(void) {
+    const char *err = ll_judge_end(&(struct ll_end){ ll_namespace, ll_namespace_end, 64, 600 });
+    TEST_ASSERT(err == NULL, err);
+}
+void test_long_loops_records_lapse(void) {
+    g_ll_nowed = 0;
+    const char *err = ll_judge_end(&(struct ll_end){ ll_payer, ll_space_end, 64, 600 });
+    u32 named = 0;
+    for (u32 i = 0; i < g_ll_nowed; i++) named += burrow_payer_for_test(g_ll_owed[i]) != NULL;
+    for (u32 i = 0; i < g_ll_nowed && !named; i++) burrow_unref(g_ll_owed[i]);
+    TEST_ASSERT(err == NULL, err);
+    TEST_ASSERT(g_ll_nowed == 664 && named == 0, "no record names either payer any more");
 }
 
 static u32          g_ll_pauses;     // between pieces, with the range as it was
@@ -822,8 +867,16 @@ void test_long_loops_the_older_ends_first(void) {
     TEST_ASSERT(none, "and then nothing is");
 }
 
-// Every kind of memory may leave: a block paid for whole, shared memory, a guard, a file's
-// copy. What each cost comes back with it.
+// Every kind of memory may leave: a block paid for whole, shared memory, a guard, a file.
+// What each cost comes back with it. A device's window may not: its claim is free when the
+// call returns, whatever came first.
+static u32 g_ll_devices;
+static void ll_no_device_at_a_gap(u64 at) {
+    if (at) return;
+    for (struct vma_gone *g = g_ll_p->as->leaving; g; g = g->next)
+        for (struct Vma *v = g->leaving; v; v = v->next)
+            g_ll_devices += v->burrow && v->burrow->type == BURROW_TYPE_DMA;
+}
 void test_long_loops_kinds_that_leave(void) {
     struct Proc *p = proc_alloc();
     TEST_ASSERT(p != NULL, "proc_alloc");
@@ -838,13 +891,27 @@ void test_long_loops_kinds_that_leave(void) {
     spin_lock(&p->as->lock);
     ok = ok && guard && vma_insert_in(p->as, true, guard) == 0;
     spin_unlock(&p->as->lock);
+    struct Spoor *f = spoor_alloc(&g_ll_dev);
+    struct Burrow *file = f ? burrow_create_file(f, 0, 4 * PAGE_SIZE, false) : NULL;
+    struct KObj_DMA *k = kobj_dma_create(PAGE_SIZE, NULL);
+    struct Burrow *window = k ? burrow_create_dma(k) : NULL;
+    ok = ok && file && window &&
+         burrow_map(p, file, at + 13 * PAGE_SIZE, 4 * PAGE_SIZE, VMA_PROT_READ) == 0 &&
+         burrow_map(p, window, at + 17 * PAGE_SIZE, PAGE_SIZE, VMA_PROT_RW) == 0;
+    if (file)   burrow_unref(file);
+    else if (f) spoor_clunk(f);
+    if (window) burrow_unref(window);
+    if (k)      kobj_dma_unref(k);
     const u32 then = ll_data(p);
-    s64 rc = ok ? ll_counted_detach(p, va, 313 * PAGE_SIZE) : -1;
+    g_ll_devices = 0;
+    g_ll_beside  = ll_no_device_at_a_gap;
+    s64 rc = ok ? ll_counted_detach(p, va, 318 * PAGE_SIZE) : -1;
     const u32 gaps = g_ll_gaps, after = ll_data(p);
     const bool none = !p->as->vmas && p->as->vma_count == 0;
     ll_space_free(p);
-    TEST_ASSERT(ok && then >= paid + 12, "fixture: 300 mappings, a block, shared memory and a guard");
+    TEST_ASSERT(ok && then >= paid + 12, "fixture: 300 mappings, a block, shared memory, a guard, a file and a window");
     TEST_ASSERT(rc == 0 && gaps == 1 && none, "256 go in the hold, the rest in a piece");
+    TEST_EXPECT_EQ(g_ll_devices, 0u, "but the window in the hold");
     TEST_EXPECT_EQ(after, paid, "and every page they cost is back");
     TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
 }
@@ -1029,6 +1096,80 @@ void test_long_loops_dying_fork(void) {
     TEST_ASSERT(g_ll[2], "a thread that is to die makes no copy");
     TEST_EXPECT_EQ(g_ll_gaps_then, 2u, "it waited for one piece of 256, and 1088 more were leaving");
     TEST_ASSERT(g_ll[3], "and the unmap gave every page back");
+}
+
+// Nor does a long unmap of such a thread wait: it takes nothing.
+static u64 g_ll_second;
+static void ll_dying_unmap_at_a_gap(u64 at) {
+    if (at || g_ll_did) return;
+    g_ll_did = true;
+    __atomic_store_n(&g_ll_p->group_exit_msg, "killed", __ATOMIC_RELEASE);
+    g_ll_made      = sys_burrow_detach_for_proc(g_ll_p, g_ll_second, 600 * PAGE_SIZE);
+    g_ll_gaps_then = g_ll_gaps;
+    ll_live_on(g_ll_p);
+}
+static void ll_dying_unmap_child(void *arg) {
+    (void)arg;
+    struct Proc *self = current_thread()->proc;
+    const u32 paid = ll_data(self);
+    s64 va = sys_burrow_attach_lazy_for_proc(self, 1600 * PAGE_SIZE);
+    g_ll[0] = va > 0 && ll_touch(self, (u64)va, 1600, PAGE_SIZE) &&
+              sys_burrow_reserve_for_proc(self, PAGE_SIZE, BURROW_PROT_READ, 0) > 0;    // no merge
+    g_ll_second = ll_many(self, 600);
+    const u32 maps = self->as->vma_count;
+    g_ll_beside = ll_dying_unmap_at_a_gap;
+    g_ll[1] = g_ll[0] && g_ll_second && ll_counted_detach(self, (u64)va, 1600 * PAGE_SIZE) == 0 && g_ll_did;
+    g_ll[2] = self->as->vma_count == maps - 1u;
+    g_ll[3] = ll_data(self) == paid;
+    g_ll[4] = sys_burrow_detach_for_proc(self, g_ll_second, 600 * PAGE_SIZE) == 0 &&
+              self->as->vma_count == maps - 601u;
+    exits("ok");
+}
+void test_long_loops_dying_unmap(void) {
+    for (u32 i = 0; i < 6; i++) g_ll[i] = false;
+    g_ll_gaps_then = 0;
+    int pid = rfork(RFPROC, ll_dying_unmap_child, NULL), st = -1;
+    int got = pid > 0 ? wait_pid_for(pid, 0, &st) : -1;
+    TEST_ASSERT(got == pid && st == 0 && g_ll[0] && g_ll[1], "fixture: an unmap of 600 mappings while 1600 pages leave");
+    TEST_EXPECT_EQ(g_ll_made, -(s64)T_E_IO, "a thread that is to die is told so");
+    TEST_EXPECT_EQ(g_ll_gaps_then, 2u, "after one piece of what was leaving");
+    TEST_ASSERT(g_ll[2], "and every one of the 600 is there");
+    TEST_ASSERT(g_ll[3], "the first unmap gave every page back");
+    TEST_ASSERT(g_ll[4], "control: one that is not to die unmaps them");
+}
+
+// The wait for another's unmap is as long as that is, so the leaves go after it: what is
+// touched meanwhile is not left for the one hold.
+static u64 g_ll_late;
+static u32 g_ll_in_the_hold;
+static void ll_touch_and_unmap_at_a_gap(u64 at) {
+    if (at == 0 && !g_ll_did) {
+        g_ll_did  = true;
+        g_ll_made = sys_burrow_detach_for_proc(g_ll_p, g_ll_late, 600 * PAGE_SIZE);
+        return;
+    }
+    if (!vma_lookup(g_ll_p, g_ll_late)) return;     // the second's hold has taken it
+    if (at == 0) (void)ll_touch(g_ll_p, g_ll_late, 600, PAGE_SIZE);
+    g_ll_in_the_hold = 0;
+    for (u32 i = 0; i < 600; i++)
+        g_ll_in_the_hold += mmu_user_pte_admits(g_ll_p->as, g_ll_late + i * PAGE_SIZE, false, false);
+}
+void test_long_loops_leaves_go_last(void) {
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    s64 va = sys_burrow_attach_lazy_for_proc(p, 1600 * PAGE_SIZE);
+    s64 apart = sys_burrow_reserve_for_proc(p, PAGE_SIZE, BURROW_PROT_READ, 0);     // no merge
+    s64 late = sys_burrow_attach_lazy_for_proc(p, 600 * PAGE_SIZE);
+    bool ok = va > 0 && apart > 0 && late > 0 && ll_touch(p, (u64)va, 1600, PAGE_SIZE) &&
+              ll_touch(p, (u64)late, 600, PAGE_SIZE);
+    g_ll_late        = (u64)late;
+    g_ll_in_the_hold = ~0u;
+    g_ll_made        = -1;
+    g_ll_beside      = ll_touch_and_unmap_at_a_gap;
+    s64 rc = ok ? ll_counted_detach(p, (u64)va, 1600 * PAGE_SIZE) : -1;
+    ll_space_free(p);
+    TEST_ASSERT(ok && rc == 0 && g_ll_made == 0, "fixture: 600 pages are unmapped while 1600 leave, and touched meanwhile");
+    TEST_ASSERT(g_ll_in_the_hold <= SCHED_LOOP_STRIDE, "the second's hold finds at most a piece of leaves");
 }
 
 static struct Proc *g_ll_writes;

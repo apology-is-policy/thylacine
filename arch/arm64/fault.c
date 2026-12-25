@@ -427,15 +427,12 @@ struct file_fault_req {
     bool           no_page_in;   // in: the faulter holds a counted lock, so a miss refuses
 };
 
-// Vote 118: a space that has become the payer of private image `v` (it minted
-// into a lapsed record) turns its mappings of `v` into payer mappings -- their
-// charged leaves uninstalled and refunded -- before any leaf of theirs is
-// decided. A no-op for a cached image, a payer mapping, or a non-payer.
-// Caller holds p->as->lock.
+// Votes 118 + 119: a space that has become the payer of `v`, vma's Burrow (it
+// minted into a lapsed record), gets back what it paid for single leaves of it,
+// before another is decided. A no-op for a Burrow without a record, and for a
+// space that pays already or does not. Caller holds p->as->lock.
 static void payer_adopt_if_due(struct Proc *p, struct Vma *vma, struct Burrow *v) {
-    if (v->payer_record && !(vma->flags & VMA_FLAG_PAYER) &&
-        burrow_payer_is(v, p->as))
-        vma_payer_adopt_in(p->as, v);
+    if (!vma_pays(vma) && burrow_payer_is(v, p->as)) vma_payer_adopt_in(p->as, vma);
 }
 
 // Locked core. Caller validated p and holds p->as->lock across the whole
@@ -542,13 +539,6 @@ static enum fault_result demand_page_locked(struct Proc *p,
     // REPLACES the leaf in place (break-before-make on the entry) instead of
     // the install refusing the mismatch; the tables stay where they are.
     bool    cow_replace  = false;
-    // B-1a' audit F8: a FILE page's MAPPING is charged to the holder at the
-    // install (step 5), whichever arm resolved the page -- the resident hit
-    // below, or the slow path's own install tails.
-    bool    file_charge  = false;
-    // Votes 117 + 119: a shared anonymous leaf in a space that is not the
-    // Burrow's payer is charged to that space at the install, one page.
-    bool    shared_charge = false;
     // B-1a' audit F12: the page a copy-on-write COPY replaced, whose share is
     // released only after step 5 -- while this space's own read-only leaf can
     // still translate to it, that share is what keeps the other holder from
@@ -609,7 +599,6 @@ static enum fault_result demand_page_locked(struct Proc *p,
             // The mapping is this space's (audit F8) -- unless it is a payer
             // mapping of a private image, whose mint paid (vote 118).
             payer_adopt_if_due(p, vma, v);
-            file_charge = !(vma->flags & VMA_FLAG_PAYER);
             break;                      // -> step-5 PTE install (R+X for text)
         }
         // A miss sleeps (the read, and the pin's last unref), and nothing past
@@ -896,7 +885,6 @@ if (!burrow_lazy_swap_slot(v, slot, resident, priv)) {
         }
         page_pa       = page_to_pa(resident);
         mair_idx      = MAIR_IDX_NORMAL_WB;
-        shared_charge = !(vma->flags & VMA_FLAG_PAYER);
         break;                              // -> step-5 PTE install at vma->prot
     }
     case BURROW_TYPE_WATERHOLE:
@@ -911,15 +899,11 @@ if (!burrow_lazy_swap_slot(v, slot, resident, priv)) {
     // 5. Install the leaf PTE in the per-Proc TTBR0 tree. The asid arg is
     // vestigial (the install does an all-ASID `tlbi vaae1is`); pass 0 -- the
     // Proc's rolling ASID is resolved at context switch, not here (RW-1 B-F1).
-    // B-1a' audit F8: a FILE mapping is charged to the holder per leaf; a
-    // leaf already there (rc 1) was paid for by whoever installed it, so this
-    // charge goes back. Audit F9: the copy-on-write break replaces in place.
-    if (file_charge && !addrspace_charge_file(p->as, proc_resource_exempt(p)))
-        return FAULT_UNHANDLED_USER;
-    // Votes 117 + 119: a sharer's leaf is anon data in its pages -- no file
-    // telemetry -- and goes back the same way (rc 1: a sibling thread's leaf
-    // is already there, paid for by its install).
-    if (shared_charge && !addrspace_charge_pages(p->as, 1, proc_resource_exempt(p)))
+    // B-1a' audit F8, votes 117 + 119: a FILE or shared anonymous mapping is
+    // charged to its holder per leaf (vma_leaf_charge_in); a leaf already there
+    // (rc 1: a sibling thread's) was paid for by its install, so this charge goes
+    // back. Audit F9: the copy-on-write break replaces in place.
+    if (!vma_leaf_charge_in(p->as, vma, proc_resource_exempt(p)))
         return FAULT_UNHANDLED_USER;
 #ifdef KERNEL_TESTS
     // The F12 witness fires at the last instant the original's share must
@@ -932,8 +916,7 @@ if (!burrow_lazy_swap_slot(v, slot, resident, priv)) {
                                        page_va, page_pa, install_prot, mair_idx)
            : mmu_install_user_pte_attr(p->as, proc_resource_exempt(p),
                                        page_va, page_pa, install_prot, mair_idx);
-    if (rc != 0 && file_charge)          addrspace_uncharge_file(p->as, 1);
-    if (rc != 0 && shared_charge)        addrspace_uncharge_pages(p->as, 1);
+    if (rc != 0) vma_leaves_refund_in(p->as, vma, 1);
     // B-1a' audit F12: the copy's original is released only now, when no leaf
     // of this space can translate to it (on a failed replace too: the Proc
     // dies, and the share must not leak). If that was the last share (the
@@ -1104,13 +1087,11 @@ static enum fault_result file_install_locked(struct Proc *p,
     // charge installs nothing; a leaf a sibling already installed (rc 1) was
     // paid for by the sibling, so this charge goes back. A payer mapping of a
     // private image pays no leaf: its mint did (vote 118).
-    bool leaf_charge = !(vma->flags & VMA_FLAG_PAYER);
-    if (leaf_charge && !addrspace_charge_file(p->as, proc_resource_exempt(p)))
-        return FAULT_UNHANDLED_USER;
+    if (!vma_leaf_charge_in(p->as, vma, proc_resource_exempt(p))) return FAULT_UNHANDLED_USER;
     int rc = mmu_install_user_pte(p->as, proc_resource_exempt(p), freq->page_va,
                                   page_to_pa(resident), vma->prot, /*device=*/false);
     if (rc != 0) {
-        if (leaf_charge) addrspace_uncharge_file(p->as, 1);
+        vma_leaves_refund_in(p->as, vma, 1);
         if (rc < 0) return FAULT_UNHANDLED_USER;
     }
     return FAULT_HANDLED;
@@ -1350,13 +1331,11 @@ static enum fault_result file_install_cluster_locked(struct Proc *p,
     // (a cached image's read-ahead pages are the system cache's until a fault
     // maps them; a private image's were charged to its payer as they were
     // minted, vote 118); see the single-page tail, payer mappings included.
-    bool leaf_charge = !(vma->flags & VMA_FLAG_PAYER);
-    if (leaf_charge && !addrspace_charge_file(p->as, proc_resource_exempt(p)))
-        return FAULT_UNHANDLED_USER;
+    if (!vma_leaf_charge_in(p->as, vma, proc_resource_exempt(p))) return FAULT_UNHANDLED_USER;
     int rc = mmu_install_user_pte(p->as, proc_resource_exempt(p), freq->page_va,
                                   page_to_pa(fault_pg), vma->prot, /*device=*/false);
     if (rc != 0) {
-        if (leaf_charge) addrspace_uncharge_file(p->as, 1);
+        vma_leaves_refund_in(p->as, vma, 1);
         if (rc < 0) return FAULT_UNHANDLED_USER;
     }
     return FAULT_HANDLED;

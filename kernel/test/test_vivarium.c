@@ -202,7 +202,7 @@ static bool viv_shared_at(struct Proc *p, s64 va, u32 prot) {
     struct Vma *v = vma_lookup(p, (u64)va);
     return v && v->burrow && v->burrow->type == BURROW_TYPE_ANON_SHARED &&
            v->prot == prot && vma_prot_max(v) == VMA_PROT_RW &&
-           (v->flags & VMA_FLAG_PAYER) && burrow_payer_for_test(v->burrow) == p->as;
+           vma_pays(v) && burrow_payer_for_test(v->burrow) == p->as;
 }
 
 static hidx_t viv_opath_handle(struct Proc *p, struct Dev *d) {

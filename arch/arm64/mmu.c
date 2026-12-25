@@ -1976,22 +1976,33 @@ static u64 uninstall_next_block(u64 v, u32 shift, u64 end) {
     return (nb < end) ? nb : end;
 }
 
+// Walks from the root that next_leaf_table made (a diagnostic, as the visits are).
+static u64 g_mmu_root_walks;
+
 // The leaf table that holds *v, or the next one in the range: *v moves over whatever is
-// absent (or malformed) below the root, 512 GiB / 1 GiB / 2 MiB at once. 0: no more of
-// them, and *v is `end`. Derived from the root each time, so a caller may reclaim a table
-// between two of these.
+// absent (or malformed) below the root, 512 GiB / 1 GiB / 2 MiB at once, and along one
+// table without a walk for each of its entries. 0: no more of them, and *v is `end`. Each
+// call starts from the root, so a caller may reclaim a table between two of them.
 static paddr_t next_leaf_table(struct AddrSpace *as, u64 *v, u64 end) {
     static const u32 shift[3] = { BLOCK_SHIFT_L0, BLOCK_SHIFT_L1, BLOCK_SHIFT_L2 };
     while (*v < end) {
         paddr_t pa = as->pgtable_root;
+        __atomic_add_fetch(&g_mmu_root_walks, 1, __ATOMIC_RELAXED);
         u32 lvl = 0;
         for (; lvl < 3; lvl++) {
-            u64 e = ((u64 *)pa_to_kva(pa))[(*v >> shift[lvl]) & 0x1ff];
-            if (!(e & PTE_VALID) || !(e & PTE_TYPE_TABLE)) break;
+            const u64 *table = (const u64 *)pa_to_kva(pa);
+            u32 i = (u32)(*v >> shift[lvl]) & 0x1ff;
+            u64 e = table[i];
+            while (!((e & PTE_VALID) && (e & PTE_TYPE_TABLE))) {
+                *v = uninstall_next_block(*v, shift[lvl], end);
+                if (*v == end) return 0;
+                if (++i == 512) break;
+                e = table[i];
+            }
+            if (i == 512) break;                    // on to the table's neighbour
             pa = e & ~0xFFFull;
         }
         if (lvl == 3) return pa;
-        *v = uninstall_next_block(*v, shift[lvl], end);
     }
     return 0;
 }
@@ -2069,26 +2080,11 @@ long mmu_uninstall_user_range_keep_tables(struct AddrSpace *as,
     return uninstall_range(as, vaddr_start, vaddr_end, false);
 }
 
-long mmu_count_user_range(struct AddrSpace *as, u64 vaddr_start, u64 vaddr_end) {
-    if (!user_range_ok(as, vaddr_start, vaddr_end)) return -1;
-    u64 v = vaddr_start;
-    long n = 0;
-    for (paddr_t l3_pa; (l3_pa = next_leaf_table(as, &v, vaddr_end)) != 0; ) {
-        const u64 *l3 = (const u64 *)pa_to_kva(l3_pa);
-        const u64 blk_end = uninstall_next_block(v, BLOCK_SHIFT_L2, vaddr_end);
-        if (blk_end - v == 1ull << BLOCK_SHIFT_L2) {
-            n += table_page(l3_pa)->refcount;       // the whole table: its own count
-            v = blk_end;
-        }
-        for (; v < blk_end; v += PAGE_SIZE) n += (l3[(v >> PAGE_SHIFT) & 0x1ff] & PTE_VALID) != 0;
-    }
-    return n;
-}
-
 #ifdef KERNEL_TESTS
 u64 mmu_uninstall_pte_calls(void) {
     return __atomic_load_n(&g_mmu_uninstall_pte_calls, __ATOMIC_RELAXED);
 }
+u64 mmu_root_walks(void) { return __atomic_load_n(&g_mmu_root_walks, __ATOMIC_RELAXED); }
 #endif // KERNEL_TESTS
 
 // =============================================================================

@@ -2128,7 +2128,7 @@ void test_demand_page_file_private_charges_its_payer(void) {
     bool payer_set = burrow_payer_for_test(v) == p->as;
     int  mrc       = burrow_map(p, v, USER_VA, V118_PAGES * ONE_PAGE, VMA_PROT_READ);
     struct Vma *vma = vma_lookup(p, USER_VA);
-    bool flagged   = vma && (vma->flags & VMA_FLAG_PAYER);
+    bool flagged   = vma && vma_pays(vma);
     burrow_unref(v);                      // the mapping holds it now
     const bool floored = v118_floor(p->as);
     const u32 d0 = v118_data(p->as);
@@ -2366,7 +2366,7 @@ void test_demand_page_file_private_holder_pays_leaves(void) {
     if (child) {
         q->as = child;
         cv = vma_lookup(q, USER_VA);
-        child_flagged = cv && (cv->flags & VMA_FLAG_PAYER);
+        child_flagged = cv && vma_pays(cv);
         dq0 = v118_data(child); fq0 = child->file_pages;
         rq  = v118_fault(q, 0);                       // the child mints
         dp1 = v118_data(p->as); dq1 = v118_data(child); fq1 = child->file_pages;
@@ -2429,7 +2429,7 @@ void test_demand_page_file_private_payer_death_hands_over(void) {
         r2  = v118_fault(q, 64);                      // a mint into a lapsed record
         handed  = cb && burrow_payer_for_test(cb) == child;
         rec2    = cb ? burrow_payer_charge_pages_for_test(cb) : 0;
-        flagged = cv && (cv->flags & VMA_FLAG_PAYER);
+        flagged = cv && vma_pays(cv);
         old_leaf_stays = walk_to_l3_entry(child->pgtable_root, USER_VA + ONE_PAGE) != 0;
         dq2 = v118_data(child); fq2 = child->file_pages;
         r3  = burrow_protect(q, USER_VA + ONE_PAGE, ONE_PAGE, 0, false) == 0 ? FAULT_HANDLED
@@ -2509,7 +2509,7 @@ void test_demand_page_file_private_readahead_hand_over_adopts(void) {
         g_v118_lapse_as = NULL;
         handed  = cb && burrow_payer_for_test(cb) == child;
         rec2    = cb ? burrow_payer_charge_pages_for_test(cb) : 0;
-        flagged = cv && (cv->flags & VMA_FLAG_PAYER);
+        flagged = cv && vma_pays(cv);
         dq2 = v118_data(child); fq2 = child->file_pages;
         v118_unfloor(child, cfl);
         q->as = qown;
@@ -2662,7 +2662,7 @@ void test_demand_page_file_private_node_hand_over_adopts(void) {
         dq0 = v118_data(child); fq0 = child->file_pages;
         struct Vma *cv = vma_lookup(q, USER_VA);
         struct Burrow *cb = cv ? cv->burrow : NULL;
-        flagged_before = cv && (cv->flags & VMA_FLAG_PAYER);
+        flagged_before = cv && vma_pays(cv);
         const u32 budget0 = p->as->page_budget;
         p->as->page_budget = p->as->page_count + 2u;  // a one-slot window: the single fill
         g_v124_lapse_as = p->as;
@@ -2673,7 +2673,7 @@ void test_demand_page_file_private_node_hand_over_adopts(void) {
         p->as->page_budget = budget0;
         handed  = cb && burrow_payer_for_test(cb) == child;
         rec     = cb ? burrow_payer_charge_pages_for_test(cb) : 0;
-        flagged = cv && (cv->flags & VMA_FLAG_PAYER);
+        flagged = cv && vma_pays(cv);
         dq1 = v118_data(child); fq1 = child->file_pages;
         v118_unfloor(child, cfl);
         q->as = qown;
@@ -2845,7 +2845,7 @@ void test_demand_page_file_cached_image_takes_no_payer(void) {
     bool no_payer = !v->payer_record && burrow_payer_for_test(v) == NULL;
     int mrc = burrow_map(p, v, USER_VA, V118_PAGES * ONE_PAGE, VMA_PROT_READ);
     struct Vma *vma = vma_lookup(p, USER_VA);
-    bool flagged = vma && (vma->flags & VMA_FLAG_PAYER);
+    bool flagged = vma && vma_pays(vma);
     const u32 d0 = v118_data(p->as), f0 = p->as->file_pages;
     enum fault_result r0 = v118_fault(p, 0);
     u32 d1 = v118_data(p->as), f1 = p->as->file_pages;

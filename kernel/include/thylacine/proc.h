@@ -196,8 +196,8 @@ u32 proc_thread_budget_hard_max(void); // = capacity_pool_pages() / THREAD_POOL_
 // lazy reservation (SYS_BURROW_ATTACH_LAZY -- uncharged at attach) reopens a
 // VMA-slab DoS this axis closes. Charged at vma_insert / uncharged at vma_remove_in,
 // both under p->as->lock; TCB-exempt. 65536 * sizeof(struct Vma) (64 B) = 4 MiB of
-// Vma slab for the mappings a space has (5 MiB if every one is a struct KeyedVma, 5.5 if a
-// struct BlockVma), and as much again while one long unmap gives back what it took, which
+// Vma slab for the mappings a space has (7 MiB if every one is a struct KeyedVma with a
+// struct Stake of its own), and as much again while one long unmap gives back what it took, which
 // this does not count (burrow_unmap_ahead).
 #define PROC_VMA_MAX    65536u
 // PROC_SHARED_MAP_MAX_PAGES -- cross-Proc shared-in mappings (G-2; the I-32

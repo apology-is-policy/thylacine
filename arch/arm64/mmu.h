@@ -497,16 +497,15 @@ long mmu_uninstall_user_range(struct AddrSpace *as,
 long mmu_uninstall_user_range_keep_tables(struct AddrSpace *as,
                                           u64 vaddr_start, u64 vaddr_end);
 
-// The number of VALID leaves in the range, by the walk of the clear; a table that the
-// range covers whole answers with its occupancy. -1 as the clear's. The caller holds
-// as->lock, so none comes or goes meanwhile.
-long mmu_count_user_range(struct AddrSpace *as, u64 vaddr_start, u64 vaddr_end);
-
 #ifdef KERNEL_TESTS
 // Diagnostic (B-1a audit F2): leaf visits so far -- one per page visited
 // inside a PRESENT table by the range clear -- the witness that it skips
 // absent subtrees instead of visiting pages.
 u64 mmu_uninstall_pte_calls(void);
+
+// Walks from the root that range clears have made so far: one for a leaf table, and one
+// more when a table of tables ends, not one for each entry passed over.
+u64 mmu_root_walks(void);
 
 // The waits (a drain, invalidates, a DSB ISH) that installs and clears of user leaves
 // and tables have made on the owner thread.

@@ -1078,23 +1078,19 @@ int burrow_detach_range(struct Proc *p, u64 vaddr, u64 length);
 //
 // The first also bounds what is leaving, for that is in no count of the space's
 // (vma_count): an unmap of more than SCHED_LOOP_STRIDE pages or mappings starts when no
-// other's is left. So the mappings of a space number PROC_VMA_MAX, as many again while one
-// long unmap gives back, and a piece for each shorter one.
+// other's is left, and helps those to their ends. Others may go on unmapping for as long
+// as they like, and it waits for that, but not for a thread that is to die. So the mappings
+// of a space number PROC_VMA_MAX, as many again while one long unmap gives back, and a
+// piece for each shorter one.
 int  burrow_unmap_ahead(struct Proc *p, u64 vaddr, u64 length);
 void burrow_gone_end(struct AddrSpace *as, struct vma_gone *gone);
 
-// Gives back what other calls' unmaps have taken and still hold, for a fork: the copy of
-// a Burrow takes every page in it, and one that is leaving would be the child's for life;
-// and for a long unmap (above).
-// Caller holds as->lock; it is let go between pieces, and held when nothing is leaving.
-// Others may go on unmapping for as long as they like, so a thread that is to die does not
-// wait for that: true, and then the lock is free.
-bool burrow_leaving_finish_in(struct AddrSpace *as);
-
-// Takes the leaves of the memory a fork copies out ahead of its hold, all but the last
-// piece; a touch puts one back, and the fork's own hold takes what it finds. Called with
-// as->lock held. True for a thread that is to die, and then the lock is free.
-bool burrow_fork_leaves_ahead(struct AddrSpace *as);
+// The same two things ahead of a fork's hold. The copy of a Burrow takes every page in it,
+// and one that is leaving would be the child's for life. And the leaves of the memory it
+// copies go, all but the last piece; a touch puts one back, and the hold takes what it
+// finds. Called with as->lock held, which is let go between pieces. True for a thread that
+// is to die, and then the lock is free.
+bool burrow_fork_ahead(struct AddrSpace *as);
 
 // Lets go of as->lock between two pieces of a long call, for a sibling's fault and for
 // the CPU (sched_loop_pause). The next starts at `at`. False: the lock is held again, and

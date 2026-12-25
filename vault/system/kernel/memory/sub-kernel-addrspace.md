@@ -214,12 +214,12 @@ already held ([[sub-kernel-mmu]]).
 
 The clone is one hold of `src->lock`, and the program chooses how much there is to
 clone. So the long part of phase 1 goes ahead of the hold (2026-12-25,
-`burrow_fork_leaves_ahead`, [[sub-kernel-burrow]]): 256 leaves at a time, with the lock
+`burrow_fork_ahead`, [[sub-kernel-burrow]]): 256 leaves at a time, with the lock
 free and the CPU offered in between. That takes nothing from the argument above. A
 sibling's write may put a leaf back meanwhile, and phase 1 then takes it in the hold, as
-it takes the last piece (`long_loops.fork_pieces`). Before the hold is final, the fork also
-finishes what other threads' unmaps have taken and not yet given back
-(`burrow_leaving_finish_in`; `long_loops.beside_what_leaves`), because the copy of a Burrow
+it takes the last piece (`long_loops.fork_pieces`). Before that the fork
+finishes what other threads' unmaps have taken and not yet given back, and once more if
+another took something meanwhile (`long_loops.beside_what_leaves`), because the copy of a Burrow
 takes every page in it. A thread that is to die ends the fork in either wait, with nothing
 cloned: others may go on unmapping for as long as they like (`long_loops.dying_fork`).
 

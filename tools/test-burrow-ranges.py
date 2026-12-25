@@ -21,29 +21,34 @@ MUTANTS=[
  ('leaves-in-one-hold','burrow','        if (upto >= end) return false;\n','        if (upto >= end || at != end) return false;\n',ALONE,LEAVES),
  ('block-counts-for-one','burrow','    case BURROW_TYPE_ANON:\n    case BURROW_TYPE_ANON_LAZY:\n    case BURROW_TYPE_ANON_SHARED:\n    case BURROW_TYPE_FILE:\n        return true;\n','    case BURROW_TYPE_ANON_LAZY:\n    case BURROW_TYPE_ANON_SHARED:\n    case BURROW_TYPE_FILE:\n        return true;\n',ALONE,LEAVES),
  ('release-in-one-hold','burrow','        const u64 upto = piece_end_in(as, at, end, leaves_return, &first);\n','        (void)piece_end_in(as, at, end, leaves_return, &first);\n        const u64 upto = end;\n',ALONE,LEAVES),
- ('fork-leaves-in-one-hold','addrspace','burrow_fork_leaves_ahead(src) || ','',ALONE,LEAVES),
+ ('fork-leaves-in-one-hold','burrow','return ready_in(as, 0, USER_VA_TOP, true);','return leaving_finish_in(as);',ALONE,LEAVES),
  ('unmap-in-one-hold','vma','vaddr, length, 0, false, out);\n','vaddr, length, 0, true, out);\n',ALONE,PAGES),
  ('map-over-in-one-hold','vma','nb, prot, nb_offset, false, out);\n','nb, prot, nb_offset, true, out);\n',ALONE,PAGES),
  ('mappings-count-for-nothing','vma','            if (cost == 0) cost = 1;\n        }\n        bool leaves','            if (cost == 0) cost = 1;\n        }\n        if (cost == 1) cost = 0;\n        bool leaves',ALONE,PAGES+'|'+STRUCTS),
- ('no-struct-for-a-part','vma','            } else {\n                leaves = false;\n            }\n','            }\n',SIBLINGS,'an orphan'),
+ ('no-struct-for-a-part','vma','            else      leaves = false;\n','',SIBLINGS,'an orphan'),
  ('shape-before-release','vma','        if (lazy && !leaves)\n            (void)burrow_release_lazy_range_in(as, v, lo, hi);\n','',SIBLINGS,'an orphan|pays for'),
  ('leaving-not-linked','vma','    if (gone->leaving) {\n        gone->next','    if (false) {\n        gone->next',SIBLINGS,'an orphan|pays for'),
  ('pages-before-leaves','vma','    (void)vma_uninstall_range_in(as, vaddr, end);\n','',SIBLINGS,'leaves name it|has no mapping|names another page'),
  ('charge-back-twice','vma','    if (paid) addrspace_uncharge_pages(as, paid);\n','    if (paid) { addrspace_uncharge_pages(as, paid); addrspace_uncharge_pages(as, paid); }\n',SIBLINGS,'pays for|given back twice'),
  ('dead-not-freed','burrow','    burrow_free_deferred(dead);\n    piece_gap(as, 0);\n','    (void)dead;\n    piece_gap(as, 0);\n',SIBLINGS,'are left'),
- ('fork-copies-what-leaves','addrspace',' || burrow_leaving_finish_in(src)','',SIBLINGS,'something leaves while the space is copied'),
+ ('fork-copies-what-leaves','burrow','return ready_in(as, 0, USER_VA_TOP, true);','return leaves_ahead(as, 0, USER_VA_TOP, true);',SIBLINGS,'something leaves while the space is copied'),
  ('merge-over-what-leaves','burrow','    if (maps != maps_here)                       return -1;\n','    (void)maps; (void)maps_here;\n',SIBLINGS,'NoOrphan broken|is freed|holds'),
- ('adoption-takes-the-leaves','vma','        leaves_refund(as, v, mmu_count_user_range(as, v->vaddr_start, v->vaddr_end));\n','        (void)vma_uninstall_range_in(as, v->vaddr_start, v->vaddr_end);\n',SIBLINGS,'a hand-over took leaves out'),
- ('adoption-keeps-the-charge','vma','        leaves_refund(as, v, mmu_count_user_range(as, v->vaddr_start, v->vaddr_end));\n','',SIBLINGS,'pays for'),
+ ('adoption-takes-the-leaves','vma','    vma_leaves_refund_in(as, v, s->leaves);\n','    (void)vma_uninstall_range_in(as, 0, USER_VA_TOP);\n',SIBLINGS,'a hand-over took leaves out'),
+ ('adoption-keeps-the-charge','vma','    vma_leaves_refund_in(as, v, s->leaves);\n','',SIBLINGS,'pays for'),
+ ('piece-with-its-own-stake','vma','v->burrow_offset + (lo - v->vaddr_start), stake_of(v))','v->burrow_offset + (lo - v->vaddr_start), NULL)',SIBLINGS,'pays for|nobody was charged'),
+ ('child-on-its-parent-s-stake','vma','s ? s->twin : NULL);\n','s);\n',SIBLINGS,'pays for|nobody was charged|payer.s mapping'),
+ ('stake-outlives-its-pieces','vma','    if (--s->pieces == 0) kmem_cache_free(g_stake_cache, s);\n','    s->pieces--;\n',SIBLINGS,'are left'),
  ('record-back-with-the-free','burrow','    if (should_free && v->payer_record) burrow_payer_release(v);\n','',SIBLINGS,'pays for what is dead'),
- ('unmap-waits-for-nobody','burrow','leaves_ahead(as, vaddr, end, false) || burrow_leaving_finish_in(as)) return','leaves_ahead(as, vaddr, end, false)) return',SIBLINGS,'long unmaps give back at once'),
+ ('unmap-waits-for-nobody','burrow','    return ready_in(as, vaddr, end, false) ?','    return leaves_ahead(as, vaddr, end, false) ?',SIBLINGS,'long unmaps give back at once'),
+ ('unmap-waits-only-once','burrow','    } while (leaving_left_in(as));\n','    } while (false);\n',SIBLINGS,'long unmaps give back at once|something leaves while'),
+ ('dying-unmap-goes-on','burrow','    return ready_in(as, vaddr, end, false) ? -(int)T_E_IO : 0;\n','    (void)ready_in(as, vaddr, end, false);\n    return 0;\n',SIBLINGS,'lock'),
  ('leaving-settles-nothing','vma','dead_add(dead, vma_go_in(as, gone->settles, v));','dead_add(dead, vma_go_in(as, false, v));',SIBLINGS,'pays for'),
  ('protect-keeps-a-leaf','burrow','    (void)vma_uninstall_range_in(as, vaddr, vaddr + length);\n\n    return vma_reprotect_range_in(','    return vma_reprotect_range_in(',SIBLINGS,'admits more than its mapping'),
  ('fork-keeps-a-leaf','addrspace','        mmu_uninstall_user_range_keep_tables(src, v->vaddr_start, v->vaddr_end);\n','',SIBLINGS,"outlived the fork"),
 ]
 SEEDS=range(1,7);ROUNDS='40'
 def main():
-    p=argparse.ArgumentParser();p.add_argument('--logs',type=Path,required=True);p.add_argument('--mutants',action='store_true');p.add_argument('--sanitize',action='store_true')
+    p=argparse.ArgumentParser();p.add_argument('--logs',type=Path,required=True);p.add_argument('--mutants',action='store_true');p.add_argument('--only',default='',help='of the faults, those whose name matches');p.add_argument('--sanitize',action='store_true')
     p.add_argument('--seeds',type=int,help='this many random runs with siblings and as many alone, for a longer look')
     a=p.parse_args();a.logs.mkdir(parents=True,exist_ok=True)
     cc,extra=sanitizer_cc.select(a.logs,a.sanitize)
@@ -74,5 +79,5 @@ def main():
                     if r.returncode:break
                 said=r.stderr.strip().splitlines()[:1];assert r.returncode==1 and said and re.search(want,said[0]),(name,r.returncode,said,want)
                 return f'PASS {name}: {said[0]}'
-            for line in pool.map(fault,MUTANTS if a.mutants else []):print(line,flush=True)
+            for line in pool.map(fault,[m for m in MUTANTS if re.search(a.only,m[0])] if a.mutants or a.only else []):print(line,flush=True)
 if __name__=='__main__':main()

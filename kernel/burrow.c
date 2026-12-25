@@ -988,8 +988,9 @@ void burrow_payers_lapse(struct AddrSpace *as) {
     }
 }
 
-// The free arms' half (FILE and ANON_SHARED): {h:0,m:0}, so no mint is in
-// flight (a FILE faulter holds a handle pin across its fill; a shared one
+// The record's end, at the drop that ends the Burrow: in the hold of its last mapping's
+// (burrow_release_mapping_settled_deferred), or else in the free arms. {h:0,m:0}, so no
+// mint is in flight (a FILE faulter holds a handle pin across its fill; a shared one
 // faults through a mapping, which holds the Burrow).
 static void burrow_payer_release(struct Burrow *v) {
     spin_lock(&g_payer_lock);
@@ -1897,6 +1898,53 @@ static bool leaves_ahead(struct AddrSpace *as, u64 at, u64 end, bool fork) {
     }
 }
 
+// The next piece of what `gone` has to give back. The dead Burrows are freed and the CPU
+// offered with the lock let go; false, with the lock held again, when nothing is left.
+static bool leaving_piece(struct AddrSpace *as, struct vma_gone *gone) {
+    struct Burrow *dead = NULL;
+    const bool more = vma_leaving_piece_in(as, gone, &dead);
+    spin_unlock(&as->lock);
+    burrow_free_deferred(dead);
+    piece_gap(as, 0);
+    sched_loop_offer(SCHED_LOOP_STRIDE - 1u);
+    spin_lock(&as->lock);
+    return more;
+}
+
+// Gives back what other calls' unmaps have taken and still hold. Others may go on
+// unmapping for as long as they like, so a thread that is to die does not wait for that:
+// true, and then the lock is free.
+static bool leaving_finish_in(struct AddrSpace *as) {
+    struct vma_gone *g = as->leaving;
+    while (g) {
+        if (!g->leaving) { g = g->next; continue; }
+        (void)leaving_piece(as, g);
+        if (thread_die_pending(current_thread())) {
+            spin_unlock(&as->lock);
+            return true;
+        }
+        g = as->leaving;                 // the lock was free: its call may have returned
+    }
+    return false;
+}
+
+static bool leaving_left_in(const struct AddrSpace *as) {
+    const struct vma_gone *g = as->leaving;
+    while (g && !g->leaving) g = g->next;
+    return g != NULL;
+}
+
+// Both, for a call whose one hold is next: nothing of another's is leaving, and at most a
+// piece of leaves is left in [at, end), but for what was touched since they went. So the
+// wait, which is as long as others' unmaps are, comes before the leaves go, and again if
+// something else was taken meanwhile. The lock and the answer are as leaves_ahead's.
+static bool ready_in(struct AddrSpace *as, u64 at, u64 end, bool fork) {
+    do {
+        if (leaving_finish_in(as) || leaves_ahead(as, at, end, fork)) return true;
+    } while (leaving_left_in(as));
+    return false;
+}
+
 int burrow_unmap_ahead(struct Proc *p, u64 vaddr, u64 length) {
     if (!p || !p->as) return -(int)T_E_INVAL;
     struct AddrSpace *as = p->as;
@@ -1905,14 +1953,11 @@ int burrow_unmap_ahead(struct Proc *p, u64 vaddr, u64 length) {
     spin_lock(&as->lock);
     if (piece_end_in(as, vaddr, end, leaves_return, &first) >= end) return 0;
     // What leaves is in no count of the space's. So a long unmap waits, by helping, until
-    // nothing of another's is left, and then takes its own in the same hold.
-    if (leaves_ahead(as, vaddr, end, false) || burrow_leaving_finish_in(as)) return -(int)T_E_IO;
-    return 0;
+    // nothing of another's is left, and takes its own in the same hold.
+    return ready_in(as, vaddr, end, false) ? -(int)T_E_IO : 0;
 }
 
-bool burrow_fork_leaves_ahead(struct AddrSpace *as) {
-    return leaves_ahead(as, 0, USER_VA_TOP, true);
-}
+bool burrow_fork_ahead(struct AddrSpace *as) { return ready_in(as, 0, USER_VA_TOP, true); }
 
 int burrow_protect(struct Proc *p, u64 vaddr, size_t length, u32 prot, bool seal) {
     if (!p || !p->as) return -(int)T_E_INVAL;
@@ -1928,19 +1973,6 @@ int burrow_protect(struct Proc *p, u64 vaddr, size_t length, u32 prot, bool seal
     return rc < 0 ? rc : 0;
 }
 
-// The next piece of what `gone` has to give back. The dead Burrows are freed and the CPU
-// offered with the lock let go; false, with the lock held again, when nothing is left.
-static bool leaving_piece(struct AddrSpace *as, struct vma_gone *gone) {
-    struct Burrow *dead = NULL;
-    const bool more = vma_leaving_piece_in(as, gone, &dead);
-    spin_unlock(&as->lock);
-    burrow_free_deferred(dead);
-    piece_gap(as, 0);
-    sched_loop_offer(SCHED_LOOP_STRIDE - 1u);
-    spin_lock(&as->lock);
-    return more;
-}
-
 void burrow_gone_end(struct AddrSpace *as, struct vma_gone *gone) {
     burrow_free_deferred(gone->dead);
     gone->dead = NULL;
@@ -1953,20 +1985,6 @@ void burrow_gone_end(struct AddrSpace *as, struct vma_gone *gone) {
     *at = gone->next;
     gone->linked = false;
     spin_unlock(&as->lock);
-}
-
-bool burrow_leaving_finish_in(struct AddrSpace *as) {
-    struct vma_gone *g = as->leaving;
-    while (g) {
-        if (!g->leaving) { g = g->next; continue; }
-        (void)leaving_piece(as, g);
-        if (thread_die_pending(current_thread())) {
-            spin_unlock(&as->lock);
-            return true;
-        }
-        g = as->leaving;                 // the lock was free: its call may have returned
-    }
-    return false;
 }
 
 int burrow_detach_range(struct Proc *p, u64 vaddr, u64 length) {

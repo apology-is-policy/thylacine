@@ -861,6 +861,27 @@ void test_protect_uninstall_range_skips_absent_subtrees(void) {
     drop(p);
 }
 
+// Nor is an entry passed over worth a walk from the root: of eight tables of tables with a
+// leaf table each, two walks for each, not one for each of their 4096 entries.
+void test_protect_uninstall_range_passes_tables_in_place(void) {
+    struct Proc *p = mk();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    const u64 GIB = 1ull << 30;
+    s64 va = reserve(p, 8 * GIB, PR_RW, 30);
+    bool in = va > 0;
+    for (u64 i = 0; in && i < 8; i++)
+        in = fault(p, (u64)va + i * GIB + 5 * PAGE_SIZE, true) == FAULT_HANDLED;
+    u64 walks = mmu_root_walks();
+    long kept = in ? mmu_uninstall_user_range_keep_tables(p->as, (u64)va, (u64)va + 8 * GIB) : -1;
+    walks = mmu_root_walks() - walks;
+    long none = in ? mmu_uninstall_user_range(p->as, (u64)va, (u64)va + 8 * GIB) : -1;
+    drop(p);
+    TEST_ASSERT(in, "fixture: a page in each of 8 GiB");
+    TEST_EXPECT_EQ(kept, 8, "each leaf goes");
+    TEST_EXPECT_EQ(none, 0, "and only once");
+    TEST_ASSERT(walks >= 8 && walks <= 17, "with two walks for each table");
+}
+
 // Audit F6 (P3): a protect that would change nothing answers 0 before any
 // uninstall or cut, so it needs no I-32 headroom -- at PROC_VMA_MAX - 1 it
 // used to answer ENOMEM where Linux succeeds. The same sub-range at a NEW prot

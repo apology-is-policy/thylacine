@@ -472,9 +472,9 @@ several spaces mid-mint at once), and a non-NULL `payer` has paid exactly
   ([[sub-kernel-addrspace]]). Every record still naming the dying space drops
   its payer and keeps its count, so the pointer never outlives the descriptor,
   and the next mint hands the record over. It lets go of `g_payer_lock` after each
-  256 records, for every mint of the machine takes it (`shared_anon.many_records_lapse`).
-- `burrow_map_in` marks a fresh mapping into the payer's space as a payer
-  mapping (`vma_payer_mark_fresh`, [[sub-kernel-vma]]).
+  256 records, for every mint of the machine takes it (`long_loops.records_lapse`).
+- `burrow_map_in` tells the stake of a fresh mapping into the payer's space that
+  the space pays (`vma_payer_mark_fresh`, [[sub-kernel-vma]]).
 
 What a lapsed record leaves -- resident pages no live space pays for until a
 survivor mints -- is the residue ARCH section 28 I-32 states, bounded per
@@ -507,11 +507,11 @@ core, `burrow_lazy_resident_count` and the tests' slot reader.
 `burrow_create_anon_shared(size, payer, exempt)` is the lazy constructor with
 the type, then `burrow_payer_set(v, payer, exempt)`: vote 119 is "the creator
 pays", vote 118's record extended. The creating space pays every page any
-sharer mints; its own leaves are free (its mappings carry `VMA_FLAG_PAYER`);
+sharer mints; its own leaves are free (`pays` in its stake, [[sub-kernel-vma]]);
 every other sharer pays one page per leaf it installs, refunded at every
 uninstall ([[sub-kernel-fault]], [[sub-kernel-vma]]). The payer's death lapses
-the record; the next sharer to mint is charged the residency plus its page and
-its mappings are adopted. An unmap never releases a shared page, whoever's
+the record; the next sharer to mint is charged the residency plus its page, and
+gets back what it paid for its leaves. An unmap never releases a shared page, whoever's
 mapping it is -- a sharer's unmap cannot know whether another space still maps
 the page -- so the pages go at the free and not before ([[inv-i7]]). The free
 arm refunds the record whole to whoever pays now (the last mapping may be any
@@ -1028,12 +1028,16 @@ is to die ends the call between two pieces with `-T_E_IO`
 `burrow_detach_range(p, vaddr, length)` is the unmap of `SYS_BURROW_DETACH` and the
 phenotype's `munmap`, for a range of any length. It has three steps.
 
-1. *The leaves go ahead* (`burrow_unmap_ahead`, `leaves_ahead`): those of all but the last piece, a piece at a
+1. *It gets ready* (`burrow_unmap_ahead`, `ready_in`). First it finishes what other calls'
+   unmaps have taken and not yet given back (`leaving_finish_in`). Then the leaves go ahead
+   (`leaves_ahead`): those of all but the last piece, a piece at a
    time with the lock free in between. Nobody sees that: a touch puts a leaf back, and the
    next step takes what it finds. Only leaves that a fault brings back go this way
    (`leaves_return`), so a shared-in mapping's stay (a waterhole's are all put in when it
-   is mapped), and a device's. Then the call finishes what other calls' unmaps have
-   taken and not yet given back (`burrow_leaving_finish_in`), and the lock stays held.
+   is mapped), and a device's. If another call took something meanwhile, both again; else the
+   lock stays held. The leaves go last because the wait is as long as the others' unmaps
+   are, and what is touched during it would be left for the one hold (audit round 30, F2;
+   `long_loops.leaves_go_last`).
 2. *One hold decides and takes the range* (`vma_unmap_in`, [[sub-kernel-vma]]): every
    refusal first, then the whole range from its addresses. It releases 256 pages at most.
    A mapping past that leaves the list with what it holds.
@@ -1044,7 +1048,7 @@ phenotype's `munmap`, for a range of any length. It has three steps.
 So a refused call changes nothing, a sibling finds the range mapped whole or not at all,
 and the budget has every page back when the call returns. (The free of the last of them may
 still be under way, if another call took that over.) A thread that is to die ends the
-call in the first step only, with nothing unmapped. The first form (2026-12-25, never on
+call in the first step only, with nothing unmapped (`long_loops.dying_unmap`). The first form (2026-12-25, never on
 `main`) unmapped piece by piece, and what a sibling mapped meanwhile could have it refused
 after its first piece (audit round 28, F2).
 
@@ -1058,7 +1062,7 @@ once are two entries in `AddrSpace.leaving`, and either may end first
 (`long_loops.the_older_ends_first`).
 
 Two more calls have to know of what is leaving. A fork copies whole Burrows, so it finishes it
-first (`burrow_leaving_finish_in`): a page on its way out would be the child's for life. A
+first (`burrow_fork_ahead`, the same `ready_in`): a page on its way out would be the child's for life. A
 thread that is to die gives that wait up. The
 anonymous merge maps free slots of a live Burrow, so `burrow_lazy_extend` takes none that
 has more mappings than the list shows, and one with something leaving always has.
@@ -1072,7 +1076,7 @@ has one, and the claim is free when the call returns.
 (`burrow_map_fixed`, `vma_replace_gone_in`), so there is no hole for a sibling's `mmap` to
 land in. `burrow_protect` and `SYS_JIT_DESTROY` send their leaves ahead and change the rest
 in one hold ([[sub-kernel-syscall-dispatch]]). A fork sends the leaves of the memory it
-copies ahead (`burrow_fork_leaves_ahead`; the tables stay, [[sub-kernel-addrspace]]), and its
+copies ahead (`burrow_fork_ahead`; the tables stay, [[sub-kernel-addrspace]]), and its
 copy is still one hold for any length: 6.7 ms for 256 MiB on the Pi, measured with no leaf
 in place.
 
@@ -1082,7 +1086,8 @@ Tests: `long_loops.detach`, `.detach_pieces`, `.kinds_that_leave`, `.dying_file_
 `.beside_what_leaves`, `.map_file_over`, `.fork_pieces`. The walk of the list is one per
 piece, `protect.range_walk_is_linear`. `tools/test-burrow-ranges.py` runs this file with
 `vma.c`, `pagemap.c` and `addrspace.c` on the host at every build: random calls against a
-shadow of every address, more of them at each pause, and alone never more than 256 leaves
+shadow of every address, more of them at each pause, among them an unmap that falls asleep
+between its hold and its end, and alone never more than 256 leaves
 or 256 pages in one hold. It models no page tables, files, devices or code, and one thread.
 
 At B-1a' the fixed map lost its unconditional PTE teardown:

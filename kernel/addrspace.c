@@ -384,7 +384,7 @@ static bool clone_one_vma(struct AddrSpace *dst, bool exempt,
         // is paid for once, with the first piece.
         if (backing != vdso_clock_burrow()) {
             flags = VMA_FLAG_WHOLE;
-            if (vma_block_first(src_vma)) whole = (u32)burrow_backing_pages(backing->size);
+            if (vma_clone_first(src_vma)) whole = (u32)burrow_backing_pages(backing->size);
         }
         break;
     case BURROW_TYPE_ANON_SHARED:
@@ -392,7 +392,7 @@ static bool clone_one_vma(struct AddrSpace *dst, bool exempt,
         // IS this Burrow's contract, so the child maps the same Burrow and a
         // write by either side is the other's. No COW routing (the flags stay
         // the ceiling alone, so the child's writes go straight to the page) and
-        // no payer flag (the child is not the payer: its leaves are charged to
+        // a stake that does not pay (the child is not the payer: its leaves are charged to
         // it at fault, the mints to the payer). Nothing is charged here: the
         // child holds no page until it faults one, and a fault is where the
         // charge is decided and can fail clean. vma_insert_in counts the
@@ -406,8 +406,7 @@ static bool clone_one_vma(struct AddrSpace *dst, bool exempt,
         return false;
     }
 
-    struct Vma *nv = vma_alloc(src_vma->vaddr_start, src_vma->vaddr_end,
-                               src_vma->prot, backing, src_vma->burrow_offset);
+    struct Vma *nv = vma_alloc_clone(src_vma, backing);
     if (!nv) {
         // The SOURCE's cursor, not `backing`'s: `backing` was rebound to the
         // clone above, so clearing through it wrote the clone's own (already
@@ -426,7 +425,6 @@ static bool clone_one_vma(struct AddrSpace *dst, bool exempt,
         return false;
     }
     *tail = nv;
-    if (backing->type == BURROW_TYPE_ANON) vma_block_cloned(src_vma, nv);
 
     if (whole) {
         spin_lock(&dst->lock);
@@ -474,7 +472,7 @@ struct AddrSpace *addrspace_clone(struct AddrSpace *src, bool exempt) {
     // in userland_demand_page right now, and it holds exactly this lock.
     // It is let go only before phase 1, while the long part of that goes in pieces.
     spin_lock(&src->lock);
-    if (burrow_fork_leaves_ahead(src) || burrow_leaving_finish_in(src)) {
+    if (burrow_fork_ahead(src)) {
         addrspace_unref(dst);
         return NULL;
     }
@@ -519,10 +517,10 @@ struct AddrSpace *addrspace_clone(struct AddrSpace *src, bool exempt) {
     // B-1a: retire the per-Burrow dedupe cursors clone_one_vma parked, on every
     // outcome, while src->lock still excludes the next clone of this space. A
     // cursor that outlived the clone would name a Burrow the failed child's
-    // drain may already have freed. So would the twin of a piece of an eager block.
+    // drain may already have freed. So would the twin of a stake.
     for (struct Vma *v = src->vmas; v; v = v->next) {
         if (vma_is_cow(v)) v->burrow->clone_cursor = NULL;
-        vma_block_clone_done(v);
+        vma_clone_done(v);
     }
 
     // Vote 122 (I-39; DEBUG-FS-DESIGN 3.4): a child that maps shared anonymous
