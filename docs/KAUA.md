@@ -215,9 +215,9 @@ A terminal-agnostic event model the backend produces:
 - **`Event::{Key(KeyEvent), Resize(u16,u16), Tick}`** — the loop's message type.
   `Resize` is a terminal's answer to the size question (§3.5) that came after the
   launch probe's deadline, or to a question asked after a `tty:winch`. The note
-  itself is not an event: a program that follows its terminal's size reads the note
-  and then the size file. `Tick` is an optional timer message (for cursor blink /
-  animations; v1.0 may omit).
+  itself is not an event: with `PollSource::follow_size` it becomes a `Resize` with
+  the size in the terminal's file, and nora reads it from its own note queue. `Tick`
+  is an optional timer message (for cursor blink / animations; v1.0 may omit).
 
 ### 3.5 `kaua::term` — the backend (audit-bearing)
 
