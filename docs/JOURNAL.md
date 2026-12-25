@@ -230,6 +230,23 @@ Boot three: 3004 of 3004. It then stops in user space, at `pouch-hello-malloc`, 
 **The operator decided three things** (11:03Z). The text of ARCH 21.13 is approved, so `room-first` waits for nothing but its turn behind the follow-ups. The page allocator's stock of 2 MiB blocks for each CPU goes, and the single pages stay (ARCH 6.3). And two bugs of WebKit's own are written up as a draft for them to read and send; nothing was sent. For the draft both were read again in WebKit's main of today, where they still are. That gave one thing the notes did not have: on Apple's systems the lock that is taken twice is of a kind that ends the process instead of hanging it.
 
 ---
+## 2026-12-25 (aux): an image that does not name its builder
+
+The Mac runner arc, station 10, on main a09430c67. Opus 5.6.
+
+**What came out.** An image that the Mac app gives to people carried the home directory of whoever built it, 5,055 times in 181 files of the ramfs, and more in the pool (OPEN-BUGS 2026-12-23T00:17Z). The compilers are told other names now, and what goes into the image is looked at on its way in. The first image for people that was baked with it was refused all the same, by the check at the packing: the public password of the test account stood in six of its programs (17:08:49Z). DOSBox, Quake and two SDL probes had it from the header that asks corvus for the right to make code at run time, and would have tried a login with it on a stranger's machine. The header asks for the program's own user alone now. The second image passed.
+
+**Numbers.** Packed, 210 MiB, `builder-paths=none`, `test-secrets=none`. On a ci image of the same commit four guest scenarios of the Go tree and the editor pass, and DOSBox with its dynamic core.
+
+**Wrong turns.**
+- The first look at the pool's single files came after they had been removed. Every bake of every configuration would have ended in a refusal, with the pool made anew and no ramfs. The first review found it by running the script's own lines (1 P0). No test had driven that part of `build.sh`, so one does now, before each target.
+- That test held one thing fixed, a source tree inside the builder's home, and so did not try half of the look. The second review found that.
+- I had looked for the builder's name and had not asked what else a stranger's image must not have. The packing's check asked, and only for the ramfs. The pool is encrypted by then; so the bake looks for the password too, before it writes.
+- The landing before this one, the logout's, broke every kernel that is built without its tests, which is what an image for people has: `9p_attach.c` named a Dev that other files see with the tests alone. I had compiled the shape with the tests only. leda found it ten minutes later and wrote the cure (a09430c67), and the bake for people stopped at the same line. The runs of a kernel branch build both shapes now.
+- /r1hello kept the C library of before, whatever changed in it (15:06:41Z). It is static, and nobody had put `libc.a` among what it is made from.
+- The third review searched the finished image for the password in every form it could think of and found none. It also found that a pool of before the second look was not to be told from one that had been looked at.
+
+**What is not covered.** `ls-gfx-gl` needs an image with the clade, and was not run. The clade itself still names its builder, so an image for people goes without it.
 
 ## 2026-12-25 (aux): a logout that ends what the session started
 

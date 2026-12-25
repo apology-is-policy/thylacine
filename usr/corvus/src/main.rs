@@ -3387,8 +3387,7 @@ unsafe fn handle_clearance_activate(handle: i64, payload: &[u8], response: &mut 
 // (SYS_SRV_PEER)"): the implementation resolved the principal from the token
 // and used SYS_SRV_PEER only for the grant target, which left the documented
 // actor -- an ordinary program a logged-in user runs -- with no way through at
-// all. It could not AUTH (handle_auth refuses while any session is bound, see
-// the note there) and so could never obtain a token to present. #139: every
+// all. It has no credential to AUTH with, and so no token to present. #139: every
 // user-launched GL program was structurally unable to acquire CAP_JIT.
 //
 // The Plan 9 factotum shape: the agent holds the secret; the client is
