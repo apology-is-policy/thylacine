@@ -2002,6 +2002,8 @@ void test_devsrv_vouchers_cross_a_connection(void) {
     VE(VE_HELD(f.ca) == 1u, "the connection's end takes what was left on it");
     VE(sys_voucher_create_for_proc(c, f.ca, f.client_h, CLASS_ALLOC, PAGE_SIZE, &id) == -T_E_PIPE, "for good");
 
+    VE(sys_voucher_close_for_proc(f.stranger, f.ca, f.stranger_h, no) == 0 && VE_HELD(f.ca) == 0u, "the stranger's, still there on its own");
+
     // A narrowed server makes nothing larger than it may.
     VE(sys_voucher_create_for_proc(f.stranger, f.ca, f.stranger_h, CLASS_ALLOC, 2u * PAGE_SIZE, &id) == 0, "two pages");
     VE(proc_confer_allowance(s, NULL, 0, NULL, 0, PAGE_SIZE, NULL, 0) == 0, "a one-page allowance");
@@ -2091,7 +2093,10 @@ void test_devsrv_vouchers_end_with_their_maker(void) {
     VE(rc == -T_E_BADF, "a file is no server's end");
 cleanup:
     if (file) spoor_clunk(file);
-    if (ready) p9_client_destroy(cl);
+    if (ready) {
+        (void)p9_client_close(cl);      // the transport's reference to the connection with it
+        p9_client_destroy(cl);
+    }
     p9_srvconn_transport_destroy(&tr);
     if (cn) { srvconn_teardown(cn); srvconn_unref(cn); }
     drop_linked_test_proc(s);

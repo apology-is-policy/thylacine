@@ -504,6 +504,7 @@ void test_account_holder_cannot_be_driven(void) {
     if (!error) {
         child->caps = CAP_DEBUG | CAP_HOSTOWNER;
         if (devproc_debug_authorized(child, holder)) error = "nor anybody else";
+        child->caps = 0;            // a debugger's have to cover the target's
         if (!devproc_debug_authorized(holder, child)) error = "control: the holder debugs its child";
     }
     if (h >= 0) (void)handle_close(holder, (hidx_t)h);

@@ -429,6 +429,7 @@ void test_dma_a_limit_refuses_a_buffer(void) {
     const char *error = p && mine && four && one ? NULL : "a Proc, its account and two buffers";
     if (!error) {
         test_proc_adopt(p, mine);
+        p->caps = CAP_HW_CREATE;
         u64 limit[ACCOUNT_CLASSES];
         for (unsigned c = 0; c < ACCOUNT_CLASSES; c++) limit[c] = ACCOUNT_LIMIT_NONE;
         limit[CLASS_RETAIN] = TEST_DMA_SIZE_4PAGE;

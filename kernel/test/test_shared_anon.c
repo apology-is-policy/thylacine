@@ -935,7 +935,7 @@ static void sa_one_account(void *arg) {
     if (!error && account_used(a, CLASS_RETAIN) != 0u) error = "with nothing claimed";
     struct Burrow *b = error ? NULL : sa_burrow(q, va);
     sa_drop(p);
-    if (!error && (burrow_lazy_footprint(b) < 2u || account_used(a, CLASS_ALLOC) < 2u))
+    if (!error && (pagemap_resident(&b->pm) != 2u || account_used(a, CLASS_ALLOC) < 2u))
         error = "the parent's end leaves them, and their price";
     if (q) {
         if (c) sa_unfork(q, qown, c);

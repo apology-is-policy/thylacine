@@ -571,7 +571,7 @@ static const char *claim_pieces(struct Proc *p, struct Burrow *b) {
     CP(!claimed_protect(p, at[0], 2u * each, VMA_PROT_READ) && p->as->vma_count == 2u,
        "a protect of both leaves two");
 
-    kmem_cache_test_refuse("vma-keyed", 1);
+    kmem_cache_test_refuse("vma-block", 1);     // an eager block's mappings (struct BlockVma)
     int no = claimed_protect(p, at[0] + VA_PAGE, VA_PAGE, VMA_PROT_RW);
     CP(kmem_cache_test_refused() && no == -T_E_NOMEM && p->as->vma_count == 2u,
        "a cut whose second piece is refused is not made");
