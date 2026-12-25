@@ -528,8 +528,8 @@ static size_t build_admin_elevate(unsigned char *pl,
     return o;
 }
 
-// build_recover_system — RECOVER payload, subject_kind=0 (system; verb 8; A-5c-c).
-//   subject_kind(1)=0 + phrase_len(2 LE) + phrase + new_pass_len(2 LE) + new_pass
+// build_recover_system — RECOVER's first step, subject_kind=0 (system; verb 8; A-5c-c).
+//   step(1)=1 + subject_kind(1)=0 + phrase_len(2 LE) + phrase + new_pass_len(2 LE) + new_pass
 // No user field (the subject is the fixed system identity), no token, no cap --
 // the console gate + the phrase + the rate limit are corvus's entire gate.
 #if defined(CORVUS_SYSTEM_RECOVERY_PHRASE)
@@ -537,6 +537,7 @@ static size_t build_recover_system(unsigned char *pl,
                                    const unsigned char *phrase, size_t phrase_len,
                                    const char *new_pass, size_t new_pass_len) {
     size_t o = 0;
+    pl[o++] = 1; // the first of two steps: nothing is written yet
     pl[o++] = 0; // subject_kind = 0 (system / hostowner-c)
     pl[o++] = (unsigned char)(phrase_len & 0xff);
     pl[o++] = (unsigned char)(phrase_len >> 8);
@@ -3042,7 +3043,7 @@ static int do_corvus_bringup(long storage_dup_fd) {
     }
 
     // === A-5c-c: live RECOVER(system) === The OWED item: prove
-    // handle_recover_system runs LIVE end-to-end (wire dispatch + console gate +
+    // that a recovery of the system runs LIVE end-to-end (wire dispatch + console gate +
     // seed-derived phrase opens the baked system-recovery-wrap + the re-wrap
     // persists). joey is console-attached here (the EXTRA gate RECOVER(system)
     // requires over RECOVER(user), the same gate ADMIN_ELEVATE just passed).
@@ -3081,6 +3082,31 @@ static int do_corvus_bringup(long storage_dup_fd) {
                 return 1;
             }
         }
+        // Somebody else who has the phrase begins too: nothing is saved yet, so it still opens. The
+        // first commit retires it, the other's is refused, and so is one of what was committed before.
+        long other = connect_corvus();
+        if (other < 0 || corvus_exchange(other, 8, tx, pl, rx, sizeof(rx), &st, &rlen) != 0 || st != 0) {
+            t_putstr("joey: RECOVER(system) the phrase did not open twice before a commit\n");
+            return 1;
+        }
+        static const unsigned char commit[1] = {2};
+        const long by[3] = {conn_fd, other, conn_fd};
+        static const unsigned char want[3] = {0, 1, 3};   // OK, BadAuth, NotFound
+        for (size_t i = 0; i < sizeof(want); i++) {
+            if (corvus_exchange(by[i], 8, commit, sizeof(commit), rx, sizeof(rx), &st, &rlen) != 0) {
+                t_putstr("joey: RECOVER(system) commit transport FAILED\n");
+                return 1;
+            }
+            if (st != want[i] || rlen != 0) {
+                t_putstr("joey: RECOVER(system) commit ");
+                t_putstr(itoa_dec((long)i, buf, sizeof(buf)));
+                t_putstr(" (want OK, BadAuth, NotFound) got status=");
+                t_putstr(itoa_dec(st, buf, sizeof(buf)));
+                t_putstr("\n");
+                return 1;
+            }
+        }
+        (void)t_close(other);
         t_putstr("joey: RECOVER(system) ok (live; system passphrase reset from recovery phrase; fresh phrase rolled)\n");
     } else {
         t_putstr("joey: RECOVER(system) E2E skipped (persistent pool; baked wrap already rolled)\n");
@@ -4042,58 +4068,72 @@ static int do_login_e2e(void) {
     return 0;
 }
 
-// A-5c-c-2: do_recover_e2e -- prove the /sbin/login `!recover` UX drives a LIVE
-// RECOVER(user). Seeded NON-interactively (the harness cannot type at the
-// console), mirroring do_login_e2e: a creds pipe feeds login's fd 0 the recovery
-// dialogue "!recover\n<user>\n<phrase>\n<new-pass>\n<new-pass>\n". Uses michael with
-// new_pass = pass_michael (RESTORE), so the subsequent do_login_e2e still
-// authenticates with pass_michael against the re-wrapped hybrid.corvus -- which
-// independently proves the live re-wrap is a valid argon2 round-trip. RECOVER
-// also re-wraps the KEYPAIR (not the DEK), so michael's home DEK envelope stays
-// valid and do_login_e2e's DEK/home path is unaffected. Fresh-pool-gated via
-// g_recover_armed (michael's phrase is only knowable on the boot that freshly
-// enrolled him). Returns 0 on success/skip, -1 on failure.
-static int do_recover_e2e(void) {
-    if (!g_recover_armed) {
-        t_putstr("joey: login !recover E2E skipped (persistent pool; phrase not captured this boot)\n");
-        return 0;
-    }
-    const char pass_michael[] = "correct-horse-battery-staple-v1";
+static int ends_with(const unsigned char *said, size_t n, const char *tail, size_t tn) {
+    if (n < tn) return 0;
+    for (size_t i = 0; i < tn; i++)
+        if (said[n - tn + i] != (unsigned char)tail[i]) return 0;
+    return 1;
+}
 
-    long cr_rd = -1, cr_wr = -1;
-    if (t_pipe(&cr_rd, &cr_wr) < 0) {
-        t_putstr("joey: recover-e2e creds t_pipe FAILED\n");
+// Whether login asks for a word of the new phrase, by its number: "word  3: ".
+static int recover_asks_word(const unsigned char *said, size_t n) {
+    static const char ask[] = "word ";
+    return n >= 4 && ends_with(said, n, ": ", 2) && ends_with(said, n - 4, ask, sizeof(ask) - 1);
+}
+
+// Answer what login asks once it shows the new phrase: that it is written down, and two of its words
+// by their numbers. 3 in the table is "  3. word". 0: no question is at the end of `said`, or it is
+// answered.
+static int recover_answer(long to, const unsigned char *said, size_t n) {
+    static const char down[] = "written them down. ";
+    if (ends_with(said, n, down, sizeof(down) - 1)) return write_all(to, (const unsigned char *)"\n", 1);
+    if (!recover_asks_word(said, n)) return 0;
+    for (size_t i = 0; i + 5 < n; i++) {
+        if (said[i] != ' ' || said[i + 1] != said[n - 4] || said[i + 2] != said[n - 3] || said[i + 3] != '.')
+            continue;
+        size_t from = i + 5, len = 0;
+        while (from + len < n && said[from + len] >= 'a' && said[from + len] <= 'z') len++;
+        return write_all(to, &said[from], len) != 0 || write_all(to, (const unsigned char *)"\n", 1) != 0 ? -1 : 0;
+    }
+    return -1;
+}
+
+// A login that was told `!recover`. It has one pipe for a keyboard and one for a screen.
+struct recover_login {
+    long keys, screen, pid;
+    size_t n;
+    unsigned char said[4096];   // all that it shows: a few lines and the table, half of this
+};
+
+// Start one for michael, with the phrase that he has, and the passphrase that he has for the new one:
+// the login E2E then authenticates against the re-wrapped hybrid.corvus, which shows independently that
+// the wrap is a valid argon2 round trip. A recovery wraps the KEYPAIR anew and not the DEK, so the
+// envelope of his home stays valid. 0, or -1 and nothing is left open.
+static int recover_start(struct recover_login *l) {
+    static const char pass[] = "correct-horse-battery-staple-v1", to[] = "!recover\nmichael\n";
+    long keys = -1, screen = -1;
+    l->n = 0;
+    if (t_pipe(&keys, &l->keys) < 0) return -1;
+    if (t_pipe(&l->screen, &screen) < 0) {
+        (void)t_close(keys);
+        (void)t_close(l->keys);
         return -1;
     }
-    // Seed "!recover\nmichael\n<phrase>\n<pass_michael>\n<pass_michael>\n". The phrase is up to
-    // RECOVERY_PHRASE_MAX (215) bytes -> a 512 B buffer is ample.
-    {
-        unsigned char creds[512];
-        size_t o = 0;
-        const char sentinel[] = "!recover\nmichael\n";
-        for (size_t i = 0; i < sizeof(sentinel) - 1; i++) creds[o++] = (unsigned char)sentinel[i];
-        for (size_t i = 0; i < g_michael_phrase_len; i++) creds[o++] = g_michael_phrase[i];
+    unsigned char creds[512];   // a phrase has RECOVERY_PHRASE_MAX (215) bytes at most
+    size_t o = 0;
+    for (size_t i = 0; i < sizeof(to) - 1; i++) creds[o++] = (unsigned char)to[i];
+    for (size_t i = 0; i < g_michael_phrase_len; i++) creds[o++] = g_michael_phrase[i];
+    creds[o++] = (unsigned char)'\n';
+    for (int twice = 0; twice < 2; twice++) {
+        for (size_t i = 0; i < sizeof(pass) - 1; i++) creds[o++] = (unsigned char)pass[i];
         creds[o++] = (unsigned char)'\n';
-        for (int twice = 0; twice < 2; twice++) {
-            for (size_t i = 0; i < sizeof(pass_michael) - 1; i++) creds[o++] = (unsigned char)pass_michael[i];
-            creds[o++] = (unsigned char)'\n';
-        }
-        int wr = write_all(cr_wr, creds, o);
-        // creds held michael's recovery phrase; scrub before the buffer drops.
-        (void)t_explicit_bzero(creds, sizeof(creds));
-        if (wr != 0) {
-            t_putstr("joey: recover-e2e seed write FAILED\n");
-            (void)t_close(cr_rd);
-            (void)t_close(cr_wr);
-            return -1;
-        }
     }
-    (void)t_close(cr_wr);
+    int typed = write_all(l->keys, creds, o);
+    (void)t_explicit_bzero(creds, sizeof(creds));
 
     static const char login_argv[] = "login\0";
-    const char login_name[] = "/bin/login";  // #58: resolved via the post-pivot /bin bind
-    unsigned int login_fds[3] = { (unsigned int)cr_rd, (unsigned int)cr_rd,
-                                  (unsigned int)cr_rd };
+    static const char login_name[] = "/bin/login";  // #58: resolved via the post-pivot /bin bind
+    unsigned int login_fds[3] = { (unsigned int)keys, (unsigned int)screen, (unsigned int)screen };
     struct t_sys_spawn_args lreq = {
         .name_va       = (unsigned long)login_name,
         .argv_data_va  = (unsigned long)login_argv,
@@ -4106,21 +4146,86 @@ static int do_recover_e2e(void) {
         .ext_flags     = 0,
         .cap_mask      = LOGIN_CAPS,
     };
-    long lpid = t_spawn_full_argv(&lreq);
-    (void)t_close(cr_rd);
-    if (lpid <= 0) {
-        t_putstr("joey: recover-e2e t_spawn_full_argv FAILED\n");
-        return -1;
+    l->pid = typed == 0 ? t_spawn_full_argv(&lreq) : -1;
+    (void)t_close(keys);
+    (void)t_close(screen);
+    if (l->pid > 0) return 0;
+    (void)t_close(l->keys);
+    (void)t_close(l->screen);
+    return -1;
+}
+
+// Read what it shows and answer what it asks: until it shows no more, or with `first_word` until it asks
+// for one, which is left unanswered. -1: a question without an answer, or none came.
+static int recover_drive(struct recover_login *l, int first_word) {
+    if (!first_word && recover_answer(l->keys, l->said, l->n) != 0) return -1;
+    long got;
+    while (l->n < sizeof(l->said) && (got = t_read(l->screen, &l->said[l->n], sizeof(l->said) - l->n)) > 0) {
+        l->n += (size_t)got;
+        if (first_word && recover_asks_word(l->said, l->n)) return 0;
+        if (recover_answer(l->keys, l->said, l->n) != 0) return -1;
     }
-    int lst = -1;
-    long lreaped = t_wait_pid_for((int)lpid, 0, &lst);
+    return first_word ? -1 : 0;
+}
+
+// Its input ends, and with that it does. Whether it ended by itself with success or without (`ok`), and
+// showed this.
+static int recover_ended(struct recover_login *l, int ok, const char *shown) {
+    (void)t_close(l->keys);
+    long got;
+    while (l->n < sizeof(l->said) && (got = t_read(l->screen, &l->said[l->n], sizeof(l->said) - l->n)) > 0)
+        l->n += (size_t)got;
+    (void)t_close(l->screen);
+    int status = -1;
+    int reaped = t_wait_pid_for((int)l->pid, 0, &status) == l->pid;
+    size_t len = 0;
+    int seen = 0;
+    while (shown[len]) len++;
+    for (size_t to = len; to <= l->n && !seen; to++) seen = ends_with(l->said, to, shown, len);
+    (void)t_explicit_bzero(l->said, sizeof(l->said));
+    return reaped && (status == 0) == ok && seen;
+}
+
+// login's `!recover` drives a LIVE RECOVER(user), and saves the new phrase only for two of its words.
+// Three of them for michael, all with the phrase that he has: one whose input ends when a word is asked
+// for, which saves nothing, so the phrase opens the next two; and two at once, of which the first to give
+// its words is the one that counts. What went wrong, or NULL.
+static const char *recover_three(void) {
+    static struct recover_login cut, late, good;
+    if (recover_start(&cut) != 0) return "no login whose input ends";
+    int asked = recover_drive(&cut, 1) == 0;
+    if (!recover_ended(&cut, 0, "recovery aborted. Nothing was changed.") || !asked)
+        return "an input that ends does not end the recovery";
+    if (recover_start(&late) != 0) return "no second login";
+    asked = recover_drive(&late, 1) == 0;
+    int started = asked && recover_start(&good) == 0;
+    int answered = started && recover_drive(&good, 0) == 0;
+    int saved = started && recover_ended(&good, 1, "Passphrase reset.");
+    int typed = asked && recover_drive(&late, 0) == 0;
+    int refused = recover_ended(&late, 0, "has been used elsewhere.");
+    if (!asked) return "the phrase does not open after a recovery that saved nothing";
+    if (!answered) return "a question of login's has no answer";
+    if (!saved) return "login exit_status != 0";
+    return typed && refused ? NULL : "a second recovery with a phrase that is used up is not refused";
+}
+
+// Fresh-pool-gated via g_recover_armed (michael's phrase is only knowable on the boot that freshly
+// enrolled him). Returns 0 on success/skip, -1 on failure.
+static int do_recover_e2e(void) {
+    if (!g_recover_armed) {
+        t_putstr("joey: login !recover E2E skipped (persistent pool; phrase not captured this boot)\n");
+        return 0;
+    }
+    const char *wrong = recover_three();
     // The phrase is consumed; scrub the captured static (boot-secret hygiene),
     // regardless of outcome.
     (void)t_explicit_bzero(g_michael_phrase, sizeof(g_michael_phrase));
     g_michael_phrase_len = 0;
     g_recover_armed = 0;
-    if (lreaped != lpid || lst != 0) {
-        t_putstr("joey: login !recover E2E FAILED (login exit_status != 0)\n");
+    if (wrong) {
+        t_putstr("joey: login !recover E2E FAILED (");
+        t_putstr(wrong);
+        t_putstr(")\n");
         return -1;
     }
     t_putstr("joey: login !recover E2E OK (live RECOVER(user) via the login UX; michael passphrase reset+restored)\n");

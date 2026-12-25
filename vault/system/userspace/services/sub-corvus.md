@@ -6,6 +6,7 @@ parent: moc-userspace
 code:
   - usr/corvus/src/main.rs
   - usr/corvus/src/provincia.rs
+  - usr/corvus/src/recover.rs
   - usr/corvus/src/sessions.rs
   - usr/corvus/src/store.rs
   - usr/corvus/src/founding.rs
@@ -389,8 +390,20 @@ property.** A recovery re-wraps the keypair under the new passphrase and
 rolls a fresh phrase, committing the passphrase wrap *first* and the recovery
 wrap second. Because both hold the same keypair, a crash between them strands
 nothing: the new passphrase is already live and the old phrase still valid,
-so the user can log in and re-run recovery. The fresh phrase is returned only
-once it is durably on disk.
+so the user can log in and re-run recovery.
+
+**A recovery has two steps, so that a phrase is saved only when somebody has it**
+([[dec-2026-12-25-recovery-in-two-steps]]). The first opens the keypair, wraps it anew
+and answers with the fresh phrase; nothing is written. The second, `2` on the same
+connection, saves both wraps. What was begun (`Recovery`, in the connection) is two new
+wraps and the bytes of the one that the phrase opened, and nothing that opens anything.
+It goes with the connection, a Tversion, the next begin and the commit, whether that
+succeeds or not. The commit asks again for what may have changed since: the console, for the
+system identity; a wrap that is still owed; and that the recovery wrap is the one that was
+opened. Without the last, two who begin with the same phrase would both succeed, and the
+phrase that the first of them wrote down would open nothing. `BadAuth` says only that. A wrap
+that cannot be read is `InternalError` at both steps: the subject is known by then, nothing has
+changed and the old phrase is still the one that opens, so nobody is to be told that it is wrong.
 
 **The provisioning window is bounded, not an escrow.** Because user creation
 is admin-driven, the provisioner sees a user's *initial* recovery phrase

@@ -51,10 +51,9 @@ them on a script.
    numbers they are the first and the last, for which words are asked is no secret.
 5. *Commit*. The screen is wiped and the person is told to log in.
 
-`founding::in_force` is step 4 for a phrase that opens its account already: the one that a
-recovery gives ([[sub-stratum-session]]). It needs a `Terminal` only. The end of the input ends
-it, since nobody is there to read, and a `Terminal` must not take a failed read for one
-(`founding::one_byte`).
+`founding::confirmed` is step 4 for the phrase of a recovery ([[sub-stratum-session]]), which is saved
+after it as here. It needs a `Terminal` only. At the end of the input it answers false, since nobody
+has the phrase then, and a `Terminal` must not take a failed read for one (`founding::one_byte`).
 
 ## Data structures
 

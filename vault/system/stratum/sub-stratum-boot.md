@@ -539,6 +539,13 @@ does not log in with the default passphrase, or the system passphrase is not the
 says so, leaves the accounts as they are and goes on. Before, one damaged wrap or one changed
 passphrase stopped the machine for everybody. The ladder still insists (OPEN).
 
+**login's `!recover` is driven at the start of a fresh pool (`do_recover_e2e`).** Joey starts login
+with one pipe for a keyboard and one for a screen, reads the new phrase as it is shown and types back the
+words that login asks for. Three logins begin with michael's one phrase. The input of the first ends when a word is
+asked for: it has to say that nothing was changed, and that the phrase opens the next two shows it. Of those two the
+one that finishes first counts, and the other has to be refused by its commit. The passphrase that is set is the one
+michael had, so the login E2E behind it shows that the new wrap opens.
+
 **The resident services share a memory account (MM-1c, vote 58).** Joey makes it in `main`
 before its probes, and a failure is fatal. Corvus, ptyfs, diorama and the console renderer are
 born under it through `joey_spawn_service`, and `stratumd` through its own record. Under

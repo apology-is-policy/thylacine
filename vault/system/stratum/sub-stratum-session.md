@@ -329,19 +329,21 @@ does not wait out its bound.
 `!recover` asks for the name and the phrase in sight, because 24 words cannot be typed blind, and
 wipes the screen and its scrollback once the phrase is read. The words may come over several lines: a backspace does
 not go back over the edge of a screen, so in one long line the eye would see another phrase than login. The new
-passphrase is typed unseen, twice. The new phrase is shown by the first start's own code
-(`founding::in_force`, [[sub-founding]]): it stands there until two of its words come back right, and is wiped
-like the old one. The old one opens nothing by then, so an Enter typed while corvus was at work must not take
-the new one away; until 2026-12-25 it did. A read that fails is tried again: on the console it says that
+passphrase is typed unseen, twice. corvus answers with the new phrase and has saved nothing. The first start's
+own code shows it (`founding::confirmed`, [[sub-founding]]): it stands there until two of its words come back
+right, is wiped like the old one, and only then login sends the commit, on the same connection
+([[dec-2026-12-25-recovery-in-two-steps]]). An Enter typed while corvus was at work does not take the phrase away,
+and the end of the input commits nothing. A read that fails is tried again: on the console it says that
 another program holds the one reader's place. After three seconds login says so once, and that the machine
-can be switched off when the words are written down. The window that stays is corvus's: it saves the new phrase
-before it answers, so a machine that goes off before the words are written down has a passphrase and no phrase.
-It tells two failures apart. When corvus refuses, login names the
-phrase, the user and the rate limit in one line, so that a guess learns
-nothing. When corvus could not get at its files (status 6), login says that:
-the person keeps the recovery phrase, since no other was given, and tries the new
-passphrase before the old one, because corvus saves the file of the
-passphrase first and the file of the phrase last.
+can be switched off, for nothing is changed yet.
+What login says when it breaks off depends on the place. Before the commit nothing is changed, whatever
+went wrong: a refusal names the phrase, the user and the rate limit in one line, so that a guess learns
+nothing, and status 6 says that the keys could not be made. After the commit was sent, status 6 or no whole answer leave
+the file of the passphrase new or old, and that of the phrase too, in that order: the person keeps both phrases, one of
+which opens the account, and tries the new passphrase before the old one. Any other status says that another
+recovery with the same phrase came first. After a success login says that the old phrase does not open this account
+any more, and that whoever set the machine up keeps the phrase of its first start: the system's own identity was
+wrapped with it, and a user's recovery leaves that wrap alone.
 
 ## Performance
 

@@ -110,7 +110,7 @@ It is a sequence of questions, not a form, so that it reads the same on a screen
 4. the recovery phrase: 24 numbered words in columns, and that it is the only way back in;
 5. the screen is wiped, and two of the words are asked for by their numbers, drawn from
    `/dev/random`. A wrong one shows the phrase again, and the next two are drawn anew. `login` shows
-   the phrase that a recovery gives in the same way: the one before it opens nothing by then;
+   the phrase of a recovery in the same way, and it too is saved only then (CORVUS-DESIGN.md 5.6);
 6. the screen is wiped, and the login follows.
 
 The passphrase and the phrase are wiped from its memory on every way out, and from the screen, and it
