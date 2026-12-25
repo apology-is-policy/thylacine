@@ -22,6 +22,36 @@ needed the operator.
 
 
 ---
+## 2026-12-25 (corona, 18:57Z-19:16Z): what the session does when it is refused
+
+Branch corona/relief, on corona/pressure. Opus 5.6. Nothing here has run in a guest.
+
+**The half that needs no answer came first.** Halcyon's half of memory pressure was to wait for the operator's word on
+a pollable account. Reading what it would give back showed that it need not: hidden tiles give their pixels back when
+they are hidden, menus have none while closed, and what is left is the glyph atlas (about 4 MiB at 1280x800). What was
+missing is the last step of section 8's order, to ask once more after memory has come back, and that begins with a
+refusal, which the session hears without a handle. Section 19 has the design, 1ad11ecc9 the code.
+
+**A defect it settles.** On a change of workspace the compositor offers the coming tile its pixels before the client has
+given the leaving one's back, whenever the first has the lower number. With room for one of them that was a refusal, and
+it stood until the user switched away and back. Read from `storage_sync` and the session's loop, not seen in a guest.
+
+**Two wrong turns, both caught before the commit.**
+- The policy recorded what the account had taken at the refusal and asked again only below that. Four of 27 planted
+  faults passed, and two of those showed that the record did nothing: room that was missing and is there now is a release
+  by itself. It is gone, and the rule holds from the first try on.
+- A size that a waiting tile takes note of settled its wait. The compositor's offer still stood and it makes no second
+  one, so the tile would have stayed dark. Found by asking what a plain request to repaint does to a waiting tile; that
+  case was right, and the one beside it was not. The storage probe has it as a leg now.
+
+**What stands behind it.** 625 host tests of halcyond; the policy's 30 planted faults all red; a random history of an
+account shared by several programs, 400 of them, in which each try has a release behind it. The new scenario
+`ls-halcyon-relief.exp` ran against a scripted guest: green, and red for each of nine faults of that guest.
+
+**Open.** The first guest run, with the bake that waits for the Mac and for disk. The warning, before anybody is refused:
+a program has no handle on its own account, which is the operator's question.
+
+---
 ## 2026-12-25 (corona, 15:53Z-18:53Z): five faults that could not fail, and memory that says when it runs short
 
 Branches corona/tty-rest and corona/pressure. Opus 5.6.
