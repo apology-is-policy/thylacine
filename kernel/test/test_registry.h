@@ -1025,6 +1025,7 @@ void test_elf_brand_hint(void);
 void test_elf_pie_load_bias(void);
 void test_elf_read_interp(void);
 void test_dev_boot_registration_smoke(void);
+void test_dev_every_dev_has_a_number(void);
 void test_dev_lookup_unknown(void);
 void test_dev_devnone_ops_smoke(void);
 void test_dev_vtable_slot_coverage(void);

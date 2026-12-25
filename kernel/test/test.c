@@ -2371,6 +2371,7 @@ struct test_case g_tests[] = {
     { "elf.read_interp",               test_elf_read_interp,               false, NULL },
     { "elf.pie_load_bias",             test_elf_pie_load_bias,             false, NULL },
     { "dev.boot_registration_smoke",   test_dev_boot_registration_smoke,   false, NULL },
+    { "dev.every_dev_has_a_number",    test_dev_every_dev_has_a_number,    false, NULL },
     { "dev.lookup_unknown",            test_dev_lookup_unknown,            false, NULL },
     { "dev.devnone_ops_smoke",         test_dev_devnone_ops_smoke,         false, NULL },
     { "dev.vtable_slot_coverage",      test_dev_vtable_slot_coverage,      false, NULL },

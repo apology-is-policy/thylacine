@@ -2503,8 +2503,8 @@ int spoor_stat_native(struct Spoor *c, struct t_stat *out) {
     // #100: the device identity is the Spoor's (Plan 9 Chan.dev), not the Dev's.
     // Stamp it after a clean fill so (devno, qid.path) uniquely names a file across
     // mount sessions -- fstat and the stat leaf-Spoor fallback both land here; the
-    // pounce fused-query path stamps its own leaf in stalk_core. Static single-
-    // instance Devs carry devno 0 (unchanged); dev9p sessions carry a live value.
+    // pounce fused-query path stamps its own leaf in stalk_core. A single-
+    // instance Dev has one number for all its Spoors, a dev9p session one of its own.
     if (rc == 0) out->devno = c->devno;
     return rc;
 }

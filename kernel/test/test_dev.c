@@ -4,6 +4,7 @@
 // criterion). Nine tests:
 //
 //   dev.boot_registration_smoke — devnone is in bestiary at boot.
+//   dev.every_dev_has_a_number  — no two registered Devs report one device.
 //   dev.lookup_unknown          — lookup misses return NULL.
 //   dev.devnone_ops_smoke       — every devnone op returns its
 //                                 documented sentinel (NULL / -1 / void).
@@ -120,6 +121,28 @@ void test_dev_boot_registration_smoke(void) {
     // devnone identity self-checks.
     TEST_EXPECT_EQ(devnone.dc, '-', "devnone.dc == '-'");
     TEST_ASSERT(devnone.name != NULL, "devnone.name non-NULL");
+}
+
+// A stat reports (devno, qid.path) and no dc, and the qid paths of the static Devs are
+// small numbers of a table each: with one devno for all, two files of two Devs pass for one.
+void test_dev_every_dev_has_a_number(void) {
+    int n = dev_count();
+    TEST_ASSERT(n > 10, "the Devs are registered");
+    for (int i = 0; i < n; i++) {
+        struct Dev *d = dev_at(i);
+        TEST_ASSERT(d->devno != 0, "a registered Dev has a device number");
+        for (int j = 0; j < i; j++)
+            TEST_ASSERT(dev_at(j)->devno != d->devno, "no two Devs have the same");
+    }
+
+    struct Spoor *a = devctl.attach(""), *b = devdev.attach("");
+    struct t_stat sa, sb;
+    long ra = a ? spoor_stat_native(a, &sa) : -1, rb = b ? spoor_stat_native(b, &sb) : -1;
+    if (a) spoor_unref(a);
+    if (b) spoor_unref(b);
+    TEST_ASSERT(ra == 0 && rb == 0, "/ctl and /dev answer a stat");
+    TEST_EXPECT_EQ(sa.qid_path, sb.qid_path, "their roots have one qid path");
+    TEST_ASSERT(sa.devno != sb.devno, "and two device numbers");
 }
 
 void test_dev_lookup_unknown(void) {

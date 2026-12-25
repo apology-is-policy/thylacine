@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md section 9.2"]
 created: 2026-08-03
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## The handover slot (FT-3a3, 2026-12-15)
 
@@ -142,7 +142,8 @@ extern struct Dev *bestiary[];                     // BESTIARY_MAX + 1, NULL-ter
 extern struct Walkqid dev_walk_attrs_unsupported;  // address-compared sentinel
 ```
 
-`dev_register` does not return errors — every rejection is an
+`dev_register` gives the Dev its device number (`Dev.devno`, which its Spoors carry unless an
+attach gives them one of their own). It does not return errors — every rejection is an
 extinction: a NULL Dev, a `dc` collision, a `name` collision, a full
 bestiary, a `.wstat_native` slot on a Dev that does not set
 `.perm_enforced`, or a partial remote-readiness triple. The last two

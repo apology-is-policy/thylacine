@@ -550,31 +550,31 @@ void test_territory_mount_devno_disambiguates(void) {
     struct Spoor *mp2 = spoor_alloc(&devnone);
     struct Spoor *mp3 = spoor_alloc(&devnone);
     TEST_ASSERT(mp1 && mp2 && mp3, "mp spoor_alloc");
-    mp1->qid.path = 0; mp1->devno = 1;
-    mp2->qid.path = 0; mp2->devno = 2;
-    mp3->qid.path = 0; mp3->devno = 3;   // never mounted
+    mp1->qid.path = 0; mp1->devno = spoor_next_devno();   // d1, not the sources' own
+    mp2->qid.path = 0; mp2->devno = spoor_next_devno();   // d2
+    mp3->qid.path = 0; mp3->devno = spoor_next_devno();   // never mounted
 
-    TEST_EXPECT_EQ(mount(p, a, mp1, 0), 0, "mount a at (-,1,0)");
-    TEST_EXPECT_EQ(mount(p, b, mp2, 0), 0, "mount b at (-,2,0)");
+    TEST_EXPECT_EQ(mount(p, a, mp1, 0), 0, "mount a at (-,d1,0)");
+    TEST_EXPECT_EQ(mount(p, b, mp2, 0), 0, "mount b at (-,d2,0)");
     TEST_EXPECT_EQ(territory_nmounts(p), 2,
         "distinct devno -> TWO entries (NOT a collision/idempotent no-op)");
 
     // mount_lookup resolves each mount point to its OWN source by devno. RW-4
     // SA-F1: mount_lookup now returns a REF-HELD source -- clunk each result.
     struct Spoor *r1 = mount_lookup(p, mp1, NULL);
-    TEST_ASSERT(r1 == a, "lookup (-,1,0) -> a");
+    TEST_ASSERT(r1 == a, "lookup (-,d1,0) -> a");
     if (r1) spoor_clunk(r1);
     struct Spoor *r2 = mount_lookup(p, mp2, NULL);
-    TEST_ASSERT(r2 == b, "lookup (-,2,0) -> b");
+    TEST_ASSERT(r2 == b, "lookup (-,d2,0) -> b");
     if (r2) spoor_clunk(r2);
     TEST_ASSERT(mount_lookup(p, mp3, NULL) == NULL, "lookup unmounted devno -> NULL");
 
     // unmount by mp1 removes ONLY a's entry; b's (same dc+qid, other devno) stays.
-    TEST_EXPECT_EQ(unmount(p, mp1), 0, "unmount (-,1,0)");
+    TEST_EXPECT_EQ(unmount(p, mp1), 0, "unmount (-,d1,0)");
     TEST_EXPECT_EQ(territory_nmounts(p), 1, "one entry left after unmount");
-    TEST_ASSERT(mount_lookup(p, mp1, NULL) == NULL, "(-,1,0) gone");
+    TEST_ASSERT(mount_lookup(p, mp1, NULL) == NULL, "(-,d1,0) gone");
     struct Spoor *r3 = mount_lookup(p, mp2, NULL);
-    TEST_ASSERT(r3 == b, "(-,2,0) still -> b");
+    TEST_ASSERT(r3 == b, "(-,d2,0) still -> b");
     if (r3) spoor_clunk(r3);
 
     territory_unref(p);

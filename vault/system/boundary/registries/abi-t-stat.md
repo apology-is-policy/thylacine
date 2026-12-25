@@ -15,7 +15,7 @@ mirrors:
   - "usr/lib/pouch/patches/0024-pouch-fs-process-wires.patch: unsigned char t[88] + literal +40 in faccessat.c (NO guard)"
   - "go-thylacine src/syscall/syscall_thylacine.go: type Stat_t (NO guard)"
 created: 2026-08-02
-updated: 2026-10-20
+updated: 2026-12-25
 ---
 ## The layout
 
@@ -54,9 +54,10 @@ what it always did. The kernel pins the width with its own assertion.
 unique only within one Dev, and a login session mounts several
 independently-inode-numbered Stratum datasets — the system pool and a
 per-user home. File identity is therefore the **pair** `(devno, qid_path)`,
-which is exactly what a static single-instance Dev satisfies by reporting
-`devno` 0 over its own self-consistent qid space, and what `dev9p` satisfies
-by minting one per attach session. Go's `sameFile` and gopls's
+which a static single-instance Dev satisfies by the number it got when it
+was registered, and `dev9p` by minting one per attach session. (Until
+2026-12-25 every static Dev reported 0, so a file of `/dev` and one of `/ctl`
+with the same small qid path passed for one.) Go's `sameFile` and gopls's
 `robustio.getFileID` both key on the pair. The field is 64 bits because the
 kernel's minter is: every Env and every attach mints a number, an unprivileged
 fork loop drives the count, and a 32-bit field would name two instances 2^32

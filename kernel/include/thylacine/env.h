@@ -46,9 +46,9 @@ struct Env {
     int              ref;           // the Proc + each open entry handle (env_ref);
                                     // accessed via __atomic_* (territory_ref/unref)
     spin_lock_t      lock;          // serializes every access
-    u64              devno;         // Plan 9 Chan.dev for THIS Env (V-4b-5). Every
-                                    // other Dev's qid namespace is global, so a
-                                    // devno of 0 still leaves (devno, qid.path)
+    u64              devno;         // Plan 9 Chan.dev for THIS Env (V-4b-5). Another
+                                    // Dev's qid namespace is global, so the Dev's
+                                    // one number leaves (devno, qid.path)
                                     // unique; devenv's is PER-PROC -- ids restart
                                     // at 1 in every Env -- so without a per-Env
                                     // devno two Procs' unrelated variables claim
