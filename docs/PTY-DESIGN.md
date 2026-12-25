@@ -512,7 +512,10 @@ exactly one master fd per pts can ever exist (masters are mint-only — no walk
 resolves a master path, 9P forbids walking FROM an opened fid so the master
 fid cannot be cloned, and a walk to an existing newfid is rejected), so the
 edge fires at most once per pts lifetime. A slave close is never a hup edge
-(the master just reads EOF — POSIX). The mint-rollback path keeps the raw
+(the master just reads EOF — POSIX). A slave's write with no master left is
+refused, `EIO`, as on Linux, also when the ring has room and when the write was
+parked before: nobody will read it (selftest `selftest_gone_master`). The
+mint-rollback path keeps the raw
 `open_dec` (a failed mint is not carrier loss). The pts free + registry FREE
 at last-unref and the kernel gen guard were live since 2a. The selftest pins
 the edge algebra (edge-once, saturated-re-dec silent, slave-close silent,

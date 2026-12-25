@@ -985,6 +985,9 @@ named. The entry asks `pts_tty_may_set_fg` before anything is made ([[sub-kernel
 `rfork_internal` judges the group and writes both ([[sub-kernel-proc]]). Tests: `spawn_job.*`,
 of which `the_tail` reads the tail behind each combination of lower ones a caller can send.
 
+**`SYS_PUTS` is the log.** It hands its bytes to `cons_log_write`, not to `cons_output_write`: the same writer,
+but a renderer may keep the log off its screen ([[sub-kernel-cons]]).
+
 **What a confined Proc is refused here** ([[dec-2026-12-22-b4-confinement]]). `SYS_PUTS` answers
 `-T_E_ACCES` before it looks at its arguments: it needs no name, so nothing else stands between
 such a Proc and the terminal a password is typed at. `SYS_ATTACH_9P` and `SYS_ATTACH_9P_SRV`

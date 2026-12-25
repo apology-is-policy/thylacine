@@ -26,6 +26,7 @@
 #include <thylacine/larder.h>
 #include <thylacine/loom.h>
 #include <thylacine/notes.h>
+#include <thylacine/power.h>
 #include <thylacine/proc.h>
 #include <thylacine/rendez.h>
 #include <thylacine/sched.h>
@@ -1380,6 +1381,16 @@ static struct Spoor *pw_open_peer(struct wbc *w) {
     return o;
 }
 
+// What /ctl/power says in a machine that is closing.
+static bool closing_says(const char *want) {
+    char b[32];
+    proc_sessions_close(SESSIONS_END_OFF);
+    size_t n = power_format(NULL, b, sizeof b), i = 0;
+    proc_sessions_reopen_for_test();
+    while (i < n && want[i] && b[i] == want[i]) i++;
+    return i == n && !want[i];
+}
+
 void test_p9_closer_peer_waits_out_a_handed_off_run(void) {
     TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
     struct p9_closer_stats base = closer_now();
@@ -1390,6 +1401,8 @@ void test_p9_closer_peer_waits_out_a_handed_off_run(void) {
     bool peered = false, started = false, handed = false;
     bool peer_started = false, waited = false, peer_done = false;
     u32  holders_held = 0, fsync_held = 0, write_held = 0;
+    const bool none_before = closing_says("closing off 0\n");
+    bool counted = false;
     g_pw_peer = NULL;
     if (opened) {
         g_pw_peer = pw_open_peer(&w);
@@ -1407,6 +1420,7 @@ void test_p9_closer_peer_waits_out_a_handed_off_run(void) {
             if (handed) test_dying_reap(&g_wbc_thread);
         }
         holders_held = dev9p_wb_holders();
+        if (handed) counted = closing_says("closing off 1\n");
         g_pw_rc = 1;
         peer_started = test_dying_start(&g_pw_thread, pw_fsync, NULL, /*dead_now=*/false);
         if (peer_started) {
@@ -1428,6 +1442,7 @@ void test_p9_closer_peer_waits_out_a_handed_off_run(void) {
     struct p9_closer_stats st = closer_now();
     struct srv_rec rec = g_rec_a;
     u32 holders_end = dev9p_wb_holders();
+    const bool none_after = closing_says("closing off 0\n");
     int pcc = peered && peer_done ? wbc_fd_close(g_pw_peer) : 0;
     u64 budget = dev9p_wb_budget_used();
     if (!g_wbc_thread.proc && !g_pw_thread.proc) wbc_end(&w);   // a thread still running keeps it
@@ -1438,6 +1453,9 @@ void test_p9_closer_peer_waits_out_a_handed_off_run(void) {
     TEST_ASSERT(handed, "its last close returned without the server");
     TEST_EXPECT_EQ((u64)holders_held, (u64)holders0 + 1ull,
                    "the run's job took the open's place in the registry");
+    TEST_ASSERT(none_before, "the end of the machine has nothing to wait for before (control)");
+    TEST_ASSERT(counted, "it waits for a run that the closer still has to write");
+    TEST_ASSERT(none_after, "and no longer when that has landed");
     TEST_ASSERT(peer_started, "a peer thread");
     TEST_ASSERT(waited, "the peer's fsync waited for the run");
     TEST_EXPECT_EQ((u64)fsync_held, 0ull, "and sent nothing meanwhile");

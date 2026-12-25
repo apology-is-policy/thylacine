@@ -347,13 +347,35 @@ pub extern "C" fn rs_main() -> i64 {
         return 1;
     }
 
-    // The drain/feed pair FIRST: without the renderer grant these opens fail
-    // and the surface should never be created (fail loudly, leave the
+    // #55: the winsize writer (ARCH 23.5.3). Aurora reports its cell grid via
+    // the consctl `winsize <cols> <rows>` verb -- the renderer-widened mint
+    // gate lets it self-serve by name like the drain/feed pair. Best-effort:
+    // a failed open leaves /dev/winsize at `winsize 0 0` and clients fall
+    // back to the CPR probe (the serial posture) -- degraded, never fatal.
+    let consctl = open_path("/dev/consctl", T_OWRITE);
+    if consctl < 0 {
+        say!("aurora: /dev/consctl open failed (winsize reporting off)");
+    }
+    // On the primary display the log stays off the screen (DISPLAY-MODES.md 3.5). Said before
+    // the drain opens, so that no line of it is in the drain; nothing is lost if aurora ends
+    // here, for the log is on the serial line in any case.
+    let primary = bootarg_display_is_gpu();
+    if primary {
+        write_consctl(consctl, "logserial 1");
+    }
+
+    // The drain/feed pair before the surface: without the renderer grant these
+    // opens fail and the surface should never be created (fail loudly, leave the
     // scanout to whoever else presents).
     let drain = open_path("/dev/consdrain", T_OREAD);
     if drain < 0 {
         say!("aurora: FAIL open /dev/consdrain (not the bound renderer?)");
         return 1;
+    }
+    // Once more: the close of a drain ends the word, and a renderer before this one may have
+    // closed its own after the first time.
+    if primary {
+        write_consctl(consctl, "logserial 1");
     }
     // #129: the held-input queue is the half of the fix that keeps a refused
     // keystroke from being lost in USERSPACE. ls-gfx proves only the happy path,
@@ -367,16 +389,6 @@ pub extern "C" fn rs_main() -> i64 {
     if feed < 0 {
         say!("aurora: FAIL open /dev/consfeed");
         return 1;
-    }
-
-    // #55: the winsize writer (ARCH 23.5.3). Aurora reports its cell grid via
-    // the consctl `winsize <cols> <rows>` verb -- the renderer-widened mint
-    // gate lets it self-serve by name like the drain/feed pair. Best-effort:
-    // a failed open leaves /dev/winsize at `winsize 0 0` and clients fall
-    // back to the CPR probe (the serial posture) -- degraded, never fatal.
-    let consctl = open_path("/dev/consctl", T_OWRITE);
-    if consctl < 0 {
-        say!("aurora: /dev/consctl open failed (winsize reporting off)");
     }
 
     // H-1 (BEACON.md 12.3 / ARCH 23.5.4): advertise the cells tier -- aurora
@@ -599,16 +611,10 @@ pub extern "C" fn rs_main() -> i64 {
     // early EL0 output falls into a gap where neither serial nor framebuffer is
     // showing. The default posture (no token -- the -nographic test harness, or
     // a serial-primary console) leaves serial LOUD, so no existing gate churns.
-    // Say-then-silence: the announcement is the last EL0 line serial sees.
-    if bootarg_display_is_gpu() {
-        say!("aurora: display=gpu -- silencing EL0 serial output (1b)");
-        write_serialsilent(consctl, true);
-        // A state-transition log emitted immediately AFTER the silence. By the
-        // linear code above it is always reached once the "silencing" line
-        // printed, so its ABSENCE from serial (while it still reaches the
-        // framebuffer via the drain tap) is the runtime deny-path witness that
-        // 1b took effect -- the gpu-headless E2E keys on exactly that.
-        say!("aurora: serial silenced -- the framebuffer is the primary display");
+    // The log, this line included, stays on the serial line.
+    if primary {
+        write_consctl(consctl, "serialsilent 1");
+        say!("aurora: display=gpu -- the screen has the console, the serial line the log (1b)");
     }
 
     let mut frames: u64 = 0;
@@ -1357,18 +1363,21 @@ fn bootarg_display_is_gpu() -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
 
-// DISPLAY-MODES.md 1b: set/clear the serial-silence flag via the consctl
-// `serialsilent <0|1>` verb (renderer-writable, like winsize). Best-effort --
-// a short/failed write only leaves serial in its prior state; the renderer must
-// never die over it.
-fn write_serialsilent(fd: i64, on: bool) {
+// DISPLAY-MODES.md 1b: one of the consctl verbs that route output (renderer-writable,
+// like winsize). Best-effort: a write that fails leaves the routing as it was; the
+// renderer must never die over it.
+fn write_consctl(fd: i64, verb: &str) {
     if fd < 0 {
         return;
     }
-    let msg: &[u8] = if on { b"serialsilent 1" } else { b"serialsilent 0" };
-    let wr = unsafe { t_write(fd, msg.as_ptr(), msg.len()) };
-    if wr < msg.len() as i64 {
-        say!("aurora: consctl serialsilent write short/failed ({} of {})", wr, msg.len());
+    let wr = unsafe { t_write(fd, verb.as_ptr(), verb.len()) };
+    if wr < verb.len() as i64 {
+        say!(
+            "aurora: consctl {} write short/failed ({} of {})",
+            verb,
+            wr,
+            verb.len()
+        );
     }
 }
 

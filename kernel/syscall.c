@@ -228,7 +228,7 @@ void sys_exit_group_for_test(u64 status) {
 // bound. ARM IHI 0487 D5.2.4: with 48-bit VAs and no TBI, valid
 // TTBR0 addresses occupy bits [46:0]; bit 47 is the TTBR selector.
 
-// #76: SYS_PUTS routes through cons_output_write -- the ONE console-output
+// #76: SYS_PUTS routes through the console's writer -- the ONE console-output
 // implementation (#57b) -- instead of its own byte-by-byte uart_putc loop.
 //
 // The loop was the pre-P1-F shape #75 exists to eliminate, left behind in this
@@ -290,9 +290,9 @@ static s64 sys_puts_handler(u64 buf_va, u64 len) {
     u8 scratch[SYS_RW_STACK];
     if (uaccess_copy_in(scratch, buf_va, len) != 0) return -1;
 
-    // Role-held, ring-buffered, drain-tapped, ONLCR-cooked -- identical
-    // treatment to a /dev/cons write, which is the point: one console,
-    // one writer discipline.
+    // Role-held, ring-buffered, ONLCR-cooked, and drain-tapped unless the
+    // renderer has asked for the log to stay off its screen (cons_log_write):
+    // one console, one writer discipline.
     //
     // The return may now be SHORT (< len) where it was previously len-or-
     // -1: cons_output_write cuts a write off on the #67 stalled-consumer
@@ -301,7 +301,7 @@ static s64 sys_puts_handler(u64 buf_va, u64 len) {
     // (every t_puts/t_putstr use in usr/ is for side effect), so this
     // widens the contract without breaking a consumer. A negative return
     // stays -1 so the "any negative is failure" reading is unchanged.
-    long w = cons_output_write(scratch, (long)len);
+    long w = cons_log_write(scratch, (long)len);
     return (w < 0) ? -1 : (s64)w;
 }
 

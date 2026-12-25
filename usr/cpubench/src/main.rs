@@ -79,7 +79,7 @@ use libthyla_rs::env;
 use libthyla_rs::fs::File;
 use libthyla_rs::io::Read;
 use libthyla_rs::time::{self, Instant};
-use libthyla_rs::{t_burrow_attach, t_exits, t_putstr};
+use libthyla_rs::{eprintln, println, t_burrow_attach, t_exits};
 
 // ===========================================================================
 // Worker substrate: a fixed pool of kernel Threads (libthyla_rs::thread is the
@@ -610,16 +610,16 @@ fn report_wc_delta(before: Option<WcSnap>, after: Option<WcSnap>) {
             let starved_us = a.starved_ns.saturating_sub(b.starved_ns) / 1000;
             // max_ns is a high-water mark, not a delta -- report the after value
             // (the longest single starved park observed up to now).
-            t_putstr(&format!(
-                "  kernel wc-delta: tickless parks={} starved={} starved_us={} max_starved_us={}\n",
+            println!(
+                "  kernel wc-delta: tickless parks={} starved={} starved_us={} max_starved_us={}",
                 parks,
                 starved,
                 starved_us,
                 a.max_ns / 1000
-            ));
+            );
         }
         _ => {
-            t_putstr("  kernel wc-delta: n/a (/ctl/sched unreadable or withheld)\n");
+            println!("  kernel wc-delta: n/a (/ctl/sched unreadable or withheld)");
         }
     }
 }
@@ -660,12 +660,12 @@ fn mode_single(budget: Duration) -> u64 {
     let ns = t.elapsed().as_nanos() as u64;
     SINK.fetch_xor(acc, Ordering::Relaxed);
     let ops_per_s = if ns > 0 { ops.saturating_mul(1_000_000_000) / ns } else { 0 };
-    t_putstr(&format!(
-        "single: {} Mops in {} ms -> {} Mops/s (1 thread, no contention)\n",
+    println!(
+        "single: {} Mops in {} ms -> {} Mops/s (1 thread, no contention)",
         ops / 1_000_000,
         ns / 1_000_000,
         ops_per_s / 1_000_000
-    ));
+    );
     ops_per_s
 }
 
@@ -754,26 +754,24 @@ fn mode_atomics(iters: u64) {
         native_ps = native_ps.min(atomics_run(per));
     }
 
-    t_putstr(&format!(
-        "atomics: {} uncontended fetch_add -- LL/SC {}.{:03} ns/op, native {}.{:03} ns/op\n",
+    println!(
+        "atomics: {} uncontended fetch_add -- LL/SC {}.{:03} ns/op, native {}.{:03} ns/op",
         iters,
         llsc_ps / 1000,
         llsc_ps % 1000,
         native_ps / 1000,
         native_ps % 1000
-    ));
+    );
     if lse {
         // permille so an under-2x speedup still reads precisely.
         let ratio = if native_ps > 0 { llsc_ps.saturating_mul(1000) / native_ps } else { 0 };
-        t_putstr(&format!(
-            "atomics: FEAT_LSE arm active (#71 W1u-b) -- {}.{:02}x vs LL/SC\n",
+        println!(
+            "atomics: FEAT_LSE arm active (#71 W1u-b) -- {}.{:02}x vs LL/SC",
             ratio / 1000,
             (ratio % 1000) / 10
-        ));
-    } else {
-        t_putstr(
-            "atomics: no FEAT_LSE on this core -- both phases ran LL/SC (the ARMv8.0 floor)\n",
         );
+    } else {
+        println!("atomics: no FEAT_LSE on this core -- both phases ran LL/SC (the ARMv8.0 floor)");
     }
 }
 
@@ -790,26 +788,26 @@ fn mode_scale(pool: &StackPool, n: usize, work: u64) -> u64 {
     // T1: a single worker doing W (spawned + barrier-released, so the spawn/wake
     // path is in BOTH measurements -- the ratio cancels it).
     if !spawn_batch(pool, 1) {
-        t_putstr("scale: FAIL (spawn T1)\n");
+        eprintln!("scale: FAIL (spawn T1)");
         return 0;
     }
     let t1_start = Instant::now();
     release_batch();
     if !join_batch(1) {
-        t_putstr("scale: FAIL (join T1 timeout)\n");
+        eprintln!("scale: FAIL (join T1 timeout)");
         return 0;
     }
     let t1 = t1_start.elapsed().as_nanos() as u64;
 
     // Tn: N workers each doing W, concurrently.
     if !spawn_batch(pool, n) {
-        t_putstr("scale: FAIL (spawn Tn)\n");
+        eprintln!("scale: FAIL (spawn Tn)");
         return 0;
     }
     let tn_start = Instant::now();
     release_batch();
     if !join_batch(n) {
-        t_putstr("scale: FAIL (join Tn timeout)\n");
+        eprintln!("scale: FAIL (join Tn timeout)");
         return 0;
     }
     let tn = tn_start.elapsed().as_nanos() as u64;
@@ -823,8 +821,8 @@ fn mode_scale(pool: &StackPool, n: usize, work: u64) -> u64 {
         lo = lo.min(w);
         hi = hi.max(w);
     }
-    t_putstr(&format!(
-        "scale: T1={} ms Tn={} ms (n={}) -> efficiency {}.{:01}x of ideal; per-worker {}..{} ms\n",
+    println!(
+        "scale: T1={} ms Tn={} ms (n={}) -> efficiency {}.{:01}x of ideal; per-worker {}..{} ms",
         t1 / 1_000_000,
         tn / 1_000_000,
         n,
@@ -832,7 +830,7 @@ fn mode_scale(pool: &StackPool, n: usize, work: u64) -> u64 {
         (eff % 1000) / 100,
         lo / 1_000_000,
         hi / 1_000_000
-    ));
+    );
     eff
 }
 
@@ -843,7 +841,7 @@ fn mode_faults(pool: &StackPool, n: usize, pages: u64, align_s: u64) {
     G_KIND.store(KIND_FAULTS, Ordering::SeqCst);
     G_INNER_ITERS.store(pages, Ordering::SeqCst);
     if !spawn_batch(pool, n) {
-        t_putstr("faults: FAIL (spawn)\n");
+        eprintln!("faults: FAIL (spawn)");
         return;
     }
     if align_s > 0 {
@@ -854,7 +852,7 @@ fn mode_faults(pool: &StackPool, n: usize, pages: u64, align_s: u64) {
     let t0 = Instant::now();
     release_batch();
     if !join_batch(n) {
-        t_putstr("faults: FAIL (join timeout)\n");
+        eprintln!("faults: FAIL (join timeout)");
         return;
     }
     let wall = t0.elapsed().as_nanos() as u64;
@@ -862,15 +860,15 @@ fn mode_faults(pool: &StackPool, n: usize, pages: u64, align_s: u64) {
     for i in 0..n {
         let ops = OPS_DONE[i].load(Ordering::SeqCst);
         if ops == 0 {
-            t_putstr("faults: FAIL (a worker could not finish)\n");
+            eprintln!("faults: FAIL (a worker could not finish)");
             return;
         }
         done += ops;
         min = min.min(FAULT_MIN_NS[i].load(Ordering::SeqCst));
         p50 = p50.max(FAULT_P50_NS[i].load(Ordering::SeqCst));
     }
-    t_putstr(&format!(
-        "faults: workers={} pages={} rounds={} min_ns={} worst_p50_ns={} wall_ms={} pages_per_s={} at_ms={}\n",
+    println!(
+        "faults: workers={} pages={} rounds={} min_ns={} worst_p50_ns={} wall_ms={} pages_per_s={} at_ms={}",
         n,
         pages,
         FAULT_ROUNDS,
@@ -879,7 +877,7 @@ fn mode_faults(pool: &StackPool, n: usize, pages: u64, align_s: u64) {
         wall / 1_000_000,
         done * 1_000_000_000 / wall.max(1),
         at_ms
-    ));
+    );
 }
 
 /// yield -- N long-running threads that periodically sleep (the sleep forces a
@@ -892,13 +890,13 @@ fn mode_yield(pool: &StackPool, n: usize, rounds: u64, sleep_us: u64) {
     G_SLEEP_US.store(sleep_us, Ordering::SeqCst);
 
     if !spawn_batch(pool, n) {
-        t_putstr("yield: FAIL (spawn)\n");
+        eprintln!("yield: FAIL (spawn)");
         return;
     }
     let t = Instant::now();
     release_batch();
     if !join_batch(n) {
-        t_putstr("yield: FAIL (join timeout)\n");
+        eprintln!("yield: FAIL (join timeout)");
         return;
     }
     let ns = t.elapsed().as_nanos() as u64;
@@ -914,8 +912,8 @@ fn mode_yield(pool: &StackPool, n: usize, rounds: u64, sleep_us: u64) {
     let sleeps_per_s = if ns > 0 { total_sleeps.saturating_mul(1_000_000_000) / ns } else { 0 };
     // Fairness: 1000 = every thread finished at the same instant.
     let fairness = if hi > 0 { lo * 1000 / hi } else { 0 };
-    t_putstr(&format!(
-        "yield: {} sleeps over {} threads in {} ms -> {} sleeps/s; fairness {}.{:01} (1.0=ideal, sleep={}us)\n",
+    println!(
+        "yield: {} sleeps over {} threads in {} ms -> {} sleeps/s; fairness {}.{:01} (1.0=ideal, sleep={}us)",
         total_sleeps,
         n,
         ns / 1_000_000,
@@ -923,7 +921,7 @@ fn mode_yield(pool: &StackPool, n: usize, rounds: u64, sleep_us: u64) {
         fairness / 1000,
         (fairness % 1000) / 100,
         sleep_us
-    ));
+    );
 }
 
 /// storm -- thread spawn/join churn (hackbench-shape). R rounds of {spawn N
@@ -939,12 +937,12 @@ fn mode_storm(pool: &StackPool, n: usize, rounds: u64) {
     let mut r = 0u64;
     while r < rounds {
         if !spawn_batch(pool, n) {
-            t_putstr("storm: FAIL (spawn)\n");
+            eprintln!("storm: FAIL (spawn)");
             return;
         }
         release_batch();
         if !join_batch(n) {
-            t_putstr("storm: FAIL (join timeout)\n");
+            eprintln!("storm: FAIL (join timeout)");
             return;
         }
         spawned += n as u64;
@@ -953,15 +951,15 @@ fn mode_storm(pool: &StackPool, n: usize, rounds: u64) {
     let ns = t.elapsed().as_nanos() as u64;
     let per_thread_us = if spawned > 0 { (ns / 1000) / spawned } else { 0 };
     let threads_per_s = if ns > 0 { spawned.saturating_mul(1_000_000_000) / ns } else { 0 };
-    t_putstr(&format!(
-        "storm: {} thread spawn+join in {} ms -> {} threads/s ({} us/thread, n={} x {} rounds)\n",
+    println!(
+        "storm: {} thread spawn+join in {} ms -> {} threads/s ({} us/thread, n={} x {} rounds)",
         spawned,
         ns / 1_000_000,
         threads_per_s,
         per_thread_us,
         n,
         rounds
-    ));
+    );
 }
 
 /// pingpong -- 2-thread cross-CPU IPC wakeup latency (perf bench sched pipe +
@@ -982,7 +980,7 @@ fn mode_pingpong(pool: &StackPool, iters: u64) {
     }
     .is_err()
     {
-        t_putstr("pingpong: FAIL (spawn responder)\n");
+        eprintln!("pingpong: FAIL (spawn responder)");
         return;
     }
 
@@ -1019,15 +1017,15 @@ fn mode_pingpong(pool: &StackPool, iters: u64) {
         sum += s;
     }
     let mean = if samples.is_empty() { 0 } else { sum / samples.len() as u64 };
-    t_putstr(&format!(
-        "pingpong: {} round-trips; mean {} p50 {} p99 {} p99.9 {} max {} us (cross-CPU futex wake)\n",
+    println!(
+        "pingpong: {} round-trips; mean {} p50 {} p99 {} p99.9 {} max {} us (cross-CPU futex wake)",
         samples.len(),
         fmt_us(mean),
         fmt_us(pct(&samples, 500)),
         fmt_us(pct(&samples, 990)),
         fmt_us(pct(&samples, 999)),
         fmt_us(samples.last().copied().unwrap_or(0))
-    ));
+    );
     report_wc_delta(wc_before, wc_after);
 }
 
@@ -1040,7 +1038,7 @@ fn mode_latency(pool: &StackPool, hogs: usize, probe_iters: u64, probe_us: u64) 
     G_INNER_ITERS.store(50_000, Ordering::SeqCst);
     G_STOP.store(0, Ordering::SeqCst);
     if !spawn_batch(pool, hogs) {
-        t_putstr("latency: FAIL (spawn hogs)\n");
+        eprintln!("latency: FAIL (spawn hogs)");
         return;
     }
     release_batch();
@@ -1056,11 +1054,11 @@ fn mode_latency(pool: &StackPool, hogs: usize, probe_iters: u64, probe_us: u64) 
     let wc_after = wc_snapshot();
     G_STOP.store(1, Ordering::SeqCst);
     if !join_batch(hogs) {
-        t_putstr("latency: WARN (hog join timeout)\n");
+        eprintln!("latency: WARN (hog join timeout)");
     }
     samples.sort_unstable();
-    t_putstr(&format!(
-        "latency: {} probes vs {} hogs (sleep {}us) -> wake-overshoot p50 {} p99 {} p99.9 {} max {} us\n",
+    println!(
+        "latency: {} probes vs {} hogs (sleep {}us) -> wake-overshoot p50 {} p99 {} p99.9 {} max {} us",
         samples.len(),
         hogs,
         probe_us,
@@ -1068,7 +1066,7 @@ fn mode_latency(pool: &StackPool, hogs: usize, probe_iters: u64, probe_us: u64) 
         fmt_us(pct(&samples, 990)),
         fmt_us(pct(&samples, 999)),
         fmt_us(samples.last().copied().unwrap_or(0)),
-    ));
+    );
     report_wc_delta(wc_before, wc_after);
 }
 
@@ -1081,14 +1079,14 @@ fn mode_wakestorm(pool: &StackPool, n: usize, rounds: u64, sleep_us: u64) {
     G_ROUNDS.store(rounds, Ordering::SeqCst);
     G_SLEEP_US.store(sleep_us, Ordering::SeqCst);
     if !spawn_batch(pool, n) {
-        t_putstr("wakestorm: FAIL (spawn)\n");
+        eprintln!("wakestorm: FAIL (spawn)");
         return;
     }
     let wc_before = wc_snapshot();
     let t = Instant::now();
     release_batch();
     if !join_batch(n) {
-        t_putstr("wakestorm: FAIL (join timeout)\n");
+        eprintln!("wakestorm: FAIL (join timeout)");
         return;
     }
     let ns = t.elapsed().as_nanos() as u64;
@@ -1103,8 +1101,8 @@ fn mode_wakestorm(pool: &StackPool, n: usize, rounds: u64, sleep_us: u64) {
     }
     let wps = if ns > 0 { total.saturating_mul(1_000_000_000) / ns } else { 0 };
     let mean = if total > 0 { sum / total } else { 0 };
-    t_putstr(&format!(
-        "wakestorm: {} wakes over {} threads in {} ms -> {} wakes/s; overshoot mean {} max {} us (sleep {}us)\n",
+    println!(
+        "wakestorm: {} wakes over {} threads in {} ms -> {} wakes/s; overshoot mean {} max {} us (sleep {}us)",
         total,
         n,
         ns / 1_000_000,
@@ -1112,7 +1110,7 @@ fn mode_wakestorm(pool: &StackPool, n: usize, rounds: u64, sleep_us: u64) {
         fmt_us(mean),
         fmt_us(maxv),
         sleep_us,
-    ));
+    );
     report_wc_delta(wc_before, wc_after);
 }
 
@@ -1129,13 +1127,13 @@ fn mode_burst(pool: &StackPool, burst: usize, hogs: usize) {
     G_INNER_ITERS.store(work, Ordering::SeqCst);
     G_ROUNDS.store(1, Ordering::SeqCst);
     if !spawn_batch(pool, burst) {
-        t_putstr("burst: FAIL (cold spawn)\n");
+        eprintln!("burst: FAIL (cold spawn)");
         return;
     }
     let t = Instant::now();
     release_batch();
     if !join_batch(burst) {
-        t_putstr("burst: FAIL (cold join)\n");
+        eprintln!("burst: FAIL (cold join)");
         return;
     }
     let cold = t.elapsed().as_nanos() as u64;
@@ -1148,7 +1146,7 @@ fn mode_burst(pool: &StackPool, burst: usize, hogs: usize) {
     G_START.store(0, Ordering::SeqCst);
     for s in 0..hogs {
         if !spawn_at(pool, s, s as u64) {
-            t_putstr("burst: FAIL (hog spawn)\n");
+            eprintln!("burst: FAIL (hog spawn)");
             G_STOP.store(1, Ordering::SeqCst);
             return;
         }
@@ -1162,13 +1160,13 @@ fn mode_burst(pool: &StackPool, burst: usize, hogs: usize) {
     let t2 = Instant::now();
     for s in hogs..hogs + burst {
         if !spawn_at(pool, s, s as u64) {
-            t_putstr("burst: FAIL (loaded burst spawn)\n");
+            eprintln!("burst: FAIL (loaded burst spawn)");
             G_STOP.store(1, Ordering::SeqCst);
             return;
         }
     }
     if !join_range(hogs, hogs + burst) {
-        t_putstr("burst: FAIL (loaded join)\n");
+        eprintln!("burst: FAIL (loaded join)");
         G_STOP.store(1, Ordering::SeqCst);
         return;
     }
@@ -1177,15 +1175,15 @@ fn mode_burst(pool: &StackPool, burst: usize, hogs: usize) {
     G_STOP.store(1, Ordering::SeqCst);
     let _ = join_range(0, hogs);
     let ratio = if cold > 0 { loaded.saturating_mul(1000) / cold } else { 0 };
-    t_putstr(&format!(
-        "burst: drain {} workers -- cold {} ms, loaded ({} hogs) {} ms -> penalty {}.{:02}x (1.0 = idle peers absorbed instantly)\n",
+    println!(
+        "burst: drain {} workers -- cold {} ms, loaded ({} hogs) {} ms -> penalty {}.{:02}x (1.0 = idle peers absorbed instantly)",
         burst,
         cold / 1_000_000,
         hogs,
         loaded / 1_000_000,
         ratio / 1000,
         (ratio % 1000) / 10,
-    ));
+    );
     report_wc_delta(wc_before, wc_after);
 }
 
@@ -1204,7 +1202,7 @@ fn mode_pipeline(pool: &StackPool, stages_req: usize, tokens: u64) {
     G_START.store(1, Ordering::SeqCst); // stage workers skip the barrier; they park on STAGE[i].
     for s in 0..stages {
         if !spawn_at(pool, s, s as u64) {
-            t_putstr("pipeline: FAIL (spawn stage)\n");
+            eprintln!("pipeline: FAIL (spawn stage)");
             G_STOP.store(1, Ordering::SeqCst);
             for k in 0..stages {
                 let _ = libthyla_rs::torpor::wake(&STAGE[k], 1);
@@ -1249,8 +1247,8 @@ fn mode_pipeline(pool: &StackPool, stages_req: usize, tokens: u64) {
     } else {
         0
     };
-    t_putstr(&format!(
-        "pipeline: {} tokens x {} stages -> {} tokens/s; end-to-end mean {} p50 {} p99 {} p99.9 {} max {} us\n",
+    println!(
+        "pipeline: {} tokens x {} stages -> {} tokens/s; end-to-end mean {} p50 {} p99 {} p99.9 {} max {} us",
         samples.len(),
         stages,
         tps,
@@ -1259,7 +1257,7 @@ fn mode_pipeline(pool: &StackPool, stages_req: usize, tokens: u64) {
         fmt_us(pct(&samples, 990)),
         fmt_us(pct(&samples, 999)),
         fmt_us(samples.last().copied().unwrap_or(0)),
-    ));
+    );
     report_wc_delta(wc_before, wc_after);
 }
 
@@ -1271,13 +1269,13 @@ fn mode_contend(pool: &StackPool, n: usize, rounds: u64) {
     G_ROUNDS.store(rounds, Ordering::SeqCst);
     G_MUTEX.store(0, Ordering::SeqCst);
     if !spawn_batch(pool, n) {
-        t_putstr("contention: FAIL (spawn)\n");
+        eprintln!("contention: FAIL (spawn)");
         return;
     }
     let t = Instant::now();
     release_batch();
     if !join_batch(n) {
-        t_putstr("contention: FAIL (join timeout)\n");
+        eprintln!("contention: FAIL (join timeout)");
         return;
     }
     let ns = t.elapsed().as_nanos() as u64;
@@ -1291,8 +1289,8 @@ fn mode_contend(pool: &StackPool, n: usize, rounds: u64) {
     }
     let aps = if ns > 0 { total.saturating_mul(1_000_000_000) / ns } else { 0 };
     let fairness = if hi > 0 { lo * 1000 / hi } else { 0 };
-    t_putstr(&format!(
-        "contention: {} acquisitions over {} threads in {} ms -> {} acq/s; fairness {}.{:01} (per-thread {}..{})\n",
+    println!(
+        "contention: {} acquisitions over {} threads in {} ms -> {} acq/s; fairness {}.{:01} (per-thread {}..{})",
         total,
         n,
         ns / 1_000_000,
@@ -1301,7 +1299,7 @@ fn mode_contend(pool: &StackPool, n: usize, rounds: u64) {
         (fairness % 1000) / 100,
         lo,
         hi,
-    ));
+    );
 }
 
 /// idle -- the #299 idle-cost axis. A quiet window with no workers; the all-parks
@@ -1316,13 +1314,13 @@ fn mode_idle(window_ms: u64) {
         (Some(b), Some(a)) => {
             let parks = a.saturating_sub(b);
             let pps = parks.saturating_mul(1000) / window_ms.max(1);
-            t_putstr(&format!(
-                "idle: {} ms quiet window -> {} parks ({} parks/s; high = tickful re-poll, low = tickless deep-park = the #299 axis)\n",
+            println!(
+                "idle: {} ms quiet window -> {} parks ({} parks/s; high = tickful re-poll, low = tickless deep-park = the #299 axis)",
                 window_ms, parks, pps,
-            ));
+            );
         }
         _ => {
-            t_putstr("idle: n/a (/ctl/sched unreadable or withheld)\n");
+            println!("idle: n/a (/ctl/sched unreadable or withheld)");
         }
     }
 }
@@ -1344,7 +1342,7 @@ fn mode_mixed(pool: &StackPool, hogs: usize, probe_iters: u64, probe_us: u64) {
     G_START.store(0, Ordering::SeqCst);
     for s in 0..hogs {
         if !spawn_at(pool, s, s as u64) {
-            t_putstr("mixed: FAIL (spawn hogs)\n");
+            eprintln!("mixed: FAIL (spawn hogs)");
             G_STOP.store(1, Ordering::SeqCst);
             return;
         }
@@ -1364,8 +1362,8 @@ fn mode_mixed(pool: &StackPool, hogs: usize, probe_iters: u64, probe_us: u64) {
     let _ = libthyla_rs::sched::set_self_priority(libthyla_rs::sched::prio::NORMAL); // reset main.
     samples.sort_unstable();
     let enforced = libthyla_rs::sched::is_supported();
-    t_putstr(&format!(
-        "mixed: INTERACTIVE probe vs {} IDLE hogs -> overshoot p50 {} p99 {} p99.9 {} max {} us [priority {}: {}]\n",
+    println!(
+        "mixed: INTERACTIVE probe vs {} IDLE hogs -> overshoot p50 {} p99 {} p99.9 {} max {} us [priority {}: {}]",
         hogs,
         fmt_us(pct(&samples, 500)),
         fmt_us(pct(&samples, 990)),
@@ -1377,7 +1375,7 @@ fn mode_mixed(pool: &StackPool, hogs: usize, probe_iters: u64, probe_us: u64) {
         } else {
             "uniform-priority baseline; v1.x SYS_SCHED_SETATTR must beat it"
         },
-    ));
+    );
 }
 
 /// affinity -- FORWARD SEAM (affinity). A cross-CPU ping-pong with the responder
@@ -1394,7 +1392,7 @@ fn mode_affinity(pool: &StackPool, iters: u64) {
     PP_STOP.store(0, Ordering::SeqCst);
     G_START.store(1, Ordering::SeqCst);
     if !spawn_at(pool, 0, 0) {
-        t_putstr("affinity: FAIL (spawn responder)\n");
+        eprintln!("affinity: FAIL (spawn responder)");
         return;
     }
     let mut samples: Vec<u64> = Vec::with_capacity(iters as usize);
@@ -1419,8 +1417,8 @@ fn mode_affinity(pool: &StackPool, iters: u64) {
     let _ = libthyla_rs::sched::set_self_affinity(0); // reset main (0 = all CPUs).
     samples.sort_unstable();
     let enforced = libthyla_rs::sched::is_supported();
-    t_putstr(&format!(
-        "affinity: pinned cross-CPU ping-pong ({} rtt) -> p50 {} p99 {} p99.9 {} max {} us [pinning {}: {}]\n",
+    println!(
+        "affinity: pinned cross-CPU ping-pong ({} rtt) -> p50 {} p99 {} p99.9 {} max {} us [pinning {}: {}]",
         samples.len(),
         fmt_us(pct(&samples, 500)),
         fmt_us(pct(&samples, 990)),
@@ -1428,7 +1426,7 @@ fn mode_affinity(pool: &StackPool, iters: u64) {
         fmt_us(samples.last().copied().unwrap_or(0)),
         if enforced { "ENFORCED" } else { "NOT enforced" },
         if enforced { "live" } else { "natural-placement baseline; v1.x SYS_SCHED_SETATTR" },
-    ));
+    );
 }
 
 /// The comprehensive deep run: every mode at solid params in a delimited block.
@@ -1436,15 +1434,15 @@ fn mode_affinity(pool: &StackPool, iters: u64) {
 fn run_all(pool: &mut StackPool, cpus: usize) {
     let need = (cpus * 2 + cpus / 2 + 2).min(MAX_WORKERS);
     if !pool.ensure(need) {
-        t_putstr("cpubench all: FAIL (stack pool OOM)\n");
+        eprintln!("cpubench all: FAIL (stack pool OOM)");
         return;
     }
     let burst = (cpus * 2).min(MAX_WORKERS - cpus.max(1));
     let hogsub = (cpus / 2).max(1);
-    t_putstr(&format!(
-        "cpubench: ==== TI-4e comprehensive bench (cpus={}) ====\n",
+    println!(
+        "cpubench: ==== TI-4e comprehensive bench (cpus={}) ====",
         cpus
-    ));
+    );
     mode_idle(500); // first -- labels the build (high parks/s = tickful, low = tickless).
     mode_atomics(4_000_000);
     mode_single(Duration::from_millis(200));
@@ -1459,7 +1457,7 @@ fn run_all(pool: &mut StackPool, cpus: usize) {
     mode_contend(pool, (cpus * 2).min(MAX_WORKERS), 5_000);
     mode_mixed(pool, cpus, 300, 1_000);
     mode_affinity(pool, 3_000);
-    t_putstr("cpubench: ==== END comprehensive ====\n");
+    println!("cpubench: ==== END comprehensive ====");
 }
 
 // ===========================================================================
@@ -1467,7 +1465,7 @@ fn run_all(pool: &mut StackPool, cpus: usize) {
 // ===========================================================================
 
 fn fail(why: &str) -> ! {
-    t_putstr(&format!("cpubench: FAIL -- {}\n", why));
+    eprintln!("cpubench: FAIL -- {}", why);
     unsafe { t_exits(1) }
 }
 
@@ -1596,10 +1594,10 @@ pub extern "C" fn rs_main() -> i64 {
         _ => {
             // Default: the short all-modes boot/CI probe. Bounded so it runs in
             // ~1-2s and never hangs; prints data (greppable), exits 0.
-            t_putstr(&format!(
-                "cpubench: TI-4e scheduler probe (cpus={}) -- single/scale/yield/storm/pingpong/idle ('cpubench all' = the full bench)\n",
+            println!(
+                "cpubench: TI-4e scheduler probe (cpus={}) -- single/scale/yield/storm/pingpong/idle ('cpubench all' = the full bench)",
                 cpus
-            ));
+            );
             let wc0 = wc_snapshot();
             // W1u-b (#71): cheap (~20 ms) and it puts the LSE-vs-LL/SC arm cost
             // in every boot log, so a regression that silently drops the flag
@@ -1616,9 +1614,9 @@ pub extern "C" fn rs_main() -> i64 {
             // the #299 idle-cost axis in every boot log (cheap; 200ms window).
             mode_idle(200);
             let wc1 = wc_snapshot();
-            t_putstr("cpubench: full-run kernel work-conservation:\n");
+            println!("cpubench: full-run kernel work-conservation:");
             report_wc_delta(wc0, wc1);
-            t_putstr("cpubench: PROBE OK\n");
+            println!("cpubench: PROBE OK");
         }
     }
     0

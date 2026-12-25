@@ -494,8 +494,8 @@ compositor. The end of the terminal is a hangup: the command in the
 foreground receives the `tty:hup` note and ends unless it handles the note. A
 job running in the background receives no note and keeps running, although
 its terminal is gone: a read from the terminal returns the end of the input,
-and a write to it transfers nothing. It ends when you log out, as every program
-that was started since you logged in.
+and a write to it fails with `EIO`, on which many programs end. What still runs
+ends when you log out, as every program that was started since you logged in.
 
 A logout waits until the files of the home directory are closed, for ten seconds
 at most. After that `login: logout: the home is still in use after 10 s; its

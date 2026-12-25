@@ -30,6 +30,10 @@ the closers are done with. A session's entries are served in order by one closer
 `closes_done >= n` says that the first n are done. Both are written under `g_closer_lock` and
 read without it.
 
+`jobs_left` counts the close jobs that are not finished: the last writes that a closer took
+over from a program that is gone. `p9_closer_jobs_left()` reads it for the end of the machine
+([[sub-kernel-power]]).
+
 `p9_attached_closes_owed(a)` answers the number of the newest entry not yet done with, or 0.
 An op that may need room asks before it is sent. When the server answers ENOSPC,
 `p9_attached_closes_wait(a, n)` sleeps until entry n is done with, and the op is sent once more

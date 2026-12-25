@@ -66,6 +66,8 @@ use core::cell::Cell;
 
 use crate::parser::ast::{FnDecl, Statement};
 
+use libthyla_rs::io::Write as IoWrite;
+
 use super::jobs::JobTable;
 use super::value::Value;
 
@@ -651,39 +653,27 @@ impl Env {
 
     // === Pending exit (U-6e-a) ===
 
-    /// PTY-4b: write a shell-originated notification line (`[N]+ Done`, the
-    /// `jobs` listing, the fg echo, the Stopped report) to the SESSION
-    /// TERMINAL. When the shell holds a live stdout (`stdio_inherit` -- the
-    /// console session AND a pts-hosted session) that is fd 1; on a pts,
-    /// `t_putstr` (SYS_PUTS = the raw UART) would bypass the terminal
-    /// entirely, landing shell output on the machine console instead of the
-    /// user's session. The fd-less boot check / host tests keep the UART
-    /// diagnostic sink. A failed fd-1 write falls back to the UART so a
-    /// notification is never silently lost.
+    /// A line of the shell's own (what a builtin prints, a job's report): on its stdout,
+    /// or in the log if it was started without one (`stdio_inherit`).
     pub fn emit_line(&self, s: &str) {
-        if self.stdio_inherit {
-            // SAFETY: t_write is the SYS_WRITE SVC wrapper; s is a valid
-            // byte slice and fd 1 is the session terminal.
-            let n = unsafe { libthyla_rs::t_write(1, s.as_ptr(), s.len()) };
-            if n == s.len() as i64 {
-                return;
-            }
-        }
-        libthyla_rs::t_putstr(s);
+        self.say(&mut libthyla_rs::io::stdout(), s);
     }
 
     /// The shell's own error line, on its stderr, as `emit_line` is on its
     /// stdout: a session's terminal, or where a script's caller sent it.
     pub fn emit_err(&self, s: &str) {
-        if self.stdio_inherit {
-            // SAFETY: t_write is the SYS_WRITE SVC wrapper; s is a valid
-            // byte slice and fd 2 is the shell's stderr.
-            let n = unsafe { libthyla_rs::t_write(2, s.as_ptr(), s.len()) };
-            if n == s.len() as i64 {
-                return;
-            }
-        }
-        libthyla_rs::t_putstr(s);
+        self.say(&mut libthyla_rs::io::stderr(), s);
+    }
+
+    fn say(&self, to: &mut dyn IoWrite, s: &str) {
+        say_or_log(
+            self.stdio_inherit,
+            to,
+            &mut |s| {
+                libthyla_rs::t_putstr(s);
+            },
+            s,
+        );
     }
 
     /// Request shell termination with `code` (the `exit` builtin).
@@ -777,9 +767,70 @@ impl Default for Env {
     }
 }
 
+/// `s` to the shell's output, or to the log if it has none. What a terminal that is gone does not
+/// take is lost with it: the log is the machine's, and a session's words are not for it.
+fn say_or_log(held: bool, to: &mut dyn IoWrite, log: &mut dyn FnMut(&str), s: &str) {
+    if held {
+        let _ = to.write_all(s.as_bytes());
+    } else {
+        log(s);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Takes `at_once` bytes a call, and `room` in all; then it is gone.
+    struct Term {
+        at_once: usize,
+        room: usize,
+        got: Vec<u8>,
+    }
+    impl IoWrite for Term {
+        fn write(&mut self, b: &[u8]) -> libthyla_rs::err::Result<usize> {
+            let k = b.len().min(self.at_once).min(self.room);
+            if k == 0 {
+                return Err(libthyla_rs::err::Error::Io);
+            }
+            self.room -= k;
+            self.got.extend_from_slice(&b[..k]);
+            Ok(k)
+        }
+        fn flush(&mut self) -> libthyla_rs::err::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_sessions_words_go_to_its_terminal_or_nowhere() {
+        // held, bytes a call, room in all -> what the terminal has, what the log has
+        for (held, at_once, room, term, log) in [
+            (true, 99, 99, "ut: no such job\n", ""),
+            (true, 4, 99, "ut: no such job\n", ""),
+            (true, 99, 0, "", ""),
+            (true, 4, 8, "ut: no s", ""),
+            (false, 99, 99, "", "ut: no such job\n"),
+        ] {
+            let mut to = Term {
+                at_once,
+                room,
+                got: Vec::new(),
+            };
+            let mut said = String::new();
+            say_or_log(
+                held,
+                &mut to,
+                &mut |s| said.push_str(s),
+                "ut: no such job\n",
+            );
+            assert_eq!(
+                (to.got.as_slice(), said.as_str()),
+                (term.as_bytes(), log),
+                "{held} {at_once} {room}"
+            );
+        }
+    }
 
     #[test]
     fn default_aliases_seeded() {

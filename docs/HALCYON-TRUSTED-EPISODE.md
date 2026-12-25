@@ -64,7 +64,8 @@ supplies these ordered fields:
 3. **Provincia — authority requested** — a row per capability, with its exact capability
    name and a plain explanation. POST_SERVICE means bounded service posting;
    DAC_OVERRIDE means bypassing file permission checks; CHOWN changes file
-   ownership; KILL can terminate other principals' processes. Show only the
+   ownership; KILL can terminate other principals' processes; POWER shuts the machine
+   down. Show only the
    requested subset, not the entire eligible level.
 4. **Term — lifetime** — this scope and its descendants; revoked on root exit,
    abdication or expiry. Show an actual deadline when one exists. Do not invent

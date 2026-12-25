@@ -46,6 +46,7 @@ extern crate alloc;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 #[global_allocator]
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
@@ -53,12 +54,11 @@ static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::Th
 mod json;
 
 use libthyla_rs::{
-    t_attach_9p, t_chdir, t_chroot, t_close, t_fstat, t_getpid, t_mount, t_note_mask, t_open,
-    t_pipe, t_putstr, t_read, t_spawn_full_argv, t_unlink, t_wait_pid_for, t_walk_create,
-    t_walk_open, t_write, TSpawnArgs, T_CAP_CSPRNG_READ, T_MNOEXEC, T_MREPL,
-    T_NOTE_BIT_INTERRUPT, T_NOTE_BIT_PIPE, T_OPATH,
-    T_OREAD, T_OWRITE, T_S_IFDIR, T_S_IFMT,
-    T_SPAWN_PHENO_LINUX, T_WAIT_WNOHANG, T_WALK_CREATE_DMDIR, T_WALK_OPEN_FROM_ROOT,
+    eprintln, t_attach_9p, t_chdir, t_chroot, t_close, t_fstat, t_getpid, t_mount, t_note_mask,
+    t_open, t_pipe, t_putstr, t_read, t_spawn_full_argv, t_unlink, t_wait_pid_for, t_walk_create,
+    t_walk_open, t_write, TSpawnArgs, T_CAP_CSPRNG_READ, T_MNOEXEC, T_MREPL, T_NOTE_BIT_INTERRUPT,
+    T_NOTE_BIT_PIPE, T_OPATH, T_OREAD, T_OWRITE, T_SPAWN_PHENO_LINUX, T_S_IFDIR, T_S_IFMT,
+    T_WAIT_WNOHANG, T_WALK_CREATE_DMDIR, T_WALK_OPEN_FROM_ROOT,
 };
 use libthyla_rs::notes::{send, Notes, NoteTarget};
 use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
@@ -90,10 +90,16 @@ struct Manifest {
     sigpipe_selftest: bool,
 }
 
+/// Whether viv was born with a standard error; what it opens itself may get the number later.
+static HAS_STDERR: AtomicBool = AtomicBool::new(false);
+
+/// To whoever started viv, or to the log when that gave it no descriptors.
 fn say(msg: &str) {
-    t_putstr("viv: ");
-    t_putstr(msg);
-    t_putstr("\n");
+    if HAS_STDERR.load(Ordering::Relaxed) {
+        eprintln!("viv: {}", msg);
+    } else {
+        t_putstr(&format!("viv: {}\n", msg));
+    }
 }
 
 fn open_from_root(path: &str, omode: u32) -> i64 {
@@ -842,7 +848,10 @@ pub extern "C" fn rs_main() -> i64 {
     // opens recycling low fd numbers.
     let stdio_born = {
         let mut st = [0u8; 88];
-        (0..3).all(|fd| unsafe { t_fstat(fd, st.as_mut_ptr()) } == 0)
+        let live: [bool; 3] =
+            core::array::from_fn(|fd| unsafe { t_fstat(fd as i64, st.as_mut_ptr()) } == 0);
+        HAS_STDERR.store(live[2], Ordering::Relaxed);
+        live.iter().all(|&l| l)
     };
 
     // ^C handling splits by terminal, because the container reaches viv's
