@@ -222,6 +222,14 @@ zero-count master write is raw-mode back-pressure: `write_all` retries 200 x
 1 ms parked (not spun) under the lock, so a CPR reply waits at most a bounded
 ~400 ms before the remainder is dropped (B-F8).
 
+Either thread can end the process, and one of them reaps the app. When the app ends, the
+output thread reads the end of the master, reaps it and reports its status. When the down
+channel closes, the input thread kills the app (`killgrp`), reaps it and ends the whole process.
+It does not wait for a job of the app's that still holds the slave: the master closes with this
+process, and that is such a job's hangup (`tty:hup`, and the end of its input). A tag's program is
+always such a job, since the shell runs it. The kernel lets both threads wait for one child, and
+the one that does not get it leaves the end to the other.
+
 ## Invariants enforced
 
 None of the enumerated §28 invariants directly — kaua-term is a userspace
@@ -253,6 +261,10 @@ plus one capped record regardless of how much the app dumps at once.
 
 ## Prosecution
 
+- **A closed pane.** With an editor in it that holds the terminal, the process ends in less than
+  halcyond's two seconds, and the editor keeps its text (`kaua-term-probe --tag-tile`, "a closed
+  pane takes its terminal along"). An app that does not end under the kill still holds the
+  process, and halcyond's kill ends that.
 - **The decoder against a hostile frame.** Malformed / oversize / truncated /
   interleaved down-frames: a length past `MAX_FRAME` yields `TooLarge` and
   tears down; a payload under-running its declared length is refused; a title
@@ -298,6 +310,10 @@ plus one capped record regardless of how much the app dumps at once.
   open; the bounds above hold without it.
 
 ## Caveats
+
+- **That the binding is retired when a pane closes is not looked at.** `tag-tile` sees that the terminal ends
+  in time. Whether the input thread has given its clipboard binding back before that (`unbind`), and with which
+  status the process ends, no test asks; the process's end retires the binding in any case.
 
 - **`feed` accumulates the whole chunk's records; only the bin may use the
   accumulating form through a shipping sink.** A new caller that feeds bulk

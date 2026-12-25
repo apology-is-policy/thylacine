@@ -39,7 +39,6 @@
 extern crate alloc;
 
 use alloc::string::String;
-use alloc::vec::Vec;
 use libthyla_rs::alloc::ThylaAlloc;
 use libthyla_rs::env;
 use libthyla_rs::io::{self, Read};
@@ -48,6 +47,7 @@ use libthyla_rs::{
     t_close, t_mount, t_open, t_putstr, t_walk_create, t_walk_open, T_MREPL, T_OPATH, T_OREAD,
     T_WALK_CREATE_DMDIR, T_WALK_OPEN_FROM_ROOT,
 };
+use libutopia::invocation::{self, What};
 use libutopia::repl::Repl;
 use libutopia::{ansi, palette, GLYPH};
 
@@ -81,11 +81,6 @@ fn print_banner() {
     else { t_putstr(&banner); }
 }
 
-/// #94-B-b: parse "--consctl-fd N" from argv -> the inherited consctl fd, or -1
-/// if absent/malformed. login forwards its inherited /dev/consctl fd to ut via
-/// `Command::inherit_fd` (so it lands at ut's fd 3) and passes its number here.
-/// A bare-spawned ut (the boot check) is given no such arg -> -1 -> ut runs
-/// unchanged. N is parsed generically (always 3 in the trusted login->ut chain).
 // H-1c: read the renderer's tier advertisement off the ungated /dev/beacon
 // leaf (`beacon <tier>\n`; ARCH 23.5.4). Returns the tier word, or None on
 // an open/read failure / a missing token (both mean: leave /env/BEACON
@@ -164,105 +159,24 @@ fn argb_rgb(v: u32) -> palette::Rgb {
     palette::Rgb::new((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 
-fn parse_consctl_fd() -> i64 {
-    let mut it = env::args().operands();
-    while let Some(a) = it.next() {
-        if a == b"--consctl-fd" {
-            // Lower bound 3: a consctl fd is ALWAYS an inherited slot past the 3
-            // stdio fds (the trusted chain hands it at fd 3), so 0/1/2 is never
-            // valid. Rejecting them keeps a stray `--consctl-fd 1` from writing
-            // the mode string to a stdio fd as raw bytes + a FALSE `ut: consctl
-            // ok` witness (audit F3); a value below the stdio range is malformed.
-            return match it.next().and_then(parse_u64) {
-                Some(v) if (3..=i64::MAX as u64).contains(&v) => v as i64,
-                _ => -1,
-            };
-        }
-    }
-    -1
-}
-
-/// #113: parse "--home PATH" from argv -> the session user's home directory, or
-/// None if absent. login forwards it (`--home /home/<user>`) because there is no
-/// kernel envp to carry $HOME; a bare-spawned `ut` (the boot check) is given no
-/// such arg -> None -> the shell runs at "/" unchanged.
-fn parse_home_arg() -> Option<String> {
-    let mut it = env::args().operands();
-    while let Some(a) = it.next() {
-        if a == b"--home" {
-            return it
-                .next()
-                .and_then(|p| core::str::from_utf8(p).ok())
-                .map(String::from);
-        }
-    }
-    None
-}
-
-fn parse_u64(s: &[u8]) -> Option<u64> {
-    if s.is_empty() {
-        return None;
-    }
-    let mut v: u64 = 0;
-    for &c in s {
-        if !c.is_ascii_digit() {
-            return None;
-        }
-        v = v.checked_mul(10)?.checked_add((c - b'0') as u64)?;
-    }
-    Some(v)
-}
-
-/// D2: parse argv for a script-file operand -- the first operand that is not a
-/// recognized flag (`--consctl-fd N` / `--home PATH`, whose values are
-/// skipped). Returns `(script_path, script_args)` for `ut SCRIPT [args...]`, or
-/// `None` for an interactive session (login spawns `ut` with only flags; the
-/// bare-spawn boot check has no operands). A `#!/bin/ut` shebang spawn invokes
-/// `ut <script> <args...>` with no flags, so the script is the first operand.
-fn parse_script() -> Option<(String, Vec<String>)> {
-    let mut it = env::args().operands();
-    while let Some(a) = it.next() {
-        match a {
-            b"--consctl-fd" | b"--home" => {
-                // A flag that takes a value; skip the value too.
-                let _ = it.next();
-            }
-            _ => {
-                let path = String::from(core::str::from_utf8(a).ok()?);
-                let mut args: Vec<String> = Vec::new();
-                while let Some(rest) = it.next() {
-                    if let Ok(s) = core::str::from_utf8(rest) {
-                        args.push(String::from(s));
-                    }
-                }
-                return Some((path, args));
-            }
-        }
-    }
-    None
-}
-
 /// D2: run a script file non-interactively then return its exit status. Reads
 /// the whole file, builds a fresh `Repl` in script mode, and evaluates it. A
 /// child command inherits the console if one is held (a shebang-spawned `ut`
 /// inherits its parent shell's fd 1/2). An unreadable script is a 127 (the
 /// shell "command not found" convention).
-fn run_script_file(path: &str, args: &[String]) -> i64 {
+fn run_script_file(path: &str, args: &[String], home: Option<String>) -> i64 {
+    let mut repl = Repl::new();
+    repl.set_stdio_inherit(io::stdout_is_live());
     let src = match read_file(path) {
         Some(s) => s,
         None => {
-            let mut m = String::from("ut: cannot open script: ");
-            m.push_str(path);
-            m.push('\n');
-            t_putstr(&m);
+            repl.env().emit_err(&alloc::format!("ut: cannot open script: {}\n", path));
             return 127;
         }
     };
-    let mut repl = Repl::new();
-    repl.set_stdio_inherit(io::stdout_is_live());
     // A direct `ut --home <path> script.ut` honors --home; a shebang spawn
     // passes none, leaving $home unset (fine for a script).
-    if let Some(home) = parse_home_arg() {
+    if let Some(home) = home {
         repl.set_home(home);
     }
     repl.run_script(path, args, &src) as i64
@@ -322,18 +236,24 @@ fn bind_user_tmp(home: &str) {
 
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
-    // D2: `ut SCRIPT [args...]` -- non-interactive script execution. A script
-    // path operand (the first non-flag arg; e.g. from a `#!/bin/ut` shebang
-    // spawn, or a direct `ut prog.ut`) runs the file then exits with its
-    // status -- and prints NO version banner (a script is not an interactive
-    // session). login spawns `ut` with only flags -> no script -> the
-    // interactive REPL below; the bare-spawn boot check has no operands ->
-    // also interactive (and still prints the banner).
-    if let Some((path, args)) = parse_script() {
-        return run_script_file(&path, &args);
-    }
-
-    print_banner();
+    let started = match invocation::parse(env::args().operands()) {
+        Ok(i) => i,
+        Err(why) => {
+            libthyla_rs::eprintln!("ut: {}", why);
+            return 2;
+        }
+    };
+    // D2: a script (a `#!/bin/ut` line's, or `ut prog.ut`) runs and is the end, without the
+    // banner. A program that a host starts this shell for (`--run`) is run behind the
+    // terminal's setup below, as the first command of a session would be.
+    let program = match started.what {
+        What::Script { path, args } => return run_script_file(&path, &args, started.home),
+        What::Run(words) => Some(words),
+        What::Session => {
+            print_banner();
+            None
+        }
+    };
 
     let mut repl = Repl::new();
     // Before --home (which overrides it) and before the first prompt reports
@@ -370,7 +290,9 @@ pub extern "C" fn rs_main() -> i64 {
     // dance detects nothing and the #94-B-b consctl path below is unchanged.
     let jc = repl.init_pts_session();
     if jc {
-        if repl.console_apply_default() {
+        // What is typed before a program is up is that program's, so its mode comes first.
+        let set = if program.is_some() { repl.lend_terminal() } else { repl.console_apply_default() };
+        if set {
             t_putstr("ut: pts session ok (job control active)\n");
         } else {
             t_putstr("ut: pts session (ldisc mode-set rejected)\n");
@@ -422,7 +344,7 @@ pub extern "C" fn rs_main() -> i64 {
     // inherited-fd consctl reach extends to a user-identity shell (the #94-B end
     // of the gate drop; the hard regression is the kernel `devdev.cons_gate`
     // test). The fd is held on the Repl for LS-7's foreground-child mode dance.
-    // A bare-spawned `ut` parses -1 and runs unchanged. A pts-hosted `ut` is
+    // A bare-spawned `ut` has none and runs unchanged. A pts-hosted `ut` is
     // never given --consctl-fd; the !jc gate keeps a stray one from clobbering
     // the dance's pts ctl.
     // H-2 F10: the per-prompt tier re-read's session state (armed by the
@@ -430,9 +352,8 @@ pub extern "C" fn rs_main() -> i64 {
     // console session that owns the advertisement chain).
     let mut beacon_tier: Option<&'static str> = None;
     let mut beacon_console = false;
-    let consctl_fd = parse_consctl_fd();
-    if !jc && consctl_fd >= 0 {
-        repl.set_consctl_fd(consctl_fd as i32);
+    if let Some(fd) = started.consctl_fd.filter(|_| !jc) {
+        repl.set_consctl_fd(fd);
         if repl.console_apply_default() {
             t_putstr("ut: consctl ok (console line discipline via inherited fd)\n");
         } else {
@@ -478,9 +399,18 @@ pub extern "C" fn rs_main() -> i64 {
     // prompt below already shows ~ (a ut given no --home -- the bare-spawned
     // boot check, a nested or imperium shell -- stays in the cwd it adopted
     // above). Before draw_prompt so the initial prompt reflects the home.
-    if let Some(home) = parse_home_arg() {
+    if let Some(home) = started.home {
         bind_user_tmp(&home);
         repl.set_home(home);
+    }
+
+    let mut out = io::stdout();
+    if let Some(words) = program {
+        if let Some(code) = repl.run_program(&words, &mut out) {
+            repl.lend_terminal();
+            return code as i64;
+        }
+        // It was stopped: a session goes on from here, with it as its job.
     }
 
     // #115a: install namespace-driven Tab completion for a real session -- it
@@ -499,7 +429,6 @@ pub extern "C" fn rs_main() -> i64 {
         repl.probe_imperium();
     }
 
-    let mut out = io::stdout();
     // DISPLAY-MODES.md section 3.4: learn the terminal width so the line editor
     // wraps at the real column count. Session-only (same live-stdout gate as
     // open_notes / install_completion): reads the pts ctl winsize on a pts, else
@@ -649,6 +578,6 @@ pub extern "C" fn rs_main() -> i64 {
         }
     };
 
-    repl.leave_terminal();
+    repl.lend_terminal();
     exit_code as i64
 }

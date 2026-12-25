@@ -1023,9 +1023,9 @@ Two userspace pieces, ZERO expected kernel bytes:
 clone mint) → decode `N` from the fstat qid (the documented ptsname
 contract) → set the pts winsize (the size of the terminal it runs in; 80×24
 when that is not known) → spawn the
-hosted program (default `/bin/ut`, else argv) with the slave as fds 0/1/2
-(`Stdio::File`; the child runs the session dance itself, the pty-probe
-pattern) → pump bytes on two threads (console fd 0 → master; master → fd 1
+shell with the slave as fds 0/1/2: a session of `/bin/ut`, or for an argv
+`ut --run <argv>`, one program run by it (`Stdio::File`; the shell runs the
+session dance itself, the pty-probe pattern) → pump bytes on two threads (console fd 0 → master; master → fd 1
 — blocking reads, matching ptyfs's deliberate non-QTPOLL posture) → on the
 hosted shell's exit, the master's drain-then-EOF ends the master pump, the
 host reaps + propagates the status, and process exit (the #809 group

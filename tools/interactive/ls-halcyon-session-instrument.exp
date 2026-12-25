@@ -394,7 +394,7 @@ if {$A eq ""} { lc_fail "no leaf id in the root tile's spawn line ('$first')" }
 # after the count). Pump the serial until it is there, bounded.
 set tour ""
 set tour_deadline [expr {[clock milliseconds] + 15000}]
-while {[catch {exec grep -a {session tile leaf=.* /bin/halcyon welcome} $transcript} tour]} {
+while {[catch {exec grep -a {session tile leaf=.* /bin/ut --home /home/michael --run halcyon welcome} $transcript} tour]} {
     if {[clock milliseconds] >= $tour_deadline} { lc_fail "no welcome tile spawn line" }
     lc_within 1 {
         -re {.+} {}
@@ -403,6 +403,17 @@ while {[catch {exec grep -a {session tile leaf=.* /bin/halcyon welcome} $transcr
     }
 }
 set tour_leaf [lindex [regexp -inline {leaf=(\d+) spawned} $tour] 1]
+# Its header has the name of the program that its tag names, not of the shell that runs it.
+set named_deadline [expr {[clock milliseconds] + 15000}]
+while {[catch {exec grep -a "halcyond: header of pane $tour_leaf says halcyon\r" $transcript}]} {
+    if {[clock milliseconds] >= $named_deadline} { lc_fail "the tour's header does not say `halcyon`" }
+    lc_within 1 {
+        -re {.+} {}
+        eof { lc_fail "EOF waiting for the tour's header" }
+        timeout {}
+    }
+}
+lc_step "the tour's header has its program's name"
 set geometry_ready 0
 set geometry_deadline [expr {[clock milliseconds] + 12000}]
 while {[clock milliseconds] < $geometry_deadline} {

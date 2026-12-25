@@ -1,8 +1,9 @@
 // /bin/ptyhost -- the PTY-4 native session host (thematic candidate: `den`,
 // held per PTY-DESIGN section 10).
 //
-// The first real consumer of the pty master side: mint a pts, host a program
-// (default `/bin/ut`) on the slave as its fd 0/1/2, and pump bytes between
+// The first real consumer of the pty master side: mint a pts, host the shell
+// on the slave as its fd 0/1/2 (a session, or `ut --run` for the program that
+// the arguments name), and pump bytes between
 // the OUTER terminal (this process's own fd 0/1 -- the console when run from
 // a console `ut`, or an outer pts when nested) and the master. This is the
 // mux's core mechanism -- mint / host / pump / relay is exactly what each
@@ -117,9 +118,7 @@ fn run() -> i64 {
             }
         }
     }
-    if argv.is_empty() {
-        argv.push(String::from("/bin/ut"));
-    }
+    let argv = libhalcyon::tag::hosted(&argv, None);
 
     // 0. The Beacon tier this relay declares to the program it hosts
     //    (KAUA-TERM.md R1; H-4d): the inherited word iff this host's own

@@ -139,6 +139,11 @@ best-effort with a measured margin rather than as a guarantee.
 
 ## Caveats
 
+**ptyhost starts a shell in every case.** `ptyhost` alone hosts a session of `ut`, and
+`ptyhost PROGRAM ARG...` a `ut` that runs the program (`libhalcyon::tag::hosted`,
+[[sub-libhalcyon]]): the pts needs a session that claims it, which no program but the
+shell does.
+
 **ptyhost loses what is typed behind the hosted program's quit key.** The pump
 thread forwards outer input to the pts master as it arrives, without waiting
 for the hosted program to read it, so the bytes already in the pts when the

@@ -65,9 +65,9 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**791 owned · 37 unowned · 828 files (95% owned) · ~14573 unswept lines.**
+**792 owned · 37 unowned · 829 files (95% owned) · ~14573 unswept lines.**
 
-Excluded as harness and counted here rather than dropped: **104 files, ~53556 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
+Excluded as harness and counted here rather than dropped: **105 files, ~53851 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
 | area | owned | unowned | unswept lines |
 |---|---:|---:|---:|
@@ -118,7 +118,7 @@ Excluded as harness and counted here rather than dropped: **104 files, ~53556 li
 | usr/quarry | 1 | 0 | 0 |
 | usr/sntp | 1 | 0 | 0 |
 | usr/susp-mask-child | 1 | 0 | 0 |
-| usr/utopia | 32 | 0 | 0 |
+| usr/utopia | 33 | 0 | 0 |
 | usr/view | 4 | 0 | 0 |
 | usr/virtio-blk-rw | 1 | 0 | 0 |
 | usr/virtio-gpu | 1 | 0 | 0 |

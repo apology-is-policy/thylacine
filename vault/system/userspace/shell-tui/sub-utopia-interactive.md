@@ -6,6 +6,7 @@ parent: moc-userspace-shell-tui
 code:
   - usr/utopia/libutopia/src/line_editor.rs
   - usr/utopia/libutopia/src/repl.rs
+  - usr/utopia/libutopia/src/invocation.rs
   - usr/utopia/shell/src/clip_host.rs
   - usr/utopia/libutopia/src/completion.rs
   - usr/utopia/libutopia/src/palette.rs
@@ -400,7 +401,7 @@ of its own once it is running. A console session never moves the mode.
 
 Under job control the loop reads one byte per read: what follows an Enter is the
 command's, and bytes a shell has already read cannot be given back. A shell that leaves
-writes `CHILD_MODE` (`leave_terminal`), so a nested one such as Imperium's hands its
+writes `CHILD_MODE` (`lend_terminal`), so a nested one such as Imperium's hands its
 parent's next command a cooked terminal. A pts read that ends on a line limit is a
 known gap: a canonical read is not yet bounded to one line, and the line limit is 256
 bytes (OPEN-BUGS 2026-11-03T23:41:33Z).
@@ -422,10 +423,29 @@ interactive REPL, which suppresses it), evaluates the whole source in one
 `eval_source` multi-statement parse (after `adopt_kernel_cwd`, since a
 shebang spawn passes no `--home`), and returns the exit code (an explicit
 `exit N` wins, else the last statement's `$status`; a parse/eval error is
-reported on stderr and yields non-zero). The `ut` binary's `parse_script`
-picks the first non-flag operand as the script, and a `#!/bin/ut` spawn arrives
+reported on stderr and yields non-zero). A `#!/bin/ut` spawn arrives
 here the same way — `ut <script> <args>` with no flags — so the shell-side
 shebang ([[sub-utopia-eval]]) and script mode compose into a working `./s.ut`.
+
+**One program (`ut --run PROGRAM [ARG...]`).** The hosts of a terminal start a
+program through the shell, for only `ut` claims a pts and sets its line mode
+([[dec-2026-12-25-the-shell-runs-a-tag]]). `rs_main` does the whole setup of a
+session first (the note queue, the pts dance, the tier, `--home` with its `/tmp`),
+but for the line mode, which is a command's from the start: what is typed while the
+shell comes up is the program's, and an Enter that came raw would never end a line.
+Then `Repl::run_program` runs the words as an accepted line runs, inside an output
+zone with the command's mark. The
+words go to `eval::run_program` as they are, past the parser, past functions and
+built-ins. The program's status is the shell's, and the shell ends with it. If the
+job list is not empty afterwards the program was stopped: completion, history, the
+width and the first prompt follow, and the session is an ordinary one from there.
+`tag-tile.exp` drives it in a tile.
+
+**The command line** is read in one place, `invocation::parse`, which is pure:
+options, then a script, `--run` with its words, or nothing. What follows the operand
+belongs to it, also a word that looks like an option of the shell's; of an option
+given twice the last counts, which `libhalcyon::tag::hosted` rests on; a word that
+is no UTF-8 is refused, with status 2.
 
 ## Data structures
 
