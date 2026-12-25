@@ -20,7 +20,7 @@ design:
   - "docs/ARCHITECTURE.md section 9.3"
   - "docs/ARCHITECTURE.md section 9.3.1"
 created: 2026-08-02
-updated: 2026-12-14
+updated: 2026-12-25
 ---
 ## A refused INTID says why (2026-12-14, operator votes M84, M91)
 
@@ -33,6 +33,23 @@ rolling the claim back; a `gic_attach` or `gic_enable_irq` failure answers
 -T_E_INVAL. `SYS_IRQ_CREATE` refuses an SGI or PPI (below 32) with EINVAL before
 any of these. `handle_hw.irq_create_answers_each_cause` drives them. The
 changes to these files since 2026-09-17 (2026-10-27) were declarations only.
+
+## Poll answers for the handle (2026-12-25, `dec-2026-12-25-pollable-waits`)
+
+`kobj_irq_poll` is the KOBJ_IRQ arm of `poll`: POLLIN while a WAIT would return at once. It takes no
+count, unmasks no line and asks for `RIGHT_SIGNAL`, as WAIT does (`poll_scan_one`). A level line that
+fired stays masked until the next WAIT, so a driver polls, acknowledges the device, WAITs and polls.
+
+`kobj_irq_wake` is the one way to wake what waits on the object: its one WAIT (`rendez`) and its one
+poll call (`poll_list`). The dispatch calls it in the interrupt handler, while its pin
+(`in_dispatch`) still keeps the object, and it is the only place where a handler walks a hook list.
+So the list takes one call's hook (`poll_waiter_list_register_sole`): the walk is one wakeup long. A
+second call reads POLLERR. The sample and the hook share one hold of `rendez.lock`, the lock every
+change is made under (I-9). `rendez.lock` -> list lock -> the poller's private rendez is acyclic:
+nothing takes an interrupt object's lock under either.
+
+A poll holds a reference to the object while its hook is on, so closing the handle under it frees
+nothing. Tests: `poll.irq_handle`, `poll.irq_one_call`, `poll.irq_wakes_from_handler`.
 
 ## Purpose
 

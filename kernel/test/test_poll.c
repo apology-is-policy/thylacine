@@ -28,6 +28,7 @@
 #include <thylacine/devsrv.h>
 #include <thylacine/errno.h>
 #include <thylacine/handle.h>
+#include <thylacine/irqfwd.h>
 #include <thylacine/notes.h>
 #include <thylacine/pipe.h>
 #include <thylacine/poll.h>
@@ -44,6 +45,7 @@
 
 // V-5c-2: poll.sleep_for_waits MEASURES the sleep, so it needs the clock.
 #include "../../arch/arm64/exception.h"
+#include "../../arch/arm64/gic.h"          // gic_send_ipi
 #include "../../arch/arm64/timer.h"
 #include "../../arch/arm64/uaccess.h"
 #include <thylacine/vivarium.h>
@@ -3176,4 +3178,111 @@ void test_poll_await_yields_to_a_drainer_on_its_cpu(void) {
 // not freed -- the srv registry or the console may still name them.
 bool test_poll_owns_thread(const struct test_dying *d) {
     return d == &g_poll_slot;
+}
+
+// =============================================================================
+// Interrupt handles (ARCHITECTURE 23.3). A PCI endpoint's own states are
+// test_pci_irq.c's.
+// =============================================================================
+
+// What poll says of an interrupt handle, and that it takes nothing.
+void test_poll_irq_handle(void) {
+    struct Proc *p = make_test_proc();
+    TEST_ASSERT(p != NULL, "test proc");
+    struct KObj_IRQ *k = kobj_irq_create(IPI_IRQFWD_TEST, NULL);
+    TEST_ASSERT(k != NULL, "an interrupt object");
+    kobj_irq_ref(k);
+    hidx_t waits = handle_alloc(p, KOBJ_IRQ, RIGHT_READ | RIGHT_SIGNAL, k);
+    hidx_t looks = handle_alloc(p, KOBJ_IRQ, RIGHT_READ, k);
+    TEST_ASSERT(waits >= 0 && looks >= 0, "two handles on it");
+
+    struct pollfd one[1] = { { .fd = waits, .events = POLLIN } };
+    TEST_EXPECT_EQ(sys_poll_for_proc(p, one, 1, 0), 0L, "nothing has fired");
+    TEST_EXPECT_EQ((s64)one[0].revents, 0L, "and it says nothing");
+
+    irqfwd_test_dispatch(IPI_IRQFWD_TEST, NULL);
+    for (int i = 0; i < 2; i++) {
+        TEST_EXPECT_EQ(sys_poll_for_proc(p, one, 1, 0), 1L, "a fire is ready");
+        TEST_EXPECT_EQ((s64)one[0].revents, (s64)POLLIN, "as POLLIN, and it stays");
+    }
+    one[0].events = POLLOUT;
+    TEST_EXPECT_EQ(sys_poll_for_proc(p, one, 1, 0), 0L, "a caller that did not ask is not told");
+
+    struct pollfd right[1] = { { .fd = looks, .events = POLLIN } };
+    TEST_EXPECT_EQ(sys_poll_for_proc(p, right, 1, 0), 1L, "without WAIT's right");
+    TEST_EXPECT_EQ((s64)right[0].revents, (s64)POLLNVAL, "the handle cannot be polled");
+
+    TEST_EXPECT_EQ(kobj_irq_wait_timed(k, 1), 1u, "WAIT still has the count");
+    one[0].events = POLLIN;
+    TEST_EXPECT_EQ(sys_poll_for_proc(p, one, 1, 0), 0L, "and took it");
+    drop_test_proc(p);
+}
+
+// One poll call at a time, however often it names the handle.
+void test_poll_irq_one_call(void) {
+    struct Proc *p = make_test_proc();
+    TEST_ASSERT(p != NULL, "test proc");
+    struct KObj_IRQ *k = kobj_irq_create(IPI_IRQFWD_TEST, NULL);
+    TEST_ASSERT(k != NULL, "an interrupt object");
+    hidx_t h = handle_alloc(p, KOBJ_IRQ, RIGHT_SIGNAL, k);
+    TEST_ASSERT(h >= 0, "its handle");
+
+    struct pollfd twice[2] = { { .fd = h, .events = POLLIN }, { .fd = h, .events = POLLIN } };
+    TEST_EXPECT_EQ(sys_poll_for_proc(p, twice, 2, 10), 0L, "a handle named twice waits its time");
+    TEST_ASSERT(twice[0].revents == 0 && twice[1].revents == 0, "and is refused in neither place");
+    TEST_ASSERT(poll_waiter_list_empty(&k->poll_list), "and leaves no hook");
+
+    struct Rendez r;
+    struct poll_waiter other;
+    rendez_init(&r);
+    poll_waiter_init(&other, &r);
+    TEST_EXPECT_EQ((s64)kobj_irq_poll(k, POLLIN, &other), 0L, "another call's hook goes on");
+    TEST_ASSERT(other.list == &k->poll_list, "the handle's list has it");
+    s64 rc = sys_poll_for_proc(p, twice, 2, 1000);
+    s16 r0 = twice[0].revents, r1 = twice[1].revents;
+    irqfwd_test_dispatch(IPI_IRQFWD_TEST, NULL);
+    bool flagged = other.ready;
+    poll_waiter_list_unregister(&other);
+    TEST_EXPECT_EQ(rc, 2L, "a second call is answered at once");
+    TEST_ASSERT(r0 == POLLERR && r1 == POLLERR, "with POLLERR");
+    TEST_ASSERT(flagged, "and the first keeps its wake");
+    TEST_EXPECT_EQ(sys_poll_for_proc(p, twice, 1, 1000), 1L, "with that hook gone the handle polls again");
+    TEST_EXPECT_EQ((s64)twice[0].revents, (s64)POLLIN, "and has the fire");
+    drop_test_proc(p);
+}
+
+// The wake runs in the interrupt handler: a real SGI ends a poll that has no end.
+// The handle is closed under it as well: the poll's own reference keeps the object.
+void test_poll_irq_wakes_from_handler(void) {
+    struct Proc *p = make_test_proc();
+    TEST_ASSERT(p != NULL, "test proc");
+    u64 live = kobj_irq_live_count();
+    struct KObj_IRQ *k = kobj_irq_create(IPI_IRQFWD_TEST, NULL);
+    TEST_ASSERT(k != NULL, "an interrupt object");
+    hidx_t h = handle_alloc(p, KOBJ_IRQ, RIGHT_SIGNAL, k);
+    TEST_ASSERT(h >= 0, "its handle");
+
+    for (int closed = 0; closed < 2; closed++) {
+        g_pollee_proc  = p;
+        g_pollee_fd    = h;
+        g_poll_revents = 0;
+        __atomic_store_n(&g_poll_result, -999, __ATOMIC_RELEASE);
+        TEST_ASSERT(test_dying_start(&g_poll_slot, consumer_poll_forever_entry, NULL,
+                                     /*dead_now=*/false), "start the poller");
+        TEST_YIELD_UNTIL(test_dying_parked(&g_poll_slot));
+        TEST_ASSERT(!poll_waiter_list_empty(&k->poll_list), "its hook is on the handle");
+        if (closed) {
+            TEST_EXPECT_EQ(handle_close(p, h), 0, "the handle is closed under the poll");
+            TEST_EXPECT_EQ(kobj_irq_live_count(), live + 1, "which keeps the object");
+        }
+        TEST_ASSERT(gic_send_ipi(smp_cpu_idx_self(), IPI_IRQFWD_TEST), "fire");
+        TEST_YIELD_UNTIL(__atomic_load_n(&g_poll_result, __ATOMIC_ACQUIRE) != -999);
+        TEST_EXPECT_EQ(g_poll_result, 1L, "the poll ended");
+        TEST_EXPECT_EQ((s64)g_poll_revents, (s64)(closed ? POLLNVAL : POLLIN),
+                       "with the fire, or with the handle gone");
+        TEST_ASSERT(poll_reap(), "the poller returned and was reaped");
+        if (!closed) TEST_ASSERT(kobj_irq_wait_timed(k, 1) >= 1, "WAIT takes the count");
+    }
+    TEST_EXPECT_EQ(kobj_irq_live_count(), live, "the poll's reference was the last");
+    drop_test_proc(p);
 }

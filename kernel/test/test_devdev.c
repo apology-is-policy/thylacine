@@ -836,3 +836,49 @@ void test_devdev_unborn_child_runs_close(void) {
     cons_test_echo_capture(false);
     cons_test_reset();
 }
+
+// /dev/seat opens for the seat service alone, and polls for it alone: a thread of a
+// service Proc on one side, this thread, which is kproc's, on the other.
+#include <thylacine/sched.h>
+#include <thylacine/seat.h>
+static struct Spoor *g_seat_leaf, *g_seat_opened;
+static short g_seat_polled;
+static volatile bool g_seat_opener_exited;
+static void seat_opener(void *arg) {
+    (void)arg;
+    g_seat_opened = devdev.open(g_seat_leaf, 0);
+    g_seat_polled = g_seat_opened ? devdev.poll(g_seat_opened, POLLIN, NULL) : POLLNVAL;
+    test_kthread_park_terminal(&g_seat_opener_exited);
+}
+void test_devdev_seat_gate(void) {
+    struct Spoor *leaf = walk_to("seat");
+    TEST_ASSERT(leaf != NULL, "walk /dev/seat resolves the name");
+    u8 b[4];
+    TEST_ASSERT(devdev.open(leaf, 0) == NULL, "open refused to anyone else");
+    TEST_ASSERT(devdev.poll(leaf, POLLIN, NULL) == POLLNVAL, "and so is a poll without an open");
+    TEST_EXPECT_EQ(devdev.read(leaf, b, 4, 0), -1L, "nothing to read");
+    TEST_EXPECT_EQ(devdev.write(leaf, "x", 1, 0), -1L, "nothing to write");
+    struct t_stat st;
+    TEST_ASSERT(devdev.stat_native(leaf, &st) == 0 && (st.mode & 0777u) == 0600u, "and its mode says so");
+
+    proc_test_seat_reset();
+    struct Proc *service = proc_alloc();
+    TEST_ASSERT(service != NULL, "a service Proc");
+    service->state = PROC_STATE_ALIVE;
+    g_seat_leaf = leaf; g_seat_opened = NULL; g_seat_polled = -1; g_seat_opener_exited = false;
+    bool bound = proc_set_seat_service(service) == 0;
+    struct Thread *t = bound ? test_kthread_create_for(service, seat_opener, NULL) : NULL;
+    if (t) {
+        ready(t);
+        TEST_KTHREAD_JOIN(t, &g_seat_opener_exited);
+    }
+    short outsider = devdev.poll(leaf, POLLIN, NULL);
+    proc_test_seat_reset();
+    service->state = PROC_STATE_ZOMBIE;
+    proc_free(service);
+    TEST_ASSERT(bound && t != NULL, "bound, with a thread of its own");
+    TEST_ASSERT(g_seat_opened != NULL, "the service opens it");
+    TEST_ASSERT((g_seat_polled & POLLNVAL) == 0, "and polls it");
+    TEST_ASSERT(outsider == POLLNVAL, "an outsider cannot poll what the service opened");
+    spoor_unref(leaf);
+}

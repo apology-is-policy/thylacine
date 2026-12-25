@@ -103,6 +103,18 @@ availability loss only if TCB processes hang. `proc_test_seat_expire`
 (KERNEL_TESTS only) zeroes the deadline so the suite can reach the three expiry
 arms without waiting out wall clock. See [[abi-trusted-seat]] and [[sub-lictor]].
 
+## The seat says when it has news (2026-12-25, `dec-2026-12-25-pollable-waits`)
+
+`proc_seat_poll` serves `/dev/seat` for the seat service. The news is a comparison and not a flag:
+`g_seat.told` keeps what the service's last status and SEAT_CLIENT replies said, and the file is
+ready while the seat differs from it, or its timed phase is past the deadline (which only the next
+call applies). So a change that forgot to announce itself is still found by the next poll, and one
+the service made and was answered is no news. Every change of the phase, the deadline, the
+generation, the frame, the mask or the compositor calls `seat_moved_locked`, which owes a walk of the
+watchers to the table lock's release (`proc_wake_or_owe`). In a timed phase the poll names the
+deadline as its due time, since nothing in the kernel runs a timer for it. The list stands beside
+`g_seat`, which a new service zeroes. Test: `cons.graphical_seat_poll`.
+
 ## Purpose
 
 A `Proc` is the unit of isolation: one address space, one Territory, one

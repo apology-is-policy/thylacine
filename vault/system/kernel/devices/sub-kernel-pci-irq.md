@@ -14,7 +14,7 @@ locks: [lock-pci-irq-domain, lock-rendez, lock-pci-config]
 abis: [abi-pci-irq]
 design: ["docs/PCI-INTERRUPTS-DESIGN.md"]
 created: 2026-09-17
-updated: 2026-09-17
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -29,6 +29,13 @@ COMPLETE re-arms only after acknowledgement. WAIT never re-arms and replays the
 current ticket until completion, so copy-out failure cannot strand a source.
 DISABLE is terminal. Raw IRQ creation rejects DTB-routed PCI lines even when no
 endpoint exists. The endpoint is the PCI source kind of non-transferable KObj_IRQ.
+
+`poll` answers for an endpoint too (2026-12-25): POLLIN for a ticket WAIT would return now, POLLERR
+for a faulted endpoint, POLLHUP for a revoked one (`pci_irq_ready_locked`, under `rendez.lock`). It
+spends no ticket and arms nothing. A ticket held back by `not_before` names that time
+(`poll_waiter_due`), because nothing signals when it falls due; WAIT sleeps to the same time. Every
+place that woke WAIT now calls `kobj_irq_wake`, which wakes the poll as well. Test: `pci.irq_poll`,
+and `pci.msix_failures` for the fault.
 
 ## Mechanism
 

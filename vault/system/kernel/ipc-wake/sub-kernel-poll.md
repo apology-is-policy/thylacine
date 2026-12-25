@@ -9,7 +9,7 @@ guarded-by: [inv-i9]
 validated-by: [spec-poll, spec-poll-walk, spec-poll-owed, spec-poll-defer, spec-tsleep, gate-smp]
 locks: [lock-poll-list, lock-rendez, lock-wait, lock-timerwait]
 created: 2026-08-01
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -32,6 +32,20 @@ under the process table lock begin at its release, walks reached under a 9P
 client's lock are deferred past it (Concurrency below).
 
 ## Contract
+
+- **Interrupt handles** (2026-12-25, `dec-2026-12-25-pollable-waits`): `KOBJ_IRQ` goes to
+  `kobj_irq_poll`, with `RIGHT_SIGNAL` or POLLNVAL. Its list is walked by an interrupt handler, so it
+  takes one call's hook: `poll_waiter_list_register_sole` lists `pw` only on an empty list, answers
+  true for a second hook of the same call (the Rendez names the call) and false for another call's,
+  which `kobj_irq_poll` reports as POLLERR. One hook is less than a batch, so that walk never parks a
+  bookmark. No other list is walked by a handler.
+- **Readiness that falls due** (same decision): a `.poll` that finds a time instead of an event calls
+  `poll_waiter_due(pw, ns)`. The park ends at the earliest of the due times of the pass
+  (`poll_first_due`), the retry timer and the call's deadline. Its end is a wake like the retry
+  timer's: the next pass samples, and only the clock says that the call timed out. A due time is
+  cleared with its hook, so a time that no longer holds bounds no later park. The contract on the
+  object: name the time only while it is ahead and the object is not ready, and walk the list when it
+  moves. `/dev/seat` and a PCI interrupt endpoint use it. `specs/poll_due.tla` is owed.
 
 - `sys_poll_for_proc(p, kfds, nfds, timeout_ms)` → count of pollfds
   with `revents != 0`, or -1 (bad args). `timeout_ms < 0` blocks

@@ -1295,6 +1295,7 @@ void test_cons_graphical_seat_renew(void);
 void test_cons_graphical_seat_episode_medium(void);
 void test_cons_graphical_seat_service_death(void);
 void test_cons_graphical_seat_service_death_grant(void);
+void test_cons_graphical_seat_poll(void);
 void test_cons_episode_relinquish_ends(void);
 void test_cons_episode_trusted_death_ends(void);
 void test_cons_episode_saved_owner_death(void);
@@ -1510,6 +1511,7 @@ void test_devdev_winsize_leaf(void);             // #55
 void test_devdev_fd_devclass(void);              // H-1 (SYS_FD_DEVCLASS)
 void test_devdev_beacon_leaf(void);              // H-1 audit F1 (/dev/beacon)
 void test_devdev_renderer_gate(void);            // G-4
+void test_devdev_seat_gate(void);
 void test_devdev_drain_opath_clone_no_disarm(void); // H9 (spoor_clone COPEN strip)
 void test_devdev_drain_walk_off_opened_dev_no_disarm(void); // the unprivileged route to H9
 void test_devdev_unborn_child_runs_close(void);       // shed r4 F1 / H6
@@ -1894,6 +1896,7 @@ void test_pci_walk_caps_shm(void);
 void test_pci_irq_shared_tickets(void);
 void test_pci_intx_recovery(void);
 void test_pci_intx_close_dispatch(void);
+void test_pci_irq_poll(void);
 void test_pci_msi_allocator(void);
 void test_pci_restart_placement(void);
 void test_pci_msix_rng(void);
@@ -2657,6 +2660,9 @@ void test_mycelium_exit_ends_offers_before_it_is_seen(void);
 void test_mycelium_one_winner(void);
 void test_mycelium_system_calls(void);
 void test_poll_ready_immediately_pollin(void);
+void test_poll_irq_handle(void);
+void test_poll_irq_one_call(void);
+void test_poll_irq_wakes_from_handler(void);
 void test_poll_ready_immediately_pollout(void);
 void test_poll_timeout_zero_not_ready(void);
 void test_poll_timeout_positive_fires(void);

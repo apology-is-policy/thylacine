@@ -71,7 +71,7 @@ hazards: [haz-driver-panic-dos]
 abis: [abi-trusted-seat, abi-native-nonblock]
 design: ["docs/GRAPHICAL-SAK-OWNERSHIP.md", "docs/GRAPHICAL-SAK-PORTABILITY.md", "docs/HALCYON-TRUSTED-EPISODE.md", "docs/COMPOSITOR-SUPERVISION.md"]
 created: 2026-09-18
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## A gone compositor is retired, then the next admitted (2026-12-15; COMPOSITOR-SUPERVISION.md section 4)
 
@@ -697,6 +697,12 @@ accepts and does not back; the lever's shot set aside; memory that cannot be
 had; a display that changes during entry or restoration; and the EDID's
 millimetres on this path. `backend/screen.rs` is in no host build, and no lever stalls one of
 Lictor's own commands.
+
+## The kernel can wake it (2026-12-25, the kernel's half only)
+
+`seat.h` has `proc_seat_poll`: `/dev/seat` is ready while SEAT_STATUS or SEAT_CLIENT would tell the
+service something new, and at a phase's deadline ([[sub-kernel-proc]]). Lictor does not use it yet:
+its serve loop still asks every 10 ms and its input thread still looks every 4 ms.
 
 ## Purpose
 

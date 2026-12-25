@@ -2577,10 +2577,23 @@ static struct {
     u8 keys[256];
     u32 key_head, key_len;
     u8 held[256];
+    struct seat_view {
+        u64 generation, sequence, client;
+        u32 phase, masked;
+    } told;   // what the service was last told (seat_told_locked, SEAT_CLIENT)
 } g_seat;
+
+// The polls of /dev/seat. Beside g_seat, which a new service zeroes.
+static struct poll_waiter_list g_seat_watchers = POLL_WAITER_LIST_INIT;
+static struct poll_owed        g_seat_news = { .list = &g_seat_watchers };
 
 static void proc_seat_fail_locked(void);
 
+// The phase, its deadline, the generation, the frame, the mask or the compositor
+// has changed. The walk begins when the table lock is released.
+static void seat_moved_locked(void) {
+    proc_wake_or_owe(&g_seat_news);
+}
 
 void proc_set_console_owner(struct Proc *p) {
     irq_state_t s = proc_table_lock_acquire();
@@ -3035,6 +3048,7 @@ static bool proc_console_sak_from(struct Proc *seat, u64 generation) {
     if (seat) {
         g_seat.phase = begin ? SEAT_EXCLUSIVE : SEAT_FAILED;
         g_seat.deadline = timer_now_ns() + 90000000000ull;
+        seat_moved_locked();
     }
     proc_table_lock_release(s);
 
@@ -3433,6 +3447,7 @@ int proc_set_seat_client(struct Proc *p) {
     int rc = -1;
     if (p && g_seat.service && !g_seat.client && g_seat.phase == SEAT_NORMAL) {
         g_seat.client = p;
+        seat_moved_locked();
         __atomic_fetch_or(&p->proc_flags, PROC_FLAG_SEAT_CLIENT, __ATOMIC_RELEASE);
         rc = 0;
     }
@@ -3451,6 +3466,7 @@ static void proc_seat_fail_locked(void) {
     cap_cancel_imperium_pending(g_seat.grant_stripes, g_seat.grant_session);
     g_seat.grant_stripes = g_seat.grant_session = 0;
     g_seat.phase = SEAT_FAILED;
+    seat_moved_locked();
     seat_zero(g_seat.keys, sizeof(g_seat.keys));
     g_seat.key_head = g_seat.key_len = 0;
     seat_zero(g_seat.frame, sizeof(g_seat.frame));
@@ -3478,6 +3494,39 @@ static u32 seat_episode_medium_locked(void) {
     return g_seat.phase == SEAT_EXCLUSIVE ? SEAT_MEDIUM_GRAPHICAL : SEAT_MEDIUM_SERIAL;
 }
 
+static u64 seat_client_locked(void) {
+    struct Proc *client = g_seat.client;
+    return client && client->state == PROC_STATE_ALIVE ? client->stripes : 0;
+}
+
+// A phase that ends at g_seat.deadline. The kernel applies the end at the next call.
+static bool seat_phase_timed_locked(void) {
+    return g_seat.phase != SEAT_NORMAL && g_seat.phase != SEAT_FAILED;
+}
+
+// Compared and not flagged: a change that forgot to say so is still news to the
+// next poll, and one the service made and was answered is none.
+static bool seat_news_locked(u64 now) {
+    const struct seat_view *t = &g_seat.told;
+    return t->generation != g_seat.generation || t->phase != g_seat.phase ||
+           t->sequence != g_seat.frame_sequence || t->masked != g_seat.masked_len ||
+           t->client != seat_client_locked() ||
+           (seat_phase_timed_locked() && now >= g_seat.deadline);
+}
+
+short proc_seat_poll(struct Proc *p, short events, struct poll_waiter *pw) {
+    irq_state_t lock = proc_table_lock_acquire();
+    if (!p || g_seat.service != p) {
+        proc_table_lock_release(lock);
+        return POLLNVAL;
+    }
+    bool news = seat_news_locked(timer_now_ns());
+    if (!news && seat_phase_timed_locked()) poll_waiter_due(pw, g_seat.deadline);
+    if (pw) poll_waiter_list_register(&g_seat_watchers, pw);
+    proc_table_lock_release(lock);
+    return (short)(news ? events & POLLIN : 0);
+}
+
 static bool seat_attention_held(void) {
     bool ctrl = g_seat.held[SEAT_KEY_LEFTCTRL] || g_seat.held[SEAT_KEY_RIGHTCTRL];
     bool alt  = g_seat.held[SEAT_KEY_LEFTALT]  || g_seat.held[SEAT_KEY_RIGHTALT];
@@ -3493,15 +3542,11 @@ int proc_seat_op(struct Proc *p, u32 op, struct seat_message *m) {
     int rc = -1;
     u64 now = timer_now_ns();
     if (!service && !corvus) goto done;
-    if (g_seat.phase != SEAT_NORMAL && g_seat.phase != SEAT_FAILED && now >= g_seat.deadline)
-        proc_seat_fail_locked();
+    if (seat_phase_timed_locked() && now >= g_seat.deadline) proc_seat_fail_locked();
     if (op == SEAT_CLIENT && service) {
-        struct Proc *client = g_seat.client;
         seat_zero(m, sizeof(*m));
-        if (client && client->state == PROC_STATE_ALIVE) {
-            m->sequence = client->stripes;
-            m->code = (u32)client->pid;
-        }
+        m->sequence = g_seat.told.client = seat_client_locked();
+        if (m->sequence) m->code = (u32)g_seat.client->pid;
         rc = 0; goto done;
     }
     if (op == SEAT_QUERY && corvus) { rc = 0; goto status; }
@@ -3521,6 +3566,7 @@ int proc_seat_op(struct Proc *p, u32 op, struct seat_message *m) {
             seat_zero(g_seat.keys, sizeof(g_seat.keys));
             g_seat.deadline = now + SEAT_QUIESCE_NS;
             g_seat.quiesce_limit = now + SEAT_QUIESCE_LIMIT_NS;
+            seat_moved_locked();
         } else if (g_seat.phase == SEAT_EXCLUSIVE && m->value == 1 &&
                 g_seat.frame_sequence != 0 && g_seat.visible_sequence == g_seat.frame_sequence) {
             if (m->length > sizeof(g_seat.keys) - g_seat.key_len) {
@@ -3560,6 +3606,7 @@ int proc_seat_op(struct Proc *p, u32 op, struct seat_message *m) {
             proc_seat_fail_locked(); goto done;
         }
         g_seat.phase = SEAT_NORMAL;
+        seat_moved_locked();
         if (failed) seat_retire_generation_locked();
         g_seat.grant_stripes = g_seat.grant_session = 0;
         g_seat.masked_len = 0;
@@ -3579,6 +3626,7 @@ int proc_seat_op(struct Proc *p, u32 op, struct seat_message *m) {
         seat_copy(g_seat.frame, m->data, m->length);
         g_seat.frame_len = m->length;
         g_seat.frame_sequence++;
+        seat_moved_locked();
         // Never apply queued keystrokes to changed authorization content.
         seat_zero(g_seat.keys, sizeof(g_seat.keys));
         g_seat.key_head = g_seat.key_len = 0;
@@ -3586,6 +3634,7 @@ int proc_seat_op(struct Proc *p, u32 op, struct seat_message *m) {
     }
     if (op == SEAT_MASK && corvus && g_seat.phase == SEAT_EXCLUSIVE && m->value <= 256) {
         g_seat.masked_len = m->value;
+        seat_moved_locked();
         rc = 0; goto status;
     }
     if (op == SEAT_GRANT && corvus && g_seat.phase == SEAT_EXCLUSIVE &&
@@ -3631,6 +3680,10 @@ status:
     if (service) {
         m->length = g_seat.frame_len;
         seat_copy(m->data, g_seat.frame, g_seat.frame_len);
+        g_seat.told.generation = m->generation;
+        g_seat.told.sequence   = m->sequence;
+        g_seat.told.phase      = m->phase;
+        g_seat.told.masked     = g_seat.masked_len;
     }
 done:
     proc_table_lock_release(lock);
@@ -3658,6 +3711,7 @@ int proc_console_episode(struct Proc *p, u32 op) {
                 if (g_seat.phase == SEAT_EXCLUSIVE) {
                     g_seat.phase = SEAT_RESTORING;
                     g_seat.deadline = timer_now_ns() + 5000000000ull;
+                    seat_moved_locked();
                     seat_zero(g_seat.keys, sizeof(g_seat.keys));
                     g_seat.key_head = g_seat.key_len = 0;
                 }
@@ -4929,6 +4983,7 @@ static void proc_become_zombie_locked(struct Proc *p, int status, int sig,
     if (g_seat.client == p) {
         if (g_seat.phase != SEAT_NORMAL) proc_seat_fail_locked();
         g_seat.client = NULL;
+        seat_moved_locked();
     }
     // The service is the seat's only owner, and nothing replaces it: warden
     // leaves a persistent service unsupervised once it is READY. A seat left

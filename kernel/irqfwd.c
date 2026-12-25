@@ -185,7 +185,7 @@ static void kobj_irq_dispatch(u32 intid, void *arg) {
     spin_unlock(&k->rendez.lock);
     spin_unlock_irqrestore(&g_intid_lock, ds);
     __atomic_fetch_add(&g_irq_total_fires, 1u, __ATOMIC_RELAXED);
-    wakeup(&k->rendez);
+    kobj_irq_wake(k);
     irq_state_t rs = spin_lock_irqsave(&k->rendez.lock);
     k->in_dispatch--; // Last touch; destructor drains under the same lock.
     spin_unlock_irqrestore(&k->rendez.lock, rs);
@@ -229,6 +229,7 @@ struct KObj_IRQ *kobj_irq_create(u32 intid, int *err) {
     k->intid         = intid;
     k->ref           = 1;
     rendez_init(&k->rendez);
+    poll_waiter_list_init(&k->poll_list);
     k->pending_count = 0;
 
     // F-A1: derive the SPI trigger from the DTB (I-15) rather than forcing
@@ -350,6 +351,31 @@ void kobj_irq_destroy(struct KObj_IRQ *k) {
 // =============================================================================
 // Wait.
 // =============================================================================
+
+void kobj_irq_wake(struct KObj_IRQ *k) {
+    wakeup(&k->rendez);
+    poll_waiter_list_wake(&k->poll_list);
+}
+
+// The sample and the hook share one hold of the lock every change is made under,
+// so a fire is either seen here or walks a list the hook is on (I-9). The lock
+// order rendez.lock -> list -> the poller's own rendez has no way back: nothing
+// takes an interrupt object's lock under either.
+short kobj_irq_poll(struct KObj_IRQ *k, short events, struct poll_waiter *pw) {
+    if (!k) return POLLNVAL;
+    if (k->magic != KOBJ_IRQ_MAGIC)
+        extinction("kobj_irq_poll of corrupted KObj_IRQ");
+
+    irq_state_t s = spin_lock_irqsave(&k->rendez.lock);
+    short ready = k->pci ? pci_irq_ready_locked(k, pw)
+                         : (short)(k->pending_count ? POLLIN : 0);
+    if (pw && !poll_waiter_list_register_sole(&k->poll_list, pw)) ready |= POLLERR;
+    spin_unlock_irqrestore(&k->rendez.lock, s);
+
+    // As in WAIT: the thread that serves an interrupt is latency-critical.
+    if (pw) sched_mark_interactive(current_thread());
+    return (short)(ready & (events | POLL_OUTPUT_ONLY));
+}
 
 // sleep's cond predicate. Called under k->rendez.lock by the Rendez
 // machinery; safe to read pending_count without re-locking.

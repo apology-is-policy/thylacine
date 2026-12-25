@@ -5190,3 +5190,112 @@ void test_cons_caught_note_frozen_retry_waits(void) {
 bool test_cons_owns_thread(const struct test_dying *d) {
     return d == &g_txw_slot;
 }
+
+// /dev/seat's readiness: what the service was not told yet, whoever changed it, and
+// the deadline nobody signals. `flagged` drives one change under a listed hook.
+#include <thylacine/poll.h>
+static bool seat_test_flagged(struct Proc *service, struct poll_waiter *pw, struct Rendez *r) {
+    poll_waiter_init(pw, r);
+    return proc_seat_poll(service, POLLIN, pw) == 0 && pw->list != NULL && !pw->ready;
+}
+static bool seat_test_news(struct Proc *service, struct poll_waiter *pw) {
+    bool woken = pw->ready;
+    poll_waiter_list_unregister(pw);
+    return woken && proc_seat_poll(service, POLLIN, NULL) == POLLIN;
+}
+static bool seat_test_told(struct Proc *service, u32 phase) {
+    struct seat_message m;
+    seat_zero(&m, sizeof(m));
+    return proc_seat_op(service, SEAT_STATUS, &m) == 0 && m.phase == phase &&
+           proc_seat_poll(service, POLLIN, NULL) == 0;
+}
+void test_cons_graphical_seat_poll(void) {
+    struct ep_fixture f;
+    struct Proc *service = NULL;
+    const char *err = NULL;
+    struct seat_message m;
+    struct Rendez r;
+    struct poll_waiter pw;
+    u64 generation = 0;
+    int pid = -1;
+    rendez_init(&r);
+    poll_waiter_init(&pw, &r);
+    proc_test_seat_reset();
+    bool setup = ep_setup(&f, true, true);
+    service = proc_alloc();
+#define SEAT_CHECK(test, why) do { if (!(test)) { err = why; goto cleanup; } } while (0)
+    SEAT_CHECK(setup && service, "seat fixture");
+    service->state = PROC_STATE_ALIVE;
+    SEAT_CHECK(proc_seat_poll(service, POLLIN, NULL) == POLLNVAL, "no service, nobody polls");
+    SEAT_CHECK(proc_set_seat_service(service) == 0, "bind the service");
+    SEAT_CHECK(proc_seat_poll(f.owner, POLLIN, &pw) == POLLNVAL && pw.list == NULL &&
+               proc_seat_poll(f.trusted, POLLIN, NULL) == POLLNVAL && proc_seat_poll(NULL, POLLIN, NULL) == POLLNVAL,
+               "the service alone may poll the seat, and a refusal lists no hook");
+    SEAT_CHECK(seat_test_told(service, SEAT_NORMAL), "told the status, it has no news");
+
+    // The compositor: only SEAT_CLIENT tells it.
+    SEAT_CHECK(seat_test_flagged(service, &pw, &r) && pw.due_ns == 0, "at rest nothing falls due");
+    g_epd_state = 0;
+    g_seat_child = NULL;
+    pid = rfork(RFPROC, seat_child, (void *)(long)EPD_ROLE_SEAT_CLIENT);
+    SEAT_CHECK(pid > 0, "rfork(client child)");
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_epd_state, __ATOMIC_ACQUIRE) != 0);
+    SEAT_CHECK(g_epd_state == 1, "the child bound as the compositor");
+    SEAT_CHECK(seat_test_news(service, &pw), "a compositor is news");
+    seat_zero(&m, sizeof(m));
+    SEAT_CHECK(proc_seat_op(service, SEAT_STATUS, &m) == 0 && proc_seat_poll(service, POLLIN, NULL) == POLLIN,
+               "which the status does not tell");
+    SEAT_CHECK(proc_seat_op(service, SEAT_CLIENT, &m) == 0 && m.sequence != 0 &&
+               proc_seat_poll(service, POLLIN, NULL) == 0, "and the client call does");
+    SEAT_CHECK(seat_test_flagged(service, &pw, &r), "quiet again");
+    __atomic_store_n(&g_epd_state, 2, __ATOMIC_RELEASE);
+    SEAT_CHECK(epd_reap(pid) == pid, "the compositor dies");
+    pid = -1;
+    SEAT_CHECK(seat_test_news(service, &pw), "its death is news");
+    SEAT_CHECK(proc_seat_op(service, SEAT_CLIENT, &m) == 0 && m.sequence == 0 &&
+               proc_seat_poll(service, POLLIN, NULL) == 0, "told, it is none");
+
+    // What the service did itself and was answered is no news; the deadline it set is due.
+    SEAT_CHECK(seat_test_chord(service, &generation) && seat_test_told(service, SEAT_QUIESCING), "the chord");
+    SEAT_CHECK(seat_test_flagged(service, &pw, &r) && pw.due_ns == proc_test_seat_deadline(NULL),
+               "the takeover's deadline falls due");
+    poll_waiter_list_unregister(&pw);
+    seat_zero(&m, sizeof(m));
+    m.generation = generation;
+    SEAT_CHECK(seat_test_flagged(service, &pw, &r), "quiet before the ACK");
+    SEAT_CHECK(proc_seat_op(service, SEAT_ACK, &m) == 0, "ACK");
+    SEAT_CHECK(seat_test_news(service, &pw), "the ACK answers with no status, so the episode is news");
+    SEAT_CHECK(seat_test_told(service, SEAT_EXCLUSIVE), "told");
+
+    // Corvus's three: a frame, a mask, the end.
+    SEAT_CHECK(seat_test_flagged(service, &pw, &r), "quiet before the frame");
+    seat_zero(&m, sizeof(m));
+    m.generation = generation; m.length = 1; m.data[0] = 1;
+    SEAT_CHECK(proc_seat_op(f.trusted, SEAT_FRAME, &m) == 0 && seat_test_news(service, &pw), "a frame is news");
+    SEAT_CHECK(seat_test_told(service, SEAT_EXCLUSIVE) && seat_test_flagged(service, &pw, &r), "told");
+    seat_zero(&m, sizeof(m));
+    m.generation = generation; m.value = 3;
+    SEAT_CHECK(proc_seat_op(f.trusted, SEAT_MASK, &m) == 0 && seat_test_news(service, &pw), "a mask is news");
+    SEAT_CHECK(seat_test_told(service, SEAT_EXCLUSIVE) && seat_test_flagged(service, &pw, &r), "told");
+    SEAT_CHECK(proc_console_episode(f.trusted, SYS_CONSOLE_EPISODE_END) == 0 && seat_test_news(service, &pw),
+               "the episode's end is news");
+    SEAT_CHECK(seat_test_told(service, SEAT_RESTORING), "told");
+
+    // Past the deadline the file is ready though nothing has moved the seat yet.
+    proc_test_seat_expire();
+    SEAT_CHECK(proc_seat_poll(service, POLLIN, NULL) == POLLIN, "an expired phase is news before anybody asks");
+    SEAT_CHECK(seat_test_told(service, SEAT_FAILED), "the status applies it");
+    SEAT_CHECK(seat_test_flagged(service, &pw, &r) && pw.due_ns == 0, "a failed seat has no deadline");
+    poll_waiter_list_unregister(&pw);
+    SEAT_CHECK(seat_test_recover(service, generation) && proc_seat_poll(service, POLLIN, NULL) == 0,
+               "recovered and answered");
+cleanup:
+    poll_waiter_list_unregister(&pw);
+    if (pid > 0) { __atomic_store_n(&g_epd_state, 2, __ATOMIC_RELEASE); (void)epd_reap(pid); }
+    (void)proc_test_serial_sak(1);
+    proc_test_seat_reset();
+    ep_teardown(&f);
+    if (service) { service->state = PROC_STATE_ZOMBIE; proc_free(service); }
+    TEST_ASSERT(err == NULL, err ? err : "seat readiness");
+#undef SEAT_CHECK
+}

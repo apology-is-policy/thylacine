@@ -345,6 +345,8 @@ void test_pci_msix_failures(void) {
         struct pci_irq_info ai, bi;
         FAULT_CHECK(!pci_irq_get_info(a, &ai) && !pci_irq_get_info(b, &bi) &&
             ai.state == PCI_IRQ_FAULT && bi.state == PCI_IRQ_FAULT, "all function vectors fault together");
+        FAULT_CHECK(kobj_irq_poll(a, POLLIN, NULL) == POLLERR && kobj_irq_poll(b, 0, NULL) == POLLERR,
+                    "poll says of each that it has faulted, asked or not");
         ctrl = virtio_pci_cfg_read16(pci->vpd, pci->msix.cap_offset + 2);
         FAULT_CHECK(!(ctrl & PCI_MSIX_ENABLE) && (ctrl & PCI_MSIX_MASK_ALL), "failed entry mask contained by function mask");
         kobj_irq_unref(a); a = NULL; kobj_irq_unref(b); b = NULL;
@@ -494,4 +496,99 @@ cleanup_race:
     TEST_ASSERT(failure == NULL, failure ? failure : "close/dispatch race");
     TEST_EXPECT_EQ(kobj_irq_live_count(), baseline, "close race leaks no IRQ handles");
 #undef RACE_CHECK
+}
+
+// Poll over a PCI endpoint: what each state says, a ticket that falls due by the
+// clock, and a revocation that reaches a poll in progress.
+#include <thylacine/handle.h>
+#include <thylacine/poll.h>
+#include "../../arch/arm64/timer.h"
+static struct Proc *pci_poll_proc;
+static struct pollfd pci_poll_fd;
+static s64 pci_poll_rc;
+static u64 pci_poll_ns;
+static volatile bool pci_poll_exited;
+static void pci_poll_entry(void) {
+    pci_poll_rc = sys_poll_for_proc(pci_poll_proc, &pci_poll_fd, 1, 5000);
+    pci_poll_ns = timer_now_ns();
+    test_kthread_park_terminal(&pci_poll_exited);
+}
+void test_pci_irq_poll(void) {
+    u32 intid = 0;
+    TEST_ASSERT(dtb_pci_intx_route(0, 1, &intid), "test topology has PCI INTx route");
+    struct fixture f = {0};
+    struct KObj_IRQ *k = NULL;
+    struct Proc *p = NULL;
+    struct Thread *poller = NULL;
+    hidx_t h = -1;
+    const char *failure = NULL;
+    int err = 0;
+#define POLL_CHECK(c, text) do { if (!(c)) { failure = text; goto cleanup_poll; } } while (0)
+    POLL_CHECK(fixture_init(&f, intid), "fixture");
+    k = pci_irq_create(f.pci, PCI_IRQ_INTX, 0, &err);
+    p = proc_alloc();
+    POLL_CHECK(k && p, "endpoint and Proc");
+    p->state = PROC_STATE_ALIVE;
+    kobj_irq_ref(k);
+    h = handle_alloc(p, KOBJ_IRQ, RIGHT_SIGNAL, k);
+    if (h < 0) kobj_irq_unref(k);
+    POLL_CHECK(h >= 0, "handle");
+    struct pollfd fd = { .fd = h, .events = POLLIN };
+    POLL_CHECK(sys_poll_for_proc(p, &fd, 1, 0) == 0, "a disarmed endpoint has nothing");
+    POLL_CHECK(pci_irq_arm(k) == 0 && sys_poll_for_proc(p, &fd, 1, 0) == 0, "nor has an armed one");
+    f.config[PCI_CFG_STATUS] = PCI_STATUS_INTERRUPT;
+    pci_irq_test_dispatch(intid);
+    POLL_CHECK(sys_poll_for_proc(p, &fd, 1, 0) == 1 && fd.revents == POLLIN, "a ticket is ready");
+    struct pci_irq_event e;
+    POLL_CHECK(pci_irq_wait(k, 1, &e) == 1 && sys_poll_for_proc(p, &fd, 1, 0) == 1 &&
+               masked(&f), "poll and WAIT leave the ticket and the mask");
+
+    // Still asserted: the same ticket comes back after the retry delay. Nothing
+    // signals that, so only the due time can end this poll before its 5 s.
+    u64 t0 = timer_now_ns();
+    POLL_CHECK(pci_irq_complete(k, e.generation, e.sequence) == -T_E_AGAIN, "the retry is held back");
+    struct Rendez r;
+    struct poll_waiter pw;
+    rendez_init(&r);
+    poll_waiter_init(&pw, &r);
+    short early = kobj_irq_poll(k, POLLIN, &pw);
+    u64 due = pw.due_ns, seen = timer_now_ns();
+    poll_waiter_list_unregister(&pw);
+    POLL_CHECK(early == POLLIN ? seen >= t0 + 100000ull : due >= t0 + 100000ull,
+               "before its time the endpoint names it");
+    s64 rc = sys_poll_for_proc(p, &fd, 1, 5000);
+    u64 t1 = timer_now_ns();
+    POLL_CHECK(rc == 1 && fd.revents == POLLIN, "the poll ends when the ticket falls due");
+    POLL_CHECK(t1 >= t0 + 100000ull, "not before");
+    POLL_CHECK(t1 < t0 + 2000000000ull, "and not at its own timeout");
+    f.config[PCI_CFG_STATUS] = 0;
+    POLL_CHECK(pci_irq_wait(k, 1, &e) == 1 && pci_irq_complete(k, e.generation, e.sequence) == 0,
+               "the ticket is spent");
+    POLL_CHECK(sys_poll_for_proc(p, &fd, 1, 0) == 0, "and the endpoint has nothing");
+
+    pci_poll_proc = p; pci_poll_fd = fd; pci_poll_rc = -999; pci_poll_exited = false;
+    poller = test_kthread_create(pci_poll_entry);
+    POLL_CHECK(poller, "poller");
+    ready(poller);
+    TEST_YIELD_UNTIL_SOFT(!poll_waiter_list_empty(&k->poll_list) || pci_poll_exited);
+    POLL_CHECK(!poll_waiter_list_empty(&k->poll_list), "the poller's hook is on");
+    t0 = timer_now_ns();
+    POLL_CHECK(pci_irq_disable(k) == 0, "revoke");
+    POLL_CHECK(test_kthread_join_free(poller, &pci_poll_exited), "the poller came back");
+    poller = NULL;
+    POLL_CHECK(pci_poll_rc == 1 && pci_poll_fd.revents == POLLHUP, "a revocation is a hang-up");
+    POLL_CHECK(pci_poll_ns < t0 + 2000000000ull, "said at once");
+cleanup_poll:
+    if (poller) {
+        (void)pci_irq_disable(k);
+        if (test_kthread_join_free(poller, &pci_poll_exited)) poller = NULL;
+    }
+    if (!poller) {
+        if (h >= 0) (void)handle_close(p, h);
+        if (p) { p->state = PROC_STATE_ZOMBIE; proc_free(p); }
+        if (k) kobj_irq_unref(k);
+        if (f.pci) kfree(f.pci);
+    }
+    TEST_ASSERT(failure == NULL, failure ? failure : "PCI endpoint poll");
+#undef POLL_CHECK
 }

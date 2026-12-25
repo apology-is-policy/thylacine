@@ -4,6 +4,7 @@
 #define THYLACINE_SEAT_H
 #include <thylacine/types.h>
 struct Proc;
+struct poll_waiter;
 #define SEAT_FRAME_MAX 512u
 #define SEAT_NORMAL 0u
 #define SEAT_QUIESCING 1u
@@ -79,4 +80,8 @@ u64 proc_seat_relayed_stripes(u64 server);
 bool proc_is_seat_manager(struct Proc *p);
 void proc_mark_seat_manager(struct Proc *p);
 int proc_seat_op(struct Proc *p, u32 op, struct seat_message *msg);
+// The poll of /dev/seat, for the service alone (POLLNVAL to anyone else): POLLIN
+// while SEAT_STATUS or SEAT_CLIENT would tell it something it has not been told,
+// the phase's deadline included, which only those calls apply.
+short proc_seat_poll(struct Proc *p, short events, struct poll_waiter *pw);
 #endif

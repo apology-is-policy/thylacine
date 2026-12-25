@@ -44,6 +44,7 @@
 #include <thylacine/errno.h>       // T_E_INTR
 #include <thylacine/extinction.h>
 #include <thylacine/handle.h>
+#include <thylacine/irqfwd.h>    // kobj_irq_poll -- KObj_IRQ .poll
 #include <thylacine/loom.h>       // loom_poll -- KObj_Loom .poll (KT-1.5)
 #include <thylacine/notes.h>      // thread_die_pending
 #include <thylacine/proc.h>
@@ -137,6 +138,7 @@ void poll_waiter_init(struct poll_waiter *pw, struct Rendez *r) {
     pw->list   = NULL;
     pw->next   = NULL;
     pw->prev   = NULL;
+    pw->due_ns = 0;
 }
 
 void poll_waiter_list_init(struct poll_waiter_list *l) {
@@ -152,19 +154,38 @@ void poll_waiter_list_init(struct poll_waiter_list *l) {
 // object lock that another CPU holds while it spins on this list lock, a
 // deadlock through the IRQ edge (B-0 audit round 4 F3). A lock acquired while
 // holding an IRQ-taken lock must itself be taken with IRQs masked, everywhere.
-void poll_waiter_list_register(struct poll_waiter_list *l,
-                               struct poll_waiter *pw) {
-    if (!l || !pw)                            extinction("pw_register: NULL");
-    if (pw->magic != POLL_WAITER_MAGIC)       extinction("pw_register: bad magic");
-    if (pw->list != NULL)                     extinction("pw_register: double register");
-
-    irq_state_t s = spin_lock_irqsave(&l->lock);
+static void poll_list_push(struct poll_waiter_list *l, struct poll_waiter *pw) {
     pw->prev = NULL;
     pw->next = l->head;
     if (l->head) l->head->prev = pw;
     pw->list = l;
     l->head  = pw;
+}
+
+static void poll_register_check(struct poll_waiter_list *l, struct poll_waiter *pw) {
+    if (!l || !pw)                            extinction("pw_register: NULL");
+    if (pw->magic != POLL_WAITER_MAGIC)       extinction("pw_register: bad magic");
+    if (pw->list != NULL)                     extinction("pw_register: double register");
+}
+
+void poll_waiter_list_register(struct poll_waiter_list *l,
+                               struct poll_waiter *pw) {
+    poll_register_check(l, pw);
+    irq_state_t s = spin_lock_irqsave(&l->lock);
+    poll_list_push(l, pw);
     spin_unlock_irqrestore(&l->lock, s);
+}
+
+// One hook is less than a batch, so no walk of such a list ever parks and the
+// head is the hook or nothing. The Rendez names the call: each has its own.
+bool poll_waiter_list_register_sole(struct poll_waiter_list *l,
+                                    struct poll_waiter *pw) {
+    poll_register_check(l, pw);
+    irq_state_t s = spin_lock_irqsave(&l->lock);
+    bool ours = !l->head || l->head->rendez == pw->rendez;
+    if (!l->head) poll_list_push(l, pw);
+    spin_unlock_irqrestore(&l->lock, s);
+    return ours;
 }
 
 // Unlink `pw` (a hook or a bookmark) from `l`, whose lock the caller holds.
@@ -678,9 +699,15 @@ static void poll_scan_one(struct Proc *p, struct pollfd *pfd, struct Spoor *pre,
         // Meaningful on an SQPOLL ring, whose kthread posts CQEs without ENTER.
         revents = (s16)loom_poll((struct Loom *)hh.obj, pfd->events, pw_or_null);
         break;
+    case KOBJ_IRQ:
+        // To poll it is to wait on it, so it asks for WAIT's right.
+        revents = (hh.rights & RIGHT_SIGNAL)
+                  ? (s16)kobj_irq_poll((struct KObj_IRQ *)hh.obj, pfd->events, pw_or_null)
+                  : POLLNVAL;
+        break;
     default:
-        // Every other kobj kind (Burrow / Mmio / Irq / Dma / Interrupt /
-        // Process / Thread / Account) lacks readiness semantics in v1.0.
+        // Every other kobj kind (Burrow / Mmio / Dma / Interrupt / Process /
+        // Thread / Account) has no readiness.
         revents = POLLNVAL;
         break;
     }
@@ -735,7 +762,21 @@ static void poll_hook_once(struct poll_slots *s, u64 i) {
 static void poll_unhook_all(struct poll_slots *s) {
     for (u64 i = 0; i < s->nfds; i++) poll_waiter_list_unregister(&slot_of(s, i)->waiter);
     for (u64 i = 0; i < s->nfds; i++) handle_put(&slot_of(s, i)->held);   // zeroes it
-    for (u64 i = 0; i < s->nfds; i++) slot_of(s, i)->waiter.ready = false;
+    for (u64 i = 0; i < s->nfds; i++) {
+        slot_of(s, i)->waiter.ready  = false;
+        slot_of(s, i)->waiter.due_ns = 0;
+    }
+}
+
+// The earliest time at which something this pass sampled is ready by itself, or 0
+// (specs/poll_due.tla Park).
+static u64 poll_first_due(struct poll_slots *s) {
+    u64 first = 0;
+    for (u64 i = 0; i < s->nfds; i++) {
+        u64 due = slot_of(s, i)->waiter.due_ns;
+        if (due != 0 && (first == 0 || due < first)) first = due;
+    }
+    return first;
 }
 
 // Release every snapshot that still holds a request. A slot with no `op` holds
@@ -948,6 +989,10 @@ s64 sys_poll_for_proc_spoors(struct Proc *p, struct pollfd *kfds, u64 nfds,
         // readiness, so the park is bounded by the retry timer (poll
         // buggy_no_retry); its expiry is a wake like any other.
         u64 park_dl = deadline_ns;
+        // What falls due by the clock has no producer to walk its list: the park
+        // ends then, and the pass after it samples.
+        u64 due = poll_first_due(&slots);
+        if (due != 0 && (park_dl == 0 || due < park_dl)) park_dl = due;
         if (any_remote && !poll_arm_remote(kfds, &slots)) {
             u64 retry = timer_now_ns() + POLL_ARM_RETRY_NS;
             if (park_dl == 0 || retry < park_dl) park_dl = retry;
@@ -978,7 +1023,7 @@ s64 sys_poll_for_proc_spoors(struct Proc *p, struct pollfd *kfds, u64 nfds,
         // Whatever tsleep returned, go round: a flag is a HINT (the list it
         // sits on is walked for every event on the object, asked-about or not,
         // and a competing reader can drain what readied it before we look),
-        // and TIMEDOUT may be the retry timer's rather than the call's (poll
+        // and TIMEDOUT may be the retry timer's or a due time's rather than the call's (poll
         // buggy_retry_is_timeout) -- whether the call has timed out is the next
         // pass's `expired`, read off the clock. Every pass RE-REGISTERS: every
         // hook comes off its list (clear), then each local fd's .poll runs WITH

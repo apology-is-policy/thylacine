@@ -34,6 +34,7 @@
 #ifndef THYLACINE_IRQFWD_H
 #define THYLACINE_IRQFWD_H
 
+#include <thylacine/poll.h>
 #include <thylacine/rendez.h>
 #include <thylacine/types.h>
 struct PciIrq;
@@ -69,6 +70,7 @@ struct KObj_IRQ {
     bool          waiting;      // RW-7 R1-F1: a kobj_irq_wait holds the slot
     bool          dying;        // RW-7 R1-F2: teardown started; dispatch skips wake
     u32           in_dispatch;  // dispatch pins, under rendez.lock (SGIs may span CPUs)
+    struct poll_waiter_list poll_list; // one poll call's hook (the walk is a handler's)
 };
 
 // One-time setup: pre-reserve INTIDs owned by kernel-internal callers
@@ -128,6 +130,17 @@ u32 kobj_irq_wait(struct KObj_IRQ *k);
 // wake re-checks the device, catching a lost completion instead of hanging
 // forever on a never-delivered interrupt. kobj_irq_wait is this with 0.
 u32 kobj_irq_wait_timed(struct KObj_IRQ *k, u64 timeout_ns);
+
+// Wake what waits on `k`: its one WAIT and its one poll call. Safe in the handler.
+// Follows the change it is for, with no lock held that a wait takes first, and
+// the caller holds a reference or a dispatch pin.
+void kobj_irq_wake(struct KObj_IRQ *k);
+
+// The KOBJ_IRQ arm of poll (ARCHITECTURE 23.3): POLLIN while a WAIT would return
+// an interrupt at once. Takes no count and no ticket, and arms nothing. POLLERR
+// for a faulted PCI endpoint, POLLHUP for a revoked one, and POLLERR as well
+// when another poll call is on the handle.
+short kobj_irq_poll(struct KObj_IRQ *k, short events, struct poll_waiter *pw);
 
 #ifdef KERNEL_TESTS
 // Diagnostic: cumulative IRQ counter (every fire ever observed) +

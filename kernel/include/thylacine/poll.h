@@ -67,7 +67,9 @@
 //   re-arm costs it nothing per hook of anyone else's. Lock order globally:
 //     object → list → rendez → cpu_sched
 //   The list lock is taken IRQSAVE by every operation (register,
-//   unregister, wake, empty). No IRQ handler enters it, but it nests
+//   unregister, wake, empty). An interrupt handle's list is walked by its
+//   IRQ handler, one hook at most (`poll_waiter_list_register_sole`). The
+//   others are not, but they nest
 //   under object locks that IRQ handlers DO take (`g_cons.lock` and
 //   `g_cons_drain.lock`, by the UART RX IRQ), and a lock nested under an
 //   IRQ-taken lock must be held with IRQs masked everywhere -- otherwise
@@ -255,8 +257,8 @@ _Static_assert(__builtin_offsetof(struct pollfd, revents) == 6,
 #define POLL_MAX_NFDS        1024
 
 // As many are polled out of the call's own frame: what it keeps for an entry is
-// ~88 bytes, so 64 of them are 5.5 KiB of the 16 KiB of a kernel stack and 1024
-// would be 88. A longer call takes the rest in pages of the user pool, counted on
+// ~96 bytes, so 64 of them are 6 KiB of the 16 KiB of a kernel stack and 1024
+// would be 96. A longer call takes the rest in pages of the user pool, counted on
 // its Proc (proc_call_alloc), and may so answer -T_E_NOMEM.
 #define POLL_FEW_NFDS        64
 
@@ -290,6 +292,7 @@ struct poll_waiter {
     struct poll_waiter_list  *list;    // non-NULL while listed; NULL otherwise
     struct poll_waiter       *next;    // valid only while listed
     struct poll_waiter       *prev;    // valid only while listed; NULL at the head
+    u64                       due_ns;  // when the object is ready by itself; 0: never
 };
 
 #define POLL_WAITER_MAGIC  0x504F4C57u   // "POLW" little-endian
@@ -329,6 +332,24 @@ void poll_waiter_list_init(struct poll_waiter_list *l);
 // register — the caller missed an unregister).
 void poll_waiter_list_register(struct poll_waiter_list *l,
                                struct poll_waiter *pw);
+
+// Register `pw` on a list that takes one poll call's hook at a time: the list of
+// an object whose wake runs in an interrupt handler, where a walk must have a
+// bound. False, with nothing listed, when another call's hook is on. A second
+// hook of the same call is not listed either (the first wakes the call) and
+// answers true. Otherwise as poll_waiter_list_register.
+bool poll_waiter_list_register_sole(struct poll_waiter_list *l,
+                                    struct poll_waiter *pw);
+
+// For a `.poll` that found a time instead of an event: the object will be ready
+// at `ns` on the timer_now_ns timebase, and no producer will say so (a ticket
+// held back, a deadline applied when next asked). The park then ends by `ns`,
+// and the pass after it samples again. Name it only while it is ahead and the
+// object is not ready; walk the list when it moves. A NULL `pw` is a pass that
+// will not park (specs/poll_due.tla).
+static inline void poll_waiter_due(struct poll_waiter *pw, u64 ns) {
+    if (pw && (pw->due_ns == 0 || ns < pw->due_ns)) pw->due_ns = ns ? ns : 1;
+}
 
 // Unregister `pw` from its list, in O(1). Takes `pw->list->lock`
 // internally; requires NO outer lock. Idempotent: a hook that is already
