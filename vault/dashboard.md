@@ -127,5 +127,4 @@ Generated — do not edit between the markers (`quaestor render`).
 - 2026-12-25 [[chg-2026-12-25-no-memory-is-said]] — Four answers that said something else than what had happened
 - 2026-12-25 [[chg-2026-12-25-one-note-ends-a-poll]] — One note can end a program's poll while the others keep their defaults, and prowl and quarry follow a resize with it
 - 2026-12-25 [[chg-2026-12-25-one-page-stock]] — Each CPU parks single pages alone; a 2 MiB block goes back to the buddy at once
-- 2026-12-25 [[chg-2026-12-25-only-keys]] — The only keys to a home are not thrown away
 <!-- generated:end -->
