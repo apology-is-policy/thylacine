@@ -117,7 +117,9 @@ proc lc_pool_has {label} {
 # whole budget and fails as something else: a Halcyon-session pool reached login
 # and timed out at "shell never came up", a clade-less one at "no composed-entry
 # line within 900s". `needs` holds `shell` (login must reach ut on the serial
-# console) and payload labels the pool must hold (CLADE, GLQUAKE, QUAKE, ...). Every
+# console), `noowner` (the pool was baked with FIRST_START=y; without this word such a pool
+# is refused, because nobody can log in there) and payload labels the pool must hold
+# (CLADE, GLQUAKE, QUAKE, ...). Every
 # answer comes from build/pool-contents, so an absent record refuses: there is
 # nothing to tell "not baked" from "not recorded".
 proc lc_require_image {needs} {
@@ -132,8 +134,16 @@ proc lc_require_image {needs} {
         lc_refuse "$m has no payloads= line, so this pool's populate never finished -- re-bake"
     }
     set labels [split [string trim $labels] " "]
+    set noowner [regexp -line {^owner=none$} $body]
+    if {$noowner && [lsearch -exact $needs noowner] < 0} {
+        lc_refuse "this pool has no owner and no accounts (FIRST_START=y): only its first start can make one -- bake with FIRST_START=n"
+    }
     foreach need $needs {
-        if {$need eq "shell"} {
+        if {$need eq "noowner"} {
+            if {!$noowner} {
+                lc_refuse "this pool has an owner already -- bake one without: --config production --set FIRST_START=y --set DEV_ACCOUNTS=n"
+            }
+        } elseif {$need eq "shell"} {
             if {[lsearch -exact $labels SESSION] >= 0} {
                 lc_refuse "this pool boots the Halcyon session (HALCYON_SESSION=y bakes /lib/halcyon/session): login starts halcyond, never a serial shell -- a shell gate needs tools/build.sh kernel --config ci"
             }

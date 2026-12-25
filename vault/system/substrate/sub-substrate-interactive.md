@@ -62,7 +62,7 @@ locks: []
 abis: []
 design: ["docs/LIFE-SUPPORT.md"]
 created: 2026-08-01
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -532,6 +532,12 @@ has the four steps for any scenario: `lc_pool`, `lc_disk`, `lc_cut_power` and `l
 `ls-lean-accounts` is for an image without the start's probes and skips on any other.
 `tools/check-production.sh --all` bakes one, runs it, and takes only its PASS for a pass: a default
 account whose wrap is gone must not keep the others from the login.
+
+A pool baked with `FIRST_START=y` (`owner=none` in the record) has no account, so `lc_require_image`
+refuses it for every scenario that does not name the need `noowner`, and refuses any other pool for
+one that does. `ls-first-start` cuts the power, and saves a file before it, as `ls-corvus-kept` does.
+It also looks at the screen (`picture`): the serial line ends its lines itself, so a program that never
+set the console's mode reads right there and wrong on the screen.
 
 ## Performance
 

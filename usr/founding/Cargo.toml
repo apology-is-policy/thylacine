@@ -1,0 +1,29 @@
+# founding -- gives a copied system its owner (docs/FIRST-START.md section 4).
+#
+# Host tests (the whole conversation, with a console and a corvus of the test's own):
+#   `cargo test -p founding --lib --no-default-features --target <host-triple>`.
+
+[package]
+name = "founding"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+name = "founding"
+path = "src/lib.rs"
+
+[[bin]]
+name = "founding"
+path = "src/main.rs"
+required-features = ["device"]
+
+[features]
+default = ["device"]
+device = ["dep:libthyla-rs"]
+
+[dependencies]
+corvus = { path = "../corvus", default-features = false }
+corvus-crypto = { path = "../lib/corvus-crypto" }
+libthyla-rs = { path = "../lib/libthyla-rs", optional = true }

@@ -93,6 +93,36 @@ eq "pre-resolve DEV_ACCOUNTS" "$(bc_get DEV_ACCOUNTS)" "n"
 bc_resolve 2>/dev/null
 eq "post-resolve DEV_ACCOUNTS" "$(bc_get DEV_ACCOUNTS)" "y"
 
+echo "== T-excludes: FIRST_START=y is refused with anything that is not for people, and takes no other value =="
+eq "default FIRST_START" "$(bc_reset; bc_get FIRST_START)" "n"
+for_people() { local n; bc_reset; bc_set FIRST_START=y; for n in $BC_NOT_FOR_PEOPLE; do bc_set "$n=n"; done; }
+for with in DEV_ACCOUNTS BOOT_PROBES TESTS TEST_LEVERS READINESS_QUAL PRIVATE_ASYNC_QUAL HALCYON_CONSOLE HALCYON_INTERACTION_QUALIFICATION CHUNK_GITNET; do
+    for_people; bc_set "$with=y"
+    said="$(bc_resolve 2>&1)" && bad "FIRST_START=y passes with $with" || case "$said" in
+        *" $with=n too"*|*" $with=n "*) ok "refused with $with, which it names" ;;
+        *) bad "refused with $with, but it says: $said" ;;
+    esac
+done
+for_people
+if bc_resolve 2>/dev/null; then ok "alone it passes"; else bad "FIRST_START=y is refused alone"; fi
+first_start=""; bc_export
+eq "export first_start" "$first_start" "ON"
+# The environment is heard behind bc_resolve, and wins: what it turns back on is refused there.
+for with in THYLACINE_HALCYON:HALCYON_CONSOLE THYLACINE_TEST_LEVERS:TEST_LEVERS THYLACINE_BAKE_GITNET:CHUNK_GITNET; do
+    for_people; bc_resolve
+    said="$(export "${with%%:*}=1"; bc_export 2>&1)" && bad "FIRST_START=y passes with ${with%%:*}=1 in the environment" || case "$said" in
+        *" ${with#*:}=n too"*) ok "refused with ${with%%:*}=1 in the environment" ;;
+        *) bad "refused with ${with%%:*}=1, but it says: $said" ;;
+    esac
+done
+said_of() { local f; f="$(mktemp)"; echo x > "$f"; bc_say_whom "$f"; cut -d' ' -f1 "$f.for"; rm -f "$f" "$f.for"; }
+for_people
+eq "what is made says that it is for people" "$(said_of)" "people"
+bc__set_raw HALCYON_CONSOLE y
+eq "and with a switch on that it is not" "$(said_of)" "developer"
+bc_reset
+eq "and so without FIRST_START" "$(said_of)" "developer"
+
 echo "== T-needs: CHUNK_DOSBOX=n LOWERS the games (never raises the emulator back) =="
 bc_reset; bc_set CHUNK_DOSBOX=n
 eq "pre-resolve CHUNK_DUKE3D"     "$(bc_get CHUNK_DUKE3D)"     "y"
