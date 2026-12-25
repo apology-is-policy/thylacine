@@ -23,29 +23,29 @@ use libthyla_rs::{
     *,
 };
 
-type Result<T = ()> = core::result::Result<T, &'static str>;
+pub(crate) type Result<T = ()> = core::result::Result<T, &'static str>;
 
-const PATIENCE_NS: u64 = 10_000_000_000;
+pub(crate) const PATIENCE_NS: u64 = 10_000_000_000;
 const TICK_MS: i32 = 50;
 const LINES: usize = 200;
-const PROMPT: char = '\u{22a2}';
+pub(crate) const PROMPT: char = '\u{22a2}';
 const FILE: &str = "nora-tile.txt";
 /// No tile of this probe is larger.
 const MAX_ROWS: usize = 128;
 const MAX_COLS: usize = 256;
 
-struct Tile {
+pub(crate) struct Tile {
     child: Child,
     down: File,
     up: File,
     frames: FrameDecoder,
-    cells: Vec<char>,
+    pub(crate) cells: Vec<char>,
     cols: usize,
-    rows: usize,
+    pub(crate) rows: usize,
 }
 
 impl Tile {
-    fn start(cols: u16, rows: u16) -> Result<Self> {
+    pub(crate) fn start(cols: u16, rows: u16) -> Result<Self> {
         let (up, up_end) = pipe().map_err(|_| "the pipe up")?;
         let (down_end, down) = pipe().map_err(|_| "the pipe down")?;
         let mut command = Command::new("/bin/kaua-term");
@@ -73,11 +73,11 @@ impl Tile {
         self.down.write_all(&wire).map_err(|_| "write to the tile")
     }
 
-    fn type_text(&mut self, text: &str) -> Result {
+    pub(crate) fn type_text(&mut self, text: &str) -> Result {
         self.send(&Input::Text(text.as_bytes().to_vec()))
     }
 
-    fn resize(&mut self, cols: u16, rows: u16) -> Result {
+    pub(crate) fn resize(&mut self, cols: u16, rows: u16) -> Result {
         // What stood there is no evidence for what is drawn next.
         self.cells.fill(' ');
         self.cols = cols as usize;
@@ -115,11 +115,11 @@ impl Tile {
         Ok(())
     }
 
-    fn row(&self, r: usize) -> String {
+    pub(crate) fn row(&self, r: usize) -> String {
         self.cells[r * MAX_COLS..(r + 1) * MAX_COLS].iter().collect()
     }
 
-    fn until(&mut self, why: &'static str, done: impl Fn(&Self) -> bool) -> Result {
+    pub(crate) fn until(&mut self, why: &'static str, done: impl Fn(&Self) -> bool) -> Result {
         let limit = monotonic_ns().saturating_add(PATIENCE_NS);
         while !done(self) {
             if monotonic_ns() >= limit {
@@ -153,7 +153,7 @@ impl Tile {
 
     /// The shell ends with the pipe. A nora that is still there would keep the terminal and its
     /// host alive, so after a failure the host is killed, and both read the end of their input.
-    fn end(self, failed: bool) -> Result {
+    pub(crate) fn end(self, failed: bool) -> Result {
         let Self {
             mut child,
             down,
@@ -173,7 +173,7 @@ fn line(n: usize) -> String {
     format!("line-{:03}", n)
 }
 
-fn console() -> Result<String> {
+pub(crate) fn console() -> Result<String> {
     let mut f = File::open("/dev/winsize").map_err(|_| "open /dev/winsize")?;
     let mut buf = [0u8; 32];
     let n = f.read(&mut buf).map_err(|_| "read /dev/winsize")?;

@@ -158,6 +158,18 @@ dies of a `term` by the kernel's default, as of an `interrupt`.
 is 9 and `T_NOTE_MASK_SUPPORTED` 0x3ff; `NoteClass::ALL` has ten classes. Bit positions
 are `u8` here, and every mask built from one shifts a `u64`, so nothing narrows them.
 
+**`PollNote`, one note that ends a poll (2026-12-25).** A program that opens its note queue is
+ended by `kill` alone. `PollNote::catch` leaves it an ordinary program: the first row it writes
+makes the kernel's table govern, the handler (`SYS_NOTIFY`) does nothing and is entered for the one
+caught row only, and the note's class is masked on this thread but for the time inside
+`PollSet::poll_or_note`, which is `SYS_NOTE_WAIT`'s poll form. So a note that comes while the program
+works ends its next poll that finds no fd ready, and no other call is interrupted by it. A ready fd is
+answered first: beside an fd that always polls ready the note is never seen. The mask holds the whole
+class: with `tty:winch` a hangup, a stop and a quit wait for the next poll too, which is why it is
+dropped before a wait for a child. A stop that is posted just as a poll puts its mask in can wait
+until that poll ends. The drop gives the note its default action back and the thread its mask.
+`tile-follow.exp` is the witness, with a program of its own for the contract.
+
 **`notes::send` reports the kernel's reason (2026-10-14).** `SYS_POSTNOTE`
 answers errnos ([[dec-2026-10-14-postnote-errnos]]), and `send` maps them
 through `Error::from_syscall_return` instead of flattening every failure to
