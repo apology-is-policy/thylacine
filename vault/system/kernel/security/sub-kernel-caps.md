@@ -16,7 +16,7 @@ locks: []
 abis: []
 design: ["docs/CORVUS-DESIGN.md section 5.5", "docs/IDENTITY-DESIGN.md section 9.8", "specs/corvus.tla", "specs/handles.tla", "docs/USER-AUTHORITY-DESIGN.md"]
 created: 2026-08-02
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Registry creation is a role, not an Imperium capability
 
@@ -288,13 +288,13 @@ per CPU).
 **The arm-6 session hangup is this teardown's structural sibling, and is *not* a
 cap.** `proc_session_hangup_if_leader` ([[sub-kernel-death]]) rides the same
 ZOMBIE chokepoint and the same held-lock `proc_group_terminate` walk, but it
-keys on the session `sid` (not the legate `scope_id`) and terminates *processes*
+keys on the session, `sid` and `login_sid` (not the legate `scope_id`), and terminates *processes*
 for session-lifecycle reclamation at logout — it confers no authority, so it is
 not I-2/I-25 territory and [[inv-i26]] is untouched (login drives it without
 CAP_KILL precisely because the *kernel* does the termination). The contrast is
 instructive: the legate keys on a **dedicated monotonic** `scope_id`, so its
-member-match is alias-free by construction; the hangup keys on `sid ==
-leader-pid`, alias-free only because pids never recycle — a dependency the
+member-match is alias-free by construction; the hangup keys on `sid` or `login_sid`
+being the leader's pid, alias-free only because pids never recycle — a dependency the
 mirror silently swapped, now recorded at `session_hangup_cb` (arm-6 audit F1).
 
 **The clearance window opens at redeem, not at grant.** `valid_until` is

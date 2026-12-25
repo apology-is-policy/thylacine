@@ -732,6 +732,12 @@ proc lc_boot {} {
         spawn env THYLACINE_ACCEL=$accel $lc_repo/tools/run-vm.sh
     }
     lc_trace_init
+    # What no scenario may see, asked before the arms of every wait: a logout goes on in any
+    # case, so what comes after it is no proof that nothing held the home. An `expect_before`
+    # of the scenario's own takes the place of this one.
+    expect_before {
+        -re {login: logout: the home is still in use after} { lc_fail "something held the home past the logout, and login ended its server" }
+    }
 }
 
 # Kill the socket-transport VM if one was started (no-op otherwise). The pty

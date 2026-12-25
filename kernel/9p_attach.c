@@ -9,6 +9,7 @@
 #include <thylacine/9p_transport.h>
 #include <thylacine/9p_wire.h>
 #include <thylacine/cons.h>
+#include <thylacine/dev.h>
 #include <thylacine/dev9p.h>
 #include <thylacine/errno.h>
 #include <thylacine/extinction.h>
@@ -18,6 +19,7 @@
 #include <thylacine/sched.h>
 #include <thylacine/spinlock.h>
 #include <thylacine/spoor.h>
+#include <thylacine/image.h>    // image_cache_reclaim_dev
 #include <thylacine/srvconn.h>
 #include <thylacine/syscall.h>
 #include <thylacine/thread.h>
@@ -246,6 +248,7 @@ struct p9_attached *p9_attached_create(
 
     a->magic        = P9_ATTACHED_MAGIC;
     a->ref          = 1;           // F2: construction reference (caller's hold)
+    a->held         = 1;
     a->recv_cap     = recv_cap;
     a->root_fid     = root_fid;
     a->handshake_ok = true;
@@ -287,6 +290,7 @@ void p9_attached_ref(struct p9_attached *a) {
     // mutation today; each syscall path holds a thread-local view). Use
     // an atomic anyway so future SMP paths don't introduce a race here.
     __atomic_fetch_add(&a->ref, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&a->held, 1, __ATOMIC_RELAXED);
 }
 
 int p9_attached_install_transport(struct p9_attached *a,
@@ -309,6 +313,8 @@ int p9_attached_install_transport(struct p9_attached *a,
 // closing AFTER the root holds a ref via attached_owner so this only
 // fires when both the root's hold AND every walked priv's hold are gone.
 static void attached_destroy_inner(struct p9_attached *a) {
+    if (__atomic_load_n(&a->held, __ATOMIC_ACQUIRE) != 0)
+        extinction("p9_attached: the session ended and a holder is still counted");
     // #210: leave /ctl visibility FIRST — after unlink returns, no ctl
     // walker can reach this attached (the walker holds the registry lock
     // across its whole walk), so everything below tears down unobserved.
@@ -357,7 +363,43 @@ static void attached_destroy_inner(struct p9_attached *a) {
     kfree(a);
 }
 
+// The last holder has gone. An image of this session that a program still maps stays
+// cached; its last unmap reads `held` after it wrote the counts read here
+// (burrow_only_cached_locked), and with a full fence on either side one of the two sees
+// what the other did. The caller's own reference keeps `a`.
+static void attached_let_go(struct p9_attached *a) {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    (void)image_cache_reclaim_dev(dev9p.dc, a->client->spoor_devno);
+}
+
+// One holder less: was it the last? One too few would have a mounted session count as
+// unheld for the rest of its life, with an empty image cache as the only sign.
+static bool attached_last_holder(struct p9_attached *a) {
+    int pre = __atomic_fetch_sub(&a->held, 1, __ATOMIC_ACQ_REL);
+    if (pre <= 0) extinction("p9_attached: a holder left that was never counted");
+    return pre == 1;
+}
+
+void p9_attached_unhold(struct p9_attached *a) {
+    if (!a || a->magic != P9_ATTACHED_MAGIC) return;
+    if (attached_last_holder(a)) attached_let_go(a);
+}
+
+bool p9_attached_unheld(const struct p9_attached *a) {
+    return a && a->magic == P9_ATTACHED_MAGIC &&
+           __atomic_load_n(&a->held, __ATOMIC_ACQUIRE) == 0;
+}
+
 void p9_attached_unref(struct p9_attached *a) {
+    if (!a) return;
+    if (a->magic != P9_ATTACHED_MAGIC) return;
+    // With no other reference the cache keeps nothing of the session.
+    if (attached_last_holder(a) && __atomic_load_n(&a->ref, __ATOMIC_ACQUIRE) > 1)
+        attached_let_go(a);
+    p9_attached_unref_unheld(a);
+}
+
+void p9_attached_unref_unheld(struct p9_attached *a) {
     if (!a) return;
     if (a->magic != P9_ATTACHED_MAGIC) return;
     int pre = __atomic_fetch_sub(&a->ref, 1, __ATOMIC_ACQ_REL);
@@ -768,14 +810,16 @@ int p9_attached_closes_wait(struct p9_attached *a, u64 upto) {
     }
 }
 
-// A reference for a caller that holds none: fails once the count reached 0,
-// when the session is being torn down and its fids die with it.
+// A reference for a caller that holds none, a holder's as p9_attached_ref's is: fails
+// once the count reached 0, when the session is being torn down and its fids die with it.
 static bool attached_tryref(struct p9_attached *a) {
     int old = __atomic_load_n(&a->ref, __ATOMIC_RELAXED);
     while (old > 0) {
         if (__atomic_compare_exchange_n(&a->ref, &old, old + 1, false,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            __atomic_fetch_add(&a->held, 1, __ATOMIC_RELAXED);
             return true;
+        }
     }
     return false;
 }

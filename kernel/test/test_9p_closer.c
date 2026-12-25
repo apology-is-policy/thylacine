@@ -17,6 +17,7 @@
 #include <thylacine/9p_transport.h>
 #include <thylacine/9p_transport_mq.h>
 #include <thylacine/9p_wire.h>
+#include <thylacine/burrow.h>
 #include <thylacine/dev.h>
 #include <thylacine/dev9p.h>
 #include <thylacine/errno.h>
@@ -2376,6 +2377,7 @@ void test_p9_closer_flushed_walk_fid_clunked(void) {
     TEST_ASSERT(a != NULL, "session");
     struct Spoor *root = p9_attached_root_spoor(a);   // installs the orphan sink
     TEST_ASSERT(root != NULL, "root Spoor");
+    int held0 = a->held, ref0 = a->ref;
     g_fw_a = a;
 
     // The mq's recv never blocks, so the test holds the reader role, as a
@@ -2410,6 +2412,8 @@ void test_p9_closer_flushed_walk_fid_clunked(void) {
     TEST_EXPECT_EQ(st.live_refusals, base.live_refusals, "no refusal line");
     TEST_EXPECT_EQ(a->client->orphan_handed, (u64)1, "the fid went to the sink");
     TEST_ASSERT(!p9_session_fid_bound(&a->client->session, wf), "the orphan is clunked");
+    TEST_YIELD_UNTIL(__atomic_load_n(&a->ref, __ATOMIC_ACQUIRE) == ref0);
+    TEST_EXPECT_EQ(a->held, held0, "and the session has the holders it had");
 
     spoor_clunk(root);
     p9_attached_unref(a);
@@ -3584,4 +3588,224 @@ void test_p9_closer_refused_ring_op_may_be_sent_again(void) {
     TEST_EXPECT_EQ((u64)(s64)res[1], 0ull, "sent again after it, the op succeeds");
     TEST_EXPECT_EQ((u64)(s64)res[2], (u64)(s64)-T_E_NOSPC, "refused with none owed: ENOSPC");
     TEST_EXPECT_EQ((u64)tries, 3ull, "each op was sent once");
+}
+
+// =============================================================================
+// A session that only the image cache holds ends (ARCH 21.12 part 7). A program
+// that was run from a mount leaves its image cached, and the image keeps its file
+// open; the session's server may be waiting for its client to go, as the proxy of
+// a home does at the logout. The end is asked for at whichever of the holders goes
+// last, so each leg takes them in another order. The loopback sees its transport
+// closed when the session is destroyed.
+// =============================================================================
+
+struct uh {
+    struct uo      o;
+    struct Burrow *b;        // the caller's handle on the image
+    int            live0;
+    bool           cached;
+};
+
+static bool uh_ended(void) { return __atomic_load_n(&g_mq_a.closed, __ATOMIC_ACQUIRE); }
+static bool uh_kept(const struct uh *u) { return image_cache_live_count_for_test() == u->live0 + 1; }
+
+// A session held by its root and one file, and the image of that file, registered and
+// held by the caller.
+static bool uh_open(struct uh *u) {
+    image_cache_evict_idle_for_test();
+    if (!uo_open(&u->o)) {
+        uo_end(&u->o);
+        u->o.a = NULL;
+        return false;
+    }
+    __atomic_store_n(&u->o.a->client->cacheable, true, __ATOMIC_RELAXED);
+    u->live0 = image_cache_live_count_for_test();
+    spoor_ref(u->o.f);
+    u->b = image_lookup_or_create(u->o.f, 0, PAGE_SIZE, /*exec=*/false,
+                                  BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
+    if (!u->b) spoor_clunk(u->o.f);
+    u->cached = u->b && uh_kept(u);
+    if (u->b && !u->cached) burrow_unref(u->b);
+    p9_attached_unref(u->o.a);                   // the construction reference
+    return u->cached;
+}
+
+static void uh_drop(struct Spoor **c) {
+    if (*c) spoor_clunk(*c);
+    *c = NULL;
+}
+
+// Whatever a leg left, so that a failing one leaks no session into the next test.
+static void uh_end(struct uh *u) {
+    if (!u->o.a) return;
+    uh_drop(&u->o.f);
+    uh_drop(&u->o.root);
+    image_cache_evict_idle_for_test();
+    TEST_YIELD_UNTIL_SOFT(closer_quiet());
+    if (uh_ended()) p9_mq_loopback_destroy(&g_mq_a);
+    else            g_uo_abandoned = true;
+}
+
+void test_p9_closer_unheld_session_ends_at_a_close(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct uh u = {0};
+    bool opened = uh_open(&u), idle = false, kept = false, on = false, ended = false, gone = false;
+    if (opened) {
+        burrow_unref(u.b);
+        idle  = uh_kept(&u);                     // two holders: the entry stays
+        uh_drop(&u.o.f);                         // handed over; the root still holds
+        kept  = uh_kept(&u);
+        on    = !uh_ended();
+        uh_drop(&u.o.root);
+        ended = uh_ended();
+        gone  = image_cache_live_count_for_test() == u.live0;
+    }
+    uh_end(&u);
+    TEST_ASSERT(opened, "a file of the session is mapped and cached");
+    TEST_ASSERT(idle, "control: unmapped, with the session open, it stays cached");
+    TEST_ASSERT(kept && on, "control: and with the file closed, while the root holds the session");
+    TEST_ASSERT(gone, "the last holder's close has the cache let the image go");
+    TEST_ASSERT(ended, "and the session ends");
+}
+
+void test_p9_closer_unheld_session_ends_at_a_hand_over(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct uh u = {0};
+    bool opened = uh_open(&u), kept = false, on = false, ended = false, gone = false;
+    u64 freed0 = 0, freed = 0;
+    if (opened) {
+        burrow_unref(u.b);
+        uh_drop(&u.o.root);
+        kept   = uh_kept(&u);
+        on     = !uh_ended();
+        freed0 = spoor_total_freed();
+        uh_drop(&u.o.f);                         // the file's last reference is the last holder
+        freed  = spoor_total_freed() - freed0;
+        ended  = uh_ended();
+        gone   = image_cache_live_count_for_test() == u.live0;
+    }
+    uh_end(&u);
+    TEST_ASSERT(opened, "a file of the session is mapped and cached");
+    TEST_ASSERT(kept && on, "control: an open file holds the session and its image");
+    TEST_ASSERT(gone, "its close leaves the cache alone with the session, which lets it go");
+    TEST_ASSERT(ended, "and the session ends");
+    TEST_EXPECT_EQ(freed, 1ull, "with the file closed once");
+}
+
+// `deferred` as a teardown under the space's lock does it, else as vma_free does.
+static void unheld_unmap_leg(bool deferred) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct uh u = {0};
+    bool opened = uh_open(&u), kept = false, on = false, early = false, freed = true;
+    bool ended = false, gone = false;
+    if (opened) {
+        burrow_acquire_mapping(u.b);
+        burrow_unref(u.b);
+        uh_drop(&u.o.f);
+        uh_drop(&u.o.root);
+        kept = uh_kept(&u);                      // nobody can open it, and a program runs in it
+        on   = !uh_ended();
+        if (deferred) {
+            struct Burrow *owed =
+                burrow_release_mapping_settled_deferred(u.b, NULL, false, false, NULL);
+            early = uh_ended() || !uh_kept(&u);  // the release itself may not close a file
+            freed = owed == NULL;                // it is handed back, alive
+            burrow_free_deferred(owed);
+        } else {
+            freed = burrow_release_mapping_freed(u.b);
+        }
+        ended = uh_ended();
+        gone  = image_cache_live_count_for_test() == u.live0;
+    }
+    uh_end(&u);
+    TEST_ASSERT(opened, "a file of the session is mapped and cached");
+    TEST_ASSERT(kept && on, "control: a mapped image keeps its session, with no other holder");
+    TEST_ASSERT(!early, "the drop of the mapping closes nothing");
+    TEST_ASSERT(!freed, "nor says that it freed the pages");
+    TEST_ASSERT(gone, "then the cache lets the image go");
+    TEST_ASSERT(ended, "and the session ends");
+}
+void test_p9_closer_unheld_session_ends_at_an_unmap(void) {
+    unheld_unmap_leg(false);
+    unheld_unmap_leg(true);
+}
+
+// An open leaves the session's holders once, at its hand-over, and not again when the cache
+// gives it back: or a session somebody holds would count as one that nobody does.
+void test_p9_closer_unheld_counts_an_open_once(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct uh u = {0};
+    bool opened = uh_open(&u), said = true;
+    int held0 = 0, held1 = 0, held2 = 0, closed = 0;
+    if (opened) {
+        burrow_unref(u.b);
+        held0  = u.o.a->held;
+        uh_drop(&u.o.f);
+        held1  = u.o.a->held;
+        closed = image_cache_reclaim_dev(dev9p.dc, u.o.a->client->spoor_devno);
+        held2  = u.o.a->held;
+        said   = dev9p.unheld(u.o.root);
+    }
+    uh_end(&u);
+    TEST_ASSERT(opened, "a file of the session is mapped and cached");
+    TEST_EXPECT_EQ(held0, 2, "the root and the file hold it");
+    TEST_EXPECT_EQ(held1, 1, "handed over, the file does not");
+    TEST_EXPECT_EQ(closed, 1, "the cache gives the file back");
+    TEST_EXPECT_EQ(held2, 1, "which changes nothing for the root");
+    TEST_ASSERT(!said, "the session is held");
+}
+
+// SYS_MMAP's order: the file closes under the call, which then finds no room for the map.
+void test_p9_closer_unheld_session_ends_at_a_handle(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct uh u = {0};
+    bool opened = uh_open(&u), on = false, ended = false;
+    if (opened) {
+        uh_drop(&u.o.f);
+        uh_drop(&u.o.root);
+        on = !uh_ended() && uh_kept(&u);
+        burrow_unref(u.b);
+        ended = uh_ended() && image_cache_live_count_for_test() == u.live0;
+    }
+    uh_end(&u);
+    TEST_ASSERT(opened, "a file of the session is cached, and the caller holds its image");
+    TEST_ASSERT(on, "control: which keeps the session");
+    TEST_ASSERT(ended, "until its handle goes unmapped");
+}
+
+// A dying thread's close is the last: its Tclunk goes to a closer, whose entry holds the
+// session until it is sent.
+void test_p9_closer_unheld_session_ends_behind_a_closer(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct uh u = {0};
+    bool opened = uh_open(&u), on = false, started = false, ended = false;
+    struct Spoor *g = NULL;
+    if (opened) {
+        burrow_unref(u.b);
+        g = spoor_clone(u.o.root);
+        const char *name = "other";
+        struct Walkqid *w = g ? dev9p.walk(u.o.root, g, &name, 1) : NULL;
+        if (w)      walkqid_free(w);
+        else if (g) { g->aux = NULL; spoor_unref(g); g = NULL; }
+    }
+    if (g) {
+        uh_drop(&u.o.f);
+        uh_drop(&u.o.root);
+        on = !uh_ended() && uh_kept(&u);
+        g_t1_spoor = g;
+        started = test_dying_start(&g_t1_dying, t1_drop, NULL, /*dead_now=*/true);
+        if (started) {
+            TEST_YIELD_UNTIL(test_dying_done(&g_t1_dying));
+            test_dying_reap(&g_t1_dying);
+        } else {
+            spoor_clunk(g);
+        }
+        TEST_YIELD_UNTIL_SOFT(uh_ended());
+        ended = uh_ended() && image_cache_live_count_for_test() == u.live0;
+    }
+    uh_end(&u);
+    TEST_ASSERT(opened && g != NULL, "a cached file of the session, and another open one");
+    TEST_ASSERT(on, "control: which holds it");
+    TEST_ASSERT(started, "a dying thread");
+    TEST_ASSERT(ended, "closes it: the closer's end is the session's");
 }

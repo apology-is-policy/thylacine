@@ -15,7 +15,7 @@ hazards: [haz-shared-stream-desync]
 abis: []
 design: [docs/LARDER-DESIGN.md, docs/FID-LIFECYCLE-DESIGN.md, docs/POUNCE-DESIGN.md]
 created: 2026-07-31
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## An op refused for want of room goes out once more (vote 214, 2026-12-22)
 
@@ -78,7 +78,10 @@ Witness: `dev9p.reclaim_gives_back_a_kept_opens_directory`. `Dev.handover` is `d
 its own, `co_rfid` and `co_kfid`, neither of which can be bound any more since binding takes a
 reference, and the run's base, `co_start`, whose reference becomes a keep (`co_start_kept`), so the
 directory's own fid is handed over when nothing else holds it either. Witnesses:
-`dev9p.image_keeps_charge_while_open`, `dev9p.image_hands_over_every_fid`.
+`dev9p.image_keeps_charge_while_open`, `dev9p.image_hands_over_every_fid`. Its last act is to take the
+open out of the session's holders (`p9_attached_unhold`; `priv->unheld` makes the close drop the
+matching reference), which may close the session's other kept files, so it can sleep. `Dev.unheld` is
+`dev9p_unheld`: true once nothing but such opens holds the session ([[sub-kernel-ninep-attach]]).
 
 ## The fid a cached open keeps, and locks on it (B-3h3, 2026-11-02)
 

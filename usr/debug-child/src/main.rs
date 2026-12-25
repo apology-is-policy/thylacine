@@ -64,6 +64,11 @@
 //     loop and changes only in the loop's first instruction. region[1] is the
 //     debugger's exit flag, and region[2..] the spawned threads' tids, the
 //     newest last.
+//   * `debug-child leaver keep` (ls-logout.exp) starts a copy of itself that
+//     leaves the login session with setsid, says LEFT on fd 1 and stays, with
+//     the home still in its namespace. `leaver drop` lets the home go first and,
+//     once the session's leader is gone, reads from the console and says TOOK
+//     with whatever it was given: what somebody typed at the next login.
 //
 // debug-probe guarantees termination (it writes the flags + `start`, or `killgrp`
 // on any failure path), so both loops are deliberately unbounded -- the parent
@@ -81,8 +86,10 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use core::time::Duration;
 use libthyla_rs::fs::File;
 use libthyla_rs::io::Write;
+use libthyla_rs::process::{Command, Stdio};
 use libthyla_rs::thread;
-use libthyla_rs::{t_exits, t_getpgid, t_getpid, t_tty_get_fg, t_write};
+use libthyla_rs::{t_chdir, t_exits, t_getpgid, t_getpid, t_getsid, t_read, t_setsid};
+use libthyla_rs::{t_tty_get_fg, t_unmount, t_write};
 
 // MUST match debug-probe.
 const SENTINEL_REG: u64 = 0xDEB0_DEB0;
@@ -400,6 +407,65 @@ fn dirty(ptr: *mut u64) -> ! {
     spin(ptr);
 }
 
+// Leaver mode. MUST match ls-logout.exp.
+fn tell(text: &[u8]) {
+    // SAFETY: SVC wrapper; `text` is a valid buffer.
+    let _ = unsafe { t_write(1, text.as_ptr(), text.len()) };
+}
+
+fn leaver(how: &str) -> ! {
+    // The leader of a job cannot leave its session, a child of the leader can.
+    let started = Command::new("/bin/debug-child")
+        .arg("leaver-child")
+        .arg(how)
+        .stdin(Stdio::Inherit)
+        .stdout(Stdio::Inherit)
+        .stderr(Stdio::Inherit)
+        .spawn();
+    // SAFETY: `!`-returning SVC.
+    unsafe { t_exits(started.is_err() as i64) }
+}
+
+fn leaver_child(drop_home: bool) -> ! {
+    // SAFETY: SVC wrappers; 0 names the caller.
+    let (login, own) = unsafe { (t_getsid(0), t_setsid()) };
+    let mut left = login > 0 && own > 0 && own != login;
+    if drop_home {
+        // The home is mounted twice: /tmp is a directory of it.
+        let home = libthyla_rs::env::var("HOME").unwrap_or_default();
+        for at in ["/tmp", home.as_str()] {
+            // SAFETY: SVC wrapper; `at` is a valid buffer.
+            left &= unsafe { t_unmount(at.as_ptr(), at.len()) } == 0;
+        }
+        // SAFETY: SVC wrapper; a valid 1-byte path.
+        left &= unsafe { t_chdir(b"/".as_ptr(), 1) } == 0;
+    }
+    if !left {
+        tell(b"STAYED\n");
+        // SAFETY: `!`-returning SVC.
+        unsafe { t_exits(1) }
+    }
+    tell(b"LEFT\n");
+    // SAFETY: SVC wrapper. A leader that is not reaped yet still answers.
+    while !drop_home || unsafe { t_getsid(login) } > 0 {
+        let _ = libthyla_rs::time::sleep(Duration::from_millis(20));
+    }
+    loop {
+        let mut took = [0u8; 64];
+        // Its output is the console's one handle, which reads as well. It is
+        // refused while another read holds the console.
+        // SAFETY: SVC wrapper; `took` is a valid buffer.
+        let n = unsafe { t_read(1, took.as_mut_ptr(), took.len()) };
+        if n > 0 {
+            tell(b"TOOK ");
+            tell(&took[..n as usize]);
+            tell(b"\n");
+        } else {
+            let _ = libthyla_rs::time::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 // NB: debug-child prints NOTHING to the console. It runs concurrently with
 // debug-probe on another CPU; any console write would interleave (byte-race)
 // with the probe's output and make the E2E report unreadable. Its liveness is
@@ -432,6 +498,13 @@ pub extern "C" fn rs_main() -> i64 {
     }
     if libthyla_rs::env::args().operands().next() == Some(&b"dirty"[..]) {
         dirty(ptr);
+    }
+    if libthyla_rs::env::args().operands().next() == Some(&b"leaver"[..]) {
+        let drop_home = libthyla_rs::env::args().operands().nth(1) == Some(&b"drop"[..]);
+        leaver(if drop_home { "drop" } else { "keep" });
+    }
+    if libthyla_rs::env::args().operands().next() == Some(&b"leaver-child"[..]) {
+        leaver_child(libthyla_rs::env::args().operands().nth(1) == Some(&b"drop"[..]));
     }
     if libthyla_rs::env::args().operands().next() == Some(&b"tick"[..]) {
         tick();

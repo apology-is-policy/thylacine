@@ -393,7 +393,10 @@ twice.
 - **A new child's output must be sanitized before it can reach the screen** —
   see Caveats; today it is not, and this is the layer where it enters.
 - **A new way to end must keep the texts.** `run` returns from many places; what is unsaved is
-  written behind it, once, whenever the person did not ask to quit.
+  written behind it, once, whenever the person did not ask to quit. One way it cannot: a logout ends every
+  program of the login at once (`dec-2026-12-25-logout-ends-all`), and a graphical one comes within moments
+  of the terminal's end that made nora start to save, so a text can be lost there, or be left half
+  written beside its file.
 - **A formatter must never block a save.** The current shape degrades on every
   failure mode; a future one that refuses to save on a formatter error inverts
   the priority.
