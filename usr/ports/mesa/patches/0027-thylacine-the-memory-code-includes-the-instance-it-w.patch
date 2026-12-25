@@ -1,0 +1,28 @@
+From 4e78d61331d5d390392cd3e5fcb3b761fb6450cf Mon Sep 17 00:00:00 2001
+From: thylacine <thylacine@invalid>
+Date: Fri, 25 Dec 2026 11:21:27 +0000
+Subject: [PATCH] thylacine: the memory code includes the instance it writes to
+
+0025 has vn_device_memory.c mark the instance when a round trip on the
+virtqueue is lost, and that file saw struct vn_instance only as a forward
+declaration, so it did not compile. The first build of the Venus archive
+with 0024 to 0026 showed it.
+---
+ src/virtio/vulkan/vn_device_memory.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/virtio/vulkan/vn_device_memory.c b/src/virtio/vulkan/vn_device_memory.c
+index 70fde77..e49b733 100644
+--- a/src/virtio/vulkan/vn_device_memory.c
++++ b/src/virtio/vulkan/vn_device_memory.c
+@@ -18,6 +18,7 @@
+ #include "vn_buffer.h"
+ #include "vn_device.h"
+ #include "vn_image.h"
++#include "vn_instance.h"
+ #include "vn_physical_device.h"
+ #include "vn_renderer.h"
+ #include "vn_renderer_util.h"
+-- 
+2.43.0
+
