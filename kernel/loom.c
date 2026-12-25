@@ -3278,6 +3278,37 @@ static bool chain_entry_failed(const struct loom_chain_op *e) {
     return e->state == LOOM_CHAIN_DONE_FAIL || e->state == LOOM_CHAIN_CANCELLED;
 }
 
+#ifdef KERNEL_TESTS
+// Where loom_admit_chain is about to look and holds no lock: a sibling's turn. And how
+// many entries its looks have passed.
+static void (*loom_look_hook)(struct Loom *);
+static u64 loom_look_steps;
+void loom_look_hook_for_test(void (*hook)(struct Loom *)) {
+    __atomic_store_n(&loom_look_hook, hook, __ATOMIC_RELEASE);
+}
+u64 loom_look_steps_for_test(void) {
+    return __atomic_load_n(&loom_look_steps, __ATOMIC_RELAXED);
+}
+static void loom_look_point(struct Loom *l) {
+    void (*hook)(struct Loom *) = __atomic_load_n(&loom_look_hook, __ATOMIC_ACQUIRE);
+    if (hook) hook(l);
+}
+static void loom_look_step(void) {
+    __atomic_fetch_add(&loom_look_steps, 1u, __ATOMIC_RELAXED);
+}
+// Entry `nth` of the chain is in flight, or done well: what a reply does to it.
+void loom_chain_mark_for_test(struct Loom *l, u32 nth, bool done) {
+    spin_lock(&l->lock);
+    struct loom_chain_op *e = l->chain;
+    while (e && nth--) e = e->chain_next;
+    if (e) e->state = done ? LOOM_CHAIN_DONE_OK : LOOM_CHAIN_INFLIGHT;
+    spin_unlock(&l->lock);
+}
+#else
+static void loom_look_point(struct Loom *l) { (void)l; }
+static void loom_look_step(void) { }
+#endif // KERNEL_TESTS
+
 // What the entries before one say to its DRAIN gates, gathered as the walk passes them.
 struct chain_prior { bool undone, barrier; };
 static void chain_pass(struct chain_prior *before, const struct loom_chain_op *e) {
@@ -3361,7 +3392,10 @@ static void loom_reclaim_chain(struct Loom *l) {
                 pp = &e->chain_next;
             }
         }
-        if (gave) loom_drive_moved_locked(l);
+        if (gave) {
+            l->chain_gen++;
+            loom_drive_moved_locked(l);
+        }
     }
     spin_unlock(&l->lock);
     // An SQPOLL ring's ENTER sleeps while a chain is there, and this may have been its end.
@@ -3396,7 +3430,17 @@ static void loom_reclaim_chain(struct Loom *l) {
 // leg's dropped-terminal-CQE residual it fed -- is closed. The cancel leg's
 // revert-to-HELD + retry below stays as the backstop (a cancel is never lost).
 // docs/reference/107-loom.md "Known caveats" (frozen) predates this.
+//
+// A look goes on from the entry the last pass took (`at`; `before` speaks for the
+// entries ahead of it), so that sending a whole chain costs its length and not its
+// square. What `before` says of an entry can only go stale towards refusing: a
+// finished one never goes back. An entry left behind for that is found by a look from
+// the head, which must come up empty before the loop ends. `at` is read under l->lock
+// while chain_gen says that no entry has gone back to the ring.
 static void loom_admit_chain(struct Loom *l) {
+    struct loom_chain_op *at = NULL;
+    struct chain_prior before = { false, false };
+    u32 gen = 0;
     for (;;) {
         struct loom_chain_op *to_dispatch = NULL;
         struct loom_chain_op *to_cancel = NULL;
@@ -3404,14 +3448,21 @@ static void loom_admit_chain(struct Loom *l) {
         bool no_op = false;
         u64 cancel_ud = 0;
 
+        loom_look_point(l);
         spin_lock(&l->lock);
         if (loom_cq_reserved(l) >= l->cq_entries) {
             spin_unlock(&l->lock);      // CQ full -> hold (back-pressure)
             break;
         }
-        struct loom_chain_op *prev = NULL;
-        struct chain_prior before = { false, false };
-        for (struct loom_chain_op *e = l->chain; e; prev = e, e = e->chain_next) {
+        if (!at || gen != l->chain_gen) {
+            at     = NULL;
+            before = (struct chain_prior){ false, false };
+            gen    = l->chain_gen;
+        }
+        struct loom_chain_op *prev = at;
+        for (struct loom_chain_op *e = at ? at->chain_next : l->chain; e;
+             prev = e, e = e->chain_next) {
+            loom_look_step();
             chain_pass(&before, prev);
             if (e->state != LOOM_CHAIN_HELD) continue;
             // Link cancel-cascade: an immediate LINKED predecessor that finished
@@ -3440,6 +3491,8 @@ static void loom_admit_chain(struct Loom *l) {
             break;
         }
         if (to_cancel || to_dispatch) l->admitting++;   // reserve until disposition
+        const bool from_head = !at;
+        at = to_cancel ? to_cancel : to_dispatch;       // NULL: the next look is from the head
         spin_unlock(&l->lock);
         if (no_op) {
             loom_no_op_point(l);
@@ -3465,7 +3518,7 @@ static void loom_admit_chain(struct Loom *l) {
             loom_admitted(l, op);
             continue;
         }
-        break;                          // nothing actionable
+        if (from_head) break;           // nothing actionable
     }
     loom_reclaim_chain(l);
 }

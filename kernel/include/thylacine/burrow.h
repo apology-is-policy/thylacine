@@ -401,7 +401,7 @@ void burrow_init(void);
 
 // Allocate an anonymous BURROW of `size` bytes. Size is rounded up to a
 // multiple of PAGE_SIZE. Backing pages are allocated eagerly via
-// alloc_pages(order, KP_ZERO) where order = ceil_log2(page_count) —
+// alloc_pages(order), and zeroed, where order = ceil_log2(page_count) —
 // this rounds the allocation up to a power of two of pages, possibly
 // wasting some.
 //
@@ -411,6 +411,10 @@ void burrow_init(void);
 //   - size == 0
 //   - SLUB OOM
 //   - alloc_pages OOM
+//   - a death of the calling thread, seen while zeroing
+//
+// The caller holds no spin lock: a block of SCHED_LOOP_STRIDE pages or more
+// gives the CPU up while it is zeroed.
 //
 // The caller's handle_count=1 is "consumed" — handle_alloc on this
 // BURROW does NOT increment; burrow_create_anon's count of 1 IS the count
@@ -639,8 +643,9 @@ bool burrow_lazy_swap_slot(struct Burrow *v, size_t slot,
 // whole charge returned, leaving the Burrow exactly as it was found -- so a caller
 // that gives up can simply burrow_unref. Returns 0, or -1 on: a non-ANON_LAZY
 // Burrow, a range outside page_count, an alloc_pages shortfall, an over-cap charge,
-// or a slot in the run that was ALREADY resident (a caller bug -- exec populates
-// each run exactly once; failing closed beats silently miscounting the charge).
+// a death of the calling thread, or a slot in the run that was ALREADY resident (a
+// caller bug -- exec populates each run exactly once; failing closed beats silently
+// miscounting the charge). The caller holds no spin lock: a long run gives the CPU up.
 int burrow_lazy_populate(struct AddrSpace *as, bool exempt, struct Burrow *v,
                          size_t first, size_t n);
 

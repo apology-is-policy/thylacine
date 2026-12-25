@@ -3052,6 +3052,12 @@ bool sched_yield_hint(void) {
     return true;
 }
 
+bool sched_loop_pause(size_t i) {
+    if (i % SCHED_LOOP_STRIDE != SCHED_LOOP_STRIDE - 1u) return false;
+    (void)sched_yield_hint();
+    return thread_die_pending(current_thread());
+}
+
 // sched_preempt_point is GONE (ARCH 8.12). It unmasked a window inside an
 // IRQ-masked syscall so a looping poll could not hold its CPU's interrupts --
 // the SAK included -- for as long as an unprivileged producer kept it awake.

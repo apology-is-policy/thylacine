@@ -7520,20 +7520,13 @@ static s64 sys_note_mask_handler(u64 new_mask, u64 old_mask_out_va) {
 // and installs an anonymous RW Burrow; SYS_BURROW_DETACH tears one down.
 // =============================================================================
 //
-// Both run their VMA-list work under p->as->lock. At v1.0 Procs are single-
-// threaded so the lock is uncontended by construction; it is held so the
-// find-gap + vma_insert sequence (attach) and the lookup + vma_remove_in
-// sequence (detach) are atomic once the pouch-threads sub-chunk makes Procs
-// multi-threaded. Plain spin_lock (not irqsave): no IRQ handler touches a
-// Proc's VMA list, and the critical section never sleeps — burrow_create_anon
-// / vma_alloc are non-blocking allocations (NULL on OOM, never wait).
-//
-// F2 (P6-pouch-mem-a audit, P3, deferred): attach holds as->lock across
-// burrow_create_anon's eager (up to BURROW_ATTACH_MAX) page allocation.
-// At v1.0 the lock is uncontended so this is free; the pouch-threads
-// sub-chunk — which introduces real contention — narrows the hold (the
-// find-gap result is advisory, re-validated by vma_insert's overlap
-// reject, so burrow_create_anon can move out of the critical section).
+// Both run their VMA-list work under p->as->lock, so that the find-gap +
+// vma_insert sequence (attach) and the lookup + vma_remove_in sequence (detach)
+// are atomic against a sibling thread's. Plain spin_lock (not irqsave): no IRQ
+// handler touches a Proc's VMA list, and the critical section never sleeps
+// (vma_alloc answers NULL on OOM, never waits). The attach's own allocation is
+// outside it: up to BURROW_ATTACH_MAX of zeroing, while every page fault of the
+// process would spin.
 //
 // The _for_proc inners carry the logic with an explicit Proc so the
 // kernel test harness can drive them on a fresh proc_alloc'd Proc; the
@@ -7554,18 +7547,6 @@ s64 sys_burrow_attach_for_proc(struct Proc *p, u64 length_raw) {
     // work in page units.
     u64 length = (length_raw + (PAGE_SIZE - 1)) & ~(u64)(PAGE_SIZE - 1);
 
-    spin_lock(&p->as->lock);
-
-    // Pick a free VA — first-fit in the burrow-attach window. The gap is
-    // chosen and the VMA installed under one lock hold, so a sibling
-    // thread's concurrent attach cannot claim the same gap.
-    u64 vaddr;
-    if (vma_find_gap(p, length, EXEC_USER_BURROW_BASE,
-                     EXEC_USER_BURROW_TOP, &vaddr) != 0) {
-        spin_unlock(&p->as->lock);
-        return -1;
-    }
-
     // #65 (I-32): charge this Proc's anon-page floor BEFORE committing the
     // eager allocation. Under as->lock, so the check+charge is atomic against a
     // sibling attach (the cap is exact). A non-TCB Proc over its budget is
@@ -7583,18 +7564,32 @@ s64 sys_burrow_attach_for_proc(struct Proc *p, u64 length_raw) {
     // Fits u32: length is bounded by BURROW_ATTACH_MAX (256 MiB) above, whose
     // rounded page count is 65536.
     u32 npages = (u32)burrow_backing_pages(length);
-    if (!proc_page_charge(p, npages)) {
-        spin_unlock(&p->as->lock);
-        return -T_E_NOMEM;
-    }
+    spin_lock(&p->as->lock);
+    bool charged = proc_page_charge(p, npages);
+    spin_unlock(&p->as->lock);
+    if (!charged)                                    return -T_E_NOMEM;
 
     // burrow_create_anon: handle_count = 1 (the construction reference),
     // mapping_count = 0; pages allocated eagerly (power-of-2 rounded).
     struct Burrow *b = burrow_create_anon(length, proc_resource_exempt(p));
+
+    spin_lock(&p->as->lock);
     if (!b) {
         proc_page_uncharge(p, npages);
         spin_unlock(&p->as->lock);
         return -T_E_NOMEM;              // the pool refused: the cap's verdict (audit F10)
+    }
+
+    // Pick a free VA — first-fit in the burrow-attach window. The gap is
+    // chosen and the VMA installed under one lock hold, so a sibling
+    // thread's concurrent attach cannot claim the same gap.
+    u64 vaddr;
+    if (vma_find_gap(p, length, EXEC_USER_BURROW_BASE,
+                     EXEC_USER_BURROW_TOP, &vaddr) != 0) {
+        burrow_unref(b);
+        proc_page_uncharge(p, npages);
+        spin_unlock(&p->as->lock);
+        return -1;
     }
 
     // burrow_map installs the VMA (vma_alloc → burrow_acquire_mapping,
@@ -7613,7 +7608,9 @@ s64 sys_burrow_attach_for_proc(struct Proc *p, u64 length_raw) {
     // the record exists for every path that can later settle this region --
     // including one in another Proc, after this one has walked away. Recorded
     // only on success: the failure paths above uncharge directly and free the
-    // Burrow, so there is nothing left to attribute.
+    // Burrow, so there is nothing left to attribute. The handle goes under this
+    // hold: after it a sibling's detach could drop the mapping first, and this
+    // drop, which settles nothing, would be the last.
     burrow_charge_record(b, p, npages);
     burrow_unref(b);
 
@@ -8197,6 +8194,8 @@ static struct Burrow *mmap_eager_copy(struct AddrSpace *as, bool exempt,
     // any address space and is unreachable from a second thread until the caller
     // maps it, so the raw slot pointer cannot be freed under us.
     for (size_t slot = 0; slot < npages; slot++) {
+        // The reads need not sleep: the pages may all be cached.
+        if (slot > 0 && sched_loop_pause(slot - 1)) { mmap_eager_unwind(as, b); return NULL; }
         u8 *kva = (u8 *)burrow_lazy_slot_kva(b, slot);
         if (!kva) { mmap_eager_unwind(as, b); return NULL; }
         size_t got = 0;
@@ -9217,6 +9216,8 @@ s64 sys_icache_sync_for_proc(struct Proc *p, u64 vaddr, u64 length) {
     // ref keeps the Burrow alive. Bounded by JIT_REGION_MAX / PAGE_SIZE
     // iterations, paid for by the caller's own length.
     u64 done = 0;
+    size_t pages = 0;
+    s64 rc = 0;
     while (done < length) {
         u64 cur      = off + done;
         u64 page_off = cur & (PAGE_SIZE - 1);
@@ -9230,13 +9231,14 @@ s64 sys_icache_sync_for_proc(struct Proc *p, u64 vaddr, u64 length) {
             arch_icache_sync_range(kva + page_off, (size_t)chunk);
         }
         done += chunk;
+        if (sched_loop_pause(pages++)) { rc = -T_E_IO; break; }   // the thread is to die
     }
 
     // Dropped outside as->lock. If a sibling destroyed the region while we
     // synced, this is the last reference and frees it here -- correct, and the
     // reason the ref was taken at all.
     burrow_unref(b);
-    return 0;
+    return rc;
 }
 
 static s64 sys_icache_sync_handler(u64 vaddr, u64 length) {

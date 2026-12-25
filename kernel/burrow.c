@@ -178,10 +178,22 @@ struct Burrow *burrow_create_anon(size_t size, bool exempt) {
     size_t page_count = (size + PAGE_SIZE - 1) / PAGE_SIZE;
     unsigned order = order_for_pages(page_count);
 
-    struct page *pages = alloc_user_pages(order, KP_ZERO, exempt);
+    struct page *pages = alloc_user_pages(order, 0, exempt);
     if (!pages) {
         kmem_cache_free(g_vmo_cache, v);
         return NULL;
+    }
+    // Zeroed here and not by the allocator: this can be 256 MiB, and the CPU is
+    // given up in between.
+    const size_t whole = (size_t)1 << order;
+    for (size_t at = 0; at < whole; at += SCHED_LOOP_STRIDE) {
+        size_t n = whole - at < SCHED_LOOP_STRIDE ? whole - at : SCHED_LOOP_STRIDE;
+        pages_zero(pages + at, n);
+        if (sched_loop_pause(at + n - 1)) {
+            free_pages(pages, order);
+            kmem_cache_free(g_vmo_cache, v);
+            return NULL;
+        }
     }
 
     v->magic         = VMO_MAGIC;
@@ -477,8 +489,6 @@ struct Burrow *burrow_create_anon_shared(size_t size, struct AddrSpace *payer,
     return v;
 }
 
-#define WATERHOLE_STRIDE 256u       // pages between two yields
-
 struct Burrow *burrow_create_waterhole(size_t size, bool exempt) {
     if (size == 0 || size > (size_t)WATERHOLE_PAGES_MAX * PAGE_SIZE) return NULL;
     struct Burrow *v = burrow_create_anon_lazy(size);
@@ -486,13 +496,9 @@ struct Burrow *burrow_create_waterhole(size_t size, bool exempt) {
     v->type = BURROW_TYPE_WATERHOLE;
     burrow_futex_id_set(v);
     for (size_t slot = 0; slot < v->page_count; slot++) {
-        // The caller holds no lock, and chooses how long this takes.
-        if (slot % WATERHOLE_STRIDE == WATERHOLE_STRIDE - 1) {
-            (void)sched_yield_hint();
-            if (thread_die_pending(current_thread())) {
-                burrow_unref(v);
-                return NULL;
-            }
+        if (sched_loop_pause(slot)) {
+            burrow_unref(v);
+            return NULL;
         }
         struct page *pg = alloc_user_pages(0, KP_ZERO, exempt);
         // No payer for the nodes: the pool alone counts them.
@@ -574,6 +580,7 @@ int burrow_lazy_populate(struct AddrSpace *as, bool exempt, struct Burrow *v,
 
     size_t done = 0;
     for (; done < n; done++) {
+        if (done > 0 && sched_loop_pause(done - 1)) break;   // dying -> unwind below
         // alloc OUTSIDE v->lock: alloc_pages takes the buddy lock, and burrow.c's
         // leaf-lock discipline keeps the buddy strictly below v->lock (the same
         // reason burrow_decommit frees after unlocking).
@@ -609,6 +616,7 @@ int burrow_lazy_populate(struct AddrSpace *as, bool exempt, struct Burrow *v,
         // All-or-nothing: undo exactly what this call did, so the Burrow is left as
         // it was found and a caller that gives up can simply burrow_unref.
         for (size_t i = 0; i < done; i++) {
+            (void)sched_loop_pause(i);
             struct page *pg = NULL;
             struct page *freed[PAGEMAP_MAX_DEPTH];
             u32 nfreed = 0;
