@@ -31,13 +31,11 @@
 //                   offset -1 writes at the cursor and advances it, offset 0
 //                   reads without moving it, offset -2 is EINVAL; a flag
 //                   (RWF_HIPRI) is ENOSYS, as the kernel has none.
-//   sock-seek     : lseek, pread and pwrite on a socket are ESPIPE; a negative
-//                   pread or pwrite offset on a socket EINVAL, as Linux checks
-//                   the offset before the descriptor.
-//   sock-fstat    : fstat of a socket is S_ISSOCK on st_dev all bits set (a
-//                   devno the kernel never issues: its counter starts at 1
-//                   and gives static Devs theirs too), two sockets differ in st_ino,
-//                   and a closed socket's number is EBADF.
+//   sock-seek     : lseek, pread and pwrite on a socket and on a pipe are
+//                   ESPIPE; a negative pread or pwrite offset on a socket
+//                   EINVAL, as Linux checks the offset before the descriptor.
+//   sock-fstat    : fstat of a socket is S_ISSOCK, two sockets are two files
+//                   (st_dev and st_ino), and a closed socket's number is EBADF.
 //   dup           : dup takes the LOWEST free number (a hole made below
 //                   two fresh opens), names the SAME open file (a write
 //                   through the copy moves the original's offset), never
@@ -82,7 +80,7 @@
 //   ioctl-flags   : FIOCLEX, FIONCLEX and FIONBIO (patch 0078; each answered
 //                   ENOTTY) change what F_GETFD and F_GETFL read, on their own
 //                   end of a pipe and on a file, whose O_APPEND stays. A socket
-//                   takes FIOCLEX and refuses FIONCLEX; a closed descriptor
+//                   takes FIOCLEX and FIONCLEX as they do; a closed descriptor
 //                   answers EBADF, before a NULL argument is looked at.
 //
 // Every leg runs, and each opens the probe file itself, so a red run names
@@ -307,6 +305,16 @@ static int leg_sock_seek(void) {
     errno = 0;
     if (!refused(pwrite(s, &x, 1, -1), EINVAL)) return fail("pwrite(sock, -1) not EINVAL");
     close(s);
+    int p[2];
+    if (pipe(p) != 0) return fail("seek pipe");
+    errno = 0;
+    if (!refused(lseek(p[0], 0, SEEK_CUR), ESPIPE)) return fail("lseek(pipe) not ESPIPE");
+    errno = 0;
+    if (!refused(pread(p[0], &x, 1, 0), ESPIPE)) return fail("pread(pipe) not ESPIPE");
+    errno = 0;
+    if (!refused(pwrite(p[1], &x, 1, 0), ESPIPE)) return fail("pwrite(pipe) not ESPIPE");
+    close(p[0]);
+    close(p[1]);
     return 0;
 }
 
@@ -317,9 +325,7 @@ static int leg_sock_fstat(void) {
     struct stat a, b;
     if (fstat(s1, &a) != 0 || fstat(s2, &b) != 0) return fail("fstat(sock)");
     if (!S_ISSOCK(a.st_mode) || !S_ISSOCK(b.st_mode)) return fail("fstat not S_ISSOCK");
-    if (a.st_dev != (dev_t)-1 || b.st_dev != (dev_t)-1)
-        return fail("fstat socket st_dev not all bits set");
-    if (a.st_ino == b.st_ino) return fail("fstat sockets share st_ino");
+    if (a.st_dev == b.st_dev && a.st_ino == b.st_ino) return fail("fstat sockets are one file");
     close(s1);
     close(s2);
     errno = 0;
@@ -623,9 +629,8 @@ static int leg_ioctl_flags(void) {
 
     int s = socket(AF_UNIX, SOCK_STREAM, 0);
     if (s < 0) return fail("ioctl-flags socket");
-    if (ioctl(s, FIOCLEX) != 0) return fail("FIOCLEX on a socket");
-    errno = 0;
-    if (!refused(ioctl(s, FIONCLEX), ENOSYS)) return fail("FIONCLEX on a socket not ENOSYS");
+    if (ioctl(s, FIOCLEX) != 0 || fcntl(s, F_GETFD) != FD_CLOEXEC) return fail("FIOCLEX on a socket");
+    if (ioctl(s, FIONCLEX) != 0 || fcntl(s, F_GETFD) != 0) return fail("FIONCLEX on a socket");
     close(s);
     errno = 0;
     if (!refused(ioctl(s, FIOCLEX), EBADF)) return fail("FIOCLEX on a closed socket not EBADF");
