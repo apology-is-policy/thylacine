@@ -185,6 +185,11 @@ struct Dev {
     // shed drop live mounts.
     bool         devno_per_walker;
 
+    // The device number of this Dev's Spoors, minted by dev_register. An attach of a
+    // Dev with several instances gives its root one of its own instead. A Dev that
+    // was never registered (a test's) has 0.
+    u64          devno;
+
     // lends(c) -- may the resolver stand on `c`'s own position (spoor_lend) where it only
     // walks on from it or asks for its metadata? For a Dev whose walk takes something
     // bounded for the new position (a 9P fid): true while a zero-element walk of `c` would
@@ -704,6 +709,8 @@ struct Dev *dev_lookup_by_name(const char *name);
 // Number of Devs registered (excluding the sentinel). Tests use this to
 // verify boot-time registration count.
 int dev_count(void);
+// The i-th registered Dev, in the order of registration.
+struct Dev *dev_at(int i);
 #endif // KERNEL_TESTS
 
 // spoor_open_errno — the cause a FAILED `Dev.open` left on `c`, dispatched by

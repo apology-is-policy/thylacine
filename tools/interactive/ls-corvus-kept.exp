@@ -1,0 +1,293 @@
+#!/usr/bin/expect -f
+# ls-corvus-kept -- a user whose files corvus cannot read is still a user
+# (CORVUS-DESIGN.md 16.5). A file that cannot be read is not a file that is not there: taken for
+# one, it lets the first caller make the first user, and the next save writes over what was lost
+# to sight. The disk is damaged between the starts, with the machine off (tools/pool-edit.sh).
+#
+#   boot 1  the start makes its users: michael, susan, cora and those of its own checks.
+#   added   dora, whom the start does not know. It logs in every user that it made, and ends when
+#           one of them cannot: a user that is to be unread in a whole start is none of these.
+#   boot 2  dora logs in and leaves a file at home.
+#   damage  the wraps of dora and of cora are put aside, and the group `wheel` is cut out of
+#           identity.db, so that the next start makes it again: corvus saves its table while it
+#           cannot read the two.
+#   boot 3  cora is not made anew, though the start asks for her. The saved table has them both.
+#   damage  cora's wrap is back.
+#   boot 4  dora cannot log in; michael can. Then she gives her recovery phrase and a new
+#           passphrase: that opens her home, and the file is there.
+#   damage  no wrap can be read, and michael has another name in the table: the start asks for a
+#           michael first, before it has any right, and that name is free.
+#   boot 5  nobody becomes the first user beside those that cannot be read.
+#   damage  all is as after boot 4, but identity.db itself may not be read.
+#   boot 6  corvus refuses to start, and the table is, byte for byte, what it was.
+#   damage  the same with clearance.db.
+#   boot 7  corvus refuses to start.
+#   repair  the files may be read again.
+#   damage  beside each file of corvus's lies what a power cut in the middle of a save leaves there.
+#   boot 8  the machine is whole, and dora's new passphrase opens her home. The phrase that boot 4
+#           showed gives her another, and that opens it too. Nothing lies beside the
+#           files any more, though this start ends by a power cut too.
+#   damage  cora has another name in the table, as if it were one from before her.
+#   boot 9  the start makes a cora anew. The keys of the one before lie beside hers, byte for byte:
+#           they are the only ones to that home. The power is cut before that start logs cora in,
+#           which would fail: the home that lies there opens with the old keys alone.
+#
+# The image is one whose start tries corvus (BOOT_PROBES=y, as in --config ci).
+
+set ::env(THYLACINE_ACCEL) hvf
+
+source [file join [file dirname [info script]] lib.exp]
+
+lc_require_image {shell}
+
+set C /var/lib/corvus
+set KEPT "boot-from-disk"
+set OLD "dora comes in"
+set NEW "dora comes back"
+set DORA 1100
+
+set tmp [file rootname [lc_pool]].corvus-kept
+
+proc slurp {path} {
+    set f [open $path rb]; set b [read $f]; close $f
+    return $b
+}
+
+# The users in the table, each with its number, and where their records end. A record: id and gid
+# (4 bytes each), a byte for the backend, the count of further groups, the length of the name, those
+# groups, the name.
+proc users_of {b {end ""}} {
+    if {$end ne ""} { upvar $end at }
+    binary scan $b @12iu users
+    set at 20
+    set all {}
+    for {set n 0} {$n < $users} {incr n} {
+        if {[binary scan $b "@${at}iuiucucucu" i g k supp len] != 5} { lc_fail "identity.db ends in the record of a user" }
+        set name [expr {$at + 11 + 4 * $supp}]
+        set at [expr {$name + $len}]
+        dict set all [string range $b $name $at-1] $i
+    }
+    return $all
+}
+
+proc same_users {a b} {
+    foreach v {a b} {
+        set all {}
+        foreach {u i} [set $v] { lappend all "$u $i" }
+        set $v [lsort $all]
+    }
+    return [expr {$a eq $b}]
+}
+
+# identity.db as it is on the disk, its users, and the number of its groups.
+proc table {what} {
+    lc_disk "identity.db is read ($what)" "read $::C/identity.db $::tmp"
+    set b [slurp $::tmp]
+    if {[binary scan $b @12iuiu users groups] != 2} { lc_fail "identity.db has no header ($what)" }
+    lc_step "identity.db: [string length $b] bytes, $users users, $groups groups ($what)"
+    return [list $b [users_of $b] $groups]
+}
+
+# What corvus says of a table, and what it says of one with other numbers.
+proc loaded {live unread} { return [format {identity\.db loaded \(%d users, %d unread\)[\r\n]} $live $unread] }
+proc not_loaded {live} { return [format {(FATAL|identity\.db loaded \((?!%d users, 0 ))[^\r\n]*[\r\n]} $live] }
+
+# A record of a name is that name behind its length.
+proc named {name} { return [binary format ca* [string length $name] $name] }
+
+# Make the user dora on the disk, with a table that has her too, and give back her recovery phrase:
+# that of a user whom corvus makes is on no console.
+proc add_dora {table groups} {
+    set mint [file join $::lc_repo tools corvus-mint target release corvus-mint]
+    if {![file executable $mint]} { lc_fail "the build's corvus-mint is not there ($mint)" }
+    set ::env(CORVUS_USER_PASSPHRASE) $::OLD
+    if {[catch {exec $mint user dora $::tmp.h $::tmp.r} words]} { lc_fail "no files for dora: $words" }
+    if {[llength $words] != 24} { lc_fail "the phrase for dora has [llength $words] words, want 24" }
+    users_of $table end
+    binary scan $table @8iuiu next users
+    set next [expr {max($next, $::DORA + 1)}]
+    set user [binary format iiccc $::DORA $::DORA 0 0 4]dora
+    set group [binary format i $::DORA][named dora]
+    stage [string range $table 0 7][binary format iii $next [expr {$users + 1}] [expr {$groups + 1}]][string range $table 20 $end-1]$user[string range $table $end end]$group
+    lc_disk "dora is a user" "mkdir $::C/users/dora" "write $::C/users/dora/hybrid.corvus $::tmp.h" \
+        "write $::C/users/dora/recovery.corvus $::tmp.r" "write $::C/identity.db $::tmp"
+    file delete $::tmp.h $::tmp.r
+    return $words
+}
+
+# What the next `write` puts on the disk.
+proc stage {bytes} {
+    set f [open $::tmp wb]; puts -nonewline $f $bytes; close $f
+}
+
+# The commands that give one file of each of these users another name.
+proc renamed {users from to} {
+    set all {}
+    foreach u $users { lappend all "mv $::C/users/$u/$from $::C/users/$u/$to" }
+    return $all
+}
+
+# The names beside corvus's files, and dora's, under which a save puts a content that is not the
+# file's yet, or not any more.
+proc beside {what} {
+    set said [lc_disk "what lies beside the files ($what)" "ls $::C" "ls $::C/users/dora"]
+    return [regexp -all -inline {[^\s]+\.(?:tmp|old)\M} $said]
+}
+
+# A new passphrase for `name`, at the login. The new phrase, once two of its words went back.
+proc recover {name phrase pass phase} {
+    lc_send "!recover"
+    foreach {prompt text} [list "recover user: " $name "recovery phrase: " $phrase "new passphrase: " $pass "the same once more: " $pass] {
+        lc_expect $prompt "the recovery asks ($phase)"
+        lc_send $text
+    }
+    lc_expect "Passphrase reset." "the phrase gives $name a new passphrase ($phase)"
+    set new [lc_read_phrase $phase]
+    lc_send ""
+    lc_give_words $new $phase
+    lc_expect "Log in with your new passphrase." "the recovery is done ($phase)"
+    return $new
+}
+
+# ---------- boot 1 ----------
+lc_boot
+lc_start_says {Thylacine login: } {FATAL[^\r\n]*[\r\n]} "boot 1"
+lc_cut_power "boot 1"
+lassign [table "after boot 1"] first users groups
+foreach {u id} {michael 1000 susan 1001 cora 1002} {
+    if {![dict exists $users $u] || [dict get $users $u] != $id} { lc_fail "identity.db after boot 1 has no user $u with the number $id" }
+}
+set phrase [add_dora $first $groups]
+
+# ---------- boot 2 ----------
+set all [expr {[dict size $users] + 1}]
+lc_boot
+lc_start_says [loaded $all 0] [not_loaded $all] "boot 2"
+lc_login dora $OLD
+lc_run_expect "pwd" "/home/dora"
+# mv between two file servers saves the copy before it takes the source, and this source is the
+# system's: it stays, and mv says so when all else is done.
+lc_run_expect "mv /thylacine-version /home/dora/kept" "mv: cannot remove '/thylacine-version'"
+lc_run_expect "cat /home/dora/kept" $KEPT
+lc_cut_power "boot 2"
+lassign [table "after boot 2"] before users groups
+if {[dict size $users] != $all || ![dict exists $users dora]} { lc_fail "identity.db after boot 2 has no user dora" }
+set at [string first [named wheel] $before]
+if {$at < 24} { lc_fail "identity.db has no group `wheel` after boot 2" }
+set cut [string replace $before [expr {$at - 4}] [expr {$at + 5}]]
+stage [string replace $cut 16 19 [binary format i [expr {$groups - 1}]]]
+lc_pass "ls-corvus-kept: a user leaves a file at home"
+
+# ---------- boot 3 ----------
+lc_disk "two wraps are put aside, and the group wheel is gone" {*}[renamed {dora cora} hybrid.corvus first] "write $C/identity.db $tmp"
+lc_boot
+lc_start_says {corvus: the user cora is unread[^\r\n]*[\r\n]} {FATAL[^\r\n]*[\r\n]} "boot 3"
+lc_start_says {corvus: the user dora is unread[^\r\n]*[\r\n]} {FATAL[^\r\n]*[\r\n]} "boot 3"
+lc_start_says [loaded [expr {$all - 2}] 2] {FATAL[^\r\n]*[\r\n]} "boot 3"
+lc_start_says {cora already provisioned[^\r\n]*[\r\n]} {USER_CREATE cora (ok|OK|unexpected)[^\r\n]*[\r\n]} "boot 3"
+lc_start_says {GROUP_CREATE wheel ok[^\r\n]*[\r\n]} {GROUP_CREATE wheel already[^\r\n]*[\r\n]} "boot 3"
+lc_cut_power "boot 3"
+lassign [table "after boot 3"] after users3 groups3
+if {$groups3 != $groups} { lc_fail "corvus did not save its table in boot 3 ($groups3 groups, want $groups): the leg shows nothing" }
+if {![same_users $users3 $users]} {
+    lc_fail "the save of boot 3 lost a user that could not be read ([dict size $users3] users, want $all)"
+}
+lc_disk "cora's wrap is back" {*}[renamed cora first hybrid.corvus]
+lc_pass "ls-corvus-kept: a user whose wrap cannot be read is not made anew, and is saved with the others"
+
+# ---------- boot 4 ----------
+lc_boot
+lc_start_says [loaded [expr {$all - 1}] 1] {FATAL[^\r\n]*[\r\n]} "boot 4"
+lc_start_says {Thylacine login: } {FATAL[^\r\n]*[\r\n]} "boot 4"
+lc_send "dora"
+lc_expect "password: " "the passphrase is asked for"
+lc_send $OLD
+lc_expect "login incorrect" "a user whose wrap is gone is refused"
+lc_login michael correct-horse-battery-staple-v1
+lc_send "exit"
+lc_expect "Thylacine login: " "the login after michael"
+set second [recover dora $phrase $NEW "boot 4"]
+lc_login dora $NEW
+lc_run_expect "cat /home/dora/kept" $KEPT
+lc_cut_power "boot 4"
+lc_pass "ls-corvus-kept: a user whose wrap cannot be read is refused, and comes back by the recovery phrase"
+
+# ---------- boot 5 ----------
+lassign [table "before boot 5"] before
+set others [lsearch -all -inline -exact -not [dict keys $users] michael]
+set other [string map [list [named michael] [named michaex]] $before]
+if {$other eq $before} { lc_fail "identity.db has no user michael" }
+stage $other
+lc_disk "no wrap can be read, and michael is michaex in the table" {*}[renamed $others hybrid.corvus aside] "write $C/identity.db $tmp"
+lc_boot
+lc_start_says [loaded 0 $all] {(FATAL|identity\.db loaded \([1-9])[^\r\n]*[\r\n]} "boot 5"
+lc_start_says {USER_CREATE michael already provisioned[^\r\n]*[\r\n]} {USER_CREATE michael (ok|OK|unexpected)[^\r\n]*[\r\n]} "boot 5"
+lc_cut_power "boot 5"
+lassign [table "after boot 5"] after
+if {$after ne $other} { lc_fail "boot 5 changed identity.db" }
+lc_pass "ls-corvus-kept: nobody becomes the first user beside those that cannot be read"
+
+# ---------- boots 6 and 7 ----------
+stage $before
+lc_disk "the users are back" {*}[renamed $others aside hybrid.corvus] "write $C/identity.db $tmp"
+foreach {n db} {6 identity.db 7 clearance.db} {
+    lc_disk "$db may not be read" "read $C/$db $tmp" "chmod 000 $C/$db"
+    set was [slurp $tmp]
+    lc_boot
+    lc_start_says "corvus: FATAL [string map {. {\.}} $db] load failed\[^\r\n\]*\[\r\n\]" {USER_CREATE michael [^\r\n]*[\r\n]} "boot $n"
+    lc_cut_power "boot $n"
+    lc_disk "$db may be read again" "chmod 600 $C/$db" "read $C/$db $tmp"
+    if {[slurp $tmp] ne $was} { lc_fail "boot $n changed $db" }
+}
+lc_pass "ls-corvus-kept: a table that cannot be read stops corvus, and is left alone"
+
+# ---------- boot 8 ----------
+stage "no content of corvus's"
+set more {}
+foreach f {identity.db clearance.db system-wrap system-recovery-wrap users/dora/hybrid.corvus users/dora/recovery.corvus} {
+    lappend more "write $C/$f.tmp $tmp" "write $C/$f.old $tmp"
+}
+lc_disk "a save of each file broke off" {*}$more
+file delete -force $tmp
+if {[llength [beside "before boot 8"]] != 12} { lc_fail "not all 12 names are beside the files before boot 8: the leg shows nothing" }
+lc_boot
+lc_start_says [loaded $all 0] [not_loaded $all] "boot 8"
+lc_login dora $NEW
+lc_run_expect "cat /home/dora/kept" $KEPT
+lc_send "exit"
+lc_expect "Thylacine login: " "the login after dora"
+recover dora $second "$NEW." "boot 8"
+lc_login dora "$NEW."
+lc_run_expect "cat /home/dora/kept" $KEPT
+lc_cut_power "boot 8"
+set left [beside "after boot 8"]
+if {[llength $left]} { lc_fail "the start of boot 8 leaves beside its files: $left" }
+lc_pass "ls-corvus-kept: with the files back the machine is whole, and the new passphrase opens the home"
+
+# ---------- boot 9 ----------
+# Both key files of cora's, with `to` behind their names.
+proc keys_of_cora {to} {
+    set all {}
+    foreach f {hybrid.corvus recovery.corvus} {
+        lc_disk "cora's $f$to is read" "read $::C/users/cora/$f$to $::tmp"
+        lappend all [slurp $::tmp]
+        file delete $::tmp
+    }
+    return $all
+}
+lassign [table "before boot 9"] before
+set other [string map [list [named cora] [named corx]] $before]
+if {$other eq $before} { lc_fail "identity.db has no user cora" }
+set keys [keys_of_cora ""]
+if {"" in $keys} { lc_fail "cora has no keys before boot 9: the leg shows nothing" }
+stage $other
+lc_disk "the table is one without cora" "write $C/identity.db $tmp"
+lc_boot
+lc_start_says {corvus: users/cora had keys of nobody's; they are kept there, with \.1 behind their names[\r\n]} {USER_CREATE cora [^\r\n]*[\r\n]} "boot 9"
+lc_start_says {USER_CREATE cora ok[^\r\n]*[\r\n]} {USER_CREATE cora (already|unexpected|transport)[^\r\n]*[\r\n]} "boot 9"
+lc_cut_power "boot 9"
+if {[keys_of_cora ".1"] ne $keys} { lc_fail "the keys of the cora before are not what they were" }
+if {[keys_of_cora ""] eq $keys} { lc_fail "the new cora has the keys of the one before" }
+lc_pass "ls-corvus-kept: a user made anew does not cost the one before the only keys to a home"
+lc_pass "ls-corvus-kept: what corvus cannot read, it keeps"
+exit 0

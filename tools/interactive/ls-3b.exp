@@ -42,6 +42,30 @@ lc_pass "LS-3b(b): cp file"
 lc_run_expect "mv /home/michael/l3b/cpy3b /home/michael/l3b/mvd3b; cat /home/michael/l3b/mvd3b" "cu-mk-3b71"
 lc_pass "LS-3b(c): mv file"
 
+# (c2) -n leaves what is there, for mv and for cp, and takes a free name. A name that cannot be
+# looked at is not a free one: here it lies below a file. A link is there wherever it leads: this one,
+# which leads nowhere, is the boot probe's, where michael may write nothing, so that a move is refused.
+proc status_is {want} { lc_run_expect "echo rc3b-\$status | tr a-z A-Z" "RC3B- $want" }
+set n /home/michael/l3b
+lc_send "echo stays-3b22 > $n/kept3b; echo goes-3b23 > $n/new3b; mv -n $n/new3b $n/kept3b; cp -n $n/new3b $n/kept3b"
+lc_run_expect "cat $n/kept3b $n/new3b" "stays-3b22\r\ngoes-3b23"
+lc_send "mv -n $n/new3b $n/kept3b"
+status_is 0
+lc_send "cp -n $n/new3b $n/kept3b"
+status_is 0
+lc_send "mv -n $n/new3b /d1-symlink/l_dead"
+status_is 0
+lc_run_expect "mv -n $n/new3b $n/kept3b/x" "mv: cannot stat '$n/kept3b/x': "
+status_is 1
+lc_run_expect "cp -n $n/new3b $n/kept3b/x" "cp: cannot stat '$n/kept3b/x': "
+status_is 1
+lc_run_expect "mv -n $n/none3b $n/kept3b" "mv: cannot stat '$n/none3b': "
+status_is 1
+lc_run_expect "cp -n $n/none3b $n/kept3b" "cp: cannot stat '$n/none3b': "
+status_is 1
+lc_run_expect "cp -n $n/new3b $n/cpn3b; mv -n $n/new3b $n/mvn3b; cat $n/cpn3b $n/mvn3b" "goes-3b23\r\ngoes-3b23"
+lc_pass "LS-3b(c2): -n replaces nothing"
+
 # (d) touch a new empty file; ls shows it among the dir's entries.
 lc_send "touch /home/michael/l3b/tch3b"
 lc_run_expect "ls /home/michael/l3b" "tch3b"
@@ -203,5 +227,5 @@ if {$st1 != 0 || $rm != 0 || [lsearch -exact $gone 0] >= 0} {
 lc_pass "LS-3b(p): cp -a copies, and rm -r removes, empty directories their owner made without the search bit or the read bit, at the top and below"
 
 lc_quit
-lc_pass "LS-CI ls-3b: mkdir + touch + cp + mv + tee + times + env + /env redirect + rm + empty 0600/0300 directories all verified"
+lc_pass "LS-CI ls-3b: mkdir + touch + cp + mv + -n + tee + times + env + /env redirect + rm + empty 0600/0300 directories all verified"
 exit 0

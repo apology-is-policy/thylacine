@@ -19,6 +19,7 @@ extern crate alloc;
 pub mod debug;
 pub mod diag;
 pub mod editor;
+pub mod save;
 pub mod syntax;
 pub mod text;
 pub mod theme;

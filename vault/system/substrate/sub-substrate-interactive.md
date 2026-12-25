@@ -14,6 +14,7 @@ code:
   - tools/interactive/service-capacity.exp
   - tools/interactive/ls-halcyon-clipboard-pty-capacity.exp
   - tools/interactive/lib.exp
+  - tools/pool-edit.sh
   - tools/interactive/serial-bridge.py
   - tools/interactive/serial-listen.py
   - tools/interactive/test-serial-bridge.py
@@ -61,7 +62,7 @@ locks: []
 abis: []
 design: ["docs/LIFE-SUPPORT.md"]
 created: 2026-08-01
-updated: 2026-12-22
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -514,6 +515,29 @@ this as a guest failure and retries it (OPEN-BUGS 2026-10-29T02:58Z).
 it. An absent record, or one with no `payloads=` line, refuses outright. It
 prints `LS-CI FAIL: image refused: ...` and exits 1 without lc_fail's VM
 evidence, because no VM exists yet. Only the Warp scenarios call it so far.
+
+`tools/pool-edit.sh <pool.img> "<command>" ...` serves the image of a machine that is off with the
+build's own host file server and runs `stratum-fs` commands on it, as the system principal.
+`ls-corvus-kept` uses it to damage a disk between starts and to compare what corvus left there. A
+scenario takes the image from `THYLACINE_POOL_IMG`, its slot's own copy, never the baked one. It cuts
+the power with QEMU's own quit key and waits for the end of the file: `lc_vm_kill` ends only a machine
+behind the serial bridge, and a second machine must not start on a disk the first still has. What a
+guest's shell writes is not on the disk until something syncs (the file server saves on request
+only), so it saves a file with `mv` between two file servers before the cut. The tool refuses an
+image that a machine has open: it asks for an fcntl lock itself, since QEMU's lock and the file
+server's do not see each other on Linux, and `qemu-img info` does not refuse on macOS. The lock lasts
+as long as the script or its server does, and is gone when the script returns. The library
+has the four steps for any scenario: `lc_pool`, `lc_disk`, `lc_cut_power` and `lc_start_says`.
+
+`ls-lean-accounts` is for an image without the start's probes and skips on any other.
+`tools/check-production.sh --all` bakes one, runs it, and takes only its PASS for a pass: a default
+account whose wrap is gone must not keep the others from the login.
+
+A pool baked with `FIRST_START=y` (`owner=none` in the record) has no account, so `lc_require_image`
+refuses it for every scenario that does not name the need `noowner`, and refuses any other pool for
+one that does. `ls-first-start` cuts the power, and saves a file before it, as `ls-corvus-kept` does.
+It also looks at the screen (`picture`): the serial line ends its lines itself, so a program that never
+set the console's mode reads right there and wrong on the screen.
 
 ## Performance
 
