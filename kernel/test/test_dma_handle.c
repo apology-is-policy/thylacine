@@ -438,11 +438,14 @@ void test_dma_a_limit_refuses_a_buffer(void) {
     hidx_t h = error ? -1 : handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_MAP, four);
     if (!error && h < 0) error = "control: a handle to four";
     if (h >= 0) four = NULL;
-    if (!error && handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_MAP, one) != -T_E_NOMEM) error = "a fifth page is refused";
+    hidx_t fifth = error ? -1 : handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_MAP, one);
+    if (!error && fifth != -T_E_NOMEM) error = "a fifth page is refused";
     if (!error && account_used(mine, CLASS_RETAIN) != 4u) error = "and not paid for";
     if (!error && sys_dma_map_for_proc(p, (u64)h, 0x140000000ull, VMA_PROT_READ) < 0) error = "what it keeps already it may map";
     if (h >= 0) (void)handle_close(p, h);
-    if (!error && handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_MAP, one) != -T_E_NOMEM) error = "the mapping still keeps the four";
+    if (!error) fifth = handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_MAP, one);
+    if (!error && fifth != -T_E_NOMEM) error = "the mapping still keeps the four";
+    if (fifth >= 0) one = NULL;         // granted after all: the table's
     if (p) test_proc_free_drained(p);
     if (four) kobj_dma_unref(four);
     if (one) kobj_dma_unref(one);
