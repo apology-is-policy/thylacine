@@ -15296,7 +15296,7 @@ s64 viv_poll_translated(struct Proc *p, struct pollfd *kfds, u64 nfds, s32 timeo
     // zero" -- the entry is INERT and contributes nothing to the count. That is
     // how every fixed-array event loop disables a slot without compacting.
     // Thylacine's poll says the opposite and documents it (poll.h: "negative =>
-    // POLLNVAL"): poll_scan_one returns 1 for such an entry, which is a
+    // POLLNVAL"): poll_resolve_one answers such an entry so, which is a
     // perfectly good NATIVE ABI and is not Linux's.
     //
     // Passing them through is therefore not a pass-through at all. ANY

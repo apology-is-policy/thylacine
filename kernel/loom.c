@@ -3155,8 +3155,8 @@ static void loom_admitted(struct Loom *l, struct loom_async_op *spare) {
 // advances the CQ while the owner sleeps in poll(), so it never signals --
 // correct, not useful. POLLOUT (SQ space) is not modelled at v1.0: the
 // compositor submits via SQPOLL/ENTER and never blocks on a full SQ. The
-// keep_out ref-retention in poll_scan_one holds the loom_ref across the sleep
-// once pw lists on cq_waiters (handle_put's loom_unref pairs it).
+// ref that poll_resolve_one takes holds the Loom for the whole pass, the sleep
+// with pw on cq_waiters included (handle_put's loom_unref pairs it).
 short loom_poll(struct Loom *l, short events, struct poll_waiter *pw) {
     if (!l || l->magic != LOOM_MAGIC) return POLLERR;
     short revents = 0;
