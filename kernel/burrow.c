@@ -2036,6 +2036,16 @@ int burrow_protect(struct Proc *p, u64 vaddr, size_t length, u32 prot, bool seal
 }
 
 void burrow_gone_end(struct AddrSpace *as, struct vma_gone *gone) {
+    // The tables first: they are paid for, no other call finds them, and the last drop of a
+    // file may sleep. Others may have mapped the range again, and touched it: such a table
+    // has a leaf.
+    while (gone->tables < gone->tables_end) {
+        piece_gap(as, 0);
+        spin_lock(&as->lock);
+        gone->tables = mmu_reclaim_tables(as, gone->tables, gone->tables_end, PIECE_STEPS);
+        spin_unlock(&as->lock);
+        sched_loop_offer(SCHED_LOOP_STRIDE - 1u);
+    }
     burrow_free_deferred(gone->dead);
     gone->dead = NULL;
     if (gone->linked) {
@@ -2047,13 +2057,6 @@ void burrow_gone_end(struct AddrSpace *as, struct vma_gone *gone) {
         *at = gone->next;
         gone->linked = false;
         spin_unlock(&as->lock);
-    }
-    // Others may have mapped the range again, and touched it: such a table has a leaf.
-    while (gone->tables < gone->tables_end) {
-        spin_lock(&as->lock);
-        gone->tables = mmu_reclaim_tables(as, gone->tables, gone->tables_end, PIECE_STEPS);
-        spin_unlock(&as->lock);
-        sched_loop_offer(SCHED_LOOP_STRIDE - 1u);
     }
 }
 

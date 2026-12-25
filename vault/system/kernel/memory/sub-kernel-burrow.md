@@ -1093,7 +1093,8 @@ Two parts no piece cuts, and they go in the hold. A shared-in mapping's leaves: 
 shared budget's 32768. With 16384 of them, one in each GiB (so each in two tables of its own) and an
 untouched mapping before each, the hold is 27 ms on the Pi and the whole unmap 159 ms. Of the tables they
 empty, `GONE_TABLES` (64) go back in the hold, and the rest after it, in pieces
-(`burrow_gone_end`). And a device
+(`burrow_gone_end`). They are the first thing given back there: they stay paid for, no other call
+finds them, and the free of a dead Burrow may close a file and sleep. And a device
 window (MMIO, DMA, host memory), its leaves and itself: only the holder of a hardware claim
 has one, and the claim is free when the call returns.
 
@@ -1141,9 +1142,9 @@ but the cache's can reach the map -- the {1,0} idleness the cache proves
 under its own lock -- which is what makes freeing a page nothing else names
 safe. No address space is refunded here: a FILE page's holders were refunded
 when their leaves went ([[sub-kernel-vma]]), and an idle image has none. The
-protect, the unmap, the decommit and the detach's phase 2 clear their leaves
-through `vma_uninstall_range_in` now, mapping by mapping, so a FILE mapping's
-refund lands on the right counter.
+protect, the unmap and the decommit clear their leaves
+through `vma_uninstall_range_in`, and the detach's phase 2 in the same way, mapping by mapping,
+so a FILE mapping's refund lands on the right counter.
 
 ## The test file is claimed, not newly described (2026-10-07)
 

@@ -862,7 +862,8 @@ void test_protect_uninstall_range_skips_absent_subtrees(void) {
 }
 
 // Nor is an entry passed over worth a walk from the root: of eight tables of tables with a
-// leaf table each, two walks for each, not one for each of their 4096 entries.
+// leaf table each, in the middle of it, two walks for each. The empty entries before the leaf
+// table cost none.
 void test_protect_uninstall_range_passes_tables_in_place(void) {
     struct Proc *p = mk();
     TEST_ASSERT(p != NULL, "proc_alloc");
@@ -870,7 +871,7 @@ void test_protect_uninstall_range_passes_tables_in_place(void) {
     s64 va = reserve(p, 8 * GIB, PR_RW, 30);
     bool in = va > 0;
     for (u64 i = 0; in && i < 8; i++)
-        in = fault(p, (u64)va + i * GIB + 5 * PAGE_SIZE, true) == FAULT_HANDLED;
+        in = fault(p, (u64)va + i * GIB + (300ull << 21) + 5 * PAGE_SIZE, true) == FAULT_HANDLED;
     u64 walks = mmu_root_walks();
     long kept = in ? mmu_uninstall_user_range_keep_tables(p->as, (u64)va, (u64)va + 8 * GIB) : -1;
     walks = mmu_root_walks() - walks;

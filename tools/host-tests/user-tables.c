@@ -9,14 +9,18 @@
 //     waited for, no later than the call's contract says;
 //   - each table's count is of its valid entries, and its lines are the ones they are in;
 //     no table above a leaf table is empty, and the space pays for the tables there are;
+//   - a table goes back only when no CPU may read it any more: one that was in place can be
+//     read until an address under it was invalidated, and then waited for, after its unlink;
 //   - a clear read what a second walk reads, that finds the empty lines by looking;
 //   - mmu_leaves_end ends where that second walk does, with as many leaves and steps left.
 //
 // `holds`: a leaf kept in each GiB of a large part of the window, and untouched memory
-// between. No hold of the space's lock may read more than a few entries for each mapping,
-// nor give back more than a few tables.
+// between. No hold of the space's lock may read more than a few entries for each mapping to
+// find its leaves (the look through each table that is freed is not in it), nor give back
+// more than a few tables. An unmap's holds wait once for all leaves and once for each table
+// that goes, and the CPU is offered between two holds that give the rest of the tables back.
 //
-// One thread, one CPU: what a second one sees between a store and its barrier is not asked.
+// One thread: the other CPUs are what they may still hold, and a store's barrier is not asked.
 // Usage: SEED ROUNDS random | SEED GIBS holds
 
 #define REAL_TABLES
@@ -26,7 +30,8 @@ void spoor_clunk(struct Spoor *c)  { (void)c; FAIL("spoor_clunk was called"); }
 int  image_cache_reclaim_dev(int dc, u64 devno) { (void)dc; (void)devno; FAIL("the image cache was asked"); return 0; }
 void spoor_keep(struct Spoor *c)   { (void)c; FAIL("spoor_keep was called"); }
 void spoor_unkeep(struct Spoor *c) { (void)c; FAIL("spoor_unkeep was called"); }
-static void look_at_records(void) {}
+static bool g_offered;
+static void look_at_records(void) { g_offered = true; }
 
 #define TOP     (1ull << 47)
 #define GIB     (1ull << 30)
@@ -51,25 +56,81 @@ static struct leaf *leaf_at(u64 va) {
 }
 static struct leaf *leaf_no(u32 k) { return &g_leaf[g_used_slots[k]]; }
 
+// And of the tables: by the level of each and the block it maps, the page a CPU may have read
+// the way to. Any CPU may walk at any time, so what is in place at a look, or still in place
+// when a wait ends, is held.
+static struct AddrSpace *g_as;
+static const u32 g_shift[3] = { 39, 30, 21 };
+static struct way { u64 key; const struct page *pg; enum cached cached; } g_way[SLOTS];
+static u32 g_used_ways[SLOTS], g_nways;
+
+static struct way *way_at(int level, u64 va, bool make) {
+    const u32 shift = g_shift[level - 1];
+    const u64 key = (va >> shift << shift) | (u64)level;
+    u32 i = (u32)((key * 0x9E3779B97F4A7C15ull) >> 48) % SLOTS;
+    while (g_way[i].key != 0 && g_way[i].key != key) i = (i + 1) % SLOTS;
+    if (g_way[i].key == 0) {
+        if (!make) return NULL;
+        if (g_nways == SLOTS / 2) FAIL("too many tables for this program");
+        g_way[i].key = key;
+        g_used_ways[g_nways++] = i;
+    }
+    return &g_way[i];
+}
+static void way_held(int level, u64 va, const struct page *pg) {
+    struct way *w = way_at(level, va, true);
+    if (w->cached != NONE && w->pg != pg) FAIL("a CPU may still read the table that was at %llx", va);
+    w->pg     = pg;
+    w->cached = HELD;
+}
+static const struct page *table_in_place(int level, u64 va) {
+    paddr_t pa = g_as->pgtable_root;
+    for (int l = 0; l < level; l++) {
+        const u64 e = ((const u64 *)pa_to_kva(pa))[(va >> g_shift[l]) & 511u];
+        if (!(e & PTE_VALID)) return NULL;
+        pa = e & ~0xFFFull;
+    }
+    return pa_to_page(pa);
+}
+
+static u64 g_waits;
 void host_invalidate(u64 page) {
-    struct leaf *l = leaf_at(page << PAGE_SHIFT);
+    const u64 va = page << PAGE_SHIFT;
+    struct leaf *l = leaf_at(va);
     if (l->cached == HELD) l->cached = INVALIDATED;
+    for (int level = 1; level <= 3; level++) {
+        struct way *w = way_at(level, va, false);
+        if (w && w->cached == HELD) w->cached = INVALIDATED;
+    }
     g_waiting++;
     g_told++;
 }
 void host_wait(void) {
+    g_waits++;
     for (u32 k = 0; g_waiting && k < g_nleaves; k++)
         if (leaf_no(k)->cached == INVALIDATED) leaf_no(k)->cached = NONE;
+    for (u32 k = 0; g_waiting && k < g_nways; k++) {
+        struct way *w = &g_way[g_used_ways[k]];
+        if (w->cached == INVALIDATED)
+            w->cached = table_in_place((int)(w->key & 3u), w->key & ~0xFFFull) == w->pg ? HELD : NONE;
+    }
     g_waiting = 0;
 }
 static bool g_only_tables;                      // no other page is freed in this run
-static void table_page_freed(void) {
+static void table_page_freed(const struct page *pg) {
     if (!g_only_tables) return;
     if (g_told == 0) FAIL("a table is freed, and nobody was told");
     if (g_waiting)   FAIL("a table is freed before the wait");
+    for (u32 k = 0; k < g_nways; k++)
+        if (g_way[g_used_ways[k]].pg == pg && g_way[g_used_ways[k]].cached != NONE)
+            FAIL("a table is freed, and a CPU may still read it");
     g_told = 0;
 }
-paddr_t proc_pgtable_create(void) { return page_to_pa(alloc_user_pages(0, KP_ZERO, true)); }
+paddr_t proc_pgtable_create(void) {
+    struct page *root = alloc_user_pages(0, KP_ZERO, true);
+    if (!root) FAIL("the fixture's root");
+    return page_to_pa(root);
+}
 static void tables_free(paddr_t pa, int level) {
     const u64 *t = (const u64 *)pa_to_kva(pa);
     for (u32 i = 0; level < 3 && i < 512; i++) if (t[i] & PTE_VALID) tables_free(t[i] & ~0xFFFull, level + 1);
@@ -78,13 +139,12 @@ static void tables_free(paddr_t pa, int level) {
 }
 void proc_pgtable_destroy(paddr_t root) {
     g_waiting = 0;                              // it dies with its space: no CPU walks it any more
+    for (u32 k = 0; k < g_nways; k++) g_way[g_used_ways[k]] = (struct way){ 0 };
+    g_nways = 0;
     tables_free(root, 0);
 }
 
 // ---- A second walk --------------------------------------------------------------------
-
-static struct AddrSpace *g_as;
-static const u32 g_shift[3] = { 39, 30, 21 };
 
 static const u64 *table_of(paddr_t pa) { return (const u64 *)pa_to_kva(pa & ~0xFFFull); }
 static bool line_empty(const u64 *t, u32 i) {
@@ -171,6 +231,7 @@ static u32 look_at_table(paddr_t pa, int level, u64 va) {
     if (pg->refcount != valid)       FAIL("a table counts %u entries and has %u", pg->refcount, valid);
     if (pg->table_lines != lines)    FAIL("a table's lines are %llx and it has %llx", pg->table_lines, lines);
     if (valid == 0 && level < 3)     FAIL("an empty table above the leaf tables");
+    way_held(level, va, pg);
     g_tables++;
     g_empty += valid == 0;
     return leaves;
@@ -237,16 +298,12 @@ static void some_installs(void) {
     for (u32 i = 0; i < 16; i++) pa[i] = 0x1000;
     if (stride == PAGE_SIZE && rnd(2)) {
         const u32 run = 1 + n % 16;
-        if (va + run * PAGE_SIZE <= TOP && !leaf_at(va)->there) {
-            for (u32 i = 0; i < run; i++) if (leaf_at(va + i * PAGE_SIZE)->there) return;
-            if (mmu_install_user_run(g_as, false, va, pa, run, VMA_PROT_READ, 1) == 0)
-                for (u32 i = 0; i < run; i++) put(va + i * PAGE_SIZE, 0);
-            else {                              // some of them may stand
-                g_refused++;
-                for (u32 i = 0; i < run; i++)
-                    if (has_leaf(va + i * PAGE_SIZE)) put(va + i * PAGE_SIZE, 0);
-            }
-        }
+        bool room = va + run * PAGE_SIZE <= TOP;
+        for (u32 i = 0; room && i < run; i++) room = !leaf_at(va + i * PAGE_SIZE)->there;
+        const int rc = room ? mmu_install_user_run(g_as, false, va, pa, run, VMA_PROT_READ, 1) : 0;
+        g_refused += rc != 0;                   // and some of them may stand
+        for (u32 i = 0; room && i < run; i++)
+            if (rc == 0 || has_leaf(va + i * PAGE_SIZE)) put(va + i * PAGE_SIZE, 0);
     } else {
         for (u32 i = 0; i < n && va < TOP; i++, va += stride)
             put(va, rnd(8) ? mmu_install_user_pte(g_as, false, va, 0x1000, VMA_PROT_READ, false)
@@ -371,13 +428,22 @@ static int random_calls(u32 rounds) {
 
 // ---- Holds ----------------------------------------------------------------------------
 
-static u64 g_reads, g_most, g_pauses, g_gaps;
-static u32 g_tables_then, g_most_tables;
+static u64 g_reads, g_most, g_pauses, g_gaps, g_waits_then;
+static u32 g_tables_then, g_most_tables, g_way_back;
+static bool g_unmapping;
 static struct Proc *g_p;
 static void hold_ends(void) {
     if (!g_p) return;
-    const u64 reads = mmu_uninstall_pte_calls() - g_reads;
+    const u64 reads = mmu_uninstall_pte_calls() - g_reads, waits = g_waits - g_waits_then;
     const u32 now = g_p->as->pgtable_pages, tables = g_tables_then > now ? g_tables_then - now : 0;
+    if (g_unmapping && waits > tables + 1u) FAIL("one hold waited %llu times and gave back %u tables", waits, tables);
+    if (g_unmapping && tables) {                // the unmap's own hold is the first of them
+        if (g_way_back == 0 && tables > 3 * GONE_TABLES + 3) FAIL("one hold gave back %u tables", tables);
+        if (g_way_back > 1 && !g_offered)       FAIL("tables go back in two holds, and no offer between");
+        g_way_back++;
+        g_offered = false;
+    }
+    g_waits_then = g_waits;
     if (reads > g_most)         g_most = reads;
     if (tables > g_most_tables) g_most_tables = tables;
     g_reads += reads;
@@ -414,14 +480,17 @@ static void holds(u32 gibs, bool lent, bool between_them, bool fork) {
     }
     const u32 mappings = g_as->vma_count;
     hold_ends();
-    g_most  = g_most_tables = 0;
+    g_most = g_most_tables = g_way_back = 0;
+    g_unmapping = !fork;
     struct AddrSpace *child = NULL;
     if (fork) child = addrspace_clone(g_as, true);
     else if (burrow_detach_range(g_p, base, gibs * GIB) != 0) FAIL("the unmap");
+    g_unmapping = false;
     if (fork && !child) FAIL("the fork");
     if (!fork && g_as->pgtable_pages) FAIL("%u tables stay after the unmap", g_as->pgtable_pages);
     if (g_most > 24ull * mappings) FAIL("%u mappings, and one hold read %llu entries", mappings, g_most);
     if (g_most_tables > 3 * SCHED_LOOP_STRIDE) FAIL("one hold gave back %u tables", g_most_tables);
+    if (!fork && g_way_back < 3) FAIL("the fixture's tables go back in %u holds", g_way_back);
     printf("%u mappings, %llu entries in a hold, %u tables", mappings, g_most, g_most_tables);
     if (child) addrspace_unref(child);
     addrspace_unref(g_as);

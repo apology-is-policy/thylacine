@@ -126,12 +126,12 @@ struct page *alloc_user_pages_for(struct MemoryAccount *a, unsigned order, unsig
     return alloc_user_pages(order, flags, exempt);
 }
 #ifdef REAL_TABLES
-static void table_page_freed(void);
+static void table_page_freed(const struct page *pg);
 #endif
 void free_pages(struct page *p, unsigned order) {
     const u32 at = (u32)(p - _g_struct_pages), n = 1u << order;
 #ifdef REAL_TABLES
-    if (!g_data[at]) table_page_freed();
+    if (!g_data[at]) table_page_freed(p);
 #endif
     for (u32 k = at; k < at + n; k++) {
         if (!g_used[k])     FAIL("page %u is freed twice", k);

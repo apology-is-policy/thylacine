@@ -1480,6 +1480,27 @@ static void ll_reads_beside(struct AddrSpace *as, u64 at) {
     g_ll_reads  = now;
     g_ll_tables = tables;
 }
+// A file mapped in front of them: its last drop may sleep, so the tables are back by then.
+static struct AddrSpace *g_ll_closed_in;
+static u32 g_ll_tables_at_close;
+static int ll_close_beside_tables(struct Spoor *c) {
+    (void)c;
+    g_ll_tables_at_close = __atomic_load_n(&g_ll_closed_in->pgtable_pages, __ATOMIC_RELAXED);
+    return 0;
+}
+static struct Dev g_ll_counting_dev = { .dc = '?', .name = "counts tables when it is closed", .close = ll_close_beside_tables };
+static bool ll_map_counting_file(struct Proc *p, u64 va) {
+    struct Spoor *c = spoor_alloc(&g_ll_counting_dev);
+    struct Burrow *b = c ? image_lookup_or_create(c, 0, PAGE_SIZE, false, BURROW_FILE_LIMIT_UNKNOWN, p->as, true) : NULL;
+    if (!b) { if (c) spoor_clunk(c); return false; }
+    g_ll_closed_in = p->as;
+    spin_lock(&p->as->lock);
+    const bool ok = burrow_map(p, b, va, PAGE_SIZE, VMA_PROT_READ) == 0;
+    spin_unlock(&p->as->lock);
+    burrow_unref(b);
+    g_ll_tables_at_close = ~0u;
+    return ok;
+}
 static const char *ll_sparse(struct Proc *p, bool lent, bool fork) {
     const u64 gib = 1ull << 30;
     const u32 gibs = 300;
@@ -1487,13 +1508,14 @@ static const char *ll_sparse(struct Proc *p, bool lent, bool fork) {
     s64 va = sys_burrow_reserve_for_proc(p, gibs * gib, BURROW_PROT_READ, 30);
     if (va <= 0 || burrow_detach_range(p, (u64)va, gibs * gib) != 0) return "fixture: 300 GiB of the window";
     struct Burrow *server = burrow_create_anon(PAGE_SIZE, true);
-    bool ok = server != NULL;
+    bool ok = server != NULL && ll_map_counting_file(p, (u64)va);
     for (u32 i = 0; ok && i < gibs; i++) {
         const u64 at = (u64)va + i * gib, last = at + gib - PAGE_SIZE;
-        struct Burrow *between = burrow_create_anon_lazy(gib - PAGE_SIZE);
+        const u64 free = i ? at : at + PAGE_SIZE;                   // past the file
+        struct Burrow *between = burrow_create_anon_lazy(last - free);
         struct Burrow *own = lent ? NULL : burrow_create_anon_shared(PAGE_SIZE, p->as, true);
         spin_lock(&p->as->lock);
-        ok = between && burrow_map(p, between, at, gib - PAGE_SIZE, VMA_PROT_RW) == 0 &&
+        ok = between && burrow_map(p, between, free, last - free, VMA_PROT_RW) == 0 &&
              (lent ? burrow_share_into(p, server, last, VMA_PROT_RW) == 0
                    : own && burrow_map(p, own, last, PAGE_SIZE, VMA_PROT_RW) == 0);
         spin_unlock(&p->as->lock);
@@ -1518,8 +1540,9 @@ static const char *ll_sparse(struct Proc *p, bool lent, bool fork) {
     if (!ok || rc != 0 || g_ll_pauses == 0)           return "fixture: a page touched in each of 300 GiB";
     if (g_ll_read_in_hold == 0)                       return "control: the hold reads something";
     if (g_ll_read_in_hold > 2ull * gibs * 24u)        return "a line of each table, and not the table";
-    if (g_ll_tables_in_hold > 3u * SCHED_LOOP_STRIDE) return "few tables go back in the hold";
+    if (g_ll_tables_in_hold > 3u * GONE_TABLES + 3u)  return "few tables go back in the hold";
     if (p->as->pgtable_pages != tables)               return "and all of them before the call returns";
+    if (g_ll_tables_at_close != tables)               return "and before the file is closed";
     return NULL;
 }
 void test_long_loops_hold_reads_lines(void) {

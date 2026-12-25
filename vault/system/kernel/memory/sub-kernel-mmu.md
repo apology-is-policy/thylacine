@@ -433,18 +433,18 @@ reservation is the producer the chunk exists for, and the burrow window is
 64 TiB. The range form now descends the tree once per subtree: an absent (or
 malformed) L0 / L1 / L2 entry skips 512 GiB / 1 GiB / 2 MiB at once
 (`uninstall_next_block`, clamped to the range end; `v < 2^47` and the shift is
-at most 39, so the arithmetic cannot wrap), and only inside a PRESENT L3 table
-is each page visited. Its valid leaves are cleared, and then invalidated together
+at most 39, so the arithmetic cannot wrap), and inside a PRESENT L3 table only
+the lines with a valid entry are read (`page->table_lines`, below). Its valid leaves are cleared, and then invalidated together
 (`user_tlbi_set`, below). The load-bearing invariant is that no stale cached translation is
 observable when the call returns, and no caller frees a page before that. The per-leaf cost is
 bounded by the pages the address space has faulted in, which I-32 bounds, and by those of its
 shared mappings. A
 malformed intermediate entry is skipped like an absent one; the per-page walk
 answered -1 for it and the range loop ignored that, so nothing changed there
-either. `mmu_uninstall_pte_calls()` counts the per-page calls and
+either. `mmu_uninstall_pte_calls()` counts what the clears read to find their leaves and
 `protect.uninstall_range_skips_absent_subtrees` pins the walk: a GiB with one
-resident page costs exactly 512 calls (its present 2 MiB table), an empty GiB
-zero, where the per-page loop cost 262144 each.
+resident page costs 24 reads at most (a line of each table on the way, and the walks), an empty GiB
+8, where the per-page loop cost 262144 each.
 
 ## One wait for a run of leaves (2026-12-22; B-4 audit round 1, B6)
 
@@ -459,7 +459,8 @@ whole ASID would not promise for the kernel's `vaae1` forms.
 - `mmu_install_user_run(as, exempt, va, pa[], n, prot, mair)` installs consecutive leaves, one
   wait for each table it touches. It checks every argument before the first leaf. A refusal in
   the middle leaves the ones before it installed and invalidated, and the caller clears the range.
-- `uninstall_range` waits once for each present table, before the table is reclaimed.
+- `uninstall_range` waits once for each present table, before the table is reclaimed; for a
+  caller that waits itself (`mmu_clear_user_range`, below) not even that.
 - The single-leaf paths (`mmu_install_user_pte_attr`, `mmu_replace_user_pte_attr`) wait for
   each leaf. There is no single-leaf uninstall: every clear is a range's. `user_l3_grow` and `user_leaf_put` are their halves, shared with the run.
 
@@ -599,25 +600,28 @@ across it, because a free-then-realloc of the table leaves every count equal
 clears nothing. `struct leaf_budget` has two limits: the leaves, and the steps that finding
 them may take, an entry read that is not valid being one, and a walk from the root. So the walk
 is as long as the budget and not as the range, however far the leaves are apart. A leaf table
-with no leaf, as a fork leaves them, counts `MMU_EMPTY_TABLE_STEPS`; neither this walk nor the
-range clear reads it. It is how a call that sends its leaves ahead cuts its pieces
+with no leaf, as a fork leaves them, counts `MMU_EMPTY_TABLE_STEPS`; this walk does not read it, and a
+range clear only if it gives the table back (`user_table_free` looks through all 512 entries first). It is how a call that sends its leaves ahead cuts its pieces
 ([[sub-kernel-burrow]], `leaves_ahead`).
 
 **`page->table_lines`** says which cache lines of a user table, 8 entries each, hold a valid
 entry: a bit for each of the 64, beside the count, in the word that is SLUB's free list in a
 slab. An install sets the bit and a clear drops it with the line's last entry
 (`table_entry_put`, `table_entries_gone`, under `as->lock` like the count); the root has
-neither. `table_next` is the one search that all walks use, and it reads no line without an
-entry. Without it a program that keeps one leaf in each of many tables made every walk pass 511
+neither. `table_next` is the one search of the walks that clear, count or give back leaves and
+tables, and it reads no line without an entry; the end of a space (`proc_pgtable_destroy`) reads all. Without it a program that keeps one leaf in each of many tables made every walk pass 511
 entries of two tables for each of them, 33 million in the one hold of a fork or an unmap that
 the pieces go ahead of (audit round 33, F1). `long_loops.hold_reads_lines` pins the reads of
 that hold. `tools/test-user-tables.py` runs this file's table code on the host at every build,
 with random installs and clears: count, lines, the leaves that are there, the invalidate and
-the wait of each that went, and every piece's end against a second walk.
+the wait of each that went, and every piece's end against a second walk. It also keeps the
+tables a CPU may have read the way to, and none may go back to the pool while one of them may.
 
 **`mmu_clear_user_range` and `mmu_clear_end`** are the clear for a hold that others wait for:
-one wait for the other CPUs at its end, however many tables, and only so many of the emptied
-tables given back in it. The first that stays is named, and `mmu_reclaim_tables` gives those
+one wait for the other CPUs at its end for the leaves of however many tables, and only so many
+of the emptied tables given back in it. Each of those has a wait of its own (`user_table_free`), before
+that end: an unmap's hold gives back at most 64 leaf tables with what they empty above them, so it
+waits 129 times when each is alone in its GiB. The first that stays is named, and `mmu_reclaim_tables` gives those
 back later, in pieces. An unmap's one hold uses them ([[sub-kernel-vma]]).
 
 **`mmu_uninstall_user_range_keep_tables`** is the same range clear without the

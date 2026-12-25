@@ -72,6 +72,11 @@ MUTANTS=[
  ('tables-back-in-the-hold','vma','at_once ? ~0u : GONE_TABLES','~0u','holds','one hold gave back'),
  ('tables-stay-for-good','burrow','    while (gone->tables < gone->tables_end) {\n','    while (false) {\n','holds','tables stay after the unmap'),
  ('way-back-in-one-hold','burrow','gone->tables_end, PIECE_STEPS);\n','gone->tables_end, ~0u);\n','holds','one hold gave back'),
+ ('some-more-tables-in-the-hold','vma','at_once ? ~0u : GONE_TABLES','at_once ? ~0u : 2 * GONE_TABLES','holds','one hold gave back'),
+ ('a-wait-for-each-table','mmu','        if (!c && owed)          user_tlbi_wait();\n','        if (owed)          user_tlbi_wait();\n','holds','one hold waited'),
+ ('way-back-without-an-offer','burrow','gone->tables_end, PIECE_STEPS);\n        spin_unlock(&as->lock);\n        sched_loop_offer(SCHED_LOOP_STRIDE - 1u);\n','gone->tables_end, PIECE_STEPS);\n        spin_unlock(&as->lock);\n','holds','no offer between'),
+ ('table-by-another-address','mmu','    *parent_entry = 0;\n    user_tlbi_va(vaddr);\n','    *parent_entry = 0;\n    user_tlbi_va(0);\n','random','a CPU may still'),
+ ('unlinked-after-the-invalidate','mmu','    *parent_entry = 0;\n    user_tlbi_va(vaddr);\n','    user_tlbi_va(vaddr);\n    *parent_entry = 0;\n','random','a CPU may still'),
  ('refused-table-stays','mmu','    if (!l3_pa) { user_tables_reclaim(as, vaddr); return 0; }','    if (!l3_pa) return 0;','random','an empty table above'),
 ]
 if __name__=='__main__':

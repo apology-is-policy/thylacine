@@ -94,8 +94,9 @@ See the contract. A corrupt magic, or a page missing from the map, extincts.
 A map of 32,768 pages (128 MiB) took 0.49 to 0.53 ms and its unmap 0.45 to 0.46 ms, three times
 each (2026-12-22, a guest of four CPUs on the Mac under HVF with a second guest beside it).
 Creation is not measured; it zeroes every page. Mapping and unmapping cost one leaf write and one
-broadcast TLB invalidate for each page, and one wait for the other CPUs for each 128 pages mapped
-and each table (512 pages) unmapped, under `as->lock`.
+broadcast TLB invalidate for each page, under `as->lock`. A map waits for the other CPUs once for
+each 128 pages; an unmap once for all of them, and once for each table it gives back
+(`waterhole.map_waits_by_the_run`; since 2026-12-25, so after the times above).
 
 ## Prosecution
 

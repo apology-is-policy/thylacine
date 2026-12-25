@@ -221,7 +221,8 @@ a guard's tail is a guard (`vma_alloc_guard`). A refusal therefore changes
 nothing, not even a PTE.
 
 *Phase 2 uninstalls the range's leaf PTEs* (`mmu_clear_user_range`, then one
-`mmu_clear_end`: the range clear mapping by mapping, with one wait for the other CPUs, so a FILE mapping's leaves refund the
+`mmu_clear_end`: the range clear mapping by mapping, with one wait for the other CPUs for all the
+leaves, beside one for each table it gives back, so a FILE mapping's leaves refund the
 holder's charge -- the round-2 close, `addrspace_uncharge_file` -- and a
 non-payer's shared anonymous leaves refund the sharer's -- by subtree,
 reclaiming the tables it empties, but past `GONE_TABLES` only after the hold, in
@@ -904,9 +905,9 @@ free slot, a replacement at the cap and a removal of nothing.
 
 ## The round-2 close: the range clear per mapping (2026-09-23; B-1a' audit F8)
 
-`vma_uninstall_range_in(as, lo, hi)` is the one range clear every teardown
-uses now -- the detach's phase 2, `burrow_protect`, `burrow_unmap`,
-`burrow_decommit` -- and it exists so a leaf's refund lands on the right
+`vma_uninstall_range_in(as, lo, hi)` is the range clear of
+`burrow_protect`, `burrow_unmap` and `burrow_decommit` (the detach's phase 2 does the same
+with `mmu_clear_user_range` since 2026-12-25) -- and it exists so a leaf's refund lands on the right
 counter. It walks the mappings overlapping `[lo, hi)` (`vma_next_overlap_in`
 and successors) and clears each one's share of the range with
 `mmu_uninstall_user_range` (which returns the valid leaves it cleared since
