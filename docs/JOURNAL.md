@@ -22,6 +22,25 @@ needed the operator.
 
 
 ---
+## 2026-12-25 (corona): threads that were never charged, and a runner on somebody else's page tables
+
+On main 1a0fb5b7f, branch corona/slice-charge. Opus 5.6. A planted fault for the terminal work, a reader that asks its server without end, took minutes to be judged. A debugger on the guest showed why: the test's own thread, pinned to CPU 0 and runnable, had not run for two seconds while three CPUs sat idle (S29-482).
+
+**The defect.** A thread's key moved only when it yielded or was preempted, and its slice was refilled at every switch-in. One that slept before its slice ended was never charged. Two that kept waking each other went first for good. The test I wrote for that found a second hole beside it: a new thread's key was 0, so each of a chain of new threads went ahead of a thread that had waited since before the first. On the old kernel: 2,977 of 2,980, the three new tests red. The two threads ran to the test's cap of 100 ms, and all eight of the chain went first.
+
+**Why nothing had said so.** `scheduler.tla` has the property, and proves it from strong fairness on Resume, which is the thing in question. `sched_slice.tla` assumes only that the CPU goes on.
+
+**The cure** is smaller than what it replaces. A key is the time a slice was granted, read off the clock all CPUs share. A slice is charged in nanoseconds for all its thread runs and survives a sleep. Only a grant refills it, and a grant puts the thread behind everyone who waits. The per-CPU counters, the clamp at a wake and the rebase at a steal existed because each CPU had its own count; they are gone. A thread that wakes with some of its slice left still goes first, or every brief waker would queue behind every busy program.
+
+**The wrong turns.** One of my tests held that a lone thread's new slice is touched by nobody but itself: every CPU's idle thread is in its tree, so even a lone thread switches, to idle and back. Of the first 23 planted faults two survived. One was planted beside the wrong test. The other was a real gap: the sleeper's test compared two numbers that both stay at zero when nothing is charged.
+
+**The other find (S29-483).** One boot of ten died in `syscall.fstat_errnos`, an address size fault at level 0 on a store that is meant to fault. No planted fault was on. The hunt took seven boots. Two helpers in the terminal tests, and one socket test, made the runner a thread of another Proc for a moment with interrupts on. A tick in that moment installs that Proc's page tables, and nothing puts a kernel thread's own back. The Proc is freed, its table is reused, and some later test walks it. Forced, with one switch in the window, the suite first PASSED: the reused page happened to hold nothing that hurt. With the switch forced and the freed table's first entry overwritten, the same instruction died with the same code, on TTBR0 0x0527...4f1fc000 where the kernel's is 0x4060c000. The tests now mask interrupts there, and the runner looks at its own root after every test. It is older than this branch.
+
+**Evidence.** On the Pi (KVM, four CPUs, the kernel suite alone): 2,983 of 2,983 in four boots, 22 of 22 planted faults caught with no other red, the runner's check red in the one test whose window was forced. The build without tests compiles; `check-decls` and `check-test-registry` pass.
+
+**Open.** An audit round (a trigger surface). `check-sched-slice.sh` has not run: TLC waits for the Mac, and so does a whole boot. No user program has been measured: that two of them starve a third was derived from the code.
+
+---
 ## 2026-12-25 (aux): two programs that did not hear a resize, and a machine that was saved to a file
 
 The Mac runner arc, station 9 and a look ahead at suspend, on main 971dc8f4a. Opus 5.6. The shutdown's programs and what a logout ends still wait for the operator.

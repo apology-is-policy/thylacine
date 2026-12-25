@@ -3,10 +3,10 @@ id: lock-runq
 type: lock
 title: "CpuSched.lock — the per-CPU run-queue lock"
 kind: spin-irqsave (raw in sched(); trylock across CPUs and on the tick)
-guards: "one CPU's run_tree[3], nr_queued[3] and vd_counter, the pending_release_lock and prev_to_clear_on_cpu handoff slots, and the wake-preempt decision (which reads current_thread() and cs->idle where they are stable)"
+guards: "one CPU's run_tree[3] and nr_queued[3], the pending_release_lock and prev_to_clear_on_cpu handoff slots, and the wake-preempt decision (which reads current_thread() and cs->idle where they are stable)"
 orders-before: []
 created: 2026-08-01
-updated: 2026-12-14
+updated: 2026-12-25
 ---
 ## Discipline
 

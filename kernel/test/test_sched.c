@@ -1709,52 +1709,39 @@ void test_sched_yield_dispatches_queued_work(void) {
         "tree empty after thread_free");
 }
 
-// scheduler.ready_on_clamps_stale_vd  (RW-2 2A-F1)
-//   A thread carries its vd_t from its last yield on whatever CPU it last ran
-//   on; each CPU's vd_counter is an independent clock. A cross-CPU wake must
-//   CLAMP the (possibly stale, foreign-clock) key to THIS CPU's clock, else a
-//   high stale key tails the thread behind every fresh local yielder ->
-//   starvation (the I-17 / ARCH §8.2 "reinsert at current virtual time"
-//   violation). Pre-fix ready_on inserted the stale key verbatim.
-void test_sched_ready_on_clamps_stale_vd(void) {
-    const s64 STALE = (s64)1 << 40;   // far above any real test-time vd_counter
+// scheduler.ready_on_keeps_a_granted_key
+//   Queueing decides no thread's place but a new one's. A thread that has never
+//   run is granted its slice here, whole and keyed by the time, whatever its fields
+//   held; one that has run keeps its key and what is left of its slice, or a sleep
+//   would refill it. (A key used to be a count kept by each CPU, and one from a
+//   fast CPU's put a thread behind every other here: RW-2 2A-F1.) IRQs stay masked
+//   from each placement to its removal, so this CPU dispatches neither.
+void test_sched_ready_on_keeps_a_granted_key(void) {
     unsigned self = smp_cpu_idx_self();
-
-    // A stale-HIGH key (as if minted by a fast foreign clock) is clamped down
-    // to this CPU's vd_counter -- below STALE, and non-negative.
     struct Thread *t = sched_test_kthread(sched_test_thread_a);
     TEST_ASSERT(t != NULL, "thread_create failed");
-    TEST_EXPECT_EQ(t->state, THREAD_RUNNABLE, "fresh thread RUNNABLE");
-    t->vd_t = STALE;
-    ready_on(self, t);
-    TEST_ASSERT(t->vd_t < STALE,
-        "ready_on clamped a stale-high vd_t to this CPU's clock (pre-fix: verbatim)");
-    TEST_ASSERT(t->vd_t >= 0, "clamped vd_t is sane");
-    (void)sched_claim_for_test(t);
-    thread_free(t);
-
-    // A key already at/below the clock is NOT bumped -- the clamp neither
-    // penalizes (no back-of-queue fresh key) nor credits; it preserves the
-    // benign same-CPU "brief sleeper wakes near the front" behavior.
-    struct Thread *t2 = sched_test_kthread(sched_test_thread_a);
-    TEST_ASSERT(t2 != NULL, "thread_create t2 failed");
-    t2->vd_t = 0;
-    // RW-2 R2-F1: t2's key 0 is the band HEAD on the LIVE boot CPU; a
-    // slice-expiry preemption in the place->capture->remove window would
-    // dispatch t2 (lowest vd_t), which yields + re-keys -> a host-timing
-    // false-red on the EQ below. Mask IRQs across the triplet (the sibling
-    // cross-CPU test instead targets a PARKED peer; self-target needs the
-    // mask). spin_lock_irqsave(NULL) is the "IRQ-mask only" primitive; ready_on
-    // / sched_claim_for_test nest their own cs->lock save/restore, staying
-    // masked. (The STALE half above needs no mask: its clamped key == vd_counter
-    // sorts at the TAIL, never dispatched.)
+    t->vd_t = (s64)1 << 62;
+    t->slice_remaining = 1;
     irq_state_t s = spin_lock_irqsave(NULL);
-    ready_on(self, t2);
-    s64 t2_vd = t2->vd_t;
-    (void)sched_claim_for_test(t2);
+    s64 before = (s64)timer_now_ns();
+    ready_on(self, t);
+    s64 after = (s64)timer_now_ns();
+    s64 new_key = t->vd_t, new_slice = t->slice_remaining;
+    (void)sched_claim_for_test(t);
+
+    t->nsched = 1;               // as if it had run, here, and slept
+    t->last_cpu = (u16)self;
+    t->vd_t = 12345;
+    t->slice_remaining = 777;
+    ready_on(self, t);
+    s64 old_key = t->vd_t, old_slice = t->slice_remaining;
+    (void)sched_claim_for_test(t);
     spin_unlock_irqrestore(NULL, s);
-    TEST_EXPECT_EQ(t2_vd, (s64)0, "vd_t already at/below the clock is unchanged");
-    thread_free(t2);
+    thread_free(t);
+    TEST_ASSERT(new_key >= before && new_key <= after, "a new thread's key is the time it was queued");
+    TEST_EXPECT_EQ(new_slice, (s64)THREAD_SLICE_NS, "and its slice is whole");
+    TEST_EXPECT_EQ(old_key, (s64)12345, "one that has run keeps its key");
+    TEST_EXPECT_EQ(old_slice, (s64)777, "and what is left of its slice");
 }
 
 // scheduler.wake_preempts_policy  (RW-11 SA-1b)
