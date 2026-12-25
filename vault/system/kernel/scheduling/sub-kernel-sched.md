@@ -58,8 +58,10 @@ machinery around it.
 - `sched_loop_offer(i)` — the same stride for a free, which cannot stop half way
   and does not know who called it: it takes the switch in a syscall body that holds
   no counted spin lock, and is nothing anywhere else. A thread that is not in a
-  syscall is preempted by the tick and needs no offer. Caller: the pages of a dead
-  Burrow ([[sub-kernel-burrow]]). Test: `long_loops.last_drop`.
+  syscall is preempted by the tick and needs no offer. Callers: the pages of a
+  dead Burrow ([[sub-kernel-burrow]]), the mappings and the tables of a dead space
+  ([[sub-kernel-vma]], [[sub-kernel-mmu]]). Tests: `long_loops.last_drop`,
+  `.drain_of_mappings`, `.tables`.
 - `sched_tick()` — called from every timer IRQ. Ages the slice and, at
   expiry, requests preemption.
 - `preempt_check_irq()` — called from the IRQ-return and syscall-return

@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md", "docs/PORTABILITY.md"]
 created: 2026-08-03
-updated: 2026-12-22
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -517,6 +517,11 @@ the L3's count for each valid leaf it clears (`table_occupancy_drop`: 0 -> -1
 is a miscount and extincts) and, when the L3 reaches 0, calls
 `user_tables_reclaim(as, va)` -- leaf upward, stopping at the first occupied
 table, since its ancestors are then occupied too.
+
+`proc_pgtable_destroy` clears and frees one table for each 2 MiB in which the space
+touched a page, about a microsecond each, as many as the page budget allows. It counts
+the L3 tables and offers the CPU as it goes (`sched_loop_offer`, [[sub-kernel-sched]];
+`long_loops.tables`): the tree is nobody's by then.
 
 **`user_table_free` is a break-before-make on a TABLE descriptor**: the
 parent entry is written invalid, `dsb ishst` orders that write before the

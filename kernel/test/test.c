@@ -4430,6 +4430,8 @@ struct test_case g_tests[] = {
     { "long_loops.detach_pieces",                             test_long_loops_detach_pieces,                    false, NULL },
     { "long_loops.map_over",                                  test_long_loops_map_over,                         false, NULL },
     { "long_loops.last_drop",                                 test_long_loops_last_drop,                        false, NULL },
+    { "long_loops.drain_of_mappings",                         test_long_loops_drain_of_mappings,                false, NULL },
+    { "long_loops.tables",                                    test_long_loops_tables,                           false, NULL },
     { "long_loops.no_struct",                                 test_long_loops_no_struct,                        false, NULL },
     { "long_loops.refused_at_the_end",                        test_long_loops_refused_at_the_end,               false, NULL },
     { "long_loops.joined_from_below",                         test_long_loops_joined_from_below,                false, NULL },

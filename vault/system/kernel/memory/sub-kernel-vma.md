@@ -495,6 +495,12 @@ F5 caught the split's replace-free. It is latent today only because `/bin` execs
 come from the non-sleeping devramfs; it becomes live for a 9P-paged exec text
 Burrow (D-4/D-5).
 
+A space can hold 65,536 mappings, so the drain lets go of the lock every 256 of them,
+frees what they left dead and offers the CPU (`sched_loop_offer`,
+[[sub-kernel-sched]]). Nobody adds a mapping to a space without an owner, and the list
+is whole at each of these points for the weft reaper, the one other caller that can
+come in (`long_loops.drain_of_mappings`).
+
 **The header does not say this, and the gap has widened.** `vma_insert_in`'s
 docblock still reads "Phase 5+ multi-thread Procs need a per-Proc lock around the
 list; documented as a trip-hazard when added" — while `vma_find_gap`'s docblock,

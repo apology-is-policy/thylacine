@@ -7,6 +7,8 @@
 #include "test.h"
 
 #include "../../arch/arm64/fault.h"
+#include "../../arch/arm64/mmu.h"
+#include "../../mm/phys.h"
 
 #include <thylacine/addrspace.h>
 #include <thylacine/burrow.h>
@@ -353,6 +355,60 @@ void test_long_loops_last_drop(void) {
     TEST_ASSERT(g_ll[2], "600 under a lock too");
     TEST_ASSERT(g_ll[3], "600 let the thread beside it run");
     TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
+}
+
+// A space that holds no page: mappings that were never touched, or tables whose leaves
+// name a page that is not the space's.
+static struct Proc *ll_space(size_t mappings, size_t tables) {
+    struct Proc *p = proc_alloc();
+    struct page *pg = tables ? alloc_pages(0, KP_ZERO) : NULL;
+    bool ok = p && (pg || !tables);
+    if (ok && mappings) {
+        s64 va = sys_burrow_attach_lazy_for_proc(p, mappings * PAGE_SIZE);
+        ok = va > 0;
+        for (size_t i = 0; ok && i < mappings; i += 2)
+            ok = sys_burrow_protect_for_proc(p, (u64)va + i * PAGE_SIZE, PAGE_SIZE, BURROW_PROT_READ, 0) == 0;
+    }
+    for (size_t i = 0; ok && i < tables; i++)
+        ok = mmu_install_user_pte(p->as, true, 0x40000000ull + i * (2ull << 20), page_to_pa(pg),
+                                  VMA_PROT_READ, false) == 0;
+    if (pg) free_pages(pg, 0);           // never read through: the space never runs
+    if (ok) return p;
+    if (p) { p->state = PROC_STATE_ZOMBIE; proc_free(p); }
+    return NULL;
+}
+static void ll_space_free(struct Proc *p) {
+    p->state = PROC_STATE_ZOMBIE;
+    proc_free(p);
+}
+static void ll_space_child(void *arg) {
+    const bool tables = arg != NULL;
+    struct Proc *few = tables ? ll_space(0, 64) : ll_space(64, 0);
+    struct Proc *many = tables ? ll_space(0, 600) : ll_space(600, 0);
+    g_ll[0] = few && many && test_beside_start();
+    if (few) ll_space_free(few);
+    g_ll[1] = !test_beside_ran();
+    if (many) ll_space_free(many);
+    g_ll[2] = test_beside_ran();
+    exits("ok");
+}
+static const char *ll_judge_space(bool tables) {
+    for (u32 i = 0; i < 6; i++) g_ll[i] = false;
+    int pid = rfork(RFPROC, ll_space_child, tables ? (void *)g_ll : NULL), st = -1;
+    int got = pid > 0 ? wait_pid_for(pid, 0, &st) : -1;
+    bool beside = test_beside_end();
+    if (!(got == pid && st == 0 && beside && g_ll[0])) return "fixture: two spaces, and a thread beside";
+    if (!g_ll[1]) return "control: 64 go in one go";
+    if (!g_ll[2]) return "600 let the thread beside it run";
+    return NULL;
+}
+void test_long_loops_drain_of_mappings(void) {
+    const char *err = ll_judge_space(false);
+    TEST_ASSERT(err == NULL, err);
+}
+void test_long_loops_tables(void) {
+    const char *err = ll_judge_space(true);
+    TEST_ASSERT(err == NULL, err);
 }
 
 static u32          g_ll_pauses;

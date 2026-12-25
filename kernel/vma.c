@@ -17,6 +17,7 @@
 #include <thylacine/extinction.h>
 #include <thylacine/page.h>
 #include <thylacine/proc.h>
+#include <thylacine/sched.h>
 #include <thylacine/thread.h>       // the test step counter keys on current_thread()
 #include <thylacine/visibility.h>
 #include <thylacine/vma.h>
@@ -1268,7 +1269,11 @@ void vma_drain_in(struct AddrSpace *as) {
     // proc-exit for an exec text Burrow paged from a 9P FS (D-4/D-5); latent
     // today only because /bin execs come from the non-sleeping devramfs. Collect
     // the dead Burrows on a deferred_free_next stack; free after the unlock.
+    // There can be PROC_VMA_MAX mappings, so the lock is let go every so many and the CPU
+    // offered: what is left on the list is whole, and nobody adds to a space that has no
+    // owner.
     struct Burrow *dead = NULL;
+    size_t n = 0;
     spin_lock(&as->lock);
     while (as->vmas) {
         struct Vma *v = as->vmas;
@@ -1281,6 +1286,12 @@ void vma_drain_in(struct AddrSpace *as) {
         vma_remove_in(as, v);
         struct Burrow *tf = vma_free_deferred(v, NULL);
         if (tf) { tf->deferred_free_next = dead; dead = tf; }
+        if (++n % SCHED_LOOP_STRIDE != 0) continue;
+        spin_unlock(&as->lock);
+        burrow_free_deferred(dead);
+        dead = NULL;
+        sched_loop_offer(n - 1);
+        spin_lock(&as->lock);
     }
     spin_unlock(&as->lock);
     burrow_free_deferred(dead);          // the whole chain, no lock held

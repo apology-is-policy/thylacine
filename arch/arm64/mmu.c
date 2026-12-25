@@ -52,6 +52,7 @@
 #include <stddef.h>           // size_t (P3-Bb mmu_map_mmio)
 #include <stdint.h>
 #include <thylacine/extinction.h>   // extinction (P3-Bb mmu_map_mmio guards)
+#include <thylacine/sched.h>        // sched_loop_offer (the table teardown)
 #include <thylacine/fault_test.h>   // fault_test_unaligned_load (the vbar_pre_mmu variant)
 #include <thylacine/smp.h>          // g_secondary_boot_stacks (P5-secondary-stack-guard)
 #include <thylacine/spinlock.h>     // spin_lock_irqsave(NULL): bare IRQ mask (#806 BBM window)
@@ -1386,14 +1387,17 @@ static inline void clear_page_then_free(paddr_t pa) {
     free_pages(pa_to_page(pa), 0);
 }
 
-static void l3_walk_and_free(paddr_t l3_pa) {
+// `n` counts the L3 tables that went. A space has as many as its budget allows, one for
+// each page of a program that touches one page in 2 MiB, so they offer the CPU.
+static void l3_walk_and_free(paddr_t l3_pa, size_t *n) {
     // L3 entries are LEAF page descriptors. We do NOT free the pages
     // they point at — those belong to the VMA layer (BURROW refcount).
     // We zero + free only the L3 table page itself (F4 hardening).
     clear_page_then_free(l3_pa);
+    sched_loop_offer((*n)++);
 }
 
-static void l2_walk_and_free(paddr_t l2_pa) {
+static void l2_walk_and_free(paddr_t l2_pa, size_t *n) {
     u64 *l2 = (u64 *)pa_to_kva(l2_pa);
     for (u32 i = 0; i < ENTRIES_PER_TABLE; i++) {
         u64 e = l2[i];
@@ -1403,19 +1407,19 @@ static void l2_walk_and_free(paddr_t l2_pa) {
         // pages owned by VMA layer, same as L3 leaf pages).
         if (!(e & PTE_TYPE_TABLE)) continue;
         paddr_t l3_pa = e & ~0xFFFull;
-        l3_walk_and_free(l3_pa);
+        l3_walk_and_free(l3_pa, n);
     }
     clear_page_then_free(l2_pa);
 }
 
-static void l1_walk_and_free(paddr_t l1_pa) {
+static void l1_walk_and_free(paddr_t l1_pa, size_t *n) {
     u64 *l1 = (u64 *)pa_to_kva(l1_pa);
     for (u32 i = 0; i < ENTRIES_PER_TABLE; i++) {
         u64 e = l1[i];
         if (!(e & PTE_VALID)) continue;
         if (!(e & PTE_TYPE_TABLE)) continue;     // 1 GiB block → leaf
         paddr_t l2_pa = e & ~0xFFFull;
-        l2_walk_and_free(l2_pa);
+        l2_walk_and_free(l2_pa, n);
     }
     clear_page_then_free(l1_pa);
 }
@@ -2249,13 +2253,14 @@ long mmu_cross_proc_write(paddr_t pgtable_root, u64 vaddr, const void *src, long
 void proc_pgtable_destroy(paddr_t root) {
     if (root == 0) return;             // kproc / unwound failure path
 
+    size_t n = 0;
     u64 *l0 = (u64 *)pa_to_kva(root);
     for (u32 i = 0; i < ENTRIES_PER_TABLE; i++) {
         u64 e = l0[i];
         if (!(e & PTE_VALID)) continue;
         if (!(e & PTE_TYPE_TABLE)) continue;     // unreachable at v1.0 (L0 has no block form)
         paddr_t l1_pa = e & ~0xFFFull;
-        l1_walk_and_free(l1_pa);
+        l1_walk_and_free(l1_pa, &n);
     }
     // F4 hardening: clear the L0 page contents (table pointers) before
     // it goes back to the buddy. Same rationale as the lower-level
