@@ -384,9 +384,9 @@ const UDP_DRAIN_MS: u32 = 2000;
 /// core). Each stdin read, of `DATAGRAM` bytes at most, becomes one datagram to the
 /// connected peer; each received datagram is written to stdout. UDP has no connection
 /// close, so on stdin EOF this drains replies for `UDP_DRAIN_MS` (extended by each
-/// arrival) then exits. Sends are best-effort (UDP semantics -- a full netd buffer drops
-/// the datagram rather than blocking), but one that netd refuses ends the pump. Returns 0
-/// on a clean finish, 1 on a poll/stdout error or a refused datagram.
+/// arrival) then exits. A datagram netd has no room for waits here for POLLOUT, and what
+/// comes in is printed meanwhile; one that netd refuses ends the pump. Returns 0 on a clean
+/// finish, 1 on a poll/stdout error or a refused datagram.
 pub fn udp_pump(sock: &mut UdpSocket, prog: &str) -> i64 {
     let ready = match sock.ready_fd() {
         Ok(r) => r,
@@ -399,15 +399,20 @@ pub fn udp_pump(sock: &mut UdpSocket, prog: &str) -> i64 {
 
     let mut rbuf = [0u8; BUF];
     let mut obuf = [0u8; DATAGRAM];
+    let mut held = 0; // the length of the datagram in `obuf` that has not left
     let mut stdin_open = true;
 
     loop {
         let mut ps = PollSet::new();
-        if stdin_open {
-            ps.add_raw(STDIN_FD, PollEvents::READ);
+        if held > 0 {
+            ps.add_raw(rfd, PollEvents::READ | PollEvents::WRITE);
+        } else {
+            if stdin_open {
+                ps.add_raw(STDIN_FD, PollEvents::READ);
+            }
+            ps.add_raw(rfd, PollEvents::READ);
         }
-        ps.add_raw(rfd, PollEvents::READ);
-        let timeout = if stdin_open {
+        let timeout = if stdin_open || held > 0 {
             PollTimeout::Block
         } else {
             PollTimeout::Millis(UDP_DRAIN_MS)
@@ -448,17 +453,21 @@ pub fn udp_pump(sock: &mut UdpSocket, prog: &str) -> i64 {
             }
         }
 
-        // Outbound: one stdin chunk -> one datagram (best-effort).
-        if stdin_open && in_r {
+        // Outbound: one stdin chunk -> one datagram.
+        if held == 0 && in_r {
             match io::stdin().read(&mut obuf) {
-                Ok(0) => stdin_open = false, // EOF: enter the drain window
-                Ok(n) => {
-                    if sock.send(&obuf[..n]).is_err() {
-                        eprintln!("{}: the network refused a datagram", prog);
-                        return 1;
-                    }
+                Ok(0) | Err(_) => stdin_open = false, // EOF: enter the drain window
+                Ok(n) => held = n,
+            }
+        }
+        if held > 0 {
+            match sock.try_send(&obuf[..held]) {
+                Ok(_) => held = 0,
+                Err(Error::WouldBlock) => {}
+                Err(_) => {
+                    eprintln!("{}: the network refused a datagram", prog);
+                    return 1;
                 }
-                Err(_) => stdin_open = false,
             }
         } else if !stdin_open && !any {
             // The drain window elapsed with no datagram: the transfer is done.

@@ -50,6 +50,122 @@ The SDL client's host test passes, and its thirteen planted faults are red; one 
 **A private ring says ENODEV when its server hung up (12:03Z to 12:07Z), the sixth.** Its client had one value for an end and for an error, and answered EIO for both. Two things were not in the plan. A hang-up is met by a refused send or by the reader, whichever comes first, and only the reader can tell a clean end from a torn frame; so a refused send now ends nothing, and the reader decides, after handing over the replies that came before the end. Those were lost before. And a server may refuse a handshake with ENODEV, which is no hang-up: CONNECT asks the cursor and not the number. The two host tests run the kernel's own sources, at every byte of a reply and of the handshake, and their 41 planted faults are red (11 of them new). The CONNECT cases in the kernel suite compile and have not run.
 
 ---
+
+## 2026-12-25 (corona, 08:30Z-13:04Z): the accounts and the socket branch, in one kernel that boots
+
+Branch corona/accounts-on-b3k, d96437779. Opus 5.6. Three merges (129046247 main 99259bcb0, 4079d3000 b3k-on-main
+26348fda4, 3d4c3221e b3k-on-main with main a62fe9f91) and two cures, none of which had met a guest until now.
+
+- **It boots.** On one ci image, at the default kernel and at the one with private rings, under GICv2 and GICv3: 3018 of
+  3018 in each of the four, no extinction. `tools/test.sh` passes, and `tapestry-storage` with its 7 legs.
+  `stalk.no_memory_is_said`, which refuses every allocation of an open union and which this branch had given more to refuse,
+  passes in each. aux ran small jobs beside some of these guests; nothing was measured for time.
+- **A resolution from another checkout came with the first merge.** git's rerere cache is shared by all worktrees. It
+  put a sentence into BROWSER-IPC-DESIGN, without a conflict to look at, that is true on leda's branch and false here. Found by
+  reading the merged text against both parents. Every merge since runs with rerere off.
+- **A count that only this branch upset.** main's new test balance counts what `kfree` gives back. `kmalloc_user`'s
+  blocks were never counted going out, so the test would have reported a leak that is none. thylacine-main found it; the
+  allocation is counted now, and it is the only one outside `kmalloc` whose blocks `kfree` takes back.
+- **The first try of this boot made no image** (11:15Z). A check that the WebKit patches and the kernel agree on numbers
+  still measured a run loop's 63 descriptors against all that `poll()` takes, which is 1024 with the socket branch, and
+  its self-test failed. leda had cured it already; c5d062398 is that commit, picked. The check runs in a bake and not among the host checks I had run
+  after the merge.
+- **A correction:** 129046247 says 20 native host checks passed; 21 ran and passed.
+- **Owed:** the programs' use of vouchers on this tip in more than capacity-probe and tapestry-storage; the landing,
+  which follows b3k-on-main and leda's (vote 230).
+
+---
+
+## 2026-12-25 (aux): a sound device that a guest could crash, and 10 ms that were played twice
+
+The Mac runner arc, station 6 again, on main 1a0fb5b7f. Opus 5.6. The shutdown's programs and what a logout ends still wait for the operator.
+
+**What came out.** The app's QEMU can save a machine with its sound device. The series for that is Alexander Mikhalitsyn's, on Volker Ruemelin's, ten patches that upstream has not merged. Its review came first, since a guest talks to that code, and it found a P0. The guest chooses where the answer to a sound message is written. If it chooses the device's own registers, the answer resets the device while the message is still on its list. QEMU as we ship it hangs there, for its mutexes are taken twice. The series takes the mutexes away, and with them the hang: what is left is a use after free. Nine patches of ours follow the ten. An answered message is taken off every list and put into the ring from a bottom half, behind the guard that QEMU has for this. What a guest can have allocated has a bound. The messages are saved themselves, where the series saved how many they were.
+
+**The test** plays the guest over qtest, without a kernel, in under a minute: 25 cases, one of them a guest that does random things and is saved in between. The device that we ship fails 16 of the 19 it was tried with, and the series alone fails as many. On a guest a file of 17.3 s that `cat` plays comes out of the new QEMU whole and once, and the gate for sound (`tools/test-audio.sh`) passes. A machine that was saved in the middle of that file went on in another QEMU 5.8 ms behind the place where it had stopped; that was measured with 0012 to 0027, and what came after them was tried without a guest only, for the Mac's disk had no room for a saved guest.
+
+**nocturned.** The saved machine's recordings had shown something else: 10.7 ms of a sound that were there twice, once in 17 s (OPEN-BUGS 2026-12-25T12:23:32Z). The cycle thread asks for the graph with a try_lock. When the control thread had it, for the microseconds of a copy, every free slot was filled with the last period again. It waits a millisecond now, and repeats a period only at the second miss in a row, with fewer than two left at the device. With the graph held for 5 ms at each write, a planted fault, the old program played a piece of that file twice 521 times, and the new one once, at the beginning, where the writer fills the voice without a pause. `info` counts as many as the whole recording has: 6 and 6, and with 40 ms 1,922 and 1,922. Without the fault it is none.
+
+**The second review**, of our six patches and of that wait: no P0, P1 or P2, and 6 P3. Beside them it found that a guest can end any QEMU through a device's doorbells: a ring on the device's own registers stops the ioeventfds from within their stop, and QEMU asserts. All seven are mended, the last three as 0028 to 0030.
+
+**Wrong turns.**
+- I built QEMU with six jobs beside another agent's run, where two were agreed. The script takes its count from `THYLACINE_MACRUNNER_JOBS`, and I had set `JOBS`. It ran for 6 s; I stopped it and said so.
+- A copy of the old QEMU, as the control, did not start: its libraries stand beside it and I had copied the program alone.
+- The test's case for a save allowed no byte to be missing at the seam, and 11.3 ms were. They are in QEMU's own mixer when the machine stops, and are played by nobody. The case allows 4096 bytes now and says why.
+- Two cases passed on the code without its cure. One looked only at whether the machine went on after a queue was reset, and not at whether the memory came back. The other took a correct refusal for a failure, and would have taken any failure for a refusal. Both are red now where they have to be.
+- The first proof for nocturned was none: the old program played the file whole that time too. The fault comes about once in 17 s. The second proof holds the graph for 5 ms at each write.
+- The review proposed to clear the flag `ioeventfd_started` before the ioeventfds are stopped. Then a guest could have started them within the stop. A flag of its own stands during the stop now.
+- The first build of the last patches refused every saved state, the good ones too. The sound device has two descriptions of its state, one inside the other, and I had raised the version of the outer one alone. Three cases that want a refusal passed, since all was refused. Each has to see the same state taken first now, and so one of them turned out to want what cannot happen: QEMU maps a device's registers at any length, so that a message whose address is something else in the new machine is taken, and does no harm.
+**What is not covered.** A change of the Mac's output device while a sound plays (0027). A Mac that sleeps, the app's display after a restore, and OpenGL, which no QEMU can save.
+
+## 2026-12-25 (corona): threads that were never charged, and a runner on somebody else's page tables
+
+On main 1a0fb5b7f, branch corona/slice-charge. Opus 5.6. A planted fault for the terminal work, a reader that asks its server without end, took minutes to be judged. A debugger on the guest showed why: the test's own thread, pinned to CPU 0 and runnable, had not run for two seconds while three CPUs sat idle (S29-482).
+
+**The defect.** A thread's key moved only when it yielded or was preempted, and its slice was refilled at every switch-in. One that slept before its slice ended was never charged. Two that kept waking each other went first for good. The test I wrote for that found a second hole beside it: a new thread's key was 0, so each of a chain of new threads went ahead of a thread that had waited since before the first. On the old kernel: 2,977 of 2,980, the three new tests red. The two threads ran to the test's cap of 100 ms, and all eight of the chain went first.
+
+**Why nothing had said so.** `scheduler.tla` has the property, and proves it from strong fairness on Resume, which is the thing in question. `sched_slice.tla` assumes only that the CPU goes on.
+
+**The cure** is smaller than what it replaces. A key is the time a slice was granted, read off the clock all CPUs share. A slice is charged in nanoseconds for all its thread runs and survives a sleep. Only a grant refills it, and a grant puts the thread behind everyone who waits. The per-CPU counters, the clamp at a wake and the rebase at a steal existed because each CPU had its own count; they are gone. A thread that wakes with some of its slice left still goes first, or every brief waker would queue behind every busy program.
+
+**The wrong turns.** One of my tests held that a lone thread's new slice is touched by nobody but itself: every CPU's idle thread is in its tree, so even a lone thread switches, to idle and back. Of the first 23 planted faults two survived. One was planted beside the wrong test. The other was a real gap: the sleeper's test compared two numbers that both stay at zero when nothing is charged.
+
+**The other find (S29-483).** One boot of ten died in `syscall.fstat_errnos`, an address size fault at level 0 on a store that is meant to fault. No planted fault was on. The hunt took seven boots. Two helpers in the terminal tests, and one socket test, made the runner a thread of another Proc for a moment with interrupts on. A tick in that moment installs that Proc's page tables, and nothing puts a kernel thread's own back. The Proc is freed, its table is reused, and some later test walks it. Forced, with one switch in the window, the suite first PASSED: the reused page happened to hold nothing that hurt. With the switch forced and the freed table's first entry overwritten, the same instruction died with the same code, on TTBR0 0x0527...4f1fc000 where the kernel's is 0x4060c000. The tests now mask interrupts there, and the runner looks at its own root after every test. It is older than this branch.
+
+**Evidence.** On the Pi (KVM, four CPUs, the kernel suite alone): 2,983 of 2,983 in four boots, 22 of 22 planted faults caught with no other red, the runner's check red in the one test whose window was forced. The build without tests compiles; `check-decls` and `check-test-registry` pass.
+
+**The review** (Opus 5.6 of Opus 5.6; 0 P0, 0 P1, 1 P2, 4 P3) found no defect in the kernel. One of the new tests went red on a right kernel when a tick landed in its window: the runner had masked interrupts, the two threads it watched had not. No test held that a thread taken by another CPU keeps its slice, so the old defect could have come back there unseen; one does now, and another holds that the threads are charged for all the time there is. The bound in ARCH 8.2 left out the thread that runs when the waiter wakes, and the model's waiter never slept; it does now. And the price was not written down: with every CPU busy, a server that works 2 ms at a time answers in 12 ms where it took 4, by the reviewer's simulation (ARCH 8.2).
+
+**Open.** `check-sched-slice.sh` has not run: TLC waits for the Mac, and so does a whole boot. No user program has been measured: that two of them starve a third was derived from the code.
+
+---
+## 2026-12-25 (aux): two programs that did not hear a resize, and a machine that was saved to a file
+
+The Mac runner arc, station 9 and a look ahead at suspend, on main 971dc8f4a. Opus 5.6. The shutdown's programs and what a logout ends still wait for the operator.
+
+**What came out.** prowl and quarry follow their tile when it is resized. That was the piece left over from nora's sizes this morning (OPEN-BUGS 2026-12-25T11:16:25Z). nora hears of a resize through its note queue, and I did not want that for these two: a program that opens its queue is ended by `kill` alone. The kernel had all that was needed, a table of defaults for each note, a handler, and a poll that lets a class of notes in for as long as it waits. `PollNote` in libthyla-rs puts them together, and the kernel is unchanged.
+
+**The review** (0 P0, 0 P1, 1 P2, 5 P3) found what the change had not looked at. Behind a benchmark quarry drew only what differed from its last picture, over the engine's text. That was so before too, and stayed hidden because quarry called the bench "piped" and it was not. It draws the whole screen now. An Escape that is pressed while a divider is dragged was held for as long as the sizes came. And a stop that is posted just as a wait puts its mask in is held until that wait ends. That one is the kernel's and older than this change, in every ppoll that lets SIGTSTP in. The cure is written and waits for a run of `pty_stop.tla`, and Kora is off (OPEN-BUGS 2026-12-25T12:09:24Z).
+
+**Suspend.** Close is to save the machine to disk (vote M4), and nobody had tried it. The app's own machine is refused, for its sound device alone. Without that device 463 MB are saved in 3.7 s and loaded in under a second. A `sleep` ends on time, and twelve file copies that were cut in their middle end whole. The wall clock is behind by the time the machine was away. What stays open is OpenGL: QEMU's display device cannot be saved once it has virgl, in any version, so that Close and OpenGL exclude each other until something is decided. For the sound device there is a series on QEMU's list. Ported to our version it saves the machine, and a file that was playing goes on in the new one with 5.8 ms missing at the seam. It is not in our queue yet: a guest talks to that code, and a review comes first.
+
+**Wrong turns.**
+- My witness read a wait status below ten as a word of the program's own. A program that a note ended has the raw status 1. It asks for the packed word now, which names the signal.
+- In the first run prowl.exp and quarry.exp never started: their directories had the names of the two programs that were copied beside them.
+- The leg for the benchmark waited for quarry's line of keys. Behind a benchmark the result stands there. The fault that this leg is for would have been red as well, for the wrong reason, and only the healthy run said so.
+- The same fault was then red in words that no other run had, "the shell is not back". I took it for a lost key, and read the kernel's poll before I looked at the name: I had called the program `quarry-old`, and `ut` gives raw input by name. The `q` stood in a cooked line and waited for Enter. Under its real name the fault is red in its own words, and 160 rounds of starting and quitting the two programs lost no key, 120 of them with two resizes just before it.
+- The leg for `interrupt` ran prowl in a tile without the shell, and nothing ended it. That is how Halcyon runs a program that a pane's tag names. Only `ut` claims the terminal, so such a program hears no resize, no Ctrl-C and no hangup. It is a defect of its own and older (OPEN-BUGS 2026-12-25T12:37:27Z). The leg goes through the shell now.
+- My first test of a sound across a save passed and had shown nothing: the file with what the second machine played held 44 bytes, a header. QEMU begins that file anew whenever the guest stops its stream. The second test ends in the middle of the sound and compares the bytes.
+- A saved machine comes back paused, as it was saved, and my first script waited for it to go on.
+
+**What is not covered.** `term`, a quit and a stop have no leg against prowl. That an equal size draws nothing twice was read. A Mac that sleeps, and the app's display after a restore, were not tried.
+
+## 2026-12-25 (aux): two faults that were blamed on Apple's hypervisor, and one of the editor's own
+
+The Mac runner arc, station 9, on main 009551e66. Opus 5.6. The shutdown's programs wait for the operator, and this needed neither an answer nor a new image. The plan still listed two faults of the guest under HVF as open: a key held down wedges the console, and nora comes up at the wrong size with stray keys. The Mac app runs under HVF only.
+
+**What came out.** Both are gone, and now something says so. No key is lost at the shell or in nora, held down, in floods, or typed ahead of a program that prints. nora asked for the size of the terminal 48 times and took it 48 times, however the answer came. The same nora with the input code of before June took it 10 times. `nora-size.exp` is the short form, on the app's own QEMU as well. Keys typed behind a program that keeps the GPU busy arrive too, 20 command lines of 20, while the display's own commands missed their deadline 39 times. The input thread of November had not been measured on the Mac.
+
+**One that was real, and one behind it.** In a Halcyon tile that is resized nora asked /dev/winsize, which is the console's, and drew for a screen that was not its own. I had found and measured that in October, cured it on a branch for a demonstration, and left it there. My first cure let nora ask the terminal instead, as on a serial line. The review followed that question into the terminal: it saves the cursor, vt had one slot for both screens, and the shell's prompt came back at the editor's last row. The size stands in the tile's own ctl file, where ut reads it. nora reads it there now, and each screen has its own saved cursor, as in xterm.
+
+**The second review found the same fault once more, in the shell.** ut took a new size at its prompt and dropped one that came while a command ran. So nora drew for the tile, the prompt came back in the right place, and the shell wrapped its next long line at the old width. It reads the width after every command now. The other findings were small: at launch the size had two sources that nothing ordered, and an old answer could beat the file; Shift+F3 has the shape of an answer and made nora two columns wide; three rules had no test. Reading the file at launch had a consequence in ptyhost, which gave its pts 80x24 whatever it ran in. It hands on its own terminal's size.
+
+`nora-tile.exp` is the witness on a guest: a tile larger and one smaller than the console, the line where the shell goes on, and a line that wraps there. It is red with the console's file, red with the first cure on the old vt, and red with the old ut.
+
+**Wrong turns.**
+- I wrote that no scenario answers nora's question and that all of them see 80x24. On a machine with a display the console's renderer answers, 128x36, and in my first runs two terminals did, the last one winning. The dossier said so and I had not read it. `nora-size.exp` boots without a display now, so that one answers.
+- My first run reported 40 floods of arrows as survived and had looked at none. An `expect` whose arms all stand on one line takes them for one text and waits its time out. `tools/check-expect-forms.py` knows this form. I had not run it over a scenario that I meant to throw away.
+- I had asked the operator for disk space, because the run that was owed for the DOSBox scenario needed a new image. It did not. The session and its profile are three files on the disk, `tools/pool-edit.sh` writes them into a copy, and the one program that changed goes into a copy of the archive.
+- I wrote that only the terminal's answer to ESC[6n is a tile's size. The ctl file has it, three documents say so, and ut's own comment does.
+- I gave ptyfs more room for fids and did not look for who else knew the number. Its self-test did, and said `fid-table-unbounded` at the next boot of a guest. The run was lost, the fault was not.
+- The app's own QEMU ended at once under the harness, which said "qemu exited before login prompt". The reason stood in a file in /tmp that no report names. The report quotes it now.
+
+**Also in here.** halcyond's test line for the Instrument bar is said again when only the title of the focused pane changed. Corona had found in the code that the DOSBox scenario could wait for ever on a healthy machine. On a guest, three lines in a row differ in the title alone.
+
+**And a check that nobody ran.** `tools/test-test-levers.py` was red on main since this morning: `build.sh` patches the crates before cargo now, and the check's own tree had no script for that. It is part of no build. The source checks before a landing are where it showed. corona's patch 0027 for Mesa is in here too. My 0025 did not compile, and my check of it could not see that, because it lifts the functions out of their file.
+
+**What is not covered.** prowl and quarry keep the size they were started with (OPEN-BUGS 2026-12-25T11:16:25Z). That a nora which is quitting asks the terminal nothing was read, not seen. The pieces in which the answer comes are made by the scenario. A person's own terminal over a slow line was not tried. A program that a `ut` script starts in a tile still gets a terminal that is not raw (OPEN-BUGS 2026-10-19).
+
 ## 2026-12-25 (aux): the kernel's half of switching off, and a limit that lets go again
 
 The Mac runner arc, station 6, on main cee73ed28. Opus 5.6. Quit in the Mac app presses the machine's power button. This is what the kernel does behind it; the programs wait for two answers of the operator's.

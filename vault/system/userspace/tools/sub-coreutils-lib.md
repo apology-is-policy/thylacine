@@ -203,8 +203,9 @@ only sends just writes: a write to a full connection waits (B-3k), so
 
 **`udp_pump` reads what one datagram carries** (`DATAGRAM`, 1,472 bytes): netd refuses a
 longer one, and the pump of `nc -u` sent 8 KiB at a time and dropped the refusal, so nothing
-left and it ended with 0. A refused datagram ends it with 1; one that a full buffer drops does
-not.
+left and it ended with 0. A refused datagram ends it with 1. One netd has no room for is held
+until POLLOUT (`try_send`), and what comes in is printed meanwhile: a plain write would wait,
+and the pump with it.
 
 **A refused write ends its own direction alone.** A connection that sends no
 more may still hold what the other side sent before it hung up, so

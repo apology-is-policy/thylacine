@@ -263,12 +263,14 @@ proc lc_vm_infra_check {} {
         {Failed to bind socket}       "a stale socket file blocks the QMP/serial bind"
         {Address already in use}      "a port/socket is already taken by another VM"
         {could not open disk image}   "a drive image is missing or unreadable"
+        {not a valid device model}    "this QEMU has not got a device that run-vm.sh asks for (the Mac app's own shares no folder: THYLACINE_NO_SHARE=1)"
     } {
         if {[string first $pat $d] >= 0} {
             lc_step "INFRA: $what -- the VM never started, so this attempt says NOTHING about the guest"
             foreach line [split $d "\n"] {
                 if {[string first "qemu-system" $line] >= 0 &&
                     ([string first "Failed" $line] >= 0 ||
+                     [string first "not a valid" $line] >= 0 ||
                      [string first "could not" $line] >= 0)} {
                     lc_step "INFRA: qemu: [string trim $line]"
                 }
@@ -276,6 +278,13 @@ proc lc_vm_infra_check {} {
             return
         }
     }
+    # No reason known by name. QEMU's last words go into the steps all the same: the log lies
+    # in /tmp under a number that no report names.
+    set last ""
+    foreach line [split $d "\n"] {
+        if {[string first "qemu-system" $line] >= 0 && ![regexp {: (warning|info): } $line]} { set last [string trim $line] }
+    }
+    if {$last ne ""} { lc_step "vm-log: $last" }
 }
 
 # --- #127: collision-free VNC display allocation --------------------------

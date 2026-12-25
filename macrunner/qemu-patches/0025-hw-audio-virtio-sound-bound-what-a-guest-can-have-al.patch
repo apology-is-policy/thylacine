@@ -1,0 +1,372 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Fri, 25 Dec 2026 13:51:28 +0100
+Subject: [PATCH] hw/audio/virtio-sound: bound what a guest can have allocated
+
+A message's PCM data were given memory when the message was taken from the
+ring, however many bytes its descriptors added up to: 1024 descriptors may
+all name the same gigabyte. And a guest that reset one queue and filled it
+again added to what the stream already held, without end, for the device did
+not hear of the reset. The old messages would then have been answered in the
+new ring.
+
+A message has at most 1 MiB of data now, and a buffer for it only while the
+backend is at it, so one for each stream. The reset of a queue lets its
+messages go.
+
+They were freed at a reset without virtqueue_detach_element(), too. What
+they had mapped stayed mapped: a bounce buffer's share of the budget that all
+devices have in common, and a reference to the memory region for each
+segment.
+
+A message without data is answered at once, and so is what is left of one
+below a whole frame. Either stopped the stream before.
+---
+ hw/audio/virtio-snd.c         | 147 ++++++++++++++++++++++------------
+ include/hw/audio/virtio-snd.h |  35 ++------
+ 2 files changed, 106 insertions(+), 76 deletions(-)
+
+diff --git a/hw/audio/virtio-snd.c b/hw/audio/virtio-snd.c
+index 9c59c29..cea8e26 100644
+--- a/hw/audio/virtio-snd.c
++++ b/hw/audio/virtio-snd.c
+@@ -16,6 +16,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "qemu/units.h"
+ #include "qemu/iov.h"
+ #include "qemu/log.h"
+ #include "qemu/error-report.h"
+@@ -29,6 +30,12 @@
+ #define VIRTIO_SOUND_CHMAP_DEFAULT 0
+ #define VIRTIO_SOUND_HDA_FN_NID 0
+ 
++/*
++ * The most PCM data that one message may have. At the highest rate that the
++ * device offers this is a third of a second.
++ */
++#define VIRTIO_SND_MAX_MSG_BYTES (1 * MiB)
++
+ typedef enum virtio_snd_pcm_state {
+     VIRTIO_SND_PCM_STATE_UNINIT = 0,
+     VIRTIO_SND_PCM_STATE_PARAMS_SET,
+@@ -139,10 +146,11 @@ virtio_snd_get_config(VirtIODevice *vdev, uint8_t *config)
+ 
+ }
+ 
++/* Frees a buffer, and not the message in it. */
+ static void
+ virtio_snd_pcm_buffer_free(VirtIOSoundPCMBuffer *buffer)
+ {
+-    g_free(buffer->elem);
++    g_free(buffer->data);
+     g_free(buffer);
+ }
+ 
+@@ -973,10 +981,10 @@ static VirtIOSoundPCMBuffer *virtio_snd_pcm_enqueue(VirtIOSound *s,
+     VirtIOSoundPCMStream *stream;
+     VirtIOSoundPCMBuffer *buffer;
+     virtio_snd_pcm_xfer hdr;
+-    size_t tmp;
+ 
+     if (iov_to_buf(elem->out_sg, elem->out_num, 0, &hdr, sizeof(hdr))
+-        != sizeof(hdr) || size < extra) {
++        != sizeof(hdr) || size < extra ||
++        size - extra > VIRTIO_SND_MAX_MSG_BYTES) {
+         return NULL;
+     }
+     size -= extra;
+@@ -987,11 +995,7 @@ static VirtIOSoundPCMBuffer *virtio_snd_pcm_enqueue(VirtIOSound *s,
+         return NULL;
+     }
+ 
+-    /* Check for g_malloc0 overflow. */
+-    if (!g_size_checked_add(&tmp, sizeof(VirtIOSoundPCMBuffer), size)) {
+-        return NULL;
+-    }
+-    buffer = g_malloc0(sizeof(VirtIOSoundPCMBuffer) + size);
++    buffer = g_new0(VirtIOSoundPCMBuffer, 1);
+     buffer->elem = elem;
+     buffer->vq = vq;
+     if (tx) {
+@@ -1134,6 +1138,15 @@ static void virtio_snd_realize(DeviceState *dev, Error **errp)
+     vsnd->done_bh = virtio_bh_new_guarded(dev, virtio_snd_push_done, vsnd);
+ }
+ 
++/*
++ * The bytes of one frame. The host takes and gives whole frames only, so what
++ * is left of a message below that is nothing to wait for.
++ */
++static size_t virtio_snd_pcm_frame_bytes(VirtIOSoundPCMStream *stream)
++{
++    return stream->as.nchannels * audio_format_bits(stream->as.fmt) / 8;
++}
++
+ static inline void update_latency(VirtIOSoundPCMStream *s, size_t used)
+ {
+     s->latency_bytes = s->latency_bytes > used ?
+@@ -1153,7 +1166,7 @@ static inline void return_tx_buffer(VirtIOSoundPCMStream *stream,
+     virtio_snd_complete(stream->s, buffer->vq, elem,
+                         iov_from_buf(elem->in_sg, elem->in_num, 0,
+                                      &resp, sizeof(resp)));
+-    g_free(buffer);
++    virtio_snd_pcm_buffer_free(buffer);
+ }
+ 
+ /*
+@@ -1166,7 +1179,7 @@ static void virtio_snd_pcm_out_cb(void *data, int available)
+ {
+     VirtIOSoundPCMStream *stream = data;
+     VirtIOSoundPCMBuffer *buffer;
+-    size_t size;
++    size_t size, frame = virtio_snd_pcm_frame_bytes(stream);
+ 
+     while (!QSIMPLEQ_EMPTY(&stream->queue)) {
+         buffer = QSIMPLEQ_FIRST(&stream->queue);
+@@ -1178,13 +1191,17 @@ static void virtio_snd_pcm_out_cb(void *data, int available)
+             return_tx_buffer(stream, buffer);
+             continue;
+         }
+-        if (!buffer->populated) {
++        if (buffer->size < frame) {
++            return_tx_buffer(stream, buffer);
++            continue;
++        }
++        if (!buffer->data) {
++            size = buffer->offset + buffer->size;
++            buffer->data = g_malloc0(size);
+             iov_to_buf(buffer->elem->out_sg,
+-                        buffer->elem->out_num,
+-                        sizeof(virtio_snd_pcm_xfer),
+-                        buffer->data,
+-                        buffer->size);
+-            buffer->populated = true;
++                       buffer->elem->out_num,
++                       sizeof(virtio_snd_pcm_xfer),
++                       buffer->data, size);
+         }
+         for (;;) {
+             size = audio_be_write(stream->s->audio_be,
+@@ -1201,7 +1218,7 @@ static void virtio_snd_pcm_out_cb(void *data, int available)
+             buffer->offset += size;
+             available -= size;
+             update_latency(stream, size);
+-            if (buffer->size < 1) {
++            if (buffer->size < frame) {
+                 return_tx_buffer(stream, buffer);
+                 break;
+             }
+@@ -1237,7 +1254,7 @@ static inline void return_rx_buffer(VirtIOSoundPCMStream *stream,
+     len += iov_from_buf(elem->in_sg, elem->in_num, buffer->size,
+                         &resp, sizeof(resp));
+     virtio_snd_complete(stream->s, buffer->vq, elem, len);
+-    g_free(buffer);
++    virtio_snd_pcm_buffer_free(buffer);
+ }
+ 
+ /*
+@@ -1250,7 +1267,7 @@ static void virtio_snd_pcm_in_cb(void *data, int available)
+ {
+     VirtIOSoundPCMStream *stream = data;
+     VirtIOSoundPCMBuffer *buffer;
+-    size_t size, max_size, to_read;
++    size_t size, max_size, want, frame = virtio_snd_pcm_frame_bytes(stream);
+ 
+     while (!QSIMPLEQ_EMPTY(&stream->queue)) {
+         buffer = QSIMPLEQ_FIRST(&stream->queue);
+@@ -1269,32 +1286,30 @@ static void virtio_snd_pcm_in_cb(void *data, int available)
+             continue;
+         }
+         max_size -= sizeof(virtio_snd_pcm_status);
++        if (!buffer->data) {
++            buffer->data = g_malloc0(max_size);
++        }
++
++        want = MIN(max_size, stream->params.period_bytes);
+ 
+         for (;;) {
+-            if (buffer->size >= max_size) {
++            if (buffer->size + frame > want) {
+                 return_rx_buffer(stream, buffer);
+                 break;
+             }
+-            to_read = stream->params.period_bytes - buffer->size;
+-            to_read = MIN(to_read, available);
+-            to_read = MIN(to_read, max_size - buffer->size);
++            if (!available) {
++                break;
++            }
+             size = audio_be_read(stream->s->audio_be,
+-                                    stream->voice.in,
+-                                    buffer->data + buffer->size,
+-                                    to_read);
++                                 stream->voice.in,
++                                 buffer->data + buffer->size,
++                                 MIN(want - buffer->size, available));
+             if (!size) {
+                 available = 0;
+                 break;
+             }
+             buffer->size += size;
+             available -= size;
+-            if (buffer->size >= stream->params.period_bytes) {
+-                return_rx_buffer(stream, buffer);
+-                break;
+-            }
+-            if (!available) {
+-                break;
+-            }
+         }
+         if (!available) {
+             break;
+@@ -1322,35 +1337,68 @@ static inline void virtio_snd_pcm_flush(VirtIOSoundPCMStream *stream)
+ }
+ 
+ /*
+- * Forget every message and close every voice.
++ * Let go of the messages of a queue, or of every queue if @vq is NULL, without
++ * an answer: the ring is about to be forgotten.
+  */
+-static void virtio_snd_drop(VirtIOSound *s)
++static void virtio_snd_drop_messages(VirtIOSound *s, VirtQueue *vq)
+ {
+-    VirtIOSoundDone *done;
++    VirtIOSoundPCMBuffer *buffer, *next;
++    VirtIOSoundDone *done, *next_done;
+ 
+     for (uint32_t i = 0; i < s->snd_conf.streams; i++) {
+         VirtIOSoundPCMStream *stream = &s->streams[i];
+-        VirtIOSoundPCMBuffer *buffer;
+ 
+-        virtio_snd_pcm_close(stream);
+-        stream->state = VIRTIO_SND_PCM_STATE_UNINIT;
+-
+-        while ((buffer = QSIMPLEQ_FIRST(&stream->queue))) {
+-            QSIMPLEQ_REMOVE_HEAD(&stream->queue, entry);
++        QSIMPLEQ_FOREACH_SAFE(buffer, &stream->queue, entry, next) {
++            if (vq && buffer->vq != vq) {
++                continue;
++            }
++            QSIMPLEQ_REMOVE(&stream->queue, buffer, VirtIOSoundPCMBuffer,
++                            entry);
++            update_latency(stream, buffer->size);
++            virtqueue_detach_element(buffer->vq, buffer->elem, 0);
++            g_free(buffer->elem);
+             virtio_snd_pcm_buffer_free(buffer);
+         }
+-        stream->latency_bytes = 0;
+     }
+-
+-    while ((done = QSIMPLEQ_FIRST(&s->done))) {
+-        QSIMPLEQ_REMOVE_HEAD(&s->done, entry);
++    QSIMPLEQ_FOREACH_SAFE(done, &s->done, entry, next_done) {
++        if (vq && done->vq != vq) {
++            continue;
++        }
++        QSIMPLEQ_REMOVE(&s->done, done, VirtIOSoundDone, entry);
++        virtqueue_detach_element(done->vq, done->elem, 0);
+         g_free(done->elem);
+         g_free(done);
+     }
++    for (int i = 0; i < VIRTIO_SND_VQ_MAX; i++) {
++        if (!vq || vq == s->queues[i]) {
++            s->queue_inuse[i] = 0;
++            s->notify[i] = false;
++        }
++    }
++}
+ 
+-    for (uint32_t i = 0; i < VIRTIO_SND_VQ_MAX; i++) {
+-        s->queue_inuse[i] = 0;
+-        s->notify[i] = false;
++/*
++ * The guest resets one queue.
++ */
++static void virtio_snd_queue_reset(VirtIODevice *vdev, uint32_t queue_index)
++{
++    VirtIOSound *s = VIRTIO_SND(vdev);
++
++    if (queue_index < VIRTIO_SND_VQ_MAX) {
++        virtio_snd_drop_messages(s, s->queues[queue_index]);
++    }
++}
++
++/*
++ * Forget every message and close every voice.
++ */
++static void virtio_snd_drop(VirtIOSound *s)
++{
++    virtio_snd_drop_messages(s, NULL);
++
++    for (uint32_t i = 0; i < s->snd_conf.streams; i++) {
++        virtio_snd_pcm_close(&s->streams[i]);
++        s->streams[i].state = VIRTIO_SND_PCM_STATE_UNINIT;
+     }
+ }
+ 
+@@ -1429,6 +1477,7 @@ static void virtio_snd_class_init(ObjectClass *klass, const void *data)
+     vdc->get_config = virtio_snd_get_config;
+     vdc->get_features = get_features;
+     vdc->reset = virtio_snd_reset;
++    vdc->queue_reset = virtio_snd_queue_reset;
+     vdc->set_status = virtio_snd_set_status;
+     vdc->legacy_features = 0;
+ }
+diff --git a/include/hw/audio/virtio-snd.h b/include/hw/audio/virtio-snd.h
+index 2d35b65..540e4d5 100644
+--- a/include/hw/audio/virtio-snd.h
++++ b/include/hw/audio/virtio-snd.h
+@@ -84,41 +84,22 @@ typedef struct VirtIOSoundDone VirtIOSoundDone;
+  * Audio spec (virtio/v1.2: 5.14 Sound Device). This struct handles each I/O
+  * message's buffer (virtio/v1.2: 5.14.6.8 PCM I/O Messages).
+  *
+- * In the case of TX (i.e. playback) buffers, we defer reading the raw PCM data
+- * from the virtqueue until QEMU's sound backsystem calls the output callback.
+- * This is tracked by the `bool populated;` field, which is set to true when
+- * data has been read into our own buffer for consumption.
+- *
+- * VirtIOSoundPCMBuffer has a dynamic size since it includes the raw PCM data
+- * in its allocation. It must be initialized and destroyed as follows:
+- *
+- *   size_t size = [[derived from owned VQ element descriptor sizes]];
+- *   buffer = g_malloc0(sizeof(VirtIOSoundPCMBuffer) + size);
+- *   buffer->elem = [[owned VQ element]];
+- *
+- *   [..]
+- *
+- *   g_free(buffer->elem);
+- *   g_free(buffer);
++ * The PCM data have memory of their own only while the sound backend is at
++ * them: a guest can queue many messages that all name the same few pages.
+  */
+ struct VirtIOSoundPCMBuffer {
+     QSIMPLEQ_ENTRY(VirtIOSoundPCMBuffer) entry;
+     VirtQueueElement *elem;
+     VirtQueue *vq;
++    /* TX: the bytes that are not yet played. RX: the bytes that are there. */
+     size_t size;
++    /* TX: the bytes of `data` that have been played. */
++    size_t offset;
+     /*
+-     * In TX / Plaback, `offset` represents the first unused position inside
+-     * `data`. If `offset == size` then there are no unused data left.
+-     */
+-    uint64_t offset;
+-    /* Used for the TX queue for lazy I/O copy from `elem` */
+-    bool populated;
+-    /*
+-     * VirtIOSoundPCMBuffer is an unsized type because it ends with an array of
+-     * bytes. The size of `data` is determined from the I/O message's read-only
+-     * or write-only size when allocating VirtIOSoundPCMBuffer.
++     * The PCM data, NULL until the audio callback comes to this message. TX:
++     * read from the guest then. RX: given to the guest with the answer.
+      */
+-    uint8_t data[];
++    uint8_t *data;
+ };
+ 
+ struct VirtIOSoundPCMStream {
+-- 
+2.43.0
+
