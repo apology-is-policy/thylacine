@@ -1077,6 +1077,23 @@ fn a_call_that_is_reset_ends_no_listener() {
     m.turn();
     m.net.sweep_stale_connects();
     assert_eq!(m.tcp(ln).state(), tcp::State::Closed);
+
+    // And one that dials instead is no listener any more, whatever becomes of its call.
+    let ln = m.listen();
+    m.nic.bring(Seg::new([10, 0, 0, 10], 7, 0, SYN).frame());
+    m.turn();
+    let ours = segments(&far).last().unwrap().0.wrapping_add(1);
+    m.nic.bring(Seg::new([10, 0, 0, 10], 8, ours, ACK).frame());
+    m.nic.bring(Seg::new([10, 0, 0, 10], 8, ours, RST).frame());
+    m.turn();
+    m.net.tcp_connect(ln, [10, 0, 0, 10], 81).unwrap();
+    m.net.sweep_stale_connects();
+    assert_eq!(m.tcp(ln).state(), tcp::State::SynSent);
+    let h = m.net.slot_socket(ln).unwrap();
+    m.net.set_mut(ln).get_mut::<tcp::Socket>(h).abort();
+    m.net.sweep_stale_connects();
+    assert_eq!(m.tcp(ln).state(), tcp::State::Closed);
+    assert!(m.net.slots[ln as usize].dial == Dial::Refused);
 }
 
 /// What a conversation is told next decides whether it is on the card or on the loopback, and one
@@ -1522,7 +1539,7 @@ fn a_renewal_has_its_pace_too() {
         (600, [Some(0), Some(300)]),
         (600, [Some(1), Some(2)]),
         (600, [None, Some(0)]),
-        (12, [None; 2]),
+        (20, [None; 2]),
     ] {
         let mut s = Served::new();
         s.step = 1;
@@ -1541,14 +1558,61 @@ fn a_renewal_has_its_pace_too() {
             s.asked
         );
     }
-    let mut s = Served::new();
-    s.step = 1;
-    s.go(300, |f| {
-        let a = dhcp_answer(f, SERVER, [MINE, SERVER], [None; 2]);
-        Some(altered(a, if discovers(f) { 2 } else { 5 }, 1))
-    });
-    assert!((25..=31).contains(&s.offers), "{}", s.offers);
-    assert_eq!(s.asked, 2 * s.offers);
+}
+
+/// A short lease is renewed in time too, whatever its server says of the time: the address does
+/// not come and go.
+#[test]
+fn a_short_lease_is_kept() {
+    for secs in [2, 3, 5, 10, 12] {
+        for times in [[None; 2], [Some(0), None], [Some(0), Some(1)]] {
+            let mut s = Served::new();
+            s.step = 1;
+            s.go(120, |f| {
+                let a = dhcp_answer(f, SERVER, [MINE, SERVER], times);
+                Some(altered(a, if discovers(f) { 2 } else { 5 }, secs))
+            });
+            assert_eq!((s.offers, s.told), (1, [1, 0, 0]), "{secs} {times:?}");
+            assert_eq!(s.leased(), Some((MINE, Some(SERVER))));
+            assert!(
+                s.asked as u32 <= 2 + 120 / (secs / 2),
+                "{secs}: {}",
+                s.asked
+            );
+        }
+    }
+}
+
+/// A lease nobody asks about is as it was given: a no or another address with the number of the
+/// last question is no answer, for that question has had its own.
+#[test]
+fn an_answer_without_a_question_changes_no_lease() {
+    for (kind, told) in [(6, [1, 0, 1]), (5, [2, 0, 0])] {
+        let other = [10, 0, 0, 8];
+        let mut s = Served::new();
+        s.step = 1;
+        let mut last = Vec::new();
+        // After the first request, and after a renewal.
+        for (secs, asked) in [(20, 2), (300, 3)] {
+            s.go(secs, |f| {
+                last = f.to_vec();
+                honest(f)
+            });
+            let a = dhcp_answer(&last, SERVER, [other, SERVER], [None; 2]);
+            for kind in [6, 5, 2] {
+                s.m.nic.bring(altered(a.clone(), kind, 600));
+                s.go(20, honest);
+                assert_eq!((s.asked, s.told), (asked, [1, 0, 0]), "{kind}");
+                assert_eq!(s.leased(), Some((MINE, Some(SERVER))));
+            }
+        }
+        // The answer to a renewal is heard.
+        s.go(300, |f| {
+            let a = dhcp_answer(f, SERVER, [other, SERVER], [None; 2]);
+            (!discovers(f)).then(|| altered(a, kind, 600))
+        });
+        assert_eq!(s.told, told, "{kind}");
+    }
 }
 
 /// An address set by hand is no lease: it does not end with one, and none takes its place. One

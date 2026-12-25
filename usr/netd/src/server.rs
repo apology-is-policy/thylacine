@@ -426,11 +426,11 @@ struct Slot {
     gen: u32,
     // Which smoltcp stack this slot's socket lives in (net-8a). false == the NIC
     // stack (`Net.sockets`/`Net.iface`, the default at clone); true == the
-    // resident loopback stack (`Net.lo`), set by ensure_lo_stack when a 127.x
-    // dial/announce migrates the fresh socket there. The set a slot's
-    // SocketHandle is valid in -- `set_ref`/`set_mut` route every socket access
-    // by it, since a handle is set-specific (a get on the wrong set panics). Only
-    // ever true when `Net.lo` is Some, so the lo-branch unwrap is unreachable.
+    // resident loopback stack (`Net.lo`). `on_stack` sets it where a dial or an
+    // announce says, in either direction. The set a slot's SocketHandle is valid
+    // in -- `set_ref`/`set_mut` route every socket access by it, since a handle is
+    // set-specific (a get on the wrong set panics). Only ever true when `Net.lo`
+    // is Some, so the lo-branch unwrap is unreachable.
     lo: bool,
     // The per-flow Weft zero-copy ring (Weft-6b), allocated lazily on the FIRST
     // Tweft for this connection and torn down (netd's mapping detached) at the
@@ -2363,6 +2363,7 @@ impl Net {
                 // UNREACHABLE peer would stay SynSent + re-ARP forever without this.
                 self.slots[n as usize].connect_deadline_ms = self.now_ms() + CONNECT_TIMEOUT_MS;
                 self.slots[n as usize].dial = Dial::InFlight;
+                self.slots[n as usize].listen_ep = None;
                 Ok(())
             }
             None => {

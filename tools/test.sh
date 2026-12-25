@@ -426,21 +426,22 @@ case "$result" in
         fi
         # netd's boot selftests print PASS or FAIL, and until this block nothing
         # read the verdict: a netd whose selftest regressed still booted green.
-        # Keyed on netd having STARTED (its `up mac=` line), never on it serving:
-        # two selftests (resident lo, TCP retirement) end netd before it posts
-        # /net, joey treats a missing /net as non-fatal, and the banner still
-        # prints -- so a check keyed on serving would skip exactly the
-        # deterministic failure. Once netd is up it must serve, print no FAIL
-        # line, and report the dial-verdict selftest BY NAME (an absent line
-        # passes a no-FAIL check).
-        if grep -aq 'netd: up mac=' "$LOG_FILE"; then
+        # Keyed on netd having STARTED (`grant compat=`, printed before it opens
+        # its card), never on it serving: a card it cannot open and two selftests
+        # (resident lo, TCP retirement) end netd before it posts /net, joey treats
+        # a missing /net as non-fatal, and the banner still prints -- so a check
+        # keyed on serving would skip exactly the deterministic failure. Once
+        # started it must serve, print no FAIL line, and report the dial-verdict
+        # selftest BY NAME (an absent line passes a no-FAIL check).
+        if grep -aq 'netd: grant compat=' "$LOG_FILE"; then
             if grep -aqE 'netd: .*FAIL' "$LOG_FILE"; then
                 echo "==> FAIL: netd reported a FAIL line at boot." >&2
                 grep -aE 'netd: .*FAIL' "$LOG_FILE" >&2 || true
                 exit 1
             fi
             if ! grep -aq 'netd: serving /net' "$LOG_FILE"; then
-                echo "==> FAIL: netd came up but never served /net." >&2
+                echo "==> FAIL: netd started but never served /net." >&2
+                grep -aE 'netd: .*(fail|refus)' "$LOG_FILE" >&2 || true
                 exit 1
             fi
             if ! grep -aq 'netd: dial-verdict selftest PASS' "$LOG_FILE"; then
@@ -448,9 +449,10 @@ case "$result" in
                 exit 1
             fi
             # netd serves without a lease, and joey goes on without its /net probes
-            # where the address is not QEMU's. This guest is on QEMU's network.
-            if grep -aqE 'netd: no DHCP lease|joey: /net probes left out' "$LOG_FILE"; then
-                echo "==> FAIL: netd had no lease from QEMU in its time:" >&2
+            # where the address is not QEMU's. This guest is on QEMU's network, whose
+            # lease is good and outlasts the boot.
+            if grep -aqE 'netd: no DHCP lease|netd: DHCP lease (LOST|REFUSED)|joey: /net probes left out' "$LOG_FILE"; then
+                echo "==> FAIL: netd had no lease from QEMU in its time, or lost it:" >&2
                 grep -aE 'netd: .*(DHCP|lease)' "$LOG_FILE" >&2 || true
                 exit 1
             fi

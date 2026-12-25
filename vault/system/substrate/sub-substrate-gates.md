@@ -357,7 +357,8 @@ string matches joey's text.
 `netd: <name> PASS/FAIL` line per selftest, and no gate read them. A netd whose
 selftest regressed booted green. The TCP-retirement FAIL of 2026-09-21
 (`20f73f27`, one boot in ~85) was noticed only because an extinction brought
-the log under review. Once netd has started (`netd: up mac=`), the verdict fails if netd prints any
+the log under review. Once netd has started (`netd: grant compat=`, printed before
+it opens its card, so a card it cannot open fails too), the verdict fails if netd prints any
 `netd: .*FAIL` line, never serves `/net`, or omits `netd: dial-verdict selftest
 PASS` by name (an absent line passes a no-FAIL check). It keys on netd STARTING,
 never on serving. Two selftests (resident lo, TCP retirement) end netd before it
@@ -366,7 +367,8 @@ prints, so a check keyed on serving would skip exactly the deterministic
 failure. A boot that got no lease from QEMU in its time fails too: joey leaves its `/net`
 probes out (`joey: /net probes left out`, [[sub-stratum-boot]]), and netd says `netd: no DHCP
 lease`, which is there also when a lease came before joey looked and in an image without the
-probes. [[seam-242-selftest-nonfatal]] (the other selftests proceed after a
+probes. So does one whose lease is lost or refused later (`netd: DHCP lease LOST`, `REFUSED`):
+QEMU's is good and outlasts the boot. [[seam-242-selftest-nonfatal]] (the other selftests proceed after a
 FAIL) is narrowed by this capture, not closed.
 
 **The full-pool rung's lines are required by name (2026-11-10).** joey's

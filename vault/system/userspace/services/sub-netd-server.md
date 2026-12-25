@@ -324,8 +324,10 @@ address sharing the NIC set mis-routes (the NIC default route steals
 127.x egress; proven from smoltcp source at net-3d). Every dial and
 announce puts the slot's socket on the stack its address belongs to
 (`on_stack`), in either direction: a 127.x one on the loopback, any other
-on the card. A TCP socket is moved only while it is Closed, and otherwise the
-verb is refused ("connect rejected", "announce rejected") and nothing moves.
+on the card. A TCP socket is moved only while it is not open (Closed, or in
+TIME-WAIT, which a dial ends on one stack too), and otherwise the verb is
+refused ("connect rejected", "announce rejected") and nothing moves. One that
+dials is no listener any more, whatever becomes of its call.
 A UDP socket keeps its port and leaves what it had queued, both ways; an ICMP
 one is made anew under the same identifier. Every subsequent socket touch
 routes through `set_ref`/`set_mut` on `Slot.lo` (a handle is

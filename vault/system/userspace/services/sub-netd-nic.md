@@ -138,10 +138,13 @@ or the end of a lease the next DISCOVER goes no sooner than the client's `discov
 0 seconds, had an answer to every question and a question for every answer. An OFFER is taken
 only for a DISCOVER that went (`DiscoverState.asked`): the number of the last REQUEST fitted
 one too, so a server could answer each REQUEST with a no and the next offer. A lease is
-renewed ten seconds after it was given at the soonest (`MIN_RENEW_DURATION`), and one that is
-over by then is asked for anew. `renew` by hand is due at once. A question that is sent again
-keeps its number, so that a start, which asks once a second, takes the answer of a server that
-needs longer than that.
+renewed ten seconds after it was given at the soonest (`MIN_RENEW_DURATION`), or after half of
+a shorter one, whatever the server says of the time. An ACK or a NAK is an answer only while a
+REQUEST stands (`RenewState.asked`): the first one's number was broadcast, and until the
+renewal whoever had heard it could end the lease or change the address. `renew` by hand is due
+at once. A DISCOVER sent again keeps its number, and so does the REQUEST after an OFFER, so
+that a start, which asks once a second, takes the answer of a server that needs longer than
+that; a renewal sent again, a minute later or more, has a new one.
 
 **An address set by hand ends the client** (`dhcp_stop`, by `add` and `remove`): it stays
 until somebody writes `renew`, which makes a new one. Before, the end of a lease from
@@ -232,9 +235,9 @@ round-trip is not a sound boot gate.
   `NicTxToken<'a> { nic: &'a mut VirtioNetPci }` — the phy tokens.
 - The loop locals: `conns: Vec<server::Conn>` (the accepted 9P
   connections) + `pollfds: [TPollFd; 1 + MAX_CONNS]` (listener first).
-- Constants: `VIRTIO_ID_NET=1`, `ETHERNET_HEADER=14`, `POLL_MS=10`,
-  `MAX_POLLS=500`, `IDLE_POLL_MIN_MS=50`, `IDLE_POLL_MAX_MS=1000`,
-  `ACTIVE_POLL_MAX_MS=2`.
+- Constants: `VIRTIO_ID_NET=1`, `ETHERNET_HEADER=14`. Those of the delay
+  (`IDLE_POLL_MIN_MS=50`, `IDLE_POLL_MAX_MS=1000`, `ACTIVE_POLL_MAX_MS=2`) are
+  server.rs's, beside `Net::rest_ms`.
 
 ## Concurrency
 
