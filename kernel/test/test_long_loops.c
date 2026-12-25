@@ -895,7 +895,8 @@ void test_long_loops_many_mappings(void) {
     proc_free(p);
     TEST_ASSERT(ok && made == 600, "fixture: 600 mappings of a page, each with a Burrow, half of them touched");
     TEST_EXPECT_EQ(rc, 0, "they go");
-    TEST_ASSERT(pauses == 2 && gaps == 2, "256 of them in the hold, and the rest in two pieces");
+    TEST_EXPECT_EQ(pauses, 1u, "256 of the 300 leaves go ahead, the mappings between them counting for nothing");
+    TEST_EXPECT_EQ(gaps, 2u, "256 of the mappings go in the hold, and the rest in two pieces");
     TEST_ASSERT(paid == 0 && maps == 0, "with nothing left to pay for");
     TEST_EXPECT_EQ(kept, 0ull, "and no Burrow");
 }
@@ -1087,6 +1088,7 @@ void test_long_loops_refused_by_a_sibling(void) {
     const u32 after_cut = ll_held(p, (u64)va);
     struct Vma *v = g_ll_made > 0 ? vma_lookup(p, (u64)g_ll_made) : NULL;
     if (v) v->flags &= ~VMA_FLAG_SHARED_IN;
+    ok = ok && ll_touch(p, (u64)va, 400, PAGE_SIZE);    // the leaves that went ahead of the refusal
 
     const u32 count = p->as->vma_count;          // the two there are; then two short of the cap
     p->as->vma_count = (u32)PROC_VMA_MAX - 2u;
