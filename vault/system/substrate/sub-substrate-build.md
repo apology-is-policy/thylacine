@@ -26,6 +26,7 @@ code:
   - tools/check-doc-tables.sh
   - tools/check-test-registry.py
   - tools/check-test-dying-slots.py
+  - tools/check-kernel-stack.py
   - tools/test-host-boundaries.sh
   - tools/stratum-src.sh
   - tools/test-stratum-src.sh
@@ -54,6 +55,26 @@ form check: `--self-test` first, then `--stratum "$(stratum_src_dir)"` compares
 `STM_9P_MAX_FIDS` (`include/stratum/9p.h`); a difference, a missing or doubled define, or
 an unreadable header stops the build (ARCH 21.12 part 3: the cap is Stratum's, compared
 rather than copied).
+
+## The kernel stack check (2026-12-25)
+
+`tools/check-kernel-stack.py`, after the deferring-lock helper check: `--self-test`, then `--elf`
+over the kernel just linked, in both flavours (`KERNEL_TESTS`); a sanitizer build runs the self-test
+alone, since its frames are the sanitizer's. It stops the build when the deepest chain of a thread, an
+interrupt on top included, leaves less than 3 KiB of the 16 KiB stack (ARCH 8.12 has the method and
+the figures). `llvm-objdump` gives the frames and the direct calls; an indirect call is found by its
+source line (`llvm-symbolizer`), and what it reaches by every value the C puts into that member,
+variable or parameter. What cannot be followed fails, and is not left out: an origin of another form,
+a function neither the C nor the assembly shows, a frame set from a register, a function the vectors
+call that the lists do not name. Values that only `kernel/test/` sets add nothing.
+
+Three tables hold what a graph cannot know, a reason in each row: `ONLY` (an indirect call's
+receiver is one device), `NEVER` (what is not reached below a function: a walk closes no
+connection), `HELD` (the reference dropped there is not the last). A row that keeps nothing out
+fails, so a table cannot outlive what it was written for. The self-test runs the whole of it over a
+small kernel of its own, 62 cases with sums worked out by hand.
+
+It needs `llvm-objdump` and `llvm-symbolizer` (`LLVM_PREFIX`) and the `-g` that every kernel build has.
 
 ## The WebKit number check (2026-12-25)
 

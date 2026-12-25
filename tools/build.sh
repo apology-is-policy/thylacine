@@ -417,6 +417,20 @@ build_kernel() {
         || { echo "==> deferring-lock helper check FAILED -- take the lock through its helper" >&2
              echo "    (client_lock, dpl_lock, proc_table_lock_acquire)" >&2
              exit 1; }
+    # A kernel stack that overflows ends the machine, and no function shows which
+    # call chain is the deepest: added up from the linked ELF, 3 KiB of the 16 have
+    # to stay free. A sanitizer's frames are its own. Fatal, self-testing.
+    echo "==> kernel stack check"
+    if [[ -n "$sanitize_cmake" ]]; then
+        python3 "$REPO_ROOT/tools/check-kernel-stack.py" --self-test || exit 1
+        echo "    not measured: the frames of a sanitizer build are the sanitizer's"
+    else
+        python3 "$REPO_ROOT/tools/check-kernel-stack.py" --self-test \
+            && python3 "$REPO_ROOT/tools/check-kernel-stack.py" --elf "$KERNEL_BUILD/thylacine.elf" \
+            || { echo "==> kernel stack check FAILED -- what lies on the stack: a big local, a" >&2
+                 echo "    deeper chain (--show prints it), or a call it cannot follow (ARCH 8.12)" >&2
+                 exit 1; }
+    fi
     # A plain volatile access to device memory leaves the instruction form to
     # the compiler, and a hypervisor cannot emulate a writeback form (QEMU's
     # HVF backend asserts, KVM refuses). Textual, fatal, self-testing.

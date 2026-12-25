@@ -2288,70 +2288,62 @@ it. The guard list, to be kept with the rule: ANY timer base's lock, ANY
 `g_intid_lock`, pci_irq's `domain_lock`, `msi_lock`, `lpi_lock`,
 `its_controller.command_lock`.
 
-#### The kernel stack: MEASURED, and it decides a prerequisite
+#### The kernel stack: added up on every build
 
-Today a syscall stack NEVER carries an IRQ frame. Under this model it carries a
-second exception context plus the handler chain. Measured at `ca1c7030` with
-`-fstack-usage` over a call graph whose indirect edges are resolved by
-backtracking each `blr` to the `ldr` that loaded it and mapping the offset
-through the DWARF layout of `struct Dev` (a universal over-approximation is
-useless -- it chains `close -> create -> poll -> rename` and reports 22.9 KiB
-of nonsense). 797 `blr` sites remain unresolved and are reported, so every
-figure below is a LOWER bound.
+A thread's kernel stack is 16 KiB usable + a 16 KiB guard (`THREAD_KSTACK_SIZE`), so an
+overflow FAULTS rather than corrupts (#214's memory): the frame bound for the
+unmapped guard is caught at the vector and extincts on the CPU's overflow stack. It still
+ends the machine, and any program can call the chain that does it. So
+`tools/check-kernel-stack.py` adds up the deepest chain from the linked ELF on
+every kernel build, and the build fails when less than 3 KiB would stay free (a limit
+of 13312 B).
 
-The stack is 16 KiB usable + a 16 KiB guard (`thread.h:579`), so an overflow
-FAULTS rather than corrupts (#214's memory).
-
-| chain | depth | of 16 KiB |
+| what lies on the stack | plain kernel | with its tests |
 |---|---|---|
-| native worst case: `sys_execve_handler` -> `exec_load_into` -> `stalk_exec` -> `stalk_core` -> 9P | 10640 B | 64.9% |
-| Linux-phenotype worst case, through `viv_tier2` | 14112 B | 86.1% |
+| a thread from user mode: a system call, everything below included | **12736 B, 77.7%** | 12640 B |
+| of it, an interrupt on top: a second exception frame (288) and its deepest handler | 1328 B | 1328 B |
+| the deepest kernel thread, `loom_sqpoll_main`, an interrupt included | 10512 B | 10464 B |
 
-The IRQ increment is `288 (a second exception context) + 80
-(exception_irq_curr_el + gic_dispatch) + 1072 (pci_intx_dispatch, the deepest
-REGISTERED handler) = 1440 B`, plus the 288 B SVC context already on the stack:
-**1728 B total**. `exception_irq_curr_el` and `preempt_check_irq` are sequential
-`bl`s (`vectors.S:225-226`), so they do not nest; IRQ entry masks, so there is
-no second IRQ frame; and under this model the marker makes `preempt_check_irq`
-return early inside a body, so no `sched()` frame appears at all.
+The deepest system call is a Linux phenotype's `sendto`: 640 B of `viv_linux_dispatch`,
+then a write's 4 KiB staging frame in `spoor_rw_user`, whose copy from user memory
+faults on a page of a mapped file that is not resident. The fault is a third
+exception frame, and below it the demand pager reads through 9P, which
+first writes the file's cached data back. `exception_irq_curr_el` and
+`preempt_check_irq` are sequential `bl`s, so they do not nest, and IRQ entry masks,
+so there is no second interrupt frame.
 
-`10640 + 1728 = 12368 B = 75.5%` -- workable. But
-`14112 + 1728 = 15840 B of 16384 = 96.7%`, 544 bytes free, which is not a
-margin.
+**What is counted, and why each part is there.** The method before this one gave
+10640 B for a system call, and each of these was missing from it:
 
-**The single cause is one frame.** `viv_tier2`'s getdents64 case declares
-`u8 raw[2048]` + `u8 enc[2560]` (`kernel/syscall.c:13191,13196`), and clang
-unions every switch case's locals into ONE frame: the prologue allocates
-**4720 bytes on EVERY Linux-phenotype syscall**, openat and read included, when
-only getdents64 uses them. Moving those buffers out of the frame drops the
-phenotype chain BELOW the native one, making the native execve path the worst
-case at 75.5%.
+- **The page fault inside a user copy.** Every `uaccess_*` function can take one.
+- **What a first entry leaves.** `userland_enter` built the exception frame below its caller's
+  frames, and a spawned thread's 736 B stayed under every system call it
+  ever made. It now sets sp to the top of the stack first, so nothing is left, and the
+  check reads that off the instruction.
+- **Every indirect call.** 797 of them were reported and left out. Now each one
+  is found by its source line and followed to every function that the source puts in that
+  member, variable or parameter. An origin the check cannot follow FAILS the build.
+- **The kernel threads**, whose chains begin at the entry a `thread_create` is given.
 
-That fix is a **prerequisite of this chunk, pulled forward** -- and it is a
-live latent defect on its own terms: at 86% of the kernel stack with no IRQ
-frame involved, any deepening of the FS path (a deeper union, a longer symlink
-chain, one more wrapper) already overflows into the guard today.
+What a call graph cannot know stands in three tables of the check, each row with its
+reason (a walk of names closes no connection; a session's transport is a pipe). A row that
+keeps nothing out fails too. The figure is an upper bound where the graph follows a call
+that cannot happen in that order, and it holds for what the check reads: not for the boot
+CPUs' own stacks, and not for the bodies of the kernel's tests.
 
-**And the static table is now CORROBORATED by a runtime number, because on its
-own it was a claim about itself** (the audit round's F8). Every boot prints
-`boot-kstack: peak=<bytes> usable=16384 pid=<n> tid=<n>` immediately before the
-banner, read from the per-thread watermark after the whole boot -- exec, 9P,
-the phenotype probes -- has driven the deep paths. The default boot measures
-**peak=10448 of 16384 = 63.8%**, on a phenotype probe's thread.
+**The runtime number stands beside it.** Every boot prints `boot-kstack: peak=<bytes>
+usable=16384 pid=<n> tid=<n>` immediately before the banner, from the per-thread
+watermark, after exec, 9P and the phenotype probes have driven the deep paths; the default
+boot of the audit round measured **peak=10448 of 16384 = 63.8%**. The two are NOT the same
+quantity: one is the worst case of the graph, the other the deepest path a thread
+actually TOOK on one boot. The observation that would matter is a boot whose peak
+EXCEEDS the check's figure: it would prove that the graph misses an edge.
 
-Read the two numbers for what they are, because they are NOT the same quantity
-and agreement is not the test. 12368 B is the worst case over paths the static
-graph could FOLLOW; 10448 B is the deepest path any thread actually TOOK on one
-boot. Measured below static is the expected relation and confirms nothing by
-itself. What the runtime line buys is a continuous witness: the static figure
-rests on a call graph with 797 unresolved indirect edges and is therefore a
-LOWER bound on the true worst case, so the one observation that would matter is
-a boot whose measured peak EXCEEDS the static bound -- which would prove the
-graph missed an edge. That observation is now taken on every boot rather than
-by hand, which is the only form in which it would ever be taken at all (#245).
-The guard remains the safety net under both numbers: a frame bound for its
-unmapped address space is caught at the vector and extincts on the CPU's overflow
-stack, it does not corrupt a neighbour.
+**The prerequisite it decided.** `viv_tier2`'s getdents64 case declared `u8
+raw[2048]` + `u8 enc[2560]`, and clang unions every switch case's locals into ONE
+frame: 4720 bytes on EVERY Linux-phenotype syscall, which with an interrupt on top left
+544 bytes. Those buffers moved out of the frame. The same rule has since moved the names
+of `create` and `execve`, a walk's run and `poll`'s arrays into memory that the call allocates.
 
 #### Two things that are load-bearing only in prose, and get instruments here
 
@@ -2362,8 +2354,8 @@ stack, it does not corrupt a neighbour.
 - **No runtime kernel-stack high-water instrument exists either** (`stack_peak`,
   `kstack_high`, poison, watermark -- zero hits). The static bound above is the
   only measurement there is, and nothing would have reported 86% before it was
-  asked. This chunk adds a watermark, because a 4 KiB static margin with 797
-  unfollowed edges under it should be corroborated by measurement, not trusted.
+  asked. This chunk adds a watermark, because a static margin should be
+  corroborated by measurement, not trusted.
 
 The kernel stack STAYS at 16 KiB. Growing it to 32 KiB would double per-thread
 kernel memory against an I-32 bound, to buy headroom the measurement says is

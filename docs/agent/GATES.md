@@ -204,6 +204,17 @@ tools/check-decls.py --self-test                 # each rule turns red on a seed
 tools/check-lock-helpers.py                      # 0 ok; names each raw site
 tools/check-lock-helpers.py --self-test
 
+# The kernel stack (main, 2026-12-25; ARCH 8.12). Adds up the deepest call chain of
+# every way onto a kernel stack from the linked ELF -- a system call, a kernel thread,
+# an interrupt on top, a page fault inside a user copy -- and fails when less than 3 KiB
+# of the 16 would stay free. Every indirect call is followed to every function its slot,
+# variable or parameter is set to in the source; an origin it cannot follow fails, and
+# so does a table row that keeps nothing out. FATAL in build.sh (a sanitizer build runs
+# the self-test alone). --show prints the chains, and those below any function named:
+tools/check-kernel-stack.py --elf build/kernel/thylacine.elf
+tools/check-kernel-stack.py --elf build/kernel/thylacine.elf --show sys_write_handler
+tools/check-kernel-stack.py --self-test          # 62 cases, the sums worked out by hand
+
 # Device-access form (aux, the Mac runner arc, 2026-11-10). A hypervisor emulates
 # a trapped device access from the abort's instruction syndrome, and ARM supplies
 # one only for a load or store of a single general register with no writeback.
