@@ -5,8 +5,8 @@
 // at boot from contiguous RAM just past the kernel image; sized
 // dynamically based on DTB-discovered RAM. Linked-list pointers in
 // struct page back the buddy allocator's per-order free lists; the
-// magazine layer (mm/magazines.c) layers on top of buddy without
-// touching struct page directly.
+// magazine layer (mm/magazines.c) stacks pointers to single pages in
+// front of them.
 
 #ifndef THYLACINE_PAGE_H
 #define THYLACINE_PAGE_H

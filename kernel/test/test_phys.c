@@ -101,100 +101,94 @@ static struct page *split(struct page *p) {
     return right;
 }
 
-// Every block of order 10 there is, held. Half of a few goes back, for whoever else allocates
-// meanwhile: the other halves are held, so they never merge into an order 10.
-#define TENS_ROOM 8
-struct all_tens { struct page *room[TENS_ROOM], *held; unsigned nroom, nheld; };
-
-static void tens_take(struct all_tens *t) {
-    *t = (struct all_tens){ 0 };
-    for (; t->nroom < TENS_ROOM; t->nroom++) {
-        struct page *p = alloc_pages(10, 0);
-        if (!p) break;
-        t->room[t->nroom] = split(p);
-        free_pages(p, 9);
-    }
-    for (struct page *p; (p = alloc_pages(10, 0)) != NULL; t->nheld++) {
-        p->next = t->held;
-        t->held = p;
-    }
-}
-
-static struct page *tens_one(struct all_tens *t) {
-    struct page *p = t->held;
-    if (!p) return NULL;
-    t->held = p->next;
-    p->next = NULL;
-    return p;
-}
-
-static void tens_give_back(struct all_tens *t) {
-    for (struct page *p; (p = tens_one(t)) != NULL; ) free_pages(p, 10);
-    for (unsigned i = 0; i < t->nroom; i++) free_pages(t->room[i], 9);
-}
-
 // phys.parked_pages_come_back: with no block of order 10 left anywhere, one goes back in pieces,
 // the last two of them single pages, which this CPU parks. An order-10 request finds none in the
-// buddy and has to be served all the same. A thread that takes one of the pieces meanwhile keeps
-// that block apart, so there are three tries; a kernel that refuses with pages parked fails all.
-void test_phys_parked_pages_come_back(void) {
-    u64 baseline = test_free_pages_settled();
-    struct all_tens t;
-    tens_take(&t);
-    struct page *spare = NULL, *fill = NULL, *again = NULL;
-    for (unsigned i = 0; i < 3 && !spare && !fill && !again; i++) {
-        struct page *one = tens_one(&t);
-        if (!one) break;
+// buddy and has to be served all the same. Whoever else allocates meanwhile finds the halves of
+// a few more such blocks, whose other halves are held.
+//
+// A thread that takes one of the pieces keeps the block apart, and one that keeps a page leaves
+// the count short, so a whole try may fail with nothing wrong. A kernel that refuses with pages
+// parked here fails every try. For pages parked on a peer the host model is the witness
+// (tools/test-magazines.py).
+#define PPC_ROOM 8
+struct ppc_try { bool premise, spare, fill, again; u64 before, after; };
+
+static struct ppc_try parked_pages_try(void) {
+    struct ppc_try r = { .before = test_free_pages_settled() };
+    struct page *room[PPC_ROOM] = { 0 }, *held = NULL;
+    unsigned nroom = 0;
+    for (; nroom < PPC_ROOM; nroom++) {
+        struct page *p = alloc_pages(10, 0);
+        if (!p) break;
+        room[nroom] = split(p);
+        free_pages(p, 9);
+    }
+    for (struct page *p; (p = alloc_pages(10, 0)) != NULL; held = p) p->next = held;
+    r.premise = nroom == PPC_ROOM && held != NULL;
+    if (held) {
+        struct page *one = held, *got;
+        held = one->next;
         while (one->order > 0) {
             struct page *right = split(one);
             free_pages(right, right->order);
         }
         free_pages(one, 0);
-        spare = alloc_pages(10, KP_NOWAIT);
-        if (!spare) fill = alloc_user_pages_spare(10, 0);
-        if (!spare && !fill) again = alloc_pages(10, 0);
+        got = alloc_pages(10, KP_NOWAIT);
+        r.spare = got != NULL;
+        if (got) free_pages(got, 10);
+        got = alloc_user_pages_spare(10, 0);
+        r.fill = got != NULL;
+        if (got) free_pages(got, 10);
+        got = alloc_pages(10, 0);
+        r.again = got != NULL;
+        if (got) free_pages(got, 10);
     }
-    if (spare) free_pages(spare, 10);
-    if (fill) free_pages(fill, 10);
-    if (again) free_pages(again, 10);
-    tens_give_back(&t);
-    u64 after = test_free_pages_settled();
-
-    TEST_ASSERT(t.nroom == TENS_ROOM && t.nheld > 0, "premise: there were blocks of order 10 to take");
-    TEST_ASSERT(spare == NULL, "a caller that can do without is refused, and nothing drained for it");
-    TEST_ASSERT(fill == NULL, "a cache's page is such a caller");
-    TEST_ASSERT(again != NULL, "for any other the parked pages serve the order they came from");
-    TEST_EXPECT_EQ(after, baseline, "and every page is back");
+    while (held) {
+        struct page *p = held;
+        held = p->next;
+        p->next = NULL;
+        free_pages(p, 10);
+    }
+    for (unsigned i = 0; i < nroom; i++) free_pages(room[i], 9);
+    r.after = test_free_pages_settled();
+    return r;
 }
 
-// phys.big_blocks_are_never_parked: the same with the two halves of 2 MiB. They are the buddy's
-// as soon as they are freed, so they are one block again for a caller that no magazine is
-// drained for; and a CPU that takes one such block takes no others with it.
-void test_phys_big_blocks_are_never_parked(void) {
-    u64 baseline = test_free_pages_settled();
-    struct all_tens t;
-    tens_take(&t);
-    struct page *one = tens_one(&t), *joined = NULL;
-    if (one) {
-        struct page *right = split(one);
-        free_pages(one, 9);
-        free_pages(right, 9);
-        joined = alloc_pages(10, KP_NOWAIT);
+void test_phys_parked_pages_come_back(void) {
+    struct ppc_try r = { 0 };
+    for (unsigned i = 0; i < 3; i++) {
+        r = parked_pages_try();
+        if (r.premise && !r.spare && !r.fill && r.again && r.after == r.before) return;
     }
-    if (joined) free_pages(joined, 10);
-    tens_give_back(&t);
+    TEST_ASSERT(r.premise, "premise: there were blocks of order 10 to take");
+    TEST_ASSERT(!r.spare, "a caller that can do without is refused, and nothing drained for it");
+    TEST_ASSERT(!r.fill, "a cache's page is such a caller");
+    TEST_ASSERT(r.again, "for any other the parked pages serve the order they came from");
+    TEST_EXPECT_EQ(r.after, r.before, "and every page is back");
+}
 
-    u64 before = test_free_pages_settled();
-    struct page *big = alloc_pages(9, KP_NOWAIT);
-    u64 left = phys_free_pages();
-    if (big) free_pages(big, 9);
-    u64 after = test_free_pages_settled();
-
-    TEST_ASSERT(t.nroom == TENS_ROOM && t.nheld > 0, "premise: there were blocks of order 10 to take");
-    TEST_ASSERT(joined != NULL, "two freed halves of 2 MiB are one block again at once");
-    TEST_ASSERT(big != NULL, "a block of 2 MiB is there to take");
-    TEST_ASSERT(left + (2u << 9) > before, "and taking it takes no second one out of the buddy");
-    TEST_EXPECT_EQ(after, baseline, "and every page is back");
+// phys.big_blocks_are_never_parked: a block of any order but 0 leaves the buddy alone and is back
+// there as soon as it is freed, with no magazine drained. Another thread can move the count
+// meanwhile, so each order has three tries; a stock for that order fails them all.
+void test_phys_big_blocks_are_never_parked(void) {
+    unsigned order = 1;
+    for (; order <= MAX_ORDER; order++) {
+        u64 before = 0, held = 0, after = 0;
+        bool none = false, exact = false;
+        for (unsigned i = 0; i < 3 && !none && !exact; i++) {
+            before = phys_free_pages();
+            struct page *p = alloc_pages(order, KP_NOWAIT);
+            held = phys_free_pages();
+            if (p) free_pages(p, order);
+            after = phys_free_pages();
+            none  = p == NULL && i == 0;
+            exact = held + (1ull << order) == before && after == before;
+        }
+        if (none) break;
+        TEST_ASSERT(held + (1ull << order) == before, "a block leaves the buddy, and no other with it");
+        TEST_ASSERT(after == before, "a freed block is the buddy's at once");
+    }
+    TEST_ASSERT(order > 10, "premise: there was a block of every order up to 10");
 }
 
 // phys.drain_meets_live_owners: magazines_drain_all while three kthreads churn

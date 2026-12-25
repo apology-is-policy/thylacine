@@ -17,8 +17,8 @@ any other lock: it is a **deep leaf**, which is exactly why so many
 chains may end on it:
 
 - [[lock-magazine-set]] → zone (magazine refill/drain — 8 separate
-  acquisitions per crossing, [[seam-buddy-bulk-op]]; the tests' full
-  `magazines_drain_all` pass up to 16 per CPU)
+  acquisitions per crossing, [[seam-buddy-bulk-op]]; a full
+  `magazines_drain_all`, before a refusal or in a test, up to 16 per CPU)
 - [[lock-kmem-cache]] → zone (slab_new / slab_drain)
 - `as->lock` → zone (demand paging; the documented tree-wide edge)
 - the Larder leaf → zone (page-buffer frees)

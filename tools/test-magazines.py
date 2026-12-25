@@ -17,6 +17,7 @@ LLVM_CC=Path(os.environ.get('LLVM_PREFIX','/opt/homebrew/opt/llvm'))/'bin/clang'
 NAMES=['magazines_init','my_cpu','mag_refill','mag_drain','mag_alloc','mag_free','magazines_drain_all']
 BY_ORDER=['order_to_mag_idx','mag_idx_to_order']   # only in a source with a magazine for each of two orders
 LAST_TRY=['mag_short','mag_alloc_last']   # not in the older source
+DEFINED=re.compile(r'^[A-Za-z][\w \t*]*?(\w+)\([^;{}]*\)\s*\{',re.M)
 DEFINES=['MAGAZINE_SIZE']
 BY_ORDER_DEFINES=['MAG_IDX_ORDER_4K','MAG_IDX_ORDER_2M','NUM_MAG_ORDERS']
 TSAN_EXIT=66
@@ -31,6 +32,9 @@ MUTANTS=[
 # The same for the last try: with one side gone an allocator is refused while pages lie parked.
 REFUSALS=[
  ('last-try-no-drain','mag_alloc_last','    magazines_drain_all();\n',''),
+ ('last-try-own-alone','mag_alloc_last','    magazines_drain_all();\n',
+  '    struct percpu_data *pc = &g_percpu[my_cpu()];\n    spin_lock(&pc->lock);\n'
+  '    while (pc->mag.count > 0) buddy_free(&g_zone0, pc->mag.entries[--pc->mag.count], 0);\n    spin_unlock(&pc->lock);\n'),
  ('refill-parks','mag_refill','mag_short() ? 1 : MAGAZINE_SIZE / 2','MAGAZINE_SIZE / 2'),
  ('free-parks','mag_free','    if (mag_short()) {\n','    if (0) {\n'),
 ]
@@ -42,7 +46,9 @@ def unlock_too(label,body):
     return body
 def model(source,header,mutant=None):
     last='mag_alloc_last' in source;two='order_to_mag_idx' in source
-    names=['mag_short']*last+BY_ORDER*two+NAMES+['mag_alloc_last']*last
+    names=LAST_TRY[:1]*last+BY_ORDER*two+NAMES+LAST_TRY[1:]*last
+    # A function the harness does not know would be missing from the model without a word.
+    extra=set(DEFINED.findall(source))^set(names);assert not extra,('not in the model, or not in the source',sorted(extra))
     bodies={n:helper.function(source,n) for n in names}
     assert not last or source.count('static u32 g_mag_short;')==1
     if mutant:

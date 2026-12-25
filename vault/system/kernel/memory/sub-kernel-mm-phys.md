@@ -167,7 +167,7 @@ last try: there a refusal is the program's `ENOMEM`.
 A kernel thread preempted inside its last try leaves every magazine off until it runs again,
 which costs speed alone. Witnesses: `phys.parked_pages_come_back`, and for the race the host model
 ([[gate-magazines-tsan]]), whose zone has no page more than its owners can hold. That a larger
-block is never parked: `phys.big_blocks_are_never_parked`.
+block is never parked, for every order the machine has a block of: `phys.big_blocks_are_never_parked`.
 
 **Kernel data that a user pays for.** `alloc_user_bytes(bytes, flags, spare, exempt)` and
 `free_user_bytes` give a block of the pool by its size in bytes and its address in the direct
@@ -237,8 +237,8 @@ Magazine pages in the stack carry `flags = 0` — deliberately NOT
 
 `zone->lock` ([[lock-buddy-zone]]) is irqsave and a deep leaf — held
 across split/merge only, never across anything that allocates or
-sleeps. Order: bare-IRQ-mask → zone (magazines), kmem-cache →
-zone (SLUB slab ops), `as->lock` → zone (demand paging), larder leaf
+sleeps. Order: a CPU's magazine lock → zone ([[lock-magazine-set]]), kmem-cache →
+those two (SLUB slab ops), `as->lock` → zone (demand paging), larder leaf
 → buddy (page-buffer frees). `phys_init` runs before `smp_init` under a
 full mask and writes the zone bounds once, so `phys_pa_is_ram` reads them
 without a lock.
