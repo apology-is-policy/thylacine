@@ -22,6 +22,26 @@ needed the operator.
 
 
 ---
+## 2026-12-25, from 15:58Z (leda): the rebuilt unmap boots, and every address has a shadow
+
+Nineteenth run, on Opus 5.6. The code is on `long-loops`, this branch carries the journal alone.
+
+**The first boot.** The unmap as it was rebuilt after round 28 (fbcb310e1) booted whole on the Pi at 16:02Z, 3055 of 3055, at its first try. Its planted faults wait: corona needed the Pi for a short run and stood first in the queue, which I had passed over when I renewed.
+
+**New on the branch, not booted yet.** A fork takes its parent's leaves out ahead of its one hold and keeps the tables (f21d7d12a): 11 of the 17.6 ms for 256 MiB were those leaves. The close of a Proc that dies with interrupts masked has its test. `specs/capacity.tla` knows what is leaving (53e68dbc3): three actions, wider `NoOrphan`, `LiveIsMapped` and `NoAlias`, and a fifth cfg. The dossiers describe the unmap as it is.
+
+**A shadow of every address.** The reviewer of round 28 had written a small program that runs the real `vma.c` and `burrow.c` on the Mac. It is a host test of the tree now (`tools/test-burrow-ranges.py`): random calls, more of them at every pause, and after each one every address, leaf, page and charge is compared with what it should be. 120 runs under the sanitizers are clean and 17 planted faults are red. It also measures: with nobody else about, no hold of the space's lock takes more than 256 leaves or 256 pages.
+
+**The wrong turns.**
+- TLC needs a turn on a machine that is taken, so I wrote the model's actions a second time as a few lines of Python. It broke `NoAlias` in the clean model at once: the model has one name for all windows, and mapped it again while an earlier window was leaving. The kernel makes a new Burrow each time, so the model got a guard and a sentence that says so. With the new actions off, the Python gives the old pins, 625 and 5785. TLC itself is still owed.
+- The first draft of the model's dossier said that TLC had confirmed the counts. It had not run. The sentence went before the commit.
+- A commit message says that the image cache's dossier never named an attach under the lock. It did; the next commit corrects both (9361c4e89).
+- The new test cleared only the first word of a page that must be zero. The sanitizer saw it; without one the test was green.
+
+**Open.** 30 planted faults and the boot of the branch's tip; TLC; audit round 29, which is running; the sentence of ARCH 6.5 for the operator. The follow-ups still wait for the Mac.
+
+---
+
 ## 2026-12-25, from 15:28Z (leda): a refused call changes nothing, and the audit that said so
 
 Eighteenth run, on Opus 5.6. The code is on `long-loops` (fbcb310e1), this branch carries the journal alone.
