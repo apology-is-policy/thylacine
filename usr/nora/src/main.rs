@@ -13,12 +13,10 @@
 // clean exit Terminal::Drop restores the screen; `no_std` panic = abort means
 // Drop does NOT run on a crash, so `ut`'s post-reap restore is the backstop.
 //
-// SIZE: there is no winsize-query syscall, so nora measures the console at
-// launch via a CPR round-trip (kaua::query::terminal_size, #117) and sizes the
-// viewport to fill the real terminal -- falling back to 80x24 (the size the
-// ls-7 LS-CI pins its PTY to) when the terminal does not answer (a dumb terminal
-// / the non-interactive harness). Live resize mid-edit (no winsize signal over
-// UART) stays a KAUA.md seam -- a re-query keybind is the v1.x answer.
+// SIZE: nora fills its terminal. The size is in the terminal's own file, and a
+// serial console, which has none, is asked with a CPR round-trip at launch
+// (kaua::query::terminal_size); 80x24 when nobody answers. A `tty:winch` has the
+// file read again. A UART brings no such note, so there the launch size stays.
 
 #![no_std]
 #![no_main]
@@ -111,8 +109,8 @@ pub extern "C" fn rs_main() -> i64 {
         mark(&mut ed, p, &there);
     }
 
-    // Measure the real console (CPR round-trip) and fill it; fall back to 80x24
-    // when the terminal does not answer. The console is already raw (ut set it
+    // Take the terminal's size (its file, else a CPR round-trip) and fill it; fall
+    // back to 80x24 when the terminal does not answer. The console is already raw (ut set it
     // before the spawn) and we have not yet entered the alt-screen, so the probe
     // saves/restores the cursor and leaves the visible screen undisturbed.
     let probe = kaua::query::terminal_size(SIZE_QUERY_TIMEOUT_MS);
@@ -134,19 +132,17 @@ pub extern "C" fn rs_main() -> i64 {
 
     // #55c: the console-resize signal. Open the editor's note queue so a
     // `tty:winch` (posted to the session pgrp when the renderer reweaves)
-    // wakes the loop -> re-read /dev/winsize -> Terminal::resize (the seam
-    // term.rs documented since LS-7). Opening a notes fd makes nora
+    // wakes the loop -> read the size again -> Terminal::resize. Opening a notes fd makes nora
     // SELF-MANAGING (LS-5): an uncaught `interrupt` note now queues here
     // instead of default-terminating -- deliberate for a fullscreen editor
     // (Ctrl-C in the raw console arrives as the 0x03 BYTE anyway [ISIG off],
     // and dying mid-edit to a stray note is exactly what an editor must not
     // do; :q is the exit). Best-effort: a failed open just leaves resize on
     // the launch size (the pre-#55 behavior). #55 audit F5: self-managing
-    // also queues (instead of default-terminating) tty:hup/tty:quit -- sound
-    // on the CONSOLE (no tty:hup is posted there; kill/snare are unaffected),
-    // but a future nora-under-a-pts would need to re-honor tty:hup (a hangup
-    // must still tear the editor down) -- a pts-scoped seam, not a console
-    // defect.
+    // also queues (instead of default-terminating) tty:hup/tty:quit. The
+    // console posts no tty:hup; on a pts the hangup is the master's close, so
+    // fd 0 reads as ended and the loop leaves by that (kill/snare are
+    // unaffected).
     let notes = libthyla_rs::notes::Notes::open_self().ok();
 
     // Bring up whichever server claims this buffer (gopls for .go, clangd for
@@ -315,15 +311,14 @@ fn run(
                     }
                 }
                 TAG_NOTES => {
-                    // #55c: drain the queue; a tty:winch means the console
-                    // reweaved -- /dev/winsize is the authoritative geometry
-                    // (the renderer's grid). On the serial posture (0x0 /
-                    // unreachable) fall back to the CPR re-probe: the reply
-                    // rides fd 0 and the PollSource's unsolicited-CPR
-                    // backstop delivers it as Event::Resize (the same arm
-                    // the HVF late-reply path uses). Every other note is
-                    // drained + dropped (informational; kill never surfaces
-                    // through the fd; snare terminates before delivery).
+                    // #55c: drain the queue; a tty:winch means the terminal
+                    // resized. Its size is in a file -- the console's in
+                    // /dev/winsize, a pts's (a Halcyon tile) in its ctl. When
+                    // that will not open, ask the terminal: the reply rides
+                    // fd 0 and the PollSource delivers it as Event::Resize, as
+                    // it does a late answer to the launch probe. Every other note is drained + dropped
+                    // (informational; kill never surfaces through the fd; snare
+                    // terminates before delivery).
                     let mut winch = false;
                     if let Some(nq) = notes {
                         while let Ok(Some(note)) = nq.try_read() {
@@ -332,14 +327,11 @@ fn run(
                             }
                         }
                     }
-                    if winch {
+                    // A quitting nora asks nothing: the shell would read the answer.
+                    if winch && !ed.quit {
                         if let Some((c, r)) = kaua::query::read_winsize() {
-                            let c = c.clamp(MIN_DIM, MAX_DIM);
-                            let r = r.clamp(MIN_DIM, MAX_DIM);
-                            if (c, r) != (term.area().width, term.area().height) {
-                                term.resize(Rect::new(0, 0, c, r));
-                                dirty = true;
-                            }
+                            take_size(term, c, r);
+                            dirty = true;
                         } else {
                             kaua::query::request_resize_probe();
                         }
@@ -433,6 +425,18 @@ fn run(
     }
 }
 
+/// The terminal has this size now. The next frame draws all of it, also when nora had the
+/// same size already: the terminal may have been smaller in between, and what it cut off
+/// is gone from it while nora still counts it as drawn.
+fn take_size(term: &mut Terminal, cols: u16, rows: u16) {
+    term.resize(Rect::new(
+        0,
+        0,
+        cols.clamp(MIN_DIM, MAX_DIM),
+        rows.clamp(MIN_DIM, MAX_DIM),
+    ));
+}
+
 /// Handle one burst of input (kaua::intake): what fd 0 already holds, a key at
 /// a time. Returns true once a key quit the editor -- and stops there, so the
 /// keys typed behind `:q` were never read and go to the shell.
@@ -461,13 +465,12 @@ fn dispatch_burst(
             // answered after the deadline): resize to the real console, swapping
             // the 80x24 fallback for fullscreen + repainting
             // (bug_nora_hvf_cpr_handshake -- the steady-state backstop).
+            // An answer says what was true when the terminal read the question; the
+            // file, if it has a size by now, what is.
             Event::Resize(c, r) => {
-                let c = c.clamp(MIN_DIM, MAX_DIM);
-                let r = r.clamp(MIN_DIM, MAX_DIM);
-                if (c, r) != (term.area().width, term.area().height) {
-                    term.resize(Rect::new(0, 0, c, r));
-                    *dirty = true;
-                }
+                let (c, r) = kaua::query::read_winsize().unwrap_or((c, r));
+                take_size(term, c, r);
+                *dirty = true;
             }
             _ => {}
         }

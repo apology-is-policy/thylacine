@@ -14,7 +14,7 @@ hazards: []
 abis: []
 design: ["docs/PTY-DESIGN.md", "docs/LOOM.md"]
 created: 2026-08-04
-updated: 2026-10-04
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -41,7 +41,11 @@ output — the console when launched from a console shell, or an outer
 pseudoterminal when nested — and the master side. Before the mint it declares
 its render tier via `ptyhold::declare_beacon(relayed_tier())` (C-F1), so the tier
 the aurora console renders is relayed down to the nested session rather than lost
-at the hop; `pty-4` witnesses `beacon cells inherited (pts host)`.
+at the hop; `pty-4` witnesses `beacon cells inherited (pts host)`. The pts gets the size of the
+terminal the host runs in (`kaua::query::terminal_size`: that terminal's file, else the size
+question), and 80x24 when its output is no terminal or nobody answers. A program on a pts reads its
+size there and asks nobody ([[sub-kaua]]), so a wrong one would be believed. What the question read
+beside its answer goes to the hosted program. Later resizes of the outer terminal are not followed.
 
 **The stress program** runs after the root pivot, so the disk filesystem
 is live and the ring's payload operations actually dispatch. Three phases:

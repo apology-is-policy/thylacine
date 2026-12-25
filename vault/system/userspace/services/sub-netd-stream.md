@@ -166,8 +166,8 @@ and more with a peer that delays its acknowledgements.
 
 ## Provenance
 
-B-3k (2026-12-22): `docs/NET-DESIGN.md` 3.6, operator votes 218 and 221 (221 is asked
-and built as recommended). Before it a listener's own socket was its only ear
+B-3k (2026-12-22): `docs/NET-DESIGN.md` 3.6, operator votes 218 and 221
+(answered 2026-12-25). Before it a listener's own socket was its only ear
 (`accept_swap`), a full window answered a write with 0 bytes, and the dial's end lived
 in `Slot.dial` ([[sub-netd-server]]).
 

@@ -234,7 +234,7 @@ impl Parser {
             0x40..=0x7e => {
                 let ev = if self.csi_overflow {
                     None // malformed (too long) -> consumed, no event
-                } else if b == b'R' {
+                } else if b == b'R' && !is_modified_f3(&self.csi[..self.csi_len]) {
                     // A cursor-position report `ESC[<rows>;<cols>R` -- the launch
                     // size handshake's reply (or a late one leaked into the
                     // steady state). Recognize it as a RESIZE, never a key: the
@@ -338,12 +338,18 @@ fn ascii_key(b: u8) -> Option<KeyEvent> {
     }
 }
 
+/// `ESC[1;<mod>R`, F3 with a modifier (2..=16) in xterm and its kin, has the shape of a
+/// cursor-position report. No terminal is one row of 2 to 16 columns, so it is the key.
+pub(crate) fn is_modified_f3(params: &[u8]) -> bool {
+    matches!(parse_two(params), (Some(1), Some(2..=16)))
+}
+
 /// Decode a complete CSI: `params` is the bytes between `ESC[` and the final
 /// `b` (a final in 0x40..=0x7e). Recognizes arrows, navigation, `~`-keys,
 /// BackTab, and modifier params; consumes-without-event for anything unknown.
 /// The cursor-position report (`R`) is intercepted in `feed_csi` BEFORE this
-/// (it becomes a resize, not a key), so `R` never reaches here; the trailing
-/// `_ => None` would consume it harmlessly even if it did.
+/// (it becomes a resize, not a key), so the only `R` that comes here is F3 with
+/// a modifier.
 fn dispatch_csi(params: &[u8], final_byte: u8) -> Option<KeyEvent> {
     let (n1, n2) = parse_two(params);
 
@@ -356,6 +362,11 @@ fn dispatch_csi(params: &[u8], final_byte: u8) -> Option<KeyEvent> {
         b'D' => Some(KeyCode::Left),
         b'H' => Some(KeyCode::Home),
         b'F' => Some(KeyCode::End),
+        // With a modifier; alone they are SS3 (`feed_ss3`).
+        b'P' => Some(KeyCode::F(1)),
+        b'Q' => Some(KeyCode::F(2)),
+        b'R' => Some(KeyCode::F(3)),
+        b'S' => Some(KeyCode::F(4)),
         b'Z' => return Some(KeyEvent::with(KeyCode::BackTab, Mods::SHIFT)),
         _ => None,
     };
@@ -671,6 +682,27 @@ mod tests {
             let _ = p.feed(b);
         }
         assert_eq!(p.take_resize(), None);
+    }
+
+    #[test]
+    fn f3_with_a_modifier_is_a_key_and_not_a_size() {
+        for (seq, mods) in [
+            (&b"\x1b[1;2R"[..], Mods::SHIFT),
+            (b"\x1b[1;5R", Mods::CTRL),
+            (b"\x1b[1;3R", Mods::ALT),
+        ] {
+            let mut p = Parser::new();
+            let keys: Vec<_> = seq.iter().filter_map(|&b| p.feed(b)).collect();
+            assert_eq!(keys, [KeyEvent::with(KeyCode::F(3), mods)]);
+            assert_eq!(p.take_resize(), None);
+        }
+        assert_eq!(one(b"\x1b[1;2P"), KeyEvent::with(KeyCode::F(1), Mods::SHIFT));
+        // One row, but as wide as a terminal: a size.
+        let mut p = Parser::new();
+        for &b in b"\x1b[1;80R" {
+            assert_eq!(p.feed(b), None);
+        }
+        assert_eq!(p.take_resize(), Some((80, 1)));
     }
 
     #[test]

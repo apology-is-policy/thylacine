@@ -35,10 +35,8 @@ use crate::style::Style;
 /// A double-buffered console SCREEN over fd 1. Pair it with a `PollSource`
 /// (kaua::source) for input.
 ///
-/// The console size is fixed at `enter()` time -- there is no winsize-query
-/// syscall at v1.0 (a CPR round-trip + a resize note is a documented seam,
-/// KAUA.md section 3.4 / 12). A caller that knows a better size passes it; a
-/// resize is handled by `resize()` (for a future winsize signal).
+/// It has the size that `enter()` and `resize()` are given. The app learns that size
+/// from `kaua::query::terminal_size` and an `Event::Resize` (KAUA.md section 3.4).
 pub struct Terminal {
     out: Stdout,
     /// On-screen state (what the terminal currently shows).
@@ -107,8 +105,8 @@ impl Terminal {
         self.repaint = true;
     }
 
-    /// Resize to `area` (front + back) and force a full repaint. For a future
-    /// winsize signal; v1.0 has no source for it (a documented seam).
+    /// Resize to `area` (front + back) and force a full repaint, also when it is the
+    /// area this terminal has.
     pub fn resize(&mut self, area: Rect) {
         self.front.resize(area);
         self.back.resize(area);
