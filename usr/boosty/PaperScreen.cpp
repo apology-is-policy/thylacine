@@ -25,6 +25,7 @@ namespace Boosty {
 //
 // A step that waits for more than a minute ends the program with 1.
 class PaperScreen final : public Screen {
+    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(PaperScreen);
 public:
     explicit PaperScreen(ScreenClient& client)
         : m_client(client)
@@ -171,7 +172,8 @@ private:
             words >> place >> character >> modifiers;
             key(place, character, modifiers);
         } else if (step == "type") {
-            for (auto character : String::fromUTF8(rest.c_str()).codePoints())
+            auto text = String::fromUTF8(rest.c_str());
+            for (auto character : StringView { text }.codePoints())
                 key(0, character, 0);
         } else if (step == "press" || step == "release") {
             moveTo(words);

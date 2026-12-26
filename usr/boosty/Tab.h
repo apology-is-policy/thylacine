@@ -24,6 +24,7 @@ public:
 };
 
 class Tab {
+    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(Tab);
     WTF_MAKE_NONCOPYABLE(Tab);
 public:
     // A page that another page opened is there from the start; the user's own is empty until something is loaded.
@@ -44,6 +45,8 @@ public:
     // Where the page came from, never where it only wants to go: until another page is there this one is what the user sees. What the user asked for
     // themselves is shown at once.
     WTF::URL address() const;
+    // Its address is only asked for: what is seen is the page before it, or nothing.
+    bool isAwaited() const { return !m_requested.isEmpty(); }
     bool isLoading() const { return m_isLoading; }
     bool hasPage() const { return m_hasPage; }
     bool canGoBack() const;

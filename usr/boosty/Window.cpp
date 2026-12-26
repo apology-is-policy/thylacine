@@ -45,6 +45,15 @@ static String oneLine(const String& text)
     return result.toString().trim(isUnicodeCompatibleASCIIWhitespace<char16_t>);
 }
 
+// The sign says how the page came that is there. While another one is asked for, the old one is still seen below the new address.
+static ShownAddress addressOf(const Tab& tab)
+{
+    auto address = shownAddress(tab.address());
+    if (tab.isAwaited())
+        address.mark = ShownAddress::Mark::None;
+    return address;
+}
+
 static String nameOf(const Tab& tab)
 {
     if (auto title = oneLine(tab.title()); !title.isEmpty())
@@ -242,7 +251,7 @@ IntRect Window::fieldRect() const
 IntRect Window::fieldTextRect() const
 {
     auto rect = fieldRect();
-    bool hasSign = !m_isEditing && current() && shownAddress(current()->address()).mark != ShownAddress::Mark::None;
+    bool hasSign = !m_isEditing && current() && addressOf(*current()).mark != ShownAddress::Mark::None;
     int before = hasSign ? 30 : 10;
     return { rect.x() + before, rect.y() + 1, std::max(rect.width() - before - 10, 0), rect.height() - 2 };
 }
@@ -659,9 +668,9 @@ void Window::paint()
     if (m_picture.isEmpty() || m_damage.isEmpty())
         return;
     static constexpr size_t most = 16;
-    auto rects = m_damage.rects();
+    Vector<IntRect> rects { m_damage.rects().span() };
     if (rects.size() > most)
-        rects = { m_damage.bounds() };
+        rects = Vector<IntRect> { m_damage.bounds() };
     m_damage = { };
 
     for (auto& rect : rects) {
@@ -716,7 +725,7 @@ void Window::paintAddress(Ink& ink)
         paintEdit(ink, text);
         return;
     }
-    auto address = tab ? shownAddress(tab->address()) : ShownAddress { };
+    auto address = tab ? addressOf(*tab) : ShownAddress { };
     if (address.mark != ShownAddress::Mark::None) {
         bool isSecure = address.mark == ShownAddress::Mark::Secure;
         ink.sign(isSecure ? Ink::Sign::Lock : Ink::Sign::NoLock, { field.x() + 8, field.y(), 16, field.height() }, isSecure ? m_colors.secure : m_colors.warning);

@@ -309,7 +309,7 @@ index 587aa4d..faff242 100644
  } // namespace WebKit
 diff --git b/Source/WebKit/WebProcess/WebPage/thylacine/WebPageThylacine.cpp b/Source/WebKit/WebProcess/WebPage/thylacine/WebPageThylacine.cpp
 new file mode 100644
-index 0000000..c59e456
+index 0000000..341e3b3
 --- /dev/null
 +++ b/Source/WebKit/WebProcess/WebPage/thylacine/WebPageThylacine.cpp
 @@ -0,0 +1,197 @@
@@ -345,7 +345,7 @@ index 0000000..c59e456
 +#include <WebCore/Editor.h>
 +#include <WebCore/EventNames.h>
 +#include <WebCore/KeyboardEvent.h>
-+#include <WebCore/LocalFrame.h>
++#include <WebCore/LocalFrameInlines.h>
 +#include <WebCore/NotImplemented.h>
 +#include <WebCore/Page.h>
 +#include <WebCore/PlatformKeyboardEvent.h>

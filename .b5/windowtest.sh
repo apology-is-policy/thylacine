@@ -6,11 +6,15 @@ boosty=$1 pagepaint=$2; here=$(cd "$(dirname "$0")" && pwd); mkdir "$3" || exit 
 say() { if [ "$1" = 0 ]; then echo "WINDOW ok $2"; else echo "WINDOW RED $2"; red=$((red + 1)); fi; }
 export HOME=$out/home; mkdir "$HOME"; ulimit -c unlimited
 page=$here/window.html same=$here/page.html; [ -f "$same" ] || same=$here/../page.html
+names=
 run() { # NAME ARGUMENT...: the steps come on stdin
-    local name=$1 r=0; shift; timeout 150 "$boosty" "$@" > "$name.out" 2> "$name.err" || r=$?
-    [ "$r" = 0 ] && ! grep -q 'waited too long\|not written\|no such step' "$name.out" && ! grep 'were not told of' "$name.out" | grep -qv 'paper: 0 pixels'
-    say $? "$name$([ "$r" = 0 ] || echo ": it ended with $r")"; grep -E 'waited|not written|no such|not told of' "$name.out" | sort | uniq -c | cut -c1-200; head -n 5 "$name.err" | cut -c1-200
+    names="$names $1"; cat > "$1.steps"; printf '%s\n' "${@:2}" > "$1.arguments"
 }
+one() { # each run is a browser of its own, with a home of its own
+    local name=$1 r=0; mkdir "home-$name"; mapfile -t arguments < "$name.arguments"; [ -n "${arguments[0]}" ] || arguments=()
+    HOME=$PWD/home-$name timeout 150 "$boosty" "${arguments[@]}" < "$name.steps" > "$name.out" 2> "$name.err" || r=$?; echo "$r" > "$name.rc"
+}
+export -f one; export boosty
 # Places in the window: the page begins at line 62. Keys are named by their evdev place: 28 enter, 14 backspace, 15 tab, 1 escape, 102 home, 105 left, 107 end.
 # Modifiers: 1 shift, 2 control, 4 alt.
 
@@ -208,8 +212,10 @@ run many "$page" < <(echo "title the window's page"; for ((i = 0; i < 24; ++i));
 
 run closes "$page" <<'STEPS'
 title the window's page
+say pictures shown up to here
 key 17 23 2
 still
+say it goes on
 STEPS
 
 run private --private "$page" <<'STEPS'
@@ -219,6 +225,12 @@ type private
 title one: private
 STEPS
 
+
+printf '%s\n' $names | xargs -P 4 -I{} bash -c 'one {}'
+for name in $names; do
+    r=$(cat "$name.rc"); [ "$r" = 0 ] && grep -q 'pictures shown' "$name.out" && ! grep -q 'waited too long\|not written\|no such step' "$name.out" && ! grep 'were not told of' "$name.out" | grep -qv 'paper: 0 pixels'
+    say $? "$name$([ "$r" = 0 ] || echo ": it ended with $r")"; grep -E 'waited|not written|no such|not told of' "$name.out" | sort | uniq -c | cut -c1-200; head -n 5 "$name.err" | cut -c1-200
+done
 
 "$pagepaint" "file://$(realpath "$same")" pagepaint.png 1024 768 60 > pagepaint.out 2>&1; say $? "pagepaint paints the same page"
 python3 - pagepaint.png same.png 62 <<'PY'
@@ -249,5 +261,6 @@ print(f'{len(wrong)} of {w * h} points differ', wrong[:3], wrong[-3:]); sys.exit
 PY
 say $? "the page's rectangle in the window is pagepaint's picture"
 ! grep -l -E "keeps the host.s root|has no fonts|pages have no fonts|did not take its rules" ./*.err; say $? "every page left the host's root and found its fonts"
+! grep -q 'it goes on' closes.out; say $? "a browser whose last page is closed ends"
 sleep 3; left=$(pgrep -c -f 'WebKit(Web|Network)Process'); [ "$left" = 0 ]; say $? "no helper process is left: $left"
 echo "WINDOW END $red red"; [ "$red" = 0 ]

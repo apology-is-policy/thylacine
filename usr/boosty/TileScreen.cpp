@@ -100,8 +100,10 @@ private:
         if (!m_client || m_isLost)
             return;
         m_picture = picture;
+        m_isTakingOffer = false;
         isNew |= std::exchange(m_isStale, false);
         if (auto offer = std::exchange(m_offer, { }); offer.width) {
+            m_isTakingOffer = true;
             m_queue->dispatch([protectedThis = Ref { *this }, offer, isNew] {
                 // -2: a newer offer has taken this one's place and is on its way. -1: the surface is dead, and the reader hears of it.
                 bool isTaken = !thyla_tap_reweave(&protectedThis->m_tap, offer.width, offer.height, offer.serial);
@@ -232,7 +234,8 @@ private:
     void configure(const ThylaEvent& record)
     {
         auto size = position(record);
-        if (IntSize { size.x(), size.y() } == m_picture.size) {
+        // While another size is on its way the picture has not the one that the compositor knows, and this is an offer like any other.
+        if (!m_offer.width && !m_isTakingOffer && IntSize { size.x(), size.y() } == m_picture.size) {
             // The compositor has lost the picture and asks for all of it again.
             if (m_isPictureOut)
                 m_client->pictureIsHere(m_picture, true);
@@ -257,10 +260,12 @@ private:
     bool m_isPictureOut { false };
     bool m_isStale { false };
     bool m_isLost { false };
+    bool m_isTakingOffer { false };
     Offer m_offer;
 };
 
 class TileScreen final : public Screen {
+    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(TileScreen);
 public:
     explicit TileScreen(Ref<Tile>&& tile)
         : m_tile(WTF::move(tile))

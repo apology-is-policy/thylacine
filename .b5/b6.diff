@@ -805,7 +805,7 @@ index a774a75..f0e9b29 100644
 +
  } // namespace WebKit
 diff --git a/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp b/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
-index 9542d43..3ea4498 100644
+index 9542d43..274eb9a 100644
 --- a/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
 +++ b/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
 @@ -28,6 +28,9 @@
@@ -888,7 +888,7 @@ index 9542d43..3ea4498 100644
              if (MonotonicTime::now() >= nextKill) {
                  kill(child, SIGKILL);
                  nextKill += betweenKills;
-@@ -99,32 +126,245 @@ static void endChild(pid_t child, Seconds grace)
+@@ -99,32 +126,246 @@ static void endChild(pid_t child, Seconds grace)
      })->detach();
  }
  
@@ -1027,9 +1027,10 @@ index 9542d43..3ea4498 100644
 +            protectedLauncher->invalidate();
 +    }
 +    {
++        // The network's process has five seconds of its own and is killed then. One that no kill ends waits for a file server, and the user does not wait with it.
++        auto last = MonotonicTime::now() + 15_s;
 +        Locker locker { endsLock };
-+        while (endsUnderWay)
-+            someChildEnded.wait(endsLock);
++        while (endsUnderWay && someChildEnded.waitUntil(endsLock, last)) { }
 +    }
 +    emptyTemporaryDirectory();
 +}
@@ -1224,7 +1225,7 @@ index 1fe271c..39059b1 100644
  
      WebPageProxyMap m_pageMap;
 diff --git a/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp b/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
-index ea32e36..f22344a 100644
+index ea32e36..a921878 100644
 --- a/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
 +++ b/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
 @@ -26,6 +26,9 @@
@@ -1250,7 +1251,7 @@ index ea32e36..f22344a 100644
  
  namespace WebKit {
  
-@@ -55,28 +63,140 @@ static bool isOursToKeep(const String& directory)
+@@ -55,28 +63,151 @@ static bool isOursToKeep(const String& directory)
      return false;
  }
  
@@ -1328,10 +1329,21 @@ index ea32e36..f22344a 100644
 +}
 +
 +static constexpr auto temporaryPrefix = "WebKit-"_s;
++static constexpr auto lockName = "lock"_s;
 +
 +static CString lockIn(const String& directory)
 +{
-+    return FileSystem::fileSystemRepresentation(FileSystem::pathByAppendingComponent(directory, "lock"_s));
++    return FileSystem::fileSystemRepresentation(FileSystem::pathByAppendingComponent(directory, lockName));
++}
++
++// The lock goes last: when this process is killed half way, the next browser still sees what is left.
++static void clearAway(const String& directory)
++{
++    for (auto& name : FileSystem::listDirectory(directory)) {
++        if (name != lockName)
++            FileSystem::deleteNonEmptyDirectory(FileSystem::pathByAppendingComponent(directory, name));
++    }
++    FileSystem::deleteNonEmptyDirectory(directory);
 +}
 +
 +// A browser holds the lock in its directory for as long as it lives, so one whose lock can be had is of a browser that was killed, and nobody else
@@ -1347,14 +1359,14 @@ index ea32e36..f22344a 100644
 +            continue;
 +        UnixFileDescriptor lock { open(lockIn(directory).data(), O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC), UnixFileDescriptor::Adopt };
 +        if (lock && !flock(lock.value(), LOCK_EX | LOCK_NB))
-+            FileSystem::deleteNonEmptyDirectory(directory);
++            clearAway(directory);
 +    }
 +}
 +
 +static String makeTemporaryDirectory()
 +{
 +    clearAwayWhatWasLeft();
-+    // Another browser that clears away may be quicker with the new one's lock. It takes that one, and this browser makes the next.
++    // Another browser that clears away may be quicker with the new one's lock. It takes that one, or has deleted it by now, and this browser makes the next.
 +    for (unsigned i = 0; i < 100; ++i) {
 +        auto name = makeString("/tmp/"_s, temporaryPrefix, "XXXXXX"_s).utf8();
 +        if (!mkdtemp(name.mutableSpanIncludingNullTerminator().data()))
@@ -1362,7 +1374,7 @@ index ea32e36..f22344a 100644
 +        auto directory = String::fromUTF8(name.span());
 +        int lock = open(lockIn(directory).data(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, S_IRUSR | S_IWUSR);
 +        // Where nobody can hold a lock, nobody can take this one for left either.
-+        if (lock >= 0 && (!flock(lock, LOCK_EX | LOCK_NB) || errno != EWOULDBLOCK))
++        if (lock >= 0 && (!flock(lock, LOCK_EX | LOCK_NB) || errno != EWOULDBLOCK) && !access(lockIn(directory).data(), F_OK))
 +            return directory;
 +        if (lock >= 0)
 +            close(lock);
@@ -1389,7 +1401,7 @@ index ea32e36..f22344a 100644
 +void emptyTemporaryDirectory()
 +{
 +    if (auto directory = std::exchange(currentTemporaryDirectory(), { }); !directory.isNull())
-+        FileSystem::deleteNonEmptyDirectory(directory);
++        clearAway(directory);
 +}
 +
 +static String inStore(const String& base, ASCIILiteral place, const String& name)
@@ -1404,7 +1416,7 @@ index ea32e36..f22344a 100644
  }
  
  void WebsiteDataStore::platformInitialize()
-@@ -89,12 +209,12 @@ void WebsiteDataStore::platformDestroy()
+@@ -89,12 +220,12 @@ void WebsiteDataStore::platformDestroy()
  
  String WebsiteDataStore::cacheDirectoryFileSystemRepresentation(const String& directoryName, const String& baseCacheDirectory, ShouldCreateDirectory)
  {
