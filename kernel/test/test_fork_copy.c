@@ -26,6 +26,7 @@
 #include <thylacine/errno.h>
 #include <thylacine/handle.h>
 #include <thylacine/loom.h>
+#include <thylacine/loom_service_syscall.h>
 #include <thylacine/page.h>
 #include <thylacine/poll.h>
 #include <thylacine/proc.h>
@@ -36,6 +37,7 @@
 #include <thylacine/types.h>
 #include <thylacine/vivarium.h>
 #include <thylacine/vma.h>
+#include <thylacine/weft.h>
 
 #include "../../arch/arm64/mmu.h"
 #include "../../arch/arm64/timer.h"
@@ -46,6 +48,7 @@
 #define FC_LEN    ((u64)FC_PAGES * PAGE_SIZE)
 #define FC_LONG   5000000000ull
 #define FC_STORED 7777u
+#define FC_REFUSED ~0u                      // for `stored`: the space holds what no fork copies
 
 struct fc_case {
     const char *name;
@@ -137,11 +140,12 @@ static const char *fc_fork(struct Proc *p) {
     addrspace_copy_hook_for_test(NULL);
     if (g_fc.gaps == 0) ready(g_fc.peer);                       // it has to end
     const bool ended = fc_until(fc_done);
-    const bool whole = kid && fc_whole(kid, g_fc.c->stored) && fc_mappings(kid) == maps;
+    const bool refused = g_fc.c->stored == FC_REFUSED;
+    const bool whole = refused ? !kid : kid && fc_whole(kid, g_fc.c->stored) && fc_mappings(kid) == maps;
     if (kid) addrspace_unref(kid);
     if (!ended)          return "the sibling goes on when the copy has ended";
     if (g_fc.error)      return g_fc.error;
-    if (!kid)            return "fixture: the space is forked";
+    if (!kid && !refused) return "fixture: the space is forked";
     if (g_fc.gaps < 2)   return "fixture: in pieces";
     if (!whole)          return "the child has the space as it was at the end of the copy";
     if (!g_fc.ok)        return "and the sibling's call is served";
@@ -231,6 +235,47 @@ static bool fc_loom(struct Proc *p) {
     hidx_t fd = -1;
     return sys_loom_setup_for_proc(p, 8, 0, &kp, &fd) == 0 && handle_close(p, fd) == 0;
 }
+// Calls that let somebody write to a block past its mapping, which a fork asks of each block.
+// The block is writable, so the copy ends there, and the call is served after that.
+static bool fc_a_block(struct Proc *p) {
+    const s64 va = sys_burrow_attach_for_proc(p, 4 * PAGE_SIZE);
+    g_fc.other = (u64)va;
+    p->caps |= CAP_HW_CREATE;
+    return va > 0;
+}
+static bool fc_share(struct Proc *p) {
+    const s64 id = sys_weft_share_for_proc(p, g_fc.other, 4 * PAGE_SIZE);
+    return id > 0 && weft_share_unregister(p, (u64)id) == 0;
+}
+static bool fc_a_ring(struct Proc *p) {
+    struct loom_params kp;
+    return sys_loom_setup_for_proc(p, 8, 0, &kp, &g_fc.fd) == 0 && fc_a_block(p);
+}
+static bool fc_ring_memory(struct Proc *p) {
+    const struct loom_buf_reg b = { .va = g_fc.other, .len = 4 * PAGE_SIZE };
+    return sys_loom_register_buffers_for_proc(p, g_fc.fd, &b, 1) == 0 && handle_close(p, g_fc.fd) == 0;
+}
+// A private ring retires on a thread of the kernel's, and its pages go then.
+static bool fc_retired(void) { return loom_private_retired() == loom_private_created(); }
+static struct Loom *g_fc_private;
+static bool fc_a_private_ring(struct Proc *p) {
+    g_fc_private = loom_create_private(p, 8, 16, false);
+    return g_fc_private && fc_a_block(p);
+}
+static bool fc_private_ring_memory(struct Proc *p) {
+    const struct loom_buf_reg b = { .va = g_fc.other, .len = 4 * PAGE_SIZE };
+    const int rc = loom_private_register_buffers(g_fc_private, p, &b, 1);
+    loom_unref(g_fc_private);
+    return rc == 0 && fc_until(fc_retired);
+}
+#ifdef LOOM_PRIVATE_QUALIFICATION
+static bool fc_private_loom(struct Proc *p) {
+    struct loom_params kp;
+    hidx_t fd = -1;
+    return loom_private_setup_for_proc(p, 8, LOOM_SETUP_PRIVATE_SERVICE, &kp, &fd) == 0 && handle_close(p, fd) == 0 &&
+           fc_until(fc_retired);
+}
+#endif
 
 static const struct fc_case g_fc_waits[] = {
     { "a store to a page that is copied",   NULL,           fc_store,         FC_PAGES },
@@ -250,6 +295,12 @@ static const struct fc_case g_fc_waits[] = {
     { "a sealed code region",               fc_jit_cap,     fc_jit_sealed,    FC_PAGES },
     { "the map of a DMA buffer",            fc_a_buffer,    fc_map_buffer,    FC_PAGES },
     { "a ring, made and closed",            NULL,           fc_loom,          FC_PAGES },
+    { "a share over the weft",              fc_a_block,     fc_share,         FC_REFUSED },
+    { "memory for a ring",                  fc_a_ring,      fc_ring_memory,   FC_REFUSED },
+    { "memory for a private one",           fc_a_private_ring, fc_private_ring_memory, FC_REFUSED },
+#ifdef LOOM_PRIVATE_QUALIFICATION
+    { "a private ring, made and closed",    NULL,           fc_private_loom,  FC_PAGES },
+#endif
 };
 
 static const char *fc_waits(struct Proc *p) {
