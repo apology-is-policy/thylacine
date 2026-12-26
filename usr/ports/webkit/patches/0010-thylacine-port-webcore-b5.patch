@@ -1,0 +1,508 @@
+From 157643825315d53e6958fa2d6ea0db0bf9039c99 Mon Sep 17 00:00:00 2001
+From: Michal Frdlik <noreply@example.invalid>
+Date: Sat, 26 Dec 2026 06:07:34 +0100
+Subject: [PATCH 10/12] thylacine: B-5 WebCore
+
+The shared conditions that name PlayStation, or WPE for its keyboard and its
+pasteboard, name Thylacine as well. Its own are the keyboard's keys, the user
+agent and where curl finds the certificates (/etc/ssl/certs/ca-certificates.crt).
+
+GLES2's header has no names for five sized formats that the texture mapper
+compiles against, and OpenSSL 3 hands an RSA key out const.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
+---
+ .../WebCore/PAL/pal/PlatformThylacine.cmake   | 10 ++++
+ Source/WebCore/PlatformThylacine.cmake        | 58 +++++++++++++++++++
+ Source/WebCore/accessibility/AXCoreObject.h   |  4 +-
+ .../crypto/openssl/CryptoKeyRSAOpenSSL.cpp    |  8 +--
+ .../WebCore/editing/libwpe/EditorLibWPE.cpp   |  2 +-
+ Source/WebCore/loader/EmptyClients.h          |  2 +-
+ Source/WebCore/page/ChromeClient.h            |  2 +-
+ Source/WebCore/page/Page.cpp                  |  2 +-
+ Source/WebCore/platform/Pasteboard.h          |  2 +-
+ Source/WebCore/platform/PasteboardStrategy.h  |  2 +-
+ .../platform/PlatformKeyboardEvent.cpp        |  2 +-
+ .../WebCore/platform/PlatformKeyboardEvent.h  |  8 +--
+ Source/WebCore/platform/StaticPasteboard.cpp  |  2 +-
+ .../graphics/texmap/TextureMapperGLHeaders.h  | 20 +++++++
+ .../platform/libwpe/PasteboardLibWPE.cpp      |  2 +-
+ .../thylacine/CurlSSLHandleThylacine.cpp      | 36 ++++++++++++
+ .../PlatformKeyboardEventThylacine.cpp        | 46 +++++++++++++++
+ .../platform/thylacine/UserAgentThylacine.cpp | 48 +++++++++++++++
+ 18 files changed, 237 insertions(+), 19 deletions(-)
+ create mode 100644 Source/WebCore/PAL/pal/PlatformThylacine.cmake
+ create mode 100644 Source/WebCore/PlatformThylacine.cmake
+ create mode 100644 Source/WebCore/platform/network/thylacine/CurlSSLHandleThylacine.cpp
+ create mode 100644 Source/WebCore/platform/thylacine/PlatformKeyboardEventThylacine.cpp
+ create mode 100644 Source/WebCore/platform/thylacine/UserAgentThylacine.cpp
+
+diff --git a/Source/WebCore/PAL/pal/PlatformThylacine.cmake b/Source/WebCore/PAL/pal/PlatformThylacine.cmake
+new file mode 100644
+index 0000000000..0a85df10d5
+--- /dev/null
++++ b/Source/WebCore/PAL/pal/PlatformThylacine.cmake
+@@ -0,0 +1,10 @@
++list(APPEND PAL_SOURCES
++    crypto/openssl/CryptoDigestOpenSSL.cpp
++
++    system/ClockGeneric.cpp
++    system/Sound.cpp
++
++    text/KillRing.cpp
++)
++
++list(APPEND PAL_LIBRARIES OpenSSL::Crypto)
+diff --git a/Source/WebCore/PlatformThylacine.cmake b/Source/WebCore/PlatformThylacine.cmake
+new file mode 100644
+index 0000000000..58c049a3de
+--- /dev/null
++++ b/Source/WebCore/PlatformThylacine.cmake
+@@ -0,0 +1,58 @@
++include(platform/Adwaita.cmake)
++include(platform/Curl.cmake)
++include(platform/ImageDecoders.cmake)
++include(platform/OpenSSL.cmake)
++include(platform/Skia.cmake)
++include(platform/TextureMapper.cmake)
++
++list(APPEND WebCore_PRIVATE_INCLUDE_DIRECTORIES
++    "${WEBCORE_DIR}/platform"
++    "${WEBCORE_DIR}/platform/generic"
++    "${WEBCORE_DIR}/platform/graphics/egl"
++    "${WEBCORE_DIR}/platform/graphics/opengl"
++    "${WEBCORE_DIR}/platform/mediacapabilities"
++    "${WEBCORE_DIR}/platform/video-codecs"
++)
++
++# The files under playstation/ are the port's empty answers (no accessibility tree, no display to ask, no network notices);
++# those under libwpe/ use the pasteboard strategy alone and nothing of libwpe.
++list(APPEND WebCore_SOURCES
++    accessibility/playstation/AXObjectCachePlayStation.cpp
++    accessibility/playstation/AccessibilityObjectPlayStation.cpp
++
++    editing/libwpe/EditorLibWPE.cpp
++
++    platform/ScrollAnimationKinetic.cpp
++    platform/ScrollAnimationSmooth.cpp
++
++    platform/generic/KeyedDecoderGeneric.cpp
++    platform/generic/KeyedEncoderGeneric.cpp
++
++    platform/graphics/PlatformDisplay.cpp
++
++    platform/graphics/egl/GLContext.cpp
++    platform/graphics/egl/GLContextWrapper.cpp
++    platform/graphics/egl/GLDisplay.cpp
++    platform/graphics/egl/GLFence.cpp
++    platform/graphics/egl/GLFenceEGL.cpp
++    platform/graphics/egl/GLFenceGL.cpp
++
++    platform/graphics/playstation/SystemFontDatabasePlayStation.cpp
++
++    platform/libwpe/PasteboardLibWPE.cpp
++
++    platform/network/playstation/NetworkStateNotifierPlayStation.cpp
++    platform/network/thylacine/CurlSSLHandleThylacine.cpp
++
++    platform/playstation/MIMETypeRegistryPlayStation.cpp
++    platform/playstation/PlatformScreenPlayStation.cpp
++
++    platform/text/Hyphenation.cpp
++    platform/text/LocaleICU.cpp
++
++    platform/thylacine/PlatformKeyboardEventThylacine.cpp
++    platform/thylacine/UserAgentThylacine.cpp
++
++    platform/unix/LoggingUnix.cpp
++    platform/unix/SharedMemoryUnix.cpp
++)
+diff --git a/Source/WebCore/accessibility/AXCoreObject.h b/Source/WebCore/accessibility/AXCoreObject.h
+index 74d2b4514b..75f9e35c50 100644
+--- a/Source/WebCore/accessibility/AXCoreObject.h
++++ b/Source/WebCore/accessibility/AXCoreObject.h
+@@ -81,7 +81,7 @@ class AccessibilityObjectAtspi;
+ 
+ typedef WebCore::AccessibilityObjectAtspi AccessibilityObjectWrapper;
+ 
+-#elif PLATFORM(PLAYSTATION) || PLATFORM(HAIKU)
++#elif PLATFORM(PLAYSTATION) || PLATFORM(HAIKU) || PLATFORM(THYLACINE)
+ class AccessibilityObjectWrapper : public RefCounted<AccessibilityObjectWrapper> { };
+ #else
+ class AccessibilityObjectWrapper;
+@@ -1505,7 +1505,7 @@ private:
+     RetainPtr<WebAccessibilityObjectWrapper> m_wrapper;
+ #elif PLATFORM(WIN)
+     COMPtr<AccessibilityObjectWrapper> m_wrapper;
+-#elif PLATFORM(PLAYSTATION) || PLATFORM(HAIKU)
++#elif PLATFORM(PLAYSTATION) || PLATFORM(HAIKU) || PLATFORM(THYLACINE)
+     RefPtr<AccessibilityObjectWrapper> m_wrapper;
+ #elif USE(ATSPI)
+     RefPtr<AccessibilityObjectAtspi> m_wrapper;
+diff --git a/Source/WebCore/crypto/openssl/CryptoKeyRSAOpenSSL.cpp b/Source/WebCore/crypto/openssl/CryptoKeyRSAOpenSSL.cpp
+index cfc7adfc97..78fb3699d0 100644
+--- a/Source/WebCore/crypto/openssl/CryptoKeyRSAOpenSSL.cpp
++++ b/Source/WebCore/crypto/openssl/CryptoKeyRSAOpenSSL.cpp
+@@ -37,7 +37,7 @@
+ 
+ namespace WebCore {
+ 
+-static size_t getRSAModulusLength(RSA* rsa)
++static size_t getRSAModulusLength(const RSA* rsa)
+ {
+     if (!rsa)
+         return 0;
+@@ -164,7 +164,7 @@ bool CryptoKeyRSA::isRestrictedToHash(CryptoAlgorithmIdentifier& identifier) con
+ 
+ size_t CryptoKeyRSA::keySizeInBits() const
+ {
+-    RSA* rsa = EVP_PKEY_get0_RSA(m_platformKey.get());
++    const RSA* rsa = EVP_PKEY_get0_RSA(m_platformKey.get());
+     if (!rsa)
+         return 0;
+ 
+@@ -297,7 +297,7 @@ ExceptionOr<Vector<uint8_t>> CryptoKeyRSA::exportPkcs8() const
+ 
+ auto CryptoKeyRSA::algorithm() const -> KeyAlgorithm
+ {
+-    RSA* rsa = EVP_PKEY_get0_RSA(platformKey());
++    const RSA* rsa = EVP_PKEY_get0_RSA(platformKey());
+ 
+     // FIXME: `CryptoRsaKeyAlgorithm` stores `modulusLength` as an `unsigned` requiring us to cast below. We should find a way to remove the need for a cast / ensure the cast is safe and doesn't overflow.
+ 
+@@ -330,7 +330,7 @@ auto CryptoKeyRSA::algorithm() const -> KeyAlgorithm
+ 
+ std::unique_ptr<CryptoKeyRSAComponents> CryptoKeyRSA::exportData() const
+ {
+-    RSA* rsa = EVP_PKEY_get0_RSA(platformKey());
++    const RSA* rsa = EVP_PKEY_get0_RSA(platformKey());
+     if (!rsa)
+         return nullptr;
+ 
+diff --git a/Source/WebCore/editing/libwpe/EditorLibWPE.cpp b/Source/WebCore/editing/libwpe/EditorLibWPE.cpp
+index d0a3d5c048..94c19913e3 100644
+--- a/Source/WebCore/editing/libwpe/EditorLibWPE.cpp
++++ b/Source/WebCore/editing/libwpe/EditorLibWPE.cpp
+@@ -26,7 +26,7 @@
+ #include "config.h"
+ #include "Editor.h"
+ 
+-#if USE(LIBWPE)
++#if USE(LIBWPE) || PLATFORM(THYLACINE)
+ 
+ #include "DocumentFragment.h"
+ #include "FrameDestructionObserverInlines.h"
+diff --git a/Source/WebCore/loader/EmptyClients.h b/Source/WebCore/loader/EmptyClients.h
+index 97c2a7e662..c39dc2ad41 100644
+--- a/Source/WebCore/loader/EmptyClients.h
++++ b/Source/WebCore/loader/EmptyClients.h
+@@ -174,7 +174,7 @@ class EmptyChromeClient : public ChromeClient {
+     void AXFinishFrameLoad() final { }
+ #endif
+ 
+-#if PLATFORM(PLAYSTATION) || PLATFORM(HAIKU)
++#if PLATFORM(PLAYSTATION) || PLATFORM(HAIKU) || PLATFORM(THYLACINE)
+     void postAccessibilityNotification(AccessibilityObject&, AXNotification) final { }
+     void postAccessibilityNodeTextChangeNotification(AccessibilityObject*, AXTextChange, unsigned, const String&) final { }
+     void postAccessibilityFrameLoadingEventNotification(AccessibilityObject*, AXLoadingEvent) final { }
+diff --git a/Source/WebCore/page/ChromeClient.h b/Source/WebCore/page/ChromeClient.h
+index c884441710..7b180d27fd 100644
+--- a/Source/WebCore/page/ChromeClient.h
++++ b/Source/WebCore/page/ChromeClient.h
+@@ -590,7 +590,7 @@ public:
+     virtual void AXFinishFrameLoad() = 0;
+ #endif
+ 
+-#if PLATFORM(PLAYSTATION) || PLATFORM(HAIKU)
++#if PLATFORM(PLAYSTATION) || PLATFORM(HAIKU) || PLATFORM(THYLACINE)
+     virtual void postAccessibilityNotification(AccessibilityObject&, AXNotification) = 0;
+     virtual void postAccessibilityNodeTextChangeNotification(AccessibilityObject*, AXTextChange, unsigned, const String&) = 0;
+     virtual void postAccessibilityFrameLoadingEventNotification(AccessibilityObject*, AXLoadingEvent) = 0;
+diff --git a/Source/WebCore/page/Page.cpp b/Source/WebCore/page/Page.cpp
+index 00eb128cda..7819a39a45 100644
+--- a/Source/WebCore/page/Page.cpp
++++ b/Source/WebCore/page/Page.cpp
+@@ -4909,7 +4909,7 @@ OptionSet<FilterRenderingMode> Page::preferredFilterRenderingModes(const Graphic
+         modes.add(FilterRenderingMode::Accelerated);
+ #endif
+ 
+-#if USE(SKIA) && !PLATFORM(WIN) && (!PLATFORM(WPE) || ENABLE(WPE_PLATFORM))
++#if USE(SKIA) && !PLATFORM(WIN) && !PLATFORM(THYLACINE) && (!PLATFORM(WPE) || ENABLE(WPE_PLATFORM))
+     if (settings().hardwareAccelerationEnabled())
+         modes.add(FilterRenderingMode::Accelerated);
+ #endif
+diff --git a/Source/WebCore/platform/Pasteboard.h b/Source/WebCore/platform/Pasteboard.h
+index de2f5bf37b..b411c1460e 100644
+--- a/Source/WebCore/platform/Pasteboard.h
++++ b/Source/WebCore/platform/Pasteboard.h
+@@ -107,7 +107,7 @@ struct PasteboardWebContent {
+     bool canSmartCopyOrDelete;
+     String text;
+     String markup;
+-#elif USE(LIBWPE)
++#elif USE(LIBWPE) || PLATFORM(THYLACINE)
+     String text;
+     String markup;
+ #endif
+diff --git a/Source/WebCore/platform/PasteboardStrategy.h b/Source/WebCore/platform/PasteboardStrategy.h
+index fd906606ba..904809b321 100644
+--- a/Source/WebCore/platform/PasteboardStrategy.h
++++ b/Source/WebCore/platform/PasteboardStrategy.h
+@@ -97,7 +97,7 @@ public:
+     virtual void writeToClipboard(const String& pasteboardName, SelectionData&&) = 0;
+     virtual void clearClipboard(const String& pasteboardName) = 0;
+     virtual int64_t changeCount(const String& pasteboardName) = 0;
+-#elif USE(LIBWPE)
++#elif USE(LIBWPE) || PLATFORM(THYLACINE)
+     virtual void getTypes(Vector<String>& types) = 0;
+     virtual void writeToPasteboard(const PasteboardWebContent&) = 0;
+     virtual void writeToPasteboard(const String& pasteboardType, const String&) = 0;
+diff --git a/Source/WebCore/platform/PlatformKeyboardEvent.cpp b/Source/WebCore/platform/PlatformKeyboardEvent.cpp
+index 8666d1cfe5..45801d533a 100644
+--- a/Source/WebCore/platform/PlatformKeyboardEvent.cpp
++++ b/Source/WebCore/platform/PlatformKeyboardEvent.cpp
+@@ -60,7 +60,7 @@ void PlatformKeyboardEvent::setCurrentModifierState(OptionSet<Modifier> modifier
+     s_currentModifiers = modifiers;
+ }
+ 
+-#if PLATFORM(GTK) || USE(LIBWPE) || ENABLE(WPE_PLATFORM)
++#if PLATFORM(GTK) || USE(LIBWPE) || ENABLE(WPE_PLATFORM) || PLATFORM(THYLACINE)
+ OptionSet<PlatformEvent::Modifier> PlatformKeyboardEvent::currentStateOfModifierKeys()
+ {
+     if (s_currentModifiers)
+diff --git a/Source/WebCore/platform/PlatformKeyboardEvent.h b/Source/WebCore/platform/PlatformKeyboardEvent.h
+index 071f9fa0e6..2151b2e0cc 100644
+--- a/Source/WebCore/platform/PlatformKeyboardEvent.h
++++ b/Source/WebCore/platform/PlatformKeyboardEvent.h
+@@ -95,10 +95,10 @@ namespace WebCore {
+         void setWindowsVirtualKeyCode(int code) { m_windowsVirtualKeyCode = code; }
+         int windowsVirtualKeyCodeWithoutKeyPressOverride() const { return m_windowsVirtualKeyCode; }
+ 
+-#if USE(APPKIT) || PLATFORM(IOS_FAMILY) || PLATFORM(GTK) || USE(LIBWPE) || ENABLE(WPE_PLATFORM)
++#if USE(APPKIT) || PLATFORM(IOS_FAMILY) || PLATFORM(GTK) || USE(LIBWPE) || ENABLE(WPE_PLATFORM) || PLATFORM(THYLACINE)
+         bool handledByInputMethod() const { return m_handledByInputMethod; }
+ #endif
+-#if PLATFORM(GTK) || USE(LIBWPE) || ENABLE(WPE_PLATFORM)
++#if PLATFORM(GTK) || USE(LIBWPE) || ENABLE(WPE_PLATFORM) || PLATFORM(THYLACINE)
+         const std::optional<Vector<WebCore::CompositionUnderline>>& preeditUnderlines() const LIFETIME_BOUND { return m_preeditUnderlines; }
+         const std::optional<uint64_t>& preeditSelectionRangeStart() const LIFETIME_BOUND { return m_preeditSelectionRangeStart; }
+         const std::optional<uint64_t>& preeditSelectionRangeLength() const LIFETIME_BOUND { return m_preeditSelectionRangeLength; }
+@@ -150,10 +150,10 @@ namespace WebCore {
+         int m_windowsVirtualKeyCode { 0 };
+ 
+         bool m_isSyntheticEvent { false };
+-#if USE(APPKIT) || PLATFORM(IOS_FAMILY) || PLATFORM(GTK) || USE(LIBWPE) || ENABLE(WPE_PLATFORM)
++#if USE(APPKIT) || PLATFORM(IOS_FAMILY) || PLATFORM(GTK) || USE(LIBWPE) || ENABLE(WPE_PLATFORM) || PLATFORM(THYLACINE)
+         bool m_handledByInputMethod { false };
+ #endif
+-#if PLATFORM(GTK) || USE(LIBWPE) || ENABLE(WPE_PLATFORM)
++#if PLATFORM(GTK) || USE(LIBWPE) || ENABLE(WPE_PLATFORM) || PLATFORM(THYLACINE)
+         std::optional<Vector<WebCore::CompositionUnderline>> m_preeditUnderlines;
+         std::optional<uint64_t> m_preeditSelectionRangeStart;
+         std::optional<uint64_t> m_preeditSelectionRangeLength;
+diff --git a/Source/WebCore/platform/StaticPasteboard.cpp b/Source/WebCore/platform/StaticPasteboard.cpp
+index ab5540316c..57a4b36870 100644
+--- a/Source/WebCore/platform/StaticPasteboard.cpp
++++ b/Source/WebCore/platform/StaticPasteboard.cpp
+@@ -148,7 +148,7 @@ void StaticPasteboard::write(const PasteboardWebContent& content)
+ #if PLATFORM(COCOA)
+     markup = content.dataInHTMLFormat;
+     text = content.dataInStringFormat;
+-#elif PLATFORM(GTK) || USE(LIBWPE) || ENABLE(WPE_PLATFORM)
++#elif PLATFORM(GTK) || USE(LIBWPE) || ENABLE(WPE_PLATFORM) || PLATFORM(THYLACINE)
+     markup = content.markup;
+     text = content.text;
+ #else
+diff --git a/Source/WebCore/platform/graphics/texmap/TextureMapperGLHeaders.h b/Source/WebCore/platform/graphics/texmap/TextureMapperGLHeaders.h
+index f25e1a3a05..56d5612757 100644
+--- a/Source/WebCore/platform/graphics/texmap/TextureMapperGLHeaders.h
++++ b/Source/WebCore/platform/graphics/texmap/TextureMapperGLHeaders.h
+@@ -55,3 +55,23 @@
+ #ifndef GL_TEXTURE_EXTERNAL_OES
+ #define GL_TEXTURE_EXTERNAL_OES 0x8D65
+ #endif
++
++#ifndef GL_RGBA8
++#define GL_RGBA8 0x8058
++#endif
++
++#ifndef GL_R8
++#define GL_R8 0x8229
++#endif
++
++#ifndef GL_R16
++#define GL_R16 0x822A
++#endif
++
++#ifndef GL_RG8
++#define GL_RG8 0x822B
++#endif
++
++#ifndef GL_RG16
++#define GL_RG16 0x822C
++#endif
+diff --git a/Source/WebCore/platform/libwpe/PasteboardLibWPE.cpp b/Source/WebCore/platform/libwpe/PasteboardLibWPE.cpp
+index 19c4683b7f..99dedd697f 100644
+--- a/Source/WebCore/platform/libwpe/PasteboardLibWPE.cpp
++++ b/Source/WebCore/platform/libwpe/PasteboardLibWPE.cpp
+@@ -26,7 +26,7 @@
+ #include "config.h"
+ #include "Pasteboard.h"
+ 
+-#if USE(LIBWPE)
++#if USE(LIBWPE) || PLATFORM(THYLACINE)
+ 
+ #include "NotImplemented.h"
+ #include "PasteboardStrategy.h"
+diff --git a/Source/WebCore/platform/network/thylacine/CurlSSLHandleThylacine.cpp b/Source/WebCore/platform/network/thylacine/CurlSSLHandleThylacine.cpp
+new file mode 100644
+index 0000000000..31dc368de0
+--- /dev/null
++++ b/Source/WebCore/platform/network/thylacine/CurlSSLHandleThylacine.cpp
+@@ -0,0 +1,36 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include "config.h"
++#include "CurlSSLHandle.h"
++
++namespace WebCore {
++
++void CurlSSLHandle::platformInitialize()
++{
++    setCACertPath("/etc/ssl/certs/ca-certificates.crt"_s);
++}
++
++} // namespace WebCore
+diff --git a/Source/WebCore/platform/thylacine/PlatformKeyboardEventThylacine.cpp b/Source/WebCore/platform/thylacine/PlatformKeyboardEventThylacine.cpp
+new file mode 100644
+index 0000000000..401b1dde35
+--- /dev/null
++++ b/Source/WebCore/platform/thylacine/PlatformKeyboardEventThylacine.cpp
+@@ -0,0 +1,46 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include "config.h"
++#include "PlatformKeyboardEvent.h"
++
++namespace WebCore {
++
++void PlatformKeyboardEvent::disambiguateKeyDownEvent(Type type, bool backwardsCompatibility)
++{
++    ASSERT(m_type == PlatformEvent::Type::KeyDown);
++    m_type = type;
++
++    if (backwardsCompatibility || m_handledByInputMethod)
++        return;
++
++    if (type == PlatformEvent::Type::RawKeyDown) {
++        m_text = String();
++        m_unmodifiedText = String();
++    } else
++        m_keyIdentifier = String();
++}
++
++} // namespace WebCore
+diff --git a/Source/WebCore/platform/thylacine/UserAgentThylacine.cpp b/Source/WebCore/platform/thylacine/UserAgentThylacine.cpp
+new file mode 100644
+index 0000000000..3697675bc3
+--- /dev/null
++++ b/Source/WebCore/platform/thylacine/UserAgentThylacine.cpp
+@@ -0,0 +1,48 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include "config.h"
++#include "UserAgent.h"
++
++#include <wtf/text/MakeString.h>
++
++namespace WebCore {
++
++// Sites read this string to choose what they send. The parts and their order are those of
++// platform/glib/UserAgentGLib.cpp; only the system's name differs.
++String standardUserAgent(const String& applicationName, const String& applicationVersion)
++{
++    constexpr auto standard = "Mozilla/5.0 (Thylacine; aarch64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/60.5 Safari/605.1.15"_s;
++    if (applicationName.isEmpty())
++        return standard;
++    return makeString(standard, ' ', applicationName, '/', applicationVersion.isEmpty() ? "605.1.15"_str : applicationVersion);
++}
++
++String standardUserAgentForURL(const URL&)
++{
++    return { };
++}
++
++} // namespace WebCore
+-- 
+2.43.0
+

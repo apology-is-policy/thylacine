@@ -44,8 +44,11 @@ Two steps on one connection, so that nothing is written before the phrase is con
 
 | Step | Request | Answer |
 |---|---|---|
-| 1, begin | `1`, name length (1 byte), name, passphrase length (2, LE), passphrase | phrase length (2, LE), the 24 words |
+| 1, begin | `1`, name length (1 byte), name, passphrase length (2, LE), passphrase, admin key length (2, LE), admin key | phrase length (2, LE), the 24 words |
 | 2, commit | `2` | the user's id (4, LE), its group (4, LE) |
+
+The admin key is the user's key for `imperium` (IMPERIUM-DESIGN.md 11.5), at most as long as a passphrase; with the
+length 0 there is none (vote M147). Of it *begin* makes a verifier and keeps nothing else.
 
 *Begin* makes two key pairs, the user's and the system's, and wraps each twice: under the passphrase
 and under the phrase, each wrap with a salt of its own and bound to its subject (`system`, or the
@@ -61,13 +64,14 @@ what an interrupted founding left, and one that cannot be read would stop this f
 after it. What the disk still owes of them (CORVUS-DESIGN.md 16.6) is void with them, or it would refuse
 this founding untried. Then it writes, in this order, each step on the disk before the next:
 
-1. the user's two wraps, then `identity.db`, then `clearance.db`;
+1. the user's two wraps, then `identity.db`, then `clearance.db`, and that a second time with the eligibility
+   for `imperium` and its verifier, if there is an admin key;
 2. `system-recovery-wrap`, then `system-wrap`;
 3. the mark becomes `founded`.
 
 Step 3 is what founds the system. Before it, a start finds the mark and asks again; after it, all is
-there. `clearance.db` is no condition: it holds what every user has, and a start that does not find it
-writes it. A commit that fails answers an error, the mark stays, and *begin* may be sent again. That
+there. The first `clearance.db` is no condition: it holds what every user has, and a start that does not find it
+writes it. The second one is: no start could make the admin key again. A commit that fails answers an error, the mark stays, and *begin* may be sent again. That
 holds for a disk that has no room for the last step too. The server keeps what it could not save and
 saves it with the next sync that passes, whoever asks. So the mark gets its own name back when the
 other could not be saved: without this `joey`, which looks for the mark, would offer a login that
@@ -107,13 +111,16 @@ It is a sequence of questions, not a form, so that it reads the same on a screen
    do;
 3. the passphrase, unseen, twice, at least 8 characters long and without control characters, which an
    arrow key would leave in it unseen. That what it protects cannot be read without it is said here;
-4. the recovery phrase: 24 numbered words in columns, and that it is the only way back in;
-5. the screen is wiped, and two of the words are asked for by their numbers, drawn from
+4. a second key, for `imperium`, unseen, twice, or Enter for none. It has to do as a passphrase and may not be
+   the passphrase: whoever sees that typed at a login would have both. It is said what the key is for,
+   and that this version can neither add it later nor change it;
+5. the recovery phrase: 24 numbered words in columns, and that it is the only way back in;
+6. the screen is wiped, and two of the words are asked for by their numbers, drawn from
    `/dev/random`. A wrong one shows the phrase again, and the next two are drawn anew. `login` shows
    the phrase of a recovery in the same way, and it too is saved only then (CORVUS-DESIGN.md 5.6);
-6. the screen is wiped, and the login follows.
+7. the screen is wiped, and the login follows.
 
-The passphrase and the phrase are wiped from its memory on every way out, and from the screen, and it
+The passphrase, the second key and the phrase are wiped from its memory on every way out, and from the screen, and it
 can be neither traced nor dumped, like `login`. When corvus does not answer that a commit was saved,
 the program says what is true either way: if the questions come again, the phrase written down is
 worth nothing.
@@ -155,16 +162,19 @@ phrase. The program says on each run that an earlier phrase is void.
 
 ## 7. Bounds
 
-*Begin* derives four keys with Argon2id, as making two users does: the program says that it is
+*Begin* derives four keys with Argon2id, as making two users does, and a fifth for an admin key: the program says that it is
 working, and `corvus` answers nobody else meanwhile. Only the holder of section 3's right can ask for
 it. `corvus` holds one pending founding.
 
-## 8. Open, for the operator
+## 8. What the owner may do
 
-The first user has the clearances of every user (`jit`) and no other, so nobody on a founded system
-can yet act beyond their own files, and no second user can be made. INSTALLER.md section 8 has an
-optional step for this. Recommended: that step asks for a key for `imperium`, which the trusted
-screen then wants at each use.
+The first user has the clearances of every user (`jit`). With an admin key they have `imperium` too, which the
+trusted screen confers at each use, for four hours at most. Without one nobody on the system can act beyond their own
+files. Vote M147 (2026-12-25): the key is optional.
+
+Granting a clearance, or a new key for one, asks for the right of the host owner (`CLEARANCE_GRANT`), and no
+program that a founded system has brings a person there yet. So the key can be neither added later nor
+changed, and no second user can be made. That is for a tool of the host owner's, which is not designed.
 
 ## 9. State
 

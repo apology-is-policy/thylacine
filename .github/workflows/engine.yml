@@ -4,8 +4,8 @@ on:
   push:
     branches: ['try/**']
 jobs:
-  webcore:
-    name: webcore
+  stage:
+    name: stage
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 355
     env:
@@ -112,49 +112,31 @@ jobs:
       - name: unpack the libraries
         if: steps.libs.outputs.cache-hit == 'true'
         run: tar -I zstd -xf /home/runner/libs.tar.zst
-      - name: the whole engine's source and the port
-        run: |
-          cd "$WEBKITFORK" && "$RUNNER_TEMP/step" whole git sparse-checkout add Source Tools/Scripts && git apply --index "$GITHUB_WORKSPACE/.b5/port.diff" && git diff --cached --stat | tail -n 1; du -sm Source
       - name: compiled objects from the last run
         uses: actions/cache/restore@v4
         with:
           path: /home/runner/.cache/ccache
           key: cc-${{ github.run_id }}
           restore-keys: cc-
-      - name: configure
+      - name: the engine's inputs
+        run: '"$RUNNER_TEMP/step" engine tools/forage.sh engine'
+      - name: the engine
         run: |
-          gl="$PWD/build/gl/usr"; mkdir -p "$gl/include" "$gl/lib"; cp -r /usr/include/EGL /usr/include/GLES2 /usr/include/GLES3 /usr/include/KHR "$gl/include/"
-          python3 .b5/mknogl.py /usr/include build/gl
-          for p in egl:EGL gles:GLESv2; do "$LLVMFORK/build/bin/clang" --target=aarch64-thylacine -march=armv8-a -O2 -fno-pie -nostdlibinc -isystem build/sysroot/include -isystem "$gl/include" -c "build/gl/${p%:*}.c" -o "build/gl/${p%:*}.o" && "$LLVM_PREFIX/bin/llvm-ar" cr "$gl/lib/lib${p#*:}.a" "build/gl/${p%:*}.o" || exit 1; done
-          roots="$PWD/build/gl"; for d in build/pouch/*/stage; do case $d in */freetype-nohb/*|*/lib-tests/*) ;; *) roots="$roots;$PWD/$d";; esac; done; echo "$roots" | tr ';' '\n'
-          "$RUNNER_TEMP/step" configure cmake -S "$WEBKITFORK" -B /home/runner/b -G Ninja -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/Toolchain-aarch64-pouch-cxx.cmake" \
-            -DLLVMFORK="$LLVMFORK/build" -DHOSTLLVM="$LLVM_PREFIX" -DTHYLACINE_SYSROOT="$PWD/build/sysroot" "-DTHYLACINE_EXTRA_ROOTS=$roots" -DTHYLACINE_EXTRA_INCLUDES="$PWD/usr/lib/thylajit" \
-            -DICU_ROOT="$PWD/build/pouch/icu/stage" -DCMAKE_BUILD_TYPE=Release -DPORT=Thylacine -DDEVELOPER_MODE=OFF -DENABLE_WEBKIT=ON -DENABLE_TOOLS=ON \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache || { grep -nE 'CMake Error|Could NOT|missing:' "$RUNNER_TEMP/configure.out" | head -n 40; exit 1; }
-          grep -E 'ENABLE_|USE_' "$RUNNER_TEMP/configure.out" | grep -E ' ON$' | awk '{print $2}' | tr '\n' ' ' | cut -c1-3000
-      - name: build
-        run: |
-          export CCACHE_COMPILERCHECK=content CCACHE_MAXSIZE=6G NINJA_STATUS='[%f/%t %es] '; ccache -z > /dev/null
-          (while sleep 600; do echo "$(date -u +%H:%M:%SZ) $(tail -c 300 "$RUNNER_TEMP/build.out" | tr '\r' '\n' | tail -n 1 | cut -c1-100) | $(free -m | awk 'NR==2{print $7" MB available"}') $(df -m / | awk 'NR==2{print $4" MB disk"}')"; done) &
-          r=0; s=$(date +%s); timeout 270m ninja -C /home/runner/b -j4 -k 0 PagePaint > "$RUNNER_TEMP/build.out" 2>&1 || r=$?
-          echo "STEP PagePaint rc $r $(( $(date +%s) - s ))s: $(tail -n 1 "$RUNNER_TEMP/build.out" | cut -c1-140)" | tee -a "$RUNNER_TEMP/steps"; ccache -s | head -n 12
-          python3 .b5/errs.py "$RUNNER_TEMP/build.out"
+          export CCACHE_COMPILERCHECK=content CCACHE_MAXSIZE=6G WEBKIT_KEEP_GOING=1 WEBKIT_CMAKE_ARGS='-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache'; ccache -z > /dev/null
+          r=0; "$RUNNER_TEMP/step" webkit timeout 270m tools/build.sh webkit || r=$?; ccache -s | head -n 12; cp build/pouch/webkit/build.log "$RUNNER_TEMP/build.out" 2>/dev/null || true
+          [ $r = 0 ] || { python3 .b5/errs.py "$RUNNER_TEMP/build.out"; exit $r; }
+          "$LLVM_PREFIX/bin/llvm-nm" build/pouch/webkit/bin/pagepaint | sort > build/webkit/pagepaint.symbols; tar -C build/webkit -I 'zstd -12 -T4' -cf "$RUNNER_TEMP/stage.tar.zst" stage pagepaint.symbols; ls -la build/webkit/stage "$RUNNER_TEMP/stage.tar.zst"; cat build/webkit/stage/pagepaint.made-of
+      - uses: actions/upload-artifact@v4
+        with:
+          name: device-stage
+          path: ${{ runner.temp }}/stage.tar.zst
+          compression-level: 0
+          retention-days: 5
       - uses: actions/cache/save@v4
         if: always()
         with:
           path: /home/runner/.cache/ccache
           key: cc-${{ github.run_id }}
-      - name: the program for the device
-        run: |
-          b=$(find /home/runner/b -name pagepaint -type f -perm -u+x | head -n 1); ls -la "$b"; o="$LLVM_PREFIX/bin"
-          "$o/llvm-readelf" -hlW "$b" | grep -E 'Type:|LOAD|DYNAMIC|INTERP|TLS|STACK'; "$o/llvm-strip" -o "$RUNNER_TEMP/pagepaint" "$b"; ls -la "$RUNNER_TEMP/pagepaint"; sha256sum "$RUNNER_TEMP/pagepaint"
-          "$o/llvm-nm" "$b" | sort > "$RUNNER_TEMP/pagepaint.symbols"; zstd -q -19 --long=27 -T4 "$RUNNER_TEMP/pagepaint" -o "$RUNNER_TEMP/pagepaint.zst"; zstd -q "$RUNNER_TEMP/pagepaint.symbols"; ls -la "$RUNNER_TEMP"/*.zst
-      - uses: actions/upload-artifact@v4
-        with:
-          name: device-pagepaint
-          path: ${{ runner.temp }}/*.zst
-          compression-level: 0
-          retention-days: 5
       - name: every step
         if: always()
         run: |
@@ -162,11 +144,11 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: webcore-logs
+          name: stage-logs
           path: |
             ${{ runner.temp }}/*.out
             build/host-boundaries/**/*.log
             build/pouch/*/*.log
-            /home/runner/b/CMakeCache.txt
-            /home/runner/b/cmakeconfig.h
+            build/pouch/webkit/CMakeCache.txt
+            build/pouch/webkit/cmakeconfig.h
           retention-days: 5

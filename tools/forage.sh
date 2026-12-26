@@ -190,7 +190,9 @@ do_clone_sparse() {
         while read -r f; do
             inside=0
             for c in $sparse; do
-                if [[ "$f" == "$c" || "$f" == "$c"/* ]]; then inside=1; break; fi
+                # A cone holds a named directory whole, and the files (not the
+                # directories) that lie in each directory above it.
+                if [[ "$f" == "$c" || "$f" == "$c"/* || "$c" == "${f%/*}"/* ]]; then inside=1; break; fi
             done
             if (( ! inside )); then
                 echo "forage: $sec: $(basename "$pp") touches $f, outside the sparse cone ($sparse) -- widen the manifest's cone" >&2
@@ -220,6 +222,17 @@ do_clone_sparse() {
         fi
     done
     echo "    $sec now at $(git -C "$path" rev-parse --short HEAD) (pin $tag + $(ls "$patches"/*.patch 2>/dev/null | wc -l | tr -d ' ') patch(es))"
+}
+
+# The checkout of a clone-sparse section made wider: by the directories its key `whole` names.
+widen_whole() {
+    local sec="$1" path whole
+    path="$(expand "$(manifest_get "$sec" path)")"; whole="$(manifest_get "$sec" whole)"
+    [[ -n "$whole" ]] || { echo "forage: $sec names nothing as 'whole'" >&2; return 1; }
+    if [[ "$DRY" == 1 ]]; then echo "[dry-run] $sec: $path widened by [$whole]"; return 0; fi
+    # shellcheck disable=SC2086  # a space-separated list, like the cone
+    git -C "$path" sparse-checkout add $whole || return 1
+    echo "    $sec holds [$whole] whole"
 }
 
 do_download() {
@@ -290,12 +303,14 @@ target_sections() {
         llvm)     echo "fork.llvm" ;;
         mesa)     echo "fork.mesa" ;;
         webkit)   echo "source.webkit cache.icu4c" ;;
+        engine)   echo "source.webkit cache.icu4c cache.libglvnd cache.libpng cache.libjpeg-turbo cache.libwebp cache.libxml2 cache.xmlts cache.meson cache.freetype cache.ftfont cache.harfbuzz cache.fontconfig cache.dejavu cache.sqlite cache.openssl cache.libpsl cache.curl" ;;
         icu)      echo "cache.icu4c" ;;
         codecs)   echo "cache.libpng cache.libjpeg-turbo cache.libwebp" ;;
         libxml2)  echo "cache.libxml2 cache.xmlts" ;;
         fonts)    echo "cache.meson cache.freetype cache.ftfont cache.harfbuzz cache.fontconfig cache.dejavu" ;;
         sqlite)   echo "cache.sqlite" ;;
         openssl)  echo "cache.openssl" ;;
+        curl)     echo "cache.libpsl cache.curl" ;;
         alpine)   echo "cache.alpine cache.busybox" ;;
         busybox)  echo "cache.busybox" ;;
         static-curl) echo "cache.static-curl" ;;
@@ -341,6 +356,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
             secs="$(target_sections "$1")" || { echo "forage: unknown target '$1' (try: tools/forage.sh status)" >&2; exit 2; }
             rc=0
             for s in $secs; do forage_section "$s" || rc=1; done
+            [[ "$1" != engine || "$rc" != 0 ]] || widen_whole source.webkit || rc=1
             exit "$rc" ;;
     esac
 fi

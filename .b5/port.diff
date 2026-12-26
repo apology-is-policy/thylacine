@@ -559,10 +559,10 @@ index 3ee3ad8..c31e512 100644
              int fd;
 diff --git b/Source/WebKit/PlatformThylacine.cmake b/Source/WebKit/PlatformThylacine.cmake
 new file mode 100644
-index 0000000..8cbf0cb
+index 0000000..2df978c
 --- /dev/null
 +++ b/Source/WebKit/PlatformThylacine.cmake
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,116 @@
 +include(Headers.cmake)
 +include(Platform/Curl.cmake)
 +include(Platform/Skia.cmake)
@@ -638,8 +638,9 @@ index 0000000..8cbf0cb
 +
 +    WebProcess/WebPage/playstation/WebPagePlayStation.cpp
 +
-+    WebProcess/playstation/WebProcessMainPlayStation.cpp
 +    WebProcess/playstation/WebProcessPlayStation.cpp
++
++    WebProcess/thylacine/WebProcessMainThylacine.cpp
 +)
 +
 +# Hyphae carry the messages. A Linux host has WebKit's own sockets instead.
@@ -1648,6 +1649,72 @@ index 979839e..85a7fc3 100644
      if (!settings.acceleratedCompositingEnabled()) {
          WEBPAGE_RELEASE_LOG(Layers, "updatePreferences: acceleratedCompositingEnabled setting was false. WebKit cannot function in this mode; changing setting to true");
          settings.setAcceleratedCompositingEnabled(true);
+diff --git b/Source/WebKit/WebProcess/thylacine/WebProcessMainThylacine.cpp b/Source/WebKit/WebProcess/thylacine/WebProcessMainThylacine.cpp
+new file mode 100644
+index 0000000..0692949
+--- /dev/null
++++ b/Source/WebKit/WebProcess/thylacine/WebProcessMainThylacine.cpp
+@@ -0,0 +1,60 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include "config.h"
++#include "WebProcessMain.h"
++
++#include "AuxiliaryProcessMain.h"
++#include "WebProcess.h"
++#include <skia/core/SkGraphics.h>
++
++#if OS(THYLACINE) && ENABLE(JIT)
++#define THYLA_CAPJIT_SELF_ONLY
++#include <thyla_capjit.h>
++#endif
++
++namespace WebKit {
++
++class WebProcessMainThylacine final : public AuxiliaryProcessMainBase<WebProcess> {
++public:
++    // Comes before JavaScriptCore makes its pool of code.
++    bool platformInitialize() override
++    {
++#if OS(THYLACINE) && ENABLE(JIT)
++        // No parent can hand CAP_JIT down, and of the engine's processes this one alone runs a page's code. Refused, the pool
++        // stays empty and the interpreters run.
++        thyla_acquire_cap_jit("WebKitWebProcess");
++#endif
++        SkGraphics::Init();
++        return true;
++    }
++};
++
++int WebProcessMain(int argc, char** argv)
++{
++    return AuxiliaryProcessMain<WebProcessMainThylacine>(argc, argv);
++}
++
++} // namespace WebKit
 diff --git b/Source/cmake/OptionsThylacine.cmake b/Source/cmake/OptionsThylacine.cmake
 new file mode 100644
 index 0000000..690054b
@@ -1801,10 +1868,10 @@ index 0000000..dd8075f
 +set_target_properties(PagePaint PROPERTIES OUTPUT_NAME pagepaint)
 diff --git b/Tools/PagePaint/pagepaint.cpp b/Tools/PagePaint/pagepaint.cpp
 new file mode 100644
-index 0000000..65aa8b2
+index 0000000..2d072c0
 --- /dev/null
 +++ b/Tools/PagePaint/pagepaint.cpp
-@@ -0,0 +1,201 @@
+@@ -0,0 +1,214 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -1846,12 +1913,14 @@ index 0000000..65aa8b2
 +#include <WebKit/WKURL.h>
 +#include <WebKit/WKView.h>
 +#include <WebKit/WKWebsiteDataStoreRef.h>
++#include <chrono>
 +#include <cstdio>
 +#include <cstdlib>
 +#include <cstring>
 +#include <png.h>
 +#include <set>
 +#include <string>
++#include <thread>
 +#include <unistd.h>
 +#include <vector>
 +
@@ -1911,6 +1980,17 @@ index 0000000..65aa8b2
 +    end(job, job.displayRequests ? 0 : 1);
 +}
 +
++// A page may never finish. A thread and not alarm(): Pouch has no interval timers. The engine's processes end with their connections.
++void endAfter(unsigned seconds)
++{
++    std::thread([seconds] {
++        std::this_thread::sleep_for(std::chrono::seconds(seconds));
++        printf("pagepaint: not done after %u seconds\n", seconds);
++        fflush(stdout);
++        _exit(1);
++    }).detach();
++}
++
 +void failed(WKPageRef, WKNavigationRef, WKErrorRef error, WKTypeRef, const void* info)
 +{
 +    printf("pagepaint: the page did not load: %s\n", toText(adoptWK(WKErrorCopyLocalizedDescription(error)).get()).c_str());
@@ -1919,7 +1999,7 @@ index 0000000..65aa8b2
 +
 +void finished(WKPageRef page, WKNavigationRef, WKTypeRef, const void* info)
 +{
-+    puts("pagepaint: loaded");
++    printf("pagepaint: loaded, its title is \"%s\"\n", toText(adoptWK(WKPageCopyTitle(page)).get()).c_str());
 +    WKPageForceRepaint(page, const_cast<void*>(info), [](WKErrorRef error, void* context) {
 +        auto& job = *static_cast<Job*>(context);
 +        if (error) {
@@ -1962,7 +2042,7 @@ index 0000000..65aa8b2
 +        fprintf(stderr, "pagepaint: a picture has 1 to 8192 pixels each way\n");
 +        return 2;
 +    }
-+    alarm(argc > 5 ? strtoul(argv[5], nullptr, 10) : 120);
++    endAfter(argc > 5 ? strtoul(argv[5], nullptr, 10) : 120);
 +
 +    WKRunLoopInitializeMain();
 +    auto contextConfiguration = adoptWK(WKContextConfigurationCreate());

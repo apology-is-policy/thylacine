@@ -109,6 +109,7 @@ mirrors:
   - "tools/interactive/ls-halcyon-manual.exp (EXTINCTION: only — the Operator's Manual's Halcyon tasks on the default image)"
   - "tools/interactive/ls-jsc.exp (EXTINCTION: only — the JIT write thunk's out-of-bounds legs)"
   - "tools/interactive/ls-curl.exp (EXTINCTION: only — curl on the device's network)"
+  - "tools/interactive/ls-webkit.exp (EXTINCTION: only — curl on the device's network)"
   - "tools/interactive/ls-libs.exp (EXTINCTION: only — the browser library tests' gate)"
   - "tools/interactive/ls-logout.exp (EXTINCTION: only — what a logout ends)"
   - "tools/interactive/ls-descriptors.exp (EXTINCTION: only — the native descriptor witnesses' gate)"

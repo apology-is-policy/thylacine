@@ -9,6 +9,10 @@ tools/forage.sh webkit                 # the sparse clone at the pin + this seri
 tools/build.sh jsc                     # ICU (host tools, then cross) + JavaScriptCore
 tools/build.sh kernel --config ci --set CHUNK_WEBKIT=y   # ...and bake /webkit/jsc
 tools/test-interactive.sh ls-jsc       # the device gate
+
+tools/forage.sh engine                 # the whole of WebKit's Source, and the browser's libraries
+tools/build.sh webkit                  # WebCore, WebKit2 and pagepaint: hours on a small machine
+tools/test-interactive.sh ls-webkit    # after a kernel build with CHUNK_WEBKIT=y, which bakes what is staged
 ```
 
 `CHUNK_WEBKIT` defaults OFF: on an 8-core / 8 GiB host ICU and JavaScriptCore took about 40 min
@@ -57,4 +61,8 @@ What each patch changes, and why, is recorded in `docs/browser-status.md`.
 |---|---|---|
 | 0001 to 0006 | JavaScriptCore on Pouch, its collector's scan and its compilers | `jsc` |
 | 0007 | WTF: the generic run loop also waits on file descriptors; the native calls for hyphae, offers and claims | `jsc` |
-| 0008 | WebKit: connections, semaphores and shared memory over hyphae and waterholes (`docs/BROWSER-IPC-DESIGN.md` section 11) | nothing yet: it needs WebCore, which is B-5's |
+| 0008 | WebKit: connections, semaphores and shared memory over hyphae and waterholes (`docs/BROWSER-IPC-DESIGN.md` section 11) | `webkit` |
+| 0009 | `PORT=Thylacine`: its options, WTF's and PAL's files | `webkit` |
+| 0010 | WebCore: the conditions the port shares, keys, user agent, certificates | `webkit` |
+| 0011 | WebKit2: one program for every process, input, `WKPagePaint`, the pasteboard | `webkit` |
+| 0012 | `pagepaint`, the program that paints a page without a display | `webkit` |

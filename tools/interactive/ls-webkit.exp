@@ -1,0 +1,157 @@
+#!/usr/bin/expect -f
+#
+# ls-webkit.exp -- Boosty B-5: WebKit (WebCore and WebKit2, PORT=Thylacine) paints a page without a display.
+#
+# /webkit/pagepaint is a program over WebKit's C API: it loads a URL, waits until the page has loaded and repainted, and
+# writes what WKPagePaint gives as a PNG. Its page and network processes are the same program, started by the engine.
+#
+#   page      usr/ports/webkit/tests/page.html: boxes by CSS, text, form controls, a canvas and a box that a script made.
+#             The PNG comes back over the console as a hex dump, whole or not at all (every row in its place, the length
+#             that wc says), and tools/interactive/page-look.py looks for known colours at known places.
+#   compiled  the page's process runs a loop several times as fast as with its compilers off (JSC_useJIT=0): it holds CAP_JIT
+#   blank     a page with nothing on it, judged by the same rules: the judge has to refuse it
+#   missing   a file that is not there: the program says so and ends with 1
+#   after     none of the engine's processes is left
+#
+# The picture stays beside the transcript as build/ls-ci-webkit-page.png.
+#
+# Every verdict is asserted in upper case through `tr`: the terminal echoes what is typed.
+
+set ::env(THYLACINE_ACCEL) hvf
+source [file join [file dirname [info script]] lib.exp]
+
+if {![lc_pool_has PAGEPAINT]} {
+    puts "LS-CI SKIP: this pool holds no browser engine (build/pool-contents has no PAGEPAINT payload -- THYLACINE_BAKE_WEBKIT unset, or build/webkit/stage had no pagepaint)"
+    exit 77
+}
+lc_require_image {shell PAGEPAINT FCCONF FONTSANS}
+
+# A command, and the exit status it must have.
+proc leg {tag cmd want what} {
+    global lc_cmd_timeout timeout
+    set up [string toupper $tag]
+    set timeout $lc_cmd_timeout
+    lc_send "$cmd; echo $tag-\$status | tr a-z A-Z"
+    expect {
+        -re "$up- (\[0-9\]+)\r" {
+            if {$expect_out(1,string) ne $want} { lc_fail "$what: exit $expect_out(1,string), not $want" }
+            lc_step "saw: $what (exit $want)"
+        }
+        -re {EXTINCTION:} { lc_extinction_fail "kernel extinction: $what" }
+        timeout           { lc_fail "timeout (${lc_cmd_timeout}s): $what" }
+        eof               { lc_fail "unexpected EOF: $what" }
+    }
+}
+
+# The guest's file as bytes. A row that a console line broke, or that is missing, makes the whole dump worthless: "" then.
+proc dump {path} {
+    global timeout
+    set timeout 60
+    lc_send "wc -c $path | tr a-z A-Z"
+    expect {
+        -re {([0-9]+) +[A-Z0-9/.]+\r} { set size $expect_out(1,string) }
+        timeout { lc_fail "no length of $path" }
+        eof     { lc_fail "unexpected EOF: the length of $path" }
+    }
+    lc_send "hexdump $path; echo dump-end | tr a-z A-Z"
+    set hex ""
+    set at 0
+    expect {
+        -re {(?:[0-9a-f]{8}  [0-9a-f ]+\|[^\r\n]*\r?\n)+} {
+            foreach {- place bytes} [regexp -all -inline {([0-9a-f]{8})  ([0-9a-f ]+)\|[^\r\n]*\r?\n} $expect_out(0,string)] {
+                if {[scan $place %x] != $at} continue
+                set row [string map {" " ""} $bytes]
+                append hex $row
+                incr at [expr {[string length $row] / 2}]
+            }
+            exp_continue
+        }
+        -re {DUMP-END\r}  {}
+        -re {EXTINCTION:} { lc_extinction_fail "kernel extinction: hexdump $path" }
+        timeout           { lc_fail "timeout: hexdump $path stands still at byte $at of $size" }
+        eof               { lc_fail "unexpected EOF: hexdump $path" }
+    }
+    if {$at != $size} { return "" }
+    return [binary format H* $hex]
+}
+
+# The guest's picture as a file of this host's, and what the judge says of it: {exit status, its words}.
+proc judged {path local} {
+    for {set i 0} {$i < 3} {incr i} {
+        set bytes [dump $path]
+        if {$bytes ne ""} break
+        lc_step "the dump of $path had a broken row: again"
+    }
+    if {$bytes eq ""} { lc_fail "$path did not come over whole in three tries" }
+    set f [open $local wb]
+    puts -nonewline $f $bytes
+    close $f
+    set rc 0
+    if {[catch {exec python3 -B $::lc_repo/tools/interactive/page-look.py $local} said opts]} {
+        set rc 1
+        set code [dict get $opts -errorcode]
+        if {[lindex $code 0] eq "CHILDSTATUS"} { set rc [lindex $code 2] }
+    }
+    return [list $rc $said]
+}
+
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+lc_send "mkdir -p /tmp/lswebkit; cd /tmp/lswebkit"
+
+leg paint "/webkit/pagepaint file:///webkit/tests/page.html page.png 1024 768 90" 0 "the page loaded, repainted and written"
+lassign [judged /tmp/lswebkit/page.png $lc_repo/build/ls-ci-webkit-page.png] rc said
+foreach line [split $said "\n"] { if {[string match "RED*" $line]} { lc_step $line } }
+if {$rc != 0} { lc_fail "the picture is not the page's: [lindex [split $said "\n"] end-1]" }
+lc_pass "a page with boxes, text, controls and a canvas is on the picture"
+
+lc_send "echo '<!doctype html><title>blank</title>' > blank.html"
+leg blank "/webkit/pagepaint file:///tmp/lswebkit/blank.html blank.png 1024 768 90" 0 "a page with nothing on it"
+lassign [judged /tmp/lswebkit/blank.png $lc_repo/build/ls-ci-webkit-blank.png] rc said
+if {$rc == 0} { lc_fail "the judge took a blank page for the test's page: it can refuse nothing" }
+lc_pass "the judge refuses the blank page"
+
+# How many milliseconds usr/ports/webkit/tests/loop.html says it took.
+proc loop {tag before sum} {
+    global lc_cmd_timeout timeout
+    set timeout $lc_cmd_timeout
+    set up [string toupper $tag]
+    lc_send "${before}/webkit/pagepaint file:///webkit/tests/loop.html loop.png 320 240 90; echo $tag-\$status | tr a-z A-Z"
+    expect {
+        -re "title is \"loop (-?\[0-9\]+) in (\[0-9\]+) ms\"" { set said $expect_out(1,string); set ms $expect_out(2,string) }
+        -re "$up- \[0-9\]+\r" { lc_fail "$tag: the page did not say how long its loop took" }
+        timeout           { lc_fail "timeout: $tag" }
+        eof               { lc_fail "unexpected EOF: $tag" }
+    }
+    expect {
+        -re "$up- 0\r"         {}
+        -re "$up- \[0-9\]+\r"  { lc_fail "$tag: the program did not end with 0" }
+        timeout               { lc_fail "timeout: the end of $tag" }
+        eof                   { lc_fail "unexpected EOF: the end of $tag" }
+    }
+    if {$said ne $sum} { lc_fail "$tag: the loop's sum is $said, not $sum" }
+    lc_step "saw: $tag, the loop took $ms ms"
+    return $ms
+}
+set sum 391812672
+set compiled [loop compiled "" $sum]
+set plain [loop interpreted "env JSC_useJIT=0 " $sum]
+if {$plain < 2 * $compiled} { lc_fail "with its compilers off the page's loop took $plain ms, and $compiled ms with them: they do not run" }
+lc_pass "the page's scripts are compiled ($compiled ms, interpreted $plain ms)"
+
+leg gone "/webkit/pagepaint file:///webkit/tests/not-there.html none.png 1024 768 90" 1 "a page that is not there"
+
+# ps names a process by its program. The shell's own row is the control: a listing that failed would count none of either.
+lc_send "sleep 1; ps > procs; grep -c pagepaint procs | tr 0-9 A-J; grep -c ut procs | tr 0-9 A-J; echo procs-end | tr a-z A-Z"
+set timeout $lc_cmd_timeout
+expect {
+    -re {([A-J]+)\r?\n([A-J]+)\r?\nPROCS-END\r} {
+        if {$expect_out(2,string) eq "A"} { lc_fail "ps lists not even the shell" }
+        if {$expect_out(1,string) ne "A"} { lc_fail "processes of the engine are left over" }
+        lc_step "saw: none of the engine's processes is left"
+    }
+    timeout { lc_fail "timeout: ps" }
+    eof     { lc_fail "unexpected EOF: ps" }
+}
+lc_pass "the engine's processes end with the program"
+lc_quit

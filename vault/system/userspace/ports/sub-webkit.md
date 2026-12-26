@@ -13,12 +13,21 @@ code:
   - usr/ports/webkit/patches/0006-thylacine-jsc-wasm-b2e3.patch
   - usr/ports/webkit/patches/0007-thylacine-wtf-hypha-b4.patch
   - usr/ports/webkit/patches/0008-thylacine-webkit-ipc-b4.patch
+  - usr/ports/webkit/patches/0009-thylacine-port-options-b5.patch
+  - usr/ports/webkit/patches/0010-thylacine-port-webcore-b5.patch
+  - usr/ports/webkit/patches/0011-thylacine-port-webkit-b5.patch
+  - usr/ports/webkit/patches/0012-thylacine-pagepaint-b5.patch
   - cmake/Toolchain-aarch64-pouch-cxx.cmake
   - cmake/Platform/Thylacine.cmake
   - usr/ports/webkit/sunspider-run.js
   - usr/lib/thylajit/thyla_jit_thunk.h
   - usr/pouch-hello/pouch-hello-jitthunk.c
   - tools/interactive/ls-jsc.exp
+  - tools/interactive/ls-webkit.exp
+  - tools/interactive/page-look.py
+  - usr/ports/webkit/nogl/mknogl.py
+  - usr/ports/webkit/tests/page.html
+  - usr/ports/webkit/tests/loop.html
   - tools/check-webkit-numbers.py
   - tools/webkit-ipc.py
   - tools/webkit-ipc/hypha-linux.cpp
@@ -39,8 +48,10 @@ updated: 2026-12-26
 
 The WebKit port for Boosty, the Thylacine web browser
 ([[dec-2026-09-21-browser-engine-order]]: WebKit first, then Servo). It is
-still ONE thing: JavaScriptCore alone (`PORT=JSCOnly`), static, built against
-Pouch + libc++ + a cross-built ICU, proven to run on the device. B-0 ran it
+two programs from one source: `jsc`, JavaScriptCore alone (`PORT=JSCOnly`), and
+`pagepaint`, WebCore and WebKit2 (`PORT=Thylacine`, B-5), which paints a page
+without a display. Both are static, built against Pouch, libc++ and a cross-built
+ICU; the engine adds the browser's libraries. B-0 ran `jsc`
 with every JIT tier off to measure what a real engine asks of the platform
 before any kernel work was designed — the findings list in
 `docs/browser-status.md` is its product as much as the binary is. Since B-2c
@@ -51,8 +62,7 @@ tier upstream builds, each held off at run time until its own chunk opened it
 ([[dec-2026-10-08-jsc-tiers-run-time]]).
 
 Since B-4 the series also carries the first part of the engine above it: how WebKit's
-processes talk (patches 0007 and 0008). `jsc` contains 0007. Nothing builds 0008 until
-WebCore is here (B-5).
+processes talk (patches 0007 and 0008). `jsc` contains 0007, `pagepaint` both.
 
 The source is NOT vendored. WebKit is about 13 GB; it lives in a sparse,
 partial clone beside the other forks (`~/projects/webkit-thylacine`, branch
@@ -110,6 +120,15 @@ series; `tools/forage.sh webkit` gathers the source and the ICU tarball, and
 - `Thread::suspend` is fatal on Thylacine rather than silently wrong, and
   since gcpark no collector path reaches it: the conservative scan reads the
   stack image a thread parks when it releases heap access (see Mechanism).
+
+- `/webkit/pagepaint URL OUT.png [WIDTH HEIGHT [SECONDS]]` ends with 0 only when the page
+  loaded, its view was told that pixels changed, and the picture was written; with 1 for a page that
+  did not load, a page process that ended, or SECONDS gone by; with 2 for wrong arguments.
+- The engine is three processes of ONE program. The launcher starts the file that the client named
+  (`WKContextConfigurationSetWebProcessPath`; `/webkit/webkit` when it named none) and says the
+  role in `argv[0]`: `WebKitWebProcess` or `WebKitNetworkProcess`.
+- Only the page's process holds `CAP_JIT`. It asks for it by the SELF form before `InitializeWebKit2`.
+- The engine opens no display. It paints on the CPU, and `WKPagePaint` copies into the caller's pixels.
 
 ## Mechanism
 
@@ -538,6 +557,37 @@ signal one byte; the side that made it keeps both ends and signals both ways.
 `SharedMemoryUnix.cpp` makes a read-only handle by taking the write right off, which
 upstream's Unix ports leave open (their bug 131542).
 
+**The port (B-5, patches 0009 to 0012).** `PORT=Thylacine` starts from upstream's PlayStation
+port, the one that hands its picture to its caller and needs no toolkit. 0009 holds the options and WTF's
+list of files, 0010 WebCore, 0011 WebKit2, 0012 `pagepaint`. The files of PlayStation's that are empty
+answers, or that know of no display, are named in the port's lists (accessibility, screen, network notices, MIME
+types, the view, the page client, preferences); what is Sony's or libwpe's has a file of this port's
+under `thylacine/`.
+
+- *Painting.* Accelerated compositing is off (`WebPreferencesPlayStation.cpp`), so
+  `DrawingAreaCoordinatedGraphics` makes no layer tree host: Skia paints in the page's process into shared
+  memory and sends rectangles, `BackingStoreSkia` keeps them in the client's process, and `WKPagePaint` draws them
+  into the caller's pixels, the page's background where nothing was painted. No `PlatformDisplay` exists. EGL and
+  GLES are archives to link against: the EGL has no display, a GLES function aborts with its name.
+- *Input* is WebKit's own events (`NativeWebMouseEvent`, `NativeWebWheelEvent`, `NativeWebKeyboardEvent` wrap them).
+- *Processes.* `ProcessLauncher::launchProcess` spawns through `posix_spawn`, with the child's end of the channel as
+  descriptor 3. `endChild` kills and then waits on a thread of its own: until then the number names nobody else. A child that
+  could not be started leaves the other end with no holder, so the connection closes and WebKit takes its
+  usual road for a process that died.
+- *The page's process* is `WebProcessMainThylacine`: `CAP_JIT`, then Skia, then the engine.
+- *Form controls and scrollbars* are Adwaita's, which WebKit draws itself.
+- *Files.* Certificates come from `/etc/ssl/certs/ca-certificates.crt`, website data goes under `$HOME/lib/webkit`,
+  fonts come through fontconfig from `/lib/font`. The pasteboard is kept in memory by type.
+- *A host without hyphae.* The port also builds for the Linux host that builds it: `CMAKE_SYSTEM_NAME` picks
+  WebKit's unix sockets there and leaves the native calls out. So a page can be painted and judged
+  before there is a device.
+
+**The engine's gate.** `tools/interactive/ls-webkit.exp`, as the logged-in user: it paints `usr/ports/webkit/tests/page.html`,
+takes the PNG over the console, and `tools/interactive/page-look.py` looks for known colours at known
+places. The judge must refuse a blank page. `tests/loop.html` puts the time of a loop into its title: with
+the compilers on it must take at most half of what `JSC_useJIT=0` takes, and both sums must be right. A page that is not there
+ends with 1, and no process of the engine is left.
+
 ## Data structures
 
 None of its own.
@@ -640,6 +690,10 @@ when the scan runs is fatal (`FATAL: the conservative scan found thread N
 running without a published stack image`), never skipped: skipping it would
 lose its roots silently.
 
+A page's process that dies is told to the client (`webProcessDidTerminate`); `pagepaint` ends with 1.
+A program path that cannot be started is a log line with the reason and ends the same way. A GLES function that is reached
+after all prints `nogl:` with its name and aborts.
+
 A WebKit `CRASH()`/`RELEASE_ASSERT` is `abort()`. Since gcpark-b (2026-10-12)
 a Pouch `abort()` dies of `snare:abort` ([[sub-pouch-process]]): the console
 prints `user fault: pid=… reason="snare:abort" … pc=… lr=…`, so a crash
@@ -704,6 +758,10 @@ gain needs a longer benchmark.
   monitor is stopped before its descriptor closes, that no wake is lost between the
   loop's lock and `poll`, and that a claimed end is made not to wait by the side that
   claimed it.
+- The port (patches 0009 to 0012): that no path reaches EGL or GLES with compositing off
+  (`ProcessCapabilities::canUseAcceleratedBuffers` stays false, `sharedDisplay()` asserts); that a child is
+  waited for exactly once and never signalled after that; that descriptor 3 is the child's only extra descriptor;
+  that `CAP_JIT` is held by the page's process alone; what `WKPagePaint` writes when sizes disagree.
 - Writer-address residue beyond the scrubbed struct and array (compiler
   temporaries, the kernel's out-struct copy) and a `CAP_JIT` that is never
   dropped are recorded (Fable r1 F4); the answer is a kernel-emitted thunk
@@ -722,6 +780,9 @@ B-2e2's kernel sync. B-2e3 also fixed the `ref.cast` that dropped its null
 check with no fault handler and the exit stubs that crashed on a full pool
 (both OPEN-BUGS 2026-10-13).
 
+B-5 leaves for the hardening (B-7): the page's process keeps the connection to corvus over which it got `CAP_JIT`
+(`thyla_acquire_cap_jit` leaves it open), and it can open whatever its user can.
+
 ## Caveats
 
 - `build_sysroot` wipes `build/pouch/`, which holds the ICU and JSC objects
@@ -736,7 +797,7 @@ check with no fault handler and the exit stubs that crashed on a full pool
 - The patches carry numbers of the kernel's: call numbers, rights, and limits that they stay below. WebKit cannot
   include the kernel's headers, so `tools/check-webkit-numbers.py` compares them in every build. It was written when
   a program's 1024 handles had become 4096 and the patches still said 1024.
-- Patch 0008 has never been compiled for the device as part of WebKit. Its evidence is
+- The evidence for patch 0008 by itself is
   WebKit's own tests and ours on Linux over a stand-in for the calls (`tools/webkit-ipc.py`); `docs/BROWSER-IPC-DESIGN.md`
   section 12 lists what waits for B-5. What it has inside `ENABLE(IPC_TESTING_API)` was compiled by nothing: no
   build here turns that flag on.

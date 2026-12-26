@@ -18,6 +18,8 @@ code:
   - tools/build-manifest.toml
   - tools/forage.sh
   - tools/test-forage.sh
+  - tools/test-webkit-program.py
+  - tools/test-webkit-nogl.py
   - tools/test-build-config.sh
   - tools/configure.sh
   - tools/test-configure.sh
@@ -50,7 +52,7 @@ locks: []
 abis: []
 design: ["docs/TOOLING.md"]
 created: 2026-08-01
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## The fid cap check (2026-12-15)
 
@@ -283,8 +285,9 @@ names (accounts, tests, development levers, private interfaces, the console rend
 line on, the bundle that can carry the builder's token, and what the list below leaves out) and changes nothing for the caller. `bc_export` refuses
 it again, since a legacy variable that the caller had set wins over its symbol there. The pool's record says
 `owner=none` then, and `owner=baked` otherwise, and `not-for-people=` with the switches of that list that were on.
-Beside the kernel and the ramfs `bc_say_whom` writes `<file>.for`, `people` or `developer` with the file's digest: the
-three can be of three builds, and `pack-guest.py` asks each. `configs/people.config` is the image that is given away.
+Beside the kernel and the ramfs `bc_say_whom` writes `<file>.for`, `people` or `developer` with the file's digest, and the
+commits of this repository and of Stratum's that it is made of (`bc_sources`; the pool's record ends with them): the three can
+be of three builds, and `pack-guest.py` asks each. `configs/people.config` is the image that is given away.
 
 **What an image for people holds is written out** (vote M139). `tools/people-image.list` has a line for each program of the
 ramfs and each path of the pool, `in` or `out`; the longest name that fits counts, and a pattern stands only in `out`.
@@ -896,6 +899,35 @@ predicate the populate arm uses; `check-v80-floor.py --all` scans the stage; the
 device gate is `tools/interactive/ls-jsc.exp` (SKIPs with 77 when nothing is
 staged).
 
+**The engine: `tools/build.sh webkit`.** `build_webkit` makes WebCore, WebKit2 and
+`pagepaint` (`PORT=Thylacine`, [[sub-webkit]]) out of the same checkout as `jsc`.
+No kernel build calls it: it is hours of work on a small machine, so a kernel build with
+`CHUNK_WEBKIT` makes `jsc` and bakes the engine only if it finds it staged.
+
+- *The source.* `jsc` needs a narrow cone, the engine all of `Source`.
+  `tools/forage.sh engine` gathers the engine's inputs and then widens the checkout by
+  the directories that the key `whole` of `[source.webkit]` names (`widen_whole`).
+  A checkout with the narrow cone is refused by name.
+- *The libraries.* ICU and the browser's libraries by their own build functions, and
+  `build_nogl`: Khronos' EGL and GLES headers (`[cache.libglvnd]`) with two archives
+  that `usr/ports/webkit/nogl/mknogl.py` writes from those headers. The EGL answers
+  that there is no display. A GLES function prints its own name and aborts. WebKit's
+  sources need both to compile, and the port paints on the CPU.
+  `tools/test-webkit-nogl.py` holds what the script reads and writes.
+- *The program.* `webkit_program_ok NAME OUT` asks a linked program for the shape and the
+  fences described above, for `jsc` and `pagepaint` alike;
+  `tools/test-webkit-program.py` runs it over programs made to break each rule.
+- *A program from another machine.* The stage carries `pagepaint.made-of`: the
+  pin, a sum over the port's series and the JIT thunk's header, a sum over Pouch's series
+  (`webkit_made_of`). `webkit_stage_fits` compares it before a bake and refuses a
+  program of another port or over another C library. No engine staged is a ledger line,
+  not an error.
+
+`WEBKIT_CMAKE_ARGS` hands cmake one more argument (a compiler cache), and
+`WEBKIT_KEEP_GOING` lets ninja go on after an error, to count them all. bake-verify adds
+`PAGEPAINT` and `PAGETEST`. The device gate is `tools/interactive/ls-webkit.exp`
+([[sub-webkit]]).
+
 **`CHUNK_LIBTESTS` (default OFF, since Boosty B-3, 2026-10-14;
 `THYLACINE_BAKE_LIBS`)** builds the browser libraries' compiled upstream test
 programs against the same static archives the browser links
@@ -1054,7 +1086,7 @@ libraries, stages `test/4x6.pcf` for those two tests, skips the pytest suite
 by name when the build host has pytest (meson registers it only then), and
 lists `test_d1f48f11` as not run (`dec-2026-10-21-d1f48f11-not-run`; its
 fixture needs `symlink()`). `stage_font_runtime` then stages what fontconfig
-reads on the device into the library-test stage: `/etc/fonts` with
+reads on the device into a stage of its own, `build/pouch/fonts/stage`: `/etc/fonts` with
 `conf.d`'s relative links into `conf.avail` kept as links (each checked to
 resolve), `/usr/share/fontconfig`, `/usr/share/xml/fontconfig`, the stripped
 `fc-*` tools in `/usr/bin`, and `/lib/font`. `/lib/font` is the vendored
@@ -1063,7 +1095,7 @@ Sans Mono from `[cache.dejavu]`, the release the vendored faces came from:
 the tarball is checked by its sha256 and the four vendored faces must be
 byte-identical to its copies. Each family's licence text goes beside its
 faces. `var/` is never staged: there is no system font cache
-(`dec-2026-10-21-no-system-font-cache`). It writes `fonts.count` and
+(`dec-2026-10-21-no-system-font-cache`). Beside the stage it writes `fonts.count` and
 `confd.count` for `ls-libs.exp`, from sets derived apart from the stage: the
 faces are the vendored ones (each vendored directory must hold one) plus the
 twelve named, and `conf.d` is fontconfig's own `conf_links` list in
@@ -1078,8 +1110,10 @@ an empty Plex directory, were each refused with their own message. The populate 
 blocks that make `/etc` and `/lib`, makes `/usr`, `/usr/share` and
 `/usr/share/xml`, and reads back every `conf.d` link; bake-verify adds
 `FCTESTS`, `FCDATA`, `FCCONF`, `FCAVAIL`, `FCDTD`, `FCMATCH`, `FONTSANS`,
-`FONTSERIF`, `FONTMONO` and `FONTPLEX`. All of it is baked only with the
-library tests (`CHUNK_LIBTESTS`), their one consumer until the browser.
+`FONTSERIF`, `FONTMONO` and `FONTPLEX`. `pool_data_stage fonts` is the one
+place that says when: with the library tests (`CHUNK_LIBTESTS`), and with
+`CHUNK_WEBKIT` when the engine's program is staged, which paints text. The pool's
+size, the populate and bake-verify all ask it. An image with `jsc` alone has no fonts.
 
 **SQLite (B-3i).** `build_sqlite` builds SQLite 3.55.0 from the source zip
 (`[cache.sqlite]`, whose sha256 was taken from a download checked against the

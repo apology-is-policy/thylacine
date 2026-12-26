@@ -36,6 +36,18 @@ const PASSPHRASE: &str = "
 
 ";
 
+const ADMIN_KEY: &str = "
+  A second key, if you want one. With it you can act on the whole system from a
+  shell: change files that are not yours, end any program, switch the machine
+  off. The command for that is `imperium`. It asks for this key after you press
+  Ctrl-Alt-F10. Do not type the key without pressing those first: a program can
+  draw the same question, and only the system answers those keys.
+
+  Press Enter to go without one. This version of the system can neither add the
+  key later nor change it.
+
+";
+
 const PHRASE: &str = "
   Your recovery phrase. If you forget the passphrase, these 24 words are the
   only way back to your files. Write them down on paper, with their numbers, and
@@ -140,30 +152,30 @@ fn converse(m: &mut impl Machine) -> Result<Secret, Stop> {
 
     m.say(PASSPHRASE.as_bytes());
     let mut pass = Secret::with_room(MAX_PASS_LEN);
-    let mut again = Secret::with_room(MAX_PASS_LEN);
-    loop {
-        until_right(
-            m,
-            b"passphrase (not shown): ",
-            false,
-            &mut pass,
-            passphrase_fault,
-        )?;
-        until_right(m, b"the same once more: ", false, &mut again, |_| None)?;
-        if *pass == *again {
-            break;
-        }
-        m.say(b"The two are not the same.\n");
-    }
-    drop(again);
+    typed_twice(
+        m,
+        b"passphrase (not shown): ",
+        &mut pass,
+        passphrase_fault,
+    )?;
+
+    m.say(ADMIN_KEY.as_bytes());
+    let mut key = Secret::with_room(MAX_PASS_LEN);
+    typed_twice(
+        m,
+        b"second key (not shown), or Enter for none: ",
+        &mut key,
+        |k| admin_key_fault(k, &pass),
+    )?;
 
     m.say(b"\nMaking your keys. This takes a few seconds.\n");
-    let mut request = Secret::with_room(2 + MAX_NEW_USER_LEN + 2 + MAX_PASS_LEN);
+    let mut request = Secret::with_room(2 + MAX_NEW_USER_LEN + 2 * (2 + MAX_PASS_LEN));
     let whole = request.push(&[STEP_BEGIN, name.len() as u8])
         && request.push(&name)
-        && request.push(&(pass.len() as u16).to_le_bytes())
-        && request.push(&pass);
-    drop(pass);
+        && [&pass, &key]
+            .iter()
+            .all(|s| request.push(&(s.len() as u16).to_le_bytes()) && request.push(s));
+    drop((pass, key));
     let mut reply = Secret::with_room(2 + RECOVERY_PHRASE_MAX);
     if !whole || m.found(&request, &mut reply) != Some(STATUS_OK) {
         return Err(Stop::Failed(
@@ -184,12 +196,34 @@ fn converse(m: &mut impl Machine) -> Result<Secret, Stop> {
     }
 }
 
+/// Ask for something that is not shown until it comes twice in a row. An empty line, where `fault`
+/// takes one, is asked for once.
+fn typed_twice(
+    m: &mut impl Machine,
+    prompt: &[u8],
+    into: &mut Secret,
+    fault: impl Fn(&[u8]) -> Option<&'static str>,
+) -> Result<(), Stop> {
+    let mut again = Secret::with_room(MAX_PASS_LEN);
+    loop {
+        until_right(m, prompt, false, into, &fault)?;
+        if into.is_empty() {
+            return Ok(());
+        }
+        until_right(m, b"the same once more: ", false, &mut again, |_| None)?;
+        if **into == *again {
+            return Ok(());
+        }
+        m.say(b"The two are not the same.\n");
+    }
+}
+
 fn until_right(
     m: &mut impl Machine,
     prompt: &[u8],
     shown: bool,
     into: &mut Secret,
-    fault: fn(&[u8]) -> Option<&'static str>,
+    fault: impl Fn(&[u8]) -> Option<&'static str>,
 ) -> Result<(), Stop> {
     loop {
         let line = m.ask(prompt, shown, into);
@@ -313,6 +347,18 @@ fn passphrase_fault(pass: &[u8]) -> Option<&'static str> {
         Some("That is too short: it needs at least 8 characters.")
     } else {
         None
+    }
+}
+
+/// Why a key for `imperium` will not do. None at all will. The passphrase will not: whoever has seen
+/// it typed at a login would have both.
+fn admin_key_fault(key: &[u8], pass: &[u8]) -> Option<&'static str> {
+    if key.is_empty() {
+        None
+    } else if key == pass {
+        Some("That is your passphrase. The second key has to be another one.")
+    } else {
+        passphrase_fault(key)
     }
 }
 

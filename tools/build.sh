@@ -245,6 +245,7 @@ done
 # A bare invocation (no config-selecting flag) keeps the historical dev/CI shape.
 if [[ "$config_selected" == 0 ]]; then bc_apply_preset default; fi
 bc_resolve || exit 1
+BC_SOURCES="$(bc_sources)"
 bc_export || exit 1       # -> build_type/kernel_tests/boot_probes/dev_accounts/
                           #    sanitize/no_tickless + bake env vars
 # build/.config is the record of the image in build/: a build writes it aside and
@@ -556,7 +557,12 @@ build_kernel() {
     # Boosty B-0: ICU + JavaScriptCore (-> /webkit/jsc in the pool). DEFAULT-OFF:
     # ~40 min cold on this host, and the source is a sibling sparse clone. Must
     # follow build_libcxx (it links libc++) and precede the pool fixture.
-    [[ "${THYLACINE_BAKE_WEBKIT:-0}" == "1" ]] && build_jsc
+    if [[ "${THYLACINE_BAKE_WEBKIT:-0}" == "1" ]]; then
+        build_jsc
+        webkit_stage_fits
+        # An engine paints text, and the library tests that stage the fonts too may not be asked for.
+        [[ ! -e "$BUILD_DIR/webkit/stage/pagepaint" ]] || build_font_runtime
+    fi
     # Boosty B-3: the browser libraries' compiled upstream tests and their data
     # (-> /var/icu_tests in the pool; ls-libs runs them). DEFAULT-OFF: ~200 MiB
     # staged and ~10 min of ICU on a cold build.
@@ -3945,12 +3951,15 @@ pool_data_stage() {
                     [[ "${THYLACINE_BAKE_DOSBOX:-1}" == "1" && "${THYLACINE_BAKE_TOMBRAIDER:-1}" == "1" && -f "$d/TOMB.EXE" ]] ;;
         webkit)     d="$BUILD_DIR/webkit/stage"
                     [[ "${THYLACINE_BAKE_WEBKIT:-0}" == "1" && -f "$d/jsc" ]] ;;
+        fonts)      d="$BUILD_DIR/pouch/fonts/stage"    # fontconfig's runtime and faces, for its two users
+                    [[ "${THYLACINE_BAKE_LIBS:-0}" == "1" || ( "${THYLACINE_BAKE_WEBKIT:-0}" == "1" && -f "$BUILD_DIR/webkit/stage/pagepaint" ) ]] \
+                        && [[ -x "$d/usr/bin/fc-match" ]] ;;
         vivarium)   d="$BUILD_DIR/vivarium"    # test containers, for the boot probes and the gates
                     [[ "$first_start" != ON && -d "$d/probe/rootfs" ]] ;;
         *)          echo "pool_data_stage: unknown chunk $1" >&2; return 2 ;;
     esac && echo "$d"
 }
-POOL_DATA_CHUNKS="quake duke3d tombraider webkit vivarium"
+POOL_DATA_CHUNKS="quake duke3d tombraider webkit fonts vivarium"
 
 build_stratum_pool_fixture() {
     # Phase 6 (Pouch) sub-chunk 16b-beta. Generates the boot system pool
@@ -5107,7 +5116,7 @@ populate_stratum_pool() {
         || { echo "==> populate pool: ca-certificates.crt readback MISMATCH" >&2; kill -TERM "$stratumd_pid"; exit 1; }
     echo "==> populate pool: /etc/ssl/certs/ca-certificates.crt baked + readback-verified ($(grep -c 'BEGIN CERTIFICATE' "$cabundle_src" | tr -d ' ') roots, NET-DESIGN s9)"
 
-    # --- B-3g: fontconfig's runtime, staged with the library tests
+    # --- B-3g: fontconfig's runtime, for the library tests and the engine
     # (stage_font_runtime): /etc/fonts, /usr/share/fontconfig,
     # /usr/share/xml/fontconfig, its tools in /usr/bin, and /lib/font. Here,
     # after the blocks that make /etc and /lib with single-level mkdirs that
@@ -5115,13 +5124,14 @@ populate_stratum_pool() {
     # /var/cache/fontconfig: there is no system font cache
     # (dec-2026-10-21-no-system-font-cache), so a user's lookups cache in
     # their own home. Read-only SYSTEM masters, like /var/lib_tests. ---
-    if [[ "${THYLACINE_BAKE_LIBS:-0}" == "1" && -x "$libt_stage/usr/bin/fc-match" ]]; then
+    if pool_data_stage fonts > /dev/null; then
+        local font_stage="$BUILD_DIR/pouch/fonts/stage"
         for d in /usr /usr/share /usr/share/xml; do
             "$stratum_fs_bin" -s "$sock_path" mkdir "$d" \
                 || { echo "==> populate pool: mkdir $d FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
         done
         for d in etc/fonts usr/share/fontconfig usr/share/xml/fontconfig usr/bin lib/font; do
-            pool_put "$libt_stage/$d" "/$d" \
+            pool_put "$font_stage/$d" "/$d" \
                 || { echo "==> populate pool: put /$d FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
         done
         "$stratum_fs_bin" -s "$sock_path" sync \
@@ -5129,15 +5139,15 @@ populate_stratum_pool() {
         # Every conf.d link reads back as the link that was staged: one put as
         # a file, or with another target, would load nothing from conf.avail.
         local fcl fcn=0
-        for fcl in "$libt_stage/etc/fonts/conf.d"/*.conf; do
+        for fcl in "$font_stage/etc/fonts/conf.d"/*.conf; do
             [[ -L "$fcl" ]] || continue
             [[ "$("$stratum_fs_bin" -s "$sock_path" readlink "/etc/fonts/conf.d/${fcl##*/}")" == "$(readlink "$fcl")" ]] \
                 || { echo "==> populate pool: /etc/fonts/conf.d/${fcl##*/} readback MISMATCH" >&2; kill -TERM "$stratumd_pid"; exit 1; }
             fcn=$((fcn + 1))
         done
         (( fcn > 0 )) \
-            || { echo "==> populate pool: $libt_stage/etc/fonts/conf.d holds no links to read back" >&2; kill -TERM "$stratumd_pid"; exit 1; }
-        echo "==> populate pool: fontconfig baked (/etc/fonts, $fcn conf.d links readback-verified; /usr/share/fontconfig; /usr/bin/fc-*; /lib/font, $(find "$libt_stage/lib/font" -name '*.ttf' | wc -l | tr -d ' ') faces)"
+            || { echo "==> populate pool: $font_stage/etc/fonts/conf.d holds no links to read back" >&2; kill -TERM "$stratumd_pid"; exit 1; }
+        echo "==> populate pool: fontconfig baked (/etc/fonts, $fcn conf.d links readback-verified; /usr/share/fontconfig; /usr/bin/fc-*; /lib/font, $(find "$font_stage/lib/font" -name '*.ttf' | wc -l | tr -d ' ') faces)"
     fi
 
     # --- #101: VERIFY THE ARTIFACT, NOT THE INTENT --------------------------
@@ -5244,6 +5254,12 @@ DBXCONF /lib/dosbox-x/dosbox-x.conf"
 WEBKIT /webkit/jsc
 SUNSPIDER /webkit/sunspider/run.js"
     fi
+    if [[ "${THYLACINE_BAKE_WEBKIT:-0}" == "1" && -f "$vp_webkit/pagepaint" ]]; then
+        bake_want="$bake_want
+PAGEPAINT /webkit/pagepaint
+PAGETEST /webkit/tests/page.html
+PAGELOOP /webkit/tests/loop.html"
+    fi
     if [[ "${THYLACINE_BAKE_LIBS:-0}" == "1" && -x "$vp_libtests/var/icu_tests/bin/intltest" ]]; then
         bake_want="$bake_want
 ICUTEST /var/icu_tests/bin/intltest
@@ -5276,7 +5292,7 @@ CURLTESTS /var/lib_tests/curl.manifest
 CURLTOOL /var/lib_tests/bin/curl
 CURLEMBED /var/lib_tests/bin/curl-embed"
     fi
-    if [[ "${THYLACINE_BAKE_LIBS:-0}" == "1" && -x "$vp_libtests/usr/bin/fc-match" ]]; then
+    if pool_data_stage fonts > /dev/null; then
         bake_want="$bake_want
 FCCONF /etc/fonts/fonts.conf
 FCAVAIL /usr/share/fontconfig/conf.avail/60-latin.conf
@@ -5318,6 +5334,7 @@ FONTPLEX /lib/font/IBMPlexSans-Regular.ttf"
     # Each tree was looked at above, and with one of the two in it, a file that people do not get, or without one that
     # they do, an image for people ended there. A line for each look, for a pool of before one of them has only the others.
     [[ "$first_start" != ON ]] || printf 'builder-paths=none\ntest-secrets=none\npeople-list=kept\n' >> "$BUILD_DIR/pool-contents"
+    bc_sources | tr ' ' '=' >> "$BUILD_DIR/pool-contents"
 
     # Clean stratumd shutdown: SIGTERM then wait. stratumd unmounts the
     # pool + flushes on its way out, so the pool.img bytes after this
@@ -7554,6 +7571,12 @@ OPENSSL_OPTIONS=( linux-aarch64 no-shared no-module no-dso no-async no-afalgeng 
 # options, because no recipe asks for it: the recording stands with and without.
 OPENSSL_DEFINES=( -DOPENSSL_USE_IPV6=0 )
 
+# --- Boosty B-5: libglvnd, of which only Khronos' EGL and GLES headers are read
+# (build_nogl). The pin mirrors [cache.libglvnd]. ---
+GLVND_VER="1.7.1"
+GLVND_TARBALL="libglvnd-v1.7.1.tar.gz"
+GLVND_SHA256="35e2829c5ade9191a27b11eb152c61ea7886fbb7b6ea76e46a88dd9dcc32b34a"
+
 # --- Boosty B-3l: libpsl (which names may not hold a cookie) and curl. Pins
 # mirror [cache.libpsl] and [cache.curl]. ---
 PSL_VER="0.23.3"
@@ -8646,11 +8669,11 @@ lib_tests_muster() {
 # face's name table; Plex's only by reference). Writes fonts.count and
 # confd.count, which ls-libs.exp checks fc-list and fc-conflist against; each
 # set is derived from its sources and the stage must match it name for name,
-# so a stage that lost or gained an entry cannot agree with itself. Baked only
-# with the library tests, while they are its one consumer. ---
+# so a stage that lost or gained an entry cannot agree with itself. Baked with
+# the library tests and with the engine (pool_data_stage fonts). ---
 stage_font_runtime() {
     local fc="$BUILD_DIR/pouch/fontconfig/stage"
-    local out="$BUILD_DIR/pouch/lib-tests"
+    local out="$BUILD_DIR/pouch/fonts"
     local stage="$out/stage"
     local file="$BUILD_DIR/cache/$DEJAVU_TARBALL" dv="$BUILD_DIR/pouch/dejavu" have f
     local ttf="$dv/dejavu-fonts-ttf-$DEJAVU_VER/ttf"
@@ -8758,6 +8781,11 @@ PY
     ledger "fonts: fontconfig $FC_VER's config, $(ls "$stage/usr/bin" | wc -l | tr -d ' ') tools and $(cat "$out/fonts.count") faces STAGED ($n conf.d links)"
 }
 
+build_font_runtime() {
+    build_fontconfig
+    stage_font_runtime
+}
+
 # The tree the pin plus the patch series builds, applied IN ORDER in a scratch
 # index: the series is stacked, so a later patch may edit lines an earlier one
 # added, and no patch can be asked about alone. Prints the tree id, or the first
@@ -8826,6 +8854,69 @@ stage_jsc_bench() {
         || { echo "==> jsc: the SunSpider stage does not hold LIST's $n tests plus run.js" >&2; exit 1; }
 }
 
+# What every program that holds JavaScriptCore has to be, asked of the linked file with its
+# symbols (jsc, and the engine's program): ends the build with a message otherwise. NAME OUT.
+webkit_program_ok() {
+    local name="$1" out="$2"
+    # The shape the platform requires (I-12 by construction): a static ET_EXEC,
+    # no PT_DYNAMIC, and NO segment both writable and executable.
+    local ph; ph="$("$LLVM_PREFIX/bin/llvm-readelf" -lW "$out")"
+    grep -q 'Elf file type is EXEC' <<< "$ph" \
+        || { echo "==> $name: not an ET_EXEC" >&2; exit 1; }
+    if grep -qE '^[[:space:]]*DYNAMIC[[:space:]]' <<< "$ph"; then echo "==> $name: has PT_DYNAMIC" >&2; exit 1; fi
+    # readelf prints the flags as three columns ("R E", "RW ", "RWE").
+    if grep -qE '^[[:space:]]*LOAD[[:space:]].*[[:space:]][R ]WE[[:space:]]+0x' <<< "$ph"; then
+        echo "==> $name: a LOAD segment is both writable and executable (I-12)" >&2; exit 1
+    fi
+    [[ "$(grep -cE '^[[:space:]]*LOAD[[:space:]]' <<< "$ph")" -ge 2 ]] \
+        || { echo "==> $name: readelf printed no LOAD segments -- the W+X check saw nothing" >&2; exit 1; }
+    # A thread runs an ISB before it runs code written or patched on another CPU: where
+    # it resumes the VM's code (patch 0004), where it takes a finished Wasm plan's stubs
+    # (patch 0005), and where the FTL installs a compiler thread's code (upstream's).
+    # No run can show one missing (BROWSER-DESIGN 7, B-2d and B-2e), so the built binary
+    # is asked for each. A third field names a call the isb must precede: finalizeCreation
+    # runs the module's start function itself, so a fence moved below that call would
+    # still be present and no longer cover it. Address order stands in for program order,
+    # and a layout that puts the call first fails closed.
+    local isbsym isbname isbafter isbdis isbpos
+    while read -r isbsym isbname isbafter; do
+        isbdis="$("$LLVM_PREFIX/bin/llvm-objdump" -d --no-show-raw-insn \
+            --disassemble-symbols="$isbsym" "$out")"
+        [[ "$(grep -cE '^[[:space:]]*[0-9a-f]+:' <<< "$isbdis")" -ge 8 ]] \
+            || { echo "==> $name: no $isbname to disassemble -- the ISB check saw nothing" >&2; exit 1; }
+        grep -qE '^[[:space:]]*[0-9a-f]+:[[:space:]]+isb([[:space:]]|$)' <<< "$isbdis" \
+            || { echo "==> $name: $isbname has no isb" >&2; exit 1; }
+        [[ -z "$isbafter" ]] && continue
+        isbpos="$(awk -v c="<$isbafter" '
+            /^[[:space:]]*[0-9a-f]+:[[:space:]]+isb([[:space:]]|$)/ && !i { i = NR }
+            /^[[:space:]]*[0-9a-f]+:[[:space:]]+bl[[:space:]]/ && index($0, c) && !b { b = NR }
+            END { print (b == 0 ? "no such call" : (i < b ? "before" : "after it")) }' <<< "$isbdis")"
+        [[ "$isbpos" == before ]] \
+            || { echo "==> $name: $isbname: its isb is not before its call to $isbafter ($isbpos)" >&2; exit 1; }
+    done <<'ISBSYMS'
+_ZN3JSC14MachineThreads19unparkCurrentThreadEv MachineThreads::unparkCurrentThread(patch-0004)
+_ZN3JSC4Wasm6Module11compileSyncERNS_2VMENS_10MemoryModeE Wasm::Module::compileSync(patch-0005)
+_ZN3JSC21JSWebAssemblyInstance16finalizeCreationERNS_2VMEPNS_14JSGlobalObjectEON3WTF3RefINS_4Wasm11CalleeGroupENS5_12RawPtrTraitsIS8_EENS5_21DefaultRefDerefTraitsIS8_EEEENS7_12CreationModeE JSWebAssemblyInstance::finalizeCreation(patch-0005) _ZN3JSC23WebAssemblyModuleRecord17initializeExports
+_ZN3JSC3FTL12JITFinalizer8finalizeEv FTL::JITFinalizer::finalize(upstream)
+ISBSYMS
+    # Wasm's BBQ and OMG publish code to threads that never stop, and patch 0006 makes
+    # Wasm::resetInstructionCacheOnAllThreads issue SYS_ICACHE_SYNC_SPACE in place of
+    # upstream's thread walk, whose suspension is fatal here. No run shows the walk's
+    # absence until a BBQ install, so the binary is asked: the last write to x8 before
+    # an svc #0 must put 128 there. A store or any other write to x8 fails closed.
+    local syncdis
+    syncdis="$("$LLVM_PREFIX/bin/llvm-objdump" -d --no-show-raw-insn \
+        --disassemble-symbols=_ZN3JSC4Wasm33resetInstructionCacheOnAllThreadsEv "$out")"
+    [[ "$(grep -cE '^[[:space:]]*[0-9a-f]+:' <<< "$syncdis")" -ge 3 ]] \
+        || { echo "==> $name: no Wasm::resetInstructionCacheOnAllThreads to disassemble -- the sync check saw nothing" >&2; exit 1; }
+    [[ "$(awk '
+        /^[[:space:]]*[0-9a-f]+:[[:space:]]+[a-z][a-z0-9.]*[[:space:]]+[xw]8,/ {
+            w8 = ($0 ~ /[[:space:]]mov[[:space:]]+[xw]8, #(0x80|128)([[:space:]]|$)/) }
+        /^[[:space:]]*[0-9a-f]+:[[:space:]]+svc[[:space:]]+#0([[:space:]]|$)/ && w8 { ok = 1 }
+        END { print (ok ? "yes" : "no") }' <<< "$syncdis")" == yes ]] \
+        || { echo "==> $name: Wasm::resetInstructionCacheOnAllThreads issues no SYS_ICACHE_SYNC_SPACE (x8 = 128, then svc #0)" >&2; exit 1; }
+}
+
 build_jsc() {
     local sysroot="$BUILD_DIR/sysroot"
     local fork="${LLVMFORK:-$HOME/projects/llvm-thylacine}"
@@ -8835,7 +8926,6 @@ build_jsc() {
     local bdir="$BUILD_DIR/pouch/jsc"
     local stage="$BUILD_DIR/webkit/stage"
     local strip="$LLVM_PREFIX/bin/llvm-strip"
-    local readelf="$LLVM_PREFIX/bin/llvm-readelf"
     local jobs; jobs="$(webkit_jobs)"
 
     if [[ ! -x "$fork/build/bin/clang++" ]]; then
@@ -8890,68 +8980,124 @@ build_jsc() {
     ninja -C "$bdir" -j"$jobs" jsc > "$bdir/build.log" 2>&1 \
         || { echo "==> jsc: build failed -- see $bdir/build.log" >&2; tail -30 "$bdir/build.log" >&2; exit 1; }
 
-    # The shape the platform requires (I-12 by construction): a static ET_EXEC,
-    # no PT_DYNAMIC, and NO segment both writable and executable.
-    local ph; ph="$("$readelf" -lW "$out")"
-    grep -q 'Elf file type is EXEC' <<< "$ph" \
-        || { echo "==> jsc: not an ET_EXEC" >&2; exit 1; }
-    if grep -qE '^[[:space:]]*DYNAMIC[[:space:]]' <<< "$ph"; then echo "==> jsc: has PT_DYNAMIC" >&2; exit 1; fi
-    # readelf prints the flags as three columns ("R E", "RW ", "RWE").
-    if grep -qE '^[[:space:]]*LOAD[[:space:]].*[[:space:]][R ]WE[[:space:]]+0x' <<< "$ph"; then
-        echo "==> jsc: a LOAD segment is both writable and executable (I-12)" >&2; exit 1
-    fi
-    [[ "$(grep -cE '^[[:space:]]*LOAD[[:space:]]' <<< "$ph")" -ge 2 ]] \
-        || { echo "==> jsc: readelf printed no LOAD segments -- the W+X check saw nothing" >&2; exit 1; }
-    # A thread runs an ISB before it runs code written or patched on another CPU: where
-    # it resumes the VM's code (patch 0004), where it takes a finished Wasm plan's stubs
-    # (patch 0005), and where the FTL installs a compiler thread's code (upstream's).
-    # No run can show one missing (BROWSER-DESIGN 7, B-2d and B-2e), so the built binary
-    # is asked for each. A third field names a call the isb must precede: finalizeCreation
-    # runs the module's start function itself, so a fence moved below that call would
-    # still be present and no longer cover it. Address order stands in for program order,
-    # and a layout that puts the call first fails closed.
-    local isbsym isbname isbafter isbdis isbpos
-    while read -r isbsym isbname isbafter; do
-        isbdis="$("$LLVM_PREFIX/bin/llvm-objdump" -d --no-show-raw-insn \
-            --disassemble-symbols="$isbsym" "$out")"
-        [[ "$(grep -cE '^[[:space:]]*[0-9a-f]+:' <<< "$isbdis")" -ge 8 ]] \
-            || { echo "==> jsc: no $isbname to disassemble -- the ISB check saw nothing" >&2; exit 1; }
-        grep -qE '^[[:space:]]*[0-9a-f]+:[[:space:]]+isb([[:space:]]|$)' <<< "$isbdis" \
-            || { echo "==> jsc: $isbname has no isb" >&2; exit 1; }
-        [[ -z "$isbafter" ]] && continue
-        isbpos="$(awk -v c="<$isbafter" '
-            /^[[:space:]]*[0-9a-f]+:[[:space:]]+isb([[:space:]]|$)/ && !i { i = NR }
-            /^[[:space:]]*[0-9a-f]+:[[:space:]]+bl[[:space:]]/ && index($0, c) && !b { b = NR }
-            END { print (b == 0 ? "no such call" : (i < b ? "before" : "after it")) }' <<< "$isbdis")"
-        [[ "$isbpos" == before ]] \
-            || { echo "==> jsc: $isbname: its isb is not before its call to $isbafter ($isbpos)" >&2; exit 1; }
-    done <<'ISBSYMS'
-_ZN3JSC14MachineThreads19unparkCurrentThreadEv MachineThreads::unparkCurrentThread(patch-0004)
-_ZN3JSC4Wasm6Module11compileSyncERNS_2VMENS_10MemoryModeE Wasm::Module::compileSync(patch-0005)
-_ZN3JSC21JSWebAssemblyInstance16finalizeCreationERNS_2VMEPNS_14JSGlobalObjectEON3WTF3RefINS_4Wasm11CalleeGroupENS5_12RawPtrTraitsIS8_EENS5_21DefaultRefDerefTraitsIS8_EEEENS7_12CreationModeE JSWebAssemblyInstance::finalizeCreation(patch-0005) _ZN3JSC23WebAssemblyModuleRecord17initializeExports
-_ZN3JSC3FTL12JITFinalizer8finalizeEv FTL::JITFinalizer::finalize(upstream)
-ISBSYMS
-    # Wasm's BBQ and OMG publish code to threads that never stop, and patch 0006 makes
-    # Wasm::resetInstructionCacheOnAllThreads issue SYS_ICACHE_SYNC_SPACE in place of
-    # upstream's thread walk, whose suspension is fatal here. No run shows the walk's
-    # absence until a BBQ install, so the binary is asked: the last write to x8 before
-    # an svc #0 must put 128 there. A store or any other write to x8 fails closed.
-    local syncdis
-    syncdis="$("$LLVM_PREFIX/bin/llvm-objdump" -d --no-show-raw-insn \
-        --disassemble-symbols=_ZN3JSC4Wasm33resetInstructionCacheOnAllThreadsEv "$out")"
-    [[ "$(grep -cE '^[[:space:]]*[0-9a-f]+:' <<< "$syncdis")" -ge 3 ]] \
-        || { echo "==> jsc: no Wasm::resetInstructionCacheOnAllThreads to disassemble -- the sync check saw nothing" >&2; exit 1; }
-    [[ "$(awk '
-        /^[[:space:]]*[0-9a-f]+:[[:space:]]+[a-z][a-z0-9.]*[[:space:]]+[xw]8,/ {
-            w8 = ($0 ~ /[[:space:]]mov[[:space:]]+[xw]8, #(0x80|128)([[:space:]]|$)/) }
-        /^[[:space:]]*[0-9a-f]+:[[:space:]]+svc[[:space:]]+#0([[:space:]]|$)/ && w8 { ok = 1 }
-        END { print (ok ? "yes" : "no") }' <<< "$syncdis")" == yes ]] \
-        || { echo "==> jsc: Wasm::resetInstructionCacheOnAllThreads issues no SYS_ICACHE_SYNC_SPACE (x8 = 128, then svc #0)" >&2; exit 1; }
+    webkit_program_ok jsc "$out"
     "$strip" -o "$stage/jsc" "$out"
     git -C "$wk" rev-parse HEAD > "$bdir/.webkit-head"
     stage_jsc_bench "$wk" "$stage" "$port_dir"
     echo "    jsc: $(wc -c < "$stage/jsc" | tr -d ' ') bytes stripped ($(wc -c < "$out" | tr -d ' ') with symbols; ET_EXEC, static, no W+X, every cross-CPU ISB present, the Wasm space sync)"
     ledger "jsc (JavaScriptCore, every tier built and on): BUILT -> $stage/jsc (baked at /webkit/jsc)"
+}
+
+# --- Boosty B-5: the browser engine. ---
+
+# An EGL and a GLES for a system that has neither (usr/ports/webkit/nogl): WebKit's
+# TextureMapper and Skia's GL half name their functions, and a static program wants every
+# name. EGL answers that there is no display, which is what the engine asks first; a call
+# to GLES ends the program and names itself.
+build_nogl() {
+    if sysroot_is_stale; then build_sysroot; fi
+    local base="$BUILD_DIR/pouch/nogl" cc="$REPO_ROOT/tools/pouch-clang"
+    local stage="$base/stage" gen="$REPO_ROOT/usr/ports/webkit/nogl/mknogl.py" f
+    need_source libglvnd "$GLVND_TARBALL" "$GLVND_SHA256"
+    local want_stamp; want_stamp="$GLVND_SHA256 $(shasum -a 256 "$gen" "$cc" | awk '{print $1}' | tr '\n' ' ')$(recipe_sum build_nogl)"
+    if [[ -f "$stage/.thylacine-config" && "$(cat "$stage/.thylacine-config")" == "$want_stamp" ]]; then
+        ledger "nogl: REUSED (cached + up-to-date)"
+        return 0
+    fi
+    rm -rf "$base"; mkdir -p "$base/src" "$stage/usr/lib" "$stage/usr/include"
+    tar -xzf "$BUILD_DIR/cache/$GLVND_TARBALL" -C "$base/src" "libglvnd-v$GLVND_VER/include" \
+        || { echo "==> nogl: $GLVND_TARBALL did not unpack" >&2; exit 1; }
+    for f in EGL GLES2 GLES3 KHR; do cp -R "$base/src/libglvnd-v$GLVND_VER/include/$f" "$stage/usr/include/" || exit 1; done
+    python3 "$gen" "$stage/usr/include" "$base" || { echo "==> nogl: the headers could not be read" >&2; exit 1; }
+    for f in egl:EGL gles:GLESv2; do
+        "$cc" -std=c11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -I"$stage/usr/include" -c "$base/${f%:*}.c" -o "$base/${f%:*}.o" \
+            && "$LLVM_PREFIX/bin/llvm-ar" crs "$stage/usr/lib/lib${f#*:}.a" "$base/${f%:*}.o" \
+            || { echo "==> nogl: lib${f#*:} did not build" >&2; exit 1; }
+    done
+    printf '%s' "$want_stamp" > "$stage/.thylacine-config"
+    ledger "nogl (libglvnd $GLVND_VER's headers; an EGL without a display): BUILT"
+}
+
+# What /webkit/pagepaint was made of, one line each. The program is hours of work on a small
+# machine and may come from another one, so its stage carries this and the bake compares: a
+# program of another port, or over another C library, is no part of an image.
+webkit_made_of() {
+    echo "webkit $WEBKIT_PIN"
+    echo "port $(cat "$REPO_ROOT"/usr/ports/webkit/patches/*.patch "$REPO_ROOT"/usr/lib/thylajit/* | shasum -a 256 | cut -c1-64)"
+    echo "pouch $(cat "$REPO_ROOT"/usr/lib/pouch/patches/*.patch | shasum -a 256 | cut -c1-64)"
+}
+
+# The engine's program in the stage, if there is one, is this tree's: asked before a bake
+# (a kernel build makes jsc, never the engine: `tools/build.sh webkit` does).
+webkit_stage_fits() {
+    local stage="$BUILD_DIR/webkit/stage"
+    if [[ ! -e "$stage/pagepaint" ]]; then
+        ledger "webkit (the engine): NOT STAGED -- 'tools/build.sh webkit' makes /webkit/pagepaint"
+        return 0
+    fi
+    if [[ ! -f "$stage/tests/page.html" || ! -f "$stage/tests/loop.html" || "$(cat "$stage/pagepaint.made-of" 2>/dev/null)" != "$(webkit_made_of)" ]]; then
+        echo "==> webkit: $stage/pagepaint was made of something else than this tree:" >&2
+        diff <(webkit_made_of) "$stage/pagepaint.made-of" >&2
+        echo "    build it again ('tools/build.sh webkit'), or take it out of the stage" >&2
+        exit 1
+    fi
+    ledger "webkit (the engine): STAGED -> $stage/pagepaint (baked at /webkit/pagepaint)"
+}
+
+# WebCore, WebKit2 and the program that paints a page without a display, PORT=Thylacine:
+# static archives all the way, one program for every role (docs/BROWSER-DESIGN.md 4.2).
+build_webkit() {
+    local sysroot="$BUILD_DIR/sysroot"
+    local fork="${LLVMFORK:-$HOME/projects/llvm-thylacine}"
+    local wk="${WEBKITFORK:-$HOME/projects/webkit-thylacine}"
+    local port_dir="$REPO_ROOT/usr/ports/webkit"
+    local bdir="$BUILD_DIR/pouch/webkit" stage="$BUILD_DIR/webkit/stage"
+    local jobs; jobs="$(webkit_jobs)"
+    local tool why lib roots=""
+
+    [[ -x "$fork/build/bin/clang++" ]] \
+        || { echo "==> webkit: fork clang++ not found under $fork/build (build the LLVM fork)" >&2; exit 1; }
+    why="$(webkit_checkout_ok "$wk" "$port_dir")" \
+        || { echo "==> webkit: the source is not usable: $why" >&2
+             echo "    run 'tools/forage.sh engine' (recipe: usr/ports/webkit/README.md)" >&2; exit 1; }
+    [[ -f "$wk/Source/WebKit/CMakeLists.txt" && -f "$wk/Source/ThirdParty/skia/CMakeLists.txt" ]] \
+        || { echo "==> webkit: $wk holds JavaScriptCore's part only -- run 'tools/forage.sh engine'" >&2; exit 1; }
+    for tool in unifdef gperf ruby perl; do
+        command -v "$tool" >/dev/null 2>&1 || { echo "==> webkit: host '$tool' not found" >&2; exit 1; }
+    done
+    build_icu
+    build_libwebp
+    build_libxml2
+    build_fontconfig
+    build_sqlite
+    build_curl
+    build_nogl
+    for lib in icu libpng libjpeg-turbo libwebp libxml2 freetype harfbuzz fontconfig sqlite openssl libpsl curl nogl; do
+        [[ -d "$BUILD_DIR/pouch/$lib/stage" ]] || { echo "==> webkit: no $lib under $BUILD_DIR/pouch/$lib/stage" >&2; exit 1; }
+        roots="$roots;$BUILD_DIR/pouch/$lib/stage"
+    done
+
+    echo "==> building WebKit $WEBKIT_PIN (PORT=Thylacine: WebCore, WebKit2, pagepaint; static, -j$jobs)"
+    mkdir -p "$bdir" "$stage/tests"
+    cmake -S "$wk" -B "$bdir" -G Ninja \
+        -DCMAKE_TOOLCHAIN_FILE="$REPO_ROOT/cmake/Toolchain-aarch64-pouch-cxx.cmake" \
+        -DLLVMFORK="$fork/build" -DHOSTLLVM="$LLVM_PREFIX" \
+        -DTHYLACINE_SYSROOT="$sysroot" "-DTHYLACINE_EXTRA_ROOTS=${roots#;}" \
+        -DTHYLACINE_EXTRA_INCLUDES="$REPO_ROOT/usr/lib/thylajit" \
+        -DICU_ROOT="$BUILD_DIR/pouch/icu/stage" -DCMAKE_BUILD_TYPE=Release \
+        -DPORT=Thylacine -DDEVELOPER_MODE=OFF -DENABLE_WEBKIT=ON -DENABLE_TOOLS=ON \
+        ${WEBKIT_CMAKE_ARGS:+$WEBKIT_CMAKE_ARGS} \
+        > "$bdir/configure.log" 2>&1 \
+        || { echo "==> webkit: cmake configure failed -- see $bdir/configure.log" >&2; tail -20 "$bdir/configure.log" >&2; exit 1; }
+    local out="$bdir/bin/pagepaint"
+    rm -f "$out"   # libc.a is not a ninja input: force the relink
+    ninja -C "$bdir" -j"$jobs" ${WEBKIT_KEEP_GOING:+-k 0} PagePaint > "$bdir/build.log" 2>&1 \
+        || { echo "==> webkit: build failed -- see $bdir/build.log" >&2; tail -30 "$bdir/build.log" >&2; exit 1; }
+    webkit_program_ok webkit "$out"
+    "$LLVM_PREFIX/bin/llvm-strip" -o "$stage/pagepaint" "$out"
+    cp "$port_dir"/tests/{page,loop}.html "$stage/tests/"
+    webkit_made_of > "$stage/pagepaint.made-of"
+    ledger "webkit (WebCore, WebKit2, PORT=Thylacine): BUILT -> $stage/pagepaint ($(wc -c < "$stage/pagepaint" | tr -d ' ') bytes stripped; baked at /webkit/pagepaint)"
 }
 
 build_clade() {
@@ -9725,6 +9871,7 @@ case "$target" in
     openssl)     build_openssl     ;;
     curl)        build_curl        ;;
     jsc)         build_jsc         ;;
+    webkit)      build_webkit      ;;
     quake-host)  build_quake_host  ;;
     clade)       build_clade       ;;
     stage-clade) stage_clade       ;;
@@ -9749,7 +9896,7 @@ case "$target" in
     clean)       clean             ;;
     *)
         echo "Unknown target: $target" >&2
-        echo "Valid: kernel, ramfs, sysroot, pouch-progs, rust-progs, sdl2, tyrquake, vkquake, dosbox-x, gnumake, libcxx, icu, lib-tests, codecs, libxml2, fonts, sqlite, openssl, curl, jsc, stratumd, userspace, disk, pool, go-probes, all, clean" >&2
+        echo "Valid: kernel, ramfs, sysroot, pouch-progs, rust-progs, sdl2, tyrquake, vkquake, dosbox-x, gnumake, libcxx, icu, lib-tests, codecs, libxml2, fonts, sqlite, openssl, curl, jsc, webkit, stratumd, userspace, disk, pool, go-probes, all, clean" >&2
         exit 1
         ;;
 esac
