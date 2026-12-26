@@ -119,14 +119,14 @@ def main():
             "halls symtab name_off self-check failed for %r" % name
 
     # F3: soft-budget warning so an oversized table self-describes on stderr
-    # BEFORE it trips the generic 4 MiB L3-mapping ASSERT in kernel.ld (the hard
+    # BEFORE it trips the window's ASSERT in kernel.ld (the hard
     # guard). 1 MiB is ~18x the current ~55 KiB -- a real "something is wrong"
     # signal with ample margin below the image cap.
     approx = len(table) * 8 + len(blob)
     if approx > (1 << 20):
         sys.stderr.write(
             "==> HX-2 WARNING: symbol table ~%u KiB (%u syms) -- approaching the "
-            "kernel.ld 4 MiB L3 image cap; consider trimming\n"
+            "image cap in kernel.ld; consider trimming\n"
             % (approx // 1024, len(table)))
 
     out = []

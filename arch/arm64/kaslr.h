@@ -3,7 +3,7 @@
 // Per ARCHITECTURE.md §5.3 + §6.2 + §24 + invariant I-16. The kernel is
 // linked at a fixed high VA (KASLR_LINK_VA = 0xFFFFA00000080000) inside
 // TTBR1's "kernel modules + KASLR" region (0xFFFF_A000_*). At boot, the
-// kernel chooses a random offset (8 MiB-aligned, non-zero, < 16 GiB),
+// kernel chooses a random offset (window-aligned, non-zero, < 16 GiB),
 // applies any R_AARCH64_RELATIVE entries in the embedded .rela.dyn
 // section, builds a TTBR1 mapping at KASLR_LINK_VA + offset, then
 // long-branches to the runtime VA.
@@ -37,24 +37,22 @@
 // 2^39 - 0x80000 = ~512 GiB headroom before bit 39 carries; we stay
 // well clear at 16 GiB max.
 //
-// Mask preserves bits 33..23 = 11 bits = 2048 masked 8 MiB-aligned
-// values in [0, 16 GiB); kaslr_init moves a zero draw to the first step,
-// so 2047 distinct slides. Conservative compared to ARCH §6.2's
-// allowable 32 TiB range, but a comfortable balance of entropy and
-// table-builder simplicity (single L0 entry, dynamic L1/L2 indices).
-//
-// P5-kernel-l3-4mib made the slide 4 MiB-aligned (was 2 MiB) when the
-// UBSan image crossed the 2 MiB L3 window; the F1 write-behind chunk
-// repeats the move at 8 MiB (the UBSan image crossed 4 MiB). The kernel
-// image is mapped page-grained across an 8 MiB region (KERNEL_L3_TABLES
-// contiguous L3 tables — mmu.c); an 8 MiB-aligned base keeps that region
+// The step is the kernel's window (kernel/CMakeLists.txt sets its size): the
+// image is mapped page-grained across that region (KERNEL_L3_TABLES
+// contiguous L3 tables, mmu.c), and a base aligned to it keeps the region
 // inside a single 1 GiB L2 table, so its 2 MiB L2 entries are always
-// consecutive in one l2_ttbr1 table — no straddle special-case at boot.
-// The cumulative cost is two bits of slide entropy (8192 -> 2048
-// positions); 11 bits over a 16 GiB window remains strong kernel-base
-// randomization (I-16: the slide is never zero and never predictable).
-#define KASLR_OFFSET_MASK   0x3FF800000ull  // 16 GiB - 8 MiB, 8 MiB aligned
-#define KASLR_ALIGN_BITS    23              // 8 MiB alignment
+// consecutive in one l2_ttbr1 table, with no straddle special-case at boot.
+//
+// At 8 MiB the mask preserves bits 33..23 = 11 bits = 2048 values in
+// [0, 16 GiB); kaslr_init moves a zero draw to the first step, so 2047
+// distinct slides. Conservative compared to ARCH section 6.2's allowable
+// 32 TiB range, but a comfortable balance of entropy and table-builder
+// simplicity (single L0 entry, dynamic L1/L2 indices). The window was 2 MiB
+// and 4 MiB before, and each widening cost the slide a bit (I-16: it is
+// never zero and never predictable). The sanitizer's kernel, whose image
+// outgrows 8 MiB, has a 16 MiB window and ten bits.
+#define KASLR_ALIGN_BITS    KERNEL_WINDOW_BITS
+#define KASLR_OFFSET_MASK   ((1ull << 34) - (1ull << KASLR_ALIGN_BITS))   // [0, 16 GiB)
 
 // Source of the seed used. Surfaced in the boot banner for diagnostic
 // purposes (so a developer can tell whether high-entropy DTB seed or
