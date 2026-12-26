@@ -119,7 +119,10 @@ pub fn stdio_pump(stream: &mut TcpStream, prog: &str) -> i64 {
             match stream.read(&mut rbuf) {
                 Ok(0) => return failed as i64,
                 Ok(n) => {
-                    if io::stdout().write_all(&rbuf[..n]).is_err() {
+                    if let Err(e) = io::stdout().write_all(&rbuf[..n]) {
+                        if e == Error::BrokenPipe {
+                            return failed as i64; // the reader had what it wanted
+                        }
                         eprintln!("{}: stdout write failed", prog);
                         return 1;
                     }
@@ -444,7 +447,10 @@ pub fn udp_pump(sock: &mut UdpSocket, prog: &str) -> i64 {
             match sock.recv(&mut rbuf) {
                 Ok(0) => {}
                 Ok(n) => {
-                    if io::stdout().write_all(&rbuf[..n]).is_err() {
+                    if let Err(e) = io::stdout().write_all(&rbuf[..n]) {
+                        if e == Error::BrokenPipe {
+                            return 0; // the reader had what it wanted
+                        }
                         eprintln!("{}: stdout write failed", prog);
                         return 1;
                     }

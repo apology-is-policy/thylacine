@@ -10,13 +10,11 @@
 #[global_allocator]
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
-extern crate alloc;
-use alloc::string::String;
-use core::fmt::Write as FmtWrite;
+use core::fmt::Write;
 
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::eprintln;
-use libthyla_rs::io::{self, Write};
+use libthyla_rs::io::OutSink;
 
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
@@ -74,18 +72,16 @@ fn run(args: Args) -> i64 {
     }
 
     let mut i = first;
-    let mut out = io::stdout();
-    let mut buf = String::new();
+    let mut out = OutSink::new();
     loop {
         if (incr > 0 && i > last) || (incr < 0 && i < last) {
             break;
         }
-        buf.clear();
-        let _ = write!(&mut buf, "{}\n", i);
+        let _ = write!(out, "{}\n", i);
         // A dead stdout (`seq N | head -1`) stops the generator instead of
         // spinning a failing write per remaining value -- the EPIPE pipe-note
         // never terminates a non-reading native Proc (RW-9 R4-F3).
-        if out.write_all(buf.as_bytes()).is_err() {
+        if out.failed() {
             break;
         }
         match i.checked_add(incr) {
@@ -93,5 +89,5 @@ fn run(args: Args) -> i64 {
             None => break, // would overflow past the i64 boundary
         }
     }
-    0
+    out.finish("seq", 0)
 }

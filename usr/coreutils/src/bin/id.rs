@@ -17,7 +17,7 @@ use libthyla_rs::{eprintln, identity, println};
 
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
-    run(env::args())
+    libthyla_rs::io::out_status("id", run(env::args()), 1)
 }
 
 const USAGE: &str = "\

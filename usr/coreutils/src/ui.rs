@@ -8,6 +8,9 @@
 use crate::{boxd, color, palette};
 use alloc::format;
 use alloc::string::String;
+use libthyla_rs::err::Result;
+use libthyla_rs::fs::File;
+use libthyla_rs::io::{self, Read};
 use libthyla_rs::println;
 use libthyla_rs::time::Duration;
 
@@ -41,6 +44,19 @@ pub fn card(title: &str, right: &str, rows: &[Row], on: bool) {
         println!("{}{}{} {}{} {}{}{}", dim, boxd::V, rst, r.colored, spaces, dim, boxd::V, rst);
     }
     println!("{}{}{}", dim, boxd::bottom(total, ""), rst);
+}
+
+/// A file's bytes to stdout as they come. The error is the file's; a write that
+/// fails is the program's to say as it ends (`io::out_status`).
+pub fn show(path: &str) -> Result<()> {
+    let mut f = File::open(path)?;
+    let mut buf = [0u8; 4096];
+    loop {
+        match f.read(&mut buf)? {
+            0 => return Ok(()),
+            n => io::out(&buf[..n]),
+        }
+    }
 }
 
 /// Emit a two-row throughput card: `{label} {bytes} bytes in {t} s` over

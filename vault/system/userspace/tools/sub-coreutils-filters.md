@@ -49,7 +49,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-04
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -77,12 +77,14 @@ written the way the payload is, so it fails the same way. Three kinds of tool
 differ. `tee` goes on copying its input to its files once stdout has failed,
 as POSIX has it, and stops early only when every file has failed too. It closes each file and
 looks at the answer, for a server may take the last bytes, and refuse them, only then.
-Fourteen one-shot tools here (`basename`, `clear`, `cmp`, `cp`, `date`,
-`dirname`, `id`, `mkdir`, `mv`, `pwd`, `rm`, `uname`, `which` and
-`whoami`) still write through the swallowing `io::out` or `print!`, so a
-failed write is neither reported nor seen in their status. And the producers
-`seq` and `yes` stop at any failed write, as they must when the reader goes,
-but report none and exit zero, so `seq 3 > /dev/full` succeeds (Caveats).
+The one-shot tools (`basename`, `clear`, `cmp`, `cp`, `date`, `dirname`, `env`,
+`id`, `mkdir`, `mv`, `pwd`, `rm`, `uname`, `which`, `whoami`) print a bounded
+answer with `io::out` or `print!`, finish their work, and say a failed write as
+they end: `rs_main` passes the status through `io::out_status`
+([[sub-libthyla-rs]]), which gives 1, and for `cmp` 2 and for `env` 125, whose
+lower ones mean something else. The producers `seq` and `yes` write through
+`OutSink`, stop at the first failed write and end as the filters do. `--help` is
+written the same way in every tool (`usage::help_if_requested`).
 
 There is no shared argument parser — each tool reimplements its own flag
 loop against the runtime's argument iterator, which is why the flag
@@ -393,16 +395,11 @@ report a symlink as a plain file even where the mode string shows `l`.
   and exits one when that fails. A control file takes each write for a command. Until
   2026-12-25 each word was a write of its own, so `echo close 10 > /dev/tapestry/layout` was three
   bad commands and exited zero (S29-534).
-- **Fourteen one-shot tools and two producers swallow a failed write.**
-  `basename`, `clear`, `cmp`, `cp`, `date`, `dirname`, `id`, `mkdir`,
-  `mv`, `pwd`, `rm`, `uname`, `which` and `whoami` write stdout through
-  `io::out` or `print!`, which drop a write error, so `pwd > /dev/full`
-  exits zero where GNU's reports the error and exits one. None of them can hang
-  on a gone reader, since each writes a bounded answer. `seq` and `yes` stop at
-  a failed write, so neither outlives its reader, but exit zero whatever the
-  failure was: `seq 3 > /dev/full` succeeds. The fix is `OutSink` and `finish`
-  in each (`cmp` wants two on a failed write), a sweep owed after B-1c, with
-  the network presenters' ([[sub-coreutils-presenters]]).
+- **Until 2026-12-26 fourteen one-shot tools and two producers swallowed a failed
+  write** (`pwd > /dev/full` and `seq 3 > /dev/full` exited zero, S29-534).
+  `coreutil-smoke` asks eleven of them, `cmp`, `env` and a `--help`. The `-v`
+  lines of `cp`, `mkdir`, `mv` and `rm` are not asked: it runs where nothing can
+  be written. Those tools do their work whether or not a line was lost.
 
 - **`env` runs only a program the kernel loads.** The kernel execs a static
   ELF and nothing else; `ut` reads a script's `#!` line itself, but `env` does

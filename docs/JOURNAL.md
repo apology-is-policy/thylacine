@@ -23,6 +23,16 @@ needed the operator.
 
 ---
 
+## 2026-12-26 (corona, 01:48Z-01:55Z): a tool says that its answer was not written
+
+Branch corona/relief, on 326d61a4f. Opus 5.6.
+
+**The rest of S29-534.** Fourteen one-shot tools, `seq`, `yes` and six network tools dropped the error of a failed write, so `pwd > /dev/full` succeeded. The plan in the vault was a sink in each. `print!` already writes a whole statement at once, so what was missing is that somebody hears of a failure: the first one is kept now, and each tool ends through one call that says it. That covers `--help` and the shared result cards too. `nc` and `con` no longer call a reader that has left an error.
+
+**Not run in a guest.** Host tests pass, and all the tools and `coreutil-smoke`, which asks fifteen of them, are built. The `-v` lines and the network tools are asked by no test.
+
+**Both controls of the round for e52959706 are red at the new legs** (old programs, the kernel that is to land): `placard`, and a dark window beside a workspace that changed.
+
 ## 2026-12-26 (corona, 01:39Z-01:51Z): a limit binds a 9P session's tables too
 
 Branch corona/relief, on e52959706. Opus 5.6.

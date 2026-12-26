@@ -5,10 +5,11 @@
 //! Backend-gated (uses libthyla-rs io); each tool keeps its own `USAGE` string.
 
 use libthyla_rs::env::Args;
-use libthyla_rs::{eprintln, print};
+use libthyla_rs::eprintln;
+use libthyla_rs::io::OutSink;
 
 /// If any argument (before a `--` terminator) is `--help`, print `usage` to
-/// stdout and return `Some(0)` -- the caller `return`s it. Position-independent.
+/// stdout and return the status -- the caller `return`s it. Position-independent.
 pub fn help_if_requested(args: Args, usage: &str) -> Option<i64> {
     let mut i = 1;
     while let Some(a) = args.get_str(i) {
@@ -16,8 +17,10 @@ pub fn help_if_requested(args: Args, usage: &str) -> Option<i64> {
             break;
         }
         if a == "--help" {
-            print!("{}", usage);
-            return Some(0);
+            let prog = args.get_str(0).unwrap_or("help");
+            let mut out = OutSink::new();
+            out.put(usage.as_bytes());
+            return Some(out.finish(prog.rsplit('/').next().unwrap_or(prog), 0));
         }
         i += 1;
     }

@@ -24,6 +24,7 @@ static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::Th
 use coreutils::color::{self, ColorMode};
 use coreutils::{palette, ui};
 use libthyla_rs::env::{self, Args};
+use libthyla_rs::io;
 use libthyla_rs::net::{self, IcmpSocket};
 use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
 use libthyla_rs::time::{self, Duration, Instant};
@@ -31,7 +32,7 @@ use libthyla_rs::{eprintln, println};
 
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
-    run(env::args())
+    libthyla_rs::io::out_status("ping", run(env::args()), 1)
 }
 
 const USAGE: &str = "\
@@ -175,6 +176,9 @@ fn run(args: Args) -> i64 {
         }
 
         seq += 1;
+        if io::out_failed() {
+            break;
+        }
         if seq < count {
             let _ = time::sleep(Duration::from_secs(1));
         }

@@ -23,14 +23,14 @@ use coreutils::color::{self, ColorMode};
 use coreutils::{palette, ui};
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::fs::{self, File};
-use libthyla_rs::io::{self, Read, Write};
+use libthyla_rs::io::Read;
 use libthyla_rs::{eprintln, println};
 
 const PROTOS: [&str; 3] = ["tcp", "udp", "icmp"];
 
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
-    run(env::args())
+    libthyla_rs::io::out_status("netstat", run(env::args()), 1)
 }
 
 const USAGE: &str = "\
@@ -73,15 +73,14 @@ fn run(args: Args) -> i64 {
     let dim = color::col(palette::DIM, on);
     let rst = color::reset(on);
 
-    let mut out = io::stdout();
     let mut rc = 0;
 
     // Interfaces + per-protocol stats: streamed verbatim under EMBER headers.
     println!("{}interfaces{}", emb, rst);
-    rc |= cat(&mut out, "/net/ipifc/0/status");
+    rc |= cat("/net/ipifc/0/status");
     println!("{}stats{}", emb, rst);
     for p in PROTOS {
-        rc |= cat(&mut out, &format!("/net/{}/stats", p));
+        rc |= cat(&format!("/net/{}/stats", p));
     }
     println!();
 
@@ -100,17 +99,11 @@ fn run(args: Args) -> i64 {
     rc
 }
 
-/// Stream a file to stdout verbatim (the per-interface / per-protocol views are
-/// already cat-able). A missing /net (netd down / not mounted) is reported.
-fn cat(out: &mut impl Write, path: &str) -> i64 {
-    match File::open(path) {
-        Ok(mut f) => {
-            if io::copy(&mut f, out).is_err() {
-                eprintln!("netstat: {}: read error", path);
-                return 1;
-            }
-            0
-        }
+/// A file to stdout verbatim (the per-interface / per-protocol views are already
+/// cat-able). A missing /net (netd down / not mounted) is reported.
+fn cat(path: &str) -> i64 {
+    match ui::show(path) {
+        Ok(()) => 0,
         Err(e) => {
             eprintln!("netstat: {}: {}", path, e);
             1

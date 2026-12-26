@@ -718,10 +718,13 @@ exception, answering `InvalidArgument` for every failure; since 2026-10-07
 so a failed write-behind flush arrives as its own kind (`Io`, `Other(28)` for
 ENOSPC, `Other(4)` for a retryable EINTR) and an unopened fd as `BadHandle`.
 
-The one to watch: the formatting macros — the crate's `print!` family — swallow
-write errors by design, so a program whose output is optional does not fail
-spuriously. A program that must know whether its output landed has to use the
-write methods directly. This is documented at the macros and is easy to miss at
+The one to watch: the formatting macros — the crate's `print!` family — and `io::out`
+do not tell their caller of a write that fails, so a program whose output is
+optional does not fail spuriously. Since 2026-12-26 the first failure on fd 1 is
+kept, as C's stdio keeps `ferror`: `io::out_status(prog, status, failed)` is
+what a program whose output is its answer ends by (a gone reader is no failure),
+and `io::out_failed()` tells one that prints on and on to stop. What a program does
+not ask, nobody says; stderr's failures are kept nowhere. This is easy to miss at
 a call site, since the macro looks exactly like the one it is modelled on.
 
 Since H-4d-1 the family also writes each statement in a **single** write:

@@ -40,6 +40,7 @@ use crate::{t_read, t_write};
 use alloc_crate::string::String;
 use alloc_crate::vec::Vec;
 use core::cmp;
+use core::sync::atomic::{AtomicU8, Ordering};
 
 // =============================================================================
 // Read.
@@ -632,13 +633,50 @@ pub fn copy<R: Read + ?Sized, W: Write + ?Sized>(reader: &mut R, writer: &mut W)
     }
 }
 
-/// Best-effort write of all of `buf` to stdout (fd 1); errors swallowed.
-/// The unconditional-output workhorse for the coreutils -- a standalone run
-/// with an unwired fd 1 (G06) should not spuriously fail. Pairs with the
-/// `print!` / `println!` macros for the byte-slice (non-formatted) case.
+/// Write all of `buf` to stdout (fd 1). As with `print!` and `println!`, the
+/// caller is not told of a write that fails: the first one is kept, and a
+/// program whose output is its answer ends by [`out_status`], which says it.
 #[inline]
 pub fn out(buf: &[u8]) {
-    let _ = stdout().write_all(buf);
+    out_note(stdout().write_all(buf));
+}
+
+/// What the first failed write of `print!`, `println!` or [`out`] met.
+static OUT_KEPT: AtomicU8 = AtomicU8::new(OUT_FINE);
+const OUT_FINE: u8 = 0;
+const OUT_FAILED: u8 = 1;
+const OUT_READER_GONE: u8 = 2;
+
+#[doc(hidden)]
+pub fn out_note(r: Result<()>) {
+    if let Err(e) = r {
+        let met = if e == Error::BrokenPipe { OUT_READER_GONE } else { OUT_FAILED };
+        let _ = OUT_KEPT.compare_exchange(OUT_FINE, met, Ordering::Relaxed, Ordering::Relaxed);
+    }
+}
+
+/// True once a write of `print!`, `println!` or [`out`] has failed, a gone
+/// reader's too: a program that prints on and on stops there.
+#[must_use]
+pub fn out_failed() -> bool {
+    OUT_KEPT.load(Ordering::Relaxed) != OUT_FINE
+}
+
+/// The exit status of a program that prints with those: `status`, unless one of
+/// their writes failed for a reason other than the reader going away -- that is
+/// reported (`prog: write error`) and exits `failed`. As C's stdio keeps
+/// `ferror`, and a tool asks it once as it ends.
+#[must_use]
+pub fn out_status(prog: &str, status: i64, failed: i64) -> i64 {
+    let (status, say) = out_verdict(OUT_KEPT.load(Ordering::Relaxed), status, failed);
+    if say {
+        let _ = stderr().write_fmt(format_args!("{}: write error\n", prog));
+    }
+    status
+}
+
+fn out_verdict(met: u8, status: i64, failed: i64) -> (i64, bool) {
+    if met == OUT_FAILED { (failed, true) } else { (status, false) }
 }
 
 /// Best-effort write of all of `buf` to stderr (fd 2); errors swallowed.
@@ -1063,5 +1101,19 @@ mod tests {
         let mut fin = OutSink::new();
         fin.put(b"tail");
         assert_eq!(fin.finish("t", 0), 1);
+    }
+
+    #[test]
+    fn a_failed_print_is_the_programs_status() {
+        // Every write fails under the stubs, and not for want of a reader.
+        out(b"an answer\n");
+        assert!(out_failed());
+        assert_eq!(out_status("t", 0, 2), 2);
+        assert_eq!(out_verdict(OUT_FAILED, 1, 125), (125, true));
+        assert_eq!(out_verdict(OUT_FINE, 1, 2), (1, false));
+        assert_eq!(out_verdict(OUT_READER_GONE, 0, 2), (0, false));
+        // The first failure is the one that is kept.
+        out_note(Err(Error::BrokenPipe));
+        assert_eq!(OUT_KEPT.load(Ordering::Relaxed), OUT_FAILED);
     }
 }

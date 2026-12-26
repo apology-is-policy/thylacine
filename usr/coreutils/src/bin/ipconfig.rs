@@ -25,10 +25,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use coreutils::color::{self, ColorMode};
-use coreutils::palette;
+use coreutils::{palette, ui};
 use libthyla_rs::env::{self, Args};
-use libthyla_rs::fs::{File, OpenOptions};
-use libthyla_rs::io::{self, Write};
+use libthyla_rs::fs::OpenOptions;
+use libthyla_rs::io::Write;
 use libthyla_rs::{eprintln, println};
 
 const IPIFC_CTL: &str = "/net/ipifc/0/ctl";
@@ -37,7 +37,7 @@ const NDB: &str = "/net/ndb";
 
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
-    run(env::args())
+    libthyla_rs::io::out_status("ipconfig", run(env::args()), 1)
 }
 
 const USAGE: &str = "\
@@ -110,30 +110,21 @@ fn run(args: Args) -> i64 {
 fn show(on: bool) -> i64 {
     let emb = color::col(palette::EMBER, on);
     let rst = color::reset(on);
-    let mut out = io::stdout();
     let mut rc = 0;
 
     println!("{}interface{}", emb, rst);
-    rc |= cat(&mut out, IPIFC_STATUS, on);
+    rc |= cat(IPIFC_STATUS, on);
     println!("{}ndb{}", emb, rst);
-    rc |= cat(&mut out, NDB, on);
+    rc |= cat(NDB, on);
     rc
 }
 
-/// Stream a file to stdout verbatim. Errors use the EMBER prefix.
-fn cat(out: &mut impl Write, path: &str, on: bool) -> i64 {
-    let emb = color::col(palette::EMBER, on);
-    let rst = color::reset(on);
-    match File::open(path) {
-        Ok(mut f) => {
-            if io::copy(&mut f, out).is_err() {
-                eprintln!("{}ipconfig:{} {}: read error", emb, rst, path);
-                return 1;
-            }
-            0
-        }
+/// A file to stdout verbatim. Errors use the EMBER prefix.
+fn cat(path: &str, on: bool) -> i64 {
+    match ui::show(path) {
+        Ok(()) => 0,
         Err(e) => {
-            eprintln!("{}ipconfig:{} {}: {}", emb, rst, path, e);
+            eprintln!("{}ipconfig:{} {}: {}", color::col(palette::EMBER, on), color::reset(on), path, e);
             1
         }
     }

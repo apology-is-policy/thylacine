@@ -516,6 +516,11 @@ fn null_stdio(c: &mut Checker) {
 /// `name args` writing to /dev/full, where every write fails and not for want
 /// of a reader: it must say so (`name: write error...`) and exit 1.
 fn write_fails(c: &mut Checker, label: &str, name: &str, args: &[&str]) {
+    write_fails_with(c, label, name, args, 1)
+}
+
+/// The same for a tool whose exit 1 is a verdict or its command's: `want_code`.
+fn write_fails_with(c: &mut Checker, label: &str, name: &str, args: &[&str], want_code: i32) {
     let full = match OpenOptions::new().write(true).open("/dev/full") {
         Ok(f) => f,
         Err(e) => return c.fail(label, &format!("/dev/full: {}", e)),
@@ -525,8 +530,8 @@ fn write_fails(c: &mut Checker, label: &str, name: &str, args: &[&str]) {
     };
     let want = format!("{}: write error", name);
     match r.code {
-        Some(1) if r.err.starts_with(want.as_bytes()) => c.pass(label),
-        code => c.fail(label, &format!("got {} stderr {:?} (want code=1, {:?}...)", ended(code), said(&r.err), want)),
+        Some(got) if got == want_code && r.err.starts_with(want.as_bytes()) => c.pass(label),
+        code => c.fail(label, &format!("got {} stderr {:?} (want code={}, {:?}...)", ended(code), said(&r.err), want_code, want)),
     }
 }
 
@@ -748,6 +753,19 @@ pub extern "C" fn rs_main() -> i64 {
     write_fails(&mut c, "tail reports a banner it could not write", "tail", &["-n", "1", "/dev/null", "/dev/null"]);
     write_fails(&mut c, "ns reports raw text it could not write", "ns", &["--color=never"]);
     write_fails(&mut c, "echo reports a line it could not write", "echo", &["a", "b"]);
+    // The one-shot tools say it as they end, and so do the two producers.
+    const ANSWERS: [(&str, &[&str]); 11] = [
+        ("basename", &["/bin/ut"]), ("clear", &[]), ("date", &[]), ("dirname", &["/bin/ut"]), ("id", &[]), ("pwd", &[]),
+        ("uname", &["-a"]), ("which", &["/bin/ut"]), ("whoami", &[]), ("seq", &["3"]), ("yes", &[]),
+    ];
+    for (name, args) in ANSWERS {
+        write_fails(&mut c, &format!("{} reports an answer it could not write", name), name, args);
+    }
+    write_fails(&mut c, "a tool reports help it could not write", "sleep", &["--help"]);
+    write_fails_with(&mut c, "cmp reports a verdict it could not write", "cmp", &["/bin/version", "/bin/welcome"], 2);
+    write_fails_with(&mut c, "env reports variables it could not write", "env", &["A=1"], 125);
+    // A reader that has gone is no failure.
+    reader_gone_first(&mut c, "uname with no reader is silent", "uname", &["-a"], 0);
     null_stdio(&mut c);
 
     // --- LS-3c misc coreutils ---

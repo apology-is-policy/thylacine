@@ -24,6 +24,10 @@ Examples:
 
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
+    libthyla_rs::io::out_status("pwd", run(), 1)
+}
+
+fn run() -> i64 {
     if let Some(rc) = coreutils::usage::help_if_requested(libthyla_rs::env::args(), USAGE) {
         return rc;
     }
