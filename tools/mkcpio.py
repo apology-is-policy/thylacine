@@ -7,6 +7,7 @@
 # the standard Linux initramfs format.
 #
 # Usage: mkcpio.py <srcdir> <outfile> [--require <name>]...
+#        mkcpio.py --add <archive> <outfile> <name> <file>
 #
 # The tree under <srcdir> is walked in sorted pre-order, so each directory
 # is emitted before its contents and the archive's bytes are deterministic.
@@ -17,6 +18,12 @@
 # file's bytes). --require names a regular file the written archive must
 # hold; a miss deletes the archive and exits 1, so a staging slip fails the
 # build instead of booting an image without it.
+#
+# --add writes the archive once more with one member behind the others: <file>
+# as <name>, readable by its owner alone. It is how the key of a person's own
+# disk comes into the archive of a system that all people get (docs/
+# SYSTEM-DISK-DESIGN.md 7.2). The Mac app does the same to the byte
+# (macrunner/app/src/install.rs, whose test holds the two together).
 #
 # Each entry's mode preserves the SOURCE's permission bits (S_IFREG or
 # S_IFDIR | the low-9 rwx bits) so a chmod 0755 binary is marked
@@ -104,9 +111,13 @@ def collect(srcdir: str) -> list:
 def read_names(path: str) -> dict:
     """{name: mode} for every entry in the newc archive at path, parsed from
     the written bytes (the artifact, not the list it was built from)."""
-    names = {}
     with open(path, "rb") as f:
-        blob = f.read()
+        return parse(f.read())[0]
+
+
+def parse(blob: bytes) -> tuple:
+    """({name: mode} for every entry, where the trailer begins)"""
+    names = {}
     off = 0
     while off + 110 <= len(blob):
         if blob[off:off + 6] != b"070701":
@@ -116,15 +127,38 @@ def read_names(path: str) -> dict:
         namesize = int(blob[off + 94:off + 102], 16)
         name = blob[off + 110:off + 110 + namesize - 1].decode("utf-8")
         if name == "TRAILER!!!":
-            return names
+            return names, off
         names[name] = mode
         data_off = (off + 110 + namesize + 3) & ~3
         off = (data_off + filesize + 3) & ~3
     raise ValueError("no newc trailer")
 
 
+def add(archive: str, outpath: str, name: str, source: str) -> int:
+    with open(archive, "rb") as f:
+        blob = f.read()
+    with open(source, "rb") as f:
+        data = f.read()
+    names, end = parse(blob)
+    parent = os.path.dirname(name)
+    if name in names or parent and names.get(parent, 0) & 0o170000 != 0o040000:
+        print(f"error: {archive} has {name} already, or not its directory", file=sys.stderr)
+        return 1
+    with open(outpath, "wb") as out:
+        out.write(blob[:end])
+        emit_entry(out, name, data, 0o100400)
+        emit_trailer(out)
+    print(f"mkcpio: wrote {len(names) + 1} entries to {outpath}, {name} with them")
+    return 0
+
+
 def main() -> int:
     args = sys.argv[1:]
+    if args[:1] == ["--add"]:
+        if len(args) != 5:
+            print(f"usage: {sys.argv[0]} --add <archive> <outfile> <name> <file>", file=sys.stderr)
+            return 2
+        return add(*args[1:])
     required = []
     while "--require" in args:
         i = args.index("--require")

@@ -19,19 +19,19 @@ pub struct Guest {
     /// The system's files, for reading only. A guest of before they had a disk of their own has them in the pool.
     pub system: Option<PathBuf>,
     pub pool: PathBuf,
-    pub disk: PathBuf,
+    /// What the guest's own tests of its driver write to: a person's machine has none.
+    pub disk: Option<PathBuf>,
 }
 
 impl Guest {
-    /// The files where tools/build.sh leaves them in its build directory, and where a person's own
-    /// system has them (install).
+    /// The files where tools/build.sh leaves them in its build directory. A person's own are elsewhere (systems).
     pub fn in_dir(dir: &Path) -> Guest {
         Guest {
             kernel: dir.join("kernel/thylacine.bin"),
             ramfs: dir.join("ramfs.cpio"),
             system: Some(dir.join("fixtures/system.img")),
             pool: dir.join("fixtures/pool.img"),
-            disk: dir.join("disk.img"),
+            disk: Some(dir.join("disk.img")),
         }
     }
 
@@ -63,7 +63,7 @@ impl Guest {
             ramfs: file(named.ramfs)?,
             system: named.system.map(file).transpose()?,
             pool: file(named.pool)?,
-            disk: file(named.disk)?,
+            disk: named.disk.map(file).transpose()?,
         })
     }
 }
@@ -111,6 +111,7 @@ impl Machine {
     pub fn kind(&self) -> String {
         let mut guest = Guest::in_dir(Path::new(""));
         guest.system = guest.system.filter(|_| self.guest.system.is_some());
+        guest.disk = guest.disk.filter(|_| self.guest.disk.is_some());
         let named = Machine {
             guest,
             line: self.line.as_ref().map(|_| "line".into()),
@@ -135,8 +136,8 @@ impl Machine {
             let drive = format!("if=none,id=system0,format=raw,file={file},readonly=on");
             backends.push(("-drive", drive));
         }
+        backends.extend(g.disk.iter().map(|d| ("-drive", drive("disk0", d))));
         backends.extend([
-            ("-drive", drive("disk0", &g.disk)),
             // The Mac's own services listen for the Mac's programs; the guest's are none of them.
             ("-netdev", "user,id=net0,host-loopback=off".to_string()),
             ("-netdev", "user,id=net1,host-loopback=off".to_string()),
@@ -150,7 +151,7 @@ impl Machine {
         };
         let mut devices = vec![blk("pool0", POOL_SLOT)];
         devices.extend(g.system.iter().map(|_| blk("system0", SYSTEM_SLOT)));
-        devices.push(blk("disk0", DISK_SLOT));
+        devices.extend(g.disk.iter().map(|_| blk("disk0", DISK_SLOT)));
         let others = [
             "virtio-net-device,netdev=net0,mac=52:54:00:12:34:56",
             // No boot ROM: the guest is not booted over the network, and the helper carries none.
@@ -245,7 +246,7 @@ mod tests {
                 ramfs: "/g/ramfs".into(),
                 system: Some("/g/system, the only".into()),
                 pool: "/g/pool, the first".into(),
-                disk: "/g/disk".into(),
+                disk: Some("/g/disk".into()),
             },
             cpus: 4,
             memory_mib: 2048,
@@ -336,6 +337,21 @@ mod tests {
         assert_eq!(word(&args, "thylacine.pool-disk").as_deref(), Some("31"));
         assert_eq!(word(&args, "thylacine.system-disk"), None);
         assert_eq!(read_only(&args), [false, false]);
+        // A person's, without the disk of the driver's tests.
+        let mut m = machine();
+        m.guest.disk = None;
+        let args = m.argv();
+        assert_eq!(slots(&args), [on("pool0", "31"), on("system0", "8")]);
+        assert_eq!(read_only(&args), [false, true]);
+        assert_eq!(args.iter().filter(|a| a.contains("disk0")).count(), 0);
+        let blk = "thylacine.virtio-blk";
+        assert_eq!(
+            of(&args, "-append")[0]
+                .split(' ')
+                .filter(|w| *w == blk)
+                .count(),
+            2
+        );
     }
 
     #[test]
@@ -345,7 +361,8 @@ mod tests {
             fs::create_dir_all(dir.join(sub)).unwrap();
         }
         let all = Guest::in_dir(&dir);
-        for file in [&all.kernel, &all.ramfs, &all.pool, &all.disk] {
+        let disk = all.disk.as_ref().unwrap();
+        for file in [&all.kernel, &all.ramfs, &all.pool, disk] {
             assert!(Guest::of_build(&dir).is_err(), "{}", file.display());
             fs::write(file, "x").unwrap();
         }
@@ -406,6 +423,7 @@ mod tests {
         other(|m| m.line = None);
         other(|m| m.words.push("a.word".into()));
         other(|m| m.guest.system = None);
+        other(|m| m.guest.disk = None);
     }
 
     #[test]

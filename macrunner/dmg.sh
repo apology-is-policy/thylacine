@@ -17,7 +17,10 @@ OUT=$(cd "${THYLACINE_MACRUNNER_BUILD:-$REPO/build/macrunner}" && pwd -P)
 APP=$OUT/Thylacine.app
 [ -f "$OUT/.made-by-macrunner-helper-build" ] || die "$OUT is not bundle.sh's build directory"
 [ -f "$APP/Contents/Resources/guest/data" ] || die "no guest in $APP: bundle.sh --guest"
-[ -f "$APP/Contents/Resources/licences/The system/What the system is made of.txt" ] || die "the licences of what is in the system are not in $APP"
+[ -x "$APP/Contents/Helpers/stratum-mkfs" ] || die "no program that makes a person's disk in $APP"
+for terms in "The system/What the system is made of.txt" "The disk maker/What the disk maker is made of.txt"; do
+    [ -f "$APP/Contents/Resources/licences/$terms" ] || die "no licences of what is in it in $APP: $terms"
+done
 codesign --verify --deep --strict "$APP"
 [ -n "$developer" ] || python3 -B "$HERE/pack-guest.py" --check "$APP/Contents/Resources/guest" "$HOME" "$REPO"
 
