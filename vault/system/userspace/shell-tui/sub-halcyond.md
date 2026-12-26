@@ -235,8 +235,9 @@ for each pane (`Ask`: an offer, a resume or a size, or a terminal to open), and 
 pane that begins to wait (`drop_caches`: `GlyphSource::give_back`, then the heap's `trim` if there is room to touch it anew), read the
 account at 0, 10, 30, 70 ... 1270 ms (`EventRing::figures`), and ask again when there is room. After a first try it asks only when the account
 has taken less than at the last one or has more room, and once in a look. The looks begin again when the session's tiles, chrome and menus hold fewer pixels than before (`holds`,
-summed before the looks and before each wait, so no path that frees them has to say so). After the last look nothing runs. The user is told
-once, after 70 ms: "No memory for this tile's display; switch away and back to retry". The layout is read first, since
+summed before the looks and before each wait, so no path that frees them has to say so), and when the account's level falls. After the eighth
+there is one in two seconds while a tile waits; what may be given up, a terminal to open, is given up when the quick ones are over (`Relief::soon`). The user is told
+once, after 70 ms: "No memory for this tile's display; it returns when memory is free". The layout is read first, since
 nothing tells a tile without pixels that it was hidden.
 
 `Keep` is what the session keeps of its account's room: for its heap a byte for each pixel of the
@@ -245,6 +246,10 @@ charged to the same account at first touch, and a touch past the limit ends the 
 the dialog that closes it, a dialog a quarter of the heap's part, the bars and headers nothing (`Leaves`, [[sub-libhalcyon]]). `ChromeSet::pump` only notes the size a chrome surface is offered; `reconcile` takes it
 (`Tile::take_size`), since the layout says whether the pane shows a placard or a header now, and tries one there was no memory for again each time.
 `drop_caches` trims the heap only while the account has left what the surface it is called for leaves.
+
+**A warning comes first.** The session polls a watch on its account (`relief::Watch`) beside its other descriptors, behind the places' and before the
+undelivered input's. `News::Short` drops the caches with nobody refused yet, and `News::Eased` begins the quick looks of the tiles and of the chrome. A watch that
+cannot be read is dropped, since one that is polled and never read would spin the loop. A session that could not have one says so once and goes on.
 
 The chrome waits in a `Relief` of its own (`ChromeSet::waits`), beside the tiles': a pane's header and its tile can both be short. `ChromeSet::look`
 reads the account when it is time and says that the chrome is to be reconciled; `Relief::tried` then keeps apart a surface refused again at a look, which waits for more news, and one
@@ -287,6 +292,8 @@ against the last five. The three share `under-limit.tcl`. On the Pi, on whole bo
 F10 with 24 MiB left, needs a kernel whose pool is what is free (S29-543, corona/pool-free). All three passed there with that kernel,
 with the first's leg `placard` and the second's leg `dark`, which are red with the programs from before their cures. The third's 30 rounds left the session
 0 and 16 KiB more at rest in two runs, and what the kernel holds for it was the same to the KiB.
+Not run yet: the first's legs `short` (the caches go at a warning) and `given` (a tile has its pixels once another program ended), and the second's `dark` as it
+is now, where the picture comes by itself.
 
 ## Compositor gone: the console renderer re-attaches (December 15, M86 d)
 

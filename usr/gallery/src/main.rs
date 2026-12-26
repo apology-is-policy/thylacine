@@ -207,7 +207,7 @@ fn show(window: &mut Window, path: &str, title: &str, raster: &Raster) -> Result
                 }
             },
             Ok(Turn::Dark(TapError::NoRoom)) => {
-                eprintln!("gallery: no memory for its display; switch away and back to retry")
+                eprintln!("gallery: no memory for its display; it is shown when memory is free")
             }
             Ok(Turn::Dark(e)) => {
                 eprintln!("gallery: its display is unavailable ({:?}); switch away and back to retry", e)

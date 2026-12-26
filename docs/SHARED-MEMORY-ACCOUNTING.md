@@ -1281,10 +1281,7 @@ its nearest limit, and for a RAM class that meets none under what the pool has l
 `headroom` stays what it was, the room of the one class that `limiting` names. As with that figure,
 an ancestor beyond the nearest limit can be tighter (vote 65), and only a refusal tells the truth.
 
-### Owed
-
-The part of Halcyon's half that acts on a warning, through a watch. The part that acts on a
-refusal is section 19.
+Halcyon's half, which acts on a warning through a watch and on a refusal, is section 19.
 
 ## 19. MM-3b: Halcyon answers a refusal
 
@@ -1364,16 +1361,27 @@ pane is back at the one the client has, which a client does not acknowledge.
 **It looks for that eight times in 1.3 seconds,** at once, after 10 ms, and then after twice as long
 each time, since a buffer that was given back is counted as free only when its last holder lets go.
 The looks begin again whenever the session itself holds fewer pixels than before: a tile was hidden,
-closed or made smaller, a menu or a card closed, an empty pane's placard went. After the last look
-nothing runs. A look reads the account and asks for nothing.
+closed or made smaller, a menu or a card closed, an empty pane's placard went. A look reads the
+account and asks for nothing.
+
+**After those it looks once in two seconds, for as long as a tile waits.** Another program can give memory
+back, and a level does not tell of all of it: it has three steps, and on a machine with 1.5 GiB for programs it is CRITICAL
+from 48 MiB down until 72 are free again, while a tile needs 12. An account can also be NORMAL with less room than one
+tile takes. So what waits asks. That costs one query in two seconds while there is a dark tile on
+the screen, and nothing when there is none. A new terminal does not wait so long: it is given up with the quick looks.
+
+**A warning comes before a refusal.** The session holds a watch on its account (section 18). When the level
+rises, the caches go once, with nobody refused yet; when it falls, the quick looks begin again. Caches that went for a
+rise less than 10 seconds ago stay: what filled again so soon is in use, and dropping it gives nothing back. A refusal drops
+them all the same. A session whose account has no page left for a watch goes without one, and has the refusal and its own looks.
 
 **This also settles the order of a change of workspace.** The tile that comes may be asked for
 before the one that goes has been given back, and under a limit with room for one of them that was
 a refusal that stood until the user switched away and back.
 
 **The user is told once,** when a tile has waited 70 ms, so a picture that comes a moment late says
-nothing. The words name the way out that is left, to hide the tile and show it again, which makes
-the compositor offer anew. Of a tile that was hidden meanwhile nothing is said.
+nothing. The words say that it returns by itself. When its offer is over they name the way out that is left, to hide
+the tile and show it again, which makes the compositor offer anew. Of a tile that was hidden meanwhile nothing is said.
 
 **A new terminal waits in the same looks.** Nothing is started before it has its pixels: its pane
 stands empty, and when no look is left the user is told and the pane is closed, as before. The
@@ -1422,25 +1430,23 @@ its offer stands either way. A refused create says `NoRoom` when either end had 
 `Window` (`gallery` is the first). It leaves the account what a session's tile leaves. Its window is made at one pixel and
 comes to its pane's size with the first offer, so it needs no more than the pane does, at the start and when it
 returns to a compositor that was restarted. It holds no other pixels whose going would make it look again, so it looks at
-the account again also when the compositor speaks to it: a pane beside it that went gives memory back. A program that keeps its pixels while it is hidden,
+the account again also when the compositor speaks to it: a pane beside it that went gives memory back. It has the slow looks
+and no watch, since it has no caches to drop. A program that keeps its pixels while it is hidden,
 as every SDL program does, still takes the room of what is shown (S29-514).
 
 ### Owed
 
-- The warning. With a handle to poll, a level that rises drops the caches once, before anybody is
-  refused, and one that falls begins the looks again, so that memory given back by another program
-  of the session is seen without a tile being hidden.
 - What the session keeps for itself is reckoned, not measured. In a guest its test build says what the
   heap held before the caches went and after.
 - It is kept when pixels are asked for, and only then. What the session's heap grows by later, and what
   other programs of the account take, can still use the room up, and then whoever touches the next page
   is ended. A heap that is refused instead needs a way to ask for its pages before it touches them (S29-518).
-- The room is read from the class pixels are charged to. When an account further up is limited and another class
-  is the nearest to its end, the query does not say how near this one is there, and the room is read too large. A query
-  with the headroom of each class is ABI (S29-520). Until login sets limits nothing has two of them.
+- The room is the query's own figure for the class pixels are charged to (`room`, version 3). A second limit further
+  up than the nearest can be tighter, and only a refusal tells of it (section 18). Until login sets limits nothing has two of them.
 - The run in a guest: `ls-halcyon-relief.exp`, where `capacity-probe under` starts a session in an
   account of its own and narrows it. Nothing else can limit a session from outside login yet. It needs an image
-  with the Instrument profile. All eight legs passed on the Pi on 2026-12-26, on a whole boot. Each time a tile has its pixels after a refusal the session says what is left,
+  with the Instrument profile. Eight legs passed on the Pi on 2026-12-26, on a whole boot. Two came after that and have not run
+  yet: the caches go at a warning, and a tile has its pixels once another program has ended. Each time a tile has its pixels after a refusal the session says what is left,
   and the scenario holds it to the table.
 
 ## 20. MM-4: what each gate has

@@ -322,6 +322,11 @@ impl ChromeSet {
         self.waits.holds(bytes, now);
     }
 
+    /// Memory runs less short than it did.
+    pub fn eased(&mut self, now: u64) {
+        self.waits.eased(now);
+    }
+
     /// Whether the caches are to be dropped for one that begins to wait.
     pub fn take_caches(&mut self) -> bool {
         self.waits.take_caches()

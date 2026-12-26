@@ -29,8 +29,7 @@ transcript, including any inline images, remains in place.
 The viewer repaints when its surface is resized or shown again. While it is
 hidden, on another workspace for instance, it holds the image and no pixel
 buffers. If there is no memory for them when it is shown again, it says so in
-the shell it was started from and tries again as memory comes back. After about
-a second it stops trying: switch away and back to have it try once more.
+the shell it was started from, and shows the image as soon as there is.
 
 A small image is enlarged to fit; a large image is reduced. Scaling preserves
 the aspect ratio and uses nearest-neighbour sampling.

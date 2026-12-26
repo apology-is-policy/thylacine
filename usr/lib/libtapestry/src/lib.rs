@@ -66,8 +66,8 @@ use libhalcyon::fund::{funded_bytes, Figures, Keep, Leaves};
 use libthyla_rs::loom::{RegisteredBuffer, Ring, Sqe, ENTER_GETEVENTS, SETUP_SQPOLL};
 #[cfg(feature = "guest")]
 use libthyla_rs::{
-    account::{AccountQuery, ACCOUNT_SELF, CLASS_ALLOC},
-    t_account_query, t_close, t_open, t_read, t_voucher_close, t_voucher_create, t_weft_map, t_write, T_ORDWR,
+    account::ACCOUNT_SELF,
+    t_close, t_open, t_read, t_voucher_close, t_voucher_create, t_weft_map, t_write, T_ORDWR,
     T_OREAD, T_OWRITE, T_WALK_OPEN_FROM_ROOT,
 };
 
@@ -1778,12 +1778,7 @@ impl EventRing {
     /// What this program's account says of the memory for pixels, with nothing taken off for what is
     /// kept. No room when it cannot be asked.
     pub fn figures(&self) -> Figures {
-        let mut q = AccountQuery::default();
-        if t_account_query(&mut q) != 0 {
-            return Figures { taken: u64::MAX, room: 0 };
-        }
-        let c = &q.c[CLASS_ALLOC as usize];
-        Figures::new(c.used, c.reserved, c.limit, (q.limiting == CLASS_ALLOC).then_some(q.headroom))
+        relief::figures()
     }
 
     /// The room there has to be for the pixels of a `w` by `h` surface, with what they leave.

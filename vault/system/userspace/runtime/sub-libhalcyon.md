@@ -57,7 +57,7 @@ its own pixels (`table_bytes`, at most); a card a quarter of `own`; a bar nothin
 `what_asks_about_a_tile_is_no_larger_than_the_room_kept_for_it` holds the real dialog to `CARD`. A size that nobody can have saturates. Zero, another length, a sign or a second word names
 no voucher. Host tests: `a_weave_is_whole_pages_a_slot`, `a_word_is_read_as_it_was_written`,
 `another_form_names_no_voucher`, `an_account_pays_for_whole_blocks_and_a_rounded_last_one`,
-`the_room_is_the_nearer_of_the_limit_and_the_headroom`, `what_is_left_goes_with_what_the_surface_is`,
+`what_is_left_goes_with_what_the_surface_is`,
 `a_program_keeps_room_for_what_it_paints_and_for_a_card`, `a_table_maps_two_mib`; twenty-four planted faults, each red. In the guest
 `kaua-term-probe --storage` compares `funded_bytes` with what the kernel sets aside.
 

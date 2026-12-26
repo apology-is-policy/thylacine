@@ -82,7 +82,7 @@ now follow the system's memory is an open policy question (OPEN-BUGS). The succe
 raster and FWxFH the fitted size) -- printed only after a successful present, so
 it is the end-to-end witness the E2E keys on. Then an event loop: `TEV_KEY` ->
 `is_exit_key`; `TEV_CLOSE` -> exit; `Turn::Paint` -> a full repaint + present (`repaint`), after a new size, a redraw request or
-pixels that came back; `Turn::Dark` -> one line for the user, `no memory for its display; switch away and back to retry`. Only the
+pixels that came back; `Turn::Dark` -> one line for the user, `no memory for its display; it is shown when memory is free`. Only the
 raster is held while the window is hidden. A refused present is retried every 100 ms for
 31 s (`present_retrying`): the compositor's engine refuses work while it is stalled
 behind another client's GPU queue and revives when that work retires, and past its

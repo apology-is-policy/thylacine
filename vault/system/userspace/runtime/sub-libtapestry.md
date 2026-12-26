@@ -74,6 +74,14 @@ would have the kernel end the session at the next page it touches.
 A window holds no other pixels whose going would begin its looks again. So `Relief::came` begins them for every `CONFIGURE` that a waiting pane takes note of, also at the size
 it has: the compositor sends those when a pane beside it went. What the last try read stays, so another try needs news of the account.
 
+After its eight quick looks a pane that waits is looked for once in two seconds (`SLOW_PAUSE_NS`), as long as it waits: another program may give memory back, and
+nothing says so while the account's level stays the same. `deadline` is the next look of either kind, and `soon` the next quick one: an owner that gives up what cannot be had
+does so when that is None. `eased` begins the quick ones again for a word from outside.
+
+`relief::Watch` is a watch on the program's own account (`ACCOUNT_WATCH`, [[abi-memory-account]]), to be polled for reading. `news` reads it and has `Level` say what a change
+asks for: `Short` when the level rose, unless it said so less than 10 s ago (`AGAIN_NS`), and `Eased` when it fell. The session has one; `Window` has none, since it has no caches.
+`figures` is the query's room for the class pixels are charged to (version 3's `room`), and not worked out from its limit any more.
+
 `relief::Relief` (when to ask again for what was refused) and `offers::answer` (what an answer to an offer comes to) are halcyond's
 session's too, which has a pane for each tile ([[sub-halcyond]] says how it uses them). They came from there and are pure.
 Host tests: `relief::tests`, `offers::tests`, `window::tests`. `Window` itself ran as `gallery`'s in

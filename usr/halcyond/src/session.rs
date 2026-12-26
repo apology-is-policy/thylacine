@@ -48,7 +48,7 @@ use libthyla_rs::{
     t_getrandom, t_poll, t_read, t_write, TPollFd, T_MREPL, T_POLLHUP, T_POLLIN, T_POLLOUT,
 };
 use tapestry::offers;
-use tapestry::relief::{Answer, Relief};
+use tapestry::relief::{Answer, News, Relief, Watch};
 use tapestry::{
     DisplayInfo, EventRing, PresentWatch, Reattach, Surface, TapError, TEV_CLOSE, TEV_CONFIGURE,
     TEV_FOCUS, TEV_KEY, TEV_LAYOUT, TEV_PTR_BTN, TEV_PTR_MOVE, TEV_STORAGE,
@@ -2191,6 +2191,11 @@ pub fn run(home: Option<String>) -> i64 {
     let mut waiting_due: u64 = 0;
     // The panes whose pixels there was no memory for.
     let mut relief: Relief<Ask> = Relief::new();
+    // Says when the memory account runs short, and when it no longer does.
+    let mut watch = Watch::new();
+    if watch.is_none() {
+        say!("halcyond: no watch on the memory account");
+    }
     let mut dying: Vec<Dying> = Vec::new();
     // The session init child (H-4c: rio's `-i` idiom), spawned once after the
     // first present; reaped at the loop top; killed at logout.
@@ -2926,8 +2931,8 @@ pub fn run(home: Option<String>) -> i64 {
                 continue; // the next pass takes the death in
             }
             chrome_dirty |= chrome.look(|| ring.figures(), now);
-            if relief.deadline().is_none() {
-                // No look is left, and a terminal without a display is not opened.
+            if relief.soon().is_none() {
+                // The quick looks are over, and a terminal without a display is not opened.
                 for leaf in opening(&relief) {
                     relief.settled(leaf);
                     chrome_dirty = true;
@@ -3410,6 +3415,11 @@ pub fn run(home: Option<String>) -> i64 {
         if let Some(p) = places.as_ref() {
             p.push_fds(&mut fds);
         }
+        // The account's word that memory runs short or no longer does.
+        let watched = watch.as_ref().map(|w| {
+            fds.push(TPollFd { fd: w.poll_fd(), events: T_POLLIN, revents: 0 });
+            fds.len() - 1
+        });
         // Undelivered input wakes the loop when its pipe has room. Appended
         // AFTER the up entries, so the up_leaves[i] <-> fds[i + base] map holds;
         // capped at the kernel's set ceiling. A tile left OUT has nothing
@@ -3557,6 +3567,27 @@ pub fn run(home: Option<String>) -> i64 {
             say!("halcyond: session poll failed; exiting");
             logout = Some(1);
             break;
+        }
+        // (4b) Before anybody is refused the caches go, and what others gave back is
+        // looked for (SHARED-MEMORY-ACCOUNTING 19).
+        if let (Some(w), Some(_)) = (watch.as_mut(), watched.filter(|&i| fds[i].revents != 0)) {
+            let now = libthyla_rs::time::monotonic_ns();
+            match w.news(now) {
+                Ok(Some(News::Short)) => {
+                    #[cfg(feature = "test-mode")]
+                    say!("halcyond: memory runs short");
+                    drop_caches(&ring, &mut gs, Leaves::Most);
+                }
+                Ok(Some(News::Eased)) => {
+                    relief.eased(now);
+                    chrome.eased(now);
+                }
+                Ok(None) => {}
+                Err(rc) => {
+                    say!("halcyond: the watch on the memory account ended: {}", rc);
+                    watch = None;
+                }
+            }
         }
         for t in tiles.values_mut() {
             if t.exit.is_none() && !t.down.is_empty() {
@@ -3956,7 +3987,9 @@ fn restate_status(ring: &EventRing, leaf: u32, t: &SessionTile) {
 /// size. To be shown anew is what makes the compositor offer them again.
 fn no_pixels(why: &TapError) -> &'static str {
     match why {
-        TapError::NoRoom | TapError::Map => "No memory for this tile's display; switch away and back to retry",
+        // It is asked for again by itself; after the other two its offer is over.
+        TapError::NoRoom => "No memory for this tile's display; it returns when memory is free",
+        TapError::Map => "No memory for this tile's display; switch away and back to retry",
         _ => "Tile display unavailable; switch away and back to retry",
     }
 }

@@ -7,12 +7,20 @@
 
 use alloc::vec::Vec;
 use libhalcyon::fund::Figures;
+#[cfg(feature = "guest")]
+use libthyla_rs::{
+    account::{AccountQuery3, ACCOUNT_SELF, CLASS_ALLOC},
+    t_account_query3_of, t_account_watch, t_close,
+};
 
 /// The pause between the first two looks at the account; each after it is
 /// twice as long as the last.
 pub const FIRST_PAUSE_NS: u64 = 10_000_000;
 /// The looks after a refusal, or after pixels were given back: 1.27 s in all.
 pub const LOOKS: u32 = 8;
+/// The pause between two looks after those, for as long as a pane waits. A watch tells of a level
+/// that changed, and a level has three steps: within one, much can come back with no word of it.
+pub const SLOW_PAUSE_NS: u64 = 2_000_000_000;
 /// How long a tile waits before the user is told.
 pub const TELL_NS: u64 = 70_000_000;
 
@@ -157,8 +165,8 @@ impl<T: Copy> Relief<T> {
     /// The bytes of pixels the session holds now. Fewer than before is
     /// memory on its way back.
     pub fn holds(&mut self, bytes: u64, now: u64) {
-        if bytes < self.held && !self.wants.is_empty() {
-            self.look_again(now);
+        if bytes < self.held {
+            self.eased(now);
         }
         self.held = bytes;
     }
@@ -171,6 +179,19 @@ impl<T: Copy> Relief<T> {
     /// When to look at the account next, for the caller's wait.
     pub fn deadline(&self) -> Option<u64> {
         self.look_at
+    }
+
+    /// The same while the quick looks last. After them nothing is on its way back that the program
+    /// knows of, and what can be given up is.
+    pub fn soon(&self) -> Option<u64> {
+        self.look_at.filter(|_| self.looks < LOOKS)
+    }
+
+    /// Memory runs less short than it did, whoever gave some back.
+    pub fn eased(&mut self, now: u64) {
+        if !self.wants.is_empty() {
+            self.look_again(now);
+        }
     }
 
     pub fn due(&self, now: u64) -> bool {
@@ -191,9 +212,9 @@ impl<T: Copy> Relief<T> {
             return Some((w.pane, w.offer));
         }
         self.wants.iter_mut().for_each(|w| w.tried = false);
-        self.looks += 1;
-        self.look_at = (self.looks < LOOKS)
-            .then(|| now.saturating_add(FIRST_PAUSE_NS << (self.looks - 1)));
+        self.looks = (self.looks + 1).min(LOOKS);
+        let pause = if self.looks < LOOKS { FIRST_PAUSE_NS << (self.looks - 1) } else { SLOW_PAUSE_NS };
+        self.look_at = Some(now.saturating_add(pause));
         None
     }
 
@@ -211,6 +232,93 @@ impl<T: Copy> Relief<T> {
     }
 }
 
+/// What a change of the account's level asks of a program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum News {
+    /// Memory runs shorter: what can be made again goes, before anybody is refused.
+    Short,
+    /// It runs less short: who waits for some looks again.
+    Eased,
+}
+
+/// Caches that filled again within this time are in use, and dropping them gives nothing back.
+pub const AGAIN_NS: u64 = 10_000_000_000;
+
+/// The level of the account as the program last read it, NORMAL before the first time.
+#[derive(Debug, Default)]
+pub struct Level {
+    last: u32,
+    short: Option<u64>,
+}
+
+impl Level {
+    pub fn read(&mut self, level: u32, now: u64) -> Option<News> {
+        let was = core::mem::replace(&mut self.last, level);
+        if level < was {
+            return Some(News::Eased);
+        }
+        let again = self.short.is_none_or(|t| now.saturating_sub(t) >= AGAIN_NS);
+        (level > was && again).then(|| {
+            self.short = Some(now);
+            News::Short
+        })
+    }
+}
+
+/// A watch on the memory account of this program (SHARED-MEMORY-ACCOUNTING 18): ready when what the
+/// account reads has changed since the last `news`.
+#[cfg(feature = "guest")]
+pub struct Watch {
+    fd: i32,
+    incarnation: u64,
+    level: Level,
+}
+
+#[cfg(feature = "guest")]
+impl Watch {
+    /// None when the account has no page left for one. The program then learns of a shortage by a
+    /// refusal, and by its own looks.
+    pub fn new() -> Option<Watch> {
+        let mut incarnation = 0;
+        let fd = i32::try_from(t_account_watch(&mut incarnation)).ok().filter(|&fd| fd >= 0)?;
+        Some(Watch { fd, incarnation, level: Level::default() })
+    }
+
+    /// To be polled for reading.
+    pub fn poll_fd(&self) -> i32 {
+        self.fd
+    }
+
+    /// Reads the account, after which the watch is ready again with the next change. `Err` when it
+    /// cannot be read: it is of no more use.
+    pub fn news(&mut self, now: u64) -> Result<Option<News>, i64> {
+        let mut q = AccountQuery3::default();
+        match t_account_query3_of(self.fd, self.incarnation, &mut q) {
+            0 => Ok(self.level.read(q.q.q.level, now)),
+            rc => Err(rc),
+        }
+    }
+}
+
+#[cfg(feature = "guest")]
+impl Drop for Watch {
+    fn drop(&mut self) {
+        // SAFETY: the handle is this watch's own.
+        unsafe { t_close(self.fd as i64) };
+    }
+}
+
+/// What this program's account says of the memory for pixels. No room when it cannot be asked.
+#[cfg(feature = "guest")]
+pub(crate) fn figures() -> Figures {
+    let mut q = AccountQuery3::default();
+    if t_account_query3_of(ACCOUNT_SELF, 0, &mut q) != 0 {
+        return Figures { taken: u64::MAX, room: 0 };
+    }
+    let (c, room) = (&q.q.q.c[CLASS_ALLOC as usize], q.room[CLASS_ALLOC as usize]);
+    Figures { taken: c.used.saturating_add(c.reserved), room }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,7 +327,7 @@ mod tests {
     const LIMIT: u64 = 100;
 
     fn f(taken: u64) -> Figures {
-        Figures::new(taken, 0, LIMIT, None)
+        Figures { taken, room: LIMIT.saturating_sub(taken) }
     }
 
     /// One look as the session makes it: every pane asked for, with `taken`
@@ -283,17 +391,60 @@ mod tests {
     }
 
     #[test]
-    fn it_looks_eight_times_and_then_nothing_runs() {
+    fn it_looks_eight_times_and_then_once_in_two_seconds() {
         let mut r = Relief::new();
         r.refused(7, 'a', 30, 5 * MS);
         let mut at = Vec::new();
-        while let Some(t) = r.deadline() {
+        while let Some(t) = r.soon() {
             assert!(!r.due(t - 1) && r.due(t));
             at.push((t - 5 * MS) / MS);
             assert_eq!(look(&mut r, 90, t), []);
         }
         assert_eq!(at, [0, 10, 30, 70, 150, 310, 630, 1270]);
-        assert!(!r.due(u64::MAX));
+        for i in 1..5 {
+            let t = r.deadline().expect("it still waits");
+            assert_eq!(t, 5 * MS + 1270 * MS + i * SLOW_PAUSE_NS);
+            assert!(!r.due(t - 1) && r.soon().is_none());
+            assert_eq!(look(&mut r, 90, t), []);
+        }
+        r.settled(7);
+        assert_eq!(r.deadline(), None, "with nobody waiting nothing runs");
+    }
+
+    /// Another program of the account gives memory back, and nothing tells this one.
+    #[test]
+    fn what_comes_back_with_no_word_of_it_is_found() {
+        let mut r = Relief::new();
+        r.refused(7, 'a', 30, 0);
+        let mut now = 0;
+        while let Some(t) = r.soon() {
+            now = t;
+            assert_eq!(look(&mut r, 90, t), []);
+        }
+        now += SLOW_PAUSE_NS;
+        assert_eq!(look(&mut r, 60, now), [7]);
+        assert_eq!(look(&mut r, 60, now + SLOW_PAUSE_NS), [], "refused with nothing given back since");
+        assert!(r.soon().is_none(), "a slow look does not begin the quick ones");
+        r.eased(now + 9 * SLOW_PAUSE_NS);
+        assert_eq!(r.soon(), Some(now + 9 * SLOW_PAUSE_NS), "a word of it does");
+        r.settled(7);
+        r.eased(now + 10 * SLOW_PAUSE_NS);
+        assert_eq!(r.deadline(), None, "for one that waits");
+    }
+
+    #[test]
+    fn a_level_that_rises_drops_the_caches_and_one_that_falls_has_it_looked_again() {
+        let mut l = Level::default();
+        assert_eq!(l.read(0, 0), None, "the first read of an account that has room");
+        assert_eq!(l.read(1, 5), Some(News::Short));
+        assert_eq!(l.read(1, 6), None, "somebody was refused, and the level is as it was");
+        assert_eq!(l.read(2, 7), None, "the caches went a moment ago");
+        assert_eq!(l.read(1, 8), Some(News::Eased), "for a tile that needs little");
+        assert_eq!(l.read(0, 9), Some(News::Eased));
+        assert_eq!(l.read(2, 4 + AGAIN_NS), None);
+        assert_eq!(l.read(0, 4 + AGAIN_NS), Some(News::Eased));
+        assert_eq!(l.read(2, 5 + AGAIN_NS), Some(News::Short), "they have had time to fill");
+        assert_eq!(Level::default().read(2, 0), Some(News::Short), "a program that starts in a shortage");
     }
 
     #[test]
@@ -309,18 +460,18 @@ mod tests {
         let mut r = Relief::new();
         r.holds(80, 0);
         r.refused(7, 'a', 30, 0);
-        while let Some(t) = r.deadline() {
+        while let Some(t) = r.soon() {
             look(&mut r, 90, t);
         }
         r.holds(80, 9_000 * MS);
-        assert_eq!(r.deadline(), None, "no fewer than before");
+        assert_eq!(r.soon(), None, "no fewer than before");
         r.holds(81, 9_000 * MS);
-        assert_eq!(r.deadline(), None, "more than before");
+        assert_eq!(r.soon(), None, "more than before");
         r.holds(50, 9_001 * MS);
         assert_eq!(r.deadline(), Some(9_001 * MS));
         assert_eq!(look(&mut r, 60, 9_001 * MS), [7]);
         assert_eq!(r.deadline(), Some(9_011 * MS), "from the first pause");
-        while let Some(t) = r.deadline() {
+        while let Some(t) = r.soon() {
             look(&mut r, 90, t);
         }
         r.holds(0, 20_000 * MS);
@@ -361,7 +512,7 @@ mod tests {
         r.refused(1, 'c', 30, 0);
         r.keep(|_, offer| *offer != 'b');
         assert!(r.waiting().eq([(3, 'a'), (1, 'c')]));
-        while let Some(t) = r.deadline() {
+        while let Some(t) = r.soon() {
             look(&mut r, 90, t);
         }
         assert_eq!(r.waiting().count(), 2, "also when no look is left");
@@ -373,13 +524,13 @@ mod tests {
         r.refused(7, 'a', 30, 0);
         r.refused(8, 'b', 50, 0);
         assert_eq!(look(&mut r, 70, 0), [7]);
-        while let Some(t) = r.deadline() {
+        while let Some(t) = r.soon() {
             look(&mut r, 70, t);
         }
         let now = 5_000 * MS;
         r.needs(7, 30, now);
         r.needs(9, 10, now);
-        assert_eq!(r.deadline(), None, "the same size, and a pane that does not wait");
+        assert_eq!(r.soon(), None, "the same size, and a pane that does not wait");
         r.needs(7, 20, now);
         assert_eq!(r.deadline(), Some(now), "the looks begin again");
         assert_eq!(r.look(f(75), now), Some((7, 'a')), "with the offer that stands");
@@ -406,7 +557,7 @@ mod tests {
         r.refused(7, 'a', 30, 0);
         assert!(r.take_caches());
         assert!(!r.take_caches());
-        while let Some(t) = r.deadline() {
+        while let Some(t) = r.soon() {
             look(&mut r, 60, t);
             assert!(!r.take_caches(), "not at a look");
         }
@@ -459,7 +610,7 @@ mod tests {
     fn an_event_that_changes_nothing_has_the_account_looked_at_again() {
         let mut r = Relief::new();
         r.came(7, 'p', Answer::Refused(30), 0);
-        while let Some(t) = r.deadline() {
+        while let Some(t) = r.soon() {
             look(&mut r, 75, t);
         }
         // Another program's window went, and the compositor asks this one to draw itself anew.
@@ -482,7 +633,7 @@ mod tests {
         let (mut now, mut tries) = (0, 0);
         // Refused although there is room, which the figures do not explain.
         r.tried(7, (), Answer::Refused(30), false, now);
-        while let Some(t) = r.deadline() {
+        while let Some(t) = r.soon() {
             now = t;
             let mut looked = false;
             while r.due(now) && r.look(f(50), now).is_some() {
@@ -577,7 +728,7 @@ mod tests {
             let mut r = Relief::new();
             let (mut now, mut taken, mut held) = (0u64, 60 + rnd(41), 60u64);
             let mut above = LIMIT;
-            let says = |taken: u64, above: u64| Figures::new(taken, 0, LIMIT, Some(above));
+            let says = |taken: u64, above: u64| Figures { taken, room: LIMIT.saturating_sub(taken).min(above) };
             r.holds(held, now);
             // The need of each pane that waits, and what the account said at its last try.
             let mut last: [Option<(u64, Option<Figures>)>; 4] = [None; 4];
@@ -627,7 +778,7 @@ mod tests {
             r.holds(0, now);
             let free_at = now + rnd(600) * MS;
             let mut looks = 0;
-            while let Some(t) = r.deadline() {
+            while let Some(t) = r.soon() {
                 now = now.max(t);
                 looks += 1;
                 assert!(looks <= LOOKS);
@@ -656,7 +807,7 @@ mod tests {
         let mut r = Relief::new();
         r.refused(7, 'a', 30, 0);
         let mut told = None;
-        while let Some(t) = r.deadline() {
+        while let Some(t) = r.soon() {
             look(&mut r, 90, t);
             if r.tell(t).is_some() {
                 told = Some(t);

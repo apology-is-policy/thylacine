@@ -22,6 +22,18 @@ needed the operator.
 
 
 ---
+## 2026-12-26 (corona, 09:16Z-09:32Z): one tree, a checker that was too old, and a warning that is not enough
+
+Branch corona/pressure. Opus 5.6. Leda's landing candidate (e0e932931, with main c1155c8d4), corona/account-watch and corona/tty-eof are merged; 093178577 and ccc3f6e8e are the last two.
+
+**The stack check was red for nothing (S29-559).** 13,984 of 16,384 bytes on the Pi, 672 past the limit. The copy of `tools/check-kernel-stack.py` there was from before the merge with leda's long-loops, and one of its rules named a function that the merge had taken away. With the tree's own copy the same kernel stands at 13,056, with leda's newest rule too. The script that sends the kernel to the Pi sends the checker now.
+
+**Halcyon hears a warning.** The session polls a watch on its memory account: when the level rises its caches go, before anybody is refused, and when it falls it looks again for what waits. `Figures` takes the query's own room for pixels in place of one worked out from the limit (S29-520).
+
+**The design said that this would show a tile once another program gives memory back. It would not have.** A level has three steps. On a machine with 1.5 GiB for programs it is CRITICAL until 72 MiB are free, and a tile needs 12: thirty MiB can come back with no word of it. So what waits is also looked for once in two seconds, while it waits and only then. That replaced a rule that a scenario held as its control, that nobody tells a dark window of room, so the leg `dark` asserts the opposite now. The words to the user no longer send them away and back.
+
+**Checked:** 958 host tests in three crates; 64 planted faults in the waiting logic, each red; types for the guest. NOT RUN: a boot, the new legs `short` and `given`, and `dark` as it is now.
+
 ## 2026-12-26 (aux): the system's files on a disk of their own, and six tools that say what was lost
 
 The Mac runner arc, for the beta (vote M143), on main b6bd0bc69. Opus 5.6. The design first, then the build, joey, the harness and the Mac app; before them a change of Stratum's block device.

@@ -119,12 +119,14 @@ row holds at most four panes side by side.
 
 A hidden terminal keeps running and receiving output. Halcyon can release its
 pixel buffers while retaining its transcript, then repaint when it becomes
-visible. If there is no memory for that, Halcyon tries again by itself for
-about a second, and once more whenever it has closed or hidden something. If
-the status bar reports that there is no memory for a tile's display, or that
-the display is unavailable, the tile's program is still alive: close something,
-or switch away and back to retry. Text input is withheld until the tile has
-repainted.
+visible. If there is no memory for that, the status bar says so, and the tile
+returns by itself within about two seconds of there being enough: close
+something, or end a program, to make room. If the status bar asks you to switch
+away and back, do that to have it try again. The tile's program is alive all the
+while. Text input is withheld until the tile has repainted.
+
+When memory runs short, Halcyon gives up what it can draw again, such as its
+stored letter shapes, before anything is refused. Nothing changes on the screen.
 
 A new terminal is opened only if there is memory for its display. If none
 comes back within about a second, the status bar says so and the empty pane

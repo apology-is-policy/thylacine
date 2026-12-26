@@ -113,17 +113,6 @@ impl Leaves {
     }
 }
 
-impl Figures {
-    /// From an account query. `used`, `reserved` and `limit` are those of the class pixels are
-    /// charged to, `limit` all ones for none. `tightest` is the headroom the query names, when it is
-    /// that class's.
-    pub fn new(used: u64, reserved: u64, limit: u64, tightest: Option<u64>) -> Figures {
-        let taken = used.saturating_add(reserved);
-        let own = if limit == u64::MAX { u64::MAX } else { limit.saturating_sub(taken) };
-        Figures { taken, room: own.min(tightest.unwrap_or(u64::MAX)) }
-    }
-}
-
 /// Adds the word that names voucher `id` to a ctl line.
 pub fn push(line: &mut String, id: u64) {
     let _ = write!(line, " fund={id:016x}");
@@ -166,16 +155,6 @@ mod tests {
         assert_eq!(funded_bytes(1272, 701), (10 << 20) + (256 << 10));
         assert_eq!(funded_bytes(1272, 733), 11 << 20);
         assert!(funded_bytes(u32::MAX, u32::MAX) > 1 << 62);
-    }
-
-    #[test]
-    fn the_room_is_the_nearer_of_the_limit_and_the_headroom() {
-        assert_eq!(Figures::new(30, 20, 100, None), Figures { taken: 50, room: 50 });
-        assert_eq!(Figures::new(30, 20, 100, Some(7)), Figures { taken: 50, room: 7 });
-        assert_eq!(Figures::new(30, 20, 100, Some(70)), Figures { taken: 50, room: 50 });
-        assert_eq!(Figures::new(30, 20, u64::MAX, Some(70)), Figures { taken: 50, room: 70 });
-        assert_eq!(Figures::new(30, 20, u64::MAX, None), Figures { taken: 50, room: u64::MAX });
-        assert_eq!(Figures::new(90, 20, 100, None).room, 0, "past its limit");
     }
 
     #[test]
