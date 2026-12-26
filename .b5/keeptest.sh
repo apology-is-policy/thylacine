@@ -6,7 +6,7 @@ b=$1; here=$(cd "$(dirname "$0")" && pwd); mkdir "$2" || exit 1; d=$(cd "$2" && 
 trap '[ -z "$srv" ] || kill "$srv"; echo "KEEP END $red red"' EXIT
 say() { if [ "$1" = 0 ]; then echo "KEEP ok $2"; else echo "KEEP RED $2"; red=$((red+1)); fi; }
 mkdir "$d/www" "$d/home" "$d/cwd"; pages=$here; [ -f "$pages/keep.html" ] || pages=$here/..; cp "$pages/keep.html" "$pages/keepworker.js" "$pages/hold.html" "$here/sites.html" "$d/www/"; cd "$d/cwd" || exit 1
-KEEPLOG="$d/logs/lib/webkit/data/cookies/cookies.db-wal" python3 "$here/keepserve.py" "$d/www" 8731 8732 "$d/own.crt" > "$d/server.log" 2>&1 & srv=$!
+KEEPLOG="$d/logs/lib/webkit/kept/data/cookies/cookies.db-wal" python3 "$here/keepserve.py" "$d/www" 8731 8732 "$d/own.crt" > "$d/server.log" 2>&1 & srv=$!
 for _ in $(seq 100); do grep -q SERVING "$d/server.log" && break; sleep .1; done; grep -q SERVING "$d/server.log"; say $? "the server is up"
 u=http://127.0.0.1:8731/keep.html?served
 # The network's process may write for some seconds after the program has ended: nothing is looked at before it is gone.
@@ -33,13 +33,15 @@ beside private "keep: again"; ! grep -q 'is kept: ' "$d/private.out"; say $? "be
 beside second "keep: first" --keep; grep -q 'is kept: .*/lock: another browser holds it' "$d/second.out"; say $? "the second one says that it keeps nothing"
 run fourth "keep: again" env HOME="$d/home" "$b" --keep "$u" "$d/fourth.png" 640 480 60
 # A file that cannot be opened is not a broken one: it stays.
-cp -R "$d/home" "$d/shut"; c="$d/shut/lib/webkit/data/cookies/cookies.db"; was=$(cksum < "$c"); chmod 0 "$c"; env HOME="$d/shut" "$b" --keep "$u" "$d/shut.png" 640 480 60 > "$d/shut.out" 2>&1; gone shut; chmod 600 "$c"
+cp -R "$d/home" "$d/shut"; c="$d/shut/lib/webkit/kept/data/cookies/cookies.db"; was=$(cksum < "$c"); chmod 0 "$c"; env HOME="$d/shut" "$b" --keep "$u" "$d/shut.png" 640 480 60 > "$d/shut.out" 2>&1; gone shut; chmod 600 "$c"
 [ "$(cksum < "$c")" = "$was" ] && grep -q 'cookies of this session are not kept' "$d/shut.out"; say $? "cookies that cannot be read stay: $(grep -oE 'its title is ".*|The cookies of.*' "$d/shut.out" | tr '\n' ' ')"
 # Without --keep the session is a private one, and those keep no Blob in a database (webkit.org/b/156347); everything else is there.
+# A private browser that was killed (above) left its directory, and the next private one clears it away.
+left=$(ls -dA /tmp/WebKit-*/ 2> /dev/null | tr '\n' ' '); [ -n "$left" ]; say $? "the control: a killed private browser left $left"
 run passing "keep: blob was not written: Error preparing Blob/File data to be stored in object store" env HOME="$d/home" "$b" "$u" "$d/passing.png" 640 480 60
 run homeless "keep: first" env -u HOME "$b" --keep "$u" "$d/homeless.png" 640 480 60
 run homeless-again "keep: first" env -u HOME "$b" --keep "$u" "$d/homeless2.png" 640 480 60
-[ -s "$d/home/lib/webkit/data/cookies/cookies.db" ]; say $? "the cookies lie in lib/webkit/data/cookies/cookies.db"
+[ -s "$d/home/lib/webkit/kept/data/cookies/cookies.db" ]; say $? "the cookies lie in lib/webkit/kept/data/cookies/cookies.db"
 mkdir "$d/frames"; run frames "frames: one.localhost two.localhost" env HOME="$d/frames" "$b" --keep http://127.0.0.1:8731/frames "$d/frames.png" 320 240 60
 run frames-homeless "frames: one.localhost two.localhost" env -u HOME "$b" --keep http://127.0.0.1:8731/frames "$d/frames2.png" 320 240 60
 left=$(ls -dA /tmp/WebKit* /tmp/Blob* 2> /dev/null | tr '\n' ' '); [ -z "$left" ]; say $? "nothing is left in /tmp: $left"
@@ -58,7 +60,7 @@ mkdir "$d/named"; run named "saw: domain max-age path secure" env HOME="$d/named
 mkdir "$d/sockets"; run sockets "sockets: went script=kůň, then first=1 script=kůň second=žluť" env HOME="$d/sockets" "$b" --keep "$o/sockets" "$d/sockets.png" 320 240 60
 run turned "turned: plain" "$b" "$o/turn" "$d/turned.png" 320 240 60
 mkdir "$d/flood"; run flood "flood: done" env HOME="$d/flood" "$b" --keep "$o/flood" "$d/flood.png" 320 240 60
-n=$(python3 -c 'import sqlite3,sys; c=[r[0] for r in sqlite3.connect(sys.argv[1]).execute("SELECT name FROM Cookie")]; print(len(c), "f399" in c, "f0" in c)' "$d/flood/lib/webkit/data/cookies/cookies.db" 2>&1 | tail -n 1); [ "$n" = "180 True False" ]; say $? "of 400 cookies of one site the newest 180 stay: $n"
+n=$(python3 -c 'import sqlite3,sys; c=[r[0] for r in sqlite3.connect(sys.argv[1]).execute("SELECT name FROM Cookie")]; print(len(c), "f399" in c, "f0" in c)' "$d/flood/lib/webkit/kept/data/cookies/cookies.db" 2>&1 | tail -n 1); [ "$n" = "180 True False" ]; say $? "of 400 cookies of one site the newest 180 stay: $n"
 env HOME="$d/home" "$b" https://127.0.0.1:8732/keep.html "$d/unknown.png" 640 480 60 > "$d/unknown.out" 2>&1
 grep -q 'the page did not load: .' "$d/unknown.out" && [ ! -e "$d/unknown.png" ]; say $? "a certificate nobody vouches for is refused: $(grep -E 'did not load|title is' "$d/unknown.out" | head -n 1 | cut -c1-200)"
 if [ "${TRUST:-0}" = 1 ]; then # a throwaway machine: the certificate is vouched for from here on, and the names below lead here
@@ -67,14 +69,14 @@ if [ "${TRUST:-0}" = 1 ]; then # a throwaway machine: the certificate is vouched
     how() { run "$1" "how: $2" env HOME="$H" "$b" --keep "$3" "$d/$1.png" 320 240 60; }
     how hsts-before http http://strict.test:8731/how
     how hsts-set https "https://strict.test:8732/how?set"
-    [ -s "$H/lib/webkit/cache/HSTS/hsts.txt" ] || { find "$H" | sed "s#^$H#HSTS #"; cp -R "$H" "$H.why"; env HOME="$H.why" strace -f -s 200 -e trace=openat,mkdir,mkdirat,rename,renameat,renameat2,unlink,unlinkat,recvfrom,read -o "$d/hsts.strace" "$b" --keep "https://strict.test:8732/how?set" "$d/why.png" 320 240 60; grep -n "HSTS\|hsts" "$d/hsts.strace" | cut -c1-260 | head -n 30; }
+    [ -s "$H/lib/webkit/kept/cache/HSTS/hsts.txt" ] || { find "$H" | sed "s#^$H#HSTS #"; cp -R "$H" "$H.why"; env HOME="$H.why" strace -f -s 200 -e trace=openat,mkdir,mkdirat,rename,renameat,renameat2,unlink,unlinkat,recvfrom,read -o "$d/hsts.strace" "$b" --keep "https://strict.test:8732/how?set" "$d/why.png" 320 240 60; grep -n "HSTS\|hsts" "$d/hsts.strace" | cut -c1-260 | head -n 30; }
     how hsts-kept https http://strict.test:8732/how
     how hsts-below https http://www.strict.test:8732/how
     how hsts-other http http://other.test:8731/how
-    grep -q '^strict.test [0-9]* [0-9]* 1$' "$H/lib/webkit/cache/HSTS/hsts.txt"; say $? "the host stands in lib/webkit/cache/HSTS/hsts.txt"
+    grep -q '^strict.test [0-9]* [0-9]* 1$' "$H/lib/webkit/kept/cache/HSTS/hsts.txt"; say $? "the host stands in lib/webkit/kept/cache/HSTS/hsts.txt"
     how hsts-forget https "https://strict.test:8732/how?forget"
     how hsts-after http http://strict.test:8731/how
-    ends() { cut -d' ' -f2 "$H/lib/webkit/cache/HSTS/hsts.txt"; }
+    ends() { cut -d' ' -f2 "$H/lib/webkit/kept/cache/HSTS/hsts.txt"; }
     how hsts-short https "https://strict.test:8732/how?short"; was=$(ends); sleep 12
     how hsts-renewed https "https://strict.test:8732/how?short"; is=$(ends); [ "${is:-0}" -gt "${was:-0}" ]; say $? "a second visit moves the end of a short promise: $was, $is"
     how hsts-forgotten https "https://strict.test:8732/how?forget"
@@ -95,10 +97,10 @@ if [ "${TRUST:-0}" = 1 ]; then # a throwaway machine: the certificate is vouched
     run posted "posted: 2 times, a=1" env HOME="$H" "$b" --keep https://strict.test:8732/form "$d/posted.png" 320 240 60
     [ "$(grep -cE 'a load was called off|a form is sent again' "$d/posted.out")" = 2 ]; say $? "the cache alone was asked first, and the browser before the form went out again"
     run crowd "crowd: done" env HOME="$H" "$b" --keep "https://h0.strict.test:8732/crowd?0" "$d/crowd.png" 320 240 60
-    n=$(grep -c 'strict.test ' "$H/lib/webkit/cache/HSTS/hsts.txt"); [ "$n" = 64 ]; say $? "of one site's seventy hosts 64 are in the list: $n"
+    n=$(grep -c 'strict.test ' "$H/lib/webkit/kept/cache/HSTS/hsts.txt"); [ "$n" = 64 ]; say $? "of one site's seventy hosts 64 are in the list: $n"
     H="$d/part"; mkdir "$H"; how part-set https "https://strict.test:8732/how?set"
     run part "part: done" env HOME="$H" "$b" --keep "https://p0.part.strict.test:8732/part?0" "$d/part.png" 320 240 60
-    n=$(grep -c 'part.strict.test ' "$H/lib/webkit/cache/HSTS/hsts.txt"); grep -q '^strict.test ' "$H/lib/webkit/cache/HSTS/hsts.txt" && [ "$n" = 32 ]; say $? "seventy hosts below one name of a site leave the site's own promise alone: $n"
+    n=$(grep -c 'part.strict.test ' "$H/lib/webkit/kept/cache/HSTS/hsts.txt"); grep -q '^strict.test ' "$H/lib/webkit/kept/cache/HSTS/hsts.txt" && [ "$n" = 32 ]; say $? "seventy hosts below one name of a site leave the site's own promise alone: $n"
     mkdir "$d/logs"; run logs "logs: short" env HOME="$d/logs" "$b" --keep "https://strict.test:8732/logs?secure" "$d/logs.png" 320 240 60
 fi
 (cd "$d/home" && find . -type f | head -n 40 | tr '\n' '\0' | xargs -0 ls -la | cut -c1-160) > "$d/files.txt"
