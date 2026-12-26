@@ -1,0 +1,34 @@
+# THROWAWAY: not to land.
+name: webkit-ipc
+on:
+  push:
+    branches: ['try/**']
+jobs:
+  q:
+    name: ${{ matrix.k }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        k: [asan,plain]
+    steps:
+      - uses: actions/checkout@v4
+      - name: tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq clang-19 ninja-build libicu-dev libgtest-dev zstd > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
+      - name: work
+        env: { K: "${{ matrix.k }}", LANES: "1" }
+        run: |
+          export PATH=/usr/lib/llvm-19/bin:$PATH; mkdir w; zstd -dc .q/stage.tar.zst | tar -xf - -C w; d=$(echo "$PWD"/w/*); clang++ --version | head -n 1; nproc
+          kind=$K; case $K in faults*) kind=plain;; esac
+          t0=$(date +%s); python3 "$d/webkit-ipc.py" build "$d" $kind -j 4 > b.out 2>&1 || { grep -A6 'error' b.out | head -n 60; tail -n 20 b.out; exit 1; }; echo "=====BUILT $kind in $(( $(date +%s) - t0 )) s"; tail -n 2 b.out
+          case $K in
+          faults*) cat > only.py <<'PY'
+          import os, re, sys
+          sys.path.insert(0, ''); s = {}; import importlib.util as u
+          p = u.spec_from_file_location('w', sys.argv[1] + '/webkit-ipc.py'); m = u.module_from_spec(p); p.loader.exec_module(m)
+          n = int(os.environ['K'][6:]); print('^(' + '|'.join(re.escape(f[0]) for i, f in enumerate(m.faults()) if i % int(os.environ['LANES']) == n) + ')$')
+          PY
+            only=$(python3 only.py "$d"); python3 "$d/webkit-ipc.py" faults "$d" plain --only "$only" -j 4;;
+          *) python3 "$d/webkit-ipc.py" run "$d" $kind -j 4;;
+          esac
