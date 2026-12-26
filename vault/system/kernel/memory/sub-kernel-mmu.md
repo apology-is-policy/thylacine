@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md", "docs/PORTABILITY.md"]
 created: 2026-08-03
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -136,7 +136,7 @@ while a peer walks the same tables. #808 closed that by page-mapping the whole a
 zone at boot, at a cost of 0.2% of RAM and all of the direct map's TLB reach. Stacks now
 live in a range of their own, so neither the toggles nor the page map has a reason to
 exist. Since 2026-11-03 the zone keeps the blocks `build_page_tables` gave it, and only
-the image's 8 MiB, which carries the image's own permissions, is page-mapped
+the kernel's window, which carries the image's own permissions, is page-mapped
 (`directmap.stays_in_blocks`). The race went with the transition it needed.
 
 **Unmapping and the invalidate.** Clearing a user PTE is not enough; the stale
