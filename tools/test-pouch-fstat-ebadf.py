@@ -98,7 +98,9 @@ assert len(disp) == 7, disp
 stat = re.sub(r'\b__unused\b', '__unused_pad', bits('stat.h'))
 modes = re.findall(r'(?m)^#define S_IS?F?(?:MT|SOCK)\b.*$', read('include/sys/stat.h'))
 assert len(modes) == 3, modes
-(a.output/'linux-stat.h').write_text('#ifndef LINUX_STAT_H\n#define LINUX_STAT_H\n'+stat+'\n'.join(modes)+'\n#endif\n')
+# glibc's <fcntl.h> defines a struct stat and two of the modes of its own: musl's go by another name.
+undef = ''.join('#undef %s\n' % re.match(r'#define (\w+)', m)[1] for m in modes)
+(a.output/'linux-stat.h').write_text('#ifndef LINUX_STAT_H\n#define LINUX_STAT_H\n#define stat pouch_stat\n'+stat+undef+'\n'.join(modes)+'\n#endif\n')
 termios = read('include/termios.h')
 types = re.findall(r'(?m)^typedef unsigned (?:char|int) (?:cc_t|speed_t|tcflag_t);$|^#define NCCS \d+$', termios)
 assert len(types) == 4, types

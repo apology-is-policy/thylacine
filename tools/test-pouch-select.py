@@ -59,7 +59,8 @@ for f, s in sources.items():
         assert len(re.findall(rf'(?m)^int {name}\(', s)) == 1, f
         s = re.sub(rf'(?m)^int {name}\(', f'int pouch_{name}(', s).replace('clock_gettime(', 'harness_clock(')
     (a.output/Path(f).name).write_text(s)
-(a.output/'features.h').write_text('#define hidden\n')
+# glibc's own headers include <features.h> too, and find this one first.
+(a.output/'features.h').write_text('#if __has_include_next(<features.h>)\n#include_next <features.h>\n#endif\n#define hidden\n')
 (a.output/'_pouch_pair.h').write_text('#define POUCH_DEVCLASS_SRV 1\n#define SYS_thyla_fd_devclass 0\n')
 # The names that macOS gives other values are the system's here.
 (a.output/'syscall.h').write_text('''#ifndef HARNESS_SYSCALL_H
