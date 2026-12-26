@@ -1,0 +1,19 @@
+# THROWAWAY: not to land.
+name: look
+on:
+  push:
+    branches: ['try/**']
+jobs:
+  look:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          google-chrome --version; google-chrome --headless=new --no-sandbox --hide-scrollbars --window-size=1024,768 --screenshot="$PWD/out.png" "file://$PWD/.b5/page.html" > chrome.log 2>&1 || tail -n 5 chrome.log
+          r=0; python3 .b5/look.py out.png || r=$?; echo "LOOK rc $r"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: picture
+          path: out.png
+          retention-days: 3

@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>pagepaint</title>
+<style>
+body { margin: 0; background: #f4f6f1; color: #17231c; font: 18px/1.45 sans-serif; height: 700px; position: relative }
+.box { position: absolute; width: 100px; height: 60px }
+#css { left: 20px; top: 20px; background: #0a7f3c }
+#grad { left: 380px; top: 20px; background: linear-gradient(to right, #ff0000, #0000ff) }
+#round { left: 500px; top: 20px; background: #c03a2b; border-radius: 30px }
+#clear { left: 620px; top: 20px; background: rgba(0, 0, 0, .5) }
+main { position: absolute; left: 20px; top: 100px; width: 660px }
+h1 { font-size: 34px; margin: 0 }
+.row { display: flex; gap: 20px } .row > p { flex: 1 }
+table { border-collapse: collapse } td { border: 1px solid #17231c; padding: 4px 10px }
+</style></head><body>
+<div class="box" id="css"></div>
+<canvas class="box" id="canvas" width="100" height="60" style="left: 140px; top: 20px"></canvas>
+<svg class="box" style="left: 260px; top: 20px" viewBox="0 0 100 60"><rect width="100" height="60" fill="#e0a100"/><path d="M0 60L50 0L100 60Z" fill="#5a2ca0"/></svg>
+<div class="box" id="grad"></div><div class="box" id="round"></div><div class="box" id="clear"></div>
+<main>
+<h1>The filesystem is the OS</h1>
+<div class="row"><p>Plan 9's ideas were correct. The shell is sufficient as a user interface.</p>
+<p>P&#345;&iacute;li&scaron; &#382;lu&#357;ou&#269;k&yacute; k&#367;&#328; &uacute;p&#283;l &#271;&aacute;belsk&eacute; &oacute;dy. <b>Bold</b>, <i>italic</i>, <code>code</code>.</p></div>
+<table><tr><td>one</td><td>two</td><td id="cell"></td></tr></table>
+<p><button>A button</button> <input type="text" value="a text field"> <input type="checkbox" checked> <input type="radio" checked>
+<select><option>a choice</option></select> <progress value=".6"></progress></p>
+<img id="picture" width="100" height="60" alt="no picture">
+<div id="wide"></div>
+</main>
+<script>
+const draw = document.getElementById('canvas').getContext('2d');
+draw.fillStyle = '#1f6fd0'; draw.fillRect(0, 0, 100, 60);
+draw.strokeStyle = '#ffffff'; draw.lineWidth = 4; draw.beginPath(); draw.arc(50, 30, 20, 0, Math.PI * 2); draw.stroke();
+document.getElementById('cell').textContent = [3, 1, 2].sort().map(n => n * n).join(' ');
+const made = document.createElement('div'); made.className = 'box'; made.style.cssText = 'left: 740px; top: 20px; background: #008b8b'; document.body.append(made);
+document.getElementById('picture').src = document.getElementById('canvas').toDataURL('image/png');
+</script></body></html>
