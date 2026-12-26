@@ -3096,6 +3096,24 @@ bool proc_peer_snapshot_by_stripes(u64 stripes, caps_t *caps_out,
                                    bool *renderer_out, int *pid_out,
                                    bool *console_owner_out);
 
+// proc_child_snapshot_by_stripes — the same facts, of a living direct child of the
+// ALIVE Proc that carries `parent_stripes`, named by the child's pid (corvus's grant to
+// a process that cannot ask for itself, CORVUS-DESIGN.md 5.7). The parent, the child and
+// every field are read in one walk under g_proc_table_lock, and only values leave it.
+// False, with *out untouched: no such parent, no child of that pid in the parent's own
+// list, or one that is not ALIVE.
+struct proc_child_facts {
+    u64    stripes;            // the child's own tag, never the parent's
+    caps_t caps;
+    u32    principal_id;
+    u32    primary_gid;
+    bool   renderer;
+    bool   console_owner;
+    bool   console_attached;
+};
+bool proc_child_snapshot_by_stripes(u64 parent_stripes, int child_pid,
+                                    struct proc_child_facts *out);
+
 // =============================================================================
 // A-1a: identity mutation (the single audited write site).
 // =============================================================================

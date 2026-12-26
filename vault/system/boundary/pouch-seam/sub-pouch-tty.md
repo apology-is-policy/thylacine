@@ -166,6 +166,9 @@ Every termios or winsize op is an open + read/write + close of a ctl
 file — a few RPCs, on a path nothing hot uses. The stdio tty probe runs
 once per stream lifetime.
 
+The read, the write and the close are raw calls: `ioctl` is no cancellation point, and
+the probe runs with the stream's lock held (0088, [[sub-pouch-thread]]).
+
 ## Prosecution
 
 - The `S_ISCHR`-then-flag gate order, and the disjointness of bit 40

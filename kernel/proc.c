@@ -1284,8 +1284,9 @@ static void proc_reparent_children(struct Proc *p) {
         // interleaved byte-for-byte with tapestryd's posture line on another
         // CPU (`ttaappeessttrryydd`, thyla-pi). name[] is always NUL-terminated
         // (proc_set_name) and "" on a never-exec'd Proc.
+        u8 bytes[CONS_DIAG_LINE_MAX];
         struct cons_diag_line dl;
-        cons_diag_line_init(&dl);
+        cons_diag_line_init(&dl, bytes, sizeof(bytes));
         cons_diag_line_puts(&dl, "proc: orphan pid=");
         cons_diag_line_putdec(&dl, (u64)c->pid);
         cons_diag_line_puts(&dl, " name=\"");
@@ -2254,6 +2255,7 @@ static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
             ct->note_saved_elr    = t->note_saved_elr;
             ct->note_saved_spsr   = t->note_saved_spsr;
             ct->note_saved_mask   = t->note_saved_mask;
+            ct->note_break        = t->note_break & NOTE_BREAK_SAVED;
             for (u32 i = 0; i < sizeof(ct->note_saved_fp); i++)
                 ct->note_saved_fp[i] = t->note_saved_fp[i];
             for (u32 i = 0; i < sizeof(ct->note_handling_name); i++)
@@ -3049,8 +3051,9 @@ static bool proc_console_sak_from(struct Proc *seat, u64 generation) {
     // kernel and what it decided (tools/interactive: the BREAK lever). Outside
     // the lock -- the emitter takes the TX ring lock and needs nothing of the
     // table.
+    u8 bytes[CONS_DIAG_LINE_MAX];
     struct cons_diag_line l;
-    cons_diag_line_init(&l);
+    cons_diag_line_init(&l, bytes, sizeof(bytes));
     cons_diag_line_puts(&l, "cons: SAK (");
     cons_diag_line_puts(&l, why);
     cons_diag_line_puts(&l, ")\n");
@@ -4023,10 +4026,9 @@ static struct Thread *caught_pick(struct Proc *p, u32 fam, struct Thread *poster
 }
 
 // Make a designee take its note: wake it if it is blocked in an unwinding wait,
-// else kick it, so a thread running at EL0 takes an IRQ into its tail. Until a
-// table governs the Proc, a wait of that kind rides the note out and the first
-// row's re-read is what ends it, so a wake here would be for nothing. Caller
-// holds x->wait_lock.
+// else kick it, so a thread running at EL0 takes an IRQ into its tail. Only a
+// Proc that a table governs has waits of that kind (thread_caught_wait_kind).
+// Caller holds x->wait_lock.
 static void caught_rouse_locked(struct Thread *x) {
     if (caught_waits(x, CAUGHT_WAIT_UNWINDS) && notes_table_governs(x->proc)) {
         struct Rendez *r = x->rendez_blocked_on;
@@ -4265,10 +4267,14 @@ u64 proc_stripes(const struct Proc *p) {
     return p->stripes;
 }
 
-// proc_for_each context for proc_peer_snapshot_by_stripes: match an ALIVE
-// Proc by its stripes tag and snapshot the fields a /srv peer query needs.
+// proc_for_each context for proc_peer_snapshot_by_stripes and
+// proc_child_snapshot_by_stripes: match an ALIVE Proc by its stripes tag and
+// snapshot the fields a /srv peer query needs, of that Proc or of one child.
 struct peer_snapshot_ctx {
     u64    stripes;       // IN  — the tag to match
+    int    child_pid;     // IN  — 0: the matched Proc; else its child of that pid
+    u64    taken;         // OUT — the stripes of the Proc the fields are of
+    bool   console;       // OUT — that Proc is console-attached now
     caps_t caps;          // OUT — the matched Proc's live caps
     u32    principal_id;  // OUT — A-1a: the peer's durable identity
     u32    primary_gid;   // OUT — A-1a: the peer's primary group
@@ -4278,35 +4284,50 @@ struct peer_snapshot_ctx {
     bool   found;         // OUT — set once an ALIVE Proc matched
 };
 
+// PRECONDITION: g_proc_table_lock held, and `p` is ALIVE under it.
+static void peer_snapshot_take(struct Proc *p, struct peer_snapshot_ctx *c) {
+    // caps read ATOMICALLY (RW-5 F2): proc_become_legate is a cross-thread
+    // writer of p->caps since A-4a (it does not hold g_proc_table_lock), so
+    // even under this locked walk a plain load is C11-racy vs the legate OR.
+    c->caps         = __atomic_load_n(&p->caps, __ATOMIC_ACQUIRE);
+    c->principal_id = p->principal_id;
+    c->primary_gid  = p->primary_gid;
+    // cfg-3: the renderer-role compare rides the SAME g_proc_table_lock
+    // the claim/release/compare discipline writes the pointer under
+    // (proc_for_each holds it across the walk) — a match implies a live
+    // holder; compare-only, never a deref.
+    c->renderer     = (g_console_renderer == p);
+    // N-3a-3 (NOCTURNE.md 6.8): does the matched peer's session OWN the
+    // console (the person at the keyboard)? Compare-only, under the SAME
+    // g_proc_table_lock proc_for_each holds -- exactly the renderer pattern
+    // and console_session_match's own discipline: read the owner's sid (0 if
+    // no owner, e.g. post-SAK -> fail-closed) vs the peer's, never a deref.
+    c->console_owner = console_session_match(
+        g_console_owner ? g_console_owner->sid : 0u, p->sid);
+    // V-4a-0b: the pid rides the SAME alive-gated snapshot as caps +
+    // identity, so a dead/reaped peer fail-closes to 0 -- never a stale
+    // pid a server could resolve against a REUSED table entry.
+    c->pid          = p->pid;
+    c->taken        = p->stripes;
+    c->console      = proc_is_console_attached(p);
+    c->found        = true;
+}
+
 static int peer_snapshot_cb(struct Proc *p, void *arg) {
     struct peer_snapshot_ctx *c = arg;
-    if (p->state == PROC_STATE_ALIVE && p->stripes == c->stripes) {
-        // caps read ATOMICALLY (RW-5 F2): proc_become_legate is a cross-thread
-        // writer of p->caps since A-4a (it does not hold g_proc_table_lock), so
-        // even under this locked walk a plain load is C11-racy vs the legate OR.
-        c->caps         = __atomic_load_n(&p->caps, __ATOMIC_ACQUIRE);
-        c->principal_id = p->principal_id;
-        c->primary_gid  = p->primary_gid;
-        // cfg-3: the renderer-role compare rides the SAME g_proc_table_lock
-        // the claim/release/compare discipline writes the pointer under
-        // (proc_for_each holds it across the walk) — a match implies a live
-        // holder; compare-only, never a deref.
-        c->renderer     = (g_console_renderer == p);
-        // N-3a-3 (NOCTURNE.md 6.8): does the matched peer's session OWN the
-        // console (the person at the keyboard)? Compare-only, under the SAME
-        // g_proc_table_lock proc_for_each holds -- exactly the renderer pattern
-        // and console_session_match's own discipline: read the owner's sid (0 if
-        // no owner, e.g. post-SAK -> fail-closed) vs the peer's, never a deref.
-        c->console_owner = console_session_match(
-            g_console_owner ? g_console_owner->sid : 0u, p->sid);
-        // V-4a-0b: the pid rides the SAME alive-gated snapshot as caps +
-        // identity, so a dead/reaped peer fail-closes to 0 -- never a stale
-        // pid a server could resolve against a REUSED table entry.
-        c->pid          = p->pid;
-        c->found        = true;
+    if (p->state != PROC_STATE_ALIVE || p->stripes != c->stripes) return 0;
+    if (c->child_pid == 0) {
+        peer_snapshot_take(p, c);
         return 1;                 // first match wins — stop the walk
     }
-    return 0;
+    // Its own list, under the lock that every link and unlink of it takes:
+    // a grandchild, a sibling and a child it was given away from are not in it.
+    for (struct Proc *q = p->children; q; q = q->sibling) {
+        if (q->pid != c->child_pid) continue;
+        if (q->state == PROC_STATE_ALIVE) peer_snapshot_take(q, c);
+        break;
+    }
+    return 1;
 }
 
 bool proc_peer_snapshot_by_stripes(u64 stripes, caps_t *caps_out,
@@ -4338,6 +4359,27 @@ bool proc_peer_snapshot_by_stripes(u64 stripes, caps_t *caps_out,
     if (renderer_out)    *renderer_out    = ctx.renderer;
     if (pid_out)         *pid_out         = ctx.pid;
     if (console_owner_out) *console_owner_out = ctx.console_owner;
+    return true;
+}
+
+bool proc_child_snapshot_by_stripes(u64 parent_stripes, int child_pid,
+                                    struct proc_child_facts *out) {
+    if (parent_stripes == 0 || child_pid <= 0 || !out) return false;
+
+    struct peer_snapshot_ctx ctx = { .stripes      = parent_stripes,
+                                     .child_pid    = child_pid,
+                                     .principal_id = PRINCIPAL_NONE,
+                                     .primary_gid  = GID_NONE,
+                                     .found        = false };
+    proc_for_each(peer_snapshot_cb, &ctx);
+    if (!ctx.found) return false;
+    out->stripes          = ctx.taken;
+    out->caps             = ctx.caps;
+    out->principal_id     = ctx.principal_id;
+    out->primary_gid      = ctx.primary_gid;
+    out->renderer         = ctx.renderer;
+    out->console_owner    = ctx.console_owner;
+    out->console_attached = ctx.console;
     return true;
 }
 
@@ -5360,8 +5402,9 @@ void proc_fault_terminate(const char *name, uintptr_t faulting_addr) {
     // was also invisible to the framebuffer console (#76). The cons_diag_line
     // API fixes both, keeps this file's emits on one sanctioned path, and lands
     // the line as ONE push (ARCH 23.5.2 "UNIT ATOMICITY").
+    u8 bytes[CONS_DIAG_LINE_MAX];
     struct cons_diag_line dl;
-    cons_diag_line_init(&dl);
+    cons_diag_line_init(&dl, bytes, sizeof(bytes));
     cons_diag_line_puts(&dl, "user fault: pid=");
     cons_diag_line_putdec(&dl, (u64)p->pid);
     cons_diag_line_puts(&dl, " reason=\"");

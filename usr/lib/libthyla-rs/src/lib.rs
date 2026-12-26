@@ -216,6 +216,7 @@ pub const T_SYS_WATERHOLE: u64        = 143;
 pub const T_SYS_OFFER: u64            = 144;
 pub const T_SYS_CLAIM: u64            = 145;
 pub const T_SYS_VECTOR_IO: u64        = 146;
+pub const T_SYS_SRV_PEER_CHILD: u64   = 147;
 pub const T_SYS_BURROW_MAP_FILE: u64  = 126;
 /// SYS_BURROW_MAP_FILE: the file's own memory, which only a waterhole has.
 pub const T_BURROW_MAP_SHARED: u64    = 2;
@@ -993,11 +994,13 @@ pub const T_POSTNOTE_SELF_PID: i64   = 0;
 
 // SYS_NOTED arg values — terminate a running note handler. Reserved for
 // the async-handler path (libc-compat opt-in); libthyla-rs's t::notes
-// wraps the fd-shaped path at v1.0 and does not surface NCONT / NDFLT
+// wraps the fd-shaped path at v1.0 and does not surface them
 // directly. Constants are provided for callers that want to drive the
 // handler path manually (kernel/syscall.c::sys_noted_handler).
 pub const T_NOTED_NCONT: u64         = 0;
 pub const T_NOTED_NDFLT: u64         = 1;
+// As NCONT, and the resumed code's next system call does not wait: EINTR at once.
+pub const T_NOTED_NINTR: u64         = 2;
 
 // TNoteRecord — userspace ABI of one entry read from the SYS_NOTE_OPEN
 // fd. devnotes_read copies one of these per read() call. Mirrors
@@ -2691,6 +2694,29 @@ pub unsafe fn t_srv_peer(connection_handle: i64, out: *mut TSrvPeerInfo) -> i64 
         inlateout("x0") x0,
         in("x1") out as u64,
         in("x8") T_SYS_SRV_PEER,
+        options(nostack)
+    );
+    x0
+}
+
+// t_srv_peer_child — the same record, of a living direct child of the
+// connection's peer, named by the pid the peer knows it by. For the service's
+// poster only. `stripes` is the child's; `console` says whether the child is
+// console-attached now.
+//
+// Returns 0, or -EBADF (no connection of a service this process posted),
+// -ESRCH (no such living child, or the peer is gone), -EINVAL, -EFAULT.
+//
+// Safety: `out` must point to a writable TSrvPeerInfo.
+#[inline(always)]
+pub unsafe fn t_srv_peer_child(connection_handle: i64, child_pid: u32, out: *mut TSrvPeerInfo) -> i64 {
+    let mut x0: i64 = connection_handle;
+    asm!(
+        svc!(),
+        inlateout("x0") x0,
+        in("x1") child_pid as u64,
+        in("x2") out as u64,
+        in("x8") T_SYS_SRV_PEER_CHILD,
         options(nostack)
     );
     x0
@@ -4592,6 +4618,8 @@ pub const T_HANDLE_DUP_LOWEST: u64 = 2;
 /// `t_handle_dup_to` only, without `T_HANDLE_DUP_LOWEST`: the source number is
 /// free afterwards.
 pub const T_HANDLE_MOVE: u64 = 4;
+/// `t_handle_dup_to_expected` sets it: replace the named file or nothing.
+pub const T_HANDLE_EXPECT: u64 = 8;
 /// `t_handle_flags_get`'s open-file status beside bit0 (kernel SYS_HANDLE_STATUS_*).
 pub const T_HANDLE_STATUS_OMODE_SHIFT: u64 = 8;
 pub const T_HANDLE_STATUS_OMODE_MASK: u64 = 0x300;
@@ -4617,6 +4645,14 @@ pub unsafe fn t_handle_dup_to(source: i64, target: i64, flags: u64) -> i64 {
     let mut x0 = source as u64;
     asm!(svc!(), inout("x0") x0, in("x1") target as u64, in("x2") flags,
          in("x8") T_SYS_HANDLE_DUP_TO, options(nostack));
+    x0 as i64
+}
+/// The same, when `target` names the file (`devno`, `qid_path`) that fstat told: a target
+/// that is free by now or names another file is `-T_E_STALE`, and nothing has changed.
+pub unsafe fn t_handle_dup_to_expected(source: i64, target: i64, flags: u64, devno: u64, qid_path: u64) -> i64 {
+    let mut x0 = source as u64;
+    asm!(svc!(), inout("x0") x0, in("x1") target as u64, in("x2") flags | T_HANDLE_EXPECT,
+         in("x3") devno, in("x4") qid_path, in("x8") T_SYS_HANDLE_DUP_TO, options(nostack));
     x0 as i64
 }
 pub const T_SYS_GETPPID: u64 = 132;
