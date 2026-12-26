@@ -320,6 +320,8 @@ void test_long_loops_copy_of_a_file(void) {
 
 void test_long_loops_exec(void) {
     static const struct ll_case c = { ll_exec, true };
+    // The case empties the cache of what any test left in it, and that is not its own to count.
+    (void)image_cache_evict_idle_for_test();
     const char *err = ll_judge(&c);
     TEST_ASSERT(err == NULL, err);
 }
