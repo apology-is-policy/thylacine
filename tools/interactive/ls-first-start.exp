@@ -3,8 +3,12 @@
 # (docs/FIRST-START.md). Needs an image baked with FIRST_START=y
 # (tools/build.sh kernel --config people).
 #
-#   boot 1  no login is offered: /bin/founding asks. Answers that will not do are asked for
-#           again. The phrase is shown, and the power is cut before a word of it was given.
+#   boot 1  the pool has nothing in it, and joey fills it. No login is offered: /bin/founding
+#           asks. Answers that will not do are asked for again. A setting of the console is
+#           changed, for which the pool has no file yet. The phrase is shown, and the power is
+#           cut before a word of it was given.
+#   again   the disk is made to look as if that start had been cut while joey filled it: the next
+#           one goes on with that, and asks. The setting is there.
 #   between them the disk gets what a founding that broke off leaves, as files that nobody may
 #           read. None of them may stop a founding, or a start after it.
 #   boot 2  it asks again, with another phrase. A wrong word shows the phrase once more. When
@@ -17,7 +21,9 @@
 #           a shell that may write to a file of the system's; with LS_FS_KEY set to nothing the
 #           owner went without one, and `imperium` says that they may not. The phrase that was
 #           shown opens the account again under a new passphrase, and the old one does not.
-#   boot 5  the table of users is gone from the disk: the start ends, and nobody is asked to be
+#   boot 5  the disk of the system with an owner is made to look like one that joey did not finish:
+#           it fills it again, and nobody is asked to be the owner. The file is there.
+#   boot 6  the table of users is gone from the disk: the start ends, and nobody is asked to be
 #           the owner.
 
 set ::env(THYLACINE_ACCEL) hvf
@@ -37,24 +43,31 @@ set KEY [expr {[info exists ::env(LS_FS_KEY)] ? $::env(LS_FS_KEY) : "a key of it
 set cut [expr {[info exists ::env(LS_FS_CUT_MS)] ? $::env(LS_FS_CUT_MS) : 0}]
 
 # What comes first after the start: the questions (1) or a login (0). The login's prompt is
-# left for lc_login: it is looked at and not taken.
-proc asked {phase} {
+# left for lc_login: it is looked at and not taken. `pool` is how joey has to have found the pool,
+# if it was one to fill.
+proc asked {phase {pool ""}} {
     global lc_boot_timeout timeout
     set timeout $lc_boot_timeout
     set first ""
+    set filled ""
     expect {
+        -re {joey: the pool was ([a-z ]+) and has now what a first start needs OK} {
+            set filled $expect_out(1,string)
+            exp_continue
+        }
         -ex "This system has no owner yet." { set first founding }
         -re {EXTINCTION:}                   { lc_extinction_fail "extinction before the questions ($phase)" }
         -notransfer -ex "Thylacine login: " { set first login }
         timeout                             { lc_fail "neither the questions nor a login within ${lc_boot_timeout}s ($phase)" }
         eof                                 { lc_fail "qemu exited before the questions ($phase)" }
     }
-    lc_step "the start offers: $first ($phase)"
+    if {$filled ne $pool} { lc_fail "joey found the pool \"$filled\" where it is \"$pool\" ($phase)" }
+    lc_step "the start offers: $first, and the pool was one to fill: \"$filled\" ($phase)"
     return [expr {$first eq "founding"}]
 }
 
-proc must_ask {phase} {
-    if {![asked $phase]} { lc_fail "a login is offered on a system without an owner ($phase)" }
+proc must_ask {phase {pool ""}} {
+    if {![asked $phase $pool]} { lc_fail "a login is offered on a system without an owner ($phase)" }
 }
 
 proc answer {prompt text what} {
@@ -132,10 +145,29 @@ proc must_stand_left {phase} {
     lc_fail "the questions are not on the screen ($phase)"
 }
 
+# The console's own panel: the next theme. Its ground is on the screen at once, and aurora saves with it.
+proc another_theme {phase} {
+    foreach chord {f10 right esc} {
+        if {[catch {exec $::lc_repo/tools/qmp-sendtext.sh -s [lc_qmp_sock] -k $chord} err]} { lc_fail "the key $chord: $err ($phase)" }
+        after 700
+    }
+    set ppm [file rootname [lc_pool]].ppm
+    for {set i 0} {$i < 20} {incr i} {
+        file delete -force $ppm
+        if {![catch {
+            exec $::lc_repo/tools/screendump.sh -s [lc_qmp_sock] -P $ppm
+            exec python3 $::lc_repo/tools/ppm-colorfrac.py $ppm F1EAE0 0.3 1
+        }]} { lc_step "the console has another theme ($phase)"; return }
+        after 500
+    }
+    lc_fail "the console keeps its theme ($phase)"
+}
+
 # ---------- boot 1 ----------
 lc_boot
-must_ask "boot 1"
+must_ask "boot 1" "empty"
 must_stand_left "boot 1"
+another_theme "boot 1"
 answer "name: " "ada lovelace" "a name"
 lc_expect "no blanks and no accents" "a name with a blank is refused"
 answer "name: " "system" "a name again"
@@ -159,8 +191,22 @@ set first [lc_read_phrase "boot 1"]
 lc_cut_power "boot 1"
 lc_pass "ls-first-start: a system without an owner asks for one, and says why an answer will not do"
 
-# ---------- boot 2 ----------
+# ---------- boot 1, again ----------
 set left [file rootname [lc_pool]].left
+lc_disk "the setting that was changed" "read /lib/aurora/config $left"
+set f [open $left r]; set config [read $f]; close $f
+if {![regexp -line {^theme parchment$} $config]} { lc_fail "the console's setting is not on the disk: $config" }
+lc_pass "ls-first-start: a setting of the console is saved in a pool that had no file for it"
+close [open $left w]
+lc_disk "the first start was cut while it filled the pool" "write /being-made $left" "rm /thylacine-version" "rm /var/lib/corvus/unfounded"
+lc_boot
+must_ask "boot 1, again" "not finished"
+lc_cut_power "boot 1, again"
+set lies [lc_disk "what the pool has at its top" "ls /"]
+if {[regexp {\mbeing-made\M} $lies] || ![regexp {\mthylacine-version\M} $lies]} { lc_fail "the pool is not filled: $lies" }
+lc_pass "ls-first-start: a pool that was not filled to the end is, at the next start"
+
+# ---------- boot 2 ----------
 set f [open $left w]; puts $f "no content of corvus's"; close $f
 set more {}
 foreach f {identity.db clearance.db system-wrap system-recovery-wrap} {
@@ -263,11 +309,22 @@ lc_cut_power "boot 4"
 lc_pass "ls-first-start: a copied system gets its owner, once"
 
 # ---------- boot 5 ----------
+close [open $left w]
+lc_disk "a system with an owner looks like one that joey did not finish" "write /being-made $left"
+file delete $left
+lc_boot
+if {[asked "boot 5" "not finished"]} { lc_fail "a system with an owner is given away" }
+lc_login $NAME $NEW
+lc_run_expect "cat /home/$NAME/first" $KEPT
+lc_cut_power "boot 5"
+lc_pass "ls-first-start: a system with an owner gets no other one, whatever its disk looks like"
+
+# ---------- boot 6 ----------
 lc_disk "the table of users is gone from a system with an owner" "rm /var/lib/corvus/identity.db"
 lc_boot
-lc_start_says {FATAL identity\.db load failed} {Thylacine login: |This system has no owner yet\.} "boot 5"
-lc_start_says {corvus did not post /srv/corvus} {Thylacine login: |This system has no owner yet\.} "boot 5"
-lc_cut_power "boot 5"
+lc_start_says {FATAL identity\.db load failed} {Thylacine login: |This system has no owner yet\.} "boot 6"
+lc_start_says {corvus did not post /srv/corvus} {Thylacine login: |This system has no owner yet\.} "boot 6"
+lc_cut_power "boot 6"
 set lies [lc_disk "what corvus has after that start" "ls /var/lib/corvus"]
 if {![regexp {\mfounded\M} $lies]} { lc_fail "the founded system's mark is not on the disk: $lies" }
 if {[regexp {\midentity\.db\M} $lies]} { lc_fail "the start made a table of users: $lies" }

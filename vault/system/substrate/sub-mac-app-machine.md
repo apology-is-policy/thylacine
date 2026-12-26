@@ -9,6 +9,11 @@ code:
   - macrunner/app/src/record.rs
   - macrunner/app/src/private.rs
   - macrunner/app/src/install.rs
+  - macrunner/app/src/systems.rs
+  - macrunner/app/src/archive.rs
+  - macrunner/app/src/clone.rs
+  - macrunner/app/src/flush.rs
+  - macrunner/app/src/asks.rs
   - macrunner/app/src/saved.rs
   - macrunner/app/src/seal.rs
   - macrunner/app/src/updates.rs
@@ -19,7 +24,9 @@ code:
   - macrunner/app/test/service.sh
   - macrunner/app/test/service.c
   - macrunner/bundle.sh
+  - macrunner/disk-maker.sh
   - macrunner/pack-guest.py
+  - macrunner/app/test/pack.py
   - macrunner/dmg.sh
   - macrunner/release.sh
   - macrunner/updates/feed.py
@@ -108,7 +115,7 @@ validated-by: [gate-mac-app-boot, gate-mac-app-helper, prose]
 locks: []
 hazards: []
 abis: []
-design: ["docs/MAC-RUNNER.md"]
+design: ["docs/MAC-RUNNER.md", "docs/SYSTEM-DISK-DESIGN.md"]
 created: 2026-12-23
 updated: 2026-12-26
 ---
@@ -158,33 +165,61 @@ command line, where the person's own system comes from, and what is done when ei
   images come from `Guest::of_build`, the build directory's by their real paths. With `gl` the graphics
   device is `virtio-gpu-gl-pci` and the display has `gl=es`, and nothing else differs; the guest is told
   the same device. `test/machine.py` holds that machine to `run-vm.sh`'s too (`THYLACINE_GPU_DEV`).
-- **`install::own(dir)`** is a person's own system: `Home`, the directory (Application Support's, or
-  `--home`'s) with its lock, and a `Template` when there is no system in it yet. `Home::install`
-  makes `system/` from the template: the kernel, the ramfs, the disk and the pool where
-  `Guest::in_dir` looks for them. It is there whole or not at all, and only if the bytes have the sum that
-  the manifest names. A second app is told that Thylacine is running already. `Home::folders` is where the
-  window keeps what the person shares ([[sub-macrunner-app]]). What a run left that was cut short while it made
-  a system (`system.new`) goes at the next start.
+- **`systems::own(dir)`** gives `Home`, the directory of a person's systems (Application Support's, or
+  `--home`'s) with its lock, and a `Template` when there is no system in it yet. A second app is told that
+  Thylacine is running already. `Home::folders` is where the window keeps what the person shares
+  ([[sub-macrunner-app]]). What a run left that was cut short (`system.new`, `system.gone`, `versions/new`,
+  `versions/gone`) goes at the next start.
+- **A version is everybody's and a system is one person's** (`docs/SYSTEM-DISK-DESIGN.md` 7.1). `versions/<sum>/` has the
+  kernel, the archive and the disk with the system's files, unpacked once from the bundle, and `made-from`; nobody writes
+  there after that. `system/` has `pool.img`, `pool.key`, the archive with that key in it, and the page `version`
+  (`About`), which names the version and has what else the app knows of the system. A line in a page that this app does
+  not know is kept (`rest`). `Home::guest` puts the paths of the two together, and `Home::starts` is called before every machine: it makes the
+  archive if it is not there, removes those of other versions, and writes that a machine has started.
+- **A person's disk is made on their Mac** (vote M148). `Home::install` runs `Contents/Helpers/stratum-mkfs`, which draws
+  the key and makes a pool of 64 GB in appearance with nothing in it; joey fills it at the first start
+  ([[sub-stratum-boot]]). Its cipher is `xchacha20-siv` (vote M152): a way back leaves two copies of the disk that
+  both write under one key, where a nonce comes twice, and AEGIS-256 would give away what they hold to whoever can copy
+  the folder. `archive::with_key` clones the version's archive, takes off the member that says that it ends, and writes
+  `bin/system.key` and that one again. `tools/mkcpio.py --add` does the same to the byte, and a test holds the two together.
 - **More than one system** (vote M142). `system` is the one that the machine starts from, and `system.<n>` are
-  those beside it. `Origin` is what each says of itself in `made-from`: the app's version, the sum of the guest it
-  came from, and by the file's time when. `Home::add` makes one from the template under the lowest free number;
-  `Home::take(n)` has the two directories trade names in one step of the file system, after a look that the other
-  one has its four files. So `system` is never missing and nothing here removes a system. If the disk does not
-  confirm the trade, they trade back: an error means that nothing has changed. `whole` and `room` say what would
-  refuse a change, and the window asks them before it asks the person, whose guest is shut down for it. In the window
-  (`main.rs`) the menu System offers this version's guest if no system has its sum, and each that is kept.
+  those beside it. `Home::add` makes an empty one under the lowest free number; `Home::take(n)` has the two directories trade
+  names in one step of the file system, after a look that the other one has its files. So `system` is never
+  missing. If the disk does not confirm the trade, they trade back: an error means that nothing has changed. `whole` and `room`
+  say what would refuse a change, and the window asks them before it asks the person, whose guest is shut down for it.
   `Leaving::Changing(to)` is a guest that shuts down for that: when it has ended, for whatever reason, `change_now`
-  makes and takes, and the machine is started again in the same window. A Quit in between makes it `Asked`, and
+  does what `to` says, and the machine is started again in the same window. A Quit in between makes it `Asked`, and
   the system stays. What fails is told as a machine that stopped is, with Restart, which starts the old one.
+- **An update** (`Home::update`, votes M149, M150) is one rename of the page. Before it the new version is unpacked and the
+  system is copied to `system.<n>`: clones of its disk and key, and its page with `copy <word>`. The page that takes the old one's
+  place names the new version, and that copy in `before <n> <word>`. After it the copy from before the last update goes, and
+  every version that no system names (`prune`; if one page cannot be read, all versions stay). `over` names a copy that has to go,
+  before it is made, so one that a cut update left is found (`settle`). `tidy` does both, when the app starts and after an update, whatever became of that. Numbers are used again and words are not: the app removes by itself only a
+  directory whose page has the word. `is_due` is asked at each start (`Boot::due`), and `go` in `main.rs` updates only when no machine
+  waits that was put away. An error leaves the system as it was, which starts, and the person is told. Whether the disk makes clones is asked
+  of the key first (`can_copy`): a version would be unpacked at each start otherwise.
+- **What has a name is whole.** Every name that says so is given by `flush::named`: what is in it was written out before, and the directory is after
+  it. Under test that function looks whether each file was, as it is now, and `flush::step` is where a test kills the app or has the disk refuse.
+- **A version is a good one once a guest has asked a person for something.** login and founding write a line each to
+  the log for that ([[sub-founding]], [[sub-stratum-session]]), `asks::Listener` finds it in the console's bytes, and `Home::has_offered` writes
+  `offered yes`. With `offered no` at a start and a copy to go back to, the person is asked before the machine starts (`goes_back`). A
+  version that never got there is nothing to go back to, so a newer one makes no copy of it: the one from before both stays.
+- **The way back** (`Home::go_back`) is the trade with the copy. Before it the copy's page gets `declined <sum>`, a line for each:
+  the version that was left is not due any more, until the person asks for it (`accept`), nor is the one that this app brings, if it is another. It is the copy still until `starts` takes
+  `copy` out of its page, before a machine starts with it: an app that is killed in between has lost no way back. `Home::remove(n)` renames a system to `system.gone`
+  and then deletes it. `frees` is what that gives back, by the bytes that no clone shares (`clone::alone`).
 - **The packed guest** (`Contents/Resources/guest`, `pack-guest.py`): `manifest`, text, is
-  `thylacine guest 1`, then for each of the four files `file <name> <size> <runs>` and as many lines
-  `run <offset> <length>`, in order and apart, then `end <bytes> <SHA-256 of data>`; `data` is the runs' bytes one
-  after another. What is in no run is zero. The app takes a manifest whole or not at all. `for` beside them
+  `thylacine guest 2`, `build <number>`, the app's `CFBundleVersion`, by which the app knows which of two versions is the older; then for
+  each of the three files `file <name> <size> <runs>` and as many lines `run <offset> <length>`, in order and apart, then
+  `end <bytes> <SHA-256 of data>`; `data` is the runs' bytes one after another. What is in no run is zero. The app takes a
+  manifest whole or not at all, and a version is there only if the bytes had that sum. The three are the kernel, the ramfs and the disk with the system's files: no pool is in it, and
+  a ramfs with a `bin/system.key` is refused, whoever it is for. `for` beside them
   says whom the guest is for, `people` or `a developer`. `pack-guest.py --check`, which `dmg.sh` runs, lets
   only the first through; a guest that says nothing is refused too. Without `--developer` only an image
   without an owner is packed ([[sub-founding]]), and it is then for people. The kernel, the ramfs
-  and the pool can be of three builds, so each says it for itself: `pool-contents` for the pool (`owner=none`,
-  an empty `not-for-people=`, `builder-paths=none`, `test-secrets=none` and `people-list=kept`), if the key beside it is that bake's, and a file `.for` beside the kernel and the ramfs, with
+  and the disk can be of three builds, so each says it for itself: `pool-contents` for the disk (`owner=none`,
+  an empty `not-for-people=`, `builder-paths=none`, `test-secrets=none` and `people-list=kept`), if it names the disk's own version
+  (`system-disk=`), and a file `.for` beside the kernel and the ramfs, with
   the digest of what it is said of (`bc_say_whom`, [[sub-substrate-build]]). The ramfs may hold neither the public password
   nor the words of the test levers, and no file that `tools/people-image.list` does not let in: `pack-guest.py` asks
   `people-image.py archive` of the ramfs, and `--check` asks it of the one that it unpacks from `data`.
@@ -196,6 +231,7 @@ command line, where the person's own system comes from, and what is done when ei
   `record::Logs` has the names: an app holds a lock in the directory for as long as it is there, and
   one that is started beside it writes `<name>-2.log`. The descriptor is read on
   when the file fails, and the file is tried again: QEMU waits for whoever reads a guest's console.
+  Its last argument hears each piece on that thread, before the file has it.
   `last_words` waits a moment for the source's end and gives its last line that is not blank, unless
   it is older than 30 s: such a line is not about this end. `Logs::open` cannot fail. A lock another
   user holds the file of is a number that is taken, and a file system without locks has plain names.
@@ -231,10 +267,11 @@ command line, where the person's own system comes from, and what is done when ei
   and `Saving::keep` gives the page its name, if the disks are still what they were at `whole`. `Place::load`
   refuses a state that is not `Belongs`: the
   helper's program by its SHA-256, the Mac's processor, `Machine::kind` (the arguments without paths),
-  the pool and the disk by size and times. Its refusal says which it is: `No::Never`, and the state is thrown away
+  the pool and the disk with the system's files by size and times. Its refusal says which it is: `No::Never`, and the state is thrown away
   with a notice, or `No::Now` (a locked keychain, a file that cannot be read now, a helper that ended while it read:
-  `Loading::failed`; the disk with the system's files not there, though the page has its mark), and the person is asked while the
-  state stays (`starts_all_the_same`). Where the system could not start from the beginning either (`Place::could_start`), that is no way they are offered. `Loading::used` takes page and state away before the machine runs.
+  `Loading::failed`; the disk with the system's files not there, though the page has its mark; its version's kernel or archive gone, `Boot::is_there`), and the person is asked while the
+  state stays (`starts_all_the_same`). Where the system could not start from the beginning either, that is no way they are offered. It could where
+  all that is gone is files of its version and this app brings the same one (`Home::mends`). `Loading::used` takes page and state away before the machine runs.
   Two types have the compiler hold the order: `saved::Free`, without which no machine runs (`Input::Run`), comes
   only from a page that is gone or never was (`Boot::free`); `helper::Ended`, without which no page is named, only from
   `Helper::end`: the app has let go of the machine for good. What becomes of a machine when its window is closed
@@ -257,11 +294,13 @@ command line, where the person's own system comes from, and what is done when ei
   toolchain or the script changed, and all after it. **`macrunner/bundle.sh`** adds the app, and with
   `--guest` a packed guest; without `--developer` it takes only one for people, and names what is wrong
   with another: a pool and a ramfs of two bakes, the public passwords of
-  `DEV_ACCOUNTS`. **`macrunner/licences.py`** puts the app's
+  `DEV_ACCOUNTS`. **`macrunner/disk-maker.sh`** builds `stratum-mkfs` for the bundle, for macOS 15.0, with the libsodium of
+  `third_party/` in it, and has it make a disk once. `bundle.sh` refuses it beside a guest whose file server is of another
+  commit of Stratum. **`macrunner/licences.py`** puts the app's
   licence and those of the crates linked into it in the bundle, and fails on one that has no text. With `--system` it
   does that for the guest, into `licences/The system`: every `in` of `tools/people-image.list` is a program of `usr/`,
   whose crates cargo names, or stands in its table `PARTS`; a font that a crate of ours includes from `third_party/`,
-  and each module in the `vendor/` of gopls and Ambush, is taken with its text. DOSBox-X says in its sources
+  and each module in the `vendor/` of gopls and Ambush, is taken with its text. `--disk-maker` does it for `stratum-mkfs` and what is linked into it. DOSBox-X says in its sources
   whose they are, file by file, so what each says at its beginning is collected. Six crates were published
   without their text; `macrunner/licences/` keeps it, from their repositories.
   **`macrunner/dmg.sh`** makes the disk image, refuses a guest
@@ -444,11 +483,15 @@ glib is a dylib in the service's own `Contents/Frameworks` (LGPL: whoever has th
 in its place); the rest is in the program. The prefix compiled in is `/var/empty/thylacine-vmm`:
 glib and QEMU look there for modules and configuration, and only root can put anything in it.
 
-**The first run** writes some 440 MB on a thread of its own while a small window has a bar.
-`system.new` is the name until all of it is on the disk (`F_FULLFSYNC` for each file and directory)
-and the rename to `system` is what makes it a system. A `system.new` that is found is a run that was
-cut short; it is removed and made again. A bundle has the guest packed because its signature covers
-every byte a file appears to have, holes too.
+**What is new is made under another name.** The first run writes some 440 MB on a thread of its own while a small window
+has a bar. A version is `versions/new`, and a system `system.new`, until all of it is on the disk (`F_FULLFSYNC` for each file and
+directory), and the rename makes it one. A page is written beside the old one and takes its name. What is removed gets another
+name first, in one step. So whatever is found under a name of its own is whole. The host tests end the app before each of these
+steps (`step`), in a first run, an update, a way back and a removal, and start it again. A bundle has the guest packed because its
+signature covers every byte a file appears to have, holes too.
+
+**The archive has its version in its name** (`ramfs-<sum>.cpio`). With one name for all, the page and the archive would have to change in
+one step, and there is none for two files.
 
 **The page is the last to come and the first to go.** A memory belongs to its disks as they were at one
 moment. A state beside disks that ran on would put blocks back that the file server has freed, so nothing
@@ -459,15 +502,18 @@ refuses now stays, and so does one that a Close finds unread. A page that is gon
 flushed) before a machine runs, on whichever way that comes. QEMU lets go of the images when the memory is out, so
 between `whole` and `keep` nothing writes to them, and an image that changed there means a machine that went on.
 
-**An app with a newer guest** goes on with the system that is there. The ramfs has the key its pool
-was made with (`/bin/system.key`), so no part of one bake goes with another's.
+**A copy is a clone or it is not made** (`clone::file`). `fs::copy` reads and writes where the file system cannot clone, and a pool of 64 GB in
+appearance would then take 64 GB. On such a disk there is no update, and the person is told so.
 
-**Three disks.** The pool, the system's files (`fixtures/system.img`, `readonly=on`) and the block tests' disk have
+**A machine that was put away belongs to its version.** Its memory has files of that version's disk, so it goes on with it, and the
+update waits for a start from the beginning. The app that comes with a newer version has another helper most times, and such a machine cannot go on then.
+
+**The disks.** The pool, the system's files (`fixtures/system.img`, `readonly=on`) and the block tests' disk have
 the slots 31, 8 and 0 of the virtio-mmio bank by name, and the first two are said to the guest
-(`thylacine.pool-disk`, `thylacine.system-disk`; `docs/SYSTEM-DISK-DESIGN.md`). A system that an older app made has no
+(`thylacine.pool-disk`, `thylacine.system-disk`; `docs/SYSTEM-DISK-DESIGN.md`). A person's machine has not the third (`Guest::disk`): a kernel
+with tests writes to the first disk that it finds, and an image for people cannot have one (`BC_NOT_FOR_PEOPLE`, [[sub-substrate-build]]). A build directory from before there was a disk for the system's files has no
 `system.img`: `Guest::as_it_is` leaves that drive and its word out, and everything is in the pool. `Boot::machine` asks at
-each start and at each save, since a person can go from one of their systems to another in between. One that has lost it
-is not told from those by the app, unless a saved machine waits whose page has the disk's mark; its guest ends the start and says why.
+each start and at each save, since a person can go from one of their systems to another in between, and an update gives one another version.
 `Running` keeps the mark of the disk that its machine was given, and a save that finds none or another fails (`Belongs::of_one_with`): the machine stays open. A saved machine belongs to that disk too, since
 its memory has files of it. The packer refuses a disk whose key or version is not the ramfs's.
 
@@ -495,6 +541,8 @@ starts it.
   deadline (10 s). SIGTERM and Quit wait for as long.
 - A pause is heard on the monitor's thread and told on the main one, with the machine's number, as the
   end is.
+- That the guest asks for a name is heard on the console's thread and told on the main one, with the machine's number, and written
+  there: one page, flushed to the medium, once for each version.
 - In the service, the message's handler and the machine are on different threads. The handler touches
   the machine once: `qemu_system_killed`, which QEMU's own signal handler calls.
 
@@ -523,6 +571,9 @@ guest's console cannot fill the Mac's disk; nothing on the serial port has the t
 - No guest in the bundle, a system in use by another app, a disk too full for the first run, a list of
   shared folders that cannot be read: the same alert, with that reason, and no machine. What was
   written of the system is removed.
+- An update that does not work (no room, a disk without clones, a bundle that does not read): the machine starts with the version it
+  had, a sheet says why once it runs, and the next start tries again.
+- A system whose page does not read does not start, and the alert names the file. One beside it is not listed, and stays.
 - A machine that stops under a test ends the app with 3.
 - The machine cannot be put away (less than 1 GB would stay free, no keychain, QEMU's refusal): nothing of the state is
   kept, the window comes back with the reason, and the machine runs on. It can never go on from its state: a notice, and
@@ -568,7 +619,10 @@ QEMU exit, or make the logs grow; anything that answers `wait`, or lets go of it
 shifted guess); a state that could be loaded beside disks that went on, or twice; the plain memory or a key in a
 file, a log or an argument; a way to a `Free` or an `Ended` that is not one; a refusal that passes taken for one that
 does not; a key that no list names; a device whose order in `argv()` changed (the guest's interrupt lines follow it); a first run that ends
-at any point and leaves a `system` that is not whole, or two apps on one.
+at any point and leaves a `system` that is not whole, or two apps on one;
+an update, a way back or a removal that ends at any point and leaves no system that starts, or takes one that somebody has worked in;
+a number taken for a word; a version removed that a system names; a key in a version, in the bundle, in a log or in an argument; a disk made
+by another Stratum than the one that opens it.
 
 ## Seams
 
@@ -604,11 +658,14 @@ at any point and leaves a `system` that is not whole, or two apps on one.
 - **A server on the Mac that listens on every interface is within the guest's reach**, at the Mac's own
   address on its network. The connection is made by the helper, a program of the Mac's own user.
 - **No image has gone to people yet.** One that is made for them asks for its owner at the first start
-  ([[sub-founding]]) and does not name its builder ([[sub-substrate-build]]). How large a person's disk is and
-  what is on it are open, and the bundle's names, which the first one fixes.
-- **The pool's key is in the bundle**, the same in every copy: what is outside the homes is as
-  protected as the Mac's own disk. A home has a key of its own under its user's passphrase.
-- **What is in the packed pool cannot be checked from outside**: it is encrypted.
+  ([[sub-founding]]) and does not name its builder ([[sub-substrate-build]]).
+- **A person's key lies beside their disk** (vote M148), in the clear and with mode 0600, and in the archive that the machine starts with. Who can
+  read the one can read the other, so what is outside the homes is as protected as the Mac's own disk. A home has a key of its own under
+  its user's passphrase.
+- **The key of the disk with the system's files is in the bundle**, the same in every copy. Nothing of a person's is on that disk.
+- **Any program in the guest that writes the line to the log makes its version a good one.** What it spares the person is a question.
+- **Which of two versions is the older is told by the app's build number alone.** Two builds with one number replace each other, whichever was made first.
+- **The start test's legs for an update and the way back have not run yet.** They need a bundle with a guest for people. What ran is the host tests of `systems.rs`.
 - **An update's own signature is ad hoc.** What vouches for it is the EdDSA key alone, and that key cannot
   be changed in the apps that are out: with its private half lost there is no further update for them.
 - **The guest does not say what commit it is of**, so `release.sh` cannot see that the app and the guest in it

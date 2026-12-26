@@ -1,6 +1,6 @@
 # The system's files on a disk of their own
 
-Status: sections 2 to 6 are built, section 7 is not. Voted by the operator on 2026-12-25 (M143): from the Mac app's beta on, the
+Status: sections 2 to 6 are built, section 7 is being built. Voted by the operator on 2026-12-25 (M143): from the Mac app's beta on, the
 system's files are on a read-only disk of their own, joey binds them into the person's tree with the host owner's own
 file first, and Stratum opens every pool format that was given out. What this document adds to the vote is marked as the
 author's, and section 9 has what is left for the operator.
@@ -23,7 +23,7 @@ person's. That pool then has nothing in it that a build made, except the directo
 | `/thylacine-version` | both | the system's says which build the disk is of (section 4), the pool's which one made the pool |
 | `/goroot` | system | Go's tree and the tools beside it |
 | `/lib`, but `/lib/aurora` and `/lib/pouch-links` | system | defaults: Halcyon, DOSBox, beacon, ndb |
-| `/lib/aurora/config` | pool | aurora writes it at every change of the F10 menu, so it is state |
+| `/lib/aurora/config` | pool | aurora writes it at every change of the F10 menu, so it is state. A person's pool has none before that |
 | `/manual`, `/deck` | system | |
 | `/etc/ssl` | system | the CA bundle |
 | `/var` | pool | corvus's files |
@@ -93,8 +93,7 @@ pool that is `/lib` alone: `/lib/aurora` is below it, and the system's disk has 
 The result is the vote's rule: the host owner's own `/lib/halcyon/session` is found before the system's, file by file, and taking it
 away brings the system's back.
 
-**Nobody can write to the system's disk, and a create in a union needs a member that takes it.** None is marked so today, and a create in `/lib` is
-refused. How a host owner adds a file of their own is section 9, question 4.
+**Nobody can write to the system's disk, and a create in a union needs a member that takes it.** How a host owner adds a file of their own is section 7.6.
 
 **What the pool has in the way stays in front, and the start goes on.** A file, a link or a FIFO with the name of a directory of the system's, a
 directory that cannot be opened, too long a path (160 bytes), more than 47 below the top: each has one line, and the
@@ -117,24 +116,135 @@ system file at all from the first beta on: there is no old copy to tell from one
 
 ## 7. An update and the way back, on the Mac
 
-`versions/<sum>/{kernel, ramfs.cpio, system.img}`, cloned out of the app's bundle at a version's first start: on APFS that takes no room, and it stays
-when the bundle is replaced. The person's own: `pool.img`, its key, and `version`, which names one of those directories. Each step
-is on the disk before the next begins:
+Voted on 2026-12-26 (M148 to M151): a key of one's own in a file beside the disk; the copy from before an update stays until the next one; no second
+question after "Install Update"; and whoever has authority through `imperium` may put files of their own in front of the system's.
 
-1. the machine is off and no saved one waits; a machine that was put away goes on with ITS version, and the new one begins at the next real start;
-2. `before/`, a clone of `pool.img` with the old version's name, made as `.new` and traded by a swap;
-3. `version` names the new one, by a rename;
-4. the start; when the guest says that a login is offered, `version` is marked as good.
+### 7.1 What is where
 
-A cut between 2 and 3 leaves a copy that nobody needs. If 4 does not come, the app asks: go back, or try again. Before a login
-nothing can have been written that is lost by going back. Later it would be, and the app says so with the date.
+In `~/Library/Application Support/Thylacine`:
 
-**The update that brings the disk itself.** A machine that an app from before put away was one without this disk and with other slots for the
-two it had. It cannot go on in the new one: it is a start from the beginning, with a notice (vote M145). No app that saves was given out before.
+| Path | What | Who writes it |
+|---|---|---|
+| `versions/<sum>/` | `kernel/thylacine.bin`, `ramfs.cpio`, `fixtures/system.img` of one bake, by the first 16 digits of its SHA-256, and `made-from`, which has all of them | the app, once; nobody after that |
+| `system/pool.img` | the person's disk, 64 GB in appearance (vote M140) | the guest |
+| `system/pool.key` | what opens it, mode 0600 | `stratum-mkfs`, once |
+| `system/version` | the page about the system: below | the app |
+| `system/ramfs-<sum>.cpio` | the version's archive with `pool.key` in it as `bin/system.key` | the app, anew for each version |
+| `system.<n>/` | another system that is kept: the same files | |
 
-What an older version wrote has to be read by every later one: Stratum's pool, and corvus's identities, clearances and wraps, the founding's
-mark, aurora's config, and Halcyon's and nora's files in a home. The empty pool of each version that was given out is kept as a file of
-its release, and one more with a home in it. A scenario starts every later build on each of them.
+A version is unpacked from the app's bundle, under another name first, and takes its own when it is on the disk. One that no system names any more is removed,
+after an update that worked or did not, after a removal, and at the app's start.
+The archive has the version in its name, so that the one rename of the page changes both at once. It is made from the other two whenever it is not there.
+
+The page `version` begins with `thylacine system 1`, and has a line for each of these. A line that an app does not know stays in it.
+
+| Line | What it says |
+|---|---|
+| `version`, `build`, `app` | the sum of the version that it starts with, the number of its build, and the app that brought it |
+| `offered` | `new`: no machine has started with that version; `no`: one has, and none has asked for a name; `yes`: one has asked |
+| `made`, `updated` | when the disk was made, and when the version took the place of another |
+| `before <n> <word>` | the copy from before that is `system.<n>`, if that one's page has the same word in `copy` |
+| `over <n> <word>` | a copy that goes as soon as it can: the one that an update has begun with, and then the one from before the last |
+| `copy <word>` | this system is such a copy, and no machine has started with it since |
+| `declined <sum>` | the person went back from that version, or with an app that brought it: it is not put in again by itself. A line for each |
+
+The words are drawn at random. The numbers are used again, and by a number alone the app would take one system for another, and remove it.
+
+### 7.2 A person's own disk
+
+The bundle carries no pool. It carries `stratum-mkfs`, a program of its own like the helper (GPLv3, with the source offer that Stratum has already;
+`macrunner/disk-maker.sh` builds it with libsodium in it, from the commit of Stratum that the guest's file server comes from). At the
+first start the app runs it: a pool of 64 GB takes 0.06 s and 1.3 MB of the Mac's disk (measured on an M2). It draws the key from macOS, and no two people have the same.
+The cipher is `xchacha20-siv`, not the `aegis256` that the system's disk and every other pool of the build have. A pool's nonce is made of
+where a block lies, the pool's number, and a count that begins at 1 at each start. A way back (7.4), or a folder that comes from a backup, leaves two
+copies of one disk that both go on writing under one key, so the same nonce comes twice. AEGIS then gives away what the two have in common and what
+not, to whoever can copy the folder; of XChaCha20-SIV they learn only whether two blocks are the same. It is slower, some 380 MiB/s a core on an M2,
+and a pool keeps its cipher for good.
+
+The archive of a version has no `bin/system.key`. The app copies the archive (a clone, so it takes no room), takes its last member off, which only says that it
+ends, and writes the key's member and that one again behind it. The kernel reads one archive, as before. A version that has a `bin/system.key` is one for
+the harness, and pack-guest.py refuses it.
+
+The pool is empty, and joey makes what a pool has to have: `/thylacine-version`, from the system's disk; `/tmp`; and `/var/lib/corvus` with the word
+that nobody owns this system yet, which is what lets the first start ask for its owner. The order matters, since that word gives a system away.
+joey does it only in a pool whose top directory has nothing in it. It makes `/being-made` first and takes it away last, and a pool that still has that
+name is filled again. Stratum's commits are of everything up to one moment, so a cut leaves a pool that is empty, one with that name, or a whole one.
+The word goes only into a directory of corvus's that has nothing else in it: a system with an owner does not get another one because of a file in its top.
+A pool that cannot be read is left as it is, and the start says so. `/lib/aurora` is made too, empty: aurora takes its defaults without a file, and
+writes one there when somebody changes something. An image for people is baked with such an empty pool, so the harness starts what people start.
+
+### 7.3 An update
+
+The app sees at its start that its bundle's version is not the one `system/version` names. Then, before the machine starts:
+
+1. A machine that was put away goes on, with ITS version, which is still in `versions/`, and nothing is changed under it. If it cannot go on, as after most
+   updates of the app, whose helper is another one then, the start is one from the beginning, and what follows is done.
+2. What an update that was cut short has left is removed, and `versions/<new>` is unpacked.
+3. The page gets `over` with a free number and a new word, and the system is copied to `system.<n>`: clones of the disk and the key, and a page with `copy` and the word.
+4. The page is written anew: the new version, `offered new`, and `before` with the copy. This is the step that decides, and it is one rename.
+5. The copy from before the last update is removed (vote M149), and every version that no system names any more. The kept systems that are no such copy stay.
+   An app that was killed before this does it when it starts again.
+6. The archive is made, the page says `offered no`, and the machine starts. When the guest asks for a name, in the line that login or the first start writes to the log
+   (`login: asks for a name`, `founding: asks for an owner`), the page says `offered yes`.
+
+Each step is on the disk before the next begins, and each can be done again. The host tests end the app before every one of them, or have the disk
+refuse from there on, and find the old system or the new one, whole, and the next start goes on. If one fails, the system starts with the version that it had, the person is told why, and the next start tries again.
+On a disk that cannot make clones there is no update, and that is what they are told: a second whole copy may not fit, and would take minutes. The app tries it
+with the key before it unpacks anything.
+
+A small window says how far it is, and the main one's title says that a new version starts until the guest asks for a name. There is no question (vote M150).
+
+**When no guest has asked for a name** since the update, though one has started, the next start asks: go back, try again, or quit. With nobody to answer it tries again.
+A newer version that is there by then goes in without a question, and the copy stays the one from before the first of the two: one that never asked for a name is
+nothing to go back to.
+
+**When files of the system's own version are gone** and the app has the same one, it puts them back in the same way, without a copy. A machine that was put
+away does not go on then: it cannot without its kernel and its archive, and with the disk put back that one is another file. So the person is asked before.
+
+### 7.4 The way back
+
+"Go Back to Before the Update of <date>..." in the System menu. The machine shuts down in order, `system` and the copy trade names in one step
+(`renamex_np` with `RENAME_SWAP`), and the machine starts. What was written since the update is in the other one, which is kept in its turn, so
+the way back has a way back. The alert says so, with the date. It is the change to another system that the menu has had, with another text.
+
+After it the app's own version is newer than the one the system starts with, and the app does not put it in again by itself: `declined` says which sums
+were gone back from. The app's own is among them also when the updated system had one between the two, for the person asked for the system from before.
+The menu has "Update to This Version's System..." for that, and the next version of the app is a new one. The one that was gone back to is no copy
+any more once a machine starts with it, since somebody works in it then.
+
+"Remove the Copy From Before the Update (1.2 GB)..." says what the file holds that nothing else shares, and asks. The number is what the removal would give back.
+Every other system that is kept has a line like it, "Remove the System of <date> (...)...".
+
+**An app that is older than the system** (somebody put an old copy back) starts the system with the system's own version, which is in `versions/`. Which of two
+is older is told by the number of the build that the manifest has. A system is never taken back without being asked.
+
+### 7.5 Another empty system
+
+"Start With an Empty System..." makes one beside the present one, as vote M142 has it for test versions. It is what is left for a
+pool that this version's Stratum does not open. No such pool was given out: from the beta on every format is opened (vote M143).
+
+### 7.6 A file of the host owner's in front of the system's
+
+`imperium` gives a session CAP_HOSTOWNER. Three things keep it from putting a file into `/lib` today, and none of them is the file server:
+
+- **The kernel** refuses a create through a 9P session to anybody who is at neither of its two ends (IDENTITY-DESIGN M7), whatever their authority, since the server
+  stamps the new file with the session's credential and not with the caller's. For somebody with CAP_HOSTOWNER the file being the system's is right, as a
+  file that root makes is root's. So M7 lets them create through a session that the system attached, and the file belongs to `system`. In somebody else's home, whose
+  server would give the file that person's name, it stays refused. Nobody else gains a create.
+- **The union** has no member that takes a create. The pool's directory is in it as the covered one, since it is the place that the system's is mounted on, and a covered
+  one never takes a create (ARCHITECTURE 9.6.1). In Plan 9 `bind -c d d` says that it does. The kernel refuses that today as a mount of a directory on itself
+  (I-3), although the covered member is the same edge. OPEN, for the operator, with the change to M7 above: such a mount with `MREPL|MCREATE` makes the directory's own
+  place the member that takes creates. No flag and no call is new. Until the two are decided nothing of this section (7.6) is built.
+- **A directory that only the system's disk has** has no place in the pool. joey makes the same directories in the pool, for `/lib` and `/etc` (a dozen) and for `/manual` and `/deck`
+  at the top, and binds the two as a union even when the pool's is empty. `/goroot` stays the system's alone, whole.
+
+The system's own file stays as it is under the host owner's, and is there again when theirs is removed. A remove or a rename of a system's file is refused, as its disk takes no writes.
+
+### 7.7 What an older version wrote
+
+It has to be read by every later one: Stratum's pool, and corvus's identities, clearances and wraps, the founding's
+mark, aurora's config, and Halcyon's and nora's files in a home. The pool of each version that was given out is kept as a file of
+its release, founded and with a home in it. A scenario starts every later build on each of them.
 
 ## 8. What proves it
 
@@ -146,18 +256,13 @@ its release, and one more with a home in it. A scenario starts every later build
   question came 1.55 s after the kernel's first line with two disks and 1.54 s with one (medians). In a session the two servers hold 7.0 MiB and the one
   held 7.7; after a build with Go it is 109 MiB on both. The most is more than before: each server has its own cache of up to 128 MiB.
 
-## 9. Open, for the operator
+## 9. What the operator decided
 
-1. **A key of one's own.** With the system out of the pool the app can make a person's pool at the first start and draw its key on that Mac. It
-   ends the shared key of vote M127, and takes a Mac build of `stratum-mkfs` in the bundle. Recommended: yes, for the beta.
-2. **How long the copy from before an update stays.** Recommended: until the next update makes its own; the menu says its size and can remove it.
-3. **Whether an update asks.** Recommended: it starts by itself at the next start and says so in one line.
-4. **Who may add a file to the system's tree.** Nobody can create one in the pool's `/lib` today, elevated or not. Recommended: whoever has conferred
-   authority by `imperium`, into the pool's own directories.
-
-None of the four is needed for sections 2 to 6.
+The four questions that stood here were answered on 2026-12-26, all as recommended (votes M148 to M151): a key of one's own from the beta on,
+in a file beside the disk; the copy from before an update stays until the next one, and the menu says its size and can remove it; no second question; and
+whoever has authority through `imperium` may put files into the pool's own directories. A passphrase that opens the pool at each start (INSTALLER 7) stays a later step.
 
 ## 10. Order
 
 1. Stratum: the slot's page and the path (Stratum's main, 595d6ff8). 2. The build's two pools and `run-vm.sh`. 3. joey: the second server, the check, the binds.
-Steps 2 and 3 land together. 4. The harness and the app attach the disk. 5. The app's versions, the copy and the way back. 6. The kept pools.
+Steps 2 and 3 land together. 4. The harness and the app attach the disk. 5. The app's versions, the copy and the way back (7.1 to 7.5; 7.6 is not built). 6. The kept pools.

@@ -549,7 +549,8 @@ account whose wrap is gone must not keep the others from the login.
 
 A pool baked with `FIRST_START=y` (`owner=none` in the record) has no account, so `lc_require_image`
 refuses it for every scenario that does not name the need `noowner`, and refuses any other pool for
-one that does. `ls-first-start` cuts the power, and saves a file before it, as `ls-corvus-kept` does.
+one that does. `ls-first-start` cuts the power, and saves a file before it, as `ls-corvus-kept` does. It starts with a pool that has
+nothing in it, and has the line of joey's that says so; a disk that joey did not finish is made with `tools/pool-edit.sh`.
 It also looks at the screen (`picture`): the serial line ends its lines itself, so a program that never
 set the console's mode reads right there and wrong on the screen.
 

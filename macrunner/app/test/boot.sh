@@ -37,10 +37,15 @@
 #   off       a guest that powers off closes the app;
 #   line      no machine and no window, the line to the Mac alone: SIGTERM ends it as any program.
 # And with a guest in the bundle (bundle.sh --guest), on a person's own system in a directory of the test's:
-#   first     the first run makes the system and boots it; a second app is told that it is running; the
-#             next run boots the same one;
-#   change    a system that another version made: the System menu makes this version's beside it once the guest
-#             has shut down, and starts it, and then changes back. Each is whole all the time, and neither is lost;
+#   first     the first run makes the system and boots it, with a disk and a key of its own; the app hears that the
+#             guest asks for a name; a second app is told that it is running; the next run boots the same one;
+#   update    a system of an older version: the next start puts this version in and keeps a copy, and the guest goes
+#             on with its disk. The System menu goes back to the copy, updates after all, and removes what is kept,
+#             and with the last of them the older version goes;
+#   back      the app is killed before the guest of a new version has asked for a name: the next start asks whether
+#             to go back, starts the same with nobody to answer, and with Go Back the system from before;
+#   change    the System menu makes an empty system beside the one that is there once the guest has shut down, and
+#             starts it, and then changes back. Each is whole all the time, and neither is lost;
 #   unchanged the same where the new system cannot be made: the app says so, and the old one starts again. With
 #             a machine that stopped, Cancel brings the question about that back. A Quit while the guest shuts
 #             down for a change is a Quit, and nothing is changed;
@@ -52,7 +57,8 @@
 #             app says so, and the guest starts from the beginning. A Quit that comes while the machine is saved ends
 #             the app with it;
 #   later     the key cannot be read now: the app asks, and with Quit, or nobody to ask, the saved guest is there as
-#             before. Once the key can be read it goes on, and is saved again. A person may start without it;
+#             before, and so without the disk that it has the system's files from. Once both can be read it goes on, and
+#             is saved again. A person may start without it;
 #   killed    the app is killed while it saves: nothing waits, the guest starts from the beginning and the person
 #             hears why. It is killed while it loads: the guest goes on at the next start;
 #   ended     the helper is killed while the machine is saved: the person hears that what was open is gone, at once or,
@@ -64,7 +70,7 @@
 #   noroom    a disk it does not fit on: the app says so and ends with 1, and leaves nothing of it. SIGTERM
 #             ends the one that says it to a person, in an alert.
 # A window opens for each but `line` and does not take focus. One guest at a time, but for `twice`.
-# `boot`, `hidden`, the two of `gl`, `restart`, `full`, `first`, `change`, `unchanged`, `cut` and those that close the window wait for a guest to have booted, which takes one that runs its tests
+# `boot`, `hidden`, the two of `gl`, `restart`, `full`, `first`, `update`, `back`, `change`, `unchanged`, `cut` and those that close the window wait for a guest to have booted, which takes one that runs its tests
 # at each boot a minute or two, and `lost` for one that writes.
 #
 #   macrunner/app/test/boot.sh <build directory> [<leg>...]    exit 0 pass, 1 fail, 3 the bundle has no guest: not all was run
@@ -81,7 +87,7 @@ legs=${*:-boot hidden gl gl-memory restart stopped orphan twice refused full los
 packed=$bundle/Contents/Resources/guest/data
 unrun=
 if [ $# = 0 ]; then
-    own="first change unchanged cut noroom close anew later killed ended stays close-gl"
+    own="first update back change unchanged cut noroom close anew later killed ended stays close-gl"
     if [ -f "$packed" ]; then legs="$legs $own"; else unrun="NOT RUN: $own: the bundle has no guest (bundle.sh --guest)"; fi
 fi
 BOOT=${THYLACINE_BOOT_WAIT:-240}    # seconds a guest may take to say that it has booted
@@ -379,8 +385,13 @@ leg_refused() {
 }
 own_system() { # the leg is about a person's own system, in <directory>
     [ -f "$packed" ] || { bad "the bundle has no guest (bundle.sh --guest)"; return 1; }
-    whose=(--home "$1"); system=$1/system
+    whose=(--home "$1"); home=$1; system=$1/system
 }
+pool_of() { stat -f %i "$1/pool.img" 2>/dev/null; } # <system>: which one it is
+says_of() { sed -n "s/^$2 //p" "$1/version"; } # <system> <word>: what its page says
+packed_sum() { sed -n 's/^end [0-9]* //p' "${packed%/data}/manifest"; }
+in_home() { ls "$home" | tr '\n' ' '; }
+asks_for_a_name() { until_true 60 has_said "$1" "${2:-1}" 'the guest asks for a name' || bad "the app does not hear that the guest asks for a name"; } # <name> [<times>]
 leg_first() {
     own_system "$d/a person's home" || return
     # What the person shares is kept beside their system.
@@ -391,9 +402,12 @@ leg_first() {
     grep -aq 'start pid=.* folders=kept$' "$d/a.line" || bad "the folder on the list is not on the line: $(grep -a 'start pid' "$d/a.line")"
     says a 'Not every folder on the list could be shared'
     local first=$pid pool
-    [ ! -e "$system.new" ] || bad "system.new is left"
-    [ "$(stat -f %Lp "$system" "$system/fixtures/pool.img" | tr '\n' ' ')" = "700 600 " ] || bad "the system is open to others"
-    pool=$(stat -f %i "$system/fixtures/pool.img")
+    asks_for_a_name a
+    [ "$(says_of "$system" version) $(says_of "$system" offered)" = "$(packed_sum) yes" ] || bad "the system's page says $(tr '\n' ' ' < "$system/version")"
+    [ "$(in_home)" = "folders lock system versions " ] || bad "beside the system: $(in_home)"
+    [ "$(stat -f %Lp "$system" "$system/pool.img" "$system/pool.key" "$system"/ramfs-*.cpio | tr '\n' ' ')" = "700 600 600 600 " ] || bad "the system is open to others"
+    [ "$(stat -f %z "$system/pool.img")" = $((64 << 30)) ] || bad "its disk is not one of 64 GB"
+    pool=$(pool_of "$system")
     start b --exit-after 30
     ends_with 15 1; says b 'running already'
     kill -0 "$first" 2>/dev/null || bad "the first app is gone"
@@ -401,18 +415,22 @@ leg_first() {
     start c --exit-after $LONG --dump "$d/c.ppm"
     boots c "no second boot" || return
     sleep 3; in_order c; shown c; clean_console c; nothing_left
-    [ "$(stat -f %i "$system/fixtures/pool.img")" = "$pool" ] || bad "the second run made another system"
+    [ "$(pool_of "$system")" = "$pool" ] || bad "the second run made another system"
 }
-pool_of() { stat -f %i "$1/fixtures/pool.img" 2>/dev/null; } # <system>: which one it is
-sum_of() { sed -n 's/^sha256 //p' "$1/made-from"; }
 has_said() { [ "$(grep -ac "$3" "$d/$1.err")" -ge "$2" ]; } # <name> <times> <words>
 another_log() { [ "$(stat -f %i "$d/$1/console.log" 2>/dev/null)" != "$2" ]; } # <name> <the one before>
-old_system() { # <name>: a system that says another version made it, which has run
+ran_system() { # <name>: a system that has run
     own_system "$d/home" || return 1
     start "$1" --exit-after $LONG
     boots "$1" "no first boot" || return 1
-    sleep 3; in_order "$1"; nothing_left
-    sed -i '' -e 's/^sha256 ......../sha256 00000000/' -e 's/^app .*/app 0.0.0/' "$system/made-from"
+    asks_for_a_name "$1"; sleep 3; in_order "$1"; nothing_left
+}
+OLD=$(printf '0%.0s' {1..64})
+old_system() { # <name>: the same, of a version before this one, which has the same files
+    ran_system "$1" || return 1
+    local new; new=$(packed_sum); new=${new:0:16}
+    mv "$home/versions/$new" "$home/versions/${OLD:0:16}" && mv "$system/ramfs-$new.cpio" "$system/ramfs-${OLD:0:16}.cpio" &&
+        sed -i '' -e "s/^version .*/version $OLD/" -e 's/^build .*/build 0/' -e 's/^app .*/app 0.0.0/' "$system/version" || bad "no older version"
 }
 choose() { # <name> <what it says then> <times>: the next menu item, and the machine that comes after it
     local log; log=$(stat -f %i "$d/$1/console.log")
@@ -421,29 +439,81 @@ choose() { # <name> <what it says then> <times>: the next menu item, and the mac
     until_true 30 another_log "$1" "$log" || { bad "no other machine starts"; return 1; }
     boots "$1" "no boot after '$2'"
 }
-leg_change() {
+versions() { ls "$home/versions" | tr '\n' ' '; }
+menu() { # <name> <what it says then> <times>: the next menu item, about what does not run
+    kill -USR1 "$pid"
+    until_true 20 has_said "$1" "$3" "$2" || bad "chosen from the menu, the app does not say '$2': $(tail -5 "$d/$1.err" | tr '\n' ' ')"
+}
+leg_update() {
     old_system a || return
-    local old new packed_sum; old=$(pool_of "$system"); packed_sum=$(sed -n 's/^end [0-9]* //p' "${packed%/data}/manifest")
-    start b --exit-after $LONG --dump "$d/b.ppm" --choose "Start With This Version's System" --answer 'Start New System' \
+    local new now; new=$(packed_sum); now=${new:0:16}
+    start b --exit-after $LONG --dump "$d/b.ppm" --choose 'Go Back to Before the Update of' --answer 'Go Back' \
+        --choose "Update to This Version's System" --answer Update --choose 'Remove the System of' --answer Remove \
+        --choose 'Remove the Copy From Before the Update (' --answer Remove
+    boots b "no boot after the update" || return
+    says b 'the system is brought up to date'; asks_for_a_name b
+    [ "$(says_of "$system" version) $(says_of "$system" offered)" = "$new yes" ] || bad "the updated system says $(tr '\n' ' ' < "$system/version")"
+    [ "$(says_of "$system.1" version)" = "$OLD" ] && [ -n "$(says_of "$system.1" copy)" ] || bad "no copy from before the update: $(in_home)"
+    grep -aq 'joey: .*the pool was empty' "$d/b/console.log" && bad "the updated system started on a new disk"
+    [ "$(ls "$system" | tr '\n' ' ')" = "pool.img pool.key ramfs-$now.cpio version " ] || bad "in the system: $(ls "$system" | tr '\n' ' ')"
+    local updated copy; updated=$(pool_of "$system") copy=$(pool_of "$system.1")
+    sleep 3; choose b 'another system starts' 1 || return
+    says b 'the person is asked: Go back to before the update of'; asks_for_a_name b 2
+    [ "$(pool_of "$system") $(pool_of "$system.1")" = "$copy $updated" ] || bad "the copy is not in the updated one's place"
+    [ "$(says_of "$system" version) $(says_of "$system" declined) $(says_of "$system.1" version)" = "$OLD $new $new" ] || bad "the system says $(tr '\n' ' ' < "$system/version")"
+    sleep 3; choose b 'the system is brought up to date' 2 || return
+    asks_for_a_name b 3
+    [ "$(says_of "$system" version) $(says_of "$system.2" version)" = "$new $OLD" ] || bad "it was not updated after all: $(in_home)"
+    [ "$(versions)" = "${OLD:0:16} $now " ] || bad "the versions are $(versions)"
+    sleep 1; menu b 'a system that was kept is removed' 1
+    [ "$(in_home)" = "lock system system.2 versions " ] || bad "what is kept: $(in_home)"
+    sleep 1; menu b 'a system that was kept is removed' 2
+    says b 'the person is asked: Remove the system of .*version'; says b 'the person is asked: Remove the copy from before the update'
+    [ "$(in_home)$(versions)" = "lock system versions $now " ] || bad "what is left: $(in_home)$(versions)"
+    sleep 2; in_order b; shown b; clean_console b; nothing_left
+}
+leg_back() {
+    old_system a || return
+    local new asks='the person is asked: Thylacine has not started since its update: Go Back, Try Again, Quit' n; new=$(packed_sum)
+    for n in b c; do # the second has nobody to answer
+        start $n --exit-after $LONG
+        # The guest asks for a name some 1.5 s after its start: it stands still from the moment that there is one.
+        until_true 60 one_helper || { bad "no machine after the update"; return; }
+        local machine; machine=$(helpers)
+        kill -STOP "$machine"; kill -9 "$pid"; wait "$pid" 2>/dev/null; over; kill -CONT "$machine"
+        until_true 10 alone || bad "the helper outlives the app: $(helpers)"
+        [ "$(says_of "$system" version) $(says_of "$system" offered)" = "$new no" ] || { bad "$n was not killed before it asked for a name: $(tr '\n' ' ' < "$system/version")"; return; }
+    done
+    says b 'the system is brought up to date'; says c 'the system has not asked for a name since it was updated'
+    ! has_said c 1 'the person is asked' || bad "nobody was there, and somebody was asked"
+    start e --exit-after $LONG --answer 'Go Back' --dump "$d/e.ppm"
+    boots e "no boot of the system from before the update" || return
+    says e "$asks"; asks_for_a_name e
+    [ "$(says_of "$system" version) $(says_of "$system.1" version)" = "$OLD $new" ] || bad "it did not go back: $(in_home)"
+    sleep 3; in_order e; shown e; clean_console e; nothing_left
+}
+leg_change() {
+    ran_system a || return
+    local old new; old=$(pool_of "$system")
+    start b --exit-after $LONG --dump "$d/b.ppm" --choose "Start With an Empty System" --answer 'Start New System' \
         --choose 'Change to the System of' --answer Change
     boots b "no boot of the old one" || return
     sleep 3; choose b 'another system starts' 1 || return
     grep -aq '^shutdown: everything is saved' "$d/b/console.log.old" || bad "the old system did not shut down in order"
-    [ "$(pool_of "$system.1")" = "$old" ] || bad "the old system is not beside the new one: $(ls "$d/home" | tr '\n' ' ')"
+    [ "$(pool_of "$system.1")" = "$old" ] || bad "the old system is not beside the new one: $(in_home)"
     new=$(pool_of "$system"); [ -n "$new" ] && [ "$new" != "$old" ] || bad "no new system is in the old one's place"
-    [ "$(sum_of "$system")" = "$packed_sum" ] || bad "the new system does not say that it is this version's"
-    [ ! -e "$system.new" ] || bad "system.new is left"
+    ! cmp -s "$system/pool.key" "$system.1/pool.key" || bad "the two have one key"
     sleep 3; choose b 'another system starts' 2 || return
     [ "$(pool_of "$system") $(pool_of "$system.1")" = "$old $new" ] || bad "the two have not changed places again"
-    [ "$(ls "$d/home" | tr '\n' ' ')" = "lock system system.1 " ] || bad "beside them: $(ls "$d/home" | tr '\n' ' ')"
-    says b 'the person is asked: Start with the system of this version'; says b 'the person is asked: Change to the system of .*version'
+    [ "$(in_home)" = "lock system system.1 versions " ] || bad "beside them: $(in_home)"
+    says b 'the person is asked: Start with an empty system'; says b 'the person is asked: Change to the system of .*version'
     sleep 3; in_order b; shown b; clean_console b; nothing_left
 }
 leg_unchanged() {
-    old_system a || return
+    ran_system a || return
     local old; old=$(pool_of "$system")
     # A button that is not there leaves a question open.
-    start b --exit-after $LONG --choose "Start With This" --choose "Start With This" --choose "Start With This" --answer 'Start New System' \
+    start b --exit-after $LONG --choose "Start With an" --choose "Start With an" --choose "Start With an" --answer 'Start New System' \
         --answer Restart --answer 'none of them' --answer Cancel --answer Restart --answer 'Start New System'
     boots b "no boot of the old one" || return
     sleep 3; chmod 500 "$d/home"
@@ -453,7 +523,7 @@ leg_unchanged() {
     until_true $SOON has_said b 1 'the person is asked: Thylacine stopped' || { bad "the app does not say that its machine stopped"; return; }
     sleep 1; kill -USR1 "$pid"
     until_true 10 has_said b 2 'the person is asked: Thylacine stopped' || { bad "after Cancel nobody asks about the machine that stopped"; return; }
-    has_said b 2 'the person is asked: Start with the system of this version' || bad "the change was not offered for a machine that stopped"
+    has_said b 2 'the person is asked: Start with an empty system' || bad "the change was not offered for a machine that stopped"
     until_true 30 another_log b "$log" || { bad "no other machine starts"; return; }
     boots b "no boot after Restart" || return
     # The Quit is there before the guest has shut down for the other system: the machine stands still until then.
@@ -463,21 +533,21 @@ leg_unchanged() {
     kill -CONT $first
     ends_with 20 0; says b 'the guest powered off'; clean_console b; nothing_left
     ! has_said b 1 'another system starts' || bad "another system was started"
-    [ "$(pool_of "$system") $(ls "$d/home" | tr '\n' ' ')" = "$old lock system " ] || bad "something changed: $(ls "$d/home" | tr '\n' ' ')"
+    [ "$(pool_of "$system") $(in_home)" = "$old lock system versions " ] || bad "something changed: $(in_home)"
 }
 asked_times() { has_said "$1" "$2" 'the guest is asked to shut down'; }
 leg_cut() {
     own_system "$d/home" || return
     start a --exit-after $LONG
-    # The pool is the last of its files and the largest.
-    local end=$((SECONDS + 30))
-    until [ -e "$system.new/fixtures/pool.img" ] || [ $SECONDS -ge $end ]; do :; done
+    # The disk with the system's files is the last and the largest of what is unpacked.
+    local part=$home/versions/new end=$((SECONDS + 30))
+    until [ -e "$part/fixtures/system.img" ] || [ $SECONDS -ge $end ]; do :; done
     kill -9 "$pid"; wait "$pid" 2>/dev/null; over
-    [ -e "$system.new" ] && [ ! -e "$system" ] || bad "it was not caught at work: $(ls "$d/home" | tr '\n' ' ')"
+    [ -e "$part" ] && [ ! -e "$system" ] || bad "it was not caught at work: $(in_home)"
     start b --exit-after $LONG --dump "$d/b.ppm"
     boots b "no boot after it" || return
     sleep 3; in_order b; shown b; clean_console b
-    [ ! -e "$system.new" ] || bad "system.new is left"
+    [ "$(in_home)$(versions)" = "lock system versions $(packed_sum | cut -c1-16) " ] || bad "what is there: $(in_home)$(versions)"
 }
 leg_noroom() {
     mkdir "$d/small"
@@ -572,7 +642,7 @@ leg_anew() {
     ! goes_on c || bad "a machine whose file was changed goes on"
     nothing_saved "thrown away"
     sleep 3; closes c; [ -z "$legbad" ] || return
-    touch "$system/fixtures/pool.img"
+    touch "$system/pool.img"
     start e --exit-after $LONG --state-keys "$d/keys" --answer OK --dump "$d/e.ppm"
     boots e "no boot from the beginning after a changed disk" || return
     says e 'cannot go on: the machine.s disk has changed since'; says e 'the person is told: Thylacine started from the beginning'
@@ -596,19 +666,24 @@ leg_later() {
     says b "$asks: Try Again, Quit, Start From the Beginning"
     ! runs b && ! runs c || bad "a guest started"
     chmod 600 "$d/keys"/*
-    # Without the disk with the system's files there is no start from the beginning either.
-    local its="$system/fixtures/system.img" gone='the disk with the system.s files is not there'
-    mv "$its" "$d/away" || { bad "no such disk to take away"; return; }
-    start g --exit-after $LONG --state-keys "$d/keys" --answer Quit
-    ends_with 20 0; says g "cannot be read now: $gone"; says g "$asks: Try Again, Quit$"; nothing_left; waits_there "without the system's disk"
-    ! runs g || bad "a guest started without the system's disk"
-    mv "$d/away" "$its"
+    # A file of the system's version is gone. The app has it, for a start from the beginning alone: the saved machine's
+    # disk was that one, and it cannot go on without its kernel either.
+    local n=g it its gone='versions/.*/system.img: No such file'
+    for it in kernel/thylacine.bin fixtures/system.img; do
+        its=$(ls "$home"/versions/*/$it)
+        mv "$its" "$d/away" || { bad "no $it to take away"; return; }
+        start $n --exit-after $LONG --state-keys "$d/keys" --answer Quit
+        ends_with 20 0; says $n "cannot be read now: .*versions/.*/${it#*/}: No such file"; says $n "$asks: Try Again, Quit, Start From the Beginning$"
+        nothing_left; waits_there "without $it"
+        ! runs $n || bad "a guest started without $it"
+        mv "$d/away" "$its"; n=h
+    done
     start e --exit-after $LONG --state-keys "$d/keys" --answer OK --choose 'Close Window' --choose 'Close Window'
     until_true 20 goes_on e || { bad "the saved machine does not go on: $(tail -4 "$d/e.err" | tr '\n' ' ')"; return; }
     sleep 3; nothing_saved "once it goes on"
-    # A machine that has that disk is not put away as one without it.
+    # A machine is not put away without the disk that it was given.
     mv "$its" "$d/away"; kill -USR1 "$pid"
-    until_true 30 has_said e 1 "the machine is not put away: $gone" || bad "a machine is put away without its disk: $(tail -3 "$d/e.err" | tr '\n' ' ')"
+    until_true 30 has_said e 1 "the machine is not put away: .*$gone" || bad "a machine is put away without its disk: $(tail -3 "$d/e.err" | tr '\n' ' ')"
     until_true $SOON has_said e 1 'the person is told: Thylacine could not be saved' || bad "the person is not told"
     mv "$d/away" "$its"; nothing_saved "given up"; [ -z "$legbad" ] || return
     sleep 3; closes e; [ -z "$legbad" ] || return

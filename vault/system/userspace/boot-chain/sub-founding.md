@@ -16,7 +16,7 @@ hazards: []
 abis: []
 design: ["docs/FIRST-START.md"]
 created: 2026-12-24
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -29,7 +29,7 @@ person at the console for a name and a passphrase, shows a recovery phrase, and 
 
 `founding [--consctl-fd N]`. [[sub-stratum-boot]] starts it on the console in login's place,
 with login's descriptors, `CAP_SET_IDENTITY` and no other right, for as long as corvus's
-mark `/var/lib/corvus/unfounded` is there. Status 0: the system has an owner. Any other:
+mark `/var/lib/corvus/unfounded` is there; joey puts it into a pool that is new. Status 0: the system has an owner. Any other:
 none is known, and joey starts it again.
 
 It holds no authority of its own over the result. corvus checks the caller, the name and
@@ -53,6 +53,10 @@ them on a script.
    for. A wrong one shows the phrase again; the next two are drawn anew. Without random
    numbers they are the first and the last, for which words are asked is no secret.
 6. *Commit*. The screen is wiped and the person is told to log in.
+
+Before the first question it writes `founding: asks for an owner` to the log (`FOUNDING_ASKS`), and login writes `login: asks for a name`
+(`LOGIN_ASKS`, [[sub-stratum-session]]) before its own. The Mac app reads the log and takes a new version of the system for a good one at either
+([[sub-mac-app-machine]]). Both stand in this crate, and a test looks for them in the app's source.
 
 `founding::confirmed` is step 5 for the phrase of a recovery ([[sub-stratum-session]]), which is saved
 after it as here. It needs a `Terminal` only. At the end of the input it answers false, since nobody

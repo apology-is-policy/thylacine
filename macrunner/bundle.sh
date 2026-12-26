@@ -4,11 +4,13 @@
 #
 # usage: bundle.sh [--guest <build directory> [--developer]] [--updates <public key> <feed>]
 #   --guest       what tools/build.sh built there goes into the bundle, for the app to make a person's
-#                 system from at its first run. Without it the app has none, and --boot names one
-#   --developer   that guest may have an owner whose passwords are public (pack-guest.py)
+#                 system from at its first run, and with it the program that makes the disk of one
+#                 (disk-maker.sh). Without it the app has none, and --boot names one
+#   --developer   that guest may be one that does not say of itself that it is for people (pack-guest.py)
 #   --updates     the app looks at the address <feed> for newer versions of itself, and takes one that is
 #                 signed with the other half of <public key> (32 bytes in base64). Without it it never looks
 #   THYLACINE_MACRUNNER_BUILD, THYLACINE_MACRUNNER_JOBS   as for helper/build.sh
+#   STRATUM_SRC   as for tools/build.sh: what that built the guest's file server from
 # Needs what helper/build.sh needs, and cargo. Leaves in the build directory:
 #   Thylacine.app        signed ad hoc, checked by check-macho.py
 #   Thylacine.app.dSYM   the app's debugging symbols, not shipped
@@ -35,6 +37,7 @@ source=$("$REPO/tools/source-commit.sh" "$REPO")
 "$HERE/helper/build.sh"
 OUT=$(cd "$THYLACINE_MACRUNNER_BUILD" && pwd -P)
 APP=$OUT/Thylacine.app
+[ -z "$guest" ] || "$HERE/disk-maker.sh" "$OUT"
 
 echo "==> the app"
 # No path of this Mac in it: a panic says where it was in the source, and the crates are under HOME, as
@@ -56,11 +59,19 @@ cp -R "$OUT/helper/thylacine-vmm.xpc" "$APP/Contents/XPCServices/"
 # On whose terms the app is, and all that is linked into it. The helper has its own.
 "$OUT/tools/bin/python3" -B "$HERE/licences.py" "$HERE/app/Cargo.toml" "$APP/Contents/Resources/licences"
 [ -z "$guest" ] || "$OUT/tools/bin/python3" -B "$HERE/pack-guest.py" $developer "$guest" "$APP/Contents/Resources/guest"
-[ -z "$guest" ] || "$OUT/tools/bin/python3" -B "$HERE/licences.py" --system "$APP/Contents/Resources/licences/The system"
+if [ -n "$guest" ]; then
+    # The guest's file server opens the disks that this one makes.
+    /usr/bin/grep -qxF "$(cat "$OUT/disk/from")" "$APP/Contents/Resources/guest/from" ||
+        die "the disk maker comes from $(cat "$OUT/disk/from"), and the guest does not: $(tr '\n' ' ' < "$APP/Contents/Resources/guest/from")"
+    mkdir "$APP/Contents/Helpers"
+    cp "$OUT/disk/stratum-mkfs" "$APP/Contents/Helpers/"
+    "$OUT/tools/bin/python3" -B "$HERE/licences.py" --disk-maker "$APP/Contents/Resources/licences/The disk maker"
+    "$OUT/tools/bin/python3" -B "$HERE/licences.py" --system "$APP/Contents/Resources/licences/The system"
+fi
 [ -z "$feed" ] || "$HERE/updates/into.sh" "$APP" "$key" "$feed"
 dsymutil "$APP/Contents/MacOS/Thylacine" -o "$APP.dSYM"
 strip -S "$APP/Contents/MacOS/Thylacine"
-# The helper inside is signed already, with its entitlement; the app has none.
+# What is inside is signed already, the helper with its entitlement; the app has none.
 codesign --force --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 without=(); [ -n "$feed" ] || without=(--without Sparkle.framework/Versions/B/Sparkle)   # app/src/updates.rs opens it for a feed alone

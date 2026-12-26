@@ -117,10 +117,6 @@ pub fn mac() -> Result<String, String> {
     }
 }
 
-/// For the mark of a system's disk that the machine did not have.
-const NO_SYSTEM: &str = "none";
-const NOT_THERE: &str = "the disk with the system's files is not there";
-
 /// What has to be the same for a state to be loaded.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Belongs {
@@ -130,42 +126,30 @@ pub struct Belongs {
     pub mac: String,
     /// The machine, as far as its arguments may differ from one start to the next.
     pub machine: String,
-    /// The system's disk, if the machine has one. The guest has read files of it.
-    pub system: Option<Mark>,
+    /// The disk with the system's files, which the guest has read some of.
+    pub system: Mark,
     pub pool: Mark,
-    pub disk: Mark,
 }
 
 impl Belongs {
-    /// The same, for a machine that runs and was given this disk with the system's files, or none. Its memory is of
-    /// that one, so it is not put away as a machine with another, or with none.
-    pub fn of_one_with(self, given: &Option<Mark>) -> Result<Belongs, String> {
-        match &self.system {
-            now if now == given => Ok(self),
-            None => Err(NOT_THERE.into()),
-            Some(_) => Err("the disk with the system's files is another one now".into()),
+    /// The same, for a machine that runs and was given this disk with the system's files. Its memory is of that one,
+    /// so it is not put away as a machine with another.
+    pub fn of_one_with(self, given: Option<&Mark>) -> Result<Belongs, String> {
+        match given == Some(&self.system) {
+            true => Ok(self),
+            false => Err("the disk with the system's files is another one now".into()),
         }
-    }
-
-    // Whether the machine of this page had the system's disk, and now there is none.
-    fn misses(&self, page: &str) -> bool {
-        self.system.is_none() && line(page, "system").is_some_and(|l| l != NO_SYSTEM)
     }
 
     fn page(&self, key: &str, window: &str) -> String {
         format!(
-            "{FORMAT}\nhelper {}\nmac {}\nmachine {}\nsystem {}\npool {}\ndisk {}\nkey {key}\nwindow {window}\nend\n",
+            "{FORMAT}\nhelper {}\nmac {}\nmachine {}\nsystem {}\npool {}\nkey {key}\nwindow {window}\nend\n",
             self.helper,
             self.mac,
             self.machine,
-            self.system_line(),
-            self.pool.line(),
-            self.disk.line()
+            self.system.line(),
+            self.pool.line()
         )
-    }
-
-    fn system_line(&self) -> String {
-        self.system.as_ref().map_or(NO_SYSTEM.into(), Mark::line)
     }
 
     // Why a state with this page is not one for `self`, in words for a person.
@@ -179,10 +163,7 @@ impl Belongs {
             Some("it was saved on another kind of Mac")
         } else if !is("machine", &self.machine) {
             Some("the machine was started with other settings")
-        } else if !is("system", &self.system_line())
-            || !is("pool", &self.pool.line())
-            || !is("disk", &self.disk.line())
-        {
+        } else if !is("system", &self.system.line()) || !is("pool", &self.pool.line()) {
             Some("the machine's disk has changed since")
         } else {
             None
@@ -635,22 +616,12 @@ impl Place {
         Ok((saving, theirs))
     }
 
-    /// Whether the system could start from the beginning in the place of the machine that waits: that takes its
-    /// disks too.
-    pub fn could_start(&self, now: &Belongs) -> bool {
-        fs::read(self.dir.join(PAGE))
-            .map_or(true, |page| !now.misses(&String::from_utf8_lossy(&page)))
-    }
-
     /// The machine that waits, if it belongs to `now`. An error says why not, and it stays.
     pub fn load(&self, now: &Belongs) -> Result<(Loading, UnixStream), No> {
         let refused = |e: io::Error| No::Now(e.to_string());
         let page = fs::read(self.dir.join(PAGE)).map_err(refused)?;
         let page = String::from_utf8_lossy(&page);
         // A disk that is not there can be put back, and the machine goes on.
-        if now.misses(&page) {
-            return Err(No::Now(NOT_THERE.into()));
-        }
         if let Some(why) = now.differs(&page) {
             return Err(No::Never(why.into()));
         }
@@ -844,7 +815,7 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         fs::create_dir(dir.join("keys")).unwrap();
         fs::create_dir(dir.join("system")).unwrap();
-        for f in ["system.img", "pool", "disk"] {
+        for f in ["system.img", "pool"] {
             fs::write(dir.join(f), f).unwrap();
         }
         let place = Place::new(&dir.join("system"), Keys::In(dir.join("keys")));
@@ -856,9 +827,8 @@ mod tests {
             helper: "11.1.4 abc".into(),
             mac: "Apple M2".into(),
             machine: "cpus 4 memory 2048 sound".into(),
-            system: Some(Mark::of(&at.0.join("system.img")).unwrap()),
+            system: Mark::of(&at.0.join("system.img")).unwrap(),
             pool: Mark::of(&at.0.join("pool")).unwrap(),
-            disk: Mark::of(&at.0.join("disk")).unwrap(),
         }
     }
 
@@ -1008,37 +978,19 @@ mod tests {
         })
         .contains("settings"));
         let another = || Mark::of(&at.0.join("keys")).unwrap();
-        let changes: [fn(&mut Belongs, Mark); 3] = [
-            |b, m| b.pool = m,
-            |b, m| b.disk = m,
-            |b, m| b.system = Some(m),
-        ];
+        let changes: [fn(&mut Belongs, Mark); 2] = [|b, m| b.pool = m, |b, m| b.system = m];
         for (n, change) in changes.iter().enumerate() {
             let mut b = right.clone();
             change(&mut b, another());
             assert!(other(b).contains("disk"), "{n}");
         }
-        // The disk with the system's files is not there now. It can come back, also where the machine is
-        // another one without it.
-        let gone = Belongs {
-            machine: "without that disk".into(),
-            system: None,
-            ..right.clone()
-        };
-        match place.load(&gone) {
-            Err(No::Now(why)) => assert!(why.contains("is not there"), "{why}"),
-            Err(No::Never(why)) => panic!("thrown away for a disk that can come back: {why}"),
-            Ok(_) => panic!("not refused"),
-        }
-        // Nor does it start from the beginning then, and with its disk it does.
-        assert!(!place.could_start(&gone) && place.could_start(&right));
         // A machine that runs is put away with the disk that it was given, and not without it or with another.
-        let refused = |now: &Belongs, given| now.clone().of_one_with(&given).unwrap_err();
-        assert!(refused(&gone, right.system.clone()).contains("is not there"));
-        assert!(refused(&right, Some(another())).contains("another one"));
-        assert!(refused(&right, None).contains("another one"));
-        assert_eq!(gone.clone().of_one_with(&None), Ok(gone));
-        assert_eq!(right.clone().of_one_with(&right.system), Ok(right.clone()));
+        for given in [Some(&another()), None] {
+            let why = right.clone().of_one_with(given).unwrap_err();
+            assert!(why.contains("another one"), "{why}");
+        }
+        let given = right.system.clone();
+        assert_eq!(right.clone().of_one_with(Some(&given)), Ok(right.clone()));
         // As the app finds it: by the file, and not by what is in it.
         fs::write(at.0.join("pool"), "another").unwrap();
         assert!(other(belongs(&at)).contains("disk"));

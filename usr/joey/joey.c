@@ -7743,6 +7743,7 @@ static void sd_drain_start(struct sd_daemon *d, long rd) {
 #define SYSDISK_TOP   16u    // of these for the ones at the top, which the pool's below them cannot use up
 #define SYSDISK_DEPTH 8u
 #define SYSDISK_PATH  160u
+#define SYSDISK_TEXT  256u   // what says which build a disk is of
 
 static struct {
     struct { char path[SYSDISK_PATH]; unsigned short len; unsigned char whole; } bind[SYSDISK_BINDS];
@@ -7860,14 +7861,19 @@ static long sysdisk_text(long at, const char *path, unsigned long len, char *buf
 }
 
 // Whether it is the disk that this kernel's files were made with. Both texts have the bake's own number in them.
-static int sysdisk_is_ours(long root) {
-    char ours[256], its[256];
+// Its length in `its`, or -1.
+static long sysdisk_is_ours(long root, char its[SYSDISK_TEXT]) {
+    char ours[SYSDISK_TEXT];
     long n = sysdisk_text(T_WALK_OPEN_FROM_ROOT, sysdisk_version, sizeof(sysdisk_version) - 1, ours, sizeof(ours));
-    long m = sysdisk_text(root, "thylacine-version", 17, its, sizeof(its));
+    long m = sysdisk_text(root, "thylacine-version", 17, its, SYSDISK_TEXT);
     if (n <= 0 || m <= 0) return sysdisk_no("it does not say what it is", "");
     int same = n == m;
     for (long i = 0; same && i < n; i++) same = ours[i] == its[i];
-    return same ? 0 : sysdisk_no("it is of another build than this kernel's files", "");
+    return same ? m : sysdisk_no("it is of another build than this kernel's files", "");
+}
+
+static int sysdisk_dots(const char *name, long el) {
+    return (el == 1 && name[0] == '.') || (el == 2 && name[0] == '.' && name[1] == '.');
 }
 
 // A directory below `at`, to walk on from: -1 for none of that name (or for something else than a directory, a link
@@ -7955,7 +7961,7 @@ static int sysdisk_plan(long sys, long pool, char *path, unsigned long len, unsi
             el = (long)db[off + 22] | ((long)db[off + 23] << 8);
             const char *name = (const char *)db + off + 24;
             if (off + 24 + el > dn) break;
-            if ((el == 1 && name[0] == '.') || (el == 2 && name[0] == '.' && name[1] == '.')) continue;
+            if (sysdisk_dots(name, el)) continue;
             if (!any) {
                 any = 1;
                 if (sysdisk_note(path, len, 0, depth) != 0) { (void)t_close(list); return sysdisk_left(sysdisk_many, path); }
@@ -7971,11 +7977,116 @@ static int sysdisk_plan(long sys, long pool, char *path, unsigned long len, unsi
     return sysdisk_note(path, len, 1, depth) == 0 ? 0 : sysdisk_left(sysdisk_many, path);
 }
 
+// === A pool that is new (docs/SYSTEM-DISK-DESIGN.md 7.2) ===
+//
+// The app makes a person's pool with nothing in it, and the first start makes what a pool has to have. One thing of
+// that says that nobody owns the system yet, and so gives it to whoever sits there: only a pool that has nothing at
+// all gets it, or one that was not finished. /being-made says the second. It is made first and taken away last, and
+// what a cut leaves of the pool is everything up to one moment (Stratum's commit is of the whole pool).
+static const char pool_making[] = "being-made";
+static const char pool_unowned[] = "This system has no owner yet.\n";
+
+static int pool_no(const char *what, const char *where) {
+    const char *const line[] = { "joey: the new pool: ", what, where, " FAILED\n" };
+    joey_put_line(line, sizeof(line) / sizeof(line[0]));
+    return -1;
+}
+
+static unsigned long pool_len(const char *name) {
+    unsigned long n = 0;
+    while (name[n]) n++;
+    return n;
+}
+
+static int pool_named(const char *name, long el, const char *want) {
+    long i = 0;
+    while (i < el && want[i] && name[i] == want[i]) i++;
+    return i == el && want[i] == 0;
+}
+
+// 1 for a directory with nothing in it but perhaps `but`, 0 for one that has something, -1 when that cannot be told.
+static int pool_is_empty(long at, const char *but) {
+    unsigned char *db = g_sysdisk.entries[0];
+    long list = t_open(at, ".", 1, T_OREAD), dn = 0;
+    if (list < 0) return -1;
+    int empty = 1;
+    while (empty && (dn = t_readdir(list, db, sizeof(g_sysdisk.entries[0]))) > 0)
+        for (long off = 0, el; empty && off + 24 <= dn; off += 24 + el) {
+            el = (long)db[off + 22] | ((long)db[off + 23] << 8);
+            const char *name = (const char *)db + off + 24;
+            empty = off + 24 + el <= dn && (sysdisk_dots(name, el) || pool_named(name, el, but));
+        }
+    (void)t_close(list);
+    return dn < 0 ? -1 : empty;
+}
+
+// The directory at the end of `name`, with each that is missing on the way: a handle to walk on from, or -1.
+static long pool_dir(long pool, const char *const name[], unsigned int n) {
+    long at = pool;
+    for (unsigned int i = 0; i < n; i++) {
+        long made = t_walk_create(at, name[i], pool_len(name[i]), T_OREAD, T_WALK_CREATE_DMDIR | 0755u);
+        if (made >= 0) (void)t_close(made);
+        long next = made >= 0 || made == -17 /* -T_E_EXIST */ ? sysdisk_dir(at, name[i], pool_len(name[i])) : made;
+        if (at != pool) (void)t_close(at);
+        if (next < 0) return pool_no("it takes no directory ", name[i]);
+        at = next;
+    }
+    return at;
+}
+
+// A file with this text and no other.
+static int pool_file(long at, const char *name, const char *text, long n) {
+    long fd = t_walk_create(at, name, pool_len(name), T_OWRITE, 0644u), put = 0, did = 0;
+    if (fd == -17 /* -T_E_EXIST */) fd = t_open(at, name, pool_len(name), T_OWRITE | T_OTRUNC);
+    if (fd < 0) return pool_no("it takes no file ", name);
+    while (put < n && (did = t_write(fd, text + put, (size_t)(n - put))) > 0) put += did;
+    int closed = t_close(fd);   // a write that was held back until here says here how it went
+    return put == n && closed == 0 ? 0 : pool_no("it does not take what is written to ", name);
+}
+
+// What a pool has to have, when it is new. `version` says which build made it.
+static int pool_fill(long pool, const char *version, long n) {
+    long making = t_open(pool, pool_making, sizeof(pool_making) - 1, T_OPATH | T_ONOFOLLOW);
+    if (making >= 0) (void)t_close(making);
+    int empty = making == -2 /* -T_E_NOENT */ ? pool_is_empty(pool, "") : 0;
+    if ((making < 0 && making != -2) || empty < 0) {   // no new one is like that
+        const char *const line[] = { "joey: the pool cannot be read, so nobody can say whether it is new\n" };
+        joey_put_line(line, 1);
+        return 0;
+    }
+    if (making < 0 && !empty) return 0;
+    if (making < 0 && pool_file(pool, pool_making, "", 0) != 0) return -1;
+
+    static const char *const tmp[] = { "tmp" }, *const aurora[] = { "lib", "aurora" }, *const corvus[] = { "var", "lib", "corvus" };
+    long dir = pool_dir(pool, tmp, 1);
+    if (dir < 0) return -1;
+    (void)t_close(dir);
+    if ((dir = pool_dir(pool, aurora, 2)) < 0) return -1;
+    (void)t_close(dir);
+    if (pool_file(pool, "thylacine-version", version, n) != 0) return -1;
+    if ((dir = pool_dir(pool, corvus, 3)) < 0) return -1;
+    // A system that has an owner has more there, and is not given away again, whoever made the mark.
+    static const char nobodys[] = "unfounded";
+    int unowned = pool_is_empty(dir, nobodys), rc = 0;
+    if (unowned < 0) rc = pool_no("nobody can say whether the system has an owner", "");
+    else if (unowned) rc = pool_file(dir, nobodys, pool_unowned, sizeof(pool_unowned) - 1);
+    (void)t_close(dir);
+    if (rc != 0) return -1;
+    if (t_unlink(pool, pool_making, sizeof(pool_making) - 1, 0) != 0) return pool_no("it keeps the file ", pool_making);
+    if (t_fsync(pool, 0) != 0) return pool_no("it is not saved", "");
+    const char *const line[] = { "joey: the pool was ", empty ? "empty" : "not finished", " and has now what a first start needs OK\n" };
+    joey_put_line(line, sizeof(line) / sizeof(line[0]));
+    return 0;
+}
+
 // Before the pivot, on the two bare trees.
 static int sysdisk_look(long sys, long pool) {
     static char path[SYSDISK_PATH];
+    char version[SYSDISK_TEXT];
+    long n = sysdisk_is_ours(sys, version);
+    if (n < 0 || pool_fill(pool, version, n) != 0) return -1;
     path[0] = 0;
-    return sysdisk_is_ours(sys) != 0 ? -1 : sysdisk_plan(sys, pool, path, 0, 0);
+    return sysdisk_plan(sys, pool, path, 0, 0);
 }
 
 // After it. The initrd's lib/ goes in front of what is at /lib then, so this comes before that.
