@@ -936,7 +936,7 @@ The `RFNOTEG` rfork bit (already reserved in `proc.h`) selects share-vs-copy of 
 |---|---|---|---|
 | 44 | `SYS_NOTE_OPEN` | (none) | fd of the calling Proc's note Spoor read end |
 | 45 | `SYS_NOTIFY` | `handler_va` | 0 / -EINVAL — register the async handler (0 clears) |
-| 46 | `SYS_NOTED` | `arg` (0 = NCONT, 1 = NDFLT) | NEVER RETURNS NORMALLY (or -EINVAL if outside a handler) |
+| 46 | `SYS_NOTED` | `arg` (0 = NCONT, 1 = NDFLT, 2 = NINTR) | NEVER RETURNS NORMALLY (or -EINVAL if outside a handler) |
 | 47 | `SYS_POSTNOTE` | `pid`, `name_va`, `name_len` | 0 / -EINVAL / -EFAULT / -EACCES / -ESRCH / -EAGAIN; a self-post of a fault snare does not return |
 | 48 | `SYS_NOTE_MASK` | `new_mask`, `old_mask_out_va` | 0 / -EINVAL |
 | 138 | `SYS_POSTNOTE_TID` | `tid`, `name_va`, `name_len` | 0 / -EINVAL / -EFAULT / -ESRCH / -EAGAIN; a fault snare does not return |
@@ -978,6 +978,7 @@ Two delivery paths consume the same queue; **every posted non-`kill` note is con
 **`SYS_NOTED(arg)`**:
 - arg == 0 (NCONT): validate `t->in_handler == true`; restore the whole saved context from the Thread (`notes_noted_restore`: every GPR, `sp`, `elr`, `spsr`, and the FP/SIMD half), never from user memory, so no user-written word reaches `pstate` or `pc`; clear `in_handler`; eret to the restored user state. (This text said `elr` and `sp` were restored from a user-stack `ureg`; the save has been whole since task #96.)
 - arg == 1 (NDFLT): take the note's default action, which since #15 is PER-NOTE (`notes_default_action` reads the `dfl` column of `g_known_notes`): TERMINATE → `exits(name)`, noreturn (`interrupt`/`kill`/`pipe`/`term`/`tty:quit`/`tty:hup`); STOP → restore the pre-handler context as NCONT does, then arm the job stop, and the EL0-return tail parks the thread (`tty:susp`; discarded with a 0 return if EITHER premise fails at apply time: the caller's pgrp is orphaned, OR the stop is STALE — #240's `Proc.susp_stop_armed`, set on the susp's post and cleared by any intervening cont, since #15's decide-at-POST / apply-at-NDFLT split leaves a full EL0 handler execution in which a cont can overtake the susp); IGNORE → restore and return, identical to NCONT (`child_exit`/`tty:winch`/`tty:cont`). Only the TERMINATE arm never returns.
+- arg == 2 (NINTR; operator vote 233, 2026-12-26): as NCONT, and the next system call of the resumed code does not wait. A wait of it that a caught note may end (§8.8.3: a listed call, a table that governs) answers `-T_E_INTR` at once, and the call is not re-issued, whatever `SA_RESTART` says. A poll with a timeout of 0 that finds nothing answers it too, as Linux's does with a signal pending. The promise is for that one call, whether it had to wait or not (`Thread.note_break`: `NEXT` until the call's entry, `NOW` for the call). If another note's handler runs first, the promise waits with the interrupted context (`SAVED`), so that the handler's own calls wait as ever; a fork from inside that handler copies it. What it is for: a program looks at a flag that a handler sets, and then waits. A note that comes between the two is taken by the handler, and the wait behind it has nothing left to end it. The handler alone can tell (it knows whether its thread was on the way to such a wait), so it answers with NINTR. The C library's thread cancellation needs it; FreeBSD's `thr_wake(2)` on the caller's own thread is the same thing, and Linux's musl moves the interrupted PC instead, which a handler here never sees.
 - Anything else → `-EINVAL`.
 
 **Async-safety**: delivery happens only at an EL0-return tail, before `eret`. A syscall, a fault and an interrupt from EL0 all reach it with no kernel lock held on that CPU (a syscall acquires and releases its locks within its body; an interrupt from EL0 interrupted no kernel code). Handlers therefore can never observe a partial-kernel state. Since #964 the tail also runs on an IRQ return, so a note can stop EL0 at any instruction, not only at a syscall boundary: that is why step 6 saves the whole register file and FP state, and why nothing on the path reads a syscall result. The lock discipline in steps 1-5 above ensures the queue-mutation is atomic w.r.t. concurrent fd-reads from another Thread.
@@ -1907,7 +1908,10 @@ owning thread. The vivarium dispatcher sets it for a call on the list, and the
   `pwrite64` and `ioctl`. A slow file is a socket, a pipe or FIFO, or a
   character device such as a pts. It is recognised by a socket-table row, or
   else by the Dev's stat type (`S_IFIFO` or `S_IFCHR`). The answer is learned
-  once per open file and cached on the Spoor.
+  once per open file and cached on the Spoor. A file whose Dev says that its bytes
+  are stored or made up (`Dev.stored`: a file of the ramfs, `/dev/zero`,
+  `/dev/full`, `/dev/random`, `/dev/urandom`) never keeps a reader waiting, so it
+  is not slow whatever its type, and no stat is asked.
 - **Never:** everything else, including every page fault.
   `userland_demand_page` clears the flag for the page-in and restores it
   afterwards. A copy-out that faults inside an interruptible `read` therefore
@@ -1938,7 +1942,7 @@ for it:
 trip per open. The bit covers the open's wait and not the walk to it: a failed walk
 has no errno to carry `EINTR` and reads as `ENOENT`, so the resolver rides a caught
 note through the walk, as a Linux path lookup does, for either phenotype. A native slow file is its stat type: `S_IFIFO`, `S_IFCHR` or
-`S_IFSOCK`. netd's `data` reports `S_IFSOCK`, and its question files `cs` and
+`S_IFSOCK`, with the same exception for `Dev.stored`. netd's `data` reports `S_IFSOCK`, and its question files `cs` and
 `dns`, whose answer may be ten seconds away, report `S_IFCHR`. Its `listen` is a
 plain file: a note that unwound the read of it would lose the connection it names.
 
@@ -2107,9 +2111,8 @@ of `ppoll` and `pselect6`, and `rt_sigpending` sit on the same cores (operator v
   (signal(7)). A note no handler takes leaves it standing: `NOTE_WF_NOHAND`, Linux's
   `ERESTARTNOHAND`, re-issues the call after the tail has taken the note, so a stop and
   a cont or a default-ignored note do not end it. The call sets that flag and its own
-  interruptibility itself, because the native class runs only for a Proc with a handler or
-  a notes fd, and a peer can install the first handler while this wait stands. A Proc no
-  table governs gets `-EINVAL`, since no note could end its wait.
+  interruptibility itself: it is no row of the native class's table, which has no such
+  answer. A Proc no table governs gets `-EINVAL`, since no note could end its wait.
 - **In a handler** no other handler can run. The call leaves the masks alone, waits until
   a note its mask admits is queued that a handler would take, and answers `-EINTR`; that
   note runs when the outer handler returns. This is a stated imprecision, and nesting is
@@ -2347,22 +2350,22 @@ of 13312 B).
 
 | what lies on the stack | plain kernel | with its tests |
 |---|---|---|
-| a thread from user mode: a system call, everything below included | **12928 B, 78.9%** | 12912 B, 78.8% |
-| of it, an interrupt on top: a second exception frame (288) and its deepest handler | 1504 B | 1456 B |
-| the deepest kernel thread, `loom_sqpoll_main`, an interrupt included | 11200 B | 11104 B |
+| a thread from user mode: a system call, everything below included | 13056 B, 79.7% | **13120 B, 80.1%** |
+| of it, an interrupt on top: a second exception frame (288) and its deepest handler | 1520 B | 1536 B |
+| the deepest kernel thread, `loom_sqpoll_main`, an interrupt included | 11008 B | 11024 B |
 
-The deepest system calls are a Linux phenotype's. In the plain kernel it is the 4 KiB staging
-frame of `spoor_rw_user`, and below it a page of `/ctl/9p-sessions`, rendered in another
-(`devctl_read_rendered`) by a walk over the sessions that can end a connection. With the tests
-it is a `pselect6`: the 64 places of a short poll (`pass_few`), and below them the 9P client
-that waits for an answer. A system call takes no preemption that was put off
-(`preempt_check_irq` returns at once under `in_syscall`), and no page fault reads a terminal,
-which backs no mapping (section 6.5): the gate counts neither. An open of a relative path
-is not far behind. It has a KiB for the path, a second
-one for the path joined to the working directory
+The deepest system call is a Linux phenotype's open of a relative path, in both. It has a
+KiB for the path, a second one for the path joined to the working directory
 (`sys_resolve_in_cwd`), and below them the walk, which crosses a union through a symbolic
-link. A walk cannot end the session it walks in, which its own file holds; a close elsewhere can,
-and with it the session that took its place, and the gate counts both. `exception_irq_curr_el` and
+link. That walk wants a number and finds none free, so it lets go of what the image cache holds
+of its session, and below the last of those closes an answer of the 9P client refuses a number and
+says so. A walk cannot end the session it walks in, which its own file holds; a close elsewhere can,
+and with it the session that took its place, and the gate counts both. Not far behind are the
+4 KiB staging frame of `spoor_rw_user`, with a page of `/ctl/9p-sessions` below it that is
+rendered in another (`devctl_read_rendered`), and a `pselect6` with the 64 places of a short
+poll (`pass_few`). A system call takes no preemption that was put off (`preempt_check_irq`
+returns at once under `in_syscall`), and no page fault reads a terminal, which backs no
+mapping (section 6.5): the gate counts neither. `exception_irq_curr_el` and
 `preempt_check_irq` are sequential `bl`s, so they do not nest, and IRQ entry masks,
 so there is no second interrupt frame.
 
@@ -2379,11 +2382,12 @@ so there is no second interrupt frame.
   member, variable or parameter. An origin the check cannot follow FAILS the build.
 - **The kernel threads**, whose chains begin at the entry a `thread_create` is given.
 
-What a call graph cannot know stands in four tables of the check, each row with its
+What a call graph cannot know stands in five tables of the check, each row with its
 reason (a walk of names closes no connection; a session's transport is a pipe). A row that
 keeps nothing out fails too. One table says which functions a chain may hold more than once:
 until it did, a relative path's second resolution was refused as a repetition, and the
-chains below it were not counted at all. The figure is an upper bound where the graph follows a call
+chains below it were not counted at all. Another says below which function such a one is in a
+chain once at most after all. The figure is an upper bound where the graph follows a call
 that cannot happen in that order, and it holds for what the check reads: not for the boot
 CPUs' own stacks, and not for the bodies of the kernel's tests.
 
@@ -5352,7 +5356,7 @@ The rule now: **every producer pushes a UNIT under ONE ring-lock hold** (`cons_t
 
 | producer | context | unit | when the ring cannot take it |
 |---|---|---|---|
-| kernel diagnostic (`struct cons_diag_line`, caller-stack assembled: `cons_diag_line_puts/putdec/puthex64/emit`; the two `proc.c` sites + the #95 drop report in `cons.c`) | IRQ / under a spinlock irqsave | one line, ≤ `CONS_DIAG_LINE_MAX` (256; over-length is cut, the terminator forced) | dropped **whole**, `dropped += len` |
+| kernel diagnostic (`struct cons_diag_line`, caller-stack assembled: `cons_diag_line_puts/putdec/puthex64/emit`; the two `proc.c` sites + the #95 drop report in `cons.c`) | IRQ / under a spinlock irqsave | one line, in the buffer its caller gives, ≤ `CONS_DIAG_LINE_MAX` (256; over-length is cut, the terminator forced) | dropped **whole**, `dropped += len` |
 | echo (`cons_rx_input`'s staged `echo[]`) | UART RX IRQ | the staged bytes (≤ `CONS_ECHO_MAX`, e.g. `\b \b`) | dropped whole, counted |
 | `cons_output_write` (role held; `/dev/cons` + SYS_PUTS) | process | a staged chunk of ≤ `CONS_TX_STAGE` (512) cooked bytes, cut back to the last NL when the input continues, so lines stay whole across chunks | pushes what fits under one hold, then the #67 room-wait (deadline → short write, as before) for the rest |
 
