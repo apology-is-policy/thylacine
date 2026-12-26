@@ -1394,6 +1394,8 @@ void test_cons_eof_refused_whole(void);
 void test_cons_eof_behind_a_full_ring(void);
 void test_cons_eof_goes_with_its_episode(void);
 void test_cons_eof_refused_of_the_feed(void);
+void test_cons_eof_ends_its_own_job_only(void);
+void test_cons_episode_abandoned_keeps_its_keys(void);
 void test_cons_cook_canonical_poll_edge(void);   // LS-8b audit F2a
 void test_cons_drain_tap_mirrors_output(void);       // G-4
 void test_cons_sys_puts_uses_shared_console_path(void);  // #76

@@ -1070,6 +1070,9 @@ void test_account_query_v1_writes_no_byte_past_168(void) {
 void test_account_query_v3_has_the_room_of_each_class(void) {
     struct MemoryAccount *up = account_child(account_root()), *a = up ? account_child(up) : NULL;
     TEST_ASSERT(a != NULL, "an account below another");
+    struct account_query3 bare;
+    account_query3_fill(a, &bare);
+    const u64 all = (u64)(capacity_pool_pages() - capacity_pool_charged()) << PAGE_SHIFT;
     u64 of_up[ACCOUNT_CLASSES] = { 9u << PAGE_SHIFT, ~0ull, ~0ull, ~0ull };
     u64 of_a[ACCOUNT_CLASSES]  = { ~0ull, ~0ull, 7u << PAGE_SHIFT, 3u << PAGE_SHIFT };
     bool set = account_set_limits(up, of_up) == 0 && account_set_limits(a, of_a) == 0;
@@ -1084,6 +1087,10 @@ void test_account_query_v3_has_the_room_of_each_class(void) {
     account_unref(a);
     account_unref(up);
 
+    TEST_ASSERT(bare.room[CLASS_ALLOC] == all && bare.room[CLASS_META] == all && bare.room[CLASS_RETAIN] == all,
+                "with no limit on the way up every RAM class has what the pool has");
+    TEST_ASSERT(bare.room[CLASS_DEVICE] > all, "and device memory, which is not the pool's, more");
+    TEST_EXPECT_EQ(bare.q.q.headroom, all, "headroom too");
     TEST_ASSERT(set, "limits on both");
     TEST_ASSERT(q.q.q.h.version == ACCOUNT_QUERY_VERSION3 && q.q.q.h.size == 224u, "version 3 is 224 bytes");
     TEST_EXPECT_EQ(q.q.fids.limit, ACCOUNT_LIMIT_NONE, "with version 2's record in front");

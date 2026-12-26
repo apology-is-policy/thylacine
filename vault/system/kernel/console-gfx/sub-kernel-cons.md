@@ -114,7 +114,8 @@ echoing modes only, and cosmetic.
 A SAK while an episode is open saves no owner, so the owner END restores is the
 one from before the episode began (`cons.episode_repeat_sak_keeps_saved_owner`).
 BEGIN empties the input, so what waits when the episode closes was typed to the
-authority. Keys it left in raw mode, the mode BEGIN sets, are the next reader's. If it
+authority. If the authority is gone, all of it is forgotten, for it may be the rest of a
+passphrase (S29-576, `cons.episode_abandoned_keeps_its_keys`). Of a live one, keys it left in raw mode, the mode BEGIN sets, are the next reader's. If it
 has set a line mode of its own, all of it is forgotten, by the function BEGIN uses: an
 end of input would end whoever reads next, and an unfinished line would be finished by
 them. Taking only the ends out could leave the ring empty and the side queue not, and
@@ -124,7 +125,10 @@ then no later key wakes a reader (S29-571; `cons.eof_goes_with_its_episode`).
 when a line does not fit, and the renderer offers the rest again, by then perhaps to a raw
 prompt, where ^D ends the session. `cons_feed_keep` notes the length and a sum of what a
 line mode refused, if a ^D is among it; a write that begins with those bytes is the offer
-again, and its ^D carries the side queue's END mark. A renderer that has dropped the rest
+again. The mode write that leaves the line mode marks them gone (`feed_gone`), and a ^D
+among those is taken and nothing is left of it. A refusal is judged against the count of
+line modes left (`line_modes_left`), so a mode write between it and the note is not missed.
+A renderer that has dropped the rest
 sends other bytes, and they are what they are (`cons.eof_refused_of_the_feed`). No copy is
 kept: two texts with one sum would cost one ^D.
 
@@ -406,9 +410,10 @@ starts the queue and both refusing arms need the ring more than half full, a
 non-empty queue implies a non-empty ring once the reader has moved, so poll's
 `count > 0` and the reader's sleep cannot strand a queued byte. The mode write that
 takes ends out of the ring can empty it with no reader due, so it moves the queue in
-the same lock hold. A ^D read in line mode that must wait is an *end* entry: line mode
-takes it as an end of input, and raw mode takes it and leaves nothing, for it went with
-the mode it was typed in; one read raw is a key.
+the same lock hold. A ^D read in line mode that must wait is an *end* entry, and that mode
+write takes those out of the queue as well: a ^D goes with the line mode it was typed in,
+and is neither the raw prompt's key nor the next job's end (S29-575,
+`cons.eof_ends_its_own_job_only`). One read raw is a key.
 
 Two properties make the refusal honest rather than a narrower drop:
 

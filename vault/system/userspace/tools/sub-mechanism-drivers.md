@@ -185,11 +185,12 @@ open item, not a property.
 A raw-mode app that stops reading its master fills the m2s ring, and the
 master write of the next key returns 0 -- not an error. ptyhost's input pump
 exited on it for good (and the kaua-term, sharing the shape, tore the key
-sequence). Both now retry a zero count up to 200 x 1 ms, parked in torpor,
-before dropping the remainder; ptyhost exits its pump only on a negative
-count. The master-write lock is held across the nap, so a terminal reply
-(CPR) can wait <= 200 ms and then itself retry <= 200 ms -- a bounded 400 ms
-stall, never a deadlock, because the holder always gives up.
+sequence). Both now hold what is refused and offer it again, with what is typed
+later behind it ([[sub-ptyhold]], `typed`; until 2026-12-26 they gave each write
+200 tries and dropped the rest). ptyhost exits its pump only on a negative count.
+At the end of its own input it goes on offering while the program reads. The outer
+terminal may be a pts, whose data file cannot be polled: ptyhost polls its ready
+sibling (`kaua::source::pts_ready_fd`).
 
 
 ## Raw Loom caller ownership (October 4)

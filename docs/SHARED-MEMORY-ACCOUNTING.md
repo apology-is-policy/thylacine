@@ -1278,6 +1278,7 @@ otherwise, which harms nothing: a Proc keeps its account across an exec.
 
 Version 3 of the query is version 2 with four numbers behind it: for each class the room left under
 its nearest limit, and for a RAM class that meets none under what the pool has left, in bytes.
+Device memory is not the pool's, so with no limit its number is only very large.
 `headroom` stays what it was, the room of the one class that `limiting` names. As with that figure,
 an ancestor beyond the nearest limit can be tighter (vote 65), and only a refusal tells the truth.
 

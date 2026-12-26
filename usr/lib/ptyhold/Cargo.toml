@@ -7,5 +7,10 @@ edition = "2021"
 name = "ptyhold"
 path = "src/lib.rs"
 
+[features]
+default = ["hold"]
+# The mint and the spawn, which need the system; without them `typed` alone, for a host's tests.
+hold = ["dep:libthyla-rs"]
+
 [dependencies]
-libthyla-rs = { path = "../libthyla-rs" }
+libthyla-rs = { path = "../libthyla-rs", optional = true }

@@ -224,9 +224,12 @@ struct cons_input {
     u32         side_count;
 
     // What a line mode refused of the feed's last write, if a ^D is among it: so many
-    // bytes, with this sum (cons_feed_keep).
+    // bytes, with this sum (cons_feed_keep). The first `feed_gone` of them were refused
+    // by a line mode that has been left since. `line_modes_left` counts those.
     u32         feed_kept;
+    u32         feed_gone;
     u64         feed_kept_sum;
+    u32         line_modes_left;
 
     // #95: set by any drop site, drained by console_mgr, which emits ONE loud
     // line in process context (the intr/sak/pollwake deferred-relay pattern --
@@ -1379,7 +1382,8 @@ static void cons_rx_fx_release(const struct cons_rx_fx *fx) {
 // SIGNALLED: an ISIG character it acted on, never data whatever the mode is now;
 // only its discard of the pending line is left, and it happens here, in the
 // character's place in the stream. LITERAL: a Ctrl-C read with ISIG clear, data
-// whatever the mode is now. END: a ^D read in line mode, which goes with it.
+// whatever the mode is now. An END entry is here only in the line mode it was read in
+// (cons_leave_line_mode_locked), where it is the ^D it is.
 static bool cons_rx_take_locked(u8 byte, bool is_break, u32 marks,
                                 struct cons_rx_fx *fx) {
     bool accepted = true;
@@ -1408,8 +1412,6 @@ static bool cons_rx_take_locked(u8 byte, bool is_break, u32 marks,
             // it are discarded and the ones after survive, as if the ring had
             // had room.
             if (tio & CONS_ICANON) g_cons.line_len = 0u;
-        } else if ((marks & CONS_SIDE_END) && !(tio & CONS_ICANON)) {
-            // Taken, and nothing is left of it (cons_leave_line_mode_locked).
         } else if (byte == 0x03u && (tio & CONS_ISIG) && !(marks & CONS_SIDE_LITERAL)) {
             // ISIG: Ctrl-C is cooked-consumed -> the deferred `interrupt` note
             // (the LS-5 path). ISIG clear -> 0x03 falls through as a data byte.
@@ -1509,9 +1511,14 @@ static bool cons_rx_take_locked(u8 byte, bool is_break, u32 marks,
 // `feed`: the byte comes from the renderer's feed, which an open episode
 // refuses. Asked under the lock BEGIN discards the ring under, so a byte that
 // passed cons_feed_write's lockless check while BEGIN ran is not the first
-// byte the trusted reader sees. `marks` as for cons_rx_take_locked. A refusal says in
-// `*line_mode` whether it was a line mode's.
-static bool cons_rx_accept(u8 byte, bool is_break, bool feed, u32 marks, bool *line_mode) {
+// byte the trusted reader sees.
+struct cons_feed_at {
+    u32  at;        // the byte's place in its write
+    u32  again;     // so many at the front were offered before (cons_feed_again)
+    bool line;      // a refusal's answer: it was a line mode's,
+    u32  modes;     //   and so many had been left by then
+};
+static bool cons_rx_accept(u8 byte, bool is_break, struct cons_feed_at *feed) {
     struct cons_rx_fx fx;
     cons_rx_fx_init(&fx);
     irq_state_t s = spin_lock_irqsave(&g_cons.lock);
@@ -1519,16 +1526,19 @@ static bool cons_rx_accept(u8 byte, bool is_break, bool feed, u32 marks, bool *l
         spin_unlock_irqrestore(&g_cons.lock, s);
         return false;
     }
-    bool accepted = cons_rx_take_locked(byte, is_break, marks, &fx);
-    if (!accepted) *line_mode = (cons_termios_load() & CONS_ICANON) != 0u;
+    bool gone = feed && byte == CONS_EOF && feed->at < feed->again && feed->at < g_cons.feed_gone;
+    bool accepted = gone || cons_rx_take_locked(byte, is_break, 0u, &fx);
+    if (feed && !accepted) {
+        feed->line  = (cons_termios_load() & CONS_ICANON) != 0u;
+        feed->modes = g_cons.line_modes_left;
+    }
     spin_unlock_irqrestore(&g_cons.lock, s);
     cons_rx_fx_release(&fx);
     return accepted;
 }
 
 bool cons_rx_input(u8 byte, bool is_break) {
-    bool line_mode;
-    return cons_rx_accept(byte, is_break, /*feed=*/false, 0u, &line_mode);
+    return cons_rx_accept(byte, is_break, NULL);
 }
 
 // The ISIG arm for a Ctrl-C a feed holds behind a refused terminator (see
@@ -1629,13 +1639,26 @@ static void cons_side_move(void) {
     }
 }
 
-// A mode write that clears ICANON. An end of input that nobody has read goes with line
-// mode: the raw reader is a shell's prompt, and there ^D is the key that ends the
-// session (PTY-DESIGN "The mark goes with line mode"). One that still waits in the side
-// queue is marked, and goes when it is taken. The text goes to the reader. Taking the
-// ends out can empty the ring with no reader due, so the side queue's invariant is
-// restored here; the loop is at most the queue long. Caller holds g_cons.lock, has
-// stored the new mode, and releases `fx` after the unlock.
+// What was typed and nobody has read is nobody's any more: the unfinished line, the
+// ring, the serial bytes the ring had no room for, and what the feed was refused. Not
+// delivered, and not counted as a drop. Caller holds g_cons.lock.
+static void cons_forget_input_locked(void) {
+    g_cons.line_len = 0u;
+    g_cons.head = g_cons.tail = 0u;
+    cons_count_store(0u);
+    g_cons.side_head = 0u;
+    g_cons.side_count = 0u;
+    g_cons.feed_kept = 0u;
+}
+
+// A mode write that clears ICANON. An end of input that nobody has read goes with the
+// line mode it was typed in: the raw reader is a shell's prompt, where ^D is the key
+// that ends the session, and the next line mode is another job's (PTY-DESIGN "The mark
+// goes with line mode"). So does one that waits in the side queue, and one the renderer
+// still holds. The text goes to the reader. Taking the ends out can empty the ring with
+// no reader due, so the side queue's invariant is restored here; each loop is at most
+// the queue long. Caller holds g_cons.lock, has stored the new mode, and releases `fx`
+// after the unlock.
 static void cons_leave_line_mode_locked(struct cons_rx_fx *fx) {
     u32 had = cons_count_load(), kept = 0u;
     for (u32 i = 0; i < had; i++) {
@@ -1646,6 +1669,17 @@ static void cons_leave_line_mode_locked(struct cons_rx_fx *fx) {
     }
     g_cons.tail = (g_cons.head + kept) & (CONS_RING_SIZE - 1u);
     cons_count_store(kept);
+    had = g_cons.side_count;
+    kept = 0u;
+    for (u32 i = 0; i < had; i++) {
+        u16 e = g_cons.side[(g_cons.side_head + i) & (CONS_SIDE_SIZE - 1u)];
+        if (e & CONS_SIDE_END) continue;
+        g_cons.side[(g_cons.side_head + kept) & (CONS_SIDE_SIZE - 1u)] = e;
+        kept++;
+    }
+    g_cons.side_count = kept;
+    g_cons.feed_gone = g_cons.feed_kept;
+    g_cons.line_modes_left++;
     cons_deliver_partial_line_locked(&fx->wake_data, &fx->wake_mgr);
     while (cons_count_load() == 0u && fx->necho == 0 && cons_side_move_locked(fx)) {}
 }
@@ -1854,8 +1888,7 @@ void cons_test_reset(void) {
     g_cons.rx_drop_ring = 0u;
     g_cons.rx_drop_modeflush = 0u;
     g_cons.rx_drop_side = 0u;
-    g_cons.side_head = 0u;                      // vote 73: the side queue empty
-    g_cons.side_count = 0u;
+    cons_forget_input_locked();
     cons_dropreport_store(false);
     g_cons.drop_reported = false;
     spin_unlock_irqrestore(&g_cons.lock, s);
@@ -2279,17 +2312,6 @@ static void cons_episode_diag(const char *what) {
     (void)cons_diag_line_emit(&l);
 }
 
-// What was typed and nobody has read is nobody's any more: the unfinished line, the
-// ring, and the serial bytes the ring had no room for. Not delivered, and not counted
-// as a drop. Caller holds g_cons.lock.
-static void cons_forget_input_locked(void) {
-    g_cons.line_len = 0u;
-    g_cons.head = g_cons.tail = 0u;
-    cons_count_store(0u);
-    g_cons.side_head = 0u;
-    g_cons.side_count = 0u;
-}
-
 // BEGIN. Called by proc_console_sak (console_mgr's process context) UNDER
 // g_proc_table_lock, so the trusted Proc it decided on cannot die, relinquish
 // or be replaced between the decision and this; the arm is re-checked under
@@ -2320,16 +2342,18 @@ bool cons_episode_begin(void) {
 // the attached authority made meanwhile is deliberately overwritten -- END
 // means "as before"), clear the flag, wake the frozen world. True iff an
 // episode was open.
-static bool cons_episode_close(const char *what) {
+//
+// BEGIN emptied the input, so what waits was typed to the authority. If that is gone it
+// is a passphrase cut short, and it is nobody's. A live one has read what it wanted: keys
+// typed ahead in raw mode are the next reader's, and of a line mode of its own nothing is
+// handed on, for an end would end whoever reads next.
+static bool cons_episode_close(const char *what, bool reader_gone) {
     irq_state_t s = spin_lock_irqsave(&g_cons.lock);
     if (!cons_episode_active_load()) {
         spin_unlock_irqrestore(&g_cons.lock, s);
         return false;
     }
-    // BEGIN emptied the input, so what waits was typed to the authority. In a line mode
-    // of its own none of it is handed on: an end would end whoever reads next, whatever
-    // mode it reads in. Keys typed ahead in raw mode are the next reader's.
-    if (cons_termios_load() & CONS_ICANON) cons_forget_input_locked();
+    if (reader_gone || (cons_termios_load() & CONS_ICANON)) cons_forget_input_locked();
     cons_termios_store(g_cons.episode_saved_termios);
     cons_episode_active_store(false);
     spin_unlock_irqrestore(&g_cons.lock, s);
@@ -2339,14 +2363,14 @@ static bool cons_episode_close(const char *what) {
 }
 
 bool cons_episode_end(void) {
-    return cons_episode_close("END");
+    return cons_episode_close("END", false);
 }
 
 // The fail-safe close: the trusted authority died, relinquished, or was
 // replaced (proc.c, under g_proc_table_lock). The same transition; a distinct
 // entry so the diagnostic names the cause.
 bool cons_episode_abandon(void) {
-    return cons_episode_close("ABANDONED (trusted proc gone)");
+    return cons_episode_close("ABANDONED (trusted proc gone)", true);
 }
 
 static int cons_reader_slot_free(void *arg) {
@@ -2837,9 +2861,11 @@ short cons_drain_poll(short events, struct poll_waiter *pw) {
 }
 
 // A ^D that a line mode refused goes with that mode, as one that waits in the side
-// queue does (CONS_SIDE_END). It waits with the renderer, which offers what was refused
-// again, first: so a write that begins with those bytes is that offer. A renderer that
-// has dropped them sends others, and its next ^D is the key it is.
+// queue does (cons_leave_line_mode_locked). It waits with the renderer, which offers
+// what was refused again, first, and never holds more than CONS_FEED_KEPT: so a write
+// that begins with those bytes is that offer. A renderer that has dropped them sends
+// others, and its next ^D is the key it is.
+#define CONS_FEED_KEPT 4096u
 static u64 cons_feed_sum(const u8 *b, u32 n) {
     u64 sum = 0xcbf29ce484222325ull;                 // FNV-1a
     for (u32 i = 0; i < n; i++) sum = (sum ^ b[i]) * 0x100000001b3ull;
@@ -2852,12 +2878,20 @@ static u32 cons_feed_again(const u8 *b, long n) {
     spin_unlock_irqrestore(&g_cons.lock, s);
     return kept != 0u && (long)kept <= n && cons_feed_sum(b, kept) == sum ? kept : 0u;
 }
-static void cons_feed_keep(const u8 *b, u32 n) {
+// The `n` bytes at `b` of a write are left. All that a line mode refused are kept, and
+// else what is left of what was kept.
+static void cons_feed_keep(const u8 *b, u32 n, const struct cons_feed_at *f) {
+    if (!f->line) n = f->again > f->at ? f->again - f->at : 0u;
+    if (n > CONS_FEED_KEPT) n = CONS_FEED_KEPT;
     bool end = false;
     for (u32 i = 0; i < n && !end; i++) end = b[i] == CONS_EOF;
-    u64 sum = end ? cons_feed_sum(b, n) : 0u;
+    if (!end) n = 0u;
+    u64 sum = cons_feed_sum(b, n);
     irq_state_t s = spin_lock_irqsave(&g_cons.lock);
-    g_cons.feed_kept     = end ? n : 0u;
+    u32 gone = f->again && g_cons.feed_gone > f->at ? g_cons.feed_gone - f->at : 0u;
+    if (!f->line || f->modes != g_cons.line_modes_left || gone > n) gone = n;
+    g_cons.feed_kept     = n;
+    g_cons.feed_gone     = gone;
     g_cons.feed_kept_sum = sum;
     spin_unlock_irqrestore(&g_cons.lock, s);
 }
@@ -2910,22 +2944,22 @@ long cons_feed_write(const void *buf, long n) {
     if (!buf || n < 0) return -1;
     if (cons_episode_active_load()) return -1;
     const u8 *bytes = (const u8 *)buf;
-    const long again = (long)cons_feed_again(bytes, n);
-    bool line_mode = false;
+    struct cons_feed_at f = { .again = cons_feed_again(bytes, n) };
     long i = 0;
     for (; i < n; i++) {
         if (cons_episode_active_load()) break;
         cons_test_window();
-        u32 marks = i < again && bytes[i] == CONS_EOF ? CONS_SIDE_END : 0u;
-        if (cons_rx_accept(bytes[i], /*is_break=*/false, /*feed=*/true, marks, &line_mode)) continue;
+        f.at = (u32)i;
+        if (cons_rx_accept(bytes[i], /*is_break=*/false, &f)) continue;
         long at = i + 1;
         while (at < n && bytes[at] != 0x03u) at++;
         if (at == n || !cons_feed_intr_past_refusal()) break;
         i = at;
-        line_mode = false;
+        f.line = false;
     }
-    long left = i == n ? 0 : line_mode ? n - i : again > i ? again - i : 0;
-    cons_feed_keep(bytes + i, (u32)left);
+    f.at = (u32)i;
+    cons_test_window();
+    cons_feed_keep(bytes + i, (u32)(n - i), &f);
     return i;
 }
 

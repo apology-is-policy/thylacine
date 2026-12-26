@@ -223,8 +223,8 @@ given_back 3 0
 lc_pass "a tile has its pixels once another program of the session gives memory back, with no key pressed"
 
 # The same with 6 MiB back of about 100, so that the account's level stays what it was and nobody is told.
+# Workspace 1 is in front, and its tiles have their pixels.
 room all
-show 1 $one
 show 2 $two
 typed "capacity-probe hold 40 60 & capacity-probe hold 3 25\n"
 holds 2

@@ -22,6 +22,21 @@ needed the operator.
 
 
 ---
+## 2026-12-26 (corona, 10:28Z-10:48Z): round 11 finds no defect of weight, and the ^D belongs to one line mode
+
+Branch corona/relief, on 952530670. Opus 5.6. Audit round 11, one Opus reviewer over round 10's cures: 0 P0, 0 P1, 0 P2, 4 P3. The unmap and its helpers, the dead Proc's peak, the slow look, the host fixtures and the stack checker's row held.
+
+**What was booted.** f3785948c passes 3267 of 3267 kernel tests on the Pi and 952530670 3268 of 3268. Of the new tests' 20 planted faults 19 are red for their own reason; the one that stayed green recorded the last page count in the peak's place, and the test's child now gives its memory back before it ends. The plain kernel's deepest stack is 13,088 of 13,312 bytes by clang 19, with the new row for a block whose last page lets its account go.
+
+**A ^D goes with its own line mode, not with any (S29-574, S29-575).** The reviewer ran the console's functions on the host and showed that the mark said "typed in a line mode" and not in which: `sleep` in front, a ^D behind a full ring, the raw prompt, and then the next job's input ended. Leaving a line mode now takes its waiting ends out everywhere: the ring, the side queue, and what the renderer or a terminal still holds. The terminals were the other half. `kaua-term` and `ptyhost` gave each write 200 tries and dropped the rest, so a ^D that had been dropped looked like one offered again, and a second one waited unseen in the pipe. They now hold what is refused, with later keys behind it, as the console's renderers have since #129 (`ptyhold::typed`, four host tests). While something is held they go on listening, so a resize or a ^C is not held up either.
+
+**An authority that dies leaves a passphrase to nobody (S29-576, I-27).** Older than the range. If corvus died while a key was typed, the unread rest went to the shell that was frozen behind it. The design said that no secret is in flight then, because the only reader is dead; the unread keys are.
+
+**Two reds of my own making on the Pi.** The new leg `little` of `ls-halcyon-relief` waited for pixels that the tile already had. And my scratch scenario for S29-570 took imperium's announcement for its answer, so what imperium says under the QUICK joey is still not shown.
+
+**Not run:** this commit's kernel tests, the two terminals in a guest. **Not explained (S29-578):** with `cons.`, `devctl.` and `long_loops.` alone one `long_loops` test says "nothing is left" red, every time; the whole suite is green.
+
+---
 ## 2026-12-26 (corona, 10:11Z-10:21Z): three more holes in the late ^D
 
 Branch corona/relief, on f122c9999. Opus 5.6. Read again before a third reviewer reads it; not booted.

@@ -1520,8 +1520,8 @@ struct Burrow *burrow_release_mapping_settled_deferred(struct Burrow *v,
     if (let_go) v->handle_count++;
     spin_unlock(&v->lock);
     // A payer's record goes back here too, like every other charge, and not with the free:
-    // that comes after the hold, and may be another call's to do (a fork's, a longer
-    // unmap's), while this one's caller finds the budget as its unmap left it.
+    // that comes after the hold, and a sibling that takes the lock in between finds the
+    // budget as the unmap left it.
     if (should_free && v->payer_record) burrow_payer_release(v);
 
     if (out_refund) *out_refund = refund;

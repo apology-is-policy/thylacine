@@ -135,7 +135,40 @@ const _: () = assert!(LINE_MAX < RING_CAP);
 /// The entry of `m2s` that is no byte: the input ends here.
 const INPUT_END: u16 = 0x100;
 
-/// FNV-1a, to know a write again (`Pts.cut_line`).
+/// What a line mode refused of a master write, if a ^D is among it: so many bytes, with
+/// this sum. Its writer holds it and offers it again, first, so a write that begins with
+/// those bytes is that offer. A ^D in it goes with the line mode that refused it: `gone`
+/// bytes were refused by one that has been left since. A writer that has dropped them
+/// sends others.
+#[derive(Clone, Copy, Default)]
+struct Refused {
+    len: usize,
+    sum: u64,
+    gone: usize,
+}
+
+impl Refused {
+    /// No writer of ours holds more (`ptyhold::typed::HELD_MAX`).
+    const MAX: usize = 4096;
+
+    fn new(bytes: &[u8], gone: usize) -> Refused {
+        let bytes = &bytes[..bytes.len().min(Refused::MAX)];
+        if !bytes.contains(&CH_EOF) {
+            return Refused::default();
+        }
+        Refused { len: bytes.len(), sum: byte_sum(bytes), gone: gone.min(bytes.len()) }
+    }
+
+    /// How much of `data`, at its front, a line mode refused that is over.
+    fn gone_of(&self, data: &[u8]) -> usize {
+        match data.get(..self.len) {
+            Some(front) if self.gone != 0 && byte_sum(front) == self.sum => self.gone,
+            _ => 0,
+        }
+    }
+}
+
+/// FNV-1a, to know a write again (`Refused`).
 fn byte_sum(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |sum, &b| (sum ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
 }
@@ -364,10 +397,8 @@ struct Pts {
     /// master -> slave (the child reads): bytes, and `INPUT_END` where a ^D ended the
     /// line. Only line mode has those (`leave_line_mode`).
     m2s: VecDeque<u16>,
-    /// What a line mode refused of the last master write, if a ^D is among it: so many
-    /// bytes, with this sum. Its writer offers it again, first, and the ^D in it goes with
-    /// that line mode. A writer that has dropped it sends other bytes.
-    cut_line: (usize, u64),
+    /// What a line mode refused of the last master write.
+    refused: Refused,
     s2m: VecDeque<u8>, // slave -> master (the emulator reads)
     /// Bound fids naming this pts (master or slave). The slot frees when this hits
     /// 0 (the only free path).
@@ -471,7 +502,7 @@ impl Ptys {
             live: true,
             pts_id: 0,
             m2s: VecDeque::new(),
-            cut_line: (0, 0),
+            refused: Refused::default(),
             s2m: VecDeque::new(),
             refs: 0,
             n_master: 0,
@@ -656,8 +687,7 @@ impl Ptys {
         };
         let mut consumed = 0usize;
         let mut held = false;
-        let (len, sum) = p.cut_line;
-        let again = if len != 0 && data.get(..len).is_some_and(|d| byte_sum(d) == sum) { len } else { 0 };
+        let gone = p.refused.gone_of(data);
         for (at, &raw) in data.iter().enumerate() {
             let mut b = raw;
             // 1. ICRNL: CR -> NL on input.
@@ -693,6 +723,10 @@ impl Ptys {
                 }
             }
             if held {
+                continue;
+            }
+            if b == CH_EOF && at < gone {
+                consumed = at + 1;
                 continue;
             }
             if p.tio & TIO_ICANON != 0 {
@@ -742,10 +776,6 @@ impl Ptys {
                 //    it waits its turn: there is no assembly for it to discard,
                 //    and counting past this byte would leave a hole in the stream
                 //    the reader cannot see (pty.tla's CookData + SignalXorByte).
-                if b == CH_EOF && at < again {
-                    consumed = at + 1;
-                    continue;
-                }
                 if p.m2s.len() >= RING_CAP {
                     break;
                 }
@@ -754,9 +784,9 @@ impl Ptys {
                 consumed = at + 1;
             }
         }
-        let left = if p.tio & TIO_ICANON != 0 { data.len() } else { again.max(consumed) };
-        let refused = &data[consumed..left];
-        p.cut_line = if refused.contains(&CH_EOF) { (refused.len(), byte_sum(refused)) } else { (0, 0) };
+        let gone = gone.max(consumed);
+        let left = if p.tio & TIO_ICANON != 0 { data.len() } else { gone };
+        p.refused = Refused::new(&data[consumed..left], gone - consumed);
         consumed
     }
 
@@ -843,10 +873,12 @@ impl Ptys {
         p.line_len = 0;
     }
 
-    /// ICANON is cleared. An end of input that nobody has read goes with line mode:
-    /// the raw reader is a shell's prompt, and there ^D is the key that ends the
-    /// session (PTY-DESIGN "The mark goes with line mode").
+    /// ICANON is cleared. An end of input that nobody has read goes with the line mode it
+    /// was typed in: the raw reader is a shell's prompt, where ^D is the key that ends the
+    /// session, and the next line mode is another job's (PTY-DESIGN "The mark goes with
+    /// line mode"). So does one that its writer still holds.
     fn leave_line_mode(p: &mut Pts) {
+        p.refused.gone = p.refused.len;
         p.m2s.retain(|&e| e != INPUT_END);
         Ptys::deliver_partial_line(p);
     }
@@ -2661,8 +2693,37 @@ fn selftest_input_end(ptys: &mut Ptys, n: u32) -> Result<(), &'static str> {
     if !typed(ptys, b"l\x04") || read(ptys, 16).as_deref() != Some(b"l\x04") {
         return Err("eof-dropped-eats-a-key");
     }
-    // One that raw mode refused is a key when it is offered again.
-    if !typed(ptys, &fill) || !typed(ptys, b".") || ptys.master_write(n, &[CH_EOF]) != 0 {
+    // One that waits with its writer over a raw prompt does not end the next job's input.
+    if !typed(ptys, &fill) || !typed(ptys, b".") || ptys.ctl_apply(n, b"+icanon").is_err() {
+        return Err("eof-next-fill");
+    }
+    if ptys.master_write(n, b"\n\x04") != 0
+        || ptys.ctl_apply(n, b"-icanon").is_err()
+        || ptys.ctl_apply(n, b"+icanon").is_err()
+        || ptys.master_write(n, b"\n\x04\x04") != 0
+    {
+        return Err("eof-next-not-refused");
+    }
+    if !matches!(ptys.slave_read(n, &mut sink), RecvOutcome::Data(RING_CAP)) {
+        return Err("eof-next-drain");
+    }
+    if !typed(ptys, b"\n\x04\x04z\n") || read(ptys, 16).as_deref() != Some(b"\n") {
+        return Err("eof-next-line");
+    }
+    // The second ^D was typed at the second job, and that one ends its input: once.
+    if read(ptys, 16).as_deref() != Some(b"") || read(ptys, 16).as_deref() != Some(b"z\n") {
+        return Err("eof-next-not-its-own");
+    }
+    if ptys.ctl_apply(n, b"-icanon").is_err() {
+        return Err("eof-next-raw");
+    }
+    // One that raw mode refused is a key when it is offered again, whatever was between.
+    if !typed(ptys, &fill)
+        || !typed(ptys, b".")
+        || ptys.master_write(n, &[CH_EOF]) != 0
+        || ptys.ctl_apply(n, b"+icanon").is_err()
+        || ptys.ctl_apply(n, b"-icanon").is_err()
+    {
         return Err("eof-raw-not-refused");
     }
     if !matches!(ptys.slave_read(n, &mut sink), RecvOutcome::Data(RING_CAP)) {

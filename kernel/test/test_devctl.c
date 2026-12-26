@@ -5,6 +5,7 @@
 #include "test.h"
 
 
+#include <thylacine/burrow.h>
 #include <thylacine/addrspace.h>  // prowl-6: the counters the TABLES column reads
 #include <thylacine/caps.h>
 #include <thylacine/dev.h>
@@ -1071,6 +1072,7 @@ static void dead_peak_child(void *arg) {
     for (u32 i = 0; i < DEAD_PAGES; i++)
         if (uaccess_store_u32(va + i * PAGE_SIZE, i) != 0) exits("a page");
     g_dead_peak = __atomic_load_n(&p->as->page_peak, __ATOMIC_ACQUIRE);
+    if (burrow_detach_range(p, va, DEAD_PAGES * PAGE_SIZE) != 0) exits("the unmap");
     exits("ok");
 }
 static long status_number(const char *buf, long got, const char *label) {

@@ -631,16 +631,20 @@ erase is: not a drop, and not counted. What it says is about a line-mode reader'
 input, and there is none any more.
 
 The rule follows the key and not the ring. A ^D that a full ring kept out was typed in
-line mode too. The console marks it as it goes to the serial side queue. A ^D that came
-in a write waits with its writer, a terminal's window or the console's renderer, who
-offers what was refused again: ptyfs and the console's feed keep the length and a sum of
-what a line mode refused, and a write that begins with those bytes is that offer. A writer
-may instead have dropped them (`ptyhost` and `kaua-term` do, after 200 tries), and what it
-sends then is new. Taken in line mode such a ^D is an end; taken raw it is gone. One typed in raw mode carries no mark: like
+line mode too, and goes with that line mode as the marks do: it does not reach the raw
+prompt that comes next, and it does not end the input of the job after that. The console
+marks it as it goes to the serial side queue, and takes the marked ones out of the queue
+too. A ^D that came in a write waits with its writer, a terminal's window or the console's
+renderer. Those keep what was refused, with later keys behind it, and offer the whole again
+(`ptyhold::typed`, `feed_drain_with`; at most 4096 bytes for a program that does not read,
+the newest dropped). So ptyfs and the console's feed keep the length and a sum of what a line
+mode refused, and a write that begins with those bytes is that offer. Another writer may have
+dropped them: what it sends then is new, unless it is the same bytes, which costs one ^D. One typed in raw mode carries no mark: like
 the text around it, it is what the mode that takes it makes of it. And a trusted episode
 that its authority leaves in a line mode takes all that nobody has read with it, whichever
 mode it began in: the marks, the lines, the unfinished line, and what waits in the side
-queue. What was typed to the authority there is not handed to whoever reads next.
+queue. So does one whose authority is gone, in any mode. What was typed to the authority
+there is not handed to whoever reads next.
 
 A mode write can thus empty the console's ring without a reader, so it also moves
 what waits in the serial side queue (vote 73), whose promise was that a queue with

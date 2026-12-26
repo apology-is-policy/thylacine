@@ -179,7 +179,7 @@ It reports `name`, `pid`, `state` (the word `ps` shows under `STATE`),
 process may run at once), `cpu_ns`, `ppid`, the owning `principal` and `gid`,
 then the memory lines: `pages` (the charge), `tables`,
 `file`, `children`, `peak` and `budget`. A zombie holds no memory, so its charge
-reads 0; it keeps the `peak` of its whole life, and adds an `exit` line with its exit status, and a process that died of a fault or a
+reads 0; it keeps the `peak` of the memory it had last (an exec begins anew), and adds an `exit` line with its exit status, and a process that died of a fault or a
 note adds a `signal` line with the number of the signal it died of. Every
 process's status file is readable by everyone, but `cpu_ns` reads `-` to anyone
 other than the process's owner and the holders of `CAP_HOSTOWNER`.
@@ -318,7 +318,7 @@ blocked.
 Page tables are charged to the address space when they are installed and
 reclaimed when they empty. A file page is charged to each process that maps it.
 The page map's index pages are charged with the pages they index. `peak` only
-rises, and a zombie reports the peak of its whole life.
+rises until the program is replaced by an exec, and a zombie reports the last one.
 
 A program's main stack is 8 MiB, reserved when the program starts and committed
 a page at a time as it is touched; the `stack` row of `/proc/<pid>/maps` shows

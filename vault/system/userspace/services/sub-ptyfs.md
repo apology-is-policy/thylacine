@@ -363,16 +363,16 @@ The global FRAME coalescing that a compositor needs has no analogue here
   per-session submounts or per-op principal forwarding, because the
   shared kernel mount arrives as SYSTEM.
 - **A ^D goes with the line mode it was typed in, also from its writer's hands.** What a
-  line mode refuses comes again in the next write. If a `^D` is among it, `cut_line` keeps
-  its length and a sum, and the next write that begins with those bytes is that offer: a
-  `^D` in that part is dropped if the terminal is raw by then. A bare count was wrong
-  (S29-573): both writers drop what a full ring refuses for 200 tries, and then the next
-  keys typed at a prompt would have lost their `^D`s, one for each dropped byte.
+  line mode refuses comes again in the next write, for our hosts hold it ([[sub-ptyhold]]).
+  If a `^D` is among it, `Pts.refused` keeps its length (at most 4096) and a sum, and the
+  next write that begins with those bytes is that offer. Leaving the line mode marks them
+  `gone`: a `^D` among those is dropped, at the raw prompt and in the next job's line mode
+  too (S29-575). A bare count was wrong (S29-573), for a writer may drop what was refused
+  and send other bytes. One that drops a lone `^D` and sends another loses that one key.
 - **A cooked line goes whole or waits.** A newline or `^D` whose line and terminator
   do not both fit in `m2s` is refused: nothing moves, nothing echoes, the line
   stays assembled, and the write returns short, so the writer re-offers the
-  newline (`kaua-term` and `ptyhost` wait out a count of 0 for 200 ms, then
-  drop the rest of that buffer). This is the kernel console's `#129` rule.
+  newline. This is the kernel console's `#129` rule.
   `LINE_MAX` plus the newline fits an empty ring, so no line waits for ever
   behind a reader that reads. A signal byte is not held up, even behind the
   refused newline in one write: it discards that line and whatever the write

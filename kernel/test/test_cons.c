@@ -445,6 +445,74 @@ void test_cons_eof_behind_a_full_ring(void) {
     TEST_ASSERT(last == CONS_EOF, "with the ^D, which is a key");
 }
 
+static u32 g_flip_at;
+static void flip_to_raw(void) {
+    if (g_flip_at != 0u && --g_flip_at == 0u) (void)cons_set_mode_cmd("-icanon", 7, true);
+}
+
+// A ^D typed at one job ends no other job's input, also where a full ring kept it waiting over
+// the raw prompt between them: in the side queue, and with the renderer.
+void test_cons_eof_ends_its_own_job_only(void) {
+    static const u8 held[] = { '\n', CONS_EOF }, more[] = { '\n', CONS_EOF, CONS_EOF, 'w', '\n' };
+    static u8 buf[1024];
+    cons_test_reset();
+    sched();
+    cons_test_set_termios(CONS_ICANON);
+    u32 lines = 0u;
+    while (cons_test_side_count() == 0u && lines < 4096u) { cons_rx_receive((u8)'\n', false); lines++; }
+    cons_rx_receive(CONS_EOF, false);
+    cons_rx_receive((u8)'z', false);
+    cons_rx_receive((u8)'\n', false);
+    u32 waiting = cons_test_side_count();
+    long out1 = cons_set_mode_cmd("-icanon", 7, true);
+    u32 text  = cons_test_side_count();
+    long in1  = cons_set_mode_cmd("+icanon", 7, true);
+    u32 ends = 0u, read = 0u;
+    long n;
+    while ((n = cons_try_drain(buf, (long)sizeof(buf))) >= 0L && read + ends < 8192u) { if (n == 0L) ends++; else read++; }
+    bool last = buf[0] == 'z' && buf[1] == '\n';
+
+    cons_test_reset();
+    while (cons_rx_input((u8)'.', false)) { }
+    cons_test_set_termios(CONS_ICANON);
+    long took = cons_feed_write(held, 2);
+    long out2 = cons_set_mode_cmd("-icanon", 7, true);
+    long in2  = cons_set_mode_cmd("+icanon", 7, true);
+    took += cons_feed_write(more, 3);
+    (void)cons_try_drain(buf, (long)sizeof(buf));
+    long all  = cons_feed_write(more, 5);
+    long one  = cons_try_drain(buf, (long)sizeof(buf));
+    long two  = cons_try_drain(buf, (long)sizeof(buf));
+    long three = cons_try_drain(buf, (long)sizeof(buf));
+
+    // The line mode is left between the refusal and the note of it.
+    cons_test_reset();
+    while (cons_rx_input((u8)'.', false)) { }
+    cons_test_set_termios(CONS_ICANON);
+    g_flip_at = 2u;
+    cons_test_set_window_hook(flip_to_raw);
+    took += cons_feed_write(held + 1, 1);
+    cons_test_set_window_hook(NULL);
+    bool flipped = g_flip_at == 0u && (cons_test_termios() & CONS_ICANON) == 0u;
+    (void)cons_try_drain(buf, (long)sizeof(buf));
+    long late = cons_feed_write(held + 1, 1);
+    u32  key  = cons_test_rx_count();
+    cons_settle_mgr();
+
+    TEST_ASSERT(out1 == 7L && in1 == 7L && out2 == 7L && in2 == 7L, "consctl accepted");
+    TEST_EXPECT_EQ((long)waiting, 4L, "premise: a full ring, and a newline, an end and a line behind it");
+    TEST_EXPECT_EQ((long)text, 3L, "the end goes with its line mode, from behind the ring");
+    TEST_EXPECT_EQ((long)ends, 0L, "and the next job's input does not end");
+    TEST_ASSERT(read == lines + 1u && last, "though it reads every line");
+    TEST_EXPECT_EQ(took, 0L, "premise: a full ring takes nothing of the feed, three times");
+    TEST_EXPECT_EQ(all, 5L, "with room it is taken");
+    TEST_EXPECT_EQ(one, 1L, "the newline is a line");
+    TEST_EXPECT_EQ(two, 0L, "the ^D typed at the second job ends its input");
+    TEST_EXPECT_EQ(three, 2L, "once: the first job's is gone");
+    TEST_ASSERT(flipped && late == 1L, "premise: raw before the refusal is noted");
+    TEST_EXPECT_EQ((long)key, 0L, "a ^D refused just before its line mode ends goes with it");
+}
+
 // A ^D whose line does not fit is refused as a newline is: whole, and it changes nothing.
 void test_cons_eof_refused_whole(void) {
     static u8 fill[600], line[8];
@@ -4193,6 +4261,32 @@ void test_cons_eof_goes_with_its_episode(void) {
         TEST_EXPECT_EQ((long)after[i], 0L, "nor a key behind the ring");
         TEST_ASSERT(first[i], "the next line is the first thing the next reader gets");
     }
+}
+
+// An authority that dies in the middle of a passphrase leaves the rest of it to nobody. What a live
+// one has not read is type-ahead, and the next reader's (cons.episode_prior_poller_not_woken_by_keys).
+void test_cons_episode_abandoned_keeps_its_keys(void) {
+    static u8 buf[8];
+    struct ep_fixture f;
+    TEST_ASSERT(ep_setup(&f, true, true), "fixture (armed, owner)");
+    cons_test_set_termios(CONS_ICANON);
+    cons_test_sak_dispatch();
+    bool  open  = cons_episode_active();
+    cons_rx_receive((u8)'p', false);
+    cons_rx_receive((u8)'w', false);
+    u32   held  = cons_test_rx_count();
+    proc_set_console_trusted(NULL);
+    bool  over  = !cons_episode_active();
+    short ready = cons_poll(POLLIN, NULL);
+    cons_rx_receive((u8)'k', false);
+    cons_rx_receive((u8)'\n', false);
+    long  got   = cons_try_drain(buf, (long)sizeof(buf));
+    ep_teardown(&f);
+
+    TEST_ASSERT(open && held == 2u, "premise: two keys of a passphrase are unread");
+    TEST_ASSERT(over, "premise: the authority is gone, and its episode");
+    TEST_ASSERT((ready & POLLIN) == 0, "nothing of it is there to read");
+    TEST_ASSERT(got == 2L && buf[0] == 'k' && buf[1] == '\n', "the next line is the first thing the next reader gets");
 }
 
 // END restores: the pre-SAK termios word, the Ctrl-C target (into the empty
