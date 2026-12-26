@@ -30,7 +30,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, MainThreadBound};
@@ -47,15 +47,15 @@ use objc2_app_kit::{
     NSWindowStyleMask,
 };
 use objc2_foundation::{
-    ns_string, MainThreadMarker, NSActivityOptions, NSArray, NSNotification, NSNotificationCenter,
-    NSObject, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSRunLoopCommonModes,
-    NSSize, NSString, NSTimer,
+    ns_string, MainThreadMarker, NSActivityOptions, NSArray, NSDate, NSDateFormatter,
+    NSDateFormatterStyle, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol,
+    NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer,
 };
 
 use display::{Display, Qemu};
 use folders::Folders;
 use helper::Helper;
-use install::{Home, Template};
+use install::{Home, Origin, Template};
 use interop::Share;
 use private::{Private, LINE};
 use record::{Logs, Record};
@@ -148,13 +148,28 @@ impl Drop for Awake {
     }
 }
 
-// How far a Quit has come.
+// How far a Quit has come, or a change to another system.
 #[derive(Clone, Copy, PartialEq)]
 enum Leaving {
     No,
     // The guest has been asked to shut down, and AppKit is told once it has.
     Asked,
+    // The same, and once it has the machine starts from another system.
+    Changing(To),
     Over,
+}
+impl Leaving {
+    fn waits(self) -> bool {
+        matches!(self, Leaving::Asked | Leaving::Changing(_))
+    }
+}
+
+// Another system of the person's.
+#[derive(Clone, Copy, PartialEq)]
+enum To {
+    // One that is still to be made, from the guest this app carries.
+    New,
+    Kept(u32),
 }
 
 struct Ivars {
@@ -165,6 +180,7 @@ struct Ivars {
     running: RefCell<Option<Running>>,
     folders: Option<Folders>, // what the line to the Mac shares, if there is one
     folder_menu: Retained<NSMenu>, // made anew at every change of them
+    system_menu: Retained<NSMenu>, // made anew when another system is started
     bar: OnceCell<Retained<NSMenu>>,
     starts: Cell<u64>, // how many machines have been started; a machine's number
     sheet: RefCell<Option<Retained<NSAlert>>>, // the question that is asked now
@@ -173,7 +189,9 @@ struct Ivars {
     leaving: Cell<Leaving>,
     pressed: Cell<u64>, // where the guest's console was when its power button was pressed last
     looks: RefCell<Option<Retained<NSTimer>>>, // looks after a guest that was asked to shut down
+    no_machine: RefCell<(&'static str, String)>, // why there is none, as the person was told it
     answers: RefCell<VecDeque<String>>, // a test's: the buttons it presses, in order
+    choices: RefCell<VecDeque<String>>, // a test's: the menu items it chooses, one at each SIGUSR1
     opts: Options,
     activate: bool,
 }
@@ -262,10 +280,14 @@ define_class!(
             self.choose_folder();
         }
 
-        // A folder is chosen in a sheet of the window, and the first run has none yet.
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
-            item.action() != Some(sel!(shareFolder:)) || self.ivars().window.get().is_some()
+            match item.action() {
+                // A folder is chosen in a sheet of the window, and the first run has none yet.
+                Some(a) if a == sel!(shareFolder:) => self.ivars().window.get().is_some(),
+                Some(a) if a == sel!(newSystem:) || a == sel!(otherSystem:) => self.may_change(),
+                _ => true,
+            }
         }
 
         #[unsafe(method(toggleReadOnly:))]
@@ -276,6 +298,18 @@ define_class!(
         #[unsafe(method(stopSharing:))]
         fn stop_sharing(&self, item: &NSMenuItem) {
             self.with_folder(item, |all, s| all.stop(&s.name));
+        }
+
+        #[unsafe(method(newSystem:))]
+        fn new_system(&self, _sender: Option<&AnyObject>) {
+            self.offer(To::New);
+        }
+
+        #[unsafe(method(otherSystem:))]
+        fn other_system(&self, item: &NSMenuItem) {
+            if let Ok(n) = u32::try_from(item.tag()) {
+                self.offer(To::Kept(n));
+            }
         }
 
         // A menu that is open takes the key events, releases included, and the window stays key
@@ -381,6 +415,7 @@ impl Delegate {
         if let Some(all) = &self.ivars().folders {
             self.folders_changed(all.all_taken());
         }
+        self.fill_system_menu();
         // SAFETY: the delegate lives as long as the application, and the selector is its own.
         unsafe {
             NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
@@ -392,21 +427,42 @@ impl Delegate {
         }
     }
 
-    // The first run: the person's system is made, and a small window says how far it is.
+    // The first run: the person's system is made.
     fn install(&self, template: Template) {
-        let mtm = self.mtm();
-        let home = match &self.ivars().source {
+        self.make(
+            "Setting up Thylacine on this Mac. This happens once.",
+            move |home, told| home.install(&template, told),
+            |this, made| match made {
+                Ok(()) => this.open(),
+                Err(e) => this.could_not_start(e),
+            },
+        );
+    }
+
+    // The directory of a person's own systems, if the machine starts from one of them.
+    fn home(&self) -> Option<Arc<Home>> {
+        match &self.ivars().source {
             Source::Boot(boot) => boot.home.clone(),
             _ => None,
-        };
-        let home = home.expect("only a person's own system is made");
-        let (window, bar) = first_run_window(mtm);
+        }
+    }
+
+    // Make a system. A small window says how far it is, and `then` hears what became of it.
+    fn make(
+        &self,
+        what: &str,
+        how: impl FnOnce(&Home, &dyn Fn(u64, u64)) -> Result<(), String> + Send + 'static,
+        then: fn(&Delegate, &Result<(), String>),
+    ) {
+        let mtm = self.mtm();
+        let home = self.home().expect("only a person's own system is made");
+        let (window, bar) = progress_window(mtm, what);
         window.makeKeyAndOrderFront(None);
         self.appear();
         let this = Arc::new(MainThreadBound::new((self.retain(), window, bar), mtm));
         let make = move || {
             let last = Cell::new(0);
-            let made = home.install(&template, &|done, of| {
+            let made = how(&home, &|done, of| {
                 let part = done * 100 / of.max(1);
                 if last.replace(part) != part {
                     let this = this.clone();
@@ -421,10 +477,7 @@ impl Delegate {
                     let mtm = MainThreadMarker::new().expect("the main queue's thread");
                     let (this, window, _) = this.get(mtm);
                     window.close();
-                    match &made {
-                        Ok(()) => this.open(),
-                        Err(e) => this.could_not_start(e),
-                    }
+                    then(this, &made);
                 });
                 // By the run loop and not in the queue: an alert waits for a person, and the queue
                 // brings nothing, a signal neither, while a block of its own runs.
@@ -433,9 +486,162 @@ impl Delegate {
             });
         };
         std::thread::Builder::new()
-            .name("first run".into())
+            .name("make a system".into())
             .spawn(make)
-            .expect("a thread for the first run");
+            .expect("a thread for the making of a system");
+    }
+
+    // The system that runs, the one this version of the app would make, and those that are kept.
+    fn fill_system_menu(&self) {
+        let Some(home) = self.home() else { return };
+        let mtm = self.mtm();
+        let menu = &self.ivars().system_menu;
+        menu.removeAllItems();
+        let none = NSEventModifierFlags::empty();
+        let (runs, kept) = (home.origin(), home.beside());
+        // It cannot be chosen, only read: it has no action.
+        let this = NSMenuItem::new(mtm);
+        this.setTitle(&NSString::from_str(&format!("System of {}", told(&runs))));
+        menu.addItem(&this);
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        let mut all = kept.iter().map(|(_, origin)| origin).chain([&runs]);
+        if Template::in_bundle().is_ok_and(|t| all.all(|origin| origin.sum != t.sum)) {
+            menu.addItem(&item(
+                mtm,
+                "Start With This Version's System\u{2026}",
+                sel!(newSystem:),
+                "",
+                none,
+            ));
+        }
+        for (n, origin) in &kept {
+            let title = format!("Change to the System of {}\u{2026}", told(origin));
+            let it = item(mtm, &title, sel!(otherSystem:), "", none);
+            it.setTag(*n as isize);
+            menu.addItem(&it);
+        }
+    }
+
+    // Whether the person may be asked about another system now: the machine runs or has stopped, and no
+    // other question is up but the one about that.
+    fn may_change(&self) -> bool {
+        let iv = self.ivars();
+        let Some(window) = iv.window.get() else {
+            return false;
+        };
+        let runs = iv.running.borrow().is_some();
+        iv.leaving.get() == Leaving::No
+            && match runs {
+                true => !iv.paused.get() && window.attachedSheet().is_none(),
+                false => iv.sheet.borrow().is_some(),
+            }
+    }
+
+    fn offer(&self, to: To) {
+        let Some(home) = self.home().filter(|_| self.may_change()) else {
+            return;
+        };
+        let first = match self.ivars().running.borrow().is_some() {
+            true => "Thylacine shuts down first, as it does when you quit. ",
+            false => "",
+        };
+        let stays =
+            "The system you have now stays on this Mac as it is, with everything in it. You can \
+             change back to it in the System menu.";
+        // What would refuse the change is found out before a guest is shut down for it.
+        let cannot = "Thylacine cannot change the system";
+        let (what, why, yes) = match to {
+            To::New => {
+                let template = Template::in_bundle();
+                let mb = match template.and_then(|t| home.room(&t).map(|()| t.total)) {
+                    Ok(total) => total.div_ceil(1_000_000),
+                    Err(why) => return self.tell(cannot, &why),
+                };
+                (
+                    "Start with the system of this version?".to_string(),
+                    format!(
+                        "{first}{stays}\n\nThe new system is empty, asks for a name and a passphrase, and takes \
+                         {mb} MB of this Mac's disk. A folder that you share is in both, so files can go \
+                         across through one."
+                    ),
+                    "Start New System",
+                )
+            }
+            To::Kept(n) => {
+                let kept = home.beside().into_iter().find(|(k, _)| *k == n);
+                let Some((_, origin)) = kept else { return };
+                if let Err(why) = home.whole(n) {
+                    return self.tell(cannot, &why);
+                }
+                (
+                    format!("Change to the system of {}?", told(&origin)),
+                    format!("{first}{stays}"),
+                    "Change",
+                )
+            }
+        };
+        self.ask(
+            &what,
+            &why,
+            (yes, move |this: &Delegate| this.change(to)),
+            ("Cancel", Delegate::ask_about_none),
+        );
+    }
+
+    // Another system, once the guest that runs has shut down.
+    fn change(&self, to: To) {
+        let iv = self.ivars();
+        // It may have stopped, or be paused, since the question came up.
+        if iv.running.borrow().is_none() {
+            return self.change_now(to);
+        }
+        iv.leaving.set(Leaving::Changing(to));
+        self.ask_to_shut_down();
+    }
+
+    // The machine is not there any more.
+    fn change_now(&self, to: To) {
+        let iv = self.ivars();
+        iv.leaving.set(Leaving::Changing(to));
+        if let Some(timer) = iv.looks.take() {
+            timer.invalidate();
+        }
+        self.take_back();
+        match to {
+            To::Kept(n) => {
+                let home = self.home().expect("the systems that are kept are in it");
+                self.changed(&home.take(n));
+            }
+            To::New => self.make(
+                "Setting up the new system.",
+                |home, told| {
+                    let n = home.add(&Template::in_bundle()?, told)?;
+                    home.take(n)
+                },
+                Delegate::changed,
+            ),
+        }
+    }
+
+    fn changed(&self, done: &Result<(), String>) {
+        let iv = self.ivars();
+        iv.leaving.set(Leaving::No);
+        if let Some(window) = iv.window.get() {
+            window.setTitle(&NSString::from_str(view::TITLE));
+            window.makeKeyAndOrderFront(None);
+        }
+        self.fill_system_menu();
+        match done {
+            Ok(()) => {
+                eprintln!("thylacine-mac: another system starts");
+                self.restart();
+            }
+            Err(why) => {
+                eprintln!("thylacine-mac: the system is not changed: {why}");
+                let why = format!("{why}\n\nThe system you had is as it was.");
+                self.none_runs("Thylacine could not change the system", &why);
+            }
+        }
     }
 
     fn choose_folder(&self) {
@@ -543,6 +749,11 @@ impl Delegate {
                 let top = NSMenuItem::new(mtm);
                 top.setSubmenu(Some(&self.ivars().folder_menu));
                 bar.insertItem_atIndex(&top, 1);
+            }
+            if self.home().is_some() {
+                let top = NSMenuItem::new(mtm);
+                top.setSubmenu(Some(&self.ivars().system_menu));
+                bar.insertItem_atIndex(&top, bar.numberOfItems() - 1);
             }
             bar
         });
@@ -683,15 +894,28 @@ impl Delegate {
         if iv.leaving.get() == Leaving::Over || !runs || view.overdue() {
             return false;
         }
+        // One that shuts down for another system does it for the Quit now, and the system stays.
+        let before = iv.leaving.replace(Leaving::Asked);
+        if let Leaving::Changing(_) = before {
+            eprintln!("thylacine-mac: a Quit comes before the other system");
+        }
+        if !before.waits() {
+            self.ask_to_shut_down();
+        }
+        true
+    }
+
+    fn ask_to_shut_down(&self) {
+        let iv = self.ivars();
         // The keys of the Quit itself, which the guest saw go down, and a captured pointer.
-        view.part();
+        if let Some(view) = iv.view.get() {
+            view.part();
+        }
         eprintln!("thylacine-mac: the guest is asked to shut down");
         if let Some(window) = iv.window.get() {
             window.setTitle(&NSString::from_str(view::LEAVING_TITLE));
         }
-        iv.leaving.set(Leaving::Asked);
         self.press_power();
-        true
     }
 
     // A guest that is shutting down takes no notice of another press. One that has said what the next press
@@ -711,7 +935,7 @@ impl Delegate {
         let (this, since) = (self.retain(), Instant::now());
         let look = RcBlock::new(move |timer: NonNull<NSTimer>| {
             let late = since.elapsed() >= GUEST_LEAVES;
-            if this.ivars().leaving.get() != Leaving::Asked
+            if !this.ivars().leaving.get().waits()
                 || ((late || this.stuck().is_some()) && this.guest_stays())
             {
                 // SAFETY: the timer that fires, on the thread of its run loop.
@@ -758,14 +982,10 @@ impl Delegate {
             ),
         }
         if !person {
-            eprintln!("thylacine-mac: the machine's power is cut");
-            self.leave();
+            self.cut_power();
             return true;
         }
-        let cut = |this: &Delegate| {
-            eprintln!("thylacine-mac: the machine's power is cut");
-            this.leave()
-        };
+        let cut = Delegate::cut_power;
         match stuck {
             Some(s) => self.ask(
                 "Thylacine could not shut down",
@@ -781,6 +1001,20 @@ impl Delegate {
             ),
         }
         true
+    }
+
+    // The guest is not waited for any more.
+    fn cut_power(&self) {
+        let iv = self.ivars();
+        eprintln!("thylacine-mac: the machine's power is cut");
+        let Leaving::Changing(to) = iv.leaving.get() else {
+            return self.leave();
+        };
+        if let (Some(run), Some(view)) = (iv.running.take(), iv.view.get()) {
+            view.halt_machine();
+            drop(run);
+        }
+        self.change_now(to);
     }
 
     // The Quit that waits has its answer: the app ends, and with it a machine that is there still.
@@ -807,14 +1041,24 @@ impl Delegate {
         }
         let Some(run) = iv.running.take() else { return };
         let why = iv.view.get().and_then(|v| v.why_ended());
+        let to = match iv.leaving.get() {
+            Leaving::Changing(to) => Some(to),
+            _ => None,
+        };
         if why.as_deref() == Some("guest-shutdown") {
             eprintln!("thylacine-mac: the guest powered off");
-            return self.quit();
+            return match to {
+                Some(to) => self.change_now(to),
+                None => self.quit(),
+            };
         }
         let why = stop_reason(why.as_deref(), run.said.last_words(LAST_LINE));
-        if iv.leaving.get() == Leaving::Asked {
+        if iv.leaving.get().waits() {
             eprintln!("thylacine-mac: the machine stopped before its guest had shut down: {why}");
-            return self.leave();
+            return match to {
+                Some(to) => self.change_now(to),
+                None => self.leave(),
+            };
         }
         self.stopped(&why);
     }
@@ -822,13 +1066,28 @@ impl Delegate {
     // The machine is not there any more and nobody asked for that. The window keeps the last picture.
     fn stopped(&self, why: &str) {
         eprintln!("thylacine-mac: the machine stopped: {why}");
+        self.none_runs("Thylacine stopped", why);
+    }
+
+    // There is no machine, and the person is asked what is to be done.
+    fn none_runs(&self, what: &'static str, why: &str) {
         if !self.has_a_person() {
             self.tidy();
             std::process::exit(MACHINE_STOPPED);
         }
+        self.ivars().no_machine.replace((what, why.to_string()));
+        self.ask_about_none();
+    }
+
+    // The same question again, if another one took its place. With a machine there is none.
+    fn ask_about_none(&self) {
+        if self.ivars().running.borrow().is_some() {
+            return;
+        }
+        let (what, why) = self.ivars().no_machine.borrow().clone();
         self.ask(
-            "Thylacine stopped",
-            why,
+            what,
+            &why,
             ("Restart", Delegate::restart),
             ("Quit", Delegate::quit),
         );
@@ -863,7 +1122,7 @@ impl Delegate {
             if let Some(view) = iv.view.get() {
                 view.run_machine();
             }
-            if iv.leaving.get() == Leaving::Asked {
+            if iv.leaving.get().waits() {
                 this.wait_for_guest();
             }
         };
@@ -890,9 +1149,8 @@ impl Delegate {
         };
         // Nothing takes them now, and a captured pointer would be held over the question.
         self.let_go();
-        if let Some(asked) = iv.sheet.take() {
-            window.endSheet_returnCode(&asked.window(), NSModalResponseAbort);
-        }
+        self.take_back();
+        eprintln!("thylacine-mac: the person is asked: {what}");
         let alert = alert(self.mtm(), what, why);
         alert.addButtonWithTitle(&NSString::from_str(first.0));
         alert.addButtonWithTitle(&NSString::from_str(second.0));
@@ -912,6 +1170,32 @@ impl Delegate {
             press(&alert, &title);
         }
         iv.sheet.replace(Some(alert));
+    }
+
+    // The question that is up goes without an answer.
+    fn take_back(&self) {
+        let iv = self.ivars();
+        if let (Some(window), Some(asked)) = (iv.window.get(), iv.sheet.take()) {
+            window.endSheet_returnCode(&asked.window(), NSModalResponseAbort);
+        }
+    }
+
+    // A test's choice of a menu's item, as a person's reaches it, by how its title begins.
+    fn choose_next(&self) {
+        let Some(title) = self.ivars().choices.borrow_mut().pop_front() else {
+            return eprintln!("thylacine-mac: SIGUSR1: there is no --choose left");
+        };
+        let bar = self.ivars().bar.get();
+        let menus = bar.iter().flat_map(|bar| bar.itemArray().to_vec());
+        for menu in menus.filter_map(|top| top.submenu()) {
+            menu.update();
+            for (i, it) in menu.itemArray().iter().enumerate() {
+                if it.title().to_string().starts_with(&title) && it.isEnabled() {
+                    return menu.performActionForItemAtIndex(i as isize);
+                }
+            }
+        }
+        eprintln!("thylacine-mac: --choose: no item {title} can be chosen now");
     }
 
     fn restart(&self) {
@@ -957,8 +1241,26 @@ impl Delegate {
     }
 }
 
+// When a system was made and by which version, as a person reads it.
+fn told(origin: &Origin) -> String {
+    let since = origin.made.duration_since(SystemTime::UNIX_EPOCH);
+    let date = NSDate::dateWithTimeIntervalSince1970(since.unwrap_or_default().as_secs_f64());
+    let date = NSDateFormatter::localizedStringFromDate_dateStyle_timeStyle(
+        &date,
+        NSDateFormatterStyle::MediumStyle,
+        NSDateFormatterStyle::ShortStyle,
+    );
+    match origin.app.as_str() {
+        "" => date.to_string(),
+        app => format!("{date} (version {app})"),
+    }
+}
+
 // A line of text over a bar that goes from 0 to 100.
-fn first_run_window(mtm: MainThreadMarker) -> (Retained<NSWindow>, Retained<NSProgressIndicator>) {
+fn progress_window(
+    mtm: MainThreadMarker,
+    what: &str,
+) -> (Retained<NSWindow>, Retained<NSProgressIndicator>) {
     let rect = |x, y, w, h| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
     // SAFETY: released-when-closed is turned off below, as a window outside a controller needs.
     let window = unsafe {
@@ -972,10 +1274,7 @@ fn first_run_window(mtm: MainThreadMarker) -> (Retained<NSWindow>, Retained<NSPr
     };
     unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(&NSString::from_str(view::TITLE));
-    let text = NSTextField::labelWithString(
-        &NSString::from_str("Setting up Thylacine on this Mac. This happens once."),
-        mtm,
-    );
+    let text = NSTextField::labelWithString(&NSString::from_str(what), mtm);
     text.setFrame(rect(20.0, 56.0, 380.0, 20.0));
     let bar = NSProgressIndicator::initWithFrame(
         NSProgressIndicator::alloc(mtm),
@@ -1132,7 +1431,7 @@ fn menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
 
 const USAGE: &str = "usage: thylacine-mac [--home <directory> | --boot <build directory> | --attach <qmp socket>]
   a machine of its own: [--cpus <n>] [--memory <MiB>] [--silent] [--gl] [--logs <directory>] [--boot-word <word>]...
-    [--print-machine] [--answer <button>]...
+    [--print-machine] [--answer <button>]... [--choose <menu item>]...
   the window: [--stats] [--no-activate] [--exit-after <s>] [--dump <ppm>] [--resize-to <w>x<h>] [--scripted-input]
     [--scripted-bar] [--scripted-capture] [--scripted-hold] [--scripted-click <x>,<y>] [--scripted-captured-click <x>,<y>,<dx>,<dy>]
   the line to the Mac: [--mac-line <socket>] [--share <name>=<path>[:ro]]... [--line-log <path>]
@@ -1140,14 +1439,15 @@ const USAGE: &str = "usage: thylacine-mac [--home <directory> | --boot <build di
 
 // The signals that ask a program to end: kill's, a terminal's Control-C, and a terminal that closes.
 // Each ends the app as Quit does: the guest shuts down and nothing of the app's is left behind. The
-// second one cuts the machine's power. They are blocked before there is a second thread, so that each
-// one is born with them blocked and the one thread that waits for them gets them.
+// second one cuts the machine's power. SIGUSR1 is a test's, which chooses a menu's item by it. They are
+// blocked before there is a second thread, so that each one is born with them blocked and the one thread
+// that waits for them gets them.
 fn block_ends() -> libc::sigset_t {
     // SAFETY: a set of this function's own, made empty before anything is added.
     unsafe {
         let mut set = std::mem::zeroed();
         libc::sigemptyset(&mut set);
-        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGUSR1] {
             libc::sigaddset(&mut set, signal);
         }
         libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
@@ -1168,7 +1468,10 @@ fn quit_on(ends: libc::sigset_t, delegate: Retained<Delegate>) {
                 DispatchQueue::main().exec_async(move || {
                     let quit = RcBlock::new(move || {
                         let mtm = MainThreadMarker::new().expect("the main queue's thread");
-                        this.get(mtm).asked_to_quit();
+                        match which {
+                            libc::SIGUSR1 => this.get(mtm).choose_next(),
+                            _ => this.get(mtm).asked_to_quit(),
+                        }
                     });
                     // By the run loop and not in the queue: a Quit waits for the guest in here, and the
                     // queue, which tells of the machine's end, brings nothing while a block of its own runs.
@@ -1223,6 +1526,7 @@ fn main() {
     let mut logs: Option<PathBuf> = None;
     let mut print_machine = false;
     let mut answers = VecDeque::new();
+    let mut choices = VecDeque::new();
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -1244,7 +1548,7 @@ fn main() {
                 }
                 i += 1;
             }
-            option @ ("--cpus" | "--memory" | "--boot-word" | "--logs" | "--answer") => {
+            option @ ("--cpus" | "--memory" | "--boot-word" | "--logs" | "--answer" | "--choose") => {
                 let given = args.get(i + 1);
                 match (option, given) {
                     // The kernel brings up no more (DTB_MAX_CPUS).
@@ -1253,6 +1557,7 @@ fn main() {
                     ("--boot-word", Some(w)) => words.push(w.clone()),
                     ("--logs", Some(d)) => logs = Some(PathBuf::from(d)),
                     ("--answer", Some(button)) => answers.push_back(button.clone()),
+                    ("--choose", Some(title)) => choices.push_back(title.clone()),
                     _ => fail(format!("{option} takes a value")),
                 }
                 boot_option = Some(option);
@@ -1516,6 +1821,7 @@ fn main() {
             first_run: Cell::new(first_run),
             folders,
             folder_menu: NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Folders")),
+            system_menu: NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("System")),
             bar: OnceCell::new(),
             running: RefCell::new(None),
             starts: Cell::new(0),
@@ -1525,7 +1831,9 @@ fn main() {
             leaving: Cell::new(Leaving::No),
             pressed: Cell::new(0),
             looks: RefCell::new(None),
+            no_machine: RefCell::new(("", String::new())),
             answers: RefCell::new(answers),
+            choices: RefCell::new(choices),
             opts,
             activate,
         });

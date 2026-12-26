@@ -149,12 +149,24 @@ command line, where the person's own system comes from, and what is done when ei
 - **`install::own(dir)`** is a person's own system: `Home`, the directory (Application Support's, or
   `--home`'s) with its lock, and a `Template` when there is no system in it yet. `Home::install`
   makes `system/` from the template: the kernel, the ramfs, the disk and the pool where
-  `Guest::in_dir` looks for them. It is there whole or not at all. A second app is told that
-  Thylacine is running already. `Home::folders` is where the window keeps what the person shares
-  ([[sub-macrunner-app]]).
+  `Guest::in_dir` looks for them. It is there whole or not at all, and only if the bytes have the sum that
+  the manifest names. A second app is told that Thylacine is running already. `Home::folders` is where the
+  window keeps what the person shares ([[sub-macrunner-app]]). What a run left that was cut short while it made
+  a system (`system.new`) goes at the next start.
+- **More than one system** (vote M142). `system` is the one that the machine starts from, and `system.<n>` are
+  those beside it. `Origin` is what each says of itself in `made-from`: the app's version, the sum of the guest it
+  came from, and by the file's time when. `Home::add` makes one from the template under the lowest free number;
+  `Home::take(n)` has the two directories trade names in one step of the file system, after a look that the other
+  one has its four files. So `system` is never missing and nothing here removes a system. If the disk does not
+  confirm the trade, they trade back: an error means that nothing has changed. `whole` and `room` say what would
+  refuse a change, and the window asks them before it asks the person, whose guest is shut down for it. In the window
+  (`main.rs`) the menu System offers this version's guest if no system has its sum, and each that is kept.
+  `Leaving::Changing(to)` is a guest that shuts down for that: when it has ended, for whatever reason, `change_now`
+  makes and takes, and the machine is started again in the same window. A Quit in between makes it `Asked`, and
+  the system stays. What fails is told as a machine that stopped is, with Restart, which starts the old one.
 - **The packed guest** (`Contents/Resources/guest`, `pack-guest.py`): `manifest`, text, is
   `thylacine guest 1`, then for each of the four files `file <name> <size> <runs>` and as many lines
-  `run <offset> <length>`, in order and apart, then `end <bytes>`; `data` is the runs' bytes one
+  `run <offset> <length>`, in order and apart, then `end <bytes> <SHA-256 of data>`; `data` is the runs' bytes one
   after another. What is in no run is zero. The app takes a manifest whole or not at all. `for` beside them
   says whom the guest is for, `people` or `a developer`. `pack-guest.py --check`, which `dmg.sh` runs, lets
   only the first through; a guest that says nothing is refused too. Without `--developer` only an image

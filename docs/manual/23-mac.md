@@ -58,10 +58,19 @@ The app does not connect the guest to servers that listen only on the Mac's own 
 
 The programs that make up the system report in a log what they do: a service that starts, a login that failed, and the reason. A program that a user starts can write to the log too, unless it runs confined, and a line does not name the program that wrote it. The screen does not show the log. The app keeps it on the Mac in `~/Library/Logs/Thylacine/console.log`, readable by the Mac's user alone. The app starts a new file with each run, and when a file has reached 4 MiB. The file before it is `console.log.old` in the same folder.
 
+### Change to another system
+
+A newer version of the app goes on with the system that is on the Mac. To use the system that the newer version brings, choose **Start With This Version's System…** in the **System** menu. The app shuts Thylacine down and starts the new system, which is empty and asks for a name and a passphrase. The other one stays on the Mac with everything in it.
+
+The **System** menu then has a line for each system that is kept, with the version of the app that made it and the time. Choose the line to change to that system. Files are carried from one system to the other through a shared folder, which both of them see.
+
+The app keeps the systems in `Library/Application Support/Thylacine` of the Mac's home folder. The one in use is the folder `system`; the others are `system.1`, `system.2` and so on. The file `made-from` in each names the version of the app that made it. A system that is no longer needed can be deleted with its folder while the app is not running.
+
 ### Errors
 
 | Message | Cause and response |
 | --- | --- |
+| **Thylacine cannot change the system**, in the app | The Mac's disk has too little room for one more system, or files of the chosen one are missing. The message says which. The system in use goes on. |
 | `newns: /mnt/mac not mounted`, followed by a reason, at login | The app was not connected when the session started. The session works without the tree. Log in again once the app is running. |
 | `stale file handle` | The folder is no longer shared, or was shared again or made read-only or writable since the file was opened. Open the file again under its name in `/mnt/mac/folders`. |
 | `permission denied` | The folder is read-only, the Mac's user has no right to the file, or the directory is the app's own. |

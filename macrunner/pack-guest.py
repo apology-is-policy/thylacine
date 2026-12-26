@@ -6,7 +6,8 @@ usage: pack-guest.py [--developer] <build directory> <output directory>
        pack-guest.py --check <output directory> [<text>...]
 
   manifest   what the files are called, how long they are, and where in them their bytes belong
-  data       those bytes, one run after another
+  data       those bytes, one run after another; the manifest ends with their number and their SHA-256, by which
+             the app knows whether a system it finds was made from this guest
 
 A pool is a file of many gigabytes with little in it. A bundle's signature is made over every byte a
 file seems to have, the empty ones too, and so is each check of it; packed, it is made over what is
@@ -79,12 +80,13 @@ def runs(fd, size):
     return found
 
 
-def copy(fd, at, length, out):
+def copy(fd, at, length, out, digest):
     while length:
         part = os.pread(fd, min(1 << 20, length), at)
         if not part:
             die("a file became shorter while it was read")
         out.write(part)
+        digest.update(part)
         at += len(part)
         length -= len(part)
 
@@ -210,6 +212,7 @@ def main():
     subprocess.run([sys.executable, "-B", MKDISK, disk, str(size)], check=True, stdout=subprocess.DEVNULL)
     lines = ["thylacine guest 1"]
     total = 0
+    digest = hashlib.sha256()
     with open(os.path.join(out, "data"), "wb") as data:
         for name, source in FILES:
             fd = os.open(disk if name == "disk.img" else os.path.join(build, source), os.O_RDONLY)
@@ -218,11 +221,11 @@ def main():
             lines.append(f"file {name} {size} {len(found)}")
             for at, length in found:
                 lines.append(f"run {at} {length}")
-                copy(fd, at, length, data)
+                copy(fd, at, length, data, digest)
                 total += length
             os.close(fd)
     os.remove(disk)
-    lines.append(f"end {total}")
+    lines.append(f"end {total} {digest.hexdigest()}")
     with open(os.path.join(out, "manifest"), "w", encoding="ascii") as f:
         f.write("\n".join(lines) + "\n")
     print(f"==> the guest: {total >> 20} MiB in {out}")

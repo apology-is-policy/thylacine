@@ -1387,7 +1387,19 @@ Size: section 3.6 P4.
 - **The four files stay together.** The ramfs has the pool's key in it, drawn anew at each bake, so
   the ramfs of a newer app could not open an older pool; and the programs in `/bin` are the ramfs's
   while `/lib` is the pool's. An app that carries a newer guest therefore goes on with the system
-  that is there. How a person's system is brought up to date is the updater's question, below.
+  that is there.
+- **A newer guest gets a system of its own, beside the old one** (vote M142, for the test versions). The menu
+  System has "Start With This Version's System" when the bundle's guest is one that no system here was made from:
+  a system says in `made-from` the SHA-256 of the packed bytes it came from, and the manifest ends with
+  its own. The app asks, the guest shuts down as at a Quit, the new system is made as at the first run, and the
+  machine starts from it: empty, it asks for its owner. The old one stays whole as `system.<n>`, and the menu has
+  "Change to the System of <date>" for each that is kept. A change is one step of the file system (two directories
+  trade names, `renamex_np` with `RENAME_SWAP`), so there is a `system` at any moment, whenever the power goes. A
+  new one is therefore made as a kept one first and changed to when it is whole. The app deletes no system. What
+  is shared (`folders`) is the person's and goes with neither, so files can go across through a folder. A Quit
+  while the guest shuts down for a change is a Quit, and nothing is changed; "Power Off", when the guest does not
+  shut down, goes on with the change. From the beta on the system's files are to be on a disk of their own, and
+  an update replaces that (vote M143).
 - **Whose image it may be.** `bundle.sh` refuses every guest unless `--developer` says that it is meant,
   and names what it knows to be wrong with it (the passwords of `DEV_ACCOUNTS`, another bake's key);
   `dmg.sh` refuses such a one too, and one that names the builder's home. The packed guest says whom it is
@@ -1823,6 +1835,7 @@ overturn any of them.
 | F24 power-off | a kernel control file only the host owner can open (`off` -> PSCI `SYSTEM_OFF`, `reboot` -> `SYSTEM_RESET`), written in userspace after the sessions are ended and stratumd is halted; the power-key driver does all of it itself (4.4) | votes M16 (2026-11-14), M131 (2026-12-25) | a power syscall; the key driver sending a note to the service supervisor |
 | F25 who may power off | a fork-grantable right of its own, `CAP_POWER` (bit 15), for the power-key driver, beside `CAP_HOSTOWNER`; an imperium may confer it (`docs/POWER-DESIGN.md` 2) | votes M124 (2026-12-24), M132 (2026-12-25) | the host owner alone, which no program that the system starts can be; every process of the system's identity |
 | F26 the sessions at Quit | every login session ends first, and with it every program of a user's; unsaved work is lost, as at a logout (`docs/POWER-DESIGN.md` 4) | vote M125 (2026-12-24) | no session is ended: what a program has not closed or synced is lost; login ending its own session, a third axis on the kill gate |
+| F27 a newer guest in a newer app | the old system stays and a new one is made beside it when the person asks; either can be gone back to (4.7). For the test versions only | vote M142 (2026-12-25) | going on with the old one for ever; writing the new files into the person's pool |
 | F17 capturing the pointer | the person's chord, Control-Command-G, now; a surface's own request once the guest can reach the app (4.2, 4.4) | aux, 2026-11-12, under the 2026-09-01 authorization | capture on a click or on full screen; a chord of modifiers alone; motion straight from the device |
 
 ## 12. What was not read, and what is UNVERIFIED

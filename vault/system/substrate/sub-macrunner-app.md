@@ -218,6 +218,13 @@ and the window stays until the machine has ended.
   it leads now, and no link in it is followed later. A path that cannot be a line of text is shared for this run, and the
   person is told that it will not be remembered. A folder from `--share` is
   this run's alone and is not written there.
+- **The System menu**, there when the machine is a person's own system
+  ([[sub-mac-app-machine]]), says which app made it, and lists the ones that are kept
+  beside it, each to change back to. **Start With This Version's System** is in it
+  while no system there was made from the guest that this app carries. A change is
+  asked about first, with the room it takes; what would refuse it is found out before
+  the guest is shut down for it. No question is put over another one, and none about
+  a system while a machine is read or on its way down (`may_change`).
 - **The click that activates the window is not sent** to the guest (AppKit's
   `acceptsFirstMouse:` default).
 - **A test's arguments** (`view::Options`): `--stats`, `--no-activate`,

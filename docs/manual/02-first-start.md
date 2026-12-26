@@ -108,10 +108,11 @@ that, the old phrase still works: throw the new one away and begin again.
 
 A system that has an owner never asks for one again, whoever runs `founding`. To
 begin anew, replace the disk image with a fresh copy; everything stored in the
-old one is lost with it. The Mac app keeps its image in the folder
-`Library/Application Support/Thylacine` of the Mac's home folder. When the app is
-not running, that folder can be deleted, and the next start of the app makes a
-fresh copy, which asks for its owner.
+old one is lost with it. The Mac app keeps the image in the folder `system` of
+`Library/Application Support/Thylacine` in the Mac's home folder. When the app is
+not running, the folder `system` can be deleted, and the next start of the app
+makes a fresh copy, which asks for its owner. A newer version of the app can also
+make its system beside the one that is there; see A Mac's Folders and Clipboard.
 
 ## Technical Details
 

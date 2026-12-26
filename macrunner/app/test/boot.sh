@@ -39,11 +39,16 @@
 # And with a guest in the bundle (bundle.sh --guest), on a person's own system in a directory of the test's:
 #   first     the first run makes the system and boots it; a second app is told that it is running; the
 #             next run boots the same one;
+#   change    a system that another version made: the System menu makes this version's beside it once the guest
+#             has shut down, and starts it, and then changes back. Each is whole all the time, and neither is lost;
+#   unchanged the same where the new system cannot be made: the app says so, and the old one starts again. With
+#             a machine that stopped, Cancel brings the question about that back. A Quit while the guest shuts
+#             down for a change is a Quit, and nothing is changed;
 #   cut       the app is killed while it makes the system: none is there, and the next run makes it;
 #   noroom    a disk it does not fit on: the app says so and ends with 1, and leaves nothing of it. SIGTERM
 #             ends the one that says it to a person, in an alert.
 # A window opens for each but `line` and does not take focus. One guest at a time, but for `twice`.
-# `boot`, `hidden`, the two of `gl`, `restart`, `full`, `first` and `cut` wait for a guest to have booted, which takes one that runs its tests
+# `boot`, `hidden`, the two of `gl`, `restart`, `full`, `first`, `change`, `unchanged` and `cut` wait for a guest to have booted, which takes one that runs its tests
 # at each boot a minute or two, and `lost` for one that writes.
 #
 #   macrunner/app/test/boot.sh <build directory> [<leg>...]    exit 0 pass, 1 fail, 3 the bundle has no guest: not all was run
@@ -60,7 +65,7 @@ legs=${*:-boot hidden gl gl-memory restart stopped orphan twice refused full los
 packed=$bundle/Contents/Resources/guest/data
 unrun=
 if [ $# = 0 ]; then
-    if [ -f "$packed" ]; then legs="$legs first cut noroom"; else unrun="NOT RUN: first cut noroom: the bundle has no guest (bundle.sh --guest)"; fi
+    if [ -f "$packed" ]; then legs="$legs first change unchanged cut noroom"; else unrun="NOT RUN: first change unchanged cut noroom: the bundle has no guest (bundle.sh --guest)"; fi
 fi
 BOOT=${THYLACINE_BOOT_WAIT:-240}    # seconds a guest may take to say that it has booted
 LONG=$((2 * BOOT + 60))             # what no run of the app takes: its own end if this test is gone
@@ -381,6 +386,69 @@ leg_first() {
     sleep 3; in_order c; shown c; clean_console c; nothing_left
     [ "$(stat -f %i "$system/fixtures/pool.img")" = "$pool" ] || bad "the second run made another system"
 }
+pool_of() { stat -f %i "$1/fixtures/pool.img" 2>/dev/null; } # <system>: which one it is
+sum_of() { sed -n 's/^sha256 //p' "$1/made-from"; }
+has_said() { [ "$(grep -ac "$3" "$d/$1.err")" -ge "$2" ]; } # <name> <times> <words>
+another_log() { [ "$(stat -f %i "$d/$1/console.log" 2>/dev/null)" != "$2" ]; } # <name> <the one before>
+old_system() { # <name>: a system that says another version made it, which has run
+    own_system "$d/home" || return 1
+    start "$1" --exit-after $LONG
+    boots "$1" "no first boot" || return 1
+    sleep 3; in_order "$1"; nothing_left
+    sed -i '' -e 's/^sha256 ......../sha256 00000000/' -e 's/^app .*/app 0.0.0/' "$system/made-from"
+}
+choose() { # <name> <what it says then> <times>: the next menu item, and the machine that comes after it
+    local log; log=$(stat -f %i "$d/$1/console.log")
+    kill -USR1 "$pid"
+    until_true 60 has_said "$1" "$3" "$2" || { bad "chosen from the menu, the app does not say '$2': $(tail -5 "$d/$1.err" | tr '\n' ' ')"; return 1; }
+    until_true 30 another_log "$1" "$log" || { bad "no other machine starts"; return 1; }
+    boots "$1" "no boot after '$2'"
+}
+leg_change() {
+    old_system a || return
+    local old new packed_sum; old=$(pool_of "$system"); packed_sum=$(sed -n 's/^end [0-9]* //p' "${packed%/data}/manifest")
+    start b --exit-after $LONG --dump "$d/b.ppm" --choose "Start With This Version's System" --answer 'Start New System' \
+        --choose 'Change to the System of' --answer Change
+    boots b "no boot of the old one" || return
+    sleep 3; choose b 'another system starts' 1 || return
+    grep -aq '^shutdown: everything is saved' "$d/b/console.log.old" || bad "the old system did not shut down in order"
+    [ "$(pool_of "$system.1")" = "$old" ] || bad "the old system is not beside the new one: $(ls "$d/home" | tr '\n' ' ')"
+    new=$(pool_of "$system"); [ -n "$new" ] && [ "$new" != "$old" ] || bad "no new system is in the old one's place"
+    [ "$(sum_of "$system")" = "$packed_sum" ] || bad "the new system does not say that it is this version's"
+    [ ! -e "$system.new" ] || bad "system.new is left"
+    sleep 3; choose b 'another system starts' 2 || return
+    [ "$(pool_of "$system") $(pool_of "$system.1")" = "$old $new" ] || bad "the two have not changed places again"
+    [ "$(ls "$d/home" | tr '\n' ' ')" = "lock system system.1 " ] || bad "beside them: $(ls "$d/home" | tr '\n' ' ')"
+    says b 'the person is asked: Start with the system of this version'; says b 'the person is asked: Change to the system of .*version'
+    sleep 3; in_order b; shown b; clean_console b; nothing_left
+}
+leg_unchanged() {
+    old_system a || return
+    local old; old=$(pool_of "$system")
+    # A button that is not there leaves a question open.
+    start b --exit-after $LONG --choose "Start With This" --choose "Start With This" --choose "Start With This" --answer 'Start New System' \
+        --answer Restart --answer 'none of them' --answer Cancel --answer Restart --answer 'Start New System'
+    boots b "no boot of the old one" || return
+    sleep 3; chmod 500 "$d/home"
+    choose b 'the person is asked: Thylacine could not change the system' 1; chmod 700 "$d/home"; [ -z "$legbad" ] || return
+    says b 'the system is not changed: .*Permission denied'
+    local first log; first=$(helpers); log=$(stat -f %i "$d/b/console.log"); kill -9 $first
+    until_true $SOON has_said b 1 'the person is asked: Thylacine stopped' || { bad "the app does not say that its machine stopped"; return; }
+    sleep 1; kill -USR1 "$pid"
+    until_true 10 has_said b 2 'the person is asked: Thylacine stopped' || { bad "after Cancel nobody asks about the machine that stopped"; return; }
+    has_said b 2 'the person is asked: Start with the system of this version' || bad "the change was not offered for a machine that stopped"
+    until_true 30 another_log b "$log" || { bad "no other machine starts"; return; }
+    boots b "no boot after Restart" || return
+    # The Quit is there before the guest has shut down for the other system: the machine stands still until then.
+    sleep 3; first=$(helpers); kill -STOP $first; kill -USR1 "$pid"
+    until_true 10 asked_times b 2 || bad "the guest is not asked to shut down"
+    quit; until_true $SOON has_said b 1 'a Quit comes before the other system' || bad "the Quit is not told from the change"
+    kill -CONT $first
+    ends_with 20 0; says b 'the guest powered off'; clean_console b; nothing_left
+    ! has_said b 1 'another system starts' || bad "another system was started"
+    [ "$(pool_of "$system") $(ls "$d/home" | tr '\n' ' ')" = "$old lock system " ] || bad "something changed: $(ls "$d/home" | tr '\n' ' ')"
+}
+asked_times() { has_said "$1" "$2" 'the guest is asked to shut down'; }
 leg_cut() {
     own_system "$d/home" || return
     start a --exit-after $LONG
