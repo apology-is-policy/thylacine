@@ -21,6 +21,7 @@
 #include "../../arch/arm64/uart.h"
 #include "../../arch/arm64/gic.h"     // a witness wakes a parked peer
 
+#include <thylacine/dev.h>
 #include <thylacine/cons.h>         // #130-R2 F2: the leaked-global-state backstop
 #include <thylacine/dev9p.h>        // the poll collector's test mode, released per test
 #include <thylacine/9p_attach.h>    // the closer's test knobs, released per test
@@ -6167,6 +6168,13 @@ static u32 test_kproc_handles(bool note) {
 
 static bool leftover_handles(void) { return test_kproc_handles(false) != 0; }
 
+// The kernel's own threads are not attached to the console (cons_caller_frozen).
+static bool leftover_attach(void) {
+    if (!proc_is_console_attached(kproc())) return false;
+    proc_revoke_console_attached(kproc());
+    return true;
+}
+
 // A device function first: its interrupts name it, and it holds the claims on its windows.
 static bool leftover_hw_claims(void) {
     u32 n = kobj_irq_test_release();
@@ -6231,6 +6239,7 @@ static const struct {
     bool        frees;
 } g_test_leftovers[] = {
     { "KPROC-NARROWED ", allowance_test_release, "test left kproc's allowance narrowed (see KPROC-NARROWED)", false },
+    { "KPROC-ATTACHED ", leftover_attach, "test left kproc attached to the console (see KPROC-ATTACHED)", false },
     { "KPROC-HANDLE ", leftover_handles, "test left a handle open in kproc's table (see KPROC-HANDLE)", false },
     { "HW-CLAIM ", leftover_hw_claims, "test left a claim on hardware (see HW-CLAIM)", true },
     { "WEFT-LEFT ", leftover_weft, "test left a weft share or binding (see WEFT-LEFT)", true },
@@ -6248,7 +6257,7 @@ static const struct {
 static void left_window(void) {}
 static void test_release_leftovers(bool standing, bool ended);
 static void test_harness_leftovers_are_put_back(void) {
-    bool none = true, found[10], again = true;
+    bool none = true, found[11], again = true;
     for (u32 k = 0; k < sizeof(g_test_leftovers) / sizeof(g_test_leftovers[0]); k++)
         none = !g_test_leftovers[k].release() && none;
 
@@ -6292,6 +6301,9 @@ static void test_harness_leftovers_are_put_back(void) {
     demand_page_test_leave();
     found[8] = demand_page_test_release();
 
+    proc_mark_console_attached(kproc());
+    found[10] = leftover_attach() && !proc_is_console_attached(kproc());
+
     // A lock of its own, which stays taken.
     static spin_lock_t left_lock;
     spin_lock_init(&left_lock);
@@ -6314,6 +6326,7 @@ static void test_harness_leftovers_are_put_back(void) {
     TEST_ASSERT(found[7], "and so is a window hook left set");
     TEST_ASSERT(found[8], "a page-in knob left set is put back");
     TEST_ASSERT(found[9], "a lock walked out of, with its interrupts, is taken off this thread");
+    TEST_ASSERT(found[10], "kproc is not attached to the console any more");
     TEST_ASSERT(again, "and nothing is left then");
 }
 
@@ -6322,6 +6335,15 @@ static void test_harness_leftovers_are_put_back(void) {
 static void test_blame(const char *why, bool excused) {
     if (excused) uart_puts("(laid to no test: a stray has ended) ");
     else if (!current_test->failed) test_fail(why);
+}
+
+static void diag_after(const char *name) {
+    static u64 was; static int devs;
+    u64 now = srvconn_total_created() - srvconn_total_freed();
+    int n = 0;
+    while (n < BESTIARY_MAX && bestiary[n]) n++;
+    if (now != was) { uart_puts("\n@CONNS "); uart_puts(name); uart_puts(" "); uart_putdec(was); uart_puts(" "); uart_putdec(now); uart_puts("\n"); was = now; }
+    if (n != devs) { uart_puts("\n@DEVS "); uart_puts(name); uart_puts(" "); uart_putdec((u64)n); uart_puts("\n"); devs = n; }
 }
 
 static void test_release_leftovers(bool standing, bool ended) {
@@ -6696,6 +6718,7 @@ void test_run_all(void) {
 
         // After the threads, the Procs and the children, which may hold any of it.
         test_release_leftovers(strays.standing, strays.ended);
+        diag_after(current_test->name);
         check_accounts(strays.ended);
 
         // Held while any child of the runner lives. A test's own stray is already
