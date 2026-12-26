@@ -22,6 +22,21 @@ needed the operator.
 
 
 ---
+## 2026-12-26 (corona, 11:50Z-13:19Z): nineteen scenarios on the landing's image, and five reds that were not the system's
+
+Branch corona/relief, image bcfebe1e9. Opus 5.6. Both kernel suites are green on it (3272 of 3272 under GICv2 and GICv3), and so is the whole boot. Of nineteen scenarios twelve passed, two were skipped (they need the session image) and five were red. Each red was followed to its cause before anything was changed.
+
+- **`pty-4` found no login prompt in 300 s (S29-588).** It boots under TCG on purpose. My first suspicion fell on my own branch, for good reasons: the guest's counting loop ran a hundred times slower than in an older log, and `dap-nora` missed the same limit with less going on beside it. "The Mac was busy" is not an explanation until it is measured. So the same image was booted twice, alone, with the host's time beside every line: login at 225 s with the Mac at load 3.7, and at 337 s at load 9.0. All numbers of the guest's own went with it, the pure loop too, which no kernel can slow. main's image needs 199 s at load 3.3. The branch adds 26 s to an emulated boot: 135 more kernel tests, and the boot's new probes of the accounts. `pty-4` passes whole each time.
+  The limit is there to call a hung guest dead, and it had become too short for a healthy one. A scenario that boots under TCG has twice the time now (`lib.exp`), a limit that somebody names stays as named, and one for the machine's own CPU is what it was.
+- **Two scenarios of mine had never met a real boot (S29-593).** `ls-graphical-rest` and `ls-graphical-keys-deaf` called the shell's banner before the login prompt an error. joey tries the shell in every boot, so it is always there. The scripted guest they had been tried against had an invented boot text. It replays a real transcript now; the old helper fails there as it did in the guest. Both are green in a guest: Lictor's two threads sleep, and wake for a key and for the chord.
+- **`ls-gpu-sever` demanded what vote 226 had changed (S29-594).** A mount finds its service again by name since yesterday, `/dev/tapestry` among them, and the scenario still wanted a dead one. main has the same scenario and the same kernel rule, so it should be red there too (read, not run). The leg is turned round and green; its sister in `ls-halcyon-session-restart` waits for the session image.
+- **`dap-nora` said "HVF only" in its header and did not see to it.** It does now, and is green.
+
+**A wrong turn.** In the timed transcript 17.7 s seemed to pass before a test that only parses a message, and I called it a stall. The transcript is written in blocks, so a line's time is its block's. What it does carry is a comparison of two boots at the same lines.
+
+**Audit round 12** read what no reviewer had seen: 0/0/0/5, not dirty. Its five are cured on corona/after-landing, not booted.
+
+---
 ## 2026-12-26 (corona, 11:14Z-11:44Z): one red in the landing's boots, and it is my thread's
 
 Branch corona/relief. Opus 5.6. dfe6c7492 passes 3272 of 3272 kernel tests on the Pi, with the two faults of leda's findings red, and `ls-halcyon-relief` with every leg. A fresh ci image was baked from it.
