@@ -58,10 +58,35 @@ The app does not connect the guest to servers that listen only on the Mac's own 
 
 The programs that make up the system report in a log what they do: a service that starts, a login that failed, and the reason. A program that a user starts can write to the log too, unless it runs confined, and a line does not name the program that wrote it. The screen does not show the log. The app keeps it on the Mac in `~/Library/Logs/Thylacine/console.log`, readable by the Mac's user alone. The app starts a new file with each run, and when a file has reached 4 MiB. The file before it is `console.log.old` in the same folder.
 
+### Get a newer version of the app
+
+The app can look for newer versions of itself. It asks once whether it may do so by itself; **Check for Updates…** in the **Thylacine** menu looks at once. When there is a newer version, the app shows what is new in it and installs it only after a confirmation.
+
+To install it, the app shuts Thylacine down as **Quit Thylacine** does, replaces itself and starts again. The system on the Mac and everything in it stay as they are. An update that the app has downloaded and checked is also installed when the app ends in another way. Until then, closing the window asks first: **Shut Down** shuts the machine down, and **Cancel** leaves the window open. The machine cannot be saved then, because the newer version cannot continue a machine that the older one saved. An update can be declined until **Install Update** is chosen. After that it is installed as soon as the app ends.
+
+A version of the app that was built from the source does not look for newer ones, and its menu lacks the item.
+
+### Change to another system
+
+A newer version of the app goes on with the system that is on the Mac. To use the system that the newer version brings, choose **Start With This Version's System…** in the **System** menu. The app shuts Thylacine down and starts the new system, which is empty and asks for a name and a passphrase. The other one stays on the Mac with everything in it.
+
+The **System** menu then has a line for each system that is kept, with the version of the app that made it and the time. Choose the line to change to that system. Files are carried from one system to the other through a shared folder, which both of them see.
+
+The app keeps the systems in `Library/Application Support/Thylacine` of the Mac's home folder. The one in use is the folder `system`; the others are `system.1`, `system.2` and so on. The file `made-from` in each names the version of the app that made it. A system that is no longer needed can be deleted with its folder while the app is not running.
+
+### Back up the systems
+
+Time Machine backs up the app's folder with the rest of the Mac's home folder, and every system in it. The disk of a system is one file, `fixtures/pool.img` in the system's folder. The Finder shows it as about 69 GB, though it takes up only the space of what is stored in it.
+
+On a backup disk in the APFS format, which is the usual one, a backup copies the parts of the file that have changed since the last one. A backup disk in the older Mac OS Extended format receives the whole 69 GB each time the system has been used. To leave the systems out, add the folder `Library/Application Support/Thylacine` to the exclusions in the Time Machine options of System Settings.
+
+To restore a system, quit the app and put the system's folder back as a whole. A machine that was saved when its window was closed is not part of a backup, so a restored system starts from the beginning. Its files are as they were last written to the disk when the backup was made.
+
 ### Errors
 
 | Message | Cause and response |
 | --- | --- |
+| **Thylacine cannot change the system**, in the app | The Mac's disk has too little room for one more system, or files of the chosen one are missing. The message says which. The system in use goes on. |
 | `newns: /mnt/mac not mounted`, followed by a reason, at login | The app was not connected when the session started. The session works without the tree. Log in again once the app is running. |
 | `stale file handle` | The folder is no longer shared, or was shared again or made read-only or writable since the file was opened. Open the file again under its name in `/mnt/mac/folders`. |
 | `permission denied` | The folder is read-only, the Mac's user has no right to the file, or the directory is the app's own. |
@@ -89,6 +114,14 @@ The app never follows a symbolic link on the Mac while it opens a file. It repor
 ### Locks
 
 Programs in the guest can lock files in a shared folder, and their locks exclude each other across all sessions. The app keeps these locks itself, and drops them when the folder is no longer shared. A program on the Mac that locks the same file neither sees them nor is seen by them.
+
+### The clock
+
+The guest's clock starts with the Mac's time. While the Mac sleeps, or the machine is stopped, the guest's clock can fall behind. The kernel compares it with the machine's clock chip, which tells the Mac's time, once a minute, and moves it by what the two have come apart. After a sleep that is forward by the time that was missed. When the Mac's own clock was set back, it is back by as much.
+
+A program that waits for a number of seconds waits for the rest of them, whatever the clock does. Most programs that wait for a time of day do the same: they work out the seconds when the wait begins. A program can also give the system the time itself. A Linux program that does so is woken when that time has passed, and a ported C program looks at the clock again within an hour.
+
+A clock that was set by hand or from the network keeps its difference to the Mac's.
 
 ### When the connection is lost
 

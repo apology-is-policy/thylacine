@@ -14,6 +14,24 @@ Press the power button once. In the Mac app, quitting the app presses it.
 
 A press while the machine is still starting is remembered. The machine finishes its start and then shuts down.
 
+### Close the window on a Mac
+
+In the Mac app, closing the window saves the machine as it is and ends the app. **Close Window** in the **Thylacine** menu does the same. The machine continues from there when the app is opened again, with every program as it was. To shut the machine down, choose **Quit Thylacine**.
+
+The login sessions stay open. Whoever opens the app while the same person is logged in to the Mac continues in them, and no passphrase is asked for. Shutting the machine down closes them.
+
+Connections to the outside do not continue. A program that had a network connection, or a file of a shared folder open, gets an error and has to open it again. The shared folders and the clipboard are available again without a new login.
+
+The saved machine is encrypted with a key in the Mac's login keychain, which the password of the Mac's user opens. It is used once, and it works only with the same version of the app's machine, on the same Mac, and with the disks unchanged. If the machine cannot continue from it, or was not saved completely because the app or the Mac stopped, the system starts from the beginning and the app gives the reason. Files are then as they were last written to the disk, as after a power cut.
+
+If the keychain is locked, its question was refused, or the reading was interrupted, the app asks what to do. **Try Again** reads the saved machine again. **Quit** ends the app and keeps the saved machine for the next time. **Start From the Beginning** gives the saved machine up.
+
+A saved machine takes up to as much of the Mac's disk as the machine has memory, which is 2 GB, and leaves 1 GB of the disk free. If the machine cannot be saved, the window opens again with the reason, and the machine keeps running.
+
+A machine that uses OpenGL cannot be saved. Its window closes and it stays paused in the Mac's memory. Click the app in the Dock to continue.
+
+While a newer version of the app waits to be installed, the machine cannot be saved. Closing the window then asks whether to shut it down. See A Mac's Folders and Clipboard.
+
 ### Shut down from a shell
 
 Shutting down requires the right to end the machine, which an elevated shell can have:

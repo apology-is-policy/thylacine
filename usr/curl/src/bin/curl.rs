@@ -11,6 +11,7 @@
 extern crate alloc;
 
 use alloc::format;
+use core::fmt::Write as _;
 
 #[global_allocator]
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
@@ -18,8 +19,8 @@ static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::Th
 use curl::{fetch, fetch_stream, selftest, split_response, status_line, CountSink};
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::fs::File;
-use libthyla_rs::io::{self, Write};
-use libthyla_rs::{eprintln, println};
+use libthyla_rs::eprintln;
+use libthyla_rs::io::{OutSink, Write};
 
 const USAGE: &str = "\
 usage: curl [-I] [-s] [-o FILE] [--bench] URL
@@ -71,8 +72,9 @@ fn run(args: Args) -> i64 {
         match a {
             "--selftest" => return run_selftest(),
             "-h" | "--help" => {
-                println!("{}", USAGE);
-                return 0;
+                let mut out = OutSink::new();
+                let _ = writeln!(out, "{}", USAGE);
+                return out.finish("curl", 0);
             }
             "-I" | "--head" => head_only = true,
             "-s" | "--silent" => silent = true,
@@ -132,11 +134,13 @@ fn do_bench(raw: &str, method: &str, silent: bool) -> i64 {
     } else {
         0
     };
-    println!(
+    let mut out = OutSink::new();
+    let _ = writeln!(
+        out,
         "curl bench: {} | {} bytes | connect {}.{:03} ms ttfb {}.{:03} ms total {}.{:03} ms | {} KiB/s ({} MiB/s)",
         st.status, st.body_bytes, cm, cf, tm, tf, om, of, kibps, kibps / 1024
     );
-    0
+    out.finish("curl", 0)
 }
 
 /// A GET with `-o FILE`: stream the body straight to the file (no whole-body
@@ -201,11 +205,16 @@ fn do_fetch(raw: &str, head_only: bool, out_file: Option<&str>, silent: bool) ->
             );
         }
     } else {
-        let mut out = io::stdout();
-        let _ = out.write_all(payload);
+        let mut out = OutSink::new();
+        out.put(payload);
         if head_only {
-            let _ = out.write_all(b"\r\n");
+            out.put(b"\r\n");
         }
+        // A body that nobody took is no fetch. -s takes the words, not the status.
+        if silent {
+            return out.lost() as i64;
+        }
+        return out.finish("curl", 0);
     }
     0
 }
@@ -213,11 +222,13 @@ fn do_fetch(raw: &str, head_only: bool, out_file: Option<&str>, silent: bool) ->
 fn run_selftest() -> i64 {
     match selftest() {
         Ok(n) => {
-            println!(
+            let mut out = OutSink::new();
+            let _ = writeln!(
+                out,
                 "curl: SELFTEST OK ({} URL cases, request build, response split [CRLF + LF])",
                 n
             );
-            0
+            out.finish("curl", 0)
         }
         Err(e) => {
             eprintln!("curl: SELFTEST FAILED: {}", e);

@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md section 9.2"]
 created: 2026-08-03
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## The handover slot (FT-3a3, 2026-12-15)
 
@@ -276,7 +276,9 @@ which is the correct shape for a sentinel.
 **The trivial Devs** (`null.c`, `zero.c`, `full.c`, `random.c`) are the
 minimal instances: a single file, no walk, `dev_simple_*` lifecycle,
 and read/write semantics that are the entire point. None sets
-`.stat_native`, `.seekable` or `.perm_enforced`.
+`.stat_native`, `.seekable` or `.perm_enforced`. A write to
+`/dev/full` answers ENOSPC, the cause a full disk gives (EIO until
+2026-12-26), so a program can be driven through the words it has for that.
 
 **`dev_walk_attrs_unsupported`** is a distinguished return address for
 `walk_attrs`, meaning "this session's backing does not implement the
@@ -287,7 +289,7 @@ the probe costs one RPC ever.
 
 ## Data structures
 
-`struct Dev` = 4 data fields + 25 function pointers.
+`struct Dev` holds data fields that say what a Dev is, and one function pointer per operation.
 
 The data fields are two identifiers (`dc`, `name`) and two behavioral
 flags, and the flags have an instructive history. `perm_enforced`
@@ -302,7 +304,7 @@ unused offset. The explicit flag decouples "can be fstat'd" from "has a
 meaningful position" — a worked example of one predicate answering two
 questions and needing to be split.
 
-There are four more, all statements a Dev makes about itself because
+There are more, all statements a Dev makes about itself because
 inferring them was unsafe. `may_back_exec` is the allowlist floor under
 `MNOEXEC` (#217). `devno_per_walker` (2026-09-21) says this Dev's walk
 stamps a `devno` that depends on WHO walks rather than on the instance
@@ -321,6 +323,14 @@ server has gone. `open_cached` is the one hook that may be given a lent `c` and 
 its base; what it holds is the lender. On a no, or without the hook, the resolver clones, which is always right and
 costs what the walk costs; devenv must stay out, since its zero-element walk is what
 stamps the caller's `devno`.
+`again(c, why)`, `family(c)` and `newest(c)` (vote 226, 2026-12-25) are for a Dev whose mounted
+tree is served by somebody who can die and come back. `again` gives the root of the session that
+serves the same name now, or NULL; it may sleep, and only the crossing of a mount calls it
+([[sub-kernel-stalk]]). `family` is one value for all sessions that took each other's place, and
+`newest` the `devno` of the last of them; neither sleeps, since the mount table asks them under
+`ns_lock` ([[sub-kernel-territory]]). Only dev9p has them. Without `again` a source is never
+replaced; a Dev that has it without the other two would let `MNOEXEC` and the shed judge the
+first session alone.
 `may_back_mapping` says this Dev's files may back a file mapping; every
 other Dev's files are refused by both mapping cores with `ENODEV`, after
 the exec floor (an executable mapping answers `EPERM` first, Linux's

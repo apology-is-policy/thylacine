@@ -707,14 +707,14 @@ fn bi_source(env: &mut Env, args: &[String]) -> EvalResult<StatementFlow> {
         Ok(f) => f,
         Err(e) => {
             let mut s = String::new();
-            let _ = write!(&mut s, "source: {}: {:?}", path, e);
+            let _ = write!(&mut s, "source: {}: {}", path, e);
             return fail(env, s, 1);
         }
     };
     let mut buf = Vec::new();
     if let Err(e) = f.read_to_end(&mut buf) {
         let mut s = String::new();
-        let _ = write!(&mut s, "source: {}: read failed: {:?}", path, e);
+        let _ = write!(&mut s, "source: {}: read failed: {}", path, e);
         return fail(env, s, 1);
     }
     let src = match core::str::from_utf8(&buf) {

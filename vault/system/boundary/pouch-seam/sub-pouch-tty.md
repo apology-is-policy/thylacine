@@ -71,10 +71,7 @@ that `O_APPEND` cannot be changed are `fcntl`'s ([[sub-pouch-fs]]), stated once.
 Until 0078 they answered `ENOTTY` on everything but an AF_INET socket's
 `FIONBIO`, and Rust's `std`, which flags a new pipe or socket by `FIOCLEX` on a
 system it does not know by name, could not read a child's output or connect. A
-live socket slot answers `FIOCLEX` with 0: the slot is the program's own memory,
-no spawn or exec hands it on, and `socket()` takes `SOCK_CLOEXEC` for the same
-reason. It refuses `FIONCLEX` with `fcntl`'s `ENOSYS`. An AF_INET slot keeps its
-own `FIONBIO` ([[sub-pouch-net]]); an AF_UNIX one blocks, and answers `ENOTTY`.
+socket is a descriptor like the others here ([[sub-pouch-net]]).
 
 **The termios subset is honest about what survives.** Exactly five ldisc
 flags round-trip (ICANON / ECHO / ISIG in `c_lflag`, ICRNL in `c_iflag`,

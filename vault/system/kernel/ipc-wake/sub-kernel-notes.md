@@ -12,7 +12,7 @@ hazards: []
 abis: [abi-note-names]
 design: ["docs/ARCHITECTURE.md", "docs/ERRORS.md"]
 created: 2026-08-03
-updated: 2026-11-14
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -62,7 +62,7 @@ for a specific reason recorded below. Since item 11c the table it reads is not t
 phenotype's alone: `SYS_NOTE_DISPOSE` writes it for a native Proc, and the tail then
 enters `handler_va` for a caught row and takes the default for every other.
 
-**Eight** families of note name (this count has lagged its table three times --
+**Nine** families of note name (this count has lagged its table three times --
 four against five rows until 2026-08-16, five against six after `pipe`, and
 `sak` was missing from the table until 2026-10-13 -- so count the rows), distinguished by **who may post** and **what an uncaught one does**:
 
@@ -71,6 +71,7 @@ four against five rows until 2026-08-16, five against six after `pipe`, and
 | `interrupt` | anyone | terminate (unless the Proc reads its own notes) |
 | `term` | anyone | terminate (unless the Proc reads its own notes); SIGTERM's note since 2026-10-13 |
 | `usr1`, `usr2` | anyone | terminate (unless the Proc reads its own notes); SIGUSR1's and SIGUSR2's since 2026-11-02 |
+| `threadint` | the Proc itself, to one of its threads (`SYS_POSTNOTE_TID`) | nothing -- ignored unless a handler takes it; since 2026-12-25 |
 | `kill` | anyone | terminate, **uncatchable** |
 | `pipe` | kernel | terminate (SIGPIPE's default; a reader-less write posts it) |
 | `child_exit` | kernel | nothing — queue for the fd reader; where a table governs, discarded at the tail |
@@ -231,7 +232,16 @@ way), catchable, terminating by default, with its own mask bit
 (`NOTE_BIT_TERM`, 7), its own caught bit and
 claim bit, and its own terminate latch -- so ignoring or masking Ctrl-C leaves
 SIGTERM's disposition alone, as POSIX keeps them. `usr1` and `usr2` have the same
-shape on bits 8 and 9 (2026-11-02, operator vote), so `NOTE_MASK_SUPPORTED` is 0x3ff.
+shape on bits 8 and 9 (2026-11-02, operator vote).
+
+**`threadint` (operator vote 227, 2026-12-25)** is bit 10, so `NOTE_MASK_SUPPORTED` is 0x7ff.
+It ends a wait of one thread, and three places keep it to that. `notes_name_user_postable`
+refuses it, so no post to a Proc carries it, and `notes_direct_bit` admits it, so a post to a
+thread does. `notes_move_to_queue_locked` drops it, because a Proc that turns self-managing
+moves its threads' words to a queue that is the Proc's. `proc_note_thread` answers 0 and
+does nothing where the Proc is self-managing already. It is no signal's note:
+`viv_signal_note` never answers `VIV_SIGNOTE_THREADINT`, whose row in `struct viv_sigtab`
+exists because `SYS_NOTE_DISPOSE` keeps a native Proc's dispositions there.
 
 The lesson generalises past this pair: in a design where the name is the
 identity, **collapsing two identities onto one name is a decision that cannot
@@ -1111,12 +1121,12 @@ records no signal).
 ## Caveats
 
 **Re-measured 2026-11-02: the first caveat below is history.** The kernel's
-`NOTE_MASK_SUPPORTED` is `0x3ff` (IM-1 added `NOTE_BIT_SAK`, bit 6; `term` is bit 7;
-`usr1` and `usr2` are bits 8 and 9), and it is consumed now:
+`NOTE_MASK_SUPPORTED` is `0x7ff` (IM-1 added `NOTE_BIT_SAK`, bit 6; `term` is bit 7;
+`usr1` and `usr2` are bits 8 and 9; `threadint` is bit 10), and it is consumed now:
 `thread_caught_note_deliverable` and `thread_caught_note_claim` AND it into the
 deliverable set, and `_Static_assert`s tie it to both halves of the 32-bit
 `note_caught` and to the `u16` `Thread.note_claim`, `note_direct` and `note_target`.
-libthyla-rs is `0x3ff`; pouch is `0x3af` (no `snare`,
+libthyla-rs is `0x7ff`; pouch is `0x3af` (no `snare`,
 no `sak`, a kernel-synthetic note for the native login authority). The
 per-thread `note_mask` is `u64`, and so is every local the queue scans read it
 into: they were `u32`, lossless only because of that bound, and the kernel now

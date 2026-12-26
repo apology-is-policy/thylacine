@@ -32,6 +32,7 @@
 #include <thylacine/sched.h>
 #include <thylacine/spinlock.h>
 #include <thylacine/spoor.h>
+#include <thylacine/srvconn.h>
 #include <thylacine/syscall.h>     // SYS_FILE_LOCK_*
 #include <thylacine/thread.h>
 
@@ -3737,6 +3738,37 @@ void test_p9_closer_unheld_session_ends_at_a_long_unmap(void) {
     TEST_ASSERT(rc == 0 && g_uh_gaps == 1u, "one unmap takes all, the last 45 after its hold");
     TEST_ASSERT(gone, "the cache lets the image go");
     TEST_ASSERT(ended, "and the session ends");
+}
+
+// The poll pump thread, which holds a session whose server waits for a reader, is the last
+// to leave it: files are closed at the end of its pass and not under the registry's lock.
+void test_p9_closer_unheld_session_ends_behind_the_pump(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct uh u = {0};
+    bool opened = uh_open(&u), held = false, on = false, ended = false;
+    if (opened) {
+        burrow_unref(u.b);
+        TEST_YIELD_UNTIL_SOFT(dev9p_poll_parked_for_test());
+        dev9p_poll_test_gc(DEV9P_POLL_MARK_HOLD);
+        __atomic_store_n(&fx_mq_a()->starved, true, __ATOMIC_RELEASE);
+        srvconn_count_starved_for_test(1);
+        srvconn_ring_bell();
+        TEST_YIELD_UNTIL_SOFT(dev9p_poll_gc_held_for_test());
+        held = dev9p_poll_gc_held_for_test();
+        uh_drop(&u.o.f);
+        uh_drop(&u.o.root);
+        on = !uh_ended() && uh_kept(&u);
+        __atomic_store_n(&fx_mq_a()->starved, false, __ATOMIC_RELEASE);
+        srvconn_count_starved_for_test(-1);
+        dev9p_poll_test_gc(DEV9P_POLL_GC_RUN);
+        TEST_YIELD_UNTIL_SOFT(uh_ended());
+        ended = uh_ended() && image_cache_live_count_for_test() == u.live0;
+    }
+    uh_end(&u);
+    TEST_ASSERT(opened, "a file of the session is mapped and cached");
+    TEST_ASSERT(held, "premise: the pump thread stands before its hook on the session");
+    TEST_ASSERT(on, "control: which holds it, and the image with it, past the last close");
+    TEST_ASSERT(ended, "its end is the session's, and the image goes");
 }
 
 // An open leaves the session's holders once, at its hand-over, and not again when the cache

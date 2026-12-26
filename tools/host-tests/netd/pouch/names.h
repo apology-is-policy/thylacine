@@ -39,6 +39,7 @@
 #define setsockopt ty_setsockopt
 #define shutdown ty_shutdown
 #define socket ty_socket
+#define socketpair ty_socketpair
 #define stat ty_stat
 #define write ty_write
 #define writev ty_writev

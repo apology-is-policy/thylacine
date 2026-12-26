@@ -25,6 +25,7 @@
 #![no_main]
 
 extern crate alloc;
+use core::fmt::Write;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -38,7 +39,8 @@ use coreutils::usage;
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::err::Error;
 use libthyla_rs::fs::{self, File, Metadata, ReadDir};
-use libthyla_rs::{eprintln, println, T_ONOFOLLOW, T_OPATH, T_OREAD};
+use libthyla_rs::io::OutSink;
+use libthyla_rs::{eprintln, T_ONOFOLLOW, T_OPATH, T_OREAD};
 
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
@@ -114,6 +116,7 @@ fn run(args: Args) -> i64 {
         return 1;
     }
 
+    let mut out = OutSink::new();
     let mut status = 0;
     for src in sources {
         let target = if dest_is_dir {
@@ -143,12 +146,14 @@ fn run(args: Args) -> i64 {
         match fs::rename(src, target.as_str()) {
             Ok(()) => {
                 if verbose {
-                    println!("'{}' -> '{}'", src, target);
+                    let _ = writeln!(out, "'{}' -> '{}'", src, target);
                 }
             }
             Err(Error::CrossesDevices) => {
-                if !move_across(src, target.as_str(), verbose) {
+                if !move_across(src, target.as_str()) {
                     status = 1;
+                } else if verbose {
+                    let _ = writeln!(out, "'{}' -> '{}'", src, target);
                 }
             }
             Err(e) => {
@@ -157,7 +162,7 @@ fn run(args: Args) -> i64 {
             }
         }
     }
-    status
+    out.finish("mv", status)
 }
 
 /// What `name` in the directory `dir` is, a link not followed.
@@ -177,7 +182,7 @@ fn is_empty_dir(dir: &File, name: &str) -> Result<bool, Error> {
     Ok(true)
 }
 
-fn move_across(src: &str, dst: &str, verbose: bool) -> bool {
+fn move_across(src: &str, dst: &str) -> bool {
     let (Some((sdir, sname)), Some((ddir, dname))) = (split(src), split(dst)) else {
         eprintln!(
             "mv: cannot move '{}' to '{}': {}",
@@ -262,7 +267,7 @@ fn move_across(src: &str, dst: &str, verbose: bool) -> bool {
     let tpath = join(ddir, &tname);
     let o = Opts {
         tool: "mv",
-        verbose: false,
+        told: None,
         no_clobber: false,
         preserve: true,
         no_deref: true,
@@ -310,17 +315,11 @@ fn move_across(src: &str, dst: &str, verbose: bool) -> bool {
     let r = Rm {
         tool: "mv",
         recursive: true,
-        verbose: false,
+        told: None,
         missing_ok: true,
         only: Some(done.copied.as_slice()),
     };
-    if !rmtree::remove_at(&sparent, sname, src, false, Some(sid), &r) {
-        return false;
-    }
-    if verbose {
-        println!("'{}' -> '{}'", src, dst);
-    }
-    true
+    rmtree::remove_at(&sparent, sname, src, false, Some(sid), &r)
 }
 
 /// A name in `dir` that names nothing now: ".mv-<pid>-<n>". The copy creates it
@@ -348,7 +347,7 @@ fn undo(dparent: &File, tname: &str, tpath: &str, made: Option<Id>, src: &str) {
     let r = Rm {
         tool: "mv",
         recursive: true,
-        verbose: false,
+        told: None,
         missing_ok: true,
         only: None,
     };

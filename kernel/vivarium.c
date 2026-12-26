@@ -15,6 +15,7 @@
 #include <thylacine/rendez.h>           // the TSLEEP_* outcomes a sleep row judges
 #include <thylacine/spoor.h>            // NP-5: the socktab's readiness cache
 #include <thylacine/syscall.h>
+#include <thylacine/torpor.h>           // the longest wait that it takes, and its answers
 #include <thylacine/types.h>
 #include <thylacine/visibility.h>
 
@@ -45,11 +46,11 @@ _Static_assert(VIV_NATIVE_CEILING == SYS__NATIVE_TOP - 1,
                "bump the constant to match the new top and re-run that check.");
 
 // Every row that discharges its collision re-check by the ceiling argument
-// rather than by a per-number one. The lowest such number is setuid (146);
+// rather than by a per-number one. The lowest such number is setpgid (154);
 // execve (221) is the newest. If the ceiling ever rises past one of these, the
 // build stops and the reader is forced back to the argument instead of inheriting
 // a claim that has quietly become false.
-_Static_assert(VIV_LINUX_SETUID > VIV_NATIVE_CEILING,
+_Static_assert(VIV_LINUX_SETPGID > VIV_NATIVE_CEILING,
                "the rows above rt_sigreturn argue by the ceiling");
 // SYS_ACCOUNT at 140 (votes 47 and 48) lifted the ceiling over rt_sigreturn and
 // setpriority. setpriority has no row, so a Linux Proc takes ENOSYS before the native
@@ -92,6 +93,13 @@ _Static_assert(VIV_LINUX_SETGID == SYS_OFFER, "revisit setgid / OFFER collision 
 // argument is SYS_HYPHA's: the native call gives the caller what was offered to it, and
 // a native program mis-declared as Linux reads ENOSYS.
 _Static_assert(SYS_CLAIM == 145, "revisit Linux setreuid's row on renumber");
+// SYS_VECTOR_IO at 146 (vote 225) collides with setuid, a VIV_TIER2 row like setgid's,
+// so a Linux Proc never reaches the native call. A native program mis-declared as Linux
+// has its vector_io(fd, ...) read as setuid(fd): EPERM, or 0 when the fd's number is its
+// own uid, which says that no byte moved, and none did. A change of the row to
+// TRANSLATED must re-argue this.
+_Static_assert(VIV_LINUX_SETUID == SYS_VECTOR_IO,
+               "revisit setuid / VECTOR_IO collision on renumber");
 // SYS_POSTNOTE_TID at 138 (vote 2026-11-02) lifted the ceiling over 135..138.
 // Linux rt_sigqueueinfo (138) collides with it. The row is VIV_ENOSYS, so a Linux
 // Proc never reaches the post (tgkill is how it names a thread). A native program
@@ -224,7 +232,6 @@ _Static_assert(VIV_LINUX_GETTID > VIV_NATIVE_CEILING,
 // getpgid/getsid renumbers cannot mis-dispatch onto a native number and the
 // setsid/setpgid shells face no sub-ceiling collision argument.
 _Static_assert(VIV_LINUX_SETSID  > VIV_NATIVE_CEILING, "setsid above the ceiling");
-_Static_assert(VIV_LINUX_SETPGID > VIV_NATIVE_CEILING, "setpgid above the ceiling");
 _Static_assert(VIV_LINUX_GETPGID > VIV_NATIVE_CEILING, "getpgid above the ceiling");
 _Static_assert(VIV_LINUX_GETSID  > VIV_NATIVE_CEILING, "getsid above the ceiling");
 
@@ -1970,6 +1977,30 @@ enum viv_verdict vivarium_futex_decide(u32 op, enum viv_futex_op *op_out) {
     }
 }
 
+#ifdef KERNEL_TESTS
+s64 g_viv_futex_longest_us = (s64)TORPOR_MAX_TIMEOUT_US;
+#define VIV_FUTEX_LONGEST_US g_viv_futex_longest_us
+#else
+#define VIV_FUTEX_LONGEST_US ((s64)TORPOR_MAX_TIMEOUT_US)
+#endif
+
+bool vivarium_futex_wait_us(s64 tv_sec, s64 tv_nsec, s64 *us_out, bool *cut_out) {
+    if (!us_out || !cut_out) return false;
+    if (tv_sec < 0 || tv_nsec < 0 || tv_nsec >= 1000000000) return false;
+
+    // The seconds are compared before they are multiplied: any s64 may stand there.
+    const s64 max_us = VIV_FUTEX_LONGEST_US;
+    s64 us = max_us + 1;
+    if (tv_sec <= max_us / 1000000) us = tv_sec * 1000000 + (tv_nsec + 999) / 1000;
+    *cut_out = us > max_us;
+    *us_out  = *cut_out ? max_us : us;
+    return true;
+}
+
+s64 vivarium_futex_wait_answer(s64 torpor_rc, bool cut) {
+    return cut && torpor_rc == TORPOR_ERR_ETIMEDOUT ? TORPOR_OK : torpor_rc;
+}
+
 // =============================================================================
 // SIGNALS — the pure layer (V-6). See VIVARIUM.md §6.22.
 // =============================================================================
@@ -2057,6 +2088,7 @@ bool viv_signote_is_deliverable(enum viv_signote note) {
     case VIV_SIGNOTE_TERM:
     case VIV_SIGNOTE_USR1:
     case VIV_SIGNOTE_USR2:
+    case VIV_SIGNOTE_THREADINT:
     case VIV_SIGNOTE_KILL:
     case VIV_SIGNOTE_PIPE:
     case VIV_SIGNOTE_CHILD_EXIT:
@@ -3120,7 +3152,7 @@ bool vivarium_timespec_to_ns(s64 sec, s64 nsec, s64 *out_ns, s32 *out_err) {
     return true;
 }
 
-bool vivarium_timespec_to_ms(s64 sec, s64 nsec, s32 *out_ms, s32 *out_err) {
+bool vivarium_timespec_to_ms(s64 sec, s64 nsec, s64 *out_ms, s32 *out_err) {
     if (!out_ms || !out_err) return false;
     *out_err = 0;
 
@@ -3132,19 +3164,16 @@ bool vivarium_timespec_to_ms(s64 sec, s64 nsec, s32 *out_ms, s32 *out_err) {
     }
 
     // Saturate before multiplying rather than after, so the multiply itself can
-    // never overflow. INT32_MAX ms is ~24.8 days; a caller wanting longer gets a
-    // shorter wait and loops.
-    const s64 max_ms = 0x7FFFFFFF;
-    if (sec > max_ms / 1000) {
-        *out_ms = (s32)max_ms;
+    // never overflow, nor the part of a second that comes on top: at most 1000.
+    const s64 max_ms = 0x7FFFFFFFFFFFFFFFll;
+    if (sec > max_ms / 1000 - 1) {
+        *out_ms = max_ms;
         return true;
     }
 
     // Round UP: a non-zero nanosecond remainder must not vanish, because 0 means
     // "do not wait at all" and would silently convert a brief wait into a spin.
-    s64 ms = sec * 1000 + (nsec + 999999) / 1000000;
-    if (ms > max_ms) ms = max_ms;
-    *out_ms = (s32)ms;
+    *out_ms = sec * 1000 + (nsec + 999999) / 1000000;
     return true;
 }
 
@@ -3347,6 +3376,7 @@ enum viv_signote viv_signote_from_note_name(const char *name) {
     if (viv_name_eq(name, NOTE_NAME_TERM))       return VIV_SIGNOTE_TERM;
     if (viv_name_eq(name, NOTE_NAME_USR1))       return VIV_SIGNOTE_USR1;
     if (viv_name_eq(name, NOTE_NAME_USR2))       return VIV_SIGNOTE_USR2;
+    if (viv_name_eq(name, NOTE_NAME_THREADINT))  return VIV_SIGNOTE_THREADINT;
     if (viv_name_eq(name, NOTE_NAME_KILL))       return VIV_SIGNOTE_KILL;
     if (viv_name_eq(name, NOTE_NAME_PIPE))       return VIV_SIGNOTE_PIPE;
     if (viv_name_eq(name, NOTE_NAME_CHILD_EXIT)) return VIV_SIGNOTE_CHILD_EXIT;
@@ -3367,6 +3397,7 @@ const char *viv_signote_note_name(enum viv_signote note) {
     case VIV_SIGNOTE_TERM:       return NOTE_NAME_TERM;
     case VIV_SIGNOTE_USR1:       return NOTE_NAME_USR1;
     case VIV_SIGNOTE_USR2:       return NOTE_NAME_USR2;
+    case VIV_SIGNOTE_THREADINT:  return NOTE_NAME_THREADINT;
     case VIV_SIGNOTE_KILL:       return NOTE_NAME_KILL;
     case VIV_SIGNOTE_PIPE:       return NOTE_NAME_PIPE;
     case VIV_SIGNOTE_CHILD_EXIT: return NOTE_NAME_CHILD_EXIT;
@@ -3409,6 +3440,7 @@ bool viv_signote_default_is_ignore(enum viv_signote note) {
     case VIV_SIGNOTE_CHILD_EXIT:
     case VIV_SIGNOTE_TTY_WINCH:
     case VIV_SIGNOTE_TTY_CONT:
+    case VIV_SIGNOTE_THREADINT:
         return true;
 
     // Everything else terminates, stops, or has no note. TTY_SUSP is the one
@@ -3809,6 +3841,9 @@ u64 viv_sigset_to_notemask(u64 sigset, const struct viv_notebit_map *m) {
         // than lossy, because nothing can deliver it either. Declining the
         // whole call instead would refuse the wide masks musl routinely sends.
         case VIV_SIGNOTE_NONE: break;
+
+        // No signal's: viv_signal_note never answers it.
+        case VIV_SIGNOTE_THREADINT: break;
         }
     }
     return out;
@@ -3919,24 +3954,6 @@ enum viv_verdict vivarium_wait4_decide(u64 options, u64 rusage,
 // The startup batch (#150). The pure halves; their uaccess shells are in
 // syscall.c::viv_tier2.
 // -----------------------------------------------------------------------------
-
-enum viv_verdict vivarium_writev_decide(u64 iovcnt, u32 *out_count) {
-    if (!out_count) return VIV_FORWARD;
-
-    // Linux's third argument is an `int`, so the guest's own view of a value
-    // with bit 31 set is NEGATIVE, and Linux answers EINVAL. Comparing the
-    // register as u64 against UIO_MAXIOV rejects both that case and a genuinely
-    // huge count in one test -- no sign-extension reasoning required, because
-    // every value Linux would call negative is far above 1024 when read
-    // unsigned.
-    if (iovcnt > (u64)VIV_UIO_MAXIOV) return VIV_FORWARD;
-
-    // Zero IS in domain. Linux looks the fd up before it looks at the array, so
-    // writev(badfd, whatever, 0) is EBADF rather than 0 -- the shell reproduces
-    // that by issuing a zero-length write instead of returning 0 here.
-    *out_count = (u32)iovcnt;
-    return VIV_TRANSLATED;
-}
 
 bool vivarium_writev_accumulate(u64 *total, u64 add) {
     if (!total) return false;

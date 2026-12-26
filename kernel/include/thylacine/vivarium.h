@@ -660,9 +660,11 @@ enum {
 // setregid, which has none either.
 //
 // SYS_OFFER lands at 144 and SYS_CLAIM at 145 (the same votes), over setgid, which now
-// has an argument of its own in vivarium.c, and setreuid, which has no row. The lowest
-// row still argued by the ceiling is setuid (146).
-#define VIV_NATIVE_CEILING 145
+// has an argument of its own in vivarium.c, and setreuid, which has no row.
+//
+// SYS_VECTOR_IO lands at 146 (operator vote 225), over setuid, whose argument is
+// setgid's. The lowest row still argued by the ceiling is setpgid (154).
+#define VIV_NATIVE_CEILING 146
 
 // -----------------------------------------------------------------------------
 // TIER 2 — translators (V-2b).
@@ -1409,12 +1411,13 @@ enum viv_signote {
     VIV_SIGNOTE_TTY_CONT,        // SIGCONT
     VIV_SIGNOTE_USR1,            // SIGUSR1
     VIV_SIGNOTE_USR2,            // SIGUSR2
+    VIV_SIGNOTE_THREADINT,       // no signal: a native process's, to one of its threads
 };
 
 enum viv_signote viv_signal_note(u64 signum);
 
 // One past the last real note kind -- the array bound for a per-note table.
-#define VIV_SIGNOTE_COUNT ((u32)VIV_SIGNOTE_USR2 + 1u)
+#define VIV_SIGNOTE_COUNT ((u32)VIV_SIGNOTE_THREADINT + 1u)
 
 #ifdef KERNEL_TESTS
 // Does `signum` EXCLUSIVELY own its note -- is it the ONLY Linux signal this
@@ -2121,8 +2124,7 @@ bool vivarium_parse_conn_n(const char *buf, u32 len, u32 *out_n);
 // Readiness (V-5c, section 5.5.4).
 // -----------------------------------------------------------------------------
 
-// Convert a Linux `struct timespec` to the native SYS_POLL millisecond timeout.
-// PURE.
+// Convert a Linux `struct timespec` to the poll core's millisecond timeout. PURE.
 //
 // ROUNDS UP. A sub-millisecond timeout must not become 0: 0 means "return
 // immediately" to SYS_POLL, so truncating would turn a caller's 100us wait into
@@ -2130,13 +2132,13 @@ bool vivarium_parse_conn_n(const char *buf, u32 len, u32 *out_n);
 // never stop paying for. Linux rounds a ppoll timeout up to the next tick for
 // the same reason.
 //
-// SATURATES at INT32_MAX ms (~24.8 days) rather than overflowing. A caller
-// asking for longer gets a shorter wait than it asked for and then loops --
-// which is what a poll caller does anyway.
+// SATURATES at S64_MAX ms rather than overflowing, which is past the end of the
+// clock (poll_deadline_at). A shorter bound would show: the 0 of a wait that was cut
+// tells the caller that ITS time is up.
 //
 // Returns false with *out_err = EINVAL for a malformed timespec (a negative
 // field, or tv_nsec >= 1e9), matching Linux's own validation.
-bool vivarium_timespec_to_ms(s64 sec, s64 nsec, s32 *out_ms, s32 *out_err);
+bool vivarium_timespec_to_ms(s64 sec, s64 nsec, s64 *out_ms, s32 *out_err);
 // The same validation, for a wait counted in nanoseconds. Saturates.
 bool vivarium_timespec_to_ns(s64 sec, s64 nsec, s64 *out_ns, s32 *out_err);
 
@@ -2794,6 +2796,21 @@ enum {
 // for every other op. Fail-closed on a NULL out-param.
 enum viv_verdict vivarium_futex_decide(u32 op, enum viv_futex_op *op_out);
 
+// PURE. A FUTEX_WAIT's relative time as torpor takes it: microseconds, rounded up,
+// so that no wait is shorter than the caller asked. torpor refuses more than
+// TORPOR_MAX_TIMEOUT_US; a longer time is cut to that, and *cut_out says so. False
+// for a time that Linux refuses, and for a NULL out-param.
+bool vivarium_futex_wait_us(s64 tv_sec, s64 tv_nsec, s64 *us_out, bool *cut_out);
+#ifdef KERNEL_TESTS
+extern s64 g_viv_futex_longest_us;   // a test does not wait for an hour
+#endif
+
+// PURE. What the caller of a FUTEX_WAIT is told, from torpor's answer. A wait that
+// was cut and ran out is a wake without a cause (0): the caller looks at its word
+// and its own deadline, and waits again. ETIMEDOUT would say that a time is over
+// which is not. Every other answer goes through as it is.
+s64 vivarium_futex_wait_answer(s64 torpor_rc, bool cut);
+
 // -----------------------------------------------------------------------------
 // TIER 2 — `wait4` (LINEAGE L-6b). See docs/LINEAGE.md §5.5.
 //
@@ -2922,6 +2939,10 @@ enum viv_verdict vivarium_wait4_decide(u64 options, u64 rusage,
 // not a byte length. The kernel would write `iovcnt` bytes of the iovec array
 // itself -- the guest's own pointers -- to the fd. The rule exists for exactly
 // this: registers lining up is not arguments meaning the same thing.
+//
+// Linux answers EINVAL for more entries than this, and for a negative count: the
+// argument is an `int`, and read as a u64 a negative one is far above it. None at all
+// is in the domain, and the fd is still looked up.
 #define VIV_UIO_MAXIOV 1024
 
 // Linux `struct iovec` on aarch64: two 64-bit words, and the LP64 layout is
@@ -2979,17 +3000,6 @@ struct viv_linux_timezone {
 
 _Static_assert(sizeof(struct viv_linux_timezone) == 8,
                "Linux struct timezone is two 32-bit ints");
-
-// Bound the entry count. Split out as a pure decide because it carries the one
-// real judgement in the row -- everything else writev does is uaccess and a loop
-// over the existing byte-I/O core. Linux answers EINVAL for a count over
-// UIO_MAXIOV and for a negative one (the argument is an `int`, so a huge u64
-// with bit 31 set is negative on the Linux side; comparing as u64 catches both).
-//
-// Returns VIV_TRANSLATED with *out_count set, or VIV_FORWARD for out-of-domain.
-// A count of 0 is IN domain and legal: Linux still validates the fd, so the
-// shell issues a zero-length write rather than short-circuiting to 0.
-enum viv_verdict vivarium_writev_decide(u64 iovcnt, u32 *out_count);
 
 // Accumulate a total byte count with Linux's overflow rule. Linux rejects a
 // writev whose lengths sum past SSIZE_MAX (it would make the return value

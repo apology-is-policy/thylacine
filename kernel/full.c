@@ -9,15 +9,11 @@
 // Single-file leaf Dev with dc='f', name="full" — third member of the
 // trivial-Devs trio that pouch's minimal synthetic-FS namespace names.
 //
-// v1.0 errno caveat: devfull_write returns -1 (the generic dev-error
-// convention), which the pouch/native boundary decodes to errno=EIO, not
-// errno=ENOSPC. Since #3 (Area F) sys_write_for_proc NO LONGER collapses a
-// Dev's negative -- it propagates dev-supplied -errno unchanged -- promoting
-// /dev/full to the POSIX-correct ENOSPC is now just a one-line change here
-// (`devfull_write` -> -T_E_NOSPC) plus flipping test_full_write_returns_minus1.
-// Kept as -1->EIO at v1.0 (out of Area F's dev9p scope); a clean follow-up.
+// A write answers -T_E_NOSPC, the cause a full disk gives, so a program that
+// says why its output was lost can be driven here with the words it would use.
 
 #include <thylacine/dev.h>
+#include <thylacine/errno.h>
 #include <thylacine/spoor.h>
 #include <thylacine/types.h>
 
@@ -75,13 +71,9 @@ static struct Block *devfull_bread(struct Spoor *c, long n, s64 off) {
     return NULL;
 }
 
-// Write: always fails. -1 surfaces as EIO to userspace via syscall_ret
-// at v1.0 (see file-header caveat); the "full disk" semantic in pouch
-// is still observable — the write returns < 0 and the program enters
-// its disk-full branch.
 static long devfull_write(struct Spoor *c, const void *buf, long n, s64 off) {
     (void)c; (void)buf; (void)n; (void)off;
-    return -1;
+    return -T_E_NOSPC;
 }
 
 static long devfull_bwrite(struct Spoor *c, struct Block *bp, s64 off) {

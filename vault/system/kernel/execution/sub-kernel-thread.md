@@ -9,7 +9,7 @@ guarded-by: [inv-i21, inv-i31, inv-i32, inv-i44, inv-i48]
 validated-by: [gate-smp, spec-thread-reap]
 locks: [lock-proc-threads, lock-proc-table]
 created: 2026-08-01
-updated: 2026-12-14
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -287,7 +287,10 @@ caught arm latches `note_unwound` for it; no die-check reads them since the
 seam-90 close, [[chg-2026-10-06-seam90-close]]), and since 2026-09-29
 `note_interruptible`: whether a caught note may unwind the thread's current
 wait, set only by the vivarium dispatcher for signal(7)'s list and cleared at
-the syscall exit and around a page-in ([[sub-kernel-notes]]); and since
+the syscall exit and around a page-in ([[sub-kernel-notes]]); since 2026-12-25
+`stop_gives_up` (a `u8` of three values, the last byte of that hole): a stop ends the
+handshake its thread is in instead of parking it there, for the one who opens a service's
+name for everybody that waits ([[sub-kernel-ninep-attach]]); and since
 2026-09-30 `note_claim` (a u16 since 2026-11-02, beside `last_cpu`, when `usr2` took a
 bit no byte holds, as `note_target` and `note_direct` did in place), the caught-note
 families this thread has claimed, which

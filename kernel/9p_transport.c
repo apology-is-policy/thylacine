@@ -254,6 +254,11 @@ bool p9_transport_recv_ready(struct p9_transport *t, struct poll_waiter *pw) {
     return t->ops.recv_ready(t->ops.ctx, pw);
 }
 
+bool p9_transport_server_starved(const struct p9_transport *t) {
+    if (!t || t->magic != P9_TRANSPORT_MAGIC || !t->ops.server_starved) return false;
+    return t->ops.server_starved(t->ops.ctx);
+}
+
 bool p9_transport_send_ready(struct p9_transport *t, size_t need,
                              struct poll_waiter *pw) {
     if (!t || t->magic != P9_TRANSPORT_MAGIC) return true;
