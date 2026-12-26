@@ -139,8 +139,9 @@ after 1000
 key "meta_l+n"
 terminal "the terminal that prints"
 after 1500
-typed "/bin/capacity-probe talk 600\n"
-after 3000
+# It prints once the memory is gone. A history that has all it may have already grows no more, and is refused nothing.
+typed "/bin/capacity-probe talk 600 20\n"
+after 1000
 key "meta_l+1"
 after 1000
 set used 0

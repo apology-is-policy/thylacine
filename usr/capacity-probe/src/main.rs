@@ -876,10 +876,12 @@ fn say_memory(mode: &str) -> i64 {
     0
 }
 
-// `talk N`: lines for N seconds, about 2,000 each second and none like another, from memory it has before it
-// says the first: a terminal's history grows by them while this program needs nothing more.
-fn talk_mode(secs: u64) -> i64 {
+// `talk N [M]`: M seconds of silence, then lines for N seconds, about 2,000 each second and none like another,
+// from memory it has before it says the first: a terminal's history grows by them while this program needs
+// nothing more.
+fn talk_mode(secs: u64, silent: u64) -> i64 {
     let mut line = *b"talk 000000000 the quick brown fox jumps over the lazy dog and does it once more\n";
+    let _ = sleep(Duration::from_secs(silent));
     let end = monotonic_ns().saturating_add(secs.saturating_mul(1_000_000_000));
     let mut n = 0u64;
     while monotonic_ns() < end {
@@ -1671,7 +1673,8 @@ pub extern "C" fn rs_main() -> i64 {
         };
     }
     if mode == Some(&b"talk"[..]) {
-        return args.next().and_then(parse_num).map_or(36, talk_mode);
+        let Some(secs) = args.next().and_then(parse_num) else { return 36 };
+        return talk_mode(secs, args.next().and_then(parse_num).unwrap_or(0));
     }
     if mode == Some(&b"image"[..]) {
         return image_mode();
