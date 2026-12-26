@@ -201,6 +201,7 @@ void __lock(volatile int *l)   { while (__sync_lock_test_and_set(l, 1)); }
 void __unlock(volatile int *l) { __sync_lock_release(l); }
 
 unsigned long __pouch_sigset_to_note(const sigset_t *s) { return (unsigned long)k_unknown(-1); }
+unsigned long __pouch_note_mask_hold(void) { return (unsigned long)k_unknown(-4); }  /* a wait past 24.8 days */
 
 int __get_resolv_conf(struct resolvconf *c, char *s, size_t n) { return (int)k_unknown(-2); }
 

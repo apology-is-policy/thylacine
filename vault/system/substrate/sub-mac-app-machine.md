@@ -18,6 +18,7 @@ code:
   - macrunner/pack-guest.py
   - macrunner/dmg.sh
   - macrunner/licences.py
+  - macrunner/app/test/licences.py
   - macrunner/check-macho.py
   - macrunner/helper/build.sh
   - macrunner/helper/sources
@@ -159,9 +160,10 @@ command line, where the person's own system comes from, and what is done when ei
   only the first through; a guest that says nothing is refused too. Without `--developer` only an image
   without an owner is packed ([[sub-founding]]), and it is then for people. The kernel, the ramfs
   and the pool can be of three builds, so each says it for itself: `pool-contents` for the pool (`owner=none`,
-  an empty `not-for-people=`, `builder-paths=none` and `test-secrets=none`), if the key beside it is that bake's, and a file `.for` beside the kernel and the ramfs, with
+  an empty `not-for-people=`, `builder-paths=none`, `test-secrets=none` and `people-list=kept`), if the key beside it is that bake's, and a file `.for` beside the kernel and the ramfs, with
   the digest of what it is said of (`bc_say_whom`, [[sub-substrate-build]]). The ramfs may hold neither the public password
-  nor the words of the test levers.
+  nor the words of the test levers, and no file that `tools/people-image.list` does not let in: `pack-guest.py` asks
+  `people-image.py archive` of the ramfs, and `--check` asks it of the one that it unpacks from `data`.
 - **`record::Record::keep`** reads a descriptor to its end on a thread of its own and keeps what
   came: in a file of mode 0600 under 4 MiB with one older one beside it (`<name>.old`), and its last
   8 KiB in memory. Until `came_up` is called, once the machine's display is there, there is memory
@@ -205,10 +207,15 @@ command line, where the person's own system comes from, and what is done when ei
   `helper/qemu-system-aarch64` (for `THYLACINE_QEMU=`), and their debugging symbols. It refuses a
   build directory it did not make. A step is built again when its pin, its options, a patch, the
   toolchain or the script changed, and all after it. **`macrunner/bundle.sh`** adds the app, and with
-  `--guest` a packed guest; without `--developer` it refuses every guest, since none can be given to
-  people yet, and it names what it finds: a pool and a ramfs of two bakes, the public passwords of
+  `--guest` a packed guest; without `--developer` it takes only one for people, and names what is wrong
+  with another: a pool and a ramfs of two bakes, the public passwords of
   `DEV_ACCOUNTS`. **`macrunner/licences.py`** puts the app's
-  licence and those of the crates linked into it in the bundle, and fails on one that has no text.
+  licence and those of the crates linked into it in the bundle, and fails on one that has no text. With `--system` it
+  does that for the guest, into `licences/The system`: every `in` of `tools/people-image.list` is a program of `usr/`,
+  whose crates cargo names, or stands in its table `PARTS`; a font that a crate of ours includes from `third_party/`,
+  and each module in the `vendor/` of gopls and Ambush, is taken with its text. DOSBox-X says in its sources
+  whose they are, file by file, so what each says at its beginning is collected. Six crates were published
+  without their text; `macrunner/licences/` keeps it, from their repositories.
   **`macrunner/dmg.sh`** makes the disk image, refuses a guest
   that names the builder's home besides, and checks the image as it is mounted.
 - **`check-macho.py`** refuses a bundle with a file that is not for arm64 alone, that needs a newer

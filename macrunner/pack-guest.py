@@ -19,13 +19,15 @@ passphrase and a recovery phrase that are in this repository, whatever accounts 
 encrypted, so nothing here can look for them, and what the bake wrote down is asked. Without --developer,
 which says that such an image is meant, it is refused. The pool, the kernel and the ramfs can be of three builds, so each
 has to say for itself that it is for people (tools/build-config.sh, bc_say_whom), and neither the accounts' public password
-nor the test levers' own words may be in the ramfs. Beside what is packed a file says whom it is for.
+nor the test levers' own words may be in the ramfs, nor a file that tools/people-image.list does not let in. Beside
+what is packed a file says whom it is for.
 --check refuses a guest that is not for people in so many words, and one that has the accounts' public
-password or a test lever in it, or one of the texts (the builder's home)."""
+password or a test lever in it, a ramfs with another file than the list has, or one of the texts (the builder's home)."""
 import hashlib
 import os
 import subprocess
 import sys
+import tempfile
 
 BLOCK = 64 * 1024
 EMPTY = bytes(BLOCK)
@@ -45,7 +47,8 @@ LAST_KEY = "fixtures/system.key"
 CONTENTS = "pool-contents"
 MARK = "for"
 PEOPLE, DEVELOPER = "people\n", "a developer\n"
-MKDISK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools", "mkdisk.py")
+TOOLS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools")
+MKDISK = os.path.join(TOOLS, "mkdisk.py")
 
 
 def die(why):
@@ -96,7 +99,7 @@ def contains(path, words):
     return False
 
 
-WORDS = ("owner=", "not-for-people=", "builder-paths=", "test-secrets=")
+WORDS = ("owner=", "not-for-people=", "builder-paths=", "test-secrets=", "people-list=")
 
 
 def ownerless(build, key):
@@ -106,7 +109,7 @@ def ownerless(build, key):
         with open(os.path.join(build, CONTENTS)) as f:
             said = [line for line in f.read().splitlines() if line.startswith(WORDS)]
         with open(os.path.join(build, LAST_KEY), "rb") as f:
-            return said == ["owner=none", "not-for-people=", "builder-paths=none", "test-secrets=none"] and f.read() == key
+            return said == ["owner=none", "not-for-people=", "builder-paths=none", "test-secrets=none", "people-list=kept"] and f.read() == key
     except FileNotFoundError:
         return False
 
@@ -120,6 +123,30 @@ def for_people(path):
             return said == b"people " + hashlib.sha256(f.read()).hexdigest().encode() + b"\n"
     except FileNotFoundError:
         return False
+
+
+def only_listed(ramfs):
+    """Ends here if the ramfs has a file that the list of what people get does not let in, or lacks one that it does, and
+    says which."""
+    if subprocess.run([sys.executable, "-B", os.path.join(TOOLS, "people-image.py"), "archive", ramfs]).returncode:
+        die("the ramfs is not what an image for people has (above), or could not be looked at")
+
+
+def take_out(out, name, path):
+    """Writes one file of a packed guest to path, laid out as the app lays it out."""
+    with open(os.path.join(out, "manifest"), encoding="ascii") as m, open(os.path.join(out, "data"), "rb") as data, open(path, "wb") as f:
+        at, mine = 0, False
+        for line in m:
+            words = line.split()
+            if words[0] == "file":
+                mine = words[1] == name
+                if mine:
+                    f.truncate(int(words[2]))
+            elif words[0] == "run":
+                if mine:
+                    f.seek(int(words[1]))
+                    copy(data.fileno(), at, int(words[2]), f)
+                at += int(words[2])
 
 
 def check(data, texts):
@@ -139,6 +166,9 @@ def check(data, texts):
     for text in texts:
         if contains(data, text.encode()):
             die(f"this guest has {text} in it")
+    with tempfile.NamedTemporaryFile(prefix="ramfs.") as f:
+        take_out(os.path.dirname(data), "ramfs.cpio", f.name)
+        only_listed(f.name)
 
 
 def main():
@@ -169,6 +199,8 @@ def main():
         die("the ramfs has the accounts' public password in it: it is a developer's")
     if not developer and contains(ramfs, LEVERS):
         die("the ramfs has programs with test levers in it: it is a developer's")
+    if not developer:
+        only_listed(ramfs)
 
     os.makedirs(out, exist_ok=False)
     with open(os.path.join(out, MARK), "w") as f:

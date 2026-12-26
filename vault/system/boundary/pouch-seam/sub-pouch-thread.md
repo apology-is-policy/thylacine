@@ -15,7 +15,7 @@ validated-by: [prose, gate-smp]
 locks: []
 design: ["docs/POUCH-DESIGN.md"]
 created: 2026-08-01
-updated: 2026-11-11
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -35,7 +35,9 @@ because on Thylacine a sleep IS a wait-on-address with a timeout.
   argument discarded.
 - `__unmapself` (asm) → `SYS_BURROW_DETACH` then `SYS_THREAD_EXIT`.
 - `clock_nanosleep(clk, flags, req, rem)` → a torpor wait on a private
-  stack word nobody wakes, looped against a deadline.
+  stack word nobody wakes, looped against a deadline: on `CLOCK_MONOTONIC`
+  for an interval, whichever clock is named, and on `clk` for an absolute
+  time.
 - `pthread_getattr_np(main thread)` → the extent the kernel STATES in the
   auxv pair `AT_STACK_BASE` / `AT_STACK_SIZE` (0045; 8 MiB since B-1b —
   0033's mirror of `exec.h` is gone); a kernel that writes neither tag is
@@ -84,16 +86,38 @@ ETIMEDOUT && r != ECANCELED) r = 0`) translates that `EINVAL` into "no
 error, no wait", so the caller's `do…while` in `pthread_cond_timedwait`
 spun at 100% CPU until the absolute deadline came back under an hour.
 That was the threads round's first **P1** ([[fnd-threads9b-r1-f1]]);
-pouch now clamps at the boundary so torpor returns a clean `ETIMEDOUT`
-and the outer loop re-enters with a fresh sub-hour relative timespec.
+pouch clamps at the boundary. The hour that then runs out is not the
+caller's timeout, and `__futex4_cp` answers 0 for it, a wake that came for
+nothing: every caller loops on its word and comes back with what is left
+until its deadline. (Until 2026-12-25 it passed torpor's `ETIMEDOUT` on,
+which every caller takes for its own deadline, so a `pthread_cond_timedwait`
+of three hours was over after one.) What is left is rounded up to
+torpor's microsecond, so no wait ends before its time.
 
 **`clock_nanosleep` is the same shape, deliberately.** It computes a
-deadline on the requested clock, then waits in ≤50-minute chunks under
-the 1 h clamp, re-measuring each iteration; a spurious return costs one
-re-measure. `-ETIMEDOUT` from torpor means the CHUNK completed, not the
-sleep — the loop decides that by re-reading the clock. Before it landed,
-`nanosleep` was an unwired sentinel, so every `SDL_Delay` and frame pacer
+deadline, then waits in ≤50-minute chunks under the 1 h clamp,
+re-measuring each iteration; a spurious return costs one re-measure.
+`-ETIMEDOUT` from torpor means the CHUNK completed, not the sleep — the
+loop decides that by re-reading the clock. Before it landed, `nanosleep`
+was an unwired sentinel, so every `SDL_Delay` and frame pacer
 busy-returned instantly.
+
+**An interval is measured on the clock that nobody sets.** `nanosleep` and
+`usleep` name `CLOCK_REALTIME`, and until 2026-12-25 their deadline stood on
+it. The kernel steps that clock by itself, back too, when the clock chip and
+the counter have come apart ([[sub-kernel-timer]]), and a sleep of a
+millisecond then lasted as long as the step. POSIX has a set clock change no
+relative sleep. An absolute time is about the named clock; a step is seen
+when the chunk under way ends, so a sleep until a time of day can be up to 50
+minutes late, and a timed wait on `CLOCK_REALTIME` up to an hour.
+
+**A sleep for ever is 285 years.** What is left is counted in nanoseconds in
+a `long long` and clamped there. `LONG_MAX` seconds, the usual way to say it,
+overflowed into the past and returned at once.
+
+`tools/test-pouch-sleep.py` runs both functions on the host against a kernel
+whose two clocks the test moves, with eleven planted faults. In the boot, joey
+steps the wall clock back by 1000 seconds under `/pouch-hello-poll sleeper`.
 
 **Requeue is gone.** `unlock_requeue` cannot move a waiter from the
 condvar word to the mutex word (torpor has no `FUTEX_REQUEUE`), so it
