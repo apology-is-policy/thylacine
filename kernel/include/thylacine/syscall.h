@@ -895,12 +895,17 @@ enum {
     //              group is orphaned -- POSIX, because no one could resume it.
     //              An implementer cannot distinguish that from a stop-then-
     //              resume, and should not need to.
+    //              DOES NOT RETURN where the mask that is back lets in a queued
+    //              note whose default is TERMINATE, and no handler that holds it
+    //              comes first: the Proc dies of that note instead of stopping,
+    //              as it would at the return of any call. With a stop in force
+    //              already the Proc stays stopped, and that note is met after it.
     //   IGNORE     child_exit / tty:winch / tty:cont
     //              -> restore and return; byte-identical to NCONT, because
     //              doing nothing IS the default action. RETURNS.
     //
     // So NCONT never returns normally, and NDFLT returns for two of its three
-    // dispositions. In every returning case the exception_context has been
+    // dispositions, for STOP with the exception above. In every returning case the exception_context has been
     // rewritten from t->note_saved_*, so x0 carries the pre-handler value
     // rather than a status.
     //
@@ -2826,10 +2831,11 @@ enum {
     //   and no handler has run for a note only the call's mask let in. A caught note that
     //   ends the wait runs its handler under the call's mask, and -T_E_INTR, with no
     //   restart under NOTE_DISP_RESTART, as poll's. A fatal note the call's mask lets in
-    //   ends the Proc under that mask. In a handler no note can end the call, only a ready
-    //   fd or its deadline. A Proc no table governs gets the mask and the wait, and no note
-    //   ends it but a fatal one. A self-managing Proc's EINTR says a note is on its fd.
-    //   x4 is read by this form alone.
+    //   ends the Proc under that mask. A queued stop that the call's mask lets in is applied
+    //   at the call's start, before any fd is looked at; the wait goes on after the cont.
+    //   In a handler no note can end the call, only a ready fd or its deadline. A Proc no
+    //   table governs gets the mask and the wait, and no note ends it but a fatal one. A
+    //   self-managing Proc's EINTR says a note is on its fd. x4 is read by this form alone.
     //
     // NOTE_WAIT_PENDING: x1, x2 and x3 = 0. POSIX sigpending: answers a take word naming
     //   what is queued for this thread and its mask holds. In a handler, every note is

@@ -1,0 +1,217 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Sat, 26 Dec 2026 16:47:30 +0100
+Subject: [PATCH] vrend: count primitives where OpenGL ES has no query for them
+
+GL_PRIMITIVES_GENERATED came to OpenGL ES with geometry shaders. A host of
+OpenGL ES 3.0, as ANGLE on Metal is one, answers glBeginQuery() with
+GL_INVALID_ENUM, and that ended the context of any program that asked. No
+capability tells a guest that this query alone is missing: without transform
+feedback, which such a host has, the guest would have no OpenGL 3.0.
+
+Without geometry shaders the number follows from the draws, so count them here
+while the query is active: vertices, instances, and the indices themselves
+where one of them can restart. The result is there as soon as the query ends.
+A second query at once, or an end without a beginning, is an error as it is
+with OpenGL.
+
+Three kinds of draw are not counted, and the log says so once for each query:
+an indirect one and a tessellated one, which a host of OpenGL ES 3.1 may have
+without geometry shaders, and one under a condition where the host knows
+GL_NV_conditional_render. No such host was at hand to try.
+---
+ src/vrend/vrend_renderer.c | 94 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 94 insertions(+)
+
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index b747527..a7a06c6 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -36,6 +36,7 @@
+ #include "util/macros.h"
+ #include "util/u_inlines.h"
+ #include "util/u_memory.h"
++#include "util/u_prim.h"
+ #include "util/u_dual_blend.h"
+ #include "util/hash_table.h"
+ #include "util/ralloc.h"
+@@ -126,6 +127,10 @@ struct vrend_query {
+    bool fake_samples_passed;
+    bool ended; /* since it was begun last: only then is there a result */
+    uint64_t ended_at; /* see timestamps_by_clock */
++   /* These three: see count_primitives. */
++   uint64_t primitives;
++   bool uncounted; /* there was a draw whose primitives are not known here */
++   struct vrend_sub_context *counting; /* whose draws it counts, while it is active */
+ };
+ 
+ struct global_error_state {
+@@ -399,6 +404,8 @@ struct global_renderer_state {
+    bool use_integer : 1;
+    /* The host has timer queries and counts no bits of a timestamp. */
+    bool timestamps_by_clock : 1;
++   /* The host has no GL_PRIMITIVES_GENERATED: the draws are counted here. */
++   bool count_primitives : 1;
+    /* these appeared broken on at least one driver */
+    bool use_explicit_locations : 1;
+    /* threaded sync */
+@@ -797,6 +804,8 @@ struct vrend_sub_context {
+    uint32_t cond_render_q_id;
+    GLenum cond_render_gl_mode;
+ 
++   struct vrend_query *primitives_query; /* the active one, see count_primitives */
++
+    struct vrend_image_view image_views[PIPE_SHADER_TYPES][PIPE_MAX_SHADER_IMAGES];
+    uint32_t images_used_mask[PIPE_SHADER_TYPES];
+ 
+@@ -5927,6 +5936,42 @@ void vrend_link_program_hook(struct vrend_context *ctx, uint32_t *handles)
+    ctx->sub->prog = prev_prog;
+ }
+ 
++/* What GL_PRIMITIVES_GENERATED would add for a draw from the bound index buffer
++ * or from arrays. Without geometry and tessellation shaders this follows from the
++ * draw's own numbers, and from the indices where they can end a primitive. */
++static uint64_t vrend_count_primitives(const struct pipe_draw_info *info, uint32_t count,
++                                       unsigned index_size, uint32_t offset)
++{
++   uint64_t instances = MAX2(info->instance_count, 1);
++   uint64_t primitives = 0;
++   uint32_t run = 0;
++
++   if (!info->indexed || !info->primitive_restart || !count)
++      return instances * u_decomposed_prims_for_vertices(info->mode, count);
++
++   const uint8_t *index = glMapBufferRange(GL_ELEMENT_ARRAY_BUFFER, offset,
++                                           (GLsizeiptr)count * index_size, GL_MAP_READ_BIT);
++   if (!index)
++      return 0; /* an error of OpenGL's, and so the context's */
++
++   for (uint32_t i = 0; i < count; i++, index += index_size) {
++      unsigned set = 0;
++
++      /* All bits set: OpenGL ES knows no other index that restarts. */
++      while (set < index_size && index[set] == 0xff)
++         set++;
++      if (set < index_size) {
++         run++;
++      } else {
++         primitives += u_decomposed_prims_for_vertices(info->mode, run);
++         run = 0;
++      }
++   }
++   primitives += u_decomposed_prims_for_vertices(info->mode, run);
++   glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER);
++   return instances * primitives;
++}
++
+ int vrend_draw_vbo(struct vrend_context *ctx,
+                    const struct pipe_draw_info *info,
+                    uint32_t cso, uint32_t indirect_handle,
+@@ -5936,6 +5981,8 @@ int vrend_draw_vbo(struct vrend_context *ctx,
+    struct vrend_resource *indirect_res = NULL;
+    struct vrend_resource *indirect_params_res = NULL;
+    struct vrend_sub_context *sub_ctx = ctx->sub;
++   uint64_t primitives = 0;
++   bool uncounted = false;
+ 
+    if (ctx->in_error)
+       return ENOTRECOVERABLE;
+@@ -6066,9 +6113,21 @@ int vrend_draw_vbo(struct vrend_context *ctx,
+       }
+ 
+       glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, res->gl_id);
++      /* A buffer that may stay mapped for the guest cannot be mapped once more. */
++      uncounted = info->primitive_restart && (res->buffer_storage_flags & GL_MAP_PERSISTENT_BIT);
+    } else
+       glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+ 
++   if (sub_ctx->primitives_query) {
++      uncounted |= indirect_handle || info->mode == PIPE_PRIM_PATCHES ||
++                   (sub_ctx->cond_render_q_id && has_feature(feat_nv_conditional_render));
++      /* Before the draw: the indices are read without waiting for it. */
++      if (!uncounted)
++         primitives = vrend_count_primitives(info, !info->indexed && cso ? cso : info->count,
++                                             sub_ctx->ib.index_size == 1 || sub_ctx->ib.index_size == 2 ?
++                                             sub_ctx->ib.index_size : 4, sub_ctx->ib.offset);
++   }
++
+    if (sub_ctx->current_so) {
+       if (sub_ctx->current_so->xfb_state == XFB_STATE_STARTED_NEED_BEGIN) {
+          if (sub_ctx->shaders[PIPE_SHADER_GEOMETRY])
+@@ -6204,6 +6263,11 @@ int vrend_draw_vbo(struct vrend_context *ctx,
+          glDrawElements(mode, info->count, elsz, (void *)(uintptr_t)sub_ctx->ib.offset);
+    }
+ 
++   if (sub_ctx->primitives_query) {
++      sub_ctx->primitives_query->primitives += primitives;
++      sub_ctx->primitives_query->uncounted |= uncounted;
++   }
++
+    if (info->primitive_restart) {
+       if (vrend_state.use_gles) {
+          glDisable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
+@@ -7750,6 +7814,8 @@ int vrend_renderer_init(const struct vrend_if_cbs *cbs, uint32_t flags)
+       glGetQueryiv(GL_TIMESTAMP, GL_QUERY_COUNTER_BITS, &bits);
+       vrend_state.timestamps_by_clock = bits == 0;
+    }
++   /* OpenGL ES 3.2 and the extensions for geometry shaders bring the query. */
++   vrend_state.count_primitives = gles && !has_feature(feat_geometry_shader);
+ 
+    if (!vrend_winsys_has_gl_colorspace())
+       clear_feature(feat_srgb_write_control) ;
+@@ -11771,6 +11837,10 @@ static bool vrend_check_query(struct vrend_query *query)
+       /* OpenGL would never say that it is ready. */
+       state.result = query->ended_at;
+       ret = true;
++   } else if (query->gltype == GL_PRIMITIVES_GENERATED && vrend_state.count_primitives) {
++      /* As glGetQueryObjectuiv() gives a number that does not fit. */
++      state.result = MIN2(query->primitives, UINT32_MAX);
++      ret = true;
+    } else {
+       ret = vrend_get_one_query_result(query->id, state.result_size == 8,
+             &state.result);
+@@ -12046,6 +12116,8 @@ static void vrend_destroy_query(struct vrend_query *query)
+ {
+    vrend_resource_reference(&query->res, NULL);
+    list_del(&query->waiting_queries);
++   if (query->counting)
++      query->counting->primitives_query = NULL;
+    glDeleteQueries(1, &query->id);
+    free(query);
+ }
+@@ -12073,6 +12145,17 @@ int vrend_begin_query(struct vrend_context *ctx, uint32_t handle)
+    if (q->gltype == GL_TIMESTAMP)
+       return 0;
+ 
++   if (q->gltype == GL_PRIMITIVES_GENERATED && vrend_state.count_primitives) {
++      /* OpenGL has one active query of a kind. */
++      if (ctx->sub->primitives_query)
++         return EINVAL;
++      ctx->sub->primitives_query = q;
++      q->counting = ctx->sub;
++      q->primitives = 0;
++      q->uncounted = false;
++      return 0;
++   }
++
+    if (q->index > 0)
+       glBeginQueryIndexed(q->gltype, q->index, q->id);
+    else
+@@ -12090,6 +12173,17 @@ int vrend_end_query(struct vrend_context *ctx, uint32_t handle)
+    if (q->index > 0 && !has_feature(feat_transform_feedback3))
+       return EINVAL;
+ 
++   if (q->gltype == GL_PRIMITIVES_GENERATED && vrend_state.count_primitives) {
++      if (!q->counting)
++         return EINVAL;
++      q->counting->primitives_query = NULL;
++      q->counting = NULL;
++      q->ended = true;
++      if (q->uncounted)
++         virgl_warn("A query of primitives has not counted every draw: %s\n", ctx->debug_name);
++      return 0;
++   }
++
+    q->ended = true;
+ 
+    if (vrend_is_timer_query(q->gltype)) {

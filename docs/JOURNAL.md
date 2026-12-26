@@ -22,6 +22,89 @@ needed the operator.
 
 
 ---
+## 2026-12-26 -- aux: a held ^Z is not slept over
+
+A program may block ^Z and let it in only where it waits: ppoll, pselect and sigsuspend take a mask for that. Such a program did not stop at a ^Z typed just before the wait let it in. The note was queued, the wait slept over it, and the program stopped when the wait was over, or never. Review V of an earlier change found it, by reading. It was older than that change.
+
+- **The rule**: a queued default stop is applied by whoever lets it out. There are more of those than I had thought. The first version covered the wait. The reviews and the models added the poster (its look at the masks is older than its post), the return tail before a handler, a one-shot handler whose reset lets the stop out, and a disposition that becomes the default again under a sleeping peer.
+- **A fatal note beside the stop took three attempts.** The first stopped, so ^C ended the program only after somebody had resumed it. The second left the stop to the death, and slept over it when a ready descriptor ended the wait and no death came. The third made the death certain, and so ended programs that Linux lets live. Now leaving a stop decides nothing, and whoever takes the fatal note without dying looks for the stop.
+- **A merge without a conflict brought the fourth.** `tty:ttin`, the stop of a read from the background, came to main in the meantime, and both notes used one mark for "no continue came since". A fresh post of the one made an old one of the other fresh as well, and a job that had been continued stopped again. Review XX found that in the joined code.
+
+Four models hold the order of these steps, and each rule has faults that become counterexamples. They ran on GitHub's machines, as did the kernel suite and its 69 planted faults, so the Mac was needed only for the guests.
+
+On the guest `pty-susp-wait` passes, and fails with main's kernel under the same image, at the native program, which is its first half. The other two programs of that scenario were not reached there, so for them the kernel tests and their faults are the only control.
+
+Not covered: a job with several members that take the stop at different places has kernel tests and models only, and no guest has shown it.
+
+## 2026-12-26 -- aux: a query the Mac could not answer, and waits that slept past their hour
+
+Three small defects, none of them seen by a person, and a test of mine that was red. They wait together because each needed the Mac for a few minutes.
+
+- **A query of primitives cost a program its context** (`--gl`). The first plan said that the extension for tessellation brings the query to OpenGL ES; the registry (gl.xml) says that it does not. The counting was compared with desktop OpenGL over 6000 random draws. My guess at why 151 of them differed was half wrong: macOS counts a line for a loop of one vertex, and nothing else differs. Review YY then measured the cost: 40 draws of 12 indices from 64 MB took 263 ms, because ANGLE threw away its converted indices at every unmap. ANGLE patch 0003 brings that to 2.4 ms.
+- **A C program's wait until a time of day** could be up to an hour late after the Mac had slept. It looks once a minute now (Pouch 0091). YY found the other direction, which was older than the patch: with the clock set back during the last chunk, the wait ended before its time by as much. I had tested the step back only under a sleep, where it was right.
+- **A Go program with nothing but a timer more than an hour away kept a CPU busy.** YY had left open how Go waits, and reading it for the clock showed this instead: `futexsleep` hands the kernel any time, and the kernel refuses more than an hour at once. In a guest go-exec used 1.0004 s of processor time in 1.0010 s before the fork's commit, and 0.0001 s after it.
+- **Two cases of `test-warp-image-gate` had been red on main** since I made an image for people one word (`--config people`): the harness's sentence changed and the test kept the old one. No build runs that test. All the host tests of `tools/`, run over this landing for another reason, found it.
+
+One image carried these and the next landing, so that the Mac was baked for once: ls-ci, pty-observer, go-sleeps and ls-clock-still passed on it, with 3293 of 3293 kernel tests (21 of them the next landing's). In ls-clock-still the Mac's guest stood still for 65 s, and its clock was right again as it went on.
+
+Not covered: no program in a guest has asked the query of primitives, and a timed wait of the C library across a step has only its host test.
+
+## 2026-12-26 (corona, 13:41Z-16:35Z): the session images, twenty boots, and two more tests that were wrong
+
+Branch corona/relief, image bcfebe1e9, tip b4d9bcdc7. Opus 5.6. The commits after the image change tests, one boot limit and texts. The programs of the session images are the gate image's byte for byte: put into its archive, their `ut` gives the gate image's hash again, and only the system disk's keys and version are new with each bake.
+
+**The shell gives the terminal back only to who should have it.** jc-probe is green with the shell as it is, and ends at its leg `nested` with each of two planted faults: a shell that keeps the terminal, and one that gives it to a group that is not in front.
+
+**`pty-4` emulated passes in 305 s** with the limit doubled earlier today (S29-588 closed).
+
+**Nine scenarios on three session images: seven green at once, two red, and neither red was the system's.**
+
+- **`ls-halcyon-session-rebuild` waited for a line that could not come (S29-597).** The status bar prints a line only when its state changes. The command that asked for the second restart had failed and left the bar on Err, so the `false` typed next had nothing new to say. The same scenario types `true` first after the first restart, and says why; I had not done it at the second. With it, green.
+- **`ls-gfx-session` demanded an order that is a race (S29-598).** The last shell splits a pane and exits in one line; the session must open the pane whichever it hears of first. My audit of yesterday wanted to see the harder order, the exit first, so the step was repeated until it came, eight times at most. On this boot it never came. The step now asks that every pane is opened, and says how often the exit came first.
+
+**A wrong turn, caught by my own number.** I wrote into the scenario and the commit message that nothing in the step can bring the harder order about. The rerun said "the exit came first 2 times" of three. The transcript has it so, and both times the session read the layout once more, opened the pane and went on. So the cure of S29-521 has now been seen in a guest, and the sentence was taken back before it was committed.
+
+**Also seen on these images:** a terminal opens and one makes room under an account's limit; F10 brings up the trusted display while a tile waits for memory, and with 24 MiB left in the machine; thirty rounds of use leave nothing behind in the kernel or the session; a session outlives two deaths of its compositor in a row, and a terminal opened after them reads the new one's `/dev/tapestry`.
+
+**The gate found what no scenario could: the UBSan kernel did not link (S29-599).** Its image with the firmware's reservation was 168 KiB past the floor under the 8 MiB window. main is 148 KiB under it. Of the 316 KiB between them about 250 are this branch's 135 tests. More than twenty test buffers would have had to move to the heap, and the default kernel would have changed with them. Measured instead, one option at a time: no inlining at all saves nothing more, `-O1` 112 KiB, no unrolled loops 132, the machine outliner 192, the last two together 316. They are set for the test sources of a sanitizer build only. The default kernel is the same to the byte, the traps are there (13,715 against 13,699, no kind off by more than eleven), and the suite passes on that kernel under both GICs. The gate had simply not been run on this branch before its landing turn; the margin can be had in 25 s.
+
+**Twenty boots at four CPUs, ten default and ten UBSan, all pass.** 210 s each looked long beside a gate log of 42 s. That log is of September, when the suite and the probes were a fraction of this. To the login prompt main's image takes 112 and 121 s today, this branch's 121, 117 and 114.
+
+**The plain kernel's deepest stack** is 13,056 bytes of the 13,312 allowed.
+
+**aux read one more thing (X1):** one flag serves two stop notes since `tty:ttin`, so a program that handles both can stop once more after its `fg`. Checked in the code, narrow, cured on aux's branch, which follows.
+
+**Not run:** the full SMP matrix (one CPU, eight CPUs, UBSan with eight); the private qualification build, for want of disk space (6.1 GB free, and nothing is compiled here under 6.6).
+
+---
+## 2026-12-26 (corona, 11:50Z-13:19Z): nineteen scenarios on the landing's image, and five reds that were not the system's
+
+Branch corona/relief, image bcfebe1e9. Opus 5.6. Both kernel suites are green on it (3272 of 3272 under GICv2 and GICv3), and so is the whole boot. Of nineteen scenarios twelve passed, two were skipped (they need the session image) and five were red. Each red was followed to its cause before anything was changed.
+
+- **`pty-4` found no login prompt in 300 s (S29-588).** It boots under TCG on purpose. My first suspicion fell on my own branch, for good reasons: the guest's counting loop ran a hundred times slower than in an older log, and `dap-nora` missed the same limit with less going on beside it. "The Mac was busy" is not an explanation until it is measured. So the same image was booted twice, alone, with the host's time beside every line: login at 225 s with the Mac at load 3.7, and at 337 s at load 9.0. All numbers of the guest's own went with it, the pure loop too, which no kernel can slow. main's image needs 199 s at load 3.3. The branch adds 26 s to an emulated boot: 135 more kernel tests, and the boot's new probes of the accounts. `pty-4` passes whole each time.
+  The limit is there to call a hung guest dead, and it had become too short for a healthy one. A scenario that boots under TCG has twice the time now (`lib.exp`), a limit that somebody names stays as named, and one for the machine's own CPU is what it was.
+- **Two scenarios of mine had never met a real boot (S29-593).** `ls-graphical-rest` and `ls-graphical-keys-deaf` called the shell's banner before the login prompt an error. joey tries the shell in every boot, so it is always there. The scripted guest they had been tried against had an invented boot text. It replays a real transcript now; the old helper fails there as it did in the guest. Both are green in a guest: Lictor's two threads sleep, and wake for a key and for the chord.
+- **`ls-gpu-sever` demanded what vote 226 had changed (S29-594).** A mount finds its service again by name since yesterday, `/dev/tapestry` among them, and the scenario still wanted a dead one. main has the same scenario and the same kernel rule, so it should be red there too (read, not run). The leg is turned round and green; its sister in `ls-halcyon-session-restart` waits for the session image.
+- **`dap-nora` said "HVF only" in its header and did not see to it.** It does now, and is green.
+
+**A wrong turn.** In the timed transcript 17.7 s seemed to pass before a test that only parses a message, and I called it a stall. The transcript is written in blocks, so a line's time is its block's. What it does carry is a comparison of two boots at the same lines.
+
+**Audit round 12** read what no reviewer had seen: 0/0/0/5, not dirty. Its five are cured on corona/after-landing, not booted.
+
+---
+## 2026-12-26 (corona, 11:14Z-11:44Z): one red in the landing's boots, and it is my thread's
+
+Branch corona/relief. Opus 5.6. dfe6c7492 passes 3272 of 3272 kernel tests on the Pi, with the two faults of leda's findings red, and `ls-halcyon-relief` with every leg. A fresh ci image was baked from it.
+
+**On the Mac the suite passed under GICv2 and failed under GICv3, one test of 3272 (S29-585).** `cons.eof_wakes_a_reader` stopped at its first line: a thread was runnable where it asserts that none is. The runner's dump named it, tid 7 on CPU 0. That is the pressure teller, the kernel thread this branch adds. After each round it sleeps 10 ms on a timer, and is runnable for a moment when that ends, in whichever test runs by then.
+
+**Shown and not only read.** A first try to force it, on the Pi, stayed green: a woken thread is queued on the CPU whose tick woke it, so it is seen only when that is the tests' own. A probe on the Mac had the teller say its number, 7, and the runner say when a test began with it awake: ten `torpor` tests in a row during one gap, then four red ones that began just as it ended, under each interrupt controller. The image's boot for `tile-follow` had died of the same.
+
+**The cure is in the runner.** About 200 checks in the tests rest on the kernel's threads being at rest, and the older ones are, unless a test leaves them work. So the runner waits for the teller between two tests. With the teller woken after every single test, five are red without the wait (they assert that no thread sleeps on a timer, which the teller breaks as well) and none with it. Four plain boots on the Mac, two under each controller: 3272 of 3272. The first control did not compile and an older kernel was booted in its place, green; it was made again before this was believed.
+
+**Not run when this was written:** the image of this commit, its whole boot and its scenarios. Of dfe6c7492's image one whole boot passed, 3272 of 3272 in it.
+
+---
 ## 2026-12-26 (corona, 11:06Z-11:12Z): another agent reads the merge
 
 Branch corona/relief. Opus 5.6. leda, whose branches these four files came from, read the merge in `9p_client.c`, `burrow.c`, `vma.c` and `addrspace.c` and what they call, by reading only: nothing that holds the landing up, and four P3. They are in this landing, because the long gates had not begun.

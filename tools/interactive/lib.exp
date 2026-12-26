@@ -91,6 +91,14 @@ encoding system iso8859-1
 
 set ::lc_repo [file normalize [file join [file dirname [info script]] .. ..]]
 set ::lc_boot_timeout [expr {[info exists ::env(LS_CI_BOOT_TIMEOUT)] ? $::env(LS_CI_BOOT_TIMEOUT) : 180}]
+# The limit is there to call a hung guest dead, so it may be generous and must not be short.
+# An emulated boot takes about twice as long as one on the machine's own CPU, and longer when
+# the machine is busy (the same image: 225 s to the login prompt, and 337 s), so it has twice
+# the time, unless the caller named one (test-interactive.sh says so by leaving this out).
+if {[info exists ::env(LS_CI_BOOT_BY_ACCEL)] &&
+    (![info exists ::env(THYLACINE_ACCEL)] || $::env(THYLACINE_ACCEL) eq "tcg")} {
+    set ::lc_boot_timeout [expr {2 * $::lc_boot_timeout}]
+}
 set ::lc_cmd_timeout  [expr {[info exists ::env(LS_CI_CMD_TIMEOUT)]  ? $::env(LS_CI_CMD_TIMEOUT)  : 30}]
 
 # Flush-immune progress marker: open/puts/close flushes on close, so the file

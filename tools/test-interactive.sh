@@ -26,7 +26,8 @@
 #                               not core-bound -- each VM takes
 #                               THYLACINE_MEM_MIB. Boot/cmd budgets scale by N.
 #   LS_CI_BOOT_TIMEOUT=N        seconds to reach the shell (300 with a staged
-#                               goroot, else 180). Pinning it disables scaling.
+#                               goroot, else 180; twice that for a scenario that
+#                               boots under TCG). Pinning it disables scaling.
 #   LS_CI_CMD_TIMEOUT=N         seconds per command's output (default 30)
 #   LS_CI_ATTEMPTS=N            attempts per scenario (default 3)
 #
@@ -61,6 +62,10 @@ else
     export LS_CI_BOOT_TIMEOUT="${LS_CI_BOOT_TIMEOUT:-180}"
 fi
 export LS_CI_CMD_TIMEOUT="${LS_CI_CMD_TIMEOUT:-30}"
+# Which accel a scenario boots with is its own file's choice, so lib.exp doubles the
+# boot's budget for TCG. Not for a budget the caller pinned.
+unset LS_CI_BOOT_BY_ACCEL
+[[ -n "$BOOT_TIMEOUT_PINNED" ]] || export LS_CI_BOOT_BY_ACCEL=1
 # #102: decline the CL-5 build storm. It runs pre-login on any clade-baked pool
 # and costs 266-301 s per boot under TCG -- against the 300 s budget above, so
 # a pool minted for the GL/clade gate made EVERY scenario fail by timeout with a
@@ -351,7 +356,7 @@ if [[ "$JOBS" -gt 1 ]]; then
          "and the budget catches a WEDGE, not slowness)"
 fi
 
-echo "==> LS-CI: ${#scenarios[@]} scenario(s); accel=$THYLACINE_ACCEL boot<=${LS_CI_BOOT_TIMEOUT}s cmd<=${LS_CI_CMD_TIMEOUT}s $pool_iso"
+echo "==> LS-CI: ${#scenarios[@]} scenario(s); accel=$THYLACINE_ACCEL boot<=${LS_CI_BOOT_TIMEOUT}s${LS_CI_BOOT_BY_ACCEL:+ (twice that under TCG)} cmd<=${LS_CI_CMD_TIMEOUT}s $pool_iso"
 
 # Bounded retry per scenario. It does NOT mask a real regression: a genuine
 # break (e.g. LS-2 reverted) fails EVERY attempt deterministically (the output is

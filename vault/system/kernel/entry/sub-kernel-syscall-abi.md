@@ -628,6 +628,13 @@ extensible. A native handler's `x2` is the row's flags. `SYS__NATIVE_TOP` was 14
 libthyla-rs have `t_note_wait`. Pouch's `0072` carries `__NR_note_wait`. The poll form takes a fifth
 register, `nfds` in `x4`: libthyla-rs has `t_note_poll` for it, and `t_notify` for `SYS_NOTIFY`.
 
+**A queued stop under these calls (2026-12-26).** No call and no word is added. A wait under a mask of its own
+(`NOTE_WAIT_SUSPEND`, `NOTE_WAIT_POLL`) does not sleep over a queued `tty:susp` or `tty:ttin` that this mask lets in: the
+program stops before a descriptor is looked at, and after the cont the wait goes on, unless a fatal note beside the stop
+comes first. `SYS_NOTED(NDFLT)` for a stop does not return where the mask that is back lets in a queued note whose default
+ends the program: it dies of that note instead of stopping, as at the return of any call. The rule and its mechanism are in
+[[sub-kernel-notes]] and [[sub-kernel-jobctl]].
+
 **Merge of main (2026-10-21).** corona/async-memory merged main `cba52ec9f`, so
 the three appends above meet: `SYS_JIT_CREATE_SEALED` = 127,
 `SYS_ICACHE_SYNC_SPACE` = 128, `SYS_SRV_REGISTRY_NEW` = 134; `SYS__NATIVE_TOP`

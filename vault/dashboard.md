@@ -117,11 +117,11 @@ Generated — do not edit between the markers (`quaestor render`).
 ## Recent changes
 
 - 2026-12-26 [[chg-2026-12-26-a-disk-for-the-system]] — The system's files are on a read-only disk of their own, behind the person's in one tree
+- 2026-12-26 [[chg-2026-12-26-a-held-stop-is-not-slept-over]] — A ^Z that a program holds behind its mask stops it as soon as a wait lets the note in
 - 2026-12-26 [[chg-2026-12-26-a-kept-copy-under-every-name]] — nora finds a kept copy under every name of its file
 - 2026-12-26 [[chg-2026-12-26-a-key-for-imperium-at-the-first-start]] — The first start asks for a key for administrator rights, and Enter goes without
 - 2026-12-26 [[chg-2026-12-26-a-wait-is-as-long-as-asked]] — A futex wait past an hour, and a poll or select past 24.8 days, end when they were told to
 - 2026-12-26 [[chg-2026-12-26-a-window-that-can-be-closed]] — Closing the Mac app's window puts the machine away, a new version's system comes beside the old one, and the app brings itself up to date
 - 2026-12-26 [[chg-2026-12-26-an-image-for-people]] — An image for people holds what a list lets in, and brings the notices of what others made
 - 2026-12-26 [[chg-2026-12-26-lost-output-is-no-success]] — Output that nobody took is no success, in every coreutil, curl and wget; echo's line is one write
-- 2026-12-26 [[chg-2026-12-26-six-more-tools-say-what-was-lost]] — halcyon, lantern, manual, nocturne-vol, sntp and https say when their result was not taken; kaua's feature source stands alone
 <!-- generated:end -->

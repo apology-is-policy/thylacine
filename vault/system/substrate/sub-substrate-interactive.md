@@ -56,6 +56,7 @@ code:
   - tools/interactive/ls-halcyon-instrument.exp
   - tools/interactive/ls-halcyon.exp
   - tools/interactive/pty-susp-pouch.exp
+  - tools/interactive/pty-susp-wait.exp
   - tools/qmp-send-key.sh
 audit: none
 guarded-by: []

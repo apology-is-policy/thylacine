@@ -13,7 +13,7 @@ cfgs:
   - "pty_buggy_double_stop.cfg -- StopCompatI39 violated: a job resume clears a debug stop"
 gate: "any change to the ldisc's byte accounting, the drain-then-EOF order, or the signal-routing seam"
 created: 2026-08-02
-updated: 2026-08-02
+updated: 2026-12-26
 ---
 ## Abstraction
 
@@ -53,7 +53,7 @@ counter.
 | Action | Site |
 |---|---|
 | `CookData` / `CookSignal` | `ptyfs server.rs::Ptys::master_write` — the per-byte input cook |
-| `SlaveWrite` | `Ptys::slave_write` — the ONLCR output cook, pair-atomic |
+| `SlaveWrite` | `Ptys::slave_write` — the ONLCR output cook, pair-atomic; refused (EIO) once the master is gone, which the action's `~mClosed` guard says |
 | `SlaveDrain` / `MasterDrain` | `Ptys::slave_read` / `master_read` → `ring_drain` (Data while non-empty **regardless of the peer's closure**) |
 | `SlaveSleep` / `MasterSleep` | `Conn::h_read`'s `WouldBlock` park; `Conn::poll_reads` at the serve-loop top |
 | `CloseMaster` / `CloseSlave` | `Conn::close_endpoint` at every opened-endpoint drop |

@@ -18,9 +18,9 @@
 #   restart: the keeper's restart, the session's re-attach with its two tiles in their
 #            panes, both terminals bound again, the mount, and the 125 % said again, in any
 #            order.
-#   after:   the same terminal still runs commands (`stat`) and `halcyon layout save` works
-#            in it, while its /dev/tapestry/ctl fails, because its mount names the compositor
-#            that died. A terminal opened now reads the same file: one variable away.
+#   after:   the same terminal still runs commands (`stat`), its /dev/tapestry/ctl reads,
+#            because its mount finds the new compositor by the service's name, and `halcyon
+#            layout save` works in it. A terminal opened now reads the same file.
 #   twice:   the compositor dies again, and the next one as soon as its layout shows a
 #            split, which a rebuild makes first. The session comes back whole on the one
 #            after: three tiles, each with a pane, and the terminal that did it runs commands.
@@ -183,7 +183,7 @@ while {[llength $seen] < [llength $want]} {
     }
 }
 
-# The terminal from before the restart: alive, and its mount is the dead compositor's. Each
+# The terminal from before the restart: alive, and its mount finds the new compositor. Each
 # answer below must differ from the one before it, or a line the bar said earlier could
 # stand for it; the create's own exit status is not known, so a failure goes first over an Ok.
 if {$shown eq "Ok"} {
@@ -192,11 +192,15 @@ if {$shown eq "Ok"} {
 }
 type "stat /srv/tapestry\n"
 bar_ended Ok "the terminal from before the restart runs no command, or /srv/tapestry is not posted again"
+type "false\n"
+bar_ended Err "the terminal from before the restart runs no command after `stat`"
 type "cat /dev/tapestry/ctl\n"
-bar_ended Err "a mount made before the restart answers: it should name the dead compositor"
+bar_ended Ok "a mount made before the restart does not answer: it should find the new compositor"
+type "false\n"
+bar_ended Err "the terminal from before the restart runs no command after `cat`"
 type "halcyon layout save session-restart\n"
 bar_ended Ok "halcyon layout save failed in a terminal from before the restart"
-lc_step "the terminal from before the restart runs commands and saves the layout; its own mount is dead"
+lc_step "the terminal from before the restart runs commands and saves the layout; its own mount found the new compositor"
 
 # A terminal opened now, the same read.
 key "meta_l+h"
