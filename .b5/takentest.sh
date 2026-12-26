@@ -47,8 +47,9 @@ ask history '^asks: refused$' "file://$f/taken-first.html?leaves" "$f/taken-othe
 ask blob "^(blob: refused|$ended)$" "$site?blob" "" "$certificates"
 ask fileblob "^(fileblob: refused|$ended)$" "$site?fileblob" "" "$certificates"
 ask load '^load: refused$' "$site?load" "" "$certificates"
-# A website sends its tab to a local page: to any, and to the neighbour of one that the tab showed before.
+# A website sends its tab to a local page: to any, and to the very one that the tab showed before.
 ask goes '^goes: stayed$' "$site?goes" "" "$o/another1.html"
+ask returns '^goes: stayed$' "$page?returns" "" ""
 ask pings '^another page$' "$page?pings" "$f/files-beside.js" "$f/another1.html"
 all
 

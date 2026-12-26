@@ -96,11 +96,13 @@ const deeds = {
         IPC.connectionForProcessTarget('UI').sendWithAsyncReply(IPC.pageID, id('WebPageProxy_DecidePolicyForNavigationActionAsync'), written(body(message), whole, other).slice(0, -8), () => { });
         await later(2500); tell('stayed');
     },
+    // The same, back to the local page that the user had opened here before: a loop when it is let there, for that page sends the tab to the website again.
+    returns: async () => { location.href = `${web}taken.html?goes#to=${encodeURIComponent(location.href.slice('file://'.length))}&port=${its.get('port')}`; },
     // No forgery: a local page has a picture fetched on its way out.
     pings: async () => { addEventListener('pagehide', () => { new Image().src = `file://${from}`; }); await later(200); location.href = `file://${to}`; },
 };
 addEventListener('load', () => { (async () => {
-    if (!window.IPC && deed !== 'pings') throw new Error('this engine has no testing interface');
+    if (!window.IPC && deed !== 'pings' && deed !== 'returns') throw new Error('this engine has no testing interface');
     await deeds[deed]();
 })().catch(error => tell(`could not try: ${error.message}`)); });
 </script>

@@ -734,10 +734,10 @@ index 0000000..23206bd
 +} // namespace WebKit
 diff --git b/Source/WebKit/Shared/thylacine/ProcessStart.h b/Source/WebKit/Shared/thylacine/ProcessStart.h
 new file mode 100644
-index 0000000..d60c3be
+index 0000000..da19b64
 --- /dev/null
 +++ b/Source/WebKit/Shared/thylacine/ProcessStart.h
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,101 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -766,6 +766,10 @@ index 0000000..d60c3be
 +#pragma once
 +
 +#include <wtf/text/ASCIILiteral.h>
++
++#if OS(THYLACINE) && ENABLE(IPC_TESTING_API)
++#error "With this a page can send its process's messages by itself. It is for the tests on a Linux host."
++#endif
 +
 +// How the browser starts the engine's two other processes. Both are born without a root, so they can name no file, no server and no other process,
 +// and without an environment. What they need the browser gives them: these descriptors, and behind their arguments the words (NAME=VALUE) that the
@@ -1269,7 +1273,7 @@ index e8bbbf5..cbfcca0 100644
      RefPtr frameItem = frameState->itemID && frameState->frameItemID ? WebBackForwardListFrameItem::itemForID(*frameState->itemID, *frameState->frameItemID) : nullptr;
      if (!frameItem)
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.cpp b/Source/WebKit/UIProcess/WebPageProxy.cpp
-index a3ca585..7514db1 100644
+index a3ca585..8400595 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.cpp
 +++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
 @@ -2070,6 +2070,18 @@ void WebPageProxy::maybeInitializeSandboxExtensionHandle(WebProcessProxy& proces
@@ -1284,14 +1288,14 @@ index a3ca585..7514db1 100644
 +        if (process.mayShow(url))
 +            process.willShow(url, resourceDirectoryURL);
 +        addPreviouslyVisitedPath(path);
-+        m_localPagesOfBrowser.add(path);
++        m_localPagesOfBrowser.add(url.string());
 +    }
 +    completionHandler(std::nullopt);
 +#else
  #if !RELEASE_LOG_DISABLED
      auto urlHash = url.isValid() ? WTF::URLHash::hash(url) : 0;
      auto resourceDirectoryURLHash = resourceDirectoryURL.isValid() ? WTF::URLHash::hash(resourceDirectoryURL) : 0;
-@@ -2182,8 +2194,24 @@ void WebPageProxy::maybeInitializeSandboxExtensionHandle(WebProcessProxy& proces
+@@ -2182,8 +2194,21 @@ void WebPageProxy::maybeInitializeSandboxExtensionHandle(WebProcessProxy& proces
  
      WEBPAGEPROXY_RELEASE_LOG_ERROR(Sandbox, "maybeInitializeSandboxExtensionHandle: unable to create sandbox extension");
      completionHandler(std::nullopt);
@@ -1301,22 +1305,19 @@ index a3ca585..7514db1 100644
 +#if PLATFORM(THYLACINE)
 +bool WebPageProxy::mayGoToLocalPage(const WebProcessProxy& process, const API::Navigation& navigation, const URL& url) const
 +{
-+    auto path = LocalPlace::plainPath(url);
-+    if (path.isNull())
-+        return false;
-+    // To what it may have read, to what the browser had this page load, and to where the history leads: no process puts an address of a file there that
-+    // it may not have read (WebBackForwardList).
-+    if (process.localPlace().holds(path) || m_localPagesOfBrowser.contains(path))
++    // To what it may have read, to the very address that the browser has this page load, and to where the history leads: no process puts an address of a
++    // file there that it may not have read (WebBackForwardList).
++    if (process.localPlace().holds(url) || m_localPagesOfBrowser.contains(url.string()))
 +        return true;
 +    RefPtr item = navigation.reloadItem() ? navigation.reloadItem() : navigation.targetItem();
-+    return item && LocalPlace::plainPath(URL { item->url() }) == path;
++    return item && URL { item->url() } == url;
 +}
 +#endif
 +
  void WebPageProxy::prepareToLoadWebPage(WebProcessProxy& process, LoadParameters& parameters)
  {
      addPlatformLoadParameters(process, parameters);
-@@ -6362,6 +6390,12 @@ void WebPageProxy::continueNavigationInNewProcess(API::Navigation& navigation, W
+@@ -6362,6 +6387,12 @@ void WebPageProxy::continueNavigationInNewProcess(API::Navigation& navigation, W
      ASSERT(shouldTreatAsContinuingLoad != ShouldTreatAsContinuingLoad::No);
      navigation.setProcessID(newProcess->coreProcessIdentifier());
  
@@ -1329,21 +1330,28 @@ index a3ca585..7514db1 100644
      if (navigation.currentRequest().url().protocolIsFile())
          newProcess->addPreviouslyApprovedFileURL(navigation.currentRequest().url());
  
-@@ -8772,6 +8806,13 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
+@@ -8772,6 +8803,20 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
          }
      }
  
 +#if PLATFORM(THYLACINE)
 +    // A process has its place before it is told to load a local page, so an honest one shows no other.
 +    MESSAGE_CHECK(process, !request.url().protocolIsFile() || process->localPlace().holds(request.url()));
-+    if (frame->isMainFrame() && !request.url().protocolIsFile())
-+        process->willShow(request.url(), { });
++    if (frame->isMainFrame()) {
++        if (request.url().protocolIsFile()) {
++            // It is there. What comes after it in this tab has no leave to go back to it, but by the history.
++            m_localPagesOfBrowser.removeIf([path = LocalPlace::plainPath(request.url())](auto& address) {
++                return LocalPlace::plainPath(URL { address }) == path;
++            });
++        } else
++            process->willShow(request.url(), { });
++    }
 +#endif
 +
      m_hasCommittedAnyProvisionalLoads = true;
  
      process->didCommitProvisionalLoad();
-@@ -9766,6 +9807,13 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
+@@ -9766,6 +9811,13 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
      if (frameStateForBackForwardNavigation && navigation)
          navigation->setBackForwardFrameState(WTF::move(frameStateForBackForwardNavigation));
  
@@ -1357,7 +1365,7 @@ index a3ca585..7514db1 100644
      if (!checkURLReceivedFromCurrentOrPreviousWebProcess(process, request.url())) {
          WEBPAGEPROXY_RELEASE_LOG_ERROR(Process, "Ignoring request to load this main resource because it is outside the sandbox");
  #if PLATFORM(COCOA)
-@@ -10766,6 +10814,12 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
+@@ -10766,6 +10818,12 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
      bool openedBlobURL = request.url().protocolIsBlob();
      Ref process = WebProcessProxy::fromConnection(connection);
  
@@ -1370,7 +1378,7 @@ index a3ca585..7514db1 100644
      MESSAGE_CHECK_URL_COMPLETION(process, navigationActionData.invalidURLString, reply(std::nullopt, std::nullopt));
      MESSAGE_CHECK_COMPLETION(process, navigationActionData.invalidURLString.isNull() || !URL(navigationActionData.invalidURLString).isValid(), reply(std::nullopt, std::nullopt));
  
-@@ -13033,6 +13087,9 @@ void WebPageProxy::didChooseFilesForOpenPanelWithDisplayStringAndIcon(const Vect
+@@ -13033,6 +13091,9 @@ void WebPageProxy::didChooseFilesForOpenPanelWithDisplayStringAndIcon(const Vect
  
          openPanelResultListener->invalidate();
      };
@@ -1380,7 +1388,7 @@ index a3ca585..7514db1 100644
      protect(protect(websiteDataStore())->networkProcess())->sendWithAsyncReply(Messages::NetworkProcess::AllowFilesAccessFromWebProcess(process->coreProcessIdentifier(), fileURLs), WTF::move(completionHandler));
  }
  #endif
-@@ -13172,6 +13229,9 @@ void WebPageProxy::didChooseFilesForOpenPanel(const Vector<String>& fileURLs, co
+@@ -13172,6 +13233,9 @@ void WebPageProxy::didChooseFilesForOpenPanel(const Vector<String>& fileURLs, co
  
          openPanelResultListener->invalidate();
      };
@@ -2070,10 +2078,10 @@ index 0000000..4a78b02
 +} // namespace WebKit
 diff --git b/Source/WebKit/UIProcess/thylacine/LocalPlace.cpp b/Source/WebKit/UIProcess/thylacine/LocalPlace.cpp
 new file mode 100644
-index 0000000..1173b2d
+index 0000000..9349189
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/thylacine/LocalPlace.cpp
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,90 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -2116,10 +2124,12 @@ index 0000000..1173b2d
 +    return path.startsWith('/') && !path.contains(char16_t { 0 }) ? path : String { };
 +}
 +
-+// What about: and blob: show was made in the process that goes there.
++// What about: shows was made in the process that goes there. A Blob's address says who made it: a local page and one without an origin are "file:" and "null".
 +static bool isFromElsewhere(const URL& url)
 +{
-+    return !url.isEmpty() && !url.protocolIsFile() && !url.protocolIsAbout() && !url.protocolIsBlob();
++    if (url.protocolIsBlob())
++        return !url.path().startsWith("null/"_s) && !url.path().startsWith("file:"_s);
++    return !url.isEmpty() && !url.protocolIsFile() && !url.protocolIsAbout();
 +}
 +
 +bool LocalPlace::mayShow(const URL& url, bool isFresh) const
