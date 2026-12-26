@@ -3380,8 +3380,7 @@ void test_notes_masked_susp_stops_at_delivery(void) {
     // ---- OBSERVE FIRST, ASSERT LAST -- the idiom stop_dequeue_picks_its_own_
     // note states below and this test did not follow until now: TEST_ASSERT
     // *returns*, so any assertion placed before the unlink leaves `leader` and
-    // `m` alive and linked, and the next test's `while (wait_pid(&st) > 0)`
-    // hangs the boot. Every observation is captured; every assertion waits
+    // `m` alive and linked, for the runner to take out. Every observation is captured; every assertion waits
     // for the teardown. Name-comparisons are guarded on the observation that
     // produced them so a NULL peek reads as a false leg, not a fault.
 
@@ -3579,8 +3578,8 @@ void test_notes_stop_dequeue_picks_its_own_note(void) {
     // so an assertion placed before the unlink leaves `leader` and `m` ALIVE
     // and linked in the proc table. That is not hypothetical: it was measured.
     // Under the sabotage that reddens leg B, this test returned early, and the
-    // next test to run `while (wait_pid(&st) > 0)` (cons.sys_puts_uses_shared_
-    // console_path) waited forever on a child that could never exit -- the boot
+    // next test that waited for every child to end (cons.sys_puts_uses_shared_
+    // console_path, then) waited forever on a child that could never exit -- the boot
     // hung at 99% CPU with no further output. A sabotage that HANGS the harness
     // downstream is a different experiment, not a stronger one: it destroys the
     // clean per-assertion verdict the control exists to produce.
