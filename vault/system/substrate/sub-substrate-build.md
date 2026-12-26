@@ -1349,6 +1349,11 @@ then, and AUDIT-TRIGGERS had 77 such places. `--all` reads every tracked page an
 reports what is no fault: a group heading in a wide table, a line of prose that starts
 with a pipe.
 
+They also have the system's own `/bin/bash` read every script in `tools/` and `macrunner/`
+(`bash -n`). On macOS that is bash 3.2, which cannot read a here-document with quotes in it
+inside a `$( )`: it stops there with a syntax error in some later line. The check says that a
+script can be read by it, and not that 3.2 can run all of it.
+
 ## The skip verdict check (2026-11-19)
 
 `build_ramfs` runs `tools/test-skip-verdict.py` after the audit-trigger row

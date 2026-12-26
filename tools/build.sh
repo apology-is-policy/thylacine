@@ -1112,6 +1112,16 @@ DOSBOXCONF
         || { echo "==> document table check FAILED -- see tools/check-doc-tables.sh" >&2
              exit 1; }
 
+    # /bin/bash is 3.2 on macOS, and a Mac without another one builds with it. It
+    # stops in the middle of a script that it cannot read.
+    echo "==> shell script check (the system's own bash reads the build's scripts)"
+    local script
+    for script in "$REPO_ROOT"/tools/*.sh "$REPO_ROOT"/macrunner/*.sh "$REPO_ROOT"/macrunner/*/*.sh; do
+        /bin/bash -n "$script" \
+            || { echo "==> shell script check FAILED -- /bin/bash cannot read $script" >&2
+                 exit 1; }
+    done
+
     # A scenario needle reading across two console writes misses when another
     # process's line lands between them, and the gate reports the wrong failure.
     echo "==> console line check (a needle reads one write)"
@@ -8623,7 +8633,9 @@ stage_font_runtime() {
     meson="$(meson_tool)" || exit 1
     python3 "$meson" introspect --buildoptions --machines "$BUILD_DIR/pouch/fontconfig/build" > "$BUILD_DIR/pouch/fontconfig/introspect.json" \
         || { echo "==> fonts: meson introspect of fontconfig's build failed" >&2; exit 1; }
-    want_confd="$(python3 - "$BUILD_DIR/pouch/fontconfig/src/fontconfig-$FC_VER/conf.d/meson.build" "$BUILD_DIR/pouch/fontconfig/introspect.json" <<'PY'
+    # Not inside a $( ): bash 3.2, which macOS has, takes the quotes of such a here-document for its own.
+    python3 - "$BUILD_DIR/pouch/fontconfig/src/fontconfig-$FC_VER/conf.d/meson.build" "$BUILD_DIR/pouch/fontconfig/introspect.json" \
+        > "$BUILD_DIR/pouch/fontconfig/confd.want" <<'PY' || exit 1
 import json, re, sys
 m = re.search(r"^conf_links = \[\n(.*?)^\]", open(sys.argv[1]).read(), re.M | re.S)
 if not m:
@@ -8653,7 +8665,7 @@ if opt["bitmap-conf"] in bitmap:
     links.append("70-" + bitmap[opt["bitmap-conf"]] + ".conf")
 print("\n".join(sorted(set(links))))
 PY
-)" || exit 1
+    want_confd="$(< "$BUILD_DIR/pouch/fontconfig/confd.want")"
 
     rm -rf "$stage/etc" "$stage/usr" "$stage/lib"
     mkdir -p "$stage/etc" "$stage/usr/share/xml" "$stage/usr/bin" "$stage/lib/font"
