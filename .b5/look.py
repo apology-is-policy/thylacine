@@ -31,7 +31,7 @@ if sys.argv[2:]==['reach']:
     is_('the ground',10,10,W)
     for i,(name,c) in enumerate((('translateZ',green),('turned round',blue),('will-change',yellow),('inverted',(0,0,0)),('blurred',brick),('animated',teal),('blended',(0x80,)*3),('masked',violet))): is_(name,70+120*i,50,c)
     is_('beside the blurred box',488,50,W,8); is_('the blurred edge',500,50,(0xdf,0x9c,0x95),24)
-    for i,(name,c) in enumerate((('the canvas',blue),('a bitmap from a canvas without a page',brick),(None,W),('fixed',green),('scrolled',teal),('an SVG filter',yellow),('a large canvas',violet))):
+    for i,(name,c) in enumerate((('the canvas',blue),('a bitmap from a canvas without a page',brick),(None,W),('fixed',green),('scrolled',teal),('an SVG filter',yellow),('a large canvas',violet),('a canvas drawn by a worker',blue))):
         if name: is_(name,70+120*i,130,c)
     done()
 G=(0xf4,0xf6,0xf1)
