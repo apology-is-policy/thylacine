@@ -249,6 +249,12 @@ int main(int argc, char **argv)
 		CHECK(read(sfd, buf, sizeof(buf)) == 2 && buf[0] == 'n' && buf[1] == '\n',
 		      "a line that is there is read as ever");
 		CHECK(fcntl(sfd, F_SETFL, fl) == 0, "and the slave waits again");
+		int on = 1, off = 0;             /* the other door to the same bit */
+		CHECK(ioctl(sfd, FIONBIO, &on) == 0 && (fcntl(sfd, F_GETFL) & O_NONBLOCK), "FIONBIO sets it too");
+		errno = 0;
+		CHECK(poll(&in, 1, 0) == 0 && read(sfd, buf, sizeof(buf)) == -1 && errno == EAGAIN,
+		      "and the empty line is EAGAIN");
+		CHECK(ioctl(sfd, FIONBIO, &off) == 0 && fcntl(sfd, F_GETFL) == fl, "and clears it");
 		r = read(mfd, buf, sizeof(buf));
 		CHECK(r == 3 && buf[0] == 'n' && buf[1] == '\r' && buf[2] == '\n', "echo is n CRNL");
 	}
