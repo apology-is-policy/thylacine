@@ -22,6 +22,34 @@ needed the operator.
 
 
 ---
+## 2026-12-26 (corona, 13:41Z-16:35Z): the session images, twenty boots, and two more tests that were wrong
+
+Branch corona/relief, image bcfebe1e9, tip b4d9bcdc7. Opus 5.6. The commits after the image change tests, one boot limit and texts. The programs of the session images are the gate image's byte for byte: put into its archive, their `ut` gives the gate image's hash again, and only the system disk's keys and version are new with each bake.
+
+**The shell gives the terminal back only to who should have it.** jc-probe is green with the shell as it is, and ends at its leg `nested` with each of two planted faults: a shell that keeps the terminal, and one that gives it to a group that is not in front.
+
+**`pty-4` emulated passes in 305 s** with the limit doubled earlier today (S29-588 closed).
+
+**Nine scenarios on three session images: seven green at once, two red, and neither red was the system's.**
+
+- **`ls-halcyon-session-rebuild` waited for a line that could not come (S29-597).** The status bar prints a line only when its state changes. The command that asked for the second restart had failed and left the bar on Err, so the `false` typed next had nothing new to say. The same scenario types `true` first after the first restart, and says why; I had not done it at the second. With it, green.
+- **`ls-gfx-session` demanded an order that is a race (S29-598).** The last shell splits a pane and exits in one line; the session must open the pane whichever it hears of first. My audit of yesterday wanted to see the harder order, the exit first, so the step was repeated until it came, eight times at most. On this boot it never came. The step now asks that every pane is opened, and says how often the exit came first.
+
+**A wrong turn, caught by my own number.** I wrote into the scenario and the commit message that nothing in the step can bring the harder order about. The rerun said "the exit came first 2 times" of three. The transcript has it so, and both times the session read the layout once more, opened the pane and went on. So the cure of S29-521 has now been seen in a guest, and the sentence was taken back before it was committed.
+
+**Also seen on these images:** a terminal opens and one makes room under an account's limit; F10 brings up the trusted display while a tile waits for memory, and with 24 MiB left in the machine; thirty rounds of use leave nothing behind in the kernel or the session; a session outlives two deaths of its compositor in a row, and a terminal opened after them reads the new one's `/dev/tapestry`.
+
+**The gate found what no scenario could: the UBSan kernel did not link (S29-599).** Its image with the firmware's reservation was 168 KiB past the floor under the 8 MiB window. main is 148 KiB under it. Of the 316 KiB between them about 250 are this branch's 135 tests. More than twenty test buffers would have had to move to the heap, and the default kernel would have changed with them. Measured instead, one option at a time: no inlining at all saves nothing more, `-O1` 112 KiB, no unrolled loops 132, the machine outliner 192, the last two together 316. They are set for the test sources of a sanitizer build only. The default kernel is the same to the byte, the traps are there (13,715 against 13,699, no kind off by more than eleven), and the suite passes on that kernel under both GICs. The gate had simply not been run on this branch before its landing turn; the margin can be had in 25 s.
+
+**Twenty boots at four CPUs, ten default and ten UBSan, all pass.** 210 s each looked long beside a gate log of 42 s. That log is of September, when the suite and the probes were a fraction of this. To the login prompt main's image takes 112 and 121 s today, this branch's 121, 117 and 114.
+
+**The plain kernel's deepest stack** is 13,056 bytes of the 13,312 allowed.
+
+**aux read one more thing (X1):** one flag serves two stop notes since `tty:ttin`, so a program that handles both can stop once more after its `fg`. Checked in the code, narrow, cured on aux's branch, which follows.
+
+**Not run:** the full SMP matrix (one CPU, eight CPUs, UBSan with eight); the private qualification build, for want of disk space (6.1 GB free, and nothing is compiled here under 6.6).
+
+---
 ## 2026-12-26 (corona, 11:50Z-13:19Z): nineteen scenarios on the landing's image, and five reds that were not the system's
 
 Branch corona/relief, image bcfebe1e9. Opus 5.6. Both kernel suites are green on it (3272 of 3272 under GICv2 and GICv3), and so is the whole boot. Of nineteen scenarios twelve passed, two were skipped (they need the session image) and five were red. Each red was followed to its cause before anything was changed.
