@@ -600,25 +600,30 @@ struct Burrow *burrow_create_code(size_t size);
 // which is still what lets the break's slot swap be serialized by the faulting
 // address space's OWN lock.
 //
+// burrow_clone_empty makes the clone: the source's size, no page, and a construction handle.
+// NULL on a Burrow that is not ANON_LAZY, a malformed one, or OOM.
+//
+// burrow_clone_some shares one piece of what the mapping `v` of `as` has of its Burrow: the
+// first resident pages from `at` on, under one node of its pagemap and in at most `most`
+// slots. Their leaves in `as` go, their tables stay (`c->tables` is 0), and the caller ends `c`
+// before it lets the lock go: from then on no CPU can store to those pages. *stop is where the
+// next piece starts, v's end when there is none. Returns the pages and nodes the clone has more, which the caller charges to
+// the child as one decision, or -1 with no page shared when a node could not be allocated (a
+// user page under `exempt`'s pool policy). The caller holds as->lock, and `as` stands still
+// from the first piece to the last (addrspace_clone).
+//
 // NON-resident slots stay NULL in the clone, and that is correct rather than lazy:
 // a slot with no page has never been written, so it reads as zero -- and each side
 // demand-zeroing its own page after the fork is exactly the divergence a fork is
 // supposed to produce.
 //
-// Takes src->lock (to snapshot the slots) and, beneath it, the global COW lock per
-// resident page -- the established as->lock -> v->lock -> g_cow_lock order. The
-// caller is expected to hold the source address space's lock, which is what keeps a
-// peer thread's fault from filling a slot midway through the snapshot.
-//
-// The clone's own nodes (exactly the source's count) are allocated OUTSIDE
-// every lock before the snapshot, as user pages under `exempt`'s pool policy,
-// and are charged to no address space here: the caller charges the clone's
-// footprint -- burrow_lazy_footprint, resident pages plus nodes -- as one
-// decision after the mapping ref lands (clone_one_vma).
-//
-// Returns NULL on: a non-ANON_LAZY Burrow, a malformed one, or OOM (the struct,
-// the pagemap, or its node pool), having taken no shares and left `src` untouched.
-struct Burrow *burrow_clone_cow(struct Burrow *src, bool exempt);
+// A share takes the global COW lock beneath the Burrow's -- the established
+// as->lock -> v->lock -> g_cow_lock order.
+struct Vma;
+struct user_clear;
+struct Burrow *burrow_clone_empty(const struct Burrow *src);
+int burrow_clone_some(struct AddrSpace *as, const struct Vma *v, struct Burrow *clone,
+                      u64 at, u32 most, bool exempt, struct user_clear *c, u64 *stop);
 
 // LINEAGE L-4b: swap a private page into one ANON_LAZY slot, replacing `expect`.
 // The COW break's commit step -- separated out so burrow.c keeps its monopoly on
@@ -1108,15 +1113,14 @@ int burrow_detach_range(struct Proc *p, u64 vaddr, u64 length);
 int  burrow_unmap_ahead(struct Proc *p, u64 vaddr, u64 length);
 void burrow_gone_end(struct AddrSpace *as, struct vma_gone *gone);
 
-// The same two things ahead of a fork's hold. The copy of a Burrow takes every page in it,
-// and one that is leaving would be the child's for life. And the leaves of the memory it
-// copies go, all but the last piece; a touch puts one back, and the hold takes what it
-// finds. Called with as->lock held, which is let go between pieces. True for a thread that
-// is to die, and then the lock is free.
-bool burrow_fork_ahead(struct AddrSpace *as);
+// The wait alone, by helping, for a long unmap and for a fork, whose copy goes through the mappings
+// that the list shows. Called with as->lock held. False with it held, when nothing is leaving
+// and no other thread's copy runs; true with it free, for a thread that is to die.
+bool burrow_leaving_finish(struct AddrSpace *as);
 
 // Lets go of as->lock between two pieces of a long call, for a sibling's fault and for
-// the CPU (sched_loop_pause). The next starts at `at`. False: the lock is held again, and
+// the CPU (sched_loop_pause), and takes it as one that changes the space does
+// (addrspace_lock_change). The next starts at `at`. False: the lock is held again, and
 // what is mapped may have changed. True: the thread is to die, and the lock is not held.
 bool burrow_piece_pause(struct AddrSpace *as, u64 at);
 
@@ -1220,20 +1224,29 @@ int burrow_share_into(struct Proc *dst, struct Burrow *v, u64 vaddr, u32 prot);
 #define WATERHOLE_PAGES_MAX  32768u     // 128 MiB: what one process may hold (I-32)
 struct Burrow *burrow_create_waterhole(size_t size, bool exempt);
 
-// Maps [offset, offset + length) of waterhole `v` at `vaddr`, R or RW, and installs
-// every leaf before it returns. Counts the WHOLE object against p's shared-in limit,
+// Maps [offset, offset + length) of waterhole `v` at `vaddr`, R or RW, without a leaf:
+// burrow_fill_waterhole puts them in. Counts the WHOLE object against p's shared-in limit,
 // whatever part is mapped, because any part keeps the whole alive; the VMA carries
 // VMA_FLAG_SHARED_IN, so its teardown gives that back, a fork is refused, and no
-// protect, decommit or partial detach touches it. The page tables are charged to
-// p's space as any mapping's are.
+// protect, decommit or partial detach touches it.
 //   -T_E_INVAL  not a waterhole, a range outside it, unaligned, or W without R
 //   -T_E_ACCES  X
 //   -T_E_NOMEM  the shared-in limit or p's page budget (whichever is smaller), the mapping
-//               limit, a page table, the slab
+//               limit, the slab
 // On a refusal nothing is mapped and nothing charged. Caller holds p->as->lock and a
 // reference to v, and found [vaddr, vaddr + length) free under that lock.
 int burrow_map_waterhole(struct Proc *p, struct Burrow *v, u64 vaddr,
                          size_t length, u32 prot, u64 offset);
+
+// Every leaf of the mapping just made, SCHED_LOOP_STRIDE a hold, so that no touch of it
+// needs memory once the program has the address. Called with p->as->lock held, in the hold
+// that made it; the lock is free after. The page tables are charged to p's space as any
+// mapping's are.
+//   -T_E_NOMEM  a page table is refused: the mapping has gone, and all that it cost
+//   -T_E_IO     the thread is to die; the mapping stands, with the leaves so far
+// A sibling may unmap it between two holds. Then the rest is left out, and the answer is 0,
+// as if that had come after the call.
+int burrow_fill_waterhole(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length);
 
 // The direct-map address of page `slot` of waterhole `v`, which the caller holds a
 // reference to; NULL past its end. Good for as long as the reference: a waterhole's

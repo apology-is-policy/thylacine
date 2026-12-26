@@ -1,0 +1,126 @@
+{
+"m_roots_a": [
+"kernel/test/test_proc_pgtable.c",
+[
+[
+"static bool ttbr0_test_both(void) { return",
+"static volatile bool g_apart;\nstatic bool ttbr0_test_both(void) { return"
+],
+[
+"void test_proc_ttbr0_swap_smoke(void) {\n",
+"static void ttbr0_probe(void) {\n    for (u32 mode = 0; mode < 2u; mode++) {\n        u32 roots = 0, asids = 0, alone = 0, n = 0;\n        const u64 from = timer_now_ns();\n        for (; n < 1000u && timer_now_ns() - from < 20000000000ull; n++) {\n            int s0 = -1, s1 = -1;\n            g_ttbr0_test_there = 0;\n            g_apart = mode == 1u;\n            if (rfork(RFPROC, ttbr0_swap_child, (void *)(uintptr_t)0) <= 0) break;\n            while (g_apart && g_ttbr0_test_there == 0u) sched();\n            for (const u64 a = timer_now_ns(); g_apart && timer_now_ns() - a < 1000000ull; ) sched();\n            if (rfork(RFPROC, ttbr0_swap_child, (void *)(uintptr_t)1) <= 0) break;\n            (void)wait_pid(&s0); (void)wait_pid(&s1);\n            roots += g_ttbr0_test_pgtable[0] == g_ttbr0_test_pgtable[1];\n            asids += (g_ttbr0_test_ttbr0[0] >> 48) == (g_ttbr0_test_ttbr0[1] >> 48);\n            alone += s0 != 0 || s1 != 0;\n        }\n        uart_puts(mode ? \"\\n[measure] roots APART pairs \" : \"\\n[measure] roots TOGETHER pairs \"); uart_putdec(n);\n        uart_puts(\" same root \"); uart_putdec(roots); uart_puts(\" same asid \"); uart_putdec(asids);\n        uart_puts(\" not together \"); uart_putdec(alone); uart_puts(\"\\n\");\n    }\n    g_apart = false;\n}\nvoid test_proc_ttbr0_swap_smoke(void) {\n    ttbr0_probe();\n"
+],
+[
+"    while (!ttbr0_test_both() && timer_now_ns() < until) sched();\n    exits(ttbr0_test_both() ? \"ok\" : \"alone\");\n",
+"    while (!g_apart && !ttbr0_test_both() && timer_now_ns() < until) sched();\n    exits(g_apart || ttbr0_test_both() ? \"ok\" : \"alone\");\n"
+]
+],
+"proc.ttbr0_swap_smoke"
+],
+"m_roots_b": [
+"kernel/test/test_proc_pgtable.c",
+[
+[
+"static bool ttbr0_test_both(void) { return",
+"static volatile bool g_apart;\nstatic bool ttbr0_test_both(void) { return"
+],
+[
+"void test_proc_ttbr0_swap_smoke(void) {\n",
+"static void ttbr0_probe(void) {\n    for (u32 mode = 0; mode < 2u; mode++) {\n        u32 roots = 0, asids = 0, alone = 0, n = 0;\n        const u64 from = timer_now_ns();\n        for (; n < 1000u && timer_now_ns() - from < 20000000000ull; n++) {\n            int s0 = -1, s1 = -1;\n            g_ttbr0_test_there = 0;\n            g_apart = mode == 1u;\n            if (rfork(RFPROC, ttbr0_swap_child, (void *)(uintptr_t)0) <= 0) break;\n            while (g_apart && g_ttbr0_test_there == 0u) sched();\n            for (const u64 a = timer_now_ns(); g_apart && timer_now_ns() - a < 1000000ull; ) sched();\n            if (rfork(RFPROC, ttbr0_swap_child, (void *)(uintptr_t)1) <= 0) break;\n            (void)wait_pid(&s0); (void)wait_pid(&s1);\n            roots += g_ttbr0_test_pgtable[0] == g_ttbr0_test_pgtable[1];\n            asids += (g_ttbr0_test_ttbr0[0] >> 48) == (g_ttbr0_test_ttbr0[1] >> 48);\n            alone += s0 != 0 || s1 != 0;\n        }\n        uart_puts(mode ? \"\\n[measure] roots APART pairs \" : \"\\n[measure] roots TOGETHER pairs \"); uart_putdec(n);\n        uart_puts(\" same root \"); uart_putdec(roots); uart_puts(\" same asid \"); uart_putdec(asids);\n        uart_puts(\" not together \"); uart_putdec(alone); uart_puts(\"\\n\");\n    }\n    g_apart = false;\n}\nvoid test_proc_ttbr0_swap_smoke(void) {\n    ttbr0_probe();\n"
+],
+[
+"    while (!ttbr0_test_both() && timer_now_ns() < until) sched();\n    exits(ttbr0_test_both() ? \"ok\" : \"alone\");\n",
+"    while (!g_apart && !ttbr0_test_both() && timer_now_ns() < until) sched();\n    exits(g_apart || ttbr0_test_both() ? \"ok\" : \"alone\");\n"
+]
+],
+"proc.ttbr0_swap_smoke"
+],
+"m_two_let_go": [
+"kernel/test/test_fork_copy.c",
+[
+[
+"    if (at || current_thread() != g_fc.peer || g_fc_let) return;\n    g_fc_let = true;\n",
+"    if (at || g_fc_let) return;\n    if (current_thread() == g_fc.peer) for (const u64 a = timer_now_ns(); timer_now_ns() - a < 5000000ull; ) sched();\n    g_fc_let = fc_leaves(as);\n"
+]
+],
+"fork_copy.looks_again_at_what_leaves (an extinction)"
+],
+"g_hold_wakes": [
+"kernel/addrspace.c",
+[
+[
+"static void copy_hold_ends(struct AddrSpace *as) {\n",
+"static void turn_call(struct AddrSpace *as);\nstatic void copy_hold_ends(struct AddrSpace *as) {\n"
+],
+[
+"    as->copy_holds--;\n}\n",
+"    if (--as->copy_holds == 0 && !as->copying) turn_call(as);\n}\n"
+],
+[
+"static int turn_called(",
+"static void turn_call(struct AddrSpace *as) {\n    if (!as->copy_turns) return;\n    as->copy_turns->called = true;\n    wakeup(&as->copy_turns->r);\n}\nstatic int turn_called("
+]
+],
+"fork_copy.waits_for_who_holds, fork_copy.a_store_among_forks"
+],
+"m_roots_c": [
+"kernel/test/test_proc_pgtable.c",
+[
+[
+"static bool ttbr0_test_both(void) { return",
+"static volatile bool g_apart;\nstatic bool ttbr0_test_both(void) { return"
+],
+[
+"void test_proc_ttbr0_swap_smoke(void) {\n",
+"static void ttbr0_probe(void) {\n    for (u32 mode = 0; mode < 2u; mode++) {\n        u32 roots = 0, asids = 0, alone = 0, n = 0;\n        const u64 from = timer_now_ns();\n        for (; n < 1000u && timer_now_ns() - from < 20000000000ull; n++) {\n            int s0 = -1, s1 = -1;\n            g_ttbr0_test_there = 0;\n            g_apart = mode == 1u;\n            if (rfork(RFPROC, ttbr0_swap_child, (void *)(uintptr_t)0) <= 0) break;\n            while (g_apart && g_ttbr0_test_there == 0u) sched();\n            for (const u64 a = timer_now_ns(); g_apart && timer_now_ns() - a < 1000000ull; ) sched();\n            if (rfork(RFPROC, ttbr0_swap_child, (void *)(uintptr_t)1) <= 0) break;\n            (void)wait_pid(&s0); (void)wait_pid(&s1);\n            roots += g_ttbr0_test_pgtable[0] == g_ttbr0_test_pgtable[1];\n            asids += (g_ttbr0_test_ttbr0[0] >> 48) == (g_ttbr0_test_ttbr0[1] >> 48);\n            alone += s0 != 0 || s1 != 0;\n        }\n        uart_puts(mode ? \"\\n[measure] roots APART pairs \" : \"\\n[measure] roots TOGETHER pairs \"); uart_putdec(n);\n        uart_puts(\" same root \"); uart_putdec(roots); uart_puts(\" same asid \"); uart_putdec(asids);\n        uart_puts(\" not together \"); uart_putdec(alone); uart_puts(\"\\n\");\n    }\n    g_apart = false;\n}\nvoid test_proc_ttbr0_swap_smoke(void) {\n    ttbr0_probe();\n"
+],
+[
+"    while (!ttbr0_test_both() && timer_now_ns() < until) sched();\n    exits(ttbr0_test_both() ? \"ok\" : \"alone\");\n",
+"    while (!g_apart && !ttbr0_test_both() && timer_now_ns() < until) sched();\n    exits(g_apart || ttbr0_test_both() ? \"ok\" : \"alone\");\n"
+]
+],
+"proc.ttbr0_swap_smoke"
+],
+"m_roots_d": [
+"kernel/test/test_proc_pgtable.c",
+[
+[
+"static bool ttbr0_test_both(void) { return",
+"static volatile bool g_apart;\nstatic bool ttbr0_test_both(void) { return"
+],
+[
+"void test_proc_ttbr0_swap_smoke(void) {\n",
+"static void ttbr0_probe(void) {\n    for (u32 mode = 0; mode < 2u; mode++) {\n        u32 roots = 0, asids = 0, alone = 0, n = 0;\n        const u64 from = timer_now_ns();\n        for (; n < 1000u && timer_now_ns() - from < 20000000000ull; n++) {\n            int s0 = -1, s1 = -1;\n            g_ttbr0_test_there = 0;\n            g_apart = mode == 1u;\n            if (rfork(RFPROC, ttbr0_swap_child, (void *)(uintptr_t)0) <= 0) break;\n            while (g_apart && g_ttbr0_test_there == 0u) sched();\n            for (const u64 a = timer_now_ns(); g_apart && timer_now_ns() - a < 1000000ull; ) sched();\n            if (rfork(RFPROC, ttbr0_swap_child, (void *)(uintptr_t)1) <= 0) break;\n            (void)wait_pid(&s0); (void)wait_pid(&s1);\n            roots += g_ttbr0_test_pgtable[0] == g_ttbr0_test_pgtable[1];\n            asids += (g_ttbr0_test_ttbr0[0] >> 48) == (g_ttbr0_test_ttbr0[1] >> 48);\n            alone += s0 != 0 || s1 != 0;\n        }\n        uart_puts(mode ? \"\\n[measure] roots APART pairs \" : \"\\n[measure] roots TOGETHER pairs \"); uart_putdec(n);\n        uart_puts(\" same root \"); uart_putdec(roots); uart_puts(\" same asid \"); uart_putdec(asids);\n        uart_puts(\" not together \"); uart_putdec(alone); uart_puts(\"\\n\");\n    }\n    g_apart = false;\n}\nvoid test_proc_ttbr0_swap_smoke(void) {\n    ttbr0_probe();\n"
+],
+[
+"    while (!ttbr0_test_both() && timer_now_ns() < until) sched();\n    exits(ttbr0_test_both() ? \"ok\" : \"alone\");\n",
+"    while (!g_apart && !ttbr0_test_both() && timer_now_ns() < until) sched();\n    exits(g_apart || ttbr0_test_both() ? \"ok\" : \"alone\");\n"
+]
+],
+"proc.ttbr0_swap_smoke"
+],
+"g_leaving_looked_once": [
+"kernel/addrspace.c",
+[
+[
+"    bool lives = true;\n    rendez_init(&me->r);\n",
+"    bool lives = true, looked = false;\n    rendez_init(&me->r);\n"
+],
+[
+"        if (burrow_leaving_finish(as)) {\n            spin_lock(&as->lock);\n",
+"        const bool once = !looked;\n        looked = true;\n        if (once && burrow_leaving_finish(as)) {\n            spin_lock(&as->lock);\n"
+]
+],
+"fork_copy.looks_again_at_what_leaves"
+],
+"g_first_is_silent": [
+"kernel/addrspace.c",
+[
+[
+"        if (now < until) {\n            lives = turn_sleep(as, me, until);\n",
+"        if (now < until) {\n            lives = turn_sleep(as, me, 0);\n"
+]
+],
+"fork_copy.waits_for_who_holds"
+]
+}
