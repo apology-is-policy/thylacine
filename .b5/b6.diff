@@ -275,6 +275,34 @@ index d58ae27..940fe8e 100644
      "${WEBKIT_DIR}/UIProcess/API/C/playstation"
      "${WEBKIT_DIR}/UIProcess/API/playstation"
      "${WEBKIT_DIR}/UIProcess/CoordinatedGraphics"
+diff --git a/Source/WebKit/Shared/AuxiliaryProcess.h b/Source/WebKit/Shared/AuxiliaryProcess.h
+index 637e3d9..597df50 100644
+--- a/Source/WebKit/Shared/AuxiliaryProcess.h
++++ b/Source/WebKit/Shared/AuxiliaryProcess.h
+@@ -89,6 +89,9 @@ public:
+     }
+ 
+     void mainThreadPing(CompletionHandler<void()>&&);
++#if PLATFORM(THYLACINE)
++    void hasReceived(CompletionHandler<void()>&& reply) { reply(); }
++#endif
+     void setProcessSuppressionEnabled(bool);
+ 
+ #if PLATFORM(COCOA)
+diff --git a/Source/WebKit/Shared/AuxiliaryProcess.messages.in b/Source/WebKit/Shared/AuxiliaryProcess.messages.in
+index e66188b..9eb0459 100644
+--- a/Source/WebKit/Shared/AuxiliaryProcess.messages.in
++++ b/Source/WebKit/Shared/AuxiliaryProcess.messages.in
+@@ -30,6 +30,9 @@ messages -> AuxiliaryProcess WantsDispatchMessage {
+     SetProcessSuppressionEnabled(bool flag)
+ 
+     MainThreadPing() -> ()
++#if PLATFORM(THYLACINE)
++    HasReceived() -> () AllowedWhenWaitingForSyncReply
++#endif
+ 
+ #if ENABLE(CFPREFS_DIRECT_MODE)
+     [DeferSendingIfSuspendedWithCoalescingKeys=(domain, key)] PreferenceDidUpdate(String domain, String key, std::optional<String> encodedValue)
 diff --git a/Source/WebKit/Shared/NetworkProcessConnectionParameters.h b/Source/WebKit/Shared/NetworkProcessConnectionParameters.h
 index 054cc8f..cd608d0 100644
 --- a/Source/WebKit/Shared/NetworkProcessConnectionParameters.h
@@ -1363,10 +1391,10 @@ index 076d3c4..7357c69 100644
  #if USE(LIBWPE)
 diff --git b/Source/WebKit/UIProcess/thylacine/LocalFileReader.cpp b/Source/WebKit/UIProcess/thylacine/LocalFileReader.cpp
 new file mode 100644
-index 0000000..2f7c875
+index 0000000..0ae0783
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/thylacine/LocalFileReader.cpp
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,156 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -1395,6 +1423,7 @@ index 0000000..2f7c875
 +#include "config.h"
 +#include "LocalFileReader.h"
 +
++#include "AuxiliaryProcessMessages.h"
 +#include "WebErrors.h"
 +#include "WebPageProxy.h"
 +#include "WebProcessProxy.h"
@@ -1482,11 +1511,41 @@ index 0000000..2f7c875
 +        return;
 +    }
 +
++    m_questions.append({ task, WTF::move(path) });
++    readNext();
++}
++
++void LocalFileReader::platformStopTask(WebPageProxy&, WebURLSchemeTask& task)
++{
++    m_questions.removeAllMatching([&](auto& question) {
++        return question.task.ptr() == &task;
++    });
++}
++
++void LocalFileReader::readNext()
++{
++    static constexpr size_t mostUnderWay = 16 * MB;
++    if (m_isReading || m_questions.isEmpty() || m_underWay > mostUnderWay)
++        return;
++
++    m_isReading = true;
++    auto [task, path] = m_questions.takeFirst();
 +    static NeverDestroyed<Ref<WorkQueue>> queue { WorkQueue::create("WebKit: local files"_s) };
-+    queue.get()->dispatch([task = Ref { task }, path = WTF::move(path).isolatedCopy()] mutable {
++    queue.get()->dispatch([protectedThis = Ref { *this }, task = WTF::move(task), path = WTF::move(path).isolatedCopy()] mutable {
 +        auto content = readRegularFile(path);
-+        RunLoop::mainSingleton().dispatch([task = WTF::move(task), path = WTF::move(path).isolatedCopy(), content = WTF::move(content)] mutable {
++        RunLoop::mainSingleton().dispatch([protectedThis = WTF::move(protectedThis), task = WTF::move(task), path = WTF::move(path).isolatedCopy(), content = WTF::move(content)] mutable {
++            auto length = content ? content->size() : 0;
++            Ref process = task->process();
 +            answer(task, path, WTF::move(content));
++            protectedThis->m_isReading = false;
++            protectedThis->m_underWay += length;
++            // It answers this one after it has received what was sent before, also while it waits for a file itself, and when it is gone the
++            // answer comes from here.
++            process->sendWithAsyncReply(Messages::AuxiliaryProcess::HasReceived(), [protectedThis, length] {
++                protectedThis->m_underWay -= length;
++                protectedThis->readNext();
++            }, 0, IPC::SendOption::DispatchMessageEvenWhenWaitingForSyncReply);
++            protectedThis->readNext();
 +        });
 +    });
 +}
@@ -1494,10 +1553,10 @@ index 0000000..2f7c875
 +} // namespace WebKit
 diff --git b/Source/WebKit/UIProcess/thylacine/LocalFileReader.h b/Source/WebKit/UIProcess/thylacine/LocalFileReader.h
 new file mode 100644
-index 0000000..1eeb23f
+index 0000000..25a02af
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/thylacine/LocalFileReader.h
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,56 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -1526,6 +1585,8 @@ index 0000000..1eeb23f
 +#pragma once
 +
 +#include "WebURLSchemeHandler.h"
++#include <wtf/Deque.h>
++#include <wtf/text/WTFString.h>
 +
 +namespace WebKit {
 +
@@ -1538,7 +1599,17 @@ index 0000000..1eeb23f
 +    LocalFileReader() = default;
 +
 +    void platformStartTask(WebPageProxy&, WebURLSchemeTask&) final;
-+    void platformStopTask(WebPageProxy&, WebURLSchemeTask&) final { }
++    void platformStopTask(WebPageProxy&, WebURLSchemeTask&) final;
++    void readNext();
++
++    struct Question {
++        Ref<WebURLSchemeTask> task;
++        String path;
++    };
++    Deque<Question> m_questions;
++    // What was sent and not received yet, in bytes. A page's process that asks and never looks at an answer would fill the memory otherwise.
++    size_t m_underWay { 0 };
++    bool m_isReading { false };
 +};
 +
 +} // namespace WebKit

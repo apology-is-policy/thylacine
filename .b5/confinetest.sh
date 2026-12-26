@@ -87,6 +87,22 @@ const loaded = (name, from) => new Promise((done, fail) => {
 PAGE
 "$b" "file://$d/files/looks.html" looks.png 320 240 60 > looks.out 2>&1
 t=$(title looks.out); [ "$t" = '{"fetch":"refused","xhr":"refused","frame":"refused","shown":"read","pixels":"refused"}' ]; say $? "a local page shows what is beside it and cannot look into it: $t"
+# One that asks for 240 MB at once and is busy: they wait where they lie.
+{ printf 'window.count = (window.count ?? 0) + 1; //'; head -c 4000000 /dev/zero | tr '\0' x; } > files/big.js
+cat > files/flood.html <<'PAGE'
+<!DOCTYPE html><title>...</title><script>
+const from = performance.now(), all = [];
+for (let i = 0; i < 60; ++i) {
+    const script = document.createElement('script');
+    script.src = 'big.js?' + i; all.push(new Promise((done) => { script.onload = script.onerror = done; })); document.head.append(script); }
+while (performance.now() < from + 4000) { }
+Promise.all(all).then(() => document.title = `read ${window.count}`);
+</script>
+PAGE
+shared() { awk '/^Shmem:/ { print int($2 / 1024) }' /proc/meminfo; }
+before=$(shared); most=0; "$b" "file://$d/files/flood.html" flood.png 320 240 60 > flood.out 2>&1 & page=$!
+while kill -0 "$page" 2> /dev/null; do n=$(($(shared) - before)); [ "$n" -gt "$most" ] && most=$n; sleep .1; done; wait "$page"; page=
+t=$(title flood.out); [ "$t" = "read 60" ] && [ "$most" -ge 4 ] && [ "$most" -lt 100 ]; say $? "a busy page's 240 MB are not all in memory at once: $most MB, $t"
 # The one that reads them for it ends, and another takes its place.
 "$b" "file://$d/files/files.html?after=5000&outside=file://$d/outside/outside.js" again.png 320 240 60 > again.out 2>&1 & page=$!
 for _ in $(seq 100); do grep -q 'it goes on' again.out && break; sleep .1; done
