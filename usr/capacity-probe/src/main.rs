@@ -38,7 +38,7 @@ use libthyla_rs::process::{Child, Command, Stdio};
 use libthyla_rs::time::{sleep, Duration};
 use libthyla_rs::{
     t_account, t_account_child, t_account_query, t_account_query_of, t_account_set_limits,
-    t_burrow_attach, t_burrow_detach, t_burrow_protect, t_burrow_reserve, t_close, t_execve,
+    t_burrow_attach, t_burrow_attach_lazy, t_burrow_detach, t_burrow_protect, t_burrow_reserve, t_close, t_execve,
     t_getpid, t_handle_flags_get, t_handle_flags_set, t_open, t_pipe, t_poll, t_putstr, t_read,
     t_spawn_full_argv, t_voucher_create, t_wait_pid_for, t_write, TPollFd, TSpawnArgs,
     TSpawnExtAccount, T_BURROW_PROT_READ, T_BURROW_PROT_WRITE, T_ORDWR, T_OREAD, T_POLLIN,
@@ -644,40 +644,50 @@ fn set_room(h: u32, made: u64, line: &[u8]) -> bool {
     true
 }
 
-// What the machine has left for programs from now on, by a line `free N`: N MiB, the rest being
-// held here, and `free all` for all of it. Memory is taken whole at each attach, so where there is
-// none this is refused and not ended.
-fn leave_free(held: &mut alloc::vec::Vec<(u64, u64)>, line: &[u8]) -> bool {
+// What the machine has left for programs from now on, by a line `free N`: N MiB and less than one
+// more, the rest being held here, and `free all` for all of it. It is taken a page at a time, so it
+// does not matter in what blocks it is free, and never more than half of what is still to take:
+// a table or a node of the map comes with some of the pages, and a page there is none for ends the
+// program that touches it.
+fn leave_free(held: &mut Option<(u64, u64)>, line: &[u8]) -> bool {
     let least = match line.strip_prefix(b"free ") {
-        Some(b"all") => u64::MAX,
+        Some(b"all") => None,
         Some(n) => match parse_num(n).and_then(|n| n.checked_mul(MIB)) {
-            Some(n) => n,
+            Some(n) => Some(n),
             None => return false,
         },
         None => return false,
     };
-    for (va, len) in held.drain(..) {
+    if let Some((va, len)) = held.take() {
         if unsafe { t_burrow_detach(va, len) } != 0 {
             return false;
         }
     }
     let mut q = AccountQuery::default();
-    let mut piece = 16 * MIB;
-    loop {
-        if t_account_query(&mut q) != 0 {
+    if t_account_query(&mut q) != 0 {
+        return false;
+    }
+    if let Some(least) = least {
+        let len = q.headroom & !(PAGE - 1);
+        let va = unsafe { t_burrow_attach_lazy(len) };
+        if va <= 0 {
             return false;
         }
-        while piece > q.headroom.saturating_sub(least) {
-            piece /= 2;
-        }
-        if piece < MIB {
-            break;
-        }
-        let va = unsafe { t_burrow_attach(piece) };
-        if va > 0 {
-            held.push((va as u64, piece));
-        } else {
-            piece /= 2; // no block of that size
+        let va = va as u64;
+        *held = Some((va, len));
+        let mut at = va;
+        while q.headroom >= least.saturating_add(MIB) {
+            let step = ((q.headroom - least) / 2).min(MIB) & !(PAGE - 1);
+            for _ in 0..step / PAGE {
+                if at == va + len {
+                    return false;
+                }
+                unsafe { write_volatile(at as *mut u64, PATTERN) };
+                at += PAGE;
+            }
+            if t_account_query(&mut q) != 0 {
+                return false;
+            }
         }
     }
     t_putstr(&alloc::format!(
@@ -689,10 +699,55 @@ fn leave_free(held: &mut alloc::vec::Vec<(u64, u64)>, line: &[u8]) -> bool {
     true
 }
 
+// The line `blocks`: how much of what the machine has left can be had in blocks of 2 MiB and more,
+// which is what pixels are made of. All but the last 32 MiB is asked for, and given back at once.
+fn say_blocks() -> bool {
+    const KEPT: u64 = 32 * MIB;
+    let mut q = AccountQuery::default();
+    let mut buf = [0u8; 1024];
+    let Some(n) = read_path(b"/ctl/memory", &mut buf) else { return false };
+    let Some(free) = field(&buf[..n], b"free:") else { return false };
+    let mut had = alloc::vec::Vec::new();
+    let mut piece = 16 * MIB;
+    let mut left = None;
+    loop {
+        if t_account_query(&mut q) != 0 {
+            return false;
+        }
+        left.get_or_insert(q.headroom);
+        while piece > q.headroom.saturating_sub(KEPT) {
+            piece /= 2;
+        }
+        if piece < 2 * MIB {
+            break;
+        }
+        let va = unsafe { t_burrow_attach(piece) };
+        if va > 0 {
+            had.push((va as u64, piece));
+        } else {
+            piece /= 2; // no block of that size
+        }
+    }
+    let sum: u64 = had.iter().map(|h| h.1).sum();
+    for (va, len) in had {
+        if unsafe { t_burrow_detach(va, len) } != 0 {
+            return false;
+        }
+    }
+    t_putstr(&alloc::format!(
+        "capacity-probe: under blocks: {} KiB in blocks of 2 MiB, {} KiB left, {} free\n",
+        sum >> 10,
+        left.unwrap_or(0) >> 10,
+        free * PAGE >> 10
+    ));
+    true
+}
+
 // `capacity-probe under <program> [argument...]`: runs it in an account of its own, whose limit
 // comes by lines on this program's input. A scenario narrows a whole session with it. The line
 // `window` opens one of this program's own, whose pixels are on no account below, and `no window`
-// closes it. What `free` holds is on no account below either. `footprint` says what the account takes.
+// closes it. What `free` holds is on no account below either. `footprint` says what the account takes,
+// `blocks` in what blocks the machine's memory is free.
 fn under_mode<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> i64 {
     let mut made = 0u64;
     let h = t_account_child(ACCOUNT_SELF, 0, &mut made);
@@ -717,7 +772,7 @@ fn under_mode<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> i64 {
     };
     let mut line = alloc::vec::Vec::new();
     let mut window = None;
-    let mut held = alloc::vec::Vec::new();
+    let mut held = None;
     let mut input = true;
     let mut most = 0u64;
     loop {
@@ -755,6 +810,7 @@ fn under_mode<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> i64 {
                     }
                     b"no window" => window.take().is_some(),
                     b"footprint" => say_footprint(h, made, &mut most),
+                    b"blocks" => say_blocks(),
                     other => set_room(h, made, other) || leave_free(&mut held, other),
                 };
                 if !done {

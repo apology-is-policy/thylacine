@@ -21,7 +21,7 @@ hazards: []
 abis: []
 design: ["docs/TAPESTRY.md"]
 created: 2026-08-04
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## The re-attach's pace (December 15, M86 d)
 
@@ -72,7 +72,9 @@ would have the kernel end the session at the next page it touches.
 
 `relief::Relief` (when to ask again for what was refused) and `offers::answer` (what an answer to an offer comes to) are halcyond's
 session's too, which has a pane for each tile ([[sub-halcyond]] says how it uses them). They came from there and are pure.
-Host tests: `relief::tests`, `offers::tests`, `window::tests`. `Window` itself has not run in a guest yet.
+Host tests: `relief::tests`, `offers::tests`, `window::tests`. `Window` itself ran as `gallery`'s in
+`ls-halcyon-under-pressure.exp` on the Pi (2026-12-26): its pixels are given back while it is hidden, and it has them again
+under a limit, once there is room.
 
 ## Compositor gone, and the re-attach (December 15, vote M98)
 

@@ -19,7 +19,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md"]
 created: 2026-09-23
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -237,9 +237,12 @@ control -- a fresh reserve lands at the first base again -- is unchanged.
 lines on its own input, which has to be a terminal: ut gives a program that it runs from the console an input that has
 ended, so the scenarios start it as `ptyhost /bin/capacity-probe under ...`. `room N` sets the allocation class's limit
 N MiB above what is taken now, `room -N` below it, `room all` lifts it. `window` opens a window of the probe's own, whose pixels are on no account below, and `no window`
-closes it. `free N` leaves the machine's pool N MiB: the probe gives back what it held and attaches blocks of 16 MiB
-and less, each committed whole, until the headroom of its own account, which has no limit, is less than 1 MiB above
-that. It says what is left and the pressure level; `free all` gives everything back. `footprint` says what the account
+closes it. `free N` leaves the machine's pool N MiB and less than one more: the probe gives back what it held, reserves as much as
+the headroom of its own account, which has no limit, and touches it a page at a time, never more than half of what is
+still to take before it looks again. So it does not matter in what blocks the memory is free (S29-539: it took blocks of
+1 MiB and more until 2026-12-26, and after a whole boot 208 MiB were left that had none). It says what is left and the
+pressure level; `free all` gives everything back. `blocks` says how much of what is left can be had in blocks of 2 MiB
+and more, which pixels are made of; it asks for all but 32 MiB and gives it back at once. `footprint` says what the account
 has taken, what that was at most since the last such line, looked at each tenth of a second, and what `/ctl/memory`
 has free in the whole machine. It ends with the program, and says
 the status it passes on. It is the one way to narrow a whole session, whose own account only login can limit; `ls-halcyon-relief.exp`,

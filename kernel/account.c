@@ -559,8 +559,9 @@ void account_admit_hook_for_test(struct MemoryAccount *a, void (*fn)(struct Memo
 // Between a look that found no limit and its charge, once.
 static void admit_test_window(struct MemoryAccount *a) {
     struct MemoryAccount *want = a;
-    if (a && __atomic_compare_exchange_n(&g_admit_hook_a, &want, NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-        __atomic_load_n(&g_admit_hook, __ATOMIC_RELAXED)(a);
+    if (!a || !__atomic_compare_exchange_n(&g_admit_hook_a, &want, NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+    void (*fn)(struct MemoryAccount *) = __atomic_load_n(&g_admit_hook, __ATOMIC_RELAXED);
+    fn(a);
 }
 #else
 static inline void admit_test_window(const struct MemoryAccount *a) { (void)a; }
