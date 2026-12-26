@@ -1595,18 +1595,19 @@ The session lays in 2 MiB at the start and looks at the ballast once in each tur
 
 Each terminal has a process between its program and the session (`kaua-term`), and it was the first to be refused at a
 limit: what it holds is bounded, but it was had when the program printed for the first time (S29-619). A
-ballast is not for it. Pages that a ballast gives back are anybody's, and there is nothing it could give up for them later. So it takes what it needs before its program
-is started: 64 KiB of stack, its variables, its own program read once, the stack of the thread that listens, and a rehearsal. A
-terminal of the same size prints, to nobody, the output that takes the most memory: every cell changed, two full batches
-of scrolled rows, the alt screen, bells. The heap keeps what that took. Lists of cells so long that the heap would give them back
-to the system, 256 KiB and more, are kept and used again. After that no output needs another page; a host test
-counts what the heap asks of the system and expects nothing.
+ballast is not for it. Pages that a ballast gives back are anybody's, and there is nothing it could give up for them later. So
+its memory is fixed, and it takes it before its program is started: the buffers that its size decides, each by a reservation that can be
+refused, 64 KiB of stack, its variables, its own program read once, and the stack of the thread that listens. What a program prints is
+encoded from the screen straight into the buffer that is written, so no output needs another page; a host test counts what the heap
+asks of the system and expects nothing.
 
-It looks for the room first. Without it the terminal starts all the same, says so, and ends if it is refused, as before.
+When a part is refused the terminal starts all the same, says so, and ends if it is refused more, as before.
+
+A larger size needs larger buffers. They are taken before the terminal and its programs hear of the size. While they are refused the
+terminal keeps the size it has, and tries again every half second. A smaller size needs nothing.
 
 ### What this does not cover
 
-- A terminal that is made larger at the limit needs memory for the larger screen, and its host ends if it is refused (S29-620).
 - The shell in a terminal and what it starts: a command that finds no memory fails or ends.
 - Two refusals within one turn of the loop that together need more than the ballast. The allocation that cannot fail then ends
   the session, as before.

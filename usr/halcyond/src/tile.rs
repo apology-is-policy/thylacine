@@ -4559,10 +4559,8 @@ mod tests {
     // The producer's side of a resize, as kaua-term's apply_resize does it:
     // the vt re-cut, the rows it pushed off the top, the ack, the repaint.
     fn seam_resized(p: &mut kaua_term::Producer, v: &mut vt::Vt, cols: usize, rows: usize) -> Vec<Record> {
-        v.resize(cols, rows);
         let mut out = Vec::new();
-        p.drain_pending(v, &mut out);
-        p.resized(v, &mut out);
+        p.resize(v, cols, rows, &mut |b| out.extend(kaua_term::records(b)));
         out
     }
 

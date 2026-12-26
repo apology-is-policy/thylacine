@@ -322,11 +322,11 @@ the lock only to count the block.
 A program at its limit can still end by a touch: its stack goes deeper, or a page of its own code runs for
 the first time. `memory` has that memory before it is needed (2026-12-26, S29-518). `commit_stack(below)` commits
 the pages from the stack pointer down, not past the stack's end, and is false on any stack but the initial
-thread's. `commit_data()` commits `.data` and `.bss` (`data_len()` bytes), which the kernel gives page by page as well. `read_image()` reads each page of `.text` and `.rodata` once: a file's mapping cannot be committed, but a page
-that a running program maps is not taken back. The reads are touches like any other, so the caller looks first whether the
-account has room for `image_len()` bytes. The bounds are symbols that `usr/scripts/aarch64-userspace.ld` provides
-to a program that asks for them. `have_own(stack, beside)` does all three, if the account has room for them and for `beside` bytes more, which the caller is
-about to take; `room()` is that figure, of `CLASS_ALLOC`, and 0 when the account cannot be asked. Halcyon's session calls it ([[sub-halcyond]]), and so does the
+thread's. `commit_data()` commits `.data` and `.bss` (`data_len()` bytes), which the kernel gives page by page as well. `read_image()` has each page of `.text` and `.rodata` read once: a file's mapping cannot be committed, but a page
+that a running program maps is not taken back. The kernel does the reading, by a futex wait that is over at once: a page that is refused
+is `EFAULT` there and false here, where the program's own touch would end it. The bounds are symbols that `usr/scripts/aarch64-userspace.ld` provides
+to a program that asks for them. `have_own(stack, beside)` does all three, if the account has room for them and for `beside` bytes more, and is false
+when a part is refused; `room()` is that figure, of `CLASS_ALLOC`, and 0 when the account cannot be asked. Halcyon's session calls it ([[sub-halcyond]]), and so does the
 host of each terminal ([[sub-kaua-term]]). A `service_worker` has its whole stack, 128 KiB,
 committed when it is made, or is not made.
 

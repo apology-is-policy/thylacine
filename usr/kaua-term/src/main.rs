@@ -45,7 +45,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use kaua_term::cmdline;
 use kaua_term::wire::{encode_record, parse_input, FrameDecoder, Input};
-use kaua_term::{encode_key, rehearsal_bytes, rehearsed, ship, Control, Producer, Record, READ_BYTES};
+use kaua_term::{encode_key, terminal, Control, Producer, Record, Room, READ_BYTES};
 use ptyhold::typed::{Offer, Typed, Wait};
 use ptyhold::{set_winsize, Master};
 use vt::Vt;
@@ -82,6 +82,8 @@ const UP_FD: i64 = 1;
 const PUMP_STACK: u64 = 64 * 1024;
 /// How much deeper this thread's calls may go: its frames, and those of a panic that says why.
 const STACK_AHEAD: usize = 64 * 1024;
+/// A size that there was no memory for is tried again so often.
+const RETRY_MS: u32 = 500;
 
 // A blocking (parking) mutex, the 3-state futex pattern: 0 = free, 1 = held with
 // no waiters, 2 = held with possible waiters. It keeps the two threads' frames on
@@ -113,6 +115,15 @@ impl WriteLock {
     }
 }
 
+/// Posted by the input thread for the output thread, which owns the vt.
+#[derive(Default)]
+struct Resize {
+    /// Columns and rows.
+    to: Option<(u16, u16)>,
+    /// The memory for that size, if the terminal has not enough.
+    room: Option<Room>,
+}
+
 // The state the two threads share. mfd + n are immutable after mint; the two
 // atomics + the write lock are the only mutable cross-thread state (file header).
 struct Shared {
@@ -122,8 +133,9 @@ struct Shared {
     /// down channel goes (halcyond's teardown, or halcyond's own death).
     app_pid: i64,
     app_cursor: AtomicBool,
-    // (cols << 16) | rows, or 0 for "no pending resize".
-    pending_resize: AtomicU32,
+    resize: Mutex<Resize>,
+    // What the terminal's memory is enough for at first: cells and rows.
+    room_for: (usize, usize),
     // HALCYON-INSTRUMENT 9.4 (I-7): a live theme change posted by the input
     // thread; applied by the output thread (which owns the vt). 18 colours
     // (bg, fg, the ANSI sixteen) + a flag, so a whole Palette crosses without
@@ -205,10 +217,6 @@ fn write_up(sh: &Shared, buf: &[u8]) {
     sh.up_write.unlock();
 }
 
-fn emit(sh: &Shared, recs: &[Record], out: &mut Vec<u8>) {
-    ship(recs, out, &mut |b| write_up(sh, b));
-}
-
 fn announce_binding(sh: &Shared, id: u64) {
     let mut frame = Vec::new();
     encode_record(&Record::Control(Control::TerminalBinding(id)), &mut frame);
@@ -236,35 +244,53 @@ fn rebind(sh: &Shared) {
     }
 }
 
-/// Apply a posted resize to the vt + producer and emit the full redraw.
-fn apply_resize(
-    sh: &Shared,
-    vt: &mut Vt,
-    prod: &mut Producer,
-    recs: &mut Vec<Record>,
-    out: &mut Vec<u8>,
-) {
-    let packed = sh.pending_resize.swap(0, Ordering::Relaxed);
-    if packed != 0 {
-        vt.resize((packed >> 16) as usize, (packed & 0xffff) as usize);
-        recs.clear();
-        // A shrink pushes the rows that left the top into the vt's pending
-        // boundaries: drain them through the producer FIRST (rows only -- a
-        // diff here would run against the old-geometry shadow), so the
-        // history precedes the resized screen on the wire in this same emit
-        // (a quiet app would otherwise never surface them). Then the ack and
-        // the full diff: halcyond settles its own reflow's guess on them.
-        prod.drain_pending(vt, recs);
-        prod.resized(vt, recs);
-        emit(sh, recs, out);
-        prod.take_back(recs);
+/// Apply a posted resize to the vt + producer and emit the full redraw: the rows a shrink pushes off
+/// the top, then the ack and the screen, all now (a quiet app would otherwise never surface them).
+/// halcyond settles its own reflow's guess on them.
+fn apply_resize(sh: &Shared, vt: &mut Vt, prod: &mut Producer) {
+    let Resize { to, room } = core::mem::take(&mut *sh.resize.lock());
+    if let Some(room) = room {
+        prod.move_to(vt, room);
     }
+    if let Some((cols, rows)) = to {
+        prod.resize(vt, cols as usize, rows as usize, &mut |b| write_up(sh, b));
+    }
+}
+
+/// The tile has another size. The terminal and its programs hear of it once there is memory for it: until
+/// then they keep the one they have, and halcyond drops what lies outside the tile. False: not yet.
+fn resize_to(sh: &Shared, have: &mut (usize, usize), (cols, rows): (u16, u16)) -> bool {
+    let (cells, lines) = (cols as usize * rows as usize, rows as usize);
+    let mut room = None;
+    if cells > have.0 || lines > have.1 {
+        let need = (cells.max(have.0), lines.max(have.1));
+        room = Room::take(need.0, need.1);
+        if room.is_none() {
+            return false;
+        }
+        *have = need;
+    }
+    {
+        let mut r = sh.resize.lock();
+        r.to = Some((cols, rows));
+        if room.is_some() {
+            // One that the output thread has not fetched is smaller, and freed below.
+            core::mem::swap(&mut r.room, &mut room);
+        }
+    }
+    drop(room);
+    // The output thread is told BEFORE the winsize is set, so the app's SIGWINCH redraw is already
+    // processed at the new size when the output thread wakes on it.
+    if !set_winsize(sh.n, cols, rows) {
+        t_putstr("kaua-term: the tile's size could not be set (ptyfs's fid table is full?): its programs keep the old one\n");
+    }
+    true
 }
 
 /// Apply a posted live theme change (I-7): re-theme the vt in place and
 /// re-emit the changed cells, so the seam's next diff carries the new
 /// colours. The flag is read with Acquire to pair the input thread's Release.
-fn apply_palette(sh: &Shared, vt: &mut Vt, prod: &mut Producer, recs: &mut Vec<Record>, out: &mut Vec<u8>) {
+fn apply_palette(sh: &Shared, vt: &mut Vt, prod: &mut Producer) {
     if sh.palette_pending.swap(false, Ordering::Acquire) {
         let bg = sh.pending_palette[0].load(Ordering::Relaxed);
         let fg = sh.pending_palette[1].load(Ordering::Relaxed);
@@ -273,10 +299,7 @@ fn apply_palette(sh: &Shared, vt: &mut Vt, prod: &mut Producer, recs: &mut Vec<R
             *a = sh.pending_palette[2 + i].load(Ordering::Relaxed);
         }
         vt.set_palette(vt::Palette { bg, fg, ansi });
-        recs.clear();
-        prod.reemit(vt, recs);
-        emit(sh, recs, out);
-        prod.take_back(recs);
+        prod.reemit(vt, &mut |b| write_up(sh, b));
     }
 }
 
@@ -289,9 +312,13 @@ extern "C" fn pump_in(arg: u64) {
     let mut kbuf: Vec<u8> = Vec::new();
     let mut down = PollSet::new();
     down.add_raw(DOWN_FD as i32, PollEvents::READ);
+    let mut have = sh.room_for;
+    // The tile's size, while there is no memory for it.
+    let mut wanted: Option<(u16, u16)> = None;
     'down: loop {
         let wait = sh.typed.lock().wait();
         let heard = match wait {
+            Wait::Idle if wanted.is_some() => down.poll(PollTimeout::Millis(RETRY_MS)).map_or(true, |mut r| r.next().is_some()),
             Wait::Idle => true,
             // An error is the read's to report.
             Wait::Listen(ms) => down.poll(PollTimeout::Millis(ms)).map_or(true, |mut r| r.next().is_some()),
@@ -301,7 +328,10 @@ extern "C" fn pump_in(arg: u64) {
             }
         };
         if !heard {
-            type_in(sh, &[]);
+            if wait != Wait::Idle {
+                type_in(sh, &[]);
+            }
+            wanted = wanted.filter(|&size| !resize_to(sh, &mut have, size));
             continue;
         }
         // SAFETY: SVC wrapper over this thread's own stack buffer.
@@ -332,13 +362,10 @@ extern "C" fn pump_in(arg: u64) {
                         sh.palette_pending.store(true, Ordering::Release);
                     }
                     Ok(Input::Resize { cols, rows }) => {
-                        // Flag the output thread BEFORE setting the winsize, so
-                        // the app's SIGWINCH redraw is already processed at the
-                        // new size when the output thread wakes on it.
-                        sh.pending_resize
-                            .store(((cols as u32) << 16) | rows as u32, Ordering::Relaxed);
-                        if !set_winsize(sh.n, cols, rows) {
-                            t_putstr("kaua-term: the tile's size could not be set (ptyfs's fid table is full?): its programs keep the old one\n");
+                        let waits = wanted.is_some();
+                        wanted = Some((cols, rows)).filter(|&size| !resize_to(sh, &mut have, size));
+                        if wanted.is_some() && !waits {
+                            t_putstr("kaua-term: memory is short: the terminal keeps its size until there is enough for the tile's\n");
                         }
                     }
                     Ok(Input::Rebind) => rebind(sh),
@@ -452,19 +479,19 @@ fn run() -> i64 {
     // Cells are born in the host's palette (HALCYON.md 14.12): the seam ships resolved RGB, so
     // halcyond cannot re-theme downstream -- the tile grid must composite coherently with the
     // transcript beside it.
-    let mut recs: Vec<Record> = Vec::new();
-    let mut out: Vec<u8> = Vec::new();
-    let (c, r) = (cols as usize, rows as usize);
-    let own = memory::have_own(STACK_AHEAD, rehearsal_bytes(c, r) as u64 + PUMP_STACK);
-    let (mut vt, mut prod) = if own {
-        rehearsed(c, r, palette, &mut recs, &mut out)
-    } else {
+    let (c, r) = (cols.max(1) as usize, rows.max(1) as usize);
+    let room = Room::take(c * r, r);
+    let room_for = if room.is_some() { (c * r, r) } else { (0, 0) };
+    // The input thread's stack.
+    let stack = unsafe { t_burrow_attach(PUMP_STACK) };
+    let own = room.is_some()
+        && stack >= 0
+        && unsafe { t_burrow_commit(stack as u64, PUMP_STACK) } == 0
+        && memory::have_own(STACK_AHEAD, 0);
+    if !own {
         t_putstr("kaua-term: memory is short: this terminal ends if it is refused more\n");
-        let mut vt = Vt::with_palette(c, r, palette);
-        vt.set_capture_events(true);
-        let prod = Producer::new(&vt);
-        (vt, prod)
-    };
+    }
+    let (mut vt, mut prod) = terminal(c, r, palette, room);
 
     // Mint the pts, seed its size to the tile, host the app on the slave.
     let master = match Master::mint() {
@@ -504,7 +531,8 @@ fn run() -> i64 {
         n: master.n,
         app_pid: pid as i64,
         app_cursor: AtomicBool::new(false),
-        pending_resize: AtomicU32::new(0),
+        resize: Mutex::new(Resize::default()),
+        room_for,
         palette_pending: AtomicBool::new(false),
         pending_palette: core::array::from_fn(|_| AtomicU32::new(0)),
         typed: Mutex::new(Typed::new()),
@@ -515,11 +543,6 @@ fn run() -> i64 {
 
     // The input thread. A spawn failure degrades to output-only (the tile still
     // renders; it just cannot be typed at) -- reported, not fatal.
-    let stack = unsafe { t_burrow_attach(PUMP_STACK) };
-    if stack >= 0 && own {
-        // Refused, it is had page by page as the thread needs it.
-        let _ = unsafe { t_burrow_commit(stack as u64, PUMP_STACK) };
-    }
     if stack < 0
         || unsafe {
             thread::spawn_raw(
@@ -539,10 +562,10 @@ fn run() -> i64 {
     loop {
         // Apply a pending resize before processing new output, so the CellDiff
         // is computed against the correct geometry.
-        apply_resize(sh, &mut vt, &mut prod, &mut recs, &mut out);
+        apply_resize(sh, &mut vt, &mut prod);
         // Apply a pending theme change too (I-7): a bare palette change emits
         // no master bytes, so this is the only place its redraw ships.
-        apply_palette(sh, &mut vt, &mut prod, &mut recs, &mut out);
+        apply_palette(sh, &mut vt, &mut prod);
         // SAFETY: SVC wrapper over this thread's own stack buffer.
         let n = unsafe { t_read(mfd, buf.as_mut_ptr(), buf.len()) };
         if n <= 0 {
@@ -551,17 +574,9 @@ fn run() -> i64 {
         // The resize is posted while this read is parked, and the bytes it
         // returns are usually the app's SIGWINCH repaint at the NEW size: apply
         // it again here, or that repaint is parsed at the old geometry.
-        apply_resize(sh, &mut vt, &mut prod, &mut recs, &mut out);
-        apply_palette(sh, &mut vt, &mut prod, &mut recs, &mut out);
-        // Each capped ScrollOff is shipped as it lands: the rows one read can
-        // yield are the VT's to decide (a five-byte `ESC [ 36 S` is 36 rows),
-        // so records must leave the heap as they form, not after the chunk.
-        prod.feed_into(
-            &mut vt,
-            &buf[..n as usize],
-            &mut recs,
-            &mut |r: &[Record]| emit(sh, r, &mut out),
-        );
+        apply_resize(sh, &mut vt, &mut prod);
+        apply_palette(sh, &mut vt, &mut prod);
+        prod.feed_into(&mut vt, &buf[..n as usize], &mut |b| write_up(sh, b));
         sh.app_cursor.store(vt.app_cursor(), Ordering::Relaxed);
         // The terminal's own replies (CPR etc.) go back to the app on the master,
         // under the lock so they never interleave with an input-thread key write.
@@ -571,16 +586,14 @@ fn run() -> i64 {
         }
         // The aurora-config OSC channel is not a tile concern; drop it.
         vt.settings_req.clear();
-        emit(sh, &recs, &mut out);
-        prod.take_back(&mut recs);
     }
 
     // Reap the app, forward its exit as a Control record, then tear down (process
     // exit closes the master -> tty:hup inward + unwinds the input thread).
     let code = reap_app(sh).unwrap_or(2);
-    out.clear();
-    encode_record(&Record::Control(Control::Exit(code)), &mut out);
-    write_up(sh, &out);
+    let mut exit = Vec::new();
+    encode_record(&Record::Control(Control::Exit(code)), &mut exit);
+    write_up(sh, &exit);
     unbind(sh);
     let _ = unsafe { t_close(mfd) };
     code as i64

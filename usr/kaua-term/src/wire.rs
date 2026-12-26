@@ -23,16 +23,16 @@ use crate::{Control, Record, ScreenMode};
 /// this is unrecoverable desync -> tear down the tile. Sized to hold a
 /// full-screen CellDiff for a generous tile (a 17-byte entry per cell); the
 /// ring transport (KT-1.4b) may pin it to the registered buffer size.
+pub const MAX_FRAME: usize = 4 * 1024 * 1024;
+
 /// The longest title a record may carry (matches the vt's OSC 0/2 cap).
 pub const MAX_TITLE: usize = 256;
 
-pub const MAX_FRAME: usize = 4 * 1024 * 1024;
-
-// One serialized CellDiff/ScrollOff entry is >= this many bytes (row u16 + col
-// u16 + one Cell = 2 + 2 + CELL_BYTES). Used only to cap a decode pre-allocation so a
-// hostile count cannot force a huge Vec before the byte under-run is caught.
 /// The tag and the payload's length.
 const FRAME_HEADER: usize = 1 + 4;
+// One serialized CellDiff entry is this many bytes (row u16 + col u16 + one Cell). It
+// caps a decode pre-allocation, so a hostile count cannot force a huge Vec before the byte
+// under-run is caught, and says how long a screen's frame can be.
 const MIN_CELL_ENTRY: usize = 2 + 2 + CELL_BYTES;
 const CELL_BYTES: usize = 4 + 4 + 4 + 1 + 4; // ch:u32 fg:u32 bg:u32 attrs:u8 span:u32
 
@@ -102,11 +102,13 @@ fn put_u32(o: &mut Vec<u8>, v: u32) {
     o.extend_from_slice(&v.to_le_bytes());
 }
 fn put_cell(o: &mut Vec<u8>, c: &Cell) {
-    put_u32(o, c.ch as u32);
-    put_u32(o, c.fg);
-    put_u32(o, c.bg);
-    o.push(c.attrs);
-    put_u32(o, c.span);
+    let mut b = [0u8; CELL_BYTES];
+    b[..4].copy_from_slice(&(c.ch as u32).to_le_bytes());
+    b[4..8].copy_from_slice(&c.fg.to_le_bytes());
+    b[8..12].copy_from_slice(&c.bg.to_le_bytes());
+    b[12] = c.attrs;
+    b[13..].copy_from_slice(&c.span.to_le_bytes());
+    o.extend_from_slice(&b);
 }
 /// A frame begins at the end of `out`: where that is. Its payload follows, onto `out` itself, so that a
 /// large record is not held twice.
@@ -121,57 +123,80 @@ fn end(out: &mut [u8], at: usize, tag: u8) {
     out[at + 1..at + FRAME_HEADER].copy_from_slice(&len.to_le_bytes());
 }
 
-/// The longest frame of a screen of `rows` x `cols`, and of `batch` rows that scrolled off it.
-pub fn longest_frame(cols: usize, rows: usize, batch: usize) -> usize {
-    FRAME_HEADER + (cols * rows * MIN_CELL_ENTRY + rows + 14).max(batch * (cols * CELL_BYTES + 5) + 4)
+/// The longest frame of a screen of so many cells in so many rows.
+pub fn longest_screen(cells: usize, rows: usize) -> usize {
+    FRAME_HEADER + 5 + 4 + cells * MIN_CELL_ENTRY + 4 + rows + 1
+}
+
+/// A CellDiff begins at the end of `out`. Its cells follow with `put_change`, then `end_cells`.
+pub(crate) fn begin_cells(out: &mut Vec<u8>, cursor: (u16, u16, bool)) -> usize {
+    let at = begin(out);
+    put_u16(out, cursor.0);
+    put_u16(out, cursor.1);
+    out.push(cursor.2 as u8);
+    put_u32(out, 0);
+    at
+}
+pub(crate) fn put_change(out: &mut Vec<u8>, row: u16, col: u16, cell: &Cell) {
+    put_u16(out, row);
+    put_u16(out, col);
+    put_cell(out, cell);
+}
+/// It has `n` cells.
+pub(crate) fn end_cells(out: &mut Vec<u8>, at: usize, n: u32, wrapped: &[bool], top_continues: bool) {
+    let count = at + FRAME_HEADER + 5;
+    out[count..count + 4].copy_from_slice(&n.to_le_bytes());
+    // PL-4: the grid's per-row soft-wrap snapshot -- length-prefixed, one
+    // byte per row -- after the sparse cell changes.
+    put_u32(out, wrapped.len() as u32);
+    out.extend(wrapped.iter().map(|&w| w as u8));
+    // The flag for the row above row 0, after the per-row snapshot;
+    // optional on decode (a frame that stops here reads false).
+    out.push(top_continues as u8);
+    end(out, at, T_CELLDIFF);
+}
+
+/// A ScrollOff begins at the end of `out`. Its rows follow with `put_row`, then `end_rows`.
+pub(crate) fn begin_rows(out: &mut Vec<u8>) -> usize {
+    let at = begin(out);
+    put_u32(out, 0);
+    at
+}
+pub(crate) fn put_row(out: &mut Vec<u8>, row: &[Cell], wrapped: bool) {
+    put_u32(out, row.len() as u32);
+    for c in row {
+        put_cell(out, c);
+    }
+    // PL-3b: the row's soft-wrap flag rides right after its cells, so
+    // decode reconstructs `wrapped` aligned to `rows` from the frame
+    // alone -- a desynced length can never mis-shift the flags.
+    out.push(wrapped as u8);
+}
+/// It has `n` rows.
+pub(crate) fn end_rows(out: &mut [u8], at: usize, n: u32) {
+    out[at + FRAME_HEADER..at + FRAME_HEADER + 4].copy_from_slice(&n.to_le_bytes());
+    end(out, at, T_SCROLLOFF);
 }
 
 /// Serialize one up-record onto `out` (framed).
 pub fn encode_record(rec: &Record, out: &mut Vec<u8>) {
+    if let Record::CellDiff { changed, cursor, wrapped, top_continues } = rec {
+        let at = begin_cells(out, *cursor);
+        for (r, c, cell) in changed {
+            put_change(out, *r, *c, cell);
+        }
+        return end_cells(out, at, changed.len() as u32, wrapped, *top_continues);
+    }
+    if let Record::ScrollOff { rows, wrapped } = rec {
+        let at = begin_rows(out);
+        for (i, row) in rows.iter().enumerate() {
+            put_row(out, row, *wrapped.get(i).unwrap_or(&false));
+        }
+        return end_rows(out, at, rows.len() as u32);
+    }
     let at = begin(out);
     let tag = match rec {
-        Record::CellDiff {
-            changed,
-            cursor,
-            wrapped,
-            top_continues,
-        } => {
-            out.reserve_exact(changed.len() * MIN_CELL_ENTRY + wrapped.len() + 14);
-            put_u16(out, cursor.0);
-            put_u16(out, cursor.1);
-            out.push(cursor.2 as u8);
-            put_u32(out, changed.len() as u32);
-            for (r, c, cell) in changed {
-                put_u16(out, *r);
-                put_u16(out, *c);
-                put_cell(out, cell);
-            }
-            // PL-4: the grid's per-row soft-wrap snapshot -- length-prefixed, one
-            // byte per row -- after the sparse cell changes.
-            put_u32(out, wrapped.len() as u32);
-            for &w in wrapped {
-                out.push(w as u8);
-            }
-            // The flag for the row above row 0, after the per-row snapshot;
-            // optional on decode (a frame that stops here reads false).
-            out.push(*top_continues as u8);
-            T_CELLDIFF
-        }
-        Record::ScrollOff { rows, wrapped } => {
-            out.reserve_exact(rows.iter().map(|r| r.len() * CELL_BYTES + 5).sum::<usize>() + 4);
-            put_u32(out, rows.len() as u32);
-            for (i, row) in rows.iter().enumerate() {
-                put_u32(out, row.len() as u32);
-                for c in row {
-                    put_cell(out, c);
-                }
-                // PL-3b: the row's soft-wrap flag rides right after its cells, so
-                // decode reconstructs `wrapped` aligned to `rows` from the frame
-                // alone -- a desynced length can never mis-shift the flags.
-                out.push(*wrapped.get(i).unwrap_or(&false) as u8);
-            }
-            T_SCROLLOFF
-        }
+        Record::CellDiff { .. } | Record::ScrollOff { .. } => return,
         Record::Control(c) => {
             match c {
                 Control::Osc1936Raw { serial, frame } => {

@@ -3,12 +3,13 @@
 //! while there is room, and lays a ballast for its heap ([`crate::alloc::lay_ballast`]).
 
 use core::hint::black_box;
-use core::ptr::{addr_of, read_volatile};
+use core::ptr::addr_of;
 
 use crate::account::{AccountQuery3, ACCOUNT_SELF, CLASS_ALLOC};
-use crate::{stack_base, stack_size, t_account_query3_of, t_burrow_commit};
+use crate::{stack_base, stack_size, t_account_query3_of, t_burrow_commit, t_torpor_wait};
 
 const PAGE: usize = 4096;
+const EFAULT: i64 = -14;
 
 extern "C" {
     // usr/scripts/aarch64-userspace.ld: from the first byte of .text to the end of .rodata, and from
@@ -69,15 +70,13 @@ pub fn image_len() -> usize {
     end - start
 }
 
-/// Read each page of the program's code and constants once. They are a file's, which nobody can commit, and
-/// a page that a running program maps stays: after this no call into code that has not run yet needs memory.
-/// The reads need up to [`image_len`] bytes and a few page tables, and are refused as any touch is, so
-/// the caller looks for the room first.
-pub fn read_image() {
+/// Have each page of the program's code and constants read. They are a file's, which nobody can commit, and
+/// a page that a running program maps stays: true, and no call into code that has not run yet needs memory.
+/// False as soon as one is refused, for want of up to [`image_len`] bytes and a few page tables. The kernel does
+/// the reading (a wait that is over at once), so a refusal is an answer: this program's own touch would end it.
+pub fn read_image() -> bool {
     let (start, end) = image();
-    for page in (start..end).step_by(PAGE) {
-        black_box(unsafe { read_volatile(page as *const u8) });
-    }
+    (start..end).step_by(PAGE).all(|page| unsafe { t_torpor_wait(page as *const u32, 0, 0) } != EFAULT)
 }
 
 /// The bytes that this program's account can still be given.
@@ -88,13 +87,9 @@ pub fn room() -> u64 {
 
 /// All of the above, for the initial thread to call: `stack` bytes more of its stack, the variables and
 /// the program's own pages. Nothing is asked for unless there is room for that and for `beside` bytes
-/// more, which the caller is about to take; false then, and when a commit is refused.
+/// more, which others are to find free; false then, and when a part is refused.
 pub fn have_own(stack: usize, beside: u64) -> bool {
-    let had = room() >= (stack + data_len() + image_len()) as u64 + beside && commit_stack(stack) && commit_data();
-    if had {
-        read_image();
-    }
-    had
+    room() >= (stack + data_len() + image_len()) as u64 + beside && commit_stack(stack) && commit_data() && read_image()
 }
 
 #[cfg(test)]

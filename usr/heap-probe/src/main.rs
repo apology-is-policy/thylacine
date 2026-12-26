@@ -34,10 +34,10 @@ use libthyla_rs::account::{
     AccountQuery3, ACCOUNT_CLASSES, ACCOUNT_LIMIT_NONE, ACCOUNT_SELF, CLASS_ALLOC,
 };
 use libthyla_rs::alloc as heap;
-use libthyla_rs::process::Command;
 use libthyla_rs::time::monotonic_ns;
 use libthyla_rs::{env, memory};
 use libthyla_rs::{t_account_child, t_account_query3_of, t_account_set_limits};
+use libthyla_rs::{t_spawn_full_argv, t_wait_pid_for, TSpawnArgs, TSpawnExtAccount, T_SPAWN_EXT_ACCOUNT};
 use libthyla_rs::{t_close, t_getpid, t_open, t_putstr, t_read, T_OREAD, T_WALK_OPEN_FROM_ROOT};
 
 const PAGE: usize = 4096;
@@ -613,8 +613,15 @@ fn refused() -> bool {
     if memory::commit_stack(4 * MIB) {
         good = fail("limit-commit-stack-is-refused");
     }
+    // Most of this program has not run in this mode.
+    if memory::read_image() {
+        good = fail("limit-image-is-refused");
+    }
     if !give_back(&mut v) {
         good = fail("limit-fill-intact");
+    }
+    if !memory::read_image() {
+        good = fail("limit-image-is-had-with-room");
     }
     if good {
         ok("limit-fill", (took / PAGE) as u64, "given out and written to, then null");
@@ -667,7 +674,9 @@ fn deep(asked: bool) -> bool {
         if !memory::commit_stack(AHEAD) {
             return fail("stack-commit");
         }
-        memory::read_image();
+        if !memory::read_image() {
+            return fail("image-read");
+        }
         let Some((_, _, file)) = status() else {
             return fail("census-readable");
         };
@@ -688,6 +697,30 @@ fn deep(asked: bool) -> bool {
     give_back(&mut v)
 }
 
+#[repr(C)]
+struct AccountSpawn {
+    base: TSpawnArgs,
+    tail: TSpawnExtAccount,
+}
+
+/// `heap-probe <mode>` in the account `h`: its pid. It is given no files, for the boot gives none to
+/// this program.
+fn spawn_under(h: u32, made: u64, mode: &str) -> i64 {
+    const NAME: &[u8] = b"/bin/heap-probe";
+    let argv = alloc::format!("heap-probe\0{mode}\0");
+    // SAFETY: every field is an integer, and zero is each one's default.
+    let mut rec: AccountSpawn = unsafe { core::mem::zeroed() };
+    rec.base.name_va = NAME.as_ptr() as u64;
+    rec.base.name_len = NAME.len() as u32;
+    rec.base.argv_data_va = argv.as_ptr() as u64;
+    rec.base.argv_data_len = argv.len() as u32;
+    rec.base.argc = 2;
+    rec.base.ext_flags = T_SPAWN_EXT_ACCOUNT;
+    rec.tail = TSpawnExtAccount { account_h: h, account_flags: 0, incarnation: made };
+    // SAFETY: the pointer is the whole record's, and argv and NAME outlive the call.
+    unsafe { t_spawn_full_argv(&rec as *const AccountSpawn as *const TSpawnArgs) }
+}
+
 /// This program again in an account of its own with a limit. A touch that the limit refuses ends it
 /// with status 1; one that failed a leg says so with 2.
 fn under_a_limit() -> bool {
@@ -701,10 +734,17 @@ fn under_a_limit() -> bool {
         let mut limit = [ACCOUNT_LIMIT_NONE; ACCOUNT_CLASSES];
         limit[CLASS_ALLOC as usize] = LIMIT;
         let set = t_account_set_limits(h as i32, made, &limit);
-        let ended = Command::new("/bin/heap-probe").arg(mode).account(h as u32, made).spawn().and_then(|mut c| c.wait());
+        if set != 0 {
+            return fail_num("limit-set", set.unsigned_abs(), "==", 0);
+        }
+        let pid = spawn_under(h as u32, made, mode);
         let _ = unsafe { t_close(h) };
-        let code = ended.ok().and_then(|s| s.code()).unwrap_or(-1);
-        if set != 0 || code != want {
+        if pid <= 0 {
+            return fail_num("limit-spawn-errno", pid.unsigned_abs(), "==", 0);
+        }
+        let mut code = -1i32;
+        let reaped = unsafe { t_wait_pid_for(pid as i32, 0, &mut code) };
+        if reaped != pid || code != want {
             good = fail_num(mode, code as u64, "==", want as u64);
         }
     }
