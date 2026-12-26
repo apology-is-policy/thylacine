@@ -233,8 +233,8 @@ title the second page
 key 38 12 2
 STEPS
 
-run many "$page" < <(echo "title the window's page"; for ((i = 0; i < 24; ++i)); do echo "key 20 20 2"; echo "title New page"; done; echo still; echo "shot many.png"; echo whole
-    for ((i = 0; i < 23; ++i)); do echo "key 17 23 2"; done; echo "title the window's page"; echo still; echo "shot one.png"; echo whole)
+run many "$page" < <(echo "title the window's page"; for ((i = 0; i < 99; ++i)); do echo "key 20 20 2"; echo "title New page"; done; echo "tabs 100"; echo "key 20 20 2"; echo "notice 100 pages are open..."; echo "tabs 100"; echo still; echo "shot many.png"; echo whole
+    for ((i = 0; i < 99; ++i)); do echo "key 17 23 2"; done; echo "title the window's page"; echo still; echo "shot one.png"; echo whole)
 
 run closes "$page" <<'STEPS'
 title the window's page
@@ -637,7 +637,28 @@ title New page
 tabs 1
 line editing||start
 STEPS
-run behind-most "$evil/links" < <(echo "title links"; for ((i = 0; i < 19; ++i)); do echo "key 20 20 2"; echo "title New page"; done; printf '%s\n' "key 2 49 2" "title links" "middle 100 117" "notice So many pages are open..." "tabs 20")
+run behind-most "$evil/links" < <(echo "title links"; for ((i = 0; i < 79; ++i)); do echo "key 20 20 2"; echo "title New page"; done; printf '%s\n' "key 2 49 2" "title links" "middle 100 117" "notice So many pages are open..." "tabs 80")
+
+# More tabs than the line can show: it moves, by the signs at its ends, by the wheel, and to the tab that comes to the front.
+run strip "$evil/find?q=0" < <(echo "title found: 0"; for ((i = 1; i < 15; ++i)); do printf '%s\n' "key 20 20 2" "type evil.localhost:$port/find?q=$i" "key 28 13 0" "title found: $i"; done
+    printf '%s\n' still "shot strip.png" "click 868 10" "title found: 14" "click 10 10" "click 122 10" "title found: 1" "wheel 300 10 -3" "click 868 10" "title found: 14" "key 2 49 2" "title found: 0" "click 50 10" "title found: 0" whole)
+
+# More pages than processes. The one that was not seen for the longest time is put aside, and comes back as it was; one that the user has written into goes last.
+others() { # FROM TO [STEP...]: a page each of a site of its own, and what is done there
+    local i s; for ((i = $1; i <= $2; ++i)); do printf '%s\n' "key 20 20 2" "type site$i.localhost:$port/sleeper?$i" "key 28 13 0" "title $i at 0 says -"; for s in "${@:3}"; do echo "${s//%/$i}"; done; done
+}
+run sleeps "$evil/sleeper?0" < <(printf '%s\n' "title 0 at 0 says -" "click 100 77" "type words" "title 0 at 0 says words" "process written"
+    others 1 1 "wheel 500 300 -5" "title % at 300 says -" "process scrolled"; others 2 24
+    printf '%s\n' "asleep 1" "key 2 49 2" "title 0 at 0 says words" "same written" "key 3 50 2" "line http://|site1.localhost|:$port/sleeper?1|open|here" "title 1 at 300 says -" "other scrolled" "process back" "asleep 1"
+    printf '%s\n' "key 4 51 2" "line http://|site2.localhost|:$port/sleeper?2|open|here" "title 2 at 0 says -" "asleep 1" "key 3 50 2" "title 1 at 300 says -" "same back" "asleep 1" "tabs 25")
+run sleeps-written "$evil/sleeper?0" < <(printf '%s\n' "title 0 at 0 says -" "click 100 77" "type w0" "title 0 at 0 says w0" "process first"
+    others 1 24 "click 100 77" "type w%" "title % at 0 says w%"; printf '%s\n' "asleep 1" "key 2 49 2" "line http://|evil.localhost|:$port/sleeper?0|open|here" "title 0 at 0 says w0" "other first")
+# What nobody could bring back stays: the answer to a form, a page that another one has written, and the two that know each other.
+run sleeps-not "$evil/form" < <(printf '%s\n' "title form" "click 100 77" "title answer" "process answer" "key 20 20 2" "type bank.localhost:$port/act?w=open('about:blank');w.document.title='written'" "key 28 13 0"
+    printf '%s\n' "title ready" "process pair" "click 600 300" "title written" "same pair"; others 1 24
+    printf '%s\n' "asleep 2" "key 2 49 2" "title answer" "same answer" "key 3 50 2" "title ready" "same pair" "key 4 51 2" "title written" "same pair" "asleep 2")
+run sleeps-gone "$evil/once?1" < <(echo "title once 1"; others 1 24; printf '%s\n' "asleep 1" "key 2 49 2" "trouble This page did not load" "line http://|evil.localhost|:$port/once?1|none|here" "key 19 18 2" "sleep 500"
+    printf '%s\n' "trouble This page did not load" "tabs 25")
 
 # A key that is held.
 run held-goes "$evil/act?setTimeout(()=>{location='$bank/window.html%23keys'},500)" <<'STEPS'
@@ -742,6 +763,219 @@ type bank.localhost:$port/cookies
 key 28 13 0
 title cookies: strict=1
 STEPS
+
+# What a page asks its user, and what the browser asks for it. "WHO|THE PAGE'S WORDS|A WARNING|FIELDS|THE FIELD THAT IS WRITTEN IN|BUTTONS"; an answer counts when the box has been
+# there for half a second. While it is there the page gets nothing.
+tls=https://evil.localhost:$(sed -nE 's/^tls ([0-9]+)$/\1/p' server.out)
+run asks-alert "$evil/act?onkeydown=()=>document.title='key';alert('One\nTwo');setTimeout(()=>document.title+=' after',500)" <<'STEPS'
+title ready
+click 600 300
+asks evil.localhost says|One/Two|||0|Go on
+down 28 13 0
+asks! evil.localhost says|One/Two|||0|Go on
+sleep 700
+again 28 13 0
+asks! evil.localhost says|One/Two|||0|Go on
+up 28 0
+shot asks-alert.png
+whole
+key 30 97 0
+click 600 500
+key 28 13 0
+asks
+title ready after
+asks
+STEPS
+run asks-confirm "$evil/act?document.title=confirm('Really?')+' '+(window.n=(window.n||0)+1)" <<'STEPS'
+title ready
+click 600 300
+asks evil.localhost says|Really?|||0|Yes/No
+sleep 600
+key 28 13 0
+title true 1
+click 600 300
+asks evil.localhost says|Really?|||0|Yes/No/No more of these
+shot asks-confirm.png
+sleep 600
+key 1 27 0
+title false 2
+click 600 300
+asks evil.localhost says|Really?|||0|Yes/No/No more of these
+sleep 600
+click 40 134
+title true 3
+click 600 300
+asks evil.localhost says|Really?|||0|Yes/No/No more of these
+sleep 600
+key 28 13 2
+title false 4
+click 600 300
+title false 5
+asks
+STEPS
+run asks-prompt "$evil/act?document.title='got:'+prompt('Name?','Cat')" <<'STEPS'
+title ready
+click 600 300
+asks evil.localhost says|Name?||Cat|1|Send/Send nothing
+type Eve
+asks evil.localhost says|Name?||Eve|1|Send/Send nothing
+shot asks-prompt.png
+sleep 600
+key 28 13 0
+title got:Eve
+click 600 300
+asks evil.localhost says|Name?||Cat|1|Send/Send nothing/No more of these
+sleep 600
+key 1 27 0
+title got:null
+STEPS
+run asks-ends "$evil/act?alert('x')" <<'STEPS'
+title ready
+click 600 300
+asks evil.localhost says|x|||0|Go on
+sh kill -9 $PAGE
+trouble This page has ended
+asks
+key 19 18 2
+title ready
+asks
+STEPS
+run asks-behind "$evil/act?setTimeout(()=>{alert('Here');document.title='done'},1500)" <<'STEPS'
+title ready
+click 600 300
+key 20 20 2
+title New page
+tabs 2
+color 227 14 c7b98b
+asks
+shot asks-behind.png
+key 2 49 2
+asks evil.localhost says|Here|||0|Go on
+sleep 600
+key 28 13 0
+title done
+STEPS
+run asks-leave "$evil/leaves" <<STEPS
+title leaves
+click 600 300
+key 38 12 2
+type bank.localhost:$port/window.html
+key 28 13 0
+asks This page may hold something that you have not saved.||||0|Leave it/Stay
+shot asks-leave.png
+sleep 600
+key 1 27 0
+asks
+loading 0
+line http://|evil.localhost|:$port/leaves|open|here
+key 38 12 2
+type bank.localhost:$port/window.html
+key 28 13 0
+asks This page may hold something that you have not saved.||||0|Leave it/Stay
+sleep 600
+key 28 13 0
+title the window's page
+asks
+STEPS
+run asks-close "$evil/leaves" <<'STEPS'
+title leaves
+click 600 300
+key 20 20 2
+title New page
+tabs 2
+key 2 49 2
+title leaves
+key 17 23 2
+asks This page may hold something that you have not saved.||||0|Leave it/Stay
+sleep 600
+key 1 27 0
+asks
+sleep 500
+tabs 2
+key 17 23 2
+asks This page may hold something that you have not saved.||||0|Leave it/Stay
+key 17 23 2
+title New page
+tabs 1
+STEPS
+run asks-again "$evil/form?count" <<'STEPS'
+title form
+click 100 77
+title answer 1
+key 19 18 2
+asks This page was the answer to a form.||To see it again, the form has to be sent again...
+shot asks-again.png
+sleep 600
+key 1 27 0
+asks
+sleep 700
+title answer 1
+loading 0
+key 19 18 2
+asks This page was the answer to a form...
+sleep 600
+key 28 13 0
+title answer 2
+STEPS
+run asks-login "$evil/secret" <<'STEPS'
+asks evil.localhost wants to know who you are|It calls this place “Your bank”.|Name and password travel unencrypted: others may read them on the way.|,0|1|Send/Send nothing
+type cat
+key 15 9 0
+type wrong
+asks evil.localhost wants to know who you are|It calls this place “Your bank”.|Name and password travel unencrypted: others may read them on the way.|cat,5|2|Send/Send nothing
+shot asks-login.png
+sleep 600
+key 28 13 0
+asks evil.localhost wants to know who you are|It calls this place “Your bank”.|It did not take that name and password.|,0|1|Send/Send nothing
+sleep 600
+type cat
+key 28 13 0
+type right
+key 28 13 0
+title secret cat
+key 19 18 2
+sleep 700
+title secret cat
+asks
+STEPS
+run asks-login-not "$evil/secret" <<'STEPS'
+asks evil.localhost wants to know...
+sleep 600
+key 1 27 0
+title refused nobody
+asks
+key 19 18 2
+asks evil.localhost wants to know...
+sleep 600
+type x
+key 28 13 0
+key 28 13 0
+asks evil.localhost wants to know who you are|It calls this place “Your bank”.|It did not...
+sleep 600
+type y
+key 28 13 0
+key 28 13 0
+sleep 300
+asks evil.localhost wants to know who you are|It calls this place “Your bank”.|It did not...
+sleep 600
+type z
+key 28 13 0
+key 28 13 0
+title refused z:
+asks
+STEPS
+run asks-frame "$bank/framed?evil.localhost:$port/secret" <<'STEPS'
+title news
+asks evil.localhost wants to know who you are...
+STEPS
+run asks-most "$evil/secrets" < <(echo "title secrets"; for i in 1 2 3 4; do printf '%s\n' "asks evil.localhost wants to know who you are..." "sleep 700" "key 1 27 0"; done; printf '%s\n' "sleep 300" "asks")
+run asks-proof "$tls/window.html" <<'STEPS'
+trouble This page did not load
+because The server did not prove...
+asks
+STEPS
+run sleeps-asked "$evil/act?setTimeout(()=>{alert('Wait');document.title='woken'},1000)" < <(printf '%s\n' "title ready" "process asking" "click 600 300"; others 1 24
+    printf '%s\n' "asleep 1" "key 2 49 2" "asks evil.localhost says|Wait|||0|Go on" "same asking" "sleep 600" "key 28 13 0" "title woken")
 
 run table "$page" <<'STEPS'
 goes example.org => https://example.org/

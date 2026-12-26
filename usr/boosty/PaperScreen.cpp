@@ -31,8 +31,10 @@ namespace Boosty {
 //   shot FILE     writes the paper
 //   whole         asks for all of it again: nothing on the paper may change
 //   tabs N        there are N tabs
+//   asleep N      waits until N tabs have been put aside
+//   asks TEXT     waits until the user has the question TEXT before their eyes (Sheet.h says how it is written), nothing for none; "asks!" looks once
 //   process NAME  the page's process is called NAME from now on
-//   other NAME    the page's process is not the one that was called NAME
+//   same NAME     the page's process is the one that was called NAME; other NAME: it is not
 //   line TEXT     waits until the address line has been painted as TEXT (Screen.h says how that is written); "line!" looks once
 //   notice TEXT   waits until the window says TEXT, or something that begins with it when it ends in "..."; nothing for an empty one
 //   trouble TEXT  the same for the heading that stands in the page's place
@@ -361,9 +363,21 @@ private:
             words >> wanted;
             if (auto there = m_client.state().tabs; there != wanted)
                 printf("paper: wrong: %s, there are %zu\n", line.c_str(), there);
+        } else if (step == "asks")
+            return waitFor(line, [this, rest] { return matches(PaperScreen::words(m_client.state().question), rest); }, [this] { return PaperScreen::words(m_client.state().question); });
+        else if (step == "asks!") {
+            if (auto is = PaperScreen::words(m_client.state().question); !matches(is, rest))
+                wrong(line, is);
+        } else if (step == "asleep") {
+            size_t wanted = 0;
+            words >> wanted;
+            return waitFor(line, [this, wanted] { return m_client.state().asleep == wanted; });
         } else if (step == "process")
             m_processes[rest] = m_client.state().pageProcess;
-        else if (step == "other") {
+        else if (step == "same") {
+            if (int process = m_client.state().pageProcess; process <= 0 || process != m_processes[rest])
+                printf("paper: wrong: %s, it is %d\n", line.c_str(), process);
+        } else if (step == "other") {
             auto named = m_processes.find(rest);
             int process = m_client.state().pageProcess;
             if (process <= 0 || named == m_processes.end() || named->second <= 0 || process == named->second)
