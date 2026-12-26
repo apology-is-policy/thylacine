@@ -43,7 +43,7 @@ jobs:
       - name: the port
         run: |
           [ -d "$WEBKITFORK" ] || { mkdir -p "$(dirname "$WEBKITFORK")"; "$RUNNER_TEMP/step" unpack tar -C "$(dirname "$WEBKITFORK")" -I zstd -xf /home/runner/wksrc.tar.zst; git -C "$WEBKITFORK" update-index --refresh > /dev/null; }; rm -f /home/runner/wksrc.tar.zst
-          cd "$WEBKITFORK" && git apply --index "$GITHUB_WORKSPACE/.b5/port.diff" && { [ ! -s "$GITHUB_WORKSPACE/.b5/b6.diff" ] || git apply --index "$GITHUB_WORKSPACE/.b5/b6.diff"; } && git apply --index "$GITHUB_WORKSPACE/.b5/win.diff" && git diff --cached --stat | tail -n 1; du -sm Source
+          cd "$WEBKITFORK" && git apply --index "$GITHUB_WORKSPACE/.b5/port.diff" && { [ ! -s "$GITHUB_WORKSPACE/.b5/b6.diff" ] || git apply --index "$GITHUB_WORKSPACE/.b5/b6.diff"; } && git diff --cached --stat | tail -n 1; du -sm Source
       - name: compiled objects from the last run
         uses: actions/cache/restore@v4
         with:
@@ -53,41 +53,35 @@ jobs:
       - name: configure
         run: |
           sed -i '/HyphaCalls/d' "$WEBKITFORK/Source/WTF/wtf/PlatformThylacine.cmake"
-          "$RUNNER_TEMP/step" configure cmake -S "$WEBKITFORK" -B /home/runner/b -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ '-DCMAKE_CXX_FLAGS=-Xclang -fno-pch-timestamp -DENABLE_IPC_TESTING_API=1' -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld -DCMAKE_BUILD_TYPE=Release -DPORT=Thylacine -DDEVELOPER_MODE=OFF -DENABLE_WEBKIT=ON -DENABLE_TOOLS=ON "-DBOOSTY_DIR=$GITHUB_WORKSPACE/usr/boosty" \
+          "$RUNNER_TEMP/step" configure cmake -S "$WEBKITFORK" -B /home/runner/b -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ '-DCMAKE_CXX_FLAGS=-Xclang -fno-pch-timestamp -DENABLE_IPC_TESTING_API=1' -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld -DCMAKE_BUILD_TYPE=Release -DPORT=Thylacine -DDEVELOPER_MODE=OFF -DENABLE_WEBKIT=ON -DENABLE_TOOLS=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache || { grep -nE 'CMake Error|Could NOT|missing:' "$RUNNER_TEMP/configure.out" | head -n 40; exit 1; }
           grep -E 'ENABLE_|USE_' "$RUNNER_TEMP/configure.out" | grep -E ' ON$' | awk '{print $2}' | tr '\n' ' ' | cut -c1-3000
       - name: build
         run: |
           export CCACHE_COMPILERCHECK=content CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime CCACHE_MAXSIZE=3G NINJA_STATUS='[%f/%t %es] '; ccache -z > /dev/null
           (while sleep 600; do echo "$(date -u +%H:%M:%SZ) $(tail -c 300 "$RUNNER_TEMP/build.out" | tr '\r' '\n' | tail -n 1 | cut -c1-100) | $(free -m | awk 'NR==2{print $7" MB available"}') $(df -m / | awk 'NR==2{print $4" MB disk"}')"; done) &
-          r=0; s=$(date +%s); timeout 270m ninja -C /home/runner/b -j4 -k 0 Boosty > "$RUNNER_TEMP/build.out" 2>&1 || r=$?
+          r=0; s=$(date +%s); timeout 270m ninja -C /home/runner/b -j4 -k 0 PagePaint > "$RUNNER_TEMP/build.out" 2>&1 || r=$?
           echo "STEP PagePaint rc $r $(( $(date +%s) - s ))s: $(tail -n 1 "$RUNNER_TEMP/build.out" | cut -c1-140)" | tee -a "$RUNNER_TEMP/steps"; ccache -c; ccache -sv | head -n 40
           python3 .b5/errs.py "$RUNNER_TEMP/build.out"
-      - uses: actions/cache/save@v4
-        if: always()
-        with:
-          path: /home/runner/.cache/ccache
-          key: ccn-${{ github.run_id }}
-      - name: the window
+      - name: the page
         run: |
-          cp .b5/window.html .b5/second.html .b5/windowtest.sh .b5/windowserve.py .b5/windowplant.py .b5/windowplanted.sh .b5/page.html "$RUNNER_TEMP/"; cd "$RUNNER_TEMP"; find /home/runner/b/bin -maxdepth 1 -type f -perm -u+x | xargs ls -la
-          sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0; sudo sysctl -q "kernel.core_pattern=|/usr/bin/dd of=$PWD/core.%p status=none"
-          r=0; s=$(date +%s); ln -s /home/runner/b/bin/boosty pagepaint; bash windowtest.sh /home/runner/b/bin/boosty "$PWD/pagepaint" "$PWD/win" > windowtest.out 2>&1 || r=$?; echo "STEP windowtest rc $r $(( $(date +%s) - s ))s" | tee -a steps; cut -c1-300 windowtest.out | tail -n 150
-          for f in win/*.out win/*.err; do echo "== $f"; tail -n 25 "$f" | cut -c1-300; done > win.out; cp win/*.png . || true
-          mkdir prog; strip --strip-debug -o prog/boosty /home/runner/b/bin/boosty; zstd -q -10 -T4 --rm prog/boosty; ls -la prog
-          if ls core.* > /dev/null 2>&1; then sudo apt-get install -y -q gdb > gdb-install.log 2>&1; for c in core.*; do echo "== $c $(file "$c" | grep -oE "execfn[^,]*" | head -n 1)"; timeout 200 gdb -batch -nx -iex 'set debuginfod enabled off' -ex 'bt 40' -ex 'info registers pc sp x0 x1 x2' /home/runner/b/bin/boosty "$c" 2>&1 | grep -E '^(#|pc|sp|x[0-2]|Program)' | cut -c1-260; done > why-window.out; head -n 60 why-window.out; rm -f core.*; fi
+          cp .b5/going.html .b5/files.html .b5/confinetest.sh .b5/page.html .b5/loop.html .b5/reach.html .b5/look.py .b5/keep.html .b5/keepworker.js .b5/hold.html .b5/sites.html .b5/keepserve.py .b5/keeptest.sh .b5/run.sh .b5/storetest.cpp .b5/storetest.sh "$RUNNER_TEMP/"; cd "$RUNNER_TEMP"; b=$(find /home/runner/b -name pagepaint -type f -perm -u+x | head -n 1); ls -la "$b"
+          bash run.sh "$b" "$PWD"; r=0; bash storetest.sh /home/runner/b "$PWD/storetest.cpp" "$PWD/st" > storetest.out 2>&1 || r=$?; echo "STEP storetest rc $r 0s" | tee -a steps; cut -c1-300 storetest.out | tail -n 60; cp "$GITHUB_WORKSPACE"/.b5/{taken.html,takentest.sh,plantedtest.sh,plant.py} . ; bash takentest.sh "$b" "$PWD/taken" > takentest.out 2>&1 || true; e=$(tail -n 1 takentest.out | grep -c '^TAKEN END 0 red$' || true); echo "STEP takentest rc $((1-e)) 0s" | tee -a steps; cut -c1-300 takentest.out; cp "$GITHUB_WORKSPACE"/.b5/placetest.* . ; bash placetest.sh /home/runner/b "$WEBKITFORK" "$PWD/place" > placetest.out 2>&1 || true; e=$(tail -n 1 placetest.out | grep -c '^PLACE END 0 red$' || true); echo "STEP placetest rc $((1-e)) 0s" | tee -a steps; cut -c1-300 placetest.out | tail -n 60
+          mkdir prog; strip --strip-debug -o prog/pagepaint "$b"; ldd "$b" | wc -l; zstd -q -10 -T4 --rm prog/pagepaint; ls -la prog
       - uses: actions/upload-artifact@v4
         with:
           name: native-program
-          path: ${{ runner.temp }}/prog/boosty.zst
+          path: ${{ runner.temp }}/prog/pagepaint.zst
           compression-level: 0
           retention-days: 5
-      - name: the window's cures taken back
+      - name: the walls taken back
         run: |
-          python3 .b5/windowplant.py "$GITHUB_WORKSPACE/usr/boosty" "$WEBKITFORK"; r=0; s=$(date +%s); timeout 60m ninja -C /home/runner/b -j4 -k 0 Boosty > "$RUNNER_TEMP/planted-build.out" 2>&1 || r=$?; echo "STEP planted-build rc $r $(( $(date +%s) - s ))s" | tee -a "$RUNNER_TEMP/steps"
+          export CCACHE_COMPILERCHECK=content CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime CCACHE_MAXSIZE=3G
+          python3 .b5/plant.py "$WEBKITFORK"; r=0; s=$(date +%s); timeout 60m ninja -C /home/runner/b -j4 -k 0 PagePaint > "$RUNNER_TEMP/planted-build.out" 2>&1 || r=$?; echo "STEP planted-build rc $r $(( $(date +%s) - s ))s" | tee -a "$RUNNER_TEMP/steps"
           [ $r = 0 ] || { python3 .b5/errs.py "$RUNNER_TEMP/planted-build.out"; exit 0; }
-          cd "$RUNNER_TEMP"; s=$(date +%s); bash windowplanted.sh /home/runner/b/bin/boosty "$PWD/pagepaint" "$PWD/winplanted" > windowplanted.out 2>&1 || true
-          e=$(tail -n 1 windowplanted.out | grep -c '^WINDOWPLANTED END 0 red$' || true); echo "STEP windowplanted rc $((1-e)) $(( $(date +%s) - s ))s" | tee -a steps; cut -c1-300 windowplanted.out; rm -f core.*
+          cd "$RUNNER_TEMP"; b=$(find /home/runner/b -name pagepaint -type f -perm -u+x | head -n 1); s=$(date +%s); bash plantedtest.sh "$b" "$PWD/planted" > plantedtest.out 2>&1 || true
+          e=$(tail -n 1 plantedtest.out | grep -c '^PLANTED END 0 red$' || true); echo "STEP plantedtest rc $((1-e)) $(( $(date +%s) - s ))s" | tee -a steps; cut -c1-300 plantedtest.out
+          for f in taken/*.out taken/server.log planted/*/*.out; do echo "== $f"; tail -n 12 "$f" | cut -c1-300; done > taken-all.out
       - name: every step
         if: always()
         run: |
