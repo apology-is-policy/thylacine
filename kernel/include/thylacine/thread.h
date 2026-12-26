@@ -43,8 +43,8 @@ _Static_assert(THREAD_STATE_INVALID == 0,
                "zero-initialized Thread structs detectably invalid "
                "(P2-A audit R4 F46 close)");
 
-// Thread.caught_wait (ARCH 8.8.3). NONE: not in a wait, so the thread reaches
-// an EL0-return tail soon. UNWINDS: in a wait a caught note unwinds, from the
+// Thread.caught_wait (ARCH 8.8.3). NONE: not in a wait, or in one that only CPUs
+// bound (sleep_brief), so the thread reaches an EL0-return tail soon. UNWINDS: in a wait a caught note unwinds, from the
 // moment a table governs the Proc. HOLDS: in a wait that rides a caught note out,
 // which the posting walk never designates.
 enum caught_wait {
@@ -416,12 +416,14 @@ struct Thread {
     // console read a wait for a busy slot where it would have been refused.
     // Fits the padding after exit_close_active -- no size change.
     bool               cons_frozen_unwound;
-    // loom_free's SQPOLL kthread join: no death reaches this thread's sleeps
-    // while set, not even a kill that forces the final close -- abandoning the
-    // join frees a live Thread, and a sleep a death refuses would spin the join
-    // in a non-preemptible syscall body. Owner-only; a nested setter saves and
-    // restores. Fits the same padding.
-    bool               kthread_join_active;
+    // No death reaches this thread's sleeps while set, not even a kill that
+    // forces the final close, and none of them may wait for a server. Two set
+    // it: loom_free's SQPOLL kthread join, which abandoned would free a live
+    // Thread, and the wait for a fork's copy by who has to change the space
+    // even as it dies (addrspace_lock_to_finish). A sleep a death refuses would
+    // spin either in a non-preemptible syscall body. Owner-only; a setter saves
+    // and restores. Fits the same padding.
+    bool               death_held;
     // 8a-1b-beta (I-39; docs/DEBUG-FS-DESIGN.md section 4.2; specs/debug_stop.tla):
     // this Thread's OWN debugger park rendez. A thread observing a debugger stop
     // at its EL0-return tail (el0_return_stop_check) parks here via sleep(); the
@@ -481,7 +483,8 @@ struct Thread {
     // fix); on a stop-unwind it releases the reader role, hands it to a survivor,
     // then parks role-free + re-elects on resume. A
     // sleep with it clear parks in place (8c-2, preserves the syscall); every
-    // wait inside the 9P client sets it (the waiters-and-stops amendment).
+    // wait inside the 9P client sets it (the waiters-and-stops amendment). A wait
+    // for a fork's copy sets it too while it holds copies off (addrspace_await_copy).
     // Owner-only access (only the thread reads/writes its own flag,
     // in program order -- no atomic needed); set/cleared around one wait, never
     // persists past it; KP_ZERO inits it false; NOT propagated by rfork. Fits the
@@ -639,7 +642,11 @@ struct Thread {
     // read its terminal (PTY-DESIGN 4.2)? Set by the resume under p->threads_lock,
     // before it lifts the stop; cleared by the thread, before it asks.
     bool               job_continued;
-    u8                 _pad_prowl3[2];
+    // A note of this thread's waited for a fork's copy, and no other begins until its frame is
+    // written (notes_deliver_tail). A death before that gives the hold back (exits_term).
+    // Owner-only; KP_ZERO inits it false; not rfork-propagated. In the padding: no size change.
+    bool               note_holds_copies;
+    u8                 _pad_prowl3[1];
 
     // Task #96: the FP/SIMD half of the note-delivery context save.
     //

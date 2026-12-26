@@ -1,0 +1,96 @@
+{
+"h_brief_holds": [
+"kernel/sched.c",
+[
+[
+"    u8 outer_wait = unwind == SLEEP_UNWIND_BRIEF ? t->caught_wait\n                                                 : sleep_caught_wait_enter(t, caught_ok, &s);\n",
+"    u8 outer_wait = sleep_caught_wait_enter(t, caught_ok, &s);\n"
+]
+],
+"fork_copy.who_waits"
+],
+"h_brief_latch": [
+"kernel/sched.c",
+[
+[
+"    if (unwind == SLEEP_UNWIND_BRIEF) return thread_death_decided(t);\n",
+""
+]
+],
+"fork_copy.who_waits"
+],
+"h_tail_no_look": [
+"kernel/notes.c",
+[
+[
+"    if (proc_stop_owned(t->proc) || thread_death_decided(t)) {\n",
+"    if (thread_death_decided(t)) {\n"
+]
+],
+"fork_copy.a_stop_behind_the_wait"
+],
+"h_tail_keeps": [
+"kernel/notes.c",
+[
+[
+"        addrspace_let_copies(t->proc->as);\n        return true;\n    }\n    t->note_holds_copies = true;\n",
+"        return true;\n    }\n    t->note_holds_copies = true;\n"
+]
+],
+"fork_copy.a_stop_behind_the_wait"
+],
+"h_promise_late": [
+"kernel/notes.c",
+[
+[
+"    const bool restarts = (row_flags & VIV_SA_RESTART) && notes_call_restarts(ctx, t);\n",
+""
+],
+[
+"    if (restarts) notes_call_rewind(ctx, t);\n",
+"    if ((row_flags & VIV_SA_RESTART) && notes_call_restarts(ctx, t)) notes_call_rewind(ctx, t);\n"
+]
+],
+"fork_copy.who_waits, notewait.a_promised_call_is_not_reissued"
+],
+"n_linux_unasked": [
+"kernel/notes.c",
+[
+[
+"    if (!notes_frame_begin(p)) {\n        spin_unlock(&q->lock);\n",
+"    if (p->as) { spin_lock(&p->as->lock); p->as->copy_holds++; spin_unlock(&p->as->lock); }\n    if (!p) {\n        spin_unlock(&q->lock);\n"
+]
+],
+"fork_copy.who_waits"
+],
+"n_native_unasked": [
+"kernel/notes.c",
+[
+[
+"    if (!notes_frame_begin(p)) goto copy_runs;\n",
+"    if (p->as) { spin_lock(&p->as->lock); p->as->copy_holds++; spin_unlock(&p->as->lock); }\n    if (!p) goto copy_runs;\n"
+]
+],
+"fork_copy.who_waits"
+],
+"n_hold_kept": [
+"kernel/notes.c",
+[
+[
+"{ if (p->as) addrspace_let_copies(p->as); }",
+"{ (void)p; }"
+]
+],
+"fork_copy.who_waits"
+],
+"n_no_second_look": [
+"kernel/notes.c",
+[
+[
+"    const bool then = notes_tail_pass(ctx, passes, &copy);\n",
+"    const bool then = false;\n"
+]
+],
+"fork_copy.who_waits"
+]
+}
