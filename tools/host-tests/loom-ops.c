@@ -115,6 +115,9 @@ static u64 p9_attached_closes_owed(struct p9_attached *a) {
 static void loom_submit_one(struct Loom *l, const struct loom_sqe *sqe, struct loom_chain_op *chain,
                             struct loom_async_op **free_op);
 static void loom_no_op_point(struct Loom *l);
+static void loom_look_point(struct Loom *l);
+static u64 n_steps, n_events, n_sibling_drove;
+static void loom_look_step(void) { n_steps++; }
 // The cut code's own completions pass here on their way to the ring: a cancel is checked at once.
 static int checked_post(struct Loom *l, u64 id, s32 result, u32 flags);
 
@@ -211,6 +214,7 @@ static void loom_submit_one(struct Loom *l, const struct loom_sqe *sqe, struct l
 // Between a refused take and the reap that follows it, a sibling may reap first.
 static void loom_no_op_point(struct Loom *l) {
     unlocked("the point between two takes");
+    n_events++;
     if (rnd() % 2) {
         n_sibling++;
         (void)loom_reap_terminal(l);
@@ -237,6 +241,54 @@ static void answer(struct Loom *l, u32 k) {
         l->rearm_pending++;
     }
     spin_unlock(&l->lock);
+}
+
+// What a walk of the chain must not leave, said without the walk's own words: with room and an op
+// free, an entry that may start, or one whose predecessor failed.
+static void nothing_left(struct Loom *l) {
+    if (loom_cq_reserved(l) >= l->cq_entries || !l->op_free) return;
+    const struct loom_chain_op *prev = NULL;
+    for (const struct loom_chain_op *e = l->chain; e; prev = e, e = e->chain_next) {
+        if (e->state != LOOM_CHAIN_HELD) continue;
+        bool wait = false;
+        for (const struct loom_chain_op *b = l->chain; b != e; b = b->chain_next)
+            if (b->state != LOOM_CHAIN_DONE_OK && b->state != LOOM_CHAIN_DONE_FAIL &&
+                b->state != LOOM_CHAIN_CANCELLED && (b->drain || e->drain)) wait = true;
+        if (e->drain && (l->async_inflight || l->rearm_pending || l->admitting)) wait = true;
+        bool linked = prev && prev->link;
+        bool failed = linked && (prev->state == LOOM_CHAIN_DONE_FAIL || prev->state == LOOM_CHAIN_CANCELLED);
+        if (e->broken || failed) die("op %u is left, though it is to be cancelled", (u32)e->sqe.user_data);
+        if (!wait && (!linked || prev->state == LOOM_CHAIN_DONE_OK))
+            die("op %u is left, though it may start", (u32)e->sqe.user_data);
+    }
+}
+
+// The walk, held to its cost: twice the chain, and twice more for each thing that a sibling did.
+static void admit(struct Loom *l) {
+    u64 steps = n_steps, events = n_events;
+    loom_admit_chain(l);
+    if (n_steps - steps > (2 + 2 * (n_events - events)) * l->cq_entries)
+        die("a chain of at most %u took %llu steps", l->cq_entries, (unsigned long long)(n_steps - steps));
+    nothing_left(l);
+}
+
+// Before each look of the walk: a reply may come, or a sibling's whole call.
+static void loom_look_point(struct Loom *l) {
+    static bool inside;
+    unlocked("the point before a look");
+    if (inside || rnd() % 4) return;
+    inside = true;
+    if (n_out && rnd() % 2) {
+        n_events++;
+        answer(l, rnd() % n_out);
+    } else {
+        n_events += 2;
+        n_sibling_drove++;
+        u32 budget = rnd() % 2 ? l->sq_entries : 0;
+        (void)loom_drain_sq(l, &budget);
+        admit(l);
+    }
+    inside = false;
 }
 
 // Every chain entry is free or held, every op free or in flight, and the ring's counts say so.
@@ -322,13 +374,13 @@ static void one_ring(void) {
             count_books(l);
             if (budget && l->sq_head != tail && l->op_free && l->chain_free && loom_cq_reserved(l) < cq)
                 die("the drain left SQE %u, with room for it", l->sq_head);
-            loom_admit_chain(l);
+            admit(l);
             count_books(l);
             if (rnd() % 2) (void)loom_reap_terminal(l);
             count_books(l);
         } else if (what == 5) {
             loom_rearm_pending(l);
-            loom_admit_chain(l);
+            admit(l);
             count_books(l);
         } else if (what < 8) {
             if (n_out) answer(l, rnd() % n_out);
@@ -373,8 +425,9 @@ int main(int argc, char **argv) {
     if (!rng) rng = 1;
     for (u32 n = (u32)strtoul(argv[2], NULL, 10); n; n--) one_ring();
     printf("{\"ops\": %llu, \"streams\": %llu, \"cancelled\": %llu, \"no_free_op\": %llu, "
-           "\"no_free_op_and_a_chain\": %llu, \"sibling_reaped\": %llu}\n",
+           "\"no_free_op_and_a_chain\": %llu, \"sibling_reaped\": %llu, \"sibling_drove\": %llu}\n",
            (unsigned long long)n_ops, (unsigned long long)n_streams, (unsigned long long)n_cancelled,
-           (unsigned long long)n_no_op, (unsigned long long)n_no_op_chain, (unsigned long long)n_sibling);
+           (unsigned long long)n_no_op, (unsigned long long)n_no_op_chain, (unsigned long long)n_sibling,
+           (unsigned long long)n_sibling_drove);
     return 0;
 }

@@ -24,7 +24,10 @@ int p9_mq_loopback_init(struct p9_mq_loopback *mq,
     mq->recvs          = 0;
     poll_waiter_list_init(&mq->ready_list);
     poll_deferred_init(&mq->ready_owed, &mq->ready_list, NULL, NULL);
+    poll_waiter_list_init(&mq->room_list);
     mq->eagain_budget  = 0;
+    mq->asked          = false;
+    mq->refusals       = 0;
     mq->scribble_buf   = NULL;
     mq->scribble_len   = 0;
     mq->scribble_arm   = 0;
@@ -44,7 +47,13 @@ void p9_mq_loopback_destroy(struct p9_mq_loopback *mq) {
     mq->closed = true;
     spin_unlock(&mq->lock);
     poll_waiter_list_wake(&mq->ready_list);
+    poll_waiter_list_wake(&mq->room_list);
     poll_deferred_await(&mq->ready_owed);
+}
+
+void p9_mq_loopback_make_room(struct p9_mq_loopback *mq) {
+    p9_mq_loopback_set_eagain_budget(mq, 0);
+    poll_waiter_list_wake(&mq->room_list);
 }
 
 // send: synthesize the reply (into scratch, under the lock -- the responder is
@@ -58,7 +67,8 @@ static int mq_send(void *ctx, const u8 *buf, size_t len) {
     spin_lock(&mq->lock);
     if (mq->closed) { spin_unlock(&mq->lock); return -1; }
     if (mq->eagain_budget > 0) {            // #349: transiently-full-but-ALIVE ring
-        mq->eagain_budget--;                // reject the frame; do NOT synthesize a
+        mq->eagain_budget--;                // reject the frame, for a sender that did
+                                            // not ask first; do NOT synthesize a
         spin_unlock(&mq->lock);             // reply (a real full ring drops nothing
         return P9_TRANSPORT_EAGAIN;         // on the floor -- the sender retries)
     }
@@ -103,6 +113,8 @@ static int mq_recv(void *ctx, u8 *buf, size_t cap) {
     for (u32 i = 0; i < to_copy; i++) buf[i] = mq->ring[mq->head + i];
     mq->head += to_copy;
     if (mq->head == mq->tail) { mq->head = 0; mq->tail = 0; }   // drained -> reset
+    if (mq->asked && mq->eagain_budget > 0) mq->eagain_budget--;
+    mq->asked = false;
     mq->recvs++;
     spin_unlock(&mq->lock);
     return (int)to_copy;
@@ -140,6 +152,19 @@ static bool mq_recv_ready(void *ctx, struct poll_waiter *pw) {
     bool ready = mq->closed || mq->tail != mq->head;
     spin_unlock(&mq->lock);
     return ready;
+}
+
+// Full while the budget lasts, whatever is needed.
+static bool mq_send_ready(void *ctx, size_t need, struct poll_waiter *pw) {
+    (void)need;
+    struct p9_mq_loopback *mq = (struct p9_mq_loopback *)ctx;
+    if (!mq || mq->magic != P9_MQ_LOOPBACK_MAGIC) return true;
+    spin_lock(&mq->lock);
+    if (pw) poll_waiter_list_register(&mq->room_list, pw);
+    bool full = !mq->closed && mq->eagain_budget > 0;
+    if (full) { mq->asked = true; mq->refusals++; }
+    spin_unlock(&mq->lock);
+    return !full;
 }
 
 static bool mq_server_starved(void *ctx) {
@@ -201,7 +226,7 @@ struct p9_transport_ops p9_mq_loopback_ops_for(struct p9_mq_loopback *mq) {
     ops.close             = mq_close;
     ops.recv_ready        = mq_recv_ready;
     ops.recv_now          = mq_recv_now;
-    ops.send_ready        = NULL;
+    ops.send_ready        = mq_send_ready;
     ops.hangup            = NULL;
     ops.gone              = mq_gone;
     ops.deadline          = NULL;

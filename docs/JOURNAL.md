@@ -22,6 +22,20 @@ needed the operator.
 
 
 ---
+## 2026-12-26 (corona, 08:06Z-08:17Z): who pays, and how long it may take
+
+Branch corona/relief, on 899c2ba35. Opus 5.6. **Compiled by syntax only; nothing of this merge has booted.**
+
+**Leda's long-loops (1d55ead4e, with room-first and one-stock) is merged before it is on main,** so that the landing after theirs does not wait for it. Leda goes first, being ready. 28 files disagreed, and three of them are two designs for one place, so those are leda's files with my changes made again by hand, and not a choice hunk by hunk.
+
+- **A mapping's descriptor.** Leda gives it a stake: what the space has paid for the Burrow. I gave it a claim: whose account keeps the memory alive. Both are in `struct StakeVma` now, and `struct BlockVma` is gone.
+- **What an unmap leaves for later.** Leda takes a long range from its addresses in one hold and gives the pages back in pieces. I leave the dead Burrows and the ended claims for the time after the lock. `struct vma_dead` is the second; `struct vma_gone` has one for the hold, and each later piece has its own. A mapping with a claim never leaves late, for only shares and device windows have one.
+- **The wait before a 9P request.** On leda's side nothing is built before there is a tag and room for the frame. So a terminal's read that a stop ends is not taken back any more, it is not made: one question in that wait, where there were two marks on the request. A payer's limit is asked in the same loop.
+
+**A test that would have refused nothing.** `vma.pieces_share_a_claim` refuses a slab by its name, and `vma-block` is not a name any more. Found by reading every line that still used an old one; the test itself would have said so, for it asks whether the refusal came.
+
+**Owed:** the suite, planted faults in the three files, the host fixtures that cut functions out of them, and leda's reading of this merge.
+
 ## 2026-12-26 (corona, 07:33Z-08:05Z): seven answers, room on the disk, and one cure written twice
 
 Branch corona/relief, on d722ee370. Opus 5.6.

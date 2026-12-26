@@ -3,10 +3,10 @@
 mm/magazines.h) under ThreadSanitizer: three CPUs churn their own sets while a
 fourth runs magazines_drain_all and magazines_held_pages. Clean: no race report, no page handed to two
 owners, every page back in the zone exactly once. Each mutant drops one side's
-lock and must draw a TSan race report, and so must the pre-lock bodies (the tree
-at PRE_LOCK, read with git); the others make the last try before a refusal refuse
-with pages free. --mutants runs them all. --source models any other
-copy of magazines.c and must fail. Host doubles: zone, CPU id, spinlocks; an IRQ
+lock and must draw a TSan race report, and so must the pre-lock bodies (source and
+header of the tree at PRE_LOCK, read with git); the others make the last try before a
+refusal refuse with pages free. --mutants runs them all. --source models any other
+copy of magazines.c, with the header it was written for (--header), and must fail. Host doubles: zone, CPU id, spinlocks; an IRQ
 mask excludes nothing on a peer CPU. Not an ARM memory model.
 """
 from pathlib import Path
@@ -14,9 +14,13 @@ import argparse,json,os,re,shutil,subprocess,tempfile,importlib.util
 ROOT=Path(__file__).resolve().parent.parent
 spec=importlib.util.spec_from_file_location('progress_fixture',ROOT/'tools/test-9p-client-progress.py');helper=importlib.util.module_from_spec(spec);spec.loader.exec_module(helper)
 LLVM_CC=Path(os.environ.get('LLVM_PREFIX','/opt/homebrew/opt/llvm'))/'bin/clang'
-NAMES=['magazines_init','order_to_mag_idx','mag_idx_to_order','my_cpu','mag_refill','mag_drain','mag_alloc','mag_free','magazines_drain_all']
-# mag_short, mag_alloc_last and magazines_held_pages are not in the older source.
-DEFINES=['MAGAZINE_SIZE','MAG_IDX_ORDER_4K','MAG_IDX_ORDER_2M','NUM_MAG_ORDERS']
+NAMES=['magazines_init','my_cpu','mag_refill','mag_drain','mag_alloc','mag_free','magazines_drain_all']
+BY_ORDER=['order_to_mag_idx','mag_idx_to_order']   # only in a source with a magazine for each of two orders
+LAST_TRY=['mag_short','mag_alloc_last']   # not in the older source
+HELD=['magazines_held_pages']
+DEFINED=re.compile(r'^[A-Za-z][\w \t*]*?(\w+)\([^;{}]*\)\s*\{',re.M)
+DEFINES=['MAGAZINE_SIZE']
+BY_ORDER_DEFINES=['MAG_IDX_ORDER_4K','MAG_IDX_ORDER_2M','NUM_MAG_ORDERS']
 TSAN_EXIT=66
 # The tree before vote 16 gave each CPU's set its lock: the race the lock closed.
 PRE_LOCK='b057de8eb'
@@ -30,6 +34,9 @@ MUTANTS=[
 # The same for the last try: with one side gone an allocator is refused while pages lie parked.
 REFUSALS=[
  ('last-try-no-drain','mag_alloc_last','    magazines_drain_all();\n',''),
+ ('last-try-own-alone','mag_alloc_last','    magazines_drain_all();\n',
+  '    struct percpu_data *pc = &g_percpu[my_cpu()];\n    spin_lock(&pc->lock);\n'
+  '    while (pc->mag.count > 0) buddy_free(&g_zone0, pc->mag.entries[--pc->mag.count], 0);\n    spin_unlock(&pc->lock);\n'),
  ('refill-parks','mag_refill','mag_short() ? 1 : MAGAZINE_SIZE / 2','MAGAZINE_SIZE / 2'),
  ('free-parks','mag_free','    if (mag_short()) {\n','    if (0) {\n'),
 ]
@@ -40,8 +47,10 @@ def unlock_too(label,body):
     if label in('alloc-unlocked','free-unlocked'):return body.replace('spin_unlock(&pc->lock);','')
     return body
 def model(source,header,mutant=None):
-    last='mag_alloc_last' in source;held='magazines_held_pages' in source
-    names=['mag_short']*last+NAMES+['mag_alloc_last']*last+['magazines_held_pages']*held
+    last='mag_alloc_last' in source;two='order_to_mag_idx' in source;held='magazines_held_pages' in source
+    names=LAST_TRY[:1]*last+BY_ORDER*two+NAMES+LAST_TRY[1:]*last+HELD*held
+    # A function the harness does not know would be missing from the model without a word.
+    extra=set(DEFINED.findall(source))^set(names);assert not extra,('not in the model, or not in the source',sorted(extra))
     bodies={n:helper.function(source,n) for n in names}
     assert not last or source.count('static u32 g_mag_short;')==1
     if mutant:
@@ -49,7 +58,7 @@ def model(source,header,mutant=None):
         assert bodies[fn].count(old)==1,(label,old)
         bodies[fn]=unlock_too(label,bodies[fn].replace(old,new))
     defs=[]
-    for d in DEFINES:
+    for d in DEFINES+BY_ORDER_DEFINES*two:
         m=re.search(r'^#define\s+'+d+r'\s+(\S+)',header,re.M);assert m,d;defs.append(f'#define {d} {m.group(1)}')
     structs=[]
     for s in ('struct magazine {','struct percpu_data {'):
@@ -62,10 +71,11 @@ def model(source,header,mutant=None):
     return t
 def main():
     p=argparse.ArgumentParser();p.add_argument('--logs',type=Path,required=True);p.add_argument('--mutants',action='store_true')
-    p.add_argument('--source',type=Path,help='a magazines.c to model instead of the tree\'s; the run must then FAIL');p.add_argument('--iters',default='4000')
+    p.add_argument('--source',type=Path,help='a magazines.c to model instead of the tree\'s; the run must then FAIL')
+    p.add_argument('--header',type=Path,help='the magazines.h that --source was written for (default: the tree\'s)');p.add_argument('--iters',default='4000')
     a=p.parse_args();a.logs.mkdir(parents=True,exist_ok=True)
-    source=(a.source or ROOT/'mm/magazines.c').read_text();header=(ROOT/'mm/magazines.h').read_text()
-    pre=subprocess.run(['git','-C',str(ROOT),'show',f'{PRE_LOCK}:mm/magazines.c'],capture_output=True,text=True,check=True).stdout
+    source=(a.source or ROOT/'mm/magazines.c').read_text();header=(a.header or ROOT/'mm/magazines.h').read_text()
+    pre,pre_header=(subprocess.run(['git','-C',str(ROOT),'show',f'{PRE_LOCK}:mm/magazines.{x}'],capture_output=True,text=True,check=True).stdout for x in 'ch')
     assert 'spin_lock(&pc->lock)' not in pre and 'spin_lock(&pc->lock)' in (ROOT/'mm/magazines.c').read_text(),'PRE_LOCK is not the pre-lock tree'
     cc=os.environ.get('CC') or (str(LLVM_CC) if LLVM_CC.exists() else 'clang')
     sdk=subprocess.run(['xcrun','--show-sdk-path'],capture_output=True,text=True) if shutil.which('xcrun') else None
@@ -78,7 +88,7 @@ def main():
         legs+=[(m[0],m,source,None,FULL_POOL) for m in REFUSALS]
     with tempfile.TemporaryDirectory(prefix='magazines-') as tmp:
         for name,mut,body,must_race,pool in legs:
-            f=Path(tmp)/(name+'.c');f.write_text(model(body,header,mut));exe=f.with_suffix('')
+            f=Path(tmp)/(name+'.c');f.write_text(model(body,pre_header if body is pre else header,mut));exe=f.with_suffix('')
             cmd=[cc,'-std=c11','-O1','-g','-Wall','-Wextra','-Werror','-fsanitize=thread',str(f),'-o',str(exe)]
             if sdk and sdk.returncode==0:cmd+=['-isysroot',sdk.stdout.strip()]
             (a.logs/(name+'-command.json')).write_text(json.dumps(cmd)+'\n')

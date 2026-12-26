@@ -32,6 +32,7 @@
 #include <thylacine/caps.h>
 #include <thylacine/handle.h>
 #include <thylacine/loom.h>
+#include <thylacine/memaccount.h>
 #include <thylacine/path.h>
 #include <thylacine/territory.h>
 #include <thylacine/9p_attach.h>
@@ -3097,7 +3098,7 @@ static void npm_hold(u32 n) {
 static void npm_let_go(void) {
     struct p9_client *c = fx_np_client();
     spin_lock(&c->lock);
-    for (u32 i = 0; i < g_npm_held; i++) p9_session_abort_unsent(&c->session, g_npm_tags[i]);
+    for (u32 i = 0; i < g_npm_held; i++) (void)p9_session_retract_unsent(&c->session, g_npm_tags[i]);
     spin_unlock(&c->lock);
     g_npm_held = 0;
 }
@@ -12316,52 +12317,69 @@ void test_dev9p_f3_plain_walk_death_fails_the_walk(void) {
     }
 }
 
-// An op never sent for want of memory for its frame. One that only looks says ENOMEM,
-// so that a union takes it for a shortage and no hole; the control has the memory. Any
-// other op keeps EIO, by which the closer knows a write it may send again.
+// A walk that names a new fid where the table may not grow for want of memory. It
+// says ENOMEM, so that a union takes it for a shortage and no hole, in the plain walk
+// and in the one that asks for the attributes. An op that names no new fid needs no
+// memory, and with some to be had the walks answer too. A user's thread asks: the
+// kernel's own have a reserve.
+static struct { struct Spoor *root; int walk, many, stat; u16 n; volatile bool here, go; } g_nm;
+static struct test_dying g_nm_thread;
+
+static void nm_look(void *arg) {
+    (void)arg;
+    struct Spoor *root = g_nm.root, *nc = spoor_clone(root);
+    struct t_stat st;
+    if (!nc) return;
+    __atomic_store_n(&g_nm.here, true, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&g_nm.go, __ATOMIC_ACQUIRE)) sched();
+    struct Walkqid *w = dev_walk(root, nc, NULL, 0, &g_nm.walk);
+    if (w) { walkqid_free(w); spoor_clunk(nc); }
+    else   { nc->aux = NULL; spoor_unref(nc); }
+    g_nm.stat = spoor_stat_native(root, &st);
+    const u8 *name = (const u8 *)"x";
+    const size_t len = 1;
+    u32 new_fid = P9_NOFID;
+    struct p9_qid qid;
+    struct p9_attr attr;
+    struct p9_client *c = fx_client();
+    g_nm.many = p9_client_walkgetattr(c, ((struct dev9p_priv *)root->aux)->fid, &new_fid,
+                                      P9_GETATTR_BASIC, 1, &name, &len, &g_nm.n, &qid, &attr);
+    if (g_nm.many == 0 && g_nm.n == 1) (void)p9_client_clunk_async(c, new_fid);
+}
+
 void test_dev9p_no_memory_is_told(void) {
     struct Spoor *root = make_open_client_and_root();
     TEST_ASSERT(root != NULL, "root");
     struct p9_client *c = fx_client();
-    int walk[2] = { -1, -1 }, stat[2] = { -1, -1 }, open[2] = { -1, -1 }, set = -1;
-    int many = -1, list = -1;
+    p9_session_use_pool(&c->session, account_root(), NULL, 0);
+    size_t used = p9_session_fill_fids_for_test(&c->session, P9_FID_CHUNK);
+    int walk[2], many[2], stat[2];
+    bool ran[2] = { false, false };
     for (u32 k = 0; k < 2; k++) {
-        struct t_stat st;
-        struct Spoor *nc = spoor_clone(root), *f = spoor_clone(root);
-        if (!nc || !f) break;
-        struct Walkqid *w = dev9p.walk(root, f, NULL, 0);
-        if (w) walkqid_free(w);
-        p9_client_test_set_unsent(k == 0 ? c : NULL);
-        struct Walkqid *w2 = dev_walk(root, nc, NULL, 0, &walk[k]);
-        stat[k] = spoor_stat_native(root, &st);
-        open[k] = dev9p.open(f, 0) ? 0 : (int)spoor_open_errno(f);
-        if (k == 0) {
-            const u32 fid = ((struct dev9p_priv *)root->aux)->fid;
-            const u8 *name = (const u8 *)"x";
-            const size_t len = 1;
-            u32 new_fid = P9_NOFID, count = 0;
-            u16 n = 0;
-            struct p9_qid qid;
-            struct p9_attr attr;
-            u8 out[64];
-            set  = p9_client_fsync(c, fid, 0);
-            many = p9_client_walkgetattr(c, fid, &new_fid, P9_GETATTR_BASIC, 1, &name, &len,
-                                         &n, &qid, &attr);
-            list = p9_client_readdir(c, fid, 0, sizeof out, out, &count);
-        }
-        p9_client_test_set_unsent(NULL);
-        if (w2) { walkqid_free(w2); spoor_clunk(nc); }
-        else    { nc->aux = NULL; spoor_unref(nc); }
-        spoor_clunk(f);
+        g_nm.root = root;
+        g_nm.walk = g_nm.many = g_nm.stat = -1;
+        g_nm.here = g_nm.go = false;
+        if (!test_dying_start(&g_nm_thread, nm_look, NULL, /*dead_now=*/false)) break;
+        // The pool is filled once the thread has what it needs to run.
+        TEST_YIELD_UNTIL_SOFT(g_nm.here || test_dying_done(&g_nm_thread));
+        (void)image_cache_evict_idle_for_test();
+        const u32 park = k == 0 ? capacity_pool_pages() - capacity_pool_charged() : 0;
+        if (park) capacity_pool_park_for_test(park);
+        __atomic_store_n(&g_nm.go, true, __ATOMIC_RELEASE);
+        TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_nm_thread));
+        ran[k] = test_dying_done(&g_nm_thread);
+        if (park) capacity_pool_unpark_for_test(park);
+        if (!ran[k]) break;                     // it keeps the root and the client
+        test_dying_reap(&g_nm_thread);
+        walk[k] = g_nm.walk; many[k] = g_nm.many; stat[k] = g_nm.stat;
     }
+    TEST_ASSERT(ran[0] && ran[1], "both threads ran");
     bool live = !c->dead;
     teardown(root);
+    TEST_EXPECT_EQ(used, (size_t)P9_FID_CHUNK, "premise: the table's first chunk is full");
     TEST_EXPECT_EQ(walk[0], T_E_NOMEM, "a walk");
-    TEST_EXPECT_EQ(stat[0], -T_E_NOMEM, "a stat");
-    TEST_EXPECT_EQ(open[0], -T_E_NOMEM, "an open");
-    TEST_EXPECT_EQ(many, -P9_E_NOMEM, "a walk that asks for the attributes");
-    TEST_EXPECT_EQ(list, -P9_E_NOMEM, "a listing");
-    TEST_EXPECT_EQ(set, -P9_E_IO, "an op that is no look keeps EIO");
-    TEST_ASSERT(walk[1] == 0 && stat[1] == 0 && open[1] == 0, "control: with memory each answers");
+    TEST_EXPECT_EQ(many[0], -P9_E_NOMEM, "a walk that asks for the attributes");
+    TEST_EXPECT_EQ(stat[0], 0, "an op that names no new fid needs no memory");
+    TEST_ASSERT(walk[1] == 0 && many[1] == 0 && stat[1] == 0, "control: with memory each answers");
     TEST_ASSERT(live, "the session lives");
 }

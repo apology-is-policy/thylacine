@@ -555,6 +555,16 @@ predecessor's result. A ring of 4096 costs 384 pages and not 128. The drain gate
 walk (`chain_pass`), where each held entry used to walk the chain again. A private ring has no
 chain.
 
+**A walk goes on from the entry it sent** (2026-12-25). Each look of `loom_admit_chain` used to begin
+at the head, so an ENTER that opened a held chain of 8192 entries passed 33 million. The entry it took
+(`at`) and what it knows of the ones before (`before`) carry over to the next look. What `before` says
+can only go stale towards refusing, since a done entry never goes back; what opened behind the walk is
+found by a look from the head, and the loop ends only when such a look finds nothing. The lock is let go
+for each send, and a sibling can then give the chain back to the ring and hold new entries in the same
+memory: `chain_gen` counts that, and a walk that finds it moved begins at the head. Without the count an
+entry is started twice, which the model shows. Tests: `loom.chain_costs_its_length`,
+`loom.chain_moves_under_a_look`.
+
 **So do the operations** (audit round 4 of B-4, B4-3). `with_ops` gives a ring `cq_entries` of them,
 fifteen to a page, in single pages of the user pool that `loom_op_pages` adds to the same charge.
 One is 272 bytes, and fifteen leave eight of the page's 4,088 for them: a field that fits no gap
@@ -600,9 +610,11 @@ name no entry. The model does not ask whether LINK and DRAIN keep their order. `
 exception for when an entry was taken, and counts the op and chain lists after every step. Both run on every
 build; planted faults for each in `tools/test-host-boundaries.sh`. The second also makes the ring's pools with
 the kernel's own `with_chain` and `with_ops`, and refuses a user's ring a page that is exempt from the pool's
-bound: in a boot the op pages are refused right after, so only a passing overdraft would tell. It runs the code
-without `chain_pass`'s `undone` too, and that must stay clean: `async_inflight`, `admitting`, the barrier and the
-walk's order cover that gate today, which stays because it is `DrainAdmits` said directly. Both refuse a buffer's
+bound: in a boot the op pages are refused right after, so only a passing overdraft would tell. Between two looks
+of the chain's walk it lets a reply come or a sibling make a whole call; it holds each walk to twice the chain's
+length, and twice more for each such event; and after each it says, without the walk's own words, that no entry
+is left which may start. `chain_pass`'s `undone` is a fault there like the other gates: while each look began at
+the head, the walk's order covered it. Both refuse a buffer's
 pin that goes without its own hold, the claim on what the buffer costs its owner. Neither has the real 9P client or ARM's
 weaker ordering. A cut function that is renamed, or a new one that a cut one calls, needs its name in the
 driver's list.

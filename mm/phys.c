@@ -416,38 +416,30 @@ static u32 capacity_reclaim(u32 want) {
 // Public alloc / free API.
 // ---------------------------------------------------------------------------
 
+void pages_zero(struct page *p, size_t n) {
+    // Through the kernel's direct map, which no TTBR0 change touches.
+    u64 *q = pa_to_kva(page_to_pa(p));
+    for (size_t i = 0; i < n * (PAGE_SIZE / 8); i++) q[i] = 0;
+
+    // Drained into the inner-shareable domain before the caller has the pages:
+    // another CPU may map one at another VA (a user page fault installs the PTE
+    // there) and must not read what was in it before.
+    __asm__ __volatile__("dsb ish" ::: "memory");
+}
+
 struct page *alloc_pages(unsigned order, unsigned flags) {
     struct page *p = mag_alloc(order);
     if (!p) {
-        // Magazine miss (or order isn't magazine-managed). Buddy direct.
+        // More than a single page, or a magazine miss. Buddy direct.
         p = buddy_alloc(&g_zone0, order);
     }
-    // What the CPUs keep parked is free memory, up to 32 MiB each in 2 MiB blocks, and no use
-    // to another order until the buddy has it: only a caller that can do without is refused
-    // before that.
+    // The single pages that the CPUs keep parked are free memory, and each keeps the block around
+    // it from merging until the buddy has it: only a caller that can do without is refused before
+    // that.
     if (!p && order <= MAX_ORDER && !(flags & KP_NOWAIT)) p = mag_alloc_last(order);
     if (!p) return NULL;
 
-    if (flags & KP_ZERO) {
-        // P3-Bb: zero the allocated region via the kernel direct map.
-        // Pre-P3-Bb this used TTBR0 identity (PA-as-VA); now we use
-        // the high-VA direct map at KERNEL_DIRECT_MAP_BASE so the
-        // zeroing loop is unaffected by future TTBR0 changes.
-        u64 *q = pa_to_kva(page_to_pa(p));
-        u64 n  = (1ull << order) << PAGE_SHIFT;
-        for (u64 i = 0; i < n / 8; i++) q[i] = 0;
-
-        // F5 (audit-r-memory-model): drain the zeroing stores into the
-        // inner-shareable domain before returning the PA to the caller.
-        // At single-CPU v1.0 this is benign (store-to-load forwarding
-        // serves any same-CPU reload), but at Phase 5+ SMP a second
-        // CPU mapping the same PA via a different VA (e.g., the user
-        // page-fault handler installs a PTE on another CPU and the
-        // user faults in to it) could see pre-zero garbage without
-        // this barrier. Trivial cost (single dsb ish per allocation);
-        // defense-in-depth.
-        __asm__ __volatile__("dsb ish" ::: "memory");
-    }
+    if (flags & KP_ZERO) pages_zero(p, (size_t)1 << order);
     return p;
 }
 

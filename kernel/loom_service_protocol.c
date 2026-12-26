@@ -43,6 +43,7 @@ static int protocol_no_close(void *ctx) { (void)ctx; return -1; }
 static bool protocol_no_recv_ready(void *ctx, struct poll_waiter *pw) {
     (void)ctx; (void)pw; return true;
 }
+static bool protocol_no_send_ready(void *ctx, size_t need, struct poll_waiter *pw) { (void)ctx; (void)need; (void)pw; return true; }
 static int protocol_no_recv_now(void *ctx, u8 *buf, size_t len) {
     (void)ctx; (void)buf; (void)len; return -1;
 }
@@ -144,6 +145,7 @@ int loom_private_protocol_prepare(struct Loom *l, struct loom_service_ref target
     struct p9_transport_ops unused = { .send=protocol_no_send, .recv=protocol_no_recv,
                                       .close=protocol_no_close,
                                       .recv_ready=protocol_no_recv_ready,
+                                      .send_ready=protocol_no_send_ready,
                                       .recv_now=protocol_no_recv_now, .ctx=NULL };
     rc = p9_client_init_preallocated(&p->client, 0, msize, unused,
                                      p->recv_storage, msize, p->send_storage, msize);

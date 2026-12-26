@@ -521,11 +521,11 @@ struct Thread {
     // false at reader_recv_frame entry; owner-only; not rfork-propagated.
     bool               note_unwound;
 
-    // 11b-9p: scopes the caught-note recv interrupt to the WAIT path. reader_recv_frame
-    // sets this from its caught_ok param around do_reader_recv_frame; srvconn_client_recv
-    // reads it to pick tsleep_noteintr (WAIT-path election) vs tsleep (the send-path
-    // self-pump / drain / SQPOLL callers, which must NOT caught-unwind -- a drained-nothing
-    // unwind there would livelock the send retry). Owner-only; cleared at recv exit.
+    // 11b-9p: may a caught note end the reader's recv? reader_recv_frame sets this from
+    // its caught_ok param around do_reader_recv_frame; srvconn_client_recv reads it to
+    // pick tsleep_noteintr vs tsleep. The one caller that says no waits for an op that a
+    // note has interrupted already: the note stays pending, so the recv would end at once,
+    // every time. Owner-only; cleared at recv exit.
     bool               recv_caught_ok;
 
     // ARCH 8.8.3 (signal(7)'s list): may a CAUGHT note unwind this thread's

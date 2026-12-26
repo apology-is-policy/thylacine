@@ -30,12 +30,12 @@
 // all -- passing NULL settles nothing and leaves an eager region charged, which
 // is the safe direction and the wrong one for this fixture.
 static bool lp_detach_settling(struct Proc *p, u64 vaddr, u32 length) {
-    struct vma_gone gone = { 0 };
+    struct vma_dead gone = { 0 };
     spin_lock(&p->as->lock);
     int rc = vma_detach_range_in(p->as, proc_resource_exempt(p), p,
                                  vaddr, (u64)length, 0, &gone);
     spin_unlock(&p->as->lock);
-    vma_gone_finish(&gone);
+    vma_dead_finish(&gone);
     return rc == 0;
 }
 

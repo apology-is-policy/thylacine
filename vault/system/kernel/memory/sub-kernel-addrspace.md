@@ -212,6 +212,17 @@ as Linux keeps them across fork; reclaiming them made every break free and
 rebuild the path, and at the pool's edge could refuse a page the parent
 already held ([[sub-kernel-mmu]]).
 
+The clone is one hold of `src->lock`, and the program chooses how much there is to
+clone. So the long part of phase 1 goes ahead of the hold (2026-12-25,
+`burrow_fork_ahead`, [[sub-kernel-burrow]]): 256 leaves at a time, with the lock
+free and the CPU offered in between. That takes nothing from the argument above. A
+sibling's write may put a leaf back meanwhile, and phase 1 then takes it in the hold, as
+it takes the last piece (`long_loops.fork_pieces`). Before that the fork
+finishes what other threads' unmaps have taken and not yet given back, and once more if
+another took something meanwhile (`long_loops.beside_what_leaves`), because the copy of a Burrow
+takes every page in it. A thread that is to die ends the fork in either wait, with nothing
+cloned: others may go on unmapping for as long as they like (`long_loops.dying_fork`).
+
 Phase 3 is separate from phase 1 *despite both touching the parent*
 because the two are asymmetric in recoverability: the uninstall is undone
 by re-faulting, and `VMA_FLAG_COW` is never cleared. So a failed fork
@@ -225,7 +236,7 @@ and never learns a fork was attempted.
 | `ANON_LAZY` | **cloned ONCE per source Burrow**, both sides flagged COW | per-page ownership exists to break; the pieces a protect left all map the one clone (the cursor, below) |
 | `FILE` | **shared** | read-only by construction; sharing is the point of the I-36 Image cache |
 | `WATERHOLE` | refused, as every SHARED_IN mapping | its count would double for a Proc that never asked |
-| `ANON_SHARED` | **shared, writable** (2026-11-14, votes 117 + 119) | sharing is the point: `MAP_SHARED` memory, the first writable share across a fork. The child's VMA names the parent's Burrow with the ceiling as its only flags -- no `VMA_FLAG_COW` (so `vma_is_cow` leaves the parent's writable leaves in place) and no `VMA_FLAG_PAYER` (the child is a sharer, paying its own leaves; [[sub-kernel-burrow]]'s payer record pays the pages). Nothing is charged at the fork |
+| `ANON_SHARED` | **shared, writable** (2026-11-14, votes 117 + 119) | sharing is the point: `MAP_SHARED` memory, the first writable share across a fork. The child's VMA names the parent's Burrow with the ceiling as its only flags -- no `VMA_FLAG_COW` (so `vma_is_cow` leaves the parent's writable leaves in place) and a stake of its own that does not pay (`struct Stake`, [[sub-kernel-vma]]: the child is a sharer, paying its own leaves; [[sub-kernel-burrow]]'s payer record pays the pages). Nothing is charged at the fork |
 | `ANON` with a read-only CEILING | **shared** | one indivisible buddy block that nothing can EVER write -- the ceiling, not the current prot (B-1a) |
 | `ANON` with WRITE in its ceiling | **refused** | no per-page ownership for a break to take, and a raise could make it writable again |
 | guard | reproduced as a guard | dropping it silently deletes the child's stack guard page |
@@ -337,10 +348,11 @@ private images since vote 118, shared anonymous memory since vote 119 -- under
 `g_payer_lock`, never `as->lock`; [[sub-kernel-burrow]]).
 `keyed` is the head of the list of mappings whose futexes are named by their Burrow, kept under
 `lock` in the same two places and tested against NULL without it ([[sub-kernel-vma]],
-[[sub-kernel-torpor]]). The claims
-that mappings have on the account of the space's Proc are not here but in the mappings (MM-2,
-[[sub-kernel-vma]], [[sub-kernel-retention]]); an account may not be touched under `lock`, so a
-removal hands them to its caller. `addrspace_destroy` calls
+[[sub-kernel-torpor]]). `leaving` links, under `lock`, what each unmap in progress has taken
+and not yet given back ([[sub-kernel-vma]], `struct vma_gone`); the final drop asserts that it
+is empty. The claims that mappings have on the account of the space's Proc are not here but in
+the mappings (MM-2, [[sub-kernel-vma]], [[sub-kernel-retention]]); an account may not be touched
+under `lock`, so a removal hands them to its caller. `addrspace_destroy` calls
 `burrow_payers_lapse` after `vma_drain_in`: the record-paid Burrows only this
 space held were freed by the drain (refunding a count that dies with the
 space), and every record left -- an image or a shared region surviving in a
@@ -559,7 +571,8 @@ What a change must re-establish:
 
 - **The clone's unbounded walk.** Three passes under one hold of the
   parent's lock, linear in VMA count (the build was quadratic until the
-  tail cursor, 2026-11-14). The [[lock-vma]] discipline requires consumers
+  tail cursor, 2026-11-14): 68 ms on the Pi for 32768 mappings, half of the cap
+  (2026-12-25). The [[lock-vma]] discipline requires consumers
   to bound their own walks, and this one does not. Two /proc readers still
   wait on a space's lock while holding `g_proc_table_lock` with interrupts
   off (`format_maps`, the mem copy), so a long clone stalls them and every
@@ -670,7 +683,7 @@ carry it), `capacity.pool_refuses_users_keeps_tcb` (with the pool parked at K
 pages a user Proc far below its own budget is refused at exactly K, the TCB is
 not, every charge returns), `capacity.death_returns_charges_to_pool` (a Proc
 dying with pages, nodes and an eager region returns all of it) and
-`capacity.replace_window_releases_orphans` (through `burrow_map_fixed_in`).
+`capacity.replace_window_releases_orphans` (through `burrow_map_fixed`).
 `test_resource.c`'s cap tests run on a NARROWED budget (`proc_alloc_in(NULL,
 4096)`) because the default is now a figure every live space draws on, and its
 spawn-resolve test exercises the raise from a narrowed parent -- the only

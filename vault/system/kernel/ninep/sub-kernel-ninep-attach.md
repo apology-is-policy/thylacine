@@ -17,8 +17,8 @@ updated: 2026-12-26
 ## The closer's queue and the reclaim (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
 `p9_attached_defer_close` hands a fid it queues to the kernel (`p9_client_fid_queue`, in the
-queuing close's class): its binder is uncharged, and a walk at its limit waits for the closer's
-push as for a staged reservation. `closer_serve` unqueues a fid whose Tclunk it never sent
+queuing close's class): its binder is uncharged, and a walk at its limit parks for the closer's
+push. `closer_serve` unqueues a fid whose Tclunk it never sent
 (`p9_client_fid_unqueue`, which signals progress), so nothing waits for it. `p9_attached_root_spoor`
 installs `attached_reclaim` with the orphan sink; it calls `dev9p_reclaim` with this session as the
 owner, so a reclaimed Tclunk that cannot be sent goes to this closer.
@@ -177,7 +177,7 @@ Tclunk is sent.
   publisher goes through it (SYS_ATTACH_9P, `srvconn_attach_dev9p_root`).
 - Each closer entry records its Tclunk's class (`p9_closer_entry.exempt`, FT-3a1,
   2026-12-15): `p9_attached_defer_close` the caller's (`p9_client_caller_exempt`, the close
-  that queued it), `attached_orphan_sink` the binding walk's; `closer_send` sends it with
+  that queued it), `attached_orphan_sink` the binding walk's; `closer_serve` sends it with
   `p9_client_clunk_async_for`, so the Tclunk's reservation carries the right class at the
   reserve boundary (ARCH 21.12 part 6).
 - The closer: `p9_attached_defer_clunk(a, fid)` queues a bound fid whose
@@ -198,11 +198,9 @@ Tclunk is sent.
   closer. On `-1` the caller still owns the job. `p9_attached_defer_clunk` is
   the job-less form. A job whose run fails with `-P9_E_IO`, or `-P9_E_NOMEM` (a walk
   of its own that found no memory), while the fid is
-  still bound is run again with `closer_send`'s backoff (`closer_run_job`: 10
-  tries from 1 ms, about 1 s): a write never sent for want of memory comes
-  back as the same `-EIO` as a server's refusal (its EIO, or its EBADF, which
-  `map_error` folds to EIO since vote 2026-10-21 #16, so a server's EBADF on a
-  close job is retried too where it once ended the job), and a resend at the run's
+  still bound is run again after a wait (`closer_run_job`: 10
+  tries from 1 ms, doubling, about 1 s): a server's EIO may pass (its EBADF too, which
+  `map_error` folds to EIO since vote 2026-10-21 #16), and a resend at the run's
   explicit offsets is idempotent (witness
   `p9_closer.close_job_retries_a_refused_write`). A job whose run still fails
   while the session holds the fid prints `9p: close: flush of fid N failed rc R`
@@ -270,14 +268,13 @@ each step's ordering is load-bearing):
    (16c R1-F1): the serial handshake is wall-clock-bounded — a hung server
    times out instead of wedging the caller; a handshake timeout tears down
    an UNSHARED client, so no desync is possible. Both of its waits read the
-   deadline: the recv, and a back-pressured Tattach's wait for room in c2s
+   deadline: the recv, and the Tattach's wait for room in c2s
    (vote M70) -- a server that answers Tversion before reading the bytes an
    EL0 client left in c2s, then goes quiet, fails the attach -EIO at the
    deadline (`9p_srvconn_transport.handshake_room_wait_ends_at_the_deadline`;
-   [[sub-kernel-ninep-client]]). An Rattach staged before the Tattach is on
-   the wire answers an unsent op: the demux fails the session closed and the
-   attach fails -EIO at once (R19,
-   `9p_srvconn_transport.handshake_early_rattach_fails_the_attach`).
+   [[sub-kernel-ninep-client]]). An Rattach that comes before the Tattach is built answers
+   nobody, and the attach ends at that deadline too
+   (`9p_srvconn_transport.handshake_early_rattach_is_no_attach`).
 4. `p9_attached_create` with n_uname = `who->principal_id`, or
    `PRINCIPAL_NONE` when caped (nothing identity-bearing crosses to a
    server whose ids are foreign), and **msize = recv_cap = `srvconn_msize(cn)`** —
@@ -499,9 +496,8 @@ the kick arrived before the retiree's switch.
   again. While entries remain they hold references, so the session outlives
   every unref but the last, and the closer lets go of the session
   (`closer_busy = false`) before that one.
-- A closer is kproc's and never dies, so its own `-P9_E_AGAIN` is a spill
-  buffer that could not be allocated: it retries 10 times from 1 ms,
-  doubling (~1 s), then reports the fid as a live leak.
+- A closer is kproc's, which never dies and never stops, so its Tclunk waits for a tag and for
+  room and is sent once: on a live session nothing refuses it.
 - A session that died while its entry waited refuses the Tclunk with
   `-P9_E_IO`; its fids died with it, and the entry is dropped quietly
   (`dropped`, no refusal line).
@@ -554,12 +550,12 @@ idle_parked, retired, runq, pending, sent, dropped, refused, spawned,
 spawn_failed, reaped, live_refusals, unlocks_lost).
 
 `p9_close_unlock_lost(fid, rc)` prints `9p: close: unlock of fid N failed rc R` and counts
-`unlocks_lost`: a close's unlock of a fid a live session still holds never reached the
-server within the caller's bound, so the open keeps its locks until its last reference
-clunks the fid ([[sub-kernel-ninep-dev9p]]). A refusal is the server's answer and is not
+`unlocks_lost`: a close that may not wait owed its unlock to a closer, and the job for it
+could not be allocated, so the open keeps its locks until its last reference
+clunks the fid ([[sub-kernel-ninep-dev9p]]). A closer's own unlock is always sent. A refusal is
+the server's answer and is not
 reported: Stratum answers ESTALE for a file unlinked under the lock, whose records went
-with it (round 2 F2, 2026-11-09). The closer's own patience bounds a closer's
-unlock (`P9_RESEND_CLOSER`, about the ~1 s of `CLOSER_RETRIES`). The flush-quiet test
+with it (round 2 F2, 2026-11-09). The flush-quiet test
 knob silences the line, not the count.
 
 `p9_close_job_lost` prints the flush-failed line and counts a job error for a job alone,
@@ -717,23 +713,19 @@ input.)
 ## Tests
 
 `kernel/test/test_9p_closer.c` (`p9_closer.*`, 2026-09-29, each seen red by a
-sabotage). The unlock legs (2026-11-06, bounded 2026-11-09; [[sub-kernel-ninep-client]]'s
-`p9_client_unlock`): `unlock_waits_out_a_reply_oom`,
-`close_unlock_waits_out_a_reply_oom` and `closer_unlock_waits_out_a_reply_oom`. Each
-refuses the session's sends (`p9_client_test_set_unsent`). The control in the
-first: `p9_client_lock`'s unlock fails, never reaches the server, and the fid stays
-bound. In each, the sender is still waiting after two refused sends, with nothing on the
-wire. Once sends go out again, exactly one UNLCK reaches the server. The senders are
+sabotage). The unlock legs (2026-11-06; for the wait for room, 2026-12-25):
+`unlock_waits_for_room`, `close_unlock_waits_for_room` and `closer_unlock_waits_for_room`. In
+each the ring is full and the reader held: the sender parks with nothing on the wire, and
+once there is room exactly one UNLCK reaches the server. The senders are
 dev9p's unlock on a kernel thread, a last close on a kernel thread, and a closer's job
 for a close on a dying thread whose open another reference keeps alive.
-`exit_close_unlock_sends_once`: a close under `exit_close_active` returns while the
-shortage lasts, sent once, the unlock owed; the last reference's clunk reaches the server
-and no UNLCK does. `closer_unlock_gives_up_loudly`: a shortage past the closer's patience
-ends its job after `P9_RESEND_CLOSER` sends, one `unlocks_lost`, no UNLCK, the grant set
-again. `exit_close_refused_unlock_is_answered` and `closer_refused_unlock_is_answered`: a
+`lock_ident_waits_for_room` is the same for `dev9p.lock_ident`'s Tgetattr.
+`exit_close_unlock_killed_stays_owed`: the close of a Proc that is ending waits like any other
+(`exit_close_active`), a kill that finds it ending forces it, and the unlock is owed: the last
+reference's clunk reaches the server and no UNLCK does.
+`exit_close_refused_unlock_is_answered` and `closer_refused_unlock_is_answered`: a
 server that refuses the unlock (EAGAIN and EINTR at an exit's close, ESTALE at a closer's)
-leaves nothing owed, nothing reported. `lock_ident_waits_out_a_reply_oom`: `dev9p.lock_ident` waits out the shortage and
-one Tgetattr reaches the server. `unlock_ends_when_its_session_dies`: the session's death
+leaves nothing owed, nothing reported. `unlock_ends_when_its_session_dies`: the session's death
 ends the wait with EIO. A leg whose sender never returned skips its teardown and latches
 `g_uo_abandoned`, which refuses every later unlock leg rather than share its session. The older legs: `dying_close_delivers_tclunk` (a dying thread drops a walked
 Spoor's last reference over an owned session, and a closer sends the
@@ -752,8 +744,8 @@ lands while a successful spawn is held before its `ready`: the flag is still
 set, so no second spare), `orphan_oom_on_dead_session_quiet` (the sink's node
 fails on a session a peer marked dead: -1, the fid stays bound, no refusal
 line), and `clunk_killed_while_self_pumping` (a sender reading the
-replies itself, killed in that read over the stall transport: the session
-stays live and the Tclunk is taken back, fid bound), and
+replies itself while it waits for room, killed in that read over the stall transport: the
+session stays live, nothing was built, the fid is bound), and
 `exit_close_hands_off_tclunk` (2026-10-07, exit-close part A: a thread under
 `exit_close_active` drops a walked Spoor while the request ring is full and
 the reader held; it returns without waiting and a closer sends the Tclunk --
@@ -769,7 +761,9 @@ reference returns at once, as any `Dev.close` does). Each checks the Twrite's of
 and byte sum, that it precedes the Tclunk, one job, and the write-behind budget
 back at its baseline. Each leaves the pool as
 it found it -- one closer, idle and asleep (`idle_parked`), nothing queued.
-The stall transport wraps the mq loopback and declares no `hangup` (ARCH
+The stall transport wraps the mq loopback, says no to who asks for room while it stalls (a
+wrapper that left the mq's own yes in place would end the session at the refused push), and
+declares no `hangup` (ARCH
 21.10): forwarding the inner op would hand it the wrapper's ctx, and the mq
 backend has none to forward, so its server learns of a death at the close.
 

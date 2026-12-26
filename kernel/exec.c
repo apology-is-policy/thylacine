@@ -33,6 +33,7 @@
 #include <thylacine/burrow.h>
 #include <thylacine/vdso.h>     // vdso_clock_burrow (map the RO clock page, #343)
 #include "../arch/arm64/hwfeat.h" // g_hw_features.linux_hwcap (the AT_HWCAP word)
+#include <thylacine/sched.h>    // sched_loop_pause
 #include <thylacine/dev.h>      // REVENANT R-4: exe->dev->read for the file-backed path
 #include <thylacine/spoor.h>    // REVENANT R-4: spoor_ref / spoor_clunk
 #include <thylacine/path.h>     // prowl-1: exe->path->s -- the process name source
@@ -1087,7 +1088,12 @@ static int map_eager_from_file(struct AddrSpace *as, bool exempt, struct Spoor *
             return -T_E_NOMEM;
         }
         size_t got = 0;
-        while (got < seg->filesz) {
+        for (size_t step = 0; got < seg->filesz; step++) {
+            // The reads need not sleep: the pages may all be cached.
+            if (step > 0 && sched_loop_pause(step - 1)) {
+                (void)lazy_populate_unwind(as, b, paid);
+                return -(int)T_E_IO;
+            }
             // #149: the destination walks from Burrow offset `lead`, not 0. The
             // SOURCE offset (seg->file_offset + got) is unchanged -- the leading
             // slack is not read from the file, it stays demand-zero.

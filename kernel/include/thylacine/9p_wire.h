@@ -200,6 +200,9 @@
 
 // The common header on every 9P message: u32 size + u8 type + u16 tag.
 #define P9_HDR_LEN     7u
+// Two whole frames whose length never varies.
+#define P9_TFLUSH_LEN  (P9_HDR_LEN + 2u)    // oldtag
+#define P9_TCLUNK_LEN  (P9_HDR_LEN + 4u)    // fid
 
 // A qid is exactly 13 bytes on the wire: u8 type + u32 version + u64 path.
 #define P9_QID_LEN     13u

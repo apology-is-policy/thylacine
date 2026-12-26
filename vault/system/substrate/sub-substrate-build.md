@@ -398,8 +398,11 @@ since CMake refuses to configure it and the directory is only a cache; trees
 are compared by their real paths (`CDPATH` ignored, a name starting with a dash
 still a name), and nothing is dropped for a refused source, so a `STRATUM_SRC`
 that is briefly wrong costs no warm build. (A checkout pulled to the new layout
-drops its dirs once, since they were configured from its `v2/`.) A tree that is
-gone counts as another: build.sh runs under `set -euo pipefail`, so a failed
+drops its dirs once, since they were configured from its `v2/`.) A directory
+whose cache names another place is dropped as well: it came with a `build/`
+copied from another worktree, and CMake refuses it the first time a newer
+Stratum makes the tools stale, which can be days after the copy. A tree or a
+place that is gone counts as another: build.sh runs under `set -euo pipefail`, so a failed
 `cd` into it is caught, never left to end the build without a word, and a cache
 that cannot be read is kept for CMake to report. `test-stratum-src.sh` runs
 these rules against made-up checkouts (each call of the build-dir rule as
@@ -1407,6 +1410,10 @@ its acceptance one variable away. A boot from the tree is never touched. Until
 then nothing ran it, and it went stale for nine days: f48fc214c made run-vm.sh
 declare an MSI controller for GICv3 under hvf, and the check still wanted none
 (fixed in 35af3e4ce). The operator put it in the build (vote M39, 2026-11-19).
+
+Beside it runs `tools/test-regen-halls-symtab.py`, under a stand-in compiler driver and symbol lister: the second
+link, which puts the symbol table into the kernel ([[sub-kernel-halls]]), has to end the build when it fails. Until
+2026-12-25 it did not, and a UBSan build that was over the linker's floor ended green with no ELF.
 
 ## The kernel test registry check (2026-10-28)
 

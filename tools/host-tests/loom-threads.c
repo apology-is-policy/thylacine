@@ -238,6 +238,8 @@ static u64 g_loom_destroyed;
 static u32 g_loom_sqpoll_exit_hold;
 u32 g_loom_fanin_test_cap;
 static void loom_no_op_point(struct Loom *l) { (void)l; }
+static void loom_look_point(struct Loom *l) { (void)l; }
+static void loom_look_step(void) { }
 static void loom_fanin_test_stall_point(void);    // on an SQPOLL ring: just before a look
 bool loom_is_private(const struct Loom *l) {
     (void)l;

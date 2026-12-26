@@ -945,39 +945,16 @@ int p9_session_send_flush(struct p9_session *s,
     return rc;
 }
 
-// #52: reclaim the tag of an op whose frame NEVER reached the wire (a
-// never-sent abort). The transport send contract is all-or-nothing (zero
-// bytes pushed on back-pressure; a genuine break latches the session dead
-// elsewhere), so on the never-sent paths -- a self-dying sender refusing to
-// park, a spill-OOM under back-pressure -- the server has NEVER seen this tag.
-// Clearing it is therefore I-10-safe: no late reply can ever arrive for a request that was
-// never sent, so immediate reuse cannot be mis-attributed. Without this,
-// each such abort leaks a tag of the op share on a LIVE shared session, and
-// enough of them leave every op on the mount waiting for a tag forever.
-//
-// Fail-soft guards: an inactive tag is a no-op; an awaiting_flush tag is
-// owned by the #845 flush protocol (freed only by its Rflush) and is left
-// alone -- a never-sent op can never be a flush victim (flush targets
-// in-flight ops), so hitting that guard means the caller is wrong and
-// leaving the slot is the conservative disposition.
-void p9_session_abort_unsent(struct p9_session *s, u16 tag) {
-    if (!s) return;
-    if (s->magic != P9_SESSION_MAGIC) return;
-    struct p9_outstanding *e = entry(s, tag);
-    if (!e || !e->active) return;
-    if (e->awaiting_flush) return;
-    if (e->abandoned) return;   // sent (rolled-back abandon) -- not ours
-    clear_outstanding(s, tag);
-}
-
-// abort_unsent leaves a never-sent Tclunk's fid unbound, which is right only
-// on a dead session: the fid died with it. On a live session the server still
-// holds the fid, so its Tclunk must be resubmitted or handed to the closer
-// (FID-LIFECYCLE section 9), and a take-back restores the fid too. That is
+// #52: take back an op whose frame NEVER reached the wire: an async submit whose
+// push found a full ring, in the lock hold that built it (a sync op builds only
+// when there is room, ARCH 21.13). The transport send contract is all-or-nothing,
+// so the server has NEVER seen this tag, no late reply can arrive for it, and its
+// immediate reuse cannot be mis-attributed (I-10). On a live session the server
+// still holds a Tclunk's fid, so a take-back restores that too. That is
 // also what 9p_client.tla says: it has no step for a send that never
 // happened. The re-bind uses the slot the Tclunk kept reserved, so it cannot
-// fail on capacity even when the caller dropped the lock to park after the
-// build. A walk taken back frees its slot, which the server never saw.
+// fail on capacity. A walk taken back frees its slot, which the server never saw.
+// An awaiting_flush or abandoned tag was sent, and is left alone.
 int p9_session_retract_unsent(struct p9_session *s, u16 tag) {
     if (!s) return -1;
     if (s->magic != P9_SESSION_MAGIC) return -1;
@@ -1051,12 +1028,6 @@ void p9_session_flush_rollback(struct p9_session *s, u16 oldtag) {
     // tag accumulation on deferred-reply servers) on the exact congestion
     // path #53 targets. The late original reply still frees the tag.
     if (flush_unstage(s, oldtag)) entry(s, oldtag)->abandoned = true;
-}
-
-// The owner still waits, so the victim goes back to being an ordinary
-// in-flight op: its reply completes it and frees its tag.
-void p9_session_flush_retract(struct p9_session *s, u16 oldtag) {
-    (void)flush_unstage(s, oldtag);
 }
 
 void p9_session_flush_owner_waits(struct p9_session *s, u16 oldtag, bool waits) {

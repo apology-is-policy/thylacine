@@ -3051,6 +3051,8 @@ s64 sys_readlink_handler(u64 path_va, u64 path_len_raw, u64 buf_va, u64 bufsiz) 
 // must match what dev9p / sys_read_handler scratch buffers can hold.
 // 4 KiB matches PIPE_BUF_SIZE + SYS_RW_STACK; aligns with the design.
 #define SYS_ATTACH_DEFAULT_MSIZE     4096u
+_Static_assert(SYS_ATTACH_DEFAULT_MSIZE <= PIPE_BUF_SIZE,
+               "an empty pipe takes the longest frame, or its sender waits for ever");
 #define SYS_ATTACH_DEFAULT_ROOT_FID  1u
 
 // Map a p9_attached_create out-err to a syscall return (A-3c / M6). Surface a
@@ -7563,20 +7565,13 @@ static s64 sys_note_mask_handler(u64 new_mask, u64 old_mask_out_va) {
 // and installs an anonymous RW Burrow; SYS_BURROW_DETACH tears one down.
 // =============================================================================
 //
-// Both run their VMA-list work under p->as->lock. At v1.0 Procs are single-
-// threaded so the lock is uncontended by construction; it is held so the
-// find-gap + vma_insert sequence (attach) and the lookup + vma_remove_in
-// sequence (detach) are atomic once the pouch-threads sub-chunk makes Procs
-// multi-threaded. Plain spin_lock (not irqsave): no IRQ handler touches a
-// Proc's VMA list, and the critical section never sleeps — burrow_create_anon
-// / vma_alloc are non-blocking allocations (NULL on OOM, never wait).
-//
-// F2 (P6-pouch-mem-a audit, P3, deferred): attach holds as->lock across
-// burrow_create_anon's eager (up to BURROW_ATTACH_MAX) page allocation.
-// At v1.0 the lock is uncontended so this is free; the pouch-threads
-// sub-chunk — which introduces real contention — narrows the hold (the
-// find-gap result is advisory, re-validated by vma_insert's overlap
-// reject, so burrow_create_anon can move out of the critical section).
+// Both run their VMA-list work under p->as->lock, so that the find-gap +
+// vma_insert sequence (attach) and the lookup + vma_remove_in sequence (detach)
+// are atomic against a sibling thread's. Plain spin_lock (not irqsave): no IRQ
+// handler touches a Proc's VMA list, and the critical section never sleeps
+// (vma_alloc answers NULL on OOM, never waits). The attach's own allocation is
+// outside it: up to BURROW_ATTACH_MAX of zeroing, while every page fault of the
+// process would spin.
 //
 // The _for_proc inners carry the logic with an explicit Proc so the
 // kernel test harness can drive them on a fresh proc_alloc'd Proc; the
@@ -7597,18 +7592,6 @@ s64 sys_burrow_attach_for_proc(struct Proc *p, u64 length_raw) {
     // work in page units.
     u64 length = (length_raw + (PAGE_SIZE - 1)) & ~(u64)(PAGE_SIZE - 1);
 
-    spin_lock(&p->as->lock);
-
-    // Pick a free VA — first-fit in the burrow-attach window. The gap is
-    // chosen and the VMA installed under one lock hold, so a sibling
-    // thread's concurrent attach cannot claim the same gap.
-    u64 vaddr;
-    if (vma_find_gap(p, length, EXEC_USER_BURROW_BASE,
-                     EXEC_USER_BURROW_TOP, &vaddr) != 0) {
-        spin_unlock(&p->as->lock);
-        return -1;
-    }
-
     // #65 (I-32): charge this Proc's anon-page floor BEFORE committing the
     // eager allocation. Under as->lock, so the check+charge is atomic against a
     // sibling attach (the cap is exact). A non-TCB Proc over its budget is
@@ -7626,18 +7609,32 @@ s64 sys_burrow_attach_for_proc(struct Proc *p, u64 length_raw) {
     // Fits u32: length is bounded by BURROW_ATTACH_MAX (256 MiB) above, whose
     // rounded page count is 65536.
     u32 npages = (u32)burrow_backing_pages(length);
-    if (!proc_page_charge(p, npages)) {
-        spin_unlock(&p->as->lock);
-        return -T_E_NOMEM;
-    }
+    spin_lock(&p->as->lock);
+    bool charged = proc_page_charge(p, npages);
+    spin_unlock(&p->as->lock);
+    if (!charged)                                    return -T_E_NOMEM;
 
     // burrow_create_anon: handle_count = 1 (the construction reference),
     // mapping_count = 0; pages allocated eagerly (power-of-2 rounded).
     struct Burrow *b = burrow_create_anon(length, proc_resource_exempt(p));
+
+    spin_lock(&p->as->lock);
     if (!b) {
         proc_page_uncharge(p, npages);
         spin_unlock(&p->as->lock);
         return -T_E_NOMEM;              // the pool refused: the cap's verdict (audit F10)
+    }
+
+    // Pick a free VA — first-fit in the burrow-attach window. The gap is
+    // chosen and the VMA installed under one lock hold, so a sibling
+    // thread's concurrent attach cannot claim the same gap.
+    u64 vaddr;
+    if (vma_find_gap(p, length, EXEC_USER_BURROW_BASE,
+                     EXEC_USER_BURROW_TOP, &vaddr) != 0) {
+        burrow_unref(b);
+        proc_page_uncharge(p, npages);
+        spin_unlock(&p->as->lock);
+        return -1;
     }
 
     // burrow_map installs the VMA (vma_alloc → burrow_acquire_mapping,
@@ -7656,7 +7653,9 @@ s64 sys_burrow_attach_for_proc(struct Proc *p, u64 length_raw) {
     // the record exists for every path that can later settle this region --
     // including one in another Proc, after this one has walked away. Recorded
     // only on success: the failure paths above uncharge directly and free the
-    // Burrow, so there is nothing left to attribute.
+    // Burrow, so there is nothing left to attribute. The handle goes under this
+    // hold: after it a sibling's detach could drop the mapping first, and this
+    // drop, which settles nothing, would be the last.
     burrow_charge_record(b, p, npages);
     burrow_unref(b);
 
@@ -7755,17 +7754,18 @@ s64 sys_burrow_detach_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw) {
     u64 length;
     if (detach_shape_check(p, vaddr_raw, length_raw, &length) != 0)
         return -1;
-    struct vma_gone gone = { 0 };
+    if (detach_in_window(vaddr_raw, length))
+        return burrow_detach_range(p, vaddr_raw, length) == 0 ? 0 : -1;
+    struct vma_dead gone = { 0 };
     int rc = -1;
     spin_lock(&p->as->lock);
-    if (detach_in_window(vaddr_raw, length) ||
-        detach_is_hw_map_locked(p, vaddr_raw, length))
+    if (detach_is_hw_map_locked(p, vaddr_raw, length))
         rc = vma_detach_range_in(p->as, proc_resource_exempt(p), p,
                                  vaddr_raw, length, 0, &gone);
     spin_unlock(&p->as->lock);
     // D-3c F1: the possibly-sleeping frees (a FILE Burrow's spoor_clunk) run
     // with no lock held.
-    vma_gone_finish(&gone);
+    vma_dead_finish(&gone);
     return rc == 0 ? 0 : -1;
 }
 
@@ -7782,13 +7782,7 @@ s64 sys_munmap_range_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw) {
         return -(s64)T_E_INVAL;
     if (!detach_in_window(vaddr_raw, length))
         return -(s64)T_E_NOSYS;
-    struct vma_gone gone = { 0 };
-    spin_lock(&p->as->lock);
-    int rc = vma_detach_range_in(p->as, proc_resource_exempt(p), p,
-                                 vaddr_raw, length, 0, &gone);
-    spin_unlock(&p->as->lock);
-    vma_gone_finish(&gone);
-    return (s64)rc;
+    return burrow_detach_range(p, vaddr_raw, length);
 }
 
 static s64 sys_burrow_detach_handler(u64 vaddr_raw, u64 length_raw) {
@@ -8249,6 +8243,8 @@ static struct Burrow *mmap_eager_copy(struct AddrSpace *as, bool exempt,
     // any address space and is unreachable from a second thread until the caller
     // maps it, so the raw slot pointer cannot be freed under us.
     for (size_t slot = 0; slot < npages; slot++) {
+        // The reads need not sleep: the pages may all be cached.
+        if (slot > 0 && sched_loop_pause(slot - 1)) { mmap_eager_unwind(as, b); return NULL; }
         u8 *kva = (u8 *)burrow_lazy_slot_kva(b, slot);
         if (!kva) { mmap_eager_unwind(as, b); return NULL; }
         size_t got = 0;
@@ -8378,14 +8374,16 @@ static s64 mmap_fixed_file_body(struct Proc *p, struct Spoor *sp, u64 addr,
     // D-3c re-audit F5 [P1]: a MAP_FIXED exact-cover REPLACES an existing VMA,
     // whose Burrow may be a FILE image held only by that mapping, {h:0,m:1} (a
     // private image, vote 114 -- every unlatched 9P file -- or a cache bypass)
-    // whose free reaches a possibly-sleeping spoor_clunk. burrow_map_fixed leaves
-    // that dead Burrow in `gone` instead of freeing it under as->lock; it is
-    // finished here, past the unlock (the F1 deferred-free pattern).
+    // whose free reaches a possibly-sleeping spoor_clunk. burrow_map_fixed hands
+    // that dead Burrow back via `gone` instead of freeing it under as->lock;
+    // we free it here, past the unlock (the F1 deferred-free pattern).
     struct vma_gone gone = { 0 };
-    spin_lock(&p->as->lock);
-    int rc = burrow_map_fixed(p, b, addr, (size_t)length, prot, /*offset=*/0, &gone);
-    spin_unlock(&p->as->lock);
-    vma_gone_finish(&gone);
+    int rc = burrow_unmap_ahead(p, addr, length);
+    if (rc == 0) {                                   // and as->lock is held
+        rc = burrow_map_fixed(p, b, addr, (size_t)length, prot, /*offset=*/0, &gone);
+        spin_unlock(&p->as->lock);
+        burrow_gone_end(p->as, &gone);
+    }
     // OUTSIDE the lock, unlike the D-3a arm (task #193): the mapping holds the
     // Burrow alive on success, and on failure this is the last ref and dropping
     // it can reach the allocator.
@@ -8427,22 +8425,24 @@ s64 sys_mmap_fixed_anon_core(struct Proc *p, u64 addr, u64 length_raw, u32 pr,
     // (the old VMA at `addr` need not be anon), so the replaced Burrows are
     // deferred and freed past the unlock exactly as the file arm does.
     struct vma_gone gone = { 0 };
-    spin_lock(&p->as->lock);
-    int rc = burrow_map_fixed(p, b, addr, (size_t)length, prot, /*offset=*/0, &gone);
-    if (rc == 0) {
-        // B-1a: an anonymous mint's ceiling is RW whatever prot it starts at --
-        // a FIXED PROT_NONE window (a guard, or a reservation ldso will raise)
-        // is admitted now that the raise exists, and it must be raisable --
-        // unless the caller lowered it (the read-only /dev/zero rule).
-        struct Vma *nv = vma_lookup(p, addr);
-        if (nv) vma_set_prot_max(nv, ceiling);
-        // In the same hold, as lazy_reserve_core drops its own: the mapping
-        // holds the Burrow, so this drop cannot free it.
-        burrow_unref(b);
-        b = NULL;
+    int rc = burrow_unmap_ahead(p, addr, length);
+    if (rc == 0) {                                   // and as->lock is held
+        rc = burrow_map_fixed(p, b, addr, (size_t)length, prot, /*offset=*/0, &gone);
+        if (rc == 0) {
+            // B-1a: an anonymous mint's ceiling is RW whatever prot it starts at --
+            // a FIXED PROT_NONE window (a guard, or a reservation ldso will raise)
+            // is admitted now that the raise exists, and it must be raisable --
+            // unless the caller lowered it (the read-only /dev/zero rule).
+            struct Vma *nv = vma_lookup(p, addr);
+            if (nv) vma_set_prot_max(nv, ceiling);
+            // In the same hold, as lazy_reserve_core drops its own: the mapping
+            // holds the Burrow, so this drop cannot free it.
+            burrow_unref(b);
+            b = NULL;
+        }
+        spin_unlock(&p->as->lock);
+        burrow_gone_end(p->as, &gone);
     }
-    spin_unlock(&p->as->lock);
-    vma_gone_finish(&gone);
     if (b) burrow_unref(b);                          // refused: the last ref
     if (rc != 0)                                     return (s64)rc;   // the surgery's -T_E_* (B-1a')
     return (s64)addr;
@@ -8509,13 +8509,10 @@ static s64 advise_release_core(struct Proc *p, u64 vaddr_raw, u64 length_raw,
     if (vaddr_raw < EXEC_USER_BURROW_BASE)           return -(s64)T_E_NOSYS;
     if (vaddr_raw > EXEC_USER_BURROW_TOP - length)   return -(s64)T_E_NOSYS;
 
-    spin_lock(&p->as->lock);
     // The release does the range's PTE clear (+ TLBI before any free),
     // the per-slot page + node free and the page_count uncharge for both.
-    int rc = shared_ok ? burrow_dontneed(p, vaddr_raw, length)
-                       : burrow_decommit(p, vaddr_raw, length);
-    spin_unlock(&p->as->lock);
-    return (s64)rc;
+    return shared_ok ? burrow_dontneed(p, vaddr_raw, length)
+                     : burrow_decommit(p, vaddr_raw, length);
 }
 
 VISIBLE_IF_KERNEL_TESTS
@@ -8620,12 +8617,9 @@ s64 sys_burrow_protect_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw,
     // thread stack in the burrow window, a library's data wherever ldso placed
     // it. What may be protected is decided by the mapping (its type, flags and
     // ceiling), not by its address -- burrow_protect's precheck.
-    spin_lock(&p->as->lock);
     // width: burrow_prot_word_check refused every high bit
-    int rc = burrow_protect(p, vaddr_raw, (size_t)length, (u32)prot_raw,
-                            (flags_raw & BURROW_PROTECT_SEAL) != 0);
-    spin_unlock(&p->as->lock);
-    return (s64)rc;
+    return (s64)burrow_protect(p, vaddr_raw, (size_t)length, (u32)prot_raw,
+                               (flags_raw & BURROW_PROTECT_SEAL) != 0);
 }
 
 // SYS_BURROW_MAP_FILE: the native form of D-3's three arms (ARCH 6.5 "Dynamic
@@ -9105,6 +9099,28 @@ static s64 sys_jit_create_sealed_handler(u64 src_va, u64 length_raw, u64 out_va)
     return sys_jit_create_sealed_for_proc(t->proc, src_va, length_raw, out_va);
 }
 
+// The region that SYS_JIT_DESTROY's one name means: the base of a writer alias, with its
+// peer in *x, or of a sealed region's only alias, with *x NULL.
+//
+// PRECONDITION: caller holds p->as->lock.
+static bool jit_region_at_locked(struct Proc *p, u64 va, struct Vma **w, struct Vma **x) {
+    *x = NULL;
+    *w = vma_lookup(p, va);
+    // The BASE of the alias, not merely a VA inside it -- a partial teardown has no
+    // meaning for a code region.
+    if (!*w || (*w)->vaddr_start != va)              return false;
+    // B-2b: a sealed region has ONE alias, execute-only, and is named by it.
+    if (jit_vma_is_sealed(*w))                       return true;
+    if (!jit_vma_is_writer(*w))                      return false;
+    // A writer with no peer, or with one of another length, is a kernel invariant
+    // violation, not a user error: SYS_JIT_CREATE installs both alike or neither, and the
+    // range detach refuses CODE. Refused before either mapping is touched (CL-7k-3 audit
+    // F3): if one unmap could fail where the other succeeded, an exec alias with no writer
+    // would be left, which no call could name.
+    *x = jit_find_peer_locked(p, *w);
+    return *x && (*x)->vaddr_end - (*x)->vaddr_start == (*w)->vaddr_end - (*w)->vaddr_start;
+}
+
 // SYS_JIT_DESTROY: tear down BOTH aliases of the region whose writer alias
 // starts at writer_va, and free the backing pages.
 //
@@ -9114,95 +9130,59 @@ static s64 sys_jit_create_sealed_handler(u64 src_va, u64 length_raw, u64 out_va)
 // belonging to different regions. Not CAP_JIT-gated -- see the syscall.h note;
 // releasing memory you already own is not an exercise of the emit authority,
 // and gating it would turn a capability expiry into a leak.
+//
+// A region can be JIT_REGION_MAX, so its leaves go a stride of pages at a time with the
+// lock free in between, and its pages with no lock held. A leaf that is gone is not a
+// page that is gone: until the last hold, a sibling that touches the region has the leaf
+// put back, and what that hold then finds goes with the mappings.
 VISIBLE_IF_KERNEL_TESTS
 s64 sys_jit_destroy_for_proc(struct Proc *p, u64 writer_va) {
     if (!p)                                          return -T_E_INVAL;
     if (writer_va & (PAGE_SIZE - 1))                 return -T_E_INVAL;
 
+    const u64 step = (u64)SCHED_LOOP_STRIDE * PAGE_SIZE;
+    _Static_assert(JIT_SEALED_MAX <= (u64)SCHED_LOOP_STRIDE * PAGE_SIZE,
+                   "a sealed region is one step: more than one has a peer");
+    struct Vma *w, *x;
+    u64 length;
     spin_lock(&p->as->lock);
-
-    struct Vma *w = vma_lookup(p, writer_va);
-    // Must be the BASE of the alias, not merely a VA inside it -- a partial
-    // teardown has no meaning for a code region.
-    if (!w || w->vaddr_start != writer_va) {
-        spin_unlock(&p->as->lock);
-        return -T_E_INVAL;
+    for (u64 at = 0; ; at += step) {
+        // Asked anew in each hold: a sibling can destroy the region in between.
+        if (!jit_region_at_locked(p, writer_va, &w, &x)) {
+            spin_unlock(&p->as->lock);
+            return -T_E_INVAL;
+        }
+        length = w->vaddr_end - w->vaddr_start;
+        if (at + step >= length) break;
+        (void)vma_uninstall_range_in(p->as, x->vaddr_start + at, x->vaddr_start + at + step);
+        (void)vma_uninstall_range_in(p->as, writer_va + at, writer_va + at + step);
+        if (burrow_piece_pause(p->as, writer_va + at + step)) return -T_E_IO;
     }
 
-    // B-2b: a sealed region has ONE alias, execute-only, and is named by it.
-    if (jit_vma_is_sealed(w)) {
-        u64 slen = w->vaddr_end - w->vaddr_start;
-        // Read before the unmap frees the Burrow, as for a pair below.
-        u32 paid = burrow_lazy_footprint(w->burrow);
-        int rc = burrow_unmap(p, writer_va, slen);
-        if (rc == 0 && paid)
-            proc_page_uncharge(p, paid);
-        spin_unlock(&p->as->lock);
-        return rc == 0 ? 0 : -T_E_INVAL;
-    }
-
-    if (!jit_vma_is_writer(w)) {
-        spin_unlock(&p->as->lock);
-        return -T_E_INVAL;
-    }
-
-    struct Vma *x = jit_find_peer_locked(p, w);
-    if (!x) {
-        // A writer alias with no peer is a kernel invariant violation, not a
-        // user error: SYS_JIT_CREATE installs both or neither, and nothing
-        // else can remove one alias of a code region (SYS_BURROW_DETACH's
-        // window check does not distinguish them, but it exact-matches
-        // geometry and would take the whole VMA -- which is why destroy
-        // refuses to guess rather than tearing down a lone half).
-        spin_unlock(&p->as->lock);
-        return -T_E_INVAL;
-    }
-
-    u64 length  = w->vaddr_end - w->vaddr_start;
-    u64 exec_va = x->vaddr_start;
-
-    // CL-7k-3 audit F3: validate the exec alias' geometry BEFORE touching
-    // either mapping. Both burrow_unmaps below are issued unconditionally, so
-    // if the exec unmap could fail while the writer unmap succeeded, the result
-    // would be an orphaned RX alias with no writer -- the exact residue
-    // jit.destroy_tears_down_both calls "must never survive", and one this
-    // syscall then permanently refuses to clean up (no peer -> -EINVAL),
-    // stranding its I-32 charge until Proc exit.
-    //
-    // Unreachable today: create installs both aliases at the same length. But
-    // that is an UNASSERTED invariant of this function, and the neighbouring
-    // unreachability claim just below (that nothing else can remove one alias)
-    // was FALSE until this round's detach gate landed. Assert it rather than
-    // inherit it.
-    if (x->vaddr_end - x->vaddr_start != length) {
-        spin_unlock(&p->as->lock);
-        return -T_E_INVAL;
-    }
-
-    // Order is immaterial to correctness -- the #847 dual count frees the pages
-    // only after the second unmap -- but tearing the EXEC alias down first
-    // means that at no instant does an executable view of the region outlive
-    // its writable partner, which keeps the "code is reachable only as a
-    // complete region" reading true even mid-teardown.
-    //
     // B-2a: what this space paid for the region is its FOOTPRINT -- each page
     // it touched (charged once, by the fault that committed it) plus the
-    // pagemap nodes those commits allocated -- read BEFORE the unmaps, because
-    // the second one frees the Burrow and the count with it. It is exact:
-    // every fault that could add to it runs under as->lock, which we hold, and
-    // nothing removes a CODE page while the region lives (decommit and the
-    // range detach refuse CODE). burrow_free_internal is Proc-agnostic and
-    // cannot refund, so this is the one place the region's charge returns;
-    // exit needs none, since the count dies with the address space.
-    u32 paid = burrow_lazy_footprint(w->burrow);
+    // pagemap nodes those commits allocated. It is exact: every fault that could
+    // add to it runs under as->lock, which we hold, and nothing removes a CODE
+    // page while the region lives (decommit and the range detach refuse CODE).
+    // burrow_free_internal is Proc-agnostic and cannot refund, so this is the
+    // one place the region's charge returns; exit needs none, since the count
+    // dies with the address space.
+    struct Burrow *b = w->burrow;
+    u32 paid = burrow_lazy_footprint(b);
+    burrow_ref(b);                                   // so its last drop is after the unlock
 
-    int rc_x = burrow_unmap(p, exec_va, length);
+    // The EXEC alias first: at no instant does an executable view of the region
+    // outlive its writable partner, which keeps "code is reachable only as a
+    // complete region" true even mid-teardown.
+    int rc_x = x ? burrow_unmap(p, x->vaddr_start, length) : 0;
     int rc_w = burrow_unmap(p, writer_va, length);
+    spin_unlock(&p->as->lock);
+    // Refunded when the pages are back and not before: the free gives the CPU away.
+    burrow_unref(b);
     // Both unmaps or nothing: a surviving alias still maps the region, and the
     // charge stays with it for the retry or for exit to settle.
     if (rc_x == 0 && rc_w == 0 && paid)
         proc_page_uncharge(p, paid);
-    spin_unlock(&p->as->lock);
 
     return (rc_x == 0 && rc_w == 0) ? 0 : -T_E_INVAL;
 }
@@ -9277,6 +9257,8 @@ s64 sys_icache_sync_for_proc(struct Proc *p, u64 vaddr, u64 length) {
     // ref keeps the Burrow alive. Bounded by JIT_REGION_MAX / PAGE_SIZE
     // iterations, paid for by the caller's own length.
     u64 done = 0;
+    size_t pages = 0;
+    s64 rc = 0;
     while (done < length) {
         u64 cur      = off + done;
         u64 page_off = cur & (PAGE_SIZE - 1);
@@ -9290,13 +9272,14 @@ s64 sys_icache_sync_for_proc(struct Proc *p, u64 vaddr, u64 length) {
             arch_icache_sync_range(kva + page_off, (size_t)chunk);
         }
         done += chunk;
+        if (sched_loop_pause(pages++)) { rc = -T_E_IO; break; }   // the thread is to die
     }
 
     // Dropped outside as->lock. If a sibling destroyed the region while we
     // synced, this is the last reference and frees it here -- correct, and the
     // reason the ref was taken at all.
     burrow_unref(b);
-    return 0;
+    return rc;
 }
 
 static s64 sys_icache_sync_handler(u64 vaddr, u64 length) {
@@ -9420,10 +9403,10 @@ s64 sys_weft_share_for_proc(struct Proc *p, u64 ring_va, u64 ring_size_raw) {
 // the same VA: the weft clunk's identity guard (G-2 audit F1). Caller holds
 // as->lock, and finishes `gone` after it.
 static void unmap_if_still_ours(struct Proc *p, struct Burrow *b, u64 va, size_t len,
-                                struct vma_gone *gone) {
+                                struct vma_dead *gone) {
     struct Vma *v = vma_lookup(p, va);
     if (v && v->burrow == b && v->vaddr_start == va && v->vaddr_end - va == len)
-        (void)burrow_unmap_gone_in(p->as, va, len, gone);
+        (void)burrow_unmap_dead_in(p->as, va, len, gone);
 }
 
 // The claim-and-map half of SYS_WEFT_MAP (after Tweft returned a share_id).
@@ -9505,12 +9488,12 @@ s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
     struct weft_binding *b = weft_kind_maponly(kind)
         ? weft_binding_alloc_maponly(v, va, (u32)bsize, p->pid)
         : weft_binding_alloc(v, va, (u32)bsize, ring_entries);
-    struct vma_gone gone = { 0 };
+    struct vma_dead gone = { 0 };
     if (!b) {
         spin_lock(&p->as->lock);
         unmap_if_still_ours(p, v, va, bsize, &gone);
         spin_unlock(&p->as->lock);
-        vma_gone_finish(&gone);
+        vma_dead_finish(&gone);
         burrow_unref(v);
         retain_hold_put(pinned);
         return -1;
@@ -9528,7 +9511,7 @@ s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
         spin_lock(&p->as->lock);
         unmap_if_still_ours(p, v, va, bsize, &gone);
         spin_unlock(&p->as->lock);
-        vma_gone_finish(&gone);
+        vma_dead_finish(&gone);
         weft_binding_release(b);         // unrefs b->burrow (the pin) + frees b
         return (s64)expected->guest_va;  // expected == the winner's live binding
     }
@@ -9864,7 +9847,7 @@ int sys_loom_register_buffers_for_proc(struct Proc *p, hidx_t loom_fd,
 }
 
 bool sys_loom_ring_detach(struct Proc *p, struct Loom *l, u64 ring_va, u32 ring_size) {
-    struct vma_gone gone = { 0 };
+    struct vma_dead gone = { 0 };
     bool detached = false;
     spin_lock(&p->as->lock);
     // The exact mapping setup made, decided in the hold that removes it: a range
@@ -9877,7 +9860,7 @@ bool sys_loom_ring_detach(struct Proc *p, struct Loom *l, u64 ring_va, u32 ring_
         detached = vma_detach_range_in(p->as, proc_resource_exempt(p), p,
                                        ring_va, ring_size, 0, &gone) == 0;
     spin_unlock(&p->as->lock);
-    vma_gone_finish(&gone);
+    vma_dead_finish(&gone);
     return detached;
 }
 
@@ -18755,8 +18738,9 @@ static void syscall_native_switch(struct exception_context *ctx);
 // year-long AEGIS corruption: 3-13% of boots, never at -smp 1. A single-exit
 // wrapper makes "unmask leaks past the return tail" structurally impossible
 // rather than merely intended, and confines the unmask to the SVC body, so
-// kernel fault handling (the shared 0x400 slot) still runs masked and the #214
-// EL1-sync depth guard keeps its discriminator.
+// kernel fault handling (the shared 0x400 slot) still runs masked, but for a file
+// fault's last drop (sched_body_begin), and the #214 EL1-sync depth guard keeps its
+// discriminator.
 //
 // ORDER IS LOAD-BEARING IN BOTH DIRECTIONS, and each order has a buggy cfg:
 //   enter: marker THEN unmask. Unmasking first opens a window where an IRQ

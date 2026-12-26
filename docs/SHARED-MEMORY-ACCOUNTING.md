@@ -867,8 +867,8 @@ name their claims first. So a mapping carries its hold in its own descriptor, an
 shares it, which is why a mapping's claim is a hold at all. Only a mapping that can have a claim has
 room for one: `vma_alloc` asks whether the Burrow has been claimed, and the claim is taken before
 the mapping is made. What a removal leaves to be done after the unlock is one record of the
-remover's own, `struct vma_gone`: the Burrows that lost their last mapping, and the holds that did.
-`vma_gone_finish` frees the first and only then settles the second. No other thread can see that
+remover's own, `struct vma_dead`: the Burrows that lost their last mapping, and the holds that did.
+`vma_dead_finish` frees the first and only then settles the second. No other thread can see that
 record, so nobody settles a claim while another is still freeing the pages, which is step 3 before
 step 2. (The first form of this was a list in the address space, searched by object at each removal.
 It cost half a second under `as->lock` for 32768 mappings, and it had to say whose each owed hold
@@ -895,7 +895,7 @@ two of this section's own: a claim kept in the object, and a chain charged only 
 
 | Holder | Claim | State on December 24 |
 | --- | --- | --- |
-| Shared-in VMA, waterhole mapping | hold in the mapping (`struct KeyedVma`, or `struct BlockVma` for a share of an eager block), its Proc's account | written |
+| Shared-in VMA, waterhole mapping | hold in the mapping (`struct StakeVma`, which `struct KeyedVma` begins with), its Proc's account | written |
 | Own DMA map | the same, by the DMA object's identity | written |
 | DMA handle, imported or created | `handle_alloc`, or `handle_claim` before a narrowed driver's commit, to `handle_release_owner`; one for each slot | written |
 | Weft share slot | the sharer's, from `weft_share_register` until the claimant has its own | written |

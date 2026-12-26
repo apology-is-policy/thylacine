@@ -92,7 +92,7 @@ caller settles it once it has claims of its own, or once it has let the Burrow g
 of those: a hold for the mapping, in its descriptor, and one for the binding's pin (`weft_binding.hold`),
 since neither ends with the other. A withdrawn or orphaned share settles after its pin's drop
 (`share_let_go`). The reaper settles for the client whose memory it takes: the
-mapping's claim in the sweep's one `vma_gone_finish`, and then the binding's, which pays until its
+mapping's claim in the sweep's one `vma_dead_finish`, and then the binding's, which pays until its
 unpin. A zero Burrow has no claim: it is the
 client's private memory.
 

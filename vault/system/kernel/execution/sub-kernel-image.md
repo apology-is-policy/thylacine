@@ -169,8 +169,9 @@ file, so the cache must not depend on being able to re-read it.
 
 One global lock, plain rather than IRQ-saving, justified by every entry being
 process context: exec, the phenotype `mmap` arm, and since the round-2 close
-the pool's reclaim, which runs in the allocating context -- a fault or an
-attach, under that space's `as->lock`.
+the pool's reclaim, which runs in the allocating context -- a fault, under that
+space's `as->lock`, or an attach, whose block is allocated under no lock since
+2026-12-25 ([[sub-kernel-burrow]]).
 
 **Lock order is [`as->lock` →] cache lock → Burrow lock → the buddy**, never
 the reverse -- the reclaim adds the two ends: it may be entered with an
@@ -290,10 +291,19 @@ install. A hit hands nothing over, and a Burrow the cache did not register (priv
 race) holds a plain reference, so at most 128 opens, each with its base directory, are ever held
 uncharged.
 
+An entry marks its Burrow (`burrow.cached`), and `entry_leave` takes the mark off under the same lock before the
+cache's reference is dropped. A free that finds the mark is a drop too many by someone else, and it stops the
+machine there. Without it the entry named freed memory, and the first thing to go wrong was whatever that memory
+became: a test that dropped one image twice was seen 490 tests later (2026-12-25).
+
 `image_cache_reclaim_dev(dc, devno)` evicts every idle entry of one device, a few at a time (victims
 detached under the lock and freed outside it, as the install's eviction does); a 9P walk at its limit
 uses it to give back the fids of its session's idle images. It answers how many files that closed: an
 entry whose file a descriptor or another window still holds goes too, and counts for nothing.
+In a system call it offers the CPU between two images (`sched_loop_offer`): 128 of them can go in one
+call, and one of fewer than 256 pages does not offer it itself (`long_loops.images_let_go`). An unmap or
+an exit lets each image go in a call of its own, and the offer between them is `burrow_free_deferred`'s
+(`long_loops.images_let_go_one_by_one`).
 Witnesses: `image.handover_when_only_the_cache_is_left`, `image.reclaim_counts_what_it_closes`,
 `image.reclaim_dev_takes_only_its_idle`, `image.bypass_takes_a_payer`,
 `dev9p.image_keeps_charge_while_open`.
@@ -306,7 +316,8 @@ session goes that is not such an entry ([[sub-kernel-ninep-attach]] counts them)
 mapped then stays, for its pages are in use, and the drop of its last mapping asks again
 ([[sub-kernel-burrow]], `Dev.unheld`). Nobody loses a hit by it: without a holder no lookup can
 come with the session's number. Witnesses: `p9_closer.unheld_session_ends_at_a_close`,
-`_at_a_hand_over`, `_at_an_unmap`, `_at_a_handle`, `_behind_a_closer`; on a guest `ls-logout`.
+`_at_a_hand_over`, `_at_an_unmap`, `_at_a_long_unmap`, `_at_a_handle`, `_behind_a_closer`; on a guest `ls-logout`;
+on the host, with random calls inside each other, `tools/test-burrow-files.py`.
 
 ## The cache is the pool's reserve under pressure (2026-09-23; B-1a' audit F8)
 
@@ -344,17 +355,19 @@ Diagnostics: `g_image_reclaims` (calls that freed a page) and
 `g_image_lock`: to take a reference or add a mapping a Proc must first come
 through `image_lookup_or_create`, which takes this lock, so an entry showing
 exactly one handle reference and no mappings has no in-flight claimant and
-cannot gain one while the lock is held. One reference comes without the lock: the
+cannot gain one while the lock is held. Two references come without the lock. The
 last unmap of an image whose session nobody else holds keeps a handle until it
-holds no lock ([[sub-kernel-burrow]]), and since the counts are read one after the other its
-{2,0} can be read as {1,0}. It maps nothing and reads no page, and the unref that
+holds no lock ([[sub-kernel-burrow]]), and a fault pins the image over its read, while a
+sibling may unmap it ([[sub-kernel-fault]]). Since the counts are read one after the other,
+{2,0} can be read as {1,0}. Neither puts a page of the image into a page table: the first
+maps nothing, and the second finds no mapping when it looks again. The unref that
 frees is decided under the Burrow's own lock, so strip and eviction are good
-with it as well. Two more facts make the pages
+with both. What can be wrong by one is the number `image_cache_reclaim_dev` answers. Two more facts make the pages
 themselves unreachable: no PTE names them, because every mapping teardown
 clears its leaves (and invalidates) before it releases the mapping reference,
 and a dead space's stale translations cannot go live under its retired ASID;
-and no fault is filling the map, because a filler holds a handle reference
-(`file_demand_page_slow`'s pin) and so is not idle. What the reclaim may hold
+and a fault that still pins the image (`file_demand_page_slow`), read as idle, looks for its
+mapping again under `as->lock` before it installs anything, and finds none. What the reclaim may hold
 when it runs -- the allocator's caller's `as->lock` -- sits ABOVE the cache
 lock in the order; nothing takes the cache lock or a Burrow lock and then
 allocates a user page (the lookup creates outside the lock; the pagemap

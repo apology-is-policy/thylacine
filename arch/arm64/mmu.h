@@ -472,8 +472,8 @@ bool mmu_user_pte_admits(struct AddrSpace *as, u64 vaddr, bool write, bool exec)
 // (tlbi vaae1is each, one dsb ish + isb per table), walking by SUBTREE so an absent L0 / L1 / L2
 // entry skips its whole span -- the cost is the pages present, never the range,
 // which may be a whole reservation (up to the burrow window since B-1a').
-// Every unmap path runs this before the pages go back to the buddy: a stale
-// PTE or TLB entry would route a later access to the recycled page (P6
+// Every unmap path runs this, or mmu_clear_user_range with mmu_clear_end, before the
+// pages go back to the buddy: a stale PTE or TLB entry would route a later access to the recycled page (P6
 // hardening #2 / audit F1).
 //
 // A clear that empties an L3 table reclaims it -- unlinked from its parent,
@@ -497,11 +497,44 @@ long mmu_uninstall_user_range(struct AddrSpace *as,
 long mmu_uninstall_user_range_keep_tables(struct AddrSpace *as,
                                           u64 vaddr_start, u64 vaddr_end);
 
+// The same clear for a hold that others wait for, over several ranges: of the leaf tables it
+// empties, `tables` go back at once and the rest stay linked, `kept` the first of them (0:
+// none), for mmu_reclaim_tables. No translation is known to be gone, and no page may be
+// freed, before mmu_clear_end, which waits for the other CPUs once for all.
+struct user_clear { u32 tables; bool waits; u64 kept; };
+long mmu_clear_user_range(struct AddrSpace *as, u64 vaddr_start, u64 vaddr_end,
+                          struct user_clear *c);
+void mmu_clear_end(struct user_clear *c);
+
+// Gives back the leaf tables of the range that have no leaf, and what they empty above
+// them. Returns where it stopped, at most `steps` further (a table given back is
+// MMU_EMPTY_TABLE_STEPS); vaddr_end when it is through. The caller holds as->lock.
+u64 mmu_reclaim_tables(struct AddrSpace *as, u64 vaddr_start, u64 vaddr_end, u32 steps);
+
+// What a piece of leaves may still hold: so many leaves, and so many steps to find them. A
+// step is a walk from the root, or an entry read that is not valid; no line of a table
+// without a valid entry is read (page->table_lines). A leaf table with no leaf, which a
+// fork may have kept, is MMU_EMPTY_TABLE_STEPS: a clear may give it back.
+struct leaf_budget { u32 leaves, steps; };
+#define MMU_EMPTY_TABLE_STEPS 256u
+
+// Where a piece of [vaddr_start, vaddr_end) ends: at a leaf past the last that *left
+// allows, or where its steps end, or at vaddr_end. So the walk is as long as *left says,
+// however far the leaves of the range are apart. Changes nothing but *left; the caller
+// holds as->lock.
+u64 mmu_leaves_end(struct AddrSpace *as, u64 vaddr_start, u64 vaddr_end,
+                   struct leaf_budget *left);
+
 #ifdef KERNEL_TESTS
-// Diagnostic (B-1a audit F2): leaf visits so far -- one per page visited
-// inside a PRESENT table by the range clear -- the witness that it skips
-// absent subtrees instead of visiting pages.
+// Diagnostic (B-1a audit F2): what range clears have read so far to find their leaves --
+// those they cleared, the entries that were not valid, a walk from the root for one -- the
+// witness that they skip what is empty instead of visiting pages. Not in it: the look
+// through the 512 entries of each table that is freed.
 u64 mmu_uninstall_pte_calls(void);
+
+// Walks from the root that range clears have made so far: one for a leaf table, and one
+// more when a table of tables ends, not one for each entry passed over.
+u64 mmu_root_walks(void);
 
 // The waits (a drain, invalidates, a DSB ISH) that installs and clears of user leaves
 // and tables have made on the owner thread.

@@ -111,12 +111,12 @@ void test_slab_refusal_vma(void) {
     rc = burrow_map_in(as, true, b, REFUSAL_VA, len, VMA_PROT_RW);
     TEST_EXPECT_EQ(rc, 0, "the map works once the refusal passed");
 
-    struct vma_gone dead = { 0 };
+    struct vma_dead dead = { 0 };
     kmem_cache_test_refuse("vma", 0);
     spin_lock(&as->lock);
     rc = vma_detach_range_in(as, true, NULL, REFUSAL_VA + PAGE_SIZE, PAGE_SIZE, 0, &dead);
     spin_unlock(&as->lock);
-    vma_gone_finish(&dead);
+    vma_dead_finish(&dead);
     TEST_ASSERT(kmem_cache_test_refused(), "the detach never asked for a piece");
     TEST_EXPECT_EQ(rc, -(int)T_E_NOMEM, "a refused cut says ENOMEM");
     TEST_ASSERT(spans(as, REFUSAL_VA + PAGE_SIZE, REFUSAL_VA, end), "a refused detach cut the mapping");

@@ -53,14 +53,19 @@ static void uart_putdec(u64 n) { (void)n; }
 static int client_run(struct p9_client *c,size_t n,struct p9_dispatch_result *r) {
     (void)c;(void)n;(void)r;fputs("blocking engine reached\n",stderr);exit(1);
 }
-static int client_run_ex(struct p9_client *c,size_t n,struct p9_dispatch_result *r,const struct p9_reply_into *into,bool *unsent,bool stop_ends) {
-    (void)into;(void)unsent;(void)stop_ends;return client_run(c,n,r);
+static int client_run_ex(struct p9_client *c,size_t n,struct p9_dispatch_result *r,const struct p9_reply_into *into) {
+    (void)into;return client_run(c,n,r);
 }
-// A sync op's wait for a free tag is the same blocking engine (sleep, reader
-// election); client_await_tag_locked reaches it only when no tag is free.
+// A sync op's wait for a tag and for room is the same blocking engine (sleep, reader
+// election); client_await_frame_locked reaches it only when one of them is missing.
 static enum p9_grow client_grow_class(void) { return P9_GROW_RECLAIM; }
-static int client_drain_until_free_tag(struct p9_client *c,struct p9_rpc *rpc,enum p9_grow how) {
-    (void)c;(void)rpc;(void)how;fputs("blocking engine reached\n",stderr);exit(1);
+static struct Thread *current_thread(void) { return NULL; }
+static u64 timer_now_ns(void) { return 0; }
+static bool client_self_dying(void) { return false; }
+static bool client_stop_pending(struct Thread *t) { (void)t; return false; }
+static int client_debug_stop_park(struct p9_client *c,struct p9_rpc *rpc) { (void)c;(void)rpc; return 0; }
+static void client_pump_or_park_locked(struct p9_client *c,struct p9_rpc *rpc,size_t room,u64 again) {
+    (void)c;(void)rpc;(void)room;(void)again;fputs("blocking engine reached\n",stderr);exit(1);
 }
 // The ring's reader refuses a client that is driven by progress calls, as this one is.
 int p9_client_reader_pump_ready(struct p9_client *c) {

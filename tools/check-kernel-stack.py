@@ -96,7 +96,7 @@ NEVER = [
     ("p9_attached_unref", _DIRS, "a session holds its root"),
     ("wb_holder_flush", _FILES, "a holder is an open 9P file"),
     ("spoor_unkeep", _FILES + ["=union_list_unref"], "what a mapping or a writeback keeps is a file"),
-    ("burrow_free_internal", _FILES + ["=union_list_unref"], "a mapping's source is a file"),
+    ("burrow_free_counted", _FILES + ["=union_list_unref"], "a mapping's source is a file"),
     ("dev9p_lock_flush_job_release", _FILES, "the job holds a 9P file"),
     ("spoor_transport_close", ["close -devpipe_", "fd_close", "handover"], "an attach takes pipe ends alone"),
     (FAULT, ["read -dev9p_ devramfs_", "=poll_readable"], "only a file backs a mapping, never a terminal"),

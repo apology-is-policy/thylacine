@@ -933,12 +933,12 @@ static struct Dev g_tr_dev = { .dc = '?', .name = "tr", .read = tr_read };
 
 static void tr_replace(void *arg) {
     struct Proc *p = (struct Proc *)arg;
-    struct vma_gone gone = { 0 };
+    struct vma_gone gone;
     spin_lock(&p->as->lock);
     g_tr_map_rc = burrow_map_fixed(p, g_tr_file, g_torpor_vaddr, PAGE_SIZE, VMA_PROT_READ,
                                    0, &gone);
     spin_unlock(&p->as->lock);
-    vma_gone_finish(&gone);
+    burrow_gone_end(p->as, &gone);
 }
 
 static void tr_entry(void) {

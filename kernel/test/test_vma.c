@@ -536,11 +536,11 @@ static int claimed_protect(struct Proc *p, u64 at, u64 len, u32 prot) {
     return rc;
 }
 static int claimed_detach(struct Proc *p, u64 at, u64 len) {
-    struct vma_gone gone = { 0 };
+    struct vma_dead gone = { 0 };
     spin_lock(&p->as->lock);
     int rc = vma_detach_range_in(p->as, false, p, at, len, 0, &gone);
     spin_unlock(&p->as->lock);
-    vma_gone_finish(&gone);
+    vma_dead_finish(&gone);
     return rc;
 }
 static const char *claim_pieces(struct Proc *p, struct Burrow *b) {
@@ -571,7 +571,7 @@ static const char *claim_pieces(struct Proc *p, struct Burrow *b) {
     CP(!claimed_protect(p, at[0], 2u * each, VMA_PROT_READ) && p->as->vma_count == 2u,
        "a protect of both leaves two");
 
-    kmem_cache_test_refuse("vma-block", 1);     // an eager block's mappings (struct BlockVma)
+    kmem_cache_test_refuse("vma-stake", 1);     // an eager block's mappings (struct StakeVma)
     int no = claimed_protect(p, at[0] + VA_PAGE, VA_PAGE, VMA_PROT_RW);
     CP(kmem_cache_test_refused() && no == -T_E_NOMEM && p->as->vma_count == 2u,
        "a cut whose second piece is refused is not made");

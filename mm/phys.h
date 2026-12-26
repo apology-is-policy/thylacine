@@ -156,8 +156,8 @@ void capacity_uncharge(u32 npages);
 // missing, and retries the charge if they freed any; it gives up (NULL) when
 // nothing was reclaimable. The Image cache adds image_cache_reclaim at init,
 // then the Larder larder_reclaim. Runs in
-// the allocating context, under whatever that holds (as->lock for a fault or
-// an attach): the function must take no lock an allocator's caller can hold,
+// the allocating context, under whatever that holds (as->lock for a fault):
+// the function must take no lock an allocator's caller can hold,
 // and must allocate nothing. alloc_pages_reclaiming runs the same steps.
 typedef u32 (*capacity_reclaim_fn)(u32 npages);
 void capacity_set_reclaim(capacity_reclaim_fn fn);   // one step more; at boot, before the first Proc
@@ -185,6 +185,9 @@ struct page *alloc_pages(unsigned order, unsigned flags);
 // calling context as alloc_user_pages; with KP_NOWAIT it is alloc_pages.
 struct page *alloc_pages_reclaiming(unsigned order, unsigned flags);
 void free_pages(struct page *p, unsigned order);
+// Zero the `n` pages from `p` on; every CPU reads zeroes when it returns. For a
+// caller that allocates without KP_ZERO to zero a large block in pieces.
+void pages_zero(struct page *p, size_t n);
 
 void *kpage_alloc(unsigned flags);   // single 4 KiB page; returns PA-as-void*
 void  kpage_free(void *p);

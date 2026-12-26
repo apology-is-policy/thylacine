@@ -552,6 +552,7 @@ struct Loom {
     struct loom_chain_op *chain;
     struct loom_chain_op *chain_tail;
     u32                   chain_len;
+    u32                   chain_gen;    // counts the times entries went back to the ring
     // A LINK binds the next SQE of the ring, whenever that is taken. When the entry of the
     // last one taken goes back first, this is what its successor has to know: it failed.
     bool                  link_failed;
@@ -641,6 +642,9 @@ u32 loom_op_pages(const struct Loom *l);
 bool loom_idle_for_test(struct Loom *l);
 void loom_no_op_hook_for_test(void (*hook)(struct Loom *));
 void loom_reap_for_test(struct Loom *l);
+void loom_look_hook_for_test(void (*hook)(struct Loom *));
+u64  loom_look_steps_for_test(void);
+void loom_chain_mark_for_test(struct Loom *l, u32 nth, bool done);
 #endif
 #ifdef KERNEL_TESTS
 // Internal layout constructor for the private service owner. Geometry only:

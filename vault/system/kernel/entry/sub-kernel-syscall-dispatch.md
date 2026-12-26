@@ -800,7 +800,12 @@ and charged once by its first touch through either alias
 resident pages plus pagemap nodes, exact because every commit runs under
 `as->lock`, which destroy holds -- and refunds it only when both unmaps
 succeed; a surviving alias keeps the charge for a retry or for exit, where the
-count dies with the address space. `SYS_ICACHE_SYNC` walks the range slot by
+count dies with the address space. A region can be 128 MiB, so since 2026-12-25
+destroy takes its leaves out 256 pages at a time with the lock free in between
+(`burrow_piece_pause`), asks for the region anew in each hold, and frees the pages
+after the last one (`long_loops.jit_destroy`, `.jit_free`, `.jit_destroyed_beside`).
+Nobody sees that: the page of a leaf that is gone is still there, and a touch puts the
+leaf back until the last hold takes both mappings. `SYS_ICACHE_SYNC` walks the range slot by
 slot under `b->lock` and syncs only committed pages: an uncommitted slot holds
 nothing the caller wrote, and its own commit will invalidate it. A page it
 reads stays valid after the lock drops, because no code slot is ever emptied or
@@ -1588,7 +1593,7 @@ staging buffers are private by construction. Three shared concerns:
   claims of what they are about to publish while they hold nothing, and on every refusal give
   them back after the reference has gone. All but the import can answer `-T_E_NOMEM` for a claim's
   record alone; the import's is its new handle's. Every call that removes a mapping ends in
-  `vma_gone_finish`, which frees what lost its last mapping and then settles the claims that ended
+  `vma_dead_finish`, which frees what lost its last mapping and then settles the claims that ended
   with it ([[sub-kernel-vma]]). `dma_map.each_remover_settles` asks it of a detach, a munmap and both
   kinds of MAP_FIXED. That order includes the call's own reference: a DMA mapping that is refused lets
   go of the handle it borrowed before it gives the claim back.
@@ -2065,7 +2070,7 @@ lock (#193).
 **`sys_burrow_protect_for_proc(p, vaddr, length, prot, flags)`**: the prot
 word check, then flags (only `BURROW_PROTECT_SEAL`), length 0, an unaligned
 `vaddr`, the round-up wrap and the span wrap (all `-T_E_INVAL`), `USER_VA_TOP`
-(`-T_E_NOMEM`: never mapped), and then `burrow_protect` under `as->lock`. **No
+(`-T_E_NOMEM`: never mapped), and then `burrow_protect`, which takes `as->lock` itself. **No
 window confinement, deliberately**: RELRO is in the image region, a thread
 stack in the burrow window, a library's data wherever ldso placed it, and what
 may be protected is decided by the mapping (type, flags, ceiling) in the
@@ -2148,8 +2153,9 @@ replace is a detach of the window, whose release runs before the swap
 
 **`sys_burrow_detach_for_proc(p, vaddr, length)`** is a shape check
 (`detach_shape_check`: -1 for a zero length, an unaligned base, a span
-leaving user VA), the window-or-identity admission (`detach_in_window` OR
-`detach_is_hw_map_locked`, under `as->lock`), and ONE call:
+leaving user VA) and then `burrow_detach_range` for a range in the window
+(`detach_in_window`; [[sub-kernel-burrow]]), or, for exactly a hardware window
+(`detach_is_hw_map_locked`), ONE call under `as->lock`:
 `vma_detach_range_in(p->as, proc_resource_exempt(p), p, vaddr, length, 0,
 &dead)`; the chain of dead Burrows goes to `burrow_free_deferred` after the
 unlock (the possibly-sleeping FILE frees run with no lock held). The ABI stays
@@ -2190,8 +2196,10 @@ a span past `EXEC_USER_BURROW_TOP` (`-T_E_NOMEM`); the W-to-RW promotion
 (B-1a's F4) stays. `sys_mmap_fixed_file_for_proc` and
 `sys_mmap_fixed_anon_for_proc` return `burrow_map_fixed`'s `-T_E_*` (INVAL for
 the shape, ACCES for a CODE alias or a cut shared-in mapping, NOMEM for
-headroom or slab) where they answered a flat ENOMEM, and the anon arm's
-replaced Burrows are a chain, freed past the unlock. A writable file arm that
+headroom or slab) where they answered a flat ENOMEM. What was there goes as an unmap's
+range does ([[sub-kernel-burrow]]): its leaves ahead, itself in the hold that puts the new
+mapping in, and what it held given back after it (`burrow_unmap_ahead`,
+`burrow_map_fixed`, `burrow_gone_end`). A writable file arm that
 fails after its copy gives back the copy's footprint, pages and pagemap nodes
 (`mmap_eager_unwind`; `demand_page.eager_copy_charge_pairing` asks it of a
 run with nodes and of one without).
@@ -2203,7 +2211,7 @@ slot is touched, so `page_count` (pages and nodes, at fault) and `PROC_VMA_MAX`
 bound the real resource use, never the reservation's byte size -- which is why
 a JS engine's 4 GiB region and a Wasm linear memory's reservation are both
 admitted. `sys_burrow_decommit_for_proc` is bounded by the window too and, via
-`burrow_decommit_in`, spans the pieces a protect cut -- refusing, changing
+`advise_release`, spans the pieces a protect cut -- refusing, changing
 nothing, a hole or any mapping in the range that is not a plain ANON_LAZY one
 ([[sub-kernel-burrow]]). The spawn validator
 (`sys_spawn_full_argv_validate_req`) refuses a `page_budget` over
@@ -2333,7 +2341,7 @@ vouching (`exec_map_vouched`: a `may_back_exec` Dev AND a file that is no conver
 AND a mount not marked `MNOEXEC`, asked of the file with `mount_noexec_covers_file`, so that
 a session which took a dead one's place is covered too, AND a Proc that is not confined,
 `proc_confined`), the floor (`spoor_backs_mapping`: a `may_back_mapping` Dev AND no
-conversation, `QTPOLL`) and the replace (`burrow_map_fixed` -> `vma_replace_range_in`, the
+conversation, `QTPOLL`) and the replace (`burrow_map_fixed` -> `vma_replace_gone_in`, the
 B-1a' range detach, whose refusal set is the munmap gate's). The prot word
 passes straight through: a `_Static_assert` pins `BURROW_PROT_*` equal to
 `VIV_PROT_*`. One answer does not: the cores refuse an unvouched exec map with
@@ -2892,8 +2900,8 @@ ceiling and a shared bit. A shared reservation never extends a neighbour (an
 extension serves the range from another Burrow, which would make private
 memory shared or shared memory private), and neither does one under a ceiling
 below RW; otherwise it mints `burrow_create_anon_shared(length, p->as,
-exempt)` -- the payer set BEFORE `burrow_map`, so `vma_payer_mark_fresh` flags
-the creator's mapping ([[sub-kernel-vma]]) -- or the private lazy Burrow, then
+exempt)` -- the payer set BEFORE `burrow_map`, so `vma_payer_mark_fresh` finds
+that the creator pays ([[sub-kernel-vma]]) -- or the private lazy Burrow, then
 sets the ceiling. The two existing callers pass `(VMA_PROT_RW, false)` and are
 unchanged. `sys_mmap_anon_core(p, length, prot, ceiling, shared)` is the
 phenotype's anonymous body over it (`prot` above the ceiling `-T_E_ACCES`, a

@@ -3200,6 +3200,33 @@ void sched_yield_if_asked(void) {
     if (need_resched_pending(smp_cpu_idx_self())) sched();
 }
 
+bool sched_loop_pause(size_t i) {
+    if (i % SCHED_LOOP_STRIDE != SCHED_LOOP_STRIDE - 1u) return false;
+    struct Thread *t = current_thread();
+    ASSERT_OR_DIE(!t || t->preempt_count == 0u, "sched_loop_pause under a spin lock");
+    sched_yield_if_asked();
+    return thread_die_pending(t);
+}
+
+void sched_loop_offer(size_t i) {
+    if (i % SCHED_LOOP_STRIDE != SCHED_LOOP_STRIDE - 1u) return;
+    struct Thread *t = current_thread();
+    if (t && t->in_syscall && t->preempt_count == 0u) sched_yield_if_asked();
+}
+
+struct sched_body sched_body_begin(void) {
+    struct Thread *t = current_thread();
+    const struct sched_body was = { irqs_masked(), t->in_syscall };
+    t->in_syscall = 1u;
+    irq_unmask_local();
+    return was;
+}
+
+void sched_body_end(struct sched_body was) {
+    if (was.masked) irq_mask_local();
+    current_thread()->in_syscall = was.marker;
+}
+
 // The thread-context twin, for a preempt hold that drops with IRQs on (the
 // console gate's per-byte hold): a preempt deferred while the hold was up fires
 // here, not at whichever IRQ happens to land between two holds. An IRQ taken on

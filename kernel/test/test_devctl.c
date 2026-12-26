@@ -678,7 +678,8 @@ void test_devctl_kstack_ends_whole(void) {
 #define KSF_MAX 1100
 void test_devctl_kstack_says_truncated(void) {
     static char buf[2048];
-    static struct Proc *farm[KSF_MAX];
+    struct Proc **farm = test_scratch(KSF_MAX * sizeof *farm);
+    if (!farm) return;
     struct ksw_shape sh;
     u32 visit = devctl_kstack_visit_words_for_test();
     u32 whole_budget = devctl_kstack_budget_words_for_test();
@@ -1372,11 +1373,14 @@ static void psnap_race_read(void *arg) {
 // between the reference read and the pieced one (a Proc reaped), so the pieced
 // read is taken again until it matches, within four tries.
 void test_devctl_procs_snapshot(void) {
-    static char whole[4096];   // devctl's own cap: a larger buffer reads no more
-    static char pieced[4096 + 16];
-    static char fresh[4096];
-    static char ones[4096 + 1];
-    static char outer[4096], nested[4096];
+    struct {
+        char whole[4096];   // devctl's own cap: a larger buffer reads no more
+        char pieced[4096 + 16];
+        char fresh[4096];
+        char ones[4096 + 1];
+        char outer[4096], nested[4096];
+    } *tb = test_scratch(sizeof *tb);
+    if (!tb) return;
 
     struct Proc *own[3] = { proc_alloc(), proc_alloc(), proc_alloc() };
     TEST_ASSERT(own[0] != NULL && own[1] != NULL && own[2] != NULL,
@@ -1393,29 +1397,29 @@ void test_devctl_procs_snapshot(void) {
     for (int attempt = 0; attempt < 4 && !same; attempt++) {
         struct Spoor *w = open_ctl_leaf("procs");
         if (!w) break;
-        full = devctl.read(w, whole, (long)sizeof whole, 0);
+        full = devctl.read(w, tb->whole, (long)sizeof tb->whole, 0);
         w_kept = w->aux != NULL;
-        w_next = devctl.read(w, fresh, (long)sizeof fresh, full > 0 ? full : 1);
+        w_next = devctl.read(w, tb->fresh, (long)sizeof tb->fresh, full > 0 ? full : 1);
         spoor_clunk(w);
         if (full <= 16) break;
-        prw_shape_of(whole, (size_t)full, &ref);
+        prw_shape_of(tb->whole, (size_t)full, &ref);
 
         if (p) spoor_clunk(p);
         p = open_ctl_leaf("procs");
         if (!p) break;
-        long first = devctl.read(p, pieced, 16, 0);
+        long first = devctl.read(p, tb->pieced, 16, 0);
         proc_test_link(own[2]);
-        got = first == 16 ? prw_read_rest(p, pieced, sizeof pieced, 16, 16) : -1;
+        got = first == 16 ? prw_read_rest(p, tb->pieced, sizeof tb->pieced, 16, 16) : -1;
         held_open = devctl_procs_snaps_held_for_test();
         struct Spoor *f = open_ctl_leaf("procs");
-        fl = f ? devctl.read(f, fresh, (long)sizeof fresh, 0) : -1;
+        fl = f ? devctl.read(f, tb->fresh, (long)sizeof tb->fresh, 0) : -1;
         if (f) spoor_clunk(f);
         proc_test_unlink(own[2]);
         if (got <= 0 || fl <= 0) break;
 
-        prw_shape_of(pieced, (size_t)got, &sh);
-        fresh_joined = prw_has_pid(fresh, (size_t)fl, own[2]->pid);
-        pieced_joined = prw_has_pid(pieced, (size_t)got, own[2]->pid);
+        prw_shape_of(tb->pieced, (size_t)got, &sh);
+        fresh_joined = prw_has_pid(tb->fresh, (size_t)fl, own[2]->pid);
+        pieced_joined = prw_has_pid(tb->pieced, (size_t)got, own[2]->pid);
         same = got == full && !sh.torn && !sh.short_row && sh.rows == ref.rows;
         for (int i = 0; same && i < ref.rows && i < PRW_PIDS; i++)
             if (sh.pids[i] != ref.pids[i]) same = false;
@@ -1458,14 +1462,14 @@ void test_devctl_procs_snapshot(void) {
             mc->aux = NULL;
             if (devctl.open(mc, 0)) {
                 opened_rewound = mc->offset == 0;
-                opened_len = devctl.read(mc, fresh, (long)sizeof fresh, mc->offset);
-                if (opened_len > 0) prw_shape_of(fresh, (size_t)opened_len, &osh2);
+                opened_len = devctl.read(mc, tb->fresh, (long)sizeof tb->fresh, mc->offset);
+                if (opened_len > 0) prw_shape_of(tb->fresh, (size_t)opened_len, &osh2);
                 held_opened = devctl_procs_snaps_held_for_test();
             }
             spoor_clunk(mc);
         }
     }
-    long past = p && got > 0 ? devctl.read(p, fresh, (long)sizeof fresh, got) : -1;
+    long past = p && got > 0 ? devctl.read(p, tb->fresh, (long)sizeof tb->fresh, got) : -1;
     bool page_freed = false;
     if (p) {
         if (p->aux) kfree_large_watch_arm_for_test(p->aux);
@@ -1476,13 +1480,13 @@ void test_devctl_procs_snapshot(void) {
 
     // The race: the second reader publishes first, so the first read must serve
     // its table (the joined Proc in it) and free its own copy.
-    struct psnap_race race = { .c = open_ctl_leaf("procs"), .join = own[2], .out = nested,
+    struct psnap_race race = { .c = open_ctl_leaf("procs"), .join = own[2], .out = tb->nested,
                                .got = -1, .linked = false };
     long out_len = -1;
     u64 held_race = 0;
     if (race.c) {
         devctl_procs_snap_race_for_test(psnap_race_read, &race);
-        out_len = devctl.read(race.c, outer, (long)sizeof outer, 0);
+        out_len = devctl.read(race.c, tb->outer, (long)sizeof tb->outer, 0);
         devctl_procs_snap_race_for_test(NULL, NULL);
         held_race = devctl_procs_snaps_held_for_test();
         spoor_clunk(race.c);
@@ -1490,14 +1494,14 @@ void test_devctl_procs_snapshot(void) {
     }
     bool race_same = out_len > 0 && out_len == race.got;
     for (long i = 0; race_same && i < out_len; i++)
-        if (outer[i] != nested[i]) race_same = false;
-    bool race_joined = race.got > 0 && prw_has_pid(nested, (size_t)race.got, own[2]->pid);
+        if (tb->outer[i] != tb->nested[i]) race_same = false;
+    bool race_joined = race.got > 0 && prw_has_pid(tb->nested, (size_t)race.got, own[2]->pid);
 
     struct Spoor *o = open_ctl_leaf("procs");
-    long one = o ? devctl.read(o, ones, 1, 0) : -1;
-    long onelen = one == 1 ? prw_read_rest(o, ones, sizeof ones, 1, 1) : -1;
+    long one = o ? devctl.read(o, tb->ones, 1, 0) : -1;
+    long onelen = one == 1 ? prw_read_rest(o, tb->ones, sizeof tb->ones, 1, 1) : -1;
     struct prw_shape osh = { 0 };
-    if (onelen > 0) prw_shape_of(ones, (size_t)onelen, &osh);
+    if (onelen > 0) prw_shape_of(tb->ones, (size_t)onelen, &osh);
     if (o) spoor_clunk(o);
     const u64 held_end = devctl_procs_snaps_held_for_test();
 
@@ -1528,7 +1532,7 @@ void test_devctl_procs_snapshot(void) {
     TEST_ASSERT(race_same, "the read that lost the race serves the table published first");
     TEST_EXPECT_EQ(held_race, held0 + 1, "the race leaves one snapshot: the loser's copy is freed");
     TEST_EXPECT_EQ(one, 1, "a one-byte read is answered");
-    TEST_ASSERT(one == 1 && ones[0] == 'P', "with the header's first byte");
+    TEST_ASSERT(one == 1 && tb->ones[0] == 'P', "with the header's first byte");
     TEST_ASSERT(onelen > 0 && !osh.torn && !osh.short_row && osh.rows >= 3,
                 "one-byte reads read a whole table");
     TEST_EXPECT_EQ(held_end, held0, "every last close freed its snapshot");

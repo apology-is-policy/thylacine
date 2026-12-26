@@ -189,22 +189,13 @@ dev9p serves the five lock slots of [[sub-kernel-dev]] for
 - A grant drops the qid's Larder attributes and pages. The invalidates log
   the qid, so a fill in flight from before the grant is dropped rather than
   installed after it.
-- Every unlock goes through `p9_client_unlock` ([[sub-kernel-ninep-client]]), which
-  sends again one that never left for want of memory. `lock_unlock_resends` sets the
-  bound: none on a thread a kill reaches (`dev9p_lock`'s unlock: a lock call's own, a
-  close's through the Proc owner, and the one a lock call owes when its descriptor
-  was closed during the call; and `lock_release_all` from the last close), and 0 in an
-  exit's close (`exit_close_active`), whose Proc's memory is freed at reap, after the
-  close, so a wait there for memory could wait on itself. The closer's job passes
-  `P9_RESEND_CLOSER`, about a second. When it gives up on a fid the session still
-  holds, it sets `lock_granted` again and reports `9p: close: unlock of fid N failed
-  rc R` (`p9_close_unlock_lost`, counted); the open keeps the locks until its last
-  reference clunks the fid. A refusal is the server's answer there as at the close
-  (Stratum's ESTALE for a file unlinked under the lock holds nothing). `dev9p_lock_ident` learns the
-  generation with `p9_client_getattr_patient`, so a close's whole-file unlock through
-  the Proc owner is not lost one round trip earlier. Before 2026-11-06 a reply buffer
-  that could not be allocated answered `-T_E_IO` with the range still held (the aux
-  join's round 3 F2); the bounds are its round 1 (2026-11-09).
+- Every unlock is one `p9_client_lock` with UNLCK (`dev9p_lock`'s, and `lock_release_all`'s from
+  the last close and the closer's job). It waits for a tag and for room as every op does (ARCH
+  21.13), so on a live session it fails only on the server's answer, a caught note's flush or
+  the thread's death. An exit's close waits so too, until a kill forces it (ARCH 7.9.1 part
+  B). A refusal is the server's answer
+  (Stratum's ESTALE for a file unlinked under the lock holds nothing). `dev9p_lock_ident`
+  learns the generation with one `p9_client_getattr`, in the same way.
 - `dev9p_fd_close`, the last descriptor's close (`Dev.fd_close`), flushes the
   open's run, then exchanges `lock_granted` (sticky until then) and, if it was set,
   sends a whole-file unlock and waits for it. `dev9p_close`, the last reference,
@@ -214,9 +205,10 @@ dev9p serves the five lock slots of [[sub-kernel-dev]] for
   else holds the Spoor, a reference or the image cache's keep (`spoor_others_hold`;
   `dev9p_lock_flush_queue` with `release_locks`), and
   otherwise leaves them to the last reference, which follows at once and hands the
-  run to a closer with its clunk. An unlock the server never applied (`-P9_E_UNSENT`:
-  never sent; `-P9_E_INTR` with the call's mark, `wb_note_cancelled`: flushed) on a
-  fid the session still holds stays owed the same way, as does one a death cut short;
+  run to a closer with its clunk. An unlock the server never applied (`-P9_E_INTR` with the
+  call's mark, `wb_note_cancelled`: flushed) on a
+  fid the session still holds stays owed the same way, as does one a death cut short, sent or
+  not;
   a server's refusal is an answer, its Rlerror(EAGAIN) and Rlerror(EINTR) included. A job that
   cannot be allocated for an owed unlock is reported with the unlock line.
   `dev9p_lock_held` tells the handle layer to land every open's run first (ARCH
@@ -1315,7 +1307,7 @@ now does what the closing thread owes, and `dev9p_close` does what any thread ma
 
 - `dev9p_close`'s clunks go through `dev9p_close_clunk`, always
   `p9_client_clunk_nowait`. A live thread's clunk used to wait out a full tag
-  pool; it now spills to a closer, which waits instead.
+  pool; it now goes to a closer, which waits instead.
 - A last close's failure with no run left goes to its caller. When no program will hear it,
   on a dying thread or because the caller says so (`heard` false: an exit, a replace, an
   endowment no table took), the close reports it with `p9_close_job_lost`. A latch a write or

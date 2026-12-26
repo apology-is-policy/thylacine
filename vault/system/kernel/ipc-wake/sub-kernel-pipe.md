@@ -9,7 +9,7 @@ guarded-by: [inv-i9]
 validated-by: [spec-pipe, gate-smp]
 locks: [lock-pipe-ring, lock-poll-list]
 created: 2026-08-01
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -172,8 +172,10 @@ is_read_end}`. Diagnostics: `pipe_total_allocated/freed` (ring-level; tests buil
   >= need`, the `CNBFRAME` write's own test) or the next write fails at once
   (either end hung up or closed, or not a pipe's write end), and files `pw` on
   `r->room_list` with the sample, so a read that frees room after it walks
-  the hook. False for a frame larger than the ring. The 9P client's
-  back-pressured sender waits on it beside reply progress
+  the hook. True for a frame larger than the ring, whose write fails at once: a no would be
+  one that no drain can turn. The 9P client asks for no such frame (its message size is the
+  pipe's). A 9P request asks before it is built, and one that is told no waits on the hook
+  beside reply progress
   ([[sub-kernel-ninep-client]]).
 - **The room list** (vote M66, 2026-12-03): `r->room_list` holds only those
   room hooks, and only what frees room or fails the next write at once walks
@@ -184,7 +186,7 @@ is_read_end}`. Diagnostics: `pipe_total_allocated/freed` (ring-level; tests buil
   `room_owed` is REF-owned like `poll_owed`. Witnesses (the 9P client's
   back-pressure over two pipes): `spoor_transport.backpressured_send_wakes_on_room` and its `_self_pump`, `_observe_park` and `_observe_pump` twins, `spoor_transport.backpressured_send_fails_once_the_server_stops_reading` and
   `spoor_transport.backpressured_self_pump_ends_at_a_death` (the hang-up's walk
-  is the only wake a self-pumping sender gets at a death),
+  and the client's own both reach a self-pumping sender at a death),
   `pipe.tx_with_no_reader_is_a_gone_peer` (the write's `-EPIPE` tells the
   client its server went, not that the stream broke), and
   `poll.pipe_room_walk_under_a_client_lock_is_owed` (the hang-up's and the

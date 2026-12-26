@@ -305,9 +305,9 @@ struct p9_session {
     size_t                n_reserved_slots;
     // The reserved slots whose requests are for Procs that are not exempt.
     size_t                n_reserved_nonexempt;
-    // The reserved slots whose frames are not on the wire yet: a sender
-    // stopped, or back-pressured, between its build and its push. No reply is
-    // owed for them until the push, and a take-back frees them with no frame.
+    // The reserved slots whose frames are not on the wire yet. No reply is owed
+    // for them until the push. Only the private engine drops the lock between a
+    // build and the last byte of its frame (ARCH 21.13).
     size_t                n_unsent_slots;
     // Slots held for walks not built yet (p9_session_hold_slot): in use, and
     // waited for by nobody, as a hold is owed no reply.
@@ -513,17 +513,12 @@ int p9_session_send_flush(struct p9_session *s,
                           u8 *out, size_t cap,
                           u16 oldtag);
 
-// #52: reclaim the tag of an op whose frame never reached the wire (all-or-
-// nothing send contract -> the server never saw it -> I-10-safe immediate
-// reuse). No-op on an inactive or awaiting_flush tag (fail-soft).
-void p9_session_abort_unsent(struct p9_session *s, u16 tag);
-
 // Take back an op whose frame never reached the wire, so that it can be
-// resubmitted or handed to the closer: free the tag as abort_unsent does,
-// AND re-bind the fid a Tclunk unbound at build, since the server still
-// holds it. The session is then exactly as it was before the build. The
-// Tclunk's reserved slot makes the re-bind total, even after the caller
-// dropped the lock to park (FID-LIFECYCLE section 9). Returns 0 when the
+// resubmitted: free the tag (all-or-nothing send contract -> the server never
+// saw it -> I-10-safe immediate reuse) AND re-bind the fid a Tclunk unbound at
+// build, since the server still holds it. The session is then exactly as it was
+// before the build. The Tclunk's reserved slot makes the re-bind total
+// (FID-LIFECYCLE section 9). Returns 0 when the
 // op was taken back, -1 on a guard (inactive, flushed or abandoned tag) or
 // a failed re-bind; the tag is freed on a failed re-bind, never left active.
 int p9_session_retract_unsent(struct p9_session *s, u16 tag);
@@ -533,13 +528,6 @@ int p9_session_retract_unsent(struct p9_session *s, u16 tag);
 // the pre-#845 ownerless reclaim. No-op unless the (victim, flush-slot)
 // pair matches what send_flush staged (fail-soft).
 void p9_session_flush_rollback(struct p9_session *s, u16 oldtag);
-
-// flush(5), for an owner that still waits: undo send_flush when its frame
-// never reached the wire. Frees the flush tag and clears the victim's
-// awaiting_flush, leaving the victim an ordinary in-flight op whose reply
-// completes it. Unlike flush_rollback it does not mark the victim abandoned,
-// because its owner is still there. Fail-soft like flush_rollback.
-void p9_session_flush_retract(struct p9_session *s, u16 oldtag);
 
 // flush(5): record whether the owner of the flushed op under `oldtag` still
 // waits for its answer (see owner_waits). The client sets it when it stages a

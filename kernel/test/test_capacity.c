@@ -201,11 +201,11 @@ static int map_at(struct Proc *p, struct Burrow *b, u64 va, u64 len, u32 prot) {
 // (the production arms' shape; a FILE free may sleep).
 static int map_fixed_locked(struct Proc *p, struct Burrow *b, u64 va,
                             size_t len, u32 prot, u64 off) {
-    struct vma_gone tf = { 0 };
+    struct vma_gone gone;
     spin_lock(&p->as->lock);
-    int rc = burrow_map_fixed(p, b, va, len, prot, off, &tf);
+    int rc = burrow_map_fixed(p, b, va, len, prot, off, &gone);
     spin_unlock(&p->as->lock);
-    vma_gone_finish(&tf);
+    burrow_gone_end(p->as, &gone);
     return rc;
 }
 
@@ -884,11 +884,11 @@ void test_capacity_fork_clone_charges_pages_and_nodes(void) {
 
     // Detaching M1 in the child refunds exactly M1's footprint: M2's stays on
     // the child, and the parent's stays on the pool.
-    struct vma_gone dead = { 0 };
+    struct vma_dead dead = { 0 };
     spin_lock(&child->lock);
     int rc = vma_detach_range_in(child, false, NULL, (u64)r1, GIB(1), 0, &dead);
     spin_unlock(&child->lock);
-    vma_gone_finish(&dead);
+    vma_dead_finish(&dead);
     TEST_EXPECT_EQ(rc, 0, "the child detaches M1");
     TEST_EXPECT_EQ(pages_of(child), 3u, "M2's page and its two nodes remain on the child");
     TEST_EXPECT_EQ(capacity_pool_charged(), pool0 + 16u, "the pool: the parent's 14 + the child's 2 remaining mirror nodes");
