@@ -204,6 +204,17 @@ tools/check-decls.py --self-test                 # each rule turns red on a seed
 tools/check-lock-helpers.py                      # 0 ok; names each raw site
 tools/check-lock-helpers.py --self-test
 
+# The kernel stack (main, 2026-12-25; ARCH 8.12). Adds up the deepest call chain of
+# every way onto a kernel stack from the linked ELF -- a system call, a kernel thread,
+# an interrupt on top, a page fault inside a user copy -- and fails when less than 3 KiB
+# of the 16 would stay free. Every indirect call is followed to every function its slot,
+# variable or parameter is set to in the source; an origin it cannot follow fails, and
+# so does a table row that keeps nothing out. FATAL in build.sh (a sanitizer build runs
+# the self-test alone). --show prints the chains, and those below any function named:
+tools/check-kernel-stack.py --elf build/kernel/thylacine.elf
+tools/check-kernel-stack.py --elf build/kernel/thylacine.elf --show sys_write_handler
+tools/check-kernel-stack.py --self-test          # 62 cases, the sums worked out by hand
+
 # Device-access form (aux, the Mac runner arc, 2026-11-10). A hypervisor emulates
 # a trapped device access from the abort's instruction syndrome, and ARM supplies
 # one only for a load or store of a single general register with no writeback.
@@ -291,6 +302,22 @@ make test-loom-client               # or: tools/test-loom-client.sh [--out DIR]
 tools/test-interactive.sh               # full set (or: make test-interactive)
 tools/test-interactive.sh ls-ci         # one scenario by name
 
+# WebKit's message layer over hyphae (port patches 0007 and 0008), under WebKit's own
+# tests of connections, events and streams and ours, with a stand-in for the kernel's
+# calls. Nothing else runs patch 0008 until WebCore is ported (B-5). Two steps: stage
+# where the gathered fork is, build and run on a Linux host with clang 19, ninja, ICU
+# and gtest. Run all four after any change to either patch. Each planted fault names
+# the tests that are for it. One whose run only exceeds its time is caught when its
+# tests need a quarter of that at most without it, and is ONLY LATE otherwise.
+# A compile takes up to 1 GB, so give the whole a cap.
+# ASan needs a kernel with 48-bit addresses, and thyla-pi's has 39: use a guest. TSan
+# needs llvm-symbolizer on the path, because its exemptions go by function and file.
+# Not a tools/test-*.py: the host checkers' gate would run it on the Mac.
+tools/webkit-ipc.py stage DIR                       # then copy DIR to the Linux host
+python3 DIR/webkit-ipc.py build DIR plain           # and asan, tsan
+python3 DIR/webkit-ipc.py run DIR plain             # and asan, tsan
+python3 DIR/webkit-ipc.py faults DIR
+
 # Signal witness (#200): NAME the sender of the SIGKILL that makes a QEMU vanish
 # with a healthy guest. SIGKILL is uncatchable, so the victim can never report
 # it -- smp-multiboot's arm-2 detector proves THAT it happened but prints
@@ -317,6 +344,7 @@ macrunner/app/test/machine.py $M/Thylacine.app/Contents/MacOS/Thylacine  # its m
 macrunner/helper/test/abort.sh          # accesses QEMU cannot carry out end in the guest
 macrunner/helper/test/net.py            # no way from the guest's network to the Mac's loopback
 macrunner/helper/test/leave.py          # a vCPU leaves the guest when asked, and a busy one is left alone
+macrunner/helper/test/sound.py          # the sound device against a guest that keeps the rules and one that does not
 macrunner/helper/test/angle.sh          # OpenGL in the helper, without a machine
 macrunner/helper/test/bounds.py         # what a guest can have QEMU write and try in turn
 macrunner/helper/test/renew.py build    # a guest goes on while its memory is taken and given back

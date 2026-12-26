@@ -139,6 +139,10 @@ struct dev9p_priv {
     bool               fid_owned;  // true iff close should clunk; root Spoor's fid
                                    // (the one from p9_client_handshake) is NOT clunked
                                    // by dev9p — the higher layer manages it.
+    // The session's root, or a clone of it: set where the root is made, copied by a walk of
+    // no names, before the priv is published. The qid does not say so: the root's path is a
+    // placeholder 0 (dev9p_attach_client), which a server may give a directory below it.
+    bool               at_root;
     // G2 (the dir-fid cache; docs/FID-LIFECYCLE-DESIGN.md section 4):
     // fid_gen is the Larder invalidation-gen snapshot at the fid's MINT (the
     // RPC bind tail or a dir-fid consume). dev9p_close parks an unopened dir
@@ -242,6 +246,7 @@ struct dev9p_priv {
     // installed once. The budget's charge is co_size + co_names_len.
     struct Spoor             *co_start;
     bool                      co_start_kept;   // held by a keep, since the handover
+    bool                      unheld;          // handed over: attached_owner's reference holds no more
     u8                       *co_names;
     u32                       co_names_len;
     u8                        co_nname;
@@ -553,6 +558,8 @@ bool dev9p_poll_test_gc_release(void);
 // walk owed inside drains at their release; and whether that lock is held now.
 void dev9p_poll_test_under_lock(void (*fn)(void *), void *arg);
 bool dev9p_poll_test_lock_held(void);
+void dev9p_poll_test_set_prepared(void (*fn)(void));
+bool dev9p_poll_test_prepared_release(void);
 #endif
 
 #endif  // THYLACINE_DEV9P_H

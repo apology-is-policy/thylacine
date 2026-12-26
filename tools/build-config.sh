@@ -50,6 +50,9 @@ bc_def compile BOOT_PROBES bool n "var:boot_probes" \
 bc_def compile DEV_ACCOUNTS bool y "var:dev_accounts" \
   "Bake a dev login account" \
   "Provisions the daily-use login accounts (michael + cora) at first boot so a lean image is loginnable -- without it, --production has no accounts and you cannot log in (the finding-#1 fix; before this axis, accounts rode BOOT_PROBES). The full michael/susan/cora/wheel fixture set is created only when the boot-probe ladder (BOOT_PROBES) also runs. Turn OFF only for a bare image an installer/first-boot flow will provision."
+bc_def compile FIRST_START bool n "var:first_start" \
+  "No owner yet: ask at the first start" \
+  "The image has no account, no system identity and no recovery phrase. Its first start asks for a name and a passphrase and makes the owner (docs/FIRST-START.md). For an image that others copy: it takes no accounts, no tests and no development levers with it (--config production --set DEV_ACCOUNTS=n)."
 bc_def compile SANITIZE "choice:none,ubsan" none "sanitize:sanitize" \
   "Kernel sanitizer" \
   "ubsan = UndefinedBehaviorSanitizer (trapping); builds into a separate dir so it never clobbers the normal kernel. none for everything else."
@@ -144,6 +147,9 @@ bc_def pool DISK_SIZE string 16M "env:THYLACINE_DISK_SIZE" \
 bc_def pool MKFS_SEED string "" "env:THYLACINE_MKFS_SEED" \
   "mkfs RNG seed" \
   "Pin the pool mkfs RNG seed to make pool.img reproducible. Empty = a fresh random seed each pool bake (which also re-keys ramfs -- keep the paired set together)."
+bc_def pool MKFS_CIPHER "choice:aegis256,xchacha20-siv" aegis256 "env:THYLACINE_MKFS_CIPHER" \
+  "Pool cipher" \
+  "What seals the pool, for its whole life. aegis256 wants a processor with AES instructions and is very slow without them (a Pi 400: 7 MiB/s against 130); xchacha20-siv is for those (--with pi). A preserved pool keeps the cipher it was made with."
 bc_def pool MKFS_PRESERVE bool n "env:THYLACINE_MKFS_PRESERVE" \
   "Preserve pool content" \
   "Skip re-populating the pool: reuse the existing pool.img + system.key. Fast rebuilds when only the kernel/userspace changed, not the pool corpus."
@@ -228,7 +234,7 @@ BC_DIR_CONFIGS="${BC_DIR_CONFIGS:-configs}"
 bc_apply_preset()   { bc_load_file "$BC_DIR_CONFIGS/$1.config"; }
 bc_apply_fragment() { bc_load_file "$BC_DIR_CONFIGS/fragments/$1.config"; }
 
-# bc_resolve -> enforce the constraints, then a final validate. Two kinds:
+# bc_resolve -> enforce the constraints, then a final validate. Three kinds:
 #   implies  (BOOT_PROBES implies DEV_ACCOUNTS): the boot-test ladder authenticates
 #            the dev accounts, so it cannot run without them. Auto-RAISE + warn
 #            (never silently produce an image whose CI probes would deadlock on a
@@ -238,11 +244,42 @@ bc_apply_fragment() { bc_load_file "$BC_DIR_CONFIGS/fragments/$1.config"; }
 #            -- the games default ON, so raising the emulator back would silently
 #            undo an explicit CHUNK_DOSBOX=n (a 17.6 MB opt-out); lowering the
 #            dependents keeps the user's decision and drops only what it implies.
+#   excludes (FIRST_START and what BC_NOT_FOR_PEOPLE names): REFUSED, returns 1.
+#
+# What an image for people must not have: an account whose password is in this repository, what
+# tests or drives the system from inside, an interface that is nobody's to use, and a console
+# renderer that leaves the serial line on, over which the recovery phrase would go out. The
+# git-net bundle can carry the builder's own access token (THYLACINE_GITNET_PAT).
+BC_NOT_FOR_PEOPLE="DEV_ACCOUNTS BOOT_PROBES TESTS TEST_LEVERS READINESS_QUAL PRIVATE_ASYNC_QUAL HALCYON_CONSOLE HALCYON_INTERACTION_QUALIFICATION CHUNK_GITNET"
+bc_not_for_people() {
+    local n
+    for n in $BC_NOT_FOR_PEOPLE; do
+        [[ "$(bc_get "$n")" == n ]] || printf ' %s=n' "$n"
+    done
+}
+# Never lowered or raised for the caller: either way round the image would be another one than was
+# asked for, and one with published passwords must not pass for one without.
+bc_people_ok() {
+    local not
+    not="$(bc_not_for_people)"
+    if [[ "$(bc_get FIRST_START)" == y && -n "$not" ]]; then
+        echo "build-config: FIRST_START=y makes an image for people: it needs$not too" >&2
+        return 1
+    fi
+}
+# Say beside a finished FILE whom it is for, and of which bytes that is said: macrunner/pack-guest.py
+# gives people only what says so itself, since the last build here need not have made it.
+bc_say_whom() {
+    local whom=developer
+    [[ "$(bc_get FIRST_START)" == y && -z "$(bc_not_for_people)" ]] && whom=people
+    printf '%s %s\n' "$whom" "$(shasum -a 256 < "$1" | cut -d' ' -f1)" > "$1.for"
+}
 bc_resolve() {
     if [[ "$(bc_get BOOT_PROBES)" == y && "$(bc_get DEV_ACCOUNTS)" == n ]]; then
         echo "build-config: BOOT_PROBES=y requires DEV_ACCOUNTS -- raising DEV_ACCOUNTS=y" >&2
         bc__set_raw DEV_ACCOUNTS y
     fi
+    bc_people_ok || return 1
     local g
     if [[ "$(bc_get CHUNK_DOSBOX)" == n ]]; then
         for g in CHUNK_DUKE3D CHUNK_TOMBRAIDER; do
@@ -293,6 +330,8 @@ bc_export() {
             want)      [[ "$val" == y ]] && export "$target"=1 || export "$target"=0 ;;
         esac
     done
+    # A variable that the caller had set has turned its symbol back.
+    bc_people_ok
 }
 # y/n bools map to build.sh's ON/OFF shell/CMake convention; everything else is raw.
 bc__onoff()     { case "$1" in y) echo ON ;; n) echo OFF ;; *) echo "$1" ;; esac; }

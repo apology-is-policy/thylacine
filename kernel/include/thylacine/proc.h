@@ -1115,6 +1115,13 @@ struct Proc {
     // and never dereferenced.
     struct Thread          *exec_builder;
     struct poll_waiter_list exec_waiters;
+
+    // The login session this Proc was started in: the pid of the session's leader, or 0
+    // for what no login started (IDENTITY-DESIGN 9.9.1). `sid` above is POSIX's and a
+    // program leaves it with setsid; this one it cannot leave. Set where the leader is
+    // armed, unless there is one already, and copied to every child; nothing else writes
+    // it. Under g_proc_table_lock.
+    u32                     login_sid;
 };
 
 #define BIRTH_HOLD_NONE    0u
@@ -1271,7 +1278,7 @@ static inline u32 phenotype_decide(bool crossed_pheno, bool territory_linux) {
 // does not include notes.h; notes.c static_asserts it equals
 // NOTE_MASK_SUPPORTED << CAUGHT_LATCH_SHIFT.
 #define CAUGHT_LATCH_SHIFT      0u
-#define CAUGHT_LATCH_MASK       (0x3ffu << CAUGHT_LATCH_SHIFT)  // note_caught bits 0..9
+#define CAUGHT_LATCH_MASK       (0x7ffu << CAUGHT_LATCH_SHIFT)  // note_caught bits 0..10
 
 // #237: the PIPE terminate-disposition latch -- the THIRD terminate family
 // (interrupt, tty:quit/hup, now pipe). Armed when notes_post commits an
@@ -1304,8 +1311,10 @@ static inline u32 phenotype_decide(bool crossed_pheno, bool territory_linux) {
 // that makes the child a session leader). When a Proc carrying this flag AND
 // leading its own session (p->sid == p->pid) becomes a zombie,
 // proc_become_zombie_locked terminates the remaining ALIVE members of its
-// session -- the legate-teardown pattern applied to the login session, so
-// logout reclaims the user's session (A-5 decision (3)). Set-once, never
+// session, and whatever else the session started (Proc.login_sid; of a leader within
+// a login's session, only the members, for what left them is the outer login's) -- the
+// legate-teardown pattern applied to the login session, so logout reclaims
+// the user's session (A-5 decision (3)). Set-once, never
 // cleared, NOT propagated by rfork (proc_flags is not copied), so only the
 // armed leader carries it. Bit 19: it was placed above the caught-note
 // sub-field (then 11..17) and the pipe latch (18); PROC_FLAGS_ALL's assert
@@ -1364,7 +1373,7 @@ _Static_assert((PROC_FLAG_DEBUG_TAINTED & (PROC_FLAG_TERM_TERMINATE_PENDING |
 // Proc execs alone). NOT propagated by rfork; never set on kproc (the caught bit
 // never is).
 #define CAUGHT_CLAIM_SHIFT     16u
-#define CAUGHT_CLAIM_MASK      (0x3ffu << CAUGHT_CLAIM_SHIFT)  // note_caught bits 16..25
+#define CAUGHT_CLAIM_MASK      (0x7ffu << CAUGHT_CLAIM_SHIFT)  // note_caught bits 16..26
 _Static_assert((CAUGHT_CLAIM_MASK & CAUGHT_LATCH_MASK) == 0 &&
                (((u64)CAUGHT_CLAIM_MASK | CAUGHT_LATCH_MASK) >>
                 (8u * sizeof(((struct Proc *)0)->note_caught))) == 0,
@@ -1442,6 +1451,17 @@ bool proc_may_create_srv_registry(const struct Proc *p);
 // never cleared: a root that it takes later from a directory it holds changes nothing here.
 #define PROC_FLAG_CONFINED           (1u << 26)
 
+// The server of a user's home: a login's child that took a user's identity with the right to
+// post a service and leads no session (proc_spawn_identity). The end of the machine spares it,
+// since the ended programs still write through it as their files close. A mark, because its
+// login may die before it. One-way; not inherited.
+#define PROC_FLAG_HOME_SERVER        (1u << 27)
+
+// It has opened /ctl/power to carry a shutdown through (power_keeper_open). What it says
+// through SYS_PUTS is for the person in front of the machine, and is on the screen even if
+// the log is not (cons.c). One-way; not inherited.
+#define PROC_FLAG_POWER_KEEPER       (1u << 28)
+
 // ARCH 8.8.2 (vote 35): a death a terminate latch began is committed. Set once,
 // by the compare-and-swap in thread_die_pending that also leaves armed only the
 // latch it acted on, which names the note (notes_death_committed); never cleared.
@@ -1481,8 +1501,10 @@ bool proc_may_create_srv_registry(const struct Proc *p);
      PROC_FLAG_EXIT_CLOSE_FORCED | PROC_FLAG_EXIT_CLOSING | PROC_FLAG_MAIN_TID | \
      PROC_FLAG_MAY_RAISE_THREAD_BUDGET | PROC_FLAG_SESSION_REGISTRY | \
      PROC_FLAG_USR1_TERMINATE_PENDING | PROC_FLAG_USR2_TERMINATE_PENDING | \
-     PROC_FLAG_NOTE_TABLE | PROC_FLAG_TERMINATE_COMMITTED)
+     PROC_FLAG_NOTE_TABLE | PROC_FLAG_TERMINATE_COMMITTED | PROC_FLAG_HOME_SERVER | \
+     PROC_FLAG_POWER_KEEPER)
 _Static_assert(__builtin_popcount(PROC_FLAGS_ALL) ==
+    __builtin_popcount(PROC_FLAG_HOME_SERVER) + __builtin_popcount(PROC_FLAG_POWER_KEEPER) +
     __builtin_popcount(PROC_FLAG_NODUMP) + __builtin_popcount(PROC_FLAG_NOTRACE) +
     __builtin_popcount(PROC_FLAG_MLOCKED) + __builtin_popcount(PROC_FLAG_CONSOLE_ATTACHED) +
     __builtin_popcount(PROC_FLAG_MAY_POST_SERVICE) + __builtin_popcount(PROC_FLAG_LEGATE_ROOT) +
@@ -1514,8 +1536,9 @@ _Static_assert(__builtin_popcount(PROC_FLAGS_ALL) ==
 // message prose carries only each field's landing RATIONALE. Absolute offsets
 // were deliberately stripped from that prose -- duplicating the number in a
 // comment is what made it go stale here in the first place.
-_Static_assert(sizeof(struct Proc) == 552,
- "struct Proc size: exec's turn appended exec_builder (a pointer) and exec_waiters (a "
+_Static_assert(sizeof(struct Proc) == 560,
+ "struct Proc size: login_sid (a u32, padded to the next 8-byte boundary) at the end: "
+ "552 -> 560. Before that: exec's turn appended exec_builder (a pointer) and exec_waiters (a "
  "16-byte list): 528 -> 552. Before that: the fid share appended fid_payer (a pointer) after account: "
  "520 -> 528. Before that: MM-1 appended account (a pointer) after M8's creation mask "
  "(umask u32, padded to the next 8-byte boundary): 504 -> 520. Before that: "
@@ -1791,7 +1814,10 @@ bool proc_resource_exempt(const struct Proc *p);
 // bytes, counted on p->call_pages for as long. NULL, with nothing held or counted, when
 // p's calls hold page_budget already or the pool or the buddy refuses. The free is told
 // the same n; NULL is no block.
+// proc_call_try is for a call that can do without: a buddy with no such block
+// refuses at once (KP_NOWAIT).
 void *proc_call_alloc(struct Proc *p, size_t n);
+void *proc_call_try(struct Proc *p, size_t n);
 void  proc_call_free(struct Proc *p, void *block, size_t n);
 
 // The same count for memory that a call takes by other means. False, with nothing
@@ -2271,7 +2297,8 @@ void proc_group_terminate(struct Proc *p, int sig, const char *msg);
 // records no signal: its callers (SYS_EXIT_GROUP) are exits.
 void proc_group_terminate_code(struct Proc *p, int code, const char *msg);
 
-// A kill (SYS_POSTNOTE "kill", the /proc/<pid>/ctl kill verb):
+// A kill (SYS_POSTNOTE "kill", the /proc/<pid>/ctl kill verb, a second
+// proc_sessions_close):
 // proc_group_terminate(p, "killed"), and when p is already terminating -- its
 // group exiting, or its last thread in the final close -- it also
 // forces p's final close (ARCH 7.9.1 part B; PROC_FLAG_EXIT_CLOSE_FORCED),
@@ -3075,8 +3102,8 @@ bool proc_peer_snapshot_by_stripes(u64 stripes, caps_t *caps_out,
 // proc_apply_identity — overwrite `p`'s durable identity with the given
 // principal_id / primary_gid / supplementary gids. The ONLY function that
 // mutates a Proc's identity after proc_init/rfork (which set it via
-// stamp/inherit). Called from the spawn thunk BEFORE userland_enter, only
-// after the parent verified CAP_SET_IDENTITY + value bounds. Copies the
+// stamp/inherit). proc_spawn_identity below is its one caller, in the spawn
+// thunk BEFORE userland_enter, only after the parent verified CAP_SET_IDENTITY + value bounds. Copies the
 // first `supp_gid_count` gids and zeroes the tail so no stale inherited
 // gid survives past the count. Extincts on a kernel-internal contract
 // violation (the caller should already have gated these): a NULL/corrupted
@@ -3086,7 +3113,15 @@ bool proc_peer_snapshot_by_stripes(u64 stripes, caps_t *caps_out,
 // pre-validates real ids / NONE). Supplementary-gid VALUES are the caller's
 // (the spawn gate's) responsibility -- this site bounds the count only.
 // Confers NO caps (I-22).
+#ifdef KERNEL_TESTS
 void proc_apply_identity(struct Proc *p, u32 principal_id, u32 primary_gid,
+                         const u32 *supp_gids, u8 supp_gid_count);
+#endif
+
+// proc_spawn_identity -- proc_apply_identity for a child that is being spawned, called by the
+// thunk after the child's perms are stamped. False, and nothing stamped, once the machine is
+// closing: no program starts as a user then, and the caller ends the child.
+bool proc_spawn_identity(struct Proc *p, u32 principal_id, u32 primary_gid,
                          const u32 *supp_gids, u8 supp_gid_count);
 
 // Set seal bits (PROC_FLAG_NODUMP and/or PROC_FLAG_NOTRACE; zero bits, or any other
@@ -3276,8 +3311,36 @@ bool proc_may_raise_thread_budget(const struct Proc *p);
 // SPAWN_PERM_SESSION_HANGUP in the spawn thunk (after proc_setsid makes the
 // child a session leader). One-way, idempotent, never propagated by rfork.
 // Fail-loud on NULL/corrupt/non-ALIVE (a trust-conferring stamp on a live
-// child, like proc_mark_may_post_service).
-void proc_arm_session_hangup(struct Proc *p);
+// child, like proc_mark_may_post_service). False, and nothing stamped, once the
+// machine is closing: the caller's child then leads no session and must not run.
+bool proc_arm_session_hangup(struct Proc *p);
+
+// The end of the machine, as the sessions see it (docs/POWER-DESIGN.md).
+enum sessions_end {
+    SESSIONS_OPEN = 0,
+    SESSIONS_END_OFF,
+    SESSIONS_END_REBOOT,
+};
+
+// proc_sessions_close -- from here no program starts as a user, and every login
+// session ends, with every other process of a user's but the servers of the users'
+// homes. The first caller's `end` stands; a later call ends what is there still,
+// and forces the last close of a program that waits in it.
+void proc_sessions_close(enum sessions_end end);
+enum sessions_end proc_sessions_end(void);
+
+// The logins that have a child, the servers of homes whose login has died, and the
+// programs that have been ended and are still alive. A login has a child from the moment
+// it starts the home's server until it has unmounted the home and reaped it. A program
+// is alive until its last file is closed or left to the kernel's closer. Walks the
+// process table.
+u32 proc_sessions_left(void);
+// Does p go on when the sessions are ended?
+bool proc_outlives_sessions(const struct Proc *p);
+
+#ifdef KERNEL_TESTS
+void proc_sessions_reopen_for_test(void);
+#endif
 
 // proc_spawn_budget_resolve -- the single authority decision for a spawn's
 // requested page_budget. `req` is the caller's ABI field: 0 means "inherit"

@@ -85,7 +85,8 @@ expect {
 # michael-process's surface. Under the ratified Session(principal) model this
 # succeeds; under a per-process-stripes model it would be E_PERM (no line).
 expect {
-    -ex "halcyon: focus -> pane" {
+    -re {halcyon: focus -> pane (\d+)[\r\n]} {
+        set pane $expect_out(1,string)
         lc_pass "restore: the tool focused a peer process's tile (Session(principal) mutual authority)"
     }
     -re {EXTINCTION:} { lc_extinction_fail "kernel extinction during restore focus" }
@@ -107,6 +108,24 @@ expect {
     timeout { lc_fail "restore: the tool never reported a final tally" }
     eof { lc_fail "qemu exited before the restore tally" }
 }
+
+# A save: a tag that a layout cannot hold is said, and the rest is saved. 300 numbers are 1092 bytes.
+# On the plain console nothing has mounted the compositor.
+lc_send "mkdir /home/michael/tap; mount /srv/tapestry /home/michael/tap"
+lc_run_expect "cat /home/michael/tap/pane/$pane/tag" "tapestry-demo"
+lc_send "seq 300 | tr '\\n' x > /home/michael/tag; cat /home/michael/tag > /home/michael/tap/pane/$pane/tag; halcyon layout save long; echo long-\$status | tr a-z A-Z"
+expect {
+    -ex "halcyon: pane $pane: its tag of 1092 bytes is not saved: a layout holds at most 1024" {
+        lc_pass "save: a tag that a layout cannot hold is said"
+    }
+    -re {LONG- [0-9]} { lc_fail "save: a tag was left out without a word" }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction during save" }
+    timeout { lc_fail "save: nothing was said about the long tag" }
+    eof { lc_fail "qemu exited during save" }
+}
+lc_expect "LONG- 0" "the save succeeds"
+lc_run_expect "cat /home/michael/lib/halcyon/layouts/long" "tag=\"tapestry-demo\""
+lc_pass "save: the other tile is saved with its own"
 
 # H-4c: named-layout management. `list` shows the saved layout in the session
 # tier (a rich console renders the Beacon table's payload with the name and

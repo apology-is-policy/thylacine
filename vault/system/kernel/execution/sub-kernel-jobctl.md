@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/PTY-DESIGN.md section 4"]
 created: 2026-08-03
-updated: 2026-12-22
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -29,7 +29,11 @@ one flag — is wrong in a way no single-owner test can detect.
 ## Contract
 
 **Session-leader exit (2026-09-17).** `proc_arm_session_hangup` marks the
-login session leader whose death must hang up the remaining session peers.
+login session leader whose death must hang up the remaining session peers and whatever
+else the session started, a program that left it with `setsid` included ([[sub-kernel-death]]).
+Once the
+machine is closing it refuses, and the spawn that asked ends the child before its first
+instruction ([[sub-kernel-power]]).
 `proc_session_hangup_if_leader` runs at the ZOMBIE transition under the process
 table lock. This cooperates with, but does not replace, membership-based
 Imperium scope revocation in [[sub-kernel-caps]]. The hangup note is distinct

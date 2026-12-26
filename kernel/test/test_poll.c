@@ -1795,8 +1795,8 @@ void test_poll_long_call_is_paid_for(void) {
 
     for (u32 k = 0; k < 3; k++) TEST_EXPECT_EQ(r[k], (s64)lengths[k], "the call is served");
     TEST_EXPECT_EQ(held[0], 0u, "a short call stands on its frame");
-    TEST_EXPECT_EQ(held[1], 1u, "one entry more is one page");
-    TEST_ASSERT(held[2] >= 20u && held[2] <= 24u, "the longest call holds its 84 KiB in the pool");
+    TEST_EXPECT_EQ(held[1], 2u, "one entry more is two pages: its own, and one that names it");
+    TEST_ASSERT(held[2] >= 20u && held[2] <= 24u, "the longest call holds its 88 KiB in the pool");
     TEST_EXPECT_EQ(back, pool0, "and gives them back");
     TEST_EXPECT_EQ(refused, -(s64)T_E_NOMEM, "without room it is refused");
     TEST_EXPECT_EQ(after, parked, "holding nothing");

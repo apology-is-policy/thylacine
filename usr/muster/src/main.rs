@@ -26,6 +26,7 @@
 //   status any       its exit status is not checked (a step whose outputs
 //                    later steps compare)
 //   status fails     it must fail: a nonzero status, or death by a note
+//   status <n>       it must exit with n, 2 to 255 (a death by a note reads as 1)
 //   builtin copy     instead of a program: copy arg 1 to arg 2 (CMake's
 //                    `-E copy_if_different`)
 //   builtin cmp      pass when arg 1 and arg 2 hold the same bytes (CMake's
@@ -122,6 +123,7 @@ enum Want {
     Success,
     Any,
     Failure,
+    Status(u8),
 }
 
 struct Step {
@@ -228,6 +230,11 @@ fn parse(text: &str) -> Result<Manifest, String> {
                     "stderr" if s.stderr.is_none() => s.stderr = Some(String::from(rest)),
                     "status" if s.want == Want::Success && rest == "any" => s.want = Want::Any,
                     "status" if s.want == Want::Success && rest == "fails" => s.want = Want::Failure,
+                    "status" if s.want == Want::Success => match rest.parse() {
+                        // 1 is also what a program that a note ended reads as.
+                        Ok(n) if n > 1 => s.want = Want::Status(n),
+                        _ => return Err(bad()),
+                    },
                     _ => return Err(bad()),
                 }
             }
@@ -376,6 +383,7 @@ fn program(s: &Step, out: &str, err: &str, empty: &str) -> Result<(), String> {
     match s.want {
         Want::Success if status != 0 => Err(format!("exit status {}", status)),
         Want::Failure if status == 0 => Err(String::from("it succeeded, and must fail")),
+        Want::Status(n) if status != i32::from(n) => Err(format!("exit status {}, not {}", status, n)),
         _ => Ok(()),
     }
 }

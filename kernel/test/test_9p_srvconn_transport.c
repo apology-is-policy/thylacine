@@ -60,6 +60,7 @@
 #include <thylacine/weft.h>
 #include "../../arch/arm64/uart.h"
 #include "../../arch/arm64/timer.h"
+#include "../../mm/phys.h"             // the user pool
 #include "../../mm/slub.h"             // kzalloc (the back-pressure buffers)
 
 // =============================================================================
@@ -96,17 +97,20 @@ static void drop_test_proc(struct Proc *p) {
 // exists. NULL: the connection keeps the no-name it is born with.
 static struct Path *g_sc_conn_name;
 
+static bool g_sc_server_is_system;
+static bool g_sc_bulk;              // the service asks for the bulk ring class
 static struct SrvConn *open_byte_mode_pair_decl(struct Proc **out_server,
                                                  struct Proc **out_client,
                                                  int *out_svc_h, int *out_conn_h,
                                                  bool cape, bool remote) {
     struct Proc *server = make_marked_test_proc();
     if (!server) return NULL;
+    if (g_sc_server_is_system) server->principal_id = PRINCIPAL_SYSTEM;
 
     // create=post (byte mode) on a transient boot /srv root.
     struct Spoor *proot = devsrv_attach_registry(srv_boot_registry());
     if (!proot) { drop_test_proc(server); return NULL; }
-    int svc_h = devsrv_post_listener(server, proot, "btest", 5, SRV_MODE_BYTE, false, cape, remote);
+    int svc_h = devsrv_post_listener(server, proot, "btest", 5, SRV_MODE_BYTE, g_sc_bulk, cape, remote);
     spoor_clunk(proot);
     if (svc_h < 0) { drop_test_proc(server); return NULL; }
 
@@ -2466,10 +2470,13 @@ struct sc_cape_seen {
     int  err;
     bool origin, origin_is_conn_name;   // the root's /proc/<pid>/ns name
     char origin_dc;
+    bool pooled;                 // its cache and its tables are user memory
+    u32  cost, left;             // pages the pool counts for it: open, and closed (the syscall fixture)
 };
+static u32 g_sc_principal = 0x1234u;
 
 static struct sc_cape_seen sc_decl_attach(bool service_cape, bool service_remote, u32 flags) {
-    struct sc_cape_seen r = { false, false, false, false, 0, 0, 0, SC_ERR_UNSET, false, false, 0 };
+    struct sc_cape_seen r = { false, false, false, false, 0, 0, 0, SC_ERR_UNSET, false, false, 0, false, 0, 0 };
     srv_registry_reset();
     struct Proc *server = NULL, *client = NULL;
     int svc_h = -1, conn_h = -1;
@@ -2513,7 +2520,7 @@ static struct sc_cape_seen sc_cape_attach(bool service_cape, u32 flags) {
 // `attached` stays false unless every requested mark took, so no leg can pass
 // on an unmarked conn.
 static struct sc_cape_seen sc_attach_marked_9p_conn(bool mark_cape, bool mark_remote) {
-    struct sc_cape_seen r = { false, false, false, false, 0, 0, 0, SC_ERR_UNSET, false, false, 0 };
+    struct sc_cape_seen r = { false, false, false, false, 0, 0, 0, SC_ERR_UNSET, false, false, 0, false, 0, 0 };
     struct Proc *client = make_test_proc();
     if (!client) return r;
     client->principal_id = 0x1234u;
@@ -3224,7 +3231,7 @@ void test_9p_srvconn_transport_byte_conn_is_never_starved(void) {
 // sentinel). *ret is the syscall's answer.
 static struct sc_cape_seen sc_srv_syscall_decl_attach(bool service_cape, bool service_remote,
                                                       u64 flags, s64 *ret) {
-    struct sc_cape_seen r = { false, false, false, false, 0, 0, 0, SC_ERR_UNSET, false, false, 0 };
+    struct sc_cape_seen r = { false, false, false, false, 0, 0, 0, SC_ERR_UNSET, false, false, 0, false, 0, 0 };
     *ret = 0x7BAD;
     srv_registry_reset();
     struct Proc *server = NULL, *client = NULL;
@@ -3232,11 +3239,13 @@ static struct sc_cape_seen sc_srv_syscall_decl_attach(bool service_cape, bool se
     struct SrvConn *cn = open_byte_mode_pair_decl(&server, &client, &svc_h, &conn_h,
                                                   service_cape, service_remote);
     if (!cn) return r;
-    client->principal_id = 0x1234u;
+    client->principal_id = g_sc_principal;
     client->primary_gid  = 0x5678u;
     if (sc_stage_reply(cn, P9_TVERSION, P9_NOTAG) == 0 &&
         sc_stage_reply(cn, P9_TATTACH, 0) == 0) {
+        u32 was = capacity_pool_charged();
         *ret = sys_attach_9p_srv_for_proc(client, (u64)conn_h, NULL, 0, 0, flags);
+        r.cost = capacity_pool_charged() - was;
         struct Handle h;
         if (*ret >= 0 && handle_get(client, (hidx_t)*ret, &h) == 0) {
             struct dev9p_priv *rp = h.kind == KOBJ_SPOOR
@@ -3248,6 +3257,7 @@ static struct sc_cape_seen sc_srv_syscall_decl_attach(bool service_cape, bool se
                 r.remote = rp->client->remote;
                 r.uid    = rp->client->cape_uid;
                 r.gid    = rp->client->cape_gid;
+                r.pooled = rp->client->larder.pooled && rp->client->session.pooled;
                 const struct Path *on = NULL;
                 r.origin = dev9p_spoor_origin((struct Spoor *)h.obj, &on, &r.origin_dc);
                 r.origin_is_conn_name = on != NULL && on == g_sc_conn_name;
@@ -3257,6 +3267,7 @@ static struct sc_cape_seen sc_srv_syscall_decl_attach(bool service_cape, bool se
         r.n_uname = sc_sent_n_uname(cn);
         srvconn_teardown(cn);          // the root's Tclunk then fails fast
         if (*ret >= 0) handle_close(client, (hidx_t)*ret);
+        r.left = capacity_pool_charged() - was;
     }
     cleanup_byte_mode_pair(server, client, conn_h);
     return r;
@@ -3292,6 +3303,57 @@ void test_9p_srvconn_transport_srv_attach_names_root(void) {
     TEST_ASSERT(ret >= 0 && r.attached, "an attach over a connection with no name");
     TEST_ASSERT(r.origin && !r.origin_is_conn_name && r.origin_dc == 's',
                 "a connection with no name gives its device spec, #s");
+}
+
+// As sys_attach_9p.session_is_paid_for, over a connection: the receive buffer is the ring
+// class's frame, and a bulk session has a send buffer of that size beside it.
+static u32 block_pages_of(size_t bytes) {
+    u32 n = 1;
+    while ((size_t)n * PAGE_SIZE < bytes) n *= 2u;
+    return n;
+}
+void test_9p_srvconn_transport_session_is_paid_for(void) {
+    s64 ret[3];
+    struct sc_cape_seen user = sc_srv_syscall_attach(false, 0, &ret[0]);
+    g_sc_bulk = true;
+    struct sc_cape_seen bulk = sc_srv_syscall_attach(false, 0, &ret[1]);
+    g_sc_bulk = false;
+    g_sc_principal = PRINCIPAL_SYSTEM;
+    struct sc_cape_seen system = sc_srv_syscall_attach(false, 0, &ret[2]);
+    g_sc_principal = 0x1234u;
+    TEST_ASSERT(ret[0] >= 0 && ret[1] >= 0 && ret[2] >= 0, "each attaches");
+    TEST_EXPECT_EQ(user.cost, block_pages_of(sizeof(struct p9_client)) + block_pages_of(SRVCONN_MSIZE) +
+                   THREAD_POOL_PAGES, "the pool counts the client, its buffer and a closer's thread");
+    TEST_EXPECT_EQ(bulk.cost - user.cost, (2u * SRVCONN_BULK_MSIZE - SRVCONN_MSIZE) / (u32)PAGE_SIZE,
+                   "and both of a bulk session's");
+    TEST_EXPECT_EQ(user.left, 0u, "and has them back when the session ends");
+    TEST_EXPECT_EQ(bulk.left, 0u, "a bulk one's too");
+    TEST_EXPECT_EQ(system.cost, 0u, "control: the system's is the reserve's");
+}
+
+// As sys_attach_9p.whose_cache, over a connection, whose server the kernel knows: login
+// attaches a user's home, and a proxy that runs as the user serves it.
+void test_9p_srvconn_transport_whose_cache(void) {
+    s64 ret[4];
+    struct sc_cape_seen r[4];
+    for (int i = 0; i < 4; i++) {
+        g_sc_principal        = (i & 1) ? PRINCIPAL_SYSTEM : 0x1234u;
+        g_sc_server_is_system = (i & 2) != 0;
+        r[i] = sc_srv_syscall_attach(false, 0, &ret[i]);
+    }
+    s64 foreign_ret[2];                         // the system at both ends still
+    struct sc_cape_seen caped  = sc_srv_syscall_decl_attach(true, false, 0, &foreign_ret[0]);
+    struct sc_cape_seen remote = sc_srv_syscall_decl_attach(false, true, 0, &foreign_ret[1]);
+    g_sc_principal        = 0x1234u;
+    g_sc_server_is_system = false;
+    for (int i = 0; i < 4; i++) TEST_ASSERT(ret[i] >= 0 && r[i].attached, "each attaches");
+    TEST_ASSERT(foreign_ret[0] >= 0 && caped.attached && foreign_ret[1] >= 0 && remote.attached,
+                "so do the two with a relay");
+    TEST_ASSERT(caped.pooled && remote.pooled, "a relay of a foreign server's words caches in the pool");
+    TEST_ASSERT(r[0].pooled, "a user's session caches in the user pool");
+    TEST_ASSERT(r[1].pooled, "so does the system's session with a user's server");
+    TEST_ASSERT(r[2].pooled, "and a user's with the system's server");
+    TEST_ASSERT(!r[3].pooled, "control: with the system at both ends, in the reserve");
 }
 
 void test_9p_srvconn_transport_cape_attach(void) {

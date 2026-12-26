@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md section 9.2"]
 created: 2026-08-03
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## The handover slot (FT-3a3, 2026-12-15)
 
@@ -20,8 +20,10 @@ updated: 2026-12-24
 (the image cache's keep; [[sub-kernel-spoor]]), so whatever `c` holds stops counting against
 whoever opened it (ARCH 21.12 part 7, vote M110). It runs at most once for a Spoor, on the thread
 that dropped the reference, and before `c`'s close. dev9p's hands over every fid of the open
-([[sub-kernel-ninep-dev9p]]); every other Dev leaves it NULL. It may take a leaf lock and never
-sleeps.
+([[sub-kernel-ninep-dev9p]]); every other Dev leaves it NULL. It may sleep, as a close may: with the
+session left to the cache alone, the cache closes what it keeps of it. `unheld(c)`, its counterpart
+since 2026-12-25, answers whether that is so, for the drop of a mapping to ask
+([[sub-kernel-burrow]]). It is read under a Burrow's lock, so it takes none and never sleeps.
 
 ## The lock slots (B-3h2, 2026-10-29)
 
@@ -116,12 +118,13 @@ open stashes it on the Spoor and the two open call sites -- stalk's resolver
 tail and the single-hop `SYS_WALK_OPEN` -- read it back through this one
 dispatcher. It switches on the Spoor's Dev char: `dev9p` carries the server's
 bounded `Rlerror` ecode, `devsrv` carries a refused connect (`T_E_ACCES`, the
-connect gate -- [[sub-kernel-devsrv]]). Every other Dev has no channel and reads
+connect gate -- [[sub-kernel-devsrv]]), and `devctl` answers `T_E_ACCES` for `/ctl/power`,
+the one leaf that it refuses ([[sub-kernel-devctl]]), and -1 for the others. Every other Dev has no channel and reads
 -1, which the call sites render as the generic EIO -- the pre-existing
 behaviour, unchanged.
 
 Dispatch is on `dc`, not on probing each Dev's `aux`, and that is deliberate:
-both channels hang off `aux`, so a Spoor of the wrong Dev must never be coerced
+the first two channels hang off `aux`, so a Spoor of the wrong Dev must never be coerced
 into the wrong private struct. Each accessor re-checks its own Dev char and
 magic behind this. Read it ONLY after an open returned NULL, and BEFORE the
 Spoor is clunked -- a clunk frees the Dev-private struct holding the cause.
@@ -142,7 +145,8 @@ extern struct Dev *bestiary[];                     // BESTIARY_MAX + 1, NULL-ter
 extern struct Walkqid dev_walk_attrs_unsupported;  // address-compared sentinel
 ```
 
-`dev_register` does not return errors — every rejection is an
+`dev_register` gives the Dev its device number (`Dev.devno`, which its Spoors carry unless an
+attach gives them one of their own). It does not return errors — every rejection is an
 extinction: a NULL Dev, a `dc` collision, a `name` collision, a full
 bestiary, a `.wstat_native` slot on a Dev that does not set
 `.perm_enforced`, or a partial remote-readiness triple. The last two
@@ -155,7 +159,7 @@ The optional set is `stat_native`, `wstat_native`, `walk_attrs`,
 `readlink`, `remote`, `poll`, the remote-readiness triple `poll_snapshot` /
 `poll_snapshot_release` / `poll_arm`, and the slots their own sections give:
 the five lock slots, `wstat_bind`, `fd_close`, `lock_held`, `held_pages`,
-`offer_kind`, `offers`, `read_now`, `write_now`, `content_versioned`, `stored` and `handover` (`dev.vtable_slot_coverage` asserts the sixteen). A NULL slot has a defined meaning per slot, and the
+`offer_kind`, `offers`, `read_now`, `write_now`, `content_versioned`, `stored`, `handover` and `unheld` (`dev.vtable_slot_coverage` asserts the sixteen). A NULL slot has a defined meaning per slot, and the
 meanings are not uniform: a NULL `poll` (with no triple) means ALWAYS
 READY (the POSIX-correct answer for a regular file), while a NULL
 `fsync` or `readdir` makes its syscall answer -T_E_OPNOTSUPP, a NULL
@@ -284,7 +288,7 @@ the probe costs one RPC ever.
 
 ## Data structures
 
-`struct Dev` = 4 data fields + 25 function pointers.
+`struct Dev` holds data fields that say what a Dev is, and one function pointer per operation.
 
 The data fields are two identifiers (`dc`, `name`) and two behavioral
 flags, and the flags have an instructive history. `perm_enforced`
@@ -299,7 +303,7 @@ unused offset. The explicit flag decouples "can be fstat'd" from "has a
 meaningful position" — a worked example of one predicate answering two
 questions and needing to be split.
 
-There are four more, all statements a Dev makes about itself because
+There are more, all statements a Dev makes about itself because
 inferring them was unsafe. `may_back_exec` is the allowlist floor under
 `MNOEXEC` (#217). `devno_per_walker` (2026-09-21) says this Dev's walk
 stamps a `devno` that depends on WHO walks rather than on the instance
@@ -318,6 +322,14 @@ server has gone. `open_cached` is the one hook that may be given a lent `c` and 
 its base; what it holds is the lender. On a no, or without the hook, the resolver clones, which is always right and
 costs what the walk costs; devenv must stay out, since its zero-element walk is what
 stamps the caller's `devno`.
+`again(c, why)`, `family(c)` and `newest(c)` (vote 226, 2026-12-25) are for a Dev whose mounted
+tree is served by somebody who can die and come back. `again` gives the root of the session that
+serves the same name now, or NULL; it may sleep, and only the crossing of a mount calls it
+([[sub-kernel-stalk]]). `family` is one value for all sessions that took each other's place, and
+`newest` the `devno` of the last of them; neither sleeps, since the mount table asks them under
+`ns_lock` ([[sub-kernel-territory]]). Only dev9p has them. Without `again` a source is never
+replaced; a Dev that has it without the other two would let `MNOEXEC` and the shed judge the
+first session alone.
 `may_back_mapping` says this Dev's files may back a file mapping; every
 other Dev's files are refused by both mapping cores with `ENODEV`, after
 the exec floor (an executable mapping answers `EPERM` first, Linux's
@@ -415,8 +427,11 @@ Two disciplines, split by who is at fault:
   reports errnos goes through `dev_walk` or `dev_walk_attrs`, which clear the slot,
   call the vtable and hand the reason through `*why` (0: a plain miss), ahead of any
   cleanup that could walk again. Per thread rather than an out-param on the vtable:
-  only dev9p has a reason, every other Dev would carry a parameter it ignores, and a
-  caller that skips the wrapper keeps today's miss, which fails safe. A value the Dev
+  dev9p has many reasons and every other Dev one, no memory, which is recorded where the
+  memory is asked for (`walkqid_alloc`, and the private structs of /cap's
+  leaves and /srv's services), so a new Dev need not think of it. `spoor_clone` records
+  nothing: `open_cached` clones too, and a reason there would end an open that the walk
+  can still do; the resolver's own clones say `ENOMEM` themselves. A value the Dev
   passes is bounded by `stalk_err_code`: `-1` and anything outside `[-4095,-2]` read
   `T_E_IO`. ERRORS.md ER-2. `open_cached` uses the same slot: a NULL after
   `dev_walk_failed` fails the open with that errno, a NULL without it takes the normal

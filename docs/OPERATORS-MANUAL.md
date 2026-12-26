@@ -35,6 +35,7 @@ The integration image installs these checked sections:
 | Name | Subject |
 |---|---|
 | `manual` | Reading the manual and choosing output format |
+| `first-start` | The questions a copied system asks for its owner, and the recovery phrase |
 | `halcyon` | The graphical session: tiles, chords, workspaces, Normal mode and history |
 | `lantern` | Presenting a deck of slides |
 | `namespace` | Namespaces: binding, mounting and who may create |
@@ -87,3 +88,5 @@ A section is added when the facility it describes has settled, so sections appea
 | 2026-10-22 | `21-environment.md` (The Environment) added: the per-process `/env`, `env` (which now sets variables for a command, `-i`, and prints the environment), and the `ut` redirect that sets nothing. | Native `env` reaches the manual with its fix. |
 | 2026-11-02 | `22-file-locks.md` (File Locks) added, and the Limitations of `20-file-times.md` corrected: a read-only descriptor served from the cache now connects to its file for a times or mode change (operator votes 20, 34, 35; B-3h). | The kernel's `SYS_FILE_LOCK` and Pouch's `fcntl` locks and `flock`. |
 | 2026-12-23 | `23-mac.md` (A Mac's Folders and Clipboard) added; `14-remote-files.md` says that the Mac app does not connect a guest to the Mac's loopback. | The tree at `/mnt/mac` has its Folders menu, and the app's network its final settings. |
+| 2026-12-25 | `24-shutdown.md` (Shutting Down) added; `18-imperium.md` has the operand `power`. | The power button's driver carries a shutdown through, and an imperium can give the right to begin one. |
+| 2026-12-25 | `02-first-start.md` (The First Start) added. | A copied system gets its owner at its first start (votes M126, M127), and `!recover` shows what is typed. |

@@ -1,0 +1,189 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Fri, 25 Dec 2026 13:51:28 +0100
+Subject: [PATCH] hw/audio/virtio-sound: refuse a command without breaking the
+ device
+
+A command that the stream's state does not allow was refused with
+virtio_error(). That marks the whole device as broken, so that the guest did
+not even get the answer, and both streams were silent until a reset. The
+order is a rule for the driver and no reason for that: Linux sends a PREPARE
+without SET_PARAMS after a system suspend. The answer is
+VIRTIO_SND_S_BAD_MSG, and nothing changes.
+
+What the guest does wrong goes to the log of guest errors, all of it. A
+guest could fill the terminal with it.
+---
+ hw/audio/virtio-snd.c | 67 ++++++++++++++++++++++++++-----------------
+ 1 file changed, 40 insertions(+), 27 deletions(-)
+
+diff --git a/hw/audio/virtio-snd.c b/hw/audio/virtio-snd.c
+index 3e87970..9c59c29 100644
+--- a/hw/audio/virtio-snd.c
++++ b/hw/audio/virtio-snd.c
+@@ -231,6 +231,18 @@ static VirtIOSoundPCMStream *virtio_snd_pcm_get_stream(VirtIOSound *s,
+         &s->streams[stream_id];
+ }
+ 
++/*
++ * A command came that the stream's state does not allow. It is refused with
++ * VIRTIO_SND_S_BAD_MSG and changes nothing, and the device goes on: Linux sends
++ * such a PREPARE after a system suspend.
++ */
++static void virtio_snd_bad_state(VirtIOSoundPCMStream *stream,
++                                 const char *func)
++{
++    qemu_log_mask(LOG_GUEST_ERROR, "%s: unexpected stream state: %"PRIu32"\n",
++                  func, stream->state);
++}
++
+ /*
+  * Get params for a specific stream.
+  *
+@@ -286,9 +298,10 @@ static void virtio_snd_handle_pcm_info(VirtIOSound *s,
+     if (start_id > s->snd_conf.streams
+         || !g_uint_checked_add(&tmp, start_id, count)
+         || start_id + count > s->snd_conf.streams) {
+-        error_report("pcm info: start_id + count is greater than the total "
+-                     "number of streams, got: start_id = %u, count = %u",
+-                     start_id, count);
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "pcm info: start_id + count is greater than the total "
++                      "number of streams, got: start_id = %u, count = %u\n",
++                      start_id, count);
+         cmd->resp.code = cpu_to_le32(VIRTIO_SND_S_BAD_MSG);
+         return;
+     }
+@@ -302,9 +315,10 @@ static void virtio_snd_handle_pcm_info(VirtIOSound *s,
+         || !g_uint_checked_add(&tmp, tmp, sizeof(virtio_snd_hdr))
+         || iov_size(cmd->elem->in_sg, cmd->elem->in_num) <
+            sizeof(virtio_snd_hdr) + size * count) {
+-        error_report("pcm info: buffer too small, got: %zu, needed: %zu",
+-                iov_size(cmd->elem->in_sg, cmd->elem->in_num),
+-                sizeof(virtio_snd_pcm_info) * count);
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "pcm info: buffer too small, got: %zu, needed: %zu\n",
++                      iov_size(cmd->elem->in_sg, cmd->elem->in_num),
++                      sizeof(virtio_snd_pcm_info) * count);
+         cmd->resp.code = cpu_to_le32(VIRTIO_SND_S_BAD_MSG);
+         return;
+     }
+@@ -315,7 +329,9 @@ static void virtio_snd_handle_pcm_info(VirtIOSound *s,
+         trace_virtio_snd_handle_pcm_info(stream_id);
+         stream = virtio_snd_pcm_get_stream(s, stream_id);
+         if (!stream) {
+-            error_report("Invalid stream id: %"PRIu32, stream_id);
++            qemu_log_mask(LOG_GUEST_ERROR,
++                          "%s: invalid stream id: %"PRIu32"\n",
++                          __func__, stream_id);
+             cmd->resp.code = cpu_to_le32(VIRTIO_SND_S_BAD_MSG);
+             return;
+         }
+@@ -360,8 +376,8 @@ uint32_t virtio_snd_set_pcm_params(VirtIOSound *s,
+ 
+     stream = virtio_snd_pcm_get_stream(s, stream_id);
+     if (!stream) {
+-        virtio_error(VIRTIO_DEVICE(s), "invalid stream id: %"PRIu32,
+-                     stream_id);
++        qemu_log_mask(LOG_GUEST_ERROR, "%s: invalid stream id: %"PRIu32"\n",
++                      __func__, stream_id);
+         return cpu_to_le32(VIRTIO_SND_S_BAD_MSG);
+     }
+ 
+@@ -372,23 +388,25 @@ uint32_t virtio_snd_set_pcm_params(VirtIOSound *s,
+     case VIRTIO_SND_PCM_STATE_RELEASED:
+         break;
+     default:
+-        virtio_error(VIRTIO_DEVICE(s), "unexpected stream state: %"PRIu32,
+-                     stream->state);
++        virtio_snd_bad_state(stream, __func__);
+         return cpu_to_le32(VIRTIO_SND_S_BAD_MSG);
+     }
+ 
+     if (params->channels < 1 || params->channels > AUDIO_MAX_CHANNELS) {
+-        error_report("Number of channels is not supported.");
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "Number of channels is not supported.\n");
+         return cpu_to_le32(VIRTIO_SND_S_NOT_SUPP);
+     }
+     if (params->format >= sizeof(supported_formats) * BITS_PER_BYTE ||
+         !(supported_formats & BIT(params->format))) {
+-        error_report("Stream format is not supported.");
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "Stream format is not supported.\n");
+         return cpu_to_le32(VIRTIO_SND_S_NOT_SUPP);
+     }
+     if (params->rate >= sizeof(supported_rates) * BITS_PER_BYTE ||
+         !(supported_rates & BIT(params->rate))) {
+-        error_report("Stream rate is not supported.");
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "Stream rate is not supported.\n");
+         return cpu_to_le32(VIRTIO_SND_S_NOT_SUPP);
+     }
+ 
+@@ -594,8 +612,7 @@ static uint32_t virtio_snd_pcm_prepare(VirtIOSound *s, uint32_t stream_id)
+     case VIRTIO_SND_PCM_STATE_RELEASED:
+         break;
+     default:
+-        virtio_error(VIRTIO_DEVICE(s), "unexpected stream state: %"PRIu32,
+-                     stream->state);
++        virtio_snd_bad_state(stream, __func__);
+         return cpu_to_le32(VIRTIO_SND_S_BAD_MSG);
+     }
+ 
+@@ -683,8 +700,7 @@ static uint32_t virtio_snd_pcm_start_stop(VirtIOSound *s,
+         case VIRTIO_SND_PCM_STATE_STOPPED:
+             break;
+         default:
+-            virtio_error(VIRTIO_DEVICE(s), "unexpected stream state: %"PRIu32,
+-                         stream->state);
++            virtio_snd_bad_state(stream, __func__);
+             return cpu_to_le32(VIRTIO_SND_S_BAD_MSG);
+         }
+ 
+@@ -694,8 +710,7 @@ static uint32_t virtio_snd_pcm_start_stop(VirtIOSound *s,
+         case VIRTIO_SND_PCM_STATE_STARTED:
+             break;
+         default:
+-            virtio_error(VIRTIO_DEVICE(s), "unexpected stream state: %"PRIu32,
+-                         stream->state);
++            virtio_snd_bad_state(stream, __func__);
+             return cpu_to_le32(VIRTIO_SND_S_BAD_MSG);
+         }
+ 
+@@ -783,10 +798,8 @@ static void virtio_snd_handle_pcm_release(VirtIOSound *s,
+     trace_virtio_snd_handle_pcm_release(stream_id);
+     stream = virtio_snd_pcm_get_stream(s, stream_id);
+     if (stream == NULL) {
+-        error_report("already released stream %"PRIu32, stream_id);
+-        virtio_error(VIRTIO_DEVICE(s),
+-                     "already released stream %"PRIu32,
+-                     stream_id);
++        qemu_log_mask(LOG_GUEST_ERROR, "%s: invalid stream id: %"PRIu32"\n",
++                      __func__, stream_id);
+         cmd->resp.code = cpu_to_le32(VIRTIO_SND_S_BAD_MSG);
+         return;
+     }
+@@ -796,8 +809,7 @@ static void virtio_snd_handle_pcm_release(VirtIOSound *s,
+     case VIRTIO_SND_PCM_STATE_STOPPED:
+         break;
+     default:
+-        virtio_error(VIRTIO_DEVICE(s), "unexpected stream state: %"PRIu32,
+-                     stream->state);
++        virtio_snd_bad_state(stream, __func__);
+         cmd->resp.code = cpu_to_le32(VIRTIO_SND_S_BAD_MSG);
+         return;
+     }
+@@ -887,7 +899,8 @@ process_cmd(VirtIOSound *s, virtio_snd_ctrl_command *cmd)
+         break;
+     default:
+         /* error */
+-        error_report("virtio snd header not recognized: %"PRIu32, code);
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "virtio snd header not recognized: %"PRIu32"\n", code);
+         cmd->resp.code = cpu_to_le32(VIRTIO_SND_S_BAD_MSG);
+     }
+ 
+-- 
+2.43.0
+

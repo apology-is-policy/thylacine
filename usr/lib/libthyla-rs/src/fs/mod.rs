@@ -192,12 +192,7 @@ fn unlink(path: &Path, flags: u32) -> Result<()> {
 /// The root answers `Busy`, a `.` leaf `InvalidArgument`, a `..` leaf
 /// `DirectoryNotEmpty`; a file `NotADirectory`, with or without an ending slash.
 pub fn remove_dir<P: AsRef<Path>>(path: P) -> Result<()> {
-    // POSIX has two names for a directory that is not empty, and the kernel says
-    // the other one for "..".
-    match unlink(path.as_ref(), crate::T_UNLINK_REMOVEDIR) {
-        Err(Error::Exists) => Err(Error::DirectoryNotEmpty),
-        r => r,
-    }
+    unlink(path.as_ref(), crate::T_UNLINK_REMOVEDIR)
 }
 
 /// Rename `from` to `to`, atomically replacing an existing `to` (POSIX rename
@@ -224,4 +219,27 @@ pub fn rename<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> Result<()> {
         )
     };
     Error::from_syscall_return(rc).map(|_| ())
+}
+
+/// Give `path` the content `data`, whole or not at all: `f`, just created as
+/// `tmp` in the same directory, takes it and is renamed over `path`. An error
+/// before the rename leaves `path` as it was and removes `tmp`.
+///
+/// Both syncs count. A server tells once, at the first, that it lost a write;
+/// dropped there, the rename puts a broken file in the place of a good one.
+/// The second makes the rename durable: the handle follows its file. An error
+/// there comes after the change: the new content is under `path`, and may not
+/// be on the disk.
+///
+/// A rename looks at no mount: of a name that is bound to another file, this
+/// replaces the file underneath.
+pub fn install<P: AsRef<Path>, Q: AsRef<Path>>(mut f: File, tmp: P, path: Q, data: &[u8]) -> Result<()> {
+    use crate::io::Write;
+    let tmp = tmp.as_ref();
+    let put = f.write_all(data).and_then(|()| f.sync_all()).and_then(|()| rename(tmp, path.as_ref()));
+    if let Err(e) = put {
+        let _ = remove_file(tmp);
+        return Err(e);
+    }
+    f.sync_all()
 }

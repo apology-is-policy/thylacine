@@ -1,0 +1,138 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Fri, 25 Dec 2026 13:51:28 +0100
+Subject: [PATCH] audio/coreaudio: do not hand a voice to the listener
+
+The listener for a change of the Mac's default output had a pointer to the
+voice, and was removed when the voice was closed. Core Audio calls it on a
+thread of its own, where it waits for the BQL. A voice that was closed in
+that time was freed while the call still held it, or, if the removal waits
+for calls that are under way, the closing thread waited for ever with the
+BQL in its hand.
+
+There is one listener now, for as long as the program runs, and it goes
+through the voices that are open once it has the BQL.
+---
+ audio/coreaudio.m | 71 +++++++++++++++++++++++++----------------------
+ 1 file changed, 38 insertions(+), 33 deletions(-)
+
+diff --git a/audio/coreaudio.m b/audio/coreaudio.m
+index e4ec1df..fbff449 100644
+--- a/audio/coreaudio.m
++++ b/audio/coreaudio.m
+@@ -49,8 +49,20 @@ typedef struct coreaudioVoiceOut {
+     UInt32 device_frame_size;
+     AudioDeviceIOProcID ioprocid;
+     bool enabled;
++    QLIST_ENTRY(coreaudioVoiceOut) next;
+ } CoreaudioVoiceOut;
+ 
++/*
++ * The voices that are open, protected by the BQL. Core Audio calls the listener
++ * for the default output on a thread of its own, and the call may be waiting
++ * for the BQL while a voice is being closed. So the listener is not given a
++ * voice, and it stays for as long as the program runs: whether its removal
++ * waits for a call that is under way is not documented.
++ */
++static QLIST_HEAD(, coreaudioVoiceOut) voices_out =
++    QLIST_HEAD_INITIALIZER(voices_out);
++static bool listens_to_voice_out;
++
+ static const AudioObjectPropertyAddress voice_out_addr = {
+     kAudioHardwarePropertyDefaultOutputDevice,
+     kAudioObjectPropertyScopeGlobal,
+@@ -549,18 +561,20 @@ static OSStatus handle_voice_out_change(
+     const AudioObjectPropertyAddress *in_addresses,
+     void *in_client_data)
+ {
+-    CoreaudioVoiceOut *core = in_client_data;
++    CoreaudioVoiceOut *core;
+ 
+     bql_lock();
+ 
+-    if (core->device_id) {
+-        fini_out_device(core);
+-    }
++    QLIST_FOREACH(core, &voices_out, next) {
++        if (core->device_id) {
++            fini_out_device(core);
++        }
+ 
+-    init_out_device(core);
++        init_out_device(core);
+ 
+-    if (core->device_id) {
+-        update_out_device_playback_state(core);
++        if (core->device_id) {
++            update_out_device_playback_state(core);
++        }
+     }
+ 
+     bql_unlock();
+@@ -593,46 +607,37 @@ static int coreaudio_init_out(HWVoiceOut *hw, struct audsettings *as)
+ 
+     core->buffer_count = cpdo->has_buffer_count ? cpdo->buffer_count : 4;
+ 
+-    status = AudioObjectAddPropertyListener(kAudioObjectSystemObject,
+-                                            &voice_out_addr,
+-                                            handle_voice_out_change,
+-                                            core);
+-    if (status != kAudioHardwareNoError) {
+-        coreaudio_playback_logerr(status,
+-                                  "Could not listen to voice property change");
+-        return -1;
+-    }
+-
+-    if (init_out_device(core)) {
+-        status = AudioObjectRemovePropertyListener(kAudioObjectSystemObject,
+-                                                   &voice_out_addr,
+-                                                   handle_voice_out_change,
+-                                                   core);
++    if (!listens_to_voice_out) {
++        status = AudioObjectAddPropertyListener(kAudioObjectSystemObject,
++                                                &voice_out_addr,
++                                                handle_voice_out_change,
++                                                NULL);
+         if (status != kAudioHardwareNoError) {
+             coreaudio_playback_logerr(status,
+-                                      "Could not remove voice property change listener");
++                                      "Could not listen to voice property change");
++            goto fail;
+         }
++        listens_to_voice_out = true;
++    }
+ 
+-        return -1;
++    if (init_out_device(core)) {
++        goto fail;
+     }
++    QLIST_INSERT_HEAD(&voices_out, core, next);
+ 
+     return 0;
++
++fail:
++    pthread_mutex_destroy(&core->buf_mutex);
++    return -1;
+ }
+ 
+ static void coreaudio_fini_out (HWVoiceOut *hw)
+ {
+-    OSStatus status;
+     int err;
+     CoreaudioVoiceOut *core = (CoreaudioVoiceOut *)hw;
+ 
+-    status = AudioObjectRemovePropertyListener(kAudioObjectSystemObject,
+-                                               &voice_out_addr,
+-                                               handle_voice_out_change,
+-                                               core);
+-    if (status != kAudioHardwareNoError) {
+-        coreaudio_logerr(status, "Could not remove voice property change listener");
+-    }
+-
++    QLIST_REMOVE(core, next);
+     fini_out_device(core);
+ 
+     /* destroy mutex */
+-- 
+2.43.0
+

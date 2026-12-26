@@ -97,7 +97,13 @@ extern crate alloc;
 // + the DEK envelope + the BIP-39 codec + the recovery/passphrase wraps) lives
 // in the shared corvus-crypto lib (A-5c-b) so the host corvus-mint and corvus
 // produce byte-identical wraps. corvus supplies the RNG (ThylaRng) + the heap.
-use corvus::{sessions, MAX_CONNS, MAX_USER_LEN, TOKEN_LEN};
+use corvus::founding::{self, VERB_FOUND};
+use corvus::secret::Secret;
+use corvus::store::{self, opened, Kept, Opened, Owed, Unread};
+use corvus::limit::Limit;
+use corvus::provincia;
+use corvus::recover::{self, VERB_RECOVER};
+use corvus::{sessions, MAX_CONNS, MAX_PASS_LEN, MAX_USER_LEN, TOKEN_LEN};
 use corvus_crypto::*;
 
 // 9P2000.L server-side codec. Lifted from corvus's private `p9` module
@@ -111,7 +117,7 @@ use libthyla_rs::{
     t_open, t_poll, t_putstr, t_read, t_rename, t_set_dumpable, t_set_traceable, t_srv_accept,
     t_srv_peer, t_unlink, t_walk_create, t_walk_open, t_write, TPollFd, TSrvPeerInfo,
     T_CAP_AUDIO_GRAPH, T_CAP_CHOWN, T_CAP_DAC_OVERRIDE, T_CAP_DEBUG, T_CAP_GRANT_FLAG_PROPAGATING,
-    T_CAP_POST_SERVICE, T_CAP_HOSTOWNER, T_CAP_JIT, T_CAP_KILL, T_CONSOLE_EPISODE_ARM, T_CONSOLE_EPISODE_END, T_OPATH,
+    T_CAP_POST_SERVICE, T_CAP_POWER, T_CAP_HOSTOWNER, T_CAP_JIT, T_CAP_KILL, T_CAP_SET_IDENTITY, T_CONSOLE_EPISODE_ARM, T_CONSOLE_EPISODE_END, T_OPATH,
     T_OREAD, T_OWRITE, T_POLLERR, T_POLLHUP, T_POLLIN, T_POLLNVAL, T_WALK_CREATE_DMDIR,
     T_WALK_OPEN_FROM_ROOT,
 };
@@ -119,11 +125,10 @@ use libthyla_rs::notes::Notes;
 use libthyla_rs::poll::AsFd;
 use libthyla_rs::time::monotonic_ns;
 
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
-
-// IM-3: the trusted-path composer (the provincia cell grid + its serial
-// rasterizer; TRUSTED-PATH.md 7, ratified fork F1).
-mod provincia;
 
 // =============================================================================
 // Heap allocator — required for Argon2id's working-memory matrix.
@@ -231,17 +236,6 @@ impl CorvusUserState {
         true
     }
 }
-
-// In-memory rate limit on the EXPENSIVE RECOVER path. A typo'd phrase fails the
-// BIP-39 checksum first (cheap, before the KDF) and does NOT count here; only a
-// checksum-VALID phrase that then fails the AEAD unwrap (a crafted/guessed
-// attempt) is counted. After RECOVER_FAIL_MAX such failures for a subject,
-// further RECOVER for that subject is refused until corvus restarts -- bounding
-// the unauthenticated argon2 DoS surface without a wall clock. A legitimate
-// holder's real phrase passes both checksum and unwrap on the first try, so this
-// never locks them out. The full time-windowed, Stratum-persisted C-16 rate
-// limit (covering AUTH too) is tracked separately.
-const RECOVER_FAIL_MAX: u32 = 5;
 
 struct ThylaRng;
 
@@ -480,6 +474,32 @@ unsafe fn user_states_init() {
     core::ptr::write(core::ptr::addr_of_mut!(USER_STATES), Some(Vec::new()));
 }
 
+// The users of identity.db whose wrap could not be read at the start. None of them can log in and
+// RECOVER alone finds them, yet they are users: their names stay taken, nobody is the first user
+// beside them, and identity.db keeps their records.
+static mut UNREAD_USERS: Vec<CorvusUserState> = Vec::new();
+
+unsafe fn unread_users() -> &'static [CorvusUserState] {
+    &*core::ptr::addr_of!(UNREAD_USERS)
+}
+
+// An unread user whose wrap has been written anew is a user like the others from now on. Nothing
+// happens to one who is.
+unsafe fn unread_user_is_back(user: &[u8]) {
+    let unread = &mut *core::ptr::addr_of_mut!(UNREAD_USERS);
+    let Some(i) = unread.iter().position(|u| u.user == user) else {
+        return;
+    };
+    if user_states_insert(unread[i].clone()) {
+        unread.remove(i);
+        user_dataset_register(user);
+        t_putstr(&format!(
+            "corvus: the user {} is back, by the recovery phrase\n",
+            shown(user)
+        ));
+    }
+}
+
 unsafe fn user_states_find(user: &[u8]) -> Option<CorvusUserState> {
     let states = (*core::ptr::addr_of!(USER_STATES)).as_ref()?;
     for s in states {
@@ -512,37 +532,18 @@ unsafe fn user_states_insert(record: CorvusUserState) -> bool {
     true
 }
 
-// Replace the wrap fields (params + salt + nonce + ciphertext + tag) of an
-// existing user in place, keeping identity fields. RECOVER calls this after the
-// hybrid.corvus rename-swap so a subsequent AUTH (new passphrase) succeeds
-// without a reboot. Returns false if the user is absent.
-unsafe fn user_states_update_wrap(
-    user: &[u8],
-    t_cost: u32,
-    m_cost_kib: u32,
-    parallelism: u32,
-    salt: &[u8; ARGON2_SALT_LEN],
-    nonce: &[u8; AEGIS256_NONCE_LEN],
-    ciphertext: &[u8; KEYPAIR_LEN],
-    tag: &[u8; AEGIS256_TAG_LEN],
-) -> bool {
-    let states = match (*core::ptr::addr_of_mut!(USER_STATES)).as_mut() {
-        Some(s) => s,
-        None => return false,
-    };
-    for s in states.iter_mut() {
-        if s.user == user {
-            s.t_cost = t_cost;
-            s.m_cost_kib = m_cost_kib;
-            s.parallelism = parallelism;
-            s.salt = *salt;
-            s.nonce = *nonce;
-            s.ciphertext = *ciphertext;
-            s.tag = *tag;
-            return true;
-        }
+// Give a live user another passphrase wrap, once its file has it: the next AUTH reads this one.
+unsafe fn user_states_update_wrap(user: &[u8], kw: &KeypairWrap) {
+    let states = (*core::ptr::addr_of_mut!(USER_STATES)).as_mut();
+    if let Some(s) = states.and_then(|all| all.iter_mut().find(|s| s.user == user)) {
+        s.t_cost = kw.t_cost;
+        s.m_cost_kib = kw.m_cost_kib;
+        s.parallelism = kw.parallelism;
+        s.salt = kw.salt;
+        s.nonce = kw.nonce;
+        s.ciphertext = kw.ciphertext;
+        s.tag = kw.tag;
     }
-    false
 }
 
 unsafe fn user_states_find_by_id(principal_id: u32) -> Option<CorvusUserState> {
@@ -602,71 +603,29 @@ unsafe fn dataset_owner_register(dataset: &[u8], owner: &[u8]) -> bool {
     true
 }
 
+// A user owns the dataset users/<name>: WRAP and UNWRAP ask for it.
+unsafe fn user_dataset_register(user: &[u8]) {
+    let mut dataset = Vec::new();
+    dataset.extend_from_slice(b"users/");
+    dataset.extend_from_slice(user);
+    dataset_owner_register(&dataset, user);
+}
+
 // =============================================================================
-// RECOVER rate limit — in-memory, per-subject (A-5c). See RECOVER_FAIL_MAX.
+// Wrong recovery phrases (limit.rs)
 // =============================================================================
 //
-// Counts checksum-VALID-but-unwrap-FAILED RECOVER attempts per subject (a typo
-// fails the cheap checksum first and is NOT counted; only a crafted/guessed
-// phrase that reaches -- and fails -- the AEAD unwrap is). A legitimate holder's
-// real phrase succeeds on the first try, so this never locks them out. Cleared
-// on success. The full time-windowed, Stratum-persisted C-16 (covering AUTH) is
-// tracked separately.
+// Counted is a phrase whose checksum is good and that opens nothing: a typo fails the
+// checksum, before anything costs. There is a place for every user and one for the system.
 
-struct RecoverFail {
-    subject: Vec<u8>,
-    count: u32,
+static mut RECOVER_WRONG: Limit<{ MAX_USERS + 1 }> = Limit::new();
+
+unsafe fn recover_wrong() -> &'static mut Limit<{ MAX_USERS + 1 }> {
+    &mut *core::ptr::addr_of_mut!(RECOVER_WRONG)
 }
 
-static mut RECOVER_FAILS: Option<Vec<RecoverFail>> = None;
-
-unsafe fn recover_fails_init() {
-    core::ptr::write(core::ptr::addr_of_mut!(RECOVER_FAILS), Some(Vec::new()));
-}
-
-unsafe fn recover_fail_count(subject: &[u8]) -> u32 {
-    match (*core::ptr::addr_of!(RECOVER_FAILS)).as_ref() {
-        Some(v) => v
-            .iter()
-            .find(|r| r.subject == subject)
-            .map(|r| r.count)
-            .unwrap_or(0),
-        None => 0,
-    }
-}
-
-unsafe fn recover_fail_inc(subject: &[u8]) {
-    let v = match (*core::ptr::addr_of_mut!(RECOVER_FAILS)).as_mut() {
-        Some(v) => v,
-        None => return,
-    };
-    for r in v.iter_mut() {
-        if r.subject == subject {
-            r.count = r.count.saturating_add(1);
-            return;
-        }
-    }
-    // Bound the table. The subject universe is up to MAX_USERS users PLUS the fixed
-    // SYSTEM_WRAP_SUBJECT (handle_recover_system charges it), so the cap is MAX_USERS+1
-    // (RW-6 R2-F5/R3-F2) -- a flat MAX_USERS could drop the system subject under table
-    // exhaustion and silently un-rate-limit RECOVER(system).
-    if v.len() >= MAX_USERS + 1 {
-        return;
-    }
-    let mut s = Vec::new();
-    s.extend_from_slice(subject);
-    v.push(RecoverFail { subject: s, count: 1 });
-}
-
-unsafe fn recover_fail_reset(subject: &[u8]) {
-    if let Some(v) = (*core::ptr::addr_of_mut!(RECOVER_FAILS)).as_mut() {
-        for r in v.iter_mut() {
-            if r.subject == subject {
-                r.count = 0;
-                return;
-            }
-        }
-    }
+fn now_ms() -> u64 {
+    monotonic_ns() / 1_000_000
 }
 
 // =============================================================================
@@ -679,21 +638,48 @@ unsafe fn recover_fail_reset(subject: &[u8]) {
 // (encrypted keypair). The DB is rewritten atomically via the A-1.6 rename-swap
 // substrate; the wrap is write-once at USER_CREATE.
 
-const IDB: &[u8] = b"identity.db";
-const IDB_TMP: &[u8] = b"identity.db.tmp";
+// Every file of corvus's is shorter than this.
+const KEPT_MAX: usize = 256 * 1024;
+
+const IDB: Kept = Kept {
+    real: b"identity.db",
+    tmp: b"identity.db.tmp",
+    old: b"identity.db.old",
+};
 const USERS_DIR: &[u8] = b"users";
-const HYBRID: &[u8] = b"hybrid.corvus";
-const HYBRID_TMP: &[u8] = b"hybrid.corvus.tmp";
+const CAP_SMOKE: Kept = Kept {
+    real: b"cap-smoke",
+    tmp: b"cap-smoke.tmp",
+    old: b"cap-smoke.old",
+};
+const HYBRID: Kept = Kept {
+    real: b"hybrid.corvus",
+    tmp: b"hybrid.corvus.tmp",
+    old: b"hybrid.corvus.old",
+};
 // A-5c recovery keyslot, alongside hybrid.corvus under users/<name>/.
-const RECOVERY_FILE: &[u8] = b"recovery.corvus";
-const RECOVERY_TMP: &[u8] = b"recovery.corvus.tmp";
+const RECOVERY_FILE: Kept = Kept {
+    real: b"recovery.corvus",
+    tmp: b"recovery.corvus.tmp",
+    old: b"recovery.corvus.old",
+};
 // A-5c-b system identity, host-baked into corvus's root (NOT under users/): the
 // admin keypair wrapped under the system passphrase (system-wrap) and under a
 // recovery phrase (system-recovery-wrap). Read at boot; rolled by RECOVER(system).
-const SYSTEM_WRAP_FILE: &[u8] = b"system-wrap";
-const SYSTEM_WRAP_TMP: &[u8] = b"system-wrap.tmp";
-const SYSTEM_RECOVERY_FILE: &[u8] = b"system-recovery-wrap";
-const SYSTEM_RECOVERY_TMP: &[u8] = b"system-recovery-wrap.tmp";
+const SYSTEM_WRAP_FILE: Kept = Kept {
+    real: b"system-wrap",
+    tmp: b"system-wrap.tmp",
+    old: b"system-wrap.old",
+};
+const SYSTEM_RECOVERY_FILE: Kept = Kept {
+    real: b"system-recovery-wrap",
+    tmp: b"system-recovery-wrap.tmp",
+    old: b"system-recovery-wrap.old",
+};
+// Says that the system has no owner yet; the founding gives it the other name, which says that
+// there has to be a table of users (docs/FIRST-START.md section 2).
+const UNFOUNDED_MARK: &[u8] = b"unfounded";
+const FOUNDED_MARK: &[u8] = b"founded";
 
 const FS_IO_CHUNK: usize = 2048; // bounded per-call read/write (<= SYS_RW_MAX)
 const IDENTITY_DB_MAX: usize = 256 * 1024; // read cap; ~36 KiB worst case at 256 users
@@ -765,9 +751,10 @@ unsafe fn identity_db_serialize() -> Vec<u8> {
     out.extend_from_slice(&CORVUS_MAGIC.to_le_bytes());
     out.extend_from_slice(&IDENTITY_DB_VERSION.to_le_bytes());
     out.extend_from_slice(&NEXT_AUTO_ID.to_le_bytes());
-    out.extend_from_slice(&(states.len() as u32).to_le_bytes());
+    let unread = unread_users();
+    out.extend_from_slice(&((states.len() + unread.len()) as u32).to_le_bytes());
     out.extend_from_slice(&(groups.len() as u32).to_le_bytes());
-    for s in states {
+    for s in states.iter().chain(unread) {
         out.extend_from_slice(&s.principal_id.to_le_bytes());
         out.extend_from_slice(&s.primary_gid.to_le_bytes());
         out.push(s.backend);
@@ -924,31 +911,42 @@ unsafe fn load_keypair_wrap(users_fd: i64, name: &[u8], rec: &mut CorvusUserStat
     if udir < 0 {
         return false;
     }
-    let wf = t_walk_open(udir, HYBRID.as_ptr(), HYBRID.len(), T_OREAD);
-    let _ = t_close(udir);
+    let wf = t_walk_open(udir, HYBRID.real.as_ptr(), HYBRID.real.len(), T_OREAD);
     if wf < 0 {
+        let _ = t_close(udir);
         return false;
     }
     let mut blob: Vec<u8> = Vec::new();
     let ok = read_to_end_fd(wf, &mut blob, TOTAL_LEN + 64);
     let _ = t_close(wf);
-    if !ok {
-        return false;
+    let loaded = ok && rec.fill_wrap_from_bytes(&blob);
+    if loaded {
+        owed().leftover(&mut Here, name, HYBRID);
+        if load_recovery_wrap(users_fd, name).is_some() {
+            owed().leftover(&mut Here, name, RECOVERY_FILE);
+        }
     }
-    rec.fill_wrap_from_bytes(&blob)
+    let _ = t_close(udir);
+    loaded
 }
 
 // Write the per-user keypair wrap (write-once, fsync'd) to
-// users/<name>/hybrid.corvus, creating the per-user dir if absent. A stale
-// orphan from a prior crashed create is unlinked first. Returns false on any
+// users/<name>/hybrid.corvus, creating the per-user dir if absent. Nothing may
+// lie there: the caller has set it aside. Returns false on any
 // failure (caller aborts the create BEFORE committing identity.db; §16.6 step 1).
+// The file is not one of `Owed`: a debt is a user's, and no verb takes a user away.
 unsafe fn persist_keypair_wrap(users_fd: i64, name: &[u8], rec: &CorvusUserState) -> bool {
     let udir = mkdir_opath(users_fd, name);
     if udir < 0 {
         return false;
     }
-    let _ = t_unlink(udir, HYBRID.as_ptr(), HYBRID.len(), 0);
-    let wf = t_walk_create(udir, HYBRID.as_ptr(), HYBRID.len(), T_OWRITE, 0o600);
+    let wf = t_walk_create(
+        udir,
+        HYBRID.real.as_ptr(),
+        HYBRID.real.len(),
+        T_OWRITE,
+        0o600,
+    );
     if wf < 0 {
         let _ = t_close(udir);
         return false;
@@ -973,8 +971,8 @@ unsafe fn persist_keypair_wrap(users_fd: i64, name: &[u8], rec: &CorvusUserState
 }
 
 // Write the per-user recovery keyslot (A-5c; write-once at USER_CREATE, fsync'd)
-// to users/<name>/recovery.corvus, creating the per-user dir if absent. A stale
-// orphan from a prior crashed create is unlinked first. Returns false on any
+// to users/<name>/recovery.corvus, creating the per-user dir if absent. Nothing
+// may lie there: the caller has set it aside. Returns false on any
 // failure (caller aborts the create BEFORE committing identity.db). Mirrors
 // persist_keypair_wrap.
 unsafe fn persist_recovery_wrap(users_fd: i64, name: &[u8], rw: &RecoveryWrap) -> bool {
@@ -982,8 +980,13 @@ unsafe fn persist_recovery_wrap(users_fd: i64, name: &[u8], rw: &RecoveryWrap) -
     if udir < 0 {
         return false;
     }
-    let _ = t_unlink(udir, RECOVERY_FILE.as_ptr(), RECOVERY_FILE.len(), 0);
-    let wf = t_walk_create(udir, RECOVERY_FILE.as_ptr(), RECOVERY_FILE.len(), T_OWRITE, 0o600);
+    let wf = t_walk_create(
+        udir,
+        RECOVERY_FILE.real.as_ptr(),
+        RECOVERY_FILE.real.len(),
+        T_OWRITE,
+        0o600,
+    );
     if wf < 0 {
         let _ = t_close(udir);
         return false;
@@ -1006,7 +1009,12 @@ unsafe fn load_recovery_wrap(users_fd: i64, name: &[u8]) -> Option<RecoveryWrap>
     if udir < 0 {
         return None;
     }
-    let rf = t_walk_open(udir, RECOVERY_FILE.as_ptr(), RECOVERY_FILE.len(), T_OREAD);
+    let rf = t_walk_open(
+        udir,
+        RECOVERY_FILE.real.as_ptr(),
+        RECOVERY_FILE.real.len(),
+        T_OREAD,
+    );
     let _ = t_close(udir);
     if rf < 0 {
         return None;
@@ -1020,73 +1028,138 @@ unsafe fn load_recovery_wrap(users_fd: i64, name: &[u8]) -> Option<RecoveryWrap>
     RecoveryWrap::from_bytes(&blob)
 }
 
-// Atomic rename-swap of a per-user wrap file (RECOVER re-wrap of an EXISTING
-// hybrid.corvus / recovery.corvus): write tmp -> fsync(tmp) -> rename(tmp ->
-// real) -> fsync(dir). Atomicity matters here (unlike the write-once create
-// paths) because the old file must never be lost to a partial write -- both
-// keyslots wrap the same keypair, but a torn file would be unreadable. `udir`
-// is the caller-owned per-user O_PATH dir handle (not closed here).
-unsafe fn persist_wrap_swap(udir: i64, real: &[u8], tmp: &[u8], blob: &[u8]) -> bool {
-    let _ = t_unlink(udir, tmp.as_ptr(), tmp.len(), 0);
-    let tf = t_walk_create(udir, tmp.as_ptr(), tmp.len(), T_OWRITE, 0o600);
-    if tf < 0 {
-        return false;
+// A directory of corvus's by its handle, which is not opened and stays the caller's.
+struct At(i64);
+
+impl store::Dir for At {
+    fn read(&mut self, name: &[u8]) -> store::Read {
+        // SAFETY: the name is a live slice, and the handle a directory of corvus's.
+        match opened(unsafe { t_walk_open(self.0, name.as_ptr(), name.len(), T_OREAD) }) {
+            Opened::File(fd) => {
+                let mut content = Vec::new();
+                // SAFETY: the handle that was just opened, closed here and nowhere else.
+                let whole = unsafe {
+                    let whole = read_to_end_fd(fd, &mut content, KEPT_MAX);
+                    let _ = t_close(fd);
+                    whole
+                };
+                if whole {
+                    store::Read::Content(content)
+                } else {
+                    store::Read::Unreadable
+                }
+            }
+            Opened::Absent => store::Read::Absent,
+            Opened::Unknown => store::Read::Unreadable,
+        }
     }
-    let wrote = write_all_fd(tf, blob);
-    let synced = t_fsync(tf, 0) == 0;
-    let _ = t_close(tf);
-    if !wrote || !synced {
-        let _ = t_unlink(udir, tmp.as_ptr(), tmp.len(), 0);
-        return false;
+
+    fn write(&mut self, name: &[u8], content: &[u8]) -> bool {
+        // SAFETY: as in `read`.
+        unsafe {
+            let _ = t_unlink(self.0, name.as_ptr(), name.len(), 0);
+            let fd = t_walk_create(self.0, name.as_ptr(), name.len(), T_OWRITE, 0o600);
+            if fd < 0 {
+                return false;
+            }
+            let done = write_all_fd(fd, content) && t_fsync(fd, 0) == 0;
+            let _ = t_close(fd);
+            done
+        }
     }
-    if t_rename(udir, tmp.as_ptr(), tmp.len(), udir, real.as_ptr(), real.len()) != 0 {
-        let _ = t_unlink(udir, tmp.as_ptr(), tmp.len(), 0);
-        return false;
+
+    fn rename(&mut self, from: &[u8], to: &[u8]) -> bool {
+        // SAFETY: as in `read`.
+        unsafe {
+            t_rename(
+                self.0,
+                from.as_ptr(),
+                from.len(),
+                self.0,
+                to.as_ptr(),
+                to.len(),
+            ) == 0
+        }
     }
-    let _ = t_fsync(udir, 0);
-    true
+
+    fn unlink(&mut self, name: &[u8]) -> bool {
+        // SAFETY: as in `read`.
+        let rc = unsafe { t_unlink(self.0, name.as_ptr(), name.len(), 0) };
+        opened(rc) != Opened::Unknown || matches!(self.read(name), store::Read::Absent)
+    }
+
+    fn sync(&mut self) -> bool {
+        // SAFETY: a handle of corvus's.
+        unsafe { t_fsync(self.0, 0) == 0 }
+    }
 }
 
-// Atomic rewrite-swap of identity.db (§16.6 step 2): write tmp -> fsync(tmp) ->
-// rename(tmp -> real) -> fsync(dir). The rename is the atomic commit point; the
-// directory fsync (on the storage-cap fd, the dir handle) is the dirent-
-// durability barrier. Returns false on any failure (caller rolls back its
-// in-memory mutation). C-26 crash-safety: a crash before the rename leaves the
-// intact old DB + a partial tmp (unlinked at next boot); a crash at/after the
-// rename leaves a complete DB (rename is atomic).
+static mut OWED: Owed = Owed::new();
+
+// Run `f` on the directory of `user`'s files, or on corvus's own for nobody.
+unsafe fn in_dir<R>(user: &[u8], f: impl FnOnce(&mut At) -> R) -> Option<R> {
+    if user.is_empty() {
+        return Some(f(&mut At(STORAGE_ROOT_FD)));
+    }
+    let users = mkdir_opath(T_WALK_OPEN_FROM_ROOT, USERS_DIR);
+    if users < 0 {
+        return None;
+    }
+    let dir = mkdir_opath(users, user);
+    let _ = t_close(users);
+    if dir < 0 {
+        return None;
+    }
+    let r = f(&mut At(dir));
+    let _ = t_close(dir);
+    Some(r)
+}
+
+struct Here;
+
+impl store::Host for Here {
+    type Dir = At;
+    fn within<R>(&mut self, user: &[u8], f: impl FnOnce(&mut At) -> R) -> Option<R> {
+        // SAFETY: corvus has one thread, and `f` is over its own files.
+        unsafe { in_dir(user, f) }
+    }
+    fn now_ms(&mut self) -> u64 {
+        // SAFETY: as above.
+        now_ms()
+    }
+    fn say(&mut self, line: &str) {
+        t_putstr(&format!("corvus: {}\n", line));
+    }
+}
+
+unsafe fn owed() -> &'static mut Owed {
+    &mut *core::ptr::addr_of_mut!(OWED)
+}
+
+// Give a file of corvus's, or of `user`, a new content. True: it is saved. False: the change is
+// not made, and the caller takes its own part of it back.
+unsafe fn replace_file(user: &[u8], f: Kept, content: &[u8], unread: Unread) -> bool {
+    owed().replace(&mut Here, user, f, content, unread)
+}
+
+// A name as the console may have it: what a damaged file calls a name can hold anything.
+fn shown(name: &[u8]) -> String {
+    name.iter().map(|&b| if b.is_ascii_graphic() { b as char } else { '?' }).collect()
+}
+
+// Rewrite identity.db (§16.6 step 2), the commit point of every change of the tables. False: the
+// caller rolls back its in-memory mutation.
 unsafe fn identity_persist() -> bool {
     let blob = identity_db_serialize();
-    if blob.len() < IDENTITY_DB_HEADER_LEN {
-        return false; // uninitialized tables -- never on the live path
-    }
-    let _ = t_unlink(T_WALK_OPEN_FROM_ROOT, IDB_TMP.as_ptr(), IDB_TMP.len(), 0);
-    let tf = t_walk_create(T_WALK_OPEN_FROM_ROOT, IDB_TMP.as_ptr(), IDB_TMP.len(), T_OWRITE, 0o600);
-    if tf < 0 {
-        return false;
-    }
-    let wrote = write_all_fd(tf, &blob);
-    let synced = t_fsync(tf, 0) == 0;
-    let _ = t_close(tf);
-    if !wrote || !synced {
-        let _ = t_unlink(T_WALK_OPEN_FROM_ROOT, IDB_TMP.as_ptr(), IDB_TMP.len(), 0);
-        return false;
-    }
-    if t_rename(T_WALK_OPEN_FROM_ROOT, IDB_TMP.as_ptr(), IDB_TMP.len(),
-                T_WALK_OPEN_FROM_ROOT, IDB.as_ptr(), IDB.len()) != 0 {
-        let _ = t_unlink(T_WALK_OPEN_FROM_ROOT, IDB_TMP.as_ptr(), IDB_TMP.len(), 0);
-        return false;
-    }
-    // Dirent-durability barrier (best-effort): the rename already committed
-    // atomically; this hardens against power loss. fd 0 is the still-open R|W
-    // non-opened handle to corvus's root dir (SYS_CHROOT borrowed, not consumed).
-    let _ = t_fsync(STORAGE_ROOT_FD, 0);
-    true
+    // Shorter only with uninitialized tables -- never on the live path.
+    blob.len() >= IDENTITY_DB_HEADER_LEN && replace_file(b"", IDB, &blob, Unread::Stays)
 }
 
 // Boot-time load (§16.5). Returns false on a FATAL condition (present-but-
 // corrupt DB, FS error) so corvus refuses to start rather than silently
 // re-bootstrapping (an attacker who corrupts identity.db must NOT get a free
-// first-user bootstrap). An ABSENT identity.db is a fresh install -> empty DB.
+// first-user bootstrap). An ABSENT identity.db is a fresh install -> empty DB, unless the system
+// was founded: a founding writes the table before it says that it is done.
 unsafe fn identity_load() -> bool {
     // 1. Ensure users/ exists (corvus root IS /var/lib/corvus post-chroot).
     let users_fd = mkdir_opath(T_WALK_OPEN_FROM_ROOT, USERS_DIR);
@@ -1094,15 +1167,19 @@ unsafe fn identity_load() -> bool {
         return false;
     }
 
-    // 2. Clean a stale tmp left by a crash between create-tmp and rename.
-    let _ = t_unlink(T_WALK_OPEN_FROM_ROOT, IDB_TMP.as_ptr(), IDB_TMP.len(), 0);
-
-    // 3. Open identity.db. Absent -> fresh install (empty DB; defaults stand).
-    let dbf = t_walk_open(T_WALK_OPEN_FROM_ROOT, IDB.as_ptr(), IDB.len(), T_OREAD);
-    if dbf < 0 {
-        let _ = t_close(users_fd);
-        return true;
-    }
+    // 2. Open identity.db. Absent -> fresh install (empty DB; defaults stand).
+    let dbf = match opened(t_walk_open(
+        T_WALK_OPEN_FROM_ROOT,
+        IDB.real.as_ptr(),
+        IDB.real.len(),
+        T_OREAD,
+    )) {
+        Opened::File(fd) => fd,
+        other => {
+            let _ = t_close(users_fd);
+            return other == Opened::Absent && mark_is_there(FOUNDED_MARK) == Some(false);
+        }
+    };
     let mut blob: Vec<u8> = Vec::new();
     let read_ok = read_to_end_fd(dbf, &mut blob, IDENTITY_DB_MAX);
     let _ = t_close(dbf);
@@ -1111,9 +1188,13 @@ unsafe fn identity_load() -> bool {
         return false; // present-but-unreadable/corrupt -> fail closed
     }
 
-    // 4. Fill each user's wrap from users/<name>/hybrid.corvus; drop a user
-    //    whose wrap is missing/corrupt (no usable secret). Re-register the
-    //    dataset-owner mapping so WRAP/UNWRAP work post-reboot.
+    // 3. What a crash in the middle of a save left beside it.
+    owed().leftover(&mut Here, b"", IDB);
+
+    // 4. Fill each user's wrap from users/<name>/hybrid.corvus; a user whose
+    //    wrap is missing/corrupt (no usable secret) leaves the live table for
+    //    UNREAD_USERS. Re-register the dataset-owner mapping so WRAP/UNWRAP
+    //    work post-reboot.
     let taken = (*core::ptr::addr_of_mut!(USER_STATES)).take();
     let states = match taken {
         Some(s) => s,
@@ -1123,26 +1204,26 @@ unsafe fn identity_load() -> bool {
         }
     };
     let mut keep: Vec<CorvusUserState> = Vec::new();
+    let mut unread: Vec<CorvusUserState> = Vec::new();
     for mut rec in states.into_iter() {
         let uname = rec.user.clone();
         if load_keypair_wrap(users_fd, &uname, &mut rec) {
-            let mut ds = Vec::new();
-            ds.extend_from_slice(b"users/");
-            ds.extend_from_slice(&uname);
-            dataset_owner_register(&ds, &uname);
+            user_dataset_register(&uname);
             keep.push(rec);
         } else {
-            t_putstr("corvus: identity load dropped a user (missing/corrupt wrap)\n");
+            t_putstr(&format!(
+                "corvus: the user {} is unread (missing/corrupt wrap); the record is kept\n",
+                shown(&uname)
+            ));
+            unread.push(rec);
         }
     }
-    let kept = keep.len();
+    let (kept, lost) = (keep.len(), unread.len());
     core::ptr::write(core::ptr::addr_of_mut!(USER_STATES), Some(keep));
+    *core::ptr::addr_of_mut!(UNREAD_USERS) = unread;
     let _ = t_close(users_fd);
 
-    t_putstr("corvus: identity.db loaded (");
-    let mut nbuf = [0u8; 12];
-    t_putstr(usize_dec(kept, &mut nbuf));
-    t_putstr(" users)\n");
+    t_putstr(&format!("corvus: identity.db loaded ({} users, {} unread)\n", kept, lost));
     true
 }
 
@@ -1184,7 +1265,7 @@ unsafe fn read_root_wrap_blob(name: &[u8]) -> Option<Vec<u8>> {
 // check (does the passphrase open system-wrap?) is deferred to ADMIN_ELEVATE,
 // because corvus does NOT know the system passphrase -- only the wrap.
 unsafe fn system_identity_load() -> bool {
-    let kw_blob = match read_root_wrap_blob(SYSTEM_WRAP_FILE) {
+    let kw_blob = match read_root_wrap_blob(SYSTEM_WRAP_FILE.real) {
         Some(b) => b,
         None => return false,
     };
@@ -1192,7 +1273,7 @@ unsafe fn system_identity_load() -> bool {
         Some(k) => k,
         None => return false,
     };
-    let rw_blob = match read_root_wrap_blob(SYSTEM_RECOVERY_FILE) {
+    let rw_blob = match read_root_wrap_blob(SYSTEM_RECOVERY_FILE.real) {
         Some(b) => b,
         None => return false,
     };
@@ -1202,6 +1283,8 @@ unsafe fn system_identity_load() -> bool {
     };
     core::ptr::write(core::ptr::addr_of_mut!(SYSTEM_KEYPAIR_WRAP), Some(kw));
     core::ptr::write(core::ptr::addr_of_mut!(SYSTEM_RECOVERY_WRAP), Some(rw));
+    owed().leftover(&mut Here, b"", SYSTEM_WRAP_FILE);
+    owed().leftover(&mut Here, b"", SYSTEM_RECOVERY_FILE);
     true
 }
 
@@ -1230,7 +1313,8 @@ const MAX_LEVEL_LEN: usize = 32;
 // A clearance level -- a built-in policy object at v1.0 (the coarse set scripture
 // names; no LEVEL_CREATE verb exists, so runtime authoring + per-level-file
 // persistence are a v1.x seam). A level's caps MUST be a subset of the kernel's
-// CAP_GRANTABLE_CLEARANCE ({DAC_OVERRIDE, CHOWN, KILL, DEBUG, JIT, AUDIO_GRAPH}) -- the kernel grant
+// CAP_GRANTABLE_CLEARANCE ({DAC_OVERRIDE, CHOWN, KILL, DEBUG, JIT, AUDIO_GRAPH, POST_SERVICE}), of
+// CAP_GRANTABLE_IMPERIUM for a propagating one -- the kernel grant
 // rejects anything else -- and only RE_AUTH levels are activatable at v1.0.
 struct ClearanceLevel {
     name: &'static [u8],
@@ -1311,8 +1395,9 @@ static CLEARANCE_LEVELS: &[ClearanceLevel] = &[
         time_bound_ns: 0,
         propagating: false,
     },
-    // imperium (IM-3; IMPERIUM-DESIGN.md 11.5): the power-user tier. The same
-    // three elevation-only caps fs-admin + supervisor carry, but unlocked ONLY
+    // imperium (IM-3; IMPERIUM-DESIGN.md 11.5): the power-user tier. The
+    // three elevation-only caps that fs-admin + supervisor carry, service posting and
+    // the right to end the machine (section 6.6), but unlocked ONLY
     // on the trusted path -- a serial BREAK opens the kernel episode and the
     // per-user imperium key is typed on the frozen console, never a session
     // token -- bounded to four hours, and PROPAGATING: the sub-shell's children
@@ -1322,12 +1407,21 @@ static CLEARANCE_LEVELS: &[ClearanceLevel] = &[
     // cap-set is the self-restriction subset (`imperium chown dac`).
     ClearanceLevel {
         name: b"imperium",
-        caps: T_CAP_DAC_OVERRIDE | T_CAP_CHOWN | T_CAP_KILL | T_CAP_POST_SERVICE,
+        caps: T_CAP_DAC_OVERRIDE | T_CAP_CHOWN | T_CAP_KILL | T_CAP_POST_SERVICE | T_CAP_POWER,
         auth_required: AUTH_REQ_DISTINCT_SECRET,
         time_bound_ns: 4 * 3600 * 1_000_000_000,
         propagating: true,
     },
 ];
+
+// The trusted screen refuses a frame with a right that it has no words for, so no level may have one.
+const _: () = {
+    let mut i = 0;
+    while i < CLEARANCE_LEVELS.len() {
+        assert!(CLEARANCE_LEVELS[i].caps & !lictor::model::CAPS == 0);
+        i += 1;
+    }
+};
 
 fn level_by_name(name: &[u8]) -> Option<&'static ClearanceLevel> {
     CLEARANCE_LEVELS.iter().find(|l| l.name == name)
@@ -1361,8 +1455,11 @@ fn caps_tlv_encode(caps: u64, out: &mut Vec<u8>) {
 const SUBJECT_KIND_USER: u8 = 0;
 const SUBJECT_KIND_GROUP: u8 = 1;
 
-const CLEARANCE_DB: &[u8] = b"clearance.db";
-const CLEARANCE_DB_TMP: &[u8] = b"clearance.db.tmp";
+const CLEARANCE_DB: Kept = Kept {
+    real: b"clearance.db",
+    tmp: b"clearance.db.tmp",
+    old: b"clearance.db.old",
+};
 // IM-3: version 2 adds the KEY record kind (the per-(user, level) capability-
 // key verifier, IMPERIUM-DESIGN.md 11.5 / ratified F4). The writer emits v2;
 // the reader accepts v1 (eligibility records only) and v2. A v1 reader fails
@@ -1701,34 +1798,11 @@ unsafe fn clearance_db_parse(blob: &[u8]) -> bool {
     true
 }
 
-// Atomic rewrite-swap of clearance.db (mirrors identity_persist §16.6: write tmp
-// -> fsync -> rename -> fsync dir). Returns false on any failure; caller rolls
-// back its in-memory mutation.
+// Rewrite clearance.db, as identity_persist does identity.db. False: the caller rolls back its
+// in-memory mutation.
 unsafe fn clearance_persist() -> bool {
     let blob = clearance_db_serialize();
-    if blob.len() < CLEARANCE_DB_HEADER_LEN {
-        return false;
-    }
-    let _ = t_unlink(T_WALK_OPEN_FROM_ROOT, CLEARANCE_DB_TMP.as_ptr(), CLEARANCE_DB_TMP.len(), 0);
-    let tf = t_walk_create(T_WALK_OPEN_FROM_ROOT, CLEARANCE_DB_TMP.as_ptr(),
-                           CLEARANCE_DB_TMP.len(), T_OWRITE, 0o600);
-    if tf < 0 {
-        return false;
-    }
-    let wrote = write_all_fd(tf, &blob);
-    let synced = t_fsync(tf, 0) == 0;
-    let _ = t_close(tf);
-    if !wrote || !synced {
-        let _ = t_unlink(T_WALK_OPEN_FROM_ROOT, CLEARANCE_DB_TMP.as_ptr(), CLEARANCE_DB_TMP.len(), 0);
-        return false;
-    }
-    if t_rename(T_WALK_OPEN_FROM_ROOT, CLEARANCE_DB_TMP.as_ptr(), CLEARANCE_DB_TMP.len(),
-                T_WALK_OPEN_FROM_ROOT, CLEARANCE_DB.as_ptr(), CLEARANCE_DB.len()) != 0 {
-        let _ = t_unlink(T_WALK_OPEN_FROM_ROOT, CLEARANCE_DB_TMP.as_ptr(), CLEARANCE_DB_TMP.len(), 0);
-        return false;
-    }
-    let _ = t_fsync(STORAGE_ROOT_FD, 0);
-    true
+    blob.len() >= CLEARANCE_DB_HEADER_LEN && replace_file(b"", CLEARANCE_DB, &blob, Unread::Stays)
 }
 
 // Boot-time load (after identity_load, so user/group resolution works). Absent
@@ -1736,9 +1810,14 @@ unsafe fn clearance_persist() -> bool {
 // closed (an attacker who corrupts clearance.db must not erase eligibility
 // records by making the file unreadable -- corvus refuses to start).
 unsafe fn clearance_load() -> bool {
-    let _ = t_unlink(T_WALK_OPEN_FROM_ROOT, CLEARANCE_DB_TMP.as_ptr(), CLEARANCE_DB_TMP.len(), 0);
-    let dbf = t_walk_open(T_WALK_OPEN_FROM_ROOT, CLEARANCE_DB.as_ptr(), CLEARANCE_DB.len(), T_OREAD);
-    if dbf < 0 {
+    let rc = t_walk_open(
+        T_WALK_OPEN_FROM_ROOT,
+        CLEARANCE_DB.real.as_ptr(),
+        CLEARANCE_DB.real.len(),
+        T_OREAD,
+    );
+    let dbf = match opened(rc) {
+        Opened::File(fd) => fd,
         // Absent -> fresh install: the table is already the empty Vec from
         // clearance_init. The backfill MUST still run here (audit F3): an
         // absent clearance.db is EXACTLY the state a failed first seed leaves
@@ -1746,14 +1825,17 @@ unsafe fn clearance_load() -> bool {
         // early would make handle_user_create's "heals next boot" contract
         // false on the one path that cites it -- and would also strand a pool
         // restored from an identity.db with no clearance.db.
-        return clearance_backfill_jit();
-    }
+        Opened::Absent => return clearance_backfill_jit(),
+        // The backfill's save would write over what could not be read.
+        Opened::Unknown => return false,
+    };
     let mut blob: Vec<u8> = Vec::new();
     let read_ok = read_to_end_fd(dbf, &mut blob, CLEARANCE_DB_MAX);
     let _ = t_close(dbf);
     if !read_ok || !clearance_db_parse(&blob) {
         return false;
     }
+    owed().leftover(&mut Here, b"", CLEARANCE_DB);
     t_putstr("corvus: clearance.db loaded (");
     let mut nbuf = [0u8; 12];
     t_putstr(usize_dec(eligibility_count(), &mut nbuf));
@@ -1832,9 +1914,6 @@ const VERB_SESSION_CLOSE: u8 = 3;
 const VERB_UNWRAP: u8 = 4;
 const VERB_USER_CREATE: u8 = 5;
 const VERB_ADMIN_ELEVATE: u8 = 7;
-// A-5c recovery: reset a subject's passphrase via the paper recovery phrase.
-// subject_kind discriminates user (1; A-5c-a) vs system/hostowner-c (0; A-5c-b).
-const VERB_RECOVER: u8 = 8;
 const VERB_WRAP: u8 = 10;
 // A-1b identity verbs (CORVUS-DESIGN.md §16.7). RESOLVE_* are ungated
 // (getpwuid/getpwnam equivalents -- an id<->name map is not secret).
@@ -1867,6 +1946,7 @@ const VERB_IMPERIUM_REQUEST: u8 = 19;
 // ladder ("what could I become"); it backs `imperium --list`'s eligibility half.
 // The reply is byte-identical to verb 14; the two share `emit_eligible_levels`.
 const VERB_CLEARANCE_LIST_SELF: u8 = 20;
+// Verb 21 is FOUND, the one verb of a system without an owner (docs/FIRST-START.md section 3).
 
 // The system passphrase is no longer a corvus-side constant (A-5c-b): ADMIN_ELEVATE
 // verifies a supplied passphrase by unwrapping the host-baked system-wrap (the admin
@@ -1892,10 +1972,10 @@ const STATUS_INTERNAL_ERROR: u8 = 6;
 // request is already pending (one slot system-wide).
 const STATUS_TIMEOUT: u8 = 7;
 const STATUS_BUSY: u8 = 8;
+// Every verb but FOUND, on a system without an owner.
+const STATUS_UNFOUNDED: u8 = 9;
 
 const TOKEN_ENTROPY_BYTES: usize = 16;
-
-const MAX_PASS_LEN: usize = 256;
 
 const MAX_DATASET_LEN: usize = 64;
 const MAX_WRAPPED_LEN: usize = 2048;
@@ -1910,10 +1990,10 @@ const _: () = assert!(
     MAX_PAYLOAD_LEN >= 1 + MAX_USER_LEN + 2 + MAX_PASS_LEN + 1 + 1 + 4 * PROC_SUPP_GIDS_MAX,
     "extended USER_CREATE payload must fit MAX_PAYLOAD_LEN"
 );
-// RECOVER(user): subject_kind(1) + user_len(1) + user + phrase_len(2) + phrase
+// RECOVER(user): step(1) + subject_kind(1) + user_len(1) + user + phrase_len(2) + phrase
 // + new_pass_len(2) + new_passphrase.
 const _: () = assert!(
-    MAX_PAYLOAD_LEN >= 1 + 1 + MAX_USER_LEN + 2 + RECOVERY_PHRASE_MAX + 2 + MAX_PASS_LEN,
+    MAX_PAYLOAD_LEN >= 1 + 1 + 1 + MAX_USER_LEN + 2 + RECOVERY_PHRASE_MAX + 2 + MAX_PASS_LEN,
     "RECOVER(user) payload must fit MAX_PAYLOAD_LEN"
 );
 // USER_CREATE OK (id + gid + phrase_len + phrase) and RECOVER OK (phrase_len +
@@ -1988,6 +2068,7 @@ fn usize_dec(mut n: usize, buf: &mut [u8; 12]) -> &str {
 // =============================================================================
 
 fn stage_response(response: &mut Vec<u8>, status: u8, payload: &[u8]) {
+    wipe(response);
     response.clear();
     response.reserve(RESP_HDR_LEN + payload.len());
     response.push(status);
@@ -2147,6 +2228,148 @@ unsafe fn peer_live_info(handle: i64) -> Option<TSrvPeerInfo> {
     Some(info)
 }
 
+// A new hybrid keypair for `subject`, wrapped twice: under the passphrase, and under the
+// recovery phrase that `entropy` spells (A-5c). The keypair itself is wiped here.
+unsafe fn new_wraps(
+    subject: &[u8],
+    passphrase: &[u8],
+    entropy: &[u8; RECOVERY_ENTROPY_BYTES],
+) -> Option<(KeypairWrap, RecoveryWrap)> {
+    let mut keypair = generate_hybrid_keypair(&mut ThylaRng)?;
+    let wraps = wraps_of(subject, passphrase, entropy, &keypair);
+    wipe(&mut keypair);
+    wraps
+}
+
+// The two wraps of a keypair, which stays the caller's to wipe.
+fn wraps_of(
+    subject: &[u8],
+    passphrase: &[u8],
+    entropy: &[u8; RECOVERY_ENTROPY_BYTES],
+    keypair: &[u8; KEYPAIR_LEN],
+) -> Option<(KeypairWrap, RecoveryWrap)> {
+    let kw = wrap_keypair_passphrase(&mut ThylaRng, subject, passphrase, keypair)?;
+    let rw = make_recovery_wrap(&mut ThylaRng, subject, entropy, keypair)?;
+    Some((kw, rw))
+}
+
+// Make the user durable, then live. The caller has checked the name, the caller's right and
+// the bounds of the tables. Returns the user's id, which is the user's group's too; on None
+// the user is neither in identity.db nor in the live tables.
+unsafe fn user_commit(
+    user: &[u8],
+    supp_gids: Vec<u32>,
+    kw: &KeypairWrap,
+    recovery_rw: &RecoveryWrap,
+) -> Option<u32> {
+    // UPG: principal_id == primary_gid == next_auto_id++ (§16.3). A burned id
+    // (counter bumped but a later step fails) is never reused -- monotonic.
+    let principal_id = alloc_auto_id()?;
+    let mut user_vec: Vec<u8> = Vec::new();
+    user_vec.extend_from_slice(user);
+    let record = CorvusUserState {
+        user: user_vec.clone(),
+        principal_id,
+        primary_gid: principal_id,
+        supp_gids,
+        backend: BACKEND_ID_PASSPHRASE,
+        t_cost: ARGON2_T_COST,
+        m_cost_kib: ARGON2_M_COST_KIB,
+        parallelism: ARGON2_PARALLELISM,
+        salt: kw.salt,
+        nonce: kw.nonce,
+        ciphertext: kw.ciphertext,
+        tag: kw.tag,
+    };
+
+    // Keys that lie there are of nobody in the table: of a creation that broke off, or of a user
+    // whom an identity.db from before has not. Those open a home, so none is thrown away.
+    match in_dir(&user_vec, |d| {
+        store::set_aside(d, &[HYBRID.real, RECOVERY_FILE.real])
+    }) {
+        Some(Ok(0)) => {}
+        Some(Ok(n)) => {
+            t_putstr(&format!(
+                "corvus: users/{} had keys of nobody's; they are kept there, with .{} behind their names\n\
+                 corvus: a home of that name that is there already does not open with the new keys; \
+                 it may with a pair that has a number\n",
+                shown(&user_vec),
+                n
+            ));
+        }
+        not => {
+            t_putstr(&format!(
+                "corvus: users/{} could not be made ready for new keys; the user is not made\n",
+                shown(&user_vec)
+            ));
+            if let Some(Err(n @ 1..)) = not {
+                t_putstr(&format!(
+                    "corvus: one of the keys that were there may have .{} behind its name now\n",
+                    n
+                ));
+            }
+            return None;
+        }
+    }
+
+    // Persist (§16.6): BOTH wraps (write-once, fsync'd) BEFORE the identity.db
+    // commit, so a crash leaves orphan wrap(s) (harmless), never an identity
+    // record pointing at a missing wrap. Open users/ once.
+    let users_fd = mkdir_opath(T_WALK_OPEN_FROM_ROOT, USERS_DIR);
+    if users_fd < 0 {
+        return None;
+    }
+    let wrap_ok = persist_keypair_wrap(users_fd, &user_vec, &record)
+        && persist_recovery_wrap(users_fd, &user_vec, recovery_rw);
+    let _ = t_close(users_fd);
+    if !wrap_ok {
+        return None;
+    }
+
+    // In-memory commit (append) + UPG group, THEN identity.db rewrite-swap (the
+    // atomic commit point). On swap failure, roll back the appends -- the new
+    // user is then neither in identity.db nor in the live table.
+    if !user_states_insert(record) {
+        return None;
+    }
+    if !groups_push(principal_id, &user_vec) {
+        user_states_pop_last();
+        return None;
+    }
+    if !identity_persist() {
+        groups_pop_last();
+        user_states_pop_last();
+        return None;
+    }
+
+    // Committed. Seed the user-default jit eligibility (#163). Best-effort by
+    // design: the user is already durably created, and clearance_backfill_jit
+    // (run on BOTH clearance_load arms) heals any miss on the next boot -- so a
+    // failure here degrades, never rolls back the create.
+    //
+    // The no-rollback-on-persist-failure is licensed SPECIFICALLY by that
+    // backfill re-creating THIS level (audit F5) and does not generalize: every
+    // other mutation here rolls back (handle_clearance_grant pops, revoke
+    // re-pushes), because a memory-grants/disk-lacks record with no healer
+    // would survive until the next mutation and then vanish at reboot.
+    if eligibility_has(SUBJECT_KIND_USER, &user_vec, SEED_LEVEL_JIT) {
+        // already seeded (re-created name reusing a live record) -- nothing to do
+    } else if eligibility_count() >= MAX_ELIGIBILITY {
+        // audit F4: a full table must not silently mint jit-less users.
+        t_putstr("corvus: WARN eligibility table FULL -- new user has no jit seed\n");
+    } else if eligibility_push(SUBJECT_KIND_USER, &user_vec, SEED_LEVEL_JIT)
+        && !clearance_persist()
+    {
+        t_putstr("corvus: WARN jit seed not persisted (backfill heals next boot)\n");
+    }
+
+    // Register the dataset-owner mapping (users/<name> -> <name>) so
+    // WRAP/UNWRAP gate correctly; done after the commit so a rolled-back create
+    // leaves no stale owner.
+    user_dataset_register(&user_vec);
+    Some(principal_id)
+}
+
 // handle_user_create — USER_CREATE verb (verb_id=5). Admin-gated as of
 // P5-hostowner-b-b: the caller's connection peer must hold CAP_HOSTOWNER
 // (the corvus-d audit's deferred F2-gate-half now closes here), unless
@@ -2160,7 +2383,7 @@ unsafe fn handle_user_create(handle: i64, payload: &[u8], response: &mut Vec<u8>
     // holding CAP_HOSTOWNER). After the first user exists, every
     // USER_CREATE requires the peer to hold CAP_HOSTOWNER via fresh
     // SYS_SRV_PEER. Single-threaded corvus → no TOCTOU on the count.
-    if user_states_count() > 0 {
+    if user_states_count() + unread_users().len() > 0 {
         let caps = peer_live_caps(handle);
         if (caps & T_CAP_HOSTOWNER) == 0 {
             return stage_response(response, STATUS_PERMISSION_DENIED, &[]);
@@ -2178,25 +2401,7 @@ unsafe fn handle_user_create(handle: i64, payload: &[u8], response: &mut Vec<u8>
         return stage_response(response, STATUS_BAD_FORMAT, &[]);
     }
     let user_slice = &payload[1..1 + user_len];
-    // A-5b (#828 B-F1): the username becomes BOTH the per-user dataset name AND
-    // the login proxy's `--datasets-allowed ds:<user>` glob pattern -- the sole
-    // load-bearing attach gate for the encrypted home. Constrain it to a safe
-    // charset at this mint point (the authoritative identity chokepoint) so no
-    // derived pattern can ever carry a glob metacharacter ('*'/'**') or a path
-    // separator ('/') that would widen the gate beyond a single literal name.
-    for &b in user_slice {
-        if !(b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-') {
-            return stage_response(response, STATUS_BAD_FORMAT, &[]);
-        }
-    }
-    // A-5c-c (audit F1): reserve the system AD subject. The system identity wraps
-    // (system-wrap / system-recovery-wrap) key their AEAD AD on the fixed subject
-    // SYSTEM_WRAP_SUBJECT (b"system"); a user literally named "system" would mint
-    // users/system/{hybrid,recovery}.corvus with byte-identical AD, defeating the
-    // AD-domain binding the file-swap defense rests on (C-27). The KEK + the file
-    // path already differ, so this is defense-in-depth -- but rejecting the name
-    // at the mint chokepoint keeps the AD-uniqueness property the design claims.
-    if user_slice == SYSTEM_WRAP_SUBJECT {
+    if !founding::user_name_ok(user_slice) {
         return stage_response(response, STATUS_BAD_FORMAT, &[]);
     }
     let pass_len = (payload[1 + user_len] as usize) | ((payload[2 + user_len] as usize) << 8);
@@ -2242,10 +2447,10 @@ unsafe fn handle_user_create(handle: i64, payload: &[u8], response: &mut Vec<u8>
         }
     }
 
-    if user_states_find(user_slice).is_some() {
+    if user_states_find(user_slice).is_some() || unread_users().iter().any(|u| u.user == user_slice) {
         return stage_response(response, STATUS_PERMISSION_DENIED, &[]);
     }
-    if user_states_count() >= MAX_USERS {
+    if user_states_count() + unread_users().len() >= MAX_USERS {
         return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
     }
     // Cap the live group count before the UPG push below (RW-6 R3-F1, the a1b-F1
@@ -2264,131 +2469,25 @@ unsafe fn handle_user_create(handle: i64, payload: &[u8], response: &mut Vec<u8>
         return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
     }
 
-    let mut user_vec: Vec<u8> = Vec::new();
-    user_vec.extend_from_slice(user_slice);
-
-    let mut keypair_plain = match generate_hybrid_keypair(&mut ThylaRng) {
-        Some(kp) => kp,
-        None => return stage_response(response, STATUS_INTERNAL_ERROR, &[]),
-    };
-
-    // Wrap the keypair under the passphrase (hybrid.corvus) AND mint the A-5c
-    // recovery keyslot (recovery.corvus) over the SAME keypair -- mandatory
-    // enrollment. The 24-word phrase is returned once in the OK response.
-    let kw = match wrap_keypair_passphrase(&mut ThylaRng, user_slice, passphrase, &keypair_plain) {
-        Some(k) => k,
-        None => {
-            wipe(&mut keypair_plain);
-            return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
-        }
-    };
+    // Mandatory enrollment (A-5c): the 24-word phrase is returned once in the OK response.
     let mut recovery_entropy = [0u8; RECOVERY_ENTROPY_BYTES];
     if t_getrandom(recovery_entropy.as_mut_ptr(), RECOVERY_ENTROPY_BYTES, 0)
         != RECOVERY_ENTROPY_BYTES as i64
     {
-        wipe(&mut keypair_plain);
         wipe(&mut recovery_entropy);
         return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
     }
-    let recovery_rw = match make_recovery_wrap(&mut ThylaRng, user_slice, &recovery_entropy, &keypair_plain) {
-        Some(r) => r,
-        None => {
-            wipe(&mut keypair_plain);
-            wipe(&mut recovery_entropy);
-            return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
-        }
+    let made = match new_wraps(user_slice, passphrase, &recovery_entropy) {
+        Some((kw, rw)) => user_commit(user_slice, supp_gids, &kw, &rw),
+        None => None,
     };
-    wipe(&mut keypair_plain);
-
-    // UPG: principal_id == primary_gid == next_auto_id++ (§16.3). A burned id
-    // (counter bumped but a later step fails) is never reused -- monotonic.
-    let principal_id = match alloc_auto_id() {
-        Some(id) => id,
+    let (principal_id, primary_gid) = match made {
+        Some(id) => (id, id),
         None => {
             wipe(&mut recovery_entropy);
             return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
         }
     };
-    let primary_gid = principal_id;
-
-    let record = CorvusUserState {
-        user: user_vec.clone(),
-        principal_id,
-        primary_gid,
-        supp_gids,
-        backend: BACKEND_ID_PASSPHRASE,
-        t_cost: ARGON2_T_COST,
-        m_cost_kib: ARGON2_M_COST_KIB,
-        parallelism: ARGON2_PARALLELISM,
-        salt: kw.salt,
-        nonce: kw.nonce,
-        ciphertext: kw.ciphertext,
-        tag: kw.tag,
-    };
-
-    // Persist (§16.6): BOTH wraps (write-once, fsync'd) BEFORE the identity.db
-    // commit, so a crash leaves orphan wrap(s) (harmless), never an identity
-    // record pointing at a missing wrap. Open users/ once.
-    let users_fd = mkdir_opath(T_WALK_OPEN_FROM_ROOT, USERS_DIR);
-    if users_fd < 0 {
-        wipe(&mut recovery_entropy);
-        return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
-    }
-    let wrap_ok = persist_keypair_wrap(users_fd, &user_vec, &record)
-        && persist_recovery_wrap(users_fd, &user_vec, &recovery_rw);
-    let _ = t_close(users_fd);
-    if !wrap_ok {
-        wipe(&mut recovery_entropy);
-        return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
-    }
-
-    // In-memory commit (append) + UPG group, THEN identity.db rewrite-swap (the
-    // atomic commit point). On swap failure, roll back the appends -- the new
-    // user is then neither in identity.db nor in the live table.
-    if !user_states_insert(record) {
-        wipe(&mut recovery_entropy);
-        return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
-    }
-    if !groups_push(principal_id, &user_vec) {
-        user_states_pop_last();
-        wipe(&mut recovery_entropy);
-        return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
-    }
-    if !identity_persist() {
-        groups_pop_last();
-        user_states_pop_last();
-        wipe(&mut recovery_entropy);
-        return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
-    }
-
-    // Committed. Seed the user-default jit eligibility (#163). Best-effort by
-    // design: the user is already durably created, and clearance_backfill_jit
-    // (run on BOTH clearance_load arms) heals any miss on the next boot -- so a
-    // failure here degrades, never rolls back the create.
-    //
-    // The no-rollback-on-persist-failure is licensed SPECIFICALLY by that
-    // backfill re-creating THIS level (audit F5) and does not generalize: every
-    // other mutation here rolls back (handle_clearance_grant pops, revoke
-    // re-pushes), because a memory-grants/disk-lacks record with no healer
-    // would survive until the next mutation and then vanish at reboot.
-    if eligibility_has(SUBJECT_KIND_USER, &user_vec, SEED_LEVEL_JIT) {
-        // already seeded (re-created name reusing a live record) -- nothing to do
-    } else if eligibility_count() >= MAX_ELIGIBILITY {
-        // audit F4: a full table must not silently mint jit-less users.
-        t_putstr("corvus: WARN eligibility table FULL -- new user has no jit seed\n");
-    } else if eligibility_push(SUBJECT_KIND_USER, &user_vec, SEED_LEVEL_JIT)
-        && !clearance_persist()
-    {
-        t_putstr("corvus: WARN jit seed not persisted (backfill heals next boot)\n");
-    }
-
-    // Register the dataset-owner mapping (users/<name> -> <name>) so
-    // WRAP/UNWRAP gate correctly; done after the commit so a rolled-back create
-    // leaves no stale owner.
-    let mut dataset = Vec::new();
-    dataset.extend_from_slice(b"users/");
-    dataset.extend_from_slice(&user_vec);
-    dataset_owner_register(&dataset, &user_vec);
 
     // OK reply: principal_id u32 + primary_gid u32 + phrase_len u16 + phrase
     // (A-5c mandatory enrollment; the caller displays the phrase once).
@@ -2405,393 +2504,319 @@ unsafe fn handle_user_create(handle: i64, payload: &[u8], response: &mut Vec<u8>
     wipe(&mut ok);
 }
 
-// handle_recover — RECOVER verb (verb_id=8; A-5c). subject_kind=1 (user): reset
-// a user's passphrase from their paper recovery phrase, with NO session token
-// and NO capability -- the user lost the passphrase, so phrase-knowledge + the
-// rate limit are the entire gate. On success the keypair is re-wrapped under the
-// new passphrase AND a FRESH recovery phrase is rolled (the used one retired);
-// the fresh phrase is returned. The keypair value is unchanged, so every DEK
-// envelope stays valid (no Stratum/kernel surface). subject_kind=0 (system /
-// hostowner-c) is A-5c-b and is rejected here.
-//
-// Payload (subject_kind=1):
-//   [0]              subject_kind u8 (1)
-//   [1]              user_len u8 (1..=MAX_USER_LEN)
-//   [2..2+ul]        user
-//   [2+ul..4+ul]     phrase_len u16 LE (1..=RECOVERY_PHRASE_MAX)
-//   [4+ul..]         phrase (phrase_len)
-//   [..2]            new_pass_len u16 LE (1..=MAX_PASS_LEN)
-//   [..]             new_passphrase (new_pass_len)
-//
-// OK reply: phrase_len u16 LE + fresh_phrase.
+// =============================================================================
+// The founding -- FOUND (verb_id=21; docs/FIRST-START.md).
+// =============================================================================
+
+// Whether this system has no owner yet: read from the mark once, at the start, and cleared by
+// the founding. While it stands nothing was loaded, and FOUND is all that is served.
+static mut UNFOUNDED: bool = false;
+
+// A founding that was begun: what a commit writes, and nothing that opens it. Its
+// connection's alone; there is one at a time.
+struct Founding {
+    conn_id: u64,
+    user: Vec<u8>,
+    user_wraps: (KeypairWrap, RecoveryWrap),
+    system_wraps: (KeypairWrap, RecoveryWrap),
+}
+
+static mut FOUNDING: Option<Founding> = None;
+
+unsafe fn founding_forget(conn_id: u64) {
+    let slot = &mut *core::ptr::addr_of_mut!(FOUNDING);
+    if slot.as_ref().is_some_and(|f| f.conn_id == conn_id) {
+        *slot = None;
+    }
+}
+
+// Whether a mark is there; None when that cannot be told.
+unsafe fn mark_is_there(name: &[u8]) -> Option<bool> {
+    match opened(t_walk_open(T_WALK_OPEN_FROM_ROOT, name.as_ptr(), name.len(), T_OREAD)) {
+        Opened::File(fd) => {
+            let _ = t_close(fd);
+            Some(true)
+        }
+        Opened::Absent => Some(false),
+        Opened::Unknown => None,
+    }
+}
+
+// CAP_SET_IDENTITY already lets its holder be any user. Read of the living peer at each step.
+unsafe fn may_found(handle: i64) -> bool {
+    let caller = peer_live_info(handle).map(|p| founding::Caller {
+        is_system: p.principal_id == PRINCIPAL_SYSTEM,
+        may_be_anybody: p.caps & T_CAP_SET_IDENTITY != 0,
+    });
+    founding::may(UNFOUNDED, caller)
+}
+
+// Payload and replies: docs/FIRST-START.md section 3.
+unsafe fn handle_found(handle: i64, conn_id: u64, payload: &[u8], response: &mut Vec<u8>) {
+    if !may_found(handle) {
+        return stage_response(response, STATUS_PERMISSION_DENIED, &[]);
+    }
+    match founding::step(payload) {
+        Some(founding::Step::Begin { user, passphrase }) => found_begin(conn_id, user, passphrase, response),
+        Some(founding::Step::Commit) => found_commit(conn_id, response),
+        None => stage_response(response, STATUS_BAD_FORMAT, &[]),
+    }
+}
+
+// Writes nothing: the phrase in the reply has to be confirmed first.
+unsafe fn found_begin(conn_id: u64, user: &[u8], passphrase: &[u8], response: &mut Vec<u8>) {
+    let mut entropy = [0u8; RECOVERY_ENTROPY_BYTES];
+    if t_getrandom(entropy.as_mut_ptr(), RECOVERY_ENTROPY_BYTES, 0) != RECOVERY_ENTROPY_BYTES as i64 {
+        wipe(&mut entropy);
+        return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
+    }
+    let wraps = match new_wraps(user, passphrase, &entropy) {
+        Some(u) => new_wraps(SYSTEM_WRAP_SUBJECT, passphrase, &entropy).map(|s| (u, s)),
+        None => None,
+    };
+    let (user_wraps, system_wraps) = match wraps {
+        Some(w) => w,
+        None => {
+            wipe(&mut entropy);
+            return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
+        }
+    };
+    *core::ptr::addr_of_mut!(FOUNDING) =
+        Some(Founding { conn_id, user: user.to_vec(), user_wraps, system_wraps });
+    stage_phrase(response, entropy);
+}
+
+// The reply that shows a new phrase, the one time that it leaves corvus: its length and its words.
+fn stage_phrase(response: &mut Vec<u8>, mut entropy: [u8; RECOVERY_ENTROPY_BYTES]) {
+    let mut phrase = bip39_encode(&entropy);
+    wipe(&mut entropy);
+    let mut ok: Vec<u8> = Vec::with_capacity(2 + phrase.len());
+    ok.extend_from_slice(&(phrase.len() as u16).to_le_bytes());
+    ok.extend_from_slice(&phrase);
+    stage_response(response, STATUS_OK, &ok);
+    wipe(&mut phrase);
+    wipe(&mut ok);
+}
+
+// Writes the user, then the system identity, then gives the mark its other name, which is the founding.
+// Every step ends in an fsync, and an fsync commits the pool with all that was done before it,
+// so the last one that succeeds vouches for the rest.
+unsafe fn found_commit(conn_id: u64, response: &mut Vec<u8>) {
+    let slot = &mut *core::ptr::addr_of_mut!(FOUNDING);
+    let f = match slot.take_if(|f| f.conn_id == conn_id) {
+        Some(f) => f,
+        None => return stage_response(response, STATUS_NOT_FOUND, &[]),
+    };
+    // What a commit that failed or was cut left, in the live tables and on the disk: it was never
+    // loaded and is void, and a file that cannot be read would stop this founding, or the next start.
+    identity_reset();
+    let void = [IDB, CLEARANCE_DB, SYSTEM_RECOVERY_FILE, SYSTEM_WRAP_FILE];
+    let gone = |user: &[u8], files: &[Kept]| {
+        in_dir(user, |d| {
+            files.iter().all(|f| store::Dir::unlink(d, f.real))
+        }) == Some(true)
+    };
+    if !gone(b"", &void) || !gone(&f.user, &[HYBRID, RECOVERY_FILE]) {
+        return founding_failed(response);
+    }
+    // So is what the disk still owes of it: to wait for that would refuse this founding untried.
+    owed().void();
+    let id = user_commit(&f.user, Vec::new(), &f.user_wraps.0, &f.user_wraps.1);
+    let (kw, rw) = f.system_wraps;
+    let founded = id.is_some()
+        && replace_file(b"", SYSTEM_RECOVERY_FILE, &rw.to_bytes(), Unread::Stays)
+        && replace_file(b"", SYSTEM_WRAP_FILE, &kw.to_bytes(), Unread::Stays)
+        && in_dir(b"", |d| store::turn(d, UNFOUNDED_MARK, FOUNDED_MARK)) == Some(true);
+    let id = match id {
+        Some(id) if founded => id,
+        _ => return founding_failed(response),
+    };
+    core::ptr::write(core::ptr::addr_of_mut!(SYSTEM_KEYPAIR_WRAP), Some(kw));
+    core::ptr::write(core::ptr::addr_of_mut!(SYSTEM_RECOVERY_WRAP), Some(rw));
+    UNFOUNDED = false;
+    t_putstr("corvus: the system is founded\n");
+    let mut ok = [0u8; 8];
+    ok[..4].copy_from_slice(&id.to_le_bytes());
+    ok[4..].copy_from_slice(&id.to_le_bytes());
+    stage_response(response, STATUS_OK, &ok);
+}
+
+unsafe fn founding_failed(response: &mut Vec<u8>) {
+    identity_reset();
+    t_putstr("corvus: the founding could not be written; the system has no owner yet\n");
+    stage_response(response, STATUS_INTERNAL_ERROR, &[]);
+}
+
+// The live tables as they are at a start, before anything is loaded.
+unsafe fn identity_reset() {
+    *core::ptr::addr_of_mut!(USER_STATES) = Some(Vec::new());
+    *core::ptr::addr_of_mut!(UNREAD_USERS) = Vec::new();
+    *core::ptr::addr_of_mut!(GROUPS) = Some(Vec::new());
+    *core::ptr::addr_of_mut!(DATASET_OWNERS) = Some(Vec::new());
+    *core::ptr::addr_of_mut!(ELIGIBILITY) = Some(Vec::new());
+    *core::ptr::addr_of_mut!(CAPKEYS) = Some(Vec::new());
+    NEXT_AUTO_ID = FIRST_AUTO_ID;
+}
+
+// =============================================================================
+// Recovery -- RECOVER (verb_id=8; docs/CORVUS-DESIGN.md section 5.6).
+// =============================================================================
+
+// A recovery that was begun: what a commit writes, and nothing that opens it. Its connection's alone.
+struct Recovery {
+    // None: the system identity.
+    user: Option<Vec<u8>>,
+    // The wrap that the phrase opened. While it is the subject's, no other recovery came first.
+    opened: [u8; TOTAL_LEN],
+    passphrase_wrap: KeypairWrap,
+    recovery_wrap: RecoveryWrap,
+}
+
 unsafe fn handle_recover(
     handle: i64,
+    begun: &mut Option<Box<Recovery>>,
     payload: &[u8],
     response: &mut Vec<u8>,
 ) {
-    if payload.is_empty() {
-        return stage_response(response, STATUS_BAD_FORMAT, &[]);
-    }
-    if payload[0] == 0 {
-        // subject_kind=0 (system / hostowner-c): recover the system identity.
-        return handle_recover_system(handle, payload, response);
-    }
-    if payload[0] != 1 {
-        return stage_response(response, STATUS_BAD_FORMAT, &[]);
-    }
-    if payload.len() < 2 {
-        return stage_response(response, STATUS_BAD_FORMAT, &[]);
-    }
-    let user_len = payload[1] as usize;
-    if user_len == 0 || user_len > MAX_USER_LEN {
-        return stage_response(response, STATUS_BAD_FORMAT, &[]);
-    }
-    let user_off = 2;
-    if payload.len() < user_off + user_len + 2 {
-        return stage_response(response, STATUS_BAD_FORMAT, &[]);
-    }
-    let user = &payload[user_off..user_off + user_len];
-    let phrase_len_off = user_off + user_len;
-    let phrase_len =
-        (payload[phrase_len_off] as usize) | ((payload[phrase_len_off + 1] as usize) << 8);
-    if phrase_len == 0 || phrase_len > RECOVERY_PHRASE_MAX {
-        return stage_response(response, STATUS_BAD_FORMAT, &[]);
-    }
-    let phrase_off = phrase_len_off + 2;
-    if payload.len() < phrase_off + phrase_len + 2 {
-        return stage_response(response, STATUS_BAD_FORMAT, &[]);
-    }
-    let phrase = &payload[phrase_off..phrase_off + phrase_len];
-    let np_len_off = phrase_off + phrase_len;
-    let new_pass_len = (payload[np_len_off] as usize) | ((payload[np_len_off + 1] as usize) << 8);
-    if new_pass_len == 0 || new_pass_len > MAX_PASS_LEN {
-        return stage_response(response, STATUS_BAD_FORMAT, &[]);
-    }
-    let np_off = np_len_off + 2;
-    if payload.len() != np_off + new_pass_len {
-        return stage_response(response, STATUS_BAD_FORMAT, &[]);
-    }
-    let new_passphrase = &payload[np_off..np_off + new_pass_len];
-
-    // The subject must exist. A nonexistent user fails cheap (no KDF, no rate-
-    // limit charge), so a name-probe cannot DoS or distinguish on cost.
-    let state = match user_states_find(user) {
-        Some(s) => s,
-        None => return stage_response(response, STATUS_BAD_AUTH, &[]),
-    };
-
-    // Rate-limit the EXPENSIVE path BEFORE any KDF.
-    if recover_fail_count(user) >= RECOVER_FAIL_MAX {
-        return stage_response(response, STATUS_RATE_LIMITED, &[]);
-    }
-
-    let users_fd = mkdir_opath(T_WALK_OPEN_FROM_ROOT, USERS_DIR);
-    if users_fd < 0 {
-        return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
-    }
-
-    // Load the recovery keyslot. Absent -> the user predates A-5c enrollment (or
-    // a corrupt wrap) -> BadAuth (cheap; no charge).
-    let rw = match load_recovery_wrap(users_fd, user) {
-        Some(r) => r,
-        None => {
-            let _ = t_close(users_fd);
-            return stage_response(response, STATUS_BAD_AUTH, &[]);
+    let status = match recover::step(payload) {
+        None => STATUS_BAD_FORMAT,
+        Some(recover::Step::Begin { user, phrase, passphrase }) => {
+            *begun = None;
+            match recover_begin(handle, user, phrase, passphrase) {
+                Ok((recovery, entropy)) => {
+                    *begun = Some(recovery);
+                    return stage_phrase(response, entropy);
+                }
+                Err(status) => status,
+            }
         }
+        Some(recover::Step::Commit) => match begun.take().map(|r| recover_commit(handle, *r)) {
+            None => STATUS_NOT_FOUND,
+            Some(Ok(())) => STATUS_OK,
+            Some(Err(status)) => status,
+        },
     };
-
-    // Decode + checksum-verify the phrase. A typo aborts BEFORE the KDF and is
-    // NOT charged to the rate limit.
-    let mut entropy = match bip39_decode(phrase) {
-        Some(e) => e,
-        None => {
-            let _ = t_close(users_fd);
-            return stage_response(response, STATUS_BAD_AUTH, &[]);
-        }
-    };
-
-    // Derive the recovery KEK + unwrap (the expensive, charged step).
-    let unwrap = unwrap_recovery(user, &entropy, &rw);
-    wipe(&mut entropy);
-    let mut keypair = match unwrap {
-        Some(kp) => kp,
-        None => {
-            // Checksum-valid but wrong phrase: a crafted/guessed attempt.
-            recover_fail_inc(user);
-            let _ = t_close(users_fd);
-            return stage_response(response, STATUS_BAD_AUTH, &[]);
-        }
-    };
-
-    // SUCCESS. Build BOTH new wraps in memory before touching disk, so the only
-    // failure points are the two rename-swaps.
-    let kw = match wrap_keypair_passphrase(&mut ThylaRng, user, new_passphrase, &keypair) {
-        Some(k) => k,
-        None => {
-            wipe(&mut keypair);
-            let _ = t_close(users_fd);
-            return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
-        }
-    };
-    let mut new_rec = state;
-    new_rec.t_cost = ARGON2_T_COST;
-    new_rec.m_cost_kib = ARGON2_M_COST_KIB;
-    new_rec.parallelism = ARGON2_PARALLELISM;
-    new_rec.salt = kw.salt;
-    new_rec.nonce = kw.nonce;
-    new_rec.ciphertext = kw.ciphertext;
-    new_rec.tag = kw.tag;
-    let new_hybrid_blob = new_rec.to_bytes();
-
-    let mut new_entropy = [0u8; RECOVERY_ENTROPY_BYTES];
-    if t_getrandom(new_entropy.as_mut_ptr(), RECOVERY_ENTROPY_BYTES, 0)
-        != RECOVERY_ENTROPY_BYTES as i64
-    {
-        wipe(&mut keypair);
-        wipe(&mut new_entropy);
-        let _ = t_close(users_fd);
-        return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
-    }
-    let new_rw = match make_recovery_wrap(&mut ThylaRng, user, &new_entropy, &keypair) {
-        Some(r) => r,
-        None => {
-            wipe(&mut keypair);
-            wipe(&mut new_entropy);
-            let _ = t_close(users_fd);
-            return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
-        }
-    };
-    wipe(&mut keypair);
-    let new_recovery_blob = new_rw.to_bytes();
-
-    let udir = mkdir_opath(users_fd, user);
-    if udir < 0 {
-        wipe(&mut new_entropy);
-        let _ = t_close(users_fd);
-        return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
-    }
-    // Commit order: hybrid.corvus (the passphrase reset, the user's primary
-    // goal) FIRST, then recovery.corvus (the rolled phrase). Because BOTH
-    // keyslots wrap the SAME keypair, no crash can strand the user: whichever
-    // file survives independently recovers the keypair. A crash after the hybrid
-    // swap but before the recovery swap leaves the new passphrase live AND the
-    // OLD recovery phrase still valid (recovery.corvus untouched) -- the user can
-    // log in and re-run recovery. We return a fresh phrase only once it is on
-    // disk.
-    if !persist_wrap_swap(udir, HYBRID, HYBRID_TMP, &new_hybrid_blob) {
-        wipe(&mut new_entropy);
-        let _ = t_close(udir);
-        let _ = t_close(users_fd);
-        return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
-    }
-    // The passphrase wrap is committed; reflect it in the live table NOW so a
-    // subsequent AUTH (new passphrase) works without a reboot.
-    user_states_update_wrap(
-        user,
-        ARGON2_T_COST,
-        ARGON2_M_COST_KIB,
-        ARGON2_PARALLELISM,
-        &kw.salt,
-        &kw.nonce,
-        &kw.ciphertext,
-        &kw.tag,
-    );
-    if !persist_wrap_swap(udir, RECOVERY_FILE, RECOVERY_TMP, &new_recovery_blob) {
-        // Passphrase reset succeeded; the phrase roll did not. The OLD phrase is
-        // still valid (recovery.corvus untouched) -> no data loss, but we did not
-        // produce a durable fresh phrase, so report error rather than hand back a
-        // phrase that is not on disk.
-        wipe(&mut new_entropy);
-        let _ = t_close(udir);
-        let _ = t_close(users_fd);
-        return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
-    }
-    let _ = t_fsync(users_fd, 0);
-    let _ = t_close(udir);
-    let _ = t_close(users_fd);
-
-    recover_fail_reset(user);
-
-    // OK reply: phrase_len u16 LE + fresh_phrase.
-    let mut phrase_out = bip39_encode(&new_entropy);
-    wipe(&mut new_entropy);
-    let mut out: Vec<u8> = Vec::with_capacity(2 + phrase_out.len());
-    out.push((phrase_out.len() & 0xff) as u8);
-    out.push(((phrase_out.len() >> 8) & 0xff) as u8);
-    out.extend_from_slice(&phrase_out);
-    stage_response(response, STATUS_OK, &out);
-    wipe(&mut phrase_out);
-    wipe(&mut out);
+    stage_response(response, status, &[]);
 }
 
-// handle_recover_system — RECOVER(subject_kind=0; A-5c-b / hostowner-c): reset the
-// SYSTEM passphrase (the host-baked admin keypair's passphrase wrap) from the
-// system recovery phrase. The system identity has NO USER_STATES record -- it
-// lives entirely in the SYSTEM_* statics + the two root files (system-wrap +
-// system-recovery-wrap), so this path is wholly distinct from handle_recover's
-// user path. Gate: console-attached + the recovery phrase + the rate limit (NO
-// session token, NO capability). The console requirement is the EXTRA gate over
-// RECOVER(user) and mirrors ADMIN_ELEVATE -- the system identity is the most
-// privileged secret, so it must never be recoverable from a non-console peer (a
-// token-only or non-console path would be the bug). On success the keypair is
-// re-wrapped under the new passphrase (rolling system-wrap) AND a fresh recovery
-// phrase is rolled (rolling system-recovery-wrap); the keypair value is unchanged,
-// so every system-wrapped envelope stays valid (no Stratum/kernel surface).
-//
-// Payload (subject_kind=0):
-//   [0]            subject_kind u8 (0)
-//   [1..3]         phrase_len u16 LE (1..=RECOVERY_PHRASE_MAX)
-//   [3..3+pl]      phrase
-//   [3+pl..5+pl]   new_pass_len u16 LE (1..=MAX_PASS_LEN)
-//   [5+pl..]       new_passphrase
-//
-// OK reply: phrase_len u16 LE + fresh_phrase.
-unsafe fn handle_recover_system(handle: i64, payload: &[u8], response: &mut Vec<u8>) {
-    // Console gate FIRST (cheap), on the LIVE peer snapshot (RW-6 R2-F2). The system
-    // identity must never be recoverable from a non-console peer (the trusted-path
-    // requirement, same as ADMIN_ELEVATE), and console attachment is revocable on a
-    // live Proc (kernel proc_revoke_console_attached) -- so the at-accept cache could
-    // pass a peer that has since lost console. This is the ONLY console gate on this
-    // path (unlike ADMIN_ELEVATE, the kernel has no /cap/use backstop here), so it must
-    // be a fresh SYS_SRV_PEER query. Fail closed on a dead peer / syscall error.
-    let info = match peer_live_info(handle) {
-        Some(i) => i,
-        None => return stage_response(response, STATUS_PERMISSION_DENIED, &[]),
+// A user has lost the passphrase and so has no session: the phrase and the limit of wrong ones are all
+// that is asked. The system identity is worth more, so whoever recovers it is at the console too, now
+// and not only when the connection was made.
+unsafe fn may_recover(handle: i64, user: Option<&[u8]>) -> bool {
+    user.is_some() || peer_live_info(handle).is_some_and(|p| p.console != 0)
+}
+
+// The wrap that a subject's phrase opens. Of one that is still to be put back the file holds the
+// successor, so there is none to be had until then. The subject is known by now, so a wrap that
+// cannot be had says nothing about the phrase: it is never the answer of a wrong one.
+unsafe fn recovery_wrap(user: Option<&[u8]>) -> Result<RecoveryWrap, u8> {
+    let (dir, file) = match user {
+        Some(user) => (user, RECOVERY_FILE),
+        None => (&b""[..], SYSTEM_RECOVERY_FILE),
     };
-    if info.console == 0 {
-        return stage_response(response, STATUS_PERMISSION_DENIED, &[]);
+    if !owed().settled(&mut Here, dir, file) {
+        return Err(STATUS_INTERNAL_ERROR);
     }
-    // Parse: subject_kind(1) + phrase_len(2) + phrase + new_pass_len(2) + pass.
-    if payload.len() < 3 {
-        return stage_response(response, STATUS_BAD_FORMAT, &[]);
-    }
-    let phrase_len = (payload[1] as usize) | ((payload[2] as usize) << 8);
-    if phrase_len == 0 || phrase_len > RECOVERY_PHRASE_MAX {
-        return stage_response(response, STATUS_BAD_FORMAT, &[]);
-    }
-    let phrase_off = 3;
-    if payload.len() < phrase_off + phrase_len + 2 {
-        return stage_response(response, STATUS_BAD_FORMAT, &[]);
-    }
-    let phrase = &payload[phrase_off..phrase_off + phrase_len];
-    let np_len_off = phrase_off + phrase_len;
-    let new_pass_len = (payload[np_len_off] as usize) | ((payload[np_len_off + 1] as usize) << 8);
-    if new_pass_len == 0 || new_pass_len > MAX_PASS_LEN {
-        return stage_response(response, STATUS_BAD_FORMAT, &[]);
-    }
-    let np_off = np_len_off + 2;
-    if payload.len() != np_off + new_pass_len {
-        return stage_response(response, STATUS_BAD_FORMAT, &[]);
-    }
-    let new_passphrase = &payload[np_off..np_off + new_pass_len];
-
-    let subject = SYSTEM_WRAP_SUBJECT;
-
-    // Rate-limit the EXPENSIVE path BEFORE any KDF (same accounting as RECOVER(user):
-    // a typo fails the cheap checksum and is not charged; only a checksum-valid but
-    // unwrap-failed attempt is). The subject is the fixed system subject.
-    if recover_fail_count(subject) >= RECOVER_FAIL_MAX {
-        return stage_response(response, STATUS_RATE_LIMITED, &[]);
-    }
-
-    // The system recovery wrap must be present (system_identity_load is FATAL on
-    // absent, so this is defensive -- fail closed if somehow cleared).
-    if (*core::ptr::addr_of!(SYSTEM_RECOVERY_WRAP)).is_none() {
-        return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
-    }
-
-    // Decode + checksum the phrase. A typo aborts BEFORE the KDF, NOT charged.
-    let mut entropy = match bip39_decode(phrase) {
-        Some(e) => e,
-        None => return stage_response(response, STATUS_BAD_AUTH, &[]),
+    let Some(user) = user else {
+        let live = (*core::ptr::addr_of!(SYSTEM_RECOVERY_WRAP)).as_ref();
+        return live.and_then(|w| RecoveryWrap::from_bytes(&w.to_bytes())).ok_or(STATUS_INTERNAL_ERROR);
     };
+    let users_fd = mkdir_opath(T_WALK_OPEN_FROM_ROOT, USERS_DIR);
+    if users_fd < 0 {
+        return Err(STATUS_INTERNAL_ERROR);
+    }
+    let wrap = load_recovery_wrap(users_fd, user);
+    let _ = t_close(users_fd);
+    wrap.ok_or(STATUS_INTERNAL_ERROR)
+}
 
-    // Derive the recovery KEK + unwrap (the expensive, charged step). The borrow
-    // of the static is scoped so it ends before the rolling writes below.
-    let unwrap = {
-        let rw = (*core::ptr::addr_of!(SYSTEM_RECOVERY_WRAP)).as_ref().unwrap();
-        unwrap_recovery(subject, &entropy, rw)
-    };
+// Open the subject's keypair with the phrase, and wrap it anew under the new passphrase and a new
+// phrase. Writes nothing: that phrase, which `entropy` spells, has to be confirmed first.
+unsafe fn recover_begin(
+    handle: i64,
+    user: Option<&[u8]>,
+    phrase: &[u8],
+    passphrase: &[u8],
+) -> Result<(Box<Recovery>, [u8; RECOVERY_ENTROPY_BYTES]), u8> {
+    if !may_recover(handle, user) {
+        return Err(STATUS_PERMISSION_DENIED);
+    }
+    // One whose passphrase wrap could not be read is a user too: the phrase opens the other wrap of
+    // the same keypair. A name that nobody has costs no KDF and is not counted, so asking for names
+    // closes none.
+    let known = |u: &[u8]| user_states_find(u).is_some() || unread_users().iter().any(|s| s.user == u);
+    if user.is_some_and(|u| !known(u)) {
+        return Err(STATUS_BAD_AUTH);
+    }
+    let subject = user.unwrap_or(SYSTEM_WRAP_SUBJECT);
+    if !recover_wrong().allows(subject, now_ms()) {
+        return Err(STATUS_RATE_LIMITED);
+    }
+    let opened = recovery_wrap(user)?;
+    // A typo fails the phrase's checksum: before the KDF, and not counted.
+    let mut entropy = bip39_decode(phrase).ok_or(STATUS_BAD_AUTH)?;
+    let unwrapped = unwrap_recovery(subject, &entropy, &opened);
     wipe(&mut entropy);
-    let mut keypair = match unwrap {
-        Some(kp) => kp,
-        None => {
-            recover_fail_inc(subject);
-            return stage_response(response, STATUS_BAD_AUTH, &[]);
-        }
+    let Some(mut keypair) = unwrapped else {
+        recover_wrong().wrong(subject, now_ms());
+        return Err(STATUS_BAD_AUTH);
     };
+    recover_wrong().right(subject);
 
-    // Build BOTH new wraps in memory before touching disk, so the only failure
-    // points are the two rename-swaps.
-    let new_kw = match wrap_keypair_passphrase(&mut ThylaRng, subject, new_passphrase, &keypair) {
-        Some(k) => k,
-        None => {
-            wipe(&mut keypair);
-            return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
-        }
-    };
-    let mut new_entropy = [0u8; RECOVERY_ENTROPY_BYTES];
-    if t_getrandom(new_entropy.as_mut_ptr(), RECOVERY_ENTROPY_BYTES, 0)
-        != RECOVERY_ENTROPY_BYTES as i64
-    {
-        wipe(&mut keypair);
-        wipe(&mut new_entropy);
-        return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
-    }
-    let new_rw = match make_recovery_wrap(&mut ThylaRng, subject, &new_entropy, &keypair) {
-        Some(r) => r,
-        None => {
-            wipe(&mut keypair);
-            wipe(&mut new_entropy);
-            return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
-        }
-    };
+    let mut entropy = [0u8; RECOVERY_ENTROPY_BYTES];
+    let drawn = t_getrandom(entropy.as_mut_ptr(), RECOVERY_ENTROPY_BYTES, 0) == RECOVERY_ENTROPY_BYTES as i64;
+    let wraps = if drawn { wraps_of(subject, passphrase, &entropy, &keypair) } else { None };
     wipe(&mut keypair);
+    let Some((passphrase_wrap, recovery_wrap)) = wraps else {
+        wipe(&mut entropy);
+        return Err(STATUS_INTERNAL_ERROR);
+    };
+    let recovery = Recovery {
+        user: user.map(|u| u.to_vec()),
+        opened: opened.to_bytes(),
+        passphrase_wrap,
+        recovery_wrap,
+    };
+    Ok((Box::new(recovery), entropy))
+}
 
-    let new_hybrid_blob = new_kw.to_bytes();
-    let new_recovery_blob = new_rw.to_bytes();
-
-    // Commit system-wrap (the passphrase reset) FIRST, then system-recovery-wrap
-    // (the phrase roll). Same crash-safety argument as the user path: both wraps
-    // hold the SAME keypair, so a crash between leaves the new passphrase live AND
-    // the OLD phrase still valid. The system wraps live at the chroot root; fd 0
-    // (STORAGE_ROOT_FD) is the root dir handle, on which create/rename/fsync are
-    // all valid (the same handle identity_persist fsyncs).
-    if !persist_wrap_swap(STORAGE_ROOT_FD, SYSTEM_WRAP_FILE, SYSTEM_WRAP_TMP, &new_hybrid_blob) {
-        wipe(&mut new_entropy);
-        return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
+// Write the passphrase's wrap, then the phrase's. Both hold the same keypair, so whichever a power
+// cut leaves old still opens it: after the first alone, the new passphrase and the old phrase do.
+unsafe fn recover_commit(handle: i64, r: Recovery) -> Result<(), u8> {
+    let user = r.user.as_deref();
+    if !may_recover(handle, user) {
+        return Err(STATUS_PERMISSION_DENIED);
     }
-    // Reflect the new passphrase wrap in the live static NOW so a subsequent
-    // ADMIN_ELEVATE (new passphrase) works without a reboot. KeypairWrap is a
-    // non-Drop POD (fixed arrays only), so overwriting via ptr::write leaks nothing.
-    core::ptr::write(core::ptr::addr_of_mut!(SYSTEM_KEYPAIR_WRAP), Some(new_kw));
-
-    if !persist_wrap_swap(STORAGE_ROOT_FD, SYSTEM_RECOVERY_FILE, SYSTEM_RECOVERY_TMP,
-                          &new_recovery_blob) {
-        // The passphrase reset committed; the phrase roll did not. The OLD phrase
-        // is still valid (system-recovery-wrap untouched) -> no lockout, but we did
-        // not produce a durable fresh phrase, so report error rather than hand back
-        // a phrase that is not on disk.
-        wipe(&mut new_entropy);
-        return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
+    // Only a wrap that was read, and is another one, says that another recovery came first.
+    if recovery_wrap(user)?.to_bytes() != r.opened {
+        return Err(STATUS_BAD_AUTH);
     }
-    // Reflect the rolled recovery wrap in the live static too.
-    core::ptr::write(core::ptr::addr_of_mut!(SYSTEM_RECOVERY_WRAP), Some(new_rw));
-
-    let _ = t_fsync(STORAGE_ROOT_FD, 0);
-
-    recover_fail_reset(subject);
-
-    // OK reply: phrase_len u16 LE + fresh_phrase.
-    let mut phrase_out = bip39_encode(&new_entropy);
-    wipe(&mut new_entropy);
-    let mut out: Vec<u8> = Vec::with_capacity(2 + phrase_out.len());
-    out.push((phrase_out.len() & 0xff) as u8);
-    out.push(((phrase_out.len() >> 8) & 0xff) as u8);
-    out.extend_from_slice(&phrase_out);
-    stage_response(response, STATUS_OK, &out);
-    wipe(&mut phrase_out);
-    wipe(&mut out);
+    let (dir, wrap_file, phrase_file, live) = match user {
+        Some(u) => (u, HYBRID, RECOVERY_FILE, user_states_find(u).map(|s| s.to_bytes())),
+        None => {
+            let live = (*core::ptr::addr_of!(SYSTEM_KEYPAIR_WRAP)).as_ref();
+            (&b""[..], SYSTEM_WRAP_FILE, SYSTEM_RECOVERY_FILE, live.map(|w| w.to_bytes()))
+        }
+    };
+    let unread = live.as_ref().map_or(Unread::Goes, |w| Unread::Is(w));
+    if !replace_file(dir, wrap_file, &r.passphrase_wrap.to_bytes(), unread) {
+        return Err(STATUS_INTERNAL_ERROR);
+    }
+    // The new passphrase opens the account from here on, without a restart.
+    match user {
+        Some(u) => {
+            unread_user_is_back(u);
+            user_states_update_wrap(u, &r.passphrase_wrap);
+        }
+        None => core::ptr::write(core::ptr::addr_of_mut!(SYSTEM_KEYPAIR_WRAP), Some(r.passphrase_wrap)),
+    }
+    if !replace_file(dir, phrase_file, &r.recovery_wrap.to_bytes(), Unread::Is(&r.opened)) {
+        return Err(STATUS_INTERNAL_ERROR);
+    }
+    if user.is_none() {
+        core::ptr::write(core::ptr::addr_of_mut!(SYSTEM_RECOVERY_WRAP), Some(r.recovery_wrap));
+    }
+    Ok(())
 }
 
 // handle_resolve_id — RESOLVE_ID verb (verb_id=11; UNGATED). The getpwuid
@@ -3128,8 +3153,7 @@ unsafe fn handle_clearance_activate(handle: i64, payload: &[u8], response: &mut 
 // (SYS_SRV_PEER)"): the implementation resolved the principal from the token
 // and used SYS_SRV_PEER only for the grant target, which left the documented
 // actor -- an ordinary program a logged-in user runs -- with no way through at
-// all. It could not AUTH (handle_auth refuses while any session is bound, see
-// the note there) and so could never obtain a token to present. #139: every
+// all. It has no credential to AUTH with, and so no token to present. #139: every
 // user-launched GL program was structurally unable to acquire CAP_JIT.
 //
 // The Plan 9 factotum shape: the agent holds the secret; the client is
@@ -3915,6 +3939,7 @@ fn caps_names(caps: u64, out: &mut Vec<&'static [u8]>) {
         (T_CAP_DEBUG, b"CAP_DEBUG"),
         (T_CAP_JIT, b"CAP_JIT"),
         (T_CAP_POST_SERVICE, b"CAP_POST_SERVICE"),
+        (T_CAP_POWER, b"CAP_POWER"),
         (T_CAP_AUDIO_GRAPH, b"CAP_AUDIO_GRAPH"),
     ];
     let mut rest = caps;
@@ -3961,9 +3986,12 @@ unsafe fn conn_reply_parked(conn: &mut Conn) {
     conn.out_buf.resize(cap, 0);
     let len = p9::build_rread(&mut conn.out_buf, pr.tag, &tmp[..n]).unwrap_or(0);
     wipe(&mut tmp[..n]);
-    if len == 0 {
-        return;
-    }
+    let _ = conn_send(conn, len);
+}
+
+// Write the Rmsg that is the first `len` bytes of out_buf, and wipe it: a reply carries a
+// token, a DEK or a recovery phrase. false when it did not go out whole.
+unsafe fn conn_send(conn: &mut Conn, len: usize) -> bool {
     let mut sent = 0usize;
     while sent < len {
         let w = t_write(conn.handle, conn.out_buf.as_ptr().add(sent), len - sent);
@@ -3972,6 +4000,8 @@ unsafe fn conn_reply_parked(conn: &mut Conn) {
         }
         sent += w as usize;
     }
+    wipe(&mut conn.out_buf);
+    sent >= len
 }
 
 unsafe fn episode_end() {
@@ -4535,10 +4565,10 @@ struct Conn {
     fids: [Option<FidEntry>; MAX_FIDS_PER_CONN],
 
     // I/O buffers.
-    in_buf: Vec<u8>,         // accumulated incoming Tmsg bytes
+    in_buf: Secret,          // accumulated incoming Tmsg bytes
     out_buf: Vec<u8>,        // assembled outgoing Rmsg (size-bound by msize)
     // ctl-fid request/response staging:
-    pending_request: Vec<u8>, // Twrite-payload accumulator (decoded to a verb frame)
+    pending_request: Secret, // Twrite-payload accumulator (decoded to a verb frame)
     pending_response: Vec<u8>,
     pending_response_off: usize,
     // F3 close (P5-corvus-srv-impl audit): when set, the conn is torn
@@ -4557,6 +4587,8 @@ struct Conn {
     // reply, a Tflush of the parked tag, a Tversion reset, and close.
     awaiting_deferred: bool,
     parked_read: Option<ParkedRead>,
+    // A recovery between its two steps. It goes with the connection, and nothing was written then.
+    recovery: Option<Box<Recovery>>,
 }
 
 #[derive(Copy, Clone)]
@@ -4574,14 +4606,15 @@ impl Conn {
             version_done: false,
             msize: SERVER_MSIZE,
             fids: [None; MAX_FIDS_PER_CONN],
-            in_buf: Vec::with_capacity(SERVER_MSIZE_USIZE),
+            in_buf: Secret::with_room(SERVER_MSIZE_USIZE),
             out_buf: Vec::with_capacity(SERVER_MSIZE_USIZE),
-            pending_request: Vec::with_capacity(REQ_HDR_LEN + MAX_PAYLOAD_LEN),
+            pending_request: Secret::with_room(2 * (REQ_HDR_LEN + MAX_PAYLOAD_LEN)),
             pending_response: Vec::with_capacity(MAX_RESPONSE_FRAME),
             pending_response_off: 0,
             tear_down_after_drain: false,
             awaiting_deferred: false,
             parked_read: None,
+            recovery: None,
         }
     }
 
@@ -4626,9 +4659,8 @@ impl Conn {
         for slot in self.fids.iter_mut() {
             *slot = None;
         }
-        // Scrub before clear (RW-6 R2-F3/SA-5): pending_request may hold a passphrase
-        // frame, pending_response a token/DEK; clear() alone leaves them in capacity.
-        wipe(&mut self.pending_request);
+        // pending_response may hold a token or a DEK; a Vec's clear() leaves them in its
+        // capacity, so it is wiped first. A Secret wipes itself.
         self.pending_request.clear();
         wipe(&mut self.pending_response);
         self.pending_response.clear();
@@ -4637,7 +4669,11 @@ impl Conn {
         // IM-3: a reset abandons a parked read and the request it waited on.
         self.awaiting_deferred = false;
         self.parked_read = None;
-        unsafe { imperium_pending_cancel_if_conn(self.conn_id) };
+        self.recovery = None;
+        unsafe {
+            imperium_pending_cancel_if_conn(self.conn_id);
+            founding_forget(self.conn_id);
+        }
     }
 }
 
@@ -4731,6 +4767,9 @@ unsafe fn try_dispatch_verb(conn: &mut Conn) {
         let conn_id = conn.conn_id;
 
         match verb_id {
+            VERB_FOUND => handle_found(conn_handle, conn_id, &payload_owned,
+                                       &mut conn.pending_response),
+            _ if UNFOUNDED => stage_response(&mut conn.pending_response, STATUS_UNFOUNDED, &[]),
             VERB_AUTH => handle_auth(conn_handle, conn_id, &payload_owned, &mut conn.pending_response),
             VERB_SESSION_CLOSE => handle_session_close(conn_id, &payload_owned,
                                                        &mut conn.pending_response),
@@ -4739,7 +4778,7 @@ unsafe fn try_dispatch_verb(conn: &mut Conn) {
                                                    &mut conn.pending_response),
             VERB_ADMIN_ELEVATE => handle_admin_elevate(conn_handle, &payload_owned,
                                                        &mut conn.pending_response),
-            VERB_RECOVER => handle_recover(conn_handle, &payload_owned,
+            VERB_RECOVER => handle_recover(conn_handle, &mut conn.recovery, &payload_owned,
                                            &mut conn.pending_response),
             VERB_WRAP => handle_wrap(&payload_owned, &mut conn.pending_response),
             VERB_RESOLVE_ID => handle_resolve_id(&payload_owned, &mut conn.pending_response),
@@ -4773,7 +4812,7 @@ unsafe fn try_dispatch_verb(conn: &mut Conn) {
 
         // Drain the consumed frame from pending_request.
         let consumed = REQ_HDR_LEN + payload_len;
-        conn.pending_request.drain(..consumed);
+        conn.pending_request.drop_front(consumed);
 
         // Process at most one frame per Twrite at v1.0 (strict request-
         // response; a queued second request before the first response
@@ -5029,7 +5068,9 @@ fn dispatch_tread(conn: &mut Conn, tmsg: &[u8], tag: u16) -> Result<usize, ()> {
     let count_cap = (args.count as usize).min(cap_msize);
     let mut tmp = [0u8; SERVER_MSIZE_USIZE];
     let n = drain_response(conn, &mut tmp[..count_cap], count_cap);
-    p9::build_rread(&mut conn.out_buf, tag, &tmp[..n])
+    let built = p9::build_rread(&mut conn.out_buf, tag, &tmp[..n]);
+    wipe(&mut tmp[..n]);
+    built
 }
 
 unsafe fn dispatch_twrite(conn: &mut Conn, tmsg: &[u8], tag: u16) -> Result<usize, ()> {
@@ -5060,13 +5101,10 @@ unsafe fn dispatch_twrite(conn: &mut Conn, tmsg: &[u8], tag: u16) -> Result<usiz
     // accumulator (drop the garbage) so a subsequent well-formed
     // Twrite can recover; without the reset the conn was wedged on
     // every future Twrite.
-    if conn.pending_request.len() + args.data.len()
-        > 2 * (REQ_HDR_LEN + MAX_PAYLOAD_LEN)
-    {
+    if !conn.pending_request.push(args.data) {
         conn.pending_request.clear();
         return Ok(p9::build_rlerror(&mut conn.out_buf, tag, p9::E_INVAL)?);
     }
-    conn.pending_request.extend_from_slice(args.data);
     let accepted = args.data.len() as u32;
     try_dispatch_verb(conn);
     p9::build_rwrite(&mut conn.out_buf, tag, accepted)
@@ -5114,27 +5152,17 @@ fn dispatch_tclunk(conn: &mut Conn, tmsg: &[u8], tag: u16) -> Result<usize, ()> 
 unsafe fn service_conn(conn: &mut Conn) -> Result<bool, ()> {
     // Read whatever's currently available into in_buf. A single t_read
     // returns up to 4 KiB at v1.0 (kernel SYS_RW_MAX).
-    let cur_len = conn.in_buf.len();
-    let need = SERVER_MSIZE_USIZE - cur_len;
-    if need == 0 {
+    if conn.in_buf.room() == 0 {
         // Buffer is full; one Tmsg must fit. Try to parse without
         // reading more — if parse-and-dispatch consumes bytes, in_buf
         // shrinks and the next iteration reads.
     } else {
-        conn.in_buf.resize(cur_len + need, 0);
-        let n = t_read(
-            conn.handle,
-            conn.in_buf.as_mut_ptr().add(cur_len),
-            need,
-        );
-        if n < 0 {
-            return Ok(false);
-        }
-        let n = n as usize;
-        conn.in_buf.truncate(cur_len + n);
-        if n == 0 {
-            // EOF — conn closed by peer.
-            return Ok(false);
+        let handle = conn.handle;
+        let read = |at: &mut [u8]| usize::try_from(t_read(handle, at.as_mut_ptr(), at.len())).ok();
+        match conn.in_buf.fill(read) {
+            // An error, or EOF: the peer closed the conn.
+            None | Some(0) => return Ok(false),
+            Some(_) => {}
         }
     }
 
@@ -5156,36 +5184,22 @@ unsafe fn service_conn(conn: &mut Conn) -> Result<bool, ()> {
             return Ok(true);
         }
 
-        // Process one Tmsg.
-        let tmsg_bytes: Vec<u8> = conn.in_buf[..size].to_vec();
-        let rmsg_len = match dispatch_one(conn, &tmsg_bytes) {
+        // Process one Tmsg. It is not copied: in_buf is set aside meanwhile, and nothing that
+        // is dispatched looks at it.
+        let in_buf = core::mem::replace(&mut conn.in_buf, Secret::with_room(0));
+        let rmsg_len = dispatch_one(conn, &in_buf[..size]);
+        conn.in_buf = in_buf;
+        // A Twrite carries the verb's payload, a passphrase among them.
+        conn.in_buf.drop_front(size);
+        let rmsg_len = match rmsg_len {
             None => return Ok(false),
             Some(n) => n,
         };
         // Write the Rmsg -- none for a parked Tread (IM-3), whose reply goes
         // out later from conn_reply_parked.
-        if rmsg_len > 0 {
-            let rmsg_bytes: Vec<u8> = conn.out_buf[..rmsg_len].to_vec();
-            let mut sent: usize = 0;
-            while sent < rmsg_bytes.len() {
-                let n = t_write(
-                    conn.handle,
-                    rmsg_bytes.as_ptr().add(sent),
-                    rmsg_bytes.len() - sent,
-                );
-                if n <= 0 {
-                    return Ok(false);
-                }
-                sent += n as usize;
-            }
+        if !conn_send(conn, rmsg_len) {
+            return Ok(false);
         }
-
-        // Scrub then remove the consumed Tmsg: a Twrite frame carries the verb payload
-        // (an AUTH/RECOVER passphrase) and drain leaves the consumed prefix in the Vec's
-        // capacity otherwise (RW-6 R2-F3/SA-5). payload_owned is wiped at dispatch; this
-        // closes the raw inbound copy.
-        wipe(&mut conn.in_buf[..size]);
-        conn.in_buf.drain(..size);
 
         // F3 close (P5-corvus-srv-impl audit): the conn is in fail-stop
         // state — try_dispatch_verb staged a Q11 (or oversize-payload)
@@ -5238,12 +5252,19 @@ unsafe fn srv_server_loop(listener: i64, notes: &Notes) -> i64 {
         }
 
         // IM-3: a pending imperium request bounds the wait at its expiry.
-        let timeout_ms = imperium_pending_remaining_ms().unwrap_or(-1);
+        // A file whose old content is not back bounds it at the next try.
+        let owed_ms = owed().wait_ms(monotonic_ns() / 1_000_000);
+        let timeout_ms = [imperium_pending_remaining_ms(), owed_ms.map(|ms| ms as i32)]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(-1);
         let rc = t_poll(pollfds.as_mut_ptr(), nfds, timeout_ms);
         if rc < 0 {
             t_putstr("corvus: t_poll failed\n");
             return -1;
         }
+        owed().retry(&mut Here);
 
         // IM-3: the `sak` note is handled AFTER the connections below, so a
         // request whose Twrite and the operator's BREAK land in the same poll
@@ -5356,9 +5377,9 @@ unsafe fn close_conn(conns: &mut Vec<Conn>, idx: usize) {
     let conn = &mut conns[idx];
     // Wipe per-conn buffers (request/response carry secrets — verb
     // payloads + token + DEK envelopes).
-    wipe(&mut conn.in_buf);
+    conn.in_buf.clear();
     wipe(&mut conn.out_buf);
-    wipe(&mut conn.pending_request);
+    conn.pending_request.clear();
     wipe(&mut conn.pending_response);
     // Retire exactly this connection's AUTH record. A borrowed token and
     // another user's connection are independent of this lifetime.
@@ -5366,6 +5387,7 @@ unsafe fn close_conn(conns: &mut Vec<Conn>, idx: usize) {
     // IM-3: a requester that left takes its pending request with it (a later
     // SAK must find nothing pending); its parked read dies with the conn.
     imperium_pending_cancel_if_conn(conn.conn_id);
+    founding_forget(conn.conn_id);
     let _ = t_close(conn.handle);
     conns.remove(idx);
 }
@@ -5402,32 +5424,24 @@ fn step_fail(step: u8, rc: i64) -> ! {
 // WITHIN the capability and that a path which exists ABOVE it (the
 // Stratum-root sentinel `/thylacine-version`) is unreachable -- i.e. the
 // chroot actually confines. Idempotent across reboots: on a persistent
-// pool the probe file survives, so a failed create (EEXIST) falls through
-// to read-verify the persisted content (which also proves persistence).
+// pool the probe file survives and is only read (which also proves
+// persistence); one that is absent, or that a power cut left without its
+// bytes, is written.
 unsafe fn corvus_cap_smoke() -> bool {
-    let name = b"cap-smoke";
+    let name = CAP_SMOKE.real;
     let payload = b"corvus-cap-v1";
 
-    let cf = t_walk_create(T_WALK_OPEN_FROM_ROOT, name.as_ptr(), name.len(), T_OWRITE, 0o600);
-    if cf >= 0 {
-        let w = t_write(cf, payload.as_ptr(), payload.len());
-        let _ = t_fsync(cf, 0);
-        let _ = t_close(cf);
-        if w != payload.len() as i64 {
+    let holds = || {
+        let rf = t_walk_open(T_WALK_OPEN_FROM_ROOT, name.as_ptr(), name.len(), T_OREAD);
+        if rf < 0 {
             return false;
         }
-    }
-    // else: the probe file already exists from a prior boot -- the
-    // capability persisted; fall through to read-verify it.
-
-    let rf = t_walk_open(T_WALK_OPEN_FROM_ROOT, name.as_ptr(), name.len(), T_OREAD);
-    if rf < 0 {
-        return false;
-    }
-    let mut buf = [0u8; 16];
-    let r = t_read(rf, buf.as_mut_ptr(), buf.len());
-    let _ = t_close(rf);
-    if r != payload.len() as i64 || buf[..payload.len()] != payload[..] {
+        let mut buf = [0u8; 16];
+        let r = t_read(rf, buf.as_mut_ptr(), buf.len());
+        let _ = t_close(rf);
+        r == payload.len() as i64 && buf[..payload.len()] == payload[..]
+    };
+    if !holds() && !(replace_file(b"", CAP_SMOKE, payload, Unread::Goes) && holds()) {
         return false;
     }
 
@@ -5485,7 +5499,6 @@ pub extern "C" fn rs_main() -> i64 {
         dataset_owners_init();
         groups_init();
         clearance_init();
-        recover_fails_init();
         imperium_init();
     }
 
@@ -5530,10 +5543,20 @@ pub extern "C" fn rs_main() -> i64 {
     // A-5c-b: load the host-baked system identity (system-wrap + system-recovery-wrap)
     // from the chrooted storage cap. Fail-closed -- absent/corrupt means a broken bake
     // or tampering, and corvus cannot authorize ADMIN_ELEVATE / RECOVER(system) without
-    // it (no byte-compare fallback survives). The wraps are always host-baked into the
-    // pool, so absence is a real fault, not a fresh-install case.
+    // it (no byte-compare fallback survives). The wraps are host-baked into the pool or
+    // made by the founding, so absence is a real fault: a system without an owner says so
+    // with its mark, and then nothing that lies there is loaded.
     unsafe {
-        if system_identity_load() {
+        UNFOUNDED = match mark_is_there(UNFOUNDED_MARK) {
+            Some(there) => there,
+            None => {
+                t_putstr("corvus: FATAL cannot tell whether this system has an owner (its mark is unreadable)\n");
+                return 1;
+            }
+        };
+        if UNFOUNDED {
+            t_putstr("corvus: the system has no owner yet; serving FOUND alone\n");
+        } else if system_identity_load() {
             t_putstr("corvus: system identity loaded (system-wrap + recovery)\n");
         } else {
             t_putstr("corvus: FATAL system identity load failed (missing/corrupt system-wrap)\n");
@@ -5545,8 +5568,8 @@ pub extern "C" fn rs_main() -> i64 {
     // chrooted storage cap. Fail-closed -- a present-but-corrupt identity.db
     // aborts boot rather than silently re-bootstrapping a free first user.
     unsafe {
-        if !identity_load() {
-            t_putstr("corvus: FATAL identity.db load failed (corrupt/unreadable)\n");
+        if !UNFOUNDED && !identity_load() {
+            t_putstr("corvus: FATAL identity.db load failed (corrupt/unreadable, or gone from a system with an owner)\n");
             return 1;
         }
     }
@@ -5555,7 +5578,7 @@ pub extern "C" fn rs_main() -> i64 {
     // resolution must be live). Fail-closed -- a present-but-corrupt clearance.db
     // aborts boot rather than silently dropping eligibility records.
     unsafe {
-        if !clearance_load() {
+        if !UNFOUNDED && !clearance_load() {
             t_putstr("corvus: FATAL clearance.db load failed (corrupt/unreadable)\n");
             return 1;
         }

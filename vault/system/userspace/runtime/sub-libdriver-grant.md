@@ -16,7 +16,7 @@ hazards: []
 abis: []
 design: ["docs/MENAGERIE.md section 6"]
 created: 2026-08-03
-updated: 2026-12-15
+updated: 2026-12-25
 area: userspace
 ---
 ## A refused probe (2026-12-15; COMPOSITOR-SUPERVISION.md section 3)
@@ -117,8 +117,9 @@ implicit `CAP_HW_CREATE`: `caps = ["csprng"]`. This is the one axis that is NOT 
 device resource and NOT a pure decline — it asks the warden to confer authority —
 so its safety rests elsewhere than the intersection's "node supplies the values"
 property. Two things bound it. The vocabulary is **closed**: `Cap` is an enum
-(`Cap::Csprng` = `CAP_CSPRNG_READ`, for a driver that mints unguessable tokens —
-tapestryd's placement claims), `Cap::parse` returns `None` for any unknown name,
+(`Csprng` = `CAP_CSPRNG_READ`, for a driver that mints unguessable tokens, tapestryd's
+placement claims; `Power` = `CAP_POWER` and `TcbDial` = `CAP_TCB_DIAL`, for the power
+button's driver, [[sub-shutdown]]), `Cap::parse` returns `None` for any unknown name,
 and the parser fails closed on it, so a typo can neither widen nor silently narrow
 a driver. And the grant stays monotone under I-2: the warden maps each name to its
 `T_CAP_*` bit at spawn and **must hold the bit itself** to pass it down — this
@@ -128,6 +129,15 @@ are an exact inverse pair, so `to_text` round-trips the field; a name repeated
 within the list, or a repeated `caps` key in the block, is a parse error (fail
 closed on both). See [[sub-warden]] for the name→bit resolution and the I-2 chain.
 
+### Which standing drivers are kept
+
+`serves = "none"` says that the driver posts no service. Two questions are asked of a manifest
+in one place each: `serves_a_name`, by which the warden gives the right to post, and `is_kept`:
+persistent, a restart policy other than `never`, and either no name or `clients = reopen`. That
+word (`reopen`; the default is `lost`) says that whoever mounted the name opens it again. Any
+other driver with a name is not kept, because what its clients hold died with the incarnation
+that ended.
+
 ### The two consumers deliberately disagree by exactly one page
 
 `to_allowance` does not copy the grant's windows verbatim. It runs each through
@@ -135,7 +145,8 @@ closed on both). See [[sub-warden]] for the name→bit resolution and the I-2 ch
 *page-sized* create against the allowance, and a sub-page device register — a
 virtio-mmio slot is 0x200 bytes — is only reachable by mapping its whole page.
 The descriptor keeps the exact sub-page window, so the driver still learns its
-precise slot address; only the allowance is rounded out.
+precise slot address; only the allowance is rounded out. `map_mmio` rounds the same way: a
+window that starts inside a page is found that far into the mapping.
 
 **This is the one sanctioned widening in the framework**, and it is also the
 clearest proof of the point made under Invariants enforced: if the kernel
@@ -161,9 +172,9 @@ somewhere real.
 ## Data structures
 
 - **`Manifest`** — name, `abi`, `binds`, `Needs`, `serves`, `restart`,
-  `lifecycle`, `gather`, `caps` (a `Vec<Cap>`, empty by default), and an optional
+  `lifecycle`, `gather`, `reopen`, `caps` (a `Vec<Cap>`, empty by default), and an optional
   `sig` carried verbatim.
-- **`Cap`** — the closed fork-grantable-capability vocabulary (`Csprng` today);
+- **`Cap`** — the closed fork-grantable-capability vocabulary (`Csprng`, `Power`, `TcbDial`);
   named not numbered, resolved to a `T_CAP_*` bit by the warden.
 - **`Needs`** — four `Copy` enums, one per axis. `Needs::NONE` is the default.
 - **`NodeResources`** — what a node physically exposes: compatibles, `reg`

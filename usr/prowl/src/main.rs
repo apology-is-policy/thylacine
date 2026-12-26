@@ -32,7 +32,7 @@ use libthyla_rs::io::{Read, Write};
 use libthyla_rs::poll::PollTimeout;
 use libthyla_rs::procs;
 use libthyla_rs::time::Instant;
-use libthyla_rs::{env, t_putstr};
+use libthyla_rs::{env, eprintln};
 
 use kaua::event::{Event, KeyCode, KeyEvent};
 use kaua::rect::Rect;
@@ -218,7 +218,7 @@ pub extern "C" fn rs_main() -> i64 {
     let mut app = App::new(sort);
     app.ncpus = sample::parse_ncpus(&read_ctl_file("/ctl/sched"));
 
-    // Measure the real console (CPR round-trip); fall back to 80x24.
+    // The terminal's size: its file, else a CPR round-trip; 80x24 when nobody answers.
     let probe = kaua::query::terminal_size(SIZE_QUERY_TIMEOUT_MS);
     let (cols, rows) = probe
         .size
@@ -228,12 +228,13 @@ pub extern "C" fn rs_main() -> i64 {
     let mut term = match Terminal::enter(Rect::new(0, 0, cols, rows)) {
         Ok(t) => t,
         Err(_) => {
-            t_putstr("prowl: cannot acquire the console screen\n");
+            eprintln!("prowl: cannot acquire the console screen");
             return 1;
         }
     };
     // Replay any keystroke typed during the launch probe (kaua::query #117-F2).
     let mut src = PollSource::with_probe(probe);
+    src.follow_size((cols, rows));
 
     let code = run(&mut term, &mut src, &mut app);
     // Explicit restore (Drop also runs it; both idempotent). ut re-cooks the
@@ -271,16 +272,14 @@ fn run(term: &mut Terminal, src: &mut PollSource, app: &mut App) -> i32 {
                     Action::Redraw => dirty = true,
                     Action::None => {}
                 },
-                // A late CPR the launch probe missed (slow HVF serial): resize
-                // to the real console. There is no winsize signal over UART, so
-                // this is the only live-resize path (mirrors nora).
+                // The terminal was resized, or its answer to the launch probe came
+                // late (a slow serial line). An equal size is a whole repaint too:
+                // the terminal may have been smaller in between, and cut rows off.
                 Event::Resize(c, r) => {
                     let c = c.clamp(MIN_DIM, MAX_DIM);
                     let r = r.clamp(MIN_DIM, MAX_DIM);
-                    if (c, r) != (term.area().width, term.area().height) {
-                        term.resize(Rect::new(0, 0, c, r));
-                        dirty = true;
-                    }
+                    term.resize(Rect::new(0, 0, c, r));
+                    dirty = true;
                 }
                 _ => {}
             }

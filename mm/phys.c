@@ -368,8 +368,21 @@ u32 capacity_pool_unpark_all_for_test(void) {
 }
 #endif // KERNEL_TESTS
 
-static capacity_reclaim_fn g_capacity_reclaim;
-void capacity_set_reclaim(capacity_reclaim_fn fn) { g_capacity_reclaim = fn; }
+#define CAPACITY_RECLAIM_MAX 2
+static capacity_reclaim_fn g_capacity_reclaim[CAPACITY_RECLAIM_MAX];
+void capacity_set_reclaim(capacity_reclaim_fn fn) {
+    for (unsigned i = 0; i < CAPACITY_RECLAIM_MAX; i++) {
+        if (!g_capacity_reclaim[i]) { g_capacity_reclaim[i] = fn; return; }
+    }
+    extinction("capacity_set_reclaim: no room for another");
+}
+
+static u32 capacity_reclaim(u32 want) {
+    u32 got = 0;
+    for (unsigned i = 0; i < CAPACITY_RECLAIM_MAX && got < want && g_capacity_reclaim[i]; i++)
+        got += g_capacity_reclaim[i](want - got);
+    return got;
+}
 
 // ---------------------------------------------------------------------------
 // Public alloc / free API.
@@ -381,6 +394,10 @@ struct page *alloc_pages(unsigned order, unsigned flags) {
         // Magazine miss (or order isn't magazine-managed). Buddy direct.
         p = buddy_alloc(&g_zone0, order);
     }
+    // What the CPUs keep parked is free memory, up to 32 MiB each in 2 MiB blocks, and no use
+    // to another order until the buddy has it: only a caller that can do without is refused
+    // before that.
+    if (!p && order <= MAX_ORDER && !(flags & KP_NOWAIT)) p = mag_alloc_last(order);
     if (!p) return NULL;
 
     if (flags & KP_ZERO) {
@@ -407,12 +424,12 @@ struct page *alloc_pages(unsigned order, unsigned flags) {
 }
 
 // What a refused charge of `n` is short by: the pages that have to leave the
-// pool for it to land. An exempt overshoot (the TCB charged past the size) is
-// folded into the one request, so the reclaim scans its cache once per
-// allocation rather than once per page of the overshoot, each scan under the
-// faulter's address-space lock (B-1a' audit F19). Never 0: the charge was
-// refused, so at least one page is wanted; the read can race a return that
-// already made room, in which case the retry simply lands.
+// pool for it to land, an exempt overshoot (the TCB charged past the size)
+// among them. The reclaim is asked for all of it, so that a step does as much
+// as its bound allows and scans its cache once for that, not once per page
+// (B-1a' audit F19). Never 0: the charge was refused, so at least one page is
+// wanted; the read can race a return that already made room, in which case the
+// retry simply lands.
 static u32 pool_shortfall(u32 n) {
     u64 cur  = __atomic_load_n(&g_user_pool_charged, __ATOMIC_RELAXED);
     u64 pool = g_user_pool_pages;
@@ -421,12 +438,12 @@ static u32 pool_shortfall(u32 n) {
 }
 
 // A refusal is first an offer to reclaim what the machine can spare (an idle
-// image's pages), asked for the whole shortfall at once; the charge is asked
-// again until it lands or nothing is left to reclaim. An exempt charge never
+// image's pages, then cached ones); the charge is asked again until it lands
+// or nothing is left to reclaim. An exempt charge never
 // refuses, so the TCB never reclaims and never waits on it.
 bool capacity_charge(u32 npages, bool exempt) {
     while (!pool_charge(npages, exempt)) {
-        if (!g_capacity_reclaim || g_capacity_reclaim(pool_shortfall(npages)) == 0) return false;
+        if (capacity_reclaim(pool_shortfall(npages)) == 0) return false;
     }
     return true;
 }
@@ -435,15 +452,11 @@ void capacity_uncharge(u32 npages) {
     pool_uncharge(npages);
 }
 
-struct page *alloc_user_pages(unsigned order, unsigned flags, bool exempt) {
-    return alloc_user_pages_for(account_current(), order, flags, exempt);
-}
-
-struct page *alloc_user_pages_for(struct MemoryAccount *sponsor, unsigned order,
-                                  unsigned flags, bool exempt) {
+static struct page *user_block(struct MemoryAccount *sponsor, unsigned order,
+                               unsigned flags, bool exempt, bool reclaim) {
     if (order > MAX_ORDER) return NULL;
     u32 n = 1u << order;
-    if (!capacity_charge(n, exempt)) return NULL;
+    if (!(reclaim ? capacity_charge(n, exempt) : pool_charge(n, exempt))) return NULL;
     struct page *p = alloc_pages(order, flags);
     if (!p) { pool_uncharge(n); return NULL; }
     // The tag rides the block's HEAD page: the descriptor the buddy keys
@@ -451,6 +464,36 @@ struct page *alloc_user_pages_for(struct MemoryAccount *sponsor, unsigned order,
     p->flags |= PG_USER;
     account_sponsor_block(p, sponsor);
     return p;
+}
+
+struct page *alloc_user_pages_for(struct MemoryAccount *sponsor, unsigned order,
+                                  unsigned flags, bool exempt) {
+    return user_block(sponsor, order, flags, exempt, true);
+}
+
+struct page *alloc_user_pages(unsigned order, unsigned flags, bool exempt) {
+    return alloc_user_pages_for(account_current(), order, flags, exempt);
+}
+
+struct page *alloc_user_pages_spare(unsigned order, unsigned flags) {
+    return user_block(account_current(), order, flags | KP_NOWAIT, false, false);
+}
+
+static unsigned bytes_order(size_t bytes) {
+    unsigned order = 0;
+    while (((size_t)PAGE_SIZE << order) < bytes) order++;
+    return order;
+}
+
+void *alloc_user_bytes(size_t bytes, unsigned flags, bool spare, bool exempt) {
+    unsigned order = bytes_order(bytes);
+    struct page *pg = spare ? alloc_user_pages_spare(order, flags)
+                            : alloc_user_pages(order, flags, exempt);
+    return pg ? pa_to_kva(page_to_pa(pg)) : NULL;
+}
+
+void free_user_bytes(void *at, size_t bytes) {
+    if (at) free_pages(pa_to_page(kva_to_pa(at)), bytes_order(bytes));
 }
 
 void free_pages(struct page *p, unsigned order) {

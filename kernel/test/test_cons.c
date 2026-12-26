@@ -557,6 +557,146 @@ void test_cons_serial_silent_sak_restores(void) {
     TEST_ASSERT(cleared, "F2: SAK cleared serial_silent -- trusted serial path restored");
 }
 
+// More than the console's TX ring holds.
+#define TXW_FILL_MAX 9216u
+static u8 g_txw_fill[TXW_FILL_MAX];
+
+// What one write brought to each of the two media.
+struct media { u32 serial, screen; };
+static struct media media_of(long (*put)(const void *, long), const char *s, long n, long *wrote) {
+    u8 cap[16];
+    struct media m;
+    u32 before = cons_test_drain_count();
+    cons_test_echo_capture(true);
+    *wrote = put(s, n);
+    m.serial = cons_test_echo_captured(cap, sizeof cap);
+    m.screen = cons_test_drain_count() - before;
+    cons_test_echo_capture(false);
+    return m;
+}
+static bool media_are(struct media m, u32 serial, u32 screen) {
+    return m.serial == serial && m.screen == screen;
+}
+
+// Vote M134: the log and the screen. With `logserial 1` what comes through cons_log_write
+// goes to the serial line alone, also when that is silenced for everybody else; what a
+// program writes to the console stays where it was. The word ends with the renderer.
+void test_cons_log_off_the_screen(void) {
+    enum { PLAIN, APART, OTHERS, QUIET, OTHERS_QUIET, COOKED, OTHERS_RAW, GONE, BACK, NEXT, N };
+    struct media m[N];
+    long w[N];
+    cons_test_reset();
+    int opened = cons_drain_open();
+
+    m[PLAIN] = media_of(cons_log_write, "HELLO", 5, &w[PLAIN]);
+    long set = cons_set_mode_cmd("logserial 1", 11, false);
+    bool is_set = cons_test_log_serial(), still_loud = !cons_test_serial_silent();
+    m[APART]  = media_of(cons_log_write, "HELLO", 5, &w[APART]);
+    m[OTHERS] = media_of(cons_output_write, "HELLO", 5, &w[OTHERS]);
+    (void)cons_set_mode_cmd("serialsilent 1", 14, false);
+    m[QUIET]        = media_of(cons_log_write, "HELLO", 5, &w[QUIET]);
+    m[OTHERS_QUIET] = media_of(cons_output_write, "HELLO", 5, &w[OTHERS_QUIET]);
+    // The log's line ends are its own: the modes are those of whoever has the screen.
+    cons_test_set_termios(0u);
+    m[COOKED]     = media_of(cons_log_write, "HI\n", 3, &w[COOKED]);
+    m[OTHERS_RAW] = media_of(cons_output_write, "HI\n", 3, &w[OTHERS_RAW]);
+
+    long two = cons_set_mode_cmd("logserial 2", 11, false);
+    long run_on = cons_set_mode_cmd("logserial0", 10, false);
+    long both = cons_set_mode_cmd("logserial 0 serialsilent 3", 26, false);
+    bool kept = cons_test_log_serial();
+    long off = cons_set_mode_cmd("logserial 0", 11, false);
+    m[GONE] = media_of(cons_log_write, "HELLO", 5, &w[GONE]);
+
+    // A renderer says it before it opens the drain, so no line comes between.
+    cons_drain_close();
+    (void)cons_set_mode_cmd("logserial 1", 11, false);
+    int again = cons_drain_open();
+    m[BACK] = media_of(cons_log_write, "HELLO", 5, &w[BACK]);
+    cons_drain_close();
+    bool ended = !cons_test_log_serial();
+    int next = cons_drain_open();
+    m[NEXT] = media_of(cons_log_write, "HELLO", 5, &w[NEXT]);
+    cons_drain_close();
+    cons_test_reset();
+    cons_settle_mgr();
+
+    TEST_ASSERT(opened == 0 && again == 0 && next == 0, "the drain opens each time");
+    TEST_ASSERT(media_are(m[PLAIN], 5, 5), "unasked, the log goes to both");
+    TEST_EXPECT_EQ(set, 11L, "a renderer's consctl takes the verb");
+    TEST_ASSERT(is_set && still_loud, "it sets the one flag and not the other");
+    TEST_ASSERT(media_are(m[APART], 5, 0), "asked, the log is on the serial line and not on the screen");
+    TEST_ASSERT(media_are(m[OTHERS], 5, 5), "what a program writes to the console goes to both");
+    TEST_ASSERT(media_are(m[QUIET], 5, 0), "the log reaches a silenced serial line");
+    TEST_ASSERT(media_are(m[OTHERS_QUIET], 0, 5), "and nothing else does");
+    TEST_ASSERT(media_are(m[COOKED], 4, 0), "the log ends its lines whatever the modes are");
+    TEST_ASSERT(media_are(m[OTHERS_RAW], 0, 3), "the screen has the modes");
+    TEST_ASSERT(two == -1 && run_on == -1 && both == -1 && kept, "a malformed word changes nothing");
+    TEST_EXPECT_EQ(off, 11L, "the verb takes 0");
+    TEST_ASSERT(media_are(m[GONE], 0, 5), "then the log is as any other output");
+    TEST_ASSERT(media_are(m[BACK], 5, 0), "said before the drain opens, it holds from the first line");
+    TEST_ASSERT(ended && media_are(m[NEXT], 5, 5), "it ends with the renderer that said it");
+    TEST_ASSERT(w[APART] == 5 && w[QUIET] == 5 && w[COOKED] == 3, "each write is reported whole");
+}
+
+// Whoever carries a shutdown through speaks to the person in front of the screen
+// (docs/POWER-DESIGN.md section 5): with line ends of its own, on both media, and whole on
+// the screen though nobody takes from the serial line. The rest of the log stays off it.
+void test_cons_log_of_the_keeper(void) {
+    enum { SESSIONS, CLOSING, KEEPER, COOKED, UNSILENCED, STALLED, AFTER, N };
+    struct media m[N];
+    long w[N];
+    struct Proc *p = current_thread()->proc;
+    const u32 cap = cons_test_tx_ring_capacity();
+    cons_test_reset();
+    int opened = cons_drain_open();
+    (void)cons_set_mode_cmd("logserial 1 serialsilent 1", 26, false);
+    m[SESSIONS] = media_of(cons_log_write, "HELLO", 5, &w[SESSIONS]);
+    proc_sessions_close(SESSIONS_END_OFF);
+    m[CLOSING] = media_of(cons_log_write, "HELLO", 5, &w[CLOSING]);
+    proc_sessions_reopen_for_test();
+
+    __atomic_fetch_or(&p->proc_flags, PROC_FLAG_POWER_KEEPER, __ATOMIC_RELAXED);
+    m[KEEPER] = media_of(cons_log_write, "HELLO", 5, &w[KEEPER]);
+    cons_test_set_termios(0u);                  // as a program that was ended may leave it
+    m[COOKED] = media_of(cons_log_write, "HI\n", 3, &w[COOKED]);
+    // The ring is filled with no renderer there, so none of that is in the drain.
+    cons_drain_close();
+    uart_test_tx_stall(true);
+    for (u32 i = 0; i < TXW_FILL_MAX; i++) g_txw_fill[i] = (u8)' ';
+    (void)cons_output_write(g_txw_fill, (long)(cap + 64u));
+    const u32 full = cons_test_tx_ring_count();
+    opened |= cons_drain_open();
+    // First as it is before the renderer silences the line, and after a BREAK on it.
+    (void)cons_set_mode_cmd("logserial 1", 11, false);
+    u32 before = cons_test_drain_count();
+    w[UNSILENCED] = cons_log_write("HELLO", 5);
+    m[UNSILENCED] = (struct media){ 0, cons_test_drain_count() - before };
+    (void)cons_set_mode_cmd("serialsilent 1", 14, false);
+    before = cons_test_drain_count();
+    w[STALLED] = cons_log_write("HELLO", 5);
+    uart_test_tx_stall(false);
+    m[STALLED] = (struct media){ 0, cons_test_drain_count() - before };
+    cons_test_tx_ring_free(cap, true);
+    __atomic_fetch_and(&p->proc_flags, ~PROC_FLAG_POWER_KEEPER, __ATOMIC_RELAXED);
+
+    m[AFTER] = media_of(cons_log_write, "HELLO", 5, &w[AFTER]);
+    cons_drain_close();
+    cons_test_reset();
+    cons_settle_mgr();
+
+    TEST_EXPECT_EQ(opened, 0, "the drain opens");
+    TEST_ASSERT(media_are(m[SESSIONS], 5, 0), "the log is off the screen");
+    TEST_ASSERT(media_are(m[CLOSING], 5, 0), "also while the sessions are being closed");
+    TEST_ASSERT(m[KEEPER].screen == 5, "what the keeper of /ctl/power says is on the screen");
+    TEST_ASSERT(m[KEEPER].serial == 5, "and on the serial line, silenced or not");
+    TEST_ASSERT(media_are(m[COOKED], 4, 4), "with line ends of its own on both");
+    TEST_EXPECT_EQ(full, cap, "the ring is full and nobody takes from it");
+    TEST_ASSERT(m[UNSILENCED].screen == 5 && w[UNSILENCED] == 5, "a serial line that stands still cuts nothing on the screen");
+    TEST_ASSERT(m[STALLED].screen == 5 && w[STALLED] == 5, "nor does one that is silenced for the rest");
+    TEST_ASSERT(media_are(m[AFTER], 5, 0), "nobody else's is");
+}
+
 // Vote 73: the serial side queue. cons_rx_receive is the PL011 drain's entry and
 // never refuses. Behind a full raw ring, a BREAK and an ISIG Ctrl-C act as read
 // while data waits its turn; the reader's drain moves it, in order, and the
@@ -1908,7 +2048,7 @@ void test_cons_stat_native_qid_contract(void) {
     TEST_ASSERT(st._pad_qid[0] == 0 && st._pad_qid[1] == 0 && st._pad_qid[2] == 0,
                 "qid pad zero-filled");
     TEST_ASSERT(st._pad_blksize == 0, "blksize pad zero-filled");
-    TEST_ASSERT(st.devno == 0, "all 64 bits of devno zero (a static Dev; no poison in the high half)");
+    TEST_ASSERT(st.devno == 0, "all 64 bits of devno zero (the slot leaves it to the stamp; no poison in the high half)");
 
     spoor_unref(cs);
 }
@@ -2560,9 +2700,6 @@ void test_cons_tx_role_serializes_writers(void) {
 //   (B) drop the `if (freed) wakeup(...)` from cons_tx_drain_from_irq -> the
 //       parked writer is never woken, times out, and returns 0 instead of 1.
 
-#define TXW_FILL_MAX 9216u
-static u8 g_txw_fill[TXW_FILL_MAX];
-
 static volatile u32  g_txw_ran;
 static volatile long g_txw_ret;
 
@@ -2806,6 +2943,42 @@ void test_cons_sys_puts_uses_shared_console_path(void) {
         found = (k == sizeof(want));
     }
     TEST_ASSERT(found, "drain holds /hello's SYS_PUTS bytes verbatim");
+}
+
+// SYS_PUTS is the log: a program's line stays off the screen of a renderer that asks for
+// that, and is on the serial line though it is silenced. The test above is the control:
+// the same program's line reaches the drain when nobody asks.
+void test_cons_sys_puts_is_the_log(void) {
+    struct Thread *t = current_thread();
+    TEST_ASSERT(t && t->proc, "current thread has Proc");
+    int st = 0;
+    while (wait_pid(&st) > 0) { /* drain stragglers */ }
+
+    cons_test_reset();
+    int opened = cons_drain_open();
+    (void)cons_set_mode_cmd("logserial 1 serialsilent 1", 26, false);
+    cons_test_echo_capture(true);
+    int pid = sys_spawn_with_fds_for_proc(t->proc, "hello", 5, NULL, 0);
+    int status = -1;
+    int reaped = (pid > 0) ? wait_pid(&status) : -1;
+    u8  cap[128];
+    u32 serial = cons_test_echo_captured(cap, sizeof cap);
+    u32 screen = cons_test_drain_count();
+    cons_test_echo_capture(false);
+    cons_drain_close();
+    cons_test_reset();
+
+    TEST_EXPECT_EQ(opened, 0, "the drain opens");
+    TEST_ASSERT(pid > 0 && reaped == pid && status == 0, "/hello ran");
+    static const char want[] = "hello from";
+    bool found = false;
+    for (u32 i = 0; !found && i + sizeof want - 1u <= serial && i + sizeof want - 1u <= sizeof cap; i++) {
+        u32 k = 0;
+        while (k < sizeof want - 1u && cap[i + k] == (u8)want[k]) k++;
+        found = k == sizeof want - 1u;
+    }
+    TEST_ASSERT(found, "its line is on the serial line");
+    TEST_EXPECT_EQ(screen, 0u, "and not on the screen");
 }
 
 // #152: the kernel-diagnostic writer bracket. The banner path used bare

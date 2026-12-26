@@ -512,7 +512,10 @@ exactly one master fd per pts can ever exist (masters are mint-only — no walk
 resolves a master path, 9P forbids walking FROM an opened fid so the master
 fid cannot be cloned, and a walk to an existing newfid is rejected), so the
 edge fires at most once per pts lifetime. A slave close is never a hup edge
-(the master just reads EOF — POSIX). The mint-rollback path keeps the raw
+(the master just reads EOF — POSIX). A slave's write with no master left is
+refused, `EIO`, as on Linux, also when the ring has room and when the write was
+parked before: nobody will read it (selftest `selftest_gone_master`). The
+mint-rollback path keeps the raw
 `open_dec` (a failed mint is not carrier loss). The pts free + registry FREE
 at last-unref and the kernel gen guard were live since 2a. The selftest pins
 the edge algebra (edge-once, saturated-re-dec silent, slave-close silent,
@@ -542,7 +545,9 @@ action map is as-built in `specs/SPEC-TO-CODE.md`.
   the existing sixteen-pair limit. Its shared-mount connection budgets seven
   fids per pts as the code opens them (master, three stdio slaves, the shell's
   control and readiness, the readiness file of the kaua program it runs), plus
-  sixteen root/transient entries: 128 fids. The old four-per-pair assumption
+  two for each pts that live for one call (a layout change resizes every tile at
+  once: the host writes the size, the program reads it) and sixteen root/transient
+  entries: 160 fids. The old four-per-pair assumption
   exhausted the 80-entry table at thirteen terminals.
   This repairs bookkeeping capacity, without expanding terminal authority or
   the pair limit. Independent additional opens remain bounded by the table.
@@ -1019,10 +1024,11 @@ Two userspace pieces, ZERO expected kernel bytes:
 **(b) the session host (`usr/ptyhost`; thematic candidate `den`, held per
 §10).** The native consumer of the master side: open `/dev/pts/ptmx` (the
 clone mint) → decode `N` from the fstat qid (the documented ptsname
-contract) → set the pts winsize (default 80×24; `-w`/`-h` args) → spawn the
-hosted program (default `/bin/ut`, else argv) with the slave as fds 0/1/2
-(`Stdio::File`; the child runs the session dance itself, the pty-probe
-pattern) → pump bytes on two threads (console fd 0 → master; master → fd 1
+contract) → set the pts winsize (the size of the terminal it runs in; 80×24
+when that is not known) → spawn the
+shell with the slave as fds 0/1/2: a session of `/bin/ut`, or for an argv
+`ut --run <argv>`, one program run by it (`Stdio::File`; the shell runs the
+session dance itself, the pty-probe pattern) → pump bytes on two threads (console fd 0 → master; master → fd 1
 — blocking reads, matching ptyfs's deliberate non-QTPOLL posture) → on the
 hosted shell's exit, the master's drain-then-EOF ends the master pump, the
 host reaps + propagates the status, and process exit (the #809 group

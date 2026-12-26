@@ -38,8 +38,10 @@
 #include <thylacine/errno.h>
 #include <thylacine/fid_payer.h>
 #include <thylacine/image.h>
+#include <thylacine/larder.h>
 #include <thylacine/vma.h>
 
+#include "../../mm/phys.h"             // the user pool, full
 #include "../../mm/slub.h"             // kmalloc (the wb heap scratch)
 #include "../../arch/arm64/uart.h"
 
@@ -2418,10 +2420,10 @@ void test_dev9p_unlink_rename_errno_propagates(void) {
     struct Spoor *root = make_open_client_and_root();
     TEST_ASSERT(root != NULL, "root");
 
-    // ENOTEMPTY (39) -- rmdir on a populated directory. No T_E_* name exists for
-    // it, and none is needed: a server errno crosses the syscall boundary BY
-    // VALUE. This is exactly the case that must reach userspace intact.
-    g_unlinkat_fail_ecode = 39;
+    // ENOTEMPTY -- rmdir on a populated directory: a server errno crosses the
+    // syscall boundary BY VALUE, named here or not. This is exactly the case that
+    // must reach userspace intact.
+    g_unlinkat_fail_ecode = T_E_NOTEMPTY;
     TEST_EXPECT_EQ((u64)(s64)dev9p.unlink(root, "populated", P9_UNLINK_AT_REMOVEDIR),
                    (u64)(s64)(-39),
                    "rmdir(non-empty) surfaces the server's -ENOTEMPTY, not -1");
@@ -2819,7 +2821,7 @@ static void np_teardown(struct np_fixture *f) {
 }
 
 // More readiness clients than the poll kthread once read for: seventeen
-// sessions, each with its own server and one QTPOLL file. A client is 41 KiB
+// sessions, each with its own server and one QTPOLL file. A client is 50 KiB
 // and its transport 9 KiB, so each slot is allocated, and the runner's release
 // takes down what a failed test left (test_dev9p_np_release).
 #define NPF_CLIENTS 17
@@ -3065,12 +3067,107 @@ void test_dev9p_poll_snapshot_shortage_is_resent(void) {
     np_teardown(f);
 }
 
+#define NP_TEST_BOUND_NS  (30ull * 1000ull * 1000ull)
+
+// With no memory for the tag table a poll still has its answers. Requests parked on the
+// server hold all of the async share: a snapshot is none of them and goes out. An arm is one:
+// the pool makes room for it before the lock that every poll in the machine takes, and under
+// that lock it takes what is free and has nothing reclaimed.
+enum { NPM_SHARE = P9_TAG_CHUNK / 4, NPM_CACHED = 128 };
+static u16           g_npm_tags[4 * NPM_SHARE];
+static u32           g_npm_held, g_npm_parked, g_npm_cached;
+static struct larder g_npm_cache;
+
+static void npm_hold(u32 n) {
+    static u8 frame[64];
+    struct p9_client *c = fx_np_client();
+    spin_lock(&c->lock);
+    for (; n && g_npm_held < 4u * NPM_SHARE; n--) {
+        u32 size; u8 type; u16 tag;
+        int len = p9_session_send_fsync(&c->session, frame, sizeof(frame), 0, 0);
+        if (len <= 0 || p9_peek_header(frame, (size_t)len, &size, &type, &tag) < 0) break;
+        p9_session_mark_async(&c->session, tag, true);
+        g_npm_tags[g_npm_held++] = tag;
+    }
+    spin_unlock(&c->lock);
+}
+
+static void npm_let_go(void) {
+    struct p9_client *c = fx_np_client();
+    spin_lock(&c->lock);
+    for (u32 i = 0; i < g_npm_held; i++) p9_session_abort_unsent(&c->session, g_npm_tags[i]);
+    spin_unlock(&c->lock);
+    g_npm_held = 0;
+}
+
+static void npm_fill_the_pool(void) {
+    u32 room = capacity_pool_pages() - capacity_pool_charged();
+    capacity_pool_park_for_test(room);
+    g_npm_parked += room;
+}
+
+// Somebody else has the room that the arm's preparation made.
+static void npm_room_taken(void) {
+    npm_hold(NPM_SHARE);
+    npm_fill_the_pool();
+    g_npm_cached = g_npm_cache.page_bufs;
+}
+
+void test_dev9p_poll_in_a_full_pool(void) {
+    static u8 bytes[LARDER_PAGE_SIZE];
+    struct np_fixture *f = np_setup();
+    TEST_ASSERT(f != NULL, "fixture");
+    p9_session_use_pool(&fx_np_client()->session, NULL, 0);
+    g_npm_held = g_npm_parked = 0;
+    npm_hold(NPM_SHARE);
+    u32 held = g_npm_held;
+    g_np_level = POLLOUT;
+    u64 fs0 = poll_total_snap_failsafes();
+    poll_test_set_snap_bound_ns(1000ull * 1000ull * 1000ull);   // the real one, quiet: an answer is due
+    (void)image_cache_evict_idle_for_test();
+    npm_fill_the_pool();
+    struct pollfd pfd = { .fd = f->fd, .events = POLLOUT, .revents = 0 };
+    s64 answered = sys_poll_for_proc(f->proc, &pfd, 1, 0);
+    u32 chunks0 = fx_np_client()->session.n_chunks;
+    u64 fs = poll_total_snap_failsafes() - fs0;
+    capacity_pool_unpark_for_test(g_npm_parked);
+    poll_test_set_snap_bound_ns(0);
+
+    // Now others have pages in their caches, and the pool has no others to give.
+    larder_init(&g_npm_cache);
+    larder_use_pool(&g_npm_cache);
+    for (u64 i = 0; i < NPM_CACHED; i++)
+        larder_page_install(&g_npm_cache, larder_gen_snapshot(&g_npm_cache), 7, i, 1, bytes, sizeof(bytes));
+    u32 cached = g_npm_cache.page_bufs;
+    g_npm_parked = 0;
+    npm_fill_the_pool();
+    g_np_level = 0;
+    dev9p_poll_test_set_prepared(npm_room_taken);
+    int lost = dev9p_poll_arm(f->ready, POLLIN, &f->pw[0]);
+    u32 kept = g_npm_cache.page_bufs, held2 = g_npm_held, arms0 = g_np_arms;
+    int armed = dev9p_poll_arm(f->ready, POLLIN, &f->pw[1]);
+    u32 arms = g_np_arms, chunks = fx_np_client()->session.n_chunks;
+    capacity_pool_unpark_for_test(g_npm_parked);
+    npm_let_go();
+    larder_destroy(&g_npm_cache);
+    np_teardown(f);
+    TEST_EXPECT_EQ(held, (u32)NPM_SHARE, "premise: parked requests hold the async share");
+    TEST_EXPECT_EQ(answered, 1L, "the snapshot goes out beside them");
+    TEST_ASSERT(pfd.revents == POLLOUT && fs == 0u, "with the server's answer, and no fail-safe");
+    TEST_EXPECT_EQ(chunks0, 1u, "control: the table did not grow for it");
+    TEST_EXPECT_EQ(cached, (u32)NPM_CACHED, "control: somebody caches pages");
+    TEST_ASSERT(held2 == 2u * NPM_SHARE && g_npm_cached < cached,
+                "an arm's preparation reclaims, and another takes the room");
+    TEST_ASSERT(lost == 0 && arms0 == 0u, "then the arm is refused");
+    TEST_EXPECT_EQ(kept, g_npm_cached, "with nothing reclaimed under the lock");
+    TEST_ASSERT(armed == 1 && arms == 1u && chunks == 3u, "the next one's preparation finds room, and it goes out");
+}
+
 // A server that never answers a snapshot costs the poll a fixed bound, never
 // the call's deadline (a timeout-0 call here), and never a hang: the snapshot is
 // flushed, reported not ready, and counted. The bound is shortened by the test
 // hook, which also keeps the fail-safe's console line (which the gates fail on)
 // quiet.
-#define NP_TEST_BOUND_NS  (30ull * 1000ull * 1000ull)
 void test_dev9p_poll_unanswered_snapshot_fails_safe(void) {
     struct np_fixture *f = np_setup();
     TEST_ASSERT(f != NULL, "fixture");
@@ -12110,15 +12207,13 @@ void test_dev9p_f3_plain_walk_death_fails_the_walk(void) {
     }
 }
 
-// An op never sent for want of memory for its reply. One that only looks says ENOMEM,
-// so that a union takes it for a shortage and no hole; the control has the memory. The
-// reply buffer is kmalloc(recv_cap): past any order the buddy allocator serves, none is
-// had. Any other op keeps EIO, by which the closer knows a write it may send again.
+// An op never sent for want of memory for its frame. One that only looks says ENOMEM,
+// so that a union takes it for a shortage and no hole; the control has the memory. Any
+// other op keeps EIO, by which the closer knows a write it may send again.
 void test_dev9p_no_memory_is_told(void) {
     struct Spoor *root = make_open_client_and_root();
     TEST_ASSERT(root != NULL, "root");
     struct p9_client *c = fx_client();
-    const size_t cap = c->recv_cap, none = (size_t)1 << 40;
     int walk[2] = { -1, -1 }, stat[2] = { -1, -1 }, open[2] = { -1, -1 }, set = -1;
     int many = -1, list = -1;
     for (u32 k = 0; k < 2; k++) {
@@ -12127,7 +12222,7 @@ void test_dev9p_no_memory_is_told(void) {
         if (!nc || !f) break;
         struct Walkqid *w = dev9p.walk(root, f, NULL, 0);
         if (w) walkqid_free(w);
-        c->recv_cap = k == 0 ? none : cap;
+        p9_client_test_set_unsent(k == 0 ? c : NULL);
         struct Walkqid *w2 = dev_walk(root, nc, NULL, 0, &walk[k]);
         stat[k] = spoor_stat_native(root, &st);
         open[k] = dev9p.open(f, 0) ? 0 : (int)spoor_open_errno(f);
@@ -12145,7 +12240,7 @@ void test_dev9p_no_memory_is_told(void) {
                                          &n, &qid, &attr);
             list = p9_client_readdir(c, fid, 0, sizeof out, out, &count);
         }
-        c->recv_cap = cap;
+        p9_client_test_set_unsent(NULL);
         if (w2) { walkqid_free(w2); spoor_clunk(nc); }
         else    { nc->aux = NULL; spoor_unref(nc); }
         spoor_clunk(f);

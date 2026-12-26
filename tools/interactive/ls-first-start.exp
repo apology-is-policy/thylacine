@@ -1,0 +1,232 @@
+#!/usr/bin/expect -f
+# ls-first-start -- a system that was copied without an owner gets one at its first start
+# (docs/FIRST-START.md). Needs an image baked with FIRST_START=y.
+#
+#   boot 1  no login is offered: /bin/founding asks. Answers that will not do are asked for
+#           again. The phrase is shown, and the power is cut before a word of it was given.
+#   between them the disk gets what a founding that broke off leaves, as files that nobody may
+#           read. None of them may stop a founding, or a start after it.
+#   boot 2  it asks again, with another phrase. A wrong word shows the phrase once more. When
+#           both words are right the power is cut right after "Saving." (LS_FS_CUT_MS
+#           later): the founding is cut somewhere, or was done.
+#   boot 3  either it asks again, and is answered to the end, or the system is whole. Then the
+#           owner logs in, in a home of their own, and leaves a file there. A user who asks for a
+#           founding is refused. The power is cut a third time.
+#   boot 4  nothing is asked: a login is offered. The owner's file is there. The phrase that was
+#           shown opens the account again under a new passphrase, and the old one does not.
+#   boot 5  the table of users is gone from the disk: the start ends, and nobody is asked to be
+#           the owner.
+
+set ::env(THYLACINE_ACCEL) hvf
+
+source [file join [file dirname [info script]] lib.exp]
+
+lc_require_image {shell noowner}
+
+# The longest name that is taken, with every kind of character: the kernel holds the names of the
+# user's services to a length, and a name that is too long for one founds a system nobody can use.
+set NAME "ada_lovelace.of-the-mill"
+set PASS "a first passphrase"
+set NEW "another passphrase"
+set KEPT "boot-from-disk"
+set cut [expr {[info exists ::env(LS_FS_CUT_MS)] ? $::env(LS_FS_CUT_MS) : 0}]
+
+# What comes first after the start: the questions (1) or a login (0). The login's prompt is
+# left for lc_login: it is looked at and not taken.
+proc asked {phase} {
+    global lc_boot_timeout timeout
+    set timeout $lc_boot_timeout
+    set first ""
+    expect {
+        -ex "This system has no owner yet." { set first founding }
+        -re {EXTINCTION:}                   { lc_extinction_fail "extinction before the questions ($phase)" }
+        -notransfer -ex "Thylacine login: " { set first login }
+        timeout                             { lc_fail "neither the questions nor a login within ${lc_boot_timeout}s ($phase)" }
+        eof                                 { lc_fail "qemu exited before the questions ($phase)" }
+    }
+    lc_step "the start offers: $first ($phase)"
+    return [expr {$first eq "founding"}]
+}
+
+proc must_ask {phase} {
+    if {![asked $phase]} { lc_fail "a login is offered on a system without an owner ($phase)" }
+}
+
+proc answer {prompt text what} {
+    lc_expect $prompt "$what is asked for"
+    lc_send $text
+}
+
+proc name_and_passphrase {phase} {
+    answer "name: " $::NAME "a name ($phase)"
+    answer "passphrase (not shown): " $::PASS "a passphrase ($phase)"
+    answer "the same once more: " $::PASS "the passphrase again ($phase)"
+}
+
+# How many scan lines of the screen hold something left of column 92, and how many right of it.
+# No line of the questions is that long.
+proc picture {} {
+    set ppm [file rootname [lc_pool]].ppm
+    file delete -force $ppm
+    if {[catch {exec $::lc_repo/tools/screendump.sh -s [lc_qmp_sock] -P $ppm}]} { return {0 0} }
+    set f [open $ppm rb]; set p [read $f]; close $f
+    if {![regexp {^P6\s+([0-9]+)\s+([0-9]+)\s+255\s} $p head w h]} { return {0 0} }
+    set x [expr {92 * 10 * 3}]
+    set row [expr {$w * 3}]
+    set ground [string repeat [binary format c3 {14 12 12}] $w]
+    set left 0; set right 0
+    for {set y 0} {$y < $h} {incr y} {
+        set line [string range $p [expr {[string length $head] + $y * $row}] [expr {[string length $head] + ($y + 1) * $row - 1}]]
+        if {[string range $line 0 [expr {$x - 1}]] ne [string range $ground 0 [expr {$x - 1}]]} { incr left }
+        if {[string range $line $x end] ne [string range $ground $x end]} { incr right }
+    }
+    return [list $left $right]
+}
+
+# The questions stand on the screen as they do on the serial line, whose text ends its lines itself.
+proc must_stand_left {phase} {
+    for {set i 0} {$i < 60} {incr i} {
+        if {[lindex [picture] 0] >= 100} {
+            after 500
+            lassign [picture] left right
+            if {$left < 100} { continue }
+            if {$right} { lc_fail "$right scan lines of the questions stand at the right edge of the screen ($phase)" }
+            lc_step "the questions begin at the left edge of the screen, $left scan lines ($phase)"
+            return
+        }
+        after 250
+    }
+    lc_fail "the questions are not on the screen ($phase)"
+}
+
+# ---------- boot 1 ----------
+lc_boot
+must_ask "boot 1"
+must_stand_left "boot 1"
+answer "name: " "ada lovelace" "a name"
+lc_expect "no blanks and no accents" "a name with a blank is refused"
+answer "name: " "system" "a name again"
+lc_expect "the system's own" "the system's name is refused"
+answer "name: " "${NAME}s" "a name for the third time"
+lc_expect "at most 24 characters" "a name that is too long is refused"
+answer "name: " $NAME "a name for the fourth time"
+answer "passphrase (not shown): " "seven77" "a passphrase"
+lc_expect "at least 8 characters" "a short passphrase is refused"
+answer "passphrase (not shown): " $PASS "a passphrase again"
+answer "the same once more: " "a first passphrasf" "the passphrase again"
+lc_expect "The two are not the same." "two that differ are refused"
+answer "passphrase (not shown): " $PASS "a passphrase for the third time"
+answer "the same once more: " $PASS "the passphrase again"
+set first [lc_read_phrase "boot 1"]
+lc_cut_power "boot 1"
+lc_pass "ls-first-start: a system without an owner asks for one, and says why an answer will not do"
+
+# ---------- boot 2 ----------
+set left [file rootname [lc_pool]].left
+set f [open $left w]; puts $f "no content of corvus's"; close $f
+set more {}
+foreach f {identity.db clearance.db system-wrap system-recovery-wrap} {
+    lappend more "write /var/lib/corvus/$f $left" "chmod 000 /var/lib/corvus/$f"
+}
+lc_disk "a founding broke off, and what it left may not be read" {*}$more
+file delete $left
+lc_boot
+must_ask "boot 2"
+name_and_passphrase "boot 2"
+set second [lc_read_phrase "boot 2"]
+if {$first eq $second} { lc_fail "a second founding shows the first one's phrase" }
+lc_send ""
+lc_asked_word "boot 2"
+lc_send "thylacine"
+set again [lc_read_phrase "boot 2, after a wrong word"]
+if {$again ne $second} { lc_fail "a wrong word changes the phrase" }
+lc_send ""
+lc_give_words $second "boot 2"
+lc_expect "Saving." "the founding is being written"
+after $cut
+lc_cut_power "boot 2"
+lc_pass "ls-first-start: a wrong word saves nothing and shows the phrase again"
+
+# ---------- boot 3 ----------
+lc_boot
+set phrase $second
+if {[asked "boot 3"]} {
+    name_and_passphrase "boot 3"
+    set phrase [lc_read_phrase "boot 3"]
+    lc_send ""
+    lc_give_words $phrase "boot 3"
+    lc_expect "This system is yours, $NAME." "the founding is done"
+    if {[asked "boot 3, founded"]} { lc_fail "a founded system asks for an owner again (boot 3)" }
+    lc_step "MEASURED the cut after $cut ms left a system that asks again"
+} else {
+    lc_step "MEASURED the cut after $cut ms left a founded system"
+}
+lc_login $NAME $PASS
+lc_run_expect "pwd" "/home/$NAME"
+lc_run_expect "id" "uid=1000"
+# mv between two file servers saves the copy before it takes the source, and this source is the
+# system's: it stays, and mv says so when all else is done.
+lc_run_expect "mv /thylacine-version /home/$NAME/first" "mv: cannot remove '/thylacine-version'"
+lc_run_expect "cat /home/$NAME/first" $KEPT
+# On the console ut gives a program the terminal only if it is one of those it knows by name, so
+# the answers come from a file.
+lc_send "echo eve > answers; echo '$PASS' >> answers; echo '$PASS' >> answers"
+lc_send "founding < answers"
+lc_expect "passphrase (not shown): " "a user's founding takes the name"
+lc_expect "the same once more: " "and the passphrase"
+lc_expect "Your keys could not be made." "a founding by a user is refused"
+lc_expect "Press Enter to go on." "the program says so and ends with its input"
+lc_run_expect "pwd" "/home/$NAME"
+lc_cut_power "boot 3"
+lc_pass "ls-first-start: the founded system lets its owner in, and nobody found it again"
+
+# ---------- boot 4 ----------
+lc_boot
+if {[asked "boot 4"]} { lc_fail "a founded system asks for an owner again" }
+lc_login $NAME $PASS
+lc_run_expect "cat /home/$NAME/first" $KEPT
+lc_send "exit"
+lc_expect "Thylacine login: " "the login after the logout"
+lc_send "!recover"
+answer "recover user: " $NAME "whom to recover"
+# In two lines. The person mistypes the last word of each and takes it back; what they type is on the screen.
+answer "recovery phrase: " "[join [lrange $phrase 0 11] " "]q\177" "the phrase"
+answer "word 13 and on: " "[join [lrange $phrase 12 23] " "]xy\177\177" "the rest of the phrase"
+lc_expect "[lindex $phrase 22] [lindex $phrase 23]" "the phrase is typed in sight"
+answer "new passphrase: " $NEW "a new passphrase"
+answer "the same once more: " "$NEW." "the new passphrase again"
+lc_expect "The two are not the same." "two that differ are refused"
+answer "new passphrase: " $NEW "a new passphrase, for the second time"
+answer "the same once more: " $NEW "the new passphrase again"
+# Another Enter while corvus is at work, and then a wrong word: neither may take the new phrase away.
+lc_send ""
+lc_expect "Until then nothing is changed." "the phrase that was shown opens the account"
+set new [lc_read_phrase "boot 4"]
+if {$new eq $phrase} { lc_fail "the recovery gives the old phrase again" }
+lc_asked_word "boot 4"
+lc_send "thylacine"
+if {[lc_read_phrase "boot 4, after a wrong word"] ne $new} { lc_fail "a wrong word changes the new phrase" }
+lc_send ""
+lc_give_words $new "boot 4"
+lc_expect "Passphrase reset." "the new phrase is saved, and off the screen"
+lc_expect "Log in with your new passphrase." "the recovery is done"
+lc_expect "Thylacine login: " "the login after the recovery"
+lc_send $NAME
+answer "password: " $PASS "the passphrase"
+lc_expect "login incorrect" "the old passphrase opens nothing"
+lc_login $NAME $NEW
+lc_run_expect "cat /home/$NAME/first" $KEPT
+lc_cut_power "boot 4"
+lc_pass "ls-first-start: a copied system gets its owner, once"
+
+# ---------- boot 5 ----------
+lc_disk "the table of users is gone from a system with an owner" "rm /var/lib/corvus/identity.db"
+lc_boot
+lc_start_says {FATAL identity\.db load failed} {Thylacine login: |This system has no owner yet\.} "boot 5"
+lc_start_says {corvus did not post /srv/corvus} {Thylacine login: |This system has no owner yet\.} "boot 5"
+lc_cut_power "boot 5"
+set lies [lc_disk "what corvus has after that start" "ls /var/lib/corvus"]
+if {![regexp {\mfounded\M} $lies]} { lc_fail "the founded system's mark is not on the disk: $lies" }
+if {[regexp {\midentity\.db\M} $lies]} { lc_fail "the start made a table of users: $lies" }
+lc_pass "ls-first-start: a founded system that lost its users takes nobody for its owner"
+exit 0

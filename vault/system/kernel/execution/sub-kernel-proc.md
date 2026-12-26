@@ -10,7 +10,7 @@ validated-by: [gate-smp]
 locks: [lock-proc-table]
 design: ["docs/ARCHITECTURE.md", "docs/IDENTITY-DESIGN.md", "docs/LINEAGE.md"]
 created: 2026-08-01
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Session posting ownership
 
@@ -167,7 +167,9 @@ explicit at both ends, and the paired ACQUIRE load lives in `devproc_debug_autho
 | `proc_held_limit(p)` / `_for(principal, budget)` | the most memory of files a Proc's handle table may name: 128 MiB, or its page budget if smaller; none for the system principal. The count is the table's ([[sub-kernel-handle]]) |
 | `proc_thread_cap_ok` / `proc_child_cap_ok` | the I-32 creation gates (take the table lock themselves) |
 | `proc_exec_claim(p)` / `proc_exec_dooms(p, t)` | exec's claim on a process with live peers (thread-model C5, ARCH 7.3.3): -1 while a group claim or another exec holds it, or the Proc's death is committed (ARCH 8.8.2; a commit landing after the read crosses the exec, and the new image dies of it at its first EL0 return); otherwise it dooms every other thread, wakes them, and sleeps death-only until the caller is the only live thread, returning -1 only if group death ends the wait. `proc_exec_dooms` is the pointer compare every death predicate reads |
-| `proc_apply_identity` | the single audited identity-mutation site |
+| `proc_apply_identity` | the single audited identity-mutation site; static but for the tests, called by `proc_spawn_identity` alone |
+| `proc_spawn_identity` | `proc_apply_identity` for a spawned child, under `g_proc_table_lock`: false, and nothing stamped, once the machine is closing, and the thunk ends the child with `fail-closing`. It also marks the server of a user's home, `PROC_FLAG_HOME_SERVER` (bit 27): a login's child that may post a service and leads no session ([[sub-kernel-power]]) |
+| `proc_sessions_close` / `proc_sessions_left` / `proc_sessions_end` | the end of every login session at once; how many are left of the logins that have a child, the servers of homes whose login has died, and the programs that were ended and are still alive; and whether the machine is closing ([[sub-kernel-power]]). `proc_outlives_sessions(p)`: a program of the system that no login started goes on |
 | `proc_seal` | the only writer of `PROC_FLAG_NODUMP`/`NOTRACE`: OR-only, under `g_proc_table_lock`, both SEAL bits in one critical section |
 | `proc_mark_*` / `proc_is_*` | the one-way `proc_flags` stamps and their fail-closed readers |
 
@@ -183,7 +185,10 @@ and table-insertion race check now implement [[sub-kernel-caps#Contract]].
 release store, refuses nested propagating scopes, and shortens an existing
 one-shot deadline rather than extending it. `proc_legate_teardown_if_root`
 marks every scoped member under the same process-table lock used by child
-publication. Membership, not reparenting, determines revocation.
+publication. Membership, not reparenting, determines revocation. A fork reads its parent's
+rights and scope one after the other, so it can have seen the rights of a peer thread's
+redeem and not its scope. The child loses them again where it is linked, under the lock that
+a redeem holds from its first store to its last.
 
 
 **Three shapes, one discriminator.** Since the fork arc there are exactly three
@@ -639,7 +644,7 @@ and 424 with the reaper's folds: `reaped_run_ns`, `reaped_kstack_peak`,
 `proc_cpu_ns` and `proc_kstack_peak` start from; 432 with thread-model C3's
 `threads_lock` and `live_threads`; 456 with C5's `exec_task` and `exec_rendez`,
 and still 456 with C6's `thread_budget`, in the pad after `page_budget` at
-offset 364; 552 with exec's turn, `exec_builder` and `exec_waiters`, at the end). Worth naming because the struct is
+offset 364; 552 with exec's turn, `exec_builder` and `exec_waiters`, 560 with `login_sid`, at the end). Worth naming because the struct is
 otherwise grown strictly by appending, with **every** load-bearing offset
 individually `_Static_assert`ed and each assert carrying the reason its field
 landed where it did. `magic` is at offset 0 so SLUB's
@@ -901,9 +906,18 @@ not being hot. `proc_alloc_in`'s fallible-first ordering costs nothing;
   from inheriting the local-console trust anchor. A new flag added to the
   word must be atomic-RMW (the word is multi-writer since the SAK) — the arm-6
   `PROC_FLAG_SESSION_HANGUP` (bit 19, set by `proc_arm_session_hangup`'s
-  `__atomic_or`) is the latest: stamped in the spawn thunk right after
+  `__atomic_or`, under the table lock and only while the machine is not closing:
+  [[sub-kernel-power]]) is the latest: stamped in the spawn thunk right after
   `proc_setsid` makes the child a session leader, never copied by `rfork`, and
   read on the death side by [[sub-kernel-death]]'s session hangup.
+- `PROC_FLAG_POWER_KEEPER` (bit 28) is set by `power_keeper_open` alone, on the caller itself, and
+  not inherited. It gives no authority: it puts the process's log lines on the screen
+  ([[sub-kernel-cons]]).
+- `login_sid` has two writers, both under the table lock: `proc_arm_session_hangup`,
+  only where it is still 0, and `rfork_internal`, which copies the parent's in the
+  hold that links the child. Another one would be a way out of a login session, and a
+  program that outlives its session keeps the console and the home
+  (`spawn_job.a_login_ends_all`).
 - `wait_pid_for`'s register-then-observe: the waiter registration and the
   no-zombie scan must stay in **one** critical section. `await_child_release`
   (the vfork suspend and the held spawn's birth wait) carries the same rule,

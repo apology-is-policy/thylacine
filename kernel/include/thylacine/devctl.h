@@ -1,6 +1,6 @@
 // /ctl (devctl.c): the kernel's control and introspection files. Its Dev is
-// declared with the others in dev.h; nothing outside devctl.c calls into it
-// but the in-kernel tests.
+// declared with the others in dev.h; besides the in-kernel tests only
+// spoor_open_errno calls into it.
 
 #ifndef THYLACINE_DEVCTL_H
 #define THYLACINE_DEVCTL_H
@@ -8,6 +8,11 @@
 #include <thylacine/types.h>
 
 struct Proc;
+struct Spoor;
+
+// Why devctl's last open of `c` was refused: -T_E_ACCES for /ctl/power, which refuses a
+// writer without the right and nobody else; -1 (no cause known) for every other leaf.
+s64 devctl_open_errno(const struct Spoor *c);
 
 #ifdef KERNEL_TESTS
 // The in-kernel tests' reach into devctl.c (.claude/rules/kernel-code.md,

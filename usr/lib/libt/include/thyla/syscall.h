@@ -697,6 +697,7 @@ _Static_assert(__builtin_offsetof(struct t_allowance_desc, pci) == 180,
 #define T_CAP_CHOWN           (1UL << 8)   // elevation-only; chown/chgrp-to-any
 #define T_CAP_POST_SERVICE    (1UL << 13) // elevation-only /srv posting
 #define T_CAP_TCB_DIAL        (1UL << 14) // fork-grantable; connect to a TCB byte service (U)
+#define T_CAP_POWER           (1UL << 15) // fork-grantable; write /ctl/power (docs/POWER-DESIGN.md)
 #define T_CAP_KILL            (1UL << 9)   // elevation-only; cross-identity kill override
 
 // Maximum binary name length for t_spawn (mirror SYS_SPAWN_NAME_MAX).
@@ -770,8 +771,9 @@ static inline long t_puts(const char *buf, size_t len) {
     return x0;
 }
 
-// t_putstr — convenience wrapper: write a NUL-terminated string via t_puts.
-// Computes strlen inline (no libc dependency).
+// t_putstr — convenience wrapper: write a NUL-terminated string to the log via
+// t_puts. Computes strlen inline (no libc dependency). A screen need not show the
+// log: what a person has to know goes to a console descriptor.
 __attribute__((always_inline))
 static inline long t_putstr(const char *s) {
     size_t n = 0;
@@ -1264,6 +1266,33 @@ static inline long t_pwrite(long fd, const void *buf, size_t len, long off) {
         : "r"(x1), "r"(x2), "r"(x3), "r"(x8)
         : "memory", "cc"
     );
+    return x0;
+}
+
+// t_vector_io — one read or one write over several buffers (SYS_VECTOR_IO): what t_read,
+// t_write, t_pread or t_pwrite does with one buffer as long as all `count` entries of
+// `vec` together. `flags`: T_VECTOR_WRITE, else a read; T_VECTOR_AT, else `off` is 0 and
+// the file's own position is used. Bytes moved, or a negative errno.
+struct t_vec {
+    void  *base;
+    size_t len;
+};
+_Static_assert(sizeof(struct t_vec) == 16, "the entry of SYS_VECTOR_IO");
+#define T_SYS_VECTOR_IO  146
+#define T_VECTOR_MAX     1040u
+#define T_VECTOR_WRITE   1u
+#define T_VECTOR_AT      2u
+__attribute__((always_inline))
+static inline long t_vector_io(long fd, const struct t_vec *vec, size_t count, long off,
+                               unsigned long flags) {
+    register long x0 __asm__("x0") = fd;
+    register long x1 __asm__("x1") = (long)vec;
+    register long x2 __asm__("x2") = (long)count;
+    register long x3 __asm__("x3") = off;
+    register long x4 __asm__("x4") = (long)flags;
+    register long x8 __asm__("x8") = T_SYS_VECTOR_IO;
+    __asm__ volatile ("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8)
+                      : "memory", "cc");
     return x0;
 }
 

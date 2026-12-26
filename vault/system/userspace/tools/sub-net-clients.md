@@ -20,7 +20,7 @@ hazards: []
 abis: []
 design: ["docs/NET-DESIGN.md"]
 created: 2026-08-04
-updated: 2026-10-04
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -67,6 +67,9 @@ that writes the body to a sink chunk by chunk while timing connect,
 first-byte and total. The streaming path exists so a large download never
 accumulates in memory: it was written for a fixed heap, and since B-1c, when
 the heap grows ([[sub-thyla-heap]]), it keeps a download from growing it.
+
+A download is done when the file is closed without an error: the server may refuse the last bytes
+only then, and both tools report that as a failed write.
 
 **The time client's self-test asserts a denial.** As the boot process
 spawns it unelevated, stepping the clock must fail with a permission
@@ -130,6 +133,10 @@ additionally need the randomness capability for the handshake key share;
 the plain paths need no capability at all.
 
 ## Error paths
+
+`sntp` and `https` print results and errors to their descriptors. joey runs their self-tests at the
+start with the console as output and error (`console_tool`, [[sub-stratum-boot]]), so the boot log has the lines
+that the gates look for.
 
 Errors are strings, formatted for a person, and every failure is fatal to
 the operation but not to the boot unless it is the self-test. A malformed

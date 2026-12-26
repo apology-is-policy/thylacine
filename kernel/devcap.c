@@ -28,6 +28,7 @@
 #include <thylacine/caps.h>
 #include <thylacine/dev.h>
 #include <thylacine/devcap.h>
+#include <thylacine/errno.h>
 #include <thylacine/extinction.h>
 #include <thylacine/proc.h>
 #include <thylacine/spinlock.h>
@@ -214,7 +215,7 @@ long cap_register_grant_for_writer(struct Proc *writer,
 
 // IM-2 imperium /grant core (40-byte form) -- the clearance core with a flags
 // word. See devcap.h. Gated on CAP_GRANT_CLEARANCE; cap_mask must be a
-// non-empty subset of CAP_GRANTABLE_CLEARANCE (of CAP_GRANTABLE_IMPERIUM when
+// non-empty subset of CAP_GRANTABLE_CLEARANCE (of CAP_GRANTABLE_IMPERIUM instead when
 // PROPAGATING); session_id must be nonzero (sentinel) and fit u32; flags must
 // be within CAP_GRANT_FLAGS_VALID.
 static long register_imperium(struct Proc *writer,
@@ -224,14 +225,15 @@ static long register_imperium(struct Proc *writer,
     if (!writer)                                              return -1;
     if (target_stripes == 0)                                 return -1;
     if (cap_mask == 0)                                       return -1;
-    if ((cap_mask & ~(caps_t)CAP_GRANTABLE_CLEARANCE) != 0)  return -1;
     if (session_id == 0 || session_id > 0xFFFFFFFFull)       return -1;
     if ((flags & ~(u64)CAP_GRANT_FLAGS_VALID) != 0)          return -1;
     // A PROPAGATING grant is bounded to the imperium level: the caps that may
     // flow to descendants are exactly CAP_GRANTABLE_IMPERIUM (devcap.h says
-    // why CAP_DEBUG / CAP_JIT / CAP_AUDIO_GRAPH are excluded by construction).
-    if ((flags & CAP_GRANT_FLAG_PROPAGATING) &&
-        (cap_mask & ~(caps_t)CAP_GRANTABLE_IMPERIUM) != 0)   return -1;
+    // why CAP_DEBUG / CAP_JIT / CAP_AUDIO_GRAPH are excluded by construction, and
+    // CAP_POWER from every other grant).
+    caps_t may = (flags & CAP_GRANT_FLAG_PROPAGATING) ? CAP_GRANTABLE_IMPERIUM
+                                                      : CAP_GRANTABLE_CLEARANCE;
+    if ((cap_mask & ~may) != 0)                              return -1;
     // Writer gate: must hold CAP_GRANT_CLEARANCE (corvus). The clearance
     // analog of the hostowner grant's CAP_GRANT_HOSTOWNER gate.
     if ((__atomic_load_n(&writer->caps, __ATOMIC_ACQUIRE) & (caps_t)CAP_GRANT_CLEARANCE) == 0) return -1;
@@ -558,7 +560,7 @@ static struct Walkqid *devcap_walk(struct Spoor *c, struct Spoor *nc,
     else                                       return NULL;
 
     struct devcap_leaf_ref *ref = kmalloc(sizeof(*ref), KP_ZERO);
-    if (!ref) return NULL;
+    if (!ref) { dev_walk_failed(-T_E_NOMEM); return NULL; }
     ref->magic = leaf_magic;
 
     struct Walkqid *w = walkqid_alloc(1);

@@ -403,7 +403,7 @@ datagrams; that stack answers for `127.0.0.0/8` and for the leased address.
 Where the table says *waits*, a request with `P9_DATA_NOWAIT`, or on a conversation
 the `nonblock` verb was said to, gets `EAGAIN`.
 
-**Writing `data` (operator vote 221, asked 2026-12-22).** A write that finds no room
+**Writing `data` (operator vote 221, 2026-12-25).** A write that finds no room
 waits. It is answered when 16 KiB of it fit, or all of it if it is shorter, with the
 count that was taken; the kernel sends the rest of a blocking `write()` until all is
 taken. With `P9_DATA_NOWAIT` it takes what fits now. Writes of one conversation are
@@ -514,6 +514,38 @@ lifecycle through Loom (§12) instead of blocking opens.
 - **`/net/dns`** — the recursive resolver as a file. Write `name type`
   (`example.com a`), read back one line per resource record. `cs` delegates
   Internet domain names to `dns`; `dns` performs the recursive query and caches.
+- **What a read of either says** (B-3l). One line per address, up to 16, in the
+  order they came, and one line a read, as Plan 9's give them: an answer is read
+  until a read is empty. **No line** means that there is no such name, that it has
+  no IPv4 address, that an IPv6 one was asked for (`aaaa`, or a literal), which
+  this machine has no use for yet, or that what was asked is no name; a caller may
+  remember it.
+  **An error** means that nobody could say, and a caller may not: `ETIMEDOUT` no
+  server answered in 10 s, `EIO` the server failed, its answer was cut off before
+  an address, or it led over more than 16 aliases, `ENETUNREACH` no resolver is
+  known, `EOPNOTSUPP` a type that `netd` does not ask for (`mx`, `ptr`, `txt`).
+  (Until B-3l all of these read empty.) The lines are read through once, whatever
+  the offset, and an error is told to each read. One reader waits at a time, and a second is
+  told `EBUSY`. Both files are character devices to `stat`, which is what lets a
+  signal end a wait on them (ARCHITECTURE 8.8.3). It does not end the question;
+  the next read waits on. Names are compared without case, in `ndb` and in
+  answers. The name itself is not told: who asks for the canonical name
+  (`AI_CANONNAME`, `gethostbyname`) gets the name that was asked.
+- **For a listener** `cs` answers `*` for every address and port 0 for any:
+  `tcp!*!8080` is `/net/tcp/clone *!8080`, which `announce` takes. (Until B-3l it
+  asked a name server for `*`, and Go's `net.Listen(":8080")` crashed on the
+  empty answer.)
+- **As built, short of the text above:** `netd` asks the lease's first resolver
+  only, keeps no cache, and answers type `a` alone: no `ptr`, no `aaaa` (§18).
+- **Its random numbers** are ChaCha20 under a key of 32 bytes from the kernel's
+  generator (`usr/ports/smoltcp/patches/0007`). A DNS question's number and port
+  and a TCP connection's first sequence number are all that a forged segment must
+  carry, and beside the server's address all that a forged answer must; from
+  smoltcp's own generator two or three such numbers, seen by a server that a
+  machine dials, give all the later ones.
+- **Who may answer**: only the server that the question went to. What comes to a
+  question's port and is no answer to it goes on to the conversation that has the
+  port, if one has (`usr/ports/smoltcp/patches/0008`).
 - **`ndb`** — the network database (static config): host/network/service
   definitions, indented `attr=value` entries (the Plan 9 `ndb(6)` format).
   Location: **`/lib/ndb/local`** + `/lib/ndb/global`, read live (no caching
@@ -559,6 +591,12 @@ Interface configuration is `ctl` writes on `/net/ipifc/N/`, the Plan 9 idiom:
 - `bind ether <devpath>` — bind the interface to the NIC.
 - `unbind`, `remove ip` — teardown.
 
+The interface is the whole machine's, so its `ctl` is the one file of `/net` that the
+namespace does not govern alone: mode 0644, owned by the system. Anyone who can name it
+reads it, the system writes it (and who holds the capability to write any file, as
+`imperium` lends it). Until 2026-12-25 it was 0666, and any program could take the
+address from everybody. (Vote 224.)
+
 Two config sources, both native libthyla-rs tools:
 
 - **`ipconfig`** — applies static config (from a config file or argv) by
@@ -566,6 +604,14 @@ Two config sources, both native libthyla-rs tools:
 - **DHCP client** — smoltcp ships a DHCPv4 client; netd drives it on an
   interface marked dynamic, writing the leased address into `ipifc` and the
   resolver into `ndb`/`dns`. A `dhcpctl`-style native tool starts/stops it.
+  A start waits five seconds for the first lease, asks once a second meanwhile,
+  and then serves `/net` without one, and the client goes on asking (2026-12-25;
+  netd ended before). A lease of an address this machine cannot have is refused
+  and said so on the console. Whatever a server answers, after the start two
+  DISCOVERs are ten seconds apart, and a lease is not renewed sooner than ten
+  seconds after it was given, or half of a shorter one; nor does anything that
+  comes without a question of ours change it. `ipifc`'s `add` and `remove` end the client,
+  so that no lease changes what somebody set by hand; `renew` starts it again.
 
 QEMU user-mode networking (`slirp`, the default dev loop) hands out a lease via
 DHCP, so the DHCP path is the primary dev-loop config; static is the
@@ -1123,7 +1169,7 @@ and exercised by the `usr/virtio-net-*` probes:
   correctness is smoltcp's responsibility" stands).
 - Where it is wrong for a machine with many conversations, netd builds it
   patched: `usr/ports/smoltcp/patches` over the published crate, which stays as
-  it is in `third_party/rust` (`tools/patch-crates.py`, 2026-12-23). Six patches:
+  it is in `third_party/rust` (`tools/patch-crates.py`, 2026-12-25):
   - A hardware address is asked for once a second **for each address** (RFC 1122
     2.3.2.1), not once a second for the interface. With one clock for all, a
     half-open call from an address nobody has, or a peer that left the network,
@@ -1155,10 +1201,19 @@ and exercised by the `usr/virtio-net-*` probes:
     `a_long_answer_is_sent_once` counts what goes over a long one.
   - Every socket has its turn when the card is full: a pass goes on with the socket that
     found no room, not with the first of the set, which with fifteen others could have kept
-    every later one from sending.
+    every later one from sending. For that the driver has to say that the card is full, and
+    it does (`can_send`).
   - A keep-alive that was turned off is not sent once more: netd asks a peer whether it is
     there while an answer is owed, and every exchange had one more question ten seconds after
     its end.
+  - The DHCP client takes an answer only to a question it has asked, keeps the number of a
+    question it sends again, and does not let a server's answers set the pace of its own
+    questions: a lease is asked about ten seconds after the last time at the soonest, one
+    shorter than twenty at half its time.
+  - A wait for a neighbour ends. A socket that had given up, or had sent to somebody else
+    meanwhile, still counted as waiting, with a time that was past: netd looked a thousand
+    times a second after one name looked up while the router was away. And a changed
+    address, which forgets the neighbours, forgets when they were last asked for too.
   The crate's own tests pass on the patched tree (596, run by hand: they want packages that
   are not in `third_party`).
 - **Fallback** (ROADMAP §9.5 risk): if smoltcp can't cover a needed surface, a
@@ -1290,7 +1345,11 @@ client); net-4..net-8 complete the surface.
   shared-netd design does not preclude adding a per-territory mode behind a
   `nic_router`-style mux. Not v1.0.
 - **IPv6 hardening, IL, raw `/net/ether0`** — smoltcp provides IPv6; the net arc
-  proves IPv4 first. IL is a deliberate non-port (§3.1). A raw frame file is a
+  proves IPv4 first. Until then `/net/dns` has no `aaaa` answers, Pouch's
+  `getaddrinfo` says `EAI_NODATA` to `AF_INET6` without asking, and OpenSSL is built
+  without IPv6 (`OPENSSL_DEFINES` in tools/build.sh, vote 228): that switch goes with the
+  first AF_INET6 socket, and upstream's test of a datagram BIO then covers both. IL is a
+  deliberate non-port (§3.1). A raw frame file is a
   netd `/net/ether0` (§13), exposed only if a use case appears.
 - **`epoll`-shaped readiness** — out at v1.0 (ARCH §11.5); `poll`/`select`
   (§12.2) + Loom (§12.1) are the v1.0 readiness surfaces.

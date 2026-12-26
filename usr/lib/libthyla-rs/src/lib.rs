@@ -215,6 +215,7 @@ pub const T_SYS_HYPHA: u64            = 142;
 pub const T_SYS_WATERHOLE: u64        = 143;
 pub const T_SYS_OFFER: u64            = 144;
 pub const T_SYS_CLAIM: u64            = 145;
+pub const T_SYS_VECTOR_IO: u64        = 146;
 pub const T_SYS_BURROW_MAP_FILE: u64  = 126;
 /// SYS_BURROW_MAP_FILE: the file's own memory, which only a waterhole has.
 pub const T_BURROW_MAP_SHARED: u64    = 2;
@@ -335,7 +336,8 @@ pub const T_SYS_CONSOLE_OPEN: u64     = 64;
 // IM-2 (IMPERIUM-DESIGN.md 11.4): the clearance grant with a flags word (the
 // 40-byte /cap/grant form). flags 0 = a plain clearance grant;
 // T_CAP_GRANT_FLAG_PROPAGATING = the redeemed caps FLOW to the legate root's
-// rfork descendants (bounded to DAC_OVERRIDE|CHOWN|KILL by the kernel).
+// rfork descendants (bounded to DAC_OVERRIDE|CHOWN|KILL|POST_SERVICE|POWER
+// by the kernel).
 pub const T_SYS_CAP_GRANT_IMPERIUM: u64 = 111;
 pub const T_CAP_GRANT_FLAG_PROPAGATING: u64 = 1 << 0;
 pub const T_SYS_OPEN: u64             = 65;     // A-5b-0/stalk-1 multi-component open
@@ -966,6 +968,9 @@ pub const T_NOTE_BIT_TERM:       u8 = 7;
 // it likes. Catchable, default terminate, a bit each.
 pub const T_NOTE_BIT_USR1:       u8 = 8;
 pub const T_NOTE_BIT_USR2:       u8 = 9;
+// `threadint` -- a process ends a wait of one of its own threads. Posted to a thread
+// alone (SYS_POSTNOTE_TID), by its own process alone. Default ignore.
+pub const T_NOTE_BIT_THREADINT:  u8 = 10;
 
 // NOTE_MASK_SUPPORTED — the union of every NOTE_BIT_* the kernel knows
 // about today. Setting bits outside this is tolerated (no-op) so future
@@ -978,7 +983,7 @@ pub const T_NOTE_BIT_USR2:       u8 = 9;
 // ties it to the NoteClass set at compile time, which catches a variant added
 // without the bit; it CANNOT catch the kernel growing a bit this file never
 // hears about, because both sides of that check live here.
-pub const T_NOTE_MASK_SUPPORTED: u64 = 0x3ff;
+pub const T_NOTE_MASK_SUPPORTED: u64 = 0x7ff;
 
 // SYS_POSTNOTE sentinel for "send to my own Proc" (kernel maps pid == 0
 // to the calling Proc's pid; matches POSIX kill(0, sig) "send to my
@@ -1030,6 +1035,8 @@ pub const T_CAP_POST_SERVICE: u64 = 1 << 13; // elevated /srv posting, propagate
 // (STALK-DESIGN 5.2 / D8). joey -> login -> the per-user home proxy; the
 // user's shell is deliberately NOT given it.
 pub const T_CAP_TCB_DIAL: u64        = 1 << 14;
+/// Fork-grantable: writes `/ctl/power` (docs/POWER-DESIGN.md).
+pub const T_CAP_POWER: u64           = 1 << 15;
 pub const T_CAP_JIT: u64             = 1 << 11;  // elevation-only; code-Burrow creation (I-42)
 pub const T_CAP_AUDIO_GRAPH: u64     = 1 << 12;  // elevation-only; Nocturne whole-sink authority (I-46; NOCTURNE.md 6.8)
 
@@ -1115,8 +1122,9 @@ pub unsafe fn t_puts(buf: *const u8, len: usize) -> i64 {
     x0
 }
 
-// t_putstr — convenience: write a `&str` via t_puts. Safe wrapper
-// because `&str` carries length and points to valid memory.
+// t_putstr — convenience: write a `&str` to the log via t_puts. Safe wrapper
+// because `&str` carries length and points to valid memory. A screen need not
+// show the log: what a person has to know goes to a console descriptor.
 #[inline]
 pub fn t_putstr(s: &str) -> i64 {
     unsafe { t_puts(s.as_ptr(), s.len()) }
@@ -2042,6 +2050,52 @@ pub unsafe fn t_note_wait(how: u64, set: u64, record: *mut TNoteRecord, timeout_
     x0
 }
 
+// t_note_poll -- t_note_wait's third form (T_NOTE_WAIT_POLL): poll `nfds` records
+// under the note mask `mask`, with no window between the mask and the wait.
+// `timeout_ns` < 0 waits without end, 0 does not wait. The caller's mask is back
+// when it returns.
+//
+// Returns the count of ready fds, 0 at the deadline; -T_E_INTR when a caught note the
+// mask admits ended it, whose handler has run; -T_E_INVAL, -T_E_FAULT as t_poll.
+//
+// Safety: `fds` must point to `nfds` writable TPollFd records in user-VA memory.
+#[inline(always)]
+pub unsafe fn t_note_poll(mask: u64, fds: *mut TPollFd, nfds: usize, timeout_ns: i64) -> i64 {
+    let mut x0: i64 = T_NOTE_WAIT_POLL as i64;
+    asm!(
+        svc!(),
+        inlateout("x0") x0,
+        in("x1") mask,
+        in("x2") fds as u64,
+        in("x3") timeout_ns,
+        in("x4") nfds as u64,
+        in("x8") T_SYS_NOTE_WAIT,
+        options(nostack)
+    );
+    x0
+}
+
+// t_notify -- register the Proc's note handler, or take it back with 0. The kernel
+// enters it on the user stack with x0 = the note's name, x1 = its argument and x2 = its
+// row's flags, and it ends with SYS_NOTED. With no table (t_note_dispose) it catches
+// every note.
+//
+// Returns 0, or -1 for an address that is none of the caller's or not 4-aligned.
+//
+// Safety: `handler_va` must be a function that ends with SYS_NOTED and touches nothing
+// that the code it interrupts may hold.
+#[inline(always)]
+pub unsafe fn t_notify(handler_va: u64) -> i64 {
+    let mut x0: i64 = handler_va as i64;
+    asm!(
+        svc!(),
+        inlateout("x0") x0,
+        in("x8") T_SYS_NOTIFY,
+        options(nostack)
+    );
+    x0
+}
+
 // t_note_mask — swap the calling Thread's note_mask. `new_mask` is the
 // new mask (bit set = defer that note); if `old_mask_out_va` is
 // non-null, the previous mask is written there. Bits outside
@@ -2589,10 +2643,11 @@ pub const T_SRV_PEER_FLAG_CONSOLE_OWNER: u32 = 1 << 1;
 // concurrency lands at v1.x. At v1.0 corvus serves all conns single-
 // threaded via t_poll.
 //
-// Returns the connection Spoor fd (>=0) on success, -1 on:
+// Returns the connection Spoor fd (>=0) on success, -T_E_INTR when a caught note
+// ended the wait, -T_E_AGAIN on a listener that does not wait (t_set_nonblock) when no
+// client stands there, -1 on:
 //   - service_handle is not a KObj_Srv listener
 //   - listener torn down (poster exited / unposted)
-//   - blocked accept woken by signal (v1.x — at v1.0 there are none)
 #[inline(always)]
 pub unsafe fn t_srv_accept(service_handle: i64) -> i64 {
     let mut x0: i64 = service_handle;
@@ -2831,7 +2886,7 @@ pub unsafe fn t_cap_grant_clearance(
 // with a `flags` word. `flags` is 0 (a plain clearance grant) or
 // T_CAP_GRANT_FLAG_PROPAGATING (the target's scope becomes PROPAGATING: its
 // redeemed caps flow to its rfork descendants, which die with it; `cap_mask`
-// must then be within DAC_OVERRIDE|CHOWN|KILL). Caller must hold
+// must then be within DAC_OVERRIDE|CHOWN|KILL|POST_SERVICE|POWER). Caller must hold
 // CAP_GRANT_CLEARANCE (corvus). The target redeems via t_cap_use; a
 // PROPAGATING grant is redeemable only by a Proc in NO legate scope. Returns
 // 0 on success, -1 on gate fail / bad args / unknown flag / table full.
@@ -3663,6 +3718,44 @@ pub unsafe fn t_pwrite(spoor_fd: i64, buf: *const u8, len: usize, off: i64) -> i
         in("x2") len as u64,
         in("x3") off,
         in("x8") T_SYS_PWRITE,
+        options(nostack)
+    );
+    x0
+}
+
+/// An entry of `t_vector_io`: a buffer, or a part of one.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TVec {
+    pub base: *mut u8,
+    pub len: usize,
+}
+const _: () = assert!(core::mem::size_of::<TVec>() == 16);
+/// The most entries that `t_vector_io` takes.
+pub const T_VECTOR_MAX: usize = 1040;
+/// `t_vector_io`: a write, else a read.
+pub const T_VECTOR_WRITE: u64 = 1;
+/// `t_vector_io`: at the position given, else at the file's own.
+pub const T_VECTOR_AT: u64 = 2;
+
+// t_vector_io — one read or one write over several buffers: what t_read, t_write, t_pread
+// or t_pwrite does with one buffer as long as all of `vec` together. `off` is 0 without
+// T_VECTOR_AT. Returns bytes moved (>=0), or -errno.
+//
+// # Safety
+// Every entry names memory of the caller's that may be read, and without T_VECTOR_WRITE
+// written, for its length.
+#[inline(always)]
+pub unsafe fn t_vector_io(spoor_fd: i64, vec: &[TVec], off: i64, flags: u64) -> i64 {
+    let mut x0: i64 = spoor_fd;
+    asm!(
+        svc!(),
+        inlateout("x0") x0,
+        in("x1") vec.as_ptr() as u64,
+        in("x2") vec.len() as u64,
+        in("x3") off,
+        in("x4") flags,
+        in("x8") T_SYS_VECTOR_IO,
         options(nostack)
     );
     x0

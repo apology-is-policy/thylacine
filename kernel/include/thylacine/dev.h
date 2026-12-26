@@ -185,12 +185,32 @@ struct Dev {
     // shed drop live mounts.
     bool         devno_per_walker;
 
+    // The device number of this Dev's Spoors, minted by dev_register. An attach of a
+    // Dev with several instances gives its root one of its own instead. A Dev that
+    // was never registered (a test's) has 0.
+    u64          devno;
+
     // lends(c) -- may the resolver stand on `c`'s own position (spoor_lend) where it only
     // walks on from it or asks for its metadata? For a Dev whose walk takes something
     // bounded for the new position (a 9P fid): true while a zero-element walk of `c` would
     // decide nothing else. False, or no hook: the resolver clones, as a walk that stamps
     // its caller's instance (devno_per_walker) needs, and one that would fail.
     bool       (*lends)(struct Spoor *c);
+
+    // again(c, why) -- `c` is a mount's source, and its server may be gone. The root of the
+    // session that serves the same name now, referenced, which the resolver crosses into
+    // instead (docs/NET-SUPERVISION-DESIGN.md); or NULL, and it crosses `c` as ever. With a
+    // NULL, *why is the errno of a caller that ran out of memory, was interrupted or is the
+    // server itself, else 0.
+    // Sleeps while the name is opened. No hook: a source is never replaced.
+    struct Spoor *(*again)(struct Spoor *c, int *why);
+    // family(c) -- one value for the Spoors of every session that took another's place this
+    // way, the first one's among them; NULL for a Spoor of none. What a mount says of its
+    // source's device (MNOEXEC) holds for all of them. Constant for `c`; takes no lock.
+    const void  *(*family)(const struct Spoor *c);
+    // newest(c) -- the devno of the session that took the place of c's, 0 for none. Does not
+    // sleep; called under a Territory's ns_lock.
+    u64          (*newest)(const struct Spoor *c);
 
     // Lifecycle: called by the kernel.
     //   reset()    — re-initialize the dev (Plan 9 `dev->reset`);
@@ -489,8 +509,15 @@ struct Dev {
     // open (the image cache; spoor_keep): whatever c holds stops counting
     // against whoever opened it (ARCH 21.12 part 7). At most once for a Spoor,
     // on the thread that dropped the reference, and before c's close.
-    // NULL-permitted. May take a leaf lock; never sleeps.
+    // NULL-permitted. May sleep, as a close may: with c's session left to the cache
+    // alone, the cache closes what it keeps of it (unheld, below).
     void           (*handover)(struct Spoor *c);
+
+    // unheld(c) -- does nothing but the image cache hold c's session, so that nobody can
+    // open a file of it any more? Then an image of it is not kept past its last unmap
+    // (ARCH 21.12 part 7). NULL-permitted: a NULL slot is never unheld. Read under a
+    // Burrow's lock: takes none, never sleeps. Never goes back to false for good.
+    bool           (*unheld)(struct Spoor *c);
 
     // File locks (B-3h; ARCH 9.6.11). The lock state lives in the file's
     // server; these slots only forward to it. The first four are NULL-permitted
@@ -704,6 +731,8 @@ struct Dev *dev_lookup_by_name(const char *name);
 // Number of Devs registered (excluding the sentinel). Tests use this to
 // verify boot-time registration count.
 int dev_count(void);
+// The i-th registered Dev, in the order of registration.
+struct Dev *dev_at(int i);
 #endif // KERNEL_TESTS
 
 // spoor_open_errno — the cause a FAILED `Dev.open` left on `c`, dispatched by

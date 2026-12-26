@@ -193,7 +193,11 @@ TCB; the drivers under it are not. Responsibilities:
   on it in the namespace; the warden need not sequence — the filesystem does.
 - **Supervision**: a crashed driver is restarted per its manifest policy; the
   service file blinks. Bounded restart (back-off + a give-up threshold) so a
-  crash-looping driver does not spin.
+  crash-looping driver does not spin. Built for a driver's bring-up, for the
+  compositor, and for a standing driver that serves no name or whose manifest
+  says `clients = reopen` (section 6); any other named service that dies after
+  `READY` is named in the log and stays dead, since its clients' mounts died
+  with it.
 - **Lifecycle (persistent vs transient)**: a manifest's `lifecycle` declares
   whether the warden leaves a brought-up driver *resident*. A `persistent`
   service (e.g. `netd`) signals `READY` and the warden leaves it running past the
@@ -207,7 +211,8 @@ TCB; the drivers under it are not. Responsibilities:
   service also serves a namespace — it posts a `/srv` listener (e.g. `netd` posts
   `/srv/net` for joey to mount at `/net`), which requires
   `PROC_FLAG_MAY_POST_SERVICE`. The warden confers it **only on a persistent
-  driver** (`cmd.perm(MAY_POST_SERVICE)`), and may do so because the warden was
+  driver that serves a name** (`cmd.perm(MAY_POST_SERVICE)`; `serves = "none"` gets
+  nothing), and may do so because the warden was
   itself granted the bit by joey at spawn — the kernel's per-bit grant gate
   (console-attached OR already-holds) lets a bit-holder re-confer it. This is the
   one-hop service-post delegation joey → warden → driver; a transient driver
@@ -250,6 +255,7 @@ driver "rp1-eth" {
     serves    = "/dev/net/%instance"
     restart   = on-crash          # supervisor policy (section 5)
     lifecycle = persistent        # standing service; default: transient (section 5)
+    clients   = reopen            # started again when it dies; default: lost
     caps      = ["csprng"]        # optional; fork-grantable caps conferred by name
     sig       = "<ed25519 over the package>"       # optional; drives section 9
 }
@@ -260,11 +266,17 @@ resources, so a manifest cannot widen a driver's reach beyond its device. That
 intersection is the auditable-grant property (I-34) in one line. `lifecycle`
 (optional, default `transient`) declares whether the warden leaves the driver
 resident on `READY` — `persistent` for a standing service like `netd`, `transient`
-for a one-shot/demo the warden tears down (§5). `caps` (optional, default none;
+for a one-shot/demo the warden tears down (§5). `clients` (optional, default
+`lost`) says what becomes of those who mounted the driver's name when it dies:
+with `reopen` the next path that crosses such a mount opens the name again
+(NET-SUPERVISION-DESIGN.md), so the warden starts the driver again. It is for a
+service that others only mount; whoever holds a connection of its own to it has
+to connect again by itself. `caps` (optional, default none;
 added at H-4b-1) names the fork-grantable capabilities the warden confers on the
-driver beyond `CAP_HW_CREATE` — today only `csprng` (`CAP_CSPRNG_READ`, for a
+driver beyond `CAP_HW_CREATE` — `csprng` (`CAP_CSPRNG_READ`, for a
 driver that must mint unguessable tokens: tapestryd's one-shot placement claims,
-HALCYON.md 13.7; netd's sequence numbers, transaction ids and local ports). The names are the whole vocabulary: an unknown name is a
+HALCYON.md 13.7; netd's sequence numbers, transaction ids and local ports), and `power` and
+`tcb-dial` (`CAP_POWER`, `CAP_TCB_DIAL`, for the power button's: POWER-DESIGN.md section 2). The names are the whole vocabulary: an unknown name is a
 manifest parse error, so a typo can neither widen nor silently narrow a driver.
 The warden must itself hold every bit it confers (I-2: joey grants the warden
 exactly the set it may pass down), so the chain joey → warden → driver stays

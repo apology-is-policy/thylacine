@@ -10,12 +10,12 @@ pinned-by:
   - "specs/handles.tla::CapsCeiling, ElevationOnly"
 mirrors: []
 created: 2026-08-02
-updated: 2026-09-23
+updated: 2026-12-24
 ---
 ## The surface
 
 A capability is a per-Proc unforgeable bit in a `u64` gating a privileged
-kernel operation. Fifteen are defined; the next free bit is `1 << 15`.
+kernel operation. Sixteen are defined; the next free bit is `1 << 16`.
 
 Every bit belongs to exactly one of two classes, and the class is the whole
 security story:
@@ -33,6 +33,7 @@ vetted chain and can only ever narrow (I-2).
 | 5 | `CAP_SET_IDENTITY` | `SPAWN_IDENTITY_SET` — the setuid equivalent; kproc → joey → login |
 | 6 | `CAP_GRANT_CLEARANCE` | writing the clearance grant file — corvus alone |
 | 14 | `CAP_TCB_DIAL` | open=connect on a TCB **byte** service in `/srv` (U); kproc → joey → login → the per-user home proxy |
+| 15 | `CAP_POWER` | writing `/ctl/power`: every login session's end, and the machine's; kproc → joey → warden → the power button's driver ([[sub-kernel-power]], vote M124). A propagating grant may carry it too, and it alone of this table (vote M132, [[sub-kernel-caps]]) |
 
 **Elevation-only** — a member of `CAP_ELEVATION_ONLY`, deliberately
 *excluded* from `CAP_ALL`. No Proc holds one at creation, not even kproc,
@@ -61,7 +62,7 @@ specifically: I-42's own text requires the capability be non-heritable, and
 exclusion from `CAP_ALL` is exactly what delivers that.
 
 Reserved for later, one bit per domain: `CAP_NS_MOUNT`, `CAP_NS_BIND`,
-`CAP_NET_RAW`, `CAP_TIME_SET`, `CAP_REBOOT`.
+`CAP_NET_RAW`, `CAP_TIME_SET`.
 
 (Bits 12 and 13 were added without reaching this table and are recorded above
 as of 2026-09-23 -- the same drift this note's own closing section describes.)
@@ -77,7 +78,7 @@ never holds it and it can never be conferred; an elevation-only bit MUST NOT.
 in both sets. The COVERAGE half now exists too:
 
 ```c
-#define CAP_DEFINED (CAP_HW_CREATE | ... | CAP_POST_SERVICE | CAP_TCB_DIAL)
+#define CAP_DEFINED (CAP_HW_CREATE | ... | CAP_POST_SERVICE | CAP_TCB_DIAL | CAP_POWER)
 
 _Static_assert((CAP_ALL | CAP_ELEVATION_ONLY) == CAP_DEFINED, "caps.h drift: ...");
 ```

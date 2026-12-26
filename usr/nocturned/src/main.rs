@@ -66,6 +66,14 @@ const IDLE_STOP_PERIODS: u64 = 48;
 /// when no write is parked.
 const IDLE_POLL_MS: i32 = 100;
 
+/// How soon the CYCLE thread looks again after it found the graph held (ms).
+const MISS_RETRY_MS: i32 = 1;
+
+/// With fewer periods than this left at the device, a graph that is still held at the
+/// second look is not waited for. The device gives a period back when it has taken it over
+/// and not when it is heard, so there is time for a second look: a start takes all at once.
+const LOW_PERIODS: usize = 2;
+
 /// The CONTROL thread's poll timeout (ms) while any connection has a parked
 /// write: the cycle frees FIFO room by draining (~one period, 10.7 ms), and the
 /// control thread has no fd event for that (shared memory), so it re-checks at
@@ -264,14 +272,15 @@ extern "C" fn irq_entry(arg: u64) -> ! {
 /// The audio clock (D-1c). Runs one iteration per device period: try_lock the
 /// graph, pump the device (reap completions + refill each freed slot with a
 /// freshly-mixed period), decide start/stop, publish stats, then wait for the
-/// next period IRQ. A try_lock miss (the control thread is mid-edit) replays the
-/// last mixed period so the device never underruns -- "run last cycle's plan".
+/// next period IRQ. After a try_lock miss (the control thread is mid-edit) it looks
+/// again soon, and replays the last mixed period before the device underruns.
 fn cycle_run(snd: &mut VirtioSnd, sh: &'static Shared) -> ! {
     let mut idle_periods: u64 = 0;
-    // The last period we mixed; replayed on a try_lock miss so a brief control
-    // edit never starves the device. Voices do not advance on a replay -- they
-    // advance next period -- so no data is lost; at most one period repeats.
+    // The last period we mixed; replayed when a control edit outlasts what the device
+    // has queued. Voices do not advance on a replay, so no data is lost.
     let mut last_period = [0u8; snd::PERIOD_BYTES];
+    let mut last_sounds = false;
+    let mut misses: u32 = 0;
     loop {
         // Register-then-check (F1): snapshot `wake` BEFORE the pump reads the
         // used ring, so a poke landing after the pump but before we park is not
@@ -279,14 +288,17 @@ fn cycle_run(snd: &mut VirtioSnd, sh: &'static Shared) -> ! {
         // before re-arming it. An absorbed poke could still strand a completed
         // period until the 100ms backstop -- an audible dropout.
         let seen = sh.cycle_seen();
+        let mut wait_ms = IDLE_POLL_MS;
         match sh.graph.try_lock() {
             Some(mut g) => {
+                misses = 0;
                 if snd.started() {
                     let before = snd.stats;
-                    let reaped = snd.pump(|buf| {
+                    let reaped = snd.pump(snd::PERIODS, |buf| {
                         let any = g.next_period(buf);
                         let n = buf.len().min(snd::PERIOD_BYTES);
                         last_period[..n].copy_from_slice(&buf[..n]);
+                        last_sounds = any;
                         any
                     });
                     let real = (snd.stats.periods_played - before.periods_played)
@@ -307,6 +319,7 @@ fn cycle_run(snd: &mut VirtioSnd, sh: &'static Shared) -> ! {
                         let any = g.next_period(buf);
                         let n = buf.len().min(snd::PERIOD_BYTES);
                         last_period[..n].copy_from_slice(&buf[..n]);
+                        last_sounds = any;
                         any
                     }) {
                         say!("nocturned: stream start failed: {:?}", e);
@@ -336,15 +349,23 @@ fn cycle_run(snd: &mut VirtioSnd, sh: &'static Shared) -> ! {
                 g.capture_available = snd.has_capture();
             }
             None => {
-                // Graph edit in progress. Keep the device fed by REPLAYING the
-                // last mixed period; skip start/stop (they need the graph). A
-                // stopped stream just parks below until the edit clears.
-                if snd.started() {
-                    let _ = snd.pump(|buf| {
+                // Graph edit in progress, mostly a copy into a voice that is over in
+                // microseconds. A free slot can wait for that as long as the device has
+                // enough to play. After that the last mixed period is played again, one
+                // at a time. Start and stop need the graph and wait too.
+                wait_ms = MISS_RETRY_MS;
+                misses = misses.saturating_add(1);
+                if misses > 1 && snd.started() && snd.queued() < LOW_PERIODS {
+                    let again = snd.pump(1, |buf| {
                         let n = buf.len().min(snd::PERIOD_BYTES);
                         buf[..n].copy_from_slice(&last_period[..n]);
-                        false
+                        last_sounds
                     });
+                    // Silence that goes on is not a repeat.
+                    if last_sounds {
+                        snd.stats.periods_repeated =
+                            snd.stats.periods_repeated.saturating_add(again as u64);
+                    }
                 }
             }
         }
@@ -361,7 +382,7 @@ fn cycle_run(snd: &mut VirtioSnd, sh: &'static Shared) -> ! {
         // its start latency and a wedged device -- the pumps reap opportunistically
         // on whichever wake comes first. Park on the pre-pump `seen` so a poke
         // during this iteration is caught, not lost (register-then-check).
-        sh.cycle_park_since(seen, Duration::from_millis(IDLE_POLL_MS as u64));
+        sh.cycle_park_since(seen, Duration::from_millis(wait_ms as u64));
     }
 }
 

@@ -2,7 +2,9 @@
 use alloc::vec::Vec;
 use crate::wire::{Malformed, Reader, Wire};
 const MAGIC: u32 = 0x5255_434c; // LCUR
-pub const CAPS: u64 = ((1 << 14) - 1) & !((1 << 7) - 1);
+/// The rights a frame may name: the clearances, and CAP_POWER, which only an imperium gives. The
+/// renderer has a row for each and does not compile without.
+pub const CAPS: u64 = ((1 << 14) - 1) & !((1 << 7) - 1) | 1 << 15;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum State { Empty, Pending, Verifying, Denied, Locked, Expired, Gone, Cancelled, Success, Failed }
@@ -85,6 +87,13 @@ mod tests {
         let encoded = good.encode().unwrap();
         assert_eq!(Model::decode(&encoded), Ok(good.clone()));
         for n in 0..encoded.len() { assert!(Model::decode(&encoded[..n]).is_err()); }
+        for bit in 0..64 {
+            let m = Model {
+                caps: 1 << bit,
+                ..good.clone()
+            };
+            assert_eq!(m.encode().is_ok(), matches!(bit, 7..=13 | 15), "bit {bit}");
+        }
         let mut bad = good.clone(); bad.caps |= 1 << 63; assert!(bad.encode().is_err());
         let mut bad = good.clone(); bad.user.push(0x1b); assert!(bad.encode().is_err());
         let mut bad = good.clone(); bad.user = alloc::vec![b'a'; 33]; assert!(bad.encode().is_err());

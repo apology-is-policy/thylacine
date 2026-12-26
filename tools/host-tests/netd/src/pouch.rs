@@ -98,6 +98,19 @@ struct Msg {
     flags: i32,
 }
 
+/// struct addrinfo.
+#[repr(C)]
+struct Info {
+    flags: i32,
+    family: i32,
+    kind: i32,
+    proto: i32,
+    len: u32,
+    addr: *const [u8; 16],
+    canon: *const u8,
+    next: *const Info,
+}
+
 /// struct mmsghdr.
 #[repr(C)]
 struct Many {
@@ -135,6 +148,22 @@ extern "C-unwind" {
     fn ty_fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn ty_pthread_setcancelstate(new: i32, old: *mut i32) -> i32;
     fn ty_try(f: *const (), a: *const i64, r: *mut i64) -> i32;
+    fn ty_getaddrinfo(
+        node: *const u8,
+        service: *const u8,
+        hints: *const Info,
+        res: *mut *const Info,
+    ) -> i32;
+    fn ty_freeaddrinfo(res: *const Info);
+    fn ty_getnameinfo(
+        a: *const u8,
+        n: u32,
+        node: *mut u8,
+        nodelen: u32,
+        service: *mut u8,
+        servicelen: u32,
+        flags: i32,
+    ) -> i32;
     fn ty_ask(
         ip: *const [u8; 4],
         servers: i32,
@@ -160,15 +189,21 @@ macro_rules! c {
     };
 }
 
-/// A call that the thread may be cancelled in: `None` if it was.
-macro_rules! may {
+/// A call that the thread may be cancelled in, and what it returned: `None` if it was.
+macro_rules! ends {
     ($f:ident($($a:expr),*)) => {{
         let mut a = vec![$($a as i64),*];
         a.resize(6, 0);
         let mut r = 0i64;
         let ended = unsafe { ty_try($f as *const (), a.as_ptr(), &mut r) };
-        (ended == 0).then(|| got(r as i32 as i64))
+        (ended == 0).then_some(r as i32)
     }};
+}
+
+macro_rules! may {
+    ($($call:tt)*) => {
+        ends!($($call)*).map(|r| got(r as i64))
+    };
 }
 
 fn addr(ip: [u8; 4], port: u16) -> [u8; 16] {
@@ -988,18 +1023,26 @@ fn a_thread_is_cancelled() {
         (first, m, may!(ty_recv(b, m.as_mut_ptr(), 9, WAITALL)))
     });
     assert_eq!(r, (Some(Ok(3)), *b"abc\0\0\0\0\0\0", None));
-    let sent = move || {
-        let mut long = pattern(100_000);
+    // Two buffers are one call. Cancelled under way it is told whole if it need not wait,
+    // and cut short if it does.
+    let sent = move |len: usize, soon: bool| {
+        let mut long = pattern(len);
         let (x, y) = long.split_at_mut(10);
         let mut v = [iov(x), iov(y)];
         let m = msg(&mut v);
-        // It is cancelled while the first of two steps is under way.
-        here().lock().0.before = Some(("write", Box::new(|p| p.cancel())));
+        if soon {
+            here().lock().0.before = Some(("write", Box::new(|p| p.cancel())));
+        }
         let first = may!(ty_sendmsg(a, &m as *const Msg, 0));
         (first, may!(ty_send(a, b"x".as_ptr(), 1, 0)))
     };
-    assert_eq!(p.thread(sent).1.join().unwrap(), (Some(Ok(4096)), None));
-    assert_eq!(recv(b, 4096, WAITALL).unwrap(), &pattern(100_000)[..4096]);
+    let r = p.thread(move || sent(100_000, true)).1.join().unwrap();
+    assert_eq!(r, (Some(Ok(100_000)), None));
+    assert_eq!(recv(b, 100_000, WAITALL).unwrap(), pattern(100_000));
+    let (first, next) = ended(&p, move || sent(500_000, false));
+    let k = first.unwrap().unwrap() as usize;
+    assert!((11..500_000).contains(&k) && next.is_none());
+    assert_eq!(recv(b, k, WAITALL).unwrap(), &pattern(500_000)[..k]);
     p.turns(5);
     assert_eq!((waiting(a), waiting(b)), (Ok(0), Ok(0)));
     // A thread that cannot be cancelled now goes on, and stays so.
@@ -1167,6 +1210,19 @@ fn vectors_of_a_stream() {
     let (mut x, mut y) = ([0u8; 2], [0u8; 99]);
     let r = c!(ty_recvmsg(b, &mut msg(&mut [iov(&mut x), iov(&mut y)]), 0));
     assert_eq!((r, x, &y[..5]), (Ok(7), *b"\0\x05", &b"hello"[..]));
+    // What came first may end where a piece of the room does.
+    assert_eq!(send(a, b"thyl", 0), Ok(4));
+    assert_eq!(poll(b, POLLIN, 5000), POLLIN);
+    p.lock().0.calls.clear();
+    let (_, t) = p.thread(move || {
+        let (mut x, mut y) = ([0u8; 4], [0u8; 5]);
+        let mut v = [iov(&mut x), iov(&mut y)];
+        (c!(ty_recvmsg(b, &mut msg(&mut v), WAITALL)), x, y)
+    });
+    p.until("it takes the first", |k| k.calls.contains(&"read"));
+    std::thread::sleep(Wait::from_millis(20));
+    assert_eq!(send(a, b"acine", 0), Ok(5));
+    assert_eq!(t.join().unwrap(), (Ok(9), *b"thyl", *b"acine"));
     assert_eq!(p.lock().0.mapped, 0);
 }
 
@@ -1202,26 +1258,22 @@ fn an_error_after_some_bytes_is_told_next() {
     let (x, y, z) = t.join().unwrap();
     assert!((1..500_000).contains(&x.unwrap()));
     assert_eq!((y, z), (Err(ECONNRESET), Ok(vec![])));
-    // The same if it comes between two steps.
+    // The same of two buffers, cut short in the second.
     let (a, b) = connection();
     PORT.with(|v| v.set(me(a).unwrap().1));
     let _ = b;
-    let mut long = pattern(500_000);
-    let (x, y) = long.split_at_mut(10);
-    let mut v = [iov(x), iov(y)];
-    let second: Box<dyn FnOnce(&Proc)> = Box::new(move |p| {
-        reset(p, a);
-        p.turns(5);
+    let (_, t) = p.thread(move || {
+        let mut long = pattern(500_000);
+        let (x, y) = long.split_at_mut(10);
+        let mut v = [iov(x), iov(y)];
+        let sent = c!(ty_sendmsg(a, &msg(&mut v), 0));
+        (sent, recv(a, 9, 0), recv(a, 9, 0))
     });
-    p.lock().0.before = Some((
-        "write",
-        Box::new(|p| p.lock().0.before = Some(("write", second))),
-    ));
-    assert_eq!(c!(ty_sendmsg(a, &msg(&mut v), 0)), Ok(4096));
-    assert_eq!(
-        (recv(a, 9, 0), recv(a, 9, 0)),
-        (Err(ECONNRESET), Ok(vec![]))
-    );
+    std::thread::sleep(Wait::from_millis(100));
+    reset(&p, a);
+    let (x, y, z) = t.join().unwrap();
+    assert!((11..500_000).contains(&x.unwrap()));
+    assert_eq!((y, z), (Err(ECONNRESET), Ok(vec![])));
     // One of several steps that moves nothing is told it, and takes it.
     for out in [true, false] {
         let (a, _b) = connection();
@@ -1537,7 +1589,11 @@ fn a_file_is_no_socket() {
         assert_eq!(r, nothing);
     }
     // One of another family is a socket until it is closed.
-    let s = c!(ty_socket(1, STREAM, 0)).unwrap() as i32;
+    let s = p.open_end(End {
+        accepted: true,
+        largest: 4096,
+        ..End::default()
+    });
     for want in [Ok(0), Err(EBADF)] {
         let null = std::ptr::null_mut();
         assert_eq!(c!(ty_sendmmsg(s, std::ptr::null_mut(), 0, 0)), want);
@@ -1606,10 +1662,10 @@ fn an_end_of_a_pair_is_told_from_a_conversation() {
         for how in 0..3 {
             assert_eq!(c!(ty_shutdown(s, how)), Err(EOPNOTSUPP));
         }
-        assert_eq!(bind(s, HERE, 0), Err(EOPNOTSUPP));
-        assert_eq!(connect(s, HERE, 1), Err(EOPNOTSUPP));
-        assert_eq!(c!(ty_listen(s, 1)), Err(EOPNOTSUPP));
-        assert_eq!(accept(s), Err(EOPNOTSUPP));
+        assert_eq!(bind(s, HERE, 0), Err(EINVAL));
+        assert_eq!(connect(s, HERE, 1), Err(EISCONN));
+        assert_eq!(c!(ty_listen(s, 1)), Err(EINVAL));
+        assert_eq!(accept(s), Err(EINVAL));
 
         // It has its peer: a name is refused, one of its own family and any other.
         let family = [1u8, 0, b'/', 0];
@@ -1684,7 +1740,13 @@ fn an_end_of_a_pair_is_told_from_a_conversation() {
             msg: msg(std::slice::from_mut(i)),
             len: 99,
         });
-        let r = c!(ty_recvmmsg(s, many.as_mut_ptr(), 2, 0, std::ptr::null_mut()));
+        let r = c!(ty_recvmmsg(
+            s,
+            many.as_mut_ptr(),
+            2,
+            0,
+            std::ptr::null_mut()
+        ));
         assert_eq!((r, many.map(|m| m.len)), (Ok(2), [3, 5]));
         assert_eq!((&b2[0][..3], &b2[1][..5]), (&b"one"[..], &b"three"[..]));
         assert_eq!(recv(s, 9, PEEK), Err(EOPNOTSUPP));
@@ -2016,6 +2078,13 @@ fn a_datagram_in_pieces() {
     assert_eq!(cut(TRUNC | PEEK), Ok(9));
     assert_eq!(cut(PEEK), Ok(4));
     assert_eq!(recv(a, 0, 0), Ok(vec![]));
+    // So it is however much longer, and where the room is more than any datagram needs.
+    assert_eq!(say(&[0, 9000], &mut []), Ok(9000));
+    assert_eq!(cut(TRUNC | PEEK), Ok(9000));
+    let mut m = vec![0xaau8; 40_000];
+    let r = c!(ty_recv(a, m.as_mut_ptr(), 40_000, TRUNC));
+    assert_eq!(r, Ok(9000));
+    assert!(m[..9000] == whole[..] && m[9000..].iter().all(|&b| b == 0xaa));
     assert_eq!(recv(a, 9, DONTWAIT), Err(EAGAIN));
 
     // The address it leaves from can be chosen, and not the interface.
@@ -2151,4 +2220,259 @@ fn a_connected_datagram_socket() {
         &mut from.1
     ));
     assert_eq!((r, from.1), (Ok(0), 0));
+}
+
+const EAI_NONAME: i32 = -2;
+const EAI_AGAIN: i32 = -3;
+const EAI_FAIL: i32 = -4;
+const EAI_NODATA: i32 = -5;
+const EAI_SYSTEM: i32 = -11;
+const AI_CANONNAME: i32 = 2;
+
+fn zero(s: &str) -> Vec<u8> {
+    [s.as_bytes(), &[0]].concat()
+}
+
+unsafe fn chars(p: *const u8) -> String {
+    let c = std::ffi::CStr::from_ptr(p.cast());
+    c.to_str().unwrap().into()
+}
+
+/// What `host` leads to for a program that means to call port 443 there, and its name.
+fn resolve(host: &str, family: i32) -> Result<(Vec<Name>, String), i32> {
+    let hints = Info {
+        flags: AI_CANONNAME,
+        family,
+        kind: STREAM,
+        proto: 0,
+        len: 0,
+        addr: std::ptr::null(),
+        canon: std::ptr::null(),
+        next: std::ptr::null(),
+    };
+    let mut res = std::ptr::null();
+    unsafe {
+        let r = ty_getaddrinfo(zero(host).as_ptr(), zero("443").as_ptr(), &hints, &mut res);
+        if r != 0 {
+            return Err(r);
+        }
+        let canon = chars((*res).canon);
+        let mut all = Vec::new();
+        let mut i = res;
+        while let Some(info) = i.as_ref() {
+            assert_eq!((info.family, info.kind, info.len), (2, STREAM, 16));
+            all.push(name(&*info.addr));
+            i = info.next;
+        }
+        ty_freeaddrinfo(res);
+        Ok((all, canon))
+    }
+}
+
+/// A program, and the resolver at the other end of its machine's cable. The cable is only
+/// touched under the program's lock.
+fn asking() -> (Proc, crate::NicDevice) {
+    let (m, far) = with_a_resolver();
+    (Proc::new(m, None), far)
+}
+
+/// The next question that reaches the resolver.
+fn next(p: &Proc, far: &crate::NicDevice) -> (u16, Vec<u8>) {
+    let mut q = Vec::new();
+    p.until("a question comes", |_| {
+        q = questions(far);
+        !q.is_empty()
+    });
+    assert_eq!(q.len(), 1);
+    q.remove(0)
+}
+
+fn bring(p: &Proc, frame: Vec<u8>) {
+    p.lock().0.us.nic.bring(frame);
+}
+
+#[test]
+fn a_program_finds_a_host() {
+    let (p, far) = asking();
+    for (host, family) in [("a.test", 0), ("a.test.", 2)] {
+        let (_, t) = p.thread(move || resolve(host, family));
+        let q = next(&p, &far);
+        assert_eq!(q.1[12..], [&labels("a.test")[..], &[0, 1, 0, 1]].concat());
+        let two = [("a.test", Ok([1, 2, 3, 4])), ("a.test", Ok([5, 6, 7, 8]))];
+        bring(&p, answer(&q, 0, &two));
+        p.until("it is told", |_| t.is_finished());
+        let (all, canon) = t.join().unwrap().unwrap();
+        assert_eq!(all, [([1, 2, 3, 4], 443), ([5, 6, 7, 8], 443)]);
+        assert_eq!(canon, "a.test");
+        assert_eq!(p.lock().0.open_fds(), 0);
+    }
+    // As many as an answer can have.
+    let (_, t) = p.thread(|| resolve("a.test", 0));
+    let q = next(&p, &far);
+    let many: Vec<_> = (100..116)
+        .map(|n| ("a.test", Ok([222, 222, 222, n])))
+        .collect();
+    bring(&p, answer(&q, 0, &many));
+    let (all, _) = t.join().unwrap().unwrap();
+    assert_eq!(all.len(), 16);
+    assert_eq!(all[15], ([222, 222, 222, 115], 443));
+}
+
+/// What a browser may remember and what it may not.
+#[test]
+fn a_program_learns_why_there_is_no_address() {
+    let (p, far) = asking();
+    for (flags, why) in [
+        (3, EAI_NONAME),
+        (0, EAI_NONAME),
+        (2, EAI_AGAIN),
+        (5, EAI_AGAIN),
+    ] {
+        let (_, t) = p.thread(|| resolve("a.test", 0));
+        let q = next(&p, &far);
+        bring(&p, answer(&q, flags, &[]));
+        assert_eq!(t.join().unwrap(), Err(why), "{flags}");
+    }
+    let (_, t) = p.thread(|| resolve("a.test", 0));
+    next(&p, &far);
+    later(&mut p.lock().0.us, 11);
+    p.until("nobody answers", |_| t.is_finished());
+    assert_eq!(t.join().unwrap(), Err(EAI_AGAIN));
+    questions(&far);
+
+    // What needs no resolver: nobody is asked, and what can be answered is.
+    assert_eq!(resolve("localhost", 0).unwrap().0, [(HERE, 443)]);
+    assert_eq!(resolve("10.0.0.7", 2).unwrap().0, [([10, 0, 0, 7], 443)]);
+    assert_eq!(resolve("a.test", 10), Err(EAI_NODATA));
+    let long = "x".repeat(300);
+    for no in [
+        "a.test aaaa",
+        "a.test\n",
+        " a.test",
+        "a.test..",
+        ".",
+        "",
+        "a..test",
+        &long,
+    ] {
+        assert_eq!(resolve(no, 0), Err(EAI_NONAME), "{no:?}");
+    }
+    p.turns(3);
+    assert!(questions(&far).is_empty());
+
+    p.lock().0.us.net.reseed_resolver(None);
+    assert_eq!(resolve("a.test", 0), Err(EAI_AGAIN));
+    // Its own shortage, and no network in its name space.
+    p.lock().0.limit = 0;
+    assert_eq!(resolve("a.test", 0), Err(EAI_SYSTEM));
+    assert_eq!(unsafe { ty_errno() }, EMFILE);
+    p.lock().0.limit = 9;
+    p.lock().0.mount = None;
+    assert_eq!(resolve("a.test", 0), Err(EAI_SYSTEM));
+    assert_eq!(unsafe { ty_errno() }, 2);
+    assert_eq!(p.lock().0.open_fds(), 0);
+}
+
+/// A signal's handler runs and the wait goes on, for the answer to the same question. Who is
+/// cancelled leaves nothing open.
+#[test]
+fn a_program_that_waits_for_a_host_is_disturbed() {
+    let (p, far) = asking();
+    let (q, t) = p.thread(|| resolve("a.test", 0));
+    let asked = next(&p, &far);
+    for _ in 0..3 {
+        std::thread::sleep(Wait::from_millis(5));
+        q.note.store(true, Ordering::SeqCst);
+        p.until("the note is taken", |_| !q.note.load(Ordering::SeqCst));
+    }
+    std::thread::sleep(Wait::from_millis(5));
+    assert!(!t.is_finished() && questions(&far).is_empty());
+    bring(&p, answer(&asked, 0, &[("a.test", Ok([1, 2, 3, 4]))]));
+    assert_eq!(t.join().unwrap().unwrap().0, [([1, 2, 3, 4], 443)]);
+
+    // Another server may do its work while the question is written, as Plan 9's does.
+    p.lock().0.other = Some(b"5.6.7.8\n");
+    p.lock().0.busy = true;
+    let (q, t) = p.thread(|| resolve("b.test", 0));
+    q.note.store(true, Ordering::SeqCst);
+    p.until("the note is taken", |_| !q.note.load(Ordering::SeqCst));
+    p.lock().0.busy = false;
+    assert_eq!(t.join().unwrap().unwrap().0, [([5, 6, 7, 8], 443)]);
+    p.lock().0.other = None;
+
+    let ask = || {
+        let (host, mut res) = (zero("a.test"), std::ptr::null::<Info>());
+        let none = std::ptr::null::<u8>();
+        ends!(ty_getaddrinfo(
+            host.as_ptr(),
+            none,
+            none,
+            &mut res as *mut _
+        ))
+    };
+    let (q, t) = p.thread(ask);
+    next(&p, &far);
+    q.cancel();
+    q.note.store(true, Ordering::SeqCst);
+    assert_eq!(t.join().unwrap(), None);
+    assert_eq!(p.lock().0.open_fds(), 0);
+    // Nothing tells it before the answer is there, and that may be the end of its work.
+    for code in [3, 2] {
+        p.lock().0.calls.clear();
+        let (q, t) = p.thread(ask);
+        let asked = next(&p, &far);
+        p.until("it reads", |k| k.calls.contains(&"read"));
+        q.cancel();
+        bring(&p, answer(&asked, code, &[]));
+        let end = t.join().unwrap();
+        assert!(
+            end.is_some(),
+            "it came out of the lookup, whose end is what is asked about"
+        );
+        assert_eq!(p.lock().0.open_fds(), 0);
+    }
+}
+
+/// A name space may have another server's file there. It is read from its beginning, though
+/// the question was written there, and an answer without one address in it is no "no".
+#[test]
+fn an_answer_that_is_none() {
+    let (p, _far) = asking();
+    let one = Ok([([1, 2, 3, 4], 443)].to_vec());
+    for (text, want) in [
+        (&b"who knows\n"[..], Err(EAI_FAIL)),
+        (b"1.2.3.4", Err(EAI_FAIL)),
+        (b"\n", Err(EAI_FAIL)),
+        (b"1.2.3.4.5\n1.2.3.400\n::1\n", Err(EAI_FAIL)),
+        (b"who knows\n1.2.3.4\n", one.clone()),
+        (b"1.2.3.4\n1.2.3", one),
+        (b"", Err(EAI_NONAME)),
+    ] {
+        p.lock().0.other = Some(text);
+        let got = resolve("a.test", 0).map(|(at, _)| at);
+        assert_eq!(got, want, "{:?}", text.escape_ascii().to_string());
+    }
+    assert_eq!(p.lock().0.open_fds(), 0);
+}
+
+/// There is no way from an address to its name. That is said at once.
+#[test]
+fn an_address_stays_a_number() {
+    const NUMERICHOST: i32 = 1;
+    const NAMEREQD: i32 = 8;
+    let (p, far) = asking();
+    let at = addr([1, 2, 3, 4], 443);
+    let whose = |flags| {
+        let (mut node, mut service) = ([0u8; 64], [0u8; 64]);
+        let (n, s) = (node.as_mut_ptr(), service.as_mut_ptr());
+        let r = unsafe { ty_getnameinfo(at.as_ptr(), 16, n, 64, s, 64, flags) };
+        let text = |b: &[u8]| unsafe { chars(b.as_ptr()) };
+        (r, text(&node), text(&service))
+    };
+    let number = (0, "1.2.3.4".into(), "443".into());
+    assert_eq!(whose(0), number);
+    assert_eq!(whose(NUMERICHOST), number);
+    assert_eq!(whose(NAMEREQD).0, EAI_NONAME);
+    p.turns(3);
+    assert!(questions(&far).is_empty());
 }

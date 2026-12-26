@@ -709,8 +709,9 @@ containment, and namespace-as-capability — is the NOVEL claim (§11).
   the unbounded device wait separate preserves the cycle's deadline backstop.
   The cycle and control share the graph under a lock the cycle thread
   takes non-blockingly (a failed `try_lock` in the cycle = "graph edit in
-  progress, run last cycle's plan"), and the control thread never holds it
-  across a 9P reply. This is a §"Self-audit" multi-thread-per-Proc surface
+  progress": it looks again after 1 ms, and plays the last period once more only
+  when it is held at the second look too and fewer than two are left at the device),
+  and the control thread never holds it across a 9P reply. This is a §"Self-audit" multi-thread-per-Proc surface
   and is prosecuted as such.
 - **libnocturne** (`usr/lib/libnocturne`, no_std, the libtapestry idiom):
   opens the tree, maps the node ring, waits on the period, and links

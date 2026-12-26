@@ -20,7 +20,7 @@ design:
   - "docs/TAPESTRY.md section 18.7 (the renderer drain/feed)"
   - "docs/LIFE-SUPPORT.md LS-8"
 created: 2026-08-02
-updated: 2026-11-09
+updated: 2026-12-25
 ---
 ## Graphical attention and serial posture
 
@@ -312,6 +312,11 @@ flag because its other caller, `cons_kernel_writer_begin`, has no EL0 to return
 `-EINTR` to: it passes false, and a caught note never ends that park. Every
 exit releases what the call took, the reader slot or the writer role.
 
+`cons_kernel_flush` sends what the ring holds to the UART and takes no role. It is
+for the one caller after which nothing drains the ring, the end of the machine
+([[sub-kernel-power]]). It ends when the ring is empty, or when the UART's own wait
+runs out: then nobody reads the wire, and another round would wait as long again.
+
 A short write means the same to both sinks. The process write taps the renderer
 drain once, after its pushes, with what went out, so the count it returns is
 what reached the serial ring and the drain alike, and a caller that sends the
@@ -450,7 +455,7 @@ renderer can reach that read.
 
 The control surface is a **file with a text grammar**, not an ioctl — the Plan 9
 idiom. Whitespace-separated `+name`/`-name` mode tokens, plus three value verbs —
-`winsize <cols> <rows>`, `beacon <tier>`, and `serialsilent <0|1>` — all staged in
+`winsize <cols> <rows>`, `beacon <tier>`, `serialsilent <0|1>` and `logserial <0|1>` — all staged in
 the same atomic parse as the mode tokens.
 
 **The whole write is atomic**: every token is parsed before any is applied, so a
@@ -505,6 +510,23 @@ blocked nor errored; only the bytes are not emitted), read locklessly in the
 termios flag, and the SAK path restores serial output unconditionally
 (`cons_serial_silent_clear`, the audit F2 fix) so the trusted path is never left
 dark.
+
+**The log is a stream of its own (DISPLAY-MODES 3.5, [[dec-2026-12-25-the-log-off-the-screen]]).** `SYS_PUTS`
+enters by `cons_log_write`, everything else by `cons_output_write`; both are `cons_write`, with the same
+role, units, freeze and short counts. `cons_write` decides two things once for each call. The bytes are
+`loud` when they are the log's and the renderer has said `logserial 1`: they reach the serial ring though
+`serial_silent` is set, and are cooked with ONLCR whatever the termios word says, for that is the mode of
+whoever has the screen. They stay `aside`, off the drain, unless the writer has `PROC_FLAG_POWER_KEEPER`
+([[sub-kernel-power]]): the steps of a shutdown are for the person in front of the screen and for the Mac
+app, which reads them from the serial line. Such a chunk is tapped whole first and then copied to the line,
+whether the line is silenced for the rest or not (it is not before the renderer's first picture, nor after a
+BREAK on it); a line that nobody takes from cuts the copy, and the count that the writer gets is the screen's. There is no state in which the log has no medium: with the
+drain closed it goes to the serial line by the ordinary way. The
+flag lives under the console lock beside `beacon_tier` and is reset with it before the drain is disarmed. A
+word that is said after the open of a drain is therefore the opener's own, and nobody before it wipes it. One
+that is said before the open can be wiped by the close of the renderer before; aurora says `logserial 1` before
+its open, so that no line gets into the drain, and once more after it. The SAK does not touch the flag, since
+the log is on the serial line already.
 
 ### The renderer drain and feed
 

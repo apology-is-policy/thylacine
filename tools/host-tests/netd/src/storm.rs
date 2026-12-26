@@ -1230,6 +1230,62 @@ fn it_sleeps_while_nobody_wants_anything() {
     assert!(p.open.is_empty() && libthyla_rs::slept() >= 50);
 }
 
+/// Programs may have every connection but one. That is the system's, whose mount at /net is
+/// opened again when netd is a new one: it gets in behind any number of theirs.
+#[test]
+fn the_systems_place_is_not_a_programs() {
+    let dir = std::env::temp_dir().join(format!("netd-place-{}", std::process::id()));
+    let _ = std::fs::remove_file(&dir);
+    let listener = std::os::unix::net::UnixListener::bind(&dir).unwrap();
+    let m = &mut alone();
+    let own = std::mem::replace(&mut m.clients, Clients::new(listener.as_raw_fd() as i64));
+    let program = Some((1, 4242));
+    // One whom the kernel does not name, or who is gone, is a program too.
+    libthyla_rs::peers(&[None, Some((0, libthyla_rs::T_PRINCIPAL_SYSTEM))]);
+    libthyla_rs::peers(&[program; MAX_CONNS + 2]);
+    let mut callers: Vec<_> = (0..MAX_CONNS + 5)
+        .map(|_| UnixStream::connect(&dir).unwrap())
+        .collect();
+    std::fs::remove_file(&dir).unwrap();
+    for _ in 0..40 {
+        m.round();
+    }
+    let systems = |c: &Clients| c.conns.iter().filter(|c| c.the_systems).count();
+    assert_eq!((m.clients.conns.len(), systems(&m.clients)), (MAX_CONNS, 1));
+    // The programs that found no room are told so, and do not wait.
+    let told: Vec<_> = callers.iter_mut().map(hung_up).collect();
+    let late = MAX_CONNS - 1..MAX_CONNS + 4;
+    assert!(
+        told.iter()
+            .enumerate()
+            .all(|(i, &gone)| gone == late.contains(&i)),
+        "{told:?}"
+    );
+    // One of them ends, and its place is a program's again; the system's end leaves its own.
+    drop(callers.remove(0));
+    let last = callers.len() - 1;
+    drop(callers.remove(last));
+    for _ in 0..10 {
+        m.round();
+    }
+    assert_eq!(
+        (m.clients.conns.len(), systems(&m.clients)),
+        (MAX_CONNS - 2, 0)
+    );
+    // The system's connection is not one of the programs', whichever comes first.
+    let _one = connect(&mut m.clients);
+    libthyla_rs::peers(&[program]);
+    let _other = connect(&mut m.clients);
+    assert_eq!((m.clients.conns.len(), systems(&m.clients)), (MAX_CONNS, 1));
+    drop(std::mem::replace(&mut m.clients, own).conns);
+}
+
+/// Whether netd has closed this connection.
+fn hung_up(c: &mut UnixStream) -> bool {
+    c.set_nonblocking(true).unwrap();
+    matches!(std::io::Read::read(c, &mut [0]), Ok(0))
+}
+
 /// Send `all` bytes from one machine to another `ms` milliseconds away. The bytes of data that
 /// left, and the milliseconds it took. The card takes `room` frames at a time and the line
 /// `rate` a millisecond; it loses those that `loses` says, by their number. `half` for a
@@ -1346,11 +1402,9 @@ fn dice(seed: u64) -> Dice {
 
 /// Where the dice stand in the end, and the sum of all that netd said to the card.
 fn storm(seed: u64, passes: u32) -> (u64, u64) {
-    let (mut m, far) = on_a_cable();
+    let (mut m, far) = lease::asks();
     let d = &mut dice(seed);
     let mut said = std::hash::DefaultHasher::new();
-    m.net.ifc_clear();
-    m.net.dhcp = Some(m.net.sockets.add(dhcpv4::Socket::new()));
     let mut world = Network {
         last: Vec::new(),
         windows: HashMap::new(),
@@ -1467,7 +1521,8 @@ fn storm(seed: u64, passes: u32) -> (u64, u64) {
     );
     assert_eq!(net.udp_leaving.len(), 0);
     assert_eq!(net.lo.as_ref().unwrap().sockets.iter().count(), 0);
-    let own = 1 + net.dns.is_some() as usize;
+    // An address set by hand ends the DHCP client.
+    let own = [net.dhcp, net.dns].iter().flatten().count();
     assert_eq!(net.sockets.iter().count(), own);
     (d.0, said.finish())
 }

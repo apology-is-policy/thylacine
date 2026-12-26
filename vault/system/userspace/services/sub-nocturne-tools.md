@@ -34,7 +34,7 @@ hazards: []
 abis: []
 design: [docs/NOCTURNE.md]
 created: 2026-09-17
-updated: 2026-09-17
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -47,7 +47,8 @@ protocol and its authority boundary, rather than owning audio hardware.
 `nocturne-vol` reads levels or submits one validated volume-control line on a
 fresh `/srv/nocturne-ctl` connection. The server decides whether that peer may
 change sink controls. The shared playback mount does not substitute for this
-per-client authority check.
+per-client authority check. The levels go to its standard output, a refusal to its
+standard error, nothing to the log.
 
 ## Mechanism
 

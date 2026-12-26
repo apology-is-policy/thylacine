@@ -109,5 +109,5 @@ pub use expr::eval_expr;
 #[cfg(feature = "backend")]
 pub use stmt::{
     aggregate_pipefail, deliver_pending_notes, eval_block, eval_script, eval_source,
-    eval_statement, note_class_for_name, wait_pids_interruptible, StatementFlow,
+    eval_statement, note_class_for_name, run_program, wait_pids_interruptible, StatementFlow,
 };

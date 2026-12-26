@@ -2293,7 +2293,8 @@ static int sleep_common(struct Rendez *r, int (*cond)(void *arg), void *arg,
                 // vfork parent would return with its child on its stack), and
                 // only the 9P client's waits set stop_unwinds (the reader's
                 // recv, the rpc sleep, the progress park, the self-pump's wait
-                // for a reply or room), none of which waits so.
+                // for a reply or room, a Tversion whose caller may not park),
+                // none of which waits so.
                 if (unwind == SLEEP_UNWIND_DEATH)
                     extinction("sleep_death_only: a stop-unwinding 9P wait");
                 t->stop_unwound = true;
@@ -2355,7 +2356,7 @@ static int sleep_common(struct Rendez *r, int (*cond)(void *arg), void *arg,
         // 11b-9p finding #1: DATA/reply wins over a caught note (`!cond(arg)`).
         // A wake whose cond is now true (the reply demuxed, a frame is ready)
         // must return the data, not EINTR -- and abandoning a just-demuxed reply
-        // would LOSE its bytes (client_run's NOTEINTR path frees reply_buf). The
+        // would LOSE its bytes (client_run's NOTEINTR path flushes the op). The
         // guard is gated behind caught_ok so the 39 non-opted callers never pay
         // the extra cond() call. Death still wins regardless (checked above).
         // The claim goes LAST: it is taken only by a sleeper that then unwinds,

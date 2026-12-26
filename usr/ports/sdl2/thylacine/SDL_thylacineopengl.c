@@ -196,7 +196,7 @@ SDL_GLContext THYLACINE_GL_CreateContext(_THIS, SDL_Window *window)
      * This grants nothing. SDL only ASKS; corvus decides, against the calling
      * principal's own eligibility, and refuses cleanly if the user has no jit
      * clearance. A program that acquired the capability itself (gl-sdl-prove
-     * does, to print which form won) finds this a no-op, and vice versa.
+     * does, to tell its refusal from GL's) finds this a no-op, and vice versa.
      *
      * After the Available() check, so a program linking no rasteriser never
      * opens a corvus connection at all; before the allocation, so a refusal

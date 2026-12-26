@@ -22,16 +22,23 @@
 // entropy is pinned (joey needs the phrase, not the keypair). A v1.x installer
 // supplies real per-install randomness here too.
 //
-// Two modes:
+// Three modes:
 //   corvus-mint <out-dir>            bake system-wrap + system-recovery-wrap
 //   corvus-mint emit-phrase <path>   write the system recovery phrase as a C
 //                                    header (no pool/keypair) so joey's build
 //                                    can #include it BEFORE the pool bake runs.
+//   corvus-mint user <name> <hybrid.corvus> <recovery.corvus>
+//                                    make the two files of a new user, whose passphrase
+//                                    is $CORVUS_USER_PASSPHRASE, and print the recovery
+//                                    phrase. For scenarios, which put them on a disk
+//                                    that is off: a user that the start's own checks do
+//                                    not know, with a phrase that no console has shown.
 
 use corvus_crypto::{
     bip39_encode, generate_hybrid_keypair, make_recovery_wrap, unwrap_keypair_passphrase,
     unwrap_recovery, wipe, wrap_keypair_passphrase, RECOVERY_ENTROPY_BYTES, SYSTEM_WRAP_SUBJECT,
 };
+use rand::RngCore;
 use std::io::Write;
 
 // Default deterministic system recovery seed (32 bytes / 64 hex). Overridable
@@ -164,9 +171,35 @@ fn bake(out_dir: &str) {
     wipe(&mut v2);
 }
 
+// user: a new keypair under the passphrase, and under a phrase of its own.
+fn user(name: &str, hybrid: &str, recovery: &str) {
+    let Ok(pass) = std::env::var("CORVUS_USER_PASSPHRASE") else {
+        eprintln!("corvus-mint: CORVUS_USER_PASSPHRASE is not set");
+        std::process::exit(2);
+    };
+    let mut rng = rand::rngs::OsRng;
+    let mut keypair = generate_hybrid_keypair(&mut rng).expect("corvus-mint: keygen failed");
+    let mut entropy = [0u8; RECOVERY_ENTROPY_BYTES];
+    rng.fill_bytes(&mut entropy);
+    let first = wrap_keypair_passphrase(&mut rng, name.as_bytes(), pass.as_bytes(), &keypair)
+        .expect("corvus-mint: wrap failed");
+    let second = make_recovery_wrap(&mut rng, name.as_bytes(), &entropy, &keypair)
+        .expect("corvus-mint: recovery wrap failed");
+    wipe(&mut keypair);
+    write_blob(hybrid, &first.to_bytes());
+    write_blob(recovery, &second.to_bytes());
+    let mut phrase = bip39_encode(&entropy);
+    println!("{}", std::str::from_utf8(&phrase).expect("corvus-mint: phrase not utf8"));
+    wipe(&mut entropy);
+    wipe(&mut phrase);
+}
+
 fn main() {
     let arg1 = std::env::args().nth(1).unwrap_or_else(|| {
-        eprintln!("usage: corvus-mint <out-dir> | corvus-mint emit-phrase <header-path>");
+        eprintln!(
+            "usage: corvus-mint <out-dir> | corvus-mint emit-phrase <header-path> | \
+             corvus-mint user <name> <hybrid.corvus> <recovery.corvus>"
+        );
         std::process::exit(2);
     });
     if arg1 == "emit-phrase" {
@@ -175,6 +208,15 @@ fn main() {
             std::process::exit(2);
         });
         emit_phrase_header(&path);
+        return;
+    }
+    if arg1 == "user" {
+        let rest: Vec<String> = std::env::args().skip(2).collect();
+        let [name, hybrid, recovery] = rest.as_slice() else {
+            eprintln!("usage: corvus-mint user <name> <hybrid.corvus> <recovery.corvus>");
+            std::process::exit(2);
+        };
+        user(name, hybrid, recovery);
         return;
     }
     bake(&arg1);

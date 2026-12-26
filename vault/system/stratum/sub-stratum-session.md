@@ -15,7 +15,7 @@ locks: []
 abis: []
 design: ["docs/IDENTITY-DESIGN.md section 9.9", "docs/CORVUS-DESIGN.md"]
 created: 2026-08-02
-updated: 2026-11-16
+updated: 2026-12-25
 ---
 ## Route to the console renderer's place channel
 
@@ -35,8 +35,8 @@ it with MAY_POST_SERVICE), which a route may resolve; a capability-posted
 `halcyon` would be refused. The route is not authority and adds no gate: the
 place channel has no peer gate and serves one connection at a time, so any
 process of a login that routes it can hold its slot, fill its accept backlog or
-place into the console transcript, and a process that outlives its login keeps
-that reach against the next console user. A session compositor's panes use
+place into the console transcript. No process of a login outlives it
+(`dec-2026-12-25-logout-ends-all`), so none keeps that reach against the next console user. A session compositor's panes use
 the session's own `halcyon-<user>`, a local posting and never a route, and
 `view` without that address finds no console channel there, also when the
 image runs halcyond as the console renderer; the fallback shell of a session
@@ -259,14 +259,20 @@ and additionally refuse a `(uid_t)-1` sentinel that arrives alongside a
 success return — which cannot happen on Linux or BSD, and is pinned so a
 future platform shim cannot slip through.
 
-**`--single-session` is not an optimisation. It is the only teardown
-available.** The proxy serves login's one attach and exits when login
-closes it; login then reaps it. The reason it must be cooperative is a
-direct consequence of the capability model: `login` runs as
-`PRINCIPAL_SYSTEM`, and the kill axes are owner / `CAP_HOSTOWNER` /
-`CAP_KILL` — **none of which login holds against a user-owned Proc**. There
-is no ambient root here to fall back on, so serve-one-and-exit is the
-mechanism rather than a preference.
+**`--single-session` is the teardown.** The proxy serves login's one attach and exits
+when the last hold on it goes: login's own, a program's, or that of the kernel's closer, which
+sends the closes of programs that were ended. The image cache holds no session alone
+([[sub-kernel-ninep-attach]]). login then reaps the proxy and says `home proxy reaped`. Since
+2026-12-25 the wait has a limit: after `HOME_LET_GO`, ten seconds, login ends the proxy and
+says that instead, which every scenario takes for a defect (`lc_boot` in
+`tools/interactive/lib.exp`). `login` runs as `PRINCIPAL_SYSTEM` and holds none of the kill axes (owner /
+`CAP_HOSTOWNER` / `CAP_KILL`) against a user-owned Proc, but a note to one's own child
+needs none of them, whoever owns the child ([[inv-i26]]). With the proxy goes only the transport:
+the kernel marks the session dead, and what still holds a file of the home gets errors. No write
+is lost, because login attaches the home strictly: only a loose session holds writes back in the
+kernel ([[sub-kernel-ninep-dev9p]]), and the proxy answers a write when the coordinator has. The key's eviction and the next login come after it in every case. The
+same end takes a proxy whose home was never attached; one that has ended by itself is
+noticed at the next try, and the wait for its service with it.
 
 login confers `MAY_POST_SERVICE` on the proxy by the one-hop delegation it
 holds from joey, and does **not** confer console trust.
@@ -289,6 +295,10 @@ applies the same control-byte refusal to the user string.
 `HomeSession` holds what logout must undo: the proxy `Child` (reaped), the
 mount, and the `/ctl` attach whose lifetime *is* the DEK lease.
 
+`aurora-push`, which login runs as the user before the shell, is sealed like the proxy: it has the
+console and the home, and as login's own child no login session's number, so a program that another one of
+the user's made of it with a debugger would have outlived every logout.
+
 ## Concurrency
 
 The proxy is one thread per upstream connection, strictly request/response
@@ -308,10 +318,32 @@ design above.
 
 ## Error paths
 
+On a system without an owner corvus answers every AUTH with status 9, and login says that nobody
+can log in yet instead of `login incorrect` ([[sub-founding]]).
+
 Any failure to bind the home fails the login — a home that cannot be bound
 is a failed session, not a degraded one. If the proxy never posts its
-service, login closes the attach, which EOFs the still-in-`accept` proxy so
-it exits, then reaps it.
+service, login ends it and reaps it. If it ends before the home is attached, login says that and
+does not wait out its bound.
+
+`!recover` asks for the name and the phrase in sight, because 24 words cannot be typed blind, and
+wipes the screen and its scrollback once the phrase is read. The words may come over several lines: a backspace does
+not go back over the edge of a screen, so in one long line the eye would see another phrase than login. The new
+passphrase is typed unseen, twice. corvus answers with the new phrase and has saved nothing. The first start's
+own code shows it (`founding::confirmed`, [[sub-founding]]): it stands there until two of its words come back
+right, is wiped like the old one, and only then login sends the commit, on the same connection
+([[dec-2026-12-25-recovery-in-two-steps]]). An Enter typed while corvus was at work does not take the phrase away,
+and the end of the input commits nothing. A read that fails is tried again: on the console it says that
+another program holds the one reader's place. After three seconds login says so once, and that the machine
+can be switched off, for nothing is changed yet.
+What login says when it breaks off depends on the place. Before the commit nothing is changed, whatever
+went wrong: a refusal names the phrase, the user and the rate limit in one line, so that a guess learns
+nothing, and status 6 says that the keys could not be made. After the commit was sent, status 6 or no whole answer leave
+the file of the passphrase new or old, and that of the phrase too, in that order: the person keeps both phrases, one of
+which opens the account, and tries the new passphrase before the old one. Any other status says that another
+recovery with the same phrase came first. After a success login says that the old phrase does not open this account
+any more, and that whoever set the machine up keeps the phrase of its first start: the system's own identity was
+wrapped with it, and a user's recovery leaves that wrap alone.
 
 ## Performance
 
@@ -396,13 +428,20 @@ which failed identically: an endless login loop with **no usable shell** on any
 box where the compositor cannot come up (console-mode, headless, a GPU that
 never binds).
 
+**A login that comes to nothing after the passphrase says so on fd 1** (`no_session`): one sentence for every
+cause, with the cause in the log. The log is not on a graphical console
+([[dec-2026-12-25-the-log-off-the-screen]]), and before that sentence the person would have been back at the
+prompt without a word. In the seeded CI login fd 1 is the read end of a pipe and the sentence goes nowhere.
+
 The fix distinguishes a bootstrap failure from a logout by the child's exit
 status. For the `ut` path an exit is logout regardless of status (unchanged).
 For the session path `session_failed = !status.success()` (a `wait()` error also
 counts as failed) -- a **clean** last-tile logout returns 0 and returns to the
 getty prompt unchanged, but `session_halcyon && session_failed` prints `login:
-session compositor unavailable -- console shell fallback` and degrades to the
-console shell for that seat. The fallback **reuses the already-constructed
+session compositor unavailable -- console shell fallback` to the log, tells the
+person on fd 1 that this is a text session, and degrades to the console shell for that seat. A machine that
+is being shut down ends the session with a status of its own and would refuse the shell, so `/ctl/power` is
+looked at first (`machine_is_closing`) and login goes on to the logout without a word. The fallback **reuses the already-constructed
 `shell_cmd`** -- the default no-lever image's exact path, built above with
 `CONSOLE_OWNER`, the consctl fd, `--home`, the stamped user identity, and the
 masked `SHELL_CAPS` (so **no new authority**, and in particular no

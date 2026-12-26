@@ -61,7 +61,17 @@ mirrors:
   - "tools/interactive/gpu-stall.tcl (EXTINCTION: only -- a display device that answers nothing for seconds)"
   - "tools/interactive/ls-halcyon-session-stall.exp (EXTINCTION: only -- the same in a graphical session)"
   - "tools/interactive/ut-errors.exp (EXTINCTION: only -- ut's line for a command that is not started)"
+  - "tools/interactive/net-again.exp (EXTINCTION: only -- the network service is killed and comes back)"
+  - "tools/interactive/net-again-boot.exp (EXTINCTION: only -- the same before the network is mounted)"
   - "tools/interactive/net-reset.exp (EXTINCTION: only -- nc and tcpproxy against a peer that answers and resets)"
+  - "tools/interactive/ls-nora-kept.exp (EXTINCTION: only -- files the editor cannot read or save)"
+  - "tools/interactive/nora-size.exp (EXTINCTION: only -- the terminal's answer to the editor's question for its size, and keys held down)"
+  - "tools/interactive/nora-tile.exp (EXTINCTION: only -- the editor in a tile that is resized)"
+  - "tools/interactive/tile-follow.exp (EXTINCTION: only -- prowl and quarry in a tile that is resized)"
+  - "tools/interactive/tag-tile.exp (EXTINCTION: only -- the program that a pane's tag names)"
+  - "tools/interactive/ls-first-start.exp (EXTINCTION: only -- a system without an owner gets one, across power cuts)"
+  - "tools/interactive/ls-power.exp (EXTINCTION: only -- the machine switching itself off, and a press during the start)"
+  - "tools/interactive/ls-power-session.exp (EXTINCTION: only -- the machine switching itself off under a graphical session)"
   - "tools/warp/warp-pair-restart.exp (EXTINCTION: only -- a display broker started after one that was ended)"
   - "tools/interactive/ls-mac-line.exp (EXTINCTION: only -- the line to the Mac, /srv/mac, against a fake app)"
   - "tools/interactive/ls-mac-folders.exp (EXTINCTION: only -- the shared folders through the guest's kernel, against the Mac app)"
@@ -97,7 +107,9 @@ mirrors:
   - "tools/interactive/ls-halcyon-lantern-haul.exp (EXTINCTION: only — the deck presenter on a Haul mount in a Halcyon tile)"
   - "tools/interactive/ls-halcyon-manual.exp (EXTINCTION: only — the Operator's Manual's Halcyon tasks on the default image)"
   - "tools/interactive/ls-jsc.exp (EXTINCTION: only — the JIT write thunk's out-of-bounds legs)"
+  - "tools/interactive/ls-curl.exp (EXTINCTION: only — curl on the device's network)"
   - "tools/interactive/ls-libs.exp (EXTINCTION: only — the browser library tests' gate)"
+  - "tools/interactive/ls-logout.exp (EXTINCTION: only — what a logout ends)"
   - "tools/interactive/ls-descriptors.exp (EXTINCTION: only — the native descriptor witnesses' gate)"
   - "tools/interactive/ls-fid-table.exp (EXTINCTION: only — the 9P fid table's ENFILE and recovery witness)"
   - "tools/interactive/flood-174.exp"
@@ -156,7 +168,7 @@ literal-mentions:
   - "tools/interactive/go8d.exp (a prose note)"
   - "tools/check-console-lines.py (exempts the base line by its text; a reword only drops the exemption, and the check then fails)"
 created: 2026-08-01
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## The surface
 

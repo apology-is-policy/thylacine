@@ -1,0 +1,7 @@
+webkit_platform_headers: <WebCore/SharedMemory.h>
+[CustomHeader, RValue, WebKitPlatform] class WebCore::SharedMemoryHandle {
+#if USE(UNIX_DOMAIN_SOCKETS)
+    [Validator='!!m_handle && *m_handle'] UnixFileDescriptor m_handle;
+#endif
+    [Validator='*m_size'] size_t m_size;
+}

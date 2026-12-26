@@ -30,7 +30,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-04
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -201,6 +201,12 @@ says there is room, and keeps one chunk in flight per direction. A program that
 only sends just writes: a write to a full connection waits (B-3k), so
 `send_all` is gone.
 
+**`udp_pump` reads what one datagram carries** (`DATAGRAM`, 1,472 bytes): netd refuses a
+longer one, and the pump of `nc -u` sent 8 KiB at a time and dropped the refusal, so nothing
+left and it ended with 0. A refused datagram ends it with 1. One netd has no room for is held
+until POLLOUT (`try_send`), and what comes in is printed meanwhile: a plain write would wait,
+and the pump with it.
+
 **A refused write ends its own direction alone.** A connection that sends no
 more may still hold what the other side sent before it hung up, so
 `stdio_pump` drops the chunk, stops reading its stdin and goes on to the end of
@@ -232,7 +238,8 @@ connection may stay. The scenario's fourth leg is a client that never ends.
 in each diagnostic). A file copy opens the source, creates the destination truncated with the source's mode under
 the umask, streams, and closes the destination checked (`File::close`): a write the server had not taken fails
 the copy there. Identity is (dev, qid path) -- for `cp` from a stat that follows links, for `mv` (`no_deref`) from
-one that does not: a destination that is its source is refused before the truncating open could empty it, a
+one that does not: a destination that is its source is refused before the truncating open could empty it, and under
+`cp -n` one that is there is left and one that cannot be looked at is an error (it may be there); a
 directory met again below itself (a symlink cycle) or the destination tree met inside the source is not descended.
 For `mv` and `cp -P` the source is walked by descriptor, as `rmtree` walks: the top is examined through a navigation handle
 that does not follow its last name (`File::open_link`), each entry below through one opened from its listed

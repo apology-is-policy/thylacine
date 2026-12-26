@@ -53,6 +53,7 @@ The supported request operands are:
 | `chown` | `CAP_CHOWN` | Change file ownership. |
 | `kill` | `CAP_KILL` | Send signals across identity boundaries. |
 | `post` | `CAP_POST_SERVICE` | Publish services for other processes. |
+| `power` | `CAP_POWER` | Shut the machine down or restart it with `fshalt`. |
 
 `dac` applies to what already exists. It lets an elevated shell change existing
 files on the system pool, but no user can create a file or directory there,

@@ -1,8 +1,9 @@
 // /bin/ptyhost -- the PTY-4 native session host (thematic candidate: `den`,
 // held per PTY-DESIGN section 10).
 //
-// The first real consumer of the pty master side: mint a pts, host a program
-// (default `/bin/ut`) on the slave as its fd 0/1/2, and pump bytes between
+// The first real consumer of the pty master side: mint a pts, host the shell
+// on the slave as its fd 0/1/2 (a session, or `ut --run` for the program that
+// the arguments name), and pump bytes between
 // the OUTER terminal (this process's own fd 0/1 -- the console when run from
 // a console `ut`, or an outer pts when nested) and the master. This is the
 // mux's core mechanism -- mint / host / pump / relay is exactly what each
@@ -46,13 +47,16 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use libthyla_rs::{
-    env, t_burrow_attach, t_close, t_exit_group, t_putstr, t_read, t_thread_exit, t_wait_pid_for,
+    env, eprintln, t_burrow_attach, t_close, t_exit_group, t_read, t_thread_exit, t_wait_pid_for,
     t_write, thread,
 };
 use ptyhold::{HoldError, Master};
 
 #[global_allocator]
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
+
+/// How long the outer terminal may take to say its size, as in the kaua programs.
+const SIZE_QUERY_TIMEOUT_MS: u32 = 150;
 
 /// The input-pump thread's stack (a fixed read/write loop; generous).
 const PUMP_STACK: u64 = 64 * 1024;
@@ -109,14 +113,12 @@ fn run() -> i64 {
         match core::str::from_utf8(a) {
             Ok(s) => argv.push(String::from(s)),
             Err(_) => {
-                t_putstr("ptyhost: non-utf8 argument\n");
+                eprintln!("ptyhost: non-utf8 argument");
                 return 2;
             }
         }
     }
-    if argv.is_empty() {
-        argv.push(String::from("/bin/ut"));
-    }
+    let argv = libhalcyon::tag::hosted(&argv, None);
 
     // 0. The Beacon tier this relay declares to the program it hosts
     //    (KAUA-TERM.md R1; H-4d): the inherited word iff this host's own
@@ -126,7 +128,9 @@ fn run() -> i64 {
     //    it. Written before the spawn: the app's env is a deep copy of ours.
     let tier = ptyhold::relayed_tier();
     if !ptyhold::declare_beacon(tier) {
-        t_putstr("ptyhost: /env/BEACON write failed (the hosted program inherits the caller's tier)\n");
+        eprintln!(
+            "ptyhost: /env/BEACON write failed (the hosted program inherits the caller's tier)"
+        );
     }
 
     // 1. Mint: the returned master fd IS this host's endpoint (ptyhold owns
@@ -134,25 +138,36 @@ fn run() -> i64 {
     let master = match Master::mint() {
         Ok(m) => m,
         Err(HoldError::Mint) => {
-            t_putstr("ptyhost: open(/dev/pts/ptmx) failed\n");
+            eprintln!("ptyhost: open(/dev/pts/ptmx) failed");
             return 2;
         }
         Err(HoldError::Fstat) => {
-            t_putstr("ptyhost: fstat(master) failed\n");
+            eprintln!("ptyhost: fstat(master) failed");
             return 2;
         }
         Err(HoldError::NotMaster) => {
-            t_putstr("ptyhost: ptmx qid is not a pts master\n");
+            eprintln!("ptyhost: ptmx qid is not a pts master");
             return 2;
         }
         Err(_) => return 2,
     };
     let mfd = master.mfd;
 
-    // 2. Seed the winsize (the host has no queryable outer size at v1.0 --
-    //    the kernel console reports none -- so the classic 80x24; a resize
-    //    surface is the graphical-terminal consumer's, Halcyon).
-    master.seed_winsize(80, 24);
+    // 2. The pts has the size of the terminal this host runs in, since a program
+    //    on a pts takes its size from there and asks nobody. 80x24 when that is not
+    //    known. The outer terminal's later resizes are not followed.
+    let outer = if libthyla_rs::stdout_is_terminal() {
+        Some(kaua::query::terminal_size(SIZE_QUERY_TIMEOUT_MS))
+    } else {
+        None
+    };
+    let (cols, rows) = outer.as_ref().and_then(|o| o.size).unwrap_or((80, 24));
+    master.seed_winsize(cols, rows);
+    // What was typed before the terminal's answer is the hosted program's.
+    if let Some(o) = outer.filter(|o| !o.pending.is_empty()) {
+        // SAFETY: SVC wrapper over a live buffer; a fresh ring has room for it.
+        let _ = unsafe { t_write(mfd, o.pending.as_ptr(), o.pending.len()) };
+    }
 
     // 3+4. Host the program on the slave. The child runs its own session dance
     //      (ut detects fd-0-is-a-pts and does setsid/acquire/set_fg). On any
@@ -160,12 +175,12 @@ fn run() -> i64 {
     let child = match master.spawn_on_slave(&argv) {
         Ok(c) => c,
         Err(HoldError::OpenSlave) => {
-            t_putstr("ptyhost: open(slave) failed\n");
+            eprintln!("ptyhost: open(slave) failed");
             let _ = unsafe { t_close(mfd) };
             return 2;
         }
         Err(HoldError::Spawn) => {
-            t_putstr("ptyhost: spawn failed\n");
+            eprintln!("ptyhost: spawn failed");
             let _ = unsafe { t_close(mfd) };
             return 2;
         }
@@ -191,7 +206,7 @@ fn run() -> i64 {
         }
         .is_err()
     {
-        t_putstr("ptyhost: input pump spawn failed (output-only)\n");
+        eprintln!("ptyhost: input pump spawn failed (output-only)");
     }
 
     // 6. The output pump (master -> outer fd 1) on THIS thread: it ends

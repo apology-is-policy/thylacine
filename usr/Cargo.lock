@@ -626,6 +626,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "founding"
+version = "0.1.0"
+dependencies = [
+ "corvus",
+ "corvus-crypto",
+ "libthyla-rs",
+]
+
+[[package]]
 name = "fs-mut-smoke"
 version = "0.1.0"
 dependencies = [
@@ -634,6 +643,13 @@ dependencies = [
 
 [[package]]
 name = "fsbench"
+version = "0.1.0"
+dependencies = [
+ "libthyla-rs",
+]
+
+[[package]]
+name = "fshalt"
 version = "0.1.0"
 dependencies = [
  "libthyla-rs",
@@ -707,6 +723,7 @@ dependencies = [
  "beacon",
  "cartoon",
  "cornucopia",
+ "corvus",
  "inlinewire",
  "kaua",
  "kaua-term",
@@ -1043,6 +1060,7 @@ dependencies = [
 name = "login"
 version = "0.1.0"
 dependencies = [
+ "founding",
  "libthyla-rs",
 ]
 
@@ -1487,6 +1505,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "power-key"
+version = "0.1.0"
+dependencies = [
+ "fshalt",
+ "libdriver",
+ "libthyla-rs",
+]
+
+[[package]]
 name = "ppv-lite86"
 version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1582,6 +1609,8 @@ dependencies = [
 name = "ptyhost"
 version = "0.1.0"
 dependencies = [
+ "kaua",
+ "libhalcyon",
  "libthyla-rs",
  "ptyhold",
 ]

@@ -15,7 +15,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-10-08
-updated: 2026-10-28
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -95,6 +95,13 @@ sound on; a bench runs `-nosound` so the audio path cannot move the figure.
 result, and a footer of keys: Enter play, `d` timedemo of the selection, `b`
 bench every ready row, `r` re-probe, `q` or Escape quit.
 
+**The menu follows its terminal's size** (`PollSource::follow_size`, [[sub-kaua]]), and stops
+following while a child runs. What runs a child ends the burst first, as Play always did, and is done
+behind it: a hangup then reaches quarry at once, as it does the child. After any child the whole
+screen is drawn again: the child wrote on it, and a terminal that was another size for a while may
+have lost what stood there. If the size then differs from the one the menu was left at, that is the
+next event.
+
 ## Data structures
 
 `Renderer` (the static row) and `Kind` (software, GL, Vulkan). `Status` is
@@ -123,7 +130,8 @@ A spawn failure reaches the menu's status line or the CLI's output. A leg that
 ends without an fps line says why (the engine exited first, or the deadline
 killed it) and prints what it read of the log — present or not, its size, its
 last line — because an absent log, an empty one and an unparsed one accuse
-different things. The kill is bracketed by printed markers, so a wedge in it
+different things. The table of results and the progress go to its standard
+output, what went wrong to its standard error, so a redirection takes each. The kill is bracketed by printed markers, so a wedge in it
 leaves its step behind. `quarry bench` exits 1 when any leg lacks an fps figure.
 
 ## Performance
@@ -143,8 +151,12 @@ engine's.
   label on an unpaced run.
 - **Is every leg bounded?** By the deadline and the bounded reap; the one
   unbounded step is the `/proc/<pid>/ctl` kill write, which the markers expose.
-- **Does the menu stop reading at Quit and Play?** It returns from the burst on
-  `q` and ends it on Enter, so the bytes behind either stay in the kernel.
+- **Does the menu stop reading at Quit and at what runs a child?** It returns from
+  the burst on `q` and ends it on Enter, `d` and `b`, so the bytes behind any of
+  them stay in the kernel.
+- **Is the menu whole after a child?** `term.clear()` behind every child is what
+  makes the next frame a full one. `tile-follow.exp` runs a benchmark in a tile
+  that is smaller for a while.
 
 ## Seams
 

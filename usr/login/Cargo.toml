@@ -10,4 +10,5 @@ name = "login"
 path = "src/main.rs"
 
 [dependencies]
+founding = { path = "../founding", default-features = false }
 libthyla-rs = { path = "../lib/libthyla-rs" }

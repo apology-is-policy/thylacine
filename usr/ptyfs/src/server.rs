@@ -71,14 +71,18 @@ pub const MAX_CONNS: usize = 8;
 /// and a ready-open failure degrades a native poller to polling fd 0, which a pts
 /// always reports readable (the item-10 F1/F3 cluster; kaua says so on the
 /// diagnostic UART). Scales with PTS_MAX.
-const MAX_FIDS: usize = PTS_MAX * FIDS_PER_PTS + 16;
+const MAX_FIDS: usize = PTS_MAX * FIDS_PER_PTS + FID_SLACK;
+
+/// Fids that live for one call. A layout change resizes every tile at once: each host
+/// opens its ctl to write the size, and each program opens it to read the size.
+const FID_SLACK: usize = 2 * PTS_MAX + 16;
 
 /// A live pts's fids, as the code opens them: the master; the slave once per
 /// stdio slot (ptyhold::spawn_on_slave opens it three times, and the hosted
 /// program holds all three for its life); the shell's ctl and item-10 ready
 /// files; the ready file of the kaua program it runs (one per program: the
-/// launch probe hands its fd to the source). A winsize write's ctl open is
-/// transient and rides the slack. A shell run from the shell adds two more, a
+/// launch probe hands its fd to the source). The ctl open of a winsize write, or
+/// of a kaua program's winsize read, is transient and rides the slack. A shell run from the shell adds two more, a
 /// kaua program run by another one more. The selftest binds this set.
 const FIDS_PER_PTS: usize = 7;
 
@@ -308,6 +312,17 @@ enum RecvOutcome {
     Data(usize),
     Eof,
     WouldBlock,
+}
+
+/// The outcome of a slave write. A count of 0 is no answer to one: some programs end on
+/// it as if the disk were full, others try again, which with no master left is for ever.
+#[derive(PartialEq)]
+enum SendOutcome {
+    Took(usize),
+    /// No room yet -> park.
+    Full,
+    /// Nobody will read it: the terminal is gone.
+    Gone,
 }
 
 // =============================================================================
@@ -712,6 +727,18 @@ impl Ptys {
             consumed += 1;
         }
         consumed
+    }
+
+    /// A slave's non-empty write, answered. The ring of a terminal without a master may have
+    /// room still, and what went into it would be lost with the writer told that it was written.
+    fn slave_send(&mut self, n: u32, data: &[u8]) -> SendOutcome {
+        if self.master_gone(n) {
+            return SendOutcome::Gone;
+        }
+        match self.slave_write(n, data) {
+            0 => SendOutcome::Full,
+            k => SendOutcome::Took(k),
+        }
     }
 
     /// Drain the collected signal-class SET (bits per `sig_class_bit`). h_write
@@ -1774,14 +1801,10 @@ impl Conn {
                 }
             }
             consumed
-        } else if a.data.is_empty() || ptys.master_gone(n) {
-            // A 0-length write, or the master is GONE (n_master==0): reply what
-            // slave_write fits (0 on a gone master -> WriteZero -> the writer
-            // exits, correct -- a closed tile has no terminal, and a gone master's
-            // s2m never drains, so parking would hang the writer forever).
-            ptys.slave_write(n, a.data)
+        } else if a.data.is_empty() {
+            0
         } else {
-            // Master present, non-empty output. A native slave writer
+            // A native slave writer
             // (nora/prowl/quarry via kaua's write_all) turns a 0-count Rwrite into
             // a fatal WriteZero -- the s7 "one frame then exit" (a first frame >
             // the 4 KiB ring). So PARK the write (defer the Rwrite) when the ring
@@ -1792,12 +1815,13 @@ impl Conn {
             // prior write is parked (that IS the overtake). poll_writes drains the
             // queue in order once the master (kaua-term) drains s2m; a partial fit
             // (>=1) is a legal short write the guest loops on.
-            let consumed = if self.pending_writes.iter().any(|pw| pw.slot_n == n) {
-                0
+            let behind = self.pending_writes.iter().any(|pw| pw.slot_n == n);
+            let sent = if behind && !ptys.master_gone(n) {
+                SendOutcome::Full
             } else {
-                ptys.slave_write(n, a.data)
+                ptys.slave_send(n, a.data)
             };
-            if consumed == 0 {
+            if sent == SendOutcome::Full {
                 // The binding bound is the SHARED kernel 9P tag pool, NOT this
                 // per-Conn MAX_PENDING: a parked write holds its tag until
                 // poll_writes replies, and every Proc shares ONE /dev/pts
@@ -1817,7 +1841,11 @@ impl Conn {
                 self.defer = true;
                 return Ok(0); // dispatch returns Disp::Deferred (no reply yet)
             }
-            consumed
+            match sent {
+                SendOutcome::Took(k) => k,
+                // A closed tile has no terminal, and its ring never drains.
+                _ => return self.err(tag, p9::E_IO),
+            }
         };
         p9::build_rwrite(&mut self.out_buf, tag, pushed as u32)
     }
@@ -1999,42 +2027,38 @@ impl Conn {
 
     /// Complete any parked SLAVE write whose s2m ring now has room -- the
     /// output-side analog of poll_reads, called at the same loop top (main.rs).
-    /// Re-run slave_write per parked write: >=1 consumed sends the held Rwrite
-    /// (the guest's write_all loops on the remainder); 0 with the master PRESENT
-    /// keeps it parked (transient back-pressure); 0 with the master GONE unparks
-    /// with a 0-count Rwrite so the writer sees WriteZero and exits (the ring will
-    /// never drain -- a closed tile has no terminal). FIFO over the Vec. False on
-    /// a held-Rwrite send failure (session dead -> tear down). I-9: single-
+    /// Re-run slave_send per parked write: what it took sends the held Rwrite
+    /// (the guest's write_all loops on the remainder); a full ring keeps it parked
+    /// (transient back-pressure); a master that is GONE unparks it with EIO (the
+    /// ring will never drain -- a closed tile has no terminal). FIFO over the Vec.
+    /// False on a held-Rwrite send failure (session dead -> tear down). I-9: single-
     /// threaded, so the master read that freed s2m room is fully processed before
     /// the loop parks -- the write wake is never lost.
     pub fn poll_writes(&mut self, ptys: &mut Ptys) -> bool {
         let mut i = 0;
         while i < self.pending_writes.len() {
             let slot_n = self.pending_writes[i].slot_n;
-            let consumed = ptys.slave_write(slot_n, &self.pending_writes[i].data);
-            if consumed == 0 {
-                if ptys.master_gone(slot_n) {
-                    let pw = self.pending_writes.remove(i);
-                    if !self.deliver_write(pw.tag, 0) {
-                        return false;
-                    }
-                } else {
-                    i += 1; // room still zero, master present -- keep parked
-                }
+            let sent = ptys.slave_send(slot_n, &self.pending_writes[i].data);
+            if sent == SendOutcome::Full {
+                i += 1; // room still zero, master present -- keep parked
                 continue;
             }
             let pw = self.pending_writes.remove(i);
-            if !self.deliver_write(pw.tag, consumed as u32) {
+            if !self.deliver_write(pw.tag, sent) {
                 return false;
             }
         }
         true
     }
 
-    fn deliver_write(&mut self, tag: u16, count: u32) -> bool {
+    fn deliver_write(&mut self, tag: u16, sent: SendOutcome) -> bool {
         self.out_buf.clear();
         self.out_buf.resize(SRV_MSIZE_USIZE, 0);
-        match p9::build_rwrite(&mut self.out_buf, tag, count) {
+        let built = match sent {
+            SendOutcome::Took(k) => p9::build_rwrite(&mut self.out_buf, tag, k as u32),
+            _ => self.err(tag, p9::E_IO),
+        };
+        match built {
             Ok(rlen) => self.send_all(rlen),
             Err(()) => false,
         }
@@ -2077,14 +2101,15 @@ fn selftest_fid_capacity() -> Result<(), &'static str> {
     let mut ptys = Ptys::new();
     let mut conn = Conn::new(-1);
     for _ in 0..2 {
-        // Two retained roots are present in the real shared mount witness;
-        // another fourteen entries cover transient walks and temporary opens.
-        for fid in 0..16 {
+        // Two retained roots are present in the real shared mount witness; the
+        // rest of the slack covers transient walks and temporary opens.
+        let slack = FID_SLACK as u32;
+        for fid in 0..slack {
             if !conn.fid_set(&mut ptys, fid, P_ROOT) {
                 return Err("fid-headroom");
             }
         }
-        let mut fid = 16;
+        let mut fid = slack;
         // The FIDS_PER_PTS set: the shell's ready file and its kaua program's.
         let tile = [FK_MASTER, FK_SLAVE, FK_SLAVE, FK_SLAVE, FK_CTL, FK_READY, FK_READY];
         if tile.len() != FIDS_PER_PTS {
@@ -2165,9 +2190,118 @@ fn selftest_pending_capacity() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// A slave write is answered with what the ring took while there is a master, parked ones in
+/// their order, and with EIO once there is none: with room in the ring, with a full one, and for
+/// a write that was parked before.
+fn selftest_gone_master() -> Result<(), &'static str> {
+    const SLAVE: u32 = 1;
+    fn write(
+        conn: &mut Conn,
+        ptys: &mut Ptys,
+        tag: u16,
+        data: &[u8],
+    ) -> Result<Disp, &'static str> {
+        let mut frame = alloc::vec![0u8; 23];
+        frame[0..4].copy_from_slice(&(23 + data.len() as u32).to_le_bytes());
+        frame[4] = p9::P9_TWRITE;
+        frame[5..7].copy_from_slice(&tag.to_le_bytes());
+        frame[7..11].copy_from_slice(&SLAVE.to_le_bytes());
+        frame[19..23].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        frame.extend_from_slice(data);
+        let hdr = p9::peek_header(&frame).map_err(|_| "gone-header")?;
+        Ok(conn.dispatch(ptys, &frame, hdr))
+    }
+    // A reply: what it is, whose, and the number behind its header (a count, or an error). Nobody
+    // is at this connection's end, so what `poll_writes` sends is looked at where it is built, and
+    // it stops after each.
+    let said = |conn: &Conn| {
+        let b = &conn.out_buf;
+        (
+            b[4],
+            u16::from_le_bytes([b[5], b[6]]),
+            u32::from_le_bytes([b[7], b[8], b[9], b[10]]),
+        )
+    };
+    let ring = |ptys: &Ptys, n: u32| ptys.slot(n).map_or(0, |p| p.s2m.len());
+    for full in [false, true] {
+        let mut ptys = Ptys::new();
+        let n = ptys.mint().ok_or("gone-mint")? as u32;
+        ptys.open_inc(n, true);
+        ptys.open_inc(n, false);
+        ptys.set_tio(n, 0);
+        let mut conn = Conn::new(-1);
+        if !conn.fid_set(&mut ptys, SLAVE, make_pts(n, FK_SLAVE)) {
+            return Err("gone-fid");
+        }
+        let i = conn.fid_find(SLAVE).ok_or("gone-find")?;
+        conn.fids[i].as_mut().unwrap().opened = true;
+        // With a master the same write is taken.
+        match write(&mut conn, &mut ptys, 1, b"seen")? {
+            Disp::Reply(k) if k > 0 && said(&conn) == (p9::P9_RWRITE, 1, 4) => {}
+            _ => return Err("gone-not-with-a-master"),
+        }
+        if full {
+            while ptys.slave_write(n, &[b'y'; 64]) != 0 {}
+            match write(&mut conn, &mut ptys, 2, b"parked")? {
+                Disp::Deferred if conn.pending_writes.len() == 1 => {}
+                _ => return Err("gone-not-parked"),
+            }
+            let mut d = [0u8; 64];
+            if !matches!(ptys.master_read(n, &mut d), RecvOutcome::Data(64)) {
+                return Err("gone-room");
+            }
+            // There is room, but one waits: a later write waits behind it.
+            let before = ring(&ptys, n);
+            match write(&mut conn, &mut ptys, 3, &[b'z'; 64])? {
+                Disp::Deferred if conn.pending_writes.len() == 2 && ring(&ptys, n) == before => {}
+                _ => return Err("gone-overtaken"),
+            }
+            let _ = conn.poll_writes(&mut ptys);
+            if conn.pending_writes.len() != 1 || said(&conn) != (p9::P9_RWRITE, 2, 6) {
+                return Err("gone-first-parked");
+            }
+            let _ = conn.poll_writes(&mut ptys);
+            if !conn.pending_writes.is_empty() || said(&conn) != (p9::P9_RWRITE, 3, 58) {
+                return Err("gone-second-parked");
+            }
+            // The ring is full again. One more waits, and then there is room but no master.
+            match write(&mut conn, &mut ptys, 4, b"left")? {
+                Disp::Deferred if conn.pending_writes.len() == 1 => {}
+                _ => return Err("gone-left-not-parked"),
+            }
+            if !matches!(ptys.master_read(n, &mut d), RecvOutcome::Data(64)) {
+                return Err("gone-room-again");
+            }
+        }
+        ptys.open_dec(n, true);
+        let held = ring(&ptys, n);
+        match write(&mut conn, &mut ptys, 5, b"lost")? {
+            Disp::Reply(k) if k > 0 && said(&conn) == (p9::P9_RLERROR, 5, p9::E_IO) => {}
+            _ => return Err("gone-write-taken"),
+        }
+        if full {
+            let _ = conn.poll_writes(&mut ptys);
+            if !conn.pending_writes.is_empty() || said(&conn) != (p9::P9_RLERROR, 4, p9::E_IO) {
+                return Err("gone-parked-taken");
+            }
+        }
+        if ring(&ptys, n) != held {
+            return Err("gone-ring-grew");
+        }
+        // Nothing to write is no error.
+        match write(&mut conn, &mut ptys, 6, b"")? {
+            Disp::Reply(k) if k > 0 && said(&conn) == (p9::P9_RWRITE, 6, 0) => {}
+            _ => return Err("gone-empty-write"),
+        }
+        conn.teardown(&mut ptys);
+    }
+    Ok(())
+}
+
 pub fn selftest() -> Result<(), &'static str> {
     selftest_fid_capacity()?;
     selftest_pending_capacity()?;
+    selftest_gone_master()?;
     let mut ptys = Ptys::new();
     let n = ptys.mint().ok_or("mint")? as u32;
     // Simulate both ends open (a real pts opens the master via clone + the slave

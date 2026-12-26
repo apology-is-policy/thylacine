@@ -63,7 +63,7 @@ hazards: [haz-budget-stored-not-derived]
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md", "docs/BEACON.md", "docs/KAUA-TERM.md", "docs/HALCYON-INSTRUMENT.md"]
 created: 2026-09-05
-updated: 2026-12-22
+updated: 2026-12-25
 ---
 ## The session re-attaches after a compositor restart (December 15, votes M99 and M100, M86 d2)
 
@@ -1126,6 +1126,11 @@ by the cap's continuation is likewise two frames, one per block.
 
 ### The session tile: Normal mode, selection, and the tile menu (H-4d)
 
+A tile's command is `libhalcyon::tag::tile_command` of its pane's tag: the shell, or the
+shell to run the tag's program ([[sub-libhalcyon]]). The tile's name is the tag's program
+(`chrome::tile_name`; without a tag, the program that is started) until a shell prompt in it
+says otherwise.
+
 A session tile spawns its `kaua-term` with `--beacon rich`, so the shell it hosts
 emits the frames the SpanMap reads. Beyond hosting, the tile carries a modal
 interaction of its own. `Mode` is `Insert` (keys flow to the pts) or `Normal` (a
@@ -1288,8 +1293,8 @@ specifies.
   so. An empty gallery opens nothing (`NO THEMES`).
 
   **The two seats are deliberately asymmetric.** The SESSION seat also persists
-  the pick -- `write_user_pick` does tmp -> `t_fsync` -> rename -> fsync into
-  `$HOME/lib/halcyon/theme` -- re-themes each tile's retained history in place
+  the pick -- `write_user_pick` puts it into `$HOME/lib/halcyon/theme` with
+  `fs::install` (a lost write leaves the old pick) -- re-themes each tile's retained history in place
   (`set_palette`) and queues an `Input::Palette` to its pts host, then re-publishes
   [[abi-halcyon-palette]] to `/env` for FUTURE spawns only (a running program is
   not reached). The CONSOLE seat has no user home, so it applies live and persists
@@ -1590,7 +1595,8 @@ each raster to the tile it came from. `paneplace.rs` (the syscall shell) +
 (`inlineaccum` + `inlinewire`) is shared with the console spike unchanged.
 
 - **One per-user service** `/srv/halcyon-<user>` (`PanePlaceServer::post`;
-  `session_user()` reads + validates `/env/USER`, login seeds it and grants
+  `session_user()` reads `/env/USER` and takes the names that corvus gives a new user
+  (`user_ok`, held to corvus's own rule by a test; a dot was refused until 2026-12-25), login seeds it and grants
   `MAY_POST_SERVICE` one hop). A failed post degrades cleanly -- the session runs
   with inline media unavailable.
 - **The per-pane token is a PATH COMPONENT.** For each tile the compositor mints
@@ -2138,7 +2144,11 @@ move. They print RAW: `workspaces N active0 K`, where `active0` is the model's
 ZERO-BASED field. Printing the one-based number the header carries would have
 made a missing conversion invisible -- the witness would echo the compositor
 and agree with itself. (`ws [..]` earlier in the same line is the workspace
-SLOT's geometry, an unrelated field that happens to share three letters.)
+SLOT's geometry, an unrelated field that happens to share three letters.) On the
+Instrument bar the key has the focused pane's name as well, since 2026-12-25: a native
+pane is listed before its program gives it a title (`create`, then `title`), and a bar
+painted between the two said the new pane count with the old name and nothing after it.
+The working directory and the command are not in the key.
 
 ## The existence probe needed a control, and the chips were never wired (2026-09-15, HALCYON-WORKSPACES round 1)
 
@@ -2344,6 +2354,9 @@ the device, `ls-halcyon-manual` leg 1b: a right press on the shell's header in
 the stacked login row says `count: 2`.
 
 ## The chrome line says every change of a header's rect (2026-09-29)
+
+Beside it a test build says `halcyond: header of pane <id> says <name>` for each new name of a
+header, its first one included; `ls-halcyon-session-instrument` finds the tour's program there.
 
 In test builds the chrome set says `halcyond: chrome <surface> for pane <id>
 at <x>,<y> <w>x<h>` when it mints a header or placard strip and whenever the

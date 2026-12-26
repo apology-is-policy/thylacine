@@ -6,6 +6,7 @@ parent: moc-userspace-shell-tui
 code:
   - usr/utopia/libutopia/src/line_editor.rs
   - usr/utopia/libutopia/src/repl.rs
+  - usr/utopia/libutopia/src/invocation.rs
   - usr/utopia/shell/src/clip_host.rs
   - usr/utopia/libutopia/src/completion.rs
   - usr/utopia/libutopia/src/palette.rs
@@ -22,7 +23,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-03
-updated: 2026-12-22
+updated: 2026-12-25
 area: userspace
 ---
 ## Graphical elevation banner
@@ -111,6 +112,17 @@ consulted for a tile). If the inherited word is `rich` AND stdout is a terminal
 decided once at startup -- a tile's tier is fixed for its host's life, so there is
 no per-prompt re-read. Degradation as everywhere: an unadvertised word or a
 non-terminal fd yields plain.
+
+**The width is read again after every command.** The session shell learns its terminal's width at
+the start (`probe_winsize`): from the ctl of its pts, or from `/dev/winsize`, and only when the
+console's says `0 0` by the size question, whose answer the line editor's parser takes. `tty:winch`
+goes to the foreground group. A resize at the prompt reaches the shell, which reads the size again. One under a
+command reaches the command's group, or is dropped with the other notes when the shell drains them
+after it. So `learn_width` reads the file before each prompt, and beside a job's report. A shell that kept the old
+width drew a wrapped line again below itself or erased output above it. `nora-tile.exp` is the
+witness: it resizes a tile under nora and types a line that wraps once nora has gone. On a serial console the
+file has no size, and the answer from the start stands. F3 with a modifier has the shape of that answer
+and is not taken for one ([[sub-kaua]]).
 
 **Degradation is the house style.** Every optional facility — completion, history,
 the pts dance, the consctl mode-set, `$home` — fails to *absent*, never to fatal.
@@ -389,7 +401,7 @@ of its own once it is running. A console session never moves the mode.
 
 Under job control the loop reads one byte per read: what follows an Enter is the
 command's, and bytes a shell has already read cannot be given back. A shell that leaves
-writes `CHILD_MODE` (`leave_terminal`), so a nested one such as Imperium's hands its
+writes `CHILD_MODE` (`lend_terminal`), so a nested one such as Imperium's hands its
 parent's next command a cooked terminal. A pts read that ends on a line limit is a
 known gap: a canonical read is not yet bounded to one line, and the line limit is 256
 bytes (OPEN-BUGS 2026-11-03T23:41:33Z).
@@ -411,10 +423,29 @@ interactive REPL, which suppresses it), evaluates the whole source in one
 `eval_source` multi-statement parse (after `adopt_kernel_cwd`, since a
 shebang spawn passes no `--home`), and returns the exit code (an explicit
 `exit N` wins, else the last statement's `$status`; a parse/eval error is
-reported on stderr and yields non-zero). The `ut` binary's `parse_script`
-picks the first non-flag operand as the script, and a `#!/bin/ut` spawn arrives
+reported on stderr and yields non-zero). A `#!/bin/ut` spawn arrives
 here the same way — `ut <script> <args>` with no flags — so the shell-side
 shebang ([[sub-utopia-eval]]) and script mode compose into a working `./s.ut`.
+
+**One program (`ut --run PROGRAM [ARG...]`).** The hosts of a terminal start a
+program through the shell, for only `ut` claims a pts and sets its line mode
+([[dec-2026-12-25-the-shell-runs-a-tag]]). `rs_main` does the whole setup of a
+session first (the note queue, the pts dance, the tier, `--home` with its `/tmp`),
+but for the line mode, which is a command's from the start: what is typed while the
+shell comes up is the program's, and an Enter that came raw would never end a line.
+Then `Repl::run_program` runs the words as an accepted line runs, inside an output
+zone with the command's mark. The
+words go to `eval::run_program` as they are, past the parser, past functions and
+built-ins. The program's status is the shell's, and the shell ends with it. If the
+job list is not empty afterwards the program was stopped: completion, history, the
+width and the first prompt follow, and the session is an ordinary one from there.
+`tag-tile.exp` drives it in a tile.
+
+**The command line** is read in one place, `invocation::parse`, which is pure:
+options, then a script, `--run` with its words, or nothing. What follows the operand
+belongs to it, also a word that looks like an option of the shell's; of an option
+given twice the last counts, which `libhalcyon::tag::hosted` rests on; a word that
+is no UTF-8 is refused, with status 2.
 
 ## Data structures
 

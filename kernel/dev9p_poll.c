@@ -358,6 +358,7 @@ void dev9p_poll_snapshot(struct Spoor *c, short events, struct poll_snap *s) {
             return;
         }
         sn->rpc.on_complete = dev9p_poll_snap_complete;
+        sn->rpc.awaited     = true;
         sn->s               = s;
         sn->client          = p->client;
         sn->fid             = p->fid;
@@ -410,6 +411,19 @@ void dev9p_poll_snapshot_release(struct Spoor *c, struct poll_snap *s) {
     dev9p_poll_kick();
 }
 
+#ifdef KERNEL_TESTS
+// Run once, by the next arm, between its preparation and its lock.
+static void (*g_dev9p_poll_test_prepared)(void);
+void dev9p_poll_test_set_prepared(void (*fn)(void)) {
+    __atomic_store_n(&g_dev9p_poll_test_prepared, fn, __ATOMIC_RELEASE);
+}
+
+// The runner's release: whether no arm had taken it.
+bool dev9p_poll_test_prepared_release(void) {
+    return __atomic_exchange_n(&g_dev9p_poll_test_prepared, NULL, __ATOMIC_ACQ_REL) != NULL;
+}
+#endif
+
 int dev9p_poll_arm(struct Spoor *c, short events, struct poll_waiter *pw) {
     struct dev9p_priv *p = dev9p_priv_of(c);
     if (!dev9p_poll_is_remote(c, p)) return 1;   // nothing remote to wait for
@@ -426,6 +440,14 @@ int dev9p_poll_arm(struct Spoor *c, short events, struct poll_waiter *pw) {
     struct dev9p_poll_op *abandon = NULL;   // widened away: flush + free
     int armed = 0;
 
+    // Room in the session's tables is made before g_lock, which every poll in the
+    // machine takes: what the pool reclaims first is no work for its holder.
+    if (cand) p9_client_async_prepare(p->client);
+#ifdef KERNEL_TESTS
+    void (*prepared)(void) = __atomic_exchange_n(&g_dev9p_poll_test_prepared, NULL, __ATOMIC_ACQ_REL);
+    if (prepared) prepared();
+#endif
+
     dpl_lock();
     struct dev9p_poll_op *live = ps->op;
     bool live_ok = live && !__atomic_load_n(&live->terminal, __ATOMIC_ACQUIRE);
@@ -438,6 +460,7 @@ int dev9p_poll_arm(struct Spoor *c, short events, struct poll_waiter *pw) {
         // again for itself). The refs are taken before the submit, so an arm
         // that is linked holds them, and one that fails is freed like any other.
         cand->rpc.on_complete = dev9p_poll_arm_complete;
+        cand->rpc.no_wait     = true;
         cand->ps              = ps;
         cand->client          = p->client;
         cand->fid             = p->fid;

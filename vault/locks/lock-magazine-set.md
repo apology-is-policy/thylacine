@@ -13,9 +13,10 @@ updated: 2026-10-27
 One per CPU slot (`g_percpu[NCPUS]`, `mm/magazines.c`). The owner takes
 its own set's lock inside the IRQ mask on every `mag_alloc` and
 `mag_free`: the mask comes first because it is what makes `my_cpu()` name
-the set whose lock is taken. In production only the owner takes it; the
-cross-CPU drain (`magazines_drain_all`, one set at a time, irqsave) is
-compiled only with the tests. Uncontended in steady state; contended only by
+the set whose lock is taken. The one other taker is the cross-CPU drain
+(`magazines_drain_all`, one set at a time, irqsave), which `mag_alloc_last` runs
+before `alloc_pages` refuses, and the kernel tests. `g_mag_short` is read under this lock:
+an owner that takes it after the drain sees the count and parks nothing. Uncontended in steady state; contended only by
 two CPUs a clustered SoC folds onto one slot ([[seam-sparse-mpidr]]), or by
 that drain.
 

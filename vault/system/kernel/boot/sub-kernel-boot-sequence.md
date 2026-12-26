@@ -20,7 +20,7 @@ abis: [abi-boot-banner]
 design:
   - "docs/TOOLING.md section 10"
 created: 2026-08-02
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -224,6 +224,9 @@ compensating control. Placement is UP-like too: with notifications off a woken
 unpinned thread stays on the waking CPU, on a heterogeneous topology as well
 (2026-12-14).
 
+
+The last thing `boot_mark_complete` does is `power_machine_up`: a shutdown that was asked for
+during the start is waiting for it ([[sub-kernel-power]]).
 
 ### The boot-complete report carries a kernel-stack witness
 

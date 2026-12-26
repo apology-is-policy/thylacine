@@ -16,7 +16,7 @@ design:
   - "docs/ARCHITECTURE.md section 12"
   - "docs/reference/08-exception.md"
 created: 2026-08-02
-updated: 2026-11-10
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -177,7 +177,7 @@ there. Three shapes build the frame:
 | Entry | Who | The frame |
 |---|---|---|
 | `thread_user_trampoline` | a spawned thread's and a forked child's first switch-in | built by its creator at the top of its kernel stack: a spawned thread's is zeros with the entry as the link register, the user stack as SP_EL0 and the argument in x0 (`thread_alloc_user`); a forked child's is the parent's frame with x0 = 0 (`thread_alloc_forked`) |
-| `userland_enter` | an exec thunk's first `eret` | carved below the caller's stack and built by `el0_birth_frame_init` (`EL0_FIRST_FRAME`) |
+| `userland_enter` | an exec thunk's first `eret` | at the top of the thread's kernel stack, over the thunk's own frames, built by `el0_birth_frame_init` (`EL0_FIRST_FRAME`) |
 | `userland_enter_held` | a held spawn's first entry | the same frame, with the birth park as its stop leg (below) |
 
 They live in the vector file, not beside the context-switch code, because they
@@ -188,6 +188,20 @@ releases the run-tree lock the switch held (`sched_finish_task_switch`, which
 every trampoline runs), masks, and branches into the tail; the two enter
 functions are called from C with interrupts on, build the frame unmasked, then
 mask for the tail.
+
+**A first entry leaves nothing under its frame.** SP_EL1 after the first `eret` is
+where every later entry of the thread puts its frame, so what still lies below the
+top of the stack then lies there for the thread's life. `EL0_FIRST_FRAME` therefore
+sets SP to the top before it builds the frame. A kernel stack is aligned to its own
+span, so the top comes from SP alone. The thunk's frames are dead: it never gets
+control back, and the entry and the user stack are in registers. An interrupt between
+the two writes of SP may already write over them. x29 is 0 there, since the frame
+records above are gone and a backtrace has to end. A thread that
+`thread_user_trampoline` starts has its frame at the top from birth. Until 2026-12-25
+the frame was carved below the caller's, and the 736 bytes of
+`sys_spawn_full_argv_thunk` lay under every system call of a spawned Proc's first
+thread. `birth_hold.held_spawn_parks` and `first_entry.exec_into_stop_parks` compare
+the parked frame's address with the top.
 
 **No kernel state crosses, for a reason that differs by shape.** The shared
 return loads every general register, SP_EL0 and the saved state

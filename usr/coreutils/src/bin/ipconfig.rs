@@ -6,12 +6,13 @@
 //   ipconfig add IP MASK [GW] assign a static address (MASK = 255.255.255.0,
 //                             a /24, or a bare 24); replaces the current addr
 //   ipconfig remove           clear the address + default route
-//   ipconfig renew            re-acquire the DHCP lease (force a fresh DISCOVER)
+//   ipconfig renew            ask for a DHCP lease (again): `add` and `remove`
+//                             end the DHCP client
 //
 // The status + ndb views are streamed verbatim (netd's authoritative text) under
 // EMBER section headers; errors use the Bonfire palette. Reads go to
-// /net/ipifc/0/status + /net/ndb; writes go to /net/ipifc/0/ctl (0666,
-// SYSTEM-owned, world-accessible like cs/dns).
+// /net/ipifc/0/status + /net/ndb; writes go to /net/ipifc/0/ctl (0644,
+// SYSTEM-owned: the address is the whole machine's).
 
 #![no_std]
 #![no_main]
@@ -45,9 +46,12 @@ usage: ipconfig [--color[=WHEN]] [add IP MASK [GW] | remove | renew]
   (no args)         print the interface status + the dynamic ndb
   add IP MASK [GW]  assign a static address (MASK = 255.255.255.0, /24, or 24)
   remove            clear the address + default route
-  renew             re-acquire the DHCP lease (force a fresh DISCOVER)
+  renew             ask for a DHCP lease (again)
   --color[=WHEN]    colorize headers/errors: always | never | auto (default)
   --help            show this help
+
+  An address from add stays, and one that was removed stays away, until renew.
+  Anyone may look; add, remove and renew are the system's (`imperium` lends it).
 
 Examples:
   ipconfig                       # show the current lease + ndb

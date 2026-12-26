@@ -14,7 +14,7 @@ hazards: []
 abis: []
 design: ["docs/PTY-DESIGN.md", "docs/LOOM.md"]
 created: 2026-08-04
-updated: 2026-10-04
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -41,7 +41,11 @@ output — the console when launched from a console shell, or an outer
 pseudoterminal when nested — and the master side. Before the mint it declares
 its render tier via `ptyhold::declare_beacon(relayed_tier())` (C-F1), so the tier
 the aurora console renders is relayed down to the nested session rather than lost
-at the hop; `pty-4` witnesses `beacon cells inherited (pts host)`.
+at the hop; `pty-4` witnesses `beacon cells inherited (pts host)`. The pts gets the size of the
+terminal the host runs in (`kaua::query::terminal_size`: that terminal's file, else the size
+question), and 80x24 when its output is no terminal or nobody answers. A program on a pts reads its
+size there and asks nobody ([[sub-kaua]]), so a wrong one would be believed. What the question read
+beside its answer goes to the hosted program. Later resizes of the outer terminal are not followed.
 
 **The stress program** runs after the root pivot, so the disk filesystem
 is live and the ring's payload operations actually dispatch. Three phases:
@@ -102,7 +106,8 @@ capability pin, and clean teardown when a process dies mid-flight.
 
 ## Error paths
 
-Both fail loudly and early. The stress program's phases assert, so a
+Both fail loudly and early. The host says on its standard error, to whoever
+typed the command, what kept it from starting. The stress program's phases assert, so a
 regression surfaces as a boot-visible failure under the multi-processor
 matrix rather than as a quiet wrong answer.
 
@@ -134,6 +139,11 @@ operations in flight at the moment a process dies — and is documented as
 best-effort with a measured margin rather than as a guarantee.
 
 ## Caveats
+
+**ptyhost starts a shell in every case.** `ptyhost` alone hosts a session of `ut`, and
+`ptyhost PROGRAM ARG...` a `ut` that runs the program (`libhalcyon::tag::hosted`,
+[[sub-libhalcyon]]): the pts needs a session that claims it, which no program but the
+shell does.
 
 **ptyhost loses what is typed behind the hosted program's quit key.** The pump
 thread forwards outer input to the pts master as it arrives, without waiting

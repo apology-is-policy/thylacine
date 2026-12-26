@@ -59,9 +59,9 @@ lc_pass "LS-2(c): external stderr visible (cat error)"
 # silently skip is a fix with no coverage.
 #
 # `self` selects the SELF form (verb 18): no AUTH, no token -- corvus authorizes
-# the connection's kernel-stamped principal. It is the ONLY form reachable from
-# here; login's session is bound, so handle_auth refuses, which is what made
-# every user-launched GL program unable to JIT. The bearer form is asserted
+# the connection's kernel-stamped principal. It is the form for a program that
+# a user runs: such a one has no credential, and so no token for the other form,
+# which is what made every one unable to JIT. The bearer form is asserted
 # separately at boot, where jit-prover runs as PRINCIPAL_SYSTEM.
 #
 # `(SELF)` cannot appear in the line editor's echo of the typed command (which

@@ -49,7 +49,7 @@ use ptyhold::{set_winsize, Master};
 use vt::Vt;
 
 use libthyla_rs::{
-    env, t_burrow_attach, t_close, t_putstr, t_read, t_wait_pid_for, t_write, thread,
+    env, t_burrow_attach, t_close, t_exit_group, t_putstr, t_read, t_wait_pid_for, t_write, thread,
     torpor,
 };
 
@@ -304,7 +304,9 @@ extern "C" fn pump_in(arg: u64) {
                         // new size when the output thread wakes on it.
                         sh.pending_resize
                             .store(((cols as u32) << 16) | rows as u32, Ordering::Relaxed);
-                        set_winsize(sh.n, cols, rows);
+                        if !set_winsize(sh.n, cols, rows) {
+                            t_putstr("kaua-term: the tile's size could not be set (ptyfs's fid table is full?): its programs keep the old one\n");
+                        }
                     }
                     Ok(Input::Rebind) => rebind(sh),
                     // halcyond is trusted; a bad frame is a bug, not an attack --
@@ -320,26 +322,47 @@ extern "C" fn pump_in(arg: u64) {
         }
     }
     // Down channel gone: halcyond hung up on this tile (a teardown, or its
-    // own death). HANG UP the app ourselves and let the output thread reap
-    // it -- the app's zombie is OURS to collect, never joey's: an orphaned
-    // zombie keeps its namespace (the user's home mount) until init reaps
-    // it, and init cannot while login waits on the session -- the logout
-    // stall measured at HALCYON-INSTRUMENT I-4. The kill is uncatchable;
-    // the app's exit closes the slave, the output thread's master read
-    // EOFs, reaps, and tears the kaua-term down as on a normal exit. A
-    // program whose children still hold the slave keeps the master open:
-    // halcyond's bounded wait then kills us, as before.
+    // own death). HANG UP the app ourselves and reap it -- the app's zombie
+    // is OURS to collect, never joey's: an orphaned zombie keeps its
+    // namespace (the user's home mount) until init reaps it, and init cannot
+    // while login waits on the session -- the logout stall measured at
+    // HALCYON-INSTRUMENT I-4. Then this process ends, whoever still holds the
+    // slave: a tag's program and a command in the foreground are the app's
+    // children, and what they wait for is the end of the master. It is their
+    // hangup (`tty:hup`, and the end of their input).
     hangup_app(sh.app_pid);
+    if let Some(status) = reap_app(sh) {
+        unbind(sh);
+        // SAFETY: `!`-returning SVC.
+        unsafe { t_exit_group(status as i64) }
+    }
+    // The output thread has reaped it and is at its own end.
     // SAFETY: `!`-returning SVC; this thread alone ends.
     unsafe { libthyla_rs::t_thread_exit() }
+}
+
+/// Wait for the app's end. None: the other thread has reaped it, or reaps it now.
+fn reap_app(sh: &Shared) -> Option<i32> {
+    let mut status: i32 = 0;
+    // SAFETY: SVC wrapper; &mut status is a valid writable i32.
+    let reaped = unsafe { t_wait_pid_for(sh.app_pid as i32, 0, &mut status as *mut i32) };
+    (reaped == sh.app_pid).then_some(status)
+}
+
+/// Retire the binding, once. A rebind that races this is retired by the process's own death.
+fn unbind(sh: &Shared) {
+    let id = sh.binding.swap(0, Ordering::AcqRel);
+    if id != 0 {
+        unbind_interaction(id);
+    }
 }
 
 /// `killgrp` on `/proc/<pid>/ctl` (the owner axis: the app is ours). A
 /// refusal -- the app already gone -- is inert, but SAID: this is the one
 /// step of the hangup chain that performs it, and a silence here read the
 /// same as the app ignoring an uncatchable kill (r2 C-F9). NOTE the scope:
-/// `killgrp` ends the app's THREAD group, not its process group -- a job
-/// the app spawned lives on, holding the slave (r2 C-F3, owed to Part D).
+/// `killgrp` ends the app's THREAD group, not its process group: a job the
+/// app spawned hears of the end from the terminal, when the master closes.
 fn hangup_app(pid: i64) {
     use libthyla_rs::io::Write as _;
     if pid <= 0 {
@@ -509,18 +532,11 @@ fn run() -> i64 {
 
     // Reap the app, forward its exit as a Control record, then tear down (process
     // exit closes the master -> tty:hup inward + unwinds the input thread).
-    let mut status: i32 = 0;
-    // SAFETY: SVC wrapper; &mut status is a valid writable i32.
-    let reaped = unsafe { t_wait_pid_for(pid, 0, &mut status as *mut i32) };
-    let code = if reaped == pid as i64 { status } else { 2 };
+    let code = reap_app(sh).unwrap_or(2);
     out.clear();
     encode_record(&Record::Control(Control::Exit(code)), &mut out);
     write_up(sh, &out);
-    // A rebind racing this is retired by the process's own death.
-    let id = sh.binding.swap(0, Ordering::AcqRel);
-    if id != 0 {
-        unbind_interaction(id);
-    }
+    unbind(sh);
     let _ = unsafe { t_close(mfd) };
     code as i64
 }

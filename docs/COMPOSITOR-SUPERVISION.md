@@ -96,9 +96,23 @@ the compositor itself, and stays alive to do so.
   joey reads that line from a pipe, the handshake warden itself uses with its
   drivers (`await_readiness`; joey has none today), and records warden among
   the daemons it never waits for. A boot whose manifests start no compositor
-  lets warden exit 0 after binding, as today.
+  lets warden exit 0 after binding, unless it keeps a driver (next item); then
+  the line is `STAYING`, so that joey does not wait for a display. Behind the word stand the
+  names of the services that come back under their own (`READY netd`;
+  NET-SUPERVISION-DESIGN.md section 3).
+- **Drivers it keeps too.** A standing driver that serves no name
+  (`serves = "none"`: power-key) is started again under the same budget. Nobody
+  holds a connection to it, so a new process mends everything its death broke.
+  A service with a name is kept only where its manifest says that whoever
+  mounted the name opens it again (`clients = reopen`: netd,
+  NET-SUPERVISION-DESIGN.md); what the clients of any other hold died with it.
+  Warden exits when it keeps nothing any longer.
+- **One loop for all that is kept.** Each has a back-off and a readiness wait of
+  its own, and an exit is reaped whatever another waits for, so the keeper's
+  horizon (section 10) holds for each alone. While all of them run, warden sleeps
+  in its wait for a child.
 - **The keeper loop.** After the bind phase warden waits for the compositor's
-  exit and restarts it with `start_compositor` under the driver policy
+  exit and restarts it as it was started, under the driver policy
   (`RESTART_LIMIT`, `BACKOFF_BASE_MS`, `BACKOFF_MAX_MS` in libdriver), except
   that an incarnation which has served 60 s clears the count (vote M92): a
   crash loop still gives up within seconds, and crashes far apart never use up

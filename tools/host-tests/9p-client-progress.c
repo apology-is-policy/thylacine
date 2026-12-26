@@ -26,6 +26,9 @@ void kfree(void *p) {
     for(unsigned i=0;i<128;i++) if(allocations[i]==p) {allocations[i]=NULL;free(p);return;}
     fputs("free without allocator ownership\n",stderr);exit(1);
 }
+// The user pool, for a session that uses it: the same memory here.
+void *alloc_user_bytes(size_t bytes, unsigned flags, bool spare, bool exempt) { (void)spare; (void)exempt; return kmalloc(bytes, flags); }
+void free_user_bytes(void *at, size_t bytes) { (void)bytes; if (at) kfree(at); }
 void extinction(const char *msg) { fprintf(stderr,"extinction: %s\n",msg);exit(1); }
 void larder_init(struct larder *l) { memset(l,0,sizeof(*l)); }
 void larder_destroy(struct larder *l) { (void)l; }
@@ -47,15 +50,25 @@ static void uart_putdec(u64 n) { (void)n; }
 static int client_run(struct p9_client *c,size_t n,struct p9_dispatch_result *r) {
     (void)c;(void)n;(void)r;fputs("blocking engine reached\n",stderr);exit(1);
 }
+static int client_run_into(struct p9_client *c,size_t n,struct p9_dispatch_result *r,struct p9_reply_into into) {
+    (void)into;return client_run(c,n,r);
+}
 // A sync op's wait for a free tag is the same blocking engine (sleep, reader
 // election); client_await_tag_locked reaches it only when no tag is free.
-static int client_drain_until_free_tag(struct p9_client *c,struct p9_rpc *rpc) {
-    (void)c;(void)rpc;fputs("blocking engine reached\n",stderr);exit(1);
+static enum p9_grow client_grow_class(void) { return P9_GROW_RECLAIM; }
+static int client_drain_until_free_tag(struct p9_client *c,struct p9_rpc *rpc,enum p9_grow how) {
+    (void)c;(void)rpc;(void)how;fputs("blocking engine reached\n",stderr);exit(1);
+}
+// The ring's reader refuses a client that is driven by progress calls, as this one is.
+int p9_client_reader_pump_ready(struct p9_client *c) {
+    if (!c->progress) { fputs("blocking engine reached\n",stderr); exit(1); }
+    return -P9_E_INVAL;
 }
 /* ACTUAL_CLIENT */
 #include "private_client_fixture.h"
 int main(void) {
-    const char *err=private_client_fixture_run();
+    static struct pc_fixture storage;
+    const char *err=private_client_fixture_run(&storage);
     if(err){fprintf(stderr,"FAIL: %s\n",err);return 1;}
     for(unsigned i=0;i<128;i++) if(allocations[i]) { fputs("leaked client storage\n",stderr);return 1; }
     puts("PASS actual private client partial TX/RX, duplex, cancellation and malformed peer");return 0;

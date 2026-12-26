@@ -127,7 +127,7 @@ blindness class [[spec-sched-tickless]] has for #363.
 
 `specs/SPEC-TO-CODE.md::poll.tla`: Register ↔ the first scan +
 `dev->poll`; TSleepCommit ↔ the flag check + tsleep; Rearm ↔
-`poll_unhook_all`; LoopCheck / ParkDeath / StopResume ↔ the loop's
+`poll_sweep` at the end of a pass; LoopCheck / ParkDeath / StopResume ↔ the loop's
 `thread_die_pending` + `proc_stop_sleeper_park`; Resample ↔ the
 re-registering scan (round 5's SpinLapse / BackoffCommit / BackoffTimeout, and
 then ARCH 8.12's Point / PointDone, are all GONE with the code they named);

@@ -487,9 +487,11 @@ drives virtio-sound. Either the helper plays through `-audiodev coreaudio` direc
 `-audiodev dbus` streams to the app over `org.qemu.Display1.AudioOutListener` (B1) and the
 app plays via CoreAudio.
 
-**E4. Suspend / snapshot.** The HVF vGIC has vmstate (D1), so `migrate "exec:..."` to a
-file and `-incoming` restore (UTM's suspend model) is viable; the disk must be quiesced or
-the state paired with the disk image. UNVERIFIED end to end (M-10).
+**E4. Suspend / snapshot.** The HVF vGIC has vmstate (D1), and `migrate "file:..."` with an
+`-incoming` restore works under it (measured 2026-12-25, M-10). Two devices stand in the way.
+QEMU 11.1.4 marks virtio-sound as a device that cannot be saved; patches 0012 to 0026 end that (4.6).
+And virtio-gpu adds a migration blocker as soon as it has virgl, in every QEMU there is: a
+machine with OpenGL cannot be saved. The state has to be paired with the disk image as it was.
 
 **E5. Disk image.** The pool image is sparse (5 GB apparent, 906 MB real) and must be
 copied with `cp -c` (`tree:docs/GPU-HOST-SETUP.md:43-47`); `clonefile(2)` on APFS gives an
@@ -571,22 +573,22 @@ system unless the user grants that permission (optional "full grab" setting).
 **H1. freeze-172 / flood-174** (`tree:tools/interactive/freeze-172.exp:1-12`,
 `flood-174.exp:1-10`): both were GUEST bugs on the serial path (PL011 ICR cleared after the
 FIFO drain; the 256-byte cons ring dropping under a flood), both FIXED; the scenarios are
-pinned to TCG because TCG's serialised vCPU makes the burst deterministic
-(`tree:docs/TOOLING.md:709-710`). The product's keyboard is virtio-input, not PL011, so
-the live twin is the open bug "keys are lost behind a client's GPU queue" (OPEN-BUGS
-2026-11-05, corona's): Lictor's one thread drains the input eventq once per serve pass, so
-a client with GPU work queued delays the drain, QEMU drops a whole report when the queue
-is full and tells nobody, and a lost release leaves a key held and parks the seat. A
-first fix (eventq 16 -> 64 plus releasing every held key when the queue runs low) did NOT
-end it: measured on thyla-pi 2026-11-05, 6 of 9 command lines arrived whole behind a
-60-deep chain and the ring read 0 free of 64 three times. It is open, and a Mac app makes
-it a daily bug: every keystroke crosses this path. Route: guest (corona and Lictor),
-gated by M-9.
+pinned to TCG because TCG's serialised vCPU makes the burst deterministic. Under HVF a key
+held for 10 s and floods of 300 arrows lose nothing (M-2). The product's keyboard is
+virtio-input, not PL011, and there the twin was "keys are lost behind a client's GPU queue":
+Lictor's one thread drained the input eventq once per serve pass, so a client with GPU work
+queued delayed the drain, QEMU drops a whole report when the queue is full and tells nobody,
+and a lost release leaves a key held and parks the seat. A deeper eventq did not end it
+(thyla-pi 2026-11-05: 6 of 9 command lines whole behind a 60-deep chain). A thread of its own
+for the input devices did (`usr/lictor/src/backend/intake.rs`, GPU-DESIGN 4.5.15). M-9 is
+its measurement on the Mac.
 
-**H2. nora-demo** (`tree:tools/interactive/nora-demo.exp:15-16`): "nora's launch CPR
-handshake is reliable on TCG and breaks under HVF (bug_nora_hvf_cpr_handshake)". A guest
-race exposed by HVF's real parallelism. Route: guest (owned under that memory file; a race
-to be hunted per CLAUDE.md, not avoided by TCG).
+**H2. nora's size.** nora asks the terminal how large it is and reads the answer. Under HVF the
+answer comes in pieces, with the line quiet between them, and an editor that gave up at the
+first quiet moment stayed at 80x24 and could read the rest as keys. FIXED in the guest
+(2026-06-15, `usr/lib/kaua/src/{query,input}.rs`), and proven under HVF on 2026-12-25 (M-2,
+`tools/interactive/nora-size.exp`). The Mac app shows nora in Halcyon's tiles, and there it had a
+fault of its own: after a resize it took the console's size for the tile's (`nora-tile.exp`).
 
 **H3. A QEMU-side HVF hang exists and UTM fixed it**: the WFI lost-kick race (C2) "stalls
 guest interrupts indefinitely and hangs pause_all_vcpus() on guest reset". Read again in
@@ -663,7 +665,8 @@ As built (2026-12-23):
   its guest had done a quarter of a start that takes the same QEMU 92 seconds as a plain
   program, and the helper as it is now 93, or 92 with the app hidden.
   While a machine runs the app also holds an activity (`NSProcessInfo`), so that macOS does
-  not slow the two down when no window is in sight; the Mac may still go to sleep.
+  not slow the two down when no window is in sight; the Mac may still go to sleep. Without it
+  the same guest starts in 230 seconds instead of 95 when the app is hidden.
   The message counts for the connection that started the machine; any other one gets an
   error, and is owed nothing.
 - **Three sockets are inherited**: the display (`-display dbus,p2p=on,fd=N`), the monitor,
@@ -697,14 +700,18 @@ As built (2026-12-23):
   last line QEMU said and Restart. Quit works while a sheet is up.
 - **The guest's console and QEMU's words are kept** in `~/Library/Logs/Thylacine`
   (`console.log`, `machine.log`), each under 4 MiB with one older file, readable by their
-  owner alone. An app that is started beside another one has its own (`console-2.log`). A run
+  owner alone. With `thylacine.display=gpu` the first holds the guest's log, which the screen does
+  not show (`DISPLAY-MODES.md` 3.5), and of what programs write to the console only what comes before
+  the first picture, the first login's prompt among it. An app that is started beside another one has its own (`console-2.log`). A run
   has files of its own once its display is there: the words of a start that failed are added
   to the last run's, so that trying again does not push out what a crash said. No log is
   worth a machine: one that cannot be made or written is said once on the standard error, and
   tried again. Nothing on the serial port is trusted: the machine has no serial SAK.
-- **Quit is still a power cut**: the monitor's `quit`, after which QEMU closes its disks.
-  The guest is asked first when votes M12 and M16 are built (4.4). SIGTERM, SIGINT and
-  SIGHUP are a Quit.
+- **Quit shuts the guest down** (4.4), whoever asks: the menu, the Dock, the end of the Mac's
+  session, SIGTERM, SIGINT and SIGHUP, and a closed window, which stays until the machine has
+  ended. The machine's power is cut instead, by the monitor's `quit`, after which QEMU closes its
+  disks: where the guest does not run (it is paused, or has ended), where a person says so, at a
+  second signal, and at the end of a test's timed run.
 
 ### 4.2 Display path
 
@@ -1125,13 +1132,36 @@ press reaches the device tree's `gpio-keys` node, `KEY_POWER` on the PL061
 
 - A new guest power-key driver, warden-bound to the PL061, turns the press into an orderly
   shutdown. Power control therefore rides no interop file and needs no interop line.
-- The shutdown is Plan 9's (vote M16). The driver starts `fshalt`, a userspace program that
-  stops the services, syncs and halts stratumd, then writes `off` to a kernel control file
-  that only the host owner can open. `off` powers the machine off (PSCI `SYSTEM_OFF`) and
-  `reboot` restarts it (PSCI `SYSTEM_RESET`), as Plan 9's `/dev/reboot` is the host owner's
-  alone. A shutdown asked from the guest's own shell takes the same path.
+- The shutdown is Plan 9's (vote M16). The driver carries it through itself (vote M131): it
+  ends every login session (vote M125), syncs and halts stratumd, then writes `off` to a kernel control file,
+  `/ctl/power`. `off` powers the machine off (PSCI `SYSTEM_OFF`) and `reboot` restarts it
+  (PSCI `SYSTEM_RESET`). The file opens for writing to the host owner, as Plan 9's
+  `/dev/reboot` does, and to a holder of `CAP_POWER`, a right of its own for the driver (vote
+  M124). A person at a shell gets it with `imperium power` and runs `fshalt` (vote M132).
+  `docs/POWER-DESIGN.md` has all of it.
+  A program's unsaved work is lost, as at a logout. The app's Quit says nothing of it.
 - If the guest has not powered off within a bound the app chooses, the app asks the person
   before it stops QEMU.
+
+The app's side:
+
+- `applicationShouldTerminate` presses the button and answers `terminateLater`; the end of the
+  machine, by QEMU's word `guest-shutdown` or any other, gives the answer. The window's title
+  says "shutting down".
+- The bound is 20 seconds. Then a sheet asks: Keep Waiting, which waits as long again, or Power Off. A
+  second Quit brings the question at once. A run that has nobody to ask cuts the power.
+- A guest that cannot save says why on its console, and what the next press of its button does: it tries
+  again, and if that fails too it switches off without the save (POWER-DESIGN 5). That is a person's to
+  decide, so waiting presses nothing. The app looks at the guest's console once a second from the press on.
+  When the guest has said what the button does, the sheet comes at once, has the guest's reason and that
+  line, and offers Press Power Button or Power Off.
+- While `terminateLater` stands, AppKit takes a second `terminate:` for the answer yes, and asks
+  nobody (seen on macOS 27.2). So the application object holds that one back. A second quit event,
+  the Dock's or a logout's, is dropped by AppKit itself.
+- The wait is a run loop inside the call to `terminate:`. The main queue is served in it only if
+  the call did not come from the main queue, so a signal's Quit goes through the run loop.
+- A press before the guest is up is kept by the machine and carried out when the start is over
+  (`docs/POWER-DESIGN.md` 7), so a Quit during a start may bring the question.
 
 **Not in version 1:** `display/` (virtio-gpu already carries the size and the scale), `power`,
 `time` and `open`. Each would be an addition. Suspend's clock resync (M-10) and the Dock's
@@ -1167,7 +1197,7 @@ in-kernel GICv3 + vGIC save/restore + nested + SME are upstream (D1-D3), so the 
 starts small. Patch queue (git branch `thylacine/11.1`, one patch per file-topic,
 `git format-patch` into `macrunner/qemu-patches/`, rebased per stable point release).
 
-As built (2026-12-23), ten patches:
+As built (2026-12-25), 30 patches:
 
 - `0001` `ui/dbus.c`: `-display dbus,p2p=on,fd=N`, item 6 below.
 - `0002` `system/main-xpc.c`, the program `qemu-xpc-aarch64`: QEMU as an XPC service (4.1).
@@ -1197,6 +1227,30 @@ As built (2026-12-23), ten patches:
   ten seconds. A program that draws wrongly had one for each draw, and pushed QEMU's own words out.
   The few lines that virglrenderer has about the host itself (fences, the switching of contexts) are
   counted apart, and a reset tells what was left out.
+- `0012` to `0021` `hw/audio/virtio-snd.c`: the sound device can be saved (E4). This is Alexander
+  Mikhalitsyn's series of 2026-07-13, its fourth version, on Volker Ruemelin's; upstream had not merged
+  it. It gives a stream its states and takes the device's mutexes away. `0014`, `0018` and `0021` are
+  ported by hand, for 11.1.4 checks a message's size in a place of its own.
+- `0022` to `0026`, the same file, ours, for what a guest could do. The mutexes had made a hang of a
+  message whose answer points at the device's own registers. Without them it was a use after free, so
+  that answered messages now go into the ring from a guarded bottom half, when nothing else of the
+  device is at work (`0022`). The voice stays open over a release, or the end of each sound is cut off
+  (`0023`). A command at the wrong time is refused, and the device goes on (`0024`). A message has at
+  most 1 MiB and memory of its own only while it is played, what is left of one below a whole frame is
+  nothing to wait for, and the reset of one queue lets its messages go (`0025`). The messages themselves
+  are saved, with how far each was played; the series saved how many they were. A state that is cut off,
+  or that names memory which is not there, is refused, where QEMU ended by an assert (`0026`).
+  `macrunner/helper/test/sound.py` is the test of all of them: it plays the guest, over qtest.
+- `0027` `audio/coreaudio.m`: what macOS calls when the Mac's sound goes to another device had a pointer
+  to a voice that may have been closed meanwhile.
+- `0028` `audio/audio-mixeng-be.c` and `audio/coreaudio.m`: a voice that has stopped is disabled when the
+  Mac has played what it was given. QEMU disabled it when its own mixer was empty, with up to 46 ms still
+  in the ring for Core Audio, and those were heard at the beginning of the next sound.
+- `0029` `audio/audio_template.h`: that a voice cannot be opened is said once. A guest can ask for one as
+  often as it likes.
+- `0030` `hw/virtio/virtio-bus.c`: a stop of a device's ioeventfds does nothing within another stop of
+  them. The first hands on what is pending, and a guest whose ring lies on the device's own registers
+  could end QEMU by an assert there, also while its machine was being saved.
 
 virglrenderer (upstream's main at a pinned commit: 1.3.0 lacks bounds checks made since) has
 nineteen, `macrunner/virgl-patches`: six of UTM's, by their authors, for a host with OpenGL ES
@@ -1338,9 +1392,20 @@ Size: section 3.6 P4.
   and names what it knows to be wrong with it (the passwords of `DEV_ACCOUNTS`, another bake's key);
   `dmg.sh` refuses such a one too, and one that names the builder's home. The packed guest says whom it is
   for in a file beside it (`for`: `people`, or `a developer`); one that does not say `people` goes to
-  nobody else, and one that says nothing neither. An image for people has no account: `docs/INSTALLER.md` has the
-  first boot ask for one (section 8 there), and that is not built yet. So is the pool's own key
-  (section 7 there): a copied template's is everybody's.
+  nobody else, and one that says nothing neither. An image for people is one that `tools/build.sh` made
+  with `FIRST_START=y`: it has no account and no system identity, and each copy asks for its owner at its
+  first start (`docs/FIRST-START.md`). The pool is encrypted, so `pack-guest.py` goes by what its bake wrote
+  down (`pool-contents`), and only if the pool is that bake's. The builder's home and source tree are in no
+  file of such an image, for the compilers are told other names for them; nor is the public password, and the two
+  boot provers that log in with it are left out. The bake looks for all three in whatever it stages, and ends if
+  it finds one. The kernel and the ramfs say it for themselves
+  (`thylacine.bin.for`, `ramfs.cpio.for`, with the digest of what it is said of), and `pack-guest.py` searches the
+  ramfs once more for the password and for the words of the test levers.
+- **What the disk's key protects.** The pool's key is in the ramfs, so every copy has the same one (vote
+  M127; `docs/INSTALLER.md` section 7 wants the owner's passphrase to unlock the pool, which a copied disk
+  cannot have). A home has a key of its own that only its user's passphrase or recovery phrase opens. What
+  lies outside the homes is open to whoever has the folder; `Open me first.txt` says so, and that FileVault
+  closes it.
 - **The licences travel with what they are for.** The app's own (GPLv3) and the text of every crate that
   is linked into it are in the app's `Resources/licences`, put there by `macrunner/licences.py`, which
   fails on a crate without a text. The helper has its own set.
@@ -1368,12 +1433,17 @@ Size: section 3.6 P4.
   app's CoreAudio output unit so volume/device selection is the app's (F8).
 - Time: `-rtc base=utc,clock=host`; after a host resume the app writes `/mnt/mac/time` and
   raises an event the guest uses to step its clock (D7, M-10).
-- Power: app menu Shut Down -> QMP `system_powerdown` (the guest's PSCI path); guest-
+- Power: Quit -> QMP `system_powerdown` (4.4); guest-
   initiated shutdown -> QEMU exits -> XPC invalidation -> the window closes cleanly. Sleep
   ahead: `NSWorkspace.willSleepNotification` -> `/mnt/mac/power` event -> guest flushes;
   resume -> time resync.
-- Suspend to disk (vote M4: Close = suspend, like Parallels): `migrate "exec:zstd > state"` with
-  the disk images untouched, restore with `-incoming` (E4) -- the vGIC vmstate exists (D1).
+- Suspend to disk (vote M4: Close = suspend, like Parallels): `migrate "file:state"` with
+  the disk images untouched, restore with `-incoming` (E4), then `cont`: a machine that was
+  stopped for the save comes back stopped. What the app owes besides: the state goes before the
+  machine runs on, since it belongs to the disk as it was; a machine type with a version, since an
+  update of the app brings another QEMU; the guest's clock, which is behind by the time it was
+  saved; and a file that nobody else can read, since it holds the guest's memory. With OpenGL
+  there is no save (E4): what Close does then is open.
 
 ---
 
@@ -1400,11 +1470,12 @@ to print the ID registers from a scratch vCPU); it costs seconds per machine.
 
 | symptom in the tree | nature | route | gate |
 |---|---|---|---|
-| "HVF wedges on a mere held key" (freeze-172/flood-174 pinned to TCG) | fixed guest PL011/cons bugs; the live twin is keys lost behind a client's GPU queue (H1), OPEN | guest: corona's and Lictor's (a deeper eventq did not end it); also run both .exp forced-HVF under the in-kernel GIC | M-9 |
-| nora-demo breaks under HVF (CPR handshake) | guest race exposed by real SMP | guest: hunt it (elusive-bug-hunt; `bug_nora_hvf_cpr_handshake`) | M-2 |
-| GICv2 only under HVF | a GUEST bug: a post-indexed store to `GICD_ICFGR` that no hypervisor can emulate (D1a) | fixed in the kernel (`arch/arm64/mmio.h` everywhere, gated); GICv3 now runs under HVF on QEMU 10.0.2 (emulated, ITS) and 11.1.3 (in-kernel, GICv2m with `its=auto`) | M-1, done; owed: `run-vm.sh` declares `thylacine.msi` for GICv3 under HVF so the MSI tests stop skipping there |
+| a key held down wedges the serial console (freeze-172/flood-174 pinned to TCG) | guest PL011/cons bugs, fixed; nothing is lost under HVF | done; `nora-size.exp` holds keys down under HVF | M-2 |
+| keys lost behind a client's GPU queue (H1) | the guest drained its input devices between GPU waits | done: an input thread in Lictor | M-9 |
+| nora at 80x24, with stray keys (H2) | the guest gave up on an answer that came in pieces | done; `nora-size.exp` | M-2 |
+| GICv2 only under HVF | a GUEST bug: a post-indexed store to `GICD_ICFGR` that no hypervisor can emulate (D1a) | fixed in the kernel (`arch/arm64/mmio.h` everywhere, gated); GICv3 now runs under HVF on QEMU 10.0.2 (emulated, ITS) and 11.1.3 (in-kernel, GICv2m with `its=auto`), and `run-vm.sh` declares `thylacine.msi` there | M-1, done |
 | QEMU aborts on an access it cannot decode | `assert(isv)` in the fork's base (H4) | fork patch: report it and inject an external abort into the guest | M-2 |
-| an unexplained HVF hang, if one recurs | UTM's WFI lost-kick race (H3) | carry UTM's hvf.c patch; re-run every wedge repro with it | M-2 |
+| QEMU waits for ever for a vCPU, or a vCPU stands still | two defects of Hypervisor.framework, seen and reproduced; UTM's WFI race is gone upstream (H3) | done: the fork's patches 0006 and 0007 (4.6) | `leave.py` |
 
 ## 7. Scripture and coordination owed (before the code each item governs)
 
@@ -1448,7 +1519,7 @@ to print the ID registers from a scratch vCPU); it costs seconds per machine.
   tablet input, fullscreen, menus; the helper an XPC service from the start (vote M1). A3: resize + HiDPI via SetUIInfo (A3a, the app tells the size; A3b, the guest takes a mode for any size told and follows a change: B5 as built). A4: the
   virtio-serial guest driver posting `/srv/mac`, newns's mount at `/mnt/mac` (vote M13), the
   app's 9P server with `snarf` and one shared folder under `folders/` (votes M5, M10, M11),
-  and the power-key driver that Quit presses, with fshalt and the power control file
+  and the power-key driver that Quit presses, with the power control file
   (votes M12, M16). A5: packaging -- ad-hoc signed
   bundle, DMG, the Open Anyway walkthrough; the first run makes the system. Exit: a stranger installs
   it from the DMG and uses Halcyon for an hour, retina-crisp, copy/paste both ways.
@@ -1485,6 +1556,16 @@ M-2 **The HVF wedge class under the new GIC.** Run `freeze-172.exp`, `flood-174.
 `nora-demo.exp` with `THYLACINE_ACCEL=hvf` on the M-1 build, 10 boots each; then apply
 UTM's WFI-kick patch and repeat. Verdict per scenario: pass count, and for nora a
 reproduction log of the CPR handshake race (a hunt, not a count).
+**Ran 2026-12-25** on QEMU 11.1.3 with its emulated GICv2, and the short form, `nora-size.exp`, on
+the fork with the in-kernel GICv3 too. Both faults were one of a key press or of one start of nora,
+so a guest that repeats those says more than ten boots. Nothing was lost of a key held for 10 s (300
+of 300), of 300 and 1000 keys at once, of 200 typed ahead of a program that prints (ten times),
+behind 20 floods of 80 and 20 of 300 arrows, or in nora. nora asked for the size of the terminal 48
+times and was answered in one piece, a byte at a time, 400 ms late, late and a byte at a time, late
+with the escape alone in front, and with the halves on both sides of its deadline: it took the size
+48 times and read no byte of an answer as a key. The same nora with the input code of before June
+took it 10 times. It lost 6 of 8 late answers that were sent in one piece: under HVF the line goes
+quiet between two bytes by itself.
 
 M-3 **D-Bus p2p + Unix.Map on macOS.** `-display dbus,p2p=on` + a 150-line zbus client
 (socketpair, `getfd`/`add_client` over QMP with SCM_RIGHTS, `RegisterListener`,
@@ -1637,11 +1718,28 @@ M-9 **Input under load.** 120 Hz host autorepeat of a held key into a guest with
 GPU-busy client (H1's repro) on whatever fix corona's arc has by then. Verdict: lost
 keys and lost releases (counts), seat parked or not. Also Cmd-Tab/Cmd-H/Cmd-Q routing in fullscreen with the
 presentation options, with and without the optional event tap.
+**Ran 2026-12-25, the part with the busy GPU** (`ls-graphical-keys-behind.exp` on the fork, 11.1.4
+with virgl on ANGLE and the in-kernel GICv3; the keys come over QMP at 30 ms a character, which is
+faster than a person). Every command line arrived whole: 6 of 6 with no client, 12 of 12 behind a
+queue that is kept full for 60 s, 8 of 8 behind one with reads of the screen in it. The display's
+synchronous commands missed their 500 ms 27 and 12 times meanwhile, and the queue of input events
+never ran low. A physical key's autorepeat through the app, and the routing of the Command keys,
+are not in this.
 
 M-10 **Suspend/resume and sleep.** `migrate "exec:cat > state"` under the in-kernel GIC
 (vGIC vmstate), `-incoming` restore; the guest's monotonic and wall clocks before/after a
 5-minute Mac sleep; a `date`-equivalent in the guest after resume with and without the
 `/mnt/mac/time` resync.
+**Ran 2026-12-25, the save and the restore** (the app's own machine on the fork, 11.1.4 without
+virgl, in-kernel GICv3, 4 CPUs and 2 GiB on an M2 Air). As it is the machine is refused, for
+`virtio-sound-device` alone, and the guest goes on. Without a sound device 463 MB were saved in
+3.7 s at QEMU's default rate and loaded in 0.5 to 0.7 s. A `sleep` that was running ended on
+time by the guest's own clock, the shell, `ps` and `/net` answered, and twelve copies of files
+that were saved in their middle ended whole. The wall clock was behind by the time that the
+machine was saved (68.8 s and 27.3 s): it is the boot's time plus the counter, and nobody steps
+it. With patches `0012` to `0027` (4.6) the machine with its sound device was saved as well. A sound that was playing went on in the new machine, 5.8 ms
+behind the place where it had stopped, and its player ended on time. A Mac that sleeps, and the
+display of the app after a restore, are not in this.
 
 M-11 **IPA / BAR fit.** `-device virtio-gpu-gl-pci,blob=on,hostmem=1G` on the 36-bit M2:
 the `virt_set_high_memmap` outcome with and without UTM's PCIe-window patch.
@@ -1711,7 +1809,9 @@ overturn any of them.
 | F21 the session's mount | login starts every session program through newns, spawned as the user; newns opens `/srv/mac`, so the attach carries the user, mounts it at `/mnt/mac`, then execs the session program in place (4.4). It replaces F18's "login mounts it" | vote M13 (2026-11-14) | ut and halcyond each mounting it first; a kernel attach flag letting a CAP_SET_IDENTITY holder stamp a chosen principal |
 | F22 a read-only folder's refusal | the app answers EROFS and reports the folder's modes without write; the guest's kernel, which checks modes, refuses an ordinary user's change with EACCES before the app sees it; EROFS answers what the kernel passes on (4.4) | vote M14 (2026-11-14) | the app keeping the write bits, so every change reaches it and answers EROFS; a read-only mount flag in the guest |
 | F23 a move across devices | the kernel answers EXDEV for a rename between two devices, and `mv` copies and removes; libthyla-rs names EROFS, EXDEV, EFBIG and ENAMETOOLONG (`docs/ERRORS.md` rows, with the change) | vote M15 (2026-11-14) | the names only; leaving EINVAL and the bare numbers |
-| F24 power-off | a kernel control file only the host owner can open (`off` -> PSCI `SYSTEM_OFF`, `reboot` -> `SYSTEM_RESET`), written by a userspace `fshalt` after it stops the services and halts stratumd; the power-key driver starts fshalt (4.4) | vote M16 (2026-11-14) | a power syscall; the key driver sending a note to the service supervisor |
+| F24 power-off | a kernel control file only the host owner can open (`off` -> PSCI `SYSTEM_OFF`, `reboot` -> `SYSTEM_RESET`), written in userspace after the sessions are ended and stratumd is halted; the power-key driver does all of it itself (4.4) | votes M16 (2026-11-14), M131 (2026-12-25) | a power syscall; the key driver sending a note to the service supervisor |
+| F25 who may power off | a fork-grantable right of its own, `CAP_POWER` (bit 15), for the power-key driver, beside `CAP_HOSTOWNER`; an imperium may confer it (`docs/POWER-DESIGN.md` 2) | votes M124 (2026-12-24), M132 (2026-12-25) | the host owner alone, which no program that the system starts can be; every process of the system's identity |
+| F26 the sessions at Quit | every login session ends first, and with it every program of a user's; unsaved work is lost, as at a logout (`docs/POWER-DESIGN.md` 4) | vote M125 (2026-12-24) | no session is ended: what a program has not closed or synced is lost; login ending its own session, a third axis on the kill gate |
 | F17 capturing the pointer | the person's chord, Control-Command-G, now; a surface's own request once the guest can reach the app (4.2, 4.4) | aux, 2026-11-12, under the 2026-09-01 authorization | capture on a click or on full screen; a chord of modifiers alone; motion straight from the device |
 
 ## 12. What was not read, and what is UNVERIFIED
@@ -1724,7 +1824,7 @@ virtio transport code beyond `sys_attach_9p` (E1); `docs/AUDIT-TRIGGERS.md` beyo
 grep. UNVERIFIED and how to settle: rutabaga/gfxstream on macOS QEMU (M-5 optional);
 per-generation ID registers and IPA sizes on M1/M3/M4/M5 (M-1's probe on those Macs);
 `kIOSurfaceIsGlobal` still functional on macOS 26 (irrelevant if F1(a)); the App Management
-prompt for a self-updating ad-hoc app (M-7); the guest counter across host sleep (M-10);
+prompt for a self-updating ad-hoc app (M-7); the guest counter across a sleep of the Mac (M-10);
 whether `-display dbus,gl=on` has any further macOS-specific trap after `egl_init` (M-4);
 QEMU's exact deployment-target floor for v11.1 (`__builtin_available` guards suggest 12+;
 the policy doc gives no number); app size (M-12); whether UTM has sent its PCIe-window and

@@ -21,6 +21,7 @@ code:
   - usr/lib/pouch/patches/0062-pouch-link-eperm.patch
   - usr/lib/pouch/patches/0063-pouch-utimensat.patch
   - usr/lib/pouch/patches/0065-pouch-file-locks.patch
+  - usr/lib/pouch/patches/0085-pouch-vectors.patch
   - usr/pouch-hello/pouch-hello-fd.c
   - usr/pouch-hello/pouch-hello-fs.c
   - usr/pouch-hello/pouch-hello-links.c
@@ -34,7 +35,7 @@ locks: []
 abis: []
 design: ["docs/POUCH-DESIGN.md", "docs/LLVM-DESIGN.md", "docs/VIVARIUM.md"]
 created: 2026-08-01
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## fcntl locks and flock (2026-11-02, B-3h4, 0065)
 
@@ -372,7 +373,7 @@ Linux answer wins, because musl's target ABI is Linux.
 |---|---|
 | `mkdir("d/")` | creates `d` — strip alone; `file/` stays `EEXIST` |
 | `rmdir("d/")` | removes `d`; `f/` is `ENOTDIR` |
-| `rmdir("d/..")` | `ENOTEMPTY`: the kernel says `EEXIST`, POSIX's other name for it, and `unlinkat` translates |
+| `rmdir("d/..")` | `ENOTEMPTY`, the kernel's own answer (`T_E_NOTEMPTY`, vote 223) |
 | a leaf that is `.`, `..` or `/` | IDENTITY-DESIGN 9.3.1's table (`EISDIR`, `EINVAL`, `EBUSY`, `EEXIST`) |
 | `unlink("x/")` | `ENOENT` / `EISDIR` / `ENOTDIR`, and nothing is removed |
 | `open("x/", O_CREAT)` | `EISDIR`, existing or not (macOS says `ENOENT` when absent) |
@@ -519,32 +520,32 @@ barrier, 1 for data only. Until 0051 both sat at the 0001 sentinel and
 answered `ENOSYS`, though the kernel had served the call since the
 FS-mutation work; SQLite's commit path fails on exactly that. A file that
 does not support synchronization answers `EINVAL`, as POSIX and Linux say: a
-pouch socket number (answered before the trap; a vacant slot `EBADF`), and a
-kernel handle whose Dev has no fsync slot (a pipe, the console), which the
+socket nobody is joined to, whose descriptor has no right for it, and a
+handle whose Dev has no fsync slot (a pipe, a socket, the console), which the
 kernel answers `EOPNOTSUPP` (`kernel/syscall.c`, `sys_fsync_for_proc`) and
 pouch maps. A handle syncs with either the read or the write right (vote M22),
 so a directory opened read-only does: SQLite syncs one so after it deletes a
 journal, and `unixDelete` fails on a refusal. A handle with neither is the
 kernel's `EBADF`, and a server error arrives as its own errno.
 
-`readv`, `writev`, `preadv` and `pwritev` have no kernel call behind them.
-One `read`/`write` per iovec would split a record the caller hands over
-whole -- a UDP datagram, or a pipe write within `PIPE_BUF` that POSIX makes
-atomic -- so `_pouch_iov.c` makes ONE transfer per call. A vector with one
-non-empty element moves in place; otherwise up to 128 KiB of it (the
-kernel's `SYS_RW_MAX`, the most one read or write moves) is gathered into
-one buffer and moved by one call of the tag-aware wrapper, and a read is
-scattered back. The answer is that transfer's count: the kernel and the 9P
-client cut a transfer at their own bounds (`SYS_RW_MAX`; the session's
-largest write payload), so a large vector answers a short count, as a large
-`write` does, and the caller resumes. Up to 4096 bytes are gathered on the
-stack, in an out-of-line helper so the in-place and refusal paths do not
-carry the frame; more on the heap, freed by a cleanup handler if the thread
-is cancelled inside the transfer; a heap buffer that cannot be had answers
-`ENOMEM`. Validation is POSIX's: a count outside `[0, IOV_MAX]` or lengths
-summing past `SSIZE_MAX` is `EINVAL` (Linux caps the sum instead), and so is
-a positional offset that is negative or would pass `LLONG_MAX`. `preadv2`
-and `pwritev2` without flags run on `preadv` and `pwritev`.
+`readv`, `writev`, `preadv` and `pwritev` are the kernel's `SYS_VECTOR_IO`
+(0085, operator vote 225; [[sub-kernel-syscall-abi]]): one read or one write
+over all the buffers, at the file's position or at one given. One
+`read`/`write` per iovec would split a record the caller hands over whole -- a
+UDP datagram, a message, or a pipe write within `PIPE_BUF` that POSIX makes
+atomic. Nothing is copied in the library: `_pouch_iov.c` refuses a count
+outside `[0, IOV_MAX]`, which is narrower than the kernel's own limit, and the
+kernel judges the rest (lengths summing past `SSIZE_MAX` and a negative
+position are `EINVAL`; Linux caps the sum instead). So the calls are as
+async-signal-safe as POSIX lists them at any length, a bad array or buffer is
+`EFAULT`, and a blocking `writev` of any length is written whole, as `write`
+is. `preadv2` and `pwritev2` without flags run on `preadv` and `pwritev`.
+The network calls add entries of their own to the caller's vector
+([[sub-pouch-net]]), which is what the kernel's sixteen entries over `IOV_MAX`
+are for. A refusal of a program's own position goes through `__pouch_at`, as
+`pread`'s does (`ESPIPE`); the network calls' offsets are questions and no
+positions, and `__pouch_iov_call` answers a refusal of those with what the
+descriptor is.
 
 The witness for "one transfer" is the pipe's atomicity, not the bytes: on a
 nonblocking pipe with two bytes free, a four-byte `writev` of two two-byte
@@ -552,15 +553,14 @@ pieces must answer `EAGAIN` and write nothing (`pouch-hello-fd`,
 `writev-atomic`). A write per piece lands the first piece and answers 2;
 the bytes read back would be the same either way.
 
-`lseek`, `pread` and `pwrite` on a pouch socket answer `ESPIPE` (a socket
-has no offset) instead of handing the kernel a number it never issued. A
+`lseek`, `pread` and `pwrite` on a socket, a pipe or a terminal answer
+`ESPIPE`: the kernel says "no offset" with a flat -1, and of a listener, which it
+does not know as a file, `EBADF` (`__pouch_at`, 0084). A
 negative `pread`/`pwrite` offset is `EINVAL` before the descriptor is looked
 at, the order Linux checks them in (the kernel answers `EINVAL` too, for its
-own handles). `fstat` of a socket answers a zeroed stat with
-`S_IFSOCK | 0777`, one link, the slot (plus one) as `st_ino`, and all bits
-set as `st_dev` -- a device number the kernel's counter (from 1, upward)
-never issues, so no file or pipe shares the `(st_dev, st_ino)` pair (static
-Devs report 0).
+own handles). `fstat` of a socket is the kernel's
+own: `S_IFSOCK`, with the device and the inode number of what it is
+([[sub-pouch-net]]).
 
 ### musl's raw opens (0060)
 
@@ -704,20 +704,6 @@ in-place translation pass.
 - The 0009 patch header still describes the per-component walk loop and
   "absolute paths only", both retired — read it as history, and
   `openat.c`'s current text as truth.
-- **The vectored calls fault where musl answers `EFAULT`, and lose
-  async-signal safety past 4096 gathered bytes.** A bad iov array faults on
-  every path; a bad `iov_base` faults whenever the vector is gathered (more
-  than one non-empty element), stack tier included. A gathered vector over
-  4096 bytes calls `malloc` and pushes a cleanup handler: a signal handler
-  that `siglongjmp`s out of that transfer strands the handler's record, and
-  a later `pthread_exit` calls through the abandoned frame. At or under 4096
-  bytes nothing is pushed, so a small `readv`/`writev` stays as safe as
-  POSIX lists it.
-- **A regular-file `write` or `writev` past the transfer bounds is short.**
-  One call moves at most `SYS_RW_MAX` (128 KiB), and over 9P at most the
-  session's largest write payload, where Linux writes a regular file whole.
-  POSIX allows it and stdio resumes; a program that treats a short
-  regular-file write as an error does not (OPEN-BUGS, 2026-10-14).
 - **The read half of "one transfer" has no device witness.** A byte source
   (a pipe, a file) answers one gathered read and a read per iovec alike; only
   a record source, a datagram, tells them apart.
@@ -730,10 +716,6 @@ in-place translation pass.
 - **`fdopen(fd, "a")` cannot add `O_APPEND`** to a descriptor opened without
   it: the append is fixed in the server's open, so the stream writes at the
   descriptor's offset where Linux would append.
-- **A socket `accept()` returns is a kernel conn fd, not a pouch slot**, so
-  the socket answers above do not reach it: the kernel reports it
-  `S_IFREG`, and its seeks and positional I/O read as `EIO`. B-3k makes
-  sockets kernel descriptors.
 - **`O_DIRECTORY|O_NOFOLLOW` without `O_PATH` answers `ELOOP` for a final
   link**, where current Linux answers `ENOTDIR` (its directory check precedes
   the link refusal; the kernel refuses the link first). Robust callers take
@@ -766,4 +748,5 @@ the create arm) → [[chg-2026-07-24-cl2-cxx-runtime]] (0027, `remove(3)`)
 → [[chg-2026-07-27-30-fopen-append]] (0030) →
 [[chg-2026-07-28-v4b4-readlink]] (0031) →
 [[chg-2026-10-20-b3fprime-symlinks]] (0059, native lstat and readlink) →
-[[chg-2026-10-20-raw-open]] (0060, musl's raw opens).
+[[chg-2026-10-20-raw-open]] (0060, musl's raw opens) →
+[[chg-2026-12-25-one-call-for-several-buffers]] (0085, the vectored calls).

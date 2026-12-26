@@ -184,15 +184,26 @@ static void dev9p_handover(struct Spoor *c) {
     // its close follows. A kept one's does not: content_versioned refuses it.
     if (p->wb_eligible) extinction("dev9p: the image cache keeps an open that can stage");
     if (p->fid_owned) (void)p9_client_fid_keep(p->client, p->fid);
-    if (!p->cached_open) return;
-    u32 rfid = __atomic_load_n(&p->co_rfid, __ATOMIC_ACQUIRE);
-    u32 kfid = __atomic_load_n(&p->co_kfid, __ATOMIC_ACQUIRE);
-    if (rfid != P9_NOFID) (void)p9_client_fid_keep(p->client, rfid);
-    if (kfid != P9_NOFID) (void)p9_client_fid_keep(p->client, kfid);
-    if (p->co_start) {
-        p->co_start_kept = true;
-        spoor_keep(p->co_start);
+    if (p->cached_open) {
+        u32 rfid = __atomic_load_n(&p->co_rfid, __ATOMIC_ACQUIRE);
+        u32 kfid = __atomic_load_n(&p->co_kfid, __ATOMIC_ACQUIRE);
+        if (rfid != P9_NOFID) (void)p9_client_fid_keep(p->client, rfid);
+        if (kfid != P9_NOFID) (void)p9_client_fid_keep(p->client, kfid);
+        if (p->co_start) {
+            p->co_start_kept = true;
+            spoor_keep(p->co_start);
+        }
     }
+    // Last: this may close the session's other kept files, and take the cache's hold on
+    // this one. The hold of the references is still the caller's, so c stays.
+    p->unheld = true;
+    p9_attached_unhold(p->attached_owner);
+}
+
+// Dev.unheld: nothing but the image cache holds c's session.
+static bool dev9p_unheld(struct Spoor *c) {
+    struct dev9p_priv *p = priv_of(c);
+    return p && p9_attached_unheld(p->attached_owner);
 }
 
 void dev9p_stamp_origin(struct Spoor *root, const struct Spoor *transport) {
@@ -267,7 +278,7 @@ s64 dev9p_open_errno(struct Spoor *c) {
 // a 9P-client-layer bug rather than a server verdict -> EIO.
 //
 // Note what does NOT need a registry entry: a server errno crosses BY VALUE,
-// named or not (ENOTEMPTY 39 has no T_E_* name). pouch's __syscall_ret and
+// named or not (EMLINK 31 has no T_E_* name). pouch's __syscall_ret and
 // libthyla-rs's Error::from_syscall_return both map numerically, so the
 // motivating cases (unlink-a-directory, rmdir-a-non-empty-directory) reached
 // userspace correctly with no ABI append at all. Only errnos the KERNEL
@@ -873,7 +884,7 @@ static long wb_write_prepare(struct dev9p_priv *p, struct Spoor *c,
                 spin_unlock(&p->wb_lock);
                 return 0;
             }
-            u8 *nb = kmalloc(ncap, 0);
+            u8 *nb = kmalloc(ncap, KP_NOWAIT);
             if (!nb) {
                 wb_budget_uncharge((u64)(ncap - p->wb_cap));
                 spin_unlock(&p->wb_lock);
@@ -1400,6 +1411,7 @@ struct Spoor *dev9p_attach_client(struct p9_client *client, u32 root_fid) {
         spoor_clunk(c);
         return NULL;
     }
+    p->at_root = true;
     c->aux = p;
     // Per-instance device number (Plan 9 Chan.dev). EVERY dev9p Spoor shares
     // dc='9' and every attach root has qid.path 0, so without a per-session
@@ -1535,6 +1547,23 @@ static bool dev9p_lends(struct Spoor *c) {
     return p && !p9_client_is_gone(p->client);
 }
 
+static struct Spoor *dev9p_again(struct Spoor *c, int *why) {
+    struct dev9p_priv *p = priv_of(c);
+    if (!p || !p->attached_owner) return NULL;
+    return p9_attached_again(p->attached_owner, c, why);
+}
+
+static const void *dev9p_family(const struct Spoor *c) {
+    const struct dev9p_priv *p = c ? (const struct dev9p_priv *)c->aux : NULL;
+    return p && p->magic == DEV9P_PRIV_MAGIC && p->attached_owner ? p->attached_owner->again : NULL;
+}
+
+static u64 dev9p_newest(const struct Spoor *c) {
+    const struct dev9p_priv *p = c ? (const struct dev9p_priv *)c->aux : NULL;
+    return p && p->magic == DEV9P_PRIV_MAGIC && p->attached_owner
+               ? p9_attached_newest(p->attached_owner, c) : 0;
+}
+
 static struct Walkqid *dev9p_walk(struct Spoor *c, struct Spoor *nc,
                                     const char **name, int nname) {
     struct dev9p_priv *src_priv = priv_of(c);
@@ -1658,6 +1687,7 @@ static struct Walkqid *dev9p_walk(struct Spoor *c, struct Spoor *nc,
         __atomic_store_n(&new_priv->lock_ident, ident, __ATOMIC_RELEASE);
         new_priv->wb_gen  = src_priv->wb_gen;
         new_priv->wb_name = src_priv->wb_name;
+        new_priv->at_root = src_priv->at_root;
     }
     // A navigation handle's sample (votes M22a, M27); an open takes its own.
     if (nc->qid.type == 0)
@@ -2389,12 +2419,12 @@ static struct Spoor *dev9p_open_cached(struct Spoor *c, const char *const *names
     if (!co_budget_charge(charge)) { return co_abandon(src_priv, cofid); }
     u8 *buf = NULL;
     if (size > 0) {
-        buf = kmalloc((size_t)size, 0);
+        buf = kmalloc((size_t)size, KP_NOWAIT);     // else an ordinary open
         if (!buf) return co_mint_fail(src_priv, cofid, NULL, NULL, charge);
     }
     u8 *conames = NULL;
     if (conames_len > 0) {
-        conames = kmalloc(conames_len, 0);
+        conames = kmalloc(conames_len, KP_NOWAIT);
         if (!conames) return co_mint_fail(src_priv, cofid, buf, NULL, charge);
         u8 *w = conames;
         for (int i = 0; i < nname; i++) {
@@ -3085,7 +3115,8 @@ static int dev9p_close(struct Spoor *c) {
     }
 
     if (p->attached_owner) {
-        p9_attached_unref(p->attached_owner);
+        if (p->unheld) p9_attached_unref_unheld(p->attached_owner);
+        else           p9_attached_unref(p->attached_owner);
         p->attached_owner = NULL;
     }
     path_unref(p->origin);   // NULL-safe
@@ -4473,6 +4504,9 @@ VISIBLE_IF_KERNEL_TESTS struct Dev dev9p = {
     .attach   = dev9p_attach_spec,
     .walk     = dev9p_walk,
     .lends    = dev9p_lends,
+    .again    = dev9p_again,
+    .family   = dev9p_family,
+    .newest   = dev9p_newest,
     .walk_attrs = dev9p_walk_attrs,   // POUNCE: Twalkgetattr (the stalk fast path)
     .open_cached = dev9p_open_cached, // FID-LIFECYCLE: the fidless cached open
     .stat     = dev9p_stat,
@@ -4509,6 +4543,7 @@ VISIBLE_IF_KERNEL_TESTS struct Dev dev9p = {
     .remote   = dev9p_spoor_remote,   // DISTRO 4.6: served-link containment
     .content_versioned = dev9p_content_versioned,
     .handover = dev9p_handover,
+    .unheld = dev9p_unheld,
 
     .remove   = dev9p_remove,
     .wstat    = dev9p_wstat,

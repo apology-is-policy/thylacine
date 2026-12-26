@@ -59,10 +59,9 @@ static struct Spoor *spoor_alloc_internal(struct Dev *d) {
 
     c->magic = SPOOR_MAGIC;
     c->dc    = d->dc;
-    c->devno = 0;            // static single-instance Dev default; multi-instance
-                             // Devs (dev9p) overwrite with spoor_next_devno() at
-                             // attach. The clone path copies it (a walked child
-                             // inherits its session's devno).
+    c->devno = d->devno;     // the Dev's own; multi-instance Devs (dev9p) overwrite
+                             // it with spoor_next_devno() at attach. The clone path
+                             // copies it (a walked child inherits its session's devno).
     c->dev   = d;
     spin_lock_init(&c->lock);
     // R15 F233 close: ref is updated atomically. Init is safe with a
@@ -391,8 +390,8 @@ struct Spoor *spoor_lend(struct Spoor *c) {
 }
 
 // spoor_next_devno -- mint a fresh per-instance device number (Plan 9 Chan.dev)
-// for a multi-instance Dev's attach. Monotonic from 1 (0 is the static
-// single-instance default set in spoor_alloc_internal).
+// for a Dev at its registration and for a multi-instance Dev's attach. Monotonic
+// from 1; 0 is nobody's.
 //
 // UNIQUE AMONG LIVE INSTANCES, and three identity keys rest on that: the mount
 // key (territory.c mhead_find), MNOEXEC coverage (mount_noexec_covers -- #217,
@@ -521,9 +520,7 @@ void spoor_path_transplant(struct Spoor *dst, struct Spoor *src) {
 // kmalloc-backed; the Walkqid is per-call temporary that the walk caller
 // owns until done. walkqid_alloc(0) returns a Walkqid with a 1-slot
 // tail to avoid zero-sized-allocation edge cases (the caller decides
-// nqid; an unused slot is fine). Without memory it records the reason for the walk
-// it is made for (dev_walk_failed): a Dev that answers NULL for it would otherwise
-// say that the name is not there.
+// nqid; an unused slot is fine).
 #ifdef KERNEL_TESTS
 int g_walkqid_fail_in;
 
@@ -537,6 +534,8 @@ struct Walkqid *walkqid_alloc(int max_qids) {
     if (g_walkqid_fail_in == 0 || --g_walkqid_fail_in != 0)
 #endif
     w = kmalloc(bytes, KP_ZERO);
+    // Said here for every Dev: a walk's NULL without a reason is "no such name",
+    // and a caller may then make what is there already.
     if (!w) { dev_walk_failed(-T_E_NOMEM); return NULL; }
     w->spoor = NULL;
     w->nqid  = 0;

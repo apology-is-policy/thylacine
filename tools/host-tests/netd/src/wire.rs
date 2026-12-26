@@ -26,20 +26,29 @@ pub struct Box9 {
     tag: u16,
 }
 
-pub fn machine(ip: [u8; 4], mut nic: NicDevice, base: Instant) -> Box9 {
+pub fn machine(ip: [u8; 4], nic: NicDevice, base: Instant) -> Box9 {
+    let mut m = begun(ip[3], nic, base, false);
+    m.net.enable_loopback();
+    m.net.ifc_set_static(ip, 24, None);
+    m
+}
+
+/// As main.rs begins: without an address, with a DHCP client or with none. main.rs asks for
+/// its first lease then, and makes the loopback after it.
+pub fn begun(k: u8, mut nic: NicDevice, base: Instant, leases: bool) -> Box9 {
     let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress([
-        0x02, 0, 0, 0, 0, ip[3],
+        0x02, 0, 0, 0, 0, k,
     ])));
-    config.random_seed = 0x1000 + ip[3] as u64;
+    config.random_seed = [k; 32];
     let ts = SmolInstant::from_millis(base.elapsed().as_millis() as i64);
     let iface = Interface::new(config, &mut nic, ts);
     let ifc = IfConfig {
         mtu: 1500,
         ..IfConfig::empty()
     };
-    let mut net = Net::new(iface, SocketSet::new(Vec::new()), base, ifc, None);
-    net.enable_loopback();
-    net.ifc_set_static(ip, 24, None);
+    let mut sockets = SocketSet::new(Vec::new());
+    let client = leases.then(|| sockets.add(dhcpv4::Socket::new()));
+    let net = Net::new(iface, sockets, base, ifc, client);
     let mut clients = Clients::new(-1);
     let (own, end) = connect(&mut clients);
     let mut m = Box9 {
@@ -99,6 +108,11 @@ fn as_the_kernels(fd: i32) {
 pub fn on_our_own() {
     libthyla_rs::time::pass(0);
     libthyla_rs::random_from(1);
+}
+
+/// Its card, for one that a test puts around it. The machine has another, on no cable.
+pub fn card_of(m: &mut Box9) -> NicDevice {
+    std::mem::replace(&mut m.nic, cable().0)
 }
 
 /// A machine whose cable ends nowhere.
@@ -289,12 +303,21 @@ impl Box9 {
         }
     }
 
-    /// What an open file is, by a stat.
-    pub fn qid(&mut self, fid: u32) -> [u8; 13] {
+    /// valid[8] qid[13] mode uid gid nlink[8] rdev[8] size[8]
+    pub fn stat(&mut self, fid: u32) -> Vec<u8> {
         let mut ask = fid.to_le_bytes().to_vec();
         ask.extend(u64::MAX.to_le_bytes());
         let t = self.start(p9::P9_TGETATTR, &ask);
-        self.wait(t).unwrap()[8..21].try_into().unwrap()
+        self.wait(t).unwrap()
+    }
+
+    /// What an open file is.
+    pub fn qid(&mut self, fid: u32) -> [u8; 13] {
+        self.stat(fid)[8..21].try_into().unwrap()
+    }
+
+    pub fn mode(&mut self, fid: u32) -> u32 {
+        u32::from_le_bytes(self.stat(fid)[21..25].try_into().unwrap())
     }
 
     pub fn close(&mut self, fid: u32) {
@@ -366,13 +389,21 @@ impl Box9 {
         self.cat(&format!("{proto}/{n}/{which}")).trim().to_string()
     }
 
+    /// The mode and the owner stat(2) gives, of a file nobody opens.
+    pub fn mode_and_owner(&mut self, path: &str) -> (u32, u32) {
+        let fid = self.walk(path).unwrap();
+        let mut ask = fid.to_le_bytes().to_vec();
+        ask.extend(u64::MAX.to_le_bytes());
+        let t = self.start(p9::P9_TGETATTR, &ask);
+        let r = self.wait(t).unwrap();
+        self.close(fid);
+        let word = |at: usize| u32::from_le_bytes(r[at..at + 4].try_into().unwrap());
+        (word(21), word(25))
+    }
+
     /// The length stat(2) gives.
     pub fn size(&mut self, fid: u32) -> u64 {
-        let mut b = fid.to_le_bytes().to_vec();
-        b.extend(u64::MAX.to_le_bytes());
-        let t = self.start(p9::P9_TGETATTR, &b);
-        let r = self.wait(t).unwrap();
-        u64::from_le_bytes(r[49..57].try_into().unwrap())
+        u64::from_le_bytes(self.stat(fid)[49..57].try_into().unwrap())
     }
 
     /// The events that stand, by a snapshot of `data`.

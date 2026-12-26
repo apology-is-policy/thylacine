@@ -145,6 +145,11 @@ struct cons_input {
     // the serial sink; the drain tap (aurora), kernel diagnostics + the boot
     // banner + extinction (all direct uart_puts, never cons_emit) are untouched.
     bool        serial_silent;
+    // Vote M134: with a renderer as the primary display the log -- what programs say
+    // through SYS_PUTS -- goes to the serial line alone, and not between the words of
+    // whoever uses the screen. The renderer says it with the consctl verb
+    // `logserial <0|1>`; stored and read as serial_silent is.
+    bool        log_serial;
 
     // #95: the INPUT-path silent-drop counters. Every RX drop site is counted
     // here, under g_cons.lock (all three sites already run under it). They exist
@@ -443,6 +448,8 @@ static inline void cons_dropreport_store(bool v) { __atomic_store_n(&g_cons.drop
 // correctness or safety property, unlike the count/intr flags).
 static inline bool cons_serial_silent_load(void)   { return __atomic_load_n(&g_cons.serial_silent, __ATOMIC_RELAXED); }
 static inline void cons_serial_silent_store(bool v) { __atomic_store_n(&g_cons.serial_silent, v, __ATOMIC_RELAXED); }
+static inline bool cons_log_serial_load(void)   { return __atomic_load_n(&g_cons.log_serial, __ATOMIC_RELAXED); }
+static inline void cons_log_serial_store(bool v) { __atomic_store_n(&g_cons.log_serial, v, __ATOMIC_RELAXED); }
 
 // LS-8b: the termios word. Read + written under g_cons.lock (cooking reads it,
 // consctl writes it); RELAXED-atomic for consistency with the sibling flags.
@@ -709,9 +716,8 @@ bool cons_tx_claimed_for_dump(void) {
 // banner and TEAR that tooling-ABI line (TOOLING.md section 10; a torn banner =
 // a false boot-failure, the #74 gate-blindness class). Draining the ring to the
 // wire before the banner closes that window. Bounded: each iteration drains >= 1
-// FIFO or the ring is empty; uart_tx_drain_sync is itself bounded. Blocking-lock
-// is safe here -- the banner runs in the quiescing boot context (cpu0), the ring
-// is uncontended.
+// FIFO or the ring is empty, and a wait that runs out ends it, since nobody reads
+// then. Blocking-lock is safe: the ring lock is held for one FIFO's worth.
 static void cons_tx_flush(void) {
     for (u32 i = 0; i < CONS_TX_RING_SIZE + 1u; i++) {
         irq_state_t s = spin_lock_irqsave(&g_cons_tx.lock);
@@ -719,7 +725,7 @@ static void cons_tx_flush(void) {
         bool empty = (tx_count_load() == 0u);
         spin_unlock_irqrestore(&g_cons_tx.lock, s);
         if (empty) return;
-        uart_tx_drain_sync();            // FIFO full -> wait it out, then drain more
+        if (!uart_tx_drain_sync()) return;   // FIFO full -> wait it out, then drain more
     }
 }
 
@@ -897,6 +903,8 @@ bool cons_kernel_writer_begin(void) {
 
 void cons_kernel_writer_end(void) { cons_tx_role_release(); }
 
+void cons_kernel_flush(void) { cons_tx_flush(); }
+
 #ifdef KERNEL_TESTS
 // #75 test hook -- the release half of cons_test_tx_role_hold.
 void cons_test_tx_role_drop(void) { cons_tx_role_release(); }
@@ -971,6 +979,9 @@ bool cons_test_tx_armed(void) {
 bool cons_test_serial_silent(void) {
     return cons_serial_silent_load();
 }
+bool cons_test_log_serial(void) {
+    return cons_log_serial_load();
+}
 #endif
 
 // DISPLAY-MODES.md 1b (audit F2): restore serial output unconditionally. The SAK
@@ -1038,42 +1049,10 @@ static void cons_emit_bulk(const u8 *b, u32 n) {
     if (cons_tx_push_bulk(b, n, true) == n) cons_tx_kick();
 }
 
-// The PROCESS-context emit used by cons_output_write (role held): one staged
-// chunk. Pushes what fits under one hold -- a chunk that fits is therefore
-// contiguous against every other producer -- and on a full ring kicks the
-// FIFO then parks until the TX IRQ frees room, then pushes the rest. Returns
-// the bytes accepted: < n only when the write must be cut short -- a #811
-// death-interrupt, a caught note (ARCH 8.8.3), or the #67 deadline against a
-// stalled host consumer. The caller then returns a SHORT WRITE, which is
-// POSIX-legal and is the inherited "bounded-but-lossy console beats a wedged
-// writer" disposition; it must never become a hang.
-//
-// The drain is tapped once, after the pushes, with what went out. Not with the
-// chunk up front: the short count tells the caller what to send again, and a
-// drain that already held the rest would show it twice once the caller did. Not
-// per push either: a peer's unit can land between two pushes on the serial
-// side, and one tap keeps the chunk a single unit in the drain all the same
-// (ARCH 23.5.2). While the serial side is silenced the drain is the only sink
-// and takes the whole chunk at once.
-//
-// I-9 (no lost wake): cons_tx_kick re-evaluates ring + TXIM under the ring lock,
-// and cons_tx_drain_from_irq wakes AFTER releasing that lock, so a slot freed in
-// the window between our full-observation and our park is either seen by
-// tsleep's cond re-check (under the rendez lock) or delivered to this rendez.
-static u32 cons_emit_bulk_wait(const u8 *b, u32 n, bool *intr) {
-    if (n == 0u) return 0u;
-    // DISPLAY-MODES.md 1b: serial silenced -> the EL0 write SUCCEEDS fully (the
-    // bytes reached the renderer via the tap; the serial sink is intentionally
-    // dropped). Returning n, never a short write, so the program never blocks or
-    // sees an error for output it "produced". Gated on `drain_armed` (a live
-    // renderer): a dead renderer disarms the drain and serial output resumes,
-    // so silence never outlives the mirror that justifies it (audit F1).
-    if (cons_serial_silent_load() && drain_armed_load()) {
-        cons_drain_tap_bulk(b, n);
-        return n;
-    }
+// The serial half: what the ring took of the chunk before the line stopped taking, the
+// writer's death or a caught note.
+static u32 cons_serial_push_wait(const u8 *b, u32 n, bool *intr) {
     if (g_cons_echo_capture) {
-        cons_drain_tap_bulk(b, n);
         cons_echo_capture_take(b, n);
         return n;
     }
@@ -1095,7 +1074,55 @@ static u32 cons_emit_bulk_wait(const u8 *b, u32 n, bool *intr) {
             break;                                          // drop the rest -> short write
         }
     }
-    cons_drain_tap_bulk(b, done);
+    return done;
+}
+
+// The PROCESS-context emit used by cons_output_write (role held): one staged
+// chunk. Pushes what fits under one hold -- a chunk that fits is therefore
+// contiguous against every other producer -- and on a full ring kicks the
+// FIFO then parks until the TX IRQ frees room, then pushes the rest. Returns
+// the bytes accepted: < n only when the write must be cut short -- a #811
+// death-interrupt, a caught note (ARCH 8.8.3), or the #67 deadline against a
+// stalled host consumer. The caller then returns a SHORT WRITE, which is
+// POSIX-legal and is the inherited "bounded-but-lossy console beats a wedged
+// writer" disposition; it must never become a hang.
+//
+// The drain is tapped once. For what both sinks take on the same terms that is
+// after the pushes, with what went out: the short count tells the caller what to
+// send again, and a drain that already held the rest would show it twice once the
+// caller did. Not per push either: a peer's unit can land between two pushes on
+// the serial side, and one tap keeps the chunk a single unit in the drain all the
+// same (ARCH 23.5.2).
+//
+// `loud`: the chunk is the log's, and reaches a silenced serial line too. `aside`: it
+// stays off the screen besides.
+//
+// Where the screen decides, it has the whole chunk first and the count is the
+// screen's: while the serial side is silenced, for the drain is the only sink then,
+// and for a loud chunk that is not aside, whose writer speaks to the person there.
+//
+// I-9 (no lost wake): cons_tx_kick re-evaluates ring + TXIM under the ring lock,
+// and cons_tx_drain_from_irq wakes AFTER releasing that lock, so a slot freed in
+// the window between our full-observation and our park is either seen by
+// tsleep's cond re-check (under the rendez lock) or delivered to this rendez.
+static u32 cons_emit_bulk_wait(const u8 *b, u32 n, bool loud, bool aside, bool *intr) {
+    if (n == 0u) return 0u;
+    // DISPLAY-MODES.md 1b: serial silenced -> the EL0 write SUCCEEDS fully (the
+    // bytes reached the renderer via the tap; the serial sink is intentionally
+    // dropped). Returning n, never a short write, so the program never blocks or
+    // sees an error for output it "produced". Gated on `drain_armed` (a live
+    // renderer): a dead renderer disarms the drain and serial output resumes,
+    // so silence never outlives the mirror that justifies it (audit F1).
+    // A `loud` chunk goes to the serial line besides, silenced or not. The screen has
+    // it whole by then, so a line that nobody takes from cuts the copy and not the chunk.
+    const bool screens = !aside && drain_armed_load() && (loud || cons_serial_silent_load());
+    if (screens) {
+        cons_drain_tap_bulk(b, n);
+        if (!loud) return n;
+    }
+    u32 done = cons_serial_push_wait(b, n, intr);
+    if (screens) return n;
+    if (!aside) cons_drain_tap_bulk(b, done);
     return done;
 }
 
@@ -1778,6 +1805,7 @@ void cons_test_reset(void) {
     g_cons.ws_cols = 0u;                        // #55: winsize back to unset
     g_cons.ws_rows = 0u;
     cons_serial_silent_store(false);            // 1b: back to loud (serial live)
+    cons_log_serial_store(false);
     g_cons.winch_events = 0u;
     g_cons.beacon_tier = CONS_BEACON_NONE;      // H-1: tier back to unset
     g_cons.rx_bp_raw = 0u;                      // #95/#129: RX counters + report latch
@@ -2511,7 +2539,7 @@ static long cons_stage_chunk(const u8 *in, long avail, u32 tio,
     return i;
 }
 
-long cons_output_write(const void *buf, long n) {
+static long cons_write(const void *buf, long n, bool log) {
     if (!buf) return -1;
     if (n < 0) return -1;
     if (n == 0) return 0;
@@ -2552,7 +2580,14 @@ long cons_output_write(const void *buf, long n) {
     // the last NL so lines stay whole across chunks; a single line longer than
     // the stage still spans two, and a FULL ring takes what fits (progress
     // beats atomicity under congestion; the #67 short-write rule is unchanged).
-    u32 tio = cons_termios_load();
+    // The log is cooked by itself: the modes are those of the screen's program. Whoever
+    // carries a shutdown through speaks to the person in front of the screen, without a
+    // descriptor for it.
+    const struct Thread *t = current_thread();
+    const bool loud = log && cons_log_serial_load();
+    const bool aside = loud && !(t && t->proc &&
+        (__atomic_load_n(&t->proc->proc_flags, __ATOMIC_RELAXED) & PROC_FLAG_POWER_KEEPER));
+    u32 tio = loud ? CONS_ONLCR : cons_termios_load();
     const u8 *bytes = (const u8 *)buf;
     u8   stage[CONS_TX_STAGE];
     long i = 0;
@@ -2573,7 +2608,7 @@ long cons_output_write(const void *buf, long n) {
                 used = cons_stage_chunk(bytes + i, n - i, tio, stage, k, &len);
         }
         if (len == 0u) break;                    // unreachable (cap >= 2 and avail >= 1); defensive
-        u32 acc = cons_emit_bulk_wait(stage, len, &intr);
+        u32 acc = cons_emit_bulk_wait(stage, len, loud, aside, &intr);
         if (acc != len) {                        // short: map the accepted prefix back to input
             u32 dummy;
             i += cons_stage_chunk(bytes + i, n - i, tio, stage, acc, &dummy);
@@ -2592,6 +2627,9 @@ long cons_output_write(const void *buf, long n) {
     if (intr && i == 0) return -(long)T_E_INTR;
     return i;   // a short count == the #67 deadline drop, a #811 death unwind or a caught note
 }
+
+long cons_output_write(const void *buf, long n) { return cons_write(buf, n, false); }
+long cons_log_write(const void *buf, long n)    { return cons_write(buf, n, true); }
 
 static long devcons_write(struct Spoor *c, const void *buf, long n, s64 off) {
     (void)c; (void)off;
@@ -2653,6 +2691,7 @@ void cons_drain_close(void) {
     // g_cons.lock and g_cons_drain.lock never nest anywhere.
     irq_state_t s = spin_lock_irqsave(&g_cons.lock);
     g_cons.beacon_tier = CONS_BEACON_NONE;
+    cons_log_serial_store(false);
     spin_unlock_irqrestore(&g_cons.lock, s);
 
     s = spin_lock_irqsave(&g_cons_drain.lock);
@@ -2897,6 +2936,12 @@ static long cons_parse_u16_token(const u8 *b, long n, long *i) {
     return v;
 }
 
+// Whether the token at `i` is the verb `word`: the index behind it, or -1.
+static long cons_verb_at(const u8 *b, long n, long i, const char *word) {
+    while (*word && i < n && b[i] == (u8)*word) { i++; word++; }
+    return *word == '\0' && (i == n || cons_is_space(b[i])) ? i : -1;
+}
+
 long cons_set_mode_cmd(const void *buf, long n, bool allow_flags) {
     if (!buf || n < 0) return -1;
     // IM-1: while an episode is open only the attached authority may reshape
@@ -2920,6 +2965,8 @@ long cons_set_mode_cmd(const void *buf, long n, bool allow_flags) {
     u32 beacon = CONS_BEACON_NONE;
     bool have_silent = false;                                 // 1b serialsilent staged
     long silent_val = 0;
+    bool have_log = false;                                    // logserial staged
+    long log_val = 0;
     long i = 0;
     while (i < n) {
         while (i < n && cons_is_space(b[i])) i++;            // skip whitespace
@@ -2994,14 +3041,27 @@ long cons_set_mode_cmd(const void *buf, long n, bool allow_flags) {
             tokens++;
             continue;
         }
+        // `logserial <0|1>`: the display owner's too, and as free of authority: with 1
+        // the log's bytes reach the serial line, silenced or not, and with 0 they go
+        // where every other output goes.
+        long behind = cons_verb_at(b, n, i, "logserial");
+        if (behind >= 0) {
+            i = behind;
+            while (i < n && cons_is_space(b[i])) i++;
+            log_val = cons_parse_u16_token(b, n, &i);
+            if (log_val != 0 && log_val != 1) return -1;
+            have_log = true;
+            tokens++;
+            continue;
+        }
         if (sign != (u8)'+' && sign != (u8)'-') return -1;   // malformed token
         // #55 audit F2 (+ H-1 + 1b): a renderer-minted consctl (CCONSWINSZONLY)
         // may write ONLY the renderer-authority verbs -- winsize + beacon +
-        // serialsilent -- a `+`/`-` flag token rejects the whole write, so a
-        // compromised renderer cannot flip the global termios (the ECHO-off
-        // serial-input mask defeat). All three admitted verbs are authority-
-        // free: geometry is physical, the tier only shapes formatting, and
-        // serialsilent routes serial OUTPUT only (never a termios flag).
+        // serialsilent + logserial -- a `+`/`-` flag token rejects the whole
+        // write, so a compromised renderer cannot flip the global termios (the
+        // ECHO-off serial-input mask defeat). All four admitted verbs are
+        // authority-free: geometry is physical, the tier only shapes formatting,
+        // and the last two route OUTPUT only (never a termios flag).
         if (!allow_flags) return -1;
         long name_start = i + 1;
         long j = name_start;
@@ -3048,6 +3108,7 @@ long cons_set_mode_cmd(const void *buf, long n, bool allow_flags) {
     if (have_silent) {
         cons_serial_silent_store(silent_val != 0);
     }
+    if (have_log) cons_log_serial_store(log_val != 0);
     // The one thing a mode write does to the canonical assembly: a write that
     // CLEARS ICANON delivers the pending line[] to the reader; any other write
     // leaves it alone, and raw->canonical has nothing pending by construction.

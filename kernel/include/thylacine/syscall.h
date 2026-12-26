@@ -7,13 +7,15 @@
 //   SYS_EXITS(status)    — terminate calling process. Maps to kernel
 //                           exits("ok"/"fail") based on status==0 / !=0.
 //                           Never returns.
-//   SYS_PUTS(buf, len)   — write `len` bytes from `buf` to the console
-//                           for operator visibility / test diagnostic.
-//                           #76: goes through cons_output_write, so it is
-//                           atomic against every other console writer,
-//                           reaches the G-4 renderer drain, and honours
-//                           ONLCR -- identical treatment to a /dev/cons
-//                           write. Returns the count ACCEPTED, which may
+//   SYS_PUTS(buf, len)   — write `len` bytes from `buf` to the log: what
+//                           a program says about itself. #76: goes through
+//                           the console's one writer, so it is atomic
+//                           against every other console write. It is on the
+//                           serial line and on the screen of a console
+//                           renderer, or on the serial line alone if the
+//                           renderer asks for that (DISPLAY-MODES.md 3.5). What a person has to
+//                           know belongs on a console descriptor.
+//                           Returns the count ACCEPTED, which may
 //                           be short of `len` if the #67 stalled-consumer
 //                           deadline or a #811 death cuts the write off;
 //                           -1 on argument validation failure (NULL /
@@ -426,6 +428,9 @@ enum {
     //
     // Gated to the service's poster — the caller must hold the service
     // handle AND its stripes must match the registry entry's poster.
+    //
+    // A listener that does not wait (SYS_SET_NONBLOCK) answers at once: -T_E_AGAIN
+    // when no client stands there. A caught note ends a wait with -T_E_INTR.
     //
     // Returns the connection handle (hidx ≥ 0) on success, -1 on:
     //   - service_handle is not a KObj_Srv service handle the caller holds
@@ -1053,8 +1058,8 @@ enum {
     // bounds read/write/transfer, never metadata secrecy).
     //
     // Returns 0 on success (out_stat populated), or:
-    //   - -T_E_BADF: spoor_fd names no Spoor (empty, closed, out of range, or
-    //     another kind -- a KOBJ_SRV listener)
+    //   - -T_E_BADF: spoor_fd names no Spoor and no /srv listener, which is a
+    //     socket (empty, closed, out of range, or another kind)
     //   - -T_E_FAULT: stat_va outside the user-VA bound / unmapped at store time
     //   - the Dev's refusal: its -errno when in [-4095,-2] (dev9p carries the
     //     server's), else -T_E_IO (no stat_native slot, or a flat Dev failure);
@@ -2425,7 +2430,7 @@ enum {
     // chrooted, exactly as SYS_CAP_GRANT_CLEARANCE). flags == 0 is a plain
     // clearance grant. CAP_GRANT_FLAG_PROPAGATING (1) makes the scope the
     // redeemer creates a PROPAGATING one: the redeemed caps (bounded to
-    // CAP_GRANTABLE_IMPERIUM = DAC_OVERRIDE|CHOWN|KILL|POST_SERVICE) FLOW to its rfork
+    // CAP_GRANTABLE_IMPERIUM = DAC_OVERRIDE|CHOWN|KILL|POST_SERVICE|POWER) FLOW to its rfork
     // descendants, which die with it. Gated on CAP_GRANT_CLEARANCE (corvus).
     // The REDEEM still rides SYS_CAP_USE; a PROPAGATING grant is redeemable
     // only by a Proc in NO scope (propagating never nests -- abdicate first).
@@ -2478,7 +2483,7 @@ enum {
     // handle to that open file shares it, as Unix has it -- except on an end of a
     // hypha, where it is the handle's: a duplicate and a fork's child start with a
     // copy, a file handed over at a spawn or by SYS_CLAIM starts waiting, and no
-    // holder can change another's.
+    // holder can change another's. A /srv listener keeps it too, for SYS_SRV_ACCEPT.
     SYS_SET_NONBLOCK = 123,
 
     // B-1a -- the permission ceiling (ARCH 6.5 "The permission ceiling",
@@ -2966,6 +2971,28 @@ enum {
     // native switch (vivarium.c).
     SYS_CLAIM = 145,
 
+    // SYS_VECTOR_IO(fd, vec_va, count, off, flags) -> bytes moved: one read or one
+    // write over several buffers. It does what SYS_READ, SYS_WRITE, SYS_PREAD or
+    // SYS_PWRITE does with one buffer as long as all of them together, and answers what
+    // that one would: a message stays whole, a write a pipe takes whole or not at all
+    // is judged by the sum, and a short read has filled the buffers in front.
+    //
+    //   x0 = fd
+    //   x1 = vec_va   an array of struct t_vec
+    //   x2 = count    its entries, at most SYS_VECTOR_MAX. One of no bytes names no
+    //                 memory, and its base is not looked at
+    //   x3 = off      the position with SYS_VECTOR_AT, else 0
+    //   x4 = flags    SYS_VECTOR_WRITE: a write, else a read
+    //                 SYS_VECTOR_AT:    at off, else at the file's own position
+    //
+    // The whole array is judged before a byte moves. Beside those calls' own errors:
+    //   -T_E_INVAL  another flag, an off without SYS_VECTOR_AT or below 0, too many
+    //               entries, or lengths that together pass INT64_MAX
+    //   -T_E_FAULT  the array, or a buffer in it, is no memory of the caller's
+    //
+    // Linux's 146 is setuid, whose row never reaches the native switch (vivarium.c).
+    SYS_VECTOR_IO = 146,
+
     // NOT A SYSCALL. One past the highest assigned number, so that
     // VIV_NATIVE_CEILING can be pinned to a value the compiler recomputes
     // rather than to a symbol a person must remember to re-point.
@@ -2981,6 +3008,18 @@ enum {
     SYS__NATIVE_TOP,
 };
 
+// SYS_VECTOR_IO. ABI: mirrored by libt and libthyla-rs. The entry is a C library's
+// struct iovec. There may be sixteen more of them than its IOV_MAX, for what a library
+// puts around its caller's own: a header in front, room for a message's end behind.
+struct t_vec {
+    u64 base;
+    u64 len;
+};
+_Static_assert(sizeof(struct t_vec) == 16 && __builtin_offsetof(struct t_vec, len) == 8,
+               "t_vec ABI");
+#define SYS_VECTOR_MAX    1040u
+#define SYS_VECTOR_WRITE  1u
+#define SYS_VECTOR_AT     2u
 
 // SYS_OFFER and SYS_CLAIM. ABI: mirrored by libt and libthyla-rs.
 #define SYS_OFFER_FILES_MAX  256u
@@ -3409,14 +3448,15 @@ _Static_assert(SYS_NAME_IS_PATH != SYS_WALK_OPEN_FROM_ROOT &&
 // post-rfork since the child still carries the parent's pgid; SPAWN_EXT_JOB beside
 // this bit is -T_E_INVAL) AND arm
 // PROC_FLAG_SESSION_HANGUP on it, so when that leader exits the kernel
-// terminates the remaining members of its session (the legate-teardown pattern
+// terminates the remaining members of its session, and what else the session started
+// (Proc.login_sid; the legate-teardown pattern
 // applied to the login session -- proc_become_zombie_locked). This is what
 // finally implements A-5 decision (3)'s "no orphaned session Proc": logout
 // terminates the user's session so its per-user encrypted-home mount is fully
 // released. Gated like MAY_POST_SERVICE (a console-attached granter OR a holder
 // of the one-hop bit) -- the login-session-management authority login already
-// holds for CONSOLE_OWNER; the terminate is same-session-only (a Proc could
-// already kill its own descendants), so it confers no cross-authority reach.
+// holds for CONSOLE_OWNER; the terminate reaches the leader's descendants only (a Proc
+// could already kill its own), so it confers no cross-authority reach.
 // NOT a cap (rfork does not propagate proc_flags), so only the marked leader
 // carries the flag.
 #define SPAWN_PERM_SESSION_HANGUP    (1u << 5)
@@ -3834,8 +3874,8 @@ struct t_stat {
     u32 gid;             // 76: A-2a owning group (GID_SYSTEM/NONE/real)
     u64 devno;           // 80: #100 -- per-instance device number (Plan 9 Chan.dev /
                          //     POSIX st_dev): the mount/session identity that makes a
-                         //     qid.path unambiguous ACROSS datasets. A static single-
-                         //     instance Dev reports 0; dev9p mints one per attach
+                         //     qid.path unambiguous ACROSS datasets. A single-instance
+                         //     Dev has one of its own; dev9p mints one per attach
                          //     session (spoor_next_devno), inherited by walked/cloned
                          //     descendants. Consumers key file identity on (devno,
                          //     qid.path) -- e.g. gopls robustio FileID. 64 bits since

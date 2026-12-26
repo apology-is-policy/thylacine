@@ -71,6 +71,8 @@ struct p9_client;
 struct Spoor;
 struct p9_spoor_transport;
 struct p9_closer_entry;
+struct p9_again;
+struct SrvAgain;
 
 #define P9_ATTACHED_MAGIC  0x50394154u  // "P9AT" little-endian
 
@@ -97,9 +99,27 @@ struct p9_closer_entry;
 //   - For test paths that use a loopback transport (no Spoor-backed adapter),
 //     install_transport is never called and adapter/tx/rx stay NULL —
 //     unref's destroy path skips them.
+// What a session costs the kernel besides its cache: the client, its receive buffer and a
+// bulk session's send buffer, each a whole block. A user's attach pays for them out of the
+// pool, before it allocates them, and the last unref returns it. The system's pays nothing:
+// its sessions are the reserve's.
+struct MemoryAccount;
+struct Proc;
+struct p9_session_charge { u32 pages; struct MemoryAccount *sponsor; };
+bool p9_session_charge(const struct Proc *payer, size_t recv_cap, u32 msize,
+                       struct p9_session_charge *out);   // false, nothing charged: refused
+// The same for a payer that need not live any more: `account`, or nobody if `exempt`.
+bool p9_session_charge_to(struct MemoryAccount *account, bool exempt, size_t recv_cap, u32 msize,
+                          struct p9_session_charge *out);
+void p9_session_refund(struct p9_session_charge *c);     // once; a second is a no-op
+
 struct p9_attached {
     u32                          magic;
     int                          ref;          // F2: refcount; init 1; last-unref destroys
+    // Of `ref`, the ones that are not opens handed over to the image cache
+    // (p9_attached_unhold). At 0 no name and no descriptor leads to the session, and
+    // the cache is told to let its idle images of it go.
+    int                          held;
     struct p9_client            *client;       // heap-allocated by create
     u8                          *recv_buf;     // heap-allocated; sized to msize
     size_t                       recv_cap;
@@ -122,6 +142,7 @@ struct p9_attached {
     // conn's poster). PRINCIPAL_INVALID until stamped, and for an unknown end.
     u32                          ctl_owner;
     u32                          ctl_server;
+    struct p9_session_charge     charge;       // returned by the last unref
     // The closer (docs/FID-LIFECYCLE-DESIGN.md section 9): this session's
     // deferred Tclunks, oldest first, each entry holding one ref on this
     // struct. closer_queued = waiting on the closers' run-queue; closer_busy =
@@ -141,7 +162,29 @@ struct p9_attached {
     u64                          closes_queued;
     u64                          closes_done;
     struct poll_waiter_list      closes_waiters;
+    // How a mount of this session's root finds the service again, or NULL. Shared
+    // by every session made of one opened name; set before the root is published,
+    // and never changed after.
+    struct p9_again             *again;
 };
+
+// The session now returns `c` itself.
+void p9_attached_take_charge(struct p9_attached *a, struct p9_session_charge *c);
+
+// A mount finds its service again by name (docs/NET-SUPERVISION-DESIGN.md). `root` is a new
+// session's, not yet published. Takes over what `of` owns and answers true, or answers false
+// for want of memory and takes nothing.
+bool p9_attached_remember(struct Spoor *root, const struct SrvAgain *of);
+
+// `src` is a mount's source and `a` its session. Where the server is gone and the source is the
+// session's root: the root of the session that serves the name now, referenced.
+// The first path that asks opens the name, with no lock held; the others sleep till it has. One
+// that is stopped meanwhile gives the turn up, and looks again once it goes on. NULL: there is
+// nothing to replace, or nothing to replace it with; *why is then the errno of a caller that ran
+// out of memory, was interrupted or is the server itself (T_E_IO), else 0.
+struct Spoor *p9_attached_again(struct p9_attached *a, struct Spoor *src, int *why);
+// The devno of the session that took the place of `src`'s, 0 for none. Does not sleep.
+u64 p9_attached_newest(struct p9_attached *a, const struct Spoor *src);
 
 // Create + handshake + return ownership. `transport_ops` is the byte-
 // pipe backend (loopback for tests; Spoor-backed when P5-spoor-transport
@@ -191,8 +234,22 @@ struct Spoor *p9_attached_root_spoor(struct p9_attached *a);
 // by SYS_ATTACH_9P) also holds one ref. The construction ref (the one
 // returned by p9_attached_create) is the caller's; for SYS_ATTACH_9P it
 // is transferred to the root dev9p_priv's attached_owner stash.
+//
+// p9_attached_unhold: one reference turns into one only the image cache needs (its open
+// was handed over). It is dropped with p9_attached_unref_unheld, not p9_attached_unref.
+// The last holder to go, by either of p9_attached_unref and p9_attached_unhold, has the
+// cache drop the session's idle images (ARCH 21.12 part 7), which closes files: like the
+// last unref, it may sleep.
+// p9_attached_unheld: does nothing but such references hold the session? Once true it
+// stays true for every opener: a walk needs a holder's Spoor. (A fid the closer sends
+// off holds the session for that long, one that a late walk bound among them, and the
+// poll pump does while it reads for a starved server; the end of either asks the cache
+// again.)
 void p9_attached_ref(struct p9_attached *a);
 void p9_attached_unref(struct p9_attached *a);
+void p9_attached_unhold(struct p9_attached *a);
+void p9_attached_unref_unheld(struct p9_attached *a);
+bool p9_attached_unheld(const struct p9_attached *a);
 
 // Install transport ownership (P5-stratumd-stub-bringup audit close F2).
 // Transfers ownership of `adapter` (which will be kfree'd on last unref)
@@ -292,6 +349,10 @@ void p9_close_flush_quiet_for_test(bool quiet);
 // Boot: start the pool with its first closer. -1 if it could not be created.
 int p9_closer_start(void);
 
+// How many close jobs are not finished: files whose last writes a closer has taken
+// over from a program that is gone. The end of the machine waits for them.
+u32 p9_closer_jobs_left(void);
+
 // Observability (tests; the counters are cumulative since boot).
 struct p9_closer_stats {
     u32 threads;         // closers alive, idle or busy
@@ -301,6 +362,7 @@ struct p9_closer_stats {
     u32 retired;         // retired and not yet reaped
     u32 runq;            // sessions waiting for a closer
     u64 pending;         // entries queued and not yet finished
+    u32 jobs_left;       // those of them that are close jobs
     u64 sent;            // Tclunks the closers put on the wire
     u64 dropped;         // entries that needed no Tclunk: the session died
                          // (its fids with it) or the fid was not bound
@@ -371,6 +433,14 @@ void p9_attached_ctl_iterate(p9_attached_ctl_cb cb, void *arg);
 // reference there only if it knows of another.
 void p9_attached_each_starved(void (*take)(struct p9_client *c, struct p9_attached *a,
                                            void *arg), void *arg);
+
+// srvconn_attach_dev9p_root_for: srvconn_attach_dev9p_root for an attacher given by value, which
+// need not be a Proc that still lives (a mount that finds its service again). `payer` is the
+// account that pays for the session unless the principal is the system.
+struct SrvConn;
+struct Spoor *srvconn_attach_dev9p_root_for(struct SrvConn *cn, const u8 *aname, size_t aname_len,
+                                            u32 principal, u32 gid, struct MemoryAccount *payer,
+                                            u32 flags, int *out_err);
 
 // srvconn_attach_dev9p_root -- wrap a byte-transport SrvConn's CLIENT side into
 // a mountable dev9p root Spoor (stalk-3b-β). kmalloc a p9_srvconn_transport

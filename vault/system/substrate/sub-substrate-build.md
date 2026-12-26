@@ -9,6 +9,7 @@ code:
   - third_party/rust/thiserror/build/probe.rs
   - third_party/libsodium/builds/msvc/build/buildall.bat
   - third_party/libsodium/builds/msvc/build/buildbase.bat
+  - tools/patch-crates.py
   - tools/build.sh
   - tools/patch-crates.py
   - tools/mkcpio.py
@@ -22,9 +23,12 @@ code:
   - tools/test-configure.sh
   - tools/check-flag-words.py
   - tools/check-audit-rows.py
+  - tools/check-builder-paths.py
+  - tools/test-builder-paths.py
   - tools/check-doc-tables.sh
   - tools/check-test-registry.py
   - tools/check-test-dying-slots.py
+  - tools/check-kernel-stack.py
   - tools/test-host-boundaries.sh
   - tools/stratum-src.sh
   - tools/test-stratum-src.sh
@@ -36,6 +40,7 @@ code:
   - usr/ports/openssl/patches/0003-rio-notifier-wake-quic-through-a-pipe.patch
   - usr/ports/openssl/patches/0004-test-drbgtest-has-no-fork-on-thylacine.patch
   - usr/ports/openssl/patches/0005-bss-dgram-send-with-sendto-on-thylacine.patch
+  - usr/ports/curl/tests/curl-embed.c
 audit: none
 guarded-by: []
 validated-by: [prose, gate-smp]
@@ -43,7 +48,7 @@ locks: []
 abis: []
 design: ["docs/TOOLING.md"]
 created: 2026-08-01
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## The fid cap check (2026-12-15)
 
@@ -53,6 +58,41 @@ form check: `--self-test` first, then `--stratum "$(stratum_src_dir)"` compares
 `STM_9P_MAX_FIDS` (`include/stratum/9p.h`); a difference, a missing or doubled define, or
 an unreadable header stops the build (ARCH 21.12 part 3: the cap is Stratum's, compared
 rather than copied).
+
+## The kernel stack check (2026-12-25)
+
+`tools/check-kernel-stack.py`, after the deferring-lock helper check: `--self-test`, then `--elf`
+over the kernel just linked, in both flavours (`KERNEL_TESTS`); a sanitizer build runs the self-test
+alone, since its frames are the sanitizer's. It stops the build when the deepest chain of a thread, an
+interrupt on top included, leaves less than 3 KiB of the 16 KiB stack (ARCH 8.12 has the method and
+the figures). `llvm-objdump` gives the frames and the direct calls; an indirect call is found by its
+source line (`llvm-symbolizer`), and what it reaches by every value the C puts into that member,
+variable or parameter, or into any element of a `static` array whose every mention is one element by
+value. What cannot be followed fails, and is not left out: an origin of another form,
+a function neither the C nor the assembly shows, unless it calls nobody (the atomic helpers, which a
+macro writes), a frame set from a register, a function the vectors call that the lists do not name. Values that only `kernel/test/` sets add nothing.
+A function counts once in a chain, but for the ones in `AGAIN`, each with how often: a relative
+path is resolved again once it is joined, and the end of a session ends the one that took its
+place. A row whose number no chain reaches fails: a function on the ring is then missing from it, and
+the way round ends there. A ring of calls that is gone round and is not in that table at all is
+counted too low, and nothing says so: whoever writes one adds its row.
+
+Three tables hold what a graph cannot know, a reason in each row: `ONLY` (an indirect call's
+receiver is one device), `NEVER` (what is not reached below a function: a walk closes no
+connection), `HELD` (the reference dropped there is not the last). A row that keeps nothing out
+fails, so a table cannot outlive what it was written for. The self-test runs the whole of it over a
+small kernel of its own, with sums worked out by hand.
+
+It needs `llvm-objdump` and `llvm-symbolizer` (`LLVM_PREFIX`) and the `-g` that every kernel build has.
+
+## The WebKit number check (2026-12-25)
+
+`tools/check-webkit-numbers.py`, after the expect form check, on every build with or without
+`CHUNK_WEBKIT`: the numbers of the kernel's in the added lines of `usr/ports/webkit/patches` (call
+numbers, rights, records, and limits that must stay below the kernel's) against the kernel's headers. WebKit cannot include
+those, and most builds do not compile it. `--self-test` first, which halves each of the kernel's
+numbers and wants its comparison to fail; a pattern that is found in no place or in two stops
+the build. A limit that the kernel has raised prints a note and stops nothing.
 
 ## Purpose
 
@@ -89,7 +129,8 @@ know the resulting state rather than inferring it from the target name.
 `build/crates/CRATE` from both, and `[patch.crates-io]` in `usr/Cargo.toml` (and in
 `tools/host-tests/netd/Cargo.toml`) names that directory. So **cargo needs it to exist
 before any command in `usr/`**, a `cargo check -p` of another crate too: `build.sh`,
-`test-rust.sh`, `test-loom-client.sh`, `test-pouch-net.py` and `test-netd-faults.py` run it
+`test-rust.sh`, `test-loom-client.sh`, `test-tapestry-payload-borrow.py`,
+`test-test-levers.py`, `test-pouch-net.py` and `test-netd-faults.py` run it
 first, and a person who gets "failed to load source for dependency" runs it by hand. It is
 stateless: it makes the whole crate again in a temporary directory (0.1 s), moves over what
 differs and removes what does not belong, so a fault planted in the copy does not outlive
@@ -232,6 +273,62 @@ config resolves and moves it into place after its target returns, so
 last good build's record. Until 2026-10-29 the record was written before any
 stage ran, so either could leave it naming a config no image had been built
 from.
+
+`FIRST_START=y` makes an image without an owner (`docs/FIRST-START.md`): the pool gets the mark
+`/var/lib/corvus/unfounded` where it otherwise gets `corvus-mint`'s two identity files, and no
+recovery phrase is made or logged. `bc_resolve` refuses it beside anything that `BC_NOT_FOR_PEOPLE`
+names (accounts, tests, development levers, private interfaces, the console renderer that leaves the serial
+line on, the bundle that can carry the builder's token) and changes nothing for the caller. `bc_export` refuses
+it again, since a legacy variable that the caller had set wins over its symbol there. The pool's record says
+`owner=none` then, and `owner=baked` otherwise, and `not-for-people=` with the switches of that list that were on.
+Beside the kernel and the ramfs `bc_say_whom` writes `<file>.for`, `people` or `developer` with the file's digest: the
+three can be of three builds, and `pack-guest.py` asks each.
+
+**No program of the image says on whose machine it was built, or where.** Panic messages, `__FILE__`, debug
+information and Go's line tables hold the paths of the sources, and an image had some 5,000 of them in its ramfs
+and 8,000 in the Go tree of its pool, each with the name of the account that built it. The source tree reads as
+`/thylacine` now and everything else in the builder's home as `/build`. `SOURCE_NAMES` has the maps for clang, each
+directory as it was given and as it is without links, since cargo takes its directory from the system and a shell
+remembers how it came there. `tools/pouch-clang` and the guest's three cmake toolchains have the same; the two for Pouch give them by
+`add_compile_options`, for CMake keeps `CMAKE_C_FLAGS_INIT` of a build directory's first configuration. The libraries that
+`meson` builds get them in the compiler's own words, and ICU and musl in their flags. The builds of
+`usr/` get them by `cargo --config`, which joins its array to the flags in `usr/.cargo/config.toml`; `RUSTFLAGS` in the
+environment would replace those, the linker script and the hardening among them. Go has `-trimpath`: the `go` command
+of the image then finds its GOROOT by its own place, which is what it did before, since the path built into it did not
+exist there. Only the cache at `/go-cache` is made without it, for a package's place in the cache follows from the
+flags, and the device's builds have none; it is warmed by the packages' names, since a program compiled for the
+purpose was the one entry with a path in it.
+
+`no_builder_paths` looks through what is staged with `tools/check-builder-paths.py`: the bytes of the files, the names
+of files and directories as the image has them, and what links point at. It looks at the kernel, at the ramfs before it
+is packed, and at the pool. Everything enters the pool by one of two functions. `pool_put` looks at a tree where it is
+staged. `pool_write` keeps a copy of each single file in `build/pool-files`, under the name that the file has in the
+pool, and writes the pool from that copy; the copies are looked at together at the end and removed, for many of the
+sources are temporary and gone by then. A directory is found when it stands whole: `/home/ann` is in `/home/ann=/build`
+and in `/home/ann/x`, and `/home/anna` is another one.
+
+An image for people (`FIRST_START=y`) is refused with one path in it, and so it is with the password or the imperium key
+of the test account michael, which stand in this repository (`--text`): a program that has them would log in as that user. At the end
+its pool's record says `builder-paths=none` and `test-secrets=none`, which `pack-guest.py` asks for, each by itself. A developer's image is made all the same and says which files have one: the clade
+takes hours to build, is mostly fetched and has no maps, and an image for people that is asked to have it is refused when
+it names the builder. What cannot be looked at goes into neither. The two
+Vulkan boot probes, which are fetched, are left out of an image for people. The look sees nothing in what is compressed or
+encrypted, and of directories it asks for the two only, so a fork or a cargo home outside both keeps its path. The other test
+secrets are words that stand in other texts too; joey alone has them, and has these two beside them.
+
+The maps are an input of what the build keeps. The sysroot says in `.source-names` which names it was compiled with and
+is stale with others; making it anew empties `build/pouch`, and all that was linked with it follows. The file has the
+names alone and not the directories they stand for, so a clone of `build/` in another worktree stays fresh. `/r1hello` is
+now compared with `libc.a` and with `libunwind.a`, both of which it holds: a new C++ runtime replaces `libunwind.a` without
+a new sysroot, and the program kept the old one.
+
+`tools/test-builder-paths.py` runs before every target but `clean`, with the checker's own test. It takes the names, `no_builder_paths`,
+the two ways into the pool and the look at the end out of `build.sh` and drives them against a stand-in for `stratum-fs`,
+for a tree inside the builder's home and for one outside it, each reached by a link. It reads the three toolchains with
+`cmake`, and in `build.sh` it refuses a compiler for the guest without the names, a third way into the pool, a call of
+the two that does not stop the bake when it fails, and anything between the look at the ramfs and its packing.
+`pool_write` refuses a file that comes behind the last look. `--mutants` plants a fault for each case and fails when a
+case has none that turns it red.
 
 `build/pool-contents` is the content record of the pool. The mint writes it
 fresh, and populate appends `payloads=` only after it has stat-verified each
@@ -583,6 +680,12 @@ the native handle-query checker pins that line; the Pouch call site's red is a
 kill.c body only `test-pouch-kill-probe.py` reads (2026-10-19: step 2b refused,
 three probe legs red, nothing configured after it).
 
+That gate names LLVM's `llvm-symbolizer` to the sanitizers. Their default on macOS is
+`atos -p`, which needs the system's leave to read a running process. On 2026-12-25 that
+question stood unanswered on the Mac's screen: every ThreadSanitizer run with a race to
+report waited in `atos`, so the mutants of `magazines` and `loom-threads` ran into their
+600 s limit while all clean legs passed. The LLVM tool reads the program's file and asks nobody.
+
 **Both ambush builds spawn the launch target held (2026-09-30; untagged
 2026-10-06).** The Go fork's `SysProcAttr.DebugHeld` sets the spawn record's
 `debug_flags`, and ambush's `Launch` sets it, so a launched target stays parked
@@ -624,6 +727,17 @@ host `stratumd` is started on a temp socket, `stratum-fs write` writes each
 corpus file through the audited 9P client, stratumd is stopped. No
 Stratum-side code exists for it, so the bake exercises the same Twrite /
 Tlcreate paths the guest does.
+
+**The image names the pool's cipher.** A pool is sealed with one cipher for its
+whole life, and `stratum-mkfs` left to itself picks the one that suits the
+processor it runs on, which is the build machine's. `MKFS_CIPHER`
+(`THYLACINE_MKFS_CIPHER`) is therefore always passed as `--cipher`: `aegis256`
+in every preset, `xchacha20-siv` from the `pi` fragment, for a processor without
+AES instructions. `auto` is no value of the symbol. `cipher=` in
+`build/pool-contents` and the ledger's line say what a pool was made with; under
+`THYLACINE_MKFS_PRESERVE=1` the pool keeps its cipher whatever the symbol says.
+The option needs a Stratum that has it: an older `stratum-mkfs` refuses the
+argument and the bake stops there.
 
 **The bake stamps `PRINCIPAL_SYSTEM` ownership (A-3, the no-brick pass).** So
 the boot chain owns its own tree once dev9p enforces per-file rwx (A-3b), the
@@ -1012,6 +1126,24 @@ rules and refuses a program that has none. The programs are those the recorded
 suite starts ([[sub-substrate-libtests]]); bake-verify adds `SSLTESTS`,
 `SSLPROGS` and `SSLDATA`. `tools/build.sh openssl` builds it alone and
 `tools/forage.sh openssl` gathers the tarball.
+
+**libpsl and curl (B-3l).** `build_libpsl` compiles the public suffix list in
+(`--enable-builtin`) and needs no IDN library (`--disable-runtime`). It
+unpacks with tar and configures by a relative path: a copy's new file times
+would call autoconf, and its tests hold their data's paths as configure was
+given them. `build_curl` stands on it, OpenSSL and zlib. Its protocols are
+file, http and https, WebKit's three, and it refuses a configure that found
+others or left out a feature the browser asks for (`curl-config` is a script,
+so the build reads it). Both stamps hold the whole configure line, and one sum of
+the recipe's own text and of every header it compiles against (`recipe_sum`; the
+older recipes name what they hold). Two functions
+that musl has and Pouch answers ENOSYS
+are hidden from configure (`eventfd`, `accept4`); the archive is read
+afterwards for them, for `sendmsg`, `socketpair` and `pthread_cancel`, and for
+the pipe that wakes curl's poll loop instead. The build makes upstream's three
+compiled test programs and `curl-embed` (`usr/ports/curl/tests`), which drives
+the library as WebKit does. Bake-verify adds `PSLTESTS`, `PSLDATA`,
+`CURLTESTS`, `CURLTOOL` and `CURLEMBED`; `tools/build.sh curl` builds both.
 
 **Position independence.** The browser's archives must go into a program or a
 shared library alike (`dec-2026-10-14-b3-port-policy`), and the fork's compiler

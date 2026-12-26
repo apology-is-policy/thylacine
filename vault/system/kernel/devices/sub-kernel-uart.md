@@ -15,7 +15,7 @@ design:
   - "docs/ARCHITECTURE.md section 23.5"
   - "docs/TRUSTED-PATH.md"
 created: 2026-09-06
-updated: 2026-11-10
+updated: 2026-12-25
 ---
 ## Purpose
 
@@ -43,7 +43,10 @@ terminal.
 The ring-drained TX path is `uart_tx_try_putc` (a **non-blocking** single-byte
 FIFO push, safe under a lock and from IRQ context), armed and cleared by
 `uart_tx_irq_set_enabled` / `uart_tx_irq_clear`, drained synchronously before a
-crash dump by `uart_tx_drain_sync`, and probed empty by `uart_tx_fifo_empty`.
+crash dump and before the end of the machine by `uart_tx_drain_sync`, and probed empty by
+`uart_tx_fifo_empty`. `uart_tx_drain_sync` waits for the shift register too, so that the
+last character is not cut, and answers false when its bound of 50 ms ended the wait. A
+caller that drains in a loop ([[sub-kernel-cons]]) has to stop at the first false.
 
 The RX path is `uart_rx_init` (bring-up), `uart_irq_handler` (the GIC dispatch
 target for the shared PL011 SPI), and `uart_rx_path_enabled` (tests build only; the #943 regression predicate — RX is live

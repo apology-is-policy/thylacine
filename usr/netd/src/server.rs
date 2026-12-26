@@ -40,9 +40,9 @@ use libthyla_rs::{
 use smoltcp::iface::{
     Config, Interface, PollIngressSingleResult, PollResult, SocketHandle, SocketSet,
 };
-use smoltcp::phy::{ChecksumCapabilities, Device, Loopback, Medium};
+use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Loopback, Medium};
 use smoltcp::socket::{dhcpv4, dns, icmp, tcp, udp};
-use smoltcp::time::Instant as SmolInstant;
+use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
 use smoltcp::wire::{
     DnsQueryType, EthernetAddress, HardwareAddress, Icmpv4Packet, Icmpv4Repr, IpAddress, IpCidr,
     IpEndpoint, IpListenEndpoint, Ipv4Address, Ipv4Cidr,
@@ -57,8 +57,10 @@ mod clients;
 pub use clients::Clients;
 
 /// Max concurrent 9P connections the accept loop tracks. In practice the dev9p
-/// mount drives ONE kernel-client session; the headroom covers a future direct
+/// mount drives ONE kernel-client session; the headroom covers a direct
 /// open=connect consumer (a native /net client that does not cross the mount).
+/// One of them is for the system: the mount's session is opened again when netd is a new one,
+/// and programs, who may open /srv/net by themselves, could otherwise have them all.
 const MAX_CONNS: usize = 8;
 
 /// Fids one 9P connection may hold. DERIVED from the slot bound, so that the slot
@@ -150,6 +152,16 @@ const EGRESS_STEPS: usize = 32;
 /// The most frames one pass takes from the network, however fast they come: the programs
 /// and the timers have their turn.
 const INGRESS_STEPS: usize = 64;
+/// How long netd sleeps, by smoltcp's own hint within these bounds. While a request is held it
+/// looks again after ACTIVE_POLL_MAX_MS at the latest: what answers it comes from the network,
+/// or on loopback from a pass over the stack, and neither wakes a poll.
+const IDLE_POLL_MIN_MS: u64 = 50;
+const IDLE_POLL_MAX_MS: u64 = 1000;
+const ACTIVE_POLL_MAX_MS: u64 = 2;
+/// How long until a card that refused a packet is asked again: as long as it has taken none,
+/// from CARD_FULL_MS up to CARD_STUCK_MS.
+const CARD_FULL_MS: u64 = 1;
+const CARD_STUCK_MS: u64 = 50;
 /// The IPv4 and UDP headers of a datagram.
 const UDP_OVERHEAD: usize = 28;
 
@@ -164,12 +176,21 @@ const UDP_TX_BUF: usize = 24_576;
 
 /// Per-connection smoltcp ICMP socket buffer sizes (net-3c). Like UDP, an ICMP
 /// PacketBuffer stores whole packets (an echo request/reply) with per-packet
-/// metadata (the peer IP). A ping is tiny, so 4 slots x 2 KiB is ample.
+/// metadata (the peer IP). A ping is tiny, so 4 slots x 2 KiB is ample. On loopback a
+/// conversation hears its own request beside the answer.
 const ICMP_META_SLOTS: usize = 4;
-const ICMP_RX_BUF: usize = 2048;
+const ICMP_RX_BUF: usize = 2 * ICMP_TX_BUF;
 const ICMP_TX_BUF: usize = 2048;
 const ICMP_HDR: usize = 8;
 const IP_HDR: usize = 20;
+
+/// How long a start waits for its first lease, and how often it looks. The programs that want
+/// `/net` wait meanwhile, and the warden gives a start ten seconds.
+pub const FIRST_LEASE_MS: u64 = 5_000;
+const LEASE_POLL_MS: u64 = 10;
+/// How long a question waits for its answer meanwhile. The client's own times are longer than
+/// the start waits, and one lost frame would be a start without a lease.
+const FIRST_LEASE_ASK: SmolDuration = SmolDuration::from_secs(1);
 
 /// The largest `data` chunk a single Tread drains from a socket's rx buffer.
 /// 32 KiB (Weft-0) matches SRV_MSIZE so one Tread moves a full msize payload.
@@ -225,12 +246,12 @@ const ICMP_IDENT_BASE: u16 = 0x7c00;
 const LO_LOOPBACK_PORT: u16 = 7711;
 const LO_POLLS: u32 = 200;
 const LO_POLL_MS: u64 = 2;
-const LO_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+const LO_SEED: [u8; 32] = [0x9e; 32];
 // The ISN seed for the RESIDENT loopback stack (net-8a). A fixed seed is sound
 // for loopback (no off-path attacker on the wire), like LO_SEED for the E2Es; a
 // distinct value keeps the two stacks' sequence spaces independent in a boot
 // that runs both (the selftest + a live 127.x user).
-const LO_RESIDENT_SEED: u64 = 0xd1b5_4a32_d192_ed03;
+const LO_RESIDENT_SEED: [u8; 32] = [0xd1; 32];
 
 /// An IPv4 address in the loopback block 127.0.0.0/8 (RFC 1122) -- routed to the
 /// resident lo stack (net-8a) rather than the NIC.
@@ -245,16 +266,25 @@ const P9_VERSION_9P2000_L: &[u8] = b"9P2000.L";
 // kernel's A-3 dev9p enforcement runs a per-component X-search against the
 // accessing principal, and the /net firewall is namespace reachability (section
 // 8), NOT file mode -- so a Proc that can name /net can dial. World-rw on
-// clone/ctl/data is the intended "anyone with /net dials" semantics.
+// clone/ctl/data is the intended "anyone with /net dials" semantics. The one
+// exception is what changes the network for everybody: the interface's ctl.
+const S_IFCHR: u32 = 0o020000;
 const S_IFDIR: u32 = 0o040000;
 const S_IFREG: u32 = 0o100000;
 const S_IFSOCK: u32 = 0o140000;
 const DIR_MODE: u32 = S_IFDIR | 0o555;
 const FILE_RW: u32 = S_IFREG | 0o666;
 const FILE_RO: u32 = S_IFREG | 0o444;
+/// Read by anyone, written by the system.
+const FILE_SYSTEM_RW: u32 = S_IFREG | 0o644;
 // The kernel reads a socket's file type to learn a read or write here may wait
 // on a peer, so a caught note may unwind it (ARCHITECTURE 8.8.3).
 const SOCK_RW: u32 = S_IFSOCK | 0o666;
+// The same for `cs` and `dns`, whose answer may be seconds away. They are no sockets:
+// Pouch takes one under /net for a conversation. Nor are they terminals: their qid paths
+// have neither bit 40 (a pts) nor bit 41 (the console).
+const ASK_RW: u32 = S_IFCHR | 0o666;
+const _: () = assert!((P_CS | P_DNS) >> 40 == 0);
 
 /// Tgetattr request-mask: size. ninep exports MODE/NLINK/UID/GID; STATX_SIZE is
 /// 0x200 (Linux v9fs), filled so a stat reports a file's length.
@@ -735,14 +765,10 @@ pub enum PingProbe {
     MintFailed,
 }
 
-/// The state of a started DNS query (net-4b). Resolved carries the first A
-/// record; Failed covers SERVFAIL/NXDOMAIN/no-A-record/timeout (all map to the
-/// empty answer at the cs/dns layer).
-enum DnsPoll {
-    Pending,
-    Resolved([u8; 4]),
-    Failed,
-}
+/// What a name led to: its addresses, none when there is no such name or it has none, or
+/// the errno of a question that found no answer at all. The two are kept apart because a
+/// program remembers the first for a while.
+type Addresses = Result<Vec<[u8; 4]>, u32>;
 
 /// The outcome of the net-4b best-effort live DNS query demo. The serve loop
 /// logs it; it is never a boot gate (the response is host-resolver-dependent).
@@ -755,7 +781,7 @@ pub enum DnsProbeResult {
     NoServer,
 }
 
-/// The outcome of draining the DHCP socket in the resident loop (#293).
+/// The outcome of draining the DHCP socket (#293).
 pub enum DhcpDelta {
     /// No pending lease event this tick (the common case).
     None,
@@ -764,8 +790,12 @@ pub enum DhcpDelta {
     Renewed {
         addr: [u8; 4],
         prefix: u8,
-        dns_changed: bool,
+        gw: Option<[u8; 4]>,
+        dns: Option<[u8; 4]>,
     },
+    /// The lease has an address this machine cannot have. It is not taken, the one from before
+    /// is given up, and the client asks anew at its own pace.
+    Refused { addr: [u8; 4], prefix: u8 },
     /// The lease was lost (expired / NAK); the address + default route were
     /// cleared and the link marked down until a fresh lease re-applies.
     Lost,
@@ -845,7 +875,7 @@ pub struct Net {
     // The shared DNS resolver socket (net-4b): one smoltcp dns::Socket seeded
     // from the DHCP-provided resolver, multiplexing every /net/dns + cs->dns
     // query across its growable query-slot table. None if the lease carried no
-    // resolver (then a DNS query fails closed to an empty answer, never hangs).
+    // resolver (then a DNS query is refused at once, never hangs).
     dns: Option<SocketHandle>,
     // The DHCP client socket (#293). It stays in `sockets` after bring-up so
     // smoltcp drives the RENEW/REBIND exchange inside `iface.poll`; the resident
@@ -853,7 +883,10 @@ pub struct Net {
     // (poll_dhcp) and re-applies them to the live iface/route/resolver -- without
     // that the link silently dies at the first lease event (T1 ~= 60s on slirp's
     // 120s default lease). None for a statically-configured iface (the selftests).
+    // An address set by hand ends the client, and `renew` makes a new one.
     dhcp: Option<SocketHandle>,
+    // Whether this machine may ask for a lease at all.
+    leases: bool,
     // The live interface-config snapshot (net-4c): the lease (or static) facts,
     // surfaced read-only through /net/ipifc/0 + /net/ndb. Kept coherent with the
     // iface by ifc_set_static / ifc_clear.
@@ -871,11 +904,47 @@ pub struct Net {
     lo: Option<LoStack>,
     // The last pass left frames behind.
     behind: bool,
+    // It ended with a card that takes no more: since when it has taken nothing.
+    stuck_since: Option<u64>,
+}
+
+/// The card as one pass asks it.
+struct Card<'a, D: ?Sized> {
+    device: &'a mut D,
+    // It took a packet; it refused the last one.
+    took: bool,
+    full: bool,
+}
+
+impl<D: Device + ?Sized> Device for Card<'_, D> {
+    type RxToken<'b>
+        = D::RxToken<'b>
+    where
+        Self: 'b;
+    type TxToken<'b>
+        = D::TxToken<'b>
+    where
+        Self: 'b;
+
+    fn receive(&mut self, now: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        self.device.receive(now)
+    }
+
+    fn transmit(&mut self, now: SmolInstant) -> Option<Self::TxToken<'_>> {
+        let token = self.device.transmit(now);
+        self.full = token.is_none();
+        self.took |= token.is_some();
+        token
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        self.device.capabilities()
+    }
 }
 
 impl Net {
-    /// Build the connection table around the already-configured smoltcp
-    /// interface + socket set (moved in after DHCP bring-up). `base` is the
+    /// Build the connection table around the smoltcp interface + socket set
+    /// (moved in; the DHCP client, if any, is in the set). `base` is the
     /// monotonic anchor for smoltcp's millisecond clock. `ifc` is the live
     /// interface-config snapshot (net-4c): its `dns` field (the DHCP-learned
     /// primary resolver) installs the shared DNS socket -- None leaves `dns`
@@ -915,26 +984,57 @@ impl Net {
             pending: Vec::new(),
             dns,
             dhcp,
+            leases: dhcp.is_some(),
             ifc,
             udp: dgram::Table::new(),
             udp_leaving: VecDeque::new(),
             lo: None,
             behind: false,
+            stuck_since: None,
         }
     }
 
-    /// Drain + re-apply the DHCP socket's pending event each resident-loop tick.
-    /// smoltcp drives the RENEW/REBIND request/ack exchange inside `iface.poll`,
-    /// but the resulting `Configured`/`Deconfigured` EVENTS are delivered only via
-    /// this `poll()` -- and the bring-up apply (main.rs) ran ONCE. On QEMU slirp the
-    /// lease auto-renews silently (no event ever fires, so this is a no-op there),
-    /// but a REAL DHCP server's lease genuinely expires/re-leases; without re-
-    /// applying here, that renewed/re-acquired lease would never reach the live
-    /// iface address / default route / resolver. This is the resident twin of the
-    /// bring-up apply. Returns a (rare) delta for the caller to log. (NOTE: this is
-    /// NOT the #293 fix -- that DNS death was the unbounded connect ARP-storm, see
-    /// tcp_dial_failed; this is the companion DHCP-renewal-correctness path
-    /// that also backs the `ipconfig renew` ctl verb.)
+    /// Serve the stack until the first lease, FIRST_LEASE_MS at most; whether there is one.
+    /// `told` hears of what comes. A start without a lease goes on: the client goes on asking.
+    pub fn first_lease<D: Device + ?Sized>(
+        &mut self,
+        device: &mut D,
+        told: impl Fn(&DhcpDelta),
+    ) -> bool {
+        let until = self.now_ms() + FIRST_LEASE_MS;
+        let Some(h) = self.dhcp else {
+            return false;
+        };
+        let client = self.sockets.get_mut::<dhcpv4::Socket>(h);
+        let usual = client.get_retry_config();
+        let mut soon = usual;
+        soon.discover_timeout = FIRST_LEASE_ASK;
+        soon.initial_request_timeout = FIRST_LEASE_ASK;
+        client.set_retry_config(soon);
+        let mut leased = false;
+        while !leased && self.now_ms() < until {
+            self.poll(device);
+            let delta = self.poll_dhcp();
+            told(&delta);
+            leased = matches!(delta, DhcpDelta::Renewed { .. });
+            if !leased && !self.behind {
+                let _ = sleep(Duration::from_millis(LEASE_POLL_MS));
+            }
+        }
+        self.sockets
+            .get_mut::<dhcpv4::Socket>(h)
+            .set_retry_config(usual);
+        leased
+    }
+
+    /// Drain + apply the DHCP socket's pending event, at the start and each
+    /// resident-loop tick. smoltcp drives the RENEW/REBIND request/ack exchange inside
+    /// `iface.poll`, but the resulting `Configured`/`Deconfigured` EVENTS are delivered
+    /// only via this `poll()`. On QEMU slirp the lease auto-renews silently (no event
+    /// ever fires after the first), but a REAL DHCP server's lease genuinely
+    /// expires/re-leases; without applying that here, a renewed/re-acquired lease would
+    /// never reach the live iface address / default route / resolver. Returns a (rare)
+    /// delta for the caller to log.
     pub fn poll_dhcp(&mut self) -> DhcpDelta {
         let h = match self.dhcp {
             Some(h) => h,
@@ -944,9 +1044,8 @@ impl Net {
         match ev {
             Some(dhcpv4::Event::Configured(cfg)) if is_ours(cfg.address) => {
                 let cidr = cfg.address;
-                let router = cfg.router.filter(|r| is_host(r.octets()));
+                let router = cfg.router.filter(|r| is_gate(r.octets(), cidr));
                 let new_dns = cfg.dns_servers.first().map(|d| d.octets());
-                let dns_changed = new_dns != self.ifc.dns;
                 self.iface.update_ip_addrs(|a| {
                     a.clear();
                     let _ = a.push(IpCidr::Ipv4(cidr));
@@ -957,42 +1056,68 @@ impl Net {
                 if let Some(r) = router {
                     let _ = self.iface.routes_mut().add_default_ipv4_route(r);
                 }
-                if dns_changed {
+                if new_dns != self.ifc.dns {
                     self.reseed_resolver(new_dns);
                 }
                 self.ifc.addr = cidr.address().octets();
                 self.ifc.prefix = cidr.prefix_len();
                 self.ifc.gw = router.map(|r| r.octets());
-                self.ifc.dns = new_dns;
                 self.ifc.up = true;
                 self.ifc.dynamic = true;
                 self.lo_follow();
                 DhcpDelta::Renewed {
-                    addr: cidr.address().octets(),
-                    prefix: cidr.prefix_len(),
-                    dns_changed,
+                    addr: self.ifc.addr,
+                    prefix: self.ifc.prefix,
+                    gw: self.ifc.gw,
+                    dns: self.ifc.dns,
                 }
             }
-            Some(dhcpv4::Event::Deconfigured) => {
-                // Lease lost (expired / NAK). Drop the address + default route and
-                // mark the link down; smoltcp re-DISCOVERs and a fresh Configured
-                // re-applies above. ifc.dns is left intact (a numeric path is
-                // unaffected); the resolver socket keeps its server.
-                self.iface.update_ip_addrs(|a| a.clear());
-                let _ = self.iface.routes_mut().remove_default_ipv4_route();
-                self.ifc.up = false;
-                self.lo_follow();
-                DhcpDelta::Lost
+            Some(dhcpv4::Event::Configured(cfg)) => {
+                let (addr, prefix) = (cfg.address.address().octets(), cfg.address.prefix_len());
+                // The client knows only the new lease: nobody would tell of the end of the one
+                // from before.
+                self.lease_gone();
+                self.sockets.get_mut::<dhcpv4::Socket>(h).restart();
+                DhcpDelta::Refused { addr, prefix }
             }
-            _ => DhcpDelta::None,
+            Some(dhcpv4::Event::Deconfigured) => {
+                // Lease lost (expired / NAK). smoltcp re-DISCOVERs and a fresh
+                // Configured re-applies above. One that was refused, or was over
+                // before anybody had it, is no loss.
+                if self.lease_gone() {
+                    DhcpDelta::Lost
+                } else {
+                    DhcpDelta::None
+                }
+            }
+            None => DhcpDelta::None,
         }
+    }
+
+    /// Give up the address of a lease; whether there was one. One set by hand stays.
+    fn lease_gone(&mut self) -> bool {
+        let had = self.ifc.up && self.ifc.dynamic;
+        if had {
+            self.address_gone();
+        }
+        had
+    }
+
+    /// Drop the address + default route and mark the link down. ifc.dns is left intact (a
+    /// numeric path is unaffected); the resolver socket keeps its server.
+    fn address_gone(&mut self) {
+        self.iface.update_ip_addrs(|a| a.clear());
+        let _ = self.iface.routes_mut().remove_default_ipv4_route();
+        self.ifc.up = false;
+        self.lo_follow();
     }
 
     /// (Re)seed the shared DNS resolver socket with the lease's primary resolver.
     /// `update_servers` keeps the existing per-fid query table intact; a None
-    /// resolver clears the server list (queries then fail closed to empty). If the
+    /// resolver clears the server list (queries are then refused). If the
     /// resolver first appears on a later lease, the socket is created here.
     fn reseed_resolver(&mut self, dns: Option<[u8; 4]>) {
+        self.ifc.dns = dns;
         match (self.dns, dns) {
             (Some(h), Some(d)) => {
                 let server = IpAddress::Ipv4(Ipv4Address::new(d[0], d[1], d[2], d[3]));
@@ -1014,14 +1139,23 @@ impl Net {
     /// Manual DHCP renew (ipconfig renew / the ipifc `renew` ctl verb, #293):
     /// reset the DHCP client to Discovering, forcing a fresh DISCOVER -> lease.
     /// The next `poll_dhcp` drains the resulting `Configured` and re-applies it.
-    /// Returns false on a statically-configured iface (no DHCP socket).
+    /// An address set by hand stays until there is a lease. Returns false on a
+    /// machine that asks for none (the selftests).
     pub fn dhcp_renew(&mut self) -> bool {
         match self.dhcp {
-            Some(h) => {
-                self.sockets.get_mut::<dhcpv4::Socket>(h).reset();
-                true
+            Some(h) => self.sockets.get_mut::<dhcpv4::Socket>(h).reset(),
+            None if self.leases => {
+                self.dhcp = Some(self.sockets.add(dhcpv4::Socket::new()));
             }
-            None => false,
+            None => return false,
+        }
+        true
+    }
+
+    /// The address is somebody's own doing from now on, and no lease or its end changes it.
+    fn dhcp_stop(&mut self) {
+        if let Some(h) = self.dhcp.take() {
+            self.sockets.remove(h);
         }
     }
 
@@ -1170,9 +1304,17 @@ impl Net {
         }
         self.tcp_settle(false, false);
         // One step sends one packet a socket.
+        let mut card = Card {
+            device,
+            took: false,
+            full: false,
+        };
         let sent_all = (0..EGRESS_STEPS)
-            .any(|_| self.iface.poll_egress(ts, device, &mut self.sockets) == PollResult::None);
+            .any(|_| self.iface.poll_egress(ts, &mut card, &mut self.sockets) == PollResult::None);
         self.behind |= !sent_all;
+        let (Card { took, full, .. }, now) = (card, self.now_ms());
+        let since = self.stuck_since.filter(|_| !took).unwrap_or(now);
+        self.stuck_since = full.then_some(since);
         self.tcp_settle(false, true);
         self.udp_tend();
         self.poll_lo(ts);
@@ -1180,12 +1322,35 @@ impl Net {
         self.reap_retired(self.now_ms());
     }
 
-    /// Whether the last pass took or sent its share of frames and there may be more.
-    pub fn behind(&self) -> bool {
-        self.behind
+    /// How soon the card needs a pass: at once if the last one left frames behind, soon if the
+    /// card refused some. The stack has no answer to that: what the card refused stays due, so
+    /// for as long as it refuses the stack says "now".
+    fn hurry_ms(&self) -> Option<u64> {
+        if self.behind {
+            return Some(0);
+        }
+        let stuck = self.now_ms().saturating_sub(self.stuck_since?);
+        Some(stuck.clamp(CARD_FULL_MS, CARD_STUCK_MS))
     }
 
-    /// The same for the loopback stack, whose packets have arrived when they are sent.
+    /// How long the serve loop may wait for a request: until the stack or the card needs a
+    /// pass, whichever is sooner. While somebody waits for an answer (`pending`) that is 1 to
+    /// ACTIVE_POLL_MAX_MS, and also where the answers just given left something to send; a card
+    /// that takes nothing has its own time. Only frames left behind are a reason not to wait
+    /// at all.
+    fn rest_ms(&mut self, pending: bool) -> u64 {
+        let hint = self.poll_delay_ms();
+        let due = hint == Some(0) && self.stuck_since.is_none();
+        let (min, max) = if pending || due {
+            (1, ACTIVE_POLL_MAX_MS)
+        } else {
+            (IDLE_POLL_MIN_MS, IDLE_POLL_MAX_MS)
+        };
+        let rest = hint.unwrap_or(max).clamp(min, max);
+        self.hurry_ms().map_or(rest, |soon| soon.min(rest))
+    }
+
+    /// A pass over the loopback stack, whose packets have arrived when they are sent.
     fn poll_lo(&mut self, ts: SmolInstant) {
         for _ in 0..EGRESS_STEPS {
             let mut quiet = true;
@@ -1325,8 +1490,8 @@ impl Net {
 
     /// smoltcp's poll-delay hint (ms): how long until the stack next needs
     /// servicing -- the SOONER of the NIC and loopback stacks (net-8a). None ==
-    /// both idle (no deadline). The serve loop clamps it.
-    pub fn poll_delay_ms(&mut self) -> Option<u64> {
+    /// both idle (no deadline).
+    fn poll_delay_ms(&mut self) -> Option<u64> {
         let ts = self.now();
         let nic = self
             .iface
@@ -1358,52 +1523,56 @@ impl Net {
     // The DNS resolver (net-4b). One shared dns::Socket multiplexes every query.
     //
     // The smoltcp query lifetime is the central correctness hazard:
-    // get_query_result FREES the slot on a result (Resolved/Failed) and PANICS
+    // get_query_result FREES the slot on a result (addresses or a failure) and PANICS
     // on an already-free slot. So a started query handle MUST be polled at most
     // once-to-completion and never touched again after a result. The handle
     // lives in exactly one place -- the issuing fid's `Query` (server side) --
-    // which nulls it the instant dns_poll returns Resolved/Failed, so it is
+    // which nulls it the instant dns_poll returns an answer, so it is
     // never double-polled; dns_cancel is called only on a still-pending handle
     // (an abandoned query), where the slot is occupied and cancel is safe.
     // -------------------------------------------------------------------------
 
-    /// Start an A-record query for `name`. None if there is no resolver, `name`
-    /// is not valid UTF-8, or smoltcp rejects it (bad/too-long name). The query
-    /// is queued; the next iface.poll sends it. The caller owns the returned
-    /// handle and must poll it to completion (dns_poll) or cancel it (dns_cancel).
-    fn dns_query_start(&mut self, name: &[u8]) -> Option<dns::QueryHandle> {
-        let h = self.dns?;
-        let name = core::str::from_utf8(name).ok()?;
+    /// Start an A-record query for `name`. The query is queued; the next iface.poll sends
+    /// it. The caller owns the returned handle and must poll it to completion (dns_poll) or
+    /// cancel it (dns_cancel). The error is the answer where none is to be waited for.
+    fn dns_query_start(&mut self, name: &[u8]) -> Result<dns::QueryHandle, Addresses> {
+        let Some(h) = self.dns.filter(|_| self.ifc.dns.is_some()) else {
+            return Err(Err(p9::E_NETUNREACH)); // nobody to ask
+        };
+        // What is no name is nobody's name.
+        let name = core::str::from_utf8(name).map_err(|_| Ok(Vec::new()))?;
         // Disjoint-field borrows: the socket (self.sockets) and the iface
         // context (self.iface) are separate fields of self, like tcp_connect.
         self.sockets
             .get_mut::<dns::Socket>(h)
             .start_query(self.iface.context(), name, DnsQueryType::A)
-            .ok()
+            .map_err(|e| match e {
+                // Not with slots that grow with the questions, one a fid.
+                dns::StartQueryError::NoFreeSlot => Err(p9::E_NOBUFS),
+                _ => Ok(Vec::new()),
+            })
     }
 
-    /// Poll a started DNS query. On Resolved/Failed smoltcp frees the query
-    /// slot, so the caller MUST null its handle and never poll it again (a
-    /// re-poll of a freed slot panics). Pending leaves the slot intact (safe to
-    /// re-poll). A resolve with no A record (e.g. an AAAA-only name) is Failed.
-    fn dns_poll(&mut self, q: dns::QueryHandle) -> DnsPoll {
-        let h = match self.dns {
-            Some(h) => h,
-            None => return DnsPoll::Failed,
+    /// Poll a started DNS query: None while it is on its way. With an answer smoltcp frees
+    /// the query slot, so the caller MUST null its handle and never poll it again (a
+    /// re-poll of a freed slot panics). None leaves the slot intact (safe to re-poll).
+    fn dns_poll(&mut self, q: dns::QueryHandle) -> Option<Addresses> {
+        let Some(h) = self.dns else {
+            return Some(Err(p9::E_NETUNREACH));
         };
-        match self.sockets.get_mut::<dns::Socket>(h).get_query_result(q) {
-            Ok(addrs) => match addrs.iter().find_map(first_ipv4) {
-                Some(ip) => DnsPoll::Resolved(ip),
-                None => DnsPoll::Failed,
-            },
-            Err(dns::GetQueryResultError::Pending) => DnsPoll::Pending,
-            Err(dns::GetQueryResultError::Failed) => DnsPoll::Failed,
-        }
+        let r = self.sockets.get_mut::<dns::Socket>(h).get_query_result(q);
+        Some(match r {
+            Ok(addrs) => Ok(addrs.iter().filter_map(ipv4_of).collect()),
+            Err(dns::GetQueryResultError::Pending) => return None,
+            Err(dns::GetQueryResultError::NotFound) => Ok(Vec::new()),
+            Err(dns::GetQueryResultError::TimedOut) => Err(p9::E_TIMEDOUT),
+            Err(dns::GetQueryResultError::Failed) => Err(p9::E_IO),
+        })
     }
 
     /// Cancel a STILL-PENDING DNS query, freeing its slot. Called only on a
     /// handle dns_poll has not yet completed (clunk / teardown / Tversion /
-    /// Tflush / rewrite). Cancelling an already-collected slot would panic; the
+    /// rewrite). Cancelling an already-collected slot would panic; the
     /// single-completion discipline (the handle is nulled on a result) prevents it.
     fn dns_cancel(&mut self, q: dns::QueryHandle) {
         if let Some(h) = self.dns {
@@ -1419,17 +1588,17 @@ impl Net {
     /// the deterministic in-guest deferred-resolution E2E is owed to net-4d.
     pub fn dns_live_probe(&mut self, device: &mut NicDevice) -> DnsProbeResult {
         let q = match self.dns_query_start(DNS_LIVE_NAME) {
-            Some(q) => q,
-            None => return DnsProbeResult::NoServer,
+            Ok(q) => q,
+            Err(_) => return DnsProbeResult::NoServer,
         };
         for _ in 0..DNS_LIVE_POLLS {
             self.poll(device);
             match self.dns_poll(q) {
-                DnsPoll::Pending => {}
-                DnsPoll::Resolved(ip) => return DnsProbeResult::Ok(ip),
+                None => {}
                 // A result frees the slot; the handle is dead now -- return
                 // without cancelling (cancel would panic on the freed slot).
-                DnsPoll::Failed => return DnsProbeResult::NoResponse,
+                Some(Ok(ips)) if !ips.is_empty() => return DnsProbeResult::Ok(ips[0]),
+                Some(_) => return DnsProbeResult::NoResponse,
             }
             let _ = sleep(Duration::from_millis(DNS_LIVE_POLL_MS));
         }
@@ -1845,6 +2014,9 @@ impl Net {
     ///   add <ip> <mask> [gw]  -- static address (mask = dotted-quad or a /N or
     ///                            bare prefix length); replaces any current addr.
     ///   remove | unbind       -- clear the address + default route.
+    ///   renew                 -- ask for a lease (again).
+    /// The first two end the DHCP client: an address set by hand stays, and one
+    /// that was removed stays away, until `renew`.
     /// `bind ether <dev>` is a v1.x seam (the single NIC is bound at probe), so
     /// it (and any other verb) is rejected honestly rather than silently dropped.
     fn ipifc_ctl(&mut self, data: &[u8]) -> Result<(), ()> {
@@ -1861,7 +2033,7 @@ impl Net {
                     None => None,
                 };
                 let at = Ipv4Cidr::new(ip.into(), prefix);
-                if !is_ours(at) || !gw.is_none_or(is_host) {
+                if !is_ours(at) || !gw.is_none_or(|g| is_gate(g, at)) {
                     return Err(());
                 }
                 self.ifc_set_static(ip, prefix, gw);
@@ -1871,9 +2043,8 @@ impl Net {
                 self.ifc_clear();
                 Ok(())
             }
-            // `renew` (ipconfig renew, #293): reset the DHCP client so it
-            // re-DISCOVERs a lease; the resident loop's poll_dhcp re-applies the
-            // result. Err on a no-DHCP (statically configured) iface.
+            // `renew` (ipconfig renew, #293): the DHCP client (re-)DISCOVERs a
+            // lease; the resident loop's poll_dhcp applies the result.
             b"renew" => {
                 if self.dhcp_renew() {
                     Ok(())
@@ -1889,6 +2060,7 @@ impl Net {
     /// (ifc.dns) is retained -- a static address change does not by itself
     /// change the DNS server (a v1.x `/net/ndb` write would).
     fn ifc_set_static(&mut self, ip: [u8; 4], prefix: u8, gw: Option<[u8; 4]>) {
+        self.dhcp_stop();
         let cidr = Ipv4Cidr::new(Ipv4Address::new(ip[0], ip[1], ip[2], ip[3]), prefix);
         self.iface.update_ip_addrs(|a| {
             a.clear();
@@ -1911,12 +2083,10 @@ impl Net {
 
     /// Clear the interface address + default route (the `remove`/`unbind` verb).
     fn ifc_clear(&mut self) {
-        self.iface.update_ip_addrs(|a| a.clear());
-        let _ = self.iface.routes_mut().remove_default_ipv4_route();
-        self.ifc.up = false;
+        self.dhcp_stop();
+        self.address_gone();
         self.ifc.gw = None;
         self.ifc.dynamic = false;
-        self.lo_follow();
     }
 
     /// Render `/net/ipifc/0/status` (one `key value` line per fact -- easy to
@@ -2100,6 +2270,10 @@ impl Net {
         let i = n as usize;
         if !self.routes(to.ip) {
             return Put::Fail(p9::E_NETUNREACH);
+        }
+        // Lost while the write waited: another machine may have it by now.
+        if self.here().nic != Some(from.ip) {
+            return Put::Fail(p9::E_ADDRNOTAVAIL);
         }
         let Some(h) = self.slot_socket(n) else {
             return Put::Fail(p9::E_PIPE); // hung up while the write waited
@@ -2303,6 +2477,10 @@ impl Net {
             Some(r) => r,
             None => return Put::Taken(0), // no target: `connect` first
         };
+        // smoltcp drops what has no way, or keeps it for ever, and says that it went.
+        if ip[0] != 127 && !self.slot_on_lo(n) && !self.routes(ip) {
+            return Put::Fail(p9::E_NETUNREACH);
+        }
         // Before anything is made of it: the ring of a mapped conversation holds more than
         // a checksum can add up.
         let link = match self.ifc.mtu as usize {
@@ -2540,6 +2718,29 @@ impl Net {
             conn_filekind(path) == FK_DIR
         } else {
             matches!(path, P_ROOT | P_TCP | P_UDP | P_ICMP | P_IPIFC | P_IPIFC_0)
+        }
+    }
+
+    fn mode(&self, path: u64) -> u32 {
+        match path {
+            _ if self.is_dir(path) => DIR_MODE,
+            P_CS | P_DNS => ASK_RW,
+            P_TCP_CLONE | P_UDP_CLONE | P_ICMP_CLONE | P_TCP_SOCKET | P_UDP_SOCKET => FILE_RW,
+            P_IPIFC_0_CTL => FILE_SYSTEM_RW,
+            _ if is_conn(path) => match conn_filekind(path) {
+                // FK_LISTEN is opened ORDWR by the accept (net-3a): its fid is
+                // REBOUND onto the accepted connection's ctl (rw -- `shutdown`
+                // writes it), so it MUST be writable, else the kernel's A-3
+                // dev9p perm_check denies the W and the open fails before the
+                // Tlopen ever reaches h_lopen (the #239 live-accept break).
+                // It stays a plain file: accept reads the connection number
+                // from this fid, and a note unwinding that read would lose
+                // the connection it names.
+                FK_CTL | FK_LISTEN | FK_ACCEPT => FILE_RW,
+                FK_DATA => SOCK_RW,
+                _ => FILE_RO,
+            },
+            _ => FILE_RO, // stats + summary
         }
     }
 
@@ -3868,7 +4069,9 @@ pub fn ipifc_e2e(base: Instant) -> bool {
 
     // Malformed inputs fail closed (a bad octet, a non-contiguous mask, an
     // unknown verb, a missing operand) -- never silently accepted.
-    if net.ipifc_ctl(b"add 999.1.1.1 255.255.255.0").is_ok()
+    if net.ipifc_ctl(b"add 224.0.0.1 24").is_ok()
+        || net.ipifc_ctl(b"add 10.0.0.1 24 0.0.0.0").is_ok()
+        || net.ipifc_ctl(b"add 999.1.1.1 255.255.255.0").is_ok()
         || net.ipifc_ctl(b"add 10.0.0.1 255.0.255.0").is_ok()
         || net.ipifc_ctl(b"add 10.0.0.1").is_ok()
         || net.ipifc_ctl(b"bogus").is_ok()
@@ -3972,8 +4175,8 @@ pub fn dns_loopback_e2e(base: Instant) -> bool {
     let answer = [203, 0, 113, 7]; // TEST-NET-3: a fixed, deterministic A record.
 
     let q = match net.dns_query_start(b"lo.thylacine") {
-        Some(q) => q,
-        None => return false,
+        Ok(q) => q,
+        Err(_) => return false,
     };
 
     for _ in 0..LO_POLLS {
@@ -3994,10 +4197,8 @@ pub fn dns_loopback_e2e(base: Instant) -> bool {
             }
         }
         net.poll(&mut device); // flush the response back to the dns socket
-        match net.dns_poll(q) {
-            DnsPoll::Pending => {}
-            DnsPoll::Resolved(ip) => return ip == answer, // slot freed; no cancel
-            DnsPoll::Failed => return false,              // slot freed; no cancel
+        if let Some(ips) = net.dns_poll(q) {
+            return ips == Ok(alloc::vec![answer]); // slot freed; no cancel
         }
         let _ = sleep(Duration::from_millis(LO_POLL_MS));
     }
@@ -4051,13 +4252,15 @@ pub fn proto_selftest() -> bool {
     {
         return false;
     }
-    // dns_parse: bare name; A-type variants accepted (case-insensitive); else None.
-    if !matches!(dns_parse(b"example.com"), Some(b"example.com"))
-        || !matches!(dns_parse(b"host a"), Some(b"host"))
-        || !matches!(dns_parse(b"host ipv4"), Some(b"host"))
-        || !matches!(dns_parse(b"host IP"), Some(b"host"))
-        || dns_parse(b"host aaaa").is_some()
-        || dns_parse(b"").is_some()
+    // dns_parse: a bare name, or with a type of IPv4 in any case; IPv6 is the empty answer,
+    // another type an error.
+    if !matches!(dns_parse(b"example.com"), Ok(b"example.com"))
+        || !matches!(dns_parse(b"host a"), Ok(b"host"))
+        || !matches!(dns_parse(b"host ipv4"), Ok(b"host"))
+        || !matches!(dns_parse(b"host IP"), Ok(b"host"))
+        || dns_parse(b"host aaaa") != Err(0)
+        || dns_parse(b"host mx") != Err(p9::E_OPNOTSUPP)
+        || dns_parse(b"") != Err(0)
     {
         return false;
     }
@@ -4091,7 +4294,7 @@ pub fn proto_selftest() -> bool {
 /// throwaway Net with a resolver but no device poll keeps a started query
 /// Pending forever, so a read DEFERS. Asserts: (1) the first read defers (holds
 /// tag 10), (2) a SECOND concurrent read on the same fid does NOT clobber the
-/// held tag (it gets an empty reply, the first stays deferred), (3)
+/// held tag (it is refused, the first stays deferred), (3)
 /// fid_has_deferred reports the in-flight read (so h_write rejects a racing
 /// re-write). On the PRE-fix code the second read overwrote `deferred` to tag 11
 /// -> assertion (2) fails. Closes I-9 for the cs/dns deferred-read path.
@@ -4458,7 +4661,7 @@ fn endpoint_octets(e: IpEndpoint) -> ([u8; 4], u16) {
 
 /// The IPv4 octets of a resolved address (net-4b), or None for a non-IPv4
 /// result (smoltcp only yields IPv4 with proto-ipv4 alone, but match defensively).
-fn first_ipv4(addr: &IpAddress) -> Option<[u8; 4]> {
+fn ipv4_of(addr: &IpAddress) -> Option<[u8; 4]> {
     match addr {
         IpAddress::Ipv4(v4) => Some(v4.octets()),
         #[allow(unreachable_patterns)]
@@ -4479,16 +4682,31 @@ fn parse_dial(arg: &[u8]) -> Option<([u8; 4], u16)> {
     Some((ip, port))
 }
 
-/// Whether one machine on a network can have this address. smoltcp panics on a gateway that
-/// is no host's, once a packet goes there.
-pub fn is_host(ip: [u8; 4]) -> bool {
+/// Whether one machine on some network can have this address.
+fn is_host(ip: [u8; 4]) -> bool {
     (1..224).contains(&ip[0]) && !is_loopback_v4(ip)
 }
 
+/// Whether `ip` is the first or the last address of a network with this prefix, which mean the
+/// network and everybody on it. One of two machines or of one has neither.
+fn means_a_network(ip: [u8; 4], prefix: u8) -> bool {
+    let hosts = u32::MAX.checked_shr(prefix.into()).unwrap_or(0);
+    let host = u32::from_be_bytes(ip) & hosts;
+    prefix < 31 && (host == 0 || host == hosts)
+}
+
 /// Whether the network card can be given this address, by a lease or by hand. smoltcp panics
-/// on one that is no host's, and everything is on a /0.
+/// on 0.0.0.0 and on one of many; with the others the machine would be mute, and on a /0
+/// everything would be next door.
 pub fn is_ours(at: Ipv4Cidr) -> bool {
-    is_host(at.address().octets()) && at.prefix_len() != 0
+    let ip = at.address().octets();
+    is_host(ip) && at.prefix_len() != 0 && !means_a_network(ip, at.prefix_len())
+}
+
+/// Whether packets can go by way of `ip` from a machine at `at`. smoltcp panics on a gateway
+/// that is no host's, once a packet goes there.
+fn is_gate(ip: [u8; 4], at: Ipv4Cidr) -> bool {
+    is_host(ip) && !(at.contains_addr(&ip.into()) && means_a_network(ip, at.prefix_len()))
 }
 
 fn parse_ipv4(s: &[u8]) -> Option<[u8; 4]> {
@@ -4654,10 +4872,10 @@ fn trim_ws(s: &[u8]) -> &[u8] {
 /// What a resolved address becomes in a /net/cs or /net/dns response (net-4b).
 #[derive(Copy, Clone)]
 enum QueryKind {
-    /// /net/cs: format `<clone-file> <ip>!<port>\n` (NET-DESIGN s5). The dial's
+    /// /net/cs: a line `<clone-file> <ip>!<port>\n` (NET-DESIGN s5). The dial's
     /// proto picks the clone-file; the service is pre-resolved to `port` here.
     Cs { clone_tcp: bool, port: u16 },
-    /// /net/dns: format `<ip>\n` (the bare resolved address; the v1.0 minimal
+    /// /net/dns: a line `<ip>\n` (the bare resolved address; the v1.0 minimal
     /// form -- a v1.x refinement returns the full ndb-style attribute line).
     Dns,
 }
@@ -4683,51 +4901,55 @@ fn cs_parse(dial: &[u8]) -> Option<(QueryKind, &[u8])> {
         _ => return None, // unknown protocol
     };
     let port = match parse_u16(service) {
-        Some(p) if p != 0 => p,
-        _ => crate::ndb::lookup_service(service)?, // unknown service / zero port
+        Some(p) => p, // 0 is any port, to `announce`
+        _ => crate::ndb::lookup_service(service)?,
     };
     Some((QueryKind::Cs { clone_tcp, port }, host))
 }
 
-/// Parse a /net/dns request line (`name [type]`, net-4b). v1.0 resolves only A
-/// (IPv4) records: an explicit `ip`/`a`/`ipv4` type is accepted; any other type
-/// (e.g. `aaaa`) yields None (no IPv6 at v1.0 -> the empty answer). Returns the
-/// name to resolve (numeric -> ndb -> DNS, by the caller).
-fn dns_parse(line: &[u8]) -> Option<&[u8]> {
+/// The name in a /net/dns request, `name [type]`. An error of 0 is the empty answer: no name,
+/// or the type of an address that nothing here has. Of another type netd cannot say whether
+/// the name has one.
+fn dns_parse(line: &[u8]) -> Result<&[u8], u32> {
     let mut it = line
         .split(|&b| b == b' ' || b == b'\t')
         .filter(|t| !t.is_empty());
-    let name = it.next()?;
-    if let Some(ty) = it.next() {
-        if !eq_ascii_lower(ty, b"ip") && !eq_ascii_lower(ty, b"a") && !eq_ascii_lower(ty, b"ipv4") {
-            return None;
-        }
+    let name = it.next().ok_or(0u32)?;
+    let is = |ty, all: &[&[u8]]| all.iter().any(|a| eq_ascii_lower(ty, a));
+    match it.next() {
+        Some(ty) if is(ty, &[b"aaaa", b"ipv6"]) => Err(0),
+        Some(ty) if !is(ty, &[b"ip", b"a", b"ipv4"]) => Err(p9::E_OPNOTSUPP),
+        _ => Ok(name),
     }
-    Some(name)
 }
 
-/// Format a resolved address per the request's kind (net-4b).
-fn format_resolved(kind: QueryKind, ip: [u8; 4]) -> Vec<u8> {
+/// The line that tells of one host: to `dns` the host, to `cs` what a dial needs.
+fn answer_line(kind: QueryKind, host: &[u8]) -> Content {
     let mut c = Content::new();
-    match kind {
-        QueryKind::Cs { clone_tcp, port } => {
-            let clone: &[u8] = if clone_tcp {
-                b"/net/tcp/clone"
-            } else {
-                b"/net/udp/clone"
-            };
-            c.push(clone);
-            c.push(b" ");
-            c.push_endpoint(ip, port);
-            c.push(b"\n");
-        }
-        QueryKind::Dns => {
-            c.push_ip(ip);
-            c.push(b"\n");
-        }
+    if let QueryKind::Cs { clone_tcp, port } = kind {
+        c.push(if clone_tcp {
+            b"/net/tcp/clone "
+        } else {
+            b"/net/udp/clone "
+        });
+        c.push(host);
+        c.push(b"!");
+        c.push_dec(port as u32);
+    } else {
+        c.push(host);
     }
+    c.push(b"\n");
+    c
+}
+
+/// One line for each address, in the order they came.
+fn format_resolved(kind: QueryKind, ips: &[[u8; 4]]) -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend_from_slice(c.as_slice());
+    for &ip in ips {
+        let mut host = Content::new();
+        host.push_ip(ip);
+        out.extend_from_slice(answer_line(kind, host.as_slice()).as_slice());
+    }
     out
 }
 
@@ -4854,7 +5076,7 @@ struct Fid {
 /// A per-fid /net/cs or /net/dns request/response session (net-4a; deferred-
 /// capable at net-4b). The write begins the resolution: a numeric/ndb host fills
 /// `resp` synchronously (query None); a name that needs DNS starts a query
-/// (query Some, resp None). The read drains `resp` via `cursor` (offset-agnostic,
+/// (query Some). The read drains `resp` via `cursor` (offset-agnostic,
 /// like FK_DATA); if a query is still in flight it DEFERS (the held Rread is sent
 /// by poll_dns when the query resolves). One per open cs/dns fid, dropped on
 /// clunk / teardown / Tversion (cancelling any in-flight query) -- bounded by the
@@ -4863,12 +5085,12 @@ struct Fid {
 struct Query {
     fid: u32,
     kind: QueryKind,
-    // Some while a DNS query is in flight (resp is None until it resolves). The
+    // Some while a DNS query is in flight (resp says nothing until it resolves). The
     // smoltcp query slot is freed the instant dns_poll returns a result, so this
     // is nulled then and never polled again (the single-completion discipline).
     query: Option<dns::QueryHandle>,
-    // The formatted answer, ready to drain. None iff a DNS query is in flight.
-    resp: Option<Vec<u8>>,
+    // The formatted answer, ready to drain, or the errno every read of it gets.
+    resp: Result<Vec<u8>, u32>,
     cursor: usize,
     // Set when a read deferred on this query: the held Tread (tag, cap) to answer
     // when the query resolves. None = no read awaiting a deferred completion.
@@ -4891,6 +5113,8 @@ enum Disp {
 /// connection's subtree refs the slot, clunking/rebinding-away unrefs it.
 pub struct Conn {
     handle: i64,
+    /// Its peer is the system ([`Clients::take`]).
+    the_systems: bool,
     version_done: bool,
     msize: u32,
     fids: BTreeMap<u32, Fid>, // at most MAX_FIDS
@@ -4931,6 +5155,7 @@ impl Conn {
     pub fn new(handle: i64) -> Conn {
         Conn {
             handle,
+            the_systems: false,
             version_done: false,
             msize: SRV_MSIZE,
             fids: BTreeMap::new(),
@@ -4952,8 +5177,9 @@ impl Conn {
     /// Replaces any prior session on the same fid (cancelling its in-flight query
     /// first, so no smoltcp query slot leaks). `file` is P_CS or P_DNS. A
     /// numeric/ndb host fills the answer synchronously; a name that needs DNS
-    /// starts a query (the subsequent read defers). A malformed request or a
-    /// resolver-less DNS name fills the empty answer (cs's "no path" signal).
+    /// starts a query (the subsequent read defers). The empty answer is that of a
+    /// malformed request, as of a name that leads nowhere; who found nobody to ask,
+    /// or asked for what netd does not do, reads why.
     fn query_begin(&mut self, net: &mut Net, fid: u32, file: u64, data: &[u8]) {
         // Drop any prior session for this fid (cancels its in-flight query +
         // any deferred read), so a re-write never leaks a smoltcp query slot.
@@ -4962,52 +5188,72 @@ impl Conn {
         let (kind, host) = if file == P_CS {
             match cs_parse(dial) {
                 Some(kh) => kh,
-                None => return self.query_fill(fid, QueryKind::Dns, Vec::new()),
+                None => return self.query_fill(fid, QueryKind::Dns, Ok(Vec::new())),
             }
         } else {
             match dns_parse(dial) {
-                Some(name) => (QueryKind::Dns, name),
-                None => return self.query_fill(fid, QueryKind::Dns, Vec::new()),
+                Ok(name) => (QueryKind::Dns, name),
+                Err(0) => return self.query_fill(fid, QueryKind::Dns, Ok(Vec::new())),
+                Err(why) => return self.query_fill(fid, QueryKind::Dns, Err(why)),
             }
         };
-        // Resolve the host: numeric -> static ndb -> DNS.
-        if let Some(ip) = parse_ipv4(host) {
-            return self.query_fill(fid, kind, format_resolved(kind, ip));
-        }
-        if let Some(ip) = crate::ndb::lookup_host(host) {
-            return self.query_fill(fid, kind, format_resolved(kind, ip));
-        }
-        // Delegate to DNS. A start failure (no resolver, bad name) fills empty
-        // -- fail closed fast, never a hung read on an unanswerable query.
-        match net.dns_query_start(host) {
-            Some(q) => self.queries.push(Query {
-                fid,
-                kind,
-                query: Some(q),
-                resp: None,
-                cursor: 0,
-                deferred: None,
-            }),
-            None => self.query_fill(fid, kind, Vec::new()),
-        }
+        let resp = if file == P_CS && host == b"*" {
+            // Whoever listens on every address asks for this, and `announce` knows it.
+            Ok(answer_line(kind, host).as_slice().to_vec())
+        } else if host.contains(&b':') {
+            // An IPv6 address, which is no name to ask anybody for. This machine has none.
+            Ok(Vec::new())
+        } else if let Some(ip) = parse_ipv4(host).or_else(|| crate::ndb::lookup_host(host)) {
+            Ok(format_resolved(kind, &[ip]))
+        } else {
+            // Where no question can go out the answer is there at once, never a held
+            // read that nothing ends.
+            match net.dns_query_start(host) {
+                Ok(q) => {
+                    self.queries.push(Query {
+                        fid,
+                        kind,
+                        query: Some(q),
+                        resp: Ok(Vec::new()),
+                        cursor: 0,
+                        deferred: None,
+                    });
+                    return;
+                }
+                Err(answer) => answer.map(|ips| format_resolved(kind, &ips)),
+            }
+        };
+        self.query_fill(fid, kind, resp);
     }
 
-    /// Install a synchronously-resolved answer for `fid` (query None).
-    fn query_fill(&mut self, fid: u32, kind: QueryKind, resp: Vec<u8>) {
+    /// Install an answer that is there at once.
+    fn query_fill(&mut self, fid: u32, kind: QueryKind, resp: Result<Vec<u8>, u32>) {
         self.queries.push(Query {
             fid,
             kind,
             query: None,
-            resp: Some(resp),
+            resp,
             cursor: 0,
             deferred: None,
         });
     }
 
+    /// Whether query `idx` has its answer; takes it over when it has just come.
+    fn query_answered(&mut self, net: &mut Net, idx: usize) -> bool {
+        let q = &mut self.queries[idx];
+        let Some(h) = q.query else { return true };
+        let Some(answer) = net.dns_poll(h) else {
+            return false;
+        };
+        q.query = None; // slot freed by dns_poll
+        q.resp = answer.map(|ips| format_resolved(q.kind, &ips));
+        true
+    }
+
     /// Read up to `cap` bytes of the /net/cs|dns answer for `fid`. If the answer
-    /// is ready, drain from the cursor. If a DNS query is still in flight, poll
-    /// it: a result formats + drains; Pending DEFERS (holds the Rread, sent by
-    /// poll_dns on resolution). A read before any write (no session) yields 0.
+    /// is ready, drain from the cursor. While a DNS query is still in flight the read
+    /// DEFERS (holds the Rread, sent by poll_dns on resolution). A read before any write
+    /// (no session) yields 0.
     fn query_read(&mut self, net: &mut Net, fid: u32, cap: usize, tag: u16) -> Result<usize, ()> {
         let idx = match self.queries.iter().position(|q| q.fid == fid) {
             Some(i) => i,
@@ -5015,114 +5261,63 @@ impl Conn {
         };
         // F1 guard (net-4d): a read is ALREADY deferred on this fid (a second
         // concurrent read on a shared fd -- legal for a multi-thread Proc, which
-        // the kernel client multiplexes by tag). Do NOT clobber the held tag --
-        // answer the new read with an empty Rread; the first read stays deferred
-        // and is delivered by poll_dns when the query lands. (Preserves I-9: no
-        // held Rread is silently lost; the older read keeps its real answer.)
+        // the kernel client multiplexes by tag). Do NOT clobber the held tag: the
+        // first read stays deferred and is delivered by poll_dns when the query
+        // lands (I-9: no held Rread is silently lost). An empty Rread would tell
+        // the second that there is no such name.
         if self.queries[idx].deferred.is_some() {
-            return p9::build_rread(&mut self.out_buf, tag, &[]);
+            return self.err(tag, p9::E_BUSY);
         }
-        // If a query is in flight, check whether it has resolved since the write.
-        if let Some(h) = self.queries[idx].query {
-            match net.dns_poll(h) {
-                DnsPoll::Pending => {
-                    // Hold the Rread; poll_dns completes it when the query lands.
-                    self.queries[idx].deferred = Some((tag, cap));
-                    self.defer = true;
-                    return Ok(0); // ignored (defer set)
-                }
-                DnsPoll::Resolved(ip) => {
-                    let kind = self.queries[idx].kind;
-                    self.queries[idx].query = None; // slot freed by dns_poll
-                    self.queries[idx].resp = Some(format_resolved(kind, ip));
-                }
-                DnsPoll::Failed => {
-                    self.queries[idx].query = None; // slot freed by dns_poll
-                    self.queries[idx].resp = Some(Vec::new()); // unresolved -> empty
-                }
-            }
+        if !self.query_answered(net, idx) {
+            // Hold the Rread; poll_dns completes it when the query lands.
+            self.queries[idx].deferred = Some((tag, cap));
+            self.defer = true;
+            return Ok(0); // ignored (defer set)
         }
-        let chunk = self.query_drain(idx, cap);
-        p9::build_rread(&mut self.out_buf, tag, &chunk)
+        self.query_reply(idx, cap, tag)
     }
 
-    /// Drain up to `cap` bytes of query `idx`'s ready answer from its cursor.
-    fn query_drain(&mut self, idx: usize, cap: usize) -> Vec<u8> {
+    /// The reply to a read of query `idx`'s answer: one line from its cursor, or `cap`
+    /// bytes of a longer one. Go takes each read for a line, as Plan 9's ndb gives them.
+    fn query_reply(&mut self, idx: usize, cap: usize, tag: u16) -> Result<usize, ()> {
         let q = &mut self.queries[idx];
         match &q.resp {
-            Some(resp) => {
-                let end = (q.cursor + cap).min(resp.len());
-                let out = resp[q.cursor..end].to_vec();
-                q.cursor = end;
-                out
+            Ok(resp) => {
+                let rest = &resp[q.cursor..];
+                let line = rest.iter().position(|&b| b == b'\n').map_or(0, |i| i + 1);
+                let part = &rest[..line.min(cap)];
+                q.cursor += part.len();
+                p9::build_rread(&mut self.out_buf, tag, part)
             }
-            None => Vec::new(),
+            Err(why) => p9::build_rlerror(&mut self.out_buf, tag, *why),
         }
     }
 
     /// Complete any deferred cs/dns reads whose DNS query has resolved (net-4b):
     /// the serve-loop analog of poll_accepts. For each session awaiting a result,
-    /// poll the query; on a result, format the answer + send the held Rread.
-    /// Returns false if a held Rread cannot be built (the serve loop tears this
+    /// poll the query; on a result, send the held reply.
+    /// Returns false if it cannot be built (the serve loop tears this
     /// connection down).
     pub fn poll_dns(&mut self, net: &mut Net) -> bool {
         for idx in 0..self.queries.len() {
             if self.held_up() {
                 break;
             }
-            let (tag, cap) = match self.queries[idx].deferred {
-                Some(d) => d,
-                None => continue,
+            let Some((tag, cap)) = self.queries[idx].deferred else {
+                continue;
             };
-            let h = match self.queries[idx].query {
-                Some(h) => h,
-                None => {
-                    // A resolved/empty answer with a stuck deferred marker
-                    // (defensive): deliver it now.
-                    self.queries[idx].deferred = None;
-                    if !self.deliver_deferred(idx, tag, cap) {
-                        return false;
-                    }
-                    continue;
-                }
-            };
-            match net.dns_poll(h) {
-                DnsPoll::Pending => {} // still waiting; check again next tick
-                DnsPoll::Resolved(ip) => {
-                    let kind = self.queries[idx].kind;
-                    self.queries[idx].query = None;
-                    self.queries[idx].resp = Some(format_resolved(kind, ip));
-                    self.queries[idx].deferred = None;
-                    if !self.deliver_deferred(idx, tag, cap) {
-                        return false;
-                    }
-                }
-                DnsPoll::Failed => {
-                    self.queries[idx].query = None;
-                    self.queries[idx].resp = Some(Vec::new());
-                    self.queries[idx].deferred = None;
-                    if !self.deliver_deferred(idx, tag, cap) {
-                        return false;
-                    }
-                }
+            if !self.query_answered(net, idx) {
+                continue; // still waiting; look again next tick
+            }
+            self.queries[idx].deferred = None;
+            self.out_buf.clear();
+            self.out_buf.resize(SRV_MSIZE_USIZE, 0);
+            match self.query_reply(idx, cap, tag) {
+                Ok(rlen) => self.send_all(rlen),
+                Err(()) => return false,
             }
         }
         true
-    }
-
-    /// Build + send the held Rread for a now-ready deferred query. False when the
-    /// reply cannot be built (tear the connection down).
-    fn deliver_deferred(&mut self, idx: usize, tag: u16, cap: usize) -> bool {
-        let chunk = self.query_drain(idx, cap);
-        self.out_buf.clear();
-        self.out_buf.resize(SRV_MSIZE_USIZE, 0);
-        match p9::build_rread(&mut self.out_buf, tag, &chunk) {
-            Ok(rlen) => {
-                self.send_all(rlen);
-                true
-            }
-            Err(()) => false,
-        }
     }
 
     /// Complete any blocking `data` reads whose socket now has bytes (or EOF):
@@ -5354,22 +5549,14 @@ impl Conn {
         }
     }
 
-    /// Cancel a deferred cs/dns read abandoned by a Tflush (the client died on a
-    /// blocked dns read): the session whose deferred tag == oldtag has its query
-    /// cancelled + its deferred marker cleared, so poll_dns never sends a late
-    /// Rread for the flushed tag. A no-op if no session holds that tag.
-    fn cancel_dns_flush(&mut self, net: &mut Net, oldtag: u16) {
-        if let Some(i) = self
-            .queries
-            .iter()
-            .position(|q| q.deferred.map(|(t, _)| t) == Some(oldtag))
-        {
-            if let Some(h) = self.queries[i].query {
-                net.dns_cancel(h);
-            }
-            self.queries[i].query = None;
-            self.queries[i].deferred = None;
-            self.queries[i].resp = Some(Vec::new());
+    /// Let go of a deferred cs/dns read abandoned by a Tflush: poll_dns never sends a
+    /// late Rread for the flushed tag. The question stays asked, for a reader whom only a
+    /// signal took away and who comes back; with the fid it ends. A no-op if no session
+    /// holds that tag.
+    fn cancel_dns_flush(&mut self, oldtag: u16) {
+        let mut held = self.queries.iter_mut().map(|q| &mut q.deferred);
+        if let Some(d) = held.find(|d| d.is_some_and(|(t, _)| t == oldtag)) {
+            *d = None;
         }
     }
 
@@ -6142,7 +6329,8 @@ impl Conn {
                 version: 0,
                 path: net.seen(child),
             };
-            let dtype = if is_dir { p9::DT_DIR } else { p9::DT_REG };
+            // A directory entry's type is the file type of st_mode, 12 bits down.
+            let dtype = (net.mode(child) >> 12) as u8;
             if let Ok(used) = p9::pack_dirent(&mut scratch, 0, &q, ord, dtype, name) {
                 data.extend_from_slice(&scratch[..used]);
             } else {
@@ -6160,27 +6348,10 @@ impl Conn {
         let Some(&f) = self.fids.get(&fid) else {
             return self.err(tag, p9::E_BADF);
         };
-        let (mode, nlink, size) = if net.is_dir(f.path) {
-            (DIR_MODE, 2u64, 0u64)
+        let mode = net.mode(f.path);
+        let (nlink, size) = if net.is_dir(f.path) {
+            (2u64, 0u64)
         } else {
-            let m = match f.path {
-                P_TCP_CLONE | P_UDP_CLONE | P_ICMP_CLONE | P_TCP_SOCKET | P_UDP_SOCKET | P_CS
-                | P_DNS | P_IPIFC_0_CTL => FILE_RW,
-                _ if is_conn(f.path) => match conn_filekind(f.path) {
-                    // FK_LISTEN is opened ORDWR by the accept (net-3a): its fid is
-                    // REBOUND onto the accepted connection's ctl (rw -- `shutdown`
-                    // writes it), so it MUST be writable, else the kernel's A-3
-                    // dev9p perm_check denies the W and the open fails before the
-                    // Tlopen ever reaches h_lopen (the #239 live-accept break).
-                    // It stays a plain file: accept reads the connection number
-                    // from this fid, and a note unwinding that read would lose
-                    // the connection it names.
-                    FK_CTL | FK_LISTEN | FK_ACCEPT => FILE_RW,
-                    FK_DATA => SOCK_RW,
-                    _ => FILE_RO,
-                },
-                _ => FILE_RO, // stats + summary
-            };
             // P_SUMMARY's bytes come from render_summary (a Vec), not the fixed
             // Content of file_content -- report its true length so a stat is
             // accurate (a reader that loops to EOF is unaffected either way).
@@ -6194,8 +6365,7 @@ impl Conn {
             } else {
                 net.file_content(f.path).as_slice().len()
             };
-            let size = size as u64;
-            (m, 1u64, size)
+            (1u64, size as u64)
         };
         // The security trio (mode/uid/gid) MUST be filled: the kernel's A-3
         // dev9p per-component X-search reads them, and an unfilled trio fails
@@ -6242,7 +6412,7 @@ impl Conn {
             Err(_) => return self.err(tag, p9::E_PROTO),
         };
         net.cancel_accept_tag(self.handle, a.oldtag);
-        self.cancel_dns_flush(net, a.oldtag); // net-4b: drop a deferred dns read
+        self.cancel_dns_flush(a.oldtag); // net-4b: drop a deferred dns read
         self.pending_writes.retain(|w| w.tag != a.oldtag);
         self.pending_reads.retain(|pr| pr.tag != a.oldtag); // net-6a: drop a blocked read
         self.pending_ready.retain(|pr| pr.tag != a.oldtag); // net-6b: drop a readiness arm
@@ -6407,15 +6577,15 @@ impl Conn {
             // cs/dns are request/response files (net-4a/4b): the write IS the
             // query. Begin the resolution now (numeric/ndb fill the answer
             // synchronously; a name needing DNS starts a query the read defers
-            // on). The whole write is consumed even when unresolvable -- an
-            // unresolved name yields an empty answer, the Plan 9 "no reachable
-            // path" signal (the reader sees 0 bytes), never an error frame.
+            // on). The whole write is consumed even when unresolvable: what became
+            // of the name is the read's answer.
             self.query_begin(net, a.fid, f.path, a.data);
             return p9::build_rwrite(&mut self.out_buf, tag, a.count);
         }
         if f.path == P_IPIFC_0_CTL {
             // net-4c: the interface-config ctl (add/remove static config). A
             // malformed verb/operand is a hard EINVAL (not silently accepted).
+            // The kernel holds a writer to the file's mode when it is opened.
             return match net.ipifc_ctl(a.data) {
                 Ok(()) => p9::build_rwrite(&mut self.out_buf, tag, a.count),
                 Err(()) => self.err(tag, p9::E_INVAL),

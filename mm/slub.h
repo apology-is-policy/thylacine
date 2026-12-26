@@ -93,11 +93,15 @@ void *kmem_cache_alloc(struct kmem_cache *c, unsigned flags);
 
 #ifdef KERNEL_TESTS
 // Refuse the calling thread's allocation from the cache named `name`, or from one of its
-// kinds (`name` "vma": also "vma-block"), once, after `skip` that succeed. Another thread's
-// allocations are not touched.
+// kinds (`name` "vma": also "vma-block"), once, after `skip` that succeed. "kmalloc-large"
+// names what no cache serves: kmalloc's requests above SLUB_MAX_OBJECT_SIZE, and
+// kmalloc_user's. Another thread's allocations are not touched.
 void kmem_cache_test_refuse(const char *name, u32 skip);
 // Whether the refusal fired. Disarms it either way.
 bool kmem_cache_test_refused(void);
+// What the thread has allocated since it armed the last refusal, from all caches and by
+// kmalloc and kmalloc_user from the buddy, less what it has freed.
+long kmem_cache_test_balance(void);
 #endif
 void  kmem_cache_free(struct kmem_cache *c, void *obj);
 
@@ -116,12 +120,12 @@ void *kcalloc(size_t n, size_t size, unsigned flags);
 void  kfree(void *p);
 
 // Kernel memory that a call holds for a user Proc while it sleeps: whole pages,
-// charged to the user pool like the Proc's own (alloc_user_pages; `exempt` as
-// there), so that sleeping calls cannot add up to memory nobody answers for.
+// charged to the user pool like the Proc's own (alloc_user_pages; `flags` and
+// `exempt` as there), so that sleeping calls cannot add up to memory nobody answers for.
 // NULL, with nothing charged, when the pool or the buddy refuses. kfree returns
 // the block and its charge. Same calling context as alloc_user_pages. A call takes it
 // through proc_call_alloc, which counts it on the Proc as well.
-void *kmalloc_user(size_t n, bool exempt);
+void *kmalloc_user(size_t n, unsigned flags, bool exempt);
 
 // The pages such a block takes; 0 for a size there is no block of.
 u32   kmalloc_user_pages(size_t n);

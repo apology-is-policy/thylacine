@@ -64,6 +64,11 @@ pub struct Manifest {
     /// resources (TAPESTRY section 18.7 -- the compositor owns both the GPU
     /// and the input functions).
     pub gather: bool,
+    /// What becomes of those who mounted the driver's name when it dies: `false`
+    /// (`clients = lost`, the default), or `true` (`clients = reopen`): the next
+    /// path that crosses such a mount opens the name again, so a new process
+    /// serves them (NET-SUPERVISION-DESIGN.md).
+    pub reopen: bool,
     /// Fork-grantable capabilities the warden confers on the driver beyond
     /// `CAP_HW_CREATE`, by name (`caps = ["csprng"]`; MENAGERIE.md section 6).
     /// The vocabulary is closed: an unknown name is a parse error, so a typo
@@ -85,6 +90,12 @@ pub enum Cap {
     /// unguessable tokens: tapestryd's one-shot placement claims (HALCYON.md
     /// 13.7).
     Csprng,
+    /// `CAP_POWER` -- to end the machine through `/ctl/power`: power-key
+    /// (docs/POWER-DESIGN.md).
+    Power,
+    /// `CAP_TCB_DIAL` -- to connect to a system service that serves only the
+    /// trusted base: power-key stops the file server.
+    TcbDial,
 }
 
 impl Cap {
@@ -93,6 +104,8 @@ impl Cap {
     pub fn parse(name: &str) -> Option<Cap> {
         match name {
             "csprng" => Some(Cap::Csprng),
+            "power" => Some(Cap::Power),
+            "tcb-dial" => Some(Cap::TcbDial),
             _ => None,
         }
     }
@@ -101,6 +114,8 @@ impl Cap {
     pub fn name(self) -> &'static str {
         match self {
             Cap::Csprng => "csprng",
+            Cap::Power => "power",
+            Cap::TcbDial => "tcb-dial",
         }
     }
 }
@@ -208,7 +223,26 @@ pub enum Lifecycle {
     Persistent,
 }
 
+/// The `serves` of a driver that puts no name into the namespace.
+pub const SERVES_NONE: &str = "none";
+
 impl Manifest {
+    /// Whether the driver publishes a name. Only such a driver is given the
+    /// right to post one.
+    pub fn serves_a_name(&self) -> bool {
+        self.serves != SERVES_NONE
+    }
+
+    /// Whether the warden starts the driver again when it dies after it was
+    /// ready: a standing one whose policy restarts at all. One with a name is
+    /// held by others, so it is kept only where its manifest says that they
+    /// open it again.
+    pub fn is_kept(&self) -> bool {
+        self.lifecycle == Lifecycle::Persistent
+            && (!self.serves_a_name() || self.reopen)
+            && self.restart != Restart::Never
+    }
+
     /// Parse a manifest from its section-6 brace-block text. Returns
     /// `Error::Parse` on any malformed input -- the warden treats a bad manifest
     /// as "this driver is not bindable", never a panic.
@@ -263,6 +297,9 @@ impl Manifest {
         s.push('\n');
         if self.gather {
             s.push_str("    gather = all\n");
+        }
+        if self.reopen {
+            s.push_str("    clients = reopen\n");
         }
         if !self.caps.is_empty() {
             s.push_str("    caps = [");
@@ -504,6 +541,7 @@ impl<'a> Parser<'a> {
         let mut restart: Option<Restart> = None;
         let mut lifecycle: Option<Lifecycle> = None;
         let mut gather: Option<bool> = None;
+        let mut reopen: Option<bool> = None;
         let mut sig: Option<String> = None;
         let mut caps: Option<Vec<Cap>> = None;
 
@@ -566,6 +604,13 @@ impl<'a> Parser<'a> {
                     self.expect(&Tok::Eq)?;
                     gather = Some(self.parse_gather()?);
                 }
+                "clients" => {
+                    if reopen.is_some() {
+                        return Err(Error::Parse);
+                    }
+                    self.expect(&Tok::Eq)?;
+                    reopen = Some(self.parse_clients()?);
+                }
                 "sig" => {
                     if sig.is_some() {
                         return Err(Error::Parse);
@@ -597,6 +642,7 @@ impl<'a> Parser<'a> {
             restart: restart.unwrap_or(Restart::OnCrash),
             lifecycle: lifecycle.unwrap_or(Lifecycle::Transient),
             gather: gather.unwrap_or(false),
+            reopen: reopen.unwrap_or(false),
             caps: caps.unwrap_or_default(),
             sig,
         })
@@ -735,6 +781,17 @@ impl<'a> Parser<'a> {
             _ => Err(Error::Parse),
         }
     }
+
+    fn parse_clients(&mut self) -> Result<bool, Error> {
+        match self.next()? {
+            Tok::Ident(s) => match s.as_str() {
+                "lost" => Ok(false),
+                "reopen" => Ok(true),
+                _ => Err(Error::Parse),
+            },
+            _ => Err(Error::Parse),
+        }
+    }
 }
 
 // =============================================================================
@@ -863,6 +920,62 @@ driver "rp1-eth" {
         assert_eq!(m.caps, [Cap::Csprng]);
         let m2 = Manifest::parse(&m.to_text()).expect("re-parse");
         assert_eq!(m, m2);
+    }
+
+    #[test]
+    fn every_cap_name_is_its_own_inverse() {
+        for (name, cap) in [
+            ("csprng", Cap::Csprng),
+            ("power", Cap::Power),
+            ("tcb-dial", Cap::TcbDial),
+        ] {
+            assert_eq!(Cap::parse(name), Some(cap));
+            assert_eq!(cap.name(), name);
+        }
+        assert_eq!(Cap::parse("Power"), None);
+        assert_eq!(Cap::parse("tcb_dial"), None);
+    }
+
+    #[test]
+    fn a_standing_driver_without_a_name_is_kept() {
+        let m = |serves: &str, lifecycle: &str, restart: &str| {
+            Manifest::parse(&alloc::format!(
+                r#"driver "x" {{ abi = 1 binds = ["a"] serves = "{serves}" lifecycle = {lifecycle} restart = {restart} }}"#
+            ))
+            .expect("parse")
+        };
+        let key = m("none", "persistent", "on-crash");
+        assert!(key.is_kept() && !key.serves_a_name());
+        assert!(m("none", "persistent", "always").is_kept());
+        assert!(!m("none", "persistent", "never").is_kept());
+        assert!(!m("none", "transient", "on-crash").is_kept());
+        let net = m("/net", "persistent", "on-crash");
+        assert!(!net.is_kept() && net.serves_a_name());
+    }
+
+    #[test]
+    fn a_name_is_kept_where_its_clients_open_it_again() {
+        let text = |rest: &str| {
+            alloc::format!(
+                r#"driver "x" {{ abi = 1 binds = ["a"] serves = "/net" lifecycle = persistent {rest} }}"#
+            )
+        };
+        let m = |rest: &str| Manifest::parse(&text(rest));
+        let net = m("clients = reopen").expect("parse");
+        assert!(net.is_kept() && net.serves_a_name() && net.reopen);
+        assert_eq!(Manifest::parse(&net.to_text()), Ok(net));
+        let lost = m("clients = lost").expect("parse");
+        assert_eq!(m(""), Ok(lost.clone()));
+        assert!(!lost.is_kept() && !lost.reopen);
+        assert!(!m("clients = reopen restart = never").expect("parse").is_kept());
+        for bad in [
+            "clients = again",
+            "clients = \"reopen\"",
+            "clients reopen",
+            "clients = reopen clients = reopen",
+        ] {
+            assert_eq!(m(bad), Err(Error::Parse), "{bad}");
+        }
     }
 
     #[test]

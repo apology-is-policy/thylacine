@@ -24,7 +24,7 @@ abis: [abi-t-stat, abi-handle-rights, abi-errno, abi-pty-interaction, abi-memory
 design:
   - "docs/ARCHITECTURE.md section 13"
 created: 2026-08-03
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -378,6 +378,9 @@ are unchanged, so this is an additive mirror update, not an ABI break. The
 authoritative partition (fork-grantable vs elevation-only) lives in [[abi-caps]];
 the gate it feeds is in [[sub-kernel-devsrv]].
 
+**`T_CAP_POWER` (vote M124, 2026-12-25).** Bit 15 joins the same two copies in the same
+way. Its gate is [[sub-kernel-power]].
+
 **`T_SPAWN_PERM_SEAL` ((U) F1, 2026-09-23; renamed from `T_SPAWN_PERM_NOTRACE` and widened to stamp NODUMP as well by F5, 2026-09-24, before the bit was ever pushed; its NODUMP half acquired REAL EFFECT 2026-09-24).**
 
 **What the bit now means for a caller, which is an ABI-doc change and not only an
@@ -557,13 +560,26 @@ an omode bit `SYS_OPEN` alone admits, outside `SYS_WALK_OPEN_OMODE_VALID`, and i
 before a Dev sees it. `T_S_IFSOCK` 0140000 is the stat type of a socket's data or listen
 file. `SYS_POLL` admits `nfds` 0. libt and libthyla-rs have `t_note_dispose` and `T_OINTR`. Pouch's `0070` carries `__NR_note_dispose`.
 
+**One transfer over several buffers (2026-12-25, operator vote 225).** `SYS_VECTOR_IO` = 146:
+`fd`, an array of `struct t_vec` (`base`, `len`; 16 bytes, a Linux iovec's layout), `count` up
+to `SYS_VECTOR_MAX` = 1040, `off`, `flags` (`SYS_VECTOR_WRITE` 1, `SYS_VECTOR_AT` 2). It answers
+what `SYS_READ`, `SYS_WRITE`, `SYS_PREAD` or `SYS_PWRITE` would for one buffer as long as all of
+them together. An `off` without `SYS_VECTOR_AT` is EINVAL. 1040 is POSIX's IOV_MAX (1024) and
+sixteen entries that a library may put around its caller's own: a header in front, and behind it
+room for the end of a message that is longer than the caller asked for. The array is judged
+whole before a byte moves, and the order of the refusals is flags and `off`, then the
+descriptor, then the count and the lengths with the memory they name. The call is
+[[sub-kernel-syscall-dispatch]]'s "Staging". `SYS__NATIVE_TOP` is 147 and `VIV_NATIVE_CEILING`
+146. libt and libthyla-rs have `t_vector_io`; Pouch's readv, writev, preadv, pwritev and socket
+calls are on it (0085).
+
 **Offer and claim (2026-12-22, B-4 vote 5).** `SYS_OFFER` = 144: `end`, an array of
 `struct t_offer_file` (`fd`, `rights`; 8 bytes), `count` 1 to 256, `flags` 0; answers a positive
 number. `SYS_CLAIM` = 145: `end`, `number`, an array of `struct t_claim_file` (`kinds`, `rights`,
 `size`, `fd`, reserved; 24 bytes, read and overwritten), `count`, `flags`
 (`SYS_HANDLE_CLOSE_ON_EXEC`, or `SYS_CLAIM_DROP` = 2 alone, with no array). Kinds are
 `SYS_OFFER_HYPHA` 1 and `SYS_OFFER_WATERHOLE` 2. The contract is [[sub-kernel-mycelium]]'s.
-`SYS__NATIVE_TOP` is 146 and `VIV_NATIVE_CEILING` 145. libt and libthyla-rs have `t_offer` and
+`SYS__NATIVE_TOP` was 146 then and `VIV_NATIVE_CEILING` 145. libt and libthyla-rs have `t_offer` and
 `t_claim`; Pouch has nothing yet.
 
 **The waterhole (2026-12-22, B-4 vote 5).** `SYS_WATERHOLE` = 143: `size`, `flags`
@@ -598,7 +614,8 @@ without a fifth register, since the refusal of unknown bits already made the wor
 extensible. A native handler's `x2` is the row's flags. `SYS__NATIVE_TOP` was 142 and
 `VIV_NATIVE_CEILING` 141 then. 140 is `SYS_ACCOUNT` since the aux join brought corona/async-memory
 (2026-11-05). libt and
-libthyla-rs have `t_note_wait`. Pouch's `0072` carries `__NR_note_wait`.
+libthyla-rs have `t_note_wait`. Pouch's `0072` carries `__NR_note_wait`. The poll form takes a fifth
+register, `nfds` in `x4`: libthyla-rs has `t_note_poll` for it, and `t_notify` for `SYS_NOTIFY`.
 
 **Merge of main (2026-10-21).** corona/async-memory merged main `cba52ec9f`, so
 the three appends above meet: `SYS_JIT_CREATE_SEALED` = 127,

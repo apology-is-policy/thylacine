@@ -49,7 +49,9 @@ command; an empty file starts the session with the shell tile alone.
 To log out, close every tile, on every workspace. Super+Shift+Q closes the
 focused tile, and when the last tile closes, the session ends and the console
 shows the login prompt again. The command running in a tile is ended when the tile closes; a job
-started in the background keeps running (see When a Tile's Program Ends).
+started in the background keeps running until you log out (see When a Tile's Program Ends).
+Save your work before you close the last tile. The logout ends every program at once, an editor
+that is still writing its files among them.
 
 Typing `exit` in a shell ends the shell but keeps its tile on the screen, with
 its output and a final line such as `Process ended · exit 0`. A kept tile can
@@ -325,6 +327,11 @@ that name exists, and deleting a layout supplied with the image is refused,
 because `halcyon layout delete` removes only layouts saved in
 `~/lib/halcyon/layouts`; both exit with status 1.
 
+A saved command is one program and its arguments, separated by blanks. The shell
+runs it in your home directory as it runs a command typed at the prompt, except
+that nothing in it is interpreted: quotes, `$` and `;` reach the program as they
+are.
+
 To arrange tiles at every login, put the commands in `~/lib/halcyon.rc`.
 
 ### Default chords
@@ -390,7 +397,9 @@ Each tile is backed by a terminal process, `kaua-term`, which the compositor
 starts as the same user. The terminal owns a pseudo-terminal, runs the tile's
 program on it, and forwards the program's screen to the compositor as a stream
 of records. A tile's program therefore runs as the user, with the user's
-authority.
+authority. The program a terminal starts is always the shell. For a tile with
+a saved command it is `ut --run` followed by the command's words: the shell
+sets the terminal up, runs that one program, and exits with its status.
 
 The compositor lays out and draws every tile from those records. Because each
 tile's output is parsed in the compositor, a malformed stream from one tile is
@@ -473,15 +482,25 @@ history. Under the legacy profile a tile whose program exits with status 0
 closes, and one whose program fails or whose stream breaks is frozen until it
 is closed.
 
+`Ctrl+Z` in a tile that was started with a command stops the program, if it
+reads the terminal by lines, and leaves a prompt in the tile. `fg` continues
+the program there. The tile belongs to the shell from then on and stays open
+when the program ends.
+
 Closing a tile closes the compositor's channel to its terminal. The terminal
-then ends the tile's program, usually the shell, with a kill that cannot be
-caught, and exits once that program has exited; a terminal still running two
-seconds later, because a command the shell started holds it open, is killed
-by the compositor. The end of the terminal is a hangup: the command in the
+then ends the shell with a kill that cannot be caught, and exits once the shell
+has exited. A terminal still running two seconds later is killed by the
+compositor. The end of the terminal is a hangup: the command in the
 foreground receives the `tty:hup` note and ends unless it handles the note. A
 job running in the background receives no note and keeps running, although
 its terminal is gone: a read from the terminal returns the end of the input,
-and a write to it transfers nothing.
+and a write to it fails with `EIO`, on which many programs end. What still runs
+ends when you log out, as every program that was started since you logged in.
+
+A logout waits until the files of the home directory are closed, for ten seconds
+at most. After that `login: logout: the home is still in use after 10 s; its
+server is ended` appears on the console, the logout goes on, and the next login
+opens the home directory anew. What programs had written is not lost.
 
 ### Workspaces
 

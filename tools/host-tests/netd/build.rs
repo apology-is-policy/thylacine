@@ -12,16 +12,25 @@ const FILES: &[&str] = &[
     "network/_pouch_net",
     "network/_pouch_pair",
     "network/_pouch_pair_msg",
-    "network/_pouch_socket",
     "network/_pouch_stream",
+    "network/_pouch_unix",
     "network/accept",
     "network/accept4",
     "network/bind",
     "network/connect",
+    "network/freeaddrinfo",
+    "network/getaddrinfo",
+    "network/getnameinfo",
     "network/getpeername",
     "network/getsockname",
     "network/getsockopt",
+    "network/inet_aton",
+    "network/inet_ntop",
+    "network/inet_pton",
     "network/listen",
+    "network/lookup_ipliteral",
+    "network/lookup_name",
+    "network/lookup_serv",
     "network/recv",
     "network/recvfrom",
     "network/recvmmsg",
@@ -34,6 +43,7 @@ const FILES: &[&str] = &[
     "network/setsockopt",
     "network/shutdown",
     "network/socket",
+    "network/socketpair",
     "select/__pouch_fdset_oob",
     "select/poll",
     "select/select",
@@ -41,6 +51,7 @@ const FILES: &[&str] = &[
     "stat/fstatat",
     "stat/stat",
     "unistd/_pouch_iov",
+    "unistd/lseek",
     "unistd/pread",
     "unistd/pwrite",
     "unistd/read",
@@ -57,6 +68,7 @@ fn run(c: &mut Command) {
 fn main() {
     println!("cargo:rerun-if-changed=pouch");
     println!("cargo:rerun-if-changed=../pouch-net.c");
+    println!("cargo:rerun-if-changed=../pouch-vector.h");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=POUCH_MUSL");
     if std::env::var_os("CARGO_FEATURE_POUCH").is_none() {

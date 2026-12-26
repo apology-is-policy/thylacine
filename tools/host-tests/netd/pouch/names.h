@@ -6,11 +6,17 @@
 #define close ty_close
 #define connect ty_connect
 #define fcntl ty_fcntl
+#define freeaddrinfo ty_freeaddrinfo
 #define fstat ty_fstat
 #define fstatat ty_fstatat
+#define getaddrinfo ty_getaddrinfo
+#define getnameinfo ty_getnameinfo
 #define getpeername ty_getpeername
 #define getsockname ty_getsockname
 #define getsockopt ty_getsockopt
+#define inet_aton ty_inet_aton
+#define inet_ntop ty_inet_ntop
+#define inet_pton ty_inet_pton
 #define ioctl ty_ioctl
 #define listen ty_listen
 #define open ty_open
@@ -33,6 +39,7 @@
 #define setsockopt ty_setsockopt
 #define shutdown ty_shutdown
 #define socket ty_socket
+#define socketpair ty_socketpair
 #define stat ty_stat
 #define write ty_write
 #define writev ty_writev

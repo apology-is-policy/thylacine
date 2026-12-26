@@ -32,8 +32,15 @@
 #define WH_R   BURROW_PROT_READ
 #define WH_RW  (BURROW_PROT_READ | BURROW_PROT_WRITE)
 
-static u8 g_wh_out[3 * PAGE_SIZE];
-static u8 g_wh_in[3 * PAGE_SIZE];
+// Kept for the life of the kernel, off its image.
+struct wh_buf {
+    u8 out[3 * PAGE_SIZE];
+    u8 in[3 * PAGE_SIZE];
+};
+static struct wh_buf *wh_buf(void) {
+    static void *slot;
+    return test_fixture(&slot, sizeof(struct wh_buf));
+}
 
 static struct Proc *wh_proc(u32 budget) {
     struct Proc *p = proc_alloc();
@@ -106,29 +113,29 @@ void test_waterhole_bytes_at_offsets(void) {
     struct Proc *p = wh_proc(100);
     TEST_ASSERT(p != NULL, "proc_alloc");
     const u32 size = 3u * PAGE_SIZE - 100u, from = PAGE_SIZE - 7u, n = PAGE_SIZE + 20u;
-    for (u32 i = 0; i < sizeof(g_wh_out); i++) g_wh_out[i] = (u8)(i * 7u + (i >> 8) + 1u);
+    for (u32 i = 0; i < sizeof(wh_buf()->out); i++) wh_buf()->out[i] = (u8)(i * 7u + (i >> 8) + 1u);
     s64  h     = sys_waterhole_for_proc(p, size, 0);
     bool cost  = wh_held(p, 3);
-    s64  zlen  = sys_pread_for_proc(p, (hidx_t)h, g_wh_in, size, 0);
-    bool zero  = zlen == (s64)size && wh_all(g_wh_in, size, 0);
+    s64  zlen  = sys_pread_for_proc(p, (hidx_t)h, wh_buf()->in, size, 0);
+    bool zero  = zlen == (s64)size && wh_all(wh_buf()->in, size, 0);
 
     // Over both page edges, neither end aligned.
-    s64  wr    = sys_pwrite_for_proc(p, (hidx_t)h, g_wh_out, n, from);
-    s64  rd    = sys_pread_for_proc(p, (hidx_t)h, g_wh_in, sizeof(g_wh_in), 0);
+    s64  wr    = sys_pwrite_for_proc(p, (hidx_t)h, wh_buf()->out, n, from);
+    s64  rd    = sys_pread_for_proc(p, (hidx_t)h, wh_buf()->in, sizeof(wh_buf()->in), 0);
     bool same  = true;
-    for (u32 i = 0; i < n; i++) same = g_wh_in[from + i] == g_wh_out[i] && same;
-    bool round = wh_all(g_wh_in, from, 0) && wh_all(g_wh_in + from + n, size - from - n, 0);
+    for (u32 i = 0; i < n; i++) same = wh_buf()->in[from + i] == wh_buf()->out[i] && same;
+    bool round = wh_all(wh_buf()->in, from, 0) && wh_all(wh_buf()->in + from + n, size - from - n, 0);
 
-    s64  last  = sys_pwrite_for_proc(p, (hidx_t)h, g_wh_out, 50, (s64)size - 10);
-    s64  past  = sys_pwrite_for_proc(p, (hidx_t)h, g_wh_out, 1, (s64)size);
-    s64  far   = sys_pwrite_for_proc(p, (hidx_t)h, g_wh_out, 1, (s64)1 << 40);
-    s64  eof   = sys_pread_for_proc(p, (hidx_t)h, g_wh_in, 8, (s64)size);
-    s64  tail  = sys_pread_for_proc(p, (hidx_t)h, g_wh_in, 50, (s64)size - 10);
+    s64  last  = sys_pwrite_for_proc(p, (hidx_t)h, wh_buf()->out, 50, (s64)size - 10);
+    s64  past  = sys_pwrite_for_proc(p, (hidx_t)h, wh_buf()->out, 1, (s64)size);
+    s64  far   = sys_pwrite_for_proc(p, (hidx_t)h, wh_buf()->out, 1, (s64)1 << 40);
+    s64  eof   = sys_pread_for_proc(p, (hidx_t)h, wh_buf()->in, 8, (s64)size);
+    s64  tail  = sys_pread_for_proc(p, (hidx_t)h, wh_buf()->in, 50, (s64)size - 10);
     bool tails = true;
-    for (u32 i = 0; i < 10; i++) tails = g_wh_in[i] == g_wh_out[i] && tails;
+    for (u32 i = 0; i < 10; i++) tails = wh_buf()->in[i] == wh_buf()->out[i] && tails;
     hidx_t ro  = handle_dup(p, (hidx_t)h, RIGHT_READ);
-    s64  row   = sys_pwrite_for_proc(p, ro, g_wh_out, 1, 0);
-    s64  ror   = sys_pread_for_proc(p, ro, g_wh_in, 1, 0);
+    s64  row   = sys_pwrite_for_proc(p, ro, wh_buf()->out, 1, 0);
+    s64  ror   = sys_pread_for_proc(p, ro, wh_buf()->in, 1, 0);
     wh_drop(p);
 
     TEST_ASSERT(h >= 0 && cost, "three pages, paid for");
@@ -211,13 +218,127 @@ void test_waterhole_a_long_read_is_whole(void) {
     TEST_EXPECT_EQ(g_wlr.ends, 3u, "each with the bytes around the step and the last");
 }
 
+// SYS_VECTOR_IO at a position and at the file's own, and what it refuses.
+#define WV_AT     1000ll
+#define WV_NOTES  24
+static struct { struct Proc *p; hidx_t h, ro, path, pipe; u64 va; s64 r[WV_NOTES]; u32 n; bool in; } g_wv;
+
+static int wv_dev_close(struct Spoor *c) { (void)c; return 0; }
+static struct Dev g_wv_dev = { .dc = 'h', .name = "a name", .close = wv_dev_close };
+
+static void wv_call(hidx_t fd, u64 at, u64 count, s64 off, u64 flags) {
+    struct exception_context x;
+    for (int i = 0; i < 31; i++) x.regs[i] = 0;
+    x.regs[0] = (u64)fd;
+    x.regs[1] = at;
+    x.regs[2] = count;
+    x.regs[3] = (u64)off;
+    x.regs[4] = flags;
+    x.regs[8] = SYS_VECTOR_IO;
+    TEST_SYSCALL_DISPATCH(&x);
+    if (g_wv.n < WV_NOTES) g_wv.r[g_wv.n++] = (s64)x.regs[0];
+}
+static bool wv_same(u64 va, u32 from, u32 n) {
+    u8 b[300];
+    bool ok = n <= sizeof(b) && uaccess_copy_in(b, va, n) == 0;
+    for (u32 i = 0; ok && i < n; i++) ok = b[i] == wh_buf()->out[from + i];
+    return ok;
+}
+static void wv_note(s64 v) {
+    if (g_wv.n < WV_NOTES) g_wv.r[g_wv.n++] = v;
+}
+static long wv_legs(void *arg) {
+    (void)arg;
+    const u64 W = SYS_VECTOR_WRITE, A = SYS_VECTOR_AT, d = g_wv.va + PAGE_SIZE, in = d + 2048;
+    const struct t_vec out[3]  = { { d, 100 }, { 1, 0 }, { d + 100, 200 } };
+    const struct t_vec back[2] = { { in + 500, 50 }, { in, 250 } };
+    const struct t_vec huge = { d, 1ull << 63 };
+    const u64 va = g_wv.va, vb = va + sizeof(out), vh = vb + sizeof(back);
+    g_wv.in = test_user_pages_in(va, 8u * PAGE_SIZE) &&
+              uaccess_copy_out(va, out, sizeof(out)) == 0 &&
+              uaccess_copy_out(vb, back, sizeof(back)) == 0 &&
+              uaccess_copy_out(vh, &huge, sizeof(huge)) == 0 &&
+              uaccess_copy_out(d, wh_buf()->out, 300) == 0;
+    wv_call(g_wv.h, va, 3, WV_AT, W | A);                   // 0
+    wv_call(g_wv.h, vb, 2, WV_AT, A);                       // 1
+    wv_note(wv_same(in + 500, 0, 50) && wv_same(in, 50, 250)); // 2
+    wv_note(wl_call(SYS_LSEEK, (u64)g_wv.h, 0, T_SEEK_CUR));   // 3
+    wv_call(g_wv.h, va, 3, 0, W);                           // 4
+    wv_note(wl_call(SYS_LSEEK, (u64)g_wv.h, 0, T_SEEK_CUR));   // 5
+    wv_call(g_wv.h, va, 0, 0, W);                           // 6
+    wv_call(g_wv.h, va, 1, 0, 4);                           // 7
+    wv_call(g_wv.h, va, 1, 5, W);                           // 8
+    wv_call(g_wv.h, va, 1, -1, W | A);                      // 9
+    wv_call(g_wv.h, vh, 1, 0, A);                           // 10
+    wv_call(g_wv.ro, va, 1, 0, W);                          // 11
+    wv_call(g_wv.path, va, 1, 0, 0);                        // 12
+    wv_call(g_wv.pipe, va, 1, 0, A);                        // 13
+    wv_call(g_wv.pipe, va, 0, 0, A);                        // 14
+    wv_call(g_wv.h, UACCESS_USER_VA_TOP, 1, 0, 0);          // 15
+    // The most entries there can be, of no bytes but for the last, and one more.
+    struct t_vec e = { 1, 0 };
+    bool put = true;
+    for (u32 i = 0; i <= SYS_VECTOR_MAX; i++) {
+        if (i == SYS_VECTOR_MAX - 1u) e = (struct t_vec){ in, 7 };
+        put = uaccess_copy_out(g_wv.va + 2u * PAGE_SIZE + (u64)i * sizeof(e), &e, sizeof(e)) == 0 && put;
+    }
+    wv_note(put);                                           // 16
+    wv_call(g_wv.h, g_wv.va + 2u * PAGE_SIZE, SYS_VECTOR_MAX, WV_AT, A);      // 17
+    wv_call(g_wv.h, g_wv.va + 2u * PAGE_SIZE, SYS_VECTOR_MAX + 1u, WV_AT, A); // 18
+    return 0;
+}
+
+void test_waterhole_a_vector_is_one_transfer(void) {
+    struct Proc *p = test_caught_proc(/*linux_pheno=*/false);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    for (u32 i = 0; i < 300; i++) wh_buf()->out[i] = (u8)(i * 7u + (i >> 8) + 1u);
+    g_wv.p  = p;
+    g_wv.n  = 0;
+    g_wv.va = test_user_pages(p, 8u * PAGE_SIZE);
+    for (u32 i = 0; i < WV_NOTES; i++) g_wv.r[i] = -7777;
+    hidx_t rd = -1, wr = -1;
+    g_wv.h    = (hidx_t)sys_waterhole_for_proc(p, 2ull * PAGE_SIZE, 0);
+    g_wv.ro   = handle_dup(p, g_wv.h, RIGHT_READ);
+    bool made = g_wv.va != 0 && g_wv.h >= 0 && g_wv.ro >= 0 &&
+                sys_pipe_for_proc(p, &rd, &wr) == 0;
+    g_wv.pipe = rd;
+    // A file opened for its name alone.
+    struct Spoor *c = made ? spoor_alloc(&g_wv_dev) : NULL;
+    if (c) c->flag |= CWALKONLY;
+    g_wv.path = c ? handle_alloc(p, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, c) : -1;
+    made = made && g_wv.path >= 0;
+    struct test_caught_leg leg = test_caught_run(made ? p : NULL, wv_legs, NULL, NULL, NULL, false);
+    test_caught_proc_free(p, &leg);
+
+    const s64 *r = g_wv.r;
+    TEST_ASSERT(made && leg.joined && g_wv.in, "a file, a pipe, and pages with two vectors");
+    TEST_EXPECT_EQ(r[0], 300ll, "a write of three buffers at a position, one of them empty");
+    TEST_EXPECT_EQ(r[1], 300ll, "a read of two there");
+    TEST_EXPECT_EQ(r[2], 1ll, "each byte in its place");
+    TEST_EXPECT_EQ(r[3], 0ll, "neither moved the file's own position");
+    TEST_EXPECT_EQ(r[4], 300ll, "a write without one");
+    TEST_EXPECT_EQ(r[5], 300ll, "goes on from there");
+    TEST_EXPECT_EQ(r[6], 0ll, "no buffers at all: 0");
+    TEST_EXPECT_EQ(r[7], (s64)-T_E_INVAL, "another flag");
+    TEST_EXPECT_EQ(r[8], (s64)-T_E_INVAL, "a position that the flags do not ask for");
+    TEST_EXPECT_EQ(r[9], (s64)-T_E_INVAL, "one below 0");
+    TEST_EXPECT_EQ(r[10], (s64)-T_E_INVAL, "lengths past what an answer can say");
+    TEST_EXPECT_EQ(r[11], (s64)-T_E_BADF, "a write through a read-only handle");
+    TEST_EXPECT_EQ(r[12], (s64)-T_E_BADF, "a file opened for its name alone");
+    TEST_EXPECT_EQ(r[13], -1ll, "a pipe has no positions, as SYS_PREAD says it");
+    TEST_EXPECT_EQ(r[14], -1ll, "nor has it for no bytes");
+    TEST_EXPECT_EQ(r[15], (s64)-T_E_FAULT, "an array outside the caller's half");
+    TEST_ASSERT(r[16] == 1 && r[17] == 7, "SYS_VECTOR_MAX entries are read to the last");
+    TEST_EXPECT_EQ(r[18], (s64)-T_E_INVAL, "and one more is too many");
+}
+
 void test_waterhole_size_is_set_once(void) {
     struct Proc *p = wh_proc(100), *kid = wh_proc(100);
     if (!p || !kid) { wh_drop(p); wh_drop(kid); TEST_ASSERT(false, "proc_alloc"); return; }
     s64    h     = sys_waterhole_for_proc(p, 0, 0);
     bool   none  = wh_held(p, 0);
-    s64    rd    = sys_pread_for_proc(p, (hidx_t)h, g_wh_in, 8, 0);
-    s64    wr    = sys_pwrite_for_proc(p, (hidx_t)h, g_wh_out, 8, 0);
+    s64    rd    = sys_pread_for_proc(p, (hidx_t)h, wh_buf()->in, 8, 0);
+    s64    wr    = sys_pwrite_for_proc(p, (hidx_t)h, wh_buf()->out, 8, 0);
     s64    map   = wh_map(p, (hidx_t)h, 0, PAGE_SIZE, WH_R);
     s64    big   = wh_size(p, (hidx_t)h, (u64)WATERHOLE_PAGES_MAX * PAGE_SIZE + 1);
     s64    over  = wh_size(p, (hidx_t)h, 101ull * PAGE_SIZE);
@@ -239,7 +360,7 @@ void test_waterhole_size_is_set_once(void) {
     s64  other   = wh_size(p, (hidx_t)h, 5001);
     s64  zero    = wh_size(p, (hidx_t)h, 0);
     bool two2    = wh_held(p, 2);
-    s64  full    = sys_pread_for_proc(p, ro, g_wh_in, sizeof(g_wh_in), 0);
+    s64  full    = sys_pread_for_proc(p, ro, wh_buf()->in, sizeof(wh_buf()->in), 0);
     // Both numbers joined one ring when it got its size.
     (void)handle_close(p, (hidx_t)h);
     bool one     = wh_held(p, 2);

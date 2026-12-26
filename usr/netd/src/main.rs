@@ -13,7 +13,8 @@
 // BAR-mapped virtqueues, ARP, UDP, and the DHCP client state machine) end-to-end
 // through smoltcp (net-2a). net-2b-1 made it a PERSISTENT service (the warden
 // leaves it running on READY, via `lifecycle = persistent`). net-2b-2 stood the
-// /net 9P server up: after the lease, netd posts /srv/net (9P-mode), then runs a
+// /net 9P server up: with the lease, or after a bounded wait for one that does not
+// come, netd posts /srv/net (9P-mode), then runs a
 // combined event loop that multiplexes the 9P server with the smoltcp stack;
 // joey mounts /srv/net at /net so the namespace inherits it. net-2c-1 grew the
 // static skeleton into the live TCP fid state machine (section 3.4):
@@ -43,7 +44,7 @@ use libdriver::driver::{run, Driver};
 use libdriver::resource::BoundResources;
 use libdriver::{DeviceId, Error};
 use libthyla_rs::io::Write;
-use libthyla_rs::time::{sleep, Duration, Instant};
+use libthyla_rs::time::Instant;
 use netdev::{VirtioNetPci, MAX_FRAME};
 
 mod ndb;
@@ -53,7 +54,7 @@ use smoltcp::iface::{Config, Interface, SocketSet};
 use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
 use smoltcp::socket::dhcpv4;
 use smoltcp::time::Instant as SmolInstant;
-use smoltcp::wire::{EthernetAddress, HardwareAddress, IpCidr};
+use smoltcp::wire::{EthernetAddress, HardwareAddress};
 
 /// Console-direct diagnostics (T_SYS_PUTS) -- visible regardless of fd wiring.
 macro_rules! say {
@@ -69,13 +70,6 @@ const VIRTIO_ID_NET: u16 = 1;
 
 /// The Ethernet L2 header length (smoltcp builds the full frame incl. header).
 const ETHERNET_HEADER: usize = 14;
-
-/// DHCP poll cadence + bound. A sleep-poll loop (not an IRQ-blocking wait): it
-/// cannot hang and is self-bounding, the right shape for a one-shot boot proof.
-/// slirp answers DISCOVER/REQUEST immediately and losslessly, so the exchange
-/// converges in a few polls; the bound (~5s) is the fail-closed backstop.
-const POLL_MS: u64 = 10;
-const MAX_POLLS: u32 = 500;
 
 // =============================================================================
 // smoltcp phy::Device over the virtio-net-pci NIC.
@@ -162,6 +156,99 @@ impl phy::TxToken for NicTxToken<'_> {
     }
 }
 
+/// Say what a lease changed, if it did.
+fn tell(delta: &server::DhcpDelta, base: &Instant) {
+    let t = base.elapsed().as_secs();
+    let dotted = |ip: &[u8; 4]| alloc::format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
+    let some = |ip: &Option<[u8; 4]>| ip.as_ref().map_or("none".into(), dotted);
+    match delta {
+        server::DhcpDelta::Renewed {
+            addr,
+            prefix,
+            gw,
+            dns,
+        } => say!(
+            "netd: DHCP lease t={}s addr={}/{} gw={} dns={}",
+            t,
+            dotted(addr),
+            prefix,
+            some(gw),
+            some(dns)
+        ),
+        server::DhcpDelta::Refused { addr, prefix } => say!(
+            "netd: DHCP lease REFUSED t={}s addr={}/{} -- not one machine's address; asking again",
+            t,
+            dotted(addr),
+            prefix
+        ),
+        server::DhcpDelta::Lost => {
+            say!("netd: DHCP lease LOST t={}s -- link down until re-lease", t)
+        }
+        server::DhcpDelta::None => {}
+    }
+}
+
+/// What the network beyond the card answers. Best effort, logged, never a boot gate.
+fn live_probes(net: &mut server::Net, device: &mut NicDevice) {
+    // net-3b: a best-effort UDP round-trip through the live /net/udp data
+    // path (a DNS query to slirp's resolver), bounded + logged, NEVER a boot
+    // gate -- slirp forwards DNS to the host resolver, so a response is
+    // environment-dependent. The deterministic /net/udp machinery proof is
+    // joey's probe; the deterministic UDP-via-9P round-trip E2E is owed to
+    // net-3d (the loopback interface).
+    match net.udp_dns_probe(device) {
+        server::DnsProbe::Ok { resp_len, ancount } => say!(
+            "netd: net-3b UDP round-trip OK (DNS resp {} bytes, ancount={})",
+            resp_len,
+            ancount
+        ),
+        server::DnsProbe::NoResponse => say!(
+            "netd: net-3b UDP round-trip best-effort: no DNS response (host resolver?) -- /net/udp machinery proven via joey"
+        ),
+        server::DnsProbe::MintFailed => say!("netd: net-3b UDP probe: udp_clone failed"),
+    }
+
+    // net-3c: a best-effort ICMP ping through the live /net/icmp data path
+    // (an echo request to slirp's gateway), bounded + logged, NEVER a boot
+    // gate -- whether slirp answers a guest echo internally is host-
+    // dependent. The deterministic /net/icmp machinery proof is joey's
+    // probe; the deterministic in-guest round-trip E2E is owed to net-3d
+    // (the loopback interface).
+    match net.icmp_ping_probe(device) {
+        server::PingProbe::Ok { reply_len } => say!(
+            "netd: net-3c ICMP round-trip OK (echo reply {} bytes from gateway)",
+            reply_len
+        ),
+        server::PingProbe::NoResponse => say!(
+            "netd: net-3c ICMP round-trip best-effort: no echo reply (slirp host-ping?) -- /net/icmp machinery proven via joey"
+        ),
+        server::PingProbe::MintFailed => say!("netd: net-3c ICMP probe: icmp_clone failed"),
+    }
+
+    // net-4b: a best-effort live A-record query through the shared resolver
+    // (the same dns socket /net/dns + cs->dns drive), bounded + logged, NEVER
+    // a boot gate -- slirp forwards DNS to the host resolver, so a response is
+    // environment-dependent (the net-3b/3c lesson). The deterministic proof of
+    // the /net/dns machinery is joey's numeric + ndb probe; the deterministic
+    // in-guest deferred-resolution E2E is owed to net-4d (a loopback resolver).
+    match net.dns_live_probe(device) {
+        server::DnsProbeResult::Ok(ip) => say!(
+            "netd: net-4b DNS live query OK ({} -> {}.{}.{}.{})",
+            "example.com",
+            ip[0],
+            ip[1],
+            ip[2],
+            ip[3]
+        ),
+        server::DnsProbeResult::NoResponse => say!(
+            "netd: net-4b DNS live query best-effort: no answer (host resolver?) -- /net/dns machinery proven via joey"
+        ),
+        server::DnsProbeResult::NoServer => {
+            say!("netd: net-4b DNS live query: no resolver in the lease")
+        }
+    }
+}
+
 // =============================================================================
 // The driver.
 // =============================================================================
@@ -215,7 +302,7 @@ impl Driver for NetD {
         // seed (the DHCP xid + TCP ISN source; from the kernel CSPRNG).
         let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
         // Without it whoever guesses them forges an answer, so netd does not run.
-        let mut seed = [0u8; 8];
+        let mut seed = [0u8; 32];
         libthyla_rs::rand::fill_bytes(&mut seed).map_err(|e| {
             say!(
                 "netd: no random numbers ({:?}; needs caps = [\"csprng\"]) -- refusing",
@@ -223,150 +310,50 @@ impl Driver for NetD {
             );
             Error::Hardware
         })?;
-        config.random_seed = u64::from_le_bytes(seed);
+        config.random_seed = seed;
 
         // smoltcp's clock: a monotonic millisecond count off a base Instant.
         let base = Instant::now();
         let now = |base: &Instant| SmolInstant::from_millis(base.elapsed().as_millis() as i64);
 
-        let mut iface = Interface::new(config, &mut device, now(&base));
+        let iface = Interface::new(config, &mut device, now(&base));
         let mut sockets = SocketSet::new(Vec::new());
         let dhcp = dhcpv4::Socket::new();
         let dhcp_handle = sockets.add(dhcp);
 
-        // Bring-up: poll the stack until the DHCP client leases an address. A
-        // bounded sleep-poll loop (not an IRQ wait) -- it cannot hang, the right
-        // shape for a boot bring-up. slirp answers immediately, so it converges in
-        // a few polls; the bound (~5s) is the fail-closed backstop.
-        let mut leased = false;
         // The live interface-config snapshot (net-4c): mac + mtu are fixed NIC
         // facts known now; the address / gateway / resolver are filled from the
-        // lease below. It seeds the /net/dns socket (ifc.dns, net-4b) and backs
-        // the read-only /net/ipifc/0 + /net/ndb views.
+        // lease (Net::poll_dhcp). It seeds the /net/dns socket (ifc.dns, net-4b) and
+        // backs the read-only /net/ipifc/0 + /net/ndb views.
         let mut ifc = server::IfConfig::empty();
         ifc.mac = mac;
         ifc.mtu = MAX_FRAME - ETHERNET_HEADER;
-        for _ in 0..MAX_POLLS {
-            let ts = now(&base);
-            iface.poll(ts, &mut device, &mut sockets);
 
-            let event = sockets.get_mut::<dhcpv4::Socket>(dhcp_handle).poll();
-            if let Some(dhcpv4::Event::Configured(cfg)) = event
-                .filter(|e| matches!(e, dhcpv4::Event::Configured(c) if server::is_ours(c.address)))
-            {
-                iface.update_ip_addrs(|addrs| {
-                    addrs.clear();
-                    let _ = addrs.push(IpCidr::Ipv4(cfg.address));
-                });
-                let router = cfg.router.filter(|r| server::is_host(r.octets()));
-                if let Some(router) = router {
-                    let _ = iface.routes_mut().add_default_ipv4_route(router);
-                }
-                // Fold the lease into the ipifc/ndb snapshot (the dynamic path):
-                // address/mask/gateway + the primary resolver, read live, never
-                // stale (NET-DESIGN section 6, the DHCP-into-config path).
-                ifc.addr = cfg.address.address().octets();
-                ifc.prefix = cfg.address.prefix_len();
-                ifc.gw = router.map(|r| r.octets());
-                ifc.dns = cfg.dns_servers.first().map(|d| d.octets());
-                ifc.up = true;
-                ifc.dynamic = true;
-                // The IP MTU is the L2 frame minus the Ethernet header.
-                say!(
-                    "netd: DHCP lease addr={} router={:?} dns={} ip-mtu={}",
-                    cfg.address,
-                    cfg.router,
-                    cfg.dns_servers.len(),
-                    MAX_FRAME - ETHERNET_HEADER
-                );
-                leased = true;
-                break;
-            }
-
-            let _ = sleep(Duration::from_millis(POLL_MS));
-        }
-
-        if !leased {
-            say!(
-                "netd: FAIL -- no DHCP lease after {} polls (~{}s)",
-                MAX_POLLS,
-                MAX_POLLS as u64 * POLL_MS / 1000
-            );
-            return Err(Error::Hardware);
-        }
-
-        say!("netd: PASS -- smoltcp brought the link up via the PCI NIC (DHCP)");
-
-        // Build the connection table around the now-configured stack (it takes
-        // ownership of iface + sockets). The DHCP socket stays in the set and
-        // keeps its lease alive at L3, but the resident loop does NOT re-drain
-        // the dhcp Configured event, so the iface address AND the `ifc` snapshot
-        // are both pinned at THIS bring-up lease -- they stay coherent (a DHCP
-        // renewal re-application is a v1.x seam). `ifc` carries the lease into
-        // the ipifc/ndb views and seeds the resolver socket.
+        // The connection table takes ownership of iface + sockets. The DHCP socket
+        // stays in the set and keeps its lease alive.
         let mut net = server::Net::new(iface, sockets, base, ifc, Some(dhcp_handle));
+
+        // Bring-up. slirp answers immediately, so it converges in a few polls. A link
+        // whose server is slow, silent or wrong is no reason to have no /net: loopback
+        // and an address set by hand work without it.
+        let leased = net.first_lease(&mut device, |d| tell(d, &base));
+        if leased {
+            say!("netd: PASS -- smoltcp brought the link up via the PCI NIC (DHCP)");
+        } else {
+            say!(
+                "netd: no DHCP lease in {}s -- serving without an address until one comes",
+                server::FIRST_LEASE_MS / 1000
+            );
+        }
+
         // net-8a: stand up the resident loopback interface (127.0.0.1/8 on its own
         // Loopback device + socket set), so an in-guest client dialing 127.x reaches
         // an in-guest server over the REAL /net path. Serviced by net.poll alongside
         // the NIC; a dial/announce to 127.x routes the connection's socket to it.
         net.enable_loopback();
 
-        // net-3b: a best-effort UDP round-trip through the live /net/udp data
-        // path (a DNS query to slirp's resolver), bounded + logged, NEVER a boot
-        // gate -- slirp forwards DNS to the host resolver, so a response is
-        // environment-dependent. The deterministic /net/udp machinery proof is
-        // joey's probe; the deterministic UDP-via-9P round-trip E2E is owed to
-        // net-3d (the loopback interface).
-        match net.udp_dns_probe(&mut device) {
-            server::DnsProbe::Ok { resp_len, ancount } => say!(
-                "netd: net-3b UDP round-trip OK (DNS resp {} bytes, ancount={})",
-                resp_len,
-                ancount
-            ),
-            server::DnsProbe::NoResponse => say!(
-                "netd: net-3b UDP round-trip best-effort: no DNS response (host resolver?) -- /net/udp machinery proven via joey"
-            ),
-            server::DnsProbe::MintFailed => say!("netd: net-3b UDP probe: udp_clone failed"),
-        }
-
-        // net-3c: a best-effort ICMP ping through the live /net/icmp data path
-        // (an echo request to slirp's gateway), bounded + logged, NEVER a boot
-        // gate -- whether slirp answers a guest echo internally is host-
-        // dependent. The deterministic /net/icmp machinery proof is joey's
-        // probe; the deterministic in-guest round-trip E2E is owed to net-3d
-        // (the loopback interface).
-        match net.icmp_ping_probe(&mut device) {
-            server::PingProbe::Ok { reply_len } => say!(
-                "netd: net-3c ICMP round-trip OK (echo reply {} bytes from gateway)",
-                reply_len
-            ),
-            server::PingProbe::NoResponse => say!(
-                "netd: net-3c ICMP round-trip best-effort: no echo reply (slirp host-ping?) -- /net/icmp machinery proven via joey"
-            ),
-            server::PingProbe::MintFailed => say!("netd: net-3c ICMP probe: icmp_clone failed"),
-        }
-
-        // net-4b: a best-effort live A-record query through the shared resolver
-        // (the same dns socket /net/dns + cs->dns drive), bounded + logged, NEVER
-        // a boot gate -- slirp forwards DNS to the host resolver, so a response is
-        // environment-dependent (the net-3b/3c lesson). The deterministic proof of
-        // the /net/dns machinery is joey's numeric + ndb probe; the deterministic
-        // in-guest deferred-resolution E2E is owed to net-4d (a loopback resolver).
-        match net.dns_live_probe(&mut device) {
-            server::DnsProbeResult::Ok(ip) => say!(
-                "netd: net-4b DNS live query OK ({} -> {}.{}.{}.{})",
-                "example.com",
-                ip[0],
-                ip[1],
-                ip[2],
-                ip[3]
-            ),
-            server::DnsProbeResult::NoResponse => say!(
-                "netd: net-4b DNS live query best-effort: no answer (host resolver?) -- /net/dns machinery proven via joey"
-            ),
-            server::DnsProbeResult::NoServer => {
-                say!("netd: net-4b DNS live query: no resolver in the lease")
-            }
+        if leased {
+            live_probes(&mut net, &mut device);
         }
 
         // net-3d: the DETERMINISTIC in-guest loopback E2E -- three round-trips
@@ -389,8 +376,8 @@ impl Driver for NetD {
         // net-8a: the RESIDENT loopback interface proof -- the dual-stack the live
         // netd runs (NOT the isolated single-stack lo of net-3d). The primary
         // "NIC" is 10.0.0.1 (no 127 route), so the 127.x announce/connect MUST
-        // migrate to the resident lo stack to round-trip -- proving ensure_lo_stack
-        // + the dual-poll + clean teardown. No host coupling -> ASSERTED.
+        // migrate to the resident lo stack to round-trip -- proving that move,
+        // the dual-poll and the clean teardown. No host coupling -> ASSERTED.
         let rlo = server::resident_lo_selftest(base);
         if rlo == "PASS" {
             say!("netd: net-8a resident lo E2E PASS (127.x migrate + accept + close-drain + slot reuse + Weft detach + no-leak)");
@@ -527,31 +514,10 @@ impl Driver for NetD {
 
             // Drain + re-apply the DHCP lease event each tick. smoltcp drives the
             // renew/rebind exchange inside net.poll, but the resulting
-            // Configured/Deconfigured EVENTS are delivered only via this poll(), and
-            // the bring-up apply ran once -- so a real DHCP server's lease expiry
-            // (vs slirp's silent auto-renew) would otherwise never reach the live
-            // iface address/route/resolver. A delta is rare; log it.
-            match net.poll_dhcp() {
-                server::DhcpDelta::Renewed {
-                    addr,
-                    prefix,
-                    dns_changed,
-                } => say!(
-                    "netd: DHCP lease re-applied t={}s addr={}.{}.{}.{}/{} dns_changed={}",
-                    base.elapsed().as_secs(),
-                    addr[0],
-                    addr[1],
-                    addr[2],
-                    addr[3],
-                    prefix,
-                    dns_changed
-                ),
-                server::DhcpDelta::Lost => say!(
-                    "netd: DHCP lease LOST t={}s -- link down until re-lease",
-                    base.elapsed().as_secs()
-                ),
-                server::DhcpDelta::None => {}
-            }
+            // Configured/Deconfigured EVENTS are delivered only via this poll(), so a
+            // real DHCP server's lease expiry (vs slirp's silent auto-renew) would
+            // otherwise never reach the live iface address/route/resolver.
+            tell(&net.poll_dhcp(), &base);
 
             clients.answer(&mut net);
             if clients.wait(&mut net) {

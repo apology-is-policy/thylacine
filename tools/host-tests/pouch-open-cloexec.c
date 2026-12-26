@@ -13,7 +13,6 @@
 #define O_TMPFILE (020000000 | O_DIRECTORY)
 #endif
 #define hidden
-#define POUCH_SOCK_TAG 0x40000000
 #define SYS_close 57
 #define SYS_lseek 62
 #define SYS_thyla_handle_flags_set 130
@@ -21,7 +20,6 @@
 static long nums[8], x0s[8], x1s[8];
 static int calls, failures, checks, fstat_calls;
 static long r_open, r_create, r_set;
-static void *pouch_sock_resolve(int fd) { (void)fd; return 0; }
 static long sys(long n, long a, long b) {
  if (calls < 8) { nums[calls] = n; x0s[calls] = a; x1s[calls] = b; }
  calls++;

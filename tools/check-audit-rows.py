@@ -33,6 +33,7 @@ printed first.
 --self-test plants each fault and its control.
 """
 
+import functools
 import re
 import subprocess
 import sys
@@ -45,6 +46,7 @@ SEPARATOR = re.compile(r"^\|[\s:|-]+$")
 TRAILER = re.compile(r"^Audit-row-(dropped|one-side):\s*(.+?)\s*$", re.M)
 
 
+@functools.lru_cache(maxsize=None)    # nobody changes a table that is read
 def rows(text):
     """First cell -> the tuple of every row line carrying it, header rows excluded."""
     lines = text.split("\n")
@@ -95,6 +97,7 @@ def git(*args):
                           text=True, check=True).stdout
 
 
+@functools.lru_cache(maxsize=None)    # merges in a row share their commits
 def table_at(rev):
     try:
         return rows(git("show", f"{rev}:{TABLE}"))

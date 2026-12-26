@@ -21,27 +21,18 @@
 
 extern crate alloc;
 
-use alloc::string::String;
 use alloc::vec::Vec;
 
 #[global_allocator]
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
 use libthyla_rs::env;
-use libthyla_rs::io::Write;
+use libthyla_rs::io;
 use libthyla_rs::{
-    t_close, t_open, t_putstr, t_read, t_write, T_OREAD, T_OWRITE, T_WALK_OPEN_FROM_ROOT,
+    eprintln, t_close, t_open, t_read, t_write, T_OREAD, T_OWRITE, T_WALK_OPEN_FROM_ROOT,
 };
 
 const NOC_CTL: &[u8] = b"/srv/nocturne-ctl";
-
-/// Write to fd 1 (the shell captures this) and the console, so the tool is
-/// legible whether run from a pts tile or the bare UART.
-fn say(s: &str) {
-    let mut out = libthyla_rs::io::stdout();
-    let _ = out.write_all(s.as_bytes());
-    let _ = t_putstr(s);
-}
 
 /// Connect to the sink-authority post: a fresh per-client server connection, so
 /// nocturned resolves US as the peer (not a mount's SYSTEM owner).
@@ -53,19 +44,17 @@ fn connect() -> i64 {
 fn show(root: i64) -> i64 {
     let vol = unsafe { t_open(root, b"volume".as_ptr(), 6, T_OREAD) };
     if vol < 0 {
-        say("nocturne-vol: cannot open volume\n");
+        eprintln!("nocturne-vol: cannot open volume");
         return 1;
     }
     let mut buf = [0u8; 128];
     let n = unsafe { t_read(vol, buf.as_mut_ptr(), buf.len()) };
     let _ = unsafe { t_close(vol) };
     if n <= 0 {
-        say("nocturne-vol: empty volume read\n");
+        eprintln!("nocturne-vol: empty volume read");
         return 1;
     }
-    if let Ok(s) = core::str::from_utf8(&buf[..n as usize]) {
-        say(s);
-    }
+    io::out(&buf[..n as usize]);
     0
 }
 
@@ -73,7 +62,7 @@ fn show(root: i64) -> i64 {
 pub extern "C" fn rs_main() -> i64 {
     let root = connect();
     if root < 0 {
-        say("nocturne-vol: /srv/nocturne-ctl unreachable (no audio device?)\n");
+        eprintln!("nocturne-vol: /srv/nocturne-ctl unreachable (no audio device?)");
         return 1;
     }
 
@@ -100,7 +89,7 @@ pub extern "C" fn rs_main() -> i64 {
     let vol = unsafe { t_open(root, b"volume".as_ptr(), 6, T_OWRITE) };
     if vol < 0 {
         // The mode admits the open; a rejection here is the walk, not the gate.
-        say("nocturne-vol: cannot open volume for write\n");
+        eprintln!("nocturne-vol: cannot open volume for write");
         let _ = unsafe { t_close(root) };
         return 1;
     }
@@ -110,11 +99,10 @@ pub extern "C" fn rs_main() -> i64 {
     if n < 0 {
         // The 6.8 gate refused (EPERM) or the grammar was invalid (EINVAL); the
         // errno is not surfaced through the byte fd, so name both possibilities.
-        let mut msg = String::from(
-            "nocturne-vol: refused -- need the audio-graph clearance or the console session, ",
+        eprintln!(
+            "nocturne-vol: refused -- need the audio-graph clearance or the console session, \
+             or the request was not `audio|mix <0..100> [<r>]`"
         );
-        msg.push_str("or the request was not `audio|mix <0..100> [<r>]`\n");
-        say(&msg);
         let _ = unsafe { t_close(root) };
         return 1;
     }
