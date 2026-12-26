@@ -735,6 +735,17 @@ int handle_dup_to_checked(struct Proc *p, hidx_t old, hidx_t new_h, bool cloexec
 // -T_E_ACCES.
 int handle_move_to(struct Proc *p, hidx_t old, hidx_t new_h, bool cloexec);
 
+// Which file a caller means, as SYS_FSTAT tells it.
+struct file_ident { u64 devno; u64 qid_path; };
+
+// The two calls above for a caller that says what it replaces: with `new_h` free, or
+// naming anything but `want`, the answer is -T_E_STALE and nothing has changed. The look
+// and the replacement are one hold of the table lock, so no thread of the Proc can come
+// between them (operator vote 234). It is the FILE that is compared, not the open of it,
+// and only a Spoor is one.
+int handle_replace_expected(struct Proc *p, hidx_t old, hidx_t new_h, bool cloexec,
+                            bool move, const struct file_ident *want);
+
 // #151: read / write a slot's close-on-exec flag. Returns 0 or 1 (get) and 0
 // (set) on success; -1 if h is out of range or names a free slot.
 //
