@@ -47,6 +47,7 @@ is machinery in service of it.
 | `pts_tty_signal(server, id, class)` | the server's **sole** signal authority; returns the affected count |
 | `pts_tty_acquire(p, cn, qid)` | the POSIX controlling-terminal acquisition |
 | `pts_tty_set_fg` / `get_fg` | `tcsetpgrp` / `tcgetpgrp` |
+| `pts_tty_set_fg_if(p, cn, qid, pgid, expected)` | the same while `expected` is in front, else `-T_E_BUSY` with nothing changed; 0 expects nothing, and is `pts_tty_set_fg` |
 | `pts_tty_may_set_fg(p, cn, qid)` | what `set_fg` would answer about the terminal, with nothing changed: a spawn asks it before a child exists |
 | `pts_tty_seat_fg_locked(cn, qid, sid, pgid, wakes)` | the seat for a child just linked, under [[lock-proc-table]]; a terminal that has ended or that `sid` no longer controls is left alone |
 | `pts_tty_cont(p, cn, qid, pgid)` | the shell's `fg`/`bg` resume |
@@ -389,6 +390,13 @@ Tapestry must separately enforce graphical focus and one matching request.
 
 ACQUIRE, SET_FG and CONT are refused to a confined Proc in the syscall front, before the
 cores here are asked ([[dec-2026-12-22-b4-same-file-again]]).
+
+**A hand-over can name the group it expects** (vote 7 of 2026-12-26, PTY-DESIGN 4.3). A shell that looked who is in front and
+then seated its own group could take the terminal from an outer shell that a `^Z` had just given it back to. The comparison
+is made in the hold of `g_pts_lock` that seats, last, so a caller that may not seat a group is refused for that and learns
+nothing of who is in front. The expected group is compared as a number: it can have ended, and is then still the one in
+front. A refusal leaves the epoch and wakes nobody. `pts.tty_set_get_fg_matrix` has each answer; `pts.tty_groups_word` the
+word that carries both, and `spawn_job.the_tail` sends it through the call itself.
 
 Every successful ACQUIRE/SET_FG, including redundant seating, advances the
 foreground epoch and clears acknowledgement. Changing a nominated subject's

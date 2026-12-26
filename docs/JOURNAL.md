@@ -55,6 +55,37 @@ Branch corona/account-watch, on corona/exit-memory. Opus 5.6. The operator's fif
 **State.** Source checkers green, the three mirrors of the records agree byte for byte, `cargo check` of libthyla-rs passes. NOT RUN: any boot, and the thirteen faults that are written. Halcyon does not use it yet.
 
 ---
+
+## 2026-12-26 (corona, 09:00Z-09:05Z): a terminal taken only from the group one expects
+
+Same branch, a commit of its own. Opus 5.6. The operator's seventh answer of 2026-12-26 (S29-502): one more optional form of the terminal's hand-over, for ut first; the present form stays.
+
+**Where it goes.** `SYS_TTY_SET_FG` took its group as one signed 32-bit number, so every word with something in its upper half was refused already. The group that must be in front goes there. A third argument would have been the easier read, but callers of the present form leave whatever they had in that register. The comparison is in the hold of `g_pts_lock` that seats, and comes last: who may not seat a group is told that, and not who is in front.
+
+**The leaving half needed it as much as the taking half.** The entry spoke of a shell that starts. A shell that leaves looks too, then writes the terminal's mode, which goes to ptyfs, and then seats the group it found: a whole round trip between the look and the step, where the taking half had a few instructions. Both use the new form now. A shell that takes the terminal back from its job does not: the job may have handed it to a group that has ended since, and no number the shell knows is then in front.
+
+**A checker stopped the first version:** two plain narrowings of a raw argument (check-arg-width). The halves go through `sys_s32_arg` now, as the whole word did.
+
+**State.** 20 source checkers green, `cargo check` of ut passes. The kernel's tests cover each answer, the word, and the word through the call (`spawn_job.the_tail`); six faults are written. NOT RUN: any boot. No test on the device reaches a refusal in ut, whose moment is a call to ptyfs.
+
+---
+
+## 2026-12-26 (corona, 08:38Z-08:50Z): Ctrl-D, and where one goes that nobody reads
+
+Branch corona/tty-eof, on 06ca538ae, in a worktree of its own. Opus 5.6. The operator said yes on 2026-12-26 (S29-490): the end-of-input key in line mode of the terminals and of the kernel console, PTY-DESIGN first; raw readers go on getting it as a key.
+
+**The reading was the easy half.** Plan 9's `consread` sends the line it has at a ^D, without the ^D, and N_TTY and the BSDs do as much. In both of our line disciplines the end takes one place in the ring, beside the bytes, so a held-down key stays bounded, `poll` sees it, and a full ring refuses it with its line as it refuses a newline. One detail is Linux's: a read whose buffer ends exactly where the text does takes the end too, or the next read would find an end that nobody typed.
+
+**The hard half is a ^D that nobody reads.** `sleep 30`, a ^D out of habit, ^C. A ^C leaves committed lines in the ring, and next comes the shell's raw prompt, where ^D is the key that ends the session: the key typed at `sleep` would have logged its user out. The systems differ here. Linux gives a raw reader a NUL in its place, which a line editor ignores; the BSDs give it the ^D, and the shell ends. Here the end goes with line mode: the mode write that clears ICANON takes unread ends out of the ring and leaves the text.
+
+**And that rule broke a promise in the console.** Vote 73's side queue holds serial bytes that the ring had no room for, and only the reader moves them on, which is sound because a queue with something in it meant a ring with something in it. A mode write that empties the ring makes no reader run. It now moves the queue itself, in the same lock hold. The test for it fills the ring with ends and puts two keys behind them.
+
+**Evidence.** ptyfs's own selftest was built for this machine (libthyla-rs has a mode for that, in which every system call answers ENOSYS): green, and ten planted faults red, each at a leg about it, eight at the new ones. The console has four new tests and nine faults, compiled only so far. `jc-probe` has a leg with a real shell and `cat`, and the Pouch probe reads a ^D through POSIX. None of these three has run in a guest yet. `pty.tla` and `pty_read.tla` are unchanged: both have one entry a key or line, and an end is one.
+
+**Found on the way:** the dossier of Pouch's seam still said that a terminal read runs past its line, which had been cured on 2026-11-05.
+
+---
+
 ## 2026-12-26 (corona, 08:22Z-08:32Z): a dead program gives its memory back
 
 Branch corona/exit-memory, on eeb767788. Opus 5.6. **Compiled by syntax only: not booted, and the model's new step has not been through TLC.**

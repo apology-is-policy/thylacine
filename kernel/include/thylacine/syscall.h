@@ -1975,8 +1975,10 @@ enum {
     // SYS_TTY_SET_FG(fd, pgid) -> 0 / -T_E_ACCES / -T_E_INVAL / -T_E_NOENT
     //   (POSIX tcsetpgrp). The caller must be in the pts's controlling
     //   session, and pgid must name a group with an ALIVE member in that
-    //   session.
-    SYS_TTY_SET_FG = 96,   // arg: fd (x0), pgid (x1)
+    //   session. With a group in x1's high half (TTY_SET_FG_IF) it is seated
+    //   only while that one has the terminal, else -T_E_BUSY with nothing
+    //   changed (docs/PTY-DESIGN.md 4.3).
+    SYS_TTY_SET_FG = 96,   // arg: fd (x0), pgid | expected << 32 (x1)
 
     // SYS_TTY_GET_FG(fd) -> fg_pgid (0 = none seated) / -T_E_ACCES /
     //   -T_E_INVAL / -T_E_NOENT (POSIX tcgetpgrp). A MASTER-side fd reads
@@ -3202,6 +3204,9 @@ _Static_assert(__builtin_offsetof(struct t_jit_region, exec_va) == 8,   "t_jit_r
 // it before returning, so the bound is on that per-call work: 1 MiB is 256
 // pages, far above any thunk and far below the budget.
 #define JIT_SEALED_MAX  (1u * 1024u * 1024u)
+
+// SYS_TTY_SET_FG's second word where the caller names the group it expects in front.
+#define TTY_SET_FG_IF(pgid, expected)  (((u64)(u32)(expected) << 32) | (u32)(pgid))
 
 // SYS_PTY_REGISTER ops.
 #define PTY_REG_MINT   0u
@@ -4933,6 +4938,7 @@ s64 sys_stat_for_proc(struct Proc *p, const char *path, u64 path_len,
                       u32 stalk_flags, struct t_stat *out_k);
 s64 sys_thread_spawn_for_test(u64 entry_va, u64 sp_va, u64 arg_va, u64 tls_va, u64 ptid_va);
 s64 sys_tty_fd_op_for_proc(struct Proc *p, u64 fd_raw, u64 op_num, u64 arg);
+bool sys_tty_groups_word(u64 word, u32 *pgid, u32 *expected);
 s64 sys_tty_signal_for_proc(struct Proc *p, u64 pts_id, u64 sig_class);
 int sys_unmount_for_proc(struct Proc *p, struct Spoor *mountpoint);
 s64 sys_walk_create_kname_for_proc(struct Proc *p, u64 parent_fd_raw,

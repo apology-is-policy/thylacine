@@ -480,14 +480,16 @@ void test_spawn_job_a_terminal(void) { sj_run(sj_terminals); }
 // The record's tail, with a terminal that a handle names.
 // =============================================================================
 
-static s64 sj_call(u64 nr, u64 a) {
+static s64 sj_call2(u64 nr, u64 a, u64 b) {
     struct exception_context x;
     for (int i = 0; i < 31; i++) x.regs[i] = 0;
     x.regs[0] = a;
+    x.regs[1] = b;
     x.regs[8] = nr;
     TEST_SYSCALL_DISPATCH(&x);
     return (s64)x.regs[0];
 }
+static s64 sj_call(u64 nr, u64 a) { return sj_call2(nr, a, 0); }
 // Writes the record and `n` words of tails so that the record starts at `at`.
 static s64 sj_record(u64 at, u64 name, u32 ext, const u64 *tails, u32 n) {
     struct sys_spawn_args a = { .name_va = name, .name_len = 10, .ext_flags = ext,
@@ -587,6 +589,12 @@ static void sj_tail(void *arg) {
     t[0] = sj_two(0, FG);
     int a = (int)sj_record(at, name, J, t, 2);
     SJ_CHECK(sj_in(a, (u32)a, sid) && pts_tty_get_fg(self, cn, SJ_MASTER) == a, "a new group, and the terminal");
+    SJ_CHECK(sj_call2(SYS_TTY_SET_FG, (u32)fd, TTY_SET_FG_IF(sid, sid)) == -T_E_BUSY &&
+                 pts_tty_get_fg(self, cn, SJ_MASTER) == a, "which a call that expects another in front leaves there");
+    SJ_CHECK(sj_call2(SYS_TTY_SET_FG, (u32)fd, TTY_SET_FG_IF(sid, a)) == 0 &&
+                 pts_tty_get_fg(self, cn, SJ_MASTER) == sid, "and one that expects it takes");
+    SJ_CHECK(sj_call2(SYS_TTY_SET_FG, (u32)fd, (u32)a) == 0 &&
+                 pts_tty_get_fg(self, cn, SJ_MASTER) == a, "a call that expects nothing gives it back");
     t[0] = sj_two(SJ_NOBODY, SPAWN_JOB_MINT_IF_GONE); t[1] = 0;
     int b = (int)sj_record(at, name, J, t, 2);
     SJ_CHECK(sj_in(b, (u32)b, sid) && pts_tty_get_fg(self, cn, SJ_MASTER) == a, "its own group, without it");

@@ -391,8 +391,9 @@ impl Repl {
             }
             self.lend_terminal();
             if let Some(group) = jc.found_pgid {
+                // The mode went to a server, and this shell can have lost the terminal since.
                 // SAFETY: the SYS_TTY_SET_FG wrapper on fd 0, the shell's terminal.
-                let _ = unsafe { libthyla_rs::t_tty_set_fg(0, group) };
+                let _ = unsafe { libthyla_rs::t_tty_set_fg_if(0, group as u32, jc.own_pgid as u32) };
             }
         }
     }
@@ -490,11 +491,10 @@ impl Repl {
         // this shell was started by. Its parent has the terminal then, and must not lose it to a
         // shell that nobody waits for. The group in front is the one this shell was started in, or
         // its own where it leads that one: a job's first program, and the terminal's first shell.
-        // SAFETY: the SYS_TTY_GET_FG wrapper on fd 0, the shell's terminal.
-        let front = unsafe { libthyla_rs::t_tty_get_fg(0) };
-        if front != found_pgid.unwrap_or(own_pgid) as i64
-            || unsafe { libthyla_rs::t_tty_set_fg(0, own_pgid) } < 0
-        {
+        // The kernel compares and seats in one step.
+        let expected = found_pgid.unwrap_or(own_pgid);
+        // SAFETY: the SYS_TTY_SET_FG wrapper on fd 0, the shell's terminal.
+        if unsafe { libthyla_rs::t_tty_set_fg_if(0, own_pgid as u32, expected as u32) } < 0 {
             t_putstr("ut: pts session: tty_set_fg failed\n");
             // SAFETY: closes the fd opened above, which nobody else has.
             let _ = unsafe { libthyla_rs::t_close(ctl) };

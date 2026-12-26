@@ -122,7 +122,7 @@ static void cbr_consumer_entry(void) {
 // its SLEEPING assert, and cons.poll_deferred_wake (registered later) then
 // failed "buffered data: POLLIN not ready on re-sample" in the SAME boot -- one
 // leak, two red tests.
-static const char *cons_blocking_read_dance(struct Thread *consumer) {
+static const char *cons_blocking_read_dance(struct Thread *consumer, u8 key, long want) {
     // SMP (#20/#28 spin-until): ready() may place the consumer on a PEER CPU, so
     // ONE sched() does not guarantee it has both run AND completed its park --
     // the observed failure had ran == 1 (it ran) with state != SLEEPING (not yet
@@ -133,25 +133,26 @@ static const char *cons_blocking_read_dance(struct Thread *consumer) {
     if (g_cbr_ran != 1)                     return "consumer ran + parked in devcons_read";
     if (consumer->state != THREAD_SLEEPING) return "consumer SLEEPING inside devcons_read";
 
-    // Producer: feed one byte. cons_rx_input enqueues it + wakeup()s the data
+    // Producer: feed one key. cons_rx_input enqueues it + wakeup()s the data
     // Rendez. The invariant is NO LOST WAKEUP -- i.e. no longer SLEEPING. Do not
     // pin RUNNABLE exactly: a peer CPU may already have dispatched it to RUNNING,
     // which is a scheduling transient, not a correctness difference (#28's
     // relax-to-the-real-invariant rule).
-    cons_rx_input((u8)'q', false);
+    cons_rx_input(key, false);
     if (consumer->state == THREAD_SLEEPING)
         return "consumer still SLEEPING after cons_rx_input (lost wakeup)";
 
-    // Consumer resumes inside devcons_read, drains 'q', returns 1, parks.
+    // Consumer resumes inside devcons_read, drains the key, returns, parks.
     { int spins = 0; while (g_cbr_ran < 2 && spins++ < 100000) sched(); }
     if (g_cbr_ran != 2)                 return "consumer resumed post-wake";
-    if (g_cbr_ret != 1L)                return "devcons_read returned exactly 1 byte";
-    if ((long)g_cbr_byte != (long)'q')  return "the woken read returned 'q'";
+    if (g_cbr_ret != want)              return "devcons_read returned what the key gives";
+    if (g_cbr_byte != (want > 0 ? (int)key : -1)) return "the woken read returned the key";
     return NULL;
 }
 
-void test_cons_blocking_read_wakeup(void) {
+static void cons_blocking_read(u32 mode, u8 key, long want) {
     cons_test_reset();
+    cons_test_set_termios(mode);
     g_cbr_ran = 0; g_cbr_ret = -1; g_cbr_byte = -1; g_cbr_exited = false;
     TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty at test entry");
 
@@ -159,20 +160,29 @@ void test_cons_blocking_read_wakeup(void) {
     TEST_ASSERT(consumer != NULL, "thread_create(consumer)");
     ready(consumer);
 
-    const char *err = cons_blocking_read_dance(consumer);
+    const char *err = cons_blocking_read_dance(consumer, key, want);
 
     // Release BEFORE joining: test_kthread_join_free spins UNBOUNDED on the
     // terminal-park flag, so joining a consumer still parked in devcons_read
     // would hang the boot. A byte unblocks it; the read's outcome no longer
     // matters (the verdict is already latched in `err`), and cons_test_reset
     // clears whatever is left in the ring.
-    if (g_cbr_ran < 2) cons_rx_input((u8)'z', false);
+    if (g_cbr_ran < 2) { cons_test_set_termios(CONS_TERMIOS_DEFAULT); cons_rx_input((u8)'z', false); }
     bool joined = test_kthread_join_free(consumer, &g_cbr_exited);
     cons_test_reset();
     if (!joined) return;
 
     TEST_ASSERT(err == NULL, err ? err : "cons_blocking_read_dance");
     TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty after consumer freed");
+}
+
+void test_cons_blocking_read_wakeup(void) {
+    cons_blocking_read(CONS_TERMIOS_DEFAULT, (u8)'q', 1L);
+}
+
+// ^D on an empty line ends the read of a sleeper, with nothing.
+void test_cons_eof_wakes_a_reader(void) {
+    cons_blocking_read(CONS_ICANON, CONS_EOF, 0L);
 }
 
 void test_cons_ring_fill_drain(void) {
@@ -295,6 +305,140 @@ void test_cons_read_ends_at_its_line(void) {
     TEST_EXPECT_EQ(tail_n, 2L, "the rest of that line stays for the next read");
     TEST_ASSERT(tail[0] == 'c' && tail[1] == '\n', "and it is c + NL");
     TEST_EXPECT_EQ(whole_n, 3L, "a raw read does not stop at a newline");
+}
+
+// cons_drain, or -1 where it would sleep.
+static long cons_try_drain(u8 *buf, long n) {
+    return cons_test_rx_count() > 0u ? cons_drain(buf, n) : -1;
+}
+
+// ^D in line mode (PTY-DESIGN 5): it hands over what is typed without itself, and on
+// an empty line the read returns 0, once. The end goes with the bytes before it, also
+// when they have filled the buffer. It is not echoed. Raw, it is a key.
+void test_cons_eof_ends_a_read(void) {
+    static u8 text[8], exact[8], part[8], next[8], echo[32], raw[8], old[8];
+    cons_test_reset();
+    sched();
+    cons_test_set_termios(CONS_ICANON | CONS_ECHO);
+    cons_test_echo_capture(true);
+
+    (void)cons_rx_input(CONS_EOF, false);
+    bool ready  = (cons_poll(POLLIN, NULL) & POLLIN) != 0;
+    cons_feed_text("k\n");                             // so that a read which goes on does not sleep
+    long alone  = cons_try_drain(text, (long)sizeof(text));
+    long after  = cons_try_drain(text, (long)sizeof(text));
+    cons_feed_text("ab\004c\n");
+    long text_n = cons_try_drain(text, (long)sizeof(text));
+    long next_n = cons_try_drain(next, (long)sizeof(next));
+    cons_feed_text("ab\004");
+    long exact_n = cons_try_drain(exact, 2);
+    u32  exact_left = cons_test_rx_count();
+    cons_feed_text("abc\004");
+    long part_n = cons_try_drain(part, 2);
+    long rest_n = cons_try_drain(&part[2], 1);
+    u32  part_left = cons_test_rx_count();
+    u32  echo_n = cons_test_echo_captured(echo, sizeof(echo));
+
+    cons_test_set_termios(0u);
+    (void)cons_rx_input(CONS_EOF, false);
+    long raw_n = cons_try_drain(raw, (long)sizeof(raw));
+    (void)cons_rx_input(CONS_EOF, false);
+    cons_test_set_termios(CONS_ICANON);                // typed as a key, and it stays one
+    (void)cons_rx_input((u8)'\n', false);
+    long old_n = cons_try_drain(old, (long)sizeof(old));
+    cons_settle_mgr();
+
+    TEST_ASSERT(ready, "an end of input alone makes the console readable");
+    TEST_EXPECT_EQ(alone, 0L, "the read at it returns 0");
+    TEST_EXPECT_EQ(after, 2L, "once: the next read has the next line");
+    TEST_EXPECT_EQ(text_n, 2L, "a read ends at ^D without it");
+    TEST_ASSERT(text[0] == 'a' && text[1] == 'b', "and has what was typed before it");
+    TEST_EXPECT_EQ(next_n, 2L, "the next line is the next read's");
+    TEST_ASSERT(next[0] == 'c' && next[1] == '\n', "and it is c + NL");
+    TEST_EXPECT_EQ(exact_n, 2L, "a buffer as long as the text is filled");
+    TEST_EXPECT_EQ((long)exact_left, 0L, "and the end went with it: no end that nobody typed");
+    TEST_EXPECT_EQ(part_n, 2L, "a shorter read leaves the rest");
+    TEST_EXPECT_EQ(rest_n, 1L, "which the next one takes");
+    TEST_EXPECT_EQ((long)part_left, 0L, "with the end");
+    TEST_EXPECT_EQ((long)echo_n, 11L, "the echo has the text and the newlines, no ^D");
+    TEST_EXPECT_EQ(raw_n, 1L, "raw, ^D is a key");
+    TEST_ASSERT(raw[0] == CONS_EOF, "and arrives as one");
+    TEST_EXPECT_EQ(old_n, 2L, "a ^D typed raw does not become an end by the mode");
+    TEST_ASSERT(old[0] == CONS_EOF && old[1] == '\n', "but is the byte that was typed");
+}
+
+// An end of input that nobody has read goes with line mode: the shell's raw prompt
+// comes next, and there ^D ends the session. The text stays. What waited in the side
+// queue behind a ring of ends reaches the reader, though no reader made the room.
+void test_cons_eof_goes_with_line_mode(void) {
+    static u8 kept[16], moved[8];
+    cons_test_reset();
+    sched();
+    cons_test_set_termios(CONS_ICANON);
+    cons_feed_text("x\n\004ab\004\004cd");
+    u32  held   = cons_test_rx_count();
+    long rc     = cons_set_mode_cmd("-icanon", 7, true);
+    u32  left   = cons_test_rx_count();
+    long kept_n = cons_try_drain(kept, (long)sizeof(kept));
+
+    cons_test_set_termios(CONS_ICANON);
+    (void)cons_rx_input(CONS_EOF, false);
+    cons_test_set_termios(0u);
+    short none = cons_poll(POLLIN, NULL);
+
+    cons_test_set_termios(CONS_ICANON);
+    u32 ends = 0u;
+    while (cons_test_side_count() == 0u && ends < 4096u) { cons_rx_receive(CONS_EOF, false); ends++; }
+    cons_rx_receive((u8)'z', false);
+    u32  waiting = cons_test_side_count();
+    long rc2     = cons_set_mode_cmd("-icanon", 7, true);
+    u32  woke    = cons_test_rx_count();
+    long moved_n = cons_try_drain(moved, (long)sizeof(moved));
+    u32  behind  = cons_test_side_count() + cons_test_rx_count();
+    cons_settle_mgr();
+
+    TEST_EXPECT_EQ((long)held, 7L, "two lines' text and three ends, before the write");
+    TEST_EXPECT_EQ(rc, 7L, "consctl -icanon accepted");
+    TEST_EXPECT_EQ((long)left, 6L, "the ends are gone and the pending text is there");
+    TEST_EXPECT_EQ(kept_n, 6L, "a raw read takes all of it");
+    TEST_ASSERT(kept[0] == 'x' && kept[1] == '\n' && kept[2] == 'a' && kept[3] == 'b'
+                && kept[4] == 'c' && kept[5] == 'd', "in the order it was typed");
+    TEST_ASSERT((none & POLLIN) == 0, "an end alone leaves nothing to read");
+    TEST_EXPECT_EQ((long)waiting, 2L, "premise: a full ring of ends, and two keys behind it");
+    TEST_EXPECT_EQ(rc2, 7L, "consctl -icanon accepted again");
+    TEST_ASSERT(woke > 0u, "the emptied ring took a key from the queue: a reader can wake");
+    TEST_ASSERT(moved_n >= 1L, "and it reads");
+    TEST_EXPECT_EQ(moved_n + (long)behind, 2L, "neither key is lost");
+}
+
+// A ^D whose line does not fit is refused as a newline is: whole, and it changes nothing.
+void test_cons_eof_refused_whole(void) {
+    static u8 fill[600], line[8];
+    u32 bp_raw = 0, bp0 = 0, bp1 = 0, dl = 0, dr = 0;
+    cons_test_reset();
+    sched();
+    cons_test_set_termios(0u);
+    u32 filled = 0u;
+    while (filled < 4096u && cons_rx_input((u8)'.', false)) filled++;
+    cons_test_set_termios(CONS_ICANON);
+    cons_feed_text("ab");
+    cons_rx_counters(&bp_raw, &bp0, &dl, &dr);
+    bool refused = !cons_rx_input(CONS_EOF, false);
+    cons_rx_counters(&bp_raw, &bp1, &dl, &dr);
+    u32  pending = cons_test_line_len();
+    long fill_n  = cons_try_drain(fill, (long)sizeof(fill));
+    bool taken   = cons_rx_input(CONS_EOF, false);
+    long line_n  = cons_try_drain(line, (long)sizeof(line));
+    cons_settle_mgr();
+
+    TEST_ASSERT(filled > 0u && filled < 4096u, "premise: the ring is full");
+    TEST_ASSERT(refused, "a full ring refuses the ^D");
+    TEST_EXPECT_EQ((long)(bp1 - bp0), 1L, "counted as back-pressure, not as a drop");
+    TEST_EXPECT_EQ((long)pending, 2L, "the line stays assembled");
+    TEST_EXPECT_EQ(fill_n, (long)filled, "the reader makes room");
+    TEST_ASSERT(taken, "offered again, it is taken");
+    TEST_EXPECT_EQ(line_n, 2L, "with its line");
+    TEST_ASSERT(line[0] == 'a' && line[1] == 'b', "which is ab");
 }
 
 // A control byte in a canonical line echoes as ^X and erases as two columns. A tab

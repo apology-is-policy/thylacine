@@ -185,6 +185,10 @@ s64 pts_tty_acquire(struct Proc *p, struct SrvConn *cn, u64 qid);
 // unbound (cn, qid).
 s64 pts_tty_set_fg(struct Proc *p, struct SrvConn *cn, u64 qid, u32 pgid);
 
+// The same, but only while `expected` is the foreground group: -T_E_BUSY else, asked last
+// and in the hold that seats, with nothing changed. 0 expects nothing.
+s64 pts_tty_set_fg_if(struct Proc *p, struct SrvConn *cn, u64 qid, u32 pgid, u32 expected);
+
 // tcsetpgrp for a child that does not exist yet (SPAWN_EXT_JOB): may_set_fg answers what
 // set_fg would, but for the group, and changes nothing; seat_fg_locked does it.
 s64 pts_tty_may_set_fg(struct Proc *p, const struct SrvConn *cn, u64 qid);

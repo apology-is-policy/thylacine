@@ -4442,6 +4442,17 @@ s64 sys_tty_signal_for_proc(struct Proc *p, u64 pts_id, u64 sig_class) {
     return pts_tty_signal(p, pts_id, (u32)sig_class);
 }
 
+// SYS_TTY_SET_FG's second word: the group to seat, and above it the one that must be in
+// front for that, or 0.
+VISIBLE_IF_KERNEL_TESTS
+bool sys_tty_groups_word(u64 word, u32 *pgid, u32 *expected) {
+    s32 to = 0, from = 0;
+    if (!sys_s32_arg(word & 0xffffffffull, &to) || !sys_s32_arg(word >> 32, &from) || to == 0) return false;
+    *pgid     = (u32)to;
+    *expected = (u32)from;
+    return true;
+}
+
 VISIBLE_IF_KERNEL_TESTS
 s64 sys_tty_fd_op_for_proc(struct Proc *p, u64 fd_raw, u64 op_num, u64 arg) {
     if (!p) return -T_E_INVAL;
@@ -4455,12 +4466,15 @@ s64 sys_tty_fd_op_for_proc(struct Proc *p, u64 fd_raw, u64 op_num, u64 arg) {
     if (r == 0) {
         switch (op_num) {
         case SYS_TTY_ACQUIRE: r = pts_tty_acquire(p, cn, qid);            break;
-        case SYS_TTY_SET_FG:
+        case SYS_TTY_SET_FG: {
+            u32 pgid, expected;
+            r = sys_tty_groups_word(arg, &pgid, &expected)
+              ? pts_tty_set_fg_if(p, cn, qid, pgid, expected) : -T_E_INVAL;
+            break;
+        }
         case SYS_TTY_CONT: {
             s32 pgid = 0;
-            if (!sys_s32_arg(arg, &pgid))      r = -T_E_INVAL;
-            else if (op_num == SYS_TTY_SET_FG) r = pts_tty_set_fg(p, cn, qid, (u32)pgid);
-            else                               r = pts_tty_cont(p, cn, qid, (u32)pgid);
+            r = sys_s32_arg(arg, &pgid) ? pts_tty_cont(p, cn, qid, (u32)pgid) : -T_E_INVAL;
             break;
         }
         default:              r = pts_tty_get_fg(p, cn, qid);             break;

@@ -530,6 +530,29 @@ void test_pts_tty_set_get_fg_matrix(void) {
     TEST_EXPECT_EQ(pts_tty_get_fg(leader, cn, 999), -T_E_NOENT,
         "an unbound qid misses");
 
+    // With the group that must be in front for it: the member's is.
+    struct Proc *next = proc_alloc();
+    TEST_ASSERT(next != NULL, "proc_alloc next");
+    next->sid  = (u32)leader->pid;
+    next->pgid = (u32)next->pid;
+    proc_test_link(next);
+    const u32 front = (u32)member->pid, to = (u32)next->pid;
+    TEST_EXPECT_EQ(pts_tty_set_fg_if(leader, cn, 401, to, to), -T_E_BUSY,
+        "a group is not seated over one that was not expected");
+    TEST_EXPECT_EQ(pts_tty_get_fg(leader, cn, 401), (s64)front, "which stays in front");
+    TEST_EXPECT_EQ(pts_tty_set_fg_if(outsider, cn, 401, (u32)outsider->pid, to), -T_E_ACCES,
+        "who may not seat one is not told who is in front");
+    TEST_EXPECT_EQ(pts_tty_set_fg_if(leader, cn, 401, 7777u, to), -T_E_ACCES,
+        "nor is a group that has ended seated or answered for");
+    TEST_EXPECT_EQ(pts_tty_set_fg_if(leader, cn, 401, to, front), 0, "it is seated over the one that was");
+    TEST_EXPECT_EQ(pts_tty_get_fg(leader, cn, 401), (s64)to, "and is in front");
+    TEST_EXPECT_EQ(pts_tty_set_fg_if(leader, cn, 401, front, front), -T_E_BUSY,
+        "the same question a second time finds another in front");
+    pts_drop_linked(next);
+    TEST_EXPECT_EQ(pts_tty_set_fg_if(leader, cn, 401, front, to), 0,
+        "a group that has ended can be expected");
+    TEST_EXPECT_EQ(pts_tty_set_fg_if(leader, cn, 401, front, 0), 0, "and nothing need be");
+
     // A pts nobody controls: seating fg rejects (no controlling session).
     s64 id2 = pts_mint(srv, cn, 410);
     TEST_ASSERT(id2 > 0, "mint 2");
@@ -544,6 +567,27 @@ void test_pts_tty_set_get_fg_matrix(void) {
     pts_drop_linked(outsider);
     pts_drop_proc(leader);
     pts_drop_proc(srv);
+}
+
+// The word of SYS_TTY_SET_FG: a group, and above it the one expected in front.
+void test_pts_tty_groups_word(void) {
+    static const struct { u64 word; u32 pgid, expected; bool ok; } row[] = {
+        { 41ull,                       41u, 0u,  true },
+        { 0x7fffffffull,               0x7fffffffu, 0u, true },
+        { TTY_SET_FG_IF(41u, 57u),     41u, 57u, true },
+        { TTY_SET_FG_IF(41u, 0x7fffffffu), 41u, 0x7fffffffu, true },
+        { 0ull,                        0u,  0u,  false },
+        { TTY_SET_FG_IF(0u, 57u),      0u,  0u,  false },
+        { 0x80000000ull,               0u,  0u,  false },
+        { (u64)-41ll,                  0u,  0u,  false },
+        { TTY_SET_FG_IF(41u, 0x80000000u), 0u, 0u, false },
+    };
+    for (size_t i = 0; i < sizeof(row) / sizeof(row[0]); i++) {
+        u32 pgid = 0, expected = 0;
+        TEST_ASSERT(sys_tty_groups_word(row[i].word, &pgid, &expected) == row[i].ok,
+            "each half is a positive 32-bit number, and the upper may be absent");
+        TEST_ASSERT(pgid == row[i].pgid && expected == row[i].expected, "the group is the lower half");
+    }
 }
 
 // ---------------------------------------------------------------------------

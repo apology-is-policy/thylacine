@@ -611,7 +611,9 @@ Same as Ctrl-C but with `snare:stop`. The shell suspends the foreground job (rec
 
 ### 10.4 Ctrl-D
 
-Line discipline returns EOF on the input fd. If the input buffer is empty, the shell treats this as a request to exit. If the buffer has content, EOF is ignored (or, optionally, signals end-of-input to a command reading via `read`).
+At the prompt the line editor reads keys raw and gets ^D as one: on an empty line it ends the session, and on any other it deletes the character under the cursor.
+
+A command in front has the terminal in line mode, and there ^D is the line discipline's (PTY-DESIGN 5, "Ctrl-D ends the input"): it hands over what is typed so far, and on an empty line the command's read returns 0. `cat` ends so. A ^D that the command never read does not reach the next prompt.
 
 ### 10.5 Background jobs
 
@@ -667,7 +669,9 @@ sketch above, toward the bash standard the shell emulates):
   since the last prompt. One stopped element of a pipeline makes the job stopped,
   since the others wait for it, and ends a `wait` for all of them.
 - **A nested shell** gives the terminal back, as it leaves, to the group that had
-  it: its own is then empty, and every reader would be in the background.
+  it: its own is then empty, and every reader would be in the background. It takes
+  the terminal only from the group it was started in and gives back only what is
+  still its own, each in one step (`docs/PTY-DESIGN.md` 4.3).
 - **`wait` ends at a stop** (2026-12-25): the job cannot finish until this shell
   continues it. `$status` is 128 + the signal, for `wait` with no argument too, so
   that 0 means that every job has finished. bash answers 0 there.

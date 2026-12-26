@@ -71,6 +71,18 @@ what they read. If the reader leaves before they have sent all of it, they print
 `the connection broke off`, with the same status, when the other side resets the
 connection. What it had sent before is still printed.
 
+### End the input of a command
+
+A command that reads the terminal, such as `cat` without a file, goes on reading
+until its input ends. Press Ctrl-D on an empty line to end it. After text on the
+line, Ctrl-D gives the command that text without a newline, and a second Ctrl-D
+ends the input.
+
+At the prompt of `ut`, Ctrl-D on an empty line ends the shell. A Ctrl-D typed while
+a command runs that does not read it is dropped and does not reach the prompt.
+
+Full-screen programs receive Ctrl-D as a key.
+
 ### Stop a job and continue it
 
 Press Ctrl-Z to stop the program in the foreground. `ut` prints the job's number

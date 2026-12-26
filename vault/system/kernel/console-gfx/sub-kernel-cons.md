@@ -20,7 +20,7 @@ design:
   - "docs/TAPESTRY.md section 18.7 (the renderer drain/feed)"
   - "docs/LIFE-SUPPORT.md LS-8"
 created: 2026-08-02
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Graphical attention and serial posture
 
@@ -179,6 +179,15 @@ the ring for whoever reads after it, and a read shorter than the line leaves the
 rest. A raw read takes what is there. A control byte in a canonical line echoes
 as `^X`, as N_TTY's ECHOCTL does, and erases as two columns; a tab echoes as
 itself, raw echo is unchanged, and the line holds the byte itself.
+
+**Ctrl-D ends the input, in line mode** (PTY-DESIGN 5, operator vote 2026-12-26). It
+delivers the line typed so far without itself, unechoed, and on an empty line a read
+returns 0, once. The ring's entries are 16 bits wide for it: a byte, or
+`CONS_RING_END`, which takes one place, counts for `poll`, and is refused with its
+line like a newline that does not fit. The read that takes the last byte before an
+end takes the end too, also when its buffer is just full. A consctl write that clears
+ICANON takes unread ends out of the ring (`cons_leave_line_mode_locked`): the raw
+reader is a shell's prompt, where ^D is the key that ends the session.
 
 **Echo-off is a hard guarantee**: when the flag is clear, no input byte reaches
 console output on *any* path — not the raw path, not the canonical path, and
@@ -380,7 +389,9 @@ drops the newest byte and counts it (`rx_drop_side`); a signalled Ctrl-C there
 takes the newest entry's place, the displaced byte counted. Since only a refusal
 starts the queue and both refusing arms need the ring more than half full, a
 non-empty queue implies a non-empty ring once the reader has moved, so poll's
-`count > 0` and the reader's sleep cannot strand a queued byte.
+`count > 0` and the reader's sleep cannot strand a queued byte. The mode write that
+takes ends out of the ring can empty it with no reader due, so it moves the queue in
+the same lock hold.
 
 Two properties make the refusal honest rather than a narrower drop:
 
@@ -676,7 +687,8 @@ gave up.
   must never be reachable from the crash path, and the claim must stay **raw** —
   a counted variant reintroduces main#244 exactly.
 - **A non-empty side queue means a non-empty ring once the reader has moved.**
-  Anything new that takes bytes out of the ring must move the queue after it,
+  Anything that takes entries out of the ring must move the queue after it (the
+  reader does, and the mode write that takes the ends of input),
   and anything that discards the ring (as BEGIN does) must discard the queue in
   the same lock hold, or a queued byte is stranded or outlives the SAK.
 - **The window-size post stays iff-changed.**
