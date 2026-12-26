@@ -1,6 +1,6 @@
-From b7718e5e6465c34b1e3c4a903ec24e1d571af174 Mon Sep 17 00:00:00 2001
+From 3cfcc3bce35e11a52d61cdb34dde1e0f3da4a3be Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Sat, 26 Dec 2026 07:18:13 +0100
+Date: Sat, 26 Dec 2026 07:45:44 +0100
 Subject: [PATCH 09/12] thylacine: B-5 the port's options and its platform
  files
 
@@ -22,14 +22,45 @@ can be looked at before there is a device.
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
 ---
- Source/WTF/wtf/PlatformThylacine.cmake |  47 ++++++++++
- Source/WTF/wtf/PlatformUse.h           |   2 +-
- Source/cmake/OptionsThylacine.cmake    | 114 +++++++++++++++++++++++++
- Source/cmake/WebKitCommon.cmake        |   1 +
- 4 files changed, 163 insertions(+), 1 deletion(-)
+ .../Preferences/UnifiedWebPreferences.yaml    |   8 +-
+ Source/WTF/wtf/PlatformThylacine.cmake        |  47 +++++++
+ Source/WTF/wtf/PlatformUse.h                  |   2 +-
+ Source/cmake/OptionsThylacine.cmake           | 118 ++++++++++++++++++
+ Source/cmake/WebKitCommon.cmake               |   1 +
+ 5 files changed, 171 insertions(+), 5 deletions(-)
  create mode 100644 Source/WTF/wtf/PlatformThylacine.cmake
  create mode 100644 Source/cmake/OptionsThylacine.cmake
 
+diff --git a/Source/WTF/Scripts/Preferences/UnifiedWebPreferences.yaml b/Source/WTF/Scripts/Preferences/UnifiedWebPreferences.yaml
+index f0e43a5faf..21c3ed4939 100644
+--- a/Source/WTF/Scripts/Preferences/UnifiedWebPreferences.yaml
++++ b/Source/WTF/Scripts/Preferences/UnifiedWebPreferences.yaml
+@@ -6351,10 +6351,10 @@ OffscreenCanvasEnabled:
+       "PLATFORM(COCOA)": true
+       default: false
+     WebKit:
+-      "PLATFORM(COCOA) || PLATFORM(GTK) || PLATFORM(WPE)": true
++      "PLATFORM(COCOA) || PLATFORM(GTK) || PLATFORM(WPE) || PLATFORM(THYLACINE)": true
+       default: false
+     WebCore:
+-      "PLATFORM(COCOA) || PLATFORM(GTK) || PLATFORM(WPE)": true
++      "PLATFORM(COCOA) || PLATFORM(GTK) || PLATFORM(WPE) || PLATFORM(THYLACINE)": true
+       default: false
+ 
+ OffscreenCanvasInWorkersEnabled:
+@@ -6369,10 +6369,10 @@ OffscreenCanvasInWorkersEnabled:
+       "PLATFORM(COCOA)": true
+       default: false
+     WebKit:
+-      "PLATFORM(COCOA) || PLATFORM(GTK) || PLATFORM(WPE)": true
++      "PLATFORM(COCOA) || PLATFORM(GTK) || PLATFORM(WPE) || PLATFORM(THYLACINE)": true
+       default: false
+     WebCore:
+-      "PLATFORM(COCOA) || PLATFORM(GTK) || PLATFORM(WPE)": true
++      "PLATFORM(COCOA) || PLATFORM(GTK) || PLATFORM(WPE) || PLATFORM(THYLACINE)": true
+       default: false
+ 
+ OpenPseudoClassEnabled:
 diff --git a/Source/WTF/wtf/PlatformThylacine.cmake b/Source/WTF/wtf/PlatformThylacine.cmake
 new file mode 100644
 index 0000000000..18cf27c5a5
@@ -98,10 +129,10 @@ index 0c16afbd6f..73d0e8244e 100644
  
 diff --git a/Source/cmake/OptionsThylacine.cmake b/Source/cmake/OptionsThylacine.cmake
 new file mode 100644
-index 0000000000..690054b8c7
+index 0000000000..21f139cfed
 --- /dev/null
 +++ b/Source/cmake/OptionsThylacine.cmake
-@@ -0,0 +1,114 @@
+@@ -0,0 +1,118 @@
 +# The Thylacine port: WebKit2 over curl, OpenSSL, Skia on the CPU, FreeType, HarfBuzz and fontconfig, static, for aarch64-thylacine (Pouch).
 +set(PORT Thylacine)
 +
@@ -141,6 +172,8 @@ index 0000000000..690054b8c7
 +    endif ()
 +    find_package(WebP REQUIRED COMPONENTS demux)
 +    find_package(ZLIB 1.2.11 REQUIRED)
++    # Skia and WebCore include these two by their system names and link them as files. Each library has a root of its own here.
++    include_directories(SYSTEM ${EGL_INCLUDE_DIRS} ${Fontconfig_INCLUDE_DIR})
 +endif ()
 +
 +WEBKIT_OPTION_BEGIN()
@@ -165,6 +198,8 @@ index 0000000000..690054b8c7
 +WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_VARIATION_FONTS PRIVATE ON)
 +WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_MATHML PRIVATE ON)
 +WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_CONTEXT_MENUS PRIVATE ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_OFFSCREEN_CANVAS PRIVATE ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_OFFSCREEN_CANVAS_IN_WORKERS PRIVATE ON)
 +
 +# Nothing serves these yet.
 +WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_REMOTE_INSPECTOR PRIVATE OFF)

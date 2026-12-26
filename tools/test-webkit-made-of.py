@@ -7,18 +7,18 @@ record of each program that it goes into, and the bake has to refuse the program
 change nothing; a recipe that is gone ends it; every bash on this machine has to say the same; and a jsc that fits is taken with
 neither the compiler nor WebKit's source on the machine.
 """
-import glob, os, queue, re, shutil, subprocess, sys, tempfile
+import glob, hashlib, os, queue, re, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = open(os.path.join(ROOT, "tools/build.sh")).read()
-LINES = ["webkit", "port", "pouch", "compiler", "libraries", "recipes"]
+LINES = ["webkit", "port", "pouch", "compiler", "libraries", "recipes", "arguments"]
 # Of the C library's own source some files are enough: the sum is over what is there.
 READ = ["usr/ports/*/patches/*", "usr/ports/webkit/nogl/*.py", "usr/ports/webkit/tests/*.html", "usr/ports/webkit/sunspider-run.js",
         "usr/lib/thylajit/*", "usr/lib/pouch/*", "usr/lib/pouch/patches/*", "usr/lib/pouch/compiler-rt/*", "usr/lib/libt/include/thyla/*",
         "third_party/musl/include/*.h", "third_party/compiler-rt/builtins/int_*", "third_party/mesa-gl-headers/KHR/*", "third_party/zlib/*",
         "cmake/Toolchain-*.cmake", "cmake/Platform/*", "tools/pouch-clang", "tools/pouch-ld", "tools/build-manifest.toml"]
-FUNCTIONS = ["files_sum", "webkit_made_of", "webkit_staged", "webkit_stage_fits", "stage_jsc_runner", "build_jsc"]
+FUNCTIONS = ["files_sum", "recipe_text", "fork_llvm_base", "webkit_made_of", "webkit_staged", "webkit_stage_fits", "stage_jsc_runner", "build_jsc"]
 
 
 def function(text, name):
@@ -59,12 +59,20 @@ def main():
         os.makedirs(f"{stage}/sunspider")
         open(script_file, "w").write(BUILD)
         first = {}
+
+        def record(program, where=None):
+            """What build_jsc and build_webkit leave beside the program: this tree's record, and the program's own sum."""
+            sum_ = hashlib.sha256(open(f"{stage}/{program}", "rb").read()).hexdigest()
+            open(f"{stage}/{program}.made-of", "w").write(f"{first[program]}program {sum_}\n")
+
         for program in ("pagepaint", "jsc"):
             open(f"{stage}/{program}", "w").write("a program\n")
             r = run(tree, f"webkit_made_of {program}")
             first[program] = r.stdout
-            say(f"{program}: six lines, each with its sum", r.returncode == 0 and not r.stderr and [l.split()[0] for l in r.stdout.splitlines()] == LINES
-                and all(re.fullmatch(r"\w+ [0-9a-f]{40,64}", l) for l in r.stdout.splitlines()), (r.returncode, r.stdout, r.stderr))
+            say(f"{program}: seven lines, each with its sum", r.returncode == 0 and not r.stderr and [l.split()[0] for l in r.stdout.splitlines()] == LINES
+                and all(re.fullmatch(r"\w+ [0-9a-f]{40,64}|arguments none", l) for l in r.stdout.splitlines()), (r.returncode, r.stdout, r.stderr))
+            r = run(tree, f"webkit_made_of {program}", WEBKIT_CMAKE_ARGS="-DENABLE_JIT=OFF")
+            say(f"{program}: an option of the day is in it", r.stdout == first[program].replace("arguments none", "arguments -DENABLE_JIT=OFF"), r)
             for shell in sorted({os.path.realpath(p) for p in ("/bin/bash", "/opt/homebrew/bin/bash", "/usr/local/bin/bash") if os.path.exists(p)}):
                 say(f"{program}: the same in {shell}", run(tree, f"webkit_made_of {program}", shell).stdout == first[program])
         empty = subprocess.run(["shasum", "-a", "256", "/dev/null"], capture_output=True, text=True).stdout.split()[0]
@@ -79,6 +87,10 @@ def main():
         say("a jsc that says nothing is not baked when it cannot be built", r.returncode == 1 and "take" in r.stderr and "ledger" not in r.stdout, r)
         for program in first:
             open(f"{stage}/{program}.made-of", "w").write(first[program])
+        r = run(tree, "webkit_stage_fits")
+        say("an engine whose record names no program is refused", r.returncode == 1 and "program" in r.stderr, r)
+        for program in first:
+            record(program)
         r = run(tree, "webkit_stage_fits")
         pages = sorted(os.listdir(f"{stage}/tests")) if os.path.isdir(f"{stage}/tests") else []
         say("its own engine fits, and the stage holds this tree's pages", r.returncode == 0 and "page.html" in pages and "loop.html" in pages, (r, pages))
@@ -99,6 +111,15 @@ def main():
         r = run(tree, "build_jsc")
         say("a machine without the compiler goes without jsc", r.returncode == 0 and "skipping" in r.stdout and "REUSED" not in r.stdout, r)
         os.rename(f"{stage}/away", f"{stage}/jsc")
+
+        # Another program over it, and one that was cut off on its way here.
+        for name, new in (("another engine under its record", "another one\n"), ("half an engine", "a prog"), ("an engine of no length", "")):
+            open(f"{stage}/pagepaint", "w").write(new)
+            r = run(tree, "webkit_stage_fits")
+            say(f"{name} is refused", r.returncode == 1 and "STAGED" not in r.stdout and "< program" in r.stderr, r)
+        open(f"{stage}/pagepaint", "w").write("a program\n")
+        r = run(tree, "webkit_stage_fits")
+        say("its own fits again", r.returncode == 0, r)
 
         copies, pool, asked = queue.SimpleQueue(), ThreadPoolExecutor(4), []
         for n in range(4):
@@ -129,8 +150,8 @@ def main():
                 r = r.result()
                 record = r.stdout.split("\n\n")[0].splitlines()
                 other = [a.split()[0] for a, b in zip(first[program].splitlines(), record) if a != b]
-                ok = len(record) == len(LINES) and other == ([want] if want else []) and r.returncode == (1 if want else 0)
-                say(f"{name}: {program} {'is another' if want else 'fits'}", ok and (not want or (want in r.stderr and "something else" in r.stderr)),
+                ok = len(record) == len(LINES) and other == (want.split() if want else []) and r.returncode == (1 if want else 0)
+                say(f"{name}: {program} {'is another' if want else 'fits'}", ok and (not want or (want.split()[0] in r.stderr and "something else" in r.stderr)),
                     (r.returncode, other, r.stderr[-400:]))
 
         def one(where):
@@ -140,7 +161,7 @@ def main():
             return lambda t: t.replace(function(t, name), function(t, name).replace("{\n", "{\n" + new, 1))
 
         more = lambda t: t + "\n"
-        changed("another WebKit", "tools/build.sh", lambda t: re.sub(r'^WEBKIT_PIN="5', 'WEBKIT_PIN="6', t, flags=re.M), "webkit")
+        changed("another WebKit", "tools/build.sh", lambda t: re.sub(r'^WEBKIT_PIN="5', 'WEBKIT_PIN="6', t, flags=re.M), "webkit recipes")
         changed("a patch of the port", one("usr/ports/webkit/patches/*"), more, "port")
         changed("how a program asks for CAP_JIT", one("usr/lib/thylajit/*"), more, "port")
         changed("a patch of the C library", one("usr/lib/pouch/patches/*.patch"), more, "pouch")
@@ -157,15 +178,19 @@ def main():
         changed("a readme", "usr/lib/pouch/README.md", more, None)
         changed("an EGL of another kind", "usr/ports/webkit/nogl/mknogl.py", more, "libraries", "pagepaint")
         changed("another zlib", "third_party/zlib/inflate.c", more, "libraries", "pagepaint")
-        record = function(BUILD, "webkit_made_of")
-        arms = dict(re.findall(r"^        (jsc|pagepaint)\)(.*?);;$", record, re.S | re.M))
+        record_ = function(BUILD, "webkit_made_of")
+        arms = dict(re.findall(r"^        (jsc|pagepaint)\)(.*?);;$", record_, re.S | re.M))
         linked = {program: re.findall(r"\$([A-Z]+_SHA256)", arm) for program, arm in arms.items()}
         for pin in linked["pagepaint"]:
-            changed(f"another {pin[:-7]}", "tools/build.sh", lambda t: re.sub(rf'^{pin}="(.)', lambda m: f'{pin}="{(int(m[1], 16) + 1) % 16:x}', t, flags=re.M), "libraries",
+            changed(f"another {pin[:-7]}", "tools/build.sh", lambda t: re.sub(rf'^{pin}="(.)', lambda m: f'{pin}="{(int(m[1], 16) + 1) % 16:x}', t, flags=re.M), "libraries recipes",
                     None if pin in linked["jsc"] else "pagepaint")
         for lib in re.search(r"libs=\( (.*?) \)", arms["pagepaint"])[1].split():
             if os.path.isdir(f"{tree}/usr/ports/{lib}/patches"):
                 changed(f"a patch of {lib}", one(f"usr/ports/{lib}/patches/*"), more, "libraries", "pagepaint")
+        for setting in ("OPENSSL_OPTIONS", "OPENSSL_DEFINES", "CURL_OPTIONS", "FT_OPTIONS"):
+            changed(f"another word in {setting}", "tools/build.sh", lambda t: re.sub(rf"^{setting}=\( ", f"{setting}=( --other ", t, flags=re.M), "recipes", "pagepaint")
+        changed("the last word of a setting of several lines", "tools/build.sh", lambda t: re.sub(r"(?ms)^(CURL_OPTIONS=\(.*?)( \))$", r"\1 --other\2", t, count=1), "recipes", "pagepaint")
+        changed("a setting that none of them names", "tools/build.sh", lambda t: t.replace("\nTEST_LEVER_BINS=(", "\nTEST_LEVER_BINS=(other "), None)
         changed("curl configured another way", "tools/build.sh", recipe("build_curl", "    local other=1\n"), "recipes", "pagepaint")
         changed("ICU configured another way", "tools/build.sh", recipe("build_icu", "    local other=1\n"), "recipes")
         changed("the C library configured another way", "tools/build.sh", recipe("build_sysroot", "    local other=1\n"), "recipes")
@@ -193,18 +218,27 @@ def main():
         names = {"icu": "ICU", "libpng": "PNG", "libjpeg-turbo": "JPEG", "libwebp": "WEBP", "libxml2": "XML", "freetype": "FT", "harfbuzz": "HB",
                  "fontconfig": "FC", "sqlite": "SQLITE", "openssl": "OPENSSL", "libpsl": "PSL", "curl": "CURL", "nogl": "GLVND"}
         say("every library that is linked is compared", sorted(names) == sorted(libs) and sorted(linked["pagepaint"]) == sorted(f"{n}_SHA256" for n in names.values()), (libs, linked))
+        # Every setting at the top of the file that a recipe names is in the text that is compared.
+        names_ = re.findall(r"(?m)^([A-Z][A-Z0-9_]*)=", BUILD)
+        for program, arm in arms.items():
+            fns = re.search(r'fns="(build_machine .*?) \$fns"', record_)[1].split() + re.search(r'fns="(.*?)"', arm)[1].split()
+            code = "\n".join(l for f in fns for l in function(BUILD, f).splitlines() if not l.lstrip().startswith("#"))
+            read = {n for n in names_ if re.search(rf"\b{n}\b", code)}
+            r = run(tree, f"recipe_text {' '.join(fns)}")
+            there = set(re.findall(r"(?m)^([A-Z][A-Z0-9_]*)=", r.stdout))
+            say(f"{program}: every setting that its recipes name is compared", r.returncode == 0 and len(read) > 5 and read == there, sorted(read ^ there))
         # What a recipe runs of this file is a recipe too.
-        wanted = set(re.search(r'fns="(build_machine .*?) \$fns"', record)[1].split())
+        wanted = set(re.search(r'fns="(build_machine .*?) \$fns"', record_)[1].split())
         for program, arm in arms.items():
             mine = wanted | set(re.search(r'fns="(.*?)"', arm)[1].split())
             calls = {f for name in mine for line in function(BUILD, name).splitlines() if not line.lstrip().startswith("#")
-                     for f in re.findall(r"\b((?:build|cmake|meson)_[a-z_]+)\b", line) if f"\n{f}() {{\n" in BUILD}
+                     for f in re.findall(r"\b((?:build|cmake|meson|webkit_build)_[a-z_]+)\b", line) if f"\n{f}() {{\n" in BUILD}
             say(f"{program}: every recipe that a recipe runs is compared", calls <= mine | NOT_LINKED, sorted(calls - mine - NOT_LINKED))
         text = BUILD.replace("\nbuild_icu() {\n", "\nbuild_icu_now() {\n")
         assert text != BUILD
         open(script_file, "w").write(text)
         r = run(tree, "webkit_made_of jsc; echo went on")
-        say("a recipe that is gone ends it", r.returncode == 1 and "went on" not in r.stdout and "a recipe that jsc is made with" in r.stderr, r)
+        say("a recipe that is gone ends it", r.returncode == 1 and "went on" not in r.stdout and "a recipe of these is not in" in r.stderr, r)
     print(f"{red} red")
     sys.exit(1 if red else 0)
 

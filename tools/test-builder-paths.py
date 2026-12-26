@@ -79,7 +79,8 @@ class Bench:
         self.names = cut(sh, '\nHOME_REAL="', "\nrust_source_names() {")[:-len("rust_source_names() {")] + cut(sh, "\nrust_source_names() {", "\n}\n")
         self.look = cut(sh, "\nno_builder_paths() {", "\n}\n") + cut(sh, "\npeople_image() {", "\n}\n")
         self.ramfs = cut(sh, '\n    people_image ramfs "$ramfs_src"', "|| exit 1\n")
-        self.sysroot = cut(sh, "\nsysroot_is_stale() {", "\n}\n")
+        # What it is built from is test-build-inputs.py's question.
+        self.sysroot = cut(sh, "\nsysroot_is_stale() {", "\n}\n") + "sysroot_made_of() { echo made; }\n"
         self.sysroot_says = cut(sh, "\n    printf '%s\\n' \"${SOURCE_NAMES[", '.source-names"\n')
         ways = cut(sh, "\n    pool_put() {", "\n    }\n") + cut(sh, "\n    pool_write() {", "\n    }\n")
         place = cut(sh, '\n    local pool_files="', 'mkdir -p "$pool_files"\n').replace("local ", "")
@@ -267,6 +268,7 @@ def cases(files):
     def sysroot():
         """Made here, then asked of: by the same tree, by the same without links, with another name, and without its note."""
         body = ('sysroot=$BUILD_DIR/sysroot; mkdir -p "$sysroot/lib"; touch "$sysroot"/lib/lib{c,clang_rt.builtins,clang_rt.builtins_pic}.a\n'
+                'echo made > "$sysroot/.made-of"; mkdir -p "$REPO_ROOT/usr/lib/libt/include/thyla" "$sysroot/include/thyla"\n'
                 'export POUCH_CC=/none; ask() { if sysroot_is_stale; then echo "$1 stale"; else echo "$1 fresh"; fi; }\n'
                 + b.sysroot_says + 'touch "$sysroot/.complete"; ask same\nHOME=$HOME_REAL REPO_ROOT=$REPO_REAL\n' + b.names + "ask moved\n"
                 'SOURCE_NAMES[3]="${SOURCE_NAMES[3]}s"; ask renamed; ' + b.names + 'rm "${sysroot:?}/.source-names"; ask none')

@@ -1,6 +1,6 @@
-From ba77212bbd562f0752bece990929972a95842e44 Mon Sep 17 00:00:00 2001
+From 75af14f9baefddf63fc5fc79893da13e450f6a71 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Sat, 26 Dec 2026 07:18:15 +0100
+Date: Sat, 26 Dec 2026 07:45:46 +0100
 Subject: [PATCH 12/12] thylacine: B-5 pagepaint, a program that paints a page
  without a display
 
@@ -12,9 +12,9 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
 ---
  Tools/PagePaint/CMakeLists.txt |  13 ++
- Tools/PagePaint/pagepaint.cpp  | 214 +++++++++++++++++++++++++++++++++
+ Tools/PagePaint/pagepaint.cpp  | 229 +++++++++++++++++++++++++++++++++
  Tools/PlatformThylacine.cmake  |   3 +
- 3 files changed, 230 insertions(+)
+ 3 files changed, 245 insertions(+)
  create mode 100644 Tools/PagePaint/CMakeLists.txt
  create mode 100644 Tools/PagePaint/pagepaint.cpp
  create mode 100644 Tools/PlatformThylacine.cmake
@@ -40,10 +40,10 @@ index 0000000000..dd8075f726
 +set_target_properties(PagePaint PROPERTIES OUTPUT_NAME pagepaint)
 diff --git a/Tools/PagePaint/pagepaint.cpp b/Tools/PagePaint/pagepaint.cpp
 new file mode 100644
-index 0000000000..2d072c0150
+index 0000000000..e6e343a167
 --- /dev/null
 +++ b/Tools/PagePaint/pagepaint.cpp
-@@ -0,0 +1,214 @@
+@@ -0,0 +1,229 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -169,10 +169,20 @@ index 0000000000..2d072c0150
 +    end(*static_cast<Job*>(const_cast<void*>(info)), 1);
 +}
 +
-+void finished(WKPageRef page, WKNavigationRef, WKTypeRef, const void* info)
++// Paints the page once it is done. One that goes on after it was loaded ends its title with "..." for as long as it does.
++void paintWhenDone(void* info)
 +{
-+    printf("pagepaint: loaded, its title is \"%s\"\n", toText(adoptWK(WKPageCopyTitle(page)).get()).c_str());
-+    WKPageForceRepaint(page, const_cast<void*>(info), [](WKErrorRef error, void* context) {
++    auto page = WKViewGetPage(static_cast<Job*>(info)->view);
++    auto title = toText(adoptWK(WKPageCopyTitle(page)).get());
++    if (title.ends_with("...")) {
++        std::thread([info] {
++            std::this_thread::sleep_for(std::chrono::milliseconds(50));
++            WKRunLoopCallOnMainThread(paintWhenDone, info);
++        }).detach();
++        return;
++    }
++    printf("pagepaint: loaded, its title is \"%s\"\n", title.c_str());
++    WKPageForceRepaint(page, info, [](WKErrorRef error, void* context) {
 +        auto& job = *static_cast<Job*>(context);
 +        if (error) {
 +            printf("pagepaint: no repaint: %s\n", toText(adoptWK(WKErrorCopyLocalizedDescription(error)).get()).c_str());
@@ -180,6 +190,11 @@ index 0000000000..2d072c0150
 +        }
 +        paint(job);
 +    });
++}
++
++void finished(WKPageRef, WKNavigationRef, WKTypeRef, const void* info)
++{
++    paintWhenDone(const_cast<void*>(info));
 +}
 +
 +void webProcessEnded(WKPageRef, WKProcessTerminationReason reason, const void* info)

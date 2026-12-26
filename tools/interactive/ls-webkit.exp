@@ -28,12 +28,21 @@ if {![lc_pool_has PAGEPAINT]} {
 }
 lc_require_image {shell PAGEPAINT FCCONF FONTSANS}
 
-# A command, and the exit status it must have; with a title, the page must have it too.
-proc leg {tag cmd want what {title ""}} {
+# A command, and the exit status it must have; with a title, the page must have it too; with words, the program must say them.
+proc leg {tag cmd want what {title ""} {words ""}} {
     global lc_cmd_timeout timeout
     set up [string toupper $tag]
     set timeout $lc_cmd_timeout
     lc_send "$cmd; echo $tag-\$status | tr a-z A-Z"
+    if {$words ne ""} {
+        expect {
+            -ex $words        {}
+            -re "$up- (\[0-9\]+)\r" { lc_fail "$what: it ended with $expect_out(1,string) and did not say \"$words\"" }
+            -re {EXTINCTION:} { lc_extinction_fail "kernel extinction: $what" }
+            timeout           { lc_fail "timeout (${lc_cmd_timeout}s), not a word: $what" }
+            eof               { lc_fail "unexpected EOF: $what" }
+        }
+    }
     if {$title ne ""} {
         expect {
             -re {its title is "([^"\r\n]*)"\r} {
@@ -122,6 +131,7 @@ lc_send "echo '<!doctype html><title>blank</title>' > blank.html"
 leg blank "/webkit/pagepaint file:///tmp/lswebkit/blank.html blank.png 1024 768 90" 0 "a page with nothing on it"
 lassign [judged /tmp/lswebkit/blank.png $lc_repo/build/ls-ci-webkit-blank.png] rc said
 if {$rc == 0} { lc_fail "the judge took a blank page for the test's page: it can refuse nothing" }
+if {![regexp {\n1024 x 768, [1-9][0-9]* red\n} $said]} { lc_fail "the judge did not look at the blank page: [lindex [split $said "\n"] end-1]" }
 lc_pass "the judge refuses the blank page"
 
 leg reach "/webkit/pagepaint file:///webkit/tests/reach.html reach.png 1024 768 90" 0 "a page that wants a GPU" "reach: all"
@@ -159,7 +169,7 @@ set plain [loop interpreted "env JSC_useJIT=0 " $sum]
 if {$plain < 2 * $compiled} { lc_fail "with its compilers off the page's loop took $plain ms, and $compiled ms with them: they do not run" }
 lc_pass "the page's scripts are compiled ($compiled ms, interpreted $plain ms)"
 
-leg gone "/webkit/pagepaint file:///webkit/tests/not-there.html none.png 1024 768 90" 1 "a page that is not there"
+leg gone "/webkit/pagepaint file:///webkit/tests/not-there.html none.png 1024 768 90" 1 "a page that is not there" "" "pagepaint: the page did not load: "
 
 # ps names a process by its program. The shell's own row is the control: a listing that failed would count none of either.
 lc_send "sleep 1; ps > procs; grep -c pagepaint procs | tr 0-9 A-J; grep -c ut procs | tr 0-9 A-J; echo procs-end | tr a-z A-Z"

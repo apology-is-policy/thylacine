@@ -1,6 +1,6 @@
-From 1895eb86ae7dc1459b8e761e38f69693fb91d5bb Mon Sep 17 00:00:00 2001
+From f02bf1b6d8a4d2b412693e9d4d631ba8d5ba9285 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Sat, 26 Dec 2026 07:18:13 +0100
+Date: Sat, 26 Dec 2026 07:45:44 +0100
 Subject: [PATCH 10/12] thylacine: B-5 WebCore
 
 The shared conditions that name PlayStation, or WPE for its keyboard and its

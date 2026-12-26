@@ -568,23 +568,33 @@ under `thylacine/`.
 - *Painting.* Accelerated compositing is off (`WebPreferencesPlayStation.cpp`), so
   `DrawingAreaCoordinatedGraphics` makes no layer tree host: Skia paints in the page's process into shared
   memory and sends rectangles, `BackingStoreSkia` keeps them in the client's process, and `WKPagePaint` draws them
-  into the caller's pixels, the page's background where nothing was painted. No `PlatformDisplay` exists. EGL and
+  into the caller's pixels, the page's background where nothing was painted. No `PlatformDisplay` exists. Page overlays (find in
+  page with its overlay) ask for layers whatever the setting says: `enterAcceleratedCompositingMode` makes no host for them while
+  compositing is off, so such an overlay is not seen; matches are shown by `kWKFindOptionsShowHighlight`, which paints. EGL and
   GLES are archives to link against: the EGL has no display, a GLES function aborts with its name.
 - *A page's process that was taken over.* `isUpdateOfThisView` drops an update whose view is not of the size that this process gave
   last, whose scale it never gave, or that lists more rectangles than an honest process sends. The area to scroll is cut to the view.
   Upstream has assertions there, which a release build does not make, and would end the client or fill its memory.
+  What the client is told to draw again is cut to the view as well. A page's process that sends no picture is waited for once,
+  for half a second, and then not again until it has sent one (`m_isUpdateOverdue`).
 - *Input* is WebKit's own events (`NativeWebMouseEvent`, `NativeWebWheelEvent`, `NativeWebKeyboardEvent` wrap them).
 - *A context menu* is the client's: `WebContextMenuProxyThylacine` hands it the items and the place
   (`WKPageSetPageContextMenuClient`), and shows nothing when the client has none of that. A page's process that sends a menu
   without the hit test's result fails a `MESSAGE_CHECK`; the code behind it takes the result for given.
 - *Processes.* `ProcessLauncher::launchProcess` spawns through `posix_spawn`, with the child's end of the channel as
-  descriptor 3. `endChild` kills and then waits on a thread of its own: until then the number names nobody else. A child that
+  descriptor 3, `/dev/null` as 0, and 1 and 2 as the client has them (`/dev/null` where it has none). `endChild` waits on a thread
+  of its own and kills again every second until the child is gone: until then the number names nobody else, and a process that is not
+  confined can hold its end up at a file server until a second kill. A page's process is killed at once. The network's process has
+  five seconds after its connection closed, in which it writes what websites stored. A child that
   could not be started leaves the other end with no holder, so the connection closes and WebKit takes its
   usual road for a process that died.
 - *The page's process* is `WebProcessMainThylacine`: `CAP_JIT`, then Skia, then the engine.
 - *Form controls and scrollbars* are Adwaita's, which WebKit draws itself.
-- *Files.* Certificates come from `/etc/ssl/certs/ca-certificates.crt`, website data goes under `$HOME/lib/webkit`,
-  fonts come through fontconfig from `/lib/font`. The pasteboard is kept in memory by type.
+- *Files.* Certificates come from `/etc/ssl/certs/ca-certificates.crt`, website data goes under `$HOME/lib/webkit` and,
+  without a home, nowhere (an empty path is no directory for its users), fonts come through fontconfig from `/lib/font`. The
+  pasteboard is kept in memory by type; more than 4 Mi characters empty it, for a page's process writes unasked.
+- *Canvases without a page* (`OffscreenCanvas`, in workers too) are on, as in GTK and WPE: their pictures reach the page through its
+  ordinary painting.
 - *A host without hyphae.* The port also builds for the Linux host that builds it: `CMAKE_SYSTEM_NAME` picks
   WebKit's unix sockets there and leaves the native calls out. So a page can be painted and judged
   before there is a device.
@@ -593,9 +603,10 @@ under `thylacine/`.
 takes the PNG over the console, and `tools/interactive/page-look.py` looks for known colours at known
 places. The judge must refuse a blank page. `tests/reach.html` asks for what a GPU paints elsewhere (3D transforms, filters,
 animations, large canvases, WebGL): the page's title says whether a script met something wrong, the judge looks at the
-picture, and with `#moves` the same page has to live through everything moving at once. `tests/loop.html` puts the time of a loop into its title: with
+picture, and with `#moves` the same page has to live through sixty frames of everything moving at once and a view transition.
+A page that goes on after it was loaded ends its title with `...` for as long as it does, and `pagepaint` paints it after that. `tests/loop.html` puts the time of a loop into its title: with
 the compilers on it must take at most half of what `JSC_useJIT=0` takes, and both sums must be right. A page that is not there
-ends with 1, and no process of the engine is left.
+is said not to have loaded and ends with 1, and no process of the engine is left.
 
 ## Data structures
 
@@ -770,7 +781,7 @@ gain needs a longer benchmark.
 - The port (patches 0009 to 0012): that no path reaches EGL or GLES with compositing off
   (`WebProcessMainThylacine` sets `ProcessCapabilities::canUseAcceleratedBuffers` to false, for its value is true until somebody
   says otherwise; `sharedDisplay()` asserts, `sharedDisplayIfExists()` answers null); that a child is
-  waited for exactly once and never signalled after that; that descriptor 3 is the child's only extra descriptor;
+  waited for exactly once and never signalled after that, and that none can outlast its kills; that descriptor 3 is the child's only extra descriptor;
   that `CAP_JIT` is held by the page's process alone; what `WKPagePaint` writes when sizes disagree.
 - Writer-address residue beyond the scrubbed struct and array (compiler
   temporaries, the kernel's out-struct copy) and a `CAP_JIT` that is never
@@ -791,7 +802,8 @@ check with no fault handler and the exit stubs that crashed on a full pool
 (both OPEN-BUGS 2026-10-13).
 
 B-5 leaves for the confined processes of B-6: the page's process keeps the connection to corvus over which it got `CAP_JIT`
-(`thyla_acquire_cap_jit` leaves it open), and it can open whatever its user can.
+(`thyla_acquire_cap_jit` leaves it open), and it can open whatever its user can. `WebPasteboardProxyThylacine` answers any
+page's process that asks, so one that was taken over reads what the user copied in another page: a read has to follow a paste of the user's.
 
 Nothing tells the engine that memory runs short. The port takes WTF's generic files, so `memoryFootprint()` is 0 and
 `MemoryPressureHandler` never fires; GTK and WPE free their caches near a limit and end a page above it. Here a page's

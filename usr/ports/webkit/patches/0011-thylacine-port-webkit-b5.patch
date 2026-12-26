@@ -1,6 +1,6 @@
-From 3ca56cdde552e6ba9f9246da0335d0d792c9957a Mon Sep 17 00:00:00 2001
+From b00caeac38c03326333bcdd7b158fa8cc5451297 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Sat, 26 Dec 2026 07:18:14 +0100
+Date: Sat, 26 Dec 2026 07:45:45 +0100
 Subject: [PATCH 11/12] thylacine: B-5 WebKit2: one program for every process,
  a page painted for its caller
 
@@ -37,16 +37,17 @@ Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
  .../API/APIProcessPoolConfiguration.h         |   4 +-
  Source/WebKit/UIProcess/API/C/WKAPICast.h     |   2 +-
  .../C/thylacine/WKPagePrivateThylacine.cpp    | 162 ++++++++++++++++++
- .../DrawingAreaProxyCoordinatedGraphics.cpp   |  30 ++++
- .../DrawingAreaProxyCoordinatedGraphics.h     |   3 +
+ .../DrawingAreaProxyCoordinatedGraphics.cpp   |  42 +++++
+ .../DrawingAreaProxyCoordinatedGraphics.h     |   6 +
  .../Launcher/thylacine/EngineProgram.h        |  35 ++++
- .../thylacine/ProcessLauncherThylacine.cpp    | 133 ++++++++++++++
+ .../thylacine/ProcessLauncherThylacine.cpp    | 158 +++++++++++++++++
  Source/WebKit/UIProcess/WebPageProxy.cpp      |   1 +
+ .../WebKit/UIProcess/WebPasteboardProxy.cpp   |   2 +-
  Source/WebKit/UIProcess/WebPasteboardProxy.h  |   2 +-
  .../UIProcess/WebPasteboardProxy.messages.in  |   2 +-
  Source/WebKit/UIProcess/WebPreferences.cpp    |   2 +-
  .../WebsiteData/WebsiteDataStore.cpp          |  18 +-
- .../thylacine/WebsiteDataStoreThylacine.cpp   |  65 +++++++
+ .../thylacine/WebsiteDataStoreThylacine.cpp   |  69 ++++++++
  .../UIProcess/playstation/PageClientImpl.cpp  |  11 ++
  .../UIProcess/playstation/PageClientImpl.h    |   3 +
  .../playstation/PlayStationWebView.cpp        |   4 +
@@ -54,7 +55,7 @@ Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
  .../UIProcess/skia/BackingStoreSkia.cpp       |   2 +-
  .../WebContextMenuProxyThylacine.cpp          |  50 ++++++
  .../thylacine/WebContextMenuProxyThylacine.h  |  50 ++++++
- .../thylacine/WebPasteboardProxyThylacine.cpp |  73 ++++++++
+ .../thylacine/WebPasteboardProxyThylacine.cpp |  88 ++++++++++
  .../thylacine/WebProcessPoolThylacine.cpp     |  57 ++++++
  .../thylacine/InjectedBundleThylacine.cpp     |  49 ++++++
  .../Inspector/WebInspectorBackendClient.cpp   |   4 +-
@@ -62,11 +63,11 @@ Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
  .../WebCoreSupport/WebChromeClient.h          |   2 +-
  .../WebCoreSupport/WebPlatformStrategies.cpp  |   2 +-
  .../WebCoreSupport/WebPlatformStrategies.h    |   2 +-
- .../DrawingAreaCoordinatedGraphics.cpp        |   2 +-
+ .../DrawingAreaCoordinatedGraphics.cpp        |   7 +-
  .../LayerTreeHostPlayStation.cpp              |   2 +-
  Source/WebKit/WebProcess/WebPage/WebPage.cpp  |   4 +-
  .../thylacine/WebProcessMainThylacine.cpp     |  63 +++++++
- 44 files changed, 973 insertions(+), 43 deletions(-)
+ 45 files changed, 1038 insertions(+), 44 deletions(-)
  create mode 100644 Source/WebKit/PlatformThylacine.cmake
  create mode 100644 Source/WebKit/UIProcess/API/C/thylacine/WKPagePrivateThylacine.cpp
  create mode 100644 Source/WebKit/UIProcess/Launcher/thylacine/EngineProgram.h
@@ -626,10 +627,24 @@ index 0000000000..3f8ae358f5
 +    }
 +}
 diff --git a/Source/WebKit/UIProcess/CoordinatedGraphics/DrawingAreaProxyCoordinatedGraphics.cpp b/Source/WebKit/UIProcess/CoordinatedGraphics/DrawingAreaProxyCoordinatedGraphics.cpp
-index be40fa0e3e..87cf4c5d21 100644
+index be40fa0e3e..6416200e8f 100644
 --- a/Source/WebKit/UIProcess/CoordinatedGraphics/DrawingAreaProxyCoordinatedGraphics.cpp
 +++ b/Source/WebKit/UIProcess/CoordinatedGraphics/DrawingAreaProxyCoordinatedGraphics.cpp
-@@ -113,6 +113,31 @@ bool DrawingAreaProxyCoordinatedGraphics::forceUpdateIfNeeded()
+@@ -107,12 +107,45 @@ bool DrawingAreaProxyCoordinatedGraphics::forceUpdateIfNeeded()
+     if (!page->isViewVisible())
+         return false;
+ 
++#if PLATFORM(THYLACINE)
++    if (m_isUpdateOverdue)
++        return false;
++#endif
++
+     SetForScope inForceUpdate(m_inForceUpdate, true);
+     send(Messages::DrawingArea::ForceUpdate());
+     webProcessProxy().connection().waitForAndDispatchImmediately<Messages::DrawingAreaProxy::Update>(identifier(), 500_ms);
++#if PLATFORM(THYLACINE)
++    m_isUpdateOverdue = !m_backingStore;
++#endif
      return !!m_backingStore;
  }
  
@@ -661,20 +676,31 @@ index be40fa0e3e..87cf4c5d21 100644
  void DrawingAreaProxyCoordinatedGraphics::incorporateUpdate(UpdateInfo&& updateInfo)
  {
      ASSERT(!isInAcceleratedCompositingMode());
-@@ -120,6 +145,11 @@ void DrawingAreaProxyCoordinatedGraphics::incorporateUpdate(UpdateInfo&& updateI
+@@ -120,6 +153,12 @@ void DrawingAreaProxyCoordinatedGraphics::incorporateUpdate(UpdateInfo&& updateI
      if (updateInfo.updateRectBounds.isEmpty())
          return;
  
 +#if PLATFORM(THYLACINE)
 +    if (!isUpdateOfThisView(updateInfo))
 +        return;
++    m_isUpdateOverdue = false;
 +#endif
 +
      if (!m_backingStore || m_backingStore->size() != updateInfo.viewSize || m_backingStore->deviceScaleFactor() != updateInfo.deviceScaleFactor)
          m_backingStore = makeUnique<BackingStore>(updateInfo.viewSize, updateInfo.deviceScaleFactor);
  
+@@ -138,6 +177,9 @@ void DrawingAreaProxyCoordinatedGraphics::incorporateUpdate(UpdateInfo&& updateI
+             damageRegion.unite(rect);
+     } else
+         damageRegion = IntRect(IntPoint(), page->viewSize());
++#if PLATFORM(THYLACINE)
++    damageRegion.intersect(IntRect(IntPoint(), page->viewSize()));
++#endif
+ 
+     m_backingStore->incorporateUpdate(WTF::move(updateInfo));
+     page->setViewNeedsDisplay(damageRegion);
 diff --git a/Source/WebKit/UIProcess/CoordinatedGraphics/DrawingAreaProxyCoordinatedGraphics.h b/Source/WebKit/UIProcess/CoordinatedGraphics/DrawingAreaProxyCoordinatedGraphics.h
-index 99a1c243ee..f92547c62a 100644
+index 99a1c243ee..529587c6e6 100644
 --- a/Source/WebKit/UIProcess/CoordinatedGraphics/DrawingAreaProxyCoordinatedGraphics.h
 +++ b/Source/WebKit/UIProcess/CoordinatedGraphics/DrawingAreaProxyCoordinatedGraphics.h
 @@ -102,6 +102,9 @@ private:
@@ -686,6 +712,16 @@ index 99a1c243ee..f92547c62a 100644
 +#endif
      void discardBackingStoreSoon();
      void discardBackingStore();
+ #endif
+@@ -135,6 +138,9 @@ private:
+ #if !PLATFORM(WPE) && !PLATFORM(GTK)
+     bool m_isBackingStoreDiscardable { true };
+     bool m_inForceUpdate { false };
++#if PLATFORM(THYLACINE)
++    bool m_isUpdateOverdue { false };
++#endif
+     std::unique_ptr<BackingStore> m_backingStore;
+     RunLoop::Timer m_discardBackingStoreTimer;
  #endif
 diff --git a/Source/WebKit/UIProcess/Launcher/thylacine/EngineProgram.h b/Source/WebKit/UIProcess/Launcher/thylacine/EngineProgram.h
 new file mode 100644
@@ -730,10 +766,10 @@ index 0000000000..a774a75dce
 +} // namespace WebKit
 diff --git a/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp b/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
 new file mode 100644
-index 0000000000..9706766b79
+index 0000000000..9542d43d2c
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,158 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -765,6 +801,7 @@ index 0000000000..9706766b79
 +#include "EngineProgram.h"
 +#include "IPCUtilities.h"
 +#include <errno.h>
++#include <fcntl.h>
 +#include <signal.h>
 +#include <spawn.h>
 +#include <stdlib.h>
@@ -772,6 +809,7 @@ index 0000000000..9706766b79
 +#include <sys/wait.h>
 +#include <unistd.h>
 +#include <wtf/MainThread.h>
++#include <wtf/MonotonicTime.h>
 +#include <wtf/NeverDestroyed.h>
 +#include <wtf/RunLoop.h>
 +#include <wtf/SafeStrerror.h>
@@ -811,11 +849,25 @@ index 0000000000..9706766b79
 +}
 +
 +// A child stays ours to name until it is waited for, also when it has ended by itself: its number is not given out again before.
-+static void endChild(pid_t child)
++// So only the thread that waits kills again. One kill need not be enough: a process that ends waits for the file servers of what it
++// holds open, and one that does not answer holds it until a kill finds it ending.
++static void endChild(pid_t child, Seconds grace)
 +{
-+    kill(child, SIGKILL);
-+    Thread::create("WebKit: child's end"_s, [child] {
-+        while (waitpid(child, nullptr, 0) == -1 && errno == EINTR) { }
++    if (!grace)
++        kill(child, SIGKILL);
++    Thread::create("WebKit: child's end"_s, [child, grace] {
++        static constexpr auto betweenKills = 1_s;
++        auto nextKill = MonotonicTime::now() + (grace ? grace : betweenKills);
++        for (auto pause = 1_ms; ; pause = std::min<Seconds>(pause * 2, 100_ms)) {
++            auto ended = waitpid(child, nullptr, WNOHANG);
++            if (ended == child || (ended == -1 && errno != EINTR))
++                return;
++            if (MonotonicTime::now() >= nextKill) {
++                kill(child, SIGKILL);
++                nextKill += betweenKills;
++            }
++            sleep(pause);
++        }
 +    })->detach();
 +}
 +
@@ -831,6 +883,12 @@ index 0000000000..9706766b79
 +    posix_spawn_file_actions_t actions;
 +    RELEASE_ASSERT(!posix_spawn_file_actions_init(&actions));
 +    RELEASE_ASSERT(!posix_spawn_file_actions_adddup2(&actions, socketPair.client.value(), childConnectionDescriptor));
++    // A child has nothing to read from the user, and what it says goes where this process's words go, if they go anywhere.
++    RELEASE_ASSERT(!posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0));
++    for (int output : { STDOUT_FILENO, STDERR_FILENO }) {
++        if (int flags = fcntl(output, F_GETFD); flags == -1 || (flags & FD_CLOEXEC))
++            RELEASE_ASSERT(!posix_spawn_file_actions_addopen(&actions, output, "/dev/null", O_WRONLY, 0));
++    }
 +    pid_t child = 0;
 +    int error = posix_spawn(&child, path.data(), &actions, nullptr, arguments, environ);
 +    posix_spawn_file_actions_destroy(&actions);
@@ -857,13 +915,16 @@ index 0000000000..9706766b79
 +    }
 +
 +    if (auto child = std::exchange(m_processID, 0))
-+        endChild(child);
++        endChild(child, 0_s);
 +}
 +
 +void ProcessLauncher::platformInvalidate()
 +{
++    // The connection is closed by now, and a child ends by itself when it sees that. The network's process writes first what websites
++    // stored; a page's has nothing to keep, and may be somebody else's by now.
++    auto grace = m_launchOptions.processType == ProcessType::Network ? 5_s : 0_s;
 +    if (auto child = std::exchange(m_processID, 0))
-+        endChild(child);
++        endChild(child, grace);
 +}
 +
 +} // namespace WebKit
@@ -879,6 +940,19 @@ index 90c12b429d..a3ca585a3d 100644
  
      RefPtr frame = WebFrameProxy::webFrame(frameInfo.frameID);
      if (!frame)
+diff --git a/Source/WebKit/UIProcess/WebPasteboardProxy.cpp b/Source/WebKit/UIProcess/WebPasteboardProxy.cpp
+index bfb17f6d5f..54d7c13f61 100644
+--- a/Source/WebKit/UIProcess/WebPasteboardProxy.cpp
++++ b/Source/WebKit/UIProcess/WebPasteboardProxy.cpp
+@@ -112,7 +112,7 @@ void WebPasteboardProxy::readBufferFromPasteboard(IPC::Connection&, std::optiona
+ }
+ #endif
+ 
+-#if !USE(LIBWPE) || PLATFORM(WPE)
++#if (!USE(LIBWPE) && !PLATFORM(THYLACINE)) || PLATFORM(WPE)
+ 
+ void WebPasteboardProxy::readStringFromPasteboard(IPC::Connection&, uint64_t, const String&, const String&, std::optional<WebPageProxyIdentifier>, CompletionHandler<void(String&&)>&& completionHandler)
+ {
 diff --git a/Source/WebKit/UIProcess/WebPasteboardProxy.h b/Source/WebKit/UIProcess/WebPasteboardProxy.h
 index a2376760b2..859fb54ec8 100644
 --- a/Source/WebKit/UIProcess/WebPasteboardProxy.h
@@ -1005,10 +1079,10 @@ index 738e401350..b7d5524fcd 100644
      return websiteDataDirectoryFileSystemRepresentation("ResourceMonitorThrottler"_s, baseDataDirectory);
 diff --git a/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp b/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
 new file mode 100644
-index 0000000000..0908ac448d
+index 0000000000..cb993f32e4
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,69 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -1046,8 +1120,12 @@ index 0000000000..0908ac448d
 +{
 +    if (!base.isNull())
 +        return FileSystem::pathByAppendingComponent(base, name);
-+    auto* home = getenv("HOME");
-+    return FileSystem::pathByAppendingComponents(home && *home ? String::fromUTF8(home) : "/tmp"_s, std::initializer_list<StringView> { "lib/webkit"_s, place, name });
++    // Without a home nothing is kept: an empty path is no directory for every user of it, and a shared place would be anybody's.
++    auto* variable = getenv("HOME");
++    auto home = variable && *variable == '/' ? String::fromUTF8(variable) : String();
++    if (home.isEmpty())
++        return { };
++    return FileSystem::pathByAppendingComponents(home, std::initializer_list<StringView> { "lib/webkit"_s, place, name });
 +}
 +
 +void WebsiteDataStore::platformInitialize()
@@ -1276,10 +1354,10 @@ index 0000000000..cc33600a08
 +#endif // ENABLE(CONTEXT_MENUS)
 diff --git a/Source/WebKit/UIProcess/thylacine/WebPasteboardProxyThylacine.cpp b/Source/WebKit/UIProcess/thylacine/WebPasteboardProxyThylacine.cpp
 new file mode 100644
-index 0000000000..1ab74a1183
+index 0000000000..16ef417652
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/thylacine/WebPasteboardProxyThylacine.cpp
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,88 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -1309,9 +1387,11 @@ index 0000000000..1ab74a1183
 +#include "WebPasteboardProxy.h"
 +
 +#include <WebCore/Pasteboard.h>
++#include <wtf/CheckedArithmetic.h>
 +#include <wtf/CompletionHandler.h>
 +#include <wtf/HashMap.h>
 +#include <wtf/NeverDestroyed.h>
++#include <wtf/StdLibExtras.h>
 +#include <wtf/text/StringHash.h>
 +#include <wtf/text/WTFString.h>
 +
@@ -1327,6 +1407,22 @@ index 0000000000..1ab74a1183
 +
 +static constexpr auto plainText = "text/plain;charset=utf-8"_s;
 +
++// What a page may leave here, in characters. A page's process writes without being asked, and what it writes stays until the next one.
++static constexpr size_t mostText = 4 * MB;
++
++static void replaceContents(std::initializer_list<std::pair<String, String>> items)
++{
++    pasteboard().clear();
++    CheckedSize length = 0;
++    for (auto& [type, text] : items)
++        length += CheckedSize { type.length() } + text.length();
++    // Nothing at all: a part of it, or what was copied before, would be pasted for the whole.
++    if (length.hasOverflowed() || length > mostText)
++        return;
++    for (auto& [type, text] : items)
++        pasteboard().set(type, text);
++}
++
 +void WebPasteboardProxy::getPasteboardTypes(CompletionHandler<void(Vector<String>&&)>&& completionHandler)
 +{
 +    completionHandler(copyToVector(pasteboard().keys()));
@@ -1339,17 +1435,14 @@ index 0000000000..1ab74a1183
 +
 +void WebPasteboardProxy::writeWebContentToPasteboard(const PasteboardWebContent& content)
 +{
-+    pasteboard().clear();
-+    pasteboard().set(plainText, content.text);
-+    pasteboard().set("text/html"_s, content.markup);
++    replaceContents({ { plainText, content.text }, { "text/html"_s, content.markup } });
 +}
 +
 +void WebPasteboardProxy::writeStringToPasteboard(const String& pasteboardType, const String& text)
 +{
 +    if (pasteboardType.isEmpty())
 +        return;
-+    pasteboard().clear();
-+    pasteboard().set(pasteboardType, text);
++    replaceContents({ { pasteboardType, text } });
 +}
 +
 +} // namespace WebKit
@@ -1546,7 +1639,7 @@ index 86e9151cc6..448eb7e0d5 100644
      void writeToPasteboard(const WebCore::PasteboardWebContent&) override;
      void writeToPasteboard(const String& pasteboardType, const String&) override;
 diff --git a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/DrawingAreaCoordinatedGraphics.cpp b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/DrawingAreaCoordinatedGraphics.cpp
-index 7a3949d210..e096a5f08a 100644
+index 7a3949d210..7bea7411df 100644
 --- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/DrawingAreaCoordinatedGraphics.cpp
 +++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/DrawingAreaCoordinatedGraphics.cpp
 @@ -47,7 +47,7 @@
@@ -1557,6 +1650,18 @@ index 7a3949d210..e096a5f08a 100644
 +#if PLATFORM(PLAYSTATION) || PLATFORM(THYLACINE)
  #include "LayerTreeHostPlayStation.h"
  #endif
+ 
+@@ -440,6 +440,11 @@ void DrawingAreaCoordinatedGraphics::resumePainting()
+ 
+ void DrawingAreaCoordinatedGraphics::enterAcceleratedCompositingMode(GraphicsLayer* graphicsLayer)
+ {
++#if PLATFORM(THYLACINE)
++    if (!Ref { m_webPage.get() }->corePage()->settings().acceleratedCompositingEnabled())
++        return;
++#endif
++
+     m_exitCompositingTimer.stop();
+     m_wantsToExitAcceleratedCompositingMode = false;
  
 diff --git a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/LayerTreeHostPlayStation.cpp b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/LayerTreeHostPlayStation.cpp
 index 804f861ed5..b0873e21f9 100644

@@ -21,6 +21,7 @@ code:
   - tools/test-webkit-program.py
   - tools/test-webkit-nogl.py
   - tools/test-webkit-made-of.py
+  - tools/test-build-inputs.py
   - tools/test-build-config.sh
   - tools/configure.sh
   - tools/test-configure.sh
@@ -435,17 +436,24 @@ after a stale artifact shipped.**
 editing a boundary-line patch used to link every pouch consumer against a
 STALE libc. That is exactly what masked the A-2a `t_stat` 72→80 growth: the
 kernel wrote 80 bytes into stratumd's stale 72-byte buffer, a silent stack
-overflow that a "passing" boot hid. The check rebuilds when any file under
-`usr/lib/pouch/{patches,compiler-rt}` is newer than the built `libc.a`.
+overflow that a "passing" boot hid. `build_sysroot` leaves a record of what it
+read (`sysroot_made_of`, kept as `.made-of`): one sum over the vendored sources and
+everything under `usr/lib/pouch`, one over the text of its recipes. The check
+compares the record with the tree. It used to compare dates, for two directories
+that somebody had thought of; a date is silent about a file that came with an
+older commit or from another machine, and about a recipe. The system call headers
+are copied into the sysroot and nothing in it is built from them, so a change
+in them is a copy and no new libc. The boot probe stays underneath: a wrong
+`libclang_rt` fails `/pouch-hello`'s outline-atomics agreement check.
 
-`compiler-rt` was **not** watched when it landed, so `all` happily reused a
-sysroot predating it and the change looked inert — the same
-enumerate-what-you-expect failure as #91. A change to the *recipe*
-(`build.sh` itself) still needs an explicit `sysroot`, deliberately:
-watching build.sh would rebuild on every unrelated edit. The durable
-backstop is a boot probe — a stale `libclang_rt` fails `/pouch-hello`'s
-outline-atomics agreement check. Cheap mtime check on top, in-guest proof
-underneath.
+The C++ runtime has the same (`libcxx_is_stale`, `.libcxx-made-of`): its recipe
+and the bytes of the compiler that built it. `need_cxx_sysroot` asks both and is
+what everything linked with libc++ calls first. `recipe_text NAME...` is how a recipe
+is read: the functions' lines without comments, and every setting at the top of
+`build.sh` that they name. `recipe_sum NAME...` adds the compiler and the sysroot's
+headers and stands in the stamp of every library's stage, so another recipe,
+option or compiler builds the library again. `tools/test-build-inputs.py` changes each
+of these alone.
 
 `stratum_host_tools_stale` mirrors it for the host-native Stratum tools. Its
 predecessor rebuilt only when a *binary was missing*, so a Stratum source
@@ -927,11 +935,19 @@ No kernel build calls it: it is hours of work on a small machine, so a kernel bu
   thunk's headers; one over the C library, which is musl, the compiler runtime, Pouch's series
   with its order, and the system call headers; one over the compiler's base, its series, the
   cross files and the C compiler's wrappers; one over the pinned sums, the series and the
-  vendored sources of every library that is linked in; and one over the text of the recipes
-  that make them, comments left out. `files_sum` takes names and bytes in one order on every
-  machine and leaves documents out. The record is taken when the build begins, and the build
-  ends in an error if the tree says something else at its end. The host's own compiler, which
-  compiles the C libraries, is not in it: it differs between the machines.
+  vendored sources of every library that is linked in; one over the recipes that make them
+  (`recipe_text`, with the settings they name); and the `WEBKIT_CMAKE_ARGS` of the day. `files_sum`
+  takes names and bytes in one order on every machine and leaves documents out. The record is
+  taken when the build begins, and the build ends in an error if the tree says something else at
+  its end (`webkit_stage_record`, which adds the program's own sum: the record of one program says
+  nothing about another that was copied over it). The host's own compiler, which compiles the C
+  libraries, is not in it: it differs between the machines.
+- *The build follows the record.* `build_jsc` and `build_webkit` call `need_cxx_sysroot` before the first
+  library. `fork_compiler_ok` asks the fork's clang++ which commit it was built from and refuses it
+  unless that commit's tree is the base with `usr/ports/llvm/patches`. `webkit_build_dir` empties a
+  directory in which another compiler wrote, because ninja asks for dates and commands only. Both
+  programs are configured with `--fresh`: a CMake cache keeps every option it was told or chose by
+  itself, so a new default of the port, or an option of yesterday, would stay.
 - *What a bake does with it.* `webkit_staged` compares and names the lines that differ.
   `webkit_stage_fits` refuses any other engine: one with last month's OpenSSL is not this
   tree's, and no kernel build makes it. No engine staged is a ledger line, not an error.
@@ -973,7 +989,7 @@ which let any user make system-owned files there; a create through the pool's
 session is now admitted only to system (IDENTITY-DESIGN 9.7 M7). Like `CHUNK_WEBKIT`, a missing input is an error
 once the chunk is on.
 
-`build_icu`'s reuse test also compares a stamp of the configure line and flags
+`build_icu`'s reuse test also compares a stamp of its recipe, the configure line and flags
 (`stage/.thylacine-config`). Before B-3c it compared only timestamps, so a stage
 built under different flags (B-3c added `-DU_HAVE_MMAP=0` and `--enable-tests`)
 counted as up to date because its files were newer than their inputs: the same
@@ -988,7 +1004,7 @@ upstream's test programs -- and installed at `<name>/stage`. It installs with
 the stage as the prefix, not under `DESTDIR` with a prefix of `/`:
 GNUInstallDirs maps that prefix to `/usr`, and the first build left the
 stages' `lib/` empty for libwebp's link to miss. Its reuse stamp carries the
-pin, each patch's sha256 and the configure line, and libc, libc++ and the
+pin, each patch's sha256, the recipes and the configure line, and libc, libc++ and the
 toolchain files are checked against it by time. `build_libwebp` builds
 libpng and libjpeg-turbo first and links cwebp/dwebp to them, so libwebp's
 checks also cross the other two codecs (`tools/build.sh codecs`).
