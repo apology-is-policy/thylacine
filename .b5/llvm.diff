@@ -1,0 +1,1486 @@
+diff --git a/clang/lib/Basic/Targets.cpp b/clang/lib/Basic/Targets.cpp
+index 263253918..2e8826a91 100644
+--- a/clang/lib/Basic/Targets.cpp
++++ b/clang/lib/Basic/Targets.cpp
+@@ -166,6 +166,9 @@ std::unique_ptr<TargetInfo> AllocateTarget(const llvm::Triple &Triple,
+     case llvm::Triple::Managarm:
+       return std::make_unique<ManagarmTargetInfo<AArch64leTargetInfo>>(Triple,
+                                                                        Opts);
++    case llvm::Triple::Thylacine:
++      return std::make_unique<ThylacineTargetInfo<AArch64leTargetInfo>>(Triple,
++                                                                        Opts);
+     case llvm::Triple::NetBSD:
+       return std::make_unique<NetBSDTargetInfo<AArch64leTargetInfo>>(Triple,
+                                                                      Opts);
+diff --git a/clang/lib/Basic/Targets/OSTargets.h b/clang/lib/Basic/Targets/OSTargets.h
+index 04608649a..a1867e10d 100644
+--- a/clang/lib/Basic/Targets/OSTargets.h
++++ b/clang/lib/Basic/Targets/OSTargets.h
+@@ -446,6 +446,25 @@ public:
+   }
+ };
+ 
++// Thylacine Target
++template <typename Target>
++class LLVM_LIBRARY_VISIBILITY ThylacineTargetInfo : public OSTargetInfo<Target> {
++protected:
++  void getOSDefines(const LangOptions &Opts, const llvm::Triple &Triple,
++                    MacroBuilder &Builder) const override {
++    DefineStd(Builder, "unix", Opts);
++    Builder.defineMacro("__thylacine__");
++    if (Opts.POSIXThreads)
++      Builder.defineMacro("_REENTRANT");
++    if (Opts.CPlusPlus)
++      Builder.defineMacro("_GNU_SOURCE");
++  }
++
++public:
++  ThylacineTargetInfo(const llvm::Triple &Triple, const TargetOptions &Opts)
++      : OSTargetInfo<Target>(Triple, Opts) {}
++};
++
+ // NetBSD Target
+ template <typename Target>
+ class LLVM_LIBRARY_VISIBILITY NetBSDTargetInfo : public OSTargetInfo<Target> {
+diff --git a/clang/lib/Driver/CMakeLists.txt b/clang/lib/Driver/CMakeLists.txt
+index 0026ba899..965148fbf 100644
+--- a/clang/lib/Driver/CMakeLists.txt
++++ b/clang/lib/Driver/CMakeLists.txt
+@@ -68,6 +68,7 @@ add_clang_library(clangDriver
+   ToolChains/LFILinux.cpp
+   ToolChains/Linux.cpp
+   ToolChains/Managarm.cpp
++  ToolChains/Thylacine.cpp
+   ToolChains/MipsLinux.cpp
+   ToolChains/MinGW.cpp
+   ToolChains/MSP430.cpp
+diff --git a/clang/lib/Driver/Driver.cpp b/clang/lib/Driver/Driver.cpp
+index eb3f9cbea..e4761839a 100644
+--- a/clang/lib/Driver/Driver.cpp
++++ b/clang/lib/Driver/Driver.cpp
+@@ -35,6 +35,7 @@
+ #include "ToolChains/MSP430.h"
+ #include "ToolChains/MSVC.h"
+ #include "ToolChains/Managarm.h"
++#include "ToolChains/Thylacine.h"
+ #include "ToolChains/MinGW.h"
+ #include "ToolChains/MipsLinux.h"
+ #include "ToolChains/NetBSD.h"
+@@ -6883,6 +6884,9 @@ const ToolChain &Driver::getToolChain(const ArgList &Args,
+     case llvm::Triple::Managarm:
+       TC = std::make_unique<toolchains::Managarm>(*this, Target, Args);
+       break;
++    case llvm::Triple::Thylacine:
++      TC = std::make_unique<toolchains::Thylacine>(*this, Target, Args);
++      break;
+     case llvm::Triple::Solaris:
+       TC = std::make_unique<toolchains::Solaris>(*this, Target, Args);
+       break;
+diff --git a/clang/lib/Driver/ToolChains/Thylacine.cpp b/clang/lib/Driver/ToolChains/Thylacine.cpp
+new file mode 100644
+index 000000000..7967162aa
+--- /dev/null
++++ b/clang/lib/Driver/ToolChains/Thylacine.cpp
+@@ -0,0 +1,275 @@
++//===--- Thylacine.cpp - Thylacine ToolChain Implementations ----*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#include "Thylacine.h"
++#include "clang/Config/config.h"
++#include "clang/Driver/CommonArgs.h"
++#include "clang/Driver/Compilation.h"
++#include "clang/Driver/Driver.h"
++#include "clang/Options/Options.h"
++#include "llvm/Option/ArgList.h"
++#include "llvm/Support/FileSystem.h"
++#include "llvm/Support/Path.h"
++
++using namespace clang::driver;
++using namespace clang::driver::toolchains;
++using namespace clang::driver::tools;
++using namespace clang;
++using namespace llvm::opt;
++
++// Three link shapes (ARCH 6.5 "Dynamic loading"; LLVM-DESIGN F3, decided
++// 2026-09-24). The default mirrors tools/pouch-ld: a static, non-PIE ET_EXEC
++// with page-aligned PT_LOAD segments, crt1/crti before the inputs and crtn
++// after, the C++ runtime (libc++ + libc++abi + libunwind) grouped, then musl +
++// compiler-rt builtins grouped so their mutual references resolve. -shared
++// links a .so, and -pie a dynamic PIE whose interpreter is /lib/libc.so, since
++// musl's loader places only an ET_DYN; both take libc.so and the PIC builtins.
++// -static-pie is refused rather than dropped: it needs a PIC libc.a and a
++// self-relocating crt, and buys nothing until exec randomises the base.
++void thylacine::Linker::ConstructJob(Compilation &C, const JobAction &JA,
++                                     const InputInfo &Output,
++                                     const InputInfoList &Inputs,
++                                     const ArgList &Args,
++                                     const char *LinkingOutput) const {
++  const auto &ToolChain = static_cast<const Thylacine &>(getToolChain());
++  const Driver &D = ToolChain.getDriver();
++
++  ArgStringList CmdArgs;
++
++  // Silence warnings for e.g. "clang -g foo.o -o foo" / "-emit-llvm" / "-w".
++  Args.ClaimAllArgs(options::OPT_g_Group);
++  Args.ClaimAllArgs(options::OPT_emit_llvm);
++  Args.ClaimAllArgs(options::OPT_w);
++
++  if (const Arg *A = Args.getLastArg(options::OPT_static_pie)) {
++    D.Diag(diag::err_drv_unsupported_opt_for_target)
++        << A->getAsString(Args) << ToolChain.getTriple().str();
++    return;
++  }
++  const bool Shared = Args.hasArg(options::OPT_shared);
++  const bool PIE = Args.hasFlag(options::OPT_pie, options::OPT_no_pie, false);
++  if (Shared && PIE) {
++    D.Diag(diag::err_drv_argument_not_allowed_with) << "-pie" << "-shared";
++    return;
++  }
++  const bool Dynamic = Shared || PIE;
++  if (const Arg *A = Args.getLastArg(options::OPT_static)) {
++    if (Dynamic) {
++      D.Diag(diag::err_drv_argument_not_allowed_with)
++          << A->getAsString(Args) << (Shared ? "-shared" : "-pie");
++      return;
++    }
++  }
++  // A static link given -export-dynamic grows a dynamic symbol table and a
++  // PT_DYNAMIC, which is no longer a static program.
++  if (const Arg *A = Args.getLastArg(options::OPT_rdynamic)) {
++    if (!Dynamic) {
++      D.Diag(diag::err_drv_argument_only_allowed_with)
++          << A->getAsString(Args) << "-pie' or '-shared";
++      return;
++    }
++  }
++
++  if (Shared) {
++    CmdArgs.push_back("-shared");
++  } else if (PIE) {
++    CmdArgs.push_back("-pie");
++    CmdArgs.push_back("-dynamic-linker");
++    CmdArgs.push_back("/lib/libc.so");
++  } else {
++    CmdArgs.push_back("-static");
++  }
++  if (Dynamic && Args.hasArg(options::OPT_rdynamic))
++    CmdArgs.push_back("-export-dynamic");
++  CmdArgs.push_back("-z");
++  CmdArgs.push_back("max-page-size=4096");
++  CmdArgs.push_back("-z");
++  CmdArgs.push_back("separate-loadable-segments");
++  CmdArgs.push_back("-z");
++  CmdArgs.push_back("noexecstack");
++  CmdArgs.push_back("--build-id=none");
++  CmdArgs.push_back("--eh-frame-hdr");
++
++  if (!D.SysRoot.empty())
++    CmdArgs.push_back(Args.MakeArgString("--sysroot=" + D.SysRoot));
++
++  if (Args.hasArg(options::OPT_s))
++    CmdArgs.push_back("-s");
++
++  CmdArgs.push_back("-o");
++  CmdArgs.push_back(Output.getFilename());
++
++  const bool NoStdlib = Args.hasArg(options::OPT_nostdlib);
++  const bool NoStartfiles = Args.hasArg(options::OPT_nostartfiles);
++  const bool NoDefaultlibs = Args.hasArg(options::OPT_nodefaultlibs);
++
++  if (!NoStdlib && !NoStartfiles) {
++    if (!Shared)
++      CmdArgs.push_back(Args.MakeArgString(
++          ToolChain.GetFilePath(PIE ? "Scrt1.o" : "crt1.o")));
++    CmdArgs.push_back(Args.MakeArgString(ToolChain.GetFilePath("crti.o")));
++  }
++
++  Args.addAllArgs(CmdArgs, {options::OPT_L, options::OPT_u});
++  ToolChain.AddFilePathLibArgs(Args, CmdArgs);
++  AddLinkerInputs(ToolChain, Inputs, Args, CmdArgs, JA);
++
++  if (!NoStdlib && !NoDefaultlibs) {
++    if (D.CCCIsCXX() && ToolChain.ShouldLinkCXXStdlib(Args)) {
++      CmdArgs.push_back("--start-group");
++      ToolChain.AddCXXStdlibLibArgs(Args, CmdArgs);
++      CmdArgs.push_back("--end-group");
++    }
++
++    // musl (-lc) + compiler-rt builtins, grouped: musl's soft primitives and
++    // the builtins reference each other regardless of archive order. Outside
++    // -static, -lc finds libc.so first. A position-independent output takes
++    // the PIC, hidden-visibility builtins: the static archive is -fno-pic, and
++    // its symbols would otherwise be exported from every .so it links into.
++    CmdArgs.push_back("--start-group");
++    CmdArgs.push_back("-lc");
++    std::string Builtins = ToolChain.GetFilePath(
++        Dynamic ? "libclang_rt.builtins_pic.a" : "libclang_rt.builtins.a");
++    if (llvm::sys::fs::exists(Builtins))
++      CmdArgs.push_back(Args.MakeArgString(Builtins));
++    CmdArgs.push_back("--end-group");
++  }
++
++  if (!NoStdlib && !NoStartfiles)
++    CmdArgs.push_back(Args.MakeArgString(ToolChain.GetFilePath("crtn.o")));
++
++  const char *Exec = Args.MakeArgString(ToolChain.GetLinkerPath());
++  C.addCommand(std::make_unique<Command>(JA, *this,
++                                         ResponseFileSupport::AtFileCurCP(),
++                                         Exec, CmdArgs, Inputs, Output));
++}
++
++void thylacine::StaticLibTool::ConstructJob(Compilation &C, const JobAction &JA,
++                                            const InputInfo &Output,
++                                            const InputInfoList &Inputs,
++                                            const ArgList &Args,
++                                            const char *LinkingOutput) const {
++  const Driver &D = getToolChain().getDriver();
++
++  Args.ClaimAllArgs(options::OPT_g_Group);
++  Args.ClaimAllArgs(options::OPT_emit_llvm);
++  Args.ClaimAllArgs(options::OPT_w);
++  Args.ClaimAllArgs(options::OPT_stdlib_EQ);
++
++  // llvm-ar <options> <output> <inputs>, deterministic index.
++  ArgStringList CmdArgs;
++  CmdArgs.push_back("rcsD");
++  CmdArgs.push_back(Output.getFilename());
++
++  for (const auto &II : Inputs)
++    if (II.isFilename())
++      CmdArgs.push_back(II.getFilename());
++
++  const char *OutputFileName = Output.getFilename();
++  if (Output.isFilename() && llvm::sys::fs::exists(OutputFileName)) {
++    if (std::error_code EC = llvm::sys::fs::remove(OutputFileName)) {
++      D.Diag(diag::err_drv_unable_to_remove_file) << EC.message();
++      return;
++    }
++  }
++
++  const char *Exec = Args.MakeArgString(getToolChain().GetStaticLibToolPath());
++  C.addCommand(std::make_unique<Command>(JA, *this,
++                                         ResponseFileSupport::AtFileCurCP(),
++                                         Exec, CmdArgs, Inputs, Output));
++}
++
++Thylacine::Thylacine(const Driver &D, const llvm::Triple &Triple,
++                     const ArgList &Args)
++    : ToolChain(D, Triple, Args) {
++  getProgramPaths().push_back(getDriver().Dir);
++
++  if (!D.SysRoot.empty()) {
++    SmallString<128> P(D.SysRoot);
++    llvm::sys::path::append(P, "lib");
++    getFilePaths().push_back(std::string(P));
++  }
++}
++
++Tool *Thylacine::buildLinker() const {
++  return new tools::thylacine::Linker(*this);
++}
++
++Tool *Thylacine::buildStaticLibTool() const {
++  return new tools::thylacine::StaticLibTool(*this);
++}
++
++ToolChain::RuntimeLibType
++Thylacine::GetRuntimeLibType(const ArgList &Args) const {
++  if (Arg *A = Args.getLastArg(options::OPT_rtlib_EQ)) {
++    StringRef Value = A->getValue();
++    if (Value != "compiler-rt")
++      getDriver().Diag(clang::diag::err_drv_invalid_rtlib_name)
++          << A->getAsString(Args);
++  }
++  return ToolChain::RLT_CompilerRT;
++}
++
++ToolChain::CXXStdlibType Thylacine::GetCXXStdlibType(const ArgList &Args) const {
++  if (Arg *A = Args.getLastArg(options::OPT_stdlib_EQ)) {
++    StringRef Value = A->getValue();
++    if (Value != "libc++")
++      getDriver().Diag(diag::err_drv_invalid_stdlib_name)
++          << A->getAsString(Args);
++  }
++  return ToolChain::CST_Libcxx;
++}
++
++void Thylacine::AddClangSystemIncludeArgs(const ArgList &DriverArgs,
++                                          ArgStringList &CC1Args) const {
++  const Driver &D = getDriver();
++
++  if (DriverArgs.hasArg(options::OPT_nostdinc))
++    return;
++
++  if (!DriverArgs.hasArg(options::OPT_nobuiltininc)) {
++    SmallString<128> P(D.ResourceDir);
++    llvm::sys::path::append(P, "include");
++    addSystemInclude(DriverArgs, CC1Args, P);
++  }
++
++  if (DriverArgs.hasArg(options::OPT_nostdlibinc))
++    return;
++
++  if (!D.SysRoot.empty()) {
++    SmallString<128> P(D.SysRoot);
++    llvm::sys::path::append(P, "include");
++    addExternCSystemInclude(DriverArgs, CC1Args, P.str());
++  }
++}
++
++void Thylacine::AddClangCXXStdlibIncludeArgs(const ArgList &DriverArgs,
++                                             ArgStringList &CC1Args) const {
++  if (DriverArgs.hasArg(options::OPT_nostdinc, options::OPT_nostdlibinc,
++                        options::OPT_nostdincxx))
++    return;
++
++  if (GetCXXStdlibType(DriverArgs) != ToolChain::CST_Libcxx)
++    return;
++
++  // The pouch sysroot lays the libc++ headers flat at include/c++/v1 (not the
++  // Fuchsia per-target D.Dir/../include layout).
++  SmallString<128> P(getDriver().SysRoot);
++  llvm::sys::path::append(P, "include", "c++", "v1");
++  addSystemInclude(DriverArgs, CC1Args, P);
++}
++
++void Thylacine::AddCXXStdlibLibArgs(const ArgList &Args,
++                                    ArgStringList &CmdArgs) const {
++  // Three separate static archives in the pouch sysroot.
++  CmdArgs.push_back("-lc++");
++  CmdArgs.push_back("-lc++abi");
++  CmdArgs.push_back("-lunwind");
++  if (Args.hasArg(options::OPT_fexperimental_library))
++    CmdArgs.push_back("-lc++experimental");
++}
+diff --git a/clang/lib/Driver/ToolChains/Thylacine.h b/clang/lib/Driver/ToolChains/Thylacine.h
+new file mode 100644
+index 000000000..2a13148f5
+--- /dev/null
++++ b/clang/lib/Driver/ToolChains/Thylacine.h
+@@ -0,0 +1,111 @@
++//===--- Thylacine.h - Thylacine ToolChain Implementations ------*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef LLVM_CLANG_LIB_DRIVER_TOOLCHAINS_THYLACINE_H
++#define LLVM_CLANG_LIB_DRIVER_TOOLCHAINS_THYLACINE_H
++
++#include "clang/Basic/LangOptions.h"
++#include "clang/Driver/Tool.h"
++#include "clang/Driver/ToolChain.h"
++
++namespace clang {
++namespace driver {
++namespace tools {
++namespace thylacine {
++// Builds a static archive via llvm-ar (the clang -static-lib driver path).
++class LLVM_LIBRARY_VISIBILITY StaticLibTool : public Tool {
++public:
++  StaticLibTool(const ToolChain &TC)
++      : Tool("thylacine::StaticLibTool", "llvm-ar", TC) {}
++
++  bool hasIntegratedCPP() const override { return false; }
++  bool isLinkJob() const override { return true; }
++
++  void ConstructJob(Compilation &C, const JobAction &JA,
++                    const InputInfo &Output, const InputInfoList &Inputs,
++                    const llvm::opt::ArgList &TCArgs,
++                    const char *LinkingOutput) const override;
++};
++
++// Drives ld.lld directly: a static, non-PIE ET_EXEC by default (the policy
++// tools/pouch-ld mirrors), a .so under -shared, a dynamic PIE under -pie.
++class LLVM_LIBRARY_VISIBILITY Linker final : public Tool {
++public:
++  Linker(const ToolChain &TC) : Tool("thylacine::Linker", "ld.lld", TC) {}
++
++  bool hasIntegratedCPP() const override { return false; }
++  bool isLinkJob() const override { return true; }
++
++  void ConstructJob(Compilation &C, const JobAction &JA,
++                    const InputInfo &Output, const InputInfoList &Inputs,
++                    const llvm::opt::ArgList &TCArgs,
++                    const char *LinkingOutput) const override;
++};
++} // end namespace thylacine
++} // end namespace tools
++
++namespace toolchains {
++
++// Thylacine: a Plan 9-heritage ARM64 capability OS. Static by default,
++// libc++ + compiler-rt builtins over a musl (pouch) sysroot; ld.lld the ELF
++// linker. Fixing the root cause the pouch-clang/pouch-ld wrappers worked around
++// (an unknown OS falling to Generic_ELF, whose buildLinker shells out to the
++// host Darwin toolchain and emits Mach-O linker args).
++class LLVM_LIBRARY_VISIBILITY Thylacine : public ToolChain {
++public:
++  Thylacine(const Driver &D, const llvm::Triple &Triple,
++            const llvm::opt::ArgList &Args);
++
++  bool HasNativeLLVMSupport() const override { return true; }
++  bool IsMathErrnoDefault() const override { return false; }
++
++  RuntimeLibType GetDefaultRuntimeLibType() const override {
++    return ToolChain::RLT_CompilerRT;
++  }
++  CXXStdlibType GetDefaultCXXStdlibType() const override {
++    return ToolChain::CST_Libcxx;
++  }
++  UnwindTableLevel
++  getDefaultUnwindTableLevel(const llvm::opt::ArgList &Args) const override {
++    return UnwindTableLevel::Asynchronous;
++  }
++
++  // PIC and PIE are opt-in (-fPIC, -fPIE): a program stays a non-PIE ET_EXEC
++  // unless it is linked -pie to load code at runtime (decided 2026-09-24).
++  bool isPICDefault() const override { return false; }
++  bool isPIEDefault(const llvm::opt::ArgList &Args) const override {
++    return false;
++  }
++  bool isPICDefaultForced() const override { return false; }
++  bool IsIntegratedAssemblerDefault() const override { return true; }
++
++  RuntimeLibType
++  GetRuntimeLibType(const llvm::opt::ArgList &Args) const override;
++  CXXStdlibType GetCXXStdlibType(const llvm::opt::ArgList &Args) const override;
++
++  void
++  AddClangSystemIncludeArgs(const llvm::opt::ArgList &DriverArgs,
++                            llvm::opt::ArgStringList &CC1Args) const override;
++  void AddClangCXXStdlibIncludeArgs(
++      const llvm::opt::ArgList &DriverArgs,
++      llvm::opt::ArgStringList &CC1Args) const override;
++  void AddCXXStdlibLibArgs(const llvm::opt::ArgList &Args,
++                           llvm::opt::ArgStringList &CmdArgs) const override;
++
++  const char *getDefaultLinker() const override { return "ld.lld"; }
++
++protected:
++  Tool *buildLinker() const override;
++  Tool *buildStaticLibTool() const override;
++};
++
++} // end namespace toolchains
++} // end namespace driver
++} // end namespace clang
++
++#endif // LLVM_CLANG_LIB_DRIVER_TOOLCHAINS_THYLACINE_H
+diff --git a/clang/tools/driver/driver.cpp b/clang/tools/driver/driver.cpp
+index 490136961..7d2d74c10 100644
+--- a/clang/tools/driver/driver.cpp
++++ b/clang/tools/driver/driver.cpp
+@@ -358,12 +358,24 @@ int clang_main(int Argc, char **Argv, const llvm::ToolContext &ToolContext) {
+                    /*Title=*/"clang LLVM compiler", VFS);
+   auto TargetAndMode = ToolChain::getTargetAndModeFromProgramName(ProgName);
+   TheDriver.setTargetAndMode(TargetAndMode);
+-  // If -canonical-prefixes is set, GetExecutablePath will have resolved Path
+-  // to the llvm driver binary, not clang. In this case, we need to use
+-  // PrependArg which should be clang-*. Checking just CanonicalPrefixes is
+-  // safe even in the normal case because PrependArg will be null so
+-  // setPrependArg will be a no-op.
+-  if (ToolContext.NeedsPrependArg || CanonicalPrefixes)
++  // PrependArg tells a sub-invocation which tool of the llvm multicall driver
++  // to become. It is needed exactly when the executable we will re-invoke
++  // (Path) does not itself name this tool: with -canonical-prefixes,
++  // GetExecutablePath resolves a tool-named *symlink* back to the llvm driver
++  // binary, so the child would dispatch on "llvm" and must be told the tool.
++  //
++  // When the tool is instead installed as a plain copy -- or on a target where
++  // getMainExecutable cannot canonicalise at all (no /proc/self/exe), so Path
++  // is just argv0 -- Path already names the tool and the child re-dispatches on
++  // argv[0]. Prepending there is not merely redundant but wrong: it shifts
++  // -cc1 to argv[2], the cc1 child fails clang_main's `Args[1] == "-cc1"` test
++  // and re-enters as a driver, and rejects its own -cc1 arguments. (The same
++  // shift breaks the in-process path, whose ExecuteCC1Tool reads ArgV[1] too.)
++  // So compare what we will exec against the tool we need it to be.
++  if (ToolContext.NeedsPrependArg ||
++      (CanonicalPrefixes && ToolContext.PrependArg &&
++       llvm::sys::path::filename(Path) !=
++           llvm::sys::path::filename(ToolContext.PrependArg)))
+     TheDriver.setPrependArg(ToolContext.PrependArg);
+ 
+   insertTargetAndModeArgs(TargetAndMode, Args, SavedStrings);
+diff --git a/libcxxabi/src/cxa_guard_impl.h b/libcxxabi/src/cxa_guard_impl.h
+index 191a58917..a65189350 100644
+--- a/libcxxabi/src/cxa_guard_impl.h
++++ b/libcxxabi/src/cxa_guard_impl.h
+@@ -161,6 +161,15 @@ uint32_t PlatformThreadID() {
+   static_assert(sizeof(mach_port_t) == sizeof(uint32_t), "");
+   return static_cast<uint32_t>(pthread_mach_thread_np(std::__libcpp_thread_get_current_id()));
+ }
++#elif defined(__thylacine__) && _LIBCPP_HAS_THREAD_API_PTHREAD
++uint32_t PlatformThreadID() {
++  // Thylacine (pouch/musl): syscall(SYS_gettid) is the ENOSYS sentinel, so every
++  // thread would read back the same bogus id and false-trip the recursion check
++  // on a concurrent first-init. pthread_self() is a distinct per-thread value;
++  // its low 32 bits suffice here (the atomic init byte is the real
++  // synchronization -- the id is only the recursion heuristic). Mirrors __APPLE__.
++  return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(std::__libcpp_thread_get_current_id()));
++}
+ #elif defined(SYS_gettid) && _LIBCPP_HAS_THREAD_API_PTHREAD
+ uint32_t PlatformThreadID() {
+   static_assert(sizeof(pid_t) == sizeof(uint32_t), "");
+diff --git a/libcxxabi/src/cxa_thread_atexit.cpp b/libcxxabi/src/cxa_thread_atexit.cpp
+index 402a52c74..c918b12e2 100644
+--- a/libcxxabi/src/cxa_thread_atexit.cpp
++++ b/libcxxabi/src/cxa_thread_atexit.cpp
+@@ -106,7 +106,7 @@ namespace {
+ 
+ #endif // HAVE___CXA_THREAD_ATEXIT_IMPL
+ 
+-#if defined(__linux__) || defined(__Fuchsia__)
++#if defined(__linux__) || defined(__Fuchsia__) || defined(__thylacine__)
+ extern "C" {
+ 
+   _LIBCXXABI_FUNC_VIS int __cxa_thread_atexit(Dtor dtor, void* obj, void* dso_symbol) throw() {
+@@ -142,5 +142,5 @@ extern "C" {
+ #endif // HAVE___CXA_THREAD_ATEXIT_IMPL
+   }
+ } // extern "C"
+-#endif // defined(__linux__) || defined(__Fuchsia__)
++#endif // defined(__linux__) || defined(__Fuchsia__) || defined(__thylacine__)
+ } // namespace __cxxabiv1
+diff --git a/llvm/include/llvm/ADT/bit.h b/llvm/include/llvm/ADT/bit.h
+index 5971b7504..fe212e70b 100644
+--- a/llvm/include/llvm/ADT/bit.h
++++ b/llvm/include/llvm/ADT/bit.h
+@@ -30,7 +30,8 @@
+ 
+ #if defined(__linux__) || defined(__GNU__) || defined(__HAIKU__) ||            \
+     defined(__Fuchsia__) || defined(__EMSCRIPTEN__) || defined(__NetBSD__) ||  \
+-    defined(__OpenBSD__) || defined(__DragonFly__) || defined(__managarm__)
++    defined(__OpenBSD__) || defined(__DragonFly__) || defined(__managarm__) ||  \
++    defined(__thylacine__)
+ #include <endian.h>
+ #elif defined(_AIX)
+ #include <sys/machine.h>
+diff --git a/llvm/include/llvm/ExecutionEngine/Orc/ExecutionUtils.h b/llvm/include/llvm/ExecutionEngine/Orc/ExecutionUtils.h
+index e42c90256..bb6944346 100644
+--- a/llvm/include/llvm/ExecutionEngine/Orc/ExecutionUtils.h
++++ b/llvm/include/llvm/ExecutionEngine/Orc/ExecutionUtils.h
+@@ -383,6 +383,20 @@ private:
+   ObjectLinkingLayer &L;
+ };
+ 
++#if defined(__thylacine__)
++
++class LLJIT;
++
++/// Build the process-symbols JITDylib for a statically linked Thylacine host.
++///
++/// Pass to LLJITBuilder::setProcessSymbolsJITDylibSetup(). The default setup
++/// reaches process symbols via dlopen(NULL), which a static musl binary cannot
++/// do; this one populates the JITDylib from a table fixed at link time. See
++/// ThylacineProcessSymbols.cpp for why the two simpler repairs do not work.
++LLVM_ABI Expected<JITDylibSP> thylacineProcessSymbolsSetup(LLJIT &J);
++
++#endif // __thylacine__
++
+ } // end namespace orc
+ } // end namespace llvm
+ 
+diff --git a/llvm/include/llvm/ExecutionEngine/Orc/MemoryMapper.h b/llvm/include/llvm/ExecutionEngine/Orc/MemoryMapper.h
+index 41c308926..9bb9ce8b9 100644
+--- a/llvm/include/llvm/ExecutionEngine/Orc/MemoryMapper.h
++++ b/llvm/include/llvm/ExecutionEngine/Orc/MemoryMapper.h
+@@ -18,6 +18,7 @@
+ #include "llvm/Support/Compiler.h"
+ #include "llvm/Support/Process.h"
+ 
++#include <map>
+ #include <mutex>
+ 
+ namespace llvm {
+@@ -127,6 +128,70 @@ private:
+   size_t PageSize;
+ };
+ 
++#if defined(__thylacine__)
++
++/// Thylacine (Clade CL-7b): maps JIT memory onto an I-42 dual-mapped code
++/// Burrow -- one physical region with an RW writer alias and an RX exec alias.
++///
++/// Thylacine has no mprotect and its mmap ignores PROT, so InProcessMemoryMapper
++/// cannot raise a mapping to executable and this is the only mapper that works
++/// there. Reservations are keyed and handed out in EXEC-alias coordinates
++/// (relocations must resolve to where code is fetched); prepare() returns the
++/// matching writer-alias pointer, exactly as SharedMemoryMapper returns a local
++/// mapping of remote pages. See ThylacineMemoryMapper.cpp.
++///
++/// Requires the process to hold CAP_JIT; reserve() reports a distinguishable
++/// permission error if it does not.
++class LLVM_ABI DualMapMemoryMapper final : public MemoryMapper {
++public:
++  DualMapMemoryMapper(size_t PageSize);
++
++  static Expected<std::unique_ptr<DualMapMemoryMapper>> Create();
++
++  unsigned int getPageSize() override { return PageSize; }
++
++  void reserve(size_t NumBytes, OnReservedFunction OnReserved) override;
++
++  char *prepare(jitlink::LinkGraph &G, ExecutorAddr Addr,
++                size_t ContentSize) override;
++
++  void initialize(AllocInfo &AI, OnInitializedFunction OnInitialized) override;
++
++  void deinitialize(ArrayRef<ExecutorAddr> Allocations,
++                    OnDeinitializedFunction OnDeInitialized) override;
++
++  void release(ArrayRef<ExecutorAddr> Reservations,
++               OnReleasedFunction OnRelease) override;
++
++  ~DualMapMemoryMapper() override;
++
++private:
++  struct Allocation {
++    size_t Size;
++    std::vector<shared::WrapperFunctionCall> DeinitializationActions;
++  };
++
++  struct Reservation {
++    uint64_t WriterBase;
++    size_t Size;
++    std::vector<ExecutorAddr> Allocations;
++  };
++
++  /// Exec address -> writer address, or null if [Addr, Addr+Span) is not
++  /// wholly inside a held reservation. Caller must hold Mutex.
++  char *writerFor(ExecutorAddr Addr, size_t Span = 0);
++
++  std::mutex Mutex;
++  /// Ordered, unlike InProcessMemoryMapper's DenseMap: prepare() has to find
++  /// the reservation *containing* an address, not one keyed by it.
++  std::map<ExecutorAddr, Reservation> Reservations;
++  DenseMap<ExecutorAddr, Allocation> Allocations;
++
++  size_t PageSize;
++};
++
++#endif // __thylacine__
++
+ class LLVM_ABI SharedMemoryMapper final : public MemoryMapper {
+ public:
+   struct SymbolAddrs {
+diff --git a/llvm/include/llvm/TargetParser/Triple.h b/llvm/include/llvm/TargetParser/Triple.h
+index 9c83abeeb..90d9bec2c 100644
+--- a/llvm/include/llvm/TargetParser/Triple.h
++++ b/llvm/include/llvm/TargetParser/Triple.h
+@@ -252,7 +252,8 @@ public:
+     Serenity,
+     Vulkan, // Vulkan SPIR-V
+     CheriotRTOS,
+-    LastOSType = CheriotRTOS
++    Thylacine, // Plan 9-heritage ARM64 capability OS
++    LastOSType = Thylacine
+   };
+   enum EnvironmentType {
+     UnknownEnvironment,
+@@ -892,6 +893,8 @@ public:
+ 
+   bool isOSManagarm() const { return getOS() == Triple::Managarm; }
+ 
++  bool isOSThylacine() const { return getOS() == Triple::Thylacine; }
++
+   bool isShaderStageEnvironment() const {
+     EnvironmentType Env = getEnvironment();
+     return Env == Triple::Pixel || Env == Triple::Vertex ||
+diff --git a/llvm/lib/ExecutionEngine/Orc/CMakeLists.txt b/llvm/lib/ExecutionEngine/Orc/CMakeLists.txt
+index 8c78c0250..50d3bec1b 100644
+--- a/llvm/lib/ExecutionEngine/Orc/CMakeLists.txt
++++ b/llvm/lib/ExecutionEngine/Orc/CMakeLists.txt
+@@ -44,6 +44,8 @@ add_llvm_component_library(LLVMOrcJIT
+   MachOPlatform.cpp
+   MapperJITLinkMemoryManager.cpp
+   MemoryMapper.cpp
++  ThylacineMemoryMapper.cpp
++  ThylacineProcessSymbols.cpp
+   ELFNixPlatform.cpp
+   Mangling.cpp
+   ObjectLinkingLayer.cpp
+diff --git a/llvm/lib/ExecutionEngine/Orc/TargetProcess/RegisterEHFrames.cpp b/llvm/lib/ExecutionEngine/Orc/TargetProcess/RegisterEHFrames.cpp
+index 1856181e3..13ab84012 100644
+--- a/llvm/lib/ExecutionEngine/Orc/TargetProcess/RegisterEHFrames.cpp
++++ b/llvm/lib/ExecutionEngine/Orc/TargetProcess/RegisterEHFrames.cpp
+@@ -13,6 +13,49 @@
+ #include "llvm/Support/DynamicLibrary.h"
+ #include "llvm/Support/raw_ostream.h"
+ 
++// Thylacine (CL-7b-2): assert the unwinder rather than probing for it.
++//
++// config-ix.cmake settles HAVE_(DE)REGISTER_FRAME with check_symbol_exists,
++// which COMPILES AND LINKS a probe. A cross configure for aarch64-thylacine has
++// no libunwind on its link line, so the probe fails and LLVM concludes the
++// platform has no unwinder -- taking the fallback arm below, which resolves
++// __register_frame through DynamicLibrary::SearchForAddressOfSymbol. Thylacine
++// binaries are statically linked and there is no loader, so that lookup can
++// NEVER succeed: measured on-device as "could not register eh-frame:
++// __register_frame function not found", with every JIT materialization failing
++// behind it, so llvmpipe could not compile a single shader.
++//
++// The probe's answer is wrong, not its question. libunwind.a supplies these
++// symbols, and every Thylacine binary that reaches this code links the C++
++// runtime that carries them (verified with llvm-nm on the built osmesa-prove).
++// Asserting it here rather than in the CMake cache keeps the fact next to the
++// code that depends on it, costs one translation unit to rebuild instead of
++// regenerating config.h, and cannot be lost by a build that configures LLVM
++// some other way. If it ever becomes untrue the result is a loud
++// undefined-symbol link error, not a silent runtime fallback.
++//
++// THE FAMILY IS THREE FACTS, NOT TWO, and the third is what makes the first
++// two usable. libgcc's __register_frame takes a whole .eh_frame section;
++// libunwind's takes ONE FDE, and LLVM tells them apart by probing for
++// __unw_add_dynamic_fde (see the comment above processFDE in
++// RuntimeDyld/RTDyldMemoryManager.cpp). Asserting only the first two says "the
++// unwinder exists" while leaving LLVM to call it the libgcc way: measured
++// on-device as libunwind rejecting the section start with "bad fde: FDE is
++// really a CIE", twice, followed by a snare:segv. All three probes fail for
++// the SAME reason -- no libunwind on the cross configure's link line -- so all
++// three are answered together or the answer is worse than useless.
++#if defined(__thylacine__)
++#ifndef HAVE_REGISTER_FRAME
++#define HAVE_REGISTER_FRAME 1
++#endif
++#ifndef HAVE_DEREGISTER_FRAME
++#define HAVE_DEREGISTER_FRAME 1
++#endif
++#ifndef HAVE_UNW_ADD_DYNAMIC_FDE
++#define HAVE_UNW_ADD_DYNAMIC_FDE 1
++#endif
++#endif // __thylacine__
++
+ #define DEBUG_TYPE "orc"
+ 
+ using namespace llvm;
+diff --git a/llvm/lib/ExecutionEngine/Orc/ThylacineMemoryMapper.cpp b/llvm/lib/ExecutionEngine/Orc/ThylacineMemoryMapper.cpp
+new file mode 100644
+index 000000000..78c27c4eb
+--- /dev/null
++++ b/llvm/lib/ExecutionEngine/Orc/ThylacineMemoryMapper.cpp
+@@ -0,0 +1,421 @@
++//===- ThylacineMemoryMapper.cpp - JIT over a dual-mapped code Burrow -----===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// Thylacine (Clade CL-7b): an orc::MemoryMapper backed by the I-42 code
++// Burrow.
++//
++// InProcessMemoryMapper cannot work here, and not for a small reason.
++// Thylacine enforces W^X at page-table granularity with no way to change a
++// mapping's protections after the fact: there is no mprotect syscall at all,
++// and mmap accepts a PROT argument only to ignore it (every anonymous mapping
++// comes back RW). So the upstream shape -- reserve RW, write, then raise to RX
++// -- fails at its last step, and fails *late*: the reserve succeeds, the
++// content lands, and only the protect call reports that nothing here will ever
++// be executable.
++//
++// I-42 answers this with two mappings instead of one mutable one. A code
++// Burrow is a single physical region with a WRITER alias mapped RW and an EXEC
++// alias mapped RX, at unrelated virtual addresses; no page is ever writable and
++// executable, so W^X holds unchanged. Emission goes to the writer alias,
++// execution to the exec alias, and SYS_ICACHE_SYNC publishes one to the other.
++//
++// The reason this fits ORC so exactly is that ORC already draws the same line.
++// MemoryMapper::prepare() hands back *working memory* that need not be the
++// address the code will run at -- SharedMemoryMapper exists because a JIT
++// writing into another process writes at its own mapping of shared pages and
++// links against the executor's. Thylacine's two aliases are that same split
++// with both halves in one address space, so this mapper is essentially
++// SharedMemoryMapper's addressing over InProcessMemoryMapper's bookkeeping.
++//
++//===----------------------------------------------------------------------===//
++
++#include "llvm/ExecutionEngine/Orc/MemoryMapper.h"
++
++#if defined(__thylacine__)
++
++#include "llvm/ADT/STLExtras.h"
++#include "llvm/ExecutionEngine/Orc/Shared/AllocationActions.h"
++#include "llvm/Support/Error.h"
++#include "llvm/Support/ErrorHandling.h"
++#include "llvm/Support/Process.h"
++#include "llvm/Support/raw_ostream.h"
++
++#include <atomic>
++#include <cassert>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <future>
++#include <string>
++
++namespace {
++
++// The I-42 syscall trio (kernel/include/thylacine/syscall.h). Issued as inline
++// SVC rather than through libc: musl has no wrapper for a Thylacine-private
++// number, and routing them through syscall(3) would put this file at the mercy
++// of the pouch seam's number mapping. The numbers are ABI.
++enum : long {
++  SYS_JIT_CREATE = 101,
++  SYS_JIT_DESTROY = 102,
++  SYS_ICACHE_SYNC = 103,
++};
++
++// struct t_jit_region -- the SYS_JIT_CREATE out-parameter. Layout is pinned by
++// _Static_assert on the kernel side; mirrored here.
++struct JitRegion {
++  uint64_t WriterVA;
++  uint64_t ExecVA;
++};
++
++long jitCreate(size_t Length, JitRegion *Out) {
++  register long x0 __asm__("x0") = (long)Length;
++  register long x1 __asm__("x1") = (long)(uintptr_t)Out;
++  register long x8 __asm__("x8") = SYS_JIT_CREATE;
++  __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x8) : "memory", "cc");
++  return x0;
++}
++
++long jitDestroy(uint64_t WriterVA) {
++  register long x0 __asm__("x0") = (long)WriterVA;
++  register long x8 __asm__("x8") = SYS_JIT_DESTROY;
++  __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory", "cc");
++  return x0;
++}
++
++long icacheSync(uint64_t VA, size_t Length) {
++  register long x0 __asm__("x0") = (long)VA;
++  register long x1 __asm__("x1") = (long)Length;
++  register long x8 __asm__("x8") = SYS_ICACHE_SYNC;
++  __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x8) : "memory", "cc");
++  return x0;
++}
++
++// Thylacine returns -errno in x0. -13 (EACCES) is the CAP_JIT denial and is
++// worth naming: it is the difference between "this system cannot JIT" and
++// "this process was not permitted to", and a caller that cannot tell them
++// apart will misreport a capability problem as a broken port.
++// A bounded bring-up trace, off unless THYLA_JIT_TRACE is set in the
++// environment. This mapper sits between two layers that both report badly:
++// ORC's prepare() has no error channel, and a wrong writer pointer surfaces
++// as a fault inside memcpy, with nothing on the faulting stack naming the
++// mapper or saying whether reserve() or the lookup produced it. That is not a
++// hypothetical -- it is how CL-7b-2 spent two build rounds on a segv whose
++// address no reservation was anywhere near, and these two lines are what
++// finally named it. So the trace is kept and silenced rather than deleted:
++// the next bring-up on this surface will want it, and rebuilding it then
++// costs a build round that setting a variable does not.
++//
++// A budget rather than a flag because the interesting calls are the first few
++// -- once one allocation maps correctly they all do, and an unbounded trace
++// would bury a shader compile in address bookkeeping.
++//
++// Deliberately not LLVM_DEBUG: that compiles out of a release build, and the
++// device runs release. A diagnostic that is absent exactly where it is needed
++// is not a diagnostic.
++std::atomic<unsigned> TraceBudget{16};
++
++bool traceBudget() {
++  static const bool Enabled = ::getenv("THYLA_JIT_TRACE") != nullptr;
++  if (!Enabled)
++    return false;
++  unsigned B = TraceBudget.load(std::memory_order_relaxed);
++  while (B != 0 && !TraceBudget.compare_exchange_weak(
++                       B, B - 1, std::memory_order_relaxed))
++    ;
++  return B != 0;
++}
++
++llvm::Error jitError(const char *What, long RC) {
++  if (RC == -13)
++    return llvm::make_error<llvm::StringError>(
++        llvm::Twine(What) + ": permission denied (no CAP_JIT). A Thylacine "
++                            "process must hold the JIT capability before it "
++                            "can create executable memory.",
++        llvm::inconvertibleErrorCode());
++  return llvm::make_error<llvm::StringError>(
++      llvm::Twine(What) + " failed, rc=" + llvm::Twine(RC),
++      llvm::inconvertibleErrorCode());
++}
++
++} // namespace
++
++namespace llvm {
++namespace orc {
++
++DualMapMemoryMapper::DualMapMemoryMapper(size_t PageSize)
++    : PageSize(PageSize) {}
++
++Expected<std::unique_ptr<DualMapMemoryMapper>> DualMapMemoryMapper::Create() {
++  auto PageSize = sys::Process::getPageSize();
++  if (!PageSize)
++    return PageSize.takeError();
++  return std::make_unique<DualMapMemoryMapper>(*PageSize);
++}
++
++void DualMapMemoryMapper::reserve(size_t NumBytes,
++                                  OnReservedFunction OnReserved) {
++  JitRegion R = {0, 0};
++  if (long RC = jitCreate(NumBytes, &R))
++    return OnReserved(jitError("SYS_JIT_CREATE", RC));
++
++  // Success with an unfilled out-parameter would be indistinguishable from a
++  // real region here, and would hand out a reservation based at zero -- every
++  // later prepare() then resolves to a small offset from null. Nothing in the
++  // ABI permits it, which is exactly why it is worth one branch to refuse
++  // rather than to discover downstream.
++  if (R.WriterVA == 0 || R.ExecVA == 0)
++    return OnReserved(make_error<StringError>(
++        "SYS_JIT_CREATE reported success but left the region unset",
++        inconvertibleErrorCode()));
++
++  if (traceBudget())
++    errs() << "[thyla-jit] reserve " << NumBytes << " -> exec "
++           << (void *)R.ExecVA << " writer " << (void *)R.WriterVA << "\n";
++
++  {
++    std::lock_guard<std::mutex> Lock(Mutex);
++    auto &Res = Reservations[ExecutorAddr(R.ExecVA)];
++    Res.WriterBase = R.WriterVA;
++    Res.Size = NumBytes;
++  }
++
++  // The reservation is handed out in EXEC-alias coordinates: that is where the
++  // code will be fetched from, so that is the address space relocations must be
++  // resolved in. The writer alias never appears in a LinkGraph.
++  OnReserved(ExecutorAddrRange(ExecutorAddr(R.ExecVA), NumBytes));
++}
++
++char *DualMapMemoryMapper::writerFor(ExecutorAddr Addr, size_t Span) {
++  auto R = Reservations.upper_bound(Addr);
++  // An assert is not enough here, and the difference is not academic: a release
++  // build compiles it out, and `R--` on begin() is undefined behaviour on a map
++  // iterator. What that produced in practice was not a crash at the mistake but
++  // a plausible-looking pointer computed from the tree's sentinel, handed back
++  // to a caller that memcpy'd through it and died somewhere else entirely.
++  if (R == Reservations.begin())
++    return nullptr; // below every reservation, or none are held
++  R--;
++
++  // upper_bound()-1 finds the greatest base <= Addr, which is a weaker claim
++  // than "Addr is inside that reservation" -- an address past the end of the
++  // last region lands on it just as readily. Bound the hit, span included, or
++  // the miss is silent again one region further along.
++  ExecutorAddrDiff Off = Addr - R->first;
++  if (Off > R->second.Size || Span > R->second.Size - Off)
++    return nullptr;
++
++  // Same-offset-in-both-aliases is the kernel's contract, not an assumption:
++  // one Burrow, two views, so an instruction sits at the same displacement from
++  // each base. That is what lets a JIT compute branch targets in exec
++  // coordinates while storing the bytes through the writer.
++  return reinterpret_cast<char *>(R->second.WriterBase) + Off;
++}
++
++char *DualMapMemoryMapper::prepare(jitlink::LinkGraph &G, ExecutorAddr Addr,
++                                   size_t ContentSize) {
++  std::lock_guard<std::mutex> Lock(Mutex);
++  char *W = writerFor(Addr, ContentSize);
++
++  if (!W) {
++    // prepare() has no error channel -- ORC's contract is that the address came
++    // from reserve() and therefore must resolve, so a miss is a bug in this
++    // mapper rather than a runtime condition to report. Die naming it. The
++    // alternative is what happened before: return the miss as a pointer and let
++    // the caller fault inside memcpy, where nothing on the stack mentions the
++    // mapper and the address looks like an offset from zero.
++    std::string Msg;
++    raw_string_ostream OS(Msg);
++    OS << "DualMapMemoryMapper::prepare: " << (void *)Addr.getValue() << " + "
++       << ContentSize << " is inside no reservation (" << Reservations.size()
++       << " held";
++    for (const auto &KV : Reservations)
++      OS << "; exec " << (void *)KV.first.getValue() << " writer "
++         << (void *)KV.second.WriterBase << " size " << KV.second.Size;
++    OS << ")";
++    report_fatal_error(Twine(OS.str()));
++  }
++
++  if (traceBudget())
++    errs() << "[thyla-jit] prepare " << (void *)Addr.getValue() << " + "
++           << ContentSize << " -> writer " << (void *)W << "\n";
++
++  return W;
++}
++
++void DualMapMemoryMapper::initialize(MemoryMapper::AllocInfo &AI,
++                                     OnInitializedFunction OnInitialized) {
++  ExecutorAddr MinAddr(~0ULL);
++  ExecutorAddr MaxAddr(0);
++
++  // Resolve the reservation once. initialize() has an error channel, unlike
++  // prepare(), so an unreserved MappingBase is reported rather than asserted.
++  uint64_t WriterBase = 0;
++  ExecutorAddr ExecBase;
++  {
++    std::lock_guard<std::mutex> Lock(Mutex);
++    auto R = Reservations.upper_bound(AI.MappingBase);
++    if (R == Reservations.begin())
++      return OnInitialized(make_error<StringError>(
++          "DualMapMemoryMapper: allocation below every reservation",
++          inconvertibleErrorCode()));
++    R--;
++    // Containment, not just ordering -- see writerFor(). An address past the
++    // end of the highest reservation also lands on it.
++    if (AI.MappingBase - R->first >= R->second.Size)
++      return OnInitialized(make_error<StringError>(
++          "DualMapMemoryMapper: allocation outside every reservation",
++          inconvertibleErrorCode()));
++    WriterBase = R->second.WriterBase;
++    ExecBase = R->first;
++  }
++  auto WriterFor = [&](ExecutorAddr A) {
++    return reinterpret_cast<char *>(WriterBase) + (A - ExecBase);
++  };
++
++  for (auto &Segment : AI.Segments) {
++    auto Base = AI.MappingBase + Segment.Offset;
++    auto Size = Segment.ContentSize + Segment.ZeroFillSize;
++
++    if (Base < MinAddr)
++      MinAddr = Base;
++    if (Base + Size > MaxAddr)
++      MaxAddr = Base + Size;
++
++    // Zero-fill through the WRITER alias. Upstream memsets at Base, which is an
++    // exec-alias address here and therefore read-only -- the one place a
++    // faithful copy of InProcessMemoryMapper would fault instead of misbehave.
++    std::memset(WriterFor(Base + Segment.ContentSize), 0, Segment.ZeroFillSize);
++
++    // No protection call, and none possible: both aliases were fixed at create.
++    // A segment asking for Write gets the exec alias's RX like every other, so
++    // JIT'd code that writes to its own data section at RUNTIME would fault.
++    // Link-time writes are unaffected -- JITLink routes all content through
++    // prepare(), i.e. the writer alias -- which covers the GOT and stubs, the
++    // only writable groups llvmpipe is known to emit. Recorded rather than
++    // rejected: failing initialize() on a Write group would refuse allocations
++    // that work.
++    if ((Segment.AG.getMemProt() & MemProt::Exec) == MemProt::Exec) {
++      // Publish: clean-to-PoU + I-cache invalidate, so a fetch through the exec
++      // alias sees what the writer alias stored. Data-only segments need none
++      // -- ARMv8 data caches are PIPT, so a load through either alias of the
++      // same physical page is already coherent; it is only the instruction
++      // fetch path that has to be told.
++      if (long RC = icacheSync(Base.getValue(), Size))
++        return OnInitialized(jitError("SYS_ICACHE_SYNC", RC));
++    }
++  }
++
++  auto DeinitializeActions = shared::runFinalizeActions(AI.Actions);
++  if (!DeinitializeActions)
++    return OnInitialized(DeinitializeActions.takeError());
++
++  {
++    std::lock_guard<std::mutex> Lock(Mutex);
++    auto &Alloc = Allocations[MinAddr];
++    Alloc.Size = MaxAddr - MinAddr;
++    Alloc.DeinitializationActions = std::move(*DeinitializeActions);
++    // Key this by the RESERVATION's base, not by AI.MappingBase. The two are
++    // the same address only for the first allocation out of a fresh region;
++    // every later one is carved from the leftover and starts partway in.
++    //
++    // The line this replaces came from InProcessMemoryMapper, where
++    // Reservations is a DenseMap and every lookup is key-exact -- so an
++    // operator[] insert at a non-base key is inert there. Here the container is
++    // ordered, because prepare() asks it which region CONTAINS an address, and
++    // under those semantics the inserted default entry {WriterBase 0, Size 0}
++    // is not inert: it becomes the greatest base <= every subsequent address
++    // and wins the lookup, resolving writer pointers to 0 + offset.
++    //
++    // That is #118 exactly. One spurious entry at 0x1004b0000 sent the third
++    // allocation's segment at 0x1004b2000 to writer 0x2000, and
++    // BasicLayout::apply stored through it.
++    //
++    // find(), not operator[], so this can never mint a reservation again.
++    if (auto It = Reservations.find(ExecBase); It != Reservations.end())
++      It->second.Allocations.push_back(MinAddr);
++  }
++
++  OnInitialized(MinAddr);
++}
++
++void DualMapMemoryMapper::deinitialize(
++    ArrayRef<ExecutorAddr> Bases,
++    MemoryMapper::OnDeinitializedFunction OnDeinitialized) {
++  Error AllErr = Error::success();
++
++  {
++    std::lock_guard<std::mutex> Lock(Mutex);
++    for (auto Base : llvm::reverse(Bases)) {
++      if (Error Err = shared::runDeallocActions(
++              Allocations[Base].DeinitializationActions))
++        AllErr = joinErrors(std::move(AllErr), std::move(Err));
++      // Upstream resets protections to RW here so the range can be reused.
++      // Nothing to reset: the aliases have carried fixed permissions since
++      // create, and reuse writes through the writer alias exactly as the first
++      // use did.
++      Allocations.erase(Base);
++    }
++  }
++
++  OnDeinitialized(std::move(AllErr));
++}
++
++void DualMapMemoryMapper::release(ArrayRef<ExecutorAddr> Bases,
++                                  OnReleasedFunction OnReleased) {
++  Error Err = Error::success();
++
++  for (auto Base : Bases) {
++    std::vector<ExecutorAddr> AllocAddrs;
++    uint64_t WriterBase = 0;
++    {
++      std::lock_guard<std::mutex> Lock(Mutex);
++      auto It = Reservations.find(Base);
++      if (It == Reservations.end())
++        continue;
++      WriterBase = It->second.WriterBase;
++      AllocAddrs.swap(It->second.Allocations);
++    }
++
++    std::promise<MSVCPError> P;
++    auto F = P.get_future();
++    deinitialize(AllocAddrs, [&](Error Err) { P.set_value(std::move(Err)); });
++    if (Error E = F.get())
++      Err = joinErrors(std::move(Err), std::move(E));
++
++    // Destroy names the WRITER alias, not the exec alias the reservation is
++    // keyed by. The kernel remembers the pairing and tears down both, which is
++    // why there is no way to release half a region.
++    if (long RC = jitDestroy(WriterBase))
++      Err = joinErrors(std::move(Err), jitError("SYS_JIT_DESTROY", RC));
++
++    std::lock_guard<std::mutex> Lock(Mutex);
++    Reservations.erase(Base);
++  }
++
++  OnReleased(std::move(Err));
++}
++
++DualMapMemoryMapper::~DualMapMemoryMapper() {
++  std::vector<ExecutorAddr> ReservationAddrs;
++  {
++    std::lock_guard<std::mutex> Lock(Mutex);
++    ReservationAddrs.reserve(Reservations.size());
++    for (const auto &R : Reservations)
++      ReservationAddrs.push_back(R.first);
++  }
++
++  std::promise<MSVCPError> P;
++  auto F = P.get_future();
++  release(ReservationAddrs, [&](Error Err) { P.set_value(std::move(Err)); });
++  cantFail(F.get());
++}
++
++} // namespace orc
++} // namespace llvm
++
++#endif // __thylacine__
+diff --git a/llvm/lib/ExecutionEngine/Orc/ThylacineProcessSymbols.cpp b/llvm/lib/ExecutionEngine/Orc/ThylacineProcessSymbols.cpp
+new file mode 100644
+index 000000000..ec41562b7
+--- /dev/null
++++ b/llvm/lib/ExecutionEngine/Orc/ThylacineProcessSymbols.cpp
+@@ -0,0 +1,181 @@
++//===- ThylacineProcessSymbols.cpp - Process symbols without a loader ----===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// Thylacine (Clade CL-7b): the process-symbols JITDylib for a statically
++// linked host with no dynamic loader.
++//
++// LLJIT links process symbols by default, and the default setup reaches them
++// the only way a hosted platform can: EPCDynamicLibrarySearchGenerator ->
++// SelfExecutorProcessControl::loadDylib(nullptr) -> dlopen(NULL). On Thylacine
++// every binary is statically linked and musl's static dlopen is a stub that
++// fails with "Dynamic loading not supported", so LLJITBuilder::create() itself
++// returns an error and the JIT never comes up at all.
++//
++// Two obvious repairs are both wrong, and it is worth writing down why.
++//
++// Making dlopen(NULL) succeed with a sentinel handle buys nothing:
++// SelfExecutorProcessControl::lookupSymbolsAsync resolves through
++// DynamicLibrary::getAddressOfSymbol(), which calls HandleSet::DLSym() on that
++// handle directly and never consults SearchForAddressOfSymbol(). So
++// DynamicLibrary::AddSymbol() -- the mechanism that exists for exactly this
++// situation -- is not on the path, and the sentinel would name a namespace in
++// which nothing can ever be found.
++//
++// Turning the flag off with setLinkProcessSymbolsByDefault(false) fails one
++// step later and just as fatally: setUpGenericLLVMIRPlatform() begins by
++// requiring a process-symbols JITDylib and errors out with "Native platforms
++// require a process symbols JITDylib" when there is none.
++//
++// The seam that does fit is setProcessSymbolsJITDylibSetup(). The platform gets
++// its JITDylib, the default link order is unchanged, and the contents come from
++// a table built at compile time instead of a loader at run time -- which is the
++// honest description of a static system. Each entry takes the address of a real
++// libc/libm function, so a name that this sysroot does not provide is a *build*
++// error rather than a silent hole.
++//
++// The table is deliberately "what a static host can name", not "what llvmpipe
++// needs": the second set is not knowable from here. A symbol the JIT wants and
++// this table lacks fails at lookup, by name, in ORC's usual "Symbols not found"
++// error -- which is the diagnostic that tells us what to add.
++//
++//===----------------------------------------------------------------------===//
++
++#include "llvm/ExecutionEngine/Orc/ExecutionUtils.h"
++
++#if defined(__thylacine__)
++
++#include "llvm/ExecutionEngine/Orc/Core.h"
++#include "llvm/ExecutionEngine/Orc/LLJIT.h"
++#include "llvm/Support/Error.h"
++
++#include <cmath>
++#include <cstring>
++
++// The unwinder pair, declared exactly as llvm/lib/ExecutionEngine/RuntimeDyld/
++// RTDyldMemoryManager.cpp declares them. libunwind spells the parameter
++// `const void *`; the two are ABI-identical for a pointer, and matching LLVM's
++// own declaration inside an LLVM file is the honest precedent.
++//
++// These have C linkage, so unlike every entry below them a WRONG signature here
++// would link silently rather than fail the build -- which is exactly why the
++// declaration is copied from a known-good source instead of written from memory.
++extern "C" void __register_frame(void *);
++extern "C" void __deregister_frame(void *);
++
++namespace llvm {
++namespace orc {
++
++Expected<JITDylibSP> thylacineProcessSymbolsSetup(LLJIT &J) {
++  auto &ES = J.getExecutionSession();
++  auto &JD = ES.createBareJITDylib("<Process Symbols>");
++
++  SymbolMap M;
++  auto Add = [&](StringRef Name, void *Addr) {
++    M[ES.intern(Name)] = ExecutorSymbolDef(
++        ExecutorAddr::fromPtr(Addr),
++        JITSymbolFlags::Exported | JITSymbolFlags::Callable);
++  };
++
++  // Every entry takes the address of the real library function, which is what
++  // makes this list self-checking -- but be precise about how far that goes.
++  // It catches a name this sysroot does not provide, and a cast to a signature
++  // the named function does not have. It does NOT catch binding one name to a
++  // different function of compatible type: <cmath> supplies a real
++  // `float sin(float)` overload, so writing Add("sinf", &::sin) cast to
++  // float(float) compiles happily. Both halves of that were measured, not
++  // assumed.
++  //
++  // The signature in each macro is load-bearing, not decoration. <cmath>
++  // injects C++ overloads of the double-named functions into the global
++  // namespace, so a bare &::acos is ambiguous and will not compile; the
++  // static_cast picks the C function the JIT will actually call. (The
++  // f-suffixed names have no overload set and would have worked bare -- doing
++  // them the same way keeps one rule instead of two.)
++#define THYLA_F1(f) Add(#f, reinterpret_cast<void *>(static_cast<float (*)(float)>(&::f)))
++#define THYLA_F2(f) Add(#f, reinterpret_cast<void *>(static_cast<float (*)(float, float)>(&::f)))
++#define THYLA_D1(f) Add(#f, reinterpret_cast<void *>(static_cast<double (*)(double)>(&::f)))
++#define THYLA_D2(f) Add(#f, reinterpret_cast<void *>(static_cast<double (*)(double, double)>(&::f)))
++
++  // The unwinder. ORC's EH-frame registration resolves these THROUGH this
++  // JITDylib rather than linking them, so their absence is not a link error --
++  // it is a run-time "could not register eh-frame: __register_frame function
++  // not found", and every materialization that follows fails with it. Measured
++  // on-device: that is exactly the next thing the JIT asked for once the dlopen
++  // was out of the way, and libunwind.a supplies both.
++  Add("__register_frame", reinterpret_cast<void *>(&::__register_frame));
++  Add("__deregister_frame", reinterpret_cast<void *>(&::__deregister_frame));
++
++  // Emitted by the backend for aggregate copies and initialisation, not by
++  // anything in the IR the JIT client wrote. No overload set, so no cast.
++  Add("memcpy", reinterpret_cast<void *>(&::memcpy));
++  Add("memmove", reinterpret_cast<void *>(&::memmove));
++  Add("memset", reinterpret_cast<void *>(&::memset));
++  Add("memcmp", reinterpret_cast<void *>(&::memcmp));
++
++  // libm: the calls that survive lowering when the target has no instruction
++  // for them. Both widths -- a float-only shader still reaches the double
++  // forms through constant folding and promotion.
++  THYLA_F1(acosf);      THYLA_D1(acos);
++  THYLA_F1(asinf);      THYLA_D1(asin);
++  THYLA_F1(atanf);      THYLA_D1(atan);
++  THYLA_F2(atan2f);     THYLA_D2(atan2);
++  THYLA_F1(ceilf);      THYLA_D1(ceil);
++  THYLA_F2(copysignf);  THYLA_D2(copysign);
++  THYLA_F1(cosf);       THYLA_D1(cos);
++  THYLA_F1(coshf);      THYLA_D1(cosh);
++  THYLA_F1(expf);       THYLA_D1(exp);
++  THYLA_F1(exp2f);      THYLA_D1(exp2);
++  THYLA_F1(expm1f);     THYLA_D1(expm1);
++  THYLA_F1(fabsf);      THYLA_D1(fabs);
++  THYLA_F2(fdimf);      THYLA_D2(fdim);
++  THYLA_F1(floorf);     THYLA_D1(floor);
++  THYLA_F2(fmaxf);      THYLA_D2(fmax);
++  THYLA_F2(fminf);      THYLA_D2(fmin);
++  THYLA_F2(fmodf);      THYLA_D2(fmod);
++  THYLA_F2(hypotf);     THYLA_D2(hypot);
++  THYLA_F1(logf);       THYLA_D1(log);
++  THYLA_F1(log10f);     THYLA_D1(log10);
++  THYLA_F1(log1pf);     THYLA_D1(log1p);
++  THYLA_F1(log2f);      THYLA_D1(log2);
++  THYLA_F1(nearbyintf); THYLA_D1(nearbyint);
++  THYLA_F2(powf);       THYLA_D2(pow);
++  THYLA_F2(remainderf); THYLA_D2(remainder);
++  THYLA_F1(rintf);      THYLA_D1(rint);
++  THYLA_F1(roundf);     THYLA_D1(round);
++  THYLA_F1(sinf);       THYLA_D1(sin);
++  THYLA_F1(sinhf);      THYLA_D1(sinh);
++  THYLA_F1(sqrtf);      THYLA_D1(sqrt);
++  THYLA_F1(tanf);       THYLA_D1(tan);
++  THYLA_F1(tanhf);      THYLA_D1(tanh);
++  THYLA_F1(truncf);     THYLA_D1(trunc);
++
++  // The odd signatures out.
++  Add("fmaf", reinterpret_cast<void *>(
++                  static_cast<float (*)(float, float, float)>(&::fmaf)));
++  Add("fma", reinterpret_cast<void *>(
++                 static_cast<double (*)(double, double, double)>(&::fma)));
++  Add("ldexpf", reinterpret_cast<void *>(
++                    static_cast<float (*)(float, int)>(&::ldexpf)));
++  Add("ldexp", reinterpret_cast<void *>(
++                   static_cast<double (*)(double, int)>(&::ldexp)));
++
++#undef THYLA_F1
++#undef THYLA_F2
++#undef THYLA_D1
++#undef THYLA_D2
++
++  if (auto Err = JD.define(absoluteSymbols(std::move(M))))
++    return std::move(Err);
++
++  return &JD;
++}
++
++} // namespace orc
++} // namespace llvm
++
++#endif // __thylacine__
+diff --git a/llvm/lib/ExecutionEngine/RuntimeDyld/RTDyldMemoryManager.cpp b/llvm/lib/ExecutionEngine/RuntimeDyld/RTDyldMemoryManager.cpp
+index 10160ddbf..a0bcaf369 100644
+--- a/llvm/lib/ExecutionEngine/RuntimeDyld/RTDyldMemoryManager.cpp
++++ b/llvm/lib/ExecutionEngine/RuntimeDyld/RTDyldMemoryManager.cpp
+@@ -25,6 +25,32 @@
+ #include <unistd.h>
+ #endif
+ 
++// Thylacine (CL-7b-2): the same assertion as
++// lib/ExecutionEngine/Orc/TargetProcess/RegisterEHFrames.cpp -- see the long
++// comment there for why config-ix.cmake's check_symbol_exists probe answers
++// wrongly on a cross build, and why a SearchForAddressOfSymbol fallback can
++// never work on a statically linked system with no loader.
++//
++// Mesa's gallivm reaches the ORC/JITLink path, not this one, so this file is
++// not on the CL-7 critical path. It carries the identical defect, though, and a
++// latent one is still one -- anything that does take the RTDyld path would fail
++// the same way for the same reason.
++// HAVE_UNW_ADD_DYNAMIC_FDE is the third of the family and belongs with the
++// other two: it is what selects the per-FDE processFDE walk below over the
++// whole-section libgcc convention, exactly as this file's own comment above
++// processFDE explains.
++#if defined(__thylacine__)
++#ifndef HAVE_REGISTER_FRAME
++#define HAVE_REGISTER_FRAME 1
++#endif
++#ifndef HAVE_DEREGISTER_FRAME
++#define HAVE_DEREGISTER_FRAME 1
++#endif
++#ifndef HAVE_UNW_ADD_DYNAMIC_FDE
++#define HAVE_UNW_ADD_DYNAMIC_FDE 1
++#endif
++#endif // __thylacine__
++
+ namespace llvm {
+ 
+ RTDyldMemoryManager::~RTDyldMemoryManager() = default;
+diff --git a/llvm/lib/Support/Unix/Path.inc b/llvm/lib/Support/Unix/Path.inc
+index fc71ca46d..89cc308fa 100644
+--- a/llvm/lib/Support/Unix/Path.inc
++++ b/llvm/lib/Support/Unix/Path.inc
+@@ -130,7 +130,7 @@ const file_t kInvalidFile = -1;
+     defined(__CYGWIN__) || defined(__DragonFly__) || defined(_AIX) ||          \
+     defined(__GNU__) ||                                                        \
+     (defined(__sun__) && defined(__svr4__) || defined(__HAIKU__)) ||           \
+-    defined(__managarm__)
++    defined(__managarm__) || defined(__thylacine__)
+ static int test_dir(char ret[PATH_MAX], const char *dir, const char *bin) {
+   struct stat sb;
+   char fullpath[PATH_MAX];
+@@ -326,6 +326,24 @@ std::string getMainExecutable(const char *argv0, void *MainAddr) {
+       return std::string(real_path);
+     break; // Found entry, but realpath failed.
+   }
++#elif defined(__thylacine__)
++  // Thylacine has no /proc/self/exe, and dladdr is inert in a static musl
++  // binary (dlopen/dladdr are ENOSYS stubs). Resolve from argv[0] + $PATH --
++  // the classical detection, like OpenBSD/Haiku. clang's InstalledDir +
++  // resource-dir discovery + cc1/ld.lld sub-spawn all depend on this returning
++  // a real path.
++  //
++  // An ABSOLUTE argv0 IS the executable path -- return it directly. getprogpath
++  // routes through test_dir -> realpath(), which fails on Thylacine (musl
++  // realpath needs /proc/self/fd, absent here), so the general path drops
++  // InstalledDir to "" -> clang builds an empty-path -cc1 command -> posix_spawn
++  // fails EINVAL. The direct return is also how the executable is actually named
++  // (joey spawns absolute paths); a $PATH search would only re-derive it.
++  if (argv0 && argv0[0] == '/')
++    return argv0;
++  char exe_path[PATH_MAX];
++  if (getprogpath(exe_path, argv0) != NULL)
++    return exe_path;
+ #elif defined(HAVE_DLOPEN)
+   // Use dladdr to get executable path if available.
+   Dl_info DLInfo;
+@@ -564,6 +582,12 @@ static bool is_local_impl(struct STATVFS &Vfs) {
+   // The file system can have an arbitrary structure on z/OS; must go with the
+   // conservative answer.
+   return false;
++#elif defined(__thylacine__)
++  // Thylacine's FS is 9P (network-transparent, ARCH 6.5), and musl's statvfs has
++  // no f_flags/MNT_LOCAL; "remote" is both accurate and the conservative answer
++  // (LLVM uses is_local only as a hint -- no file-backed mmap on Thylacine).
++  (void)Vfs;
++  return false;
+ #else
+   return !!(STATVFS_F_FLAG(Vfs) & MNT_LOCAL);
+ #endif
+diff --git a/llvm/lib/TargetParser/Triple.cpp b/llvm/lib/TargetParser/Triple.cpp
+index a4f9dd42c..d9fd9dc42 100644
+--- a/llvm/lib/TargetParser/Triple.cpp
++++ b/llvm/lib/TargetParser/Triple.cpp
+@@ -341,6 +341,8 @@ StringRef Triple::getOSTypeName(OSType Kind) {
+   case Vulkan: return "vulkan";
+   case CheriotRTOS:
+     return "cheriotrtos";
++  case Thylacine:
++    return "thylacine";
+   }
+ 
+   llvm_unreachable("Invalid OSType");
+@@ -754,6 +756,7 @@ static Triple::OSType parseOS(StringRef OSName) {
+       .StartsWith("serenity", Triple::Serenity)
+       .StartsWith("vulkan", Triple::Vulkan)
+       .StartsWith("cheriotrtos", Triple::CheriotRTOS)
++      .StartsWith("thylacine", Triple::Thylacine)
+       .Default(Triple::UnknownOS);
+ }
+ 

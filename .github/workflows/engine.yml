@@ -1,0 +1,66 @@
+# THROWAWAY: not to land.
+name: engine-on-linux
+on:
+  push:
+    branches: ['try/**']
+jobs:
+  native:
+    name: native
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 355
+    env:
+      WEBKITFORK: /home/runner/projects/webkit-thylacine
+    steps:
+      - uses: actions/checkout@v4
+      - name: tools
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build clang lld unifdef pkg-config ruby gperf ccache libegl-dev libgles-dev zlib1g-dev libharfbuzz-dev libicu-dev libjpeg-dev libpng-dev libwebp-dev libxml2-dev libsqlite3-dev libfreetype-dev libfontconfig-dev libcurl4-openssl-dev libpsl-dev libssl-dev autoconf automake libtool > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
+          cat > "$RUNNER_TEMP/step" <<'S'
+          #!/bin/bash
+          # step NAME CMD...: runs CMD, its output to a file; one line with rc and seconds, the end of the output when red
+          n=$1; shift; t=$(date +%s); "$@" > "$RUNNER_TEMP/$n.out" 2>&1; r=$?; e=$(( $(date +%s) - t ))
+          echo "STEP $n rc $r ${e}s $(df -m / | awk 'NR==2{print $4}') MB free" | tee -a "$RUNNER_TEMP/steps"
+          grep -E '\[build.sh\]' "$RUNNER_TEMP/$n.out" | tail -n 12; [ $r = 0 ] || tail -n 40 "$RUNNER_TEMP/$n.out"; exit $r
+          S
+          chmod +x "$RUNNER_TEMP/step"; nproc; free -m | head -n 2; df -m / | tail -n 1; cmake --version | head -n 1; clang --version | head -n 1
+      - name: the whole engine's source and the port
+        run: |
+          "$RUNNER_TEMP/step" forage tools/forage.sh webkit
+          cd "$WEBKITFORK" && "$RUNNER_TEMP/step" whole git sparse-checkout disable && git apply --index "$GITHUB_WORKSPACE/.b5/port.diff" && git diff --cached --stat | tail -n 1; du -sm Source
+      - name: compiled objects from the last run
+        uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/.cache/ccache
+          key: ccn-${{ github.run_id }}
+          restore-keys: ccn-
+      - name: configure
+        run: |
+          sed -i '/HyphaCalls/d' "$WEBKITFORK/Source/WTF/wtf/PlatformThylacine.cmake"
+          "$RUNNER_TEMP/step" configure cmake -S "$WEBKITFORK" -B /home/runner/b -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release -DPORT=Thylacine -DDEVELOPER_MODE=OFF -DENABLE_WEBKIT=OFF -DENABLE_TOOLS=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache || { grep -nE 'CMake Error|Could NOT|missing:' "$RUNNER_TEMP/configure.out" | head -n 40; exit 1; }
+          grep -E 'ENABLE_|USE_' "$RUNNER_TEMP/configure.out" | grep -E ' ON$' | awk '{print $2}' | tr '\n' ' ' | cut -c1-3000
+      - name: build
+        run: |
+          export CCACHE_COMPILERCHECK=content CCACHE_MAXSIZE=6G NINJA_STATUS='[%f/%t %es] '; ccache -z > /dev/null
+          (while sleep 600; do echo "$(date -u +%H:%M:%SZ) $(tail -c 300 "$RUNNER_TEMP/build.out" | tr '\r' '\n' | tail -n 1 | cut -c1-100) | $(free -m | awk 'NR==2{print $7" MB available"}') $(df -m / | awk 'NR==2{print $4" MB disk"}')"; done) &
+          r=0; s=$(date +%s); timeout 270m ninja -C /home/runner/b -j4 -k 0 WebCore > "$RUNNER_TEMP/build.out" 2>&1 || r=$?
+          echo "STEP WebCore rc $r $(( $(date +%s) - s ))s: $(tail -n 1 "$RUNNER_TEMP/build.out" | cut -c1-140)" | tee -a "$RUNNER_TEMP/steps"; ccache -s | head -n 12
+          python3 .b5/errs.py "$RUNNER_TEMP/build.out"
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: /home/runner/.cache/ccache
+          key: ccn-${{ github.run_id }}
+      - name: every step
+        if: always()
+        run: |
+          cat "$RUNNER_TEMP/steps"; ! grep -v ' rc 0 ' "$RUNNER_TEMP/steps"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-logs
+          path: |
+            ${{ runner.temp }}/*.out
+            /home/runner/b/CMakeCache.txt
+            /home/runner/b/cmakeconfig.h
+          retention-days: 5
