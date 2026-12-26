@@ -167,10 +167,11 @@ looked for once at the start, says that nobody owns this system yet. Then corvus
 identity, no user and no clearance, whatever lies there, and every verb but `FOUND` (21)
 answers `Unfounded` (9): above all `USER_CREATE`, whose bootstrap would let the first caller
 make itself the first user. `FOUND` has two steps on one connection. *Begin* takes a name
-and a passphrase, makes the user's and the system's key pairs, keeps their four wraps in
-memory for that connection alone and answers with the one phrase of both; it writes
+and a passphrase, and a key for `imperium` or none (vote M147), makes the user's and the
+system's key pairs, keeps their four wraps and the key's verifier in memory for that connection alone and answers with the one phrase of both; it writes
 nothing. *Commit* removes whatever has the names of the four files, readable or not, since
-nothing there was ever loaded, and voids what the disk still owes of them (`Owed::void`); then it writes the user's wraps and `identity.db`, then the
+nothing there was ever loaded, and voids what the disk still owes of them (`Owed::void`); then it writes the user's wraps and `identity.db`, then
+the eligibility for `imperium` with its verifier if there is a key (`found_admin`, whose failure fails the commit), then the
 system's two wraps, then renames the mark to `founded`, each step synced before the next. That last step
 is the founding: a cut before it leaves a system that asks again. `store::turn` gives the mark
 its name back when the disk refuses to save that: the

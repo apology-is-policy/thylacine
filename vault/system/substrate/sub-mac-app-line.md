@@ -24,7 +24,7 @@ hazards: []
 abis: []
 design: ["docs/MAC-RUNNER.md"]
 created: 2026-11-14
-updated: 2026-12-24
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -47,7 +47,11 @@ user, and nothing else.
 
 - **The line.** `serve(Config, pasteboard, log)` connects to `Config.socket`, trying again every
   200 ms until QEMU listens, and again after each disconnect, as QEMU takes a new client then.
-  With `once` it returns after the first connection. The framing is `macline`'s, the crate the
+  With `once` it returns after the first connection. For a machine of this app's it connects only
+  when the other end of `Config.from` is gone, which the app lets go of as it lets the machine run: one that was
+  put away ([[sub-mac-app-machine]]) believes that it is connected to the app before this one, and
+  QEMU tells it of the change only if nobody is connected when its memory comes in, or somebody
+  connects after that. The framing is `macline`'s, the crate the
   guest's driver builds, with `End::App`:
   - frames before the driver's HELLO are discarded;
   - the app's HELLO (maxframe 65536) goes out before anything else;
