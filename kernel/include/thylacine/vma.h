@@ -18,6 +18,7 @@
 #ifndef THYLACINE_VMA_H
 #define THYLACINE_VMA_H
 
+#include <thylacine/rendez.h>
 #include <thylacine/types.h>
 
 struct Proc;
@@ -377,11 +378,16 @@ int vma_detach_range_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
                         struct vma_dead *dead);
 
 // What an unmap took from its addresses and has still to give back. It lives with the
-// call, which does not return before burrow_gone_end has emptied it.
+// call, which does not return before burrow_gone_end has emptied it. Any call may release a
+// piece of `leaving`, and frees what died of that piece itself, so what no lock holder counts
+// is a piece for each thread. The unmap's own call waits for them: freed after its return,
+// that memory could have its program refused at a limit for what it has given back.
 struct vma_gone {
-    struct vma_dead  dead;      // of the mappings that are gone; while `linked`, under as->lock
+    struct vma_dead  dead;      // of the mappings that went in the unmap's hold: the call's own
     struct Vma      *leaving;   // mappings in no list of the space, linked by `next`
     struct vma_gone *next;      // AddrSpace.leaving
+    struct vma_help *helps;     // the other calls that are freeing a piece; under as->lock
+    struct Rendez    unhelped;  // the call, until there is none
     u64              tables;    // from here to tables_end empty tables are still linked
     u64              tables_end;
     bool             settles;   // the detach had a payer
@@ -398,10 +404,12 @@ struct vma_gone {
 //     Burrow that has more mappings than the list shows (burrow_lazy_extend);
 //   - a fork copies whole Burrows, so it finishes what is leaving first
 //     (burrow_fork_ahead).
-// With no struct for a part, that part is released in the hold. A shared-in mapping never
-// leaves, for its sharer's teardown looks for it in the list or not at all; nor does a
-// device window, whose claim is free when the unmap returns. The leaves of either go in the
-// hold, and past GONE_TABLES the tables they empty after it.
+// With no struct for a part, that part is released in the hold. A mapping that another Proc
+// shared in never leaves, for its sharer's teardown looks for it in the list or not at all,
+// and a program has at most one for each open file; nor does a device window, which only a
+// driver has, and whose claim is free when the unmap returns. A waterhole's mapping leaves,
+// though it counts as shared in. The leaves of any go in the hold, and past GONE_TABLES the
+// tables they empty after it.
 #define GONE_TABLES 64u
 //
 // *out is written on every path. Caller holds as->lock, then calls burrow_gone_end.
@@ -409,8 +417,22 @@ int vma_unmap_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
                  u64 vaddr, u64 length, struct vma_gone *out);
 
 // Releases SCHED_LOOP_STRIDE pages of what is leaving, a mapping with none counting for
-// one. Any call may, under as->lock; what is dead then is in gone->dead, for the unmap's own.
-void vma_leaving_piece_in(struct AddrSpace *as, struct vma_gone *gone);
+// one. Any call may, under as->lock, and what is dead then is added to its own *dead. A
+// Burrow and the claim of the mapping that let it go are so in one hand, which frees the
+// first before it settles the second.
+void vma_leaving_piece_in(struct AddrSpace *as, struct vma_gone *gone, struct vma_dead *dead);
+
+// Another call's piece, on that call's stack, from the hold that released it until it is
+// free. Both under as->lock. A call that is to die does not wait: it lets its helpers go
+// (vma_help_forget_in), and then `of` is NULL.
+struct vma_help {
+    struct vma_gone  *of;
+    struct vma_help  *next;
+    struct vma_help **at;       // what points here
+};
+void vma_help_begin_in(struct vma_gone *gone, struct vma_help *help);
+void vma_help_end_in(struct vma_help *help);
+void vma_help_forget_in(struct vma_gone *gone);
 
 // DISTRO D-3b / B-1a': place a mapping at a CHOSEN address over whatever is
 // there. The MAP_FIXED primitive: musl's map_library reserves a whole-span

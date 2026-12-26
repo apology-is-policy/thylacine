@@ -22,6 +22,21 @@ needed the operator.
 
 
 ---
+## 2026-12-26 (corona, 11:17Z-11:32Z): a helper frees what it takes, and is waited for
+
+Branch corona/after-landing, on dfe6c7492, for after the landing. Opus 5.6.
+
+**The bound that leda missed is made (S29-581), and it was missing in a second place.** A helper of a long unmap left what died to the unmap's own call, which could so be owed as much as it had mappings while the next long unmap began. And a waterhole's mappings never left in pieces, so one call was owed a claim for each of up to 32,768 with no helper at all. Now whoever releases a piece frees it, the unmap sleeps until its helpers are done, and a waterhole's mappings leave like others. A claim and the Burrow that died with its mapping stay in one hand, which is why no list has to be shared.
+
+**The unmap that is to die** does not wait. It clears its name in each helper's record and goes, for the record that names it is on its stack.
+
+**The host fixture had to learn two things.** A helper frees memory before its own unmap has taken its range, which the shadow took for the unmap's end when that range was empty. And a call that has returned must have its record wiped, or a helper that still writes to it goes unnoticed: the planted fault survived until then.
+
+**A test that was missing (S29-584, from aux's question):** a reader that sets O_NONBLOCK on a terminal.
+
+**Not run when this was written:** five of the eight new planted faults on the Pi; the kernel stack check, which matters here, for a fork that helps can now end in a file's last close; `/pouch-hello-pty` with its new leg; any whole boot; an audit round.
+
+---
 ## 2026-12-26 (corona, 11:06Z-11:12Z): another agent reads the merge
 
 Branch corona/relief. Opus 5.6. leda, whose branches these four files came from, read the merge in `9p_client.c`, `burrow.c`, `vma.c` and `addrspace.c` and what they call, by reading only: nothing that holds the landing up, and four P3. They are in this landing, because the long gates had not begun.

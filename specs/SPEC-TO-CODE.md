@@ -4151,7 +4151,9 @@ second invariant and why both buggy cfgs are judged on it.
 - **`ReleaseLeft(m)`** -> `kernel/vma.c::vma_leaving_piece_in`, called by
   `kernel/burrow.c::burrow_gone_end` before the call returns, and by
   `ready_in` before a fork copies and before another long unmap takes its
-  range. The model's guard on
+  range. (The model frees a Burrow in the step that lets it go. In the code whoever takes the
+  piece frees it after the unlock, and the unmap's call waits for that: `struct vma_help`,
+  2026-12-26.) The model's guard on
   `Extend`, nothing of the Burrow leaving, is `burrow_lazy_extend`'s
   `maps != maps_here`: a mapping that is leaving counts in `mapping_count`
   and not in the list. Witnesses: `long_loops.mapped_where_it_leaves`,

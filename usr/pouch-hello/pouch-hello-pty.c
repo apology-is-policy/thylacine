@@ -26,6 +26,7 @@
  *                                    line", 2026-08-17)
  *   cooked ^D                     -> a read ends without it; on an empty
  *                                    line it returns 0, once
+ *   O_NONBLOCK                    -> a read of an empty line is EAGAIN
  *   close(master)                 -> SIGHUP handler fires + slave EOF
  *                                    (drain-then-EOF)
  *   kill/raise of a tty signum    -> EPERM (receive-only; the kernel
@@ -44,6 +45,7 @@
 #include <signal.h>
 #include <termios.h>
 #include <poll.h>
+#include <pthread.h>
 #include <pty.h>
 #include <sys/ioctl.h>
 
@@ -75,6 +77,17 @@ static int wait_flag(volatile sig_atomic_t *flag, int fd)
 		poll(&p, 1, 10);
 	}
 	return *flag != 0;
+}
+
+/* Ends a read that waits although it was told not to, so that it fails with a line. */
+static volatile sig_atomic_t answered;
+static void *type_a_line_late(void *mfd)
+{
+	for (int i = 0; i < 500 && !answered; i++)
+		poll(0, 0, 10);
+	if (!answered && write(*(const int *)mfd, "\n", 1) != 1)
+		perror("pouch-hello-pty: the late line");
+	return 0;
 }
 
 int main(int argc, char **argv)
@@ -218,6 +231,27 @@ int main(int argc, char **argv)
 	CHECK(poll(&in, 1, 0) == 0, "once: the terminal goes on");
 	r = read(mfd, buf, sizeof(buf));
 	CHECK(r == 1 && buf[0] == 'z', "echo is z (no ^D)");
+
+	/* --- H3. O_NONBLOCK: an empty line is EAGAIN, not a wait -------- */
+	{
+		const int fl = fcntl(sfd, F_GETFL);
+		pthread_t late;
+		CHECK(fl >= 0 && fcntl(sfd, F_SETFL, fl | O_NONBLOCK) == 0 &&
+		      (fcntl(sfd, F_GETFL) & O_NONBLOCK), "the slave is told not to wait");
+		CHECK(pthread_create(&late, 0, type_a_line_late, &mfd) == 0, "a thread that types in five seconds");
+		errno = 0;
+		r = read(sfd, buf, sizeof(buf));
+		const int e = errno;
+		answered = 1;
+		CHECK(r == -1 && e == EAGAIN, "a read of the empty line is EAGAIN at once");
+		CHECK(pthread_join(late, 0) == 0, "and nobody had to type");
+		CHECK(write(mfd, "n\r", 2) == 2 && poll(&in, 1, 5000) == 1, "master types n CR");
+		CHECK(read(sfd, buf, sizeof(buf)) == 2 && buf[0] == 'n' && buf[1] == '\n',
+		      "a line that is there is read as ever");
+		CHECK(fcntl(sfd, F_SETFL, fl) == 0, "and the slave waits again");
+		r = read(mfd, buf, sizeof(buf));
+		CHECK(r == 3 && buf[0] == 'n' && buf[1] == '\r' && buf[2] == '\n', "echo is n CRNL");
+	}
 
 	/* --- I. the receive-only tty family + widened sigaction -------- */
 	sa.sa_handler = on_hup;

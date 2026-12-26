@@ -1085,7 +1085,8 @@ int burrow_dontneed(struct Proc *p, u64 vaddr, size_t length);
 // and takes the whole range from its addresses (vma_unmap_in); then what it held is given
 // back in pieces. So a refused call changes nothing, and a sibling thread finds the range
 // mapped whole or not at all. When the call returns every page is free that nothing else
-// holds, and paid for by nobody, whoever helped.
+// holds, and paid for by nobody, whoever helped, unless the thread is to die: that one does
+// not wait for a helper to end.
 //
 // The caller holds no lock and has checked that the range may go. Returns 0; the
 // detach's refusal; -T_E_IO for a thread that is to die, with nothing unmapped.
@@ -1101,10 +1102,8 @@ int burrow_detach_range(struct Proc *p, u64 vaddr, u64 length);
 // other's is left, and helps those to their ends. Others may go on unmapping for as long
 // as they like, and it waits for that, but not for a thread that is to die. So the mappings
 // of a space number PROC_VMA_MAX, as many again while one long unmap gives back, and a
-// piece for each shorter one. That counts mappings and not what they leave dead: helpers take
-// the mappings to their ends and leave the Burrows to the unmap's own call. While that waits
-// for its CPU, the next long unmap may start, so a thread can be owed the records of as many
-// Burrows as its own unmap had mappings. It frees them as soon as it runs.
+// piece for each shorter one. What they leave dead is a piece for each thread too: who
+// releases it frees it before it takes more (struct vma_gone).
 int  burrow_unmap_ahead(struct Proc *p, u64 vaddr, u64 length);
 void burrow_gone_end(struct AddrSpace *as, struct vma_gone *gone);
 

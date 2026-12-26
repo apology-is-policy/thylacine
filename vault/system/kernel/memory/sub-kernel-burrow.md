@@ -1068,15 +1068,22 @@ phenotype's `munmap`, for a range of any length. It has three steps.
    A mapping past that leaves the list with what it holds.
 3. *What left is given back* (`burrow_gone_end`), a piece at a time. `struct vma_gone` is on
    the call's stack and linked in `AddrSpace.leaving` until it is empty, and the call does
-   not return before. Another call that helps (`leaving_finish_in`) takes pieces, under the lock,
-   but what is dead after one it leaves in `gone->dead` for the unmap's own call, which frees it.
+   not return before. Another call that helps (`leaving_finish_in`) takes a piece under the lock
+   and frees what died of it after the unlock, into a `struct vma_dead` of its own. Until that is
+   free its `struct vma_help` stands in `gone->helps`, and the unmap's call sleeps on
+   `gone->unhelped` until there is none.
 
 So a refused call changes nothing, a sibling finds the range mapped whole or not at all,
 and when the call returns every page that nothing else holds is free: the space's budget, the
-account and the pool have it back. Until 2026-12-26 a helper freed what it had taken, so an unmap
-could return first, and a program at its account's limit be refused the memory it had just given
-back (audit round 10 B, F2; `long_loops.help_frees_nothing`, and on the host a sleeping unmap
-that ends inside its helper). A thread that is to die ends the
+account and the pool have it back. Until 2026-12-26 a helper freed what it had taken and nobody
+waited for it, so an unmap could return first, and a program at its account's limit be refused the
+memory it had just given back (audit round 10 B, F2). For some hours after that a helper freed
+nothing, which left all of it to one thread (below). Now it frees and is waited for
+(`long_loops.the_unmap_waits_for_its_helper`, and on the host a sleeping unmap that ends inside its
+helper). A thread that is to die does not wait. It clears `of` in each help and leaves, for a
+helper always frees what it holds, and one that finds `of` empty touches the unmap's stack no more
+(`long_loops.a_dying_unmap_does_not_wait`). The wait is as long as one piece takes to free, which
+may include a file's last close at a server; the unmap would have made that close itself. A thread that is to die ends the
 call in the first step only, with nothing unmapped (`long_loops.dying_unmap`). The first form (2026-12-25, never on
 `main`) unmapped piece by piece, and what a sibling mapped meanwhile could have it refused
 after its first piece (audit round 28, F2).
@@ -1086,10 +1093,15 @@ list. That is why a long unmap finishes the others' first. It then takes its own
 same hold, so at most one call at a time has more than a piece still to give back, and a
 space has at most `PROC_VMA_MAX` mappings, as many again that leave, and 256 for each
 short unmap (`long_loops.one_leaves_at_a_time`). Before that rule each thread in an unmap
-could hold 65,280 of them, counted nowhere (audit round 29, F2). The rule counts mappings. The
-Burrows they leave dead wait for the unmap's own call, whoever helped, and the next long unmap may
-start meanwhile, so for those the scheduler is the bound and no rule (leda's reading of the
-landing, 2026-12-26, S29-581). Two calls that give back at
+could hold 65,280 of them, counted nowhere (audit round 29, F2). What the mappings leave dead, the
+Burrows and the claims, has the same bound: who releases a piece frees it before it takes another,
+so a thread holds the records of 256 mappings (`long_loops.help_frees_what_it_takes`), and those of
+what its own hold took whole: shares, at most one for each open file, and a driver's device windows,
+for which there is no such bound.
+While helpers left the dead to the unmap's call, that could wait for its CPU with as many as it had
+mappings, and the next long unmap start beside it; and a waterhole's mappings did not leave at all,
+so one call was owed a claim for each of 32,768 (leda's reading of the landing, 2026-12-26,
+S29-581; `long_loops.waterholes_leave`). Two calls that give back at
 once are two entries in `AddrSpace.leaving`, and either may end first
 (`long_loops.the_older_ends_first`).
 

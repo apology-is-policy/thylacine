@@ -191,8 +191,10 @@ mapping that the range only cuts leaves in part, as a mapping of its own. No add
 it any more. `vma_leaving_piece_in` gives it back, 256 pages at each call, and a page that
 is leaving counts as mapped for `NoOrphan` ([[spec-capacity]], `Unmap` and `ReleaseLeft`).
 With no struct for a part, that part is released in the hold (`long_loops.no_struct`). A
-shared-in mapping never leaves: its sharer's teardown finds it in the list or not at all. Nor
-does a device window, whose claim another call may ask for next (`may_leave`).
+mapping that another Proc shared in never leaves: its sharer's teardown finds it in the list or
+not at all. Nor does a device window, whose claim another call may ask for next (`may_leave`). A
+waterhole's mapping leaves, though it counts on the shared-in axis: no teardown looks for it, and a
+program can have one page mapped 32,768 times (`long_loops.waterholes_leave`).
 
 *Phase 1 decides every refusal and mutates nothing.* The shape first
 (`-T_E_INVAL`: a zero length, an unaligned base or length, a wrap, an end above
@@ -404,11 +406,12 @@ a cut that is refused its second piece gives the first one's share back, and the
 sleep. So a removal adds both to a `struct vma_dead` of its caller's: the Burrows that lost their
 last mapping, and the holds that did. `vma_dead_finish`, after the unlock, frees the Burrows and
 then settles the claims, so the account pays until the pages have gone. The record is on the
-caller's stack and no other removal sees it, with one exception. An unmap of a long range has it
-in its `struct vma_gone`, for the mappings that go in the hold and then for those of each later
-piece, which another call may take (`vma_leaving_piece_in`). So it is under `as->lock` while the
-unmap is linked, and only the unmap's own call finishes it. No mapping that leaves late has a claim: `may_leave` admits neither a
-share nor a device window, and nothing else is claimed. A free inline (`vma_free`) is for a mapping that has no claim,
+caller's stack and no other removal sees it. An unmap of a long range has one in its
+`struct vma_gone` for the mappings that go in the hold, and whoever releases a later piece
+(`vma_leaving_piece_in`) brings its own. So a claim is always in one hand with the Burrow that died
+with its mapping. A claim whose Burrow lived on is in the hand of whoever took that mapping, and may
+be settled while another frees the Burrow: the mapping that let the Burrow go had a claim of the
+same account's, which is settled after the free. A free inline (`vma_free`) is for a mapping that has no claim,
 and stops the machine at one that ends there.
 
 Every removal adds to the record and none begins it anew, so a caller may give one to several under

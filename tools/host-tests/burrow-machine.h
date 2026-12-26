@@ -90,6 +90,18 @@ bool thread_die_pending(struct Thread *t) {
     return g_dying;
 }
 
+// One thread: a call that waits for one below it on this stack would wait for ever. So it is
+// told what a thread that is to die is told, and counted.
+static u64 g_let_go;
+int sleep(struct Rendez *r, int (*cond)(void *), void *arg) {
+    (void)r;
+    if (g_locks) FAIL("a sleep under a lock");
+    if (cond(arg)) return SLEEP_OK;
+    g_let_go++;
+    return SLEEP_INTR;
+}
+int wakeup(struct Rendez *r) { (void)r; return 0; }
+
 // ---- Memory ---------------------------------------------------------------------------
 
 struct page *_g_struct_pages;

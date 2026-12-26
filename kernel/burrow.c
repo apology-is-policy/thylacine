@@ -1944,27 +1944,30 @@ static bool leaves_ahead(struct AddrSpace *as, u64 at, u64 end, bool fork) {
     }
 }
 
-// After a piece of what leaves: lets the lock go for a sibling and for the CPU, and first of
-// all, in the call whose unmap it is, frees what that piece and others' help left dead.
-static void leaving_gap(struct AddrSpace *as, struct vma_dead *dead) {
+// After a piece of what leaves: lets the lock go for a sibling and for the CPU.
+static void leaving_gap(struct AddrSpace *as) {
     spin_unlock(&as->lock);
-    if (dead) vma_dead_finish(dead);
     piece_gap(as, 0);
     sched_loop_offer(SCHED_LOOP_STRIDE - 1u);
     spin_lock(&as->lock);
 }
 
-// Gives back what other calls' unmaps have taken and still hold. Others may go on
-// unmapping for as long as they like, so a thread that is to die does not wait for that:
-// true, and then the lock is free. What dies is left to the unmap's own call, which does not
-// return before it is free: freed here, that call could end first, and its program be refused
-// at a limit for memory it has given back.
+// Gives back what other calls' unmaps have taken and still hold, and frees what dies of it.
+// Others may go on unmapping for as long as they like, so a thread that is to die does not
+// wait for that: true, and then the lock is free.
 static bool leaving_finish_in(struct AddrSpace *as) {
     struct vma_gone *g = as->leaving;
     while (g) {
         if (!g->leaving) { g = g->next; continue; }
-        vma_leaving_piece_in(as, g);
-        leaving_gap(as, NULL);
+        struct vma_dead dead = { 0 };
+        struct vma_help help;
+        vma_leaving_piece_in(as, g, &dead);
+        vma_help_begin_in(g, &help);
+        spin_unlock(&as->lock);
+        vma_dead_finish(&dead);
+        spin_lock(&as->lock);
+        vma_help_end_in(&help);          // before the CPU goes: its call may be waiting
+        leaving_gap(as);
         if (thread_die_pending(current_thread())) {
             spin_unlock(&as->lock);
             return true;
@@ -2023,6 +2026,10 @@ int burrow_protect(struct Proc *p, u64 vaddr, size_t length, u32 prot, bool seal
     return rc < 0 ? rc : 0;
 }
 
+static int gone_unhelped(void *arg) {
+    return __atomic_load_n(&((struct vma_gone *)arg)->helps, __ATOMIC_ACQUIRE) == NULL;
+}
+
 void burrow_gone_end(struct AddrSpace *as, struct vma_gone *gone) {
     // The tables first: they are paid for, no other call finds them, and the last drop of a
     // file may sleep. Others may have mapped the range again, and touched it: such a table
@@ -2034,16 +2041,24 @@ void burrow_gone_end(struct AddrSpace *as, struct vma_gone *gone) {
         spin_unlock(&as->lock);
         sched_loop_offer(SCHED_LOOP_STRIDE - 1u);
     }
-    if (!gone->linked) {                 // nobody else has seen it
-        vma_dead_finish(&gone->dead);
-        return;
-    }
+    vma_dead_finish(&gone->dead);
+    if (!gone->linked) return;           // nobody else has seen it
     spin_lock(&as->lock);
-    while (gone->leaving || gone->dead.burrows || gone->dead.owed) {
-        vma_leaving_piece_in(as, gone);
-        struct vma_dead dead = gone->dead;
-        gone->dead = (struct vma_dead){ 0 };
-        leaving_gap(as, &dead);
+    while (gone->leaving) {
+        struct vma_dead dead = { 0 };
+        vma_leaving_piece_in(as, gone, &dead);
+        spin_unlock(&as->lock);
+        vma_dead_finish(&dead);
+        spin_lock(&as->lock);
+        leaving_gap(as);
+    }
+    // Nothing is left to take, so nobody begins to help any more. Who is at it still holds a
+    // piece, and frees that whatever becomes of its Proc.
+    while (gone->helps) {
+        spin_unlock(&as->lock);
+        const int woken = sleep(&gone->unhelped, gone_unhelped, gone);
+        spin_lock(&as->lock);
+        if (woken != SLEEP_OK) vma_help_forget_in(gone);
     }
     struct vma_gone **at = &as->leaving;
     while (*at && *at != gone) at = &(*at)->next;

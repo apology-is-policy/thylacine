@@ -877,9 +877,10 @@ room for one: `vma_alloc` asks whether the Burrow has been claimed, and the clai
 the mapping is made. What a removal leaves to be done after the unlock is one record of the
 remover's own, `struct vma_dead`: the Burrows that lost their last mapping, and the holds that did.
 `vma_dead_finish` frees the first and only then settles the second, giving the CPU away as it goes.
-A thread that helps a long unmap adds to that record under `as->lock`, but only the remover takes
-from it, so nobody settles a claim while another is still freeing the pages, which is step 3 before
-step 2. (The first form of this was a list in the address space, searched by object at each removal.
+A thread that helps a long unmap has a record of its own for the piece it takes. A claim and the
+Burrow that died with its mapping are in one record, so nobody settles the last claim while another
+is still freeing the pages, which would be step 3 before step 2. The unmap waits for its helpers, so
+its program finds both done. (The first form of this was a list in the address space, searched by object at each removal.
 It cost half a second under `as->lock` for 32768 mappings, and it had to say whose each owed hold
 was.)
 

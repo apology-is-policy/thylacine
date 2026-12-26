@@ -969,9 +969,8 @@ void test_long_loops_one_leaves_at_a_time(void) {
     TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
 }
 
-// A fork finishes what another's unmap has still to give back, and frees nothing of it: that
-// is left to the unmap, which does not return before. Freed by the fork, the last of it could
-// still count at a limit when the program of the unmap asks for as much again.
+// A fork finishes what another's unmap has still to give back, and frees what dies of it: left
+// to the unmap, it would be as much as that had mappings, and another long unmap may begin.
 static u64 g_ll_live, g_ll_kept;
 static void ll_help_at_a_gap(u64 at) {
     if (at || g_ll_did) return;
@@ -984,7 +983,7 @@ static void ll_help_at_a_gap(u64 at) {
     g_ll_made = left ? -1 : 0;
     g_ll_kept = burrow_total_created() - burrow_total_destroyed() - g_ll_live;
 }
-void test_long_loops_help_frees_nothing(void) {
+void test_long_loops_help_frees_what_it_takes(void) {
     struct Proc *p = proc_alloc();
     TEST_ASSERT(p != NULL, "proc_alloc");
     g_ll_live   = burrow_total_created() - burrow_total_destroyed();
@@ -996,8 +995,110 @@ void test_long_loops_help_frees_nothing(void) {
     const u64 after = burrow_total_created() - burrow_total_destroyed() - g_ll_live;
     ll_space_free(p);
     TEST_ASSERT(va && rc == 0 && g_ll_made == 0, "fixture: a fork takes over the last of 600 mappings");
-    TEST_EXPECT_EQ(g_ll_kept, 88ull, "their Burrows are the unmap's to free");
-    TEST_EXPECT_EQ(after, 0ull, "and it has when it returns");
+    TEST_EXPECT_EQ(g_ll_kept, 0ull, "and leaves none of their Burrows to the unmap");
+    TEST_EXPECT_EQ(after, 0ull, "nothing is left");
+}
+
+// An unmap whose last piece another call has taken: it ends when that one has freed it, and
+// not before, for its program may ask for as much again. One that is to die does not wait,
+// and its helper ends without it. The piece is held here, in the place of a helper.
+static u32 g_ll_devices, g_ll_shared;
+static void ll_who_leaves_at_a_gap(u64 at);
+static struct vma_gone g_ll_helped;
+static struct Proc    *g_ll_owner;
+static u32             g_ll_ended;
+static bool            g_ll_exited;
+static u64             g_ll_at_end;
+static void ll_owner(void *arg) {
+    burrow_gone_end((struct AddrSpace *)arg, &g_ll_helped);
+    g_ll_at_end = burrow_total_created() - burrow_total_destroyed();
+    __atomic_store_n(&g_ll_ended, 1u, __ATOMIC_RELEASE);
+    test_thread_park_terminal(&g_ll_exited);
+}
+static bool ll_owner_ended(void) { return __atomic_load_n(&g_ll_ended, __ATOMIC_ACQUIRE) != 0; }
+static const char *ll_helped_unmap(struct Proc *p, bool dies) {
+    struct AddrSpace *as = p->as;
+    const u64 live = burrow_total_created() - burrow_total_destroyed();
+    const u64 va   = ll_many(p, 400);
+    struct vma_dead dead = { 0 };
+    struct vma_help help;
+    if (!va) return "fixture: 400 mappings";
+    spin_lock(&as->lock);
+    const int rc = vma_unmap_in(as, true, p, va, 400 * PAGE_SIZE, &g_ll_helped);
+    if (rc == 0) vma_leaving_piece_in(as, &g_ll_helped, &dead);
+    vma_help_begin_in(&g_ll_helped, &help);
+    const bool all = rc == 0 && !g_ll_helped.leaving && dead.burrows;
+    spin_unlock(&as->lock);
+    g_ll_ended  = 0;
+    g_ll_exited = false;
+    g_ll_at_end = 0;
+    struct Thread *t = thread_create_with_arg(g_ll_owner, ll_owner, as);
+    const int tid = t ? t->tid : 0;
+    if (t) ready(t);
+    TEST_YIELD_UNTIL_SOFT(test_thread_sleeping(g_ll_owner, tid) || ll_owner_ended());
+    const bool waits = t && test_thread_sleeping(g_ll_owner, tid) && !ll_owner_ended();
+    if (dies) {
+        __atomic_store_n(&g_ll_owner->group_exit_msg, "killed", __ATOMIC_RELEASE);
+        (void)wakeup(&g_ll_helped.unhelped);
+        TEST_YIELD_UNTIL_SOFT(ll_owner_ended());
+    }
+    const bool early = ll_owner_ended();
+    const bool let_go = help.of == NULL;
+    if (early) g_ll_helped = (struct vma_gone){ 0 };    // its stack is another call's
+    vma_dead_finish(&dead);
+    spin_lock(&as->lock);
+    vma_help_end_in(&help);
+    spin_unlock(&as->lock);
+    TEST_YIELD_UNTIL_SOFT(ll_owner_ended());
+    if (t) test_thread_join_reaped(g_ll_owner, tid, &g_ll_exited);
+    __atomic_store_n(&g_ll_owner->group_exit_msg, NULL, __ATOMIC_RELEASE);
+    if (!all || !t)        return "fixture: an unmap of 400 mappings, and a helper with the last 144";
+    if (!waits)            return "the unmap waits for its helper";
+    if (early != dies)     return dies ? "one that is to die does not" : "until that has freed its piece";
+    if (let_go != dies)    return "and its helper knows it";
+    if (!dies && g_ll_at_end != live) return "all of it is free when it returns";
+    if (as->leaving || burrow_total_created() - burrow_total_destroyed() != live) return "nothing is left";
+    return NULL;
+}
+static void ll_helped_case(bool dies) {
+    struct Proc *p = proc_alloc();
+    g_ll_owner     = proc_alloc();
+    const char *err = p && g_ll_owner ? ll_helped_unmap(p, dies) : "proc_alloc";
+    if (p) ll_space_free(p);
+    if (g_ll_owner) ll_space_free(g_ll_owner);
+    g_ll_owner = NULL;
+    TEST_ASSERT(err == NULL, err);
+}
+void test_long_loops_the_unmap_waits_for_its_helper(void) { ll_helped_case(false); }
+void test_long_loops_a_dying_unmap_does_not_wait(void)    { ll_helped_case(true); }
+
+// A waterhole is mapped as often as its program likes, and each mapping has a claim: they
+// leave as other memory does, so no hold and no thread has all of them at once.
+void test_long_loops_waterholes_leave(void) {
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    const u64 live = burrow_total_created() - burrow_total_destroyed();
+    struct test_retained was = test_retained_now();
+    s64 h  = sys_waterhole_for_proc(p, PAGE_SIZE, 0), va = 0;
+    bool ok = h >= 0;
+    for (u32 i = 0; ok && i < 600; i++) {
+        s64 at = sys_burrow_map_file_for_proc(p, (u64)h, 0, PAGE_SIZE, BURROW_PROT_READ, BURROW_MAP_SHARED, 0);
+        if (i == 0) va = at;
+        ok = at > 0 && at == va + (s64)(i * PAGE_SIZE);
+    }
+    ok = h >= 0 && handle_close(p, (hidx_t)h) == 0 && ok;
+    const u32 counted = p->as->shared_map_pages;
+    g_ll_devices = g_ll_shared = 0;
+    g_ll_beside  = ll_who_leaves_at_a_gap;
+    s64 rc = ok ? ll_counted_detach(p, (u64)va, 600 * PAGE_SIZE) : -1;
+    const u32 gaps = g_ll_gaps, left = p->as->shared_map_pages;
+    ll_space_free(p);
+    TEST_ASSERT(ok && counted == 600, "fixture: a page mapped 600 times");
+    TEST_ASSERT(rc == 0 && left == 0, "all of it is unmapped");
+    TEST_EXPECT_EQ(gaps, 2u, "256 go in the hold and the rest in two pieces");
+    TEST_EXPECT_EQ(g_ll_shared, 88u, "the last of them seen after the first piece");
+    TEST_ASSERT(test_retained_same(&was), "every claim is settled");
+    TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
 }
 
 // Two calls give back at once and the one that began first ends first: only its own entry
@@ -1031,7 +1132,6 @@ void test_long_loops_the_older_ends_first(void) {
 // call returns, whatever came first. Nor may memory that another Proc shared in, whose
 // teardown looks for the mapping in the list. What leaves last goes back first, and the look
 // comes after a piece: 300 mappings behind the two have them still there if they left too.
-static u32 g_ll_devices, g_ll_shared;
 static void ll_who_leaves_at_a_gap(u64 at) {
     if (at) return;
     for (struct vma_gone *g = g_ll_p->as->leaving; g; g = g->next)

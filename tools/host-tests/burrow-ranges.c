@@ -15,7 +15,7 @@
 //   - an eager block is paid for once by the space that made it, to its last piece or
 //     handle, and once by each fork that has it, to that one's last piece;
 //   - one unmap at a time has more than a piece still to give back, and when it returns what
-//     nothing else holds is free, though a fork took a part of it over;
+//     nothing else holds is free, whoever helped, or it was told to die while one still did;
 //   - memory that is lent, and a device's buffer, are paid for by the account of whoever maps
 //     them, once however many mappings, pieces and spaces that is, until the call that takes
 //     the last away returns;
@@ -607,8 +607,10 @@ static void wake(u32 q) {
     c->leaving -= (u32)linked;
     c->taken    = true;
     g_sleeper[q].state = BEGINS;
+    const u64 let_go = g_let_go;
     burrow_gone_end(g_proc[s]->as, &g_sleeper[q].gone);
-    for (u32 k = 0; k < g_sleeper[q].ndies; k++) {
+    g_sleeper[q].gone = (struct vma_gone){ 0 };         // the stack it was on is another call's now
+    for (u32 k = 0; k < g_sleeper[q].ndies && g_let_go == let_go; k++) {
         const u32 pg = g_sleeper[q].dies[k];
         if (g_used[pg] && g_born[pg] == g_sleeper[q].born[k]) FAIL("an unmap has returned, and page %u is not free", pg);
     }
@@ -617,14 +619,20 @@ static void wake(u32 q) {
     unmaps_seen(s, -linked);
 }
 // While another frees what is dead, or at its end.
+static bool wanted(const struct call *c) {
+    for (u64 va = c->lo; va < c->hi; va += PAGE_SIZE)
+        if (g_want[c->space][index_(va)].kind != NOTHING) return true;
+    return false;
+}
 static void offered(void) {
     const u32 q = rnd(2);
     if (g_quiet || g_alone || g_sleeper[q].state != ASLEEP || rnd(4)) return;
     const bool dying = g_dying;
     const u32 walked = g_walked, depth = (u32)g_depth;
-    // Between an unmap's hold and its first gap nobody has told the shadow.
+    // Between an unmap's hold and its first gap nobody has told the shadow. An unmap of what
+    // was empty before may still be helping another, ahead of its hold.
     struct call *c = depth ? &g_call[depth - 1] : NULL;
-    if (c && c->what == UNMAP && !vma_next_overlap_in(g_proc[c->space]->as, c->lo, c->hi)) taken(c);
+    if (c && c->what == UNMAP && wanted(c) && !vma_next_overlap_in(g_proc[c->space]->as, c->lo, c->hi)) taken(c);
     wake(q);
     g_ended_inside += depth > 0;
     g_dying  = dying;
@@ -962,8 +970,9 @@ int main(int argc, char **argv) {
     static const char *const names[COSTS] = { "leaves", "pages", "structs", "mappings passed" };
     for (int i = 0; g_alone && i < COSTS; i++)
         if (g_longest[i] > HOLD_MAX) FAIL("one hold of the lock took %u %s", g_longest[i], names[i]);
-    char inside[48];
-    snprintf(inside, sizeof(inside), ", %llu ended inside another", g_ended_inside);
+    char inside[80];
+    snprintf(inside, sizeof(inside), ", %llu ended inside another, %llu of them beside a helper", g_ended_inside, g_let_go);
+    if (!g_alone && rounds >= 40 && g_let_go == 0) FAIL("no unmap ended while another call freed a piece of it");
     printf("ok: %llu calls, %llu pauses, %llu gaps, %llu joins, %llu forks, %llu blocks forked, %llu refused, "
            "%llu died, %llu lent, %llu windows, %llu claims refused%s; longest hold %u leaves, %u pages, %u structs\n", g_calls, g_pauses, g_gaps, g_joins, g_forks, g_blocks_forked,
            g_refused, g_died, g_claims, g_windows, g_claims_refused, g_alone ? "" : inside, g_longest[LEAVES], g_longest[FREED], g_longest[STRUCTS]);

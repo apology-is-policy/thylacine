@@ -25,9 +25,11 @@ MUTANTS=[
  ('pages-before-the-wait','vma','    mmu_clear_end(&clear);\n','','siblings','before the wait'),
  ('pages-before-leaves','vma','        const long n = mmu_clear_user_range(as, lo, hi, &clear);\n','        const long n = 0;\n','siblings','leaves name it|has no mapping|names another page'),
  ('charge-back-twice','vma','    if (paid) addrspace_uncharge_pages(as, paid);\n','    if (paid) { addrspace_uncharge_pages(as, paid); addrspace_uncharge_pages(as, paid); }\n','siblings','pays for|given back twice'),
- ('dead-not-freed','burrow','    if (dead) vma_dead_finish(dead);\n','    (void)dead;\n','siblings','are left|is not free'),
- ('helper-frees-what-it-took','burrow','        leaving_gap(as, NULL);\n','        struct vma_dead dead = g->dead;\n        g->dead = (struct vma_dead){ 0 };\n        leaving_gap(as, &dead);\n','siblings','has returned, and page'),
- ('help-is-forgotten','burrow','    while (gone->leaving || gone->dead.burrows || gone->dead.owed) {\n','    while (gone->leaving) {\n','siblings','are left|is not free'),
+ ('dead-not-freed','burrow','        vma_dead_finish(&dead);\n        spin_lock(&as->lock);\n        vma_help_end_in(&help); ','        spin_lock(&as->lock);\n        vma_help_end_in(&help); ','siblings','are left|is not free'),
+ ('unmap-waits-for-no-helper','burrow','    while (gone->helps) {\n','    while (false) {\n','siblings','has returned, and page|does not know'),
+ ('nobody-knows-who-helps','burrow','        vma_help_begin_in(g, &help);\n','        help = (struct vma_help){ 0 };\n','siblings','has returned, and page'),
+ ('dying-unmap-keeps-its-helpers','burrow','        if (woken != SLEEP_OK) vma_help_forget_in(gone);\n','        if (woken != SLEEP_OK) break;\n','siblings','a help its unmap does not know'),
+ ('dead-left-with-the-unmap','vma','        vma_go_in(as, gone->settles, v, dead);\n','        (void)dead;\n        vma_go_in(as, gone->settles, v, &gone->dead);\n','siblings','are left|is not free'),
  ('fork-copies-what-leaves','burrow','return ready_in(as, 0, USER_VA_TOP, true);','return leaves_ahead(as, 0, USER_VA_TOP, true);','siblings','something leaves while the space is copied'),
  ('merge-over-what-leaves','burrow','    if (maps != maps_here)                       return -1;\n','    (void)maps; (void)maps_here;\n','siblings','NoOrphan broken|is freed|holds'),
  ('adoption-takes-the-leaves','vma','    vma_leaves_refund_in(as, v, s->leaves);\n','    (void)vma_uninstall_range_in(as, 0, USER_VA_TOP);\n','siblings','a hand-over took leaves out'),
@@ -41,7 +43,7 @@ MUTANTS=[
  ('mapping-passed-for-nothing','burrow','        left.steps -= MMU_EMPTY_TABLE_STEPS;\n','','alone','a pause after [0-9]+ steps'),
  ('piece-ends-too-soon','burrow','(SCHED_LOOP_STRIDE * MMU_EMPTY_TABLE_STEPS)\n','(SCHED_LOOP_STRIDE * MMU_EMPTY_TABLE_STEPS / 4u)\n','alone','a pause after [0-9]+ leaves and'),
  ('dying-unmap-goes-on','burrow','    return ready_in(as, vaddr, end, false) ? -(int)T_E_IO : 0;\n','    (void)ready_in(as, vaddr, end, false);\n    return 0;\n','siblings','lock'),
- ('leaving-settles-nothing','vma','vma_go_in(as, gone->settles, v, &gone->dead);\n    }\n}','vma_go_in(as, false, v, &gone->dead);\n    }\n}','siblings','pays for'),
+ ('leaving-settles-nothing','vma','vma_go_in(as, gone->settles, v, dead);\n    }\n}','vma_go_in(as, false, v, dead);\n    }\n}','siblings','pays for'),
  ('protect-keeps-a-leaf','burrow','    (void)vma_uninstall_range_in(as, vaddr, vaddr + length);\n\n    return vma_reprotect_range_in(','    return vma_reprotect_range_in(','siblings','admits more than its mapping'),
  ('look-again-by-the-page','burrow','leaves_end_in(as, at, end, goes, &first);\n','piece_end_in(as, at, end, goes, &first);\n        (void)leaves_end_in;\n','siblings','a pause after'),
  ('every-piece-is-the-last','vma','{ return stake_of(v)->pieces == 1; }','{ return stake_of(v)->pieces > 0; }','siblings','pays for'),
@@ -59,4 +61,4 @@ MUTANTS=[
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--logs',type=Path,required=True);p.add_argument('--sanitize',action='store_true');p.add_argument('--mutants',action='store_true')
     p.add_argument('--only',default='',help='of the faults, those whose name matches');p.add_argument('--seeds',type=int,help='this many random runs of each kind, for a longer look')
-    burrow_host.main(p.parse_args(),'burrow-ranges',['burrow','vma','pagemap','addrspace','retain'],{'alone':(['40','alone'],11),'siblings':(['40'],12)},MUTANTS)
+    burrow_host.main(p.parse_args(),'burrow-ranges',['burrow','vma','pagemap','addrspace','retain'],{'alone':(['40','alone'],11),'siblings':(['40'],13)},MUTANTS)
