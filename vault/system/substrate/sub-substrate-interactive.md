@@ -28,6 +28,8 @@ code:
   - tools/interactive/ls-halcyon-session-dosbox.exp
   - tools/interactive/ls-halcyon-session-route.exp
   - tools/interactive/pci-net-load.exp
+  - tools/interactive/ls-clock-still.exp
+  - tools/qmp-pause.py
   - tools/interactive/pci-net-load-peer.py
   - tools/interactive/gfx_media.py
   - tools/interactive/gfx_shift.py

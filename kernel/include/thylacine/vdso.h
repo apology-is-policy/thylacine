@@ -56,8 +56,8 @@ struct Burrow;
 void vdso_init(void);
 
 // Mirror a fresh wall-clock offset into the page. Called from the timer's
-// wallclock_publish_ns funnel (the boot anchor + every SYS_CLOCK_SETTIME), so
-// the page's wall_offset_ns tracks g_wallclock_offset_ns. Null-safe (a no-op
+// wallclock_publish_offset funnel (the boot anchor, every SYS_CLOCK_SETTIME, and
+// each step after the machine stood still), so the page's wall_offset_ns tracks g_wallclock_offset_ns. Null-safe (a no-op
 // before vdso_init / if the page is absent). One aligned-u64 atomic store; no
 // seqlock (the single-field wall_offset_ns invariant -- a reader sees
 // old-or-new, never torn).

@@ -9,7 +9,7 @@ guarded-by: [inv-i9]
 validated-by: [spec-poll, spec-poll-walk, spec-poll-owed, spec-poll-defer, spec-tsleep, gate-smp]
 locks: [lock-poll-list, lock-rendez, lock-wait, lock-timerwait]
 created: 2026-08-01
-updated: 2026-12-24
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -36,6 +36,12 @@ client's lock are deferred past it (Concurrency below).
 - `sys_poll_for_proc(p, kfds, nfds, timeout_ms)` → count of pollfds
   with `revents != 0`, or -1 (bad args). `timeout_ms < 0` blocks
   indefinitely, `== 0` is a non-blocking probe, `> 0` bounds the park.
+  The timeout has 64 bits. `SYS_POLL`'s own is an int, but a Linux timespec and
+  `SYS_NOTE_WAIT`'s nanoseconds reach further, and cut to an int of
+  milliseconds a wait of more than 24.8 days answered the 0 that says that the
+  caller's time is up. `poll_deadline_at(now, timeout_ms)`, pure, makes the
+  deadline for this call, for the sleep below and for the phenotype's select: 0
+  for a timeout <= 0 alone, and the end of the clock for a time past it.
   **It returns 0 only at its deadline** (and never for `timeout_ms < 0`):
   a wake that turns out to be for nothing the caller asked about is
   followed by another sleep, not by a return. Until 2026-09-21 it was
@@ -586,3 +592,11 @@ the longest call on the frame, the shortest in the heap and the longest there is
 and then writes into each pipe again, so a hook left behind would be walked in
 memory that is gone. `poll.long_call_is_paid_for` counts the pool's pages during a
 call, after it, and with one too few of them.
+
+2026-12-26: the 64-bit timeout. `poll.long_timeout` holds `poll_deadline_at`'s
+numbers, and parks a select, one of whose two pipes hangs up, and a sleep for 2^32 ms
+and for 5 ms more. Cut to an int, the one is no wait at all and the other ends while
+the test looks on. `poll.long_calls` has a thread make the calls themselves with 2^32 ms
+(SYS_NOTE_WAIT's poll form, ppoll, pselect6), each of which sleeps until a note ends it, and
+reads when that sleep would have ended by itself: 49.7 days on. A time that is cut to 32 bits
+between the call and the core is no sleep there, and one that is held to 24.8 days is too short.

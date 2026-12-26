@@ -506,8 +506,9 @@ the **PL031 RTC once at boot** (`arch/arm64/rtc.c`: `dtb_get_compat_reg("arm,pl0
 …)` + the QEMU-`virt` `0x09010000` fallback, the PL011 pattern; the 32-bit
 `RTCDR` = host Unix seconds), snapshots the monotonic counter at the same instant
 (`timer_set_wallclock_anchor`), and computes `realtime(now) = epoch_anchor_ns +
-(mono_now − mono_anchor)`. The slow RTC is touched exactly once; the fast counter
-gives the delta + sub-second resolution. **Fail-soft**: no PL031 / implausible
+(mono_now − mono_anchor)`. Telling the time never touches the slow RTC; the fast
+counter gives the delta + sub-second resolution. (Since vote M146 the kernel looks at
+the RTC once a minute too, to find out that the machine stood still: `ARCH §22.6`.) **Fail-soft**: no PL031 / implausible
 read -> `epoch_anchor = 0` -> REALTIME reads `1970 + uptime` (the honest "no
 wall-clock" signal), never an extinction. The PL031 MMIO slot is reserved (I-5);
 the device derives from the DTB (I-15). **No new §28 invariant** (read-only;
