@@ -1,0 +1,25 @@
+# THROWAWAY: not to land. The Mac app's types, checked on Linux: nothing is linked and nothing runs.
+name: aux-appcheck
+on:
+  push:
+    branches: ['try/aux-appcheck**']
+permissions:
+  contents: read
+env:
+  RUSTUP_TOOLCHAIN: 1.97.1
+  CARGO_INCREMENTAL: 0
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: tools
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal -c clippy -t aarch64-apple-darwin > "$RUNNER_TEMP/rust" 2>&1 || { tail -n 5 "$RUNNER_TEMP/rust"; exit 1; }
+          python3 -B tools/patch-crates.py
+      - name: check
+        run: cd macrunner/app && cargo check --locked --tests --target aarch64-apple-darwin 2>&1
+      - name: clippy
+        if: always()
+        run: cd macrunner/app && cargo clippy --locked --tests --target aarch64-apple-darwin 2>&1 | tail -n 60

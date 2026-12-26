@@ -119,8 +119,11 @@ set ::mac_sock [file join $::lc_repo build "mac-folders-[pid].sock"]
 set ::mac_log [file join $::lc_repo build "mac-folders-[pid].log"]
 catch {file delete -force $::mac_sock $::mac_log}
 set ::env(THYLACINE_MAC_LINE) $::mac_sock
-set ::app_pid [exec $app --mac-line $::mac_sock --line-log $::mac_log --snarf-memory "folders" \
-    --share work=$::W --share docs=$::R:ro --share inbox=$::I --share nested=$::W/sub >>& $::mac_log.err &]
+proc start_app {} {
+    set ::app_pid [exec $::app --mac-line $::mac_sock --line-log $::mac_log --snarf-memory "folders" \
+        --share work=$::W --share docs=$::R:ro --share inbox=$::I --share nested=$::W/sub >>& $::mac_log.err &]
+}
+start_app
 lc_step "thylacine-mac started (pid $::app_pid): work=$::W, inbox=$::I, docs=$::R read-only, nested=$::W/sub (work/sub again)"
 exit -onexit {
     catch {exec kill $::app_pid}
@@ -571,5 +574,28 @@ on_mac [expr {$lw >= 1 && $la == 0 && $le >= 2}] "mv's copy reached work/locked'
 on_mac [expr {[read_file $::W/locked/ok.txt] eq "ok in a locked tree\n" && [file exists $::W/locked/unreadable.txt]}] "work/locked keeps both its files"
 on_mac [expr {![mv_left $::W] && ![mv_left $::I]}] "no .mv- name is left in work or inbox"
 lc_pass "ls-mac-folders: mv and cp refuse one file through two shares, mv refuses a service, and a failed move leaves the source and the destination as they were and nothing of its own"
+
+
+# ---- 11. another app in the first one's place, as after the window was closed and opened again. The session's
+# mounts were made over channels of the first one. The kernel opens the service again by its name, for the user
+# whose mount it is, so nobody logs in again.
+catch {exec kill $::app_pid}
+set gone 0
+for {set i 0} {$i < 50 && !$gone} {incr i} {
+    set gone [catch {exec kill -0 $::app_pid}]
+    if {!$gone} { after 200 }
+}
+on_mac $gone "the first app has ended"
+lassign [tool_status cat "cat /mnt/mac/folders/work/hello.txt" leg11a "a read with no app there"] st why
+if {$st == 0} { lc_fail "a read was answered though no app runs" }
+lc_step "status $st: $why"
+write_file $::W/hello.txt "written while no app ran\n"
+set ::mac_log $::mac_log.second
+start_app
+app_wait {hello maxframe=16384} 30 "the driver's HELLO reached the second app"
+read_ok /mnt/mac/folders/work/hello.txt "WRITTEN WHILE NO APP RAN" "the same session reads through the second app"
+run_ok "echo by way of the second app > /mnt/mac/folders/work/second.txt" leg11b "the guest writes second.txt"
+on_mac [expr {[read_file $::W/second.txt] eq "by way of the second app\n"}] "work/second.txt holds the guest's line"
+lc_pass "ls-mac-folders: after the app was replaced by another the session's folders are there again, without a login"
 
 lc_quit

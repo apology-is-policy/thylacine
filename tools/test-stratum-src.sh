@@ -204,12 +204,21 @@ for fn in build_stratumd build_stratum_pool_fixture; do
     builder "$fn" "$src_new"
     assert_eq "$([[ "$bcm" -ge 1 ]] && echo reached || echo "not reached (rc=$brc first='$bfirst')")" reached "$fn on Stratum's tree reaches cmake (control)"
 done
-# PRESERVE reuses pool.img and system.key and runs no host tool: it needs no source.
-B="$W/bp"; rm -rf "$B"; mkdir -p "$B/fixtures"; echo POOL > "$B/fixtures/pool.img"; echo KEY > "$B/fixtures/system.key"
-( set -euo pipefail; eval "$FUNCS"; cmake() { echo "cmake $*" >> "$W/cmake.log"; }; ledger() { :; }
-  BUILD_DIR="$B" HOME="$W/none" THYLACINE_MKFS_PRESERVE=1; unset STRATUM_SRC
-  build_stratum_pool_fixture; echo RETURNED ) > "$W/pout" 2>/dev/null
-assert_eq "$([[ "$(tail -1 "$W/pout")" == RETURNED && "$(cat "$B/fixtures/pool.img")" == POOL ]] && echo kept || echo "not kept: $(tail -1 "$W/pout")")" kept "PRESERVE keeps pool.img and system.key with no Stratum source at all"
+# PRESERVE reuses the two pools of one bake and runs no host tool: it needs no source. With one of its files missing
+# it is no such pair, and the bake asks for a source like any other.
+B="$W/bp"
+kept() {
+    ( set -euo pipefail; eval "$FUNCS"; cmake() { echo "cmake $*" >> "$W/cmake.log"; }; ledger() { :; }
+      BUILD_DIR="$B" HOME="$W/none" THYLACINE_MKFS_PRESERVE=1; unset STRATUM_SRC
+      build_stratum_pool_fixture; echo RETURNED ) > "$W/pout" 2>/dev/null
+    if [[ "$(tail -1 "$W/pout")" == RETURNED && "$(cat "$B/fixtures/pool.img")" == pool.img ]]; then echo kept; else echo baked; fi
+}
+rm -rf "${B:?}"; mkdir -p "$B/fixtures"
+for x in pool.img system.key system.img system-disk.key system-disk.version; do echo "$x" > "$B/fixtures/$x"; done
+assert_eq "$(kept)" kept "PRESERVE keeps both pools and their keys with no Stratum source at all"
+for x in system.key system.img system-disk.key system-disk.version; do
+    mv "$B/fixtures/$x" "$B/$x"; assert_eq "$(kept)" baked "PRESERVE without $x bakes"; mv "$B/$x" "$B/fixtures/$x"
+done
 
 echo "== $pass passed, $fail failed"
 [[ "$fail" == 0 ]]

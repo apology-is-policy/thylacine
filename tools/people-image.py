@@ -18,12 +18,14 @@ name in a finished ramfs to be `in`: macrunner/pack-guest.py asks that once more
 
 What is `in` has to be there for people, too: a tool that a build did not find must not leave out what they are told
 that they have. ramfs and archive see all of theirs at once; pool notes what it lets through, and met asks at the end.
---self-test also wants a line for each program that tools/build.sh names, before a build stages any.
+--self-test also wants a line for each program that tools/build.sh names, before a build stages any, and a disk for each
+name of the pool (disk_of there): the system's, for all that people get but what the running system writes itself.
 
 Exit 0: as the list has it. 3: something is `out`, or anybody may write to it. 4: something has no line. 5: something
 that is `in` is not there. Another: it could not be looked at."""
 import os
 import re
+import subprocess
 import sys
 import tempfile
 
@@ -91,6 +93,26 @@ def programs(text):
     if not {"bin/joey", "bin/login", "bin/stratumd"} <= names:
         raise ValueError(f"tools/build.sh names its programs in another way than this reads: {len(names)} found")
     return sorted(names)
+
+
+# What is `in` and on the person's own disk, since the system writes it while it runs.
+WRITTEN = {"/lib/aurora/config", "/var/lib/corvus/unfounded"}
+
+
+def misplaced(rules, text):
+    """What tools/build.sh's disk_of has no disk for, or puts on the person's disk though the system brings it."""
+    body = re.search(r"^disk_of\(\) \{\n.*?^\}\n", text, re.M | re.S)
+    if not body:
+        raise ValueError("tools/build.sh has no disk_of that this can read")
+    names = [n for n in rules if n[0] == "/"]
+    asked = "".join(n.rstrip("/*") + "\n" for n in names)
+    out = subprocess.run(["bash", "-c", body.group() + 'while read -r p; do echo "$p=$(disk_of "$p" 2> /dev/null)"; done'],
+                         input=asked, capture_output=True, text=True, check=True).stdout.splitlines()
+    disks = [line.rpartition("=")[2] for line in out]
+    if len(disks) != len(names):
+        raise ValueError(f"disk_of was asked for {len(names)} names and answered {len(disks)}")
+    return [f"{n}: {d or 'no disk'}" for n, d in zip(names, disks)
+            if d not in ("system", "pool", "system pool") or (rules[n] and d == "pool") != (n in WRITTEN)]
 
 
 def staged(top):
@@ -271,6 +293,11 @@ def self_test():
             bad.append("what is no cpio is read")
         except OSError:
             pass
+    here = 'disk_of() {\n    case "$1" in /both) echo "system pool" ;; /sys*) echo system ;; /own*|/lib/aurora/config) echo pool ;; *) return 1 ;; esac\n}\n'
+    for text, wrong in (("in /both", []), ("in /sys/a/", []), ("in /lib/aurora/config", []), ("in /sys\nout /own/x*", []),
+                        ("in /own/a", ["/own/a: pool"]), ("in /sys\nout /new/", ["/new/: no disk"]), ("in /new", ["/new: no disk"])):
+        if misplaced(read_list(text), here) != wrong:
+            bad.append(f"the disks of {text!r}: {misplaced(read_list(text), here)}, and not {wrong}")
     for b in bad:
         print(f"people-image: SELF-TEST: {b}", file=sys.stderr)
     return 1 if bad else 0
@@ -279,9 +306,12 @@ def self_test():
 def main(args):
     if args == ["--self-test"]:
         with open(LIST) as f, open(os.path.join(os.path.dirname(LIST), "build.sh")) as sh:
-            new = sort_out(read_list(f.read()), programs(sh.read()))[1]
+            rules, text = read_list(f.read()), sh.read()
+        new, wrong = sort_out(rules, programs(text))[1], misplaced(rules, text)
+        for w in wrong:
+            print(f"people-image: on the wrong disk (disk_of in tools/build.sh): {w}", file=sys.stderr)
         os.umask(0o022)
-        return unknown(new) if new else self_test()
+        return unknown(new) if new else 1 if wrong else self_test()
     people = "--for-people" in args
     args = [a for a in args if a != "--for-people"]
     notes = None

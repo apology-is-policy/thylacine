@@ -2,13 +2,22 @@
 // machine tools/run-vm.sh builds for THYLACINE_DISPLAY=app, less what only a developer's run has:
 // test/machine.py holds the two against each other. The sockets the app and QEMU share are named
 // @fd:NAME@, and the helper puts their numbers in (macrunner/qemu-patches, system/main-xpc.c).
+use std::fs;
 use std::path::{Path, PathBuf};
 
-/// What the guest boots from. The two images are written to.
+// The slots of the virtio-mmio bank that the disks are in, by name (docs/SYSTEM-DISK-DESIGN.md 3). A file server
+// holds the page that its disk's slot is in, eight slots, so the two that have one are not in the same page.
+const POOL_SLOT: u32 = 31;
+const SYSTEM_SLOT: u32 = 8;
+const DISK_SLOT: u32 = 0;
+
+/// What the guest boots from. The pool and the disk are written to.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Guest {
     pub kernel: PathBuf,
     pub ramfs: PathBuf,
+    /// The system's files, for reading only. A guest of before they had a disk of their own has them in the pool.
+    pub system: Option<PathBuf>,
     pub pool: PathBuf,
     pub disk: PathBuf,
 }
@@ -20,12 +29,14 @@ impl Guest {
         Guest {
             kernel: dir.join("kernel/thylacine.bin"),
             ramfs: dir.join("ramfs.cpio"),
+            system: Some(dir.join("fixtures/system.img")),
             pool: dir.join("fixtures/pool.img"),
             disk: dir.join("disk.img"),
         }
     }
 
-    /// The same, each of them there, by a path that is good from any directory.
+    /// The same, by paths that are good from any directory. Each is there but the system's disk, without which joey
+    /// says what is wrong if the guest is one that has it.
     pub fn of_build(dir: &Path) -> Result<Guest, String> {
         let file = |path: PathBuf| {
             // QEMU is another process with another working directory.
@@ -41,6 +52,13 @@ impl Guest {
         Ok(Guest {
             kernel: file(named.kernel)?,
             ramfs: file(named.ramfs)?,
+            system: match named
+                .system
+                .filter(|path| fs::symlink_metadata(path).is_ok())
+            {
+                Some(path) => Some(file(path)?),
+                None => None,
+            },
             pool: file(named.pool)?,
             disk: file(named.disk)?,
         })
@@ -86,6 +104,18 @@ fn declared(device: &str) -> Option<String> {
 }
 
 impl Machine {
+    /// What it is, whatever its files and its line are called this time.
+    pub fn kind(&self) -> String {
+        let mut guest = Guest::in_dir(Path::new(""));
+        guest.system = guest.system.filter(|_| self.guest.system.is_some());
+        let named = Machine {
+            guest,
+            line: self.line.as_ref().map(|_| "line".into()),
+            ..self.clone()
+        };
+        named.argv().join("\n")
+    }
+
     pub fn argv(&self) -> Vec<String> {
         let g = &self.guest;
         let drive = |id: &str, file: &Path| {
@@ -94,10 +124,15 @@ impl Machine {
                 value(file)
             )
         };
-        // The devices, in the order their slots depend on. The pool's disk is the first MMIO device,
-        // the tablet comes after the display it is bound to, and the line to the Mac is the last.
-        let mut backends = vec![
-            ("-drive", drive("pool0", &g.pool)),
+        // The devices, in the order the slots of those without one of their own depend on. The tablet comes
+        // after the display it is bound to, and the line to the Mac is the last.
+        let mut backends = vec![("-drive", drive("pool0", &g.pool))];
+        if let Some(system) = &g.system {
+            let file = value(system);
+            let drive = format!("if=none,id=system0,format=raw,file={file},readonly=on");
+            backends.push(("-drive", drive));
+        }
+        backends.extend([
             ("-drive", drive("disk0", &g.disk)),
             // The Mac's own services listen for the Mac's programs; the guest's are none of them.
             ("-netdev", "user,id=net0,host-loopback=off".to_string()),
@@ -106,10 +141,14 @@ impl Machine {
                 "-audiodev",
                 format!("{},id=snd0", if self.sound { "coreaudio" } else { "none" }),
             ),
-        ];
-        let mut devices: Vec<String> = [
-            "virtio-blk-device,drive=pool0",
-            "virtio-blk-device,drive=disk0",
+        ]);
+        let blk = |drive: &str, slot: u32| {
+            format!("virtio-blk-device,drive={drive},bus=virtio-mmio-bus.{slot}")
+        };
+        let mut devices = vec![blk("pool0", POOL_SLOT)];
+        devices.extend(g.system.iter().map(|_| blk("system0", SYSTEM_SLOT)));
+        devices.push(blk("disk0", DISK_SLOT));
+        let others = [
             "virtio-net-device,netdev=net0,mac=52:54:00:12:34:56",
             // No boot ROM: the guest is not booted over the network, and the helper carries none.
             "virtio-net-pci,netdev=net1,disable-legacy=on,mac=52:54:00:12:34:57,romfile=",
@@ -125,9 +164,8 @@ impl Machine {
             "virtio-rng-pci,id=rng_pci0",
             "virtio-sound-pci,id=snd-pci0,audiodev=snd0,streams=1,disable-legacy=on",
             "virtio-mouse-pci,id=mouse-pci0,disable-legacy=on",
-        ]
-        .map(String::from)
-        .into();
+        ];
+        devices.extend(others.map(String::from));
         if let Some(line) = &self.line {
             backends.push((
                 "-chardev",
@@ -143,6 +181,12 @@ impl Machine {
         if self.cpus >= 2 {
             words.push("thylacine.smp".into());
         }
+        words.push(format!("thylacine.pool-disk={POOL_SLOT}"));
+        words.extend(
+            g.system
+                .iter()
+                .map(|_| format!("thylacine.system-disk={SYSTEM_SLOT}")),
+        );
         // Apple's interrupt controller has no ITS, so QEMU gives the machine a v2m frame.
         words.push("thylacine.msi".into());
         words.extend(self.words.iter().cloned());
@@ -196,6 +240,7 @@ mod tests {
             guest: Guest {
                 kernel: "/g/kernel".into(),
                 ramfs: "/g/ramfs".into(),
+                system: Some("/g/system, the only".into()),
                 pool: "/g/pool, the first".into(),
                 disk: "/g/disk".into(),
             },
@@ -227,7 +272,7 @@ mod tests {
         // One device is no virtio device: the port on the console function.
         assert_eq!(words.len(), devices.len() - 1);
         let count = |w: &str| words.iter().filter(|x| **x == w).count();
-        assert_eq!(count("thylacine.virtio-blk"), 2);
+        assert_eq!(count("thylacine.virtio-blk"), 3);
         assert_eq!(count("thylacine.virtio-input"), 1);
         assert_eq!(count("thylacine.virtio-pci-input"), 3);
         assert_eq!(count("thylacine.virtio-pci-gpu"), 1);
@@ -251,9 +296,76 @@ mod tests {
     }
 
     #[test]
+    fn the_systems_disk_is_only_read_and_the_guest_hears_where_each_one_is() {
+        let mut m = machine();
+        let slots = |args: &[String]| -> Vec<(String, String)> {
+            let blk = of(args, "-device")
+                .into_iter()
+                .filter_map(|d| d.strip_prefix("virtio-blk-device,drive="));
+            blk.map(|d| d.split_once(",bus=virtio-mmio-bus.").unwrap())
+                .map(|(drive, slot)| (drive.into(), slot.into()))
+                .collect()
+        };
+        let word = |args: &[String], name: &str| -> Option<String> {
+            let words = of(args, "-append")[0].split(' ');
+            let mut with = words.filter_map(|w| w.strip_prefix(name)?.strip_prefix('='));
+            let slot = with.next().map(String::from);
+            assert_eq!(with.next(), None, "{name}");
+            slot
+        };
+        let read_only = |args: &[String]| -> Vec<bool> {
+            let drives = of(args, "-drive").into_iter();
+            drives.map(|d| d.ends_with(",readonly=on")).collect()
+        };
+        let args = m.argv();
+        let on = |drive: &str, slot: &str| (drive.to_string(), slot.to_string());
+        assert_eq!(
+            slots(&args),
+            [on("pool0", "31"), on("system0", "8"), on("disk0", "0")]
+        );
+        assert_eq!(word(&args, "thylacine.pool-disk").as_deref(), Some("31"));
+        assert_eq!(word(&args, "thylacine.system-disk").as_deref(), Some("8"));
+        assert_eq!(read_only(&args), [false, true, false]);
+        // A system from before that.
+        m.guest.system = None;
+        let args = m.argv();
+        assert_eq!(slots(&args), [on("pool0", "31"), on("disk0", "0")]);
+        assert_eq!(word(&args, "thylacine.pool-disk").as_deref(), Some("31"));
+        assert_eq!(word(&args, "thylacine.system-disk"), None);
+        assert_eq!(read_only(&args), [false, false]);
+    }
+
+    #[test]
+    fn a_guest_from_before_the_systems_disk_is_whole_without_it() {
+        let dir = std::env::temp_dir().join(format!("thylacine-vm-{}", std::process::id()));
+        for sub in ["kernel", "fixtures"] {
+            fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let all = Guest::in_dir(&dir);
+        for file in [&all.kernel, &all.ramfs, &all.pool, &all.disk] {
+            assert!(Guest::of_build(&dir).is_err(), "{}", file.display());
+            fs::write(file, "x").unwrap();
+        }
+        let before = Guest::of_build(&dir).unwrap();
+        let system = all.system.unwrap();
+        fs::write(&system, "x").unwrap();
+        let now = Guest::of_build(&dir).unwrap();
+        // One that is there and leads nowhere is not one that never was.
+        fs::remove_file(&system).unwrap();
+        std::os::unix::fs::symlink("nowhere", &system).unwrap();
+        let broken = Guest::of_build(&dir);
+        let full = dir.canonicalize().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(before.system, None);
+        assert_eq!(now.system, Some(full.join("fixtures/system.img")));
+        assert!(broken.unwrap_err().contains("system.img"));
+    }
+
+    #[test]
     fn a_comma_in_a_path_stays_in_the_path() {
         let args = machine().argv();
         assert!(of(&args, "-drive")[0].contains("file=/g/pool,, the first,cache="));
+        assert!(of(&args, "-drive")[1].contains("file=/g/system,, the only,readonly="));
         // Not inside an option: the path as it is.
         assert_eq!(of(&args, "-kernel"), ["/g/kernel"]);
     }
@@ -269,6 +381,28 @@ mod tests {
         assert!(!m.argv().iter().any(|a| a.contains("mac-pci0")));
         m.cpus = 1;
         assert!(!of(&m.argv(), "-append")[0].contains("thylacine.smp"));
+    }
+
+    #[test]
+    fn a_machine_is_of_the_same_kind_wherever_its_files_are() {
+        let kind = machine().kind();
+        let mut m = machine();
+        m.guest = Guest::in_dir(Path::new("/another"));
+        m.line = Some("/t/another".into());
+        assert_ne!(m.argv(), machine().argv(), "premise");
+        assert_eq!(m.kind(), kind);
+        let other = |change: fn(&mut Machine)| {
+            let mut m = machine();
+            change(&mut m);
+            assert_ne!(m.kind(), kind);
+        };
+        other(|m| m.cpus = 2);
+        other(|m| m.memory_mib = 4096);
+        other(|m| m.sound = true);
+        other(|m| m.gl = true);
+        other(|m| m.line = None);
+        other(|m| m.words.push("a.word".into()));
+        other(|m| m.guest.system = None);
     }
 
     #[test]

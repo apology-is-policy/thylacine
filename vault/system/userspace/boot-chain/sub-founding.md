@@ -45,13 +45,16 @@ them on a script.
 1. The name, until `name_fault` finds none. It agrees with corvus's `user_name_ok`.
 2. The passphrase twice, unseen: at least 8 characters, no control characters, and not
    longer than corvus takes. A line that has no room is refused whole, never cut.
-3. *Begin*. corvus answers with the phrase and has written nothing.
-4. The phrase in a table. After Enter the screen is wiped, and two of the words are asked
+3. A second key, for `imperium`, twice and unseen, or an empty line for none (vote M147). It has to do
+   as a passphrase, and it may not be the passphrase (`admin_key_fault`): corvus cannot tell, for it
+   compares nothing.
+4. *Begin*. corvus answers with the phrase and has written nothing.
+5. The phrase in a table. After Enter the screen is wiped, and two of the words are asked
    for. A wrong one shows the phrase again; the next two are drawn anew. Without random
    numbers they are the first and the last, for which words are asked is no secret.
-5. *Commit*. The screen is wiped and the person is told to log in.
+6. *Commit*. The screen is wiped and the person is told to log in.
 
-`founding::confirmed` is step 4 for the phrase of a recovery ([[sub-stratum-session]]), which is saved
+`founding::confirmed` is step 5 for the phrase of a recovery ([[sub-stratum-session]]), which is saved
 after it as here. It needs a `Terminal` only. At the end of the input it answers false, since nobody
 has the phrase then, and a `Terminal` must not take a failed read for one (`founding::one_byte`).
 
@@ -63,7 +66,7 @@ no copy, and that is wiped when it is cleared or dropped.
 
 ## Concurrency
 
-One thread. corvus answers nobody else while it derives the four keys of a *begin*.
+One thread. corvus answers nobody else while it derives the keys of a *begin*, four or five.
 
 ## Invariants enforced
 
@@ -80,7 +83,7 @@ broken exchange the connection is dropped, and corvus forgets what was begun on 
 
 ## Performance
 
-Four Argon2id derivations, a few seconds. The program says so before it asks for them.
+Four Argon2id derivations, five with a second key, a few seconds. The program says so before it asks for them.
 
 ## Prosecution
 
@@ -95,7 +98,8 @@ Four Argon2id derivations, a few seconds. The program says so before it asks for
 
 ## Seams
 
-- An optional key for `imperium` (`docs/FIRST-START.md` section 8).
+- The key for `imperium` can be neither added nor changed after the first start, and no second user made:
+  both ask for the host owner's right, and no program brings a person there (`docs/FIRST-START.md` section 8).
 
 ## Caveats
 
