@@ -1,9 +1,9 @@
 diff --git b/Source/WTF/wtf/PlatformThylacine.cmake b/Source/WTF/wtf/PlatformThylacine.cmake
 new file mode 100644
-index 0000000..df49bbd
+index 0000000..18cf27c
 --- /dev/null
 +++ b/Source/WTF/wtf/PlatformThylacine.cmake
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,47 @@
 +list(APPEND WTF_SOURCES
 +    generic/MainThreadGeneric.cpp
 +    generic/MemoryFootprintGeneric.cpp
@@ -38,6 +38,13 @@ index 0000000..df49bbd
 +    )
 +    list(APPEND WTF_PUBLIC_HEADERS
 +        thylacine/HyphaCalls.h
++    )
++elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
++    list(APPEND WTF_SOURCES
++        linux/HighPriorityThreads.cpp
++    )
++    list(APPEND WTF_PUBLIC_HEADERS
++        linux/HighPriorityThreads.h
 +    )
 +endif ()
 +
@@ -559,10 +566,10 @@ index 3ee3ad8..c31e512 100644
              int fd;
 diff --git b/Source/WebKit/PlatformThylacine.cmake b/Source/WebKit/PlatformThylacine.cmake
 new file mode 100644
-index 0000000..2df978c
+index 0000000..dcb333c
 --- /dev/null
 +++ b/Source/WebKit/PlatformThylacine.cmake
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,122 @@
 +include(Headers.cmake)
 +include(Platform/Curl.cmake)
 +include(Platform/Skia.cmake)
@@ -626,7 +633,7 @@ index 0000000..2df978c
 +    UIProcess/thylacine/WebPasteboardProxyThylacine.cpp
 +    UIProcess/thylacine/WebProcessPoolThylacine.cpp
 +
-+    WebProcess/InjectedBundle/playstation/InjectedBundlePlayStation.cpp
++    WebProcess/InjectedBundle/thylacine/InjectedBundleThylacine.cpp
 +
 +    WebProcess/WebPage/CoordinatedGraphics/AcceleratedSurfacePlayStation.cpp
 +    WebProcess/WebPage/CoordinatedGraphics/CompositingRunLoop.cpp
@@ -653,6 +660,11 @@ index 0000000..2df978c
 +    list(APPEND WebKit_SOURCES
 +        Platform/IPC/unix/ConnectionUnix.cpp
 +        Platform/IPC/unix/IPCSemaphoreUnix.cpp
++
++        UIProcess/linux/MemoryPressureMonitor.cpp
++    )
++    list(APPEND WebKit_PRIVATE_INCLUDE_DIRECTORIES
++        "${WEBKIT_DIR}/UIProcess/linux"
 +    )
 +endif ()
 +
@@ -661,6 +673,7 @@ index 0000000..2df978c
 +    "${WEBKIT_DIR}/Platform/IPC/unix"
 +    "${WEBKIT_DIR}/Platform/classifier"
 +    "${WEBKIT_DIR}/Platform/generic"
++    "${WEBKIT_DIR}/Shared/libwpe"
 +    "${WEBKIT_DIR}/UIProcess/API/C/playstation"
 +    "${WEBKIT_DIR}/UIProcess/API/playstation"
 +    "${WEBKIT_DIR}/UIProcess/CoordinatedGraphics"
@@ -680,7 +693,7 @@ index 0000000..2df978c
 +    UIProcess/API/C/playstation/WKViewClient.h
 +)
 diff --git a/Source/WebKit/Shared/API/c/WKBase.h b/Source/WebKit/Shared/API/c/WKBase.h
-index f920a7c..8cca438 100644
+index f920a7c..6275c7a 100644
 --- a/Source/WebKit/Shared/API/c/WKBase.h
 +++ b/Source/WebKit/Shared/API/c/WKBase.h
 @@ -38,7 +38,7 @@
@@ -688,7 +701,7 @@ index f920a7c..8cca438 100644
  #elif defined(_WIN32)
  #include <WebKit/WKBaseWin.h>
 -#elif defined(__SCE__)
-+#elif defined(__SCE__) || defined(__thylacine__)
++#elif defined(__SCE__) || defined(__thylacine__) || defined(WTF_PLATFORM_THYLACINE)
  #include <WebKit/WKBasePlayStation.h>
  #endif
  
@@ -740,6 +753,58 @@ index b5361fe..efb2705 100644
  #elif PLATFORM(PLAYSTATION)
      NativeWebWheelEvent(struct wpe_input_axis_event*, float deviceScaleFactor, WebWheelEvent::Phase, WebWheelEvent::Phase momentumPhase);
  #elif PLATFORM(WIN)
+diff --git a/Source/WebKit/Shared/Pasteboard.serialization.in b/Source/WebKit/Shared/Pasteboard.serialization.in
+index 603dab4..c54d164 100644
+--- a/Source/WebKit/Shared/Pasteboard.serialization.in
++++ b/Source/WebKit/Shared/Pasteboard.serialization.in
+@@ -65,7 +65,7 @@ header: <WebCore/Pasteboard.h>
+     String text;
+     String markup;
+ #endif
+-#if USE(LIBWPE) && !PLATFORM(WPE)
++#if (USE(LIBWPE) && !PLATFORM(WPE)) || PLATFORM(THYLACINE)
+     String text;
+     String markup;
+ #endif
+diff --git a/Source/WebKit/Shared/WebEvent.serialization.in b/Source/WebKit/Shared/WebEvent.serialization.in
+index 1940f05..f47e1ee 100644
+--- a/Source/WebKit/Shared/WebEvent.serialization.in
++++ b/Source/WebKit/Shared/WebEvent.serialization.in
+@@ -66,7 +66,7 @@ enum class WebKit::WebEventType : uint32_t {
+ 
+ class WebKit::WebKeyboardEvent : WebKit::WebEvent {
+     String text();
+-#if !PLATFORM(GTK) && !USE(LIBWPE) && !ENABLE(WPE_PLATFORM)
++#if !PLATFORM(GTK) && !USE(LIBWPE) && !ENABLE(WPE_PLATFORM) && !PLATFORM(THYLACINE)
+     String unmodifiedText();
+ #endif
+     String key();
+@@ -74,13 +74,13 @@ class WebKit::WebKeyboardEvent : WebKit::WebEvent {
+     String keyIdentifier();
+     int32_t windowsVirtualKeyCode();
+     int32_t nativeVirtualKeyCode();
+-#if !PLATFORM(GTK) && !USE(LIBWPE) && !ENABLE(WPE_PLATFORM)
++#if !PLATFORM(GTK) && !USE(LIBWPE) && !ENABLE(WPE_PLATFORM) && !PLATFORM(THYLACINE)
+     int32_t macCharCode();
+ #endif
+-#if USE(APPKIT) || PLATFORM(IOS_FAMILY) || PLATFORM(GTK) || USE(LIBWPE) || ENABLE(WPE_PLATFORM)
++#if USE(APPKIT) || PLATFORM(IOS_FAMILY) || PLATFORM(GTK) || USE(LIBWPE) || ENABLE(WPE_PLATFORM) || PLATFORM(THYLACINE)
+     bool handledByInputMethod();
+ #endif
+-#if PLATFORM(GTK) || USE(LIBWPE) || ENABLE(WPE_PLATFORM)
++#if PLATFORM(GTK) || USE(LIBWPE) || ENABLE(WPE_PLATFORM) || PLATFORM(THYLACINE)
+     std::optional<Vector<WebCore::CompositionUnderline>> preeditUnderlines();
+     std::optional<WebKit::EditingRange> preeditSelectionRange();
+ #endif
+@@ -92,7 +92,7 @@ class WebKit::WebKeyboardEvent : WebKit::WebEvent {
+ #endif
+     bool isAutoRepeat();
+     bool isKeypad();
+-#if !PLATFORM(GTK) && !USE(LIBWPE) && !ENABLE(WPE_PLATFORM)
++#if !PLATFORM(GTK) && !USE(LIBWPE) && !ENABLE(WPE_PLATFORM) && !PLATFORM(THYLACINE)
+     bool isSystemKey();
+ #endif
+ };
 diff --git a/Source/WebKit/Shared/WebKeyboardEvent.cpp b/Source/WebKit/Shared/WebKeyboardEvent.cpp
 index fcadde7..a3c6646 100644
 --- a/Source/WebKit/Shared/WebKeyboardEvent.cpp
@@ -828,7 +893,7 @@ index 2b0e556..f4e4796 100644
      WTF::String m_networkProcessPath;
      int32_t m_userId { -1 };
 diff --git a/Source/WebKit/UIProcess/API/C/WKAPICast.h b/Source/WebKit/UIProcess/API/C/WKAPICast.h
-index f49fc98..73d12d3 100644
+index f49fc98..bf7268a 100644
 --- a/Source/WebKit/UIProcess/API/C/WKAPICast.h
 +++ b/Source/WebKit/UIProcess/API/C/WKAPICast.h
 @@ -444,7 +444,7 @@ inline WKStorageBlockingPolicy toAPI(WebCore::StorageBlockingPolicy policy)
@@ -836,7 +901,7 @@ index f49fc98..73d12d3 100644
  #endif
  
 -#if defined(__SCE__)
-+#if defined(__SCE__) || defined(__thylacine__)
++#if defined(__SCE__) || defined(__thylacine__) || defined(WTF_PLATFORM_THYLACINE)
  #include "WKAPICastPlayStation.h"
  #endif
  
@@ -1008,6 +1073,68 @@ index 0000000..3f8ae35
 +        canvas->restore();
 +    }
 +}
+diff --git a/Source/WebKit/UIProcess/CoordinatedGraphics/DrawingAreaProxyCoordinatedGraphics.cpp b/Source/WebKit/UIProcess/CoordinatedGraphics/DrawingAreaProxyCoordinatedGraphics.cpp
+index be40fa0..87cf4c5 100644
+--- a/Source/WebKit/UIProcess/CoordinatedGraphics/DrawingAreaProxyCoordinatedGraphics.cpp
++++ b/Source/WebKit/UIProcess/CoordinatedGraphics/DrawingAreaProxyCoordinatedGraphics.cpp
+@@ -113,6 +113,31 @@ bool DrawingAreaProxyCoordinatedGraphics::forceUpdateIfNeeded()
+     return !!m_backingStore;
+ }
+ 
++#if PLATFORM(THYLACINE)
++// The numbers come from the page's process, which may have been taken over. It paints the view at the size that it was given last, and
++// at a scale that it was given once; a backing store is made for nothing else.
++bool DrawingAreaProxyCoordinatedGraphics::isUpdateOfThisView(const UpdateInfo& updateInfo) const
++{
++    // DrawingAreaCoordinatedGraphics::display() sends the bounds alone when there are more.
++    static constexpr size_t mostUpdateRects = 10;
++
++    if (updateInfo.viewSize != (m_isWaitingForDidUpdateGeometry ? m_lastSentSize : size()) || updateInfo.updateRects.size() > mostUpdateRects)
++        return false;
++
++    float largestScale = 1;
++    if (RefPtr page = this->page())
++        largestScale = std::max(largestScale, page->deviceScaleFactor());
++    if (m_backingStore)
++        largestScale = std::max(largestScale, m_backingStore->deviceScaleFactor());
++    if (!(updateInfo.deviceScaleFactor > 0 && updateInfo.deviceScaleFactor <= largestScale))
++        return false;
++
++    auto scaledSize = updateInfo.viewSize;
++    scaledSize.scale(updateInfo.deviceScaleFactor);
++    return !scaledSize.isEmpty();
++}
++#endif
++
+ void DrawingAreaProxyCoordinatedGraphics::incorporateUpdate(UpdateInfo&& updateInfo)
+ {
+     ASSERT(!isInAcceleratedCompositingMode());
+@@ -120,6 +145,11 @@ void DrawingAreaProxyCoordinatedGraphics::incorporateUpdate(UpdateInfo&& updateI
+     if (updateInfo.updateRectBounds.isEmpty())
+         return;
+ 
++#if PLATFORM(THYLACINE)
++    if (!isUpdateOfThisView(updateInfo))
++        return;
++#endif
++
+     if (!m_backingStore || m_backingStore->size() != updateInfo.viewSize || m_backingStore->deviceScaleFactor() != updateInfo.deviceScaleFactor)
+         m_backingStore = makeUnique<BackingStore>(updateInfo.viewSize, updateInfo.deviceScaleFactor);
+ 
+diff --git a/Source/WebKit/UIProcess/CoordinatedGraphics/DrawingAreaProxyCoordinatedGraphics.h b/Source/WebKit/UIProcess/CoordinatedGraphics/DrawingAreaProxyCoordinatedGraphics.h
+index 99a1c24..f92547c 100644
+--- a/Source/WebKit/UIProcess/CoordinatedGraphics/DrawingAreaProxyCoordinatedGraphics.h
++++ b/Source/WebKit/UIProcess/CoordinatedGraphics/DrawingAreaProxyCoordinatedGraphics.h
+@@ -102,6 +102,9 @@ private:
+ #if !PLATFORM(WPE) && !PLATFORM(GTK)
+     bool forceUpdateIfNeeded();
+     void incorporateUpdate(UpdateInfo&&);
++#if PLATFORM(THYLACINE)
++    bool isUpdateOfThisView(const UpdateInfo&) const;
++#endif
+     void discardBackingStoreSoon();
+     void discardBackingStore();
+ #endif
 diff --git b/Source/WebKit/UIProcess/Launcher/thylacine/EngineProgram.h b/Source/WebKit/UIProcess/Launcher/thylacine/EngineProgram.h
 new file mode 100644
 index 0000000..a774a75
@@ -1398,6 +1525,36 @@ index 705c9d0..cf0bb2d 100644
  }
  
  void PlayStationWebView::setViewState(OptionSet<WebCore::ActivityState> flags)
+diff --git a/Source/WebKit/UIProcess/playstation/WebPageProxyPlayStation.cpp b/Source/WebKit/UIProcess/playstation/WebPageProxyPlayStation.cpp
+index 838fb84..076d3c4 100644
+--- a/Source/WebKit/UIProcess/playstation/WebPageProxyPlayStation.cpp
++++ b/Source/WebKit/UIProcess/playstation/WebPageProxyPlayStation.cpp
+@@ -43,10 +43,12 @@ void WebPageProxy::platformInitialize()
+     notImplemented();
+ }
+ 
++#if USE(LIBWPE)
+ struct wpe_view_backend* WebPageProxy::viewBackend()
+ {
+     return nullptr;
+ }
++#endif
+ 
+ String WebPageProxy::userAgentForURL(const URL&)
+ {
+diff --git a/Source/WebKit/UIProcess/skia/BackingStoreSkia.cpp b/Source/WebKit/UIProcess/skia/BackingStoreSkia.cpp
+index 05e0e9a..55b594e 100644
+--- a/Source/WebKit/UIProcess/skia/BackingStoreSkia.cpp
++++ b/Source/WebKit/UIProcess/skia/BackingStoreSkia.cpp
+@@ -75,7 +75,7 @@ void BackingStore::incorporateUpdate(UpdateInfo&& updateInfo)
+     ASSERT(bitmap->size() == updateSize);
+ #endif
+ 
+-    scroll(updateInfo.scrollRect, updateInfo.scrollOffset);
++    scroll(intersection(updateInfo.scrollRect, WebCore::IntRect { { }, m_size }), updateInfo.scrollOffset);
+ 
+     // Paint all update rects.
+     WebCore::IntPoint updateRectLocation = updateInfo.updateRectBounds.location();
 diff --git b/Source/WebKit/UIProcess/thylacine/WebPasteboardProxyThylacine.cpp b/Source/WebKit/UIProcess/thylacine/WebPasteboardProxyThylacine.cpp
 new file mode 100644
 index 0000000..1ab74a1
@@ -1540,6 +1697,61 @@ index 0000000..3c650b3
 +}
 +
 +} // namespace WebKit
+diff --git b/Source/WebKit/WebProcess/InjectedBundle/thylacine/InjectedBundleThylacine.cpp b/Source/WebKit/WebProcess/InjectedBundle/thylacine/InjectedBundleThylacine.cpp
+new file mode 100644
+index 0000000..346cde0
+--- /dev/null
++++ b/Source/WebKit/WebProcess/InjectedBundle/thylacine/InjectedBundleThylacine.cpp
+@@ -0,0 +1,49 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include "config.h"
++#include "InjectedBundle.h"
++
++#include <wtf/Logging.h>
++#include <wtf/text/CString.h>
++
++namespace WebKit {
++
++// A bundle is a library that the page's process loads. The system runs static programs only.
++bool InjectedBundle::initialize(const WebProcessCreationParameters&, RefPtr<API::Object>&&)
++{
++    WTFLogAlways("WebKit: %s is not loaded: this system has no shared libraries", m_path.utf8().data());
++    return false;
++}
++
++void InjectedBundle::setBundleParameter(const String&, std::span<const uint8_t>)
++{
++}
++
++void InjectedBundle::setBundleParameters(std::span<const uint8_t>)
++{
++}
++
++} // namespace WebKit
 diff --git a/Source/WebKit/WebProcess/Inspector/WebInspectorBackendClient.cpp b/Source/WebKit/WebProcess/Inspector/WebInspectorBackendClient.cpp
 index a20c4a1..2138ffd 100644
 --- a/Source/WebKit/WebProcess/Inspector/WebInspectorBackendClient.cpp
@@ -1627,6 +1839,19 @@ index 7a3949d..e096a5f 100644
  #include "LayerTreeHostPlayStation.h"
  #endif
  
+diff --git a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/LayerTreeHostPlayStation.cpp b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/LayerTreeHostPlayStation.cpp
+index 804f861..b0873e2 100644
+--- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/LayerTreeHostPlayStation.cpp
++++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/LayerTreeHostPlayStation.cpp
+@@ -77,7 +77,7 @@ LayerTreeHost::LayerTreeHost(WebPage& webPage, WebCore::PlatformDisplayID displa
+ #if USE(CAIRO)
+     , m_paintingEngine(Cairo::PaintingEngine::create())
+ #elif USE(SKIA)
+-    , m_skiaPaintingEngine(SkiaPaintingEngine::create())
++    , m_skiaPaintingEngine(SkiaPaintingEngine::create(nullptr))
+ #endif
+ {
+     {
 diff --git a/Source/WebKit/WebProcess/WebPage/WebPage.cpp b/Source/WebKit/WebProcess/WebPage/WebPage.cpp
 index 979839e..85a7fc3 100644
 --- a/Source/WebKit/WebProcess/WebPage/WebPage.cpp
