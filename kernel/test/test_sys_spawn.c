@@ -37,17 +37,7 @@
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
 
-// Reap any leftover zombies from prior tests so wait_pid coverage stays
-// deterministic. wait_pid returns -1 when no children remain; loop until
-// drained.
-static void drain_zombies(void) {
-    int status = 0;
-    while (wait_pid(&status) > 0) { /* drain */ }
-}
-
 void test_sys_spawn_happy_path(void) {
-    drain_zombies();
-
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
 
@@ -103,9 +93,8 @@ void test_sys_spawn_rejects_embedded_nul(void) {
 }
 
 void test_sys_wait_pid_no_children_returns_neg1(void) {
-    drain_zombies();
-
     int status = 0;
+    TEST_EXPECT_EQ(wait_pid_for(-1, WAIT_WNOHANG, &status), -1, "a child of the runner is still there");
     int rc = wait_pid(&status);
     TEST_EXPECT_EQ(rc, -1, "wait_pid with no children → -1");
 }

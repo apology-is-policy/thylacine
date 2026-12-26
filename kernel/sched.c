@@ -1842,6 +1842,37 @@ bool sched_run_counts_match_trees_for_test(void) {
     }
     return true;
 }
+
+// A CPU that takes a thread out of another's tree holds its own run lock from before
+// that until it has said that it is not idle, and in between no tree has the thread and
+// nobody seems to run it. So all the locks are held for the answer. One that is taken
+// is a CPU at such work.
+bool sched_at_rest_for_test(void) {
+    const irq_state_t s = spin_lock_irqsave(NULL);
+    const unsigned self = smp_cpu_idx_self();
+    u32 held = 0;
+    bool rest = true;
+    for (unsigned i = 0; i < DTB_MAX_CPUS && rest; i++) {
+        struct CpuSched *cs = &g_cpu_sched[i];
+        if (!cs->initialized) continue;
+        if (!spin_trylock(&cs->lock)) { rest = false; break; }
+        held |= 1u << i;
+        if (i != self && !cs->idle_in_wfi) rest = false;
+        for (unsigned b = 0; b < SCHED_BAND_COUNT; b++)
+            if (b != SCHED_BAND_IDLE && cs->run_tree[b]) rest = false;
+    }
+    for (unsigned i = 0; i < DTB_MAX_CPUS; i++)
+        if (held & (1u << i)) spin_unlock(&g_cpu_sched[i].lock);
+    spin_unlock_irqrestore(NULL, s);
+    return rest;
+}
+
+bool sched_at_rest_as_cpu_takes_for_test(unsigned cpu) {
+    const irq_state_t s = spin_lock_irqsave(&g_cpu_sched[cpu].lock);
+    const bool rest = sched_at_rest_for_test();
+    spin_unlock_irqrestore(&g_cpu_sched[cpu].lock, s);
+    return rest;
+}
 #endif
 
 // TI-4d: is there ANY queued non-idle runnable work anywhere? Reads ONLY each

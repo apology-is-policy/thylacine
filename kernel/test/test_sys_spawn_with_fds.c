@@ -41,13 +41,7 @@
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
 
-static void drain_zombies(void) {
-    int status = 0;
-    while (wait_pid(&status) > 0) { /* drain */ }
-}
-
 void test_sys_spawn_with_fds_rejects_oversize_fd_count(void) {
-    drain_zombies();
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
 
@@ -58,7 +52,6 @@ void test_sys_spawn_with_fds_rejects_oversize_fd_count(void) {
 }
 
 void test_sys_spawn_with_fds_rejects_bad_fd(void) {
-    drain_zombies();
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
 
@@ -70,7 +63,6 @@ void test_sys_spawn_with_fds_rejects_bad_fd(void) {
 }
 
 void test_sys_spawn_with_fds_rejects_non_spoor_fd(void) {
-    drain_zombies();
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
 
@@ -94,7 +86,6 @@ void test_sys_spawn_with_fds_rejects_non_spoor_fd(void) {
 }
 
 void test_sys_spawn_with_fds_rejects_missing_binary(void) {
-    drain_zombies();
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
 
@@ -104,7 +95,6 @@ void test_sys_spawn_with_fds_rejects_missing_binary(void) {
 }
 
 void test_sys_spawn_with_fds_zero_count_succeeds(void) {
-    drain_zombies();
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
 
@@ -136,7 +126,6 @@ void test_sys_spawn_with_fds_zero_count_succeeds(void) {
 // the write end so pipe-sink reads EOF and exits 0 -- which additionally
 // proves the inherited RIGHT_READ fd 0 is actually readable by the child.
 void test_sys_spawn_with_fds_child_rights_subset_of_parent(void) {
-    drain_zombies();
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
 
@@ -224,7 +213,6 @@ static int kill_pid_cb(struct Proc *p, void *arg) {
 // budget. Pre-fix the budget exhausts (EOF only at reap); post-fix the
 // dying Thread's close delivers it. Bounded on failure, never a hang.
 void test_sys_spawn_killed_child_delivers_pipe_eof_before_reap(void) {
-    drain_zombies();
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
 
@@ -325,7 +313,6 @@ void test_sys_spawn_killed_child_delivers_pipe_eof_before_reap(void) {
 // ordering is violated, so the budget exhausts, the assert fails, and
 // the reap below still succeeds.
 void test_sys_spawn_joined_multithread_child_delivers_pipe_eof_before_reap(void) {
-    drain_zombies();
     struct Thread *t = current_thread();
     TEST_ASSERT(t && t->proc, "current thread has Proc");
 
