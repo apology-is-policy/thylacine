@@ -22,6 +22,30 @@ needed the operator.
 
 
 ---
+
+## 2026-12-26 -- main: a handler that says "do not wait", and three more votes
+
+Four votes of the operator (231, 233, 234, 235) reach main together, with the threads' cancellation that the browser's port asked for.
+
+- **A handler can say that the next call shall not wait** (vote 233). SYS_NOTED has a third answer, NINTR. A signal that came just before a wait was lost for the wait: the handler ran, the program went to sleep, and nothing woke it. pthread_cancel rests on it, with a note of its own (`threadint`, vote 227).
+- **The first review found the whole of it dead for the commonest program.** A wait took its kind (may a caught note end it) only when a handler stood already. A program whose first handler comes with its first pthread_cancel began its waits before that, and hung in pthread_join. The same gap was older than the vote: a SIGTERM behind a program's first sigaction woke nobody. The kind of a wait now hangs on the program's table and not on a handler that may come later.
+- **The second review went to the library.** Calls that the C library makes for its own purposes (the size of the terminal inside printf, the closes behind a made child) were cancellation points, so a thread could end with stdout locked and exit() hung for ever. They ask the kernel directly now. pclose, tmpnam and tempnam, which had never worked, do.
+- **The first whole boot found what the tests on the Mac could not.** `/pouch-hello-cancel` had never run on a guest. In round 150 of 400 a sleep in a cancelled thread's cleanup handler ended with EINTR. pthread_cancel stores its flag and sends the note behind it. The thread had seen the flag, was cleaning up already, and the note cut the sleep there. The host test brought flag and note at every pair of steps, but its cleanup handler made only calls that no note can end, so it was green over the fault. It runs the real way out of a thread now, with sleeps in it. A thread that ends says so under the lock that the sender holds, and nothing is sent to it behind that.
+- **The second boot was red by the test itself**: it opened /dev/cons, which the kernel gives to the console's own programs alone. It takes a terminal of its own now and runs later in the boot, where /dev/pts is there. It also goes through all its legs before it says that it failed, for each boot had told of one leg only.
+- **The merge with main made a fault that neither side had** (review round 3, P1; cured in 6ffae496a). Main's held ^Z had moved the way into a handler's mask, so that it happens under the queue's lock. On this branch the same step ends the promise "the next call does not wait". Git joined the two without a conflict, and every line of both was there. But the native delivery now asked whether the call is one to issue again *behind* that step, when the promise that forbids it was gone. A cancelled thread whose promised read met a second caught note went back into the read and waited for ever, and pthread_join with it. No test of ours showed it; the reviewer did. The question comes before the mask now, as in the Linux delivery. The test `notewait.a_promised_call_is_not_reissued` goes through the real way out to user space, and four planted faults belong to it.
+- **A sleep whose time was already over never looked for a cancellation** (same round, P3). It made no call at all, so a thread with a fixed beat that had fallen behind could not be cancelled. It looks first now.
+- **fork-probe asked too much** (leda's cure, taken along): a vfork parent is released before its child is a zombie, and about one boot in seven ended there.
+- **dup2 onto a descriptor that was reused meanwhile** (vote 234). SYS_HANDLE_DUP_TO takes the file that is expected at the target and answers ESTALE when another one stands there. It never matches a /srv listener or the root of a 9P session; both are named where the call is described.
+- **Log lines behind the trusted panel** (vote 235). The kernel keeps up to 8 KiB of them while the panel is open and prints them when it closes. Before, they were lost.
+- **A ring pays for what it keeps** (vote 231) needed no code of its own. The memory accounts that came to main in between do it already. A test holds it now (`account.a_ring_pays_for_what_it_keeps`), and two planted faults make it fail.
+
+**What ran.** Over 6ffae496a. On the Mac: the host gate (47 checkers, 564 legs, none failed), a ci bake, the whole boot (3309 of 3309 kernel tests and every probe), the stack check (13,120 of 13,312 bytes), and seven scenarios: `/bin/pouch-hello-cancel` 25 times in one guest, each with 400 rounds of the leg that had been red, then ls-ci, pty-susp-wait, pty-susp-pouch, ls-corvus-kept, ls-power and ls-5. On GitHub: the kernel suite with four CPUs, where nothing is red that is not red on main there too, the same suite with one CPU, where nothing more is red than with four, and 46 of 46 planted kernel faults seen. The library on the Mac's own test benches: 27 of 27 planted cancellation faults seen. Three reviews by a reader who had not seen the work; the third's cures are in this boot. Not run: the sanitizer kernels' boots and the full multi-boot gate.
+
+**What it does not cover.** wait3 and wait4 are no cancellation points, as in musl. A program that sets its first row while another of its threads waits does not end that wait. A native descriptor of a /srv listener cannot be named as the expected file.
+
+
+---
+
 ## 2026-12-26 -- aux: a held ^Z is not slept over
 
 A program may block ^Z and let it in only where it waits: ppoll, pselect and sigsuspend take a mask for that. Such a program did not stop at a ^Z typed just before the wait let it in. The note was queued, the wait slept over it, and the program stopped when the wait was over, or never. Review V of an earlier change found it, by reading. It was older than that change.
