@@ -774,6 +774,16 @@ is the `debug_stop.tla`/8c-3 domain (R2-F2), the cook↔stop linkage is `pty.tla
 data-path domain, and catchability is the notes boundary (R2-F3) — none re-modeled
 here; step-vs-resume composes `debug_step.tla`.
 
+*Added 2026-12-26:* `specs/pty_stop_post.tla` models the step that this scope left to the notes boundary: the moment
+at which the poster of a suspend decides between a stop and a note. It decides by the threads' masks, and a wait with a
+mask of its own (`ppoll`) puts its mask in and looks at the queue once before it sleeps. With one answer, read before the
+post, both can happen in between, and the thread then sleeps over a stop that its mask lets in until the wait ends for
+another reason. The poster therefore asks again after the post. The queue's lock orders the look and the post, so a look
+that found nothing was made with a mask that the second answer sees. If the answer is now "stop", the note is taken back
+and the stop applied; if a thread has taken the note first, the stop is that thread's. The look has a duty of its own: a
+call that goes on to its wait though a stop is queued (behind a caught note, or in a Proc with no note table) takes the
+stop and applies it, and the wait then parks for it.
+
 **F7 [P2] — the anti-steal acquisition guard (inline §3).** Acquisition requires
 the pts is not already ANY other session's controlling terminal (a second such
 open inherits, never steals); explicit `TIOCSCTTY` stealing stays

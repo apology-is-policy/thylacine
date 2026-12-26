@@ -2334,6 +2334,7 @@ struct test_case g_tests[] = {
     { "notes.ndflt_stop_discarded_after_cont", test_notes_ndflt_stop_discarded_after_cont, false, NULL },
     { "notes.susp_gate_reads_phenotype_sigtab", test_notes_susp_gate_reads_phenotype_sigtab, false, NULL },
     { "notes.masked_susp_stops_at_delivery", test_notes_masked_susp_stops_at_delivery, false, NULL },
+    { "notes.susp_crosses_a_masked_wait", test_notes_susp_crosses_a_masked_wait, false, NULL },
     { "notes.stop_dequeue_picks_its_own_note", test_notes_stop_dequeue_picks_its_own_note, false, NULL },
     { "notes.class_scans_read_phenotype_sigtab", test_notes_class_scans_read_phenotype_sigtab, false, NULL },
     { "notes.discard_name_purges_pending",     test_notes_discard_name_purges_pending,     false, NULL },
@@ -2414,7 +2415,9 @@ struct test_case g_tests[] = {
     { "notewait.poll_death_wake_keeps_the_mask",  test_notewait_poll_death_wake_keeps_the_mask, false, NULL },
     { "notewait.mask_end_reads_the_answer",  test_notewait_mask_end_reads_the_answer, false, NULL },
     { "notewait.poll_no_table_has_no_tail_note",  test_notewait_poll_no_table_has_no_tail_note, false, NULL },
+    { "notewait.poll_takes_a_stop_it_would_sleep_over", test_notewait_poll_takes_a_stop_it_would_sleep_over, false, NULL },
     { "notewait.poll_tail_note_goes_to_the_tail",  test_notewait_poll_tail_note_goes_to_the_tail, false, NULL },
+    { "notewait.poll_a_stop_that_crossed_the_mask", test_notewait_poll_a_stop_that_crossed_the_mask, false, NULL },
     { "notewait.poll_in_a_handler",  test_notewait_poll_in_a_handler, false, NULL },
     { "notewait.pending_reads_what_is_held",  test_notewait_pending_reads_what_is_held, false, NULL },
     { "notewait.pending_sigset_names_the_row",  test_notewait_pending_sigset_names_the_row, false, NULL },
@@ -5435,6 +5438,72 @@ static void check_boot_cpu(void) {
     }
 }
 
+#include "sab.h"
+static struct Thread *g_sab_runner;
+static u32 g_sab_n, g_sab_at;
+static u16 g_sab_count[4096];
+bool test_sab(void) {
+    if (current_thread() != g_sab_runner) return false;
+    u32 n = ++g_sab_n;
+    return g_sab_at != 0 && n == g_sab_at;
+}
+static int g_sab_pass, g_sab_i, g_sab_sub, g_sab_tests;
+static u32 sab_point(u32 n, int which) {
+    if (which == 0) return 1;
+    if (which == 1) return n > 2 ? n / 2 + 1 : 0;
+    return n > 1 ? n : 0;
+}
+// The next run: its index, or -1 at the end.
+static int sab_next(void) {
+    g_sab_n = 0;
+    g_sab_at = 0;
+    if (g_sab_pass == 0) {
+        while (g_tests[g_sab_tests].fn != NULL) g_sab_tests++;
+        g_sab_runner = current_thread();
+        g_sab_pass = 1;
+        g_sab_i = -1;
+    }
+    if (g_sab_pass == 1) {
+        if (++g_sab_i < g_sab_tests) return g_sab_i;
+        uart_puts("\n@PASS 2\n");
+        g_sab_pass = 2;
+        g_sab_i = (int)((u64)g_sab_tests * SAB_PART / SAB_PARTS);
+        g_sab_sub = 0;
+    }
+    if (g_sab_pass == 2) {
+        int end = SAB_CONTROL ? 0 : (int)((u64)g_sab_tests * (SAB_PART + 1) / SAB_PARTS);
+        for (; g_sab_i < end; g_sab_i++, g_sab_sub = 0) {
+            u32 n = g_sab_count[g_sab_i];
+            while (g_sab_sub < 6) {
+                int s = g_sab_sub++;
+                u32 at = n ? sab_point(n, s / 2) : 0;
+                if (at == 0) continue;
+                if ((s & 1) == 0) g_sab_at = at;
+                return g_sab_i;
+            }
+        }
+        uart_puts("\n@PASS 3\n");
+        g_sab_pass = 3;
+        g_sab_i = -1;
+    }
+    if (++g_sab_i < g_sab_tests) return g_sab_i;
+    return -1;
+}
+static void sab_record(int i) {
+    u32 n = g_sab_n;
+    if (g_sab_pass == 1) g_sab_count[i] = (u16)(n > 65535u ? 65535u : n);
+    uart_puts("\n@R ");
+    uart_puts(g_sab_pass == 1 ? "1" : g_sab_pass == 3 ? "3" : g_sab_at ? "sab" : "rec");
+    uart_puts(" "); uart_putdec((u64)i);
+    uart_puts(" "); uart_putdec(g_sab_at);
+    uart_puts("/"); uart_putdec(g_sab_count[i]);
+    uart_puts(current_test->failed ? " FAIL " : g_test_skipped ? " SKIP " : " PASS ");
+    uart_puts(current_test->name);
+    uart_puts(" | ");
+    if (current_test->failed) uart_puts(current_test->fail_msg ? current_test->fail_msg : "-");
+    uart_puts("\n");
+}
+
 void test_run_all(void) {
     // Legacy console transition tests require the serial recovery posture.
     // Select it explicitly for the fixture; the real boot policy is restored
@@ -5454,14 +5523,14 @@ void test_run_all(void) {
     int stray_probe = -1;
     bool standing_child = wait_pid_for(-1, WAIT_WNOHANG, &stray_probe) == 0;
 
-    for (int i = 0; g_tests[i].fn != NULL; i++) {
+    for (int i = sab_next(); i >= 0; i = sab_next()) {
         current_test = &g_tests[i];
         current_test->failed = false;
         current_test->fail_msg = NULL;
         g_test_skipped = false;
         total_count++;
 
-        uart_puts("    [test] ");
+        uart_puts(g_sab_at ? "    [sab] " : "    [test] ");
         uart_puts(current_test->name);
         uart_puts(" ... ");
 
@@ -5833,6 +5902,7 @@ void test_run_all(void) {
             uart_puts("PASS\n");
             passed_count++;
         }
+        sab_record(i);
     }
 
     // The waits' positive control (test.h). "spun" counts guards that actually
