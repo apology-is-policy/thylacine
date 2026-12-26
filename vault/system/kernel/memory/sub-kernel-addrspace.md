@@ -379,7 +379,8 @@ not a bound.**
 
 `page_peak` is pure telemetry and lives here rather than on `Proc` because
 it mirrors `page_count` — a high-water mark separated from the counter it
-tracks is how a merge nearly shipped a silently-reverted CL-5.
+tracks is how a merge nearly shipped a silently-reverted CL-5. A Proc that leaves its
+space at its exit takes the figure with it (`Proc.left_peak`), so a zombie still says it.
 
 `page.cow_share` — the per-page count, taking a previously-free pad word,
 so `sizeof(struct page)` is unchanged. Its contract is stated at both

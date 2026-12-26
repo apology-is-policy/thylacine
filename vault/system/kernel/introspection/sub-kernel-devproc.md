@@ -396,6 +396,9 @@ the bytes mean*, and a monitor or a Linux `/proc` shim breaks if they drift:
   readers match a key as a substring (joey's `proc_status_field` does), and
   `budget:` is the page budget's, so a key ending in it would be read for the
   wrong line.
+- **A dead Proc's `status` keeps its peak.** It has no address space, so `pages`, `tables`
+  and `file` read 0; `peak` is what the Proc kept as it left (`left_peak`), which is how
+  a program that lives 200 ms is measured: read it before the wait.
 - **`cpu_ns` is cumulative and monotonic** — the sum of every thread's `run_ns`
   plus what the Proc's freed threads left (`proc_cpu_ns`, under
   [[lock-proc-threads]]; `thread_reap_dead` and a joiner's `thread_free` each

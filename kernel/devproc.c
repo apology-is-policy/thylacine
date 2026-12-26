@@ -351,10 +351,10 @@ static size_t format_status(const struct Proc *caller, struct Proc *p, char *buf
         n = fmt_sdec(buf, cap, off, (int)kids);    if (!n && kids != 0) return 0; off += n;
         n = fmt_str(buf, cap, off, "\n");          if (!n) return 0; off += n;
         // CL-5: the peak holder count (Linux VmHWM). Monotonic, so a read taken
-        // any time after the peak reports it -- and a read of a ZOMBIE (which
-        // can no longer charge) reports the FINAL peak with no sampling race.
+        // any time after the peak reports it -- and a read of a ZOMBIE, whose
+        // memory is gone, reports what its space came to, with no sampling race.
         // That is how a short-lived compiler's true footprint is measured.
-        u32 peak  = p->as ? __atomic_load_n(&p->as->page_peak, __ATOMIC_ACQUIRE) : 0u;
+        u32 peak  = p->as ? __atomic_load_n(&p->as->page_peak, __ATOMIC_ACQUIRE) : p->left_peak;
         n = fmt_str(buf, cap, off, "peak:    ");   if (!n) return 0; off += n;
         n = fmt_sdec(buf, cap, off, (int)peak);    if (!n && peak != 0) return 0; off += n;
         n = fmt_str(buf, cap, off, "\n");          if (!n) return 0; off += n;

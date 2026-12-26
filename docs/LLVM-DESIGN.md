@@ -281,8 +281,8 @@ Options (F4 — resolved: **(b)**):
 built.** The instrument is `Proc.page_peak` (the anon high-water, the Linux
 `VmHWM` analog), surfaced as `peak:` in `/proc/<pid>/status` and read by the
 clade gate. It is exact rather than sampled: it is stamped under the same
-`as->lock` that makes `page_count` exact, and a read of a ZOMBIE (which can no
-longer charge) reports the final value — which is the only way to measure a
+`as->lock` that makes `page_count` exact, and a read of a ZOMBIE (whose space is
+gone, and which kept the figure as it left) reports the final value — which is the only way to measure a
 process that lives 200 ms.
 
 On-device, via the CL-5 probe in the clade gate:

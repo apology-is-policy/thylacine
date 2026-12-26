@@ -1131,6 +1131,10 @@ struct Proc {
     // it. Under g_proc_table_lock.
     u32                     login_sid;
 
+    // The most pages the space this Proc left at its exit was ever charged, for its status
+    // file until it is reaped. Under g_proc_table_lock.
+    u32                     left_peak;
+
     // What the image this Proc left at its exit had on record (ProcImageJoin.caps): its last
     // thread's registers came out of that image, and whoever would debug it is still weighed
     // against it. The seals and the taint go onto proc_flags. Under g_proc_table_lock.
@@ -1550,7 +1554,7 @@ _Static_assert(__builtin_popcount(PROC_FLAGS_ALL) ==
 // were deliberately stripped from that prose -- duplicating the number in a
 // comment is what made it go stale here in the first place.
 _Static_assert(sizeof(struct Proc) == 576,
- "struct Proc size: left_caps (a caps_t) at the end: 568 -> 576. Before that: login_sid (a u32, padded to the next 8-byte boundary) at the end: "
+ "struct Proc size: left_peak (a u32) took login_sid's padding. left_caps (a caps_t) at the end: 568 -> 576. Before that: login_sid (a u32, padded to the next 8-byte boundary) at the end: "
  "560 -> 568. Before that: MM-2c appended voucher_maker (a pointer): 552 -> 560. Before that: exec's turn appended exec_builder (a pointer) and exec_waiters (a "
  "16-byte list): 528 -> 552. Before that: the fid share appended fid_payer (a pointer) after account: "
  "520 -> 528. Before that: MM-1 appended account (a pointer) after M8's creation mask "

@@ -85,15 +85,16 @@ _Static_assert(CONS_LINE_MAX + 1u <= CONS_RING_SIZE,
 
 // Vote 73: serial input the line discipline has not taken yet waits in a side
 // queue (cons_side_offer_locked). 4096 entries: the graphical feed's bound and
-// n_tty's read buffer. An entry is a byte, plus CONS_SIDE_SIGNALLED for an ISIG
-// character acted on when it was read. A move hands over at most a batch per
-// lock hold, which bounds the echo it stages.
+// n_tty's read buffer. An entry is a byte, plus the mark of what the mode made of
+// it when it was read. A move hands over at most a batch per lock hold, which
+// bounds the echo it stages.
 #define CONS_SIDE_SIZE      4096u  // power of two (mask-indexed)
 #define CONS_SIDE_SIGNALLED 0x100u
 #define CONS_SIDE_LITERAL   0x200u
+#define CONS_SIDE_END       0x400u
 #define CONS_SIDE_BATCH     16u
-_Static_assert(((CONS_SIDE_SIGNALLED | CONS_SIDE_LITERAL) & 0xffu) == 0u &&
-               (CONS_SIDE_SIGNALLED | CONS_SIDE_LITERAL) <= 0xffffu,
+_Static_assert(((CONS_SIDE_SIGNALLED | CONS_SIDE_LITERAL | CONS_SIDE_END) & 0xffu) == 0u &&
+               (CONS_SIDE_SIGNALLED | CONS_SIDE_LITERAL | CONS_SIDE_END) <= 0xffffu,
                "a side-queue entry's marks sit above its byte, inside its u16");
 _Static_assert((CONS_SIDE_SIZE & (CONS_SIDE_SIZE - 1u)) == 0u,
                "CONS_SIDE_SIZE must be a power of two (the queue is mask-indexed)");
@@ -1373,7 +1374,7 @@ static void cons_rx_fx_release(const struct cons_rx_fx *fx) {
 // SIGNALLED: an ISIG character it acted on, never data whatever the mode is now;
 // only its discard of the pending line is left, and it happens here, in the
 // character's place in the stream. LITERAL: a Ctrl-C read with ISIG clear, data
-// whatever the mode is now.
+// whatever the mode is now. END: a ^D read in line mode, which goes with it.
 static bool cons_rx_take_locked(u8 byte, bool is_break, u32 marks,
                                 struct cons_rx_fx *fx) {
     bool accepted = true;
@@ -1402,6 +1403,8 @@ static bool cons_rx_take_locked(u8 byte, bool is_break, u32 marks,
             // it are discarded and the ones after survive, as if the ring had
             // had room.
             if (tio & CONS_ICANON) g_cons.line_len = 0u;
+        } else if ((marks & CONS_SIDE_END) && !(tio & CONS_ICANON)) {
+            // Taken, and nothing is left of it (cons_drop_ends_locked).
         } else if (byte == 0x03u && (tio & CONS_ISIG) && !(marks & CONS_SIDE_LITERAL)) {
             // ISIG: Ctrl-C is cooked-consumed -> the deferred `interrupt` note
             // (the LS-5 path). ISIG clear -> 0x03 falls through as a data byte.
@@ -1570,6 +1573,8 @@ static void cons_side_offer_locked(u8 byte, struct cons_rx_fx *fx) {
         e |= CONS_SIDE_SIGNALLED;
     } else if (byte == 0x03u) {
         e |= CONS_SIDE_LITERAL;              // read as data: an ISIG set later finds it data
+    } else if (byte == CONS_EOF && (cons_termios_load() & CONS_ICANON)) {
+        e |= CONS_SIDE_END;                  // the end of an input, never a raw reader's key
     }
     if (g_cons.side_count < CONS_SIDE_SIZE) {
         cons_side_push_locked(e);
@@ -1593,8 +1598,7 @@ static bool cons_side_move_locked(struct cons_rx_fx *fx) {
     for (u32 i = 0; i < CONS_SIDE_BATCH && fx->necho == 0; i++) {
         if (g_cons.side_count == 0u) return false;
         u16 e = g_cons.side[g_cons.side_head];
-        if (!cons_rx_take_locked((u8)(e & 0xffu), false,
-                                 (u32)e & (CONS_SIDE_SIGNALLED | CONS_SIDE_LITERAL), fx))
+        if (!cons_rx_take_locked((u8)(e & 0xffu), false, (u32)e & ~0xffu, fx))
             return false;
         g_cons.side_head = (g_cons.side_head + 1u) & (CONS_SIDE_SIZE - 1u);
         g_cons.side_count--;
@@ -1617,13 +1621,11 @@ static void cons_side_move(void) {
     }
 }
 
-// A write that clears ICANON. An end of input that nobody has read goes with line
-// mode: the raw reader is a shell's prompt, and there ^D is the key that ends the
-// session (PTY-DESIGN "The mark goes with line mode"). The text goes to the reader.
-// Taking the ends out can empty the ring with no reader due, so the side queue's
-// invariant is restored here. Caller holds g_cons.lock, has stored the new mode, and
-// releases `fx` after the unlock.
-static void cons_leave_line_mode_locked(struct cons_rx_fx *fx) {
+// ICANON is cleared. An end of input that nobody has read goes with line mode: the
+// raw reader is a shell's prompt, and there ^D is the key that ends the session
+// (PTY-DESIGN "The mark goes with line mode"). One that still waits in the side queue
+// is marked, and goes when it is taken. Caller holds g_cons.lock.
+static void cons_drop_ends_locked(void) {
     u32 had = cons_count_load(), kept = 0u;
     for (u32 i = 0; i < had; i++) {
         u16 e = g_cons.ring[(g_cons.head + i) & (CONS_RING_SIZE - 1u)];
@@ -1633,6 +1635,14 @@ static void cons_leave_line_mode_locked(struct cons_rx_fx *fx) {
     }
     g_cons.tail = (g_cons.head + kept) & (CONS_RING_SIZE - 1u);
     cons_count_store(kept);
+}
+
+// A mode write that clears ICANON: the text goes to the reader. Taking the ends out
+// can empty the ring with no reader due, so the side queue's invariant is restored
+// here; the loop is at most the queue long. Caller holds g_cons.lock, has stored the
+// new mode, and releases `fx` after the unlock.
+static void cons_leave_line_mode_locked(struct cons_rx_fx *fx) {
+    cons_drop_ends_locked();
     cons_deliver_partial_line_locked(&fx->wake_data, &fx->wake_mgr);
     while (cons_count_load() == 0u && fx->necho == 0 && cons_side_move_locked(fx)) {}
 }
@@ -2307,6 +2317,12 @@ static bool cons_episode_close(const char *what) {
     if (!cons_episode_active_load()) {
         spin_unlock_irqrestore(&g_cons.lock, s);
         return false;
+    }
+    // What the authority was typed in a line mode of its own is not handed on: not the
+    // unfinished line, and not an end, which would end whoever reads next.
+    if ((cons_termios_load() & CONS_ICANON) && !(g_cons.episode_saved_termios & CONS_ICANON)) {
+        g_cons.line_len = 0u;
+        cons_drop_ends_locked();
     }
     cons_termios_store(g_cons.episode_saved_termios);
     cons_episode_active_store(false);

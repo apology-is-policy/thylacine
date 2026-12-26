@@ -465,7 +465,7 @@ void        vma_remove_in(struct AddrSpace *as, struct Vma *v);
 
 // The mapping of `b` that starts at vaddr, just made in this hold of as->lock, keeps `h`, the
 // caller's claim on b (NULL: b costs nothing), taken before the mapping was made. What is
-// left of the claim when the mapping is removed is in the removal's vma_gone.
+// left of the claim when the mapping is removed is in the removal's vma_dead.
 void        vma_retain_in(struct AddrSpace *as, u64 vaddr, const struct Burrow *b,
                           struct retain_hold *h);
 #ifdef KERNEL_TESTS

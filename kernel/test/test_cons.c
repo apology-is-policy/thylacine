@@ -407,8 +407,42 @@ void test_cons_eof_goes_with_line_mode(void) {
     TEST_EXPECT_EQ((long)waiting, 2L, "premise: a full ring of ends, and two keys behind it");
     TEST_EXPECT_EQ(rc2, 7L, "consctl -icanon accepted again");
     TEST_ASSERT(woke > 0u, "the emptied ring took a key from the queue: a reader can wake");
-    TEST_ASSERT(moved_n >= 1L, "and it reads");
-    TEST_EXPECT_EQ(moved_n + (long)behind, 2L, "neither key is lost");
+    TEST_EXPECT_EQ(moved_n, 1L, "and it reads one key");
+    TEST_ASSERT(moved[0] == 'z', "the one that was typed after the ^D, which went as the others did");
+    TEST_EXPECT_EQ((long)behind, 0L, "and nothing is left");
+}
+
+// A ^D that waits behind a full ring is what the mode it was typed in makes of it: line mode's is
+// an end for a line-mode reader, and a raw one is a key.
+void test_cons_eof_behind_a_full_ring(void) {
+    static u8 buf[64];
+    cons_test_reset();
+    sched();
+    cons_test_set_termios(CONS_ICANON);
+    u32 typed = 0u;
+    while (cons_test_side_count() == 0u && typed < 4096u) { cons_rx_receive(CONS_EOF, false); typed++; }
+    cons_rx_receive((u8)'z', false);
+    cons_rx_receive((u8)'\n', false);
+    u32  waiting = cons_test_side_count(), ends = 0u;
+    long line_n;
+    while ((line_n = cons_try_drain(buf, (long)sizeof(buf))) == 0L && ends < 4096u) ends++;
+    bool line_ok = line_n == 2L && buf[0] == 'z' && buf[1] == '\n';
+
+    cons_test_set_termios(0u);
+    u32 dots = 0u;
+    while (cons_test_side_count() == 0u && dots < 4096u) { cons_rx_receive((u8)'.', false); dots++; }
+    cons_rx_receive(CONS_EOF, false);
+    long n, all = 0;
+    u8   last = 0u;
+    while ((n = cons_try_drain(buf, (long)sizeof(buf))) > 0L && all < 8192L) { all += n; last = buf[n - 1]; }
+    cons_settle_mgr();
+
+    TEST_EXPECT_EQ((long)waiting, 3L, "premise: a full ring of ends, and an end and a line behind it");
+    TEST_EXPECT_EQ((long)ends, (long)typed, "line mode reads every end, the one that waited too");
+    TEST_ASSERT(line_ok, "and then the line");
+    TEST_ASSERT(dots > 0u && dots < 4096u, "premise: a full ring, raw");
+    TEST_EXPECT_EQ(all, (long)dots + 1L, "a raw reader gets all that was typed");
+    TEST_ASSERT(last == CONS_EOF, "with the ^D, which is a key");
 }
 
 // A ^D whose line does not fit is refused as a newline is: whole, and it changes nothing.
@@ -4064,6 +4098,34 @@ void test_cons_episode_prior_poller_not_woken_by_keys(void) {
     ep_teardown(&f);
     TEST_ASSERT(err == NULL, err ? err : "prior poller across the episode");
     TEST_YIELD_UNTIL(sched_runnable_count() == 0u);
+}
+
+// The attached authority may set a line mode of its own. What it left unread of it is not handed to
+// whoever reads after END: no end of input, which would end a shell, and no unfinished line.
+void test_cons_eof_goes_with_its_episode(void) {
+    static u8 buf[8];
+    struct ep_fixture f;
+    TEST_ASSERT(ep_setup(&f, true, true), "fixture (armed, owner)");
+    cons_test_set_termios(0u);
+    cons_test_sak_dispatch();
+    bool open = cons_episode_active();
+    cons_test_set_termios(CONS_ICANON);
+    (void)cons_rx_input(CONS_EOF, false);
+    (void)cons_rx_input((u8)'s', false);
+    u32   held   = cons_test_rx_count();
+    int   ended  = proc_console_episode(f.trusted, SYS_CONSOLE_EPISODE_END);
+    short ready  = cons_poll(POLLIN, NULL);
+    u32   line   = cons_test_line_len();
+    (void)cons_rx_input((u8)'k', false);
+    long  got    = cons_try_drain(buf, (long)sizeof(buf));
+    ep_teardown(&f);
+
+    TEST_ASSERT(open, "premise: an episode, begun raw");
+    TEST_EXPECT_EQ((long)held, 1L, "premise: an end typed in it, in line mode");
+    TEST_EXPECT_EQ(ended, 0, "END accepted");
+    TEST_ASSERT((ready & POLLIN) == 0, "nothing of it is there to read");
+    TEST_EXPECT_EQ((long)line, 0L, "nor an unfinished line");
+    TEST_ASSERT(got == 1L && buf[0] == 'k', "the next key is the first thing the next reader gets");
 }
 
 // END restores: the pre-SAK termios word, the Ctrl-C target (into the empty

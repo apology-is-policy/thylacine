@@ -1391,6 +1391,8 @@ void test_cons_eof_wakes_a_reader(void);
 void test_cons_eof_ends_a_read(void);
 void test_cons_eof_goes_with_line_mode(void);
 void test_cons_eof_refused_whole(void);
+void test_cons_eof_behind_a_full_ring(void);
+void test_cons_eof_goes_with_its_episode(void);
 void test_cons_cook_canonical_poll_edge(void);   // LS-8b audit F2a
 void test_cons_drain_tap_mirrors_output(void);       // G-4
 void test_cons_sys_puts_uses_shared_console_path(void);  // #76
@@ -1562,6 +1564,7 @@ void test_devctl_read_cpu_format(void);             // prowl-3b: /ctl/cpu read
 void test_devctl_cpu_sources_live(void);            // V-4c-2b: the /proc/stat + cpuinfo sources
 void test_devctl_write_rejected(void);
 void test_devctl_read_dir_returns_neg1(void);
+void test_devctl_status_of_the_dead_has_its_peak(void);
 void test_devctl_stat_native_shapes(void);      // V-4b-5: /ctl stats as a dir; leaves as files
 void test_devctl_read_9p_sessions_format(void); // #210: the loss-discriminator ctl file
 void test_devdev_bestiary_smoke(void);

@@ -391,7 +391,9 @@ starts the queue and both refusing arms need the ring more than half full, a
 non-empty queue implies a non-empty ring once the reader has moved, so poll's
 `count > 0` and the reader's sleep cannot strand a queued byte. The mode write that
 takes ends out of the ring can empty it with no reader due, so it moves the queue in
-the same lock hold.
+the same lock hold. A ^D read in line mode that must wait is an *end* entry: line mode
+takes it as an end of input, and raw mode takes it and leaves nothing, for it went with
+the mode it was typed in; one read raw is a key.
 
 Two properties make the refusal honest rather than a narrower drop:
 

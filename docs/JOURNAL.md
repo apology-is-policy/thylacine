@@ -22,6 +22,20 @@ needed the operator.
 
 
 ---
+## 2026-12-26 (corona, 09:35Z-09:50Z): the first boot and two reviewers find the same wrong zero
+
+Branch corona/relief. Opus 5.6. Audit round 10 over the merged tree a92f25688, two Opus reviewers: part A (the five approved changes) 1 P0, 1 P2, 3 P3; part B (the merges, round 9's cures, the pool) 1 P0 of the build and 3 P3, no defect in the merged kernel.
+
+**The zero (S29-561).** The query's new record gives the room of each class, and it answered 0 for the first one, which is the one Halcyon reads: no tile would have had room. The struct that collects the tightest class had gained an array, and the function that notes a tighter class still assigned the struct whole. Two of the change's own tests were red on their first boot, minutes before reviewer A wrote the same thing. 958 host tests had been green, for none of them asks the kernel. With the cure (27722b6a2) the kernel suite passes, 3263 of 3263.
+
+**A dead program's peak (S29-562).** Since a dead Proc holds no memory, its status file said `peak: 0`, and the manual, LLVM-DESIGN and joey's measurement of the compiler all read that figure from the dead. I had looked at who reads the pointer and not at what the number was for. The Proc keeps it now.
+
+**A late ^D (S29-563).** An end of input goes with line mode, but one that waited behind a full ring arrived raw and ended the session. My own test had pinned that outcome as right ("neither key is lost"). The console marks the key as it is read; ptyfs counts what its writer offers again.
+
+**The build (S29-566), for the third time.** Four host fixtures do not build against the merged kernel, so no image could be made. A kernel compiled on the Pi goes past build.sh, and with it past the host checks. Open when this was written, with S29-564, 567, 568 and a part of 569.
+
+Not booted when this was written: the cures of S29-562 and S29-563. ptyfs's self-test passes as a host program, and its 14 planted faults are red.
+
 ## 2026-12-26 (corona, 09:16Z-09:32Z): one tree, a checker that was too old, and a warning that is not enough
 
 Branch corona/pressure. Opus 5.6. Leda's landing candidate (e0e932931, with main c1155c8d4), corona/account-watch and corona/tty-eof are merged; 093178577 and ccc3f6e8e are the last two.

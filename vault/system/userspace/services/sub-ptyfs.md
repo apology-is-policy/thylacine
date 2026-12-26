@@ -362,6 +362,9 @@ The global FRAME coalescing that a compositor needs has no analogue here
   `FILE_RW`, and the fix (per-pts owner + `0600`) needs either
   per-session submounts or per-op principal forwarding, because the
   shared kernel mount arrives as SYSTEM.
+- **A ^D goes with the line mode it was typed in, also from its writer's hands.** What a
+  line mode refuses comes again in the next write; `cut_line` counts it, and a `^D` in
+  that part is dropped if the terminal is raw by then.
 - **A cooked line goes whole or waits.** A newline or `^D` whose line and terminator
   do not both fit in `m2s` is refused: nothing moves, nothing echoes, the line
   stays assembled, and the write returns short, so the writer re-offers the

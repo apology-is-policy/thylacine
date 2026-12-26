@@ -630,6 +630,14 @@ BSDs it finds the ^D, and the shell ends. It is a disposition of the key (I-20),
 erase is: not a drop, and not counted. What it says is about a line-mode reader's
 input, and there is none any more.
 
+The rule follows the key and not the ring. A ^D that a full ring kept out was typed in
+line mode too: the console marks it as it goes to the serial side queue, and ptyfs counts
+how much of a write a line mode left with its writer, who offers it again. Taken in line
+mode such a ^D is an end; taken raw it is gone. One typed in raw mode is a key wherever it
+waited. And where a trusted episode that began raw is left in a line mode, its end takes
+the marks and the unfinished line with it: what was typed to the authority is not handed
+to whoever reads next.
+
 A mode write can thus empty the console's ring without a reader, so it also moves
 what waits in the serial side queue (vote 73), whose promise was that a queue with
 something in it means a ring with something in it.

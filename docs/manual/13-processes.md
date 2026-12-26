@@ -178,8 +178,8 @@ It reports `name`, `pid`, `state` (the word `ps` shows under `STATE`),
 `threads`, `threadcap` (the most threads the
 process may run at once), `cpu_ns`, `ppid`, the owning `principal` and `gid`,
 then the memory lines: `pages` (the charge), `tables`,
-`file`, `children`, `peak` and `budget`. A zombie reports its final figures and
-an `exit` line with its exit status, and a process that died of a fault or a
+`file`, `children`, `peak` and `budget`. A zombie holds no memory, so its charge
+reads 0; it keeps the `peak` of its whole life, and adds an `exit` line with its exit status, and a process that died of a fault or a
 note adds a `signal` line with the number of the signal it died of. Every
 process's status file is readable by everyone, but `cpu_ns` reads `-` to anyone
 other than the process's owner and the holders of `CAP_HOSTOWNER`.

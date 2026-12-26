@@ -5136,11 +5136,11 @@ static void proc_become_zombie_locked(struct Proc *p, int status, int sig,
 //     requires a RUNNING thread in this Proc and the closer is the only
 //     one).
 //
-// ORDERING vs proc_free's vma_drain (which still runs at reap): inverted
-// (handle close at exit precedes vma_drain at reap), but SAFE by the #847
+// ORDERING vs the space's vma_drain (right after this, when the last thread out
+// leaves the space: proc_leave_space_at_exit): SAFE by the #847
 // per-Burrow dual refcount -- a Burrow frees only when BOTH handle_count==0
 // AND mapping_count==0, so dropping handle_count here while a VMA still maps
-// it (mapping_count>0) does not free it; vma_drain at reap drops the last
+// it (mapping_count>0) does not free it; the drain drops the last
 // mapping ref and frees. The handle-before-notes order (devnotes_close
 // before notes_queue_free) is preserved: this close happens-before
 // proc_free's notes_queue_free (exit precedes reap).
@@ -5350,6 +5350,7 @@ static bool proc_leave_space_locked(struct Proc *p, struct AddrSpace *nas, struc
         struct ProcImageJoin had;
         proc_image_join_locked(p, &had);
         p->left_caps = had.caps;
+        p->left_peak = __atomic_load_n(&old->page_peak, __ATOMIC_ACQUIRE);
         __atomic_fetch_or(&p->proc_flags, had.flags & PROC_IMAGE_GUARDS, __ATOMIC_RELAXED);
     }
     addrspace_record_holder(old, p);

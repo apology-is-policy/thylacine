@@ -450,7 +450,8 @@ word, the space records what it held, `Proc.as` changes, the CPU's translation
 changes, the vfork parent's walk is owed and the owner count drops. So a dead Proc is
 no sharer, and a parent released from its suspend finds its image its own. A dying Proc
 is `ALIVE` with a NULL `as` for a moment; the join answers `left_caps` for it, the caps
-its image had on record, because its last thread's registers came from there.
+its image had on record, because its last thread's registers came from there; and
+`left_peak` keeps the space's high-water mark for the status file of the dead Proc.
 
 The traversal is **nested**: the join runs inside a walk, on a path any EL0
 program can drive, since `maps` is mode 0444 and its read asks the seal, which

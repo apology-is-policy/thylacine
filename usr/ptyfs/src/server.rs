@@ -359,6 +359,9 @@ struct Pts {
     /// master -> slave (the child reads): bytes, and `INPUT_END` where a ^D ended the
     /// line. Only line mode has those (`leave_line_mode`).
     m2s: VecDeque<u16>,
+    /// How much of the last master write a line mode left with its writer, who offers
+    /// it first the next time: a ^D in it was typed in that line mode and goes with it.
+    cut_line: usize,
     s2m: VecDeque<u8>, // slave -> master (the emulator reads)
     /// Bound fids naming this pts (master or slave). The slot frees when this hits
     /// 0 (the only free path).
@@ -462,6 +465,7 @@ impl Ptys {
             live: true,
             pts_id: 0,
             m2s: VecDeque::new(),
+            cut_line: 0,
             s2m: VecDeque::new(),
             refs: 0,
             n_master: 0,
@@ -646,6 +650,7 @@ impl Ptys {
         };
         let mut consumed = 0usize;
         let mut held = false;
+        let again = p.cut_line;
         for (at, &raw) in data.iter().enumerate() {
             let mut b = raw;
             // 1. ICRNL: CR -> NL on input.
@@ -730,6 +735,10 @@ impl Ptys {
                 //    it waits its turn: there is no assembly for it to discard,
                 //    and counting past this byte would leave a hole in the stream
                 //    the reader cannot see (pty.tla's CookData + SignalXorByte).
+                if b == CH_EOF && at < again {
+                    consumed = at + 1;
+                    continue;
+                }
                 if p.m2s.len() >= RING_CAP {
                     break;
                 }
@@ -738,6 +747,11 @@ impl Ptys {
                 consumed = at + 1;
             }
         }
+        p.cut_line = if p.tio & TIO_ICANON != 0 {
+            data.len() - consumed
+        } else {
+            again.saturating_sub(consumed)
+        };
         consumed
     }
 
@@ -2606,6 +2620,31 @@ fn selftest_input_end(ptys: &mut Ptys, n: u32) -> Result<(), &'static str> {
     }
     if !typed(ptys, &[CH_EOF]) || read(ptys, 16).as_deref() != Some(b"ab") {
         return Err("eof-refused-line");
+    }
+
+    // One that waits with its writer goes with line mode too, also behind a newline that
+    // did not fit; what the writer sends after it is raw, and a ^D there is a key.
+    if !typed(ptys, b"-") || ptys.ctl_apply(n, b"-icanon").is_err() {
+        return Err("eof-held-start");
+    }
+    let fill = alloc::vec![b'.'; RING_CAP - 1];
+    if !typed(ptys, &fill) || ptys.ctl_apply(n, b"+icanon").is_err() {
+        return Err("eof-held-fill");
+    }
+    if ptys.master_write(n, b"\n\x04") != 0 || ptys.ctl_apply(n, b"-icanon").is_err() {
+        return Err("eof-held-not-refused");
+    }
+    if !matches!(ptys.slave_read(n, &mut sink), RecvOutcome::Data(RING_CAP)) {
+        return Err("eof-held-drain");
+    }
+    if !typed(ptys, b"\n\x04k\x04") || read(ptys, 16).as_deref() != Some(b"\nk\x04") {
+        return Err("eof-held-outlived-line-mode");
+    }
+    if !typed(ptys, &[CH_EOF]) || read(ptys, 16).as_deref() != Some(&[CH_EOF][..]) {
+        return Err("eof-held-eats-the-next");
+    }
+    if ptys.ctl_apply(n, b"+icanon").is_err() {
+        return Err("eof-held-restore");
     }
     if ptys.ctl_apply(n, b"+echo").is_err() {
         return Err("eof-restore");

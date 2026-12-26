@@ -6353,8 +6353,8 @@ static int probe_cl5_page_budget(void) {
     }
 
     // (b) A RAISE without SPAWN_PERM_MAY_RAISE_PAGE_BUDGET is REFUSED. joey's
-    //     own budget is the default -- since B-1a' the user pool (RAM minus the
-    //     TCB reserve), a machine figure, so it is READ from joey's own status
+    //     own budget is the default -- since B-1a' the user pool (what is free
+    //     before the first Proc less the TCB reserve), a machine figure, so it is READ from joey's own status
     //     rather than restated -- and asking for one page more is a raise.
     //     The default is also the hard maximum, so this refusal is decided at
     //     validation; the authority refusal proper (a narrowed parent asking

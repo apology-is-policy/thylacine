@@ -288,8 +288,8 @@ void addrspace_private_end(struct AddrSpace *as);
 
 // Kernel-only lifetime pins: no execution or process-sharing authority. A live
 // owner or pin must exist and be unable to go across the call -- the caller's
-// own, or a linked Proc naming the space under g_proc_table_lock (exec swaps and
-// the reap unlinks under it, so its ownership holds). Unpin is NULL-safe; the last
+// own, or a linked Proc naming the space under g_proc_table_lock (an exec swaps it
+// and an exit clears it under that lock, so its ownership holds). Unpin is NULL-safe; the last
 // total ref alone frees the descriptor/page tables, so it is never called under
 // as->lock. The last OWNER drains mappings through the ordinary exit/exec path,
 // which can sleep on file clunk; a pinned space's list is then empty, and the
@@ -336,8 +336,10 @@ int addrspace_owner_count(const struct AddrSpace *as);
 //
 // So each caller owes only "no CPU is translating under this ASID *now*", by
 // its own argument:
-//   - proc_free: every thread was reaped and on_cpu-spun first, so no CPU holds
-//     this TTBR0 at all.
+//   - the last thread out of a dying Proc (proc_leave_space_locked): it is the only
+//     thread left, and its CPU translates through a root that maps nothing, in the
+//     hold that drops the count.
+//   - proc_free: a Proc that never ran, so no CPU holds this TTBR0 at all.
 //   - kernel-only pins: do not install TTBR0 or authorize VA accesses. Their
 //     final unpin only destroys page tables whose last owner already met this
 //     obligation before draining mappings;
