@@ -876,10 +876,10 @@ index ae33a6b..ec5720a 100644
  #endif
 diff --git b/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp b/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
 new file mode 100644
-index 0000000..4f50e3e
+index 0000000..c1e79f4
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,123 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -929,27 +929,40 @@ index 0000000..4f50e3e
 +// The child finds its end of the channel under this number.
 +static constexpr int childConnectionDescriptor = 3;
 +
-+static CString executablePath(const ProcessLauncher::LaunchOptions& options)
++// The engine is linked statically, so one program holds all roles and is told its own by its name.
++static ASCIILiteral roleName(ProcessLauncher::ProcessType processType)
 +{
-+    if (!options.processPath.isEmpty())
-+        return options.processPath.utf8();
-+
-+    switch (options.processType) {
++    switch (processType) {
 +    case ProcessLauncher::ProcessType::Web:
-+        return "/webkit/WebKitWebProcess"_s;
++        return "WebKitWebProcess"_s;
 +    case ProcessLauncher::ProcessType::Network:
-+        return "/webkit/WebKitNetworkProcess"_s;
++        return "WebKitNetworkProcess"_s;
 +    }
 +    RELEASE_ASSERT_NOT_REACHED();
++}
++
++static CString executablePath(const ProcessLauncher::LaunchOptions& options)
++{
++    return options.processPath.isEmpty() ? CString("/webkit/webkit"_s) : options.processPath.utf8();
++}
++
++// A child stays ours to name until it is waited for, also when it has ended by itself: its number is not given out again before.
++static void endChild(pid_t child)
++{
++    kill(child, SIGKILL);
++    Thread::create("WebKit: child's end"_s, [child] {
++        while (waitpid(child, nullptr, 0) == -1 && errno == EINTR) { }
++    })->detach();
 +}
 +
 +void ProcessLauncher::launchProcess()
 +{
 +    auto socketPair = IPC::createPlatformConnection(SOCK_SEQPACKET);
 +    auto path = executablePath(m_launchOptions);
++    auto role = roleName(m_launchOptions.processType);
 +    auto processIdentifier = String::number(m_launchOptions.processIdentifier.toUInt64()).utf8();
 +    auto connectionIdentifier = String::number(childConnectionDescriptor).utf8();
-+    char* arguments[] = { const_cast<char*>(path.data()), const_cast<char*>(processIdentifier.data()), const_cast<char*>(connectionIdentifier.data()), nullptr };
++    char* arguments[] = { const_cast<char*>(role.characters()), const_cast<char*>(processIdentifier.data()), const_cast<char*>(connectionIdentifier.data()), nullptr };
 +
 +    posix_spawn_file_actions_t actions;
 +    RELEASE_ASSERT(!posix_spawn_file_actions_init(&actions));
@@ -960,22 +973,16 @@ index 0000000..4f50e3e
 +
 +    // Without a child nobody holds the other end: the connection that the client makes of ours closes at once.
 +    if (error) {
-+        WTFLogAlways("%s could not be started: %s", path.data(), safeStrerror(error).data());
++        WTFLogAlways("%s (%s) could not be started: %s", role.characters(), path.data(), safeStrerror(error).data());
 +        child = 0;
 +    }
 +
 +    RunLoop::mainSingleton().dispatch([protectedThis = Ref { *this }, child, server = WTF::move(socketPair.server)] mutable {
 +        protectedThis->didFinishLaunchingProcess(child, IPC::Connection::Identifier { WTF::move(server) });
++        // Nobody wants the child any more: the launch was given up while it ran.
++        if (!protectedThis->m_client)
++            protectedThis->platformInvalidate();
 +    });
-+}
-+
-+// A child stays ours to name until it is waited for, also when it has ended by itself: its number is not given out again before.
-+static void endChild(pid_t child)
-+{
-+    kill(child, SIGKILL);
-+    Thread::create("WebKit: child's end"_s, [child] {
-+        while (waitpid(child, nullptr, 0) == -1 && errno == EINTR) { }
-+    })->detach();
 +}
 +
 +void ProcessLauncher::terminateProcess()
@@ -1164,6 +1171,21 @@ index 738e401..b7d5524 100644
      return websiteDataDirectoryFileSystemRepresentation("resourcemonitorthrottler"_s, baseDataDirectory);
  #else
      return websiteDataDirectoryFileSystemRepresentation("ResourceMonitorThrottler"_s, baseDataDirectory);
+diff --git a/Source/WebKit/UIProcess/playstation/PlayStationWebView.cpp b/Source/WebKit/UIProcess/playstation/PlayStationWebView.cpp
+index 705c9d0..cf0bb2d 100644
+--- a/Source/WebKit/UIProcess/playstation/PlayStationWebView.cpp
++++ b/Source/WebKit/UIProcess/playstation/PlayStationWebView.cpp
+@@ -95,6 +95,10 @@ void PlayStationWebView::setClient(std::unique_ptr<API::ViewClient>&& client)
+ void PlayStationWebView::setViewSize(WebCore::IntSize viewSize)
+ {
+     m_viewSize = viewSize;
++#if PLATFORM(THYLACINE)
++    if (RefPtr drawingArea = m_page->drawingArea())
++        drawingArea->setSize(viewSize);
++#endif
+ }
+ 
+ void PlayStationWebView::setViewState(OptionSet<WebCore::ActivityState> flags)
 diff --git b/Source/WebKit/UIProcess/thylacine/WebPasteboardProxyThylacine.cpp b/Source/WebKit/UIProcess/thylacine/WebPasteboardProxyThylacine.cpp
 new file mode 100644
 index 0000000..1ab74a1
@@ -1354,10 +1376,10 @@ index 979839e..85a7fc3 100644
          settings.setAcceleratedCompositingEnabled(true);
 diff --git b/Source/cmake/OptionsThylacine.cmake b/Source/cmake/OptionsThylacine.cmake
 new file mode 100644
-index 0000000..44495eb
+index 0000000..fa4c425
 --- /dev/null
 +++ b/Source/cmake/OptionsThylacine.cmake
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,114 @@
 +# The Thylacine port: WebKit2 over curl, OpenSSL, Skia on the CPU, FreeType, HarfBuzz and fontconfig, static, for aarch64-thylacine (Pouch).
 +set(PORT Thylacine)
 +
@@ -1449,8 +1471,6 @@ index 0000000..44495eb
 +SET_AND_EXPOSE_TO_BUILD(WTF_DEFAULT_EVENT_LOOP 0)
 +# Named for its files (Platform/IPC/unix): ours are Platform/IPC/thylacine, over hyphae.
 +SET_AND_EXPOSE_TO_BUILD(USE_UNIX_DOMAIN_SOCKETS ON)
-+SET_AND_EXPOSE_TO_BUILD(HAVE_PTHREAD_SETNAME_NP ON)
-+SET_AND_EXPOSE_TO_BUILD(HAVE_MAP_ALIGNED OFF)
 +
 +if (ENABLE_WEBCORE)
 +    SET_AND_EXPOSE_TO_BUILD(USE_CURL ON)
