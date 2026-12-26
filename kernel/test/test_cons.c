@@ -3793,6 +3793,40 @@ static void epl_open_once(void) {
     cons_test_sak_dispatch();
 }
 
+// One more line, from a thread of its own: a line that wrongly waits would otherwise park
+// the thread that runs the tests.
+static const char   *g_epl_more;
+static volatile long g_epl_more_ret;
+static volatile bool g_epl_more_exited;
+
+static void epl_more_entry(void) {
+    long n = 0;
+    while (g_epl_more[n] != '\0') n++;
+    g_epl_more_ret = cons_log_write(g_epl_more, n);
+    test_kthread_park_terminal(&g_epl_more_exited);
+}
+
+static struct Thread *epl_more(const char *line) {
+    g_epl_more = line;
+    g_epl_more_ret = -1;
+    g_epl_more_exited = false;
+    struct Thread *t = test_kthread_create(epl_more_entry);
+    if (t) ready(t);
+    return t;
+}
+
+// The episode is over. Behind a failure nothing stays kept and every waiter asks once more,
+// so a lost wake is this test's red and leaves no thread for the next one.
+static void epl_let_go(const char *err) {
+    cons_test_set_window_hook(NULL);
+    cons_test_held_hold(false);
+    (void)cons_episode_end();
+    if (err) {
+        cons_test_reset();
+        cons_test_episode_wake_all();
+    }
+}
+
 void test_cons_episode_keeps_log_lines(void) {
     struct ep_fixture f;
     TEST_ASSERT(ep_setup(&f, false, true), "fixture (armed)");
@@ -3801,7 +3835,7 @@ void test_cons_episode_keeps_log_lines(void) {
     g_epw_ran = 0; g_epw_ret = -1; g_epw_exited = false;
 
     const char *err = NULL;
-    struct Thread *behind = NULL;
+    struct Thread *behind = NULL, *more = NULL;
     cons_test_sak_dispatch();
     if (!cons_episode_active()) err = "episode open";
     cons_test_echo_capture(true);
@@ -3838,19 +3872,36 @@ void test_cons_episode_keeps_log_lines(void) {
         if (g_epw_ran != 1 || cons_test_episode_parked() != 1u) err = "a frozen writer waits for the kept lines too";
         else if (!epl_seen(1u, 0u))                             err = "and says nothing before them";
     }
+    if (!err) {
+        // The panel is closed and the lines are not out yet: who comes now waits for them,
+        // a log line too, or a stream of lines would keep the writers behind them for ever.
+        more = epl_more("!\n");
+        if (!more) err = "thread_create(more)";
+    }
+    if (!err) {
+        TEST_YIELD_UNTIL_SOFT(cons_test_episode_parked() == 2u);
+        if (cons_test_episode_parked() != 2u || cons_test_held() != 20u) err = "a line that comes then waits for them";
+        else if (!epl_seen(1u, 0u))                                      err = "and does not overtake them";
+    }
     cons_test_held_hold(false);
     if (!err) {
-        TEST_YIELD_UNTIL_SOFT(g_epw_ran == 2);
+        TEST_YIELD_UNTIL_SOFT(g_epw_ran == 2 && g_epl_more_ret != -1L);
         u32 all = cons_test_echo_captured(g_epl_seen, sizeof g_epl_seen);
+        const u8 *last = &g_epl_seen[21];             // the two that waited, in either order
         if (g_epw_ran != 2 || g_epw_ret != 1L)        err = "the writer behind them comes through";
+        else if (g_epl_more_ret != 2L)                err = "and so does the line";
         else if (cons_test_held() != 0u)              err = "nothing is kept any more";
-        else if (all != 22u || g_epl_seen[21] != (u8)'\n') err = "every byte is written once";
+        else if (all != 24u)                          err = "every byte is written once";
+        else if (last[2] != (u8)'\n' || !((last[0] == (u8)'!' && last[1] == (u8)'\n') ||
+                                          (last[0] == (u8)'\n' && last[1] == (u8)'!')))
+                                                      err = "who waited comes after them, uncut";
         else for (u32 i = 0; i < 20u && !err; i++)
             if (g_epl_seen[1u + i] != g_epl_text[i])  err = "the lines come in their order, before the writer behind them";
     }
-    (void)cons_episode_end();
+    epl_let_go(err);
     bool joined = !w || test_kthread_join_free(w, &g_epl_exited);
     joined = (!behind || test_kthread_join_free(behind, &g_epw_exited)) && joined;
+    joined = (!more || test_kthread_join_free(more, &g_epl_more_exited)) && joined;
     if (!joined) return;
     cons_test_echo_capture(false);
     ep_teardown(&f);
@@ -3870,14 +3921,20 @@ void test_cons_episode_log_line_waits_for_room(void) {
     cons_test_sak_dispatch();
     if (!cons_episode_active()) err = "episode open";
     cons_test_echo_capture(true);
-    struct Thread *w = epl_start(4096, 4094, 5);
+    struct Thread *w = epl_start(4096, 4094, 5), *more = NULL;
     if (!w) err = "thread_create(writer)";
     if (!err) {
         TEST_YIELD_UNTIL_SOFT(cons_test_episode_parked() == 1u);
         if (g_epl_done != 2 || cons_test_episode_parked() != 1u) err = "the line without room waits";
         else if (cons_test_held() != 8190u)                      err = "no part of it is kept";
-        else if (cons_log_write("\n\n", 2) != 2 || cons_test_held() != 8192u)
-                                                                 err = "a line that fits is kept, to the last byte";
+    }
+    if (!err) {
+        more = epl_more("\n\n");
+        if (!more) err = "thread_create(more)";
+    }
+    if (!err) {
+        TEST_YIELD_UNTIL_SOFT(g_epl_more_ret == 2L);
+        if (g_epl_more_ret != 2L || cons_test_held() != 8192u)   err = "a line that fits is kept, to the last byte";
     }
     if (!err && proc_console_episode(f.trusted, SYS_CONSOLE_EPISODE_END) != 0) err = "END accepted";
     if (!err) {
@@ -3885,16 +3942,23 @@ void test_cons_episode_log_line_waits_for_room(void) {
         if (g_epl_done != 3 || g_epl_ret[2] != 5) err = "the line that waited is written after the END";
         else if (cons_test_held() != 0u)          err = "nothing is kept any more";
     }
-    (void)cons_episode_end();
-    if (w && !test_kthread_join_free(w, &g_epl_exited)) return;
+    epl_let_go(err);
+    bool joined = !w || test_kthread_join_free(w, &g_epl_exited);
+    joined = (!more || test_kthread_join_free(more, &g_epl_more_exited)) && joined;
+    if (!joined) return;
     cons_test_echo_capture(false);
 
     // A reset forgets what is kept, and the ring starts anew.
     if (!err) {
         cons_test_sak_dispatch();
-        if (cons_log_write("\n", 1) != 1 || cons_test_held() != 1u) err = "the second episode keeps a line";
+        more = epl_more("\n");
+        if (!more) err = "thread_create(more, again)";
+        else TEST_YIELD_UNTIL_SOFT(g_epl_more_ret == 1L);
+        if (!err && (g_epl_more_ret != 1L || cons_test_held() != 1u)) err = "the second episode keeps a line";
         cons_test_reset();
         if (!err && cons_test_held() != 0u) err = "a reset forgets it";
+        epl_let_go(err);
+        if (more && !test_kthread_join_free(more, &g_epl_more_exited)) return;
     }
     ep_teardown(&f);
     TEST_ASSERT(err == NULL, err ? err : "a full store");
@@ -3934,8 +3998,7 @@ void test_cons_episode_cuts_no_log_line(void) {
         TEST_YIELD_UNTIL_SOFT(cons_test_held() == 0u);
         if (!epl_seen(0u, 600u)) err = "the rest follows, and the line is whole";
     }
-    cons_test_set_window_hook(NULL);
-    (void)cons_episode_end();
+    epl_let_go(err);
     if (w && !test_kthread_join_free(w, &g_epl_exited)) return;
     cons_test_echo_capture(false);
     ep_teardown(&f);
@@ -3975,7 +4038,7 @@ void test_cons_episode_keeps_a_cut_flush(void) {
         TEST_YIELD_UNTIL_SOFT(cons_test_held() == 0u);
         if (!epl_seen(0u, 700u)) err = "the rest follows, every byte once";
     }
-    (void)cons_episode_end();
+    epl_let_go(err);
     if (w && !test_kthread_join_free(w, &g_epl_exited)) return;
     cons_test_echo_capture(false);
     ep_teardown(&f);
@@ -4007,7 +4070,7 @@ void test_cons_episode_keeper_line_waits(void) {
         TEST_YIELD_UNTIL_SOFT(g_epl_done == 1);
         if (g_epl_ret[0] != 10 || !epl_seen(0u, 10u)) err = "it is written after the END";
     }
-    (void)cons_episode_end();
+    epl_let_go(err);
     bool joined = !w || test_kthread_join_free(w, &g_epl_exited);
     __atomic_fetch_and(&kproc()->proc_flags, ~PROC_FLAG_POWER_KEEPER, __ATOMIC_RELAXED);
     if (!joined) return;
