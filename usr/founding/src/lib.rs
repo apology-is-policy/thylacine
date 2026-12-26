@@ -10,6 +10,11 @@ pub use corvus::secret::Secret;
 use corvus::MAX_PASS_LEN;
 use corvus_crypto::{wipe, BIP39_MAX_WORD_LEN, RECOVERY_PHRASE_MAX, RECOVERY_WORD_COUNT as WORDS};
 
+/// What login and /bin/founding write to the log when the person can answer them: the system has started. The
+/// Mac app reads it there (macrunner/app/src/record.rs), and takes a new version of the system for a good one.
+pub const LOGIN_ASKS: &str = "login: asks for a name\n";
+pub const FOUNDING_ASKS: &str = "founding: asks for an owner\n";
+
 pub const STATUS_OK: u8 = 0;
 const PASS_MIN: usize = 8;
 const COLUMNS: usize = 4;

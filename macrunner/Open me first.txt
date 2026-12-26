@@ -36,23 +36,28 @@ Your system, and everything you keep in it, is in one folder on this Mac:
   Library/Application Support/Thylacine   in your home folder
 
 Deleting the app leaves that folder where it is. (In the Finder: Go, then Go to Folder.)
-Your system is the folder named system in it. To begin again with an empty one, quit
-Thylacine and delete that folder: the next time you open the app, it makes a new system.
+Your system is the folder named system in it, and the programs it starts with are in the
+folder named versions.
 
-A newer version of this app goes on with the system you have. To use the system that comes
-with the newer version, choose Start With This Version's System in the System menu. It is
-made beside the one you have, starts empty, and asks for a name and a passphrase. The one
-you have stays as it is, and you can change back to it in the same menu. Nothing moves
-from one to the other by itself: share a folder, and copy your files through it. Each
-system takes room of its own on this Mac. The ones that are not in use are the folders
-system.1, system.2 and so on, beside the one named system. To get the room of one back,
-quit Thylacine and delete its folder.
+A newer version of this app updates the system you have, the next time it starts from the
+beginning. Your files and settings stay in it. A copy of the system from before the update
+is kept until the next one. To go back to it, choose Go Back to Before the Update in the
+System menu. What you have changed since the update stays with the updated system, which is
+kept too.
+
+To begin with an empty system, choose Start With an Empty System in the same menu. It asks
+for a name and a passphrase. The one you have stays as it is, and you can change back to it
+there. Nothing moves from one to the other by itself: share a folder, and copy your files
+through it. The menu also removes a system you no longer need, and says how much room that
+gives back to this Mac.
 
 Who can read it: your home in Thylacine is encrypted with a key of its own, which only
-your passphrase or your recovery phrase opens. The rest of the system, such as the programs
-and the settings outside your home, is encrypted with a key that is the same in every copy
-of this first version. Anyone who can copy the folder above can read that part. To protect
-it as well, turn on FileVault on this Mac (System Settings, Privacy & Security).
+your passphrase or your recovery phrase opens. The rest of the system, such as the settings
+outside your home, is encrypted with a key that lies beside it, in the file pool.key. Anyone
+who can copy the folder above can read that part. To protect it as well, turn on FileVault
+on this Mac (System Settings, Privacy & Security). If you set a new passphrase, it is new
+in the system you use. A copy from before an update, and any other system you keep, still
+opens with the old one.
 
 What Thylacine writes to its log is in Library/Logs/Thylacine.
 

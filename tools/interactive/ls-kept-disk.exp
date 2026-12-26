@@ -1,0 +1,310 @@
+#!/usr/bin/expect -f
+# ls-kept-disk -- this build starts with the disk of a person who has used another one, and has all that
+# is on it (docs/SYSTEM-DISK-DESIGN.md 7.7). Every version that was given out has left such a disk
+# (macrunner/updates/kept-disk.sh fetches them); this build makes one too, and is held to that one first: a check
+# that fails there says nothing of an older disk.
+#
+#   making  boot 1  with a display: the console gets another theme, and the questions are answered.
+#                   The owner logs in, picks a theme for the session and saves a layout.
+#           boot 2  without: a tree of files, a script for the start of the session, and a file of
+#                   the system's that `imperium` has changed. Each start ends by the power button.
+#   each    boot 1  without a display. Nobody is asked to be the owner; the passphrase opens the home; the
+#   disk            tree is whole; the shell knows the last line that was typed; the key for
+#                   `imperium` is still one. Then the person writes to what is there.
+#           boot 2  with a display: the console's theme, the session's, its script, its layout.
+#           boot 3  the recovery phrase opens the account under a new passphrase, and what both have
+#                   written is there.
+#
+#   LS_KEPT_DISKS   where the older ones are, as `kept-disk.sh fetch` leaves them: the page `out` names the
+#                   versions, and each has a directory of its name with pool.img, pool.key and the page
+#                   `kept`. build/kept-disks if it is not said. `none`: no older one is tried.
+#   LS_KEEP_DISK    a new directory, which gets the disk that this build makes, once every start has gone well.
+#
+# The page `kept` says which archive the disk was made with, who the person is, what the disk `has`, and with which
+# older disks the build was `tried`: release.sh holds that against the versions that are out. A later version of
+# this file makes disks with more on them, and asks an older one only for what it has.
+#
+# Needs an image baked with tools/build.sh kernel --config people.
+
+set ::env(THYLACINE_ACCEL) hvf
+
+source [file join [file dirname [info script]] lib.exp]
+
+lc_require_image {noowner SESSION}
+
+set WORK [file rootname [lc_pool]].kept
+set ARCHIVE [file join $lc_repo build ramfs-people.cpio]
+if {![file isfile $ARCHIVE]} { lc_refuse "$ARCHIVE is not there: the archive that nobody's key is in yet" }
+
+proc slurp {path} { set f [open $path rb]; set b [read $f]; close $f; return $b }
+
+# With a display or without one, from the next start on.
+proc on_display {yes} {
+    if {$yes} {
+        unset -nocomplain ::env(THYLACINE_DISPLAY)
+    } else {
+        set ::env(THYLACINE_DISPLAY) console
+    }
+}
+
+# A command, and what it prints, if there is something to wait for.
+proc do {line answer} {
+    if {$answer eq ""} { lc_send $line } else { lc_run_expect $line $answer }
+}
+
+proc switch_off {phase} {
+    lc_power_button
+    lc_in_order [lc_until_off 90 $phase] $phase $::lc_power_steps
+}
+
+# ---------- the making ----------
+# What the disk of every version has. A later one's may have more. A word goes from here only with the thing itself:
+# a disk without it says nothing of it, and the line at the end would still be PASS.
+set FLOOR {console-theme session-theme layout script tree history imperium recovery}
+
+# The page of the disk that this build makes. The words after `has` are what `start` below knows.
+set MADE {
+    name        ada
+    passphrase  "a first passphrase"
+    key         "a key of its own"
+    has         {console-theme session-theme layout script tree history imperium recovery}
+}
+
+# The gallery of themes, and in it the next one. Nothing says when the gallery reads the keys: if they have saved no
+# theme, it is put away and opened again, and they wait longer.
+proc pick_theme {phase} {
+    global timeout
+    foreach wait {1000 3000 6000} {
+        lc_type -k "meta_l+t"
+        after $wait
+        lc_type -k "down"
+        after 300
+        lc_type -k "ret"
+        set timeout 15
+        expect {
+            -re {halcyond: theme ([a-z0-9-]+) written} {
+                lc_step "the session's theme is saved: $expect_out(1,string) ($phase)"
+                return $expect_out(1,string)
+            }
+            -re {EXTINCTION:} { lc_extinction_fail "extinction at the gallery ($phase)" }
+            timeout           { lc_step "no theme is saved, $wait ms after the gallery's key ($phase)" }
+            eof               { lc_fail "qemu exited at the gallery ($phase)" }
+        }
+        lc_type -k "esc"
+        after 500
+    }
+    lc_fail "the session's theme is not saved ($phase)"
+}
+
+proc make {} {
+    global MADE
+    set name [dict get $MADE name]
+    set pass [dict get $MADE passphrase]
+    on_display 1
+    lc_boot
+    lc_start_says {This system has no owner yet\.} {Thylacine login: } "making, boot 1"
+    lc_questions_stand "making, boot 1"
+    lc_console_theme "making, boot 1"
+    dict set MADE phrase [lc_found $name $pass [dict get $MADE key] "making, boot 1"]
+    lc_session $name $pass "making, boot 1"
+    dict set MADE theme [pick_theme "making, boot 1"]
+    after 1000
+    lc_type "clear; cd; halcyon layout save kept; [lc_telling layout lib/halcyon/layouts/kept]\n"
+    if {[string trim [lc_told layout 30]] eq ""} { lc_fail "the layout is not saved" }
+    switch_off "making, boot 1"
+
+    on_display 0
+    lc_boot
+    lc_login $name $pass
+    foreach {line answer} {
+        "seq 1 200000 > numbers; wc -l numbers"                                       "200000 numbers"
+        "mkdir many; for (n in $(seq 1 200)) { touch many/n^$n }"                     ""
+        "echo count $(ls many | wc -l) | tr a-z A-Z"                                  "COUNT 200"
+        "echo only for me > private; chmod 600 private; ls -l private"                "-rw-------"
+        "echo one > first; mv first second; cat second | tr a-z A-Z"                  "ONE"
+        "touch nothing; cp numbers gone; rm gone; cat gone"                           "gone: no such file"
+        "echo 'echo the script ran > ran' > lib/halcyon.rc"                           ""
+        "cat lib/halcyon.rc | tr a-z A-Z"                                             "ECHO THE SCRIPT RAN > RAN"
+    } { do $line $answer }
+    lc_imperium [dict get $MADE key] "making, boot 2"
+    lc_send "echo by-the-owner >> /thylacine-version; tail -n 1 /thylacine-version | tr a-z A-Z"
+    lc_expect "BY-THE-OWNER" "a file of the system's is written to"
+    lc_send "exit"
+    lc_expect "imperium: relinquished" "the elevated shell ends"
+    lc_run_expect "echo typed last | tr a-z A-Z" "TYPED LAST"
+    switch_off "making, boot 2"
+    lc_pass "ls-kept-disk: this build has made a disk"
+}
+
+# Leave the disk that was made, with its key and its page, in `dir`: whole, or not at all.
+proc keep {pool dir tried} {
+    file delete -force $dir.part
+    file mkdir $dir.part
+    exec cp -c $pool $dir.part/pool.img
+    file copy $::lc_repo/build/fixtures/system.key $dir.part/pool.key
+    set f [open $dir.part/kept w]
+    puts $f "thylacine kept disk 1"
+    puts $f "archive [lindex [exec shasum -a 256 $::ARCHIVE] 0]"
+    dict for {what is} $::MADE { puts $f [list $what $is] }
+    puts $f [list tried $tried]
+    close $f
+    file rename $dir.part $dir
+}
+
+# ---------- a start with a disk ----------
+# What its page says.
+proc page {dir} {
+    set lines [split [string trimright [slurp $dir/kept]] "\n"]
+    if {[lindex $lines 0] ne "thylacine kept disk 1"} { lc_fail "$dir/kept is no page of a kept disk" }
+    set page {}
+    foreach line [lrange $lines 1 end] { dict set page [lindex $line 0] [lindex $line 1] }
+    foreach what {name passphrase key phrase theme has} {
+        if {![dict exists $page $what]} { lc_fail "$dir/kept does not say its $what" }
+    }
+    foreach what $::FLOOR {
+        if {[lsearch -exact [dict get $page has] $what] < 0} { lc_fail "$dir has no $what, which every version's disk has" }
+    }
+    foreach what [dict get $page has] {
+        if {[lsearch -exact [dict get $::MADE has] $what] < 0} { lc_fail "$dir has $what, and nothing here asks for that" }
+    }
+    return $page
+}
+
+# Whether the disk has it, which is written down as asked.
+proc has {what} {
+    if {[lsearch -exact $::has $what] < 0} { return 0 }
+    set ::asked($what) 1
+    return 1
+}
+
+proc start {dir} {
+    set of [file tail $dir]
+    set page [page $dir]
+    foreach what {name passphrase key phrase theme} { set $what [dict get $page $what] }
+    set ::has [dict get $page has]
+    array unset ::asked
+    # On a copy, with an archive that has its key, as the app makes it.
+    file delete -force [lc_pool]
+    exec cp -c $dir/pool.img [lc_pool]
+    file attributes [lc_pool] -permissions 0600
+    file delete -force $::WORK.cpio
+    exec python3 -B $::lc_repo/tools/mkcpio.py --add $::ARCHIVE $::WORK.cpio bin/system.key $dir/pool.key
+    set ::env(THYLACINE_RAMFS_CPIO) $::WORK.cpio
+
+    set phase "$of, boot 1"
+    on_display 0
+    lc_boot
+    lc_start_says {Thylacine login: } {This system has no owner yet\.|joey: the pool was [^\r\n]*[\r\n]} $phase
+    lc_raw_send "$name\r" "login user"
+    lc_expect "password: " "the password prompt ($phase)"
+    lc_raw_send "$passphrase\r" "login password"
+    lc_expect "Thylacine textual shell" "the passphrase opens the home ($phase)"
+    sleep 1
+    if {[has history]} {
+        lc_raw_send "\x1b\[A\r" "the last line that was typed, once more"
+        lc_expect "TYPED LAST" "the shell knows it ($phase)"
+    }
+    if {[has tree]} {
+        foreach {line answer} {
+            "seq 1 200000 > again; cmp numbers again && echo the numbers are whole | tr a-z A-Z"  "THE NUMBERS ARE WHOLE"
+            "echo count $(ls many | wc -l) | tr a-z A-Z"                                          "COUNT 200"
+            "ls -l private"                                                                       "-rw-------"
+            "cat private second | tr a-z A-Z"                                                     "ONLY FOR ME"
+            "wc -c nothing"                                                                       "0 nothing"
+            "cat first"                                                                           "first: no such file"
+            "cat gone"                                                                            "gone: no such file"
+        } { do $line $answer }
+    }
+    if {[has session-theme]} { lc_run_expect "cat lib/halcyon/theme | tr a-z A-Z" [string toupper $theme] }
+    if {[has imperium]} {
+        lc_run_expect "tail -n 1 /thylacine-version | tr a-z A-Z" "BY-THE-OWNER"
+        lc_imperium $key $phase
+        lc_send "echo by-the-next >> /thylacine-version; tail -n 1 /thylacine-version | tr a-z A-Z"
+        lc_expect "BY-THE-NEXT" "a file of the system's is written to ($phase)"
+        lc_send "exit"
+        lc_expect "imperium: relinquished" "the elevated shell ends ($phase)"
+    }
+    lc_run_expect "echo by the next build > next; echo and more >> second; rm many/n7; echo count \$(ls many | wc -l) | tr a-z A-Z" "COUNT 199"
+    switch_off $phase
+    lc_pass "ls-kept-disk: $of: the owner logs in, and the tree is whole"
+
+    set phase "$of, boot 2"
+    on_display 1
+    lc_boot
+    if {[has console-theme]} {
+        lc_start_says {login: asks for a name} {This system has no owner yet\.} $phase
+        lc_console_is_light $phase
+    }
+    set in_force [lc_session $name $passphrase $phase]
+    if {[has session-theme] && ![regexp {\(Pick, } $in_force]} { lc_fail "the session's theme is $in_force: not the one that was picked ($phase)" }
+    if {[has script]} {
+        lc_type "clear; cd; [lc_telling script ran]\n"
+        if {[string trim [lc_told script 30]] ne "the script ran"} { lc_fail "the session's script has not run ($phase)" }
+    }
+    if {[has layout]} {
+        lc_type "halcyon layout restore kept > restored; [lc_telling restored restored]\n"
+        if {![regexp {halcyon: restored ([0-9]+) of ([0-9]+) program} [lc_told restored 60] - n of_n] || $n != $of_n || $n == 0} {
+            lc_fail "the layout is not restored ($phase)"
+        }
+    }
+    switch_off $phase
+    lc_pass "ls-kept-disk: $of: the console and the session are as they were left"
+
+    set phase "$of, boot 3"
+    on_display 0
+    lc_boot
+    set new "the passphrase after it"
+    if {[has recovery]} {
+        lc_recover $name $phrase $new $phase
+    } else {
+        set new $passphrase
+    }
+    lc_login $name $new
+    lc_run_expect "cat next second | tr a-z A-Z" "BY THE NEXT BUILD"
+    lc_run_expect "tail -n 1 second | tr a-z A-Z" "AND MORE"
+    lc_run_expect "echo count \$(ls many | wc -l) | tr a-z A-Z" "COUNT 199"
+    if {[has imperium]} { lc_run_expect "tail -n 1 /thylacine-version | tr a-z A-Z" "BY-THE-NEXT" }
+    switch_off $phase
+    foreach what $::has {
+        if {![info exists ::asked($what)]} { lc_fail "$dir has $what, and nobody has looked at it" }
+    }
+    file delete -force $::WORK.cpio
+    lc_pass "ls-kept-disk: $of: a new passphrase by the phrase, and what both have written is there"
+}
+
+# ---------- the older ones, by the order of their versions ----------
+# Those that are out, each with its disk there, and nothing else there: a disk that is not tried has to be seen.
+proc older_ones {where} {
+    if {![file isfile $where/out]} { lc_fail "nothing in $where says which versions are out: macrunner/updates/kept-disk.sh fetch, or LS_KEPT_DISKS=none" }
+    set versions [split [string trimright [slurp $where/out]] "\n"]
+    if {[lindex $versions 0] ne "thylacine versions out 1"} { lc_fail "$where/out is not the list of the versions that are out" }
+    set versions [lrange $versions 1 end]
+    foreach version $versions {
+        if {![regexp {^[0-9]+(\.[0-9]+)*$} $version]} { lc_fail "$where/out has '$version', which is no version" }
+        if {![file isfile $where/$version/kept]} { lc_fail "version $version is out, and its disk is not in $where" }
+    }
+    foreach dir [glob -nocomplain -types d -tails -directory $where *] {
+        if {[lsearch -exact $versions $dir] < 0} { lc_fail "$where/$dir belongs to no version that is out" }
+    }
+    return $versions
+}
+
+set where [expr {[info exists ::env(LS_KEPT_DISKS)] ? $::env(LS_KEPT_DISKS) : [file join $lc_repo build kept-disks]}]
+if {$where eq "none"} { set older {} } else { set older [older_ones $where] }
+if {[info exists ::env(LS_KEEP_DISK)] && [file exists $::env(LS_KEEP_DISK)]} { lc_fail "LS_KEEP_DISK names $::env(LS_KEEP_DISK), which is there already" }
+
+file delete -force $WORK
+make
+keep [lc_pool] $WORK/this-build {}
+start $WORK/this-build
+foreach version $older { start $where/$version }
+if {[info exists ::env(LS_KEEP_DISK)]} { keep $WORK/this-build/pool.img $::env(LS_KEEP_DISK) $older }
+file delete -force $WORK
+if {$where eq "none"} {
+    lc_pass "ls-kept-disk: a disk of its own; NO OLDER ONE WAS TRIED, as it was told"
+} elseif {[llength $older]} {
+    lc_pass "ls-kept-disk: the disks of [llength $older] older versions, in $where"
+} else {
+    lc_pass "ls-kept-disk: a disk of its own; no version is out"
+}
+exit 0

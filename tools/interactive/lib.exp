@@ -924,6 +924,194 @@ proc lc_give_words {words phase} {
     foreach - {1 2} { lc_send [lindex $words [expr {[lc_asked_word $phase] - 1}]] }
 }
 
+# The questions of the first start, from the name to a system with an owner. With an empty `key` the
+# owner has none for `imperium`. The phrase comes back.
+proc lc_found {name pass key phase} {
+    set answers [list "name: " $name "passphrase (not shown): " $pass "the same once more: " $pass "or Enter for none: " $key]
+    if {$key ne ""} { lappend answers "the same once more: " $key }
+    foreach {prompt answer} $answers {
+        lc_expect $prompt "'[string trim $prompt]' is asked for ($phase)"
+        lc_send $answer
+    }
+    set phrase [lc_read_phrase $phase]
+    lc_send ""
+    lc_give_words $phrase $phase
+    lc_expect "This system is yours, $name." "the founding is done ($phase)"
+    return $phrase
+}
+
+# A new passphrase by the recovery phrase, at the login. The next phrase comes back.
+proc lc_recover {name phrase pass phase} {
+    lc_expect "Thylacine login: " "a login is offered ($phase)"
+    lc_send "!recover"
+    foreach {prompt text} [list "recover user: " $name "recovery phrase: " $phrase "new passphrase: " $pass "the same once more: " $pass] {
+        lc_expect $prompt "the recovery asks ($phase)"
+        lc_send $text
+    }
+    lc_expect "Until then nothing is changed." "the phrase opens the keys of $name ($phase)"
+    set next [lc_read_phrase $phase]
+    lc_send ""
+    lc_give_words $next $phase
+    lc_expect "Passphrase reset." "$name has a new passphrase ($phase)"
+    lc_expect "Log in with your new passphrase." "the recovery is done ($phase)"
+    return $next
+}
+
+# A shell with the authority that `key` gives, on the serial line. `exit` ends it.
+proc lc_imperium {key phase} {
+    lc_send "imperium dac"
+    lc_expect "as pid" "the request is posted ($phase)"
+    lc_raw_send "\001b" "the SAK"
+    lc_expect "cons: SAK (episode)" "the trusted path opens ($phase)"
+    lc_expect "imperium key: " "the key is asked for ($phase)"
+    lc_raw_send "$key\r" "the key"
+    lc_expect "Authority conferred to the requesting process." "the key is the right one ($phase)"
+    lc_raw_send "\r" "Enter closes the panel"
+    lc_expect "imperium: conferred" "the grant is redeemed ($phase)"
+    lc_expect "Thylacine textual shell" "the elevated shell ($phase)"
+}
+
+# ---------- a session on the screen ----------
+# A tile's shell cannot write to the serial line, and an image for people says nothing there for tests. What is
+# typed goes to the keyboard of the machine, so into the tile that has the focus, and the shell tells by nc, to a
+# listener of the scenario, what it has.
+#
+# One connection: its first line names what is told, and the rest is what is told. nc ends its half at the end of
+# the file, and goes when the other half ends.
+proc lc_take {c} {
+    append ::lc_part($c) [read $c]
+    if {![eof $c]} { return }
+    if {[regexp {^([a-z]+)\n(.*)$} $::lc_part($c) - name body]} { set ::lc_heard($name) $body }
+    catch {close $c}
+    unset ::lc_part($c)
+}
+proc lc_greet {c addr port} {
+    set ::lc_part($c) ""
+    fconfigure $c -blocking 0 -translation binary
+    fileevent $c readable [list lc_take $c]
+}
+# The command that tells `name`, with the content of `file`.
+proc lc_telling {name {file ""}} {
+    if {![info exists ::lc_listener]} { set ::lc_listener [socket -server lc_greet -myaddr 127.0.0.1 0] }
+    set port [lindex [fconfigure $::lc_listener -sockname] 2]
+    return "echo $name > told[expr {$file eq "" ? "" : "; cat $file >> told"}]; nc 10.0.2.2 $port < told"
+}
+# Wait until `name` was told, for `seconds`. The serial line is read meanwhile.
+proc lc_hear {name seconds} {
+    global timeout
+    set timeout 1
+    set until [expr {[clock seconds] + $seconds}]
+    while {![info exists ::lc_heard($name)] && [clock seconds] < $until} {
+        expect {
+            -re {EXTINCTION:} { lc_extinction_fail "extinction before the session told of $name" }
+            timeout           {}
+            eof               { lc_fail "qemu exited before the session told of $name" }
+        }
+    }
+    return [info exists ::lc_heard($name)]
+}
+proc lc_type {args} {
+    if {[catch {exec $::lc_repo/tools/qmp-sendtext.sh -s [lc_qmp_sock] {*}$args} why]} { lc_fail "the keyboard: $why" }
+}
+proc lc_picture {name} {
+    if {[catch {exec $::lc_repo/tools/screendump.sh -s [lc_qmp_sock] $::lc_repo/build/$name.png} why]} { lc_fail "the screen: $why" }
+    lc_step "a picture: build/$name.png"
+}
+# What was told as `name`, once it was, within `seconds`.
+proc lc_told {name seconds} {
+    if {![lc_hear $name $seconds]} { lc_picture failed-[file rootname [file tail $::argv0]].[pid]; lc_fail "the session has not told of $name within $seconds s" }
+    lc_step "told of $name: [string map {\n { | }} [string trim $::lc_heard($name)]]"
+    return $::lc_heard($name)
+}
+# The login that starts Halcyon, up to a shell that answers. The line that names the session's theme comes back.
+proc lc_session {name pass phase} {
+    global lc_boot_timeout timeout
+    lc_expect "Thylacine login: " "a login is offered ($phase)"
+    lc_raw_send "$name\r" "login user"
+    lc_expect "password: " "the password prompt ($phase)"
+    lc_raw_send "$pass\r" "login password"
+    set theme ""
+    set timeout $lc_boot_timeout
+    expect {
+        -re {halcyond: theme ([^\r\n]*); profile [^\r\n]*[\r\n]} { set theme $expect_out(1,string); exp_continue }
+        -ex "halcyond: session up"    { lc_step "Halcyon is on the screen, its theme is $theme ($phase)" }
+        -ex "Thylacine textual shell" { lc_fail "login gives a text shell on a machine with a display ($phase)" }
+        -ex "login incorrect"         { lc_fail "the login was refused ($phase)" }
+        -re {EXTINCTION:}             { lc_extinction_fail "extinction at the login ($phase)" }
+        timeout                       { lc_fail "login does not start Halcyon ($phase)" }
+        eof                           { lc_fail "qemu exited at the login ($phase)" }
+    }
+    # Nothing on the serial line says when the shell reads the keyboard, so it is asked until it answers.
+    array unset ::lc_heard
+    for {set i 0} {$i < 20 && ![info exists ::lc_heard(here)]} {incr i} {
+        lc_type "\n[lc_telling here]\n"
+        lc_hear here 5
+    }
+    lc_told here 0
+    return $theme
+}
+
+# ---------- the questions of the first start, on the screen ----------
+# How many scan lines of the screen hold something left of column 92, and how many right of it.
+# No line of the questions is that long.
+proc lc_screen_sides {} {
+    set ppm [file rootname [lc_pool]].ppm
+    file delete -force $ppm
+    if {[catch {exec $::lc_repo/tools/screendump.sh -s [lc_qmp_sock] -P $ppm}]} { return {0 0} }
+    set f [open $ppm rb]; set p [read $f]; close $f
+    if {![regexp {^P6\s+([0-9]+)\s+([0-9]+)\s+255\s} $p head w h]} { return {0 0} }
+    set x [expr {92 * 10 * 3}]
+    set row [expr {$w * 3}]
+    set ground [string repeat [binary format c3 {14 12 12}] $w]
+    set left 0; set right 0
+    for {set y 0} {$y < $h} {incr y} {
+        set line [string range $p [expr {[string length $head] + $y * $row}] [expr {[string length $head] + ($y + 1) * $row - 1}]]
+        if {[string range $line 0 [expr {$x - 1}]] ne [string range $ground 0 [expr {$x - 1}]]} { incr left }
+        if {[string range $line $x end] ne [string range $ground $x end]} { incr right }
+    }
+    return [list $left $right]
+}
+
+# The questions stand on the screen as they do on the serial line, whose text ends its lines itself.
+proc lc_questions_stand {phase} {
+    for {set i 0} {$i < 60} {incr i} {
+        if {[lindex [lc_screen_sides] 0] >= 100} {
+            after 500
+            lassign [lc_screen_sides] left right
+            if {$left < 100} { continue }
+            if {$right} { lc_fail "$right scan lines of the questions stand at the right edge of the screen ($phase)" }
+            lc_step "the questions begin at the left edge of the screen, $left scan lines ($phase)"
+            return
+        }
+        after 250
+    }
+    lc_fail "the questions are not on the screen ($phase)"
+}
+
+# ---------- the console's own panel ----------
+# F10 and the next theme, whose ground is on the screen at once; aurora saves with it. A key that comes before
+# aurora reads the keyboard is lost: something of it has to stand on the screen first (lc_questions_stand).
+proc lc_console_theme {phase} {
+    foreach chord {f10 right esc} {
+        lc_type -k $chord
+        after 700
+    }
+    lc_console_is_light $phase
+}
+# The ground of `parchment`, the theme behind the one that a system begins with.
+proc lc_console_is_light {phase} {
+    set ppm [file rootname [lc_pool]].ppm
+    for {set i 0} {$i < 20} {incr i} {
+        file delete -force $ppm
+        if {![catch {
+            exec $::lc_repo/tools/screendump.sh -s [lc_qmp_sock] -P $ppm
+            exec python3 $::lc_repo/tools/ppm-colorfrac.py $ppm F1EAE0 0.3 1
+        }]} { file delete -force $ppm; lc_step "the console has the theme parchment ($phase)"; return }
+        after 500
+    }
+    lc_fail "the console has not the theme parchment ($phase)"
+}
+
 # Like lc_run_expect, but a line matching `failpat` fails the scenario
 # IMMEDIATELY instead of waiting out the timeout. For provers that print
 # their own FAIL line and return to the prompt: without a fail arm their
