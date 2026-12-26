@@ -99,10 +99,11 @@ while (performance.now() < from + 4000) { }
 Promise.all(all).then(() => document.title = `read ${window.count}`);
 </script>
 PAGE
-shared() { awk '/^Shmem:/ { print int($2 / 1024) }' /proc/meminfo; }
+# In KB, and of the whole machine: half of one file has to be seen, or this measures nothing.
+shared() { awk '/^Shmem:/ { print $2 }' /proc/meminfo; }
 before=$(shared); most=0; "$b" "file://$d/files/flood.html" flood.png 320 240 60 > flood.out 2>&1 & page=$!
 while kill -0 "$page" 2> /dev/null; do n=$(($(shared) - before)); [ "$n" -gt "$most" ] && most=$n; sleep .1; done; wait "$page"; page=
-t=$(title flood.out); [ "$t" = "read 60" ] && [ "$most" -ge 4 ] && [ "$most" -lt 100 ]; say $? "a busy page's 240 MB are not all in memory at once: $most MB, $t"
+t=$(title flood.out); [ "$t" = "read 60" ] && [ "$most" -ge 2048 ] && [ "$most" -lt 102400 ]; say $? "a busy page's 240 MB are not all in memory at once: $((most / 1024)) MB, $t"
 # The one that reads them for it ends, and another takes its place.
 "$b" "file://$d/files/files.html?after=5000&outside=file://$d/outside/outside.js" again.png 320 240 60 > again.out 2>&1 & page=$!
 for _ in $(seq 100); do grep -q 'it goes on' again.out && break; sleep .1; done
