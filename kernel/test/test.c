@@ -30,6 +30,7 @@
 #include <thylacine/virtio.h>       // test_virtio_device: the slot lookup
 #include <thylacine/random.h>       // test_strong_entropy: the CSPRNG's sources
 #include <thylacine/extinction.h>   // #109: terminal-park safety net
+#include <thylacine/pressure.h>
 #include <thylacine/sched.h>   // DEBUG (#857): sched_dump_runnable on any test failure
 #include <thylacine/spinlock.h>     // #109: preempt-mask across the terminal-park handshake
 #include <thylacine/spoor.h>
@@ -5670,6 +5671,15 @@ static void test_drain_run_tree(void) {
         sched();
 }
 
+// The kernel's own threads rest while nothing is asked of them, so a test may assert that
+// nothing is runnable. One comes back by itself: the pressure teller sleeps a gap after each
+// walk, and is runnable for a moment when that is over, in whichever test runs by then. So it
+// is waited for between two tests. One that does not come to rest is left for the assertion.
+static void test_wait_for_the_teller(void) {
+    const u64 t0 = timer_now_ns();
+    while (!pressure_teller_rests_for_test() && timer_now_ns() - t0 < TEST_STRAY_WAIT_NS) sched();
+}
+
 // #134's child-Proc wait expiries, named where they are observed: after every
 // test, and before a halt ends the run.
 static void report_proc_wait_timeouts(void) {
@@ -5724,6 +5734,7 @@ void test_run_all(void) {
         current_test->fail_msg = NULL;
         g_test_skipped = false;
         total_count++;
+        test_wait_for_the_teller();
 
         uart_puts("    [test] ");
         uart_puts(current_test->name);

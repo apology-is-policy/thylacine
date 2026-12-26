@@ -22,6 +22,19 @@ needed the operator.
 
 
 ---
+## 2026-12-26 (corona, 11:14Z-11:44Z): one red in the landing's boots, and it is my thread's
+
+Branch corona/relief. Opus 5.6. dfe6c7492 passes 3272 of 3272 kernel tests on the Pi, with the two faults of leda's findings red, and `ls-halcyon-relief` with every leg. A fresh ci image was baked from it.
+
+**On the Mac the suite passed under GICv2 and failed under GICv3, one test of 3272 (S29-585).** `cons.eof_wakes_a_reader` stopped at its first line: a thread was runnable where it asserts that none is. The runner's dump named it, tid 7 on CPU 0. That is the pressure teller, the kernel thread this branch adds. After each round it sleeps 10 ms on a timer, and is runnable for a moment when that ends, in whichever test runs by then.
+
+**Shown and not only read.** A first try to force it, on the Pi, stayed green: a woken thread is queued on the CPU whose tick woke it, so it is seen only when that is the tests' own. A probe on the Mac had the teller say its number, 7, and the runner say when a test began with it awake: ten `torpor` tests in a row during one gap, then four red ones that began just as it ended, under each interrupt controller. The image's boot for `tile-follow` had died of the same.
+
+**The cure is in the runner.** About 200 checks in the tests rest on the kernel's threads being at rest, and the older ones are, unless a test leaves them work. So the runner waits for the teller between two tests. With the teller woken after every single test, five are red without the wait (they assert that no thread sleeps on a timer, which the teller breaks as well) and none with it. Four plain boots on the Mac, two under each controller: 3272 of 3272. The first control did not compile and an older kernel was booted in its place, green; it was made again before this was believed.
+
+**Not run when this was written:** the image of this commit, its whole boot and its scenarios. Of dfe6c7492's image one whole boot passed, 3272 of 3272 in it.
+
+---
 ## 2026-12-26 (corona, 11:06Z-11:12Z): another agent reads the merge
 
 Branch corona/relief. Opus 5.6. leda, whose branches these four files came from, read the merge in `9p_client.c`, `burrow.c`, `vma.c` and `addrspace.c` and what they call, by reading only: nothing that holds the landing up, and four P3. They are in this landing, because the long gates had not begun.
