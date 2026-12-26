@@ -620,8 +620,13 @@ static bool fc_holds(struct Proc *p) {
     while (timer_now_ns() < until) sched();
     const bool none = asked && __atomic_load_n(&p->as->copying, __ATOMIC_ACQUIRE) == NULL && !fc_copied();
     const bool ok   = uaccess_store_u32(g_fc.va, FC_STORED) == 0;
-    if (!fc_until(fc_fork_sleeps)) g_fc.error = "the fork waits for that asleep";
-    const irq_state_t s = spin_lock_irqsave(NULL);              // no tick in here
+    irq_state_t s;
+    for (;;) {                                                  // no tick between the two looks
+        if (!fc_until(fc_fork_sleeps)) g_fc.error = "the fork waits for that asleep";
+        s = spin_lock_irqsave(NULL);
+        if (g_fc.error || fc_fork_sleeps()) break;
+        spin_unlock_irqrestore(NULL, s);
+    }
     addrspace_let_copies(p->as);
     if (!g_fc.error && !fc_fork_sleeps()) g_fc.error = "and the end of that does not wake it: it looks at a tick";
     spin_unlock_irqrestore(NULL, s);
@@ -1112,9 +1117,10 @@ void test_fork_copy_a_stopped_fork(void) {
 
 // ---------------------------------------------------------------------------
 // A fork finds nothing on its way out, and waits for who holds copies off. In that time an unmap of
-// three pieces begins, and stands after its first. So the fork has to look for that again.
+// three pieces begins, and stands after its first until a copy runs. So the fork has to look for
+// that again. It may do so, and give back the rest, before the hold has ended.
 static u64  g_fc_goes;
-static bool g_fc_half;
+static bool g_fc_let;
 static bool fc_leaves(struct AddrSpace *as) {
     bool any = false;
     spin_lock(&as->lock);
@@ -1123,8 +1129,8 @@ static bool fc_leaves(struct AddrSpace *as) {
     return any;
 }
 static void fc_lets_it_copy(struct AddrSpace *as, u64 at) {
-    if (at || g_fc_half) return;
-    g_fc_half = fc_leaves(as);
+    if (at || current_thread() != g_fc.peer || g_fc_let) return;
+    g_fc_let = true;
     addrspace_let_copies(as);
     if (!fc_until(fc_copied)) g_fc.error = "the fork copies";
 }
@@ -1136,7 +1142,7 @@ static bool fc_unmaps_meanwhile(struct Proc *p) {
     burrow_piece_pause_hook_for_test(fc_lets_it_copy);
     const bool gone = sys_burrow_detach_for_proc(p, g_fc_goes, FC_LEN) == 0;
     burrow_piece_pause_hook_for_test(NULL);
-    if (!g_fc_half) addrspace_let_copies(p->as);
+    if (!g_fc_let) addrspace_let_copies(p->as);
     return asleep && gone;
 }
 static void fc_none_leaves(struct AddrSpace *as) {
@@ -1148,7 +1154,7 @@ static const char *fc_looks_again(struct Proc *p) {
     for (u32 i = 0; goes > 0 && i < FC_PAGES; i++)
         if (uaccess_store_u32((u64)goes + i * PAGE_SIZE, 1u) != 0) return "fixture: pages";
     g_fc_goes = (u64)goes;
-    g_fc_held = g_fc_copied = g_fc_half = false;
+    g_fc_held = g_fc_copied = g_fc_let = false;
     g_fc.peer = thread_create_with_arg(p, fc_peer, NULL);
     if (goes <= 0 || !g_fc.peer) return "fixture: 600 more pages, and a second thread";
     ready(g_fc.peer);
@@ -1160,7 +1166,7 @@ static const char *fc_looks_again(struct Proc *p) {
     if (kid) addrspace_unref(kid);
     if (!fc_until(fc_done))     return "fixture: the sibling ends";
     if (g_fc.error)             return g_fc.error;
-    if (!g_fc.ok || !g_fc_half) return "fixture: an unmap in pieces, begun while the fork sleeps";
+    if (!g_fc.ok || !g_fc_let)  return "fixture: an unmap in pieces, begun while the fork sleeps";
     return whole ? NULL : "and the child has what stays, and nothing of what leaves";
 }
 void test_fork_copy_looks_again_at_what_leaves(void) {
