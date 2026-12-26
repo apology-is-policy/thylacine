@@ -551,6 +551,10 @@ Measured on this tree: **128** live numbers, the span runs to 138 with holes at 
 differences are empty. `syscall.native_holes_unassigned`, then named `native_gap_unassigned`, counts the eight holes above 128.
 libt has `t_postnote_tid`, libthyla-rs the same name.
 
+**`SYS_NOTED` = 46 knows three answers**: 0 goes on, 1 takes the note's default action, 2 (NINTR, operator vote 233,
+2026-12-26) goes on and lets the interrupted code's next system call answer `-EINTR` where it would wait
+([[sub-kernel-notes]]). Any other is -1, and the handler runs on.
+
 **The note table (2026-11-03, operator votes 18 and 20).** `SYS_NOTE_DISPOSE` = 139:
 name pointer, name length, disposition (`NOTE_DISP_DEFAULT` 0, `_IGNORE` 1, `_CAUGHT` 2),
 flags (`NOTE_DISP_RESTART` 1, on a caught row only). A name with no row (`sak`, any

@@ -993,11 +993,13 @@ pub const T_POSTNOTE_SELF_PID: i64   = 0;
 
 // SYS_NOTED arg values — terminate a running note handler. Reserved for
 // the async-handler path (libc-compat opt-in); libthyla-rs's t::notes
-// wraps the fd-shaped path at v1.0 and does not surface NCONT / NDFLT
+// wraps the fd-shaped path at v1.0 and does not surface them
 // directly. Constants are provided for callers that want to drive the
 // handler path manually (kernel/syscall.c::sys_noted_handler).
 pub const T_NOTED_NCONT: u64         = 0;
 pub const T_NOTED_NDFLT: u64         = 1;
+// As NCONT, and the resumed code's next system call does not wait: EINTR at once.
+pub const T_NOTED_NINTR: u64         = 2;
 
 // TNoteRecord — userspace ABI of one entry read from the SYS_NOTE_OPEN
 // fd. devnotes_read copies one of these per read() call. Mirrors

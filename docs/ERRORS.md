@@ -296,6 +296,9 @@ gate may send either.
 `SYS_POSTNOTE` refuses the name with `-EINVAL`, the process's post to itself as a whole
 included: at a process it would mean nothing, for no thread is named.
 
+**A handler's third answer** (`SYS_NOTED(2)`, NINTR; operator vote 233) belongs to it: the interrupted
+code's next system call answers `-T_E_INTR` where it would have waited (ARCH 7.6.4).
+
 **Default action**: IGNORE (`NOTE_DFL_IGNORE`). It ends nobody and has no death signal.
 It does something only where a handler takes it. In a process that reads its notes from
 the fd it is dropped, because the fd reads for the process and one thread was meant.

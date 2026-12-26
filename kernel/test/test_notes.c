@@ -5306,6 +5306,135 @@ void test_notes_unwind_sets_the_mark(void) {
     nt_free(p);
 }
 
+// SYS_NOTED's NINTR (vote 233): the resumed code's next call does not wait, and answers
+// EINTR for it. No note is posted anywhere here, so nothing else can unwind a wait.
+void test_notes_noted_breaks_one_call(void) {
+    static struct Thread th;
+    struct exception_context ctx;
+    const u64 eintr = (u64)-(s64)T_E_INTR;
+    th.magic = THREAD_MAGIC;
+    struct Proc *p = nt_proc(NT_HANDLER);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    th.proc = p;
+    fp_save_area(th.note_saved_fp);
+    th.note_break = 0u;
+    th.note_interruptible = true;
+
+    nt_settle_ctx(&ctx);
+    TEST_EXPECT_EQ(notes_noted_break(&ctx, &th), -1, "not in a handler");
+    TEST_EXPECT_EQ((u32)th.note_break, 0u, "and nothing is promised");
+
+    // With NCONT the call after the handler waits; with NINTR it does not.
+    th.in_handler = true;
+    TEST_EXPECT_EQ(notes_noted_restore(&ctx, &th), 0, "CONTROL: NCONT");
+    th.note_break = notes_break_enter(th.note_break);
+    TEST_ASSERT(!thread_caught_note_unwinds(&th), "CONTROL: the next call waits");
+    th.note_saved_elr = 0x9000u;
+    th.in_handler     = true;
+    TEST_EXPECT_EQ(notes_noted_break(&ctx, &th), 0, "NINTR");
+    TEST_ASSERT(!th.in_handler, "out of the handler");
+    TEST_EXPECT_EQ(ctx.elr, 0x9000ull, "and back where it was");
+    TEST_ASSERT(!thread_caught_note_unwinds(&th), "the promise is for a call, not for EL0's own faults");
+
+    // In the call: every wait of it, but one that no caught note may end.
+    th.note_break = notes_break_enter(th.note_break);
+    TEST_ASSERT(!thread_caught_note_unwinds(&th), "no table, no EINTR, as for a caught note");
+    TEST_EXPECT_EQ(sys_note_dispose_for_proc(p, NOTE_NAME_USR1, NOTE_DISP_CAUGHT,
+                                             NOTE_DISP_RESTART), 0, "usr1 caught");
+    th.note_interruptible = false;
+    TEST_ASSERT(!thread_caught_note_unwinds(&th), "a call off the list rides it out");
+    th.note_interruptible = true;
+    TEST_ASSERT(thread_caught_note_unwinds(&th), "a listed wait unwinds");
+    TEST_ASSERT(thread_caught_note_unwinds(&th), "and so does the call's next one");
+    TEST_ASSERT(th.note_call_unwound, "the call is marked as for a caught note");
+
+    // The answer is the caller's: neither the row's restart nor NOHAND re-issues it.
+    nt_settle_ctx(&ctx);
+    th.note_restartable = true;
+    th.note_wait_flags  = NOTE_WF_NOHAND;
+    nt_settle_expect(&th, &ctx, false, eintr);
+    th.note_wait_flags  = 0;
+
+    // For that one call.
+    th.note_break = notes_break_enter(th.note_break);
+    TEST_EXPECT_EQ((u32)th.note_break, 0u, "the call after it waits again");
+    TEST_ASSERT(!thread_caught_note_unwinds(&th), "it does");
+
+    th.note_restartable   = false;
+    th.note_interruptible = false;
+    th.proc = NULL;
+    nt_free(p);
+}
+
+// A second note's handler between NINTR and the call it is for makes calls of its own,
+// and they wait: the promise is saved with the interrupted context, and comes back.
+void test_notes_break_waits_out_a_handler(void) {
+    static struct Thread th;
+    struct exception_context ctx;
+    th.magic = THREAD_MAGIC;
+    fp_save_area(th.note_saved_fp);
+    nt_settle_ctx(&ctx);
+    th.in_handler = true;
+    TEST_EXPECT_EQ(notes_noted_break(&ctx, &th), 0, "NINTR");
+
+    notes_handler_mask_enter_for_test(&th, 0u);
+    th.in_handler = true;
+    th.note_break = notes_break_enter(th.note_break);
+    TEST_ASSERT((th.note_break & NOTE_BREAK_NOW) == 0, "the second handler's call may wait");
+    th.note_break = notes_break_enter(th.note_break);
+    TEST_EXPECT_EQ(notes_noted_restore(&ctx, &th), 0, "its NCONT");
+    th.note_break = notes_break_enter(th.note_break);
+    TEST_ASSERT((th.note_break & NOTE_BREAK_NOW) != 0, "the call it was for does not");
+
+    // A handler that comes with the call already over has nothing to keep.
+    notes_handler_mask_enter_for_test(&th, 0u);
+    th.in_handler = true;
+    TEST_EXPECT_EQ(notes_noted_restore(&ctx, &th), 0, "NCONT");
+    TEST_EXPECT_EQ((u32)th.note_break, 0u, "the promise ended with its call");
+}
+
+// The same two through the dispatcher: the answer 2 itself, an answer nobody knows, and
+// the entry that hands the promise to the next call and takes it back at the one after.
+void test_notes_noted_answers(void) {
+    struct Thread *t = current_thread();
+    TEST_ASSERT(t && t->proc && !t->in_handler, "a thread of the harness");
+    struct exception_context ctx;
+    for (size_t k = 0; k < sizeof(ctx); k++) ((u8 *)&ctx)[k] = 0;
+    const u64 mask = t->note_mask;
+    t->note_saved_mask = mask;
+    fp_save_area(t->note_saved_fp);
+    t->in_handler   = true;
+
+    ctx.regs[8] = SYS_NOTED;
+    ctx.regs[0] = 3u;
+    TEST_SYSCALL_DISPATCH(&ctx);
+    const u64  other    = ctx.regs[0];
+    const bool still_in = t->in_handler;
+
+    t->note_saved_elr = 0x9000u;
+    ctx.regs[8] = SYS_NOTED;
+    ctx.regs[0] = 2u;
+    TEST_SYSCALL_DISPATCH(&ctx);
+    const u64 elr = ctx.elr;
+    const u8  ninr = t->note_break;
+    ctx.regs[8] = SYS_GETPID;
+    TEST_SYSCALL_DISPATCH(&ctx);
+    const u8  next = t->note_break;
+    ctx.regs[8] = SYS_GETPID;
+    TEST_SYSCALL_DISPATCH(&ctx);
+    const u8  after = t->note_break;
+
+    t->in_handler = false;
+    t->note_break = 0u;
+    t->note_mask  = mask;
+    TEST_EXPECT_EQ(other, (u64)-1LL, "3 is no answer");
+    TEST_ASSERT(still_in, "and the handler runs on");
+    TEST_EXPECT_EQ(elr, 0x9000ull, "2 goes back to the interrupted code");
+    TEST_EXPECT_EQ((u32)ninr, NOTE_BREAK_NEXT, "with the promise");
+    TEST_EXPECT_EQ((u32)next, NOTE_BREAK_NOW, "which is the next call's");
+    TEST_EXPECT_EQ((u32)after, 0u, "and no other's");
+}
+
 static void nt_class_expect(struct Thread *t, struct Proc *p, u64 nr, u64 x0, u64 x2, u64 x3,
                             bool intr, bool restart) {
     struct exception_context ctx;

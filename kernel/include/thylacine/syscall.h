@@ -878,6 +878,10 @@ enum {
     // SYS_NOTED(arg) — return from a running note handler.
     //   x0 = arg    NCONT (= 0; restore saved user context + resume)
     //               NDFLT (= 1; take the note's default action)
+    //               NINTR (= 2; as NCONT, and the resumed code's next system
+    //               call does not wait: a wait of it that a caught note may
+    //               end answers -T_E_INTR at once. For that one call, used
+    //               or not; notes.h, "SYS_NOTED arg semantics")
     //
     // NDFLT's action is PER-NOTE since #15 -- it is NOT "exits(name)" for
     // every note, which is what this block used to say. The kernel looks the
@@ -906,7 +910,7 @@ enum {
     //
     // Returns -1 on:
     //   - caller is NOT in a handler (t->in_handler == false)
-    //   - arg is not NCONT or NDFLT
+    //   - arg is none of the three
     SYS_NOTED        = 46,
 
     // SYS_POSTNOTE(pid, name_va, name_len) — post a note to another Proc.

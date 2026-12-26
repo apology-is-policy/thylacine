@@ -1916,9 +1916,16 @@ bool proc_caught_note_eintr_ready(struct Proc *p) {
     return p && notes_table_governs(p);
 }
 
+// NINTR's promise, for a wait of the call in hand: the gates are the caught note's own.
+// It stays for the whole call, as a note's claim does.
+static bool thread_wait_breaks(const struct Thread *t) {
+    return (t->note_break & NOTE_BREAK_NOW) &&
+           thread_caught_wait_kind(t, true) == CAUGHT_WAIT_UNWINDS;
+}
+
 bool thread_caught_note_unwinds(struct Thread *t) {
-    if (!t || !proc_caught_note_eintr_ready(t->proc) || !thread_caught_note_claim(t))
-        return false;
+    if (!t || !proc_caught_note_eintr_ready(t->proc)) return false;
+    if (!thread_wait_breaks(t) && !thread_caught_note_claim(t)) return false;
     t->note_call_unwound = true;
     return true;
 }
@@ -1927,9 +1934,11 @@ bool thread_caught_note_unwinds(struct Thread *t) {
 // come back as the unwind left it? The test is the mark, never the return register
 // alone: anything can put -4 there, a 9P server's Rlerror(4) among them, and that is
 // an error to report. A wait that moved bytes and then unwound returns its count with
-// the mark set, so the register is asked too.
+// the mark set, so the register is asked too. A call that NINTR promised not to wait has
+// that answer for its caller: it is never re-issued, whichever note comes at its tail.
 static bool notes_call_unwound_eintr(const struct exception_context *ctx, const struct Thread *t) {
-    return t->note_call_unwound && ctx->regs[0] == (u64)-(s64)T_E_INTR;
+    return t->note_call_unwound && !(t->note_break & NOTE_BREAK_NOW) &&
+           ctx->regs[0] == (u64)-(s64)T_E_INTR;
 }
 
 // The tail runs nothing for such an sp: it delivers nothing and discards nothing.
@@ -2118,8 +2127,10 @@ static u64 notes_interrupted_mask(const struct Thread *t) {
     return (t->note_wait_flags & NOTE_WF_MASK_HELD) ? t->note_saved_mask : t->note_mask;
 }
 
-// The one way into a handler's mask. SYS_NOTED's restore is the one way out.
+// The one way into a handler's mask, and what NINTR promised the interrupted code waits
+// with it. SYS_NOTED's restore is the one way out.
 static void notes_handler_mask_enter(struct Thread *t, u64 handler_mask) {
+    t->note_break       = (t->note_break & NOTE_BREAK_NEXT) ? NOTE_BREAK_SAVED : 0u;
     t->note_saved_mask  = notes_interrupted_mask(t);
     t->note_wait_flags &= (u8)~NOTE_WF_MASK_HELD;
     t->note_mask        = handler_mask;
@@ -3111,11 +3122,19 @@ int notes_noted_restore(struct exception_context *ctx, struct Thread *t) {
     // for reading), so a handler's own mask change does not outlive the handler and the
     // handler-time sa_mask|sig block is lifted, on both phenotypes (operator vote 24).
     t->note_mask = t->note_saved_mask;
+    t->note_break = (t->note_break & NOTE_BREAK_SAVED) ? NOTE_BREAK_NEXT : 0u;
 
     // Clear in-handler state. note_handling_name is left intact — it
     // becomes dead state after in_handler clears (no consumer reads it
     // unless in_handler is true).
     t->in_handler = false;
+    return 0;
+}
+
+// NINTR (vote 233): NCONT, and the resumed code's next system call does not wait.
+int notes_noted_break(struct exception_context *ctx, struct Thread *t) {
+    if (notes_noted_restore(ctx, t) != 0) return -1;
+    t->note_break = NOTE_BREAK_NEXT;
     return 0;
 }
 
