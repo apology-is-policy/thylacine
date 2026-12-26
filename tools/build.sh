@@ -7779,11 +7779,6 @@ OPENSSL_OPTIONS=( linux-aarch64 no-shared no-module no-dso no-async no-afalgeng 
 # options, because no recipe asks for it: the recording stands with and without.
 OPENSSL_DEFINES=( -DOPENSSL_USE_IPV6=0 )
 
-# --- Boosty B-5: libglvnd, of which only Khronos' EGL and GLES headers are read
-# (build_nogl). The pin mirrors [cache.libglvnd]. ---
-GLVND_VER="1.7.1"
-GLVND_TARBALL="libglvnd-v1.7.1.tar.gz"
-GLVND_SHA256="35e2829c5ade9191a27b11eb152c61ea7886fbb7b6ea76e46a88dd9dcc32b34a"
 
 # --- Boosty B-3l: libpsl (which names may not hold a cookie) and curl. Pins
 # mirror [cache.libpsl] and [cache.curl]. ---
@@ -9277,17 +9272,15 @@ build_nogl() {
     if sysroot_is_stale; then build_sysroot; fi
     local base="$BUILD_DIR/pouch/nogl" cc="$REPO_ROOT/tools/pouch-clang"
     local stage="$base/stage" gen="$REPO_ROOT/usr/ports/webkit/nogl/mknogl.py" f
-    need_source libglvnd "$GLVND_TARBALL" "$GLVND_SHA256"
+    local headers; headers="$(files_sum third_party/khronos-headers)" || exit 1
     local recipe; recipe="$(recipe_sum build_nogl)" || exit 1
-    local want_stamp; want_stamp="$GLVND_SHA256 $(shasum -a 256 "$gen" "$cc" | awk '{print $1}' | tr '\n' ' ')$recipe"
+    local want_stamp; want_stamp="$headers $(shasum -a 256 "$gen" "$cc" | awk '{print $1}' | tr '\n' ' ')$recipe"
     if [[ -f "$stage/.thylacine-config" && "$(cat "$stage/.thylacine-config")" == "$want_stamp" ]]; then
         ledger "nogl: REUSED (cached + up-to-date)"
         return 0
     fi
-    rm -rf "$base"; mkdir -p "$base/src" "$stage/usr/lib" "$stage/usr/include"
-    tar -xzf "$BUILD_DIR/cache/$GLVND_TARBALL" -C "$base/src" "libglvnd-v$GLVND_VER/include" \
-        || { echo "==> nogl: $GLVND_TARBALL did not unpack" >&2; exit 1; }
-    for f in EGL GLES2 GLES3 KHR; do cp -R "$base/src/libglvnd-v$GLVND_VER/include/$f" "$stage/usr/include/" || exit 1; done
+    rm -rf "$base"; mkdir -p "$base" "$stage/usr/lib" "$stage/usr/include"
+    for f in EGL GLES2 GLES3 KHR; do cp -R "$REPO_ROOT/third_party/khronos-headers/$f" "$stage/usr/include/" || exit 1; done
     python3 "$gen" "$stage/usr/include" "$base" || { echo "==> nogl: the headers could not be read" >&2; exit 1; }
     for f in egl:EGL gles:GLESv2; do
         "$cc" -std=c11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -I"$stage/usr/include" -c "$base/${f%:*}.c" -o "$base/${f%:*}.o" \
@@ -9295,7 +9288,7 @@ build_nogl() {
             || { echo "==> nogl: lib${f#*:} did not build" >&2; exit 1; }
     done
     printf '%s' "$want_stamp" > "$stage/.thylacine-config"
-    ledger "nogl (libglvnd $GLVND_VER's headers; an EGL without a display): BUILT"
+    ledger "nogl (Khronos' headers; an EGL without a display): BUILT"
 }
 
 # What /webkit/PROGRAM (pagepaint or jsc) is made of, one line each. The program is hours of
@@ -9313,9 +9306,9 @@ webkit_made_of() {
                    pins="$ICU_SHA256"
                    libs=( icu ) ;;
         pagepaint) fns="cmake_lib meson_tool meson_lib build_zlib build_icu build_libpng build_libjpeg build_libwebp build_libxml2 build_freetype_nohb build_harfbuzz build_freetype build_fontconfig build_sqlite build_openssl build_libpsl build_curl build_nogl webkit_build_dir build_webkit"
-                   pins="$ICU_SHA256 $PNG_SHA256 $JPEG_SHA256 $WEBP_SHA256 $XML_SHA256 $FT_SHA256 $HB_SHA256 $FC_SHA256 $SQLITE_SHA256 $OPENSSL_SHA256 $PSL_SHA256 $CURL_SHA256 $GLVND_SHA256"
+                   pins="$ICU_SHA256 $PNG_SHA256 $JPEG_SHA256 $WEBP_SHA256 $XML_SHA256 $FT_SHA256 $HB_SHA256 $FC_SHA256 $SQLITE_SHA256 $OPENSSL_SHA256 $PSL_SHA256 $CURL_SHA256"
                    libs=( icu libpng libjpeg-turbo libwebp libxml2 freetype harfbuzz fontconfig sqlite openssl libpsl curl )
-                   trees=( usr/ports/webkit/nogl third_party/zlib ) ;;
+                   trees=( usr/ports/webkit/nogl third_party/khronos-headers third_party/zlib ) ;;
         *)         echo "==> webkit_made_of: no program $1" >&2; exit 1 ;;
     esac
     fns="build_machine build_sysroot build_compiler_rt build_libcxx $fns"

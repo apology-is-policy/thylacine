@@ -28,6 +28,7 @@ SOURCES = {"third_party/musl/a.c": "musl\n", "third_party/compiler-rt/builtins/a
            "third_party/mesa-gl-headers/GL/gl.h": "gl\n", "usr/lib/pouch/patches/0001-a.patch": "one\n", "usr/lib/pouch/patches/series": "0001-a.patch\n",
            "usr/lib/pouch/compiler-rt/t.c": "ours\n", "usr/lib/pouch/README.md": "words\n", "usr/lib/libt/include/thyla/syscall.h": "#define SYS_A 1\n",
            "usr/lib/thylajit/thyla/jit.h": "jit\n", "usr/ports/webkit/patches/0001-p.patch": "port\n", "usr/ports/webkit/nogl/mknogl.py": "x = 1\n",
+           "third_party/khronos-headers/EGL/egl.h": "egl\n",
            "usr/ports/webkit/tests/page.html": "<!doctype html>\n", "usr/ports/webkit/sunspider-run.js": "1\n", "third_party/zlib/z.c": "z\n",
            "cmake/Toolchain-aarch64-pouch.cmake": "a\n", "cmake/Toolchain-aarch64-pouch-cxx.cmake": "b\n", "cmake/Platform/Thylacine.cmake": "c\n",
            "tools/pouch-clang": "d\n", "tools/pouch-ld": "e\n"}

@@ -16,7 +16,7 @@ LINES = ["webkit", "port", "pouch", "compiler", "libraries", "recipes", "switche
 # Of the C library's own source some files are enough: the sum is over what is there.
 READ = ["usr/ports/*/patches/*", "usr/ports/webkit/nogl/*.py", "usr/ports/webkit/tests/*", "usr/ports/webkit/sunspider-run.js",
         "usr/lib/thylajit/*", "usr/lib/pouch/*", "usr/lib/pouch/patches/*", "usr/lib/pouch/compiler-rt/*", "usr/lib/libt/include/thyla/*",
-        "third_party/musl/include/*.h", "third_party/compiler-rt/builtins/int_*", "third_party/mesa-gl-headers/KHR/*", "third_party/zlib/*",
+        "third_party/musl/include/*.h", "third_party/compiler-rt/builtins/int_*", "third_party/mesa-gl-headers/KHR/*", "third_party/khronos-headers/*/*", "third_party/zlib/*",
         "cmake/Toolchain-*.cmake", "cmake/Platform/*", "tools/pouch-clang", "tools/pouch-ld", "tools/build-manifest.toml"]
 FUNCTIONS = ["files_sum", "recipe_text", "sysroot_switches", "fork_llvm_base", "webkit_made_of", "webkit_staged", "webkit_stage_fits", "stage_jsc_runner", "build_jsc"]
 
@@ -180,6 +180,7 @@ def main():
         changed("a readme", "usr/lib/pouch/README.md", more, None)
         changed("an EGL of another kind", "usr/ports/webkit/nogl/mknogl.py", more, "libraries", "pagepaint")
         changed("another zlib", "third_party/zlib/inflate.c", more, "libraries", "pagepaint")
+        changed("another EGL header", "third_party/khronos-headers/EGL/egl.h", more, "libraries", "pagepaint")
         record_ = function(BUILD, "webkit_made_of")
         arms = dict(re.findall(r"^        (jsc|pagepaint)\)(.*?);;$", record_, re.S | re.M))
         linked = {program: re.findall(r"\$([A-Z]+_SHA256)", arm) for program, arm in arms.items()}
@@ -216,10 +217,11 @@ def main():
         os.rename(f"{d}/away", f"{tree}/third_party/musl")
 
         # Every library that build_webkit links has its sum, its recipe and, if it has one, its series in what is compared.
+        # nogl is made of files of this tree, which stand among the trees.
         libs = re.search(r"for lib in (.*?); do", function(BUILD, "build_webkit"))[1].split()
         names = {"icu": "ICU", "libpng": "PNG", "libjpeg-turbo": "JPEG", "libwebp": "WEBP", "libxml2": "XML", "freetype": "FT", "harfbuzz": "HB",
-                 "fontconfig": "FC", "sqlite": "SQLITE", "openssl": "OPENSSL", "libpsl": "PSL", "curl": "CURL", "nogl": "GLVND"}
-        say("every library that is linked is compared", sorted(names) == sorted(libs) and sorted(linked["pagepaint"]) == sorted(f"{n}_SHA256" for n in names.values()), (libs, linked))
+                 "fontconfig": "FC", "sqlite": "SQLITE", "openssl": "OPENSSL", "libpsl": "PSL", "curl": "CURL"}
+        say("every library that is linked is compared", sorted([*names, "nogl"]) == sorted(libs) and sorted(linked["pagepaint"]) == sorted(f"{n}_SHA256" for n in names.values()), (libs, linked))
         # Every setting at the top of the file that a recipe names is in the text that is compared.
         names_ = re.findall(r"(?m)^([A-Z][A-Z0-9_]*)=", BUILD)
         for program, arm in arms.items():

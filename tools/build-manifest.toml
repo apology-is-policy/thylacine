@@ -292,16 +292,6 @@ sha256     = "fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174"
 feeds      = "CHUNK_LIBTESTS (curl 8.24.0 static for WebKit: file, http, https; upstream's compiled tests that need no server run by muster, and ls-curl.exp)"
 forageable = "download"
 
-# Khronos' EGL and GLES headers, which the engine compiles against (build_nogl); the archive
-# GitLab makes of the tag, for upstream publishes no other.
-[cache.libglvnd]
-file       = "libglvnd-v1.7.1.tar.gz"
-dir        = "build/cache"
-url        = "https://gitlab.freedesktop.org/glvnd/libglvnd/-/archive/v1.7.1/libglvnd-v1.7.1.tar.gz"
-sha256     = "35e2829c5ade9191a27b11eb152c61ea7886fbb7b6ea76e46a88dd9dcc32b34a"
-feeds      = "tools/build.sh webkit (the EGL and GLES headers of an engine that paints on the CPU)"
-forageable = "download"
-
 # --- network: build.sh fetches it itself at build time -----------------------
 
 [network.quake]

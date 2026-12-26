@@ -309,7 +309,7 @@ target_sections() {
         llvm)     echo "fork.llvm" ;;
         mesa)     echo "fork.mesa" ;;
         webkit)   echo "source.webkit cache.icu4c" ;;
-        engine)   echo "source.webkit cache.icu4c cache.libglvnd cache.libpng cache.libjpeg-turbo cache.libwebp cache.libxml2 cache.xmlts cache.meson cache.freetype cache.ftfont cache.harfbuzz cache.fontconfig cache.dejavu cache.sqlite cache.openssl cache.libpsl cache.curl" ;;
+        engine)   echo "source.webkit cache.icu4c cache.libpng cache.libjpeg-turbo cache.libwebp cache.libxml2 cache.xmlts cache.meson cache.freetype cache.ftfont cache.harfbuzz cache.fontconfig cache.dejavu cache.sqlite cache.openssl cache.libpsl cache.curl" ;;
         icu)      echo "cache.icu4c" ;;
         codecs)   echo "cache.libpng cache.libjpeg-turbo cache.libwebp" ;;
         libxml2)  echo "cache.libxml2 cache.xmlts" ;;

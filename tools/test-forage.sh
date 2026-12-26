@@ -86,13 +86,9 @@ wk_out="$(outside_cone "$wk_cone" "$REPO_ROOT"/usr/ports/webkit/patches/*.patch)
 if [[ -n "$wk_cone" && -z "$wk_out" ]]; then ok "A10 cone: holds the whole WebKit series"; else bad "A10 cone: ${wk_out:-no cone}"; fi
 wk_out="$(outside_cone "${wk_cone% *}" "$REPO_ROOT"/usr/ports/webkit/patches/*.patch)"
 if [[ -n "$wk_out" ]]; then ok "A10 cone: one directory fewer is seen ($wk_out)"; else bad "A10 cone: one directory fewer goes unseen"; fi
-# The engine's own headers' pin, and that `engine` gathers all that build_webkit asks for.
-for key in sha256 file; do
-    pval="$(manifest_get cache.libglvnd "$key")"
-    if [[ -n "$pval" ]] && grep -qF -- "\"$pval\"" "$REPO_ROOT/tools/build.sh"; then ok "A10 pin: cache.libglvnd.$key matches build.sh"; else bad "A10 pin: cache.libglvnd.$key NOT in build.sh"; fi
-done
+# `engine` gathers all that build_webkit asks for.
 engine=" $(target_sections engine) "
-for sec in $(target_sections webkit) $(target_sections codecs) $(target_sections libxml2) $(target_sections fonts) $(target_sections sqlite) $(target_sections openssl) $(target_sections curl) cache.libglvnd; do
+for sec in $(target_sections webkit) $(target_sections codecs) $(target_sections libxml2) $(target_sections fonts) $(target_sections sqlite) $(target_sections openssl) $(target_sections curl); do
     if [[ "$engine" == *" $sec "* ]]; then ok "A10 engine gathers $sec"; else bad "A10 engine does not gather $sec"; fi
 done
 

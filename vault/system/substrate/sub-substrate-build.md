@@ -954,7 +954,7 @@ No kernel build calls it: it is hours of work on a small machine, so a kernel bu
   the directories that the key `whole` of `[source.webkit]` names (`widen_whole`).
   A checkout with the narrow cone is refused by name.
 - *The libraries.* ICU and the browser's libraries by their own build functions, and
-  `build_nogl`: Khronos' EGL and GLES headers (`[cache.libglvnd]`) with two archives
+  `build_nogl`: Khronos' EGL and GLES headers (`third_party/khronos-headers`) with two archives
   that `usr/ports/webkit/nogl/mknogl.py` writes from those headers. The EGL answers
   that there is no display. A GLES function prints its own name and aborts. WebKit's
   sources need both to compile, and the port paints on the CPU.
