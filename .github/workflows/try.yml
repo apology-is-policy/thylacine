@@ -1,0 +1,74 @@
+# THROWAWAY: not to land.
+name: leda-kernel
+on:
+  push:
+    branches: ['try/leda-**']
+permissions:
+  contents: read
+jobs:
+  kernel:
+    name: ${{ matrix.g.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        g:
+          - {name: control-4, ref: '1b6368a7eb0bb6bd1b626c7b82e5676b634d8794', cpus: 4, tests: 'ON', san: ''}
+          - {name: suite-4, ref: '', cpus: 4, tests: 'ON', san: ''}
+          - {name: suite-1, ref: '', cpus: 1, tests: 'ON', san: ''}
+          - {name: suite-8, ref: '', cpus: 8, tests: 'ON', san: ''}
+          - {name: lean, ref: '', cpus: 4, tests: 'OFF', san: ''}
+          - {name: ubsan-control, ref: '1b6368a7eb0bb6bd1b626c7b82e5676b634d8794', cpus: 4, tests: 'ON', san: undefined}
+          - {name: ubsan, ref: '', cpus: 4, tests: 'ON', san: undefined}
+          - {name: faults-0, ref: '', tests: 'ON', san: '', part: '0 10'}
+          - {name: faults-1, ref: '', tests: 'ON', san: '', part: '1 10'}
+          - {name: faults-2, ref: '', tests: 'ON', san: '', part: '2 10'}
+          - {name: faults-3, ref: '', tests: 'ON', san: '', part: '3 10'}
+          - {name: faults-4, ref: '', tests: 'ON', san: '', part: '4 10'}
+          - {name: faults-5, ref: '', tests: 'ON', san: '', part: '5 10'}
+          - {name: faults-6, ref: '', tests: 'ON', san: '', part: '6 10'}
+          - {name: faults-7, ref: '', tests: 'ON', san: '', part: '7 10'}
+          - {name: faults-8, ref: '', tests: 'ON', san: '', part: '8 10'}
+          - {name: faults-9, ref: '', tests: 'ON', san: '', part: '9 10'}
+    steps:
+      - uses: actions/checkout@v4
+        with: {ref: '${{ matrix.g.ref }}'}
+      - name: tools
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update -qq && sudo apt-get install -y -qq clang-22 lld-22 llvm-22 qemu-system-arm > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
+      - name: build
+        run: |
+          L=/usr/lib/llvm-22; K=build/kernel; mkdir -p build
+          cmake -S . -B $K -DCMAKE_TOOLCHAIN_FILE=$PWD/cmake/Toolchain-aarch64-thylacine.cmake -DLLVM_PREFIX=$L -DLLD_PREFIX=$L -DCMAKE_BUILD_TYPE=RelWithDebInfo -DTHYLACINE_SANITIZE=${{ matrix.g.san }} -DKERNEL_TESTS=${{ matrix.g.tests }} -DTHYLACINE_NO_TICKLESS=OFF > build/cfg 2>&1 || { tail -n 20 build/cfg; exit 1; }
+          cmake --build $K -j4 > build/make 2>&1 || { grep -E 'error|undefined' build/make | head -n 20; tail -n 5 build/make; exit 1; }
+          LLVM_PREFIX=$L tools/regen-halls-symtab.sh $K > build/sym 2>&1 || true; tail -n 2 build/sym
+          $L/bin/llvm-nm $K/thylacine.elf | awk '$3=="_kernel_start"||$3=="_kernel_end"{print "SYM", $1, $3}'; ls -la $K/thylacine.bin || true
+          [ -n "${{ matrix.g.san }}" ] || LLVM_PREFIX=$L python3 tools/check-kernel-stack.py --elf $K/thylacine.elf 2>&1 | tail -n 4
+      - name: boot
+        if: matrix.g.part == ''
+        run: |
+          (THYLACINE_ACCEL=tcg THYLACINE_NO_SHARE=1 QEMU=qemu-system-aarch64 tools/run-vm.sh --cpus ${{ matrix.g.cpus }} < /dev/null > build/boot.log 2>&1 &)
+          t0=$(date +%s); while [ $(( $(date +%s) - t0 )) -lt 2400 ]; do
+            sleep 5; grep -aqE 'EXTINCTION:|^  phase:|run-vm:.*(rror|not )' build/boot.log && { sleep 3; break; }; pgrep qemu-system > /dev/null || { echo "qemu is gone"; break; }; done
+          echo "waited $(( $(date +%s) - t0 )) s"; pkill qemu-system || true
+          echo "::group::boot"; cat -v build/boot.log; echo "::endgroup::"
+          echo "SUMMARY $(grep -aoE 'tests: [0-9]+/[0-9]+' build/boot.log | tail -1) $(grep -ac '^FAIL\|FAIL:' build/boot.log) FAIL lines $(grep -a 'EXTINCTION' build/boot.log | head -n 1)"
+          [ "${{ matrix.g.tests }}" = OFF ] || grep -aqE 'tests: [0-9]+/[0-9]+' build/boot.log
+      - name: faults
+        if: matrix.g.part != ''
+        run: python3 .try/faults.py . logs ${{ matrix.g.part }}
+  hosts:
+    name: hosts-${{ matrix.i }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy: {fail-fast: false, matrix: {i: [0, 1, 2, 3]}}
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update -qq && sudo apt-get install -y -qq clang-22 lld-22 llvm-22 libclang-rt-22-dev > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
+          sudo sysctl -w vm.mmap_rnd_bits=28 || true; python3 .try/hosts.py . logs ${{ matrix.i }} 4

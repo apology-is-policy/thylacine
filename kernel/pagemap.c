@@ -70,14 +70,22 @@ int pagemap_init(struct pagemap *pm, size_t count) {
     return 0;
 }
 
+// The leaf that has slot `idx`, at leaf_index: the inline one, or a node, or NULL when that
+// is absent. Caller holds the lock.
+static struct page **leaf_of(const struct pagemap *pm, size_t idx) {
+    void **node = (void **)pm->root;
+    for (u32 level = 0; node && level + 1u < pm->depth; level++)
+        node = (void **)node[level_index(pm, idx, level)];
+    return (struct page **)node;
+}
+
+static inline size_t leaf_index(size_t idx) { return idx & (PAGEMAP_NODE_ENTRIES - 1u); }
+_Static_assert(PAGEMAP_INLINE_MAX <= PAGEMAP_NODE_ENTRIES, "leaf_index serves an inline leaf too");
+
 struct page *pagemap_get(const struct pagemap *pm, size_t idx) {
     if (!pm || idx >= pm->count) return NULL;
-    if (pm->depth == 0) return ((struct page **)pm->root)[idx];
-    void **node = (void **)pm->root;
-    for (u32 level = 0; node && level < pm->depth - 1u; level++)
-        node = (void **)node[level_index(pm, idx, level)];
-    if (!node) return NULL;
-    return (struct page *)node[level_index(pm, idx, pm->depth - 1u)];
+    struct page **leaf = leaf_of(pm, idx);
+    return leaf ? leaf[leaf_index(idx)] : NULL;
 }
 
 // The number of nodes the path to `idx` lacks. Caller holds the lock.
@@ -430,88 +438,39 @@ bool pagemap_swap(struct pagemap *pm, spin_lock_t *lock, size_t idx,
 // The clone.
 // =============================================================================
 
-u32 pagemap_pool_alloc(struct page **pool, u32 n, bool exempt) {
-    u32 got = 0;
-    for (; got < n; got++) {
-        pool[got] = node_alloc(NULL, exempt);
-        if (!pool[got]) break;
-    }
-    return got;
-}
-
-void pagemap_pool_free(struct page **pool, u32 n) {
-    for (u32 i = 0; i < n; i++)
-        if (pool[i]) { free_pages(pool[i], 0); pool[i] = NULL; }
-}
-
-// Take the next pool node, or NULL when the pool is exhausted.
-static void **pool_take(struct page **pool, u32 pool_n) {
-    for (u32 i = 0; i < pool_n; i++) {
-        if (!pool[i]) continue;
-        void **nd = node_kva(pool[i]);
-        pool[i] = NULL;
-        return nd;
-    }
-    return NULL;
-}
-
-// Mirror `src` (a node at `level`) into a fresh pool node LINKED at `*slot`
-// BEFORE it is filled, so that a pool that runs short deeper down leaves a
-// tree pagemap_destroy can still reach whole -- every page whose on_page ran is
-// in a linked node. Returns 0, or -1 on a short pool.
-static int mirror_node(struct pagemap *dst, const void **src, u32 level, void **slot,
-                       struct page **pool, u32 pool_n,
+int pagemap_share_leaf(struct pagemap *dst, const struct pagemap *src, spin_lock_t *lock,
+                       size_t from, size_t hi, bool exempt,
                        void (*on_page)(struct page *pg, void *ctx), void *ctx) {
-    void **nd = pool_take(pool, pool_n);
-    if (!nd) return -1;
-    *slot = nd;
-    dst->nodes++;
-    struct page *np = node_page((void *)nd);
-    bool leaf = (level == dst->depth - 1u);
-    for (size_t e = 0; e < PAGEMAP_NODE_ENTRIES; e++) {
-        if (!src[e]) continue;
-        if (leaf) {
-            struct page *pg = (struct page *)src[e];
-            if (on_page) on_page(pg, ctx);
-            nd[e] = pg;
-            np->refcount++;
-            dst->resident++;
-        } else {
-            // The child links itself into nd[e] before filling; its parent's
-            // occupancy counts it as soon as it is linked.
-            np->refcount++;
-            if (mirror_node(dst, (const void **)src[e], level + 1u, &nd[e],
-                            pool, pool_n, on_page, ctx) != 0) {
-                if (!nd[e]) np->refcount--;      // the link never happened
-                return -1;
-            }
-        }
-    }
-    return 0;
-}
+    if (!dst || !src || !lock)                                 return -1;
+    if (dst->count != src->count || dst->depth != src->depth)  return -1;
+    if (from >= hi || hi > src->count || hi > pagemap_leaf_end(from)) return -1;
 
-int pagemap_mirror(struct pagemap *dst, const struct pagemap *src,
-                   struct page **pool, u32 pool_n,
-                   void (*on_page)(struct page *pg, void *ctx), void *ctx) {
-    if (!dst || !src)                       return -1;
-    if (dst->count != src->count)           return -1;
-    if (dst->depth != src->depth)           return -1;
-    if (dst->resident != 0 || dst->nodes)   return -1;   // must be empty
-
-    if (src->depth == 0) {
-        struct page **s = (struct page **)src->root;
-        struct page **d = (struct page **)dst->root;
-        for (size_t i = 0; i < src->count; i++) {
-            if (!s[i]) continue;
-            if (on_page) on_page(s[i], ctx);
-            d[i] = s[i];
-            dst->resident++;
-        }
-        return 0;
+    struct page *pool[PAGEMAP_MAX_DEPTH] = { NULL, NULL, NULL, NULL };
+    const u32 nodes = dst->depth ? path_missing(dst, from) : 0;
+    for (u32 i = 0; i < nodes; i++) {
+        pool[i] = node_alloc(NULL, exempt);
+        if (pool[i]) continue;
+        while (i) free_pages(pool[--i], 0);
+        return -1;
     }
-    if (!src->root) return 0;               // nothing resident: an empty mirror
-    return mirror_node(dst, (const void **)src->root, 0, &dst->root,
-                       pool, pool_n, on_page, ctx);
+    struct page **to = dst->depth ? (struct page **)path_build(dst, from, pool, nodes)
+                                  : (struct page **)dst->root;
+    if (!to) extinction("pagemap_share_leaf: path_build short with a sufficient pool");
+
+    int pages = 0;
+    spin_lock(lock);
+    struct page *const *leaf = leaf_of(src, from);
+    if (!leaf || !leaf[leaf_index(from)]) extinction("pagemap_share_leaf from an absent slot");
+    for (size_t i = leaf_index(from), end = i + (hi - from); i < end; i++) {
+        if (!leaf[i] || to[i]) continue;
+        on_page(leaf[i], ctx);
+        to[i] = leaf[i];
+        pages++;
+    }
+    spin_unlock(lock);
+    if (dst->depth) node_page((void *)to)->refcount += (u32)pages;
+    dst->resident += (size_t)pages;
+    return pages + (int)nodes;
 }
 
 // =============================================================================
