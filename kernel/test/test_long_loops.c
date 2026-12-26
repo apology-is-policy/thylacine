@@ -977,7 +977,7 @@ static void ll_help_at_a_gap(u64 at) {
     if (at || g_ll_did) return;
     g_ll_did = true;
     spin_lock(&g_ll_p->as->lock);
-    if (burrow_fork_ahead(g_ll_p->as)) return;
+    if (burrow_leaving_finish(g_ll_p->as)) return;
     bool left = false;
     for (struct vma_gone *g = g_ll_p->as->leaving; g; g = g->next) left |= g->leaving != NULL;
     spin_unlock(&g_ll_p->as->lock);
@@ -1599,48 +1599,97 @@ static s64 ll_fork(struct Proc *p, u64 va, u64 length) {
     return g_ll_child ? 0 : -1;
 }
 
-// The parent's leaves go in pieces before a fork's one hold. Its tables stay, and a leaf
-// that a sibling's write put back meanwhile does not let the parent write into the child.
+// Between two pieces of a copy: what is copied has no leaf, what is not has its own, and no
+// mapping is flagged.
+static u64 g_ll_piece;                                      // bytes a piece passes
+static void ll_look_at_the_copy(struct AddrSpace *as) {
+    const u64 upto = g_ll_lo + ++g_ll_pauses * g_ll_piece;
+    for (u64 va = g_ll_lo; va < g_ll_hi; va += PAGE_SIZE)
+        if (mmu_user_pte_admits(as, va, true, false) != (va >= upto)) g_ll_clean = false;
+    if (vma_lookup_in(as, g_ll_lo)->flags & VMA_FLAG_COW) g_ll_clean = false;
+}
+static s64 ll_looked_at_fork(struct Proc *p, u64 va, u64 length, u64 piece) {
+    g_ll_lo     = va;
+    g_ll_hi     = va + length;
+    g_ll_piece  = piece;
+    g_ll_pauses = 0;
+    g_ll_clean  = true;
+    addrspace_copy_hook_for_test(ll_look_at_the_copy);
+    s64 rc = ll_fork(p, 0, 0);
+    addrspace_copy_hook_for_test(NULL);
+    return rc;
+}
+
+// A fork copies in pieces, and each takes the parent's leaves of its own pages. Their
+// tables stay for the parent to put them back.
 void test_long_loops_fork_pieces(void) {
     struct Proc *p = proc_alloc();
     TEST_ASSERT(p != NULL, "proc_alloc");
     u64 live = burrow_total_created() - burrow_total_destroyed();
+    const u64 piece = SCHED_LOOP_STRIDE * PAGE_SIZE;
     s64 va = sys_burrow_attach_lazy_for_proc(p, 600 * PAGE_SIZE);
     bool ok = va > 0 && ll_touch(p, (u64)va, 200, PAGE_SIZE);
-    s64 few = ok ? ll_counted(ll_fork, p, (u64)va, 200 * PAGE_SIZE) : -1;
+    s64 few = ok ? ll_looked_at_fork(p, (u64)va, 200 * PAGE_SIZE, piece) : -1;
     const u32 for_few = g_ll_pauses;
     if (few == 0) addrspace_unref(g_ll_child);
-    ok = ok && ll_touch(p, (u64)va, 600, PAGE_SIZE);
-    const u32 tables = p->as->pgtable_pages;
-    ok = ok && ll_fork(p, 0, 0) == 0;       // nobody puts a leaf back: every table empties
-    const u32 tables_alone = p->as->pgtable_pages;
-    if (ok) addrspace_unref(g_ll_child);
-    ok = ok && ll_touch(p, (u64)va, 600, PAGE_SIZE);
-    g_ll_writes = p;
-    g_ll_first  = (u64)va;
-    g_ll_wrote  = false;
-    g_ll_pauses = 0;
-    g_ll_clean  = true;
-    burrow_piece_pause_hook_for_test(ll_write_beside);
-    s64 rc = ok ? ll_fork(p, 0, 0) : -1;
-    burrow_piece_pause_hook_for_test(NULL);
+    ll_space_free(p);
+
+    p  = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    va = sys_burrow_attach_lazy_for_proc(p, 600 * PAGE_SIZE);
+    ok = ok && va > 0 && ll_touch(p, (u64)va, 600, PAGE_SIZE);
+    const u32 tables = p->as->pgtable_pages, paid = ll_data(p);
+    s64 rc = ok ? ll_looked_at_fork(p, (u64)va, 600 * PAGE_SIZE, piece) : -1;
     const u32 pauses = g_ll_pauses, tables_then = p->as->pgtable_pages;
-    bool writable = false;
-    for (u32 i = 0; i < 600; i++) writable |= mmu_user_pte_admits(p->as, (u64)va + i * PAGE_SIZE, true, false);
+    const bool clean = g_ll_clean;
+    bool leaf = false;
+    for (u32 i = 0; i < 600; i++) leaf |= mmu_user_pte_admits(p->as, (u64)va + i * PAGE_SIZE, false, false);
+    const bool flagged = vma_lookup(p, (u64)va)->flags & VMA_FLAG_COW;
     struct Vma *cv = rc == 0 ? vma_lookup_in(g_ll_child, (u64)va) : NULL;
     const u32 copied = cv && cv->burrow ? burrow_lazy_resident_count(cv->burrow) : 0;
+    const u32 child_pays = rc == 0 ? g_ll_child->page_count : 0;
     if (rc == 0) addrspace_unref(g_ll_child);
     ll_space_free(p);
-    TEST_ASSERT(ok && few == 0 && for_few == 0, "control: a space of 200 pages is forked in one hold");
-    TEST_ASSERT(rc == 0 && g_ll_clean && g_ll_wrote, "fixture: a sibling writes while 600 pages are forked");
-    TEST_EXPECT_EQ(pauses, 2u, "their leaves went in three pieces");
-    TEST_ASSERT(!writable, "the parent has no leaf left that lets a write through");
-    TEST_ASSERT(tables_alone == tables && tables_then == tables, "but the tables they were in");
+    TEST_ASSERT(ok && few == 0 && for_few == 0, "control: a space of 200 pages is copied in one hold");
+    TEST_EXPECT_EQ(rc, 0, "600 pages are forked");
+    TEST_EXPECT_EQ(pauses, 2u, "in three pieces");
+    TEST_ASSERT(clean, "a piece takes the leaves of its own pages, and flags nothing");
+    TEST_ASSERT(!leaf && flagged, "at the end the parent has no leaf, and its mapping is copy-on-write");
+    TEST_EXPECT_EQ(tables_then, tables, "but the tables they were in");
     TEST_EXPECT_EQ(copied, 600u, "and the child has every page");
+    TEST_EXPECT_EQ(child_pays, paid, "and pays what the parent does");
     TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
 }
 
-// Another's unmap, asleep between its one hold and its end: at a fork's first pause, and at
+// Pages far apart: each costs the child a node of its own, which is as long as a page. The
+// tables that stay have no leaf, and whoever clears them reads a line and not the table.
+void test_long_loops_fork_of_far_pages(void) {
+    const u64 stride = 512 * PAGE_SIZE;
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    s64 va = sys_burrow_attach_lazy_for_proc(p, 600 * stride);
+    bool ok = va > 0 && ll_touch(p, (u64)va, 600, stride);
+    const u32 paid = ll_data(p);
+    s64 rc = ok ? ll_looked_at_fork(p, (u64)va, PAGE_SIZE, PAGE_SIZE) : -1;
+    const u32 pauses = g_ll_pauses, child_pays = rc == 0 ? g_ll_child->page_count : 0;
+    struct Vma *cv = rc == 0 ? vma_lookup_in(g_ll_child, (u64)va) : NULL;
+    const u32 copied = cv && cv->burrow ? burrow_lazy_resident_count(cv->burrow) : 0;
+    if (rc == 0) addrspace_unref(g_ll_child);
+    long cleared = -1;
+    u64 read = mmu_uninstall_pte_calls();
+    spin_lock(&p->as->lock);
+    if (ok) cleared = mmu_uninstall_user_range_keep_tables(p->as, (u64)va, (u64)va + 600 * stride);
+    spin_unlock(&p->as->lock);
+    read = mmu_uninstall_pte_calls() - read;
+    ll_space_free(p);
+    TEST_ASSERT(ok && rc == 0 && copied == 600, "fixture: 600 pages, each in a table of its own, are forked");
+    TEST_EXPECT_EQ(pauses, 4u, "1203 pages and nodes are five pieces");
+    TEST_EXPECT_EQ(child_pays, paid, "the child pays for its nodes too");
+    TEST_ASSERT(cleared == 0 && read < 600u * 16u, "the tables have no leaf, and nobody reads them for one");
+}
+
+// Another's unmap, asleep between its one hold and its end: at a long unmap's first pause,
+// and at the first after that unmap has finished it.
 // the first after the fork has finished that for it.
 #define LL_ASLEEP 6u
 static struct vma_gone g_ll_asleep[LL_ASLEEP];
@@ -1676,38 +1725,29 @@ static bool ll_asleep_make(struct Proc *p, u32 n, size_t pages) {
     return ok;
 }
 
-// Memory with a page in each 2 MiB: its tables stay for the parent, empty, and to pass over
-// 600 of them takes pauses. A sibling that unmaps at each look has the fork look four times
-// and no more, and what it took last is given back too. An empty table is not read.
-void test_long_loops_fork_looks_four_times(void) {
-    const u64 stride = 512 * PAGE_SIZE;
+// 600 mappings that nobody touched: to pass over them takes pauses, each time. A sibling that
+// unmaps at each look has a long unmap look four times and no more, and what it took last is
+// given back too.
+void test_long_loops_unmap_looks_four_times(void) {
     struct Proc *p = proc_alloc();
     TEST_ASSERT(p != NULL, "proc_alloc");
-    s64 va = sys_burrow_attach_lazy_for_proc(p, 600 * stride);
-    bool ok = va > 0 && ll_touch(p, (u64)va, 600, stride) && ll_asleep_make(p, LL_ASLEEP, 300);
+    const u64 va = ll_many(p, 600);
+    bool ok = va && ll_asleep_make(p, LL_ASLEEP, 300);
     burrow_piece_pause_hook_for_test(ll_sleep_beside);
-    s64 rc = ok ? ll_fork(p, 0, 0) : -1;
+    s64 rc = ok ? burrow_detach_range(p, va, 600 * PAGE_SIZE) : -1;
     burrow_piece_pause_hook_for_test(NULL);
     const u32 asleep = g_ll_nasleep;
     const bool finished = asleep > 0 && !g_ll_asleep[asleep - 1].leaving;
     for (u32 i = 0; i < asleep; i++) burrow_gone_end(p->as, &g_ll_asleep[i]);
-    if (rc == 0) addrspace_unref(g_ll_child);
-    long cleared = -1;
-    u64 read = mmu_uninstall_pte_calls();
-    spin_lock(&p->as->lock);
-    if (ok) cleared = mmu_uninstall_user_range_keep_tables(p->as, (u64)va, (u64)va + 600 * stride);
-    spin_unlock(&p->as->lock);
-    read = mmu_uninstall_pte_calls() - read;
     ll_space_free(p);
-    TEST_ASSERT(ok && rc == 0 && g_ll_clean, "fixture: 600 tables are forked beside a sibling that unmaps");
+    TEST_ASSERT(ok && rc == 0 && g_ll_clean, "fixture: 600 mappings are unmapped beside a sibling that unmaps");
     TEST_EXPECT_EQ(asleep, 4u, "which gets a turn at each of four looks");
-    TEST_ASSERT(finished, "and the fork gives back what it took at the last");
-    TEST_ASSERT(cleared == 0 && read < 600u * 16u, "the tables have no leaf, and nobody reads them for one");
+    TEST_ASSERT(finished, "and the long unmap gives back what it took at the last");
 }
 
 // What the hold after the last pause reads and gives back, for `gibs` GiB with a touched
-// page at the end of each and untouched memory between: the page is lent, or shared
-// anonymous, so its leaf stays for that hold.
+// page at the end of each and untouched memory between: the page is lent, so its table stays
+// for that hold.
 static u64 g_ll_reads, g_ll_read_in_hold;
 static u32 g_ll_tables, g_ll_tables_in_hold;
 static void ll_reads_beside(struct AddrSpace *as, u64 at) {
@@ -1742,7 +1782,7 @@ static bool ll_map_counting_file(struct Proc *p, u64 va) {
     g_ll_tables_at_close = ~0u;
     return ok;
 }
-static const char *ll_sparse(struct Proc *p, bool lent, bool fork) {
+static const char *ll_sparse(struct Proc *p) {
     const u64 gib = 1ull << 30;
     const u32 gibs = 300;
     const u32 tables = p->as->pgtable_pages;
@@ -1754,14 +1794,11 @@ static const char *ll_sparse(struct Proc *p, bool lent, bool fork) {
         const u64 at = (u64)va + i * gib, last = at + gib - PAGE_SIZE;
         const u64 free = i ? at : at + PAGE_SIZE;                   // past the file
         struct Burrow *between = burrow_create_anon_lazy(last - free);
-        struct Burrow *own = lent ? NULL : burrow_create_anon_shared(PAGE_SIZE, p->as, true);
         spin_lock(&p->as->lock);
         ok = between && burrow_map(p, between, free, last - free, VMA_PROT_RW) == 0 &&
-             (lent ? burrow_share_into(p, server, last, VMA_PROT_RW) == 0
-                   : own && burrow_map(p, own, last, PAGE_SIZE, VMA_PROT_RW) == 0);
+             burrow_share_into(p, server, last, VMA_PROT_RW) == 0;
         spin_unlock(&p->as->lock);
         burrow_unref(between);
-        burrow_unref(own);
         ok = ok && ll_touch(p, last, 1, PAGE_SIZE);
     }
     g_ll_pauses = 0;
@@ -1769,13 +1806,8 @@ static const char *ll_sparse(struct Proc *p, bool lent, bool fork) {
     s64 rc = -1;
     if (ok) {
         burrow_piece_pause_hook_for_test(ll_reads_beside);
-        rc = fork ? ll_fork(p, 0, 0) : burrow_detach_range(p, (u64)va, gibs * gib);
+        rc = burrow_detach_range(p, (u64)va, gibs * gib);
         burrow_piece_pause_hook_for_test(NULL);
-    }
-    if (fork) {                                                     // the hold is the last of it
-        g_ll_read_in_hold = mmu_uninstall_pte_calls() - g_ll_reads;
-        if (rc == 0) addrspace_unref(g_ll_child);
-        if (ok) (void)burrow_detach_range(p, (u64)va, gibs * gib);
     }
     burrow_unref(server);
     if (!ok || rc != 0 || g_ll_pauses == 0)           return "fixture: a page touched in each of 300 GiB";
@@ -1791,26 +1823,29 @@ static const char *ll_sparse(struct Proc *p, bool lent, bool fork) {
 void test_long_loops_hold_reads_lines(void) {
     struct Proc *p = proc_alloc();
     TEST_ASSERT(p != NULL, "proc_alloc");
-    const char *of_fork = ll_sparse(p, false, true), *of_unmap = of_fork ? NULL : ll_sparse(p, true, false);
+    const char *err = ll_sparse(p);
     ll_space_free(p);
-    TEST_ASSERT(of_fork == NULL, of_fork);
-    TEST_ASSERT(of_unmap == NULL, of_unmap);
+    TEST_ASSERT(err == NULL, err);
 }
 
-// Mappings that hold nothing are passed over, and that is work too.
-void test_long_loops_fork_passes_mappings(void) {
+// Mappings that hold nothing are copied too, and the walk at the end goes over them again.
+static void ll_count_a_piece(struct AddrSpace *as) { (void)as; g_ll_pauses++; }
+void test_long_loops_fork_of_many_mappings(void) {
     struct Proc *p = proc_alloc();
     TEST_ASSERT(p != NULL, "proc_alloc");
     const u64 va = ll_many(p, 600);
-    g_ll_nasleep = g_ll_asleep_max = g_ll_pauses = 0;       // a sibling that only counts
-    burrow_piece_pause_hook_for_test(ll_sleep_beside);
+    g_ll_pauses = 0;
+    addrspace_copy_hook_for_test(ll_count_a_piece);
     s64 rc = va ? ll_fork(p, 0, 0) : -1;
-    burrow_piece_pause_hook_for_test(NULL);
-    const u32 pauses = g_ll_pauses;
+    addrspace_copy_hook_for_test(NULL);
+    const u32 pauses = g_ll_pauses, maps = rc == 0 ? g_ll_child->vma_count : 0;
+    bool flagged = rc == 0;
+    for (u32 i = 0; i < 600; i++) flagged = flagged && (vma_lookup(p, va + i * PAGE_SIZE)->flags & VMA_FLAG_COW);
     if (rc == 0) addrspace_unref(g_ll_child);
     ll_space_free(p);
     TEST_ASSERT(va && rc == 0, "fixture: 600 mappings that nobody touched are forked");
-    TEST_EXPECT_EQ(pauses, 2u, "256 of them are as long as 256 leaves");
+    TEST_EXPECT_EQ(pauses, 4u, "600 to copy and 600 to flag are five pieces");
+    TEST_ASSERT(maps == 600 && flagged, "the child has them all, and each is copy-on-write");
 }
 
 // Images go from the cache in one call, and one of a page does not offer the CPU itself.
@@ -1866,28 +1901,24 @@ void test_long_loops_images_let_go(void) {
     TEST_EXPECT_EQ(image_cache_live_count_for_test(), live, "all of them went");
 }
 
-// A fork that looks again, for something was taken while its leaves went, pays for the
+// An unmap that looks again, for something was taken while its leaves went, pays for the
 // leaves that are there and not for the pages: here none, so no other can come between.
-void test_long_loops_fork_looks_again(void) {
+void test_long_loops_unmap_looks_again(void) {
     struct Proc *p = proc_alloc();
     TEST_ASSERT(p != NULL, "proc_alloc");
     s64 va = sys_burrow_attach_lazy_for_proc(p, 1600 * PAGE_SIZE);
     bool ok = va > 0 && ll_touch(p, (u64)va, 1600, PAGE_SIZE) && ll_asleep_make(p, 2, 600);
     burrow_piece_pause_hook_for_test(ll_sleep_beside);
-    s64 rc = ok ? ll_fork(p, 0, 0) : -1;
+    s64 rc = ok ? burrow_detach_range(p, (u64)va, 1600 * PAGE_SIZE) : -1;
     burrow_piece_pause_hook_for_test(NULL);
     const u32 pauses = g_ll_pauses, asleep = g_ll_nasleep;
-    const bool finished = !g_ll_asleep[0].leaving;
+    const bool finished = !g_ll_asleep[0].leaving, gone = !vma_lookup(p, (u64)va);
     for (u32 i = 0; i < asleep; i++) burrow_gone_end(p->as, &g_ll_asleep[i]);
-    struct Vma *cv = rc == 0 ? vma_lookup_in(g_ll_child, (u64)va) : NULL;
-    const u32 copied = cv && cv->burrow ? burrow_lazy_resident_count(cv->burrow) : 0;
-    if (rc == 0) addrspace_unref(g_ll_child);
     ll_space_free(p);
-    TEST_ASSERT(ok && rc == 0 && g_ll_clean && asleep > 0, "fixture: an unmap of 600 pages sleeps while 2800 are forked");
-    TEST_ASSERT(finished, "the fork gives back what that had taken");
-    TEST_ASSERT(pauses <= 2800u / SCHED_LOOP_STRIDE, "and goes through its leaves once");
+    TEST_ASSERT(ok && rc == 0 && gone && g_ll_clean && asleep > 0, "fixture: an unmap of 600 pages sleeps while 1600 are unmapped");
+    TEST_ASSERT(finished, "the longer unmap gives back what that had taken");
+    TEST_ASSERT(pauses <= 1600u / SCHED_LOOP_STRIDE, "and goes through its leaves once");
     TEST_EXPECT_EQ(asleep, 1u, "so nothing else is taken meanwhile");
-    TEST_EXPECT_EQ(copied, 1600u, "and the child has every page");
 }
 
 static bool g_ll_close_served, g_ll_close_body;

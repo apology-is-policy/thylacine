@@ -396,8 +396,8 @@ struct vma_gone {
 // ReleaseLeft), and two calls have to know of it:
 //   - the anonymous merge, which would map the slots of a page that is leaving, extends no
 //     Burrow that has more mappings than the list shows (burrow_lazy_extend);
-//   - a fork copies whole Burrows, so it finishes what is leaving first
-//     (burrow_fork_ahead).
+//   - a fork's copy stands on a list that does not change, so nothing leaves while it runs
+//     (burrow_leaving_finish).
 // With no struct for a part, that part is released in the hold. A device window never
 // leaves: its claim is free when the unmap returns. Its leaves go in the hold, and past
 // GONE_TABLES the tables they empty after it.

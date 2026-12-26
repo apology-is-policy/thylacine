@@ -12,7 +12,7 @@
 // decides final destruction, after the owner has completed mapping drain.
 
 #include <thylacine/addrspace.h>
-#include <thylacine/burrow.h>    // L-4b: burrow_clone_cow + the type dispatch
+#include <thylacine/burrow.h>    // L-4b: the clone of a Burrow + the type dispatch
 #include <thylacine/extinction.h>
 #include <thylacine/notes.h>     // thread_die_pending
 #include <thylacine/page.h>
@@ -371,23 +371,105 @@ static void copy_end(struct AddrSpace *as) {
 // becomes, and why the parent is modified too).
 // =============================================================================
 
-// Does this VMA participate in COW? The two passes below must agree EXACTLY on
-// this -- pass 1 clones and flags the child, pass 2 flags the parent and drops its
-// writable PTEs -- so the test is written once. A guard VMA has no Burrow and is
-// excluded by the first term.
+// Does this VMA participate in COW? The copy and its last walk must agree on it. A guard
+// VMA has no Burrow and is excluded by the first term.
 static bool vma_is_cow(const struct Vma *v) {
     return !(v->flags & VMA_FLAG_PRIVATE_RING) &&
            v->burrow && v->burrow->type == BURROW_TYPE_ANON_LAZY;
 }
 
+// A copy that runs, in the thread whose fork it is.
+struct copy {
+    struct AddrSpace *src, *dst;
+    bool              exempt;
+    u32               left;     // mappings and pages this hold of src->lock may still take
+    struct Vma       *tail;     // the child's last mapping: the source's are taken in ascending
+                                // order, so each counterpart goes after it, and no insert walks
+};
+
+#ifdef KERNEL_TESTS
+static void (*copy_hook)(struct AddrSpace *src);
+void addrspace_copy_hook_for_test(void (*hook)(struct AddrSpace *src)) {
+    __atomic_store_n(&copy_hook, hook, __ATOMIC_RELEASE);
+}
+static void copy_gap(struct AddrSpace *src) {
+    void (*hook)(struct AddrSpace *) = __atomic_load_n(&copy_hook, __ATOMIC_ACQUIRE);
+    if (hook) hook(src);
+}
+#else
+static inline void copy_gap(struct AddrSpace *src) { (void)src; }
+#endif
+
+// Room for one thing more, in this hold or in the next. In between the lock and the CPU are
+// free, and the source's list stays as it is, so a walk of it goes on where it was. False: the
+// thread is to die. The lock is held either way.
+static bool copy_room(struct copy *c) {
+    if (c->left) return true;
+    spin_unlock(&c->src->lock);
+    copy_gap(c->src);
+    const bool dies = sched_loop_pause(SCHED_LOOP_STRIDE - 1u);
+    spin_lock(&c->src->lock);
+    c->left = SCHED_LOOP_STRIDE;
+    return !dies;
+}
+
+static void copy_took(struct copy *c, u32 n) { c->left -= n < c->left ? n : c->left; }
+
+// Whatever the child was charged goes with the space when the fork fails.
+static bool clone_charge(struct copy *c, u32 pages) {
+    spin_lock(&c->dst->lock);
+    const bool ok = addrspace_charge_pages(c->dst, pages, c->exempt);
+    spin_unlock(&c->dst->lock);
+    return ok;
+}
+
+// The child's next mapping. NULL is one that could not be made.
+static bool clone_put(struct copy *c, struct Vma *nv) {
+    if (!nv) return false;
+    if (vma_insert_after_in(c->dst, c->exempt, nv, c->tail) != 0) {
+        vma_free(nv);                   // symmetric: releases the mapping ref
+        return false;
+    }
+    c->tail = nv;
+    return true;
+}
+
+// B-1a: ONE clone per SOURCE BURROW, not per VMA. A protect (or a D-3b window) splits a lazy
+// mapping into pieces that all name one Burrow, and a clone per piece that copied the whole of
+// it would leave the child holding k shares of every page while being one holder: the count
+// lies from the fork onwards (cow.tla::BUGGY_CLONE_PER_PIECE). The first piece makes the clone,
+// empty, and parks it on the source's cursor; each piece maps it, and shares into it the pages
+// of its own addresses. The last walk takes the cursors away.
+//
+// The child is charged what it can refund (pagemap_take uncharges the nodes it empties): the
+// pages, which it maps too -- the Linux RSS reading, see the header -- PLUS the nodes that
+// index them (audit F5). The pool pays for the nodes alone, as they are allocated.
+static bool clone_lazy(struct copy *c, struct Vma *v) {
+    struct Burrow *b = v->burrow;
+    const bool first = !b->clone_cursor;
+    if (first && !(b->clone_cursor = burrow_clone_empty(b))) return false;
+
+    struct Vma *nv = vma_alloc_clone(v, b->clone_cursor);
+    if (nv) nv->flags = VMA_FLAG_COW | (v->flags & VMA_FLAG_MAX_MASK);
+    const bool put = clone_put(c, nv);
+    if (first) burrow_unref(b->clone_cursor);       // the mapping keeps it
+    if (first && !put) b->clone_cursor = NULL;      // and without one it is gone
+    if (!put) return false;
+
+    for (u64 at = v->vaddr_start; at < v->vaddr_end; ) {
+        if (!copy_room(c)) return false;
+        const int got = burrow_clone_some(c->src, v, b->clone_cursor, at, c->left, c->exempt, &at);
+        if (got < 0) return false;
+        if (got && !clone_charge(c, (u32)got)) return false;    // over cap: the fork fails, not the break
+        copy_took(c, (u32)got);
+    }
+    return true;
+}
+
 // Build the child's counterpart of one parent VMA. Returns false on any failure;
 // the caller then discards the whole partially-built child, so nothing here needs
 // to unwind anything except what it allocated and has not yet handed over.
-// *tail is the child's last mapping: the parent's list is walked in ascending
-// order, so each counterpart goes after it, and the build is linear in the
-// parent's mappings rather than an insert walk from the head for each.
-static bool clone_one_vma(struct AddrSpace *dst, bool exempt,
-                          struct Vma *src_vma, struct Vma **tail) {
+static bool clone_one_vma(struct copy *c, struct Vma *src_vma) {
     // Private kernel ring pages can submit operations, so a child must never
     // inherit them, even as read-only aliases or after protect/split. Ordinary
     // registered user-buffer VMAs are NOT tagged and retain their existing
@@ -396,13 +478,8 @@ static bool clone_one_vma(struct AddrSpace *dst, bool exempt,
     // A guard VMA (no Burrow, prot 0) is pure reserved address space. It must be
     // reproduced or the child silently loses its stack guard page -- an overflow
     // would then corrupt the VMA below instead of faulting.
-    if (!src_vma->burrow) {
-        struct Vma *g = vma_alloc_guard(src_vma->vaddr_start, src_vma->vaddr_end);
-        if (!g) return false;
-        if (vma_insert_after_in(dst, exempt, g, *tail) != 0) { vma_free(g); return false; }
-        *tail = g;
-        return true;
-    }
+    if (!src_vma->burrow)
+        return clone_put(c, vma_alloc_guard(src_vma->vaddr_start, src_vma->vaddr_end));
 
     // Another Proc's memory mapped in here (G-2). Its budget is charged to THIS
     // address space, and a second mapping would need a second charge against a
@@ -410,32 +487,12 @@ static bool clone_one_vma(struct AddrSpace *dst, bool exempt,
     if (src_vma->flags & VMA_FLAG_SHARED_IN) return false;
 
     struct Burrow *backing = src_vma->burrow;
-    struct Burrow *minted  = NULL;      // a clone we own until the mapping ref lands
     u32            flags   = 0;
     u32            whole   = 0;         // pages of a shared block the child holds too
 
     switch (backing->type) {
     case BURROW_TYPE_ANON_LAZY:
-        // B-1a: ONE clone per SOURCE BURROW, not per VMA. A protect (or a D-3b
-        // window) splits a lazy mapping into pieces that all name one Burrow,
-        // and a clone walks the WHOLE source, taking a share on every resident
-        // page -- so a clone per piece would leave the child holding k shares
-        // of every page while being one holder: the count lies from the fork
-        // onwards (cow.tla::BUGGY_CLONE_PER_PIECE). The first piece mints and
-        // parks its clone on the source's cursor; later pieces map that clone,
-        // taking only a mapping ref and charging nothing (the resident charge
-        // below rides the mint). The cursors are cleared before src->lock is
-        // dropped, whatever the outcome.
-        if (backing->clone_cursor) {
-            backing = backing->clone_cursor;
-        } else {
-            minted = burrow_clone_cow(backing, exempt);
-            if (!minted) return false;
-            backing->clone_cursor = minted;
-            backing = minted;
-        }
-        flags = VMA_FLAG_COW;
-        break;
+        return clone_lazy(c, src_vma);
     case BURROW_TYPE_FILE:
         // Shared, not cloned -- see the header. A writable FILE VMA cannot exist
         // (REVENANT's dispatch gate admits only non-writable segments, and a FILE
@@ -492,56 +549,11 @@ static bool clone_one_vma(struct AddrSpace *dst, bool exempt,
         return false;
     }
 
-    struct Vma *nv = vma_alloc_clone(src_vma, backing);
-    if (!nv) {
-        // The SOURCE's cursor, not `backing`'s: `backing` was rebound to the
-        // clone above, so clearing through it wrote the clone's own (already
-        // NULL) slot and left the source naming a Burrow the unref frees. The
-        // sweep in addrspace_clone masked it (audit F3).
-        if (minted) { src_vma->burrow->clone_cursor = NULL; burrow_unref(minted); }
-        return false;
-    }
     // The child's mapping inherits the parent's CEILING (vma_alloc set it to the
-    // current prot, which may be lower after a protect), plus the COW routing or what the
-    // child paid.
-    nv->flags = flags | (src_vma->flags & VMA_FLAG_MAX_MASK);
-    if (vma_insert_after_in(dst, exempt, nv, *tail) != 0) {
-        vma_free(nv);                   // symmetric: releases the mapping ref
-        if (minted) { src_vma->burrow->clone_cursor = NULL; burrow_unref(minted); }
-        return false;
-    }
-    *tail = nv;
-
-    if (whole) {
-        spin_lock(&dst->lock);
-        bool charged = addrspace_charge_pages(dst, whole, exempt);
-        spin_unlock(&dst->lock);
-        if (!charged) return false;     // the count goes with the space
-    }
-
-    if (minted) {
-        // The child maps these pages too, so it counts them too (the Linux RSS
-        // reading -- see the header on why over-counting here is the safe
-        // direction), and it holds a MIRROR of the node pages that index them,
-        // which its own takes will refund (pagemap_take uncharges the nodes it
-        // empties) -- so the charge is the footprint, pages PLUS nodes, or the
-        // child later refunds what it never paid and its count walks below the
-        // truth. The pool is not charged here: it is physical, the mirror's
-        // node pages paid it as they were allocated, and the shared data pages
-        // it already counts once (audit F5: a fork costs the pool only its
-        // nodes). Read BEFORE dropping the construction handle, purely so the
-        // two operations cannot be reordered by a later edit into a read of a
-        // Burrow whose only remaining ref is the mapping.
-        u32 footprint = burrow_lazy_footprint(minted);
-        burrow_unref(minted);           // handle_count -> 0; the mapping keeps it
-        if (footprint > 0) {
-            spin_lock(&dst->lock);
-            bool charged = addrspace_charge_pages(dst, footprint, exempt);
-            spin_unlock(&dst->lock);
-            if (!charged) return false; // over cap -> the fork fails, not the break
-        }
-    }
-    return true;
+    // current prot, which may be lower after a protect), plus what the child pays for.
+    struct Vma *nv = vma_alloc_clone(src_vma, backing);
+    if (nv) nv->flags = flags | (src_vma->flags & VMA_FLAG_MAX_MASK);
+    return clone_put(c, nv) && (!whole || clone_charge(c, whole));
 }
 
 struct AddrSpace *addrspace_clone(struct AddrSpace *src, bool exempt) {
@@ -554,58 +566,24 @@ struct AddrSpace *addrspace_clone(struct AddrSpace *src, bool exempt) {
     struct AddrSpace *dst = addrspace_alloc(src->page_budget);
     if (!dst) return NULL;
 
-    // src->lock across all three phases: a peer thread of the forking Proc can be
-    // in userland_demand_page right now, and it holds exactly this lock.
-    // It is let go only before phase 1, while the long part of that goes in pieces.
+    // The source stands still from here to copy_end, though its lock is let go between
+    // pieces: no other thread changes its mappings, or puts a leaf in.
     if (!copy_begin(src)) {
         addrspace_unref(dst);
         return NULL;
     }
 
-    // PHASE 1 -- drop the parent's own installed PTEs for every COW range, BEFORE
-    // anything is shared. They are WRITABLE (the VMA is), so leaving one in place
-    // while the child holds a share of the page behind it would let the parent
-    // write into the child's memory: the I-44 violation.
-    //
-    // THE ORDER IS THE WHOLE SAFETY ARGUMENT, and holding src->lock is not a
-    // substitute for it (#134). The lock only reaches a peer that FAULTS. A peer
-    // holding an already-installed writable PTE stores in hardware -- no fault, no
-    // kernel entry, no lock -- so with the uninstall AFTER the snapshot there is a
-    // window, lasting the rest of the clone, in which the child already holds a
-    // share of a page the parent can still write, silently. Uninstalling first
-    // closes it by construction: once the PTE is gone the peer MUST fault, and
-    // faulting needs this lock. Zero window, and it is Linux's own structure (it
-    // write-protects each PTE under the PTL it copies it under).
-    //
-    // The flag is deliberately NOT set here -- see phase 3.
-    //
-    // Uninstalling rather than write-protecting costs one extra fault per page and
-    // needs no new MMU primitive. The clear issues the TLBI per page, so a peer
-    // already running on another CPU cannot keep using a cached writable
-    // translation either. It allocates nothing and cannot fail, which is what
-    // lets it run ahead of the decision to commit. The KEEP-TABLES form (B-1a'
-    // audit F9): the parent re-faults every leaf cleared here, so its tables stay
-    // linked -- empty, still charged -- for the re-installs to find; reclaiming
-    // them made every break of a forked page free and rebuild the whole path
-    // (Linux keeps the parent's tables across fork as well).
-    for (struct Vma *v = src->vmas; v; v = v->next) {
-        if (!vma_is_cow(v)) continue;
-        mmu_uninstall_user_range_keep_tables(src, v->vaddr_start, v->vaddr_end);
-    }
-
-    // PHASE 2 -- build the child. The only phase that can fail.
+    // A piece takes the parent's leaves of its pages out and shares those pages into the
+    // child, in one hold (burrow_clone_some). The leaves are WRITABLE, and a peer thread
+    // stores through one in hardware: no fault, no kernel entry, no lock (#134). So one that
+    // stayed would let the parent write into the child's memory after the fork, the I-44
+    // violation. Until its leaf goes such a store lands in the page the child is about to
+    // have; after that the peer faults, and waits for the copy's end.
+    struct copy c = { src, dst, exempt, SCHED_LOOP_STRIDE, NULL };
     bool ok = true;
-    struct Vma *tail = NULL;
-    for (struct Vma *v = src->vmas; v && ok; v = v->next)
-        ok = clone_one_vma(dst, exempt, v, &tail);
-
-    // B-1a: retire the per-Burrow dedupe cursors clone_one_vma parked, on every
-    // outcome, while src->lock still excludes the next clone of this space. A
-    // cursor that outlived the clone would name a Burrow the failed child's
-    // drain may already have freed. So would the twin of a stake.
-    for (struct Vma *v = src->vmas; v; v = v->next) {
-        if (vma_is_cow(v)) v->burrow->clone_cursor = NULL;
-        vma_clone_done(v);
+    for (struct Vma *v = src->vmas; v && ok; v = v->next) {
+        ok = copy_room(&c) && clone_one_vma(&c, v);
+        copy_took(&c, 1);
     }
 
     // Vote 122 (I-39; DEBUG-FS-DESIGN 3.4): a child that maps shared anonymous
@@ -625,15 +603,19 @@ struct AddrSpace *addrspace_clone(struct AddrSpace *src, bool exempt) {
         else   ok = false;          // OOM: the fork fails whole
     }
 
-    // PHASE 3 -- flag the parent, on success only, so a FAILED fork leaves it
-    // semantically intact: unflagged, so the faults phase 1 just cost it install
-    // WRITABLE exactly as before, and it never learns a fork was attempted. (That
-    // is why the flag could not join phase 1 despite both touching the parent: the
-    // uninstall is recoverable by re-faulting, the flag is not -- VMA_FLAG_COW is
-    // never cleared.)
-    if (ok) {
-        for (struct Vma *v = src->vmas; v; v = v->next)
-            if (vma_is_cow(v)) v->flags |= VMA_FLAG_COW;
+    // The last walk, which a thread that is to die makes as well. It retires what the copy
+    // parked in the source, the per-Burrow cursors and the twins of the stakes, whatever the
+    // outcome: either would name what a failed child's drain frees. And on success it routes
+    // the parent's writes to the break. A failed fork flags nothing, for VMA_FLAG_COW is never
+    // cleared; and nobody can miss a flag before this, for a fault waits until copy_end.
+    for (struct Vma *v = src->vmas; v; v = v->next) {
+        (void)copy_room(&c);
+        if (vma_is_cow(v)) {
+            v->burrow->clone_cursor = NULL;
+            if (ok) v->flags |= VMA_FLAG_COW;
+        }
+        vma_clone_done(v);
+        copy_took(&c, 1);
     }
 
     copy_end(src);

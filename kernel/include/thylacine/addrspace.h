@@ -407,7 +407,7 @@ void addrspace_destroy(struct AddrSpace *as);
 //
 // WHAT EACH VMA BECOMES
 //
-//   BURROW_TYPE_ANON_LAZY  the Burrow is CLONED (burrow_clone_cow) and BOTH VMAs
+//   BURROW_TYPE_ANON_LAZY  the Burrow is CLONED (burrow_clone_empty) and BOTH VMAs
 //                          are flagged VMA_FLAG_COW. Read-only lazy VMAs are
 //                          cloned too rather than shared: a write can never reach
 //                          them, so sharing would be safe, but cloning keeps the
@@ -459,9 +459,11 @@ void addrspace_destroy(struct AddrSpace *as);
 // PTE into a page the child now shares -- silent cross-address-space corruption,
 // the I-44 violation this whole arc exists to prevent.
 //
-// LOCKING: takes src->lock across the entire walk -- a peer thread of the forking
-// Proc may be faulting, and the write-protect pass plus the share must not
-// interleave with it.
+// LOCKING: takes src->lock, and lets it go after every SCHED_LOOP_STRIDE mappings and
+// pages. The source stands still meanwhile (addrspace_lock_change): a peer thread that
+// faults, or would change the mappings, sleeps until the copy has ended. So the child has
+// the parent's memory as it was at one instant, the end of the copy. The thread sleeps
+// first, if need be, until nothing of the source's is leaving and nobody holds copies off.
 //
 // The CHILD's counters are guarded by UNREACHABILITY, not by its lock (L-7 F3
 // corrected this paragraph, which used to claim vma_insert_in took dst->lock --
@@ -486,6 +488,11 @@ void addrspace_destroy(struct AddrSpace *as);
 // fork and the break, in the safe direction: the fork fails up front rather than
 // the break OOMing later, when there is nowhere good to put the failure.
 struct AddrSpace *addrspace_clone(struct AddrSpace *src, bool exempt);
+
+#ifdef KERNEL_TESTS
+// Called between two pieces of a copy, with no lock held. NULL takes it out.
+void addrspace_copy_hook_for_test(void (*hook)(struct AddrSpace *src));
+#endif // KERNEL_TESTS
 
 // Total lifetime references, including kernel pins. 0 for NULL. Diagnostic
 // only: process-sharing and device-quiescence predicates use owner_count.
