@@ -286,8 +286,8 @@ static long cap_redeem_grant_locked(struct Proc *writer, caps_t cap_mask) {
     caps_t to_or = g->cap_mask;
     cap_grant_clear(g);
 
-    // The capability lands on the WRITER's Proc. Atomic: p->caps has writers and
-    // readers that do not hold this lock.
+    // The capability lands on the WRITER's Proc. Atomic: the syscall gates read
+    // p->caps without this lock.
     __atomic_fetch_or(&writer->caps, to_or, __ATOMIC_ACQ_REL);
     return (long)CAP_USE_WRITE_LEN;
 }

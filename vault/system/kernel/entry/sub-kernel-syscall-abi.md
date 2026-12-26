@@ -571,8 +571,8 @@ file. `SYS_POLL` admits `nfds` 0. libt and libthyla-rs have `t_note_dispose` and
 direct child of the connection's peer, for the service's poster only. `console` is the child's mark now, where
 `SYS_SRV_PEER` gives the peer's at the mint. It answers errnos where `SYS_SRV_PEER` answers -1: EBADF, EINVAL
 (0, or a pid past 0x7FFFFFFF: never cut), ESRCH (one answer for nobody's pid, another's child, a dead one and a
-peer that is gone), EFAULT; and EPERM before all of them for a caller without `CAP_GRANT_CLEARANCE`, because a
-child, unlike a peer, did not show itself to the service. libthyla-rs has `t_srv_peer_child`; libt mirrors neither
+peer that is gone), EFAULT; and EACCES before all but a range that cannot be the caller's memory, for a caller
+without `CAP_GRANT_CLEARANCE`, because a child, unlike a peer, did not show itself to the service. libthyla-rs has `t_srv_peer_child`; libt mirrors neither
 call. `SYS__NATIVE_TOP` is 148 and `VIV_NATIVE_CEILING` 147.
 
 **One transfer over several buffers (2026-12-25, operator vote 225).** `SYS_VECTOR_IO` = 146:

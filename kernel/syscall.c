@@ -13322,7 +13322,7 @@ s64 sys_srv_peer_child_for_proc(struct Proc *p, hidx_t conn_h, u64 child_pid,
                                 struct srv_peer_info *out) {
     if (!p || !out)                                return -T_E_INVAL;
     if (!(__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & (caps_t)CAP_GRANT_CLEARANCE))
-        return -T_E_PERM;
+        return -T_E_ACCES;
     if (child_pid == 0 || child_pid > 0x7FFFFFFFu) return -T_E_INVAL;
 
     u64  peer_stripes = 0;
@@ -13400,7 +13400,8 @@ static s64 sys_seat_import_handler(u64 conn, u64 share_id) {
 }
 
 // One record of a peer into the caller's memory: 0, or -1 with nothing left of it.
-static int srv_peer_info_store(u64 out_va, const struct srv_peer_info *info) {
+VISIBLE_IF_KERNEL_TESTS
+int srv_peer_info_store(u64 out_va, const struct srv_peer_info *info) {
     // Store the struct per-byte with fault fixup (the sys_wait_pid_handler
     // pattern). On a partial-write fault, scrub the bytes already written
     // so userspace can never read a torn peer identity, then fail.
@@ -13550,7 +13551,8 @@ static s64 sys_account_handler(u64 handle_raw, u64 op, u64 rec_va, u64 rec_size)
 //
 // Both syscalls return 0 on success (a synthetic "wrote frame" ack; we
 // don't echo the byte count since this is a syscall, not an fd write)
-// and -1 on any gate fail / bad args / table full / no pending grant.
+// and -1 on any gate fail / bad args / no living Proc with the stripes / no
+// pending grant.
 // =============================================================================
 
 static s64 sys_cap_grant_handler(u64 cap_mask, u64 target_stripes) {

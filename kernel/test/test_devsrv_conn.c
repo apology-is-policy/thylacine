@@ -51,7 +51,10 @@
 //
 //   devsrv.srv_peer_child, devsrv.srv_peer_child_gate
 //     SYS_SRV_PEER_CHILD: the peer's living direct child and nobody else, for
-//     the poster only.
+//     the poster only, on the accepted end only.
+//
+//   devsrv.srv_peer_record_whole
+//     Either call's record reaches the caller whole, or nothing of it does.
 //
 //   devsrv.srv_peer_gate
 //     Only the service poster may query a connection's peer — a non-poster,
@@ -91,6 +94,7 @@
 #include <thylacine/weft.h>
 #include <thylacine/devctl.h>
 
+#include "../../arch/arm64/uaccess.h"
 #include "../../mm/phys.h"             // the user pool
 #include "../../mm/slub.h"             // kzalloc (the kernel-attach write buffer)
 
@@ -1617,6 +1621,7 @@ void test_devsrv_srv_peer_gate(void) {
 // ---------------------------------------------------------------------------
 // devsrv.srv_peer_child — the peer's living direct child, and nobody else.
 // devsrv.srv_peer_child_gate — for the service's poster only, arguments whole.
+// devsrv.srv_peer_record_whole — the store of either call's record.
 // ---------------------------------------------------------------------------
 
 #define CHILD_CHECK(cond, text) do { if (!(cond)) { why = (text); goto out; } } while (0)
@@ -1682,6 +1687,14 @@ void test_devsrv_srv_peer_child(void) {
     proc_mark_console_attached(f.child);
     CHILD_CHECK(sys_srv_peer_child_for_proc(f.service, conn, (u64)f.child->pid, &info) == 0 &&
                 info.console == 1u, "and one with it: read now, not at the mint");
+    proc_test_clear_console_renderer();
+    CHILD_CHECK(proc_set_console_renderer(f.peer) == 0 &&
+                sys_srv_peer_child_for_proc(f.service, conn, (u64)f.child->pid, &info) == 0 &&
+                info.flags == 0u, "the peer's role is not the child's");
+    proc_test_clear_console_renderer();
+    CHILD_CHECK(proc_set_console_renderer(f.child) == 0 &&
+                sys_srv_peer_child_for_proc(f.service, conn, (u64)f.child->pid, &info) == 0 &&
+                info.flags == (u32)SRV_PEER_FLAG_CONSOLE_RENDERER, "the child's own is");
 
     // One answer for everybody who is not the peer's own living child, and no word of
     // whether there is such a process.
@@ -1706,6 +1719,7 @@ void test_devsrv_srv_peer_child(void) {
     CHILD_CHECK(dead == -T_E_SRCH, "a peer that is gone has no child to ask for");
     CHILD_CHECK(info.stripes == 0x5A5Au, "a refusal leaves the record alone");
 out:
+    proc_test_clear_console_renderer();
     family_down(&f);
     TEST_ASSERT(why == NULL, why);
 }
@@ -1715,7 +1729,7 @@ void test_devsrv_srv_peer_child_gate(void) {
     const char *why = NULL;
     struct srv_peer_info info = {0};
     struct Spoor *endpoint = NULL;
-    hidx_t shared = -1;
+    hidx_t shared = -1, own = -1;
     CHILD_CHECK(family_up(&f), "the service, its connection and the family stand");
     hidx_t conn = (hidx_t)f.conn;
     u64 pid = (u64)f.child->pid;
@@ -1726,7 +1740,7 @@ void test_devsrv_srv_peer_child_gate(void) {
     f.service->caps |= CAP_GRANT_CLEARANCE;
     f.sibling->caps |= CAP_GRANT_CLEARANCE;
     f.peer->caps |= CAP_GRANT_CLEARANCE;
-    CHILD_CHECK(without == -T_E_PERM, "the poster of a service that makes out no clearances");
+    CHILD_CHECK(without == -T_E_ACCES, "the poster of a service that makes out no clearances");
     CHILD_CHECK(sys_srv_peer_child_for_proc(f.sibling, conn, pid, &info) == -T_E_BADF,
         "a process without the connection asks nothing");
     struct Handle eh;
@@ -1741,6 +1755,14 @@ void test_devsrv_srv_peer_child_gate(void) {
         "one that holds the connection and did not post the service");
     CHILD_CHECK(sys_srv_peer_child_for_proc(f.peer, 0, pid, &info) == -T_E_BADF,
         "the peer asks nothing on its own end");
+    // The poster on the client's end of a connection it made to itself: the one caller
+    // that the comparison with the poster lets through.
+    struct Spoor *cs = connect_byte(f.service, "corvus");
+    own = cs ? handle_alloc(f.service, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, cs) : -1;
+    CHILD_CHECK(own >= 0, "the service is a client of its own");
+    CHILD_CHECK(sys_srv_peer_child_for_proc(f.service, own, pid, &info) == -T_E_BADF,
+        "it asks of a child on the accepted end only");
+    CHILD_CHECK(sys_srv_peer_for_proc(f.service, own, &info) == -1, "and of a peer");
     CHILD_CHECK(sys_srv_peer_child_for_proc(f.service, conn, 0, &info) == -T_E_INVAL, "pid 0");
     CHILD_CHECK(sys_srv_peer_child_for_proc(f.service, conn, 0x80000000u, &info) == -T_E_INVAL,
         "a pid that would be negative");
@@ -1753,8 +1775,51 @@ void test_devsrv_srv_peer_child_gate(void) {
         "and the poster is answered, on the same connection");
 out:
     if (shared >= 0) handle_close(f.sibling, shared);
+    if (own >= 0) handle_close(f.service, own);
     family_down(&f);
     TEST_ASSERT(why == NULL, why);
+}
+
+// The last bytes of the page that the record is to go into, and how much of it fits.
+#define RECORD_FITS  20u
+static struct {
+    u64  va;
+    bool there, stored, same, scrubbed;
+    int  cut;
+} g_rec;
+
+static long record_legs(void *arg) {
+    (void)arg;
+    struct srv_peer_info info;
+    u8 got[sizeof(info)];
+    for (size_t i = 0; i < sizeof(info); i++) ((u8 *)&info)[i] = (u8)(0xA0u + i);
+    g_rec.there  = test_user_pages_in(g_rec.va, PAGE_SIZE);
+    g_rec.stored = srv_peer_info_store(g_rec.va, &info) == 0 &&
+                   uaccess_copy_in(got, g_rec.va, sizeof(got)) == 0;
+    g_rec.same = true;
+    for (size_t i = 0; i < sizeof(got); i++) g_rec.same &= got[i] == (u8)(0xA0u + i);
+
+    const u64 at = g_rec.va + PAGE_SIZE - RECORD_FITS;
+    for (u32 i = 0; i < RECORD_FITS; i++) got[i] = 0x77;
+    g_rec.there &= uaccess_copy_out(at, got, RECORD_FITS) == 0;
+    g_rec.cut    = srv_peer_info_store(at, &info);
+    g_rec.there &= uaccess_copy_in(got, at, RECORD_FITS) == 0;
+    g_rec.scrubbed = true;
+    for (u32 i = 0; i < RECORD_FITS; i++) g_rec.scrubbed &= got[i] == 0;
+    return 0;
+}
+
+void test_devsrv_srv_peer_record_whole(void) {
+    for (size_t i = 0; i < sizeof(g_rec); i++) ((u8 *)&g_rec)[i] = 0;
+    struct Proc *p = test_caught_proc(/*linux_pheno=*/false);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    bool pages = (g_rec.va = test_user_pages(p, PAGE_SIZE)) != 0;
+    struct test_caught_leg leg = test_caught_run(pages ? p : NULL, record_legs, NULL, NULL, NULL, false);
+    test_caught_proc_free(p, &leg);
+    TEST_ASSERT(pages && leg.joined && g_rec.there, "a thread of the Proc's own on a page of its own");
+    TEST_ASSERT(g_rec.stored && g_rec.same, "control: a record with room arrives as it is");
+    TEST_EXPECT_EQ(g_rec.cut, -1, "one that runs over the page's end is refused");
+    TEST_ASSERT(g_rec.scrubbed, "and the part that fitted is wiped");
 }
 
 // ---------------------------------------------------------------------------

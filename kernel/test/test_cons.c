@@ -5312,6 +5312,24 @@ void test_cons_graphical_seat_service_death_grant(void) {
     SEAT_CHECK(cap_redeem_grant_for_writer(committed, CAP_DAC_OVERRIDE) == (long)CAP_USE_WRITE_LEN,
                "control: that restoration committed the grant");
 
+    // The requester ends while its grant is held. The restoration finds nobody to release
+    // it to and fails the seat, so what Corvus polls for never comes at its generation.
+    SEAT_CHECK(seat_test_open(service, f.trusted, &generation), "an episode for a requester that ends");
+    SEAT_CHECK(seat_test_grant(f.trusted, generation, CAP_DAC_OVERRIDE, stripes, 0x2B4) == 0 && cap_pending_count() == 1,
+               "its grant is held");
+    SEAT_CHECK(proc_console_episode(f.trusted, SYS_CONSOLE_EPISODE_END) == 0, "END of its episode");
+    requester->state = PROC_STATE_ZOMBIE;
+    bool committed_to_nobody = seat_test_recover(service, generation);
+    seat_zero(&m, sizeof(m));
+    bool said = proc_seat_op(f.trusted, SEAT_QUERY, &m) == 0 && m.phase == SEAT_FAILED && m.generation == generation;
+    bool again = seat_test_recover(service, generation);
+    requester->state = PROC_STATE_ALIVE;
+    cap_pending_drop_all();
+    SEAT_CHECK(!committed_to_nobody && said, "the restoration commits nothing and says FAILED");
+    seat_zero(&m, sizeof(m));
+    SEAT_CHECK(again && proc_seat_op(f.trusted, SEAT_QUERY, &m) == 0 && m.phase == SEAT_NORMAL &&
+               m.generation != generation, "the next one ends the failure at a moved generation");
+
     // RESTORING: Corvus has sent END and is polling for the commit.
     SEAT_CHECK(seat_test_open(service, f.trusted, &generation), "the next episode opens");
     SEAT_CHECK(seat_test_grant(f.trusted, generation, CAP_DAC_OVERRIDE, stripes, 0x2B2) == 0 && cap_pending_count() == 1,

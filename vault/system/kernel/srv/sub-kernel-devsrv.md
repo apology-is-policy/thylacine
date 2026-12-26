@@ -231,7 +231,9 @@ post starts with the flag off. Tests `devsrv.listener_is_a_socket`,
 **`SYS_SRV_PEER_CHILD`** (`sys_srv_peer_child_for_proc`; the caller holds `CAP_GRANT_CLEARANCE`) — the same record for a living direct child of the
 peer, named by its pid; behind the same gate. corvus makes a grant out to the stripes in it, for a process that
 was born without a root and cannot ask (CORVUS-DESIGN.md 5.7). Whoever is not the peer's own living child is
-ESRCH, one answer. Tests: `devsrv.srv_peer_child`, `devsrv.srv_peer_child_gate`.
+ESRCH, one answer; a caller without the capability is EACCES. The store of either call's record
+(`srv_peer_info_store`) leaves nothing of one that a fault cut. Tests: `devsrv.srv_peer_child`,
+`devsrv.srv_peer_child_gate`, `devsrv.srv_peer_record_whole`.
 
 **`SYS_SRV_PEER`** (`sys_srv_peer_for_proc`) — the kernel's unforgeable
 "who is on the other end". Resolves the conn Spoor (RIGHT_READ), rejects

@@ -4294,9 +4294,8 @@ struct peer_snapshot_ctx {
 
 // PRECONDITION: g_proc_table_lock held, and `p` is ALIVE under it.
 static void peer_snapshot_take(struct Proc *p, struct peer_snapshot_ctx *c) {
-    // caps read ATOMICALLY (RW-5 F2): proc_become_legate is a cross-thread
-    // writer of p->caps since A-4a (it does not hold g_proc_table_lock), so
-    // even under this locked walk a plain load is C11-racy vs the legate OR.
+    // Atomic as every access to a published Proc's caps is: its writers hold
+    // g_proc_table_lock, its readers in the syscall gates do not.
     c->caps         = __atomic_load_n(&p->caps, __ATOMIC_ACQUIRE);
     c->principal_id = p->principal_id;
     c->primary_gid  = p->primary_gid;
@@ -4509,7 +4508,7 @@ int proc_become_legate_locked(struct Proc *p, u64 caps_to_or, u32 session_id,
     // privilege escape imperium_buggy_retag.cfg prints. A PROPAGATING further
     // redeem is refused: propagating never nests (abdicate first) -- the
     // scope's traits are fixed at the join (ScopeTraitsSetOnce). The caller
-    // holds the cap-table lock, so this decision cannot race a peer thread's
+    // holds g_proc_table_lock, so this decision cannot race a peer thread's
     // redeem on the same Proc.
     u32 have = __atomic_load_n(&p->legate_scope_id, __ATOMIC_ACQUIRE);
     if (have != 0u) {
@@ -4555,8 +4554,7 @@ int proc_become_legate_locked(struct Proc *p, u64 caps_to_or, u32 session_id,
 
 #ifdef KERNEL_TESTS
 // For callers that do NOT already hold g_proc_table_lock. The clearance redeem
-// is not one of them: it takes the lifecycle lock itself, before the grant
-// table, and calls the _locked form above.
+// is not one of them: it calls the _locked form above.
 int proc_become_legate(struct Proc *p, u64 caps_to_or, u32 session_id,
                        u64 valid_until, u32 legate_flags) {
     irq_state_t s = proc_table_lock_acquire();

@@ -336,7 +336,9 @@ named by its pid, that was born without a root and cannot reach corvus. Every ga
 `child::target` decides whom the grant is made out to: only for a level marked `to_child` (`jit` alone), only a
 child the kernel vouches for on this connection (`SYS_SRV_PEER_CHILD`), only one that runs as the user the
 clearance was decided for. A second registration for the same stripes replaces the first, which is why any other
-process has to be out of reach. Host tests in `child.rs`; `/bin/jit-prover child` is the proof on the device
+process has to be out of reach. An assertion over `CLEARANCE_LEVELS` stops the build when a level other than the
+JIT is marked. A child that ends between the kernel's answer and the grant is `NotFound` like one that was never
+there (`child::not_granted`): the kernel takes no grant for it. Host tests in `child.rs`; `/bin/jit-prover child` is the proof on the device
 (ls-ci).
 
 Both survive because both are needed. The boot provers run as the system

@@ -1427,10 +1427,13 @@ static CLEARANCE_LEVELS: &[ClearanceLevel] = &[
 ];
 
 // The trusted screen refuses a frame with a right that it has no words for, so no level may have one.
+// A level that acts on other people's files or processes is asked for by the program that will use it:
+// only the JIT goes to a child (CORVUS-DESIGN.md 5.7).
 const _: () = {
     let mut i = 0;
     while i < CLEARANCE_LEVELS.len() {
         assert!(CLEARANCE_LEVELS[i].caps & !lictor::model::CAPS == 0);
+        assert!(!CLEARANCE_LEVELS[i].to_child || CLEARANCE_LEVELS[i].caps == T_CAP_JIT);
         i += 1;
     }
 };
@@ -3081,6 +3084,14 @@ enum Target {
     Child { pid: u32, user: u32 },
 }
 
+fn child_refused(why: child::Refused) -> u8 {
+    match why {
+        child::Refused::NotFound => STATUS_NOT_FOUND,
+        child::Refused::Denied => STATUS_PERMISSION_DENIED,
+        child::Refused::Failed => STATUS_INTERNAL_ERROR,
+    }
+}
+
 // The POLICY half of clearance activation, shared verbatim by verbs 15, 18 and 22:
 // eligibility -> auth_required -> self_restrict -> the kernel grant. The
 // verbs differ ONLY in how they establish `user` and in `target`; everything downstream of the
@@ -3139,14 +3150,7 @@ unsafe fn clearance_activate_grant(handle: i64, user: &[u8], level: &[u8], self_
             let c = child::Child { pid: c.pid, stripes: c.stripes, principal: c.principal_id, alive: c.alive != 0 };
             match child::target(lvl.to_child, user, info.stripes, pid, answer, &c) {
                 Ok(stripes) => stripes,
-                Err(why) => {
-                    let status = match why {
-                        child::Refused::NotFound => STATUS_NOT_FOUND,
-                        child::Refused::Denied => STATUS_PERMISSION_DENIED,
-                        child::Refused::Failed => STATUS_INTERNAL_ERROR,
-                    };
-                    return stage_response(response, status, &[]);
-                }
+                Err(why) => return stage_response(response, child_refused(why), &[]),
             }
         }
     };
@@ -3157,7 +3161,13 @@ unsafe fn clearance_activate_grant(handle: i64, user: &[u8], level: &[u8], self_
     // CAP_GRANT_CLEARANCE). Whoever carries the stripes redeems it via t_cap_use.
     let rc = t_cap_grant_clearance(effective_caps, stripes, valid_for_ns, session_id as u64);
     if rc != 0 {
-        return stage_response(response, STATUS_INTERNAL_ERROR, &[]);
+        let status = match target {
+            Target::Caller => STATUS_INTERNAL_ERROR,
+            Target::Child { pid, .. } => {
+                child_refused(child::not_granted(t_srv_peer_child(handle, pid, &mut TSrvPeerInfo::default())))
+            }
+        };
+        return stage_response(response, status, &[]);
     }
 
     let mut out = [0u8; 12];
@@ -3257,10 +3267,10 @@ unsafe fn clearance_activate_stamped(handle: i64, payload: &[u8], child: Option<
         None => return stage_response(response, STATUS_BAD_FORMAT, &[]),
     };
 
-    // Identity: the kernel's stamp on THIS connection. The connection Spoor is
-    // KObj_Srv (non-transferable), so the peer is pinned to the Proc that
-    // opened it and cannot change under us. Read LIVE -- a dead peer fails
-    // closed (C-22).
+    // Identity: the kernel's stamp on THIS connection, the Proc that opened it; it
+    // cannot change under us. It is not the word of whoever wrote this request: the
+    // client's end can come into other hands, and under verb 22 that matters
+    // (CORVUS-DESIGN.md 5.7). Read LIVE -- a dead peer fails closed (C-22).
     let peer = match peer_live_info(handle) {
         Some(p) => p,
         None => return stage_response(response, STATUS_INTERNAL_ERROR, &[]),

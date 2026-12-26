@@ -1849,6 +1849,7 @@ void test_devsrv_srv_peer_renderer_flag(void);
 void test_devsrv_srv_peer_gate(void);
 void test_devsrv_srv_peer_child(void);
 void test_devsrv_srv_peer_child_gate(void);
+void test_devsrv_srv_peer_record_whole(void);
 void test_devsrv_srv_peer_bad_args(void);
 void test_devsrv_seat_import_gates(void);
 void test_srv_again_a_path_finds_the_new_server(void);

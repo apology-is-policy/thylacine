@@ -3267,11 +3267,8 @@ bool proc_image_tainted_locked(const struct Proc *p);
 // authority indirectly. Caller holds g_proc_table_lock.
 bool proc_elevation_allowed_locked(const struct Proc *p);
 
-// proc_become_legate for a caller that ALREADY holds g_proc_table_lock. The lock
-// order is lifecycle BEFORE the grant table (the established edge: the seat
-// failure path calls cap_cancel_imperium_pending / cap_release_seat_grant while
-// holding g_proc_table_lock), so the clearance redeem takes them in that order
-// and reaches the stamp through this entry.
+// proc_become_legate for a caller that ALREADY holds g_proc_table_lock: the
+// clearance redeem, whose pending grant that lock guards too.
 int proc_become_legate_locked(struct Proc *p, u64 caps_to_or, u32 session_id,
                               u64 valid_until, u32 legate_flags);
 
@@ -3284,7 +3281,7 @@ int proc_become_legate_locked(struct Proc *p, u64 caps_to_or, u32 session_id,
 // IM-2 also IMPERIUM-DESIGN.md 11.4 / specs/imperium.tla RedeemFresh +
 // RedeemFurther). The ONLY function that creates or extends a legate; called
 // from the `cap` device clearance redeem (devcap.c::cap_redeem_grant_for_writer)
-// after it validated the pending grant, UNDER the cap-table lock, which is what
+// after it validated the pending grant, UNDER g_proc_table_lock, which is what
 // serializes two redeems by peer threads of one Proc (without it both could
 // read scope 0 and mint two roots, the second overwriting the first's flowing
 // set). Two arms, decided on p->legate_scope_id:

@@ -545,8 +545,8 @@ enum {
     //
     // SYS_CAP_GRANT returns 0 on success (a synthetic "wrote frame" ack;
     // we don't echo the byte count the file-write op returns since this
-    // is a syscall, not a fd write). -1 on any gate fail / bad args /
-    // table full.
+    // is a syscall, not a fd write). -1 on any gate fail / bad args / no
+    // living Proc with those stripes.
     //
     // SYS_CAP_USE returns 0 on success; -1 on gate fail / no pending
     // grant / mismatched cap / writer stripes == 0.
@@ -1470,7 +1470,7 @@ enum {
     // handler already kind-branches to the clearance core); only the grant side
     // needs this bridge. Returns 0 on success, -1 on any gate/bounds failure
     // (writer lacks CAP_GRANT_CLEARANCE, cap_mask escapes CAP_GRANTABLE_CLEARANCE
-    // or is 0, target_stripes == 0, session_id == 0 or > u32, table full).
+    // or is 0, no living Proc carries target_stripes, session_id == 0 or > u32).
     //   x0 = cap_mask, x1 = target_stripes, x2 = valid_for_ns, x3 = session_id
     SYS_CAP_GRANT_CLEARANCE = 61,
 
@@ -3022,12 +3022,13 @@ enum {
     // The child is looked up in the peer's own list of children, in the same walk that
     // finds the peer by its stripes. The answer is a moment's: a grant is made out to
     // the stripes in it, which no other process ever carries.
-    //   -T_E_PERM   the caller does not hold CAP_GRANT_CLEARANCE
+    //   -T_E_FAULT  out_va is no memory of the caller's; a range that cannot be the
+    //               caller's is refused before anything else is looked at
+    //   -T_E_ACCES  the caller does not hold CAP_GRANT_CLEARANCE
     //   -T_E_BADF   not an accepted connection of a service the caller posted
     //   -T_E_INVAL  child_pid is 0 or no pid can be that large
     //   -T_E_SRCH   the peer is gone, or it has no living direct child of that pid
     //               (nobody's, somebody else's and a dead one are one answer)
-    //   -T_E_FAULT  out_va is no memory of the caller's
     SYS_SRV_PEER_CHILD = 147,
 
     // NOT A SYSCALL. One past the highest assigned number, so that
@@ -4947,6 +4948,7 @@ int sys_srv_peer_for_proc(struct Proc *p, hidx_t conn_h,
                           struct srv_peer_info *out);
 s64 sys_srv_peer_child_for_proc(struct Proc *p, hidx_t conn_h, u64 child_pid,
                                 struct srv_peer_info *out);
+int srv_peer_info_store(u64 out_va, const struct srv_peer_info *info);
 s64 sys_srv_registry_new_for_proc(struct Proc *p, u64 source_fd,
     const struct srv_route *routes, u64 count, u64 flags);
 s64 sys_stat_for_proc(struct Proc *p, const char *path, u64 path_len,

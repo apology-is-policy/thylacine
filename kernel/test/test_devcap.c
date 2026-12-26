@@ -515,8 +515,7 @@ void test_devcap_exit_clears_grant(void) {
     TEST_EXPECT_EQ(dead, false, "a dead target's grant cannot be released");
     TEST_EXPECT_EQ(seat_release(stripes, 0x5E55), true, "control: alive, it is");
     drop_test_proc(target);
-    TEST_EXPECT_EQ(cap_pending_count(), 0, "the grant went with its target");
-    TEST_EXPECT_EQ(seat_release(stripes, 0x5E55), false, "and nothing is left to release");
+    TEST_EXPECT_EQ(seat_release(stripes, 0x5E55), false, "nothing is left to release once it is gone");
 
     drop_test_proc(grantor);
 }

@@ -25,13 +25,20 @@ pub enum Refused {
     Failed,
 }
 
-/// `child_pid u32 LE`, then what verb 18 carries.
+/// `child_pid u32 LE`, then what verb 18 carries. None for a number that no process can have.
 pub fn parse(payload: &[u8]) -> Option<(u32, &[u8])> {
     let (pid, rest) = payload.split_first_chunk::<4>()?;
     match u32::from_le_bytes(*pid) {
-        0 => None,
-        pid => Some((pid, rest)),
+        pid @ 1..=0x7FFF_FFFF => Some((pid, rest)),
+        _ => None,
     }
+}
+
+/// Why the kernel took no grant for a child it had just told of: `answer` is what it says when
+/// it is asked for the child again. A grant waits in its target, so none is taken for one that
+/// has ended meanwhile.
+pub fn not_granted(answer: i64) -> Refused {
+    if answer == NO_SUCH_CHILD { Refused::NotFound } else { Refused::Failed }
 }
 
 /// The stripes to make the grant out to. `user` is the principal that the clearance was
@@ -69,8 +76,12 @@ mod tests {
     #[test]
     fn the_pid_stands_before_what_the_caller_asks_for_itself() {
         assert_eq!(parse(&[42, 1, 0, 0, 3, b'j', b'i', b't']), Some((298, &[3, b'j', b'i', b't'][..])));
-        assert_eq!(parse(&[0xFF, 0xFF, 0xFF, 0xFF]), Some((u32::MAX, &[][..])));
-        assert_eq!(parse(&[0, 0, 0, 0, 3, b'j', b'i', b't']), None);
+        assert_eq!(parse(&[0xFF, 0xFF, 0xFF, 0x7F]), Some((i32::MAX as u32, &[][..])));
+        for nobody in [0, 1 << 31, u32::MAX] {
+            let mut p = nobody.to_le_bytes().to_vec();
+            p.extend([3, b'j', b'i', b't']);
+            assert_eq!(parse(&p), None, "{nobody}");
+        }
         assert_eq!(parse(&[42, 0, 0]), None);
         assert_eq!(parse(&[]), None);
     }
@@ -92,6 +103,14 @@ mod tests {
         assert_eq!(target(true, USER, PARENT, 42, -3, &child()), Err(Refused::NotFound));
         for answer in [-9, -14, -22, -1, 1, i64::MIN] {
             assert_eq!(target(true, USER, PARENT, 42, answer, &child()), Err(Refused::Failed), "{answer}");
+        }
+    }
+
+    #[test]
+    fn a_child_that_ended_before_its_grant_is_no_child() {
+        assert_eq!(not_granted(-3), Refused::NotFound);
+        for answer in [0, -1, -9, -13, -14, -22] {
+            assert_eq!(not_granted(answer), Refused::Failed, "{answer}");
         }
     }
 
