@@ -40,9 +40,9 @@
 (* here (cow.tla has that); a share count that reached 0 stays 0.           *)
 (*                                                                          *)
 (* THE BUGS, one flag each, at most one in a cfg:                           *)
-(*   1 BUGGY_FAULT_GOES_ON     a fault does not wait: a store lands in a    *)
-(*                             copied page and a later one in a page not    *)
-(*                             yet copied.        -> CopyIsTheEnd           *)
+(*   1 BUGGY_FAULT_GOES_ON     a fault does not wait: it puts a writable    *)
+(*                             leaf back on a page the child has already,   *)
+(*                             and nothing is flagged yet. -> ChildIsAlone  *)
 (*   2 BUGGY_CHANGE_GOES_ON    a map or an unmap does not wait.             *)
 (*                                                -> CopyIsTheEnd           *)
 (*   3 BUGGY_LEAF_STAYS        a piece shares the page and leaves the leaf. *)
@@ -56,7 +56,7 @@
 (*   7 BUGGY_FAIL_STAYS_SHUT   a failed fork does not let the others go on. *)
 (*                                                -> WaitersGoOn            *)
 (*   8 BUGGY_EXIT_UNCOUNTED    a copy does not wait for an exiting thread,  *)
-(*                             whose fault goes on.  -> CopyIsTheEnd        *)
+(*                             whose fault goes on.  -> ChildIsAlone        *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 

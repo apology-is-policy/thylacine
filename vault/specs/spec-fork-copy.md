@@ -7,12 +7,12 @@ pins: [inv-i44, inv-i9]
 cfgs:
   - "fork_copy.cfg -- clean, two pages, two other threads, two forks: CopyIsTheEnd + ChildIsAlone + ShareIsHolders + FlagHasAFork + WaitersGoOn; 274995 distinct states"
   - "fork_copy_three.cfg -- clean, three pages, one fork, maps and unmaps: 568755 distinct states"
-  - "fork_copy_buggy_fault_goes_on.cfg -- a page fault does not wait for the copy: CopyIsTheEnd"
+  - "fork_copy_buggy_fault_goes_on.cfg -- a page fault does not wait for the copy, and puts a writable leaf back on a copied page: ChildIsAlone"
   - "fork_copy_buggy_change_goes_on.cfg -- a map or an unmap does not wait: CopyIsTheEnd"
-  - "fork_copy_buggy_exit_uncounted.cfg -- a copy does not wait for an exiting thread, whose fault puts a writable leaf back on a copied page: CopyIsTheEnd"
+  - "fork_copy_buggy_exit_uncounted.cfg -- a copy does not wait for an exiting thread, whose fault does the same: ChildIsAlone"
   - "fork_copy_buggy_leaf_stays.cfg -- a piece shares the page and leaves the leaf: ChildIsAlone"
   - "fork_copy_buggy_flag_late.cfg -- the mappings are flagged after the others were let go: ChildIsAlone"
-  - "fork_copy_buggy_fail_keeps_flag.cfg -- a failed fork leaves its flags: FlagHasAFork"
+  - "fork_copy_buggy_fail_flags.cfg -- a failed fork flags what it copied: FlagHasAFork"
   - "fork_copy_buggy_late_register.cfg -- a waiter looks in one hold and registers in another: WaitersGoOn (temporal)"
   - "fork_copy_buggy_fail_stays_shut.cfg -- a failed fork wakes nobody: WaitersGoOn (temporal)"
 gate: "any change to the order of a fork's copy, to who waits for it, or to the exit's clear-child-tid store; specs/check-fork-copy.sh runs the ten cfgs, pins the clean and the temporal counts, judges each buggy cfg by the NAME TLC reports, and refuses a cfg it does not name"
@@ -43,6 +43,9 @@ break against a peer in ANOTHER space ([[spec-cow]]), who pays ([[spec-payer]],
 sleeper is registered and woken (one step here). Whether every caller that changes
 a space waits is a question to the code, where the four functions that change it ask.
 
+The parent is flagged in one step here, the hold that ends the copy. The code flags in
+several holds before that one, which nobody can tell apart: a fault waits until the last.
+
 A load under a counted lock is refused while a copy runs and has no step here: its
 caller tries again without the lock, which is `Wait`.
 
@@ -54,7 +57,14 @@ on a page already copied, and every thread could have stored through it: the chi
 would miss that store and have a later one. Hence `ExitSays`. It was found in writing
 the action down; `BUGGY_EXIT_UNCOUNTED` keeps it.
 
+The flags went from each piece to the end of the copy, so that a fork that fails has none
+to take back. That made the wait of a fault carry more. While pieces flagged, a fault that
+went on would have broken the share, and only made the child differ from the parent. With
+nothing flagged before the end it maps the shared frame writable, and the parent stores
+into the child's memory for as long as that leaf stays. TLC said so, by the invariant that
+bugs 1 and 8 break: ChildIsAlone, where it had been CopyIsTheEnd.
+
 ## Action-site map
 
-The code is not written. [[dec-2026-12-26-standstill]] has the operator's vote, and
-`specs/SPEC-TO-CODE.md`, section "fork_copy.tla", what each action demands.
+[[dec-2026-12-26-standstill]] has the operator's vote. `specs/SPEC-TO-CODE.md`, section
+"fork_copy.tla", names the function behind each action.

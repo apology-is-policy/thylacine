@@ -4241,24 +4241,29 @@ it and holding, and so must `capacity_buggy_extend_over_leaving.cfg`.
 
 ## `fork_copy.tla` -- a fork's copy of the address space, in pieces (ARCH 6.5, I-44, 2026-12-26)
 
-**Model-first: the code does not exist yet.** `cow.tla` begins where a fork has
-ended, with every leaf read-only; this module is the fork itself, once its copy
-lets the space's lock go between two pieces. What it demands of the code:
+**Model-first, and the code follows it.** `cow.tla` begins where a fork has
+ended, with every leaf read-only; this module is the fork itself, whose copy
+lets the space's lock go between two pieces.
 
-- **`Begin`** -- the hold that marks the space as being copied. Not while
-  another copy runs, nor while a thread is between `ExitSays` and its store.
-- **`Piece`** -- one hold: the leaf goes, then the page is shared, and the
-  mapping is flagged. In that order, or `ChildIsAlone` fails.
-- **`Finish`**, **`Fail`** -- the mark goes and every waiter is woken; a fork
-  that fails takes back the flags it set, and no others (`fresh`).
-- **`Wait`** -- a page fault, and a call that changes the mappings: it looks and
-  registers in one hold, then sleeps. `Die`: a thread that is to die does not.
-- **`ExitSays`**, **`ExitStore`** -- an exiting thread says so while it may
-  sleep, and clears its thread-id word when it may not.
+- **`Begin`** -- `kernel/addrspace.c::copy_begin`: the hold that sets
+  `AddrSpace.copying`. Not while another copy runs (`burrow_leaving_finish`,
+  which also waits until nothing is leaving), nor while `copy_holds` counts a
+  thread between `ExitSays` and its store.
+- **`Piece`** -- `kernel/burrow.c::burrow_clone_some`, from `clone_lazy`: in one
+  hold the leaves of the piece go and its pages are shared.
+- **`Finish`**, **`Fail`** -- the last walk of `addrspace_clone`, which flags
+  the parent only for a child that lives, then `copy_end`: the mark goes and
+  every waiter is woken.
+- **`Wait`** -- `addrspace_await_copy`, for a page fault
+  (`arch/arm64/fault.c::demand_page_one`) and through `addrspace_lock_change`
+  for a call that changes the mappings: it looks and registers in one hold, then
+  sleeps. `Die`: a thread that is to die does not. `addrspace_check_change`
+  stops the kernel at a change that did not ask.
+- **`ExitSays`**, **`ExitStore`** -- `kernel/proc.c::thread_exit_self`:
+  `addrspace_hold_copies` while the thread may sleep, then
+  `thread_clear_child_tid_handoff` when it may not, then `addrspace_let_copies`.
 - **`Store`** -- a store through a leaf that is still writable. The hardware
   does it, and nothing stops it.
-
-The rows with the code's names come with the code.
 
 ## `payer.tla` -- the payer record: pages that outlive the mapping that faulted them (vote 119, 2026-11-14)
 
