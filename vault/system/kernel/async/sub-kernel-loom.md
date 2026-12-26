@@ -993,8 +993,8 @@ running, that is fatal and loud; if it is *sleeping*, it passes every gate the
 reclaim checks and frees a thread that later resumes on recycled memory — a
 silent use-after-free, and the worse half of why no abandon path exists.
 
-So the join is made uninterruptible by a flag of its own,
-`kthread_join_active`, set with save and restore around the sleep: while it is
+So the join is made uninterruptible by a flag that is not the final close's,
+`death_held`, set with save and restore around the sleep: while it is
 set no death reaches the joiner's sleeps. Until 2026-10-07 the join borrowed
 the at-exit close's `exit_close_active` instead; part B of the exit-close
 design (ARCH 7.9.1) lets a second kill lift that flag's hold so the final

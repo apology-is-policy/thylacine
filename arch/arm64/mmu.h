@@ -487,20 +487,14 @@ bool mmu_user_pte_admits(struct AddrSpace *as, u64 vaddr, bool write, bool exec)
 long mmu_uninstall_user_range(struct AddrSpace *as,
                               u64 vaddr_start, u64 vaddr_end);
 
-// The same clear WITHOUT the table reclaim (B-1a' audit F9): a table the range
-// empties stays linked at occupancy 0, still charged to `as`, so leaves the
-// caller is about to put back -- addrspace_clone's phase 1, whose every leaf
-// the parent re-faults -- find their tables in place instead of freeing and
-// re-allocating the path per page. An empty linked table is a state the
-// install already tolerates; the next range clear over it, or the space's
-// death, reclaims it.
-long mmu_uninstall_user_range_keep_tables(struct AddrSpace *as,
-                                          u64 vaddr_start, u64 vaddr_end);
-
 // The same clear for a hold that others wait for, over several ranges: of the leaf tables it
 // empties, `tables` go back at once and the rest stay linked, `kept` the first of them (0:
 // none), for mmu_reclaim_tables. No translation is known to be gone, and no page may be
 // freed, before mmu_clear_end, which waits for the other CPUs once for all.
+//
+// A table that stays has no leaf and is still charged to `as`; an install tolerates it, and the
+// next clear over it, or the space's death, gives it back. So `tables` is 0 where a touch is
+// about to put the leaves back, as after a fork (B-1a' audit F9).
 struct user_clear { u32 tables; bool waits; u64 kept; };
 long mmu_clear_user_range(struct AddrSpace *as, u64 vaddr_start, u64 vaddr_end,
                           struct user_clear *c);

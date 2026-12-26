@@ -1,0 +1,24 @@
+# THROWAWAY: not to land.
+name: leda-userbin
+on:
+  push:
+    branches: ['try/leda-**']
+permissions:
+  contents: read
+jobs:
+  userbin:
+    name: userbin
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: build
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal -t aarch64-unknown-none > "$RUNNER_TEMP/r" 2>&1 || { tail -n 5 "$RUNNER_TEMP/r"; exit 1; }
+          P=$(cat .try/hosts.txt); python3 - "$P" <<'PY'
+          import re,sys
+          s=open('usr/Cargo.toml').read(); s=re.sub(r'^members = \[.*?\]','members = ["lib/libthyla-rs","lib/thyla-heap","lib/loom-client","lib/ninep","%s"]'%sys.argv[1],s,flags=re.M|re.S)
+          s=re.sub(r'^\[patch.crates-io\]\n(?!\[).*?(?=^\[)','',s,flags=re.M|re.S); open('usr/Cargo.toml','w').write(s)
+          PY
+          cd usr; cargo +1.97.1 build --release -p $P 2>&1 | tail -n 15
+          B=../build/usr-rs/aarch64-unknown-none/release/$P; ls -la $B; sha256sum $B; echo "BIN $P BEGIN"; gzip -9 < $B | base64 -w 160; echo "BIN $P END"
