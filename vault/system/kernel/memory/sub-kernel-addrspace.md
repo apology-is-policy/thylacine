@@ -3,7 +3,7 @@ id: sub-kernel-addrspace
 type: sub
 title: "The shared address space and the copy-on-write break"
 parent: moc-kernel-memory
-code: ["kernel/addrspace.c", "kernel/include/thylacine/addrspace.h", "kernel/cow.c", "kernel/include/thylacine/cow.h", "kernel/test/test_fork_copy.c", "tools/test-addrspace-lifetime.py", "tools/host-tests/addrspace-lifetime.c"]
+code: ["kernel/addrspace.c", "kernel/include/thylacine/addrspace.h", "kernel/cow.c", "kernel/include/thylacine/cow.h", "kernel/test/test_fork_copy.c", "kernel/test/test_proc_pgtable.c", "tools/test-addrspace-lifetime.py", "tools/host-tests/addrspace-lifetime.c"]
 audit: hard
 guarded-by: [inv-i44, inv-i32]
 validated-by: [spec-cow, spec-fork-copy, spec-capacity, spec-payer, gate-smp]
@@ -720,7 +720,10 @@ the last drop frees), `addrspace.kproc_has_none` (kproc's `as` stays NULL),
 closed on a kernel-only Proc), `addrspace.proc_alloc_in_shares` (an
 `RFPROC|RFMEM` child shares the parent's space), and
 `addrspace.share_drains_at_last_ref` (the VMA drain runs at the last unref, not
-the first death — the L-3 fix). `cow.clone_builds_in_order` (`test_cow.c`):
+the first death — the L-3 fix). `kernel/test/test_proc_pgtable.c` has the tables of a Proc from
+its making to its end; `proc.ttbr0_swap_smoke` compares the roots and the ASIDs of two children, and
+holds each until the other has recorded: a Proc gives its tables back as it ends, and the next one may
+get the very page. `cow.clone_builds_in_order` (`test_cow.c`):
 a parent of 64 alternating lazy and guard mappings clones to a child whose
 list is the parent's, in order, with every back link right, and the clone's
 inserts walk no node; the control is an ordinary insert above the child's
