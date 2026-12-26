@@ -1,6 +1,7 @@
 <!doctype html>
-<!-- What a page does that goes to the GPU elsewhere: here it is painted by the CPU, and none of it may end the page's process. The title says what went wrong. -->
-<html lang="en"><head><meta charset="utf-8"><title>reach</title>
+<!-- What a page does that goes to the GPU elsewhere: here it is painted by the CPU, and none of it may end the page's process. The title says what went wrong,
+and ends with "..." until the last frame that is asked for was there. -->
+<html lang="en"><head><meta charset="utf-8"><title>reach: ...</title>
 <style>
 body { margin: 0; background: #ffffff; height: 1500px; font: 16px sans-serif }
 .box { position: absolute; width: 100px; height: 60px }
@@ -28,9 +29,16 @@ body { margin: 0; background: #ffffff; height: 1500px; font: 16px sans-serif }
 <div class="box" id="scrolled"><div></div><div></div></div>
 <svg class="box" style="left: 620px; top: 100px" viewBox="0 0 100 60"><filter id="flood" x="0" y="0" width="1" height="1"><feFlood flood-color="#e0a100"/><feGaussianBlur stdDeviation="0"/></filter><rect width="100" height="60" filter="url(#flood)"/></svg>
 <canvas class="box" id="large" width="4000" height="2400" style="left: 740px; top: 100px"></canvas>
+<canvas class="box" id="handed" width="100" height="60" style="left: 860px; top: 100px"></canvas>
 <script>
 const wrong = [];
 function check(name, test) { try { if (!test()) wrong.push(name); } catch (error) { wrong.push(`${name} (${error.message})`); } }
+// What takes its time. One that never answers is named after twenty seconds.
+const running = [];
+function later(name, start) {
+    const never = new Promise((_, no) => setTimeout(no, 20000, new Error('no answer')));
+    running.push(Promise.race([new Promise(start), never]).catch(error => wrong.push(`${name} (${error.message})`)));
+}
 const byId = id => document.getElementById(id), fresh = () => document.createElement('canvas');
 check('canvas', () => {
     const draw = byId('canvas').getContext('2d');
@@ -57,15 +65,24 @@ for (const kind of ['webgl', 'experimental-webgl', 'webgl2', 'webgpu'])
 check('gpu', () => !navigator.gpu);
 check('video', () => { const video = document.createElement('video'); document.body.append(video); video.play?.()?.catch(() => { }); return true; });
 check('scroll', () => { byId('scrolled').scrollTop = 60; return byId('scrolled').scrollTop === 60; });
+// A worker draws on a canvas of the page.
+later('worker', (ok, no) => {
+    const source = `onmessage = ({ data }) => { const draw = data.getContext('2d'); draw.fillStyle = '#1f6fd0'; draw.fillRect(0, 0, 100, 60); setTimeout(postMessage, 100, 'drawn'); }`;
+    const worker = new Worker(URL.createObjectURL(new Blob([source], { type: 'text/javascript' })));
+    worker.onerror = event => no(new Error(event.message || 'an error'));
+    worker.onmessage = () => requestAnimationFrame(() => requestAnimationFrame(ok));
+    const surface = byId('handed').transferControlToOffscreen();
+    worker.postMessage(surface, [surface]);
+});
 if (location.hash === '#moves') {
-    check('moves', () => {
+    later('moves', ok => {
         document.body.animate([{ transform: 'rotate3d(1, 1, 0, 0deg)' }, { transform: 'rotate3d(1, 1, 0, 300deg)' }], { duration: 900, iterations: Infinity });
         byId('flat').animate([{ opacity: 0, filter: 'blur(0)' }, { opacity: 1, filter: 'blur(9px)' }], { duration: 300, iterations: Infinity });
-        document.startViewTransition?.(() => byId('willed').remove());
+        if (document.startViewTransition)
+            later('transition', (ok, no) => document.startViewTransition(() => byId('willed').remove()).finished.then(ok, no));
         const dialog = document.createElement('dialog'); document.body.append(dialog); dialog.showModal();
-        let turns = 0; requestAnimationFrame(function turn() { scrollTo(0, ++turns * 10); byId('canvas').width = 100 + turns; if (turns < 60) requestAnimationFrame(turn); });
-        return true;
+        let turns = 0; requestAnimationFrame(function turn() { scrollTo(0, ++turns * 10); byId('canvas').width = 100 + turns; turns < 60 ? requestAnimationFrame(turn) : ok(); });
     });
 }
-document.title = 'reach: ' + (wrong.join(', ') || 'all');
+Promise.all(running).then(() => { document.title = 'reach: ' + (wrong.join(', ') || 'all'); });
 </script></body></html>
