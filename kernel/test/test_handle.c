@@ -1026,7 +1026,7 @@ void test_handles_dup_lowest(void) {
                    "LOWEST permits source == floor");
     TEST_EXPECT_EQ(sys_handle_dup_to_for_test(p, (u64)src, (u64)src, 0),
                    -(s64)T_E_INVAL, "an exact target equal to the source is EINVAL");
-    TEST_EXPECT_EQ(sys_handle_dup_to_for_test(p, (u64)src, 31, 8), -(s64)T_E_INVAL,
+    TEST_EXPECT_EQ(sys_handle_dup_to_for_test(p, (u64)src, 31, 16), -(s64)T_E_INVAL,
                    "an unknown flag bit is EINVAL");
     TEST_ASSERT(handle_get(p, 31, &got) != 0, "and the refusal installed nothing");
 
