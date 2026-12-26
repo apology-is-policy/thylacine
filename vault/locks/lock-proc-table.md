@@ -3,10 +3,10 @@ id: lock-proc-table
 type: lock
 title: "g_proc_table_lock — the Proc-lineage lock"
 kind: spin-irqsave
-guards: "children lists + sibling chains + parent pointers, ALIVE->ZOMBIE transitions, exit_status/exit_msg, sid/pgid, the PTY-1e report latches, the stop flags' set/clear walks, g_init_proc, and the three console-role pointers"
+guards: "children lists + sibling chains + parent pointers, ALIVE->ZOMBIE transitions, exit_status/exit_msg, sid/pgid, the PTY-1e report latches, the stop flags' set/clear walks, each Proc's pending cap grant (`Proc.cap_grant`), g_init_proc, and the three console-role pointers"
 orders-before: [lock-pts]
 created: 2026-08-01
-updated: 2026-10-27
+updated: 2026-12-26
 ---
 ## Discipline
 

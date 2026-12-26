@@ -566,6 +566,15 @@ an omode bit `SYS_OPEN` alone admits, outside `SYS_WALK_OPEN_OMODE_VALID`, and i
 before a Dev sees it. `T_S_IFSOCK` 0140000 is the stat type of a socket's data or listen
 file. `SYS_POLL` admits `nfds` 0. libt and libthyla-rs have `t_note_dispose` and `T_OINTR`. Pouch's `0070` carries `__NR_note_dispose`.
 
+**The peer's child (2026-12-26, operator vote 238).** `SYS_SRV_PEER_CHILD` = 147: `connection_handle`,
+`child_pid`, `out_va`. It answers `SYS_SRV_PEER`'s record (`struct srv_peer_info`, unchanged) for a living
+direct child of the connection's peer, for the service's poster only. `console` is the child's mark now, where
+`SYS_SRV_PEER` gives the peer's at the mint. It answers errnos where `SYS_SRV_PEER` answers -1: EBADF, EINVAL
+(0, or a pid past 0x7FFFFFFF: never cut), ESRCH (one answer for nobody's pid, another's child, a dead one and a
+peer that is gone), EFAULT; and EACCES before all but a range that cannot be the caller's memory, for a caller
+without `CAP_GRANT_CLEARANCE`, because a child, unlike a peer, did not show itself to the service. libthyla-rs has `t_srv_peer_child`; libt mirrors neither
+call. `SYS__NATIVE_TOP` is 148 and `VIV_NATIVE_CEILING` 147.
+
 **One transfer over several buffers (2026-12-25, operator vote 225).** `SYS_VECTOR_IO` = 146:
 `fd`, an array of `struct t_vec` (`base`, `len`; 16 bytes, a Linux iovec's layout), `count` up
 to `SYS_VECTOR_MAX` = 1040, `off`, `flags` (`SYS_VECTOR_WRITE` 1, `SYS_VECTOR_AT` 2). It answers
@@ -575,8 +584,7 @@ sixteen entries that a library may put around its caller's own: a header in fron
 room for the end of a message that is longer than the caller asked for. The array is judged
 whole before a byte moves, and the order of the refusals is flags and `off`, then the
 descriptor, then the count, then the lengths of all entries, then the memory they name. The call is
-[[sub-kernel-syscall-dispatch]]'s "Staging". `SYS__NATIVE_TOP` is 147 and `VIV_NATIVE_CEILING`
-146. libt and libthyla-rs have `t_vector_io`; Pouch's readv, writev, preadv, pwritev and socket
+[[sub-kernel-syscall-dispatch]]'s "Staging". libt and libthyla-rs have `t_vector_io`; Pouch's readv, writev, preadv, pwritev and socket
 calls are on it (0085).
 
 **Offer and claim (2026-12-22, B-4 vote 5).** `SYS_OFFER` = 144: `end`, an array of

@@ -13261,12 +13261,10 @@ static s64 sys_srv_accept_handler(u64 service_h_raw) {
 // SrvPeerOp resolves the peer FRESH every op; ConnOpPeerWasLive — a dead
 // peer fail-closes.
 //
-// Returns 0 on success (*out filled), -1 on failure.
-VISIBLE_IF_KERNEL_TESTS
-int sys_srv_peer_for_proc(struct Proc *p, hidx_t conn_h,
-                          struct srv_peer_info *out) {
-    if (!p || !out) return -1;
-
+// The connection such a query is about, for its service's poster: the peer's
+// stripes and console mark as they were captured at the mint. 0, or -1.
+static int srv_conn_of_poster(struct Proc *p, hidx_t conn_h,
+                              u64 *peer_stripes_out, bool *peer_console_out) {
     // Resolve the connection handle: a KObj_Spoor endpoint the caller
     // holds (SYS_SRV_ACCEPT minted it). RIGHT_READ is defense-in-depth —
     // the accept installs READ|WRITE on the endpoint.
@@ -13307,6 +13305,20 @@ int sys_srv_peer_for_proc(struct Proc *p, hidx_t conn_h,
     u64 caller = proc_stripes(p);
     if (caller == 0)                            return -1;
     if (server_stripes != caller)               return -1;
+    *peer_stripes_out = peer_stripes;
+    *peer_console_out = peer_console;
+    return 0;
+}
+
+// Returns 0 on success (*out filled), -1 on failure.
+VISIBLE_IF_KERNEL_TESTS
+int sys_srv_peer_for_proc(struct Proc *p, hidx_t conn_h,
+                          struct srv_peer_info *out) {
+    if (!p || !out) return -1;
+
+    u64  peer_stripes = 0;
+    bool peer_console = false;
+    if (srv_conn_of_poster(p, conn_h, &peer_stripes, &peer_console) != 0) return -1;
 
     // Live caps + identity + the dead-Proc guard: re-find the peer by
     // stripes under the process-table lock. A peer that exited / is a
@@ -13343,6 +13355,38 @@ int sys_srv_peer_for_proc(struct Proc *p, hidx_t conn_h,
     // V-4a-0b: the peer's pid, same alive gate as caps/identity -- a dead peer
     // reports 0, never a pid a REUSED table entry now owns.
     out->pid          = peer_alive ? (u32)peer_pid : 0u;
+    return 0;
+}
+
+// SYS_SRV_PEER_CHILD: the contract stands at the number. A child that is not
+// there and one that is not the peer's are one answer, so a peer learns nothing
+// about processes that are none of its own.
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_srv_peer_child_for_proc(struct Proc *p, hidx_t conn_h, u64 child_pid,
+                                struct srv_peer_info *out) {
+    if (!p || !out)                                return -T_E_INVAL;
+    if (!(__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & (caps_t)CAP_GRANT_CLEARANCE))
+        return -T_E_ACCES;
+    if (child_pid == 0 || child_pid > 0x7FFFFFFFu) return -T_E_INVAL;
+
+    u64  peer_stripes = 0;
+    bool peer_console = false;
+    if (srv_conn_of_poster(p, conn_h, &peer_stripes, &peer_console) != 0)
+        return -T_E_BADF;
+
+    struct proc_child_facts c;
+    if (!proc_child_snapshot_by_stripes(peer_stripes, (int)child_pid, &c))
+        return -T_E_SRCH;
+
+    out->stripes      = c.stripes;
+    out->caps         = (u64)c.caps;
+    out->console      = c.console_attached ? 1u : 0u;
+    out->alive        = 1u;
+    out->principal_id = c.principal_id;
+    out->primary_gid  = c.primary_gid;
+    out->flags        = (c.renderer ? SRV_PEER_FLAG_CONSOLE_RENDERER : 0u)
+                      | (c.console_owner ? SRV_PEER_FLAG_CONSOLE_OWNER : 0u);
+    out->pid          = (u32)child_pid;
     return 0;
 }
 
@@ -13402,6 +13446,23 @@ static s64 sys_seat_import_handler(u64 conn, u64 share_id) {
     return sys_seat_import_for_proc(t->proc, conn, share_id);
 }
 
+// One record of a peer into the caller's memory: 0, or -1 with nothing left of it.
+VISIBLE_IF_KERNEL_TESTS
+int srv_peer_info_store(u64 out_va, const struct srv_peer_info *info) {
+    // Store the struct per-byte with fault fixup (the sys_wait_pid_handler
+    // pattern). On a partial-write fault, scrub the bytes already written
+    // so userspace can never read a torn peer identity, then fail.
+    const u8 *bytes = (const u8 *)info;
+    for (u64 i = 0; i < sizeof(*info); i++) {
+        if (uaccess_store_u8(out_va + i, bytes[i]) != 0) {
+            for (u64 j = 0; j < i; j++)
+                (void)uaccess_store_u8(out_va + j, 0);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static s64 sys_srv_peer_handler(u64 conn_h_raw, u64 out_va) {
     struct Thread *t = current_thread();
     if (!t)                                            return -1;
@@ -13417,18 +13478,19 @@ static s64 sys_srv_peer_handler(u64 conn_h_raw, u64 out_va) {
     if (sys_srv_peer_for_proc(p, sys_hidx_arg(conn_h_raw), &info) != 0)
         return -1;
 
-    // Store the struct per-byte with fault fixup (the sys_wait_pid_handler
-    // pattern). On a partial-write fault, scrub the bytes already written
-    // so userspace can never read a torn peer identity, then fail.
-    const u8 *bytes = (const u8 *)&info;
-    for (u64 i = 0; i < sizeof(info); i++) {
-        if (uaccess_store_u8(out_va + i, bytes[i]) != 0) {
-            for (u64 j = 0; j < i; j++)
-                (void)uaccess_store_u8(out_va + j, 0);
-            return -1;
-        }
-    }
-    return 0;
+    return srv_peer_info_store(out_va, &info);
+}
+
+static s64 sys_srv_peer_child_handler(u64 conn_h_raw, u64 child_pid, u64 out_va) {
+    struct Thread *t = current_thread();
+    if (!t || !t->proc)                                return -T_E_INVAL;
+    if (!sys_validate_user_buf(out_va, sizeof(struct srv_peer_info)))
+        return -T_E_FAULT;
+
+    struct srv_peer_info info = {0};
+    s64 rc = sys_srv_peer_child_for_proc(t->proc, sys_hidx_arg(conn_h_raw), child_pid, &info);
+    if (rc != 0) return rc;
+    return srv_peer_info_store(out_va, &info) == 0 ? 0 : -T_E_FAULT;
 }
 
 // The connection behind the caller's descriptor, with a reference, when the descriptor is that
@@ -13768,7 +13830,8 @@ static s64 sys_account_handler(u64 handle_raw, u64 op, u64 rec_va, u64 rec_size)
 //
 // Both syscalls return 0 on success (a synthetic "wrote frame" ack; we
 // don't echo the byte count since this is a syscall, not an fd write)
-// and -1 on any gate fail / bad args / table full / no pending grant.
+// and -1 on any gate fail / bad args / no living Proc with the stripes / no
+// pending grant.
 // =============================================================================
 
 static s64 sys_cap_grant_handler(u64 cap_mask, u64 target_stripes) {
@@ -19218,6 +19281,11 @@ static void syscall_native_switch(struct exception_context *ctx) {
     case SYS_SRV_PEER:
         ctx->regs[0] = (u64)sys_srv_peer_handler(ctx->regs[0],
                                                  ctx->regs[1]);
+        return;
+
+    case SYS_SRV_PEER_CHILD:
+        ctx->regs[0] = (u64)sys_srv_peer_child_handler(ctx->regs[0], ctx->regs[1],
+                                                       ctx->regs[2]);
         return;
 
     case SYS_POLL:

@@ -65,9 +65,9 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**820 owned · 34 unowned · 854 files (96% owned) · ~13312 unswept lines.**
+**820 owned · 35 unowned · 855 files (95% owned) · ~13446 unswept lines.**
 
-Excluded as harness and counted here rather than dropped: **108 files, ~56084 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
+Excluded as harness and counted here rather than dropped: **108 files, ~56190 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
 | area | owned | unowned | unswept lines |
 |---|---:|---:|---:|
@@ -77,6 +77,7 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56084 li
 | kernel | 214 | 10 | 1243 |
 | usr/gl-sdl-prove | 0 | 1 | 262 |
 | usr/libthyla-rs | 39 | 1 | 196 |
+| usr/corvus | 9 | 1 | 134 |
 | usr/lib | 139 | 1 | 72 |
 | usr/bus-probe-child | 0 | 1 | 63 |
 | usr/tapestryd | 20 | 1 | 2 |
@@ -84,7 +85,6 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56084 li
 | mm | 8 | 0 | 0 |
 | usr/aurora | 5 | 0 | 0 |
 | usr/coreutils | 69 | 0 | 0 |
-| usr/corvus | 9 | 0 | 0 |
 | usr/curl | 3 | 0 | 0 |
 | usr/diorama | 2 | 0 | 0 |
 | usr/founding | 2 | 0 | 0 |
@@ -149,6 +149,7 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56084 li
 | usr/pouch-hello/pouch-hello-sodium.c | 196 |
 | usr/ports/gnumake/generated/glob.h | 163 |
 | kernel/cpio.c | 154 |
+| usr/corvus/src/child.rs | 134 |
 | usr/pouch-hello/pouch-hello-reentry.c | 133 |
 | usr/pouch-hello/pouch-hello-mallocng-torture.c | 126 |
 | kernel/include/thylacine/9p_transport_mq.h | 105 |

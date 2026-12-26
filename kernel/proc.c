@@ -990,6 +990,13 @@ static struct Proc *proc_find_by_pid_walk(struct Proc *root, int pid) {
     return NULL;
 }
 
+struct Proc *proc_find_by_stripes_locked(u64 stripes) {
+    if (stripes == 0) return NULL;
+    for (struct Proc *q = kproc(); q; q = proc_walk_next(kproc(), q))
+        if (q->stripes == stripes && q->state == PROC_STATE_ALIVE) return q;
+    return NULL;
+}
+
 struct Proc *proc_find_by_pid(int pid) {
     irq_state_t s = proc_table_lock_acquire();
     struct Proc *p = proc_find_by_pid_walk(kproc(), pid);
@@ -3495,7 +3502,7 @@ int proc_set_seat_client(struct Proc *p) {
 // Ordinary pixels come back only through SEAT_RESTORED, never from here.
 static void proc_seat_fail_locked(void) {
     bool owns_episode = g_seat.phase == SEAT_EXCLUSIVE;
-    cap_cancel_imperium_pending(g_seat.grant_stripes, g_seat.grant_session);
+    cap_cancel_grant_locked(g_seat.grant_stripes, g_seat.grant_session);
     g_seat.grant_stripes = g_seat.grant_session = 0;
     g_seat.phase = SEAT_FAILED;
     seat_moved_locked();
@@ -3632,9 +3639,9 @@ int proc_seat_op(struct Proc *p, u32 op, struct seat_message *m) {
             (g_seat.phase == SEAT_RESTORING || g_seat.phase == SEAT_FAILED)) {
         for (u32 i = 0; i < sizeof(g_seat.held); i++) if (g_seat.held[i]) goto done;
         bool failed = g_seat.phase == SEAT_FAILED;
-        // Physical restore + release drainage have completed. This grant-lock
-        // release is the authority commit, ordered with failure by our lock.
-        if (g_seat.grant_stripes && !cap_release_seat_grant(
+        // Physical restore + release drainage have completed. This release is the
+        // authority commit, ordered with failure by our lock.
+        if (g_seat.grant_stripes && !cap_release_seat_grant_locked(
                 g_seat.grant_stripes, g_seat.grant_session)) {
             proc_seat_fail_locked(); goto done;
         }
@@ -3678,9 +3685,10 @@ int proc_seat_op(struct Proc *p, u32 op, struct seat_message *m) {
             args[i] = 0;
             for (u32 j = 0; j < 8; j++) args[i] |= (u64)m->data[i * 8 + j] << (j * 8);
         }
-        // g_proc_table_lock -> grant lock is also the proc-exit order.
-        // Owner death/timeout and publication therefore cannot cross this gate.
-        long granted = cap_register_seat_grant(p, args[0], args[1], args[2], args[3], args[4]);
+        // The grant waits under this same lock, so an owner's death or a timeout
+        // cannot cross its publication.
+        long granted = cap_register_seat_grant_locked(p, args[0], args[1], args[2], args[3],
+                                                      args[4]);
         if (granted >= 0) {
             g_seat.grant_stripes = args[1];
             g_seat.grant_session = (u32)args[3];
@@ -4345,10 +4353,14 @@ u64 proc_stripes(const struct Proc *p) {
     return p->stripes;
 }
 
-// proc_for_each context for proc_peer_snapshot_by_stripes: match an ALIVE
-// Proc by its stripes tag and snapshot the fields a /srv peer query needs.
+// proc_for_each context for proc_peer_snapshot_by_stripes and
+// proc_child_snapshot_by_stripes: match an ALIVE Proc by its stripes tag and
+// snapshot the fields a /srv peer query needs, of that Proc or of one child.
 struct peer_snapshot_ctx {
     u64    stripes;       // IN  — the tag to match
+    int    child_pid;     // IN  — 0: the matched Proc; else its child of that pid
+    u64    taken;         // OUT — the stripes of the Proc the fields are of
+    bool   console;       // OUT — that Proc is console-attached now
     caps_t caps;          // OUT — the matched Proc's live caps
     u32    principal_id;  // OUT — A-1a: the peer's durable identity
     u32    primary_gid;   // OUT — A-1a: the peer's primary group
@@ -4358,35 +4370,49 @@ struct peer_snapshot_ctx {
     bool   found;         // OUT — set once an ALIVE Proc matched
 };
 
+// PRECONDITION: g_proc_table_lock held, and `p` is ALIVE under it.
+static void peer_snapshot_take(struct Proc *p, struct peer_snapshot_ctx *c) {
+    // Atomic as every access to a published Proc's caps is: its writers hold
+    // g_proc_table_lock, its readers in the syscall gates do not.
+    c->caps         = __atomic_load_n(&p->caps, __ATOMIC_ACQUIRE);
+    c->principal_id = p->principal_id;
+    c->primary_gid  = p->primary_gid;
+    // cfg-3: the renderer-role compare rides the SAME g_proc_table_lock
+    // the claim/release/compare discipline writes the pointer under
+    // (proc_for_each holds it across the walk) — a match implies a live
+    // holder; compare-only, never a deref.
+    c->renderer     = (g_console_renderer == p);
+    // N-3a-3 (NOCTURNE.md 6.8): does the matched peer's session OWN the
+    // console (the person at the keyboard)? Compare-only, under the SAME
+    // g_proc_table_lock proc_for_each holds -- exactly the renderer pattern
+    // and console_session_match's own discipline: read the owner's sid (0 if
+    // no owner, e.g. post-SAK -> fail-closed) vs the peer's, never a deref.
+    c->console_owner = console_session_match(
+        g_console_owner ? g_console_owner->sid : 0u, p->sid);
+    // V-4a-0b: the pid rides the SAME alive-gated snapshot as caps +
+    // identity, so a dead/reaped peer fail-closes to 0 -- never a stale
+    // pid a server could resolve against a REUSED table entry.
+    c->pid          = p->pid;
+    c->taken        = p->stripes;
+    c->console      = proc_is_console_attached(p);
+    c->found        = true;
+}
+
 static int peer_snapshot_cb(struct Proc *p, void *arg) {
     struct peer_snapshot_ctx *c = arg;
-    if (p->state == PROC_STATE_ALIVE && p->stripes == c->stripes) {
-        // caps read ATOMICALLY (RW-5 F2): proc_become_legate is a cross-thread
-        // writer of p->caps since A-4a (it does not hold g_proc_table_lock), so
-        // even under this locked walk a plain load is C11-racy vs the legate OR.
-        c->caps         = __atomic_load_n(&p->caps, __ATOMIC_ACQUIRE);
-        c->principal_id = p->principal_id;
-        c->primary_gid  = p->primary_gid;
-        // cfg-3: the renderer-role compare rides the SAME g_proc_table_lock
-        // the claim/release/compare discipline writes the pointer under
-        // (proc_for_each holds it across the walk) — a match implies a live
-        // holder; compare-only, never a deref.
-        c->renderer     = (g_console_renderer == p);
-        // N-3a-3 (NOCTURNE.md 6.8): does the matched peer's session OWN the
-        // console (the person at the keyboard)? Compare-only, under the SAME
-        // g_proc_table_lock proc_for_each holds -- exactly the renderer pattern
-        // and console_session_match's own discipline: read the owner's sid (0 if
-        // no owner, e.g. post-SAK -> fail-closed) vs the peer's, never a deref.
-        c->console_owner = console_session_match(
-            g_console_owner ? g_console_owner->sid : 0u, p->sid);
-        // V-4a-0b: the pid rides the SAME alive-gated snapshot as caps +
-        // identity, so a dead/reaped peer fail-closes to 0 -- never a stale
-        // pid a server could resolve against a REUSED table entry.
-        c->pid          = p->pid;
-        c->found        = true;
+    if (p->state != PROC_STATE_ALIVE || p->stripes != c->stripes) return 0;
+    if (c->child_pid == 0) {
+        peer_snapshot_take(p, c);
         return 1;                 // first match wins — stop the walk
     }
-    return 0;
+    // Its own list, under the lock that every link and unlink of it takes:
+    // a grandchild, a sibling and a child it was given away from are not in it.
+    for (struct Proc *q = p->children; q; q = q->sibling) {
+        if (q->pid != c->child_pid) continue;
+        if (q->state == PROC_STATE_ALIVE) peer_snapshot_take(q, c);
+        break;
+    }
+    return 1;
 }
 
 bool proc_peer_snapshot_by_stripes(u64 stripes, caps_t *caps_out,
@@ -4418,6 +4444,27 @@ bool proc_peer_snapshot_by_stripes(u64 stripes, caps_t *caps_out,
     if (renderer_out)    *renderer_out    = ctx.renderer;
     if (pid_out)         *pid_out         = ctx.pid;
     if (console_owner_out) *console_owner_out = ctx.console_owner;
+    return true;
+}
+
+bool proc_child_snapshot_by_stripes(u64 parent_stripes, int child_pid,
+                                    struct proc_child_facts *out) {
+    if (parent_stripes == 0 || child_pid <= 0 || !out) return false;
+
+    struct peer_snapshot_ctx ctx = { .stripes      = parent_stripes,
+                                     .child_pid    = child_pid,
+                                     .principal_id = PRINCIPAL_NONE,
+                                     .primary_gid  = GID_NONE,
+                                     .found        = false };
+    proc_for_each(peer_snapshot_cb, &ctx);
+    if (!ctx.found) return false;
+    out->stripes          = ctx.taken;
+    out->caps             = ctx.caps;
+    out->principal_id     = ctx.principal_id;
+    out->primary_gid      = ctx.primary_gid;
+    out->renderer         = ctx.renderer;
+    out->console_owner    = ctx.console_owner;
+    out->console_attached = ctx.console;
     return true;
 }
 
@@ -4539,7 +4586,7 @@ int proc_become_legate_locked(struct Proc *p, u64 caps_to_or, u32 session_id,
     // privilege escape imperium_buggy_retag.cfg prints. A PROPAGATING further
     // redeem is refused: propagating never nests (abdicate first) -- the
     // scope's traits are fixed at the join (ScopeTraitsSetOnce). The caller
-    // holds the cap-table lock, so this decision cannot race a peer thread's
+    // holds g_proc_table_lock, so this decision cannot race a peer thread's
     // redeem on the same Proc.
     u32 have = __atomic_load_n(&p->legate_scope_id, __ATOMIC_ACQUIRE);
     if (have != 0u) {
@@ -4585,8 +4632,7 @@ int proc_become_legate_locked(struct Proc *p, u64 caps_to_or, u32 session_id,
 
 #ifdef KERNEL_TESTS
 // For callers that do NOT already hold g_proc_table_lock. The clearance redeem
-// is not one of them: it takes the lifecycle lock itself, before the grant
-// table, and calls the _locked form above.
+// is not one of them: it calls the _locked form above.
 int proc_become_legate(struct Proc *p, u64 caps_to_or, u32 session_id,
                        u64 valid_until, u32 legate_flags) {
     irq_state_t s = proc_table_lock_acquire();
@@ -5622,7 +5668,7 @@ void proc_vouchers_end(struct Proc *p) {
 // Never earlier: a thread that is not the last may leave a Proc that lives on,
 // as a doomed thread leaves an exec's (ARCH 7.3.3). The Proc's /srv services
 // are tombstoned and their backlogs drained to EOF (specs/corvus.tla
-// ServiceTombstone) and its pending /cap grants dropped; then its handles close
+// ServiceTombstone); then its handles close
 // (`close`); then the weft shares the kernel never claimed go with their I-30
 // pins (weft.tla ShareBoundedByFlow). The weft release follows the close, whose
 // first step quiesces the Proc's devices, because a pin can be a DMA or hostmem
@@ -5630,7 +5676,6 @@ void proc_vouchers_end(struct Proc *p) {
 // locks, so this runs with no lock held.
 static void proc_exit_last_out(struct Proc *p, bool close) {
     srv_proc_exit_notify(p);
-    cap_proc_exit_notify(p);
     if (close) {
         exit_close_test_window();
         proc_close_handles_at_exit(p);

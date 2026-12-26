@@ -1445,6 +1445,11 @@ EFAULT. The cursor goes by the answer, once, after the copy (`rw_file_read_at`, 
 (R2K-2), so a peer thread's lseek in between left it negative; and it asked `seekable`,
 which a terminal is (R3K-2).
 
+**The two peer queries share their gate and their way out.** `srv_conn_of_poster` resolves the connection,
+refuses the client's end and asks that the caller posted the service; `srv_peer_info_store` writes the record and
+leaves nothing of it behind a fault. `sys_srv_peer_for_proc` and `sys_srv_peer_child_for_proc` differ in whom they
+then look up.
+
 **The vector calls are one function**, `sys_vector_io`: SYS_VECTOR_IO with a direction
 and perhaps a position, and a guest's readv and writev, which differ in the most
 entries they may have (1040 and 1024). It looks the descriptor up once, before the

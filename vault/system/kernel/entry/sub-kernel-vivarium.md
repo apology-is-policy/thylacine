@@ -12,9 +12,12 @@ design: ["docs/VIVARIUM.md", "docs/LINEAGE.md"]
 created: 2026-08-06
 updated: 2026-12-26
 ---
-## Native ceiling 146
+## Native ceiling 147
 
-The native ceiling is SYS_VECTOR_IO, at 146 since 2026-12-25 (operator vote 225). Linux's 146 is
+The native ceiling is SYS_SRV_PEER_CHILD, at 147 since 2026-12-26 (operator vote 238). Linux's 147 is setresuid,
+which has no row: a native program mis-declared as Linux reads ENOSYS, and the native call only reads.
+
+SYS_VECTOR_IO is at 146 (operator vote 225). Linux's 146 is
 setuid, a TIER2 row like setgid: consumed before the native switch, so a Linux Proc never reaches
 the native call. A native program mis-declared as Linux has its fd read as a uid and gets EPERM,
 or 0 when that number is its own uid; 0 says that no byte moved, and none did.

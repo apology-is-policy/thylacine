@@ -4556,7 +4556,7 @@ pty_stop, reader_frame, ...) are recorded per-row in
 
 | Spec action / invariant | Code |
 |---|---|
-| `RedeemFresh(p, G, prop)` | `kernel/devcap.c::cap_redeem_grant_for_writer` (the CLEARANCE arm, under `g_cap_grants.lock`) -> `kernel/proc.c::proc_become_legate` FRESH arm: `legate_scope_alloc` + `legate_caps = G` + `legate_flags = prop` written before the `legate_scope_id` RELEASE store; `PROC_FLAG_LEGATE_ROOT` |
+| `RedeemFresh(p, G, prop)` | `kernel/devcap.c::cap_redeem_grant_for_writer` (the CLEARANCE arm, under `g_proc_table_lock`) -> `kernel/proc.c::proc_become_legate_locked` FRESH arm: `legate_scope_alloc` + `legate_caps = G` + `legate_flags = prop` written before the `legate_scope_id` RELEASE store; `PROC_FLAG_LEGATE_ROOT` |
 | `RedeemFurther(p, G)` | `proc_become_legate` FURTHER arm (`legate_scope_id != 0`): caps OR'd; tag, root status, `legate_caps`, `legate_flags` kept; `legate_valid_until` = the earlier nonzero |
 | the refused PROPAGATING further redeem (no clean action; `BuggyRedeemNest` is admitting it) | `cap_redeem_grant_for_writer`: `writer->legate_scope_id != 0` with `CAP_GRANT_FLAG_PROPAGATING` -> -1 WITHOUT consuming; `proc_become_legate`'s defensive twin |
 | `Fork(parent, child)` / `Flow(parent)` | `kernel/proc.c::rfork_internal`: `pscope` ACQUIRE-loaded first; `flow = legate_caps iff LEGATE_FLAG_PROPAGATING`; `child->caps = (parent & mask) & ~(CAP_ELEVATION_ONLY & ~flow)`; the tag inherit keyed on `pscope`; `child->legate_caps = flow & child->caps` |

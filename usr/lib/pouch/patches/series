@@ -253,5 +253,7 @@
 0088-pouch-cancel.patch
 # 0089: pclose, tmpnam and tempnam asked for Linux numbers that no kernel here answers, and took the refusal for an answer.
 0089-pouch-dead-numbers.patch
+# 0090 (operator vote 238's engine half): posix_spawnattr_setroot_np and _setcaps_np, a child born with a root of its own or none, and with fewer capabilities.
+0090-pouch-spawn-root.patch
 # 0091: a wait until a time of day looks at the clock once a minute, since a step of the clock ends no wait.
 0091-pouch-wall-clock-waits.patch

@@ -5224,7 +5224,7 @@ void test_cons_graphical_seat_grant_and_failure(void) {
     struct seat_message m;
     u64 generation = 0;
     proc_test_seat_reset();
-    cap_reset_table();
+    cap_pending_drop_all();
     bool setup = ep_setup(&f, true, true);
     service = proc_alloc();
     requester = proc_alloc();
@@ -5232,8 +5232,8 @@ void test_cons_graphical_seat_grant_and_failure(void) {
 #define SEAT_CHECK(test, why) do { if (!(test)) { err = why; goto cleanup; } } while (0)
     SEAT_CHECK(setup && service && requester && second, "seat fixture");
     service->state = PROC_STATE_ALIVE;
-    requester->state = PROC_STATE_ALIVE;
-    second->state = PROC_STATE_ALIVE;
+    proc_test_link(requester);   // a grant is made out only to a Proc of the table
+    proc_test_link(second);
     f.trusted->caps |= CAP_GRANT_CLEARANCE;
     SEAT_CHECK(proc_set_seat_service(service) == 0, "service");
     u64 stripes = proc_stripes(requester);
@@ -5278,12 +5278,12 @@ void test_cons_graphical_seat_grant_and_failure(void) {
     SEAT_CHECK(proc_seat_op(service, SEAT_STATUS, &m) == 0 && m.phase == SEAT_FAILED,
                "a serial END does not move the seat");
 cleanup:
-    cap_reset_table();
+    cap_pending_drop_all();
     proc_test_seat_reset();
     ep_teardown(&f);
     if (service) { service->state = PROC_STATE_ZOMBIE; proc_free(service); }
-    if (requester) { requester->state = PROC_STATE_ZOMBIE; proc_free(requester); }
-    if (second) { second->state = PROC_STATE_ZOMBIE; proc_free(second); }
+    if (requester) { proc_test_unlink(requester); requester->state = PROC_STATE_ZOMBIE; proc_free(requester); }
+    if (second) { proc_test_unlink(second); second->state = PROC_STATE_ZOMBIE; proc_free(second); }
     TEST_ASSERT(err == NULL, err ? err : "graphical seat grant and failure");
 #undef SEAT_CHECK
 }
@@ -5643,7 +5643,7 @@ void test_cons_graphical_seat_service_death_grant(void) {
     u64 generation = 0;
     int pid = -1;
     proc_test_seat_reset();
-    cap_reset_table();
+    cap_pending_drop_all();
     bool setup = ep_setup(&f, true, true);
     committed = proc_alloc();
     requester = proc_alloc();
@@ -5654,8 +5654,8 @@ void test_cons_graphical_seat_service_death_grant(void) {
         pid = -1; \
     } while (0)
     SEAT_CHECK(setup && committed && requester, "seat fixture");
-    committed->state = PROC_STATE_ALIVE;
-    requester->state = PROC_STATE_ALIVE;
+    proc_test_link(committed);
+    proc_test_link(requester);
     f.trusted->caps |= CAP_GRANT_CLEARANCE;
     (void)proc_test_serial_sak(1);
     u64 stripes = proc_stripes(requester);
@@ -5672,6 +5672,24 @@ void test_cons_graphical_seat_service_death_grant(void) {
                "control: Corvus reads NORMAL at its generation");
     SEAT_CHECK(cap_redeem_grant_for_writer(committed, CAP_DAC_OVERRIDE) == (long)CAP_USE_WRITE_LEN,
                "control: that restoration committed the grant");
+
+    // The requester ends while its grant is held. The restoration finds nobody to release
+    // it to and fails the seat, so what Corvus polls for never comes at its generation.
+    SEAT_CHECK(seat_test_open(service, f.trusted, &generation), "an episode for a requester that ends");
+    SEAT_CHECK(seat_test_grant(f.trusted, generation, CAP_DAC_OVERRIDE, stripes, 0x2B4) == 0 && cap_pending_count() == 1,
+               "its grant is held");
+    SEAT_CHECK(proc_console_episode(f.trusted, SYS_CONSOLE_EPISODE_END) == 0, "END of its episode");
+    requester->state = PROC_STATE_ZOMBIE;
+    bool committed_to_nobody = seat_test_recover(service, generation);
+    seat_zero(&m, sizeof(m));
+    bool said = proc_seat_op(f.trusted, SEAT_QUERY, &m) == 0 && m.phase == SEAT_FAILED && m.generation == generation;
+    bool again = seat_test_recover(service, generation);
+    requester->state = PROC_STATE_ALIVE;
+    cap_pending_drop_all();
+    SEAT_CHECK(!committed_to_nobody && said, "the restoration commits nothing and says FAILED");
+    seat_zero(&m, sizeof(m));
+    SEAT_CHECK(again && proc_seat_op(f.trusted, SEAT_QUERY, &m) == 0 && m.phase == SEAT_NORMAL &&
+               m.generation != generation, "the next one ends the failure at a moved generation");
 
     // RESTORING: Corvus has sent END and is polling for the commit.
     SEAT_CHECK(seat_test_open(service, f.trusted, &generation), "the next episode opens");
@@ -5708,11 +5726,11 @@ void test_cons_graphical_seat_service_death_grant(void) {
 cleanup:
     if (pid > 0) { __atomic_store_n(&g_epd_state, 2, __ATOMIC_RELEASE); (void)epd_reap(pid); }
     (void)proc_test_serial_sak(1);
-    cap_reset_table();
+    cap_pending_drop_all();
     proc_test_seat_reset();
     ep_teardown(&f);
-    if (committed) { committed->state = PROC_STATE_ZOMBIE; proc_free(committed); }
-    if (requester) { requester->state = PROC_STATE_ZOMBIE; proc_free(requester); }
+    if (committed) { proc_test_unlink(committed); committed->state = PROC_STATE_ZOMBIE; proc_free(committed); }
+    if (requester) { proc_test_unlink(requester); requester->state = PROC_STATE_ZOMBIE; proc_free(requester); }
     TEST_ASSERT(err == NULL, err ? err : "graphical seat service death with a grant");
 #undef SEAT_KILL
 #undef SEAT_CHECK

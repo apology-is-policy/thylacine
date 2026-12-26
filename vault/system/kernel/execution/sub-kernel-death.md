@@ -279,7 +279,7 @@ ends a claim early -- so it never publishes the ZOMBIE without a group claim.
 **What the last thread owes.** `proc_exit_last_out(p, close)` runs on both exit
 paths, in the window below, by the last live thread only: the Proc's /srv
 services are tombstoned and their backlogs drained to EOF
-([[sub-kernel-devsrv]]), its pending /cap grants dropped ([[sub-kernel-caps]]),
+([[sub-kernel-devsrv]]),
 then its handles close, then the vouchers it made on connections that outlive it end
 ([[sub-kernel-voucher]]; an exec ends them too), then the weft shares the kernel never claimed are
 released with their pins ([[sub-kernel-weft]]) -- after the close, whose first
