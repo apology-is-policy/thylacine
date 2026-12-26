@@ -250,5 +250,5 @@ the status it passes on. It is the one way to narrow a whole session, whose own 
 
 `capacity-probe session` says what account it is on, what that has taken and what it may still have, in KiB, on its
 output and on the serial line. `capacity-probe hold N` attaches N MiB, sets N more aside at the root file system's
-connection, which all sessions share, says the same line and stays until it is ended; it looks at its bytes each
-second. joey uses both to look at four sessions at once ([[sub-stratum-boot]]).
+connection, which all sessions share, says the same line and stays until it is ended, or for S seconds with
+`hold N S`; it looks at its bytes each second. joey uses both to look at four sessions at once ([[sub-stratum-boot]]).

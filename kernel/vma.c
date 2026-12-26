@@ -817,7 +817,7 @@ int vma_unmap_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
     return detach_in(as, exempt, payer, vaddr, length, 0, false, out);
 }
 
-bool vma_leaving_piece_in(struct AddrSpace *as, struct vma_gone *gone, struct vma_dead *dead) {
+void vma_leaving_piece_in(struct AddrSpace *as, struct vma_gone *gone) {
     size_t left = SCHED_LOOP_STRIDE;
     for (struct Vma *v; left > 0 && (v = gone->leaving) != NULL; ) {
         if (v->magic != VMA_MAGIC) extinction("vma_leaving_piece_in: corrupted mapping");
@@ -827,7 +827,7 @@ bool vma_leaving_piece_in(struct AddrSpace *as, struct vma_gone *gone, struct vm
             if (stop < v->vaddr_end) {
                 v->burrow_offset += stop - v->vaddr_start;
                 v->vaddr_start    = stop;
-                return true;
+                return;
             }
             left -= n;
             if (n == 0) left--;
@@ -836,9 +836,8 @@ bool vma_leaving_piece_in(struct AddrSpace *as, struct vma_gone *gone, struct vm
         }
         gone->leaving = v->next;
         v->next = NULL;
-        vma_go_in(as, gone->settles, v, dead);
+        vma_go_in(as, gone->settles, v, &gone->dead);
     }
-    return gone->leaving != NULL;
 }
 
 // DISTRO D-3b as rebuilt at B-1a': the range detach, then the insert. See vma.h.

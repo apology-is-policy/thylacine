@@ -2806,6 +2806,7 @@ void test_long_loops_dying_unmap(void);
 void test_long_loops_leaves_go_last(void);
 void test_long_loops_fork(void);
 void test_long_loops_one_leaves_at_a_time(void);
+void test_long_loops_help_frees_nothing(void);
 void test_long_loops_the_older_ends_first(void);
 void test_long_loops_kinds_that_leave(void);
 void test_long_loops_protect_refused_late(void);

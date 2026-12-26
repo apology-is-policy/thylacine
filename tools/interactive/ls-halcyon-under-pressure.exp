@@ -21,7 +21,8 @@
 # loses the compositor's transport, and its loop then ends.
 #
 # Needs an image with the Instrument profile, whose login starts the shell:
-# THYLACINE_HALCYON_PROFILE=instrument tools/build.sh kernel --config ci
+# THYLACINE_HALCYON_PROFILE=instrument tools/build.sh kernel --config ci. Leg `pool` also needs joey's boot
+# probes in it, for one of them gives michael the level imperium.
 set ::env(THYLACINE_ACCEL) hvf
 set ::env(THYLACINE_TEST_GPU_SEVER) 1
 set ::env(THYLACINE_SERIAL_SAK) 0
@@ -287,7 +288,7 @@ lc_within 30 {
     -re {EXTINCTION:|corvus: imperium: request from michael [^\r\n]*awaiting the SAK} {
         if {$expect_out(0,string) eq "EXTINCTION:"} { lc_extinction_fail "a request for authority with no memory" }
     }
-    timeout { lc_fail "a request for authority does not reach corvus" }
+    timeout { lc_fail "a request for authority does not reach corvus (an image without boot probes grants none)" }
     eof { lc_fail "EOF at a request for authority" }
 }
 key "ctrl+alt+f10"

@@ -114,6 +114,7 @@ AGAIN = [
      "a session's last file ends the session that took its place, and that one's last holder lets the "
      "image cache's files of it go"),
     (["attached_destroy_inner"], 2, "the one that took its place ends below it"),
+    (["free_pages"], 2, "a block's last page can let its account go, and that a page of the slab's"),
 ]
 # (caller, callee, reason): the reference the caller drops there is never the last one, so
 # nothing is freed below it.

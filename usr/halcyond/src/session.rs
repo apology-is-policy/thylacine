@@ -2894,6 +2894,7 @@ pub fn run(home: Option<String>) -> i64 {
                 drop_caches(&ring, &mut gs, Leaves::Most);
             }
             let mut lost = false;
+            let slow = relief.soon().is_none();
             while relief.due(now) {
                 let Some((leaf, ask)) = relief.look(ring.figures(), now) else { break };
                 let Ask::Offer(e) = ask else {
@@ -2919,7 +2920,8 @@ pub fn run(home: Option<String>) -> i64 {
                 relayout |= took.is_ok() && e.kind == TEV_CONFIGURE;
                 if took.is_ok() && t.drawable() {
                     let left = ring.figures().room >> 10;
-                    say!("halcyond: tile {} has its pixels after a refusal, {} KiB left", leaf, left);
+                    let how = if slow { " (a slow look)" } else { "" };
+                    say!("halcyond: tile {} has its pixels after a refusal, {} KiB left{}", leaf, left, how);
                 }
                 if let (Err(why), Answer::Over) = (&took, answer) {
                     say!("halcyond: tile {} refused again {:?}", leaf, why);

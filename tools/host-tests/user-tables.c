@@ -511,6 +511,7 @@ int main(int argc, char **argv) {
     _g_zone_base_pfn = kva_to_pa(g_arena) / PAGE_SIZE;
     burrow_init();
     vma_init();
+    retain_init();
     if (argv[3][0] == 'r') return random_calls(n);
     burrow_piece_pause_hook_for_test(between);
     printf("ok; ");

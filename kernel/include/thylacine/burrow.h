@@ -1083,8 +1083,8 @@ int burrow_dontneed(struct Proc *p, u64 vaddr, size_t length);
 // leaves of a long range go ahead in pieces, which nobody sees; then one hold decides,
 // and takes the whole range from its addresses (vma_unmap_in); then what it held is given
 // back in pieces. So a refused call changes nothing, and a sibling thread finds the range
-// mapped whole or not at all. The budget has every page back when the call returns; the
-// free of the last of them may still be under way, if another call took that over.
+// mapped whole or not at all. When the call returns every page is free that nothing else
+// holds, and paid for by nobody, whoever helped.
 //
 // The caller holds no lock and has checked that the range may go. Returns 0; the
 // detach's refusal; -T_E_IO for a thread that is to die, with nothing unmapped.

@@ -292,8 +292,11 @@ against the last five. The three share `under-limit.tcl`. On the Pi, on whole bo
 F10 with 24 MiB left, needs a kernel whose pool is what is free (S29-543, corona/pool-free). All three passed there with that kernel,
 with the first's leg `placard` and the second's leg `dark`, which are red with the programs from before their cures. The third's 30 rounds left the session
 0 and 16 KiB more at rest in two runs, and what the kernel holds for it was the same to the KiB.
-Not run yet: the first's legs `short` (the caches go at a warning) and `given` (a tile has its pixels once another program ended), and the second's `dark` as it
-is now, where the picture comes by itself.
+The first's legs `short` (the caches go at a warning) and `given` (a tile has its pixels once another program ended), and the second's `dark`,
+where the picture comes by itself, passed on the Pi on 2026-12-26 (27722b6a2, joey without its probes). The slow look alone kept `given` green, so
+nothing held the watch's half (audit round 10 A, F4). A tile that a slow look relieved is now said to be, `given` refuses that, and `little` has it: 6 MiB
+come back of about 100, which changes no level. Not run yet: `given` as it is now, and `little`. The second's leg `pool` wants an image with joey's boot
+probes, one of which gives michael the level imperium.
 
 ## Compositor gone: the console renderer re-attaches (December 15, M86 d)
 

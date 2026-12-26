@@ -22,6 +22,23 @@ needed the operator.
 
 
 ---
+## 2026-12-26 (corona, 09:54Z-10:10Z): the host fixtures build again, and an unmap returns when its memory is free
+
+Branch corona/relief, on 82dbc9a19. Opus 5.6. The rest of audit round 10. Nothing of this has booted.
+
+**The build's P0 (S29-566) had a fifth fixture.** The review named four that did not compile against the merged kernel. The whole set of 45 showed another, `service-admission`: `srv_publish_paid`, a cure of my own from the morning (c7fe0167a), stands in the slice of devsrv.c that it compiles. So the tree could not have built an image before any merge either; my last run of the whole set was three hours older than that commit. It now has a payer of its own and asks that nobody queues unpaid and that a refused open is paid back (4 planted faults, red). The commit script runs the set from now on.
+
+**The mapping fixtures had to learn who pays for a claim.** Six empty stubs would have made them link. Instead `retain.c` is compiled in, over two programs' accounts under a session's, whose lock must not be taken under another; a struct knows its cache; and the random calls lend memory and map device buffers, cut them, and close them before their mappings. My first version asked for pieces of lent memory, and the fault "a piece without its claim" passed: a lent mapping is never cut (vma.c refuses it), only a program's own device window is. The fault found the hole in the test, not in the kernel. No defect in the split, merge or unmap code came out of it.
+
+**An unmap could return before its memory was free (S29-567).** A fork, or another long unmap, helps an unmap that gives back in pieces, and freed what died in the pieces it took. The unmap could end first, and its program, at the limit of its account, be refused as much memory as it had just given back. What dies in a helper's piece now goes to the unmap's own record, under the lock, and the unmap frees it before it returns. A fork closes no file of another's unmap any more, which the file fixture now asserts. On the host a sleeping unmap may end wherever the CPU is offered; with the old rule planted it returns with a page still in use.
+
+**A red scenario with a wrong diagnosis of mine behind it (S29-570).** `ls-halcyon-under-pressure` ended with "a request for authority does not reach corvus" on the Pi. Only joey's boot probes give michael the level imperium, and this image had a joey without them. The same red on 12-25 (S29-535) I had put down to the pool's promise, because a whole boot with that cure passed: two things differed and I named one. The scenario now says so itself. To be confirmed in a guest.
+
+**Which look found the memory (S29-564).** Halcyon looks again when its account's level falls, and every two seconds besides, so the leg `given` was green with either one gone. The session now says when it was the slow look; `given` refuses that, and a new leg `little` gives back 6 MiB of about 100, which changes no level.
+
+**Seen on the Pi before all this, on 27722b6a2:** `ls-halcyon-relief` with every leg, `pty-4`, `tile-follow`, and `ls-halcyon-under-pressure` up to the leg above. **Not run:** the kernel test `long_loops.help_frees_nothing`, the two legs, the stack check with its new row for a block whose last page lets its account go (S29-568).
+
+---
 ## 2026-12-26 (corona, 09:35Z-09:50Z): the first boot and two reviewers find the same wrong zero
 
 Branch corona/relief. Opus 5.6. Audit round 10 over the merged tree a92f25688, two Opus reviewers: part A (the five approved changes) 1 P0, 1 P2, 3 P3; part B (the merges, round 9's cures, the pool) 1 P0 of the build and 3 P3, no defect in the merged kernel.

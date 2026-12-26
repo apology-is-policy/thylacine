@@ -63,6 +63,7 @@ static struct Thread *current_thread(void) { return NULL; }
 static u64 timer_now_ns(void) { return 0; }
 static bool client_self_dying(void) { return false; }
 static bool client_stop_pending(struct Thread *t) { (void)t; return false; }
+static bool client_stop_came(struct Thread *t) { return client_stop_pending(t); }
 static int client_debug_stop_park(struct p9_client *c,struct p9_rpc *rpc) { (void)c;(void)rpc; return 0; }
 static void client_pump_or_park_locked(struct p9_client *c,struct p9_rpc *rpc,size_t room,u64 again) {
     (void)c;(void)rpc;(void)room;(void)again;fputs("blocking engine reached\n",stderr);exit(1);

@@ -4742,6 +4742,7 @@ struct test_case g_tests[] = {
     { "long_loops.leaves_go_last",                            test_long_loops_leaves_go_last,                   false, NULL },
     { "long_loops.fork",                                      test_long_loops_fork,                             false, NULL },
     { "long_loops.one_leaves_at_a_time",                      test_long_loops_one_leaves_at_a_time,             false, NULL },
+    { "long_loops.help_frees_nothing",                        test_long_loops_help_frees_nothing,               false, NULL },
     { "long_loops.the_older_ends_first",                      test_long_loops_the_older_ends_first,             false, NULL },
     { "long_loops.kinds_that_leave",                          test_long_loops_kinds_that_leave,                 false, NULL },
     { "long_loops.protect_refused_late",                      test_long_loops_protect_refused_late,             false, NULL },

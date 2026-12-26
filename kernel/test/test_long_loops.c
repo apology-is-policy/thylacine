@@ -931,6 +931,37 @@ void test_long_loops_one_leaves_at_a_time(void) {
     TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
 }
 
+// A fork finishes what another's unmap has still to give back, and frees nothing of it: that
+// is left to the unmap, which does not return before. Freed by the fork, the last of it could
+// still count at a limit when the program of the unmap asks for as much again.
+static u64 g_ll_live, g_ll_kept;
+static void ll_help_at_a_gap(u64 at) {
+    if (at || g_ll_did) return;
+    g_ll_did = true;
+    spin_lock(&g_ll_p->as->lock);
+    if (burrow_fork_ahead(g_ll_p->as)) return;
+    bool left = false;
+    for (struct vma_gone *g = g_ll_p->as->leaving; g; g = g->next) left |= g->leaving != NULL;
+    spin_unlock(&g_ll_p->as->lock);
+    g_ll_made = left ? -1 : 0;
+    g_ll_kept = burrow_total_created() - burrow_total_destroyed() - g_ll_live;
+}
+void test_long_loops_help_frees_nothing(void) {
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    g_ll_live   = burrow_total_created() - burrow_total_destroyed();
+    u64 va      = ll_many(p, 600);
+    g_ll_made   = -1;
+    g_ll_kept   = 0;
+    g_ll_beside = ll_help_at_a_gap;
+    s64 rc = va ? ll_counted_detach(p, va, 600 * PAGE_SIZE) : -1;
+    const u64 after = burrow_total_created() - burrow_total_destroyed() - g_ll_live;
+    ll_space_free(p);
+    TEST_ASSERT(va && rc == 0 && g_ll_made == 0, "fixture: a fork takes over the last of 600 mappings");
+    TEST_EXPECT_EQ(g_ll_kept, 88ull, "their Burrows are the unmap's to free");
+    TEST_EXPECT_EQ(after, 0ull, "and it has when it returns");
+}
+
 // Two calls give back at once and the one that began first ends first: only its own entry
 // goes, for the other's is on a stack that is still in use.
 void test_long_loops_the_older_ends_first(void) {

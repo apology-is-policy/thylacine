@@ -404,9 +404,10 @@ a cut that is refused its second piece gives the first one's share back, and the
 sleep. So a removal adds both to a `struct vma_dead` of its caller's: the Burrows that lost their
 last mapping, and the holds that did. `vma_dead_finish`, after the unlock, frees the Burrows and
 then settles the claims, so the account pays until the pages have gone. The record is on the
-caller's stack and no other removal sees it. An unmap of a long range has one in its `struct
-vma_gone`, for the mappings that go in the hold, and one for each later piece
-(`vma_leaving_piece_in`). No mapping that leaves late has a claim: `may_leave` admits neither a
+caller's stack and no other removal sees it, with one exception. An unmap of a long range has it
+in its `struct vma_gone`, for the mappings that go in the hold and then for those of each later
+piece, which another call may take (`vma_leaving_piece_in`). So it is under `as->lock` while the
+unmap is linked, and only the unmap's own call finishes it. No mapping that leaves late has a claim: `may_leave` admits neither a
 share nor a device window, and nothing else is claimed. A free inline (`vma_free`) is for a mapping that has no claim,
 and stops the machine at one that ends there.
 

@@ -1068,11 +1068,15 @@ phenotype's `munmap`, for a range of any length. It has three steps.
    A mapping past that leaves the list with what it holds.
 3. *What left is given back* (`burrow_gone_end`), a piece at a time. `struct vma_gone` is on
    the call's stack and linked in `AddrSpace.leaving` until it is empty, and the call does
-   not return before.
+   not return before. Another call that helps (`leaving_finish_in`) takes pieces, under the lock,
+   but what is dead after one it leaves in `gone->dead` for the unmap's own call, which frees it.
 
 So a refused call changes nothing, a sibling finds the range mapped whole or not at all,
-and the budget has every page back when the call returns. (The free of the last of them may
-still be under way, if another call took that over.) A thread that is to die ends the
+and when the call returns every page that nothing else holds is free: the space's budget, the
+account and the pool have it back. Until 2026-12-26 a helper freed what it had taken, so an unmap
+could return first, and a program at its account's limit be refused the memory it had just given
+back (audit round 10 B, F2; `long_loops.help_frees_nothing`, and on the host a sleeping unmap
+that ends inside its helper). A thread that is to die ends the
 call in the first step only, with nothing unmapped (`long_loops.dying_unmap`). The first form (2026-12-25, never on
 `main`) unmapped piece by piece, and what a sibling mapped meanwhile could have it refused
 after its first piece (audit round 28, F2).

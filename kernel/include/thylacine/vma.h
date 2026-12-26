@@ -379,7 +379,7 @@ int vma_detach_range_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
 // What an unmap took from its addresses and has still to give back. It lives with the
 // call, which does not return before burrow_gone_end has emptied it.
 struct vma_gone {
-    struct vma_dead  dead;      // of the mappings that went in the hold
+    struct vma_dead  dead;      // of the mappings that are gone; while `linked`, under as->lock
     struct Vma      *leaving;   // mappings in no list of the space, linked by `next`
     struct vma_gone *next;      // AddrSpace.leaving
     u64              tables;    // from here to tables_end empty tables are still linked
@@ -409,8 +409,8 @@ int vma_unmap_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
                  u64 vaddr, u64 length, struct vma_gone *out);
 
 // Releases SCHED_LOOP_STRIDE pages of what is leaving, a mapping with none counting for
-// one. False when nothing is left. Caller holds as->lock, and finishes *dead after it.
-bool vma_leaving_piece_in(struct AddrSpace *as, struct vma_gone *gone, struct vma_dead *dead);
+// one. Any call may, under as->lock; what is dead then is in gone->dead, for the unmap's own.
+void vma_leaving_piece_in(struct AddrSpace *as, struct vma_gone *gone);
 
 // DISTRO D-3b / B-1a': place a mapping at a CHOSEN address over whatever is
 // there. The MAP_FIXED primitive: musl's map_library reserves a whole-span

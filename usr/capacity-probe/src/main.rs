@@ -876,10 +876,10 @@ fn say_memory(mode: &str) -> i64 {
     0
 }
 
-// `capacity-probe hold <N>`: N MiB of its own and N more set aside at the root file system's
-// connection, which every session shares, until something ends it. It looks at its bytes each
-// second and ends by itself only if one is another.
-fn hold_mode(mib: u64) -> i64 {
+// `capacity-probe hold <N> [<S>]`: N MiB of its own and N more set aside at the root file system's
+// connection, which every session shares, for S seconds or until something ends it. It looks at its
+// bytes each second and ends before only if one is another.
+fn hold_mode(mib: u64, secs: u64) -> i64 {
     let Some(bytes) = mib.checked_mul(MIB).filter(|&b| b != 0) else { return fail("hold-what") };
     let root = unsafe { t_open(T_WALK_OPEN_FROM_ROOT, b"/".as_ptr(), 1, T_OREAD) };
     if root < 0 {
@@ -905,12 +905,13 @@ fn hold_mode(mib: u64) -> i64 {
     if say_memory("hold") != 0 {
         return 1;
     }
-    loop {
+    for _ in 0..secs {
         if words().any(|w| unsafe { read_volatile(w) } != PATTERN ^ w as u64) {
             return fail("hold-bytes");
         }
         let _ = sleep(Duration::from_millis(1000));
     }
+    say_memory("hold-ends")
 }
 
 // `capacity-probe account-wait`: runs until its input ends.
@@ -1542,9 +1543,10 @@ pub extern "C" fn rs_main() -> i64 {
         return say_memory("session");
     }
     if mode == Some(&b"hold"[..]) {
-        return match args.next().and_then(parse_num) {
-            Some(mib) => hold_mode(mib),
-            None => 35,
+        let (mib, secs) = (args.next().and_then(parse_num), args.next().map(parse_num));
+        return match (mib, secs.unwrap_or(Some(u64::MAX))) {
+            (Some(mib), Some(secs)) => hold_mode(mib, secs),
+            _ => 35,
         };
     }
     if mode == Some(&b"account-wait"[..]) {

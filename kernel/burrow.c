@@ -1942,27 +1942,27 @@ static bool leaves_ahead(struct AddrSpace *as, u64 at, u64 end, bool fork) {
     }
 }
 
-// The next piece of what `gone` has to give back. The dead Burrows are freed and the CPU
-// offered with the lock let go; false, with the lock held again, when nothing is left.
-static bool leaving_piece(struct AddrSpace *as, struct vma_gone *gone) {
-    struct vma_dead dead = { 0 };
-    const bool more = vma_leaving_piece_in(as, gone, &dead);
+// After a piece of what leaves: lets the lock go for a sibling and for the CPU, and first of
+// all, in the call whose unmap it is, frees what that piece and others' help left dead.
+static void leaving_gap(struct AddrSpace *as, struct vma_dead *dead) {
     spin_unlock(&as->lock);
-    vma_dead_finish(&dead);
+    if (dead) vma_dead_finish(dead);
     piece_gap(as, 0);
     sched_loop_offer(SCHED_LOOP_STRIDE - 1u);
     spin_lock(&as->lock);
-    return more;
 }
 
 // Gives back what other calls' unmaps have taken and still hold. Others may go on
 // unmapping for as long as they like, so a thread that is to die does not wait for that:
-// true, and then the lock is free.
+// true, and then the lock is free. What dies is left to the unmap's own call, which does not
+// return before it is free: freed here, that call could end first, and its program be refused
+// at a limit for memory it has given back.
 static bool leaving_finish_in(struct AddrSpace *as) {
     struct vma_gone *g = as->leaving;
     while (g) {
         if (!g->leaving) { g = g->next; continue; }
-        (void)leaving_piece(as, g);
+        vma_leaving_piece_in(as, g);
+        leaving_gap(as, NULL);
         if (thread_die_pending(current_thread())) {
             spin_unlock(&as->lock);
             return true;
@@ -2032,17 +2032,23 @@ void burrow_gone_end(struct AddrSpace *as, struct vma_gone *gone) {
         spin_unlock(&as->lock);
         sched_loop_offer(SCHED_LOOP_STRIDE - 1u);
     }
-    vma_dead_finish(&gone->dead);
-    if (gone->linked) {
-        spin_lock(&as->lock);
-        while (gone->leaving && leaving_piece(as, gone)) { }
-        struct vma_gone **at = &as->leaving;
-        while (*at && *at != gone) at = &(*at)->next;
-        if (!*at) extinction("burrow_gone_end: an unmap its space does not know");
-        *at = gone->next;
-        gone->linked = false;
-        spin_unlock(&as->lock);
+    if (!gone->linked) {                 // nobody else has seen it
+        vma_dead_finish(&gone->dead);
+        return;
     }
+    spin_lock(&as->lock);
+    while (gone->leaving || gone->dead.burrows || gone->dead.owed) {
+        vma_leaving_piece_in(as, gone);
+        struct vma_dead dead = gone->dead;
+        gone->dead = (struct vma_dead){ 0 };
+        leaving_gap(as, &dead);
+    }
+    struct vma_gone **at = &as->leaving;
+    while (*at && *at != gone) at = &(*at)->next;
+    if (!*at) extinction("burrow_gone_end: an unmap its space does not know");
+    *at = gone->next;
+    gone->linked = false;
+    spin_unlock(&as->lock);
 }
 
 int burrow_detach_range(struct Proc *p, u64 vaddr, u64 length) {

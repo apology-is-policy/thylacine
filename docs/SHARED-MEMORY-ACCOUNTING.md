@@ -1445,8 +1445,9 @@ as every SDL program does, still takes the room of what is shown (S29-514).
   up than the nearest can be tighter, and only a refusal tells of it (section 18). Until login sets limits nothing has two of them.
 - The run in a guest: `ls-halcyon-relief.exp`, where `capacity-probe under` starts a session in an
   account of its own and narrows it. Nothing else can limit a session from outside login yet. It needs an image
-  with the Instrument profile. Eight legs passed on the Pi on 2026-12-26, on a whole boot. Two came after that and have not run
-  yet: the caches go at a warning, and a tile has its pixels once another program has ended. Each time a tile has its pixels after a refusal the session says what is left,
+  with the Instrument profile. Eight legs passed on the Pi on 2026-12-26, on a whole boot, and that day two more, with joey without its
+  probes: the caches go at a warning, and a tile has its pixels once another program has ended. The second now also asks that news of
+  the level began the look, and a leg behind it that the slow look finds what changes no level; neither has run yet. Each time a tile has its pixels after a refusal the session says what is left,
   and the scenario holds it to the table.
 
 ## 20. MM-4: what each gate has
