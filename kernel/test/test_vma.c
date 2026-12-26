@@ -528,7 +528,8 @@ void test_vma_find_gap_straddle(void) {
 
 // The pieces of one mapping share its claim, and the last to go gives it back. A mapping with
 // a claim of its own is no piece of its neighbour, though the two show one window of one
-// object at one prot.
+// object at one prot. An eager block's mappings differ by their stakes besides; a lazy
+// region that nobody pays for has none, so there the claim is all that tells them apart.
 static int claimed_protect(struct Proc *p, u64 at, u64 len, u32 prot) {
     spin_lock(&p->as->lock);
     int rc = vma_reprotect_range_in(p->as, false, at, len, prot, false);
@@ -543,7 +544,7 @@ static int claimed_detach(struct Proc *p, u64 at, u64 len) {
     vma_dead_finish(&gone);
     return rc;
 }
-static const char *claim_pieces(struct Proc *p, struct Burrow *b) {
+static const char *claim_pieces(struct Proc *p, struct Burrow *b, u64 pages) {
     const char *error = NULL;
     const u64 each = 3u * VA_PAGE, at[2] = { VA_BASE, VA_BASE + each };
     struct retain_hold *hold[2] = { NULL, NULL };
@@ -562,7 +563,7 @@ static const char *claim_pieces(struct Proc *p, struct Burrow *b) {
         if (rc != 0) vma_free(v);
         CP(rc == 0, "in its place");
     }
-    CP(p->as->vma_count == 2u && test_proc_retains(p) == 8u, "one block of eight pages, paid for once");
+    CP(p->as->vma_count == 2u && test_proc_retains(p) == pages, "one object, whole, paid for once");
 
     CP(!claimed_protect(p, at[0] + VA_PAGE, VA_PAGE, VMA_PROT_READ) && p->as->vma_count == 4u,
        "a protect in the middle cuts one in three");
@@ -571,11 +572,11 @@ static const char *claim_pieces(struct Proc *p, struct Burrow *b) {
     CP(!claimed_protect(p, at[0], 2u * each, VMA_PROT_READ) && p->as->vma_count == 2u,
        "a protect of both leaves two");
 
-    kmem_cache_test_refuse("vma-stake", 1);     // an eager block's mappings (struct StakeVma)
+    kmem_cache_test_refuse("vma-stake", 1);     // the mappings that can have a claim (struct StakeVma)
     int no = claimed_protect(p, at[0] + VA_PAGE, VA_PAGE, VMA_PROT_RW);
     CP(kmem_cache_test_refused() && no == -T_E_NOMEM && p->as->vma_count == 2u,
        "a cut whose second piece is refused is not made");
-    CP(!claimed_detach(p, at[1], each) && test_proc_retains(p) == 8u, "one mapping goes, the other pays");
+    CP(!claimed_detach(p, at[1], each) && test_proc_retains(p) == pages, "one mapping goes, the other pays");
     CP(!claimed_detach(p, at[0], each) && test_proc_retains(p) == 0u,
        "and then nothing, whatever a refused cut had begun");
 done:
@@ -585,11 +586,14 @@ done:
 }
 void test_vma_pieces_share_a_claim(void) {
     struct test_retained was = test_retained_now();
-    struct Proc *p = proc_alloc();
-    struct Burrow *b = burrow_create_anon(6u * VA_PAGE, false);
-    const char *error = p && b && test_proc_own_account(p) ? claim_pieces(p, b) : "a Proc, its account and memory";
-    if (p) test_proc_free_drained(p);
-    if (b) burrow_unref(b);
-    TEST_ASSERT(error == NULL, error);
-    TEST_ASSERT(test_retained_same(&was), "no claim, record or account is left");
+    for (u32 lazy = 0; lazy < 2; lazy++) {
+        struct Proc *p = proc_alloc();
+        struct Burrow *b = lazy ? burrow_create_anon_lazy(6u * VA_PAGE) : burrow_create_anon(6u * VA_PAGE, false);
+        const char *error = p && b && test_proc_own_account(p)
+                          ? claim_pieces(p, b, lazy ? 6u : 8u) : "a Proc, its account and memory";
+        if (p) test_proc_free_drained(p);
+        if (b) burrow_unref(b);
+        TEST_ASSERT(error == NULL, error);
+        TEST_ASSERT(test_retained_same(&was), "no claim, record or account is left");
+    }
 }

@@ -115,7 +115,25 @@ static struct page *split(struct page *p) {
 #define PPC_ROOM 8
 struct ppc_try { bool premise, spare, fill, again; u64 before, after; };
 
-static struct ppc_try parked_pages_try(void) {
+static struct page *volatile g_stock_page;
+static volatile bool g_stock_freed, g_stock_exited;
+static void stock_peer(void *arg) {
+    (void)arg;
+    free_pages(g_stock_page, 0);
+    __atomic_store_n(&g_stock_freed, true, __ATOMIC_RELEASE);
+    test_kthread_park_terminal(&g_stock_exited);
+}
+static void free_on_a_peer(struct Thread *t, struct page *p) {
+    const unsigned cpu = (smp_cpu_idx_self() + 1u) % smp_cpu_count();
+    g_stock_page = p;
+    ready_on(cpu, t);
+    (void)gic_send_ipi(cpu, IPI_RESCHED);
+    const u64 from = timer_now_ns();
+    while (!__atomic_load_n(&g_stock_freed, __ATOMIC_ACQUIRE) && timer_now_ns() - from < 5000000000ull) {}
+}
+
+// With `peer`, a thread not yet started, the last page is given back on another CPU.
+static struct ppc_try parked_pages_try(struct Thread *peer) {
     struct ppc_try r = { .before = test_free_pages_settled() };
     struct page *room[PPC_ROOM] = { 0 }, *held = NULL;
     unsigned nroom = 0;
@@ -134,7 +152,8 @@ static struct ppc_try parked_pages_try(void) {
             struct page *right = split(one);
             free_pages(right, right->order);
         }
-        free_pages(one, 0);
+        if (peer) free_on_a_peer(peer, one);
+        else      free_pages(one, 0);
         got = alloc_pages(10, KP_NOWAIT);
         r.spare = got != NULL;
         if (got) free_pages(got, 10);
@@ -159,7 +178,7 @@ static struct ppc_try parked_pages_try(void) {
 void test_phys_parked_pages_come_back(void) {
     struct ppc_try r = { 0 };
     for (unsigned i = 0; i < 3; i++) {
-        r = parked_pages_try();
+        r = parked_pages_try(NULL);
         if (r.premise && !r.spare && !r.fill && r.again && r.after == r.before) return;
     }
     TEST_ASSERT(r.premise, "premise: there were blocks of order 10 to take");
@@ -167,6 +186,54 @@ void test_phys_parked_pages_come_back(void) {
     TEST_ASSERT(!r.fill, "a cache's page is such a caller");
     TEST_ASSERT(r.again, "for any other the parked pages serve the order they came from");
     TEST_EXPECT_EQ(r.after, r.before, "and every page is back");
+}
+
+// phys.a_peers_stock_is_free: pages that are given back count as free although their CPU keeps
+// them, and the one page of a block that another CPU keeps is had here before anybody is
+// refused. The turns and the tries are for whoever else takes or gives a page meanwhile.
+#define STOCK_PAGES 4u
+#define STOCK_TURNS 16u
+static bool stock_is_counted(unsigned *kept) {
+    unsigned exact = 0;
+    *kept = 0;
+    for (unsigned turn = 0; turn < STOCK_TURNS; turn++) {
+        struct page *own[STOCK_PAGES];
+        unsigned n = 0;
+        while (n < STOCK_PAGES && (own[n] = alloc_pages(0, 0)) != NULL) n++;
+        magazines_drain_all();
+        const u64 before = phys_free_pages(), buddy = before - magazines_held_pages();
+        for (unsigned i = 0; i < n; i++) free_pages(own[i], 0);
+        const u64 after = phys_free_pages();
+        if (after - magazines_held_pages() == buddy) (*kept)++;
+        if (n == STOCK_PAGES && after == before + STOCK_PAGES) exact++;
+    }
+    return exact > STOCK_TURNS / 2u;
+}
+
+void test_phys_a_peers_stock_is_free(void) {
+    unsigned kept;
+    const bool counted = stock_is_counted(&kept);
+    TEST_ASSERT(kept > STOCK_TURNS / 2u, "premise: the CPU keeps the pages, and the buddy gets none");
+    TEST_ASSERT(counted, "a page in a CPU's stock is not counted as free");
+
+    if (smp_cpu_online_count() == 1u) return;
+    struct ppc_try r = { 0 };
+    for (unsigned i = 0; i < 3; i++) {
+        g_stock_freed = g_stock_exited = false;
+        g_stock_page  = NULL;
+        struct Thread *t = test_kthread_create_with_arg(stock_peer, NULL);
+        TEST_ASSERT(t, "no thread for the peer");
+        r = parked_pages_try(t);
+        if (!g_stock_page) {                    // never started: there was no block for it
+            g_stock_page = alloc_pages(0, 0);
+            ready(t);
+        }
+        TEST_ASSERT(test_kthread_join_free(t, &g_stock_exited), "the peer did not end");
+        if (r.premise && !r.spare && r.again) return;
+    }
+    TEST_ASSERT(r.premise, "premise: there were blocks of order 10 to take");
+    TEST_ASSERT(!r.spare, "premise: the peer keeps the page");
+    TEST_ASSERT(r.again, "refused while another CPU has the block's last page in stock");
 }
 
 // phys.big_blocks_are_never_parked: a block of any order but 0 leaves the buddy alone and is back
@@ -355,53 +422,7 @@ static void hoard_back(struct page *all) {
     }
 }
 
-#define STOCKED 9u      // an order the CPUs keep in stock
-
-static struct page *volatile g_stock_block;
-static volatile bool g_stock_freed, g_stock_exited;
-static void stock_peer(void *arg) {
-    (void)arg;
-    free_pages(g_stock_block, STOCKED);
-    __atomic_store_n(&g_stock_freed, true, __ATOMIC_RELEASE);
-    test_kthread_park_terminal(&g_stock_exited);
-}
-
-// phys.a_peers_stock_is_free: a block that is given back is counted as free although its CPU keeps
-// it in stock, and one that another CPU keeps is had here before anybody is refused.
-void test_phys_a_peers_stock_is_free(void) {
-    g_stock_freed = g_stock_exited = false;
-    unsigned me = smp_cpu_idx_self(), ncpu = smp_cpu_count();
-    struct Thread *t = smp_cpu_online_count() > 1 ? test_kthread_create_with_arg(stock_peer, NULL) : NULL;
-    struct page *own = alloc_pages(STOCKED, 0), *peers = alloc_pages(STOCKED, 0);
-    struct page *all = hoard(STOCKED);
-
-    u64 before = phys_free_pages();
-    if (own) free_pages(own, STOCKED);
-    bool counted = phys_free_pages() >= before + (1ull << STOCKED) / 2u;    // peers take and give single pages
-    own = alloc_pages(STOCKED, 0);
-
-    g_stock_block = peers;
-    struct page *from_peer = NULL;
-    if (t && peers) {
-        ready_on((me + 1u) % ncpu, t);
-        (void)gic_send_ipi((me + 1u) % ncpu, IPI_RESCHED);
-        u64 from = timer_now_ns();
-        while (!__atomic_load_n(&g_stock_freed, __ATOMIC_ACQUIRE) && timer_now_ns() - from < 5000000000ull) {}
-        from_peer = alloc_pages(STOCKED, 0);
-    }
-    hoard_back(all);
-    if (own) free_pages(own, STOCKED);
-    if (from_peer) free_pages(from_peer, STOCKED);
-    bool joined = !t || test_kthread_join_free(t, &g_stock_exited);
-    if (!t && peers) free_pages(peers, STOCKED);
-
-    TEST_ASSERT(own && peers && all, "no blocks to begin with");
-    TEST_ASSERT(t || smp_cpu_online_count() == 1u, "no thread for the peer");
-    TEST_ASSERT(counted, "a block in a CPU's stock is not counted as free");
-    TEST_ASSERT(joined, "the peer did not end");
-    TEST_ASSERT(!t || g_stock_freed, "the peer never gave its block back");
-    TEST_ASSERT(!t || from_peer != NULL, "refused while another CPU has the block in stock");
-}
+#define STOCKED 9u      // a block of 2 MiB, which one page elsewhere keeps apart
 
 static struct page *g_idle_block;
 static unsigned g_idle_asked;
