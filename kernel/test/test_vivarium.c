@@ -2159,6 +2159,58 @@ void test_vivarium_futex_wait_time(void) {
     }
 }
 
+// vivarium.futex_wait_cut -- the call itself, with an "hour" of 5 ms. A wait that asked for
+// more ends as a wake, and one that asked for less has had its time.
+static struct { u64 va; long rc[2]; u64 took_ns[2]; volatile bool over; } g_fc;
+
+static long fc_waits(void *arg) {
+    (void)arg;
+    const u32 word = 1;
+    const s64 time[2][2] = { { 3600, 0 }, { 0, 3000000 } };
+    for (u32 i = 0; i < 2; i++) {
+        struct exception_context x;
+        for (int r = 0; r < 31; r++) x.regs[r] = 0;
+        if (uaccess_copy_out(g_fc.va, &word, sizeof(word)) != 0 ||
+            uaccess_copy_out(g_fc.va + 64u, time[i], sizeof(time[i])) != 0) break;
+        x.regs[8] = VIV_LINUX_FUTEX; x.regs[0] = g_fc.va; x.regs[1] = VIV_FUTEX_PRIVATE_FLAG;
+        x.regs[2] = word;            x.regs[3] = g_fc.va + 64u;
+        const u64 t0 = timer_now_ns();
+        TEST_SYSCALL_DISPATCH(&x);
+        g_fc.took_ns[i] = timer_now_ns() - t0;
+        g_fc.rc[i] = (long)x.regs[0];
+    }
+    __atomic_store_n(&g_fc.over, true, __ATOMIC_RELEASE);
+    return 0;
+}
+
+// No note is posted before both waits are over.
+static bool fc_until_over(void *arg) {
+    (void)arg;
+    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+    while (!__atomic_load_n(&g_fc.over, __ATOMIC_ACQUIRE) && timer_now_ns() < dl) sched();
+    return false;
+}
+
+void test_vivarium_futex_wait_cut(void) {
+    struct Proc *p = test_caught_proc(/*linux_pheno=*/true);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    g_fc.over  = false;
+    g_fc.rc[0] = g_fc.rc[1] = 0x7fffffff;
+    g_fc.took_ns[0] = g_fc.took_ns[1] = 0;
+    g_fc.va    = test_user_pages(p, PAGE_SIZE);
+    const s64 hour = g_viv_futex_longest_us;
+    g_viv_futex_longest_us = 5000;
+    struct test_caught_leg leg = test_caught_run(g_fc.va ? p : NULL, fc_waits, fc_until_over, NULL, NULL, false);
+    g_viv_futex_longest_us = hour;
+    test_caught_proc_free(p, &leg);
+    TEST_ASSERT(leg.joined && g_fc.over, "both waits came to an end");
+    TEST_EXPECT_EQ(g_fc.rc[0], 0L, "a cut wait that ran out is a wake");
+    TEST_EXPECT_EQ(g_fc.rc[1], -(long)T_E_TIMEDOUT, "a whole one that ran out is over");
+    // Whoever asks again after a wake would otherwise do so without a pause.
+    TEST_ASSERT(g_fc.took_ns[0] >= 4990000u, "the cut wait slept until the cut");
+    TEST_ASSERT(g_fc.took_ns[1] >= 2990000u, "the whole one for its time");
+}
+
 // -----------------------------------------------------------------------------
 // vivarium.wait4_domain — the option-word map (LINEAGE L-6b, §5.5).
 //
@@ -3612,7 +3664,8 @@ void test_vivarium_listen_decide(void) {
 // -- truncating a sub-millisecond wait to 0 turns a poll into a spin, and a
 // spin is the failure a poll loop would never notice and never stop paying for.
 void test_vivarium_timespec_to_ms(void) {
-    s32 ms = -99, err = -1;
+    s64 ms = -99;
+    s32 err = -1;
 
     TEST_ASSERT(vivarium_timespec_to_ms(0, 0, &ms, &err), "zero timespec converts");
     TEST_ASSERT(ms == 0, "and is 0 ms -- a genuine non-blocking poll");
@@ -3629,10 +3682,19 @@ void test_vivarium_timespec_to_ms(void) {
     TEST_ASSERT(vivarium_timespec_to_ms(0, 1000000, &ms, &err), "exactly 1ms converts");
     TEST_ASSERT(ms == 1, "to 1 ms exactly -- the round-up adds nothing here");
 
+    // Past an int of milliseconds, 24.8 days, a time is still its own.
+    TEST_ASSERT(vivarium_timespec_to_ms(2592000, 1, &ms, &err), "thirty days convert");
+    TEST_EXPECT_EQ(ms, 2592000001ll, "whole, and rounded up");
+
     // Saturation, not overflow. The multiply is guarded BEFORE it happens.
-    TEST_ASSERT(vivarium_timespec_to_ms(0x7FFFFFFFFFFF, 0, &ms, &err),
+    const s64 top = 0x7FFFFFFFFFFFFFFFll;
+    TEST_ASSERT(vivarium_timespec_to_ms(top / 1000 - 1, 999999999, &ms, &err), "the longest");
+    TEST_EXPECT_EQ(ms, (top / 1000 - 1) * 1000 + 1000, "is still counted");
+    TEST_ASSERT(vivarium_timespec_to_ms(top / 1000, 0, &ms, &err), "a second more converts");
+    TEST_EXPECT_EQ(ms, top, "to the largest number");
+    TEST_ASSERT(vivarium_timespec_to_ms(top, 999999999, &ms, &err),
                 "an absurd timeout converts rather than overflowing");
-    TEST_ASSERT(ms == 0x7FFFFFFF, "saturated at INT32_MAX ms");
+    TEST_EXPECT_EQ(ms, top, "to the largest number too");
 
     // Linux's own validation.
     err = -1;

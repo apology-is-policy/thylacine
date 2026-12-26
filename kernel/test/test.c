@@ -130,6 +130,7 @@ struct test_thread_view test_thread_view(struct Proc *p, int tid) {
         v.blocked_on      = __atomic_load_n(&x->rendez_blocked_on, __ATOMIC_ACQUIRE);
         v.on_debug_rendez = v.blocked_on == &x->debug_rendez;
         v.nsched          = __atomic_load_n(&x->nsched, __ATOMIC_RELAXED);
+        v.sleep_deadline  = __atomic_load_n(&x->sleep_deadline, __ATOMIC_RELAXED);
     }
     proc_threads_unlock(p, s);
     return v;
@@ -972,7 +973,7 @@ struct test_caught_leg test_caught_run(struct Proc *p, long (*call)(void *arg),
                                        void (*release)(void *arg), void *arg,
                                        bool pre_post) {
     struct test_caught_leg leg = { false, false, false, false, false, false,
-                                   false, 0x7fffffff };
+                                   false, 0x7fffffff, 0 };
     g_tc_call = call;   g_tc_arg = arg;
     g_tc_run  = 0;      g_tc_rc  = 0x7fffffff;   g_tc_exited = false;
     if (!p) return leg;
@@ -982,6 +983,7 @@ struct test_caught_leg test_caught_run(struct Proc *p, long (*call)(void *arg),
     int tid = t->tid;
     ready(t);
     leg.parked = test_caught_settle(p, tid, 0);
+    if (leg.parked) leg.until = test_thread_view(p, tid).sleep_deadline;
     if (pre_post) {
         leg.prepped  = true;
         leg.rode_out = leg.parked;
@@ -2716,6 +2718,7 @@ struct test_case g_tests[] = {
     { "vivarium.clone_domain",           test_vivarium_clone_domain,           false, NULL },
     { "vivarium.futex_decide",           test_vivarium_futex_decide,           false, NULL },
     { "vivarium.futex_wait_time",        test_vivarium_futex_wait_time,        false, NULL },
+    { "vivarium.futex_wait_cut",         test_vivarium_futex_wait_cut,         false, NULL },
     { "vivarium.wait4_domain",           test_vivarium_wait4_domain,           false, NULL },
     // #150 -- the startup batch. One test per OBLIGATION rather than one per
     // syscall: the table classification (which rows are T1 vs T2 vs ENOSYS and
@@ -4528,6 +4531,8 @@ struct test_case g_tests[] = {
     { "poll.ready_immediately_pollout",         test_poll_ready_immediately_pollout,         false, NULL },
     { "poll.timeout_zero_not_ready",            test_poll_timeout_zero_not_ready,            false, NULL },
     { "poll.timeout_positive_fires",            test_poll_timeout_positive_fires,            false, NULL },
+    { "poll.long_timeout",                      test_poll_long_timeout,                      false, NULL },
+    { "poll.long_calls",                        test_poll_long_calls,                        false, NULL },
     { "poll.block_then_wake_pollin",            test_poll_block_then_wake_pollin,            false, NULL },
     { "poll.pollhup_on_close_write_end",        test_poll_pollhup_on_close_write_end,        false, NULL },
     { "poll.cons_deferred_block_then_wake",     test_poll_cons_deferred_block_then_wake,     false, NULL },

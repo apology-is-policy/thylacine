@@ -1335,6 +1335,7 @@ void test_vivarium_nanosleep_domain(void);               // VIVARIUM 6.29
 void test_vivarium_clone_domain(void);                   // LINEAGE L-3d + N-3
 void test_vivarium_futex_decide(void);                   // N-3
 void test_vivarium_futex_wait_time(void);
+void test_vivarium_futex_wait_cut(void);
 void test_vivarium_wait4_domain(void);                   // LINEAGE L-6b
 void test_vivarium_startup_batch_rows(void);             // #150 (LINEAGE L-6c)
 void test_vivarium_writev_domain(void);                  // #150
@@ -2676,6 +2677,8 @@ void test_poll_ready_immediately_pollin(void);
 void test_poll_ready_immediately_pollout(void);
 void test_poll_timeout_zero_not_ready(void);
 void test_poll_timeout_positive_fires(void);
+void test_poll_long_timeout(void);
+void test_poll_long_calls(void);
 void test_poll_block_then_wake_pollin(void);
 void test_poll_pollhup_on_close_write_end(void);
 void test_poll_cons_deferred_block_then_wake(void);   // #103
