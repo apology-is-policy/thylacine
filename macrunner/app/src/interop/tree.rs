@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ninep::*;
@@ -43,6 +44,13 @@ const NAME_COST: usize = 48;
 /// The sessions there are at most. The guest's driver has 32 channels; a session outlives its own for as
 /// long as the Mac takes to answer what it asked last.
 pub const CHANNELS_MAX: usize = 256;
+/// The questions to the pasteboard that stand at once, on the whole line: each has a thread, and then
+/// a text of up to `SNARF_MAX` bytes that its session has not taken yet.
+const ASKS_MAX: usize = 16;
+/// Those of one session, so that no session has them all.
+const ASKS_OWN: usize = 4;
+/// The reads of a session that wait for the pasteboard.
+const LATER_MAX: usize = 256;
 /// The longest name of a lock's owner: this kernel's have ten bytes.
 const CLIENT_MAX: usize = 256;
 /// Replies are sent when they are so many bytes, whatever else was asked for with them.
@@ -88,6 +96,7 @@ pub struct Shared {
     bytes: Arc<Meter>,
     queues: Arc<Meter>,
     channels: Arc<Meter>,
+    asks: Arc<Meter>,
     pub stack: usize,
 }
 
@@ -120,6 +129,7 @@ impl Shared {
             bytes: Meter::new(BYTES_MAX, None),
             queues: Meter::new(QUEUES_MAX, None),
             channels: Meter::new(CHANNELS_MAX, None),
+            asks: Meter::new(ASKS_MAX, None),
             stack: STACK,
         }
     }
@@ -191,9 +201,11 @@ enum Open {
         fd: Option<HostFile>,
         list: Option<(Vec<Dirent>, Taken)>,
     },
-    /// `snarf` for reading: the text taken at the read from offset 0.
+    /// `snarf` for reading: the text taken at the read from offset 0, and the question for one
+    /// that has no answer yet. Never both.
     SnarfRead {
         snap: Option<(Vec<u8>, Taken)>,
+        asked: Option<u64>,
     },
     /// `snarf` for writing: what is written, set on the pasteboard at the clunk.
     SnarfWrite {
@@ -250,8 +262,37 @@ impl Fid {
     }
 }
 
+/// A read of `snarf` whose reply waits for the pasteboard's answer to `ask`.
+struct Later {
+    ask: u64,
+    tag: u16,
+    offset: u64,
+    room: usize,
+}
+
+/// The pasteboard's answer to the question `ask`. The question counts until its session has taken this.
+pub struct Answer {
+    ask: u64,
+    text: Result<Vec<u8>, u32>,
+    one: Taken,
+}
+
+/// Where an answer goes: to the session that asked, which is `told` it.
+pub type Tell = Arc<dyn Fn(Answer) + Send + Sync>;
+
+/// The part of a text that a read gets.
+fn part(text: &[u8], offset: u64, room: usize) -> &[u8] {
+    let at = offset.min(text.len() as u64) as usize;
+    &text[at..(at + room).min(text.len())]
+}
+
 pub struct Session {
     shared: Arc<Shared>,
+    tell: Tell,
+    /// The number of the last question.
+    asks: u64,
+    asked: Arc<Meter>,
+    later: Vec<Later>,
     chan: u32,
     id: u64,
     msize: u32,
@@ -281,13 +322,17 @@ fn host_mode(st: &libc::stat, read_only: bool) -> u32 {
 }
 
 impl Session {
-    pub fn new(chan: u32, shared: Arc<Shared>) -> Session {
+    pub fn new(chan: u32, shared: Arc<Shared>, tell: Tell) -> Session {
         let id = shared.sessions.fetch_add(1, Ordering::Relaxed) + 1;
         let half = |of: &Arc<Meter>| Meter::new(of.max() / 2, Some(of.clone()));
         Session {
             files: half(&shared.files),
             bytes: half(&shared.bytes),
+            asked: Meter::new(ASKS_OWN, Some(shared.asks.clone())),
             shared,
+            tell,
+            asks: 0,
+            later: Vec::new(),
             chan,
             id,
             msize: MSIZE_FIRST,
@@ -302,8 +347,9 @@ impl Session {
         self.shared.log.line(&format!("chan {} {what}", self.chan));
     }
 
-    /// Bytes of the channel's stream in; every whole request answered, in order, through `send`. An
-    /// error is a stream that is not 9P, and the caller closes the channel.
+    /// Bytes of the channel's stream in; every whole request answered, in order, through `send`, but
+    /// for a read that waits for the pasteboard (`told`). An error is a stream that is not 9P, and the
+    /// caller closes the channel.
     pub fn feed(&mut self, data: &[u8], send: &mut dyn FnMut(&[u8])) -> Result<(), String> {
         self.buf.extend_from_slice(data);
         let buf = std::mem::take(&mut self.buf);
@@ -363,6 +409,7 @@ impl Session {
         self.fids.get_mut(&fid).ok_or(E_BADF)
     }
 
+    /// The length of the reply; 0 where it comes later.
     fn handle(&mut self, t: u8, tag: u16, msg: &[u8]) -> Result<usize, u32> {
         let proto = |_| E_PROTO;
         match t {
@@ -401,8 +448,13 @@ impl Session {
             P9_TUNLINKAT => self.unlinkat(tag, parse_tunlinkat(msg).map_err(proto)?),
             P9_TLOCK => self.lock(tag, parse_tlock(msg).map_err(proto)?),
             P9_TGETLOCK => self.getlock(tag, parse_tgetlock(msg).map_err(proto)?),
-            // Requests are answered in order, so the one flushed was answered before this.
-            P9_TFLUSH => build_rflush(&mut self.reply, tag).map_err(|_| E_IO),
+            // Requests are answered in order, so the one flushed was answered before this, or it
+            // waits for the pasteboard and has no answer any more.
+            P9_TFLUSH => {
+                let old = parse_tflush(msg).map_err(proto)?.oldtag;
+                self.later.retain(|l| l.tag != old);
+                build_rflush(&mut self.reply, tag).map_err(|_| E_IO)
+            }
             _ => {
                 self.log(&format!("unanswered T{t}"));
                 Err(E_OPNOTSUPP)
@@ -415,6 +467,7 @@ impl Session {
         // run, as version(5)'s "clunked automatically" and lib9p's fid teardown have it -- the
         // hangup's rule, so a write to snarf the guest never clunked sets the pasteboard.
         self.clunk_all("version: ");
+        self.later.clear();
         self.shared.locks.release_session(self.id);
         self.log(&format!(
             "version msize={} {}",
@@ -730,7 +783,7 @@ impl Session {
             Node::Snarf => {
                 let q = synth_qid(Q_SNARF, false);
                 match acc {
-                    0 => (Open::SnarfRead { snap: None }, q),
+                    0 => (Open::SnarfRead { snap: None, asked: None }, q),
                     1 => {
                         let (buf, held) = (Vec::new(), self.bytes.take(0).ok_or(E_NOMEM)?);
                         (Open::SnarfWrite { buf, held }, q)
@@ -793,29 +846,18 @@ impl Session {
 
     fn read(&mut self, tag: u16, a: TreadArgs) -> Result<usize, u32> {
         let room = (a.count as usize).min(self.msize as usize - IOHDR);
-        let chan = self.chan;
-        let pasteboard = self.shared.pasteboard.clone();
-        let bytes = self.bytes.clone();
-        let mut logged = None;
         let f = self.fid_mut(a.fid)?;
         let data: Vec<u8> = match &mut f.open {
             Open::No | Open::SnarfWrite { .. } => return Err(E_BADF),
             Open::Dir { .. } => return Err(E_ISDIR),
-            Open::SnarfRead { snap } => {
-                if a.offset == 0 || snap.is_none() {
+            Open::SnarfRead { snap, asked } => match snap {
+                Some((text, _)) if a.offset != 0 => part(text, a.offset, room).to_vec(),
+                _ => {
                     *snap = None;
-                    let text = pasteboard.text();
-                    if text.len() > SNARF_MAX {
-                        return Err(E_FBIG);
-                    }
-                    logged = Some(text.len());
-                    let held = bytes.take(text.len()).ok_or(E_NOMEM)?;
-                    *snap = Some((text, held));
+                    let standing = *asked;
+                    return self.read_later(standing, tag, &a, room);
                 }
-                let s = snap.as_ref().map(|s| s.0.as_slice()).unwrap_or_default();
-                let off = (a.offset.min(s.len() as u64)) as usize;
-                s[off..(off + room).min(s.len())].to_vec()
-            }
+            },
             Open::File { fd, read, .. } => {
                 if !*read {
                     return Err(E_BADF);
@@ -827,12 +869,104 @@ impl Session {
                 b
             }
         };
-        if let Some(n) = logged {
+        build_rread(&mut self.reply, tag, &data).map_err(|_| E_IO)
+    }
+
+    /// The pasteboard is asked on a thread of its own, since macOS may ask the person before it
+    /// answers, and this session has other requests meanwhile. A fid has one question at a time, and
+    /// what is read from it until the answer comes waits for that one: so it gets one text.
+    fn read_later(
+        &mut self,
+        standing: Option<u64>,
+        tag: u16,
+        a: &TreadArgs,
+        room: usize,
+    ) -> Result<usize, u32> {
+        if self.later.len() >= LATER_MAX {
+            return Err(E_NOMEM);
+        }
+        let ask = match standing {
+            Some(ask) => ask,
+            None => {
+                let one = self.asked.take(1).ok_or(E_NOMEM)?;
+                self.asks += 1;
+                let (ask, tell) = (self.asks, self.tell.clone());
+                let pasteboard = self.shared.pasteboard.clone();
+                thread::Builder::new()
+                    .name(format!("mac line chan {} snarf", self.chan))
+                    .spawn(move || {
+                        let text = pasteboard.text().and_then(|text| match text.len() {
+                            n if n > SNARF_MAX => Err(E_FBIG),
+                            _ => Ok(text),
+                        });
+                        tell(Answer { ask, text, one });
+                    })
+                    .map_err(|_| E_NOMEM)?;
+                if let Open::SnarfRead { asked, .. } = &mut self.fid_mut(a.fid)?.open {
+                    *asked = Some(ask);
+                }
+                ask
+            }
+        };
+        self.later.push(Later {
+            ask,
+            tag,
+            offset: a.offset,
+            room,
+        });
+        Ok(0)
+    }
+
+    /// The pasteboard's answer: the reads that wait for it are answered through `send`. Where the
+    /// fid has been clunked since, it is not theirs any more.
+    pub fn told(&mut self, a: Answer, send: &mut dyn FnMut(&[u8])) {
+        let Answer { ask, text, one } = a;
+        let mut answer: Result<&[u8], u32> = Err(E_BADF);
+        for f in self.fids.values_mut() {
+            let Open::SnarfRead { snap, asked } = &mut f.open else {
+                continue;
+            };
+            if *asked != Some(ask) {
+                continue;
+            }
+            *asked = None;
+            let held = text.and_then(|t| match self.bytes.take(t.len()) {
+                Some(held) => Ok((t, held)),
+                None => Err(E_NOMEM),
+            });
+            let said = match &held {
+                Ok((t, _)) => format!("{} bytes", t.len()),
+                Err(e) => format!("refused: errno {e}"),
+            };
             self.shared
                 .log
-                .line(&format!("chan {chan} snarf read {n} bytes"));
+                .line(&format!("chan {} snarf read {said}", self.chan));
+            answer = match held {
+                Ok(held) => Ok(&snap.insert(held).0),
+                Err(e) => Err(e),
+            };
+            break;
         }
-        build_rread(&mut self.reply, tag, &data).map_err(|_| E_IO)
+        drop(one);
+        let mut out = Vec::new();
+        for l in self.later.iter().filter(|l| l.ask == ask) {
+            let n = answer
+                .and_then(|t| {
+                    build_rread(&mut self.reply, l.tag, part(t, l.offset, l.room)).map_err(|_| E_IO)
+                })
+                .unwrap_or_else(|e| {
+                    build_rlerror(&mut self.reply, l.tag, e).expect("an Rlerror fits any reply buffer")
+                });
+            out.extend_from_slice(&self.reply[..n]);
+            if out.len() >= REPLIES {
+                send(&out);
+                out.clear();
+            }
+        }
+        if !out.is_empty() {
+            send(&out);
+        }
+        self.later.retain(|l| l.ask != ask);
     }
 
     fn write(&mut self, tag: u16, a: TwriteArgs<'_>) -> Result<usize, u32> {

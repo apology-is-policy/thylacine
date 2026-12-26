@@ -88,6 +88,17 @@ user, and nothing else.
 - **snarf.**
   - A read at offset 0 takes the pasteboard's plain text, and later offsets continue that
     snapshot.
+  - The text is asked for on a thread of its own, since macOS (15.4 and later) may ask the person
+    before it gives one. The read's reply comes with the answer (`Session::told`), and the session
+    answers other requests meanwhile. A fid has one question at a time, and its reads until the
+    answer wait for that one. At most 16 questions stand on the line, 4 of them of one session, and
+    256 reads wait in a session: past any of these, ENOMEM. A question counts until its session has
+    taken the text, so there are never more than 16 texts that no session's memory counts.
+  - The wait is not macOS's question alone: a Mac program can promise a text and not bring it, and a
+    read stood until that program ended. A set of the pasteboard went through meanwhile (tried
+    2026-12-26 on a pasteboard of its own, two processes).
+  - A pasteboard that offers a text and does not give it is EACCES. That is how macOS's "no" looks;
+    an empty text says that there is none.
   - A fid opened O_WRONLY (with or without O_TRUNC) collects what is written. Its clunk sets the
     pasteboard: invalid UTF-8 becomes U+FFFD, and nothing written empties it.
   - O_RDWR is EACCES.
@@ -172,7 +183,10 @@ the line's rules (`macline::Line`, behind the `wire` lock) and hands DATA to its
 - At a connection's end, `live` is cleared and the queues are dropped. A session still in a host
   call finds its writes refused, and its descriptors and locks go when it ends.
 
-`tree.rs`'s `Session` holds the fid table and answers requests in order.
+`tree.rs`'s `Session` holds the fid table and answers requests in order, but for a read of `snarf` that
+waits for the pasteboard. The session's thread is told three things over its queue: bytes of the channel, an
+answer of the pasteboard, and the channel's end. The end is a word of its own (`Channel`'s drop), because
+the session holds a sender too, for the answers.
 - A fid names a node: `Root`, `Snarf`, `Folders`, or `Host { share, rel }`. `rel` is the path
   below the share's root, each element checked by `folder::name_ok`.
 - An opened fid holds a descriptor (a file or a directory), or snarf's snapshot or write buffer.
@@ -263,7 +277,7 @@ Qids:
     is stopped;
   - the pasteboard, the record, the lock table, the remap table and the devices table;
   - the start time, which is the synthetic nodes' times.
-- `Fid { node, path, uid, open }`; `path` is what its names cost. `Open` is `No`, `Dir { fd, list }`, `SnarfRead { snap }`,
+- `Fid { node, path, uid, open }`; `path` is what its names cost. `Open` is `No`, `Dir { fd, list }`, `SnarfRead { snap, asked }`,
   `SnarfWrite { buf }` or `File { fd, read, write, append }`.
 - `Locks` maps (dev, ino), or (u64::MAX, a synthetic qid path), to a list of locks. Each lock
   records its owner, range and kind, and the fid it came through.
@@ -279,8 +293,12 @@ Qids:
 - Each of these is held for a lookup and never across a host call. A share's folder is opened with no
   lock held, so one on a volume that does not answer holds up the session that asked for it, and
   neither the menu nor another session. Of two sessions that open it at once the first one's is kept.
-- A session answers its requests in order, so a Tflush always comes after the request it names
-  has been answered.
+- A session answers its requests in order, so a Tflush comes after the request it names has been
+  answered, or it names a read that waits for the pasteboard: that one gets no reply any more. A
+  Tversion forgets them all. A clunk leaves them, and the answer to the clunked fid's question brings
+  them EBADF, also when another file has the fid's number by then.
+- A question of the pasteboard has a thread, which ends with its answer. A session's end does not
+  wait for it, and the answer then goes to nobody.
 
 ## Invariants enforced
 
@@ -321,6 +339,9 @@ Host tests (`cargo test interop` in macrunner/app), 55 of them (2026-12-24):
 - the session, request by request, in the kernel's layouts:
   - the root and ownership;
   - snarf: the snapshot, O_RDWR, the set at the clunk, U+FFFD, EFBIG;
+  - a slow pasteboard: other requests are answered while it is asked, one question for the reads of a
+    fid, each of several fids its own text, a read flushed, clunked or forgotten by a Tversion, a refusal,
+    every bound, an answer over the line, and the CLOSE of a channel whose read waits;
   - a session's end: every fid clunked, lowest first, an unclunked write set and recorded as the
     hangup's, the count recorded last, nothing left for a second end but its count of none (red
     with `hangup` emptied, and with the count line gone, 2026-12-01);
@@ -355,6 +376,8 @@ Mutants (aux-gate resid/ic-mut.py, `IC-MUT DONE bad=0`): 17 of the server's rule
 test red. They cover the read-only checks, ownership, snarf's three rules, partial walks, the
 rename's fid rewrite, unlink's EISDIR, the clunk's lock release, the errno map, the no-follow
 flag, `.` and `..` in listings, and the lock table's owner and carve.
+For the read that waits for the pasteboard there are 32 more (aux-gate resid/m86/r80/turn2/snarfmut.py,
+2026-12-26), each red by a test of that part, with the control green.
 
 `ls-mac-line` with `THYLACINE_MAC_APP` set runs the app in the fake's place. Against the scripted
 guest (aux-gate `scendry-mac`), the app gave the fake's verdicts: 2 runs green, and 11 faults

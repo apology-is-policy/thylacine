@@ -1,0 +1,41 @@
+# THROWAWAY: not to land.
+name: aux-app
+on:
+  push:
+    branches: ['try/aux-app**']
+permissions:
+  contents: read
+env:
+  RUSTUP_TOOLCHAIN: 1.97.1
+  CARGO_INCREMENTAL: 0
+jobs:
+  mac:
+    name: ${{ matrix.g.name }}
+    runs-on: ${{ matrix.g.on }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        g:
+          - {name: app-15, on: macos-15}
+          - {name: app-26, on: macos-26}
+    steps:
+      - uses: actions/checkout@v4
+      - name: tools
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal -t aarch64-unknown-none > "$RUNNER_TEMP/rust" 2>&1 || { tail -n 5 "$RUNNER_TEMP/rust"; exit 1; }
+          rustc --version; sw_vers -productVersion; xcrun --show-sdk-version; uname -m
+          python3 -B tools/patch-crates.py
+      - name: app
+        run: cd macrunner/app && cargo test --locked --no-fail-fast 2>&1
+      - name: loop
+        if: always()
+        run: |
+          set +e; cd macrunner/app
+          b=$(cargo test --locked --no-run --message-format=json 2>/dev/null | python3 -c 'import json,sys
+          for l in sys.stdin:
+              m = json.loads(l) if l.startswith("{") else {}
+              if m.get("executable") and m.get("profile", {}).get("test"): print(m["executable"])')
+          echo "programs: $b"; bad=0; n=0
+          for p in $b; do for i in $(seq 40); do n=$((n+1)); "$p" interop > "$RUNNER_TEMP/one" 2>&1 || { bad=$((bad+1)); grep -aE 'FAILED|panicked' -A3 "$RUNNER_TEMP/one" | head -20; }; done; grep -a '^test result' "$RUNNER_TEMP/one"; done
+          echo "LOOP runs=$n bad=$bad"; [ "$n" -ge 40 ] && [ "$bad" = 0 ]
