@@ -1,0 +1,99 @@
+pouch boundary-line patch 0089 - three calls that asked the kernel for a Linux number.
+
+The seam gives every Linux number that has no counterpart here the value 0xFFFF, which the
+kernel answers with ENOSYS. These three did not hand that answer on: they read it as something
+else.
+
+  src/stdio/pclose.c
+      It asked wait4 by number. Every pclose failed, and the child it was to reap stayed.
+      Over __pouch_wait now; no cancellation point, as in musl.
+  src/stdio/tmpnam.c, src/stdio/tempnam.c
+      They look whether a name is taken with readlink by number and wait for ENOENT. A hundred
+      names in a row were "taken", and the answer was always NULL. Over readlink() now.
+
+diff -ruN a/src/stdio/pclose.c b/src/stdio/pclose.c
+--- a/src/stdio/pclose.c
++++ b/src/stdio/pclose.c
+@@ -1,13 +1,14 @@
+ #include "stdio_impl.h"
+ #include <errno.h>
+ #include <unistd.h>
++#include "_pouch_process.h"
+ 
+ int pclose(FILE *f)
+ {
+ 	int status, r;
+ 	pid_t pid = f->pipe_pid;
+ 	fclose(f);
+-	while ((r=__sys_wait4(pid, &status, 0, 0)) == -EINTR);
+-	if (r<0) return __syscall_ret(r);
+-	return status;
++	/* No cancellation point: the stream is gone, and the child would stay. */
++	while ((r=__pouch_wait(pid, &status, 0, 0)) < 0 && errno == EINTR);
++	return r < 0 ? -1 : status;
+ }
+diff -ruN a/src/stdio/tempnam.c b/src/stdio/tempnam.c
+--- a/src/stdio/tempnam.c
++++ b/src/stdio/tempnam.c
+@@ -5,7 +5,7 @@
+ #include <limits.h>
+ #include <string.h>
+ #include <stdlib.h>
+-#include "syscall.h"
++#include <unistd.h>
+ 
+ #define MAXTRIES 100
+ 
+@@ -14,7 +14,6 @@
+ 	char s[PATH_MAX];
+ 	size_t l, dl, pl;
+ 	int try;
+-	int r;
+ 
+ 	if (!dir) dir = P_tmpdir;
+ 	if (!pfx) pfx = "temp";
+@@ -36,12 +35,8 @@
+ 
+ 	for (try=0; try<MAXTRIES; try++) {
+ 		__randname(s+l-6);
+-#ifdef SYS_readlink
+-		r = __syscall(SYS_readlink, s, (char[1]){0}, 1);
+-#else
+-		r = __syscall(SYS_readlinkat, AT_FDCWD, s, (char[1]){0}, 1);
+-#endif
+-		if (r == -ENOENT) return strdup(s);
++		/* pouch: readlink() and not its Linux number, which no kernel here answers. */
++		if (readlink(s, (char[1]){0}, 1) < 0 && errno == ENOENT) return strdup(s);
+ 	}
+ 	return 0;
+ }
+diff -ruN a/src/stdio/tmpnam.c b/src/stdio/tmpnam.c
+--- a/src/stdio/tmpnam.c
++++ b/src/stdio/tmpnam.c
+@@ -4,7 +4,7 @@
+ #include <sys/stat.h>
+ #include <string.h>
+ #include <stdlib.h>
+-#include "syscall.h"
++#include <unistd.h>
+ 
+ #define MAXTRIES 100
+ 
+@@ -13,15 +13,10 @@
+ 	static char internal[L_tmpnam];
+ 	char s[] = "/tmp/tmpnam_XXXXXX";
+ 	int try;
+-	int r;
+ 	for (try=0; try<MAXTRIES; try++) {
+ 		__randname(s+12);
+-#ifdef SYS_readlink
+-		r = __syscall(SYS_readlink, s, (char[1]){0}, 1);
+-#else
+-		r = __syscall(SYS_readlinkat, AT_FDCWD, s, (char[1]){0}, 1);
+-#endif
+-		if (r == -ENOENT) return strcpy(buf ? buf : internal, s);
++		/* pouch: readlink() and not its Linux number, which no kernel here answers. */
++		if (readlink(s, (char[1]){0}, 1) < 0 && errno == ENOENT) return strcpy(buf ? buf : internal, s);
+ 	}
+ 	return 0;
+ }

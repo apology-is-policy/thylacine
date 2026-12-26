@@ -20,7 +20,7 @@ design:
   - "docs/TAPESTRY.md section 18.7 (the renderer drain/feed)"
   - "docs/LIFE-SUPPORT.md LS-8"
 created: 2026-08-02
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Graphical attention and serial posture
 
@@ -82,6 +82,18 @@ process-table lock serializes owner lifetime; its cons leaf-lock edge has no
 reverse acquisition. `docs/TRUSTED-PATH.md` and `docs/IMPERIUM-DESIGN.md §11`
 describe the episode state machine. This is serial trusted input, not an
 assertion that every graphical input path is authenticated.
+
+**A log line is kept, not frozen (operator vote 235).** `SYS_PUTS` from a Proc that is not attached does not wait for an open
+episode: `cons_held_put` copies the line, whole or not at all, into `g_cons_held` (`CONS_HELD_SIZE`, 8 KiB, under `g_cons.lock`,
+the lock the episode's flag flips under), and the call returns its length. After the episode the kthread `cons_held_main` takes the writer role and
+writes the ring in chunks that end after a line (`cons_held_stage`). Every writer that is not attached waits until the ring is empty
+(`cons_writer_frozen`, `cons_writer_clear`), so no later word stands before an earlier line. Four cases beside the plain one:
+
+- A line without room waits as a write does; a shorter one behind it may still be kept.
+- An episode that opens during the flush ends it at the next chunk; the ring keeps the rest.
+- A log write that BEGIN cuts between two chunks goes on through the same gate (`cons_write` calls `cons_write_turn` again), so its rest is kept: nobody
+  looks at the count of a `SYS_PUTS`. A write through a descriptor still ends short there.
+- The Proc that carries a shutdown through (`PROC_FLAG_POWER_KEEPER`) speaks to the person at the console: its line waits.
 
 **Refused where it lands (2026-09-29).** A frozen caller's consctl mode write,
 and a renderer feed byte, are refused twice: by a lockless check on entry, which
@@ -612,7 +624,8 @@ poller's and the manager's.
 for a second drain open, and for a malformed control write. A **short** count
 from a write on a deadline, a death or a caught note. `0` from a read only on a
 death with nothing buffered, or from the drain when disarmed and empty (end of
-file). `-EINTR` (`-T_E_INTR`) when a caught note ends a Linux caller's wait
+file). Kept log lines meet the same deadline as a writer's bytes: a serial line that nobody takes from loses all that is still kept, not one
+chunk after another at 20 ms each (`cons.episode_kept_lines_at_a_dead_line`). `-EINTR` (`-T_E_INTR`) when a caught note ends a Linux caller's wait
 before a byte moved — the read returns it rather than `0`, which a Linux reader
 would take for end of file.
 
@@ -703,6 +716,11 @@ gave up.
   new frozen wait, or a new exit from one, that returns `-EINTR` without the
   mark sends the retry to the busy guard's `-1`, which a Linux shell reads as
   its console closing.
+
+Kept log lines: is there a state in which `g_cons_held` holds bytes, no episode is open and `cons_held_main` sleeps (every writer would wait for
+ever)? The bytes enter only while the flag is set, the flag is cleared under the same lock, and `cons_episode_wake_all` wakes the thread after it. Does anything
+write the console between END and the flush that is not attached? Witnesses: `cons.episode_keeps_log_lines`, `cons.episode_log_line_waits_for_room`,
+`cons.episode_cuts_no_log_line`, `cons.episode_keeps_a_cut_flush`, `cons.episode_keeper_line_waits`.
 
 ## Seams
 

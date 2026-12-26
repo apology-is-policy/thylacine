@@ -247,3 +247,7 @@
 0085-pouch-vectors.patch
 # 0087: a wait of select, pselect or ppoll is as long as it was told, and not 24.8 days at most.
 0087-pouch-long-waits.patch
+# 0088 (operator votes 227 and 233): pthread_cancel ends a thread's wait, by the note `threadint` and SYS_NOTED's NINTR; clock_nanosleep and waitpid are cancellation points.
+0088-pouch-cancel.patch
+# 0089: pclose, tmpnam and tempnam asked for Linux numbers that no kernel here answers, and took the refusal for an answer.
+0089-pouch-dead-numbers.patch

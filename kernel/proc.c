@@ -2254,6 +2254,7 @@ static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
             ct->note_saved_elr    = t->note_saved_elr;
             ct->note_saved_spsr   = t->note_saved_spsr;
             ct->note_saved_mask   = t->note_saved_mask;
+            ct->note_break        = t->note_break & NOTE_BREAK_SAVED;
             for (u32 i = 0; i < sizeof(ct->note_saved_fp); i++)
                 ct->note_saved_fp[i] = t->note_saved_fp[i];
             for (u32 i = 0; i < sizeof(ct->note_handling_name); i++)
