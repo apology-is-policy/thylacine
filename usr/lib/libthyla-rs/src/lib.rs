@@ -3420,6 +3420,13 @@ pub unsafe fn t_tty_set_fg(fd: i64, pgid: u64) -> i64 {
     x0
 }
 
+// t_tty_set_fg_if -- the same, only while `expected` has the terminal; else
+// -T_E_BUSY with nothing changed (docs/PTY-DESIGN.md 4.3).
+#[inline(always)]
+pub unsafe fn t_tty_set_fg_if(fd: i64, pgid: u32, expected: u32) -> i64 {
+    t_tty_set_fg(fd, (expected as u64) << 32 | pgid as u64)
+}
+
 #[inline(always)]
 pub unsafe fn t_tty_get_fg(fd: i64) -> i64 {
     let mut x0: i64 = fd;

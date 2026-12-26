@@ -669,7 +669,9 @@ sketch above, toward the bash standard the shell emulates):
   since the last prompt. One stopped element of a pipeline makes the job stopped,
   since the others wait for it, and ends a `wait` for all of them.
 - **A nested shell** gives the terminal back, as it leaves, to the group that had
-  it: its own is then empty, and every reader would be in the background.
+  it: its own is then empty, and every reader would be in the background. It takes
+  the terminal only from the group it was started in and gives back only what is
+  still its own, each in one step (`docs/PTY-DESIGN.md` 4.3).
 - **`wait` ends at a stop** (2026-12-25): the job cannot finish until this shell
   continues it. `$status` is 128 + the signal, for `wait` with no argument too, so
   that 0 means that every job has finished. bash answers 0 there.

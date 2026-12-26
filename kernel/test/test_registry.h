@@ -231,6 +231,7 @@ void test_pts_full_registry_torn_conn_gc(void);
 void test_pts_syscall_gates(void);
 void test_pts_tty_acquire_matrix(void);
 void test_pts_tty_set_get_fg_matrix(void);
+void test_pts_tty_groups_word(void);
 void test_pts_tty_signal_routing(void);
 void test_pts_tty_tstp_stop_cont_seam(void);
 void test_pts_teardown_hup_cont(void);

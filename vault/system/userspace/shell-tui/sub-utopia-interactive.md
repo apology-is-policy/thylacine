@@ -407,11 +407,12 @@ parent's next command a cooked terminal. It also seats the group it found in fro
 (`JobControlState.found_pgid`), when it had made a group of its own: that one is empty
 once the shell has gone, and every later reader would be in the background. It does both only while its own group has
 the terminal: an outer shell takes it back when the program between the two stops, and must not lose it to that program.
-The terminal is taken as the last step of `init_pts_session`, and every shell asks again right before whether the group it
-was started in still has it, or its own where it leads that one (a job's first program, as in `ut | tee log`): a `^Z` can
-have stopped the job while the ctl was opened. One that cannot take it goes back into the group it came from. No test
-reaches that question, whose moment is the open of the ctl. Between the question and the step a few instructions stay, which only a hand-over that
-names the group it expects could close (OPEN-BUGS S29-502). On the device: `jc-probe`'s leg nested, a shell in a script that leaves once in front and once
+The terminal is taken as the last step of `init_pts_session`, and only from the group the shell was started in, or from its
+own where it leads that one (a job's first program, as in `ut | tee log`): a `^Z` can have stopped the job while the ctl was
+opened. The kernel compares and seats in one step (`t_tty_set_fg_if`, PTY-DESIGN 4.3, [[sub-kernel-pts]]). A shell that is
+refused goes back into the group it came from. `leave_terminal` gives the terminal back by the same call and expects its own
+group: the mode it writes first goes to a server, and the terminal can be another's by the answer. No test on the device reaches either
+refusal, whose moment is a call to that server; the kernel's tests have the comparison. On the device: `jc-probe`'s leg nested, a shell in a script that leaves once in front and once
 with the outer shell in front (green on the Pi, 2026-12-25). A shell that runs a script file tells its evaluator whether it was started
 with an input (`set_script_input`), which its commands then get ([[sub-utopia-eval]]). A pts read that ends on a line limit is a
 known gap: a canonical read is not yet bounded to one line, and the line limit is 256

@@ -1020,7 +1020,9 @@ SYS_RFORK is still -EAGAIN. SYS_WSTAT asks it for `RIGHT_WRITE` on every axis (b
 `sys_tty_fd_op_for_proc` answers `-T_E_ACCES` for ACQUIRE, SET_FG and CONT, before the fd is looked
 at: the Proc is in its parent's session (vote 23, [[dec-2026-12-22-b4-same-file-again]]; witness
 `pts.syscall_gates`), and the phenotype's TCSETS on the console answers it EPERM, as it does a Proc of
-another session (`vivarium.ioctl_cons_identity_and_gate`). A new system call that reaches a console, a name or another process without a
+another session (`vivarium.ioctl_cons_identity_and_gate`). SET_FG's second word has the group it expects in front in its high
+half (`sys_tty_groups_word`, `TTY_SET_FG_IF`), which was refused when it was not zero; CONT's is one number, as before. A new
+system call that reaches a console, a name or another process without a
 handle has to ask `proc_confined` too.
 
 **A file it was given stays as it was given.** The rights are on the handle, and a second handle to

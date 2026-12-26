@@ -1393,6 +1393,7 @@ struct test_case g_tests[] = {
     { "pts.syscall_gates",             test_pts_syscall_gates,             false, NULL },
     { "pts.tty_acquire_matrix",        test_pts_tty_acquire_matrix,        false, NULL },
     { "pts.tty_set_get_fg_matrix",     test_pts_tty_set_get_fg_matrix,     false, NULL },
+    { "pts.tty_groups_word",           test_pts_tty_groups_word,          false, NULL },
     { "pts.tty_signal_routing",        test_pts_tty_signal_routing,        false, NULL },
     { "pts.tty_tstp_stop_cont_seam",   test_pts_tty_tstp_stop_cont_seam,   false, NULL },
     { "pts.teardown_hup_cont",         test_pts_teardown_hup_cont,         false, NULL },

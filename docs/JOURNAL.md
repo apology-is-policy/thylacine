@@ -22,6 +22,19 @@ needed the operator.
 
 
 ---
+## 2026-12-26 (corona, 09:00Z-09:05Z): a terminal taken only from the group one expects
+
+Same branch, a commit of its own. Opus 5.6. The operator's seventh answer of 2026-12-26 (S29-502): one more optional form of the terminal's hand-over, for ut first; the present form stays.
+
+**Where it goes.** `SYS_TTY_SET_FG` took its group as one signed 32-bit number, so every word with something in its upper half was refused already. The group that must be in front goes there. A third argument would have been the easier read, but callers of the present form leave whatever they had in that register. The comparison is in the hold of `g_pts_lock` that seats, and comes last: who may not seat a group is told that, and not who is in front.
+
+**The leaving half needed it as much as the taking half.** The entry spoke of a shell that starts. A shell that leaves looks too, then writes the terminal's mode, which goes to ptyfs, and then seats the group it found: a whole round trip between the look and the step, where the taking half had a few instructions. Both use the new form now. A shell that takes the terminal back from its job does not: the job may have handed it to a group that has ended since, and no number the shell knows is then in front.
+
+**A checker stopped the first version:** two plain narrowings of a raw argument (check-arg-width). The halves go through `sys_s32_arg` now, as the whole word did.
+
+**State.** 20 source checkers green, `cargo check` of ut passes. The kernel's tests cover each answer, the word, and the word through the call (`spawn_job.the_tail`); six faults are written. NOT RUN: any boot. No test on the device reaches a refusal in ut, whose moment is a call to ptyfs.
+
+---
 ## 2026-12-26 (corona, 08:38Z-08:50Z): Ctrl-D, and where one goes that nobody reads
 
 Branch corona/tty-eof, on 06ca538ae, in a worktree of its own. Opus 5.6. The operator said yes on 2026-12-26 (S29-490): the end-of-input key in line mode of the terminals and of the kernel console, PTY-DESIGN first; raw readers go on getting it as a key.

@@ -393,6 +393,37 @@ stands stopped in front with nobody to continue it. Its red configurations: a re
 question after the wait; no end of the wait at a continue; a read sent after a stop that it met unsent; a stop on an old
 answer; a continue that lifts the stop before it leaves its mark.
 
+### 4.3 A hand-over that names the group it expects (operator vote 7 of 2026-12-26)
+
+**The defect.** A shell that starts inside another job looks who has the terminal and then takes it. A `^Z` between the two
+stops the job, and the outer shell takes its terminal back. The inner shell's second step then takes it away again, for a
+group that nobody waits for. The outer shell finds itself in the background and its session can end. POSIX has no cure:
+`tcsetpgrp` seats whatever it is told.
+
+**The form.** The second word of `SYS_TTY_SET_FG` is the group in its low half. Its high half was always zero and is now the
+group that must have the terminal for the call to do anything; zero is the form that exists, which asks nothing.
+
+| Word | Meaning |
+|---|---|
+| `pgid` | as before: seat `pgid` |
+| `expected << 32 \| pgid` | seat `pgid` if `expected` is in front, else `-T_E_BUSY` with nothing changed |
+
+The comparison and the seat are one hold of `g_pts_lock`, which every other change of the foreground group takes, the
+seat for a child at its birth (4.1) among them. The refusal comes last: a caller that may not seat a group is told that,
+and learns nothing of who is in front. `expected` need not have a live member, for a group in front can have ended. Each
+half is a positive 32-bit number, and any other word stays `-T_E_INVAL`, a sign-extended negative group included.
+
+It gives no authority. The caller could seat the group without the question.
+
+**The shell** uses it where it looked first: to take the terminal when it starts, expecting the group it was started in (its
+own where it leads that one), and to give it back when it leaves, expecting its own. It takes the terminal back from a
+job without the question, as before: the job may have passed it to a group that has since ended.
+
+**Not here:** no Pouch or Linux call asks for the new form.
+
+**The models.** `pty.tla` and `pty_stop.tla` have one foreground group, fixed for the whole run; nothing in them changes. The
+rule is held by `pts.tty_set_get_fg_matrix` and `pts.tty_groups_word`.
+
 ## 5. The userspace `ptyfs` server (PTY-2)
 
 A native `libthyla-rs` Proc, **joey-spawned directly with

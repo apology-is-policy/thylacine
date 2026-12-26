@@ -605,6 +605,11 @@ suspend has 20; a take word names the note by `NOTE_TAKE_TTY_TTIN`, bit 21. libt
 `T_NOTE_TAKE_TTY_TTIN`, libthyla-rs `t_wait_status_stopped_by`, `t_wait_stopsig` and the take row, Pouch the take row
 and SIGTTIN (0086); its `WSTOPSIG` is musl's own.
 
+**A word with two groups in it (2026-12-26, operator vote 7 of that day, PTY-DESIGN 4.3).** No call is added.
+`SYS_TTY_SET_FG` takes the group in the low half of its second word, and in the high half, which was refused unless it was
+zero, the group that must be in front for the call to seat anything (`TTY_SET_FG_IF`; `-T_E_BUSY` otherwise). libthyla-rs has
+it as `t_tty_set_fg_if`; libt has only the old form, which nothing in C has outgrown.
+
 **The note waits (2026-11-03, operator vote 24; 2026-11-04, vote 28).** `SYS_NOTE_WAIT` = 141:
 `how` (`NOTE_WAIT_SUSPEND` 0, `NOTE_WAIT_TAKE` 1, `NOTE_WAIT_POLL` 2, `NOTE_WAIT_PENDING` 3),
 `set`, `rec_va`, `timeout_ns`, and `x4` = `nfds`, read by the poll form alone. The poll form's
