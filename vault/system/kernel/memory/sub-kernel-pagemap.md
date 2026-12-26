@@ -63,10 +63,11 @@ size_t       pagemap_take_next(struct pagemap *pm, spin_lock_t *lock, size_t fro
 u64          pagemap_walk_steps(void);                                // node entries pagemap_take_next has visited since boot (tests build only)
 bool         pagemap_swap(struct pagemap *pm, spin_lock_t *lock, size_t idx,
                           struct page *expect, struct page *replacement);
-int          pagemap_mirror(struct pagemap *dst, const struct pagemap *src, struct page **pool, u32 pool_n,
-                            void (*on_page)(struct page *pg, void *ctx), void *ctx);
-u32          pagemap_pool_alloc(struct page **pool, u32 n, bool exempt); // nodes for a mirror, from the user pool; < n on OOM or a pool refusal
-void         pagemap_pool_free(struct page **pool, u32 n);
+int  pagemap_share_leaf(struct pagemap *dst, const struct pagemap *src, spin_lock_t *lock,
+                        size_t from, size_t hi, bool exempt,
+                        void (*on_page)(struct page *pg, void *ctx), void *ctx);
+                                                                      // the pages of one leaf, into a map nobody else has yet
+size_t       pagemap_leaf_end(size_t idx);                             // the first slot past the leaf of `idx`
 void         pagemap_destroy(struct pagemap *pm, void (*put)(struct page *pg, void *ctx), void *ctx);
 ```
 
@@ -103,9 +104,8 @@ first resident slot at or above `from` and below `hi` (clamped to `count`),
 returning its index or `hi` when the range holds nothing. `pagemap_swap`
 replaces the page in a slot iff it still holds `expect`, occupancy
 unchanged -- the COW break's commit ([[sub-kernel-addrspace]]).
-`pagemap_mirror` fills an init'd, empty `dst` of the SAME count from `src`,
-calling `on_page` for every page copied and consuming node pages from a
-caller-allocated `pool` (exactly `pagemap_node_count(src)` of them);
+`pagemap_share_leaf` copies the slots `[from, hi)` of `src`, which one leaf holds
+(`pagemap_leaf_end`), into `dst` of the SAME count, and calls `on_page` for every page copied;
 `pagemap_destroy` calls `put` for every resident page, frees every node,
 frees the inline leaf, and leaves the map not live.
 
@@ -177,19 +177,14 @@ it) and is the witness, in the `vma_scan_steps` shape: pinned by a count,
 never by the clock. The inline leaf's `take_next` is a linear scan of at most
 32 entries and counts nothing.
 
-**The mirror links before it fills.** `mirror_node` takes a pool node,
-links it into the parent's slot FIRST, then copies entries: a page entry
-runs `on_page` (the clone's `cow_page_get`) and is copied with the leaf's
-count bumped; a child entry bumps the parent's count and recurses. A pool
-that runs short returns -1 with the link already made (or the parent's count
-undone if the link never happened), so the partial tree is reachable whole
-and `pagemap_destroy`'s `put` undoes exactly the `on_page` calls that ran.
-The pool is exactly `pagemap_node_count(src)` because the source cannot grow
-under the mirror: the caller holds the source address space's lock and an
-ANON_LAZY Burrow has no other faulter. A short pool is therefore a caller
-bug, not a race. `dst` must have the same `count` (hence the same `depth`)
-and be empty; an inline source copies its leaf pointer by pointer; a radix
-source with no root mirrors to an empty map.
+**A share copies one leaf.** `pagemap_share_leaf(dst, src, lock, from, hi, exempt, on_page, ctx)`
+finds `src`'s leaf over `from` (`leaf_of`), makes the nodes of the way that `dst` lacks, then
+under `lock` copies each resident slot, `on_page` first (the clone's `cow_page_get`), and counts
+it in `dst`'s leaf. A slot `dst` has already is passed over: two mappings of one Burrow reach
+the same slots. It returns the pages and the nodes that `dst` has more. The nodes are charged to
+nobody here; the caller charges them with the pages. An inline map has its one leaf. A fork that
+gives up between two calls leaves a tree reachable whole, and `pagemap_destroy`'s `put` undoes
+exactly the `on_page` calls that ran.
 
 **The lifecycle, by site.** Init: `burrow_create_file`,
 `burrow_create_anon_lazy` and `burrow_create_code` (`pagemap_init(&v->pm,
@@ -203,12 +198,12 @@ writable-segment fill) with the mapping address space; and
 all-or-nothing unwind. Take-next: `burrow_release_lazy_range_in`, the
 per-mapping release the range detach ([[sub-kernel-vma]]) and
 `advise_release` both loop over. Swap: `burrow_lazy_swap_slot`, the COW
-break's commit. Mirror: `burrow_clone_cow` (Plan 9's `dupseg`), under
-`src->lock`, with `clone_take_share` as the hook. Destroy:
+break's commit. Share: `burrow_clone_some` (Plan 9's `dupseg`, a leaf at a time), with
+`clone_take_share` as the hook. Destroy:
 `burrow_free_internal`'s FILE arm (`file_put_page`: a plain `free_pages`)
 and ANON_LAZY/CODE arm (`lazy_put_page`: `cow_page_put`, the buddy only from
-the last holder), and `burrow_clone_cow`'s two failure arms. A CODE map is
-never taken from, swapped or mirrored: every take, take-next, swap and mirror
+the last holder). A CODE map is
+never taken from, swapped or shared: every take, take-next, swap and share
 site above checks for ANON_LAZY and refuses CODE, so a
 code slot, once filled, holds its page until the region is destroyed --
 which is what lets `SYS_ICACHE_SYNC` read a slot and use its page after
@@ -265,8 +260,8 @@ address space and any mutator of the mapping. The rule the rest of
 here by construction: `pagemap_install` allocates its nodes with the lock
 dropped and frees its leftovers after the unlock; `pagemap_take` /
 `take_next` hand emptied nodes back for the caller to free outside;
-`pagemap_mirror` runs under `src->lock` on a pool the caller allocated
-beforehand and frees the rest afterwards; `pagemap_destroy` runs under no
+`pagemap_share_leaf` allocates the missing nodes of `dst`, which nobody else has yet, before it
+takes `src`'s lock for the copy; `pagemap_destroy` runs under no
 lock. The only allocation under no lock at all is `pagemap_init`'s inline
 leaf. Lock order is therefore unchanged from the pre-pagemap file:
 `as->lock -> v->lock -> (nothing)`, with the buddy's own lock taken only
@@ -323,8 +318,8 @@ owned by the map (a loser is freed by the caller that made it), and
 COW break.
 
 [[inv-i44]] -- the fork's clone takes exactly one `cow_page_get` per page it
-mirrors, in the same hold that writes the slot (`mirror_node`), so the clone
-never references a page it has not counted; a short pool's partial mirror is
+is given, in the same hold that writes the slot (`pagemap_share_leaf`), so the clone
+never references a page it has not counted; a failed fork's clone is
 destroyed through `lazy_put_page`, which puts back exactly the shares taken.
 The per-source dedupe that keeps one clone per Burrow is
 [[sub-kernel-addrspace]]'s; the share arithmetic is [[spec-cow]]'s.
@@ -341,9 +336,8 @@ per-Proc terminate, in both the ANON_LAZY and the FILE arms), as a broken-off
 populate (`burrow_lazy_populate` unwinds the run), or as an extinction in the
 test helper. `pagemap_take` / `take_next` never fail: out of range reads as
 absent, an empty range answers `hi`. `pagemap_swap` answers false for an
-absent or changed slot. `pagemap_mirror` answers -1 for a mismatched count,
-depth, or a non-empty `dst`, and -1 with `dst` PARTIALLY BUILT for a short
-pool -- the caller must destroy `dst`. Two conditions extinct rather than
+absent or changed slot. `pagemap_share_leaf` answers -1 when a node could not be had, with no
+page shared by that call. Two conditions extinct rather than
 return: `path_build` running short with a pool the same hold just measured
 as sufficient, and a node occupancy underflow in `unlink_emptied` -- each is
 the structure declaring its own bookkeeping wrong.
@@ -381,21 +375,20 @@ round has not run yet):
   `pagemap_get` or `pagemap_take` per slot over a reservation re-creates the
   2^34 spin the chunk's first WIP had.
 - **The leaf-vs-interior confusion.** At level `depth - 1` an entry is a
-  `struct page *`; above it, a node kva. `mirror_node` and `destroy_node`
+  `struct page *`; above it, a node kva. `leaf_of` and `destroy_node`
   branch on `level == depth - 1`; an off-by-one dereferences a page's bytes
   as a node.
 - **`pagemap_swap` on an absent slot**, or a swap that changes occupancy:
   the break's commit assumes one page for one page.
-- **A mirror against a source that can grow.** The pool is sized once; a
-  caller that mirrors without holding the source address space's lock turns
-  the "caller bug" extinction path into a partial clone at runtime.
+- **A share while the source changes.** One call copies one leaf. That the leaves copied so far
+  still are what the source has is the standstill's to keep ([[sub-kernel-addrspace]]).
 - **The DATA charge.** The pagemap never charges a slot's page; a caller
   that assumes it does double-charges (or, worse, never charges) the page.
 
 ## Seams
 
 - **The fork clone's nodes were not charged to the child, as first built --
-  FIXED in the chunk.** `burrow_clone_cow` allocates its node pool uncharged
+  FIXED in the chunk.** The clone's nodes were allocated uncharged
   on the promise that the caller charges the clone's footprint
   (`burrow_lazy_footprint`: resident + nodes) after the mapping ref lands;
   `clone_one_vma` ([[sub-kernel-addrspace]]) charged

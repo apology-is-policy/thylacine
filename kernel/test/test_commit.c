@@ -293,9 +293,10 @@ done:
 
 // What a sibling does while the lock is free between the first piece and the second: a
 // range of 600 pages is looked at with two pauses, then put in with two.
-enum { TOUCHES, GIVES_BACK, GIVES_BACK_WITH_LESS, UNMAPS, PROTECTS, DIES };
+enum { TOUCHES, GIVES_BACK, GIVES_BACK_WITH_LESS, UNMAPS, PROTECTS, FORKS, DIES };
 static struct {
     struct Proc *p;
+    struct AddrSpace *child;
     u64 va;
     u32 pauses, at;
     int what;
@@ -315,6 +316,7 @@ static void beside(struct AddrSpace *as, u64 at) {
     case GIVES_BACK:           g_beside.ok &= sys_burrow_decommit_for_proc(p, va, 10 * P) == 0; break;
     case UNMAPS:               g_beside.ok &= sys_burrow_detach_for_proc(p, va, 10 * P) == 0; break;
     case PROTECTS:             g_beside.ok &= sys_burrow_protect_for_proc(p, va, 10 * P, BURROW_PROT_READ, 0) == 0; break;
+    case FORKS:                g_beside.ok &= (g_beside.child = addrspace_clone(p->as, false)) != NULL; break;
     default:                   __atomic_store_n(&p->group_exit_msg, "killed", __ATOMIC_RELEASE); break;
     }
 }
@@ -337,18 +339,18 @@ static bool nothing_over(struct Proc *p, u64 va, u32 pool0) {
     return p->as->page_count == held && capacity_pool_charged() == pool0 + held;
 }
 void test_commit_beside_a_sibling(void) {
-    static const char *const by[5] = {
+    static const char *const by[6] = {
         "a sibling that touches some", "one that gives some back", "one that gives back what there is no room for again",
-        "one that unmaps some", "one that protects some",
+        "one that unmaps some", "one that protects some", "one that forks",
     };
     const char *error = NULL;
     struct Proc *p = NULL;
-    for (int what = TOUCHES; what <= PROTECTS && !error; what++) {
+    for (int what = TOUCHES; what <= FORKS && !error; what++) {
         const u32 pool0 = capacity_pool_charged();
         CC((p = proc_alloc()) != NULL, "proc_alloc");
         const s64 r = sys_burrow_reserve_for_proc(p, 1024 * P, RW, 21);
         const u64 va = (u64)r;
-        const bool before = what == GIVES_BACK || what == GIVES_BACK_WITH_LESS;
+        const bool before = what == GIVES_BACK || what == GIVES_BACK_WITH_LESS || what == FORKS;
         CC(r > 0 && (!before || touch(p, va + 300 * P, 10)), "fixture: ten pages that are there already");
         const u32 need = 600u + 3u + 4u;                        // a root, two leaves; an L1, an L2, two L3
         if (what != TOUCHES) p->as->page_budget = need;         // its touch is paid for beside the stock
@@ -356,10 +358,19 @@ void test_commit_beside_a_sibling(void) {
         CC(g_beside.ok, "fixture: it comes between the first piece and the second");
         CC(rc == (what == GIVES_BACK_WITH_LESS ? NOMEM : 0), by[what]);
         CC(word(p, va + 5 * P) == 0xBE51DEu, "a page that was written to stays");
+        if (what == FORKS) {
+            const u32 *mine = words(p->as, va + 300 * P), *its = words(g_beside.child, va + 300 * P);
+            CC(!writable(p, va, 1) && writable(p, va + 256 * P, 344), "what goes in after the fork may be written to");
+            CC(mine && its && mine != its, "and is a copy where the child has the page too");
+            addrspace_unref(g_beside.child);
+            g_beside.child = NULL;
+        }
         CC(nothing_over(p, va, pool0), "and nothing that is counted is in nobody's hands");
         if (what == GIVES_BACK_WITH_LESS) {
             CC(writable(p, va, 512) && !writable(p, va + 512 * P, 1),
                "what is in stays when the rest is refused, which is where the stock ends");
+        } else if (what == FORKS) {
+            CC(p->as->page_count == need, "for which the space pays no more");
         } else if (what == TOUCHES || what == GIVES_BACK) {
             CC(writable(p, va, 600) && p->as->page_count == need, "all of the range is there, and paid for once");
         } else {
@@ -367,6 +378,8 @@ void test_commit_beside_a_sibling(void) {
                "the rest is there, and those are not");
         }
 done:
+        if (g_beside.child) addrspace_unref(g_beside.child);
+        g_beside.child = NULL;
         end(p);
         p = NULL;
     }

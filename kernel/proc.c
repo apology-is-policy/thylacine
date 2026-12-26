@@ -3341,7 +3341,7 @@ struct ShareFamily *proc_image_share_fork_locked(struct Proc *parent, struct Pro
     // the child onto the parent's: a space is in one family, and the parent's
     // is published. A published space's pointer is written only here, under
     // this lock, once (NULL to a family), and without the parent's as->lock,
-    // which a clone holds across its copy (audit round 37 P2-1). The two
+    // which others hold for long walks (audit round 37 P2-1). The two
     // readers that do not hold this lock see it either way and are sound
     // either way: a clone that reads NULL gives its child a new family, which
     // its own publication moves onto this one (the arm below); an unmap fold
@@ -5389,8 +5389,12 @@ static inline void left_space_test_hook(struct Proc *p) { (void)p; }
 // Nothing after this may touch user memory.
 static void proc_leave_space_at_exit(struct Thread *t, struct Proc *p) {
     if (!p->as) return;
-    thread_clear_child_tid_handoff(t, p);
-    t->clear_child_tid = 0;
+    if (t->clear_child_tid) {
+        addrspace_hold_copies(p->as);    // or a fault of one that is to die is refused
+        thread_clear_child_tid_handoff(t, p);
+        addrspace_let_copies(p->as);
+        t->clear_child_tid = 0;
+    }
     proc_wait_alone(p);
     struct AddrSpace *old;
     irq_state_t s = proc_table_lock_acquire();
@@ -5654,6 +5658,7 @@ static void exits_term(int code, int sig, const char *msg) {
     if (p == g_kproc)        extinction("exits from kproc (boot thread)");
     if (p->state != PROC_STATE_ALIVE)
                              extinction("exits from non-ALIVE proc (double exits?)");
+    notes_let_copies(t);        // the death may be one that the delivery of a note came upon
 
     // P3-A (R5-H F75 close): all lineage mutations + parent wakeup
     // happen UNDER g_proc_table_lock atomically. The previous code did
@@ -5812,6 +5817,11 @@ void thread_exit_self(void) {
     if (t->state != THREAD_RUNNING)
                              extinction("thread_exit from non-RUNNING thread (defensive — kernel state corruption?)");
 
+    // The store after the commit may not sleep, so no fork copies the space until it is made
+    // (ARCH 6.5). A thread that is to make one says so while it may still wait for a copy.
+    const bool stores = t->clear_child_tid != 0 && p->as != NULL;
+    if (stores) addrspace_hold_copies(p->as);
+
     // ARCH 7.3.1: the decision is one p->threads_lock hold. live_threads counts
     // t, so the last live thread reads 1. A non-last exit takes nothing else.
     irq_state_t s = proc_threads_lock(p);
@@ -5849,6 +5859,7 @@ void thread_exit_self(void) {
         if (p->handles)
             __atomic_or_fetch(&p->proc_flags, PROC_FLAG_EXIT_CLOSING, __ATOMIC_RELEASE);
         proc_threads_unlock(p, s);
+        if (stores) addrspace_let_copies(p->as);    // the last one out stores while it may wait
 
         // #68 (completes the #926 multi-thread seam): the LAST Thread out closes
         // the Proc's handles HERE, in a deliberately-opened RUNNING+ALIVE window
@@ -5930,9 +5941,10 @@ void thread_exit_self(void) {
     // live-peer decision relies on it --
     // and with no lock held (torpor_wake takes a bucket's lock). The store may
     // fault but never sleeps: demand_page_locked refuses a thread that is not
-    // RUNNING the one page-in that would. The last thread out has done its own
-    // before it left the space.
+    // RUNNING the one page-in that would, and no fork copies the space. The last thread out
+    // has done its own before it left the space.
     thread_clear_child_tid_handoff(t, p);
+    if (stores && !become_zombie) addrspace_let_copies(p->as);
 
     sched();
     extinction("thread_exit_self: returned from sched (impossible)");

@@ -411,7 +411,7 @@ spare, which `rfork_internal` puts after the hold -- and ORs in the parent's
 whole join, the parent's own word and the child's. `proc_image_stamp_locked` ORs
 a seal or the taint into the stamped space's family. `proc_image_join_locked`
 reads the records first, through `proc_image_record_locked`: without any address
-space's lock (a clone holds `as->lock` across its whole copy; audit round 37
+space's lock (others hold `as->lock` for long walks; audit round 37
 P2-1) it reads `shared_maps` with acquire, then the family record and the
 departed-holder record, ORs the family
 in and reports the image shared while the space maps shared anonymous memory,

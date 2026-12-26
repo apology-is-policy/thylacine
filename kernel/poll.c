@@ -248,19 +248,30 @@ static int poll_waiter_ready(void *arg) {
     return pw->ready ? 1 : 0;
 }
 
-int poll_block_locked(struct poll_waiter_list *l, spin_lock_t *lock) {
-    struct Thread *t = current_thread();
-    bool caught_ok = !(t && t->stop_no_park) || t->recv_caught_ok;
+enum block_kind { BLOCK_PLAIN, BLOCK_NOTEINTR, BLOCK_BRIEF };
+
+static int poll_block_as(struct poll_waiter_list *l, spin_lock_t *lock, enum block_kind kind) {
     struct Rendez      priv;
     struct poll_waiter pw;
     rendez_init(&priv);
     poll_waiter_init(&pw, &priv);
     poll_waiter_list_register(l, &pw);
     spin_unlock(lock);
-    int rc = caught_ok ? sleep_noteintr(&priv, poll_waiter_ready, &pw)
-                       : sleep(&priv, poll_waiter_ready, &pw);
+    int rc = kind == BLOCK_BRIEF    ? sleep_brief(&priv, poll_waiter_ready, &pw)
+           : kind == BLOCK_NOTEINTR ? sleep_noteintr(&priv, poll_waiter_ready, &pw)
+                                    : sleep(&priv, poll_waiter_ready, &pw);
     poll_waiter_list_unregister(&pw);
     return rc;
+}
+
+int poll_block_locked(struct poll_waiter_list *l, spin_lock_t *lock) {
+    struct Thread *t = current_thread();
+    bool caught_ok = !(t && t->stop_no_park) || t->recv_caught_ok;
+    return poll_block_as(l, lock, caught_ok ? BLOCK_NOTEINTR : BLOCK_PLAIN);
+}
+
+int poll_block_brief_locked(struct poll_waiter_list *l, spin_lock_t *lock) {
+    return poll_block_as(l, lock, BLOCK_BRIEF);
 }
 
 #ifdef KERNEL_TESTS

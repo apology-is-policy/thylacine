@@ -824,6 +824,10 @@ bool notes_lets_a_fatal_in(struct Proc *p, const struct Thread *t);
 // predicate of sleep_death_only (DEBUG-FS-DESIGN §5g).
 bool thread_group_death_pending(struct Thread *t);
 
+// The same, or a death that some thread of the Proc has committed (ARCH 8.8.2). Commits none
+// itself. The predicate of sleep_brief.
+bool thread_death_decided(struct Thread *t);
+
 // The EL0 fault arm's act on a death a page-in gave up for: thread_die_pending
 // read true and the caller filtered group death, so a death is committed (ARCH
 // 8.8.2), and this exits() with the note it names. The tail would defer it while
@@ -954,6 +958,9 @@ void notes_post_pipe(struct Proc *writer);
 // checks: delivers the deliverable notes before the thread re-enters EL0.
 void notes_deliver_at_el0_return(struct exception_context *ctx);
 
+// A death ends the delivery it came upon: gives back what that held off (Thread.note_holds_copies).
+void notes_let_copies(struct Thread *t);
+
 #ifdef KERNEL_TESTS
 // The in-kernel tests' reach into notes.c (.claude/rules/kernel-code.md,
 // "Cross-file declarations"): hooks compiled only with the tests, and
@@ -970,6 +977,8 @@ void notes_tail_unconsume_for_test(struct Proc *p, struct Thread *t, int direct,
                                    const struct Note *n);
 u64  notes_interrupted_mask_for_test(const struct Thread *t);
 void notes_handler_mask_enter_for_test(struct Thread *t, u64 handler_mask);
+// How many held copies off as the last handler's frame was begun, itself among them.
+u32 notes_frame_holds_for_test(void);
 void notes_handler_resets_for_test(struct Proc *p, u32 sn);   // an enum viv_signote
 #endif // KERNEL_TESTS
 
