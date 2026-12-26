@@ -11,7 +11,7 @@ tools/build.sh kernel --config ci --set CHUNK_WEBKIT=y   # ...and bake /webkit/j
 tools/test-interactive.sh ls-jsc       # the device gate
 
 tools/forage.sh engine                 # the whole of WebKit's Source, and the browser's libraries
-tools/build.sh webkit                  # WebCore, WebKit2 and pagepaint: hours on a small machine
+tools/build.sh webkit                  # WebCore, WebKit2 and the browser (usr/boosty): hours on a small machine
 tools/test-interactive.sh ls-webkit    # after a kernel build with CHUNK_WEBKIT=y, which bakes what is staged
 ```
 
@@ -91,3 +91,4 @@ What each patch changes, and why, is recorded in `docs/browser-status.md`.
 | 0011 | WebKit2: one program for every process, input, `WKPagePaint`, the pasteboard | `webkit` |
 | 0012 | `pagepaint`, the program that paints a page without a display | `webkit` |
 | 0013 | the engine's two processes without a root, an environment or a terminal of their user's; the browser reads local pages itself | `webkit` |
+| 0014 | what a window asks of the port: keys, the pointer, the wheel, text selected by mouse, the caret, the controls' font; the target `Boosty` (its source is `usr/boosty`) | `webkit` |

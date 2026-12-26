@@ -1,6 +1,6 @@
-From 238d21ff9c68331bdf08fd8b3a7409a09134cdbb Mon Sep 17 00:00:00 2001
+From ee3cd6850434c73e2a50afe87ba3b883bc677d3d Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Sat, 26 Dec 2026 17:44:29 +0100
+Date: Sat, 26 Dec 2026 21:04:36 +0100
 Subject: [PATCH] thylacine: B-6 two processes that can name nothing
 
 What the port did until here: a page's process was started like any program, with
@@ -27,20 +27,35 @@ Neither child holds the browser's terminal, which it could read as well as write
 words come through a pipe and are shown by a thread of the browser, line by line, cut, as
 printable text.
 
-The browser reads local pages itself (LocalFileReader), under its own list of paths: beside
-and below the page, never "/"; one file at a time, and none while more than 16 MB are sent and
-not received (AuxiliaryProcess::HasReceived, answered also by a process that waits). A page's
-process has no name for a local file, so SecurityOrigin does not compare volumes there. Upstream has the network's process read them for whoever
-asks and relies on a sandbox there. That one refuses every file: address now, and a
-form's file that the browser did not name; what the user chose the browser tells with every
-connection between a page's process and the network's, not once.
+The browser reads local pages itself (LocalFileReader), one file at a time, and none while
+more than 16 MB are sent and not received (AuxiliaryProcess::HasReceived, answered also by a
+process that waits). Whose files it reads is a rule of its own (LocalPlace). A page's process
+has one place or none: the directory of the first local page that the browser had it load, and
+what lies below. A process that ran a website never gets one, and a tab that goes from the one
+to the other gets a new process. WebKit's lists of the addresses that a process may name in its
+messages give nothing here: upstream they are a second wall behind a sandbox, and a page's
+process can write itself into two of them, by the back/forward list and by a window it opens.
+A file outside the place is not read, not shown in a new tab, not made a Blob and not sent.
+
+A page's process has no name for a local file, so SecurityOrigin does not compare volumes there.
+Upstream has the network's process read local files for whoever asks. That one refuses every
+file: address now, a ping's too, and a file that the browser did not name in a form or a Blob;
+what the user chose the browser tells with every connection between a page's process and the
+network's, not once. curl speaks http and https and nothing else.
+
+What the browser itself opens, makes or deletes lies in no directory that the network's process
+has, for that one can put a link in the place of a name: lib/webkit holds lock and own (the
+browser's), kept and tmp (handed over).
 
 On a Linux host both processes make themselves such a root in a user namespace, so that the
 tests see what the engine still opens by name.
 
 pagepaint shows a page's title as printable text: it goes to a terminal.
+pagepaint stays on the page that it shows when the next address answers without one (204).
 pagepaint --program PATH starts PATH in the engine's place: a test's own program, born
 as a page's and the network's process are.
+- WebPage.cpp: upstream's switch for its IPC tests (never on in a Thylacine build) asks for a
+  GPU process, and did not compile in a port without one.
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
@@ -48,12 +63,13 @@ Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
  Source/WTF/wtf/RandomDevice.cpp               |  19 +-
  Source/WTF/wtf/RandomDevice.h                 |   4 +-
  Source/WebCore/page/SecurityOrigin.cpp        |   2 +-
- .../NetworkConnectionToWebProcess.cpp         |  27 ++
+ .../platform/network/curl/CurlContext.cpp     |   5 +
+ .../NetworkConnectionToWebProcess.cpp         |  38 +++
  .../NetworkConnectionToWebProcess.h           |   3 +
  .../WebKit/NetworkProcess/NetworkProcess.cpp  |   5 +
  .../NetworkProcess/NetworkResourceLoader.cpp  |   9 +
  .../curl/NetworkProcessMainCurl.cpp           |   8 +
- Source/WebKit/PlatformThylacine.cmake         |   9 +-
+ Source/WebKit/PlatformThylacine.cmake         |  10 +-
  Source/WebKit/Shared/AuxiliaryProcess.h       |   3 +
  .../Shared/AuxiliaryProcess.messages.in       |   3 +
  .../NetworkProcessConnectionParameters.h      |   3 +
@@ -61,30 +77,39 @@ Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
  .../Shared/WebProcessCreationParameters.h     |   4 +
  ...ProcessCreationParameters.serialization.in |   4 +
  Source/WebKit/Shared/thylacine/KernelCall.h   |  61 ++++
- .../WebKit/Shared/thylacine/LinuxStandIns.cpp | 147 ++++++++++
- .../WebKit/Shared/thylacine/ProcessStart.cpp  |  89 ++++++
- Source/WebKit/Shared/thylacine/ProcessStart.h |  94 +++++++
- .../Launcher/thylacine/EngineProgram.h        |  15 +-
- .../thylacine/ProcessLauncherThylacine.cpp    | 265 +++++++++++++++++-
+ .../WebKit/Shared/thylacine/LinuxStandIns.cpp | 149 ++++++++++
+ .../WebKit/Shared/thylacine/ProcessStart.cpp  |  96 +++++++
+ Source/WebKit/Shared/thylacine/ProcessStart.h | 101 +++++++
+ .../Launcher/thylacine/EngineProgram.h        |  18 +-
+ .../thylacine/ProcessLauncherThylacine.cpp    | 269 +++++++++++++++++-
  .../UIProcess/Network/NetworkProcessProxy.cpp |   3 +
- Source/WebKit/UIProcess/WebPageProxy.cpp      |   8 +
- Source/WebKit/UIProcess/WebProcessProxy.h     |   9 +
- .../thylacine/WebsiteDataStoreThylacine.cpp   | 161 ++++++++++-
+ .../WebKit/UIProcess/WebBackForwardList.cpp   |  18 ++
+ Source/WebKit/UIProcess/WebPageProxy.cpp      |  64 +++++
+ Source/WebKit/UIProcess/WebPageProxy.h        |   6 +
+ Source/WebKit/UIProcess/WebProcessPool.cpp    |  16 ++
+ Source/WebKit/UIProcess/WebProcessProxy.cpp   |  13 +
+ Source/WebKit/UIProcess/WebProcessProxy.h     |  19 ++
+ Source/WebKit/UIProcess/WebURLSchemeTask.h    |   3 +
+ .../thylacine/WebsiteDataStoreThylacine.cpp   | 220 ++++++++++++--
  .../playstation/WebPageProxyPlayStation.cpp   |  11 +
- .../UIProcess/thylacine/LocalFileReader.cpp   | 156 +++++++++++
- .../UIProcess/thylacine/LocalFileReader.h     |  56 ++++
+ .../UIProcess/thylacine/LocalFileReader.cpp   | 169 +++++++++++
+ .../UIProcess/thylacine/LocalFileReader.h     |  59 ++++
+ .../WebKit/UIProcess/thylacine/LocalPlace.cpp |  94 ++++++
+ .../WebKit/UIProcess/thylacine/LocalPlace.h   |  58 ++++
  .../thylacine/WebProcessPoolThylacine.cpp     |  35 ++-
- Source/WebKit/WebProcess/WebPage/WebPage.cpp  |  10 +-
- .../thylacine/WebProcessMainThylacine.cpp     |  45 ++-
- .../thylacine/WebProcessThylacine.cpp         | 114 ++++++++
- Tools/PagePaint/pagepaint.cpp                 |  36 ++-
- 33 files changed, 1372 insertions(+), 49 deletions(-)
+ Source/WebKit/WebProcess/WebPage/WebPage.cpp  |  12 +-
+ .../thylacine/WebProcessMainThylacine.cpp     |  46 ++-
+ .../thylacine/WebProcessThylacine.cpp         | 116 ++++++++
+ Tools/PagePaint/pagepaint.cpp                 |  58 +++-
+ 41 files changed, 1785 insertions(+), 52 deletions(-)
  create mode 100644 Source/WebKit/Shared/thylacine/KernelCall.h
  create mode 100644 Source/WebKit/Shared/thylacine/LinuxStandIns.cpp
  create mode 100644 Source/WebKit/Shared/thylacine/ProcessStart.cpp
  create mode 100644 Source/WebKit/Shared/thylacine/ProcessStart.h
  create mode 100644 Source/WebKit/UIProcess/thylacine/LocalFileReader.cpp
  create mode 100644 Source/WebKit/UIProcess/thylacine/LocalFileReader.h
+ create mode 100644 Source/WebKit/UIProcess/thylacine/LocalPlace.cpp
+ create mode 100644 Source/WebKit/UIProcess/thylacine/LocalPlace.h
  create mode 100644 Source/WebKit/WebProcess/thylacine/WebProcessThylacine.cpp
 
 diff --git a/Source/WTF/wtf/RandomDevice.cpp b/Source/WTF/wtf/RandomDevice.cpp
@@ -180,22 +205,40 @@ index fb5959dfbf..76bb60a272 100644
      if (m_data.protocol() == "file"_s && url.protocolIsFile() && !FileSystem::filesHaveSameVolume(m_filePath, url.fileSystemPath()))
          return false;
  #endif
+diff --git a/Source/WebCore/platform/network/curl/CurlContext.cpp b/Source/WebCore/platform/network/curl/CurlContext.cpp
+index b9c680d990..6763c4efd5 100644
+--- a/Source/WebCore/platform/network/curl/CurlContext.cpp
++++ b/Source/WebCore/platform/network/curl/CurlContext.cpp
+@@ -553,7 +553,12 @@ void CurlHandle::enableAcceptEncoding()
+ 
+ void CurlHandle::enableAllowedProtocols()
+ {
++#if PLATFORM(THYLACINE)
++    // The browser reads local pages, and what this process could open are the stores.
++    curl_easy_setopt(m_handle, CURLOPT_PROTOCOLS_STR, "http,https");
++#else
+     curl_easy_setopt(m_handle, CURLOPT_PROTOCOLS_STR, "file,http,https");
++#endif
+ }
+ 
+ void CurlHandle::enableAltSvc()
 diff --git a/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp b/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp
-index 4ce5076c01..247702c11d 100644
+index 4ce5076c01..4a855d1c54 100644
 --- a/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp
 +++ b/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp
-@@ -724,6 +724,10 @@ void NetworkConnectionToWebProcess::loadPing(NetworkResourceLoadParameters&& loa
+@@ -724,6 +724,11 @@ void NetworkConnectionToWebProcess::loadPing(NetworkResourceLoadParameters&& loa
          connection->send(Messages::NetworkProcessConnection::DidFinishPingLoad(identifier, error, response), 0);
      };
  
 +#if PLATFORM(THYLACINE)
++    // No page of this engine takes this way (WebLoaderStrategy::usePingLoad): what a page asks for while it leaves goes the way of all loads.
 +    MESSAGE_CHECK(namesOnlyAllowedFiles(loadParameters.request));
 +#endif
 +
      // PingLoad manages its own lifetime, derefing itself when its purpose has been fulfilled.
      PingLoad::create(*this, WTF::move(loadParameters), WTF::move(completionHandler));
  }
-@@ -883,6 +887,10 @@ void NetworkConnectionToWebProcess::startDownload(DownloadID downloadID, const R
+@@ -883,6 +888,10 @@ void NetworkConnectionToWebProcess::startDownload(DownloadID downloadID, const R
      if (!consumeDownloadAuthorization(downloadID))
          return;
  
@@ -206,7 +249,7 @@ index 4ce5076c01..247702c11d 100644
      if (!request.firstPartyForCookies().isEmpty())
          MESSAGE_CHECK(m_networkProcess->allowsFirstPartyForCookies(m_webProcessIdentifier, request.firstPartyForCookies()) == NetworkProcess::AllowCookieAccess::Allow);
  
-@@ -901,6 +909,10 @@ void NetworkConnectionToWebProcess::convertMainResourceLoadToDownload(std::optio
+@@ -901,6 +910,10 @@ void NetworkConnectionToWebProcess::convertMainResourceLoadToDownload(std::optio
      if (!consumeDownloadAuthorization(downloadID))
          return;
  
@@ -217,7 +260,7 @@ index 4ce5076c01..247702c11d 100644
      if (!request.firstPartyForCookies().isEmpty())
          MESSAGE_CHECK(m_networkProcess->allowsFirstPartyForCookies(m_webProcessIdentifier, request.firstPartyForCookies()) == NetworkProcess::AllowCookieAccess::Allow);
  
-@@ -1266,6 +1278,21 @@ bool NetworkConnectionToWebProcess::isFilePathAllowed(String path)
+@@ -1266,6 +1279,21 @@ bool NetworkConnectionToWebProcess::isFilePathAllowed(String path)
      return false;
  }
  
@@ -239,6 +282,34 @@ index 4ce5076c01..247702c11d 100644
  static bool shouldCheckBlobFileAccess()
  {
  #if PLATFORM(COCOA)
+@@ -1283,8 +1311,13 @@ void NetworkConnectionToWebProcess::registerInternalFileBlobURL(const URL& url,
+     CheckedPtr session = networkSession();
+     if (!session)
+         return;
++#if PLATFORM(THYLACINE)
++    // This process can open the stores of every website, so the question is no matter of a setting here.
++    MESSAGE_CHECK(isFilePathAllowed(path));
++#else
+     if (blobFileAccessEnforcementEnabled() && shouldCheckBlobFileAccess())
+         MESSAGE_CHECK(isFilePathAllowed(path));
++#endif
+ 
+ #if PLATFORM(COCOA)
+     // FIXME: Promote to MESSAGE_CHECK.
+@@ -1326,8 +1359,13 @@ void NetworkConnectionToWebProcess::registerInternalBlobURLOptionallyFileBacked(
+     CheckedPtr session = networkSession();
+     if (!session)
+         return;
++#if PLATFORM(THYLACINE)
++    // This process can open the stores of every website, so the question is no matter of a setting here.
++    MESSAGE_CHECK(isFilePathAllowed(fileBackedPath));
++#else
+     if (blobFileAccessEnforcementEnabled() && shouldCheckBlobFileAccess())
+         MESSAGE_CHECK(isFilePathAllowed(fileBackedPath));
++#endif
+ 
+     m_blobURLs.add({ url, std::nullopt });
+     session->blobRegistry().registerInternalBlobURLOptionallyFileBacked(url, srcURL, BlobDataFileReferenceWithSandboxExtension::create(fileBackedPath), contentType, { });
 diff --git a/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.h b/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.h
 index 08c63d6ea5..82e473b496 100644
 --- a/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.h
@@ -316,7 +387,7 @@ index d01bd56a66..bea6bda6e5 100644
  }
  
 diff --git a/Source/WebKit/PlatformThylacine.cmake b/Source/WebKit/PlatformThylacine.cmake
-index d58ae27028..940fe8e522 100644
+index d58ae27028..437e9be00d 100644
 --- a/Source/WebKit/PlatformThylacine.cmake
 +++ b/Source/WebKit/PlatformThylacine.cmake
 @@ -28,6 +28,8 @@ list(APPEND WebKit_SOURCES
@@ -328,15 +399,16 @@ index d58ae27028..940fe8e522 100644
      Shared/unix/AuxiliaryProcessMain.cpp
  
      UIProcess/DefaultUndoController.cpp
-@@ -58,6 +60,7 @@ list(APPEND WebKit_SOURCES
+@@ -58,6 +60,8 @@ list(APPEND WebKit_SOURCES
  
      UIProcess/skia/BackingStoreSkia.cpp
  
 +    UIProcess/thylacine/LocalFileReader.cpp
++    UIProcess/thylacine/LocalPlace.cpp
      UIProcess/thylacine/WebContextMenuProxyThylacine.cpp
      UIProcess/thylacine/WebPasteboardProxyThylacine.cpp
      UIProcess/thylacine/WebProcessPoolThylacine.cpp
-@@ -74,9 +77,8 @@ list(APPEND WebKit_SOURCES
+@@ -74,9 +78,8 @@ list(APPEND WebKit_SOURCES
  
      WebProcess/WebPage/playstation/WebPagePlayStation.cpp
  
@@ -347,7 +419,7 @@ index d58ae27028..940fe8e522 100644
  )
  
  # Hyphae carry the messages. A Linux host has WebKit's own sockets instead.
-@@ -90,6 +92,8 @@ else ()
+@@ -90,6 +93,8 @@ else ()
          Platform/IPC/unix/ConnectionUnix.cpp
          Platform/IPC/unix/IPCSemaphoreUnix.cpp
  
@@ -356,7 +428,7 @@ index d58ae27028..940fe8e522 100644
          UIProcess/linux/MemoryPressureMonitor.cpp
      )
      list(APPEND WebKit_PRIVATE_INCLUDE_DIRECTORIES
-@@ -103,6 +107,7 @@ list(APPEND WebKit_PRIVATE_INCLUDE_DIRECTORIES
+@@ -103,6 +108,7 @@ list(APPEND WebKit_PRIVATE_INCLUDE_DIRECTORIES
      "${WEBKIT_DIR}/Platform/classifier"
      "${WEBKIT_DIR}/Platform/generic"
      "${WEBKIT_DIR}/Shared/libwpe"
@@ -517,10 +589,10 @@ index 0000000000..9b142ea30b
 +#endif
 diff --git a/Source/WebKit/Shared/thylacine/LinuxStandIns.cpp b/Source/WebKit/Shared/thylacine/LinuxStandIns.cpp
 new file mode 100644
-index 0000000000..67af129be1
+index 0000000000..1ed3dfde4b
 --- /dev/null
 +++ b/Source/WebKit/Shared/thylacine/LinuxStandIns.cpp
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,149 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -620,12 +692,14 @@ index 0000000000..67af129be1
 +    return isDone(isWritten, path);
 +}
 +
-+static bool showAt(const String& root, const String& place, const CString& source)
++enum class MayBeMissing : bool { No, Yes };
++
++static bool showAt(const String& root, const String& place, const CString& source, MayBeMissing mayBeMissing = MayBeMissing::No)
 +{
 +    auto target = makeString(root, place);
 +    struct stat information;
 +    if (stat(source.data(), &information))
-+        return true;
++        return mayBeMissing == MayBeMissing::Yes || isDone(false, source.data());
 +    if (S_ISDIR(information.st_mode))
 +        FileSystem::makeAllDirectories(target);
 +    else {
@@ -661,7 +735,7 @@ index 0000000000..67af129be1
 +        isComplete &= isDone(!name.isNull(), "a directory's name") && showAt(root, place, name);
 +    // What glibc asks for a host's address, in the place of /net.
 +    for (auto file : { "/etc/hosts"_s, "/etc/resolv.conf"_s, "/etc/nsswitch.conf"_s, "/etc/host.conf"_s, "/etc/gai.conf"_s })
-+        isComplete &= showAt(root, file, CString { file });
++        isComplete &= showAt(root, file, CString { file }, MayBeMissing::Yes);
 +    isComplete &= isDone(!chroot(root.utf8().data()) && !chdir("/"), "chroot") && givesUpRightsBut(0);
 +    prctl(PR_SET_DUMPABLE, 1);
 +    return isComplete;
@@ -670,10 +744,10 @@ index 0000000000..67af129be1
 +} // namespace WebKit::LinuxStandIns
 diff --git a/Source/WebKit/Shared/thylacine/ProcessStart.cpp b/Source/WebKit/Shared/thylacine/ProcessStart.cpp
 new file mode 100644
-index 0000000000..ba6c90ddc1
+index 0000000000..23206bd50b
 --- /dev/null
 +++ b/Source/WebKit/Shared/thylacine/ProcessStart.cpp
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,96 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -703,6 +777,7 @@ index 0000000000..ba6c90ddc1
 +#include "ProcessStart.h"
 +
 +#include "KernelCall.h"
++#include <fcntl.h>
 +#include <stdlib.h>
 +#include <string.h>
 +#include <unistd.h>
@@ -720,6 +795,12 @@ index 0000000000..ba6c90ddc1
 +        if (strchr(word, '='))
 +            putenv(word);
 +    }
++}
++
++bool PageProcessStart::hasFonts()
++{
++    static bool isHandedOver = fcntl(fontsDescriptor, F_GETFD) != -1;
++    return isHandedOver;
 +}
 +
 +namespace NetworkProcessStart {
@@ -765,10 +846,10 @@ index 0000000000..ba6c90ddc1
 +} // namespace WebKit
 diff --git a/Source/WebKit/Shared/thylacine/ProcessStart.h b/Source/WebKit/Shared/thylacine/ProcessStart.h
 new file mode 100644
-index 0000000000..53448a1e70
+index 0000000000..da19b6475f
 --- /dev/null
 +++ b/Source/WebKit/Shared/thylacine/ProcessStart.h
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,101 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -798,6 +879,10 @@ index 0000000000..53448a1e70
 +
 +#include <wtf/text/ASCIILiteral.h>
 +
++#if OS(THYLACINE) && ENABLE(IPC_TESTING_API)
++#error "With this a page can send its process's messages by itself. It is for the tests on a Linux host."
++#endif
++
 +// How the browser starts the engine's two other processes. Both are born without a root, so they can name no file, no server and no other process,
 +// and without an environment. What they need the browser gives them: these descriptors, and behind their arguments the words (NAME=VALUE) that the
 +// engine reads of its user's environment.
@@ -823,6 +908,9 @@ index 0000000000..53448a1e70
 +
 +// The directory of the fonts, which becomes the process's root. Not there when the browser has none.
 +static constexpr int fontsDescriptor = 5;
++
++// Asked first of all when the process starts, for later the number may be one of its own. The answer stays the same.
++bool hasFonts();
 +
 +#if OS(THYLACINE)
 +static constexpr auto fontsDirectory = "/lib/font"_s;
@@ -864,10 +952,10 @@ index 0000000000..53448a1e70
 +} // namespace WebKit::LinuxStandIns
 +#endif
 diff --git a/Source/WebKit/UIProcess/Launcher/thylacine/EngineProgram.h b/Source/WebKit/UIProcess/Launcher/thylacine/EngineProgram.h
-index a774a75dce..f0e9b2912f 100644
+index a774a75dce..e38ed2329b 100644
 --- a/Source/WebKit/UIProcess/Launcher/thylacine/EngineProgram.h
 +++ b/Source/WebKit/UIProcess/Launcher/thylacine/EngineProgram.h
-@@ -25,11 +25,24 @@
+@@ -25,11 +25,27 @@
  
  #pragma once
  
@@ -888,13 +976,16 @@ index a774a75dce..f0e9b2912f 100644
 +// The directory of what websites leave, one name for this process and for the network's; empty when nothing is kept.
 +String storeDirectory();
 +
-+// The network's process has it as /tmp. Its last user empties it.
++// Whether a file lies where this program keeps what websites leave. No page may have one read, whatever lies beside it.
++bool isInLibrary(const String& plainPath);
++
++// The network's process has it as /tmp. Its last user empties it, when no such process lives any more.
 +String temporaryDirectory();
 +void emptyTemporaryDirectory();
 +
  } // namespace WebKit
 diff --git a/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp b/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
-index 9542d43d2c..274eb9a059 100644
+index 9542d43d2c..c806a384ac 100644
 --- a/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
 +++ b/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
 @@ -28,6 +28,9 @@
@@ -977,7 +1068,7 @@ index 9542d43d2c..274eb9a059 100644
              if (MonotonicTime::now() >= nextKill) {
                  kill(child, SIGKILL);
                  nextKill += betweenKills;
-@@ -99,32 +126,246 @@ static void endChild(pid_t child, Seconds grace)
+@@ -99,32 +126,250 @@ static void endChild(pid_t child, Seconds grace)
      })->detach();
  }
  
@@ -1115,13 +1206,17 @@ index 9542d43d2c..274eb9a059 100644
 +        if (RefPtr protectedLauncher = launcher.get())
 +            protectedLauncher->invalidate();
 +    }
++    bool areAllGone;
 +    {
 +        // The network's process has five seconds of its own and is killed then. One that no kill ends waits for a file server, and the user does not wait with it.
 +        auto last = MonotonicTime::now() + 15_s;
 +        Locker locker { endsLock };
 +        while (endsUnderWay && someChildEnded.waitUntil(endsLock, last)) { }
++        areAllGone = !endsUnderWay;
 +    }
-+    emptyTemporaryDirectory();
++    // Who still lives could put a link in the way of the one who deletes. The next browser clears it away then.
++    if (areAllGone)
++        emptyTemporaryDirectory();
 +}
 +
  void ProcessLauncher::launchProcess()
@@ -1246,27 +1341,156 @@ index f5db2f7972..aaec7d7d32 100644
      sendWithAsyncReply(Messages::NetworkProcess::CreateNetworkConnectionToWebProcess { webProcessProxy.coreProcessIdentifier(), webProcessProxy.sessionID(), parameters }, [weakThis = WeakPtr { *this }, reply = WTF::move(reply)](auto&& identifier, auto cookieAcceptPolicy) mutable {
          RefPtr protectedThis = weakThis.get();
          if (!protectedThis) {
-diff --git a/Source/WebKit/UIProcess/WebPageProxy.cpp b/Source/WebKit/UIProcess/WebPageProxy.cpp
-index a3ca585a3d..5f970dc130 100644
---- a/Source/WebKit/UIProcess/WebPageProxy.cpp
-+++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
-@@ -2135,6 +2135,7 @@ void WebPageProxy::maybeInitializeSandboxExtensionHandle(WebProcessProxy& proces
-     // Inspector resources are in a directory with assumed access.
-     RELEASE_ASSERT_WITH_SECURITY_IMPLICATION(!WebKit::isInspectorPage(*this));
+diff --git a/Source/WebKit/UIProcess/WebBackForwardList.cpp b/Source/WebKit/UIProcess/WebBackForwardList.cpp
+index e8bbbf5eb2..cbfcca0db5 100644
+--- a/Source/WebKit/UIProcess/WebBackForwardList.cpp
++++ b/Source/WebKit/UIProcess/WebBackForwardList.cpp
+@@ -804,6 +804,16 @@ static bool messageCheckItemURLs(Ref<FrameState>& frameState, Ref<WebProcessProx
+     return true;
+ }
  
-+#if !PLATFORM(THYLACINE)
-     if (auto sandboxExtensionHandle = createSandboxExtension("/"_s)) {
-         WEBPAGEPROXY_RELEASE_LOG(Sandbox, "maybeInitializeSandboxExtensionHandle: created sandbox extension to root of filesystem");
-         willAcquireUniversalFileReadSandboxExtension(process);
-@@ -2145,6 +2146,7 @@ void WebPageProxy::maybeInitializeSandboxExtensionHandle(WebProcessProxy& proces
-         });
++#if PLATFORM(THYLACINE)
++// Who goes to an item gets the place around it. So its address is one that its process may have read, whichever way the item came.
++static bool namesOwnLocalPage(const WebProcessProxy& process, const FrameState& state)
++{
++    return std::ranges::all_of(std::array { URL { state.urlString }, URL { state.originalURLString } }, [&](auto& url) {
++        return !url.protocolIsFile() || process.localPlace().holds(url);
++    });
++}
++#endif
++
+ void WebBackForwardList::backForwardAddItemShared(IPC::Connection& connection, Ref<FrameState>&& navigatedFrameState, LoadedWebArchive loadedWebArchive)
+ {
+     Ref process = WebProcessProxy::fromConnection(connection);
+@@ -813,6 +823,10 @@ void WebBackForwardList::backForwardAddItemShared(IPC::Connection& connection, R
+ 
+     if (!messageCheckItemURLs(navigatedFrameState, process))
          return;
-     }
++#if PLATFORM(THYLACINE)
++    if (!namesOwnLocalPage(process, navigatedFrameState))
++        return;
 +#endif
  
+     if (RefPtr targetFrame = WebFrameProxy::webFrame(navigatedFrameState->frameID)) {
+         MESSAGE_CHECK(process, targetFrame->page() == m_page.get());
+@@ -865,6 +879,10 @@ void WebBackForwardList::backForwardUpdateItem(IPC::Connection& connection, Ref<
+     // We can safely skip the message check in these cases.
+     if (!m_handlingProvisionalMessage && !messageCheckItemURLs(frameState, process))
+         return;
++#if PLATFORM(THYLACINE)
++    if (!namesOwnLocalPage(process, frameState))
++        return;
++#endif
+ 
+     RefPtr frameItem = frameState->itemID && frameState->frameItemID ? WebBackForwardListFrameItem::itemForID(*frameState->itemID, *frameState->frameItemID) : nullptr;
+     if (!frameItem)
+diff --git a/Source/WebKit/UIProcess/WebPageProxy.cpp b/Source/WebKit/UIProcess/WebPageProxy.cpp
+index a3ca585a3d..84005954de 100644
+--- a/Source/WebKit/UIProcess/WebPageProxy.cpp
++++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
+@@ -2070,6 +2070,18 @@ void WebPageProxy::maybeInitializeSandboxExtensionHandle(WebProcessProxy& proces
+     if (!url.protocolIsFile())
+         return completionHandler(std::nullopt);
+ 
++#if PLATFORM(THYLACINE)
++    // One that shows something else by now only hears the address. It asks where to go with it, and the page gets another process
++    // (WebProcessPool::processForNavigation), for which this is asked again.
++    UNUSED_PARAM(checkAssumedReadAccessToResourceURL);
++    if (auto path = LocalPlace::plainPath(url); !path.isNull()) {
++        if (process.mayShow(url))
++            process.willShow(url, resourceDirectoryURL);
++        addPreviouslyVisitedPath(path);
++        m_localPagesOfBrowser.add(url.string());
++    }
++    completionHandler(std::nullopt);
++#else
+ #if !RELEASE_LOG_DISABLED
+     auto urlHash = url.isValid() ? WTF::URLHash::hash(url) : 0;
+     auto resourceDirectoryURLHash = resourceDirectoryURL.isValid() ? WTF::URLHash::hash(resourceDirectoryURL) : 0;
+@@ -2182,8 +2194,21 @@ void WebPageProxy::maybeInitializeSandboxExtensionHandle(WebProcessProxy& proces
+ 
+     WEBPAGEPROXY_RELEASE_LOG_ERROR(Sandbox, "maybeInitializeSandboxExtensionHandle: unable to create sandbox extension");
+     completionHandler(std::nullopt);
++#endif
+ }
+ 
++#if PLATFORM(THYLACINE)
++bool WebPageProxy::mayGoToLocalPage(const WebProcessProxy& process, const API::Navigation& navigation, const URL& url) const
++{
++    // To what it may have read, to the very address that the browser has this page load, and to where the history leads: no process puts an address of a
++    // file there that it may not have read (WebBackForwardList).
++    if (process.localPlace().holds(url) || m_localPagesOfBrowser.contains(url.string()))
++        return true;
++    RefPtr item = navigation.reloadItem() ? navigation.reloadItem() : navigation.targetItem();
++    return item && URL { item->url() } == url;
++}
++#endif
++
+ void WebPageProxy::prepareToLoadWebPage(WebProcessProxy& process, LoadParameters& parameters)
+ {
+     addPlatformLoadParameters(process, parameters);
+@@ -6362,6 +6387,12 @@ void WebPageProxy::continueNavigationInNewProcess(API::Navigation& navigation, W
+     ASSERT(shouldTreatAsContinuingLoad != ShouldTreatAsContinuingLoad::No);
+     navigation.setProcessID(newProcess->coreProcessIdentifier());
+ 
++#if PLATFORM(THYLACINE)
++    // An answer may lead to another process too, and there nobody asked which.
++    if (frame.isMainFrame() && !navigation.currentRequest().url().protocolIsFile())
++        newProcess->willShow(navigation.currentRequest().url(), { });
++#endif
++
+     if (navigation.currentRequest().url().protocolIsFile())
+         newProcess->addPreviouslyApprovedFileURL(navigation.currentRequest().url());
+ 
+@@ -8772,6 +8803,20 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
+         }
+     }
+ 
++#if PLATFORM(THYLACINE)
++    // A process has its place before it is told to load a local page, so an honest one shows no other.
++    MESSAGE_CHECK(process, !request.url().protocolIsFile() || process->localPlace().holds(request.url()));
++    if (frame->isMainFrame()) {
++        if (request.url().protocolIsFile()) {
++            // It is there. What comes after it in this tab has no leave to go back to it, but by the history.
++            m_localPagesOfBrowser.removeIf([path = LocalPlace::plainPath(request.url())](auto& address) {
++                return LocalPlace::plainPath(URL { address }) == path;
++            });
++        } else
++            process->willShow(request.url(), { });
++    }
++#endif
++
+     m_hasCommittedAnyProvisionalLoads = true;
+ 
+     process->didCommitProvisionalLoad();
+@@ -9766,6 +9811,13 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
+     if (frameStateForBackForwardNavigation && navigation)
+         navigation->setBackForwardFrameState(WTF::move(frameStateForBackForwardNavigation));
+ 
++#if PLATFORM(THYLACINE)
++    if (request.url().protocolIsFile() && !mayGoToLocalPage(process, *navigation, request.url())) {
++        WEBPAGEPROXY_RELEASE_LOG_ERROR(Process, "decidePolicyForNavigationAction: Ignoring the way to a local page that nobody but the page's process asked for");
++        return completionHandler(PolicyDecision { isNavigatingToAppBoundDomain() });
++    }
++#endif
++
+     if (!checkURLReceivedFromCurrentOrPreviousWebProcess(process, request.url())) {
+         WEBPAGEPROXY_RELEASE_LOG_ERROR(Process, "Ignoring request to load this main resource because it is outside the sandbox");
  #if PLATFORM(COCOA)
-     if (!linkedOnOrAfterSDKWithBehavior(SDKAlignedBehavior::NoUnconditionalUniversalSandboxExtension))
-@@ -13033,6 +13035,9 @@ void WebPageProxy::didChooseFilesForOpenPanelWithDisplayStringAndIcon(const Vect
+@@ -10766,6 +10818,12 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
+     bool openedBlobURL = request.url().protocolIsBlob();
+     Ref process = WebProcessProxy::fromConnection(connection);
+ 
++#if PLATFORM(THYLACINE)
++    // The browser itself has the new page load it. A local page may ask in vain, and nobody is ended for it.
++    if (request.url().protocolIsFile() && !process->localPlace().holds(request.url()))
++        return reply(std::nullopt, std::nullopt);
++#endif
++
+     MESSAGE_CHECK_URL_COMPLETION(process, navigationActionData.invalidURLString, reply(std::nullopt, std::nullopt));
+     MESSAGE_CHECK_COMPLETION(process, navigationActionData.invalidURLString.isNull() || !URL(navigationActionData.invalidURLString).isValid(), reply(std::nullopt, std::nullopt));
+ 
+@@ -13033,6 +13091,9 @@ void WebPageProxy::didChooseFilesForOpenPanelWithDisplayStringAndIcon(const Vect
  
          openPanelResultListener->invalidate();
      };
@@ -1276,7 +1500,7 @@ index a3ca585a3d..5f970dc130 100644
      protect(protect(websiteDataStore())->networkProcess())->sendWithAsyncReply(Messages::NetworkProcess::AllowFilesAccessFromWebProcess(process->coreProcessIdentifier(), fileURLs), WTF::move(completionHandler));
  }
  #endif
-@@ -13172,6 +13177,9 @@ void WebPageProxy::didChooseFilesForOpenPanel(const Vector<String>& fileURLs, co
+@@ -13172,6 +13233,9 @@ void WebPageProxy::didChooseFilesForOpenPanel(const Vector<String>& fileURLs, co
  
          openPanelResultListener->invalidate();
      };
@@ -1286,11 +1510,103 @@ index a3ca585a3d..5f970dc130 100644
      protect(protect(websiteDataStore())->networkProcess())->sendWithAsyncReply(Messages::NetworkProcess::AllowFilesAccessFromWebProcess(process->coreProcessIdentifier(), fileURLs), WTF::move(completionHandler));
  }
  
+diff --git a/Source/WebKit/UIProcess/WebPageProxy.h b/Source/WebKit/UIProcess/WebPageProxy.h
+index 1bfa8247f6..871014625a 100644
+--- a/Source/WebKit/UIProcess/WebPageProxy.h
++++ b/Source/WebKit/UIProcess/WebPageProxy.h
+@@ -3533,6 +3533,9 @@ private:
+ 
+     bool checkURLReceivedFromCurrentOrPreviousWebProcess(WebProcessProxy&, const String&);
+     bool checkURLReceivedFromCurrentOrPreviousWebProcess(WebProcessProxy&, const URL&);
++#if PLATFORM(THYLACINE)
++    bool mayGoToLocalPage(const WebProcessProxy&, const API::Navigation&, const URL&) const;
++#endif
+     void NODELETE willAcquireUniversalFileReadSandboxExtension(WebProcessProxy&);
+ 
+     void handleAutoFillButtonClick(IPC::Connection&, const UserData&);
+@@ -4193,6 +4196,9 @@ private:
+     std::optional<SpellDocumentTag> m_spellDocumentTag;
+ 
+     HashSet<String> m_previouslyVisitedPaths;
++#if PLATFORM(THYLACINE)
++    HashSet<String> m_localPagesOfBrowser;
++#endif
+ 
+     unsigned m_recentCrashCount { 0 };
+ 
+diff --git a/Source/WebKit/UIProcess/WebProcessPool.cpp b/Source/WebKit/UIProcess/WebProcessPool.cpp
+index 3b284fd8c1..101a487551 100644
+--- a/Source/WebKit/UIProcess/WebProcessPool.cpp
++++ b/Source/WebKit/UIProcess/WebProcessPool.cpp
+@@ -2273,6 +2273,22 @@ void WebProcessPool::processForNavigation(WebPageProxy& page, WebFrameProxy& fra
+     ASSERT(isolatedProcessType != WebProcessProxy::IsolatedProcessType::Shared);
+     auto [process, suspendedPage, reason] = processForNavigationInternal(page, frame, navigation, sourceURL, isolatedProcessType, mainFrameSite, processSwapRequestedByClient, lockdownMode, enhancedSecurity, frameInfo, dataStore.copyRef());
+ 
++#if PLATFORM(THYLACINE)
++    // Whoever opened whom, and whichever process an item of the history names: a local page shares its process with no website and with no page of
++    // another directory.
++    if (isMainFrameNavigation) {
++        auto& targetURL = navigation.currentRequest().url();
++        if (!process->mayShow(targetURL)) {
++            process = createNewWebProcess(dataStore.ptr(), lockdownMode, enhancedSecurity, WebProcessProxy::EnableWebAssemblyDebugger::No, WebProcessProxy::IsPrewarmed::No, CrossOriginMode::Shared, WebKit::jscOptionsForWebProcess(protect(page.preferences())->store(), lockdownMode == WebProcessProxy::LockdownMode::Enabled));
++            process->setIsolatedProcessType(isolatedProcessType, mainFrameSite);
++            suspendedPage = nullptr;
++            reason = "A local page has a process of its own"_s;
++        }
++        if (!targetURL.protocolIsFile())
++            process->willShow(targetURL, { });
++    }
++#endif
++
+     // We are process-swapping so automatic process prewarming would be beneficial if the client has not explicitly enabled / disabled it.
+     bool doingAnAutomaticProcessSwap = processSwapRequestedByClient == ProcessSwapRequestedByClient::No && process.ptr() != sourceProcess.ptr();
+     Ref configuration = this->configuration();
+diff --git a/Source/WebKit/UIProcess/WebProcessProxy.cpp b/Source/WebKit/UIProcess/WebProcessProxy.cpp
+index 15b71daa82..278a90993a 100644
+--- a/Source/WebKit/UIProcess/WebProcessProxy.cpp
++++ b/Source/WebKit/UIProcess/WebProcessProxy.cpp
+@@ -1142,6 +1142,16 @@ void WebProcessProxy::assumeReadAccessToBaseURLs(WebPageProxy& page, const Vecto
+     });
+ }
+ 
++#if PLATFORM(THYLACINE)
++void WebProcessProxy::willShow(const URL& url, const URL& directory)
++{
++    m_localPlace.willShow(url, directory);
++    // The addresses that it may name in its messages.
++    if (m_localPlace.holds(url))
++        m_localPathsWithAssumedReadAccess.add(m_localPlace.path());
++}
++#endif
++
+ bool WebProcessProxy::hasAssumedReadAccessToURL(const URL& url) const
+ {
+     if (!url.protocolIsFile()) {
+@@ -2994,6 +3004,9 @@ void WebProcessProxy::disableRemoteWorkers(OptionSet<RemoteWorkerType> workerTyp
+ void WebProcessProxy::enableRemoteWorkers(RemoteWorkerType workerType, const WebUserContentControllerProxy& userContentController)
+ {
+     WEBPROCESSPROXY_RELEASE_LOG(ServiceWorker, "enableWorkers: workerType=%u", static_cast<unsigned>(workerType));
++#if PLATFORM(THYLACINE)
++    m_localPlace.willRunWebsite();
++#endif
+     auto& workerInformation = workerType == RemoteWorkerType::SharedWorker ? m_sharedWorkerInformation : m_serviceWorkerInformation;
+     ASSERT(!workerInformation);
+ 
 diff --git a/Source/WebKit/UIProcess/WebProcessProxy.h b/Source/WebKit/UIProcess/WebProcessProxy.h
-index 1fe271c1bc..39059b194b 100644
+index 1fe271c1bc..042e77e5cb 100644
 --- a/Source/WebKit/UIProcess/WebProcessProxy.h
 +++ b/Source/WebKit/UIProcess/WebProcessProxy.h
-@@ -346,6 +346,12 @@ public:
+@@ -56,6 +56,9 @@
+ #include <WebCore/ServiceWorkerIdentifier.h>
+ #include <WebCore/SharedStringHash.h>
+ #include <WebCore/Site.h>
++#if PLATFORM(THYLACINE)
++#include "LocalPlace.h"
++#endif
+ #include <WebCore/UserGestureTokenIdentifier.h>
+ #include <pal/SessionID.h>
+ #include <wtf/Expected.h>
+@@ -346,6 +349,12 @@ public:
      void assumeReadAccessToBaseURL(WebPageProxy&, const String&, CompletionHandler<void()>&&, CreateSandboxExtensionForNetworkingProcess = CreateSandboxExtensionForNetworkingProcess::No);
      void assumeReadAccessToBaseURLs(WebPageProxy&, const Vector<String>&, CompletionHandler<void()>&&);
      bool hasAssumedReadAccessToURL(const URL&) const;
@@ -1303,31 +1619,60 @@ index 1fe271c1bc..39059b194b 100644
  
      bool checkURLReceivedFromWebProcess(const String&, CheckBackForwardList = CheckBackForwardList::Yes);
      bool checkURLReceivedFromWebProcess(const URL&, CheckBackForwardList = CheckBackForwardList::Yes);
-@@ -835,6 +841,9 @@ private:
+@@ -402,6 +411,12 @@ public:
+     void didExceedMemoryFootprintThreshold(uint64_t);
+ 
+     void didCommitProvisionalLoad() { m_hasCommittedAnyProvisionalLoads = true; }
++#if PLATFORM(THYLACINE)
++    const LocalPlace& localPlace() const { return m_localPlace; }
++    bool mayShow(const URL& url) const { return m_localPlace.mayShow(url, !m_hasCommittedAnyProvisionalLoads); }
++    // Before it is told to load the page.
++    void willShow(const URL&, const URL& directory);
++#endif
+     bool hasCommittedAnyProvisionalLoads() const { return m_hasCommittedAnyProvisionalLoads; }
+ 
+     void didCommitMeaningfulProvisionalLoad() { m_hasCommittedAnyMeaningfulProvisionalLoads = true; }
+@@ -835,6 +850,10 @@ private:
  
      bool m_mayHaveUniversalFileReadSandboxExtension { false }; // True if a read extension for "/" was ever granted - we don't track whether WebProcess still has it.
      HashSet<String> m_localPathsWithAssumedReadAccess;
 +#if PLATFORM(THYLACINE)
 +    HashSet<String> m_pathsForNetworkProcess;
++    LocalPlace m_localPlace;
 +#endif
      HashSet<String> m_previouslyApprovedFilePaths;
  
      WebPageProxyMap m_pageMap;
+diff --git a/Source/WebKit/UIProcess/WebURLSchemeTask.h b/Source/WebKit/UIProcess/WebURLSchemeTask.h
+index 28b78d8fe9..a229e168aa 100644
+--- a/Source/WebKit/UIProcess/WebURLSchemeTask.h
++++ b/Source/WebKit/UIProcess/WebURLSchemeTask.h
+@@ -98,6 +98,9 @@ public:
+ private:
+     WebURLSchemeTask(WebURLSchemeHandler&, WebPageProxy&, WebProcessProxy&, WebCore::PageIdentifier, URLSchemeTaskParameters&&, SyncLoadCompletionHandler&&);
+ 
++#if PLATFORM(THYLACINE)
++    friend class LocalFileReader;
++#endif
+     bool isSync() const { return !!m_syncCompletionHandler; }
+ 
+     const Ref<WebURLSchemeHandler> m_urlSchemeHandler;
 diff --git a/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp b/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
-index ea32e368e7..a9218787f5 100644
+index ea32e368e7..416ceaabff 100644
 --- a/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
 +++ b/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
-@@ -26,6 +26,9 @@
+@@ -26,6 +26,10 @@
  #include "config.h"
  #include "WebsiteDataStore.h"
  
 +#include "EngineProgram.h"
 +#include "KernelCall.h"
++#include <array>
 +#include <atomic>
  #include <errno.h>
  #include <fcntl.h>
  #include <mutex>
-@@ -35,7 +38,12 @@
+@@ -35,7 +39,12 @@
  #include <unistd.h>
  #include <wtf/Assertions.h>
  #include <wtf/FileSystem.h>
@@ -1340,7 +1685,7 @@ index ea32e368e7..a9218787f5 100644
  
  namespace WebKit {
  
-@@ -55,28 +63,151 @@ static bool isOursToKeep(const String& directory)
+@@ -55,28 +64,205 @@ static bool isOursToKeep(const String& directory)
      return false;
  }
  
@@ -1367,35 +1712,55 @@ index ea32e368e7..a9218787f5 100644
 +}
 +#endif
 +
-+static String prepareStore()
++static String libraryDirectory()
  {
 -    if (!base.isNull())
 -        return FileSystem::pathByAppendingComponent(base, name);
      // Without a home nothing is kept: an empty path is no directory for every user of it, and a shared place would be anybody's.
-     auto* variable = getenv("HOME");
-     auto home = variable && *variable == '/' ? String::fromUTF8(variable) : String();
+-    auto* variable = getenv("HOME");
+-    auto home = variable && *variable == '/' ? String::fromUTF8(variable) : String();
 -    if (home.isEmpty())
-+    if (keepsNothing || home.isEmpty())
++    auto* home = getenv("HOME");
++    return home && *home == '/' ? FileSystem::lexicallyNormal(makeString(String::fromUTF8(home), "/lib/webkit"_s)) : String();
++}
++
++#if OS(THYLACINE)
++static constexpr auto storePlace = "/webkit/store"_s;
++#endif
++
++// The network's process gets "kept" and "tmp", and has no name for what they lie in. What it runs may be anybody's one day, and then it can put a link
++// in the place of all that it has a name for: so this process goes by name into neither while that one lives, and what it reads and writes itself
++// lies in "own", with the lock beside it.
++struct Library {
++    String own;
++    String kept;
++    String temporary;
++};
++
++static Library prepareLibrary()
++{
++    auto directory = libraryDirectory();
++    if (keepsNothing || directory.isEmpty())
          return { };
      // What websites leave is nobody else's to read, and the files under this directory are made with the modes of any file.
 -    static bool isKept = false;
-+    auto library = FileSystem::pathByAppendingComponent(home, "lib"_s);
-+    FileSystem::makeAllDirectories(library);
-+    auto directory = FileSystem::pathByAppendingComponent(library, "webkit"_s);
++    FileSystem::makeAllDirectories(FileSystem::parentPath(directory));
 +    mkdir(FileSystem::fileSystemRepresentation(directory).data(), S_IRWXU);
 +    if (!isOursToKeep(directory))
 +        return { };
++    Library library { FileSystem::pathByAppendingComponent(directory, "own"_s), FileSystem::pathByAppendingComponent(directory, "kept"_s), FileSystem::pathByAppendingComponent(directory, "tmp"_s) };
++    mkdir(FileSystem::fileSystemRepresentation(library.kept).data(), S_IRWXU);
 +#if OS(THYLACINE)
-+    static constexpr auto place = "/webkit/store"_s;
-+    return showAt(place, directory) ? String { place } : String { };
-+#else
-+    return directory;
++    if (!showAt(storePlace, library.kept))
++        return { };
++    library.kept = storePlace;
 +#endif
++    return library;
 +}
 +
-+String storeDirectory()
++static const Library& library()
 +{
-+    static NeverDestroyed<String> directory;
++    static NeverDestroyed<Library> library;
      static std::once_flag onceFlag;
 -    std::call_once(onceFlag, [&] {
 -        auto library = FileSystem::pathByAppendingComponent(home, "lib"_s);
@@ -1404,16 +1769,38 @@ index ea32e368e7..a9218787f5 100644
 -        mkdir(FileSystem::fileSystemRepresentation(directory).data(), S_IRWXU);
 -        isKept = isOursToKeep(directory);
 +    std::call_once(onceFlag, [] {
-+        directory.get() = prepareStore().isolatedCopy();
-     });
--    if (!isKept)
-+    return directory.get().isolatedCopy();
++        auto [own, kept, temporary] = prepareLibrary();
++        library.get() = { WTF::move(own).isolatedCopy(), WTF::move(kept).isolatedCopy(), WTF::move(temporary).isolatedCopy() };
++    });
++    return library;
 +}
 +
-+static String& currentTemporaryDirectory()
++String storeDirectory()
++{
++    return library().kept.isolatedCopy();
++}
++
++bool isInLibrary(const String& path)
++{
++#if OS(THYLACINE)
++    if (FileSystem::pathIsSameOrDescendantOf(path, storePlace))
++        return true;
++#endif
++    auto directory = libraryDirectory();
++    return !directory.isEmpty() && FileSystem::pathIsSameOrDescendantOf(path, directory);
++}
++
++struct TemporaryDirectory {
++    // With the lock, where it has one of its own.
++    String whole;
++    // What the network's process gets.
++    String given;
++};
++
++static TemporaryDirectory& currentTemporaryDirectory()
 +{
 +    ASSERT(isMainThread());
-+    static NeverDestroyed<String> directory;
++    static NeverDestroyed<TemporaryDirectory> directory;
 +    return directory;
 +}
 +
@@ -1452,7 +1839,7 @@ index ea32e368e7..a9218787f5 100644
 +    }
 +}
 +
-+static String makeTemporaryDirectory()
++static TemporaryDirectory makeTemporaryDirectory()
 +{
 +    clearAwayWhatWasLeft();
 +    // Another browser that clears away may be quicker with the new one's lock. It takes that one, or has deleted it by now, and this browser makes the next.
@@ -1463,8 +1850,12 @@ index ea32e368e7..a9218787f5 100644
 +        auto directory = String::fromUTF8(name.span());
 +        int lock = open(lockIn(directory).data(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, S_IRUSR | S_IWUSR);
 +        // Where nobody can hold a lock, nobody can take this one for left either.
-+        if (lock >= 0 && (!flock(lock, LOCK_EX | LOCK_NB) || errno != EWOULDBLOCK) && !access(lockIn(directory).data(), F_OK))
-+            return directory;
++        if (lock >= 0 && (!flock(lock, LOCK_EX | LOCK_NB) || errno != EWOULDBLOCK) && !access(lockIn(directory).data(), F_OK)) {
++            // The lock stays out of that process's reach: another browser would take this one for left, and delete here while somebody lives here.
++            auto given = FileSystem::pathByAppendingComponent(directory, "files"_s);
++            mkdir(FileSystem::fileSystemRepresentation(given).data(), S_IRWXU);
++            return { WTF::move(directory), WTF::move(given) };
++        }
 +        if (lock >= 0)
 +            close(lock);
 +    }
@@ -1474,38 +1865,48 @@ index ea32e368e7..a9218787f5 100644
 +String temporaryDirectory()
 +{
 +    auto& directory = currentTemporaryDirectory();
-+    if (!directory.isNull())
-+        return directory;
++    if (!directory.given.isNull())
++        return directory.given;
 +    // Beside the stores it is the browser's own, so what the last one could not clean up goes now.
-+    if (auto store = storeDirectory(); !store.isEmpty()) {
-+        directory = FileSystem::pathByAppendingComponent(store, "tmp"_s);
-+        FileSystem::deleteNonEmptyDirectory(directory);
-+        mkdir(FileSystem::fileSystemRepresentation(directory).data(), S_IRWXU);
-+        return directory;
++    if (auto& temporary = library().temporary; !temporary.isEmpty()) {
++        directory = { temporary, temporary };
++        FileSystem::deleteNonEmptyDirectory(temporary);
++        mkdir(FileSystem::fileSystemRepresentation(temporary).data(), S_IRWXU);
++        return temporary;
 +    }
 +    directory = makeTemporaryDirectory();
-+    return directory;
++    return directory.given;
 +}
 +
 +void emptyTemporaryDirectory()
 +{
-+    if (auto directory = std::exchange(currentTemporaryDirectory(), { }); !directory.isNull())
-+        clearAway(directory);
++    if (auto directory = std::exchange(currentTemporaryDirectory(), { }); !directory.whole.isNull())
++        clearAway(directory.whole);
++}
++
++// A store that is not named here is one that this process uses itself: it would look for old databases, and delete, wherever a link leads it.
++static bool isOfNetworkProcess(const String& name)
++{
++    static constexpr std::array names { "AlternativeServices"_s, "CacheStorage"_s, "HSTS"_s, "WebKitCache"_s, "cookies"_s, "indexeddb"_s, "itp"_s, "local"_s, "resourcemonitorthrottler"_s, "serviceworkers"_s, "storage"_s };
++    return std::ranges::any_of(names, [&](auto known) {
++        return name == known;
+     });
+-    if (!isKept)
 +}
 +
 +static String inStore(const String& base, ASCIILiteral place, const String& name)
 +{
 +    if (!base.isNull())
 +        return FileSystem::pathByAppendingComponent(base, name);
-+    auto store = storeDirectory();
-+    if (store.isEmpty())
++    auto& directory = isOfNetworkProcess(name) ? library().kept : library().own;
++    if (directory.isEmpty())
          return { };
 -    return FileSystem::pathByAppendingComponents(home, std::initializer_list<StringView> { "lib/webkit"_s, place, name });
-+    return FileSystem::pathByAppendingComponents(store, std::initializer_list<StringView> { place, name });
++    return FileSystem::pathByAppendingComponents(directory, std::initializer_list<StringView> { place, name });
  }
  
  void WebsiteDataStore::platformInitialize()
-@@ -89,12 +220,12 @@ void WebsiteDataStore::platformDestroy()
+@@ -89,12 +275,12 @@ void WebsiteDataStore::platformDestroy()
  
  String WebsiteDataStore::cacheDirectoryFileSystemRepresentation(const String& directoryName, const String& baseCacheDirectory, ShouldCreateDirectory)
  {
@@ -1549,10 +1950,10 @@ index 076d3c4f87..7357c69d66 100644
  #if USE(LIBWPE)
 diff --git a/Source/WebKit/UIProcess/thylacine/LocalFileReader.cpp b/Source/WebKit/UIProcess/thylacine/LocalFileReader.cpp
 new file mode 100644
-index 0000000000..0ae07836cd
+index 0000000000..8aef9b495f
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/thylacine/LocalFileReader.cpp
-@@ -0,0 +1,156 @@
+@@ -0,0 +1,169 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -1582,6 +1983,8 @@ index 0000000000..0ae07836cd
 +#include "LocalFileReader.h"
 +
 +#include "AuxiliaryProcessMessages.h"
++#include "EngineProgram.h"
++#include "LocalPlace.h"
 +#include "WebErrors.h"
 +#include "WebPageProxy.h"
 +#include "WebProcessProxy.h"
@@ -1607,10 +2010,8 @@ index 0000000000..0ae07836cd
 +
 +using Content = Expected<Vector<uint8_t>, int>;
 +
-+static Content readRegularFile(const String& path)
++static Content readRegularFile(const String& path, size_t longest)
 +{
-+    // The browser holds it once, and a page's process may not take more than a few hundred megabytes anyway.
-+    static constexpr size_t longest = 256 * MB;
 +    static constexpr size_t step = 64 * KB;
 +    // A pipe or a device would keep everybody waiting who comes after.
 +    UnixFileDescriptor file { open(FileSystem::fileSystemRepresentation(path).data(), O_RDONLY | O_NONBLOCK | O_CLOEXEC), UnixFileDescriptor::Adopt };
@@ -1659,12 +2060,12 @@ index 0000000000..0ae07836cd
 +
 +void LocalFileReader::platformStartTask(WebPageProxy&, WebURLSchemeTask& task)
 +{
++    // The path that is asked about is the one that is opened. An honest page never has this many questions waiting.
++    static constexpr size_t mostQuestions = 10'000;
 +    auto request = task.request();
-+    // An address may hide a separator from its parser ("%2F.."), and the file system finds it. So the path is made plain first, and that one is
-+    // asked about and opened.
-+    auto path = FileSystem::lexicallyNormal(request.url().fileSystemPath());
++    auto path = LocalPlace::plainPath(request.url());
 +    Ref process = task.process();
-+    if (!path.startsWith('/') || path.contains(char16_t { 0 }) || !process->checkURLReceivedFromWebProcess(URL::fileURLWithFileSystemPath(path))) {
++    if (!process->localPlace().holds(path) || isInLibrary(path) || m_questions.size() >= mostQuestions) {
 +        task.didComplete(cannotShowURLError(request));
 +        return;
 +    }
@@ -1683,24 +2084,37 @@ index 0000000000..0ae07836cd
 +void LocalFileReader::readNext()
 +{
 +    static constexpr size_t mostUnderWay = 16 * MB;
-+    if (m_isReading || m_questions.isEmpty() || m_underWay > mostUnderWay)
++    if (m_isReading)
++        return;
++    // One process that does not look at its answers keeps nobody waiting but itself.
++    auto next = m_questions.findIf([&](auto& question) {
++        return m_underWay.get(question.task->process().coreProcessIdentifier()) <= mostUnderWay;
++    });
++    if (next == m_questions.end())
 +        return;
 +
 +    m_isReading = true;
-+    auto [task, path] = m_questions.takeFirst();
++    auto [task, path] = WTF::move(*next);
++    m_questions.remove(next);
++    // A page's process may not take more than a few hundred megabytes anyway. What it waits for goes there in one message, and this process makes
++    // that one from copies of its own.
++    size_t longest = task->isSync() ? 16 * MB : 256 * MB;
 +    static NeverDestroyed<Ref<WorkQueue>> queue { WorkQueue::create("WebKit: local files"_s) };
-+    queue.get()->dispatch([protectedThis = Ref { *this }, task = WTF::move(task), path = WTF::move(path).isolatedCopy()] mutable {
-+        auto content = readRegularFile(path);
++    queue.get()->dispatch([protectedThis = Ref { *this }, task = WTF::move(task), path = WTF::move(path).isolatedCopy(), longest] mutable {
++        auto content = readRegularFile(path, longest);
 +        RunLoop::mainSingleton().dispatch([protectedThis = WTF::move(protectedThis), task = WTF::move(task), path = WTF::move(path).isolatedCopy(), content = WTF::move(content)] mutable {
 +            auto length = content ? content->size() : 0;
 +            Ref process = task->process();
 +            answer(task, path, WTF::move(content));
 +            protectedThis->m_isReading = false;
-+            protectedThis->m_underWay += length;
++            auto identifier = process->coreProcessIdentifier();
++            if (length)
++                protectedThis->m_underWay.add(identifier, 0).iterator->value += length;
 +            // It answers this one after it has received what was sent before, also while it waits for a file itself, and when it is gone the
 +            // answer comes from here.
-+            process->sendWithAsyncReply(Messages::AuxiliaryProcess::HasReceived(), [protectedThis, length] {
-+                protectedThis->m_underWay -= length;
++            process->sendWithAsyncReply(Messages::AuxiliaryProcess::HasReceived(), [protectedThis, identifier, length] {
++                if (auto underWay = protectedThis->m_underWay.find(identifier); length && !(underWay->value -= length))
++                    protectedThis->m_underWay.remove(underWay);
 +                protectedThis->readNext();
 +            }, 0, IPC::SendOption::DispatchMessageEvenWhenWaitingForSyncReply);
 +            protectedThis->readNext();
@@ -1711,10 +2125,10 @@ index 0000000000..0ae07836cd
 +} // namespace WebKit
 diff --git a/Source/WebKit/UIProcess/thylacine/LocalFileReader.h b/Source/WebKit/UIProcess/thylacine/LocalFileReader.h
 new file mode 100644
-index 0000000000..25a02afdc7
+index 0000000000..4a78b022cf
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/thylacine/LocalFileReader.h
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,59 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -1743,12 +2157,15 @@ index 0000000000..25a02afdc7
 +#pragma once
 +
 +#include "WebURLSchemeHandler.h"
++#include <WebCore/ProcessIdentifier.h>
 +#include <wtf/Deque.h>
++#include <wtf/HashMap.h>
 +#include <wtf/text/WTFString.h>
 +
 +namespace WebKit {
 +
-+// Reads file: for a page. The page's process can name no file, and the network's only what the browser gave it, so nobody else can.
++// Reads file: for a page, in the place of the page's process (LocalPlace). That one can name no file, and the network's only what the browser gave it,
++// so nobody else can.
 +class LocalFileReader final : public WebURLSchemeHandler {
 +public:
 +    static Ref<LocalFileReader> create() { return adoptRef(*new LocalFileReader); }
@@ -1765,9 +2182,173 @@ index 0000000000..25a02afdc7
 +        String path;
 +    };
 +    Deque<Question> m_questions;
-+    // What was sent and not received yet, in bytes. A page's process that asks and never looks at an answer would fill the memory otherwise.
-+    size_t m_underWay { 0 };
++    // What was sent to a process and not received there yet, in bytes. One that asks and never looks at an answer would fill the memory otherwise.
++    HashMap<WebCore::ProcessIdentifier, size_t> m_underWay;
 +    bool m_isReading { false };
++};
++
++} // namespace WebKit
+diff --git a/Source/WebKit/UIProcess/thylacine/LocalPlace.cpp b/Source/WebKit/UIProcess/thylacine/LocalPlace.cpp
+new file mode 100644
+index 0000000000..00039d6b9e
+--- /dev/null
++++ b/Source/WebKit/UIProcess/thylacine/LocalPlace.cpp
+@@ -0,0 +1,94 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include "config.h"
++#include "LocalPlace.h"
++
++#include <wtf/FileSystem.h>
++#include <wtf/URL.h>
++#include <wtf/text/MakeString.h>
++
++namespace WebKit {
++
++String LocalPlace::plainPath(const URL& url)
++{
++    if (!url.protocolIsFile())
++        return { };
++    auto path = url.fileSystemPath();
++    // The next call that takes a C string would lose what stands behind a zero.
++    if (path.contains(char16_t { 0 }))
++        return { };
++    path = FileSystem::lexicallyNormal(path);
++    return path.startsWith('/') ? path : String { };
++}
++
++// What about: shows was made in the process that goes there. A Blob's address says who made it: a local page and one without an origin are "file:" and "null".
++static bool isFromElsewhere(const URL& url)
++{
++    if (url.protocolIsBlob())
++        return !url.path().startsWith("null/"_s) && !url.path().startsWith("file:"_s);
++    return !url.isEmpty() && !url.protocolIsFile() && !url.protocolIsAbout();
++}
++
++bool LocalPlace::mayShow(const URL& url, bool isFresh) const
++{
++    if (isFromElsewhere(url))
++        return m_place.isNull();
++    if (!url.protocolIsFile())
++        return true;
++    return m_place.isNull() ? isFresh && !m_hasWebsite : holds(url);
++}
++
++void LocalPlace::willShow(const URL& page, const URL& directory)
++{
++    if (isFromElsewhere(page))
++        return willRunWebsite();
++    auto path = plainPath(page);
++    if (path.isNull() || !m_place.isNull() || m_hasWebsite)
++        return;
++
++    auto place = plainPath(directory);
++    if (!place.isNull() && !place.endsWith('/'))
++        place = makeString(place, '/');
++    // A page that lies in the root itself would have every file beside or below it.
++    if (place.isNull() || place == "/"_s || !path.startsWith(place))
++        place = path.left(path.reverseFind('/') + 1);
++    m_place = place == "/"_s ? path : place;
++}
++
++void LocalPlace::willRunWebsite()
++{
++    m_hasWebsite = true;
++    m_place = { };
++}
++
++bool LocalPlace::holds(const String& plainPath) const
++{
++    if (m_place.isNull() || plainPath.isNull())
++        return false;
++    return m_place.endsWith('/') ? plainPath.startsWith(m_place) : plainPath == m_place;
++}
++
++} // namespace WebKit
+diff --git a/Source/WebKit/UIProcess/thylacine/LocalPlace.h b/Source/WebKit/UIProcess/thylacine/LocalPlace.h
+new file mode 100644
+index 0000000000..2367be810e
+--- /dev/null
++++ b/Source/WebKit/UIProcess/thylacine/LocalPlace.h
+@@ -0,0 +1,58 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#pragma once
++
++#include <wtf/Forward.h>
++#include <wtf/text/WTFString.h>
++
++namespace WebKit {
++
++// The one place where a page's process may have files read for it (LocalFileReader): the directory of the first local page that the browser had it
++// load, and what lies below. Only the browser gives it, before the process hears of the page. Nothing that a process says does, nor do WebKit's own
++// lists of the addresses that a process may name in its messages: those are wider, for the sandbox stands behind them where they come from.
++// So a website shares its process with no local page, and local pages of two directories do not share one either.
++class LocalPlace {
++public:
++    // The path that an address of a file means once ".." and what hides a separator from the address's parser are gone. Null for every other address.
++    static String plainPath(const URL&);
++
++    // Whether a process with this place may show the page. A fresh one has shown nothing yet.
++    bool mayShow(const URL&, bool isFresh) const;
++    // The process is about to be told to load the page. A directory widens the place when the page lies in it.
++    void willShow(const URL& page, const URL& directory);
++    void willRunWebsite();
++
++    const String& path() const { return m_place; }
++    bool holds(const String& plainPath) const;
++    bool holds(const URL& url) const { return holds(plainPath(url)); }
++
++private:
++    // A directory ends with a separator.
++    String m_place;
++    bool m_hasWebsite { false };
 +};
 +
 +} // namespace WebKit
@@ -1829,10 +2410,21 @@ index 3c650b33d6..c147b25589 100644
  
  void WebProcessPool::platformInvalidateContext()
 diff --git a/Source/WebKit/WebProcess/WebPage/WebPage.cpp b/Source/WebKit/WebProcess/WebPage/WebPage.cpp
-index 85a7fc37c4..106b39d0a1 100644
+index 85a7fc37c4..076fb191e3 100644
 --- a/Source/WebKit/WebProcess/WebPage/WebPage.cpp
 +++ b/Source/WebKit/WebProcess/WebPage/WebPage.cpp
-@@ -8850,8 +8850,14 @@ void WebPage::stopAllURLSchemeTasks()
+@@ -5370,8 +5370,10 @@ void WebPage::updatePreferences(const WebPreferencesStore& store)
+ 
+     protect(WebProcess::singleton().parentProcessConnection())->setIgnoreInvalidMessageForTesting();
+     assertIsMainRunLoop();
++#if ENABLE(GPU_PROCESS)
+     if (auto* gpuProcessConnection = WebProcess::singleton().existingGPUProcessConnection())
+         gpuProcessConnection->connection().setIgnoreInvalidMessageForTesting();
++#endif
+ #if ENABLE(MODEL_PROCESS)
+     if (auto* modelProcessConnection = WebProcess::singleton().existingModelProcessConnection())
+         modelProcessConnection->connection().setIgnoreInvalidMessageForTesting();
+@@ -8850,8 +8852,14 @@ void WebPage::stopAllURLSchemeTasks()
  void WebPage::registerURLSchemeHandler(WebURLSchemeHandlerIdentifier handlerIdentifier, const String& scheme)
  {
      WEBPAGE_RELEASE_LOG(Process, "registerURLSchemeHandler: Registered handler %" PRIu64 " for the '%s' scheme", handlerIdentifier.toUInt64(), scheme.utf8().data());
@@ -1850,7 +2442,7 @@ index 85a7fc37c4..106b39d0a1 100644
      m_identifierToURLSchemeHandlerProxyMap.add(handlerIdentifier, Ref { schemeResult.iterator->value }.get());
  }
 diff --git a/Source/WebKit/WebProcess/thylacine/WebProcessMainThylacine.cpp b/Source/WebKit/WebProcess/thylacine/WebProcessMainThylacine.cpp
-index 79a242877e..77c14f48a4 100644
+index 79a242877e..e6f86b0307 100644
 --- a/Source/WebKit/WebProcess/thylacine/WebProcessMainThylacine.cpp
 +++ b/Source/WebKit/WebProcess/thylacine/WebProcessMainThylacine.cpp
 @@ -27,27 +27,57 @@
@@ -1915,10 +2507,11 @@ index 79a242877e..77c14f48a4 100644
          // No display and no GL behind the port: WebCore takes it for granted that a buffer may be on the GPU until it is told otherwise.
          WebCore::ProcessCapabilities::setCanUseAcceleratedBuffers(false);
          SkGraphics::Init();
-@@ -57,6 +87,13 @@ public:
+@@ -57,6 +87,14 @@ public:
  
  int WebProcessMain(int argc, char** argv)
  {
++    PageProcessStart::hasFonts();
 +    ProcessStart::takeWords(argc, argv);
 +#if OS(LINUX)
 +    LinuxStandIns::pageProcessGivesUpRoot();
@@ -1931,10 +2524,10 @@ index 79a242877e..77c14f48a4 100644
  
 diff --git a/Source/WebKit/WebProcess/thylacine/WebProcessThylacine.cpp b/Source/WebKit/WebProcess/thylacine/WebProcessThylacine.cpp
 new file mode 100644
-index 0000000000..774fc798ff
+index 0000000000..1f665ecf90
 --- /dev/null
 +++ b/Source/WebKit/WebProcess/thylacine/WebProcessThylacine.cpp
-@@ -0,0 +1,114 @@
+@@ -0,0 +1,116 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -1980,6 +2573,8 @@ index 0000000000..774fc798ff
 +// The one directory that this process was handed becomes its root, so that fontconfig and FreeType find by its name what is in it, and nothing else.
 +static bool enterFonts()
 +{
++    if (!PageProcessStart::hasFonts())
++        return false;
 +#if OS(THYLACINE)
 +    long result = KernelCall::enterDirectory(PageProcessStart::fontsDescriptor);
 +    bool isEntered = !result;
@@ -2050,7 +2645,7 @@ index 0000000000..774fc798ff
 +
 +} // namespace WebKit
 diff --git a/Tools/PagePaint/pagepaint.cpp b/Tools/PagePaint/pagepaint.cpp
-index e75f195732..cfd9c30c7d 100644
+index e75f195732..49c61f993a 100644
 --- a/Tools/PagePaint/pagepaint.cpp
 +++ b/Tools/PagePaint/pagepaint.cpp
 @@ -23,7 +23,7 @@
@@ -2062,7 +2657,16 @@ index e75f195732..cfd9c30c7d 100644
  // Ends with 0 only when the page finished loading, its view was told that pixels changed, and the picture was written.
  #if defined(HAVE_CONFIG_H) && HAVE_CONFIG_H && defined(BUILDING_WITH_CMAKE)
  #include "cmakeconfig.h"
-@@ -63,6 +63,8 @@
+@@ -40,6 +40,8 @@
+ #include <WebKit/WKPageFindClient.h>
+ #include <WebKit/WKPageNavigationClient.h>
+ #include <WebKit/WKPagePrivatePlayStation.h>
++#include <WebKit/WKPreferencesRef.h>
++#include <WebKit/WKPreferencesRefPrivate.h>
+ #include <WebKit/WKRetainPtr.h>
+ #include <WebKit/WKRunLoop.h>
+ #include <WebKit/WKString.h>
+@@ -63,6 +65,8 @@
  namespace WebKit {
  int WebProcessMain(int argc, char** argv);
  int NetworkProcessMain(int argc, char** argv);
@@ -2071,7 +2675,7 @@ index e75f195732..cfd9c30c7d 100644
  }
  
  namespace {
-@@ -86,7 +88,17 @@ std::string toText(WKStringRef string)
+@@ -86,7 +90,17 @@ std::string toText(WKStringRef string)
          return { };
      std::vector<char> buffer(WKStringGetMaximumUTF8CStringSize(string));
      WKStringGetUTF8CString(string, buffer.data(), buffer.size());
@@ -2090,7 +2694,23 @@ index e75f195732..cfd9c30c7d 100644
  }
  
  void end(Job& job, int result)
-@@ -266,8 +278,14 @@ int main(int argc, char** argv)
+@@ -138,8 +152,14 @@ void failed(WKPageRef, WKNavigationRef, WKErrorRef error, WKTypeRef, const void*
+         printf("pagepaint: a load was called off\n");
+         return;
+     }
++    auto& job = *static_cast<Job*>(const_cast<void*>(info));
++    // An answer without a page (204), or an address that was refused: the page that stands there stays, as in a browser.
++    if (job.document && WKErrorGetErrorCode(error) == kWKErrorCodeFrameLoadInterruptedByPolicyChange) {
++        printf("pagepaint: the page stays\n");
++        return;
++    }
+     printf("pagepaint: the page did not load: %s\n", toText(adoptWK(WKErrorCopyLocalizedDescription(error)).get()).c_str());
+-    end(*static_cast<Job*>(const_cast<void*>(info)), 1);
++    end(job, 1);
+ }
+ 
+ // A browser asks its user here before it sends a form a second time.
+@@ -266,8 +286,20 @@ int main(int argc, char** argv)
          argc -= 2;
          argv += 2;
      }
@@ -2100,13 +2720,19 @@ index e75f195732..cfd9c30c7d 100644
 +        argc -= 2;
 +        argv += 2;
 +    }
++#if defined(ENABLE_IPC_TESTING_API) && ENABLE_IPC_TESTING_API
++    // With --taken a page may write its process's messages itself (window.IPC), as one that somebody has taken over could. No engine that is given away has that compiled in.
++    bool isTaken = argc > 1 && !strcmp(argv[1], "--taken");
++    argc -= isTaken;
++    argv += isTaken;
++#endif
      if (argc < 3) {
 -        fprintf(stderr, "usage: pagepaint [--keep] [--find TEXT] [--agent TEXT] URL OUT.png [WIDTH HEIGHT [SECONDS]]\n");
 +        fprintf(stderr, "usage: pagepaint [--keep] [--find TEXT] [--agent TEXT] [--program PATH] URL OUT.png [WIDTH HEIGHT [SECONDS]]\n");
          return 2;
      }
      setvbuf(stdout, nullptr, _IOLBF, 0);
-@@ -286,6 +304,8 @@ int main(int argc, char** argv)
+@@ -286,6 +318,8 @@ int main(int argc, char** argv)
      endAfter(argc > 5 ? strtoul(argv[5], nullptr, 10) : 120);
  
      WKRunLoopInitializeMain();
@@ -2115,7 +2741,20 @@ index e75f195732..cfd9c30c7d 100644
      auto contextConfiguration = adoptWK(WKContextConfigurationCreate());
      // Started by a path, this file is the program of all the engine's processes; by a bare name, the installed one is.
      if (strchr(program, '/')) {
-@@ -333,12 +353,16 @@ int main(int argc, char** argv)
+@@ -303,6 +337,12 @@ int main(int argc, char** argv)
+     WKPageConfigurationSetContext(pageConfiguration.get(), context.get());
+     WKPageConfigurationSetWebsiteDataStore(pageConfiguration.get(), store.get());
+ 
++#if defined(ENABLE_IPC_TESTING_API) && ENABLE_IPC_TESTING_API
++    auto preferences = adoptWK(WKPreferencesCreate());
++    WKPreferencesSetBoolValueForKeyForTesting(preferences.get(), isTaken, adoptWK(WKStringCreateWithUTF8CString("IPCTestingAPIEnabled")).get());
++    WKPageConfigurationSetPreferences(pageConfiguration.get(), preferences.get());
++#endif
++
+     auto view = adoptWK(WKViewCreate(pageConfiguration.get()));
+     job.view = view.get();
+     WKViewClientV0 viewClient { };
+@@ -333,12 +373,16 @@ int main(int argc, char** argv)
          WKPageSetCustomUserAgent(WKViewGetPage(view.get()), adoptWK(WKStringCreateWithUTF8CString(agent)).get());
  
      auto url = adoptWK(WKURLCreateWithUTF8CString(argv[1]));

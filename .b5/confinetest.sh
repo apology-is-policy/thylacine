@@ -96,14 +96,21 @@ for (let i = 0; i < 60; ++i) {
     const script = document.createElement('script');
     script.src = 'big.js?' + i; all.push(new Promise((done) => { script.onload = script.onerror = done; })); document.head.append(script); }
 while (performance.now() < from + 4000) { }
-Promise.all(all).then(() => document.title = `read ${window.count}`);
+Promise.all(all).then(() => setTimeout(() => { document.title = `read ${window.count}`; }, 1000));
 </script>
 PAGE
-# In KB, and of the whole machine: half of one file has to be seen, or this measures nothing.
-shared() { awk '/^Shmem:/ { print $2 }' /proc/meminfo; }
-before=$(shared); most=0; "$b" "file://$d/files/flood.html" flood.png 320 240 60 > flood.out 2>&1 & page=$!
-while kill -0 "$page" 2> /dev/null; do n=$(($(shared) - before)); [ "$n" -gt "$most" ] && most=$n; sleep .1; done; wait "$page"; page=
-t=$(title flood.out); [ "$t" = "read 60" ] && [ "$most" -ge 2048 ] && [ "$most" -lt 102400 ]; say $? "a busy page's 240 MB are not all in memory at once: $((most / 1024)) MB, $t"
+# What the browser has read of them, ten times a second. While the page is busy it has to stand still, after the first file and long before the last.
+"$b" "file://$d/files/flood.html" flood.png 320 240 60 > flood.out 2>&1 & page=$!
+while n=$(sudo awk '/^rchar/ { print $2 }' "/proc/$page/io" 2> /dev/null) && [ -n "$n" ]; do echo "$n"; sleep .1; done > flood.txt; wait "$page"; page=
+says=$(python3 - flood.txt <<'PY'
+import itertools, sys
+read = [int(line) for line in open(sys.argv[1])]
+still = [(len(list(same)), (read[-1] - n) / 4e6) for n, same in itertools.groupby(read)]
+longest, left = max((s for s in still if 1 <= s[1] < 59.5), default=(0, 0))
+print(f"it stood still {longest} times with {left:.0f} files to go")
+sys.exit(not (longest >= 15 and left >= 50))
+PY
+); good=$?; t=$(title flood.out); [ "$good" = 0 ] && [ "$t" = "read 60" ]; say $? "a busy page's 240 MB are not all read at once: $says, $t"
 # The one that reads them for it ends, and another takes its place.
 "$b" "file://$d/files/files.html?after=5000&outside=file://$d/outside/outside.js" again.png 320 240 60 > again.out 2>&1 & page=$!
 for _ in $(seq 100); do grep -q 'it goes on' again.out && break; sleep .1; done

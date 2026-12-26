@@ -18,6 +18,7 @@ code:
   - usr/ports/webkit/patches/0011-thylacine-port-webkit-b5.patch
   - usr/ports/webkit/patches/0012-thylacine-pagepaint-b5.patch
   - usr/ports/webkit/patches/0013-thylacine-confined-pages-b6.patch
+  - usr/ports/webkit/patches/0014-thylacine-window-b6.patch
   - cmake/Toolchain-aarch64-pouch-cxx.cmake
   - cmake/Platform/Thylacine.cmake
   - usr/ports/webkit/sunspider-run.js

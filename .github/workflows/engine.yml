@@ -133,8 +133,9 @@ jobs:
           v=$(grep '^FT_VER=' tools/build.sh | cut -d'"' -f2); [ -n "$v" ]; mkdir -p "build/pouch/freetype/src/freetype-$v/tests/data"
           r=0; "$RUNNER_TEMP/step" webkit timeout 270m tools/build.sh webkit || r=$?; grep -E 'REUSED|BUILT' "$RUNNER_TEMP/webkit.out" | cut -c1-120; ccache -sv | head -n 40; cp build/pouch/webkit/build.log "$RUNNER_TEMP/build.out" 2>/dev/null || true
           [ $r = 0 ] || { python3 .b5/errs.py "$RUNNER_TEMP/build.out"; exit $r; }
-          e=0; PATH="$LLVM_PREFIX/bin:$PATH" python3 .b5/sentinels.py build/pouch/webkit/bin/pagepaint > "$RUNNER_TEMP/sentinels.out" || e=$?; echo "STEP sentinels rc $e 0s" | tee -a "$RUNNER_TEMP/steps"; cut -c1-300 "$RUNNER_TEMP/sentinels.out" | head -n 80
-          "$LLVM_PREFIX/bin/llvm-nm" build/pouch/webkit/bin/pagepaint | sort > build/webkit/pagepaint.symbols
+          p=pagepaint; ! grep -q "^    webkit_stage_record boosty " tools/build.sh || p=boosty; [ -x "build/pouch/webkit/bin/$p" ] || { echo "STEP program rc 1 0s: no $p"; exit 1; }
+          e=0; PATH="$LLVM_PREFIX/bin:$PATH" python3 .b5/sentinels.py "build/pouch/webkit/bin/$p" > "$RUNNER_TEMP/sentinels.out" || e=$?; echo "STEP sentinels rc $e 0s" | tee -a "$RUNNER_TEMP/steps"; cut -c1-300 "$RUNNER_TEMP/sentinels.out" | head -n 80
+          "$LLVM_PREFIX/bin/llvm-nm" "build/pouch/webkit/bin/$p" | sort > "build/webkit/$p.symbols"
           j=0; "$RUNNER_TEMP/step" jsc timeout 60m tools/build.sh jsc || j=$?; [ $j = 0 ] || python3 .b5/errs.py build/pouch/jsc/build.log || true
           [ $j != 0 ] || "$LLVM_PREFIX/bin/llvm-nm" build/pouch/jsc/bin/jsc | sort > build/webkit/jsc.symbols
           (cd build/webkit; tar -I 'zstd -12 -T4' -cf "$RUNNER_TEMP/stage.tar.zst" stage *.symbols); ls -la build/webkit/stage "$RUNNER_TEMP/stage.tar.zst"; cat build/webkit/stage/*.made-of; [ "$(cat build/webkit/stage/*.made-of | grep -c '^arguments none$')" = 2 ] || { echo 'STEP stage-fits rc 1 0s: a bake would refuse this stage'; j=1; }; exit $j

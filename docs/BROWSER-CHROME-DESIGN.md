@@ -157,7 +157,7 @@ Keys first (Halcyon's rule): everything has a key, the pointer is the second way
 | B-6b | the window over thyla_tap with one tab: paint, pointer, keys, address line | corona's landing |
 | B-6c | roots of the two children, the grant by name, the probe role | kernel + corvus, audit |
 | B-6d | tabs, sleeping ones, budgets, memory pressure | accounts on main |
-| B-6e | dialogs, menus, find, downloads, clipboard | corona's clipboard |
+| B-6e | dialogs, menus, find, downloads, clipboard, drag and drop | corona's clipboard |
 | B-6f | audit over all, manual section | |
 
 Measurement of a page's memory (Linux on ARM, 1280 x 900, the highest use until the picture was written, 2026-12-26). "Own" = memory of the
