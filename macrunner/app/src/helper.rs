@@ -12,6 +12,7 @@ use block2::{Block, RcBlock};
 use objc2_core_foundation::CFRetained;
 use objc2_io_surface::IOSurfaceRef;
 
+use crate::install::{self, Sum};
 use crate::surfaces::{Surface, Surfaces};
 
 /// The service's bundle identifier (macrunner/helper/Info.plist).
@@ -20,6 +21,14 @@ const SERVICE: &CStr = c"org.thylacine.mac.vmm";
 /// QEMU looks at its arguments. launchd may hold a program back that ran for a moment only, for ten
 /// seconds, and macOS looks a new one over before its first run.
 const ANSWER: Duration = Duration::from_secs(20);
+
+/// Which helper is in the bundle: the sum of its program. A machine that was put away goes on in the
+/// same one or in none, because another QEMU may lay a machine out differently.
+pub fn build() -> Result<String, String> {
+    let program = "XPCServices/thylacine-vmm.xpc/Contents/MacOS/thylacine-vmm";
+    let program = install::contents()?.join(program);
+    Sum::of_file(&program).map_err(|e| format!("{}: {e}", program.display()))
+}
 
 type Object = *mut c_void;
 
@@ -266,6 +275,22 @@ impl Helper {
                 &ended,
             );
         }
+    }
+}
+
+/// A machine has ended for good: nobody can have it run on.
+pub struct Ended(());
+
+impl Helper {
+    pub fn end(self) -> Ended {
+        Ended(())
+    }
+}
+
+#[cfg(test)]
+impl Ended {
+    pub fn of_a_test() -> Ended {
+        Ended(())
     }
 }
 
