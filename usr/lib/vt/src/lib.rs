@@ -1215,6 +1215,8 @@ pub struct Vt {
     // rows off the top -- bounded by scroll_region_up's n.min(band)); the OSC
     // payload cap (256) and per-row cell clones bound the rest.
     pending: Vec<Boundary>,
+    // The screen's copy that the last alt-screen boundary carried, if the consumer has given it back.
+    spare: Vec<Cell>,
     // KT-1.3 DECCKM (?1, application cursor keys), set by the app's OUTPUT stream
     // and read by the kaua-term's DOWN-channel key re-encoder to emit SS3 arrows
     // instead of CSI. It only steers key encoding, never the cell grid, so the
@@ -1290,6 +1292,7 @@ impl Vt {
             top_continues: false,
             capture_events: false,
             pending: Vec::new(),
+            spare: Vec::new(),
             app_cursor: false,
             sync: false,
             sync_frames: 0,
@@ -1336,6 +1339,16 @@ impl Vt {
     pub fn set_capture_events(&mut self, on: bool) {
         self.capture_events = on;
         self.pending.clear();
+    }
+
+    /// The consumer is through with the cells of an `AltEnter` or `AltLeave`: the next one uses their memory.
+    pub fn give_back(&mut self, cells: Vec<Cell>) {
+        self.spare = cells;
+    }
+
+    /// The memory given back, for another terminal.
+    pub fn take_spare(&mut self) -> Vec<Cell> {
+        core::mem::take(&mut self.spare)
     }
 
     /// The ACTIVE buffer's per-row soft-wrap flags (`wrapped[y]` == the flag
@@ -1961,11 +1974,14 @@ impl Vt {
             // is the freshly-blanked alt); on leave the restored main is in cells.
             // The consumer flushes its pending diff against the carried buffer,
             // then resets its shadow (blank alt on enter / restored main on leave).
+            let mut copy = core::mem::take(&mut self.spare);
+            copy.clear();
+            copy.extend_from_slice(if enter { &self.alt_cells } else { &self.cells });
             self.pending.push(if enter {
-                Boundary::AltEnter(self.alt_cells.clone(), self.main_saved.0)
+                Boundary::AltEnter(copy, self.main_saved.0)
             } else {
                 Boundary::AltLeave {
-                    cells: self.cells.clone(),
+                    cells: copy,
                     wrapped: self.wrapped.clone(),
                     cursor: (self.cx, self.cy),
                     top_continues: self.top_continues,

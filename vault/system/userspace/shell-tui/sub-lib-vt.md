@@ -14,7 +14,7 @@ hazards: []
 abis: []
 design: ["docs/AURORA.md", "docs/HALCYON.md section 13.4", "docs/HALCYON.md section 14.3", "docs/KAUA-TERM.md", "docs/UTOPIA-VISUAL.md section 1", "docs/AURORA-CONFIG.md"]
 created: 2026-09-05
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -200,6 +200,10 @@ kaua-term turns it on so `feed_until` yields the ordered seam stream: a
 `Scroll` carries the row leaving the top into the transcript, `AltEnter`/
 `AltLeave` carry the outgoing/restored buffer so the consumer flushes its
 pending diff against the right grid, `Bell` and `Osc` delimit Beacon zones.
+The buffer is a copy, as large as the screen. A consumer that is through with it may hand
+it back (`give_back`), and the next switch uses its memory; `take_spare` moves that to
+another terminal. kaua-term does, so that a switch asks its heap for nothing
+([[sub-kaua-term]]).
 
 **The main screen's wrap flags, whichever screen shows (TC-1b).**
 `main_wrapped()` returns the main screen's soft-wrap flags on either screen:

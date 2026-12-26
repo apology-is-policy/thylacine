@@ -5,7 +5,8 @@
 use core::hint::black_box;
 use core::ptr::{addr_of, read_volatile};
 
-use crate::{stack_base, stack_size, t_burrow_commit};
+use crate::account::{AccountQuery3, ACCOUNT_SELF, CLASS_ALLOC};
+use crate::{stack_base, stack_size, t_account_query3_of, t_burrow_commit};
 
 const PAGE: usize = 4096;
 
@@ -77,6 +78,23 @@ pub fn read_image() {
     for page in (start..end).step_by(PAGE) {
         black_box(unsafe { read_volatile(page as *const u8) });
     }
+}
+
+/// The bytes that this program's account can still be given.
+pub fn room() -> u64 {
+    let mut q = AccountQuery3::default();
+    if t_account_query3_of(ACCOUNT_SELF, 0, &mut q) == 0 { q.room[CLASS_ALLOC as usize] } else { 0 }
+}
+
+/// All of the above, for the initial thread to call: `stack` bytes more of its stack, the variables and
+/// the program's own pages. Nothing is asked for unless there is room for that and for `beside` bytes
+/// more, which the caller is about to take; false then, and when a commit is refused.
+pub fn have_own(stack: usize, beside: u64) -> bool {
+    let had = room() >= (stack + data_len() + image_len()) as u64 + beside && commit_stack(stack) && commit_data();
+    if had {
+        read_image();
+    }
+    had
 }
 
 #[cfg(test)]

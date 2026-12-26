@@ -17,7 +17,7 @@ hazards: []
 abis: []
 design: ["docs/KAUA-TERM.md"]
 created: 2026-09-05
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Sealed terminal binding (October 1)
 
@@ -71,8 +71,13 @@ The library (`lib.rs` + `wire.rs`, host-buildable) is a pure event model:
   applying each byte's cell effect through the vt and emitting `CellDiff` /
   `ScrollOff` / `Mode` / `Control` in the order the terminal produced them.
 - `Producer::feed_into(vt, bytes, out, sink)` is the same, but SHIPS through
-  `sink` whenever the cells held in `out` reach the bound — the form the bin
-  must use for bulk output.
+  `sink` whenever the cells or the records held in `out` reach the bound — the
+  form the bin must use for bulk output. The sink reads the records; the
+  producer empties `out` after it. The chunk's last records stay in `out`, for
+  the caller to ship and to hand to `take_back`.
+- `ship(recs, out, write)` encodes records onto `out` and writes whole frames.
+- `rehearsed(cols, rows, palette, recs, out)` is a terminal and its producer
+  whose output needs no more memory than the heap has afterwards.
 - `Producer::resized(vt, out)` resyncs the shadow screen after a geometry
   change and emits `Control::WinsizeAck`, then the full diff: the ack tells
   halcyond this repaint is a resize's, which settles its own reflow's guess
@@ -158,11 +163,11 @@ close this, and both had to be found the hard way (rounds 2-3):
   where a row costs `cols * size_of::<Cell>()` — the in-memory `Cell`, not the
   wire cell (B-F1/F2), so the cap bounds the actual heap the accumulated rows
   occupy. It bounds ONE `ScrollOff` so it fits the consumer's 4 MiB decoder AND
-  the producer's own heap (a record is held as cells, serialized, then framed —
-  three copies).
-- `feed_into`'s sink ships (serialize + write + clear `out`) whenever
-  `cells_in(out)` — ScrollOff rows PLUS CellDiff entries — reaches
-  `SCROLL_ACC_BYTES`, checked after EVERY boundary. The check must count every
+  the producer's own heap (a record is held as cells and as its frame).
+- `feed_into` ships what `out` holds (serialize + write by the sink, then
+  `take_back`) whenever `cells_in(out)` — ScrollOff rows PLUS CellDiff entries —
+  reaches `SCROLL_ACC_BYTES`, or `out` holds `RECORDS_MAX` = 256 records (a bell
+  is one byte and a record), checked after EVERY boundary. The check must count every
   record class that scales with the screen: alt-screen enter/leave each push a
   FULL screen diff, and eight bytes of `?1049h`/`?1049l` per toggle made a
   4 KiB read 512 screens (45 MiB at 128x36) until round 3 F1 folded them into
@@ -186,6 +191,21 @@ shadow still holds the old geometry and a diff against it would address the new
 cells at the old pitch whenever the cell count is unchanged (round 3 F3:
 80x24 -> 96x20) — so a shrink's scrolled-off rows precede the resized screen's
 full diff in one emit, then `resized` resyncs the shadow.
+
+**What printing takes is had before the program starts (S29-619).** At its account's limit a page that is refused ends a process,
+and this one is a terminal with everything in it. `rehearsed` makes a terminal of the same size, feeds it the output that takes the
+most memory (every cell in another colour, two full batches of scrolled rows, bells, the alt screen there and back, then a few of each
+in one read), ships that to nobody, and drops it. The heap keeps the pages (dlmalloc gives back a free top of
+2 MiB or more, and this stays below). The real terminal is made afterwards, in the same memory. Three things make that hold:
+
+- A frame is encoded onto `out` itself: its header is written first and filled in at the end. There is no payload buffer beside it. `ship` writes
+  `out` whenever it holds 64 KiB of whole frames.
+- A change list has room for its cells from the start (they are counted first), so it never holds an old half beside a new one.
+- A list of 256 KiB or more would be a mapping of its own, given back when it is freed and asked for again at the next frame. `Producer::take_back`
+  keeps up to three of those, which is how many can be held at once. The caller hands every shipped batch to it.
+
+`rehearsal_bytes(cols, rows)` bounds what that takes. `main` asks `memory::have_own` for 64 KiB of stack, the variables and the program's own
+pages with that much to spare; without the room there is no rehearsal, the terminal says that memory is short and starts as it did before.
 
 ## Data structures
 
@@ -256,8 +276,8 @@ tile shows the status rather than a dead grid.
 
 ## Performance
 
-The heap grows with the working set and gives it back. The three-copies cost of a record (cells
--> serialized -> framed) is what `scroll_cap` and the sink budget are sized
+The heap holds what the rehearsal took. The two copies of a record (cells
+-> frame) are what `scroll_cap` and the sink budget are sized
 against. The steady state is a `CellDiff` per boundary batch plus coalesced
 `ScrollOff`s; the sink bounds the transient working set to `SCROLL_ACC_BYTES`
 plus one capped record regardless of how much the app dumps at once.
@@ -309,8 +329,8 @@ plus one capped record regardless of how much the app dumps at once.
 - **fd 2 is inherited by the untrusted parser** (B-F11, OPEN): the parser process
   shares the parent's stderr rather than a null sink. `Stdio::Null` was missing in
   libthyla-rs until 2026-12-25 and works now; its use here is still owed.
-- **The encode-straight-into-`out` refactor** (one fewer copy per record) is
-  open; the bounds above hold without it.
+- **A terminal made larger at its account's limit** (S29-620): the new screens and longer lists are asked for
+  then, and a refusal ends the process.
 
 ## Caveats
 
@@ -355,6 +375,11 @@ control accumulates everything — the one-variable pair);
 WinsizeAck, CellDiff(full)]; the ack comes between the rows and the repaint). The bin's use of the sink and the resize call order are
 guest-only. In-guest: `ls-gfx-session` (the tile spawn, the ingest, the
 caps-probe, the zoom survival, the lone-tile and 1264/1280 geometry legs).
+
+The rehearsal has three (2026-12-26): `a_rehearsed_terminal_asks_the_system_for_nothing_more` runs on the guest's own heap
+([[sub-thyla-heap]], a dev-dependency) in place of the test program's, for that thread, with a backend that counts: at six sizes from 20x5 to 480x135,
+output of every kind in random order commits nothing after the rehearsal, and does without one. `a_rehearsal_leaves_no_trace` compares the
+records with a fresh terminal's, and `records_are_shipped_in_whole_frames` decodes each write by itself.
 
 ## Provenance
 (generated -- incoming `touched` backlinks, newest first; never hand-written)

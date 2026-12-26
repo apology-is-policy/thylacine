@@ -22,6 +22,88 @@
 #![no_std]
 
 extern crate alloc;
+#[cfg(test)]
+extern crate std;
+
+/// The guest's heap for one thread of a host test, with a count of what it asks the system for.
+#[cfg(test)]
+mod heap {
+    use core::cell::Cell;
+    use core::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::Mutex;
+    use thyla_heap::{Backend, Heap, PAGE};
+
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+    static GUEST: Heap<Mapped> = Heap::with_reservation_len(Mapped, 64 << 20);
+    // The ranges the guest's heap holds, first byte and length; 0 for none. Only the thread that has `ONE` changes them.
+    static RANGES: [(AtomicUsize, AtomicUsize); 256] = [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; 256];
+    std::thread_local! {
+        static MINE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    fn range(at: usize) -> Option<&'static (AtomicUsize, AtomicUsize)> {
+        RANGES.iter().find(|(b, l)| at != 0 && at.wrapping_sub(b.load(SeqCst)) < l.load(SeqCst))
+    }
+
+    #[derive(Clone, Copy)]
+    struct Mapped;
+    impl Backend for Mapped {
+        fn reserve(&self, len: usize, align_log2: u32) -> Option<usize> {
+            assert!(align_log2 <= PAGE.ilog2());
+            let free = RANGES.iter().find(|(_, l)| l.load(SeqCst) == 0)?;
+            // SAFETY: a layout of some length.
+            let p = unsafe { System.alloc_zeroed(Layout::from_size_align(len, PAGE).ok()?) } as usize;
+            assert_ne!(p, 0);
+            free.0.store(p, SeqCst);
+            free.1.store(len, SeqCst);
+            Some(p)
+        }
+        fn commit(&self, _va: usize, _len: usize) -> bool {
+            ASKED.fetch_add(1, SeqCst);
+            true
+        }
+        fn decommit(&self, va: usize, len: usize) -> bool {
+            // SAFETY: the heap's own range, which it has given up.
+            unsafe { core::ptr::write_bytes(va as *mut u8, 0, len) };
+            true
+        }
+        // Whole ranges only; a refusal changes nothing.
+        fn detach(&self, va: usize, len: usize) -> bool {
+            let Some(r) = range(va).filter(|(b, l)| (b.load(SeqCst), l.load(SeqCst)) == (va, len)) else { return false };
+            r.1.store(0, SeqCst);
+            // SAFETY: `reserve` had it with this layout.
+            unsafe { System.dealloc(va as *mut u8, Layout::from_size_align_unchecked(len, PAGE)) };
+            true
+        }
+    }
+
+    struct Both;
+    // SAFETY: each block goes back to the heap it came from, which its address tells.
+    unsafe impl GlobalAlloc for Both {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            if MINE.with(Cell::get) { unsafe { GUEST.alloc(l) } } else { unsafe { System.alloc(l) } }
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            if range(p as usize).is_some() { unsafe { GUEST.dealloc(p, l) } } else { unsafe { System.dealloc(p, l) } }
+        }
+    }
+
+    #[global_allocator]
+    static HEAP: Both = Both;
+
+    /// `f` with its thread's blocks from the guest's heap; it may ask how often the system was asked for
+    /// memory, and for how many bytes the heap holds.
+    pub fn counted<R>(f: impl FnOnce(&dyn Fn() -> (usize, usize)) -> R) -> R {
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        GUEST.trim();
+        MINE.with(|m| m.set(true));
+        let r = f(&|| (ASKED.load(SeqCst), GUEST.footprint()));
+        MINE.with(|m| m.set(false));
+        r
+    }
+}
 
 pub mod cmdline;
 pub mod wire;
@@ -29,7 +111,7 @@ pub mod wire;
 use alloc::string::String;
 use alloc::vec::Vec;
 use kaua::{KeyCode, KeyEvent, Mods};
-use vt::{Boundary, Cell, Vt};
+use vt::{Boundary, Cell, Palette, Vt};
 
 /// The screen mode a tile is in: normal (ScrollOff feeds the transcript) or the
 /// alt screen (a full live grid, no ScrollOff) -- the ?1049/47/1047 flip.
@@ -135,6 +217,22 @@ pub enum Record {
 /// One coalesced ScrollOff holds at most this many cell bytes before it is
 /// flushed (see `scroll_cap`).
 const SCROLL_ACC_BYTES: usize = 256 * 1024;
+/// What is read from the program at once.
+pub const READ_BYTES: usize = 4096;
+
+/// The records held are also shipped at this many, for a bell is one byte and a record of its own.
+const RECORDS_MAX: usize = 256;
+/// What `ship` writes at once: whole frames, until there are so many bytes.
+const SHIP_BYTES: usize = 64 * 1024;
+
+/// The cells of a `CellDiff`.
+type Changes = Vec<(u16, u16, Cell)>;
+/// A block of this size the heap gives back to the system when it is freed, and asks the system for
+/// again (thyla-heap's DIRECT_MIN). A screen's change list that long is kept for the next one.
+const KEPT_BYTES: usize = 256 * 1024;
+/// So many lists at most are held at once: one below the shipping bound, and the two of an alt screen
+/// that is entered.
+const KEPT_LISTS: usize = 3;
 
 pub struct Producer {
     shadow: Vec<Cell>,
@@ -147,6 +245,8 @@ pub struct Producer {
     // Parallel to `scroll_acc` (pushed together, taken together): the per-row
     // soft-wrap flag the vt emits on each Scroll boundary (PL-3b).
     scroll_wrapped: Vec<bool>,
+    // Long change lists that have been shipped, empty.
+    kept: Vec<Changes>,
 }
 
 impl Producer {
@@ -160,7 +260,32 @@ impl Producer {
             last_top: vt.top_continues(),
             scroll_acc: Vec::new(),
             scroll_wrapped: Vec::new(),
+            kept: Vec::new(),
         }
+    }
+
+    /// The records in `recs` have been shipped: none is left, and what they held is there for the next.
+    pub fn take_back(&mut self, recs: &mut Vec<Record>) {
+        for r in recs.drain(..) {
+            if let Record::CellDiff { mut changed, .. } = r {
+                if changed.capacity() * core::mem::size_of::<(u16, u16, Cell)>() >= KEPT_BYTES && self.kept.len() < KEPT_LISTS {
+                    changed.clear();
+                    self.kept.push(changed);
+                }
+            }
+        }
+    }
+
+    /// An empty list with room for `n` cells and no regrowth.
+    fn list(&mut self, n: usize) -> Changes {
+        if n * core::mem::size_of::<(u16, u16, Cell)>() >= KEPT_BYTES {
+            if let Some(i) = self.kept.iter().position(|l| l.capacity() >= n) {
+                return self.kept.swap_remove(i);
+            }
+            // Too short since the terminal grew.
+            self.kept.pop();
+        }
+        Vec::with_capacity(n)
     }
 
     /// Process one feed chunk (the caller must have set `vt.set_capture_events(true)`)
@@ -168,28 +293,29 @@ impl Producer {
     /// yields accumulates in `out` -- fine for a test, and for the bin ONLY
     /// through `feed_into`, whose sink bounds the accumulation.
     pub fn feed(&mut self, vt: &mut Vt, bytes: &[u8], out: &mut Vec<Record>) {
-        self.feed_into(vt, bytes, out, &mut |_| {});
+        self.feed_core(vt, bytes, out, None);
+        self.flush(vt, out);
     }
 
     /// `feed`, with `sink` called whenever the cells held in `out` reach
-    /// `SCROLL_ACC_BYTES` so the caller can ship (serialize + write + clear)
-    /// what has accumulated so far. The per-RECORD cap (`scroll_cap`) bounds
-    /// one ScrollOff; this bounds how much one chunk can pile up before
+    /// `SCROLL_ACC_BYTES`, or the records `RECORDS_MAX`, to ship (serialize +
+    /// write) what has accumulated so far; after it `out` is empty.
+    /// The per-RECORD cap (`scroll_cap`) bounds one ScrollOff; this bounds how much one chunk can pile up before
     /// anything is written, for EVERY record class that scales with the
     /// screen: the rows per chunk are the VT's to decide, not the chunk
     /// size's -- `ESC [ 36 S` is five bytes and thirty-six rows, so a 4 KiB
     /// read can yield ~30K rows -- and an alt-screen toggle is eight bytes
     /// and a full screen each way, so a 4 KiB read of toggles is 512 full
-    /// diffs. A sink that leaves `out` untouched degrades to plain
-    /// accumulation.
+    /// diffs. The records of the chunk's end stay in `out` for the caller to
+    /// ship and to give to `take_back`.
     pub fn feed_into(
         &mut self,
         vt: &mut Vt,
         bytes: &[u8],
         out: &mut Vec<Record>,
-        sink: &mut dyn FnMut(&mut Vec<Record>),
+        sink: &mut dyn FnMut(&[Record]),
     ) {
-        self.feed_core(vt, bytes, out, sink);
+        self.feed_core(vt, bytes, out, Some(sink));
         self.flush(vt, out);
     }
 
@@ -198,7 +324,7 @@ impl Producer {
     /// the old geometry and a diff against it would address the new cells at
     /// the old pitch (the full diff `resized` emits next is the screen).
     pub fn drain_pending(&mut self, vt: &mut Vt, out: &mut Vec<Record>) {
-        self.feed_core(vt, &[], out, &mut |_| {});
+        self.feed_core(vt, &[], out, None);
         self.flush_scroll(out);
     }
 
@@ -207,7 +333,7 @@ impl Producer {
         vt: &mut Vt,
         bytes: &[u8],
         out: &mut Vec<Record>,
-        sink: &mut dyn FnMut(&mut Vec<Record>),
+        mut sink: Option<&mut dyn FnMut(&[Record])>,
     ) {
         let mut pos = 0;
         while let Some(b) = vt.feed_until(bytes, &mut pos) {
@@ -293,6 +419,7 @@ impl Producer {
                         out,
                     );
                     out.push(Record::Mode(ScreenMode::AltScreen));
+                    vt.give_back(outgoing);
                     self.reset_shadow(&vt.cells, vt.cx, vt.cy, vt.cursor_visible);
                     out.push(self.full_diff(vt.wrapped(), false));
                 }
@@ -312,13 +439,17 @@ impl Producer {
                     self.flush_scroll(out);
                     out.push(Record::Mode(ScreenMode::Normal));
                     self.reset_shadow(&cells, cx, cy, vt.cursor_visible);
+                    vt.give_back(cells);
                     out.push(self.full_diff(&wrapped, top_continues));
                 }
             }
             // Ship whenever the held cells reach the accumulator bound,
             // whichever record class put them there.
-            if cells_in(out) >= SCROLL_ACC_BYTES / core::mem::size_of::<Cell>() {
-                sink(out);
+            if let Some(ship) = sink.as_mut() {
+                if out.len() >= RECORDS_MAX || cells_in(out) >= SCROLL_ACC_BYTES / core::mem::size_of::<Cell>() {
+                    ship(out);
+                    self.take_back(out);
+                }
             }
         }
     }
@@ -346,12 +477,8 @@ impl Producer {
         // against what was last EMITTED, and this is an emission.
         self.last_top = top_continues;
         let cols = self.cols.max(1);
-        let changed = self
-            .shadow
-            .iter()
-            .enumerate()
-            .map(|(i, c)| ((i / cols) as u16, (i % cols) as u16, *c))
-            .collect();
+        let mut changed = self.list(self.shadow.len());
+        changed.extend(self.shadow.iter().enumerate().map(|(i, c)| ((i / cols) as u16, (i % cols) as u16, *c)));
         Record::CellDiff {
             changed,
             cursor: self.last_cursor,
@@ -429,7 +556,9 @@ impl Producer {
             self.reset_shadow(current, cx, cy, vis);
             return;
         }
-        let mut changed = Vec::new();
+        // Counted first, for a list that grows holds the old one beside the new.
+        let n = current.iter().zip(self.shadow.iter()).filter(|(cur, sh)| cur != sh).count();
+        let mut changed = self.list(n);
         for (i, (cur, sh)) in current.iter().zip(self.shadow.iter()).enumerate() {
             if cur != sh {
                 changed.push(((i / self.cols) as u16, (i % self.cols) as u16, *cur));
@@ -452,9 +581,86 @@ impl Producer {
     }
 
     fn reset_shadow(&mut self, to: &[Cell], cx: usize, cy: usize, vis: bool) {
-        self.shadow = to.to_vec();
+        self.shadow.clear();
+        self.shadow.extend_from_slice(to);
         self.last_cursor = (cy as u16, cx as u16, vis);
     }
+}
+
+/// Encode `recs` onto `out`, which is empty before and after, and hand it to `write` in whole frames.
+pub fn ship(recs: &[Record], out: &mut Vec<u8>, write: &mut dyn FnMut(&[u8])) {
+    for r in recs {
+        wire::encode_record(r, out);
+        if out.len() >= SHIP_BYTES {
+            write(out);
+            out.clear();
+        }
+    }
+    if !out.is_empty() {
+        write(out);
+        out.clear();
+    }
+}
+
+/// Room beside the rehearsal's own, for the thread that listens and for small blocks that lie
+/// otherwise when they are asked for again.
+const SLACK: usize = 64 * 1024;
+
+/// The most that `rehearsed` takes for a terminal of this size.
+pub fn rehearsal_bytes(cols: usize, rows: usize) -> usize {
+    let cells = cols.max(1) * rows.max(1);
+    let lists = if cells * core::mem::size_of::<(u16, u16, Cell)>() >= KEPT_BYTES { KEPT_LISTS } else { 1 };
+    // Two screens, the shadow and a copy of one, a screen's rows on their way out, the lists, and a frame
+    // of one that grows.
+    1536 * 1024 + cells * (5 * core::mem::size_of::<Cell>() + (lists + 2) * core::mem::size_of::<(u16, u16, Cell)>())
+}
+
+/// A terminal of `cols` x `rows` and its producer, after a rehearsal: another one like it has shipped, to
+/// nobody, the output that takes the most memory. The heap keeps what that took, and the long lists and
+/// `out` stay as they are, so what programs print from now on needs no page that the system could
+/// refuse (SHARED-MEMORY-ACCOUNTING 21). A terminal made larger later needs more.
+pub fn rehearsed(cols: usize, rows: usize, pal: Palette, recs: &mut Vec<Record>, out: &mut Vec<u8>) -> (Vt, Producer) {
+    let slack = core::hint::black_box(Vec::<u8>::with_capacity(SLACK));
+    let mut vt = Vt::with_palette(cols, rows, pal);
+    vt.set_capture_events(true);
+    let mut prod = Producer::new(&vt);
+    // A frame goes out behind less than `SHIP_BYTES` of others.
+    out.reserve_exact(SHIP_BYTES + wire::longest_frame(vt.cols, vt.rows, prod.scroll_cap()));
+    let batch = prod.scroll_cap().min(READ_BYTES / 2);
+    // The kinds of record that are held at once: screens in another colour, as many as are not shipped yet;
+    // rows, one batch that is not and one less a row; bells. On top of the first the alt screen, entered from
+    // one where every cell has changed, brings two lists and a copy; on top of the second a whole screen
+    // scrolls, whose rows come all together.
+    let screens = (SCROLL_ACC_BYTES / core::mem::size_of::<Cell>() - 1) / vt.cells.len().max(1);
+    let mut chunk = Vec::with_capacity(READ_BYTES);
+    for (screens, lines, bells, scroll) in
+        [(screens, batch - 1, 0, &b""[..]), (0, 2 * batch - 1, 0, b"\x1b[999S"), (1, 0, RECORDS_MAX, b"")]
+    {
+        chunk.clear();
+        for i in 0..screens.min(READ_BYTES / 32) {
+            chunk.extend_from_slice(if i % 2 == 0 { b"\x1b[41m\x1b[2J" } else { b"\x1b[42m\x1b[2J" });
+        }
+        // The first lines only take the cursor down.
+        chunk.extend_from_slice(b"\x1b[43m\x1b[999;1H");
+        chunk.resize(chunk.len() + lines.min(READ_BYTES - 48 - chunk.len()), b'\n');
+        (0..bells).for_each(|_| chunk.extend_from_slice(b"x\x07"));
+        chunk.extend_from_slice(scroll);
+        chunk.extend_from_slice(b"\x1b[?1049h\x1b[?1049l");
+        prod.feed_into(&mut vt, &chunk, recs, &mut |r| ship(r, out, &mut |_| {}));
+        ship(recs, out, &mut |_| {});
+        prod.take_back(recs);
+    }
+    let (mut kept, copy) = (prod.kept, vt.take_spare());
+    while vt.cells.len() * core::mem::size_of::<(u16, u16, Cell)>() >= KEPT_BYTES && kept.len() < KEPT_LISTS {
+        kept.push(Vec::with_capacity(vt.cells.len()));
+    }
+    drop((vt, chunk, slack));
+    let mut vt = Vt::with_palette(cols, rows, pal);
+    vt.set_capture_events(true);
+    vt.give_back(copy);
+    let mut prod = Producer::new(&vt);
+    prod.kept = kept;
+    (vt, prod)
 }
 
 /// The cells held by the records in `out` (the accumulation the shipping
@@ -636,6 +842,116 @@ fn push_num(out: &mut Vec<u8>, n: u32) {
 mod tests {
     use super::*;
 
+    // One chunk of what programs print, of every kind that makes a record, in any order.
+    fn anything(seed: &mut u64, chunk: &mut Vec<u8>) {
+        chunk.clear();
+        let mut next = |n: u64| {
+            *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (*seed >> 33) % n
+        };
+        while chunk.len() < READ_BYTES - 120 {
+            let n = 1 + next(40) as usize;
+            match next(12) {
+                0..=3 => (0..n).for_each(|_| chunk.push(b'a' + next(26) as u8)),
+                4 | 5 => (0..n).for_each(|_| chunk.push(b'\n')),
+                6 => chunk.extend_from_slice(b"x\x07\x1b[7mz\x07"),
+                7 => chunk.extend_from_slice(format!("\x1b[4{}m\x1b[2J", next(8)).as_bytes()),
+                8 => chunk.extend_from_slice(format!("\x1b[{}S", next(200)).as_bytes()),
+                9 => chunk.extend_from_slice(b"\x1b[?1049h\x1b[3;3Hedit\x1b[?1049l"),
+                10 => chunk.extend_from_slice(format!("\x1b]2;{n}\x07\x1b[{n};{n}H").as_bytes()),
+                _ => chunk.extend_from_slice(b"\x1b[?2026h\x1b[31mred\x1b[0m\x1b[?2026l\r\n"),
+            }
+        }
+    }
+
+    // What the process does with a read, `chunks` times over.
+    fn prints(vt: &mut Vt, prod: &mut Producer, recs: &mut Vec<Record>, out: &mut Vec<u8>, chunks: usize) -> usize {
+        let (mut seed, mut chunk, mut bytes) = (chunks as u64, Vec::with_capacity(READ_BYTES), 0);
+        for i in 0..chunks {
+            if i % 8 < 2 {
+                // A program that prints as fast as it can, and one that only scrolls.
+                chunk.clear();
+                while chunk.len() < READ_BYTES - 80 {
+                    let line = chunk.len() + if i % 8 == 0 { 60 } else { 0 };
+                    chunk.resize(line, b'l');
+                    chunk.push(b'\n');
+                }
+            } else if i % 8 == 2 {
+                chunk = b"x\x07".repeat(READ_BYTES / 2);
+            } else {
+                anything(&mut seed, &mut chunk);
+            }
+            prod.feed_into(vt, &chunk, recs, &mut |r| ship(r, out, &mut |b| bytes += b.len()));
+            ship(recs, out, &mut |b| bytes += b.len());
+            prod.take_back(recs);
+        }
+        bytes
+    }
+
+    #[test]
+    fn a_rehearsed_terminal_asks_the_system_for_nothing_more() {
+        for (cols, rows) in [(20, 5), (80, 24), (120, 36), (132, 80), (240, 70)] {
+            let chunks = (60_000 / (cols * rows)).clamp(8, 24);
+            let (asked, took) = heap::counted(|asks| {
+                let (mut recs, mut out) = (Vec::new(), Vec::new());
+                let (mut vt, mut prod) = rehearsed(cols, rows, vt::BONFIRE, &mut recs, &mut out);
+                let (before, took) = asks();
+                // What the thread that listens may hold meanwhile: the frame it reads, and what the program has
+                // not taken.
+                let listens = Vec::<u8>::with_capacity(60 << 10);
+                assert!(prints(&mut vt, &mut prod, &mut recs, &mut out, chunks) > 1 << 20);
+                drop(core::hint::black_box(listens));
+                (asks().0 - before, took)
+            });
+            assert_eq!(asked, 0, "{cols}x{rows} after a rehearsal of {} KiB", took >> 10);
+            assert!(took <= rehearsal_bytes(cols, rows), "{cols}x{rows}: {took} of {}", rehearsal_bytes(cols, rows));
+            // The same output without one, or the test shows nothing.
+            let cold = heap::counted(|asks| {
+                let mut vt = Vt::with_palette(cols, rows, vt::BONFIRE);
+                vt.set_capture_events(true);
+                let mut prod = Producer::new(&vt);
+                let before = asks().0;
+                prints(&mut vt, &mut prod, &mut Vec::new(), &mut Vec::new(), 8);
+                asks().0 - before
+            });
+            assert!(cold > 0, "{cols}x{rows}");
+        }
+    }
+
+    #[test]
+    fn a_rehearsal_leaves_no_trace() {
+        let (mut recs, mut out) = (Vec::new(), Vec::new());
+        let (mut vt, mut prod) = rehearsed(80, 24, vt::BONFIRE, &mut recs, &mut out);
+        assert!(recs.is_empty() && out.is_empty());
+        let mut fresh = Vt::with_palette(80, 24, vt::BONFIRE);
+        fresh.set_capture_events(true);
+        let mut plain = Producer::new(&fresh);
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for text in [&b"one\r\ntwo\x07"[..], b"\x1b[?1049hthree", b"\x1b[?1049l\x1b[2Jfour"] {
+            prod.feed(&mut vt, text, &mut a);
+            plain.feed(&mut fresh, text, &mut b);
+        }
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn records_are_shipped_in_whole_frames() {
+        let recs = produce(120, 36, &[b'\n'; 4000]);
+        let (mut out, mut wrote) = (Vec::new(), Vec::new());
+        ship(&recs, &mut out, &mut |b| wrote.push(b.to_vec()));
+        assert!(wrote.len() > 1 && out.is_empty());
+        let mut again = Vec::new();
+        for b in &wrote {
+            let mut dec = wire::FrameDecoder::new();
+            dec.push(b);
+            while let Some(f) = dec.next_frame() {
+                let (tag, payload) = f.unwrap();
+                again.push(wire::parse_record(tag, &payload).unwrap());
+            }
+        }
+        assert_eq!(again, recs, "each write ends with a frame");
+    }
+
     #[test]
     fn feed_into_ships_each_capped_scrolloff_so_a_chunk_never_piles_them_up() {
         // B2-F4: `ESC [ 36 S` x N in ONE chunk. With a shipping sink, `out`
@@ -652,7 +968,7 @@ mod tests {
         let mut out = Vec::new();
         let mut shipped_rows = 0usize;
         let mut peak_rows_in_out = 0usize;
-        prod.feed_into(&mut vt, &chunk, &mut out, &mut |o: &mut Vec<Record>| {
+        prod.feed_into(&mut vt, &chunk, &mut out, &mut |o: &[Record]| {
             let held: usize = o
                 .iter()
                 .map(|r| match r {
@@ -662,7 +978,6 @@ mod tests {
                 .sum();
             peak_rows_in_out = peak_rows_in_out.max(held);
             shipped_rows += held;
-            o.clear();
         });
         let tail: usize = out
             .iter()
@@ -722,11 +1037,10 @@ mod tests {
         let mut out = Vec::new();
         let mut peak = 0usize;
         let mut shipped = 0usize;
-        prod.feed_into(&mut vt, &chunk, &mut out, &mut |o: &mut Vec<Record>| {
+        prod.feed_into(&mut vt, &chunk, &mut out, &mut |o: &[Record]| {
             let held = cells_in(o);
             peak = peak.max(held);
             shipped += held;
-            o.clear();
         });
         let tail = cells_in(&out);
         assert_eq!(
@@ -821,7 +1135,7 @@ mod tests {
         );
     }
 
-    use alloc::vec; // the vec! macro (no_std crate; host tests only)
+    use alloc::{format, vec}; // the macros (no_std crate; host tests only)
 
     // Convenience: drive one chunk through a fresh capture-on vt + producer.
     fn produce(cols: usize, rows: usize, chunk: &[u8]) -> Vec<Record> {

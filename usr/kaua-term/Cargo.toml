@@ -25,3 +25,7 @@ vt = { path = "../lib/vt" }
 kaua = { path = "../lib/kaua", default-features = false }
 libthyla-rs = { path = "../lib/libthyla-rs", optional = true }
 ptyhold = { path = "../lib/ptyhold", optional = true }
+
+# A host test runs on the guest's heap, to count what it asks the system for.
+[dev-dependencies]
+thyla-heap = { path = "../lib/thyla-heap" }

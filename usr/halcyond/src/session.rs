@@ -2269,7 +2269,7 @@ pub fn run(home: Option<String>) -> i64 {
             }
         }
         if core::mem::take(&mut own_due) {
-            own = have_own(&ring);
+            own = memory::have_own(STACK_AHEAD, ballast::ROOM);
             #[cfg(feature = "test-mode")]
             say!("halcyond: stack and program {}, {} KiB left", if own { "had" } else { "wait" }, ring.figures().room >> 10);
         }
@@ -4421,20 +4421,10 @@ pub(crate) fn drop_caches(ring: &EventRing, gs: &mut GlyphSource, leaves: Leaves
     say!("halcyond: caches dropped, heap {} -> {} KiB", before >> 10, libthyla_rs::alloc::footprint() >> 10);
 }
 
-/// How much deeper the session's calls may go: its frames, and those of a panic that says why.
+/// How much deeper the session's calls may go: its frames, and those of a panic that says why. Had with
+/// all else that a touch and no allocation asks for, before a limit that others reach ends the session
+/// by it (SHARED-MEMORY-ACCOUNTING 21).
 const STACK_AHEAD: usize = 1 << 20;
-
-/// Have the memory that a touch and no allocation asks for, before a limit that others reach ends the
-/// session by it (SHARED-MEMORY-ACCOUNTING 21): the stack ahead, the variables, and the program's own
-/// pages. False when there is not the room for that and a ballast.
-fn have_own(ring: &EventRing) -> bool {
-    let need = (STACK_AHEAD + memory::data_len() + memory::image_len()) as u64 + ballast::ROOM;
-    let had = ring.figures().room >= need && memory::commit_stack(STACK_AHEAD) && memory::commit_data();
-    if had {
-        memory::read_image();
-    }
-    had
-}
 
 /// What a pane there was no memory for waits for.
 #[derive(Clone, Copy)]

@@ -913,6 +913,7 @@ dependencies = [
  "kaua",
  "libthyla-rs",
  "ptyhold",
+ "thyla-heap",
  "vt",
 ]
 

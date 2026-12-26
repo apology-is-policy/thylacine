@@ -320,7 +320,7 @@ state, without a clock or a system call of its own:
 The wait ends at once when the heap has used the ballast in the pass before it, so the session does not sleep
 over it.
 
-Three touches are not the heap's. Once the first tile is up, `have_own` commits the next MiB of the stack and the variables, and reads each page
+Three touches are not the heap's. Once the first tile is up, `memory::have_own` ([[sub-libthyla-rs]]) commits the next MiB of the stack and the variables, and reads each page
 of the program's code and constants (`libthyla_rs::memory`, [[sub-libthyla-rs]]), if the account has room for that and a ballast twice;
 if not, it is asked for again when there is a ballast again or the level falls.
 

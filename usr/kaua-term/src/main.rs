@@ -45,7 +45,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use kaua_term::cmdline;
 use kaua_term::wire::{encode_record, parse_input, FrameDecoder, Input};
-use kaua_term::{encode_key, Control, Producer, Record};
+use kaua_term::{encode_key, rehearsal_bytes, rehearsed, ship, Control, Producer, Record, READ_BYTES};
 use ptyhold::typed::{Offer, Typed, Wait};
 use ptyhold::{set_winsize, Master};
 use vt::Vt;
@@ -54,7 +54,7 @@ use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
 use libthyla_rs::sync::Mutex;
 use libthyla_rs::time::{sleep, Duration};
 use libthyla_rs::{
-    env, t_burrow_attach, t_close, t_exit_group, t_putstr, t_read, t_wait_pid_for, t_write, thread,
+    env, memory, t_burrow_attach, t_burrow_commit, t_close, t_exit_group, t_putstr, t_read, t_wait_pid_for, t_write, thread,
     torpor,
 };
 
@@ -80,6 +80,8 @@ fn unbind_interaction(id: u64) {
 const DOWN_FD: i64 = 0;
 const UP_FD: i64 = 1;
 const PUMP_STACK: u64 = 64 * 1024;
+/// How much deeper this thread's calls may go: its frames, and those of a panic that says why.
+const STACK_AHEAD: usize = 64 * 1024;
 
 // A blocking (parking) mutex, the 3-state futex pattern: 0 = free, 1 = held with
 // no waiters, 2 = held with possible waiters. It keeps the two threads' frames on
@@ -204,11 +206,7 @@ fn write_up(sh: &Shared, buf: &[u8]) {
 }
 
 fn emit(sh: &Shared, recs: &[Record], out: &mut Vec<u8>) {
-    out.clear();
-    for r in recs {
-        encode_record(r, out);
-    }
-    write_up(sh, out);
+    ship(recs, out, &mut |b| write_up(sh, b));
 }
 
 fn announce_binding(sh: &Shared, id: u64) {
@@ -259,6 +257,7 @@ fn apply_resize(
         prod.drain_pending(vt, recs);
         prod.resized(vt, recs);
         emit(sh, recs, out);
+        prod.take_back(recs);
     }
 }
 
@@ -277,6 +276,7 @@ fn apply_palette(sh: &Shared, vt: &mut Vt, prod: &mut Producer, recs: &mut Vec<R
         recs.clear();
         prod.reemit(vt, recs);
         emit(sh, recs, out);
+        prod.take_back(recs);
     }
 }
 
@@ -447,6 +447,25 @@ fn run() -> i64 {
         t_putstr("kaua-term: /env/BEACON write failed (the app inherits the caller's tier)\n");
     }
 
+    // What printing takes is had before there is a program: at its account's limit a page that is refused
+    // to this process would end the terminal, and the program with it (SHARED-MEMORY-ACCOUNTING 21).
+    // Cells are born in the host's palette (HALCYON.md 14.12): the seam ships resolved RGB, so
+    // halcyond cannot re-theme downstream -- the tile grid must composite coherently with the
+    // transcript beside it.
+    let mut recs: Vec<Record> = Vec::new();
+    let mut out: Vec<u8> = Vec::new();
+    let (c, r) = (cols as usize, rows as usize);
+    let own = memory::have_own(STACK_AHEAD, rehearsal_bytes(c, r) as u64 + PUMP_STACK);
+    let (mut vt, mut prod) = if own {
+        rehearsed(c, r, palette, &mut recs, &mut out)
+    } else {
+        t_putstr("kaua-term: memory is short: this terminal ends if it is refused more\n");
+        let mut vt = Vt::with_palette(c, r, palette);
+        vt.set_capture_events(true);
+        let prod = Producer::new(&vt);
+        (vt, prod)
+    };
+
     // Mint the pts, seed its size to the tile, host the app on the slave.
     let master = match Master::mint() {
         Ok(m) => m,
@@ -497,6 +516,10 @@ fn run() -> i64 {
     // The input thread. A spawn failure degrades to output-only (the tile still
     // renders; it just cannot be typed at) -- reported, not fatal.
     let stack = unsafe { t_burrow_attach(PUMP_STACK) };
+    if stack >= 0 && own {
+        // Refused, it is had page by page as the thread needs it.
+        let _ = unsafe { t_burrow_commit(stack as u64, PUMP_STACK) };
+    }
     if stack < 0
         || unsafe {
             thread::spawn_raw(
@@ -512,15 +535,7 @@ fn run() -> i64 {
     }
 
     // The output thread (this one): master -> producer -> records -> fd 1.
-    // Cells are born in the host's palette (HALCYON.md 14.12): the seam ships
-    // resolved RGB, so halcyond cannot re-theme downstream -- the tile grid
-    // must composite coherently with the transcript beside it.
-    let mut vt = Vt::with_palette(cols as usize, rows as usize, palette);
-    vt.set_capture_events(true);
-    let mut prod = Producer::new(&vt);
-    let mut recs: Vec<Record> = Vec::new();
-    let mut out: Vec<u8> = Vec::new();
-    let mut buf = [0u8; 4096];
+    let mut buf = [0u8; READ_BYTES];
     loop {
         // Apply a pending resize before processing new output, so the CellDiff
         // is computed against the correct geometry.
@@ -538,7 +553,6 @@ fn run() -> i64 {
         // it again here, or that repaint is parsed at the old geometry.
         apply_resize(sh, &mut vt, &mut prod, &mut recs, &mut out);
         apply_palette(sh, &mut vt, &mut prod, &mut recs, &mut out);
-        recs.clear();
         // Each capped ScrollOff is shipped as it lands: the rows one read can
         // yield are the VT's to decide (a five-byte `ESC [ 36 S` is 36 rows),
         // so records must leave the heap as they form, not after the chunk.
@@ -546,10 +560,7 @@ fn run() -> i64 {
             &mut vt,
             &buf[..n as usize],
             &mut recs,
-            &mut |r: &mut Vec<Record>| {
-                emit(sh, r, &mut out);
-                r.clear();
-            },
+            &mut |r: &[Record]| emit(sh, r, &mut out),
         );
         sh.app_cursor.store(vt.app_cursor(), Ordering::Relaxed);
         // The terminal's own replies (CPR etc.) go back to the app on the master,
@@ -561,6 +572,7 @@ fn run() -> i64 {
         // The aurora-config OSC channel is not a tile concern; drop it.
         vt.settings_req.clear();
         emit(sh, &recs, &mut out);
+        prod.take_back(&mut recs);
     }
 
     // Reap the app, forward its exit as a Control record, then tear down (process
