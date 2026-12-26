@@ -241,14 +241,15 @@ after the full boot -- exec, 9P, the phenotype probes -- has driven the deep
 paths, so it is the deepest any thread actually reached rather than a
 worst-case estimate.
 
-It exists because ARCH 8.12's static stack bound rests on a call graph with 797
-unresolved indirect edges and is therefore a LOWER bound on the true worst
-case. The observation that would matter is a boot whose measured peak EXCEEDS
-that bound, which would prove the graph missed an edge -- and an instrument
-reachable only by hand is never reached (#245), so it is taken every boot. The
-kernel prints it rather than anything reading `/ctl/kstack`, because that leaf
-is CAP_HOSTOWNER-gated and a witness needing an elevation is a witness nothing
-routine takes. Default boot measures 10448 of 16384 (63.8%).
+It exists because ARCH 8.12's static stack bound (`tools/check-kernel-stack.py`,
+run by every kernel build) is as good as the call graph it walks. The
+observation that would matter is a boot whose measured peak EXCEEDS that bound,
+which would prove the graph missed an edge -- and an instrument reachable only
+by hand is never reached (#245), so it is taken every boot. The kernel prints
+it rather than anything reading `/ctl/kstack`, because that leaf is
+CAP_HOSTOWNER-gated and a witness needing an elevation is a witness nothing
+routine takes. The figure is each boot's own and is read in its log; ARCH 8.12
+quotes one, with the commit it was measured on.
 
 The banner contract [[abi-boot-banner]] is UNCHANGED: `Thylacine boot OK` and
 the `EXTINCTION:` prefix are what it pins, and this is an additive diagnostic

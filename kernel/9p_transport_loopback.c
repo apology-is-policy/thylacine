@@ -181,6 +181,7 @@ struct p9_transport_ops p9_loopback_ops_for(struct p9_loopback *lb) {
     ops.hangup            = loopback_hangup;
     ops.gone              = loopback_gone;
     ops.deadline          = NULL;
+    ops.server_starved    = NULL;
     ops.ctx               = lb;
     return ops;
 }

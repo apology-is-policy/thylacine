@@ -689,7 +689,8 @@ two hand lists it replaced (round 1 F4) would have let a new checker join no
 build. `tools/test-host-boundaries.sh` runs every checker clean and under each
 mutant it declares (50 legs in 35 s when it landed), deriving the set the same way
 and the mutants from each driver's `--help`; a checker that declares no mutant
-fails it. A `--logs` driver runs its own `--mutants` as one leg, and one with no
+fails it. A long list of mutants is several jobs of the eight that run at once, so that
+one checker does not decide by itself how long the gate takes. A `--logs` driver runs its own `--mutants` as one leg, and one with no
 mutant flag must run them every time: it prints a PASS line per case, the control
 included, so a clean log with fewer than two fails it. A planted `VIV_NATIVE_CEILING` 132 stops the build at the check,
 naming the pin. Moving patch 0057's getppid number stops it there too, since
