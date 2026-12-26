@@ -77,7 +77,7 @@ os.mkdir(out)
 with open(os.path.join(out, "data"), "wb") as f:
     f.write(data)
 with open(os.path.join(out, "manifest"), "w") as f:
-    f.write(f"thylacine guest 1\nfile ramfs.cpio {len(data)} 1\nrun 0 {len(data)}\nend {len(data)} {hashlib.sha256(data).hexdigest()}\n")
+    f.write(f"thylacine guest 2\nbuild 1\nfile ramfs.cpio {len(data)} 1\nrun 0 {len(data)}\nend {len(data)} {hashlib.sha256(data).hexdigest()}\n")
 EOF
 # <name> <commit> <whom the guest is for> [<feed> [<version for a person> [<the guest's commits>]]]: the newer version once
 # more, with a feed on GitHub

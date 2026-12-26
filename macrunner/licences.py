@@ -25,7 +25,7 @@ KEPT = {"https://github.com/madsmtm/objc2": "objc2", "https://github.com/knurlin
 # A program in C for Pouch has the C library and the compiler's own in it.
 C = ("musl", "LLVM's libraries")
 PARTS = {
-    "bin/joey": (), "bin/system.key": (), "bin/system-disk.key": (), "bin/system-disk.version": (),
+    "bin/joey": (), "bin/system-disk.key": (), "bin/system-disk.version": (),
     "bin/stratumd": ("Stratum", "BLAKE3", "xxHash", "libsodium", *C),
     "bin/dosbox-x": ("DOSBox-X", "SDL2", "zlib", *C),
     "lib/libc.so": C,
@@ -33,9 +33,9 @@ PARTS = {
     **{f"/goroot/{name}": ("Go",) for name in ("VERSION", "go.env", "bin/go", "bin/gofmt", "lib/", "src/", "pkg/include/")},
     **{f"/goroot/pkg/tool/thylacine_arm64/{tool}": ("Go",) for tool in ("asm", "buildid", "compile", "cover", "link", "pack", "vet")},
     "/etc/ssl/certs/ca-certificates.crt": ("Mozilla's certificates",),
-    "/thylacine-version": (), "/lib/aurora/config": (), "/lib/beacon/verbs": (), "/lib/dosbox-x/dosbox-x.conf": (),
+    "/thylacine-version": (), "/lib/beacon/verbs": (), "/lib/dosbox-x/dosbox-x.conf": (),
     "/lib/halcyon/layouts/default": (), "/lib/halcyon/profile": (), "/lib/halcyon/session": (),
-    "/lib/halcyon/themes/": (), "/lib/ndb/local": (), "/manual/": (), "/deck/": (), "/var/lib/corvus/unfounded": (),
+    "/lib/halcyon/themes/": (), "/lib/ndb/local": (), "/manual/": (), "/deck/": (),
 }
 PROJECTS = os.path.join(os.path.expanduser("~"), "projects")
 THIRD = os.path.join(REPO, "third_party")

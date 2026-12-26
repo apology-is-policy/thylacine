@@ -117,8 +117,8 @@ pub fn mac() -> Result<String, String> {
     }
 }
 
-/// For the mark of a system's disk that the machine did not have.
-const NO_SYSTEM: &str = "none";
+/// For the mark of a disk that the machine did not have.
+const NONE: &str = "none";
 const NOT_THERE: &str = "the disk with the system's files is not there";
 
 /// What has to be the same for a state to be loaded.
@@ -133,7 +133,8 @@ pub struct Belongs {
     /// The system's disk, if the machine has one. The guest has read files of it.
     pub system: Option<Mark>,
     pub pool: Mark,
-    pub disk: Mark,
+    /// The one for the guest's own tests, which a person's machine does not have.
+    pub disk: Option<Mark>,
 }
 
 impl Belongs {
@@ -149,7 +150,7 @@ impl Belongs {
 
     // Whether the machine of this page had the system's disk, and now there is none.
     fn misses(&self, page: &str) -> bool {
-        self.system.is_none() && line(page, "system").is_some_and(|l| l != NO_SYSTEM)
+        self.system.is_none() && line(page, "system").is_some_and(|l| l != NONE)
     }
 
     fn page(&self, key: &str, window: &str) -> String {
@@ -158,14 +159,10 @@ impl Belongs {
             self.helper,
             self.mac,
             self.machine,
-            self.system_line(),
+            line_of(&self.system),
             self.pool.line(),
-            self.disk.line()
+            line_of(&self.disk)
         )
-    }
-
-    fn system_line(&self) -> String {
-        self.system.as_ref().map_or(NO_SYSTEM.into(), Mark::line)
     }
 
     // Why a state with this page is not one for `self`, in words for a person.
@@ -179,15 +176,19 @@ impl Belongs {
             Some("it was saved on another kind of Mac")
         } else if !is("machine", &self.machine) {
             Some("the machine was started with other settings")
-        } else if !is("system", &self.system_line())
+        } else if !is("system", &line_of(&self.system))
             || !is("pool", &self.pool.line())
-            || !is("disk", &self.disk.line())
+            || !is("disk", &line_of(&self.disk))
         {
             Some("the machine's disk has changed since")
         } else {
             None
         }
     }
+}
+
+fn line_of(mark: &Option<Mark>) -> String {
+    mark.as_ref().map_or(NONE.into(), Mark::line)
 }
 
 fn line<'a>(page: &'a str, name: &str) -> Option<&'a str> {
@@ -858,7 +859,7 @@ mod tests {
             machine: "cpus 4 memory 2048 sound".into(),
             system: Some(Mark::of(&at.0.join("system.img")).unwrap()),
             pool: Mark::of(&at.0.join("pool")).unwrap(),
-            disk: Mark::of(&at.0.join("disk")).unwrap(),
+            disk: Some(Mark::of(&at.0.join("disk")).unwrap()),
         }
     }
 
@@ -1008,9 +1009,10 @@ mod tests {
         })
         .contains("settings"));
         let another = || Mark::of(&at.0.join("keys")).unwrap();
-        let changes: [fn(&mut Belongs, Mark); 3] = [
+        let changes: [fn(&mut Belongs, Mark); 4] = [
             |b, m| b.pool = m,
-            |b, m| b.disk = m,
+            |b, m| b.disk = Some(m),
+            |b, _| b.disk = None,
             |b, m| b.system = Some(m),
         ];
         for (n, change) in changes.iter().enumerate() {

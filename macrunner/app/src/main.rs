@@ -1,8 +1,11 @@
 // Thylacine for Mac: a window on a guest. With no arguments it is a person's own system, made at the
-// first run (install), on a machine in the app's hidden helper (vm, helper). --boot starts the guest of
+// first run (systems), on a machine in the app's hidden helper (vm, helper). --boot starts the guest of
 // a build directory in the same way; --attach shows one somebody else started with
 // `-display dbus,p2p=on`, by its monitor's socket. The line to the Mac (interop) is served beside the
 // window, or alone when only --mac-line is given. The remaining arguments are a test's (view::Options).
+mod archive;
+mod asks;
+mod clone;
 mod display;
 mod flush;
 mod folders;
@@ -16,6 +19,7 @@ mod saved;
 mod seal;
 mod stuck;
 mod surfaces;
+mod systems;
 mod updates;
 mod view;
 mod vm;
@@ -33,17 +37,17 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::{mpsc, Arc};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, MainThreadBound};
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{define_class, msg_send, sel, ClassType, DefinedClass, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSApplicationActivationPolicy,
     NSApplicationDelegate, NSApplicationTerminateReply, NSBackingStoreType, NSControlStateValueOff,
-    NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSEventType, NSMenu,
+    NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSEventType, NSMenu, NSMenuDelegate,
     NSMenuDidBeginTrackingNotification, NSMenuItem, NSModalResponse, NSModalResponseAbort,
     NSModalResponseOK, NSOpenPanel, NSProgressIndicator, NSResponder, NSTextField, NSWindow,
     NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
@@ -57,13 +61,14 @@ use objc2_foundation::{
 use display::{Display, Memory, Qemu, QmpError, Told};
 use folders::Folders;
 use helper::{Ended, Helper};
-use install::{Home, Origin, Sum, Template};
+use install::{Sum, Template};
 use interop::Share;
 use private::{Private, LINE};
 use record::{Logs, Record};
 use saved::{Belongs, Free, Keys, Loading, Mark, No, Place, Saving};
 use stuck::Stuck;
 use surfaces::Surfaces;
+use systems::{About, Home, Offered};
 use updates::Updates;
 use view::{GuestView, Options};
 use vm::{Guest, Machine};
@@ -126,14 +131,26 @@ struct Boot {
 }
 
 impl Boot {
-    // As its files are now. A person can go to another of their systems between two starts, and one from before
-    // the system's files had a disk of their own has none.
-    fn machine(&self) -> Machine {
+    // As its files are now. Between two starts a person can go to another of their systems, and an update gives
+    // the one they have another version.
+    fn machine(&self) -> Result<Machine, String> {
         let mut machine = self.machine.clone();
         if let Some(home) = &self.home {
-            machine.guest = Guest::as_it_is(&home.system());
+            machine.guest = home.guest(None)?;
         }
-        machine
+        Ok(machine)
+    }
+
+    // The version that goes into the person's system before it starts.
+    fn due(&self) -> Option<Template> {
+        let home = self.home.as_ref()?;
+        Template::in_bundle().ok().filter(|new| home.is_due(new))
+    }
+
+    // Whether a start from the beginning would bring back what the system lacks.
+    fn mends(&self) -> bool {
+        let home = self.home.as_ref();
+        home.is_some_and(|home| Template::in_bundle().is_ok_and(|new| home.mends(&new)))
     }
 
     // Where the machine is put away when its window is closed, if it is a person's own.
@@ -158,16 +175,22 @@ impl Boot {
     // What its memory belongs to: the helper that runs it, and its disks as they are now.
     fn belongs(&self, helper: &str) -> Result<Belongs, String> {
         let mark = |file: &Path| Mark::of(file).map_err(|e| format!("{}: {e}", file.display()));
-        let machine = self.machine();
+        let machine = self.machine()?;
         Ok(Belongs {
             helper: helper.into(),
             mac: saved::mac()?,
             machine: Sum::of(machine.kind().as_bytes()),
             system: machine.guest.system.as_deref().map(mark).transpose()?,
             pool: mark(&machine.guest.pool)?,
-            disk: mark(&machine.guest.disk)?,
+            disk: machine.guest.disk.as_deref().map(mark).transpose()?,
         })
     }
+}
+
+// What is known before a machine of this app's starts.
+struct Ready {
+    waiting: Option<(Loading, UnixStream)>, // the one that was put away, if it can go on
+    build: Option<Result<String, String>>, // which helper will run it, for one that can be put away
 }
 
 // A machine of this app's that is running. Dropped, it ends.
@@ -271,12 +294,17 @@ impl Now {
     }
 }
 
-// Another system of the person's.
+// What the machine starts from next.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum To {
-    // One that is still to be made, from the guest this app carries.
+    // A system that is still to be made, from the guest this app carries.
     New,
+    // Another one of the person's.
     Kept(u32),
+    // The copy from before the last update.
+    Back,
+    // The one that it is, with this app's version in it.
+    Updated,
 }
 
 struct Ivars {
@@ -288,7 +316,7 @@ struct Ivars {
     folders: Option<Folders>, // what the line to the Mac shares, if there is one
     line: RefCell<Option<mpsc::Sender<()>>>, // let go of, it lets the line connect to the machine
     folder_menu: Retained<NSMenu>, // made anew at every change of them
-    system_menu: Retained<NSMenu>, // made anew when another system is started
+    system_menu: Retained<NSMenu>, // made anew when it is opened
     bar: OnceCell<Retained<NSMenu>>,
     // What looks for newer versions of the app, in one that is given to people.
     updates: OnceCell<Updates>,
@@ -304,6 +332,7 @@ struct Ivars {
     loading: RefCell<Option<Loading>>,               // for one that is reading it
     anew: RefCell<Option<String>>, // why a machine that was put away does not go on, until the person is told
     failed: RefCell<Option<String>>, // why the last try to have it go on ended, for the question about the next
+    not_updated: RefCell<Option<String>>, // why the system has its old version still, until the person is told
     pressed: Cell<u64>, // where the guest's console was when its power button was pressed last
     looks: RefCell<Option<Retained<NSTimer>>>, // looks after a guest that was asked to shut down
     no_machine: RefCell<(&'static str, String)>, // why there is none, as the person was told it
@@ -315,6 +344,8 @@ struct Ivars {
 
 // What follows a button.
 type Follows = Box<dyn Fn(&Delegate)>;
+// What follows the start of a machine: its display, or why there is none.
+type Shows = fn(&Delegate, Result<Display, String>);
 
 // How long what a machine said last may take to arrive once it has ended.
 const LAST_LINE: Duration = Duration::from_secs(1);
@@ -428,7 +459,18 @@ define_class!(
                 Some(a) if a == sel!(closeWindow:) => {
                     self.open_window().is_some_and(|w| w.attachedSheet().is_none())
                 }
-                Some(a) if a == sel!(newSystem:) || a == sel!(otherSystem:) => self.may_change(),
+                Some(a)
+                    if [
+                        sel!(newSystem:),
+                        sel!(otherSystem:),
+                        sel!(backToCopy:),
+                        sel!(updateSystem:),
+                        sel!(removeSystem:),
+                    ]
+                    .contains(&a) =>
+                {
+                    self.may_change()
+                }
                 _ => true,
             }
         }
@@ -455,11 +497,49 @@ define_class!(
             }
         }
 
+        #[unsafe(method(backToCopy:))]
+        fn back_to_copy(&self, _sender: Option<&AnyObject>) {
+            self.offer(To::Back);
+        }
+
+        #[unsafe(method(updateSystem:))]
+        fn update_system(&self, _sender: Option<&AnyObject>) {
+            self.offer(To::Updated);
+        }
+
+        #[unsafe(method(removeSystem:))]
+        fn remove_system(&self, item: &NSMenuItem) {
+            if let Ok(n) = u32::try_from(item.tag()) {
+                self.offer_to_remove(n);
+            }
+        }
+
+        // The System menu's, of its delegate. Without this one AppKit has the menu made anew at each key that is
+        // pressed with Command, to look for it there.
+        #[unsafe(method(menuHasKeyEquivalent:forEvent:target:action:))]
+        fn menu_has_key(
+            &self,
+            _menu: &NSMenu,
+            _ev: &NSEvent,
+            _target: *mut *mut AnyObject,
+            _action: *mut Sel,
+        ) -> bool {
+            false
+        }
+
         // A menu that is open takes the key events, releases included, and the window stays key
         // throughout: what the guest holds is let go of as the menu opens.
         #[unsafe(method(menuDidBeginTracking:))]
         fn menu_did_begin_tracking(&self, _n: &NSNotification) {
             self.let_go();
+        }
+    }
+
+    // The System menu's: what it offers changes with the systems, and the room they take with every start.
+    unsafe impl NSMenuDelegate for Delegate {
+        #[unsafe(method(menuNeedsUpdate:))]
+        fn menu_needs_update(&self, _menu: &NSMenu) {
+            self.fill_system_menu();
         }
     }
 
@@ -514,8 +594,14 @@ define_class!(
 impl Delegate {
     // The window on the machine, which is started if it is this app's.
     fn open(&self) {
+        self.go(|this, started| match started {
+            Ok(display) => this.open_on(display),
+            Err(e) => this.could_not_start(&e),
+        });
+    }
+
+    fn open_on(&self, display: Display) {
         let mtm = self.mtm();
-        let display = self.display().unwrap_or_else(|e| self.could_not_start(&e));
         let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1280.0, 800.0));
         let view = GuestView::new(mtm, frame, display, self.ivars().opts.clone())
             .unwrap_or_else(|e| self.could_not_start(&e));
@@ -564,7 +650,6 @@ impl Delegate {
         if let Some(all) = &self.ivars().folders {
             self.folders_changed(all.all_taken());
         }
-        self.fill_system_menu();
         // SAFETY: the delegate lives as long as the application, and the selector is its own.
         unsafe {
             NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
@@ -583,7 +668,7 @@ impl Delegate {
             move |home, told| home.install(&template, told),
             |this, made| match made {
                 Ok(()) => this.open(),
-                Err(e) => this.could_not_start(e),
+                Err(e) => this.could_not_start(&e),
             },
         );
     }
@@ -596,12 +681,12 @@ impl Delegate {
         }
     }
 
-    // Make a system. A small window says how far it is, and `then` hears what became of it.
+    // Make a system, or a version for one. A small window says how far it is, and `then` hears what became of it.
     fn make(
         &self,
         what: &str,
         how: impl FnOnce(&Home, &dyn Fn(u64, u64)) -> Result<(), String> + Send + 'static,
-        then: fn(&Delegate, &Result<(), String>),
+        then: impl FnOnce(&Delegate, Result<(), String>) + Send + 'static,
     ) {
         let mtm = self.mtm();
         let home = self.home().expect("only a person's own system is made");
@@ -622,11 +707,14 @@ impl Delegate {
                 }
             });
             DispatchQueue::main().exec_async(move || {
+                let once = Cell::new(Some((then, made)));
                 let done = RcBlock::new(move || {
                     let mtm = MainThreadMarker::new().expect("the main queue's thread");
                     let (this, window, _) = this.get(mtm);
                     window.close();
-                    then(this, &made);
+                    if let Some((then, made)) = once.take() {
+                        then(this, made);
+                    }
                 });
                 // By the run loop and not in the queue: an alert waits for a person, and the queue
                 // brings nothing, a signal neither, while a block of its own runs.
@@ -640,39 +728,63 @@ impl Delegate {
             .expect("a thread for the making of a system");
     }
 
-    // The system that runs, the one this version of the app would make, and those that are kept.
+    // The system that runs, what it can be changed for, and what can be removed.
     fn fill_system_menu(&self) {
         let Some(home) = self.home() else { return };
         let mtm = self.mtm();
         let menu = &self.ivars().system_menu;
         menu.removeAllItems();
-        let none = NSEventModifierFlags::empty();
-        let (runs, kept) = (home.origin(), home.beside());
+        let Ok(runs) = home.about() else { return };
+        let add = |title: &str, action: Sel, n: u32| {
+            let title = format!("{title}\u{2026}");
+            let it = item(mtm, &title, action, "", NSEventModifierFlags::empty());
+            it.setTag(n as isize);
+            menu.addItem(&it);
+        };
         // It cannot be chosen, only read: it has no action.
         let this = NSMenuItem::new(mtm);
         this.setTitle(&NSString::from_str(&format!("System of {}", told(&runs))));
         menu.addItem(&this);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        let mut all = kept.iter().map(|(_, origin)| origin).chain([&runs]);
-        if Template::in_bundle().is_ok_and(|t| all.all(|origin| origin.sum != t.sum)) {
-            menu.addItem(&item(
-                mtm,
-                "Start With This Version's System\u{2026}",
-                sel!(newSystem:),
-                "",
-                none,
-            ));
+        let (copy, mut others) = (home.before().map(|(n, _)| n), home.beside());
+        others.retain(|(n, _)| Some(*n) != copy);
+        if let (Some(_), Some(when)) = (copy, runs.updated) {
+            let title = format!("Go Back to Before the Update of {}", date(when));
+            add(&title, sel!(backToCopy:), 0);
         }
-        for (n, origin) in &kept {
-            let title = format!("Change to the System of {}\u{2026}", told(origin));
-            let it = item(mtm, &title, sel!(otherSystem:), "", none);
-            it.setTag(*n as isize);
-            menu.addItem(&it);
+        let new = Template::in_bundle();
+        if new.as_ref().is_ok_and(|new| home.is_older_than(new)) {
+            add("Update to This Version's System", sel!(updateSystem:), 0);
+        }
+        for (n, about) in &others {
+            let title = format!("Change to the System of {}", told(about));
+            add(&title, sel!(otherSystem:), *n);
+        }
+        if new.is_ok() {
+            add("Start With an Empty System", sel!(newSystem:), 0);
+        }
+        if copy.is_some() || !others.is_empty() {
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+        }
+        if let Some(n) = copy {
+            let title = format!(
+                "Remove the Copy From Before the Update ({})",
+                size(home.frees(n))
+            );
+            add(&title, sel!(removeSystem:), n);
+        }
+        for (n, about) in &others {
+            let title = format!(
+                "Remove the System of {} ({})",
+                told(about),
+                size(home.frees(*n))
+            );
+            add(&title, sel!(removeSystem:), *n);
         }
     }
 
-    // Whether the person may be asked about another system now: the machine runs or has stopped, and no
-    // other question is up but the one about that.
+    // Whether the person may be asked about their systems now: the machine runs or has stopped, and no other
+    // question is up but the one about that.
     fn may_change(&self) -> bool {
         let iv = self.ivars();
         let Some(window) = self.open_window().filter(|_| iv.loading.borrow().is_none()) else {
@@ -702,30 +814,59 @@ impl Delegate {
         let (what, why, yes) = match to {
             To::New => {
                 let template = Template::in_bundle();
-                let mb = match template.and_then(|t| home.room(&t).map(|()| t.total)) {
-                    Ok(total) => total.div_ceil(1_000_000),
+                let takes = match template.and_then(|t| home.room(&t).map(|()| home.takes(&t))) {
+                    Ok(0) => String::new(),
+                    Ok(bytes) => format!(" It takes {} of this Mac's disk.", size(bytes)),
                     Err(why) => return self.tell(cannot, &why),
                 };
                 (
-                    "Start with the system of this version?".to_string(),
+                    "Start with an empty system?".to_string(),
                     format!(
-                        "{first}{stays}\n\nThe new system is empty, asks for a name and a passphrase, and takes \
-                         {mb} MB of this Mac's disk. A folder that you share is in both, so files can go \
-                         across through one."
+                        "{first}{stays}\n\nThe new system asks for a name and a passphrase.{takes} A folder that \
+                         you share is in both, so files can go across through one."
                     ),
                     "Start New System",
                 )
             }
             To::Kept(n) => {
                 let kept = home.beside().into_iter().find(|(k, _)| *k == n);
-                let Some((_, origin)) = kept else { return };
+                let Some((_, about)) = kept else { return };
                 if let Err(why) = home.whole(n) {
                     return self.tell(cannot, &why);
                 }
                 (
-                    format!("Change to the system of {}?", told(&origin)),
+                    format!("Change to the system of {}?", told(&about)),
                     format!("{first}{stays}"),
                     "Change",
+                )
+            }
+            To::Back => {
+                let (Some((n, _)), Ok(runs)) = (home.before(), home.about()) else {
+                    return;
+                };
+                if let Err(why) = home.whole(n) {
+                    return self.tell(cannot, &why);
+                }
+                (
+                    format!("Go back to before the update of {}?", date(runs.since())),
+                    format!(
+                        "{first}What has changed in your system since the update is not in it then. The system you \
+                         have now stays on this Mac as it is, and you can change back to it in the System menu."
+                    ),
+                    "Go Back",
+                )
+            }
+            To::Updated => {
+                if let Err(why) = Template::in_bundle().and_then(|t| home.room(&t)) {
+                    return self.tell(cannot, &why);
+                }
+                (
+                    "Update your system to this version's?".to_string(),
+                    format!(
+                        "{first}Your files and settings stay in it. A copy of the system as it is now stays on this \
+                         Mac, and you can go back to it in the System menu."
+                    ),
+                    "Update",
                 )
             }
         };
@@ -735,6 +876,51 @@ impl Delegate {
             (yes, move |this: &Delegate| this.change(to)),
             ("Cancel", Delegate::ask_about_none),
         );
+    }
+
+    // System `n` goes for good, if the person says so.
+    fn offer_to_remove(&self, n: u32) {
+        let Some(home) = self.home().filter(|_| self.may_change()) else {
+            return;
+        };
+        let kept = home.beside().into_iter().find(|(k, _)| *k == n);
+        let Some((_, about)) = kept else { return };
+        let back = format!(
+            "This gives {} back to this Mac's disk.",
+            size(home.frees(n))
+        );
+        let (what, why) = match home.before().is_some_and(|(copy, _)| copy == n) {
+            true => (
+                "Remove the copy from before the update?".to_string(),
+                format!(
+                    "The system you have now stays as it is. You cannot go back to before its update any more.\n\n{back}"
+                ),
+            ),
+            false => (
+                format!("Remove the system of {}?", told(&about)),
+                format!("Everything in it is deleted, and nothing brings it back.\n\n{back}"),
+            ),
+        };
+        self.ask(
+            &what,
+            &why,
+            ("Cancel", Delegate::ask_about_none),
+            ("Remove", move |this: &Delegate| this.remove(n)),
+        );
+    }
+
+    fn remove(&self, n: u32) {
+        let Some(home) = self.home() else { return };
+        match home.remove(n) {
+            Ok(()) => {
+                eprintln!("thylacine-mac: a system that was kept is removed");
+                self.ask_about_none();
+            }
+            Err(why) => {
+                eprintln!("thylacine-mac: a system that was kept is not removed: {why}");
+                self.tell("Thylacine could not remove the system", &why);
+            }
+        }
     }
 
     // Another system, once the guest that runs has shut down.
@@ -756,11 +942,12 @@ impl Delegate {
             timer.invalidate();
         }
         self.take_back();
+        let home = self.home().expect("the systems are in it");
         match to {
-            To::Kept(n) => {
-                let home = self.home().expect("the systems that are kept are in it");
-                self.changed(&home.take(n));
-            }
+            To::Kept(n) => self.changed(home.take(n)),
+            To::Back => self.changed(home.go_back()),
+            // As one that this app has brought since the last start.
+            To::Updated => self.changed(home.accept()),
             To::New => self.make(
                 "Setting up the new system.",
                 |home, told| {
@@ -772,17 +959,18 @@ impl Delegate {
         }
     }
 
-    fn changed(&self, done: &Result<(), String>) {
+    fn changed(&self, done: Result<(), String>) {
         let iv = self.ivars();
-        iv.leaving.set(Leaving::No);
+        let to = iv.leaving.replace(Leaving::No);
         if let Some(window) = iv.window.get() {
             window.setTitle(&NSString::from_str(view::TITLE));
             window.makeKeyAndOrderFront(None);
         }
-        self.fill_system_menu();
         match done {
             Ok(()) => {
-                eprintln!("thylacine-mac: another system starts");
+                if to != Leaving::Changing(To::Updated) {
+                    eprintln!("thylacine-mac: another system starts");
+                }
                 self.restart();
             }
             Err(why) => {
@@ -920,7 +1108,10 @@ impl Delegate {
             }
             if self.home().is_some() {
                 let top = NSMenuItem::new(mtm);
-                top.setSubmenu(Some(&self.ivars().system_menu));
+                self.fill_system_menu();
+                let menu = &self.ivars().system_menu;
+                menu.setDelegate(Some(ProtocolObject::from_ref(self)));
+                top.setSubmenu(Some(menu));
                 bar.insertItem_atIndex(&top, bar.numberOfItems() - 1);
             }
             bar
@@ -967,21 +1158,52 @@ impl Delegate {
             && (iv.opts.exit_after.is_none() || !iv.answers.borrow().is_empty())
     }
 
-    // A display of the machine to show, which is started if it is this app's.
-    fn display(&self) -> Result<Display, String> {
-        match &self.ivars().source {
+    // The machine starts, if it is this app's, and `then` hears of its display. What this app has that is newer than
+    // the person's system goes into that first, unless a machine waits that was put away: with another version it
+    // could not go on.
+    fn go(&self, then: Shows) {
+        self.ivars().not_updated.take();
+        let started = match &self.ivars().source {
             Source::Attach(path) => {
                 display::connect(Qemu::At(path.clone())).map_err(|e| e.to_string())
             }
-            Source::Boot(boot) => self.start(boot),
             Source::Refused(why) => Err(why.clone()),
-        }
+            Source::Boot(boot) => match self.ready(boot) {
+                Ok(ready) => match boot.due().filter(|_| ready.waiting.is_none()) {
+                    Some(new) => return self.update(new, then),
+                    None => self.start(boot, ready),
+                },
+                Err(why) => Err(why),
+            },
+        };
+        then(self, started)
     }
 
-    fn start(&self, boot: &Boot) -> Result<Display, String> {
-        let iv = self.ivars();
-        let number = iv.starts.get() + 1;
-        iv.starts.set(number);
+    // This app's version goes into the person's system, which starts with it, or as it was if that does not work.
+    fn update(&self, new: Template, then: Shows) {
+        eprintln!("thylacine-mac: the system is brought up to date");
+        self.make(
+            "Updating Thylacine on this Mac.",
+            move |home, told| home.update(&new, told),
+            move |this, made| {
+                let Source::Boot(boot) = &this.ivars().source else {
+                    return;
+                };
+                if let Err(why) = &made {
+                    eprintln!("thylacine-mac: the system keeps the version it has: {why}");
+                    this.ivars().not_updated.replace(Some(why.clone()));
+                }
+                let started = this.ready(boot).and_then(|ready| this.start(boot, ready));
+                let started = started.map_err(|e| match made {
+                    Ok(()) => e,
+                    Err(why) => format!("{e}\n\nThe update did not work either: {why}"),
+                });
+                then(this, started)
+            },
+        );
+    }
+
+    fn ready(&self, boot: &Boot) -> Result<Ready, String> {
         // Before the helper runs: an app that is brought up to date meanwhile has another one.
         let mut build = boot.place().map(|_| helper::build());
         let waiting = match (boot.place(), &mut build) {
@@ -991,7 +1213,22 @@ impl Delegate {
         if let Some(Err(why)) = &build {
             eprintln!("thylacine-mac: which helper this is: {why}");
         }
-        let machine = boot.machine();
+        Ok(Ready { waiting, build })
+    }
+
+    fn start(&self, boot: &Boot, ready: Ready) -> Result<Display, String> {
+        let iv = self.ivars();
+        let number = iv.starts.get() + 1;
+        iv.starts.set(number);
+        let Ready { waiting, build } = ready;
+        if let Some(home) = &boot.home {
+            if waiting.is_none() && self.goes_back(home)? {
+                home.go_back()?;
+                eprintln!("thylacine-mac: another system starts");
+            }
+            home.starts()?;
+        }
+        let machine = boot.machine()?;
         let system = machine.guest.system.as_deref().map(Mark::of).transpose();
         let system = system.map_err(|e| format!("the disk with the system's files: {e}"))?;
         let mut argv = machine.argv();
@@ -1004,16 +1241,26 @@ impl Delegate {
         let (monitor, its_monitor) = pair()?;
         let (console, its_console) = pair()?;
         let (said, its_words) = pair()?;
+        let this = Arc::new(MainThreadBound::new(self.retain(), self.mtm()));
         let logs = boot.logs.get_or_init(|| Logs::open(&boot.log_dir));
-        let keep = |name: &str, source: UnixStream| {
-            Record::keep(name, source, &logs.path(name))
+        let keep = |name: &str, source: UnixStream, hears: Box<dyn FnMut(&[u8]) + Send>| {
+            Record::keep(name, source, &logs.path(name), hears)
                 .map_err(|e| format!("a reader for the {name}: {e}"))
         };
+        let (that, mut asks) = (this.clone(), asks::Listener::default());
+        let offers = move |said: &[u8]| {
+            if asks.hears(said) {
+                let this = that.clone();
+                DispatchQueue::main().exec_async(move || {
+                    let mtm = MainThreadMarker::new().expect("the main queue's thread");
+                    this.get(mtm).asks_for_a_name(number);
+                });
+            }
+        };
         // The console's is read for as long as the machine runs, whoever looks at it.
-        let guests = keep("console", console)?;
-        let said = keep("machine", said)?;
+        let guests = keep("console", console, Box::new(offers))?;
+        let said = keep("machine", said, Box::new(|_| ()))?;
 
-        let this = Arc::new(MainThreadBound::new(self.retain(), self.mtm()));
         let surfaces = Arc::new(Surfaces::default());
         let that = this.clone();
         let paused = Box::new(move |why: &str| {
@@ -1098,7 +1345,10 @@ impl Delegate {
                 }
                 Err(e) => Err(No::Now(e.to_string())),
             };
-            let could_start = now.is_ok_and(|now| place.could_start(&now));
+            let could_start = match &now {
+                Ok(now) => place.could_start(now),
+                Err(_) => helper.is_ok() && boot.mends(),
+            };
             match found {
                 Ok(it) => return Ok(Some(it)),
                 Err(No::Never(why)) => self.throw_away(place, Some(&why))?,
@@ -1121,7 +1371,6 @@ impl Delegate {
                 "What was saved when the window was closed cannot be read now: {why}"
             ));
         }
-        self.appear();
         let what = "Thylacine cannot go on from where it was now";
         let then = match could_start {
             true => {
@@ -1130,15 +1379,52 @@ impl Delegate {
             }
             false => "Without that, Thylacine cannot start from the beginning either.",
         };
-        let alert = alert(
-            self.mtm(),
-            what,
-            &format!(
-                "It was saved as it was when you closed its window, and it cannot be read now: {why}.\n\n\
-                 It stays saved if you try again or quit. {then}"
-            ),
+        let why = format!(
+            "It was saved as it was when you closed its window, and it cannot be read now: {why}.\n\n\
+             It stays saved if you try again or quit. {then}"
         );
         let ways = &["Try Again", "Quit", "Start From the Beginning"][..2 + could_start as usize];
+        match self.ask_first(what, &why, ways) {
+            0 => Ok(false),
+            2 => Ok(true),
+            _ => Err(self.quits()),
+        }
+    }
+
+    // No machine has asked for a name since the system was updated, and one has started. Whether the person goes
+    // back to the system from before that.
+    fn goes_back(&self, home: &Home) -> Result<bool, String> {
+        // One that does not say what it is does not start, and why is told then.
+        let Ok(about) = home.about() else {
+            return Ok(false);
+        };
+        let (Offered::No, Some(when), Some(_)) = (about.offered, about.updated, home.before())
+        else {
+            return Ok(false);
+        };
+        eprintln!("thylacine-mac: the system has not asked for a name since it was updated");
+        if !self.has_a_person() {
+            return Ok(false);
+        }
+        let why = format!(
+            "It was updated on {}, and has not come so far since that it asks for a name. A copy of your system \
+             from before the update is on this Mac.\n\n\
+             If you go back, the updated system stays on this Mac too, with what has changed in it.",
+            date(when)
+        );
+        let ways = &["Go Back", "Try Again", "Quit"];
+        match self.ask_first("Thylacine has not started since its update", &why, ways) {
+            0 => Ok(true),
+            1 => Ok(false),
+            _ => Err(self.quits()),
+        }
+    }
+
+    // A question before there is a machine, and perhaps a window. Nothing goes on until it is answered. Which of
+    // the ways it is; any other number is a Quit that came from elsewhere.
+    fn ask_first(&self, what: &str, why: &str, ways: &[&str]) -> isize {
+        self.appear();
+        let alert = alert(self.mtm(), what, why);
         for title in ways {
             alert.addButtonWithTitle(&NSString::from_str(title));
         }
@@ -1149,14 +1435,13 @@ impl Delegate {
         if let Some(title) = self.ivars().answers.borrow_mut().pop_front() {
             press(&alert, &title);
         }
-        match alert.runModal() - NSAlertFirstButtonReturn {
-            0 => Ok(false),
-            2 => Ok(true),
-            _ => {
-                self.quit();
-                Err("Thylacine was told to quit.".into())
-            }
-        }
+        alert.runModal() - NSAlertFirstButtonReturn
+    }
+
+    // Its Quit, and what is said of a machine that does not start for it.
+    fn quits(&self) -> String {
+        self.quit();
+        "Thylacine was told to quit.".into()
     }
 
     // `why` is told the person once the guest runs, in this run of the app or the next.
@@ -1177,6 +1462,7 @@ impl Delegate {
         let (Some(view), Source::Boot(boot)) = (iv.view.get(), &iv.source) else {
             return;
         };
+        self.name_window();
         if let Some((loading, way)) = iv.waiting.take() {
             iv.loading.replace(Some(loading));
             eprintln!("thylacine-mac: the machine that was put away is read");
@@ -1194,18 +1480,54 @@ impl Delegate {
         };
         iv.line.take();
         view.run_machine(free);
-        let Some(place) = boot.place() else { return };
-        place.forget_old_keys();
-        if let (true, Some(why)) = (self.has_a_person(), iv.anew.take()) {
+        if let Some(place) = boot.place() {
+            place.forget_old_keys();
+            if let (true, Some(why)) = (self.has_a_person(), iv.anew.take()) {
+                self.tell(
+                    "Thylacine started from the beginning",
+                    &format!(
+                        "It was saved as it was when you closed its window, and could not go on from there: {why}.\n\n\
+                         Your files are there as they were last written to the disk. What was open and not saved is lost."
+                    ),
+                );
+                return place.told();
+            }
+        }
+        if let Some(why) = iv.not_updated.take() {
             self.tell(
-                "Thylacine started from the beginning",
+                "Thylacine could not update your system",
                 &format!(
-                    "It was saved as it was when you closed its window, and could not go on from there: {why}.\n\n\
-                     Your files are there as they were last written to the disk. What was open and not saved is lost."
+                    "{why}\n\nThe system starts with the version it had. The next time it starts, the update is tried \
+                     again."
                 ),
             );
-            place.told();
         }
+    }
+
+    // While a version that was just put into the system has not asked for a name yet, the window's title says so.
+    fn name_window(&self) {
+        let Some(window) = self.ivars().window.get() else {
+            return;
+        };
+        let about = self.home().and_then(|home| home.about().ok());
+        let new = about.is_some_and(|a| a.updated.is_some() && a.offered != Offered::Yes);
+        let titles = [view::TITLE, view::UPDATED_TITLE];
+        // One that says something else stays.
+        if titles.contains(&&*window.title().to_string()) {
+            window.setTitle(&NSString::from_str(titles[new as usize]));
+        }
+    }
+
+    // The guest of that machine asks a person for something: the version it started with is a good one.
+    fn asks_for_a_name(&self, number: u64) {
+        let Some(home) = self.home().filter(|_| self.number() == Some(number)) else {
+            return;
+        };
+        eprintln!("thylacine-mac: the guest asks for a name");
+        if let Err(why) = home.has_offered() {
+            eprintln!("thylacine-mac: that it does is not written down: {why}");
+        }
+        self.name_window();
     }
 
     // What is said on the input's thread of the memory of the machine that is there now, on this one.
@@ -2085,24 +2407,21 @@ impl Delegate {
     }
 
     fn start_again(&self) {
-        let (Some(view), Source::Boot(boot)) = (self.ivars().view.get(), &self.ivars().source)
-        else {
-            return;
-        };
-        match self.start(boot) {
-            Ok(display) => {
+        self.go(|this, started| match (started, this.ivars().view.get()) {
+            (_, None) => {}
+            (Ok(display), Some(view)) => {
                 view.show(display);
-                self.begin();
+                this.begin();
             }
-            Err(e) => {
+            (Err(e), _) => {
                 // Asked again once the sheet that was just answered has gone.
-                let this = MainThreadBound::new(self.retain(), self.mtm());
+                let this = MainThreadBound::new(this.retain(), this.mtm());
                 DispatchQueue::main().exec_async(move || {
                     let mtm = MainThreadMarker::new().expect("the main queue's thread");
                     this.get(mtm).stopped(&e);
                 });
             }
-        }
+        });
     }
 
     // What this app put in the temporary directory goes with it.
@@ -2127,18 +2446,31 @@ impl Delegate {
     }
 }
 
-// When a system was made and by which version, as a person reads it.
-fn told(origin: &Origin) -> String {
-    let since = origin.made.duration_since(SystemTime::UNIX_EPOCH);
-    let date = NSDate::dateWithTimeIntervalSince1970(since.unwrap_or_default().as_secs_f64());
-    let date = NSDateFormatter::localizedStringFromDate_dateStyle_timeStyle(
-        &date,
+// A moment, in seconds since 1970, as a person reads it.
+fn date(when: u64) -> String {
+    NSDateFormatter::localizedStringFromDate_dateStyle_timeStyle(
+        &NSDate::dateWithTimeIntervalSince1970(when as f64),
         NSDateFormatterStyle::MediumStyle,
         NSDateFormatterStyle::ShortStyle,
-    );
-    match origin.app.as_str() {
-        "" => date.to_string(),
-        app => format!("{date} (version {app})"),
+    )
+    .to_string()
+}
+
+// When a system was made, and which version it has since when: of two that were one before an update the first is
+// the same.
+fn told(about: &About) -> String {
+    let (made, app) = (date(about.made), &about.app);
+    match about.updated {
+        Some(when) => format!("{made} (version {app} since {})", date(when)),
+        None => format!("{made} (version {app})"),
+    }
+}
+
+// So much room on a disk, counted as macOS does.
+fn size(bytes: u64) -> String {
+    match bytes.div_ceil(1_000_000) {
+        mb @ 0..1000 => format!("{mb} MB"),
+        mb => format!("{}.{} GB", mb / 1000, mb % 1000 / 100),
     }
 }
 
@@ -2262,7 +2594,7 @@ fn number(option: &str, given: Option<&String>, of: std::ops::RangeInclusive<u32
 fn item(
     mtm: MainThreadMarker,
     title: &str,
-    action: objc2::runtime::Sel,
+    action: Sel,
     key: &str,
     mods: NSEventModifierFlags,
 ) -> Retained<NSMenuItem> {
@@ -2572,14 +2904,10 @@ fn main() {
     let mut guest = if let Some(dir) = boot {
         Some((Guest::of_build(&dir).unwrap_or_else(|e| fail(e)), None))
     } else if home.is_some() || (qmp.is_none() && mac_line.is_none()) {
-        match install::own(home) {
-            Ok((home, template)) => {
-                let system = home.system();
-                // One that is still to be made will have every file.
-                let guest = match &template {
-                    Some(_) => Guest::in_dir(&system),
-                    None => Guest::as_it_is(&system),
-                };
+        let own = systems::own(home)
+            .and_then(|(home, template)| Ok((home.guest(template.as_ref())?, home, template)));
+        match own {
+            Ok((guest, home, template)) => {
                 first_run = template;
                 Some((guest, Some(Arc::new(home))))
             }
@@ -2765,6 +3093,7 @@ fn main() {
             loading: RefCell::new(None),
             anew: RefCell::new(None),
             failed: RefCell::new(None),
+            not_updated: RefCell::new(None),
             pressed: Cell::new(0),
             looks: RefCell::new(None),
             no_machine: RefCell::new(("", String::new())),
@@ -2785,29 +3114,32 @@ mod tests {
     use super::*;
     use std::io::ErrorKind;
 
-    // The one from before the system's files had a disk of their own has them in its pool, and does not start with a
-    // disk that is not there.
+    // Each has a disk of its own, and names the version that it starts with: a machine that was put away with one
+    // does not go on with the other.
     #[test]
-    fn each_of_a_persons_systems_starts_with_the_disks_that_it_has() {
+    fn each_of_a_persons_systems_starts_with_its_disk_and_its_version() {
         let dir = std::env::temp_dir().join(format!("thylacine-boot-{}", std::process::id()));
-        for (system, files) in [
-            (dir.join("system"), &["pool.img"][..]),
-            (dir.join("system.1"), &["pool.img", "system.img"]),
-        ] {
-            for file in ["kernel/thylacine.bin", "ramfs.cpio", "disk.img"] {
-                std::fs::create_dir_all(system.join(file).parent().unwrap()).unwrap();
-                std::fs::write(system.join(file), "x").unwrap();
+        let write = |file: PathBuf, what: &str| {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, what).unwrap();
+        };
+        for (system, version) in [("system", "a"), ("system.1", "b")] {
+            let (system, sum) = (dir.join(system), version.repeat(64));
+            let version = dir.join("versions").join(&sum[..16]);
+            for file in ["kernel/thylacine.bin", "ramfs.cpio", "made-from"] {
+                write(version.join(file), "x");
             }
-            std::fs::create_dir(system.join("fixtures")).unwrap();
-            for file in files {
-                std::fs::write(system.join("fixtures").join(file), "x").unwrap();
-            }
+            write(version.join("fixtures/system.img"), &sum);
+            write(system.join("pool.img"), "x");
+            write(system.join("pool.key"), "x");
+            let page = format!("thylacine system 1\nversion {sum}\nbuild 1\noffered yes\nmade 1\n");
+            write(system.join("version"), &page);
         }
-        let (home, to_make) = install::own(Some(dir.clone())).unwrap();
+        let (home, to_make) = systems::own(Some(dir.clone())).unwrap();
         assert!(to_make.is_none());
         let boot = Boot {
             machine: Machine {
-                guest: Guest::in_dir(&home.system()),
+                guest: home.guest(None).unwrap(),
                 cpus: 4,
                 memory_mib: 2048,
                 sound: false,
@@ -2822,21 +3154,72 @@ mod tests {
             keys: None,
         };
         let seen = || {
-            let words = boot.machine().argv().join(" ");
-            let belongs = boot.belongs("helper").unwrap();
-            let said =
-                ["system.img", "thylacine.system-disk=", "pool.img"].map(|w| words.contains(w));
-            (said, belongs.system.is_some())
+            let words = boot.machine().unwrap().argv().join(" ");
+            let said = [
+                "system/pool.img",
+                "thylacine.system-disk=",
+                "aaaaaaaaaaaaaaaa/fixtures/system.img",
+                "bbbbbbbbbbbbbbbb/fixtures/system.img",
+                "disk.img",
+            ];
+            (
+                said.map(|w| words.contains(w)),
+                boot.belongs("helper").unwrap(),
+            )
         };
-        let before = seen();
+        let (before, first) = seen();
         boot.home.as_ref().unwrap().take(1).unwrap();
-        let after = seen();
+        let (after, second) = seen();
         boot.home.as_ref().unwrap().take(1).unwrap();
         let back = seen();
+        // What is not there any more is no other machine.
+        std::fs::remove_file(dir.join("system/pool.img")).unwrap();
+        let gone = boot.belongs("helper").unwrap_err();
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(before, ([false, false, true], false));
-        assert_eq!(after, ([true, true, true], true));
-        assert_eq!(back, before);
+        assert_eq!(before, [true, true, true, false, false]);
+        assert_eq!(after, [true, true, false, true, false]);
+        assert_eq!(back, (before, first.clone()));
+        assert!(first.system.is_some() && first.disk.is_none());
+        assert_ne!(first.system, second.system);
+        assert!(gone.contains("system/pool.img: "), "{gone}");
+    }
+
+    #[test]
+    fn room_on_a_disk_as_a_person_reads_it() {
+        for (bytes, reads) in [
+            (0, "0 MB"),
+            (1, "1 MB"),
+            (999_000_000, "999 MB"),
+            (999_000_001, "1.0 GB"),
+            (12_345_678_901, "12.3 GB"),
+        ] {
+            assert_eq!(size(bytes), reads);
+        }
+    }
+
+    // Two that were one before an update are told apart.
+    #[test]
+    fn a_system_by_its_day_and_its_version() {
+        let page = "thylacine system 1\nversion %\nbuild 1\napp 0.1\nmade 1000000000\n";
+        let about = |more: &str| {
+            let dir = std::env::temp_dir().join(format!("thylacine-told-{}", std::process::id()));
+            std::fs::create_dir_all(dir.join("system")).unwrap();
+            let page = page.replace('%', &"a".repeat(64)) + more;
+            std::fs::write(dir.join("system/version"), page).unwrap();
+            let about = systems::own(Some(dir.clone())).unwrap().0.about().unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            told(&about)
+        };
+        let (was, is) = (about(""), about("updated 1100000000\n"));
+        assert!(
+            was.contains("2001") && was.ends_with("(version 0.1)"),
+            "{was}"
+        );
+        assert!(
+            is.contains("2001") && is.contains("(version 0.1 since "),
+            "{is}"
+        );
+        assert!(is.contains("2004"), "{is}");
     }
 
     #[test]
@@ -2885,7 +3268,7 @@ mod tests {
             assert_eq!(quit.then(), Then::Ends);
         }
         assert_eq!(Leaving::Over.then(), Then::Ends);
-        for to in [To::New, To::Kept(3)] {
+        for to in [To::New, To::Kept(3), To::Back, To::Updated] {
             assert_eq!(Leaving::Changing(to).then(), Then::Changes(to));
         }
         for stays in [Leaving::No, Leaving::Saving { quit: false }] {

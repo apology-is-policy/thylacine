@@ -502,3 +502,13 @@ fn a_passphrase_is_counted_in_characters() {
         .contains("too short"));
     assert!(passphrase_fault(b"1234567\x7f8").unwrap().contains("arrow"));
 }
+
+/// The Mac app takes a new version of the system for a good one when it reads one of them.
+#[test]
+fn the_app_knows_when_a_person_is_asked() {
+    let app = include_str!("../../../macrunner/app/src/asks.rs");
+    for line in [LOGIN_ASKS, FOUNDING_ASKS] {
+        let words = line.strip_suffix('\n').expect("a line of its own");
+        assert!(app.contains(&format!("    \"{words}\",\n")), "{words}");
+    }
+}

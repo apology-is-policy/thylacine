@@ -119,8 +119,8 @@ make its system beside the one that is there; see A Mac's Folders and Clipboard.
 ### How a system without an owner is recognised
 
 `corvus`, the service that keeps the accounts and their keys, looks for the file
-`/var/lib/corvus/unfounded` when it starts. The image contains it in place of the
-files that describe the accounts. While the file is there, `corvus` refuses every
+`/var/lib/corvus/unfounded` when it starts. The first process makes it when it finds
+a disk with nothing on it, as a new system's is. While the file is there, `corvus` refuses every
 request except the one that creates the first user, so nobody can log in and no
 service can create an account. The first process looks for the same file each time
 it is about to offer a login, and starts `founding` in the login's place if it

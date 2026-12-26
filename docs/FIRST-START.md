@@ -22,8 +22,8 @@ spot (INSTALLER.md section 4, the live shape) is not part of this.
 
 ## 2. A system without an owner
 
-`/var/lib/corvus/unfounded` says that the system has no owner. The build puts it there instead of the
-two identity files. Its being there is the whole test. A system that has neither the mark nor an
+`/var/lib/corvus/unfounded` says that the system has no owner. `joey` puts it there at the first start,
+into a pool that has nothing in it (SYSTEM-DISK-DESIGN.md 7.2). Its being there is the whole test. A system that has neither the mark nor an
 identity is damaged, and `corvus` refuses to start on it, as it always did: a lost file must not turn
 a founded system into one that takes the next comer for its owner. It refuses too when it cannot
 tell whether the mark is there (CORVUS-DESIGN.md 16.5: only a name that is not there is absent).
@@ -132,7 +132,7 @@ whose console is the serial line the phrase is shown on it, because there is no 
 
 ## 5. The build
 
-`FIRST_START=y` makes such an image: the mark in place of the identity files, no accounts, no recovery
+`FIRST_START=y` makes such an image: a pool with nothing in it, which `joey` fills, no accounts, no recovery
 phrase in `joey` and none in the build's log. It is refused together with anything that is not for
 people (`BC_NOT_FOR_PEOPLE` in `tools/build-config.sh`): the accounts with public passwords, the tests,
 the development levers and private interfaces, a console renderer that leaves the serial line on,
