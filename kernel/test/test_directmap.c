@@ -129,7 +129,7 @@ void test_directmap_vmalloc_mmio_smoke(void) {
 
 void test_directmap_stays_in_blocks(void) {
     // Nothing writes a direct-map leaf at runtime, so the buddy zone keeps the
-    // blocks build_page_tables gave it. Only the image's 8 MiB, four L3 tables that
+    // blocks build_page_tables gave it. Only the kernel's window, whose L3 tables
     // carry the image's own permissions, is page-mapped. Anything else would be
     // table memory and TLB reach spent for nothing.
     paddr_t base = 0, end = 0;
@@ -146,7 +146,7 @@ void test_directmap_stays_in_blocks(void) {
         if (mmu_directmap_is_pagemapped(pa)) paged++;
     }
     TEST_ASSERT(checked > 0, "the sweep checked no blocks");
-    TEST_ASSERT(paged <= 4u, "a block of the buddy zone outside the image is page-mapped");
+    TEST_ASSERT(paged <= (1ull << KASLR_ALIGN_BITS) / TWO_MIB, "a block of the buddy zone outside the image is page-mapped");
 
     // The query can say no: a sub-1-GiB PA is outside the direct map.
     TEST_ASSERT(!mmu_directmap_is_pagemapped(0x10000000ull),
@@ -155,6 +155,7 @@ void test_directmap_stays_in_blocks(void) {
     // And it can say yes, where the image sits inside the direct map's reach.
     paddr_t image = kaslr_kernel_pa_start();
     if ((image >> 30) >= 1u && (image >> 30) <= 8u)
-        TEST_ASSERT(mmu_directmap_is_pagemapped(image),
-            "the image's own 2 MiB is page-mapped");
+        for (u64 at = 0; at < (1ull << KASLR_ALIGN_BITS); at += TWO_MIB)
+            TEST_ASSERT(mmu_directmap_is_pagemapped((image & ~(TWO_MIB - 1)) + at),
+                "the kernel's window is page-mapped from end to end");
 }

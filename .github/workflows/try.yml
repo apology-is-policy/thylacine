@@ -1,0 +1,26 @@
+# THROWAWAY: not to land. Runs one model's check script with TLC.
+name: aux-spec
+on:
+  push:
+    branches: ['try/aux-spec**']
+permissions:
+  contents: read
+jobs:
+  tlc:
+    name: tlc-${{ matrix.tlc }}
+    strategy:
+      fail-fast: false
+      matrix:
+        tlc: [v1.7.4, v1.8.0]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: jar
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/tla2tools.jar" https://github.com/tlaplus/tlaplus/releases/download/${{ matrix.tlc }}/tla2tools.jar
+          sha256sum "$RUNNER_TEMP/tla2tools.jar"; java -version 2>&1 | head -n 1; nproc; free -m | sed -n 2p
+      - name: check
+        run: |
+          set +e; export TLA_JAR=$RUNNER_TEMP/tla2tools.jar KEEP=$PWD/logs; mkdir -p logs
+          sh specs/check-tail-order.sh; a=$?; sh specs/check-pty.sh; b=$?; echo "tail_order $a pty $b"; exit $((a + b))
