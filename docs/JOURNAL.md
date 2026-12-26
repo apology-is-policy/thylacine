@@ -23,6 +23,20 @@ needed the operator.
 
 ---
 
+## 2026-12-26 (corona, 00:58Z-01:10Z): the merge boots, and a missing block is a reason to reclaim
+
+Branch corona/relief, on 7f1cae7b2. Opus 5.6.
+
+**The merge of main 47cb9c2b8 passes its whole suite on its first boot:** 3126 of 3126 (KVM on the Pi, 4 CPUs, one boot), `account.own_a_session_and_what_it_caches` among them. Four faults planted in what the merge decided are red by that test: a session that asks no limit, a cache on its reader's account, tables on the root's, tables on the attacher's when a program made them grow. The files that git merged by itself and both sides had changed are read (syscall.c, vma.c, loom.c, proc.c, dev9p.c, devproc.c, sched.c, main.c, joey.c, aurora, halcyon, libutopia, libthyla-rs, libtapestry). Nothing to cure in them.
+
+**S29-540 (b), S29-541.** The pool counts pages and the buddy gives blocks. A charge that landed and found no block was refused while idle images and sessions' caches held the memory; the reclaim steps ran for a full pool alone. A user's block and device memory run them for a missing block too now, 2 MiB at a time (`alloc_pages_reclaiming`). The count of free pages includes what the CPUs keep parked, so `/ctl/memory` no longer loses 16 MiB when one CPU refills. Main's `mag_alloc_last` had come in with the merge; my own drain for the same purpose was never landed and is dropped.
+
+**Two instruments that showed nothing.** The race model's new leg, the count without its lock, drew no report: the model threw the sum away and the compiler dropped the reads. It keeps the sum now, and the leg is red. And a fault that I expected to pass did pass: `reclaim &&` before the new call was a guard that nothing needed, since a cache's page is asked for with `KP_NOWAIT` in any case. It is gone.
+
+**tile-follow is no result, as ls-logout was none.** It said that prowl does not fill a taller tile. The image's prowl is of the old base tree, without c31af1d8c; my list of programs to build was kept by hand and lacked it. About 70 native programs of the archive were as old. The whole workspace is built now, and the archive is compared with it. pty-4 passes with KVM, on the kernel before the merge.
+
+**Evidence.** Suite 3128 of 3128 on the tree of this commit. Faults red by their tests: 8 in the allocator, 4 in the accounts. Race model: 2 clean legs, 5 that must race, 3 that must refuse. **Not green:** thylacine-main's stack check says 17296 of 16384 bytes for a phenotype's mkdir over a union. Main has that chain today; the cure and the check are both on their branch (fcf5c2cdd, 0eb7f7ab9) and not on main yet. Not run: a whole boot of the merge.
+
 ## 2026-12-26 (corona, 00:45Z-00:54Z): main's 9P sessions meet accounts that have limits
 
 Merge of main 47cb9c2b8 into corona/relief (1c1bebc21; merge base 61d743b26). Opus 5.6. 24 files conflicted. NOT BOOTED when this was written.

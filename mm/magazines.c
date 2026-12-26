@@ -187,6 +187,18 @@ void magazines_drain_all(void) {
     }
 }
 
+u64 magazines_held_pages(void) {
+    u64 pages = 0;
+    for (u32 cpu = 0; cpu < NCPUS; cpu++) {
+        struct percpu_data *pc = &g_percpu[cpu];
+        irq_state_t s = spin_lock_irqsave(&pc->lock);
+        for (int idx = 0; idx < NUM_MAG_ORDERS; idx++)
+            pages += (u64)(unsigned)pc->mags[idx].count << mag_idx_to_order(idx);
+        spin_unlock_irqrestore(&pc->lock, s);
+    }
+    return pages;
+}
+
 struct page *mag_alloc_last(unsigned order) {
     __atomic_fetch_add(&g_mag_short, 1u, __ATOMIC_RELAXED);
     magazines_drain_all();

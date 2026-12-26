@@ -27,7 +27,7 @@ bool phys_init(void);
 #define DIRECTMAP_USABLE_RAM_MAX (8ull << 30)   // what the direct map reaches: 8 GiB
 
 u64 phys_total_pages(void);     // total pages in the zone
-u64 phys_free_pages(void);      // free pages in the buddy, all orders; per-CPU magazines hold more
+u64 phys_free_pages(void);      // free pages, the buddy's and what the CPUs keep in stock
 u64 phys_reserved_pages(void);  // total - free, computed at init
 
 // True iff `pa` lies in the zone: the RAM the buddy allocator manages,
@@ -114,7 +114,8 @@ u32  capacity_reserve_pages(void);  // the TCB reserve
 
 // A user allocation: charged to the pool (refused past it unless `exempt`),
 // then allocated like alloc_pages, then tagged PG_USER so free_pages returns
-// the charge. NULL, with nothing charged, when the pool or the buddy refuses.
+// the charge. NULL, with nothing charged, when the pool or the buddy refuses. A
+// buddy without such a block reclaims like a full pool (alloc_pages_reclaiming).
 struct page *alloc_user_pages(unsigned order, unsigned flags, bool exempt);
 // The same with the account named: alloc_user_pages charges the caller's own.
 struct MemoryAccount;
@@ -150,7 +151,7 @@ void capacity_uncharge(u32 npages);
 // then the Larder larder_reclaim. Runs in
 // the allocating context, under whatever that holds (as->lock for a fault or
 // an attach): the function must take no lock an allocator's caller can hold,
-// and must allocate nothing.
+// and must allocate nothing. alloc_pages_reclaiming runs the same steps.
 typedef u32 (*capacity_reclaim_fn)(u32 npages);
 void capacity_set_reclaim(capacity_reclaim_fn fn);   // one step more; at boot, before the first Proc
 
@@ -172,6 +173,10 @@ u64 phys_block_pages_for_test(u32 flag);
 
 // Public allocation API per ARCHITECTURE.md §6.3.
 struct page *alloc_pages(unsigned order, unsigned flags);
+// The same, but idle memory is reclaimed, 2 MiB at a time, until there is such a
+// block or nothing idle is left. Charges nothing. Same calling context as
+// alloc_user_pages; with KP_NOWAIT it is alloc_pages.
+struct page *alloc_pages_reclaiming(unsigned order, unsigned flags);
 void free_pages(struct page *p, unsigned order);
 
 void *kpage_alloc(unsigned flags);   // single 4 KiB page; returns PA-as-void*

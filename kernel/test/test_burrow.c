@@ -500,19 +500,14 @@ void test_vmo_file_map_unmap_lifecycle(void) {
 
 void test_vmo_file_resident_pages_freed(void) {
     // burrow_free_internal's FILE arm frees every resident demand-paged page
-    // and skips the sparse NULL slots. Order-0 pages are per-CPU-magazine-
-    // managed (mm/magazines.h MAGAZINE_SIZE=16), and free_pages routes them
-    // through mag_free WITHOUT touching the buddy zone — so phys_free_pages
-    // (the buddy-zone counter) does NOT move across one balanced create/free
-    // cycle. To witness "no leak" reliably, run MANY balanced cycles: a
-    // free-path leak drains PAGES_PER pages/cycle past the small bounded
-    // magazine into a monotonic phys_free_pages decline; a correct free keeps
-    // the count within the magazine's slop (<= MAGAZINE_SIZE * ncpus).
+    // and skips the sparse NULL slots. Other CPUs take and give single pages
+    // meanwhile, so one balanced cycle shows nothing: run MANY. A free-path leak
+    // is PAGES_PER pages a cycle, far past what the peers' moves come to.
     snap_counters();
     u64 spoor_freed_before = spoor_total_freed();
-    const int ITERS     = 256;     // 256 * 4 = 1024 page-frees — a leak signal far past any magazine
+    const int ITERS     = 256;     // 256 * 4 = 1024 page-frees — a leak signal far past the slop
     const int PAGES_PER = 4;       // install every slot each cycle (also covers sparse-skip = none NULL)
-    const u64 SLOP      = 256;     // > MAGAZINE_SIZE(16) * max ncpus(8) = 128, << 1024
+    const u64 SLOP      = 256;     // what the peers may hold meanwhile, << 1024
 
     u64 free_before = phys_free_pages();
 
@@ -533,7 +528,7 @@ void test_vmo_file_resident_pages_freed(void) {
         "every adopted Spoor clunked across the cycles");
 
     // A leak of ITERS*PAGES_PER (1024) pages would crater phys_free_pages well
-    // past the magazine slop; a correct balanced free keeps it ~flat.
+    // past the slop; a correct balanced free keeps it ~flat.
     u64 free_after = phys_free_pages();
     TEST_ASSERT(free_after + SLOP >= free_before,
         "resident pages must not leak across many create/install/free cycles");

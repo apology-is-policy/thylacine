@@ -43,6 +43,11 @@ table lists it as a trigger surface in its own right.
   `dsb ish` (F5) so a second CPU mapping the same PA through a
   different VA sees zeroes. `KP_DMA`/`KP_COMPLETE` are
   accepted no-ops.
+- `alloc_pages_reclaiming(order, flags)` is the same for a caller that may have
+  others' idle memory taken for it: when there is no such block the reclaim steps
+  run, 512 pages asked at a time, until there is one or they have nothing left. It
+  charges nothing. An order past `MAX_ORDER` and `KP_NOWAIT` reclaim nothing. A
+  user's block (`user_block`, not exempt) and `dma_create_body` allocate by it.
 - `free_pages(p, order)` — magazine first (`mag_free` returns false
   for non-magazine orders), buddy fallback. NULL is a no-op. A `PG_USER`
   page returns its user-pool charge here first (B-1a'; below).
@@ -164,8 +169,18 @@ spinlock) and a cached open's snapshot, and the bounce buffer of a read or write
 shortened ([[sub-kernel-syscall-dispatch]]). One on a hypha may not, so its buffer is worth the
 last try: there a refusal is the program's `ENOMEM`.
 A kernel thread preempted inside its last try leaves every magazine off until it runs again,
-which costs speed alone. Witnesses: `phys.parked_blocks_come_back`, and for the race the host model
+which costs speed alone. Witnesses: `phys.parked_blocks_come_back` for this CPU's sets,
+`phys.a_peers_stock_is_free` for another's, and for the race the host model
 ([[gate-magazines-tsan]]), whose zone has no page more than its owners can hold.
+
+**Room in the pool and no block** (2026-12-26). The pool counts pages and the buddy gives blocks, so
+a charge can land and the allocation behind it fail while an idle image or a session's cache holds
+the pages. The reclaim steps ran for a full pool alone. They run for a missing block too
+(`alloc_pages_reclaiming`), 2 MiB at a time, because what they give back lies anywhere and seldom
+makes the block at once. A program that asks for a block no reclaim can make strips every idle
+cache for it and is refused all the same; filling the pool has always done that. Witness:
+`phys.idle_memory_goes_for_a_block`, for a program and for device memory, and that the TCB, a cache's
+page, `KP_NOWAIT` and an impossible order ask for nothing.
 
 **Kernel data that a user pays for.** `alloc_user_bytes(sponsor, bytes, flags, spare, exempt)`
 and `free_user_bytes` give a block of the pool by its size in bytes and its address in the direct
@@ -432,15 +447,21 @@ skipped).
   with it. The static assertion is the gate; do not raise it to make a
   field fit.
 
-### The instrument trap: `phys_free_pages()` is blind to order-0
+### The instrument trap: `phys_free_pages()` was blind to order-0
+
+Since 2026-12-26 it counts what the CPUs keep parked as well (`magazines_held_pages`, each
+set under its own lock). Until then `/ctl/memory` lost 16 MiB whenever one CPU refilled its
+2 MiB blocks, and a scenario took that for a leak. The buddy and the sets are read one after the
+other, so a page that a peer moves between them is counted twice or not at all, and an exact round
+trip still needs `test_free_pages_settled`. What follows is how the blindness was met.
 
 Worth its own heading because it produced a red that reads exactly like
 a broken mechanism.
 
 **An order-0 free does not reach the buddy at all.** `mag_free` pushes
 it onto the current CPU's magazine, so the buddy's free count never
-moves. A test that samples `phys_free_pages()` across an order-0
-teardown therefore measures **zero delta whether the free happened or
+moves. A test that sampled `phys_free_pages()` across an order-0
+teardown therefore measured **zero delta whether the free happened or
 not** — the instrument is blind to both arms equally, which is
 indistinguishable from the code under test doing nothing.
 

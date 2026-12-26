@@ -1102,6 +1102,8 @@ struct test_case g_tests[] = {
     { "phys.leak_10k",                 test_phys_leak_10k,                 false, NULL },
     { "phys.parked_blocks_come_back",  test_phys_parked_blocks_come_back,  false, NULL },
     { "phys.drain_meets_live_owners",  test_phys_drain_meets_live_owners,  false, NULL },
+    { "phys.a_peers_stock_is_free",    test_phys_a_peers_stock_is_free,    false, NULL },
+    { "phys.idle_memory_goes_for_a_block", test_phys_idle_memory_goes_for_a_block, false, NULL },
     { "slub.kmem_smoke",               test_slub_kmem_smoke,               false, NULL },
     { "slub.leak_10k",                 test_slub_leak_10k,                 false, NULL },
     { "slub.kmalloc_overflow_guard",   test_slub_kmalloc_overflow_guard,   false, NULL },

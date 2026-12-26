@@ -12,6 +12,7 @@
 #include "../../arch/arm64/gic.h"    // drain_meets_live_owners: wake each owner's CPU
 #include "../../arch/arm64/uart.h"
 #include <thylacine/memaccount.h>
+#include <thylacine/dma_handle.h>
 #include <thylacine/page.h>
 #include <thylacine/proc.h>
 #include <thylacine/sched.h>
@@ -287,4 +288,134 @@ void test_phys_drain_meets_live_owners(void) {
     if (smp) TEST_ASSERT(beside >= DMO_BESIDE, "too few drains ran beside an owner on another CPU");
     TEST_EXPECT_EQ(g_dmo_bad, 0u, "no page may be handed to two owners");
     TEST_EXPECT_EQ(g_dmo_short, 0u, "every owner allocation must succeed");
+}
+
+// Every block of `least` and more there is, chained through its own first words, so that the
+// next one that is asked for is there only if something gives it back.
+static struct page *hoard(unsigned least) {
+    struct page *all = NULL, *p;
+    for (unsigned o = MAX_ORDER + 1u; o-- > least;)
+        while ((p = alloc_pages(o, 0)) != NULL) {
+            u64 *w = pa_to_kva(page_to_pa(p));
+            w[0] = (u64)(uintptr_t)all;
+            w[1] = o;
+            all = p;
+        }
+    return all;
+}
+
+static void hoard_back(struct page *all) {
+    while (all) {
+        const u64 *w = pa_to_kva(page_to_pa(all));
+        struct page *next = (struct page *)(uintptr_t)w[0];
+        free_pages(all, (unsigned)w[1]);
+        all = next;
+    }
+}
+
+#define STOCKED 9u      // an order the CPUs keep in stock
+
+static struct page *volatile g_stock_block;
+static volatile bool g_stock_freed, g_stock_exited;
+static void stock_peer(void *arg) {
+    (void)arg;
+    free_pages(g_stock_block, STOCKED);
+    __atomic_store_n(&g_stock_freed, true, __ATOMIC_RELEASE);
+    test_kthread_park_terminal(&g_stock_exited);
+}
+
+// phys.a_peers_stock_is_free: a block that is given back is counted as free although its CPU keeps
+// it in stock, and one that another CPU keeps is had here before anybody is refused.
+void test_phys_a_peers_stock_is_free(void) {
+    g_stock_freed = g_stock_exited = false;
+    unsigned me = smp_cpu_idx_self(), ncpu = smp_cpu_count();
+    struct Thread *t = smp_cpu_online_count() > 1 ? test_kthread_create_with_arg(stock_peer, NULL) : NULL;
+    struct page *own = alloc_pages(STOCKED, 0), *peers = alloc_pages(STOCKED, 0);
+    struct page *all = hoard(STOCKED);
+
+    u64 before = phys_free_pages();
+    if (own) free_pages(own, STOCKED);
+    bool counted = phys_free_pages() >= before + (1ull << STOCKED) / 2u;    // peers take and give single pages
+    own = alloc_pages(STOCKED, 0);
+
+    g_stock_block = peers;
+    struct page *from_peer = NULL;
+    if (t && peers) {
+        ready_on((me + 1u) % ncpu, t);
+        (void)gic_send_ipi((me + 1u) % ncpu, IPI_RESCHED);
+        u64 from = timer_now_ns();
+        while (!__atomic_load_n(&g_stock_freed, __ATOMIC_ACQUIRE) && timer_now_ns() - from < 5000000000ull) {}
+        from_peer = alloc_pages(STOCKED, 0);
+    }
+    hoard_back(all);
+    if (own) free_pages(own, STOCKED);
+    if (from_peer) free_pages(from_peer, STOCKED);
+    bool joined = !t || test_kthread_join_free(t, &g_stock_exited);
+    if (!t && peers) free_pages(peers, STOCKED);
+
+    TEST_ASSERT(own && peers && all, "no blocks to begin with");
+    TEST_ASSERT(t || smp_cpu_online_count() == 1u, "no thread for the peer");
+    TEST_ASSERT(counted, "a block in a CPU's stock is not counted as free");
+    TEST_ASSERT(joined, "the peer did not end");
+    TEST_ASSERT(!t || g_stock_freed, "the peer never gave its block back");
+    TEST_ASSERT(!t || from_peer != NULL, "refused while another CPU has the block in stock");
+}
+
+static struct page *g_idle_block;
+static unsigned g_idle_asked;
+static u32 idle_gives(u32 want) {
+    (void)want;
+    g_idle_asked++;
+    if (!g_idle_block) return 0;
+    free_pages(g_idle_block, STOCKED);
+    g_idle_block = NULL;
+    return 1u << STOCKED;
+}
+
+// phys.idle_memory_goes_for_a_block: room in the pool and no block. Idle memory that holds the last
+// one gives it up for a program and for device memory. The TCB, a cache and a caller that can do
+// without ask for nothing, and a refusal charges nothing.
+void test_phys_idle_memory_goes_for_a_block(void) {
+    capacity_reclaim_only_for_test(idle_gives);
+    struct page *held = alloc_pages(STOCKED, 0);
+    struct page *all = hoard(STOCKED);
+    u32 charged = capacity_pool_charged();
+
+    g_idle_block = held;
+    g_idle_asked = 0;
+    struct page *tcb   = alloc_user_pages(STOCKED, 0, true);
+    struct page *cache = alloc_user_pages_spare(account_root(), STOCKED, 0);
+    struct page *brisk = alloc_user_pages(STOCKED, KP_NOWAIT, false);
+    struct page *huge  = alloc_pages_reclaiming(MAX_ORDER + 1u, 0);
+    unsigned without = g_idle_asked;
+    struct page *user = alloc_user_pages(STOCKED, 0, false);
+    unsigned user_asked = g_idle_asked;
+    u32 user_charged = capacity_pool_charged() - charged;
+    struct page *more = alloc_user_pages(STOCKED, 0, false);
+    unsigned more_asked = g_idle_asked;
+    u32 more_charged = capacity_pool_charged() - charged;
+
+    if (user) g_idle_block = user;
+    int err = 0;
+    struct KObj_DMA *k = kobj_dma_create_weave((size_t)PAGE_SIZE << STOCKED, &err);
+    bool given = g_idle_block == NULL;
+
+    if (k) kobj_dma_unref(k);
+    if (tcb) free_pages(tcb, STOCKED);
+    if (cache) free_pages(cache, STOCKED);
+    if (brisk) free_pages(brisk, STOCKED);
+    if (more) free_pages(more, STOCKED);
+    if (g_idle_block) free_pages(g_idle_block, STOCKED);
+    g_idle_block = NULL;
+    hoard_back(all);
+    capacity_reclaim_restore_for_test();
+
+    TEST_ASSERT(held && all, "no blocks to begin with");
+    TEST_ASSERT(!tcb && !cache && !brisk && !huge, "a block out of nothing");
+    TEST_ASSERT(without == 0u, "idle memory was asked for who can do without it");
+    TEST_ASSERT(user != NULL, "refused while idle memory holds the block");
+    TEST_ASSERT(user_asked == 1u && user_charged == 1u << STOCKED, "asked or charged more than once");
+    TEST_ASSERT(more == NULL && more_asked == 2u, "a second block out of nothing");
+    TEST_ASSERT(more_charged == 1u << STOCKED, "a refusal left its charge");
+    TEST_ASSERT(k != NULL && given, "device memory is refused while idle memory holds the block");
 }

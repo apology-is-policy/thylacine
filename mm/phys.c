@@ -248,7 +248,7 @@ u64 phys_total_pages(void) {
 }
 
 u64 phys_free_pages(void) {
-    return g_zone0.total_free_pages;
+    return g_zone0.total_free_pages + magazines_held_pages();
 }
 
 u64 phys_reserved_pages(void) {
@@ -478,6 +478,18 @@ void capacity_uncharge(u32 npages) {
     pool_uncharge(npages);
 }
 
+// Asked for at once when it is a block that is missing: idle pages lie anywhere, so as many as
+// the block has seldom make one.
+#define BLOCK_RECLAIM_PAGES 512u
+
+struct page *alloc_pages_reclaiming(unsigned order, unsigned flags) {
+    struct page *p = alloc_pages(order, flags);
+    if (order > MAX_ORDER || (flags & KP_NOWAIT)) return p;
+    while (!p && capacity_reclaim(BLOCK_RECLAIM_PAGES) != 0)
+        p = alloc_pages(order, flags);
+    return p;
+}
+
 // `limited`: the account's limits are asked, and before the pool, which reclaims before it
 // refuses. That can take the accounts' lock, so a caller that may hold a spinlock has its
 // block counted and no limit asked.
@@ -489,7 +501,7 @@ static struct page *user_block(struct MemoryAccount *sponsor, unsigned order, un
     else if (!account_admit(sponsor, CLASS_ALLOC, n)) return NULL;
     struct page *p = NULL;
     if (reclaim ? capacity_charge(n, exempt) : pool_charge(n, exempt)) {
-        p = alloc_pages(order, flags);
+        p = exempt ? alloc_pages(order, flags) : alloc_pages_reclaiming(order, flags);
         if (!p) pool_uncharge(n);
     }
     if (!p) {

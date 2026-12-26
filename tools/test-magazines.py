@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Actual per-CPU magazine bodies (mm/magazines.c, structs and sizes from
 mm/magazines.h) under ThreadSanitizer: three CPUs churn their own sets while a
-fourth runs magazines_drain_all. Clean: no race report, no page handed to two
+fourth runs magazines_drain_all and magazines_held_pages. Clean: no race report, no page handed to two
 owners, every page back in the zone exactly once. Each mutant drops one side's
 lock and must draw a TSan race report, and so must the pre-lock bodies (the tree
 at PRE_LOCK, read with git); the others make the last try before a refusal refuse
@@ -15,7 +15,7 @@ ROOT=Path(__file__).resolve().parent.parent
 spec=importlib.util.spec_from_file_location('progress_fixture',ROOT/'tools/test-9p-client-progress.py');helper=importlib.util.module_from_spec(spec);spec.loader.exec_module(helper)
 LLVM_CC=Path(os.environ.get('LLVM_PREFIX','/opt/homebrew/opt/llvm'))/'bin/clang'
 NAMES=['magazines_init','order_to_mag_idx','mag_idx_to_order','my_cpu','mag_refill','mag_drain','mag_alloc','mag_free','magazines_drain_all']
-LAST_TRY=['mag_short','mag_alloc_last']   # not in the older source
+# mag_short, mag_alloc_last and magazines_held_pages are not in the older source.
 DEFINES=['MAGAZINE_SIZE','MAG_IDX_ORDER_4K','MAG_IDX_ORDER_2M','NUM_MAG_ORDERS']
 TSAN_EXIT=66
 # The tree before vote 16 gave each CPU's set its lock: the race the lock closed.
@@ -25,6 +25,7 @@ MUTANTS=[
  ('drain-unlocked','magazines_drain_all','spin_lock_irqsave(&pc->lock)','spin_lock_irqsave(NULL)'),
  ('alloc-unlocked','mag_alloc','    spin_lock(&pc->lock);\n','\n'),
  ('free-unlocked','mag_free','    spin_lock(&pc->lock);\n','\n'),
+ ('held-unlocked','magazines_held_pages','spin_lock_irqsave(&pc->lock)','spin_lock_irqsave(NULL)'),
 ]
 # The same for the last try: with one side gone an allocator is refused while pages lie parked.
 REFUSALS=[
@@ -35,11 +36,12 @@ REFUSALS=[
 FULL_POOL='84'   # as many as permits: a short zone
 def unlock_too(label,body):
     # The matching releases go with the dropped acquire.
-    if label=='drain-unlocked':return body.replace('spin_unlock_irqrestore(&pc->lock, s)','spin_unlock_irqrestore(NULL, s)')
+    if label in('drain-unlocked','held-unlocked'):return body.replace('spin_unlock_irqrestore(&pc->lock, s)','spin_unlock_irqrestore(NULL, s)')
     if label in('alloc-unlocked','free-unlocked'):return body.replace('spin_unlock(&pc->lock);','')
     return body
 def model(source,header,mutant=None):
-    last='mag_alloc_last' in source;names=['mag_short']*last+NAMES+['mag_alloc_last']*last
+    last='mag_alloc_last' in source;held='magazines_held_pages' in source
+    names=['mag_short']*last+NAMES+['mag_alloc_last']*last+['magazines_held_pages']*held
     bodies={n:helper.function(source,n) for n in names}
     assert not last or source.count('static u32 g_mag_short;')==1
     if mutant:
@@ -54,7 +56,7 @@ def model(source,header,mutant=None):
         i=header.index(s);structs.append(header[i:header.index('};',i)+2])
     t=(ROOT/'tools/host-tests/magazines.c').read_text()
     for k,v in (('/* MAGAZINE_DEFINES */','\n'.join(defs)),('/* MAGAZINE_STRUCTS */','\n'.join(structs)),
-                ('/* MAGAZINE_BODIES */',('static u32 g_mag_short;\n' if last else '#define NO_LAST_TRY\n')+
+                ('/* MAGAZINE_BODIES */',('static u32 g_mag_short;\n' if last else '#define NO_LAST_TRY\n')+('' if held else '#define NO_HELD\n')+
                  '\n\n'.join(bodies[n] for n in names))):
         assert t.count(k)==1,k;t=t.replace(k,v)
     return t
