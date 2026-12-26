@@ -2294,10 +2294,21 @@ index 3c650b3..c147b25 100644
  
  void WebProcessPool::platformInvalidateContext()
 diff --git a/Source/WebKit/WebProcess/WebPage/WebPage.cpp b/Source/WebKit/WebProcess/WebPage/WebPage.cpp
-index 85a7fc3..106b39d 100644
+index 85a7fc3..076fb19 100644
 --- a/Source/WebKit/WebProcess/WebPage/WebPage.cpp
 +++ b/Source/WebKit/WebProcess/WebPage/WebPage.cpp
-@@ -8850,8 +8850,14 @@ void WebPage::stopAllURLSchemeTasks()
+@@ -5370,8 +5370,10 @@ void WebPage::updatePreferences(const WebPreferencesStore& store)
+ 
+     protect(WebProcess::singleton().parentProcessConnection())->setIgnoreInvalidMessageForTesting();
+     assertIsMainRunLoop();
++#if ENABLE(GPU_PROCESS)
+     if (auto* gpuProcessConnection = WebProcess::singleton().existingGPUProcessConnection())
+         gpuProcessConnection->connection().setIgnoreInvalidMessageForTesting();
++#endif
+ #if ENABLE(MODEL_PROCESS)
+     if (auto* modelProcessConnection = WebProcess::singleton().existingModelProcessConnection())
+         modelProcessConnection->connection().setIgnoreInvalidMessageForTesting();
+@@ -8850,8 +8852,14 @@ void WebPage::stopAllURLSchemeTasks()
  void WebPage::registerURLSchemeHandler(WebURLSchemeHandlerIdentifier handlerIdentifier, const String& scheme)
  {
      WEBPAGE_RELEASE_LOG(Process, "registerURLSchemeHandler: Registered handler %" PRIu64 " for the '%s' scheme", handlerIdentifier.toUInt64(), scheme.utf8().data());
