@@ -126,7 +126,7 @@ jobs:
         run: '"$RUNNER_TEMP/step" engine tools/forage.sh engine'
       - name: the engine
         run: |
-          export CCACHE_COMPILERCHECK=content CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime CCACHE_MAXSIZE=6G WEBKIT_KEEP_GOING=1 WEBKIT_CMAKE_ARGS='-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache'; ccache -z > /dev/null
+          export CCACHE_COMPILERCHECK=content CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime CCACHE_MAXSIZE=6G WEBKIT_KEEP_GOING=1 CMAKE_C_COMPILER_LAUNCHER=ccache CMAKE_CXX_COMPILER_LAUNCHER=ccache; ccache -z > /dev/null
           # The libraries out of the cache are older than the files that were fetched and checked out since, and are made of the same bytes (their key says so).
           touch "$RUNNER_TEMP/now"; find build/sysroot build/cache build/pouch/*/stage usr/lib/pouch cmake -type f -print0 | xargs -0 touch -r "$RUNNER_TEMP/now"
           # build_freetype puts a font of its tests into the unpacked source at every call, and the cache holds the stages alone.
@@ -137,7 +137,7 @@ jobs:
           "$LLVM_PREFIX/bin/llvm-nm" build/pouch/webkit/bin/pagepaint | sort > build/webkit/pagepaint.symbols
           j=0; "$RUNNER_TEMP/step" jsc timeout 60m tools/build.sh jsc || j=$?; [ $j = 0 ] || python3 .b5/errs.py build/pouch/jsc/build.log || true
           [ $j != 0 ] || "$LLVM_PREFIX/bin/llvm-nm" build/pouch/jsc/bin/jsc | sort > build/webkit/jsc.symbols
-          (cd build/webkit; tar -I 'zstd -12 -T4' -cf "$RUNNER_TEMP/stage.tar.zst" stage *.symbols); ls -la build/webkit/stage "$RUNNER_TEMP/stage.tar.zst"; cat build/webkit/stage/*.made-of; exit $j
+          (cd build/webkit; tar -I 'zstd -12 -T4' -cf "$RUNNER_TEMP/stage.tar.zst" stage *.symbols); ls -la build/webkit/stage "$RUNNER_TEMP/stage.tar.zst"; cat build/webkit/stage/*.made-of; [ "$(cat build/webkit/stage/*.made-of | grep -c '^arguments none$')" = 2 ] || { echo 'STEP stage-fits rc 1 0s: a bake would refuse this stage'; j=1; }; exit $j
       - uses: actions/upload-artifact@v4
         with:
           name: device-stage
