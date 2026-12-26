@@ -75,56 +75,48 @@ const QUERY: u64 = ACCOUNT_QUERY as u64;
 // No answer the kernel gives has this in `generation`: it shows a refusal wrote nothing.
 const UNTOUCHED: u64 = 0x5EED_5EED_5EED_5EED;
 
-fn put_num(mut n: u64) {
-    let mut buf = [0u8; 20];
-    let mut i = buf.len();
-    if n == 0 {
-        i -= 1;
-        buf[i] = b'0';
+// A line for the console, written whole in one call: two calls can have another program's line
+// between them. On the stack, for the legs count pages.
+struct Line {
+    buf: [u8; 192],
+    len: usize,
+}
+
+impl core::fmt::Write for Line {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let end = self.len + s.len();
+        self.buf.get_mut(self.len..end).ok_or(core::fmt::Error)?.copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
     }
-    while n > 0 {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-    }
-    // The digits are ASCII by construction.
-    if let Ok(s) = core::str::from_utf8(&buf[i..]) {
+}
+
+// What does not fit is said without its end, which a scenario waits for, so it is no silent cut.
+fn say(line: core::fmt::Arguments) {
+    let mut l = Line { buf: [0; 192], len: 0 };
+    let _ = core::fmt::Write::write_fmt(&mut l, line);
+    // Only whole strings were copied in.
+    if let Ok(s) = core::str::from_utf8(&l.buf[..l.len]) {
         t_putstr(s);
     }
 }
 
 fn fail(leg: &str) -> i64 {
-    t_putstr("capacity-probe: FAIL ");
-    t_putstr(leg);
-    t_putstr("\n");
+    say(format_args!("capacity-probe: FAIL {leg}\n"));
     1
 }
 
 fn fail_num(leg: &str, got: u64, want: u64) -> i64 {
-    t_putstr("capacity-probe: FAIL ");
-    t_putstr(leg);
-    t_putstr(" got=");
-    put_num(got);
-    t_putstr(" want=");
-    put_num(want);
-    t_putstr("\n");
+    say(format_args!("capacity-probe: FAIL {leg} got={got} want={want}\n"));
     1
 }
 
 fn ok(leg: &str) {
-    t_putstr("capacity-probe: ");
-    t_putstr(leg);
-    t_putstr(" OK\n");
+    say(format_args!("capacity-probe: {leg} OK\n"));
 }
 
 fn fail_rc(leg: &str, got: i64, want: i64) -> i64 {
-    t_putstr("capacity-probe: FAIL ");
-    t_putstr(leg);
-    t_putstr(" got=-");
-    put_num(got.unsigned_abs());
-    t_putstr(" want=-");
-    put_num(want.unsigned_abs());
-    t_putstr("\n");
+    say(format_args!("capacity-probe: FAIL {leg} got=-{} want=-{}\n", got.unsigned_abs(), want.unsigned_abs()));
     1
 }
 
