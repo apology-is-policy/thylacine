@@ -1,0 +1,64 @@
+# THROWAWAY: not to land.
+name: aux-app
+on:
+  push:
+    branches: ['try/aux-app**']
+permissions:
+  contents: read
+env:
+  RUSTUP_TOOLCHAIN: 1.97.1
+  CARGO_INCREMENTAL: 0
+jobs:
+  mac:
+    name: ${{ matrix.g.name }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        g:
+          - {name: keychain, ref: '', part: keychain}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.g.ref }}
+      - name: tools
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal -t aarch64-unknown-none > "$RUNNER_TEMP/rust" 2>&1 || { tail -n 5 "$RUNNER_TEMP/rust"; exit 1; }
+          rustc --version; sw_vers -productVersion; xcrun --show-sdk-version; uname -m
+          python3 -B tools/patch-crates.py
+      - name: app
+        if: matrix.g.part == 'app'
+        run: cd macrunner/app && cargo test --locked --no-fail-fast 2>&1
+      - name: keys
+        if: matrix.g.part == 'keys'
+        run: cd usr && cargo test --offline --locked --no-fail-fast --lib --no-default-features --target aarch64-apple-darwin -p corvus -p founding 2>&1
+      - name: programs
+        if: matrix.g.part == 'programs'
+        run: cd usr && cargo build --offline --locked --release -p corvus -p founding -p login 2>&1
+      - name: keychain
+        if: matrix.g.part == 'keychain'
+        run: |
+          set +e; cd macrunner/app; mkdir k; export K=$PWD/k
+          cargo test --locked --no-run --message-format=json 2> k/build | jq -r 'select(.executable != null) | .executable' | tail -n 1 > k/exe || { tail -n 30 k/build; exit 1; }
+          cd k; cp "$(cat exe)" a; cp a b
+          # The same program, signed twice without a certificate: to macOS two programs, as an app and the version after it are.
+          codesign -f -s - -i org.thylacine.mac a; codesign -f -s - -o runtime -i org.thylacine.mac b; for x in a b; do codesign -dvvv $x 2>&1 | grep -E '^CDHash='; done
+          security create-keychain -p nobody aux.keychain; security default-keychain -s aux.keychain; security unlock-keychain -p nobody aux.keychain; security set-keychain-settings aux.keychain
+          security list-keychains -d user -s aux.keychain; security default-keychain
+          take() {
+            (sleep 12; screencapture -x "shot-$3.png") & shot=$!
+            THYLACINE_NOBODYS_KEYCHAIN=$2 perl -e 'alarm shift; exec @ARGV' 30 ./$1 --ignored --exact saved::tests::a_keychain_that_is_nobodys --nocapture > out 2>&1; r=$?
+            [ $r = 142 ] || kill $shot 2>/dev/null; wait $shot 2>/dev/null
+            echo "$3 $1 $2: $([ $r = 142 ] && echo 'NO ANSWER in 30 s' || echo "rc $r") $(grep -a '^the keychain' out | tr '\n' ' ')"; pkill SecurityAgent; true; }
+          take a keep 01; take a get 02; take a keep 03; take a forget 04; take a get 05; take a forget 06
+          echo '-- the version after it'; take a keep 07; security dump-keychain -a aux.keychain 2>&1 | grep -vE 'data:|<blob>' | head -n 60
+          take b get 08; take a get 09; take b forget 10; take a get 11; take a forget 12
+          echo '-- replaced by the other'; take a keep 13; take b keep 14; take a forget 15; take b forget 16
+          echo '-- locked'; take a keep 17; security lock-keychain aux.keychain; take a get 18; take a forget 19; take b keep 20; ls
+      - uses: actions/upload-artifact@v4
+        if: matrix.g.part == 'keychain'
+        with:
+          name: shots
+          path: macrunner/app/k/shot-*.png
+          if-no-files-found: ignore
