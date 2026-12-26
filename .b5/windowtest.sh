@@ -62,10 +62,13 @@ type 0
 title many: 0first|second
 still
 shot typing.png
+# A window without the keys has no caret that blinks while its picture is compared.
+focus 0
+still
 whole
 STEPS
 
-run keys "$page#keys" <<'STEPS'
+run keys "file://$page#keys" <<'STEPS'
 title the window's page
 click 600 500
 key 30 97 0
@@ -82,7 +85,7 @@ key 105 0 0
 title down ArrowLeft ArrowLeft 37
 STEPS
 
-run ups "$page#ups" <<'STEPS'
+run ups "file://$page#ups" <<'STEPS'
 title the window's page
 click 600 500
 key 30 97 0
@@ -102,6 +105,10 @@ key 107 0 2
 title scrolled to 2422
 key 102 0 2
 title scrolled to 0
+key 107 0 0
+title scrolled to 2422
+key 102 0 0
+title scrolled to 0
 key 57 32 0
 still
 whole
@@ -112,7 +119,7 @@ shot small.png
 whole
 STEPS
 
-run mouse "$page#mouse" <<'STEPS'
+run mouse "file://$page#mouse" <<'STEPS'
 title the window's page
 move 400 300
 title mouse 400 238
@@ -120,7 +127,7 @@ click 600 500 2
 title twice 2
 STEPS
 
-run select "$page#select" <<'STEPS'
+run select "file://$page#select" <<'STEPS'
 title the window's page
 press 21 431
 move 330 431
@@ -131,7 +138,7 @@ shot select.png
 whole
 STEPS
 
-run focus "$page#focus" <<'STEPS'
+run focus "file://$page#focus" <<'STEPS'
 title the window's page
 click 600 500
 focus 0

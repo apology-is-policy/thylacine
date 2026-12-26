@@ -598,7 +598,8 @@ void Window::go()
 
 void Window::keepCaretInField()
 {
-    int width = fieldTextRect().width();
+    // A window that has no size yet, or a very small one, has no room for the text at all.
+    int width = std::max(fieldTextRect().width(), 2);
     int caret = std::ceil(Ink::width(StringView { m_edit.text() }.left(m_edit.caret()), Type::Address));
     int all = std::ceil(Ink::width(m_edit.text(), Type::Address));
     m_fieldScroll = std::clamp(m_fieldScroll, std::max(caret - width + 2, 0), caret);

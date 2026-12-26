@@ -23,10 +23,27 @@ jobs:
           grep -E '\[build.sh\]' "$RUNNER_TEMP/$n.out" | tail -n 12; [ $r = 0 ] || tail -n 40 "$RUNNER_TEMP/$n.out"; exit $r
           S
           chmod +x "$RUNNER_TEMP/step"; nproc; free -m | head -n 2; df -m / | tail -n 1; cmake --version | head -n 1; clang --version | head -n 1
-      - name: the whole engine's source and the port
+      - name: the engine's source from the last run
+        id: src
+        uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/wksrc.tar.zst
+          key: wksrc-${{ hashFiles('usr/ports/webkit/patches/**', 'tools/build-manifest.toml') }}
+      - name: or from its home
+        if: steps.src.outputs.cache-hit != 'true'
         run: |
           "$RUNNER_TEMP/step" forage tools/forage.sh webkit
-          cd "$WEBKITFORK" && "$RUNNER_TEMP/step" whole git sparse-checkout add Source Tools/Scripts && git apply --index "$GITHUB_WORKSPACE/.b5/port.diff" && { [ ! -s "$GITHUB_WORKSPACE/.b5/b6.diff" ] || git apply --index "$GITHUB_WORKSPACE/.b5/b6.diff"; } && git apply --index "$GITHUB_WORKSPACE/.b5/win.diff" && git diff --cached --stat | tail -n 1; du -sm Source
+          cd "$WEBKITFORK" && "$RUNNER_TEMP/step" whole git sparse-checkout add Source Tools/Scripts
+          tar -C "$(dirname "$WEBKITFORK")" -cf - "$(basename "$WEBKITFORK")" | zstd -q -6 -T4 -o /home/runner/wksrc.tar.zst; ls -la /home/runner/wksrc.tar.zst
+      - uses: actions/cache/save@v4
+        if: steps.src.outputs.cache-hit != 'true'
+        with:
+          path: /home/runner/wksrc.tar.zst
+          key: wksrc-${{ hashFiles('usr/ports/webkit/patches/**', 'tools/build-manifest.toml') }}
+      - name: the port
+        run: |
+          [ -d "$WEBKITFORK" ] || { mkdir -p "$(dirname "$WEBKITFORK")"; "$RUNNER_TEMP/step" unpack tar -C "$(dirname "$WEBKITFORK")" -I zstd -xf /home/runner/wksrc.tar.zst; }; rm -f /home/runner/wksrc.tar.zst
+          cd "$WEBKITFORK" && git apply --index "$GITHUB_WORKSPACE/.b5/port.diff" && { [ ! -s "$GITHUB_WORKSPACE/.b5/b6.diff" ] || git apply --index "$GITHUB_WORKSPACE/.b5/b6.diff"; } && git apply --index "$GITHUB_WORKSPACE/.b5/win.diff" && git diff --cached --stat | tail -n 1; du -sm Source
       - name: compiled objects from the last run
         uses: actions/cache/restore@v4
         with:

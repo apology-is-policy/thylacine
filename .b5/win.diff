@@ -1,3 +1,35 @@
+diff --git a/Source/WebCore/page/EventHandler.cpp b/Source/WebCore/page/EventHandler.cpp
+index 7a949cc..3a0fe53 100644
+--- a/Source/WebCore/page/EventHandler.cpp
++++ b/Source/WebCore/page/EventHandler.cpp
+@@ -5050,7 +5050,7 @@ bool EventHandler::defaultKeyboardScrollEventHandler(KeyboardEvent& event, Scrol
+ 
+ void EventHandler::defaultPageUpDownEventHandler(KeyboardEvent& event)
+ {
+-#if PLATFORM(GTK) || PLATFORM(WPE) || PLATFORM(WIN)
++#if PLATFORM(GTK) || PLATFORM(WPE) || PLATFORM(WIN) || PLATFORM(THYLACINE)
+     ASSERT(event.type() == eventNames().keydownEvent);
+ 
+     if (event.ctrlKey() || event.metaKey() || event.altKey() || event.shiftKey())
+@@ -5066,11 +5066,17 @@ void EventHandler::defaultPageUpDownEventHandler(KeyboardEvent& event)
+ 
+ void EventHandler::defaultHomeEndEventHandler(KeyboardEvent& event)
+ {
+-#if PLATFORM(GTK) || PLATFORM(WPE) || PLATFORM(WIN)
++#if PLATFORM(GTK) || PLATFORM(WPE) || PLATFORM(WIN) || PLATFORM(THYLACINE)
+     ASSERT(event.type() == eventNames().keydownEvent);
+ 
++#if PLATFORM(THYLACINE)
++    // With the control key these two mean the same in a page as without it.
++    if (event.metaKey() || event.altKey() || event.shiftKey())
++        return;
++#else
+     if (event.ctrlKey() || event.metaKey() || event.altKey() || event.shiftKey())
+         return;
++#endif
+ 
+     ScrollLogicalDirection direction = event.keyIdentifier() == "Home"_s ? ScrollBlockDirectionBackward : ScrollBlockDirectionForward;
+     if (defaultKeyboardScrollEventHandler(event, direction, ScrollGranularity::Document))
 diff --git a/Source/WebKit/PlatformThylacine.cmake b/Source/WebKit/PlatformThylacine.cmake
 index 940fe8e..4bf829a 100644
 --- a/Source/WebKit/PlatformThylacine.cmake
