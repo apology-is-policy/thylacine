@@ -411,6 +411,7 @@ struct p9_client {
     struct p9_attached     *poll_pin;
     struct p9_reader_hook   poll_hook;
     bool                    poll_listed;
+    bool                    poll_for_server;   // listed for its starved server alone
     // POUNCE per-session capability latch (dev9p_walk_attrs). Twalkgetattr is
     // a Stratum extension; a server that does not implement it (netd's /net,
     // any plain 9P2000.L peer) answers the first probe with Rlerror ENOSYS /
@@ -592,6 +593,10 @@ struct p9_client_ctl {
 // the in-flight table. Safe on any live client; must not be called with
 // c->lock already held.
 void p9_client_ctl_snapshot(struct p9_client *c, struct p9_client_ctl *out);
+
+// Whether the session's server asked for a reader and its answers are not all
+// read yet (p9_transport_ops.server_starved). No lock.
+bool p9_client_server_starved(const struct p9_client *c);
 
 // =============================================================================
 // Handshake.

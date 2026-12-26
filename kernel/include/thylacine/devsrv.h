@@ -55,8 +55,9 @@ struct poll_waiter;
 // Private posting capacity of each registry. Login's D7 factory gives every
 // session its own mortal table; immutable resident routes occupy separate
 // slots. Trusted tombstones reserve their names until that registry retires.
-// Keep this bound tied to the drain stack (16 x 16 pointers ~= 2 KiB), not to
-// the number of usernames that have logged in since boot.
+// Every post, connect and end of a poster scans all of them, one registry lock
+// at a time. The number of usernames that have logged in since boot is no
+// reason to raise it.
 #define SRV_MAX_SERVICES  16u
 
 // SYS_SRV_REGISTRY_NEW's route manifest; all unused name bytes must be zero.
@@ -86,6 +87,10 @@ struct Spoor *devsrv_session_root(struct Proc *p, struct Spoor *source,
 // the backlog fails fast rather than queueing unboundedly (CORVUS-DESIGN
 // §6.2). corvus accepts promptly, so a short backlog suffices.
 #define SRV_ACCEPT_BACKLOG  16u
+// And one place that only the opening of a mount made for the system takes, when its server is
+// a new one (docs/NET-SUPERVISION-DESIGN.md section 7): a program that keeps the other places
+// full would keep every process from the service, not only itself.
+#define SRV_BACKLOG_ROOM    (SRV_ACCEPT_BACKLOG + 1u)
 
 // October 3 ratified weighted ring budget: 128 KiB per credit, held from
 // pre-allocation admission until final storage destruction. Counts are bounded
@@ -146,7 +151,33 @@ struct SrvConnectAdmission {
     struct SrvConn *conn;        // own create ref; borrowed until release
     u64 generation;
     bool published;
+    bool cap_posted;             // the post is a user's (CAP_POST_SERVICE), not a trusted one's
+    bool last_place;             // publishing may take the queue's last place
 };
+struct MemoryAccount;
+// What a mount of a 9P service keeps, to open its name again once the server is gone
+// (docs/NET-SUPERVISION-DESIGN.md): the registry and the name, for whom the session was
+// made, who paid for it, and who served it. By value but the registry and the account, whose
+// references it owns.
+struct SrvAgain {
+    struct SrvRegistry *view;
+    struct MemoryAccount *payer;     // NULL for the system's mount, which nobody pays for
+    u64  peer_stripes;
+    int  peer_pid;
+    u32  peer_principal;
+    u32  peer_gid;
+    u32  server_principal;
+    bool server_cap_posted;
+    u8   name_len;
+    char name[SRV_NAME_MAX];
+};
+// Open it: a new session's root, or NULL and *why a positive errno. `walker` is the Proc on
+// whose path this happens (proc_stripes); it lends nothing to the new session, and is only
+// kept from waiting for itself.
+struct Spoor *devsrv_open_again(const struct SrvAgain *of, u64 walker, int *why);
+// Whether the name is posted now, and by `walker`.
+bool devsrv_again_is_mine(const struct SrvAgain *of, u64 walker);
+void devsrv_again_clear(struct SrvAgain *of);
 // Caller pins the root Spoor through capture. Only an actual native CWALKONLY
 // registry root is accepted. No global fallback, peer I/O or capability mint.
 int devsrv_service_target_init(struct Spoor *root, const char *name, u32 len,
@@ -277,14 +308,20 @@ struct SrvService {
                                      // and part of the IDENTITY on a
                                      // tombstone rebind, like `cape`.
 
+    bool           nowait;           // the listener's O_NONBLOCK (vote 222).
+                                     // It is the open file's flag, and a post
+                                     // has one: its handle cannot be copied.
+                                     // Under the registry lock; off at every
+                                     // post.
+
     // Accept backlog — a bounded FIFO ring of kernel-minted connections
     // awaiting SYS_SRV_ACCEPT. A client open enqueues one (holding a
     // srvconn_ref); the poster's accept dequeues it (the ref transfers to
     // the accepted connection Spoor). Mutated under the registry lock.
-    struct SrvConn *backlog[SRV_ACCEPT_BACKLOG];
-    u32            backlog_head;     // next-push index;  mod SRV_ACCEPT_BACKLOG
-    u32            backlog_tail;     // next-pop  index;  mod SRV_ACCEPT_BACKLOG
-    u32            backlog_count;    // entries buffered; 0..SRV_ACCEPT_BACKLOG
+    struct SrvConn *backlog[SRV_BACKLOG_ROOM];
+    u32            backlog_head;     // next-push index;  mod SRV_BACKLOG_ROOM
+    u32            backlog_tail;     // next-pop  index;  mod SRV_BACKLOG_ROOM
+    u32            backlog_count;    // entries buffered; 0..SRV_BACKLOG_ROOM
     struct Rendez  accept_rendez;    // the poster blocks here in SYS_SRV_ACCEPT
 
     // Pollers registered on the listener KObj_Srv handle (P5-poll-b). The
@@ -507,11 +544,20 @@ s64 devsrv_open_errno(struct Spoor *c);
 // Caller ownership and one-active-accepter are checked under the registry
 // lock. A concurrent accept returns NULL; the identity pin blocks rebind until
 // the first call unwinds, including tombstone and interrupted-sleep paths.
+struct t_stat;
 struct SrvConn *srv_accept_blocking(struct SrvService *svc, u64 poster_stripes);
 // As above, and a caught note ends the wait: NULL with *noted set, nothing taken
 // (SYS_SRV_ACCEPT, ARCH 8.8.3). *noted is the caller's to initialize.
+// *empty true: the listener does not wait (O_NONBLOCK) and no client stands there.
 struct SrvConn *srv_accept_interruptible(struct SrvService *svc, u64 poster_stripes,
-                                         bool *noted);
+                                         bool *noted, bool *empty);
+
+// The listener as an open file (vote 222). `poster_stripes` is the caller's: a handle
+// whose service was tombstoned may name an entry that is another poster's by now, and
+// must neither read nor write that one's flag. Such a handle is a socket that waits.
+bool srv_listener_nowait(struct SrvService *svc, u64 poster_stripes);
+void srv_listener_set_nowait(struct SrvService *svc, u64 poster_stripes, bool on);
+void srv_listener_stat(struct SrvService *svc, u64 poster_stripes, struct t_stat *out);
 
 // devsrv_make_conn_spoor — wrap an accepted SrvConn in a devsrv connection
 // Spoor (dc='s', pre-opened). The Spoor's read/write route to the SrvConn

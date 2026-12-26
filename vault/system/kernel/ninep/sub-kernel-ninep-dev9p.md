@@ -65,6 +65,16 @@ without the clone, whose walk fails with `EIO` and latches the session dead, a `
 the mount would be answered from the cache, for as long as nothing else used the session
 (`dev9p.lookup_through_a_mount_of_a_dead_session`, whose server goes unannounced).
 
+Three more hooks let a mount follow a restarted service (vote 226; [[sub-kernel-dev]] says what
+each promises). `dev9p_again` hands the question to the session (`p9_attached_again`,
+[[sub-kernel-ninep-attach]]), which alone knows its record. Which Spoor is the root is this
+Dev's: `dev9p_attach_client` marks it (`at_root`) and a walk of no names copies the mark. The
+qid cannot say it, because the root's path is the placeholder 0 whatever Rattach answered, and a
+server may number a directory below it 0. `dev9p_family` is the
+record's address, the same for every session made of one opened name; `dev9p_newest` is
+`p9_attached_newest`. All three answer nothing for a Spoor whose session was not opened by a
+name in `/srv` (a pipe or a byte-mode attach). The fids of the old session stay its own.
+
 The directory fids this Dev parks are the kernel's (FT-3a3, ARCH 21.12 part 7): `dev9p_close`
 enters and parks the fid in one step (`p9_client_dirfid_put`, which uncharges its walker); a
 bind-form resolve that re-issues one takes it (`p9_client_dirfid_take`: charged to the resolving
@@ -682,7 +692,7 @@ which **is** the flat generic-failure sentinel, so it becomes `-T_E_ACCES`
 — the registry's sanctioned permission-denied stand-in. A deliberate small
 lie, chosen over reporting a permission problem as an I/O error. Everything
 else in `[-4095,-2]` crosses unchanged, including codes with no `T_E_*`
-name (EISDIR 21, ENOTEMPTY 39, EXDEV 18): **a SERVER errno crosses by
+name (as EISDIR 21, EXDEV 18 and ENOTEMPTY 39 were): **a SERVER errno crosses by
 value**, and both boundary lines map numerically, so the motivating cases
 needed zero registry appends. Only errnos the KERNEL originates must be
 named.

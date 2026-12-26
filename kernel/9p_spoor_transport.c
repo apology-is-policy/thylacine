@@ -217,6 +217,7 @@ struct p9_transport_ops p9_spoor_transport_ops(struct p9_spoor_transport *st) {
     ops.hangup            = spoor_transport_hangup;
     ops.gone              = spoor_transport_gone;
     ops.deadline          = NULL;
+    ops.server_starved    = NULL;
     ops.ctx               = (void *)st;
     return ops;
 }

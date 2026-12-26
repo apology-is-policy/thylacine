@@ -11,6 +11,7 @@
 #include <thylacine/cons.h>
 #include <thylacine/dev.h>
 #include <thylacine/dev9p.h>
+#include <thylacine/devsrv.h>
 #include <thylacine/errno.h>
 #include <thylacine/extinction.h>
 #include <thylacine/page.h>
@@ -142,6 +143,17 @@ void p9_attached_ctl_iterate(p9_attached_ctl_cb cb, void *arg) {
     spin_unlock(&g_p9_ctl_lock);
 }
 
+static bool attached_tryref(struct p9_attached *a);
+
+void p9_attached_each_starved(void (*take)(struct p9_client *c, struct p9_attached *a,
+                                           void *arg), void *arg) {
+    spin_lock(&g_p9_ctl_lock);
+    for (struct p9_attached *a = g_p9_ctl_head; a; a = a->ctl_next)
+        if (p9_client_server_starved(a->client) && attached_tryref(a))
+            take(a->client, a, arg);
+    spin_unlock(&g_p9_ctl_lock);
+}
+
 static u32 block_pages(size_t bytes) {
     u32 n = 1;
     while (((size_t)n << PAGE_SHIFT) < bytes) n <<= 1;
@@ -150,14 +162,19 @@ static u32 block_pages(size_t bytes) {
 
 bool p9_session_charge(const struct Proc *payer, size_t recv_cap, u32 msize,
                        struct p9_session_charge *out) {
+    return p9_session_charge_to(payer->account, proc_resource_exempt(payer), recv_cap, msize, out);
+}
+
+bool p9_session_charge_to(struct MemoryAccount *account, bool exempt, size_t recv_cap, u32 msize,
+                          struct p9_session_charge *out) {
     *out = (struct p9_session_charge){ 0, NULL };
-    if (proc_resource_exempt(payer)) return true;
+    if (exempt) return true;
     // And the closer that a silent server can keep (closer_main): a thread of the
     // kernel's, one for each session it stalls.
     u32 pages = block_pages(sizeof(struct p9_client)) + block_pages(recv_cap) + THREAD_POOL_PAGES;
     if (msize > P9_CLIENT_OUT_BUF_MAX) pages += block_pages(msize);
     if (!capacity_charge(pages, false)) return false;
-    *out = (struct p9_session_charge){ pages, payer->account };
+    *out = (struct p9_session_charge){ pages, account };
     if (out->sponsor) {
         account_ref(out->sponsor);
         account_charge(out->sponsor, CLASS_META, pages);
@@ -179,6 +196,18 @@ void p9_attached_take_charge(struct p9_attached *a, struct p9_session_charge *c)
     a->charge = *c;
     *c = (struct p9_session_charge){ 0, NULL };
 }
+
+#ifdef KERNEL_TESTS
+// Test hook: a session whose handshake is over and which the registry does not
+// have yet.
+static void (*g_attached_test_unlisted)(struct p9_client *c, u32 root_fid);
+void p9_attached_test_set_unlisted(void (*fn)(struct p9_client *c, u32 root_fid)) {
+    __atomic_store_n(&g_attached_test_unlisted, fn, __ATOMIC_RELEASE);
+}
+bool p9_attached_test_unlisted_release(void) {
+    return __atomic_exchange_n(&g_attached_test_unlisted, NULL, __ATOMIC_ACQ_REL) != NULL;
+}
+#endif
 
 struct p9_attached *p9_attached_create(
         struct p9_transport_ops transport_ops,
@@ -256,7 +285,16 @@ struct p9_attached *p9_attached_create(
     // F2: adapter / transport_tx / transport_rx already NULL via KP_ZERO;
     // sys_attach_9p_handler installs them via p9_attached_install_transport
     // after this returns. Test-loopback paths never install.
+#ifdef KERNEL_TESTS
+    void (*unlisted)(struct p9_client *, u32) =
+        __atomic_load_n(&g_attached_test_unlisted, __ATOMIC_ACQUIRE);
+    if (unlisted) unlisted(a->client, root_fid);
+#endif
     attached_ctl_link(a, aname, aname_len);   // #210: visible to /ctl
+    // A server may have asked for a reader since the handshake, and the bell of
+    // that found no session here. One that asks from now on is found: the reader
+    // looks under the registry's lock, after the bell.
+    if (p9_client_server_starved(a->client)) srvconn_ring_bell();
     return a;
 }
 
@@ -312,7 +350,12 @@ int p9_attached_install_transport(struct p9_attached *a,
 // Real destroy body — runs on the LAST p9_attached_unref. Walked Spoors
 // closing AFTER the root holds a ref via attached_owner so this only
 // fires when both the root's hold AND every walked priv's hold are gone.
+static void again_leave(struct p9_again *g);
+
+// Not inlined: tools/check-kernel-stack.py names it, for a chain that cannot end a session.
+__attribute__((noinline))
 static void attached_destroy_inner(struct p9_attached *a) {
+    struct p9_again *g = a->again;
     if (__atomic_load_n(&a->held, __ATOMIC_ACQUIRE) != 0)
         extinction("p9_attached: the session ended and a holder is still counted");
     // #210: leave /ctl visibility FIRST — after unlink returns, no ctl
@@ -361,6 +404,8 @@ static void attached_destroy_inner(struct p9_attached *a) {
     }
 
     kfree(a);
+    // Last: this may end the session that took this one's place, and no further one.
+    if (g) again_leave(g);
 }
 
 // The last holder has gone. An image of this session that a program still maps stays
@@ -437,8 +482,20 @@ struct Spoor *srvconn_attach_dev9p_root(struct SrvConn *cn,
                                         const u8 *aname, size_t aname_len,
                                         const struct Proc *who, u32 flags,
                                         int *out_err) {
+    if (!who) { if (out_err) *out_err = -T_E_INVAL; return NULL; }
+    return srvconn_attach_dev9p_root_for(cn, aname, aname_len,
+        __atomic_load_n(&who->principal_id, __ATOMIC_ACQUIRE), who->primary_gid, who->account,
+        flags, out_err);
+}
+
+struct Spoor *srvconn_attach_dev9p_root_for(struct SrvConn *cn,
+                                            const u8 *aname, size_t aname_len,
+                                            u32 principal, u32 gid,
+                                            struct MemoryAccount *payer, u32 flags,
+                                            int *out_err) {
+    const bool systems = principal == PRINCIPAL_SYSTEM;    // as proc_resource_exempt says of a Proc
     if (out_err) *out_err = 0;
-    if (!cn || !who) { if (out_err) *out_err = -T_E_INVAL; return NULL; }
+    if (!cn) { if (out_err) *out_err = -T_E_INVAL; return NULL; }
     // The header calls `flags` the VALIDATED word; enforce that here rather than
     // trusting it, so the helper's admissible domain is its own property. What
     // this catches is precisely a word the /srv handler would NOT have admitted:
@@ -466,7 +523,7 @@ struct Spoor *srvconn_attach_dev9p_root(struct SrvConn *cn,
     // caller must not tear it down); every other post-init failure goes through
     // the adapter's close, which tears cn down.
     struct p9_session_charge charge;
-    if (!p9_session_charge(who, srvconn_msize(cn), srvconn_msize(cn), &charge)) {
+    if (!p9_session_charge_to(payer, systems, srvconn_msize(cn), srvconn_msize(cn), &charge)) {
         if (out_err) *out_err = -T_E_NOMEM;
         return NULL;
     }
@@ -524,7 +581,7 @@ struct Spoor *srvconn_attach_dev9p_root(struct SrvConn *cn,
         // A-3 M4: the attacher's kernel-stamped principal; a caped attach names
         // no user at all (IDENTITY-DESIGN 3.2 -- nothing identity-bearing
         // crosses to a server whose ids are foreign).
-        cape ? PRINCIPAL_NONE : who->principal_id, &aerr);
+        cape ? PRINCIPAL_NONE : principal, &aerr);
     if (!att) {
         // Handshake failed (server unresponsive / deadline / Rlerror / OOM). The
         // adapter still holds its srvconn_ref; its close drops it AND tears cn
@@ -549,11 +606,10 @@ struct Spoor *srvconn_attach_dev9p_root(struct SrvConn *cn,
     // #210: attribute this session in /ctl/9p-sessions by the CONNECTING
     // peer's pid (aname is often empty on the /srv path).
     p9_attached_set_ctl_ident(att, "srv", cn->peer_pid);
-    // Its ends: the attaching Proc and the conn's server.
-    p9_attached_set_ctl_owners(att, __atomic_load_n(&who->principal_id, __ATOMIC_ACQUIRE),
-                               cn->server_principal);
+    // Its ends: the attacher and the conn's server.
+    p9_attached_set_ctl_owners(att, principal, cn->server_principal);
     // The create ends (M7) are the conn's: the server stamps a create with what
-    // SO_PEERCRED reports, the opener, who differs from `who` when a conn
+    // SO_PEERCRED reports, the opener, who differs from `principal` when a conn
     // handle was passed on.
     if (att->client) {
         p9_client_set_ends(att->client, cn->peer_principal, cn->server_principal);
@@ -561,7 +617,7 @@ struct Spoor *srvconn_attach_dev9p_root(struct SrvConn *cn,
         // The server's word fills the cache, so both ends have to be the system's, and the
         // far one not a relay of somebody else's: login attaches a home that a proxy running
         // as the user serves.
-        if (!proc_resource_exempt(who) || cn->server_principal != PRINCIPAL_SYSTEM ||
+        if (!systems || cn->server_principal != PRINCIPAL_SYSTEM ||
             srvconn_cape(cn) || srvconn_remote(cn))
             p9_client_use_pool(att->client);
     }
@@ -575,7 +631,7 @@ struct Spoor *srvconn_attach_dev9p_root(struct SrvConn *cn,
     if ((flags & SYS_ATTACH_9P_LOOSE) && att->client)
         att->client->loose = true;
     if (cape && att->client)
-        p9_client_set_cape(att->client, who->principal_id, who->primary_gid);
+        p9_client_set_cape(att->client, principal, gid);
     // The remote declaration (HAUL-DESIGN 4.8) is read off the conn like the
     // cape, but from either mode: it is a label and grants nothing, so the
     // cape's byte-mode argument has nothing to protect here.
@@ -616,6 +672,172 @@ struct Spoor *srvconn_attach_dev9p_root(struct SrvConn *cn,
     p9_attached_ref(att);        // the root's attached_owner hold
     p9_attached_unref(att);      // drop the construction ref; root owns the session
     return root;
+}
+
+// =============================================================================
+// A mount finds its service again (docs/NET-SUPERVISION-DESIGN.md; specs/srv_again.tla).
+//
+// One record for all sessions made of one opened name: the first, which the mounts hold, and
+// those that took its place. `next` is the newest, held by the record so that it lives between
+// two paths; the older ones are dead, and each is held only by what still uses it. The record is
+// held by its sessions, so `next` and the record hold each other: when `next` is the last session
+// left, nobody's source is replaced by it any more, and the record lets it go.
+// =============================================================================
+
+struct p9_again {
+    struct SrvAgain          of;        // never changed
+    spin_lock_t              lock;      // a leaf: nothing is called under it but spoor_ref
+    u32                      sessions;
+    bool                     busy;      // somebody opens the name
+    u64                      limits;    // openings a server that lives let run into the time limit
+    struct Spoor            *next;      // the newest session's root
+    struct poll_waiter_list  waiters;   // those who wait for the one who opens
+};
+
+static struct p9_attached *root_session(struct Spoor *root) {
+    struct dev9p_priv *p = root ? (struct dev9p_priv *)root->aux : NULL;
+    return p && p->magic == DEV9P_PRIV_MAGIC ? p->attached_owner : NULL;
+}
+
+static bool is_root(const struct Spoor *c) {
+    const struct dev9p_priv *p = (const struct dev9p_priv *)c->aux;
+    return p && p->magic == DEV9P_PRIV_MAGIC && p->at_root;
+}
+
+bool p9_attached_remember(struct Spoor *root, const struct SrvAgain *of) {
+    struct p9_attached *a = root_session(root);
+    if (!a || a->again) return false;
+    struct p9_again *g = kmalloc(sizeof(*g), KP_ZERO);
+    if (!g) return false;
+    g->of       = *of;
+    g->sessions = 1;
+    poll_waiter_list_init(&g->waiters);
+    a->again    = g;
+    return true;
+}
+
+// A session of the record is gone for good. Called with nothing held.
+static void again_leave(struct p9_again *g) {
+    struct Spoor *last = NULL;
+    spin_lock(&g->lock);
+    u32 left = --g->sessions;
+    if (left == 1 && g->next) { last = g->next; g->next = NULL; }
+    spin_unlock(&g->lock);
+    if (last) spoor_clunk(last);        // may be that session's end, and then the record's: no use of g below
+    if (left > 0) return;
+    devsrv_again_clear(&g->of);
+    kfree(g);
+}
+
+// The newest session's root if its server is there, referenced. One whose server is gone is let go.
+static struct Spoor *again_next(struct p9_again *g) {
+    spin_lock(&g->lock);
+    struct Spoor *n = g->next;
+    if (n) spoor_ref(n);
+    spin_unlock(&g->lock);
+    if (!n || !p9_client_is_gone(root_session(n)->client)) return n;
+    spin_lock(&g->lock);
+    bool mine = g->next == n;
+    if (mine) g->next = NULL;
+    spin_unlock(&g->lock);
+    if (mine) spoor_clunk(n);           // the record's
+    spoor_clunk(n);
+    return NULL;
+}
+
+static int again_woken(void *arg) {
+    return ((const struct poll_waiter *)arg)->ready ? 1 : 0;
+}
+
+// Open the name for all who wait. `busy` is this caller's, and is cleared on the one way out.
+// A stop does not keep it: whoever stops a program would stop everybody's path through this
+// mount. The 9P client ends the handshake where it would park, and *stopped says so.
+static struct Spoor *again_open(struct p9_again *g, struct Spoor *src, u64 walker, int *why,
+                                bool *stopped) {
+    struct Thread *t = current_thread();
+    u64 t0 = timer_now_ns();
+    t->stop_gives_up = STOP_GIVES_UP;
+    struct Spoor *root = devsrv_open_again(&g->of, walker, why);
+    *stopped = !root && t->stop_gives_up == STOP_GAVE_UP;
+    t->stop_gives_up = STOP_PARKS;
+    bool limit = !root && timer_now_ns() - t0 >= SRVCONN_HANDSHAKE_DEADLINE_NS;
+    if (root) {
+        struct p9_attached *b = root_session(root);
+        b->again    = g;
+        spoor_path_transplant(root, src);   // the name an entry shows, while nobody else has the root
+        spoor_ref(root);                // the record's; the other is the caller's
+    }
+    spin_lock(&g->lock);
+    if (root)  { g->sessions++; g->next = root; }
+    if (limit) g->limits++;
+    g->busy = false;
+    spin_unlock(&g->lock);
+    poll_waiter_list_wake(&g->waiters);
+    return root;
+}
+
+u64 p9_attached_newest(struct p9_attached *a, const struct Spoor *src) {
+    struct p9_again *g = a->again;
+    if (!g || !is_root(src)) return 0;
+    spin_lock(&g->lock);
+    u64 devno = g->next ? g->next->devno : 0;
+    spin_unlock(&g->lock);
+    return devno == src->devno ? 0 : devno;
+}
+
+struct Spoor *p9_attached_again(struct p9_attached *a, struct Spoor *src, int *why) {
+    *why = 0;
+    // The caller's Spoor holds `a`, and `a` the record.
+    struct p9_again *g = a->again;
+    if (!g || !is_root(src) || !p9_client_is_gone(a->client)) return NULL;
+
+    struct Thread     *t = current_thread();
+    const u64          walker = t->proc ? proc_stripes(t->proc) : 0;
+    struct Rendez      r;
+    struct poll_waiter pw;
+    rendez_init(&r);
+    poll_waiter_init(&pw, &r);
+    u64  seen   = 0;
+    bool waited = false;
+    for (;;) {
+        struct Spoor *n = again_next(g);
+        if (n) return n;
+        // The server itself would wait for its own answer, and as one who waits it would hold up
+        // the one who opens as well, whom it has yet to accept.
+        if (devsrv_again_is_mine(&g->of, walker)) { *why = T_E_IO; return NULL; }
+        // The hook first, then `busy`: the one who opens clears it and then walks the list.
+        pw.ready = false;
+        poll_waiter_list_register(&g->waiters, &pw);
+        spin_lock(&g->lock);
+        // Those who sat through an opening that ran into the time limit are told so: each of
+        // them would run into it in turn.
+        bool limit = waited && g->limits != seen;
+        bool opens = !limit && !g->busy && !g->next;
+        bool waits = !limit && g->busy;
+        if (opens)            g->busy = true;
+        if (waits && !waited) { seen = g->limits; waited = true; }
+        spin_unlock(&g->lock);
+        int sr = waits ? tsleep_noteintr(&r, again_woken, &pw, 0) : TSLEEP_AWOKEN;
+        poll_waiter_list_unregister(&pw);
+        if (opens) {
+            bool stopped;
+            n = again_open(g, src, walker, why, &stopped);
+            if (stopped) {
+                *why = 0;
+                // The turn is another's by now. Stopped here, this one holds nothing that
+                // anybody waits for; afterwards it looks again like the rest.
+                if (proc_stop_sleeper_park(t) == SLEEP_OK) continue;
+                *why = T_E_IO;
+                return NULL;
+            }
+            if (*why != T_E_INTR && *why != T_E_NOMEM) *why = 0;
+            return n;
+        }
+        if (limit) return NULL;
+        if (sr == TSLEEP_NOTEINTR) *why = T_E_INTR;
+        if (sr == TSLEEP_INTR)     *why = T_E_IO;
+        if (*why) return NULL;
+    }
 }
 
 // =============================================================================

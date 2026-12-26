@@ -1376,7 +1376,7 @@ void test_sys_hypha_calls_are_never_shortened(void) {
     TEST_EXPECT_EQ(g_hs[28], (s64)2, "and that hypha is freed: nor did the read");
 }
 
-// readv and writev of a Linux Proc: one call, one transfer.
+// readv and writev of a Linux Proc, and SYS_VECTOR_IO: one call, one transfer.
 #define HV_ARRAY  0u            // the iovec array, in the child's memory
 #define HV_DATA   4096u         // and the bytes its entries name
 static struct { u64 base, len; } g_hv_iov[8];
@@ -1388,9 +1388,22 @@ static void hv_entry(u32 i, u64 base, u64 len) {
     g_hv_iov[i].base = base;
     g_hv_iov[i].len  = len;
 }
+static bool g_hv_native;
+static s64 hv_raw(u64 linux_nr, hidx_t fd, u64 at, u64 count) {
+    if (!g_hv_native) return hs_call(linux_nr, (u64)fd, at, count);
+    struct exception_context x;
+    for (int i = 0; i < 31; i++) x.regs[i] = 0;
+    x.regs[0] = (u64)fd;
+    x.regs[1] = at;
+    x.regs[2] = count;
+    x.regs[4] = linux_nr == VIV_LINUX_WRITEV ? SYS_VECTOR_WRITE : 0;
+    x.regs[8] = SYS_VECTOR_IO;
+    TEST_SYSCALL_DISPATCH(&x);
+    return (s64)x.regs[0];
+}
 static s64 hv_call(u64 linux_nr, hidx_t fd, u64 u, u32 count) {
     if (!hv_put(u, count)) return -7776;
-    return hs_call(linux_nr, (u64)fd, u + HV_ARRAY, count);
+    return hv_raw(linux_nr, fd, u + HV_ARRAY, count);
 }
 
 // A read that always fills what it is given. With `stored` unset it stands for a
@@ -1422,7 +1435,7 @@ static void hv_child(void *arg) {
     const u64 u = (u64)va, d = u + HV_DATA;
     hy_fill(hy_buf()->out, 9, 3000);
     if (uaccess_copy_out(d, hy_buf()->out, 3000) != 0) exits("fixture");
-    self->phenotype = PHENO_LINUX;
+    if (!g_hv_native) self->phenotype = PHENO_LINUX;
 
     // Three entries, one of them empty, make one message.
     hv_entry(0, d, 1000);
@@ -1478,7 +1491,8 @@ static void hv_child(void *arg) {
     hv_entry(0, 0, 0);
     hs_note(hv_call(VIV_LINUX_WRITEV, 900, u, 1));              // 21
     hs_note(hv_call(VIV_LINUX_WRITEV, wr, u, 1));               // 22
-    hs_note(hs_call(VIV_LINUX_READV, (u64)rd, u, VIV_UIO_MAXIOV + 1)); // 23
+    hs_note(hv_raw(VIV_LINUX_READV, rd, u,
+                   (g_hv_native ? SYS_VECTOR_MAX : VIV_UIO_MAXIOV) + 1)); // 23
 
     // No kernel buffer for more than 4 KiB: a message is refused, never cut.
     hs_note(sys_write_for_proc(self, e[0], hy_buf()->out, 150));        // 24
@@ -1517,8 +1531,11 @@ static void hv_child(void *arg) {
     exits("ok");
 }
 
-void test_sys_hypha_vectored_call_is_one_transfer(void) {
-    TEST_ASSERT(hs_run(hv_child), "the child ran its calls");
+static void hv_expect(bool native) {
+    g_hv_native = native;
+    const bool ran = hs_run(hv_child);
+    g_hv_native = false;               // the tests after this one make Linux calls
+    TEST_ASSERT(ran, "the child ran its calls");
     TEST_EXPECT_EQ(g_hs[0], (s64)3000, "writev of three entries");
     TEST_EXPECT_EQ(g_hs[1], (s64)3000, "is one message");
     TEST_EXPECT_EQ(g_hs[2], (s64)1, "of all their bytes in order");
@@ -1554,6 +1571,9 @@ void test_sys_hypha_vectored_call_is_one_transfer(void) {
     TEST_ASSERT(g_hs[33] == 4096 && g_hs[34] == 1, "a file that can wait is read once, though its read was full");
     TEST_ASSERT(g_hs[35] == 8000 && g_hs[36] == 2, "control: one that cannot is read to the end");
 }
+
+void test_sys_hypha_vectored_call_is_one_transfer(void) { hv_expect(false); }
+void test_sys_hypha_native_vector_is_one_transfer(void) { hv_expect(true); }
 
 // The longest vectored write: 1024 entries that all name the same memory, to a file
 // that takes everything at once, as /dev/null does.

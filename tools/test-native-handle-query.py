@@ -69,7 +69,7 @@ checks = {
         r'\+#define SYS_thyla_lstat\s+136\b'],
     'usr/lib/pouch/patches/0065-pouch-file-locks.patch': [
         r'\+#define SYS_thyla_file_lock\s+137\b'],
-    'kernel/include/thylacine/vivarium.h': [r'#define VIV_NATIVE_CEILING\s+145\b'],
+    'kernel/include/thylacine/vivarium.h': [r'#define VIV_NATIVE_CEILING\s+146\b'],
     'kernel/vivarium.c': [
         r'VIV_LINUX_KILL == SYS_HANDLE_FLAGS_GET',
         r'\{ VIV_LINUX_KILL,\s+VIV_TIER2 \}',
@@ -94,13 +94,13 @@ failed = []
 for name, patterns in checks.items():
     source = (r / name).read_text()
     if a.mutant == 'ceiling' and name.endswith('vivarium.h'):
-        source, n = re.subn(r'(#define VIV_NATIVE_CEILING\s+)145\b', r'\g<1>144', source)
+        source, n = re.subn(r'(#define VIV_NATIVE_CEILING\s+)146\b', r'\g<1>145', source)
         assert n == 1
     for pattern in patterns:
         if len(re.findall(pattern, source)) != 1:
             failed.append((name, pattern))
 if a.mutant == 'ceiling':
-    assert failed == [('kernel/include/thylacine/vivarium.h', r'#define VIV_NATIVE_CEILING\s+145\b')], failed
+    assert failed == [('kernel/include/thylacine/vivarium.h', r'#define VIV_NATIVE_CEILING\s+146\b')], failed
     print('PASS ceiling mutant refused by the pin')
     raise SystemExit(0)
 assert not failed, failed

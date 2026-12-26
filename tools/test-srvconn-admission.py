@@ -26,7 +26,7 @@ def function(name):
 bodies = "\n".join(function(n) for n in (
     "srv_domain_create", "srv_domain_ref", "srv_domain_unref", "srv_domain_snapshot", "srv_domain_counts",
     "srvconn_reserve", "srvconn_unreserve", "srvconn_create_in", "srvconn_create",
-    "srvconn_ref", "srvconn_teardown", "srvconn_unref"))
+    "srvconn_ref", "chan_unmark_locked", "srvconn_teardown", "srvconn_unref"))
 constants = []
 for path, names in (
     ("devsrv.h", ["SRV_MAX_CONNS", "SRV_CREDIT_DEFAULT", "SRV_CREDIT_BULK", "SRV_CREDITS_GLOBAL", "SRV_CREDITS_DOMAIN", "SRV_CREDITS_SESSIONS", "SRV_MAX_DOMAINS"]),
@@ -59,17 +59,18 @@ struct srv_admission_snapshot { u32 local_count, session_count, global_count, do
 struct poll_defer_ops { int unused; };
 struct poll_deferred { int bound; };
 static const struct poll_defer_ops g_srvconn_defer_ops;
-struct channel { void *buf; int lock, rendez, wrendez, role_waiters; bool eof; struct poll_deferred role_owed; };
+struct srvconn_chan { void *buf; int lock, rendez, wrendez, role_waiters; bool eof, starved; struct poll_deferred role_owed; };
 struct SrvConn {
     u64 magic, peer_stripes, server_stripes, client_deadline_ns;
     int ref, lock, state, peer_pid, poll_list, room_list;
     bool peer_console, client_timed_out;
     u32 msize, credit_charge, peer_principal, server_principal;
     struct SrvDomain *domain;
-    struct channel c2s, s2c;
+    struct srvconn_chan c2s, s2c;
     struct poll_deferred poll_owed, room_owed;
 };
 static u64 g_srvconn_created, g_srvconn_freed;
+static u32 g_srvconn_starved;
 static u32 g_srvconn_reserved, g_srvconn_session_reserved, g_srv_domains;
 static u32 g_srvconn_credits, g_srvconn_session_credits;
 static spin_lock_t g_srv_admission_lock;
@@ -89,7 +90,7 @@ static void kfree(void *p) {
     if (free_hook) { void (*hook)(void) = free_hook; free_hook = NULL; hook(); }
     CHECK(blocks > 0, "double free"); blocks--; free(p);
 }
-static void chan_init(struct channel *c, void *b, u32 cap) { (void)cap; c->buf = b; }
+static void chan_init(struct srvconn_chan *c, void *b, u32 cap) { (void)cap; c->buf = b; }
 static void spin_lock_init(int *p) { *p = 0; }
 static void spin_lock(int *p) { CHECK(!*p, "recursive fixture lock"); *p = 1; }
 static void spin_unlock(int *p) { CHECK(*p, "unheld fixture lock"); *p = 0; }
@@ -255,7 +256,9 @@ int main(void) {
     allocation_hook = expect_full;
     held[SRV_MAX_CONNS - 1] = make();
     CHECK(held[SRV_MAX_CONNS - 1], "last slot refused"); expect_full();
+    held[0]->s2c.starved = true; g_srvconn_starved = 1;
     srvconn_ref(held[0]); srvconn_teardown(held[0]); srvconn_teardown(held[0]);
+    CHECK(!held[0]->s2c.starved && g_srvconn_starved == 0, "a torn conn keeps no starved mark");
     srvconn_unref(held[0]); expect_full();
     // Reenter during final freeing: capacity may return only AFTER storage.
     free_hook = expect_full; srvconn_unref(held[0]);

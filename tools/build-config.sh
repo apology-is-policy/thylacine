@@ -147,6 +147,9 @@ bc_def pool DISK_SIZE string 16M "env:THYLACINE_DISK_SIZE" \
 bc_def pool MKFS_SEED string "" "env:THYLACINE_MKFS_SEED" \
   "mkfs RNG seed" \
   "Pin the pool mkfs RNG seed to make pool.img reproducible. Empty = a fresh random seed each pool bake (which also re-keys ramfs -- keep the paired set together)."
+bc_def pool MKFS_CIPHER "choice:aegis256,xchacha20-siv" aegis256 "env:THYLACINE_MKFS_CIPHER" \
+  "Pool cipher" \
+  "What seals the pool, for its whole life. aegis256 wants a processor with AES instructions and is very slow without them (a Pi 400: 7 MiB/s against 130); xchacha20-siv is for those (--with pi). A preserved pool keeps the cipher it was made with."
 bc_def pool MKFS_PRESERVE bool n "env:THYLACINE_MKFS_PRESERVE" \
   "Preserve pool content" \
   "Skip re-populating the pool: reuse the existing pool.img + system.key. Fast rebuilds when only the kernel/userspace changed, not the pool corpus."
