@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+# keepserve.py DIR PORT TLSPORT [CERTFILE]: serves DIR for keep.html: a cookie that no script can read, a request that is moved, an answer that is packed; for sites.html
+# what a page of another site needs (its answers name the asking page's origin), and /saw, whose title names the cookies that came;
+# on TLSPORT the same with a certificate nobody vouches for (made here, a copy to CERTFILE): a browser that shows a page from it checks nothing.
+# /how says in its title which way the request came; ?set asks for https from now on, ?forget takes that back.
+import gzip, http.server, os, socketserver, ssl, subprocess, sys, tempfile, threading
+root,port,tls=sys.argv[1],int(sys.argv[2]),int(sys.argv[3])
+class Answer(http.server.SimpleHTTPRequestHandler):
+    protocol_version='HTTP/1.1'
+    def __init__(self,*a): super().__init__(*a,directory=root)
+    def say(self,body,status=200,**heads):
+        self.send_response(status)
+        for c in getattr(self,'cookies',[]): self.send_header('Set-Cookie',c)
+        self.cookies=[]
+        for k,v in heads.items(): self.send_header(k.replace('_','-'),v)
+        if self.headers.get('Origin'): self.send_header('Access-Control-Allow-Origin',self.headers['Origin']); self.send_header('Access-Control-Allow-Credentials','true')
+        self.send_header('Content-Length',str(len(body))); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(body)
+    def do_GET(self):
+        if self.path=='/cookie': return self.say((self.headers.get('Cookie') or '').encode(),Content_Type='text/plain')
+        if self.path.startswith('/hop?'): return self.say(b'',302,Location=self.path[5:])
+        if self.path.startswith('/how'):
+            tls=isinstance(self.connection,ssl.SSLSocket); h={'?set':'max-age=86400; includeSubDomains','?forget':'max-age=0'}.get(self.path[4:])
+            return self.say(('<!doctype html><title>how: %s</title>'%('https' if tls else 'http')).encode(),Content_Type='text/html',**({'Strict_Transport_Security':h} if h else {}))
+        if self.path=='/saw':
+            n=' '.join(sorted(c.split('=')[0] for c in (self.headers.get('Cookie') or '').split('; ') if c)) or 'nothing'
+            return self.say(('<!doctype html><title>saw: %s</title>'%n).encode(),Content_Type='text/html')
+        if self.path=='/framed': return self.say(b'<!doctype html><script>parent.postMessage(document.cookie, "*")</script>',Content_Type='text/html')
+        if self.path=='/moved': return self.say(b'',302,Location='/packed')
+        if self.path=='/packed':
+            assert 'gzip' in self.headers.get('Accept-Encoding',''), 'gzip was not asked for'
+            return self.say(gzip.compress(b'packed '*2000),Content_Type='text/plain',Content_Encoding='gzip')
+        super().do_GET()
+    def do_POST(self):
+        sent=self.rfile.read(int(self.headers.get('Content-Length') or 0)).decode()
+        if self.path=='/set': self.cookies=sent.split('\n'); return self.say(b'')
+        self.say(b'',Set_Cookie='served=thylacine; Max-Age=86400; HttpOnly; Path=/')
+    def log_message(self,f,*a): print('SERVED',f%a,flush=True)
+class Serve(http.server.ThreadingHTTPServer):
+    def server_bind(self): socketserver.TCPServer.server_bind(self); self.server_name,self.server_port=self.server_address # upstream asks for the address's name: seconds
+d=tempfile.mkdtemp(); pem=d+'/own.pem'
+subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','2','-subj','/CN=127.0.0.1','-addext','subjectAltName=IP:127.0.0.1,DNS:strict.test,DNS:*.strict.test','-keyout',d+'/k','-out',d+'/c'],check=True,capture_output=True)
+open(pem,'w').write(open(d+'/k').read()+open(d+'/c').read())
+if len(sys.argv)>4: open(sys.argv[4],'w').write(open(d+'/c').read())
+a=Serve(('127.0.0.1',port),Answer); b=Serve(('127.0.0.1',tls),Answer)
+c=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); c.load_cert_chain(pem); b.socket=c.wrap_socket(b.socket,server_side=True)
+threading.Thread(target=b.serve_forever,daemon=True).start(); print('SERVING',flush=True); a.serve_forever()

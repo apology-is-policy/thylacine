@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>keep: ...</title>
+<style>body { margin: 0; background: #fff; color: #000; font: 20px sans-serif } p { margin: 20px }</style>
+<p id="said">Loaded twice with one home: the first time something is left in every store, the second time all of it has to be there.</p>
+<script>
+// The title says what was found: "keep: first" (nothing, all of it written now), "keep: again" (everything), or what is wrong.
+// With "?served" the server has a part too: keepserve.py sets a cookie no script can read, moves a request and packs an answer.
+const word = "thylacine";
+const waited = (name, promise) => Promise.race([promise, new Promise((_, no) => setTimeout(() => no(new Error(name + " took too long")), 15000))]);
+const asked = request => new Promise((yes, no) => { request.onsuccess = () => yes(request.result); request.onerror = () => no(request.error); });
+const opened = () => { const request = indexedDB.open("keep", 1); request.onupgradeneeded = () => request.result.createObjectStore("words"); return asked(request); };
+const stores = {
+    cookie: {
+        read: async () => (document.cookie.match(/(?:^|; )word=([^;]*)/) || [])[1],
+        write: async () => { document.cookie = "word=" + word + "; max-age=86400"; },
+    },
+    local: {
+        read: async () => localStorage.getItem("word"),
+        write: async () => localStorage.setItem("word", word),
+    },
+    database: {
+        read: async () => { const db = await opened(); const found = await asked(db.transaction("words").objectStore("words").get(1)); db.close(); return found; },
+        write: async () => {
+            const db = await opened(), t = db.transaction("words", "readwrite");
+            t.objectStore("words").put(word, 1);
+            await new Promise((yes, no) => { t.oncomplete = yes; t.onabort = () => no(t.error); });
+            db.close();
+        },
+    },
+    cache: {
+        read: async () => { const found = await caches.match("/word"); return found && found.text(); },
+        write: async () => (await caches.open("keep")).put("/word", new Response(word)),
+    },
+};
+if (location.search == "?served") {
+    stores.served = {
+        read: async () => { const text = await (await fetch("/cookie")).text(); return /(?:^|; )served=thylacine(?:;|$)/.test(text) ? word : undefined; },
+        write: async () => { const answer = await fetch("/cookie", { method: "POST" }); if (!answer.ok) throw new Error("status " + answer.status); },
+    };
+}
+(async () => {
+    const wrong = [], there = [], names = Object.keys(stores);
+    for (const name of names) {
+        try {
+            const found = await waited(name, stores[name].read());
+            if (found == word) there.push(name);
+            else if (found !== undefined && found !== null) wrong.push(name + " holds " + JSON.stringify(found));
+        } catch (e) { wrong.push(name + ": " + e.message); }
+    }
+    if (!there.length && !wrong.length)
+        for (const name of names)
+            try { await waited(name, stores[name].write()); } catch (e) { wrong.push(name + " was not written: " + e.message); }
+    else if (there.length != names.length && !wrong.length)
+        wrong.push("only " + there.join(", ") + " kept");
+    if (location.search == "?served") {
+        if (document.cookie.includes("served")) wrong.push("a script reads the server's cookie");
+        try {
+            const answer = await waited("moved", fetch("/moved")), text = await answer.text();
+            if (!answer.redirected || text != "packed ".repeat(2000)) wrong.push("moved and packed: " + answer.status + ", " + text.length + " characters");
+        } catch (e) { wrong.push("moved: " + e.message); }
+    }
+    const said = wrong.length ? wrong.join("; ") : there.length ? "again" : "first";
+    document.getElementById("said").textContent = said;
+    document.title = "keep: " + said.replaceAll("...", "");
+})();
+</script>
