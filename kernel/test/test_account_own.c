@@ -33,6 +33,7 @@
 #define USED(a) account_used((a), CLASS_ALLOC)
 #define META(a) account_used((a), CLASS_META)
 #define HELD(a) account_reserved_for_test((a), CLASS_ALLOC)
+#define KEPT(a) account_used((a), CLASS_RETAIN)
 #define OWN_META 1u         // what an account costs the one above it, and the pool
 #define OC(c, msg) do { if (!(c)) { error = msg; goto done; } } while (0)
 
@@ -313,22 +314,22 @@ static const char *own_ring_keeps_foreign(struct MemoryAccount *a) {
     hidx_t fd = -1;
     u64 va = 0;
     OC(sys_loom_setup_for_proc(me, 8, 0, &kp, &fd) == 0, "a ring");
-    u64 base = USED(a);
+    u64 base = KEPT(a);
     spin_lock(&me->as->lock);
     int rc = vma_find_gap(me, OWN_BUF, EXEC_USER_BURROW_BASE, EXEC_USER_BURROW_TOP, &va);
     if (rc == 0) rc = burrow_share_into(me, g_own_foreign, va, VMA_PROT_RW);
     spin_unlock(&me->as->lock);
     OC(rc == 0, "a share");
     struct loom_buf_reg buf = { .va = va, .len = OWN_BUF };
-    OC(sys_loom_register_buffers_for_proc(me, fd, &buf, 1) == 0, "is registered");
-    // The mapping's tables are this account's as well, so what counts is what comes and goes.
-    OC(USED(a) >= base + OWN_BUF_PAGES, "the ring's claim is on this account");
-    OC(sys_burrow_detach_for_proc(me, va, OWN_BUF) == 0, "the mapping goes");
-    u64 kept = USED(a);
-    OC(kept >= base + OWN_BUF_PAGES, "and the claim stays");
-    OC(sys_loom_register_buffers_for_proc(me, fd, NULL, 0) == 0 && USED(a) + OWN_BUF_PAGES == kept, "until the ring lets go");
+    OC(KEPT(a) == base && own_limit(a, CLASS_RETAIN, base + OWN_BUF_PAGES - 1u), "room for less than the block");
+    OC(sys_loom_register_buffers_for_proc(me, fd, &buf, 1) == -T_E_NOMEM && KEPT(a) == base, "refuses it whole");
+    OC(own_limit(a, CLASS_RETAIN, base + OWN_BUF_PAGES), "room for the block");
+    OC(sys_loom_register_buffers_for_proc(me, fd, &buf, 1) == 0, "lets it in");
+    OC(KEPT(a) == base + OWN_BUF_PAGES, "the ring's claim is on this account");
+    OC(sys_burrow_detach_for_proc(me, va, OWN_BUF) == 0 && KEPT(a) == base + OWN_BUF_PAGES, "and stays when the mapping goes");
+    OC(sys_loom_register_buffers_for_proc(me, fd, NULL, 0) == 0 && KEPT(a) == base, "until the ring lets go");
 done:
-    (void)own_limit(a, CLASS_ALLOC, ACCOUNT_LIMIT_NONE);
+    (void)own_limit(a, CLASS_RETAIN, ACCOUNT_LIMIT_NONE);
     if (fd >= 0) (void)handle_close(me, fd);
     return error;
 }
