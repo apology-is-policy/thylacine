@@ -1,13 +1,17 @@
-// The system a person has (docs/MAC-RUNNER.md 4.7). It is made at the first run from the guest in the
-// app's bundle, which macrunner/pack-guest.py packed, and it is theirs from then on. Its files are of
+// The systems a person has (docs/MAC-RUNNER.md 4.7). The first is made at the first run from the guest in
+// the app's bundle, which macrunner/pack-guest.py packed, and it is theirs from then on. Its files are of
 // one bake, because the ramfs has the pool's key in it: an app that carries a newer guest goes on with
-// the system that is here.
+// the system that is here, and makes one of the newer guest beside it when the person asks for that.
+use std::ffi::CString;
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crate::flush;
+use crate::vm::Guest;
 
 const FORMAT: &str = "thylacine guest 1";
 
@@ -27,35 +31,51 @@ struct Packed {
     runs: Vec<(u64, u64)>,
 }
 
+/// The Contents of this app's bundle.
+pub fn contents() -> Result<PathBuf, String> {
+    let program = std::env::current_exe()
+        .and_then(|p| p.canonicalize())
+        .map_err(|e| format!("where this app is: {e}"))?;
+    // Contents/MacOS/Thylacine
+    Ok(program.ancestors().nth(2).unwrap_or(Path::new("/")).into())
+}
+
 /// A guest as the bundle carries it.
 #[derive(Debug)]
 pub struct Template {
     data: PathBuf,
     files: Vec<Packed>,
-    total: u64,
+    /// How many bytes it has, and their SHA-256.
+    pub total: u64,
+    pub sum: String,
 }
 
 impl Template {
-    fn in_bundle() -> Result<Template, String> {
-        let program = std::env::current_exe()
-            .and_then(|p| p.canonicalize())
-            .map_err(|e| format!("where this app is: {e}"))?;
-        // Contents/MacOS/Thylacine
-        let contents = program.ancestors().nth(2).unwrap_or(Path::new("/"));
-        Template::read(&contents.join("Resources/guest"))
+    pub fn in_bundle() -> Result<Template, String> {
+        Template::read(&contents()?.join("Resources/guest"))
             .map_err(|e| format!("There is no system in this copy of the app. {e}"))
+    }
+
+    fn no_room(&self) -> String {
+        let need = self.total.div_ceil(1_000_000);
+        format!("There is not enough room on this Mac's disk: it takes {need} MB.")
     }
 
     fn read(dir: &Path) -> Result<Template, String> {
         let (manifest, data) = (dir.join("manifest"), dir.join("data"));
         let text = fs::read_to_string(&manifest).map_err(|e| at(&manifest, e))?;
-        let (files, total) =
+        let (files, total, sum) =
             parse(&text).ok_or_else(|| at(&manifest, "not one this app can read"))?;
         let has = fs::metadata(&data).map_err(|e| at(&data, e))?.len();
         if has != total {
             return Err(at(&data, format!("{has} bytes, and not {total}")));
         }
-        Ok(Template { data, files, total })
+        Ok(Template {
+            data,
+            files,
+            total,
+            sum,
+        })
     }
 }
 
@@ -63,8 +83,8 @@ fn at(path: &Path, what: impl std::fmt::Display) -> String {
     format!("{}: {what}", path.display())
 }
 
-// The files, each of the four once, and the length of their bytes together.
-fn parse(text: &str) -> Option<(Vec<Packed>, u64)> {
+// The files, each of the four once, and the length and the sum of their bytes together.
+fn parse(text: &str) -> Option<(Vec<Packed>, u64, String)> {
     let mut lines = text.lines();
     if lines.next()? != FORMAT {
         return None;
@@ -98,17 +118,49 @@ fn parse(text: &str) -> Option<(Vec<Packed>, u64)> {
                 total = total.checked_add(length)?;
                 due -= 1;
             }
-            ["end", sum] if due == 0 => {
+            ["end", length, sum] if due == 0 => {
                 let whole = files.len() == FILES.len() && lines.next().is_none();
-                let sum: u64 = sum.parse().ok()?;
-                return (whole && sum == total).then_some((files, total));
+                let length: u64 = length.parse().ok()?;
+                let is_sum =
+                    sum.len() == 64 && sum.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+                return (whole && length == total && is_sum)
+                    .then(|| (files, total, sum.to_string()));
             }
             _ => return None,
         }
     }
 }
 
-/// The directory a person's system is in. One app at a time has it.
+/// What a system says of the guest it was made from. One that does not say it is a system all the same.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Origin {
+    /// The version of the app that made it.
+    pub app: String,
+    pub sum: String,
+    /// When it was made.
+    pub made: SystemTime,
+}
+
+impl Origin {
+    fn of(system: &Path) -> Origin {
+        let path = system.join("made-from");
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        let word = |key: &str| {
+            let line = text.lines().find_map(|l| l.strip_prefix(key));
+            line.unwrap_or_default().to_string()
+        };
+        let when = |path: &Path| fs::metadata(path).and_then(|m| m.modified());
+        Origin {
+            app: word("app "),
+            sum: word("sha256 "),
+            made: when(&path)
+                .or_else(|_| when(system))
+                .unwrap_or(SystemTime::UNIX_EPOCH),
+        }
+    }
+}
+
+/// The directory a person's systems are in. One app at a time has it.
 #[derive(Debug)]
 pub struct Home {
     dir: PathBuf,
@@ -166,31 +218,106 @@ impl Home {
         self.dir.join("folders")
     }
 
-    /// Where the system is, or will be.
+    /// Where the system that the machine starts from is, or will be.
     pub fn system(&self) -> PathBuf {
         self.dir.join("system")
     }
 
-    /// Make the system from what the bundle carries. `told` hears how much of it is written, out of
-    /// how much. The system is there whole or not at all: it is made under another name, and takes its
-    /// own when the disk has it.
-    pub fn install(&self, from: &Template, told: &dyn Fn(u64, u64)) -> Result<(), String> {
-        let part = self.dir.join("system.new");
-        // What a first run that was cut short has left.
-        let clear = || match fs::remove_dir_all(&part) {
-            Err(e) if e.kind() != ErrorKind::NotFound => Err(at(&part, e)),
+    // Where another one is kept.
+    fn kept(&self, n: u32) -> PathBuf {
+        self.dir.join(format!("system.{n}"))
+    }
+
+    fn part(&self) -> PathBuf {
+        self.dir.join("system.new")
+    }
+
+    // What a run that was cut short while it made a system has left. Nobody has used it.
+    fn clear(&self) -> Result<(), String> {
+        match fs::remove_dir_all(self.part()) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(at(&self.part(), e)),
             _ => Ok(()),
-        };
-        clear()?;
-        let made = unpack(from, &part, told).and_then(|()| {
-            fs::rename(&part, self.system())?;
+        }
+    }
+
+    pub fn origin(&self) -> Origin {
+        Origin::of(&self.system())
+    }
+
+    /// The systems beside the one that the machine starts from, the newest first.
+    pub fn beside(&self) -> Vec<(u32, Origin)> {
+        let mut all: Vec<(u32, Origin)> = fs::read_dir(&self.dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let n: u32 = entry
+                    .file_name()
+                    .to_str()?
+                    .strip_prefix("system.")?
+                    .parse()
+                    .ok()?;
+                // Its name as this app writes it, and not another that reads as the same number.
+                let dir = self.kept(n);
+                (entry.path() == dir && dir.is_dir()).then(|| (n, Origin::of(&dir)))
+            })
+            .collect();
+        all.sort_by(|a, b| (b.1.made, b.0).cmp(&(a.1.made, a.0)));
+        all
+    }
+
+    /// Make the system from what the bundle carries. `told` hears how much of it is written, out of
+    /// how much.
+    pub fn install(&self, from: &Template, told: &dyn Fn(u64, u64)) -> Result<(), String> {
+        self.make(from, &self.system(), told)
+    }
+
+    /// The same beside the one that is there, which is not touched. Returns its number, for `take`.
+    pub fn add(&self, from: &Template, told: &dyn Fn(u64, u64)) -> Result<u32, String> {
+        let free = |n: &u32| fs::symlink_metadata(self.kept(*n)).is_err();
+        let n = (1..).find(free).ok_or("there are too many systems")?;
+        self.make(from, &self.kept(n), told).map(|()| n)
+    }
+
+    /// Whether system `n`, which is kept, has what a machine starts from.
+    pub fn whole(&self, n: u32) -> Result<(), String> {
+        Guest::of_build(&self.kept(n)).map(drop)
+    }
+
+    /// Whether this Mac's disk has the room for one more. Where the disk does not say, the making finds out.
+    pub fn room(&self, from: &Template) -> Result<(), String> {
+        match room_on(&self.dir) {
+            Ok(room) if room < from.total => Err(from.no_room()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Have the machine start from system `n`, and keep the other one in its place. The two change names in
+    /// one step, so that there is a system at any moment and none is lost. An error means that nothing has
+    /// changed. No machine may be running.
+    pub fn take(&self, n: u32) -> Result<(), String> {
+        let (system, other) = (self.system(), self.kept(n));
+        self.whole(n)?;
+        swap(&system, &other).map_err(|e| at(&other, e))?;
+        sync(&self.dir).map_err(|e| {
+            // Perhaps not on the disk, so the next start could find either: back to the one it was.
+            swap(&system, &other).ok();
+            at(&self.dir, e)
+        })
+    }
+
+    // The system is there whole or not at all: it is made under another name, and takes its own when the
+    // disk has it.
+    fn make(&self, from: &Template, to: &Path, told: &dyn Fn(u64, u64)) -> Result<(), String> {
+        self.clear()?;
+        let made = unpack(from, &self.part(), told).and_then(|()| {
+            fs::rename(self.part(), to)?;
             sync(&self.dir)
         });
         made.map_err(|e| {
-            clear().ok();
+            self.clear().ok();
             if e.kind() == ErrorKind::StorageFull {
-                let need = from.total.div_ceil(1_000_000);
-                return format!("There is not enough room on this Mac's disk: it takes {need} MB.");
+                return from.no_room();
             }
             at(&self.dir, e)
         })
@@ -211,13 +338,17 @@ pub fn own(dir: Option<PathBuf>) -> Result<(Home, Option<Template>), String> {
         false => Some(Template::in_bundle()?),
     };
     let home = Home::open(&dir)?;
+    // One that does not go takes room, and keeps nobody from the system that they have.
+    if let Err(e) = home.clear() {
+        eprintln!("thylacine-mac: {e}");
+    }
     // Another app may have made it in the meantime.
     let template = template.filter(|_| !there(&home.dir));
     Ok((home, template))
 }
 
 // CommonCrypto's SHA-256, which is in every macOS program's libSystem.
-struct Sum([u32; 26]);
+pub struct Sum([u32; 26]);
 
 extern "C" {
     fn CC_SHA256_Init(c: *mut [u32; 26]) -> libc::c_int;
@@ -246,10 +377,50 @@ impl Sum {
         unsafe { CC_SHA256_Final(sum.as_mut_ptr(), &mut self.0) };
         sum.iter().map(|b| format!("{b:02x}")).collect()
     }
+
+    pub fn of(data: &[u8]) -> String {
+        let mut sum = Sum::new();
+        sum.add(data);
+        sum.end()
+    }
+
+    pub fn of_file(path: &Path) -> io::Result<String> {
+        let (mut file, mut sum) = (File::open(path)?, Sum::new());
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            match file.read(&mut buf)? {
+                0 => return Ok(sum.end()),
+                n => sum.add(&buf[..n]),
+            }
+        }
+    }
 }
 
 fn sync(dir: &Path) -> io::Result<()> {
     flush::file(&File::open(dir)?)
+}
+
+// How many bytes a person can still write on the disk that `dir` is on.
+pub fn room_on(dir: &Path) -> io::Result<u64> {
+    let dir = CString::new(dir.as_os_str().as_bytes())?;
+    // SAFETY: a struct of numbers, for which zero is one.
+    let mut disk: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a string that ends in a zero and a place for the answer, for as long as the call takes.
+    match unsafe { libc::statfs(dir.as_ptr(), &mut disk) } {
+        // Not statvfs, whose count of blocks has 32 bits here: 16 TB.
+        0 => Ok(disk.f_bavail.saturating_mul(u64::from(disk.f_bsize))),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+fn swap(a: &Path, b: &Path) -> io::Result<()> {
+    let name = |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(io::Error::from);
+    let (a, b) = (name(a)?, name(b)?);
+    // SAFETY: two strings that end in a zero, for as long as the call takes.
+    match unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
 }
 
 fn unpack(from: &Template, part: &Path, told: &dyn Fn(u64, u64)) -> io::Result<()> {
@@ -287,11 +458,16 @@ fn unpack(from: &Template, part: &Path, told: &dyn Fn(u64, u64)) -> io::Result<(
         flush::file(&file)?;
         sync(dir)?;
     }
+    let sum = sum.end();
+    if sum != from.sum {
+        let what = "what this copy of the app carries is not what was packed";
+        return Err(io::Error::new(ErrorKind::InvalidData, what));
+    }
     // Which guest this is, for an app of a later version that has a newer one: nothing else in the
     // system says it.
     let mut from = File::create(part.join("made-from"))?;
     let app = env!("CARGO_PKG_VERSION");
-    write!(from, "{FORMAT}\napp {app}\nsha256 {}\n", sum.end())?;
+    write!(from, "{FORMAT}\napp {app}\nsha256 {sum}\n")?;
     flush::file(&from)?;
     sync(part)
 }
@@ -331,7 +507,8 @@ mod tests {
     const POOL: u64 = 100 << 20;
     const MANIFEST: &str = "thylacine guest 1\nfile kernel/thylacine.bin 6 1\nrun 0 6\n\
         file ramfs.cpio 5 1\nrun 0 5\nfile disk.img 65536 0\n\
-        file fixtures/pool.img 104857600 2\nrun 0 5\nrun 104857596 4\nend 20\n";
+        file fixtures/pool.img 104857600 2\nrun 0 5\nrun 104857596 4\n\
+        end 20 d064d74b176dd74d6abb4b10b12c396e88130e4ca383a95e7a2c0e0c61657b6d\n";
     const DATA: &[u8] = b"kernelramfsfirstlast";
     const SUM: &str = "d064d74b176dd74d6abb4b10b12c396e88130e4ca383a95e7a2c0e0c61657b6d"; // shasum -a 256
 
@@ -367,7 +544,185 @@ mod tests {
         assert!(said[1].starts_with("app "));
         assert_eq!(said[2], format!("sha256 {SUM}"));
         // It is what the machine starts from.
-        crate::vm::Guest::of_build(&system).unwrap();
+        Guest::of_build(&system).unwrap();
+        let origin = home.origin();
+        assert_eq!(origin.sum, SUM);
+        assert_eq!(origin.app, env!("CARGO_PKG_VERSION"));
+        assert!(origin.made.elapsed().unwrap().as_secs() < 60);
+        assert_eq!(home.beside(), []);
+    }
+
+    fn pool_of(system: &Path) -> Vec<u8> {
+        fs::read(system.join("ramfs.cpio")).unwrap()
+    }
+
+    #[test]
+    fn a_new_system_is_made_beside_the_old_and_each_can_be_gone_back_to() {
+        let d = Dir::new("beside");
+        let template = d.template();
+        let home = Home::open(&d.home()).unwrap();
+        home.install(&template, &|_, _| ()).unwrap();
+        // What its owner did with it, and what tells an app that it is of another version.
+        fs::write(home.system().join("ramfs.cpio"), b"theirs").unwrap();
+        let old = "thylacine guest 1\napp 0.0.0\nsha256 0123\n";
+        fs::write(home.system().join("made-from"), old).unwrap();
+        fs::write(home.folders(), "- kept=/a/folder\n").unwrap();
+        // Names that are not this app's are nobody's system, and nor is a file.
+        for name in ["system.01", "system.x", "system.", "system.-1", "system.+4"] {
+            fs::create_dir(d.home().join(name)).unwrap();
+        }
+        fs::write(d.home().join("system.7"), "").unwrap();
+
+        let n = home.add(&template, &|_, _| ()).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(pool_of(&home.system()), b"theirs");
+        assert_eq!(home.origin().app, "0.0.0");
+        let beside = home.beside();
+        assert_eq!(beside.len(), 1);
+        assert_eq!((beside[0].0, beside[0].1.sum.as_str()), (1, SUM));
+
+        home.take(1).unwrap();
+        assert_eq!(pool_of(&home.system()), b"ramfs");
+        assert_eq!(home.origin().sum, SUM);
+        let beside = home.beside();
+        assert_eq!(beside.len(), 1);
+        assert_eq!((beside[0].0, beside[0].1.app.as_str()), (1, "0.0.0"));
+        assert_eq!(beside[0].1.sum, "0123");
+        assert_eq!(pool_of(&home.kept(1)), b"theirs");
+        assert!(home.folders().exists());
+
+        home.take(1).unwrap();
+        assert_eq!(pool_of(&home.system()), b"theirs");
+        assert_eq!(pool_of(&home.kept(1)), b"ramfs");
+
+        // Another one takes the next number that nothing has, a file neither.
+        for n in 2..=6 {
+            fs::create_dir(d.home().join(format!("system.{n}"))).unwrap();
+        }
+        assert_eq!(home.add(&template, &|_, _| ()).unwrap(), 8);
+        assert!(!d.home().join("system.new").exists());
+    }
+
+    #[test]
+    fn a_new_system_that_fails_leaves_the_old_one_and_nothing_beside_it() {
+        let d = Dir::new("beside-fails");
+        let template = d.template();
+        let home = Home::open(&d.home()).unwrap();
+        home.install(&template, &|_, _| ()).unwrap();
+        fs::write(home.system().join("ramfs.cpio"), b"theirs").unwrap();
+        fs::write(&template.data, &DATA[..18]).unwrap();
+        home.add(&template, &|_, _| ()).unwrap_err();
+        assert_eq!(home.beside(), []);
+        assert!(!d.home().join("system.new").exists());
+        // One that is not there, and one with a file missing, are not taken.
+        home.take(1).unwrap_err();
+        fs::write(&template.data, DATA).unwrap();
+        assert_eq!(home.add(&template, &|_, _| ()).unwrap(), 1);
+        home.whole(1).unwrap();
+        fs::remove_file(home.kept(1).join("disk.img")).unwrap();
+        home.whole(1).unwrap_err();
+        let why = home.take(1).unwrap_err();
+        assert!(why.contains("disk.img"), "{why}");
+        assert_eq!(pool_of(&home.system()), b"theirs");
+        assert!(home.kept(1).exists());
+    }
+
+    #[test]
+    fn a_disk_without_the_room_is_known_before_anything_is_made() {
+        let d = Dir::new("beside-room");
+        let mut template = d.template();
+        let home = Home::open(&d.home()).unwrap();
+        home.room(&template).unwrap();
+        template.total = u64::MAX;
+        let why = home.room(&template).unwrap_err();
+        assert!(why.contains("not enough room"), "{why}");
+    }
+
+    #[test]
+    fn a_change_that_the_disk_does_not_confirm_is_taken_back() {
+        let d = Dir::new("beside-unsure");
+        let template = d.template();
+        let home = Home::open(&d.home()).unwrap();
+        home.install(&template, &|_, _| ()).unwrap();
+        fs::write(home.system().join("ramfs.cpio"), b"theirs").unwrap();
+        assert_eq!(home.add(&template, &|_, _| ()).unwrap(), 1);
+        // Names can be changed in it, and it cannot be opened to be written out.
+        let mode = |m| fs::set_permissions(d.home(), fs::Permissions::from_mode(m)).unwrap();
+        mode(0o300);
+        let done = home.take(1);
+        mode(0o700);
+        done.unwrap_err();
+        assert_eq!(pool_of(&home.system()), b"theirs");
+        assert_eq!(pool_of(&home.kept(1)), b"ramfs");
+        home.take(1).unwrap();
+        assert_eq!(pool_of(&home.system()), b"ramfs");
+    }
+
+    #[test]
+    fn the_systems_are_told_the_newest_first() {
+        let d = Dir::new("order");
+        let home = Home::open(&d.home()).unwrap();
+        let at = |s| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(s);
+        for (n, made) in [(1, 2000), (2, 3000), (3, 1000), (4, 3000)] {
+            fs::create_dir(home.kept(n)).unwrap();
+            let file = File::create(home.kept(n).join("made-from")).unwrap();
+            file.set_modified(at(made)).unwrap();
+        }
+        // One that does not say when it was made has the time of its directory.
+        fs::create_dir(home.kept(5)).unwrap();
+        File::open(home.kept(5))
+            .unwrap()
+            .set_modified(at(2500))
+            .unwrap();
+        let order: Vec<u32> = home.beside().iter().map(|(n, _)| *n).collect();
+        assert_eq!(order, [4, 2, 5, 1, 3]);
+    }
+
+    #[test]
+    fn what_was_not_packed_so_is_no_system() {
+        let d = Dir::new("sum");
+        let template = d.template();
+        fs::write(&template.data, b"kernelramfsfirstlasT").unwrap();
+        let home = Home::open(&d.home()).unwrap();
+        let why = home.install(&template, &|_, _| ()).unwrap_err();
+        assert!(why.contains("not what was packed"), "{why}");
+        assert!(!home.system().exists());
+        assert!(!d.home().join("system.new").exists());
+    }
+
+    #[test]
+    fn what_a_run_that_was_cut_short_left_goes_at_the_next_start() {
+        let d = Dir::new("left");
+        let template = d.template();
+        let home = Home::open(&d.home()).unwrap();
+        home.install(&template, &|_, _| ()).unwrap();
+        drop(home);
+        let left = d.home().join("system.new/fixtures");
+        fs::create_dir_all(&left).unwrap();
+        fs::write(left.join("pool.img"), b"half of it").unwrap();
+        fs::create_dir(d.home().join("system.1")).unwrap();
+        let (home, template) = own(Some(d.home())).unwrap();
+        assert!(template.is_none());
+        assert!(!d.home().join("system.new").exists());
+        assert!(home.system().exists() && home.kept(1).exists());
+    }
+
+    #[test]
+    fn what_was_left_and_does_not_go_keeps_nobody_from_their_system() {
+        let d = Dir::new("left-stays");
+        let home = Home::open(&d.home()).unwrap();
+        home.install(&d.template(), &|_, _| ()).unwrap();
+        drop(home);
+        let left = d.home().join("system.new");
+        fs::create_dir(&left).unwrap();
+        fs::write(left.join("disk.img"), b"half of it").unwrap();
+        let mode = |m| fs::set_permissions(&left, fs::Permissions::from_mode(m)).unwrap();
+        mode(0o500);
+        let given = own(Some(d.home()));
+        mode(0o700);
+        assert!(left.join("disk.img").exists());
+        let (home, template) = given.unwrap();
+        assert!(template.is_none() && home.system().exists());
     }
 
     #[test]
@@ -418,7 +773,10 @@ mod tests {
 
     #[test]
     fn a_manifest_is_read_whole_or_not_at_all() {
-        assert_eq!(parse(MANIFEST).unwrap().1, DATA.len() as u64);
+        const END: &str =
+            "end 20 d064d74b176dd74d6abb4b10b12c396e88130e4ca383a95e7a2c0e0c61657b6d\n";
+        let (_, length, sum) = parse(MANIFEST).unwrap();
+        assert_eq!((length, sum.as_str()), (DATA.len() as u64, SUM));
         let without = |line: &str| {
             assert_eq!(MANIFEST.matches(line).count(), 1, "{line}");
             MANIFEST.replace(line, "")
@@ -430,9 +788,9 @@ mod tests {
         for (what, text) in [
             ("nothing", String::new()),
             ("another version", with("guest 1", "guest 2")),
-            ("cut before its end", without("end 20\n")),
-            ("more after its end", format!("{MANIFEST}end 20\n")),
-            ("another sum", with("end 20", "end 21")),
+            ("cut before its end", without(END)),
+            ("more after its end", format!("{MANIFEST}{END}")),
+            ("another length", with("end 20", "end 21")),
             ("a file short", without("file disk.img 65536 0\n")),
             (
                 "a file twice",
@@ -451,6 +809,9 @@ mod tests {
                 with("104857596 4", "18446744073709551615 4"),
             ),
             ("a word more", with("end 20", "end 20 20")),
+            ("no sum", MANIFEST.replace(&format!(" {SUM}"), "")),
+            ("a sum too short", with(SUM, &SUM[1..])),
+            ("a sum in capitals", with(SUM, &SUM.to_uppercase())),
         ] {
             assert!(parse(&text).is_none(), "{what}");
         }
