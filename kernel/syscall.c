@@ -7100,6 +7100,7 @@ static s64 sys_notify_handler(u64 handler_va) {
 // SYS_NOTED(ctx, arg) — return from a handler.
 //   arg = 0 (NCONT) — restore ctx from t->note_saved_*
 //   arg = 1 (NDFLT) — exits with the note name
+//   arg = 2 (NINTR) — NCONT, and the next system call does not wait
 // On invalid arg / not-in-handler, sets ctx->regs[0] = -1 + returns.
 static void sys_noted_handler(struct exception_context *ctx, u64 arg) {
     struct Thread *t = current_thread();
@@ -7141,6 +7142,10 @@ static void sys_noted_handler(struct exception_context *ctx, u64 arg) {
         if (notes_noted_default(ctx, t) != 0) {
             ctx->regs[0] = (u64)(s64)-1;
         }
+        return;
+    }
+    if (arg == 2) {
+        if (notes_noted_break(ctx, t) != 0) ctx->regs[0] = (u64)(s64)-1;
         return;
     }
     // Anything else — -EINVAL via -1.
@@ -10082,10 +10087,12 @@ static s64 sys_handle_flags_set_in(struct Proc *p, u64 hraw, u64 flags) {
 // can, since the source's own slot is occupied. A floor too wide to be a number
 // is clamped to HANDLE_NUMBER_MAX rather than refused here, so the checked core
 // decides it AFTER the source (a closed source is EBADF whatever the floor).
-static s64 sys_handle_dup_to_in(struct Proc *p, u64 old, u64 target, u64 flags) {
-    if (flags & ~(u64)(SYS_HANDLE_CLOSE_ON_EXEC | SYS_HANDLE_DUP_LOWEST | SYS_HANDLE_MOVE))
+static s64 sys_handle_dup_to_in(struct Proc *p, u64 old, u64 target, u64 flags,
+                                u64 devno, u64 qid_path) {
+    if (flags & ~(u64)(SYS_HANDLE_CLOSE_ON_EXEC | SYS_HANDLE_DUP_LOWEST | SYS_HANDLE_MOVE |
+                       SYS_HANDLE_EXPECT))
         return -(s64)T_E_INVAL;
-    if ((flags & SYS_HANDLE_DUP_LOWEST) && (flags & SYS_HANDLE_MOVE))
+    if ((flags & SYS_HANDLE_DUP_LOWEST) && (flags & (SYS_HANDLE_MOVE | SYS_HANDLE_EXPECT)))
         return -(s64)T_E_INVAL;
     bool cloexec = (flags & SYS_HANDLE_CLOSE_ON_EXEC) != 0;
     if (old >= (u64)HANDLE_NUMBER_MAX) return -(s64)T_E_BADF;
@@ -10096,6 +10103,11 @@ static s64 sys_handle_dup_to_in(struct Proc *p, u64 old, u64 target, u64 flags) 
     }
     if (target >= (u64)HANDLE_NUMBER_MAX) return -(s64)T_E_BADF;
     if (old == target) return -(s64)T_E_INVAL;
+    if (flags & SYS_HANDLE_EXPECT) {
+        const struct file_ident want = { devno, qid_path };
+        return handle_replace_expected(p, (hidx_t)old, (hidx_t)target, cloexec,
+                                       (flags & SYS_HANDLE_MOVE) != 0, &want);
+    }
     if (flags & SYS_HANDLE_MOVE)
         return handle_move_to(p, (hidx_t)old, (hidx_t)target, cloexec);
     return handle_dup_to_checked(p, (hidx_t)old, (hidx_t)target, cloexec);
@@ -10113,10 +10125,10 @@ static s64 sys_handle_flags_set_handler(u64 hraw, u64 flags) {
     return sys_handle_flags_set_in(t->proc, hraw, flags);
 }
 
-static s64 sys_handle_dup_to_handler(u64 old, u64 target, u64 flags) {
+static s64 sys_handle_dup_to_handler(u64 old, u64 target, u64 flags, u64 devno, u64 qid_path) {
     struct Thread *t = current_thread();
     if (!t || !t->proc) return -(s64)T_E_INVAL;
-    return sys_handle_dup_to_in(t->proc, old, target, flags);
+    return sys_handle_dup_to_in(t->proc, old, target, flags, devno, qid_path);
 }
 
 #ifdef KERNEL_TESTS
@@ -10131,7 +10143,11 @@ s64 sys_handle_flags_set_for_test(struct Proc *p, u64 h, u64 flags) {
 #endif // KERNEL_TESTS
 #ifdef KERNEL_TESTS
 s64 sys_handle_dup_to_for_test(struct Proc *p, u64 old, u64 target, u64 flags) {
-    return sys_handle_dup_to_in(p, old, target, flags);
+    return sys_handle_dup_to_in(p, old, target, flags, 0, 0);
+}
+s64 sys_handle_dup_to_expect_for_test(struct Proc *p, u64 old, u64 target, u64 flags,
+                                      u64 devno, u64 qid_path) {
+    return sys_handle_dup_to_in(p, old, target, flags, devno, qid_path);
 }
 #endif // KERNEL_TESTS
 
@@ -18636,6 +18652,7 @@ static void syscall_dispatch_body(struct exception_context *ctx) {
             vt->note_call_x0      = ctx->regs[0];
             vt->note_call_unwound = false;
             vt->note_restartable  = false;
+            vt->note_break        = notes_break_enter(vt->note_break);
         }
         if (vp && vp->phenotype == PHENO_LINUX) {
             // Linux hands back every register but x0 as the guest left it, and a
@@ -18852,7 +18869,8 @@ static void syscall_native_switch(struct exception_context *ctx) {
         return;
 
     case SYS_HANDLE_DUP_TO:
-        ctx->regs[0] = (u64)sys_handle_dup_to_handler(ctx->regs[0], ctx->regs[1], ctx->regs[2]);
+        ctx->regs[0] = (u64)sys_handle_dup_to_handler(ctx->regs[0], ctx->regs[1], ctx->regs[2],
+                                                      ctx->regs[3], ctx->regs[4]);
         return;
 
     case SYS_DUP:
@@ -19455,6 +19473,7 @@ static void syscall_native_switch(struct exception_context *ctx) {
         //   - NCONT (arg=0): rewrites ctx with the saved pre-handler
         //     state; regs[0] becomes the saved value. NO post-write.
         //   - NDFLT (arg=1): exits, never returns.
+        //   - NINTR (arg=2): as NCONT.
         //   - Invalid: sets ctx->regs[0] = -1 internally.
         sys_noted_handler(ctx, ctx->regs[0]);
         return;
