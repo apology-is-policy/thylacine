@@ -2822,12 +2822,13 @@ void test_poll_cons_episode_walks_owed_under_the_table_lock(void) {
     for (struct poll_owed *o = current_thread()->table_owed.head; o; o = o->next) owed++;
     bool early = pw.ready;
     proc_table_lock_release(s);
+    bool walked = pw.ready, none = current_thread()->table_owed.head == NULL;
+    poll_waiter_list_unregister(&pw);
 
     TEST_EXPECT_EQ(owed, 4u, "a transition under the table lock owes all four console walks");
     TEST_ASSERT(!early, "and walks none of them under it");
-    TEST_ASSERT(pw.ready, "the release walked them");
-    TEST_ASSERT(current_thread()->table_owed.head == NULL, "nothing is owed after");
-    poll_waiter_list_unregister(&pw);
+    TEST_ASSERT(walked, "the release walked them");
+    TEST_ASSERT(none, "nothing is owed after");
 }
 
 // =============================================================================
