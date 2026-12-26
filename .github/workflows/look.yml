@@ -12,8 +12,13 @@ jobs:
       - run: |
           google-chrome --version; google-chrome --headless=new --no-sandbox --hide-scrollbars --window-size=1024,768 --screenshot="$PWD/out.png" "file://$PWD/.b5/page.html" > chrome.log 2>&1 || tail -n 5 chrome.log
           r=0; python3 .b5/look.py out.png || r=$?; echo "LOOK rc $r"
+          google-chrome --headless=new --no-sandbox --hide-scrollbars --window-size=1024,768 --screenshot="$PWD/reach.png" "file://$PWD/.b5/reach.html" > chrome.log 2>&1 || tail -n 5 chrome.log
+          r=0; python3 .b5/look.py reach.png reach || r=$?; echo "LOOK reach rc $r"; r=0; python3 .b5/look.py out.png reach > /dev/null || r=$?; echo "LOOK the other page as reach rc $r (1 wanted)"
+          google-chrome --headless=new --no-sandbox --dump-dom "file://$PWD/.b5/reach.html" 2>/dev/null | grep -o '<title>.*</title>' | sed 's/^/LOOK /'
       - uses: actions/upload-artifact@v4
         with:
           name: picture
-          path: out.png
+          path: |
+            out.png
+            reach.png
           retention-days: 3
