@@ -19,6 +19,8 @@
 //   argv[1]=="hold"     -> CHILD:  read fd 0 to its end, then exit 0.
 //   argv[1]=="leader"   -> CHILD:  exit 0 when it leads its group, may not start a
 //                                  session, and may not join a group nobody is in.
+//   argv[1]=="bare"     -> CHILD:  exit 0 when it can name nothing: no path is there.
+//   argv[1]=="inside"   -> CHILD:  exit 0 when "/" is what /bin is for the parent.
 // The child reading its own argv[1] also proves argv pass-through end to end.
 //
 // On success: "pouch-hello-spawn: ... ALL SPAWN TESTS PASS" + exit 0. Any
@@ -105,6 +107,22 @@ static pid_t group_child(const char *prog, const char *mode, short flags, pid_t 
 	return *rc == 0 ? pid : -1;
 }
 
+// Spawn `prog` in `mode` with the root `root` (posix_spawnattr_setroot_np's), in a group of
+// its own when `lead`; the actions, if any, are consumed. The pid, or -1 with *rc set.
+static pid_t root_child(const char *prog, const char *mode, int root, int lead,
+                        posix_spawn_file_actions_t *fa, int *rc) {
+	char *av[] = { (char *)prog, (char *)mode, NULL };
+	posix_spawnattr_t at;
+	pid_t pid = -1;
+	posix_spawnattr_init(&at);
+	if (lead) posix_spawnattr_setflags(&at, POSIX_SPAWN_SETPGROUP);
+	*rc = posix_spawnattr_setroot_np(&at, root);
+	if (*rc == 0) *rc = posix_spawn(&pid, prog, fa, &at, av, environ);
+	posix_spawnattr_destroy(&at);
+	if (fa) posix_spawn_file_actions_destroy(fa);
+	return *rc == 0 ? pid : -1;
+}
+
 // The exit byte of `want` (a pid, or -N for a member of group N), -2 for anything else.
 static int reap(pid_t want, pid_t pid) {
 	int st = 0;
@@ -150,6 +168,20 @@ int main(int argc, char **argv) {
 			if (getpgrp() != getpid()) return 21;
 			if (setsid() != -1 || errno != EPERM) return 22;
 			if (setpgid(0, 0x7fffffff) != -1 || errno != EPERM) return 23;
+			return 0;
+		}
+		if (!strcmp(argv[1], "bare")) {
+			if (open("/", O_RDONLY) != -1 || errno != ENOENT) return 31;
+			if (open("/bin/version", O_RDONLY) != -1 || errno != ENOENT) return 32;
+			if (open("version", O_RDONLY) != -1 || errno != ENOENT) return 33;
+			return 0;
+		}
+		if (!strcmp(argv[1], "inside")) {
+			char at[256];
+			if (open("/version", O_RDONLY) < 0) return 41;
+			if (open("/bin/version", O_RDONLY) != -1 || errno != ENOENT) return 42;
+			if (open("/../bin/version", O_RDONLY) != -1 || errno != ENOENT) return 43;
+			if (!getcwd(at, sizeof at) || strcmp(at, "/") != 0) return 44;
 			return 0;
 		}
 		return 99;
@@ -414,11 +446,48 @@ int main(int argc, char **argv) {
 	bad |= env_leg(kid > 0 && getpgid(kid) == kid, "group and directory", (int)getpgid(kid), erc);
 	got = reap(kid, kid);
 	bad |= env_leg(got == 0, "group a leader's own calls", got, 0);
+
+	// === test 6: a root of the child's own, or none (the SPAWN_EXT_ROOT tail, 0090). It is
+	//     eight bytes long, so a group's tail behind it shows that both are where they belong. ===
+	int bin = open("/bin", O_RDONLY | O_DIRECTORY | O_CLOEXEC), walk = open("/bin", O_PATH | O_CLOEXEC);
+	int file = open(text, O_RDONLY | O_CLOEXEC);
+	if (bin < 0 || walk < 0 || file < 0) return fail("root premise: /bin and a file in it", 0);
+	const struct { const char *what, *mode; int root, lead, want; } rooted[] = {
+		{ "root control: the parent's own tree is no empty one", "bare", -3, 0, 31 },
+		{ "root none", "bare", -1, 0, 0 }, { "root none, and a group", "bare", -1, 1, 0 },
+		{ "root a directory", "inside", bin, 0, 0 }, { "root a directory, and a group", "inside", bin, 1, 0 },
+		{ "root a directory to walk from", "inside", walk, 0, 0 },
+	};
+	for (unsigned i = 0; i < sizeof rooted / sizeof rooted[0]; i++) {
+		kid = rooted[i].root == -3 ? group_child(own, rooted[i].mode, 0, 0, -1, NULL, &erc)
+			: root_child(own, rooted[i].mode, rooted[i].root, rooted[i].lead, NULL, &erc);
+		int led = !rooted[i].lead || getpgid(kid) == kid;
+		got = kid > 0 ? reap(kid, kid) : -1;
+		bad |= env_leg(got == rooted[i].want && led, rooted[i].what, got, erc);
+	}
+	const struct { const char *what; int root, want; } badr[] = {
+		{ "root a file", file, ENOTDIR }, { "root a number that holds nothing", 200, EBADF },
+		{ "root no number", -2, EBADF },
+	};
+	for (unsigned i = 0; i < sizeof badr / sizeof badr[0]; i++) {
+		got = (int)root_child(own, "bare", badr[i].root, 0, NULL, &erc);
+		bad |= env_leg(got == -1 && erc == badr[i].want, badr[i].what, got, erc);
+	}
+	ACTIONS(posix_spawn_file_actions_addopen(&da, 1, "/env/PHS_NEVER", O_WRONLY | O_CREAT, 0644), CHDIR("/env"));
+	got = (int)root_child(own, "bare", -1, 0, &da, &erc);
+	bad |= env_leg(got == -1 && erc == EINVAL, "root and a directory", got, erc);
+	bad |= env_leg(access("/env/PHS_NEVER", F_OK) != 0, "root refused, yet the open before it ran", 0, 0);
+	close(bin);
+	close(walk);
+	close(file);
+	errno = 0;
+	left = waitpid(-1, &stz, WNOHANG);
+	bad |= env_leg(left == -1 && errno == ECHILD, "root refusal made a child", (int)left, errno);
 	if (bad) return 1;
 
 	printf("pouch-hello-spawn: pipe+spawn+wait ok; WEXITSTATUS ok=0 fail=3; "
 	       "env block/environ/empty ok, 4 refusals; cwd 5 places, 1 search, 7 refusals; "
-	       "group new/joined/none, 4 refusals -- "
+	       "group new/joined/none, 4 refusals; root none/own, 4 refusals -- "
 	       "ALL SPAWN TESTS PASS\n");
 	return 0;
 }

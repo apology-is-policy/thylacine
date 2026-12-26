@@ -12,9 +12,12 @@ design: ["docs/VIVARIUM.md", "docs/LINEAGE.md"]
 created: 2026-08-06
 updated: 2026-12-26
 ---
-## Native ceiling 146
+## Native ceiling 147
 
-The native ceiling is SYS_VECTOR_IO, at 146 since 2026-12-25 (operator vote 225). Linux's 146 is
+The native ceiling is SYS_SRV_PEER_CHILD, at 147 since 2026-12-26 (operator vote 238). Linux's 147 is setresuid,
+which has no row: a native program mis-declared as Linux reads ENOSYS, and the native call only reads.
+
+SYS_VECTOR_IO is at 146 (operator vote 225). Linux's 146 is
 setuid, a TIER2 row like setgid: consumed before the native switch, so a Linux Proc never reaches
 the native call. A native program mis-declared as Linux has its fd read as a uid and gets EPERM,
 or 0 when that number is its own uid; 0 says that no byte moved, and none did.
@@ -1133,14 +1136,17 @@ F_OFD_SETLKW; read, readv, write, writev, pread64, pwrite64 and ioctl only on a
 slow file; everything else never. A row added later defaults to never, so the
 failure is a handler that runs late, never a spurious `EINTR`.
 `viv_fd_is_slow` is the dispatcher's half: a socktab row is slow; any other file
-is slow when its Dev's stat type is `S_IFIFO` or `S_IFCHR`. The answer is cached
+is slow when its Dev's stat type is `S_IFIFO` or `S_IFCHR`, unless the Dev says
+that its bytes are stored or made up (`Dev.stored`, asked first): such a file never
+keeps a reader waiting and costs no stat. The answer is cached
 per open file in two Spoor flag bits (`CSLOWKNOWN`, `CSLOW`,
-[[sub-kernel-spoor]]), so a 9P file costs one Tgetattr per open file. A failed
+[[sub-kernel-spoor]]), so a 9P file costs at most one Tgetattr per open file. A failed
 stat answers "not slow" and is not cached, so a stat that a group exit cut short
 cannot pin a fork-shared pts as uninterruptible. Before this every 9P-backed call
 was interruptible, and NP-5's SMP gate caught `socket()` failing with `EINTR`
 (3 boots in 50). Witnesses: the kernel tests `vivarium.intr_class` and
-`vivarium.fd_is_slow_cached`, and viv-pheno-probe L301-L310 -- a socket read
+`vivarium.fd_is_slow_cached` (with a Dev whose files are stored and whose stat is
+never asked), and viv-pheno-probe L301-L310 -- a socket read
 that must return `EINTR` (the positive control, L305) and a loop of socket,
 openat, read and newfstatat calls that must not while children exit on a
 stagger (L309a-d). L305's interrupt is a child's exit, so it also rests on the
