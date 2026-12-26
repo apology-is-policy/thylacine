@@ -2099,6 +2099,112 @@ void test_vivarium_futex_decide(void) {
     }
 }
 
+// vivarium.futex_wait_time -- torpor waits an hour at most, and a FUTEX_WAIT may ask
+// for more. The numbers are written out: a limit that moved would move both sides of
+// a comparison with the constant.
+void test_vivarium_futex_wait_time(void) {
+    const s64 hour_us = 3600000000ll;
+    const s64 top     = 0x7FFFFFFFFFFFFFFFll;
+    static const struct { s64 sec, nsec, us; bool cut; } ok[] = {
+        { 0, 0, 0, false },                          // a look, not a wait
+        { 0, 1, 1, false },                          // a wait, not a look
+        { 0, 1000, 1, false },
+        { 0, 1001, 2, false },
+        { 1, 999999999, 2000000, false },
+        { 3599, 999999000, 3599999999ll, false },
+        { 3599, 999999999, 3600000000ll, false },    // rounded up to the hour: not cut
+        { 3600, 0, 3600000000ll, false },
+    };
+    for (u32 i = 0; i < sizeof(ok) / sizeof(ok[0]); i++) {
+        s64 us = -7;
+        bool cut = !ok[i].cut;
+        TEST_ASSERT(vivarium_futex_wait_us(ok[i].sec, ok[i].nsec, &us, &cut), "a valid time");
+        TEST_EXPECT_EQ(us, ok[i].us, "the time in microseconds, rounded up");
+        TEST_EXPECT_EQ(cut, ok[i].cut, "a time of an hour at most is not cut");
+    }
+
+    static const struct { s64 sec, nsec; } longer[] = {
+        { 3600, 1 }, { 3601, 0 }, { 7200, 0 },
+        { 0x7FFFFFFFFFFFFFFFll / 1000000, 0 },       // the last that fits as microseconds
+        { 0x7FFFFFFFFFFFFFFFll / 1000000 + 1, 0 },
+        { 0x7FFFFFFFFFFFFFFFll, 999999999 },         // "for ever"
+    };
+    for (u32 i = 0; i < sizeof(longer) / sizeof(longer[0]); i++) {
+        s64 us = -7;
+        bool cut = false;
+        TEST_ASSERT(vivarium_futex_wait_us(longer[i].sec, longer[i].nsec, &us, &cut),
+                    "a time longer than an hour is valid");
+        TEST_EXPECT_EQ(us, hour_us, "it is cut to an hour");
+        TEST_ASSERT(cut, "and the cut is told");
+    }
+
+    s64 us = -7;
+    bool cut = false;
+    TEST_ASSERT(!vivarium_futex_wait_us(-1, 0, &us, &cut), "negative seconds are refused");
+    TEST_ASSERT(!vivarium_futex_wait_us(-top - 1, 0, &us, &cut), "the least number too");
+    TEST_ASSERT(!vivarium_futex_wait_us(0, -1, &us, &cut), "negative nanoseconds are refused");
+    TEST_ASSERT(!vivarium_futex_wait_us(0, 1000000000, &us, &cut), "a whole second of them too");
+    TEST_ASSERT(!vivarium_futex_wait_us(7200, 1000000000, &us, &cut), "also behind a long time");
+    TEST_ASSERT(us == -7 && !cut, "a refusal writes nothing");
+    TEST_ASSERT(!vivarium_futex_wait_us(1, 0, NULL, &cut), "a NULL time is refused");
+    TEST_ASSERT(!vivarium_futex_wait_us(1, 0, &us, NULL), "a NULL cut is refused");
+
+    // -110 is what the caller reads as "your time is over".
+    TEST_EXPECT_EQ(vivarium_futex_wait_answer(-110, false), -110ll, "a whole wait ran out");
+    TEST_EXPECT_EQ(vivarium_futex_wait_answer(-110, true), 0ll, "a cut wait ran out: go on");
+    static const s64 through[] = { 0, -4, -14, -22 };   // a wake, EINTR, EFAULT, EINVAL
+    for (u32 i = 0; i < sizeof(through) / sizeof(through[0]); i++) {
+        TEST_EXPECT_EQ(vivarium_futex_wait_answer(through[i], false), through[i], "as it is");
+        TEST_EXPECT_EQ(vivarium_futex_wait_answer(through[i], true), through[i], "cut or not");
+    }
+}
+
+// vivarium.futex_wait_cut -- the call itself, with an "hour" of 5 ms. A wait that asked for
+// more ends as a wake, and one that asked for less has had its time.
+static struct { u64 va; long rc[2]; volatile bool over; } g_fc;
+
+static long fc_waits(void *arg) {
+    (void)arg;
+    const u32 word = 1;
+    const s64 time[2][2] = { { 3600, 0 }, { 0, 3000000 } };
+    for (u32 i = 0; i < 2; i++) {
+        struct exception_context x;
+        for (int r = 0; r < 31; r++) x.regs[r] = 0;
+        if (uaccess_copy_out(g_fc.va, &word, sizeof(word)) != 0 ||
+            uaccess_copy_out(g_fc.va + 64u, time[i], sizeof(time[i])) != 0) break;
+        x.regs[8] = VIV_LINUX_FUTEX; x.regs[0] = g_fc.va; x.regs[1] = VIV_FUTEX_PRIVATE_FLAG;
+        x.regs[2] = word;            x.regs[3] = g_fc.va + 64u;
+        TEST_SYSCALL_DISPATCH(&x);
+        g_fc.rc[i] = (long)x.regs[0];
+    }
+    __atomic_store_n(&g_fc.over, true, __ATOMIC_RELEASE);
+    return 0;
+}
+
+// No note is posted before both waits are over.
+static bool fc_until_over(void *arg) {
+    (void)arg;
+    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+    while (!__atomic_load_n(&g_fc.over, __ATOMIC_ACQUIRE) && timer_now_ns() < dl) sched();
+    return false;
+}
+
+void test_vivarium_futex_wait_cut(void) {
+    struct Proc *p = test_caught_proc(/*linux_pheno=*/true);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    g_fc.over  = false;
+    g_fc.rc[0] = g_fc.rc[1] = 0x7fffffff;
+    g_fc.va    = test_user_pages(p, PAGE_SIZE);
+    const s64 hour = g_viv_futex_longest_us;
+    g_viv_futex_longest_us = 5000;
+    struct test_caught_leg leg = test_caught_run(g_fc.va ? p : NULL, fc_waits, fc_until_over, NULL, NULL, false);
+    g_viv_futex_longest_us = hour;
+    test_caught_proc_free(p, &leg);
+    TEST_ASSERT(leg.joined && g_fc.over, "both waits came to an end");
+    TEST_EXPECT_EQ(g_fc.rc[0], 0L, "a cut wait that ran out is a wake");
+    TEST_EXPECT_EQ(g_fc.rc[1], -(long)T_E_TIMEDOUT, "a whole one that ran out is over");
+}
+
 // -----------------------------------------------------------------------------
 // vivarium.wait4_domain — the option-word map (LINEAGE L-6b, §5.5).
 //
@@ -3550,7 +3656,8 @@ void test_vivarium_listen_decide(void) {
 // -- truncating a sub-millisecond wait to 0 turns a poll into a spin, and a
 // spin is the failure a poll loop would never notice and never stop paying for.
 void test_vivarium_timespec_to_ms(void) {
-    s32 ms = -99, err = -1;
+    s64 ms = -99;
+    s32 err = -1;
 
     TEST_ASSERT(vivarium_timespec_to_ms(0, 0, &ms, &err), "zero timespec converts");
     TEST_ASSERT(ms == 0, "and is 0 ms -- a genuine non-blocking poll");
@@ -3567,10 +3674,19 @@ void test_vivarium_timespec_to_ms(void) {
     TEST_ASSERT(vivarium_timespec_to_ms(0, 1000000, &ms, &err), "exactly 1ms converts");
     TEST_ASSERT(ms == 1, "to 1 ms exactly -- the round-up adds nothing here");
 
+    // Past an int of milliseconds, 24.8 days, a time is still its own.
+    TEST_ASSERT(vivarium_timespec_to_ms(2592000, 1, &ms, &err), "thirty days convert");
+    TEST_EXPECT_EQ(ms, 2592000001ll, "whole, and rounded up");
+
     // Saturation, not overflow. The multiply is guarded BEFORE it happens.
-    TEST_ASSERT(vivarium_timespec_to_ms(0x7FFFFFFFFFFF, 0, &ms, &err),
+    const s64 top = 0x7FFFFFFFFFFFFFFFll;
+    TEST_ASSERT(vivarium_timespec_to_ms(top / 1000 - 1, 999999999, &ms, &err), "the longest");
+    TEST_EXPECT_EQ(ms, (top / 1000 - 1) * 1000 + 1000, "is still counted");
+    TEST_ASSERT(vivarium_timespec_to_ms(top / 1000, 0, &ms, &err), "a second more converts");
+    TEST_EXPECT_EQ(ms, top, "to the largest number");
+    TEST_ASSERT(vivarium_timespec_to_ms(top, 999999999, &ms, &err),
                 "an absurd timeout converts rather than overflowing");
-    TEST_ASSERT(ms == 0x7FFFFFFF, "saturated at INT32_MAX ms");
+    TEST_EXPECT_EQ(ms, top, "to the largest number too");
 
     // Linux's own validation.
     err = -1;

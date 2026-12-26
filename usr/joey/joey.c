@@ -2810,6 +2810,38 @@ out:
 }
 #endif /* THYLA_DEV_ACCOUNTS && !THYLA_BOOT_PROBES */
 
+#if THYLA_BOOT_PROBES
+// Start pouch-hello-poll's sleeper and return its pid once it has slept twice, with *asleep
+// set: it is then in one of its next sleeps. *rd is the reader of its bytes, which it needs
+// to its end; -1 when there is none.
+static long clock_sleeper_start(int *asleep, long *rd) {
+    static const char name[] = "/bin/pouch-hello-poll";
+    static const char argv[] = "pouch-hello-poll\0sleeper";
+    long wr = -1;
+    *rd = -1;
+    if (t_pipe(rd, &wr) < 0) return -1;
+    unsigned int fds[3] = { (unsigned int)wr, (unsigned int)wr, (unsigned int)wr };
+    struct t_sys_spawn_args req = {
+        .name_va       = (unsigned long)name,
+        .argv_data_va  = (unsigned long)argv,
+        .fd_list_va    = (unsigned long)fds,
+        .name_len      = sizeof(name) - 1,
+        .argv_data_len = sizeof(argv),
+        .argc          = 2,
+        .fd_count      = 3,
+    };
+    long pid = t_spawn_full_argv(&req);
+    (void)t_close(wr);
+    // Bounded, so that a program that says nothing fails the boot instead of holding it.
+    struct pollfd pfd = { .fd = (int)*rd, .events = POLLIN, .revents = 0 };
+    int told = 0;
+    char z;
+    while (pid > 0 && told < 2 && t_poll(&pfd, 1, 20000) == 1 && t_read(*rd, &z, 1) == 1) told++;
+    *asleep = told == 2;
+    return pid;
+}
+#endif /* THYLA_BOOT_PROBES (the clock's sleeper) */
+
 // A-1.7: corvus bringup -- spawn /sbin/corvus handing it `storage_dup_fd`
 // (a R|W-no-TRANSFER storage-root capability) at fd 0, then drive the
 // verb-protocol E2E over /srv/corvus. Moved out of main + called
@@ -3019,6 +3051,9 @@ static int do_corvus_bringup(long storage_dup_fd) {
     // (project the saved wall time forward by the elapsed monotonic so the wall
     // clock stays coherent for the rest of bringup). RAM-only -- nothing persists,
     // so it is safe to run every boot, incl. cross-reboot / smp-multiboot.
+    // The restoring is a step BACK of 1000 seconds, and a Pouch program sleeps
+    // 50 ms at a time across it: a sleep is an interval, whatever the wall clock
+    // does, so the program is soon over.
     {
         struct t_timespec mono0, real0;
         if (t_clock_gettime(T_CLOCK_MONOTONIC, &mono0) == 0 &&
@@ -3027,11 +3062,25 @@ static int do_corvus_bringup(long storage_dup_fd) {
             long src = t_clock_settime(T_CLOCK_REALTIME, &step);
             struct t_timespec after;
             (void)t_clock_gettime(T_CLOCK_REALTIME, &after);
+            int asleep = 0;
+            long asleep_rd = -1;
+            long sleeper = clock_sleeper_start(&asleep, &asleep_rd);
             struct t_timespec mono1;
             (void)t_clock_gettime(T_CLOCK_MONOTONIC, &mono1);
-            struct t_timespec restore = { real0.tv_sec + (mono1.tv_sec - mono0.tv_sec),
-                                          real0.tv_nsec };
-            (void)t_clock_settime(T_CLOCK_REALTIME, &restore);
+            long gone = (mono1.tv_sec - mono0.tv_sec) * 1000000000L
+                      + (mono1.tv_nsec - mono0.tv_nsec) + real0.tv_nsec;
+            struct t_timespec restore = { real0.tv_sec + gone / 1000000000L,
+                                          gone % 1000000000L };
+            long back = t_clock_settime(T_CLOCK_REALTIME, &restore);
+            int slept = -1;
+            long reaped = sleeper > 0 ? reap_bounded(sleeper, &slept, 20) : -1;
+            if (asleep_rd >= 0) (void)t_close(asleep_rd);
+            if (reaped > 0 && slept == 0 && asleep && back == 0) {
+                t_putstr("joey: a Pouch program's sleep is no longer for a clock set back OK\n");
+            } else {
+                t_putstr("joey: a Pouch program's sleep across a clock set back FAILED\n");
+                return 1;
+            }
             if (src == 0 && after.tv_sec >= step.tv_sec &&
                 after.tv_sec < step.tv_sec + 5) {
                 t_putstr("joey: net-7a SYS_CLOCK_SETTIME round-trip OK\n");
