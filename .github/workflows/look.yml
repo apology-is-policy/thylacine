@@ -18,7 +18,7 @@ jobs:
           for h in "" "#moves"; do python3 .b5/drive.py "file://$PWD/.b5/reach.html$h" "drive${h#\#}.png" || echo "LOOK drive failed"; done; ls -la drive*.png
           mkdir www; cp .b5/keep.html .b5/sites.html www/; python3 .b5/keepserve.py www 8731 8732 > server.log 2>&1 & sleep 3
           for i in 1 2; do PROFILE="$PWD/prof" python3 .b5/drive.py "http://127.0.0.1:8731/keep.html?served" "drivekeep$i.png" || echo "LOOK drive failed"; done
-          for u in localhost:8731/sites.html 127.0.0.1:8731/sites.html "127.0.0.1:8731/hop?http://localhost:8731/saw" localhost:8731/saw localhost:8731/turn localhost:8731/flood; do PROFILE="$PWD/prof2" python3 .b5/drive.py "http://$u" site.png || echo "LOOK drive failed"; done
+          for u in localhost:8731/sites.html 127.0.0.1:8731/sites.html "127.0.0.1:8731/hop?http://localhost:8731/saw" localhost:8731/saw localhost:8731/turn localhost:8731/flood 127.0.0.1:8731/frames; do PROFILE="$PWD/prof2" python3 .b5/drive.py "http://$u" site.png || echo "LOOK drive failed"; done
       - uses: actions/upload-artifact@v4
         with:
           name: picture
