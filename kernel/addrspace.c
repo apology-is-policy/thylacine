@@ -815,18 +815,20 @@ bool addrspace_charge_vma(struct AddrSpace *as, bool exempt) {
     }
 }
 
-void addrspace_uncharge_vma(struct AddrSpace *as) {
+void addrspace_uncharge_vmas(struct AddrSpace *as, u32 n) {
     if (!as) return;
     u32 cur = __atomic_load_n(&as->vma_count, __ATOMIC_RELAXED);
     for (;;) {
-        u32 nv = (cur > 0) ? cur - 1 : 0;
+        u32 nv = (cur > n) ? cur - n : 0;
         if (__atomic_compare_exchange_n(&as->vma_count, &cur, nv,
                                         true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
-            if (cur == 0) addrspace_overrefund();
+            if (cur < n) addrspace_overrefund();
             return;
         }
     }
 }
+
+void addrspace_uncharge_vma(struct AddrSpace *as) { addrspace_uncharge_vmas(as, 1); }
 
 bool addrspace_charge_shared_map(struct AddrSpace *as, u32 npages, bool exempt) {
     if (!as) return false;

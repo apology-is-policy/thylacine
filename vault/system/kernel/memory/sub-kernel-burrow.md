@@ -1150,7 +1150,8 @@ safe. No address space is refunded here: a FILE page's holders were refunded
 when their leaves went ([[sub-kernel-vma]]), and an idle image has none. The
 protect, the unmap and the decommit clear their leaves
 through `vma_uninstall_range_in`, and the detach's phase 2 through `vma_clear_one_in`, mapping by mapping,
-so a FILE mapping's refund lands on the right counter.
+so a FILE mapping's refund lands on the right counter; a detach over mappings that count no
+leaf clears the range in one walk.
 
 ## The test file is claimed, not newly described (2026-10-07)
 

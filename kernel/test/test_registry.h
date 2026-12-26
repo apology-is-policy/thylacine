@@ -2817,6 +2817,7 @@ void test_long_loops_the_older_ends_first(void);
 void test_long_loops_kinds_that_leave(void);
 void test_long_loops_lent_comes_back(void);
 void test_long_loops_map_a_waterhole(void);
+void test_long_loops_a_run_leaves(void);
 void test_long_loops_lent_and_refused(void);
 void test_long_loops_many_lent_mappings(void);
 void test_long_loops_protect_refused_late(void);

@@ -276,11 +276,14 @@ static void look(int s, const char *when) {
     u32 shared_in = 0, pays = 0;
     g_nseen = 0;
     const u32 n = look_at_mappings(s, when, &shared_in, &pays);
-    u32 longer = 0;
+    u32 longer = 0, common = 0;
+    for (struct Vma *v = as->vmas; v; v = v->next) common += kind_of(v) == COMMON;
+    if (as->shared_maps != common) FAIL("%s: shared_maps is %u, the list has %u", when, as->shared_maps, common);
     for (struct vma_gone *g = as->leaving; g; g = g->next) {
         u32 left = 0;
         for (struct Vma *v = g->leaving; v; v = v->next) {
             if (v->flags & VMA_FLAG_SHARED_IN) shared_in += vma_shared_in_pages(v);     // to its end
+            if (kind_of(v) == WINDOW) FAIL("%s: a device window leaves", when);
             see(v->burrow);
             u32 pages = 0;
             for (u64 va = v->vaddr_start; kind_of(v) == LAZY && va < v->vaddr_end; va += PAGE_SIZE)

@@ -394,6 +394,12 @@ static void vma_lookup_step(void) {
 static inline void vma_lookup_step(void) {}
 #endif
 
+// Whether taking `v` out of the list is all that taking it out of the space is: no futex list
+// names it, and no record of the space is owed anything (vma_remove_in).
+static bool vma_in_list_alone(const struct Vma *v) {
+    return !v->burrow || (v->burrow->type != BURROW_TYPE_ANON_SHARED && !vma_is_keyed(v));
+}
+
 // The keyed list has no order. Its head is read without the lock (torpor_key_of), so
 // it is stored whole.
 static void vma_keyed_link(struct AddrSpace *as, struct Vma *v) {
@@ -579,16 +585,23 @@ static bool vma_eager(const struct Vma *v) {
            !(v->flags & VMA_FLAG_SHARED_IN);
 }
 
+static bool leaves_cost(const struct Vma *v);
+static bool may_leave(const struct Vma *v);
+
 // What a detach of [vaddr, vaddr+length) will do, once nothing can refuse it.
 struct detach_plan {
     struct Vma *first;      // the lowest mapping in the range, NULL for none
     struct Vma *piece;      // the tail of a mapping cut in its middle, allocated
+    struct Vma *last_whole; // the last mapping that goes whole, or NULL
+    u32         whole;      // how many go whole; no other is between two of them
+    bool        counted;    // some leaf in the range is counted by its mapping's kind
+    bool        alike;      // each that goes whole may leave, and is in the list alone
 };
 
 // Decides every refusal and changes nothing.
 static int detach_decide_in(struct AddrSpace *as, bool exempt, u64 vaddr, u64 length,
                             u32 extra_vmas, struct detach_plan *plan) {
-    plan->first = plan->piece = NULL;
+    *plan = (struct detach_plan){ .alike = true };
     if (!as)                                            return -(int)T_E_INVAL;
     if (length == 0)                                    return -(int)T_E_INVAL;
     if (vaddr  & (PAGE_SIZE - 1))                       return -(int)T_E_INVAL;
@@ -615,7 +628,12 @@ static int detach_decide_in(struct AddrSpace *as, bool exempt, u64 vaddr, u64 le
             if (v->burrow->type == BURROW_TYPE_CODE)    return -(int)T_E_ACCES;
         }
         if ((v->flags & VMA_FLAG_SHARED_IN) && !whole)  return -(int)T_E_ACCES;
-        if (whole) whole_n++;
+        if (whole) {
+            whole_n++;
+            plan->last_whole = v;
+            if (!may_leave(v) || !vma_in_list_alone(v)) plan->alike = false;
+        }
+        if (leaves_cost(v)) plan->counted = true;
         last = v;
     }
     // Only a range strictly inside ONE mapping adds a mapping (its tail); every
@@ -640,6 +658,7 @@ static int detach_decide_in(struct AddrSpace *as, bool exempt, u64 vaddr, u64 le
     }
     plan->first = first;
     plan->piece = piece;
+    plan->whole = whole_n;
     return 0;
 }
 
@@ -700,6 +719,23 @@ static void leave(struct vma_gone *gone, struct Vma *v) {
     gone->leaving = v;
 }
 
+// The same for the `n` mappings from `v` to `last`, each vma_in_list_alone, which stay
+// linked to each other: vma_leaving_piece_in unlinks each. So a long unmap's hold has one
+// walk over its mappings, the one that decides.
+static void vma_run_leaves_in(struct AddrSpace *as, struct Vma *v, struct Vma *last, u32 n,
+                              struct vma_gone *gone) {
+    if (!vma_linked_in(as, v) || !vma_linked_in(as, last))
+        extinction("vma_run_leaves_in: a run that is not linked in this address space");
+    addrspace_check_change(as);
+    if (v->prev)    v->prev->next    = last->next;
+    else            as->vmas         = last->next;
+    if (last->next) last->next->prev = v->prev;
+    v->prev       = NULL;
+    last->next    = gone->leaving;
+    gone->leaving = v;
+    addrspace_uncharge_vmas(as, n);
+}
+
 // The detach (vma.h has the contract). With `at_once` everything is released in this
 // hold; without, SCHED_LOOP_STRIDE pages are, and the rest leaves. *gone is the caller's
 // to have begun: empty, or with what earlier removals left in `dead`.
@@ -718,10 +754,13 @@ static int detach_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
     // PHASE 2 -- the range's leaf PTEs go BEFORE any page is freed or any
     // mapping changes (the burrow_unmap discipline: a stale PTE or TLB entry
     // would alias a recycled page). Absent subtrees are skipped; the asid arg
-    // is vestigial (all-ASID tlbi vaae1is). Mapping by mapping, so a FILE
-    // mapping's leaves refund this space's holder charge (audit F8).
+    // is vestigial (all-ASID tlbi vaae1is). Mapping by mapping where one of them
+    // counts its leaves, so that they refund this space's holder charge (audit F8);
+    // else in one walk of the tables, which passes over what is not mapped.
     struct user_clear clear = { .tables = at_once ? ~0u : GONE_TABLES };
-    for (struct Vma *v = first; v && v->vaddr_start < end; v = v->next)
+    if (!plan.counted)
+        (void)mmu_clear_user_range(as, vaddr, end, &clear);
+    else for (struct Vma *v = first; v && v->vaddr_start < end; v = v->next)
         (void)vma_clear_one_in(as, v, vaddr, end, &clear);
     mmu_clear_end(&clear);
     if (clear.kept) {
@@ -732,18 +771,27 @@ static int detach_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
     // PHASE 3 -- release, then re-shape. The successor is read before a whole
     // mapping is freed; the piece is consumed by the one shape that needs it.
     size_t left = SCHED_LOOP_STRIDE;
+    u32 passed = 0;                      // of those that go whole
     for (struct Vma *v = first, *nx = NULL; v && v->vaddr_start < end; v = nx) {
         nx = v->next;
+        if (left == 0 && !at_once && plan.alike && passed < plan.whole) {
+            // The rest of them leave as they are linked, in one step.
+            nx = plan.last_whole->next;
+            vma_run_leaves_in(as, v, plan.last_whole, plan.whole - passed, gone);
+            passed = plan.whole;
+            continue;
+        }
         u64 lo = v->vaddr_start > vaddr ? v->vaddr_start : vaddr;
         u64 hi = v->vaddr_end   < end   ? v->vaddr_end   : end;
         struct Burrow *b = v->burrow;
         const bool shared_in = (v->flags & VMA_FLAG_SHARED_IN) != 0;
         const bool lazy  = b && !shared_in && b->type == BURROW_TYPE_ANON_LAZY;
         const bool whole = lo == v->vaddr_start && hi == v->vaddr_end;
+        passed += whole;
 
         // What the mapping's part of the range can cost: a step, or the pages it may hold.
         size_t cost = 1;
-        if (lazy) {
+        if (lazy && left) {
             const size_t held = burrow_lazy_resident_count(b), span = (size_t)((hi - lo) / PAGE_SIZE);
             cost = held < span ? held : span;
             if (cost == 0) cost = 1;
@@ -836,7 +884,7 @@ void vma_leaving_piece_in(struct AddrSpace *as, struct vma_gone *gone) {
             left--;
         }
         gone->leaving = v->next;
-        v->next = NULL;
+        v->next = v->prev = NULL;
         vma_go_in(as, gone->settles, v, &gone->dead);
     }
 }
@@ -944,14 +992,16 @@ static u64 g_vma_scan_steps;
 struct Vma *vma_next_overlap_in(struct AddrSpace *as, u64 lo, u64 hi) {
     if (!as || lo >= hi) return NULL;
 
-    for (struct Vma *cur = as->vmas; cur; cur = cur->next) {
-        __atomic_add_fetch(&g_vma_scan_steps, 1, __ATOMIC_RELAXED);
+    u64 steps = 0;
+    struct Vma *cur = as->vmas;
+    for (; cur; cur = cur->next) {
+        steps++;
         if (cur->magic != VMA_MAGIC)
             extinction("vma_next_overlap: corrupted list entry");
-        if (cur->vaddr_start >= hi) return NULL;   // sorted: nothing later overlaps
-        if (cur->vaddr_end > lo) return cur;
+        if (cur->vaddr_end > lo) break;
     }
-    return NULL;
+    __atomic_add_fetch(&g_vma_scan_steps, steps, __ATOMIC_RELAXED);     // once: every CPU writes it
+    return cur && cur->vaddr_start < hi ? cur : NULL;                   // sorted: the first that ends past lo
 }
 
 bool vma_range_is_mapped_in(struct AddrSpace *as, u64 lo, u64 hi) {

@@ -1218,6 +1218,80 @@ void test_long_loops_many_lent_mappings(void) {
     TEST_ASSERT(after == live && test_retained_same(&was), "or left");
 }
 
+// Behind the first 256 the mappings of a range leave as they are linked, in one step, if the
+// space's list is all that knows them. Shared memory is in one record more and a waterhole in
+// another, and a device's window may not leave, so with one of those among them each is
+// taken out by itself. Either way the list
+// closes over the range, between a mapping cut at its end and one cut at its start, and no
+// count or list of the space has what is leaving.
+enum ll_run { LL_RUN_PLAIN, LL_RUN_SHARED, LL_RUN_HOLE, LL_RUN_WINDOW, LL_RUNS };
+static u32 g_ll_closed, g_ll_uncounted, g_ll_going;
+static void ll_look_at_the_list(u64 at) {
+    if (at || g_ll_did) return;
+    g_ll_did = true;
+    struct AddrSpace *as = g_ll_p->as;
+    const struct Vma *a = as->vmas, *b = a ? a->next : NULL;
+    g_ll_closed    += b && !a->prev && b->prev == a && !b->next && a->vaddr_end == g_ll_lo && b->vaddr_start == g_ll_hi;
+    g_ll_uncounted += as->vma_count == 2 && vma_keyed_count_for_test(as) == 0 && as->shared_maps == 0;
+    for (struct vma_gone *g = as->leaving; g; g = g->next)
+        for (const struct Vma *v = g->leaving; v; v = v->next) {
+            g_ll_going++;
+            g_ll_devices += v->burrow && v->burrow->type == BURROW_TYPE_DMA;
+        }
+}
+static s64 ll_run_middle(struct Proc *p, enum ll_run kind, u64 at) {
+    if (kind == LL_RUN_PLAIN) return sys_burrow_attach_for_proc(p, PAGE_SIZE);
+    if (kind == LL_RUN_SHARED)
+        return sys_mmap_fixed_anon_core(p, at, PAGE_SIZE, VIV_PROT_READ | VIV_PROT_WRITE, VMA_PROT_RW, true);
+    if (kind == LL_RUN_WINDOW) {
+        struct KObj_DMA *k = kobj_dma_create(PAGE_SIZE, NULL);
+        struct Burrow *window = k ? burrow_create_dma(k) : NULL;
+        spin_lock(&p->as->lock);
+        const bool in = window && burrow_map(p, window, at, PAGE_SIZE, VMA_PROT_RW) == 0;
+        spin_unlock(&p->as->lock);
+        if (window) burrow_unref(window);
+        if (k)      kobj_dma_unref(k);
+        return in ? (s64)at : -1;
+    }
+    const s64 h  = sys_waterhole_for_proc(p, PAGE_SIZE, 0);
+    const s64 va = h < 0 ? h : sys_burrow_map_file_for_proc(p, (u64)h, 0, PAGE_SIZE, BURROW_PROT_READ, BURROW_MAP_SHARED, 0);
+    return h >= 0 && handle_close(p, (hidx_t)h) == 0 ? va : -1;
+}
+void test_long_loops_a_run_leaves(void) {
+    struct test_retained was = test_retained_now();
+    const u64 live = burrow_total_created() - burrow_total_destroyed();
+    u32 made = 0, gone = 0, after = 0;
+    g_ll_closed = g_ll_uncounted = g_ll_going = g_ll_devices = 0;
+    for (enum ll_run kind = LL_RUN_PLAIN; kind < LL_RUNS; kind++) {
+        struct Proc *p = ll_borrower();
+        if (!p) break;
+        const s64 head = sys_burrow_attach_for_proc(p, 4 * PAGE_SIZE);
+        const u64 va = head > 0 ? ll_many(p, 300) : 0, mid = va + 300 * PAGE_SIZE;
+        bool ok = va == (u64)head + 4 * PAGE_SIZE && ll_touch(p, va, 150, 2 * PAGE_SIZE) &&
+                  ll_run_middle(p, kind, mid) == (s64)mid && ll_many(p, 300) == mid + PAGE_SIZE;
+        const s64 tail = ok ? sys_burrow_attach_lazy_for_proc(p, 4 * PAGE_SIZE) : -1;
+        ok = ok && tail == (s64)(mid + 301 * PAGE_SIZE) && ll_touch(p, (u64)tail, 4, PAGE_SIZE) && p->as->vma_count == 603;
+        made += ok;
+        g_ll_beside = ll_look_at_the_list;
+        const s64 rc = ok ? ll_counted_detach(p, (u64)head + 2 * PAGE_SIZE, 605 * PAGE_SIZE) : -1;
+        gone += rc == 0 && g_ll_gaps == 2 && !p->as->leaving;
+        const bool rest = ok && ll_held(p, (u64)tail + 2 * PAGE_SIZE) == 2 &&
+                          sys_burrow_detach_for_proc(p, (u64)head, 2 * PAGE_SIZE) == 0 &&
+                          sys_burrow_detach_for_proc(p, (u64)tail + 2 * PAGE_SIZE, 2 * PAGE_SIZE) == 0;
+        after += rest && !p->as->vmas && p->as->vma_count == 0 && p->as->page_count == 0 &&
+                 p->as->shared_map_pages == 0 && test_proc_retains(p) == 0;
+        ll_space_free(p);
+    }
+    TEST_EXPECT_EQ(made, (u32)LL_RUNS, "fixture: 601 mappings of a page between two of four");
+    TEST_EXPECT_EQ(gone, (u32)LL_RUNS, "all but the first 256 leave, and go in two pieces");
+    TEST_EXPECT_EQ(g_ll_closed, (u32)LL_RUNS, "the two that are cut are next to each other");
+    TEST_EXPECT_EQ(g_ll_uncounted, (u32)LL_RUNS, "and all that the space counts or looks through");
+    TEST_EXPECT_EQ(g_ll_going, (u32)LL_RUNS * 92u - 1u, "with 92 still leaving after the first piece, a window not among them");
+    TEST_EXPECT_EQ(g_ll_devices, 0u, "for it goes in the hold");
+    TEST_EXPECT_EQ(after, (u32)LL_RUNS, "in the end nothing is paid for");
+    TEST_ASSERT(burrow_total_created() - burrow_total_destroyed() == live && test_retained_same(&was), "or left");
+}
+
 // The map of a waterhole puts its leaves in a piece a hold. Between two of them a sibling that
 // guesses the address touches the mapping, or unmaps it, or puts another there; and one
 // whose tables are refused half way goes, but not what stands in its place by then.

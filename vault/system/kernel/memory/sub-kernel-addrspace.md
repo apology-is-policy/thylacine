@@ -194,8 +194,10 @@ at L-2; an earlier claim that it did was fiction.
 [[dec-2026-12-26-standstill]]; ARCH 6.5; [[spec-fork-copy]]). A hold of `src->lock` copies
 256 things at most, a mapping, a page and a node of an index each counting for one
 (`copy_room`, `copy_took`). Between two holds the lock is free and the CPU is offered. Until
-then the copy was one hold, as long as the program's mappings were many: 68 ms on the Pi for
-32768 of them.
+then the copy was one hold, as long as the program's mappings were many. On the Pi the longest hold
+went from 68 ms to 0.49 for 32,768 mappings with a page in half of them, and from 7.8 ms to 0.13 for
+256 MiB in one mapping; the forks as a whole take 66 ms and 17. A store of another thread waits
+at most 70 us beside a thread that forks without a pause, and no longer beside eight.
 
 `copy_begin` sets `AddrSpace.copying` to the thread that forks, in a hold that found all of
 this: no other copy runs; nothing of the space is leaving, or a page on its way out would be

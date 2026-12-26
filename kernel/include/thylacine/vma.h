@@ -391,7 +391,9 @@ struct vma_gone {
 // The same detach for a range of any length: one hold decides, takes the range from its
 // addresses and re-shapes, all as above, but releases SCHED_LOOP_STRIDE pages at most. A
 // mapping past that leaves the list as it is, with its pages, its charge and its hold on
-// the Burrow; a mapping the range cuts leaves in part, as a mapping of its own. So
+// the Burrow; a mapping the range cuts leaves in part, as a mapping of its own. The hold is
+// as long as the range has mappings, but one walk over them decides, and where the space
+// has no other record of any (vma_in_list_alone) the rest leave in one step. So
 // NoOrphan holds with `leaving` counted among the mappings (capacity.tla, Unmap and
 // ReleaseLeft), and two calls have to know of it:
 //   - the anonymous merge, which would map the slots of a page that is leaving, extends no

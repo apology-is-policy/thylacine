@@ -195,6 +195,17 @@ memory leaves as any other since 2026-12-26: its lender's teardown looks for the
 address, and one that is in no list has no leaf left either; it counts in `shared_map_pages` to
 its end. A device window never leaves, whose claim another call may ask for next (`may_leave`).
 
+One hold for the whole range is what makes a refused call change nothing and a sibling find the
+range mapped whole or not at all, so that hold is as long as the range has mappings, 65,536 at
+most (`PROC_VMA_MAX`). What each costs in it is kept to one look. The walk that decides
+(`detach_decide_in`) also finds whether a mapping counts its leaves, and the last that goes
+whole. With none that counts them the leaves go in one walk of the tables and not in a walk
+from the root for each mapping. And past the first 256 the mappings leave in one step, linked to
+each other as they were (`vma_run_leaves_in`), if each may leave and the list is all that knows
+it (`vma_in_list_alone`): shared anonymous memory is in `shared_maps` too and a waterhole in
+`keyed`, and one of those in the range has each mapping taken out by itself
+(`long_loops.a_run_leaves`).
+
 *Phase 1 decides every refusal and mutates nothing.* The shape first
 (`-T_E_INVAL`: a zero length, an unaligned base or length, a wrap, an end above
 `USER_VA_TOP`); then ONE scan from `vma_next_overlap_in` and successors (the
@@ -408,8 +419,8 @@ then settles the claims, so the account pays until the pages have gone. The reco
 caller's stack and no other removal sees it, with one exception. An unmap of a long range has it
 in its `struct vma_gone`, for the mappings that go in the hold and then for those of each later
 piece, which another call may take (`vma_leaving_piece_in`). So it is under `as->lock` while the
-unmap is linked, and only the unmap's own call finishes it. No mapping that leaves late has a claim: `may_leave` admits neither a
-share nor a device window, and nothing else is claimed. A free inline (`vma_free`) is for a mapping that has no claim,
+unmap is linked, and only the unmap's own call finishes it. Lent memory that leaves
+late keeps its claim until the piece it goes in, whose record that call finishes as well. A free inline (`vma_free`) is for a mapping that has no claim,
 and stops the machine at one that ends there.
 
 Every removal adds to the record and none begins it anew, so a caller may give one to several under
@@ -944,7 +955,8 @@ free slot, a replacement at the cap and a removal of nothing.
 `burrow_protect`, `burrow_unmap` and `burrow_decommit` -- and it exists so a leaf's refund lands on the right
 counter. It walks the mappings overlapping `[lo, hi)` (`vma_next_overlap_in`
 and successors) and clears each one's share of the range with `vma_clear_one_in`, which the
-detach's phase 2, the pieces that go ahead and `vma_uninstall_one_in` use as well. The wait for
+pieces that go ahead, `vma_uninstall_one_in` and, where a mapping in the range counts its leaves, the
+detach's phase 2 use as well. The wait for
 the other CPUs is one for the whole range (`mmu_clear_end`, [[sub-kernel-mmu]]); a FILE mapping's count is refunded to the space
 (`addrspace_uncharge_file`: the Image cache's pages are charged to each holder
 per leaf the fault installs, [[sub-kernel-fault]]), as is an ANON_SHARED
