@@ -253,11 +253,13 @@ static long wv_legs(void *arg) {
     const struct t_vec out[3]  = { { d, 100 }, { 1, 0 }, { d + 100, 200 } };
     const struct t_vec back[2] = { { in + 500, 50 }, { in, 250 } };
     const struct t_vec huge = { d, 1ull << 63 };
-    const u64 va = g_wv.va, vb = va + sizeof(out), vh = vb + sizeof(back);
+    const struct t_vec sum[2] = { { d, (1ull << 63) - 1u }, { d, 2 } };
+    const u64 va = g_wv.va, vb = va + sizeof(out), vh = vb + sizeof(back), vs = vh + sizeof(huge);
     g_wv.in = test_user_pages_in(va, 8u * PAGE_SIZE) &&
               uaccess_copy_out(va, out, sizeof(out)) == 0 &&
               uaccess_copy_out(vb, back, sizeof(back)) == 0 &&
               uaccess_copy_out(vh, &huge, sizeof(huge)) == 0 &&
+              uaccess_copy_out(vs, sum, sizeof(sum)) == 0 &&
               uaccess_copy_out(d, wh_buf()->out, 300) == 0;
     wv_call(g_wv.h, va, 3, WV_AT, W | A);                   // 0
     wv_call(g_wv.h, vb, 2, WV_AT, A);                       // 1
@@ -285,6 +287,8 @@ static long wv_legs(void *arg) {
     wv_note(put);                                           // 16
     wv_call(g_wv.h, g_wv.va + 2u * PAGE_SIZE, SYS_VECTOR_MAX, WV_AT, A);      // 17
     wv_call(g_wv.h, g_wv.va + 2u * PAGE_SIZE, SYS_VECTOR_MAX + 1u, WV_AT, A); // 18
+    wv_call(g_wv.h, vs, 2, 0, W);                           // 19
+    wv_call(g_wv.h, vs, 1, 0, W);                           // 20
     return 0;
 }
 
@@ -330,6 +334,8 @@ void test_waterhole_a_vector_is_one_transfer(void) {
     TEST_EXPECT_EQ(r[15], (s64)-T_E_FAULT, "an array outside the caller's half");
     TEST_ASSERT(r[16] == 1 && r[17] == 7, "SYS_VECTOR_MAX entries are read to the last");
     TEST_EXPECT_EQ(r[18], (s64)-T_E_INVAL, "and one more is too many");
+    TEST_EXPECT_EQ(r[19], (s64)-T_E_INVAL, "a sum past what an answer can say, though the first buffer ends nowhere");
+    TEST_EXPECT_EQ(r[20], (s64)-T_E_FAULT, "which alone is a bad address");
 }
 
 void test_waterhole_size_is_set_once(void) {

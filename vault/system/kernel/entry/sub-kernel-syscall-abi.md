@@ -24,7 +24,7 @@ abis: [abi-t-stat, abi-handle-rights, abi-errno, abi-pty-interaction, abi-memory
 design:
   - "docs/ARCHITECTURE.md section 13"
 created: 2026-08-03
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -568,7 +568,7 @@ them together. An `off` without `SYS_VECTOR_AT` is EINVAL. 1040 is POSIX's IOV_M
 sixteen entries that a library may put around its caller's own: a header in front, and behind it
 room for the end of a message that is longer than the caller asked for. The array is judged
 whole before a byte moves, and the order of the refusals is flags and `off`, then the
-descriptor, then the count and the lengths with the memory they name. The call is
+descriptor, then the count, then the lengths of all entries, then the memory they name. The call is
 [[sub-kernel-syscall-dispatch]]'s "Staging". `SYS__NATIVE_TOP` is 147 and `VIV_NATIVE_CEILING`
 146. libt and libthyla-rs have `t_vector_io`; Pouch's readv, writev, preadv, pwritev and socket
 calls are on it (0085).
