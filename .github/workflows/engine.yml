@@ -67,6 +67,8 @@ jobs:
           path: |
             ${{ runner.temp }}/*.out
             ${{ runner.temp }}/page.png
+            build/host-boundaries/**/*.log
+            build/pouch/*/*.log
             /home/runner/b/CMakeCache.txt
             /home/runner/b/cmakeconfig.h
           retention-days: 5
