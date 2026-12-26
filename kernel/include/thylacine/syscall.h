@@ -2629,9 +2629,12 @@ enum {
     // SYS_HANDLE_MOVE, with the exact form only (EINVAL beside DUP_LOWEST): the
     // source's number is free when the call returns, so every kind may go (no
     // EACCES). The other refusals are the exact form's.
+    // SYS_HANDLE_EXPECT, with the exact form only (EINVAL beside DUP_LOWEST): only the
+    // file that x3 (devno) and x4 (qid path) name is replaced, else ESTALE.
     // No EPERM; no cross-Proc authority.
     SYS_HANDLE_FLAGS_SET = 130, // x0 fd, x1 flags -> 0
-    SYS_HANDLE_DUP_TO = 131,    // x0 source, x1 target or floor, x2 flags -> new index
+    SYS_HANDLE_DUP_TO = 131,    // x0 source, x1 target or floor, x2 flags
+                                // (x3 devno, x4 qid path) -> new index
 
     // The calling Proc's parent's pid. 0 when the parent is kproc (pid 0) --
     // init, and an orphan adopted while init is not alive -- or there is none
@@ -3058,6 +3061,12 @@ _Static_assert(SYS_HANDLE_CLOSE_ON_EXEC == 1u, "handle flag ABI");
 // SYS_HANDLE_DUP_TO only, without DUP_LOWEST: the source is moved, not copied
 // (operator vote 219).
 #define SYS_HANDLE_MOVE          4u
+// SYS_HANDLE_DUP_TO only, without DUP_LOWEST: x3 and x4 are the devno and the qid path
+// that SYS_FSTAT told of the file at the target. A target that is free by now, or names
+// another file, is ESTALE and nothing has changed (operator vote 234).
+#define SYS_HANDLE_EXPECT        8u
+_Static_assert(SYS_HANDLE_DUP_LOWEST == 2u && SYS_HANDLE_MOVE == 4u && SYS_HANDLE_EXPECT == 8u,
+               "descriptor replacement ABI");
 // SYS_HANDLE_FLAGS_GET's open-file status, beside bit0 and never accepted by
 // SYS_HANDLE_FLAGS_SET. The open mode is the Spoor's OREAD/OWRITE/ORDWR/OEXEC
 // (0-3; 0-2 are byte-equal to Linux O_RDONLY/O_WRONLY/O_RDWR); NONBLOCK is what
@@ -4960,6 +4969,8 @@ s64 sys_fsync_for_proc(struct Proc *p, hidx_t h, u64 datasync_raw);
 s64 sys_getppid_for_test(struct Proc *p);
 s64 sys_getppid_handler(u64 a0, u64 a1, u64 a2, u64 a3);
 s64 sys_handle_dup_to_for_test(struct Proc *p, u64 old, u64 target, u64 flags);
+s64 sys_handle_dup_to_expect_for_test(struct Proc *p, u64 old, u64 target, u64 flags,
+                                      u64 devno, u64 qid_path);
 s64 sys_handle_flags_get_for_test(struct Proc *p, u64 h);
 s64 sys_handle_flags_set_for_test(struct Proc *p, u64 h, u64 flags);
 s64 sys_lstat_handler(u64 path_va, u64 path_len_raw, u64 stat_va);

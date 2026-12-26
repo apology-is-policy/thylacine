@@ -1521,6 +1521,7 @@ struct test_case g_tests[] = {
     { "handles.reservation",           test_handles_reservation,           false, NULL },
     { "handles.dup_lowest",            test_handles_dup_lowest,            false, NULL },
     { "handles.move",                  test_handles_move,                  false, NULL },
+    { "handles.expect",                test_handles_expect,                false, NULL },
     { "handles.status_word",           test_handles_status_word,           false, NULL },
     { "handles.grow_lowest_first", test_handles_grow_lowest_first, false, NULL },
     { "handles.grow_far_number", test_handles_grow_far_number, false, NULL },

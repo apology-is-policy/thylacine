@@ -2927,6 +2927,7 @@ void test_territory_mount_refuses_enomem(void);
 void test_territory_weak_ref_keeps_the_struct_not_the_contents(void);
 void test_handles_dup_lowest(void);
 void test_handles_move(void);
+void test_handles_expect(void);
 void test_handles_status_word(void);
 void test_handles_grow_lowest_first(void);
 void test_handles_grow_far_number(void);
