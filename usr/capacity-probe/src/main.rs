@@ -906,7 +906,8 @@ fn talk_mode(secs: u64) -> i64 {
 // `capacity-probe image`: for each line that it reads, one image for its terminal's place channel, of
 // as many pixels as that says it takes, or 64 Kpx when it says none; the last bytes come a second and
 // a half after the others. All that it needs it has before it says that it is ready. One reference for
-// all of them, so the terminal keeps the first and drops the rest.
+// all of them, so the terminal keeps the first and drops the rest. A line `free N` or `free all` is
+// `leave_free`'s, and no image.
 fn image_mode() -> i64 {
     const W: u32 = 256;
     const SMALL: u64 = 64 << 10;
@@ -927,8 +928,20 @@ fn image_mode() -> i64 {
     let bytes = alloc::vec![0x7Fu8; 32 << 10];
     let mut line = [0u8; 64];
     let mut at = 0i64;
+    let mut held = None;
     say(format_args!("capacity-probe: image ready\n"));
-    while unsafe { t_read(0, line.as_mut_ptr(), line.len()) } > 0 {
+    loop {
+        let n = unsafe { t_read(0, line.as_mut_ptr(), line.len()) };
+        if n <= 0 {
+            break;
+        }
+        let asked = line[..n as usize].trim_ascii();
+        if asked.starts_with(b"free ") {
+            if !leave_free(&mut held, asked) {
+                return fail("image-free");
+            }
+            continue;
+        }
         let mut text = [0u8; inlinewire::LIMIT_TEXT_MAX];
         let n = unsafe { t_pread(says, text.as_mut_ptr(), text.len(), 0) };
         let limit = usize::try_from(n).ok().and_then(|n| inlinewire::parse_limit(&text[..n]));

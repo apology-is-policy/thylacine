@@ -53,7 +53,8 @@ may from the upper account to both, and from the new one to its own; from there 
 
 It has modes that no boot runs, for the scenarios of a session at its limit: `under`, `session`, `hold`, `talk`, and `image`, which sends one image
 to its terminal's place channel for each line that it reads, as large as the channel says, and says what became of it.
-No scenario uses the last one yet: it needs a session that login started, for only login lets one post its place service.
+A line `free N` there holds the machine's memory, all but N MiB, as `under` does. Its scenario is `ls-halcyon-session-short`: it needs a session that login
+started, for only login lets one post its place service.
 
 ## Contract
 

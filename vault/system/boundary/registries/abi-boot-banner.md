@@ -28,6 +28,7 @@ mirrors:
   - "tools/interactive/ls-display-follow-edid.exp (EXTINCTION: only)"
   - "tools/interactive/ls-display-stall.exp (EXTINCTION: only)"
   - "tools/interactive/ls-halcyon-session-media.exp"
+  - "tools/interactive/ls-halcyon-session-short.exp (EXTINCTION: only)"
   - "tools/interactive/ls-graphical-sak.exp"
   - "tools/interactive/ls-graphical-sak-states.exp"
   - "tools/interactive/ls-graphical-sak-recover.exp"
@@ -182,7 +183,7 @@ literal-mentions:
   - "tools/interactive/go8d.exp (a prose note)"
   - "tools/check-console-lines.py (exempts the base line by its text; a reword only drops the exemption, and the check then fails)"
 created: 2026-08-01
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## The surface
 

@@ -333,7 +333,7 @@ allocations may be refused, the transfer's and the raster's, and that is `ENOMEM
 
 What ends the session still: two refusals in one pass that want more than the ballast has. SHARED-MEMORY-ACCOUNTING 21
 has the rest of what this does not cover. `ls-halcyon-ballast` is the scenario; on 2026-12-26 it ran on the Pi.
-Images at the limit have host tests only.
+Images with little memory left are asked for by `ls-halcyon-session-short`, in a session that login starts.
 
 ## Compositor gone: the console renderer re-attaches (December 15, M86 d)
 

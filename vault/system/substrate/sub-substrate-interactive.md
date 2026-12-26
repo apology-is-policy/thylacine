@@ -25,6 +25,7 @@ code:
   - tools/interactive/ls-ut-paste.exp
   - tools/interactive/ls-halcyon-paste-flow.exp
   - tools/interactive/ls-halcyon-session-media.exp
+  - tools/interactive/ls-halcyon-session-short.exp
   - tools/interactive/ls-halcyon-session-dosbox.exp
   - tools/interactive/ls-halcyon-session-route.exp
   - tools/interactive/pci-net-load.exp
@@ -852,6 +853,11 @@ strongly coloured image pixels, drives Gallery pane/zoom/Escape, and captures
 manual output for visual review. `gfx_media.py` counts strongly coloured pixels
 while excluding the neutral/amber chrome. This gate is being verified; capture
 creation alone is not a claim of correct manual layout.
+
+`ls-halcyon-session-short` sends images while the machine has little memory left. Only a session that login starts has the
+channel for images, so no account of its own can hold such a session: `capacity-probe image`, which sends them, holds the machine's
+memory as well, all but what a line `free N` leaves. It asks that an image as large as there is room for is taken, that with the
+session's ballast gone the program is told `ENOMEM` at the first byte, and that an image is taken again afterwards.
 
 `pci-net-load` drives the existing netperf NIC workload against a bounded
 loopback peer: 200 immediate and delayed round trips, 40 connections, and an
