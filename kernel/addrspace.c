@@ -715,6 +715,11 @@ bool addrspace_charge_pages(struct AddrSpace *as, u32 npages, bool exempt) {
     }
 }
 
+bool addrspace_has_room(const struct AddrSpace *as, u32 npages, bool exempt) {
+    const u64 count = (u64)__atomic_load_n(&as->page_count, __ATOMIC_RELAXED) + npages;
+    return count <= (exempt ? 0xFFFFFFFFu : __atomic_load_n(&as->page_budget, __ATOMIC_RELAXED));
+}
+
 void addrspace_uncharge_pages(struct AddrSpace *as, u32 npages) {
     if (!as) return;
     u32 cur = __atomic_load_n(&as->page_count, __ATOMIC_RELAXED);

@@ -327,6 +327,12 @@ static bool pool_charge(u32 npages, bool exempt) {
     }
 }
 
+// Whether that would succeed now.
+static bool pool_has_room(u32 npages, bool exempt) {
+    const u64 count = __atomic_load_n(&g_user_pool_charged, __ATOMIC_RELAXED) + npages;
+    return count <= (exempt ? 0xFFFFFFFFu : g_user_pool_pages);
+}
+
 // Clamps at 0 rather than wrapping: every return pairs with a charge, so a
 // wrap would mean the pairing is already broken, and a four-billion-page
 // counter would hide it behind a pool that refuses everyone.
@@ -406,9 +412,11 @@ static u32 capacity_reclaim(u32 want) {
     if (__atomic_load_n(&g_reclaim_replaced, __ATOMIC_ACQUIRE))
         return g_reclaim_stand_in ? g_reclaim_stand_in(want) : 0u;
 #endif
+    // One gives in a step, and the next only when it has nothing: each may give less than was
+    // asked for, and what comes after it is dearer to lose.
     u32 got = 0;
-    for (unsigned i = 0; i < CAPACITY_RECLAIM_MAX && got < want && g_capacity_reclaim[i]; i++)
-        got += g_capacity_reclaim[i](want - got);
+    for (unsigned i = 0; i < CAPACITY_RECLAIM_MAX && got == 0 && g_capacity_reclaim[i]; i++)
+        got = g_capacity_reclaim[i](want);
     return got;
 }
 
@@ -531,12 +539,21 @@ struct page *alloc_user_pages_spare(struct MemoryAccount *sponsor, unsigned orde
     return user_block(sponsor, order, flags | KP_NOWAIT, false, false, false);
 }
 
+// Charged when both have room, and not while the pool looks for it: until then the pages are
+// there for whoever touches one. Between the look and the charge somebody else can have taken
+// the room; then it looks again.
 bool user_pages_pay(struct MemoryAccount *sponsor, u32 n, bool exempt) {
-    if (!account_admit(sponsor, CLASS_ALLOC, n)) return false;
-    if (capacity_charge(n, exempt)) return true;
-    account_refund(sponsor, CLASS_ALLOC, n);
-    account_refused(sponsor);
-    return false;
+    for (;;) {
+        if (!account_has_room(sponsor, CLASS_ALLOC, n)) return false;
+        while (!pool_has_room(n, exempt)) {
+            if (capacity_reclaim(pool_shortfall(n)) != 0) continue;
+            account_refused(sponsor);
+            return false;
+        }
+        if (!account_admit(sponsor, CLASS_ALLOC, n)) return false;
+        if (pool_charge(n, exempt)) return true;
+        account_refund(sponsor, CLASS_ALLOC, n);
+    }
 }
 
 void user_pages_unpay(struct MemoryAccount *sponsor, u32 n) {

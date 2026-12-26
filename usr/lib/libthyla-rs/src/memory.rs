@@ -10,9 +10,12 @@ use crate::{stack_base, stack_size, t_burrow_commit};
 const PAGE: usize = 4096;
 
 extern "C" {
-    // usr/scripts/aarch64-userspace.ld: from the first byte of .text to the end of .rodata.
+    // usr/scripts/aarch64-userspace.ld: from the first byte of .text to the end of .rodata, and from
+    // the page that .data begins to the end of .bss.
     static __thyla_image_start: u8;
     static __thyla_image_end: u8;
+    static __thyla_data_start: u8;
+    static __thyla_data_end: u8;
 }
 
 /// The pages that hold `below` bytes under `sp` and `sp` itself, not deeper than the stack reaches:
@@ -36,6 +39,19 @@ pub fn commit_stack(below: usize) -> bool {
         Some((from, len)) => unsafe { t_burrow_commit(from as u64, len as u64) == 0 },
         None => false,
     }
+}
+
+/// The whole pages from `start`, which begins one, over `end`.
+fn pages_over(start: usize, end: usize) -> usize {
+    (end - start).div_ceil(PAGE) * PAGE
+}
+
+/// Commit the program's variables, .data and .bss: the kernel gives a page of them at its first touch,
+/// as it does a stack's. False when there is no room for them.
+pub fn commit_data() -> bool {
+    let (start, end) = (addr_of!(__thyla_data_start) as usize, addr_of!(__thyla_data_end) as usize);
+    let len = pages_over(start, end);
+    len == 0 || unsafe { t_burrow_commit(start as u64, len as u64) == 0 }
 }
 
 fn image() -> (usize, usize) {
@@ -75,6 +91,13 @@ mod tests {
         assert_eq!(stack_range(BASE, SIZE, BASE + 0x1800, 1 << 20), Some((BASE, 0x2000)), "what is left of it");
         assert_eq!(stack_range(BASE, SIZE, sp, 0), Some((BASE + (3 << 20), PAGE)));
         assert_eq!(stack_range(BASE, SIZE, sp, usize::MAX), Some((BASE, (3 << 20) + PAGE)));
+    }
+
+    #[test]
+    fn variables_are_whole_pages() {
+        assert_eq!(pages_over(BASE, BASE), 0, "a program without any");
+        assert_eq!((pages_over(BASE, BASE + 1), pages_over(BASE, BASE + PAGE)), (PAGE, PAGE));
+        assert_eq!(pages_over(BASE, BASE + PAGE + 1), 2 * PAGE);
     }
 
     #[test]

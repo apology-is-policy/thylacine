@@ -31,7 +31,8 @@ PHDRS {
 SECTIONS {
     . = 0x400000;
 
-    /* What libthyla-rs's memory::read_image() reads; in a program only if it is asked for. */
+    /* What libthyla-rs's memory::read_image() reads and commit_data() commits; in a program only if
+     * they are asked for. */
     PROVIDE(__thyla_image_start = .);
 
     .text : ALIGN(4096) {
@@ -47,6 +48,8 @@ SECTIONS {
 
     . = ALIGN(4096);
 
+    PROVIDE(__thyla_data_start = .);
+
     .data : ALIGN(16) {
         *(.data .data.*)
         *(.data.__stack_chk_guard)
@@ -56,6 +59,8 @@ SECTIONS {
         *(.bss .bss.*)
         *(COMMON)
     } :data
+
+    PROVIDE(__thyla_data_end = .);
 
     /DISCARD/ : {
         *(.comment)

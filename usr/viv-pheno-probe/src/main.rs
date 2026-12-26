@@ -1451,7 +1451,8 @@ unsafe fn run_linux() -> ! {
     leg!(rep, bw.read_volatile() == 0x5a, b"L23t\n");
     // POPULATE_WRITE is the commit (ARCH 6.5): the pages are there afterwards, zeroed, and one that
     // was written keeps its bytes. It is not confined to the window. A hole is Linux's ENOMEM, and a
-    // mapping that may not be written EINVAL.
+    // mapping that may not be written EINVAL. A kernel that did nothing and answered 0 would pass
+    // every leg but tg and ti; that the pages are there is commit.linux_populate's to show.
     let pw = svc6(NR_MMAP, 0, 4 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON,
                   (-1i64) as u64, 0);
     leg!(rep, pw > 0 && !(-4095..0).contains(&pw), b"L23ta\n");

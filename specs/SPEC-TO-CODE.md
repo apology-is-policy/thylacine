@@ -4342,8 +4342,8 @@ second invariant and why both buggy cfgs are judged on it.
   and not in the list. Witnesses: `long_loops.mapped_where_it_leaves`,
   `.beside_what_leaves` (the fork), `.detach_pieces`, `.map_over_in_one_step`.
 - **`CommitPay(R)`** (2026-12-26, `SYS_BURROW_COMMIT`) -> `kernel/burrow.c::stock_whole`: the count of what the
-  range lacks (`lack_in`), then `stock_more`, which charges the space, the account and the pool each once and
-  fetches the pages. `held` is `struct user_stock`. The kernel counts with the lock free between two pieces of 256
+  range lacks (`lack_in`), then `stock_more`, which looks whether the space, the account and the pool have room, charges
+  each once and fetches the pages. `held` is `struct user_stock`. The kernel counts with the lock free between two pieces of 256
   pages, so its count may be stale; `CommitMore` covers that.
 - **`CommitPut(a)`** -> `put_piece_in`: `userland_put_in` per page, 256 in one hold of `as->lock`. The model puts one in at a
   time, which allows more than the kernel does.

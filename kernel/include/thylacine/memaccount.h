@@ -110,6 +110,9 @@ void account_refund(struct MemoryAccount *a, unsigned cls, u64 pages);
 bool account_admit(struct MemoryAccount *a, unsigned cls, u64 pages);
 // The same for a caller that can do without: a refusal is told to nobody.
 bool account_admit_quiet(struct MemoryAccount *a, unsigned cls, u64 pages);
+// Whether the first would admit it now. Nothing is charged; a limit's refusal is told like the
+// first's. For a caller with something slow to do before it charges.
+bool account_has_room(struct MemoryAccount *a, unsigned cls, u64 pages);
 // The same for a caller that may hold any spinlock, below which no limit can be asked: false,
 // with nothing charged, where one is set or announced, on `a` or above it. Takes no lock.
 bool account_admit_unlimited(struct MemoryAccount *a, unsigned cls, u64 pages);

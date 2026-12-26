@@ -469,6 +469,8 @@ int addrspace_ref_count(const struct AddrSpace *as);
 // stores are __ATOMIC_RELEASE so a lockless cross-Proc /proc reader still gets a
 // coherent snapshot.
 bool addrspace_charge_pages(struct AddrSpace *as, u32 npages, bool exempt);
+// Whether that would succeed now; charges nothing.
+bool addrspace_has_room(const struct AddrSpace *as, u32 npages, bool exempt);
 void addrspace_uncharge_pages(struct AddrSpace *as, u32 npages);
 bool addrspace_charge_vma(struct AddrSpace *as, bool exempt);
 void addrspace_uncharge_vma(struct AddrSpace *as);

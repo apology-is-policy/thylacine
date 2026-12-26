@@ -781,6 +781,24 @@ fn the_ballast_is_spent_once_on_the_allocation_that_was_refused() {
     }
 }
 
+#[test]
+fn a_ballast_that_does_not_help_is_kept() {
+    // A block from a carve of 64 KiB, and one of its own.
+    for (ballast, size) in [(16 * KIB, 10 * KIB), (2 * MIB, 3 * MIB)] {
+        let (m, h) = heap(RESERVATION_LEN);
+        let l = Layout::from_size_align(size, 8).unwrap();
+        m.limit.store(ballast / PAGE, Ordering::SeqCst);
+        assert!(h.lay_ballast(ballast));
+        assert!(unsafe { h.alloc(l) }.is_null(), "{size} bytes in {ballast}");
+        assert_eq!((h.ballast(), h.footprint(), m.cost(), m.live_maps()), (ballast, ballast, ballast, 1));
+        m.leave(64 * KIB);
+        let p = unsafe { h.alloc(Layout::from_size_align(KIB, 8).unwrap()) };
+        assert!(!p.is_null() && h.ballast() == ballast, "control: what there is room for leaves it alone");
+        m.assert_dead_untouched();
+        m.assert_uncommitted_untouched();
+    }
+}
+
 // A backend with a peer thread that comes in at a commit: it is refused beside the one that
 // is, and spends the ballast first; or it lays a ballast while one is being laid.
 #[derive(Clone, Copy)]

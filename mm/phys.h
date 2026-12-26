@@ -132,7 +132,9 @@ struct page *alloc_user_pages_for(struct MemoryAccount *sponsor, unsigned order,
 struct page *alloc_user_pages_spare(struct MemoryAccount *sponsor, unsigned order, unsigned flags);
 
 // Single pages for a caller that must have all of them or none: `n` are asked of the
-// sponsor's limits and of the pool in one step, and then taken one by one. A page taken is
+// sponsor's limits and of the pool in one step, and then taken one by one. Refused, nobody
+// was charged, not even while the pool reclaimed (but for a moment, when others took the room
+// between the look and the charge). A page taken is
 // the sponsor's like any other, and free_pages returns its charge; what was paid for and is
 // not taken goes back by user_pages_unpay. `flags` as alloc_pages'. NULL: the machine has no
 // page, and that one stays paid for.
@@ -189,8 +191,9 @@ void capacity_uncharge(u32 npages);
 // The reclaim step under pressure (B-1a' audit F8): when a NON-exempt
 // allocation would take the pool past its bound, alloc_user_pages calls the
 // registered functions, in the order they were added, with the pages still
-// missing, and retries the charge if they freed any; it gives up (NULL) when
-// nothing was reclaimable. The Image cache adds image_cache_reclaim at init,
+// missing, until one has freed some, and retries the charge; it gives up (NULL) when
+// nothing was reclaimable. A function may free less than was asked for, and is asked
+// again before the next one is. The Image cache adds image_cache_reclaim at init,
 // then the Larder larder_reclaim. Runs in
 // the allocating context, under whatever that holds (as->lock for a fault):
 // the function must take no lock an allocator's caller can hold,

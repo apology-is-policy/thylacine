@@ -26,6 +26,18 @@ pub enum AccumStep {
     /// non-sequential offset, or bytes past the declared image). The caller
     /// replies Rlerror and tears the transfer down -- a partial is discarded.
     Reject,
+    /// There is no memory for the image. Its transfer ends as a rejected one does,
+    /// with ENOMEM.
+    NoMemory,
+}
+
+/// The pixels an image may have now, for a renderer that takes up to `conns` at a time: its share
+/// `share` of the working budget, but always `least`; what the panes keep, `kept`; and what the
+/// memory account has `room` for, at eight bytes a pixel, the transfer and the raster. 0, none, when
+/// the last two are not enough for `least`.
+pub fn image_limit(share: u64, kept: u64, room: u64, conns: u64, least: u64, most: u64) -> u64 {
+    let cap = share.clamp(least, most).min(kept).min(room / (8 * conns));
+    if cap < least { 0 } else { cap }
 }
 
 /// Accumulates one place-request at a time from sequential writes. `max_pixels`
@@ -119,7 +131,11 @@ impl PlaceAccum {
                 // accumulators reach the whole 64 MiB heap (audit F1/F2). With
                 // reserve_exact the footprint is exactly total_len, so the
                 // working budget (placesrv PLACE_MAX_PIXELS x MAX_CONNS) is real.
-                self.buf.reserve_exact(h.total_len() - self.buf.len());
+                // An image can be done without, so a refusal is an answer and not the end of
+                // the renderer: here, and where the raster is made of it.
+                if self.buf.try_reserve_exact(h.total_len() - self.buf.len()).is_err() {
+                    return AccumStep::NoMemory;
+                }
                 self.buf.extend_from_slice(data);
                 h
             }
@@ -128,10 +144,15 @@ impl PlaceAccum {
         // Complete when the buffer holds exactly header + payload.
         if self.buf.len() == h.total_len() {
             // The payload is w*h*4 bytes -- a whole number of ARGB u32s.
-            let argb: Vec<u32> = self.buf[HEADER_LEN..]
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect();
+            let mut argb: Vec<u32> = Vec::new();
+            if argb.try_reserve_exact((h.total_len() - HEADER_LEN) / 4).is_err() {
+                return AccumStep::NoMemory;
+            }
+            argb.extend(
+                self.buf[HEADER_LEN..]
+                    .chunks_exact(4)
+                    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+            );
             self.base += h.total_len() as u64;
             self.buf = Vec::new();
             self.header = None;
@@ -181,6 +202,23 @@ mod tests {
             AccumStep::Done { w, h, argb, .. } => (w, h, argb),
             AccumStep::More => panic!("expected Done, got More"),
             AccumStep::Reject => panic!("expected Done, got Reject"),
+            AccumStep::NoMemory => panic!("expected Done, got NoMemory"),
+        }
+    }
+
+    #[test]
+    fn the_limit_is_the_least_of_three_or_none() {
+        const LEAST: u64 = 64 << 10;
+        const MOST: u64 = 1 << 20;
+        let limit = |share, kept, room| image_limit(share, kept, room, 2, LEAST, MOST);
+        assert_eq!(limit(300 << 10, u64::MAX, u64::MAX), 300 << 10);
+        assert_eq!(limit(u64::MAX, u64::MAX, u64::MAX), MOST);
+        assert_eq!(limit(0, u64::MAX, u64::MAX), LEAST, "a small share is still the least");
+        assert_eq!(limit(MOST, 100 << 10, u64::MAX), 100 << 10);
+        assert_eq!(limit(MOST, u64::MAX, 16 * (100 << 10)), 100 << 10);
+        assert_eq!(limit(MOST, u64::MAX, 16 * LEAST), LEAST);
+        for (kept, room) in [(u64::MAX, 16 * LEAST - 1), (u64::MAX, 0), (LEAST - 1, u64::MAX), (0, u64::MAX)] {
+            assert_eq!(limit(0, kept, room), 0, "{kept} and {room} are not enough for the least");
         }
     }
 

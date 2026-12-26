@@ -4364,6 +4364,10 @@ mod host_test_symbols {
     static __thyla_image_start: u8 = 0;
     #[no_mangle]
     static __thyla_image_end: u8 = 0;
+    #[no_mangle]
+    static __thyla_data_start: u8 = 0;
+    #[no_mangle]
+    static __thyla_data_end: u8 = 0;
 }
 
 #[no_mangle]

@@ -225,20 +225,50 @@ impl<B> Reservations<B> {
 
 impl<B: Backend> Reservations<B> {
     /// Whether a commit refused since `spent` was read is worth asking for again:
-    /// the ballast goes back now, or has gone back meanwhile for another thread.
-    fn spend_ballast(&self, t: &mut Table, spent: usize) -> bool {
+    /// the ballast goes back now, and its bytes are the answer, or it has gone back
+    /// meanwhile for another thread, and that is `Some(0)`.
+    fn spend_ballast(&self, t: &mut Table, spent: usize) -> Option<usize> {
         let Direct { base, len } = t.ballast;
         if len != 0 && self.backend.detach(base, len) {
             t.ballast = NO_BALLAST;
             t.direct -= len;
             t.spent += 1;
+            return Some(len);
         }
-        t.spent != spent
+        (t.spent != spent).then_some(0)
+    }
+
+    /// The ballast of `len` bytes that was spent did not help either: the program
+    /// keeps it for a refusal that it can.
+    fn lay_again(&self, t: &mut Table, len: usize) {
+        if len == 0 || t.ballast.len != 0 {
+            return;
+        }
+        let Some(base) = self.backend.reserve(len, 0) else {
+            return;
+        };
+        if !self.backend.commit(base, len) {
+            self.backend.detach(base, len);
+            return;
+        }
+        t.ballast = Direct { base, len };
+        t.direct += len;
+        t.grew();
     }
 
     fn commit(&self, t: &mut Table, va: usize, len: usize) -> bool {
         let spent = t.spent;
-        self.backend.commit(va, len) || (self.spend_ballast(t, spent) && self.backend.commit(va, len))
+        if self.backend.commit(va, len) {
+            return true;
+        }
+        let Some(ballast) = self.spend_ballast(t, spent) else {
+            return false;
+        };
+        if self.backend.commit(va, len) {
+            return true;
+        }
+        self.lay_again(t, ballast);
+        false
     }
 
     fn carve(&self, size: usize) -> Option<usize> {
@@ -422,7 +452,8 @@ impl<B: Backend + Copy + Send + Sync> Heap<B> {
     /// Commit `size` bytes, rounded up to a page, that nobody is given. When the
     /// system refuses memory the heap gives them back, once, and asks again: so the
     /// allocation that met the limit succeeds, and the program finds the ballast gone
-    /// ([`Heap::ballast`]) at a place of its own choosing. True when there is a ballast,
+    /// ([`Heap::ballast`]) at a place of its own choosing. An allocation that is too large
+    /// even then is refused, and the ballast laid again. True when there is a ballast,
     /// one that was laid before included.
     pub fn lay_ballast(&self, size: usize) -> bool {
         if self.ballast() != 0 {
@@ -463,17 +494,27 @@ impl<B: Backend + Copy + Send + Sync> Heap<B> {
         let Some(spent) = self.small.lock().allocator().add_direct(len) else {
             return ptr::null_mut();
         };
+        let mut ballast = 0;
         if let Some(va) = self.backend.reserve(len, align_log2) {
-            if self.backend.commit(va, len) || (self.spend_ballast(spent) && self.backend.commit(va, len)) {
+            if self.backend.commit(va, len) {
                 return va as *mut u8;
+            }
+            if let Some(bytes) = self.spend_ballast(spent) {
+                if self.backend.commit(va, len) {
+                    return va as *mut u8;
+                }
+                ballast = bytes;
             }
             self.backend.detach(va, len);
         }
-        self.small.lock().allocator().sub_direct(len);
+        let small = self.small.lock();
+        let r = small.allocator();
+        r.sub_direct(len);
+        r.lay_again(&mut r.table.borrow_mut(), ballast);
         ptr::null_mut()
     }
 
-    fn spend_ballast(&self, spent: usize) -> bool {
+    fn spend_ballast(&self, spent: usize) -> Option<usize> {
         let small = self.small.lock();
         let r = small.allocator();
         let mut t = r.table.borrow_mut();

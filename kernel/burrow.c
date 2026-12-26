@@ -2150,15 +2150,18 @@ static bool commit_admits_in(struct AddrSpace *as, u64 vaddr, u64 end) {
 }
 
 // What a run of pages lacks, and the last one looked at. A node or a table is counted with
-// the first page under it, so the sum is exact and not a bound.
+// the first page under it, so the sum is exact and not a bound. Each Burrow has its own last
+// slot (count_slot), good for the count whose number it bears.
 struct lack {
-    u32 pages;                  // of the pool
-    u32 charged;                // of these, what the space pays for: all but copies
-    u64 last;                   // the address, ~0 for none
-    const struct Burrow *of;    // and its slot; compared, never followed
-    size_t slot;
+    u32 pages;          // of the pool
+    u32 charged;        // of these, what the space pays for: all but copies
+    u64 last;           // the address, ~0 for none
+    u64 run;            // never 0
 };
-#define LACK_NONE ((struct lack){ .last = ~0ull, .slot = SIZE_MAX })
+static u64 g_lack_runs;
+static struct lack lack_none(void) {
+    return (struct lack){ .last = ~0ull, .run = __atomic_add_fetch(&g_lack_runs, 1, __ATOMIC_RELAXED) };
+}
 
 // Adds what [at, upto) lacks. What is not admitted any more is passed over. Caller holds
 // as->lock.
@@ -2174,37 +2177,48 @@ static void lack_in(struct AddrSpace *as, u64 at, u64 upto, struct lack *l) {
             const size_t slot = (size_t)((v->burrow_offset + (va - v->vaddr_start)) / PAGE_SIZE);
             spin_lock(&b->lock);
             struct page *pg = pagemap_get(&b->pm, slot);
-            const u32 nodes = pg ? 0 : pagemap_lacks(&b->pm, slot, b == l->of ? l->slot : SIZE_MAX);
+            const u32 nodes = pg ? 0 : pagemap_lacks(&b->pm, slot, b->count_run == l->run ? b->count_slot : SIZE_MAX);
             spin_unlock(&b->lock);
             const u32 own = (pg ? 0u : 1u) + nodes + mmu_tables_lacking(as, va, l->last);
             const bool copy = pg && (v->flags & VMA_FLAG_COW) && !cow_page_break_is_sole(pg);
             l->pages += own + copy;
             l->charged += own;
             l->last = va;
-            l->of = b;
-            l->slot = slot;
+            b->count_run = l->run;
+            b->count_slot = slot;
         }
     }
 }
 
 // Pays for `pages` and `charged` more and fetches the pages. Called with as->lock held,
-// which is free after it. What was had when it is refused stays in the stock.
+// which is free after it. What was had when it is refused stays in the stock. Each is asked
+// for room before any is charged: what one of them refuses would else have been, for that
+// moment, the page that a sibling or another program of the account was about to touch.
 static int stock_more(struct AddrSpace *as, struct user_stock *stock, u32 pages, u32 charged,
                       struct MemoryAccount *payer, bool exempt) {
     // Nobody is short of what the machine never had; and an exempt program, which nothing
     // refuses, does not empty the machine to learn that it cannot have it.
     const bool absurd = pages > (exempt ? phys_free_pages() : capacity_pool_pages());
     // Nothing is asked for nothing: the space or the account may be past a limit that came later.
-    const bool paid = !absurd && (charged == 0 || addrspace_charge_pages(as, charged, exempt));
-    if (paid) stock->charged += charged;
+    const bool room = !absurd && (charged == 0 || addrspace_has_room(as, charged, exempt));
     spin_unlock(&as->lock);
-    if (!paid) return -(int)T_E_NOMEM;
-    if (pages != 0 && !user_pages_pay(payer, pages, exempt)) return -(int)T_E_NOMEM;
+    if (!room || (pages != 0 && !user_pages_pay(payer, pages, exempt))) return -(int)T_E_NOMEM;
+    if (charged != 0) {
+        spin_lock(&as->lock);
+        const bool paid = addrspace_charge_pages(as, charged, exempt);
+        spin_unlock(&as->lock);
+        if (!paid) {
+            user_pages_unpay(payer, pages);
+            return -(int)T_E_NOMEM;
+        }
+        stock->charged += charged;
+    }
     for (u32 got = 0; got < pages; got++) {
         const bool dies = got > 0 && sched_loop_pause(got - 1u);
         struct page *pg = dies ? NULL : alloc_user_page_paid(payer, KP_ZERO);
         if (!pg) {
             user_pages_unpay(payer, pages - got);
+            if (!dies) account_refused(payer);      // the machine has none, whatever the pool says
             return dies ? -(int)T_E_IO : -(int)T_E_NOMEM;
         }
         user_stock_put(stock, pg, false);
@@ -2229,7 +2243,7 @@ static u64 commit_piece_end(u64 at, u64 end) {
 // Everything [vaddr, end) lacks, into the stock. as->lock is held at the call and free after.
 static int stock_whole(struct AddrSpace *as, struct user_stock *stock, u64 vaddr, u64 end,
                        struct MemoryAccount *payer, bool exempt) {
-    struct lack all = LACK_NONE;
+    struct lack all = lack_none();
     for (u64 at = vaddr; ; ) {
         const u64 upto = commit_piece_end(at, end);
         lack_in(as, at, upto, &all);
@@ -2283,7 +2297,7 @@ int burrow_commit(struct Proc *p, u64 vaddr, size_t length) {
     for (u64 at = vaddr; rc == 0; ) {
         const u64 upto = commit_piece_end(at, end);
         // The lock was free since the whole was counted.
-        struct lack l = LACK_NONE;
+        struct lack l = lack_none();
         lack_in(as, at, upto, &l);
         if (l.pages > stock.pages || l.charged > stock.charged) {
             rc = stock_more(as, &stock, l.pages > stock.pages ? l.pages - stock.pages : 0u,

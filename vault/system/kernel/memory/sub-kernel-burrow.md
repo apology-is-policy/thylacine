@@ -1139,7 +1139,7 @@ Tests: `long_loops.detach`, `.detach_pieces`, `.kinds_that_leave`, `.dying_file_
 of the list is one per piece, `protect.range_walk_is_linear`. `tools/test-burrow-ranges.py` runs this file with
 `vma.c`, `pagemap.c` and `addrspace.c` on the host at every build: random calls against a
 shadow of every address, more of them at each pause, among them an unmap that falls asleep
-between its hold and its end, and alone never more than 256 leaves
+between its hold and its end, and a commit of memory (below), and alone never more than 256 leaves
 or 256 pages in one hold. A piece that ends with fewer leaves must have used up the steps
 that finding them may take. It keeps its own account of who pays for an eager block, and
 forks sealed ones. It models no page tables, files, devices or code, and one thread. Mapped
@@ -1201,10 +1201,17 @@ caller holds no lock.
    between: `pages` of the pool, and of these `charged`, which the space pays for. The two differ by
    the copies of pages that a fork shares, since `page_count` has the shared page already. A node of the
    map or a page table is counted with the first page under it (`pagemap_lacks`,
-   `mmu_tables_lacking`, each asked about the address before), so the sum is exact and not a bound.
-2. *Pay and fetch* (`stock_more`). `charged` on the space's budget, then `pages` on the account and the pool
-   (`user_pages_pay`), each in one step; then the pages, zeroed, with no lock held, onto a
-   `struct user_stock` ([[sub-kernel-mm-phys]]) that lies on the call's stack. A request for more than
+   `mmu_tables_lacking`, each asked about the page before), so the sum is exact and not a bound. A range can go from
+   one Burrow to another and back into the first, whose node must not be counted again. So the slot looked at last lies on the
+   Burrow itself (`count_slot`, under the `as->lock` of the one space that maps it), with the number of the count that put it
+   there (`count_run`); a count begins with a number nobody had (`lack_none`), so marks of an earlier one, or of
+   a sibling's in between, say nothing.
+2. *Pay and fetch* (`stock_more`). Has the space's budget room for `charged` (`addrspace_has_room`)? Then the account and the
+   pool are asked and charged for `pages` (`user_pages_pay`), and the space last. So a refusal has charged nobody,
+   not even while the pool reclaimed; only when somebody takes the room between a look and its charge does something go back.
+   Then the pages, zeroed, with no lock held, onto a
+   `struct user_stock` ([[sub-kernel-mm-phys]]) that lies on the call's stack. When the pool has room and the machine has
+   no page, the account is told here. A request for more than
    the pool has is refused before anybody is asked, so no account is told of a shortage. Nothing is asked for
    nothing: a space over a budget that came later commits what it has already.
 3. *Put in* (`put_piece_in`). 256 pages in one hold of `as->lock`, each through `userland_put_in`, which is the
@@ -1227,9 +1234,12 @@ A sibling's first touch of a page while a commit of the same pages is under way 
 call holds what that page needs. The heap gives nobody a page before its call is over.
 
 Tests: `commit.*` (eight) and `long_loops.commit`. `commit.costs_what_the_touches_do` compares the count with what a
-twin program pays by touching, over 24 random ranges that cross the seam of a mapping or the end of a table;
+twin program pays by touching, over 24 random ranges that cross the seam of a mapping or the end of a table, eight of them
+through a third mapping and back;
 `commit.beside_a_sibling` runs one that touches, gives back, unmaps or protects. The model is
 `specs/capacity.tla` with `capacity_commit.cfg` and three buggy configurations ([[spec-capacity]]).
+`tools/test-burrow-ranges.py` has a commit among its random calls: it must put in all of a plain range and refuse any
+other, hold no more than it put in when nobody else ran, in one payment, and leave no moment's charge on the space when it is refused.
 
 ## The lazy bias and the extension (2026-10-19, B-3e vote 2)
 

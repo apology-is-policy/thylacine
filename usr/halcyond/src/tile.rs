@@ -371,7 +371,11 @@ impl Tile {
         let (text, images) = self.stopped.unwrap_or((half, half));
         let cost = half.min(text);
         if cost != self.scrollback.max_cost() {
-            self.scrollback.set_max_cost(cost);
+            if cost < half {
+                self.scrollback.hold_max_cost(cost);
+            } else {
+                self.scrollback.set_max_cost(cost);
+            }
         }
         if self.media.set_limit(half.min(images)) { self.heights.clear(); }
     }
@@ -1592,17 +1596,26 @@ mod tests {
                 t.scrollback.push_scrolled_rows(&[row], &[false], &SpanMap::new());
             }
         };
+        let whole = |t: &Tile| {
+            let s = &t.scrollback;
+            (s.rows_dropped(), s.frozen_blocks().len(), s.open_block().cost, s.stored_cost())
+        };
         feed(&mut t, 400);
+        while t.scrollback.frozen_blocks().is_empty() || t.scrollback.open_block().cost < 256 << 10 {
+            feed(&mut t, 1);
+        }
         let had = t.scrollback.stored_cost();
         assert!(had > STILL_MIN_COST && had < share / 4, "fixture: {had} bytes of history");
-        let blocks = t.scrollback.frozen_blocks().len();
+        assert!(t.scrollback.open_block().cost > had / 8, "fixture: a smaller budget would cut the open block");
+        let before = whole(&t);
         t.stop_growing(true);
-        assert_eq!(t.scrollback.frozen_blocks().len(), blocks, "nothing goes when it begins");
+        assert_eq!(whole(&t), before, "nothing goes when it begins");
         t.stop_growing(true);
         t.set_content_budget(share / 2);
         assert_eq!(t.scrollback.max_cost(), had, "a new share gives it no more");
         feed(&mut t, 4000);
         assert!(t.scrollback.stored_cost() <= had + OPEN_BLOCK_MAX_COST, "it grew to {}", t.scrollback.stored_cost());
+        assert!(t.scrollback.rows_dropped() > before.0, "the oldest goes as new comes");
         t.set_content_budget(32 << 10);
         assert_eq!(t.scrollback.max_cost(), 16 << 10, "a smaller share holds");
         t.set_content_budget(share);

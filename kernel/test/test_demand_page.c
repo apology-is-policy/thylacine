@@ -3036,7 +3036,8 @@ void test_demand_page_idle_image_reclaimed_under_pressure(void) {
 // request. An exempt overshoot (the pool charged past its size by the TCB) is
 // folded in: one scan of the cache frees what the allocation is short by,
 // rather than one scan per page of the overshoot -- each of those under the
-// faulter's address-space lock.
+// faulter's address-space lock. No more than 512 pages go in one scan, for the
+// cache's lock is held through it.
 void test_demand_page_reclaim_asks_for_the_shortfall(void) {
     (void)image_cache_evict_idle_for_test();      // start from no idle image
     struct Proc *p = make_proc();
@@ -3046,40 +3047,43 @@ void test_demand_page_reclaim_asks_for_the_shortfall(void) {
 
     struct Spoor *s = spoor_alloc(&g_rev_test_dev);
     TEST_ASSERT(s != NULL, "spoor_alloc");
-    struct Burrow *v = image_lookup_or_create(s, 0, 2 * ONE_PAGE, /*exec=*/false,
+    const u32 n = 514;
+    struct Burrow *v = image_lookup_or_create(s, 0, n * ONE_PAGE, /*exec=*/false,
                                               BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
     TEST_ASSERT(v != NULL, "image_lookup_or_create");
-    TEST_EXPECT_EQ(burrow_map(p, v, USER_VA, 2 * ONE_PAGE, VMA_PROT_READ), 0, "burrow_map R");
+    TEST_EXPECT_EQ(burrow_map(p, v, USER_VA, n * ONE_PAGE, VMA_PROT_READ), 0, "burrow_map R");
     struct fault_info fi;
-    make_fi(&fi, USER_VA, /*is_write=*/false, /*is_instr=*/false);
-    TEST_EXPECT_EQ(userland_demand_page(p, &fi), FAULT_HANDLED, "page 0 in");
-    make_fi(&fi, USER_VA + ONE_PAGE, /*is_write=*/false, /*is_instr=*/false);
-    TEST_EXPECT_EQ(userland_demand_page(p, &fi), FAULT_HANDLED, "page 1 in");
+    bool in = true;
+    for (u32 i = 0; i < n; i++) {
+        make_fi(&fi, USER_VA + i * ONE_PAGE, /*is_write=*/false, /*is_instr=*/false);
+        in = in && userland_demand_page(p, &fi) == FAULT_HANDLED;
+    }
+    TEST_ASSERT(in, "every page in");
     drop_proc(p);
     burrow_unref(v);
     TEST_EXPECT_EQ(burrow_handle_count(v), 1, "the cache's ref alone");
-    TEST_EXPECT_EQ(burrow_image_resident_count(v), 2u, "an idle image holding two pages");
+    TEST_EXPECT_EQ(burrow_image_resident_count(v), n, "an idle image holding them all");
 
-    // Park the pool ONE PAST full (an exempt overshoot): a one-page allocation
-    // is short by two. Asked per page, the reclaim would strip one, the charge
-    // would be refused again, and a second scan would strip the other.
+    // Park the pool n - 1 PAST full (an exempt overshoot): a one-page allocation
+    // is short by n. Asked per page, the reclaim would strip one, the charge
+    // would be refused again, and so on for every page.
     const u32 pool = capacity_pool_pages();
     const u32 room = pool - capacity_pool_charged();
     TEST_ASSERT(room > 0, "the pool has room to park");
-    capacity_pool_park_for_test(room + 1);
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool + 1, "over-full by one");
+    capacity_pool_park_for_test(room + n - 1);
+    TEST_EXPECT_EQ(capacity_pool_charged(), pool + n - 1, "over-full");
     const u64 r0  = image_cache_reclaims_for_test();
     const u64 rp0 = image_cache_reclaimed_pages_for_test();
     struct page *pg = alloc_user_pages(0, 0, /*exempt=*/false);
     TEST_ASSERT(pg != NULL, "served at the overshoot");
-    TEST_EXPECT_EQ(image_cache_reclaims_for_test(), r0 + 1,
-                   "ONE reclaim call: the shortfall was asked for whole (per page it would be two)");
-    TEST_EXPECT_EQ(image_cache_reclaimed_pages_for_test(), rp0 + 2,
-                   "and it freed the two pages the charge was short by");
+    TEST_EXPECT_EQ(image_cache_reclaims_for_test(), r0 + 2,
+                   "TWO reclaim calls, of 512 pages and of the rest: not one, and not one per page");
+    TEST_EXPECT_EQ(image_cache_reclaimed_pages_for_test(), rp0 + n,
+                   "and they freed what the charge was short by");
     TEST_EXPECT_EQ(burrow_image_resident_count(v), 0u, "the image is stripped");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool, "over-full + 1 - 2 = at the edge");
+    TEST_EXPECT_EQ(capacity_pool_charged(), pool, "at the edge");
     free_pages(pg, 0);
-    capacity_pool_unpark_for_test(room + 1);
+    capacity_pool_unpark_for_test(room + n - 1);
     TEST_ASSERT(image_cache_evict_idle_for_test() >= 1, "evicted at the end");
 }
 

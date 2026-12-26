@@ -1344,7 +1344,7 @@ fn mint_place_token() -> u128 {
 /// 64 MiB working-budget residual after the shared 32 MiB scrollback budget, the ~10 MiB
 /// baseline, and the display-scaled atlas, DIVIDED by the server's MAX_CONNS so
 /// the aggregate of all in-flight transfers still fits the residual (8 bytes/px
-/// peak: the accumulator + its completion Vec). paneplace clamps it to
+/// peak: the accumulator + its completion Vec). `image_limit` holds it to
 /// [PLACE_MIN_PIXELS, PLACE_MAX_PIXELS_HARD]. Mirrors main.rs `place_cap_for`,
 /// divided for the multi-connection session service.
 fn place_residual(gs: &GlyphSource) -> u64 {
@@ -1357,8 +1357,14 @@ fn place_residual(gs: &GlyphSource) -> u64 {
         + (libthyla_rs::service_worker::STACK_BYTES + libthyla_rs::service_worker::GUARD_BYTES + if cfg!(feature="interaction-qualification") { halcyond::servicepool::WORKING_RESERVE as u64 } else { 64 * 1024 }))
 }
 
-fn place_cap(gs: &GlyphSource) -> u64 {
-    place_residual(gs) / (8 * crate::paneplace::MAX_CONNS as u64)
+/// The pixels an image may have now. The panes keep it in what they have for images, `kept`, and it is
+/// not to take the room that the ballast is laid in, or that it left when it was used.
+fn place_cap(gs: &GlyphSource, kept: u64, room: u64) -> u64 {
+    use crate::paneplace::{MAX_CONNS, PLACE_MAX_PIXELS_HARD, PLACE_MIN_PIXELS};
+    let conns = MAX_CONNS as u64;
+    let share = place_residual(gs) / (8 * conns);
+    let room = room.saturating_sub(ballast::ROOM);
+    halcyond::inlineaccum::image_limit(share, kept, room, conns, PLACE_MIN_PIXELS, PLACE_MAX_PIXELS_HARD)
 }
 
 /// Mint + register a pane's inline-media channel (I-47, 14.7.2): a fresh token
@@ -2240,11 +2246,11 @@ pub fn run(home: Option<String>) -> i64 {
             ballast::Turn::Same => {}
             ballast::Turn::Used { tell } => {
                 drop_caches(&ring, &mut gs, Leaves::Most);
-                if tell {
-                    status.notify("Memory is short; history stops growing until some is free", true);
-                }
                 if tell || cfg!(feature = "test-mode") {
                     say!("halcyond: the ballast is used, {} KiB left", ring.figures().room >> 10);
+                }
+                if tell {
+                    status.notify("Memory is short; history stops growing until some is free", true);
                 }
             }
             ballast::Turn::Back => {
@@ -3653,11 +3659,13 @@ pub fn run(home: Option<String>) -> i64 {
         // ONE session budget. Admit against the smallest live cache as well
         // as the heap residual, so a successful upload fits its pane even
         // after the budget was redistributed by a new split. MAX_PANES bounds
-        // this share above the place server's 64 Kpx admission floor.
+        // this share above the place server's 64 Kpx admission floor, unless
+        // the tiles have stopped growing: then there is no image.
         if let Some(p) = places.as_mut() {
             let stored_cap = tiles.values().map(|t| t.tile.media.max_pixels())
                 .min().unwrap_or(0);
-            p.set_budget(place_cap(&gs).min(stored_cap), place_residual(&gs));
+            let room = if ballast.used() { 0 } else { ring.figures().room };
+            p.set_budget(place_cap(&gs, stored_cap, room), place_residual(&gs));
             if let Err(error) = p.service() {
                 say!("halcyond: media readiness failed: {:?}; ending session", error);
                 logout = Some(1);
@@ -4417,11 +4425,11 @@ pub(crate) fn drop_caches(ring: &EventRing, gs: &mut GlyphSource, leaves: Leaves
 const STACK_AHEAD: usize = 1 << 20;
 
 /// Have the memory that a touch and no allocation asks for, before a limit that others reach ends the
-/// session by it (SHARED-MEMORY-ACCOUNTING 21): the stack ahead, and the program's own pages. False
-/// when there is not the room for that and a ballast.
+/// session by it (SHARED-MEMORY-ACCOUNTING 21): the stack ahead, the variables, and the program's own
+/// pages. False when there is not the room for that and a ballast.
 fn have_own(ring: &EventRing) -> bool {
     let need = (STACK_AHEAD + memory::image_len()) as u64 + ballast::ROOM;
-    let had = ring.figures().room >= need && memory::commit_stack(STACK_AHEAD);
+    let had = ring.figures().room >= need && memory::commit_stack(STACK_AHEAD) && memory::commit_data();
     if had {
         memory::read_image();
     }

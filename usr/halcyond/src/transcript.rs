@@ -3024,6 +3024,17 @@ impl Transcript {
         self.seq = self.seq.wrapping_add(1);
     }
 
+    /// A budget of what is there already, for as long as there is no memory for more. Nothing goes
+    /// for it now: [`Transcript::set_max_cost`] would freeze an open block that is past the smaller
+    /// cap and evict for what the freeze adds. Here that block freezes at its next line, and then
+    /// the oldest goes for it.
+    pub fn hold_max_cost(&mut self, max_cost: usize) {
+        self.max_cost = max_cost;
+        self.max_open_cost = open_cap(max_cost).max(self.open.cost + 1);
+        self.enforce_budget();
+        self.seq = self.seq.wrapping_add(1);
+    }
+
     /// This transcript's current content budget (its share of the session
     /// scrollback budget). The caller bounds an inline-media raster against it
     /// (I-47 F1): `enforce_budget` never evicts the last frozen block, so a

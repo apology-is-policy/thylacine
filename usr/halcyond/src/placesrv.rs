@@ -439,6 +439,10 @@ impl Protocol {
                 self.accum = None;
                 self.err(tag, p9::E_INVAL)
             }
+            AccumStep::NoMemory => {
+                self.accum = None;
+                self.err(tag, p9::E_NOMEM)
+            }
         }
     }
 

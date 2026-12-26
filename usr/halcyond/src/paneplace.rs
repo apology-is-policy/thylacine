@@ -75,12 +75,13 @@ const S_IFREG: u32 = 0o100000;
 /// The per-image pixel cap CEILING -- deliberately BELOW `inlinewire::MAX_PIXELS`
 /// (16 Mpx). The effective cap is DYNAMIC (`max_pixels`, set each loop by the
 /// compositor from the heap residual divided by MAX_CONNS): it never exceeds
-/// this ceiling and never drops below `PLACE_MIN_PIXELS`. Mirrors the console
+/// this ceiling, and is `PLACE_MIN_PIXELS` or more, or 0 while there is no memory
+/// for an image (`inlineaccum::image_limit`). Mirrors the console
 /// spike's ceiling; a source raster over the effective cap is refused (view
 /// falls back to a report), and a bigger image is `gallery`'s (uncapped) job.
 pub const PLACE_MAX_PIXELS_HARD: u64 = 1024 * 1024;
-/// The per-image FLOOR -- the effective cap never drops below this even under
-/// heap pressure, so a small image (a 256x256 icon) always displays.
+/// The per-image FLOOR -- the working budget's share never drops below this, so a
+/// small image (a 256x256 icon) displays whenever the memory account has room for it.
 pub const PLACE_MIN_PIXELS: u64 = 64 * 1024;
 
 fn qid_of(node: Node) -> p9::Qid {
@@ -812,6 +813,11 @@ impl Protocol {
             Node::Place(t) if f.opened => t,
             _ => return self.err(tag, p9::E_INVAL),
         };
+        // No memory for any image, one that is half here included.
+        if budget.max_pixels == 0 {
+            self.accum = None;
+            return self.err(tag, p9::E_NOMEM);
+        }
         // Charge queued completions and the current conversion peak even on
         // a reused fid. Keeping an accumulator object cannot bypass admission
         // for the next image after an earlier completion moved into the queue.
@@ -886,6 +892,10 @@ impl Protocol {
                 // partial and refuse. The client's transfer is spent.
                 self.accum = None;
                 self.err(tag, p9::E_INVAL)
+            }
+            AccumStep::NoMemory => {
+                self.accum = None;
+                self.err(tag, p9::E_NOMEM)
             }
         }
     }
@@ -1172,12 +1182,12 @@ impl PanePlaceServer {
         }
         self.owner.wake().is_ok()
     }
-    pub fn set_budget(&mut self, per_image: u64, residual: u64) {
+    /// `max` pixels an image, 0 for none; `residual` bytes for all that are under way.
+    pub fn set_budget(&mut self, max: u64, residual: u64) {
         let Ok(shared) = self.owner.state() else {
             return;
         };
         let mut m = shared.mail.lock();
-        let max = per_image.clamp(PLACE_MIN_PIXELS, PLACE_MAX_PIXELS_HARD);
         let residual = residual.max(max * 8);
         let changed = m.max_pixels != max || m.residual != residual;
         m.max_pixels = max;

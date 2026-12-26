@@ -56,9 +56,20 @@ MUTANTS=[
  ('claim-settled-in-the-hold','vma','    retain_hold_drop(vma_hold(v), &dead->owed);\n','    retain_hold_put(vma_hold(v));\n','siblings',"accounts' lock is taken under another"),
  ('claim-never-settled','vma','    retain_settle_owed(now.owed);\n','','siblings','pays for|are left|is left'),
  ('claim-of-the-first-program-is-enough','retain','        if (!m) {\n            m = s->members;','        if (!m && u->members) return true;\n        if (!m) {\n            m = s->members;','siblings','pays for|nobody took'),
+ ('commit-in-one-hold','burrow','    return end - at > most ? at + most : end;\n','    return end - at > most ? end : end;\n','alone','one hold of the lock took .* pages to put in'),
+ ('commit-keeps-what-is-over','burrow','    addrspace_uncharge_pages(as, stock->charged);\n    stock->charged = 0;\n','    stock->charged = 0;\n','siblings','pays for'),
+ ('copy-counted-as-the-space-s','burrow','            l->charged += own;\n','            l->charged += own + copy;\n','siblings','has charged the space for'),
+ ('nodes-counted-by-the-page','burrow','b->count_run == l->run ? b->count_slot : SIZE_MAX','SIZE_MAX','alone','pages more than it put in|has charged the space for'),
+ ('a-map-is-forgotten-behind-another','burrow','            l->last = va;\n','            for (struct Vma *o = v->prev; o; o = o->prev) if (o->burrow && o->burrow != b) o->burrow->count_run = 0;\n            l->last = va;\n','alone','pages more than it put in|has charged the space for'),
+ ('second-count-left-out','burrow','        if (l.pages > stock.pages || l.charged > stock.charged) {\n','        if (l.pages > ~0u - 1u) {\n','siblings','the stock has run out'),
+ ('commit-of-what-may-only-be-read','burrow','    return lazy_release_admits(v) && (v->prot & VMA_PROT_WRITE);\n','    return lazy_release_admits(v);\n','alone','and its range is not plain|admits more than its mapping'),
+ ('commit-of-a-hole','burrow','        if (v->vaddr_start > cur || !commit_admits(v)) return false;\n','        if (!commit_admits(v)) return false;\n','alone','and its range is not plain'),
+ ('nobody-hears-that-the-machine-has-none','burrow','            if (!dies) account_refused(payer);      // the machine has none, whatever the pool says\n','','alone','nobody is told of it'),
+ ('space-charged-before-the-pool-is-asked','burrow','(charged == 0 || addrspace_has_room(as, charged, exempt));\n','(charged == 0 || addrspace_charge_pages(as, charged, exempt));\n    if (room) addrspace_uncharge_pages(as, charged);\n','alone','has charged the space for'),
+ ('what-was-not-fetched-stays-paid-for','burrow','            user_pages_unpay(payer, pages - got);\n','','alone','has paid for'),
  ('fork-keeps-a-leaf','addrspace','        mmu_uninstall_user_range_keep_tables(src, v->vaddr_start, v->vaddr_end);\n','','siblings',"outlived the fork"),
 ]
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--logs',type=Path,required=True);p.add_argument('--sanitize',action='store_true');p.add_argument('--mutants',action='store_true')
     p.add_argument('--only',default='',help='of the faults, those whose name matches');p.add_argument('--seeds',type=int,help='this many random runs of each kind, for a longer look')
-    burrow_host.main(p.parse_args(),'burrow-ranges',['burrow','vma','pagemap','addrspace','retain'],{'alone':(['40','alone'],11),'siblings':(['40'],13)},MUTANTS)
+    burrow_host.main(p.parse_args(),'burrow-ranges',['burrow','vma','pagemap','addrspace','retain'],{'alone':(['40','alone'],12),'siblings':(['40'],15)},MUTANTS)

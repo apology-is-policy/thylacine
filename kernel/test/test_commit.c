@@ -133,7 +133,8 @@ done:
 // Two Procs made alike: two mappings that meet, the first cut at its head so that the leaves
 // of its map and the tables end at different pages, and a range over the place where they
 // meet or over the end of a table. By `round` a few pages are touched before, or none, and
-// all of it is shared by a fork, with a few touched after, or is not.
+// all of it is shared by a fork, with a few touched after, or is not, or a third mapping lies
+// in the middle, so that the range comes back to a map that it has been in.
 static u32 draw(u32 *s, u32 below) {
     *s ^= *s << 13; *s ^= *s >> 17; *s ^= *s << 5;
     return *s % below;
@@ -154,6 +155,15 @@ static bool make_alike(struct Proc *p, u32 round, struct alike *o) {
     const u64 around[4] = { seam, x + GIB, seam + GIB, x + GIB + 7 * 512 * P };
     o->pages = 2u + draw(&seed, 700);
     o->at    = around[round % 4u] - (1u + draw(&seed, o->pages - 1u)) * P;
+    if (ok && round / 8u == 2u) {
+        const u64 in = o->at + (1u + o->pages / 3u) * P;
+        struct Burrow *three = burrow_create_anon_lazy(P);
+        ok = three && sys_burrow_detach_for_proc(p, in, P) == 0;
+        spin_lock(&p->as->lock);
+        ok = ok && burrow_map(p, three, in, P, VMA_PROT_RW) == 0;
+        spin_unlock(&p->as->lock);
+        burrow_unref(three);
+    }
     for (u32 i = round / 4u % 2u * draw(&seed, 40); ok && i > 0; i--)
         ok = touch(p, o->at + (u64)draw(&seed, o->pages + 200u) * P, 1);
     o->child = ok && round / 8u == 1u ? addrspace_clone(p->as, false) : NULL;
@@ -424,6 +434,15 @@ static s64 call(u64 va, u64 length) {
     TEST_SYSCALL_DISPATCH(&ctx);
     return (s64)ctx.regs[0];
 }
+// The pool looks for room: until it has it, nobody has been charged.
+static u32 g_looks, g_charged_then;
+static struct held g_before;
+static u32 looks_for_room(u32 want) {
+    (void)want;
+    g_looks++;
+    g_charged_then += g_heard.p->as->page_count - g_before.count + (u32)account_used(g_heard.a, CLASS_ALLOC) - g_before.pool;
+    return 0;
+}
 static long heard_legs(void *arg) {
     const char *error = NULL;
     struct Proc *p = g_heard.p;
@@ -436,8 +455,10 @@ static long heard_legs(void *arg) {
     CC(most(used + 299u), "a limit that leaves 299");
     const struct held h = held_by(p);
     u64 g = generation();
+    p->as->page_peak = h.count;
     CC(call(va, 301 * P) == NOMEM && as_held(p, h), "300 more are refused, and nothing has moved");
     CC(account_used(a, CLASS_ALLOC) == used, "nor on the account");
+    CC(p->as->page_peak == h.count, "and the space was not charged for a moment either");
     CC(generation() == g + 1u, "which hears of it");
     CC(most(used + 300u) && call(va, 301 * P) == 0 && writable(p, va, 301), "300 go into 300");
     CC(account_used(a, CLASS_ALLOC) == used + 300u, "and are the account's");
@@ -454,9 +475,14 @@ static long heard_legs(void *arg) {
     CC(call((u64)big, (u64)pool * P) == NOMEM && generation() == g, "nor what the machine never had");
     const u32 parked = pool - capacity_pool_charged();
     capacity_pool_park_for_test(parked);
+    g_before = (struct held){ .count = p->as->page_count, .pool = (u32)account_used(a, CLASS_ALLOC) };
+    g_looks = g_charged_then = 0;
+    capacity_reclaim_only_for_test(looks_for_room);
     const s64 full = call(va, 302 * P);
+    capacity_reclaim_restore_for_test();
     capacity_pool_unpark_for_test(parked);
     CC(full == NOMEM && generation() == g + 1u, "but a full pool is");
+    CC(g_looks == 1u && g_charged_then == 0, "and while it looked for room nobody was charged");
     CC(call(va, 0) == INVAL && generation() == g + 1u, "and a bad range is not");
 done:
     p->as->page_budget = budget;

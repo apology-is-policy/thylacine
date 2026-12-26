@@ -674,6 +674,14 @@ bool account_admit_quiet(struct MemoryAccount *a, unsigned cls, u64 pages) {
     return admit(a, cls, pages, true);
 }
 
+bool account_has_room(struct MemoryAccount *a, unsigned cls, u64 pages) {
+    if (!account_limited(a, cls)) return true;
+    irq_state_t s = account_tree_lock();
+    const bool room = chain_fits(a, cls, pages);
+    account_tree_unlock(s);
+    return room;
+}
+
 // After what is set aside on `a` and above it has changed. The caller holds the tree lock.
 static void judge_chain(struct MemoryAccount *a, unsigned cls) {
     for (; a; a = a->parent)

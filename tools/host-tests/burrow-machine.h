@@ -3,7 +3,8 @@
 // nothing that sleeps. For burrow-ranges.c, burrow-files.c and user-tables.c, which add what
 // a file is to them, and look_at_records(), called wherever the CPU is offered with no lock
 // held. REAL_TABLES: the page tables are the kernel's own; table_page_freed() and hold_ends() are told.
-// WINDOWS: the file has device buffers of its own.
+// WINDOWS: the file has device buffers of its own. COMMITS: it has the fault arm for a commit, and
+// what that asks of the tables; without it no test here commits.
 #pragma once
 
 #include <thylacine/types.h>
@@ -49,7 +50,7 @@ static u32 rnd(u32 n) {
 
 // ---- What a hold of the lock did ------------------------------------------------------
 
-enum { LEAVES, FREED, STRUCTS, PASSED, COSTS };
+enum { LEAVES, FREED, STRUCTS, PASSED, PUT, COSTS };
 static int  g_locks;
 static bool g_no_struct;                // refused in this hold
 static u32 g_hold[COSTS], g_longest[COSTS];
@@ -162,6 +163,38 @@ void free_pages(struct page *p, unsigned order) {
     if (g_data[at]) cost(FREED);
     g_data[at] = false;
 }
+// What a commit pays for ahead: `n` pages in one step, and then each as it is fetched.
+static u64 g_paid;                      // paid for, and not fetched yet
+static u64 g_payments, g_fetched;
+static u64 g_short, g_told;             // pages the machine did not have, and who heard of it
+u64 phys_total_pages(void)    { return PAGES; }
+u64 phys_free_pages(void)     { return PAGES - g_nused; }
+u32 capacity_pool_pages(void) { return PAGES; }
+bool user_pages_pay(struct MemoryAccount *a, u32 n, bool exempt) {
+    (void)a; (void)exempt;
+    if (g_locks) FAIL("a payment under a lock");
+    if (g_fail_pages && rnd(g_fail_pages / 20u) == 0) return false;
+    g_payments++;
+    g_paid += n;
+    return true;
+}
+void user_pages_unpay(struct MemoryAccount *a, u32 n) {
+    (void)a;
+    if (g_paid < n) FAIL("%u pages go back, and %llu are paid for", n, g_paid);
+    g_paid -= n;
+}
+struct page *alloc_user_page_paid(struct MemoryAccount *a, unsigned flags) {
+    (void)a;
+    if (g_locks) FAIL("a commit fetches a page under a lock");
+    if (!g_paid) FAIL("a commit fetches a page that it has not paid for");
+    struct page *pg = alloc_user_pages(0, flags, false);
+    if (!pg) { g_short++; return NULL; }
+    g_paid--;
+    g_fetched++;
+    return pg;
+}
+void account_refused(struct MemoryAccount *a) { (void)a; g_told++; }
+
 void pages_zero(struct page *p, size_t n) {
     for (size_t k = 0; k < n; k++) fill(p + k, 0);
 }
@@ -172,6 +205,10 @@ void cow_page_set_sole(struct page *p) {
 void cow_page_get(struct page *p) {
     if (!p->cow_share) FAIL("a share of a page that nobody holds");
     p->cow_share++;
+}
+bool cow_page_break_is_sole(struct page *p) {
+    if (!p->cow_share) FAIL("a page that nobody holds is asked for its holders");
+    return p->cow_share == 1;
 }
 bool cow_page_put(struct page *p) {
     if (!p->cow_share) FAIL("a share put twice");
@@ -272,6 +309,13 @@ NOT_REACHED(kobj_pci_bar_mmio)
 NOT_REACHED(kobj_pci_ref)
 NOT_REACHED(kobj_pci_unref)
 NOT_REACHED(kobj_pci_user_range)
+#ifndef COMMITS
+NOT_REACHED(userland_put_in)
+#ifndef REAL_TABLES
+NOT_REACHED(mmu_user_pte_admits)
+NOT_REACHED(mmu_tables_lacking)
+#endif
+#endif
 
 #ifndef REAL_TABLES
 int mmu_install_user_run(struct AddrSpace *as, bool exempt, u64 vaddr,

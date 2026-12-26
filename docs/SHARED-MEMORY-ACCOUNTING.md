@@ -1512,8 +1512,10 @@ A commit has four steps:
 1. **Look.** Under `as->lock`: all of the range is plain lazy memory that may be written, else `-EINVAL`. Then what it
    lacks is counted: `pages`, which it needs from the pool, and `charged`, the part of them that the address space pays for.
    The difference is the copies of pages that a fork shares: such a page is in the space's count already.
-2. **Pay.** `charged` on the space's budget, `pages` on the account and then on the pool, each in one step. Refused by
-   one, what the others took goes back, and the answer is `-ENOMEM`.
+2. **Pay.** First a look: has the space's budget room for `charged`, have the account's limits room for `pages`, and has the
+   pool, which reclaims until it has or until there is nothing left to reclaim? Nobody is charged meanwhile, and a no from any
+   of them is `-ENOMEM`. Then the account, the pool and, last, the space are charged, each in one step. If somebody took the
+   room in between, what was charged goes back.
 3. **Fetch.** The pages come from the buddy, zeroed, with no lock held, onto a list that the call has on its stack: the stock.
    Each page is the account's from here on, as any page of the pool is, so whatever becomes of the call,
    freeing the stock gives the charge back.
@@ -1560,18 +1562,20 @@ Programs with another heap are as they were. Pouch's malloc and Go's follow Linu
 the very code that is allocating, so the heap cannot call back for them. So a program that has to live keeps a ballast: a
 block that it committed and does not use. When the heap is refused it gives the ballast back to the kernel, once,
 and asks again. The program finds out at a place of its own choosing, where nothing is borrowed: it asks whether the ballast is still there,
-and if not it gives up what it can and lays in a new one.
+and if not it gives up what it can and lays in a new one. An allocation that is too large even with the ballast's room is refused, and
+the heap lays the ballast again at once: it is worth more for the next small one.
 
     alloc::lay_ballast(bytes) -> bool     // at the start, and again when there is room
     alloc::ballast() -> usize             // 0 when the heap has used it
 
 ### Halcyon
 
-The ballast helps only against a refusal that the heap hears of. Two touches of the session's own are not the heap's:
-a deeper stack, and a page of its program that has not run yet, which wants a page table too. A limit that others
-reach would end the session at its next help card. So once the first tile is up it commits the next MiB of its stack
-and reads each page of its code and constants once, if the account has room for them. A page that a running
-program maps is not taken back.
+The ballast helps only against a refusal that the heap hears of. Three touches of the session's own are not the heap's:
+a deeper stack, a variable on a page that nobody wrote to yet, and a page of its program that has not run yet, which wants a
+page table too. A limit that others reach would end the session at its next help card. So once the first tile is up it commits
+the next MiB of its stack and its variables, and reads each page of its code and constants once, if the account has room for
+them. A page that a running program maps is not taken back. The stack of its service thread is committed whole
+when the thread is made, as that of any `service_worker` is: 128 KiB, or no thread.
 
 The session lays in 2 MiB at the start and looks at the ballast once in each turn of its loop. When it is gone:
 
@@ -1579,7 +1583,9 @@ The session lays in 2 MiB at the start and looks at the ballast once in each tur
 2. A new ballast is asked for, after 10 ms, 20 ms and so on up to every two seconds, and at once when the account's
    level falls. Only when there is room for it twice: with less, the caches that fill again would have it used at once.
 3. While there is none, histories and images do not grow: each takes the size it has as its bound, at least 64 KiB for a history, and its
-   oldest rows go as new ones come. Nothing that is on the screen is lost, and no history is cut to make room.
+   oldest rows go as new ones come. Nothing that is on the screen is lost, and no history is cut to make room. A
+   program that sends an image hears `ENOMEM`, also in the middle of one. With a ballast the limit an image is held to leaves
+   the account room for a ballast twice, and an image that is refused memory all the same is refused, and no more.
 4. The user is told, and not again of a ballast that had been back for less than ten seconds.
 
 ### What this does not cover

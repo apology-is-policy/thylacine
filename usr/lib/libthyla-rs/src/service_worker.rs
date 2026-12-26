@@ -32,6 +32,9 @@ impl Stack {
                 0,
             )
         })?;
+        // All of it now, or no worker: a page that a limit refused the worker later would end
+        // the program.
+        Error::from_syscall_return(unsafe { crate::t_burrow_commit(va + GUARD_BYTES, STACK_BYTES) })?;
         Ok(s)
     }
 }

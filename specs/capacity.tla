@@ -406,6 +406,9 @@ Write(a) ==
 (* While it runs `held` pages are charged and not resident.                *)
 (*                                                                         *)
 (* A payment past the limit is no step at all: refused, nothing changed.   *)
+(* The kernel looks for room in all three places first and charges then;   *)
+(* only a race between the two lets a refused one hold anything, and that  *)
+(* moment is not a state here.                                             *)
 (* BUGGY_COMMIT_PAYS_AS_IT_GOES starts with nothing paid.                  *)
 (***************************************************************************)
 Lacks(R) == {a \in R : at[a] # Free /\ ~resident[at[a][1]][at[a][2]]}

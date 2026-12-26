@@ -22,12 +22,16 @@
 //   - no leaf names a page that is gone, writes into a page that a fork shares, or admits
 //     more than its mapping;
 //   - what sends its leaves ahead lets the lock go after 256 of them, and not before;
+//   - a commit puts in all of its range, in pieces of 256 pages, or is refused; it takes for
+//     that what the touches would and not a page more, in one payment; what it holds meanwhile
+//     is paid for and is nobody else's; refused, it had charged the space for no moment;
 //   - alone, no hold of the lock takes more than a piece: 256 leaves, pages or mappings.
 //     (But one that is refused a struct for a part of a mapping releases that part itself.)
 //
 // One thread, no page tables, no touch of a device's buffer, no code, and no files (burrow-files.c). Usage: SEED ROUNDS [alone]
 
 #define WINDOWS
+#define COMMITS
 #include "burrow-machine.h"
 #include <thylacine/dma_handle.h>
 
@@ -146,6 +150,7 @@ static u32 leaves_in(int s) {
 }
 
 static bool busy(int s);
+static bool stocks_of(int s, u32 *charged);
 static enum kind kind_of(const struct Vma *v) {
     if (!v->burrow)                     return GUARD;
     if (v->flags & VMA_FLAG_SHARED_IN)  return SHARED;
@@ -312,21 +317,36 @@ static void look(int s, const char *when) {
     }
     if (as->vma_count != n + g_count_bias[s]) FAIL("%s: vma_count is %u, the list has %u", when, as->vma_count, n);
     if (as->shared_map_pages != shared_in)    FAIL("%s: %u pages shared in, %u counted", when, shared_in, as->shared_map_pages);
-    if (as->page_count != pays)               FAIL("%s: space %d pays for %u pages, holds %u", when, s, as->page_count, pays);
+    const bool known = stocks_of(s, &pays);
+    if (known ? as->page_count != pays : as->page_count < pays)
+        FAIL("%s: space %d pays for %u pages, holds %u", when, s, as->page_count, pays);
     if (addrspace_overrefunds())              FAIL("%s: a charge was given back twice", when);
     look_at_claims(when);
 }
 
 // ---- Calls in progress ----------------------------------------------------------------
 
-enum what { UNMAP, RELEASE, MAP_OVER, PROTECT, FORK };
-struct call { int space; enum what what; u64 lo, hi, at; u32 leaving; bool taken; };
+// COMMIT looks at its range, and then puts it in: `taken` since it has begun to.
+enum what { UNMAP, RELEASE, MAP_OVER, PROTECT, FORK, COMMIT };
+struct call { int space; enum what what; u64 lo, hi, at; u32 leaving; bool taken; const struct user_stock *stock; };
 static struct call g_call[2 * DEPTH];
 static int  g_depth;
 static bool g_alone, g_quiet;           // no sibling has a turn: never, or not now
 static u64  g_blocks_forked, g_claims, g_windows, g_ended_inside, g_calls, g_pauses, g_gaps, g_joins, g_forks, g_refused, g_died;
 
 static void any_call(void);
+
+// What the commits in progress in space `s` have charged it for and not put in yet. False
+// when one of them has not shown its stock.
+static bool stocks_of(int s, u32 *charged) {
+    bool known = true;
+    for (int i = 0; i < g_depth; i++) {
+        if (g_call[i].space != s || g_call[i].what != COMMIT) continue;
+        if (g_call[i].stock) *charged += g_call[i].stock->charged;
+        else                 known = false;
+    }
+    return known;
+}
 
 static u32 unmaps_in(const struct AddrSpace *as) {
     u32 n = 0;
@@ -366,6 +386,16 @@ static u32 steps_to(const struct AddrSpace *as, const struct call *c, u64 at) {
     return n;
 }
 
+// Can every page of [lo, hi) that is still plain be written?
+static void is_put_in(const struct call *c, u64 lo, u64 hi) {
+    for (struct Vma *v = vma_next_overlap_in(g_proc[c->space]->as, lo, hi); v && v->vaddr_start < hi; v = v->next) {
+        if (kind_of(v) != LAZY || !(v->prot & VMA_PROT_WRITE)) continue;
+        for (u64 va = v->vaddr_start > lo ? v->vaddr_start : lo; va < v->vaddr_end && va < hi; va += PAGE_SIZE)
+            if (!g_leaf[c->space][index_(va)].page || !g_leaf[c->space][index_(va)].writes)
+                FAIL("a commit has passed page %u, which no write is admitted to", index_(va));
+    }
+}
+
 // The lock is free: at a pause (`at`) the range is as it was, or released up to there; at a
 // gap (0) an unmap gives back what it took, and nothing of the range is there, or it
 // helps another before its own hold, and all of it is.
@@ -373,7 +403,13 @@ static void paused(struct AddrSpace *as, u64 at) {
     struct call *c = &g_call[g_depth - 1];
     if (g_locks)                  FAIL("a pause under a lock");
     if (space_of(as) != c->space) FAIL("a pause of another space's");
-    if (at) {
+    if (c->what == COMMIT) {
+        if (at <= c->at && !c->taken) { c->taken = true; c->at = c->lo; }
+        if (at != c->at + (u64)SCHED_LOOP_STRIDE * PAGE_SIZE || at >= c->hi) FAIL("a commit's piece is of another size");
+        if (c->taken) is_put_in(c, c->at, at);
+        c->at = at;
+        g_pauses++;
+    } else if (at) {
         if (c->taken)                   FAIL("a pause before the hold, after it");
         if (at <= c->at || at >= c->hi) FAIL("a piece that goes nowhere");
         const u32 steps = steps_to(as, c, at);
@@ -509,6 +545,44 @@ static void touch(int s, u32 i, bool write) {
     spin_unlock(&p->as->lock);
 }
 
+// The fault arm that a commit hands its stock (arch/arm64/fault.c). There are no page tables.
+u32 mmu_tables_lacking(const struct AddrSpace *as, u64 va, u64 prev) { (void)as; (void)va; (void)prev; return 0; }
+bool mmu_user_pte_admits(struct AddrSpace *as, u64 va, bool write, bool exec) {
+    const struct leaf *l = &g_leaf[space_of(as)][index_(va)];
+    return l->page && (l->writes || !write) && !exec;
+}
+bool userland_put_in(struct Proc *p, struct Vma *v, u64 va, struct user_stock *stock) {
+    const int s = space_of(p->as);
+    const u32 i = index_(va);
+    struct call *c = &g_call[g_depth - 1];
+    struct Burrow *b = v->burrow;
+    const size_t slot = (size_t)((v->burrow_offset + (va - v->vaddr_start)) / PAGE_SIZE);
+    struct page *pg = pagemap_get(&b->pm, slot), *won = NULL;
+    if (!g_locks)                              FAIL("a page is put in without the lock");
+    if (c->what != COMMIT || c->space != s)    FAIL("a page is put in, and no commit is under way");
+    if (va < c->lo || va >= c->hi)             FAIL("a page is put in outside the range");
+    c->stock = stock;
+    if (g_leaf[s][i].page && g_leaf[s][i].writes) return true;
+    if (!pg) {
+        pg = user_stock_take(stock, true);
+        if (!pg) FAIL("the stock has run out");
+        cow_page_set_sole(pg);
+        if (pagemap_install_from(&b->pm, &b->lock, slot, pg, stock, &won) != 0) FAIL("the stock has run out of nodes");
+    } else if (pg->cow_share > 1) {
+        struct page *copy = user_stock_take(stock, false);
+        if (!copy) FAIL("the stock has run out of copies");
+        words(copy)[0] = words(pg)[0];
+        cow_page_set_sole(copy);
+        if (!burrow_lazy_swap_slot(b, slot, pg, copy)) FAIL("a break lost its slot");
+        leaf_out(s, i);
+        if (cow_page_put(pg)) free_pages(pg, 0);
+        pg = copy;
+    }
+    leaf_in(s, i, pg, true);
+    cost(PUT);
+    return true;
+}
+
 // ---- The calls themselves -------------------------------------------------------------
 
 // A range, half of the time one that a mapping has.
@@ -546,6 +620,55 @@ static void release(int s) {
     const int rc = rnd(2) ? burrow_decommit(g_proc[s], lo, hi - lo) : burrow_dontneed(g_proc[s], lo, hi - lo);
     if (rc == 0)                               released(c, hi);
     else if (rc != -(int)T_E_IO && c->at > lo) FAIL("an advice was refused (%d) after its first piece", rc);
+    leave(rc);
+}
+
+// The pages of the space that a commit admits; a range of them, or any range.
+static bool g_plain[WIN];
+static bool commit_range(int s, u64 *lo, u64 *hi) {
+    for (u32 i = 0; i < WIN; i++) g_plain[i] = false;
+    for (const struct Vma *v = g_proc[s]->as->vmas; v; v = v->next) {
+        if (kind_of(v) != LAZY || !(v->prot & VMA_PROT_WRITE)) continue;
+        for (u64 va = v->vaddr_start; va < v->vaddr_end; va += PAGE_SIZE) g_plain[index_(va)] = true;
+    }
+    range(s, lo, hi);
+    if (rnd(4)) {
+        const u32 most = 1 + rnd(rnd(4) ? 1400 : 20);
+        u32 at = rnd(WIN);
+        while (at < WIN && !g_plain[at]) at++;
+        u32 to = at;
+        while (to < WIN && to < at + most && g_plain[to]) to++;
+        if (to > at) { *lo = addr(at); *hi = addr(to); }
+    }
+    for (u64 va = *lo; va < *hi; va += PAGE_SIZE) if (!g_plain[index_(va)]) return false;
+    return true;
+}
+static u64 g_commits, g_topped_up;
+static void commit(int s) {
+    struct AddrSpace *as = g_proc[s]->as;
+    u64 lo, hi;
+    const bool plain = commit_range(s, &lo, &hi);
+    const u32 used = g_nused, had = as->page_count;
+    const u64 calls = g_calls, ended = g_ended_inside, payments = g_payments, fetched = g_fetched, short_ = g_short;
+    struct call *c = enter(s, COMMIT, lo, hi);
+    as->page_peak = had;
+    const int rc = burrow_commit(g_proc[s], lo, hi - lo);
+    const bool alone = g_calls == calls && g_ended_inside == ended;
+    const u64 over = g_fetched - fetched - (g_nused - used);
+    if (g_paid)            FAIL("a commit (%d) has paid for %llu pages that nobody has", rc, g_paid);
+    if (g_short != g_told) FAIL("the machine had no page for a commit, and nobody is told of it");
+    if ((rc == -(int)T_E_INVAL) == plain) FAIL("a commit answers %d, and its range is %splain", rc, plain ? "" : "not ");
+    if (rc == 0) {
+        g_commits++;
+        if (alone) is_put_in(c, c->taken ? c->at : lo, hi);
+        if (alone && g_payments - payments > 1) FAIL("a commit alone has paid %llu times", g_payments - payments);
+        if (alone && over)                      FAIL("a commit alone has paid for %llu pages more than it put in", over);
+        g_topped_up += g_payments - payments > 1;
+    } else if (alone && rc != -(int)T_E_IO) {
+        if (g_nused != used || as->page_count != had) FAIL("a refused commit (%d) has changed something", rc);
+    }
+    if (alone && as->page_peak != as->page_count && g_short == short_ && rc != -(int)T_E_IO)
+        FAIL("a commit (%d) has charged the space for %u pages, and it has %u", rc, as->page_peak, as->page_count);
     leave(rc);
 }
 
@@ -875,7 +998,7 @@ static void any_call(void) {
     int s = g_depth && rnd(4) ? g_call[g_depth - 1].space : (int)rnd(SPACES);
     if (!g_proc[s]) s = 0;
     g_calls++;
-    switch (rnd(21)) {
+    switch (rnd(23)) {
     case 0: case 1: case 2:
         (void)reserve(s, rnd(3) ? 1 + rnd(rnd(2) ? 900 : 30) : 256, rnd(5) ? VMA_PROT_RW : VMA_PROT_READ);
         break;
@@ -902,6 +1025,7 @@ static void any_call(void) {
     case 19: if (rnd(3) == 0) heir(); break;
     case 18: if (rnd(3) == 0) guard(s, 1 + rnd(6)); break;
     case 20: sleeper(s); break;
+    case 21: case 22: commit(s); break;
     }
     for (int k = 0; k < SPACES; k++) if (g_proc[k]) look(k, "after a call");
 }
@@ -967,14 +1091,14 @@ int main(int argc, char **argv) {
         if (g_nused != pages)     FAIL("%u pages are left", g_nused - pages);
         if (g_structs != structs) FAIL("%u structs are left", (u32)(g_structs - structs));
     }
-    static const char *const names[COSTS] = { "leaves", "pages", "structs", "mappings passed" };
+    static const char *const names[COSTS] = { "leaves", "pages", "structs", "mappings passed", "pages to put in" };
     for (int i = 0; g_alone && i < COSTS; i++)
         if (g_longest[i] > HOLD_MAX) FAIL("one hold of the lock took %u %s", g_longest[i], names[i]);
-    char inside[80];
-    snprintf(inside, sizeof(inside), ", %llu ended inside another, %llu of them beside a helper", g_ended_inside, g_let_go);
+    char inside[120];
+    snprintf(inside, sizeof(inside), ", %llu topped up, %llu ended inside another, %llu of them beside a helper", g_topped_up, g_ended_inside, g_let_go);
     if (!g_alone && rounds >= 40 && g_let_go == 0) FAIL("no unmap ended while another call freed a piece of it");
-    printf("ok: %llu calls, %llu pauses, %llu gaps, %llu joins, %llu forks, %llu blocks forked, %llu refused, "
-           "%llu died, %llu lent, %llu windows, %llu claims refused%s; longest hold %u leaves, %u pages, %u structs\n", g_calls, g_pauses, g_gaps, g_joins, g_forks, g_blocks_forked,
+    printf("ok: %llu calls, %llu pauses, %llu gaps, %llu joins, %llu commits, %llu forks, %llu blocks forked, %llu refused, "
+           "%llu died, %llu lent, %llu windows, %llu claims refused%s; longest hold %u leaves, %u pages, %u structs\n", g_calls, g_pauses, g_gaps, g_joins, g_commits, g_forks, g_blocks_forked,
            g_refused, g_died, g_claims, g_windows, g_claims_refused, g_alone ? "" : inside, g_longest[LEAVES], g_longest[FREED], g_longest[STRUCTS]);
     return 0;
 }

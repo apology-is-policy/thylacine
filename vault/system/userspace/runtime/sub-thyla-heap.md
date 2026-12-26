@@ -107,7 +107,8 @@ the heap costs, and what is committed and unused is what dlmalloc holds unused: 
 
 The ballast is spent under the heap's lock (`spend_ballast`): detached, counted off and asked for no second time. A
 thread whose commit was refused while a peer spent the ballast asks again too, which the `spent` count tells
-it. A program that wants to go on looks at `ballast()` where nothing is borrowed, gives up what it
+it. When the kernel says no the second time too, the ballast could not help, and `lay_again` commits it anew in the same
+hold of the lock (a direct block's: in the hold that uncounts it), unless a peer has laid one. A program that wants to go on looks at `ballast()` where nothing is borrowed, gives up what it
 can and lays another; Halcyon's session is the one that does ([[sub-halcyond]]).
 
 ### Direct blocks
@@ -171,7 +172,7 @@ through repeated trims.
   returns nothing, and dlmalloc's `malloc` returns null; a direct block returns
   null at once.
 - A refused commit: the ballast goes if there is one and the kernel is asked once more; then the carve or
-  the direct block is refused as a refused reservation is.
+  the direct block is refused as a refused reservation is, and the ballast is laid again if there is room for it.
 - A refused decommit: `free_part` returns false, dlmalloc keeps the segment's
   size, and the bump stays. The memory is kept, not lost.
 - A refused detach: the reservation or direct block stays in the table and the

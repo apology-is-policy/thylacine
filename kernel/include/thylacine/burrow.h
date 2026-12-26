@@ -384,6 +384,13 @@ struct Burrow {
     // unlocks -- NULL at all other times, and never read by anything else.
     struct Burrow   *clone_cursor;
 
+    // The slot that the count of a commit looked at last here, and the number of that count
+    // (lack_in, burrow.c). A range can go from one Burrow to another and back, and a node that
+    // the first part needs is not the second part's as well. Under the lock of the one space
+    // that maps it, and stale as soon as another count has begun.
+    u64              count_run;
+    size_t           count_slot;
+
     // ARCH 6.5 "Adjacent anonymous mappings merge" (B-3e): ANON_LAZY only.
     // Every mapping of the Burrow puts its byte offset 0 at ONE address,
     // lazy_va0 = vaddr_start - burrow_offset: a split or a trim moves start

@@ -112,7 +112,8 @@ pub fn trim() -> bool {
 /// Hold `bytes` back for the first time the system refuses this program memory.
 /// The allocation that is refused gets them, and [`ballast`] then answers 0: the
 /// program gives up what it can, at a place where nothing is borrowed, and lays
-/// another. False when there is no room for one.
+/// another. An allocation too large for them too is refused, and they are held back
+/// still. False when there is no room for one.
 pub fn lay_ballast(bytes: usize) -> bool {
     HEAP.lay_ballast(bytes)
 }
