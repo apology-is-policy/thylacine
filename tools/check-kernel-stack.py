@@ -87,8 +87,10 @@ ONLY = [
 ]
 # (function, slots, reason): what is never reached below the function: "SLOT -P Q" is every
 # function a Dev has for SLOT, but those whose name begins with P or Q; "=F" is F itself.
-_FILES = ["close -dev9p_ devramfs_", "fd_close"]
-_DIRS = ["close -dev9p_ devramfs_ devproc_ devctl_ devsrv_ dev_ devenv_ devhw_ devpci_", "fd_close"]
+# Of pipes the ends of a pipe mount: whoever holds the last file or directory of its session
+# closes them.
+_FILES = ["close -dev9p_ devramfs_ devpipe_", "fd_close"]
+_DIRS = ["close -dev9p_ devramfs_ devpipe_ devproc_ devctl_ devsrv_ dev_ devenv_ devhw_ devpci_", "fd_close"]
 NEVER = [
     ("stalk_core", _DIRS, "a walk holds directories, mount sources and session roots"),
     ("stalk_cross_src", _DIRS, "a mount's source is a directory"),

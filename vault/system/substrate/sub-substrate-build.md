@@ -50,7 +50,7 @@ locks: []
 abis: []
 design: ["docs/TOOLING.md"]
 created: 2026-08-01
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## The fid cap check (2026-12-15)
 
@@ -73,6 +73,8 @@ variable or parameter, or into any element of a `static` array whose every menti
 value. What cannot be followed fails, and is not left out: an origin of another form,
 a function neither the C nor the assembly shows, unless it calls nobody (the atomic helpers, which a
 macro writes), a frame set from a register, a function the vectors call that the lists do not name. Values that only `kernel/test/` sets add nothing.
+`NEVER` says what a chain cannot reach. The pipe ends of a pipe mount are no such thing: whoever holds the last
+file of its session closes them, an unmap of a mapped file too.
 A function counts once in a chain, but for the ones in `AGAIN`, each with how often: a relative
 path is resolved again once it is joined, and the end of a session ends the one that took its
 place. A row whose number no chain reaches fails: a function on the ring is then missing from it, and
