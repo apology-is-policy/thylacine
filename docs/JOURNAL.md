@@ -22,6 +22,20 @@ needed the operator.
 
 
 ---
+## 2026-12-26 -- aux: a held ^Z is not slept over
+
+A program may block ^Z and let it in only where it waits: ppoll, pselect and sigsuspend take a mask for that. Such a program did not stop at a ^Z typed just before the wait let it in. The note was queued, the wait slept over it, and the program stopped when the wait was over, or never. Review V of an earlier change found it, by reading. It was older than that change.
+
+- **The rule**: a queued default stop is applied by whoever lets it out. There are more of those than I had thought. The first version covered the wait. The reviews and the models added the poster (its look at the masks is older than its post), the return tail before a handler, a one-shot handler whose reset lets the stop out, and a disposition that becomes the default again under a sleeping peer.
+- **A fatal note beside the stop took three attempts.** The first stopped, so ^C ended the program only after somebody had resumed it. The second left the stop to the death, and slept over it when a ready descriptor ended the wait and no death came. The third made the death certain, and so ended programs that Linux lets live. Now leaving a stop decides nothing, and whoever takes the fatal note without dying looks for the stop.
+- **A merge without a conflict brought the fourth.** `tty:ttin`, the stop of a read from the background, came to main in the meantime, and both notes used one mark for "no continue came since". A fresh post of the one made an old one of the other fresh as well, and a job that had been continued stopped again. Review XX found that in the joined code.
+
+Four models hold the order of these steps, and each rule has faults that become counterexamples. They ran on GitHub's machines, as did the kernel suite and its 69 planted faults, so the Mac was needed only for the guests.
+
+On the guest `pty-susp-wait` passes, and fails with main's kernel under the same image, at the native program, which is its first half. The other two programs of that scenario were not reached there, so for them the kernel tests and their faults are the only control.
+
+Not covered: a job with several members that take the stop at different places has kernel tests and models only, and no guest has shown it.
+
 ## 2026-12-26 -- aux: a query the Mac could not answer, and waits that slept past their hour
 
 Three small defects, none of them seen by a person, and a test of mine that was red. They wait together because each needed the Mac for a few minutes.

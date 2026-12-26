@@ -16,7 +16,7 @@ design:
   - "docs/ARCHITECTURE.md section 12"
   - "docs/reference/08-exception.md"
 created: 2026-08-02
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -120,7 +120,9 @@ action there. The thread must park before it runs another EL0 instruction, so
 after a stop it applied, the leg runs the die-check and the stop-check again,
 parks, and looks at the queue once more. One budget of `NOTE_QUEUE_DEPTH`
 passes, shared with the discard loop, bounds the masked tail against a flooded
-queue ([[sub-kernel-notes]], [[spec-tail-order]]).
+queue ([[sub-kernel-notes]], [[spec-tail-order]]). After a wait with a mask of its own
+the leg looks twice, the second time under the thread's mask, and each look has such a
+budget.
 
 These run at the *vector* level, not inside the C handlers. That matters: by
 the time the tail executes, the handler has returned and its crash-dump frame
