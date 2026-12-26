@@ -14,11 +14,12 @@ jobs:
           r=0; python3 .b5/look.py out.png || r=$?; echo "LOOK rc $r"
           google-chrome --headless=new --no-sandbox --hide-scrollbars --window-size=1024,768 --virtual-time-budget=8000 --screenshot="$PWD/reach.png" "file://$PWD/.b5/reach.html" > chrome.log 2>&1 || tail -n 5 chrome.log
           r=0; python3 .b5/look.py reach.png reach || r=$?; echo "LOOK reach rc $r"; r=0; python3 .b5/look.py out.png reach > /dev/null || r=$?; echo "LOOK the other page as reach rc $r (1 wanted)"
-          google-chrome --headless=new --no-sandbox --timeout=6000 --dump-dom "file://$PWD/.b5/reach.html" 2>/dev/null | grep -o "<title>.*</title>" | sed "s/^/LOOK /"; google-chrome --headless=new --no-sandbox --timeout=12000 --dump-dom "file://$PWD/.b5/reach.html#moves" 2>/dev/null | grep -o "<title>.*</title>" | sed "s/^/LOOK moves /"
+          for h in "" "#moves"; do python3 .b5/drive.py "file://$PWD/.b5/reach.html$h" "drive${h#\#}.png" || echo "LOOK drive failed"; done; ls -la drive*.png
       - uses: actions/upload-artifact@v4
         with:
           name: picture
           path: |
             out.png
             reach.png
+            drive*.png
           retention-days: 3
