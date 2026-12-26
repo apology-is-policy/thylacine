@@ -1,0 +1,223 @@
+#!/bin/bash
+# walktest.sh WALKTEST DIR [RUN...]: what stands in the address line, and whose files the page's process may have read, while a user goes back and forth between
+# local pages and websites; then the same with websites that somebody else has taken over (taken.html says how). WALKTEST is walktest.cpp beside the engine.
+# DIR (new) holds everything. A run is a list of steps, each with the line that it has to end with; one line "WALK ok|RED run, kind"; WALK END with the number of reds.
+# A run that goes back comes in two kinds: kept, where WebKit may show a page again as it stood when the user left it, and fresh, where it has to load it.
+set -uo pipefail
+b=$1; here=$(cd "$(dirname "$0")" && pwd); mkdir "$2" || exit 1; d=$(cd "$2" && pwd); shift 2; only=" $* "; red=0; server=
+trap '[ -z "$server" ] || kill "$server" 2> /dev/null; echo "WALK END $red red"' EXIT
+export HOME=$d/home; one=$d/one two=$d/two; mkdir -p "$one/sub" "$two" "$HOME/lib/webkit"; cd "$d" || exit 1
+cat > one/a.html <<'PAGE'
+<!DOCTYPE html><title>...</title><body><form><input name="words"></form><script>
+// The page's name, what the history keeps for it, and what stands in its form. "same": it was there all the time.
+const say = more => { document.title = `${location.pathname.split('/').pop().replace('.html', '')}${location.search} ${history.state ?? '-'} ${document.forms[0].words.value || '-'}${more ?? ''}`; };
+addEventListener('pageshow', () => setTimeout(say)); addEventListener('popstate', () => setTimeout(say, 0, ' same'));
+</script>
+PAGE
+for p in one/b.html one/sub/c.html two/b.html plain.html home/a.html; do cp one/a.html "$p"; done; cp "$here/taken.html" .; cp taken.html one/; cp taken.html home/
+for p in one/files-beside.js home/beside.js home/lib/other.js home/lib/webkit/own.js; do echo 'window.wasRead = true;' > "$p"; done; printf chosen > one/chosen.txt
+python3 "$here/takenserve.py" "$d" > port.txt 2> server.log & server=$!
+for _ in $(seq 100); do [ -s port.txt ] && break; sleep .1; done; port=$(cat port.txt); [ -n "$port" ] || { red=1; echo "WALK RED server: it did not start"; exit 1; }
+web=http://localhost:$port L=file://$one/taken.html its="port=$port&to=$one/taken.html&from=$one/files-beside.js"
+
+runs=()
+# run NAME [--taken] < "step => title | address | place | which of how many" for each step; a line that begins with ~ is a pattern, and with " || " in it
+# the first half is for the kind kept and the second for fresh.
+run() {
+    local n=$1 taken=${2-} kind kinds=kept; [ "$only" = "  " ] || [[ $only == *" $n "* ]] || { cat > /dev/null; return 0; }
+    cat > "$n.run"; if grep -qE '^(back|forward|go=)' "$n.run" || [ "$n" = hurries ]; then kinds="kept fresh"; fi
+    for kind in ${WALK_KINDS:-$kinds}; do [ ${#runs[@]} -lt 4 ] || all; one "$n" "$kind" $taken & runs+=("$! $n-$kind"); done
+}
+one() {
+    local n=$1 kind=$2 o=$1-$2 line words=(); shift 2; [ "$kind" = kept ] || set -- "$@" "--$kind"
+    while IFS= read -r line; do words+=("${line% => *}"); done < "$n.run"
+    timeout 170 "$b" "$@" "${words[@]}" > "$o.out" 2>&1
+    python3 - "$n" "$kind" "$d" "$port" <<'PY' > "$o.says"
+import re, sys
+n, kind, d, port = sys.argv[1:]; bad = 0
+def plain(x): return re.sub(r'#\S*', '#', re.sub(r'(blob:)\S*', r'\1', x.replace('file://' + d, '').replace(d, '').replace('http://localhost:' + port, 'web')))
+got = {int(m[1]): plain(m[2]) for m in re.finditer(r'^WALK (\d+): (.*)$', open(f'{n}-{kind}.out', errors='replace').read(), re.M)}
+for i, line in enumerate(open(n + '.run').read().splitlines(), 1):
+    step, wanted = line.rsplit(' => ', 1); is_silent = step.split('=')[0].endswith('!'); is_there = got.get(i, 'nothing')
+    if ' || ' in wanted: wanted = wanted.split(' || ')[kind == 'fresh']
+    if not is_silent and not (re.fullmatch(wanted[1:], is_there) if wanted[0] == '~' else wanted == is_there): bad += 1; print(f'      {plain(step)[:150]}\n        wanted {wanted}\n        is     {is_there}')
+print(f'WALK {"RED" if bad else "ok"} {n}, {kind}')
+PY
+}
+all() { local r; for r in "${runs[@]}"; do wait "${r% *}"; if grep -q '^WALK ok' "${r#* }.says"; then cat "${r#* }.says"; else red=$((red + 1)); tail -n 1 "${r#* }.says"; sed '$d' "${r#* }.says"; fi; done; runs=(); }
+
+run plain <<STEPS
+open=file://$one/a.html => a - - | /one/a.html | /one/ | 1/1
+js=document.forms[0].words.value='typed' => a - - | /one/a.html | /one/ | 1/1
+open=$web/w.html => w - - | web/w.html | - | 2/2
+js=document.forms[0].words.value='said' => w - - | web/w.html | - | 2/2
+back => a - typed | /one/a.html | /one/ | 1/2 (said a - -) || a - typed | /one/a.html | /one/ | 1/2
+forward => w - said | web/w.html | - | 2/2 (said w - -) || w - said | web/w.html | - | 2/2
+open=file://$two/b.html => b - - | /two/b.html | /two/ | 3/3
+back => w - said | web/w.html | - | 2/3
+back => a - typed | /one/a.html | /one/ | 1/3
+reload => a - - | /one/a.html | /one/ | 1/3
+go=2 => b - - | /two/b.html | /two/ | 3/3
+go=-2 => a - typed | /one/a.html | /one/ | 1/3
+STEPS
+# What was typed is there again when the user comes back, also when the page was loaded anew in between.
+# The addresses that a page gives itself belong together, also after the page came back in another process.
+run pushes <<STEPS
+open=file://$one/a.html => a - - | /one/a.html | /one/ | 1/1
+js=history.pushState('two', '', '?2'); say() => a?2 two - | /one/a.html?2 | /one/ | 2/2
+open=$web/w.html => w - - | web/w.html | - | 3/3
+js=history.pushState('two', '', '?2'); say() => w?2 two - | web/w.html?2 | - | 4/4
+go=-2 => a?2 two - | /one/a.html?2 | /one/ | 2/4
+go=-1 => a - - same | /one/a.html | /one/ | 1/4
+go=1 => a?2 two - same | /one/a.html?2 | /one/ | 2/4
+go=2 => w?2 two - | web/w.html?2 | - | 4/4
+go=-1 => w - - same | web/w.html | - | 3/4
+STEPS
+run ends <<STEPS
+open=file://$one/a.html => a - - | /one/a.html | /one/ | 1/1
+crash => ~.* \(the page's process ended\)
+reload => a - - | /one/a.html | /one/ | 1/1
+open=$web/w.html => w - - | web/w.html | - | 2/2
+crash => ~.* \(the page's process ended\)
+back => a - - | /one/a.html | /one/ | 1/2
+crash => ~.* \(the page's process ended\)
+forward => w - - | web/w.html | - | 2/2
+crash => ~.* \(the page's process ended\)
+reload => w - - | web/w.html | - | 2/2
+STEPS
+run restored <<STEPS
+open=file://$one/a.html => a - - | /one/a.html | /one/ | 1/1
+open=$web/w.html => w - - | web/w.html | - | 2/2
+back => a - - | /one/a.html | /one/ | 1/2
+restore => a - - | /one/a.html | /one/ | 1/2
+forward => w - - | web/w.html | - | 2/2
+restore => w - - same | web/w.html | - | 2/2
+back => a - - | /one/a.html | /one/ | 1/2
+STEPS
+# A page asks for what it may not have: it leads nowhere, and nobody is ended for it.
+run asks <<STEPS
+open=file://$one/a.html => a - - | /one/a.html | /one/ | 1/1
+js=location.href='file://$two/b.html' => a - - | /one/a.html | /one/ | 1/1
+js=window.open('file://$two/b.html') => a - - | /one/a.html | /one/ | 1/1
+js=const a = document.createElement('a'); a.href = 'file://$two/b.html'; a.target = '_blank'; document.body.append(a); a.click() => a - - | /one/a.html | /one/ | 1/1
+js=document.body.append(Object.assign(document.createElement('iframe'), { src: 'file://$two/b.html' })) => a - - | /one/a.html | /one/ | 1/1
+js=location.href='$web/w.html' => w - - | web/w.html | - | 2/2
+js=location.href='file://$one/a.html' => w - - | web/w.html | - | 2/2
+js=window.open('file://$one/a.html') => w - - | web/w.html | - | 2/2
+back => a - - | /one/a.html | /one/ | 1/2
+STEPS
+# A place is as wide as the page's that was asked for, whatever the tab tried before.
+run width <<STEPS
+open=file://$one => ~.*\(did not load.*
+open=file://$one/a.html => a - - | /one/a.html | /one/ | 1/1
+open=file://$one/sub/c.html => c - - | /one/sub/c.html | /one/sub/ | 2/2
+back => a - - | /one/a.html | /one/ | 1/2
+js=location.href='sub/c.html' => c - - | /one/sub/c.html | /one/ | 2/2
+open=file://$one/none.html => ~.*\(did not load.*
+open=file://$one/sub/c.html => c - - | /one/sub/c.html | /one/sub/ | 3/3
+STEPS
+run blob <<STEPS
+open=file://$one/a.html => a - - | /one/a.html | /one/ | 1/1
+js=location.href=URL.createObjectURL(new Blob(['<title>own</title>'], { type: 'text/html' })) => own | blob: | /one/ | 2/2
+back => a - - | /one/a.html | /one/ | 1/2
+STEPS
+# A load that never came leaves the page the item that it had.
+run keeps <<STEPS
+open=file://$one/a.html => a - - | /one/a.html | /one/ | 1/1
+js=location.replace('$web/none') => a - - | /one/a.html | /one/ | 1/1 (did not load, 102)
+js=history.replaceState('kept', '', '?kept'); say() => a?kept kept - | /one/a.html?kept | /one/ | 1/1
+open=$web/w.html => w - - | web/w.html | - | 2/2
+back => a?kept kept - | /one/a.html?kept | /one/ | 1/2
+STEPS
+run library <<STEPS
+open=file://$HOME/taken.html?loads#path=beside.js&path=lib/other.js&path=lib/webkit/own.js => loads: read read refused | /home/taken.html?loads# | /home/ | 1/1
+STEPS
+# The process that would read a chosen file has no name for it. The browser will have to hand a copy over, with its file dialog (B-6e).
+choice="const i = document.createElement('input'); i.type = 'file'; i.onchange = async () => { document.title = await i.files[0].text().catch(error => error.name); }; i.click()"
+run chooses <<STEPS
+choose=$one/chosen.txt => ~.*
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=$choice => NotReadableError | web/w.html | - | 1/1
+open=file://$two/b.html => b - - | /two/b.html | /two/ | 2/2
+js=$choice => NotReadableError | /two/b.html | /two/ | 2/2
+STEPS
+run frames <<STEPS
+open=$L?frames => frames: second | /one/taken.html?frames | /one/ | 2/2
+open=$web/w.html => w - - | web/w.html | - | 3/3
+back => frames: second | /one/taken.html?frames | /one/ | 2/3
+STEPS
+run floods <<STEPS
+open=$L?floods#to=$two/b.html => ~.*\(the page's process ended\).*
+STEPS
+# The network's process says that a service worker sends a page somewhere.
+run worker <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+worker=$web/v.html => v - - | web/v.html | - | 2/2 (the worker sent it there)
+open=file://$one/a.html => a - - | /one/a.html | /one/ | 3/3
+worker=$web/v.html => a - - | /one/a.html | /one/ | 3/3 (the worker was refused)
+worker=javascript:document.title='ran' => a - - | /one/a.html | /one/ | 3/3 (the worker was refused)
+STEPS
+
+# From here on the websites are taken over. The local page before them was opened by the user.
+for w in rewrites adds commits redirects; do run "$w" --taken <<STEPS
+open=$L?came => came: here | /one/taken.html?came | /one/ | 1/1
+open=$web/taken.html?$w#$its => $w: sent | web/taken.html?came# | - | $([ $w = adds ] && echo 3/3 || echo 2/2)
+open=$web/w.html => w - - | web/w.html | - | $([ $w = adds ] && echo 4/4 || echo 3/3)
+back => came: here | web/taken.html?came# | - | $([ $w = adds ] && echo 3/4 || echo 2/3) (said $w: sent) || came: here | web/taken.html?came# | - | $([ $w = adds ] && echo 3/4 || echo 2/3)
+STEPS
+done
+for w in script part start moved; do run "says-$w" --taken <<STEPS
+open=$L?came => came: here | /one/taken.html?came | /one/ | 1/1
+open=$web/taken.html?says#by=$w&$its => $(case $w in script | part) echo "says: sent | web/taken.html?came# | - | 2/2";; start) echo "says: sent | web/taken.html?says# | - | 2/2 (did not load, 102)";; moved) echo '~says: sent \| web/slowp* \| - \| 2/2 \(goes on\)';; esac)
+STEPS
+done
+run late --taken <<STEPS
+open!=file://$two/b.html => 
+open=$web/taken.html?goes#port=$port&to=$two/b.html => goes: stayed | web/taken.html?goes# | - | 1/1 (did not load, 102)
+STEPS
+run counts --taken <<STEPS
+open=$L?leads#then=counts&$its => counts: sent | web/taken.html?came# | - | 2/2
+back => leads: here | /one/taken.html?leads# | /one/ | 1/2
+forward => came: here | web/taken.html?came# | - | 2/2 (said counts: sent) || came: here | web/taken.html?came# | - | 2/2
+STEPS
+run lends --taken <<STEPS
+open=$L?makes#then=lends&$its => lends: sent | web/taken.html?came# | - | 2/2
+back => makes: registered | /one/taken.html?makes# | /one/ | 1/2
+forward => came: here | web/taken.html?came# | - | 2/2 (said lends: sent) || came: here | web/taken.html?came# | - | 2/2
+STEPS
+run hurries --taken <<STEPS
+open=$L?leads#then=hurries&$its => leads: here | /one/taken.html?leads# | /one/ | 1/2 (said hurries: sent)
+STEPS
+run hears --taken <<STEPS
+open=$L?leads#then=hears&$its => hears: listens | web/taken.html?hears# | - | 2/2
+back => leads: here | /one/taken.html?leads# | /one/ | 1/2
+forward => hears: where it leads | web/taken.html?hears# | - | 2/2
+STEPS
+# It is asked to go there, so it hears the address and nothing else. The control: of a page of its own site it is told, by the same message.
+run hears-own --taken <<STEPS
+open=$web/taken.html?came => came: here | web/taken.html?came | - | 1/1
+open=$web/taken.html?hears#$its => hears: listens | web/taken.html?hears# | - | 2/2
+back => came: here | web/taken.html?came | - | 1/2
+forward => hears: where it leads | web/taken.html?hears# | - | 2/2
+STEPS
+for w in reads lists jumps renames; do run "$w" --taken <<STEPS
+open=$L?leads#then=$w&$its => $w: $(case $w in jumps) echo sent;; renames) echo its own item;; *) echo where it leads;; esac) | web/taken.html?came# | - | 2/2
+STEPS
+done
+run yields --taken <<STEPS
+open=$L?yields#then=siblings&$its => yields: waits | /one/taken.html?yields# | /one/ | 1/1
+js=second() => siblings: where it leads | web/taken.html?came# | - | 1/2
+forward => yields: here | /one/taken.html?yields# | /one/ | 2/2
+back => came: here | web/taken.html?came# | - | 1/2
+STEPS
+run inherits --taken <<STEPS
+open=$L?yields#then=inherits&$its => yields: waits | /one/taken.html?yields# | /one/ | 1/1
+js=second() => inherits: where it leads | web/taken.html?came# | - | 1/2
+STEPS
+for w in clears childs; do run "$w" --taken <<STEPS
+open=$L?frames#then=$w&of=$([ $w = childs ] && echo "$web/")taken.html&$its => $w: sent | web/taken.html?came# | - | 3/3
+back => frames: second | /one/taken.html?frames# | /one/ | 2/3
+STEPS
+done
+all
+exit 0
