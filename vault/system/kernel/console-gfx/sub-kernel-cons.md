@@ -625,7 +625,7 @@ for a second drain open, and for a malformed control write. A **short** count
 from a write on a deadline, a death or a caught note. `0` from a read only on a
 death with nothing buffered, or from the drain when disarmed and empty (end of
 file). Kept log lines meet the same deadline as a writer's bytes: a serial line that nobody takes from loses all that is still kept, not one
-chunk after another at 20 ms each. `-EINTR` (`-T_E_INTR`) when a caught note ends a Linux caller's wait
+chunk after another at 20 ms each (`cons.episode_kept_lines_at_a_dead_line`). `-EINTR` (`-T_E_INTR`) when a caught note ends a Linux caller's wait
 before a byte moved — the read returns it rather than `0`, which a Linux reader
 would take for end of file.
 

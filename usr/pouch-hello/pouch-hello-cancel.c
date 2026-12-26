@@ -2,16 +2,19 @@
 // operator votes 227 and 233; patch 0088).
 //
 // The cancellation reaches the thread as the note `threadint`. Legs:
-//   waits      a thread in read, nanosleep, poll, recv, sigsuspend, sem_wait, pthread_join
-//              and pthread_cond_wait ends in it, with PTHREAD_CANCELED, its cleanup handler
-//              run once. The handler sleeps a millisecond, which nothing may cut short: the
-//              answer that ends the wait is not allowed to reach a later call. After
-//              pthread_cond_wait the handler owns the mutex.
+//   waits      a thread in read, nanosleep, poll, recv, sigsuspend, sem_wait, waitpid,
+//              pthread_join and pthread_cond_wait ends in it, with PTHREAD_CANCELED, its
+//              cleanup handler run once. The handler sleeps a millisecond, which nothing may
+//              cut short: the answer that ends the wait is not allowed to reach a later call.
+//              After pthread_cond_wait the handler owns the mutex. The very first one waits
+//              before this program has a handler of any kind: pthread_cancel brings the first.
 //   gap        the same, many times, cancelled at about the moment the wait begins. A note
 //              taken between the library's look at the flag and the kernel's wait must end
 //              that wait. Every second round SIGUSR1 comes first, and its handler reads.
 //   disabled   a cancellation that is not wanted now changes nothing: the read goes on and
 //              has its byte, no EINTR. The thread ends once it asks (pthread_testcancel).
+//              A call that no handler restarts (poll) may say EINTR, once, as on Linux.
+//   child      the child that a cancelled waitpid waited for is still there for the next one.
 //   masked     PTHREAD_CANCEL_MASKED: the wait says ECANCELED once and the thread goes on.
 //   async      a thread that never calls anything ends too (PTHREAD_CANCEL_ASYNCHRONOUS).
 //
@@ -22,27 +25,33 @@
 #define _GNU_SOURCE
 #endif
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <semaphore.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include "pouch-census.h"
 
+#define SELF       "/bin/pouch-hello-cancel"
 #define JOIN_S     10
 #define GAP_ROUNDS 400
 
-static int g_pipe[2], g_pair[2], g_usr[2];
+static int g_pipe[2], g_pair[2], g_usr[2], g_hold[2];
 static sem_t g_ready, g_never;
 static pthread_mutex_t g_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_cond = PTHREAD_COND_INITIALIZER;
 static pthread_t g_other;
-static volatile int g_cleaned, g_cut, g_locked, g_saw, g_errno, g_go;
+static pid_t g_child;
+extern char **environ;
+static volatile int g_cleaned, g_cut, g_locked, g_saw, g_errno, g_go, g_polled, g_interrupted;
 static const char *g_leg = "?";
 
 static int fail(const char *what, long v) {
@@ -73,12 +82,14 @@ static void in_poll(void)    { struct pollfd p = { g_pipe[0], POLLIN, 0 }; (void
 static void in_recv(void)    { char c; (void)recv(g_pair[0], &c, 1, 0); }
 static void in_suspend(void) { sigset_t s; sigemptyset(&s); (void)sigsuspend(&s); }
 static void in_sem(void)     { (void)sem_wait(&g_never); }
+static void in_waitpid(void) { (void)waitpid(g_child, NULL, 0); }
 static void in_join(void)    { (void)pthread_join(g_other, NULL); }
 static void in_cond(void)    { for (;;) (void)pthread_cond_wait(&g_cond, &g_mtx); }
 
 static const struct { const char *name; void (*wait)(void); } WAITS[] = {
     { "read", in_read }, { "nanosleep", in_sleep }, { "poll", in_poll }, { "recv", in_recv },
-    { "sigsuspend", in_suspend }, { "sem_wait", in_sem }, { "pthread_join", in_join }, { "pthread_cond_wait", in_cond },
+    { "sigsuspend", in_suspend }, { "sem_wait", in_sem }, { "waitpid", in_waitpid }, { "pthread_join", in_join },
+    { "pthread_cond_wait", in_cond },
 };
 #define NWAITS (sizeof WAITS / sizeof WAITS[0])
 
@@ -173,6 +184,11 @@ static void *disabled(void *arg) {
     sem_post(&g_ready);
     g_saw = (int)read(g_pipe[0], &c, 1);
     g_errno = g_saw < 0 ? errno : c;
+    struct pollfd p = { g_pipe[0], POLLIN, 0 };
+    int r;
+    while ((r = poll(&p, 1, JOIN_S * 1000)) < 0 && errno == EINTR) g_interrupted++;
+    g_polled = r;
+    if (r == 1) (void)read(g_pipe[0], &c, 1);
     pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
     pthread_testcancel();
     pthread_cleanup_pop(0);
@@ -188,8 +204,36 @@ static int leg_disabled(void) {
     if (e) return fail("pthread_cancel", e);
     nap_ms(20);
     if (write(g_pipe[1], "d", 1) != 1) return fail("write", errno);
+    for (int i = 0; i < JOIN_S * 100 && !g_errno; i++) nap_ms(10);
+    if (!g_errno) return fail("the read did not go on", 0);
+    nap_ms(20);                                      // it polls by now
+    if ((e = pthread_cancel(t)) != 0) return fail("pthread_cancel", e);
+    nap_ms(20);
+    if (write(g_pipe[1], "p", 1) != 1) return fail("write", errno);
     if (cancelled(t)) return 1;
-    return g_saw == 1 && g_errno == 'd' ? 0 : fail("the read did not go on", g_errno);
+    if (g_saw != 1 || g_errno != 'd') return fail("the read did not go on", g_errno);
+    if (g_polled != 1) return fail("the poll did not go on", g_polled);
+    return g_interrupted <= 1 ? 0 : fail("the poll was interrupted more than once", g_interrupted);
+}
+
+// The child holds its end of a pipe until this program lets go of the other, or dies.
+static int start_child(void) {
+    char *av[] = { SELF, "hold", NULL };
+    posix_spawn_file_actions_t fa;
+    if (pipe2(g_hold, O_CLOEXEC)) return fail("pipe2", errno);
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, g_hold[0], STDIN_FILENO);
+    int e = posix_spawn(&g_child, SELF, &fa, NULL, av, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    return e ? fail("posix_spawn", e) : 0;
+}
+
+static int leg_child(void) {
+    int st = 0;
+    g_leg = "child";
+    close(g_hold[1]);
+    if (waitpid(g_child, &st, 0) != g_child) return fail("waitpid", errno);
+    return WIFEXITED(st) && WEXITSTATUS(st) == 7 ? 0 : fail("its status", st);
 }
 
 static void *masked(void *arg) {
@@ -239,12 +283,16 @@ static int leg_async(void) {
     return e;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    char c;
+    (void)argv;
+    if (argc > 1) return read(STDIN_FILENO, &c, 1) == 0 ? 7 : 1;
     g_leg = "setup";
     if (pipe(g_pipe) || pipe(g_usr) || socketpair(AF_UNIX, SOCK_STREAM, 0, g_pair) ||
         sem_init(&g_ready, 0, 0) || sem_init(&g_never, 0, 0))
         return fail("pipe, socketpair or sem_init", errno);
-    if (leg_waits() || leg_gap() || leg_disabled() || leg_masked() || leg_async()) return 1;
+    if (start_child()) return 1;
+    if (leg_waits() || leg_gap() || leg_disabled() || leg_masked() || leg_async() || leg_child()) return 1;
     puts(POUCH_CENSUS_CANCEL);
     return 0;
 }

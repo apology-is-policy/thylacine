@@ -211,6 +211,9 @@ the target slot in the same hold of the table lock that replaces it. Before, a c
 
 - A target that is free, reserved, in a block that was never made, no Spoor, or another file is -T_E_STALE. The
   source is looked at first (EBADF), and a refusal changes nothing, makes no block and takes no reference.
+- What is compared is what SYS_FSTAT tells, and that marks the console's path (`CONS_STAT_QID_FLAG`): the look adds
+  the mark for a Spoor that `spoor_is_console` knows by its Dev, never by a server's bit. A /srv listener, whose
+  stat SYS_FSTAT makes up without a Spoor, is no file here and always -T_E_STALE.
 - It is the FILE that is compared, not the open of it: two opens of one file, or two dups, are one to this question. The
   accepted end of a `/srv` connection has no path of its own (`qid.path` 0), so it cannot be told from its like; a
   hypha's end can, which is what Pouch's Unix sockets need.

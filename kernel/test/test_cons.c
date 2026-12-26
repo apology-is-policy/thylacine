@@ -4046,6 +4046,62 @@ void test_cons_episode_keeps_a_cut_flush(void) {
     TEST_YIELD_UNTIL(sched_runnable_count() == 0u);
 }
 
+// Nobody takes from the serial line when the kept lines are written: the first chunk that
+// waits in vain ends it, and the rest is dropped, as a writer's is (#67). Else each chunk
+// would hold up the console for the deadline again, and every writer behind them.
+static volatile u32 g_epl_chunks;
+static void epl_count_chunk(void) { g_epl_chunks++; }
+
+void test_cons_episode_kept_lines_at_a_dead_line(void) {
+    const u32 cap = cons_test_tx_ring_capacity(), tio = cons_test_termios();
+    TEST_ASSERT(cons_test_tx_armed() && !cons_test_serial_silent(), "the serial line is the sink");
+    struct ep_fixture f;
+    TEST_ASSERT(ep_setup(&f, false, true), "fixture (armed)");
+    TEST_YIELD_UNTIL(sched_runnable_count() == 0u);
+    epl_fill(8190u, 2u);                             // cooked, more than the line's ring holds
+
+    const char *err = NULL;
+    cons_test_sak_dispatch();
+    struct Thread *w = epl_start(8190, 0, 0), *more = NULL;
+    if (!w) err = "thread_create(writer)";
+    if (!err) {
+        TEST_YIELD_UNTIL_SOFT(g_epl_done == 1);
+        if (cons_test_held() != 8190u) err = "the lines are kept";
+    }
+    cons_test_held_hold(true);
+    if (!err && proc_console_episode(f.trusted, SYS_CONSOLE_EPISODE_END) != 0) err = "END accepted";
+    cons_test_set_termios(CONS_ONLCR);
+    cons_test_tx_ring_free(cap, true);
+    uart_test_tx_stall(true);
+    g_epl_chunks = 0;
+    cons_test_set_window_hook(epl_count_chunk);
+    cons_test_held_hold(false);
+    if (!err) {
+        TEST_YIELD_UNTIL_SOFT(cons_test_held() == 0u && !cons_test_tx_role_held());
+        if (cons_test_held() != 0u)               err = "what the line does not take is dropped";
+        // 170 lines of three cooked bytes fill a chunk of 512.
+        else if (g_epl_chunks != cap / 510u + 1u) err = "at the first chunk that waits in vain";
+    }
+    cons_test_set_window_hook(NULL);
+    cons_test_tx_ring_free(cap, true);
+    uart_test_tx_stall(false);
+    cons_test_set_termios(tio);
+    if (!err) {
+        more = epl_more("\r");
+        if (!more) err = "thread_create(more)";
+    }
+    if (!err) {
+        TEST_YIELD_UNTIL_SOFT(g_epl_more_exited);
+        if (g_epl_more_ret != 1L) err = "a later line is written";
+    }
+    epl_let_go(err);
+    if (w && !test_kthread_join_free(w, &g_epl_exited)) return;
+    if (more && !test_kthread_join_free(more, &g_epl_more_exited)) return;
+    ep_teardown(&f);
+    TEST_ASSERT(err == NULL, err ? err : "a dead line");
+    TEST_YIELD_UNTIL(sched_runnable_count() == 0u);
+}
+
 // The Proc that carries a shutdown through speaks to the person at the console: its line
 // waits for the END, so nobody takes it for said.
 void test_cons_episode_keeper_line_waits(void) {

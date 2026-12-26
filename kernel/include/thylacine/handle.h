@@ -742,7 +742,7 @@ struct file_ident { u64 devno; u64 qid_path; };
 // naming anything but `want`, the answer is -T_E_STALE and nothing has changed. The look
 // and the replacement are one hold of the table lock, so no thread of the Proc can come
 // between them (operator vote 234). It is the FILE that is compared, not the open of it,
-// and only a Spoor is one.
+// and only a Spoor is one: a /srv listener, which SYS_FSTAT answers for too, never is.
 int handle_replace_expected(struct Proc *p, hidx_t old, hidx_t new_h, bool cloexec,
                             bool move, const struct file_ident *want);
 

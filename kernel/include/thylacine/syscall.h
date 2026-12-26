@@ -3067,7 +3067,8 @@ _Static_assert(SYS_HANDLE_CLOSE_ON_EXEC == 1u, "handle flag ABI");
 #define SYS_HANDLE_MOVE          4u
 // SYS_HANDLE_DUP_TO only, without DUP_LOWEST: x3 and x4 are the devno and the qid path
 // that SYS_FSTAT told of the file at the target. A target that is free by now, or names
-// another file, is ESTALE and nothing has changed (operator vote 234).
+// another file, is ESTALE and nothing has changed (operator vote 234). A /srv listener is
+// no file here: as a target it is ESTALE always.
 #define SYS_HANDLE_EXPECT        8u
 _Static_assert(SYS_HANDLE_DUP_LOWEST == 2u && SYS_HANDLE_MOVE == 4u && SYS_HANDLE_EXPECT == 8u,
                "descriptor replacement ABI");

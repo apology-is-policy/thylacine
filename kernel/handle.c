@@ -32,6 +32,7 @@
 // handle_acquire_obj / handle_release_obj; all are SMP-safe (burrow gained a
 // per-Burrow lock in #847, the rest are atomic ACQ_REL).
 
+#include <thylacine/cons.h>
 #include <thylacine/dev.h>
 #include <thylacine/devsrv.h>
 #include <thylacine/dma_handle.h>
@@ -2052,8 +2053,10 @@ int handle_dup_into_reserved(struct Proc *p, hidx_t src, hidx_t h, bool cloexec)
 static bool slot_is_file_locked(const struct Handle *slot, const struct file_ident *want) {
     if (!slot || slot->magic != HANDLE_MAGIC || slot->kind != KOBJ_SPOOR || !slot->obj)
         return false;
-    const struct Spoor *s = (const struct Spoor *)slot->obj;
-    return s->devno == want->devno && s->qid.path == want->qid_path;
+    struct Spoor *s = (struct Spoor *)slot->obj;
+    // SYS_FSTAT marks the console's path (cons_stat_native_fill), and no other file's.
+    u64 told = s->qid.path | (spoor_is_console(s) ? CONS_STAT_QID_FLAG : 0);
+    return s->devno == want->devno && told == want->qid_path;
 }
 
 // #157: dup onto a SPECIFIC index. The header carries the contract and why this

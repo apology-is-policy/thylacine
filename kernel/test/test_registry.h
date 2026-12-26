@@ -1276,6 +1276,7 @@ void test_cons_episode_keeps_log_lines(void);
 void test_cons_episode_log_line_waits_for_room(void);
 void test_cons_episode_cuts_no_log_line(void);
 void test_cons_episode_keeps_a_cut_flush(void);
+void test_cons_episode_kept_lines_at_a_dead_line(void);
 void test_cons_episode_keeper_line_waits(void);
 void test_cons_episode_freezes_feed_consctl_poll(void);
 void test_cons_episode_frozen_poller_follows_end(void);

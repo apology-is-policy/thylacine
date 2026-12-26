@@ -262,7 +262,10 @@ the caller's Proc).
   A handler's own cancellation point puts back what it found (`was`). Host test
   `tools/test-pouch-cancel.py` brings the note and one signal at every step;
   the kernel's half is `specs/note_break.tla`; `/pouch-hello-cancel` runs it.
-  Limits: no note is taken inside a handler, so a handler that waits is not
+  A thread at no cancellation point, or with cancellation disabled, may see one
+  `EINTR` per `pthread_cancel` from a call that no row restarts (`nanosleep`,
+  `poll`, `sigsuspend`, a wait with a time), as on Linux.
+  Limits: `open`, `openat` and `creat` are no cancellation points; no note is taken inside a handler, so a handler that waits is not
   cancelled before it returns, and a thread that left a handler by
   `siglongjmp` is cancelled at its next look at the flag, never out of a wait
   ([[sub-pouch-signal]], `in_handler`).

@@ -675,7 +675,9 @@ can veto any of them:**
    as before: nothing is dropped for the panel's sake, and nothing but the
    authority reaches the medium while it is open. Two waits stay: a write through
    a descriptor, and the lines of the Proc that carries a shutdown through, which
-   are spoken to the person at the console. A machine that stops with the panel
+   are spoken to the person at the console. Kept lines are lost in one case besides: a
+   serial line that nobody takes from for 20 ms costs the kept lines what it costs a
+   writer, the rest is dropped. A machine that stops with the panel
    open loses the kept lines, as it lost the parked ones.
    corvus runs as `PRINCIPAL_SYSTEM` (joey's child) and no login session does,
    and `CAP_ALL` excludes `CAP_HOSTOWNER`, so the gate reaches every session.

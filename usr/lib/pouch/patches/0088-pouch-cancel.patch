@@ -13,7 +13,9 @@ next system call of the context it goes back to does not wait.
       the note.
   src/thread/pthread_cancel.c, src/internal/pthread_impl.h
       cancelpoint: the thread is in the gap or in the call. The row restarts, so a thread that
-      masks cancellation or is at no cancellation point sees no EINTR. Behind the call one that
+      masks cancellation or is at no cancellation point goes on with its call. A call that no
+      row restarts (nanosleep, poll, ppoll, pselect, sigsuspend, a wait with a time) says EINTR
+      there, once for each pthread_cancel, as it does on Linux. Behind the call one that
       never waits (getpid) takes a promise that came too late to be used.
       pthread_cancel says it when the row or the note is refused.
   src/signal/block.c
@@ -21,10 +23,15 @@ next system call of the context it goes back to does not wait.
       with asynchronous cancellation on. In a saved set it stands where musl has SIGCANCEL.
   src/time/clock_nanosleep.c
       A cancellation point, as POSIX has it. It was none.
+  src/process/_pouch_process.c, src/internal/_pouch_process.h, src/process/waitpid.c,
+  src/linux/wait4.c, src/termios/tcdrain.c
+      waitpid, and wait and system on it, are cancellation points again. A thread that was
+      cancelled in one has reaped nobody: the call that has a child to report reports it.
+      tcdrain waits for nothing here and only looks. wait3 and wait4 are none, as in musl.
 
 Limits: no note is taken inside a handler, so a handler that waits is not cancelled before it
 returns, and a thread that left a handler by siglongjmp is cancelled at its next look at the
-flag alone, not out of a wait. open is still no cancellation point.
+flag alone, not out of a wait. open, openat and creat are still no cancellation points.
 
 diff -ruN a/src/internal/_pouch_cancel.h b/src/internal/_pouch_cancel.h
 --- a/src/internal/_pouch_cancel.h
@@ -53,6 +60,19 @@ diff -ruN a/src/internal/_pouch_cancel.h b/src/internal/_pouch_cancel.h
 +hidden unsigned long __pouch_threadint(void);
 +
 +#endif
+diff -ruN a/src/internal/_pouch_process.h b/src/internal/_pouch_process.h
+--- a/src/internal/_pouch_process.h
++++ b/src/internal/_pouch_process.h
+@@ -169,7 +169,8 @@
+ 
+ /* Shared helpers (_pouch_process.c). */
+ hidden int __pouch_pipe(int fd[2]);
+-hidden int __pouch_wait(int pid, int *status, int options);
++/* cp: a cancellation point. */
++hidden int __pouch_wait(int pid, int *status, int options, int cp);
+ 
+ /* The child's directory while posix_spawn's file actions are read in the
+  * parent: absolute, or relative to the parent's own; empty before the first
 diff -ruN a/src/internal/pthread_impl.h b/src/internal/pthread_impl.h
 --- a/src/internal/pthread_impl.h
 +++ b/src/internal/pthread_impl.h
@@ -64,6 +84,64 @@ diff -ruN a/src/internal/pthread_impl.h b/src/internal/pthread_impl.h
  	unsigned char *map_base;
  	size_t map_size;
  	void *stack;
+diff -ruN a/src/linux/wait4.c b/src/linux/wait4.c
+--- a/src/linux/wait4.c
++++ b/src/linux/wait4.c
+@@ -10,7 +10,7 @@
+  * and wait/waitpid inherit the translation. */
+ pid_t wait4(pid_t pid, int *status, int options, struct rusage *ru)
+ {
+-	pid_t r = __pouch_wait(pid, status, options);
++	pid_t r = __pouch_wait(pid, status, options, 0);
+ 	if (r > 0 && ru) memset(ru, 0, sizeof *ru);
+ 	return r;
+ }
+diff -ruN a/src/process/_pouch_process.c b/src/process/_pouch_process.c
+--- a/src/process/_pouch_process.c
++++ b/src/process/_pouch_process.c
+@@ -43,10 +43,11 @@
+  *  verbatim (docs/ERRORS.md "The wait status").
+  *
+  * Returns the reaped pid (>0), 0 for WNOHANG-with-no-ready-child, or -1 with
+- * errno = EINTR when a caught note unwound the wait, else errno = ECHILD (the
++ * errno = EINTR when a caught note unwound the wait, ECANCELED when a thread that
++ * masks cancellation (PTHREAD_CANCEL_MASKED) was cancelled in it, else ECHILD (the
+  * kernel returns a flat -1; ECHILD is the POSIX errno for "no matching child",
+  * the reachable case here). */
+-hidden int __pouch_wait(int pid, int *status, int options)
++hidden int __pouch_wait(int pid, int *status, int options, int cp)
+ {
+ 	unsigned long tf = POUCH_WAIT_PACKED;
+ 	if (options & WNOHANG)    tf |= POUCH_WAIT_WNOHANG;
+@@ -54,9 +55,10 @@
+ 	if (options & WCONTINUED) tf |= POUCH_WAIT_CONTINUED;
+ 
+ 	int word = 0;
+-	long r = __syscall3(SYS_thyla_wait_pid, pid, (long)tf, (long)&word);
++	long r = cp ? __syscall_cp(SYS_thyla_wait_pid, pid, tf, &word)
++	            : __syscall(SYS_thyla_wait_pid, pid, tf, &word);
+ 	if (r < 0) {
+-		errno = r == -EINTR ? EINTR : ECHILD;
++		errno = r == -EINTR || r == -ECANCELED ? -r : ECHILD;
+ 		return -1;
+ 	}
+ 	if (r == 0) return 0;   /* WNOHANG: no reapable child; *status untouched */
+diff -ruN a/src/process/waitpid.c b/src/process/waitpid.c
+--- a/src/process/waitpid.c
++++ b/src/process/waitpid.c
+@@ -3,10 +3,8 @@
+ #include "_pouch_process.h"
+ 
+ /* pouch: SYS_WAIT_PID with the flag + status translation (see
+- * __pouch_wait). Not a cancellation point at v1.0 (a blocked wait is
+- * #811-death-interruptible in the kernel, which covers the load-bearing
+- * case; pthread_cancel of a waitpid is a v1.x nicety). */
++ * __pouch_wait). A cancellation point, and so are wait() and system() on it. */
+ pid_t waitpid(pid_t pid, int *status, int options)
+ {
+-	return __pouch_wait(pid, status, options);
++	return __pouch_wait(pid, status, options, 1);
+ }
 diff -ruN a/src/signal/_pouch_signal.c b/src/signal/_pouch_signal.c
 --- a/src/signal/_pouch_signal.c
 +++ b/src/signal/_pouch_signal.c
@@ -158,6 +236,24 @@ diff -ruN a/src/signal/block.c b/src/signal/block.c
 +	if (CANCEL_WORD(set) & CANCEL_BIT) m |= POUCH_NOTE_BIT_THREADINT;
  	__syscall(SYS_note_mask, (long)m, 0L);
  }
+diff -ruN a/src/termios/tcdrain.c b/src/termios/tcdrain.c
+--- a/src/termios/tcdrain.c
++++ b/src/termios/tcdrain.c
+@@ -1,10 +1,12 @@
+ #include <termios.h>
++#include <pthread.h>
+ #include <sys/ioctl.h>
+ #include "syscall.h"
+ 
+ int tcdrain(int fd)
+ {
+-	/* PTY-3 (0021): via the dispatcher (see isatty.c). Cancellation
+-	 * is a non-surface in pouch (no EINTR retry surface at v1.0). */
++	/* Via the dispatcher (see isatty.c). Nothing waits there: what was written
++	 * is with the terminal already. The cancellation point is the look alone. */
++	pthread_testcancel();
+ 	return ioctl(fd, TCSBRK, 1);
+ }
 diff -ruN a/src/thread/pthread_cancel.c b/src/thread/pthread_cancel.c
 --- a/src/thread/pthread_cancel.c
 +++ b/src/thread/pthread_cancel.c
@@ -189,7 +285,7 @@ diff -ruN a/src/thread/pthread_cancel.c b/src/thread/pthread_cancel.c
  	if (self->canceldisable == PTHREAD_CANCEL_ENABLE || self->cancelasync)
  		pthread_exit(PTHREAD_CANCELED);
  	self->canceldisable = PTHREAD_CANCEL_DISABLE;
-@@ -30,46 +45,34 @@
+@@ -30,46 +45,35 @@
  	    && (st==PTHREAD_CANCEL_DISABLE || nr==SYS_close))
  		return __syscall(nr, u, v, w, x, y, z);
  
@@ -209,7 +305,8 @@ diff -ruN a/src/thread/pthread_cancel.c b/src/thread/pthread_cancel.c
 +/* `threadint` reached this thread. The flag was stored before the note was posted. A
 + * thread that masks cancellation, or is at no cancellation point, goes on as if nothing
 + * had come: the row restarts the call that the note unwound, and the next look at the
-+ * flag sees it. In the gap or in the call itself, that call shall not wait (again): it
++ * flag sees it. (nanosleep, poll and their kin are restarted by no row: they say EINTR,
++ * as on Linux.) In the gap or in the call itself, that call shall not wait (again): it
 + * ends with EINTR, which __syscall_cp_c reads as the cancellation.
 + *
 + * No note reaches a thread inside a handler, nor one that left a handler by siglongjmp:
@@ -254,7 +351,7 @@ diff -ruN a/src/thread/pthread_cancel.c b/src/thread/pthread_cancel.c
  }
  
  void __testcancel()
-@@ -79,21 +82,22 @@
+@@ -79,21 +83,22 @@
  		__cancel();
  }
  
@@ -286,7 +383,7 @@ diff -ruN a/src/thread/pthread_cancel.c b/src/thread/pthread_cancel.c
  		init = 1;
  	}
  	a_store(&t->cancel, 1);
-@@ -102,5 +106,11 @@
+@@ -102,5 +107,11 @@
  			pthread_exit(PTHREAD_CANCELED);
  		return 0;
  	}

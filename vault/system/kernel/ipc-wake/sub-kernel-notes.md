@@ -338,8 +338,11 @@ note, which ARCH 8.8.2's committed death relies on, since the two die with diffe
 signals; a latch drains when the last queued note of its name goes.
 
 **Which native calls a note may unwind** is `native_note_class` (syscall.c). It runs
-only where a table governs and there is a handler or a notes fd, so a program that only
-ignores SIGPIPE pays no stat per open file.
+wherever a table governs, whether a handler or a notes fd stands yet or not. The class is
+settled when the call begins, and a peer can bring the first handler while it waits: the
+first `pthread_cancel` of a program does just that, and with the class taken only behind a
+handler its note ended nothing (`notes.handler_comes_during_the_wait`). `file_is_slow` asks a
+stat of a file only when its Dev does not say that its bytes are stored or made up.
 
 | call | unwinds | restarts |
 |---|---|---|
@@ -881,9 +884,8 @@ no `noted`.
 `note_saved_mask` until the handler's return or the call's tail. `notes_interrupted_mask`
 reads through it, so a frame's `uc_sigmask` reads the caller's mask and never the wait's.
 `NOTE_WF_NOHAND` is Linux's `ERESTARTNOHAND`: re-issue the call if it unwound and no handler
-ran. The call sets it itself and not its class, because `native_note_class` runs only for
-a Proc with a table and either a handler or a fd, and a call with neither must still
-re-issue after its tail. A tail that refuses the sp takes nothing, so the settle does not
+ran. The call sets it itself: it is no row of `native_note_class`, whose answers are only
+"unwinds" and "restarts". A tail that refuses the sp takes nothing, so the settle does not
 re-issue there. It sets `note_interruptible` the same way: a peer can install the
 first handler while the wait stands, and the wait has no other end. At the tail's end, in order: settle, restore if held, clear the
 byte, release claims. The settle rewinds on `note_restartable || NOHAND`; the handler arm's

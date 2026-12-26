@@ -49,6 +49,7 @@
 #include "test.h"
 
 #include <thylacine/allowance.h>
+#include <thylacine/dev.h>
 #include <thylacine/errno.h>
 #include <thylacine/handle.h>
 #include <thylacine/memaccount.h>
@@ -1187,6 +1188,20 @@ void test_handles_expect(void) {
                        st.devno, st.qid_path), (s64)rd2, "a move onto it");
     TEST_ASSERT(handle_peek_for_test(p, rd2)->obj == (void *)source, "names the source's object");
     TEST_ASSERT(handle_get(p, wr, &got) != 0, "and its old number names nothing");
+
+    // (5) The console, whose path SYS_FSTAT marks: what it told is the console, and the
+    // path without the mark is not.
+    struct Spoor *cons = devcons.attach(NULL);
+    TEST_ASSERT(cons != NULL, "devcons attach");
+    hidx_t ch = handle_alloc(p, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, cons);
+    TEST_ASSERT(ch >= 0, "a console handle");
+    TEST_ASSERT(sys_fstat_for_proc(p, (u64)ch, &st) == 0, "fstat of the console");
+    TEST_ASSERT(st.qid_path != cons->qid.path, "fixture: the path is marked");
+    TEST_EXPECT_EQ(sys_handle_dup_to_expect_for_test(p, (u64)rd2, (u64)ch, ex,
+                       st.devno, cons->qid.path), -(s64)T_E_STALE, "the bare path");
+    TEST_EXPECT_EQ(sys_handle_dup_to_expect_for_test(p, (u64)rd2, (u64)ch, mv | ex,
+                       st.devno, st.qid_path), (s64)ch, "a move onto the console's number");
+    TEST_ASSERT(handle_peek_for_test(p, ch)->obj == (void *)source, "names the source's object");
 
     test_proc_drop(p);
 }

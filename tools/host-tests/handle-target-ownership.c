@@ -25,6 +25,10 @@ enum kobj_kind {KOBJ_INVALID,KOBJ_PROCESS,KOBJ_SRV};
 #define Spoor Object
 struct Object {atomic_int refs;u64 devno;struct {u64 path;} qid;};
 struct file_ident {u64 devno,qid_path;};
+/* The file that is the console: SYS_FSTAT marks its path. */
+#define CONS_STAT_QID_FLAG (1ull<<41)
+static const struct Object *console;
+__attribute__((unused)) static bool spoor_is_console(struct Object *o){return o==console;}
 struct Handle {int magic;enum kobj_kind kind;rights_t rights;void *obj;};
 struct HandleTable {pthread_mutex_t lock;struct Handle slots[1024];bool flags[1024],nowait[1024];unsigned installs,joins;u32 held_pages,held_loose;bool missing[8];};
 struct Proc {struct HandleTable table;};
@@ -129,6 +133,10 @@ int main(void){
    assert(handle_replace_expected(&proc,9,6,true,true,&is)==-9 && handle_replace_expected(&proc,3,3,true,true,&is)==-22);
    assert(grow_calls==g0 && atomic_load(&objects[0].refs)==r0 && atomic_load(&objects[1].refs)==r1 && atomic_load(&g_lock_hook_calls)==h0);
    assert(proc.table.slots[6].obj==&objects[1] && !proc.table.flags[6] && proc.table.slots[3].obj==&objects[0]);
+   console=&objects[1];struct file_ident marked={5,71|CONS_STAT_QID_FLAG};
+   assert(handle_replace_expected(&proc,3,6,true,true,&is)==-T_E_STALE && proc.table.slots[6].obj==&objects[1]);
+   assert(handle_replace_expected(&proc,3,6,true,false,&marked)==6 && proc.table.slots[6].obj==&objects[0]);
+   remove_slot(6);install(6,1);console=0;assert(handle_replace_expected(&proc,3,6,true,true,&marked)==-T_E_STALE);
    assert(handle_replace_expected(&proc,3,6,true,false,&is)==6 && proc.table.slots[6].obj==&objects[0] && proc.table.flags[6] && proc.table.slots[3].magic==HANDLE_MAGIC);
    assert(atomic_load(&objects[0].refs)==r0+1 && atomic_load(&objects[1].refs)==r1-1);
    assert(handle_replace_expected(&proc,3,6,false,true,&path)==6 && !proc.table.slots[3].magic && atomic_load(&objects[0].refs)==r0);

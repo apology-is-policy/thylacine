@@ -3,11 +3,13 @@
 if not __debug__:raise SystemExit(__file__+': run without -O or PYTHONOPTIMIZE: its verdicts are asserts')
 from pathlib import Path
 import argparse,subprocess,json,hashlib,platform,re
-p=argparse.ArgumentParser(description=__doc__);p.add_argument('output',type=Path);p.add_argument('--cc',default='/opt/homebrew/opt/llvm/bin/clang');p.add_argument('--mutant',choices=['heard','rights','flags','release','hook','held','loose','ended','early','nowait','move-acquires','move-stays','move-counts','move-asks','unnoted','noted-from-itself','unjoined','move-flags','block-unasked','expect-path','expect-device','expect-free','expect-kind','expect-late','expect-keeps','expect-never']);a=p.parse_args();r=Path(__file__).resolve().parent.parent;a.output.mkdir(parents=True,exist_ok=False)
+p=argparse.ArgumentParser(description=__doc__);p.add_argument('output',type=Path);p.add_argument('--cc',default='/opt/homebrew/opt/llvm/bin/clang');p.add_argument('--mutant',choices=['expect-console','expect-bare-console','heard','rights','flags','release','hook','held','loose','ended','early','nowait','move-acquires','move-stays','move-counts','move-asks','unnoted','noted-from-itself','unjoined','move-flags','block-unasked','expect-path','expect-device','expect-free','expect-kind','expect-late','expect-keeps','expect-never']);a=p.parse_args();r=Path(__file__).resolve().parent.parent;a.output.mkdir(parents=True,exist_ok=False)
 s=(r/'kernel/handle.c').read_text();left=s.index('void handle_held_gone(');fd=s.index('static int handle_fd_left(',left);start=s.index('static bool slot_is_file_locked(');end=s.index('\nint handle_set_cloexec',start);s=s[left:s.index('\n}\n',fd)+3]+s[start:end]
 if a.mutant:
- old,new={'expect-path':('s->devno == want->devno && s->qid.path == want->qid_path','s->devno == want->devno'),
-  'expect-device':('s->devno == want->devno && s->qid.path == want->qid_path','s->qid.path == want->qid_path'),
+ old,new={'expect-path':('s->devno == want->devno && told == want->qid_path','s->devno == want->devno && told'),
+  'expect-device':('s->devno == want->devno && told == want->qid_path','told == want->qid_path'),
+  'expect-console':(' | (spoor_is_console(s) ? CONS_STAT_QID_FLAG : 0)',''),
+  'expect-bare-console':('told == want->qid_path','(told | CONS_STAT_QID_FLAG) == (want->qid_path | CONS_STAT_QID_FLAG)'),
   'expect-free':('if (!slot || slot->magic != HANDLE_MAGIC || slot->kind','if (!slot || slot->magic != HANDLE_MAGIC) return true;\n    if (slot->kind'),
   'expect-kind':('slot->magic != HANDLE_MAGIC || slot->kind != KOBJ_SPOOR || !slot->obj','slot->magic != HANDLE_MAGIC || !slot->obj'),
   'expect-late':('if (want && !slot_is_file_locked(dst, want)) {','if (want && dst && !slot_is_file_locked(dst, want)) {'),

@@ -2657,6 +2657,8 @@ struct test_case g_tests[] = {
     { "cons.episode_cuts_no_log_line", test_cons_episode_cuts_no_log_line, false, NULL },
     { "cons.episode_keeps_a_cut_flush",
                                        test_cons_episode_keeps_a_cut_flush, false, NULL },
+    { "cons.episode_kept_lines_at_a_dead_line",
+                                       test_cons_episode_kept_lines_at_a_dead_line, false, NULL },
     { "cons.episode_keeper_line_waits",
                                        test_cons_episode_keeper_line_waits, false, NULL },
     { "cons.episode_freezes_feed_consctl_poll",
